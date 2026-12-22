@@ -1,14 +1,15 @@
 //! WebSocket connections (RFC 6455). One thread reads and one writes, so that
 //! neither has to wait for the other.
 
-use crate::{origin, read_head, Client, Error, Stream};
+use crate::cookies::{self, From};
+use crate::{lock, origin, read_head, request_head, Client, Error, Stream};
 use rustium_url::Url;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// What happens on a connection.
 #[derive(Debug, PartialEq)]
@@ -171,7 +172,8 @@ fn run(
     // Everything but the scheme is as for a page.
     let mut http = url.clone();
     http.scheme = if url.scheme == "wss" || url.scheme == "https" { "https" } else { "http" }.into();
-    let mut c = client.connect(&origin(&http)?)?;
+    lock(&client.hsts).upgrade(&mut http, SystemTime::now());
+    let mut c = client.pool.connect_http1(&origin(&http)?)?;
     let tcp = match c.0.get_ref() {
         Stream::Plain(s) => s.try_clone()?,
         Stream::Tls(s) => s.sock.try_clone()?,
@@ -193,13 +195,15 @@ fn run(
     if !protocols.is_empty() {
         request.headers.push(("Sec-WebSocket-Protocol".into(), protocols.join(", ")));
     }
-    let head = client.request_head(&http, &request, &origin(&http)?);
+    let near = Url::parse(from).is_ok_and(|f| cookies::same_site(&f, &http));
+    let from = if near { From::SameSite } else { From::OtherSite };
+    let head = request_head(&http, &request, &client.fields(&http, &request, from));
     c.0.get_mut().write_all(&head)?;
     let (status, headers, _) = read_head(&mut c.0)?;
     {
-        let mut jar = client.cookies.lock().unwrap_or_else(|e| e.into_inner());
+        let mut jar = lock(&client.cookies);
         for (_, v) in headers.0.iter().filter(|h| h.0.eq_ignore_ascii_case("set-cookie")) {
-            jar.store(&http, v);
+            jar.store(&http, v, from);
         }
     }
     let accept = base64(&sha1(format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes()));

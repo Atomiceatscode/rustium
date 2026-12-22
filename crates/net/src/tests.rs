@@ -1,5 +1,6 @@
 use super::*;
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Serves scripted responses, one connection per inner list, and returns the
 /// requests that were received.
@@ -61,7 +62,7 @@ fn redirects() {
         vec![text("HTTP/1.1 302 Found\nLocation: ../next\nConnection: close\nContent-Length: 0\n\n")],
         vec![text("HTTP/1.0 200 OK\n\nuntil close")],
     ]);
-    let r = Request { method: "POST".into(), body: b"x=1".to_vec(), ..Default::default() };
+    let r = Request { method: "POST".into(), body: b"x=1".to_vec(), ..Request::default() };
     let r = Client::new().fetch(&url, &r).unwrap();
     assert_eq!((r.url.pathname().as_str(), r.url.fragment.as_deref()), ("/next", Some("frag")));
     assert_eq!(r.body, b"until close");
@@ -120,4 +121,60 @@ fn file_urls() {
         assert_eq!(file_path(&u("file:////server/share/x")), None);
     }
     assert_eq!(file_path(&u("file://server/share/x")), None);
+}
+
+/// Runs a server that counts its requests and answers each one by its path
+/// and validators.
+fn counting(answer: fn(&str) -> String) -> (Url, Arc<AtomicUsize>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = Url::parse(&format!("http://{}/", l.local_addr().unwrap())).unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let mut r = BufReader::new(s.unwrap());
+            let mut req = String::new();
+            while !req.ends_with("\r\n\r\n") && r.read_line(&mut req).unwrap() > 0 {}
+            seen.fetch_add(1, Ordering::SeqCst);
+            r.get_mut().write_all(&text(&format!("{}\n\n", answer(&req)))).unwrap();
+        }
+    });
+    (url, count)
+}
+
+#[test]
+fn caching() {
+    let (url, count) = counting(|req| {
+        if req.contains("If-None-Match: \"v1\"\r\n") {
+            return "HTTP/1.1 304 Not Modified\nConnection: close\nX-New: 1".into();
+        }
+        let extra = match req.split(' ').nth(1).unwrap() {
+            "/fresh" => "Cache-Control: max-age=100",
+            "/etag" => "ETag: \"v1\"\nCache-Control: no-cache",
+            "/moved" => return "HTTP/1.1 301 Moved\nConnection: close\nLocation: /fresh".into(),
+            _ => "Cache-Control: no-store",
+        };
+        format!("HTTP/1.1 200 OK\nConnection: close\n{extra}\nContent-Length: 0")
+    });
+    let c = Client::new();
+    let ask = |method: &str, path: &str, cache| {
+        let before = count.load(Ordering::SeqCst);
+        let r = c.fetch(&url.join(path).unwrap(), &Request { method: method.into(), cache, ..Request::default() });
+        (r.map(|r| (r.status, r.headers.get("x-new").is_some())).ok(), count.load(Ordering::SeqCst) - before)
+    };
+    let ok = Some((200, false));
+    use CacheMode::*;
+    assert_eq!(ask("GET", "/fresh", OnlyIfCached), (None, 0));
+    assert_eq!(ask("GET", "/moved", Default), (ok, 2));
+    assert_eq!(ask("GET", "/moved", Default), (ok, 0));
+    assert_eq!(ask("GET", "/fresh", NoStore), (ok, 1));
+    assert_eq!(ask("GET", "/fresh", Reload), (ok, 1));
+    assert_eq!(ask("GET", "/fresh", OnlyIfCached), (ok, 0));
+    assert_eq!(ask("POST", "/fresh", Default), (ok, 1));
+    assert_eq!(ask("GET", "/fresh", Default), (ok, 1));
+    assert_eq!(ask("GET", "/etag", Default), (ok, 1));
+    assert_eq!(ask("GET", "/etag", Default), (Some((200, true)), 1));
+    assert_eq!(ask("GET", "/etag", ForceCache), (Some((200, true)), 0));
+    assert_eq!(ask("GET", "/other", Default), (ok, 1));
+    assert_eq!(ask("GET", "/other", Default), (ok, 1));
 }

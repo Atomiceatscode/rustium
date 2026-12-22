@@ -1,27 +1,35 @@
 //! Networking: fetching `http`, `https`, `file`, `data` and `about` URLs.
 //!
 //! The client is blocking and can be shared between threads. It speaks
-//! HTTP/1.1 (RFC 9112) with keep-alive; HTTP/2, HTTP/3, an HTTP cache and HSTS
-//! are not implemented. Cross-origin checks are up to the caller.
+//! HTTP/1.1 (RFC 9112) with keep-alive and HTTP/2 (RFC 9113), and keeps a
+//! cache, cookies and HSTS in memory. HTTP/3 is not implemented. Cross-origin
+//! checks are up to the caller.
 
 pub mod blobs;
+mod cache;
 mod cookies;
 mod data;
+mod h2;
+mod hpack;
+mod hsts;
+mod pool;
 mod socket;
 mod text;
 
+pub use cache::CacheMode;
 pub use socket::{Socket, SocketEvent};
 pub use text::{decode_css, decode_html, decode_xml, mime_essence};
 
-use cookies::Jar;
+use cache::{Cache, Found};
+use cookies::{From, Jar};
+use hsts::Hsts;
+use pool::{Lane, Pool};
 use rustium_url::Url;
-use rustls::pki_types::ServerName;
-use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::net::TcpStream;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime};
 
 pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Rustium/0.1";
 
@@ -29,7 +37,11 @@ const MAX_REDIRECTS: usize = 20;
 const MAX_HEAD: u64 = 256 * 1024;
 const MAX_BODY: u64 = 512 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a server can think, and then pause within a body.
+const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often a request is sent when connections turn out to be closed.
+const ATTEMPTS: usize = 4;
 
 /// Ports of other protocols (Fetch, "port blocking"), in order: a page must
 /// not be able to talk to a mail or IRC server in the user's name.
@@ -51,6 +63,8 @@ pub enum Error {
     /// A port that belongs to another protocol.
     BlockedPort(u16),
     BadUrl,
+    /// The request wanted only what is in the cache.
+    NotCached,
 }
 
 impl fmt::Display for Error {
@@ -63,11 +77,12 @@ impl fmt::Display for Error {
             Error::UnsupportedScheme(s) => write!(f, "cannot open {s}: URLs"),
             Error::BlockedPort(p) => write!(f, "port {p} is not used for the web"),
             Error::BadUrl => f.write_str("invalid URL"),
+            Error::NotCached => f.write_str("the cache does not have it"),
         }
     }
 }
 impl std::error::Error for Error {}
-impl From<io::Error> for Error {
+impl std::convert::From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
         // rustls reports certificate problems through I/O errors.
         match e.get_ref().and_then(|i| i.downcast_ref::<rustls::Error>()) {
@@ -125,14 +140,24 @@ pub struct Request {
     pub anonymous: bool,
     /// Redirects are returned as they are instead of being followed.
     pub keep_redirects: bool,
+    pub cache: CacheMode,
+    /// The response becomes the page itself, which lets some cookies follow
+    /// links from other sites.
+    pub navigation: bool,
 }
 
+type Fields = Vec<(String, String)>;
 type Origin = (bool, String, u16);
 
 pub struct Client {
-    tls: Arc<rustls::ClientConfig>,
-    idle: Mutex<HashMap<Origin, Vec<Connection>>>,
+    pool: Pool,
     cookies: Mutex<Jar>,
+    cache: Mutex<Cache>,
+    hsts: Mutex<Hsts>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 enum Stream {
@@ -140,6 +165,14 @@ enum Stream {
     Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
 }
 
+impl Stream {
+    fn tcp(&self) -> &TcpStream {
+        match self {
+            Stream::Plain(s) => s,
+            Stream::Tls(s) => &s.sock,
+        }
+    }
+}
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
@@ -193,17 +226,16 @@ impl Client {
             .with_root_certificates(roots)
             .with_no_client_auth();
         tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-        Client { tls: Arc::new(tls), idle: Mutex::default(), cookies: Mutex::default() }
+        Client { pool: Pool::new(tls), cookies: Mutex::default(), cache: Mutex::default(), hsts: Mutex::default() }
     }
 
     /// What `document.cookie` shows for a page.
     pub fn script_cookies(&self, url: &Url) -> String {
-        let jar = self.cookies.lock().unwrap_or_else(|e| e.into_inner());
-        jar.header(url, url.scheme == "https", true).unwrap_or_default()
+        lock(&self.cookies).header(url, From::Script).unwrap_or_default()
     }
     /// Sets a cookie from a script.
     pub fn set_script_cookie(&self, url: &Url, cookie: &str) {
-        self.cookies.lock().unwrap_or_else(|e| e.into_inner()).store_from(url, cookie, true);
+        lock(&self.cookies).store(url, cookie, From::Script);
     }
 
     pub fn get(&self, url: &Url) -> Result<Response, Error> {
@@ -218,6 +250,7 @@ impl Client {
             request.method = "GET".into();
         }
         for _ in 0..=MAX_REDIRECTS {
+            lock(&self.hsts).upgrade(&mut url, SystemTime::now());
             match url.scheme.as_str() {
                 "http" | "https" => {}
                 "data" => {
@@ -229,13 +262,12 @@ impl Client {
                 "about" => return Ok(Response::local(&url, "text/html;charset=utf-8", Vec::new())),
                 s => return Err(Error::UnsupportedScheme(s.to_string())),
             }
-            let mut r = self.exchange(&url, &request)?;
+            let r = self.exchange(&url, &request)?;
             let location = match r.status {
                 301 | 302 | 303 | 307 | 308 => r.headers.get("location"),
                 _ => None,
             };
             let Some(location) = location.filter(|_| !request.keep_redirects) else {
-                r.body = decode_content(&r.headers, r.body)?;
                 return Ok(r);
             };
             // Header bytes outside ASCII are read as UTF-8 where possible.
@@ -260,36 +292,124 @@ impl Client {
         Err(Error::TooManyRedirects)
     }
 
-    /// One request and response, without following redirects.
+    /// One request and response, without following redirects. The body comes
+    /// unpacked, from the server or the cache.
     fn exchange(&self, url: &Url, request: &Request) -> Result<Response, Error> {
-        let origin = origin(url)?;
-        let head = self.request_head(url, request, &origin);
-        let reused = self.idle.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&origin).and_then(Vec::pop);
-        if let Some(c) = reused {
-            // The server may have closed an idle connection; retry on a fresh
-            // one if nothing came back and repeating is harmless.
-            match self.exchange_on(c, url, request, &head, &origin) {
-                Err(Error::Io(_)) if matches!(request.method.as_str(), "GET" | "HEAD") => {}
-                r => return r,
-            }
-        }
-        let c = self.connect(&origin)?;
-        self.exchange_on(c, url, request, &head, &origin)
-    }
-
-    fn request_head(&self, url: &Url, r: &Request, origin: &Origin) -> Vec<u8> {
-        let mut head = format!("{} {} HTTP/1.1\r\n", r.method, url.request_target());
-        let mut host = url.host_str();
-        if let Some(p) = url.port {
-            host = format!("{host}:{p}");
-        }
+        let from = source(url, request);
+        let mut fields = self.fields(url, request, from);
+        let has = |fields: &Fields, names: &[&str]| fields.iter().any(|f| names.iter().any(|n| f.0.eq_ignore_ascii_case(n)));
+        let is_get = request.method == "GET";
+        // Those who ask with conditions of their own do their own caching.
+        let own = has(&fields, &["if-none-match", "if-modified-since", "if-match", "if-unmodified-since", "if-range", "range"]);
+        let mode = if own { CacheMode::NoStore } else { request.cache };
         let mut add = |name: &str, value: &str| {
-            // Values never contain line breaks, which would split the request.
-            if !value.contains(['\r', '\n']) && !name.contains(['\r', '\n', ':']) {
-                head.push_str(&format!("{name}: {value}\r\n"));
+            if !has(&fields, &[name]) {
+                fields.push((name.into(), value.into()));
             }
         };
-        add("Host", &host);
+        match request.cache {
+            CacheMode::NoStore | CacheMode::Reload => {
+                add("Pragma", "no-cache");
+                add("Cache-Control", "no-cache");
+            }
+            CacheMode::NoCache => add("Cache-Control", "max-age=0"),
+            _ => {}
+        }
+        let make = |(status, headers, body)| Response { url: url.clone(), status, headers, body };
+        let asked = SystemTime::now();
+        let found = if is_get { lock(&self.cache).find(url, request.anonymous, &fields, mode, asked) } else { Found::Nothing };
+        let mut stale = None;
+        match found {
+            Found::Fresh(e) => return Ok(make((e.status, e.headers.clone(), e.body.clone()))),
+            Found::Stale(e) if !e.conditions().is_empty() => stale = Some(e),
+            _ if mode == CacheMode::OnlyIfCached => return Err(Error::NotCached),
+            _ => {}
+        }
+        let sent = match &stale {
+            Some(e) => fields.iter().cloned().chain(e.conditions()).collect(),
+            None => fields.clone(),
+        };
+        let (status, headers, body) = self.send(url, request, &sent)?;
+        let now = SystemTime::now();
+        if !request.anonymous {
+            let mut jar = lock(&self.cookies);
+            for (_, v) in headers.0.iter().filter(|h| h.0.eq_ignore_ascii_case("set-cookie")) {
+                jar.store(url, v, from);
+            }
+        }
+        if let Some(v) = headers.get("strict-transport-security") {
+            lock(&self.hsts).note(url, v, now);
+        }
+        if let Some(e) = stale.filter(|_| status == 304) {
+            return Ok(make(lock(&self.cache).refresh(url, request.anonymous, &fields, &e, &headers, asked, now)));
+        }
+        let body = match decode_content(&headers, body) {
+            // Nobody reads the bodies of redirects.
+            Err(_) if (300..400).contains(&status) => Vec::new(),
+            r => r?,
+        };
+        if is_get && mode != CacheMode::NoStore {
+            lock(&self.cache).store(url, request.anonymous, &fields, status, &headers, &body, asked, now);
+        } else if !matches!(request.method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE") && (200..400).contains(&status) {
+            // It may have changed what we know.
+            let mut cache = lock(&self.cache);
+            cache.forget(url);
+            for name in ["location", "content-location"] {
+                let other = headers.get(name).and_then(|l| url.join(l).ok());
+                if let Some(u) = other.filter(|u| u.origin() == url.origin()) {
+                    cache.forget(&u);
+                }
+            }
+        }
+        Ok(make((status, headers, body)))
+    }
+
+    /// Asks the server, again if that is safe when a connection breaks.
+    fn send(&self, url: &Url, request: &Request, fields: &Fields) -> Result<(u16, Headers, Vec<u8>), Error> {
+        let origin = origin(url)?;
+        let harmless = matches!(request.method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE" | "PUT" | "DELETE");
+        let mut last = Error::BadUrl;
+        for _ in 0..ATTEMPTS {
+            match self.pool.lane(&origin)? {
+                Lane::Shared(s) => {
+                    let own = h2_fields(url, request, fields);
+                    let own: Vec<(&str, &str)> = own.iter().map(|f| (&*f.0, &*f.1)).collect();
+                    let f = match s.exchange(&own, &request.body) {
+                        Ok(r) => return Ok(r),
+                        Err(f) => f,
+                    };
+                    // A server that makes mistakes would make them again.
+                    let invalid = matches!(&f.error, Error::Io(e) if e.kind() == io::ErrorKind::InvalidData);
+                    match f.again {
+                        h2::Again::Always => {}
+                        h2::Again::IfHarmless if harmless && !invalid => {}
+                        h2::Again::Http1 => self.pool.only_http1(&origin),
+                        _ => return Err(f.error),
+                    }
+                    last = f.error;
+                }
+                Lane::Own(c, reused) => {
+                    let head = request_head(url, request, fields);
+                    match self.exchange_on(c, request, &head, &origin) {
+                        // The server may have closed an idle connection.
+                        Err(Error::Io(e)) if reused && harmless && !is_timeout(&e) => last = Error::Io(e),
+                        r => return r,
+                    }
+                }
+            }
+        }
+        Err(last)
+    }
+
+    /// The header fields that do not depend on the version of HTTP.
+    fn fields(&self, url: &Url, r: &Request, from: From) -> Fields {
+        let mut fields = Fields::new();
+        let mut add = |name: &str, value: &str| {
+            // Values never contain line breaks, which would split the request.
+            if !value.contains(['\r', '\n', '\0']) && !name.contains(['\r', '\n', ':', ' ', '\0']) && !name.is_empty() {
+                fields.push((name.into(), value.into()));
+            }
+        };
         add("User-Agent", USER_AGENT);
         if !r.headers.iter().any(|h| h.0.eq_ignore_ascii_case("accept")) {
             add("Accept", "*/*");
@@ -302,64 +422,31 @@ impl Client {
         if let Some(v) = r.referrer.as_ref().and_then(|from| referrer(from, url)) {
             add("Referer", &v);
         }
-        let cookie = self.cookies.lock().unwrap_or_else(|e| e.into_inner()).header(url, origin.0, false);
-        if let Some(c) = cookie.filter(|_| !r.anonymous) {
+        if let Some(c) = (!r.anonymous).then(|| lock(&self.cookies).header(url, from)).flatten() {
             add("Cookie", &c);
         }
-        if !r.body.is_empty() || matches!(r.method.as_str(), "POST" | "PUT" | "PATCH") {
-            add("Content-Length", &r.body.len().to_string());
-        }
-        head.push_str("\r\n");
-        head.into_bytes()
+        fields
     }
 
-    fn connect(&self, origin: &Origin) -> Result<Connection, Error> {
-        let (secure, host, port) = origin;
-        if BLOCKED_PORTS.binary_search(port).is_ok() {
-            return Err(Error::BlockedPort(*port));
-        }
-        let bare = host.trim_start_matches('[').trim_end_matches(']');
-        let mut last = io::Error::new(io::ErrorKind::NotFound, "no addresses found for the server");
-        // Names under localhost never leave this machine (RFC 6761).
-        let bare = if bare.to_ascii_lowercase().ends_with(".localhost") { "localhost" } else { bare };
-        for addr in (bare, *port).to_socket_addrs()? {
-            let tcp = match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
-                Ok(s) => s,
-                Err(e) => {
-                    last = e;
-                    continue;
-                }
-            };
-            tcp.set_read_timeout(Some(READ_TIMEOUT))?;
-            tcp.set_write_timeout(Some(READ_TIMEOUT))?;
-            tcp.set_nodelay(true)?;
-            let stream = if *secure {
-                let name = ServerName::try_from(bare.to_string()).map_err(|_| Error::BadUrl)?;
-                let c = rustls::ClientConnection::new(self.tls.clone(), name).map_err(Error::Tls)?;
-                Stream::Tls(Box::new(rustls::StreamOwned::new(c, tcp)))
-            } else {
-                Stream::Plain(tcp)
-            };
-            return Ok(Connection(BufReader::with_capacity(32 * 1024, stream)));
-        }
-        Err(last.into())
-    }
-
-    fn exchange_on(
-        &self,
-        mut c: Connection,
-        url: &Url,
-        request: &Request,
-        head: &[u8],
-        origin: &Origin,
-    ) -> Result<Response, Error> {
+    fn exchange_on(&self, mut c: Connection, request: &Request, head: &[u8], origin: &Origin) -> Result<(u16, Headers, Vec<u8>), Error> {
         let w = c.0.get_mut();
-        w.write_all(head)?;
-        w.write_all(&request.body)?;
-        w.flush()?;
+        w.tcp().set_read_timeout(Some(HEAD_TIMEOUT))?;
+        // Small bodies travel with the headers.
+        let sent = if request.body.len() < 16 * 1024 {
+            w.write_all(&[head, &request.body].concat())
+        } else {
+            w.write_all(head).and_then(|_| w.write_all(&request.body))
+        };
+        let sent = sent.and_then(|_| w.flush());
         // Skip interim responses such as 103 Early Hints.
         let (status, headers, http11) = loop {
-            let h = read_head(&mut c.0)?;
+            let h = match (read_head(&mut c.0), &sent) {
+                (Ok(h), _) => h,
+                // A server can refuse a body before it has all of it. Only
+                // without an answer is it an error that we could not send.
+                (Err(_), Err(e)) => return Err(io::Error::new(e.kind(), e.to_string()).into()),
+                (Err(e), _) => return Err(e),
+            };
             if !(100..200).contains(&h.0) {
                 break h;
             }
@@ -367,24 +454,84 @@ impl Client {
                 return Err(Error::Protocol("unexpected protocol switch"));
             }
         };
-        if !request.anonymous {
-            let mut jar = self.cookies.lock().unwrap_or_else(|e| e.into_inner());
-            for (_, v) in headers.0.iter().filter(|h| h.0.eq_ignore_ascii_case("set-cookie")) {
-                jar.store(url, v);
-            }
-        }
+        c.0.get_ref().tcp().set_read_timeout(Some(READ_TIMEOUT))?;
         let (body, delimited) = read_body(&mut c.0, &request.method, status, &headers)?;
-        let keep = delimited && !headers.has_token("connection", "close")
+        let keep = sent.is_ok() && delimited && !headers.has_token("connection", "close")
             && (http11 || headers.has_token("connection", "keep-alive"));
         if keep && c.0.buffer().is_empty() {
-            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-            let list = idle.entry(origin.clone()).or_default();
-            if list.len() < 6 {
-                list.push(c);
-            }
+            // `Keep-Alive: timeout=5` tells how long it will be there.
+            let limit = headers.get("keep-alive").and_then(|k| {
+                let t = k.split([',', ';']).find_map(|p| p.trim().strip_prefix("timeout="))?;
+                t.trim().parse().ok().map(Duration::from_secs)
+            });
+            self.pool.give_back(origin, c, limit);
         }
-        Ok(Response { url: url.clone(), status, headers, body })
+        Ok((status, headers, body))
     }
+}
+
+fn is_timeout(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+}
+
+/// How a request looks to the cookies of its target.
+fn source(url: &Url, r: &Request) -> From {
+    match &r.referrer {
+        // Empty pages belong to the one that made them.
+        Some(p) if p.scheme != "about" && !cookies::same_site(p, url) => {
+            let harmless = matches!(r.method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE");
+            if r.navigation { From::Link(harmless) } else { From::OtherSite }
+        }
+        _ => From::SameSite,
+    }
+}
+
+fn authority(url: &Url) -> String {
+    match url.port {
+        Some(p) => format!("{}:{p}", url.host_str()),
+        None => url.host_str(),
+    }
+}
+
+fn has_length(r: &Request) -> bool {
+    !r.body.is_empty() || matches!(r.method.as_str(), "POST" | "PUT" | "PATCH")
+}
+
+/// The start of a request in HTTP/1.1.
+fn request_head(url: &Url, r: &Request, fields: &Fields) -> Vec<u8> {
+    let mut head = format!("{} {} HTTP/1.1\r\nHost: {}\r\n", r.method, url.request_target(), authority(url));
+    for (n, v) in fields {
+        head.push_str(&format!("{n}: {v}\r\n"));
+    }
+    if has_length(r) {
+        head.push_str(&format!("Content-Length: {}\r\n", r.body.len()));
+    }
+    head.push_str("\r\n");
+    head.into_bytes()
+}
+
+/// The fields of a request as HTTP/2 wants them (RFC 9113 §8.3.1).
+fn h2_fields(url: &Url, r: &Request, fields: &Fields) -> Fields {
+    let first = [(":method", r.method.clone()), (":authority", authority(url)), (":scheme", url.scheme.clone()), (":path", url.request_target())];
+    let mut out: Fields = first.map(|(k, v)| (k.to_string(), v)).to_vec();
+    for (n, v) in fields {
+        let n = n.to_ascii_lowercase();
+        match &*n {
+            "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" | "te" | "host" => {}
+            // One by one, most of them are the same in the next request.
+            "cookie" => out.extend(v.split("; ").map(|c| (n.clone(), c.to_string()))),
+            _ => out.push((n, v.trim().to_string())),
+        }
+    }
+    if has_length(r) {
+        out.push(("content-length".into(), r.body.len().to_string()));
+    }
+    out
+}
+
+/// Header bytes are UTF-8, or else Latin-1, which cannot fail.
+fn text_of(b: Vec<u8>) -> String {
+    String::from_utf8(b).unwrap_or_else(|e| e.into_bytes().iter().map(|&b| b as char).collect())
 }
 
 fn origin(url: &Url) -> Result<Origin, Error> {
@@ -445,11 +592,7 @@ fn read_head(r: &mut impl BufRead) -> Result<(u16, Headers, bool), Error> {
         if line.is_empty() {
             return Ok((code, headers, version != "HTTP/1.0"));
         }
-        let line = match String::from_utf8(line) {
-            Ok(s) => s,
-            // Fall back to Latin-1, which cannot fail.
-            Err(e) => e.into_bytes().iter().map(|&b| b as char).collect(),
-        };
+        let line = text_of(line);
         if line.starts_with([' ', '\t']) {
             // Obsolete line folding.
             if let Some(last) = headers.0.last_mut() {

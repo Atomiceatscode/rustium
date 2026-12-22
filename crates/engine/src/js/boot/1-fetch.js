@@ -675,9 +675,11 @@ const SAFE = new Set(['accept', 'accept-language', 'content-language', 'content-
 const EXPOSED = new Set(['cache-control', 'content-language', 'content-length', 'content-type', 'expires', 'last-modified', 'pragma']);
 const isSafe = ([n, v]) => SAFE.has(n) && v.length <= 128 && (n !== 'content-type' || /^\s*(application\/x-www-form-urlencoded|multipart\/form-data|text\/plain)\s*(;|$)/i.test(v));
 
+const CACHE_MODES = ['default', 'no-store', 'reload', 'no-cache', 'force-cache', 'only-if-cached'];
+
 /** One request with the rules that keep the data of other sites private.
  * Calls back with an error, or type, status, url, headers, bytes. */
-function load({ sync = false, parts, method, headers, body, mode = 'cors', credentials = 'same-origin', redirect = 'follow', background = true }, done) {
+function load({ sync = false, parts, method, headers, body, mode = 'cors', credentials = 'same-origin', redirect = 'follow', cache = 'default', background = true }, done) {
   let id = 0, stopped = false;
   const fail = (why) => { if (!stopped) done(why ?? 'Failed to fetch'); };
   const self = origin(), later = sync ? (f) => f() : queueMicrotask;
@@ -697,7 +699,7 @@ function load({ sync = false, parts, method, headers, body, mode = 'cors', crede
     extra.push(['sec-fetch-dest', 'empty'], ['sec-fetch-mode', mode], ['sec-fetch-site', cross ? 'cross-site' : 'same-origin']);
     const allowed = (h) => { const o = h.get('access-control-allow-origin'); return o === self || o === '*' && !cookies ? !cookies || h.get('access-control-allow-credentials') === 'true' : false; };
     const go = () => {
-      id = request(parts[HREF], method, [...list, ...extra].flat(), body, (cookies ? 0 : 1) | 2, (err, status, url, pairs, buffer) => {
+      id = request(parts[HREF], method, [...list, ...extra].flat(), body, (cookies ? 0 : 1) | 2 | CACHE_MODES.indexOf(cache) << 4, (err, status, url, pairs, buffer) => {
         if (stopped) return;
         if (err) return fail(err);
         const h = [];
