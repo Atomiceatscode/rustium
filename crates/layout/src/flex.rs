@@ -480,7 +480,7 @@ fn resolve_flexible(items: &mut [Item], space: f32, ax: Axes) {
             if i.frozen {
                 continue;
             }
-            i.main = (clamped * 64.0).round() / 64.0;
+            i.main = nearest_unit(clamped);
             i.frozen = violation.abs() < 0.001
                 || (violation > 0.0 && clamped > target)
                 || (violation < 0.0 && clamped < target);

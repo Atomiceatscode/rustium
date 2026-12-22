@@ -282,6 +282,12 @@ impl Stylist {
         decls.extend(important.into_iter().map(|i| i.1));
 
         let mut s = ComputedStyle::inherit_from(parent);
+        if let Some(lang) = e.attr("lang").or_else(|| e.attr("xml:lang")).filter(|_| pseudo.is_none()) {
+            let locale = Locale::from_tag(lang);
+            if locale != s.text.locale {
+                s.text_mut().locale = locale;
+            }
+        }
         self.apply_all(&mut s, &decls, &ApplyContext { parent, root_font_size: root_size, viewport: self.viewport, fonts });
         adjust(&mut s, parent, is_root);
         if s.appearance != Appearance::None {

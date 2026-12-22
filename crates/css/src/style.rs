@@ -198,6 +198,56 @@ pub enum SmallCaps {
     All,
 }
 
+/// Languages whose readers expect other default fonts, from `lang`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Locale {
+    #[default]
+    Other,
+    Japanese,
+    Korean,
+    SimplifiedChinese,
+    TraditionalChinese,
+    Arabic,
+    Urdu,
+    Devanagari,
+    /// Greek and languages in the Cyrillic script.
+    Greek,
+}
+
+impl Locale {
+    pub fn from_tag(tag: &str) -> Locale {
+        let tag = tag.trim().to_ascii_lowercase();
+        let mut parts = tag.split(['-', '_']);
+        let language = parts.next().unwrap_or("");
+        let rest: Vec<&str> = parts.collect();
+        for part in &rest {
+            match *part {
+                "hans" => return Locale::SimplifiedChinese,
+                "hant" => return Locale::TraditionalChinese,
+                "jpan" => return Locale::Japanese,
+                "kore" | "hang" => return Locale::Korean,
+                "arab" => return Locale::Arabic,
+                "deva" => return Locale::Devanagari,
+                "cyrl" | "grek" => return Locale::Greek,
+                "latn" => return Locale::Other,
+                _ => {}
+            }
+        }
+        match language {
+            "ja" => Locale::Japanese,
+            "ko" => Locale::Korean,
+            "zh" if rest.iter().any(|r| matches!(*r, "tw" | "hk" | "mo")) => Locale::TraditionalChinese,
+            "yue" => Locale::TraditionalChinese,
+            "zh" | "wuu" | "gan" | "hsn" | "hak" => Locale::SimplifiedChinese,
+            "ur" => Locale::Urdu,
+            "ar" | "fa" | "ckb" | "arz" | "ps" | "sd" | "ug" | "syr" => Locale::Arabic,
+            "hi" | "mr" | "ne" | "sa" | "mai" | "bho" => Locale::Devanagari,
+            "el" | "ru" | "uk" | "bg" | "sr" | "mk" | "be" | "mn" | "kk" | "ky" | "tg" | "tt" | "ba" | "cv" => Locale::Greek,
+            _ => Locale::Other,
+        }
+    }
+}
+
 /// The rarely used font properties.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FontOptions {
@@ -240,6 +290,7 @@ pub struct TextStyle {
     pub font_weight: u16,
     pub italic: bool,
     pub font_options: Rc<FontOptions>,
+    pub locale: Locale,
     pub line_height: LineHeight,
     pub text_align: TextAlign,
     pub text_indent: Lp,
@@ -497,6 +548,7 @@ impl Default for TextStyle {
             font_weight: 400,
             italic: false,
             font_options: Rc::default(),
+            locale: Locale::Other,
             line_height: LineHeight::Normal,
             text_align: TextAlign::Start,
             text_indent: Lp::ZERO,

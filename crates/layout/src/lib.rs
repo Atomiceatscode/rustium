@@ -326,6 +326,10 @@ pub(crate) fn unit(v: f32) -> f32 {
     (v * 64.0).trunc() / 64.0
 }
 
+pub(crate) fn nearest_unit(v: f32) -> f32 {
+    (v * 64.0).round() / 64.0
+}
+
 /// Rounds up to a multiple of 1/64 pixel, as the widths of text do.
 pub(crate) fn unit_up(v: f32) -> f32 {
     (v * 64.0 - 0.002).ceil() / 64.0

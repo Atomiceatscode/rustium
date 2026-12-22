@@ -206,8 +206,9 @@ impl Layouter<'_> {
     pub(crate) fn line_height(&mut self, s: &ComputedStyle) -> f32 {
         match s.text.line_height {
             LineHeight::Normal => self.fonts.metrics(&s.text).normal_line_height(),
-            LineHeight::Number(n) => unit(n * s.text.font_size),
-            LineHeight::Px(p) => unit(p),
+            // The font size is rounded to layout units before multiplying.
+            LineHeight::Number(n) => unit(n * nearest_unit(s.text.font_size)),
+            LineHeight::Px(p) => nearest_unit(p),
         }
     }
 

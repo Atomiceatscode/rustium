@@ -3,7 +3,7 @@
 //! Font files come from the system (via `fontdb`) and are shaped with
 //! `rustybuzz`. Text is shaped one word at a time and cached.
 
-use rustium_css::style::{FontOptions, SmallCaps, TextStyle};
+use rustium_css::style::{FontOptions, Locale, SmallCaps, TextStyle};
 use rustium_css::{FontSizes, FontUnits};
 use rustybuzz::ttf_parser::OutlineBuilder;
 use rustybuzz::{ttf_parser, UnicodeBuffer};
@@ -158,6 +158,7 @@ struct FamilyKey {
     size: u32,
     stretch: u32,
     variations: Vec<([u8; 4], u32)>,
+    locale: Locale,
 }
 
 pub struct FontContext {
@@ -173,7 +174,7 @@ pub struct FontContext {
     web: Vec<Rc<WebFont>>,
     web_version: u64,
     families: HashMap<FamilyKey, Rc<[FaceId]>>,
-    fallback: HashMap<(char, bool), Option<FaceId>>,
+    fallback: HashMap<(char, bool, Locale), Option<FaceId>>,
     shaped: HashMap<(FaceId, u32, u64, String), Rc<ShapedText>>,
 }
 
@@ -196,8 +197,34 @@ const FALLBACK_FAMILIES: &[&str] = &[
     "Noto Emoji",
 ];
 
+/// What the generic families stand for in languages with their own settings.
+fn local_families(name: &str, locale: Locale) -> Option<&'static [&'static str]> {
+    Some(match (locale, name) {
+        (Locale::Japanese, "serif" | "sans-serif") => &["Yu Gothic"],
+        (Locale::Japanese, "monospace") => &["MS Gothic"],
+        (Locale::Korean, "serif" | "sans-serif" | "monospace" | "cursive") => &["Malgun Gothic"],
+        (Locale::SimplifiedChinese, "serif") => &["SimSun"],
+        (Locale::SimplifiedChinese, "sans-serif" | "cursive") => &["Microsoft YaHei"],
+        (Locale::SimplifiedChinese, "monospace") => &["NSimSun"],
+        (Locale::TraditionalChinese, "serif" | "sans-serif" | "monospace" | "cursive") => &["Microsoft JhengHei"],
+        (Locale::Arabic | Locale::Urdu, "sans-serif") | (Locale::Urdu, "serif") => &["Segoe UI"],
+        (Locale::Devanagari, "serif" | "sans-serif") => &["Nirmala UI"],
+        (Locale::Arabic | Locale::Urdu | Locale::Greek, "monospace") => &["Courier New"],
+        _ => return None,
+    })
+}
+
 /// The fonts Chrome was seen to use for characters the page's fonts lack.
-fn fallback_families(c: char) -> &'static [&'static str] {
+fn fallback_families(c: char, locale: Locale) -> &'static [&'static str] {
+    if let 0x2e80..=0x30ff | 0x31f0..=0x9fff | 0xf900..=0xfaff | 0xff00..=0xffef | 0x20000..=0x3ffff = c as u32 {
+        match locale {
+            Locale::Japanese => return &["Yu Gothic", "Microsoft YaHei", "SimSun"],
+            Locale::Korean => return &["Malgun Gothic", "Yu Gothic", "Microsoft YaHei", "SimSun"],
+            Locale::SimplifiedChinese => return &["Microsoft YaHei", "Yu Gothic", "SimSun"],
+            Locale::TraditionalChinese => return &["Microsoft JhengHei", "Microsoft YaHei", "SimSun"],
+            _ => {}
+        }
+    }
     match c as u32 {
         0x0530..=0x05ff | 0x0600..=0x06ff => &["Arial", "Segoe UI"],
         0x0700..=0x074f | 0x10000..=0x13fff => &["Segoe UI Historic"],
@@ -225,8 +252,12 @@ fn fallback_families(c: char) -> &'static [&'static str] {
     }
 }
 
-fn generic_families(name: &str) -> Option<&'static [&'static str]> {
-    Some(match name.to_ascii_lowercase().as_str() {
+fn generic_families(name: &str, locale: Locale) -> Option<&'static [&'static str]> {
+    let name = name.to_ascii_lowercase();
+    if let Some(l) = local_families(&name, locale) {
+        return Some(l);
+    }
+    Some(match name.as_str() {
         "serif" | "ui-serif" => &["Times New Roman", "Liberation Serif", "Noto Serif", "DejaVu Serif"],
         "sans-serif" | "ui-sans-serif" => &["Arial", "Liberation Sans", "Noto Sans", "DejaVu Sans"],
         "monospace" | "ui-monospace" => &["Consolas", "Courier New", "Liberation Mono", "DejaVu Sans Mono"],
@@ -433,6 +464,7 @@ impl FontContext {
             size: s.font_size.to_bits(),
             stretch: options.stretch.to_bits(),
             variations: options.variations.iter().map(|v| (v.0, v.1.to_bits())).collect(),
+            locale: s.locale,
         };
         let want = &Want { weight: s.font_weight, italic: s.italic, size: s.font_size, options };
         if let Some(f) = self.families.get(&key) {
@@ -445,7 +477,7 @@ impl FontContext {
                 out.extend(web);
                 continue;
             }
-            match generic_families(name) {
+            match generic_families(name, s.locale) {
                 Some(g) => out.extend(g.iter().find_map(|n| self.query(n, want))),
                 None => out.extend(self.query(name, want)),
             }
@@ -470,11 +502,11 @@ impl FontContext {
         (l.ranges.is_empty() || l.ranges.iter().any(|r| (r.0..=r.1).contains(&c32))) && l.face.glyph_index(c).is_some()
     }
 
-    fn face_for_char(&mut self, faces: &[FaceId], c: char, bold: bool) -> Option<FaceId> {
+    fn face_for_char(&mut self, faces: &[FaceId], c: char, bold: bool, locale: Locale) -> Option<FaceId> {
         if let Some(&f) = faces.iter().find(|&&f| self.covers(f, c)) {
             return Some(f);
         }
-        if let Some(&f) = self.fallback.get(&(c, bold)) {
+        if let Some(&f) = self.fallback.get(&(c, bold, locale)) {
             return f;
         }
         // Private characters mean nothing in another font.
@@ -483,13 +515,13 @@ impl FontContext {
         }
         let want = Want::plain(if bold { 700 } else { 400 });
         let mut found = None;
-        for name in fallback_families(c).iter().chain(FALLBACK_FAMILIES) {
+        for name in fallback_families(c, locale).iter().chain(FALLBACK_FAMILIES) {
             if let Some(f) = self.query(name, &want).filter(|&f| self.covers(f, c)) {
                 found = Some(f);
                 break;
             }
         }
-        self.fallback.insert((c, bold), found);
+        self.fallback.insert((c, bold, locale), found);
         found
     }
 
@@ -614,7 +646,7 @@ impl FontContext {
             let sticky = matches!(c, ' ' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{ad}' | '\u{fe00}'..='\u{fe0f}');
             let face = match run_face {
                 Some(f) if sticky => Some(f),
-                _ => self.face_for_char(&faces, c, bold).or(faces.first().copied()),
+                _ => self.face_for_char(&faces, c, bold, s.locale).or(faces.first().copied()),
             };
             if face != run_face && !run.is_empty() {
                 self.shape_run(&run, run_face, s, size, out, start);
