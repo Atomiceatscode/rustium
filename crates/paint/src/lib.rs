@@ -11,7 +11,7 @@ mod svg;
 pub use bitmap::Bitmap;
 pub use blend::Operator;
 pub use canvas::{Bounds, Canvas, Clip, Matrix, Path, Pixel, Rect};
-pub use svg::{render_document as render_svg, Stroke};
+pub use svg::{path_lines, render_document as render_svg, Stroke};
 
 use bitmap::{GradientPaint, GradientShape, ImagePaint};
 use canvas::{premultiply, Mask, Paint, PathBuilder};

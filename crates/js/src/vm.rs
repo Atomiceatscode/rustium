@@ -204,6 +204,8 @@ pub struct Vm {
     pub(crate) pc: usize,
     /// The current realm.
     pub realm: u32,
+    /// Scripts of the program itself, by where their text is.
+    internal: FastMap<usize, (Rc<Func>, Rc<Unit>, Rc<Code>)>,
     /// All realms if there are several. The current one's place holds nothing
     /// of value.
     pub parked: Vec<Realm>,
@@ -281,6 +283,7 @@ impl Vm {
             tries: Vec::new(),
             pc: 0,
             realm: 0,
+            internal: FastMap::default(),
             parked: Vec::new(),
             caller: 0,
             intrinsics: vec![object; INTRINSICS],
@@ -1111,6 +1114,38 @@ impl Vm {
             c.code = Some(code);
         }
         Ok(f)
+    }
+
+    /// Runs a script of the program itself. It is compiled only once, however
+    /// many realms run it.
+    pub fn run_internal(&mut self, text: &'static str, url: &str) -> Res {
+        let key = text.as_ptr() as usize;
+        let known = self.internal.get(&key).cloned();
+        let mark = self.mark();
+        let f = match known {
+            Some((func, unit, code)) => {
+                let name = self.atom_value(a::EMPTY);
+                let f = self.new_closure(func, unit, name, NO_ENV);
+                if let Kind::Closure(c) = &mut self.heap[f].kind {
+                    c.code = Some(code);
+                }
+                Ok(f)
+            }
+            None => {
+                let f = self.compile_script(Vm::new_source(text, url, 1));
+                if let Ok(Kind::Closure(c)) = f.as_ref().map(|&f| &self.heap[f].kind) {
+                    if let Some(code) = &c.code {
+                        self.internal.insert(key, (c.func.clone(), c.unit.clone(), code.clone()));
+                    }
+                }
+                f
+            }
+        };
+        let r = f.and_then(|f| self.call(Value::Obj(f), Value::Obj(self.global_this), &[]));
+        self.release(mark);
+        let (Ok(v) | Err(v)) = r;
+        self.keep(v);
+        r
     }
 
     /// Runs a classic script and gives the value of its last statement.

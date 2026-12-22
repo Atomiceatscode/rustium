@@ -198,6 +198,19 @@ pub(crate) struct Outline {
     pub tolerance: f32,
 }
 
+/// The points along the subpaths of path data.
+pub fn path_lines(d: &str) -> Vec<Vec<(f32, f32)>> {
+    let mut o = Outline { lines: Vec::new(), tolerance: 0.001 };
+    o.path_data(d);
+    let close = |mut l: Line| {
+        if l.closed && l.points.first() != l.points.last() {
+            l.points.push(l.points[0]);
+        }
+        l.points
+    };
+    o.lines.into_iter().map(close).collect()
+}
+
 impl Outline {
     fn builder(&self) -> PathBuilder {
         PathBuilder::new(self.tolerance)

@@ -398,6 +398,17 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         }),
         M::Fn("scrollTo", 0, |vm, _, args| scroll_page(vm, args, false)),
         M::Fn("scrollBy", 0, |vm, _, args| scroll_page(vm, args, true)),
+        // The lines that path data stands for.
+        M::Fn("pathLines", 1, |vm, _, args| {
+            let d = text(vm, args, 0)?;
+            let mut out = Vec::new();
+            for l in rustium_paint::path_lines(&d) {
+                let l = l.into_iter().flat_map(|(x, y)| [Value::Num(x as f64), Value::Num(y as f64)]).collect();
+                let l = vm.new_array(l);
+                out.push(Value::Obj(l));
+            }
+            Ok(Value::Obj(vm.new_array(out)))
+        }),
         // Width, height, scale, whether dark, scroll position.
         M::Fn("viewport", 0, |vm, _, _| {
             let core = core(vm);
@@ -646,20 +657,6 @@ pub(super) const DEFS: &[Def] = &[
             size!("offsetWidth", offset_size, 0),
             size!("offsetHeight", offset_size, 1),
         ],
-    },
-    Def {
-        class: c::SVG_GRAPHICS,
-        ctor: None,
-        members: &[M::Fn("getBBox", 0, |vm, this, _| {
-            let n = element(vm, this)?;
-            let core_ = core(vm);
-            let r = client_rect(core_, n).unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
-            // Relative to the drawing that it is in.
-            let svg = std::iter::successors(core_.doc.parent(n), |&p| core_.doc.parent(p))
-                .find(|&p| core_.doc.element(p).is_some_and(|e| e.name == "svg"));
-            let o = svg.and_then(|s| client_rect(core_, s)).map_or((0.0, 0.0), |r| (r.x0, r.y0));
-            Ok(new_rect(vm, Rect::new(r.x0 - o.0, r.y0 - o.1, r.w(), r.h())))
-        })],
     },
 ];
 

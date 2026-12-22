@@ -847,6 +847,11 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             }
         }),
         // The address of a document that is not shown, or a new one for it.
+        // A list of the nodes that are given.
+        M::Fn("nodeList", 0, |vm, _, args| {
+            let nodes = (0..args.len()).map(|i| node_arg(vm, args, i)).collect::<Res<Vec<_>>>()?;
+            Ok(super::collection::node_list(vm, nodes))
+        }),
         M::Fn("documentUrl", 1, |vm, _, args| {
             let d = node_arg(vm, args, 0)?;
             if arg(args, 1).is_undefined() {

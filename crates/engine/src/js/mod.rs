@@ -573,6 +573,7 @@ const BOOT: &str = concat!(
     include_str!("boot/2-window.js"),
     include_str!("boot/2-canvas.js"),
     include_str!("boot/3-dom.js"),
+    include_str!("boot/4-svg.js"),
 );
 
 /// Gives a new world the interfaces of the web.
@@ -645,7 +646,7 @@ pub(crate) fn install(vm: &mut Vm) {
     css::natives(vm, natives);
     geometry::natives(vm, natives);
     canvas::natives(vm, natives);
-    match vm.run_script(BOOT, "internal:boot.js") {
+    match vm.run_internal(BOOT, "internal:boot.js") {
         Ok(boot) => {
             let g = Value::Obj(vm.global);
             if let Err(e) = vm.call(boot, Value::Undefined, &[Value::Obj(natives), g]) {

@@ -937,4 +937,3 @@ class XPathEvaluator {
   evaluate(e, c, r, t = 0) { return evaluateXPath(`${e}`, c, r, t); } createExpression(e, r) { return document.createExpression(e, r); } createNSResolver(n) { return n; }
 }
 expose('XPathEvaluator', XPathEvaluator);
-})

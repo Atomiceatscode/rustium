@@ -2,11 +2,14 @@
 
 const val = (v, d = 0) => v === undefined ? d : Number(v);
 const pointData = new WeakMap();
+// Points and matrices that stand for part of something else tell it when they change.
+const watched = new WeakMap();
+const watch = (o, f) => { if (f) watched.set(o, f); else watched.delete(o); };
 const numeric = (cls, data, names, writable) => {
   const members = {};
   names.forEach((n, i) => Object.defineProperty(members, n, {
     get() { const d = data.get(this); if (!d) throw new TypeError('Illegal invocation'); return d[i]; },
-    set: writable ? function (v) { data.get(this)[i] = Number(v); } : undefined, enumerable: true, configurable: true,
+    set: writable ? function (v) { data.get(this)[i] = Number(v); watched.get(this)?.(this); } : undefined, enumerable: true, configurable: true,
   }));
   extend(cls.prototype, members);
 };
@@ -142,7 +145,7 @@ const parts = (o) => { const d = matrixData.get(o); return [d.m, d.flat]; };
     const o = {};
     const add = (n, i) => Object.defineProperty(o, n, {
       get() { const d = matrixData.get(this); if (!d) throw new TypeError('Illegal invocation'); return d.m[i]; },
-      set: writable ? function (v) { const d = matrixData.get(this); d.m[i] = Number(v); if (!(n in FLAT) && ![0, 1, 4, 5, 12, 13].includes(i) && d.m[i] !== IDENTITY[i]) d.flat = false; } : undefined, enumerable: true, configurable: true,
+      set: writable ? function (v) { const d = matrixData.get(this); d.m[i] = Number(v); if (!(n in FLAT) && ![0, 1, 4, 5, 12, 13].includes(i) && d.m[i] !== IDENTITY[i]) d.flat = false; watched.get(this)?.(this); } : undefined, enumerable: true, configurable: true,
     });
     NAMES16.forEach(add);
     for (const k in FLAT) add(k, FLAT[k]);
