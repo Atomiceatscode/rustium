@@ -1,0 +1,127 @@
+/* User agent stylesheet, from the HTML Standard §15 "Rendering".
+   Features the engine lacks (bidi, appearance, counters) are omitted. */
+
+area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp,
+script, style, template, title, source, track { display: none; }
+[hidden]:not([hidden=until-found i]) { display: none; }
+input[type=hidden i] { display: none !important; }
+
+html, body { display: block; }
+body { margin: 8px; }
+
+address, blockquote, center, dialog, div, figure, figcaption, footer, form, header, hr,
+legend, listing, main, p, plaintext, pre, search, xmp, article, aside, h1, h2, h3, h4, h5, h6,
+hgroup, nav, section, details, summary, optgroup, option, fieldset, dir, dd, dl, dt, menu, ol, ul {
+  display: block;
+}
+blockquote, figure, listing, p, plaintext, pre, xmp { margin-block: 1em; }
+blockquote, figure { margin-inline: 40px; }
+address { font-style: italic; }
+listing, plaintext, pre, xmp { font-family: monospace; font-size: 13px; white-space: pre; }
+dialog:not([open]) { display: none; }
+dialog {
+  position: absolute; inset-inline: 0; width: fit-content; height: fit-content;
+  margin: auto; border: solid; padding: 1em; background-color: white; color: black;
+}
+[popover]:not(:popover-open) { display: none; }
+slot { display: contents; }
+
+cite, dfn, em, i, var { font-style: italic; }
+b, strong { font-weight: bolder; }
+code, kbd, samp, tt { font-family: monospace; font-size: 13px; }
+pre code, pre kbd, pre samp, pre tt { font-size: inherit; }
+big { font-size: larger; }
+small { font-size: smaller; }
+sub { vertical-align: sub; }
+sup { vertical-align: super; }
+sub, sup { line-height: normal; font-size: smaller; }
+:link { color: #0000ee; text-decoration: underline; cursor: pointer; }
+mark { background: yellow; color: black; }
+abbr[title], acronym[title] { text-decoration: dotted underline; }
+ins, u { text-decoration: underline; }
+del, s, strike { text-decoration: line-through; }
+q::before { content: open-quote; }
+q::after { content: close-quote; }
+nobr { white-space: nowrap; }
+
+h1, h2, h3, h4, h5, h6 { font-weight: bold; }
+h1 { margin-block: 0.67em; font-size: 2em; }
+h2 { margin-block: 0.83em; font-size: 1.5em; }
+h3 { margin-block: 1em; font-size: 1.17em; }
+h4 { margin-block: 1.33em; font-size: 1em; }
+h5 { margin-block: 1.67em; font-size: 0.83em; }
+h6 { margin-block: 2.33em; font-size: 0.67em; }
+
+li { display: list-item; text-align: match-parent; }
+dir, dl, menu, ol, ul { margin-block: 1em; }
+:is(dir, dl, menu, ol, ul) :is(dir, dl, menu, ol, ul) { margin-block: 0; }
+dd { margin-inline-start: 40px; }
+dir, menu, ol, ul { padding-inline-start: 40px; }
+ol { list-style-type: decimal; }
+dir, menu, ul { list-style-type: disc; }
+:is(dir, menu, ol, ul) :is(dir, menu, ul) { list-style-type: circle; }
+:is(dir, menu, ol, ul) :is(dir, menu, ol, ul) :is(dir, menu, ul) { list-style-type: square; }
+
+table { display: table; box-sizing: border-box; border-spacing: 2px; border-collapse: separate; text-indent: initial; }
+caption { display: table-caption; text-align: center; }
+colgroup { display: table-column-group; }
+col { display: table-column; }
+thead { display: table-header-group; }
+tbody { display: table-row-group; }
+tfoot { display: table-footer-group; }
+tr { display: table-row; }
+td, th { display: table-cell; padding: 1px; }
+th { font-weight: bold; text-align: center; }
+thead, tbody, tfoot, table > tr { vertical-align: middle; }
+tr, td, th { vertical-align: inherit; }
+thead, tbody, tfoot, tr { border-color: inherit; }
+:is(table, thead, tbody, tfoot, tr) > form { display: none !important; }
+
+input, select, button, textarea {
+  display: inline-block; letter-spacing: initial; word-spacing: initial; line-height: initial;
+  text-transform: initial; text-indent: initial; text-align: initial; box-sizing: border-box;
+  font: 13.3333px Arial, sans-serif; color: black; background: white;
+  border: 1px solid #767676; padding: 1px 2px;
+}
+input, textarea { cursor: text; border-radius: 2px; }
+input { width: 169px; height: 21px; overflow: hidden; white-space: pre; }
+textarea { white-space: pre-wrap; font-family: monospace; padding: 2px; width: 182px; height: 36px; overflow: auto; }
+button, input:is([type=button i], [type=submit i], [type=reset i]) {
+  text-align: center; background: #efefef; padding: 1px 6px; border-radius: 3px; cursor: default;
+  width: auto; height: auto;
+}
+button { align-content: center; }
+select { white-space: pre; padding: 1px 22px 1px 4px; border-radius: 3px; cursor: default; }
+select option, select optgroup { display: none; }
+input:is([type=checkbox i], [type=radio i]) {
+  width: 13px; height: 13px; padding: 0; margin: 3px 3px 3px 4px; cursor: default;
+}
+input[type=radio i] { border-radius: 50%; margin: 3px 3px 0 5px; }
+input[type=range i], input[type=color i], input[type=file i] { cursor: default; }
+input[type=image i] { width: auto; height: auto; border: 0; padding: 0; background: none; }
+:is(input, select, button, textarea):disabled { color: #757575; background: #f0f0f0; border-color: #c5c5c5; }
+
+hr {
+  color: gray; border-style: inset; border-width: 1px; margin-block: 0.5em; margin-inline: auto; overflow: hidden;
+}
+fieldset {
+  margin-inline: 2px; border: groove 2px #c0c0c0; padding-block: 0.35em 0.625em; padding-inline: 0.75em;
+}
+legend { padding-inline: 2px; width: fit-content; }
+
+iframe { border: 2px inset; width: 300px; height: 150px; }
+video, canvas, object, embed { width: 300px; height: 150px; }
+object, embed { width: auto; height: auto; }
+video { object-fit: contain; background: black; }
+audio:not([controls]) { display: none; }
+svg:not([width]) { width: 300px; }
+svg:not([height]) { height: 150px; }
+img, svg, video, canvas, iframe { overflow: hidden; }
+
+details > summary:first-of-type { display: list-item; list-style: disc inside; cursor: default; }
+details:not([open]) > :not(summary:first-of-type) { display: none; }
+center { text-align: -webkit-center; }
+marquee { display: inline-block; }
+meter, progress { display: inline-block; width: 160px; height: 16px; background: #e6e6e6; border: 1px solid #b0b0b0; box-sizing: border-box; }
+ruby, rt { display: inline; }
+rt { font-size: 50%; }

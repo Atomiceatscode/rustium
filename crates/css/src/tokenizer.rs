@@ -1,0 +1,354 @@
+//! CSS tokenizer (CSS Syntax Module Level 3, §4).
+
+use std::rc::Rc;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Token {
+    Ident(Rc<str>),
+    Function(Rc<str>),
+    AtKeyword(Rc<str>),
+    /// The flag is true when the hash is a valid identifier (an ID selector).
+    Hash(Rc<str>, bool),
+    String(Rc<str>),
+    BadString,
+    Url(Rc<str>),
+    BadUrl,
+    Delim(char),
+    Number(f32),
+    Percentage(f32),
+    Dimension(f32, Rc<str>),
+    Whitespace,
+    Cdo,
+    Cdc,
+    Colon,
+    Semicolon,
+    Comma,
+    OpenSquare,
+    CloseSquare,
+    OpenParen,
+    CloseParen,
+    OpenCurly,
+    CloseCurly,
+}
+
+impl Token {
+    pub fn is_ident(&self, name: &str) -> bool {
+        matches!(self, Token::Ident(i) if i.eq_ignore_ascii_case(name))
+    }
+    /// The token that closes this one, for blocks and functions.
+    pub fn closer(&self) -> Option<Token> {
+        match self {
+            Token::OpenCurly => Some(Token::CloseCurly),
+            Token::OpenSquare => Some(Token::CloseSquare),
+            Token::OpenParen | Token::Function(_) => Some(Token::CloseParen),
+            _ => None,
+        }
+    }
+}
+
+fn is_ident_start(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_' || c >= '\u{80}'
+}
+fn is_ident_char(c: char) -> bool {
+    is_ident_start(c) || c.is_ascii_digit() || c == '-'
+}
+fn is_ws(c: char) -> bool {
+    matches!(c, '\n' | '\t' | ' ')
+}
+
+struct Tokenizer {
+    s: Vec<char>,
+    p: usize,
+}
+
+pub fn tokenize(input: &str) -> Vec<Token> {
+    let mut s = Vec::with_capacity(input.len());
+    let mut it = input.chars().peekable();
+    while let Some(c) = it.next() {
+        s.push(match c {
+            '\r' => {
+                it.next_if_eq(&'\n');
+                '\n'
+            }
+            '\x0c' => '\n',
+            '\0' => '\u{fffd}',
+            c => c,
+        });
+    }
+    let mut t = Tokenizer { s, p: 0 };
+    let mut out = Vec::new();
+    while let Some(tok) = t.next() {
+        out.push(tok);
+    }
+    out
+}
+
+impl Tokenizer {
+    fn peek(&self, n: usize) -> Option<char> {
+        self.s.get(self.p + n).copied()
+    }
+    fn valid_escape(&self, n: usize) -> bool {
+        self.peek(n) == Some('\\') && self.peek(n + 1).is_some_and(|c| c != '\n')
+    }
+    fn starts_ident(&self, n: usize) -> bool {
+        match self.peek(n) {
+            Some('-') => {
+                self.peek(n + 1).is_some_and(|c| is_ident_start(c) || c == '-') || self.valid_escape(n + 1)
+            }
+            Some('\\') => self.valid_escape(n),
+            Some(c) => is_ident_start(c),
+            None => false,
+        }
+    }
+    fn starts_number(&self) -> bool {
+        let digit = |n| self.peek(n).is_some_and(|c| c.is_ascii_digit());
+        match self.peek(0) {
+            Some('+' | '-') => digit(1) || (self.peek(1) == Some('.') && digit(2)),
+            Some('.') => digit(1),
+            _ => digit(0),
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.peek(0).is_some_and(is_ws) {
+            self.p += 1;
+        }
+    }
+
+    fn escape(&mut self) -> char {
+        // The backslash has been consumed.
+        let Some(c) = self.peek(0) else { return '\u{fffd}' };
+        if !c.is_ascii_hexdigit() {
+            self.p += 1;
+            return c;
+        }
+        let mut v = 0;
+        for _ in 0..6 {
+            let Some(d) = self.peek(0).and_then(|c| c.to_digit(16)) else { break };
+            v = v * 16 + d;
+            self.p += 1;
+        }
+        if self.peek(0).is_some_and(is_ws) {
+            self.p += 1;
+        }
+        char::from_u32(v).filter(|&c| c != '\0').unwrap_or('\u{fffd}')
+    }
+
+    fn ident(&mut self) -> String {
+        let mut out = String::new();
+        loop {
+            match self.peek(0) {
+                Some(c) if is_ident_char(c) => {
+                    out.push(c);
+                    self.p += 1;
+                }
+                Some('\\') if self.valid_escape(0) => {
+                    self.p += 1;
+                    out.push(self.escape());
+                }
+                _ => return out,
+            }
+        }
+    }
+
+    fn number(&mut self) -> f32 {
+        let start = self.p;
+        if matches!(self.peek(0), Some('+' | '-')) {
+            self.p += 1;
+        }
+        let digits = |t: &mut Self| {
+            while t.peek(0).is_some_and(|c| c.is_ascii_digit()) {
+                t.p += 1;
+            }
+        };
+        digits(self);
+        if self.peek(0) == Some('.') && self.peek(1).is_some_and(|c| c.is_ascii_digit()) {
+            self.p += 1;
+            digits(self);
+        }
+        if matches!(self.peek(0), Some('e' | 'E')) {
+            let sign = matches!(self.peek(1), Some('+' | '-')) as usize;
+            if self.peek(1 + sign).is_some_and(|c| c.is_ascii_digit()) {
+                self.p += 1 + sign;
+                digits(self);
+            }
+        }
+        self.s[start..self.p].iter().collect::<String>().parse().unwrap_or(0.0)
+    }
+
+    fn string(&mut self, quote: char) -> Token {
+        let mut out = String::new();
+        loop {
+            match self.peek(0) {
+                None => break,
+                Some(c) if c == quote => {
+                    self.p += 1;
+                    break;
+                }
+                Some('\n') => return Token::BadString,
+                Some('\\') => {
+                    self.p += 1;
+                    match self.peek(0) {
+                        None => {}
+                        Some('\n') => self.p += 1,
+                        Some(_) => out.push(self.escape()),
+                    }
+                }
+                Some(c) => {
+                    out.push(c);
+                    self.p += 1;
+                }
+            }
+        }
+        Token::String(out.into())
+    }
+
+    fn url(&mut self) -> Token {
+        let mut out = String::new();
+        self.skip_ws();
+        loop {
+            match self.peek(0) {
+                None => break,
+                Some(')') => {
+                    self.p += 1;
+                    break;
+                }
+                Some(c) if is_ws(c) => {
+                    self.skip_ws();
+                    if !matches!(self.peek(0), None | Some(')')) {
+                        return self.bad_url();
+                    }
+                }
+                Some('"' | '\'' | '(') => return self.bad_url(),
+                Some('\\') => {
+                    if !self.valid_escape(0) {
+                        return self.bad_url();
+                    }
+                    self.p += 1;
+                    out.push(self.escape());
+                }
+                Some(c) => {
+                    out.push(c);
+                    self.p += 1;
+                }
+            }
+        }
+        Token::Url(out.into())
+    }
+
+    fn bad_url(&mut self) -> Token {
+        while let Some(c) = self.peek(0) {
+            if self.valid_escape(0) {
+                self.p += 1;
+                self.escape();
+                continue;
+            }
+            self.p += 1;
+            if c == ')' {
+                break;
+            }
+        }
+        Token::BadUrl
+    }
+
+    fn next(&mut self) -> Option<Token> {
+        while self.peek(0) == Some('/') && self.peek(1) == Some('*') {
+            self.p += 2;
+            while self.p < self.s.len() && !(self.peek(0) == Some('*') && self.peek(1) == Some('/')) {
+                self.p += 1;
+            }
+            self.p = (self.p + 2).min(self.s.len());
+        }
+        let c = self.peek(0)?;
+        if is_ws(c) {
+            self.skip_ws();
+            return Some(Token::Whitespace);
+        }
+        if self.starts_number() {
+            let v = self.number();
+            return Some(if self.starts_ident(0) {
+                Token::Dimension(v, self.ident().to_ascii_lowercase().into())
+            } else if self.peek(0) == Some('%') {
+                self.p += 1;
+                Token::Percentage(v)
+            } else {
+                Token::Number(v)
+            });
+        }
+        if c == '-' && self.peek(1) == Some('-') && self.peek(2) == Some('>') {
+            self.p += 3;
+            return Some(Token::Cdc);
+        }
+        if self.starts_ident(0) {
+            let name = self.ident();
+            if self.peek(0) != Some('(') {
+                return Some(Token::Ident(name.into()));
+            }
+            self.p += 1;
+            if name.eq_ignore_ascii_case("url") {
+                let mut n = 0;
+                while self.peek(n).is_some_and(is_ws) {
+                    n += 1;
+                }
+                if !matches!(self.peek(n), Some('"' | '\'')) {
+                    return Some(self.url());
+                }
+            }
+            return Some(Token::Function(name.to_ascii_lowercase().into()));
+        }
+        self.p += 1;
+        Some(match c {
+            '"' | '\'' => self.string(c),
+            '#' if self.peek(0).is_some_and(is_ident_char) || self.valid_escape(0) => {
+                let id = self.starts_ident(0);
+                Token::Hash(self.ident().into(), id)
+            }
+            '@' if self.starts_ident(0) => Token::AtKeyword(self.ident().to_ascii_lowercase().into()),
+            '<' if self.peek(0) == Some('!') && self.peek(1) == Some('-') && self.peek(2) == Some('-') => {
+                self.p += 3;
+                Token::Cdo
+            }
+            '(' => Token::OpenParen,
+            ')' => Token::CloseParen,
+            '[' => Token::OpenSquare,
+            ']' => Token::CloseSquare,
+            '{' => Token::OpenCurly,
+            '}' => Token::CloseCurly,
+            ',' => Token::Comma,
+            ':' => Token::Colon,
+            ';' => Token::Semicolon,
+            c => Token::Delim(c),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens() {
+        use Token::*;
+        assert_eq!(
+            tokenize("a-b#1x .5e1px/**/50% url( x.png ) url('q') @media -->--x\\31 "),
+            vec![
+                Ident("a-b".into()),
+                Hash("1x".into(), false),
+                Whitespace,
+                Dimension(5.0, "px".into()),
+                Percentage(50.0),
+                Whitespace,
+                Url("x.png".into()),
+                Whitespace,
+                Function("url".into()),
+                String("q".into()),
+                CloseParen,
+                Whitespace,
+                AtKeyword("media".into()),
+                Whitespace,
+                Cdc,
+                Ident("--x1".into()),
+            ]
+        );
+    }
+}

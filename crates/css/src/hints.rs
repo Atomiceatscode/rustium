@@ -1,0 +1,255 @@
+//! Presentational hints: legacy HTML attributes that map to CSS
+//! (HTML Standard §15, "Rendering").
+
+use crate::parser::{parse_declarations, Declaration};
+use crate::values::{hex_color, named_color, Color};
+use rustium_dom::{Document, Element, NodeId};
+use std::fmt::Write;
+
+pub fn presentational_hints(doc: &Document, n: NodeId, e: &Element) -> Vec<Declaration> {
+    if e.attrs.is_empty() && !matches!(e.name.as_str(), "td" | "th") {
+        return Vec::new();
+    }
+    let mut css = String::new();
+    let name = e.name.as_str();
+    let mut color = |prop: &str, attr: &str| {
+        if let Some(c) = e.attr(attr).and_then(legacy_color) {
+            let _ = write!(css, "{prop}:rgb({} {} {});", c.r, c.g, c.b);
+        }
+    };
+    match name {
+        "body" => {
+            color("background-color", "bgcolor");
+            color("color", "text");
+        }
+        "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" | "marquee" => {
+            color("background-color", "bgcolor")
+        }
+        "font" => color("color", "color"),
+        "hr" => color("color", "color"),
+        _ => {}
+    }
+
+    let mut dimension = |prop: &str, attr: &str| {
+        if let Some(d) = e.attr(attr).and_then(parse_dimension) {
+            let _ = write!(css, "{prop}:{d};");
+        }
+    };
+    match name {
+        "table" | "td" | "th" | "col" | "colgroup" | "hr" => {
+            dimension("width", "width");
+            dimension("height", "height");
+        }
+        "tr" | "thead" | "tbody" | "tfoot" => dimension("height", "height"),
+        "img" | "iframe" | "video" | "canvas" | "object" | "embed" | "svg" | "source" => {
+            dimension("width", "width");
+            dimension("height", "height");
+        }
+        "input" if e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("image")) => {
+            dimension("width", "width");
+            dimension("height", "height");
+        }
+        "body" => {
+            for (attr, sides) in [
+                ("marginwidth", ["margin-left", "margin-right"]),
+                ("leftmargin", ["margin-left", "margin-right"]),
+                ("marginheight", ["margin-top", "margin-bottom"]),
+                ("topmargin", ["margin-top", "margin-bottom"]),
+            ] {
+                sides.iter().for_each(|s| dimension(s, attr));
+            }
+        }
+        _ => {}
+    }
+    if matches!(name, "img" | "video") {
+        // The attributes also give the aspect ratio while the image loads.
+        let num = |a: &str| e.attr(a).and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| *v > 0.0);
+        if let (Some(w), Some(h)) = (num("width"), num("height")) {
+            let _ = write!(css, "aspect-ratio:auto {w}/{h};");
+        }
+        for (attr, a, b) in [("hspace", "margin-left", "margin-right"), ("vspace", "margin-top", "margin-bottom")] {
+            if let Some(d) = e.attr(attr).and_then(parse_dimension) {
+                let _ = write!(css, "{a}:{d};{b}:{d};");
+            }
+        }
+        if let Some(b) = e.attr("border").and_then(parse_dimension) {
+            let _ = write!(css, "border:{b} solid;");
+        }
+    }
+
+    if let Some(align) = e.attr("align").map(|a| a.to_ascii_lowercase()) {
+        let align = align.trim();
+        match name {
+            "table" | "img" | "iframe" | "object" | "embed" => match align {
+                "left" | "right" => drop(write!(css, "float:{align};")),
+                "center" if name == "table" => css.push_str("margin-left:auto;margin-right:auto;"),
+                "middle" | "absmiddle" => css.push_str("vertical-align:middle;"),
+                "top" | "texttop" => css.push_str("vertical-align:top;"),
+                "bottom" | "baseline" => css.push_str("vertical-align:baseline;"),
+                _ => {}
+            },
+            "hr" => match align {
+                "left" => css.push_str("margin-left:0;margin-right:auto;"),
+                "right" => css.push_str("margin-left:auto;margin-right:0;"),
+                _ => {}
+            },
+            _ => match align {
+                "center" | "middle" => css.push_str("text-align:-webkit-center;"),
+                "right" => css.push_str("text-align:-webkit-right;"),
+                "left" | "justify" => drop(write!(css, "text-align:{align};")),
+                _ => {}
+            },
+        }
+    }
+    if let Some(v @ ("top" | "middle" | "bottom" | "baseline")) =
+        e.attr("valign").map(|v| v.to_ascii_lowercase()).as_deref()
+    {
+        let _ = write!(css, "vertical-align:{v};");
+    }
+
+    match name {
+        "table" => {
+            if let Some(b) = e.attr("border") {
+                let w = b.trim().parse::<u32>().unwrap_or(1);
+                let _ = write!(css, "border:{w}px outset gray;");
+            }
+            if let Some(s) = e.attr("cellspacing").and_then(parse_dimension) {
+                let _ = write!(css, "border-spacing:{s};");
+            }
+        }
+        "td" | "th" => {
+            if e.attr("nowrap").is_some() {
+                css.push_str("white-space:nowrap;");
+            }
+            // Cell padding and borders come from attributes on the table.
+            let mut p = doc.parent(n);
+            while let Some(a) = p {
+                if doc.is_html(a, "table") {
+                    break;
+                }
+                p = doc.parent(a);
+            }
+            if let Some(t) = p.and_then(|p| doc.element(p)) {
+                if let Some(d) = t.attr("cellpadding").and_then(parse_dimension) {
+                    let _ = write!(css, "padding:{d};");
+                }
+                if t.attr("border").is_some_and(|b| b.trim() != "0") {
+                    css.push_str("border:1px inset gray;");
+                }
+            }
+        }
+        "font" => {
+            if let Some(size) = e.attr("size").and_then(font_size) {
+                let _ = write!(css, "font-size:{size};");
+            }
+            if let Some(face) = e.attr("face") {
+                let _ = write!(css, "font-family:{};", face.replace([';', '{', '}'], ""));
+            }
+        }
+        "ol" | "ul" | "li" => {
+            if let Some(t) = e.attr("type") {
+                let kw = match t {
+                    "1" => "decimal",
+                    "a" => "lower-alpha",
+                    "A" => "upper-alpha",
+                    "i" => "lower-roman",
+                    "I" => "upper-roman",
+                    t if t.eq_ignore_ascii_case("disc") => "disc",
+                    t if t.eq_ignore_ascii_case("circle") => "circle",
+                    t if t.eq_ignore_ascii_case("square") => "square",
+                    t if t.eq_ignore_ascii_case("none") => "none",
+                    _ => "",
+                };
+                if !kw.is_empty() {
+                    let _ = write!(css, "list-style-type:{kw};");
+                }
+            }
+        }
+        "br" => match e.attr("clear").map(|c| c.to_ascii_lowercase()).as_deref() {
+            Some("all" | "both") => css.push_str("clear:both;"),
+            Some(c @ ("left" | "right")) => drop(write!(css, "clear:{c};")),
+            _ => {}
+        },
+        "hr" => {
+            if let Some(s) = e.attr("size").and_then(|s| s.trim().parse::<u32>().ok()) {
+                let _ = write!(css, "height:{}px;", s.saturating_sub(2));
+            }
+        }
+        "textarea" => {
+            if e.attr("wrap").is_some_and(|w| w.eq_ignore_ascii_case("off")) {
+                css.push_str("white-space:pre;");
+            }
+        }
+        _ => {}
+    }
+    parse_declarations(&css)
+}
+
+/// "Rules for parsing dimension values": pixels or a percentage.
+fn parse_dimension(s: &str) -> Option<String> {
+    let s = s.trim_start();
+    let end = s.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(s.len());
+    let v: f32 = s[..end].parse().ok()?;
+    Some(if s[end..].starts_with('%') { format!("{v}%") } else { format!("{v}px") })
+}
+
+fn font_size(s: &str) -> Option<&'static str> {
+    let s = s.trim();
+    let n: i32 = s.trim_start_matches('+').parse().ok()?;
+    let v = if s.starts_with(['+', '-']) { 3 + n } else { n };
+    Some(["x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large"][(v.clamp(1, 7) - 1) as usize])
+}
+
+/// "Rules for parsing a legacy color value".
+pub fn legacy_color(s: &str) -> Option<Color> {
+    let s = s.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("transparent") {
+        return None;
+    }
+    if let Some(c) = named_color(&s.to_ascii_lowercase()) {
+        return Some(c);
+    }
+    if s.len() == 4 && s.starts_with('#') {
+        if let Some(c) = hex_color(&s[1..]) {
+            return Some(c);
+        }
+    }
+    let mut d: Vec<char> = Vec::new();
+    for c in s.chars().take(128) {
+        d.push(if c.is_ascii_hexdigit() { c } else { '0' });
+        if c as u32 > 0xffff {
+            d.push('0');
+        }
+    }
+    if s.starts_with('#') {
+        d.remove(0);
+    }
+    while d.is_empty() || d.len() % 3 != 0 {
+        d.push('0');
+    }
+    let len = d.len() / 3;
+    let mut parts: Vec<&[char]> = d.chunks(len).collect();
+    if len > 8 {
+        parts.iter_mut().for_each(|p| *p = &p[len - 8..]);
+    }
+    while parts[0].len() > 2 && parts.iter().all(|p| p[0] == '0') {
+        parts.iter_mut().for_each(|p| *p = &p[1..]);
+    }
+    let v = |p: &[char]| p.iter().take(2).fold(0, |a, c| a * 16 + c.to_digit(16).unwrap()) as u8;
+    Some(Color::rgb(v(parts[0]), v(parts[1]), v(parts[2])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_colors() {
+        assert_eq!(legacy_color("#ff6600"), Some(Color::rgb(0xff, 0x66, 0)));
+        assert_eq!(legacy_color("ff6600"), Some(Color::rgb(0xff, 0x66, 0)));
+        assert_eq!(legacy_color("#f60"), Some(Color::rgb(0xff, 0x66, 0)));
+        assert_eq!(legacy_color("Red"), Some(Color::rgb(255, 0, 0)));
+        // The well-known example of the legacy algorithm.
+        assert_eq!(legacy_color("chucknorris"), Some(Color::rgb(0xc0, 0, 0)));
+    }
+}

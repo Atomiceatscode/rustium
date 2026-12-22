@@ -1,0 +1,456 @@
+//! The cascade (CSS Cascading and Inheritance Level 5): collects matching
+//! declarations, sorts them, resolves custom properties and computes styles.
+
+use crate::hints;
+use crate::media::{self, Viewport};
+use crate::parser::{block_end, parse_declarations, trim, Declaration, Stylesheet};
+use crate::properties::{apply, ApplyContext};
+use crate::selector::{MatchContext, PseudoElement, Selector, Simple};
+use crate::style::*;
+use crate::tokenizer::Token;
+use rustium_dom::{Document, Namespace, NodeId};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+pub const UA_CSS: &str = include_str!("ua.css");
+
+/// Precedence of a declaration block: origin and importance, cascade layer,
+/// specificity, then order of appearance.
+type Key = (u8, u32, u32, u32);
+
+const ORIGIN_UA: u8 = 0;
+const ORIGIN_AUTHOR: u8 = 1;
+const ORIGIN_INLINE: u8 = 2;
+const IMPORTANT_AUTHOR: u8 = 3;
+const IMPORTANT_INLINE: u8 = 4;
+const IMPORTANT_UA: u8 = 5;
+
+struct Entry {
+    selector: Selector,
+    declarations: Rc<[Declaration]>,
+    origin: u8,
+    layer: u32,
+    order: u32,
+}
+
+/// All active style rules, indexed by the rightmost compound selector.
+pub struct Stylist {
+    entries: Vec<Entry>,
+    by_id: HashMap<String, Vec<u32>>,
+    by_class: HashMap<String, Vec<u32>>,
+    by_type: HashMap<String, Vec<u32>>,
+    other: Vec<u32>,
+    viewport: Viewport,
+}
+
+#[derive(Default)]
+pub struct StyleTree {
+    styles: Vec<Option<Rc<ComputedStyle>>>,
+    pseudo: HashMap<(NodeId, PseudoElement), Rc<ComputedStyle>>,
+}
+
+impl StyleTree {
+    pub fn get(&self, n: NodeId) -> Option<&Rc<ComputedStyle>> {
+        self.styles.get(n.0 as usize)?.as_ref()
+    }
+    pub fn pseudo(&self, n: NodeId, p: PseudoElement) -> Option<&Rc<ComputedStyle>> {
+        self.pseudo.get(&(n, p))
+    }
+}
+
+impl Stylist {
+    /// `author` sheets are in document order, with imports already expanded.
+    pub fn new(author: &[Rc<Stylesheet>], viewport: Viewport) -> Self {
+        thread_local! {
+            static UA: Rc<Stylesheet> = Rc::new(Stylesheet::parse(UA_CSS));
+        }
+        let mut s = Stylist {
+            entries: Vec::new(),
+            by_id: HashMap::new(),
+            by_class: HashMap::new(),
+            by_type: HashMap::new(),
+            other: Vec::new(),
+            viewport,
+        };
+        s.add(&UA.with(Rc::clone), ORIGIN_UA, &HashMap::new());
+        let ranks = layer_ranks(author);
+        for sheet in author {
+            s.add(sheet, ORIGIN_AUTHOR, &ranks);
+        }
+        s
+    }
+
+    fn add(&mut self, sheet: &Stylesheet, origin: u8, ranks: &HashMap<Rc<str>, u32>) {
+        for rule in &sheet.rules {
+            if !rule.media.iter().all(|m| media::matches(m, &self.viewport)) {
+                continue;
+            }
+            let layer = rule.layer.as_ref().map_or(u32::MAX, |l| ranks.get(l).copied().unwrap_or(u32::MAX));
+            for sel in rule.selectors.iter() {
+                let i = self.entries.len() as u32;
+                // Index by the most selective simple selector: ID, class, then type.
+                let mut key = (0, "");
+                for simple in &sel.compounds[0].0 {
+                    let candidate = match simple {
+                        Simple::Id(k) => (3, &**k),
+                        Simple::Class(k) => (2, &**k),
+                        Simple::Type(k) => (1, &**k),
+                        _ => continue,
+                    };
+                    if candidate.0 > key.0 {
+                        key = candidate;
+                    }
+                }
+                let map = match key.0 {
+                    3 => Some(&mut self.by_id),
+                    2 => Some(&mut self.by_class),
+                    1 => Some(&mut self.by_type),
+                    _ => None,
+                };
+                match map {
+                    Some(m) => m.entry(key.1.to_ascii_lowercase()).or_default().push(i),
+                    None => self.other.push(i),
+                }
+                self.entries.push(Entry {
+                    selector: sel.clone(),
+                    declarations: rule.declarations.clone(),
+                    origin,
+                    layer,
+                    order: i,
+                });
+            }
+        }
+    }
+
+    pub fn style_document(&self, doc: &Document, ctx: &MatchContext) -> StyleTree {
+        let mut tree = StyleTree { styles: vec![None; doc.len()], pseudo: HashMap::new() };
+        let Some(root) = doc.document_element() else { return tree };
+        let initial = ComputedStyle::default();
+        let mut root_size = initial.text.font_size;
+        // Depth-first without recursion, so deep documents cannot overflow the stack.
+        let mut stack = vec![(root, None::<Rc<ComputedStyle>>)];
+        while let Some((n, parent)) = stack.pop() {
+            let parent_style = parent.as_deref().unwrap_or(&initial);
+            let style = Rc::new(self.compute(doc, n, None, parent_style, root_size, parent.is_none(), ctx));
+            if parent.is_none() {
+                root_size = style.text.font_size;
+            }
+            if style.display == Display::None {
+                tree.styles[n.0 as usize] = Some(style);
+                continue;
+            }
+            for p in [PseudoElement::Before, PseudoElement::After] {
+                let ps = self.compute(doc, n, Some(p), &style, root_size, false, ctx);
+                if ps.content.is_some() && ps.display != Display::None {
+                    tree.pseudo.insert((n, p), Rc::new(ps));
+                }
+            }
+            for &c in doc.children(n).iter().rev() {
+                if doc.element(c).is_some() {
+                    stack.push((c, Some(style.clone())));
+                }
+            }
+            tree.styles[n.0 as usize] = Some(style);
+        }
+        tree
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute(
+        &self,
+        doc: &Document,
+        n: NodeId,
+        pseudo: Option<PseudoElement>,
+        parent: &ComputedStyle,
+        root_size: f32,
+        is_root: bool,
+        ctx: &MatchContext,
+    ) -> ComputedStyle {
+        let e = doc.element(n).expect("only elements are styled");
+        let mut matched: Vec<(Key, Rc<[Declaration]>)> = Vec::new();
+        let mut visit = |ids: &[u32]| {
+            for &i in ids {
+                let r = &self.entries[i as usize];
+                if r.selector.pseudo == pseudo && r.selector.matches(doc, n, ctx) {
+                    matched.push(((r.origin, r.layer, r.selector.specificity, r.order), r.declarations.clone()));
+                }
+            }
+        };
+        visit(&self.other);
+        if let Some(l) = self.by_type.get(e.name.to_ascii_lowercase().as_str()) {
+            visit(l);
+        }
+        if let Some(l) = e.attr("id").and_then(|id| self.by_id.get(&id.to_ascii_lowercase())) {
+            visit(l);
+        }
+        for class in e.attr("class").unwrap_or("").split_ascii_whitespace() {
+            if let Some(l) = self.by_class.get(&class.to_ascii_lowercase()) {
+                visit(l);
+            }
+        }
+        if pseudo.is_none() {
+            if e.ns == Namespace::Html {
+                let h = hints::presentational_hints(doc, n, e);
+                if !h.is_empty() {
+                    matched.push(((ORIGIN_AUTHOR, 0, 0, 0), h.into()));
+                }
+            }
+            if let Some(css) = e.attr("style") {
+                matched.push(((ORIGIN_INLINE, 0, 0, 0), parse_declarations(css).into()));
+            }
+        } else if matched.is_empty() {
+            return ComputedStyle::default();
+        }
+        // The same rule can match through several selectors; the stable sort
+        // leaves its most specific occurrence last.
+        matched.sort_by_key(|m| m.0);
+
+        // Flatten to individual declarations, important ones after normal ones.
+        let mut decls: Vec<&Declaration> =
+            matched.iter().flat_map(|m| m.1.iter()).filter(|d| !d.important).collect();
+        let mut important: Vec<(Key, &Declaration)> = matched
+            .iter()
+            .flat_map(|(k, l)| l.iter().filter(|d| d.important).map(move |d| (important_key(*k), d)))
+            .collect();
+        important.sort_by_key(|i| i.0);
+        decls.extend(important.into_iter().map(|i| i.1));
+
+        let mut s = ComputedStyle::inherit_from(parent);
+        self.apply_all(&mut s, &decls, &ApplyContext { parent, root_font_size: root_size, viewport: self.viewport });
+        adjust(&mut s, parent, is_root);
+        s
+    }
+
+    fn apply_all(&self, s: &mut ComputedStyle, decls: &[&Declaration], ctx: &ApplyContext) {
+        let custom: Vec<_> = decls.iter().filter(|d| d.name.starts_with("--")).collect();
+        if !custom.is_empty() {
+            let own: HashMap<&str, &[Token]> = custom.iter().map(|d| (&*d.name, &*d.value)).collect();
+            let mut vars = (*ctx.parent.text.vars).clone();
+            for name in own.keys() {
+                let mut active = Vec::new();
+                match resolve_custom(name, &own, &ctx.parent.text.vars, &mut active) {
+                    Some(v) => vars.insert(Rc::from(*name), v.into()),
+                    None => vars.remove(*name),
+                };
+            }
+            s.text_mut().vars = Rc::new(vars);
+        }
+
+        let run = |s: &mut ComputedStyle, d: &Declaration| {
+            let uses_var = d.value.iter().any(|t| matches!(t, Token::Function(f) if &**f == "var"));
+            if !uses_var {
+                apply(s, &d.name, &d.value, ctx);
+                return;
+            }
+            let vars = s.text.vars.clone();
+            let value = substitute(&d.value, &mut |n| vars.get(n).map(|v| v.to_vec()));
+            if value.and_then(|v| apply(s, &d.name, trim(&v), ctx)).is_none() {
+                // Invalid at computed-value time behaves as `unset`.
+                apply(s, &d.name, &[Token::Ident("unset".into())], ctx);
+            }
+        };
+        // Font size and colour first: other properties are computed from them.
+        let is_early = |d: &Declaration| matches!(&*d.name, "font" | "font-size" | "color" | "all");
+        for d in decls.iter().filter(|d| is_early(d)) {
+            run(s, d);
+        }
+        // `font` and `all` run again here so that they reset the longhands
+        // declared before them, but not the values settled above.
+        let (size, color) = (s.text.font_size, s.text.color);
+        for d in decls.iter().filter(|d| !matches!(&*d.name, "font-size" | "color") && !d.name.starts_with("--")) {
+            run(s, d);
+            if s.text.font_size != size || s.text.color != color {
+                s.text_mut().font_size = size;
+                s.text_mut().color = color;
+            }
+        }
+    }
+}
+
+fn important_key((origin, layer, spec, order): Key) -> Key {
+    match origin {
+        ORIGIN_UA => (IMPORTANT_UA, 0, spec, order),
+        ORIGIN_AUTHOR => (IMPORTANT_AUTHOR, u32::MAX - layer, spec, order),
+        _ => (IMPORTANT_INLINE, 0, spec, order),
+    }
+}
+
+/// Orders layers so that nested layers sort before their parent's own rules.
+fn layer_ranks(sheets: &[Rc<Stylesheet>]) -> HashMap<Rc<str>, u32> {
+    let mut names: Vec<Rc<str>> = Vec::new();
+    let mut add = |n: &str| {
+        if !names.iter().any(|x| &**x == n) {
+            names.push(n.into());
+        }
+    };
+    for l in sheets.iter().flat_map(|s| &s.layers) {
+        for (i, _) in l.match_indices('.') {
+            add(&l[..i]);
+        }
+        add(l);
+    }
+    let position = |n: &str| names.iter().position(|x| &**x == n).unwrap() as u32;
+    let mut keyed: Vec<(Vec<u32>, Rc<str>)> = names
+        .iter()
+        .map(|n| {
+            let mut path: Vec<u32> = n.match_indices('.').map(|(i, _)| position(&n[..i])).collect();
+            path.extend([position(n), u32::MAX]);
+            (path, n.clone())
+        })
+        .collect();
+    keyed.sort();
+    // Rank 0 is reserved for presentational hints.
+    keyed.into_iter().enumerate().map(|(i, (_, n))| (n, i as u32 + 1)).collect()
+}
+
+/// Computes a custom property declared on this element. `None` means the
+/// guaranteed-invalid value (missing reference or a cycle).
+fn resolve_custom<'a>(
+    name: &'a str,
+    own: &HashMap<&'a str, &'a [Token]>,
+    inherited: &HashMap<Rc<str>, Rc<[Token]>>,
+    active: &mut Vec<String>,
+) -> Option<Vec<Token>> {
+    let value = match own.get(name) {
+        None => return inherited.get(name).map(|v| v.to_vec()),
+        Some(v) => *v,
+    };
+    if let [Token::Ident(k)] = value {
+        match &**k {
+            "initial" => return None,
+            "inherit" | "unset" => return inherited.get(name).map(|v| v.to_vec()),
+            _ => {}
+        }
+    }
+    if active.iter().any(|a| a == name) || active.len() > 64 {
+        return None;
+    }
+    active.push(name.to_string());
+    let r = substitute(value, &mut |n| {
+        // Re-borrow the key from the map so lifetimes line up.
+        match own.get_key_value(n) {
+            Some((k, _)) => resolve_custom(k, own, inherited, active),
+            None => inherited.get(n).map(|v| v.to_vec()),
+        }
+    });
+    active.pop();
+    r
+}
+
+/// Replaces `var()` references. Returns `None` if one cannot be resolved.
+fn substitute(value: &[Token], lookup: &mut dyn FnMut(&str) -> Option<Vec<Token>>) -> Option<Vec<Token>> {
+    let mut out = Vec::with_capacity(value.len());
+    let mut i = 0;
+    while i < value.len() {
+        if !matches!(&value[i], Token::Function(f) if &**f == "var") {
+            out.push(value[i].clone());
+            i += 1;
+            continue;
+        }
+        let end = block_end(value, i);
+        let args = trim(&value[i + 1..end]);
+        let Some(Token::Ident(name)) = args.first() else { return None };
+        match lookup(name) {
+            Some(v) => out.extend(v),
+            None => {
+                let comma = args.iter().position(|t| *t == Token::Comma)?;
+                out.extend(substitute(trim(&args[comma + 1..]), lookup)?);
+            }
+        }
+        // A guard against exponential expansion ("billion laughs").
+        if out.len() > 1 << 16 {
+            return None;
+        }
+        i = end + 1;
+    }
+    Some(out)
+}
+
+/// Fix-ups that depend on several properties at once.
+fn adjust(s: &mut ComputedStyle, parent: &ComputedStyle, is_root: bool) {
+    let in_flex_or_grid = matches!(
+        parent.display,
+        Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+    );
+    if s.is_out_of_flow() {
+        s.float = Float::None;
+    }
+    if in_flex_or_grid && !is_root {
+        s.float = Float::None;
+    }
+    if is_root || s.is_floating() || s.is_out_of_flow() || in_flex_or_grid {
+        s.display = s.display.blockified();
+    }
+    if (s.overflow_x == Overflow::Visible) != (s.overflow_y == Overflow::Visible) {
+        for o in [&mut s.overflow_x, &mut s.overflow_y] {
+            if *o == Overflow::Visible {
+                *o = Overflow::Auto;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::values::{Color, Lp, Size};
+
+    fn style(html: &str, css: &str, id: &str) -> ComputedStyle {
+        let doc = rustium_html::parse(html, false);
+        let stylist = Stylist::new(&[Rc::new(Stylesheet::parse(css))], Viewport::default());
+        let tree = stylist.style_document(&doc, &MatchContext::default());
+        let n = doc.descendants(Document::ROOT).find(|&n| doc.attr(n, "id") == Some(id)).unwrap();
+        (**tree.get(n).unwrap()).clone()
+    }
+    const RED: Color = Color::rgb(255, 0, 0);
+    const BLUE: Color = Color::rgb(0, 0, 255);
+    const GREEN: Color = Color::rgb(0, 128, 0);
+
+    #[test]
+    fn specificity_order_and_importance() {
+        let h = "<div class=a><p id=x class=b style='width:1px'>";
+        assert_eq!(style(h, "#x{color:red} p{color:blue}", "x").text.color, RED);
+        assert_eq!(style(h, "p{color:blue!important} #x{color:red}", "x").text.color, BLUE);
+        assert_eq!(style(h, ".a > .b{color:red} .b{color:blue}", "x").text.color, RED);
+        assert_eq!(style(h, "p{color:red} p{color:green}", "x").text.color, GREEN);
+        assert_eq!(style(h, "#x{width:9px}", "x").width, Size::Lp(Lp::px(1.0)));
+        assert_eq!(style(h, "#x{width:9px!important}", "x").width, Size::Lp(Lp::px(9.0)));
+    }
+
+    #[test]
+    fn layers() {
+        let h = "<p id=x>";
+        assert_eq!(style(h, "@layer a{#x{color:red}} p{color:blue}", "x").text.color, BLUE);
+        assert_eq!(style(h, "@layer a,b; @layer b{p{color:blue}} @layer a{#x{color:red}}", "x").text.color, BLUE);
+        assert_eq!(style(h, "@layer a{p{color:red!important}} p{color:blue!important}", "x").text.color, RED);
+        assert_eq!(style(h, "@layer a{p{color:red} @layer b{#x{color:blue}}}", "x").text.color, RED);
+    }
+
+    #[test]
+    fn custom_properties() {
+        let h = "<div><p id=x>";
+        let css = "div{--c:red;--w:calc(var(--n) * 2px)} p{--n:3;color:var(--c);width:var(--w, 7px);height:var(--w2,var(--n2,5px))}";
+        let s = style(h, css, "x");
+        assert_eq!(s.text.color, RED);
+        // `--w` is invalid on the div, where `--n` is not defined.
+        assert_eq!((s.width, s.height), (Size::Lp(Lp::px(7.0)), Size::Lp(Lp::px(5.0))));
+        let s = style(h, "p{--a:var(--b);--b:var(--a);color:var(--a,blue);width:4px;width:var(--zz)}", "x");
+        assert_eq!((s.text.color, s.width), (BLUE, Size::Auto));
+    }
+
+    #[test]
+    fn inheritance_and_em() {
+        let h = "<div><p id=x>";
+        let s = style(h, "div{font-size:20px;color:red;width:5px} p{margin-left:2em;font-size:150%}", "x");
+        assert_eq!((s.text.font_size, s.text.color), (30.0, RED));
+        assert_eq!((s.margin[LEFT].clone(), s.width), (Size::Lp(Lp::px(60.0)), Size::Auto));
+    }
+
+    #[test]
+    fn presentational_hints_lose_to_author_rules() {
+        let h = "<table width=50% bgcolor=#ff0000 id=x>";
+        let s = style(h, "", "x");
+        assert_eq!((s.width.clone(), s.background()), (Size::Lp(Lp::pct(0.5)), RED));
+        assert_eq!(style(h, "*{background:blue}", "x").background(), BLUE);
+    }
+}

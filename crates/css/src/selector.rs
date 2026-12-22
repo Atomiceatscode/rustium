@@ -1,0 +1,662 @@
+//! Selector parsing, specificity and matching (Selectors Level 4 subset).
+
+use crate::tokenizer::Token;
+use rustium_dom::{Document, Element, Namespace, NodeData, NodeId, QuirksMode};
+use std::rc::Rc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Combinator {
+    Descendant,
+    Child,
+    NextSibling,
+    LaterSibling,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttrOp {
+    Exists,
+    Equals,
+    Includes,
+    DashMatch,
+    Prefix,
+    Suffix,
+    Substring,
+}
+
+#[derive(Clone, Debug)]
+pub enum Simple {
+    Universal,
+    Type(Rc<str>),
+    Id(Rc<str>),
+    Class(Rc<str>),
+    Attr { name: Rc<str>, op: AttrOp, value: Rc<str>, ignore_case: bool },
+    Root,
+    Empty,
+    Link,
+    Checked,
+    Enabled,
+    Disabled,
+    Hover,
+    /// `:nth-child(an+b)` and friends.
+    Nth { a: i32, b: i32, from_end: bool, of_type: bool },
+    OnlyOfType,
+    Lang(Rc<str>),
+    Not(Rc<[Selector]>),
+    /// `:is()` and `&`.
+    Is(Rc<[Selector]>),
+    Where(Rc<[Selector]>),
+    Has(Rc<[(Combinator, Selector)]>),
+    /// A valid pseudo-class whose state this engine never enters.
+    Never,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PseudoElement {
+    Before,
+    After,
+}
+
+/// Compound selectors are stored right to left. Each entry carries the
+/// combinator that links it to the entry on its left (the next one).
+#[derive(Clone, Debug)]
+pub struct Selector {
+    pub compounds: Vec<(Vec<Simple>, Combinator)>,
+    pub pseudo: Option<PseudoElement>,
+    pub specificity: u32,
+}
+
+#[derive(Default)]
+pub struct MatchContext {
+    /// Hovered elements, from the innermost to the root.
+    pub hovered: Vec<NodeId>,
+}
+
+fn pack(a: u32, b: u32, c: u32) -> u32 {
+    (a.min(1023) << 20) | (b.min(1023) << 10) | c.min(1023)
+}
+
+struct Parser<'a> {
+    t: &'a [Token],
+    p: usize,
+    parent: Option<&'a Rc<[Selector]>>,
+}
+
+/// Splits on top-level commas.
+pub fn split_commas(t: &[Token]) -> Vec<&[Token]> {
+    let (mut out, mut depth, mut start) = (Vec::new(), 0i32, 0);
+    for (i, tok) in t.iter().enumerate() {
+        match tok {
+            t if t.closer().is_some() => depth += 1,
+            Token::CloseCurly | Token::CloseParen | Token::CloseSquare => depth -= 1,
+            Token::Comma if depth == 0 => {
+                out.push(&t[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&t[start..]);
+    out
+}
+
+/// Parses a selector list. The whole list is invalid if any selector is.
+/// `parent` is the selector list of the enclosing rule, for nesting.
+pub fn parse_list(t: &[Token], parent: Option<&Rc<[Selector]>>) -> Option<Vec<Selector>> {
+    split_commas(t)
+        .into_iter()
+        .map(|part| {
+            let mut p = Parser { t: part, p: 0, parent };
+            p.skip_ws();
+            let leading = p.combinator();
+            let mut sel = p.selector()?;
+            if p.p != part.len() {
+                return None;
+            }
+            let nests = part.contains(&Token::Delim('&'));
+            match parent {
+                // Nested selectors without `&` are relative to the parent rule.
+                Some(par) if leading.is_some() || !nests => {
+                    sel.compounds.last_mut()?.1 = leading.unwrap_or(Combinator::Descendant);
+                    sel.compounds.push((vec![Simple::Is(par.clone())], Combinator::Descendant));
+                    sel.specificity += max_specificity(par);
+                }
+                None if leading.is_some() => return None,
+                _ => {}
+            }
+            Some(sel)
+        })
+        .collect()
+}
+
+/// `:is()` and `:where()` drop invalid entries instead of failing.
+fn parse_forgiving(t: &[Token], parent: Option<&Rc<[Selector]>>) -> Rc<[Selector]> {
+    split_commas(t).into_iter().filter_map(|p| parse_plain(p, parent)).collect()
+}
+
+fn parse_plain(t: &[Token], parent: Option<&Rc<[Selector]>>) -> Option<Selector> {
+    let mut p = Parser { t, p: 0, parent };
+    p.skip_ws();
+    let s = p.selector()?;
+    (p.p == t.len()).then_some(s)
+}
+
+fn max_specificity(l: &[Selector]) -> u32 {
+    l.iter().map(|s| s.specificity).max().unwrap_or(0)
+}
+
+impl<'a> Parser<'a> {
+    fn peek(&self) -> Option<&'a Token> {
+        self.t.get(self.p)
+    }
+    fn skip_ws(&mut self) -> bool {
+        let start = self.p;
+        while self.peek() == Some(&Token::Whitespace) {
+            self.p += 1;
+        }
+        self.p != start
+    }
+
+    fn combinator(&mut self) -> Option<Combinator> {
+        let ws = self.skip_ws();
+        let c = match self.peek() {
+            Some(Token::Delim('>')) => Combinator::Child,
+            Some(Token::Delim('+')) => Combinator::NextSibling,
+            Some(Token::Delim('~')) => Combinator::LaterSibling,
+            Some(_) if ws => return Some(Combinator::Descendant),
+            _ => return None,
+        };
+        self.p += 1;
+        self.skip_ws();
+        Some(c)
+    }
+
+    fn selector(&mut self) -> Option<Selector> {
+        let mut compounds: Vec<(Vec<Simple>, Combinator)> = Vec::new();
+        let mut pseudo = None;
+        let mut spec = 0;
+        let mut comb = Combinator::Descendant;
+        loop {
+            let simples = self.compound(&mut pseudo, &mut spec)?;
+            compounds.push((simples, comb));
+            match self.combinator() {
+                Some(c) if pseudo.is_none() => comb = c,
+                Some(_) => return None,
+                None => break,
+            }
+        }
+        // Stored left to right with the combinator on the left; flip so each
+        // entry's combinator still describes the link to its left neighbour.
+        compounds.reverse();
+        Some(Selector { compounds, pseudo, specificity: spec })
+    }
+
+    fn compound(&mut self, pseudo: &mut Option<PseudoElement>, spec: &mut u32) -> Option<Vec<Simple>> {
+        let mut out = Vec::new();
+        let start = self.p;
+        while let Some(t) = self.peek() {
+            match t {
+                Token::Ident(n) if self.p == start => {
+                    self.p += 1;
+                    // `ns|type`: namespaces are not tracked, only the local name matters.
+                    if self.peek() == Some(&Token::Delim('|')) {
+                        self.p += 1;
+                        continue;
+                    }
+                    *spec += 1;
+                    out.push(Simple::Type(n.clone()));
+                }
+                Token::Delim('*') if self.p == start => {
+                    self.p += 1;
+                    out.push(Simple::Universal);
+                }
+                Token::Delim('&') => {
+                    self.p += 1;
+                    match self.parent {
+                        Some(p) => {
+                            *spec += max_specificity(p);
+                            out.push(Simple::Is(p.clone()));
+                        }
+                        None => out.push(Simple::Root),
+                    }
+                }
+                Token::Hash(n, true) => {
+                    self.p += 1;
+                    *spec += pack(1, 0, 0);
+                    out.push(Simple::Id(n.clone()));
+                }
+                Token::Delim('.') => {
+                    let Some(Token::Ident(n)) = self.t.get(self.p + 1) else { return None };
+                    self.p += 2;
+                    *spec += pack(0, 1, 0);
+                    out.push(Simple::Class(n.clone()));
+                }
+                Token::OpenSquare => {
+                    let end = self.block_end();
+                    let inner = &self.t[self.p + 1..end];
+                    self.p = end + 1;
+                    *spec += pack(0, 1, 0);
+                    out.push(parse_attr(inner)?);
+                }
+                Token::Colon => {
+                    self.p += 1;
+                    self.pseudo(&mut out, pseudo, spec)?;
+                }
+                _ => break,
+            }
+        }
+        (self.p != start).then_some(out)
+    }
+
+    /// Index of the token closing the block opened at the cursor.
+    fn block_end(&self) -> usize {
+        let mut depth = 0;
+        for (i, t) in self.t.iter().enumerate().skip(self.p) {
+            if t.closer().is_some() {
+                depth += 1;
+            } else if matches!(t, Token::CloseParen | Token::CloseSquare | Token::CloseCurly) {
+                depth -= 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+        }
+        self.t.len()
+    }
+
+    fn pseudo(
+        &mut self,
+        out: &mut Vec<Simple>,
+        pseudo: &mut Option<PseudoElement>,
+        spec: &mut u32,
+    ) -> Option<()> {
+        let double = self.peek() == Some(&Token::Colon);
+        if double {
+            self.p += 1;
+        }
+        match self.peek()? {
+            Token::Ident(name) => {
+                self.p += 1;
+                let name = name.to_ascii_lowercase();
+                let element = match name.as_str() {
+                    "before" => Some(PseudoElement::Before),
+                    "after" => Some(PseudoElement::After),
+                    _ => None,
+                };
+                if let Some(e) = element {
+                    *spec += 1;
+                    *pseudo = Some(e);
+                    return Some(());
+                }
+                if double || matches!(name.as_str(), "first-line" | "first-letter") {
+                    // Known-but-unsupported pseudo-elements never match.
+                    *spec += 1;
+                    out.push(Simple::Never);
+                    return Some(());
+                }
+                *spec += pack(0, 1, 0);
+                let nth = |a, b, from_end, of_type| Simple::Nth { a, b, from_end, of_type };
+                match name.as_str() {
+                    "root" | "host" | "scope" => out.push(Simple::Root),
+                    "empty" => out.push(Simple::Empty),
+                    "link" | "any-link" => out.push(Simple::Link),
+                    "checked" => out.push(Simple::Checked),
+                    "enabled" => out.push(Simple::Enabled),
+                    "disabled" => out.push(Simple::Disabled),
+                    "hover" => out.push(Simple::Hover),
+                    "first-child" => out.push(nth(0, 1, false, false)),
+                    "last-child" => out.push(nth(0, 1, true, false)),
+                    "only-child" => out.extend([nth(0, 1, false, false), nth(0, 1, true, false)]),
+                    "first-of-type" => out.push(nth(0, 1, false, true)),
+                    "last-of-type" => out.push(nth(0, 1, true, true)),
+                    "only-of-type" => out.push(Simple::OnlyOfType),
+                    "defined" => {}
+                    "visited" | "active" | "focus" | "focus-within" | "focus-visible" | "target" | "indeterminate"
+                    | "default" | "valid" | "invalid" | "user-valid" | "user-invalid" | "required" | "optional"
+                    | "read-only" | "read-write" | "placeholder-shown" | "autofill" | "fullscreen" | "modal"
+                    | "popover-open" | "open" | "in-range" | "out-of-range" | "playing" | "paused" => {
+                        out.push(Simple::Never)
+                    }
+                    _ => return None,
+                }
+            }
+            Token::Function(name) => {
+                let end = self.block_end();
+                let args = &self.t[self.p + 1..end];
+                self.p = (end + 1).min(self.t.len());
+                if double {
+                    *spec += 1;
+                    out.push(Simple::Never);
+                    return Some(());
+                }
+                match &**name {
+                    "not" => {
+                        let l: Rc<[Selector]> =
+                            split_commas(args).into_iter().map(|p| parse_plain(p, self.parent)).collect::<Option<_>>()?;
+                        *spec += max_specificity(&l);
+                        out.push(Simple::Not(l));
+                    }
+                    "is" | "matches" | "-webkit-any" => {
+                        let l = parse_forgiving(args, self.parent);
+                        *spec += max_specificity(&l);
+                        out.push(Simple::Is(l));
+                    }
+                    "where" => out.push(Simple::Where(parse_forgiving(args, self.parent))),
+                    "has" => {
+                        let mut l = Vec::new();
+                        for part in split_commas(args) {
+                            let mut p = Parser { t: part, p: 0, parent: self.parent };
+                            p.skip_ws();
+                            let c = p.combinator().unwrap_or(Combinator::Descendant);
+                            let s = p.selector()?;
+                            *spec += if l.is_empty() { s.specificity } else { 0 };
+                            l.push((c, s));
+                        }
+                        out.push(Simple::Has(l.into()));
+                    }
+                    "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
+                        let (a, b) = parse_nth(args)?;
+                        *spec += pack(0, 1, 0);
+                        out.push(Simple::Nth {
+                            a,
+                            b,
+                            from_end: name.contains("last"),
+                            of_type: name.ends_with("type"),
+                        });
+                    }
+                    "lang" => {
+                        *spec += pack(0, 1, 0);
+                        let lang = args.iter().find_map(|t| match t {
+                            Token::Ident(i) | Token::String(i) => Some(i.clone()),
+                            _ => None,
+                        })?;
+                        out.push(Simple::Lang(lang));
+                    }
+                    "dir" | "host" | "host-context" | "state" => {
+                        *spec += pack(0, 1, 0);
+                        out.push(Simple::Never);
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+}
+
+fn parse_attr(t: &[Token]) -> Option<Simple> {
+    let t: Vec<&Token> = t.iter().filter(|t| **t != Token::Whitespace).collect();
+    let (Token::Ident(name), rest) = t.split_first().map(|(a, b)| (*a, b))? else { return None };
+    let name: Rc<str> = name.to_ascii_lowercase().into();
+    let value = |t: Option<&&Token>| match t {
+        Some(Token::Ident(v) | Token::String(v)) => Some(v.clone()),
+        _ => None,
+    };
+    let (op, used) = match rest {
+        [] => return Some(Simple::Attr { name, op: AttrOp::Exists, value: "".into(), ignore_case: false }),
+        [Token::Delim('='), ..] => (AttrOp::Equals, 1),
+        [Token::Delim(c), Token::Delim('='), ..] => (
+            match c {
+                '~' => AttrOp::Includes,
+                '|' => AttrOp::DashMatch,
+                '^' => AttrOp::Prefix,
+                '$' => AttrOp::Suffix,
+                '*' => AttrOp::Substring,
+                _ => return None,
+            },
+            2,
+        ),
+        _ => return None,
+    };
+    let v = value(rest.get(used))?;
+    let ignore_case = match rest.get(used + 1) {
+        None => &*name == "type",
+        Some(t) if t.is_ident("i") => true,
+        Some(t) if t.is_ident("s") => false,
+        _ => return None,
+    };
+    Some(Simple::Attr { name, op, value: v, ignore_case })
+}
+
+/// Parses the `An+B` microsyntax.
+fn parse_nth(t: &[Token]) -> Option<(i32, i32)> {
+    let mut s = String::new();
+    for t in t {
+        match t {
+            Token::Whitespace => {}
+            Token::Ident(i) if i.eq_ignore_ascii_case("of") => return None,
+            Token::Ident(i) => s.push_str(i),
+            Token::Number(n) => {
+                if *n >= 0.0 && s.ends_with(['n', 'N']) {
+                    s.push('+');
+                }
+                s.push_str(&(*n as i32).to_string());
+            }
+            Token::Dimension(n, u) => {
+                s.push_str(&(*n as i32).to_string());
+                s.push_str(u);
+            }
+            Token::Delim(c) => s.push(*c),
+            _ => return None,
+        }
+    }
+    let s = s.to_ascii_lowercase();
+    match s.as_str() {
+        "odd" => return Some((2, 1)),
+        "even" => return Some((2, 0)),
+        _ => {}
+    }
+    match s.split_once('n') {
+        None => Some((0, s.parse().ok()?)),
+        Some((a, b)) => {
+            let a = match a {
+                "" | "+" => 1,
+                "-" => -1,
+                a => a.parse().ok()?,
+            };
+            let b = b.replace("++", "+").replace("+-", "-").replace("-+", "-");
+            Some((a, if b.is_empty() { 0 } else { b.parse().ok()? }))
+        }
+    }
+}
+
+// ---- matching ---------------------------------------------------------
+
+fn prev_element(doc: &Document, n: NodeId) -> Option<NodeId> {
+    let sib = doc.children(doc.parent(n)?);
+    let i = sib.iter().position(|&s| s == n)?;
+    sib[..i].iter().rev().copied().find(|&s| doc.element(s).is_some())
+}
+
+fn parent_element(doc: &Document, n: NodeId) -> Option<NodeId> {
+    doc.parent(n).filter(|&p| doc.element(p).is_some())
+}
+
+impl Selector {
+    pub fn matches(&self, doc: &Document, n: NodeId, ctx: &MatchContext) -> bool {
+        matches_from(&self.compounds, doc, n, ctx)
+    }
+}
+
+fn matches_from(c: &[(Vec<Simple>, Combinator)], doc: &Document, n: NodeId, ctx: &MatchContext) -> bool {
+    let Some(((simples, comb), rest)) = c.split_first() else { return true };
+    let Some(e) = doc.element(n) else { return false };
+    if !simples.iter().all(|s| matches_simple(s, doc, n, e, ctx)) {
+        return false;
+    }
+    if rest.is_empty() {
+        return true;
+    }
+    let step: fn(&Document, NodeId) -> Option<NodeId> = match comb {
+        Combinator::Descendant | Combinator::Child => parent_element,
+        Combinator::NextSibling | Combinator::LaterSibling => prev_element,
+    };
+    let once = matches!(comb, Combinator::Child | Combinator::NextSibling);
+    let mut cur = step(doc, n);
+    while let Some(m) = cur {
+        if matches_from(rest, doc, m, ctx) {
+            return true;
+        }
+        if once {
+            return false;
+        }
+        cur = step(doc, m);
+    }
+    false
+}
+
+fn matches_simple(s: &Simple, doc: &Document, n: NodeId, e: &Element, ctx: &MatchContext) -> bool {
+    let quirks = doc.quirks == QuirksMode::Quirks;
+    match s {
+        Simple::Universal => true,
+        Simple::Type(t) => {
+            if e.ns == Namespace::Html {
+                e.name.eq_ignore_ascii_case(t)
+            } else {
+                e.name == **t
+            }
+        }
+        Simple::Id(id) => e.attr("id").is_some_and(|v| v == &**id || (quirks && v.eq_ignore_ascii_case(id))),
+        Simple::Class(c) => e.attr("class").is_some_and(|v| {
+            v.split_ascii_whitespace().any(|x| x == &**c || (quirks && x.eq_ignore_ascii_case(c)))
+        }),
+        Simple::Attr { name, op, value, ignore_case } => {
+            let Some(v) = e.attrs.iter().find(|a| a.name.eq_ignore_ascii_case(name)).map(|a| &a.value) else {
+                return false;
+            };
+            if *ignore_case {
+                attr_matches(*op, &v.to_ascii_lowercase(), &value.to_ascii_lowercase())
+            } else {
+                attr_matches(*op, v, value)
+            }
+        }
+        Simple::Root => doc.document_element() == Some(n),
+        Simple::Empty => doc.children(n).iter().all(|&c| match &doc.node(c).data {
+            NodeData::Element(_) => false,
+            NodeData::Text(t) => t.is_empty(),
+            _ => true,
+        }),
+        Simple::Link => is_link(e),
+        Simple::Checked => {
+            (e.is_html("input") && e.attr("checked").is_some()) || (e.is_html("option") && e.attr("selected").is_some())
+        }
+        Simple::Enabled => is_form_control(e) && e.attr("disabled").is_none(),
+        Simple::Disabled => is_form_control(e) && e.attr("disabled").is_some(),
+        Simple::Hover => ctx.hovered.contains(&n),
+        Simple::Nth { a, b, from_end, of_type } => {
+            let i = sibling_index(doc, n, e, *from_end, *of_type) - b;
+            if *a == 0 {
+                i == 0
+            } else {
+                i % a == 0 && i / a >= 0
+            }
+        }
+        Simple::OnlyOfType => {
+            sibling_index(doc, n, e, false, true) == 1 && sibling_index(doc, n, e, true, true) == 1
+        }
+        Simple::Lang(want) => {
+            let mut cur = Some(n);
+            while let Some(m) = cur {
+                if let Some(l) = doc.attr(m, "lang") {
+                    let hit = l.get(..want.len()).is_some_and(|p| p.eq_ignore_ascii_case(want));
+                    return hit && matches!(l.as_bytes().get(want.len()), None | Some(b'-'));
+                }
+                cur = parent_element(doc, m);
+            }
+            false
+        }
+        Simple::Not(l) => !l.iter().any(|s| s.pseudo.is_none() && s.matches(doc, n, ctx)),
+        Simple::Is(l) | Simple::Where(l) => l.iter().any(|s| s.pseudo.is_none() && s.matches(doc, n, ctx)),
+        Simple::Has(l) => l.iter().any(|(c, s)| matches_has(*c, s, doc, n, ctx)),
+        Simple::Never => false,
+    }
+}
+
+fn matches_has(c: Combinator, s: &Selector, doc: &Document, n: NodeId, ctx: &MatchContext) -> bool {
+    let following = || {
+        let sib = doc.parent(n).map(|p| doc.children(p)).unwrap_or(&[]);
+        let i = sib.iter().position(|&x| x == n).map_or(sib.len(), |i| i + 1);
+        sib[i..].iter().copied().filter(|&x| doc.element(x).is_some())
+    };
+    match c {
+        Combinator::Descendant => doc.descendants(n).skip(1).any(|d| s.matches(doc, d, ctx)),
+        // Multi-compound arguments may match on deeper descendants of the child.
+        Combinator::Child if s.compounds.len() == 1 => doc.children(n).iter().any(|&d| s.matches(doc, d, ctx)),
+        Combinator::Child => doc.descendants(n).skip(1).any(|d| s.matches(doc, d, ctx)),
+        Combinator::NextSibling => following().next().is_some_and(|d| s.matches(doc, d, ctx)),
+        Combinator::LaterSibling => following().any(|d| s.matches(doc, d, ctx)),
+    }
+}
+
+fn attr_matches(op: AttrOp, v: &str, want: &str) -> bool {
+    match op {
+        AttrOp::Exists => true,
+        AttrOp::Equals => v == want,
+        AttrOp::Includes => !want.is_empty() && v.split_ascii_whitespace().any(|x| x == want),
+        AttrOp::DashMatch => v.strip_prefix(want).is_some_and(|r| r.is_empty() || r.starts_with('-')),
+        AttrOp::Prefix => !want.is_empty() && v.starts_with(want),
+        AttrOp::Suffix => !want.is_empty() && v.ends_with(want),
+        AttrOp::Substring => !want.is_empty() && v.contains(want),
+    }
+}
+
+pub fn is_link(e: &Element) -> bool {
+    e.ns == Namespace::Html && matches!(e.name.as_str(), "a" | "area") && e.attr("href").is_some()
+}
+
+fn is_form_control(e: &Element) -> bool {
+    e.ns == Namespace::Html
+        && matches!(
+            e.name.as_str(),
+            "button" | "input" | "select" | "textarea" | "optgroup" | "option" | "fieldset"
+        )
+}
+
+/// 1-based position among element siblings.
+fn sibling_index(doc: &Document, n: NodeId, e: &Element, from_end: bool, of_type: bool) -> i32 {
+    let Some(p) = doc.parent(n) else { return 1 };
+    let counts = |&&s: &&NodeId| {
+        doc.element(s).is_some_and(|o| !of_type || (o.name == e.name && o.ns == e.ns))
+    };
+    let kids = doc.children(p);
+    let before = if from_end {
+        kids.iter().rev().take_while(|&&s| s != n).filter(counts).count()
+    } else {
+        kids.iter().take_while(|&&s| s != n).filter(counts).count()
+    };
+    before as i32 + 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tokenizer::tokenize;
+
+    #[test]
+    fn specificity() {
+        let sp = |s: &str| parse_list(&tokenize(s), None).unwrap()[0].specificity;
+        assert_eq!(sp("#a .b.c > p::before"), pack(1, 2, 2));
+        assert_eq!(sp(":is(#x, .y) a:where(#z)"), pack(1, 0, 1));
+        assert_eq!(sp("li:nth-child(2n+1):not(.k)"), pack(0, 2, 1));
+    }
+
+    #[test]
+    fn nth_syntax() {
+        let n = |s: &str| parse_nth(&tokenize(s));
+        assert_eq!(n("2n+1"), Some((2, 1)));
+        assert_eq!(n("2n + 1"), Some((2, 1)));
+        assert_eq!(n("-n+3"), Some((-1, 3)));
+        assert_eq!(n("n"), Some((1, 0)));
+        assert_eq!(n("3n-2"), Some((3, -2)));
+        assert_eq!(n("odd"), Some((2, 1)));
+        assert_eq!(n("5"), Some((0, 5)));
+        assert_eq!(n("x"), None);
+    }
+
+    #[test]
+    fn invalid_selectors_are_rejected() {
+        for s in ["", "a >", "> a", "a,,b", ".1a", "a:bogus", "a[", "::before b"] {
+            assert!(parse_list(&tokenize(s), None).is_none(), "{s:?} should be invalid");
+        }
+    }
+}

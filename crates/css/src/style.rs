@@ -1,0 +1,457 @@
+//! Computed style. Inherited properties live in [`TextStyle`], which is shared
+//! between elements until one of them changes it.
+
+use crate::tokenizer::Token;
+use crate::values::{Color, Lp, Size};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Display {
+    None,
+    Contents,
+    Inline,
+    Block,
+    InlineBlock,
+    ListItem,
+    FlowRoot,
+    Flex,
+    InlineFlex,
+    Grid,
+    InlineGrid,
+    Table,
+    InlineTable,
+    TableRow,
+    TableHeaderGroup,
+    TableRowGroup,
+    TableFooterGroup,
+    TableCell,
+    TableCaption,
+    TableColumn,
+    TableColumnGroup,
+}
+
+impl Display {
+    pub fn is_inline_level(self) -> bool {
+        matches!(
+            self,
+            Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable
+        )
+    }
+    /// The display type of floats, absolutely positioned boxes and flex items.
+    pub fn blockified(self) -> Display {
+        match self {
+            Display::InlineFlex => Display::Flex,
+            Display::InlineGrid => Display::Grid,
+            Display::InlineTable => Display::Table,
+            Display::None
+            | Display::Contents
+            | Display::Block
+            | Display::ListItem
+            | Display::FlowRoot
+            | Display::Flex
+            | Display::Grid
+            | Display::Table => self,
+            _ => Display::Block,
+        }
+    }
+}
+
+macro_rules! keywords {
+    ($($(#[$m:meta])* $name:ident { $($variant:ident = $kw:literal $(| $alt:literal)*),+ $(,)? })+) => {$(
+        $(#[$m])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum $name { $($variant),+ }
+        impl $name {
+            pub fn from_keyword(s: &str) -> Option<Self> {
+                match s { $($kw $(| $alt)* => Some(Self::$variant),)+ _ => None }
+            }
+        }
+    )+};
+}
+
+keywords! {
+    Position { Static = "static", Relative = "relative", Absolute = "absolute", Fixed = "fixed",
+               Sticky = "sticky" | "-webkit-sticky" }
+    Float { None = "none", Left = "left" | "inline-start", Right = "right" | "inline-end" }
+    Clear { None = "none", Left = "left" | "inline-start", Right = "right" | "inline-end", Both = "both" }
+    Overflow { Visible = "visible", Hidden = "hidden", Clip = "clip", Scroll = "scroll", Auto = "auto" | "overlay" }
+    BorderStyle { None = "none", Hidden = "hidden", Solid = "solid", Dashed = "dashed", Dotted = "dotted",
+                  Double = "double", Groove = "groove", Ridge = "ridge", Inset = "inset", Outset = "outset" }
+    TextAlign { Start = "start", Left = "left", Right = "right" | "end", Center = "center", Justify = "justify",
+                BlockCenter = "-webkit-center" | "-moz-center", BlockRight = "-webkit-right" }
+    TextTransform { None = "none", Uppercase = "uppercase", Lowercase = "lowercase", Capitalize = "capitalize" }
+    WhiteSpace { Normal = "normal", Pre = "pre", Nowrap = "nowrap", PreWrap = "pre-wrap", PreLine = "pre-line",
+                 BreakSpaces = "break-spaces" }
+    FlexDirection { Row = "row", RowReverse = "row-reverse", Column = "column", ColumnReverse = "column-reverse" }
+    FlexWrap { Nowrap = "nowrap", Wrap = "wrap", WrapReverse = "wrap-reverse" }
+    /// Shared by the `justify-*` and `align-*` properties.
+    Align { Auto = "auto", Normal = "normal", Start = "start" | "flex-start" | "self-start" | "left",
+            End = "end" | "flex-end" | "self-end" | "right", Center = "center", Stretch = "stretch",
+            Baseline = "baseline", SpaceBetween = "space-between", SpaceAround = "space-around",
+            SpaceEvenly = "space-evenly" }
+    ObjectFit { Fill = "fill", Contain = "contain", Cover = "cover", None = "none", ScaleDown = "scale-down" }
+    Cursor { Auto = "auto", Default = "default", Pointer = "pointer", Text = "text", Move = "move",
+             NotAllowed = "not-allowed", Wait = "wait", Crosshair = "crosshair", Grab = "grab" | "grabbing" }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListStyle {
+    None,
+    Disc,
+    Circle,
+    Square,
+    Decimal,
+    DecimalLeadingZero,
+    LowerAlpha,
+    UpperAlpha,
+    LowerRoman,
+    UpperRoman,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum VerticalAlign {
+    Baseline,
+    Top,
+    Middle,
+    Bottom,
+    TextTop,
+    TextBottom,
+    Sub,
+    Super,
+    Length(Lp),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LineHeight {
+    Normal,
+    Number(f32),
+    Px(f32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct DecorationLines {
+    pub underline: bool,
+    pub overline: bool,
+    pub line_through: bool,
+}
+
+impl DecorationLines {
+    pub fn any(self) -> bool {
+        self.underline || self.overline || self.line_through
+    }
+}
+
+/// Inherited properties.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextStyle {
+    pub color: Color,
+    pub font_family: Rc<[Rc<str>]>,
+    pub font_size: f32,
+    pub font_weight: u16,
+    pub italic: bool,
+    pub line_height: LineHeight,
+    pub text_align: TextAlign,
+    pub text_indent: Lp,
+    pub text_transform: TextTransform,
+    pub white_space: WhiteSpace,
+    pub break_words: bool,
+    pub letter_spacing: f32,
+    pub word_spacing: f32,
+    pub list_style_type: ListStyle,
+    pub list_style_inside: bool,
+    pub visible: bool,
+    pub cursor: Cursor,
+    pub pointer_events: bool,
+    pub border_collapse: bool,
+    pub border_spacing: (f32, f32),
+    pub vars: Rc<HashMap<Rc<str>, Rc<[Token]>>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColorStop {
+    pub color: Color,
+    /// Position as (px, fraction), if given.
+    pub at: Option<(f32, f32)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Image {
+    None,
+    Url(Rc<str>),
+    Linear { corner: Option<(f32, f32)>, angle: f32, stops: Rc<[ColorStop]>, repeating: bool },
+    Radial { circle: bool, center: (Lp, Lp), stops: Rc<[ColorStop]>, repeating: bool },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum BgSize {
+    Cover,
+    Contain,
+    Explicit(Size, Size),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shadow {
+    pub x: f32,
+    pub y: f32,
+    pub blur: f32,
+    pub spread: f32,
+    pub color: Option<Color>,
+    pub inset: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Track {
+    Size(Size),
+    Fr(f32),
+    MinMax(Size, Box<Track>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TrackItem {
+    Track(Track),
+    /// `repeat(auto-fill | auto-fit, ...)`.
+    AutoRepeat { tracks: Vec<Track>, fit: bool },
+    LineName(Rc<str>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum GridLine {
+    Auto,
+    Line(i32),
+    Span(u32),
+    Name(Rc<str>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Transform {
+    Translate(Lp, Lp),
+    Scale(f32, f32),
+    Rotate(f32),
+    Matrix([f32; 6]),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ContentItem {
+    Text(Rc<str>),
+    Attr(Rc<str>),
+    Counter(Rc<str>),
+}
+
+pub const TOP: usize = 0;
+pub const RIGHT: usize = 1;
+pub const BOTTOM: usize = 2;
+pub const LEFT: usize = 3;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComputedStyle {
+    pub text: Rc<TextStyle>,
+
+    pub display: Display,
+    pub position: Position,
+    pub float: Float,
+    pub clear: Clear,
+    pub overflow_x: Overflow,
+    pub overflow_y: Overflow,
+    pub inset: [Size; 4],
+    pub z_index: Option<i32>,
+    pub width: Size,
+    pub height: Size,
+    pub min_width: Size,
+    pub min_height: Size,
+    pub max_width: Size,
+    pub max_height: Size,
+    pub aspect_ratio: Option<f32>,
+    pub border_box: bool,
+    /// `Size::Auto` or `Size::Lp`.
+    pub margin: [Size; 4],
+    pub padding: [Lp; 4],
+    pub border_width: [f32; 4],
+    pub border_style: [BorderStyle; 4],
+    /// `None` is `currentcolor`.
+    pub border_color: [Option<Color>; 4],
+    /// Top-left, top-right, bottom-right, bottom-left.
+    pub border_radius: [Lp; 4],
+    pub outline: Option<(f32, Option<Color>)>,
+    pub outline_offset: f32,
+    pub opacity: f32,
+    pub box_shadow: Rc<[Shadow]>,
+    pub transform: Rc<[Transform]>,
+
+    pub background_color: Option<Color>,
+    pub background_image: Rc<[Image]>,
+    pub background_position: Rc<[(Lp, Lp)]>,
+    pub background_size: Rc<[BgSize]>,
+    pub background_repeat: Rc<[(bool, bool)]>,
+
+    pub vertical_align: VerticalAlign,
+    pub text_decoration: DecorationLines,
+    pub text_decoration_color: Option<Color>,
+    pub text_overflow_ellipsis: bool,
+    pub content: Option<Rc<[ContentItem]>>,
+    pub object_fit: ObjectFit,
+    pub table_layout_fixed: bool,
+
+    pub flex_direction: FlexDirection,
+    pub flex_wrap: FlexWrap,
+    pub flex_grow: f32,
+    pub flex_shrink: f32,
+    pub flex_basis: Size,
+    pub order: i32,
+    pub justify_content: Align,
+    pub align_items: Align,
+    pub align_content: Align,
+    pub align_self: Align,
+    pub justify_items: Align,
+    pub justify_self: Align,
+    pub row_gap: Lp,
+    pub column_gap: Lp,
+
+    pub grid_columns: Rc<[TrackItem]>,
+    pub grid_rows: Rc<[TrackItem]>,
+    pub grid_auto_columns: Track,
+    pub grid_auto_rows: Track,
+    pub grid_auto_flow_column: bool,
+    pub grid_areas: Rc<[Vec<Rc<str>>]>,
+    /// Row start, column start, row end, column end.
+    pub grid_placement: [GridLine; 4],
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        TextStyle {
+            color: Color::BLACK,
+            font_family: [Rc::from("serif")].into(),
+            font_size: 16.0,
+            font_weight: 400,
+            italic: false,
+            line_height: LineHeight::Normal,
+            text_align: TextAlign::Start,
+            text_indent: Lp::ZERO,
+            text_transform: TextTransform::None,
+            white_space: WhiteSpace::Normal,
+            break_words: false,
+            letter_spacing: 0.0,
+            word_spacing: 0.0,
+            list_style_type: ListStyle::Disc,
+            list_style_inside: false,
+            visible: true,
+            cursor: Cursor::Auto,
+            pointer_events: true,
+            border_collapse: false,
+            border_spacing: (0.0, 0.0),
+            vars: Rc::default(),
+        }
+    }
+}
+
+impl Default for ComputedStyle {
+    fn default() -> Self {
+        const AUTO: Size = Size::Auto;
+        const ZERO: Lp = Lp::ZERO;
+        const LINE: GridLine = GridLine::Auto;
+        ComputedStyle {
+            text: Rc::default(),
+            display: Display::Inline,
+            position: Position::Static,
+            float: Float::None,
+            clear: Clear::None,
+            overflow_x: Overflow::Visible,
+            overflow_y: Overflow::Visible,
+            inset: [AUTO; 4],
+            z_index: None,
+            width: AUTO,
+            height: AUTO,
+            min_width: AUTO,
+            min_height: AUTO,
+            max_width: AUTO,
+            max_height: AUTO,
+            aspect_ratio: None,
+            border_box: false,
+            margin: [const { Size::Lp(Lp::ZERO) }; 4],
+            padding: [ZERO; 4],
+            border_width: [3.0; 4],
+            border_style: [BorderStyle::None; 4],
+            border_color: [None; 4],
+            border_radius: [ZERO; 4],
+            outline: None,
+            outline_offset: 0.0,
+            opacity: 1.0,
+            box_shadow: Rc::new([]),
+            transform: Rc::new([]),
+            background_color: Some(Color::TRANSPARENT),
+            background_image: Rc::new([]),
+            background_position: Rc::new([]),
+            background_size: Rc::new([]),
+            background_repeat: Rc::new([]),
+            vertical_align: VerticalAlign::Baseline,
+            text_decoration: DecorationLines::default(),
+            text_decoration_color: None,
+            text_overflow_ellipsis: false,
+            content: None,
+            object_fit: ObjectFit::Fill,
+            table_layout_fixed: false,
+            flex_direction: FlexDirection::Row,
+            flex_wrap: FlexWrap::Nowrap,
+            flex_grow: 0.0,
+            flex_shrink: 1.0,
+            flex_basis: AUTO,
+            order: 0,
+            justify_content: Align::Normal,
+            align_items: Align::Normal,
+            align_content: Align::Normal,
+            align_self: Align::Auto,
+            justify_items: Align::Normal,
+            justify_self: Align::Auto,
+            row_gap: ZERO,
+            column_gap: ZERO,
+            grid_columns: Rc::new([]),
+            grid_rows: Rc::new([]),
+            grid_auto_columns: Track::Size(AUTO),
+            grid_auto_rows: Track::Size(AUTO),
+            grid_auto_flow_column: false,
+            grid_areas: Rc::new([]),
+            grid_placement: [LINE; 4],
+        }
+    }
+}
+
+impl ComputedStyle {
+    /// Initial values for everything that does not inherit.
+    pub fn inherit_from(parent: &ComputedStyle) -> Self {
+        ComputedStyle { text: parent.text.clone(), ..Default::default() }
+    }
+
+    pub fn text_mut(&mut self) -> &mut TextStyle {
+        Rc::make_mut(&mut self.text)
+    }
+
+    /// Used border width: zero when the style is `none` or `hidden`.
+    pub fn border(&self, side: usize) -> f32 {
+        match self.border_style[side] {
+            BorderStyle::None | BorderStyle::Hidden => 0.0,
+            _ => self.border_width[side],
+        }
+    }
+    pub fn border_color(&self, side: usize) -> Color {
+        self.border_color[side].unwrap_or(self.text.color)
+    }
+    pub fn background(&self) -> Color {
+        self.background_color.unwrap_or(self.text.color)
+    }
+    pub fn is_floating(&self) -> bool {
+        self.float != Float::None
+    }
+    pub fn is_out_of_flow(&self) -> bool {
+        matches!(self.position, Position::Absolute | Position::Fixed)
+    }
+    pub fn is_positioned(&self) -> bool {
+        self.position != Position::Static
+    }
+    pub fn clips(&self) -> bool {
+        self.overflow_x != Overflow::Visible || self.overflow_y != Overflow::Visible
+    }
+    pub fn has_background(&self) -> bool {
+        self.background().a != 0 || self.background_image.iter().any(|i| *i != Image::None)
+    }
+}
