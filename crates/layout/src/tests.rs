@@ -12,9 +12,11 @@ fn boxes(html: &str) -> Vec<(String, [f32; 4])> {
         .map(|n| Rc::new(rustium_css::Stylesheet::parse(&doc.text_content(n))))
         .collect();
     let vp = Viewport { width: 800.0, height: 600.0, scale: 1.0, dark: false };
-    let styles = Stylist::new(&sheets, vp, false).style_document(&doc, &MatchContext::default());
+    let mut fonts = FontContext::new();
+    let units = PageUnits::new(&mut fonts);
+    let styles = Stylist::new(&sheets, vp, false).style_document(&doc, &MatchContext::default(), &units);
     let images = |url: &str| (url == "a.png").then_some((100.0, 50.0));
-    let page = layout_document(&doc, &styles, &mut FontContext::new(), &images, 800.0, 600.0).unwrap();
+    let page = layout_document(&doc, &styles, &mut fonts, &images, 800.0, 600.0).unwrap();
     let mut out = Vec::new();
     collect(&doc, &page, 0.0, 0.0, &mut out);
     out
@@ -257,4 +259,49 @@ fn deep_nesting_is_fast() {
     let start = std::time::Instant::now();
     check(&html, &[("x", [0.0, 0.0, 10.0, 10.0])]);
     assert!(start.elapsed().as_secs() < 5, "took {:?}", start.elapsed());
+}
+
+#[test]
+fn clearance() {
+    // An empty cleared box moves what follows below the float.
+    check(
+        "<div id=a><div style='float:left;width:50px;height:70px'></div><div style='clear:both'></div></div><div id=b>x</div>",
+        &[("a", [0.0, 0.0, 800.0, 70.0]), ("b", [0.0, 70.0, 800.0, 20.0])],
+    );
+    // Without floats, `clear` does not stop margins from collapsing.
+    check(
+        "<div id=a><p id=p style='clear:both;margin:30px 0'>x</p></div>",
+        &[("a", [0.0, 30.0, 800.0, 20.0]), ("p", [0.0, 30.0, 800.0, 20.0])],
+    );
+}
+
+#[test]
+fn controls_and_images_in_blocks() {
+    check(
+        "<button id=b style='display:block;width:auto;border:0;padding:0;height:20px'><div style='width:70px'></div></button>",
+        &[("b", [0.0, 0.0, 70.0, 20.0])],
+    );
+    // A percentage limit lets an image shrink below its natural size.
+    check(
+        "<div style='display:flex;width:200px'><div id=a style='flex:1'><img src=a.png style='max-width:100%;width:512px'></div>\
+         <div id=b style='flex:1'></div></div>",
+        &[("a", [0.0, 0.0, 100.0, 53.0]), ("b", [100.0, 0.0, 100.0, 53.0])],
+    );
+}
+
+#[test]
+fn clamped_lines() {
+    check(
+        "<div id=a style='display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;width:60px'>\
+         some words that take many lines</div><div id=b>x</div>",
+        &[("a", [0.0, 0.0, 60.0, 40.0]), ("b", [0.0, 40.0, 800.0, 20.0])],
+    );
+}
+
+#[test]
+fn trailing_newlines_do_not_extend_elements() {
+    check(
+        "<div style='white-space:pre'><span id=a>ab\n</span><span id=b>cd</span></div>",
+        &[("a", [0.0, -1.0, 22.25, 22.0]), ("b", [0.0, 19.0, 21.13, 22.0])],
+    );
 }

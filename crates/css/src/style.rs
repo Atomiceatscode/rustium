@@ -187,6 +187,49 @@ pub enum SizeOrigin {
     Absolute,
 }
 
+/// `font-variant-caps`, as far as it is supported.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SmallCaps {
+    #[default]
+    None,
+    /// Lowercase letters become small capitals.
+    Lower,
+    /// Capitals become small ones too.
+    All,
+}
+
+/// The rarely used font properties.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FontOptions {
+    pub small_caps: SmallCaps,
+    /// `font-stretch`, as a percentage.
+    pub stretch: f32,
+    /// `font-kerning: none`.
+    pub no_kerning: bool,
+    /// `font-variant-ligatures: none`.
+    pub no_ligatures: bool,
+    /// OpenType features turned on by the other `font-variant` properties.
+    pub variants: Vec<[u8; 4]>,
+    /// `font-feature-settings`.
+    pub features: Vec<([u8; 4], u32)>,
+    /// `font-variation-settings`.
+    pub variations: Vec<([u8; 4], f32)>,
+}
+
+impl Default for FontOptions {
+    fn default() -> Self {
+        FontOptions {
+            small_caps: SmallCaps::None,
+            stretch: 100.0,
+            no_kerning: false,
+            no_ligatures: false,
+            variants: Vec::new(),
+            features: Vec::new(),
+            variations: Vec::new(),
+        }
+    }
+}
+
 /// Inherited properties.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextStyle {
@@ -196,6 +239,7 @@ pub struct TextStyle {
     pub size_origin: SizeOrigin,
     pub font_weight: u16,
     pub italic: bool,
+    pub font_options: Rc<FontOptions>,
     pub line_height: LineHeight,
     pub text_align: TextAlign,
     pub text_indent: Lp,
@@ -402,6 +446,11 @@ pub struct ComputedStyle {
     pub text_decoration: DecorationLines,
     pub text_decoration_color: Option<Color>,
     pub text_overflow_ellipsis: bool,
+    /// `-webkit-line-clamp`.
+    pub line_clamp: Option<u32>,
+    /// `display: -webkit-box`, the first draft of flexbox.
+    pub legacy_box: bool,
+    pub legacy_box_vertical: bool,
     pub content: Option<Rc<[ContentItem]>>,
     pub counter_reset: Rc<[(Rc<str>, i32)]>,
     pub counter_increment: Rc<[(Rc<str>, i32)]>,
@@ -447,6 +496,7 @@ impl Default for TextStyle {
             size_origin: SizeOrigin::Keyword(3),
             font_weight: 400,
             italic: false,
+            font_options: Rc::default(),
             line_height: LineHeight::Normal,
             text_align: TextAlign::Start,
             text_indent: Lp::ZERO,
@@ -534,6 +584,9 @@ impl Default for ComputedStyle {
             text_decoration: DecorationLines::default(),
             text_decoration_color: None,
             text_overflow_ellipsis: false,
+            line_clamp: None,
+            legacy_box: false,
+            legacy_box_vertical: false,
             content: None,
             counter_reset: Rc::new([]),
             counter_increment: Rc::new([]),

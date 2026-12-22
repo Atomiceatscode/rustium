@@ -1081,7 +1081,7 @@ impl<'a> Painter<'a> {
         let paint = premultiply(own);
         if own.a > 0 {
             for g in &t.glyphs {
-                self.paint_glyph(g.face, g.id, t.font_size, x + g.x, baseline + g.y, &paint, cx);
+                self.paint_glyph(g.face, g.id, g.size, x + g.x, baseline + g.y, &paint, cx);
             }
         }
         for d in t.decorations.iter().filter(|d| d.lines.line_through) {
@@ -1120,7 +1120,7 @@ impl<'a> Painter<'a> {
 }
 
 /// The combined transform of a box, about its transform origin.
-fn transform_matrix(s: &ComputedStyle, r: Rect) -> Matrix {
+pub fn transform_matrix(s: &ComputedStyle, r: Rect) -> Matrix {
     let (w, h) = (r.w(), r.h());
     let (ox, oy) = (r.x0 + s.transform_origin.0.resolve(w), r.y0 + s.transform_origin.1.resolve(h));
     let mut m = Matrix::translate(ox, oy);

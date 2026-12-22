@@ -15,4 +15,4 @@ pub use media::Viewport;
 pub use parser::Stylesheet;
 pub use selector::{MatchContext, PseudoElement};
 pub use style::ComputedStyle;
-pub use values::{Color, Lp, Size};
+pub use values::{Color, FontSizes, FontUnits, Lp, NoFonts, Size};

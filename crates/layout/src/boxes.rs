@@ -85,6 +85,8 @@ pub struct BoxNode {
     /// List marker, drawn outside the box unless `inside`.
     pub marker: Option<Rc<Marker>>,
     pub control: Option<Rc<ControlSize>>,
+    /// An automatic width fits the content even where blocks would stretch.
+    pub fits_content: bool,
     /// The `<legend>` that interrupts a fieldset's border.
     pub legend: Option<BoxId>,
     /// Table cell spans, from the DOM.
@@ -151,6 +153,7 @@ fn node(kind: BoxKind, style: Rc<ComputedStyle>, node: Option<NodeId>, children:
         children,
         marker: None,
         control: None,
+        fits_content: false,
         legend: None,
         colspan: 1,
         collapsed: None,
@@ -214,6 +217,12 @@ impl Builder<'_> {
         let mut kids = Vec::new();
         let mut legend = None;
         let control = self.form_control(n, e, &style, &mut kids);
+        let fits_content = e.ns == Namespace::Html
+            && matches!(&*e.name, "button" | "input" | "select" | "textarea" | "meter" | "progress");
+        let mut style = style;
+        if fits_content && style.display == Display::Inline {
+            Rc::make_mut(&mut style).display = Display::InlineBlock;
+        }
         if control.is_none() {
             self.pseudo(n, PseudoElement::Before, &mut kids, depth + 1);
             // A closed <details> shows only its first summary.
@@ -248,6 +257,7 @@ impl Builder<'_> {
         if is_box {
             let b = &mut self.tree.nodes[out.last().expect("every box was just added").0 as usize];
             b.control = control.flatten().map(Rc::new);
+            b.fits_content = fits_content;
             b.legend = legend;
         }
     }

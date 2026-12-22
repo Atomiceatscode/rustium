@@ -206,8 +206,8 @@ impl Layouter<'_> {
     pub(crate) fn line_height(&mut self, s: &ComputedStyle) -> f32 {
         match s.text.line_height {
             LineHeight::Normal => self.fonts.metrics(&s.text).normal_line_height(),
-            LineHeight::Number(n) => n * s.text.font_size,
-            LineHeight::Px(p) => p,
+            LineHeight::Number(n) => unit(n * s.text.font_size),
+            LineHeight::Px(p) => unit(p),
         }
     }
 
@@ -411,6 +411,9 @@ impl Layouter<'_> {
         let mut hanging = 0.0;
         let mut run_hangs = false;
         for s in segs.iter() {
+            if !matches!(s.kind, Kind::Text(..)) {
+                (run, line) = (unit_up(run), unit_up(line));
+            }
             let anywhere = match &s.kind {
                 Kind::Text(b, t) => {
                     let s = self.style(*b);
@@ -476,10 +479,11 @@ impl Layouter<'_> {
         let mut open: Vec<BoxId> = Vec::new();
         let mut placed_floats = 0;
         let strut = self.line_height(style);
-        let mut indent = style.text.text_indent.resolve(cw);
+        let mut indent = unit(style.text.text_indent.resolve(cw));
         let mut y = 0.0;
         let mut pos = 0;
-        while pos < segs.len() {
+        let measure = if style.text.balance { self.balanced_width(&segs, cw - indent, flow) } else { f32::INFINITY };
+        while pos < segs.len() && self.clamp != Some(0) {
             let mut deferred = Vec::new();
             let mut content = false;
             let mut forced = false;
@@ -503,7 +507,9 @@ impl Layouter<'_> {
                     }
                     Kind::Break => {
                         forced = true;
-                        break i + 1;
+                        // Elements that end here do not continue below.
+                        let closes = segs[i + 1..].iter().take_while(|s| matches!(s.kind, Kind::Close(_))).count();
+                        break i + 1 + closes;
                     }
                     Kind::Abs(_) => {}
                     Kind::Float(b) => {
@@ -530,12 +536,12 @@ impl Layouter<'_> {
                             }
                             _ => s.width,
                         };
-                        let avail = band.1 - band.0;
+                        let avail = (band.1 - band.0).min(measure);
                         if x + w > avail + 0.01 {
                             if let Some(b) = last_break {
                                 break b;
                             }
-                            if avail < cw {
+                            if band.1 - band.0 < cw {
                                 // Move down past the floats that narrow the line.
                                 if let Some(n) = flow.floats.next_edge(flow.y + y) {
                                     y = n - flow.y;
@@ -582,6 +588,7 @@ impl Layouter<'_> {
             // Always make progress, even if nothing fits.
             let end = end.max(pos + 1);
             let last = end == segs.len();
+            let clamped = self.clamp == Some(1) && !last;
             if !last && !forced {
                 self.add_hyphen(&mut segs, pos, end);
             }
@@ -589,7 +596,7 @@ impl Layouter<'_> {
                 id,
                 &segs[pos..end],
                 pos,
-                LineSpace { x: band.0 - flow.x, y, width: band.1 - band.0, indent, cw, ch, justify: !(forced || last) },
+                LineSpace { x: band.0 - flow.x, y, width: band.1 - band.0, indent, cw, ch, justify: !(forced || last), clamped },
                 &mut open,
                 &mut atoms,
                 &mut out,
@@ -597,6 +604,7 @@ impl Layouter<'_> {
             if h > 0.0 {
                 y += h;
                 indent = 0.0;
+                self.clamp = self.clamp.map(|n| n - 1);
             }
             for b in deferred {
                 let f = self.layout_float(b, cw, ch, flow, y);
@@ -606,6 +614,48 @@ impl Layouter<'_> {
         }
         out.height = y;
         out
+    }
+
+    /// The narrowest measure that needs no more lines than `width` does, for
+    /// `text-wrap: balance`. Infinite where balancing does not apply.
+    fn balanced_width(&mut self, segs: &[Segment], width: f32, flow: &Flow) -> f32 {
+        const MAX_LINES: usize = 6;
+        let plain = |s: &Segment| !matches!(s.kind, Kind::Float(_) | Kind::Atomic(_) | Kind::Break);
+        if flow.floats.bottom() > flow.y || !segs.iter().all(plain) {
+            return f32::INFINITY;
+        }
+        let lines = |measure: f32| {
+            let (mut n, mut x, mut since) = (1, 0.0, 0.0);
+            for s in segs {
+                if x + since + s.width > measure + 0.01 && x > 0.0 {
+                    n += 1;
+                    x = 0.0;
+                }
+                since += s.width + s.space;
+                if s.breakable {
+                    x += since;
+                    since = 0.0;
+                }
+                if since > measure + 0.01 && x == 0.0 && since - s.space > measure + 0.01 {
+                    return usize::MAX;
+                }
+            }
+            n
+        };
+        let wanted = lines(width);
+        if !(2..=MAX_LINES).contains(&wanted) {
+            return f32::INFINITY;
+        }
+        let (mut lo, mut hi) = (width / wanted as f32 * 0.5, width);
+        while hi - lo > 1.0 {
+            let mid = (lo + hi) / 2.0;
+            if lines(mid) <= wanted {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        hi
     }
 
     fn intrinsic_float_width(&mut self, id: BoxId, cw: f32) -> f32 {
@@ -739,6 +789,9 @@ impl Layouter<'_> {
         for (i, s) in line.iter().enumerate() {
             let cur = levels[levels.len() - 1];
             let mut here = (cur.group, cur.baseline);
+            if !matches!(s.kind, Kind::Text(..)) {
+                used = unit_up(used);
+            }
             match &s.kind {
                 Kind::Open(b) => {
                     let e = self.edges(*b, cw);
@@ -806,17 +859,18 @@ impl Layouter<'_> {
             .collect();
 
         // Horizontal alignment.
-        let free = space.width - used;
+        let free = space.width - unit_up(used);
         let mut x = space.x + space.indent;
         let mut gap_extra = 0.0;
         match style.text.text_align {
-            TextAlign::Center | TextAlign::BlockCenter => x += free.max(0.0) / 2.0,
+            TextAlign::Center | TextAlign::BlockCenter => x += unit(free.max(0.0) / 2.0),
             TextAlign::Right | TextAlign::BlockRight => x += free.max(0.0),
             TextAlign::Justify if space.justify && gaps > 0 => gap_extra = free.max(0.0) / gaps as f32,
             TextAlign::Start | TextAlign::Justify if style.text.rtl => x += free.max(0.0),
             _ => {}
         }
-        let ellipsis = (style.text_overflow_ellipsis && style.clips() && free < -0.01).then(|| {
+        let overflows = style.text_overflow_ellipsis && style.clips() && free < -0.01;
+        let ellipsis = (space.clamped || overflows).then(|| {
             let dots = self.fonts.shape("\u{2026}", &style.text);
             (space.x + space.width - dots.width, dots)
         });
@@ -864,7 +918,10 @@ impl Layouter<'_> {
                     // Preserved spaces at the end of a line hang.
                     let hangs = Some(i) == last && !preserves_space(self.style(*b));
                     let trailing = if hangs { 0.0 } else { s.space + gap_extra * s.spaces as f32 };
-                    let w = s.width + trailing;
+                    let mut w = s.width + trailing;
+                    if !matches!(line.get(i + 1), Some(Segment { kind: Kind::Text(next, _), .. }) if next == b) {
+                        w = unit_up(x + w) - x;
+                    }
                     if !truncated {
                         let mut shaped = shaped.clone();
                         let mut width = w;
@@ -879,6 +936,10 @@ impl Layouter<'_> {
                                 t.glyphs.truncate(keep);
                                 t.glyphs.extend(dots.glyphs.iter().map(|g| Glyph { x: g.x + width, ..*g }));
                                 width += dots.width;
+                            } else if space.clamped && Some(i) == last {
+                                let t = Rc::make_mut(&mut shaped);
+                                t.glyphs.extend(dots.glyphs.iter().map(|g| Glyph { x: g.x + s.width, ..*g }));
+                                width = s.width + dots.width;
                             }
                         }
                         self.push_text(*b, &shaped, x, v, width, &mut stack, out);
@@ -1033,6 +1094,8 @@ struct LineSpace {
     cw: f32,
     ch: Option<f32>,
     justify: bool,
+    /// The last line `-webkit-line-clamp` leaves of a longer text.
+    clamped: bool,
 }
 
 /// Adds a finished fragment to the innermost open inline box.
@@ -1135,6 +1198,7 @@ fn same_font(a: &TextStyle, b: &TextStyle) -> bool {
             && a.font_weight == b.font_weight
             && a.italic == b.italic
             && a.letter_spacing == b.letter_spacing
+            && a.font_options == b.font_options
             && a.word_spacing == b.word_spacing
             && a.font_family == b.font_family)
 }

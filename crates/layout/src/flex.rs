@@ -77,10 +77,9 @@ impl Layouter<'_> {
             return e.bp_h();
         }
         let content = self.content_intrinsic(id).0 - self.edges(id, 0.0).bp_h() + e.bp_h();
-        match definite(&s.width, Some(cw)) {
-            Some(w) => content.min(Self::to_border_box(s, w, e.bp_h())),
-            None => content,
-        }
+        let mut limit = |z: &Size| self.resolve_width(id, z, cw, cw, e).unwrap_or(f32::INFINITY);
+        let specified = if s.width.is_content() { f32::INFINITY } else { limit(&s.width) };
+        content.min(specified).min(limit(&s.max_width))
     }
 
     fn flex_item(&mut self, id: BoxId, ax: Axes, cw: f32, ch: Option<f32>, container: &ComputedStyle) -> Item {
@@ -481,7 +480,7 @@ fn resolve_flexible(items: &mut [Item], space: f32, ax: Axes) {
             if i.frozen {
                 continue;
             }
-            i.main = clamped;
+            i.main = (clamped * 64.0).round() / 64.0;
             i.frozen = violation.abs() < 0.001
                 || (violation > 0.0 && clamped > target)
                 || (violation < 0.0 && clamped < target);

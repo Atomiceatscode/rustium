@@ -147,7 +147,13 @@ impl Layouter<'_> {
         let mut y = 0.0;
         let mut pending = Margin::default();
         let mut at_top = collapse_top;
+        // The last box collapsed through itself after being moved below a
+        // float, which keeps its margins apart from the parent's.
+        let mut cleared = false;
         for &c in &b.children {
+            if self.clamp == Some(0) {
+                break;
+            }
             let s = self.style(c);
             if s.is_out_of_flow() {
                 out.pending.push(Pending { id: c, x: 0.0, y: y + pending.value() });
@@ -158,30 +164,44 @@ impl Layouter<'_> {
                 out.push(f, cw, ch);
                 continue;
             }
-            let top = self.collapsed_top(c, cw);
+            let base = flow.y + y + if at_top { 0.0 } else { pending.value() };
+            let top = self.collapsed_top(c, cw, flow.floats, base);
             let mut cy = if at_top { y } else { y + pending.join(top).value() };
-            if s.clear != Clear::None {
-                cy = cy.max(flow.floats.clear_y(s.clear) - flow.y);
+            let floor = flow.floats.clear_y(s.clear) - flow.y;
+            let clearance = floor > cy;
+            if clearance {
+                cy = if at_top { floor.max(y + top.value()) } else { floor };
+                at_top = false;
             }
             if self.establishes_bfc(c) {
                 let f = self.layout_beside_floats(c, cw, ch, flow, cy, b);
                 y = f.y + f.h;
+                cleared = false;
                 pending = Margin::of(self.edges(c, cw).margin[BOTTOM]);
                 at_top = false;
                 out.push(f, cw, ch);
                 continue;
             }
             let r = self.layout_in_flow(c, cw, ch, flow, cy, b);
-            if r.through {
+            if r.through && clearance {
+                y = cy - top.value();
+                pending = top.join(r.bottom);
+                cleared = true;
+            } else if r.through {
                 if !at_top {
                     pending = pending.join(top).join(r.bottom);
                 }
             } else {
+                cleared = false;
                 y = r.fragment.y + r.fragment.h;
                 pending = r.bottom;
                 at_top = false;
             }
             out.push(r.fragment, cw, ch);
+        }
+        if cleared {
+            out.height = (y + pending.value()).max(0.0);
+            return (out, Margin::default());
         }
         out.height = y;
         (out, pending)
@@ -308,22 +328,35 @@ impl Layouter<'_> {
     }
 
     /// The top margin of a box joined with those of its first descendants.
-    fn collapsed_top(&self, id: BoxId, cbw: f32) -> Margin {
+    /// `base` is where the box would be without the margin.
+    fn collapsed_top(&self, id: BoxId, cbw: f32, floats: &Floats, base: f32) -> Margin {
         let e = self.edges(id, cbw);
         let mut m = Margin::of(e.margin[TOP]);
         let b = self.tree.get(id);
         if self.establishes_bfc(id) || e.bp(TOP) != 0.0 || b.kind != BoxKind::BlockContainer {
             return m;
         }
+        let (mut left, mut right) = (false, false);
         for &c in &b.children {
             let s = self.style(c);
+            if s.is_floating() {
+                left |= s.float == Float::Left;
+                right |= s.float == Float::Right;
+            }
             if s.is_floating() || s.is_out_of_flow() {
                 continue;
             }
-            if s.clear != Clear::None {
+            // Margins do not collapse across clearance.
+            let inside = match s.clear {
+                Clear::None => false,
+                Clear::Left => left,
+                Clear::Right => right,
+                Clear::Both => left || right,
+            };
+            if inside || floats.clear_y(s.clear) > base + m.value() {
                 break;
             }
-            m = m.join(self.collapsed_top(c, cbw));
+            m = m.join(self.collapsed_top(c, cbw, floats, base));
             if !self.is_empty_block(c) {
                 break;
             }

@@ -7,9 +7,11 @@ use rustium_css::style::{ContentItem, Cursor, Image};
 use rustium_css::tokenizer::{tokenize, Token};
 use rustium_css::{media, MatchContext, PseudoElement, StyleTree, Stylesheet, Stylist, Viewport};
 use rustium_dom::{Document, NodeId};
-use rustium_layout::{layout_document, FontContext, Fragment, FragmentKind};
+use rustium_layout::{layout_document, FontContext, Fragment, FragmentKind, PageUnits};
 use rustium_net::{decode_css, decode_html, mime_essence, Request, Response};
-use rustium_paint::{content_extent, hit_test, paint, Bitmap, Canvas, Hit, Rect, Resources, Scene, Scroll};
+use rustium_paint::{
+    content_extent, hit_test, paint, transform_matrix, Bitmap, Canvas, Hit, Matrix, Rect, Resources, Scene, Scroll,
+};
 use rustium_url::Url;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -54,6 +56,8 @@ pub struct Page {
     pending_sheets: usize,
     pending: usize,
     fonts: PageFonts,
+    /// Computed styles depend on font metrics.
+    font_units: bool,
     stylist: Option<Stylist>,
     styles: StyleTree,
     layout: Option<Fragment>,
@@ -134,6 +138,7 @@ impl Page {
             pending_sheets: 0,
             pending: 0,
             fonts: PageFonts::default(),
+            font_units: false,
             stylist: None,
             styles: StyleTree::default(),
             layout: None,
@@ -338,7 +343,7 @@ impl Page {
                     _ => None,
                 };
                 self.fonts.receive(&url, data);
-                self.mark(Dirty::Layout);
+                self.mark(if self.font_units { Dirty::Style } else { Dirty::Layout });
             }
             _ => {}
         }
@@ -387,6 +392,7 @@ impl Page {
             self.stylist = Some(Stylist::new(&sheets, self.viewport, self.quirks()));
         }
         let restyle = self.dirty >= Dirty::Style || self.layout.is_none();
+        self.fonts.install(fonts);
         if restyle {
             let cx = MatchContext {
                 hovered: self.hovered.clone(),
@@ -396,7 +402,9 @@ impl Page {
                 target: self.target,
             };
             if let Some(s) = &self.stylist {
-                self.styles = s.style_document(&self.doc, &cx);
+                let units = PageUnits::new(fonts);
+                self.styles = s.style_document(&self.doc, &cx, &units);
+                self.font_units = units.used.get();
             }
             self.collect_backgrounds(fetcher);
         }
@@ -462,41 +470,53 @@ impl Page {
         find_fragment(self.layout.as_ref()?, n, 0.0, 0.0).map(|(f, x, y)| Rect::new(x, y, f.w, f.h))
     }
 
-    /// One line per element with a box: a selector path, then the left, top,
-    /// width and height of its bounding box.
-    pub fn dump_layout(&self) -> String {
-        fn visit(f: &Fragment, x: f32, y: f32, fixed: (f32, f32), out: &mut HashMap<NodeId, Rect>) {
+    /// The bounding box of every element that has one, in page coordinates and
+    /// with transforms applied.
+    pub fn element_rects(&self) -> HashMap<NodeId, Rect> {
+        fn union(a: Rect, b: Rect) -> Rect {
+            Rect { x0: a.x0.min(b.x0), y0: a.y0.min(b.y0), x1: a.x1.max(b.x1), y1: a.y1.max(b.y1) }
+        }
+        fn visit(f: &Fragment, (x, y): (f32, f32), m: &Matrix, fixed: (f32, f32), out: &mut HashMap<NodeId, Rect>) {
             for c in &f.children {
                 let (x, y) = if c.fixed { (fixed.0 + c.x, fixed.1 + c.y) } else { (x + c.x, y + c.y) };
                 let is_box = !matches!(c.kind, FragmentKind::Text(_) | FragmentKind::Shape(_));
+                let mut r = Rect::new(x, y, c.w, c.h);
+                let inner = if is_box && c.style.is_transformed() { m.then(transform_matrix(&c.style, r)) } else { *m };
                 if let Some(n) = c.node.filter(|_| is_box) {
-                    let r = Rect::new(x, y, c.w, c.h);
-                    out.entry(n)
-                        .and_modify(|o| {
-                            let (a, b) = (*o, r);
-                            *o = Rect { x0: a.x0.min(b.x0), y0: a.y0.min(b.y0), x1: a.x1.max(b.x1), y1: a.y1.max(b.y1) };
-                        })
-                        .or_insert(r);
+                    if c.is_empty_inline() {
+                        r.y1 = r.y0;
+                    }
+                    let r = r.map(&inner);
+                    out.entry(n).and_modify(|o| *o = union(*o, r)).or_insert(r);
                 }
-                visit(c, x, y, fixed, out);
+                visit(c, (x, y), &inner, fixed, out);
             }
         }
         let mut rects = HashMap::new();
         if let Some(l) = &self.layout {
-            visit(l, 0.0, 0.0, self.scroll.page, &mut rects);
+            visit(l, (0.0, 0.0), &Matrix::IDENTITY, self.scroll.page, &mut rects);
         }
+        // Inline boxes around blocks alone take up the blocks' area.
+        let order: Vec<NodeId> = self.doc.descendants(Document::ROOT).collect();
+        for &n in order.iter().rev() {
+            let is_inline = self.styles.get(n).is_some_and(|s| s.display == rustium_css::style::Display::Inline);
+            if is_inline && !rects.contains_key(&n) {
+                let kids = self.doc.children(n).iter().filter_map(|k| rects.get(k)).copied();
+                if let Some(r) = kids.reduce(union) {
+                    rects.insert(n, r);
+                }
+            }
+        }
+        rects
+    }
+
+    /// One line per element with a box: a selector path, then the left, top,
+    /// width and height of its bounding box.
+    pub fn dump_layout(&self) -> String {
+        let rects = self.element_rects();
         let mut out = String::new();
         for n in self.doc.descendants(Document::ROOT) {
-            let r = rects.get(&n).copied().or_else(|| {
-                // Inline boxes around blocks alone take up the blocks' area.
-                let hides = |s: &rustium_css::ComputedStyle| s.display != rustium_css::style::Display::Inline;
-                if self.styles.get(n).is_none_or(|s| hides(s)) {
-                    return None;
-                }
-                let kids = self.doc.children(n).iter().filter_map(|k| rects.get(k)).copied();
-                kids.reduce(|a, b| Rect { x0: a.x0.min(b.x0), y0: a.y0.min(b.y0), x1: a.x1.max(b.x1), y1: a.y1.max(b.y1) })
-            });
-            let Some(r) = r else { continue };
+            let Some(r) = rects.get(&n) else { continue };
             let mut path = Vec::new();
             for a in self.ancestors(Some(n)) {
                 let (Some(e), Some(p)) = (self.doc.element(a), self.doc.parent(a)) else { continue };
@@ -504,7 +524,7 @@ impl Page {
                 path.push(format!("{}:{}", e.name, index + 1));
             }
             path.reverse();
-            out += &format!("{}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\n", path.join(">"), r.x0, r.y0, r.w(), r.h());
+            out += &format!("{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\n", path.join(">"), r.x0, r.y0, r.w(), r.h());
         }
         out
     }

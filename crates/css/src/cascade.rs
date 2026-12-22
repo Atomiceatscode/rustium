@@ -8,6 +8,7 @@ use crate::properties::{apply, ApplyContext, KEYWORD_SIZES};
 use crate::selector::{MatchContext, PseudoElement, Selector, Simple};
 use crate::style::*;
 use crate::tokenizer::Token;
+use crate::values::FontUnits;
 use crate::Color;
 use rustium_dom::{Document, Namespace, NodeId};
 use std::collections::HashMap;
@@ -175,7 +176,7 @@ impl Stylist {
         }
     }
 
-    pub fn style_document(&self, doc: &Document, ctx: &MatchContext) -> StyleTree {
+    pub fn style_document(&self, doc: &Document, ctx: &MatchContext, fonts: &dyn FontUnits) -> StyleTree {
         let mut tree = StyleTree { styles: vec![None; doc.len()], ..Default::default() };
         let Some(root) = doc.document_element() else { return tree };
         let initial = ComputedStyle::default();
@@ -184,7 +185,7 @@ impl Stylist {
         let mut stack = vec![(root, None::<Rc<ComputedStyle>>)];
         while let Some((n, parent)) = stack.pop() {
             let parent_style = parent.as_deref().unwrap_or(&initial);
-            let style = Rc::new(self.compute(doc, n, None, parent_style, root_size, parent.is_none(), ctx));
+            let style = Rc::new(self.compute(doc, n, None, parent_style, root_size, parent.is_none(), ctx, fonts));
             if parent.is_none() {
                 root_size = style.text.font_size;
             }
@@ -193,17 +194,17 @@ impl Stylist {
                 continue;
             }
             for p in [PseudoElement::Before, PseudoElement::After] {
-                let ps = self.compute(doc, n, Some(p), &style, root_size, false, ctx);
+                let ps = self.compute(doc, n, Some(p), &style, root_size, false, ctx, fonts);
                 if ps.content.is_some() && ps.display != Display::None {
                     tree.pseudo.insert((n, p), Rc::new(ps));
                 }
             }
             if style.display == Display::ListItem {
-                let ps = self.compute(doc, n, Some(PseudoElement::Marker), &style, root_size, false, ctx);
+                let ps = self.compute(doc, n, Some(PseudoElement::Marker), &style, root_size, false, ctx, fonts);
                 tree.pseudo.insert((n, PseudoElement::Marker), Rc::new(ps));
             }
             if doc.is_html(n, "input") || doc.is_html(n, "textarea") {
-                let ps = self.compute(doc, n, Some(PseudoElement::Placeholder), &style, root_size, false, ctx);
+                let ps = self.compute(doc, n, Some(PseudoElement::Placeholder), &style, root_size, false, ctx, fonts);
                 tree.pseudo.insert((n, PseudoElement::Placeholder), Rc::new(ps));
             }
             for &c in doc.children(n).iter().rev() {
@@ -227,6 +228,7 @@ impl Stylist {
         root_size: f32,
         is_root: bool,
         ctx: &MatchContext,
+        fonts: &dyn FontUnits,
     ) -> ComputedStyle {
         let e = doc.element(n).expect("only elements are styled");
         let mut matched: Vec<(Key, Rc<[Declaration]>)> = Vec::new();
@@ -280,7 +282,7 @@ impl Stylist {
         decls.extend(important.into_iter().map(|i| i.1));
 
         let mut s = ComputedStyle::inherit_from(parent);
-        self.apply_all(&mut s, &decls, &ApplyContext { parent, root_font_size: root_size, viewport: self.viewport });
+        self.apply_all(&mut s, &decls, &ApplyContext { parent, root_font_size: root_size, viewport: self.viewport, fonts });
         adjust(&mut s, parent, is_root);
         if s.appearance != Appearance::None {
             s.restyled = matched.iter().any(|(k, l)| {
@@ -472,6 +474,16 @@ fn adjust(s: &mut ComputedStyle, parent: &ComputedStyle, is_root: bool) {
         s.static_inline = s.is_out_of_flow() && s.display.is_inline_level();
         s.display = s.display.blockified();
     }
+    if s.legacy_box && matches!(s.display, Display::Flex | Display::InlineFlex) {
+        if s.line_clamp.is_some() && s.legacy_box_vertical {
+            s.display = if s.display == Display::Flex { Display::FlowRoot } else { Display::InlineBlock };
+        } else if s.legacy_box_vertical {
+            s.flex_direction = FlexDirection::Column;
+        }
+    }
+    if !(s.legacy_box && s.legacy_box_vertical) {
+        s.line_clamp = None;
+    }
     // `visible` and `clip` cannot be combined with scrolling on the other axis.
     if s.is_scroll_container() {
         for o in [&mut s.overflow_x, &mut s.overflow_y] {
@@ -487,12 +499,12 @@ fn adjust(s: &mut ComputedStyle, parent: &ComputedStyle, is_root: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::values::{Color, Lp, Size};
+    use crate::values::{Color, Lp, NoFonts, Size};
 
     fn style(html: &str, css: &str, id: &str) -> ComputedStyle {
         let doc = rustium_html::parse(html, false);
         let stylist = Stylist::new(&[Rc::new(Stylesheet::parse(css))], Viewport::default(), false);
-        let tree = stylist.style_document(&doc, &MatchContext::default());
+        let tree = stylist.style_document(&doc, &MatchContext::default(), &NoFonts);
         let n = doc.descendants(Document::ROOT).find(|&n| doc.attr(n, "id") == Some(id)).unwrap();
         (**tree.get(n).unwrap()).clone()
     }

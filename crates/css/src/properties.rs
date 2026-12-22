@@ -4,7 +4,7 @@ use crate::media::Viewport;
 use crate::selector::split_commas;
 use crate::style::*;
 use crate::tokenizer::Token;
-use crate::values::{Calc, Color, Cursor as Cur, Lp, Size, Units};
+use crate::values::{is_font_unit, Calc, Color, Cursor as Cur, FontSizes, FontUnits, Lp, NoFonts, Size, Units};
 use std::rc::Rc;
 
 /// Everything a declaration's computed value can depend on.
@@ -12,6 +12,7 @@ pub struct ApplyContext<'a> {
     pub parent: &'a ComputedStyle,
     pub root_font_size: f32,
     pub viewport: Viewport,
+    pub fonts: &'a dyn FontUnits,
 }
 
 /// Whether the engine understands `name: value` (for `@supports`).
@@ -20,7 +21,7 @@ pub fn supports(name: &str, value: &[Token]) -> bool {
         return true;
     }
     let parent = ComputedStyle::default();
-    let ctx = ApplyContext { parent: &parent, root_font_size: 16.0, viewport: Viewport::default() };
+    let ctx = ApplyContext { parent: &parent, root_font_size: 16.0, viewport: Viewport::default(), fonts: &NoFonts };
     let mut s = parent.clone();
     let name = name.to_ascii_lowercase();
     if value.iter().any(|t| matches!(t, Token::Function(f) if &**f == "var")) {
@@ -45,6 +46,14 @@ fn longhands(name: &str) -> Option<&'static [&'static str]> {
         "border-width" => &["border-top-width", "border-right-width", "border-bottom-width", "border-left-width"],
         "border-style" => &["border-top-style", "border-right-style", "border-bottom-style", "border-left-style"],
         "border-color" => &["border-top-color", "border-right-color", "border-bottom-color", "border-left-color"],
+        "border-block" => &["border-block-width", "border-block-style", "border-block-color"],
+        "border-inline" => &["border-inline-width", "border-inline-style", "border-inline-color"],
+        "border-block-width" => &["border-top-width", "border-bottom-width"],
+        "border-block-style" => &["border-top-style", "border-bottom-style"],
+        "border-block-color" => &["border-top-color", "border-bottom-color"],
+        "border-inline-width" => &["border-left-width", "border-right-width"],
+        "border-inline-style" => &["border-left-style", "border-right-style"],
+        "border-inline-color" => &["border-left-color", "border-right-color"],
         "border-top" => &["border-top-width", "border-top-style", "border-top-color"],
         "border-right" => &["border-right-width", "border-right-style", "border-right-color"],
         "border-bottom" => &["border-bottom-width", "border-bottom-style", "border-bottom-color"],
@@ -66,7 +75,18 @@ fn longhands(name: &str) -> Option<&'static [&'static str]> {
             "background-attachment",
         ],
         "mask" => &["mask-image", "mask-position", "mask-size", "mask-repeat", "mask-origin", "mask-clip"],
-        "font" => &["font-family", "font-size", "font-weight", "font-style", "line-height"],
+        "font" => &[
+            "font-family",
+            "font-size",
+            "font-weight",
+            "font-style",
+            "line-height",
+            "font-variant",
+            "font-stretch",
+            "font-kerning",
+            "font-feature-settings",
+            "font-variation-settings",
+        ],
         "list-style" => &["list-style-type", "list-style-position"],
         "text-decoration" => &["text-decoration-line", "text-decoration-color"],
         "overflow" => &["overflow-x", "overflow-y"],
@@ -106,6 +126,14 @@ fn canonical_name(name: &str) -> &str {
         "border-block-end" => "border-bottom",
         "border-inline-start-width" => "border-left-width",
         "border-inline-end-width" => "border-right-width",
+        "border-block-start-width" => "border-top-width",
+        "border-block-start-style" => "border-top-style",
+        "border-block-start-color" => "border-top-color",
+        "border-block-end-width" => "border-bottom-width",
+        "border-block-end-style" => "border-bottom-style",
+        "border-block-end-color" => "border-bottom-color",
+        "border-inline-start-style" => "border-left-style",
+        "border-inline-end-style" => "border-right-style",
         "border-inline-start-color" => "border-left-color",
         "border-inline-end-color" => "border-right-color",
         "border-start-start-radius" => "border-top-left-radius",
@@ -145,6 +173,12 @@ fn canonical_name(name: &str) -> &str {
 fn copy(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> Option<bool> {
     if name == "font-size" {
         dst.text_mut().size_origin = src.text.size_origin;
+    }
+    if name == "display" {
+        dst.legacy_box = src.legacy_box;
+    }
+    if copy_font_option(dst, src, name).is_some() {
+        return Some(true);
     }
     macro_rules! table {
         (text { $($t:literal => $tf:ident,)* } own { $($b:literal => { $($bf:tt)+ },)* }) => {
@@ -202,6 +236,7 @@ fn copy(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> Option<bool
             "counter-reset" => { counter_reset }, "counter-increment" => { counter_increment },
             "counter-set" => { counter_set },
             "text-decoration-line" => { text_decoration }, "text-decoration-color" => { text_decoration_color },
+            "-webkit-line-clamp" => { line_clamp }, "-webkit-box-orient" => { legacy_box_vertical },
             "text-overflow" => { text_overflow_ellipsis }, "content" => { content }, "object-fit" => { object_fit },
             "appearance" => { appearance },
             "table-layout" => { table_layout_fixed }, "flex-direction" => { flex_direction },
@@ -254,11 +289,22 @@ pub fn apply(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCont
             return apply_wide_keyword(s, name, &kw, ctx);
         }
     }
+    // Font-relative units in `font-size` itself refer to the parent.
+    let of = if matches!(name, "font-size" | "font") { &ctx.parent.text } else { &s.text };
+    let sizes = if value.iter().any(|t| matches!(t, Token::Dimension(_, u) if is_font_unit(u))) {
+        ctx.fonts.sizes(of)
+    } else {
+        FontSizes::fallback(of.font_size)
+    };
     let units = Units {
-        // Font-relative units in `font-size` itself refer to the parent.
-        em: if matches!(name, "font-size" | "font") { ctx.parent.text.font_size } else { s.text.font_size },
+        em: of.font_size,
+        font: sizes,
         rem: ctx.root_font_size,
-        line_height: used_line_height(&s.text),
+        line_height: match of.line_height {
+            LineHeight::Normal => sizes.line,
+            LineHeight::Number(n) => n * of.font_size,
+            LineHeight::Px(p) => p,
+        },
         // `light-dark()` follows the element's own colour scheme.
         viewport: Viewport { dark: s.text.dark, ..ctx.viewport },
     };
@@ -350,6 +396,24 @@ pub fn apply(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCont
             }
             Some(())
         }
+        "border-block-width" | "border-inline-width" => {
+            let (start, end) = pair(c, line_width)?;
+            let (a, b) = if name == "border-block-width" { (TOP, BOTTOM) } else { (LEFT, RIGHT) };
+            (s.border_width[a], s.border_width[b]) = (start, end);
+            Some(())
+        }
+        "border-block-style" | "border-inline-style" => {
+            let (start, end) = pair(c, border_style)?;
+            let (a, b) = if name == "border-block-style" { (TOP, BOTTOM) } else { (LEFT, RIGHT) };
+            (s.border_style[a], s.border_style[b]) = (start, end);
+            Some(())
+        }
+        "border-block-color" | "border-inline-color" => {
+            let (start, end) = pair(c, Cur::color)?;
+            let (a, b) = if name == "border-block-color" { (TOP, BOTTOM) } else { (LEFT, RIGHT) };
+            (s.border_color[a], s.border_color[b]) = (start, end);
+            Some(())
+        }
         "border-width" => set!(s.border_width, sides(c, line_width)?),
         "border-style" => set!(s.border_style, sides(c, border_style)?),
         "border-color" => set!(s.border_color, sides(c, Cur::color)?),
@@ -395,7 +459,24 @@ pub fn apply(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCont
         }
 
         // ---- positioning and formatting -----------------------------------
-        "display" => set!(s.display, display(c)?),
+        "display" => {
+            let legacy = matches!(value, [Token::Ident(k)] if k.to_ascii_lowercase().contains("-box"));
+            set!(s.display, display(c)?)?;
+            s.legacy_box = legacy;
+            Some(())
+        }
+        "-webkit-line-clamp" | "line-clamp" => {
+            let n = if c.eat_ident("none") { None } else { Some(c.number().filter(|n| *n >= 1.0)? as u32) };
+            set!(s.line_clamp, n)
+        }
+        "-webkit-box-orient" => {
+            set!(s.legacy_box_vertical, matches!(c.ident()?.as_str(), "vertical" | "block-axis"))
+        }
+        "-webkit-box-flex" => {
+            let n = c.number().filter(|n| *n >= 0.0)?;
+            (s.flex_grow, s.flex_shrink) = (n, n.min(1.0));
+            Some(())
+        }
         "position" => keyword!(s.position, Position),
         "float" => keyword!(s.float, Float),
         "clear" => keyword!(s.clear, Clear),
@@ -533,6 +614,85 @@ pub fn apply(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCont
             set!(s.text_mut().color, col)
         }
         "font" => font(s, c, ctx),
+        "font-variant" => {
+            let mut o = FontOptions { variants: Vec::new(), no_ligatures: false, ..(*s.text.font_options).clone() };
+            o.small_caps = SmallCaps::None;
+            if !c.eat_ident("normal") {
+                font_variants(c, &mut o)?;
+            }
+            set_font_options(s, c, o)
+        }
+        "font-variant-caps" => {
+            let small_caps = match c.ident()?.as_str() {
+                "normal" => SmallCaps::None,
+                "small-caps" | "petite-caps" => SmallCaps::Lower,
+                "all-small-caps" | "all-petite-caps" => SmallCaps::All,
+                "unicase" | "titling-caps" => SmallCaps::None,
+                _ => return None,
+            };
+            let o = FontOptions { small_caps, ..(*s.text.font_options).clone() };
+            set_font_options(s, c, o)
+        }
+        "font-variant-ligatures" | "font-variant-numeric" | "font-variant-east-asian" | "font-variant-position"
+        | "font-variant-alternates" => {
+            let mut o = (*s.text.font_options).clone();
+            // Drop what the same property turned on before.
+            let own: &[&[u8; 4]] = match name {
+                "font-variant-ligatures" => &[b"dlig", b"hlig"],
+                "font-variant-numeric" => {
+                    &[b"lnum", b"onum", b"pnum", b"tnum", b"frac", b"afrc", b"ordn", b"zero"]
+                }
+                "font-variant-position" => &[b"subs", b"sups"],
+                _ => &[],
+            };
+            o.variants.retain(|v| !own.contains(&v));
+            if name == "font-variant-ligatures" {
+                o.no_ligatures = false;
+            }
+            if !c.eat_ident("normal") {
+                font_variants(c, &mut o)?;
+            }
+            set_font_options(s, c, o)
+        }
+        "font-kerning" => {
+            let no_kerning = c.ident()? == "none";
+            let o = FontOptions { no_kerning, ..(*s.text.font_options).clone() };
+            set_font_options(s, c, o)
+        }
+        "font-stretch" => {
+            let stretch = font_stretch(c)?;
+            let o = FontOptions { stretch, ..(*s.text.font_options).clone() };
+            set_font_options(s, c, o)
+        }
+        "font-feature-settings" => {
+            let mut features = Vec::new();
+            if !c.eat_ident("normal") {
+                loop {
+                    let tag = font_tag(c)?;
+                    let on = c.eat_ident("on");
+                    let v = if on { 1.0 } else if c.eat_ident("off") { 0.0 } else { c.number().unwrap_or(1.0) };
+                    features.push((tag, v as u32));
+                    if !c.eat(&Token::Comma) {
+                        break;
+                    }
+                }
+            }
+            let o = FontOptions { features, ..(*s.text.font_options).clone() };
+            set_font_options(s, c, o)
+        }
+        "font-variation-settings" => {
+            let mut variations = Vec::new();
+            if !c.eat_ident("normal") {
+                loop {
+                    variations.push((font_tag(c)?, c.number()?));
+                    if !c.eat(&Token::Comma) {
+                        break;
+                    }
+                }
+            }
+            let o = FontOptions { variations, ..(*s.text.font_options).clone() };
+            set_font_options(s, c, o)
+        }
         "font-family" => {
             let f = font_family(value)?;
             s.text_mut().font_family = f;
@@ -934,13 +1094,6 @@ pub fn apply(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCont
     }
 }
 
-pub fn used_line_height(t: &TextStyle) -> f32 {
-    match t.line_height {
-        LineHeight::Normal => t.font_size * 1.2,
-        LineHeight::Number(n) => n * t.font_size,
-        LineHeight::Px(p) => p,
-    }
-}
 
 // ---- value helpers ----------------------------------------------------
 
@@ -990,7 +1143,10 @@ fn radius(c: &mut Cur) -> Option<Lp> {
 
 fn line_width(c: &mut Cur) -> Option<f32> {
     if let Some(l) = c.length() {
-        return Some(l.max(0.0));
+        // Whole device pixels, but never so thin that the line disappears.
+        let scale = c.units.viewport.scale;
+        let device = l.max(0.0) * scale;
+        return Some(if device > 0.0 && device < 1.0 { 1.0 } else { device.floor() } / scale);
     }
     c.attempt(|c| match c.ident()?.as_str() {
         "thin" => Some(1.0),
@@ -1173,8 +1329,125 @@ fn font_family(value: &[Token]) -> Option<Rc<[Rc<str>]>> {
         .collect()
 }
 
+/// Copies one of the properties kept in [`FontOptions`].
+fn copy_font_option(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> Option<()> {
+    if !name.starts_with("font-") {
+        return None;
+    }
+    let from = &src.text.font_options;
+    let mut o = (*dst.text.font_options).clone();
+    match name {
+        "font-variant" => {
+            (o.small_caps, o.no_ligatures, o.variants) = (from.small_caps, from.no_ligatures, from.variants.clone())
+        }
+        "font-variant-caps" => o.small_caps = from.small_caps,
+        "font-variant-ligatures" => o.no_ligatures = from.no_ligatures,
+        "font-variant-numeric" | "font-variant-east-asian" | "font-variant-position" | "font-variant-alternates" => {
+            o.variants = from.variants.clone()
+        }
+        "font-kerning" => o.no_kerning = from.no_kerning,
+        "font-stretch" => o.stretch = from.stretch,
+        "font-feature-settings" => o.features = from.features.clone(),
+        "font-variation-settings" => o.variations = from.variations.clone(),
+        _ => return None,
+    }
+    dst.text_mut().font_options = Rc::new(o);
+    Some(())
+}
+
+fn set_font_options(s: &mut ComputedStyle, c: &Cur, o: FontOptions) -> Option<()> {
+    if !c.done() {
+        return None;
+    }
+    if *s.text.font_options != o {
+        s.text_mut().font_options = Rc::new(o);
+    }
+    Some(())
+}
+
+/// The keywords of `font-variant` and its longhands other than `normal`.
+fn font_variants(c: &mut Cur, o: &mut FontOptions) -> Option<()> {
+    while !c.done() {
+        if let Some(Token::Function(_)) = c.peek() {
+            // Named alternates need `@font-feature-values`.
+            c.i = c.t.len();
+            break;
+        }
+        let tag = match c.ident()?.as_str() {
+            "none" | "no-common-ligatures" => {
+                o.no_ligatures = true;
+                continue;
+            }
+            "small-caps" | "petite-caps" => {
+                o.small_caps = SmallCaps::Lower;
+                continue;
+            }
+            "all-small-caps" | "all-petite-caps" => {
+                o.small_caps = SmallCaps::All;
+                continue;
+            }
+            "common-ligatures" | "contextual" | "no-contextual" | "no-discretionary-ligatures"
+            | "no-historical-ligatures" | "historical-forms" | "unicase" | "titling-caps" => continue,
+            "discretionary-ligatures" => b"dlig",
+            "historical-ligatures" => b"hlig",
+            "lining-nums" => b"lnum",
+            "oldstyle-nums" => b"onum",
+            "proportional-nums" => b"pnum",
+            "tabular-nums" => b"tnum",
+            "diagonal-fractions" => b"frac",
+            "stacked-fractions" => b"afrc",
+            "ordinal" => b"ordn",
+            "slashed-zero" => b"zero",
+            "sub" => b"subs",
+            "super" => b"sups",
+            "jis78" => b"jp78",
+            "jis83" => b"jp83",
+            "jis90" => b"jp90",
+            "jis04" => b"jp04",
+            "simplified" => b"smpl",
+            "traditional" => b"trad",
+            "full-width" => b"fwid",
+            "proportional-width" => b"pwid",
+            "ruby" => b"ruby",
+            _ => return None,
+        };
+        if !o.variants.contains(tag) {
+            o.variants.push(*tag);
+        }
+    }
+    Some(())
+}
+
+fn font_tag(c: &mut Cur) -> Option<[u8; 4]> {
+    match c.bump()? {
+        Token::String(t) => t.as_bytes().try_into().ok(),
+        _ => None,
+    }
+}
+
+fn font_stretch(c: &mut Cur) -> Option<f32> {
+    c.attempt(|c| {
+        if let Some(l) = c.lp() {
+            return Some(l.resolve(100.0)).filter(|v| *v >= 0.0);
+        }
+        Some(match c.ident()?.as_str() {
+            "ultra-condensed" => 50.0,
+            "extra-condensed" => 62.5,
+            "condensed" => 75.0,
+            "semi-condensed" => 87.5,
+            "normal" => 100.0,
+            "semi-expanded" => 112.5,
+            "expanded" => 125.0,
+            "extra-expanded" => 150.0,
+            "ultra-expanded" => 200.0,
+            _ => return None,
+        })
+    })
+}
+
 fn font(s: &mut ComputedStyle, c: &mut Cur, ctx: &ApplyContext) -> Option<()> {
     let (mut italic, mut weight) = (false, 400);
+    let mut options = FontOptions::default();
     if let [Token::Ident(k)] = c.t {
         // System fonts: `font: menu` and friends.
         if matches!(&**k, "caption" | "icon" | "menu" | "message-box" | "small-caption" | "status-bar") {
@@ -1188,9 +1461,13 @@ fn font(s: &mut ComputedStyle, c: &mut Cur, ctx: &ApplyContext) -> Option<()> {
     let (size, origin) = loop {
         if c.eat_ident("italic") || c.eat_ident("oblique") {
             italic = true;
-        } else if c.eat_ident("normal") || c.eat_ident("small-caps") {
+        } else if c.eat_ident("small-caps") {
+            options.small_caps = SmallCaps::Lower;
+        } else if c.eat_ident("normal") {
         } else if let Some(w) = font_weight(c, ctx.parent) {
             weight = w;
+        } else if let Some(w) = matches!(c.peek(), Some(Token::Ident(_))).then(|| font_stretch(c)).flatten() {
+            options.stretch = w;
         } else {
             break font_size(c, ctx.parent)?;
         }
@@ -1205,6 +1482,7 @@ fn font(s: &mut ComputedStyle, c: &mut Cur, ctx: &ApplyContext) -> Option<()> {
     let t = s.text_mut();
     (t.font_family, t.font_size, t.font_weight, t.italic, t.line_height) = (family, size, weight, italic, lh);
     t.size_origin = origin;
+    t.font_options = Rc::new(options);
     Some(())
 }
 
@@ -1712,7 +1990,7 @@ mod tests {
     fn styled(css: &str) -> ComputedStyle {
         let mut parent = ComputedStyle::default();
         parent.text_mut().font_size = 20.0;
-        let ctx = ApplyContext { parent: &parent, root_font_size: 16.0, viewport: Viewport::default() };
+        let ctx = ApplyContext { parent: &parent, root_font_size: 16.0, viewport: Viewport::default(), fonts: &NoFonts };
         let mut s = ComputedStyle::inherit_from(&parent);
         for d in crate::parser::parse_declarations(css) {
             apply(&mut s, &d.name, &d.value, &ctx);

@@ -13,7 +13,7 @@ mod table;
 pub mod woff;
 
 pub use boxes::{BoxId, BoxKind, BoxNode, BoxTree, Replaced, Shape};
-pub use fonts::{face_distance, FaceId, FontContext, FontMetrics, Glyph, ShapedText, WebFont, WebFontSource};
+pub use fonts::{face_distance, FaceId, FontContext, FontMetrics, Glyph, PageUnits, ShapedText, WebFont, WebFontSource};
 pub use rustybuzz::ttf_parser::OutlineBuilder;
 
 use boxes::ControlSize;
@@ -171,6 +171,8 @@ struct Layouter<'a> {
     /// Trial layouts. Flex, grid and table containers measure their items
     /// before placing them; without this, nesting would cost exponential time.
     measured: HashMap<(BoxId, [u32; 6]), Measured>,
+    /// Lines left before `-webkit-line-clamp` cuts the text off.
+    clamp: Option<u32>,
 }
 
 /// Lays out a styled document. The result's size covers the whole page.
@@ -195,6 +197,7 @@ pub fn layout_document(
         decorations: Vec::new(),
         segments: HashMap::new(),
         measured: HashMap::new(),
+        clamp: None,
     };
     let c = Constraint::new(width, Some(height), Width::Fill);
     let mut page = Fragment::new(Rc::default(), None, width, height);
@@ -239,6 +242,11 @@ fn fill_viewport(doc: &Document, tree: &mut BoxTree, root: BoxId, width: f32, he
 }
 
 impl Fragment {
+    /// An inline element without content, padding or borders leaves no box.
+    pub fn is_empty_inline(&self) -> bool {
+        matches!(self.kind, FragmentKind::Inline { .. }) && self.children.is_empty() && self.w == 0.0
+    }
+
     fn new(style: Rc<ComputedStyle>, node: Option<NodeId>, w: f32, h: f32) -> Self {
         Fragment {
             x: 0.0,
@@ -312,11 +320,22 @@ fn relative_offset(s: &ComputedStyle, cbw: f32, cbh: Option<f32>) -> (f32, f32) 
     (dx, dy)
 }
 
+/// Cuts a length to a multiple of 1/64 pixel. Chrome's layout works in these
+/// units, and over a long page the difference adds up to whole pixels.
+pub(crate) fn unit(v: f32) -> f32 {
+    (v * 64.0).trunc() / 64.0
+}
+
+/// Rounds up to a multiple of 1/64 pixel, as the widths of text do.
+pub(crate) fn unit_up(v: f32) -> f32 {
+    (v * 64.0 - 0.002).ceil() / 64.0
+}
+
 /// Resolves a size that does not depend on content.
 fn definite(s: &Size, basis: Option<f32>) -> Option<f32> {
     match s {
-        Size::Lp(l) if l.has_pct() => basis.map(|b| l.resolve(b)),
-        Size::Lp(l) => Some(l.resolve(0.0)),
+        Size::Lp(l) if l.has_pct() => basis.map(|b| unit(l.resolve(b))),
+        Size::Lp(l) => Some(unit(l.resolve(0.0))),
         _ => None,
     }
 }
@@ -332,7 +351,7 @@ impl<'a> Layouter<'a> {
         for i in 0..4 {
             // Percentages of margins and padding refer to the width on all sides.
             e.margin[i] = definite(&s.margin[i], Some(cbw)).unwrap_or(0.0);
-            e.padding[i] = s.padding[i].resolve(cbw).max(0.0);
+            e.padding[i] = unit(s.padding[i].resolve(cbw).max(0.0));
             e.border[i] = s.border(i);
         }
         // Menus keep their text clear of the arrow.
@@ -362,7 +381,7 @@ impl<'a> Layouter<'a> {
     fn resolve_width(&mut self, id: BoxId, size: &Size, cbw: f32, avail: f32, e: &Edges) -> Option<f32> {
         Some(match size {
             Size::Auto => return None,
-            Size::Lp(l) => Self::to_border_box(self.style(id), l.resolve(cbw), e.bp_h()),
+            Size::Lp(l) => Self::to_border_box(self.style(id), unit(l.resolve(cbw)), e.bp_h()),
             Size::MinContent => self.intrinsic(id).0,
             Size::MaxContent => self.intrinsic(id).1,
             Size::FitContent => {
@@ -398,11 +417,12 @@ impl<'a> Layouter<'a> {
                     let h = c.height.or_else(|| {
                         definite(&s.height, c.cbh).map(|h| Self::to_border_box(s, h, e.bp_v()))
                     })?;
-                    Some((h - e.bp_v()).max(0.0) * r + e.bp_h())
+                    Some(unit((h - e.bp_v()).max(0.0) * r) + e.bp_h())
                 });
                 match from_ratio {
                     Some(w) => w,
-                    None if shrink || self.tree.get(id).kind == BoxKind::Table => {
+                    // Tables and form controls do not stretch.
+                    None if shrink || self.tree.get(id).kind == BoxKind::Table || self.tree.get(id).fits_content => {
                         let (min, max) = self.intrinsic(id);
                         max.min(avail.max(min))
                     }
@@ -427,7 +447,7 @@ impl<'a> Layouter<'a> {
         let specified = if c.auto_height { None } else { definite(&s.height, c.cbh) };
         let h = match specified {
             Some(h) => Self::to_border_box(s, h, e.bp_v()),
-            None => (w - e.bp_h()).max(0.0) / s.aspect_ratio? + e.bp_v(),
+            None => unit((w - e.bp_h()).max(0.0) / s.aspect_ratio?) + e.bp_v(),
         };
         Some(self.clamp_height(id, h, c.cbh, e))
     }
@@ -451,6 +471,7 @@ impl<'a> Layouter<'a> {
         let isolated = b.style.display.is_inline_level() || b.style.is_floating() || b.style.is_out_of_flow();
         let saved = isolated.then(|| std::mem::take(&mut self.decorations));
         let depth = self.push_decoration(&b.style);
+        let clamp = std::mem::replace(&mut self.clamp, b.style.line_clamp);
         let e = self.edges(id, c.cbw);
         let mut f = match &b.kind {
             BoxKind::Replaced(r) => self.layout_replaced(id, r, &c, &e),
@@ -480,6 +501,7 @@ impl<'a> Layouter<'a> {
             self.add_legend(l, &mut f, &e);
         }
         self.decorations.truncate(depth);
+        self.clamp = clamp;
         if let Some(s) = saved {
             self.decorations = s;
         }
@@ -537,8 +559,8 @@ impl<'a> Layouter<'a> {
         match control {
             ControlSize::Button => self.inline_intrinsic(id).1,
             ControlSize::Field { cols } => {
-                // Chrome uses whole pixels for the default control font.
-                let average = if (average / s.text.font_size - 0.5).abs() < 0.001 { average.round() } else { average };
+                // Chrome never uses less than the nearest whole pixel.
+                let average = average.max(average.round());
                 (cols * average + max - average).ceil()
             }
             ControlSize::Picker => self.inline_intrinsic(id).1 + 38.0,
@@ -718,7 +740,7 @@ impl<'a> Layouter<'a> {
         let css_w = match c.width {
             Width::Exact(w) => Some(w),
             _ => match &s.width {
-                Size::Lp(l) => Some(Self::to_border_box(s, l.resolve(c.cbw), e.bp_h())),
+                Size::Lp(l) => Some(Self::to_border_box(s, unit(l.resolve(c.cbw)), e.bp_h())),
                 _ => None,
             },
         }
@@ -730,14 +752,14 @@ impl<'a> Layouter<'a> {
         let (nw, nh) = natural.unwrap_or((0.0, 0.0));
         let (mut w, mut h) = match (css_w, css_h, ratio) {
             (Some(w), Some(h), _) => (w, h),
-            (Some(w), None, Some(r)) => (w, w / r),
+            (Some(w), None, Some(r)) => (w, unit(w / r)),
             (Some(w), None, None) => (w, nh),
-            (None, Some(h), Some(r)) => (h * r, h),
+            (None, Some(h), Some(r)) => (unit(h * r), h),
             (None, Some(h), None) => (nw, h),
             // A ratio without a size fills the available width.
             (None, None, Some(r)) if svg_ratio.is_some() => {
                 let w = if avail < 1e6 { (avail - e.bp_h()).max(0.0) } else { 300.0 };
-                (w, w / r)
+                (w, unit(w / r))
             }
             (None, None, _) => (nw, nh),
         };
@@ -746,7 +768,7 @@ impl<'a> Layouter<'a> {
             let clamped = self.clamp_width(id, w + e.bp_h(), c.cbw, avail, e) - e.bp_h();
             if clamped != w && css_h.is_none() {
                 if let Some(r) = ratio {
-                    h = clamped / r;
+                    h = unit(clamped / r);
                 }
             }
             w = clamped;
@@ -755,7 +777,7 @@ impl<'a> Layouter<'a> {
             let clamped = self.clamp_height(id, h + e.bp_v(), c.cbh, e) - e.bp_v();
             if clamped != h && css_w.is_none() && !forced_w {
                 if let Some(r) = ratio {
-                    w = clamped * r;
+                    w = unit(clamped * r);
                 }
             }
             h = clamped;
@@ -801,7 +823,7 @@ impl<'a> Layouter<'a> {
         let e = self.edges(id, 0.0);
         let s: &ComputedStyle = &b.style;
         let fixed = |z: &Size| match z {
-            Size::Lp(l) if !l.has_pct() => Some(Self::to_border_box(s, l.resolve(0.0), e.bp_h())),
+            Size::Lp(l) if !l.has_pct() => Some(Self::to_border_box(s, unit(l.resolve(0.0)), e.bp_h())),
             _ => None,
         };
         let (mut min, mut max) = match fixed(&s.width) {
@@ -813,6 +835,14 @@ impl<'a> Layouter<'a> {
         };
         if let Some(m) = fixed(&s.max_width) {
             (min, max) = (min.min(m), max.min(m));
+        }
+        // Replaced elements and text fields limited by a percentage can shrink
+        // to nothing (CSS Sizing 3 §5.2.2).
+        let compressible = matches!(b.kind, BoxKind::Replaced(_))
+            || b.control.as_deref().is_some_and(|c| !matches!(c, ControlSize::Button));
+        let pct = |z: &Size| matches!(z, Size::Lp(l) if l.has_pct());
+        if compressible && (pct(&s.width) || pct(&s.max_width)) {
+            min = 0.0;
         }
         if let Some(m) = fixed(&s.min_width) {
             (min, max) = (min.max(m), max.max(m));
@@ -832,10 +862,7 @@ impl<'a> Layouter<'a> {
         let (mut lo, mut hi) = match &b.kind {
             BoxKind::Replaced(r) => {
                 let full = self.replaced_natural_width(id, r, &e);
-                // Images limited by a percentage can shrink to nothing.
-                let pct = |z: &Size| matches!(z, Size::Lp(l) if l.has_pct());
-                let shrinks = pct(&b.style.width) || pct(&b.style.max_width);
-                (if shrinks { 0.0 } else { full }, full)
+                (full, full)
             }
             BoxKind::BlockContainer => self.block_intrinsic(id),
             BoxKind::Flex => self.flex_intrinsic(id),

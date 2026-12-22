@@ -3,6 +3,7 @@
 
 use crate::media::Viewport;
 use crate::parser::block_end;
+use crate::style::TextStyle;
 use crate::tokenizer::Token;
 use std::rc::Rc;
 
@@ -119,10 +120,59 @@ pub enum Size {
     FitContent,
 }
 
+impl Size {
+    /// Whether the size is one of the keywords that measure content.
+    pub fn is_content(&self) -> bool {
+        matches!(self, Size::MinContent | Size::MaxContent | Size::FitContent)
+    }
+}
+
+/// Sizes taken from an element's primary font, in pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FontSizes {
+    /// Height of a lowercase x.
+    pub ex: f32,
+    /// Advance of the digit zero.
+    pub ch: f32,
+    /// Height of capital letters.
+    pub cap: f32,
+    /// Advance of the ideograph U+6C34.
+    pub ic: f32,
+    /// What `line-height: normal` comes to.
+    pub line: f32,
+}
+
+impl FontSizes {
+    /// What the specification prescribes when nothing is known about the font.
+    pub fn fallback(em: f32) -> Self {
+        FontSizes { ex: em * 0.5, ch: em * 0.5, cap: em, ic: em, line: em * 1.2 }
+    }
+}
+
+/// Gives the cascade access to fonts, for units such as `ex` and `ch`.
+pub trait FontUnits {
+    fn sizes(&self, s: &TextStyle) -> FontSizes;
+}
+
+/// Stands in where no fonts are available.
+pub struct NoFonts;
+
+impl FontUnits for NoFonts {
+    fn sizes(&self, s: &TextStyle) -> FontSizes {
+        FontSizes::fallback(s.font_size)
+    }
+}
+
+/// Whether a unit depends on more than the size of the font.
+pub fn is_font_unit(unit: &str) -> bool {
+    ["ex", "ch", "cap", "ic", "lh", "rex", "rch", "rcap", "ric", "rlh"].iter().any(|u| unit.eq_ignore_ascii_case(u))
+}
+
 /// Context for resolving relative units.
 #[derive(Clone, Copy)]
 pub struct Units {
     pub em: f32,
+    pub font: FontSizes,
     pub rem: f32,
     pub line_height: f32,
     pub viewport: Viewport,
@@ -130,7 +180,7 @@ pub struct Units {
 
 impl Default for Units {
     fn default() -> Self {
-        Units { em: 16.0, rem: 16.0, line_height: 19.2, viewport: Viewport::default() }
+        Units { em: 16.0, font: FontSizes::fallback(16.0), rem: 16.0, line_height: 19.2, viewport: Viewport::default() }
     }
 }
 
@@ -141,9 +191,13 @@ impl Units {
             "px" => v,
             "em" => v * self.em,
             "rem" => v * self.rem,
-            // Without per-font metrics here, use the fallback the spec gives.
-            "ex" | "ch" | "rex" | "rch" => v * self.em * 0.5,
-            "ic" | "cap" => v * self.em,
+            "ex" => v * self.font.ex,
+            "ch" => v * self.font.ch,
+            "cap" => v * self.font.cap,
+            "ic" => v * self.font.ic,
+            "rex" | "rch" => v * self.rem * 0.5,
+            "ric" | "rcap" => v * self.rem,
+            "rlh" => v * self.rem * 1.2,
             "lh" => v * self.line_height,
             "vw" | "svw" | "lvw" | "dvw" | "vi" | "svi" | "lvi" | "dvi" | "cqw" | "cqi" => v * vp.width / 100.0,
             "vh" | "svh" | "lvh" | "dvh" | "vb" | "svb" | "lvb" | "dvb" | "cqh" | "cqb" => v * vp.height / 100.0,
@@ -687,6 +741,7 @@ mod tests {
     fn units() -> Units {
         Units {
             em: 10.0,
+            font: FontSizes::fallback(10.0),
             rem: 16.0,
             line_height: 20.0,
             viewport: Viewport { width: 1000.0, height: 500.0, ..Default::default() },
