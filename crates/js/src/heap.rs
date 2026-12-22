@@ -1,0 +1,1184 @@
+//! Values, the objects they refer to, and the garbage collector.
+//!
+//! Everything lives in arenas and is addressed by index, so a stale reference
+//! could at worst name the wrong object. The collector marks from the roots
+//! and sweeps. It only runs between instructions, when all values in use are
+//! in registers, in other objects, or in the list of temporary roots.
+
+use crate::ast::Func;
+use crate::atoms::{Atom, Atoms};
+use crate::bigint::BigInt;
+use crate::builtins::IntlObject;
+use crate::code::{Code, Unit};
+use crate::regex::Regex;
+use crate::string::{FastMap, Str, StrBuf};
+use crate::vm::Vm;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, VecDeque};
+use std::rc::{Rc, Weak};
+
+macro_rules! ids {
+    ($($name:ident),*) => { $(
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+        pub struct $name(pub u32);
+        impl $name {
+            #[inline(always)]
+            pub fn i(self) -> usize {
+                self.0 as usize
+            }
+        }
+    )* };
+}
+ids!(ObjId, StrId, SymId, BigId, EnvId, ShapeId);
+
+/// The end of a chain of environments.
+pub const NO_ENV: EnvId = EnvId(u32::MAX);
+
+#[derive(Clone, Copy, Debug)]
+#[repr(u8)]
+pub enum Value {
+    /// Not a JavaScript value: a hole in an array, a variable that is not
+    /// initialised, or a property that is created on first use.
+    Empty,
+    Undefined,
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(StrId),
+    Sym(SymId),
+    Big(BigId),
+    Obj(ObjId),
+}
+
+impl Value {
+    pub fn is_undefined(self) -> bool {
+        matches!(self, Value::Undefined)
+    }
+    pub fn is_nullish(self) -> bool {
+        matches!(self, Value::Undefined | Value::Null)
+    }
+    pub fn is_empty(self) -> bool {
+        matches!(self, Value::Empty)
+    }
+    pub fn as_obj(self) -> Option<ObjId> {
+        match self {
+            Value::Obj(o) => Some(o),
+            _ => None,
+        }
+    }
+}
+impl From<bool> for Value {
+    fn from(b: bool) -> Value {
+        Value::Bool(b)
+    }
+}
+impl From<f64> for Value {
+    fn from(n: f64) -> Value {
+        Value::Num(n)
+    }
+}
+impl From<ObjId> for Value {
+    fn from(o: ObjId) -> Value {
+        Value::Obj(o)
+    }
+}
+impl From<Option<ObjId>> for Value {
+    fn from(o: Option<ObjId>) -> Value {
+        o.map_or(Value::Null, Value::Obj)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum PropKey {
+    Str(Atom),
+    Index(u32),
+    Sym(SymId),
+}
+impl From<Atom> for PropKey {
+    /// The atom must not be an array index.
+    fn from(a: Atom) -> PropKey {
+        PropKey::Str(a)
+    }
+}
+
+/// Attributes of a property.
+pub type Attrs = u8;
+pub const W: Attrs = 1;
+pub const E: Attrs = 2;
+pub const C: Attrs = 4;
+/// The value is an object of kind [`Kind::Accessor`].
+pub const ACCESSOR: Attrs = 8;
+pub const WEC: Attrs = W | E | C;
+/// Attributes of built-in methods.
+pub const WC: Attrs = W | C;
+
+// ---- shapes -----------------------------------------------------------
+
+#[derive(Default, Clone)]
+struct Table {
+    keys: Vec<(PropKey, Attrs)>,
+    index: Option<FastMap<PropKey, u32>>,
+}
+
+const TOMB: PropKey = PropKey::Index(u32::MAX);
+
+impl Table {
+    fn find(&self, key: PropKey, len: usize) -> Option<usize> {
+        if let Some(m) = &self.index {
+            return m.get(&key).map(|&i| i as usize).filter(|&i| i < len);
+        }
+        self.keys[..len].iter().position(|k| k.0 == key)
+    }
+    fn push(&mut self, key: PropKey, attrs: Attrs) {
+        self.keys.push((key, attrs));
+        let n = self.keys.len();
+        match &mut self.index {
+            Some(m) => drop(m.insert(key, n as u32 - 1)),
+            None if n > 8 => {
+                let all = self.keys.iter().enumerate().filter(|(_, k)| k.0 != TOMB);
+                self.index = Some(all.map(|(i, k)| (k.0, i as u32)).collect());
+            }
+            None => {}
+        }
+    }
+}
+
+/// The layout of objects: their prototype, and which slot holds which
+/// property. Objects that are built the same way share their shapes.
+pub struct Shape {
+    pub proto: Option<ObjId>,
+    /// Shared along a line of descent, where each shape uses the first `len`
+    /// entries.
+    table: Rc<RefCell<Table>>,
+    pub len: u32,
+    transitions: Vec<(PropKey, Attrs, ShapeId)>,
+    /// Belongs to one object and changes with it.
+    pub unique: bool,
+}
+
+#[derive(Default)]
+pub struct Shapes {
+    list: Vec<Shape>,
+    roots: FastMap<Option<ObjId>, ShapeId>,
+}
+
+impl Shapes {
+    pub fn get(&self, id: ShapeId) -> &Shape {
+        &self.list[id.i()]
+    }
+    fn add(&mut self, s: Shape) -> ShapeId {
+        if self.list.is_empty() {
+            // Shape 0 marks unused caches.
+            self.list.push(Shape { proto: None, table: Rc::default(), len: 0, transitions: vec![], unique: true });
+        }
+        self.list.push(s);
+        ShapeId(self.list.len() as u32 - 1)
+    }
+
+    /// The shape of empty objects with this prototype.
+    pub fn root(&mut self, proto: Option<ObjId>) -> ShapeId {
+        if let Some(&s) = self.roots.get(&proto) {
+            return s;
+        }
+        let s = self.add(Shape { proto, table: Rc::default(), len: 0, transitions: vec![], unique: false });
+        self.roots.insert(proto, s);
+        s
+    }
+
+    #[inline]
+    pub fn find(&self, id: ShapeId, key: PropKey) -> Option<(usize, Attrs)> {
+        let s = &self.list[id.i()];
+        if s.len == 0 {
+            return None;
+        }
+        let t = s.table.borrow();
+        t.find(key, s.len as usize).map(|i| (i, t.keys[i].1))
+    }
+
+    pub fn keys(&self, id: ShapeId) -> Vec<(PropKey, Attrs)> {
+        let s = &self.list[id.i()];
+        s.table.borrow().keys[..s.len as usize].iter().filter(|k| k.0 != TOMB).copied().collect()
+    }
+
+    /// The shape after adding a property, whose slot is the old length.
+    pub fn with(&mut self, id: ShapeId, key: PropKey, attrs: Attrs) -> ShapeId {
+        let s = &mut self.list[id.i()];
+        if s.unique {
+            s.table.borrow_mut().push(key, attrs);
+            s.len += 1;
+            return id;
+        }
+        if let Some(t) = s.transitions.iter().find(|t| t.0 == key && t.1 == attrs) {
+            return t.2;
+        }
+        let shared = s.table.borrow().keys.len() == s.len as usize;
+        let table = if shared { s.table.clone() } else { Rc::new(RefCell::new(copy_table(&s.table.borrow(), s.len))) };
+        table.borrow_mut().push(key, attrs);
+        let (proto, len) = (s.proto, s.len + 1);
+        // Objects used as dictionaries should not leave a trail of shapes.
+        if s.transitions.len() > 64 || len > 512 {
+            let table = Rc::new(RefCell::new(copy_table(&table.borrow(), len)));
+            return self.add(Shape { proto, table, len, transitions: vec![], unique: true });
+        }
+        let new = self.add(Shape { proto, table, len, transitions: vec![], unique: false });
+        self.list[id.i()].transitions.push((key, attrs, new));
+        new
+    }
+
+    /// A new shape for one object alone, with the same properties.
+    pub fn detach(&mut self, id: ShapeId, proto: Option<ObjId>) -> ShapeId {
+        let s = &self.list[id.i()];
+        let table = Rc::new(RefCell::new(copy_table(&s.table.borrow(), s.len)));
+        let len = s.len;
+        if s.unique {
+            // The old one is not needed any more.
+            let old = &mut self.list[id.i()];
+            (old.table, old.len) = (Rc::default(), 0);
+        }
+        self.add(Shape { proto, table, len, transitions: vec![], unique: true })
+    }
+
+    pub fn set_attrs(&mut self, id: ShapeId, slot: usize, attrs: Attrs) {
+        self.list[id.i()].table.borrow_mut().keys[slot].1 = attrs;
+    }
+    /// Forgets a property. If many slots are unused now, the result lists those
+    /// that remain, renumbered in that order.
+    pub fn remove(&mut self, id: ShapeId, key: PropKey, slot: usize) -> Option<Vec<usize>> {
+        let s = &mut self.list[id.i()];
+        let mut t = s.table.borrow_mut();
+        t.keys[slot].0 = TOMB;
+        if let Some(m) = &mut t.index {
+            m.remove(&key);
+        }
+        let n = t.keys.len();
+        if n < 16 || t.index.as_ref().map_or(n, |m| m.len()) * 2 > n {
+            return None;
+        }
+        let keep: Vec<usize> = (0..n).filter(|&i| t.keys[i].0 != TOMB).collect();
+        let mut new = Table::default();
+        keep.iter().for_each(|&i| new.push(t.keys[i].0, t.keys[i].1));
+        *t = new;
+        s.len = keep.len() as u32;
+        Some(keep)
+    }
+}
+
+fn copy_table(t: &Table, len: u32) -> Table {
+    let mut out = Table::default();
+    for &(k, a) in &t.keys[..len as usize] {
+        if k == TOMB {
+            // Slots keep their numbers.
+            out.keys.push((k, a));
+        } else {
+            out.push(k, a);
+        }
+    }
+    out
+}
+
+// ---- objects ----------------------------------------------------------
+
+pub enum Elems {
+    /// Plain data properties. Holes are `Empty`.
+    Dense(Vec<Value>),
+    Sparse(Box<BTreeMap<u32, (Value, Attrs)>>),
+}
+
+pub struct Object {
+    pub shape: ShapeId,
+    pub extensible: bool,
+    /// Some object has this one as its prototype.
+    pub is_proto: bool,
+    pub slots: Vec<Value>,
+    pub elems: Elems,
+    pub kind: Kind,
+}
+
+pub type Native = fn(&mut Vm, Value, &[Value]) -> Result<Value, Value>;
+
+pub struct NativeFn {
+    pub f: Native,
+    pub constructor: bool,
+    /// Values the function carries, read with `Vm::captured`.
+    pub data: Vec<Value>,
+}
+
+pub struct Field {
+    pub key: Value,
+    /// Function that computes the value.
+    pub init: Option<ObjId>,
+    /// 0 for a private method, 1 for a getter, 2 for a setter, 3 for a field.
+    pub kind: u8,
+}
+
+pub struct Closure {
+    pub func: Rc<Func>,
+    pub unit: Rc<Unit>,
+    pub code: Option<Rc<Code>>,
+    pub env: EnvId,
+    pub home: Option<ObjId>,
+    pub fields: Vec<Field>,
+    /// Source range of the class, for class constructors.
+    pub class: Option<(u32, u32)>,
+    /// A class constructor that was not written out.
+    pub default_constructor: bool,
+    /// The class has an `extends` clause.
+    pub derived: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum HashKey {
+    Num(u64),
+    Str(Str),
+    Big(Rc<BigInt>),
+    Other(u8, u32),
+}
+
+/// The entries of a `Map` or `Set` in insertion order.
+#[derive(Default)]
+pub struct MapData {
+    pub entries: Vec<Option<(Value, Value)>>,
+    pub index: FastMap<HashKey, u32>,
+    /// Positions of running iterators, corrected when entries move.
+    pub cursors: Vec<Weak<Cell<usize>>>,
+}
+
+impl MapData {
+    pub fn cursor(&mut self) -> Rc<Cell<usize>> {
+        self.cursors.retain(|c| c.strong_count() > 0);
+        let c = Rc::new(Cell::new(0));
+        self.cursors.push(Rc::downgrade(&c));
+        c
+    }
+    pub fn set(&mut self, hash: HashKey, k: Value, v: Value) {
+        let n = self.entries.len() as u32;
+        match self.index.entry(hash) {
+            std::collections::hash_map::Entry::Occupied(e) => {
+                if let Some(x) = &mut self.entries[*e.get() as usize] {
+                    x.1 = v;
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(n);
+                self.entries.push(Some((k, v)));
+            }
+        }
+    }
+    pub fn get(&self, hash: &HashKey) -> Option<Value> {
+        self.index.get(hash).and_then(|&i| self.entries[i as usize]).map(|e| e.1)
+    }
+    pub fn delete(&mut self, hash: &HashKey) -> bool {
+        let Some(i) = self.index.remove(hash) else { return false };
+        self.entries[i as usize] = None;
+        if self.entries.len() > 32 && self.index.len() * 2 < self.entries.len() {
+            self.compact();
+        }
+        true
+    }
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.index.clear();
+        self.cursors.iter().filter_map(Weak::upgrade).for_each(|c| c.set(0));
+    }
+    fn compact(&mut self) {
+        let mut moved = Vec::with_capacity(self.entries.len() + 1);
+        let mut n = 0;
+        for e in &self.entries {
+            moved.push(n);
+            n += e.is_some() as usize;
+        }
+        moved.push(n);
+        for c in self.cursors.iter().filter_map(Weak::upgrade) {
+            c.set(moved[c.get().min(moved.len() - 1)]);
+        }
+        self.entries.retain(Option::is_some);
+        self.index.values_mut().for_each(|i| *i = moved[*i as usize] as u32);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PromiseState {
+    Pending,
+    Fulfilled,
+    Rejected,
+}
+
+/// What happens when a promise settles.
+#[derive(Clone, Copy)]
+pub enum Reaction {
+    /// Handlers and the promise (with its functions) they settle.
+    Then { fulfilled: Value, rejected: Value, promise: Value, resolve: Value, reject: Value },
+    /// Continues an async function.
+    Await(ObjId),
+    /// Settles a promise of our own kind the same way.
+    Forward(ObjId),
+}
+
+pub struct Promise {
+    pub state: PromiseState,
+    pub value: Value,
+    pub reactions: Vec<Reaction>,
+    pub handled: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GenState {
+    Start,
+    Suspended,
+    Running,
+    Done,
+    /// An async generator waiting for the value of a final `return`.
+    Finishing,
+}
+
+/// A paused function: a generator or the rest of an async function.
+pub struct Coroutine {
+    pub state: GenState,
+    pub code: Option<Rc<Code>>,
+    pub pc: usize,
+    /// Callee, `this`, arguments and all other registers.
+    pub regs: Vec<Value>,
+    pub env: EnvId,
+    pub func: ObjId,
+    pub new_target: Value,
+    pub tries: Vec<TryEntry>,
+    /// Register that receives what the function is resumed with.
+    pub dst: u16,
+    /// Settled by the return value of an async function.
+    pub promise: Option<ObjId>,
+    /// Unanswered calls of an async generator: how to resume, value, promise.
+    pub queue: VecDeque<(Resume, Value, ObjId)>,
+    pub is_async_generator: bool,
+    pub wait: Wait,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Resume {
+    Next = 0,
+    Throw = 1,
+    Return = 2,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TryEntry {
+    pub to: u32,
+    pub d: u16,
+    pub env: EnvId,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ElemType {
+    I8,
+    U8,
+    U8Clamped,
+    I16,
+    U16,
+    I32,
+    U32,
+    F16,
+    F32,
+    F64,
+    I64,
+    U64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IterKind {
+    Keys,
+    Values,
+    Entries,
+}
+
+pub struct Buffer {
+    /// `None` once detached.
+    pub data: Option<Vec<u8>>,
+    pub max: Option<usize>,
+    pub shared: bool,
+}
+
+pub struct TypedArray {
+    pub ty: ElemType,
+    pub buffer: ObjId,
+    pub offset: usize,
+    /// `None` follows the length of a resizable buffer.
+    pub len: Option<usize>,
+}
+
+pub struct ModuleNs {
+    pub module: u32,
+    /// Exported names in order.
+    pub exports: Vec<(PropKey, Export)>,
+}
+
+/// What an exported name stands for.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Export {
+    /// A variable of a module.
+    Var(u32, Atom),
+    Namespace(u32),
+}
+
+/// Why a coroutine is not running, which decides how it is resumed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Wait {
+    /// Its body has not begun.
+    Start,
+    Await,
+    Yield,
+    /// Inside `yield*`, which handles all ways to resume.
+    Raw,
+}
+
+/// Where an iterator helper such as `map` or `take` stands.
+pub struct Helper {
+    pub kind: u8,
+    pub iter: Value,
+    pub next: Value,
+    pub func: Value,
+    pub count: f64,
+    pub inner: Option<(Value, Value)>,
+    pub state: GenState,
+}
+
+/// Where an error was created.
+pub struct Trace {
+    /// The first line of `stack`.
+    pub header: Str,
+    /// Functions with their names and source positions, innermost first.
+    pub frames: Vec<(Rc<Code>, u32, Str)>,
+}
+
+pub enum Kind {
+    Ordinary,
+    Array { len: u32, fixed: bool },
+    Closure(Box<Closure>),
+    Native(Box<NativeFn>),
+    Bound { target: ObjId, this: Value, args: Vec<Value> },
+    Error(Option<Rc<Trace>>),
+    Boolean(bool),
+    Number(f64),
+    String(StrId),
+    Symbol(SymId),
+    BigInt(BigId),
+    Date(f64),
+    RegExp { source: StrId, flags: StrId, regex: Rc<Regex> },
+    Map(Box<MapData>),
+    Set(Box<MapData>),
+    WeakMap(FastMap<u32, Value>),
+    WeakSet(FastMap<u32, Value>),
+    WeakRef(Option<Value>),
+    FinalizationRegistry { callback: Value, cells: Vec<(Value, Value, Value)> },
+    /// Position over a map: `None` once finished.
+    MapIter { map: Option<ObjId>, cursor: Rc<Cell<usize>>, kind: IterKind, is_set: bool },
+    ArrayIter { target: Option<ObjId>, next: usize, kind: IterKind },
+    StringIter { s: StrId, next: usize },
+    RegExpIter { regex: ObjId, s: StrId, global: bool, unicode: bool, done: bool },
+    Helper(Box<Helper>),
+    /// An iterator made by `Iterator.from` around a foreign one.
+    WrapIter { iter: Value, next: Value },
+    /// A sync iterator used in an async loop.
+    AsyncFromSync { iter: Value, next: Value },
+    ForIn { object: Option<ObjId>, keys: Vec<PropKey>, next: usize, seen: FastMap<PropKey, ()> },
+    Promise(Box<Promise>),
+    Proxy { target: Option<ObjId>, handler: Option<ObjId>, callable: bool, constructor: bool },
+    Coroutine(Box<Coroutine>),
+    Buffer(Box<Buffer>),
+    TypedArray(Box<TypedArray>),
+    DataView(Box<TypedArray>),
+    /// `arguments`, with the environment slots its elements are linked to.
+    Arguments { env: EnvId, mapped: Vec<Option<u16>> },
+    Module(Box<ModuleNs>),
+    Accessor { get: Value, set: Value },
+    /// Refers to a variable of another module.
+    Import { env: EnvId, slot: u16 },
+    /// Made by `JSON.rawJSON`.
+    RawJson,
+    Intl(Box<IntlObject>),
+    /// An object of the embedder: a type and an identity it understands.
+    Host { class: u32, id: u64 },
+    /// `document.all` in all its glory: falsy and `undefined` to `typeof`.
+    Free,
+}
+
+enum StrData {
+    Flat(Str),
+    /// A concatenation that nobody has looked at yet.
+    Rope(StrId, StrId, u32),
+    Free,
+}
+
+pub struct StrCell {
+    data: StrData,
+    atom: Option<Atom>,
+}
+
+pub struct Symbol {
+    pub description: Option<Str>,
+    /// The key of a symbol made by `Symbol.for`.
+    pub registered: bool,
+    pub private: bool,
+}
+
+pub struct Env {
+    pub parent: EnvId,
+    pub vars: Vec<Value>,
+}
+
+#[derive(Default)]
+struct Marks {
+    objs: Vec<bool>,
+    strs: Vec<bool>,
+    envs: Vec<bool>,
+    bigs: Vec<bool>,
+}
+
+pub struct Heap {
+    pub objs: Vec<Object>,
+    free_objs: Vec<u32>,
+    strs: Vec<StrCell>,
+    free_strs: Vec<u32>,
+    pub envs: Vec<Env>,
+    free_envs: Vec<u32>,
+    pub syms: Vec<Symbol>,
+    bigs: Vec<Option<Rc<BigInt>>>,
+    free_bigs: Vec<u32>,
+    pub shapes: Shapes,
+    pub atoms: Atoms,
+    /// Strings of atoms, made when first needed.
+    atom_strs: Vec<Option<StrId>>,
+    /// Strings of one character.
+    chars: Vec<StrId>,
+    /// Values that native code is working with.
+    pub temps: Vec<Value>,
+    /// Changes whenever a prototype gains or loses a property.
+    pub epoch: u32,
+    /// Rough number of bytes allocated since the last collection.
+    pub allocated: usize,
+    pub threshold: usize,
+}
+
+impl Default for Heap {
+    fn default() -> Self {
+        let mut h = Heap {
+            objs: Vec::new(),
+            free_objs: Vec::new(),
+            strs: Vec::new(),
+            free_strs: Vec::new(),
+            envs: Vec::new(),
+            free_envs: Vec::new(),
+            syms: Vec::new(),
+            bigs: Vec::new(),
+            free_bigs: Vec::new(),
+            shapes: Shapes::default(),
+            atoms: Atoms::default(),
+            atom_strs: Vec::new(),
+            chars: Vec::new(),
+            temps: Vec::new(),
+            epoch: 1,
+            allocated: 0,
+            threshold: 32 << 20,
+        };
+        h.chars = (0..=255u8).map(|c| h.new_str(Str::Narrow(Rc::from([c])))).collect();
+        h
+    }
+}
+
+impl std::ops::Index<ObjId> for Heap {
+    type Output = Object;
+    #[inline(always)]
+    fn index(&self, id: ObjId) -> &Object {
+        &self.objs[id.i()]
+    }
+}
+impl std::ops::IndexMut<ObjId> for Heap {
+    #[inline(always)]
+    fn index_mut(&mut self, id: ObjId) -> &mut Object {
+        &mut self.objs[id.i()]
+    }
+}
+
+impl Heap {
+    // ---- allocation ---------------------------------------------------
+
+    pub fn new_obj(&mut self, shape: ShapeId, kind: Kind) -> ObjId {
+        let o = Object { shape, extensible: true, is_proto: false, slots: Vec::new(), elems: Elems::Dense(Vec::new()), kind };
+        self.allocated += 160;
+        let id = match self.free_objs.pop() {
+            Some(i) => {
+                self.objs[i as usize] = o;
+                ObjId(i)
+            }
+            None => {
+                self.objs.push(o);
+                ObjId(self.objs.len() as u32 - 1)
+            }
+        };
+        self.temps.push(Value::Obj(id));
+        id
+    }
+
+    fn new_cell(&mut self, data: StrData) -> StrId {
+        let c = StrCell { data, atom: None };
+        let id = match self.free_strs.pop() {
+            Some(i) => {
+                self.strs[i as usize] = c;
+                StrId(i)
+            }
+            None => {
+                self.strs.push(c);
+                StrId(self.strs.len() as u32 - 1)
+            }
+        };
+        self.temps.push(Value::Str(id));
+        id
+    }
+
+    pub fn new_str(&mut self, s: Str) -> StrId {
+        if s.len() == 1 && s.at(0) < 256 && self.chars.len() == 256 {
+            return self.chars[s.at(0) as usize];
+        }
+        self.allocated += 48 + s.len() * if matches!(s, Str::Wide(_)) { 2 } else { 1 };
+        self.new_cell(StrData::Flat(s))
+    }
+
+    pub fn new_env(&mut self, parent: EnvId, vars: Vec<Value>) -> EnvId {
+        self.allocated += 48 + vars.len() * 16;
+        let e = Env { parent, vars };
+        match self.free_envs.pop() {
+            Some(i) => {
+                self.envs[i as usize] = e;
+                EnvId(i)
+            }
+            None => {
+                self.envs.push(e);
+                EnvId(self.envs.len() as u32 - 1)
+            }
+        }
+    }
+
+    pub fn new_big(&mut self, b: Rc<BigInt>) -> Value {
+        self.allocated += 48 + b.bits() / 8;
+        let id = match self.free_bigs.pop() {
+            Some(i) => {
+                self.bigs[i as usize] = Some(b);
+                i
+            }
+            None => {
+                self.bigs.push(Some(b));
+                self.bigs.len() as u32 - 1
+            }
+        };
+        self.temps.push(Value::Big(BigId(id)));
+        Value::Big(BigId(id))
+    }
+    pub fn big(&self, id: BigId) -> Rc<BigInt> {
+        self.bigs[id.i()].clone().unwrap_or_default()
+    }
+
+    pub fn new_symbol(&mut self, description: Option<Str>, private: bool) -> SymId {
+        self.syms.push(Symbol { description, registered: false, private });
+        SymId(self.syms.len() as u32 - 1)
+    }
+
+    // ---- strings ------------------------------------------------------
+
+    pub fn str_len(&self, id: StrId) -> usize {
+        match &self.strs[id.i()].data {
+            StrData::Flat(s) => s.len(),
+            StrData::Rope(_, _, n) => *n as usize,
+            StrData::Free => 0,
+        }
+    }
+
+    /// The contents of a string, flattening it if needed.
+    pub fn str(&mut self, id: StrId) -> Str {
+        if let StrData::Flat(s) = &self.strs[id.i()].data {
+            return s.clone();
+        }
+        let mut buf = StrBuf::new();
+        let mut todo = vec![id];
+        while let Some(i) = todo.pop() {
+            match &self.strs[i.i()].data {
+                StrData::Flat(s) => buf.push_js(s),
+                StrData::Rope(a, b, _) => todo.extend([*b, *a]),
+                StrData::Free => {}
+            }
+        }
+        let s = buf.finish();
+        self.allocated += s.len();
+        self.strs[id.i()].data = StrData::Flat(s.clone());
+        s
+    }
+
+    pub fn concat(&mut self, a: StrId, b: StrId) -> Option<StrId> {
+        let (n, m) = (self.str_len(a), self.str_len(b));
+        if n == 0 {
+            return Some(b);
+        }
+        if m == 0 {
+            return Some(a);
+        }
+        if n + m > MAX_STRING {
+            return None;
+        }
+        if n + m < 24 {
+            let (x, y) = (self.str(a), self.str(b));
+            let mut buf = StrBuf::new();
+            buf.push_js(&x);
+            buf.push_js(&y);
+            return Some(self.new_str(buf.finish()));
+        }
+        self.allocated += 48;
+        Some(self.new_cell(StrData::Rope(a, b, (n + m) as u32)))
+    }
+
+    /// The string of an atom, which is never collected.
+    pub fn atom_str(&mut self, a: Atom) -> StrId {
+        let i = a.0 as usize;
+        if i >= self.atom_strs.len() {
+            self.atom_strs.resize(self.atoms.len(), None);
+        }
+        if let Some(s) = self.atom_strs[i] {
+            return s;
+        }
+        let s = self.atoms.get(a).clone();
+        let id = self.new_str(s);
+        self.strs[id.i()].atom = Some(a);
+        self.atom_strs[i] = Some(id);
+        id
+    }
+
+    pub fn str_atom(&mut self, id: StrId) -> Atom {
+        if let Some(a) = self.strs[id.i()].atom {
+            return a;
+        }
+        let s = self.str(id);
+        let a = self.atoms.add(s);
+        self.strs[id.i()].atom = Some(a);
+        a
+    }
+
+    /// The property key for a string.
+    pub fn str_key(&mut self, id: StrId) -> PropKey {
+        let cell = &self.strs[id.i()];
+        if let StrData::Flat(s) = &cell.data {
+            if let Some(i) = s.array_index() {
+                return PropKey::Index(i);
+            }
+            if let Some(a) = cell.atom {
+                return PropKey::Str(a);
+            }
+        }
+        let s = self.str(id);
+        match s.array_index() {
+            Some(i) => PropKey::Index(i),
+            None => PropKey::Str(self.str_atom(id)),
+        }
+    }
+
+    /// The property key for a name given in Rust.
+    pub fn key(&mut self, s: &str) -> PropKey {
+        let s: Str = s.into();
+        match s.array_index() {
+            Some(i) => PropKey::Index(i),
+            None => PropKey::Str(self.atoms.add(s)),
+        }
+    }
+
+    // ---- collection ---------------------------------------------------
+
+    pub fn wants_collection(&self) -> bool {
+        self.allocated > self.threshold
+    }
+
+    /// Frees everything that cannot be reached from the roots. Returns the
+    /// callbacks and held values of finalised objects.
+    pub fn collect(&mut self, roots: impl Iterator<Item = Value>, envs: impl Iterator<Item = EnvId>) -> Vec<(Value, Value)> {
+        let mut m = Marks {
+            objs: vec![false; self.objs.len()],
+            strs: vec![false; self.strs.len()],
+            envs: vec![false; self.envs.len()],
+            bigs: vec![false; self.bigs.len()],
+        };
+        let mut gray = Vec::new();
+        for v in roots.chain(self.temps.iter().copied()) {
+            self.mark(v, &mut m, &mut gray);
+        }
+        for e in envs {
+            self.mark_env(e, &mut m, &mut gray);
+        }
+        for s in self.chars.iter().chain(self.atom_strs.iter().flatten()) {
+            m.strs[s.i()] = true;
+        }
+        self.trace(&mut m, &mut gray);
+        self.weak_maps(&mut m, &mut gray);
+        let finalized = self.weak_references(&mut m, &mut gray);
+        self.sweep(&m);
+        finalized
+    }
+
+    fn mark(&self, v: Value, m: &mut Marks, gray: &mut Vec<ObjId>) {
+        match v {
+            Value::Obj(o) => {
+                if !std::mem::replace(&mut m.objs[o.i()], true) {
+                    gray.push(o);
+                }
+            }
+            Value::Str(s) => {
+                let mut todo = vec![s];
+                while let Some(s) = todo.pop() {
+                    if !std::mem::replace(&mut m.strs[s.i()], true) {
+                        if let StrData::Rope(a, b, _) = self.strs[s.i()].data {
+                            todo.extend([a, b]);
+                        }
+                    }
+                }
+            }
+            Value::Big(b) => m.bigs[b.i()] = true,
+            _ => {}
+        }
+    }
+
+    fn mark_env(&self, mut e: EnvId, m: &mut Marks, gray: &mut Vec<ObjId>) {
+        while e != NO_ENV && !std::mem::replace(&mut m.envs[e.i()], true) {
+            let env = &self.envs[e.i()];
+            for &v in &env.vars {
+                self.mark(v, m, gray);
+            }
+            e = env.parent;
+        }
+    }
+
+    fn trace(&self, m: &mut Marks, gray: &mut Vec<ObjId>) {
+        while let Some(id) = gray.pop() {
+            let o = &self.objs[id.i()];
+            if let Some(p) = self.shapes.get(o.shape).proto {
+                self.mark(Value::Obj(p), m, gray);
+            }
+            for &v in &o.slots {
+                self.mark(v, m, gray);
+            }
+            match &o.elems {
+                Elems::Dense(l) => l.iter().for_each(|&v| self.mark(v, m, gray)),
+                Elems::Sparse(l) => l.values().for_each(|v| self.mark(v.0, m, gray)),
+            }
+            self.trace_kind(&o.kind, m, gray);
+        }
+    }
+
+    fn trace_kind(&self, k: &Kind, m: &mut Marks, gray: &mut Vec<ObjId>) {
+        let mut envs: Vec<EnvId> = Vec::new();
+        let mut one = |v: Value| self.mark(v, m, gray);
+        match k {
+            Kind::Closure(c) => {
+                one(c.home.into());
+                for f in &c.fields {
+                    one(f.init.into());
+                    one(f.key);
+                }
+                envs.push(c.env);
+            }
+            Kind::Native(n) => n.data.iter().for_each(|&v| one(v)),
+            Kind::Bound { target, this, args } => {
+                one(Value::Obj(*target));
+                one(*this);
+                args.iter().for_each(|&v| one(v));
+            }
+            Kind::String(s) | Kind::StringIter { s, .. } => one(Value::Str(*s)),
+            Kind::BigInt(b) => one(Value::Big(*b)),
+            Kind::RegExp { source, flags, .. } => {
+                one(Value::Str(*source));
+                one(Value::Str(*flags));
+            }
+            Kind::Map(d) | Kind::Set(d) => {
+                for e in d.entries.iter().flatten() {
+                    one(e.0);
+                    one(e.1);
+                }
+            }
+            Kind::MapIter { map: o, .. } | Kind::ArrayIter { target: o, .. } | Kind::ForIn { object: o, .. } => one((*o).into()),
+            Kind::RegExpIter { regex, s, .. } => {
+                one(Value::Obj(*regex));
+                one(Value::Str(*s));
+            }
+            Kind::Helper(h) => {
+                [h.iter, h.next, h.func].into_iter().for_each(&mut one);
+                if let Some((a, b)) = h.inner {
+                    one(a);
+                    one(b);
+                }
+            }
+            Kind::WrapIter { iter, next } | Kind::AsyncFromSync { iter, next } => {
+                one(*iter);
+                one(*next);
+            }
+            Kind::Promise(p) => {
+                one(p.value);
+                for r in &p.reactions {
+                    self.each_in_reaction(r, &mut one);
+                }
+            }
+            Kind::Proxy { target, handler, .. } => {
+                one((*target).into());
+                one((*handler).into());
+            }
+            Kind::Coroutine(c) => {
+                c.regs.iter().for_each(|&v| one(v));
+                one(Value::Obj(c.func));
+                one(c.new_target);
+                if let Some(p) = c.promise {
+                    one(Value::Obj(p));
+                }
+                for (_, v, p) in &c.queue {
+                    one(*v);
+                    one(Value::Obj(*p));
+                }
+                envs.push(c.env);
+                envs.extend(c.tries.iter().map(|t| t.env));
+            }
+            Kind::Intl(i) => one(i.bound),
+            Kind::TypedArray(t) | Kind::DataView(t) => one(Value::Obj(t.buffer)),
+            Kind::Arguments { env, .. } | Kind::Import { env, .. } => envs.push(*env),
+            Kind::Accessor { get, set } => {
+                one(*get);
+                one(*set);
+            }
+            // The callback stays; held values too, but not the targets.
+            Kind::FinalizationRegistry { callback, cells } => {
+                one(*callback);
+                cells.iter().for_each(|c| one(c.1));
+            }
+            _ => {}
+        }
+        for e in envs {
+            self.mark_env(e, m, gray);
+        }
+    }
+
+    pub fn each_in_reaction(&self, r: &Reaction, one: &mut impl FnMut(Value)) {
+        match r {
+            Reaction::Then { fulfilled, rejected, promise, resolve, reject } => {
+                [*fulfilled, *rejected, *promise, *resolve, *reject].into_iter().for_each(one)
+            }
+            Reaction::Await(o) | Reaction::Forward(o) => one(Value::Obj(*o)),
+        }
+    }
+
+    /// Values of weak maps live as long as their keys do.
+    fn weak_maps(&mut self, m: &mut Marks, gray: &mut Vec<ObjId>) {
+        let maps: Vec<usize> =
+            (0..self.objs.len()).filter(|&i| matches!(&self.objs[i].kind, Kind::WeakMap(w) if !w.is_empty())).collect();
+        loop {
+            let mut changed = false;
+            for &i in &maps {
+                if !m.objs[i] {
+                    continue;
+                }
+                let Kind::WeakMap(w) = &self.objs[i].kind else { continue };
+                for (&k, &v) in w {
+                    // Symbols are kept forever; their keys have the top bit.
+                    if k >> 31 == 1 || m.objs[k as usize] {
+                        self.mark(v, m, gray);
+                    }
+                }
+            }
+            if !gray.is_empty() {
+                self.trace(m, gray);
+                changed = true;
+            }
+            if !changed {
+                return;
+            }
+        }
+    }
+
+    fn weak_references(&mut self, m: &mut Marks, gray: &mut Vec<ObjId>) -> Vec<(Value, Value)> {
+        let mut out = Vec::new();
+        let dead = |v: Value, m: &Marks| matches!(v, Value::Obj(o) if !m.objs[o.i()]);
+        for i in 0..self.objs.len() {
+            if !m.objs[i] {
+                continue;
+            }
+            match &mut self.objs[i].kind {
+                Kind::WeakMap(w) | Kind::WeakSet(w) => w.retain(|&k, _| k >> 31 == 1 || m.objs[k as usize]),
+                Kind::WeakRef(t) => {
+                    if t.is_some_and(|v| dead(v, m)) {
+                        *t = None;
+                    }
+                }
+                Kind::FinalizationRegistry { callback, cells } => {
+                    let callback = *callback;
+                    cells.retain_mut(|c| {
+                        if dead(c.2, m) {
+                            c.2 = Value::Undefined;
+                        }
+                        let gone = dead(c.0, m);
+                        if gone {
+                            out.push((callback, c.1));
+                        }
+                        !gone
+                    });
+                }
+                _ => {}
+            }
+        }
+        for &(a, b) in &out {
+            self.mark(a, m, gray);
+            self.mark(b, m, gray);
+        }
+        self.trace(m, gray);
+        out
+    }
+
+    fn sweep(&mut self, m: &Marks) {
+        let mut live = 0;
+        for (i, o) in self.objs.iter_mut().enumerate() {
+            if m.objs[i] {
+                live += 160 + o.slots.capacity() * 16;
+                live += match &o.elems {
+                    Elems::Dense(v) => v.capacity() * 16,
+                    Elems::Sparse(v) => v.len() * 48,
+                };
+                if let Kind::Buffer(b) = &o.kind {
+                    live += b.data.as_ref().map_or(0, Vec::len);
+                }
+            } else if !matches!(o.kind, Kind::Free) {
+                o.kind = Kind::Free;
+                o.slots = Vec::new();
+                o.elems = Elems::Dense(Vec::new());
+                o.shape = ShapeId(0);
+                self.free_objs.push(i as u32);
+            }
+        }
+        for (i, s) in self.strs.iter_mut().enumerate() {
+            if m.strs[i] {
+                live += 48;
+                if let StrData::Flat(f) = &s.data {
+                    live += f.len();
+                }
+            } else if !matches!(s.data, StrData::Free) {
+                (s.data, s.atom) = (StrData::Free, None);
+                self.free_strs.push(i as u32);
+            }
+        }
+        for (i, e) in self.envs.iter_mut().enumerate() {
+            if m.envs[i] {
+                live += 48 + e.vars.len() * 16;
+            } else if e.vars.capacity() > 0 || e.parent != NO_ENV {
+                (e.vars, e.parent) = (Vec::new(), NO_ENV);
+                self.free_envs.push(i as u32);
+            }
+        }
+        for (i, b) in self.bigs.iter_mut().enumerate() {
+            if !m.bigs[i] && b.take().is_some() {
+                self.free_bigs.push(i as u32);
+            }
+        }
+        // An object index can be used again, so its shape must not survive.
+        self.shapes.roots.retain(|p, _| p.is_none_or(|p| m.objs[p.i()]));
+        self.allocated = 0;
+        self.threshold = live.max(32 << 20);
+    }
+}
+
+pub const MAX_STRING: usize = (1 << 29) - 24;

@@ -1,0 +1,1532 @@
+//! The state of a JavaScript world: calls, errors, promises and jobs.
+
+use crate::ast::{Expr, Func, FuncKind, ScopeId, Stmt, NO_SCOPE};
+use crate::atoms::{self as a, Atom};
+use crate::code::{Code, Source, Unit, NO_REG};
+use crate::compiler::{compile, Part};
+use crate::heap::*;
+use crate::lexer::SyntaxError;
+use crate::module::Module;
+use crate::object::Prop;
+use crate::parser::{parse_function, parse_program, Context};
+use crate::regex::Regex;
+use crate::scope::{analyze, Bind, ScopeKind, ScopeTree};
+use crate::string::{FastMap, Str};
+use std::cell::{Cell, OnceCell};
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+/// The error is the value that was thrown. `Value::Empty` cannot be caught;
+/// it stops everything.
+pub type Res<T = Value> = Result<T, Value>;
+
+macro_rules! intrinsics {
+    ($($name:ident),* $(,)?) => {
+        /// Objects that every program starts with; prototypes unless their
+        /// names say otherwise.
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub enum P { $($name),* }
+        const INTRINSICS: usize = [$(P::$name),*].len();
+    };
+}
+intrinsics! {
+    Object, Function, Array, String, Number, Boolean, Symbol, BigInt,
+    Error, TypeError, RangeError, SyntaxError, ReferenceError, EvalError, UriError, AggregateError, SuppressedError,
+    Iterator, ArrayIterator, StringIterator, MapIterator, SetIterator, RegExpStringIterator, IteratorHelper,
+    WrapIterator, AsyncIterator, AsyncFromSyncIterator, Generator, GeneratorFunction, AsyncGenerator,
+    AsyncGeneratorFunction, AsyncFunction, Promise, RegExp, Date, Map, Set, WeakMap, WeakSet, WeakRef,
+    FinalizationRegistry, ArrayBuffer, SharedArrayBuffer, DataView, TypedArray,
+    Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float16Array,
+    Float32Array, Float64Array, BigInt64Array, BigUint64Array, IntlNumberFormat, IntlDateTimeFormat, IntlCollator,
+    IntlPluralRules, IntlListFormat, IntlRelativeTimeFormat, IntlSegmenter, IntlDisplayNames, IntlLocale, Arguments,
+    // Functions.
+    PromiseCtor, ArrayCtor, RegExpCtor, SymbolCtor, ArrayBufferCtor, TypedArrayCtor, Eval, ArrayValues, ArrayIteratorNext,
+    GeneratorNext, PromiseThen, PromiseResolve, FunctionHasInstance, ThrowTypeError, RegExpExec, ObjectToString,
+    MapIteratorNext, SetIteratorNext,
+}
+
+macro_rules! symbols {
+    ($($name:ident $text:expr),* $(,)?) => {
+        #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
+        enum SymIndex { $($name),* }
+        $(pub const $name: SymId = SymId(SymIndex::$name as u32);)*
+        pub const SYMBOLS: &[(SymId, &str)] = &[$(($name, $text)),*];
+    };
+}
+symbols! {
+    SYM_ITERATOR "iterator", SYM_ASYNC_ITERATOR "asyncIterator", SYM_HAS_INSTANCE "hasInstance",
+    SYM_TO_PRIMITIVE "toPrimitive", SYM_TO_STRING_TAG "toStringTag", SYM_SPECIES "species",
+    SYM_IS_CONCAT_SPREADABLE "isConcatSpreadable", SYM_UNSCOPABLES "unscopables", SYM_MATCH "match",
+    SYM_MATCH_ALL "matchAll", SYM_REPLACE "replace", SYM_SEARCH "search", SYM_SPLIT "split",
+    SYM_DISPOSE "dispose", SYM_ASYNC_DISPOSE "asyncDispose",
+}
+
+pub struct Frame {
+    pub code: Rc<Code>,
+    /// The instruction to continue with, while another frame is running.
+    pub pc: usize,
+    /// The first argument.
+    pub base: usize,
+    pub env: EnvId,
+    pub func: ObjId,
+    pub new_target: Value,
+    /// How many handlers belong to outer frames.
+    pub tries: usize,
+    pub coroutine: Option<ObjId>,
+    /// What an async function has returned.
+    pub promise: Option<ObjId>,
+    /// Where the caller wants the result.
+    pub ret: u16,
+    /// Called from native code, which gets the result.
+    pub entry: bool,
+    pub construct: bool,
+}
+
+pub enum Job {
+    React(Reaction, PromiseState, Value),
+    /// Calls the `then` method of a thenable to settle a promise.
+    Thenable { promise: ObjId, thenable: ObjId, then: Value },
+    Call(Value, Vec<Value>),
+}
+
+/// What the embedder adds.
+#[derive(Clone, Copy, Default)]
+pub struct Hooks {
+    /// Loads a module for `import()`: referrer, specifier, options and the
+    /// promise to settle.
+    pub import: Option<fn(&mut Vm, Option<u32>, Str, Value, ObjId)>,
+    /// Completes `import.meta`.
+    pub import_meta: Option<fn(&mut Vm, u32, ObjId)>,
+    pub get_own: Option<fn(&mut Vm, ObjId, PropKey) -> Res<Option<Prop>>>,
+    pub set: Option<fn(&mut Vm, ObjId, PropKey, Value) -> Res<Option<bool>>>,
+    pub delete: Option<fn(&mut Vm, ObjId, PropKey) -> Res<Option<bool>>>,
+    pub own_keys: Option<fn(&mut Vm, ObjId) -> Res<Vec<PropKey>>>,
+    /// Finds global names that no variable has, such as element ids.
+    pub global: Option<fn(&mut Vm, Atom) -> Option<Value>>,
+    /// Called now and then by long running code. False stops it.
+    pub tick: Option<fn(&mut Vm) -> bool>,
+}
+
+/// The registers of all frames.
+///
+/// It is accessed through a raw pointer so that the run loop can keep one into
+/// it while other code uses `&mut Vm`.
+pub(crate) struct Stack(std::ptr::NonNull<Value>);
+
+impl Stack {
+    fn new() -> Stack {
+        let all: Box<[Value]> = vec![Value::Undefined; STACK].into_boxed_slice();
+        Stack(std::ptr::NonNull::from(Box::leak(all)).cast())
+    }
+}
+impl Drop for Stack {
+    fn drop(&mut self) {
+        // SAFETY: `new` got it from a box of this size.
+        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.0.as_ptr(), STACK)) });
+    }
+}
+impl std::ops::Index<usize> for Stack {
+    type Output = Value;
+    #[inline(always)]
+    fn index(&self, i: usize) -> &Value {
+        assert!(i < STACK);
+        // SAFETY: in bounds, and values are always initialised.
+        unsafe { &*self.0.as_ptr().add(i) }
+    }
+}
+impl std::ops::IndexMut<usize> for Stack {
+    #[inline(always)]
+    fn index_mut(&mut self, i: usize) -> &mut Value {
+        assert!(i < STACK);
+        // SAFETY: as above.
+        unsafe { &mut *self.0.as_ptr().add(i) }
+    }
+}
+impl std::ops::Index<std::ops::Range<usize>> for Stack {
+    type Output = [Value];
+    fn index(&self, r: std::ops::Range<usize>) -> &[Value] {
+        assert!(r.start <= r.end && r.end <= STACK);
+        // SAFETY: in bounds, and values are always initialised.
+        unsafe { std::slice::from_raw_parts(self.0.as_ptr().add(r.start), r.end - r.start) }
+    }
+}
+impl std::ops::IndexMut<std::ops::Range<usize>> for Stack {
+    fn index_mut(&mut self, r: std::ops::Range<usize>) -> &mut [Value] {
+        assert!(r.start <= r.end && r.end <= STACK);
+        // SAFETY: as above.
+        unsafe { std::slice::from_raw_parts_mut(self.0.as_ptr().add(r.start), r.end - r.start) }
+    }
+}
+
+const STACK: usize = 1 << 19;
+const MAX_FRAMES: usize = 10_000;
+pub const TICKS: u32 = 20_000;
+
+pub struct Vm {
+    pub heap: Heap,
+    /// The registers of all frames. Never reallocated, so that running code
+    /// can keep pointers into it.
+    pub(crate) stack: Stack,
+    /// The first unused register.
+    pub(crate) top: usize,
+    pub(crate) frames: Vec<Frame>,
+    pub(crate) tries: Vec<TryEntry>,
+    /// The instruction being executed.
+    pub(crate) pc: usize,
+    intrinsics: Vec<ObjId>,
+    pub global: ObjId,
+    /// The value of `this` at the top level.
+    pub global_this: ObjId,
+    /// Script-level `let`, `const` and `class` variables.
+    pub(crate) lexical_index: FastMap<Atom, u32>,
+    pub(crate) lexicals: Vec<(Value, bool)>,
+    pub(crate) object_shape: ShapeId,
+    pub(crate) array_shape: ShapeId,
+    pub(crate) fn_shapes: [ShapeId; 4],
+    /// Some prototype has elements, so holes are not simply undefined.
+    pub(crate) indexed_protos: bool,
+    pub(crate) immutable_proto: Option<ObjId>,
+    /// `document.all`.
+    pub undefined_like: Option<ObjId>,
+    /// While a native function runs: itself and its `new.target`.
+    pub callee: ObjId,
+    pub new_target: Value,
+    /// Objects that are never collected.
+    pub permanent: Vec<Value>,
+    /// Objects the embedder holds, by handle.
+    pub handles: Vec<Option<Value>>,
+    free_handles: Vec<u32>,
+    pub jobs: VecDeque<Job>,
+    /// Promises that were rejected without anyone listening.
+    pub unhandled: Vec<ObjId>,
+    /// Errors that jobs could not hand to anyone.
+    pub uncaught: Vec<Value>,
+    pub symbol_registry: FastMap<Str, SymId>,
+    pub modules: Vec<Module>,
+    /// Constructors of typed arrays, in the order of their types.
+    pub(crate) typed_ctors: Vec<ObjId>,
+    /// Arrays whose `join` is running, to stop at cycles.
+    pub(crate) joining: Vec<ObjId>,
+    /// The string and groups of the last match, for `RegExp.$1`.
+    pub(crate) last_match: Option<(Str, Vec<usize>)>,
+    /// What `RegExp.prototype` looks like if nobody has changed it.
+    pub(crate) regexp_proto_shape: ShapeId,
+    pub(crate) regex_cache: FastMap<(Str, Str), Rc<Regex>>,
+    pub hooks: Hooks,
+    /// Belongs to the embedder.
+    pub host: Option<Box<dyn std::any::Any>>,
+    pub(crate) ticks: u32,
+    /// Native recursion must not go below this address.
+    stack_limit: usize,
+    pub(crate) empty_func: Rc<Func>,
+    pub(crate) empty_unit: Rc<Unit>,
+    pub random: [u64; 2],
+    /// Collect at every opportunity, to find mistakes.
+    pub stress: bool,
+    /// Function calls with this many frames get a stack trace.
+    pub trace_limit: usize,
+}
+
+impl Vm {
+    pub fn new() -> Vm {
+        let mut heap = Heap::default();
+        // Must be shape 1, see `Vm::accessor`.
+        let null = heap.shapes.root(None);
+        assert_eq!(null, ShapeId(1));
+        for (_, text) in SYMBOLS {
+            heap.new_symbol(Some(format!("Symbol.{text}").as_str().into()), false);
+        }
+        let object = heap.new_obj(null, Kind::Ordinary);
+        let func = Rc::new(empty_program(Vec::new()));
+        let tree = analyze(&func, ScopeKind::Global, None, &heap.atoms).unwrap_or(ScopeTree {
+            scopes: Vec::new(),
+            outer: None,
+            hoisted_functions: Default::default(),
+        });
+        let source = Rc::new(Source { text: "".into(), url: String::new(), base: String::new(), first_line: 1, lines: OnceCell::new() });
+        let mut vm = Vm {
+            heap,
+            stack: Stack::new(),
+            top: 0,
+            frames: Vec::new(),
+            tries: Vec::new(),
+            pc: 0,
+            intrinsics: vec![object; INTRINSICS],
+            global: object,
+            global_this: object,
+            lexical_index: FastMap::default(),
+            lexicals: Vec::new(),
+            object_shape: null,
+            array_shape: null,
+            fn_shapes: [null; 4],
+            indexed_protos: false,
+            immutable_proto: Some(object),
+            undefined_like: None,
+            callee: object,
+            new_target: Value::Undefined,
+            permanent: Vec::new(),
+            handles: Vec::new(),
+            free_handles: Vec::new(),
+            jobs: VecDeque::new(),
+            unhandled: Vec::new(),
+            uncaught: Vec::new(),
+            symbol_registry: FastMap::default(),
+            modules: Vec::new(),
+            typed_ctors: Vec::new(),
+            joining: Vec::new(),
+            last_match: None,
+            regexp_proto_shape: null,
+            regex_cache: FastMap::default(),
+            hooks: Hooks::default(),
+            host: None,
+            ticks: TICKS,
+            stack_limit: 0,
+            empty_func: func,
+            empty_unit: Rc::new(Unit { tree: Rc::new(tree), source, module: None }),
+            random: seed(),
+            stress: false,
+            trace_limit: 10,
+        };
+        vm.set_stack_size(700 << 10);
+        crate::builtins::install(&mut vm);
+        vm.heap.temps.clear();
+        vm.heap.allocated = 0;
+        vm
+    }
+
+    /// Tells how much of the native stack may be used from here on.
+    pub fn set_stack_size(&mut self, bytes: usize) {
+        self.stack_limit = stack_address().saturating_sub(bytes);
+    }
+    pub(crate) fn check_stack(&mut self) -> Res<()> {
+        if stack_address() < self.stack_limit {
+            return Err(self.stack_overflow());
+        }
+        Ok(())
+    }
+    fn stack_overflow(&mut self) -> Value {
+        self.range_error("Maximum call stack size exceeded")
+    }
+
+    #[inline(always)]
+    pub fn p(&self, p: P) -> ObjId {
+        self.intrinsics[p as usize]
+    }
+    pub fn set_intrinsic(&mut self, p: P, o: ObjId) {
+        self.intrinsics[p as usize] = o;
+    }
+
+    // ---- memory -------------------------------------------------------
+
+    /// Protects a value until the native function that got it returns.
+    #[inline]
+    pub fn keep(&mut self, v: Value) {
+        if matches!(v, Value::Obj(_) | Value::Str(_) | Value::Big(_)) {
+            self.heap.temps.push(v);
+        }
+    }
+    /// Together with [`Vm::release`], limits what long loops keep alive.
+    pub fn mark(&self) -> usize {
+        self.heap.temps.len()
+    }
+    pub fn release(&mut self, mark: usize) {
+        self.heap.temps.truncate(mark);
+    }
+
+    /// Keeps a value alive until the handle is dropped.
+    pub fn new_handle(&mut self, v: Value) -> u32 {
+        match self.free_handles.pop() {
+            Some(i) => {
+                self.handles[i as usize] = Some(v);
+                i
+            }
+            None => {
+                self.handles.push(Some(v));
+                self.handles.len() as u32 - 1
+            }
+        }
+    }
+    pub fn handle(&self, h: u32) -> Value {
+        self.handles.get(h as usize).copied().flatten().unwrap_or_default()
+    }
+    pub fn drop_handle(&mut self, h: u32) {
+        if self.handles.get_mut(h as usize).is_some_and(|x| x.take().is_some()) {
+            self.free_handles.push(h);
+        }
+    }
+
+    pub fn collect_garbage(&mut self) {
+        let mut roots: Vec<Value> = self.stack[0..self.top].to_vec();
+        let mut envs: Vec<EnvId> = self.tries.iter().map(|t| t.env).collect();
+        for f in &self.frames {
+            roots.extend([Value::Obj(f.func), f.new_target]);
+            roots.extend(f.coroutine.iter().chain(&f.promise).map(|&o| Value::Obj(o)));
+            envs.push(f.env);
+        }
+        roots.extend(self.intrinsics.iter().map(|&o| Value::Obj(o)));
+        roots.extend([Value::Obj(self.global), Value::Obj(self.global_this), Value::Obj(self.callee), self.new_target]);
+        roots.extend(self.lexicals.iter().map(|l| l.0));
+        roots.extend(&self.permanent);
+        roots.extend(self.handles.iter().flatten());
+        roots.extend(&self.uncaught);
+        roots.extend(self.unhandled.iter().map(|&o| Value::Obj(o)));
+        for j in &self.jobs {
+            match j {
+                Job::React(r, _, v) => {
+                    self.heap.each_in_reaction(r, &mut |v| roots.push(v));
+                    roots.push(*v);
+                }
+                Job::Thenable { promise, thenable, then } => {
+                    roots.extend([Value::Obj(*promise), Value::Obj(*thenable), *then]);
+                }
+                Job::Call(f, args) => {
+                    roots.push(*f);
+                    roots.extend(args);
+                }
+            }
+        }
+        for m in &self.modules {
+            m.roots(&mut roots, &mut envs);
+        }
+        for (callback, held) in self.heap.collect(roots.into_iter(), envs.into_iter()) {
+            self.jobs.push_back(Job::Call(callback, vec![held]));
+        }
+    }
+
+    // ---- errors -------------------------------------------------------
+
+    pub fn type_error(&mut self, m: impl Into<Str>) -> Value {
+        self.make_error(P::TypeError, m)
+    }
+    pub fn range_error(&mut self, m: impl Into<Str>) -> Value {
+        self.make_error(P::RangeError, m)
+    }
+    pub fn reference_error(&mut self, m: impl Into<Str>) -> Value {
+        self.make_error(P::ReferenceError, m)
+    }
+    pub fn syntax_error(&mut self, m: impl Into<Str>) -> Value {
+        self.make_error(P::SyntaxError, m)
+    }
+    pub fn make_error(&mut self, p: P, m: impl Into<Str>) -> Value {
+        let proto = self.p(p);
+        let m = m.into();
+        Value::Obj(self.error_object(proto, Some(m)))
+    }
+
+    pub fn error_object(&mut self, proto: ObjId, message: Option<Str>) -> ObjId {
+        let o = self.new_with(Some(proto), Kind::Error(None));
+        self.put(o, a::STACK.into(), Value::Empty, WC);
+        let mut header = self.error_name(proto);
+        if let Some(m) = message {
+            if !m.is_empty() {
+                header = format!("{header}: {m}");
+            }
+            let m = self.new_str(m);
+            self.put(o, a::MESSAGE.into(), m, WC);
+        }
+        let trace = self.trace(header.into());
+        self.heap[o].kind = Kind::Error(Some(Rc::new(trace)));
+        o
+    }
+    fn error_name(&mut self, proto: ObjId) -> String {
+        let mut p = Some(proto);
+        while let Some(o) = p {
+            if let Some(Prop { value: Value::Str(s), .. }) = self.slot(o, a::NAME.into()) {
+                return self.heap.str(s).to_string();
+            }
+            p = self.proto_of(o);
+        }
+        "Error".into()
+    }
+
+    /// The functions that are running now.
+    pub fn trace(&mut self, header: Str) -> Trace {
+        let mut frames = Vec::new();
+        for i in (0..self.frames.len()).rev() {
+            if frames.len() >= self.trace_limit {
+                break;
+            }
+            let f = &self.frames[i];
+            let pc = if i + 1 == self.frames.len() { self.pc } else { f.pc.saturating_sub(1) };
+            let (code, func, construct) = (f.code.clone(), f.func, f.construct);
+            let is_async = f.coroutine.is_some() && code.is_async;
+            let pos = code.position(pc).unwrap_or(0);
+            let mut name = self.function_name(func).to_string();
+            if construct {
+                name = format!("new {}", if name.is_empty() { "<anonymous>" } else { &name });
+            } else if is_async && !name.is_empty() {
+                name = format!("async {name}");
+            }
+            frames.push((code, pos, name.into()));
+        }
+        Trace { header, frames }
+    }
+    pub(crate) fn format_trace(&mut self, t: &Trace) -> String {
+        let mut out = t.header.to_string();
+        for (code, pos, name) in &t.frames {
+            let source = &code.unit.source;
+            let (line, column) = source.line_column(*pos);
+            let url = if source.url.is_empty() { "<anonymous>" } else { &source.url };
+            if name.is_empty() {
+                out += &format!("\n    at {url}:{line}:{column}");
+            } else {
+                out += &format!("\n    at {name} ({url}:{line}:{column})");
+            }
+        }
+        out
+    }
+    /// Where the running code is: URL, line and column.
+    pub fn position(&self) -> Option<(String, u32, u32)> {
+        let f = self.frames.last()?;
+        let (line, column) = f.code.unit.source.line_column(f.code.position(self.pc)?);
+        Some((f.code.unit.source.url.clone(), line, column))
+    }
+
+    /// The text of an error for people.
+    pub fn error_text(&mut self, e: Value) -> String {
+        if let Value::Obj(o) = e {
+            if matches!(self.heap[o].kind, Kind::Error(_)) {
+                if let Some(Prop { value: Value::Str(s), .. }) = self.slot(o, a::STACK.into()) {
+                    return self.heap.str(s).to_string();
+                }
+            }
+            let mark = self.mark();
+            let s = match self.to_text(e) {
+                Ok(s) => s,
+                Err(_) => "[object]".into(),
+            };
+            self.release(mark);
+            return s;
+        }
+        if e.is_empty() {
+            return "stopped".into();
+        }
+        match e {
+            Value::Sym(_) => self.describe(e),
+            _ => self.to_text(e).unwrap_or_default(),
+        }
+    }
+
+    // ---- functions ----------------------------------------------------
+
+    /// Shapes of function objects: plain, with `prototype`, and the same for
+    /// generators and async functions.
+    pub(crate) fn new_closure(&mut self, func: Rc<Func>, unit: Rc<Unit>, name: Value, env: EnvId) -> ObjId {
+        let has_proto = func.is_generator || func.kind == FuncKind::Normal && !func.is_async;
+        let shape = match (func.is_async, func.is_generator) {
+            (false, false) => self.fn_shapes[has_proto as usize],
+            (true, false) => self.fn_shapes[2],
+            (is_async, _) => {
+                let p = self.p(if is_async { P::AsyncGeneratorFunction } else { P::GeneratorFunction });
+                let s = self.shape_for(Some(p));
+                let s = self.heap.shapes.with(s, a::LENGTH.into(), C);
+                let s = self.heap.shapes.with(s, a::NAME.into(), C);
+                self.heap.shapes.with(s, a::PROTOTYPE.into(), W)
+            }
+        };
+        let mut slots = Vec::with_capacity(2 + has_proto as usize);
+        slots.push(Value::Num(func.length() as f64));
+        slots.push(name);
+        if has_proto {
+            slots.push(Value::Empty);
+        }
+        let code = func.code.get().cloned();
+        let c = Closure {
+            func,
+            unit,
+            code,
+            env,
+            home: None,
+            fields: Vec::new(),
+            class: None,
+            default_constructor: false,
+            derived: false,
+        };
+        self.heap.allocated += 200;
+        let o = self.heap.new_obj(shape, Kind::Closure(Box::new(c)));
+        self.heap[o].slots = slots;
+        o
+    }
+
+    pub fn new_native(&mut self, name: impl Into<Str>, length: u32, f: Native) -> ObjId {
+        self.new_native_with(name, length, f, Vec::new(), false)
+    }
+    pub fn new_native_with(&mut self, name: impl Into<Str>, length: u32, f: Native, data: Vec<Value>, constructor: bool) -> ObjId {
+        let shape = self.fn_shapes[0];
+        let name = self.new_str(name);
+        let o = self.heap.new_obj(shape, Kind::Native(Box::new(NativeFn { f, constructor, data })));
+        self.heap[o].slots = vec![Value::Num(length as f64), name];
+        o
+    }
+    /// A value stored in the native function that is running.
+    pub fn captured(&self, i: usize) -> Value {
+        self.captured_by(self.callee, i)
+    }
+    pub fn captured_by(&self, f: ObjId, i: usize) -> Value {
+        match &self.heap[f].kind {
+            Kind::Native(n) => n.data.get(i).copied().unwrap_or_default(),
+            _ => Value::Undefined,
+        }
+    }
+    pub fn set_captured(&mut self, f: ObjId, i: usize, v: Value) {
+        if let Kind::Native(n) = &mut self.heap[f].kind {
+            n.data[i] = v;
+        }
+    }
+
+    /// The bytecode of a function, compiled on first use.
+    pub(crate) fn code_of(&mut self, f: ObjId) -> Res<Rc<Code>> {
+        let Kind::Closure(c) = &self.heap[f].kind else { return Err(self.type_error("not a function")) };
+        if let Some(code) = &c.code {
+            return Ok(code.clone());
+        }
+        let (func, unit) = (c.func.clone(), c.unit.clone());
+        let code = match func.code.get() {
+            Some(c) => c.clone(),
+            None => match compile(&func, &unit, &mut self.heap.atoms, Part::Function) {
+                Ok(code) => func.code.get_or_init(|| Rc::new(code)).clone(),
+                Err(e) => return Err(self.syntax_error(e)),
+            },
+        };
+        if let Kind::Closure(c) = &mut self.heap[f].kind {
+            c.code = Some(code.clone());
+        }
+        Ok(code)
+    }
+
+    /// Pushes a frame for the closure whose callee, `this` and arguments are
+    /// on the register stack already.
+    pub(crate) fn enter(&mut self, f: ObjId, base: usize, argc: usize, ret: u16, new_target: Value, entry: bool) -> Res<()> {
+        let Kind::Closure(c) = &self.heap[f].kind else { return Err(self.type_error("not a function")) };
+        let env = c.env;
+        let code = match &c.code {
+            Some(c) => c.clone(),
+            None => self.code_of(f)?,
+        };
+        let construct = !new_target.is_undefined();
+        if !construct && matches!(code.kind, FuncKind::Constructor | FuncKind::DerivedConstructor) {
+            let n = self.function_name(f);
+            return Err(self.type_error(format!("Class constructor {n} cannot be invoked without 'new'")));
+        }
+        let n = code.nregs as usize;
+        if base + n + 1024 > STACK || self.frames.len() >= MAX_FRAMES {
+            return Err(self.stack_overflow());
+        }
+        let extra = match (code.rest, code.arguments) {
+            (None, None) => None,
+            (rest, _) => {
+                let args = self.stack[base..base + argc].to_vec();
+                let arguments = code.arguments.map(|r| (r, self.make_arguments(f, &code, &args)));
+                let np = code.nparams as usize;
+                let rest = rest.map(|r| (r, self.new_array(args.get(np..).unwrap_or(&[]).to_vec())));
+                Some((rest, arguments))
+            }
+        };
+        let given = argc.min(code.nparams as usize);
+        self.stack[base + given..base + n].fill(Value::Undefined);
+        if let Some((rest, arguments)) = extra {
+            for (r, o) in rest.into_iter().chain(arguments) {
+                self.stack[base + r as usize] = Value::Obj(o);
+            }
+        }
+        if !code.strict && code.kind != FuncKind::Arrow {
+            let this = self.stack[base - 1];
+            match this {
+                Value::Obj(_) => {}
+                Value::Undefined | Value::Null => self.stack[base - 1] = Value::Obj(self.global_this),
+                Value::Empty => {}
+                _ => self.stack[base - 1] = Value::Obj(self.to_object(this)?),
+            }
+        }
+        let promise = if code.is_async && !code.is_generator { Some(self.new_promise()) } else { None };
+        self.push_frame(Frame {
+            code,
+            pc: 0,
+            base,
+            env,
+            func: f,
+            new_target,
+            tries: self.tries.len(),
+            coroutine: None,
+            promise,
+            ret,
+            entry,
+            construct,
+        });
+        Ok(())
+    }
+    pub(crate) fn push_frame(&mut self, f: Frame) {
+        if let Some(caller) = self.frames.last_mut() {
+            caller.pc = self.pc + 1;
+        }
+        self.frames.push(f);
+    }
+
+    fn make_arguments(&mut self, f: ObjId, code: &Code, args: &[Value]) -> ObjId {
+        let proto = self.p(P::Object);
+        let mapped = code.mapped.as_ref().map_or(Vec::new(), |m| {
+            m.iter().take(args.len()).map(|&s| (s != u16::MAX).then_some(s)).collect()
+        });
+        let o = self.new_with(Some(proto), Kind::Arguments { env: NO_ENV, mapped });
+        self.heap[o].elems = Elems::Dense(args.to_vec());
+        self.put(o, a::LENGTH.into(), Value::Num(args.len() as f64), WC);
+        if code.strict || code.mapped.is_none() && !self.is_simple_sloppy(f) {
+            let t = Value::Obj(self.p(P::ThrowTypeError));
+            let t = self.accessor(t, t);
+            self.put(o, a::CALLEE.into(), t, ACCESSOR);
+        } else {
+            self.put(o, a::CALLEE.into(), Value::Obj(f), WC);
+        }
+        let values = Value::Obj(self.p(P::ArrayValues));
+        self.put(o, PropKey::Sym(SYM_ITERATOR), values, WC);
+        o
+    }
+    fn is_simple_sloppy(&self, f: ObjId) -> bool {
+        matches!(&self.heap[f].kind, Kind::Closure(c) if !c.func.strict && c.func.is_simple())
+    }
+
+    /// Calls any function from native code.
+    pub fn call(&mut self, f: Value, this: Value, args: &[Value]) -> Res {
+        let Value::Obj(id) = f else { return Err(self.not_callable(f)) };
+        match &self.heap[id].kind {
+            Kind::Native(n) => {
+                let native = n.f;
+                self.check_stack()?;
+                let (callee, target) = (self.callee, self.new_target);
+                (self.callee, self.new_target) = (id, Value::Undefined);
+                let r = native(self, this, args);
+                (self.callee, self.new_target) = (callee, target);
+                if let Ok(v) = r {
+                    self.keep(v);
+                }
+                r
+            }
+            Kind::Closure(_) => self.call_closure(id, this, args, Value::Undefined),
+            Kind::Bound { target, this, args: first } => {
+                let (target, this) = (*target, *this);
+                let all: Vec<Value> = first.iter().chain(args).copied().collect();
+                self.check_stack()?;
+                self.call(Value::Obj(target), this, &all)
+            }
+            Kind::Proxy { callable: true, .. } => {
+                self.check_stack()?;
+                self.proxy_call(id, this, args)
+            }
+            _ => Err(self.not_callable(f)),
+        }
+    }
+    fn not_callable(&mut self, f: Value) -> Value {
+        let what = self.describe(f);
+        self.type_error(format!("{what} is not a function"))
+    }
+
+    fn call_closure(&mut self, f: ObjId, this: Value, args: &[Value], new_target: Value) -> Res {
+        self.check_stack()?;
+        let at = self.top;
+        if at + args.len() + 1024 > STACK {
+            return Err(self.stack_overflow());
+        }
+        self.stack[at] = Value::Obj(f);
+        self.stack[at + 1] = this;
+        self.stack[at + 2..at + 2 + args.len()].copy_from_slice(args);
+        self.top = at + 2 + args.len();
+        let (callee, target, pc) = (self.callee, self.new_target, self.pc);
+        let r = match self.enter(f, at + 2, args.len(), NO_REG, new_target, true) {
+            Ok(()) => self.run(None),
+            Err(e) => Err(e),
+        };
+        self.top = at;
+        (self.callee, self.new_target, self.pc) = (callee, target, pc);
+        if let Ok(v) = r {
+            self.keep(v);
+        }
+        r
+    }
+
+    /// Calls a method by name.
+    pub fn invoke(&mut self, v: Value, key: impl Into<PropKey>, args: &[Value]) -> Res {
+        let key = key.into();
+        let f = self.get_v(v, key)?;
+        if !self.is_callable(f) {
+            let (k, what) = (self.key_text(key), self.describe(v));
+            return Err(self.type_error(format!("{what}.{k} is not a function")));
+        }
+        self.call(f, v, args)
+    }
+
+    pub fn construct(&mut self, f: ObjId, args: &[Value], new_target: ObjId) -> Res<ObjId> {
+        self.check_stack()?;
+        let r = match &self.heap[f].kind {
+            Kind::Native(n) if n.constructor => {
+                let native = n.f;
+                let (callee, target) = (self.callee, self.new_target);
+                (self.callee, self.new_target) = (f, Value::Obj(new_target));
+                let r = native(self, Value::Undefined, args);
+                (self.callee, self.new_target) = (callee, target);
+                r?
+            }
+            Kind::Closure(c) if c.default_constructor => {
+                let o = if c.derived {
+                    let parent = self.super_constructor(f)?;
+                    self.construct(parent, args, new_target)?
+                } else {
+                    self.create_from(new_target, P::Object, Kind::Ordinary)?
+                };
+                self.init_fields(f, Value::Obj(o))?;
+                Value::Obj(o)
+            }
+            Kind::Closure(c) if self.is_constructor(Value::Obj(f)) => {
+                let this = if c.func.kind == FuncKind::DerivedConstructor {
+                    Value::Empty
+                } else {
+                    Value::Obj(self.create_from(new_target, P::Object, Kind::Ordinary)?)
+                };
+                self.call_closure(f, this, args, Value::Obj(new_target))?
+            }
+            Kind::Bound { target, args: first, .. } => {
+                let target = *target;
+                let all: Vec<Value> = first.iter().chain(args).copied().collect();
+                let nt = if new_target == f { target } else { new_target };
+                return self.construct(target, &all, nt);
+            }
+            Kind::Proxy { constructor: true, .. } => self.proxy_construct(f, args, new_target)?,
+            _ => {
+                let what = self.describe_object(f);
+                return Err(self.type_error(format!("{what} is not a constructor")));
+            }
+        };
+        match r {
+            Value::Obj(o) => {
+                self.keep(r);
+                Ok(o)
+            }
+            _ => Err(self.type_error("Constructor did not return an object")),
+        }
+    }
+    /// The parent class, which `super()` calls.
+    pub(crate) fn super_constructor(&mut self, f: ObjId) -> Res<ObjId> {
+        let parent = self.get_proto(f)?;
+        match parent {
+            Some(p) if self.is_constructor(Value::Obj(p)) => Ok(p),
+            _ => {
+                let (p, n) = (self.describe(parent.into()), self.function_name(f));
+                let n = if n.is_empty() { "anonymous class".to_string() } else { format!("class '{n}'") };
+                Err(self.type_error(format!("Super constructor {p} of {n} is not a constructor")))
+            }
+        }
+    }
+    /// Constructs with the class itself as `new.target`.
+    pub fn new_instance(&mut self, class: Value, args: &[Value]) -> Res<ObjId> {
+        match class {
+            Value::Obj(c) if self.is_constructor(class) => self.construct(c, args, c),
+            _ => {
+                let what = self.describe(class);
+                Err(self.type_error(format!("{what} is not a constructor")))
+            }
+        }
+    }
+
+    /// The prototype for objects that `new_target` constructs.
+    pub fn proto_from(&mut self, new_target: Value, default: P) -> Res<ObjId> {
+        if let Value::Obj(t) = new_target {
+            if let Value::Obj(p) = self.get(t, a::PROTOTYPE)? {
+                return Ok(p);
+            }
+        }
+        Ok(self.p(default))
+    }
+    pub fn create_from(&mut self, new_target: ObjId, default: P, kind: Kind) -> Res<ObjId> {
+        let p = self.proto_from(Value::Obj(new_target), default)?;
+        Ok(self.new_with(Some(p), kind))
+    }
+
+    /// Gives a new object the fields and private methods of a class.
+    pub(crate) fn init_fields(&mut self, f: ObjId, o: Value) -> Res<()> {
+        let count = |vm: &Vm| match &vm.heap[f].kind {
+            Kind::Closure(c) => c.fields.len(),
+            _ => 0,
+        };
+        for methods in [true, false] {
+            for i in 0..count(self) {
+                let Kind::Closure(c) = &self.heap[f].kind else { continue };
+                let Field { key, init, kind } = c.fields[i];
+                if (kind < 3) != methods {
+                    continue;
+                }
+                let value = match init {
+                    Some(g) if methods => Value::Obj(g),
+                    Some(g) => self.call(Value::Obj(g), o, &[])?,
+                    None => Value::Undefined,
+                };
+                let private = matches!(key, Value::Sym(s) if self.heap.syms[s.i()].private);
+                if private {
+                    self.define_private(o, key, value, kind)?;
+                } else if let Value::Obj(o) = o {
+                    let key = self.to_key(key)?;
+                    self.create(o, key, value)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ---- scripts ------------------------------------------------------
+
+    pub(crate) fn syntax_failure(&mut self, e: SyntaxError, source: &Rc<Source>) -> Value {
+        let v = self.syntax_error(e.message.as_str());
+        if let Value::Obj(o) = v {
+            // Where the mistake is matters more than who asked to parse it.
+            let (line, column) = source.line_column(e.pos);
+            let url = if source.url.is_empty() { "<anonymous>" } else { &source.url };
+            let s = format!("{url}:{line}:{column}\nSyntaxError: {}", e.message);
+            let s = self.new_str(s);
+            self.put(o, a::STACK.into(), s, WC);
+        }
+        v
+    }
+
+    pub fn new_source(text: &str, url: &str, first_line: u32) -> Rc<Source> {
+        Rc::new(Source { text: text.into(), url: url.into(), base: url.into(), first_line, lines: OnceCell::new() })
+    }
+
+    /// The source of code made while running, which imports relative to the
+    /// script that made it.
+    fn nested_source(&self, text: &str) -> Rc<Source> {
+        let base = self.base_url();
+        Rc::new(Source { text: text.into(), url: String::new(), base, first_line: 1, lines: OnceCell::new() })
+    }
+    /// The URL of the running script, for resolving others.
+    pub fn base_url(&self) -> String {
+        self.frames.last().map_or(String::new(), |f| f.code.unit.source.base.clone())
+    }
+
+    /// Prepares a classic script. The result is a function to call.
+    pub fn compile_script(&mut self, source: Rc<Source>) -> Res<ObjId> {
+        let parsed = parse_program(source.text.clone(), &mut self.heap.atoms, Context::default(), false, Vec::new());
+        let func = parsed.and_then(|f| analyze(&f, ScopeKind::Global, None, &self.heap.atoms).map(|t| (f, t)));
+        let (func, tree) = match func {
+            Ok(x) => x,
+            Err(e) => return Err(self.syntax_failure(e, &source)),
+        };
+        let unit = Rc::new(Unit { tree: Rc::new(tree), source, module: None });
+        self.program_closure(Rc::new(func), unit, Part::Program, NO_ENV)
+    }
+    pub(crate) fn program_closure(&mut self, func: Rc<Func>, unit: Rc<Unit>, part: Part, env: EnvId) -> Res<ObjId> {
+        let code = match compile(&func, &unit, &mut self.heap.atoms, part) {
+            Ok(c) => Rc::new(c),
+            Err(e) => return Err(self.syntax_error(e)),
+        };
+        let name = self.atom_value(a::EMPTY);
+        let f = self.new_closure(func, unit, name, env);
+        if let Kind::Closure(c) = &mut self.heap[f].kind {
+            c.code = Some(code);
+        }
+        Ok(f)
+    }
+
+    /// Runs a classic script and gives the value of its last statement.
+    pub fn run_script(&mut self, text: &str, url: &str) -> Res {
+        let mark = self.mark();
+        let source = Vm::new_source(text, url, 1);
+        let r = match self.compile_script(source) {
+            Ok(f) => self.call(Value::Obj(f), Value::Obj(self.global_this), &[]),
+            Err(e) => Err(e),
+        };
+        self.release(mark);
+        let (Ok(v) | Err(v)) = r;
+        self.keep(v);
+        r
+    }
+
+    /// `eval`. `scope` and `env` tell where a direct call stands.
+    pub(crate) fn eval(&mut self, src: Value, place: Option<(Rc<Unit>, ScopeId, EnvId)>) -> Res {
+        let Value::Str(s) = src else { return Ok(src) };
+        let text = source_text(&self.heap.str(s));
+        let source = self.nested_source(&text);
+        let mut cx = Context::default();
+        let mut privates = Vec::new();
+        let mut func_this = Value::Obj(self.global_this);
+        if let Some((unit, scope, env)) = &place {
+            cx.strict = unit.tree.scope(*scope).strict;
+            privates = unit.tree.private_names(*scope);
+            if let Some(f) = self.special_value(&unit.tree, *scope, *env, a::P_CALLEE) {
+                if let Value::Obj(f) = f {
+                    if let Kind::Closure(c) = &self.heap[f].kind {
+                        (cx.in_func, cx.new_target) = (true, true);
+                        cx.super_prop = c.home.is_some();
+                        cx.super_call = c.func.kind == FuncKind::DerivedConstructor;
+                        cx.no_arguments = c.func.kind == FuncKind::ClassInit;
+                    }
+                }
+            }
+            func_this = Value::Undefined;
+        }
+        let outer = place.as_ref().map(|(u, s, _)| (u.tree.clone(), *s));
+        let parsed = parse_program(source.text.clone(), &mut self.heap.atoms, cx, false, privates);
+        let func = parsed.and_then(|f| analyze(&f, ScopeKind::Eval, outer, &self.heap.atoms).map(|t| (f, t)));
+        let (func, tree) = match func {
+            Ok(x) => x,
+            Err(e) => return Err(self.syntax_failure(e, &source)),
+        };
+        if !func.strict {
+            self.check_eval_vars(&tree, func.scope.get(), place.as_ref().map(|p| p.1))?;
+        }
+        let module = place.as_ref().and_then(|p| p.0.module);
+        let env = place.as_ref().map_or(NO_ENV, |p| p.2);
+        let unit = Rc::new(Unit { tree: Rc::new(tree), source, module });
+        let f = self.program_closure(Rc::new(func), unit, Part::Program, env)?;
+        self.call(Value::Obj(f), func_this, &[])
+    }
+
+    /// Variables of sloppy `eval` code must not collide with `let` variables
+    /// on their way out.
+    fn check_eval_vars(&mut self, tree: &ScopeTree, id: ScopeId, scope: Option<ScopeId>) -> Res<()> {
+        let names: Vec<Atom> = tree.scope(id).vars.iter().filter(|v| !v.kind.has_dead_zone() && v.kind != Bind::Special).map(|v| v.name).collect();
+        let mut at = tree.outer.clone();
+        let mut hit = None;
+        'out: while let Some((t, mut s)) = at {
+            debug_assert!(scope.is_some());
+            while s != NO_SCOPE {
+                let sc = t.scope(s);
+                let lexical = |v: &crate::scope::Var| match v.kind {
+                    Bind::BlockFunction | Bind::BlockGenerator => sc.kind != ScopeKind::Function,
+                    // Code in default values cannot redeclare parameters.
+                    Bind::Param | Bind::Arguments => sc.separate_body,
+                    k => k.has_dead_zone(),
+                };
+                if sc.kind != ScopeKind::Global {
+                    hit = names.iter().find(|&&n| sc.find(n).is_some_and(|i| lexical(&sc.vars[i]))).copied();
+                    if hit.is_some() {
+                        break 'out;
+                    }
+                }
+                if matches!(sc.kind, ScopeKind::Function | ScopeKind::Arrow | ScopeKind::Body | ScopeKind::Module) {
+                    // `arguments` in default values belongs to the function.
+                    break 'out;
+                }
+                if sc.kind == ScopeKind::Eval && sc.strict {
+                    break 'out;
+                }
+                s = sc.parent;
+            }
+            at = t.outer.clone();
+        }
+        if hit.is_none() {
+            hit = names.iter().find(|n| self.lexical_index.contains_key(n)).copied().filter(|_| self.eval_is_global(tree));
+        }
+        match hit {
+            Some(n) => {
+                let n = self.heap.atoms.get(n).to_string();
+                Err(self.syntax_error(format!("Identifier '{n}' has already been declared")))
+            }
+            None => Ok(()),
+        }
+    }
+    fn eval_is_global(&self, tree: &ScopeTree) -> bool {
+        let mut at = tree.outer.clone();
+        while let Some((t, mut s)) = at {
+            while s != NO_SCOPE {
+                if matches!(t.scope(s).kind, ScopeKind::Function | ScopeKind::Arrow | ScopeKind::Body | ScopeKind::Module) {
+                    return false;
+                }
+                s = t.scope(s).parent;
+            }
+            at = t.outer.clone();
+        }
+        true
+    }
+
+    /// Reads one of the hidden variables of the function around a scope.
+    pub(crate) fn special_value(&self, tree: &Rc<ScopeTree>, scope: ScopeId, env: EnvId, name: Atom) -> Option<Value> {
+        let (mut tree, mut id, mut env) = (tree.clone(), scope, env);
+        loop {
+            while id != NO_SCOPE {
+                let s = tree.scope(id);
+                if let Some(v) = s.find(name).map(|i| &s.vars[i]) {
+                    return v.captured.then(|| self.heap.envs[env.i()].vars[v.slot as usize]);
+                }
+                if s.env_size > 0 {
+                    env = self.heap.envs[env.i()].parent;
+                }
+                id = s.parent;
+            }
+            let (t, s) = tree.outer.clone()?;
+            (tree, id) = (t, s);
+        }
+    }
+
+    /// What the `Function` constructor and its relatives do.
+    pub fn new_function(&mut self, args: &[Value], prefix: &str, new_target: Value, default: P) -> Res {
+        let mut params = String::new();
+        let (body, first) = args.split_last().map_or((Value::Undefined, args), |(b, f)| (*b, f));
+        for (i, &p) in first.iter().enumerate() {
+            if i > 0 {
+                params.push(',');
+            }
+            let p = self.to_str(p)?;
+            params += &source_text(&p);
+        }
+        let body = if args.is_empty() { String::new() } else { source_text(&self.to_str(body)?) };
+        let text = format!("({prefix} anonymous({params}\n) {{\n{body}\n}})");
+        // Parameters and body must each make sense on their own.
+        for part in [format!("({prefix} anonymous(\n) {{\n{body}\n}})"), format!("({prefix} anonymous({params}\n) {{\n}})")] {
+            let source = Vm::new_source(&part, "", 1);
+            if let Err(e) = parse_function(source.text.clone(), &mut self.heap.atoms) {
+                return Err(self.syntax_failure(e, &source));
+            }
+        }
+        let source = self.nested_source(&text);
+        let parsed = parse_function(source.text.clone(), &mut self.heap.atoms).and_then(|f| {
+            let program = empty_program(vec![Stmt::Expr(Expr::Func(f.clone()))]);
+            analyze(&program, ScopeKind::Global, None, &self.heap.atoms).map(|t| (f, t))
+        });
+        let (func, tree) = match parsed {
+            Ok(x) => x,
+            Err(e) => return Err(self.syntax_failure(e, &source)),
+        };
+        let unit = Rc::new(Unit { tree: Rc::new(tree), source, module: None });
+        let name = self.atom_value(a::ANONYMOUS);
+        let f = self.new_closure(func, unit, name, NO_ENV);
+        if let Value::Obj(t) = new_target {
+            if t != self.callee {
+                let proto = self.proto_from(new_target, default)?;
+                self.force_proto(f, Some(proto));
+            }
+        }
+        Ok(Value::Obj(f))
+    }
+
+    // ---- promises -----------------------------------------------------
+
+    pub fn new_promise(&mut self) -> ObjId {
+        let p = Promise { state: PromiseState::Pending, value: Value::Undefined, reactions: Vec::new(), handled: false };
+        self.new_kind(P::Promise, Kind::Promise(Box::new(p)))
+    }
+    pub fn promise(&self, p: ObjId) -> Option<&Promise> {
+        match &self.heap[p].kind {
+            Kind::Promise(p) => Some(p),
+            _ => None,
+        }
+    }
+    fn settle(&mut self, p: ObjId, state: PromiseState, v: Value) {
+        let Kind::Promise(d) = &mut self.heap[p].kind else { return };
+        if d.state != PromiseState::Pending {
+            return;
+        }
+        (d.state, d.value) = (state, v);
+        let reactions = std::mem::take(&mut d.reactions);
+        if state == PromiseState::Rejected && !d.handled {
+            self.unhandled.push(p);
+        }
+        self.jobs.extend(reactions.into_iter().map(|r| Job::React(r, state, v)));
+    }
+    pub fn reject_promise(&mut self, p: ObjId, v: Value) {
+        self.settle(p, PromiseState::Rejected, v);
+    }
+    /// Fulfills a promise, or makes it follow `v` if that is a thenable.
+    pub fn resolve_promise(&mut self, p: ObjId, v: Value) {
+        let Value::Obj(o) = v else { return self.settle(p, PromiseState::Fulfilled, v) };
+        if o == p {
+            let e = self.type_error("Chaining cycle detected for promise #<Promise>");
+            return self.reject_promise(p, e);
+        }
+        match self.get(o, a::THEN) {
+            Err(e) => self.reject_promise(p, e),
+            Ok(then) if self.is_callable(then) => self.jobs.push_back(Job::Thenable { promise: p, thenable: o, then }),
+            Ok(_) => self.settle(p, PromiseState::Fulfilled, v),
+        }
+    }
+    pub fn add_reaction(&mut self, p: ObjId, r: Reaction) {
+        let Kind::Promise(d) = &mut self.heap[p].kind else { return };
+        let was_handled = std::mem::replace(&mut d.handled, true);
+        let (state, value) = (d.state, d.value);
+        if state == PromiseState::Pending {
+            d.reactions.push(r);
+            return;
+        }
+        if state == PromiseState::Rejected && !was_handled {
+            self.unhandled.retain(|&x| x != p);
+        }
+        self.jobs.push_back(Job::React(r, state, value));
+    }
+
+    /// The functions that `new Promise` passes to its argument.
+    pub fn resolving_functions(&mut self, p: ObjId) -> (Value, Value) {
+        fn done(vm: &mut Vm) -> Option<ObjId> {
+            let (Value::Obj(p), Value::Obj(flag)) = (vm.captured(0), vm.captured(1)) else { return None };
+            match &mut vm.heap[flag].kind {
+                Kind::Boolean(done) if !*done => *done = true,
+                _ => return None,
+            }
+            Some(p)
+        }
+        fn resolve(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+            if let Some(p) = done(vm) {
+                vm.resolve_promise(p, arg(args, 0));
+            }
+            Ok(Value::Undefined)
+        }
+        fn reject(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+            if let Some(p) = done(vm) {
+                vm.reject_promise(p, arg(args, 0));
+            }
+            Ok(Value::Undefined)
+        }
+        let flag = Value::Obj(self.new_with(None, Kind::Boolean(false)));
+        let r = self.new_native_with("", 1, resolve, vec![Value::Obj(p), flag], false);
+        let j = self.new_native_with("", 1, reject, vec![Value::Obj(p), flag], false);
+        (Value::Obj(r), Value::Obj(j))
+    }
+
+    /// A promise for the value; the value itself if it is a promise already.
+    pub fn promise_for(&mut self, v: Value) -> Res<ObjId> {
+        if let Value::Obj(o) = v {
+            if self.promise(o).is_some() {
+                let c = self.get(o, a::CONSTRUCTOR)?;
+                if matches!(c, Value::Obj(c) if c == self.p(P::PromiseCtor)) {
+                    return Ok(o);
+                }
+            }
+        }
+        let p = self.new_promise();
+        self.resolve_promise(p, v);
+        Ok(p)
+    }
+
+    /// Runs promise callbacks until there are none left.
+    pub fn run_jobs(&mut self) {
+        while let Some(j) = self.jobs.pop_front() {
+            let mark = self.mark();
+            self.run_job(j);
+            self.release(mark);
+            if self.heap.wants_collection() {
+                self.collect_garbage();
+            }
+        }
+    }
+
+    fn run_job(&mut self, j: Job) {
+        match j {
+            Job::Call(f, args) => {
+                args.iter().for_each(|&v| self.keep(v));
+                self.keep(f);
+                if let Err(e) = self.call(f, Value::Undefined, &args) {
+                    self.uncaught.push(e);
+                }
+            }
+            Job::Thenable { promise, thenable, then } => {
+                [Value::Obj(promise), Value::Obj(thenable), then].into_iter().for_each(|v| self.keep(v));
+                let ordinary = matches!(then, Value::Obj(t) if t == self.p(P::PromiseThen));
+                if ordinary && self.promise(thenable).is_some() && self.has_ordinary_constructor(thenable) {
+                    return self.add_reaction(thenable, Reaction::Forward(promise));
+                }
+                let (resolve, reject) = self.resolving_functions(promise);
+                if let Err(e) = self.call(then, Value::Obj(thenable), &[resolve, reject]) {
+                    let _ = self.call(reject, Value::Undefined, &[e]);
+                }
+            }
+            Job::React(r, state, v) => {
+                self.keep(v);
+                let mut all = Vec::new();
+                self.heap.each_in_reaction(&r, &mut |v| all.push(v));
+                all.into_iter().for_each(|v| self.keep(v));
+                self.react(r, state, v);
+            }
+        }
+    }
+    fn has_ordinary_constructor(&mut self, p: ObjId) -> bool {
+        // Without own properties, `constructor` is that of the prototype.
+        self.heap[p].slots.is_empty() && self.proto_of(p) == Some(self.p(P::Promise))
+    }
+
+    fn react(&mut self, r: Reaction, state: PromiseState, v: Value) {
+        let ok = state == PromiseState::Fulfilled;
+        match r {
+            Reaction::Forward(p) => {
+                if ok {
+                    self.resolve_promise(p, v);
+                } else {
+                    self.reject_promise(p, v);
+                }
+            }
+            Reaction::Await(c) => self.continue_coroutine(c, if ok { Resume::Next } else { Resume::Throw }, v),
+            Reaction::Then { fulfilled, rejected, promise, resolve, reject } => {
+                let handler = if ok { fulfilled } else { rejected };
+                let result = if self.is_callable(handler) {
+                    self.call(handler, Value::Undefined, &[v])
+                } else if ok {
+                    Ok(v)
+                } else {
+                    Err(v)
+                };
+                let Value::Obj(p) = promise else { return };
+                if resolve.is_empty() {
+                    match result {
+                        Ok(v) => self.resolve_promise(p, v),
+                        Err(e) => self.reject_promise(p, e),
+                    }
+                    return;
+                }
+                let done = match result {
+                    Ok(v) => self.call(resolve, Value::Undefined, &[v]),
+                    Err(e) => self.call(reject, Value::Undefined, &[e]),
+                };
+                if let Err(e) = done {
+                    self.uncaught.push(e);
+                }
+            }
+        }
+    }
+
+    // ---- generators and async functions -------------------------------
+
+    pub(crate) fn coroutine(&mut self, c: ObjId) -> Option<&mut Coroutine> {
+        match &mut self.heap[c].kind {
+            Kind::Coroutine(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Moves the running frame into a coroutine object, creating it if the
+    /// frame does not have one.
+    pub(crate) fn suspend(&mut self, pc: usize, dst: u16, wait: Wait) -> ObjId {
+        let Some(f) = self.frames.pop() else { return self.global };
+        let regs = self.stack[f.base - 2..f.base + f.code.nregs as usize].to_vec();
+        let tries = self.tries.split_off(f.tries);
+        self.heap.allocated += regs.len() * 16;
+        let state = GenState::Suspended;
+        if let Some(id) = f.coroutine {
+            if let Some(c) = self.coroutine(id) {
+                (c.state, c.pc, c.regs, c.env, c.tries) = (state, pc, regs, f.env, tries);
+                (c.dst, c.wait) = (dst, wait);
+            }
+            return id;
+        }
+        let is_async_generator = f.code.is_async && f.code.is_generator;
+        let c = Coroutine {
+            state: if wait == Wait::Start { GenState::Start } else { state },
+            code: Some(f.code.clone()),
+            pc,
+            regs,
+            env: f.env,
+            func: f.func,
+            new_target: f.new_target,
+            tries,
+            dst,
+            promise: f.promise,
+            queue: VecDeque::new(),
+            is_async_generator,
+            wait,
+        };
+        if wait != Wait::Start {
+            return self.new_with(None, Kind::Coroutine(Box::new(c)));
+        }
+        let default = if is_async_generator { P::AsyncGenerator } else { P::Generator };
+        // Getting the prototype can run code only if it was redefined as an
+        // accessor, which functions do not allow.
+        let proto = self.proto_from(Value::Obj(f.func), default).unwrap_or(self.p(default));
+        self.new_with(Some(proto), Kind::Coroutine(Box::new(c)))
+    }
+
+    /// Continues a coroutine until it is suspended again or ends.
+    pub(crate) fn resume(&mut self, id: ObjId, how: Resume, v: Value) -> Res {
+        self.check_stack()?;
+        let at = self.top;
+        let tries = self.tries.len();
+        let Some(c) = self.coroutine(id) else { return Ok(Value::Undefined) };
+        let Some(code) = c.code.clone() else { return Ok(Value::Undefined) };
+        c.state = GenState::Running;
+        let regs = std::mem::take(&mut c.regs);
+        let entries = std::mem::take(&mut c.tries);
+        let (pc, env, func, new_target, promise, dst, wait) = (c.pc, c.env, c.func, c.new_target, c.promise, c.dst, c.wait);
+        if at + regs.len() + 1024 > STACK || self.frames.len() >= MAX_FRAMES {
+            if let Some(c) = self.coroutine(id) {
+                (c.regs, c.tries, c.state) = (regs, entries, GenState::Suspended);
+            }
+            return Err(self.stack_overflow());
+        }
+        self.stack[at..at + regs.len()].copy_from_slice(&regs);
+        self.top = at + regs.len();
+        self.tries.extend(entries);
+        let base = at + 2;
+        let saved = (self.callee, self.new_target, self.pc);
+        self.push_frame(Frame {
+            code,
+            pc,
+            base,
+            env,
+            func,
+            new_target,
+            tries,
+            coroutine: Some(id),
+            promise,
+            ret: NO_REG,
+            entry: true,
+            construct: false,
+        });
+        let mut error = None;
+        let d = base + dst as usize;
+        match (wait, how) {
+            (Wait::Start, _) => {}
+            (Wait::Await | Wait::Yield, Resume::Throw) => error = Some(v),
+            (Wait::Await, _) => self.stack[d] = v,
+            (Wait::Yield | Wait::Raw, _) => {
+                self.stack[d] = v;
+                self.stack[d + 1] = Value::Num(how as u8 as f64);
+            }
+        }
+        self.pc = pc.saturating_sub(1);
+        let r = self.run(error);
+        self.top = at;
+        (self.callee, self.new_target, self.pc) = saved;
+        let (Ok(v) | Err(v)) = r;
+        self.keep(v);
+        r
+    }
+
+    pub(crate) fn finish(&mut self, id: ObjId) {
+        if let Some(c) = self.coroutine(id) {
+            c.state = GenState::Done;
+            (c.regs, c.tries, c.code, c.env) = (Vec::new(), Vec::new(), None, NO_ENV);
+        }
+    }
+
+    /// Called when a promise that a coroutine waited for is settled.
+    fn continue_coroutine(&mut self, id: ObjId, how: Resume, v: Value) {
+        let Some(c) = self.coroutine(id) else { return };
+        let queued = c.is_async_generator;
+        if c.state == GenState::Finishing {
+            c.state = GenState::Done;
+            self.answer(id, if how == Resume::Throw { Err(v) } else { Ok((v, true)) });
+        } else if let Err(e) = self.resume(id, how, v) {
+            self.uncaught.push(e);
+        }
+        if queued {
+            self.serve(id);
+        }
+    }
+
+    /// Settles the promise of the oldest call of an async generator.
+    pub(crate) fn answer(&mut self, id: ObjId, r: Res<(Value, bool)>) {
+        let Some((_, _, p)) = self.coroutine(id).and_then(|c| c.queue.pop_front()) else { return };
+        self.keep(Value::Obj(p));
+        match r {
+            Ok((v, done)) => {
+                let o = self.iter_result(v, done);
+                self.resolve_promise(p, o);
+            }
+            Err(e) => self.reject_promise(p, e),
+        }
+    }
+
+    /// Works through the calls that wait for an async generator.
+    pub(crate) fn serve(&mut self, id: ObjId) {
+        loop {
+            let Some(c) = self.coroutine(id) else { return };
+            let Some(&(how, v, _)) = c.queue.front() else { return };
+            match c.state {
+                GenState::Running | GenState::Finishing => return,
+                GenState::Suspended if c.wait == Wait::Await => return,
+                GenState::Start if how != Resume::Next => self.finish(id),
+                GenState::Start | GenState::Suspended => {
+                    if let Err(e) = self.resume(id, how, v) {
+                        self.uncaught.push(e);
+                    }
+                }
+                GenState::Done => match how {
+                    Resume::Next => self.answer(id, Ok((Value::Undefined, true))),
+                    Resume::Throw => self.answer(id, Err(v)),
+                    Resume::Return => {
+                        c.state = GenState::Finishing;
+                        match self.promise_for(v) {
+                            Ok(p) => self.add_reaction(p, Reaction::Await(id)),
+                            Err(e) => {
+                                if let Some(c) = self.coroutine(id) {
+                                    c.state = GenState::Done;
+                                }
+                                self.answer(id, Err(e));
+                            }
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    pub fn iter_result(&mut self, v: Value, done: bool) -> Value {
+        let o = self.new_object();
+        self.put_data(o, a::VALUE, v);
+        self.put_data(o, a::DONE, done);
+        Value::Obj(o)
+    }
+
+    // ---- the embedder's objects ---------------------------------------
+
+    pub(crate) fn host_get_own(&mut self, o: ObjId, k: PropKey) -> Res<Option<Prop>> {
+        self.hooks.get_own.map_or(Ok(None), |f| f(self, o, k))
+    }
+    pub(crate) fn host_set(&mut self, o: ObjId, k: PropKey, v: Value) -> Res<Option<bool>> {
+        self.hooks.set.map_or(Ok(None), |f| f(self, o, k, v))
+    }
+    pub(crate) fn host_define(&mut self, o: ObjId, k: PropKey, d: &crate::object::Desc) -> Res<Option<bool>> {
+        match d.value {
+            Some(v) => self.host_set(o, k, v),
+            None => Ok(None),
+        }
+    }
+    pub(crate) fn host_delete(&mut self, o: ObjId, k: PropKey) -> Res<Option<bool>> {
+        self.hooks.delete.map_or(Ok(None), |f| f(self, o, k))
+    }
+    pub(crate) fn host_own_keys(&mut self, o: ObjId) -> Res<Vec<PropKey>> {
+        self.hooks.own_keys.map_or(Ok(Vec::new()), |f| f(self, o))
+    }
+}
+
+impl Default for Vm {
+    fn default() -> Self {
+        Vm::new()
+    }
+}
+
+/// The `i`th argument, or `undefined`.
+#[inline]
+pub fn arg(args: &[Value], i: usize) -> Value {
+    args.get(i).copied().unwrap_or(Value::Undefined)
+}
+
+#[inline(never)]
+fn stack_address() -> usize {
+    let x = Cell::new(0u8);
+    std::hint::black_box(&x) as *const _ as usize
+}
+
+/// Source code as Rust can hold it. Lone surrogates, which can only occur in
+/// string literals and comments of generated code, are lost.
+fn source_text(s: &Str) -> String {
+    s.to_string()
+}
+
+fn empty_program(body: Vec<Stmt>) -> Func {
+    Func {
+        name: None,
+        params: Vec::new(),
+        rest: None,
+        body,
+        kind: FuncKind::Normal,
+        is_async: false,
+        is_generator: false,
+        strict: false,
+        self_name: false,
+        start: 0,
+        end: 0,
+        scope: Cell::new(NO_SCOPE),
+        body_scope: Cell::new(NO_SCOPE),
+        code: OnceCell::new(),
+    }
+}
+
+fn seed() -> [u64; 2] {
+    use std::hash::{BuildHasher, Hasher, RandomState};
+    let one = || RandomState::new().build_hasher().finish() | 1;
+    [one(), one()]
+}

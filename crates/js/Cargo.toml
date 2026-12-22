@@ -1,0 +1,18 @@
+[package]
+name = "rustium-js"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "rustium-js"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false }
+chrono-tz = "0.10"
+iana-time-zone = "0.1"
+regex-syntax = "0.8"
+unicode-ident = "1"
+unicode-normalization = "0.1"
+unicode-segmentation = "1"
