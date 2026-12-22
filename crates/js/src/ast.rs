@@ -303,9 +303,12 @@ pub enum Stmt {
     Export(ExportDecl),
 }
 
+/// A module specifier and the value of its `type` attribute.
+pub type Request = (Atom, Atom);
+
 #[derive(Debug)]
 pub struct ImportDecl {
-    pub from: Atom,
+    pub from: Request,
     /// Imported name (`*` for the namespace) and local name.
     pub names: Vec<(Atom, Atom)>,
 }
@@ -313,9 +316,9 @@ pub struct ImportDecl {
 #[derive(Debug)]
 pub enum ExportDecl {
     /// Local or imported name, and exported name.
-    Names(Vec<(Atom, Atom)>, Option<Atom>),
+    Names(Vec<(Atom, Atom)>, Option<Request>),
     /// `export * from`, or `export * as name from`.
-    All(Option<Atom>, Atom),
+    All(Option<Atom>, Request),
     Decl(Box<Stmt>),
     Default(Expr),
     /// `export default function` or `class`; the name is `*default*` if absent.

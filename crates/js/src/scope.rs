@@ -267,6 +267,10 @@ impl Analyzer<'_> {
             if s.is_var_scope() {
                 match found {
                     Some(k) if k.is_lexical() || k == Bind::Import => return self.fail(name, pos),
+                    // Functions at the top of a module are like `let`.
+                    Some(k) if s.kind == ScopeKind::Module && (k == Bind::Function || kind == Bind::Function) => {
+                        return self.fail(name, pos)
+                    }
                     Some(Bind::Var | Bind::Param) if kind == Bind::Function => {
                         // The function replaces the variable's initial value.
                         let i = s.find(name).unwrap_or(0);
@@ -548,11 +552,11 @@ impl Analyzer<'_> {
             }
             Stmt::ForEach(f) => {
                 f.head_scope.set(self.open(ScopeKind::Block, strict));
+                self.expr(&f.object);
                 if let ForHead::Var(k @ (VarKind::Let | VarKind::Const), p, _) = &f.head {
                     // The names exist but cannot be used yet.
                     self.names(p, bind_of(*k));
                 }
-                self.expr(&f.object);
                 self.close();
                 f.scope.set(self.open(ScopeKind::Block, strict));
                 match &f.head {
@@ -751,8 +755,8 @@ impl Analyzer<'_> {
                 self.expr(&p.1);
                 self.expr(&p.2);
             }
-            Expr::Call { callee, args, .. } => {
-                if matches!(**callee, Expr::Ident(a::EVAL, _)) {
+            Expr::Call { callee, args, optional, .. } => {
+                if matches!(**callee, Expr::Ident(a::EVAL, _)) && !optional {
                     self.eval_call();
                 }
                 self.expr(callee);

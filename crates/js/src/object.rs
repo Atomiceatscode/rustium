@@ -789,6 +789,7 @@ impl Vm {
                         }
                     }
                 }
+                Kind::Module(_) => return Ok(false),
                 Kind::Host { .. } if receiver_is(receiver, cur) => {
                     if let Some(r) = self.host_set(cur, key, v)? {
                         return Ok(r);

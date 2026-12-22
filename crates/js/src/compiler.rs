@@ -545,6 +545,8 @@ impl<'a> Compiler<'a> {
                 self.emit(Op::LinkArguments { s: r });
             }
         }
+        // The caller fills this register before anything runs.
+        let rest = f.rest.as_ref().map(|_| self.temp());
         for (name, special) in [(a::THIS, 0), (a::P_NEW_TARGET, 1), (a::P_CALLEE, 2)] {
             if !s.find(name).is_some_and(|i| s.vars[i].kind == Bind::Special) {
                 continue;
@@ -570,7 +572,7 @@ impl<'a> Compiler<'a> {
             self.emit(Op::This { d: r });
             self.this_reg = Some(r);
         }
-        self.params(f, &simple);
+        self.params(f, &simple, rest);
         let body = f.body_scope.get();
         if body != id {
             self.open_scope(body);
@@ -653,7 +655,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn params(&mut self, f: &Func, simple: &[Option<Atom>]) {
+    fn params(&mut self, f: &Func, simple: &[Option<Atom>], rest: Option<Reg>) {
         for (i, p) in f.params.iter().enumerate() {
             let r = i as Reg;
             if let Some(init) = &p.init {
@@ -662,6 +664,8 @@ impl<'a> Compiler<'a> {
                 self.patch(skip);
             }
             match &p.pat {
+                // Of parameters with the same name the last one counts.
+                Pat::Ident(n, _) if simple[i + 1..].contains(&Some(*n)) => {}
                 Pat::Ident(n, _) => self.init(*n, r),
                 pat => {
                     let mark = self.next;
@@ -670,8 +674,7 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        if let Some(p) = &f.rest {
-            let r = self.temp();
+        if let (Some(p), Some(r)) = (&f.rest, rest) {
             self.code.rest = Some(r);
             self.assign_to(p, r, Some(VarKind::Let));
         }
@@ -692,6 +695,10 @@ impl<'a> Compiler<'a> {
             self.emit(Op::DeclareGlobals);
         } else if s.kind == ScopeKind::Eval && !s.strict {
             let depth = self.eval_target();
+            if depth == u16::MAX {
+                self.code.globals.functions.extend(s.vars.iter().filter(|v| v.kind == Bind::Function).map(|v| v.name));
+                self.emit(Op::CheckGlobalFuncs);
+            }
             for v in s.vars.iter().filter(|v| v.kind == Bind::Var) {
                 self.emit(Op::DeclareEvalVar { s: NO_REG, depth, name: v.name });
             }
@@ -718,6 +725,23 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// The slot of a variable of the function around sloppy `eval` code.
+    fn eval_twin(&self, name: Atom) -> Option<u16> {
+        let mut tree = self.unit.tree.clone();
+        let mut id = self.scope;
+        loop {
+            while id != NO_SCOPE {
+                let s = tree.scope(id);
+                if s.dynamic && s.kind != ScopeKind::With {
+                    return s.find(name).map(|i| &s.vars[i]).filter(|v| v.captured).map(|v| v.slot);
+                }
+                id = s.parent;
+            }
+            let (t, i) = tree.outer.clone()?;
+            (tree, id) = (t, i);
+        }
+    }
+
     /// Creates the functions declared directly in a list of statements.
     fn hoist(&mut self, list: &[Stmt]) {
         if self.part == Part::ModuleBody && self.open.len() == 1 {
@@ -740,7 +764,11 @@ impl<'a> Compiler<'a> {
                 self.emit(Op::DefineGlobalFunc { s: t, name });
             } else if here.kind == ScopeKind::Eval && !here.strict {
                 let depth = self.eval_target();
-                self.emit(Op::DeclareEvalVar { s: t, depth, name });
+                // The function replaces a variable that exists already.
+                match self.eval_twin(name) {
+                    Some(i) => self.emit(Op::SetEnv { s: t, depth, i }),
+                    None => self.emit(Op::DeclareEvalVar { s: t, depth, name }),
+                };
             } else {
                 self.init(name, t);
             }
@@ -2482,8 +2510,9 @@ impl<'a> Compiler<'a> {
         self.optional(optional, f);
         self.args(args, spread, f + 2);
         self.at(pos);
-        if matches!(callee, Expr::Ident(a::EVAL, _)) && !spread {
+        if matches!(callee, Expr::Ident(a::EVAL, _)) && !optional {
             let scope = self.scope;
+            let n = if spread { NO_REG } else { n };
             self.emit(Op::CallEval { d, f, n, scope });
         } else {
             self.emit(if spread { Op::CallSpread { d, f } } else { Op::Call { d, f, n } });

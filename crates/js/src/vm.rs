@@ -94,7 +94,7 @@ pub enum Job {
 pub struct Hooks {
     /// Loads a module for `import()`: referrer, specifier, options and the
     /// promise to settle.
-    pub import: Option<fn(&mut Vm, Option<u32>, Str, Value, ObjId)>,
+    pub import: Option<fn(&mut Vm, Option<u32>, Str, Str, ObjId)>,
     /// Completes `import.meta`.
     pub import_meta: Option<fn(&mut Vm, u32, ObjId)>,
     pub get_own: Option<fn(&mut Vm, ObjId, PropKey) -> Res<Option<Prop>>>,
@@ -599,12 +599,13 @@ impl Vm {
     pub(crate) fn enter(&mut self, f: ObjId, base: usize, argc: usize, ret: u16, new_target: Value, entry: bool) -> Res<()> {
         let Kind::Closure(c) = &self.heap[f].kind else { return Err(self.type_error("not a function")) };
         let env = c.env;
+        let implicit = c.default_constructor;
         let code = match &c.code {
             Some(c) => c.clone(),
             None => self.code_of(f)?,
         };
         let construct = !new_target.is_undefined();
-        if !construct && matches!(code.kind, FuncKind::Constructor | FuncKind::DerivedConstructor) {
+        if !construct && (implicit || matches!(code.kind, FuncKind::Constructor | FuncKind::DerivedConstructor)) {
             let n = self.function_name(f);
             return Err(self.type_error(format!("Class constructor {n} cannot be invoked without 'new'")));
         }
@@ -949,10 +950,11 @@ impl Vm {
         if let Some((unit, scope, env)) = &place {
             cx.strict = unit.tree.scope(*scope).strict;
             privates = unit.tree.private_names(*scope);
-            if let Some(f) = self.special_value(&unit.tree, *scope, *env, a::P_CALLEE) {
+            // Only functions other than arrow functions have `new.target`.
+            if let Some(f) = self.special_value(&unit.tree, *scope, *env, a::P_CALLEE).filter(|_| in_function(&unit.tree, *scope)) {
                 if let Value::Obj(f) = f {
                     if let Kind::Closure(c) = &self.heap[f].kind {
-                        (cx.in_func, cx.new_target) = (true, true);
+                        cx.new_target = true;
                         cx.super_prop = c.home.is_some();
                         cx.super_call = c.func.kind == FuncKind::DerivedConstructor;
                         cx.no_arguments = c.func.kind == FuncKind::ClassInit;
@@ -1529,4 +1531,20 @@ fn seed() -> [u64; 2] {
     use std::hash::{BuildHasher, Hasher, RandomState};
     let one = || RandomState::new().build_hasher().finish() | 1;
     [one(), one()]
+}
+
+/// Whether a scope belongs to a function that is not just arrow functions.
+fn in_function(tree: &Rc<ScopeTree>, scope: ScopeId) -> bool {
+    let (mut tree, mut id) = (tree.clone(), scope);
+    loop {
+        while id != NO_SCOPE {
+            let s = tree.scope(id);
+            if s.kind == ScopeKind::Function {
+                return true;
+            }
+            id = s.parent;
+        }
+        let Some((t, s)) = tree.outer.clone() else { return false };
+        (tree, id) = (t, s);
+    }
 }

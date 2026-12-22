@@ -216,6 +216,7 @@ impl Vm {
                     Op::SetGlobal { s, name } => tri!(self.set_global(name, r!(s), code.strict)),
                     Op::InitGlobal { s, name } => tri!(self.init_global(name, r!(s))),
                     Op::DeclareGlobals => tri!(self.declare_globals(&code)),
+                    Op::CheckGlobalFuncs => tri!(self.check_functions(&code.globals.functions)),
                     Op::DefineGlobalFunc { s, name } => tri!(self.define_global_function(name, r!(s), false)),
                     Op::DeleteGlobal { d, name } => {
                         let ok = !self.lexical_index.contains_key(&name) && tri!(self.delete(self.global, name.into()));
@@ -817,7 +818,10 @@ impl Vm {
                     }
                     Op::CallEval { d, f, n, scope } => {
                         let at = base + f as usize + 2;
-                        let args = self.stack[at..at + n as usize].to_vec();
+                        let args = match n {
+                            NO_REG => self.array_items(r!(f + 2)),
+                            n => self.stack[at..at + n as usize].to_vec(),
+                        };
                         let v = if matches!(r!(f), Value::Obj(o) if o == self.p(P::Eval)) {
                             tri!(self.eval(arg(&args, 0), Some((code.unit.clone(), scope, env))))
                         } else if self.is_callable(r!(f)) {
@@ -1279,12 +1283,7 @@ impl Vm {
                 return taken(self, n);
             }
         }
-        for &n in &names.functions {
-            if !self.can_declare_function(n)? {
-                let n = self.heap.atoms.get(n).to_string();
-                return Err(self.type_error(format!("Identifier '{n}' cannot be declared as a global function")));
-            }
-        }
+        self.check_functions(&names.functions)?;
         for &n in &names.vars {
             if self.get_own(g, n.into())?.is_none() {
                 self.define_or_throw(g, n.into(), Desc::data(Value::Undefined, W | E))?;
@@ -1296,6 +1295,15 @@ impl Vm {
         }
         // Cached lookups may have found properties that are now hidden.
         self.heap.epoch += !names.lexical.is_empty() as u32;
+        Ok(())
+    }
+    fn check_functions(&mut self, names: &[Atom]) -> Res<()> {
+        for &n in names {
+            if !self.can_declare_function(n)? {
+                let n = self.heap.atoms.get(n).to_string();
+                return Err(self.type_error(format!("Identifier '{n}' cannot be declared as a global function")));
+            }
+        }
         Ok(())
     }
     fn can_declare_function(&mut self, n: Atom) -> Res<bool> {
@@ -1321,10 +1329,6 @@ impl Vm {
         if depth == u16::MAX {
             let g = self.global;
             if let Some(f) = f {
-                if !self.can_declare_function(name)? {
-                    let n = self.heap.atoms.get(name).to_string();
-                    return Err(self.type_error(format!("Identifier '{n}' cannot be declared as a global function")));
-                }
                 return self.define_global_function(name, f, true);
             }
             if self.get_own(g, name.into())?.is_none() {

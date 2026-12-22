@@ -72,7 +72,7 @@ fn new_vm(print: bool, stress: bool) -> Vm {
 }
 
 /// Loads a module and all it needs, without running anything.
-fn load(vm: &mut Vm, path: &Path) -> Res<u32> {
+fn load(vm: &mut Vm, path: &Path, ty: &Str) -> Res<u32> {
     let path = path.canonicalize().unwrap_or(path.to_path_buf());
     if let Some(&id) = host(vm).modules.get(&path) {
         return Ok(id);
@@ -82,7 +82,11 @@ fn load(vm: &mut Vm, path: &Path) -> Res<u32> {
         Err(e) => return Err(vm.type_error(format!("Cannot load {}: {e}", path.display()))),
     };
     let url = path.to_string_lossy().into_owned();
-    if path.extension().is_some_and(|e| e == "json") {
+    let ty = ty.to_string();
+    if !ty.is_empty() && ty != "json" {
+        return Err(vm.type_error(format!("'{ty}' is not a valid module type.")));
+    }
+    if ty == "json" || path.extension().is_some_and(|e| e == "json") {
         let v = vm.parse_json(&decode(&text))?;
         let id = vm.new_value_module(&url, &[("default", v)]);
         host(vm).modules.insert(path, id);
@@ -92,8 +96,8 @@ fn load(vm: &mut Vm, path: &Path) -> Res<u32> {
     let id = vm.new_module(source)?;
     host(vm).modules.insert(path.clone(), id);
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-    for (i, r) in vm.module_requests(id).into_iter().enumerate() {
-        let r = match load(vm, &dir.join(r.to_string())) {
+    for (i, (r, ty)) in vm.module_requests(id).into_iter().enumerate() {
+        let r = match load(vm, &dir.join(r.to_string()), &ty) {
             Ok(r) => r,
             Err(e) => {
                 // Trying again must fail again.
@@ -106,10 +110,10 @@ fn load(vm: &mut Vm, path: &Path) -> Res<u32> {
     Ok(id)
 }
 
-fn import(vm: &mut Vm, from: Option<u32>, specifier: Str, _: Value, promise: ObjId) {
+fn import(vm: &mut Vm, from: Option<u32>, specifier: Str, ty: Str, promise: ObjId) {
     let base = from.map_or_else(|| vm.base_url(), |f| vm.modules[f as usize].url.clone());
     let path = Path::new(&base).parent().map(Path::to_path_buf).unwrap_or_default().join(specifier.to_string());
-    match load(vm, &path).and_then(|id| vm.link_module(id).map(|_| id)) {
+    match load(vm, &path, &ty) {
         Ok(id) => vm.finish_import(id, promise),
         Err(e) => vm.reject_promise(promise, e),
     }
@@ -145,7 +149,7 @@ fn main() {
 fn shell(text: &str, file: &str, module: bool) -> i32 {
     let mut vm = new_vm(true, std::env::var_os("STRESS").is_some());
     let r = if module {
-        load(&mut vm, Path::new(file)).and_then(|id| {
+        load(&mut vm, Path::new(file), &Str::empty()).and_then(|id| {
             vm.link_module(id)?;
             Ok(Value::Obj(vm.evaluate_module(id)))
         })
@@ -304,7 +308,7 @@ fn run_test(suite: &Suite, path: &Path, text: &str, m: &Meta, strict: bool) -> R
     // Errors from before anything runs are told apart from others.
     let mut phase = "parse";
     let mut result = if has("module") {
-        load(&mut vm, path)
+        load(&mut vm, path, &Str::empty())
             .and_then(|id| {
                 phase = "resolution";
                 vm.link_module(id)?;

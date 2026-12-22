@@ -285,7 +285,11 @@ impl Lexer {
         } else {
             self.digits(10, &mut s)?;
             if self.b(0) != b'n' {
+                let whole = s.len();
                 self.fraction(&mut s)?;
+                if self.b(0) == b'n' && s.len() != whole {
+                    return self.fail(BAD_TOKEN);
+                }
             }
             value = s.parse().unwrap_or(f64::NAN);
         }

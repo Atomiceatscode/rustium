@@ -54,6 +54,8 @@ pub enum Op {
     SetGlobal { s: Reg, name: Atom },
     InitGlobal { s: Reg, name: Atom },
     DeclareGlobals,
+    /// Fails if the functions of `eval` code cannot become globals.
+    CheckGlobalFuncs,
     DefineGlobalFunc { s: Reg, name: Atom },
     DeleteGlobal { d: Reg, name: Atom },
     /// Declares a variable of sloppy `eval` code, in the environment `depth`

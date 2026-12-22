@@ -30,7 +30,7 @@ pub struct Module {
     code: Option<(Rc<Func>, Rc<Unit>)>,
     env: EnvId,
     /// Specifiers in source order and the modules they led to.
-    requests: Vec<(Atom, Option<u32>)>,
+    requests: Vec<(Request, Option<u32>)>,
     /// Request, imported name and local name.
     imports: Vec<(usize, Atom, Atom)>,
     /// Exported and local name.
@@ -90,7 +90,7 @@ impl Module {
         }
     }
 
-    fn request(&mut self, name: Atom) -> usize {
+    fn request(&mut self, name: Request) -> usize {
         match self.requests.iter().position(|r| r.0 == name) {
             Some(i) => i,
             None => {
@@ -170,6 +170,13 @@ impl Vm {
                 _ => {}
             }
         }
+        let mut seen = std::collections::HashSet::new();
+        let names = m.local_exports.iter().map(|e| e.0).chain(m.indirect_exports.iter().map(|e| e.0));
+        if let Some(n) = names.into_iter().find(|n| !seen.insert(*n)) {
+            let n = self.heap.atoms.get(n).to_string();
+            let e = SyntaxError { message: format!("Duplicate export of '{n}'"), pos: 0 };
+            return Err(self.syntax_failure(e, &source));
+        }
         // Exporting an imported name passes it on.
         let mut local = Vec::new();
         for (name, l) in std::mem::take(&mut m.local_exports) {
@@ -204,8 +211,10 @@ impl Vm {
         self.modules.len() as u32 - 1
     }
 
-    pub fn module_requests(&self, id: u32) -> Vec<Str> {
-        self.modules[id as usize].requests.iter().map(|r| self.heap.atoms.get(r.0).clone()).collect()
+    /// The specifiers a module imports, and their `type` attributes.
+    pub fn module_requests(&self, id: u32) -> Vec<(Str, Str)> {
+        let text = |a| self.heap.atoms.get(a).clone();
+        self.modules[id as usize].requests.iter().map(|r| (text(r.0 .0), text(r.0 .1))).collect()
     }
     pub fn resolve_request(&mut self, id: u32, request: usize, target: u32) {
         self.modules[id as usize].requests[request].1 = Some(target);
@@ -243,7 +252,7 @@ impl Vm {
         stack.push(id);
         for r in 0..self.modules[id as usize].requests.len() {
             let Some(t) = self.modules[id as usize].requests[r].1 else {
-                let s = self.heap.atoms.get(self.modules[id as usize].requests[r].0).to_string();
+                let s = self.heap.atoms.get(self.modules[id as usize].requests[r].0 .0).to_string();
                 return Err(self.type_error(format!("Failed to resolve module specifier '{s}'")));
             };
             self.link(t, stack, index)?;
@@ -317,7 +326,7 @@ impl Vm {
         Ok(())
     }
     fn no_export(&mut self, id: u32, r: usize, imported: Atom, _name: Atom) -> Value {
-        let s = self.heap.atoms.get(self.modules[id as usize].requests[r].0).to_string();
+        let s = self.heap.atoms.get(self.modules[id as usize].requests[r].0 .0).to_string();
         let n = self.heap.atoms.get(imported).to_string();
         self.syntax_error(format!("The requested module '{s}' does not provide an export named '{n}'"))
     }
@@ -637,9 +646,10 @@ impl Vm {
     /// `import()`.
     pub(crate) fn dynamic_import(&mut self, from: Option<u32>, specifier: Value, options: Value) -> Value {
         let p = self.new_promise();
-        match (self.to_str(specifier), self.hooks.import) {
+        let request = self.to_str(specifier).and_then(|s| Ok((s, self.import_type(options)?)));
+        match (request, self.hooks.import) {
             (Err(e), _) => self.reject_promise(p, e),
-            (Ok(s), Some(f)) => f(self, from, s, options, p),
+            (Ok((s, ty)), Some(f)) => f(self, from, s, ty, p),
             (Ok(_), None) => {
                 let e = self.type_error("Cannot import modules here");
                 self.reject_promise(p, e);
@@ -647,8 +657,58 @@ impl Vm {
         }
         Value::Obj(p)
     }
-    /// Settles the promise of `import()` with a module that is linked.
+    /// The `type` in the options of `import()`; empty if absent.
+    fn import_type(&mut self, options: Value) -> Res<Str> {
+        let mut ty = Str::empty();
+        if options.is_undefined() {
+            return Ok(ty);
+        }
+        let Value::Obj(o) = options else {
+            return Err(self.type_error("The second argument of import() must be an object"));
+        };
+        let key = self.heap.key("with");
+        let with = match self.get(o, key)? {
+            Value::Undefined => return Ok(ty),
+            Value::Obj(w) => w,
+            _ => return Err(self.type_error("The 'with' option must be an object")),
+        };
+        let mut bad = None;
+        for k in self.own_keys(with)? {
+            if matches!(k, PropKey::Sym(_)) || !self.get_own(with, k)?.is_some_and(|p| p.attrs & E != 0) {
+                continue;
+            }
+            let Value::Str(v) = self.get(with, k)? else {
+                return Err(self.type_error("Import attribute value must be a string"));
+            };
+            let name = self.key_text(k);
+            if name.to_string() == "type" {
+                ty = self.heap.str(v).clone();
+            } else {
+                bad.get_or_insert(name);
+            }
+        }
+        match bad {
+            Some(n) => Err(self.type_error(format!("Invalid attribute key '{n}'."))),
+            None => Ok(ty),
+        }
+    }
+    /// Links and runs a module that `import()` asked for, in a later job, and
+    /// settles the promise.
     pub fn finish_import(&mut self, id: u32, promise: ObjId) {
+        fn start(vm: &mut Vm, _: Value, _: &[Value]) -> Res {
+            if let (Value::Num(id), Value::Obj(p)) = (vm.captured(0), vm.captured(1)) {
+                match vm.link_module(id as u32) {
+                    Ok(()) => vm.run_import(id as u32, p),
+                    Err(e) => vm.reject_promise(p, e),
+                }
+            }
+            Ok(Value::Undefined)
+        }
+        let f = self.new_native_with("", 0, start, vec![Value::Num(id as f64), Value::Obj(promise)], false);
+        self.jobs.push_back(Job::Call(Value::Obj(f), Vec::new()));
+    }
+
+    fn run_import(&mut self, id: u32, promise: ObjId) {
         fn done(vm: &mut Vm, _: Value, _: &[Value]) -> Res {
             match vm.captured(0) {
                 Value::Num(id) => vm.module_namespace(id as u32).map(Value::Obj),
