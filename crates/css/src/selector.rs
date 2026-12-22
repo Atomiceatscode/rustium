@@ -2,6 +2,7 @@
 
 use crate::tokenizer::Token;
 use rustium_dom::{Document, Element, Namespace, NodeData, NodeId, QuirksMode};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,6 +11,10 @@ pub enum Combinator {
     Child,
     NextSibling,
     LaterSibling,
+    /// From something in a shadow tree's slot to the slot.
+    Slot,
+    /// From a named part of a shadow tree to its host.
+    Part,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +61,18 @@ pub enum Simple {
     Required,
     ReadWrite,
     Open,
+    /// A popover (1) or modal dialog (2) that is shown.
+    Layer(u8),
+    /// The element that `querySelector` or `matches` was called on.
+    Scope,
+    /// The host of the shadow tree that the rule belongs to.
+    Host(Option<Rc<[Selector]>>),
+    HostContext(Rc<[Selector]>),
+    /// The argument of `::slotted()`.
+    Slotted(Rc<[Selector]>),
+    Part(Rc<[Rc<str>]>),
+    /// Not a custom element without a definition.
+    Defined,
     /// A valid pseudo-class whose state this engine never enters.
     Never,
 }
@@ -89,6 +106,10 @@ pub struct MatchContext {
     pub focus_visible: bool,
     /// The element the URL's fragment points at.
     pub target: Option<NodeId>,
+    /// What `:scope` stands for, instead of the root.
+    pub scope: Option<NodeId>,
+    /// Custom elements that have been upgraded.
+    pub upgraded: Rc<HashSet<NodeId>>,
 }
 
 fn pack(a: u32, b: u32, c: u32) -> u32 {
@@ -196,8 +217,18 @@ impl<'a> Parser<'a> {
         let mut spec = 0;
         let mut comb = Combinator::Descendant;
         loop {
-            let simples = self.compound(&mut pseudo, &mut spec)?;
-            compounds.push((simples, comb));
+            let mut simples = self.compound(&mut pseudo, &mut spec)?;
+            // What a pseudo-element selects is related to the rest like
+            // another element.
+            let special = simples.iter().position(|s| matches!(s, Simple::Slotted(_) | Simple::Part(_)));
+            if let Some(i) = special {
+                let after = simples.split_off(i);
+                compounds.push((simples, comb));
+                let link = if matches!(after[0], Simple::Part(_)) { Combinator::Part } else { Combinator::Slot };
+                compounds.push((after, link));
+            } else {
+                compounds.push((simples, comb));
+            }
             match self.combinator() {
                 Some(c) if pseudo.is_none() => comb = c,
                 Some(_) => return None,
@@ -321,7 +352,9 @@ impl<'a> Parser<'a> {
                 let not = |s| Simple::Not(Rc::from([Selector { compounds: vec![(vec![s], Combinator::Descendant)], pseudo: None, specificity: 0 }]));
                 let nth = |a, b, from_end, of_type| Simple::Nth { a, b, from_end, of_type };
                 match name.as_str() {
-                    "root" | "host" | "scope" => out.push(Simple::Root),
+                    "root" => out.push(Simple::Root),
+                    "host" => out.push(Simple::Host(None)),
+                    "scope" => out.push(Simple::Scope),
                     "empty" => out.push(Simple::Empty),
                     "link" | "any-link" => out.push(Simple::Link),
                     "checked" => out.push(Simple::Checked),
@@ -334,7 +367,7 @@ impl<'a> Parser<'a> {
                     "first-of-type" => out.push(nth(0, 1, false, true)),
                     "last-of-type" => out.push(nth(0, 1, true, true)),
                     "only-of-type" => out.push(Simple::OnlyOfType),
-                    "defined" => {}
+                    "defined" => out.push(Simple::Defined),
                     "active" => out.push(Simple::Active),
                     "focus" => out.push(Simple::Focus),
                     "focus-visible" => out.push(Simple::FocusVisible),
@@ -346,9 +379,11 @@ impl<'a> Parser<'a> {
                     "optional" => out.extend([Simple::Enabled, not(Simple::Required)]),
                     "read-write" => out.push(Simple::ReadWrite),
                     "read-only" => out.push(not(Simple::ReadWrite)),
-                    "open" | "popover-open" => out.push(Simple::Open),
+                    "open" => out.push(Simple::Open),
+                    "popover-open" => out.push(Simple::Layer(1)),
+                    "modal" => out.push(Simple::Layer(2)),
                     "visited" | "default" | "valid" | "invalid" | "user-valid" | "user-invalid" | "autofill"
-                    | "fullscreen" | "modal" | "in-range" | "out-of-range" | "playing" | "paused" => {
+                    | "fullscreen" | "in-range" | "out-of-range" | "playing" | "paused" => {
                         out.push(Simple::Never)
                     }
                     _ => return None,
@@ -360,10 +395,30 @@ impl<'a> Parser<'a> {
                 self.p = (end + 1).min(self.t.len());
                 if double {
                     *spec += 1;
-                    out.push(Simple::Never);
+                    out.push(match &**name {
+                        "slotted" => {
+                            let l: Rc<[Selector]> = Rc::from([parse_plain(args, self.parent)?]);
+                            *spec += max_specificity(&l);
+                            Simple::Slotted(l)
+                        }
+                        "part" => Simple::Part(
+                            args.iter()
+                                .filter_map(|t| match t {
+                                    Token::Ident(i) => Some(i.clone()),
+                                    _ => None,
+                                })
+                                .collect(),
+                        ),
+                        _ => Simple::Never,
+                    });
                     return Some(());
                 }
                 match &**name {
+                    "host" | "host-context" => {
+                        let l: Rc<[Selector]> = Rc::from([parse_plain(args, self.parent)?]);
+                        *spec += pack(0, 1, 0) + max_specificity(&l);
+                        out.push(if &**name == "host" { Simple::Host(Some(l)) } else { Simple::HostContext(l) });
+                    }
                     "not" => {
                         let l: Rc<[Selector]> =
                             split_commas(args).into_iter().map(|p| parse_plain(p, self.parent)).collect::<Option<_>>()?;
@@ -406,7 +461,7 @@ impl<'a> Parser<'a> {
                         })?;
                         out.push(Simple::Lang(lang));
                     }
-                    "dir" | "host" | "host-context" | "state" => {
+                    "dir" | "state" => {
                         *spec += pack(0, 1, 0);
                         out.push(Simple::Never);
                     }
@@ -520,33 +575,88 @@ impl Selector {
     }
 
     pub fn matches(&self, doc: &Document, n: NodeId, ctx: &MatchContext) -> bool {
-        matches_from(&self.compounds, doc, n, ctx)
+        matches_from(&self.compounds, doc, n, ctx, false)
+    }
+    /// Whether a selector from the shadow tree of `host` matches the host.
+    pub fn matches_host(&self, doc: &Document, host: NodeId, ctx: &MatchContext) -> bool {
+        matches_from(&self.compounds, doc, host, ctx, true)
+    }
+    /// The simple selectors for the element that is styled.
+    pub fn subject(&self) -> &[Simple] {
+        self.compounds.first().map_or(&[], |c| &c.0)
     }
 }
 
-fn matches_from(c: &[(Vec<Simple>, Combinator)], doc: &Document, n: NodeId, ctx: &MatchContext) -> bool {
+/// Whether a host may match a compound selector of its shadow tree. It has
+/// no features there but being the host.
+fn matches_as_host(simples: &[Simple], doc: &Document, n: NodeId, ctx: &MatchContext) -> bool {
+    let mut is_host = false;
+    simples.iter().all(|s| match s {
+        Simple::Host(l) => {
+            is_host = true;
+            l.as_ref().is_none_or(|l| l.iter().any(|s| s.matches(doc, n, ctx)))
+        }
+        Simple::HostContext(l) => {
+            is_host = true;
+            std::iter::successors(Some(n), |&n| doc.composed_parent(n)).any(|n| l.iter().any(|s| s.matches(doc, n, ctx)))
+        }
+        Simple::Is(l) | Simple::Where(l) => {
+            let hit = l.iter().any(|s| s.pseudo.is_none() && s.matches_host(doc, n, ctx));
+            is_host |= hit;
+            hit
+        }
+        Simple::Not(l) => !l.iter().any(|s| s.pseudo.is_none() && s.matches_host(doc, n, ctx)),
+        Simple::Hover | Simple::Active | Simple::Focus | Simple::FocusVisible | Simple::FocusWithin | Simple::Has(_) => {
+            doc.element(n).is_some_and(|e| matches_simple(s, doc, n, e, ctx))
+        }
+        _ => false,
+    }) && is_host
+}
+
+fn matches_from(c: &[(Vec<Simple>, Combinator)], doc: &Document, n: NodeId, ctx: &MatchContext, as_host: bool) -> bool {
     let Some(((simples, comb), rest)) = c.split_first() else { return true };
     let Some(e) = doc.element(n) else { return false };
-    if !simples.iter().all(|s| matches_simple(s, doc, n, e, ctx)) {
+    let hit = if as_host {
+        matches_as_host(simples, doc, n, ctx)
+    } else {
+        simples.iter().all(|s| matches_simple(s, doc, n, e, ctx))
+    };
+    if !hit {
         return false;
     }
     if rest.is_empty() {
         return true;
     }
+    if as_host {
+        return false;
+    }
     let step: fn(&Document, NodeId) -> Option<NodeId> = match comb {
+        Combinator::Slot => return doc.assigned_slot(n).is_some_and(|s| matches_from(rest, doc, s, ctx, false)),
+        Combinator::Part => {
+            let host = doc.shadow(doc.root(n)).map(|s| s.host);
+            return host.is_some_and(|h| matches_from(rest, doc, h, ctx, false));
+        }
         Combinator::Descendant | Combinator::Child => parent_element,
         Combinator::NextSibling | Combinator::LaterSibling => prev_element,
     };
     let once = matches!(comb, Combinator::Child | Combinator::NextSibling);
     let mut cur = step(doc, n);
+    let mut top = n;
     while let Some(m) = cur {
-        if matches_from(rest, doc, m, ctx) {
+        if matches_from(rest, doc, m, ctx, false) {
             return true;
         }
         if once {
             return false;
         }
+        top = m;
         cur = step(doc, m);
+    }
+    // The host stands above the elements of its shadow tree.
+    if doc.has_shadow && matches!(comb, Combinator::Descendant | Combinator::Child) {
+        if let Some(s) = doc.parent(top).and_then(|p| doc.shadow(p)) {
+            return matches_from(rest, doc, s.host, ctx, true);
+        }
     }
     false
 }
@@ -611,6 +721,7 @@ fn matches_simple(s: &Simple, doc: &Document, n: NodeId, e: &Element, ctx: &Matc
             let field = e.is_html("textarea") || (e.is_html("input") && !is_push_control(e));
             editable || (field && e.attr("readonly").is_none() && e.attr("disabled").is_none())
         }
+        Simple::Layer(l) => e.state.layer == *l,
         Simple::Open => matches!(e.name.as_str(), "details" | "dialog") && e.attr("open").is_some(),
         Simple::Enabled => is_form_control(e) && !is_disabled(doc, n),
         Simple::Disabled => is_form_control(e) && is_disabled(doc, n),
@@ -640,7 +751,16 @@ fn matches_simple(s: &Simple, doc: &Document, n: NodeId, e: &Element, ctx: &Matc
         Simple::Not(l) => !l.iter().any(|s| s.pseudo.is_none() && s.matches(doc, n, ctx)),
         Simple::Is(l) | Simple::Where(l) => l.iter().any(|s| s.pseudo.is_none() && s.matches(doc, n, ctx)),
         Simple::Has(l) => l.iter().any(|(c, s)| matches_has(*c, s, doc, n, ctx)),
-        Simple::Never => false,
+        Simple::Scope => ctx.scope.map_or_else(|| doc.document_element() == Some(n), |s| s == n),
+        Simple::Slotted(l) => l.iter().any(|s| s.matches(doc, n, ctx)),
+        Simple::Part(names) => {
+            let own = e.attr("part").unwrap_or("");
+            names.iter().all(|p| own.split_ascii_whitespace().any(|o| o == &**p))
+        }
+        Simple::Defined => {
+            e.ns != Namespace::Html || !(e.name.contains('-') || e.attr("is").is_some()) || ctx.upgraded.contains(&n)
+        }
+        Simple::Host(_) | Simple::HostContext(_) | Simple::Never => false,
     }
 }
 
@@ -651,6 +771,7 @@ fn matches_has(c: Combinator, s: &Selector, doc: &Document, n: NodeId, ctx: &Mat
         sib[i..].iter().copied().filter(|&x| doc.element(x).is_some())
     };
     match c {
+        Combinator::Slot | Combinator::Part => false,
         Combinator::Descendant => doc.descendants(n).skip(1).any(|d| s.matches(doc, d, ctx)),
         // Multi-compound arguments may match on deeper descendants of the child.
         Combinator::Child if s.compounds.len() == 1 => doc.children(n).iter().any(|&d| s.matches(doc, d, ctx)),

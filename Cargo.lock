@@ -1730,6 +1730,8 @@ version = "0.1.0"
 name = "rustium-engine"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
+ "encoding_rs",
  "image",
  "rustium-css",
  "rustium-dom",

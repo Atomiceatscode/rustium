@@ -749,6 +749,9 @@ impl Vm {
                                 continue 'frame;
                             }
                             Kind::Native(native) => {
+                                if (n as usize) < native.required as usize {
+                                    break 'run self.too_few_arguments(id, n as usize);
+                                }
                                 let native = native.f;
                                 (self.callee, self.new_target) = (id, Value::Undefined);
                                 // SAFETY: these are registers of this frame.

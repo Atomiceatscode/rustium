@@ -1,0 +1,572 @@
+//! `CSSStyleDeclaration`: inline styles, computed styles and the styles of
+//! rules (CSSOM §6.6).
+
+use super::classes as c;
+use super::*;
+use rustium_css::cssom::{self, Block, Used};
+use rustium_css::style::{Display, Position};
+use rustium_css::{ComputedStyle, PseudoElement, Size};
+use rustium_js::object::Prop;
+use std::cell::RefCell;
+
+enum Of {
+    /// The `style` attribute, with the text that the block was made from.
+    Inline(NodeId, RefCell<(String, Rc<Block>)>),
+    Computed(NodeId, Option<PseudoElement>),
+    /// A rule, with a function to call after changes.
+    Rule(RefCell<Rc<Block>>, Value),
+}
+struct Style(Of);
+impl HostData for Style {
+    fn trace(&self, f: &mut dyn FnMut(Value)) {
+        if let Of::Rule(_, v) = &self.0 {
+            f(*v);
+        }
+    }
+}
+
+/// `element.style`.
+pub(super) fn inline_style(vm: &mut Vm, n: NodeId) -> Value {
+    same(vm, n, 30, |vm| {
+        let of = Of::Inline(n, RefCell::default());
+        new_exotic(vm, c::CSS_STYLE_DECLARATION, 0, Some(Rc::new(Style(of))))
+    })
+}
+
+/// The declarations, unless the style is a computed one.
+fn block(vm: &mut Vm, s: &Style) -> Option<Rc<Block>> {
+    match &s.0 {
+        Of::Inline(n, cache) => {
+            let text = core(vm).doc.attr(*n, "style").unwrap_or("");
+            let mut cache = cache.borrow_mut();
+            if cache.0 != text {
+                *cache = (text.to_string(), Rc::new(Block::parse(text)));
+            }
+            Some(cache.1.clone())
+        }
+        Of::Rule(b, _) => Some(b.borrow().clone()),
+        Of::Computed(..) => None,
+    }
+}
+
+fn store(vm: &mut Vm, s: &Style, b: Block) -> Res<()> {
+    match &s.0 {
+        Of::Inline(n, cache) => {
+            let text = b.to_string();
+            *cache.borrow_mut() = (text.clone(), Rc::new(b));
+            core(vm).set_attribute(*n, "style", &text);
+            settle(vm);
+        }
+        Of::Rule(old, f) => {
+            let text = vm.new_str(b.to_string());
+            *old.borrow_mut() = Rc::new(b);
+            vm.call(*f, Value::Undefined, &[text])?;
+        }
+        Of::Computed(..) => {}
+    }
+    Ok(())
+}
+
+fn read_only(vm: &mut Vm, name: &str) -> Value {
+    let what = call_context(vm);
+    let what = if what.ends_with("''") { "Failed to set a property on 'CSSStyleDeclaration'".to_string() } else { what };
+    dom_error(
+        vm,
+        "NoModificationAllowedError",
+        format!("{what}: These styles are computed, and therefore the '{name}' property is read-only."),
+    )
+}
+
+/// The property that a member of the object stands for.
+fn property_of(vm: &mut Vm, key: PropKey) -> Option<&'static str> {
+    let PropKey::Str(a) = key else { return None };
+    if let Some(p) = js(vm).style_names.get(&a) {
+        return *p;
+    }
+    let name = vm.key_text(key);
+    let dashed = match name.as_str() {
+        "cssFloat" => "float".to_string(),
+        n if n.contains('-') => n.to_string(),
+        n => {
+            let mut out = String::new();
+            for ch in n.chars() {
+                if ch.is_ascii_uppercase() {
+                    out.push('-');
+                }
+                out.push(ch.to_ascii_lowercase());
+            }
+            if out.starts_with("webkit-") {
+                out.insert(0, '-');
+            }
+            out
+        }
+    };
+    let p = cssom::info(&dashed).map(|i| i.name);
+    js(vm).style_names.insert(a, p);
+    p
+}
+
+pub(super) fn get_own(vm: &mut Vm, o: ObjId, class: u32, key: PropKey) -> Res<Option<Prop>> {
+    if class != c::CSS_STYLE_DECLARATION {
+        return geometry::get_own(vm, o, class, key);
+    }
+    let s: Rc<Style> = host_data(vm, Value::Obj(o))?;
+    if let PropKey::Index(i) = key {
+        let name = match block(vm, &s) {
+            Some(b) => b.decls.get(i as usize).map(|d| d.name.clone()),
+            None => cssom::computed_names().get(i as usize).map(|n| n.to_string()),
+        };
+        return Ok(name.map(|n| Prop { value: vm.new_str(n), attrs: E | C }));
+    }
+    let Some(name) = property_of(vm, key) else { return Ok(None) };
+    let v = value(vm, &s, name);
+    Ok(Some(Prop { value: vm.new_str(v), attrs: WEC }))
+}
+
+pub(super) fn set(vm: &mut Vm, o: ObjId, class: u32, key: PropKey, v: Value) -> Res<Option<bool>> {
+    if class != c::CSS_STYLE_DECLARATION {
+        return Ok(None);
+    }
+    if let PropKey::Index(_) = key {
+        return Ok(Some(true));
+    }
+    let Some(name) = property_of(vm, key) else { return Ok(None) };
+    let s: Rc<Style> = host_data(vm, Value::Obj(o))?;
+    let v = if matches!(v, Value::Null) { String::new() } else { vm.to_text(v)? };
+    change(vm, &s, name, &v, false)?;
+    Ok(Some(true))
+}
+
+pub(super) fn own_keys(vm: &mut Vm, o: ObjId, class: u32) -> Res<Vec<PropKey>> {
+    if class != c::CSS_STYLE_DECLARATION {
+        return geometry::own_keys(vm, o, class);
+    }
+    let s: Rc<Style> = host_data(vm, Value::Obj(o))?;
+    let count = block(vm, &s).map_or(cssom::computed_names().len(), |b| b.decls.len());
+    let mut keys: Vec<PropKey> = (0..count as u32).map(PropKey::Index).collect();
+    for name in cssom::names() {
+        let mut camel = String::new();
+        let mut up = false;
+        for ch in name.trim_start_matches('-').chars() {
+            if ch == '-' {
+                up = true;
+            } else {
+                camel.push(if up { ch.to_ascii_uppercase() } else { ch });
+                up = false;
+            }
+        }
+        keys.push(vm.heap.key(&camel));
+    }
+    Ok(keys)
+}
+
+fn change(vm: &mut Vm, s: &Style, name: &str, v: &str, important: bool) -> Res<()> {
+    let Some(b) = block(vm, s) else { return Err(read_only(vm, name)) };
+    let mut b = (*b).clone();
+    let changed = if v.trim().is_empty() { b.remove(name) } else { b.set(name, v, important) };
+    if changed {
+        store(vm, s, b)?;
+    }
+    Ok(())
+}
+
+fn value(vm: &mut Vm, s: &Style, name: &str) -> String {
+    match &s.0 {
+        Of::Computed(n, p) => computed(core(vm), *n, *p, name),
+        _ => block(vm, s).map_or(String::new(), |b| b.get(name)),
+    }
+}
+
+/// Properties whose resolved values come from layout.
+fn needs_layout(name: &str) -> bool {
+    let n = name.trim_start_matches("-webkit-");
+    ["margin", "padding", "inset", "transform", "perspective-origin"].iter().any(|p| n.starts_with(p))
+        || matches!(
+            n,
+            "width" | "height" | "top" | "right" | "bottom" | "left" | "inline-size" | "block-size" | "logical-width"
+                | "logical-height" | "grid-template-columns" | "grid-template-rows" | "grid-template" | "grid"
+        )
+}
+
+/// The computed style of an element, even inside of hidden ones.
+pub(crate) fn style_of(core: &mut Core, n: NodeId, pseudo: Option<PseudoElement>) -> Option<Rc<ComputedStyle>> {
+    if !core.in_page(n) || core.doc.element(n).is_none() {
+        return None;
+    }
+    core.restyle();
+    let known = match pseudo {
+        Some(p) => core.styles.pseudo(n, p),
+        None => core.styles.computed(n),
+    };
+    if let Some(s) = known {
+        return Some(s.clone());
+    }
+    let above = if pseudo.is_some() { Some(n) } else { core.doc.flat_parent(n).filter(|&p| core.doc.element(p).is_some()) };
+    let parent = above.and_then(|p| style_of(core, p, None)).unwrap_or_default();
+    let root = core.doc.document_element().and_then(|r| core.styles.get(r)).map_or(16.0, |s| s.text.font_size);
+    let env = core.env.clone();
+    let mut fonts = env.fonts.borrow_mut();
+    let units = rustium_layout::PageUnits::new(&mut fonts);
+    let cx = core.match_context();
+    let s = core.stylist.as_ref()?.style_element(&core.doc, n, pseudo, &parent, root, &cx, &units);
+    Some(Rc::new(s))
+}
+
+/// Sizes of an element's box as computed styles show them.
+fn used(core: &Core, n: NodeId, s: &ComputedStyle) -> Option<Used> {
+    let (f, x, y) = crate::core::find_fragment(core.layout.as_ref()?, n, 0.0, 0.0)?;
+    let (f, x, y) = (f, x, y);
+    let parent = core.doc.flat_parent(n).and_then(|p| crate::core::find_fragment(core.layout.as_ref()?, p, 0.0, 0.0));
+    // The content box of the parent, or the viewport.
+    let (left, right) = match parent {
+        Some((p, px, _)) => {
+            (px + p.style.border(3) + p.padding[3], px + p.w - p.style.border(1) - p.padding[1])
+        }
+        None => (0.0, core.viewport.width),
+    };
+    let basis = right - left;
+    let edge = |a: usize, b: usize| s.border(a) + s.border(b) + f.padding[a] + f.padding[b];
+    let size = (s.display != Display::Inline || s.is_out_of_flow() || s.is_floating() || is_replaced(core, n)).then(|| {
+        if s.border_box {
+            (f.w, f.h)
+        } else {
+            ((f.w - edge(1, 3)).max(0.0), (f.h - edge(0, 2)).max(0.0))
+        }
+    });
+    let margin = std::array::from_fn(|i| match &s.margin[i] {
+        Size::Lp(l) => l.resolve(basis),
+        _ if s.is_out_of_flow() => 0.0,
+        _ => match i {
+            1 => (right - x - f.w).max(0.0),
+            3 => (x - left).max(0.0),
+            _ => 0.0,
+        },
+    });
+    let inset = (s.position != Position::Static).then(|| {
+        if matches!(s.position, Position::Relative | Position::Sticky) {
+            let r = |i: usize, basis: f32| match &s.inset[i] {
+                Size::Lp(l) => Some(l.resolve(basis)),
+                _ => None,
+            };
+            let (t, b) = (r(0, 0.0), r(2, 0.0));
+            let (l, rr) = (r(3, basis), r(1, basis));
+            let t2 = t.or(b.map(|b| -b)).unwrap_or(0.0);
+            let l2 = l.or(rr.map(|r| -r)).unwrap_or(0.0);
+            return [t2, -l2, -t2, l2];
+        }
+        // From the box that it is positioned in.
+        let holder = std::iter::successors(core.doc.flat_parent(n), |&p| core.doc.flat_parent(p))
+            .filter(|_| s.position == Position::Absolute)
+            .find(|&p| core.styles.get(p).is_some_and(|s| s.position != Position::Static || s.is_transformed()));
+        let area = holder.and_then(|h| crate::core::find_fragment(core.layout.as_ref()?, h, 0.0, 0.0)).map_or(
+            (0.0, 0.0, core.viewport.width, core.viewport.height),
+            |(h, hx, hy)| {
+                let b = |i| h.style.border(i);
+                (hx + b(3), hy + b(0), hx + h.w - b(1), hy + h.h - b(2))
+            },
+        );
+        [
+            y - area.1 - margin[0],
+            area.2 - x - f.w - margin[1],
+            area.3 - y - f.h - margin[2],
+            x - area.0 - margin[3],
+        ]
+    });
+    Some(Used { size, margin, padding: f.padding, inset })
+}
+
+fn is_replaced(core: &Core, n: NodeId) -> bool {
+    core.doc.element(n).is_some_and(|e| {
+        matches!(e.name.as_str(), "img" | "svg" | "canvas" | "video" | "iframe" | "embed" | "object" | "input" | "select" | "textarea" | "button")
+    })
+}
+
+fn computed(core: &mut Core, n: NodeId, pseudo: Option<PseudoElement>, name: &str) -> String {
+    let Some(s) = style_of(core, n, pseudo) else { return String::new() };
+    let layout = needs_layout(name) && pseudo.is_none();
+    if layout {
+        core.update();
+    }
+    let sizes = layout.then(|| used(core, n, &s)).flatten();
+    let rect = if layout { core.element_rect(n) } else { None };
+    let matrix = || {
+        let zero = (rustium_css::Lp::ZERO, rustium_css::Lp::ZERO);
+        let only = ComputedStyle { transform: s.transform.clone(), transform_origin: zero, ..Default::default() };
+        let r = rect.map_or(rustium_paint::Rect::new(0.0, 0.0, 0.0, 0.0), |r| rustium_paint::Rect::new(0.0, 0.0, r.w(), r.h()));
+        let m = rustium_paint::transform_matrix(&only, r);
+        format!("matrix({})", m.0.map(cssom::num).join(", "))
+    };
+    if layout && matches!(name, "grid-template-columns" | "grid-template-rows") {
+        if let Some(t) = track_sizes(core, n, name == "grid-template-columns") {
+            return t;
+        }
+    }
+    cssom::computed(&s, name, sizes.as_ref(), &matrix)
+}
+
+/// The tracks of a grid as laid out, read off its items.
+fn track_sizes(_core: &Core, _n: NodeId, _columns: bool) -> Option<String> {
+    None
+}
+
+/// `getComputedStyle()`.
+pub(super) fn get_computed_style(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+    let n = match as_node(vm, arg(args, 0)) {
+        Some(n) if core(vm).doc.element(n).is_some() => n,
+        _ => {
+            return Err(vm.type_error(
+                "Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'.",
+            ))
+        }
+    };
+    let pseudo = nullable_text(vm, args, 1)?.unwrap_or_default().to_ascii_lowercase();
+    let pseudo = match pseudo.trim_start_matches(':') {
+        "before" => Some(PseudoElement::Before),
+        "after" => Some(PseudoElement::After),
+        "marker" => Some(PseudoElement::Marker),
+        "placeholder" => Some(PseudoElement::Placeholder),
+        _ => None,
+    };
+    let s = Style(Of::Computed(n, pseudo));
+    Ok(Value::Obj(new_exotic(vm, c::CSS_STYLE_DECLARATION, 0, Some(Rc::new(s)))))
+}
+
+fn data(vm: &mut Vm, this: Value) -> Res<Rc<Style>> {
+    host_data(vm, this)
+}
+fn property_name(vm: &mut Vm, args: &[Value]) -> Res<String> {
+    let name = text(vm, args, 0)?;
+    Ok(if name.starts_with("--") { name } else { name.to_ascii_lowercase() })
+}
+
+/// Reads a boolean about CSS, for the self-hosted part.
+fn supports(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+    let name = text(vm, args, 0)?;
+    let tokens = if args.len() > 1 { rustium_css::tokenizer::tokenize(&text(vm, args, 1)?) } else { Vec::new() };
+    let value = rustium_css::parser::trim(&tokens);
+    if args.len() > 1 {
+        let name = if name.starts_with("--") { name } else { name.to_ascii_lowercase() };
+        return Ok(Value::Bool(cssom::accepts(&name, value) && !value.is_empty()));
+    }
+    let condition = rustium_css::tokenizer::tokenize(&name);
+    let bare = rustium_css::tokenizer::tokenize(&format!("({name})"));
+    Ok(Value::Bool(rustium_css::media::supports(&condition) || rustium_css::media::supports(&bare)))
+}
+
+fn slot_arg(vm: &mut Vm, args: &[Value]) -> Res<usize> {
+    let i = vm.to_uint32(arg(args, 0))? as usize;
+    if i >= core(vm).slots.len() {
+        return Err(vm.type_error("no such style sheet"));
+    }
+    Ok(i)
+}
+
+pub(super) fn natives(vm: &mut Vm, o: ObjId) {
+    const NATIVES: &[M] = &[
+        M::Fn("getComputedStyle", 1, get_computed_style),
+        M::Fn("supports", 1, supports),
+        M::Fn("cssEscape", 1, |vm, _, args| {
+            let s = text(vm, args, 0)?;
+            string(vm, cssom::escape(&s))
+        }),
+        M::Fn("newStyle", 2, |vm, _, args| {
+            let b = Block::parse(&text(vm, args, 0)?);
+            let s = Style(Of::Rule(RefCell::new(Rc::new(b)), arg(args, 1)));
+            Ok(Value::Obj(new_exotic(vm, c::CSS_STYLE_DECLARATION, 0, Some(Rc::new(s)))))
+        }),
+        // The canonical text of declarations.
+        M::Fn("styleText", 1, |vm, _, args| {
+            let b = Block::parse(&text(vm, args, 0)?);
+            string(vm, b.to_string())
+        }),
+        M::Fn("matchMedia", 1, |vm, _, args| {
+            let t = rustium_css::tokenizer::tokenize(&text(vm, args, 0)?);
+            let vp = core(vm).viewport;
+            Ok(Value::Bool(rustium_css::media::matches(&t, &vp)))
+        }),
+        M::Fn("mediaText", 1, |vm, _, args| {
+            let t = rustium_css::tokenizer::tokenize(&text(vm, args, 0)?);
+            string(vm, cssom::serialize("", &t))
+        }),
+        M::Fn("validSelector", 1, |vm, _, args| {
+            let t = rustium_css::tokenizer::tokenize(&text(vm, args, 0)?);
+            Ok(Value::Bool(rustium_css::selector::parse_list(rustium_css::parser::trim(&t), None).is_some()))
+        }),
+        // Slots of style sheets, in cascade order.
+        M::Fn("sheetsOf", 1, |vm, _, args| {
+            let root = node_arg(vm, args, 0)?;
+            let core_ = core(vm);
+            let all = core_.sheet_order(root);
+            let adopted = core_.adopted.get(&root).cloned().unwrap_or_default();
+            let list = all.into_iter().filter(|s| !adopted.contains(s) && core_.slots[*s].loaded);
+            let list: Vec<Value> = list.map(|s| Value::Num(s as f64)).collect();
+            Ok(Value::Obj(vm.new_array(list)))
+        }),
+        M::Fn("sheetOf", 1, |vm, _, args| {
+            let n = node_arg(vm, args, 0)?;
+            let core = core(vm);
+            Ok(match core.sheet_of.get(&n).filter(|&&s| core.slots[s].loaded) {
+                Some(s) => Value::Num(*s as f64),
+                None => Value::Null,
+            })
+        }),
+        M::Fn("newSheet", 1, |vm, _, args| {
+            let media = text(vm, args, 0)?;
+            let core = core(vm);
+            let s = core.add_slot(&media, None, 0);
+            core.slots[s].loaded = true;
+            Ok(Value::Num(s as f64))
+        }),
+        M::Fn("adopt", 2, |vm, _, args| {
+            let root = node_arg(vm, args, 0)?;
+            let mut slots = Vec::new();
+            for v in vm.array_like(arg(args, 1))? {
+                slots.push(vm.to_uint32(v)? as usize);
+            }
+            let core = core(vm);
+            slots.retain(|&s| s < core.slots.len());
+            core.adopted.insert(root, slots);
+            core.dirty = crate::core::Dirty::Sheets;
+            Ok(Value::Undefined)
+        }),
+        // Text, address, media, owner and state of a sheet.
+        M::Fn("sheetInfo", 1, |vm, _, args| {
+            let i = slot_arg(vm, args)?;
+            let s = &core(vm).slots[i];
+            let (source, href, media) = (s.source.to_string(), s.href.clone(), s.media_text.clone());
+            let (owner, disabled, imports) = (s.owner, s.disabled, s.imports.clone());
+            let base = s.base.origin();
+            let own = core(vm).url.origin();
+            let imports = imports.into_iter().map(|i| Value::Num(i as f64)).collect();
+            let v = vec![
+                vm.new_str(source),
+                nullable_string(vm, href)?,
+                vm.new_str(media),
+                wrap_opt(vm, owner),
+                Value::Bool(disabled),
+                Value::Obj(vm.new_array(imports)),
+                Value::Bool(base == own),
+            ];
+            Ok(Value::Obj(vm.new_array(v)))
+        }),
+        M::Fn("setSheetText", 2, |vm, _, args| {
+            let i = slot_arg(vm, args)?;
+            let css = text(vm, args, 1)?;
+            let base = core(vm).slots[i].base.clone();
+            core(vm).fill_slot(i, &css, &base);
+            Ok(Value::Undefined)
+        }),
+        // Replaces some of the parts that make up a sheet with new ones.
+        M::Fn("spliceSheet", 4, |vm, _, args| {
+            let i = slot_arg(vm, args)?;
+            let (at, count) = (vm.to_uint32(arg(args, 1))? as usize, vm.to_uint32(arg(args, 2))? as usize);
+            let mut new = Vec::new();
+            for v in vm.array_like(arg(args, 3))? {
+                let css = vm.to_text(v)?;
+                let base = core(vm).slots[i].base.clone();
+                let resolve = |u: &str| base.join(u).map_or_else(|_| u.to_string(), |u| u.to_string());
+                new.push(Rc::new(rustium_css::Stylesheet::parse_resolving(&css, &resolve)));
+            }
+            let core = core(vm);
+            let parts = &mut core.slots[i].parts;
+            let at = at.min(parts.len());
+            let end = (at + count).min(parts.len());
+            parts.splice(at..end, new);
+            core.dirty = crate::core::Dirty::Sheets;
+            Ok(Value::Undefined)
+        }),
+        M::Fn("setSheetDisabled", 2, |vm, _, args| {
+            let i = slot_arg(vm, args)?;
+            let on = vm.truthy(arg(args, 1));
+            let core = core(vm);
+            core.slots[i].disabled = on;
+            core.dirty = crate::core::Dirty::Sheets;
+            Ok(Value::Undefined)
+        }),
+        M::Fn("setSheetMedia", 2, |vm, _, args| {
+            let i = slot_arg(vm, args)?;
+            let m = text(vm, args, 1)?;
+            let core = core(vm);
+            core.slots[i].media = rustium_css::tokenizer::tokenize(&m).into();
+            core.slots[i].media_text = m;
+            core.dirty = crate::core::Dirty::Sheets;
+            Ok(Value::Undefined)
+        }),
+    ];
+    define(vm, o, "", NATIVES, None);
+}
+
+pub(super) const DEFS: &[Def] = &[Def {
+    class: c::CSS_STYLE_DECLARATION,
+    ctor: None,
+    members: &[
+        M::GetSet(
+            "cssText",
+            |vm, this, _| {
+                let s = data(vm, this)?;
+                let t = block(vm, &s).map_or(String::new(), |b| b.to_string());
+                string(vm, t)
+            },
+            |vm, this, args| {
+                let s = data(vm, this)?;
+                let t = text(vm, args, 0)?;
+                if let Of::Computed(..) = s.0 {
+                    return Err(read_only(vm, "cssText"));
+                }
+                store(vm, &s, Block::parse(&t))?;
+                Ok(Value::Undefined)
+            },
+        ),
+        M::Get("length", |vm, this, _| {
+            let s = data(vm, this)?;
+            let n = match &s.0 {
+                Of::Computed(n, _) if !core(vm).in_page(*n) => 0,
+                _ => block(vm, &s).map_or(cssom::computed_names().len(), |b| b.decls.len()),
+            };
+            Ok(Value::Num(n as f64))
+        }),
+        M::Get("parentRule", |_, _, _| Ok(Value::Null)),
+        M::Fn("item", 1, |vm, this, args| {
+            let s = data(vm, this)?;
+            let i = vm.to_uint32(arg(args, 0))? as usize;
+            let name = match block(vm, &s) {
+                Some(b) => b.decls.get(i).map(|d| d.name.clone()),
+                None => cssom::computed_names().get(i).map(|n| n.to_string()),
+            };
+            string(vm, name.unwrap_or_default())
+        }),
+        M::Fn("getPropertyValue", 1, |vm, this, args| {
+            let s = data(vm, this)?;
+            let name = property_name(vm, args)?;
+            let v = value(vm, &s, &name);
+            string(vm, v)
+        }),
+        M::Fn("getPropertyPriority", 1, |vm, this, args| {
+            let s = data(vm, this)?;
+            let name = property_name(vm, args)?;
+            let on = block(vm, &s).is_some_and(|b| b.important(&name));
+            string(vm, if on { "important" } else { "" })
+        }),
+        M::Fn("setProperty", 2, |vm, this, args| {
+            let s = data(vm, this)?;
+            let name = property_name(vm, args)?;
+            let v = text_or_empty(vm, args, 1)?;
+            let priority = if args.len() > 2 { text_or_empty(vm, args, 2)? } else { String::new() };
+            let important = priority.eq_ignore_ascii_case("important");
+            if priority.is_empty() || important || priority == "undefined" {
+                change(vm, &s, &name, &v, important)?;
+            }
+            Ok(Value::Undefined)
+        }),
+        M::Fn("removeProperty", 1, |vm, this, args| {
+            let s = data(vm, this)?;
+            let name = property_name(vm, args)?;
+            if let Of::Computed(..) = s.0 {
+                return Err(read_only(vm, &name));
+            }
+            let old = value(vm, &s, &name);
+            change(vm, &s, &name, "", false)?;
+            string(vm, old)
+        }),
+    ],
+}];

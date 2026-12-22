@@ -12,6 +12,8 @@ struct Cookie {
     host_only: bool,
     path: String,
     secure: bool,
+    /// Scripts must not see it.
+    hidden: bool,
     expires: Option<SystemTime>,
 }
 
@@ -39,6 +41,10 @@ fn domain_matches(host: &str, domain: &str) -> bool {
 
 impl Jar {
     pub fn store(&mut self, url: &Url, header: &str) {
+        self.store_from(url, header, false);
+    }
+    /// Scripts can neither make nor replace hidden cookies.
+    pub fn store_from(&mut self, url: &Url, header: &str, script: bool) {
         let mut parts = header.split(';');
         let first = parts.next().unwrap_or("");
         let (name, value) = first.split_once('=').unwrap_or(("", first));
@@ -54,6 +60,7 @@ impl Jar {
             host_only: true,
             path: default_path(url),
             secure: false,
+            hidden: false,
             expires: None,
         };
         let mut max_age = None;
@@ -74,6 +81,7 @@ impl Jar {
                 }
                 "path" if v.starts_with('/') => c.path = v.into(),
                 "secure" => c.secure = true,
+                "httponly" => c.hidden = true,
                 "max-age" => max_age = v.parse::<i64>().ok(),
                 "expires" => c.expires = parse_date(v).or(c.expires),
                 _ => {}
@@ -85,6 +93,10 @@ impl Jar {
         // Name prefixes promise how a cookie was set.
         let host_prefix = c.name.starts_with("__Host-") && (!c.secure || !c.host_only || c.path != "/");
         if host_prefix || (c.name.starts_with("__Secure-") && !c.secure) {
+            return;
+        }
+        let same = |o: &Cookie| o.name == c.name && o.domain == c.domain && o.path == c.path;
+        if script && (c.hidden || self.0.iter().any(|o| o.hidden && same(o))) {
             return;
         }
         let now = SystemTime::now();
@@ -102,14 +114,14 @@ impl Jar {
     }
 
     /// The `Cookie` header for a request.
-    pub fn header(&self, url: &Url, secure: bool) -> Option<String> {
+    pub fn header(&self, url: &Url, secure: bool, script: bool) -> Option<String> {
         let (host, path, now) = (url.host_str(), url.pathname(), SystemTime::now());
         let mut list: Vec<&Cookie> = self
             .0
             .iter()
             .filter(|c| if c.host_only { c.domain == host } else { domain_matches(&host, &c.domain) })
             .filter(|c| path_matches(&path, &c.path) && (secure || !c.secure))
-            .filter(|c| c.expires.is_none_or(|e| e > now))
+            .filter(|c| c.expires.is_none_or(|e| e > now) && !(script && c.hidden))
             .collect();
         list.sort_by_key(|c| std::cmp::Reverse(c.path.len()));
         let pair = |c: &&Cookie| if c.name.is_empty() { c.value.clone() } else { format!("{}={}", c.name, c.value) };
@@ -183,7 +195,7 @@ mod tests {
         j.store(&u, "tld=1; Domain=com");
         j.store(&u, "gone=1; Max-Age=0");
         j.store(&u, "__Host-x=1; Path=/");
-        let h = |u: &str| j.header(&url(u), u.starts_with("https"));
+        let h = |u: &str| j.header(&url(u), u.starts_with("https"), false);
         assert_eq!(h("https://www.example.com/a/c").as_deref(), Some("one=1; three=3; two=2"));
         assert_eq!(h("http://www.example.com/a/c").as_deref(), Some("one=1; two=2"));
         assert_eq!(h("https://api.example.com/a/").as_deref(), Some("two=2"));

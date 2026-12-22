@@ -228,7 +228,7 @@ impl Builder<'_> {
             // A closed <details> shows only its first summary.
             let closed = e.is_html("details") && e.attr("open").is_none();
             let summary = self.doc.children(n).iter().copied().find(|&c| self.doc.is_html(c, "summary"));
-            for &c in self.doc.children(n) {
+            for &c in self.doc.flat_children(n).iter() {
                 if closed && Some(c) != summary {
                     continue;
                 }

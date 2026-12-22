@@ -6,10 +6,13 @@ pub mod fetcher;
 mod forms;
 mod images;
 mod interact;
+mod js;
 mod mutate;
 mod page;
+mod script;
 mod sheets;
 mod webfonts;
 
 pub use crate::core::{Action, Core, Env, Shared};
+pub use interact::{Key, Modifiers};
 pub use page::{error_page, message_page, Page};

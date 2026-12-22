@@ -2,7 +2,7 @@
 //! as web pages; clicks are recognised by element id.
 
 use rustium_engine::fetcher::{Fetcher, Job, Kind, LoadId, Payload, Reply};
-use rustium_engine::{error_page, Action, Env, Page, Shared};
+use rustium_engine::{error_page, Action, Env, Key as PageKey, Modifiers, Page, Shared};
 use crate::{parse_location, Options};
 use rustium_css::style::Cursor;
 use rustium_css::Viewport;
@@ -11,12 +11,12 @@ use rustium_paint::{Bitmap, Canvas, Rect};
 use rustium_url::Url;
 use std::num::NonZeroU32;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Theme, Window, WindowId};
 
 pub const ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8";
@@ -28,6 +28,16 @@ const SCROLLBAR: f32 = 12.0;
 struct Entry {
     url: Url,
     scroll: (f32, f32),
+    /// What the page remembers for the entry, by its own number.
+    state: u32,
+    /// The document that the entry was made for, once there is one.
+    document: Option<LoadId>,
+}
+
+impl Entry {
+    fn new(url: Url) -> Entry {
+        Entry { url, scroll: (0.0, 0.0), state: 0, document: None }
+    }
 }
 
 struct Tab {
@@ -43,9 +53,18 @@ struct Tab {
     load: LoadId,
     incoming_load: LoadId,
     icon: Option<Bitmap>,
+    /// The page that led to the one being loaded.
+    referrer: Option<Url>,
 }
 
 impl Tab {
+    /// The page that scripts act for: the one loading, or else the one shown.
+    fn newest(&mut self) -> Option<&mut Page> {
+        self.incoming.as_mut().or(self.page.as_mut())
+    }
+    fn newest_scroll(&self) -> (f32, f32) {
+        self.incoming.as_ref().or(self.page.as_ref()).map_or((0.0, 0.0), |p| p.scroll.page)
+    }
     fn url(&self) -> Option<&Url> {
         self.history.get(self.index).map(|e| &e.url)
     }
@@ -84,6 +103,10 @@ struct App {
     /// Vertical distance from the thumb's top to the pointer while dragging.
     dragging: Option<f32>,
     clipboard: Option<arboard::Clipboard>,
+    /// Tabs whose pages asked to be closed.
+    closing: Vec<u64>,
+    /// Whether the pointer was over the page.
+    over_page: bool,
     error: Option<String>,
 }
 
@@ -91,8 +114,10 @@ pub fn run(options: Options) -> Result<(), String> {
     let event_loop = EventLoop::<Reply>::with_user_event().build().map_err(|e| e.to_string())?;
     let proxy: EventLoopProxy<Reply> = event_loop.create_proxy();
     let fetcher = Fetcher::new(move |r| drop(proxy.send_event(r)));
+    let env = Shared::new(fetcher);
+    env.scripting.set(options.scripting);
     let mut app = App {
-        env: Shared::new(fetcher),
+        env,
         window: None,
         surface: None,
         tabs: Vec::new(),
@@ -107,6 +132,8 @@ pub fn run(options: Options) -> Result<(), String> {
         zoom: 1.0,
         dragging: None,
         clipboard: None,
+        closing: Vec::new(),
+        over_page: false,
         error: None,
         options,
     };
@@ -218,6 +245,7 @@ impl App {
             load,
             incoming_load: load,
             icon: None,
+            referrer: None,
         };
         let at = if self.tabs.is_empty() { 0 } else { self.active + 1 };
         self.tabs.insert(at, tab);
@@ -226,9 +254,9 @@ impl App {
             self.edit = None;
         }
         match url {
-            Some(u) => self.navigate(at, u, Request::default()),
+            Some(u) => self.navigate(at, u, Request::default(), false),
             None => {
-                self.navigate(at, Url::parse("about:blank").expect("a valid URL"), Request::default());
+                self.navigate(at, Url::parse("about:blank").expect("a valid URL"), Request::default(), false);
                 self.start_editing();
             }
         }
@@ -249,24 +277,32 @@ impl App {
         self.redraw();
     }
 
-    /// Starts a navigation that adds a history entry.
-    fn navigate(&mut self, i: usize, url: Url, request: Request) {
-        let tab = &mut self.tabs[i];
-        let is_get = request.method.is_empty() || request.method == "GET";
-        if is_get && tab.page.as_mut().is_some_and(|p| p.navigate_within(&url)) {
-            tab.history.truncate(tab.index + 1);
-            tab.history.push(Entry { url, scroll: (0.0, 0.0) });
-            tab.index += 1;
-            return self.redraw();
-        }
+    /// Starts a navigation that adds a history entry, or replaces the current.
+    fn navigate(&mut self, i: usize, url: Url, request: Request, replace: bool) {
         self.remember_scroll(i);
         let tab = &mut self.tabs[i];
+        let is_get = request.method.is_empty() || request.method == "GET";
+        // The page itself says how that changes the history.
+        if is_get && tab.newest().is_some_and(|p| p.navigate_within(&url)) {
+            self.pump(i);
+            return self.redraw();
+        }
+        self.enter(i, Entry::new(url.clone()), replace);
+        self.load(i, url, request);
+    }
+
+    /// Makes an entry the current one.
+    fn enter(&mut self, i: usize, entry: Entry, replace: bool) {
+        let tab = &mut self.tabs[i];
+        if replace && !tab.history.is_empty() {
+            tab.history[tab.index] = entry;
+            return;
+        }
         if !tab.history.is_empty() {
             tab.history.truncate(tab.index + 1);
             tab.index += 1;
         }
-        tab.history.push(Entry { url: url.clone(), scroll: (0.0, 0.0) });
-        self.load(i, url, request);
+        tab.history.push(entry);
     }
 
     fn remember_scroll(&mut self, i: usize) {
@@ -276,18 +312,27 @@ impl App {
         }
     }
 
-    fn go(&mut self, delta: isize) {
-        let i = self.active;
+    fn go(&mut self, i: usize, delta: isize) {
         self.remember_scroll(i);
         let tab = &mut self.tabs[i];
         let Some(index) = tab.index.checked_add_signed(delta).filter(|&n| n < tab.history.len()) else { return };
         tab.index = index;
-        let url = tab.history[index].url.clone();
+        let entry = &tab.history[index];
+        let (url, state, scroll) = (entry.url.clone(), entry.state, entry.scroll);
+        // Entries of the document that is shown only change its state.
+        if entry.document.is_some() && entry.document == Some(tab.load) && !tab.is_loading() {
+            if let Some(p) = &mut tab.page {
+                p.restore(&url, state);
+                p.update();
+                p.scroll_to(scroll.0, scroll.1);
+            }
+            self.edit = None;
+            return self.redraw();
+        }
         self.load(i, url, Request::default());
     }
 
-    fn reload(&mut self) {
-        let i = self.active;
+    fn reload(&mut self, i: usize) {
         self.remember_scroll(i);
         if let Some(url) = self.tabs[i].url().cloned() {
             self.load(i, url, Request::default());
@@ -300,6 +345,7 @@ impl App {
         let tab = &mut self.tabs[i];
         tab.loading = Some(load);
         tab.incoming = None;
+        tab.referrer = request.referrer.clone();
         self.edit = None;
         self.env.fetcher.send(Job { load, kind: Kind::Document, url, request });
         self.redraw();
@@ -316,7 +362,7 @@ impl App {
             Kind::Document if tab.loading == Some(reply.load) => {
                 tab.loading = None;
                 let requested = tab.history[tab.index].url.clone();
-                let page = match reply.result {
+                let mut page = match reply.result {
                     Ok(Payload::Response(r)) => {
                         tab.history[tab.index].url = r.url.clone();
                         Page::new(reply.load, &r, viewport, &env)
@@ -324,9 +370,13 @@ impl App {
                     Ok(_) => return,
                     Err(e) => {
                         let html = error_page(&requested, &e);
-                        Page::from_html(reply.load, &requested, &html, viewport, &env)
+                        Page::web(reply.load, &requested, &html, viewport, &env)
                     }
                 };
+                if let Some(r) = &tab.referrer {
+                    page.set_referrer(&r.to_string());
+                }
+                tab.history[tab.index].document = Some(reply.load);
                 tab.incoming = Some(page);
                 tab.incoming_load = reply.load;
             }
@@ -346,7 +396,7 @@ impl App {
                 }
             }
         }
-        self.promote(i);
+        self.pump(i);
         if i == self.active {
             self.redraw();
         }
@@ -359,6 +409,9 @@ impl App {
             return;
         }
         let Some(mut page) = tab.incoming.take() else { return };
+        if let Some(mut old) = tab.page.take() {
+            old.leave();
+        }
         tab.load = tab.incoming_load;
         tab.icon = None;
         page.update();
@@ -375,18 +428,60 @@ impl App {
         self.redraw();
     }
 
-    fn act(&mut self, action: Option<Action>) {
-        let Some(action) = action else { return self.redraw() };
-        match action {
-            Action::Navigate { url, request, .. } => self.navigate(self.active, url, request),
-            Action::OpenTab(url) => {
-                self.open_tab(Some(url), false);
-                self.redraw();
+    /// Runs what is due in a tab and does what its page asks for.
+    fn pump(&mut self, i: usize) {
+        let tab = &mut self.tabs[i];
+        let mut actions = Vec::new();
+        for p in tab.page.iter_mut().chain(&mut tab.incoming) {
+            p.tick();
+            for (level, text) in p.console.drain(..) {
+                if self.options.logging {
+                    eprintln!("[{level}] {text}");
+                }
             }
-            Action::SetUrl { .. } | Action::Close => {}
-            Action::Go(n) => self.go(n as isize),
-            Action::Reload => self.reload(),
         }
+        // A page that is about to be left has nothing more to say.
+        if let Some(p) = tab.newest() {
+            actions.append(&mut p.actions);
+        }
+        let changed = tab.page.as_ref().is_some_and(|p| p.needs_update());
+        let id = tab.id;
+        for a in actions {
+            let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
+            self.act(i, a);
+        }
+        let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
+        self.promote(i);
+        if changed && i == self.active {
+            self.redraw();
+        }
+    }
+
+    fn act(&mut self, i: usize, action: Action) {
+        match action {
+            Action::Navigate { url, request, replace } => {
+                // Pages that go elsewhere while loading leave no trace.
+                let early = self.tabs[i].newest().is_some_and(|p| !p.is_loaded());
+                self.navigate(i, url, request, replace || early);
+            }
+            Action::OpenTab(url) => self.open_tab(Some(url), false),
+            Action::SetUrl { url, replace, state } => {
+                self.remember_scroll(i);
+                let tab = &self.tabs[i];
+                let document = tab.history.get(tab.index).and_then(|e| e.document);
+                let scroll = tab.newest_scroll();
+                self.enter(i, Entry { url, scroll, state, document }, replace);
+            }
+            Action::Close => {
+                if self.tabs[i].history.len() < 2 {
+                    self.closing.push(self.tabs[i].id);
+                }
+            }
+            Action::Copy(s) => self.copy(s),
+            Action::Go(n) => self.go(i, n as isize),
+            Action::Reload => self.reload(i),
+        }
+        self.redraw();
     }
 
     // ---- browser controls ---------------------------------------------
@@ -415,7 +510,7 @@ impl App {
             Url::parse(&format!("https://html.duckduckgo.com/html/?q={q}")).ok()
         });
         if let Some(u) = url {
-            self.navigate(self.active, u, Request::default());
+            self.navigate(self.active, u, Request::default(), false);
         }
     }
 
@@ -485,7 +580,7 @@ impl App {
         let html = self.build_chrome();
         if self.chrome.is_none() || html != self.chrome_html {
             let url = Url::parse("about:chrome").expect("a valid URL");
-            let mut page = Page::from_html(LoadId(0), &url, &html, viewport, &self.env);
+            let mut page = Page::plain(&url, &html, viewport, &self.env);
             for t in &self.tabs {
                 if let Some(b) = &t.icon {
                     page.add_image(&format!("icon:{}", t.id), b.clone());
@@ -523,13 +618,13 @@ impl App {
         }
         match id.as_str() {
             "newtab" => self.open_tab(None, true),
-            "back" => self.go(-1),
-            "forward" => self.go(1),
+            "back" => self.go(self.active, -1),
+            "forward" => self.go(self.active, 1),
             "reload" if self.tabs[self.active].is_loading() => {
                 let t = &mut self.tabs[self.active];
                 (t.loading, t.incoming) = (None, None);
             }
-            "reload" => self.reload(),
+            "reload" => self.reload(self.active),
             "omni" => match &mut self.edit {
                 Some(e) => e.all_selected = false,
                 None => self.start_editing(),
@@ -540,6 +635,11 @@ impl App {
     }
 
     // ---- drawing ------------------------------------------------------
+
+    fn modifiers(&self) -> Modifiers {
+        let m = self.modifiers;
+        Modifiers { ctrl: m.control_key(), shift: m.shift_key(), alt: m.alt_key(), meta: m.super_key() }
+    }
 
     fn draw(&mut self) -> Result<(), String> {
         let Some(window) = self.window.clone() else { return Ok(()) };
@@ -585,7 +685,7 @@ impl App {
         let width = (text.chars().count() as f32 * 6.5 + 20.0).min(self.window_size().0 * 0.6);
         let v = Viewport { width, height: 20.0, scale, dark: false };
         let url = Url::parse("about:status").expect("a valid URL");
-        let mut p = Page::from_html(LoadId(0), &url, &html, v, &self.env);
+        let mut p = Page::plain(&url, &html, v, &self.env);
         p.update();
         let (w, h) = ((width * scale) as i32, (20.0 * scale) as i32);
         let mut c = Canvas::new(w, h);
@@ -619,11 +719,13 @@ impl App {
             }
             return self.redraw();
         }
+        let keys = self.modifiers();
         let mut icon = CursorIcon::Default;
         let mut status = None;
         if let Some((x, y)) = self.page_mouse() {
             if let Some(p) = &mut self.tabs[self.active].page {
-                let (cursor, link) = p.hover(x, y);
+                let (cursor, link) = p.mouse_move(x, y, keys);
+                self.over_page = true;
                 icon = match cursor {
                     Cursor::Pointer => CursorIcon::Pointer,
                     Cursor::Text => CursorIcon::Text,
@@ -635,11 +737,14 @@ impl App {
                     _ => CursorIcon::Default,
                 };
                 status = link;
-                if p.needs_update() {
-                    self.redraw();
-                }
+                self.pump(self.active);
             }
         } else {
+            if std::mem::take(&mut self.over_page) {
+                if let Some(p) = &mut self.tabs[self.active].page {
+                    p.mouse_leave();
+                }
+            }
             self.redraw();
         }
         if status != self.status {
@@ -653,24 +758,51 @@ impl App {
 
     fn pressed(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
         match button {
-            MouseButton::Back => return self.go(-1),
-            MouseButton::Forward => return self.go(1),
-            MouseButton::Left | MouseButton::Middle => {}
-            _ => return,
+            MouseButton::Back => return self.go(self.active, -1),
+            MouseButton::Forward => return self.go(self.active, 1),
+            _ => {}
         }
+        let Some(number) = button_number(button) else { return };
         let middle = button == MouseButton::Middle;
-        let Some((x, y)) = self.page_mouse() else { return self.click_chrome(middle, event_loop) };
+        let Some((x, y)) = self.page_mouse() else {
+            if button != MouseButton::Right {
+                self.click_chrome(middle, event_loop);
+            }
+            return;
+        };
         self.edit = None;
-        let new_tab = middle || self.modifiers.control_key();
+        let keys = self.modifiers();
         let Some(p) = &mut self.tabs[self.active].page else { return self.redraw() };
         if let Some((_, thumb)) = scrollbar(p).filter(|(track, _)| track.contains(x, y)) {
             let inside = thumb.contains(x, y);
             self.dragging = Some(if inside { y - thumb.y0 } else { thumb.h() / 2.0 });
             return self.pointer_moved();
         }
-        p.press(true);
-        let action = p.click(x, y, new_tab);
-        self.act(action);
+        p.mouse_down(x, y, number, keys);
+        self.pump(self.active);
+        self.redraw();
+    }
+
+    fn released(&mut self, button: MouseButton) {
+        if self.dragging.take().is_some() {
+            return;
+        }
+        let keys = self.modifiers();
+        let (x, y) = (self.mouse.0 / self.zoom, (self.mouse.1 - CHROME_HEIGHT) / self.zoom);
+        let (Some(n), Some(p)) = (button_number(button), &mut self.tabs[self.active].page) else { return };
+        p.mouse_up(x, y, n, keys);
+        self.pump(self.active);
+        self.redraw();
+    }
+
+    fn wheel(&mut self, dx: f32, dy: f32) {
+        let Some((x, y)) = self.page_mouse() else { return };
+        let keys = self.modifiers();
+        if let Some(p) = &mut self.tabs[self.active].page {
+            p.wheel(x, y, dx, dy, keys);
+        }
+        self.pump(self.active);
+        self.redraw();
     }
 
     fn scroll(&mut self, dx: f32, dy: f32) {
@@ -686,14 +818,23 @@ impl App {
         self.redraw();
     }
 
-    fn paste(&mut self) -> String {
+    fn clipboard(&mut self) -> Option<&mut arboard::Clipboard> {
         if self.clipboard.is_none() {
             self.clipboard = arboard::Clipboard::new().ok();
         }
-        self.clipboard.as_mut().and_then(|c| c.get_text().ok()).unwrap_or_default()
+        self.clipboard.as_mut()
+    }
+    fn copy(&mut self, text: String) {
+        if let Some(c) = self.clipboard().filter(|_| !text.is_empty()) {
+            let _ = c.set_text(text);
+        }
+    }
+    fn paste(&mut self) -> String {
+        self.clipboard().and_then(|c| c.get_text().ok()).unwrap_or_default()
     }
 
-    fn key(&mut self, key: &Key, text: Option<&str>, event_loop: &ActiveEventLoop) {
+    fn key(&mut self, event: &KeyEvent, event_loop: &ActiveEventLoop) {
+        let (key, text) = (&event.logical_key, event.text.as_deref());
         let (ctrl, shift, alt) =
             (self.modifiers.control_key(), self.modifiers.shift_key(), self.modifiers.alt_key());
         if ctrl && !alt {
@@ -705,33 +846,26 @@ impl App {
                     return self.redraw();
                 }
                 Key::Character(c) => {
+                    let editing = self.edit.is_some();
                     match c.to_lowercase().as_str() {
                         "t" => self.open_tab(None, true),
-                        "w" => self.close_tab(self.active, event_loop),
+                        "w" => return self.close_tab(self.active, event_loop),
                         "l" => self.start_editing(),
-                        "r" => self.reload(),
+                        "r" => self.reload(self.active),
                         "=" | "+" => self.set_zoom(self.zoom * 1.1),
                         "-" => self.set_zoom(self.zoom / 1.1),
                         "0" => self.set_zoom(1.0),
-                        "a" => {
-                            if let Some(e) = &mut self.edit {
-                                e.all_selected = true;
+                        "a" if editing => self.edit.iter_mut().for_each(|e| e.all_selected = true),
+                        "c" if editing => {
+                            if let Some(e) = self.edit.as_ref().filter(|e| e.all_selected) {
+                                self.copy(e.text.iter().collect());
                             }
                         }
-                        "c" => {
-                            let copied = self.edit.as_ref().filter(|e| e.all_selected).map(|e| e.text.iter().collect::<String>());
-                            if let Some(t) = copied {
-                                self.paste();
-                                if let Some(c) = &mut self.clipboard {
-                                    let _ = c.set_text(t);
-                                }
-                            }
-                        }
-                        "v" => {
+                        "v" if editing => {
                             let t = self.paste();
                             self.insert(t.trim());
                         }
-                        _ => {}
+                        c => return self.key_in_page(event, c),
                     }
                     return self.redraw();
                 }
@@ -740,33 +874,54 @@ impl App {
         }
         if alt {
             match key {
-                Key::Named(NamedKey::ArrowLeft) => return self.go(-1),
-                Key::Named(NamedKey::ArrowRight) => return self.go(1),
+                Key::Named(NamedKey::ArrowLeft) => return self.go(self.active, -1),
+                Key::Named(NamedKey::ArrowRight) => return self.go(self.active, 1),
                 _ => {}
             }
         }
         if *key == Key::Named(NamedKey::F5) {
-            return self.reload();
+            return self.reload(self.active);
         }
         if self.edit.is_some() {
             self.key_in_address_bar(key, text);
             return self.redraw();
         }
-        let v = self.viewport();
-        let Some(p) = &mut self.tabs[self.active].page else { return };
-        if p.has_focus() {
-            match key {
-                Key::Named(NamedKey::Enter) => {
-                    let a = p.enter();
-                    return self.act(a);
+        self.key_in_page(event, "");
+    }
+
+    /// Gives a key to the page, and does what is left to do with it.
+    /// `shortcut` is the letter pressed with Ctrl.
+    fn key_in_page(&mut self, event: &KeyEvent, shortcut: &str) {
+        let keys = self.modifiers();
+        let i = self.active;
+        let Some(p) = &mut self.tabs[i].page else { return };
+        let used = p.key_down(&page_key(event, keys), keys);
+        if !used {
+            match shortcut {
+                "c" | "x" => {
+                    let t = p.selected_text();
+                    if shortcut == "x" && !t.is_empty() {
+                        p.cut();
+                    }
+                    self.copy(t);
                 }
-                Key::Named(NamedKey::Backspace) => p.backspace(),
-                Key::Named(NamedKey::Escape) => p.blur(),
-                _ => p.type_text(text.unwrap_or("")),
+                "v" => {
+                    let t = self.paste();
+                    if let Some(p) = &mut self.tabs[i].page {
+                        p.paste(&t);
+                    }
+                }
+                _ if keys.ctrl || keys.alt || p.is_editing() => {}
+                _ => self.scroll_by_key(&event.logical_key, keys.shift),
             }
-            return self.redraw();
         }
-        let page_step = v.height * 0.875;
+        self.pump(i);
+        self.redraw();
+    }
+
+    fn scroll_by_key(&mut self, key: &Key, shift: bool) {
+        let page_step = self.viewport().height * 0.875;
+        let Some(p) = &mut self.tabs[self.active].page else { return };
         let max = p.max_scroll().1;
         match key {
             Key::Named(NamedKey::ArrowDown) => self.scroll(0.0, 40.0),
@@ -778,12 +933,11 @@ impl App {
             Key::Named(NamedKey::Space) => self.scroll(0.0, if shift { -page_step } else { page_step }),
             Key::Named(NamedKey::Home) => p.scroll_to(0.0, 0.0),
             Key::Named(NamedKey::End) => p.scroll_to(0.0, max),
-            _ => return,
+            _ => {}
         }
-        self.redraw();
     }
 
-    /// Inserts text into the address bar or the focused field.
+    /// Inserts text into the address bar.
     fn insert(&mut self, text: &str) {
         if let Some(e) = &mut self.edit {
             if e.all_selected {
@@ -795,8 +949,6 @@ impl App {
                 e.text.insert(e.caret, c);
                 e.caret += 1;
             }
-        } else if let Some(p) = &mut self.tabs[self.active].page {
-            p.type_text(text);
         }
     }
 
@@ -831,7 +983,57 @@ impl App {
     }
 }
 
+/// The number that scripts know a mouse button by.
+fn button_number(b: MouseButton) -> Option<i32> {
+    match b {
+        MouseButton::Left => Some(0),
+        MouseButton::Middle => Some(1),
+        MouseButton::Right => Some(2),
+        _ => None,
+    }
+}
+
+/// A key with the names that the web has for it.
+fn page_key(e: &KeyEvent, keys: Modifiers) -> PageKey {
+    let key = match &e.logical_key {
+        Key::Named(NamedKey::Space) => " ".to_string(),
+        Key::Named(NamedKey::Super) => "Meta".to_string(),
+        Key::Named(n) => format!("{n:?}"),
+        Key::Character(c) => c.to_string(),
+        Key::Dead(_) => "Dead".to_string(),
+        Key::Unidentified(_) => "Unidentified".to_string(),
+    };
+    let code = match e.physical_key {
+        PhysicalKey::Code(KeyCode::SuperLeft) => "MetaLeft".to_string(),
+        PhysicalKey::Code(KeyCode::SuperRight) => "MetaRight".to_string(),
+        PhysicalKey::Code(c) => format!("{c:?}"),
+        PhysicalKey::Unidentified(_) => String::new(),
+    };
+    let text = e.text.as_ref().filter(|t| (!keys.ctrl || keys.alt) && !t.chars().any(char::is_control));
+    PageKey { key, code, text: text.map(|t| t.to_string()), repeat: e.repeat }
+}
+
 impl ApplicationHandler<Reply> for App {
+    /// Runs the pages between events, and sleeps until they need it again.
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        for i in 0..self.tabs.len() {
+            if i < self.tabs.len() {
+                self.pump(i);
+            }
+        }
+        for id in std::mem::take(&mut self.closing) {
+            if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
+                self.close_tab(i, event_loop);
+            }
+        }
+        let wake = self.tabs.iter().flat_map(|t| t.page.iter().chain(&t.incoming)).filter_map(|p| p.next_wake()).min();
+        event_loop.set_control_flow(match wake {
+            // Input goes first even if a page always has something to do.
+            Some(w) => ControlFlow::WaitUntil(w.max(Instant::now() + Duration::from_millis(1))),
+            None => ControlFlow::Wait,
+        });
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -888,15 +1090,7 @@ impl ApplicationHandler<Reply> for App {
                 self.pointer_moved();
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button, .. } => self.pressed(button, event_loop),
-            WindowEvent::MouseInput { state: ElementState::Released, .. } => {
-                self.dragging = None;
-                if let Some(p) = &mut self.tabs[self.active].page {
-                    p.press(false);
-                    if p.needs_update() {
-                        self.redraw();
-                    }
-                }
-            }
+            WindowEvent::MouseInput { state: ElementState::Released, button, .. } => self.released(button),
             WindowEvent::MouseWheel { delta, .. } => {
                 let (dx, dy) = match delta {
                     MouseScrollDelta::LineDelta(x, y) => (x * 100.0, y * 100.0),
@@ -905,13 +1099,17 @@ impl ApplicationHandler<Reply> for App {
                 if self.modifiers.control_key() {
                     self.set_zoom(self.zoom * if dy > 0.0 { 1.1 } else { 1.0 / 1.1 });
                 } else if self.modifiers.shift_key() {
-                    self.scroll(-dy, -dx);
+                    self.wheel(-dy, -dx);
                 } else {
-                    self.scroll(-dx, -dy);
+                    self.wheel(-dx, -dy);
                 }
             }
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                self.key(&event.logical_key, event.text.as_deref(), event_loop);
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => self.key(&event, event_loop),
+            WindowEvent::KeyboardInput { event, .. } => {
+                let keys = self.modifiers();
+                if let Some(p) = self.tabs[self.active].page.as_mut().filter(|_| self.edit.is_none()) {
+                    p.key_up(&page_key(&event, keys), keys);
+                }
             }
             _ => {}
         }

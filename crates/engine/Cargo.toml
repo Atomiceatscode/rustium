@@ -13,4 +13,6 @@ rustium-js.workspace = true
 rustium-layout.workspace = true
 rustium-paint.workspace = true
 rustium-net.workspace = true
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+encoding_rs = "0.8"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }

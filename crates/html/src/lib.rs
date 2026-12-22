@@ -6,6 +6,7 @@ mod quirks;
 pub mod select;
 pub mod tokenizer;
 mod tree_builder;
+pub mod xml;
 
 use rustium_dom::{Attribute, Document, Namespace, NodeId};
 pub use tree_builder::{Options, Step, TreeBuilder};

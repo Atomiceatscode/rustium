@@ -23,7 +23,16 @@ dialog {
   position: absolute; inset-inline: 0; width: fit-content; height: fit-content;
   margin: auto; border: solid; padding: 1em; background-color: white; color: black;
 }
+dialog:modal {
+  position: fixed; inset-block: 0; overflow: auto; z-index: 2147483647;
+  max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em);
+  box-shadow: 0 0 0 200vmax rgba(0, 0, 0, 0.1);
+}
 [popover]:not(:popover-open) { display: none; }
+[popover] {
+  position: fixed; inset: 0; width: fit-content; height: fit-content; margin: auto;
+  border: solid; padding: 0.25em; overflow: auto; color: black; background-color: white; z-index: 2147483647;
+}
 slot { display: contents; }
 
 cite, dfn, em, i, var { font-style: italic; }

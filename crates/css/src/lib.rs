@@ -2,6 +2,7 @@
 
 mod cascade;
 mod hints;
+pub mod cssom;
 pub mod media;
 pub mod parser;
 pub mod properties;

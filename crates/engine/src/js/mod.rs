@@ -1,0 +1,666 @@
+//! The web platform's interfaces for scripts.
+
+pub mod classes;
+mod collection;
+mod css;
+mod custom;
+mod event;
+mod geometry;
+mod html;
+mod node;
+mod range;
+mod window;
+
+use crate::core::{After, Core, Task};
+use crate::script;
+use classes as c;
+use rustium_dom::{Document, Namespace, NodeData, NodeId};
+use rustium_js::heap::*;
+use rustium_js::string::Str;
+use rustium_js::vm::*;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+pub(crate) use event::{field, fire, fire_simple, is_listened, new_event, report, EventData, Target};
+pub(crate) use html::{is_focusable, labeled_control, select_index, selected_index, set_checked};
+pub(crate) use geometry::{scroll_into_view, Align};
+pub(crate) use node::{byte_at, units};
+pub(crate) use window::{enter, fetched, go_to, is_busy, next_wake, restore, tick, Timers};
+
+/// How a property reflects a content attribute.
+#[derive(Clone, Copy)]
+pub(crate) enum Reflect {
+    Text,
+    /// `null` when the attribute is missing.
+    Nullable,
+    Flag,
+    Int(i32),
+    /// A number that is not negative.
+    Count(i32),
+    Float(f64),
+    Url,
+    /// Known keywords, then what a missing and an invalid value mean.
+    Keyword(&'static [&'static str], &'static str, &'static str),
+}
+
+/// A member of an interface.
+pub(crate) enum M {
+    Get(&'static str, Native),
+    GetSet(&'static str, Native, Native),
+    /// A method with the number of arguments it insists on.
+    Fn(&'static str, u8, Native),
+    Static(&'static str, u8, Native),
+    Const(&'static str, i32),
+    /// Name of the property and of the attribute.
+    Attr(&'static str, &'static str, Reflect),
+}
+
+/// The members of a class, with its constructor and the arguments that takes.
+pub(crate) struct Def {
+    pub class: u32,
+    pub ctor: Option<(u8, Native)>,
+    pub members: &'static [M],
+}
+
+/// What the bindings remember.
+#[derive(Default)]
+pub(crate) struct Js {
+    pub protos: Vec<ObjId>,
+    pub ctors: Vec<ObjId>,
+    pub wrappers: Vec<Option<ObjId>>,
+    /// Objects that a property returns every time, by owner and purpose.
+    pub same: HashMap<(u32, u8), ObjId>,
+    pub reflected: Vec<(&'static str, Reflect)>,
+    pub custom: custom::Registry,
+    pub timers: Timers,
+    pub scripts: script::Scripts,
+    /// Event types that anyone has ever listened for.
+    pub listened: std::collections::HashSet<Str>,
+    /// Functions of the self-hosted part, by name.
+    pub hosted: HashMap<&'static str, Value>,
+    /// Callbacks of requests by number.
+    pub fetches: HashMap<u32, Value>,
+    pub next_id: u32,
+    pub observers_queued: bool,
+    /// The event that listeners are handling, for `window.event`.
+    pub event: Value,
+    pub depth: u32,
+    pub selection: Option<ObjId>,
+    pub selection_backwards: bool,
+    /// Private symbols for hidden properties of errors.
+    pub name_key: Option<SymId>,
+    pub message_key: Option<SymId>,
+    /// An error is being reported, whose handlers must not cause more.
+    pub reporting: bool,
+    /// Objects for attributes, by element, namespace and name.
+    pub attributes: HashMap<(u32, Namespace, String), ObjId>,
+    /// Elements by the names that the window has for them, for a version of
+    /// the document.
+    pub names: (u64, HashMap<String, Vec<NodeId>>),
+    pub selectors: HashMap<String, Rc<Vec<rustium_css::selector::Selector>>>,
+    pub style_names: HashMap<rustium_js::atoms::Atom, Option<&'static str>>,
+}
+
+pub(crate) fn core(vm: &mut Vm) -> &mut Core {
+    vm.host.as_mut().and_then(|h| h.downcast_mut::<Core>()).expect("the page belongs to its scripts")
+}
+pub(crate) fn core_ref(vm: &Vm) -> &Core {
+    vm.host.as_ref().and_then(|h| h.downcast_ref::<Core>()).expect("the page belongs to its scripts")
+}
+pub(crate) fn js(vm: &mut Vm) -> &mut Js {
+    &mut core(vm).js
+}
+
+/// The embedder's part of an object.
+pub(crate) fn host_object(vm: &Vm, v: Value) -> Option<&HostObject> {
+    match &vm.heap[v.as_obj()?].kind {
+        Kind::Platform(h) | Kind::Host(h) => Some(h),
+        _ => None,
+    }
+}
+pub(crate) fn host_data<T: HostData>(vm: &mut Vm, v: Value) -> Res<Rc<T>> {
+    match host_object(vm, v).and_then(|h| h.get::<T>()) {
+        Some(d) => Ok(d),
+        None => Err(illegal(vm)),
+    }
+}
+pub(crate) fn illegal(vm: &mut Vm) -> Value {
+    vm.type_error("Illegal invocation")
+}
+
+pub(crate) fn as_node(vm: &Vm, v: Value) -> Option<NodeId> {
+    host_object(vm, v).filter(|h| c::is_node(h.class) && h.class != c::ATTR).map(|h| NodeId(h.id as u32))
+}
+/// The node that a method is called on.
+pub(crate) fn node(vm: &mut Vm, v: Value) -> Res<NodeId> {
+    match as_node(vm, v) {
+        Some(n) => Ok(n),
+        // Functions called without an object belong to the window.
+        None => Err(illegal(vm)),
+    }
+}
+/// The element that a method is called on.
+pub(crate) fn element(vm: &mut Vm, v: Value) -> Res<NodeId> {
+    let n = node(vm, v)?;
+    if core(vm).doc.element(n).is_none() {
+        return Err(illegal(vm));
+    }
+    Ok(n)
+}
+/// An argument that has to be a node.
+pub(crate) fn node_arg(vm: &mut Vm, args: &[Value], i: usize) -> Res<NodeId> {
+    match as_node(vm, arg(args, i)) {
+        Some(n) => Ok(n),
+        None => Err(wrong_type(vm, i, "Node")),
+    }
+}
+pub(crate) fn optional_node(vm: &mut Vm, args: &[Value], i: usize) -> Res<Option<NodeId>> {
+    if arg(args, i).is_nullish() {
+        return Ok(None);
+    }
+    node_arg(vm, args, i).map(Some)
+}
+/// The error for an argument that is not of an interface type.
+pub(crate) fn wrong_type(vm: &mut Vm, i: usize, ty: &str) -> Value {
+    let what = call_context(vm);
+    vm.type_error(format!("{what}: parameter {} is not of type '{ty}'.", i + 1))
+}
+/// "Failed to execute 'x' on 'Y'", for the running function.
+pub(crate) fn call_context(vm: &mut Vm) -> String {
+    let f = vm.callee;
+    let owner = match &vm.heap[f].kind {
+        Kind::Native(n) => n.owner,
+        _ => "",
+    };
+    let name = vm.function_name(f).to_string();
+    match name.split_once(' ') {
+        Some(("get", p)) => format!("Failed to read the '{p}' property from '{owner}'"),
+        Some(("set", p)) => format!("Failed to set the '{p}' property on '{owner}'"),
+        _ if vm.new_target.as_obj().is_some() => format!("Failed to construct '{name}'"),
+        _ if owner.is_empty() => format!("Failed to execute '{name}'"),
+        _ => format!("Failed to execute '{name}' on '{owner}'"),
+    }
+}
+
+/// The text of an argument; missing ones are "undefined".
+pub(crate) fn text(vm: &mut Vm, args: &[Value], i: usize) -> Res<String> {
+    vm.to_text(arg(args, i))
+}
+/// An argument that is `null` or a string.
+pub(crate) fn nullable_text(vm: &mut Vm, args: &[Value], i: usize) -> Res<Option<String>> {
+    match arg(args, i) {
+        Value::Null | Value::Undefined => Ok(None),
+        v => vm.to_text(v).map(Some),
+    }
+}
+/// An argument where `null` means the empty string.
+pub(crate) fn text_or_empty(vm: &mut Vm, args: &[Value], i: usize) -> Res<String> {
+    match arg(args, i) {
+        Value::Null => Ok(String::new()),
+        v => vm.to_text(v),
+    }
+}
+pub(crate) fn number(vm: &mut Vm, args: &[Value], i: usize) -> Res<f64> {
+    vm.to_number(arg(args, i))
+}
+/// A member of a dictionary, `undefined` if there is no dictionary.
+pub(crate) fn member(vm: &mut Vm, dict: Value, name: &str) -> Res {
+    match dict {
+        Value::Obj(o) => {
+            let key = vm.heap.key(name);
+            vm.get(o, key)
+        }
+        _ => Ok(Value::Undefined),
+    }
+}
+pub(crate) fn flag(vm: &mut Vm, dict: Value, name: &str) -> Res<bool> {
+    let v = member(vm, dict, name)?;
+    Ok(vm.truthy(v))
+}
+
+pub(crate) fn string(vm: &mut Vm, s: impl Into<Str>) -> Res {
+    Ok(vm.new_str(s))
+}
+pub(crate) fn nullable_string(vm: &mut Vm, s: Option<String>) -> Res {
+    Ok(match s {
+        Some(s) => vm.new_str(s),
+        None => Value::Null,
+    })
+}
+
+/// A `DOMException`.
+pub(crate) fn dom_error(vm: &mut Vm, name: &str, message: impl Into<String>) -> Value {
+    let proto = js(vm).protos[c::DOM_EXCEPTION as usize];
+    let mark = vm.mark();
+    let message: String = message.into();
+    let o = vm.error_object(proto, None);
+    vm.keep(Value::Obj(o));
+    let trace = vm.trace(format!("{name}: {message}").as_str().into());
+    vm.heap[o].kind = Kind::Error(Some(Rc::new(trace)));
+    let (n, m) = (vm.new_str(name), vm.new_str(message));
+    let (name_key, message_key) = (js(vm).name_key, js(vm).message_key);
+    for (k, v) in [(name_key, n), (message_key, m)] {
+        if let Some(k) = k {
+            vm.put(o, PropKey::Sym(k), v, W);
+        }
+    }
+    vm.release(mark);
+    vm.keep(Value::Obj(o));
+    Value::Obj(o)
+}
+/// A `DOMException` that says which call failed.
+pub(crate) fn failed(vm: &mut Vm, name: &str, message: &str) -> Value {
+    let what = call_context(vm);
+    dom_error(vm, name, format!("{what}: {message}"))
+}
+
+/// A new object of a class.
+pub(crate) fn new_object(vm: &mut Vm, class: u32, id: u64, data: Option<Rc<dyn HostData>>) -> ObjId {
+    let proto = js(vm).protos[class as usize];
+    let o = vm.new_with(Some(proto), Kind::Platform(HostObject { class, id, data }));
+    vm.keep(Value::Obj(o));
+    o
+}
+/// A new object whose properties can come from `hooks`.
+pub(crate) fn new_exotic(vm: &mut Vm, class: u32, id: u64, data: Option<Rc<dyn HostData>>) -> ObjId {
+    let proto = js(vm).protos[class as usize];
+    let o = vm.new_with(Some(proto), Kind::Host(HostObject { class, id, data }));
+    vm.keep(Value::Obj(o));
+    o
+}
+/// The object for `new C()`, which may be a subclass.
+pub(crate) fn construct(vm: &mut Vm, class: u32, id: u64, data: Option<Rc<dyn HostData>>) -> Res {
+    let Value::Obj(target) = vm.new_target else {
+        let name = c::CLASSES[class as usize].0;
+        return Err(vm.type_error(format!(
+            "Failed to construct '{name}': Please use the 'new' operator, this DOM object constructor cannot be called as a function."
+        )));
+    };
+    let key = vm.heap.key("prototype");
+    let proto = match vm.get(target, key)? {
+        Value::Obj(p) => p,
+        _ => js(vm).protos[class as usize],
+    };
+    Ok(Value::Obj(vm.new_with(Some(proto), Kind::Platform(HostObject { class, id, data }))))
+}
+
+/// An object that `owner` returns every time it is asked.
+pub(crate) fn same(vm: &mut Vm, owner: NodeId, purpose: u8, make: impl FnOnce(&mut Vm) -> ObjId) -> Value {
+    if let Some(&o) = js(vm).same.get(&(owner.0, purpose)) {
+        return Value::Obj(o);
+    }
+    let o = make(vm);
+    js(vm).same.insert((owner.0, purpose), o);
+    Value::Obj(o)
+}
+
+/// The class of a node.
+fn class_of(core: &Core, n: NodeId) -> u32 {
+    match &core.doc.node(n).data {
+        NodeData::Document if n == Document::ROOT => c::HTML_DOCUMENT,
+        NodeData::Document => {
+            if core.xml_documents.contains(&n) {
+                c::XML_DOCUMENT
+            } else {
+                c::HTML_DOCUMENT
+            }
+        }
+        NodeData::Fragment => c::DOCUMENT_FRAGMENT,
+        NodeData::Shadow(_) => c::SHADOW_ROOT,
+        NodeData::Doctype { .. } => c::DOCUMENT_TYPE,
+        NodeData::Text(_) => c::TEXT,
+        NodeData::Comment(_) => c::COMMENT,
+        NodeData::ProcessingInstruction { .. } => c::PROCESSING_INSTRUCTION,
+        NodeData::Element(e) => match e.ns {
+            Namespace::Html => c::html_class(&e.name),
+            Namespace::Svg => c::svg_class(&e.name),
+            Namespace::MathMl => c::MATHML_ELEMENT,
+            _ => c::ELEMENT,
+        },
+    }
+}
+
+/// The object that stands for a node.
+pub(crate) fn wrap(vm: &mut Vm, n: NodeId) -> Value {
+    let i = n.0 as usize;
+    if let Some(Some(o)) = js(vm).wrappers.get(i) {
+        return Value::Obj(*o);
+    }
+    let class = class_of(core(vm), n);
+    // These have properties for their controls.
+    let make = if matches!(class, c::HTML_FORM | c::HTML_SELECT) { new_exotic } else { new_object };
+    let o = make(vm, class, n.0 as u64, None);
+    set_wrapper(vm, n, o);
+    Value::Obj(o)
+}
+pub(crate) fn set_wrapper(vm: &mut Vm, n: NodeId, o: ObjId) {
+    let w = &mut js(vm).wrappers;
+    if w.len() <= n.0 as usize {
+        w.resize(n.0 as usize + 1, None);
+    }
+    w[n.0 as usize] = Some(o);
+}
+pub(crate) fn wrap_opt(vm: &mut Vm, n: Option<NodeId>) -> Value {
+    n.map_or(Value::Null, |n| wrap(vm, n))
+}
+pub(crate) fn wrap_all(vm: &mut Vm, nodes: &[NodeId]) -> Vec<Value> {
+    nodes.iter().map(|&n| wrap(vm, n)).collect()
+}
+
+/// Calls a function of the self-hosted part.
+pub(crate) fn hosted(vm: &mut Vm, name: &str, args: &[Value]) -> Res {
+    match js(vm).hosted.get(name).copied() {
+        Some(f) => vm.call(f, Value::Undefined, args),
+        None => Err(vm.type_error(format!("{name} is not available"))),
+    }
+}
+
+/// Does what changes of the document have caused: running scripts, custom
+/// element reactions, notifying observers.
+pub(crate) fn settle(vm: &mut Vm) {
+    // What scripts cause in turn is done before they go on.
+    while !core(vm).after.is_empty() {
+        for a in std::mem::take(&mut core(vm).after) {
+            match a {
+                After::Script(n) => script::prepare(vm, n),
+                After::Handler(n, name) => event::attribute_handler(vm, n, &name),
+                After::Connected(n) => custom::connected(vm, n),
+                After::Disconnected(n) => custom::disconnected(vm, n),
+                After::Attribute { node, name, ns, old, new } => custom::attribute(vm, node, &name, ns, old, new),
+                After::Observers => queue_observers(vm),
+            }
+        }
+    }
+}
+
+fn queue_observers(vm: &mut Vm) {
+    if std::mem::replace(&mut js(vm).observers_queued, true) {
+        return;
+    }
+    fn deliver(vm: &mut Vm, _: Value, _: &[Value]) -> Res {
+        js(vm).observers_queued = false;
+        let mut waiting = Vec::new();
+        for (&id, o) in &mut core(vm).observers {
+            o.targets.retain(|t| !t.2);
+            if !o.records.is_empty() {
+                waiting.push(id);
+            }
+        }
+        for id in waiting {
+            if let Err(e) = hosted(vm, "deliverMutations", &[Value::Num(id as f64)]) {
+                report(vm, e);
+            }
+        }
+        Ok(Value::Undefined)
+    }
+    let f = vm.new_native("", 0, deliver);
+    vm.jobs.push_back(Job::Call(Value::Obj(f), Vec::new()));
+}
+
+/// Calls back into a script, reports what it throws, and lets promises
+/// react if nothing else is running.
+pub(crate) fn callback(vm: &mut Vm, f: Value, this: Value, args: &[Value]) -> Option<Value> {
+    let r = match vm.call(f, this, args) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            report(vm, e);
+            None
+        }
+    };
+    checkpoint(vm);
+    r
+}
+
+/// Performs a microtask checkpoint, unless a script is running.
+pub(crate) fn checkpoint(vm: &mut Vm) {
+    if !vm.is_idle() || js(vm).depth > 0 {
+        return;
+    }
+    js(vm).depth += 1;
+    settle(vm);
+    vm.run_jobs();
+    js(vm).depth -= 1;
+    for e in std::mem::take(&mut vm.uncaught) {
+        report(vm, e);
+    }
+    for p in std::mem::take(&mut vm.unhandled) {
+        let Some(promise) = vm.promise(p).filter(|p| !p.handled) else { continue };
+        let reason = promise.value;
+        window::unhandled_rejection(vm, p, reason);
+    }
+}
+
+fn illegal_constructor(vm: &mut Vm, _: Value, _: &[Value]) -> Res {
+    Err(vm.type_error("Illegal constructor"))
+}
+
+fn get_reflected(vm: &mut Vm, this: Value, _: &[Value]) -> Res {
+    let n = element(vm, this)?;
+    let Value::Num(i) = vm.captured(0) else { return Ok(Value::Undefined) };
+    let core = core(vm);
+    let (name, how) = core.js.reflected[i as usize];
+    let v = core.doc.attr(n, name);
+    Ok(match how {
+        Reflect::Flag => Value::Bool(v.is_some()),
+        Reflect::Int(d) => Value::Num(v.and_then(html::parse_int).unwrap_or(d) as f64),
+        Reflect::Count(d) => Value::Num(v.and_then(html::parse_int).filter(|i| *i >= 0).unwrap_or(d) as f64),
+        Reflect::Float(d) => Value::Num(v.and_then(html::parse_float).unwrap_or(d)),
+        Reflect::Text => {
+            let v = v.unwrap_or("").to_string();
+            vm.new_str(v)
+        }
+        Reflect::Nullable => {
+            let v = v.map(str::to_string);
+            return nullable_string(vm, v);
+        }
+        Reflect::Url => {
+            let v = v.unwrap_or("");
+            let url = if name == "action" || name == "formaction" {
+                if v.is_empty() { core.url.to_string() } else { core.base.join(v).map_or(v.to_string(), |u| u.to_string()) }
+            } else if core.doc.attr(n, name).is_none() {
+                String::new()
+            } else {
+                core.base.join(v).map_or(v.to_string(), |u| u.to_string())
+            };
+            vm.new_str(url)
+        }
+        Reflect::Keyword(known, missing, invalid) => {
+            let k = match v {
+                None => missing,
+                Some(v) => known.iter().find(|k| k.eq_ignore_ascii_case(v)).copied().unwrap_or(invalid),
+            };
+            vm.new_str(k)
+        }
+    })
+}
+
+fn set_reflected(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
+    let n = element(vm, this)?;
+    let Value::Num(i) = vm.captured(0) else { return Ok(Value::Undefined) };
+    let (name, how) = js(vm).reflected[i as usize];
+    let v = arg(args, 0);
+    let value = match how {
+        Reflect::Flag => vm.truthy(v).then(String::new),
+        Reflect::Int(_) => Some(vm.to_int32(v)?.to_string()),
+        Reflect::Count(d) => {
+            let n = vm.to_uint32(v)?;
+            Some(if n > i32::MAX as u32 { d.to_string() } else { n.to_string() })
+        }
+        Reflect::Float(_) => Some(rustium_js::number::to_string(vm.to_number(v)?)),
+        Reflect::Nullable if v.is_nullish() => None,
+        _ => Some(vm.to_text(v)?),
+    };
+    match value {
+        Some(v) => core(vm).set_attribute(n, name, &v),
+        None => drop(core(vm).remove_attribute(n, Namespace::Null, name)),
+    }
+    settle(vm);
+    Ok(Value::Undefined)
+}
+
+pub(crate) fn define(vm: &mut Vm, o: ObjId, owner: &'static str, members: &'static [M], ctor: Option<ObjId>) {
+    let native = |vm: &mut Vm, name: String, required: u8, f: Native| {
+        let m = vm.new_native(name.as_str(), required as u32, f);
+        if let Kind::Native(n) = &mut vm.heap[m].kind {
+            (n.owner, n.required) = (owner, required);
+        }
+        Value::Obj(m)
+    };
+    for m in members {
+        match *m {
+            M::Get(name, get) => {
+                let g = native(vm, format!("get {name}"), 0, get);
+                let v = vm.accessor(g, Value::Undefined);
+                let key = vm.heap.key(name);
+                vm.put(o, key, v, E | C | ACCESSOR);
+            }
+            M::GetSet(name, get, set) => {
+                let g = native(vm, format!("get {name}"), 0, get);
+                let s = native(vm, format!("set {name}"), 1, set);
+                let v = vm.accessor(g, s);
+                let key = vm.heap.key(name);
+                vm.put(o, key, v, E | C | ACCESSOR);
+            }
+            M::Attr(name, attribute, how) => {
+                let i = js(vm).reflected.len() as f64;
+                js(vm).reflected.push((attribute, how));
+                let g = native(vm, format!("get {name}"), 0, get_reflected);
+                let s = native(vm, format!("set {name}"), 1, set_reflected);
+                for f in [g, s] {
+                    if let Some(Kind::Native(n)) = f.as_obj().map(|f| &mut vm.heap[f].kind) {
+                        n.data.push(Value::Num(i));
+                    }
+                }
+                let v = vm.accessor(g, s);
+                let key = vm.heap.key(name);
+                vm.put(o, key, v, E | C | ACCESSOR);
+            }
+            M::Fn(name, required, f) => {
+                let f = native(vm, name.to_string(), required, f);
+                let key = vm.heap.key(name);
+                vm.put(o, key, f, WEC);
+            }
+            M::Static(name, required, f) => {
+                let f = native(vm, name.to_string(), required, f);
+                let key = vm.heap.key(name);
+                vm.put(ctor.unwrap_or(o), key, f, WEC);
+            }
+            M::Const(name, v) => {
+                for o in [Some(o), ctor].into_iter().flatten() {
+                    vm.constant(o, name, Value::Num(v as f64), E);
+                }
+            }
+        }
+    }
+}
+
+const BOOT: &str = concat!(
+    include_str!("boot/0-tools.js"),
+    include_str!("boot/1-fetch.js"),
+    include_str!("boot/2-window.js"),
+    include_str!("boot/3-dom.js"),
+);
+
+/// Gives a new world the interfaces of the web.
+pub(crate) fn install(vm: &mut Vm) {
+    vm.hooks.trace = Some(trace);
+    vm.hooks.get_own = Some(collection::get_own);
+    vm.hooks.set = Some(collection::set);
+    vm.hooks.delete = Some(collection::delete);
+    vm.hooks.own_keys = Some(collection::own_keys);
+    vm.hooks.import = Some(script::import);
+    vm.hooks.import_meta = Some(script::import_meta);
+    let (n, m) = (vm.heap.new_symbol(Some("name".into()), true), vm.heap.new_symbol(Some("message".into()), true));
+    (js(vm).name_key, js(vm).message_key) = (Some(n), Some(m));
+
+    let object = vm.p(P::Object);
+    let function = vm.p(P::Function);
+    let mut defs: HashMap<u32, Vec<&'static Def>> = HashMap::new();
+    let all = [event::DEFS, node::DEFS, html::DEFS, collection::DEFS, css::DEFS, geometry::DEFS, range::DEFS, window::DEFS];
+    for d in all.into_iter().flatten() {
+        defs.entry(d.class).or_default().push(d);
+    }
+    js(vm).protos = vec![object];
+    js(vm).ctors = vec![function];
+    let global = vm.global;
+    for (i, &(name, parent)) in c::CLASSES.iter().enumerate().skip(1) {
+        let i = i as u32;
+        let parent_proto = match i {
+            c::DOM_EXCEPTION => vm.p(P::Error),
+            _ => js(vm).protos[parent as usize],
+        };
+        let parent_ctor = js(vm).ctors[parent as usize];
+        let proto = vm.new_with(Some(parent_proto), Kind::Ordinary);
+        let own = defs.remove(&i).unwrap_or_default();
+        let (required, f) = match own.iter().find_map(|d| d.ctor) {
+            Some(x) => x,
+            None if c::is_event(i) => (1, event::construct as Native),
+            None if c::is_a(i, c::HTML_ELEMENT) => (0, custom::construct as Native),
+            None => (0, illegal_constructor as Native),
+        };
+        let ctor = vm.new_native_with(name, required as u32, f, vec![Value::Num(i as f64)], true);
+        if let Kind::Native(n) = &mut vm.heap[ctor].kind {
+            n.required = required;
+        }
+        vm.force_proto(ctor, Some(parent_ctor));
+        js(vm).protos.push(proto);
+        js(vm).ctors.push(ctor);
+        vm.link_class(ctor, proto);
+        vm.constant(global, name, ctor, WC);
+        for d in own {
+            define(vm, proto, name, d.members, Some(ctor));
+        }
+        vm.tag(proto, name);
+    }
+    event::install(vm);
+    node::install(vm);
+    html::install(vm);
+    collection::install(vm);
+    window::install(vm);
+    let natives = vm.new_object();
+    vm.permanent.push(Value::Obj(natives));
+    window::natives(vm, natives);
+    css::natives(vm, natives);
+    geometry::natives(vm, natives);
+    match vm.run_script(BOOT, "internal:boot.js") {
+        Ok(boot) => {
+            let g = Value::Obj(vm.global);
+            if let Err(e) = vm.call(boot, Value::Undefined, &[Value::Obj(natives), g]) {
+                let e = vm.error_text(e);
+                eprintln!("rustium: the web interfaces failed to start: {e}");
+            }
+        }
+        Err(e) => {
+            let e = vm.error_text(e);
+            eprintln!("rustium: the web interfaces failed to start: {e}");
+        }
+    }
+    vm.release(0);
+}
+
+/// What the bindings keep alive.
+fn trace(vm: &Vm, out: &mut Vec<Value>) {
+    let Some(core) = vm.host.as_ref().and_then(|h| h.downcast_ref::<Core>()) else { return };
+    let js = &core.js;
+    out.extend(js.protos.iter().chain(&js.ctors).map(|&o| Value::Obj(o)));
+    out.extend(js.wrappers.iter().flatten().map(|&o| Value::Obj(o)));
+    out.extend(js.same.values().map(|&o| Value::Obj(o)));
+    out.extend(js.hosted.values().chain(js.fetches.values()).copied());
+    out.push(js.event);
+    out.extend(js.selection.map(Value::Obj));
+    out.extend(js.attributes.values().map(|&o| Value::Obj(o)));
+    js.custom.trace(out);
+    js.scripts.trace(out);
+    js.timers.trace(out);
+}
+
+/// Runs a task from the event loop.
+pub(crate) fn run_task(vm: &mut Vm, t: Task) {
+    match t {
+        Task::Event { target, kind, bubbles } => {
+            let target = target.map_or(Target::Window, Target::Node);
+            fire_simple(vm, target, kind, bubbles, false);
+        }
+    }
+    checkpoint(vm);
+}

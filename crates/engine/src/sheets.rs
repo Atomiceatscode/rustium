@@ -117,6 +117,28 @@ impl Core {
         out
     }
 
+    /// Gives the shadow trees their own sheets.
+    pub(crate) fn add_shadow_sheets(&self, stylist: &mut rustium_css::Stylist) {
+        if !self.doc.has_shadow {
+            return;
+        }
+        // Trees of the same kind of component often share their sheets.
+        let mut groups: Vec<(Vec<usize>, Vec<NodeId>)> = Vec::new();
+        for n in self.everything_in(Document::ROOT) {
+            if self.doc.shadow(n).is_none() {
+                continue;
+            }
+            let order = self.sheet_order(n);
+            match groups.iter_mut().find(|g| g.0 == order) {
+                Some(g) => g.1.push(n),
+                None => groups.push((order, vec![n])),
+            }
+        }
+        for (_, roots) in groups {
+            stylist.set_shadow_sheets(&roots, &self.sheets_of(roots[0]));
+        }
+    }
+
     /// Looks again at a `<style>` or `<link>` element that has changed.
     pub(crate) fn refresh_sheet(&mut self, n: NodeId) {
         let had = self.sheet_of.remove(&n);

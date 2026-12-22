@@ -1,0 +1,340 @@
+//! The interfaces that scripts see, with what each inherits from.
+
+macro_rules! classes {
+    ($($id:ident $name:literal $parent:ident,)*) => {
+        #[allow(non_camel_case_types, clippy::upper_case_acronyms, dead_code)]
+        #[repr(u32)]
+        enum Index { NONE, $($id),* }
+        $(#[allow(dead_code)] pub const $id: u32 = Index::$id as u32;)*
+        const NONE: u32 = 0;
+        /// Names and parents by class number.
+        pub const CLASSES: &[(&str, u32)] = &[("", NONE), $(($name, $parent)),*];
+    };
+}
+
+classes! {
+    EVENT_TARGET "EventTarget" NONE,
+    WINDOW "Window" EVENT_TARGET,
+    // Nodes. Their numbers follow each other.
+    NODE "Node" EVENT_TARGET,
+    ATTR "Attr" NODE,
+    CHARACTER_DATA "CharacterData" NODE,
+    TEXT "Text" CHARACTER_DATA,
+    CDATA_SECTION "CDATASection" TEXT,
+    COMMENT "Comment" CHARACTER_DATA,
+    PROCESSING_INSTRUCTION "ProcessingInstruction" CHARACTER_DATA,
+    DOCUMENT "Document" NODE,
+    HTML_DOCUMENT "HTMLDocument" DOCUMENT,
+    XML_DOCUMENT "XMLDocument" DOCUMENT,
+    DOCUMENT_TYPE "DocumentType" NODE,
+    DOCUMENT_FRAGMENT "DocumentFragment" NODE,
+    SHADOW_ROOT "ShadowRoot" DOCUMENT_FRAGMENT,
+    ELEMENT "Element" NODE,
+    MATHML_ELEMENT "MathMLElement" ELEMENT,
+    HTML_ELEMENT "HTMLElement" ELEMENT,
+    HTML_ANCHOR "HTMLAnchorElement" HTML_ELEMENT,
+    HTML_AREA "HTMLAreaElement" HTML_ELEMENT,
+    HTML_MEDIA "HTMLMediaElement" HTML_ELEMENT,
+    HTML_AUDIO "HTMLAudioElement" HTML_MEDIA,
+    HTML_VIDEO "HTMLVideoElement" HTML_MEDIA,
+    HTML_BASE "HTMLBaseElement" HTML_ELEMENT,
+    HTML_BODY "HTMLBodyElement" HTML_ELEMENT,
+    HTML_BR "HTMLBRElement" HTML_ELEMENT,
+    HTML_BUTTON "HTMLButtonElement" HTML_ELEMENT,
+    HTML_CANVAS "HTMLCanvasElement" HTML_ELEMENT,
+    HTML_DATA "HTMLDataElement" HTML_ELEMENT,
+    HTML_DATA_LIST "HTMLDataListElement" HTML_ELEMENT,
+    HTML_DETAILS "HTMLDetailsElement" HTML_ELEMENT,
+    HTML_DIALOG "HTMLDialogElement" HTML_ELEMENT,
+    HTML_DIRECTORY "HTMLDirectoryElement" HTML_ELEMENT,
+    HTML_DIV "HTMLDivElement" HTML_ELEMENT,
+    HTML_DL "HTMLDListElement" HTML_ELEMENT,
+    HTML_EMBED "HTMLEmbedElement" HTML_ELEMENT,
+    HTML_FIELD_SET "HTMLFieldSetElement" HTML_ELEMENT,
+    HTML_FONT "HTMLFontElement" HTML_ELEMENT,
+    HTML_FORM "HTMLFormElement" HTML_ELEMENT,
+    HTML_FRAME "HTMLFrameElement" HTML_ELEMENT,
+    HTML_FRAME_SET "HTMLFrameSetElement" HTML_ELEMENT,
+    HTML_HEAD "HTMLHeadElement" HTML_ELEMENT,
+    HTML_HEADING "HTMLHeadingElement" HTML_ELEMENT,
+    HTML_HR "HTMLHRElement" HTML_ELEMENT,
+    HTML_HTML "HTMLHtmlElement" HTML_ELEMENT,
+    HTML_IFRAME "HTMLIFrameElement" HTML_ELEMENT,
+    HTML_IMAGE "HTMLImageElement" HTML_ELEMENT,
+    HTML_INPUT "HTMLInputElement" HTML_ELEMENT,
+    HTML_LABEL "HTMLLabelElement" HTML_ELEMENT,
+    HTML_LEGEND "HTMLLegendElement" HTML_ELEMENT,
+    HTML_LI "HTMLLIElement" HTML_ELEMENT,
+    HTML_LINK "HTMLLinkElement" HTML_ELEMENT,
+    HTML_MAP "HTMLMapElement" HTML_ELEMENT,
+    HTML_MARQUEE "HTMLMarqueeElement" HTML_ELEMENT,
+    HTML_MENU "HTMLMenuElement" HTML_ELEMENT,
+    HTML_META "HTMLMetaElement" HTML_ELEMENT,
+    HTML_METER "HTMLMeterElement" HTML_ELEMENT,
+    HTML_MOD "HTMLModElement" HTML_ELEMENT,
+    HTML_OBJECT "HTMLObjectElement" HTML_ELEMENT,
+    HTML_OL "HTMLOListElement" HTML_ELEMENT,
+    HTML_OPT_GROUP "HTMLOptGroupElement" HTML_ELEMENT,
+    HTML_OPTION "HTMLOptionElement" HTML_ELEMENT,
+    HTML_OUTPUT "HTMLOutputElement" HTML_ELEMENT,
+    HTML_P "HTMLParagraphElement" HTML_ELEMENT,
+    HTML_PARAM "HTMLParamElement" HTML_ELEMENT,
+    HTML_PICTURE "HTMLPictureElement" HTML_ELEMENT,
+    HTML_PRE "HTMLPreElement" HTML_ELEMENT,
+    HTML_PROGRESS "HTMLProgressElement" HTML_ELEMENT,
+    HTML_QUOTE "HTMLQuoteElement" HTML_ELEMENT,
+    HTML_SCRIPT "HTMLScriptElement" HTML_ELEMENT,
+    HTML_SELECT "HTMLSelectElement" HTML_ELEMENT,
+    HTML_SLOT "HTMLSlotElement" HTML_ELEMENT,
+    HTML_SOURCE "HTMLSourceElement" HTML_ELEMENT,
+    HTML_SPAN "HTMLSpanElement" HTML_ELEMENT,
+    HTML_STYLE "HTMLStyleElement" HTML_ELEMENT,
+    HTML_CAPTION "HTMLTableCaptionElement" HTML_ELEMENT,
+    HTML_CELL "HTMLTableCellElement" HTML_ELEMENT,
+    HTML_COL "HTMLTableColElement" HTML_ELEMENT,
+    HTML_TABLE "HTMLTableElement" HTML_ELEMENT,
+    HTML_ROW "HTMLTableRowElement" HTML_ELEMENT,
+    HTML_SECTION "HTMLTableSectionElement" HTML_ELEMENT,
+    HTML_TEMPLATE "HTMLTemplateElement" HTML_ELEMENT,
+    HTML_TEXT_AREA "HTMLTextAreaElement" HTML_ELEMENT,
+    HTML_TIME "HTMLTimeElement" HTML_ELEMENT,
+    HTML_TITLE "HTMLTitleElement" HTML_ELEMENT,
+    HTML_TRACK "HTMLTrackElement" HTML_ELEMENT,
+    HTML_UL "HTMLUListElement" HTML_ELEMENT,
+    HTML_UNKNOWN "HTMLUnknownElement" HTML_ELEMENT,
+    SVG_ELEMENT "SVGElement" ELEMENT,
+    SVG_GRAPHICS "SVGGraphicsElement" SVG_ELEMENT,
+    SVG_GEOMETRY "SVGGeometryElement" SVG_GRAPHICS,
+    SVG_SVG "SVGSVGElement" SVG_GRAPHICS,
+    SVG_G "SVGGElement" SVG_GRAPHICS,
+    SVG_A "SVGAElement" SVG_GRAPHICS,
+    SVG_USE "SVGUseElement" SVG_GRAPHICS,
+    SVG_IMAGE "SVGImageElement" SVG_GRAPHICS,
+    SVG_DEFS "SVGDefsElement" SVG_GRAPHICS,
+    SVG_TEXT "SVGTextElement" SVG_GRAPHICS,
+    SVG_TSPAN "SVGTSpanElement" SVG_GRAPHICS,
+    SVG_FOREIGN "SVGForeignObjectElement" SVG_GRAPHICS,
+    SVG_PATH "SVGPathElement" SVG_GEOMETRY,
+    SVG_RECT_ELEMENT "SVGRectElement" SVG_GEOMETRY,
+    SVG_CIRCLE "SVGCircleElement" SVG_GEOMETRY,
+    SVG_ELLIPSE "SVGEllipseElement" SVG_GEOMETRY,
+    SVG_LINE "SVGLineElement" SVG_GEOMETRY,
+    SVG_POLYLINE "SVGPolylineElement" SVG_GEOMETRY,
+    SVG_POLYGON "SVGPolygonElement" SVG_GEOMETRY,
+    SVG_SYMBOL "SVGSymbolElement" SVG_ELEMENT,
+    SVG_STYLE "SVGStyleElement" SVG_ELEMENT,
+    SVG_SCRIPT "SVGScriptElement" SVG_ELEMENT,
+    SVG_TITLE "SVGTitleElement" SVG_ELEMENT,
+    SVG_DESC "SVGDescElement" SVG_ELEMENT,
+    SVG_STOP "SVGStopElement" SVG_ELEMENT,
+    SVG_CLIP_PATH "SVGClipPathElement" SVG_ELEMENT,
+    SVG_MASK "SVGMaskElement" SVG_ELEMENT,
+    SVG_LINEAR "SVGLinearGradientElement" SVG_ELEMENT,
+    SVG_RADIAL "SVGRadialGradientElement" SVG_ELEMENT,
+    // The last kind of node.
+    SVG_FILTER "SVGFilterElement" SVG_ELEMENT,
+    // Collections.
+    NODE_LIST "NodeList" NONE,
+    RADIO_NODE_LIST "RadioNodeList" NODE_LIST,
+    HTML_COLLECTION "HTMLCollection" NONE,
+    HTML_OPTIONS "HTMLOptionsCollection" HTML_COLLECTION,
+    HTML_FORM_CONTROLS "HTMLFormControlsCollection" HTML_COLLECTION,
+    HTML_ALL "HTMLAllCollection" NONE,
+    DOM_TOKEN_LIST "DOMTokenList" NONE,
+    NAMED_NODE_MAP "NamedNodeMap" NONE,
+    DOM_STRING_MAP "DOMStringMap" NONE,
+    DOM_IMPLEMENTATION "DOMImplementation" NONE,
+    ABSTRACT_RANGE "AbstractRange" NONE,
+    RANGE "Range" ABSTRACT_RANGE,
+    STATIC_RANGE "StaticRange" ABSTRACT_RANGE,
+    SELECTION "Selection" NONE,
+    NODE_ITERATOR "NodeIterator" NONE,
+    TREE_WALKER "TreeWalker" NONE,
+    // Style.
+    CSS_STYLE_DECLARATION "CSSStyleDeclaration" NONE,
+    // Geometry.
+    DOM_RECT_READ_ONLY "DOMRectReadOnly" NONE,
+    DOM_RECT "DOMRect" DOM_RECT_READ_ONLY,
+    DOM_RECT_LIST "DOMRectList" NONE,
+    // Window objects.
+    STORAGE "Storage" NONE,
+    CANVAS_2D "CanvasRenderingContext2D" NONE,
+    // Events. Their numbers follow each other.
+    EVENT "Event" NONE,
+    CUSTOM_EVENT "CustomEvent" EVENT,
+    UI_EVENT "UIEvent" EVENT,
+    MOUSE_EVENT "MouseEvent" UI_EVENT,
+    WHEEL_EVENT "WheelEvent" MOUSE_EVENT,
+    POINTER_EVENT "PointerEvent" MOUSE_EVENT,
+    DRAG_EVENT "DragEvent" MOUSE_EVENT,
+    KEYBOARD_EVENT "KeyboardEvent" UI_EVENT,
+    FOCUS_EVENT "FocusEvent" UI_EVENT,
+    INPUT_EVENT "InputEvent" UI_EVENT,
+    COMPOSITION_EVENT "CompositionEvent" UI_EVENT,
+    TOUCH_EVENT "TouchEvent" UI_EVENT,
+    ERROR_EVENT "ErrorEvent" EVENT,
+    PROMISE_REJECTION_EVENT "PromiseRejectionEvent" EVENT,
+    MESSAGE_EVENT "MessageEvent" EVENT,
+    HASH_CHANGE_EVENT "HashChangeEvent" EVENT,
+    POP_STATE_EVENT "PopStateEvent" EVENT,
+    PAGE_TRANSITION_EVENT "PageTransitionEvent" EVENT,
+    BEFORE_UNLOAD_EVENT "BeforeUnloadEvent" EVENT,
+    PROGRESS_EVENT "ProgressEvent" EVENT,
+    CLOSE_EVENT "CloseEvent" EVENT,
+    STORAGE_EVENT "StorageEvent" EVENT,
+    SUBMIT_EVENT "SubmitEvent" EVENT,
+    FORM_DATA_EVENT "FormDataEvent" EVENT,
+    TOGGLE_EVENT "ToggleEvent" EVENT,
+    ANIMATION_EVENT "AnimationEvent" EVENT,
+    TRANSITION_EVENT "TransitionEvent" EVENT,
+    CLIPBOARD_EVENT "ClipboardEvent" EVENT,
+    MEDIA_QUERY_LIST_EVENT "MediaQueryListEvent" EVENT,
+    SECURITY_POLICY_EVENT "SecurityPolicyViolationEvent" EVENT,
+    TRACK_EVENT "TrackEvent" EVENT,
+    // The last kind of event.
+    WINDOW_CONTROLS_EVENT "WindowControlsOverlayGeometryChangeEvent" EVENT,
+    DOM_EXCEPTION "DOMException" NONE,
+}
+
+/// Whether a class is another or inherits from it.
+pub fn is_a(mut class: u32, of: u32) -> bool {
+    while class != NONE {
+        if class == of {
+            return true;
+        }
+        class = CLASSES[class as usize].1;
+    }
+    false
+}
+pub fn is_node(class: u32) -> bool {
+    (NODE..=SVG_FILTER).contains(&class)
+}
+pub fn is_event(class: u32) -> bool {
+    (EVENT..=WINDOW_CONTROLS_EVENT).contains(&class)
+}
+
+/// The class of an HTML element.
+pub fn html_class(name: &str) -> u32 {
+    match name {
+        "a" => HTML_ANCHOR,
+        "area" => HTML_AREA,
+        "audio" => HTML_AUDIO,
+        "video" => HTML_VIDEO,
+        "base" => HTML_BASE,
+        "body" => HTML_BODY,
+        "br" => HTML_BR,
+        "button" => HTML_BUTTON,
+        "canvas" => HTML_CANVAS,
+        "data" => HTML_DATA,
+        "datalist" => HTML_DATA_LIST,
+        "details" => HTML_DETAILS,
+        "dialog" => HTML_DIALOG,
+        "dir" => HTML_DIRECTORY,
+        "div" => HTML_DIV,
+        "dl" => HTML_DL,
+        "embed" => HTML_EMBED,
+        "fieldset" => HTML_FIELD_SET,
+        "font" => HTML_FONT,
+        "form" => HTML_FORM,
+        "frame" => HTML_FRAME,
+        "frameset" => HTML_FRAME_SET,
+        "head" => HTML_HEAD,
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => HTML_HEADING,
+        "hr" => HTML_HR,
+        "html" => HTML_HTML,
+        "iframe" => HTML_IFRAME,
+        "img" => HTML_IMAGE,
+        "input" => HTML_INPUT,
+        "label" => HTML_LABEL,
+        "legend" => HTML_LEGEND,
+        "li" => HTML_LI,
+        "link" => HTML_LINK,
+        "map" => HTML_MAP,
+        "marquee" => HTML_MARQUEE,
+        "menu" => HTML_MENU,
+        "meta" => HTML_META,
+        "meter" => HTML_METER,
+        "ins" | "del" => HTML_MOD,
+        "object" => HTML_OBJECT,
+        "ol" => HTML_OL,
+        "optgroup" => HTML_OPT_GROUP,
+        "option" => HTML_OPTION,
+        "output" => HTML_OUTPUT,
+        "p" => HTML_P,
+        "param" => HTML_PARAM,
+        "picture" => HTML_PICTURE,
+        "pre" | "listing" | "xmp" => HTML_PRE,
+        "progress" => HTML_PROGRESS,
+        "blockquote" | "q" => HTML_QUOTE,
+        "script" => HTML_SCRIPT,
+        "select" => HTML_SELECT,
+        "slot" => HTML_SLOT,
+        "source" => HTML_SOURCE,
+        "span" => HTML_SPAN,
+        "style" => HTML_STYLE,
+        "caption" => HTML_CAPTION,
+        "td" | "th" => HTML_CELL,
+        "col" | "colgroup" => HTML_COL,
+        "table" => HTML_TABLE,
+        "tr" => HTML_ROW,
+        "tbody" | "thead" | "tfoot" => HTML_SECTION,
+        "template" => HTML_TEMPLATE,
+        "textarea" => HTML_TEXT_AREA,
+        "time" => HTML_TIME,
+        "title" => HTML_TITLE,
+        "track" => HTML_TRACK,
+        "ul" => HTML_UL,
+        "abbr" | "acronym" | "address" | "article" | "aside" | "b" | "basefont" | "bdi" | "bdo" | "big" | "center"
+        | "cite" | "code" | "dd" | "dfn" | "dt" | "em" | "figcaption" | "figure" | "footer" | "header" | "hgroup"
+        | "i" | "kbd" | "keygen" | "main" | "mark" | "nav" | "nobr" | "noembed" | "noframes" | "noscript"
+        | "plaintext" | "rb" | "rp" | "rt" | "rtc" | "ruby" | "s" | "samp" | "search" | "section" | "small" | "strike"
+        | "strong" | "sub" | "summary" | "sup" | "tt" | "u" | "var" | "wbr" => HTML_ELEMENT,
+        _ if is_custom_name(name) => HTML_ELEMENT,
+        _ => HTML_UNKNOWN,
+    }
+}
+
+pub fn svg_class(name: &str) -> u32 {
+    match name {
+        "svg" => SVG_SVG,
+        "g" => SVG_G,
+        "a" => SVG_A,
+        "use" => SVG_USE,
+        "image" => SVG_IMAGE,
+        "defs" => SVG_DEFS,
+        "text" => SVG_TEXT,
+        "tspan" => SVG_TSPAN,
+        "foreignObject" => SVG_FOREIGN,
+        "path" => SVG_PATH,
+        "rect" => SVG_RECT_ELEMENT,
+        "circle" => SVG_CIRCLE,
+        "ellipse" => SVG_ELLIPSE,
+        "line" => SVG_LINE,
+        "polyline" => SVG_POLYLINE,
+        "polygon" => SVG_POLYGON,
+        "symbol" => SVG_SYMBOL,
+        "style" => SVG_STYLE,
+        "script" => SVG_SCRIPT,
+        "title" => SVG_TITLE,
+        "desc" => SVG_DESC,
+        "stop" => SVG_STOP,
+        "clipPath" => SVG_CLIP_PATH,
+        "mask" => SVG_MASK,
+        "linearGradient" => SVG_LINEAR,
+        "radialGradient" => SVG_RADIAL,
+        "filter" => SVG_FILTER,
+        _ => SVG_ELEMENT,
+    }
+}
+
+/// Whether a name may be given to a custom element.
+pub fn is_custom_name(n: &str) -> bool {
+    n.contains('-')
+        && n.starts_with(|c: char| c.is_ascii_lowercase())
+        && !n.contains(|c: char| c.is_ascii_uppercase() || c.is_ascii_whitespace() || matches!(c, '/' | '>' | '\0'))
+        && !matches!(
+            n,
+            "annotation-xml" | "color-profile" | "font-face" | "font-face-src" | "font-face-uri" | "font-face-format"
+                | "font-face-name" | "missing-glyph"
+        )
+}

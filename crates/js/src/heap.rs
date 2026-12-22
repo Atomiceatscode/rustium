@@ -299,6 +299,10 @@ pub type Native = fn(&mut Vm, Value, &[Value]) -> Result<Value, Value>;
 pub struct NativeFn {
     pub f: Native,
     pub constructor: bool,
+    /// How many arguments it insists on.
+    pub required: u8,
+    /// The interface it belongs to, for error messages.
+    pub owner: &'static str,
     /// Values the function carries, read with `Vm::captured`.
     pub data: Vec<Value>,
 }

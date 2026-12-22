@@ -88,6 +88,11 @@ pub struct ControlState {
     /// Set once checkedness or selectedness has been changed.
     pub checked: Option<bool>,
     pub indeterminate: bool,
+    /// Shown above the page: 1 for an open popover, 2 for a modal dialog.
+    pub layer: u8,
+    /// Start and end of the selected text in UTF-16 units, and whether the
+    /// caret is at its start (1) or end (2).
+    pub selection: (u32, u32, u8),
 }
 
 impl Element {
@@ -526,6 +531,20 @@ impl Document {
         Some(p)
     }
 
+    /// Everything that `root` shows, or would show.
+    pub fn flat_descendants(&self, root: NodeId) -> Vec<NodeId> {
+        if !self.has_shadow {
+            return self.descendants(root).collect();
+        }
+        let mut out = Vec::new();
+        let mut stack = vec![root];
+        while let Some(n) = stack.pop() {
+            out.push(n);
+            stack.extend(self.flat_children(n).iter().rev());
+        }
+        out
+    }
+
     /// Inserts `child` into `parent` before `before`, or at the end.
     /// A `before` that is not a child of `parent` is treated as the end.
     pub fn insert(&mut self, parent: NodeId, child: NodeId, before: Option<NodeId>) {
@@ -609,6 +628,21 @@ impl Document {
         Descendants { doc: self, stack: vec![root] }
     }
 
+    /// The node after `n` in the tree of `root`.
+    pub fn next_in(&self, n: NodeId, root: NodeId) -> Option<NodeId> {
+        if let Some(&c) = self.children(n).first() {
+            return Some(c);
+        }
+        let mut n = n;
+        while n != root {
+            if let Some(s) = self.next_sibling(n) {
+                return Some(s);
+            }
+            n = self.parent(n)?;
+        }
+        None
+    }
+
     pub fn find_html(&self, name: &str) -> Option<NodeId> {
         self.descendants(Self::ROOT).find(|&n| self.is_html(n, name))
     }
@@ -646,6 +680,71 @@ impl Document {
         let mut out = String::new();
         self.serialize_children(id, &mut out);
         out
+    }
+
+    /// Serialises a node as XML.
+    pub fn outer_xml(&self, id: NodeId) -> String {
+        let mut out = String::new();
+        self.serialize_xml(id, "", &mut out);
+        out
+    }
+
+    fn serialize_xml(&self, id: NodeId, default_ns: &str, out: &mut String) {
+        let e = match &self.node(id).data {
+            NodeData::Element(e) => e,
+            NodeData::Document | NodeData::Fragment | NodeData::Shadow(_) => {
+                return self.children(id).iter().for_each(|&c| self.serialize_xml(c, default_ns, out));
+            }
+            NodeData::Doctype { name, public_id, system_id } => {
+                let _ = write!(out, "<!DOCTYPE {name}");
+                match (public_id.is_empty(), system_id.is_empty()) {
+                    (true, true) => {}
+                    (true, false) => drop(write!(out, " SYSTEM \"{system_id}\"")),
+                    (false, true) => drop(write!(out, " PUBLIC \"{public_id}\"")),
+                    (false, false) => drop(write!(out, " PUBLIC \"{public_id}\" \"{system_id}\"")),
+                }
+                return out.push('>');
+            }
+            NodeData::Text(t) => return out.push_str(&t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")),
+            _ => return self.serialize_node(id, out),
+        };
+        let name = e.qualified();
+        let _ = write!(out, "<{name}");
+        let uri = self.namespace_uri(e.ns).unwrap_or("");
+        let mut inner = default_ns;
+        let declares = |name: &str| e.attrs.iter().any(|a| a.qualified() == name);
+        match &e.prefix {
+            None if uri != default_ns => {
+                inner = uri;
+                if !declares("xmlns") {
+                    let _ = write!(out, " xmlns=\"{uri}\"");
+                }
+            }
+            Some(p) if !declares(&format!("xmlns:{p}")) && &**p != "xml" => drop(write!(out, " xmlns:{p}=\"{uri}\"")),
+            _ => {}
+        }
+        for a in &e.attrs {
+            let v = a.value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+            let v = v.replace('\t', "&#9;").replace('\n', "&#10;").replace('\r', "&#13;");
+            let _ = write!(out, " {}=\"{v}\"", a.qualified());
+        }
+        let content = e.template.unwrap_or(id);
+        if self.children(content).is_empty() {
+            let is_html = e.ns == Namespace::Html;
+            let void = matches!(
+                e.name.as_str(),
+                "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "source" | "track" | "wbr"
+            );
+            match (is_html, void) {
+                (true, true) => out.push_str(" />"),
+                (true, false) => drop(write!(out, "></{name}>")),
+                _ => out.push_str("/>"),
+            }
+            return;
+        }
+        out.push('>');
+        self.children(content).iter().for_each(|&c| self.serialize_xml(c, inner, out));
+        let _ = write!(out, "</{name}>");
     }
 
     fn serialize_children(&self, id: NodeId, out: &mut String) {

@@ -14,20 +14,56 @@ use rustium_paint::{
     content_extent, hit_test, paint, transform_matrix, Bitmap, Canvas, Hit, Matrix, Rect, Resources, Scene, Scroll,
 };
 use rustium_url::Url;
-use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::{Rc, Weak};
 
 /// What the pages of a browser have in common.
 pub struct Shared {
     pub fonts: RefCell<FontContext>,
     pub fetcher: Fetcher,
+    /// Whether pages may run scripts.
+    pub scripting: Cell<bool>,
+    /// `localStorage` by origin.
+    local: RefCell<HashMap<String, Rc<RefCell<Storage>>>>,
+    session: RefCell<HashMap<String, Rc<RefCell<Storage>>>>,
 }
 pub type Env = Rc<Shared>;
 
 impl Shared {
     pub fn new(fetcher: Fetcher) -> Env {
-        Rc::new(Shared { fonts: RefCell::new(FontContext::new()), fetcher })
+        Rc::new(Shared { fonts: RefCell::new(FontContext::new()), fetcher, scripting: Cell::new(true), local: RefCell::default(), session: RefCell::default() })
+    }
+}
+
+/// What `localStorage` or `sessionStorage` holds.
+#[derive(Default)]
+pub(crate) struct Storage {
+    pub items: Vec<(String, String)>,
+}
+
+impl Storage {
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.items.iter().find(|i| i.0 == key).map(|i| i.1.as_str())
+    }
+    /// Returns false if there is no room for it.
+    pub fn set(&mut self, key: String, value: String) -> bool {
+        const QUOTA: usize = 5 << 20;
+        let used: usize = self.items.iter().filter(|i| i.0 != key).map(|i| i.0.len() + i.1.len()).sum();
+        if used + key.len() + value.len() > QUOTA {
+            return false;
+        }
+        match self.items.iter_mut().find(|i| i.0 == key) {
+            Some(i) => i.1 = value,
+            None => self.items.push((key, value)),
+        }
+        true
+    }
+    pub fn remove(&mut self, key: &str) {
+        self.items.retain(|i| i.0 != key);
+    }
+    pub fn clear(&mut self) {
+        self.items.clear();
     }
 }
 
@@ -48,11 +84,14 @@ pub enum Action {
     Navigate { url: Url, request: Request, replace: bool },
     OpenTab(Url),
     /// The page changed its own address.
-    SetUrl { url: Url, replace: bool },
+    /// `state` numbers what the page remembers for the entry.
+    SetUrl { url: Url, replace: bool, state: u32 },
     /// Moves through the history.
     Go(i32),
     Reload,
     Close,
+    /// Puts text on the clipboard.
+    Copy(String),
 }
 
 impl Action {
@@ -146,6 +185,21 @@ pub struct Core {
     pub(crate) iterators: Vec<Weak<LiveIterator>>,
     /// The documents of nodes outside any tree, where that is not the page's.
     pub(crate) owners: HashMap<NodeId, NodeId>,
+    pub(crate) xml_documents: HashSet<NodeId>,
+    /// Scripts that have run or must never run.
+    pub(crate) started: HashSet<NodeId>,
+    /// Shadow roots that came with the markup.
+    pub(crate) declared_shadows: HashSet<NodeId>,
+    pub(crate) js: crate::js::Js,
+    /// Messages for the console: level and text.
+    pub console: Vec<(&'static str, String)>,
+    /// Boxes of the elements in page coordinates, for the current layout.
+    rects: RefCell<Option<Rc<HashMap<NodeId, Rect>>>>,
+    /// Changes whenever something may have moved.
+    pub(crate) generation: u64,
+    /// The address that `document.referrer` shows.
+    pub(crate) referrer: String,
+    pub(crate) pointer: crate::interact::Pointer,
 }
 
 impl Core {
@@ -188,6 +242,15 @@ impl Core {
             ranges: Vec::new(),
             iterators: Vec::new(),
             owners: HashMap::new(),
+            xml_documents: HashSet::new(),
+            started: HashSet::new(),
+            declared_shadows: HashSet::new(),
+            js: Default::default(),
+            console: Vec::new(),
+            rects: RefCell::new(None),
+            generation: 0,
+            referrer: String::new(),
+            pointer: Default::default(),
         };
         if scripting {
             c.preload(html);
@@ -209,6 +272,8 @@ impl Core {
                 self.arrived(n);
             }
         }
+        // The parser decides when its own scripts run.
+        self.after.retain(|a| !matches!(a, After::Script(n) if n.0 as usize >= first));
         self.mark(Dirty::Style);
         if step == Step::Done {
             self.parser = None;
@@ -349,7 +414,7 @@ impl Core {
     /// Requests background images used by the current styles.
     fn collect_backgrounds(&mut self) {
         let mut urls: Vec<Rc<str>> = Vec::new();
-        for n in self.doc.descendants(Document::ROOT) {
+        for n in self.doc.flat_descendants(Document::ROOT) {
             let pseudo = |p| self.styles.pseudo(n, p);
             let all = [self.styles.get(n), pseudo(PseudoElement::Before), pseudo(PseudoElement::After)];
             for s in all.into_iter().flatten() {
@@ -437,6 +502,19 @@ impl Core {
         }
     }
 
+    /// Sets what page a script sees as the one that led here.
+    pub fn set_referrer(&mut self, url: &str) {
+        self.referrer = url.to_string();
+    }
+    pub(crate) fn log(&mut self, level: &'static str, text: &str) {
+        self.console.push((level, text.to_string()));
+    }
+
+    pub(crate) fn storage(&self, local: bool) -> Rc<RefCell<Storage>> {
+        let all = if local { &self.env.local } else { &self.env.session };
+        all.borrow_mut().entry(self.url.origin()).or_default().clone()
+    }
+
     pub(crate) fn quirks(&self) -> bool {
         self.doc.quirks == rustium_dom::QuirksMode::Quirks
     }
@@ -464,7 +542,9 @@ impl Core {
         if self.dirty == Dirty::Sheets || self.stylist.is_none() {
             let sheets: Vec<Rc<Stylesheet>> = self.sheets();
             self.web_fonts.set_rules(&sheets, &self.viewport);
-            self.stylist = Some(Stylist::new(&sheets, self.viewport, self.quirks()));
+            let mut stylist = Stylist::new(&sheets, self.viewport, self.quirks());
+            self.add_shadow_sheets(&mut stylist);
+            self.stylist = Some(stylist);
         }
         let env = self.env.clone();
         let mut fonts = env.fonts.borrow_mut();
@@ -488,6 +568,8 @@ impl Core {
             focused: self.focused,
             focus_visible: self.focus_visible,
             target: self.target,
+            scope: None,
+            upgraded: self.js.custom.upgraded.clone(),
         }
     }
 
@@ -506,6 +588,8 @@ impl Core {
         self.layout = layout_document(&self.doc, &self.styles, &mut fonts, &images, w, h);
         drop(fonts);
         self.dirty = Dirty::Clean;
+        self.generation += 1;
+        self.rects.replace(None);
         if self.seek_fragment && self.is_ready() {
             self.seek_fragment = self.parser.is_some();
             self.scroll_to_fragment();
@@ -545,8 +629,10 @@ impl Core {
             paint(&self.scene(l), canvas, &mut self.env.fonts.borrow_mut(), &mut res);
         }
         self.res = res;
-        if let Some(r) = self.caret() {
-            canvas.fill_box(&r, self.viewport.scale, [0, 0, 0, 255]);
+        let caret = self.caret();
+        let one = caret.len() == 1 && caret[0].w() <= 1.0;
+        for r in caret {
+            canvas.fill_box(&r, self.viewport.scale, if one { [0, 0, 0, 255] } else { [51, 144, 255, 90] });
         }
     }
 
@@ -560,6 +646,63 @@ impl Core {
     /// The border box of an element's first fragment, in page coordinates.
     pub(crate) fn element_rect(&self, n: NodeId) -> Option<Rect> {
         find_fragment(self.layout.as_ref()?, n, 0.0, 0.0).map(|(f, x, y)| Rect::new(x, y, f.w, f.h))
+    }
+
+    /// The bounding boxes of the current layout.
+    pub(crate) fn rects(&self) -> Rc<HashMap<NodeId, Rect>> {
+        self.rects.borrow_mut().get_or_insert_with(|| Rc::new(self.element_rects())).clone()
+    }
+    /// An element or the page has scrolled.
+    pub(crate) fn scrolled(&mut self, n: Option<NodeId>) {
+        self.rects.replace(None);
+        self.generation += 1;
+        if self.scripting {
+            let target = Some(n.unwrap_or(Document::ROOT));
+            for kind in ["scroll", "scrollend"] {
+                let same = |t: &Task| matches!(t, Task::Event { target: t, kind: k, .. } if *t == target && *k == kind);
+                self.tasks.retain(|t| !same(t));
+                self.tasks.push_back(Task::Event { target, kind, bubbles: n.is_none() });
+            }
+        }
+    }
+
+    /// The boxes of a part of a text node, in viewport coordinates. Where a
+    /// character is within its run is an estimate.
+    pub(crate) fn text_rects(&self, n: NodeId, from: u32, to: u32) -> Vec<Rect> {
+        fn visit(f: &Fragment, x: f32, y: f32, n: NodeId, scroll: &Scroll, out: &mut Vec<(Rect, Vec<f32>)>) {
+            let (sx, sy) = f.node.and_then(|n| scroll.elements.get(&n).copied()).unwrap_or_default();
+            for c in &f.children {
+                let (x, y) = (x + c.x - sx, y + c.y - sy);
+                match &c.kind {
+                    FragmentKind::Text(run) if c.node == Some(n) => {
+                        out.push((Rect::new(x, y, c.w, c.h), run.glyphs.iter().map(|g| g.x).collect()))
+                    }
+                    _ => visit(c, x, y, n, scroll, out),
+                }
+            }
+        }
+        let mut runs = Vec::new();
+        if let Some(l) = &self.layout {
+            visit(l, -self.scroll.page.0, -self.scroll.page.1, n, &self.scroll, &mut runs);
+        }
+        let len = self.doc.text_content(n).encode_utf16().count().max(1) as f32;
+        let glyphs: usize = runs.iter().map(|r| r.1.len()).sum();
+        let at = |i: u32| (i as f32 / len * glyphs as f32).round() as usize;
+        let (a, b) = (at(from), at(to));
+        let mut start = 0;
+        let mut out = Vec::new();
+        for (r, x) in runs {
+            let end = start + x.len();
+            if a <= end && b >= start && (a < end && b > start || a == b) {
+                let edge = |i: usize| x.get(i.saturating_sub(start)).map_or(r.x1, |g| r.x0 + g);
+                out.push(Rect { x0: edge(a.max(start)), x1: edge(b.min(end)).max(edge(a.max(start))), ..r });
+                if a == b {
+                    break;
+                }
+            }
+            start = end;
+        }
+        out
     }
 
     /// The bounding box of every element that has one, in page coordinates and
@@ -576,7 +719,14 @@ impl Core {
             content: (f32, f32),
         }
         type Boxes = HashMap<NodeId, Found>;
-        fn visit(f: &Fragment, (x, y): (f32, f32), m: &Matrix, fixed: (f32, f32), out: &mut Boxes) {
+        fn visit(
+            f: &Fragment,
+            (x, y): (f32, f32),
+            m: &Matrix,
+            fixed: (f32, f32),
+            scroll: &HashMap<NodeId, (f32, f32)>,
+            out: &mut Boxes,
+        ) {
             for c in &f.children {
                 let (x, y) = if c.fixed { (fixed.0 + c.x, fixed.1 + c.y) } else { (x + c.x, y + c.y) };
                 let is_box = !matches!(c.kind, FragmentKind::Text(_) | FragmentKind::Shape(_));
@@ -592,12 +742,13 @@ impl Core {
                         _ => drop(out.insert(n, Found { rect, empty, content })),
                     }
                 }
-                visit(c, (x, y), &inner, fixed, out);
+                let scrolled = c.node.filter(|_| is_box).and_then(|n| scroll.get(&n)).copied().unwrap_or_default();
+                visit(c, (x - scrolled.0, y - scrolled.1), &inner, fixed, scroll, out);
             }
         }
         let mut found = HashMap::new();
         if let Some(l) = &self.layout {
-            visit(l, (0.0, 0.0), &Matrix::IDENTITY, self.scroll.page, &mut found);
+            visit(l, (0.0, 0.0), &Matrix::IDENTITY, self.scroll.page, &self.scroll.elements, &mut found);
         }
         // Blocks inside an inline element belong to its area, along with the
         // rest of the line they interrupt.
@@ -651,27 +802,76 @@ impl Core {
         out
     }
 
-    /// A caret after the text of the focused field, in viewport coordinates.
-    pub(crate) fn caret(&self) -> Option<Rect> {
-        let n = self.focused?;
-        let (f, x, y) = find_fragment(self.layout.as_ref()?, n, 0.0, 0.0)?;
-        fn last_text(f: &Fragment, x: f32, y: f32) -> Option<Rect> {
-            let own = matches!(f.kind, FragmentKind::Text(_)).then(|| Rect::new(x + f.w, y, 1.0, f.h));
-            f.children.iter().rev().find_map(|c| last_text(c, x + c.x, y + c.y)).or(own)
+    /// Where a caret goes in a field for each offset of its value, in page
+    /// coordinates.
+    pub(crate) fn caret_places(&self, n: NodeId) -> Vec<Rect> {
+        let found = self.layout.as_ref().and_then(|l| find_fragment(l, n, 0.0, 0.0));
+        let Some((f, x, y)) = found else { return Vec::new() };
+        fn runs(f: &Fragment, x: f32, y: f32, out: &mut Vec<(Rect, Vec<f32>)>) {
+            if let FragmentKind::Text(run) = &f.kind {
+                out.push((Rect::new(x, y, f.w, f.h), run.glyphs.iter().map(|g| g.x).collect()));
+            }
+            f.children.iter().for_each(|c| runs(c, x + c.x, y + c.y, out));
         }
         let style = &f.style;
-        let left = x + style.border(3) + f.padding[3];
-        let empty = forms::value(&self.doc, n).is_empty();
-        let text = last_text(f, x, y).filter(|_| !empty);
+        let area = self.doc.is_html(n, "textarea");
         let size = style.text.font_size * 1.2;
-        let mut r = text.unwrap_or_else(|| {
-            let top = if self.doc.is_html(n, "textarea") { y + f.padding[0] + 1.0 } else { y + (f.h - size) / 2.0 };
-            Rect::new(left, top, 1.0, size)
-        });
-        let edge = (x + f.w - style.border(1) - 2.0).max(left);
-        r = Rect::new(r.x0.min(edge), r.y0, 1.0, r.h());
+        let left = x + style.border(3) + f.padding[3];
+        let top = if area { y + style.border(0) + f.padding[0] } else { y + (f.h - size) / 2.0 };
+        let v: Vec<char> = forms::value(&self.doc, n).chars().collect();
+        let mut all = Vec::new();
+        // An empty field shows its placeholder.
+        if !v.is_empty() {
+            let (sx, sy) = self.scroll.elements.get(&n).copied().unwrap_or_default();
+            runs(f, x - sx, y - sy, &mut all);
+        }
+        let mut out = Vec::new();
+        let mut at = Rect::new(left, all.first().map_or(top, |r| r.0.y0), 1.0, all.first().map_or(size, |r| r.0.h()));
+        let mut all = all.into_iter().peekable();
+        let mut used = 0;
+        for i in 0..=v.len() {
+            // Lines without text have no run.
+            while all.peek().is_some_and(|r| used >= r.1.len()) {
+                all.next();
+                used = 0;
+            }
+            let newline = v.get(i) == Some(&'\n');
+            let glyph = all.peek().filter(|_| i < v.len() && !newline).map(|(r, g)| Rect::new(r.x0 + g[used], r.y0, 1.0, r.h()));
+            let place = glyph.unwrap_or(at);
+            for _ in 0..v.get(i).map_or(1, |c| c.len_utf16()) {
+                out.push(place);
+            }
+            if newline {
+                at = Rect::new(left, at.y0 + at.h(), 1.0, at.h());
+            } else if let Some((r, g)) = all.peek() {
+                used += 1;
+                at = Rect::new(g.get(used).map_or(r.x1, |x| r.x0 + x), r.y0, 1.0, r.h());
+            }
+        }
+        out
+    }
+
+    /// The caret or selection of the focused field, in viewport coordinates.
+    pub(crate) fn caret(&self) -> Vec<Rect> {
+        let Some(n) = self.focused.filter(|&n| forms::is_text_field(&self.doc, n)) else { return Vec::new() };
+        let Some(r) = self.element_rect(n) else { return Vec::new() };
+        let places = self.caret_places(n);
+        let (s, e, _) = self.doc.element(n).map_or((0, 0, 0), |e| e.state.selection);
+        let last = places.len().saturating_sub(1);
+        let (s, e) = ((s as usize).min(last), (e as usize).min(last));
         let (sx, sy) = self.scroll.page;
-        Some(Rect::new(r.x0 - sx, r.y0 - sy, r.w(), r.h()))
+        let clip = |p: Rect| {
+            let x = |v: f32| v.clamp(r.x0 + 1.0, (r.x1 - 2.0).max(r.x0 + 1.0)) - sx;
+            Rect { x0: x(p.x0), y0: p.y0.max(r.y0) - sy, x1: x(p.x1), y1: p.y1.min(r.y1) - sy }
+        };
+        if s >= e {
+            let Some(p) = places.get(s) else { return Vec::new() };
+            let mut p = clip(*p);
+            p.x1 = p.x0 + 1.0;
+            return vec![p];
+        }
+        let pairs = places[s..=e].windows(2).filter(|w| w[0].y0 == w[1].y0);
+        pairs.map(|w| clip(Rect { x1: w[1].x0, ..w[0] })).collect()
     }
 
     /// The address of the page's icon.

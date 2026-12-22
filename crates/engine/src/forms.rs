@@ -1,17 +1,10 @@
 //! Form controls: editing, toggling and submission (HTML Standard §4.10).
 
-use rustium_dom::{Document, Namespace, NodeId};
+use rustium_dom::{Document, NodeId};
 use rustium_net::Request;
 use rustium_url::Url;
 
-pub fn set_attr(doc: &mut Document, n: NodeId, name: &str, value: Option<&str>) {
-    match value {
-        Some(v) => doc.set_attr(n, name, v),
-        None => drop(doc.remove_attr(n, Namespace::Null, name)),
-    }
-}
-
-fn input_type(doc: &Document, n: NodeId) -> String {
+pub fn input_type(doc: &Document, n: NodeId) -> String {
     doc.attr(n, "type").unwrap_or("text").to_ascii_lowercase()
 }
 
@@ -24,6 +17,25 @@ fn set_checked(doc: &mut Document, n: NodeId, on: bool) {
         e.state.checked = Some(on);
         e.state.indeterminate = false;
     }
+}
+
+/// Sets whether a checkbox or radio button is on, which turns off the others
+/// of its group.
+pub fn check(doc: &mut Document, n: NodeId, on: bool) {
+    if on && input_type(doc, n) == "radio" {
+        let (name, form) = (doc.attr(n, "name").map(str::to_string), form_of(doc, n));
+        let root = doc.root(n);
+        let others: Vec<NodeId> = doc
+            .descendants(root)
+            .filter(|&o| o != n && doc.is_html(o, "input") && input_type(doc, o) == "radio")
+            .filter(|&o| name.is_some() && doc.attr(o, "name") == name.as_deref() && form_of(doc, o) == form)
+            .filter(|&o| doc.is_checked(o))
+            .collect();
+        for o in others {
+            set_checked(doc, o, false);
+        }
+    }
+    set_checked(doc, n, on);
 }
 
 /// Whether typing into the element changes its value.
@@ -61,64 +73,6 @@ pub fn form_of(doc: &Document, n: NodeId) -> Option<NodeId> {
         cur = doc.parent(p);
     }
     None
-}
-
-/// What activating a control does.
-#[derive(Debug, PartialEq)]
-pub enum Activation {
-    Nothing,
-    Changed,
-    Submit(NodeId),
-}
-
-pub fn activate(doc: &mut Document, n: NodeId) -> Activation {
-    if disabled(doc, n) {
-        return Activation::Nothing;
-    }
-    if doc.is_html(n, "select") {
-        cycle_select(doc, n);
-        return Activation::Changed;
-    }
-    let ty = if doc.is_html(n, "button") {
-        doc.attr(n, "type").unwrap_or("submit").to_ascii_lowercase()
-    } else {
-        input_type(doc, n)
-    };
-    match ty.as_str() {
-        "submit" | "image" => Activation::Submit(n),
-        "checkbox" => {
-            let on = doc.is_checked(n);
-            set_checked(doc, n, !on);
-            Activation::Changed
-        }
-        "radio" => {
-            let (name, form) = (doc.attr(n, "name").map(str::to_string), form_of(doc, n));
-            let group: Vec<NodeId> = doc
-                .descendants(Document::ROOT)
-                .filter(|&o| doc.is_html(o, "input") && input_type(doc, o) == "radio")
-                .filter(|&o| doc.attr(o, "name") == name.as_deref() && form_of(doc, o) == form)
-                .collect();
-            for o in group {
-                set_checked(doc, o, false);
-            }
-            set_checked(doc, n, true);
-            Activation::Changed
-        }
-        _ => Activation::Nothing,
-    }
-}
-
-/// Without popup menus, clicking a select moves to its next option.
-fn cycle_select(doc: &mut Document, select: NodeId) {
-    let options = doc.options(select);
-    let Some(cur) = doc.selected_option(select).and_then(|s| options.iter().position(|&o| o == s)) else { return };
-    let next = (1..=options.len()).map(|i| (cur + i) % options.len()).find(|&i| !disabled(doc, options[i]));
-    for &o in &options {
-        set_checked(doc, o, false);
-    }
-    if let Some(i) = next {
-        set_checked(doc, options[i], true);
-    }
 }
 
 /// The name-value pairs a form submits.
@@ -213,7 +167,7 @@ pub fn submit(doc: &Document, form: NodeId, submitter: Option<NodeId>, base: &Ur
         method: "POST".into(),
         headers: vec![("Content-Type".into(), content_type)],
         body: body.into_bytes(),
-        referrer: None,
+        ..Default::default()
     };
     Some((url, request))
 }
@@ -241,9 +195,10 @@ mod tests {
         let url = |d: &Document| submit(d, form, Some(b), &base, &base).unwrap().0.to_string();
         assert_eq!(url(&d), "http://h/s?q=a+b%26c&e=%C3%A9&on=on&r=1&s=One&t=x%0D%0Ay&b=go");
         let r2 = by_id(&d, "r2");
-        assert_eq!(activate(&mut d, r2), Activation::Changed);
-        let sel = d.find_html("select").unwrap();
-        activate(&mut d, sel);
+        check(&mut d, r2, true);
+        let select = d.find_html("select").unwrap();
+        let second = d.options(select)[1];
+        check(&mut d, second, true);
         assert_eq!(url(&d), "http://h/s?q=a+b%26c&e=%C3%A9&on=on&r=2&s=2&t=x%0D%0Ay&b=go");
     }
 

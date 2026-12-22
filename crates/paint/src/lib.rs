@@ -256,7 +256,7 @@ pub fn content_extent(f: &Fragment) -> (f32, f32) {
 
 /// The furthest a box's content can scroll. Positions are relative to the
 /// fragment's border box.
-fn scroll_range(f: &Fragment) -> (f32, f32) {
+pub fn scroll_range(f: &Fragment) -> (f32, f32) {
     let p = padding_box(f, 0.0, 0.0);
     let mut max = content_extent(f);
     if max.1 > p.y1 {

@@ -554,7 +554,7 @@ impl Vm {
     pub fn new_native_with(&mut self, name: impl Into<Str>, length: u32, f: Native, data: Vec<Value>, constructor: bool) -> ObjId {
         let shape = self.fn_shapes[0];
         let name = self.new_str(name);
-        let o = self.heap.new_obj(shape, Kind::Native(Box::new(NativeFn { f, constructor, data })));
+        let o = self.heap.new_obj(shape, Kind::Native(Box::new(NativeFn { f, constructor, required: 0, owner: "", data })));
         self.heap[o].slots = vec![Value::Num(length as f64), name];
         o
     }
@@ -692,6 +692,9 @@ impl Vm {
         match &self.heap[id].kind {
             Kind::Native(n) => {
                 let native = n.f;
+                if args.len() < n.required as usize {
+                    return Err(self.too_few_arguments(id, args.len()));
+                }
                 self.check_stack()?;
                 let (callee, target) = (self.callee, self.new_target);
                 (self.callee, self.new_target) = (id, Value::Undefined);
@@ -715,6 +718,24 @@ impl Vm {
             }
             _ => Err(self.not_callable(f)),
         }
+    }
+    pub(crate) fn too_few_arguments(&mut self, f: ObjId, given: usize) -> Value {
+        let Kind::Native(n) = &self.heap[f].kind else { return Value::Undefined };
+        let (n, owner, constructor) = (n.required, n.owner, n.constructor);
+        let name = self.function_name(f);
+        let what = if constructor {
+            format!("Failed to construct '{name}'")
+        } else if owner.is_empty() {
+            format!("Failed to execute '{name}'")
+        } else {
+            format!("Failed to execute '{name}' on '{owner}'")
+        };
+        let s = if n == 1 { "" } else { "s" };
+        self.type_error(format!("{what}: {n} argument{s} required, but only {given} present."))
+    }
+    /// Whether no script is running.
+    pub fn is_idle(&self) -> bool {
+        self.frames.is_empty()
     }
     fn not_callable(&mut self, f: Value) -> Value {
         let what = self.describe(f);
@@ -760,6 +781,9 @@ impl Vm {
         let r = match &self.heap[f].kind {
             Kind::Native(n) if n.constructor => {
                 let native = n.f;
+                if args.len() < n.required as usize {
+                    return Err(self.too_few_arguments(f, args.len()));
+                }
                 let (callee, target) = (self.callee, self.new_target);
                 (self.callee, self.new_target) = (f, Value::Obj(new_target));
                 let r = native(self, Value::Undefined, args);

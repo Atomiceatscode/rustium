@@ -1,0 +1,1523 @@
+//! Declaration blocks and computed values as text (CSSOM §6.6 and §6.7).
+
+use crate::parser::{block_end, parse_declarations, trim};
+use crate::properties::{is_known, supports};
+use crate::style::*;
+use crate::tokenizer::{tokenize, Token};
+use crate::values::{Color, Cursor as Cur, Lp, LpExpr, Size, Units};
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+/// What is known about a property.
+pub struct Info {
+    pub name: &'static str,
+    /// The properties that it sets, for shorthands and other names.
+    pub longhands: Vec<&'static str>,
+    pub initial: &'static str,
+}
+
+struct Table {
+    infos: HashMap<&'static str, Info>,
+    names: Vec<&'static str>,
+    computed: Vec<&'static str>,
+    /// Shorthands of each longhand, the largest first.
+    parents: HashMap<&'static str, Vec<&'static str>>,
+}
+
+fn table() -> &'static Table {
+    static TABLE: OnceLock<Table> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut t = Table { infos: HashMap::new(), names: Vec::new(), computed: Vec::new(), parents: HashMap::new() };
+        for line in include_str!("properties.txt").lines().filter(|l| !l.starts_with('#')) {
+            let Some(at) = line.find(['=', '>', '~']) else { continue };
+            let (name, rest) = (&line[..at], &line[at + 1..]);
+            let (mut longhands, mut initial) = (Vec::new(), "");
+            match line.as_bytes()[at] {
+                b'>' => longhands = rest.split(',').collect(),
+                b'=' => {
+                    t.computed.push(name);
+                    initial = rest;
+                }
+                _ => initial = rest,
+            }
+            if longhands.len() > 1 && !name.starts_with('-') && !KEPT.contains(&name) && name != "grid-gap" {
+                for l in &longhands {
+                    t.parents.entry(l).or_default().push(name);
+                }
+            }
+            t.names.push(name);
+            t.infos.insert(name, Info { name, longhands, initial });
+        }
+        for p in t.parents.values_mut() {
+            p.sort_by_key(|n| std::cmp::Reverse(t.infos[n].longhands.len()));
+        }
+        t
+    })
+}
+
+pub fn info(name: &str) -> Option<&'static Info> {
+    table().infos.get(name)
+}
+/// All property names.
+pub fn names() -> &'static [&'static str] {
+    &table().names
+}
+/// The properties that computed styles list.
+pub fn computed_names() -> &'static [&'static str] {
+    &table().computed
+}
+
+/// Shorthands that stay as they are in a declaration block.
+const KEPT: &[&str] = &[
+    "white-space", "border-spacing", "mask", "mask-position", "grid", "grid-template", "text-wrap", "border-image",
+    "font-variant", "font-synthesis", "offset", "position-try", "text-box", "text-emphasis", "columns", "marker",
+    "contain-intrinsic-size", "container", "animation-range", "scroll-timeline", "view-timeline", "timeline-trigger",
+];
+
+/// The property that another name stands for.
+fn canonical(name: &str) -> &str {
+    match info(name) {
+        Some(i) if i.longhands.len() == 1 => i.longhands[0],
+        Some(i) if name.starts_with("-webkit-") && !i.longhands.is_empty() => {
+            // Prefixed shorthands have the longhands of the plain ones.
+            let plain = &name[8..];
+            if info(plain).is_some_and(|p| p.longhands == i.longhands) { plain } else { name }
+        }
+        _ => name,
+    }
+}
+
+/// Whether a declaration would be kept.
+pub fn accepts(name: &str, value: &[Token]) -> bool {
+    let value = trim(value);
+    if name.starts_with("--") {
+        return true;
+    }
+    if value.is_empty() || value.iter().any(|t| matches!(t, Token::Semicolon | Token::Delim('!') | Token::BadString)) {
+        return false;
+    }
+    if value.iter().any(|t| matches!(t, Token::Function(f) if matches!(&**f, "var" | "env"))) {
+        return info(name).is_some();
+    }
+    supports(name, value) || (info(name).is_some() && !is_known(canonical(name)) && plausible(name, value))
+}
+
+/// A rough check for properties that have no effect here.
+fn plausible(name: &str, value: &[Token]) -> bool {
+    if is_wide(value) {
+        return true;
+    }
+    let first = Cur::new(value, Units::default());
+    match name {
+        "transition-duration" | "transition-delay" | "animation-duration" | "animation-delay" => {
+            value.iter().all(|t| matches!(t, Token::Dimension(..) | Token::Comma | Token::Whitespace | Token::Function(_)) || first.i == 0 && matches!(t, Token::CloseParen | Token::Number(_)))
+                && !matches!(value, [Token::Number(_)])
+        }
+        n if n.ends_with("-color") => first.clone().color().is_some(),
+        _ => true,
+    }
+}
+
+fn is_wide(value: &[Token]) -> bool {
+    matches!(value, [Token::Ident(k)] if ["initial", "inherit", "unset", "revert", "revert-layer"].iter().any(|w| k.eq_ignore_ascii_case(w)))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Decl {
+    pub name: String,
+    pub value: String,
+    pub important: bool,
+}
+
+/// A CSS declaration block.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Block {
+    pub decls: Vec<Decl>,
+}
+
+impl Block {
+    pub fn parse(text: &str) -> Block {
+        let mut b = Block::default();
+        for d in parse_declarations(text) {
+            b.put(&d.name, &d.value, d.important, true);
+        }
+        b
+    }
+
+    /// Sets a property from text. Returns false if that changes nothing.
+    pub fn set(&mut self, name: &str, value: &str, important: bool) -> bool {
+        let tokens = tokenize(value);
+        self.put(name, trim(&tokens), important, false)
+    }
+
+    fn put(&mut self, name: &str, value: &[Token], important: bool, last_wins: bool) -> bool {
+        if name.starts_with("--") {
+            return self.store(name, custom_value(value), important, last_wins);
+        }
+        let name = canonical(name);
+        if !accepts(name, value) {
+            return false;
+        }
+        let mut changed = false;
+        for (n, v) in expand(name, value) {
+            changed |= self.store(n, v, important, last_wins);
+        }
+        changed
+    }
+
+    fn store(&mut self, name: &str, value: String, important: bool, last_wins: bool) -> bool {
+        // What a longhand set before does not matter after its shorthand.
+        if KEPT.contains(&name) {
+            if let Some(i) = info(name) {
+                self.decls.retain(|d| !i.longhands.contains(&d.name.as_str()));
+            }
+        }
+        let new = Decl { name: name.to_string(), value, important };
+        match self.decls.iter().position(|d| d.name == name) {
+            Some(i) if last_wins => {
+                if self.decls[i].important && !important {
+                    return false;
+                }
+                self.decls.remove(i);
+                self.decls.push(new);
+                true
+            }
+            Some(i) => {
+                let changed = self.decls[i] != new;
+                self.decls[i] = new;
+                changed
+            }
+            None => {
+                self.decls.push(new);
+                true
+            }
+        }
+    }
+
+    fn find(&self, name: &str) -> Option<&Decl> {
+        self.decls.iter().find(|d| d.name == name)
+    }
+
+    pub fn get(&self, name: &str) -> String {
+        let name = canonical(name);
+        if let Some(d) = self.find(name) {
+            return d.value.clone();
+        }
+        let Some(i) = info(name).filter(|i| i.longhands.len() > 1) else { return String::new() };
+        let parts: Option<Vec<&Decl>> = i.longhands.iter().map(|l| self.find(l)).collect();
+        match parts {
+            Some(p) if p.iter().all(|d| d.important == p[0].important) => {
+                let values: Vec<&str> = p.iter().map(|d| d.value.as_str()).collect();
+                compose(name, &i.longhands, &values)
+            }
+            _ => String::new(),
+        }
+    }
+
+    pub fn important(&self, name: &str) -> bool {
+        let name = canonical(name);
+        if let Some(d) = self.find(name) {
+            return d.important;
+        }
+        let longhands = info(name).map_or(&[][..], |i| &i.longhands[..]);
+        !longhands.is_empty() && longhands.iter().all(|l| self.find(l).is_some_and(|d| d.important))
+    }
+
+    /// Returns false if there was nothing to remove.
+    pub fn remove(&mut self, name: &str) -> bool {
+        let name = canonical(name);
+        let longhands = info(name).map_or(&[][..], |i| &i.longhands[..]);
+        let before = self.decls.len();
+        self.decls.retain(|d| d.name != name && !longhands.contains(&d.name.as_str()));
+        self.decls.len() != before
+    }
+}
+
+impl std::fmt::Display for Block {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut done: Vec<&str> = Vec::new();
+        let mut first = true;
+        for d in &self.decls {
+            if done.contains(&d.name.as_str()) {
+                continue;
+            }
+            let mut out = (d.name.as_str(), d.value.clone());
+            for p in table().parents.get(d.name.as_str()).into_iter().flatten() {
+                let longhands = &table().infos[p].longhands;
+                if longhands.iter().any(|l| done.contains(l)) || self.find(p).is_some() {
+                    continue;
+                }
+                let v = self.get(p);
+                if !v.is_empty() {
+                    done.extend(longhands);
+                    out = (p, v);
+                    break;
+                }
+            }
+            if !first {
+                f.write_str(" ")?;
+            }
+            first = false;
+            let gap = if out.1.is_empty() { "" } else { " " };
+            write!(f, "{}:{gap}{}{};", out.0, out.1, if d.important { " !important" } else { "" })?;
+        }
+        Ok(())
+    }
+}
+
+// ---- shorthands -------------------------------------------------------
+
+/// Splits at whitespace outside of any block.
+fn words(t: &[Token]) -> Vec<&[Token]> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < t.len() {
+        if t[i] == Token::Whitespace {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i = if t[i].closer().is_some() { block_end(t, i) + 1 } else { i + 1 };
+        // A slash or comma is a word of its own.
+        out.push(&t[start..i.min(t.len())]);
+    }
+    out
+}
+fn commas(t: &[Token]) -> Vec<&[Token]> {
+    crate::selector::split_commas(t)
+}
+
+fn ident(t: &[Token]) -> String {
+    match t {
+        [Token::Ident(i)] => i.to_ascii_lowercase(),
+        _ => String::new(),
+    }
+}
+fn is_color(t: &[Token]) -> bool {
+    let mut c = Cur::new(t, Units::default());
+    c.color().is_some() && c.done()
+}
+fn is_time(t: &[Token]) -> bool {
+    matches!(t, [Token::Dimension(_, u)] if u.eq_ignore_ascii_case("s") || u.eq_ignore_ascii_case("ms"))
+}
+const STYLES: &[&str] =
+    &["none", "hidden", "solid", "dashed", "dotted", "double", "groove", "ridge", "inset", "outset", "wavy", "auto"];
+
+/// The longhands that a declaration sets.
+fn expand(name: &str, value: &[Token]) -> Vec<(&'static str, String)> {
+    let Some(i) = info(name) else { return Vec::new() };
+    let whole = || vec![(i.name, serialize(name, value))];
+    let has_var = value.iter().any(|t| matches!(t, Token::Function(f) if &**f == "var"));
+    if i.longhands.len() < 2 || has_var {
+        return whole();
+    }
+    let all = |v: &str| i.longhands.iter().map(|l| (*l, v.to_string())).collect::<Vec<_>>();
+    if is_wide(value) {
+        return all(&ident(value));
+    }
+    if KEPT.contains(&name) {
+        return whole();
+    }
+    let w = words(value);
+    let part = |k: usize| serialize(i.longhands[0], w[k]);
+    match name {
+        "margin" | "padding" | "inset" | "border-width" | "border-style" | "border-color" | "scroll-margin"
+        | "scroll-padding"
+            if (1..=4).contains(&w.len()) =>
+        {
+            let n = w.len();
+            let pick = [0, if n > 1 { 1 } else { 0 }, if n > 2 { 2 } else { 0 }, if n > 3 { 3 } else if n > 1 { 1 } else { 0 }];
+            i.longhands.iter().zip(pick).map(|(l, k)| (*l, part(k))).collect()
+        }
+        "border-radius" => {
+            let halves: Vec<&[&[Token]]> = w.split(|t| matches!(t, [Token::Delim('/')])).collect();
+            let corner = |h: &[&[Token]], k: usize| {
+                let n = h.len();
+                let k = [0, if n > 1 { 1 } else { 0 }, if n > 2 { 2 } else { 0 }, if n > 3 { 3 } else if n > 1 { 1 } else { 0 }][k];
+                h.get(k).map(|t| serialize("border-top-left-radius", t)).unwrap_or_default()
+            };
+            (0..4)
+                .map(|k| {
+                    let (a, b) = (corner(halves[0], k), halves.get(1).map(|h| corner(h, k)));
+                    let v = match b {
+                        Some(b) if b != a => format!("{a} {b}"),
+                        _ => a,
+                    };
+                    (i.longhands[k], v)
+                })
+                .collect()
+        }
+        "flex" => {
+            let (mut grow, mut shrink, mut basis) = (None, None, None);
+            match ident(value).as_str() {
+                "none" => return flex(i, "0", "0", "auto"),
+                "auto" => return flex(i, "1", "1", "auto"),
+                _ => {}
+            }
+            for t in &w {
+                match t {
+                    [Token::Number(n)] if grow.is_none() => grow = Some(num(*n)),
+                    [Token::Number(n)] if shrink.is_none() && basis.is_none() => shrink = Some(num(*n)),
+                    t => basis = Some(serialize("flex-basis", t)),
+                }
+            }
+            let or = |v: Option<String>, d: &str| v.unwrap_or(d.to_string());
+            let auto = grow.is_none();
+            flex(i, &or(grow, "1"), &or(shrink, "1"), &or(basis, if auto { "auto" } else { "0%" }))
+        }
+        "background" => expand_background(value),
+        "font" => expand_font(i, value, &w),
+        "transition" => layers(i, value, |w| {
+            let (mut property, mut times, mut easing, mut behavior) = (None, Vec::new(), None, None);
+            for t in w {
+                let id = ident(t);
+                if is_time(t) {
+                    times.push(serialize("transition-duration", t));
+                } else if id == "allow-discrete" {
+                    behavior = Some(id);
+                } else if matches!(t, [Token::Function(_), ..]) || EASINGS.contains(&id.as_str()) {
+                    easing = Some(serialize("transition-timing-function", t));
+                } else {
+                    property = Some(serialize("transition-property", t));
+                }
+            }
+            let mut times = times.into_iter();
+            vec![property, times.next(), easing, times.next(), behavior]
+        }),
+        "animation" => layers(i, value, |w| {
+            let mut out: Vec<Option<String>> = vec![None; i.longhands.len()];
+            for t in w {
+                let id = ident(t);
+                let at = if is_time(t) {
+                    if out[0].is_none() { 0 } else { 2 }
+                } else if matches!(t, [Token::Function(_), ..]) || EASINGS.contains(&id.as_str()) {
+                    1
+                } else if id == "infinite" || matches!(t, [Token::Number(_)]) {
+                    3
+                } else if matches!(id.as_str(), "normal" | "reverse" | "alternate" | "alternate-reverse") {
+                    4
+                } else if matches!(id.as_str(), "forwards" | "backwards" | "both") {
+                    5
+                } else if matches!(id.as_str(), "running" | "paused") {
+                    6
+                } else {
+                    7
+                };
+                out[at] = Some(serialize("animation-name", t));
+            }
+            out
+        }),
+        "list-style" => {
+            let mut out = all("initial");
+            for t in &w {
+                let at = match ident(t).as_str() {
+                    "inside" | "outside" => 0,
+                    "none" => {
+                        out[1].1 = "none".into();
+                        if out[2].1 == "initial" { 2 } else { continue }
+                    }
+                    _ if matches!(t, [Token::Url(_)] | [Token::Function(_), ..]) => 1,
+                    _ => 2,
+                };
+                out[at].1 = serialize(i.longhands[at], t);
+            }
+            out
+        }
+        "text-decoration" => {
+            let mut out = all("initial");
+            let mut lines: Vec<String> = Vec::new();
+            for t in &w {
+                match ident(t).as_str() {
+                    k @ ("none" | "underline" | "overline" | "line-through" | "blink") => lines.push(k.to_string()),
+                    k @ ("solid" | "double" | "dotted" | "dashed" | "wavy") => out[2].1 = k.to_string(),
+                    _ if is_color(t) => out[3].1 = serialize("color", t),
+                    _ => out[1].1 = serialize("text-decoration-thickness", t),
+                }
+            }
+            if !lines.is_empty() {
+                out[0].1 = lines.join(" ");
+            }
+            out
+        }
+        "flex-flow" => {
+            let mut out = all("initial");
+            for t in &w {
+                let k = ident(t);
+                let at = k.contains("wrap") as usize;
+                out[at].1 = k;
+            }
+            out
+        }
+        "grid-area" | "grid-row" | "grid-column" => {
+            let parts: Vec<String> =
+                value.split(|t| *t == Token::Delim('/')).map(|t| serialize(name, trim(t))).collect();
+            let auto_of = |k: usize| {
+                let source = parts.get(k).cloned();
+                let named = source.filter(|s| s.starts_with(|c: char| c.is_alphabetic()) && !s.starts_with("span") && s != "auto");
+                named.unwrap_or("auto".into())
+            };
+            let count = i.longhands.len();
+            i.longhands
+                .iter()
+                .enumerate()
+                .map(|(k, l)| {
+                    let from = if count == 2 || k < 2 { 0 } else { k - 2 };
+                    let v = parts.get(k).cloned().unwrap_or_else(|| {
+                        // A missing column start repeats the row start.
+                        if k == 3 && parts.len() < 2 { auto_of(0) } else { auto_of(from) }
+                    });
+                    (*l, v)
+                })
+                .collect()
+        }
+        _ if i.longhands.iter().any(|l| l.ends_with("-width")) && i.longhands.iter().any(|l| l.ends_with("-style")) => {
+            let (mut width, mut style, mut color) = ("initial".to_string(), "initial".to_string(), "initial".to_string());
+            for t in &w {
+                if STYLES.contains(&ident(t).as_str()) {
+                    style = ident(t);
+                } else if is_color(t) {
+                    color = serialize("color", t);
+                } else {
+                    width = serialize("border-top-width", t);
+                }
+            }
+            let of = |l: &str| match l.rsplit('-').next() {
+                Some("width") => width.clone(),
+                Some("style") => style.clone(),
+                Some("color") => color.clone(),
+                _ => "initial".into(),
+            };
+            i.longhands.iter().map(|l| (*l, of(l))).collect()
+        }
+        _ if i.longhands.len() == 2 && (1..=2).contains(&w.len()) => {
+            let b = serialize(i.longhands[1], w[w.len() - 1]);
+            vec![(i.longhands[0], part(0)), (i.longhands[1], b)]
+        }
+        _ => whole(),
+    }
+}
+
+fn flex(i: &'static Info, grow: &str, shrink: &str, basis: &str) -> Vec<(&'static str, String)> {
+    i.longhands.iter().copied().zip([grow, shrink, basis].map(str::to_string)).collect()
+}
+
+const EASINGS: &[&str] = &["ease", "linear", "ease-in", "ease-out", "ease-in-out", "step-start", "step-end"];
+
+/// Shorthands with a list of layers. `f` finds the value of each longhand.
+fn layers(
+    i: &'static Info,
+    value: &[Token],
+    f: impl Fn(&[&[Token]]) -> Vec<Option<String>>,
+) -> Vec<(&'static str, String)> {
+    let rows: Vec<Vec<Option<String>>> = commas(value).into_iter().map(|l| f(&words(l))).collect();
+    i.longhands
+        .iter()
+        .enumerate()
+        .map(|(k, l)| {
+            let column: Vec<Option<&String>> = rows.iter().map(|r| r.get(k).and_then(|v| v.as_ref())).collect();
+            if column.iter().all(|v| v.is_none()) {
+                return (*l, "initial".to_string());
+            }
+            let first = |s: &str| s.split(", ").next().unwrap_or("").to_string();
+            let initial = info(l).map_or(String::new(), |i| first(i.initial));
+            (*l, column.into_iter().map(|v| v.cloned().unwrap_or(initial.clone())).collect::<Vec<_>>().join(", "))
+        })
+        .collect()
+}
+
+fn expand_background(value: &[Token]) -> Vec<(&'static str, String)> {
+    let i = info("background").expect("a known property");
+    let mut color = "initial".to_string();
+    let mut out = layers(i, value, |w| {
+        // image, position x, position y, size, repeat, attachment, origin, clip, color
+        let mut out: Vec<Option<String>> = vec![None; 9];
+        let (mut position, mut size, mut after_slash) = (Vec::new(), Vec::new(), false);
+        for t in w {
+            let id = ident(t);
+            match id.as_str() {
+                "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "round" | "space" => {
+                    out[4] = Some(out[4].take().map_or(id.clone(), |o| format!("{o} {id}")))
+                }
+                "scroll" | "fixed" | "local" => out[5] = Some(id),
+                "border-box" | "padding-box" | "content-box" | "text" => {
+                    if out[6].is_none() && id != "text" {
+                        out[6] = Some(id.clone());
+                    }
+                    out[7] = Some(id);
+                }
+                "none" => out[0] = Some(id),
+                _ if matches!(t, [Token::Delim('/')]) => after_slash = true,
+                _ if is_color(t) => out[8] = Some(serialize("color", t)),
+                _ if matches!(t, [Token::Url(_)]) || matches!(t, [Token::Function(f), ..] if !matches!(&**f, "calc" | "min" | "max" | "clamp")) => {
+                    out[0] = Some(serialize("background-image", t))
+                }
+                _ if after_slash => size.push(serialize("background-size", t)),
+                _ => position.push(serialize("background-position", t)),
+            }
+        }
+        if !position.is_empty() {
+            let vertical = |s: &str| matches!(s, "top" | "bottom");
+            let horizontal = |s: &str| matches!(s, "left" | "right");
+            match position.len() {
+                1 if vertical(&position[0]) => position.insert(0, "center".into()),
+                1 => position.push("center".into()),
+                2 if vertical(&position[0]) || horizontal(&position[1]) => position.swap(0, 1),
+                _ => {}
+            }
+            let half = position.len() / 2;
+            out[1] = Some(position[..half].join(" "));
+            out[2] = Some(position[half..].join(" "));
+        }
+        if !size.is_empty() {
+            out[3] = Some(size.join(" "));
+        }
+        out
+    });
+    // Only the last layer has a colour.
+    if let Some(c) = out.last_mut() {
+        if c.1 != "initial" {
+            color = c.1.rsplit(", rgb").next().map_or(c.1.clone(), |r| if r.len() < c.1.len() { format!("rgb{r}") } else { c.1.clone() });
+        }
+        c.1 = color;
+    }
+    out
+}
+
+fn expand_font(i: &'static Info, value: &[Token], w: &[&[Token]]) -> Vec<(&'static str, String)> {
+    let mut out: Vec<(&'static str, String)> = i.longhands.iter().map(|l| (*l, "initial".to_string())).collect();
+    let mut set = |name: &str, v: String| {
+        if let Some(o) = out.iter_mut().find(|o| o.0 == name) {
+            o.1 = v;
+        }
+    };
+    let mut k = 0;
+    while k < w.len() {
+        let id = ident(w[k]);
+        match id.as_str() {
+            "normal" => {}
+            "italic" | "oblique" => set("font-style", id),
+            "small-caps" => set("font-variant-caps", id),
+            "bold" | "bolder" | "lighter" => set("font-weight", id),
+            _ if id.contains("condensed") || id.contains("expanded") => set("font-stretch", id),
+            _ if matches!(w[k], [Token::Number(_)]) => set("font-weight", serialize("font-weight", w[k])),
+            _ => break,
+        }
+        k += 1;
+    }
+    let Some(size) = w.get(k) else {
+        return vec![(i.name, serialize("font", value))];
+    };
+    set("font-size", serialize("font-size", size));
+    k += 1;
+    if matches!(w.get(k), Some([Token::Delim('/')])) {
+        if let Some(l) = w.get(k + 1) {
+            set("line-height", serialize("line-height", l));
+        }
+        k += 2;
+    }
+    match w.get(k).and_then(|f| f.first()) {
+        Some(first) => {
+            let start = value.iter().position(|t| std::ptr::eq(t, first)).unwrap_or(0);
+            set("font-family", serialize("font-family", trim(&value[start..])));
+        }
+        // A system font.
+        None => return vec![(i.name, serialize("font", value))],
+    }
+    out
+}
+
+/// The value of a shorthand from those of its longhands, or nothing if it
+/// cannot express them.
+pub fn compose(name: &str, longhands: &[&str], v: &[&str]) -> String {
+    let wide = |s: &str| matches!(s, "inherit" | "unset" | "revert" | "revert-layer");
+    if v.iter().any(|x| wide(x) || x.is_empty()) {
+        return if v.iter().all(|x| *x == v[0]) { v[0].to_string() } else { String::new() };
+    }
+    if v.iter().all(|x| *x == "initial") {
+        return "initial".into();
+    }
+    let value = |l: &str| longhands.iter().position(|x| *x == l).map_or("", |i| v[i]);
+    let parts = |names: &[&str]| -> String {
+        names.iter().map(|n| value(n)).filter(|s| !s.is_empty() && *s != "initial").collect::<Vec<_>>().join(" ")
+    };
+    match name {
+        "margin" | "padding" | "inset" | "border-width" | "border-style" | "border-color" | "scroll-margin"
+        | "scroll-padding" => four(v),
+        "border-radius" => {
+            let split: Vec<(&str, &str)> = v.iter().map(|x| x.split_once(' ').unwrap_or((x, x))).collect();
+            let (a, b): (Vec<&str>, Vec<&str>) = split.into_iter().unzip();
+            if a == b { four(&a) } else { format!("{} / {}", four(&a), four(&b)) }
+        }
+        "border" | "border-block" | "border-inline" => {
+            let of = |end: &str| -> Option<&str> {
+                let mut all = longhands.iter().zip(v).filter(|(l, _)| l.ends_with(end) && !l.contains("image"));
+                let first = all.next()?.1;
+                all.all(|(_, x)| x == first).then_some(*first)
+            };
+            match (of("-width"), of("-style"), of("-color")) {
+                (Some(w), Some(s), Some(c)) => {
+                    let r = [w, s, c].into_iter().filter(|x| *x != "initial").collect::<Vec<_>>().join(" ");
+                    if r.is_empty() { "initial".into() } else { r }
+                }
+                _ => String::new(),
+            }
+        }
+        "background" => {
+            let columns: Vec<Vec<&str>> = v.iter().map(|x| split_top(x)).collect();
+            let count = columns[0].len();
+            let mut out = Vec::new();
+            for k in 0..count {
+                let at = |c: usize| {
+                    let x = columns[c].get(k % columns[c].len().max(1)).copied().unwrap_or("initial");
+                    if x == "initial" { "" } else { x }
+                };
+                let mut s: Vec<String> = vec![at(0).into()];
+                let position = [at(1), at(2)].join(" ").trim().to_string();
+                let has_size = !at(3).is_empty() && at(3) != "auto";
+                s.push(if has_size && position.is_empty() { "0% 0%".into() } else { position });
+                if has_size {
+                    s.push(format!("/ {}", at(3)));
+                }
+                s.extend([4, 5, 6].map(|c| at(c).to_string()));
+                if at(7) != at(6) {
+                    s.push(at(7).into());
+                }
+                if k + 1 == count && columns[8][0] != "initial" {
+                    s.push(v[8].into());
+                }
+                out.push(s.into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" "));
+            }
+            out.join(", ")
+        }
+        "font" => {
+            let mut s = parts(&["font-style", "font-variant-caps", "font-weight", "font-stretch", "font-size"]);
+            let lh = value("line-height");
+            if !matches!(lh, "initial" | "normal") {
+                s += &format!(" / {lh}");
+            }
+            format!("{s} {}", value("font-family"))
+        }
+        "transition" | "animation" => {
+            let columns: Vec<Vec<&str>> = v.iter().map(|x| split_top(x)).collect();
+            let count = columns.iter().map(Vec::len).max().unwrap_or(1);
+            let rows = (0..count).map(|k| {
+                let row = columns.iter().zip(longhands).filter_map(|(c, l)| {
+                    let x = c[k % c.len()];
+                    let skip = x == "initial" || info(l).is_some_and(|i| i.initial == x);
+                    (!skip).then_some(x)
+                });
+                let row = row.collect::<Vec<_>>().join(" ");
+                if row.is_empty() { if name == "transition" { "all".into() } else { "none".into() } } else { row }
+            });
+            rows.collect::<Vec<_>>().join(", ")
+        }
+        "grid-area" | "grid-row" | "grid-column" => {
+            let mut n = v.len();
+            let implied = |a: &str, b: &str| b == "auto" && !a.starts_with(|c: char| c.is_alphabetic() && !a.starts_with("span")) || a == b && a.starts_with(|c: char| c.is_alphabetic());
+            while n > 1 && implied(v[if n > 2 { n - 3 } else { 0 }], v[n - 1]) {
+                n -= 1;
+            }
+            v[..n].join(" / ")
+        }
+        "flex" => v.join(" "),
+        "list-style" | "text-decoration" | "outline" | "column-rule" | "flex-flow" => {
+            let skip = |l: &str, x: &str| x == "initial" || (name != "outline" && info(l).is_some_and(|i| i.initial == x));
+            let r: Vec<&str> = longhands.iter().zip(v).filter(|(l, x)| !skip(l, x)).map(|x| *x.1).collect();
+            if r.is_empty() { v[0].to_string() } else { r.join(" ") }
+        }
+        n if n.starts_with("border-") && v.len() == 3 => {
+            let r: Vec<&str> = v.iter().copied().filter(|x| *x != "initial").collect();
+            r.join(" ")
+        }
+        _ if v.len() == 2 => {
+            if v[0] == v[1] { v[0].to_string() } else { v.join(" ") }
+        }
+        _ => {
+            let r: Vec<&str> = v.iter().copied().filter(|x| *x != "initial").collect();
+            r.join(" ")
+        }
+    }
+}
+
+fn four(v: &[&str]) -> String {
+    let [a, b, c, d] = v else { return v.join(" ") };
+    if b == d {
+        if a == c {
+            return if a == b { a.to_string() } else { format!("{a} {b}") };
+        }
+        return format!("{a} {b} {c}");
+    }
+    format!("{a} {b} {c} {d}")
+}
+
+/// Splits text at commas outside of parentheses.
+fn split_top(s: &str) -> Vec<&str> {
+    let (mut depth, mut start, mut out) = (0, 0, Vec::new());
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(s[start..].trim());
+    out
+}
+
+// ---- values as text ---------------------------------------------------
+
+/// A number with at most six significant digits.
+pub fn num(v: f32) -> String {
+    if v == 0.0 || !v.is_finite() {
+        return if v.is_infinite() { if v > 0.0 { "infinity" } else { "-infinity" }.into() } else { "0".into() };
+    }
+    if v.fract() == 0.0 && v.abs() < 1e15 {
+        return format!("{}", v as i64);
+    }
+    let digits = (5 - (v.abs() as f64).log10().floor() as i32).clamp(0, 12) as usize;
+    let s = format!("{:.digits$}", v);
+    if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s }
+}
+fn px(v: f32) -> String {
+    num(v) + "px"
+}
+
+pub fn color(c: Color) -> String {
+    if c.a == 255 {
+        return format!("rgb({}, {}, {})", c.r, c.g, c.b);
+    }
+    // The shortest alpha that gives the same byte.
+    let a = c.a as f32 / 255.0;
+    let two = (a * 100.0).round() / 100.0;
+    let a = if (two * 255.0).round() as u8 == c.a { two } else { (a * 1000.0).round() / 1000.0 };
+    format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, num(a))
+}
+
+fn quoted(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if c.is_control() => out += &format!("\\{:x} ", c as u32),
+            c => out.push(c),
+        }
+    }
+    out + "\""
+}
+
+/// An identifier with whatever needs it escaped (`CSS.escape`).
+pub fn escape(s: &str) -> String {
+    let mut out = String::new();
+    let chars: Vec<char> = s.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        match c {
+            '\0' => out.push('\u{fffd}'),
+            '\x01'..='\x1f' | '\x7f' => out += &format!("\\{:x} ", c as u32),
+            '0'..='9' if i == 0 || (i == 1 && chars[0] == '-') => out += &format!("\\{:x} ", c as u32),
+            '-' if chars.len() == 1 => out += "\\-",
+            c if c >= '\u{80}' || c == '-' || c == '_' || c.is_ascii_alphanumeric() => out.push(c),
+            c => {
+                out.push('\\');
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+/// Whether a plain zero in this property is a length.
+fn takes_length(name: &str) -> bool {
+    let ends = [
+        "width", "height", "top", "right", "bottom", "left", "gap", "radius", "spacing", "indent", "size", "basis",
+        "offset", "shadow", "position", "origin", "translate", "transform", "margin", "padding", "inset", "start",
+        "end", "distance", "perspective", "-x", "-y", "thickness",
+    ];
+    ends.iter().any(|e| name.ends_with(e)) && !name.starts_with("grid-") && !name.starts_with("font-size-adjust")
+}
+/// Whether identifiers in this property are names that authors choose.
+fn has_names(name: &str) -> bool {
+    matches!(
+        name,
+        "font-family" | "font" | "animation-name" | "animation" | "grid-area" | "grid-row" | "grid-column"
+            | "grid-template-areas" | "grid-template-columns" | "grid-template-rows" | "grid-template" | "grid"
+            | "counter-reset" | "counter-increment" | "counter-set" | "view-transition-name" | "container-name"
+            | "container" | "will-change" | "content" | "quotes" | "anchor-name" | "position-anchor"
+    ) || name.starts_with("grid-")
+}
+
+fn custom_value(value: &[Token]) -> String {
+    text(value, false, false, true)
+}
+/// The text of a value in its canonical form.
+pub fn serialize(name: &str, value: &[Token]) -> String {
+    text(trim(value), takes_length(name), !has_names(name), false)
+}
+/// Any tokens as text.
+pub fn token_text(value: &[Token]) -> String {
+    text(trim(value), false, false, true)
+}
+
+fn text(t: &[Token], lengths: bool, lower: bool, raw: bool) -> String {
+    let mut out = String::new();
+    let mut depth: Vec<String> = Vec::new();
+    let mut i = 0;
+    let case = |s: &str| if lower { s.to_ascii_lowercase() } else { s.to_string() };
+    while i < t.len() {
+        let in_math = depth.last().is_some_and(|f| matches!(f.as_str(), "calc" | "min" | "max" | "clamp" | "" ));
+        match &t[i] {
+            Token::Ident(s) => out += &case(&if lower { s.to_string() } else { escape(s) }),
+            Token::Function(f) => {
+                if !raw && matches!(&**f, "rgb" | "rgba" | "hsl" | "hsla" | "hwb") {
+                    let end = block_end(t, i).min(t.len() - 1);
+                    if let Some(Some(c)) = Cur::new(&t[i..=end], Units::default()).color() {
+                        out += &color(c);
+                        i = end + 1;
+                        continue;
+                    }
+                }
+                out += f;
+                out.push('(');
+                depth.push(f.to_ascii_lowercase());
+            }
+            Token::AtKeyword(s) => out += &format!("@{s}"),
+            Token::Hash(h, _) => match crate::values::hex_color(h).filter(|_| !raw) {
+                Some(c) => out += &color(c),
+                None => out += &format!("#{h}"),
+            },
+            Token::String(s) => out += &quoted(s),
+            Token::Url(u) => out += &format!("url({})", quoted(u)),
+            Token::Delim('/') if !raw => {
+                while out.ends_with(' ') {
+                    out.pop();
+                }
+                out += " / ";
+                while t.get(i + 1) == Some(&Token::Whitespace) {
+                    i += 1;
+                }
+            }
+            Token::Delim(c) => out.push(*c),
+            Token::Number(n) if *n == 0.0 && lengths && !in_math => {
+                let plain = depth.last().is_some_and(|f| !f.starts_with("translate") && f != "inset");
+                out += if plain { "0" } else { "0px" };
+            }
+            Token::Number(n) => out += &num(*n),
+            Token::Percentage(n) => out += &(num(*n) + "%"),
+            Token::Dimension(n, u) => out += &(num(*n) + &u.to_ascii_lowercase()),
+            Token::Whitespace => {
+                if !out.ends_with(' ') {
+                    out.push(' ');
+                }
+            }
+            Token::Cdo => out += "<!--",
+            Token::Cdc => out += "-->",
+            Token::Colon => out.push(':'),
+            Token::Semicolon => out.push(';'),
+            Token::Comma if raw => out.push(','),
+            Token::Comma => {
+                while out.ends_with(' ') {
+                    out.pop();
+                }
+                out += ", ";
+                while t.get(i + 1) == Some(&Token::Whitespace) {
+                    i += 1;
+                }
+            }
+            Token::OpenSquare => out.push('['),
+            Token::CloseSquare => out.push(']'),
+            Token::OpenParen => {
+                out.push('(');
+                depth.push(String::new());
+            }
+            Token::CloseParen => {
+                if !raw {
+                    while out.ends_with(' ') {
+                        out.pop();
+                    }
+                }
+                out.push(')');
+                depth.pop();
+            }
+            Token::OpenCurly => out.push('{'),
+            Token::CloseCurly => out.push('}'),
+            Token::BadString | Token::BadUrl => {}
+        }
+        i += 1;
+    }
+    out.trim_end().to_string()
+}
+
+// ---- computed values --------------------------------------------------
+
+/// Sizes from layout, for the properties whose resolved values are used
+/// values. Sides are in the usual order.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Used {
+    /// The size that `width` and `height` set, unless the box is inline.
+    pub size: Option<(f32, f32)>,
+    pub margin: [f32; 4],
+    pub padding: [f32; 4],
+    pub inset: Option<[f32; 4]>,
+}
+
+pub fn lp(v: &Lp) -> String {
+    fn inner(v: &Lp) -> String {
+        match v {
+            Lp::Linear { px: p, pct } if *pct == 0.0 => px(*p),
+            Lp::Linear { px: p, pct } if *p == 0.0 => num(pct * 100.0) + "%",
+            Lp::Linear { px: p, pct } => {
+                format!("{}% {} {}", num(pct * 100.0), if *p < 0.0 { "-" } else { "+" }, px(p.abs()))
+            }
+            Lp::Expr(e) => match &**e {
+                LpExpr::Min(l) => format!("min({})", l.iter().map(inner).collect::<Vec<_>>().join(", ")),
+                LpExpr::Max(l) => format!("max({})", l.iter().map(inner).collect::<Vec<_>>().join(", ")),
+                LpExpr::Add(a, b) => format!("{} + {}", inner(a), inner(b)),
+                LpExpr::Scale(a, f) => format!("({}) * {}", inner(a), num(*f)),
+            },
+        }
+    }
+    let s = inner(v);
+    if s.contains(' ') && !((s.starts_with("min(") || s.starts_with("max(")) && matches!(v, Lp::Expr(e) if matches!(**e, LpExpr::Min(_) | LpExpr::Max(_)))) {
+        return format!("calc({s})");
+    }
+    s
+}
+fn size(s: &Size, auto: &str) -> String {
+    match s {
+        Size::Auto => auto.into(),
+        Size::Lp(l) => lp(l),
+        Size::MinContent => "min-content".into(),
+        Size::MaxContent => "max-content".into(),
+        Size::FitContent => "fit-content".into(),
+    }
+}
+fn display(d: Display) -> &'static str {
+    match d {
+        Display::None => "none",
+        Display::Contents => "contents",
+        Display::Inline => "inline",
+        Display::Block => "block",
+        Display::InlineBlock => "inline-block",
+        Display::ListItem => "list-item",
+        Display::FlowRoot => "flow-root",
+        Display::Flex => "flex",
+        Display::InlineFlex => "inline-flex",
+        Display::Grid => "grid",
+        Display::InlineGrid => "inline-grid",
+        Display::Table => "table",
+        Display::InlineTable => "inline-table",
+        Display::TableRow => "table-row",
+        Display::TableHeaderGroup => "table-header-group",
+        Display::TableRowGroup => "table-row-group",
+        Display::TableFooterGroup => "table-footer-group",
+        Display::TableCell => "table-cell",
+        Display::TableCaption => "table-caption",
+        Display::TableColumn => "table-column",
+        Display::TableColumnGroup => "table-column-group",
+    }
+}
+fn list_style(l: ListStyle) -> &'static str {
+    match l {
+        ListStyle::None => "none",
+        ListStyle::Disc => "disc",
+        ListStyle::Circle => "circle",
+        ListStyle::Square => "square",
+        ListStyle::DisclosureOpen => "disclosure-open",
+        ListStyle::DisclosureClosed => "disclosure-closed",
+        ListStyle::Decimal => "decimal",
+        ListStyle::DecimalLeadingZero => "decimal-leading-zero",
+        ListStyle::LowerAlpha => "lower-alpha",
+        ListStyle::UpperAlpha => "upper-alpha",
+        ListStyle::LowerRoman => "lower-roman",
+        ListStyle::UpperRoman => "upper-roman",
+    }
+}
+fn shadows(l: &[Shadow], current: Color, boxes: bool) -> String {
+    if l.is_empty() {
+        return "none".into();
+    }
+    let one = |s: &Shadow| {
+        let mut o = format!("{} {} {} {}", color(s.color.unwrap_or(current)), px(s.x), px(s.y), px(s.blur));
+        if boxes {
+            o += &format!(" {}", px(s.spread));
+            if s.inset {
+                o += " inset";
+            }
+        }
+        o
+    };
+    l.iter().map(one).collect::<Vec<_>>().join(", ")
+}
+fn image(i: &Image, current: Color) -> String {
+    let stops = |l: &[ColorStop]| -> String {
+        let one = |s: &ColorStop| match s.at {
+            Some((px_, pct)) if px_ == 0.0 => format!("{} {}%", color(s.color), num(pct * 100.0)),
+            Some((px_, _)) => format!("{} {}", color(s.color), px(px_)),
+            None => color(s.color),
+        };
+        let _ = current;
+        l.iter().map(one).collect::<Vec<_>>().join(", ")
+    };
+    match i {
+        Image::None => "none".into(),
+        Image::Url(u) => format!("url({})", quoted(u)),
+        Image::Linear { corner, angle, stops: s, repeating } => {
+            let to = match corner {
+                Some((x, y)) => format!(
+                    "to {} {}, ",
+                    if *x < 0.0 { "left" } else { "right" },
+                    if *y < 0.0 { "top" } else { "bottom" }
+                ),
+                None if (*angle - 180.0).abs() < 1e-3 => String::new(),
+                None => format!("{}deg, ", num(*angle)),
+            };
+            format!("{}linear-gradient({to}{})", if *repeating { "repeating-" } else { "" }, stops(s))
+        }
+        Image::Radial { circle, center, stops: s, repeating } => {
+            let middle = *center == (Lp::pct(0.5), Lp::pct(0.5));
+            let at = if middle { String::new() } else { format!("at {} {}", lp(&center.0), lp(&center.1)) };
+            let shape = [if *circle { "circle" } else { "" }, &at].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>();
+            let shape = if shape.is_empty() { String::new() } else { shape.join(" ") + ", " };
+            format!("{}radial-gradient({shape}{})", if *repeating { "repeating-" } else { "" }, stops(s))
+        }
+    }
+}
+fn track(t: &Track) -> String {
+    match t {
+        Track::Size(s) => size(s, "auto"),
+        Track::Fr(f) => num(*f) + "fr",
+        Track::MinMax(a, b) => format!("minmax({}, {})", size(a, "auto"), track(b)),
+    }
+}
+fn tracks(l: &[TrackItem]) -> String {
+    if l.is_empty() {
+        return "none".into();
+    }
+    let one = |t: &TrackItem| match t {
+        TrackItem::Track(t) => track(t),
+        TrackItem::AutoRepeat { tracks, fit } => format!(
+            "repeat({}, {})",
+            if *fit { "auto-fit" } else { "auto-fill" },
+            tracks.iter().map(track).collect::<Vec<_>>().join(" ")
+        ),
+        TrackItem::LineName(n) => format!("[{n}]"),
+    };
+    l.iter().map(one).collect::<Vec<_>>().join(" ")
+}
+fn grid_line(l: &GridLine) -> String {
+    match l {
+        GridLine::Auto => "auto".into(),
+        GridLine::Line(n) => n.to_string(),
+        GridLine::Span(n) => format!("span {n}"),
+        GridLine::Name(n) => n.to_string(),
+    }
+}
+fn counters(l: &[(std::rc::Rc<str>, i32)]) -> String {
+    if l.is_empty() {
+        return "none".into();
+    }
+    l.iter().map(|(n, v)| format!("{n} {v}")).collect::<Vec<_>>().join(" ")
+}
+fn svg_paint(p: &SvgPaint, current: Color) -> String {
+    match p {
+        SvgPaint::None => "none".into(),
+        SvgPaint::Color(c) => color(c.unwrap_or(current)),
+        SvgPaint::Url(u) => format!("url({})", quoted(u)),
+    }
+}
+fn area(b: BoxArea) -> &'static str {
+    match b {
+        BoxArea::Border => "border-box",
+        BoxArea::Padding => "padding-box",
+        BoxArea::Content => "content-box",
+        BoxArea::Text => "text",
+    }
+}
+fn list<T>(l: &[T], empty: &str, f: impl Fn(&T) -> String) -> String {
+    if l.is_empty() { empty.into() } else { l.iter().map(f).collect::<Vec<_>>().join(", ") }
+}
+
+/// The physical property behind a logical one, for horizontal text.
+fn physical(name: &str, rtl: bool) -> String {
+    let (start, end) = if rtl { ("right", "left") } else { ("left", "right") };
+    match name {
+        "inline-size" => return "width".into(),
+        "block-size" => return "height".into(),
+        "min-inline-size" => return "min-width".into(),
+        "min-block-size" => return "min-height".into(),
+        "max-inline-size" => return "max-width".into(),
+        "max-block-size" => return "max-height".into(),
+        "border-start-start-radius" => return format!("border-top-{start}-radius"),
+        "border-start-end-radius" => return format!("border-top-{end}-radius"),
+        "border-end-start-radius" => return format!("border-bottom-{start}-radius"),
+        "border-end-end-radius" => return format!("border-bottom-{end}-radius"),
+        _ => {}
+    }
+    for (logical, side) in [("inline-start", start), ("inline-end", end), ("block-start", "top"), ("block-end", "bottom")] {
+        if let Some(prefix) = name.strip_prefix("inset-") {
+            if prefix == logical {
+                return side.into();
+            }
+        }
+        if name.starts_with("margin-") || name.starts_with("padding-") || name.starts_with("border-") {
+            if name.contains(logical) {
+                return name.replace(logical, side);
+            }
+        }
+    }
+    name.into()
+}
+
+/// The resolved value of a property. `matrix` gives that of `transform`.
+pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn Fn() -> String) -> String {
+    if name.starts_with("--") {
+        return s.text.vars.get(name).map(|v| token_text(v)).unwrap_or_default();
+    }
+    let name = canonical(name);
+    let Some(i) = info(name) else { return String::new() };
+    let t = &s.text;
+    let current = t.color;
+    let side = |n: &str| ["top", "right", "bottom", "left"].iter().position(|x| n.contains(x)).unwrap_or(0);
+    let physical = physical(name, t.rtl);
+    let v: String = match physical.as_str() {
+        "color" => color(current),
+        "display" => display(s.display).into(),
+        "position" => s.position.keyword().into(),
+        "float" => s.float.keyword().into(),
+        "clear" => s.clear.keyword().into(),
+        "overflow-x" | "overflow-y" => {
+            let (a, b) = if name.ends_with('x') { (s.overflow_x, s.overflow_y) } else { (s.overflow_y, s.overflow_x) };
+            let scrolls = |o| !matches!(o, Overflow::Visible | Overflow::Clip);
+            match a {
+                Overflow::Visible if scrolls(b) => "auto".into(),
+                Overflow::Clip if scrolls(b) => "hidden".into(),
+                a => a.keyword().into(),
+            }
+        }
+        "top" | "right" | "bottom" | "left" => {
+            let k = side(&physical);
+            match used.and_then(|u| u.inset) {
+                Some(v) => px(v[k]),
+                None => size(&s.inset[k], "auto"),
+            }
+        }
+        "z-index" => s.z_index.map_or("auto".into(), |z| z.to_string()),
+        "width" => used.and_then(|u| u.size).map_or_else(|| size(&s.width, "auto"), |v| px(v.0)),
+        "height" => used.and_then(|u| u.size).map_or_else(|| size(&s.height, "auto"), |v| px(v.1)),
+        "min-width" => size(&s.min_width, if used.is_some() { "auto" } else { "0px" }),
+        "min-height" => size(&s.min_height, if used.is_some() { "auto" } else { "0px" }),
+        "max-width" => size(&s.max_width, "none"),
+        "max-height" => size(&s.max_height, "none"),
+        "aspect-ratio" => match s.aspect_ratio {
+            Some(r) => format!("{}{} / 1", if s.aspect_auto { "auto " } else { "" }, num(r)),
+            None => "auto".into(),
+        },
+        "box-sizing" => if s.border_box { "border-box" } else { "content-box" }.into(),
+        n if n.starts_with("margin-") && info(n).is_some_and(|i| i.longhands.is_empty()) && !n.ends_with("trim") => {
+            let k = side(n);
+            used.map_or_else(|| size(&s.margin[k], "auto"), |u| px(u.margin[k]))
+        }
+        n if n.starts_with("padding-") && i.longhands.is_empty() => {
+            let k = side(n);
+            used.map_or_else(|| lp(&s.padding[k]), |u| px(u.padding[k]))
+        }
+        "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width" => px(s.border(side(&physical))),
+        "border-top-style" | "border-right-style" | "border-bottom-style" | "border-left-style" => {
+            s.border_style[side(&physical)].keyword().into()
+        }
+        "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color" => {
+            color(s.border_color(side(&physical)))
+        }
+        "border-top-left-radius" => lp(&s.border_radius[0]),
+        "border-top-right-radius" => lp(&s.border_radius[1]),
+        "border-bottom-right-radius" => lp(&s.border_radius[2]),
+        "border-bottom-left-radius" => lp(&s.border_radius[3]),
+        "outline-width" => px(s.outline.map_or(3.0, |o| o.0)),
+        "outline-style" => if s.outline.is_some() { "solid" } else { "none" }.into(),
+        "outline-color" => color(s.outline.and_then(|o| o.1).unwrap_or(current)),
+        "outline-offset" => px(s.outline_offset),
+        "opacity" => num(s.opacity),
+        "visibility" => if t.visible { "visible" } else { "hidden" }.into(),
+        "box-shadow" => shadows(&s.box_shadow, current, true),
+        "text-shadow" => shadows(&t.shadow, current, false),
+        "transform" => if s.transform.is_empty() { "none".into() } else { matrix() },
+        "transform-origin" => {
+            let (w, h) = used.and_then(|u| u.size).unwrap_or((0.0, 0.0));
+            if used.is_some() {
+                let u = used.copied().unwrap_or_default();
+                let edge = |a: usize, b: usize| u.padding[a] + u.padding[b] + s.border(a) + s.border(b);
+                let (w, h) = if s.border_box { (w, h) } else { (w + edge(1, 3), h + edge(0, 2)) };
+                format!("{} {}", px(s.transform_origin.0.resolve(w)), px(s.transform_origin.1.resolve(h)))
+            } else {
+                format!("{} {}", lp(&s.transform_origin.0), lp(&s.transform_origin.1))
+            }
+        }
+        "translate" => s.translate.as_ref().map_or("none".into(), |(x, y)| {
+            if *y == Lp::ZERO { lp(x) } else { format!("{} {}", lp(x), lp(y)) }
+        }),
+        "rotate" => s.rotate.map_or("none".into(), |r| num(r) + "deg"),
+        "scale" => s.scale.map_or("none".into(), |(x, y)| if x == y { num(x) } else { format!("{} {}", num(x), num(y)) }),
+        "background-color" => color(s.background_fill()),
+        "background-image" => list(&s.background.image, "none", |i| image(i, current)),
+        "background-position-x" => list(&s.background.position, "0%", |p| lp(&p.0)),
+        "background-position-y" => list(&s.background.position, "0%", |p| lp(&p.1)),
+        "background-size" => list(&s.background.size, "auto", |b| match b {
+            BgSize::Cover => "cover".into(),
+            BgSize::Contain => "contain".into(),
+            BgSize::Explicit(w, h) if *h == Size::Auto => size(w, "auto"),
+            BgSize::Explicit(w, h) => format!("{} {}", size(w, "auto"), size(h, "auto")),
+        }),
+        "background-repeat" => list(&s.background.repeat, "repeat", |r| {
+            match r {
+                (true, true) => "repeat",
+                (true, false) => "repeat-x",
+                (false, true) => "repeat-y",
+                (false, false) => "no-repeat",
+            }
+            .into()
+        }),
+        "background-origin" => list(&s.background.origin, "padding-box", |b| area(*b).into()),
+        "background-clip" => list(&s.background.clip, "border-box", |b| area(*b).into()),
+        "background-attachment" => list(&s.background.fixed, "scroll", |f| if *f { "fixed" } else { "scroll" }.into()),
+        "vertical-align" => match &s.vertical_align {
+            VerticalAlign::Baseline => "baseline".into(),
+            VerticalAlign::Top => "top".into(),
+            VerticalAlign::Middle => "middle".into(),
+            VerticalAlign::Bottom => "bottom".into(),
+            VerticalAlign::TextTop => "text-top".into(),
+            VerticalAlign::TextBottom => "text-bottom".into(),
+            VerticalAlign::Sub => "sub".into(),
+            VerticalAlign::Super => "super".into(),
+            VerticalAlign::Length(l) => lp(l),
+        },
+        "unicode-bidi" => s.unicode_bidi.keyword().into(),
+        "text-decoration-line" => {
+            let d = s.text_decoration;
+            let l: Vec<&str> = [(d.underline, "underline"), (d.overline, "overline"), (d.line_through, "line-through")]
+                .into_iter()
+                .filter_map(|(on, n)| on.then_some(n))
+                .collect();
+            if l.is_empty() { "none".into() } else { l.join(" ") }
+        }
+        "text-decoration-color" => color(s.text_decoration_color.unwrap_or(current)),
+        "text-overflow" => if s.text_overflow_ellipsis { "ellipsis" } else { "clip" }.into(),
+        "-webkit-line-clamp" => s.line_clamp.map_or("none".into(), |n| n.to_string()),
+        "content" => match &s.content {
+            None => "normal".into(),
+            Some(c) if c.is_empty() => "none".into(),
+            Some(c) => c
+                .iter()
+                .map(|i| match i {
+                    ContentItem::Text(t) => quoted(t),
+                    ContentItem::Attr(a) => format!("attr({a})"),
+                    ContentItem::Counter { name, .. } => format!("counter({name})"),
+                    ContentItem::OpenQuote => "open-quote".into(),
+                    ContentItem::CloseQuote => "close-quote".into(),
+                    ContentItem::NoOpenQuote => "no-open-quote".into(),
+                    ContentItem::NoCloseQuote => "no-close-quote".into(),
+                    ContentItem::Url(u) => format!("url({})", quoted(u)),
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+        },
+        "counter-reset" => counters(&s.counter_reset),
+        "counter-increment" => counters(&s.counter_increment),
+        "counter-set" => counters(&s.counter_set),
+        "object-fit" => s.object_fit.keyword().into(),
+        "appearance" => match s.appearance {
+            Appearance::None => "none",
+            Appearance::TextField => "textfield",
+            Appearance::Button => "button",
+            Appearance::Select => "menulist",
+            Appearance::ListBox => "listbox",
+            Appearance::Checkbox => "checkbox",
+            Appearance::Radio => "radio",
+            _ => "auto",
+        }
+        .into(),
+        "table-layout" => if s.table_layout_fixed { "fixed" } else { "auto" }.into(),
+        "flex-direction" => s.flex_direction.keyword().into(),
+        "flex-wrap" => s.flex_wrap.keyword().into(),
+        "flex-grow" => num(s.flex_grow),
+        "flex-shrink" => num(s.flex_shrink),
+        "flex-basis" => size(&s.flex_basis, "auto"),
+        "order" => s.order.to_string(),
+        "justify-content" => s.justify_content.keyword().into(),
+        "align-items" => s.align_items.keyword().into(),
+        "align-content" => s.align_content.keyword().into(),
+        "align-self" => s.align_self.keyword().into(),
+        "justify-items" => s.justify_items.keyword().into(),
+        "justify-self" => s.justify_self.keyword().into(),
+        "row-gap" => if s.row_gap == Lp::ZERO { "normal".into() } else { lp(&s.row_gap) },
+        "column-gap" => if s.column_gap == Lp::ZERO { "normal".into() } else { lp(&s.column_gap) },
+        "grid-template-columns" => tracks(&s.grid_columns),
+        "grid-template-rows" => tracks(&s.grid_rows),
+        "grid-template-areas" => {
+            if s.grid_areas.is_empty() {
+                "none".into()
+            } else {
+                s.grid_areas.iter().map(|r| quoted(&r.join(" "))).collect::<Vec<_>>().join(" ")
+            }
+        }
+        "grid-auto-columns" => track(&s.grid_auto_columns),
+        "grid-auto-rows" => track(&s.grid_auto_rows),
+        "grid-auto-flow" => if s.grid_auto_flow_column { "column" } else { "row" }.into(),
+        "grid-row-start" => grid_line(&s.grid_placement[0]),
+        "grid-column-start" => grid_line(&s.grid_placement[1]),
+        "grid-row-end" => grid_line(&s.grid_placement[2]),
+        "grid-column-end" => grid_line(&s.grid_placement[3]),
+        "font-family" => {
+            let one = |f: &std::rc::Rc<str>| {
+                let generic = ["serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "math", "emoji"];
+                let plain = generic.contains(&&**f)
+                    || f.starts_with("ui-")
+                    || f.starts_with('-')
+                    || (!f.is_empty() && f.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') && !f.starts_with(|c: char| c.is_ascii_digit()));
+                if plain { f.to_string() } else { quoted(f) }
+            };
+            t.font_family.iter().map(one).collect::<Vec<_>>().join(", ")
+        }
+        "font-size" => px(t.font_size),
+        "font-weight" => t.font_weight.to_string(),
+        "font-style" => if t.italic { "italic" } else { "normal" }.into(),
+        "font-stretch" => num(t.font_options.stretch) + "%",
+        "font-variant-caps" => match t.font_options.small_caps {
+            SmallCaps::None => "normal",
+            SmallCaps::Lower => "small-caps",
+            SmallCaps::All => "all-small-caps",
+        }
+        .into(),
+        "font-kerning" => if t.font_options.no_kerning { "none" } else { "auto" }.into(),
+        "line-height" => match t.line_height {
+            LineHeight::Normal => "normal".into(),
+            LineHeight::Number(n) => px(n * t.font_size),
+            LineHeight::Px(p) => px(p),
+        },
+        "text-align" => t.text_align.keyword().into(),
+        "text-indent" => lp(&t.text_indent),
+        "text-transform" => t.text_transform.keyword().into(),
+        "white-space" => t.white_space.keyword().into(),
+        "white-space-collapse" => match t.white_space {
+            WhiteSpace::Normal | WhiteSpace::Nowrap => "collapse",
+            WhiteSpace::Pre | WhiteSpace::PreWrap => "preserve",
+            WhiteSpace::PreLine => "preserve-breaks",
+            WhiteSpace::BreakSpaces => "break-spaces",
+        }
+        .into(),
+        "text-wrap-mode" => match t.white_space {
+            WhiteSpace::Nowrap | WhiteSpace::Pre => "nowrap",
+            _ => "wrap",
+        }
+        .into(),
+        "text-wrap-style" => if t.balance { "balance" } else { "auto" }.into(),
+        "overflow-wrap" => t.overflow_wrap.keyword().into(),
+        "word-break" => t.word_break.keyword().into(),
+        "hyphens" => if t.hyphens { "manual" } else { "none" }.into(),
+        "tab-size" => num(t.tab_size),
+        "direction" => if t.rtl { "rtl" } else { "ltr" }.into(),
+        "letter-spacing" => if t.letter_spacing == 0.0 { "normal".into() } else { px(t.letter_spacing) },
+        "word-spacing" => px(t.word_spacing),
+        "color-scheme" => if t.dark { "dark" } else { "normal" }.into(),
+        "list-style-type" => list_style(t.list_style_type).into(),
+        "list-style-position" => if t.list_style_inside { "inside" } else { "outside" }.into(),
+        "cursor" => t.cursor.keyword().into(),
+        "pointer-events" => if t.pointer_events { "auto" } else { "none" }.into(),
+        "border-collapse" => if t.border_collapse { "collapse" } else { "separate" }.into(),
+        "border-spacing" => format!("{} {}", px(t.border_spacing.0), px(t.border_spacing.1)),
+        "caption-side" => if t.caption_bottom { "bottom" } else { "top" }.into(),
+        "fill" => svg_paint(&t.fill, current),
+        "stroke" => svg_paint(&t.stroke, current),
+        "stroke-width" => px(t.stroke_width),
+        "fill-opacity" => num(t.fill_opacity),
+        "stroke-opacity" => num(t.stroke_opacity),
+        "accent-color" => t.accent_color.map_or("auto".into(), color),
+        "caret-color" | "column-rule-color" | "text-emphasis-color" | "-webkit-text-fill-color"
+        | "-webkit-text-stroke-color" => color(current),
+        _ if i.longhands.len() > 1 => {
+            let values: Vec<String> = i.longhands.iter().map(|l| computed(s, l, used, matrix)).collect();
+            let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+            return match name {
+                "background" => {
+                    let v = &refs;
+                    format!("{} {} {} {} {} {} / {} {} {}", v[8], v[0], v[4], v[5], v[1], v[2], v[3], v[6], v[7])
+                }
+                "outline" | "border" => compose(name, &i.longhands, &refs),
+                "font" => {
+                    let get = |l: &str| i.longhands.iter().position(|x| *x == l).map_or("", |k| refs[k]);
+                    let mut o: Vec<String> = Vec::new();
+                    for l in ["font-style", "font-variant-caps"] {
+                        o.extend((get(l) != "normal").then(|| get(l).to_string()));
+                    }
+                    o.extend((get("font-weight") != "400").then(|| get("font-weight").to_string()));
+                    let lh = get("line-height");
+                    o.push(get("font-size").to_string() + &if lh == "normal" { String::new() } else { format!(" / {lh}") });
+                    o.push(get("font-family").to_string());
+                    o.join(" ")
+                }
+                _ => compose(name, &i.longhands, &refs),
+            };
+        }
+        _ => i.initial.into(),
+    };
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(css: &str) -> String {
+        Block::parse(css).to_string()
+    }
+
+    #[test]
+    fn blocks() {
+        assert_eq!(text("COLOR: RED; width:10PX;"), "color: red; width: 10px;");
+        assert_eq!(text("margin: 0 auto"), "margin: 0px auto;");
+        assert_eq!(text("margin-top:1px"), "margin-top: 1px;");
+        assert_eq!(text("border:1px solid #f00"), "border: 1px solid rgb(255, 0, 0);");
+        assert_eq!(text("background: url(a.png) no-repeat"), "background: url(\"a.png\") no-repeat;");
+        assert_eq!(text("flex: 1"), "flex: 1 1 0%;");
+        assert_eq!(text("--a: 1 ; color: rgba(1,2,3,.5) !important"), "--a: 1; color: rgba(1, 2, 3, 0.5) !important;");
+        assert_eq!(text("width: nonsense; height: 5"), "");
+        assert_eq!(text("transition: opacity .3s ease-in, color 1s"), "transition: opacity 0.3s ease-in, color 1s;");
+        assert_eq!(text("font: italic bold 12px/1.5 Arial, sans-serif"), "font: italic bold 12px / 1.5 Arial, sans-serif;");
+        assert_eq!(text("overflow: hidden auto"), "overflow: hidden auto;");
+        assert_eq!(text("transform: translate(0, 10px) scale(0)"), "transform: translate(0px, 10px) scale(0);");
+        assert_eq!(text("grid-area: a"), "grid-area: a;");
+    }
+
+    #[test]
+    fn single_properties() {
+        let mut b = Block::parse("margin: 1px 2px");
+        assert_eq!(b.get("margin-left"), "2px");
+        assert!(b.set("margin-left", "3px", false));
+        assert_eq!(b.get("margin"), "1px 2px 1px 3px");
+        assert!(b.remove("margin-left"));
+        assert_eq!(b.get("margin"), "");
+        assert!(!b.set("color", "nope", false));
+        assert!(b.set("-webkit-transform", "none", false));
+        assert_eq!(b.get("transform"), "none");
+        b.set("background", "red", false);
+        assert_eq!((b.get("background-color"), b.get("background")), ("red".into(), "red".into()));
+        assert_eq!(b.get("background-image"), "initial");
+    }
+
+    #[test]
+    fn computed_values() {
+        let s = ComputedStyle::default();
+        let get = |n: &str| computed(&s, n, None, &String::new);
+        assert_eq!(get("margin"), "0px");
+        assert_eq!(get("border"), "0px none rgb(0, 0, 0)");
+        assert_eq!(get("background"), "rgba(0, 0, 0, 0) none repeat scroll 0% 0% / auto padding-box border-box");
+        assert_eq!(get("flex"), "0 1 auto");
+        assert_eq!(get("transition-duration"), "0s");
+        assert_eq!(get("inset-inline-start"), "auto");
+    }
+}

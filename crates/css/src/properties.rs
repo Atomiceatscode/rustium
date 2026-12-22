@@ -30,6 +30,13 @@ pub fn supports(name: &str, value: &[Token]) -> bool {
     apply(&mut s, &name, value, &ctx).is_some()
 }
 
+/// Whether the engine does anything with a property.
+pub fn is_known(name: &str) -> bool {
+    let name = canonical_name(name);
+    let s = ComputedStyle::default();
+    longhands(name).is_some() || copy(&mut s.clone(), &s, name).is_some()
+}
+
 /// Longhands reset by a shorthand.
 fn longhands(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {

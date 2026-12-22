@@ -59,9 +59,9 @@ impl PageFonts {
         let mut seen: HashSet<*const rustium_css::style::TextStyle> = HashSet::new();
         let mut chars: HashSet<u32> = (0x20..0x7f).collect();
         let visible = |n: NodeId| styles.get(n).is_some();
-        for n in doc.descendants(Document::ROOT) {
+        for n in doc.flat_descendants(Document::ROOT) {
             if let NodeData::Text(t) = &doc.node(n).data {
-                if doc.parent(n).is_some_and(visible) {
+                if doc.flat_parent(n).is_some_and(visible) {
                     chars.extend(t.chars().map(|c| c as u32));
                 }
                 continue;

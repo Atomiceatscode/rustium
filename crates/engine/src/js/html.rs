@@ -1,0 +1,1781 @@
+//! The interfaces of HTML elements (HTML Standard §4). What can be built on
+//! top of these is in `boot.js`.
+
+use super::classes as c;
+use super::collection::*;
+use super::*;
+use crate::forms;
+use crate::interact;
+use rustium_css::style::{Display, WhiteSpace};
+use rustium_dom::Element;
+use rustium_url::Part;
+use Reflect::*;
+
+/// The rules for parsing integers (§2.3.4.1).
+pub(crate) fn parse_int(s: &str) -> Option<i32> {
+    let s = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let digits = s.strip_prefix(['-', '+']).unwrap_or(s);
+    let end = digits.find(|c: char| !c.is_ascii_digit()).unwrap_or(digits.len());
+    let n = digits[..end].parse::<i64>().ok()?;
+    i32::try_from(if s.starts_with('-') { -n } else { n }).ok()
+}
+/// The rules for parsing floating-point numbers (§2.3.4.3).
+pub(crate) fn parse_float(s: &str) -> Option<f64> {
+    let s = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let b = s.as_bytes();
+    let mut i = matches!(b.first(), Some(b'-' | b'+')) as usize;
+    let digits = |mut i: usize| {
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        i
+    };
+    let start = i;
+    i = digits(i);
+    if b.get(i) == Some(&b'.') && b.get(i + 1).is_some_and(u8::is_ascii_digit) {
+        i = digits(i + 1);
+    }
+    if i == start {
+        return None;
+    }
+    if matches!(b.get(i), Some(b'e' | b'E')) {
+        let sign = matches!(b.get(i + 1), Some(b'-' | b'+')) as usize;
+        let end = digits(i + 1 + sign);
+        if end > i + 1 + sign {
+            i = end;
+        }
+    }
+    s[..i].parse().ok()
+}
+
+fn is(core: &Core, n: NodeId, name: &str) -> bool {
+    core.doc.is_html(n, name)
+}
+/// An element that has to be of a certain kind.
+fn html(vm: &mut Vm, this: Value, names: &[&str]) -> Res<NodeId> {
+    let n = element(vm, this)?;
+    if !names.iter().any(|x| is(core(vm), n, x)) {
+        return Err(illegal(vm));
+    }
+    Ok(n)
+}
+
+// ---- forms -------------------------------------------------------------
+
+/// The controls that `form.elements` lists.
+pub(crate) fn form_elements(core: &Core, form: NodeId) -> Vec<NodeId> {
+    let doc = &core.doc;
+    let root = doc.root(form);
+    let names = ["button", "fieldset", "input", "object", "output", "select", "textarea"];
+    doc.descendants(root)
+        .filter(|&n| {
+            doc.element(n).is_some_and(|e| {
+                names.iter().any(|x| e.is_html(x))
+                    && !(e.name == "input" && e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("image")))
+            }) && forms::form_of(doc, n) == Some(form)
+        })
+        .collect()
+}
+
+pub(crate) fn set_checked(core: &mut Core, n: NodeId, on: bool) {
+    forms::check(&mut core.doc, n, on);
+    core.mark(crate::core::Dirty::Style);
+}
+
+fn select_of(core: &Core, option: NodeId) -> Option<NodeId> {
+    std::iter::successors(core.doc.parent(option), |&p| core.doc.parent(p)).find(|&p| is(core, p, "select"))
+}
+pub(crate) fn selected_index(core: &Core, select: NodeId) -> i32 {
+    let options = core.doc.options(select);
+    let on = if core.doc.is_list_box(select) {
+        options.iter().position(|&o| core.doc.is_checked(o))
+    } else {
+        core.doc.selected_option(select).and_then(|s| options.iter().position(|&o| o == s))
+    };
+    on.map_or(-1, |i| i as i32)
+}
+fn put_selected(core: &mut Core, option: NodeId, on: bool) {
+    if let Some(e) = core.doc.element_mut(option) {
+        e.state.checked = Some(on);
+    }
+}
+pub(crate) fn select_index(core: &mut Core, select: NodeId, i: i32) {
+    for (k, o) in core.doc.options(select).into_iter().enumerate() {
+        put_selected(core, o, k as i32 == i);
+    }
+    core.mark(crate::core::Dirty::Style);
+}
+fn option_value(core: &Core, o: NodeId) -> String {
+    core.doc.attr(o, "value").map_or_else(|| option_text(core, o), str::to_string)
+}
+fn option_text(core: &Core, o: NodeId) -> String {
+    core.doc.text_content(o).split_ascii_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub(crate) fn set_option(vm: &mut Vm, select: NodeId, i: usize, v: Value) -> Res<()> {
+    if v.is_nullish() {
+        remove_option(vm, select, i as i32);
+        return Ok(());
+    }
+    let Some(new) = as_node(vm, v).filter(|&n| is(core(vm), n, "option")) else {
+        return Err(vm.type_error("The provided value is not of type 'HTMLOptionElement'."));
+    };
+    let count = core(vm).doc.options(select).len();
+    if i > count {
+        set_option_count(vm, select, i);
+    }
+    let core_ = core(vm);
+    match core_.doc.options(select).get(i).copied() {
+        Some(old) if old != new => {
+            let (p, next) = (core_.doc.parent(old).unwrap_or(select), core_.doc.next_sibling(old));
+            core_.remove(old);
+            core_.insert(p, new, next);
+        }
+        Some(_) => {}
+        None => core_.insert(select, new, None),
+    }
+    settle(vm);
+    Ok(())
+}
+pub(crate) fn set_option_count(vm: &mut Vm, select: NodeId, n: usize) {
+    let core = core(vm);
+    let options = core.doc.options(select);
+    for &o in options.iter().skip(n) {
+        core.remove(o);
+    }
+    for _ in options.len()..n.min(100_000) {
+        let o = core.doc.create_element(Namespace::Html, "option", Vec::new());
+        core.insert(select, o, None);
+    }
+    settle(vm);
+}
+pub(crate) fn add_option(vm: &mut Vm, select: NodeId, args: &[Value]) -> Res {
+    let new = node_arg(vm, args, 0)?;
+    let before = match arg(args, 1) {
+        v if v.is_nullish() => None,
+        v if as_node(vm, v).is_some() => as_node(vm, v),
+        v => {
+            let i = vm.to_int32(v)?;
+            core(vm).doc.options(select).get(i as usize).copied()
+        }
+    };
+    let parent = before.and_then(|b| core(vm).doc.parent(b)).unwrap_or(select);
+    if core(vm).doc.contains(new, parent) {
+        return Err(failed(vm, "HierarchyRequestError", "The new child element contains the parent."));
+    }
+    core(vm).insert(parent, new, before);
+    settle(vm);
+    Ok(Value::Undefined)
+}
+pub(crate) fn remove_option(vm: &mut Vm, select: NodeId, i: i32) {
+    if let Some(&o) = core(vm).doc.options(select).get(i as usize) {
+        core(vm).remove(o);
+        settle(vm);
+    }
+}
+
+/// How the `value` of an input relates to its attribute.
+#[derive(PartialEq)]
+enum Mode {
+    Value,
+    Default,
+    On,
+    File,
+}
+fn value_mode(ty: &str) -> Mode {
+    match ty {
+        "hidden" | "submit" | "image" | "reset" | "button" => Mode::Default,
+        "checkbox" | "radio" => Mode::On,
+        "file" => Mode::File,
+        _ => Mode::Value,
+    }
+}
+/// The value sanitization algorithms (§4.10.5.1).
+fn sanitize(e: &Element, ty: &str, v: &str) -> String {
+    let line = || v.replace(['\r', '\n'], "");
+    let trimmed = |s: String| s.trim_matches(|c: char| c.is_ascii_whitespace()).to_string();
+    match ty {
+        "url" => trimmed(line()),
+        "email" => {
+            if e.attr("multiple").is_some() {
+                return v.split(',').map(|p| p.trim()).collect::<Vec<_>>().join(",");
+            }
+            trimmed(line())
+        }
+        "number" => {
+            let ok = parse_float(v).is_some_and(|n| n.is_finite())
+                && v.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'.' | b'e' | b'E' | b'+'))
+                && !v.starts_with('+');
+            if ok { v.to_string() } else { String::new() }
+        }
+        "range" => {
+            let get = |name: &str| e.attr(name).and_then(parse_float);
+            let min = get("min").unwrap_or(0.0);
+            let max = get("max").unwrap_or(100.0);
+            let middle = if max < min { min } else { min + (max - min) / 2.0 };
+            let n = parse_float(v).unwrap_or(middle).min(max.max(min)).max(min);
+            let n = match e.attr("step") {
+                Some(s) if s.eq_ignore_ascii_case("any") => n,
+                s => {
+                    let step = s.and_then(parse_float).filter(|s| *s > 0.0).unwrap_or(1.0);
+                    let r = min + ((n - min) / step).round() * step;
+                    if r > max.max(min) { r - step } else { r }
+                }
+            };
+            rustium_js::number::to_string(n)
+        }
+        "color" => {
+            let ok = v.len() == 7 && v.starts_with('#') && v[1..].bytes().all(|b| b.is_ascii_hexdigit());
+            if ok { v.to_ascii_lowercase() } else { "#000000".into() }
+        }
+        "date" | "month" | "week" | "time" | "datetime-local" => {
+            if valid_date(ty, v) { v.to_string() } else { String::new() }
+        }
+        _ => line(),
+    }
+}
+fn valid_date(ty: &str, v: &str) -> bool {
+    let num = |s: &str, len: usize, lo: u32, hi: u32| {
+        s.len() == len && s.bytes().all(|b| b.is_ascii_digit()) && s.parse().is_ok_and(|n: u32| (lo..=hi).contains(&n))
+    };
+    let month = |s: &str| {
+        s.rsplit_once('-').is_some_and(|(y, m)| num(y, y.len().max(4), 1, 275_760) && num(m, 2, 1, 12))
+    };
+    let date = |s: &str| {
+        let Some((ym, d)) = s.rsplit_once('-').filter(|(ym, _)| month(ym)) else { return false };
+        let (y, m) = ym.rsplit_once('-').unwrap_or(("1", "1"));
+        let (y, m): (u32, u32) = (y.parse().unwrap_or(1), m.parse().unwrap_or(1));
+        let leap = y.is_multiple_of(4) && !y.is_multiple_of(100) || y.is_multiple_of(400);
+        let days = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m as usize - 1];
+        num(d, 2, 1, days)
+    };
+    let time = |s: &str| {
+        let mut p = s.split(':');
+        let (h, m, s, end) = (p.next(), p.next(), p.next(), p.next());
+        let seconds = |s: &str| {
+            let (whole, part) = s.split_once('.').map_or((s, None), |(a, b)| (a, Some(b)));
+            num(whole, 2, 0, 59) && part.is_none_or(|p| (1..=3).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
+        };
+        h.is_some_and(|h| num(h, 2, 0, 23)) && m.is_some_and(|m| num(m, 2, 0, 59)) && s.is_none_or(seconds) && end.is_none()
+    };
+    match ty {
+        "date" => date(v),
+        "month" => month(v),
+        "time" => time(v),
+        "week" => v.split_once("-W").is_some_and(|(y, w)| num(y, y.len().max(4), 1, 275_760) && num(w, 2, 1, 53)),
+        _ => v.split_once(['T', ' ']).is_some_and(|(d, t)| date(d) && time(t)),
+    }
+}
+
+/// The `value` of a form control as scripts see it.
+pub(crate) fn control_value(core: &Core, n: NodeId) -> String {
+    let Some(e) = core.doc.element(n) else { return String::new() };
+    match e.name.as_str() {
+        "input" => {
+            let ty = forms::input_type(&core.doc, n);
+            match value_mode(&ty) {
+                Mode::Value => sanitize(e, &ty, &core.doc.control_value(n)),
+                Mode::Default => e.attr("value").unwrap_or("").to_string(),
+                Mode::On => e.attr("value").unwrap_or("on").to_string(),
+                Mode::File => String::new(),
+            }
+        }
+        "textarea" => core.doc.control_value(n).replace("\r\n", "\n").replace('\r', "\n"),
+        "select" => {
+            let options = core.doc.options(n);
+            let i = selected_index(core, n);
+            options.get(i as usize).map_or(String::new(), |&o| option_value(core, o))
+        }
+        "option" => option_value(core, n),
+        "output" => core.doc.text_content(n),
+        _ => e.attr("value").unwrap_or("").to_string(),
+    }
+}
+/// Sets the value of a control the way a script does.
+fn put_value(vm: &mut Vm, n: NodeId, v: String) -> Res<()> {
+    let core_ = core(vm);
+    let Some(e) = core_.doc.element(n) else { return Ok(()) };
+    match e.name.as_str() {
+        "select" => {
+            let i = core_.doc.options(n).iter().position(|&o| option_value(core_, o) == v);
+            select_index(core_, n, i.map_or(-1, |i| i as i32));
+            return Ok(());
+        }
+        "input" => {
+            let ty = forms::input_type(&core_.doc, n);
+            match value_mode(&ty) {
+                Mode::Value => {
+                    let v = sanitize(e, &ty, &v);
+                    change_value(core_, n, &v);
+                }
+                Mode::File if v.is_empty() => {}
+                Mode::File => {
+                    return Err(failed(vm, "InvalidStateError", "This input element accepts a filename, which may only be programmatically set to the empty string."));
+                }
+                _ => core_.set_attribute(n, "value", &v),
+            }
+        }
+        "textarea" => change_value(core_, n, &v.replace("\r\n", "\n").replace('\r', "\n")),
+        _ => core_.set_attribute(n, "value", &v),
+    }
+    settle(vm);
+    Ok(())
+}
+fn change_value(core: &mut Core, n: NodeId, v: &str) {
+    if core.doc.control_value(n) != v {
+        let end = node::units(v);
+        if let Some(e) = core.doc.element_mut(n) {
+            e.state.selection = (end, end, 0);
+        }
+        core.mark(crate::core::Dirty::Style);
+    }
+    forms::set_value(&mut core.doc, n, v);
+}
+
+fn get_value(vm: &mut Vm, this: Value, _: &[Value]) -> Res {
+    let n = element(vm, this)?;
+    let v = control_value(core(vm), n);
+    string(vm, v)
+}
+fn set_value(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
+    let n = element(vm, this)?;
+    let v = text_or_empty(vm, args, 0)?;
+    put_value(vm, n, v)?;
+    Ok(Value::Undefined)
+}
+
+const FORM_OWNER: M = M::Get("form", |vm, this, _| {
+    let n = element(vm, this)?;
+    let f = forms::form_of(&core(vm).doc, n);
+    Ok(wrap_opt(vm, f))
+});
+
+fn is_labelable(e: &Element) -> bool {
+    match e.name.as_str() {
+        "input" => !e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("hidden")),
+        "button" | "meter" | "output" | "progress" | "select" | "textarea" => e.ns == Namespace::Html,
+        _ => false,
+    }
+}
+/// The control that a label is for.
+pub(crate) fn labeled_control(core: &Core, label: NodeId) -> Option<NodeId> {
+    let ok = |n: NodeId| core.doc.element(n).is_some_and(is_labelable);
+    match core.doc.attr(label, "for") {
+        Some(id) => core.doc.by_id(core.doc.root(label), id).filter(|&n| ok(n)),
+        None => core.doc.descendants(label).find(|&n| ok(n)),
+    }
+}
+const LABELS: M = M::Get("labels", |vm, this, _| {
+    let n = element(vm, this)?;
+    if !core(vm).doc.element(n).is_some_and(is_labelable) {
+        return Ok(Value::Null);
+    }
+    Ok(same(vm, n, 20, |vm| {
+        new_collection(vm, c::NODE_LIST, Items::Listed(n, |core, n| {
+            let doc = &core.doc;
+            doc.descendants(doc.root(n)).filter(|&l| is(core, l, "label") && labeled_control(core, l) == Some(n)).collect()
+        }))
+    }))
+});
+
+/// Whether a control has text that can be selected.
+fn has_selection(core: &Core, n: NodeId) -> bool {
+    is(core, n, "textarea")
+        || matches!(forms::input_type(&core.doc, n).as_str(), "text" | "search" | "url" | "tel" | "password")
+        || !KNOWN_TYPES.contains(&forms::input_type(&core.doc, n).as_str())
+}
+fn selection(vm: &mut Vm, this: Value) -> Res<Option<(NodeId, (u32, u32, u8))>> {
+    let n = html(vm, this, &["input", "textarea"])?;
+    let core = core(vm);
+    if !has_selection(core, n) {
+        return Ok(None);
+    }
+    let end = node::units(&core.doc.control_value(n));
+    let s = core.doc.element(n).map_or((0, 0, 0), |e| e.state.selection);
+    Ok(Some((n, (s.0.min(end), s.1.min(end), s.2))))
+}
+fn put_selection(vm: &mut Vm, n: NodeId, start: u32, end: u32, direction: u8) {
+    let core = core(vm);
+    let len = node::units(&core.doc.control_value(n));
+    let end = end.min(len);
+    let new = (start.min(end), end, direction);
+    let Some(e) = core.doc.element(n).filter(|e| e.state.selection != new) else { return };
+    let _ = e;
+    if let Some(e) = core.doc.element_mut(n) {
+        e.state.selection = new;
+    }
+    core.tasks.push_back(Task::Event { target: Some(n), kind: "select", bubbles: true });
+}
+fn no_selection(vm: &mut Vm, n: NodeId) -> Value {
+    let ty = forms::input_type(&core(vm).doc, n);
+    let m = format!("The input element's type ('{ty}') does not support selection.");
+    failed(vm, "InvalidStateError", &m)
+}
+fn selection_part(vm: &mut Vm, this: Value, args: &[Value], which: u8) -> Res {
+    let n = html(vm, this, &["input", "textarea"])?;
+    let Some((_, (s, e, d))) = selection(vm, this)? else { return Err(no_selection(vm, n)) };
+    match which {
+        0 => {
+            let v = vm.to_uint32(arg(args, 0))?;
+            put_selection(vm, n, v, e.max(v), d);
+        }
+        1 => {
+            let v = vm.to_uint32(arg(args, 0))?;
+            put_selection(vm, n, s, v, d);
+        }
+        _ => {
+            let d = direction(vm, arg(args, 0))?;
+            put_selection(vm, n, s, e, d);
+        }
+    }
+    Ok(Value::Undefined)
+}
+fn direction(vm: &mut Vm, v: Value) -> Res<u8> {
+    if v.is_undefined() {
+        return Ok(0);
+    }
+    Ok(match vm.to_text(v)?.as_str() {
+        "forward" => 1,
+        "backward" => 2,
+        _ => 0,
+    })
+}
+fn set_range_text(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
+    let n = html(vm, this, &["input", "textarea"])?;
+    let Some((_, (s, e, d))) = selection(vm, this)? else { return Err(no_selection(vm, n)) };
+    let new = text(vm, args, 0)?;
+    let (from, to) = if args.len() > 1 { (vm.to_uint32(arg(args, 1))?, vm.to_uint32(arg(args, 2))?) } else { (s, e) };
+    if from > to {
+        return Err(failed(vm, "IndexSizeError", "The provided start value is larger than the provided end value."));
+    }
+    let mode = if arg(args, 3).is_undefined() { "preserve".into() } else { text(vm, args, 3)? };
+    let old = core(vm).doc.control_value(n);
+    let len = node::units(&old);
+    let (from, to) = (from.min(len), to.min(len));
+    let value = format!("{}{new}{}", node::substring(&old, 0, from), node::substring(&old, to, u32::MAX));
+    forms::set_value(&mut core(vm).doc, n, &value);
+    core(vm).mark(crate::core::Dirty::Style);
+    let new_end = from + node::units(&new);
+    let moved = |p: u32, end: bool| {
+        if p > to {
+            p + new_end - to
+        } else if p > from {
+            if end { new_end } else { from }
+        } else {
+            p
+        }
+    };
+    let (s, e) = match mode.as_str() {
+        "select" => (from, new_end),
+        "start" => (from, from),
+        "end" => (new_end, new_end),
+        _ => (moved(s, false), moved(e, true)),
+    };
+    put_selection(vm, n, s, e, d);
+    Ok(Value::Undefined)
+}
+
+const SELECTION: &[M] = &[
+    M::GetSet(
+        "selectionStart",
+        |vm, this, _| Ok(selection(vm, this)?.map_or(Value::Null, |s| Value::Num(s.1 .0 as f64))),
+        |vm, this, args| selection_part(vm, this, args, 0),
+    ),
+    M::GetSet(
+        "selectionEnd",
+        |vm, this, _| Ok(selection(vm, this)?.map_or(Value::Null, |s| Value::Num(s.1 .1 as f64))),
+        |vm, this, args| selection_part(vm, this, args, 1),
+    ),
+    M::GetSet(
+        "selectionDirection",
+        |vm, this, _| match selection(vm, this)? {
+            Some(s) => string(vm, ["none", "forward", "backward"][s.1 .2 as usize]),
+            None => Ok(Value::Null),
+        },
+        |vm, this, args| selection_part(vm, this, args, 2),
+    ),
+    M::Fn("setSelectionRange", 2, |vm, this, args| {
+        let n = html(vm, this, &["input", "textarea"])?;
+        if !has_selection(core(vm), n) {
+            return Err(no_selection(vm, n));
+        }
+        let (s, e) = (vm.to_uint32(arg(args, 0))?, vm.to_uint32(arg(args, 1))?);
+        let d = direction(vm, arg(args, 2))?;
+        put_selection(vm, n, s, e, d);
+        Ok(Value::Undefined)
+    }),
+    M::Fn("setRangeText", 1, set_range_text),
+    M::Fn("select", 0, |vm, this, _| {
+        let n = html(vm, this, &["input", "textarea"])?;
+        put_selection(vm, n, 0, u32::MAX, 0);
+        Ok(Value::Undefined)
+    }),
+    M::GetSet("value", get_value, set_value),
+    FORM_OWNER,
+    LABELS,
+];
+
+const KNOWN_TYPES: &[&str] = &[
+    "hidden", "text", "search", "tel", "url", "email", "password", "date", "month", "week", "time", "datetime-local",
+    "number", "range", "color", "checkbox", "radio", "file", "submit", "image", "reset", "button",
+];
+
+macro_rules! state_flag {
+    ($name:literal, $field:ident) => {
+        M::GetSet(
+            $name,
+            |vm, this, _| {
+                let n = element(vm, this)?;
+                Ok(Value::Bool(core(vm).doc.element(n).is_some_and(|e| e.state.$field)))
+            },
+            |vm, this, args| {
+                let n = element(vm, this)?;
+                let on = vm.truthy(arg(args, 0));
+                if let Some(e) = core(vm).doc.element_mut(n) {
+                    e.state.$field = on;
+                }
+                core(vm).mark(crate::core::Dirty::Style);
+                Ok(Value::Undefined)
+            },
+        )
+    };
+}
+
+const METHODS: &[&str] = &["get", "post", "dialog"];
+const ENCTYPES: &[&str] = &["application/x-www-form-urlencoded", "multipart/form-data", "text/plain"];
+const CORS: Reflect = Nullable;
+
+const INPUT: &[M] = &[
+    M::Attr("accept", "accept", Text),
+    M::Attr("alt", "alt", Text),
+    M::Attr("autocomplete", "autocomplete", Text),
+    M::Attr("defaultChecked", "checked", Flag),
+    M::GetSet(
+        "checked",
+        |vm, this, _| {
+            let n = html(vm, this, &["input"])?;
+            Ok(Value::Bool(core(vm).doc.is_checked(n)))
+        },
+        |vm, this, args| {
+            let n = html(vm, this, &["input"])?;
+            let on = vm.truthy(arg(args, 0));
+            set_checked(core(vm), n, on);
+            Ok(Value::Undefined)
+        },
+    ),
+    M::Attr("dirName", "dirname", Text),
+    M::Attr("disabled", "disabled", Flag),
+    M::Attr("formAction", "formaction", Url),
+    M::Attr("formEnctype", "formenctype", Keyword(ENCTYPES, "", "application/x-www-form-urlencoded")),
+    M::Attr("formMethod", "formmethod", Keyword(METHODS, "", "get")),
+    M::Attr("formNoValidate", "formnovalidate", Flag),
+    M::Attr("formTarget", "formtarget", Text),
+    M::Attr("height", "height", Count(0)),
+    M::Attr("width", "width", Count(0)),
+    state_flag!("indeterminate", indeterminate),
+    M::Get("list", |vm, this, _| {
+        let n = html(vm, this, &["input"])?;
+        let core_ = core(vm);
+        let id = core_.doc.attr(n, "list").unwrap_or("").to_string();
+        let l = core_.doc.by_id(core_.doc.root(n), &id).filter(|&l| is(core_, l, "datalist"));
+        Ok(wrap_opt(vm, l))
+    }),
+    M::Attr("max", "max", Text),
+    M::Attr("maxLength", "maxlength", Count(-1)),
+    M::Attr("min", "min", Text),
+    M::Attr("minLength", "minlength", Count(-1)),
+    M::Attr("multiple", "multiple", Flag),
+    M::Attr("name", "name", Text),
+    M::Attr("pattern", "pattern", Text),
+    M::Attr("placeholder", "placeholder", Text),
+    M::Attr("readOnly", "readonly", Flag),
+    M::Attr("required", "required", Flag),
+    M::Attr("size", "size", Count(20)),
+    M::Attr("src", "src", Url),
+    M::Attr("step", "step", Text),
+    M::Attr("type", "type", Keyword(KNOWN_TYPES, "text", "text")),
+    M::Attr("defaultValue", "value", Text),
+    M::Attr("useMap", "usemap", Text),
+    M::Attr("align", "align", Text),
+    M::Attr("webkitdirectory", "webkitdirectory", Flag),
+    M::Attr("capture", "capture", Text),
+    M::Get("webkitEntries", |vm, _, _| Ok(Value::Obj(vm.new_array(Vec::new())))),
+];
+
+const TEXTAREA: &[M] = &[
+    M::Attr("autocomplete", "autocomplete", Text),
+    M::Attr("cols", "cols", Count(20)),
+    M::Attr("rows", "rows", Count(2)),
+    M::Attr("dirName", "dirname", Text),
+    M::Attr("disabled", "disabled", Flag),
+    M::Attr("maxLength", "maxlength", Count(-1)),
+    M::Attr("minLength", "minlength", Count(-1)),
+    M::Attr("name", "name", Text),
+    M::Attr("placeholder", "placeholder", Text),
+    M::Attr("readOnly", "readonly", Flag),
+    M::Attr("required", "required", Flag),
+    M::Attr("wrap", "wrap", Text),
+    M::Get("type", |vm, _, _| string(vm, "textarea")),
+    M::Get("textLength", |vm, this, _| {
+        let n = html(vm, this, &["textarea"])?;
+        let v = control_value(core(vm), n);
+        Ok(Value::Num(node::units(&v) as f64))
+    }),
+    M::GetSet(
+        "defaultValue",
+        |vm, this, _| {
+            let n = html(vm, this, &["textarea"])?;
+            let v = core(vm).doc.text_content(n);
+            string(vm, v)
+        },
+        |vm, this, args| {
+            let n = html(vm, this, &["textarea"])?;
+            let v = text(vm, args, 0)?;
+            node::set_text(core(vm), n, &v);
+            settle(vm);
+            Ok(Value::Undefined)
+        },
+    ),
+];
+
+const BUTTON: &[M] = &[
+    M::Attr("disabled", "disabled", Flag),
+    M::Attr("formAction", "formaction", Url),
+    M::Attr("formEnctype", "formenctype", Keyword(ENCTYPES, "", "application/x-www-form-urlencoded")),
+    M::Attr("formMethod", "formmethod", Keyword(METHODS, "", "get")),
+    M::Attr("formNoValidate", "formnovalidate", Flag),
+    M::Attr("formTarget", "formtarget", Text),
+    M::Attr("name", "name", Text),
+    M::Attr("type", "type", Keyword(&["submit", "reset", "button"], "submit", "submit")),
+    M::Attr("value", "value", Text),
+    FORM_OWNER,
+    LABELS,
+];
+
+const SELECT: &[M] = &[
+    M::Attr("autocomplete", "autocomplete", Text),
+    M::Attr("disabled", "disabled", Flag),
+    M::Attr("multiple", "multiple", Flag),
+    M::Attr("name", "name", Text),
+    M::Attr("required", "required", Flag),
+    M::Attr("size", "size", Count(0)),
+    M::Get("type", |vm, this, _| {
+        let n = html(vm, this, &["select"])?;
+        let many = core(vm).doc.attr(n, "multiple").is_some();
+        string(vm, if many { "select-multiple" } else { "select-one" })
+    }),
+    M::Get("options", |vm, this, _| {
+        let n = html(vm, this, &["select"])?;
+        Ok(same(vm, n, 21, |vm| new_collection(vm, c::HTML_OPTIONS, Items::Listed(n, |c, n| c.doc.options(n)))))
+    }),
+    M::Get("selectedOptions", |vm, this, _| {
+        let n = html(vm, this, &["select"])?;
+        // Selectedness is no change of the tree, so this is not kept.
+        let core_ = core(vm);
+        let list = if core_.doc.is_list_box(n) {
+            core_.doc.options(n).into_iter().filter(|&o| core_.doc.is_checked(o)).collect()
+        } else {
+            core_.doc.selected_option(n).into_iter().collect()
+        };
+        Ok(Value::Obj(new_collection(vm, c::HTML_COLLECTION, Items::Fixed(list))))
+    }),
+    M::GetSet(
+        "length",
+        |vm, this, _| {
+            let n = html(vm, this, &["select"])?;
+            Ok(Value::Num(core(vm).doc.options(n).len() as f64))
+        },
+        |vm, this, args| {
+            let n = html(vm, this, &["select"])?;
+            let len = vm.to_uint32(arg(args, 0))? as usize;
+            set_option_count(vm, n, len);
+            Ok(Value::Undefined)
+        },
+    ),
+    M::GetSet(
+        "selectedIndex",
+        |vm, this, _| {
+            let n = html(vm, this, &["select"])?;
+            Ok(Value::Num(selected_index(core(vm), n) as f64))
+        },
+        |vm, this, args| {
+            let n = html(vm, this, &["select"])?;
+            let i = vm.to_int32(arg(args, 0))?;
+            select_index(core(vm), n, i);
+            Ok(Value::Undefined)
+        },
+    ),
+    M::GetSet("value", get_value, set_value),
+    M::Fn("item", 1, |vm, this, args| {
+        let n = html(vm, this, &["select"])?;
+        let i = vm.to_uint32(arg(args, 0))?;
+        let o = core(vm).doc.options(n).get(i as usize).copied();
+        Ok(wrap_opt(vm, o))
+    }),
+    M::Fn("namedItem", 1, |vm, this, args| {
+        let n = html(vm, this, &["select"])?;
+        let name = text(vm, args, 0)?;
+        let doc = &core(vm).doc;
+        let o = doc.options(n).into_iter().find(|&o| doc.attr(o, "id") == Some(&name) || doc.attr(o, "name") == Some(&name));
+        Ok(wrap_opt(vm, o))
+    }),
+    M::Fn("add", 1, |vm, this, args| {
+        let n = html(vm, this, &["select"])?;
+        add_option(vm, n, args)
+    }),
+    M::Fn("remove", 0, |vm, this, args| {
+        let n = html(vm, this, &["select"])?;
+        if args.is_empty() {
+            core(vm).remove(n);
+            settle(vm);
+        } else {
+            let i = vm.to_int32(args[0])?;
+            remove_option(vm, n, i);
+        }
+        Ok(Value::Undefined)
+    }),
+    FORM_OWNER,
+    LABELS,
+];
+
+const OPTION: &[M] = &[
+    M::Attr("disabled", "disabled", Flag),
+    M::Attr("defaultSelected", "selected", Flag),
+    M::GetSet(
+        "label",
+        |vm, this, _| {
+            let n = html(vm, this, &["option"])?;
+            let core = core(vm);
+            let s = core.doc.attr(n, "label").map_or_else(|| option_text(core, n), str::to_string);
+            string(vm, s)
+        },
+        |vm, this, args| {
+            let n = html(vm, this, &["option"])?;
+            let v = text(vm, args, 0)?;
+            core(vm).set_attribute(n, "label", &v);
+            settle(vm);
+            Ok(Value::Undefined)
+        },
+    ),
+    M::GetSet(
+        "selected",
+        |vm, this, _| {
+            let n = html(vm, this, &["option"])?;
+            let core = core(vm);
+            let on = match select_of(core, n) {
+                Some(s) if !core.doc.is_list_box(s) => core.doc.selected_option(s) == Some(n),
+                _ => core.doc.is_checked(n),
+            };
+            Ok(Value::Bool(on))
+        },
+        |vm, this, args| {
+            let n = html(vm, this, &["option"])?;
+            let on = vm.truthy(arg(args, 0));
+            let core = core(vm);
+            if let Some(s) = select_of(core, n).filter(|&s| on && core.doc.attr(s, "multiple").is_none()) {
+                for o in core.doc.options(s) {
+                    put_selected(core, o, false);
+                }
+            }
+            put_selected(core, n, on);
+            core.mark(crate::core::Dirty::Style);
+            Ok(Value::Undefined)
+        },
+    ),
+    M::GetSet("value", get_value, set_value),
+    M::GetSet(
+        "text",
+        |vm, this, _| {
+            let n = html(vm, this, &["option"])?;
+            let s = option_text(core(vm), n);
+            string(vm, s)
+        },
+        set_text_member,
+    ),
+    M::Get("index", |vm, this, _| {
+        let n = html(vm, this, &["option"])?;
+        let core = core(vm);
+        let i = select_of(core, n).and_then(|s| core.doc.options(s).iter().position(|&o| o == n));
+        Ok(Value::Num(i.unwrap_or(0) as f64))
+    }),
+    M::Get("form", |vm, this, _| {
+        let n = html(vm, this, &["option"])?;
+        let core_ = core(vm);
+        let f = select_of(core_, n).and_then(|s| forms::form_of(&core_.doc, s));
+        Ok(wrap_opt(vm, f))
+    }),
+];
+
+/// `text` of scripts, options, titles and links.
+fn get_text_member(vm: &mut Vm, this: Value, _: &[Value]) -> Res {
+    let n = element(vm, this)?;
+    let s = core(vm).doc.text_content(n);
+    string(vm, s)
+}
+fn set_text_member(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
+    let n = element(vm, this)?;
+    let s = text(vm, args, 0)?;
+    node::set_text(core(vm), n, &s);
+    settle(vm);
+    Ok(Value::Undefined)
+}
+
+const FORM: &[M] = &[
+    M::Attr("acceptCharset", "accept-charset", Text),
+    M::Attr("action", "action", Url),
+    M::Attr("autocomplete", "autocomplete", Keyword(&["on", "off"], "on", "on")),
+    M::Attr("enctype", "enctype", Keyword(ENCTYPES, "application/x-www-form-urlencoded", "application/x-www-form-urlencoded")),
+    M::Attr("encoding", "enctype", Keyword(ENCTYPES, "application/x-www-form-urlencoded", "application/x-www-form-urlencoded")),
+    M::Attr("method", "method", Keyword(METHODS, "get", "get")),
+    M::Attr("name", "name", Text),
+    M::Attr("noValidate", "novalidate", Flag),
+    M::Attr("target", "target", Text),
+    M::Attr("rel", "rel", Text),
+    M::Get("elements", |vm, this, _| {
+        let n = html(vm, this, &["form"])?;
+        Ok(same(vm, n, 22, |vm| new_collection(vm, c::HTML_FORM_CONTROLS, Items::Listed(n, form_elements))))
+    }),
+    M::Get("length", |vm, this, _| {
+        let n = html(vm, this, &["form"])?;
+        Ok(Value::Num(form_elements(core(vm), n).len() as f64))
+    }),
+    M::Fn("submit", 0, |vm, this, _| {
+        let n = html(vm, this, &["form"])?;
+        interact::send_form(vm, n, None);
+        Ok(Value::Undefined)
+    }),
+    M::Fn("requestSubmit", 0, |vm, this, args| {
+        let n = html(vm, this, &["form"])?;
+        let by = optional_node(vm, args, 0)?;
+        interact::submit_form(vm, n, by);
+        Ok(Value::Undefined)
+    }),
+    M::Fn("reset", 0, |vm, this, _| {
+        let n = html(vm, this, &["form"])?;
+        interact::reset_form(vm, n);
+        Ok(Value::Undefined)
+    }),
+];
+
+// ---- links -------------------------------------------------------------
+
+fn link_url(core: &Core, n: NodeId) -> Option<rustium_url::Url> {
+    core.base.join(core.doc.attr(n, "href")?).ok()
+}
+macro_rules! url_part {
+    ($name:literal, $part:expr) => {
+        M::GetSet(
+            $name,
+            |vm, this, _| {
+                let n = element(vm, this)?;
+                let s = link_url(core(vm), n).map(|u| u.part($part));
+                string(vm, s.unwrap_or_else(|| if $part == Part::Protocol { ":".into() } else { String::new() }))
+            },
+            |vm, this, args| {
+                let n = element(vm, this)?;
+                let v = text(vm, args, 0)?;
+                if let Some(mut u) = link_url(core(vm), n) {
+                    u.set_part($part, &v);
+                    core(vm).set_attribute(n, "href", &u.to_string());
+                    settle(vm);
+                }
+                Ok(Value::Undefined)
+            },
+        )
+    };
+}
+const HYPERLINK: &[M] = &[
+    M::Attr("href", "href", Url),
+    M::Fn("toString", 0, |vm, this, _| {
+        let n = element(vm, this)?;
+        let core = core(vm);
+        let s = link_url(core, n).map(|u| u.to_string()).unwrap_or_else(|| core.doc.attr(n, "href").unwrap_or("").to_string());
+        string(vm, s)
+    }),
+    M::Get("origin", |vm, this, _| {
+        let n = element(vm, this)?;
+        let s = link_url(core(vm), n).map(|u| u.origin()).unwrap_or_default();
+        string(vm, s)
+    }),
+    url_part!("protocol", Part::Protocol),
+    url_part!("username", Part::Username),
+    url_part!("password", Part::Password),
+    url_part!("host", Part::Host),
+    url_part!("hostname", Part::Hostname),
+    url_part!("port", Part::Port),
+    url_part!("pathname", Part::Pathname),
+    url_part!("search", Part::Search),
+    url_part!("hash", Part::Hash),
+    M::Attr("target", "target", Text),
+    M::Attr("download", "download", Text),
+    M::Attr("ping", "ping", Text),
+    M::Attr("rel", "rel", Text),
+    M::Attr("referrerPolicy", "referrerpolicy", Text),
+    REL_LIST,
+];
+const REL_LIST: M = M::Get("relList", |vm, this, _| {
+    let n = element(vm, this)?;
+    Ok(token_list(vm, n, "rel", 23))
+});
+
+// ---- images ------------------------------------------------------------
+
+/// The URL an image element shows, as the page wrote it.
+fn shown(core: &Core, n: NodeId) -> Option<&str> {
+    let e = core.doc.element(n)?;
+    e.current_src.as_deref().or(e.attr("src"))
+}
+fn image_size(core: &Core, n: NodeId) -> (f32, f32) {
+    shown(core, n).and_then(|u| core.res.images.get(u)).map_or((0.0, 0.0), |b| b.size)
+}
+/// The size an image is shown with, or its own.
+fn image_side(vm: &mut Vm, this: Value, height: bool) -> Res {
+    let n = element(vm, this)?;
+    let core = core(vm);
+    core.update();
+    let shown = core.styles.get(n).filter(|_| core.in_page(n)).and_then(|s| {
+        let r = core.element_rect(n)?;
+        Some(if height { r.h() - s.border(0) - s.border(2) } else { r.w() - s.border(1) - s.border(3) })
+    });
+    let own = image_size(core, n);
+    let v = shown.unwrap_or(if height { own.1 } else { own.0 });
+    Ok(Value::Num(v.round() as f64))
+}
+fn set_count(vm: &mut Vm, this: Value, args: &[Value], name: &str) -> Res {
+    let n = element(vm, this)?;
+    let v = vm.to_uint32(arg(args, 0))?;
+    core(vm).set_attribute(n, name, &v.to_string());
+    settle(vm);
+    Ok(Value::Undefined)
+}
+const LOADING: Reflect = Keyword(&["lazy", "eager"], "eager", "eager");
+const IMAGE: &[M] = &[
+    M::Attr("alt", "alt", Text),
+    M::Attr("src", "src", Url),
+    M::Attr("srcset", "srcset", Text),
+    M::Attr("sizes", "sizes", Text),
+    M::Attr("crossOrigin", "crossorigin", CORS),
+    M::Attr("useMap", "usemap", Text),
+    M::Attr("isMap", "ismap", Flag),
+    M::Attr("referrerPolicy", "referrerpolicy", Text),
+    M::Attr("decoding", "decoding", Keyword(&["async", "sync", "auto"], "auto", "auto")),
+    M::Attr("loading", "loading", LOADING),
+    M::Attr("fetchPriority", "fetchpriority", Keyword(&["high", "low", "auto"], "auto", "auto")),
+    M::Attr("name", "name", Text),
+    M::Attr("align", "align", Text),
+    M::Attr("border", "border", Text),
+    M::Attr("hspace", "hspace", Count(0)),
+    M::Attr("vspace", "vspace", Count(0)),
+    M::Attr("longDesc", "longdesc", Url),
+    M::Attr("lowsrc", "lowsrc", Url),
+    M::GetSet("width", |vm, this, _| image_side(vm, this, false), |vm, this, args| set_count(vm, this, args, "width")),
+    M::GetSet("height", |vm, this, _| image_side(vm, this, true), |vm, this, args| set_count(vm, this, args, "height")),
+    M::Get("naturalWidth", |vm, this, _| {
+        let n = element(vm, this)?;
+        Ok(Value::Num(image_size(core(vm), n).0.round() as f64))
+    }),
+    M::Get("naturalHeight", |vm, this, _| {
+        let n = element(vm, this)?;
+        Ok(Value::Num(image_size(core(vm), n).1.round() as f64))
+    }),
+    M::Get("complete", |vm, this, _| {
+        let n = element(vm, this)?;
+        let core = core(vm);
+        let done = match shown(core, n) {
+            None | Some("") => true,
+            Some(u) => core.images.get(u).is_some_and(|i| i.loaded.is_some()),
+        };
+        Ok(Value::Bool(done))
+    }),
+    M::Get("currentSrc", |vm, this, _| {
+        let n = element(vm, this)?;
+        let core = core(vm);
+        let s = shown(core, n).map_or(String::new(), |u| core.base.join(u).map_or(u.to_string(), |u| u.to_string()));
+        string(vm, s)
+    }),
+    M::Get("x", |vm, this, _| {
+        let n = element(vm, this)?;
+        core(vm).update();
+        Ok(Value::Num(core(vm).element_rect(n).map_or(0.0, |r| r.x0).round() as f64))
+    }),
+    M::Get("y", |vm, this, _| {
+        let n = element(vm, this)?;
+        core(vm).update();
+        Ok(Value::Num(core(vm).element_rect(n).map_or(0.0, |r| r.y0).round() as f64))
+    }),
+];
+
+// ---- scripts -----------------------------------------------------------
+
+const SCRIPT: &[M] = &[
+    M::Attr("src", "src", Url),
+    M::Attr("type", "type", Text),
+    M::Attr("noModule", "nomodule", Flag),
+    M::Attr("defer", "defer", Flag),
+    M::Attr("crossOrigin", "crossorigin", CORS),
+    M::Attr("integrity", "integrity", Text),
+    M::Attr("referrerPolicy", "referrerpolicy", Text),
+    M::Attr("fetchPriority", "fetchpriority", Keyword(&["high", "low", "auto"], "auto", "auto")),
+    M::Attr("charset", "charset", Text),
+    M::Attr("event", "event", Text),
+    M::Attr("htmlFor", "for", Text),
+    M::GetSet(
+        "async",
+        |vm, this, _| {
+            let n = html(vm, this, &["script"])?;
+            let core = core(vm);
+            Ok(Value::Bool(core.doc.attr(n, "async").is_some() || core.js.scripts.forces_async(n)))
+        },
+        |vm, this, args| {
+            let n = html(vm, this, &["script"])?;
+            let on = vm.truthy(arg(args, 0));
+            js(vm).scripts.not_async.insert(n);
+            if on {
+                core(vm).set_attribute(n, "async", "");
+            } else {
+                core(vm).remove_attribute(n, Namespace::Null, "async");
+            }
+            settle(vm);
+            Ok(Value::Undefined)
+        },
+    ),
+    M::GetSet("text", get_text_member, set_text_member),
+    M::Static("supports", 1, |vm, _, args| {
+        let s = text(vm, args, 0)?;
+        Ok(Value::Bool(matches!(s.as_str(), "classic" | "module" | "importmap")))
+    }),
+];
+
+// ---- text --------------------------------------------------------------
+
+/// The text of an element as it is shown (§3.2.7).
+fn inner_text(core: &mut Core, n: NodeId) -> String {
+    core.update();
+    if core.styles.get(n).is_none_or(|s| s.display == Display::None) || !core.in_page(n) {
+        return core.doc.text_content(n);
+    }
+    enum Item {
+        Text(String),
+        /// Line breaks that collapse with others around them.
+        Lines(u8),
+    }
+    fn walk(core: &Core, n: NodeId, out: &mut Vec<Item>) {
+        for &k in core.doc.flat_children(n).iter() {
+            let Some(e) = core.doc.element(k) else {
+                let NodeData::Text(t) = &core.doc.node(k).data else { continue };
+                let Some(s) = core.styles.get(n).filter(|s| s.text.visible) else { continue };
+                let keep = s.text.white_space;
+                if matches!(keep, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces) {
+                    out.push(Item::Text(t.clone()));
+                    continue;
+                }
+                // Spaces collapse, also with those before.
+                let mut after_space = match out.last() {
+                    Some(Item::Text(t)) => t.ends_with([' ', '\n', '\t']) || t.is_empty(),
+                    _ => true,
+                };
+                let mut s = String::new();
+                for c in t.chars() {
+                    if c == '\n' && keep == WhiteSpace::PreLine {
+                        s.push('\n');
+                        after_space = true;
+                    } else if matches!(c, ' ' | '\n' | '\t' | '\r') {
+                        if !std::mem::replace(&mut after_space, true) {
+                            s.push(' ');
+                        }
+                    } else {
+                        s.push(c);
+                        after_space = false;
+                    }
+                }
+                if !s.is_empty() {
+                    out.push(Item::Text(s));
+                }
+                continue;
+            };
+            if e.is_html("br") {
+                trim_end(out);
+                out.push(Item::Text("\n".into()));
+                continue;
+            }
+            let Some(s) = core.styles.get(k).filter(|s| s.display != Display::None) else { continue };
+            if matches!(e.name.as_str(), "input" | "textarea" | "video" | "audio" | "canvas" | "iframe" | "img" | "object") {
+                continue;
+            }
+            let lines = match s.display {
+                _ if e.is_html("p") => 2,
+                Display::TableCell | Display::TableRow => 0,
+                d if d.is_inline_level() => 0,
+                _ => 1,
+            };
+            if lines > 0 {
+                trim_end(out);
+                out.push(Item::Lines(lines));
+            }
+            walk(core, k, out);
+            let sibling = |d: Display| {
+                std::iter::successors(core.doc.next_sibling(k), |&n| core.doc.next_sibling(n))
+                    .any(|n| core.styles.get(n).is_some_and(|s| s.display == d))
+            };
+            if s.display == Display::TableCell && sibling(Display::TableCell) {
+                trim_end(out);
+                out.push(Item::Text("\t".into()));
+            }
+            if s.display == Display::TableRow {
+                trim_end(out);
+                out.push(Item::Lines(1));
+            }
+            if lines > 0 {
+                trim_end(out);
+                out.push(Item::Lines(lines));
+            }
+        }
+    }
+    /// Drops a collapsible space at the end of a line.
+    fn trim_end(out: &mut [Item]) {
+        if let Some(Item::Text(t)) = out.last_mut() {
+            if t.ends_with(' ') {
+                t.pop();
+            }
+        }
+    }
+    let mut items = Vec::new();
+    walk(core, n, &mut items);
+    trim_end(&mut items);
+    let mut out = String::new();
+    let mut lines = 0;
+    for i in items {
+        match i {
+            Item::Lines(k) => lines = lines.max(k),
+            Item::Text(t) if t.is_empty() => {}
+            Item::Text(t) => {
+                if !out.is_empty() {
+                    out.extend(std::iter::repeat_n('\n', lines as usize));
+                }
+                lines = 0;
+                out.push_str(&t);
+            }
+        }
+    }
+    out
+}
+
+/// Text with its line breaks as `<br>`, in a fragment.
+fn text_fragment(core: &mut Core, s: &str) -> NodeId {
+    let f = core.doc.create(NodeData::Fragment);
+    for (i, line) in s.replace("\r\n", "\n").split(['\n', '\r']).enumerate() {
+        if i > 0 {
+            let br = core.doc.create_element(Namespace::Html, "br", Vec::new());
+            core.doc.append(f, br);
+        }
+        if !line.is_empty() {
+            let t = core.doc.create(NodeData::Text(line.to_string()));
+            core.doc.append(f, t);
+        }
+    }
+    f
+}
+
+fn get_inner_text(vm: &mut Vm, this: Value, _: &[Value]) -> Res {
+    let n = element(vm, this)?;
+    let s = inner_text(core(vm), n);
+    string(vm, s)
+}
+
+// ---- all elements ------------------------------------------------------
+
+/// Whether an element takes part in the order of the Tab key by itself.
+pub(crate) fn is_focusable(core: &Core, n: NodeId) -> bool {
+    let Some(e) = core.doc.element(n) else { return false };
+    if e.attr("tabindex").and_then(parse_int).is_some() {
+        return true;
+    }
+    if e.ns != Namespace::Html {
+        return e.name == "a" && e.attr("href").is_some();
+    }
+    match e.name.as_str() {
+        "a" | "area" => e.attr("href").is_some(),
+        "input" => forms::input_type(&core.doc, n) != "hidden" && !rustium_css::selector::is_disabled(&core.doc, n),
+        "button" | "select" | "textarea" => !rustium_css::selector::is_disabled(&core.doc, n),
+        "iframe" => true,
+        "summary" => core.doc.parent(n).is_some_and(|p| is(core, p, "details")),
+        _ => e.attr("contenteditable").is_some_and(|v| !v.eq_ignore_ascii_case("false")),
+    }
+}
+
+/// Members that HTML, SVG and MathML elements share.
+const ANY: &[M] = &[
+    M::Get("dataset", |vm, this, _| {
+        let n = element(vm, this)?;
+        Ok(dataset(vm, n))
+    }),
+    M::GetSet(
+        "style",
+        |vm, this, _| {
+            let n = element(vm, this)?;
+            Ok(css::inline_style(vm, n))
+        },
+        |vm, this, args| {
+            let n = element(vm, this)?;
+            let s = text(vm, args, 0)?;
+            core(vm).set_attribute(n, "style", &s);
+            settle(vm);
+            Ok(Value::Undefined)
+        },
+    ),
+    M::GetSet(
+        "tabIndex",
+        |vm, this, _| {
+            let n = element(vm, this)?;
+            let core = core(vm);
+            let own = core.doc.attr(n, "tabindex").and_then(parse_int);
+            Ok(Value::Num(own.unwrap_or(if is_focusable(core, n) { 0 } else { -1 }) as f64))
+        },
+        |vm, this, args| {
+            let n = element(vm, this)?;
+            let i = vm.to_int32(arg(args, 0))?;
+            core(vm).set_attribute(n, "tabindex", &i.to_string());
+            settle(vm);
+            Ok(Value::Undefined)
+        },
+    ),
+    M::Attr("nonce", "nonce", Text),
+    M::Attr("autofocus", "autofocus", Flag),
+    M::Fn("focus", 0, |vm, this, args| {
+        let n = element(vm, this)?;
+        let still = flag(vm, arg(args, 0), "preventScroll")?;
+        interact::focus_element(vm, n, !still);
+        Ok(Value::Undefined)
+    }),
+    M::Fn("blur", 0, |vm, this, _| {
+        let n = element(vm, this)?;
+        if core(vm).focused == Some(n) {
+            interact::set_focus(vm, None);
+        }
+        Ok(Value::Undefined)
+    }),
+];
+
+const HTML_ELEMENT: &[M] = &[
+    M::Attr("title", "title", Text),
+    M::Attr("lang", "lang", Text),
+    M::Attr("dir", "dir", Keyword(&["ltr", "rtl", "auto"], "", "")),
+    M::Attr("accessKey", "accesskey", Text),
+    M::Attr("enterKeyHint", "enterkeyhint", Keyword(&["enter", "done", "go", "next", "previous", "search", "send"], "", "")),
+    M::Attr("inputMode", "inputmode", Keyword(&["none", "text", "tel", "url", "email", "numeric", "decimal", "search"], "", "")),
+    M::Attr("autocapitalize", "autocapitalize", Text),
+    M::Attr("popover", "popover", Nullable),
+    M::Attr("hidden", "hidden", Flag),
+    M::Attr("inert", "inert", Flag),
+    M::GetSet(
+        "translate",
+        |vm, this, _| {
+            let n = element(vm, this)?;
+            let doc = &core(vm).doc;
+            let own = std::iter::successors(Some(n), |&n| doc.parent(n)).find_map(|n| doc.attr(n, "translate"));
+            Ok(Value::Bool(!own.is_some_and(|v| v.eq_ignore_ascii_case("no"))))
+        },
+        |vm, this, args| {
+            let n = element(vm, this)?;
+            let on = vm.truthy(arg(args, 0));
+            core(vm).set_attribute(n, "translate", if on { "yes" } else { "no" });
+            settle(vm);
+            Ok(Value::Undefined)
+        },
+    ),
+    M::GetSet(
+        "draggable",
+        |vm, this, _| {
+            let n = element(vm, this)?;
+            let core = core(vm);
+            Ok(Value::Bool(match core.doc.attr(n, "draggable") {
+                Some("true") => true,
+                Some("false") => false,
+                _ => is(core, n, "img") || (is(core, n, "a") && core.doc.attr(n, "href").is_some()),
+            }))
+        },
+        |vm, this, args| {
+            let n = element(vm, this)?;
+            let on = vm.truthy(arg(args, 0));
+            core(vm).set_attribute(n, "draggable", if on { "true" } else { "false" });
+            settle(vm);
+            Ok(Value::Undefined)
+        },
+    ),
+    M::GetSet(
+        "spellcheck",
+        |vm, this, _| {
+            let n = element(vm, this)?;
+            Ok(Value::Bool(core(vm).doc.attr(n, "spellcheck") != Some("false")))
+        },
+        |vm, this, args| {
+            let n = element(vm, this)?;
+            let on = vm.truthy(arg(args, 0));
+            core(vm).set_attribute(n, "spellcheck", if on { "true" } else { "false" });
+            settle(vm);
+            Ok(Value::Undefined)
+        },
+    ),
+    M::GetSet(
+        "contentEditable",
+        |vm, this, _| {
+            let n = element(vm, this)?;
+            let v = core(vm).doc.attr(n, "contenteditable").map(str::to_ascii_lowercase);
+            string(vm, match v.as_deref() {
+                Some("" | "true") => "true",
+                Some("false") => "false",
+                Some("plaintext-only") => "plaintext-only",
+                _ => "inherit",
+            })
+        },
+        |vm, this, args| {
+            let n = element(vm, this)?;
+            let v = text(vm, args, 0)?.to_ascii_lowercase();
+            match v.as_str() {
+                "inherit" => drop(core(vm).remove_attribute(n, Namespace::Null, "contenteditable")),
+                "true" | "false" | "plaintext-only" => core(vm).set_attribute(n, "contenteditable", &v),
+                _ => {
+                    let m = format!("The value provided ('{v}') is not one of 'true', 'false', 'plaintext-only', or 'inherit'.");
+                    return Err(failed(vm, "SyntaxError", &m));
+                }
+            }
+            settle(vm);
+            Ok(Value::Undefined)
+        },
+    ),
+    M::Get("isContentEditable", |vm, this, _| {
+        let n = element(vm, this)?;
+        Ok(Value::Bool(interact::is_editable(core(vm), n)))
+    }),
+    M::GetSet("innerText", get_inner_text, |vm, this, args| {
+        let n = element(vm, this)?;
+        let s = text_or_empty(vm, args, 0)?;
+        let core = core(vm);
+        let f = text_fragment(core, &s);
+        core.remove_children(n);
+        core.insert(n, f, None);
+        settle(vm);
+        Ok(Value::Undefined)
+    }),
+    M::GetSet("outerText", get_inner_text, |vm, this, args| {
+        let n = element(vm, this)?;
+        let s = text_or_empty(vm, args, 0)?;
+        let core = core(vm);
+        let Some(p) = core.doc.parent(n) else { return Ok(Value::Undefined) };
+        let mut f = text_fragment(core, &s);
+        if core.doc.children(f).is_empty() {
+            f = core.doc.create(NodeData::Text(String::new()));
+        }
+        let next = core.doc.next_sibling(n);
+        core.remove(n);
+        core.insert(p, f, next);
+        settle(vm);
+        Ok(Value::Undefined)
+    }),
+    M::Fn("click", 0, |vm, this, _| {
+        let n = element(vm, this)?;
+        interact::click(vm, n);
+        Ok(Value::Undefined)
+    }),
+];
+
+const MEDIA_ATTRS: &[M] = &[
+    M::Attr("src", "src", Url),
+    M::Attr("crossOrigin", "crossorigin", CORS),
+    M::Attr("preload", "preload", Text),
+    M::Attr("autoplay", "autoplay", Flag),
+    M::Attr("loop", "loop", Flag),
+    M::Attr("controls", "controls", Flag),
+    M::Attr("defaultMuted", "muted", Flag),
+];
+
+macro_rules! texts {
+    ($class:expr, $($name:literal $attr:literal),* $(,)?) => {
+        Def { class: $class, ctor: None, members: &[$(M::Attr($name, $attr, Text)),*] }
+    };
+}
+
+/// A new element made by `new Image()` and its like.
+fn make(vm: &mut Vm, name: &str, attrs: &[(&str, Value)]) -> Res {
+    let n = core(vm).doc.create_element(Namespace::Html, name, Vec::new());
+    for &(k, v) in attrs {
+        if !v.is_undefined() {
+            let v = vm.to_text(v)?;
+            core(vm).set_attribute(n, k, &v);
+        }
+    }
+    settle(vm);
+    Ok(wrap(vm, n))
+}
+
+pub(super) fn install(vm: &mut Vm) {
+    let global = vm.global;
+    let image: Native = |vm, _, args| make(vm, "img", &[("width", arg(args, 0)), ("height", arg(args, 1))]);
+    let audio: Native = |vm, _, args| make(vm, "audio", &[("preload", Value::Undefined), ("src", arg(args, 0))]);
+    let option: Native = |vm, _, args| {
+        let o = make(vm, "option", &[("value", arg(args, 1))])?;
+        let n = element(vm, o)?;
+        if !arg(args, 0).is_undefined() {
+            let s = text(vm, args, 0)?;
+            node::set_text(core(vm), n, &s);
+        }
+        if vm.truthy(arg(args, 2)) {
+            core(vm).set_attribute(n, "selected", "");
+        }
+        if !arg(args, 3).is_undefined() {
+            let on = vm.truthy(arg(args, 3));
+            put_selected(core(vm), n, on);
+        }
+        Ok(o)
+    };
+    for (name, class, f) in [("Image", c::HTML_IMAGE, image), ("Audio", c::HTML_AUDIO, audio), ("Option", c::HTML_OPTION, option)] {
+        let ctor = vm.new_native_with(name, 0, f, Vec::new(), true);
+        let proto = js(vm).protos[class as usize];
+        vm.constant(ctor, "prototype", proto, 0);
+        vm.constant(global, name, ctor, WC);
+    }
+}
+
+const fn def(class: u32, members: &'static [M]) -> Def {
+    Def { class, ctor: None, members }
+}
+
+const CELL_ATTRS: &[M] = &[
+    M::Attr("colSpan", "colspan", Count(1)),
+    M::Attr("rowSpan", "rowspan", Count(1)),
+    M::Attr("headers", "headers", Text),
+    M::Attr("scope", "scope", Text),
+    M::Attr("abbr", "abbr", Text),
+    M::Attr("align", "align", Text),
+    M::Attr("vAlign", "valign", Text),
+    M::Attr("width", "width", Text),
+    M::Attr("height", "height", Text),
+    M::Attr("bgColor", "bgcolor", Text),
+    M::Attr("noWrap", "nowrap", Flag),
+    M::Attr("axis", "axis", Text),
+];
+
+pub(super) const DEFS: &[Def] = &[
+    def(c::HTML_ELEMENT, ANY),
+    def(c::SVG_ELEMENT, ANY),
+    def(c::MATHML_ELEMENT, ANY),
+    def(c::HTML_ELEMENT, HTML_ELEMENT),
+    def(c::HTML_INPUT, INPUT),
+    def(c::HTML_INPUT, SELECTION),
+    def(c::HTML_TEXT_AREA, TEXTAREA),
+    def(c::HTML_TEXT_AREA, SELECTION),
+    def(c::HTML_BUTTON, BUTTON),
+    def(c::HTML_SELECT, SELECT),
+    def(c::HTML_OPTION, OPTION),
+    def(c::HTML_FORM, FORM),
+    def(c::HTML_ANCHOR, HYPERLINK),
+    def(
+        c::HTML_ANCHOR,
+        &[
+            M::Attr("hreflang", "hreflang", Text),
+            M::Attr("type", "type", Text),
+            M::Attr("name", "name", Text),
+            M::Attr("charset", "charset", Text),
+            M::Attr("coords", "coords", Text),
+            M::Attr("rev", "rev", Text),
+            M::Attr("shape", "shape", Text),
+            M::GetSet("text", get_text_member, set_text_member),
+        ],
+    ),
+    def(c::HTML_AREA, HYPERLINK),
+    texts!(c::HTML_AREA, "alt" "alt", "coords" "coords", "shape" "shape"),
+    def(c::HTML_IMAGE, IMAGE),
+    def(c::HTML_SCRIPT, SCRIPT),
+    def(
+        c::HTML_LABEL,
+        &[
+            M::Attr("htmlFor", "for", Text),
+            M::Get("control", |vm, this, _| {
+                let n = html(vm, this, &["label"])?;
+                let r = labeled_control(core(vm), n);
+                Ok(wrap_opt(vm, r))
+            }),
+            M::Get("form", |vm, this, _| {
+                let n = html(vm, this, &["label"])?;
+                let core_ = core(vm);
+                let f = labeled_control(core_, n).and_then(|n| forms::form_of(&core_.doc, n));
+                Ok(wrap_opt(vm, f))
+            }),
+        ],
+    ),
+    def(
+        c::HTML_FIELD_SET,
+        &[
+            M::Attr("disabled", "disabled", Flag),
+            M::Attr("name", "name", Text),
+            M::Get("type", |vm, _, _| string(vm, "fieldset")),
+            FORM_OWNER,
+            M::Get("elements", |vm, this, _| {
+                let n = html(vm, this, &["fieldset"])?;
+                Ok(same(vm, n, 22, |vm| {
+                    new_collection(vm, c::HTML_COLLECTION, Items::Where(n, |core, n| {
+                        ["button", "fieldset", "input", "object", "output", "select", "textarea"].iter().any(|x| is(core, n, x))
+                    }))
+                }))
+            }),
+        ],
+    ),
+    def(c::HTML_LEGEND, &[FORM_OWNER, M::Attr("align", "align", Text)]),
+    def(c::HTML_OPT_GROUP, &[M::Attr("disabled", "disabled", Flag), M::Attr("label", "label", Text)]),
+    def(
+        c::HTML_OUTPUT,
+        &[
+            M::Attr("name", "name", Text),
+            M::Get("type", |vm, _, _| string(vm, "output")),
+            M::GetSet("value", get_value, set_text_member),
+            M::GetSet("defaultValue", get_value, set_text_member),
+            M::Get("htmlFor", |vm, this, _| {
+                let n = html(vm, this, &["output"])?;
+                Ok(token_list(vm, n, "for", 24))
+            }),
+            FORM_OWNER,
+            LABELS,
+        ],
+    ),
+    def(
+        c::HTML_PROGRESS,
+        &[
+            M::Attr("max", "max", Float(1.0)),
+            M::Attr("value", "value", Float(0.0)),
+            M::Get("position", |vm, this, _| {
+                let n = html(vm, this, &["progress"])?;
+                let get = |vm: &mut Vm, a: &str| core(vm).doc.attr(n, a).and_then(parse_float);
+                let max = get(vm, "max").filter(|m| *m > 0.0).unwrap_or(1.0);
+                Ok(Value::Num(get(vm, "value").map_or(-1.0, |v| v.clamp(0.0, max) / max)))
+            }),
+            LABELS,
+        ],
+    ),
+    def(
+        c::HTML_METER,
+        &[
+            M::Attr("max", "max", Float(1.0)),
+            M::Attr("value", "value", Float(0.0)),
+            M::Attr("min", "min", Float(0.0)),
+            M::Attr("low", "low", Float(0.0)),
+            M::Attr("high", "high", Float(1.0)),
+            M::Attr("optimum", "optimum", Float(0.5)),
+            LABELS,
+        ],
+    ),
+    def(
+        c::HTML_LINK,
+        &[
+            M::Attr("href", "href", Url),
+            M::Attr("crossOrigin", "crossorigin", CORS),
+            M::Attr("rel", "rel", Text),
+            REL_LIST,
+            M::Attr("media", "media", Text),
+            M::Attr("integrity", "integrity", Text),
+            M::Attr("hreflang", "hreflang", Text),
+            M::Attr("type", "type", Text),
+            M::Attr("as", "as", Text),
+            M::Attr("referrerPolicy", "referrerpolicy", Text),
+            M::Attr("fetchPriority", "fetchpriority", Keyword(&["high", "low", "auto"], "auto", "auto")),
+            M::Attr("imageSrcset", "imagesrcset", Text),
+            M::Attr("imageSizes", "imagesizes", Text),
+            M::Attr("disabled", "disabled", Flag),
+            M::Get("sizes", |vm, this, _| {
+                let n = html(vm, this, &["link"])?;
+                Ok(token_list(vm, n, "sizes", 25))
+            }),
+        ],
+    ),
+    texts!(c::HTML_STYLE, "media" "media", "type" "type"),
+    texts!(c::HTML_META, "name" "name", "httpEquiv" "http-equiv", "content" "content", "media" "media", "scheme" "scheme"),
+    def(c::HTML_BASE, &[
+        M::GetSet(
+            "href",
+            |vm, this, _| {
+                let n = html(vm, this, &["base"])?;
+                let core = core(vm);
+                let v = core.doc.attr(n, "href").unwrap_or("");
+                let s = core.url.join(v).map_or(v.to_string(), |u| u.to_string());
+                string(vm, s)
+            },
+            |vm, this, args| {
+                let n = html(vm, this, &["base"])?;
+                let v = text(vm, args, 0)?;
+                core(vm).set_attribute(n, "href", &v);
+                settle(vm);
+                Ok(Value::Undefined)
+            },
+        ),
+        M::Attr("target", "target", Text),
+    ]),
+    def(c::HTML_TITLE, &[M::GetSet("text", get_text_member, set_text_member)]),
+    def(c::HTML_BODY, &[
+        M::Attr("text", "text", Text),
+        M::Attr("link", "link", Text),
+        M::Attr("vLink", "vlink", Text),
+        M::Attr("aLink", "alink", Text),
+        M::Attr("bgColor", "bgcolor", Text),
+        M::Attr("background", "background", Text),
+    ]),
+    def(c::HTML_OL, &[
+        M::Attr("reversed", "reversed", Flag),
+        M::Attr("start", "start", Int(1)),
+        M::Attr("type", "type", Text),
+        M::Attr("compact", "compact", Flag),
+    ]),
+    def(c::HTML_UL, &[M::Attr("type", "type", Text), M::Attr("compact", "compact", Flag)]),
+    def(c::HTML_LI, &[M::Attr("value", "value", Int(0)), M::Attr("type", "type", Text)]),
+    def(c::HTML_DL, &[M::Attr("compact", "compact", Flag)]),
+    def(c::HTML_MENU, &[M::Attr("compact", "compact", Flag)]),
+    def(c::HTML_DETAILS, &[M::Attr("open", "open", Flag), M::Attr("name", "name", Text)]),
+    def(c::HTML_DIALOG, &[M::Attr("open", "open", Flag)]),
+    texts!(c::HTML_DATA, "value" "value"),
+    texts!(c::HTML_TIME, "dateTime" "datetime"),
+    def(c::HTML_MOD, &[M::Attr("cite", "cite", Url), M::Attr("dateTime", "datetime", Text)]),
+    def(c::HTML_QUOTE, &[M::Attr("cite", "cite", Url)]),
+    texts!(c::HTML_DIV, "align" "align"),
+    texts!(c::HTML_P, "align" "align"),
+    texts!(c::HTML_HEADING, "align" "align"),
+    texts!(c::HTML_CAPTION, "align" "align"),
+    texts!(c::HTML_BR, "clear" "clear"),
+    def(c::HTML_PRE, &[M::Attr("width", "width", Int(0))]),
+    texts!(c::HTML_HR, "align" "align", "color" "color", "size" "size", "width" "width"),
+    def(c::HTML_HR, &[M::Attr("noShade", "noshade", Flag)]),
+    texts!(c::HTML_FONT, "color" "color", "face" "face", "size" "size"),
+    texts!(c::HTML_HTML, "version" "version"),
+    def(c::HTML_MAP, &[M::Attr("name", "name", Text), M::Get("areas", |vm, this, _| {
+        let n = html(vm, this, &["map"])?;
+        Ok(same(vm, n, 26, |vm| new_collection(vm, c::HTML_COLLECTION, Items::Where(n, |core, n| is(core, n, "area")))))
+    })]),
+    def(c::HTML_DATA_LIST, &[M::Get("options", |vm, this, _| {
+        let n = html(vm, this, &["datalist"])?;
+        Ok(same(vm, n, 21, |vm| new_collection(vm, c::HTML_COLLECTION, Items::Where(n, |core, n| is(core, n, "option")))))
+    })]),
+    def(c::HTML_TEMPLATE, &[
+        M::Get("content", |vm, this, _| {
+            let n = html(vm, this, &["template"])?;
+            let f = core(vm).doc.element(n).and_then(|e| e.template);
+            Ok(wrap_opt(vm, f))
+        }),
+        M::Attr("shadowRootMode", "shadowrootmode", Keyword(&["open", "closed"], "", "")),
+        M::Attr("shadowRootDelegatesFocus", "shadowrootdelegatesfocus", Flag),
+        M::Attr("shadowRootClonable", "shadowrootclonable", Flag),
+        M::Attr("shadowRootSerializable", "shadowrootserializable", Flag),
+    ]),
+    def(c::HTML_SLOT, &[
+        M::Attr("name", "name", Text),
+        M::Fn("assignedNodes", 0, |vm, this, args| assigned(vm, this, args, false)),
+        M::Fn("assignedElements", 0, |vm, this, args| assigned(vm, this, args, true)),
+        M::Fn("assign", 0, |vm, this, args| {
+            let n = html(vm, this, &["slot"])?;
+            let nodes = (0..args.len()).map(|i| node_arg(vm, args, i)).collect::<Res<Vec<_>>>()?;
+            let core = core(vm);
+            core.doc.manual_slots.values_mut().for_each(|l| l.retain(|x| !nodes.contains(x)));
+            core.doc.manual_slots.insert(n, nodes);
+            core.doc.version += 1;
+            core.mark(crate::core::Dirty::Style);
+            Ok(Value::Undefined)
+        }),
+    ]),
+    def(c::HTML_CELL, CELL_ATTRS),
+    texts!(c::HTML_ROW, "align" "align", "vAlign" "valign", "bgColor" "bgcolor"),
+    texts!(c::HTML_SECTION, "align" "align", "vAlign" "valign"),
+    def(c::HTML_COL, &[M::Attr("span", "span", Count(1)), M::Attr("align", "align", Text), M::Attr("width", "width", Text), M::Attr("vAlign", "valign", Text)]),
+    texts!(
+        c::HTML_TABLE, "align" "align", "border" "border", "frame" "frame", "rules" "rules", "summary" "summary",
+        "width" "width", "bgColor" "bgcolor", "cellPadding" "cellpadding", "cellSpacing" "cellspacing"
+    ),
+    def(c::HTML_MEDIA, MEDIA_ATTRS),
+    def(c::HTML_VIDEO, &[
+        M::Attr("width", "width", Count(0)),
+        M::Attr("height", "height", Count(0)),
+        M::Attr("poster", "poster", Url),
+        M::Attr("playsInline", "playsinline", Flag),
+        M::Attr("disablePictureInPicture", "disablepictureinpicture", Flag),
+    ]),
+    def(c::HTML_SOURCE, &[
+        M::Attr("src", "src", Url),
+        M::Attr("type", "type", Text),
+        M::Attr("srcset", "srcset", Text),
+        M::Attr("sizes", "sizes", Text),
+        M::Attr("media", "media", Text),
+        M::Attr("width", "width", Count(0)),
+        M::Attr("height", "height", Count(0)),
+    ]),
+    def(c::HTML_TRACK, &[
+        M::Attr("kind", "kind", Text),
+        M::Attr("src", "src", Url),
+        M::Attr("srclang", "srclang", Text),
+        M::Attr("label", "label", Text),
+        M::Attr("default", "default", Flag),
+    ]),
+    def(c::HTML_IFRAME, &[
+        M::Attr("src", "src", Url),
+        M::Attr("srcdoc", "srcdoc", Text),
+        M::Attr("name", "name", Text),
+        M::Attr("allow", "allow", Text),
+        M::Attr("allowFullscreen", "allowfullscreen", Flag),
+        M::Attr("width", "width", Text),
+        M::Attr("height", "height", Text),
+        M::Attr("referrerPolicy", "referrerpolicy", Text),
+        M::Attr("loading", "loading", LOADING),
+        M::Attr("align", "align", Text),
+        M::Attr("scrolling", "scrolling", Text),
+        M::Attr("frameBorder", "frameborder", Text),
+        M::Attr("marginHeight", "marginheight", Text),
+        M::Attr("marginWidth", "marginwidth", Text),
+        M::Get("sandbox", |vm, this, _| {
+            let n = html(vm, this, &["iframe"])?;
+            Ok(token_list(vm, n, "sandbox", 27))
+        }),
+    ]),
+    def(c::HTML_EMBED, &[
+        M::Attr("src", "src", Url),
+        M::Attr("type", "type", Text),
+        M::Attr("width", "width", Text),
+        M::Attr("height", "height", Text),
+    ]),
+    def(c::HTML_OBJECT, &[
+        M::Attr("data", "data", Url),
+        M::Attr("type", "type", Text),
+        M::Attr("name", "name", Text),
+        M::Attr("width", "width", Text),
+        M::Attr("height", "height", Text),
+        M::Attr("useMap", "usemap", Text),
+        FORM_OWNER,
+    ]),
+    texts!(c::HTML_PARAM, "name" "name", "value" "value", "type" "type", "valueType" "valuetype"),
+    def(c::HTML_CANVAS, &[M::Attr("width", "width", Count(300)), M::Attr("height", "height", Count(150))]),
+];
+
+fn assigned(vm: &mut Vm, this: Value, args: &[Value], elements: bool) -> Res {
+    fn flatten(core: &Core, slot: NodeId, out: &mut Vec<NodeId>) {
+        let mut l = core.doc.slotted(slot);
+        if l.is_empty() {
+            l = core.doc.children(slot).to_vec();
+        }
+        for n in l {
+            if is(core, n, "slot") && core.doc.shadow(core.doc.root(n)).is_some() {
+                flatten(core, n, out);
+            } else {
+                out.push(n);
+            }
+        }
+    }
+    let n = html(vm, this, &["slot"])?;
+    let flat = flag(vm, arg(args, 0), "flatten")?;
+    let core = core(vm);
+    let mut list = Vec::new();
+    if flat && core.doc.shadow(core.doc.root(n)).is_some() {
+        flatten(core, n, &mut list);
+    } else {
+        list = core.doc.slotted(n);
+    }
+    list.retain(|&n| match core.doc.node(n).data {
+        NodeData::Element(_) => true,
+        NodeData::Text(_) => !elements,
+        _ => false,
+    });
+    let list = wrap_all(vm, &list);
+    Ok(Value::Obj(vm.new_array(list)))
+}

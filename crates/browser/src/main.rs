@@ -25,6 +25,9 @@ Options:
   --force-dark-mode             Prefer dark colour schemes
   --hide-scrollbars             Do not draw scroll bars
   --timeout=MS                  Longest time to wait for a page (default 30000)
+  --enable-logging              Print the page's console messages
+  --disable-javascript          Do not run scripts
+  --evaluate=CODE               Run a script in the loaded page, print the result
   --full-page                   Make the screenshot as tall as the page
   --version                     Print the version
   --help                        Print this text
@@ -42,6 +45,9 @@ pub struct Options {
     pub hide_scrollbars: bool,
     pub timeout_ms: u64,
     pub full_page: bool,
+    pub logging: bool,
+    pub scripting: bool,
+    pub evaluate: Vec<String>,
     pub urls: Vec<Url>,
 }
 
@@ -62,6 +68,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
         hide_scrollbars: false,
         timeout_ms: 30_000,
         full_page: false,
+        logging: false,
+        scripting: true,
+        evaluate: Vec::new(),
         urls: Vec::new(),
     };
     for a in args {
@@ -92,6 +101,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
             "force-dark-mode" => o.dark = true,
             "hide-scrollbars" => o.hide_scrollbars = true,
             "full-page" => o.full_page = true,
+            "enable-logging" => o.logging = true,
+            "disable-javascript" => o.scripting = false,
+            "evaluate" => o.evaluate.push(value.ok_or_else(bad)?.to_string()),
             "version" => return Ok(Command::Print(format!("Rustium {}\n", env!("CARGO_PKG_VERSION")))),
             "help" => return Ok(Command::Print(HELP.into())),
             // Chromium ignores switches it does not know; saying so is kinder.

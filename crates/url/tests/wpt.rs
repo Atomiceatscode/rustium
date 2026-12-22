@@ -28,3 +28,35 @@ fn urltestdata() {
     println!("WPT urltestdata: {pass}/{total}");
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
+
+/// Runs the corpus for the setters of the `URL` interface (`setters_tests.json`).
+#[test]
+fn setters() {
+    use rustium_url::Part;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../third_party/wpt-url/setters_tests.json");
+    let text = std::fs::read_to_string(path).expect("missing setters_tests.json");
+    let all: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let (mut total, mut failed) = (0, Vec::new());
+    for (name, cases) in all.as_object().unwrap() {
+        let Some(part) = Part::from_name(name) else { continue };
+        for case in cases.as_array().unwrap() {
+            let Some(href) = case["href"].as_str() else { continue };
+            let value = case["new_value"].as_str().unwrap();
+            let mut url = Url::parse(href).unwrap();
+            url.set_part(part, value);
+            total += 1;
+            for (key, want) in case["expected"].as_object().unwrap() {
+                let got = match Part::from_name(key) {
+                    Some(p) => url.part(p),
+                    None => url.to_string(),
+                };
+                if Some(got.as_str()) != want.as_str() {
+                    failed.push(format!("<{href}>.{name} = {value:?}: {key} is {got:?}, not {want}"));
+                    break;
+                }
+            }
+        }
+    }
+    println!("WPT setters: {}/{total}", total - failed.len());
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}

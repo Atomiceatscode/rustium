@@ -1,0 +1,872 @@
+//! Loading and running the scripts of a page, in step with its parser
+//! (HTML Standard §4.12.1, §8.1.3 and §13.2.6).
+
+use crate::core::{Core, Dirty};
+use crate::fetcher::{Kind as Load, Payload};
+use crate::js::{self, checkpoint, core, fire, fire_simple, js, report, settle, wrap, Target};
+use rustium_dom::{Document, NodeId};
+use rustium_html::{Options, Step, TreeBuilder};
+use rustium_js::code::Source;
+use rustium_js::heap::{ObjId, Value};
+use rustium_js::string::Str;
+use rustium_js::vm::Vm;
+use rustium_net::mime_essence;
+use rustium_url::Url;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Type {
+    Classic,
+    Module,
+    ImportMap,
+}
+
+enum State {
+    Loading,
+    Ready(Rc<Source>),
+    /// The module that it is, by its place in the list of modules.
+    Module(usize),
+    Failed,
+}
+
+/// A `<script>` that has been prepared.
+struct Script {
+    node: NodeId,
+    external: bool,
+    /// `document.write` has no place to write to.
+    detached: bool,
+    state: State,
+}
+
+enum Module {
+    Loading,
+    /// The request failed.
+    Failed,
+    /// The code cannot be run.
+    Broken(Value),
+    Ready(u32),
+}
+
+/// What a numbered request is for.
+#[derive(Clone, Copy)]
+enum Wanted {
+    Script(usize),
+    Module(usize),
+}
+
+#[derive(Default)]
+struct ImportMap {
+    imports: Vec<(String, Option<Url>)>,
+    scopes: Vec<(String, Vec<(String, Option<Url>)>)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Default)]
+enum Phase {
+    #[default]
+    Loading,
+    /// Parsed, and running the deferred scripts.
+    Interactive,
+    /// Waiting for everything that delays the `load` event.
+    Loaded,
+    Complete,
+}
+
+#[derive(Default)]
+pub(crate) struct Scripts {
+    /// The element of the classic script that is running.
+    pub current: Option<NodeId>,
+    /// Elements whose `async` was turned off by a script.
+    pub not_async: HashSet<NodeId>,
+    phase: Phase,
+    list: Vec<Script>,
+    /// The script that the parser waits for.
+    blocking: Option<usize>,
+    deferred: VecDeque<usize>,
+    ordered: VecDeque<usize>,
+    /// Scripts that run as soon as they arrive.
+    eager: Vec<usize>,
+    wanted: Vec<Wanted>,
+    modules: Vec<Module>,
+    module_at: HashMap<(String, String), usize>,
+    module_urls: HashMap<u32, String>,
+    /// Calls of `import()` with the promise that each settles.
+    imports: Vec<(usize, ObjId)>,
+    map: ImportMap,
+    /// Turns of `advance` that have not finished.
+    running: bool,
+    /// There is more to do right away.
+    pub hurry: bool,
+    /// Scripts that `document.write` can write after.
+    nesting: u32,
+}
+
+impl Scripts {
+    pub fn readiness(&self) -> &'static str {
+        match self.phase {
+            Phase::Loading => "loading",
+            Phase::Interactive | Phase::Loaded => "interactive",
+            Phase::Complete => "complete",
+        }
+    }
+    pub fn is_complete(&self) -> bool {
+        self.phase == Phase::Complete
+    }
+    /// Whether a script made by other scripts runs without waiting for others.
+    pub fn forces_async(&self, n: NodeId) -> bool {
+        !self.not_async.contains(&n)
+    }
+    pub fn trace(&self, out: &mut Vec<Value>) {
+        out.extend(self.imports.iter().map(|i| Value::Obj(i.1)));
+        out.extend(self.modules.iter().filter_map(|m| match m {
+            Module::Broken(e) => Some(*e),
+            _ => None,
+        }));
+    }
+}
+
+const JAVASCRIPT: &[&str] = &[
+    "application/ecmascript", "application/javascript", "application/x-ecmascript", "application/x-javascript",
+    "text/ecmascript", "text/javascript", "text/javascript1.0", "text/javascript1.1", "text/javascript1.2",
+    "text/javascript1.3", "text/javascript1.4", "text/javascript1.5", "text/jscript", "text/livescript",
+    "text/x-ecmascript", "text/x-javascript",
+];
+
+fn type_of(core: &Core, n: NodeId) -> Option<Type> {
+    let e = core.doc.element(n)?;
+    let ty = match (e.attr("type"), e.attr("language")) {
+        (Some(""), _) | (None, None | Some("")) => return Some(Type::Classic),
+        (Some(t), _) => t.trim_matches([' ', '\t', '\n', '\r', '\x0c']).to_ascii_lowercase(),
+        (None, Some(l)) => format!("text/{}", l.to_ascii_lowercase()),
+    };
+    match ty.as_str() {
+        "module" => Some(Type::Module),
+        "importmap" => Some(Type::ImportMap),
+        t if JAVASCRIPT.contains(&t) => Some(Type::Classic),
+        _ => None,
+    }
+}
+
+/// A script that has everything it needs to run, or the reason why it never
+/// will.
+enum Prepared {
+    No,
+    Inline(Type, String),
+    External(Type, Option<Url>),
+}
+
+fn examine(core: &mut Core, n: NodeId) -> Prepared {
+    if core.started.contains(&n) || !core.in_page(n) {
+        return Prepared::No;
+    }
+    let Some(ty) = type_of(core, n) else { return Prepared::No };
+    let Some(e) = core.doc.element(n) else { return Prepared::No };
+    let src = e.attr("src").map(str::to_string);
+    let old = e.attr("for").zip(e.attr("event"));
+    let skip = ty == Type::Classic
+        && (e.attr("nomodule").is_some()
+            || old.is_some_and(|(f, ev)| {
+                let ev = ev.trim().trim_end_matches("()");
+                !f.trim().eq_ignore_ascii_case("window") || !ev.eq_ignore_ascii_case("onload")
+            }));
+    let text = core.doc.text_content(n);
+    if src.is_none() && text.is_empty() {
+        return Prepared::No;
+    }
+    core.started.insert(n);
+    if skip {
+        return Prepared::No;
+    }
+    match src {
+        Some(s) if ty != Type::ImportMap => {
+            let url = (!s.is_empty()).then(|| core.base.join(&s).ok()).flatten();
+            Prepared::External(ty, url)
+        }
+        Some(_) => Prepared::No,
+        None => Prepared::Inline(ty, text),
+    }
+}
+
+fn add(vm: &mut Vm, s: Script) -> usize {
+    let l = &mut js(vm).scripts.list;
+    l.push(s);
+    l.len() - 1
+}
+
+fn inline_source(core: &Core, text: &str) -> Rc<Source> {
+    let url = core.url.to_string();
+    Rc::new(Source { text: text.into(), url, base: core.base.to_string(), first_line: 1, lines: Default::default() })
+}
+
+/// Makes the entry for a script and sends its request.
+fn load(vm: &mut Vm, n: NodeId, ty: Type, url: Option<Url>, detached: bool) -> Option<usize> {
+    let Some(url) = url else {
+        core(vm).image_event(n, false);
+        return None;
+    };
+    let i = add(vm, Script { node: n, external: true, detached, state: State::Loading });
+    if ty == Type::Module {
+        let m = want_module(vm, url, "");
+        js(vm).scripts.list[i].state = State::Module(m);
+        return Some(i);
+    }
+    if !request(vm, Wanted::Script(i), url) {
+        js(vm).scripts.list[i].state = State::Failed;
+    }
+    Some(i)
+}
+fn request(vm: &mut Vm, w: Wanted, url: Url) -> bool {
+    let core = core(vm);
+    core.js.scripts.wanted.push(w);
+    let id = core.js.scripts.wanted.len() as u32 - 1;
+    core.request(Load::Script(id), url, "*/*")
+}
+
+/// Handles a script that the parser has reached the end of.
+fn from_parser(vm: &mut Vm, n: NodeId) {
+    let has = |vm: &mut Vm, a: &str| core(vm).doc.attr(n, a).is_some();
+    let is_async = has(vm, "async");
+    match examine(core(vm), n) {
+        Prepared::No => {}
+        Prepared::External(Type::Classic, url) => {
+            let defer = has(vm, "defer");
+            let Some(i) = load(vm, n, Type::Classic, url, is_async || defer) else { return };
+            let s = &mut js(vm).scripts;
+            if is_async {
+                s.eager.push(i);
+            } else if defer {
+                s.deferred.push_back(i);
+            } else {
+                s.blocking = Some(i);
+            }
+        }
+        Prepared::External(_, url) => {
+            let Some(i) = load(vm, n, Type::Module, url, true) else { return };
+            let s = &mut js(vm).scripts;
+            if is_async {
+                s.eager.push(i);
+            } else {
+                s.deferred.push_back(i);
+            }
+        }
+        Prepared::Inline(Type::Classic, text) => {
+            let source = inline_source(core(vm), &text);
+            let i = add(vm, Script { node: n, external: false, detached: false, state: State::Ready(source) });
+            if core(vm).pending_sheets > 0 {
+                js(vm).scripts.blocking = Some(i);
+            } else {
+                run(vm, i);
+            }
+        }
+        Prepared::Inline(Type::Module, text) => {
+            let i = inline_module(vm, n, &text);
+            let s = &mut js(vm).scripts;
+            if is_async {
+                s.eager.push(i);
+            } else {
+                s.deferred.push_back(i);
+            }
+        }
+        Prepared::Inline(Type::ImportMap, text) => import_map(vm, &text),
+    }
+}
+
+/// Handles a script element that a script inserted or changed.
+pub(crate) fn prepare(vm: &mut Vm, n: NodeId) {
+    let forced = js(vm).scripts.forces_async(n);
+    let is_async = forced || core(vm).doc.attr(n, "async").is_some();
+    let i = match examine(core(vm), n) {
+        Prepared::No => return,
+        Prepared::External(ty, url) => load(vm, n, ty, url, true),
+        Prepared::Inline(Type::Classic, text) => {
+            let source = inline_source(core(vm), &text);
+            let i = add(vm, Script { node: n, external: false, detached: false, state: State::Ready(source) });
+            return run(vm, i);
+        }
+        Prepared::Inline(Type::Module, text) => Some(inline_module(vm, n, &text)),
+        Prepared::Inline(Type::ImportMap, text) => return import_map(vm, &text),
+    };
+    let Some(i) = i else { return };
+    let s = &mut js(vm).scripts;
+    if is_async {
+        s.eager.push(i);
+    } else {
+        s.ordered.push_back(i);
+    }
+}
+
+/// Runs a script or reports that it could not be loaded.
+fn run(vm: &mut Vm, i: usize) {
+    js::enter(vm);
+    let mark = vm.mark();
+    let s = &mut js(vm).scripts.list[i];
+    let (n, external, detached) = (s.node, s.external, s.detached);
+    let state = std::mem::replace(&mut s.state, State::Failed);
+    // Kept alive while its script runs.
+    wrap(vm, n);
+    let ok = match state {
+        State::Ready(source) => {
+            let before = std::mem::replace(&mut js(vm).scripts.current, Some(n));
+            let writes = !detached && core(vm).parser.is_some();
+            if writes {
+                begin_writing(vm);
+            }
+            let this = Value::Obj(vm.global_this);
+            let r = vm.compile_script(source).and_then(|f| {
+                vm.keep(Value::Obj(f));
+                vm.call(Value::Obj(f), this, &[])
+            });
+            if let Err(e) = r {
+                report(vm, e);
+            }
+            checkpoint(vm);
+            if writes {
+                end_writing(vm);
+            }
+            js(vm).scripts.current = before;
+            true
+        }
+        State::Module(m) => match graph(vm, m) {
+            Graph::Ready(id) => {
+                let before = js(vm).scripts.current.take();
+                evaluate(vm, id);
+                js(vm).scripts.current = before;
+                true
+            }
+            Graph::Broken(e) => {
+                report(vm, e);
+                true
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    if external || !ok {
+        let url = core(vm).doc.attr(n, "src").unwrap_or("").to_string();
+        if !ok {
+            core(vm).log("error", &format!("Failed to load script: {url}"));
+        }
+        fire_simple(vm, Target::Node(n), if ok { "load" } else { "error" }, false, false);
+        checkpoint(vm);
+    }
+    vm.release(mark);
+}
+
+fn evaluate(vm: &mut Vm, id: u32) {
+    match vm.link_module(id) {
+        // A rejection that nobody handles gets reported like any other.
+        Ok(()) => drop(vm.evaluate_module(id)),
+        Err(e) => report(vm, e),
+    }
+    checkpoint(vm);
+}
+
+fn begin_writing(vm: &mut Vm) {
+    js(vm).scripts.nesting += 1;
+    if let Some(p) = &mut core(vm).parser {
+        p.input().push_limit();
+    }
+}
+fn end_writing(vm: &mut Vm) {
+    js(vm).scripts.nesting -= 1;
+    if let Some(p) = &mut core(vm).parser {
+        p.input().pop_limit();
+    }
+}
+
+// ---- modules -----------------------------------------------------------
+
+fn inline_module(vm: &mut Vm, n: NodeId, text: &str) -> usize {
+    let source = inline_source(core(vm), text);
+    let base = source.base.clone();
+    let m = compiled(vm, source, base);
+    let s = &mut js(vm).scripts;
+    s.modules.push(m);
+    let state = State::Module(s.modules.len() - 1);
+    add(vm, Script { node: n, external: false, detached: true, state })
+}
+fn compiled(vm: &mut Vm, source: Rc<Source>, base: String) -> Module {
+    match vm.new_module(source) {
+        Ok(id) => {
+            js(vm).scripts.module_urls.insert(id, base);
+            Module::Ready(id)
+        }
+        Err(e) => Module::Broken(e),
+    }
+}
+
+/// The module at an address, requested if this is the first time.
+fn want_module(vm: &mut Vm, url: Url, ty: &str) -> usize {
+    let key = (url.to_string(), ty.to_string());
+    if let Some(&m) = js(vm).scripts.module_at.get(&key) {
+        return m;
+    }
+    let s = &mut js(vm).scripts;
+    s.modules.push(Module::Loading);
+    let m = s.modules.len() - 1;
+    s.module_at.insert(key, m);
+    if !request(vm, Wanted::Module(m), url) {
+        js(vm).scripts.modules[m] = Module::Failed;
+    }
+    m
+}
+
+enum Graph {
+    Loading,
+    Failed(String),
+    Broken(Value),
+    Ready(u32),
+}
+
+/// Whether a module and everything that it imports is there. Requests what
+/// is not.
+fn graph(vm: &mut Vm, root: usize) -> Graph {
+    let mut stack = vec![root];
+    let mut seen = HashSet::new();
+    let mut loading = false;
+    while let Some(m) = stack.pop() {
+        if !seen.insert(m) {
+            continue;
+        }
+        let id = match &js(vm).scripts.modules[m] {
+            Module::Loading => {
+                loading = true;
+                continue;
+            }
+            Module::Failed => {
+                let s = &js(vm).scripts;
+                let url = s.module_at.iter().find(|x| *x.1 == m).map_or(String::new(), |x| x.0 .0.clone());
+                return Graph::Failed(url);
+            }
+            Module::Broken(e) => return Graph::Broken(*e),
+            Module::Ready(id) => *id,
+        };
+        let base = js(vm).scripts.module_urls.get(&id).cloned().unwrap_or_default();
+        for (i, (specifier, ty)) in vm.module_requests(id).into_iter().enumerate() {
+            let url = match resolve(vm, &specifier.to_string(), &base) {
+                Ok(u) => u,
+                Err(m) => return Graph::Broken(vm.type_error(m)),
+            };
+            let target = want_module(vm, url, &ty.to_string());
+            if let Module::Ready(t) = js(vm).scripts.modules[target] {
+                vm.resolve_request(id, i, t);
+            }
+            stack.push(target);
+        }
+    }
+    if loading {
+        return Graph::Loading;
+    }
+    match js(vm).scripts.modules[root] {
+        Module::Ready(id) => Graph::Ready(id),
+        _ => Graph::Loading,
+    }
+}
+
+fn import_map(vm: &mut Vm, text: &str) {
+    let text = vm.new_str(text);
+    let list = js::hosted(vm, "importMap", &[text]).and_then(|l| vm.array_like(l));
+    let list = match list {
+        Ok(l) => l,
+        Err(e) => return report(vm, e),
+    };
+    let base = core(vm).base.clone();
+    for row in list.chunks(3) {
+        let [scope, key, target] = row else { break };
+        let (key, target) = (vm.text(*key).to_string(), vm.text(*target).to_string());
+        let like_url = |s: &str| {
+            if s.starts_with('/') || s.starts_with("./") || s.starts_with("../") {
+                base.join(s).ok()
+            } else {
+                Url::parse(s).ok()
+            }
+        };
+        let entry = (like_url(&key).map_or(key, |u| u.to_string()), like_url(&target));
+        let map = &mut js(vm).scripts.map;
+        if scope.is_nullish() {
+            map.imports.push(entry);
+            continue;
+        }
+        let scope = vm.text(*scope).to_string();
+        let Ok(scope) = base.join(&scope) else { continue };
+        let map = &mut js(vm).scripts.map;
+        let scope = scope.to_string();
+        match map.scopes.iter_mut().find(|s| s.0 == scope) {
+            Some(s) => s.1.push(entry),
+            None => map.scopes.push((scope, vec![entry])),
+        }
+    }
+    // Longer keys are more specific.
+    let map = &mut js(vm).scripts.map;
+    map.imports.sort_by(|a, b| b.0.cmp(&a.0));
+    map.scopes.sort_by(|a, b| b.0.cmp(&a.0));
+    map.scopes.iter_mut().for_each(|s| s.1.sort_by(|a, b| b.0.cmp(&a.0)));
+}
+
+/// The address that a specifier stands for.
+fn resolve(vm: &mut Vm, specifier: &str, base: &str) -> Result<Url, String> {
+    let page = core(vm).base.clone();
+    let base = Url::parse(base).unwrap_or(page);
+    let relative = ["/", "./", "../"].iter().any(|p| specifier.starts_with(p));
+    let url = if relative { base.join(specifier).ok() } else { Url::parse(specifier).ok() };
+    let normal = url.as_ref().map_or(specifier.to_string(), |u| u.to_string());
+    let find = |l: &[(String, Option<Url>)]| {
+        l.iter().find_map(|(k, target)| {
+            if *k == normal {
+                return Some(target.clone());
+            }
+            let rest = normal.strip_prefix(k.as_str()).filter(|_| k.ends_with('/'))?;
+            Some(target.as_ref().and_then(|t| t.join(rest).ok()))
+        })
+    };
+    let map = &js(vm).scripts.map;
+    let from = base.to_string();
+    let scopes = map.scopes.iter().filter(|(s, _)| *s == from || (s.ends_with('/') && from.starts_with(s.as_str())));
+    let mapped = scopes.map(|s| &s.1).chain([&map.imports]).find_map(|l| find(l));
+    match mapped {
+        Some(Some(u)) => Ok(u),
+        Some(None) => Err(format!("Failed to resolve module specifier '{specifier}'")),
+        None => url.ok_or_else(|| {
+            format!(
+                "Failed to resolve module specifier \"{specifier}\". Relative references must start with either \"/\", \"./\", or \"../\"."
+            )
+        }),
+    }
+}
+
+/// `import()`.
+pub(crate) fn import(vm: &mut Vm, _: Option<u32>, specifier: Str, ty: Str, promise: ObjId) {
+    let base = vm.base_url();
+    match resolve(vm, &specifier.to_string(), &base) {
+        Ok(url) => {
+            let m = want_module(vm, url, &ty.to_string());
+            js(vm).scripts.imports.push((m, promise));
+            finish_imports(vm);
+        }
+        Err(m) => {
+            let e = vm.type_error(m);
+            vm.reject_promise(promise, e);
+        }
+    }
+}
+
+/// Settles the calls of `import()` whose modules are there.
+fn finish_imports(vm: &mut Vm) -> bool {
+    let mut i = 0;
+    let mut any = false;
+    while let Some(&(m, promise)) = js(vm).scripts.imports.get(i) {
+        let g = graph(vm, m);
+        if let Graph::Loading = g {
+            i += 1;
+            continue;
+        }
+        any = true;
+        vm.keep(Value::Obj(promise));
+        js(vm).scripts.imports.remove(i);
+        match g {
+            Graph::Ready(id) => vm.finish_import(id, promise),
+            Graph::Broken(e) => vm.reject_promise(promise, e),
+            Graph::Failed(url) => {
+                let e = vm.type_error(format!("Failed to fetch dynamically imported module: {url}"));
+                vm.reject_promise(promise, e);
+            }
+            Graph::Loading => {}
+        }
+    }
+    any
+}
+
+pub(crate) fn import_meta(vm: &mut Vm, id: u32, meta: ObjId) {
+    let url = js(vm).scripts.module_urls.get(&id).cloned().unwrap_or_default();
+    let v = vm.new_str(url.as_str());
+    vm.keep(v);
+    vm.constant(meta, "url", v, rustium_js::heap::WEC);
+    fn resolve_specifier(vm: &mut Vm, _: Value, args: &[Value]) -> Result<Value, Value> {
+        let s = vm.to_text(rustium_js::vm::arg(args, 0))?;
+        let base = vm.captured(0);
+        let base = vm.text(base).to_string();
+        match resolve(vm, &s, &base) {
+            Ok(u) => Ok(vm.new_str(u.to_string())),
+            Err(m) => Err(vm.type_error(m)),
+        }
+    }
+    let f = vm.new_native_with("resolve", 1, resolve_specifier, vec![v], false);
+    vm.constant(meta, "resolve", f, rustium_js::heap::WEC);
+}
+
+/// The answer to one of the numbered requests.
+pub(crate) fn received(vm: &mut Vm, id: u32, result: Result<Payload, String>) {
+    let core_ = core(vm);
+    core_.pending = core_.pending.saturating_sub(1);
+    let Some(&w) = core_.js.scripts.wanted.get(id as usize) else { return };
+    let r = match result {
+        Ok(Payload::Response(r)) => Some(r),
+        _ => None,
+    };
+    match w {
+        Wanted::Script(i) => {
+            let r = r.filter(|r| {
+                let mime = mime_essence(r.content_type());
+                let nosniff = r.headers.get("x-content-type-options").is_some_and(|v| v.trim().eq_ignore_ascii_case("nosniff"));
+                let script = JAVASCRIPT.contains(&mime.as_str());
+                let wrong = ["image/", "audio/", "video/"].iter().any(|t| mime.starts_with(t)) || mime == "text/csv";
+                !wrong && (script || !nosniff)
+            });
+            let charset = core(vm).js.scripts.list.get(i).map(|s| s.node);
+            let charset = charset.and_then(|n| encoding_rs::Encoding::for_label(core(vm).doc.attr(n, "charset")?.as_bytes()));
+            js(vm).scripts.list[i].state = match r {
+                Some(r) => {
+                    let text = rustium_net::decode_css(&r.body, r.content_type(), charset);
+                    State::Ready(Vm::new_source(&text, &r.url.to_string(), 1))
+                }
+                None => State::Failed,
+            };
+        }
+        Wanted::Module(m) => {
+            let json = js(vm).scripts.module_at.iter().any(|x| *x.1 == m && x.0 .1 == "json");
+            let new = match r {
+                Some(r) => {
+                    let mime = mime_essence(r.content_type());
+                    let text = rustium_net::decode_css(&r.body, "text/plain; charset=utf-8", None);
+                    let url = r.url.to_string();
+                    if json && (mime.ends_with("/json") || mime.ends_with("+json")) {
+                        json_module(vm, &url, &text)
+                    } else if !json && JAVASCRIPT.contains(&mime.as_str()) {
+                        compiled(vm, Vm::new_source(&text, &url, 1), url)
+                    } else {
+                        core(vm).log("error", &format!("Failed to load module script {url}: its type is \"{mime}\""));
+                        Module::Failed
+                    }
+                }
+                None => Module::Failed,
+            };
+            js(vm).scripts.modules[m] = new;
+        }
+    }
+}
+
+fn json_module(vm: &mut Vm, url: &str, text: &str) -> Module {
+    let text = vm.new_str(text);
+    match js::hosted(vm, "parseJSON", &[text]) {
+        Ok(v) => Module::Ready(vm.new_value_module(url, &[("default", v)])),
+        Err(e) => Module::Broken(e),
+    }
+}
+
+// ---- the order of things -----------------------------------------------
+
+enum Readiness {
+    Yes,
+    No,
+}
+fn ready(vm: &mut Vm, i: usize) -> Readiness {
+    match js(vm).scripts.list[i].state {
+        State::Loading => Readiness::No,
+        State::Module(m) => match graph(vm, m) {
+            Graph::Loading => Readiness::No,
+            _ => Readiness::Yes,
+        },
+        _ => Readiness::Yes,
+    }
+}
+fn is_ready(vm: &mut Vm, i: usize) -> bool {
+    matches!(ready(vm, i), Readiness::Yes)
+}
+
+/// Runs one of the scripts that do not wait for the parser.
+fn run_eager(vm: &mut Vm) -> bool {
+    if finish_imports(vm) {
+        checkpoint(vm);
+    }
+    for k in 0..js(vm).scripts.eager.len() {
+        let i = js(vm).scripts.eager[k];
+        if is_ready(vm, i) {
+            js(vm).scripts.eager.remove(k);
+            run(vm, i);
+            return true;
+        }
+    }
+    if let Some(&i) = js(vm).scripts.ordered.front() {
+        if is_ready(vm, i) {
+            js(vm).scripts.ordered.pop_front();
+            run(vm, i);
+            return true;
+        }
+    }
+    false
+}
+
+/// Continues with parsing and running scripts as far as possible.
+pub(crate) fn advance(vm: &mut Vm) {
+    if !vm.is_idle() || std::mem::replace(&mut js(vm).scripts.running, true) {
+        return;
+    }
+    let begin = Instant::now();
+    js(vm).scripts.hurry = false;
+    while step(vm) {
+        if begin.elapsed() > Duration::from_millis(40) {
+            js(vm).scripts.hurry = true;
+            break;
+        }
+    }
+    js(vm).scripts.running = false;
+}
+
+fn step(vm: &mut Vm) -> bool {
+    if run_eager(vm) {
+        return true;
+    }
+    if let Some(i) = js(vm).scripts.blocking {
+        if core(vm).pending_sheets > 0 || !is_ready(vm, i) {
+            return false;
+        }
+        js(vm).scripts.blocking = None;
+        run(vm, i);
+        return true;
+    }
+    match js(vm).scripts.phase {
+        Phase::Loading => match core(vm).parse() {
+            Some(Step::Script(n)) => {
+                settle(vm);
+                if core(vm).scripting {
+                    from_parser(vm, n);
+                }
+                checkpoint(vm);
+                true
+            }
+            Some(Step::Paused) => {
+                checkpoint(vm);
+                false
+            }
+            Some(Step::Done) | None => {
+                js(vm).scripts.phase = Phase::Interactive;
+                checkpoint(vm);
+                changed_state(vm);
+                true
+            }
+        },
+        Phase::Interactive => {
+            if let Some(&i) = js(vm).scripts.deferred.front() {
+                if core(vm).pending_sheets > 0 || !is_ready(vm, i) {
+                    return false;
+                }
+                js(vm).scripts.deferred.pop_front();
+                run(vm, i);
+                return true;
+            }
+            js(vm).scripts.phase = Phase::Loaded;
+            fire_simple(vm, Target::Node(Document::ROOT), "DOMContentLoaded", true, false);
+            checkpoint(vm);
+            crate::interact::autofocus(vm);
+            true
+        }
+        Phase::Loaded => {
+            let core_ = core(vm);
+            let s = &core_.js.scripts;
+            // Images are found once there are styles.
+            if core_.pending == 0 && core_.dirty >= Dirty::Style {
+                core_.restyle();
+                return true;
+            }
+            if core_.pending > 0 || !core_.tasks.is_empty() || !s.eager.is_empty() || !s.ordered.is_empty() {
+                return false;
+            }
+            js(vm).scripts.phase = Phase::Complete;
+            changed_state(vm);
+            if js::is_listened(vm, "load") {
+                let mark = vm.mark();
+                let e = js::new_event(vm, js::classes::EVENT, "load", false, false, &[]);
+                fire(vm, Target::Window, e);
+                vm.release(mark);
+            }
+            checkpoint(vm);
+            if js::is_listened(vm, "pageshow") {
+                let mark = vm.mark();
+                let e = js::new_event(vm, js::classes::PAGE_TRANSITION_EVENT, "pageshow", false, false, &[]);
+                fire(vm, Target::Window, e);
+                vm.release(mark);
+            }
+            checkpoint(vm);
+            false
+        }
+        Phase::Complete => false,
+    }
+}
+
+fn changed_state(vm: &mut Vm) {
+    fire_simple(vm, Target::Node(Document::ROOT), "readystatechange", false, false);
+    checkpoint(vm);
+}
+
+// ---- writing to the parser ---------------------------------------------
+
+/// Parses what a script has written, as far as it goes.
+fn parse_written(vm: &mut Vm) {
+    while js(vm).scripts.blocking.is_none() {
+        match core(vm).parse() {
+            Some(Step::Script(n)) => {
+                settle(vm);
+                from_parser(vm, n);
+            }
+            _ => break,
+        }
+    }
+    settle(vm);
+}
+
+/// `document.write`.
+pub(crate) fn write(vm: &mut Vm, text: &str) {
+    let s = &js(vm).scripts;
+    let nested = s.nesting > 0;
+    let detached = s.current.is_some() && !nested;
+    let open = core(vm).parser.as_mut().map(|p| p.input().open_ended);
+    if detached || (open == Some(false) && !nested) {
+        // There is no place in the input that this belongs to.
+        core(vm).log("warning", "Ignored a call to 'document.write()' from an asynchronously loaded script.");
+        return;
+    }
+    if open.is_none() {
+        self::open(vm);
+    }
+    if let Some(p) = &mut core(vm).parser {
+        p.input().write(text);
+    }
+    parse_written(vm);
+}
+
+/// `document.open`: the page begins again.
+pub(crate) fn open(vm: &mut Vm) {
+    if js(vm).scripts.nesting > 0 && core(vm).parser.is_some() {
+        return;
+    }
+    let core_ = core(vm);
+    core_.remove_children(Document::ROOT);
+    let mut p = Box::new(TreeBuilder::new("", &Options { scripting: true, shadow_roots: true }));
+    p.input().open_ended = true;
+    core_.parser = Some(p);
+    core_.focused = None;
+    core_.mark(Dirty::Sheets);
+    let s = &mut js(vm).scripts;
+    s.phase = Phase::Loading;
+    s.blocking = None;
+    s.deferred.clear();
+    settle(vm);
+}
+
+/// `document.close`.
+pub(crate) fn close(vm: &mut Vm) {
+    let Some(p) = &mut core(vm).parser else { return };
+    if !p.input().open_ended {
+        return;
+    }
+    p.input().open_ended = false;
+    parse_written(vm);
+}
+
+/// Shows other content, for `javascript:` URLs that return it.
+pub(crate) fn replace_document(vm: &mut Vm, html: &str) {
+    open(vm);
+    write(vm, html);
+    close(vm);
+}

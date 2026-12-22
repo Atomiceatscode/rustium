@@ -1,12 +1,50 @@
 //! What pointer and keyboard do to a page.
 
-use crate::core::{Action, Core, Dirty};
+use crate::core::{Action, Core, Dirty, Task};
 use crate::forms;
-use rustium_css::selector::Simple;
+use crate::js::{self, checkpoint, classes as c, core, fire, fire_simple, is_listened, new_event, units, wrap, wrap_opt, Target};
+use rustium_css::selector::{is_disabled, Simple};
 use rustium_css::style::Cursor;
 use rustium_dom::{Document, NodeId};
-use rustium_net::Request;
+use rustium_js::heap::{ObjId, Value};
+use rustium_js::vm::Vm;
 use rustium_url::Url;
+use std::time::{Duration, Instant};
+
+/// Keys that are held down.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Modifiers {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub meta: bool,
+}
+
+/// A key as `KeyboardEvent` describes it.
+#[derive(Clone, Debug, Default)]
+pub struct Key {
+    pub key: String,
+    pub code: String,
+    /// What it types.
+    pub text: Option<String>,
+    pub repeat: bool,
+}
+
+/// The state of the mouse.
+#[derive(Default)]
+pub(crate) struct Pointer {
+    x: f32,
+    y: f32,
+    /// The element it is over, and the one where the button went down.
+    over: Option<NodeId>,
+    down: Option<NodeId>,
+    buttons: u8,
+    /// The last press and how many came close after each other.
+    clicks: Option<(Instant, f32, f32, u32)>,
+    /// What a field held when it got the focus or last told of a change.
+    before: String,
+    edited: bool,
+}
 
 impl Core {
     // ---- interaction --------------------------------------------------
@@ -20,14 +58,17 @@ impl Core {
     }
 
     pub(crate) fn clamp_scroll(&mut self) {
-        let (mx, my) = self.max_scroll();
-        let s = &mut self.scroll.page;
-        *s = (s.0.clamp(0.0, mx), s.1.clamp(0.0, my));
+        let (x, y) = self.scroll.page;
+        self.scroll_to(x, y);
     }
 
     pub fn scroll_to(&mut self, x: f32, y: f32) {
-        self.scroll.page = (x, y);
-        self.clamp_scroll();
+        let (mx, my) = self.max_scroll();
+        let new = (x.clamp(0.0, mx), y.clamp(0.0, my));
+        if new != self.scroll.page {
+            self.scroll.page = new;
+            self.scrolled(None);
+        }
     }
 
     /// Scrolls what is under the pointer, or the page if that cannot move.
@@ -37,6 +78,7 @@ impl Core {
             let next = ((s.0 + dx).clamp(0.0, mx), (s.1 + dy).clamp(0.0, my));
             if next != *s {
                 *s = next;
+                self.scrolled(Some(n));
                 return;
             }
         }
@@ -78,7 +120,7 @@ impl Core {
     }
 
     pub(crate) fn ancestors(&self, n: Option<NodeId>) -> Vec<NodeId> {
-        std::iter::successors(n, |&n| self.doc.parent(n)).collect()
+        std::iter::successors(n, |&n| self.doc.flat_parent(n)).collect()
     }
 
     /// Whether the page's styles can depend on what `f` accepts.
@@ -94,14 +136,6 @@ impl Core {
         }
     }
 
-    pub(crate) fn focus(&mut self, n: Option<NodeId>) {
-        if self.focused != n {
-            self.focused = n;
-            // Mouse clicks show focus only on elements that take text.
-            self.focus_visible = n.is_some();
-            self.mark(Dirty::Style);
-        }
-    }
 
     pub fn needs_update(&self) -> bool {
         self.dirty != Dirty::Clean
@@ -112,25 +146,6 @@ impl Core {
             self.doc.element(n).is_some_and(|e| matches!(e.name.as_str(), "a" | "area") && e.attr("href").is_some())
         })?;
         self.base.join(self.doc.attr(*n, "href")?).ok()
-    }
-
-    pub(crate) fn submit(&self, control: NodeId, submitter: Option<NodeId>) -> Option<Action> {
-        let form = forms::form_of(&self.doc, control);
-        match form.and_then(|f| forms::submit(&self.doc, f, submitter, &self.base, &self.url)) {
-            Some((url, mut request)) => {
-                request.referrer = Some(self.url.clone());
-                Some(Action::navigate(url, request))
-            }
-            None => None,
-        }
-    }
-
-    pub fn has_focus(&self) -> bool {
-        self.focused.is_some()
-    }
-
-    pub fn blur(&mut self) {
-        self.focus(None);
     }
 
     /// Updates `:hover` and returns the cursor and the link under it.
@@ -148,83 +163,977 @@ impl Core {
         let cursor = style.map_or(Cursor::Auto, |s| s.text.cursor);
         (cursor, link)
     }
+}
 
-    pub fn click(&mut self, x: f32, y: f32, new_tab: bool) -> Option<Action> {
-        let hit = self.hit(x, y);
-        let chain = self.ancestors(hit.node);
-        let control = |doc: &Document, n: NodeId| {
-            ["input", "button", "select", "textarea"].iter().any(|t| doc.is_html(n, t))
-        };
-        let mut target = chain.iter().copied().find(|&n| control(&self.doc, n));
-        if let (None, Some(label)) = (target, chain.iter().copied().find(|&n| self.doc.is_html(n, "label"))) {
-            target = match self.doc.attr(label, "for") {
-                Some(id) => self.doc.descendants(Document::ROOT).find(|&n| self.doc.attr(n, "id") == Some(id)),
-                None => self.doc.descendants(label).find(|&n| control(&self.doc, n)),
-            };
-        }
-        if let Some(n) = target {
-            let field = forms::is_text_field(&self.doc, n);
-            self.focus(field.then_some(n));
-            if field {
-                return None;
-            }
-            return match forms::activate(&mut self.doc, n) {
-                forms::Activation::Submit(b) => self.submit(b, Some(b)),
-                forms::Activation::Changed => {
-                    self.mark(Dirty::Style);
-                    None
+// ---- events and what they do -------------------------------------------
+
+struct Mouse {
+    button: i32,
+    detail: u32,
+    keys: Modifiers,
+    related: Option<NodeId>,
+}
+
+fn mouse_event(vm: &mut Vm, class: u32, kind: &str, n: NodeId, m: &Mouse, bubbles: bool) -> bool {
+    if !is_listened(vm, kind) {
+        return true;
+    }
+    let mark = vm.mark();
+    let e = new_mouse_event(vm, class, kind, m, bubbles, &[]);
+    let r = fire(vm, Target::Node(n), e);
+    checkpoint(vm);
+    vm.release(mark);
+    r
+}
+fn new_mouse_event(vm: &mut Vm, class: u32, kind: &str, m: &Mouse, bubbles: bool, more: &[(&str, Value)]) -> ObjId {
+    let p = &core(vm).pointer;
+    let (x, y, buttons) = (p.x as f64, p.y as f64, p.buttons);
+    let related = wrap_opt(vm, m.related);
+    let view = Value::Obj(vm.global_this);
+    let text = vm.new_str("mouse");
+    vm.keep(text);
+    let mut fields = vec![
+        ("view", view),
+        ("detail", Value::Num(m.detail as f64)),
+        ("clientX", Value::Num(x)),
+        ("clientY", Value::Num(y)),
+        ("screenX", Value::Num(x)),
+        ("screenY", Value::Num(y)),
+        ("button", Value::Num(m.button as f64)),
+        ("buttons", Value::Num(buttons as f64)),
+        ("which", Value::Num(if m.button >= 0 { m.button + 1 } else { 0 } as f64)),
+        ("ctrlKey", Value::Bool(m.keys.ctrl)),
+        ("shiftKey", Value::Bool(m.keys.shift)),
+        ("altKey", Value::Bool(m.keys.alt)),
+        ("metaKey", Value::Bool(m.keys.meta)),
+        ("relatedTarget", related),
+        ("pointerId", Value::Num(1.0)),
+        ("pointerType", text),
+        ("isPrimary", Value::Bool(true)),
+        ("pressure", Value::Num(if buttons != 0 { 0.5 } else { 0.0 })),
+    ];
+    fields.extend_from_slice(more);
+    let cancelable = !matches!(kind, "mouseenter" | "mouseleave" | "pointerenter" | "pointerleave");
+    new_event(vm, class, kind, bubbles, cancelable, &fields)
+}
+
+fn element_at(core: &mut Core, x: f32, y: f32) -> Option<NodeId> {
+    core.update();
+    let hit = core.hit(x, y).node;
+    let n = core.ancestors(hit).into_iter().find(|&n| core.doc.element(n).is_some());
+    n.or(core.doc.document_element())
+}
+
+/// The pointer has moved, or left the page.
+pub(crate) fn mouse_move(vm: &mut Vm, at: Option<(f32, f32)>, keys: Modifiers) {
+    let core_ = core(vm);
+    let new = at.and_then(|(x, y)| element_at(core_, x, y));
+    if let Some((x, y)) = at {
+        (core_.pointer.x, core_.pointer.y) = (x, y);
+    }
+    let old = std::mem::replace(&mut core_.pointer.over, new).filter(|&n| core_.in_page(n));
+    let m = |related| Mouse { button: -1, detail: 0, keys, related };
+    if old != new {
+        let gone = core_.ancestors(old);
+        let here = core_.ancestors(new);
+        for (class, name, button) in [(c::POINTER_EVENT, "pointer", -1), (c::MOUSE_EVENT, "mouse", 0)] {
+            let m = |related| Mouse { button, ..m(related) };
+            if let Some(o) = old {
+                mouse_event(vm, class, &format!("{name}out"), o, &m(new), true);
+                for &n in gone.iter().filter(|n| !here.contains(n)) {
+                    mouse_event(vm, class, &format!("{name}leave"), n, &m(new), false);
                 }
-                forms::Activation::Nothing => None,
-            };
-        }
-        self.focus(None);
-        if let Some(url) = self.link_at(&chain) {
-            if url.scheme == "javascript" || (url.scheme == "file" && self.url.scheme != "file") {
-                return None;
             }
-            if new_tab {
-                return Some(Action::OpenTab(url));
-            }
-            return Some(Action::navigate(url, Request { referrer: Some(self.url.clone()), ..Default::default() }));
-        }
-        // Clicking a summary opens or closes its details.
-        if let Some(&s) = chain.iter().find(|&&n| self.doc.is_html(n, "summary")) {
-            if let Some(d) = self.doc.parent(s).filter(|&d| self.doc.is_html(d, "details")) {
-                let open = self.doc.attr(d, "open").is_some();
-                forms::set_attr(&mut self.doc, d, "open", (!open).then_some(""));
-                self.mark(Dirty::Style);
+            if let Some(o) = new {
+                mouse_event(vm, class, &format!("{name}over"), o, &m(old), true);
+                for &n in here.iter().rev().filter(|n| !gone.contains(n)) {
+                    mouse_event(vm, class, &format!("{name}enter"), n, &m(old), false);
+                }
             }
         }
-        None
     }
-
-    /// Types into the focused field.
-    pub fn type_text(&mut self, text: &str) {
-        let Some(n) = self.focused else { return };
-        let mut v = forms::value(&self.doc, n);
-        v.extend(text.chars().filter(|c| !c.is_control()));
-        forms::set_value(&mut self.doc, n, &v);
-        self.mark(Dirty::Style);
+    if let (Some(n), Some(_)) = (new, at) {
+        mouse_event(vm, c::POINTER_EVENT, "pointermove", n, &m(None), true);
+        mouse_event(vm, c::MOUSE_EVENT, "mousemove", n, &Mouse { button: 0, ..m(None) }, true);
     }
+}
 
-    pub fn backspace(&mut self) {
-        let Some(n) = self.focused else { return };
-        let mut v = forms::value(&self.doc, n);
-        v.pop();
-        forms::set_value(&mut self.doc, n, &v);
-        self.mark(Dirty::Style);
+fn button_bit(button: i32) -> u8 {
+    match button {
+        1 => 4,
+        2 => 2,
+        n => 1 << n,
     }
+}
 
-    /// Enter submits the form, or adds a line to a text area.
-    pub fn enter(&mut self) -> Option<Action> {
-        let Some(n) = self.focused else { return None };
-        if self.doc.is_html(n, "textarea") {
-            let v = forms::value(&self.doc, n) + "\n";
-            forms::set_value(&mut self.doc, n, &v);
-            self.mark(Dirty::Style);
-            return None;
+pub(crate) fn mouse_down(vm: &mut Vm, x: f32, y: f32, button: i32, keys: Modifiers) {
+    let core_ = core(vm);
+    let Some(n) = element_at(core_, x, y) else { return };
+    let now = Instant::now();
+    let p = &mut core_.pointer;
+    let count = match p.clicks {
+        Some((t, px, py, k)) if now - t < Duration::from_millis(500) && (px - x).abs() + (py - y).abs() < 6.0 => k + 1,
+        _ => 1,
+    };
+    (p.x, p.y, p.down) = (x, y, Some(n));
+    p.clicks = Some((now, x, y, count));
+    let first = p.buttons == 0;
+    p.buttons |= button_bit(button);
+    if button == 0 {
+        core_.hover(x, y);
+        core_.press(true);
+    }
+    let m = |detail| Mouse { button, detail, keys, related: None };
+    mouse_event(vm, c::POINTER_EVENT, if first { "pointerdown" } else { "pointermove" }, n, &m(0), true);
+    if !mouse_event(vm, c::MOUSE_EVENT, "mousedown", n, &m(count), true) {
+        return;
+    }
+    let core_ = core(vm);
+    let to = core_.ancestors(Some(n)).into_iter().find(|&a| js::is_focusable(core_, a) || is_editing_host(core_, a));
+    // Labels give the focus to their controls, once clicked.
+    if to.is_none() && core_.ancestors(Some(n)).into_iter().any(|a| core_.doc.is_html(a, "label")) {
+        return;
+    }
+    set_focus(vm, to);
+    let core_ = core(vm);
+    if let Some(f) = core_.focused {
+        core_.focus_visible = forms::is_text_field(&core_.doc, f);
+        core_.place_caret(f, x, y, count);
+    }
+    if to.is_none() || !is_editable(core(vm), n) {
+        let _ = js::hosted(vm, "clickedAt", &[]);
+    }
+}
+
+pub(crate) fn mouse_up(vm: &mut Vm, x: f32, y: f32, button: i32, keys: Modifiers) {
+    let core_ = core(vm);
+    let n = element_at(core_, x, y);
+    let p = &mut core_.pointer;
+    (p.x, p.y) = (x, y);
+    p.buttons &= !button_bit(button);
+    let last = p.buttons == 0;
+    let down = p.down.take();
+    let count = p.clicks.map_or(1, |c| c.3);
+    if button == 0 {
+        core_.press(false);
+    }
+    let Some(n) = n else { return };
+    let m = |detail| Mouse { button, detail, keys, related: None };
+    mouse_event(vm, c::POINTER_EVENT, if last { "pointerup" } else { "pointermove" }, n, &m(0), true);
+    mouse_event(vm, c::MOUSE_EVENT, "mouseup", n, &m(count), true);
+    // A click happens where both ends of it were.
+    let core_ = core(vm);
+    let from = core_.ancestors(down);
+    let Some(n) = core_.ancestors(Some(n)).into_iter().find(|a| from.contains(a)) else { return };
+    if core_.doc.element(n).is_none() {
+        return;
+    }
+    let kind = if button == 0 { "click" } else { "auxclick" };
+    let mark = vm.mark();
+    let e = new_mouse_event(vm, c::POINTER_EVENT, kind, &m(count), true, &[]);
+    let ok = click_with(vm, n, e);
+    vm.release(mark);
+    if button == 0 && count == 2 {
+        mouse_event(vm, c::MOUSE_EVENT, "dblclick", n, &m(2), true);
+    }
+    if button == 2 && ok {
+        mouse_event(vm, c::POINTER_EVENT, "contextmenu", n, &m(0), true);
+    }
+    let core_ = core(vm);
+    if let Some(s) = core_.ancestors(Some(n)).into_iter().find(|&a| core_.doc.is_html(a, "select")).filter(|_| button == 0 && ok) {
+        next_option(vm, s, 1, true);
+    }
+}
+
+/// Turns the wheel. Returns false if the page wants to handle it alone.
+pub(crate) fn wheel(vm: &mut Vm, x: f32, y: f32, dx: f32, dy: f32, keys: Modifiers) -> bool {
+    let core_ = core(vm);
+    let Some(n) = element_at(core_, x, y) else { return true };
+    (core_.pointer.x, core_.pointer.y) = (x, y);
+    if !is_listened(vm, "wheel") {
+        return true;
+    }
+    let mark = vm.mark();
+    let more = [("deltaX", Value::Num(dx as f64)), ("deltaY", Value::Num(dy as f64))];
+    let m = Mouse { button: 0, detail: 0, keys, related: None };
+    let e = new_mouse_event(vm, c::WHEEL_EVENT, "wheel", &m, true, &more);
+    let r = fire(vm, Target::Node(n), e);
+    checkpoint(vm);
+    vm.release(mark);
+    r
+}
+
+/// Clicks an element for a script.
+pub(crate) fn click(vm: &mut Vm, n: NodeId) {
+    if is_control(core(vm), n) && is_disabled(&core(vm).doc, n) {
+        return;
+    }
+    let mark = vm.mark();
+    let m = Mouse { button: 0, detail: 0, keys: Modifiers::default(), related: None };
+    let e = new_mouse_event(vm, c::POINTER_EVENT, "click", &m, true, &[]);
+    if let Some(d) = js::host_object(vm, Value::Obj(e)).and_then(|h| h.get::<js::EventData>()) {
+        d.trusted.set(false);
+    }
+    click_with(vm, n, e);
+    vm.release(mark);
+}
+
+fn is_control(core: &Core, n: NodeId) -> bool {
+    ["button", "input", "select", "textarea"].iter().any(|t| core.doc.is_html(n, t))
+}
+
+/// Whether clicking an element does something by itself.
+fn has_activation(core: &Core, n: NodeId) -> bool {
+    let Some(e) = core.doc.element(n) else { return false };
+    match e.name.as_str() {
+        "a" | "area" => e.attr("href").is_some(),
+        "button" | "input" | "label" => true,
+        "summary" => core.doc.parent(n).is_some_and(|d| {
+            core.doc.is_html(d, "details")
+                && core.doc.children(d).iter().find(|&&k| core.doc.is_html(k, "summary")) == Some(&n)
+        }),
+        _ => false,
+    }
+}
+
+/// Dispatches a click and does what it stands for, unless that is cancelled.
+/// Returns whether it was not.
+pub(crate) fn click_with(vm: &mut Vm, n: NodeId, e: ObjId) -> bool {
+    let core_ = core(vm);
+    let target = core_.ancestors(Some(n)).into_iter().find(|&a| has_activation(core_, a));
+    let doc = &core_.doc;
+    if let Some(d) = target.filter(|&t| is_control(core_, t) && is_disabled(doc, t)) {
+        // Only what is around a disabled control notices.
+        if d == n {
+            return false;
         }
-        self.submit(n, None)
+    }
+    let kind = target.filter(|&t| doc.is_html(t, "input")).map(|t| forms::input_type(doc, t));
+    // Check boxes change before anyone hears of the click.
+    let mut before = Vec::new();
+    if let (Some(t), Some(k @ ("checkbox" | "radio"))) = (target, kind.as_deref()) {
+        let root = doc.root(t);
+        let group = doc.descendants(root).filter(|&o| {
+            o == t || (k == "radio" && doc.is_html(o, "input") && forms::input_type(doc, o) == "radio" && doc.attr(o, "name") == doc.attr(t, "name"))
+        });
+        before = group.filter_map(|o| doc.element(o).map(|e| (o, e.state.checked, e.state.indeterminate))).collect();
+        let on = k == "radio" || !doc.is_checked(t);
+        js::set_checked(core_, t, on);
+    }
+    let was_on = |s: &[(NodeId, Option<bool>, bool)], core: &Core, t: NodeId| {
+        s.iter().find(|b| b.0 == t).is_some_and(|b| b.1.unwrap_or(core.doc.attr(t, "checked").is_some()))
+    };
+    let trusted = js::host_object(vm, Value::Obj(e)).and_then(|h| h.get::<js::EventData>()).is_some_and(|d| d.kind.borrow().is("click"));
+    let ok = fire(vm, Target::Node(n), e);
+    checkpoint(vm);
+    let Some(t) = target else { return ok };
+    if !ok {
+        for (o, checked, indeterminate) in before {
+            if let Some(e) = core(vm).doc.element_mut(o) {
+                (e.state.checked, e.state.indeterminate) = (checked, indeterminate);
+            }
+        }
+        core(vm).mark(Dirty::Style);
+        return false;
+    }
+    if !before.is_empty() {
+        let changed = kind.as_deref() == Some("checkbox") || !was_on(&before, core(vm), t);
+        if changed && core(vm).in_page(t) {
+            fire_simple(vm, Target::Node(t), "input", true, false);
+            fire_simple(vm, Target::Node(t), "change", true, false);
+            checkpoint(vm);
+        }
+        return true;
+    }
+    let is = |vm: &mut Vm, k: &str| matches!(js::field(vm, Value::Obj(e), k), Value::Bool(true));
+    let middle = matches!(js::field(vm, Value::Obj(e), "button"), Value::Num(1.0));
+    let new_tab = middle || is(vm, "ctrlKey") || is(vm, "metaKey");
+    if trusted || middle {
+        activate(vm, t, n, new_tab, middle);
+        checkpoint(vm);
+    }
+    true
+}
+
+fn activate(vm: &mut Vm, n: NodeId, clicked: NodeId, new_tab: bool, links_only: bool) {
+    let core_ = core(vm);
+    let doc = &core_.doc;
+    let Some(e) = doc.element(n) else { return };
+    let attr = |a: &str| e.attr(a).map(str::to_string);
+    match e.name.as_str() {
+        "a" | "area" => {
+            let Some(url) = attr("href").and_then(|h| core_.base.join(h.trim()).ok()) else { return };
+            let blank = attr("target").is_some_and(|t| t.eq_ignore_ascii_case("_blank"));
+            if (new_tab || blank) && url.scheme != "javascript" {
+                if core_.may_load(&url) {
+                    core_.actions.push(Action::OpenTab(url));
+                }
+                return;
+            }
+            js::go_to(vm, url, false);
+        }
+        _ if links_only => {}
+        "summary" => {
+            let Some(d) = doc.parent(n) else { return };
+            if doc.attr(d, "open").is_some() {
+                core_.remove_attribute(d, rustium_dom::Namespace::Null, "open");
+            } else {
+                core_.set_attribute(d, "open", "");
+            }
+            js::settle(vm);
+        }
+        "label" => {
+            // Not if the click was on something inside that handles it.
+            let Some(control) = js::labeled_control(core_, n).filter(|&k| !core_.doc.contains(k, clicked)) else { return };
+            if js::is_focusable(core_, control) {
+                focus_element(vm, control, false);
+            }
+            click(vm, control);
+        }
+        name => {
+            let ty = if name == "button" { attr("type").unwrap_or("submit".into()).to_ascii_lowercase() } else { forms::input_type(doc, n) };
+            let (form, popover) = (forms::form_of(doc, n), attr("popovertarget").is_some() || attr("commandfor").is_some());
+            let is_submit = matches!(ty.as_str(), "submit" | "image") || (name == "button" && !matches!(ty.as_str(), "button" | "reset"));
+            match form {
+                Some(f) if is_submit => submit_form(vm, f, Some(n)),
+                Some(f) if ty == "reset" => reset_form(vm, f),
+                _ if popover => {
+                    let b = wrap(vm, n);
+                    if let Err(e) = js::hosted(vm, "pressedButton", &[b]) {
+                        js::report(vm, e);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+// ---- forms -------------------------------------------------------------
+
+/// Submits a form as a user does, with validation and a `submit` event.
+pub(crate) fn submit_form(vm: &mut Vm, form: NodeId, submitter: Option<NodeId>) {
+    let core_ = core(vm);
+    if !core_.in_page(form) {
+        return;
+    }
+    let doc = &core_.doc;
+    let unchecked = doc.attr(form, "novalidate").is_some() || submitter.is_some_and(|s| doc.attr(s, "formnovalidate").is_some());
+    let mark = vm.mark();
+    let (f, s) = (wrap(vm, form), wrap_opt(vm, submitter));
+    if !unchecked {
+        match js::hosted(vm, "validateForm", &[f]) {
+            Ok(Value::Bool(false)) => return vm.release(mark),
+            Ok(_) => {}
+            Err(e) => js::report(vm, e),
+        }
+    }
+    let e = new_event(vm, c::SUBMIT_EVENT, "submit", true, true, &[("submitter", s)]);
+    let ok = fire(vm, Target::Node(form), e);
+    checkpoint(vm);
+    vm.release(mark);
+    if ok {
+        send_form(vm, form, submitter);
+    }
+}
+
+/// Submits a form without asking anyone.
+pub(crate) fn send_form(vm: &mut Vm, form: NodeId, submitter: Option<NodeId>) {
+    let core_ = core(vm);
+    if !core_.in_page(form) {
+        return;
+    }
+    let doc = &core_.doc;
+    let attr = |on_button: &str, on_form: &str| submitter.and_then(|s| doc.attr(s, on_button)).or_else(|| doc.attr(form, on_form));
+    if attr("formmethod", "method").is_some_and(|m| m.eq_ignore_ascii_case("dialog")) {
+        let (f, s) = (wrap(vm, form), wrap_opt(vm, submitter));
+        if let Err(e) = js::hosted(vm, "closeDialog", &[f, s]) {
+            js::report(vm, e);
+        }
+        return;
+    }
+    let blank = attr("formtarget", "target").is_some_and(|t| t.eq_ignore_ascii_case("_blank"));
+    let Some((url, mut request)) = forms::submit(doc, form, submitter, &core_.base, &core_.url) else { return };
+    if url.scheme == "javascript" {
+        return js::go_to(vm, url, false);
+    }
+    if !core_.may_load(&url) {
+        return;
+    }
+    request.referrer = Some(core_.url.clone());
+    core_.actions.push(if blank && request.body.is_empty() { Action::OpenTab(url) } else { Action::navigate(url, request) });
+}
+
+pub(crate) fn reset_form(vm: &mut Vm, form: NodeId) {
+    if !fire_simple(vm, Target::Node(form), "reset", true, true) {
+        return;
+    }
+    let core_ = core(vm);
+    let doc = &core_.doc;
+    let controls: Vec<NodeId> = doc.descendants(doc.root(form)).filter(|&n| doc.element(n).is_some() && forms::form_of(doc, n) == Some(form)).collect();
+    for n in controls {
+        let mut all = vec![n];
+        if core_.doc.is_html(n, "select") {
+            all = core_.doc.options(n);
+        }
+        for n in all {
+            if let Some(e) = core_.doc.element_mut(n) {
+                e.state = Default::default();
+            }
+            if core_.doc.is_html(n, "input") {
+                core_.refresh_image(n);
+            }
+        }
+    }
+    core_.mark(Dirty::Style);
+    checkpoint(vm);
+}
+
+fn next_option(vm: &mut Vm, select: NodeId, step: i32, around: bool) {
+    let core_ = core(vm);
+    if is_disabled(&core_.doc, select) || core_.doc.is_list_box(select) {
+        return;
+    }
+    let options = core_.doc.options(select);
+    let now = js::selected_index(core_, select);
+    let mut i = now;
+    loop {
+        i += step;
+        if around {
+            i = i.rem_euclid(options.len().max(1) as i32);
+        }
+        let Some(&o) = usize::try_from(i).ok().and_then(|i| options.get(i)) else { return };
+        if i == now {
+            return;
+        }
+        if !is_disabled(&core_.doc, o) {
+            break;
+        }
+    }
+    js::select_index(core_, select, i);
+    fire_simple(vm, Target::Node(select), "input", true, false);
+    fire_simple(vm, Target::Node(select), "change", true, false);
+    checkpoint(vm);
+}
+
+// ---- focus -------------------------------------------------------------
+
+fn is_editing_host(core: &Core, n: NodeId) -> bool {
+    core.doc.attr(n, "contenteditable").is_some_and(|v| !v.eq_ignore_ascii_case("false"))
+}
+/// Whether the user can edit the content of an element.
+pub(crate) fn is_editable(core: &Core, n: NodeId) -> bool {
+    let mut cur = Some(n);
+    while let Some(n) = cur {
+        if core.doc.attr(n, "contenteditable").is_some() {
+            return is_editing_host(core, n);
+        }
+        cur = core.doc.parent(n);
+    }
+    false
+}
+
+fn focus_event(vm: &mut Vm, kind: &str, n: NodeId, related: Option<NodeId>, bubbles: bool) {
+    if !is_listened(vm, kind) {
+        return;
+    }
+    let mark = vm.mark();
+    let (r, view) = (wrap_opt(vm, related), Value::Obj(vm.global_this));
+    let e = new_event(vm, c::FOCUS_EVENT, kind, bubbles, false, &[("relatedTarget", r), ("view", view)]);
+    fire(vm, Target::Node(n), e);
+    checkpoint(vm);
+    vm.release(mark);
+}
+
+/// Tells of a change that a user has made to the focused field.
+fn commit(vm: &mut Vm) {
+    let core_ = core(vm);
+    let Some(n) = core_.focused.filter(|_| std::mem::take(&mut core_.pointer.edited)) else { return };
+    let value = core_.doc.control_value(n);
+    if std::mem::replace(&mut core_.pointer.before, value.clone()) != value {
+        fire_simple(vm, Target::Node(n), "change", true, false);
+        checkpoint(vm);
+    }
+}
+
+/// Moves the focus, with the events that tell of it.
+pub(crate) fn set_focus(vm: &mut Vm, n: Option<NodeId>) {
+    let old = core(vm).focused;
+    if old == n {
+        return;
+    }
+    commit(vm);
+    let core_ = core(vm);
+    let value = n.map(|n| core_.doc.control_value(n)).unwrap_or_default();
+    core_.focused = n;
+    core_.focus_visible = n.is_some();
+    core_.pointer.before = value;
+    core_.pointer.edited = false;
+    core_.mark(Dirty::Style);
+    if let Some(o) = old.filter(|&o| core(vm).in_page(o)) {
+        focus_event(vm, "blur", o, n, false);
+        focus_event(vm, "focusout", o, n, true);
+    }
+    if let Some(n) = n.filter(|&n| core(vm).focused == Some(n)) {
+        focus_event(vm, "focus", n, old, false);
+        focus_event(vm, "focusin", n, old, true);
+    }
+}
+
+/// `focus()`.
+pub(crate) fn focus_element(vm: &mut Vm, n: NodeId, scroll: bool) {
+    let core_ = core(vm);
+    let mut target = n;
+    // Some shadow trees pass the focus on to what is inside.
+    if let Some(s) = core_.doc.element(n).and_then(|e| e.shadow) {
+        if core_.doc.shadow(s).is_some_and(|s| s.delegates_focus) {
+            match core_.doc.descendants(s).find(|&k| js::is_focusable(core_, k)) {
+                Some(k) => target = k,
+                None => return,
+            }
+        }
+    }
+    if !core_.in_page(target) || !js::is_focusable(core_, target) {
+        return;
+    }
+    core_.update();
+    if core_.styles.get(target).is_none() {
+        return;
+    }
+    set_focus(vm, Some(target));
+    if scroll {
+        js::scroll_into_view(core(vm), target, js::Align::Nearest, js::Align::Nearest);
+    }
+}
+
+/// Focuses the element that asks for it.
+pub(crate) fn autofocus(vm: &mut Vm) {
+    let core_ = core(vm);
+    if core_.focused.is_some() || core_.url.fragment.is_some() {
+        return;
+    }
+    let n = core_.doc.descendants(Document::ROOT).find(|&n| core_.doc.attr(n, "autofocus").is_some());
+    if let Some(n) = n {
+        focus_element(vm, n, true);
+    }
+}
+
+/// Moves the focus to the next or previous element in order.
+fn focus_next(vm: &mut Vm, back: bool) {
+    let core_ = core(vm);
+    core_.update();
+    let mut order: Vec<(i32, NodeId)> = Vec::new();
+    for n in core_.doc.flat_descendants(Document::ROOT) {
+        let index = core_.doc.attr(n, "tabindex").and_then(|t| t.trim().parse::<i32>().ok()).unwrap_or(0);
+        let shown = core_.styles.get(n).is_some_and(|s| s.text.visible);
+        if index >= 0 && shown && js::is_focusable(core_, n) {
+            order.push((if index == 0 { i32::MAX } else { index }, n));
+        }
+    }
+    order.sort_by_key(|o| o.0);
+    let now = core_.focused.and_then(|f| order.iter().position(|o| o.1 == f));
+    let next = match (now, back) {
+        (None, false) => Some(0),
+        (None, true) => order.len().checked_sub(1),
+        (Some(i), false) => Some(i + 1),
+        (Some(i), true) => i.checked_sub(1),
+    };
+    match next.and_then(|i| order.get(i)) {
+        Some(&(_, n)) => {
+            focus_element(vm, n, true);
+            let core_ = core(vm);
+            let end = units(&core_.doc.control_value(n));
+            if core_.doc.is_html(n, "input") {
+                if let Some(e) = core_.doc.element_mut(n) {
+                    e.state.selection = (0, end, 0);
+                }
+            }
+        }
+        None => set_focus(vm, None),
+    }
+}
+
+// ---- keys --------------------------------------------------------------
+
+/// The number that `keyCode` has for a key.
+fn key_code(k: &Key) -> u32 {
+    let c = k.code.as_str();
+    if let Some(l) = c.strip_prefix("Key").and_then(|l| l.bytes().next()) {
+        return l as u32;
+    }
+    if let Some(d) = c.strip_prefix("Digit").and_then(|l| l.bytes().next()) {
+        return d as u32;
+    }
+    if let Some(n) = c.strip_prefix("Numpad").and_then(|l| l.parse::<u32>().ok()) {
+        return 96 + n;
+    }
+    if let Some(n) = k.key.strip_prefix('F').and_then(|l| l.parse::<u32>().ok()) {
+        return 111 + n;
+    }
+    match if c.is_empty() { k.key.as_str() } else { c } {
+        "Backspace" => 8,
+        "Tab" => 9,
+        "Enter" | "NumpadEnter" => 13,
+        "ShiftLeft" | "ShiftRight" | "Shift" => 16,
+        "ControlLeft" | "ControlRight" | "Control" => 17,
+        "AltLeft" | "AltRight" | "Alt" => 18,
+        "Pause" => 19,
+        "CapsLock" => 20,
+        "Escape" => 27,
+        "Space" | " " => 32,
+        "PageUp" => 33,
+        "PageDown" => 34,
+        "End" => 35,
+        "Home" => 36,
+        "ArrowLeft" => 37,
+        "ArrowUp" => 38,
+        "ArrowRight" => 39,
+        "ArrowDown" => 40,
+        "Insert" => 45,
+        "Delete" => 46,
+        "MetaLeft" | "Meta" => 91,
+        "NumpadMultiply" => 106,
+        "NumpadAdd" => 107,
+        "NumpadSubtract" => 109,
+        "NumpadDecimal" => 110,
+        "NumpadDivide" => 111,
+        "Semicolon" => 186,
+        "Equal" => 187,
+        "Comma" => 188,
+        "Minus" => 189,
+        "Period" => 190,
+        "Slash" => 191,
+        "Backquote" => 192,
+        "BracketLeft" => 219,
+        "Backslash" => 220,
+        "BracketRight" => 221,
+        "Quote" => 222,
+        _ => 0,
+    }
+}
+
+fn key_event(vm: &mut Vm, kind: &str, k: &Key, m: Modifiers) -> bool {
+    if !is_listened(vm, kind) {
+        return true;
+    }
+    let core_ = core(vm);
+    let Some(n) = core_.focused.or_else(|| core_.doc.find_html("body")).or(core_.doc.document_element()) else { return true };
+    let mark = vm.mark();
+    let char_code = if kind == "keypress" { k.text.as_ref().and_then(|t| t.chars().next()).map_or(0, |c| c as u32) } else { 0 };
+    let number = if kind == "keypress" { char_code } else { key_code(k) };
+    let (key, code) = (vm.new_str(k.key.as_str()), vm.new_str(k.code.as_str()));
+    let location = match k.code.as_str() {
+        c if c.starts_with("Numpad") => 3.0,
+        "ShiftLeft" | "ControlLeft" | "AltLeft" | "MetaLeft" => 1.0,
+        "ShiftRight" | "ControlRight" | "AltRight" | "MetaRight" => 2.0,
+        _ => 0.0,
+    };
+    let fields = [
+        ("view", Value::Obj(vm.global_this)),
+        ("key", key),
+        ("code", code),
+        ("location", Value::Num(location)),
+        ("ctrlKey", Value::Bool(m.ctrl)),
+        ("shiftKey", Value::Bool(m.shift)),
+        ("altKey", Value::Bool(m.alt)),
+        ("metaKey", Value::Bool(m.meta)),
+        ("repeat", Value::Bool(k.repeat)),
+        ("charCode", Value::Num(char_code as f64)),
+        ("keyCode", Value::Num(number as f64)),
+        ("which", Value::Num(number as f64)),
+    ];
+    let e = new_event(vm, c::KEYBOARD_EVENT, kind, true, true, &fields);
+    let r = fire(vm, Target::Node(n), e);
+    checkpoint(vm);
+    vm.release(mark);
+    r
+}
+
+/// Presses a key. Returns true if the page has used it.
+pub(crate) fn key_down(vm: &mut Vm, k: &Key, m: Modifiers) -> bool {
+    if !key_event(vm, "keydown", k, m) {
+        return true;
+    }
+    if k.key == "Tab" && !m.ctrl && !m.alt {
+        focus_next(vm, m.shift);
+        return true;
+    }
+    let command = m.ctrl && !m.alt || m.meta;
+    let typed = k.text.as_deref().filter(|_| !command);
+    if (typed.is_some_and(|t| !t.chars().all(char::is_control)) || k.key == "Enter") && !key_event(vm, "keypress", k, m) {
+        return true;
+    }
+    let core_ = core(vm);
+    let Some(n) = core_.focused else { return false };
+    if forms::is_text_field(&core_.doc, n) {
+        return field_key(vm, n, k, m, typed);
+    }
+    let doc = &core_.doc;
+    if doc.is_html(n, "select") {
+        match k.key.as_str() {
+            "ArrowDown" | "ArrowRight" => next_option(vm, n, 1, false),
+            "ArrowUp" | "ArrowLeft" => next_option(vm, n, -1, false),
+            " " | "Enter" => {}
+            _ => return false,
+        }
+        return true;
+    }
+    if is_editable(core_, n) {
+        let (what, text) = match k.key.as_str() {
+            "Enter" => (if m.shift { "insertLineBreak" } else { "insertParagraph" }, String::new()),
+            "Backspace" => ("deleteContentBackward", String::new()),
+            "Delete" => ("deleteContentForward", String::new()),
+            "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" | "Home" | "End" => ("move", format!("{}{}", k.key, if m.shift { "+" } else { "" })),
+            _ => match typed.filter(|t| !t.chars().all(char::is_control)) {
+                Some(t) => ("insertText", t.to_string()),
+                None => return false,
+            },
+        };
+        edit_content(vm, what, &text);
+        return true;
+    }
+    let is_box = doc.is_html(n, "input") && matches!(forms::input_type(doc, n).as_str(), "checkbox" | "radio");
+    let is_button = doc.is_html(n, "button") || doc.is_html(n, "summary") || (doc.is_html(n, "input") && !is_box);
+    match k.key.as_str() {
+        "Enter" if is_box => implicit_submit(vm, n),
+        "Enter" if has_activation(core_, n) => click(vm, n),
+        " " if is_box || is_button => click(vm, n),
+        "Escape" => {
+            set_focus(vm, None);
+            return false;
+        }
+        _ => return false,
+    }
+    true
+}
+pub(crate) fn key_up(vm: &mut Vm, k: &Key, m: Modifiers) {
+    key_event(vm, "keyup", k, m);
+}
+
+fn edit_content(vm: &mut Vm, what: &str, text: &str) {
+    let mark = vm.mark();
+    let (w, t) = (vm.new_str(what), vm.new_str(text));
+    if let Err(e) = js::hosted(vm, "editContent", &[w, t]) {
+        js::report(vm, e);
+    }
+    checkpoint(vm);
+    vm.release(mark);
+}
+
+/// Enter in a field presses the form's first submit button.
+fn implicit_submit(vm: &mut Vm, n: NodeId) {
+    commit(vm);
+    let doc = &core(vm).doc;
+    let Some(form) = forms::form_of(doc, n) else { return };
+    let submits = |b: NodeId| {
+        let ty = forms::input_type(doc, b);
+        (doc.is_html(b, "input") && matches!(ty.as_str(), "submit" | "image"))
+            || (doc.is_html(b, "button") && !matches!(ty.as_str(), "button" | "reset"))
+    };
+    let button = doc.descendants(doc.root(form)).find(|&b| submits(b) && forms::form_of(doc, b) == Some(form));
+    match button {
+        Some(b) if is_disabled(doc, b) => {}
+        Some(b) => click(vm, b),
+        None => submit_form(vm, form, None),
+    }
+}
+
+/// Where a word ends in a direction.
+fn word(v: &[u16], mut at: usize, back: bool) -> usize {
+    let is_word = |i: usize| char::from_u32(v[i] as u32).is_none_or(char::is_alphanumeric);
+    if back {
+        while at > 0 && !is_word(at - 1) {
+            at -= 1;
+        }
+        while at > 0 && is_word(at - 1) {
+            at -= 1;
+        }
+    } else {
+        while at < v.len() && is_word(at) {
+            at += 1;
+        }
+        while at < v.len() && !is_word(at) {
+            at += 1;
+        }
+    }
+    at
+}
+
+/// A key in a text field.
+fn field_key(vm: &mut Vm, n: NodeId, k: &Key, m: Modifiers, typed: Option<&str>) -> bool {
+    let core_ = core(vm);
+    let v: Vec<u16> = core_.doc.control_value(n).encode_utf16().collect();
+    let len = v.len() as u32;
+    let area = core_.doc.is_html(n, "textarea");
+    let (s, e, d) = core_.doc.element(n).map_or((0, 0, 0), |x| x.state.selection);
+    let (s, e) = (s.min(len), e.min(len));
+    // The end that moves, and the one that stays.
+    let (head, anchor) = if d == 2 { (s, e) } else { (e, s) };
+    let pair = |i: usize| v.get(i).is_some_and(|u| (0xdc00..0xe000).contains(u));
+    let left = |i: u32| if i == 0 { 0 } else if pair(i as usize - 1) { i.saturating_sub(2) } else { i - 1 };
+    let right = |i: u32| (i + if pair(i as usize + 1) { 2 } else { 1 }).min(len);
+    let line_start = |i: u32| v[..i as usize].iter().rposition(|&u| u == 10).map_or(0, |p| p as u32 + 1);
+    let line_end = |i: u32| v[i as usize..].iter().position(|&u| u == 10).map_or(len, |p| i + p as u32);
+    let to = match k.key.as_str() {
+        "ArrowLeft" if m.ctrl => word(&v, head as usize, true) as u32,
+        "ArrowRight" if m.ctrl => word(&v, head as usize, false) as u32,
+        "ArrowLeft" if s != e && !m.shift => s,
+        "ArrowRight" if s != e && !m.shift => e,
+        "ArrowLeft" => left(head),
+        "ArrowRight" => right(head),
+        "Home" if m.ctrl => 0,
+        "End" if m.ctrl => len,
+        "Home" => line_start(head),
+        "End" => line_end(head),
+        "ArrowUp" if area => {
+            let l = line_start(head);
+            if l == 0 { 0 } else { (line_start(l - 1) + head - l).min(l - 1) }
+        }
+        "ArrowDown" if area => {
+            let next = line_end(head);
+            if next == len { len } else { (next + 1 + head - line_start(head)).min(line_end(next + 1)) }
+        }
+        "Backspace" => {
+            let from = if s != e { s } else if m.ctrl { word(&v, s as usize, true) as u32 } else { left(s) };
+            let what = if m.ctrl { "deleteWordBackward" } else { "deleteContentBackward" };
+            edit(vm, n, from, e, "", what);
+            return true;
+        }
+        "Delete" => {
+            let end = if s != e { e } else if m.ctrl { word(&v, e as usize, false) as u32 } else { right(e) };
+            let what = if m.ctrl { "deleteWordForward" } else { "deleteContentForward" };
+            edit(vm, n, s, end, "", what);
+            return true;
+        }
+        "Enter" if area => {
+            edit(vm, n, s, e, "\n", "insertLineBreak");
+            return true;
+        }
+        "Enter" => {
+            implicit_submit(vm, n);
+            return true;
+        }
+        "Escape" => {
+            set_focus(vm, None);
+            return false;
+        }
+        "a" | "A" if m.ctrl && !m.alt => {
+            core_.select_text(n, 0, len, 0);
+            return true;
+        }
+        _ => match typed.filter(|t| !t.chars().all(char::is_control)) {
+            Some(t) => {
+                edit(vm, n, s, e, t, "insertText");
+                return true;
+            }
+            None => return false,
+        },
+    };
+    let fixed = if m.shift { anchor } else { to };
+    core_.select_text(n, fixed.min(to), fixed.max(to), if to < fixed { 2 } else { 0 });
+    true
+}
+
+/// Types or pastes text.
+pub(crate) fn type_text(vm: &mut Vm, text: &str, what: &str) {
+    let core_ = core(vm);
+    let Some(n) = core_.focused else { return };
+    if !forms::is_text_field(&core_.doc, n) {
+        if is_editable(core_, n) {
+            edit_content(vm, what, text);
+        }
+        return;
+    }
+    let area = core_.doc.is_html(n, "textarea");
+    let text: String = text.replace("\r\n", "\n").chars().filter(|&c| !c.is_control() || (area && matches!(c, '\n' | '\t'))).collect();
+    let (s, e, _) = core_.doc.element(n).map_or((0, 0, 0), |x| x.state.selection);
+    edit(vm, n, s, e, &text, what);
+}
+
+/// Replaces a part of what a field holds, on behalf of the user.
+fn edit(vm: &mut Vm, n: NodeId, from: u32, to: u32, text: &str, what: &str) {
+    let input = |vm: &mut Vm, kind: &str, cancelable: bool| {
+        if !is_listened(vm, kind) {
+            return true;
+        }
+        let mark = vm.mark();
+        let data = if text.is_empty() || text == "\n" { Value::Null } else { vm.new_str(text) };
+        vm.keep(data);
+        let what = vm.new_str(what);
+        let view = Value::Obj(vm.global_this);
+        let e = new_event(vm, c::INPUT_EVENT, kind, true, cancelable, &[("data", data), ("inputType", what), ("view", view)]);
+        let r = fire(vm, Target::Node(n), e);
+        checkpoint(vm);
+        vm.release(mark);
+        r
+    };
+    if from == to && text.is_empty() || !input(vm, "beforeinput", true) {
+        return;
+    }
+    let core_ = core(vm);
+    let v = core_.doc.control_value(n);
+    let len = units(&v);
+    let (from, to) = (from.min(len), to.min(len));
+    let max = core_.doc.attr(n, "maxlength").and_then(|m| m.trim().parse::<u32>().ok());
+    let room = max.map_or(u32::MAX, |m| m.saturating_sub(len - (to - from)));
+    let text = &text[..js::byte_at(text, room)];
+    let new = format!("{}{text}{}", &v[..js::byte_at(&v, from)], &v[js::byte_at(&v, to)..]);
+    forms::set_value(&mut core_.doc, n, &new);
+    let caret = from + units(text);
+    if let Some(e) = core_.doc.element_mut(n) {
+        e.state.selection = (caret, caret, 0);
+    }
+    core_.pointer.edited = true;
+    core_.mark(Dirty::Style);
+    input(vm, "input", false);
+}
+
+impl Core {
+    fn select_text(&mut self, n: NodeId, from: u32, to: u32, direction: u8) {
+        let Some(e) = self.doc.element_mut(n) else { return };
+        let new = (from, to, direction);
+        if std::mem::replace(&mut e.state.selection, new) != new && from != to {
+            self.tasks.push_back(Task::Event { target: Some(n), kind: "select", bubbles: true });
+        }
     }
 
+    /// Puts the caret of a field where it was clicked. Two clicks select a
+    /// word, three everything.
+    fn place_caret(&mut self, n: NodeId, x: f32, y: f32, clicks: u32) {
+        if !forms::is_text_field(&self.doc, n) {
+            return;
+        }
+        let v: Vec<u16> = self.doc.control_value(n).encode_utf16().collect();
+        self.update();
+        let (px, py) = self.scroll.page;
+        let places = self.caret_places(n);
+        let distance = |r: &rustium_paint::Rect| {
+            let dy = if y + py < r.y0 { r.y0 - y - py } else { (y + py - r.y1).max(0.0) };
+            dy * 1000.0 + (r.x0 - x - px).abs()
+        };
+        let at = places.iter().enumerate().min_by(|a, b| distance(a.1).total_cmp(&distance(b.1))).map_or(0, |p| p.0);
+        let at = at.min(v.len());
+        let (from, to) = match clicks {
+            1 => (at, at),
+            2 => {
+                let end = v[at..].iter().position(|&u| !char::from_u32(u as u32).is_none_or(char::is_alphanumeric)).map_or(v.len(), |i| at + i);
+                let start = v[..at].iter().rposition(|&u| !char::from_u32(u as u32).is_none_or(char::is_alphanumeric)).map_or(0, |i| i + 1);
+                (start, end)
+            }
+            _ => (0, v.len()),
+        };
+        self.select_text(n, from as u32, to as u32, 0);
+    }
+
+    /// Whether what is typed goes into the page.
+    pub fn is_editing(&self) -> bool {
+        self.focused.is_some_and(|n| forms::is_text_field(&self.doc, n) || is_editable(self, n))
+    }
+    /// The selected text of the focused field.
+    pub fn selected_field_text(&self) -> Option<String> {
+        let n = self.focused.filter(|&n| forms::is_text_field(&self.doc, n) && forms::input_type(&self.doc, n) != "password")?;
+        let v = self.doc.control_value(n);
+        let (s, e, _) = self.doc.element(n)?.state.selection;
+        Some(v[js::byte_at(&v, s)..js::byte_at(&v, e)].to_string()).filter(|t| !t.is_empty())
+    }
 }

@@ -1,42 +1,70 @@
 //! Loading a page without a window, for screenshots and DOM dumps.
 
 use rustium_engine::fetcher::{Fetcher, Job, Kind, LoadId, Payload, Reply};
-use rustium_engine::{Page, Shared};
+use rustium_engine::{Action, Page, Shared};
 use crate::Options;
 use rustium_css::Viewport;
 use rustium_net::Request;
 use rustium_paint::Canvas;
+use rustium_url::Url;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
+
+/// How long a page that has loaded may keep itself busy.
+const PATIENCE: Duration = Duration::from_secs(5);
 
 pub fn run(o: &Options) -> Result<(), String> {
     let (tx, rx) = channel::<Reply>();
     let fetcher = Fetcher::new(move |r| drop(tx.send(r)));
     let env = Shared::new(fetcher);
+    env.scripting.set(o.scripting);
+    let mut last = 0;
     for url in &o.urls {
         let (w, h) = o.size.unwrap_or((800.0, 600.0));
         let viewport = Viewport { width: w, height: h, scale: o.scale.unwrap_or(1.0), dark: o.dark };
         let deadline = Instant::now() + Duration::from_millis(o.timeout_ms);
-        let load = LoadId(0);
-        let request = Request { headers: vec![("Accept".into(), crate::ui::ACCEPT.into())], ..Default::default() };
-        env.fetcher.send(Job { load, kind: Kind::Document, url: url.clone(), request });
-        let reply = wait(&rx, deadline).ok_or("timed out waiting for the page")?;
-        let response = match reply.result {
-            Ok(Payload::Response(r)) => r,
-            Ok(_) => return Err("unexpected kind of response".into()),
-            Err(e) => return Err(format!("{url}: {e}")),
+        let (mut url, mut request, mut referrer) = (url.clone(), Request::default(), None::<Url>);
+        // Pages can send us elsewhere, though not forever.
+        let mut page = 'pages: loop {
+            last += 1;
+            let load = LoadId(last);
+            request.headers.push(("Accept".into(), crate::ui::ACCEPT.into()));
+            env.fetcher.send(Job { load, kind: Kind::Document, url: url.clone(), request });
+            let reply = loop {
+                let r = wait(&rx, deadline).ok_or("timed out waiting for the page")?;
+                if r.load == load {
+                    break r;
+                }
+            };
+            let response = match reply.result {
+                Ok(Payload::Response(r)) => r,
+                Ok(_) => return Err("unexpected kind of response".into()),
+                Err(e) => return Err(format!("{url}: {e}")),
+            };
+            let mut page = Page::new(load, &response, viewport, &env);
+            if let Some(r) = &referrer {
+                page.set_referrer(&r.to_string());
+            }
+            let next = settle(&mut page, &rx, deadline, o.logging);
+            match next {
+                Some(Action::Navigate { url: to, request: r, .. }) if last < 20 => {
+                    page.leave();
+                    referrer = Some(page.url.clone());
+                    (url, request) = (to, r);
+                }
+                Some(Action::Reload) if last < 5 => {
+                    url = page.url.clone();
+                    request = Request::default();
+                }
+                _ => break 'pages page,
+            }
         };
-        let mut page = Page::new(load, &response, viewport, &env);
-        // Styles can ask for more images, so settle until nothing is left.
-        loop {
-            while !page.is_idle() {
-                let Some(r) = wait(&rx, deadline) else { break };
-                page.receive(r);
+        for code in &o.evaluate {
+            match page.evaluate(code) {
+                Ok(s) => println!("{s}"),
+                Err(e) => println!("{e}"),
             }
-            page.update();
-            if page.is_idle() || Instant::now() >= deadline {
-                break;
-            }
+            settle(&mut page, &rx, deadline.max(Instant::now() + PATIENCE), o.logging);
         }
         if o.dump_dom {
             println!("{}", page.doc.inner_html(rustium_dom::Document::ROOT));
@@ -54,6 +82,40 @@ pub fn run(o: &Options) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Lets a page load and run until nothing more happens, or it goes elsewhere.
+fn settle(page: &mut Page, rx: &Receiver<Reply>, mut deadline: Instant, logging: bool) -> Option<Action> {
+    let mut loaded = false;
+    loop {
+        page.tick();
+        page.update();
+        for (level, text) in page.console.drain(..) {
+            if logging {
+                eprintln!("[{level}] {text}");
+            }
+        }
+        let next = page.actions.drain(..).find(|a| matches!(a, Action::Navigate { .. } | Action::Reload));
+        if next.is_some() {
+            return next;
+        }
+        let now = Instant::now();
+        if page.is_loaded() && !loaded {
+            loaded = true;
+            deadline = deadline.min(now + PATIENCE);
+        }
+        if page.is_settled(1000.0) || now >= deadline {
+            return None;
+        }
+        let until = page.next_wake().map_or(deadline, |w| w.min(deadline));
+        if let Some(r) = wait(rx, until) {
+            page.receive(r);
+            // Whatever else has arrived is dealt with at once.
+            while let Ok(r) = rx.try_recv() {
+                page.receive(r);
+            }
+        }
+    }
 }
 
 fn wait(rx: &Receiver<Reply>, deadline: Instant) -> Option<Reply> {

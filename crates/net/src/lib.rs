@@ -106,6 +106,10 @@ pub struct Request {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub referrer: Option<Url>,
+    /// Neither sends cookies nor keeps the ones that come back.
+    pub anonymous: bool,
+    /// Redirects are returned as they are instead of being followed.
+    pub keep_redirects: bool,
 }
 
 type Origin = (bool, String, u16);
@@ -170,6 +174,16 @@ impl Client {
         Client { tls: Arc::new(tls), idle: Mutex::default(), cookies: Mutex::default() }
     }
 
+    /// What `document.cookie` shows for a page.
+    pub fn script_cookies(&self, url: &Url) -> String {
+        let jar = self.cookies.lock().unwrap_or_else(|e| e.into_inner());
+        jar.header(url, url.scheme == "https", true).unwrap_or_default()
+    }
+    /// Sets a cookie from a script.
+    pub fn set_script_cookie(&self, url: &Url, cookie: &str) {
+        self.cookies.lock().unwrap_or_else(|e| e.into_inner()).store_from(url, cookie, true);
+    }
+
     pub fn get(&self, url: &Url) -> Result<Response, Error> {
         self.fetch(url, &Request::default())
     }
@@ -197,7 +211,7 @@ impl Client {
                 301 | 302 | 303 | 307 | 308 => r.headers.get("location"),
                 _ => None,
             };
-            let Some(location) = location else {
+            let Some(location) = location.filter(|_| !request.keep_redirects) else {
                 r.body = decode_content(&r.headers, r.body)?;
                 return Ok(r);
             };
@@ -265,8 +279,8 @@ impl Client {
         if let Some(v) = r.referrer.as_ref().and_then(|from| referrer(from, url)) {
             add("Referer", &v);
         }
-        let cookie = self.cookies.lock().unwrap_or_else(|e| e.into_inner()).header(url, origin.0);
-        if let Some(c) = cookie {
+        let cookie = self.cookies.lock().unwrap_or_else(|e| e.into_inner()).header(url, origin.0, false);
+        if let Some(c) = cookie.filter(|_| !r.anonymous) {
             add("Cookie", &c);
         }
         if !r.body.is_empty() || matches!(r.method.as_str(), "POST" | "PUT" | "PATCH") {
@@ -325,7 +339,7 @@ impl Client {
                 return Err(Error::Protocol("unexpected protocol switch"));
             }
         };
-        {
+        if !request.anonymous {
             let mut jar = self.cookies.lock().unwrap_or_else(|e| e.into_inner());
             for (_, v) in headers.0.iter().filter(|h| h.0.eq_ignore_ascii_case("set-cookie")) {
                 jar.store(url, v);

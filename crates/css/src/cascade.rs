@@ -33,11 +33,16 @@ img[align=right i] { margin-left: 3px; }
 type Key = (u8, u32, u32, u32);
 
 const ORIGIN_UA: u8 = 0;
-const ORIGIN_AUTHOR: u8 = 1;
-const ORIGIN_INLINE: u8 = 2;
-const IMPORTANT_AUTHOR: u8 = 3;
-const IMPORTANT_INLINE: u8 = 4;
-const IMPORTANT_UA: u8 = 5;
+const ORIGIN_HINT: u8 = 1;
+/// Rules of a shadow tree for its host or for slotted nodes, which the rules
+/// from outside of it override.
+const ORIGIN_SHADOW: u8 = 2;
+const ORIGIN_AUTHOR: u8 = 3;
+const ORIGIN_INLINE: u8 = 4;
+const IMPORTANT_AUTHOR: u8 = 5;
+const IMPORTANT_INLINE: u8 = 6;
+const IMPORTANT_SHADOW: u8 = 7;
+const IMPORTANT_UA: u8 = 8;
 
 struct Entry {
     selector: Selector,
@@ -47,13 +52,27 @@ struct Entry {
     order: u32,
 }
 
-/// All active style rules, indexed by the rightmost compound selector.
-pub struct Stylist {
+/// All active style rules of a tree, indexed by the rightmost compound
+/// selector.
+#[derive(Default)]
+struct Rules {
     entries: Vec<Entry>,
     by_id: HashMap<String, Vec<u32>>,
     by_class: HashMap<String, Vec<u32>>,
     by_type: HashMap<String, Vec<u32>>,
     other: Vec<u32>,
+    /// Rules with `:host`, `::slotted()` and `::part()`.
+    host: Vec<u32>,
+    slotted: Vec<u32>,
+    parts: Vec<u32>,
+}
+
+/// The rules of the browser, a document and its shadow trees.
+pub struct Stylist {
+    ua: Rules,
+    author: Rules,
+    /// By shadow root. Trees with the same sheets share their rules.
+    shadows: HashMap<NodeId, Rc<Rules>>,
     viewport: Viewport,
 }
 
@@ -63,6 +82,8 @@ pub struct StyleTree {
     pseudo: HashMap<(NodeId, PseudoElement), Rc<ComputedStyle>>,
     /// The page asked for the viewport not to scroll.
     pub viewport_locked: bool,
+    /// Styles of the root and body before the viewport took parts of them.
+    own: Vec<(NodeId, Rc<ComputedStyle>)>,
 }
 
 impl StyleTree {
@@ -73,6 +94,8 @@ impl StyleTree {
         let body = doc.children(root).iter().copied().find(|&c| doc.is_html(c, "body"));
         let Some(mut root_style) = self.styles[root.0 as usize].take() else { return };
         let mut body_style = body.and_then(|b| self.styles[b.0 as usize].take());
+        self.own.push((root, root_style.clone()));
+        self.own.extend(body.zip(body_style.clone()));
         let r = Rc::make_mut(&mut root_style);
         let b = body_style.as_mut().map(Rc::make_mut);
         if let Some(b) = b {
@@ -98,6 +121,10 @@ impl StyleTree {
     pub fn get(&self, n: NodeId) -> Option<&Rc<ComputedStyle>> {
         self.styles.get(n.0 as usize)?.as_ref()
     }
+    /// The style of an element as scripts see it.
+    pub fn computed(&self, n: NodeId) -> Option<&Rc<ComputedStyle>> {
+        self.own.iter().find(|o| o.0 == n).map(|o| &o.1).or_else(|| self.get(n))
+    }
     pub fn pseudo(&self, n: NodeId, p: PseudoElement) -> Option<&Rc<ComputedStyle>> {
         self.pseudo.get(&(n, p))
     }
@@ -110,38 +137,50 @@ impl Stylist {
             static UA: Rc<Stylesheet> = Rc::new(Stylesheet::parse(UA_CSS));
             static QUIRKS: Rc<Stylesheet> = Rc::new(Stylesheet::parse(QUIRKS_CSS));
         }
-        let mut s = Stylist {
-            entries: Vec::new(),
-            by_id: HashMap::new(),
-            by_class: HashMap::new(),
-            by_type: HashMap::new(),
-            other: Vec::new(),
-            viewport,
-        };
-        s.add(&UA.with(Rc::clone), ORIGIN_UA, &HashMap::new());
+        let mut ua = Rules::default();
+        ua.add(&UA.with(Rc::clone), ORIGIN_UA, &HashMap::new(), &viewport);
         if quirks {
-            s.add(&QUIRKS.with(Rc::clone), ORIGIN_UA, &HashMap::new());
+            ua.add(&QUIRKS.with(Rc::clone), ORIGIN_UA, &HashMap::new(), &viewport);
         }
-        let ranks = layer_ranks(author);
-        for sheet in author {
-            s.add(sheet, ORIGIN_AUTHOR, &ranks);
-        }
-        s
+        Stylist { ua, author: Rules::author(author, &viewport), shadows: HashMap::new(), viewport }
+    }
+
+    /// Gives a set of shadow trees with the same sheets their rules.
+    pub fn set_shadow_sheets(&mut self, roots: &[NodeId], sheets: &[Rc<Stylesheet>]) {
+        let rules = Rc::new(Rules::author(sheets, &self.viewport));
+        self.shadows.extend(roots.iter().map(|&r| (r, rules.clone())));
     }
 
     /// Whether any selector contains a simple selector satisfying `f`.
     pub fn uses(&self, f: impl Fn(&Simple) -> bool) -> bool {
-        self.entries.iter().any(|e| e.selector.any(&f))
+        let all = [&self.ua, &self.author].into_iter().chain(self.shadows.values().map(|r| &**r));
+        all.flat_map(|r| &r.entries).any(|e| e.selector.any(&f))
+    }
+}
+
+impl Rules {
+    fn author(sheets: &[Rc<Stylesheet>], viewport: &Viewport) -> Rules {
+        let mut r = Rules::default();
+        let ranks = layer_ranks(sheets);
+        for s in sheets {
+            r.add(s, ORIGIN_AUTHOR, &ranks, viewport);
+        }
+        r
     }
 
-    fn add(&mut self, sheet: &Stylesheet, origin: u8, ranks: &HashMap<Rc<str>, u32>) {
+    fn add(&mut self, sheet: &Stylesheet, origin: u8, ranks: &HashMap<Rc<str>, u32>, viewport: &Viewport) {
         for rule in &sheet.rules {
-            if !rule.media.iter().all(|m| media::matches(m, &self.viewport)) {
+            if !rule.media.iter().all(|m| media::matches(m, viewport)) {
                 continue;
             }
             let layer = rule.layer.as_ref().map_or(u32::MAX, |l| ranks.get(l).copied().unwrap_or(u32::MAX));
             for sel in rule.selectors.iter() {
                 let i = self.entries.len() as u32;
+                let subject = sel.subject();
+                let host = Selector { compounds: vec![(subject.to_vec(), sel.compounds[0].1)], pseudo: None, specificity: 0 };
+                if host.any(&|s| matches!(s, Simple::Host(_) | Simple::HostContext(_))) {
+                    self.host.push(i);
+                }
                 // Index by the most selective simple selector: ID, class, then type.
                 let mut key = (0, "");
                 for simple in &sel.compounds[0].0 {
@@ -156,6 +195,14 @@ impl Stylist {
                     }
                 }
                 let map = match key.0 {
+                    _ if matches!(subject.first(), Some(Simple::Slotted(_))) => {
+                        self.slotted.push(i);
+                        None
+                    }
+                    _ if matches!(subject.first(), Some(Simple::Part(_))) => {
+                        self.parts.push(i);
+                        None
+                    }
                     3 => Some(&mut self.by_id),
                     2 => Some(&mut self.by_class),
                     1 => Some(&mut self.by_type),
@@ -163,6 +210,7 @@ impl Stylist {
                 };
                 match map {
                     Some(m) => m.entry(key.1.to_ascii_lowercase()).or_default().push(i),
+                    None if matches!(subject.first(), Some(Simple::Slotted(_) | Simple::Part(_))) => {}
                     None => self.other.push(i),
                 }
                 self.entries.push(Entry {
@@ -174,6 +222,97 @@ impl Stylist {
                 });
             }
         }
+    }
+
+    /// Adds the rules that match an element of the tree they belong to.
+    fn collect(&self, doc: &Document, n: NodeId, pseudo: Option<PseudoElement>, ctx: &MatchContext, out: &mut Vec<Matched>) {
+        let Some(e) = doc.element(n) else { return };
+        let mut visit = |ids: &[u32]| {
+            for &i in ids {
+                let r = &self.entries[i as usize];
+                if r.selector.pseudo == pseudo && r.selector.matches(doc, n, ctx) {
+                    out.push(((r.origin, r.layer, r.selector.specificity, r.order), r.declarations.clone()));
+                }
+            }
+        };
+        visit(&self.other);
+        if let Some(l) = self.by_type.get(e.name.to_ascii_lowercase().as_str()) {
+            visit(l);
+        }
+        if let Some(l) = e.attr("id").and_then(|id| self.by_id.get(&id.to_ascii_lowercase())) {
+            visit(l);
+        }
+        for class in e.attr("class").unwrap_or("").split_ascii_whitespace() {
+            if let Some(l) = self.by_class.get(&class.to_ascii_lowercase()) {
+                visit(l);
+            }
+        }
+    }
+}
+
+type Matched = (Key, Rc<[Declaration]>);
+
+impl Stylist {
+    /// All rules for an element, wherever they come from.
+    fn collect(&self, doc: &Document, n: NodeId, pseudo: Option<PseudoElement>, ctx: &MatchContext) -> Vec<Matched> {
+        let mut out = Vec::new();
+        self.ua.collect(doc, n, pseudo, ctx, &mut out);
+        if !doc.has_shadow {
+            self.author.collect(doc, n, pseudo, ctx, &mut out);
+            return out;
+        }
+        let root = doc.root(n);
+        let of = |tree: NodeId| if doc.shadow(tree).is_some() { self.shadows.get(&tree).map(|r| &**r) } else { Some(&self.author) };
+        if let Some(r) = of(root) {
+            r.collect(doc, n, pseudo, ctx, &mut out);
+        }
+        // Rules from inside for the host.
+        if let Some(r) = doc.element(n).and_then(|e| e.shadow).and_then(of) {
+            for r in r.host.iter().map(|&i| &r.entries[i as usize]) {
+                if r.selector.pseudo == pseudo && r.selector.matches_host(doc, n, ctx) {
+                    out.push(((ORIGIN_SHADOW, r.layer, r.selector.specificity, r.order), r.declarations.clone()));
+                }
+            }
+        }
+        // Rules for what is shown in a slot, which may be a slot again.
+        let mut slot = doc.assigned_slot(n);
+        while let Some(s) = slot {
+            if let Some(r) = of(doc.root(s)) {
+                for r in r.slotted.iter().map(|&i| &r.entries[i as usize]) {
+                    let hit = r.selector.pseudo == pseudo && matches!(r.selector.subject().first(), Some(Simple::Slotted(l)) if l.iter().any(|x| x.matches(doc, n, ctx)));
+                    let rest = Selector { compounds: r.selector.compounds[1..].to_vec(), pseudo: None, specificity: 0 };
+                    if hit && rest.matches(doc, s, ctx) {
+                        out.push(((ORIGIN_SHADOW, r.layer, r.selector.specificity, r.order), r.declarations.clone()));
+                    }
+                }
+            }
+            slot = doc.assigned_slot(s);
+        }
+        // Rules from the tree around the host for its parts.
+        if let Some(host) = doc.shadow(root).map(|s| s.host).filter(|_| doc.attr(n, "part").is_some()) {
+            if let Some(r) = of(doc.root(host)) {
+                for r in r.parts.iter().map(|&i| &r.entries[i as usize]) {
+                    if r.selector.pseudo == pseudo && r.selector.matches(doc, n, ctx) {
+                        out.push(((ORIGIN_AUTHOR, u32::MAX, u32::MAX, r.order), r.declarations.clone()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The style of one element or pseudo-element below a styled parent.
+    pub fn style_element(
+        &self,
+        doc: &Document,
+        n: NodeId,
+        pseudo: Option<PseudoElement>,
+        parent: &ComputedStyle,
+        root_size: f32,
+        ctx: &MatchContext,
+        fonts: &dyn FontUnits,
+    ) -> ComputedStyle {
+        self.compute(doc, n, pseudo, parent, root_size, false, ctx, fonts)
     }
 
     pub fn style_document(&self, doc: &Document, ctx: &MatchContext, fonts: &dyn FontUnits) -> StyleTree {
@@ -207,7 +346,7 @@ impl Stylist {
                 let ps = self.compute(doc, n, Some(PseudoElement::Placeholder), &style, root_size, false, ctx, fonts);
                 tree.pseudo.insert((n, PseudoElement::Placeholder), Rc::new(ps));
             }
-            for &c in doc.children(n).iter().rev() {
+            for &c in doc.flat_children(n).iter().rev() {
                 if doc.element(c).is_some() {
                     stack.push((c, Some(style.clone())));
                 }
@@ -231,27 +370,7 @@ impl Stylist {
         fonts: &dyn FontUnits,
     ) -> ComputedStyle {
         let e = doc.element(n).expect("only elements are styled");
-        let mut matched: Vec<(Key, Rc<[Declaration]>)> = Vec::new();
-        let mut visit = |ids: &[u32]| {
-            for &i in ids {
-                let r = &self.entries[i as usize];
-                if r.selector.pseudo == pseudo && r.selector.matches(doc, n, ctx) {
-                    matched.push(((r.origin, r.layer, r.selector.specificity, r.order), r.declarations.clone()));
-                }
-            }
-        };
-        visit(&self.other);
-        if let Some(l) = self.by_type.get(e.name.to_ascii_lowercase().as_str()) {
-            visit(l);
-        }
-        if let Some(l) = e.attr("id").and_then(|id| self.by_id.get(&id.to_ascii_lowercase())) {
-            visit(l);
-        }
-        for class in e.attr("class").unwrap_or("").split_ascii_whitespace() {
-            if let Some(l) = self.by_class.get(&class.to_ascii_lowercase()) {
-                visit(l);
-            }
-        }
+        let mut matched = self.collect(doc, n, pseudo, ctx);
         if pseudo.is_none() {
             let h = match e.ns {
                 Namespace::Html => hints::presentational_hints(doc, n, e),
@@ -259,7 +378,7 @@ impl Stylist {
                 _ => Vec::new(),
             };
             if !h.is_empty() {
-                matched.push(((ORIGIN_AUTHOR, 0, 0, 0), h.into()));
+                matched.push(((ORIGIN_HINT, 0, 0, 0), h.into()));
             }
             if let Some(css) = e.attr("style") {
                 matched.push(((ORIGIN_INLINE, 0, 0, 0), parse_declarations(css).into()));
@@ -369,6 +488,7 @@ fn important_key((origin, layer, spec, order): Key) -> Key {
     match origin {
         ORIGIN_UA => (IMPORTANT_UA, 0, spec, order),
         ORIGIN_AUTHOR => (IMPORTANT_AUTHOR, u32::MAX - layer, spec, order),
+        ORIGIN_SHADOW => (IMPORTANT_SHADOW, u32::MAX - layer, spec, order),
         _ => (IMPORTANT_INLINE, 0, spec, order),
     }
 }
@@ -397,7 +517,7 @@ fn layer_ranks(sheets: &[Rc<Stylesheet>]) -> HashMap<Rc<str>, u32> {
         })
         .collect();
     keyed.sort();
-    // Rank 0 is reserved for presentational hints.
+    // Rank 0 is not used.
     keyed.into_iter().enumerate().map(|(i, (_, n))| (n, i as u32 + 1)).collect()
 }
 

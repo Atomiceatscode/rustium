@@ -1,0 +1,979 @@
+//! The window: timers, animation frames, and what the self-hosted part of
+//! the interfaces is built from (HTML Standard §7 and §8).
+
+use super::classes as c;
+use super::*;
+use crate::core::Action;
+use crate::fetcher::{Job as Send, Kind as Load};
+use crate::mutate::{Change, Interest, Observer};
+use rustium_net::Request;
+use rustium_url::{Part, Url};
+use std::cell::RefCell;
+use std::time::{Duration, Instant};
+
+struct Timer {
+    id: u32,
+    /// When it is due, in milliseconds since the page began.
+    due: f64,
+    every: Option<f64>,
+    callback: Value,
+    args: Vec<Value>,
+    /// How many timers led to this one.
+    depth: u8,
+}
+
+/// Work that waits for its time.
+pub(crate) struct Timers {
+    start: Instant,
+    list: Vec<Timer>,
+    next: u32,
+    depth: u8,
+    frames: Vec<(u32, Value)>,
+    last_frame: f64,
+    idle: Vec<(u32, Value)>,
+    /// Someone wants to know about changes of the layout.
+    pub watching: bool,
+    seen: u64,
+    /// When the code that is running began.
+    entered: Instant,
+}
+
+impl Default for Timers {
+    fn default() -> Timers {
+        let now = Instant::now();
+        Timers {
+            start: now,
+            list: Vec::new(),
+            next: 1,
+            depth: 0,
+            frames: Vec::new(),
+            last_frame: -100.0,
+            idle: Vec::new(),
+            watching: false,
+            seen: u64::MAX,
+            entered: now,
+        }
+    }
+}
+
+impl Timers {
+    pub fn trace(&self, out: &mut Vec<Value>) {
+        for t in &self.list {
+            out.push(t.callback);
+            out.extend(&t.args);
+        }
+        out.extend(self.frames.iter().chain(&self.idle).map(|f| f.1));
+    }
+    fn now(&self) -> f64 {
+        // Browsers show a tenth of a millisecond to pages that share their process.
+        (self.start.elapsed().as_secs_f64() * 10_000.0).floor() / 10.0
+    }
+}
+
+const FRAME: f64 = 1000.0 / 60.0;
+/// Code that runs longer than this is stopped.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// Milliseconds since the page began.
+pub(crate) fn now(vm: &mut Vm) -> f64 {
+    js(vm).timers.now()
+}
+
+/// When a page has something to do again.
+pub(crate) fn next_wake(core: &Core) -> Option<Instant> {
+    let t = &core.js.timers;
+    if !core.tasks.is_empty() || !t.idle.is_empty() || core.js.scripts.hurry {
+        return Some(Instant::now());
+    }
+    let frame = (!t.frames.is_empty() || (t.watching && t.seen != core.generation)).then_some(t.last_frame + FRAME);
+    let timer = t.list.iter().map(|t| t.due).reduce(f64::min);
+    let due = match (frame, timer) {
+        (Some(a), Some(b)) => a.min(b),
+        (a, b) => a.or(b)?,
+    };
+    Some(t.start + Duration::from_secs_f64((due / 1000.0).max(0.0)))
+}
+
+/// Whether a page has work left that will finish soon.
+pub(crate) fn is_busy(core: &Core, within: f64) -> bool {
+    let t = &core.js.timers;
+    let soon = t.now() + within;
+    !core.tasks.is_empty() || t.list.iter().any(|t| t.every.is_none() && t.due <= soon)
+}
+
+/// Marks the start of code that the event loop runs.
+pub(crate) fn enter(vm: &mut Vm) {
+    js(vm).timers.entered = Instant::now();
+}
+fn patience(vm: &mut Vm) -> bool {
+    js(vm).timers.entered.elapsed() < PATIENCE
+}
+
+/// One turn of the event loop: tasks, timers that are due, then a frame.
+pub(crate) fn tick(vm: &mut Vm) {
+    let begin = Instant::now();
+    let budget = Duration::from_millis(12);
+    enter(vm);
+    script::advance(vm);
+    while let Some(t) = core(vm).tasks.pop_front() {
+        enter(vm);
+        run_task(vm, t);
+        script::advance(vm);
+        if begin.elapsed() > budget {
+            break;
+        }
+    }
+    let limit = now(vm);
+    loop {
+        let list = &js(vm).timers.list;
+        let next = list.iter().enumerate().filter(|t| t.1.due <= limit).min_by(|a, b| {
+            a.1.due.total_cmp(&b.1.due).then(a.1.id.cmp(&b.1.id))
+        });
+        let Some(i) = next.map(|t| t.0) else { break };
+        enter(vm);
+        run_timer(vm, i);
+        script::advance(vm);
+        if begin.elapsed() > budget {
+            break;
+        }
+    }
+    let time = now(vm);
+    if time - js(vm).timers.last_frame >= FRAME - 1.0 {
+        frame(vm, time);
+    }
+    if core(vm).tasks.is_empty() {
+        for (_, f) in std::mem::take(&mut js(vm).timers.idle) {
+            enter(vm);
+            let d = match hosted(vm, "idleDeadline", &[]) {
+                Ok(d) => d,
+                Err(_) => Value::Undefined,
+            };
+            let mark = vm.mark();
+            vm.keep(d);
+            callback(vm, f, Value::Undefined, &[d]);
+            vm.release(mark);
+        }
+    }
+}
+
+fn run_timer(vm: &mut Vm, i: usize) {
+    let mark = vm.mark();
+    let time = now(vm);
+    let t = &mut js(vm).timers.list[i];
+    let (f, args, depth) = (t.callback, t.args.clone(), t.depth);
+    match t.every {
+        Some(every) => {
+            t.depth = t.depth.saturating_add(1);
+            t.due = time + if t.depth > 5 { every.max(4.0) } else { every.max(1.0) };
+        }
+        None => drop(js(vm).timers.list.swap_remove(i)),
+    }
+    vm.keep(f);
+    args.iter().for_each(|&a| vm.keep(a));
+    js(vm).timers.depth = depth;
+    let this = Value::Obj(vm.global_this);
+    if vm.is_callable(f) {
+        callback(vm, f, this, &args);
+    } else {
+        let code = vm.text(f).to_string();
+        let url = core(vm).url.to_string();
+        if let Err(e) = vm.run_script(&code, &url) {
+            report(vm, e);
+        }
+        checkpoint(vm);
+    }
+    js(vm).timers.depth = 0;
+    vm.release(mark);
+}
+
+/// Animation frame callbacks, then observers of the layout.
+fn frame(vm: &mut Vm, time: f64) {
+    let t = &mut js(vm).timers;
+    if t.frames.is_empty() && !t.watching {
+        return;
+    }
+    t.last_frame = time;
+    let frames = std::mem::take(&mut t.frames);
+    let mark = vm.mark();
+    frames.iter().for_each(|f| vm.keep(f.1));
+    for (id, f) in frames {
+        if id == 0 {
+            continue;
+        }
+        enter(vm);
+        callback(vm, f, Value::Undefined, &[Value::Num(time)]);
+    }
+    vm.release(mark);
+    if js(vm).timers.watching {
+        core(vm).update();
+        if js(vm).timers.seen != core(vm).generation {
+            js(vm).timers.seen = core(vm).generation;
+            if let Err(e) = hosted(vm, "layoutChanged", &[Value::Num(time)]) {
+                report(vm, e);
+            }
+            checkpoint(vm);
+        }
+    }
+}
+
+fn add_timer(vm: &mut Vm, args: &[Value], repeat: bool) -> Res {
+    let mut f = arg(args, 0);
+    if !vm.is_callable(f) {
+        f = Value::Str(vm.to_string(f)?);
+    }
+    let delay = if arg(args, 1).is_undefined() { 0.0 } else { vm.to_int32(arg(args, 1))? as f64 };
+    let time = now(vm);
+    let t = &mut js(vm).timers;
+    let depth = t.depth.saturating_add(1);
+    let delay = if depth > 5 { delay.max(4.0) } else { delay.max(0.0) };
+    let id = t.next;
+    t.next += 1;
+    let args = args.get(2..).unwrap_or(&[]).to_vec();
+    t.list.push(Timer { id, due: time + delay, every: repeat.then_some(delay), callback: f, args, depth });
+    Ok(Value::Num(id as f64))
+}
+fn clear_timer(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+    let id = vm.to_uint32(arg(args, 0))?;
+    js(vm).timers.list.retain(|t| t.id != id);
+    Ok(Value::Undefined)
+}
+fn function_arg(vm: &mut Vm, args: &[Value]) -> Res {
+    if !vm.is_callable(arg(args, 0)) {
+        let what = call_context(vm);
+        return Err(vm.type_error(format!("{what}: parameter 1 is not of type 'Function'.")));
+    }
+    Ok(arg(args, 0))
+}
+
+/// Nobody handled the rejection of a promise.
+pub(super) fn unhandled_rejection(vm: &mut Vm, p: ObjId, reason: Value) {
+    let mark = vm.mark();
+    vm.keep(Value::Obj(p));
+    vm.keep(reason);
+    let fields = [("promise", Value::Obj(p)), ("reason", reason)];
+    let e = new_event(vm, c::PROMISE_REJECTION_EVENT, "unhandledrejection", false, true, &fields);
+    if fire(vm, Target::Window, e) {
+        let text = vm.error_text(reason);
+        core(vm).log("error", &format!("Uncaught (in promise) {text}"));
+    }
+    vm.release(mark);
+}
+
+// ---- natives for the self-hosted part ----------------------------------
+
+fn strings(vm: &mut Vm, l: Vec<String>) -> Value {
+    let l = l.into_iter().map(|s| vm.new_str(s)).collect();
+    Value::Obj(vm.new_array(l))
+}
+/// All parts of a URL that scripts can see.
+fn url_parts(vm: &mut Vm, u: &Url) -> Value {
+    use Part::*;
+    let mut l = vec![u.to_string(), u.origin()];
+    l.extend([Protocol, Username, Password, Host, Hostname, Port, Pathname, Search, Hash].map(|p| u.part(p)));
+    strings(vm, l)
+}
+fn parse_url(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+    let s = text(vm, args, 0)?;
+    let u = match arg(args, 1) {
+        Value::Undefined => Url::parse(&s),
+        b => {
+            let base = vm.to_text(b)?;
+            match Url::parse(&base) {
+                Ok(b) => b.join(&s),
+                Err(_) => return Ok(Value::Null),
+            }
+        }
+    };
+    Ok(u.map_or(Value::Null, |u| url_parts(vm, &u)))
+}
+fn set_url_part(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+    let (href, part, value) = (text(vm, args, 0)?, text(vm, args, 1)?, text(vm, args, 2)?);
+    let (Ok(mut u), Some(p)) = (Url::parse(&href), Part::from_name(&part)) else { return Ok(Value::Null) };
+    u.set_part(p, &value);
+    Ok(url_parts(vm, &u))
+}
+fn url_arg(vm: &mut Vm, args: &[Value], i: usize) -> Res<Url> {
+    let s = text(vm, args, i)?;
+    Url::parse(&s).map_err(|_| vm.type_error("Invalid URL"))
+}
+
+fn navigate(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+    let url = url_arg(vm, args, 0)?;
+    let replace = vm.truthy(arg(args, 1));
+    go_to(vm, url, replace);
+    Ok(Value::Undefined)
+}
+/// Navigates the page, which for `javascript:` URLs runs them.
+pub(crate) fn go_to(vm: &mut Vm, url: Url, replace: bool) {
+    if url.scheme == "javascript" {
+        let code = url.to_string();
+        let code = rustium_url::percent_decode(&code.as_bytes()["javascript:".len()..]);
+        let code = String::from_utf8_lossy(&code).into_owned();
+        let page = core(vm).url.to_string();
+        match vm.run_script(&code, &page) {
+            Ok(v @ Value::Str(_)) => {
+                let html = vm.text(v).to_string();
+                script::replace_document(vm, &html);
+            }
+            Ok(_) => {}
+            Err(e) => report(vm, e),
+        }
+        checkpoint(vm);
+        return;
+    }
+    let old = core(vm).url.clone();
+    if core(vm).navigate_within(&url) {
+        if old.to_string() != url.to_string() {
+            core(vm).actions.push(Action::SetUrl { url: url.clone(), replace, state: 0 });
+            hash_changed(vm, &old, &url);
+        }
+        return;
+    }
+    if !core(vm).may_load(&url) {
+        core(vm).log("error", &format!("Not allowed to load local resource: {url}"));
+        return;
+    }
+    let referrer = Some(core(vm).url.clone());
+    let request = Request { referrer, ..Default::default() };
+    core(vm).actions.push(Action::Navigate { url, request, replace });
+}
+fn hash_changed(vm: &mut Vm, old: &Url, new: &Url) {
+    let args = [vm.new_str(old.to_string()), vm.new_str(new.to_string())];
+    if let Err(e) = hosted(vm, "hashChanged", &args) {
+        report(vm, e);
+    }
+}
+/// The browser went to another history entry of the same document.
+pub(crate) fn restore(vm: &mut Vm, url: &Url, state: u32) {
+    let old = core(vm).url.clone();
+    core(vm).url = url.clone();
+    enter(vm);
+    if let Err(e) = hosted(vm, "popState", &[Value::Num(state as f64)]) {
+        report(vm, e);
+    }
+    checkpoint(vm);
+    if old.fragment != url.fragment {
+        core(vm).scroll_to_fragment();
+        hash_changed(vm, &old, url);
+    }
+}
+
+/// `fetch(url, method, headers, body, flags, callback)`. The flags are 1 to
+/// leave out cookies, 2 to keep redirects, 4 not to delay `load`. The
+/// callback gets an error, or the status, address, headers and body.
+fn fetch(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+    let url = url_arg(vm, args, 0)?;
+    let method = text(vm, args, 1)?;
+    let list = vm.array_like(arg(args, 2))?;
+    let mut headers = Vec::new();
+    for pair in list.chunks(2) {
+        let [k, v] = pair else { break };
+        headers.push((vm.to_text(*k)?, vm.to_text(*v)?));
+    }
+    let body = match arg(args, 3) {
+        v if v.is_nullish() => Vec::new(),
+        v => match vm.view_bytes(v) {
+            Some(b) => b,
+            None => vm.to_text(v)?.into_bytes(),
+        },
+    };
+    let flags = vm.to_uint32(arg(args, 4))?;
+    let core_ = core(vm);
+    let request = Request {
+        method,
+        headers,
+        body,
+        referrer: Some(core_.url.clone()),
+        anonymous: flags & 1 != 0,
+        keep_redirects: flags & 2 != 0,
+    };
+    core_.js.next_id += 1;
+    let id = core_.js.next_id;
+    core_.js.fetches.insert(id, arg(args, 5));
+    if !core_.may_load(&url) {
+        let reply = crate::fetcher::Reply { load: core_.load, kind: Load::Fetch(id), result: Err("not allowed".into()) };
+        core_.background += 1;
+        core_.env.fetcher.answer(reply);
+        return Ok(Value::Num(id as f64));
+    }
+    core_.background += 1;
+    core_.env.fetcher.send(Send { load: core_.load, kind: Load::Fetch(id), url, request });
+    Ok(Value::Num(id as f64))
+}
+
+/// A request made by a script is finished.
+pub(crate) fn fetched(vm: &mut Vm, id: u32, result: Result<crate::fetcher::Payload, String>) {
+    core(vm).background = core(vm).background.saturating_sub(1);
+    let Some(f) = js(vm).fetches.remove(&id) else { return };
+    let mark = vm.mark();
+    vm.keep(f);
+    enter(vm);
+    let args = match result {
+        Ok(crate::fetcher::Payload::Response(r)) => {
+            let url = vm.new_str(r.url.to_string());
+            vm.keep(url);
+            let headers = r.headers.0.into_iter().flat_map(|(k, v)| [k, v]).collect();
+            let headers = strings(vm, headers);
+            vm.keep(headers);
+            let body = Value::Obj(vm.new_buffer(r.body));
+            vec![Value::Null, Value::Num(r.status as f64), url, headers, body]
+        }
+        Ok(_) => vec![vm.new_str("unexpected response")],
+        Err(e) => vec![vm.new_str(e)],
+    };
+    args.iter().for_each(|&a| vm.keep(a));
+    callback(vm, f, Value::Undefined, &args);
+    vm.release(mark);
+}
+
+struct Decoder(RefCell<encoding_rs::Decoder>);
+impl HostData for Decoder {}
+
+fn decode(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+    let d: Rc<Decoder> = host_data(vm, arg(args, 0))?;
+    let bytes = if arg(args, 1).is_undefined() { Vec::new() } else { vm.view_bytes(arg(args, 1)).unwrap_or_default() };
+    let (fatal, last) = (vm.truthy(arg(args, 2)), vm.truthy(arg(args, 3)));
+    let mut d = d.0.borrow_mut();
+    let mut out = String::with_capacity(d.max_utf8_buffer_length(bytes.len()).unwrap_or(bytes.len() * 3 + 16));
+    let (_, _, errors) = d.decode_to_string(&bytes, &mut out, last);
+    if errors && fatal {
+        return Ok(Value::Null);
+    }
+    string(vm, out)
+}
+
+/// What a value is, for `structuredClone`.
+fn kind(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+    let Value::Obj(o) = arg(args, 0) else { return string(vm, "primitive") };
+    let k = match &vm.heap[o].kind {
+        Kind::Array { .. } => "array",
+        Kind::Closure(_) | Kind::Native(_) | Kind::Bound { .. } => "function",
+        Kind::Error(_) => "error",
+        Kind::Boolean(_) | Kind::Number(_) | Kind::String(_) | Kind::BigInt(_) => "box",
+        Kind::Date(_) => "date",
+        Kind::RegExp { .. } => "regexp",
+        Kind::Map(_) => "map",
+        Kind::Set(_) => "set",
+        Kind::Buffer(_) => "buffer",
+        Kind::TypedArray(_) | Kind::DataView(_) => "view",
+        Kind::Platform(h) | Kind::Host(h) if c::is_node(h.class) => "node",
+        Kind::Platform(_) | Kind::Host(_) => "platform",
+        Kind::Ordinary | Kind::Arguments { .. } => "object",
+        Kind::Proxy { .. } => "proxy",
+        _ => "other",
+    };
+    string(vm, k)
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            let digit = DIGITS[(n >> (18 - 6 * i) & 63) as usize] as char;
+            out.push(if i <= c.len() { digit } else { '=' });
+        }
+    }
+    out
+}
+/// Forgiving base64 decoding (Infra §9).
+fn unbase64(s: &str) -> Option<Vec<u8>> {
+    let mut s: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace() || *b == 0x0b).collect();
+    if s.len().is_multiple_of(4) {
+        for _ in 0..2 {
+            if s.last() == Some(&b'=') {
+                s.pop();
+            }
+        }
+    }
+    if s.len() % 4 == 1 {
+        return None;
+    }
+    let (mut out, mut acc, mut bits) = (Vec::with_capacity(s.len() * 3 / 4), 0u32, 0);
+    for b in s {
+        let d = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        acc = acc << 6 | d as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+/// The bytes of a string with one byte per character.
+fn latin1(s: &str) -> Option<Vec<u8>> {
+    s.chars().map(|c| u8::try_from(c as u32).ok()).collect()
+}
+
+fn observe(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+    let id = vm.to_uint32(arg(args, 0))?;
+    let n = node_arg(vm, args, 1)?;
+    let bits = vm.to_uint32(arg(args, 2))?;
+    let filter = if arg(args, 3).is_nullish() {
+        None
+    } else {
+        let mut l = Vec::new();
+        for v in vm.array_like(arg(args, 3))? {
+            l.push(vm.to_text(v)?);
+        }
+        Some(l)
+    };
+    let on = |i: u32| bits & 1 << i != 0;
+    let interest = Interest {
+        children: on(0),
+        attributes: on(1),
+        text: on(2),
+        subtree: on(3),
+        old_attribute: on(4),
+        old_text: on(5),
+        filter,
+    };
+    let o: &mut Observer = core(vm).observers.entry(id).or_default();
+    match o.targets.iter_mut().find(|t| t.0 == n && !t.2) {
+        Some(t) => t.1 = interest,
+        None => o.targets.push((n, interest, false)),
+    }
+    Ok(Value::Undefined)
+}
+/// The records of an observer: type, target, added, removed, previous, next,
+/// attribute name, namespace, old value.
+fn take_records(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+    let id = vm.to_uint32(arg(args, 0))?;
+    let records = core(vm).observers.get_mut(&id).map_or(Vec::new(), |o| std::mem::take(&mut o.records));
+    let mut out = Vec::new();
+    for r in records {
+        let kind = match r.change {
+            Change::Children => "childList",
+            Change::Attribute => "attributes",
+            Change::Text => "characterData",
+        };
+        let (name, ns) = r.attribute.map_or((None, None), |(n, ns)| (Some(n), ns));
+        let row = vec![
+            vm.new_str(kind),
+            wrap(vm, r.target),
+            collection::node_list(vm, r.added),
+            collection::node_list(vm, r.removed),
+            wrap_opt(vm, r.prev),
+            wrap_opt(vm, r.next),
+            nullable_string(vm, name)?,
+            nullable_string(vm, ns)?,
+            nullable_string(vm, r.old)?,
+        ];
+        row.iter().for_each(|&v| vm.keep(v));
+        let row = Value::Obj(vm.new_array(row));
+        vm.keep(row);
+        out.push(row);
+    }
+    Ok(Value::Obj(vm.new_array(out)))
+}
+
+pub(super) fn natives(vm: &mut Vm, o: ObjId) {
+    const NATIVES: &[M] = &[
+        M::Fn("register", 2, |vm, _, args| {
+            let name: &'static str = Box::leak(text(vm, args, 0)?.into_boxed_str());
+            js(vm).hosted.insert(name, arg(args, 1));
+            Ok(Value::Undefined)
+        }),
+        M::Fn("log", 2, |vm, _, args| {
+            let (level, s) = (text(vm, args, 0)?, text(vm, args, 1)?);
+            let level = ["error", "warning", "info", "debug"].into_iter().find(|l| *l == level).unwrap_or("log");
+            core(vm).log(level, &s);
+            Ok(Value::Undefined)
+        }),
+        M::Fn("describe", 1, |vm, _, args| {
+            let s = vm.describe(arg(args, 0));
+            string(vm, s)
+        }),
+        M::Fn("errorText", 1, |vm, _, args| {
+            let s = vm.error_text(arg(args, 0));
+            string(vm, s)
+        }),
+        M::Fn("trace", 0, |vm, _, _| {
+            let proto = js(vm).protos[0];
+            let t = vm.error_object(proto, Some("".into()));
+            let s = vm.error_text(Value::Obj(t));
+            string(vm, s.split_once('\n').map_or("", |s| s.1).to_string())
+        }),
+        M::Fn("report", 1, |vm, _, args| {
+            report(vm, arg(args, 0));
+            Ok(Value::Undefined)
+        }),
+        M::Fn("document", 0, |vm, _, _| Ok(wrap(vm, Document::ROOT))),
+        M::Fn("now", 0, |vm, _, _| Ok(Value::Num(now(vm)))),
+        M::Fn("userAgent", 0, |vm, _, _| string(vm, rustium_net::USER_AGENT)),
+        M::Fn("copy", 1, |vm, _, args| {
+            let s = text(vm, args, 0)?;
+            core(vm).actions.push(Action::Copy(s));
+            Ok(Value::Undefined)
+        }),
+        // Shows a popover (1) or modal dialog (2) above the page, or not.
+        M::Fn("setLayer", 2, |vm, _, args| {
+            let n = node_arg(vm, args, 0)?;
+            let layer = vm.to_uint32(arg(args, 1))? as u8;
+            let core = core(vm);
+            if let Some(e) = core.doc.element_mut(n) {
+                e.state.layer = layer;
+            }
+            core.mark(crate::core::Dirty::Style);
+            Ok(Value::Undefined)
+        }),
+        M::Fn("shadowOf", 1, |vm, _, args| {
+            let n = node_arg(vm, args, 0)?;
+            let s = core(vm).doc.element(n).and_then(|e| e.shadow);
+            Ok(wrap_opt(vm, s))
+        }),
+        M::Fn("url", 1, parse_url),
+        M::Fn("setUrlPart", 3, set_url_part),
+        M::Fn("pageUrl", 0, |vm, _, _| {
+            let u = core(vm).url.to_string();
+            string(vm, u)
+        }),
+        M::Fn("baseUrl", 0, |vm, _, _| {
+            let u = core(vm).base.to_string();
+            string(vm, u)
+        }),
+        M::Fn("navigate", 1, navigate),
+        M::Fn("go", 1, |vm, _, args| {
+            let n = vm.to_int32(arg(args, 0))?;
+            core(vm).actions.push(if n == 0 { Action::Reload } else { Action::Go(n) });
+            Ok(Value::Undefined)
+        }),
+        M::Fn("close", 0, |vm, _, _| {
+            core(vm).actions.push(Action::Close);
+            Ok(Value::Undefined)
+        }),
+        M::Fn("openTab", 1, |vm, _, args| {
+            let u = url_arg(vm, args, 0)?;
+            if core(vm).may_load(&u) && u.scheme != "javascript" {
+                core(vm).actions.push(Action::OpenTab(u));
+            }
+            Ok(Value::Undefined)
+        }),
+        // Changes the address without loading anything.
+        M::Fn("setPageUrl", 3, |vm, _, args| {
+            let url = url_arg(vm, args, 0)?;
+            let replace = vm.truthy(arg(args, 1));
+            let state = vm.to_uint32(arg(args, 2))?;
+            let core = core(vm);
+            core.url = url.clone();
+            core.base = crate::core::base_url(&core.doc, &core.url);
+            core.actions.push(Action::SetUrl { url, replace, state });
+            Ok(Value::Undefined)
+        }),
+        M::Fn("cookie", 0, |vm, _, _| {
+            let core = core(vm);
+            let s = core.env.fetcher.client.script_cookies(&core.url);
+            string(vm, s)
+        }),
+        M::Fn("setCookie", 1, |vm, _, args| {
+            let s = text(vm, args, 0)?;
+            let core = core(vm);
+            core.env.fetcher.client.set_script_cookie(&core.url, &s);
+            Ok(Value::Undefined)
+        }),
+        M::Fn("referrer", 0, |vm, _, _| {
+            let r = core(vm).referrer.clone();
+            string(vm, r)
+        }),
+        M::Fn("readyState", 0, |vm, _, _| {
+            let s = core(vm).js.scripts.readiness();
+            string(vm, s)
+        }),
+        M::Fn("currentScript", 0, |vm, _, _| {
+            let n = core(vm).js.scripts.current;
+            Ok(wrap_opt(vm, n))
+        }),
+        M::Fn("write", 1, |vm, _, args| {
+            let s = text(vm, args, 0)?;
+            script::write(vm, &s);
+            Ok(Value::Undefined)
+        }),
+        M::Fn("openDocument", 0, |vm, _, _| {
+            script::open(vm);
+            Ok(Value::Undefined)
+        }),
+        M::Fn("closeDocument", 0, |vm, _, _| {
+            script::close(vm);
+            Ok(Value::Undefined)
+        }),
+        M::Fn("activeElement", 0, |vm, _, _| {
+            let core_ = core(vm);
+            let n = core_.focused.map(|n| event::retarget(core_, n, Some(Document::ROOT)));
+            let n = n.or_else(|| core_.doc.find_html("body")).or(core_.doc.document_element());
+            Ok(wrap_opt(vm, n))
+        }),
+        M::Fn("activeIn", 1, |vm, _, args| {
+            let root = node_arg(vm, args, 0)?;
+            let core_ = core(vm);
+            let n = core_.focused.map(|n| event::retarget(core_, n, Some(root)));
+            let n = n.filter(|&n| core_.doc.root(n) == root);
+            Ok(wrap_opt(vm, n))
+        }),
+        M::Fn("fetch", 6, fetch),
+        M::Fn("abort", 1, |vm, _, args| {
+            let id = vm.to_uint32(arg(args, 0))?;
+            js(vm).fetches.remove(&id);
+            Ok(Value::Undefined)
+        }),
+        M::Fn("encode", 1, |vm, _, args| {
+            let s = text(vm, args, 0)?;
+            Ok(Value::Obj(vm.new_buffer(s.into_bytes())))
+        }),
+        M::Fn("encodingName", 1, |vm, _, args| {
+            let s = text(vm, args, 0)?;
+            let e = encoding_rs::Encoding::for_label_no_replacement(s.as_bytes());
+            nullable_string(vm, e.map(|e| e.name().to_ascii_lowercase()))
+        }),
+        M::Fn("newDecoder", 2, |vm, _, args| {
+            let s = text(vm, args, 0)?;
+            let e = encoding_rs::Encoding::for_label(s.as_bytes()).unwrap_or(encoding_rs::UTF_8);
+            let d = if vm.truthy(arg(args, 1)) { e.new_decoder_without_bom_handling() } else { e.new_decoder_with_bom_removal() };
+            Ok(Value::Obj(new_object(vm, 0, 0, Some(Rc::new(Decoder(RefCell::new(d)))))))
+        }),
+        M::Fn("decode", 4, decode),
+        // The text of a page or script with the encoding that its type names.
+        M::Fn("decodeText", 2, |vm, _, args| {
+            let bytes = vm.view_bytes(arg(args, 0)).unwrap_or_default();
+            let kind = text(vm, args, 1)?;
+            string(vm, rustium_net::decode_css(&bytes, &kind, None))
+        }),
+        M::Fn("latin1", 1, |vm, _, args| {
+            let bytes = vm.view_bytes(arg(args, 0)).unwrap_or_default();
+            string(vm, bytes.iter().map(|&b| b as char).collect::<String>())
+        }),
+        M::Fn("btoa", 1, |vm, _, args| {
+            let s = text(vm, args, 0)?;
+            nullable_string(vm, latin1(&s).map(|b| base64(&b)))
+        }),
+        M::Fn("atob", 1, |vm, _, args| {
+            let s = text(vm, args, 0)?;
+            nullable_string(vm, unbase64(&s).map(|b| b.iter().map(|&b| b as char).collect()))
+        }),
+        M::Fn("base64", 1, |vm, _, args| {
+            let bytes = vm.view_bytes(arg(args, 0)).unwrap_or_default();
+            string(vm, base64(&bytes))
+        }),
+        M::Fn("random", 1, |vm, _, args| {
+            if let Some((o, r)) = vm.view_range(arg(args, 0)) {
+                if let Some(b) = vm.bytes_mut(o).and_then(|b| b.get_mut(r)) {
+                    if aws_lc_rs::rand::fill(b).is_err() {
+                        return Err(vm.type_error("no random numbers available"));
+                    }
+                }
+            }
+            Ok(Value::Undefined)
+        }),
+        M::Fn("digest", 2, |vm, _, args| {
+            use aws_lc_rs::digest as d;
+            let name = text(vm, args, 0)?.to_ascii_uppercase();
+            let bytes = vm.view_bytes(arg(args, 1)).unwrap_or_default();
+            let algorithm = match name.as_str() {
+                "SHA-1" => &d::SHA1_FOR_LEGACY_USE_ONLY,
+                "SHA-256" => &d::SHA256,
+                "SHA-384" => &d::SHA384,
+                "SHA-512" => &d::SHA512,
+                _ => return Ok(Value::Null),
+            };
+            Ok(Value::Obj(vm.new_buffer(d::digest(algorithm, &bytes).as_ref().to_vec())))
+        }),
+        M::Fn("hmac", 3, |vm, _, args| {
+            use aws_lc_rs::hmac as h;
+            let name = text(vm, args, 0)?.to_ascii_uppercase();
+            let (key, bytes) = (vm.view_bytes(arg(args, 1)).unwrap_or_default(), vm.view_bytes(arg(args, 2)).unwrap_or_default());
+            let algorithm = match name.as_str() {
+                "SHA-1" => h::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+                "SHA-256" => h::HMAC_SHA256,
+                "SHA-384" => h::HMAC_SHA384,
+                "SHA-512" => h::HMAC_SHA512,
+                _ => return Ok(Value::Null),
+            };
+            let tag = h::sign(&h::Key::new(algorithm, &key), &bytes);
+            Ok(Value::Obj(vm.new_buffer(tag.as_ref().to_vec())))
+        }),
+        M::Fn("kind", 1, kind),
+        M::Fn("observe", 4, observe),
+        M::Fn("takeRecords", 1, take_records),
+        M::Fn("disconnect", 1, |vm, _, args| {
+            let id = vm.to_uint32(arg(args, 0))?;
+            core(vm).observers.remove(&id);
+            Ok(Value::Undefined)
+        }),
+        M::Fn("watchLayout", 0, |vm, _, _| {
+            let t = &mut js(vm).timers;
+            (t.watching, t.seen) = (true, u64::MAX);
+            Ok(Value::Undefined)
+        }),
+        M::Fn("defineElement", 7, custom::define_element),
+        M::Fn("upgradeTree", 1, custom::upgrade_tree),
+        M::Fn("parseHTML", 1, |vm, _, args| {
+            let s = text(vm, args, 0)?;
+            let d = node::parse_document(core(vm), &s);
+            Ok(wrap(vm, d))
+        }),
+        // A document, or the text of an error.
+        M::Fn("parseXML", 1, |vm, _, args| {
+            let s = text(vm, args, 0)?;
+            match rustium_html::xml::parse(&s) {
+                Ok(parsed) => {
+                    let core = core(vm);
+                    let d = node::new_document(core, true);
+                    for &n in parsed.children(Document::ROOT) {
+                        let n = core.doc.import(&parsed, n);
+                        core.doc.append(d, n);
+                    }
+                    let scripts: Vec<NodeId> = core.doc.descendants(d).filter(|&n| core.doc.element(n).is_some_and(|e| e.name == "script")).collect();
+                    core.started.extend(scripts);
+                    Ok(wrap(vm, d))
+                }
+                Err(e) => string(vm, e),
+            }
+        }),
+        M::Fn("serializeXML", 1, |vm, _, args| {
+            let n = node_arg(vm, args, 0)?;
+            let s = core(vm).doc.outer_xml(n);
+            string(vm, s)
+        }),
+        M::Fn("storage", 1, |vm, _, args| {
+            let local = vm.truthy(arg(args, 0));
+            Ok(same(vm, Document::ROOT, 40 + local as u8, |vm| {
+                new_exotic(vm, c::STORAGE, 0, Some(Rc::new(collection::Area { local })))
+            }))
+        }),
+        // Sends an event that counts as the browser's own.
+        M::Fn("fire", 2, |vm, _, args| {
+            let t = event::target_of(vm, arg(args, 0))?;
+            let e = arg(args, 1);
+            if let Some(o) = e.as_obj() {
+                event::trust(vm, e);
+                return Ok(Value::Bool(fire(vm, t, o)));
+            }
+            let kind = vm.to_text(e)?;
+            let (bubbles, cancelable) = (vm.truthy(arg(args, 2)), vm.truthy(arg(args, 3)));
+            Ok(Value::Bool(fire_simple(vm, t, &kind, bubbles, cancelable)))
+        }),
+        // Gives an object the attributes for event handlers.
+        M::Fn("handlers", 2, |vm, _, args| {
+            let Some(o) = arg(args, 0).as_obj() else { return Ok(Value::Undefined) };
+            for v in vm.array_like(arg(args, 1))? {
+                let kind = vm.to_text(v)?;
+                event::add_handler(vm, &kind, &[o]);
+            }
+            Ok(Value::Undefined)
+        }),
+        // Whether the element is one that a user could be editing.
+        M::Fn("isDisabled", 1, |vm, _, args| {
+            let n = node_arg(vm, args, 0)?;
+            Ok(Value::Bool(rustium_css::selector::is_disabled(&core(vm).doc, n)))
+        }),
+        M::Fn("setFocus", 1, |vm, _, args| {
+            let n = optional_node(vm, args, 0)?;
+            crate::interact::set_focus(vm, n);
+            Ok(Value::Undefined)
+        }),
+        M::Fn("wantsFocus", 1, |vm, _, args| {
+            let n = node_arg(vm, args, 0)?;
+            Ok(Value::Bool(html::is_focusable(core(vm), n)))
+        }),
+        // Width, height and whether an image failed.
+        M::Fn("clone", 2, |vm, _, args| {
+            let n = node_arg(vm, args, 0)?;
+            let n = node::clone(vm, n, vm.truthy(arg(args, 1)), Document::ROOT);
+            Ok(wrap(vm, n))
+        }),
+    ];
+    define(vm, o, "", NATIVES, None);
+}
+
+pub(super) fn install(vm: &mut Vm) {
+    let global = vm.global;
+    let proto = js(vm).protos[c::WINDOW as usize];
+    vm.heap[global].kind = Kind::Platform(HostObject { class: c::WINDOW, id: 0, data: None });
+    vm.force_proto(global, Some(proto));
+    vm.hooks.tick = Some(patience);
+    const GLOBALS: &[M] = &[
+        M::Fn("setTimeout", 1, |vm, _, args| add_timer(vm, args, false)),
+        M::Fn("setInterval", 1, |vm, _, args| add_timer(vm, args, true)),
+        M::Fn("clearTimeout", 0, clear_timer),
+        M::Fn("clearInterval", 0, clear_timer),
+        M::Fn("requestAnimationFrame", 1, |vm, _, args| {
+            let f = function_arg(vm, args)?;
+            let t = &mut js(vm).timers;
+            t.next += 1;
+            let id = t.next;
+            t.frames.push((id, f));
+            Ok(Value::Num(id as f64))
+        }),
+        M::Fn("cancelAnimationFrame", 1, |vm, _, args| {
+            let id = vm.to_uint32(arg(args, 0))?;
+            js(vm).timers.frames.iter_mut().filter(|f| f.0 == id).for_each(|f| f.0 = 0);
+            Ok(Value::Undefined)
+        }),
+        M::Fn("requestIdleCallback", 1, |vm, _, args| {
+            let f = function_arg(vm, args)?;
+            let t = &mut js(vm).timers;
+            t.next += 1;
+            let id = t.next;
+            t.idle.push((id, f));
+            Ok(Value::Num(id as f64))
+        }),
+        M::Fn("cancelIdleCallback", 1, |vm, _, args| {
+            let id = vm.to_uint32(arg(args, 0))?;
+            js(vm).timers.idle.retain(|f| f.0 != id);
+            Ok(Value::Undefined)
+        }),
+        M::Fn("queueMicrotask", 1, |vm, _, args| {
+            let f = function_arg(vm, args)?;
+            vm.jobs.push_back(Job::Call(f, Vec::new()));
+            Ok(Value::Undefined)
+        }),
+        M::Fn("getComputedStyle", 1, css::get_computed_style),
+        M::Fn("getSelection", 0, range::get_selection),
+        M::Fn("reportError", 1, |vm, _, args| {
+            report(vm, arg(args, 0));
+            Ok(Value::Undefined)
+        }),
+        M::GetSet(
+            "event",
+            |vm, _, _| Ok(match js(vm).event {
+                Value::Obj(o) => Value::Obj(o),
+                _ => Value::Undefined,
+            }),
+            |vm, _, args| {
+                let key = vm.heap.key("event");
+                let global = vm.global;
+                vm.put(global, key, arg(args, 0), WEC);
+                Ok(Value::Undefined)
+            },
+        ),
+    ];
+    define(vm, global, "Window", GLOBALS, None);
+}
+
+pub(super) const DEFS: &[Def] = &[Def {
+    class: c::WINDOW,
+    ctor: None,
+    members: &[M::Const("TEMPORARY", 0), M::Const("PERSISTENT", 1)],
+}];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_both_ways() {
+        assert_eq!(base64(b"hello"), "aGVsbG8=");
+        assert_eq!(unbase64(" aGVs bG8= ").as_deref(), Some(&b"hello"[..]));
+        assert_eq!(unbase64("aGVsbG8").as_deref(), Some(&b"hello"[..]));
+        assert_eq!(unbase64("aGVsb"), None);
+        assert_eq!(unbase64("a==="), None);
+    }
+}

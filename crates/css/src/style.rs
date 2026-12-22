@@ -66,6 +66,9 @@ macro_rules! keywords {
             pub fn from_keyword(s: &str) -> Option<Self> {
                 match s { $($kw $(| $alt)* => Some(Self::$variant),)+ _ => None }
             }
+            pub fn keyword(self) -> &'static str {
+                match self { $(Self::$variant => $kw,)+ }
+            }
         }
     )+};
 }

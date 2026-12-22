@@ -1,12 +1,13 @@
 //! URL parsing and serialisation, following the WHATWG URL Standard.
 //!
 //! State names and ordering mirror the "basic URL parser" so the code can be
-//! checked against the specification line by line. State overrides (used by the
-//! `URL` API setters) are not implemented yet.
+//! checked against the specification line by line.
 
 mod host;
+mod setters;
 
 pub use host::Host;
+pub use setters::Part;
 use std::fmt;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
