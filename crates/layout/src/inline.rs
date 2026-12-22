@@ -52,6 +52,8 @@ enum Flat {
 /// space collapses and line break opportunities are found across elements.
 struct Flattener {
     text: String,
+    /// Where each byte comes from in its node, in UTF-16 units.
+    origin: Vec<u32>,
     items: Vec<Flat>,
     after_space: bool,
     column: usize,
@@ -108,7 +110,11 @@ impl Flattener {
         let keep_newlines = preserve || s.text.white_space == WhiteSpace::PreLine;
         let mut start = self.text.len();
         let mut word_start = true;
+        let mut source = 0;
         for c in text.chars() {
+            let here = source;
+            source += c.len_utf16() as u32;
+            self.origin.resize(self.text.len(), here);
             match c {
                 '\n' if keep_newlines => {
                     if self.text.len() > start {
@@ -135,6 +141,7 @@ impl Flattener {
                         self.column += 1;
                         self.after_space = true;
                     }
+                    self.origin.resize(self.text.len(), here);
                     word_start = true;
                     continue;
                 }
@@ -151,6 +158,7 @@ impl Flattener {
                 TextTransform::Capitalize if word_start => self.text.extend(c.to_uppercase()),
                 _ => self.text.push(c),
             }
+            self.origin.resize(self.text.len(), here);
             word_start = !c.is_alphanumeric() && c != '\'' && c != '\u{2019}';
             self.after_space = false;
             self.column += 1;
@@ -219,7 +227,7 @@ impl Layouter<'_> {
         }
         let tree = self.tree;
         let b = tree.get(id);
-        let mut f = Flattener { text: String::new(), items: Vec::new(), after_space: true, column: 0 };
+        let mut f = Flattener { text: String::new(), origin: Vec::new(), items: Vec::new(), after_space: true, column: 0 };
         if let Some(m) = b.marker.as_ref().filter(|_| b.style.text.list_style_inside) {
             match &m.content {
                 MarkerContent::Text(t) => {
@@ -307,6 +315,7 @@ impl Layouter<'_> {
                             continue;
                         }
                         let piece = &f.text[from..at];
+                        let origin = &f.origin[from.min(f.origin.len())..];
                         from = at;
                         let word = piece.trim_end_matches(' ');
                         // `<wbr>` works even where wrapping is off.
@@ -317,7 +326,10 @@ impl Layouter<'_> {
                             0.0
                         };
                         let spaces = (piece.len() - word.len()) as u32;
-                        let (shaped, space) = self.shape_piece(piece, word.len(), &s.text);
+                        let (mut shaped, space) = self.shape_piece(piece, word.len(), &s.text);
+                        for g in &mut shaped.glyphs {
+                            g.at = origin.get(g.at as usize).copied().unwrap_or(0);
+                        }
                         if let (Some((i, b, last)), Some(first)) = (previous, piece.chars().next()) {
                             if same_font(&tree.get(b).style.text, &s.text) {
                                 out[i].space += self.fonts.kerning(last, first, &s.text);

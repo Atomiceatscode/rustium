@@ -25,7 +25,8 @@ pub struct Glyph {
     /// Offset from the start of the text, on the baseline (y grows downwards).
     pub x: f32,
     pub y: f32,
-    /// Byte offset of the characters it stands for.
+    /// Offset of the characters it stands for: in bytes in the shaped text,
+    /// and once laid out in UTF-16 units in the node.
     pub at: u32,
     /// Font size in pixels, which small capitals reduce.
     pub size: f32,

@@ -320,6 +320,8 @@ pub struct TextStyle {
     pub visible: bool,
     pub cursor: Cursor,
     pub pointer_events: bool,
+    /// `user-select: none`.
+    pub no_select: bool,
     pub border_collapse: bool,
     pub border_spacing: (f32, f32),
     pub caption_bottom: bool,
@@ -579,6 +581,7 @@ impl Default for TextStyle {
             visible: true,
             cursor: Cursor::Auto,
             pointer_events: true,
+            no_select: false,
             border_collapse: false,
             border_spacing: (0.0, 0.0),
             caption_bottom: false,

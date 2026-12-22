@@ -209,7 +209,7 @@ fn copy(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> Option<bool
             "caption-side" => caption_bottom,
             "fill" => fill, "stroke" => stroke, "stroke-width" => stroke_width, "fill-opacity" => fill_opacity,
             "stroke-opacity" => stroke_opacity, "fill-rule" => fill_even_odd, "stroke-linejoin" => stroke_round_join,
-            "accent-color" => accent_color, "scrollbar-color" => scrollbar_color, "text-shadow" => shadow, "quotes" => quotes, "color-scheme" => dark,
+            "accent-color" => accent_color, "user-select" => no_select, "scrollbar-color" => scrollbar_color, "text-shadow" => shadow, "quotes" => quotes, "color-scheme" => dark,
         }
         own {
             "display" => { display }, "position" => { position }, "float" => { float }, "clear" => { clear },
@@ -492,6 +492,13 @@ pub fn apply(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCont
             let y = if c.done() { x } else { Overflow::from_keyword(&c.ident()?)? };
             (s.overflow_x, s.overflow_y) = (x, y);
             Some(())
+        }
+        "user-select" => {
+            let v = c.ident()?;
+            if !matches!(&*v.to_ascii_lowercase(), "none" | "auto" | "text" | "all" | "contain") {
+                return None;
+            }
+            set!(s.text_mut().no_select, v.eq_ignore_ascii_case("none"))
         }
         "scrollbar-width" => keyword!(s.scrollbar_width, ScrollbarWidth),
         "scrollbar-color" => {

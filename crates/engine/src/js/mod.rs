@@ -10,7 +10,7 @@ pub(crate) mod frames;
 mod geometry;
 mod html;
 mod node;
-mod range;
+pub(crate) mod range;
 mod window;
 
 use crate::core::{After, Core, Task};

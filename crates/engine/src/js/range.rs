@@ -15,7 +15,7 @@ struct StaticData(Place, Place);
 impl HostData for StaticData {}
 
 /// Compares two places in tree order, if they are in the same tree.
-fn compare(doc: &Document, a: Place, b: Place) -> Option<Ordering> {
+pub(crate) fn compare(doc: &Document, a: Place, b: Place) -> Option<Ordering> {
     if a.0 == b.0 {
         return Some(a.1.cmp(&b.1));
     }
@@ -304,6 +304,9 @@ fn selection_range(vm: &mut Vm) -> Option<(Place, Place)> {
     ends(vm, Value::Obj(r)).ok()
 }
 fn selection_changed(vm: &mut Vm) {
+    let range = js(vm).selection.and_then(|r| live(vm, Value::Obj(r)).ok());
+    core(vm).selected = range;
+    core(vm).generation += 1;
     let t = Task::Event { target: Some(page(vm)), kind: "selectionchange", bubbles: false };
     let tasks = &mut core(vm).tasks;
     if !tasks.iter().any(|t| matches!(t, Task::Event { kind: "selectionchange", .. })) {
@@ -316,7 +319,7 @@ fn selection_moved(vm: &mut Vm, range: Value) {
         selection_changed(vm);
     }
 }
-fn select(vm: &mut Vm, anchor: Place, focus: Place) {
+pub(crate) fn select(vm: &mut Vm, anchor: Place, focus: Place) {
     let backwards = compare(&core(vm).doc, focus, anchor) == Some(Ordering::Less);
     let (a, b) = if backwards { (focus, anchor) } else { (anchor, focus) };
     js(vm).selection = new_range(vm, a, b).as_obj();

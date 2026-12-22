@@ -46,6 +46,10 @@ pub(crate) struct Pointer {
     /// What a field held when it got the focus or last told of a change.
     before: String,
     edited: bool,
+    /// Text that a press started to select, by how much at a time.
+    selecting: Option<((NodeId, u32), (NodeId, u32))>,
+    /// The place in a field where a press put the caret.
+    from: Option<u32>,
 }
 
 impl Core {
@@ -309,6 +313,9 @@ pub(crate) fn mouse_move(vm: &mut Vm, at: Option<(f32, f32)>, keys: Modifiers) {
             }
         }
     }
+    if let Some((x, y)) = at {
+        drag_selection(vm, x, y);
+    }
     if let (Some(n), Some(_)) = (new, at) {
         mouse_event(vm, c::POINTER_EVENT, "pointermove", n, &m(None), true);
         mouse_event(vm, c::MOUSE_EVENT, "mousemove", n, &Mouse { button: 0, ..m(None) }, true);
@@ -360,6 +367,79 @@ pub(crate) fn mouse_down(vm: &mut Vm, x: f32, y: f32, button: i32, keys: Modifie
     if to.is_none() || !is_editable(core(vm), n) {
         let _ = js::hosted(vm, "clickedAt", &[]);
     }
+    if button == 0 {
+        start_selecting(vm, n, x, y, count, keys);
+    }
+}
+
+/// Starts to select text where the button went down.
+fn start_selecting(vm: &mut Vm, n: NodeId, x: f32, y: f32, count: u32, keys: Modifiers) {
+    let core_ = core(vm);
+    if let Some(f) = core_.focused.filter(|&f| forms::is_text_field(&core_.doc, f)) {
+        core_.pointer.from = core_.doc.element(f).map(|e| e.state.selection.0).filter(|_| count == 1);
+        return;
+    }
+    let chain = core_.ancestors(Some(n));
+    let control = chain.iter().any(|&a| {
+        core_.doc.element(a).is_some_and(|e| matches!(e.name.as_str(), "button" | "select" | "input" | "img" | "video" | "canvas" | "iframe" | "svg"))
+    });
+    if control || core_.styles.get(n).is_some_and(|s| s.text.no_select) {
+        return;
+    }
+    let Some((t, i)) = core_.text_at(x, y) else { return };
+    if keys.shift {
+        if let Some(a) = core_.selected.as_ref().map(|r| r.start.get()) {
+            core_.pointer.selecting = Some((a, a));
+            return js::range::select(vm, a, (t, i));
+        }
+    }
+    if !is_event_ok(vm, t) {
+        return;
+    }
+    let core_ = core(vm);
+    let text: Vec<u16> = core_.doc.text_content(t).encode_utf16().collect();
+    let i = (i as usize).min(text.len());
+    let (from, to) = match count {
+        1 => (i, i),
+        2 => word_around(&text, i),
+        _ => (0, text.len()),
+    };
+    let (a, b) = ((t, from as u32), (t, to as u32));
+    core_.pointer.selecting = Some((a, b));
+    js::range::select(vm, a, b);
+}
+fn is_event_ok(vm: &mut Vm, n: NodeId) -> bool {
+    let ok = js::fire_simple(vm, js::Target::Node(n), "selectstart", true, true);
+    ok && core(vm).in_page(n)
+}
+
+/// The ends of the word at a place in a text.
+fn word_around(text: &[u16], at: usize) -> (usize, usize) {
+    let part = |&u: &u16| char::from_u32(u as u32).is_none_or(|c| c.is_alphanumeric() || c == '_' || c == '\'');
+    let end = text[at..].iter().position(|u| !part(u)).map_or(text.len(), |i| at + i);
+    let start = text[..at].iter().rposition(|u| !part(u)).map_or(0, |i| i + 1);
+    if start == end { (at, (at + 1).min(text.len())) } else { (start, end) }
+}
+
+/// Extends what is being selected to the pointer.
+fn drag_selection(vm: &mut Vm, x: f32, y: f32) {
+    let core_ = core(vm);
+    if core_.pointer.buttons & 1 == 0 {
+        return;
+    }
+    if let (Some(from), Some(f)) = (core_.pointer.from, core_.focused) {
+        let at = core_.field_place(f, x, y) as u32;
+        return core_.select_text(f, from.min(at), from.max(at), if at < from { 1 } else { 0 });
+    }
+    let Some((a, b)) = core_.pointer.selecting else { return };
+    let Some(at) = core_.text_at(x, y) else { return };
+    let before = js::range::compare(&core_.doc, at, a) == Some(std::cmp::Ordering::Less);
+    let (anchor, focus) = if before { (b, at) } else { (a, if js::range::compare(&core_.doc, at, b) == Some(std::cmp::Ordering::Less) { b } else { at }) };
+    let now = core_.selected.as_ref().map(|r| (r.start.get(), r.end.get()));
+    let next = if before { (focus, anchor) } else { (anchor, focus) };
+    if now != Some(next) {
+        js::range::select(vm, anchor, focus);
+    }
 }
 
 pub(crate) fn mouse_up(vm: &mut Vm, x: f32, y: f32, button: i32, keys: Modifiers) {
@@ -370,6 +450,7 @@ pub(crate) fn mouse_up(vm: &mut Vm, x: f32, y: f32, button: i32, keys: Modifiers
     p.buttons &= !button_bit(button);
     let last = p.buttons == 0;
     let down = p.down.take();
+    (p.selecting, p.from) = (None, None);
     let count = p.clicks.map_or(1, |c| c.3);
     if button == 0 {
         core_.press(false);
@@ -1156,6 +1237,16 @@ impl Core {
             return;
         }
         let v: Vec<u16> = self.doc.control_value(n).encode_utf16().collect();
+        let at = self.field_place(n, x, y).min(v.len());
+        let (from, to) = match clicks {
+            1 => (at, at),
+            2 => word_around(&v, at),
+            _ => (0, v.len()),
+        };
+        self.select_text(n, from as u32, to as u32, 0);
+    }
+    /// The place in a field's text that is closest to a point.
+    fn field_place(&mut self, n: NodeId, x: f32, y: f32) -> usize {
         self.update();
         let (px, py) = self.scroll.page;
         let places = self.caret_places(n);
@@ -1163,18 +1254,7 @@ impl Core {
             let dy = if y + py < r.y0 { r.y0 - y - py } else { (y + py - r.y1).max(0.0) };
             dy * 1000.0 + (r.x0 - x - px).abs()
         };
-        let at = places.iter().enumerate().min_by(|a, b| distance(a.1).total_cmp(&distance(b.1))).map_or(0, |p| p.0);
-        let at = at.min(v.len());
-        let (from, to) = match clicks {
-            1 => (at, at),
-            2 => {
-                let end = v[at..].iter().position(|&u| !char::from_u32(u as u32).is_none_or(char::is_alphanumeric)).map_or(v.len(), |i| at + i);
-                let start = v[..at].iter().rposition(|&u| !char::from_u32(u as u32).is_none_or(char::is_alphanumeric)).map_or(0, |i| i + 1);
-                (start, end)
-            }
-            _ => (0, v.len()),
-        };
-        self.select_text(n, from as u32, to as u32, 0);
+        places.iter().enumerate().min_by(|a, b| distance(a.1).total_cmp(&distance(b.1))).map_or(0, |p| p.0)
     }
 
     /// Whether what is typed goes into the page.

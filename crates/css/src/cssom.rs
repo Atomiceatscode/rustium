@@ -1436,6 +1436,7 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
         "stroke-width" => px(t.stroke_width),
         "fill-opacity" => num(t.fill_opacity),
         "stroke-opacity" => num(t.stroke_opacity),
+        "user-select" => if t.no_select { "none" } else { "auto" }.into(),
         "scrollbar-width" => s.scrollbar_width.keyword().into(),
         "scrollbar-color" => t.scrollbar_color.map_or("auto".into(), |(a, b)| format!("{} {}", color(a), color(b))),
         "accent-color" => t.accent_color.map_or("auto".into(), color),
