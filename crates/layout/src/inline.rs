@@ -830,8 +830,12 @@ impl Layouter<'_> {
                     here = self.place_atomic(*b, f, cw, cur, &mut groups);
                 }
                 Kind::Break => {
+                    // In quirks mode a break is only as tall as text on lines
+                    // that have nothing else.
+                    if !self.quirks || empty || last.is_none() {
+                        self.include_strut(cur, &mut groups);
+                    }
                     empty = false;
-                    self.include_strut(cur, &mut groups);
                 }
                 Kind::Float(_) | Kind::Abs(_) => {}
             }
@@ -879,7 +883,10 @@ impl Layouter<'_> {
         // Pass 2: fragments, nested like the inline boxes they come from.
         let mut stack: Vec<OpenBox> = Vec::new();
         for (&b, l) in open.iter().zip(&continuing[1..]) {
-            let f = self.start_inline(b, *l, offsets[l.group], x, cw, false);
+            let mut f = self.start_inline(b, *l, offsets[l.group], x, cw, false);
+            if empty {
+                f.fragment.h = 0.0;
+            }
             stack.push(f);
         }
         for (i, s) in line.iter().enumerate() {
@@ -900,7 +907,11 @@ impl Layouter<'_> {
                         font_size: 0.0,
                     };
                     x += e.margin[LEFT];
-                    let f = self.start_inline(*b, l, offsets[group], x, cw, true);
+                    let mut f = self.start_inline(*b, l, offsets[group], x, cw, true);
+                    if empty {
+                        // Nothing on the line has any size.
+                        f.fragment.h = 0.0;
+                    }
                     x += e.bp(LEFT);
                     stack.push(f);
                     open.push(*b);

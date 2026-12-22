@@ -7,7 +7,7 @@ use rustium_css::style::{FontOptions, SmallCaps, TextStyle};
 use rustium_css::{FontSizes, FontUnits};
 use rustybuzz::ttf_parser::OutlineBuilder;
 use rustybuzz::{ttf_parser, UnicodeBuffer};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -162,8 +162,10 @@ struct FamilyKey {
 
 pub struct FontContext {
     db: fontdb::Database,
-    /// Installed families as the database spells them, by lowercase name.
-    names: HashMap<String, String>,
+    /// Installed faces by lowercase family name.
+    installed: HashMap<String, Vec<fontdb::ID>>,
+    /// Faces by the other names they go by, read when first needed.
+    other_names: OnceCell<OtherNames>,
     faces: Vec<LoadedFace>,
     by_db_id: HashMap<(fontdb::ID, Instance), FaceId>,
     by_url: HashMap<(Rc<str>, Instance), Option<FaceId>>,
@@ -251,11 +253,26 @@ impl FontContext {
     pub fn new() -> Self {
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
-        let families = db.faces().flat_map(|f| f.families.iter());
-        let names = families.map(|(n, _)| (n.to_lowercase(), n.clone())).collect();
+        let mut installed: HashMap<String, Vec<fontdb::ID>> = HashMap::new();
+        for f in db.faces() {
+            for (n, _) in &f.families {
+                let list = installed.entry(n.to_lowercase()).or_default();
+                if !list.contains(&f.id) {
+                    list.push(f.id);
+                }
+            }
+        }
+        // "Arial Black" is also the black face of Arial.
+        let named: Vec<_> = installed.iter().map(|(n, l)| (n.clone(), l.clone())).collect();
+        for (name, faces) in named {
+            if let Some(base) = base_family(&name) {
+                installed.entry(base.into()).or_default().extend(faces);
+            }
+        }
         Self {
             db,
-            names,
+            installed,
+            other_names: OnceCell::new(),
             faces: Vec::new(),
             by_db_id: HashMap::new(),
             by_url: HashMap::new(),
@@ -283,7 +300,7 @@ impl FontContext {
 
     /// Whether a font with this name is installed, for `src: local()`.
     pub fn has_local(&self, name: &str) -> bool {
-        self.names.contains_key(&name.to_lowercase())
+        self.local_face(name).is_some()
     }
 
     // Faces are kept for the life of the process, so font data is leaked
@@ -311,15 +328,44 @@ impl FontContext {
         Some(f)
     }
 
+    /// The face with this full or PostScript name.
+    fn local_face(&self, name: &str) -> Option<fontdb::ID> {
+        let name = name.to_lowercase();
+        self.other_names().full.get(&name).copied()
+    }
+
+    fn other_names(&self) -> &OtherNames {
+        self.other_names.get_or_init(|| OtherNames::read(&self.db))
+    }
+
+    /// The installed face of a family that fits best.
+    fn best_face(&mut self, family: &str, want: &Want) -> Option<fontdb::ID> {
+        let name = family.to_lowercase();
+        if !self.installed.contains_key(&name) {
+            // Older names for a single face, such as "Segoe UI Light".
+            let old = self.other_names().families.get(&name).cloned();
+            let list = old.or_else(|| self.installed.get(base_family(&name)?).cloned());
+            self.installed.insert(name.clone(), list.unwrap_or_default());
+        }
+        let stretch = stretch_class(want.options.stretch).to_number() as i32;
+        let score = |&id: &fontdb::ID| {
+            let f = self.db.face(id)?;
+            // The nearest weight, or the heavier of two equally near ones. A
+            // face with the right slant may be somewhat further away.
+            let distance = 2 * (f.weight.0 as i32 - want.weight as i32).abs() - (f.weight.0 > want.weight) as i32;
+            let slant = if want.italic == (f.style != fontdb::Style::Normal) { 0 } else { 300 };
+            Some(((f.stretch.to_number() as i32 - stretch).abs(), distance + slant))
+        };
+        self.installed[&name].iter().min_by_key(|id| score(id)).copied()
+    }
+
     fn query(&mut self, family: &str, want: &Want) -> Option<FaceId> {
+        let id = self.best_face(family, want)?;
+        self.installed_face(id, want)
+    }
+
+    fn installed_face(&mut self, id: fontdb::ID, want: &Want) -> Option<FaceId> {
         let Want { weight, italic, .. } = *want;
-        let family = self.names.get(&family.to_lowercase())?;
-        let id = self.db.query(&fontdb::Query {
-            families: &[fontdb::Family::Name(family)],
-            weight: fontdb::Weight(weight),
-            stretch: stretch_class(want.options.stretch),
-            style: if italic { fontdb::Style::Italic } else { fontdb::Style::Normal },
-        })?;
         let (found_weight, found_style) = self.db.face(id).map(|f| (f.weight.0, f.style))?;
         let mut axes = self.db.with_face_data(id, variation_axes).unwrap_or_default();
         // Windows lists the widths of installed fonts as families of their own.
@@ -353,7 +399,7 @@ impl FontContext {
             let bold = weight >= 600 && f.weight.1 < 600;
             let oblique = italic && !f.italic;
             match &f.source {
-                WebFontSource::Local(name) => out.extend(self.query(name, want)),
+                WebFontSource::Local(name) => out.extend(self.local_face(name).and_then(|id| self.installed_face(id, want))),
                 WebFontSource::Data(url, data) => {
                     let instance = Instance { axes: want.settings(&variation_axes(data, 0), f.weight), bold, oblique };
                     let key = (url.clone(), instance);
@@ -461,6 +507,7 @@ impl FontContext {
 
     pub fn face_metrics(&self, f: FaceId, size: f32) -> FontMetrics {
         let l = &self.faces[f.0 as usize];
+        let size = font_unit(size);
         let k = size / l.upem;
         // Rounding keeps line boxes on whole pixels.
         let (ascent, descent, gap) = l.vertical;
@@ -520,6 +567,12 @@ impl FontContext {
             self.shape_sized(text, s, s.font_size, &mut out);
             return out;
         }
+        let tag: &[u8; 4] = if caps == SmallCaps::All { b"c2sc" } else { b"smcp" };
+        if self.primary_face(s).is_some_and(|f| self.has_feature(f, tag)) {
+            // The font has small capitals of its own.
+            self.shape_sized(text, s, s.font_size, &mut out);
+            return out;
+        }
         // Runs of letters that become small capitals, and everything else.
         let is_small = |c: char| c.is_lowercase() || (caps == SmallCaps::All && c.is_uppercase());
         let mut from = 0;
@@ -543,6 +596,11 @@ impl FontContext {
             from = end;
         }
         out
+    }
+
+    fn has_feature(&self, f: FaceId, tag: &[u8; 4]) -> bool {
+        let tag = ttf_parser::Tag::from_bytes(tag);
+        self.faces[f.0 as usize].face.tables().gsub.is_some_and(|g| g.features.find(tag).is_some())
     }
 
     fn shape_sized(&mut self, text: &str, s: &TextStyle, size: f32, out: &mut ShapedText) {
@@ -620,8 +678,7 @@ impl FontContext {
         ligatures: bool,
         options: &FontOptions,
     ) -> Rc<ShapedText> {
-        // Chrome measures text at sizes cut to hundredths of a pixel.
-        let size = (size * 100.0).trunc() / 100.0;
+        let size = font_unit(size);
         let features = features(options, ligatures);
         let mut hash = DefaultHasher::new();
         features.iter().for_each(|f| (f.tag.0, f.value).hash(&mut hash));
@@ -682,6 +739,56 @@ impl FontContext {
     }
 }
 
+/// Names of installed faces other than their family's.
+struct OtherNames {
+    /// Families from before a family could have more than four faces.
+    families: HashMap<String, Vec<fontdb::ID>>,
+    full: HashMap<String, fontdb::ID>,
+}
+
+impl OtherNames {
+    fn read(db: &fontdb::Database) -> Self {
+        use ttf_parser::name_id::{FAMILY, FULL_NAME};
+        let mut out = OtherNames { families: HashMap::new(), full: HashMap::new() };
+        for f in db.faces() {
+            out.full.entry(f.post_script_name.to_lowercase()).or_insert(f.id);
+            db.with_face_data(f.id, |data, index| {
+                let Ok(face) = ttf_parser::Face::parse(data, index) else { return };
+                for n in face.names() {
+                    let Some(text) = n.to_string().filter(|_| matches!(n.name_id, FAMILY | FULL_NAME)) else { continue };
+                    let text = text.to_lowercase();
+                    if n.name_id == FULL_NAME {
+                        out.full.entry(text).or_insert(f.id);
+                        continue;
+                    }
+                    let list = out.families.entry(text).or_default();
+                    if !list.contains(&f.id) {
+                        list.push(f.id);
+                    }
+                }
+            });
+        }
+        out
+    }
+}
+
+/// A family name without the words that describe one face of the family.
+fn base_family(name: &str) -> Option<&str> {
+    const STYLES: &[&str] = &[
+        "thin", "hairline", "extralight", "ultralight", "light", "semilight", "demilight", "regular", "medium",
+        "semibold", "demibold", "demi", "bold", "extrabold", "ultrabold", "black", "heavy", "condensed", "narrow",
+        "semicondensed", "extracondensed", "compressed", "expanded", "semiexpanded", "extended", "italic", "oblique",
+    ];
+    let mut base = name;
+    while let Some((rest, word)) = base.rsplit_once(' ') {
+        if !STYLES.contains(&word) {
+            break;
+        }
+        base = rest;
+    }
+    (base != name).then_some(base)
+}
+
 /// Installed fonts use the metrics Windows gives them; web fonts have the
 /// same ones everywhere.
 fn vertical_metrics(face: &ttf_parser::Face, installed: bool) -> (f32, f32, f32) {
@@ -703,6 +810,11 @@ fn vertical_metrics(face: &ttf_parser::Face, installed: bool) -> (f32, f32, f32)
     (a, d, g.max(0.0))
 }
 
+/// Chrome uses fonts at sizes cut to hundredths of a pixel.
+fn font_unit(size: f32) -> f32 {
+    (size * 100.0).trunc() / 100.0
+}
+
 /// The axes of a variable font.
 fn variation_axes(data: &[u8], index: u32) -> Vec<Axis> {
     let Ok(face) = ttf_parser::Face::parse(data, index) else { return Vec::new() };
@@ -721,6 +833,13 @@ fn features(o: &FontOptions, ligatures: bool) -> Vec<rustybuzz::Feature> {
     }
     if o.no_kerning {
         out.push(feature(b"kern", 0));
+    }
+    // Fonts without these features ignore them.
+    if o.small_caps != SmallCaps::None {
+        out.push(feature(b"smcp", 1));
+    }
+    if o.small_caps == SmallCaps::All {
+        out.push(feature(b"c2sc", 1));
     }
     out.extend(o.variants.iter().map(|t| feature(t, 1)));
     out.extend(o.features.iter().map(|(t, v)| feature(t, *v)));

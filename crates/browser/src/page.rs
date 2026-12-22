@@ -476,38 +476,68 @@ impl Page {
         fn union(a: Rect, b: Rect) -> Rect {
             Rect { x0: a.x0.min(b.x0), y0: a.y0.min(b.y0), x1: a.x1.max(b.x1), y1: a.y1.max(b.y1) }
         }
-        fn visit(f: &Fragment, (x, y): (f32, f32), m: &Matrix, fixed: (f32, f32), out: &mut HashMap<NodeId, Rect>) {
+        struct Found {
+            rect: Rect,
+            /// Only an empty inline box, which counts for nothing beside others.
+            empty: bool,
+            /// Left and right edges of the content box.
+            content: (f32, f32),
+        }
+        type Boxes = HashMap<NodeId, Found>;
+        fn visit(f: &Fragment, (x, y): (f32, f32), m: &Matrix, fixed: (f32, f32), out: &mut Boxes) {
             for c in &f.children {
                 let (x, y) = if c.fixed { (fixed.0 + c.x, fixed.1 + c.y) } else { (x + c.x, y + c.y) };
                 let is_box = !matches!(c.kind, FragmentKind::Text(_) | FragmentKind::Shape(_));
-                let mut r = Rect::new(x, y, c.w, c.h);
+                let r = Rect::new(x, y, c.w, c.h);
                 let inner = if is_box && c.style.is_transformed() { m.then(transform_matrix(&c.style, r)) } else { *m };
                 if let Some(n) = c.node.filter(|_| is_box) {
-                    if c.is_empty_inline() {
-                        r.y1 = r.y0;
+                    let (rect, empty) = (r.map(&inner), c.is_empty_inline());
+                    let side = |i: usize| c.style.border(i) + c.padding[i];
+                    let content = (rect.x0 + side(3), rect.x1 - side(1));
+                    match out.get_mut(&n) {
+                        Some(o) if !o.empty && empty => {}
+                        Some(o) if !o.empty => o.rect = union(o.rect, rect),
+                        _ => drop(out.insert(n, Found { rect, empty, content })),
                     }
-                    let r = r.map(&inner);
-                    out.entry(n).and_modify(|o| *o = union(*o, r)).or_insert(r);
                 }
                 visit(c, (x, y), &inner, fixed, out);
             }
         }
-        let mut rects = HashMap::new();
+        let mut found = HashMap::new();
         if let Some(l) = &self.layout {
-            visit(l, (0.0, 0.0), &Matrix::IDENTITY, self.scroll.page, &mut rects);
+            visit(l, (0.0, 0.0), &Matrix::IDENTITY, self.scroll.page, &mut found);
         }
-        // Inline boxes around blocks alone take up the blocks' area.
+        // Blocks inside an inline element belong to its area, along with the
+        // rest of the line they interrupt.
+        let is_inline = |n: NodeId| {
+            self.styles.get(n).is_some_and(|s| s.display == rustium_css::style::Display::Inline)
+        };
         let order: Vec<NodeId> = self.doc.descendants(Document::ROOT).collect();
-        for &n in order.iter().rev() {
-            let is_inline = self.styles.get(n).is_some_and(|s| s.display == rustium_css::style::Display::Inline);
-            if is_inline && !rects.contains_key(&n) {
-                let kids = self.doc.children(n).iter().filter_map(|k| rects.get(k)).copied();
-                if let Some(r) = kids.reduce(union) {
-                    rects.insert(n, r);
+        let mut wide = std::collections::HashSet::new();
+        for &n in order.iter().rev().filter(|&&n| is_inline(n)) {
+            let mut area = found.get(&n).map(|f| f.rect);
+            let mut blocks = false;
+            for &k in self.doc.children(n) {
+                let Some(s) = self.styles.get(k) else { continue };
+                let block = !s.display.is_inline_level() && !s.is_floating() && !s.is_out_of_flow();
+                if !block && !wide.contains(&k) {
+                    continue;
+                }
+                if let Some(r) = found.get(&k).map(|f| f.rect) {
+                    blocks = true;
+                    area = Some(area.map_or(r, |a| union(a, r)));
                 }
             }
+            let Some(mut rect) = area.filter(|_| blocks) else { continue };
+            wide.insert(n);
+            let container = self.ancestors(self.doc.parent(n)).into_iter().find(|&a| !is_inline(a));
+            if let Some(c) = container.and_then(|c| found.get(&c)) {
+                (rect.x0, rect.x1) = c.content;
+            }
+            let content = (rect.x0, rect.x1);
+            found.insert(n, Found { rect, empty: false, content });
         }
-        rects
+        found.into_iter().map(|(n, f)| (n, f.rect)).collect()
     }
 
     /// One line per element with a box: a selector path, then the left, top,
