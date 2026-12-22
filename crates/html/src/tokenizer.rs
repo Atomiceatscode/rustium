@@ -163,6 +163,11 @@ pub struct Tokenizer {
     char_ref: u32,
     /// Set by the tree builder while the adjusted current node is foreign.
     pub allow_cdata: bool,
+    /// Insertion points of running scripts, the innermost last. Input after
+    /// the last one must wait.
+    limits: Vec<usize>,
+    /// More input may still be written.
+    pub open_ended: bool,
 }
 
 impl Tokenizer {
@@ -182,6 +187,41 @@ impl Tokenizer {
             last_start_tag: String::new(),
             char_ref: 0,
             allow_cdata: false,
+            limits: Vec::new(),
+            open_ended: false,
+        }
+    }
+
+    /// Makes the current position the insertion point of `document.write`.
+    pub fn push_limit(&mut self) {
+        self.limits.push(self.pos);
+    }
+    pub fn pop_limit(&mut self) {
+        self.limits.pop();
+    }
+    /// Adds input at the insertion point, or at the end if there is none.
+    pub fn write(&mut self, text: &str) {
+        let at = self.limits.last().copied().unwrap_or(self.input.len());
+        let new = preprocess(text);
+        self.limits.iter_mut().for_each(|l| *l += new.len());
+        self.input.splice(at..at, new);
+    }
+
+    /// The next token, or `None` if it takes input that has to wait.
+    pub fn poll_token(&mut self) -> Option<Token> {
+        loop {
+            if let Some(t) = self.queue.pop_front() {
+                return Some(t);
+            }
+            let end = match self.limits.last() {
+                Some(&l) => l,
+                None if self.open_ended => self.input.len(),
+                None => usize::MAX,
+            };
+            if self.pos >= end {
+                return None;
+            }
+            self.step();
         }
     }
 

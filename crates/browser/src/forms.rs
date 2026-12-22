@@ -1,14 +1,13 @@
 //! Form controls: editing, toggling and submission (HTML Standard §4.10).
 
-use rustium_dom::{Attribute, Document, NodeId};
+use rustium_dom::{Document, Namespace, NodeId};
 use rustium_net::Request;
 use rustium_url::Url;
 
 pub fn set_attr(doc: &mut Document, n: NodeId, name: &str, value: Option<&str>) {
-    let Some(e) = doc.element_mut(n) else { return };
-    e.attrs.retain(|a| a.name != name);
-    if let Some(v) = value {
-        e.attrs.push(Attribute::new(name, v));
+    match value {
+        Some(v) => doc.set_attr(n, name, v),
+        None => drop(doc.remove_attr(n, Namespace::Null, name)),
     }
 }
 

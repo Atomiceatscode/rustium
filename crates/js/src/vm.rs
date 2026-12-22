@@ -103,6 +103,8 @@ pub struct Hooks {
     pub own_keys: Option<fn(&mut Vm, ObjId) -> Res<Vec<PropKey>>>,
     /// Finds global names that no variable has, such as element ids.
     pub global: Option<fn(&mut Vm, Atom) -> Option<Value>>,
+    /// Adds the values that the embedder keeps alive.
+    pub trace: Option<fn(&Vm, &mut Vec<Value>)>,
     /// Called now and then by long running code. False stops it.
     pub tick: Option<fn(&mut Vm) -> bool>,
 }
@@ -219,7 +221,6 @@ pub struct Vm {
     /// Native recursion must not go below this address.
     stack_limit: usize,
     pub(crate) empty_func: Rc<Func>,
-    pub(crate) empty_unit: Rc<Unit>,
     pub random: [u64; 2],
     /// Collect at every opportunity, to find mistakes.
     pub stress: bool,
@@ -238,12 +239,6 @@ impl Vm {
         }
         let object = heap.new_obj(null, Kind::Ordinary);
         let func = Rc::new(empty_program(Vec::new()));
-        let tree = analyze(&func, ScopeKind::Global, None, &heap.atoms).unwrap_or(ScopeTree {
-            scopes: Vec::new(),
-            outer: None,
-            hoisted_functions: Default::default(),
-        });
-        let source = Rc::new(Source { text: "".into(), url: String::new(), base: String::new(), first_line: 1, lines: OnceCell::new() });
         let mut vm = Vm {
             heap,
             stack: Stack::new(),
@@ -282,7 +277,6 @@ impl Vm {
             ticks: TICKS,
             stack_limit: 0,
             empty_func: func,
-            empty_unit: Rc::new(Unit { tree: Rc::new(tree), source, module: None }),
             random: seed(),
             stress: false,
             trace_limit: 10,
@@ -388,6 +382,9 @@ impl Vm {
         for m in &self.modules {
             m.roots(&mut roots, &mut envs);
         }
+        if let Some(f) = self.hooks.trace {
+            f(self, &mut roots);
+        }
         for (callback, held) in self.heap.collect(roots.into_iter(), envs.into_iter()) {
             self.jobs.push_back(Job::Call(callback, vec![held]));
         }
@@ -447,6 +444,9 @@ impl Vm {
                 break;
             }
             let f = &self.frames[i];
+            if f.code.unit.source.is_internal() {
+                continue;
+            }
             let pc = if i + 1 == self.frames.len() { self.pc } else { f.pc.saturating_sub(1) };
             let (code, func, construct) = (f.code.clone(), f.func, f.construct);
             let is_async = f.coroutine.is_some() && code.is_async;

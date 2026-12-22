@@ -256,7 +256,7 @@ impl Stylist {
             let h = match e.ns {
                 Namespace::Html => hints::presentational_hints(doc, n, e),
                 Namespace::Svg => hints::svg_presentation_attributes(e),
-                Namespace::MathMl => Vec::new(),
+                _ => Vec::new(),
             };
             if !h.is_empty() {
                 matched.push(((ORIGIN_AUTHOR, 0, 0, 0), h.into()));

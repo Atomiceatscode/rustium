@@ -276,7 +276,7 @@ impl Vm {
                     }
                 }
                 Kind::Module(_) => return self.module_get_own(o, key),
-                Kind::Host { .. } => {
+                Kind::Host(_) => {
                     if let Some(p) = self.host_get_own(o, key)? {
                         return Ok(Some(p));
                     }
@@ -299,7 +299,7 @@ impl Vm {
                     return Ok(None);
                 }
             }
-            Kind::Host { .. } => {
+            Kind::Host(_) => {
                 if let Some(p) = self.host_get_own(o, key)? {
                     return Ok(Some(p));
                 }
@@ -341,7 +341,7 @@ impl Vm {
                 let more = (0..mapped.len() as u32).filter(|&i| mapped[i as usize].is_some() && obj.elem(i).is_none());
                 out.extend(more.map(PropKey::Index));
             }
-            Kind::Host { .. } => out = self.host_own_keys(o)?,
+            Kind::Host(_) => out = self.host_own_keys(o)?,
             _ => {}
         }
         let obj = &self.heap.objs[o.i()];
@@ -387,7 +387,7 @@ impl Vm {
                     return Ok(false);
                 }
             }
-            Kind::Host { .. } => {
+            Kind::Host(_) => {
                 if let Some(r) = self.host_define(o, key, &d)? {
                     return Ok(r);
                 }
@@ -537,7 +537,7 @@ impl Vm {
                     return Ok(false);
                 }
             }
-            Kind::Host { .. } => {
+            Kind::Host(_) => {
                 if let Some(r) = self.host_delete(o, key)? {
                     return Ok(r);
                 }
@@ -790,7 +790,7 @@ impl Vm {
                     }
                 }
                 Kind::Module(_) => return Ok(false),
-                Kind::Host { .. } if receiver_is(receiver, cur) => {
+                Kind::Host(_) if receiver_is(receiver, cur) => {
                     if let Some(r) = self.host_set(cur, key, v)? {
                         return Ok(r);
                     }
@@ -852,7 +852,7 @@ impl Vm {
                 None
             }
             (Kind::Array { .. }, PropKey::Str(a::LENGTH)) | (_, PropKey::Index(_)) => None,
-            (Kind::Proxy { .. } | Kind::Module(_) | Kind::TypedArray(_) | Kind::String(_) | Kind::Host { .. }, _) => None,
+            (Kind::Proxy { .. } | Kind::Module(_) | Kind::TypedArray(_) | Kind::String(_) | Kind::Host(_), _) => None,
             _ => {
                 let (slot, attrs) = heap.shapes.find(obj.shape, key)?;
                 if attrs & (W | ACCESSOR) != W {

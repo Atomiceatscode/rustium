@@ -47,15 +47,17 @@ pub fn adjust_attributes(tag: &mut Tag, ns: Namespace) {
             }
             _ => {}
         }
-        let (prefix, local) = match a.name.as_str() {
+        let (space, prefix, local) = match a.name.as_str() {
             "xlink:actuate" | "xlink:arcrole" | "xlink:href" | "xlink:role" | "xlink:show" | "xlink:title"
-            | "xlink:type" => ("xlink", &a.name[6..]),
-            "xml:lang" | "xml:space" => ("xml", &a.name[4..]),
-            "xmlns:xlink" => ("xmlns", &a.name[6..]),
+            | "xlink:type" => (Namespace::XLink, Some("xlink"), &a.name[6..]),
+            "xml:lang" | "xml:space" => (Namespace::Xml, Some("xml"), &a.name[4..]),
+            "xmlns" => (Namespace::Xmlns, None, "xmlns"),
+            "xmlns:xlink" => (Namespace::Xmlns, Some("xmlns"), &a.name[6..]),
             _ => continue,
         };
-        a.prefix = Some(prefix);
         a.name = local.to_string();
+        a.ns = space;
+        a.prefix = prefix.map(Into::into);
     }
 }
 

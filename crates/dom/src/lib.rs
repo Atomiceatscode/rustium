@@ -3,7 +3,10 @@
 //! Nodes are addressed by [`NodeId`] and never freed while the document lives,
 //! so ids stay valid after a node has been detached.
 
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::fmt::Write;
+use std::rc::Rc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct NodeId(pub u32);
@@ -13,27 +16,62 @@ pub enum Namespace {
     Html,
     MathMl,
     Svg,
+    XLink,
+    Xml,
+    Xmlns,
+    /// No namespace, as most attributes have.
+    Null,
+    /// Any other, by its number in the document's list.
+    Other(u16),
+}
+
+impl Namespace {
+    /// The address of a namespace the engine knows.
+    pub fn uri(self) -> Option<&'static str> {
+        Some(match self {
+            Namespace::Html => "http://www.w3.org/1999/xhtml",
+            Namespace::MathMl => "http://www.w3.org/1998/Math/MathML",
+            Namespace::Svg => "http://www.w3.org/2000/svg",
+            Namespace::XLink => "http://www.w3.org/1999/xlink",
+            Namespace::Xml => "http://www.w3.org/XML/1998/namespace",
+            Namespace::Xmlns => "http://www.w3.org/2000/xmlns/",
+            Namespace::Null | Namespace::Other(_) => return None,
+        })
+    }
+    const KNOWN: [Namespace; 6] =
+        [Namespace::Html, Namespace::MathMl, Namespace::Svg, Namespace::XLink, Namespace::Xml, Namespace::Xmlns];
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Attribute {
-    /// Namespace prefix (`xlink`, `xml`, `xmlns`) for adjusted foreign attributes.
-    pub prefix: Option<&'static str>,
+    pub ns: Namespace,
+    /// Namespace prefix such as `xlink`.
+    pub prefix: Option<Rc<str>>,
     pub name: String,
     pub value: String,
 }
 
 impl Attribute {
     pub fn new(name: impl Into<String>, value: impl Into<String>) -> Self {
-        Self { prefix: None, name: name.into(), value: value.into() }
+        Self { ns: Namespace::Null, prefix: None, name: name.into(), value: value.into() }
+    }
+    /// The name with its prefix.
+    pub fn qualified(&self) -> String {
+        match &self.prefix {
+            Some(p) => format!("{p}:{}", self.name),
+            None => self.name.clone(),
+        }
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct Element {
     pub ns: Namespace,
+    pub prefix: Option<Rc<str>>,
     pub name: String,
     pub attrs: Vec<Attribute>,
+    /// The shadow root, for elements that host one.
+    pub shadow: Option<NodeId>,
     /// The template contents fragment, for HTML `template` elements.
     pub template: Option<NodeId>,
     /// The image source chosen from `srcset` or `<picture>`, as in
@@ -61,17 +99,37 @@ impl Element {
     }
 
     pub fn attr(&self, name: &str) -> Option<&str> {
-        self.attrs.iter().find(|a| a.prefix.is_none() && a.name == name).map(|a| a.value.as_str())
+        self.attrs.iter().find(|a| a.ns == Namespace::Null && a.name == name).map(|a| a.value.as_str())
+    }
+    /// The name with its prefix.
+    pub fn qualified(&self) -> String {
+        match &self.prefix {
+            Some(p) => format!("{p}:{}", self.name),
+            None => self.name.clone(),
+        }
     }
     pub fn is_html(&self, name: &str) -> bool {
         self.ns == Namespace::Html && self.name == name
     }
 }
 
+/// A shadow root's properties.
+#[derive(Clone, Debug)]
+pub struct Shadow {
+    pub host: NodeId,
+    pub open: bool,
+    pub delegates_focus: bool,
+    /// Slots take the nodes that scripts assign.
+    pub manual_slots: bool,
+    pub clonable: bool,
+    pub serializable: bool,
+}
+
 #[derive(Clone, Debug)]
 pub enum NodeData {
     Document,
     Fragment,
+    Shadow(Shadow),
     Doctype { name: String, public_id: String, system_id: String },
     Element(Element),
     Text(String),
@@ -84,6 +142,8 @@ pub struct Node {
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
     pub data: NodeData,
+    /// Where the node was last seen among its parent's children.
+    place: Cell<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -94,10 +154,23 @@ pub enum QuirksMode {
     Quirks,
 }
 
+/// The nodes assigned to each slot, for one version of the document.
+type Slots = (u64, HashMap<NodeId, Vec<NodeId>>);
+
 #[derive(Clone, Debug)]
 pub struct Document {
     nodes: Vec<Node>,
     pub quirks: QuirksMode,
+    /// Changes with every change of the tree.
+    pub version: u64,
+    /// Elements that have had each id, in or out of the tree.
+    ids: HashMap<String, Vec<NodeId>>,
+    namespaces: Vec<String>,
+    /// Some element has a shadow root.
+    pub has_shadow: bool,
+    slots: RefCell<Slots>,
+    /// What scripts assigned to slots of `slotAssignment: "manual"` roots.
+    pub manual_slots: HashMap<NodeId, Vec<NodeId>>,
 }
 
 impl Default for Document {
@@ -110,8 +183,17 @@ impl Document {
     pub const ROOT: NodeId = NodeId(0);
 
     pub fn new() -> Self {
-        let root = Node { parent: None, children: Vec::new(), data: NodeData::Document };
-        Self { nodes: vec![root], quirks: QuirksMode::NoQuirks }
+        let root = Node { parent: None, children: Vec::new(), data: NodeData::Document, place: Cell::new(0) };
+        Self {
+            nodes: vec![root],
+            quirks: QuirksMode::NoQuirks,
+            version: 1,
+            ids: HashMap::new(),
+            namespaces: Vec::new(),
+            has_shadow: false,
+            slots: RefCell::default(),
+            manual_slots: HashMap::new(),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -122,19 +204,96 @@ impl Document {
     }
 
     pub fn create(&mut self, data: NodeData) -> NodeId {
-        self.nodes.push(Node { parent: None, children: Vec::new(), data });
-        NodeId(self.nodes.len() as u32 - 1)
+        let id = NodeId(self.nodes.len() as u32);
+        if let NodeData::Element(e) = &data {
+            if let Some(v) = e.attr("id") {
+                self.ids.entry(v.to_string()).or_default().push(id);
+            }
+        }
+        self.nodes.push(Node { parent: None, children: Vec::new(), data, place: Cell::new(0) });
+        id
+    }
+
+    /// The namespace with an address.
+    pub fn namespace(&mut self, uri: &str) -> Namespace {
+        if uri.is_empty() {
+            return Namespace::Null;
+        }
+        if let Some(&n) = Namespace::KNOWN.iter().find(|n| n.uri() == Some(uri)) {
+            return n;
+        }
+        let at = self.namespaces.iter().position(|n| n == uri).unwrap_or_else(|| {
+            self.namespaces.push(uri.to_string());
+            self.namespaces.len() - 1
+        });
+        Namespace::Other(at as u16)
+    }
+    pub fn namespace_uri(&self, ns: Namespace) -> Option<&str> {
+        match ns {
+            Namespace::Other(i) => self.namespaces.get(i as usize).map(String::as_str),
+            n => n.uri(),
+        }
     }
 
     pub fn create_element(&mut self, ns: Namespace, name: &str, attrs: Vec<Attribute>) -> NodeId {
         let template = (ns == Namespace::Html && name == "template").then(|| self.create(NodeData::Fragment));
-        self.create(NodeData::Element(Element { ns, name: name.to_string(), attrs, template, current_src: None, state: ControlState::default() }))
+        self.create(NodeData::Element(Element {
+            ns,
+            prefix: None,
+            name: name.to_string(),
+            attrs,
+            shadow: None,
+            template,
+            current_src: None,
+            state: ControlState::default(),
+        }))
+    }
+
+    /// Sets an attribute without a namespace.
+    pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
+        self.version += 1;
+        if name == "id" {
+            self.ids.entry(value.to_string()).or_default().push(id);
+        }
+        let Some(e) = self.element_mut(id) else { return };
+        match e.attrs.iter_mut().find(|a| a.ns == Namespace::Null && a.name == name) {
+            Some(a) => a.value = value.to_string(),
+            None => e.attrs.push(Attribute::new(name, value)),
+        }
+    }
+    /// Sets an attribute of any namespace.
+    pub fn set_attr_ns(&mut self, id: NodeId, attr: Attribute) {
+        if attr.ns == Namespace::Null && attr.prefix.is_none() {
+            return self.set_attr(id, &attr.name, &attr.value);
+        }
+        self.version += 1;
+        let Some(e) = self.element_mut(id) else { return };
+        match e.attrs.iter_mut().find(|a| a.ns == attr.ns && a.name == attr.name) {
+            Some(a) => a.value = attr.value,
+            None => e.attrs.push(attr),
+        }
+    }
+    /// Removes an attribute and returns it.
+    pub fn remove_attr(&mut self, id: NodeId, ns: Namespace, name: &str) -> Option<Attribute> {
+        let e = self.element_mut(id)?;
+        let i = e.attrs.iter().position(|a| a.ns == ns && a.name == name)?;
+        let old = e.attrs.remove(i);
+        self.version += 1;
+        Some(old)
+    }
+
+    /// The first element in the tree of `root` that has an id.
+    pub fn by_id(&self, root: NodeId, id: &str) -> Option<NodeId> {
+        let mut list = self.ids.get(id)?.iter().copied().filter(|&n| self.attr(n, "id") == Some(id) && self.root(n) == root);
+        let first = list.next()?;
+        Some(list.fold(first, |a, b| if self.precedes(b, a) { b } else { a }))
     }
 
     pub fn node(&self, id: NodeId) -> &Node {
         &self.nodes[id.0 as usize]
     }
     pub fn node_mut(&mut self, id: NodeId) -> &mut Node {
+        self.version += 1;
         &mut self.nodes[id.0 as usize]
     }
     pub fn parent(&self, id: NodeId) -> Option<NodeId> {
@@ -195,9 +354,176 @@ impl Document {
     }
 
     pub fn detach(&mut self, id: NodeId) {
-        if let Some(p) = self.nodes[id.0 as usize].parent.take() {
-            self.node_mut(p).children.retain(|&c| c != id);
+        let Some(p) = self.nodes[id.0 as usize].parent else { return };
+        let i = self.index(id);
+        self.nodes[id.0 as usize].parent = None;
+        self.node_mut(p).children.remove(i);
+    }
+
+    /// The position of a node among its siblings.
+    pub fn index(&self, id: NodeId) -> usize {
+        let n = self.node(id);
+        let Some(p) = n.parent else { return 0 };
+        let list = &self.node(p).children;
+        let near = n.place.get() as usize;
+        // It has probably not moved far since the last time.
+        for i in [near, near.wrapping_sub(1), near + 1] {
+            if list.get(i) == Some(&id) {
+                n.place.set(i as u32);
+                return i;
+            }
         }
+        for (i, &c) in list.iter().enumerate() {
+            self.node(c).place.set(i as u32);
+        }
+        n.place.get() as usize
+    }
+    pub fn next_sibling(&self, id: NodeId) -> Option<NodeId> {
+        self.children(self.parent(id)?).get(self.index(id) + 1).copied()
+    }
+    pub fn prev_sibling(&self, id: NodeId) -> Option<NodeId> {
+        let i = self.index(id).checked_sub(1)?;
+        self.children(self.parent(id)?).get(i).copied()
+    }
+
+    /// The topmost ancestor, not leaving shadow trees.
+    pub fn root(&self, mut id: NodeId) -> NodeId {
+        while let Some(p) = self.parent(id) {
+            id = p;
+        }
+        id
+    }
+    pub fn shadow(&self, id: NodeId) -> Option<&Shadow> {
+        match &self.node(id).data {
+            NodeData::Shadow(s) => Some(s),
+            _ => None,
+        }
+    }
+    /// The parent, or the host for a shadow root.
+    pub fn composed_parent(&self, id: NodeId) -> Option<NodeId> {
+        self.parent(id).or_else(|| self.shadow(id).map(|s| s.host))
+    }
+    /// The topmost ancestor, going from shadow trees to their hosts.
+    pub fn composed_root(&self, mut id: NodeId) -> NodeId {
+        while let Some(p) = self.composed_parent(id) {
+            id = p;
+        }
+        id
+    }
+    /// Whether a node is in the tree of a document.
+    pub fn is_connected(&self, id: NodeId) -> bool {
+        matches!(self.node(self.composed_root(id)).data, NodeData::Document)
+    }
+    /// Whether `a` is `n` or one of its ancestors.
+    pub fn contains(&self, a: NodeId, n: NodeId) -> bool {
+        std::iter::successors(Some(n), |&n| self.parent(n)).any(|n| n == a)
+    }
+    /// Whether `a` comes before `b` in the same tree.
+    pub fn precedes(&self, a: NodeId, b: NodeId) -> bool {
+        let path = |n: NodeId| {
+            let mut v: Vec<NodeId> = std::iter::successors(Some(n), |&n| self.parent(n)).collect();
+            v.reverse();
+            v
+        };
+        let (x, y) = (path(a), path(b));
+        match x.iter().zip(&y).position(|(p, q)| p != q) {
+            Some(i) => self.index(x[i]) < self.index(y[i]),
+            None => x.len() < y.len(),
+        }
+    }
+
+    pub fn attach_shadow(&mut self, shadow: Shadow) -> NodeId {
+        let host = shadow.host;
+        let root = self.create(NodeData::Shadow(shadow));
+        if let Some(e) = self.element_mut(host) {
+            e.shadow = Some(root);
+        }
+        self.has_shadow = true;
+        root
+    }
+
+    /// The slot that a child of a shadow host is shown in.
+    pub fn assigned_slot(&self, n: NodeId) -> Option<NodeId> {
+        let shadow = self.element(self.parent(n)?)?.shadow?;
+        self.with_slots(|s| {
+            s.iter().find(|(slot, l)| l.contains(&n) && self.root(**slot) == shadow).map(|(&slot, _)| slot)
+        })
+    }
+    /// The nodes assigned to a slot, without its fallback content.
+    pub fn slotted(&self, slot: NodeId) -> Vec<NodeId> {
+        self.with_slots(|s| s.get(&slot).cloned().unwrap_or_default())
+    }
+    fn with_slots<T>(&self, f: impl FnOnce(&HashMap<NodeId, Vec<NodeId>>) -> T) -> T {
+        let mut cache = self.slots.borrow_mut();
+        if cache.0 != self.version {
+            *cache = (self.version, self.assign_slots());
+        }
+        f(&cache.1)
+    }
+    fn assign_slots(&self) -> HashMap<NodeId, Vec<NodeId>> {
+        let mut out: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+        for (i, n) in self.nodes.iter().enumerate() {
+            let NodeData::Shadow(s) = &n.data else { continue };
+            // Later shadow roots of the same host do not exist.
+            if self.element(s.host).and_then(|e| e.shadow) != Some(NodeId(i as u32)) {
+                continue;
+            }
+            let slots: Vec<NodeId> = self.descendants(NodeId(i as u32)).filter(|&n| self.is_html(n, "slot")).collect();
+            if s.manual_slots {
+                for &slot in &slots {
+                    if let Some(l) = self.manual_slots.get(&slot) {
+                        out.insert(slot, l.iter().copied().filter(|&n| self.parent(n) == Some(s.host)).collect());
+                    }
+                }
+                continue;
+            }
+            let mut names: HashMap<&str, NodeId> = HashMap::new();
+            for &slot in &slots {
+                names.entry(self.attr(slot, "name").unwrap_or("")).or_insert(slot);
+            }
+            for &c in self.children(s.host) {
+                let name = match &self.node(c).data {
+                    NodeData::Element(e) => e.attr("slot").unwrap_or(""),
+                    NodeData::Text(_) => "",
+                    _ => continue,
+                };
+                if let Some(&slot) = names.get(name) {
+                    out.entry(slot).or_default().push(c);
+                }
+            }
+        }
+        out
+    }
+
+    /// The children a node is displayed with: those of its shadow root, or
+    /// what is assigned to a slot.
+    pub fn flat_children(&self, id: NodeId) -> std::borrow::Cow<'_, [NodeId]> {
+        if self.has_shadow {
+            if let Some(e) = self.element(id) {
+                if let Some(s) = e.shadow {
+                    return self.children(s).into();
+                }
+                if e.is_html("slot") {
+                    let assigned = self.slotted(id);
+                    if !assigned.is_empty() {
+                        return assigned.into();
+                    }
+                }
+            }
+        }
+        self.children(id).into()
+    }
+    pub fn flat_parent(&self, id: NodeId) -> Option<NodeId> {
+        let p = self.parent(id)?;
+        if self.has_shadow {
+            if let Some(s) = self.shadow(p) {
+                return Some(s.host);
+            }
+            if self.element(p).is_some_and(|e| e.shadow.is_some()) {
+                return self.assigned_slot(id);
+            }
+        }
+        Some(p)
     }
 
     /// Inserts `child` into `parent` before `before`, or at the end.
@@ -230,14 +556,36 @@ impl Document {
 
     /// Deep-clones `id`. The clone is detached.
     pub fn clone_subtree(&mut self, id: NodeId) -> NodeId {
-        let mut data = self.node(id).data.clone();
-        if let NodeData::Element(e) = &mut data {
-            e.template = e.template.map(|t| self.clone_subtree(t));
-        }
-        let copy = self.create(data);
+        let copy = self.clone_node(id);
         for c in self.children(id).to_vec() {
             let c = self.clone_subtree(c);
             self.append(copy, c);
+        }
+        copy
+    }
+
+    /// Copies a node without its children, except for a template's contents.
+    pub fn clone_node(&mut self, id: NodeId) -> NodeId {
+        let mut data = self.node(id).data.clone();
+        if let NodeData::Element(e) = &mut data {
+            e.template = e.template.map(|t| self.clone_subtree(t));
+            e.shadow = None;
+        }
+        self.create(data)
+    }
+
+    /// Copies a node of another document, with all its descendants.
+    pub fn import(&mut self, from: &Document, id: NodeId) -> NodeId {
+        let mut data = from.node(id).data.clone();
+        if let NodeData::Element(e) = &mut data {
+            e.template = e.template.map(|t| self.import(from, t));
+            e.shadow = None;
+        }
+        let copy = self.create(data);
+        for &c in from.children(id) {
+            let c = self.import(from, c);
+            self.node_mut(c).parent = Some(copy);
+            self.node_mut(copy).children.push(c);
         }
         copy
     }
@@ -286,6 +634,13 @@ impl Document {
         t.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
     }
 
+    /// Serialises a node itself.
+    pub fn outer_html(&self, id: NodeId) -> String {
+        let mut out = String::new();
+        self.serialize_node(id, &mut out);
+        out
+    }
+
     /// Serialises the children of `id` (HTML fragment serialisation algorithm).
     pub fn inner_html(&self, id: NodeId) -> String {
         let mut out = String::new();
@@ -302,7 +657,7 @@ impl Document {
 
     fn serialize_node(&self, id: NodeId, out: &mut String) {
         match &self.node(id).data {
-            NodeData::Document | NodeData::Fragment => self.serialize_children(id, out),
+            NodeData::Document | NodeData::Fragment | NodeData::Shadow(_) => self.serialize_children(id, out),
             NodeData::Doctype { name, .. } => {
                 let _ = write!(out, "<!DOCTYPE {name}>");
             }
@@ -328,10 +683,13 @@ impl Document {
             }
             NodeData::Element(e) => {
                 out.push('<');
+                if let Some(p) = &e.prefix {
+                    let _ = write!(out, "{p}:");
+                }
                 out.push_str(&e.name);
                 for a in &e.attrs {
                     out.push(' ');
-                    if let Some(p) = a.prefix {
+                    if let Some(p) = &a.prefix {
                         out.push_str(p);
                         out.push(':');
                     }
@@ -345,10 +703,21 @@ impl Document {
                     return;
                 }
                 self.serialize_children(id, out);
-                let _ = write!(out, "</{}>", e.name);
+                let _ = write!(out, "</{}>", e.qualified());
             }
         }
     }
+}
+
+/// Whether an element may have a shadow root.
+pub fn can_host_shadow(e: &Element) -> bool {
+    e.ns == Namespace::Html
+        && (e.name.contains('-')
+            || matches!(
+                e.name.as_str(),
+                "article" | "aside" | "blockquote" | "body" | "div" | "footer" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+                    | "header" | "main" | "nav" | "p" | "section" | "span"
+            ))
 }
 
 pub fn is_void(name: &str) -> bool {

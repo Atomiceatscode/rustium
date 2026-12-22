@@ -6,7 +6,7 @@
 
 use crate::quirks;
 use crate::tokenizer::{State, Tag, Token, Tokenizer};
-use rustium_dom::{Attribute, Document, Namespace, NodeData, NodeId, QuirksMode};
+use rustium_dom::{can_host_shadow, Attribute, Document, Namespace, NodeData, NodeId, QuirksMode, Shadow};
 use Namespace::{Html, MathMl, Svg};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +60,8 @@ type Place = (NodeId, Option<NodeId>);
 pub struct Options {
     /// The "scripting flag": when set, `noscript` content is treated as raw text.
     pub scripting: bool,
+    /// Whether `<template shadowrootmode>` makes shadow roots.
+    pub shadow_roots: bool,
 }
 
 pub struct TreeBuilder {
@@ -78,7 +80,20 @@ pub struct TreeBuilder {
     table_text: String,
     skip_newline: bool,
     scripting: bool,
+    shadow_roots: bool,
     done: bool,
+    /// A script whose end tag was just seen.
+    script: Option<NodeId>,
+}
+
+/// Why the parser stopped.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Step {
+    /// A script is complete and has to run before parsing goes on.
+    Script(NodeId),
+    /// The rest of the input has to wait.
+    Paused,
+    Done,
 }
 
 const HEADINGS: &[&str] = &["h1", "h2", "h3", "h4", "h5", "h6"];
@@ -106,6 +121,7 @@ fn is_special(ns: Namespace, name: &str) -> bool {
         ),
         MathMl => matches!(name, "mi" | "mo" | "mn" | "ms" | "mtext" | "annotation-xml"),
         Svg => matches!(name, "foreignObject" | "desc" | "title"),
+        _ => false,
     }
 }
 
@@ -127,8 +143,26 @@ impl TreeBuilder {
             table_text: String::new(),
             skip_newline: false,
             scripting: opts.scripting,
+            shadow_roots: opts.shadow_roots,
             done: false,
+            script: None,
         }
+    }
+
+    /// Parses into `doc` until a script has to run. The document must be the
+    /// same each time, but it can change in between.
+    pub fn resume(&mut self, doc: &mut Document) -> Step {
+        std::mem::swap(&mut self.doc, doc);
+        let step = self.advance();
+        if step == Step::Done {
+            crate::select::update_selectedcontent(&mut self.doc);
+        }
+        std::mem::swap(&mut self.doc, doc);
+        step
+    }
+    /// Input, with the insertion point of `document.write`.
+    pub fn input(&mut self) -> &mut Tokenizer {
+        &mut self.tok
     }
 
     pub fn parse_document(mut self) -> Document {
@@ -168,10 +202,17 @@ impl TreeBuilder {
     }
 
     fn run(&mut self) {
+        while self.advance() != Step::Done {}
+    }
+
+    fn advance(&mut self) -> Step {
         while !self.done {
+            if let Some(s) = self.script.take() {
+                return Step::Script(s);
+            }
             self.tok.allow_cdata =
                 self.adjusted_current().and_then(|n| self.doc.element(n)).is_some_and(|e| e.ns != Html);
-            let token = self.tok.next_token();
+            let Some(token) = self.tok.poll_token() else { return Step::Paused };
             if std::mem::take(&mut self.skip_newline) && token == Token::Char('\n') {
                 continue;
             }
@@ -180,6 +221,7 @@ impl TreeBuilder {
                 next = self.dispatch(t);
             }
         }
+        Step::Done
     }
 
     // ---- node queries -------------------------------------------------
@@ -421,10 +463,9 @@ impl TreeBuilder {
     }
 
     fn merge_attrs(&mut self, id: NodeId, tag: Tag) {
-        let e = self.doc.element_mut(id).unwrap();
         for a in tag.attrs {
-            if e.attr(&a.name).is_none() {
-                e.attrs.push(a);
+            if self.doc.attr(id, &a.name).is_none() {
+                self.doc.set_attr(id, &a.name, &a.value);
             }
         }
     }
@@ -474,7 +515,7 @@ impl TreeBuilder {
                         v.eq_ignore_ascii_case("text/html") || v.eq_ignore_ascii_case("application/xhtml+xml")
                     })
             }
-            Html => false,
+            _ => false,
         })
     }
 
@@ -622,7 +663,10 @@ impl TreeBuilder {
                 "noscript" | "noframes" | "style" => return self.raw_text(t, State::Rawtext),
                 "script" => return self.raw_text(t, State::ScriptData),
                 "template" => {
-                    self.insert_html(t);
+                    let id = self.insert_html(t);
+                    if self.shadow_roots {
+                        self.declare_shadow(id, t);
+                    }
                     self.active.push(Formatting::Marker);
                     self.frameset_ok = false;
                     self.mode = Mode::InTemplate;
@@ -653,6 +697,33 @@ impl TreeBuilder {
         self.stack.pop();
         self.mode = Mode::AfterHead;
         Reprocess(token)
+    }
+
+    /// Turns a template with `shadowrootmode` into its parent's shadow root.
+    fn declare_shadow(&mut self, template: NodeId, tag: &Tag) {
+        let mode = tag.attr("shadowrootmode").map(str::to_ascii_lowercase);
+        let open = match mode.as_deref() {
+            Some("open") => true,
+            Some("closed") => false,
+            _ => return,
+        };
+        let n = self.stack.len();
+        let Some(&host) = n.checked_sub(2).and_then(|i| self.stack.get(i)).filter(|_| n > 2) else { return };
+        if !self.doc.element(host).is_some_and(|e| e.shadow.is_none() && can_host_shadow(e)) {
+            return;
+        }
+        let root = self.doc.attach_shadow(Shadow {
+            host,
+            open,
+            delegates_focus: tag.attr("shadowrootdelegatesfocus").is_some(),
+            manual_slots: false,
+            clonable: tag.attr("shadowrootclonable").is_some(),
+            serializable: tag.attr("shadowrootserializable").is_some(),
+        });
+        self.doc.detach(template);
+        if let Some(e) = self.doc.element_mut(template) {
+            e.template = Some(root);
+        }
     }
 
     fn close_template(&mut self) {
@@ -1142,7 +1213,7 @@ impl TreeBuilder {
                 Reprocess(Token::Eof)
             }
             _ => {
-                self.stack.pop();
+                self.script = self.stack.pop().filter(|&n| self.is(n, "script"));
                 self.mode = self.original_mode;
                 Done
             }

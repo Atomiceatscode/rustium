@@ -540,6 +540,29 @@ pub struct Helper {
     pub state: GenState,
 }
 
+/// What the embedder keeps in an object.
+pub trait HostData: std::any::Any {
+    /// Calls `f` with each value the object keeps alive.
+    fn trace(&self, _f: &mut dyn FnMut(Value)) {}
+}
+
+/// An object of the embedder: a type, and an identity or data that only the
+/// embedder understands.
+#[derive(Clone, Default)]
+pub struct HostObject {
+    pub class: u32,
+    pub id: u64,
+    pub data: Option<Rc<dyn HostData>>,
+}
+
+impl HostObject {
+    /// The data, if it is of this type.
+    pub fn get<T: HostData>(&self) -> Option<Rc<T>> {
+        let any: Rc<dyn std::any::Any> = self.data.clone()?;
+        any.downcast().ok()
+    }
+}
+
 /// Where an error was created.
 pub struct Trace {
     /// The first line of `stack`.
@@ -594,8 +617,10 @@ pub enum Kind {
     /// Made by `JSON.rawJSON`.
     RawJson,
     Intl(Box<IntlObject>),
-    /// An object of the embedder: a type and an identity it understands.
-    Host { class: u32, id: u64 },
+    /// An object of the embedder with properties like any other.
+    Platform(HostObject),
+    /// An object of the embedder whose properties its hooks can provide.
+    Host(HostObject),
     /// `document.all` in all its glory: falsy and `undefined` to `typeof`.
     Free,
 }
@@ -1037,6 +1062,7 @@ impl Heap {
                 envs.extend(c.tries.iter().map(|t| t.env));
             }
             Kind::Intl(i) => one(i.bound),
+            Kind::Platform(h) | Kind::Host(h) => h.data.iter().for_each(|d| d.trace(&mut one)),
             Kind::TypedArray(t) | Kind::DataView(t) => one(Value::Obj(t.buffer)),
             Kind::Arguments { env, .. } | Kind::Import { env, .. } => envs.push(*env),
             Kind::Accessor { get, set } => {

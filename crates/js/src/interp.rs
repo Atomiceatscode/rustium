@@ -19,6 +19,8 @@ const OWN: u32 = u32::MAX;
 const ADD: u32 = u32::MAX - 1;
 /// A script-level lexical variable, whose number is in `slot`.
 const LEXICAL: u32 = u32::MAX - 2;
+/// Added to `Cache::slot` for a property with a getter.
+const GETTER: u32 = 1 << 31;
 
 /// An iteration in progress. Plain arrays are walked by index.
 #[derive(Clone, Copy, Debug)]
@@ -468,15 +470,21 @@ impl Vm {
                         let obj = &self.heap.objs[start.i()];
                         if let Some(cache) = code.caches.get(c as usize).map(Cell::get) {
                             if cache.shape == obj.shape.0 {
+                                let slot = (cache.slot & !GETTER) as usize;
                                 let found = if cache.holder == OWN {
-                                    obj.slots[cache.slot as usize]
+                                    obj.slots[slot]
                                 } else if cache.epoch == self.heap.epoch {
-                                    self.heap.objs[cache.holder as usize].slots[cache.slot as usize]
+                                    self.heap.objs[cache.holder as usize].slots[slot]
                                 } else {
                                     Value::Empty
                                 };
                                 if !found.is_empty() {
-                                    set!(d, found);
+                                    if cache.slot & GETTER != 0 {
+                                        let get = self.accessor_parts(found).0;
+                                        set!(d, tri!(self.call(get, v, &[])));
+                                    } else {
+                                        set!(d, found);
+                                    }
                                     continue;
                                 }
                             }
@@ -1392,26 +1400,26 @@ impl Vm {
             let obj = &self.heap.objs[cur.i()];
             match &obj.kind {
                 Kind::Array { len, .. } if name == a::LENGTH => return Ok(Value::Num(*len as f64)),
-                Kind::Proxy { .. } | Kind::Module(_) | Kind::Host { .. } | Kind::String(_) => return self.get_with(start, key, v),
+                Kind::Proxy { .. } | Kind::Module(_) | Kind::Host(_) | Kind::String(_) => return self.get_with(start, key, v),
                 Kind::TypedArray(_) if matches!(name, a::INFINITY | a::NAN) => return Ok(Value::Undefined),
                 _ => {}
             }
             if let Some((slot, attrs)) = self.heap.shapes.find(obj.shape, key) {
                 let found = obj.slots[slot];
-                if attrs & ACCESSOR != 0 {
-                    return match self.accessor_parts(found).0 {
-                        Value::Undefined => Ok(Value::Undefined),
-                        f => self.call(f, v, &[]),
-                    };
-                }
                 if found.is_empty() {
                     return self.get_with(start, key, v);
                 }
-                if let (Some(cache), true) = (code.caches.get(c as usize), cacheable) {
+                let getter = (attrs & ACCESSOR != 0).then(|| self.accessor_parts(found).0);
+                if let (Some(cache), true, true) = (code.caches.get(c as usize), cacheable, !matches!(getter, Some(Value::Undefined))) {
                     let holder = if cur == start && stable { OWN } else { cur.0 };
-                    cache.set(Cache { shape: shape.0, holder, slot: slot as u32, epoch: self.heap.epoch });
+                    let slot = slot as u32 | if getter.is_some() { GETTER } else { 0 };
+                    cache.set(Cache { shape: shape.0, holder, slot, epoch: self.heap.epoch });
                 }
-                return Ok(found);
+                return match getter {
+                    None => Ok(found),
+                    Some(Value::Undefined) => Ok(Value::Undefined),
+                    Some(f) => self.call(f, v, &[]),
+                };
             }
             match self.heap.shapes.get(obj.shape).proto {
                 Some(p) => cur = p,
@@ -1427,7 +1435,7 @@ impl Vm {
         let special = match &obj.kind {
             Kind::Array { .. } | Kind::String(_) => name == a::LENGTH,
             Kind::TypedArray(_) => matches!(name, a::INFINITY | a::NAN),
-            Kind::Proxy { .. } | Kind::Module(_) | Kind::Host { .. } => true,
+            Kind::Proxy { .. } | Kind::Module(_) | Kind::Host(_) => true,
             _ => false,
         };
         if !special {
@@ -1468,7 +1476,7 @@ impl Vm {
             let obj = &self.heap.objs[x.i()];
             let odd = matches!(
                 obj.kind,
-                Kind::Proxy { .. } | Kind::Module(_) | Kind::Host { .. } | Kind::TypedArray(_) | Kind::String(_) | Kind::Array { .. }
+                Kind::Proxy { .. } | Kind::Module(_) | Kind::Host(_) | Kind::TypedArray(_) | Kind::String(_) | Kind::Array { .. }
             );
             if odd && x != self.p(P::Array) || self.heap.shapes.find(obj.shape, key).is_some_and(|(_, a)| a & (W | ACCESSOR) != W) {
                 return false;

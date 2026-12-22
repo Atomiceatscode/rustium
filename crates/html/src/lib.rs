@@ -8,11 +8,11 @@ pub mod tokenizer;
 mod tree_builder;
 
 use rustium_dom::{Attribute, Document, Namespace, NodeId};
-pub use tree_builder::{Options, TreeBuilder};
+pub use tree_builder::{Options, Step, TreeBuilder};
 
 /// Parses a complete document. `scripting` controls how `noscript` is parsed.
 pub fn parse(input: &str, scripting: bool) -> Document {
-    TreeBuilder::new(input, &Options { scripting }).parse_document()
+    TreeBuilder::new(input, &Options { scripting, shadow_roots: true }).parse_document()
 }
 
 /// Parses a fragment as if it were the `innerHTML` of the given context element.
@@ -24,5 +24,5 @@ pub fn parse_fragment(
     context: &str,
     attrs: Vec<Attribute>,
 ) -> (Document, NodeId) {
-    TreeBuilder::new(input, &Options { scripting }).parse_fragment(ns, context, attrs)
+    TreeBuilder::new(input, &Options { scripting, shadow_roots: false }).parse_fragment(ns, context, attrs)
 }

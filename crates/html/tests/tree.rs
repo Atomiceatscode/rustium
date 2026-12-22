@@ -59,7 +59,7 @@ fn parse_cases(src: &str) -> Vec<Case> {
 fn dump(doc: &Document, id: NodeId, depth: usize, out: &mut String) {
     let pad = "  ".repeat(depth);
     match &doc.node(id).data {
-        NodeData::Document | NodeData::Fragment => {}
+        NodeData::Document | NodeData::Fragment | NodeData::Shadow(_) => {}
         NodeData::Doctype { name, public_id, system_id } => {
             let _ = if public_id.is_empty() && system_id.is_empty() {
                 writeln!(out, "| {pad}<!DOCTYPE {name}>")
@@ -75,12 +75,13 @@ fn dump(doc: &Document, id: NodeId, depth: usize, out: &mut String) {
                 Namespace::Html => "",
                 Namespace::Svg => "svg ",
                 Namespace::MathMl => "math ",
+                _ => "",
             };
             let _ = writeln!(out, "| {pad}<{ns}{}>", e.name);
             let mut attrs: Vec<_> = e
                 .attrs
                 .iter()
-                .map(|a| (a.prefix.map(|p| format!("{p} ")).unwrap_or_default() + &a.name, &a.value))
+                .map(|a| (a.prefix.as_ref().map(|p| format!("{p} ")).unwrap_or_default() + &a.name, &a.value))
                 .collect();
             attrs.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
             for (n, v) in attrs {

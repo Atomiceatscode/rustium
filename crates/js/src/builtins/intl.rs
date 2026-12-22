@@ -934,18 +934,6 @@ fn digit_options(vm: &mut Vm, o: &Options, f: &mut NumberFormat, low: usize, hig
     Ok(())
 }
 
-pub fn group_digits(s: &str) -> String {
-    let (sign, digits) = if let Some(d) = s.strip_prefix('-') { ("-", d) } else { ("", s) };
-    let mut out = String::from(sign);
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
-
 /// A number as the formatters take it.
 enum Amount {
     Nan,

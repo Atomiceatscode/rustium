@@ -91,7 +91,11 @@ fn to_string(vm: &mut Vm, this: Value, _: &[Value]) -> Res {
     let Value::Obj(o) = this else {
         return Err(vm.type_error("Function.prototype.toString requires that 'this' be a Function"));
     };
-    if let Kind::Closure(_) = vm.heap[o].kind {
+    if let Kind::Closure(c) = &vm.heap[o].kind {
+        if c.unit.source.is_internal() {
+            let name = vm.function_name(o);
+            return Ok(vm.new_str(format!("function {name}() {{ [native code] }}")));
+        }
         let s = vm.describe_object(o);
         return Ok(vm.new_str(s));
     }

@@ -260,6 +260,11 @@ pub struct Source {
 }
 
 impl Source {
+    /// Whether the code is part of the browser and not to be seen by pages.
+    pub fn is_internal(&self) -> bool {
+        self.url.starts_with("internal:")
+    }
+
     /// Line and column of a position, both counted from 1.
     pub fn line_column(&self, pos: u32) -> (u32, u32) {
         let lines = self.lines.get_or_init(|| {
