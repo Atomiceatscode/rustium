@@ -200,6 +200,15 @@ impl Page {
     /// Moves the pointer. Gives the cursor and the address of a link.
     pub fn mouse_move(&mut self, x: f32, y: f32, keys: Modifiers) -> (Cursor, Option<String>) {
         self.update();
+        let held = if let Some(vm) = self.framed() {
+            let (ctx, x, y) = js::frames::pressed_at(vm, x, y);
+            js::frames::enter_context(vm, ctx, |vm| js::core(vm).drag_bar(x, y))
+        } else {
+            self.drag_bar(x, y)
+        };
+        if held {
+            return (Cursor::Default, None);
+        }
         if let Some(vm) = self.framed() {
             let (ctx, ix, iy) = js::frames::at(vm, x, y);
             if let Some(old) = js::frames::pointer_over(vm, ctx) {
@@ -234,16 +243,28 @@ impl Page {
             if !js::core(vm).frames.is_empty() {
                 js::frames::press(vm, ctx);
             }
-            js::frames::enter_context(vm, ctx, |vm| interact::mouse_down(vm, x, y, button, keys));
+            js::frames::enter_context(vm, ctx, |vm| {
+                if button != 0 || !js::core(vm).grab_bar(x, y) {
+                    interact::mouse_down(vm, x, y, button, keys);
+                }
+            });
             js::frames::carry_out(vm);
+        } else if button == 0 {
+            self.grab_bar(x, y);
         }
     }
     /// Releases a button, which may click something.
     pub fn mouse_up(&mut self, x: f32, y: f32, button: i32, keys: Modifiers) {
         if let Some(vm) = self.vm() {
             let (ctx, x, y) = js::frames::pressed_at(vm, x, y);
-            js::frames::enter_context(vm, ctx, |vm| interact::mouse_up(vm, x, y, button, keys));
+            js::frames::enter_context(vm, ctx, |vm| {
+                if js::core(vm).grabbed.take().is_none() {
+                    interact::mouse_up(vm, x, y, button, keys);
+                }
+            });
             js::frames::carry_out(vm);
+        } else {
+            self.grabbed = None;
         }
     }
     pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32, keys: Modifiers) {

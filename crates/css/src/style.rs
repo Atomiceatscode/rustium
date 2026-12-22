@@ -77,6 +77,7 @@ keywords! {
     Position { Static = "static", Relative = "relative", Absolute = "absolute", Fixed = "fixed",
                Sticky = "sticky" | "-webkit-sticky" }
     Float { None = "none", Left = "left" | "inline-start", Right = "right" | "inline-end" }
+    ScrollbarWidth { Auto = "auto", Thin = "thin", None = "none" }
     Clear { None = "none", Left = "left" | "inline-start", Right = "right" | "inline-end", Both = "both" }
     Overflow { Visible = "visible", Hidden = "hidden", Clip = "clip", Scroll = "scroll", Auto = "auto" | "overlay" }
     BorderStyle { None = "none", Hidden = "hidden", Solid = "solid", Dashed = "dashed", Dotted = "dotted",
@@ -332,6 +333,8 @@ pub struct TextStyle {
     pub stroke_square_cap: bool,
     pub stroke_round_join: bool,
     pub accent_color: Option<Color>,
+    /// Thumb and track.
+    pub scrollbar_color: Option<(Color, Color)>,
     pub vars: Rc<HashMap<Rc<str>, Rc<[Token]>>>,
 }
 
@@ -458,6 +461,9 @@ pub struct ComputedStyle {
     pub clear: Clear,
     pub overflow_x: Overflow,
     pub overflow_y: Overflow,
+    pub scrollbar_width: ScrollbarWidth,
+    /// From `::-webkit-scrollbar` and its parts: width, thumb, track.
+    pub scrollbar: Option<(f32, Option<Color>, Option<Color>)>,
     pub inset: [Size; 4],
     pub z_index: Option<i32>,
     pub width: Size,
@@ -586,6 +592,7 @@ impl Default for TextStyle {
             stroke_square_cap: false,
             stroke_round_join: false,
             accent_color: None,
+            scrollbar_color: None,
             vars: Rc::default(),
         }
     }
@@ -605,6 +612,8 @@ impl Default for ComputedStyle {
             clear: Clear::None,
             overflow_x: Overflow::Visible,
             overflow_y: Overflow::Visible,
+            scrollbar_width: ScrollbarWidth::Auto,
+            scrollbar: None,
             inset: [AUTO; 4],
             z_index: None,
             width: AUTO,
@@ -713,6 +722,16 @@ impl ComputedStyle {
     pub fn clips(&self) -> bool {
         self.overflow_x != Overflow::Visible || self.overflow_y != Overflow::Visible
     }
+    /// How wide scroll bars are, given their usual width.
+    pub fn bar_width(&self, usual: f32) -> f32 {
+        match (self.scrollbar_width, self.scrollbar) {
+            _ if usual == 0.0 => 0.0,
+            (ScrollbarWidth::None, _) => 0.0,
+            (ScrollbarWidth::Thin, _) => 11.0,
+            (_, Some((w, ..))) => w,
+            _ => usual,
+        }
+    }
     /// Clips and can be scrolled, if only by scripts.
     pub fn is_scroll_container(&self) -> bool {
         let scrolls = |o| matches!(o, Overflow::Hidden | Overflow::Scroll | Overflow::Auto);
@@ -727,5 +746,12 @@ impl TextStyle {
     /// Whether the family list is just the generic `monospace`.
     pub fn is_monospace(&self) -> bool {
         matches!(&self.font_family[..], [f] if f.eq_ignore_ascii_case("monospace"))
+    }
+}
+
+#[allow(clippy::derivable_impls)]
+impl Default for Overflow {
+    fn default() -> Self {
+        Overflow::Visible
     }
 }

@@ -4,14 +4,14 @@ use crate::fetcher::{Fetcher, Job, Kind, LoadId, Payload, Reply};
 use crate::mutate::{LiveIterator, LiveRange, Observer};
 use crate::sheets::Slot;
 use crate::{forms, images, webfonts::PageFonts};
-use rustium_css::style::{ContentItem, Image};
+use rustium_css::style::{ContentItem, Image, Overflow};
 use rustium_css::{MatchContext, PseudoElement, StyleTree, Stylesheet, Stylist, Viewport};
 use rustium_dom::{Document, NodeId};
 use rustium_html::{Options, Step, TreeBuilder};
-use rustium_layout::{layout_document, FontContext, Fragment, FragmentKind, PageUnits};
+use rustium_layout::{layout_document, Scrollbars, FontContext, Fragment, FragmentKind, PageUnits};
 use rustium_net::{decode_css, mime_essence, Request, Response};
 use rustium_paint::{
-    content_extent, hit_test, paint, transform_matrix, Bitmap, Canvas, Hit, Matrix, Rect, Resources, Scene, Scroll,
+    content_extent, hit_test, Bar, paint, transform_matrix, Bitmap, Canvas, Hit, Matrix, Rect, Resources, Scene, Scroll,
 };
 use rustium_url::Url;
 use std::cell::{Cell, RefCell};
@@ -29,12 +29,14 @@ pub struct Shared {
     session: RefCell<HashMap<String, Rc<RefCell<Storage>>>>,
     /// The last number given to something.
     last: Cell<u64>,
+    /// How wide scroll bars are.
+    pub scrollbar: Cell<f32>,
 }
 pub type Env = Rc<Shared>;
 
 impl Shared {
     pub fn new(fetcher: Fetcher) -> Env {
-        Rc::new(Shared { fonts: RefCell::new(FontContext::new()), fetcher, scripting: Cell::new(true), local: RefCell::default(), session: RefCell::default(), last: Cell::new(1 << 32) })
+        Rc::new(Shared { fonts: RefCell::new(FontContext::new()), fetcher, scripting: Cell::new(true), scrollbar: Cell::new(15.0), local: RefCell::default(), session: RefCell::default(), last: Cell::new(1 << 32) })
     }
     fn next(&self) -> u64 {
         self.last.set(self.last.get() + 1);
@@ -250,6 +252,12 @@ pub struct Core {
     pub(crate) dirty: Dirty,
     pub(crate) res: Resources,
     pub scroll: Scroll,
+    bars: Scrollbars,
+    page_bars: [f32; 2],
+    /// A frame that must not have scroll bars.
+    pub(crate) no_bars: bool,
+    /// The scroll bar that is dragged, where from, and the position then.
+    pub(crate) grabbed: Option<(Bar, (f32, f32), f32)>,
     pub(crate) viewport: Viewport,
     pub(crate) hovered: Vec<NodeId>,
     pub(crate) active: Vec<NodeId>,
@@ -328,6 +336,10 @@ impl Core {
             dirty: Dirty::Sheets,
             res: Resources::default(),
             scroll: Scroll::default(),
+            bars: Scrollbars::default(),
+            page_bars: [0.0; 2],
+            no_bars: false,
+            grabbed: None,
             viewport,
             hovered: Vec::new(),
             active: Vec::new(),
@@ -715,7 +727,29 @@ impl Core {
         self.web_fonts.install(&mut fonts);
         let images = |u: &str| self.res.images.get(u).map(|b| b.size);
         let (w, h) = (self.viewport.width, self.viewport.height);
-        self.layout = layout_document(&self.doc, &self.styles, &mut fonts, &images, w, h);
+        let size = if self.no_bars { 0.0 } else { self.env.scrollbar.get() };
+        self.bars.size = size;
+        for pass in 0..5 {
+            let (pw, ph) = ((w - self.page_bars[0]).max(0.0), (h - self.page_bars[1]).max(0.0));
+            self.layout = layout_document(&self.doc, &self.styles, &mut fonts, &images, &self.bars, pw, ph);
+            if size == 0.0 {
+                self.page_bars = [0.0; 2];
+                break;
+            }
+            let (mut page, mut elements) = self.needed_bars();
+            // Bars only come, so that this ends.
+            if pass > 1 {
+                page = [page[0].max(self.page_bars[0]), page[1].max(self.page_bars[1])];
+                for (&n, on) in &self.bars.elements {
+                    let e = elements.entry(n).or_default();
+                    *e = [e[0] | on[0], e[1] | on[1]];
+                }
+            }
+            if page == self.page_bars && elements == self.bars.elements {
+                break;
+            }
+            (self.page_bars, self.bars.elements) = (page, elements);
+        }
         drop(fonts);
         self.dirty = Dirty::Clean;
         self.generation += 1;
@@ -725,6 +759,53 @@ impl Core {
             self.scroll_to_fragment();
         }
         self.clamp_scroll();
+    }
+
+    /// Which scroll bars the current layout asks for.
+    fn needed_bars(&self) -> ([f32; 2], HashMap<NodeId, [bool; 2]>) {
+        fn visit(f: &Fragment, out: &mut HashMap<NodeId, [bool; 2]>) {
+            let s = &f.style;
+            if let Some(n) = f.node.filter(|_| s.is_scroll_container() && matches!(f.kind, FragmentKind::Box)) {
+                let max = rustium_paint::scroll_range(f);
+                let on = |o, max: f32| o == Overflow::Scroll || (o == Overflow::Auto && max > 0.5);
+                let on = [on(s.overflow_y, max.1), on(s.overflow_x, max.0)];
+                if on != [false; 2] {
+                    out.insert(n, on);
+                }
+            }
+            f.children.iter().for_each(|c| visit(c, out));
+        }
+        let mut out = HashMap::new();
+        let Some(l) = &self.layout else { return ([0.0; 2], out) };
+        visit(l, &mut out);
+        let (x, y) = self.styles.overflow;
+        let (w, h) = content_extent(l);
+        let root = self.doc.document_element().and_then(|r| self.styles.get(r));
+        let wide = root.map_or(self.bars.size, |r| r.bar_width(self.bars.size));
+        let on = |o, more: bool| match o {
+            Overflow::Scroll => wide,
+            Overflow::Hidden | Overflow::Clip => 0.0,
+            _ => if more { wide } else { 0.0 },
+        };
+        let v = on(y, h > self.viewport.height - self.page_bars[1] + 0.5);
+        ([v, on(x, w > self.viewport.width - self.page_bars[0] + 0.5)], out)
+    }
+    /// The size of the viewport without scroll bars.
+    pub fn port(&self) -> (f32, f32) {
+        ((self.viewport.width - self.page_bars[0]).max(0.0), (self.viewport.height - self.page_bars[1]).max(0.0))
+    }
+    /// The bars that scroll the page.
+    pub fn page_scrollbars(&self) -> Vec<Bar> {
+        let ((w, h), max) = (self.port(), self.max_scroll());
+        let [v, b] = self.page_bars;
+        let mut out = Vec::new();
+        if v > 0.0 {
+            out.push(Bar::new(None, true, Rect::new(w, 0.0, v, h), self.scroll.page.1, max.1));
+        }
+        if b > 0.0 {
+            out.push(Bar::new(None, false, Rect::new(0.0, h, w, b), self.scroll.page.0, max.0));
+        }
+        out
     }
 
     pub fn viewport(&self) -> Viewport {
@@ -746,7 +827,8 @@ impl Core {
     /// The size of the whole scrollable page in CSS pixels.
     pub fn size(&self) -> (f32, f32) {
         let (w, h) = self.layout.as_ref().map_or((0.0, 0.0), content_extent);
-        (w.max(self.viewport.width), h.max(self.viewport.height))
+        let port = self.port();
+        (w.max(port.0), h.max(port.1))
     }
 
     fn scene<'a>(&'a self, layout: &'a Fragment) -> Scene<'a> {
@@ -792,6 +874,11 @@ impl Core {
             paint(&self.scene(l), canvas, &mut self.env.fonts.borrow_mut(), &mut res);
         }
         self.res = res;
+        let bars = self.page_scrollbars();
+        if !bars.is_empty() {
+            let root = self.doc.document_element().and_then(|r| self.styles.get(r)).cloned().unwrap_or_default();
+            Bar::paint_page(&bars, &root, canvas, self.viewport.scale);
+        }
         let caret = self.caret();
         let one = caret.len() == 1 && caret[0].w() <= 1.0;
         for r in caret {

@@ -209,11 +209,11 @@ fn copy(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> Option<bool
             "caption-side" => caption_bottom,
             "fill" => fill, "stroke" => stroke, "stroke-width" => stroke_width, "fill-opacity" => fill_opacity,
             "stroke-opacity" => stroke_opacity, "fill-rule" => fill_even_odd, "stroke-linejoin" => stroke_round_join,
-            "accent-color" => accent_color, "text-shadow" => shadow, "quotes" => quotes, "color-scheme" => dark,
+            "accent-color" => accent_color, "scrollbar-color" => scrollbar_color, "text-shadow" => shadow, "quotes" => quotes, "color-scheme" => dark,
         }
         own {
             "display" => { display }, "position" => { position }, "float" => { float }, "clear" => { clear },
-            "overflow-x" => { overflow_x }, "overflow-y" => { overflow_y },
+            "overflow-x" => { overflow_x }, "overflow-y" => { overflow_y }, "scrollbar-width" => { scrollbar_width },
             "top" => { inset[0] }, "right" => { inset[1] }, "bottom" => { inset[2] }, "left" => { inset[3] },
             "z-index" => { z_index }, "width" => { width }, "height" => { height }, "min-width" => { min_width },
             "min-height" => { min_height }, "max-width" => { max_width }, "max-height" => { max_height },
@@ -492,6 +492,11 @@ pub fn apply(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCont
             let y = if c.done() { x } else { Overflow::from_keyword(&c.ident()?)? };
             (s.overflow_x, s.overflow_y) = (x, y);
             Some(())
+        }
+        "scrollbar-width" => keyword!(s.scrollbar_width, ScrollbarWidth),
+        "scrollbar-color" => {
+            let v = if c.eat_ident("auto") { None } else { Some((c.color()?.unwrap_or(s.text.color), c.color()?.unwrap_or(s.text.color))) };
+            set!(s.text_mut().scrollbar_color, v)
         }
         "overflow-x" => keyword!(s.overflow_x, Overflow),
         "overflow-y" => keyword!(s.overflow_y, Overflow),

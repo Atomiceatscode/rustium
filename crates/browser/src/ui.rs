@@ -7,7 +7,7 @@ use crate::{parse_location, Options};
 use rustium_css::style::Cursor;
 use rustium_css::Viewport;
 use rustium_net::Request;
-use rustium_paint::{Bitmap, Canvas, Rect};
+use rustium_paint::{Bitmap, Canvas};
 use rustium_url::Url;
 use std::num::NonZeroU32;
 use std::rc::Rc;
@@ -23,7 +23,6 @@ pub const ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,
 
 /// Height of the tab strip and toolbar in CSS pixels.
 const CHROME_HEIGHT: f32 = 78.0;
-const SCROLLBAR: f32 = 12.0;
 
 struct Entry {
     url: Url,
@@ -100,8 +99,6 @@ struct App {
     mouse: (f32, f32),
     modifiers: ModifiersState,
     zoom: f32,
-    /// Vertical distance from the thumb's top to the pointer while dragging.
-    dragging: Option<f32>,
     clipboard: Option<arboard::Clipboard>,
     /// Tabs whose pages asked to be closed.
     closing: Vec<u64>,
@@ -130,7 +127,6 @@ pub fn run(options: Options) -> Result<(), String> {
         mouse: (0.0, 0.0),
         modifiers: ModifiersState::empty(),
         zoom: 1.0,
-        dragging: None,
         clipboard: None,
         closing: Vec::new(),
         over_page: false,
@@ -139,28 +135,6 @@ pub fn run(options: Options) -> Result<(), String> {
     };
     event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
     app.error.map_or(Ok(()), Err)
-}
-
-/// Draws the page's scroll bar over its right edge.
-pub fn draw_scrollbar(page: &Page, canvas: &mut Canvas) {
-    let v = page.viewport();
-    if let Some((track, thumb)) = scrollbar(page) {
-        canvas.fill_box(&track, v.scale, [250, 250, 250, 255]);
-        canvas.fill_box(&thumb.inset(0.0, 2.0, 0.0, 2.0), v.scale, [193, 193, 193, 255]);
-    }
-}
-
-/// The track and thumb of the vertical scroll bar, if the page scrolls.
-fn scrollbar(page: &Page) -> Option<(Rect, Rect)> {
-    let v = page.viewport();
-    let max = page.max_scroll().1;
-    if max <= 0.5 {
-        return None;
-    }
-    let track = Rect::new(v.width - SCROLLBAR, 0.0, SCROLLBAR, v.height);
-    let len = (v.height * v.height / (v.height + max)).max(24.0).min(v.height);
-    let top = (v.height - len) * page.scroll.page.1 / max;
-    Some((track, Rect::new(track.x0, top, SCROLLBAR, len)))
 }
 
 fn escape(s: &str) -> String {
@@ -655,7 +629,6 @@ impl App {
             p.set_viewport(viewport);
             p.update();
             p.paint(&mut content);
-            draw_scrollbar(p, &mut content);
         } else {
             content.pixels.fill([255; 4]);
         }
@@ -709,18 +682,6 @@ impl App {
     }
 
     fn pointer_moved(&mut self) {
-        if let Some(grab) = self.dragging {
-            let y = (self.mouse.1 - CHROME_HEIGHT) / self.zoom;
-            if let Some(p) = &mut self.tabs[self.active].page {
-                if let Some((track, thumb)) = scrollbar(p) {
-                    let room = (track.h() - thumb.h()).max(1.0);
-                    let at = (y - grab) / room * p.max_scroll().1;
-                    let x = p.scroll.page.0;
-                    p.scroll_to(x, at);
-                }
-            }
-            return self.redraw();
-        }
         let keys = self.modifiers();
         let mut icon = CursorIcon::Default;
         let mut status = None;
@@ -775,20 +736,12 @@ impl App {
         self.edit = None;
         let keys = self.modifiers();
         let Some(p) = &mut self.tabs[self.active].page else { return self.redraw() };
-        if let Some((_, thumb)) = scrollbar(p).filter(|(track, _)| track.contains(x, y)) {
-            let inside = thumb.contains(x, y);
-            self.dragging = Some(if inside { y - thumb.y0 } else { thumb.h() / 2.0 });
-            return self.pointer_moved();
-        }
         p.mouse_down(x, y, number, keys);
         self.pump(self.active);
         self.redraw();
     }
 
     fn released(&mut self, button: MouseButton) {
-        if self.dragging.take().is_some() {
-            return;
-        }
         let keys = self.modifiers();
         let (x, y) = (self.mouse.0 / self.zoom, (self.mouse.1 - CHROME_HEIGHT) / self.zoom);
         let (Some(n), Some(p)) = (button_number(button), &mut self.tabs[self.active].page) else { return };

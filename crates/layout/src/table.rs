@@ -306,7 +306,7 @@ impl Layouter<'_> {
             let s = self.style(c.id);
             let e = self.edges(c.id, 0.0);
             let (lo, hi) = if fixed_layout { (0.0, 0.0) } else { self.content_intrinsic(c.id) };
-            let border_box = |v: f32| Self::to_border_box(s, v, e.bp_h());
+            let border_box = |v: f32| Self::to_border_box(s, v, e.box_h());
             let lo = definite(&s.min_width, None).filter(|_| !fixed_layout).map_or(lo, |m| lo.max(border_box(m)));
             let extra = if s.border_box { 0.0 } else { e.bp_h() };
             let mut col = Column { min: lo, max: hi.max(lo), fixed: None, pct: None, extra };
@@ -474,7 +474,7 @@ impl Layouter<'_> {
         let needed = |l: &Self, c: &Cell, f: &Fragment, ascents: &[f32]| {
             let s = l.style(c.id);
             let e = l.edges(c.id, 0.0);
-            let specified = definite(&s.height, None).map_or(0.0, |h| Self::to_border_box(s, h, e.bp_v()));
+            let specified = definite(&s.height, None).map_or(0.0, |h| Self::to_border_box(s, h, e.box_v()));
             let shift = match (&s.vertical_align, f.first_baseline) {
                 (VerticalAlign::Baseline, Some(b)) => ascents[c.row] - b,
                 _ => 0.0,

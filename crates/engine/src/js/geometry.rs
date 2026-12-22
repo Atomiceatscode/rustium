@@ -6,7 +6,7 @@ use crate::core::find_fragment;
 use rustium_css::style::{Display, Overflow, Position};
 use rustium_js::object::Prop;
 use rustium_layout::{Fragment, FragmentKind};
-use rustium_paint::{content_extent, scroll_range, Rect};
+use rustium_paint::{scroll_extent, scroll_range, Rect};
 use std::cell::Cell;
 
 struct RectData([Cell<f64>; 4]);
@@ -88,12 +88,12 @@ fn is_inline(f: &Fragment) -> bool {
 fn client_size(core: &mut Core, n: NodeId) -> (f32, f32) {
     core.update();
     if is_viewport(core, n) || core.doc.document_element() == Some(n) {
-        return (core.viewport.width, core.viewport.height);
+        return core.port();
     }
     match fragment(core, n) {
         Some((f, ..)) if !is_inline(f) => {
             let b = |i| f.style.border(i);
-            ((f.w - b(1) - b(3)).max(0.0), (f.h - b(0) - b(2)).max(0.0))
+            ((f.w - b(1) - b(3) - f.bars[0]).max(0.0), (f.h - b(0) - b(2) - f.bars[1]).max(0.0))
         }
         _ => (0.0, 0.0),
     }
@@ -105,9 +105,8 @@ fn scroll_size(core: &mut Core, n: NodeId) -> (f32, f32) {
         return (s.0.max(client.0), s.1.max(client.1));
     }
     let Some((f, ..)) = fragment(core, n).filter(|f| !is_inline(f.0)) else { return client };
-    let extent = content_extent(f);
-    let more = if extent.1 > f.h - f.style.border(2) { f.padding[2] } else { 0.0 };
-    (client.0.max(extent.0 - f.style.border(3)), client.1.max(extent.1 - f.style.border(0) + more))
+    let extent = scroll_extent(f);
+    (client.0.max(extent.0 - f.style.border(3)), client.1.max(extent.1 - f.style.border(0)))
 }
 
 fn scroll_position(core: &mut Core, n: NodeId) -> (f32, f32) {
@@ -179,8 +178,8 @@ pub(crate) fn scroll_into_view(core: &mut Core, n: NodeId, block: Align, inline:
         scroll_element(core, p, Some(old.0 + dx), Some(old.1 + dy));
     }
     let Some(r) = client_rect(core, n) else { return };
-    let dx = aligned(inline, (r.x0, r.x1), core.viewport.width);
-    let dy = aligned(block, (r.y0, r.y1), core.viewport.height);
+    let dx = aligned(inline, (r.x0, r.x1), core.port().0);
+    let dy = aligned(block, (r.y0, r.y1), core.port().1);
     let (x, y) = core.scroll.page;
     if dx != 0.0 || dy != 0.0 {
         core.scroll_to(x + dx, y + dy);

@@ -136,25 +136,25 @@ impl Layouter<'_> {
             let w = self.cross_width(&item, cw, ch);
             let c = Constraint::new(cw, ch, Width::Exact(w));
             let basis = if s.flex_basis == Size::Auto { &s.height } else { &s.flex_basis };
-            let specified = definite(basis, ch).map(|h| Self::to_border_box(s, h, bp));
+            let specified = definite(basis, ch).map(|h| Self::to_border_box(s, h, e.box_v()));
             item.base = match specified {
                 Some(h) => h,
                 None => self.measure(id, Constraint { auto_height: s.flex_basis != Size::Auto, ..c }).h,
             };
             item.min = match definite(&s.min_height, ch) {
-                Some(h) => Self::to_border_box(s, h, bp),
+                Some(h) => Self::to_border_box(s, h, e.box_v()),
                 None if s.min_height != Size::Auto || s.clips() => bp,
                 None if specified.is_none() && s.flex_basis == Size::Auto => item.base,
                 None => {
                     let content = self.measure(id, Constraint { auto_height: true, ..c }).h;
                     match definite(&s.height, ch) {
-                        Some(h) => content.min(Self::to_border_box(s, h, bp)),
+                        Some(h) => content.min(Self::to_border_box(s, h, e.box_v())),
                         None => content,
                     }
                 }
             };
             if let Some(h) = definite(&s.max_height, ch) {
-                item.max = Self::to_border_box(s, h, bp);
+                item.max = Self::to_border_box(s, h, e.box_v());
             }
         }
         item.hypothetical = item.base.min(item.max).max(item.min);

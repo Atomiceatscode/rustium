@@ -228,9 +228,9 @@ fn used(core: &Core, n: NodeId, s: &ComputedStyle) -> Option<Used> {
     // The content box of the parent, or the viewport.
     let (left, right) = match parent {
         Some((p, px, _)) => {
-            (px + p.style.border(3) + p.padding[3], px + p.w - p.style.border(1) - p.padding[1])
+            (px + p.style.border(3) + p.padding[3], px + p.w - p.style.border(1) - p.padding[1] - p.bars[0])
         }
-        None => (0.0, core.viewport.width),
+        None => (0.0, core.port().0),
     };
     let basis = right - left;
     let edge = |a: usize, b: usize| s.border(a) + s.border(b) + f.padding[a] + f.padding[b];
@@ -238,7 +238,7 @@ fn used(core: &Core, n: NodeId, s: &ComputedStyle) -> Option<Used> {
         if s.border_box {
             (f.w, f.h)
         } else {
-            ((f.w - edge(1, 3)).max(0.0), (f.h - edge(0, 2)).max(0.0))
+            ((f.w - edge(1, 3) - f.bars[0]).max(0.0), (f.h - edge(0, 2) - f.bars[1]).max(0.0))
         }
     });
     let margin = std::array::from_fn(|i| match &s.margin[i] {
@@ -267,10 +267,10 @@ fn used(core: &Core, n: NodeId, s: &ComputedStyle) -> Option<Used> {
             .filter(|_| s.position == Position::Absolute)
             .find(|&p| core.styles.get(p).is_some_and(|s| s.position != Position::Static || s.is_transformed()));
         let area = holder.and_then(|h| crate::core::find_fragment(core.layout.as_ref()?, h, 0.0, 0.0)).map_or(
-            (0.0, 0.0, core.viewport.width, core.viewport.height),
+            (0.0, 0.0, core.port().0, core.port().1),
             |(h, hx, hy)| {
                 let b = |i| h.style.border(i);
-                (hx + b(3), hy + b(0), hx + h.w - b(1), hy + h.h - b(2))
+                (hx + b(3), hy + b(0), hx + h.w - b(1) - h.bars[0], hy + h.h - b(2) - h.bars[1])
             },
         );
         [

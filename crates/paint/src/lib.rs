@@ -86,6 +86,103 @@ pub struct Hit {
     /// Scrollable boxes under the point, innermost last, with how far each
     /// can scroll.
     pub scrollers: Vec<(NodeId, f32, f32)>,
+    /// The scroll bar under the point.
+    pub bar: Option<Bar>,
+}
+
+/// A scroll bar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bar {
+    /// What it scrolls, if that is not the page.
+    pub node: Option<NodeId>,
+    pub vertical: bool,
+    pub track: Rect,
+    pub thumb: Rect,
+    /// How far it can go.
+    pub max: f32,
+    /// Where the pointer is on it, along its length.
+    pub at: f32,
+}
+
+impl Bar {
+    /// Places the bar for something that shows `track`'s length of its
+    /// content and is scrolled to `pos`.
+    pub fn new(node: Option<NodeId>, vertical: bool, track: Rect, pos: f32, max: f32) -> Bar {
+        let (len, wide) = if vertical { (track.h(), track.w()) } else { (track.w(), track.h()) };
+        let button = Bar::button(wide, len);
+        let room = len - button * 2.0;
+        let size = (room * len / (len + max)).max(17.0).min(room);
+        let at = button + if max > 0.0 { (room - size) * pos / max } else { 0.0 };
+        let thumb = if vertical {
+            Rect::new(track.x0, track.y0 + at, wide, size)
+        } else {
+            Rect::new(track.x0 + at, track.y0, size, wide)
+        };
+        Bar { node, vertical, track, thumb, max, at: 0.0 }
+    }
+    /// The length of the buttons with arrows at both ends, if there is room.
+    pub fn button(wide: f32, len: f32) -> f32 {
+        if wide >= 14.0 && len > 45.0 { 18.0 } else { 0.0 }
+    }
+    /// How far to scroll for each pixel that the thumb moves.
+    pub fn ratio(&self) -> f32 {
+        let len = |r: &Rect| if self.vertical { r.h() } else { r.w() };
+        let wide = if self.vertical { self.track.w() } else { self.track.h() };
+        let button = Bar::button(wide, len(&self.track));
+        self.max / (len(&self.track) - button * 2.0 - len(&self.thumb)).max(1.0)
+    }
+    fn paint(&self, s: &ComputedStyle, canvas: &mut Canvas, m: &Matrix, clip: &Clip) {
+        let dark = s.text.dark;
+        let (thumb, track) = match (s.scrollbar, s.text.scrollbar_color) {
+            (_, Some((a, b))) => (premultiply(a), premultiply(b)),
+            (Some((_, a, b)), _) => {
+                let or = |c: Option<Color>, d: Pixel| c.map_or(d, premultiply);
+                (or(a, [0; 4]), or(b, [0; 4]))
+            }
+            _ if dark => ([159, 159, 159, 255], [44, 44, 44, 255]),
+            _ => ([139, 139, 139, 255], [252, 252, 252, 255]),
+        };
+        canvas.fill_rect(&self.track, m, &track, clip);
+        let plain = s.scrollbar.is_none();
+        if !plain {
+            canvas.fill_rect(&self.thumb, m, &thumb, clip);
+            return;
+        }
+        let wide = if self.vertical { self.track.w() } else { self.track.h() };
+        let len = if self.vertical { self.track.h() } else { self.track.w() };
+        if self.max > 0.0 {
+            let side = wide / 5.0;
+            let r = if self.vertical { self.thumb.inset(0.0, side, 0.0, side) } else { self.thumb.inset(side, 0.0, side, 0.0) };
+            let round = r.w().min(r.h()) / 2.0;
+            canvas.fill_path(&Path::rounded(&r, &[(round, round); 4]), m, &thumb, clip);
+        }
+        let button = Bar::button(wide, len);
+        if button == 0.0 {
+            return;
+        }
+        let t = &self.track;
+        for end in [false, true] {
+            let mid = if end { len - button / 2.0 } else { button / 2.0 };
+            // An arrow head of rows that get wider.
+            for i in 0..5 {
+                let along = if end { mid + 1.0 - i as f32 } else { mid - 2.0 + i as f32 };
+                let half = i as f32 + 0.5;
+                let r = if self.vertical {
+                    Rect::new(t.x0 + wide / 2.0 - half, t.y0 + along, half * 2.0, 1.0)
+                } else {
+                    Rect::new(t.x0 + along, t.y0 + wide / 2.0 - half, 1.0, half * 2.0)
+                };
+                canvas.fill_rect(&r, m, &thumb, clip);
+            }
+        }
+    }
+    /// Draws the page's own bars.
+    pub fn paint_page(bars: &[Bar], root: &ComputedStyle, canvas: &mut Canvas, scale: f32) {
+        let clip = Clip::new(canvas.bounds());
+        for b in bars {
+            b.paint(root, canvas, &Matrix::scale(scale, scale), &clip);
+        }
+    }
 }
 
 enum Target<'a> {
@@ -215,7 +312,7 @@ fn border_box(f: &Fragment, x: f32, y: f32) -> Rect {
 
 fn padding_box(f: &Fragment, x: f32, y: f32) -> Rect {
     let s = &f.style;
-    border_box(f, x, y).inset(s.border(TOP), s.border(RIGHT), s.border(BOTTOM), s.border(LEFT))
+    border_box(f, x, y).inset(s.border(TOP), s.border(RIGHT) + f.bars[0], s.border(BOTTOM) + f.bars[1], s.border(LEFT))
 }
 
 /// Corner radii, scaled down when neighbours would overlap.
@@ -267,14 +364,58 @@ pub fn content_extent(f: &Fragment) -> (f32, f32) {
     max
 }
 
-/// The furthest a box's content can scroll. Positions are relative to the
-/// fragment's border box.
+/// The scroll bars of a box.
+fn bars_of(f: &Fragment, x: f32, y: f32, scroll: &Scroll) -> Vec<Bar> {
+    if f.bars == [0.0; 2] {
+        return Vec::new();
+    }
+    let (p, max) = (padding_box(f, x, y), scroll_range(f));
+    let at = f.node.and_then(|n| scroll.elements.get(&n).copied()).unwrap_or_default();
+    let mut out = Vec::new();
+    if f.bars[0] > 0.0 {
+        out.push(Bar::new(f.node, true, Rect::new(p.x1, p.y0, f.bars[0], p.h()), at.1, max.1));
+    }
+    if f.bars[1] > 0.0 {
+        out.push(Bar::new(f.node, false, Rect::new(p.x0, p.y1, p.w(), f.bars[1]), at.0, max.0));
+    }
+    out
+}
+
+/// The right and bottom edges of what a box can scroll to, relative to its
+/// border box.
+pub fn scroll_extent(f: &Fragment) -> (f32, f32) {
+    let mut max = content_extent(f);
+    if !f.style.is_scroll_container() {
+        return max;
+    }
+    // Content in the normal flow keeps its margins and the box's padding.
+    fn margin(f: &Fragment, side: usize) -> f32 {
+        let own = match &f.style.margin[side] {
+            Size::Lp(l) if !l.has_pct() => l.resolve(0.0),
+            _ => 0.0,
+        };
+        let last = f.children.iter().rev().find(|c| in_flow(c));
+        match last {
+            Some(c) if side == BOTTOM && f.style.border(BOTTOM) + f.padding[BOTTOM] == 0.0 && !c.style.display.is_inline_level() && c.y + c.h >= f.h - 0.1 => own.max(margin(c, side)),
+            _ => own,
+        }
+    }
+    fn in_flow(f: &Fragment) -> bool {
+        !f.style.is_out_of_flow() && !f.style.is_floating()
+    }
+    for c in f.children.iter().filter(|c| in_flow(c)) {
+        let boxed = matches!(c.kind, FragmentKind::Box);
+        let side = |i| if boxed { margin(c, i) } else { 0.0 };
+        max.0 = max.0.max(c.x + c.w + side(RIGHT) + f.padding[RIGHT]);
+        max.1 = max.1.max(c.y + c.h + side(BOTTOM) + f.padding[BOTTOM]);
+    }
+    max
+}
+
+/// The furthest a box's content can scroll.
 pub fn scroll_range(f: &Fragment) -> (f32, f32) {
     let p = padding_box(f, 0.0, 0.0);
-    let mut max = content_extent(f);
-    if max.1 > p.y1 {
-        max.1 += f.padding[BOTTOM];
-    }
+    let max = scroll_extent(f);
     ((max.0 - p.x1).max(0.0), (max.1 - p.y1).max(0.0))
 }
 
@@ -319,6 +460,19 @@ impl<'a> Painter<'a> {
         let Some((x, y)) = cx.m.invert().map(|i| i.apply(*px, *py)) else { return };
         if r.contains(x, y) && node.is_some() {
             hit.node = node;
+        }
+    }
+
+    /// Records the box's scroll bar if the probed point is on it.
+    fn probe_bars(&mut self, f: &Fragment, x: f32, y: f32, cx: &Context) {
+        let Target::Probe(px, py, hit) = &mut self.target else { return };
+        if !cx.clip.contains(*px, *py) {
+            return;
+        }
+        let Some((px, py)) = cx.m.invert().map(|i| i.apply(*px, *py)) else { return };
+        if border_box(f, x, y).contains(px, py) {
+            let on = bars_of(f, x, y, self.scene.scroll).into_iter().find(|b| b.track.contains(px, py));
+            hit.bar = on.map(|b| Bar { at: if b.vertical { py - b.track.y0 } else { px - b.track.x0 }, ..b });
         }
     }
 
@@ -557,6 +711,7 @@ impl<'a> Painter<'a> {
         let s = &f.style;
         let r = border_box(f, x, y);
         self.probe(f.node, s, &r, cx);
+        self.probe_bars(f, x, y, cx);
         if !self.drawing() || !s.text.visible || self.stencil {
             return;
         }
@@ -580,6 +735,16 @@ impl<'a> Painter<'a> {
         }
         if !native {
             self.paint_border(f, &r, &corners, cx);
+        }
+        if let Target::Canvas(canvas) = &mut self.target {
+            for b in bars_of(f, x, y, self.scene.scroll) {
+                b.paint(s, canvas, &cx.m, &cx.clip);
+            }
+            if f.bars[0] > 0.0 && f.bars[1] > 0.0 && s.scrollbar.is_none() {
+                let p = padding_box(f, x, y);
+                let corner = Rect::new(p.x1, p.y1, f.bars[0], f.bars[1]);
+                canvas.fill_rect(&corner, &cx.m, &if s.text.dark { [44, 44, 44, 255] } else { [252, 252, 252, 255] }, &cx.clip);
+            }
         }
         if let Some((w, color)) = s.outline.filter(|o| o.0 > 0.0) {
             let o = s.outline_offset;

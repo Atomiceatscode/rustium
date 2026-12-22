@@ -164,7 +164,8 @@ fieldset {
 }
 legend { padding-inline: 2px; width: fit-content; }
 
-iframe { border: 2px inset; width: 300px; height: 150px; }
+iframe:focus-visible { outline: none; }
+iframe { border: 2px inset #eee; width: 300px; height: 150px; }
 video, canvas, object, embed { width: 300px; height: 150px; }
 object, embed { width: auto; height: auto; }
 video { object-fit: contain; background: black; }

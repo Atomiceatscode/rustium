@@ -83,6 +83,9 @@ pub enum PseudoElement {
     After,
     Marker,
     Placeholder,
+    Scrollbar,
+    ScrollbarThumb,
+    ScrollbarTrack,
 }
 
 /// Compound selectors are stored right to left. Each entry carries the
@@ -335,6 +338,9 @@ impl<'a> Parser<'a> {
                     "placeholder" | "-webkit-input-placeholder" | "-moz-placeholder" if double => {
                         Some(PseudoElement::Placeholder)
                     }
+                    "-webkit-scrollbar" if double => Some(PseudoElement::Scrollbar),
+                    "-webkit-scrollbar-thumb" if double => Some(PseudoElement::ScrollbarThumb),
+                    "-webkit-scrollbar-track" if double => Some(PseudoElement::ScrollbarTrack),
                     _ => None,
                 };
                 if let Some(e) = element {

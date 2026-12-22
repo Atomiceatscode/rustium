@@ -80,8 +80,8 @@ pub struct Stylist {
 pub struct StyleTree {
     styles: Vec<Option<Rc<ComputedStyle>>>,
     pseudo: HashMap<(NodeId, PseudoElement), Rc<ComputedStyle>>,
-    /// The page asked for the viewport not to scroll.
-    pub viewport_locked: bool,
+    /// The `overflow` of the viewport.
+    pub overflow: (Overflow, Overflow),
     /// Styles of the root and body before the viewport took parts of them.
     own: Vec<(NodeId, Rc<ComputedStyle>)>,
 }
@@ -96,6 +96,7 @@ impl StyleTree {
         let mut body_style = body.and_then(|b| self.styles[b.0 as usize].take());
         self.own.push((root, root_style.clone()));
         self.own.extend(body.zip(body_style.clone()));
+        let b_bar = body_style.as_ref().and_then(|b| b.scrollbar);
         let r = Rc::make_mut(&mut root_style);
         let b = body_style.as_mut().map(Rc::make_mut);
         if let Some(b) = b {
@@ -110,7 +111,10 @@ impl StyleTree {
                 b.background_color = Some(Color::TRANSPARENT);
             }
         }
-        self.viewport_locked = matches!(r.overflow_y, Overflow::Hidden | Overflow::Clip);
+        self.overflow = (r.overflow_x, r.overflow_y);
+        if let Some(b) = body.filter(|_| r.scrollbar.is_none()).and_then(|_| b_bar) {
+            r.scrollbar = Some(b);
+        }
         (r.overflow_x, r.overflow_y) = (Overflow::Visible, Overflow::Visible);
         self.styles[root.0 as usize] = Some(root_style);
         if let Some(b) = body {
@@ -149,6 +153,11 @@ impl Stylist {
     pub fn set_shadow_sheets(&mut self, roots: &[NodeId], sheets: &[Rc<Stylesheet>]) {
         let rules = Rc::new(Rules::author(sheets, &self.viewport));
         self.shadows.extend(roots.iter().map(|&r| (r, rules.clone())));
+    }
+
+    fn has_scrollbar_rules(&self) -> bool {
+        let all = [&self.author].into_iter().chain(self.shadows.values().map(|r| &**r));
+        all.flat_map(|r| &r.entries).any(|e| e.selector.pseudo == Some(PseudoElement::Scrollbar))
     }
 
     /// Whether any selector contains a simple selector satisfying `f`.
@@ -320,11 +329,27 @@ impl Stylist {
         let Some(root) = doc.document_element() else { return tree };
         let initial = ComputedStyle::default();
         let mut root_size = initial.text.font_size;
+        let bars = self.has_scrollbar_rules();
         // Depth-first without recursion, so deep documents cannot overflow the stack.
         let mut stack = vec![(root, None::<Rc<ComputedStyle>>)];
         while let Some((n, parent)) = stack.pop() {
             let parent_style = parent.as_deref().unwrap_or(&initial);
-            let style = Rc::new(self.compute(doc, n, None, parent_style, root_size, parent.is_none(), ctx, fonts));
+            let mut style = self.compute(doc, n, None, parent_style, root_size, parent.is_none(), ctx, fonts);
+            if bars && (style.is_scroll_container() || parent.is_none() || doc.is_html(n, "body")) {
+                let part = |p| self.compute(doc, n, Some(p), &style, root_size, false, ctx, fonts);
+                let bar = part(PseudoElement::Scrollbar);
+                // Rules that say nothing about the size leave the usual bar.
+                let given = [&bar.width, &bar.height].into_iter().find_map(|s| match s {
+                    crate::values::Size::Lp(l) => Some(l.resolve(0.0)),
+                    _ => None,
+                });
+                if bar.display == Display::None || given.is_some() {
+                    let fill = |p| Some(part(p).background_fill()).filter(|c| c.a != 0);
+                    let width = if bar.display == Display::None { 0.0 } else { given.unwrap_or(0.0) };
+                    style.scrollbar = Some((width, fill(PseudoElement::ScrollbarThumb), fill(PseudoElement::ScrollbarTrack)));
+                }
+            }
+            let style = Rc::new(style);
             if parent.is_none() {
                 root_size = style.text.font_size;
             }

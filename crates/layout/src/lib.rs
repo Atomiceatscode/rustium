@@ -66,6 +66,8 @@ pub struct Fragment {
     pub fixed: bool,
     /// Padding resolved to pixels, for painting replaced content.
     pub padding: [f32; 4],
+    /// Space taken by scroll bars, on the right and at the bottom.
+    pub bars: [f32; 2],
     /// Where the box's own border and background start; table captions sit
     /// above them.
     pub box_top: f32,
@@ -90,11 +92,34 @@ struct Edges {
     margin: [f32; 4],
     border: [f32; 4],
     padding: [f32; 4],
+    /// Scroll bars on the right and at the bottom.
+    bars: [f32; 2],
+}
+
+/// Which boxes have scroll bars, vertical and horizontal.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Scrollbars {
+    /// How wide they usually are.
+    pub size: f32,
+    pub elements: HashMap<NodeId, [bool; 2]>,
 }
 
 impl Edges {
+    /// What surrounds the content on one side.
     fn bp(&self, side: usize) -> f32 {
-        self.border[side] + self.padding[side]
+        let bar = match side {
+            RIGHT => self.bars[0],
+            BOTTOM => self.bars[1],
+            _ => 0.0,
+        };
+        self.border[side] + self.padding[side] + bar
+    }
+    /// Border and padding alone, which `box-sizing` is about.
+    fn box_h(&self) -> f32 {
+        self.bp_h() - self.bars[0]
+    }
+    fn box_v(&self) -> f32 {
+        self.bp_v() - self.bars[1]
     }
     fn bp_h(&self) -> f32 {
         self.bp(LEFT) + self.bp(RIGHT)
@@ -165,6 +190,7 @@ struct Layouter<'a> {
     quirks: bool,
     fonts: &'a mut FontContext,
     images: ImageSizes<'a>,
+    bars: &'a Scrollbars,
     /// Text decorations propagated from block ancestors.
     decorations: Vec<Decoration>,
     /// Shaped inline content, by container.
@@ -182,6 +208,7 @@ pub fn layout_document(
     styles: &StyleTree,
     fonts: &mut FontContext,
     images: ImageSizes,
+    bars: &Scrollbars,
     width: f32,
     height: f32,
 ) -> Option<Fragment> {
@@ -195,6 +222,7 @@ pub fn layout_document(
         quirks,
         fonts,
         images,
+        bars,
         decorations: Vec::new(),
         segments: HashMap::new(),
         measured: HashMap::new(),
@@ -260,6 +288,7 @@ impl Fragment {
             children: Vec::new(),
             fixed: false,
             padding: [0.0; 4],
+            bars: [0.0; 2],
             box_top: 0.0,
             box_bottom: 0.0,
             first_baseline: None,
@@ -370,6 +399,11 @@ impl<'a> Layouter<'a> {
         if self.tree.get(id).kind == BoxKind::Table && s.text.border_collapse {
             e.padding = [0.0; 4];
         }
+        if s.is_scroll_container() && self.bars.size > 0.0 {
+            if let Some(&on) = self.tree.get(id).node.and_then(|n| self.bars.elements.get(&n)) {
+                e.bars = on.map(|on| if on { s.bar_width(self.bars.size) } else { 0.0 });
+            }
+        }
         e
     }
 
@@ -386,7 +420,7 @@ impl<'a> Layouter<'a> {
     fn resolve_width(&mut self, id: BoxId, size: &Size, cbw: f32, avail: f32, e: &Edges) -> Option<f32> {
         Some(match size {
             Size::Auto => return None,
-            Size::Lp(l) => Self::to_border_box(self.style(id), unit(l.resolve(cbw)), e.bp_h()),
+            Size::Lp(l) => Self::to_border_box(self.style(id), unit(l.resolve(cbw)), e.box_h()),
             Size::MinContent => self.intrinsic(id).0,
             Size::MaxContent => self.intrinsic(id).1,
             Size::FitContent => {
@@ -420,7 +454,7 @@ impl<'a> Layouter<'a> {
             None => {
                 let from_ratio = s.aspect_ratio.and_then(|r| {
                     let h = c.height.or_else(|| {
-                        definite(&s.height, c.cbh).map(|h| Self::to_border_box(s, h, e.bp_v()))
+                        definite(&s.height, c.cbh).map(|h| Self::to_border_box(s, h, e.box_v()))
                     })?;
                     Some(unit((h - e.bp_v()).max(0.0) * r) + e.bp_h())
                 });
@@ -451,7 +485,7 @@ impl<'a> Layouter<'a> {
         let s = self.style(id);
         let specified = if c.auto_height { None } else { definite(&s.height, c.cbh) };
         let h = match specified {
-            Some(h) => Self::to_border_box(s, h, e.bp_v()),
+            Some(h) => Self::to_border_box(s, h, e.box_v()),
             None => unit((w - e.bp_h()).max(0.0) / s.aspect_ratio?) + e.bp_v(),
         };
         Some(self.clamp_height(id, h, c.cbh, e))
@@ -460,10 +494,10 @@ impl<'a> Layouter<'a> {
     fn clamp_height(&self, id: BoxId, mut h: f32, cbh: Option<f32>, e: &Edges) -> f32 {
         let s = self.style(id);
         if let Some(max) = definite(&s.max_height, cbh) {
-            h = h.min(Self::to_border_box(s, max, e.bp_v()));
+            h = h.min(Self::to_border_box(s, max, e.box_v()));
         }
         if let Some(min) = definite(&s.min_height, cbh) {
-            h = h.max(Self::to_border_box(s, min, e.bp_v()));
+            h = h.max(Self::to_border_box(s, min, e.box_v()));
         }
         h.max(e.bp_v())
     }
@@ -511,6 +545,7 @@ impl<'a> Layouter<'a> {
             self.decorations = s;
         }
         f.padding = e.padding;
+        f.bars = e.bars;
         f
     }
 
@@ -558,8 +593,10 @@ impl<'a> Layouter<'a> {
 
     /// The automatic content width of a form control.
     fn control_width(&mut self, id: BoxId, control: &ControlSize) -> f32 {
-        const SCROLL_BAR: f32 = 15.0;
         let s = self.style(id);
+        // Room for a scroll bar is kept, unless there is one already.
+        let has = self.bars.size > 0.0 && self.tree.get(id).node.is_some_and(|n| self.bars.elements.get(&n).is_some_and(|b| b[0]));
+        let bar = if s.is_scroll_container() && s.overflow_y != Overflow::Hidden && !has { 15.0 } else { 0.0 };
         let (average, max) = self.fonts.char_widths(&s.text);
         match control {
             ControlSize::Button => self.inline_intrinsic(id).1,
@@ -569,11 +606,11 @@ impl<'a> Layouter<'a> {
                 (cols * average + max - average).ceil()
             }
             ControlSize::Picker => self.inline_intrinsic(id).1 + 38.0,
-            ControlSize::Area { cols, .. } => (cols * average).ceil() + SCROLL_BAR,
+            ControlSize::Area { cols, .. } => (cols * average).ceil() + bar,
             ControlSize::Menu { labels } => {
                 labels.iter().map(|l| self.fonts.shape(l, &s.text).width).fold(0.0, f32::max).ceil()
             }
-            ControlSize::List { .. } => self.block_intrinsic(id).1 + SCROLL_BAR,
+            ControlSize::List { .. } => self.block_intrinsic(id).1 + bar,
         }
     }
 
@@ -636,6 +673,7 @@ impl<'a> Layouter<'a> {
         f.first_baseline = c.first_baseline.map(|b| b + dy);
         f.last_baseline = c.last_baseline.map(|b| b + dy);
         f.padding = e.padding;
+        f.bars = e.bars;
         f.pending = c.pending.into_iter().map(|p| Pending { x: p.x + dx, y: p.y + dy, ..p }).collect();
         if b.style.is_positioned() || b.style.is_transformed() {
             self.resolve_pending(&mut f, e);
@@ -651,7 +689,7 @@ impl<'a> Layouter<'a> {
             .partition(|p| self.style(p.id).position == Position::Fixed && !transformed);
         f.pending = keep;
         let (bl, bt) = (e.border[LEFT], e.border[TOP]);
-        let (cbw, cbh) = (f.w - bl - e.border[RIGHT], f.h - bt - e.border[BOTTOM]);
+        let (cbw, cbh) = (f.w - bl - e.border[RIGHT] - e.bars[0], f.h - bt - e.border[BOTTOM] - e.bars[1]);
         for p in mine {
             let mut a = self.layout_absolute(Pending { x: p.x - bl, y: p.y - bt, ..p }, cbw, cbh);
             a.x += bl;
@@ -746,14 +784,14 @@ impl<'a> Layouter<'a> {
         let css_w = match c.width {
             Width::Exact(w) => Some(w),
             _ => match &s.width {
-                Size::Lp(l) => Some(Self::to_border_box(s, unit(l.resolve(c.cbw)), e.bp_h())),
+                Size::Lp(l) => Some(Self::to_border_box(s, unit(l.resolve(c.cbw)), e.box_h())),
                 _ => None,
             },
         }
         .map(|w| w - e.bp_h());
         let css_h = c
             .height
-            .or_else(|| definite(&s.height, c.cbh).map(|h| Self::to_border_box(s, h, e.bp_v())))
+            .or_else(|| definite(&s.height, c.cbh).map(|h| Self::to_border_box(s, h, e.box_v())))
             .map(|h| h - e.bp_v());
         let (nw, nh) = natural.unwrap_or((0.0, 0.0));
         let (mut w, mut h) = match (css_w, css_h, ratio) {
@@ -829,7 +867,7 @@ impl<'a> Layouter<'a> {
         let e = self.edges(id, 0.0);
         let s: &ComputedStyle = &b.style;
         let fixed = |z: &Size| match z {
-            Size::Lp(l) if !l.has_pct() => Some(Self::to_border_box(s, unit(l.resolve(0.0)), e.bp_h())),
+            Size::Lp(l) if !l.has_pct() => Some(Self::to_border_box(s, unit(l.resolve(0.0)), e.box_h())),
             _ => None,
         };
         let (mut min, mut max) = match fixed(&s.width) {
@@ -897,7 +935,7 @@ impl<'a> Layouter<'a> {
             _ => natural.filter(|n| n.1 > 0.0).map(|n| n.0 / n.1),
         };
         match (definite(&s.height, None), if s.aspect_auto { ratio.or(s.aspect_ratio) } else { s.aspect_ratio.or(ratio) }) {
-            (Some(h), Some(r)) => (Self::to_border_box(s, h, e.bp_v()) - e.bp_v()) * r,
+            (Some(h), Some(r)) => (Self::to_border_box(s, h, e.box_v()) - e.bp_v()) * r,
             _ => natural.map_or(if ratio.is_some() { 300.0 } else { 0.0 }, |n| n.0),
         }
     }

@@ -17,6 +17,9 @@ pub fn run(o: &Options) -> Result<(), String> {
     let (tx, rx) = channel::<Reply>();
     let fetcher = Fetcher::new(move |r| drop(tx.send(r)));
     let env = Shared::new(fetcher);
+    if o.hide_scrollbars || o.full_page {
+        env.scrollbar.set(0.0);
+    }
     env.scripting.set(o.scripting);
     let mut last = 0;
     for url in &o.urls {
@@ -78,7 +81,7 @@ pub fn run(o: &Options) -> Result<(), String> {
                 page.set_viewport(Viewport { height: h.min(16384.0), ..viewport });
                 page.update();
             }
-            screenshot(&mut page, path, o)?;
+            screenshot(&mut page, path)?;
         }
     }
     Ok(())
@@ -130,14 +133,11 @@ fn wait(rx: &Receiver<Reply>, deadline: Instant) -> Option<Reply> {
     rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok()
 }
 
-fn screenshot(page: &mut Page, path: &str, o: &Options) -> Result<(), String> {
+fn screenshot(page: &mut Page, path: &str) -> Result<(), String> {
     let v = page.viewport();
     let (w, h) = ((v.width * v.scale).round() as i32, (v.height * v.scale).round() as i32);
     let mut canvas = Canvas::new(w, h);
     page.paint(&mut canvas);
-    if !o.hide_scrollbars && !o.full_page {
-        crate::ui::draw_scrollbar(page, &mut canvas);
-    }
     let bytes: Vec<u8> = canvas.pixels.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect();
     let mut png = std::io::Cursor::new(Vec::new());
     image::write_buffer_with_format(&mut png, &bytes, w as u32, h as u32, image::ColorType::Rgba8, image::ImageFormat::Png)
