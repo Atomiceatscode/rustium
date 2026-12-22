@@ -39,9 +39,27 @@ pub struct Element {
     /// The image source chosen from `srcset` or `<picture>`, as in
     /// `HTMLImageElement.currentSrc`.
     pub current_src: Option<String>,
+    pub state: ControlState,
+}
+
+/// The state of a form control where it differs from its attributes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ControlState {
+    /// Set once the value has been edited ("dirty value flag").
+    pub value: Option<String>,
+    /// Set once checkedness or selectedness has been changed.
+    pub checked: Option<bool>,
+    pub indeterminate: bool,
 }
 
 impl Element {
+    /// Checkedness of an input, or selectedness of an option.
+    pub fn is_checked(&self) -> bool {
+        self.state.checked.unwrap_or_else(|| {
+            self.attr(if self.name == "option" { "selected" } else { "checked" }).is_some()
+        })
+    }
+
     pub fn attr(&self, name: &str) -> Option<&str> {
         self.attrs.iter().find(|a| a.prefix.is_none() && a.name == name).map(|a| a.value.as_str())
     }
@@ -110,7 +128,7 @@ impl Document {
 
     pub fn create_element(&mut self, ns: Namespace, name: &str, attrs: Vec<Attribute>) -> NodeId {
         let template = (ns == Namespace::Html && name == "template").then(|| self.create(NodeData::Fragment));
-        self.create(NodeData::Element(Element { ns, name: name.to_string(), attrs, template, current_src: None }))
+        self.create(NodeData::Element(Element { ns, name: name.to_string(), attrs, template, current_src: None, state: ControlState::default() }))
     }
 
     pub fn node(&self, id: NodeId) -> &Node {
@@ -140,6 +158,38 @@ impl Document {
     pub fn attr(&self, id: NodeId, name: &str) -> Option<&str> {
         self.element(id).and_then(|e| e.attr(name))
     }
+    /// The current value of an `<input>` or `<textarea>`.
+    pub fn control_value(&self, id: NodeId) -> String {
+        let Some(e) = self.element(id) else { return String::new() };
+        match &e.state.value {
+            Some(v) => v.clone(),
+            None if e.is_html("textarea") => self.text_content(id),
+            None => e.attr("value").unwrap_or("").to_string(),
+        }
+    }
+
+    pub fn is_checked(&self, id: NodeId) -> bool {
+        self.element(id).is_some_and(Element::is_checked)
+    }
+
+    /// The options of a `<select>`, in order.
+    pub fn options(&self, select: NodeId) -> Vec<NodeId> {
+        self.descendants(select).filter(|&o| self.is_html(o, "option")).collect()
+    }
+
+    /// Whether a `<select>` shows its options as a list instead of a menu.
+    pub fn is_list_box(&self, select: NodeId) -> bool {
+        self.attr(select, "multiple").is_some()
+            || self.attr(select, "size").and_then(|s| s.trim().parse::<u32>().ok()).is_some_and(|s| s > 1)
+    }
+
+    /// The option a drop-down `<select>` shows.
+    pub fn selected_option(&self, select: NodeId) -> Option<NodeId> {
+        let options = self.options(select);
+        let chosen = options.iter().rev().copied().find(|&o| self.is_checked(o));
+        chosen.or_else(|| options.iter().copied().find(|&o| self.attr(o, "disabled").is_none()))
+    }
+
     pub fn is_html(&self, id: NodeId, name: &str) -> bool {
         self.element(id).is_some_and(|e| e.is_html(name))
     }

@@ -324,7 +324,7 @@ impl App {
                         tab.history[tab.index].url = r.url.clone();
                         Page::new(reply.load, &r, viewport, fetcher)
                     }
-                    Ok(Payload::Image(_)) => return,
+                    Ok(_) => return,
                     Err(e) => {
                         let html = error_page(&requested, &e);
                         Page::from_html(reply.load, &requested, &html, viewport, fetcher)
@@ -667,6 +667,7 @@ impl App {
             self.dragging = Some(if inside { y - thumb.y0 } else { thumb.h() / 2.0 });
             return self.pointer_moved();
         }
+        p.press(true);
         let action = p.click(x, y, new_tab, &mut self.fonts);
         self.act(action);
     }
@@ -886,7 +887,15 @@ impl ApplicationHandler<Reply> for App {
                 self.pointer_moved();
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button, .. } => self.pressed(button, event_loop),
-            WindowEvent::MouseInput { state: ElementState::Released, .. } => self.dragging = None,
+            WindowEvent::MouseInput { state: ElementState::Released, .. } => {
+                self.dragging = None;
+                if let Some(p) = &mut self.tabs[self.active].page {
+                    p.press(false);
+                    if p.needs_update() {
+                        self.redraw();
+                    }
+                }
+            }
             WindowEvent::MouseWheel { delta, .. } => {
                 let (dx, dy) = match delta {
                     MouseScrollDelta::LineDelta(x, y) => (x * 100.0, y * 100.0),

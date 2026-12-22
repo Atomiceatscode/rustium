@@ -4,7 +4,7 @@
 use crate::hints;
 use crate::media::{self, Viewport};
 use crate::parser::{block_end, parse_declarations, trim, Declaration, Stylesheet};
-use crate::properties::{apply, ApplyContext};
+use crate::properties::{apply, ApplyContext, KEYWORD_SIZES};
 use crate::selector::{MatchContext, PseudoElement, Selector, Simple};
 use crate::style::*;
 use crate::tokenizer::Token;
@@ -14,6 +14,18 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 pub const UA_CSS: &str = include_str!("ua.css");
+
+/// Extra rules for documents in quirks mode (HTML Standard §15.3).
+const QUIRKS_CSS: &str = "
+form { margin-block-end: 1em; }
+table {
+  font-weight: initial; font-style: initial; font-size: initial; line-height: initial; white-space: initial;
+  text-align: initial;
+}
+input:not([type=image i]), textarea { box-sizing: border-box; }
+img[align=left i] { margin-right: 3px; }
+img[align=right i] { margin-left: 3px; }
+";
 
 /// Precedence of a declaration block: origin and importance, cascade layer,
 /// specificity, then order of appearance.
@@ -68,12 +80,9 @@ impl StyleTree {
                 std::mem::swap(&mut r.overflow_y, &mut b.overflow_y);
             }
             if !r.has_background() && b.has_background() {
-                let color = b.background();
+                let color = b.background_fill();
                 r.background_color = Some(color);
-                r.background_image = std::mem::replace(&mut b.background_image, Rc::new([]));
-                r.background_position = b.background_position.clone();
-                r.background_size = b.background_size.clone();
-                r.background_repeat = b.background_repeat.clone();
+                r.background = std::mem::take(&mut b.background);
                 b.background_color = Some(Color::TRANSPARENT);
             }
         }
@@ -95,9 +104,10 @@ impl StyleTree {
 
 impl Stylist {
     /// `author` sheets are in document order, with imports already expanded.
-    pub fn new(author: &[Rc<Stylesheet>], viewport: Viewport) -> Self {
+    pub fn new(author: &[Rc<Stylesheet>], viewport: Viewport, quirks: bool) -> Self {
         thread_local! {
             static UA: Rc<Stylesheet> = Rc::new(Stylesheet::parse(UA_CSS));
+            static QUIRKS: Rc<Stylesheet> = Rc::new(Stylesheet::parse(QUIRKS_CSS));
         }
         let mut s = Stylist {
             entries: Vec::new(),
@@ -108,6 +118,9 @@ impl Stylist {
             viewport,
         };
         s.add(&UA.with(Rc::clone), ORIGIN_UA, &HashMap::new());
+        if quirks {
+            s.add(&QUIRKS.with(Rc::clone), ORIGIN_UA, &HashMap::new());
+        }
         let ranks = layer_ranks(author);
         for sheet in author {
             s.add(sheet, ORIGIN_AUTHOR, &ranks);
@@ -115,9 +128,9 @@ impl Stylist {
         s
     }
 
-    /// Whether any selector depends on the pointer position.
-    pub fn uses_hover(&self) -> bool {
-        self.entries.iter().any(|e| e.selector.uses_hover())
+    /// Whether any selector contains a simple selector satisfying `f`.
+    pub fn uses(&self, f: impl Fn(&Simple) -> bool) -> bool {
+        self.entries.iter().any(|e| e.selector.any(&f))
     }
 
     fn add(&mut self, sheet: &Stylesheet, origin: u8, ranks: &HashMap<Rc<str>, u32>) {
@@ -185,6 +198,14 @@ impl Stylist {
                     tree.pseudo.insert((n, p), Rc::new(ps));
                 }
             }
+            if style.display == Display::ListItem {
+                let ps = self.compute(doc, n, Some(PseudoElement::Marker), &style, root_size, false, ctx);
+                tree.pseudo.insert((n, PseudoElement::Marker), Rc::new(ps));
+            }
+            if doc.is_html(n, "input") || doc.is_html(n, "textarea") {
+                let ps = self.compute(doc, n, Some(PseudoElement::Placeholder), &style, root_size, false, ctx);
+                tree.pseudo.insert((n, PseudoElement::Placeholder), Rc::new(ps));
+            }
             for &c in doc.children(n).iter().rev() {
                 if doc.element(c).is_some() {
                     stack.push((c, Some(style.clone())));
@@ -242,7 +263,7 @@ impl Stylist {
                 matched.push(((ORIGIN_INLINE, 0, 0, 0), parse_declarations(css).into()));
             }
         } else if matched.is_empty() {
-            return ComputedStyle::default();
+            return ComputedStyle::inherit_from(parent);
         }
         // The same rule can match through several selectors; the stable sort
         // leaves its most specific occurrence last.
@@ -261,6 +282,11 @@ impl Stylist {
         let mut s = ComputedStyle::inherit_from(parent);
         self.apply_all(&mut s, &decls, &ApplyContext { parent, root_font_size: root_size, viewport: self.viewport });
         adjust(&mut s, parent, is_root);
+        if s.appearance != Appearance::None {
+            s.restyled = matched.iter().any(|(k, l)| {
+                k.0 != ORIGIN_UA && l.iter().any(|d| d.name.starts_with("border") || d.name.starts_with("background"))
+            });
+        }
         s
     }
 
@@ -292,19 +318,40 @@ impl Stylist {
                 apply(s, &d.name, &[Token::Ident("unset".into())], ctx);
             }
         };
+        // The colour scheme decides what colours mean.
+        for d in decls.iter().filter(|d| &*d.name == "color-scheme") {
+            run(s, d);
+        }
+        if s.text.dark != ctx.parent.text.dark {
+            // `canvastext` is the initial colour.
+            let (from, to) = if s.text.dark { (Color::BLACK, Color::WHITE) } else { (Color::WHITE, Color::BLACK) };
+            if s.text.color == from {
+                s.text_mut().color = to;
+            }
+        }
         // Font size and colour first: other properties are computed from them.
-        let is_early = |d: &Declaration| matches!(&*d.name, "font" | "font-size" | "color" | "all");
+        let is_early = |d: &Declaration| matches!(&*d.name, "font" | "font-size" | "font-family" | "color" | "all");
         for d in decls.iter().filter(|d| is_early(d)) {
             run(s, d);
         }
+        let mono = s.text.is_monospace();
+        match s.text.size_origin {
+            SizeOrigin::Keyword(k) => {
+                let (_, normal, fixed) = KEYWORD_SIZES[k as usize];
+                s.text_mut().font_size = if mono { fixed } else { normal };
+            }
+            SizeOrigin::Relative if mono && !ctx.parent.text.is_monospace() => s.text_mut().font_size *= 13.0 / 16.0,
+            SizeOrigin::Relative if !mono && ctx.parent.text.is_monospace() => s.text_mut().font_size *= 16.0 / 13.0,
+            _ => {}
+        }
         // `font` and `all` run again here so that they reset the longhands
         // declared before them, but not the values settled above.
-        let (size, color) = (s.text.font_size, s.text.color);
+        let (size, origin, color) = (s.text.font_size, s.text.size_origin, s.text.color);
         for d in decls.iter().filter(|d| !matches!(&*d.name, "font-size" | "color") && !d.name.starts_with("--")) {
             run(s, d);
             if s.text.font_size != size || s.text.color != color {
-                s.text_mut().font_size = size;
-                s.text_mut().color = color;
+                let t = s.text_mut();
+                (t.font_size, t.size_origin, t.color) = (size, origin, color);
             }
         }
     }
@@ -425,10 +472,13 @@ fn adjust(s: &mut ComputedStyle, parent: &ComputedStyle, is_root: bool) {
         s.static_inline = s.is_out_of_flow() && s.display.is_inline_level();
         s.display = s.display.blockified();
     }
-    if (s.overflow_x == Overflow::Visible) != (s.overflow_y == Overflow::Visible) {
+    // `visible` and `clip` cannot be combined with scrolling on the other axis.
+    if s.is_scroll_container() {
         for o in [&mut s.overflow_x, &mut s.overflow_y] {
-            if *o == Overflow::Visible {
-                *o = Overflow::Auto;
+            match o {
+                Overflow::Visible => *o = Overflow::Auto,
+                Overflow::Clip => *o = Overflow::Hidden,
+                _ => {}
             }
         }
     }
@@ -441,7 +491,7 @@ mod tests {
 
     fn style(html: &str, css: &str, id: &str) -> ComputedStyle {
         let doc = rustium_html::parse(html, false);
-        let stylist = Stylist::new(&[Rc::new(Stylesheet::parse(css))], Viewport::default());
+        let stylist = Stylist::new(&[Rc::new(Stylesheet::parse(css))], Viewport::default(), false);
         let tree = stylist.style_document(&doc, &MatchContext::default());
         let n = doc.descendants(Document::ROOT).find(|&n| doc.attr(n, "id") == Some(id)).unwrap();
         (**tree.get(n).unwrap()).clone()
@@ -494,7 +544,7 @@ mod tests {
     fn presentational_hints_lose_to_author_rules() {
         let h = "<table width=50% bgcolor=#ff0000 id=x>";
         let s = style(h, "", "x");
-        assert_eq!((s.width.clone(), s.background()), (Size::Lp(Lp::pct(0.5)), RED));
-        assert_eq!(style(h, "*{background:blue}", "x").background(), BLUE);
+        assert_eq!((s.width.clone(), s.background_fill()), (Size::Lp(Lp::pct(0.5)), RED));
+        assert_eq!(style(h, "*{background:blue}", "x").background_fill(), BLUE);
     }
 }

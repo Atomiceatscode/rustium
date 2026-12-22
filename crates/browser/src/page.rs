@@ -1,8 +1,9 @@
 //! A loaded page: its document, resources, layout and interaction state.
 
 use crate::fetcher::{Fetcher, Job, Kind, LoadId, Payload, Reply};
-use crate::{forms, images};
-use rustium_css::style::{Cursor, Image};
+use crate::{forms, images, webfonts::PageFonts};
+use rustium_css::selector::Simple;
+use rustium_css::style::{ContentItem, Cursor, Image};
 use rustium_css::tokenizer::{tokenize, Token};
 use rustium_css::{media, MatchContext, PseudoElement, StyleTree, Stylesheet, Stylist, Viewport};
 use rustium_dom::{Document, NodeId};
@@ -52,6 +53,7 @@ pub struct Page {
     requested: HashMap<String, f32>,
     pending_sheets: usize,
     pending: usize,
+    fonts: PageFonts,
     stylist: Option<Stylist>,
     styles: StyleTree,
     layout: Option<Fragment>,
@@ -60,7 +62,10 @@ pub struct Page {
     pub scroll: Scroll,
     viewport: Viewport,
     hovered: Vec<NodeId>,
+    active: Vec<NodeId>,
     focused: Option<NodeId>,
+    focus_visible: bool,
+    target: Option<NodeId>,
     /// Scroll to the URL's fragment once the page has a layout.
     seek_fragment: bool,
 }
@@ -128,6 +133,7 @@ impl Page {
             requested: HashMap::new(),
             pending_sheets: 0,
             pending: 0,
+            fonts: PageFonts::default(),
             stylist: None,
             styles: StyleTree::default(),
             layout: None,
@@ -136,7 +142,10 @@ impl Page {
             scroll: Scroll::default(),
             viewport,
             hovered: Vec::new(),
+            active: Vec::new(),
             focused: None,
+            focus_visible: false,
+            target: None,
             seek_fragment: url.fragment.is_some(),
         };
         p.collect_sheets(fetcher);
@@ -284,13 +293,15 @@ impl Page {
             let pseudo = |p| self.styles.pseudo(n, p);
             let all = [self.styles.get(n), pseudo(PseudoElement::Before), pseudo(PseudoElement::After)];
             for s in all.into_iter().flatten() {
-                for i in s.background_image.iter() {
-                    if let Image::Url(u) = i {
-                        if !self.requested.contains_key(&**u) {
-                            urls.push(u.clone());
-                        }
-                    }
-                }
+                let layers = s.background.image.iter().chain(s.mask.image.iter()).filter_map(|i| match i {
+                    Image::Url(u) => Some(u),
+                    _ => None,
+                });
+                let content = s.content.iter().flat_map(|c| c.iter()).filter_map(|i| match i {
+                    ContentItem::Url(u) => Some(u),
+                    _ => None,
+                });
+                urls.extend(layers.chain(content).filter(|u| !self.requested.contains_key(&***u)).cloned());
             }
         }
         for u in urls {
@@ -307,8 +318,7 @@ impl Page {
                 if let Ok(Payload::Response(r)) = result {
                     let mime = mime_essence(r.content_type());
                     // Standards mode insists on the right type.
-                    let quirks = self.doc.quirks == rustium_dom::QuirksMode::Quirks;
-                    if mime == "text/css" || mime.is_empty() || quirks {
+                    if mime == "text/css" || mime.is_empty() || self.quirks() {
                         let css = decode_css(&r.body, r.content_type(), None);
                         let resolve = |u: &str| r.url.join(u).map_or_else(|_| u.to_string(), |u| u.to_string());
                         let sheet = Stylesheet::parse_resolving(&css, &resolve);
@@ -322,8 +332,33 @@ impl Page {
                 self.res.add_image(&key, b);
                 self.mark(Dirty::Layout);
             }
+            (Kind::Font(url), result) => {
+                let data = match result {
+                    Ok(Payload::Font(d)) => Some(d),
+                    _ => None,
+                };
+                self.fonts.receive(&url, data);
+                self.mark(Dirty::Layout);
+            }
             _ => {}
         }
+    }
+
+    /// Requests the web fonts the page's text needs.
+    fn collect_fonts(&mut self, restyled: bool, installed: &FontContext, fetcher: &Fetcher) {
+        if restyled {
+            self.fonts.find_needed(&self.doc, &self.styles);
+        }
+        for u in self.fonts.missing(installed) {
+            let sent = self.base.join(&u).is_ok_and(|url| self.request(fetcher, Kind::Font(u.clone()), url, "*/*"));
+            if !sent {
+                self.fonts.receive(&u, None);
+            }
+        }
+    }
+
+    fn quirks(&self) -> bool {
+        self.doc.quirks == rustium_dom::QuirksMode::Quirks
     }
 
     fn mark(&mut self, d: Dirty) {
@@ -347,15 +382,26 @@ impl Page {
             return;
         }
         if self.dirty == Dirty::Sheets || self.stylist.is_none() {
-            self.stylist = Some(Stylist::new(&self.sheets(), self.viewport));
+            let sheets = self.sheets();
+            self.fonts.set_rules(&sheets, &self.viewport);
+            self.stylist = Some(Stylist::new(&sheets, self.viewport, self.quirks()));
         }
-        if self.dirty >= Dirty::Style || self.layout.is_none() {
-            let cx = MatchContext { hovered: self.hovered.clone() };
+        let restyle = self.dirty >= Dirty::Style || self.layout.is_none();
+        if restyle {
+            let cx = MatchContext {
+                hovered: self.hovered.clone(),
+                active: self.active.clone(),
+                focused: self.focused,
+                focus_visible: self.focus_visible,
+                target: self.target,
+            };
             if let Some(s) = &self.stylist {
                 self.styles = s.style_document(&self.doc, &cx);
             }
             self.collect_backgrounds(fetcher);
         }
+        self.collect_fonts(restyle, fonts, fetcher);
+        self.fonts.install(fonts);
         let images = |u: &str| self.res.images.get(u).map(|b| b.size);
         let (w, h) = (self.viewport.width, self.viewport.height);
         self.layout = layout_document(&self.doc, &self.styles, fonts, &images, w, h);
@@ -475,14 +521,21 @@ impl Page {
     }
 
     fn scroll_to_fragment(&mut self) {
-        let Some(f) = &self.url.fragment else { return };
+        let Some(f) = &self.url.fragment.clone() else { return };
         let decoded = String::from_utf8_lossy(&rustium_url::percent_decode(f.as_bytes())).into_owned();
         let doc = &self.doc;
         let find = |id: &str| {
             doc.descendants(Document::ROOT)
                 .find(|&n| doc.attr(n, "id") == Some(id) || (doc.is_html(n, "a") && doc.attr(n, "name") == Some(id)))
         };
-        if let Some(r) = find(f).or_else(|| find(&decoded)).and_then(|n| self.element_rect(n)) {
+        let target = find(f).or_else(|| find(&decoded));
+        if self.target != target {
+            self.target = target;
+            if self.uses(|s| matches!(s, Simple::Target)) {
+                self.mark(Dirty::Style);
+            }
+        }
+        if let Some(r) = target.and_then(|n| self.element_rect(n)) {
             self.scroll_to(self.scroll.page.0, r.y0);
         } else if f.is_empty() || f.eq_ignore_ascii_case("top") {
             self.scroll_to(0.0, 0.0);
@@ -510,7 +563,7 @@ impl Page {
         let chain = self.ancestors(hit.node);
         if chain != self.hovered {
             self.hovered = chain;
-            if self.stylist.as_ref().is_some_and(Stylist::uses_hover) {
+            if self.uses(|s| matches!(s, Simple::Hover)) {
                 self.mark(Dirty::Style);
             }
         }
@@ -518,6 +571,28 @@ impl Page {
         let style = hit.node.and_then(|n| self.styles.get(n));
         let cursor = style.map_or(Cursor::Auto, |s| s.text.cursor);
         (cursor, link)
+    }
+
+    /// Whether the page's styles can depend on what `f` accepts.
+    fn uses(&self, f: impl Fn(&Simple) -> bool) -> bool {
+        self.stylist.as_ref().is_some_and(|s| s.uses(f))
+    }
+
+    /// Updates `:active` when the mouse button goes down or up.
+    pub fn press(&mut self, down: bool) {
+        self.active = if down { self.hovered.clone() } else { Vec::new() };
+        if self.uses(|s| matches!(s, Simple::Active)) {
+            self.mark(Dirty::Style);
+        }
+    }
+
+    fn focus(&mut self, n: Option<NodeId>) {
+        if self.focused != n {
+            self.focused = n;
+            // Mouse clicks show focus only on elements that take text.
+            self.focus_visible = n.is_some();
+            self.mark(Dirty::Style);
+        }
     }
 
     pub fn needs_update(&self) -> bool {
@@ -534,7 +609,6 @@ impl Page {
     pub fn click(&mut self, x: f32, y: f32, new_tab: bool, fonts: &mut FontContext) -> Action {
         let hit = self.hit(x, y, fonts);
         let chain = self.ancestors(hit.node);
-        self.focused = None;
         let control = |doc: &Document, n: NodeId| {
             ["input", "button", "select", "textarea"].iter().any(|t| doc.is_html(n, t))
         };
@@ -546,8 +620,9 @@ impl Page {
             };
         }
         if let Some(n) = target {
-            if forms::is_text_field(&self.doc, n) {
-                self.focused = Some(n);
+            let field = forms::is_text_field(&self.doc, n);
+            self.focus(field.then_some(n));
+            if field {
                 return Action::None;
             }
             return match forms::activate(&mut self.doc, n) {
@@ -559,6 +634,7 @@ impl Page {
                 forms::Activation::Nothing => Action::None,
             };
         }
+        self.focus(None);
         if let Some(url) = self.link_at(&chain) {
             if url.scheme == "javascript" || (url.scheme == "file" && self.url.scheme != "file") {
                 return Action::None;
@@ -624,7 +700,7 @@ impl Page {
     }
 
     pub fn blur(&mut self) {
-        self.focused = None;
+        self.focus(None);
     }
 
     /// The address of the page's icon.

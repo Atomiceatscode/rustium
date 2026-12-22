@@ -12,7 +12,7 @@ fn boxes(html: &str) -> Vec<(String, [f32; 4])> {
         .map(|n| Rc::new(rustium_css::Stylesheet::parse(&doc.text_content(n))))
         .collect();
     let vp = Viewport { width: 800.0, height: 600.0, scale: 1.0, dark: false };
-    let styles = Stylist::new(&sheets, vp).style_document(&doc, &MatchContext::default());
+    let styles = Stylist::new(&sheets, vp, false).style_document(&doc, &MatchContext::default());
     let images = |url: &str| (url == "a.png").then_some((100.0, 50.0));
     let page = layout_document(&doc, &styles, &mut FontContext::new(), &images, 800.0, 600.0).unwrap();
     let mut out = Vec::new();

@@ -122,7 +122,7 @@ impl Bounds {
     pub fn intersect(&self, o: &Bounds) -> Bounds {
         Bounds { x0: self.x0.max(o.x0), y0: self.y0.max(o.y0), x1: self.x1.min(o.x1), y1: self.y1.min(o.y1) }
     }
-    fn around(r: &Rect) -> Bounds {
+    pub(crate) fn around(r: &Rect) -> Bounds {
         // Limits keep the conversion and later arithmetic in range.
         let c = |v: f32| v.clamp(-1e8, 1e8);
         Bounds {
@@ -739,6 +739,21 @@ impl Canvas {
         let d = r.map(&Matrix::scale(scale, scale));
         let d = Rect { x0: d.x0.round(), y0: d.y0.round(), x1: d.x1.round().max(d.x0.round() + 1.0), y1: d.y1.round() };
         self.fill_rect(&d, &Matrix::IDENTITY, &color, &clip);
+    }
+
+    /// Scales this layer by the alpha of another of the same size.
+    pub fn multiply_alpha(&mut self, mask: &Canvas) {
+        debug_assert_eq!(self.pixels.len(), mask.pixels.len());
+        for (d, m) in self.pixels.iter_mut().zip(&mask.pixels) {
+            if m[3] != 255 {
+                *d = d.map(|v| ((v as u32 * m[3] as u32 + 127) / 255) as u8);
+            }
+        }
+    }
+
+    /// The alpha channel as a mask.
+    pub fn alpha_mask(&self) -> Mask {
+        Mask { bounds: self.bounds(), data: self.pixels.iter().map(|p| p[3]).collect() }
     }
 
     /// Composites a layer with uniform opacity.

@@ -10,11 +10,13 @@ mod fonts;
 mod grid;
 mod inline;
 mod table;
+pub mod woff;
 
-pub use boxes::{BoxId, BoxKind, BoxNode, BoxTree, Replaced};
-pub use fonts::{FaceId, FontContext, FontMetrics, Glyph, ShapedText};
+pub use boxes::{BoxId, BoxKind, BoxNode, BoxTree, Replaced, Shape};
+pub use fonts::{face_distance, FaceId, FontContext, FontMetrics, Glyph, ShapedText, WebFont, WebFontSource};
 pub use rustybuzz::ttf_parser::OutlineBuilder;
 
+use boxes::ControlSize;
 use rustium_css::style::*;
 use rustium_css::{Color, ComputedStyle, Lp, Size, StyleTree};
 use rustium_dom::{Document, NodeId};
@@ -44,6 +46,8 @@ pub enum FragmentKind {
     Inline { left: bool, right: bool },
     Text(TextRun),
     Replaced(Replaced),
+    /// A list marker that is not text.
+    Shape(Shape),
 }
 
 #[derive(Clone, Debug)]
@@ -301,6 +305,12 @@ impl<'a> Layouter<'a> {
             e.padding[i] = s.padding[i].resolve(cbw).max(0.0);
             e.border[i] = s.border(i);
         }
+        // Menus keep their text clear of the arrow.
+        if s.appearance == Appearance::Select {
+            for (p, own) in e.padding.iter_mut().zip([1.0, 16.0, 1.0, 4.0]) {
+                *p += own;
+            }
+        }
         // Cells in a collapsed table have no spacing; table boxes themselves
         // have no padding in that mode.
         if self.tree.get(id).kind == BoxKind::Table && s.text.border_collapse {
@@ -436,12 +446,78 @@ impl<'a> Layouter<'a> {
                 }
             }
         };
+        if let Some(l) = b.legend {
+            self.add_legend(l, &mut f, &e);
+        }
         self.decorations.truncate(depth);
         if let Some(s) = saved {
             self.decorations = s;
         }
         f.padding = e.padding;
         f
+    }
+
+    /// Places a legend over the top border of its fieldset, moving everything
+    /// else down to make room (HTML Standard §15.3.13).
+    fn add_legend(&mut self, legend: BoxId, f: &mut Fragment, e: &Edges) {
+        let cw = (f.w - e.bp_h()).max(0.0);
+        let mut l = self.layout(legend, Constraint::new(cw, None, Width::Shrink(cw)));
+        let le = self.edges(legend, cw);
+        let outer = l.h + le.margin_v();
+        let shift = (outer - e.border[TOP]).max(0.0);
+        for c in &mut f.children {
+            c.y += shift;
+        }
+        for p in &mut f.pending {
+            p.y += shift;
+        }
+        f.first_baseline = f.first_baseline.map(|b| b + shift);
+        f.last_baseline = f.last_baseline.map(|b| b + shift);
+        f.h += shift;
+        f.box_top = shift / 2.0;
+        let free = cw - l.w - le.margin_h();
+        l.x = e.bp(LEFT)
+            + le.margin[LEFT]
+            + match self.style(legend).text.text_align {
+                TextAlign::BlockCenter => free / 2.0,
+                TextAlign::BlockRight => free,
+                _ => 0.0,
+            };
+        l.y = le.margin[TOP] + ((e.border[TOP] - outer) / 2.0).max(0.0);
+        let pending = l.take_pending();
+        f.pending.extend(pending);
+        f.children.insert(0, l);
+    }
+
+    /// The automatic content height of a form control.
+    fn control_height(&mut self, s: &ComputedStyle, control: &ControlSize, content: f32) -> f32 {
+        let line = self.line_height(s);
+        match control {
+            ControlSize::Button | ControlSize::Field { .. } | ControlSize::Picker | ControlSize::Menu { .. } => content.max(line),
+            ControlSize::Area { rows, .. } => rows * line,
+            ControlSize::List { rows } => rows * (line + 2.0),
+        }
+    }
+
+    /// The automatic content width of a form control.
+    fn control_width(&mut self, id: BoxId, control: &ControlSize) -> f32 {
+        const SCROLL_BAR: f32 = 15.0;
+        let s = self.style(id);
+        let (average, max) = self.fonts.char_widths(&s.text);
+        match control {
+            ControlSize::Button => self.inline_intrinsic(id).1,
+            ControlSize::Field { cols } => {
+                // Chrome uses whole pixels for the default control font.
+                let average = if (average / s.text.font_size - 0.5).abs() < 0.001 { average.round() } else { average };
+                (cols * average + max - average).ceil()
+            }
+            ControlSize::Picker => self.inline_intrinsic(id).1 + 38.0,
+            ControlSize::Area { cols, .. } => (cols * average).ceil() + SCROLL_BAR,
+            ControlSize::Menu { labels } => {
+                labels.iter().map(|l| self.fonts.shape(l, &s.text).width).fold(0.0, f32::max).ceil()
+            }
+            ControlSize::List { .. } => self.block_intrinsic(id).1 + SCROLL_BAR,
+        }
     }
 
     /// Finds the size a box would have, without keeping its layout.
@@ -482,6 +558,9 @@ impl<'a> Layouter<'a> {
         e: &Edges,
     ) -> Fragment {
         let b = self.tree.get(id);
+        if let Some(control) = &b.control {
+            c.height = self.control_height(&b.style, control, c.height);
+        }
         let h = definite_h.unwrap_or_else(|| self.clamp_height(id, c.height + e.bp_v(), cx.cbh, e));
         if b.marker.is_some() {
             self.add_marker(id, &mut c);
@@ -501,7 +580,7 @@ impl<'a> Layouter<'a> {
         f.last_baseline = c.last_baseline.map(|b| b + dy);
         f.padding = e.padding;
         f.pending = c.pending.into_iter().map(|p| Pending { x: p.x + dx, y: p.y + dy, ..p }).collect();
-        if b.style.is_positioned() || !b.style.transform.is_empty() {
+        if b.style.is_positioned() || b.style.is_transformed() {
             self.resolve_pending(&mut f, e);
         }
         f
@@ -509,7 +588,7 @@ impl<'a> Layouter<'a> {
 
     /// Positions pending absolute boxes against this fragment's padding box.
     fn resolve_pending(&mut self, f: &mut Fragment, e: &Edges) {
-        let transformed = !f.style.transform.is_empty();
+        let transformed = f.style.is_transformed();
         let (keep, mine): (Vec<_>, Vec<_>) = std::mem::take(&mut f.pending)
             .into_iter()
             .partition(|p| self.style(p.id).position == Position::Fixed && !transformed);
@@ -718,7 +797,11 @@ impl<'a> Layouter<'a> {
     fn content_intrinsic(&mut self, id: BoxId) -> (f32, f32) {
         let b = self.tree.get(id);
         let e = self.edges(id, 0.0);
-        let (lo, hi) = match &b.kind {
+        if let Some(control) = &b.control {
+            let w = self.control_width(id, control) + e.bp_h();
+            return (w, w);
+        }
+        let (mut lo, mut hi) = match &b.kind {
             BoxKind::Replaced(r) => {
                 let full = self.replaced_natural_width(id, r, &e);
                 // Images limited by a percentage can shrink to nothing.
@@ -732,6 +815,10 @@ impl<'a> Layouter<'a> {
             BoxKind::Table => self.table_intrinsic(id),
             _ => self.inline_intrinsic(id),
         };
+        if let Some(l) = b.legend {
+            let (a, b) = self.outer_intrinsic(l);
+            (lo, hi) = (lo.max(a), hi.max(b));
+        }
         (lo + e.bp_h(), hi.max(lo) + e.bp_h())
     }
 

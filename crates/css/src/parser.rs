@@ -31,12 +31,42 @@ pub struct Import {
     pub layer: Option<Rc<str>>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum FontSource {
+    Url(Rc<str>),
+    /// The name of an installed font.
+    Local(Rc<str>),
+}
+
+/// An `@font-face` rule.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FontFace {
+    /// Lowercased, for matching.
+    pub family: Rc<str>,
+    pub sources: Vec<FontSource>,
+    pub weight: (u16, u16),
+    pub italic: bool,
+    /// Code points covered; empty means all of them.
+    pub ranges: Vec<(u32, u32)>,
+    pub media: Vec<Rc<[Token]>>,
+}
+
+/// A `@keyframes` rule: declarations by position from 0 to 1.
+#[derive(Clone, Debug)]
+pub struct Keyframes {
+    pub name: Rc<str>,
+    pub frames: Vec<(f32, Rc<[Declaration]>)>,
+    pub media: Vec<Rc<[Token]>>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Stylesheet {
     pub rules: Vec<StyleRule>,
     pub imports: Vec<Import>,
     /// Layer names in order of first appearance.
     pub layers: Vec<Rc<str>>,
+    pub fonts: Vec<FontFace>,
+    pub keyframes: Vec<Keyframes>,
 }
 
 #[derive(Clone, Default)]
@@ -76,6 +106,8 @@ impl Stylesheet {
         let mut s = self.clone();
         if !media.is_empty() {
             s.rules.iter_mut().for_each(|r| r.media.insert(0, media.clone()));
+            s.fonts.iter_mut().for_each(|f| f.media.insert(0, media.clone()));
+            s.keyframes.iter_mut().for_each(|k| k.media.insert(0, media.clone()));
         }
         if let Some(outer) = layer {
             let inside = |l: &Rc<str>| Rc::from(format!("{outer}.{l}"));
@@ -159,8 +191,13 @@ impl Stylesheet {
                     self.imports.push(Import { url: url.clone(), media: rest.into(), layer });
                 }
             }
-            // @scope is approximated by its unscoped contents; the rest
-            // (@font-face, @keyframes, @container, ...) is not supported yet.
+            "font-face" if has_block => self.fonts.extend(font_face(body, ctx)),
+            "keyframes" | "-webkit-keyframes" if has_block => {
+                if let [Token::Ident(n) | Token::String(n)] = prelude {
+                    self.keyframes.push(Keyframes { name: n.clone(), frames: keyframes(body), media: ctx.media.clone() });
+                }
+            }
+            // @scope, @container and the rest are not supported yet.
             _ => {}
         }
         end + 1
@@ -233,13 +270,147 @@ impl Stylesheet {
     }
 }
 
+fn keyframes(body: &[Token]) -> Vec<(f32, Rc<[Declaration]>)> {
+    let mut frames = Vec::new();
+    let mut i = 0;
+    while i < body.len() {
+        let open = find_top_level(body, i, |t| *t == Token::OpenCurly);
+        let end = block_end(body, open);
+        if open >= body.len() {
+            break;
+        }
+        let d: Rc<[Declaration]> = declaration_list(&body[open + 1..end]).into();
+        for at in selector::split_commas(&body[i..open]) {
+            let at = match trim(at) {
+                [Token::Percentage(p)] if (0.0..=100.0).contains(p) => p / 100.0,
+                [t] if t.is_ident("from") => 0.0,
+                [t] if t.is_ident("to") => 1.0,
+                _ => continue,
+            };
+            frames.push((at, d.clone()));
+        }
+        i = end + 1;
+    }
+    frames.sort_by(|a, b| a.0.total_cmp(&b.0));
+    frames
+}
+
+fn font_face(body: &[Token], ctx: &Context) -> Option<FontFace> {
+    let mut f = FontFace {
+        family: "".into(),
+        sources: Vec::new(),
+        weight: (400, 400),
+        italic: false,
+        ranges: Vec::new(),
+        media: ctx.media.clone(),
+    };
+    for d in declaration_list(body) {
+        let v: Vec<&Token> = d.value.iter().filter(|t| **t != Token::Whitespace).collect();
+        match &*d.name {
+            "font-family" => {
+                let words = v.iter().filter_map(|t| match t {
+                    Token::Ident(s) | Token::String(s) => Some(s.to_ascii_lowercase()),
+                    _ => None,
+                });
+                f.family = words.collect::<Vec<_>>().join(" ").into();
+            }
+            "font-weight" => {
+                let mut w = v.iter().filter_map(|t| match t {
+                    Token::Number(n) => Some(*n as u16),
+                    t if t.is_ident("bold") => Some(700),
+                    t if t.is_ident("normal") => Some(400),
+                    _ => None,
+                });
+                if let Some(a) = w.next() {
+                    let b = w.next().unwrap_or(a);
+                    f.weight = (a.min(b), a.max(b));
+                }
+            }
+            "font-style" => f.italic = v.first().is_some_and(|t| t.is_ident("italic") || t.is_ident("oblique")),
+            "unicode-range" => f.ranges = unicode_ranges(&d.value),
+            "src" => {
+                // A later `src` replaces an earlier one, unless nothing in it is usable.
+                let sources: Vec<FontSource> =
+                    selector::split_commas(&d.value).into_iter().filter_map(|p| font_source(trim(p))).collect();
+                if !sources.is_empty() {
+                    f.sources = sources;
+                }
+            }
+            _ => {}
+        }
+    }
+    (!f.family.is_empty() && !f.sources.is_empty()).then_some(f)
+}
+
+fn font_source(t: &[Token]) -> Option<FontSource> {
+    let (source, used) = match t {
+        [Token::Url(u), ..] => (FontSource::Url(u.clone()), 1),
+        [Token::Function(f), ..] => {
+            let end = block_end(t, 0);
+            let words: Vec<String> = t[1..end.min(t.len())]
+                .iter()
+                .filter_map(|t| match t {
+                    Token::String(s) | Token::Ident(s) => Some(s.to_string()),
+                    _ => None,
+                })
+                .collect();
+            let v: Rc<str> = words.join(" ").into();
+            match &*f.to_ascii_lowercase() {
+                "url" => (FontSource::Url(v), end + 1),
+                "local" => (FontSource::Local(v), end + 1),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    // Skip formats that cannot be decoded.
+    let mut rest = t.get(used..).unwrap_or(&[]).iter();
+    let known = |s: &str| {
+        let s = s.to_ascii_lowercase();
+        ["woff", "truetype", "opentype"].iter().any(|k| s.starts_with(k))
+    };
+    while let Some(t) = rest.next() {
+        if matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("format")) {
+            let format = rest.find_map(|t| match t {
+                Token::String(s) | Token::Ident(s) => Some(s),
+                _ => None,
+            })?;
+            return known(format).then_some(source);
+        }
+    }
+    let path = match &source {
+        FontSource::Url(u) => u.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase(),
+        FontSource::Local(_) => return Some(source),
+    };
+    (!path.ends_with(".eot") && !path.ends_with(".svg")).then_some(source)
+}
+
+/// Parses `unicode-range`, which the tokenizer leaves as raw identifiers.
+fn unicode_ranges(t: &[Token]) -> Vec<(u32, u32)> {
+    let hex = |s: &str| u32::from_str_radix(s.trim(), 16).ok();
+    t.iter()
+        .filter_map(|t| {
+            let Token::Ident(r) = t else { return None };
+            let r = r.strip_prefix(['u', 'U'])?.strip_prefix('+')?;
+            if r.contains('?') {
+                return Some((hex(&r.replace('?', "0"))?, hex(&r.replace('?', "f"))?));
+            }
+            let (a, b) = r.split_once('-').unwrap_or((r, r));
+            Some((hex(a)?, hex(b)?))
+        })
+        .collect()
+}
+
 /// Parses the contents of a `style` attribute.
 pub fn parse_declarations(css: &str) -> Vec<Declaration> {
-    let t = tokenize(css);
+    declaration_list(&tokenize(css))
+}
+
+fn declaration_list(t: &[Token]) -> Vec<Declaration> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < t.len() {
-        let stop = find_top_level(&t, i, |t| *t == Token::Semicolon);
+        let stop = find_top_level(t, i, |t| *t == Token::Semicolon);
         out.extend(declaration(&t[i..stop]));
         i = stop + 1;
     }
@@ -342,6 +513,21 @@ mod tests {
         assert_eq!(s.rules[4].layer.as_deref(), Some("theme"));
         assert_eq!(s.rules[4].media.len(), 1);
         assert!(s.rules[4].declarations[0].important);
+    }
+
+    #[test]
+    fn font_faces_and_keyframes() {
+        let s = Stylesheet::parse(
+            "@font-face{font-family:'My Font';src:url(a.eot);src:url(a.eot?#x) format('embedded-opentype'),
+             url(a.woff2) format('woff2'),local(Arial);font-weight:100 900;unicode-range:U+0000-00FF, u+2E80-2EFF,U+4??;}
+             @keyframes spin{from{top:0}50%,60%{top:1px}to{top:2px}} u+a{x:y}",
+        );
+        let f = &s.fonts[0];
+        assert_eq!((&*f.family, f.weight), ("my font", (100, 900)));
+        assert_eq!(f.sources, [FontSource::Url("a.woff2".into()), FontSource::Local("Arial".into())]);
+        assert_eq!(f.ranges, [(0, 0xff), (0x2e80, 0x2eff), (0x400, 0x4ff)]);
+        assert_eq!(s.keyframes[0].frames.iter().map(|f| f.0).collect::<Vec<_>>(), [0.0, 0.5, 0.6, 1.0]);
+        assert_eq!(s.rules.len(), 1);
     }
 
     #[test]

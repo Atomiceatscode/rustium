@@ -1671,6 +1671,8 @@ dependencies = [
 name = "rustium-layout"
 version = "0.1.0"
 dependencies = [
+ "brotli",
+ "flate2",
  "fontdb",
  "rustium-css",
  "rustium-dom",

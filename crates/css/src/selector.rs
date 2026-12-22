@@ -46,6 +46,16 @@ pub enum Simple {
     Is(Rc<[Selector]>),
     Where(Rc<[Selector]>),
     Has(Rc<[(Combinator, Selector)]>),
+    Active,
+    Focus,
+    FocusVisible,
+    FocusWithin,
+    Target,
+    Indeterminate,
+    PlaceholderShown,
+    Required,
+    ReadWrite,
+    Open,
     /// A valid pseudo-class whose state this engine never enters.
     Never,
 }
@@ -54,6 +64,8 @@ pub enum Simple {
 pub enum PseudoElement {
     Before,
     After,
+    Marker,
+    Placeholder,
 }
 
 /// Compound selectors are stored right to left. Each entry carries the
@@ -69,6 +81,14 @@ pub struct Selector {
 pub struct MatchContext {
     /// Hovered elements, from the innermost to the root.
     pub hovered: Vec<NodeId>,
+    /// Elements being pressed, from the innermost to the root.
+    pub active: Vec<NodeId>,
+    pub focused: Option<NodeId>,
+    /// Focus should be shown, because it came from the keyboard or the
+    /// element takes text.
+    pub focus_visible: bool,
+    /// The element the URL's fragment points at.
+    pub target: Option<NodeId>,
 }
 
 fn pack(a: u32, b: u32, c: u32) -> u32 {
@@ -280,6 +300,10 @@ impl<'a> Parser<'a> {
                 let element = match name.as_str() {
                     "before" => Some(PseudoElement::Before),
                     "after" => Some(PseudoElement::After),
+                    "marker" if double => Some(PseudoElement::Marker),
+                    "placeholder" | "-webkit-input-placeholder" | "-moz-placeholder" if double => {
+                        Some(PseudoElement::Placeholder)
+                    }
                     _ => None,
                 };
                 if let Some(e) = element {
@@ -294,6 +318,7 @@ impl<'a> Parser<'a> {
                     return Some(());
                 }
                 *spec += pack(0, 1, 0);
+                let not = |s| Simple::Not(Rc::from([Selector { compounds: vec![(vec![s], Combinator::Descendant)], pseudo: None, specificity: 0 }]));
                 let nth = |a, b, from_end, of_type| Simple::Nth { a, b, from_end, of_type };
                 match name.as_str() {
                     "root" | "host" | "scope" => out.push(Simple::Root),
@@ -310,10 +335,20 @@ impl<'a> Parser<'a> {
                     "last-of-type" => out.push(nth(0, 1, true, true)),
                     "only-of-type" => out.push(Simple::OnlyOfType),
                     "defined" => {}
-                    "visited" | "active" | "focus" | "focus-within" | "focus-visible" | "target" | "indeterminate"
-                    | "default" | "valid" | "invalid" | "user-valid" | "user-invalid" | "required" | "optional"
-                    | "read-only" | "read-write" | "placeholder-shown" | "autofill" | "fullscreen" | "modal"
-                    | "popover-open" | "open" | "in-range" | "out-of-range" | "playing" | "paused" => {
+                    "active" => out.push(Simple::Active),
+                    "focus" => out.push(Simple::Focus),
+                    "focus-visible" => out.push(Simple::FocusVisible),
+                    "focus-within" => out.push(Simple::FocusWithin),
+                    "target" => out.push(Simple::Target),
+                    "indeterminate" => out.push(Simple::Indeterminate),
+                    "placeholder-shown" => out.push(Simple::PlaceholderShown),
+                    "required" => out.push(Simple::Required),
+                    "optional" => out.extend([Simple::Enabled, not(Simple::Required)]),
+                    "read-write" => out.push(Simple::ReadWrite),
+                    "read-only" => out.push(not(Simple::ReadWrite)),
+                    "open" | "popover-open" => out.push(Simple::Open),
+                    "visited" | "default" | "valid" | "invalid" | "user-valid" | "user-invalid" | "autofill"
+                    | "fullscreen" | "modal" | "in-range" | "out-of-range" | "playing" | "paused" => {
                         out.push(Simple::Never)
                     }
                     _ => return None,
@@ -473,15 +508,15 @@ fn parent_element(doc: &Document, n: NodeId) -> Option<NodeId> {
 }
 
 impl Selector {
-    pub fn uses_hover(&self) -> bool {
-        fn simple(s: &Simple) -> bool {
-            match s {
-                Simple::Hover => true,
-                Simple::Is(l) | Simple::Not(l) | Simple::Where(l) => l.iter().any(Selector::uses_hover),
+    /// Whether any simple selector, however deeply nested, satisfies `f`.
+    pub fn any(&self, f: &dyn Fn(&Simple) -> bool) -> bool {
+        self.compounds.iter().flat_map(|c| &c.0).any(|s| {
+            f(s) || match s {
+                Simple::Is(l) | Simple::Not(l) | Simple::Where(l) => l.iter().any(|s| s.any(f)),
+                Simple::Has(l) => l.iter().any(|(_, s)| s.any(f)),
                 _ => false,
             }
-        }
-        self.compounds.iter().any(|c| c.0.iter().any(simple))
+        })
     }
 
     pub fn matches(&self, doc: &Document, n: NodeId, ctx: &MatchContext) -> bool {
@@ -548,11 +583,37 @@ fn matches_simple(s: &Simple, doc: &Document, n: NodeId, e: &Element, ctx: &Matc
             _ => true,
         }),
         Simple::Link => is_link(e),
-        Simple::Checked => {
-            (e.is_html("input") && e.attr("checked").is_some()) || (e.is_html("option") && e.attr("selected").is_some())
+        Simple::Checked => match e.name.as_str() {
+            "input" => {
+                let ty = e.attr("type").unwrap_or("");
+                e.is_checked() && (ty.eq_ignore_ascii_case("checkbox") || ty.eq_ignore_ascii_case("radio"))
+            }
+            "option" => {
+                e.is_checked() || {
+                    let select = std::iter::successors(doc.parent(n), |&p| doc.parent(p)).find(|&p| doc.is_html(p, "select"));
+                    select.is_some_and(|s| !doc.is_list_box(s) && doc.selected_option(s) == Some(n))
+                }
+            }
+            _ => false,
+        },
+        Simple::Active => ctx.active.contains(&n),
+        Simple::Focus => ctx.focused == Some(n),
+        Simple::FocusVisible => ctx.focus_visible && ctx.focused == Some(n),
+        Simple::FocusWithin => ctx.focused.is_some_and(|f| std::iter::successors(Some(f), |&p| doc.parent(p)).any(|p| p == n)),
+        Simple::Target => ctx.target == Some(n),
+        Simple::Indeterminate => e.state.indeterminate || (e.is_html("progress") && e.attr("value").is_none()),
+        Simple::PlaceholderShown => {
+            (e.is_html("input") || e.is_html("textarea")) && e.attr("placeholder").is_some() && doc.control_value(n).is_empty()
         }
-        Simple::Enabled => is_form_control(e) && e.attr("disabled").is_none(),
-        Simple::Disabled => is_form_control(e) && e.attr("disabled").is_some(),
+        Simple::Required => is_form_control(e) && e.attr("required").is_some(),
+        Simple::ReadWrite => {
+            let editable = e.attr("contenteditable").is_some_and(|v| !v.eq_ignore_ascii_case("false"));
+            let field = e.is_html("textarea") || (e.is_html("input") && !is_push_control(e));
+            editable || (field && e.attr("readonly").is_none() && e.attr("disabled").is_none())
+        }
+        Simple::Open => matches!(e.name.as_str(), "details" | "dialog") && e.attr("open").is_some(),
+        Simple::Enabled => is_form_control(e) && !is_disabled(doc, n),
+        Simple::Disabled => is_form_control(e) && is_disabled(doc, n),
         Simple::Hover => ctx.hovered.contains(&n),
         Simple::Nth { a, b, from_end, of_type } => {
             let i = sibling_index(doc, n, e, *from_end, *of_type) - b;
@@ -621,6 +682,36 @@ fn is_form_control(e: &Element) -> bool {
             e.name.as_str(),
             "button" | "input" | "select" | "textarea" | "optgroup" | "option" | "fieldset"
         )
+}
+
+/// Inputs that do not take text.
+fn is_push_control(e: &Element) -> bool {
+    let ty = e.attr("type").unwrap_or("text").to_ascii_lowercase();
+    matches!(
+        ty.as_str(),
+        "checkbox" | "radio" | "submit" | "reset" | "button" | "image" | "hidden" | "file" | "range" | "color"
+    )
+}
+
+/// Disabled directly, or by a surrounding fieldset (except in its legend).
+pub fn is_disabled(doc: &Document, n: NodeId) -> bool {
+    if doc.attr(n, "disabled").is_some() {
+        return true;
+    }
+    let mut child = n;
+    while let Some(p) = doc.parent(child) {
+        if doc.is_html(p, "fieldset") && doc.attr(p, "disabled").is_some() {
+            let legend = doc.children(p).iter().copied().find(|&c| doc.is_html(c, "legend"));
+            if legend != Some(child) {
+                return true;
+            }
+        }
+        if doc.is_html(p, "optgroup") && doc.is_html(n, "option") && doc.attr(p, "disabled").is_some() {
+            return true;
+        }
+        child = p;
+    }
+    false
 }
 
 /// 1-based position among element siblings.

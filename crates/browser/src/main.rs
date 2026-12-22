@@ -10,6 +10,7 @@ mod headless;
 mod images;
 mod page;
 mod ui;
+mod webfonts;
 
 use rustium_url::Url;
 use std::process::ExitCode;

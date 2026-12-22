@@ -1,6 +1,6 @@
 //! Form controls: editing, toggling and submission (HTML Standard §4.10).
 
-use rustium_dom::{Attribute, Document, NodeData, NodeId};
+use rustium_dom::{Attribute, Document, NodeId};
 use rustium_net::Request;
 use rustium_url::Url;
 
@@ -17,7 +17,14 @@ fn input_type(doc: &Document, n: NodeId) -> String {
 }
 
 fn disabled(doc: &Document, n: NodeId) -> bool {
-    doc.attr(n, "disabled").is_some()
+    rustium_css::selector::is_disabled(doc, n)
+}
+
+fn set_checked(doc: &mut Document, n: NodeId, on: bool) {
+    if let Some(e) = doc.element_mut(n) {
+        e.state.checked = Some(on);
+        e.state.indeterminate = false;
+    }
 }
 
 /// Whether typing into the element changes its value.
@@ -34,21 +41,13 @@ pub fn is_text_field(doc: &Document, n: NodeId) -> bool {
 }
 
 pub fn value(doc: &Document, n: NodeId) -> String {
-    if doc.is_html(n, "textarea") {
-        return doc.text_content(n);
-    }
-    doc.attr(n, "value").unwrap_or("").to_string()
+    doc.control_value(n)
 }
 
 pub fn set_value(doc: &mut Document, n: NodeId, v: &str) {
-    if !doc.is_html(n, "textarea") {
-        return set_attr(doc, n, "value", Some(v));
+    if let Some(e) = doc.element_mut(n) {
+        e.state.value = Some(v.to_string());
     }
-    for c in doc.children(n).to_vec() {
-        doc.detach(c);
-    }
-    let t = doc.create(NodeData::Text(v.to_string()));
-    doc.append(n, t);
 }
 
 pub fn form_of(doc: &Document, n: NodeId) -> Option<NodeId> {
@@ -89,8 +88,8 @@ pub fn activate(doc: &mut Document, n: NodeId) -> Activation {
     match ty.as_str() {
         "submit" | "image" => Activation::Submit(n),
         "checkbox" => {
-            let on = doc.attr(n, "checked").is_some();
-            set_attr(doc, n, "checked", (!on).then_some(""));
+            let on = doc.is_checked(n);
+            set_checked(doc, n, !on);
             Activation::Changed
         }
         "radio" => {
@@ -101,34 +100,25 @@ pub fn activate(doc: &mut Document, n: NodeId) -> Activation {
                 .filter(|&o| doc.attr(o, "name") == name.as_deref() && form_of(doc, o) == form)
                 .collect();
             for o in group {
-                set_attr(doc, o, "checked", None);
+                set_checked(doc, o, false);
             }
-            set_attr(doc, n, "checked", Some(""));
+            set_checked(doc, n, true);
             Activation::Changed
         }
         _ => Activation::Nothing,
     }
 }
 
-fn options(doc: &Document, select: NodeId) -> Vec<NodeId> {
-    doc.descendants(select).filter(|&o| doc.is_html(o, "option")).collect()
-}
-
-fn selected_index(doc: &Document, options: &[NodeId]) -> Option<usize> {
-    let chosen = options.iter().rposition(|&o| doc.attr(o, "selected").is_some());
-    chosen.or_else(|| options.iter().position(|&o| !disabled(doc, o)))
-}
-
 /// Without popup menus, clicking a select moves to its next option.
 fn cycle_select(doc: &mut Document, select: NodeId) {
-    let options = options(doc, select);
-    let Some(cur) = selected_index(doc, &options) else { return };
+    let options = doc.options(select);
+    let Some(cur) = doc.selected_option(select).and_then(|s| options.iter().position(|&o| o == s)) else { return };
     let next = (1..=options.len()).map(|i| (cur + i) % options.len()).find(|&i| !disabled(doc, options[i]));
     for &o in &options {
-        set_attr(doc, o, "selected", None);
+        set_checked(doc, o, false);
     }
     if let Some(i) = next {
-        set_attr(doc, options[i], "selected", Some(""));
+        set_checked(doc, options[i], true);
     }
 }
 
@@ -147,11 +137,10 @@ fn entries(doc: &Document, form: NodeId, submitter: Option<NodeId>) -> Vec<(Stri
         let mut push = |v: String| out.push((name.to_string(), v));
         match e.name.as_str() {
             "select" => {
-                let options = options(doc, n);
                 let chosen: Vec<NodeId> = if e.attr("multiple").is_some() {
-                    options.into_iter().filter(|&o| doc.attr(o, "selected").is_some()).collect()
+                    doc.options(n).into_iter().filter(|&o| doc.is_checked(o)).collect()
                 } else {
-                    selected_index(doc, &options).map(|i| options[i]).into_iter().collect()
+                    doc.selected_option(n).into_iter().collect()
                 };
                 for o in chosen {
                     let text = || doc.text_content(o).split_ascii_whitespace().collect::<Vec<_>>().join(" ");
@@ -163,7 +152,7 @@ fn entries(doc: &Document, form: NodeId, submitter: Option<NodeId>) -> Vec<(Stri
             "button" => {}
             _ => match input_type(doc, n).as_str() {
                 "checkbox" | "radio" => {
-                    if e.attr("checked").is_some() {
+                    if e.is_checked() {
                         push(e.attr("value").unwrap_or("on").to_string());
                     }
                 }

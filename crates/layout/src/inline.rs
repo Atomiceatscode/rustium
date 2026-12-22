@@ -28,11 +28,14 @@ enum Kind {
     Atomic(BoxId),
     Float(BoxId),
     Abs(BoxId),
+    /// A list marker shape inside the text.
+    Marker(Rc<Marker>, Shape),
     /// A forced break.
     Break,
 }
 
 enum Flat {
+    Marker(Rc<Marker>, Shape),
     Open(BoxId),
     Close(BoxId),
     Text(BoxId, usize, usize),
@@ -193,9 +196,13 @@ impl Layouter<'_> {
         let b = tree.get(id);
         let mut f = Flattener { text: String::new(), items: Vec::new(), after_space: true, column: 0 };
         if let Some(m) = b.marker.as_ref().filter(|_| b.style.text.list_style_inside) {
-            f.text.push_str(m);
-            f.text.push('\u{a0}');
-            f.items.push(Flat::Text(id, 0, f.text.len()));
+            match &m.content {
+                MarkerContent::Text(t) => {
+                    f.text.push_str(t);
+                    f.items.push(Flat::Text(id, 0, f.text.len()));
+                }
+                MarkerContent::Shape(s) => f.items.push(Flat::Marker(m.clone(), *s)),
+            }
         }
         f.add_children(tree, id);
 
@@ -212,6 +219,10 @@ impl Layouter<'_> {
                 Flat::Float(c) => out.push(plain(Kind::Float(c))),
                 Flat::Abs(c) => out.push(plain(Kind::Abs(c))),
                 Flat::Break => out.push(plain(Kind::Break)),
+                Flat::Marker(m, s) => {
+                    let width = self.shape_metrics(s, &m.style).advance;
+                    out.push(Segment { width, ..plain(Kind::Marker(m, s)) });
+                }
                 Flat::Atomic(c, at, wrap) => {
                     out.push(Segment { breakable: wrap && allowed[at + '\u{fffc}'.len_utf8()], ..plain(Kind::Atomic(c)) })
                 }
@@ -257,6 +268,8 @@ impl Layouter<'_> {
         };
         let (mut min, mut max) = (0.0f32, 0.0f32);
         let (mut run, mut line, mut floats) = (indent, indent, 0.0f32);
+        // Spaces count only once something follows them on the line.
+        let mut hanging = 0.0;
         for s in segs.iter() {
             let (lo, hi) = match s.kind {
                 Kind::Open(b) | Kind::Close(b) => {
@@ -265,7 +278,7 @@ impl Layouter<'_> {
                     let w = e.margin[side] + e.bp(side);
                     (w, w)
                 }
-                Kind::Text(..) => (s.width, s.width),
+                Kind::Text(..) | Kind::Marker(..) => (s.width, s.width),
                 Kind::Atomic(b) => self.outer_intrinsic(b),
                 Kind::Float(b) => {
                     let (lo, hi) = self.outer_intrinsic(b);
@@ -276,15 +289,18 @@ impl Layouter<'_> {
                 }
                 Kind::Abs(_) => continue,
                 Kind::Break => {
-                    (run, line, floats) = (0.0, 0.0, 0.0);
+                    (run, line, floats, hanging) = (0.0, 0.0, 0.0, 0.0);
                     continue;
                 }
             };
+            if hi != 0.0 || s.space != 0.0 {
+                line += std::mem::take(&mut hanging);
+            }
             run += lo;
             line += hi;
             min = min.max(run);
             max = max.max(line + floats);
-            line += s.space;
+            hanging += s.space;
             run = if s.breakable { 0.0 } else { run + s.space };
         }
         (min, max)
@@ -343,7 +359,7 @@ impl Layouter<'_> {
                             }
                         }
                     }
-                    Kind::Text(..) | Kind::Atomic(_) => {
+                    Kind::Text(..) | Kind::Atomic(_) | Kind::Marker(..) => {
                         let w = match s.kind {
                             Kind::Atomic(b) => {
                                 let e = self.edges(b, cw);
@@ -478,7 +494,11 @@ impl Layouter<'_> {
         let ascent = match b.kind {
             BoxKind::Replaced(_) => None,
             BoxKind::Flex | BoxKind::Grid | BoxKind::Table => f.first_baseline,
-            _ if s.clips() && !b.center_content => None,
+            _ if matches!(s.appearance, Appearance::Checkbox | Appearance::Radio) => {
+                // The bottom border edge, whatever the margin.
+                return self.place_at(p, s, h, f.h + e.margin[TOP], groups);
+            }
+            _ if s.is_scroll_container() && !b.center_content => None,
             _ if b.center_content && f.last_baseline.is_none() && s.text.white_space == WhiteSpace::Pre => {
                 // Empty text fields align as though they contained text.
                 let m = self.fonts.metrics(&s.text);
@@ -487,6 +507,11 @@ impl Layouter<'_> {
             _ => f.last_baseline,
         }
         .map_or(h, |a| a + e.margin[TOP]);
+        self.place_at(p, s, h, ascent, groups)
+    }
+
+    /// Aligns a box of height `h` whose baseline is `ascent` below its top.
+    fn place_at(&mut self, p: Level, s: &ComputedStyle, h: f32, ascent: f32, groups: &mut Vec<Group>) -> (usize, f32) {
         let top = match &s.vertical_align {
             VerticalAlign::Baseline => p.baseline - ascent,
             VerticalAlign::Sub => p.baseline - ascent + p.font_size * 0.2,
@@ -554,7 +579,7 @@ impl Layouter<'_> {
                     empty &= w == 0.0;
                     levels.pop();
                 }
-                Kind::Text(..) => {
+                Kind::Text(..) | Kind::Marker(..) => {
                     empty = false;
                     used += s.width;
                     if Some(i) != last {
@@ -667,6 +692,14 @@ impl Layouter<'_> {
                         self.push_text(*b, &shaped, x, v, width, &mut stack, out);
                     }
                     x += w;
+                }
+                Kind::Marker(m, shape) => {
+                    let g = self.shape_metrics(*shape, &m.style);
+                    let mut f = Fragment::new(m.style.clone(), self.tree.get(id).node, g.w, g.h);
+                    (f.x, f.y) = (x, v - g.rise);
+                    f.kind = FragmentKind::Shape(*shape);
+                    attach(f, &mut stack, out, cw, ch);
+                    x += s.width;
                 }
                 Kind::Atomic(b) => {
                     let e = self.edges(*b, cw);

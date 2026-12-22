@@ -5,6 +5,7 @@ use rustium_css::style::*;
 use rustium_css::{ComputedStyle, PseudoElement, StyleTree};
 use rustium_dom::{Document, Element, Namespace, NodeData, NodeId};
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -35,14 +36,56 @@ pub enum Replaced {
     Placeholder,
 }
 
+/// Simple shapes the engine draws itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    Disc,
+    Circle,
+    Square,
+    /// Triangles pointing down and right.
+    Open,
+    Closed,
+}
+
+/// A list item's marker.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MarkerContent {
+    Text(Rc<str>),
+    Shape(Shape),
+}
+
+#[derive(Clone, Debug)]
+pub struct Marker {
+    pub content: MarkerContent,
+    pub style: Rc<ComputedStyle>,
+}
+
+/// Form controls whose automatic size does not come from their content.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ControlSize {
+    /// A button made with `<input>`, as wide as its label.
+    Button,
+    /// A single-line field this many characters wide.
+    Field { cols: f32 },
+    /// A date or time field, with room for its picker button.
+    Picker,
+    Area { cols: f32, rows: f32 },
+    /// A drop-down menu, as wide as its widest label.
+    Menu { labels: Vec<Rc<str>> },
+    List { rows: f32 },
+}
+
 #[derive(Clone, Debug)]
 pub struct BoxNode {
     pub kind: BoxKind,
     pub style: Rc<ComputedStyle>,
     pub node: Option<NodeId>,
     pub children: Vec<BoxId>,
-    /// List marker text, drawn outside the box unless `inside`.
-    pub marker: Option<Rc<str>>,
+    /// List marker, drawn outside the box unless `inside`.
+    pub marker: Option<Rc<Marker>>,
+    pub control: Option<Rc<ControlSize>>,
+    /// The `<legend>` that interrupts a fieldset's border.
+    pub legend: Option<BoxId>,
     /// Table cell spans, from the DOM.
     pub colspan: u32,
     pub rowspan: u32,
@@ -70,7 +113,8 @@ impl BoxTree {
 
     pub fn build(doc: &Document, styles: &StyleTree) -> Option<(BoxTree, BoxId)> {
         let root = doc.document_element()?;
-        let mut b = Builder { doc, styles, tree: BoxTree::default() };
+        let mut b =
+            Builder { doc, styles, tree: BoxTree::default(), counters: HashMap::new(), quote_depth: 0 };
         let mut out = Vec::new();
         b.element(root, &mut out, 0);
         let root = *out.first()?;
@@ -82,6 +126,15 @@ struct Builder<'a> {
     doc: &'a Document,
     styles: &'a StyleTree,
     tree: BoxTree,
+    counters: HashMap<Rc<str>, Vec<Counter>>,
+    quote_depth: usize,
+}
+
+/// One nested instance of a counter (CSS Lists 3 §4).
+struct Counter {
+    /// Depth of the element that created it.
+    depth: usize,
+    value: i32,
 }
 
 fn node(kind: BoxKind, style: Rc<ComputedStyle>, node: Option<NodeId>, children: Vec<BoxId>) -> BoxNode {
@@ -91,6 +144,8 @@ fn node(kind: BoxKind, style: Rc<ComputedStyle>, node: Option<NodeId>, children:
         node,
         children,
         marker: None,
+        control: None,
+        legend: None,
         colspan: 1,
         rowspan: 1,
         center_content: false,
@@ -136,6 +191,7 @@ impl Builder<'_> {
         if style.display == Display::None || depth > MAX_DEPTH {
             return;
         }
+        self.count(&style, depth);
         if e.is_html("br") {
             out.push(self.tree.push(node(BoxKind::LineBreak, style, Some(n), Vec::new())));
             return;
@@ -149,19 +205,44 @@ impl Builder<'_> {
             return;
         }
         let mut kids = Vec::new();
-        if !self.form_control(n, e, &style, &mut kids) {
-            self.pseudo(n, e, PseudoElement::Before, &mut kids);
+        let mut legend = None;
+        let control = self.form_control(n, e, &style, &mut kids);
+        if control.is_none() {
+            self.pseudo(n, PseudoElement::Before, &mut kids, depth + 1);
+            // A closed <details> shows only its first summary.
+            let closed = e.is_html("details") && e.attr("open").is_none();
+            let summary = self.doc.children(n).iter().copied().find(|&c| self.doc.is_html(c, "summary"));
             for &c in self.doc.children(n) {
+                if closed && Some(c) != summary {
+                    continue;
+                }
                 match &self.doc.node(c).data {
                     NodeData::Text(t) => self.text(t, &style, Some(c), &mut kids),
                     NodeData::Element(_) => self.element(c, &mut kids, depth + 1),
                     _ => {}
                 }
             }
-            self.pseudo(n, e, PseudoElement::After, &mut kids);
+            self.pseudo(n, PseudoElement::After, &mut kids, depth + 1);
+        }
+        if e.is_html("fieldset") {
+            let is_legend = |&k: &BoxId| {
+                let b = self.tree.get(k);
+                b.node.is_some_and(|m| self.doc.is_html(m, "legend"))
+                    && !matches!(b.kind, BoxKind::Text(_))
+                    && !b.style.is_floating()
+                    && !b.style.is_out_of_flow()
+            };
+            legend = kids.iter().position(is_legend).map(|i| kids.remove(i));
         }
         let marker = (style.display == Display::ListItem).then(|| self.marker(n, &style)).flatten();
+        self.leave(depth);
+        let is_box = !matches!(style.display, Display::Inline | Display::Contents);
         self.finish(style, Some(n), kids, marker, out);
+        if is_box {
+            let b = &mut self.tree.nodes[out.last().expect("every box was just added").0 as usize];
+            b.control = control.flatten().map(Rc::new);
+            b.legend = legend;
+        }
     }
 
     /// Creates the box for an element or pseudo-element from its children.
@@ -170,7 +251,7 @@ impl Builder<'_> {
         style: Rc<ComputedStyle>,
         n: Option<NodeId>,
         mut kids: Vec<BoxId>,
-        marker: Option<Rc<str>>,
+        marker: Option<Rc<Marker>>,
         out: &mut Vec<BoxId>,
     ) {
         match style.display {
@@ -245,7 +326,9 @@ impl Builder<'_> {
             let span = |a| self.doc.attr(n, a).and_then(|v| v.trim().parse::<u32>().ok());
             b.colspan = span("colspan").unwrap_or(1).clamp(1, 1000);
             b.rowspan = span("rowspan").unwrap_or(1).clamp(1, 65534);
-            b.center_content = self.doc.is_html(n, "button") || self.doc.is_html(n, "input");
+            b.center_content = self.doc.is_html(n, "button")
+                || self.doc.is_html(n, "input")
+                || (self.doc.is_html(n, "select") && !self.doc.is_list_box(n));
         }
         b.marker = marker;
         out.push(self.tree.push(b));
@@ -406,41 +489,113 @@ impl Builder<'_> {
         out
     }
 
-    fn pseudo(&mut self, n: NodeId, e: &Element, which: PseudoElement, out: &mut Vec<BoxId>) {
+    /// Applies an element's counter properties. Counters live until the
+    /// parent of the element that created them ends.
+    fn count(&mut self, s: &ComputedStyle, depth: usize) {
+        if s.counter_reset.is_empty() && s.counter_increment.is_empty() && s.counter_set.is_empty() {
+            return;
+        }
+        for (name, v) in s.counter_reset.iter() {
+            let c = self.counters.entry(name.clone()).or_default();
+            // Replaces a counter created by an earlier sibling.
+            while c.last().is_some_and(|c| c.depth >= depth) {
+                c.pop();
+            }
+            c.push(Counter { depth, value: *v });
+        }
+        for (list, add) in [(&s.counter_increment, true), (&s.counter_set, false)] {
+            for (name, v) in list.iter() {
+                let c = self.counters.entry(name.clone()).or_default();
+                if c.is_empty() {
+                    c.push(Counter { depth, value: 0 });
+                }
+                if let Some(c) = c.last_mut() {
+                    c.value = if add { c.value.saturating_add(*v) } else { *v };
+                }
+            }
+        }
+    }
+
+    /// Drops the counters created by the children of an element.
+    fn leave(&mut self, depth: usize) {
+        for c in self.counters.values_mut() {
+            while c.last().is_some_and(|c| c.depth > depth) {
+                c.pop();
+            }
+        }
+    }
+
+    fn pseudo(&mut self, n: NodeId, which: PseudoElement, out: &mut Vec<BoxId>, depth: usize) {
         let Some(style) = self.styles.pseudo(n, which).cloned() else { return };
-        let text: String = style
-            .content
-            .iter()
-            .flat_map(|c| c.iter())
-            .map(|c| match c {
-                ContentItem::Text(t) => t.to_string(),
-                ContentItem::Attr(a) => e.attr(a).unwrap_or("").to_string(),
-                ContentItem::Counter(_) => String::new(),
-            })
-            .collect();
+        self.count(&style, depth);
         let mut kids = Vec::new();
+        let mut text = String::new();
+        for item in style.content.clone().iter().flat_map(|c| c.iter()) {
+            if let ContentItem::Url(u) = item {
+                self.text(&std::mem::take(&mut text), &style, None, &mut kids);
+                let image = Replaced::Image { url: u.clone(), alt: "".into() };
+                let s = Rc::new(ComputedStyle::inherit_from(&style));
+                kids.push(self.tree.push(node(BoxKind::Replaced(image), s, None, Vec::new())));
+            } else {
+                self.content_text(item, Some(n), &style, &mut text);
+            }
+        }
         self.text(&text, &style, None, &mut kids);
         self.finish(style, None, kids, None, out);
     }
 
-    fn marker(&self, n: NodeId, style: &ComputedStyle) -> Option<Rc<str>> {
-        let ty = style.text.list_style_type;
-        let fixed = match ty {
-            ListStyle::None => return None,
-            ListStyle::Disc if self.doc.is_html(n, "summary") => {
-                let open = self.doc.parent(n).is_some_and(|p| self.doc.attr(p, "open").is_some());
-                Some(if open { "\u{25be}" } else { "\u{25b8}" })
+    /// Appends the text of one item of a `content` property.
+    fn content_text(&mut self, item: &ContentItem, n: Option<NodeId>, s: &ComputedStyle, out: &mut String) {
+        match item {
+            ContentItem::Text(t) => out.push_str(t),
+            ContentItem::Attr(a) => out.push_str(n.and_then(|n| self.doc.attr(n, a)).unwrap_or("")),
+            ContentItem::Counter { name, join, style } => {
+                let values: Vec<i32> = self.counters.get(name).map_or(vec![0], |c| c.iter().map(|c| c.value).collect());
+                let text = |v: &i32| match style {
+                    ListStyle::None => String::new(),
+                    ListStyle::Disc => "\u{2022}".into(),
+                    ListStyle::Circle => "\u{25e6}".into(),
+                    ListStyle::Square => "\u{25aa}".into(),
+                    ty => counter_text(*v, *ty),
+                };
+                match join {
+                    Some(j) => out.push_str(&values.iter().map(text).collect::<Vec<_>>().join(j)),
+                    None => out.push_str(&values.last().map(text).unwrap_or_else(|| text(&0))),
+                }
             }
-            ListStyle::Disc => Some("\u{2022}"),
-            ListStyle::Circle => Some("\u{25e6}"),
-            ListStyle::Square => Some("\u{25aa}"),
-            _ => None,
-        };
-        if let Some(f) = fixed {
-            return Some(f.into());
+            ContentItem::OpenQuote => {
+                out.push_str(&quote(s, self.quote_depth, false));
+                self.quote_depth += 1;
+            }
+            ContentItem::CloseQuote => {
+                self.quote_depth = self.quote_depth.saturating_sub(1);
+                out.push_str(&quote(s, self.quote_depth, true));
+            }
+            ContentItem::NoOpenQuote => self.quote_depth += 1,
+            ContentItem::NoCloseQuote => self.quote_depth = self.quote_depth.saturating_sub(1),
+            ContentItem::Url(_) => {}
         }
-        let v = self.ordinal(n);
-        Some(format!("{}.", counter_text(v, ty)).into())
+    }
+
+    fn marker(&mut self, n: NodeId, style: &Rc<ComputedStyle>) -> Option<Rc<Marker>> {
+        let style = self.styles.pseudo(n, PseudoElement::Marker).unwrap_or(style).clone();
+        let own_text = style.content.clone().map(|c| {
+            let mut t = String::new();
+            c.iter().for_each(|i| self.content_text(i, Some(n), &style, &mut t));
+            t
+        });
+        let shape = |s| MarkerContent::Shape(s);
+        let content = match (own_text, style.text.list_style_type) {
+            (Some(t), _) => MarkerContent::Text(t.into()),
+            (_, ListStyle::None) => return None,
+            (_, ListStyle::Disc) => shape(Shape::Disc),
+            (_, ListStyle::Circle) => shape(Shape::Circle),
+            (_, ListStyle::Square) => shape(Shape::Square),
+            (_, ListStyle::DisclosureOpen) => shape(Shape::Open),
+            (_, ListStyle::DisclosureClosed) => shape(Shape::Closed),
+            (_, ty) => MarkerContent::Text(format!("{}. ", counter_text(self.ordinal(n), ty)).into()),
+        };
+        Some(Rc::new(Marker { content, style }))
     }
 
     /// The ordinal value of a list item (HTML Standard §4.4.8).
@@ -462,67 +617,118 @@ impl Builder<'_> {
         1
     }
 
-    /// Generates the visible text of form controls. Returns false for
-    /// elements whose DOM children should be rendered instead.
-    fn form_control(&mut self, n: NodeId, e: &Element, style: &Rc<ComputedStyle>, out: &mut Vec<BoxId>) -> bool {
+    /// Generates the content of form controls and says how they are sized.
+    /// `None` means that the element's DOM children should be rendered.
+    fn form_control(
+        &mut self,
+        n: NodeId,
+        e: &Element,
+        style: &Rc<ComputedStyle>,
+        out: &mut Vec<BoxId>,
+    ) -> Option<Option<ControlSize>> {
         if e.ns != Namespace::Html {
-            return false;
+            return None;
         }
-        let placeholder = |b: &mut Self, out: &mut Vec<BoxId>| {
-            let mut s = ComputedStyle::clone(style);
-            s.text_mut().color = rustium_css::Color::rgb(0x75, 0x75, 0x75);
-            b.text(e.attr("placeholder").unwrap_or(""), &Rc::new(s), None, out);
+        let number = |a, default: f32| {
+            e.attr(a).and_then(|v| v.trim().parse::<u32>().ok()).filter(|v| *v > 0).map_or(default, |v| v as f32)
         };
         match e.name.as_str() {
             "input" => {
                 let ty = e.attr("type").unwrap_or("text").to_ascii_lowercase();
-                let value = e.attr("value");
-                let checked = e.attr("checked").is_some();
-                match ty.as_str() {
-                    "checkbox" if checked => self.text("\u{2713}", style, None, out),
-                    "radio" if checked => self.text("\u{25cf}", style, None, out),
-                    "checkbox" | "radio" | "range" | "color" | "image" => {}
-                    "submit" => self.text(value.unwrap_or("Submit"), style, None, out),
-                    "reset" => self.text(value.unwrap_or("Reset"), style, None, out),
-                    "button" => self.text(value.unwrap_or(""), style, None, out),
-                    "file" => self.text("Choose File  No file chosen", style, None, out),
-                    "password" => {
-                        let dots = "\u{2022}".repeat(value.unwrap_or("").chars().count());
-                        self.text(&dots, style, None, out);
+                let label = |default: &str| e.attr("value").unwrap_or(default).to_string();
+                let button = match ty.as_str() {
+                    "checkbox" | "radio" | "range" | "color" | "image" => return Some(None),
+                    "submit" => Some(label("Submit")),
+                    "reset" => Some(label("Reset")),
+                    "button" => Some(label("")),
+                    "file" => {
+                        self.file_input(style, out);
+                        return Some(None);
                     }
-                    _ => match value {
-                        Some(v) if !v.is_empty() => self.text(v, style, None, out),
-                        _ => placeholder(self, out),
-                    },
+                    _ => None,
+                };
+                if let Some(label) = button {
+                    self.text(&label, style, None, out);
+                    return Some(Some(ControlSize::Button));
                 }
-                true
+                let mut value = self.doc.control_value(n);
+                if ty == "password" {
+                    value = "\u{2022}".repeat(value.chars().count());
+                }
+                let blank = match ty.as_str() {
+                    "date" => "mm/dd/yyyy",
+                    "time" => "--:-- --",
+                    "month" => "--------- ----",
+                    "week" => "Week --, ----",
+                    "datetime-local" => "mm/dd/yyyy --:-- --",
+                    _ => "",
+                };
+                if !blank.is_empty() {
+                    self.text(if value.is_empty() { blank } else { &value }, style, None, out);
+                    return Some(Some(ControlSize::Picker));
+                }
+                if value.is_empty() {
+                    self.placeholder(n, e, out);
+                } else {
+                    self.text(&value, style, None, out);
+                }
+                Some(Some(ControlSize::Field { cols: number("size", 20.0) }))
             }
             "textarea" => {
-                let t = self.doc.text_content(n);
+                let t = self.doc.control_value(n);
                 if t.is_empty() {
-                    placeholder(self, out);
+                    self.placeholder(n, e, out);
                 } else {
                     self.text(&t, style, None, out);
                 }
-                true
+                Some(Some(ControlSize::Area { cols: number("cols", 20.0), rows: number("rows", 2.0) }))
+            }
+            "select" if self.doc.is_list_box(n) => {
+                for &c in self.doc.children(n) {
+                    self.element(c, out, 0);
+                }
+                Some(Some(ControlSize::List { rows: number("size", 4.0) }))
             }
             "select" => {
-                let option = selected_option(self.doc, n);
-                let label = option.map(|o| match self.doc.attr(o, "label") {
-                    Some(l) => l.to_string(),
-                    None => self.doc.text_content(o).split_ascii_whitespace().collect::<Vec<_>>().join(" "),
-                });
-                self.text(label.as_deref().unwrap_or(" "), style, None, out);
-                true
+                let label = |o: NodeId| -> Rc<str> {
+                    match self.doc.attr(o, "label") {
+                        Some(l) => l.into(),
+                        None => self.doc.text_content(o).split_ascii_whitespace().collect::<Vec<_>>().join(" ").into(),
+                    }
+                };
+                let shown = self.doc.selected_option(n).map(label);
+                let mut labels: Vec<Rc<str>> = self.doc.options(n).into_iter().map(label).collect();
+                labels.sort();
+                labels.dedup();
+                self.text(shown.as_deref().unwrap_or(""), style, None, out);
+                Some(Some(ControlSize::Menu { labels }))
             }
-            _ => false,
+            "progress" | "meter" => Some(None),
+            _ => None,
         }
     }
-}
 
-fn selected_option(doc: &Document, select: NodeId) -> Option<NodeId> {
-    let options = || doc.descendants(select).filter(|&n| doc.is_html(n, "option"));
-    options().filter(|&o| doc.attr(o, "selected").is_some()).last().or_else(|| options().next())
+    fn placeholder(&mut self, n: NodeId, e: &Element, out: &mut Vec<BoxId>) {
+        if let (Some(t), Some(s)) = (e.attr("placeholder"), self.styles.pseudo(n, PseudoElement::Placeholder).cloned()) {
+            self.text(t, &s, None, out);
+        }
+    }
+
+    /// A file input: a button followed by the name of the chosen file.
+    fn file_input(&mut self, style: &Rc<ComputedStyle>, out: &mut Vec<BoxId>) {
+        let mut b = ComputedStyle::inherit_from(style);
+        b.display = Display::InlineBlock;
+        b.padding = [1.0, 6.0, 1.0, 6.0].map(rustium_css::Lp::px);
+        b.border_width = [2.0; 4];
+        b.border_style = [BorderStyle::Outset; 4];
+        b.margin[RIGHT] = rustium_css::Size::Lp(rustium_css::Lp::px(4.0));
+        b.appearance = Appearance::Button;
+        let b = Rc::new(b);
+        let mut label = Vec::new();
+        self.text("Choose File", &b, None, &mut label);
+        self.finish(b, None, label, None, out);
+        self.text("No file chosen", style, None, out);
+    }
 }
 
 fn replaced(e: &Element) -> Option<Replaced> {
@@ -547,6 +753,17 @@ fn replaced(e: &Element) -> Option<Replaced> {
         }),
         "video" | "canvas" | "iframe" | "embed" => Some(Replaced::Placeholder),
         _ => None,
+    }
+}
+
+/// A quotation mark for the given nesting depth.
+fn quote(s: &ComputedStyle, depth: usize, close: bool) -> Rc<str> {
+    match &s.text.quotes {
+        Some(q) => match q.get(depth.min(q.len().saturating_sub(1))) {
+            Some((a, b)) => if close { b.clone() } else { a.clone() },
+            None => "".into(),
+        },
+        None => [["\u{201c}", "\u{201d}"], ["\u{2018}", "\u{2019}"]][depth.min(1)][close as usize].into(),
     }
 }
 

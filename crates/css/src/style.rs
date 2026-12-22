@@ -101,6 +101,8 @@ pub enum ListStyle {
     Disc,
     Circle,
     Square,
+    DisclosureOpen,
+    DisclosureClosed,
     Decimal,
     DecimalLeadingZero,
     LowerAlpha,
@@ -152,12 +154,42 @@ pub enum SvgPaint {
     Url(Rc<str>),
 }
 
+/// Which built-in control an element looks like (`appearance`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Appearance {
+    #[default]
+    None,
+    TextField,
+    Button,
+    Select,
+    /// A list box: a `<select>` showing several rows.
+    ListBox,
+    Checkbox,
+    Radio,
+    Range,
+    Progress,
+    Meter,
+    Color,
+}
+
+/// Where a font size came from. Sizes that trace back to a keyword are
+/// smaller in monospace fonts, as in every major browser.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SizeOrigin {
+    /// Index into the size keywords, `medium` being 3.
+    Keyword(u8),
+    /// Relative to a keyword size.
+    Relative,
+    Absolute,
+}
+
 /// Inherited properties.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextStyle {
     pub color: Color,
     pub font_family: Rc<[Rc<str>]>,
     pub font_size: f32,
+    pub size_origin: SizeOrigin,
     pub font_weight: u16,
     pub italic: bool,
     pub line_height: LineHeight,
@@ -168,6 +200,11 @@ pub struct TextStyle {
     pub break_words: bool,
     pub letter_spacing: f32,
     pub word_spacing: f32,
+    pub shadow: Rc<[Shadow]>,
+    /// Pairs of quotation marks by nesting depth. `None` is `auto`.
+    pub quotes: Option<Rc<[(Rc<str>, Rc<str>)]>>,
+    /// The used colour scheme.
+    pub dark: bool,
     pub list_style_type: ListStyle,
     pub list_style_inside: bool,
     pub visible: bool,
@@ -184,6 +221,7 @@ pub struct TextStyle {
     pub stroke_round_cap: bool,
     pub stroke_square_cap: bool,
     pub stroke_round_join: bool,
+    pub accent_color: Option<Color>,
     pub vars: Rc<HashMap<Rc<str>, Rc<[Token]>>>,
 }
 
@@ -207,6 +245,35 @@ pub enum BgSize {
     Cover,
     Contain,
     Explicit(Size, Size),
+}
+
+/// `background-origin`, `background-clip` and their mask counterparts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoxArea {
+    Border,
+    Padding,
+    Content,
+    Text,
+}
+
+/// The image layers of a background or mask. Lists shorter than `image`
+/// repeat; empty ones stand for the initial value.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct FillLayers {
+    pub image: Rc<[Image]>,
+    pub position: Rc<[(Lp, Lp)]>,
+    pub size: Rc<[BgSize]>,
+    pub repeat: Rc<[(bool, bool)]>,
+    pub origin: Rc<[BoxArea]>,
+    pub clip: Rc<[BoxArea]>,
+    /// `background-attachment: fixed`.
+    pub fixed: Rc<[bool]>,
+}
+
+impl FillLayers {
+    pub fn has_image(&self) -> bool {
+        self.image.iter().any(|i| *i != Image::None)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -254,7 +321,13 @@ pub enum Transform {
 pub enum ContentItem {
     Text(Rc<str>),
     Attr(Rc<str>),
-    Counter(Rc<str>),
+    /// A counter's value, or all of its nested values joined by a string.
+    Counter { name: Rc<str>, join: Option<Rc<str>>, style: ListStyle },
+    OpenQuote,
+    CloseQuote,
+    NoOpenQuote,
+    NoCloseQuote,
+    Url(Rc<str>),
 }
 
 pub const TOP: usize = 0;
@@ -299,19 +372,30 @@ pub struct ComputedStyle {
     pub opacity: f32,
     pub box_shadow: Rc<[Shadow]>,
     pub transform: Rc<[Transform]>,
+    pub transform_origin: (Lp, Lp),
+    /// The `translate`, `rotate` and `scale` properties, applied in that
+    /// order before `transform`.
+    pub translate: Option<(Lp, Lp)>,
+    pub rotate: Option<f32>,
+    pub scale: Option<(f32, f32)>,
 
     pub background_color: Option<Color>,
-    pub background_image: Rc<[Image]>,
-    pub background_position: Rc<[(Lp, Lp)]>,
-    pub background_size: Rc<[BgSize]>,
-    pub background_repeat: Rc<[(bool, bool)]>,
+    pub background: FillLayers,
+    pub mask: FillLayers,
 
     pub vertical_align: VerticalAlign,
     pub text_decoration: DecorationLines,
     pub text_decoration_color: Option<Color>,
     pub text_overflow_ellipsis: bool,
     pub content: Option<Rc<[ContentItem]>>,
+    pub counter_reset: Rc<[(Rc<str>, i32)]>,
+    pub counter_increment: Rc<[(Rc<str>, i32)]>,
+    pub counter_set: Rc<[(Rc<str>, i32)]>,
     pub object_fit: ObjectFit,
+    pub appearance: Appearance,
+    /// The page restyled the control's border or background, so that those
+    /// are drawn as for any other box.
+    pub restyled: bool,
     pub table_layout_fixed: bool,
 
     pub flex_direction: FlexDirection,
@@ -345,6 +429,7 @@ impl Default for TextStyle {
             color: Color::BLACK,
             font_family: [Rc::from("serif")].into(),
             font_size: 16.0,
+            size_origin: SizeOrigin::Keyword(3),
             font_weight: 400,
             italic: false,
             line_height: LineHeight::Normal,
@@ -355,6 +440,9 @@ impl Default for TextStyle {
             break_words: false,
             letter_spacing: 0.0,
             word_spacing: 0.0,
+            shadow: Rc::new([]),
+            quotes: None,
+            dark: false,
             list_style_type: ListStyle::Disc,
             list_style_inside: false,
             visible: true,
@@ -371,6 +459,7 @@ impl Default for TextStyle {
             stroke_round_cap: false,
             stroke_square_cap: false,
             stroke_round_join: false,
+            accent_color: None,
             vars: Rc::default(),
         }
     }
@@ -411,17 +500,24 @@ impl Default for ComputedStyle {
             opacity: 1.0,
             box_shadow: Rc::new([]),
             transform: Rc::new([]),
+            transform_origin: (Lp::pct(0.5), Lp::pct(0.5)),
+            translate: None,
+            rotate: None,
+            scale: None,
             background_color: Some(Color::TRANSPARENT),
-            background_image: Rc::new([]),
-            background_position: Rc::new([]),
-            background_size: Rc::new([]),
-            background_repeat: Rc::new([]),
+            background: FillLayers::default(),
+            mask: FillLayers::default(),
             vertical_align: VerticalAlign::Baseline,
             text_decoration: DecorationLines::default(),
             text_decoration_color: None,
             text_overflow_ellipsis: false,
             content: None,
+            counter_reset: Rc::new([]),
+            counter_increment: Rc::new([]),
+            counter_set: Rc::new([]),
             object_fit: ObjectFit::Fill,
+            appearance: Appearance::None,
+            restyled: false,
             table_layout_fixed: false,
             flex_direction: FlexDirection::Row,
             flex_wrap: FlexWrap::Nowrap,
@@ -468,8 +564,11 @@ impl ComputedStyle {
     pub fn border_color(&self, side: usize) -> Color {
         self.border_color[side].unwrap_or(self.text.color)
     }
-    pub fn background(&self) -> Color {
+    pub fn background_fill(&self) -> Color {
         self.background_color.unwrap_or(self.text.color)
+    }
+    pub fn is_transformed(&self) -> bool {
+        !self.transform.is_empty() || self.translate.is_some() || self.rotate.is_some() || self.scale.is_some()
     }
     pub fn is_floating(&self) -> bool {
         self.float != Float::None
@@ -483,7 +582,19 @@ impl ComputedStyle {
     pub fn clips(&self) -> bool {
         self.overflow_x != Overflow::Visible || self.overflow_y != Overflow::Visible
     }
+    /// Clips and can be scrolled, if only by scripts.
+    pub fn is_scroll_container(&self) -> bool {
+        let scrolls = |o| matches!(o, Overflow::Hidden | Overflow::Scroll | Overflow::Auto);
+        scrolls(self.overflow_x) || scrolls(self.overflow_y)
+    }
     pub fn has_background(&self) -> bool {
-        self.background().a != 0 || self.background_image.iter().any(|i| *i != Image::None)
+        self.background_fill().a != 0 || self.background.has_image()
+    }
+}
+
+impl TextStyle {
+    /// Whether the family list is just the generic `monospace`.
+    pub fn is_monospace(&self) -> bool {
+        matches!(&self.font_family[..], [f] if f.eq_ignore_ascii_case("monospace"))
     }
 }

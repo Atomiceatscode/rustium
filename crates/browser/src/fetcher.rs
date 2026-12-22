@@ -17,6 +17,8 @@ pub enum Kind {
     Sheet(usize),
     /// An image, by the URL the page uses for it.
     Image(String),
+    /// A web font, by its absolute URL.
+    Font(String),
     Icon,
 }
 
@@ -30,6 +32,8 @@ pub struct Job {
 pub enum Payload {
     Response(Response),
     Image(Bitmap),
+    /// Unpacked OpenType data.
+    Font(Vec<u8>),
 }
 
 pub struct Reply {
@@ -80,6 +84,10 @@ fn run(client: &Client, job: &Job) -> Result<Payload, String> {
         Kind::Document => Ok(Payload::Response(r)),
         _ if r.status >= 400 => Err(format!("HTTP status {}", r.status)),
         Kind::Sheet(_) => Ok(Payload::Response(r)),
+        Kind::Font(_) => {
+            let font = std::panic::catch_unwind(|| rustium_layout::woff::unpack(&r.body));
+            font.unwrap_or(None).map(Payload::Font).ok_or_else(|| "unsupported font".to_string())
+        }
         Kind::Image(_) | Kind::Icon => {
             // A malformed image must not take the worker down with it.
             let decoded = std::panic::catch_unwind(|| decode_image(&r.body, r.content_type()));

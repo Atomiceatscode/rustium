@@ -9,6 +9,8 @@ rustium-dom.workspace = true
 rustium-css.workspace = true
 fontdb = "0.23"
 rustybuzz = "0.20"
+flate2 = "1"
+brotli = "8"
 unicode-linebreak = "0.1"
 
 [dev-dependencies]

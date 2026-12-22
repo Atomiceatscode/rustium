@@ -45,6 +45,63 @@ impl FontMetrics {
 struct LoadedFace {
     face: rustybuzz::Face<'static>,
     upem: f32,
+    /// Code points the face may be used for; empty means all.
+    ranges: Rc<[(u32, u32)]>,
+    /// The family lacks a bold or italic face, so this one is altered.
+    bold: bool,
+    oblique: bool,
+}
+
+/// A font a page brings with it, from an `@font-face` rule.
+#[derive(Debug)]
+pub struct WebFont {
+    /// Lowercased.
+    pub family: Rc<str>,
+    pub weight: (u16, u16),
+    pub italic: bool,
+    pub ranges: Rc<[(u32, u32)]>,
+    pub source: WebFontSource,
+}
+
+#[derive(Debug)]
+pub enum WebFontSource {
+    /// Unpacked font data, and an address that identifies it.
+    Data(Rc<str>, Rc<[u8]>),
+    Local(Rc<str>),
+}
+
+/// What sets instances of the same font file apart.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+struct Instance {
+    /// Weight on the variation axis, or 0.
+    weight: u16,
+    bold: bool,
+    oblique: bool,
+}
+
+/// Orders the faces of a family by how well they fit a weight and style.
+pub fn face_distance((weight, italic): (u16, bool), (range, is_italic): ((u16, u16), bool)) -> (bool, u32) {
+    (italic != is_italic, weight_distance(weight, range))
+}
+
+/// How far a weight is from the wanted one, following the search order of
+/// CSS Fonts 4 §5.2.
+fn weight_distance(want: u16, (lo, hi): (u16, u16)) -> u32 {
+    let (w, lo, hi) = (want as u32, lo as u32, hi as u32);
+    if (lo..=hi).contains(&w) {
+        return 0;
+    }
+    let below = if hi < w { Some(w - hi) } else { None };
+    let above = lo.saturating_sub(w);
+    match (want, below) {
+        (400..=500, Some(d)) => 1000 + d,
+        (400..=500, None) if lo <= 500 => above,
+        (400..=500, None) => 2000 + above,
+        (0..=399, Some(d)) => d,
+        (0..=399, None) => 1000 + above,
+        (_, None) => above,
+        (_, Some(d)) => 1000 + d,
+    }
 }
 
 type FamilyKey = (Rc<[Rc<str>]>, u16, bool);
@@ -52,7 +109,11 @@ type FamilyKey = (Rc<[Rc<str>]>, u16, bool);
 pub struct FontContext {
     db: fontdb::Database,
     faces: Vec<LoadedFace>,
-    by_db_id: HashMap<fontdb::ID, FaceId>,
+    by_db_id: HashMap<(fontdb::ID, Instance), FaceId>,
+    by_url: HashMap<(Rc<str>, Instance), Option<FaceId>>,
+    web_data: HashMap<Rc<str>, &'static [u8]>,
+    web: Vec<Rc<WebFont>>,
+    web_version: u64,
     families: HashMap<FamilyKey, Rc<[FaceId]>>,
     fallback: HashMap<(char, bool), Option<FaceId>>,
     shaped: HashMap<(FaceId, u32, String), Rc<ShapedText>>,
@@ -109,25 +170,51 @@ impl FontContext {
             db,
             faces: Vec::new(),
             by_db_id: HashMap::new(),
+            by_url: HashMap::new(),
+            web_data: HashMap::new(),
+            web: Vec::new(),
+            web_version: 0,
             families: HashMap::new(),
             fallback: HashMap::new(),
             shaped: HashMap::new(),
         }
     }
 
-    fn load(&mut self, id: fontdb::ID) -> Option<FaceId> {
-        if let Some(&f) = self.by_db_id.get(&id) {
-            return Some(f);
+    /// Sets the fonts of the page about to be laid out. `version` changes
+    /// whenever the list does.
+    pub fn set_web_fonts(&mut self, version: u64, fonts: &[Rc<WebFont>]) {
+        if self.web_version != version {
+            self.web_version = version;
+            // Most pages have no fonts of their own and share these caches.
+            if !(self.web.is_empty() && fonts.is_empty()) {
+                self.families.clear();
+            }
+            self.web = fonts.to_vec();
         }
-        // Faces are kept for the life of the process, so the data is leaked
-        // rather than threading a lifetime through every layout structure.
-        let (data, index) = self.db.with_face_data(id, |d, i| (d.to_vec(), i))?;
-        let data: &'static [u8] = Box::leak(data.into_boxed_slice());
-        let face = rustybuzz::Face::from_slice(data, index)?;
+    }
+
+    /// Whether a font with this name is installed, for `src: local()`.
+    pub fn has_local(&self, name: &str) -> bool {
+        self.db.query(&fontdb::Query { families: &[fontdb::Family::Name(name)], ..Default::default() }).is_some()
+    }
+
+    // Faces are kept for the life of the process, so font data is leaked
+    // rather than threading a lifetime through every layout structure.
+    fn add_face(
+        &mut self,
+        data: &'static [u8],
+        index: u32,
+        instance: Instance,
+        ranges: Rc<[(u32, u32)]>,
+    ) -> Option<FaceId> {
+        let mut face = rustybuzz::Face::from_slice(data, index)?;
+        if instance.weight != 0 {
+            let tag = ttf_parser::Tag::from_bytes(b"wght");
+            face.set_variations(&[rustybuzz::Variation { tag, value: instance.weight as f32 }]);
+        }
         let upem = face.units_per_em() as f32;
-        let f = FaceId(self.faces.len() as u16);
-        self.faces.push(LoadedFace { face, upem });
-        self.by_db_id.insert(id, f);
+        let f = FaceId(u16::try_from(self.faces.len()).ok()?);
+        self.faces.push(LoadedFace { face, upem, ranges, bold: instance.bold, oblique: instance.oblique });
         Some(f)
     }
 
@@ -138,7 +225,58 @@ impl FontContext {
             stretch: fontdb::Stretch::Normal,
             style: if italic { fontdb::Style::Italic } else { fontdb::Style::Normal },
         })?;
-        self.load(id)
+        let (found_weight, found_style) = self.db.face(id).map(|f| (f.weight.0, f.style))?;
+        let variable = self.db.with_face_data(id, |d, i| weight_axis(d, i)).flatten();
+        let instance = Instance {
+            weight: variable.map_or(0, |(lo, hi)| weight.clamp(lo, hi)),
+            bold: weight >= 600 && variable.map_or(found_weight, |v| v.1) < 600,
+            oblique: italic && found_style == fontdb::Style::Normal,
+        };
+        if let Some(&f) = self.by_db_id.get(&(id, instance)) {
+            return Some(f);
+        }
+        let (data, index) = self.db.with_face_data(id, |d, i| (d.to_vec(), i))?;
+        let f = self.add_face(Box::leak(data.into_boxed_slice()), index, instance, Rc::new([]))?;
+        self.by_db_id.insert((id, instance), f);
+        Some(f)
+    }
+
+    /// The page's own faces for a family that fit best, one for each set of
+    /// characters.
+    fn web_faces(&mut self, family: &str, weight: u16, italic: bool) -> Vec<FaceId> {
+        let family = family.to_ascii_lowercase();
+        let score = |f: &WebFont| face_distance((weight, italic), (f.weight, f.italic));
+        let candidates: Vec<Rc<WebFont>> = self.web.iter().filter(|f| *f.family == *family).cloned().collect();
+        let Some(best) = candidates.iter().map(|f| score(f)).min() else { return Vec::new() };
+        let mut out = Vec::new();
+        // Later rules win where several cover the same characters.
+        for f in candidates.iter().rev().filter(|f| score(f) == best) {
+            let bold = weight >= 600 && f.weight.1 < 600;
+            let oblique = italic && !f.italic;
+            match &f.source {
+                WebFontSource::Local(name) => out.extend(self.query(name, weight, italic)),
+                WebFontSource::Data(url, data) => {
+                    let axis = weight_axis(data, 0);
+                    let at = axis.map_or(0, |a| weight.clamp(f.weight.0.max(a.0), f.weight.1.min(a.1).max(a.0)));
+                    let instance = Instance { weight: at, bold, oblique };
+                    let key = (url.clone(), instance);
+                    let face = match self.by_url.get(&key) {
+                        Some(f) => *f,
+                        None => {
+                            let data = *self
+                                .web_data
+                                .entry(url.clone())
+                                .or_insert_with(|| Box::leak(data.to_vec().into_boxed_slice()));
+                            let face = self.add_face(data, 0, instance, f.ranges.clone());
+                            self.by_url.insert(key, face);
+                            face
+                        }
+                    };
+                    out.extend(face);
+                }
+            }
+        }
+        out
     }
 
     /// Faces for a `font-family` list, in priority order. Never empty unless
@@ -150,6 +288,11 @@ impl FontContext {
         }
         let mut out = Vec::new();
         for name in s.font_family.iter() {
+            let web = self.web_faces(name, s.font_weight, s.italic);
+            if !web.is_empty() {
+                out.extend(web);
+                continue;
+            }
             match generic_families(name) {
                 Some(g) => out.extend(g.iter().find_map(|n| self.query(n, s.font_weight, s.italic))),
                 None => out.extend(self.query(name, s.font_weight, s.italic)),
@@ -160,8 +303,8 @@ impl FontContext {
             out.extend(last_resort.iter().find_map(|n| self.query(n, s.font_weight, s.italic)));
         }
         if out.is_empty() {
-            let any = self.db.faces().next().map(|f| f.id);
-            out.extend(any.and_then(|id| self.load(id)));
+            let any = self.db.faces().find_map(|f| f.families.first().map(|n| n.0.clone()));
+            out.extend(any.and_then(|n| self.query(&n, s.font_weight, s.italic)));
         }
         out.dedup();
         let out: Rc<[FaceId]> = out.into();
@@ -170,7 +313,9 @@ impl FontContext {
     }
 
     fn covers(&self, f: FaceId, c: char) -> bool {
-        self.faces[f.0 as usize].face.glyph_index(c).is_some()
+        let l = &self.faces[f.0 as usize];
+        let c32 = c as u32;
+        (l.ranges.is_empty() || l.ranges.iter().any(|r| (r.0..=r.1).contains(&c32))) && l.face.glyph_index(c).is_some()
     }
 
     fn face_for_char(&mut self, faces: &[FaceId], c: char, bold: bool) -> Option<FaceId> {
@@ -206,6 +351,23 @@ impl FontContext {
             line_gap: (l.face.line_gap() as f32 * k).max(0.0),
             x_height: l.face.x_height().map_or(s.font_size * 0.5, |x| x as f32 * k),
         }
+    }
+
+    /// The ascent before rounding.
+    pub fn exact_ascent(&mut self, s: &TextStyle) -> f32 {
+        let Some(&f) = self.faces_for(s).first() else { return s.font_size * 0.8 };
+        let l = &self.faces[f.0 as usize];
+        l.face.ascender() as f32 * s.font_size / l.upem
+    }
+
+    /// Average and maximum character widths, which size text fields.
+    pub fn char_widths(&mut self, s: &TextStyle) -> (f32, f32) {
+        let Some(&f) = self.faces_for(s).first() else { return (s.font_size * 0.5, s.font_size) };
+        let l = &self.faces[f.0 as usize];
+        let k = s.font_size / l.upem;
+        let x = l.face.glyph_index('x').and_then(|g| l.face.glyph_hor_advance(g)).unwrap_or(0) as f32 * k;
+        let bbox = l.face.global_bounding_box();
+        (x, (bbox.width() as f32 * k).round())
     }
 
     /// Shapes text that contains no line breaks.
@@ -293,7 +455,73 @@ impl FontContext {
     /// scale from font units to pixels at the given size.
     pub fn outline(&self, face: FaceId, glyph: u16, size: f32, builder: &mut dyn OutlineBuilder) -> f32 {
         let l = &self.faces[face.0 as usize];
-        l.face.outline_glyph(ttf_parser::GlyphId(glyph), builder);
+        let id = ttf_parser::GlyphId(glyph);
+        if !l.bold && !l.oblique {
+            l.face.outline_glyph(id, builder);
+            return size / l.upem;
+        }
+        // Slanted by 20 degrees; thickened by drawing the outline twice.
+        let slant = if l.oblique { 0.36 } else { 0.0 };
+        let half = if l.bold { l.upem / 60.0 } else { 0.0 };
+        l.face.outline_glyph(id, &mut Altered { inner: builder, slant, dx: -half });
+        if l.bold {
+            l.face.outline_glyph(id, &mut Altered { inner: builder, slant, dx: half });
+        }
         size / l.upem
+    }
+}
+
+/// The range of a variable font's weight axis.
+fn weight_axis(data: &[u8], index: u32) -> Option<(u16, u16)> {
+    let face = ttf_parser::Face::parse(data, index).ok()?;
+    let axis = face.variation_axes().into_iter().find(|a| a.tag == ttf_parser::Tag::from_bytes(b"wght"))?;
+    Some((axis.min_value as u16, axis.max_value as u16))
+}
+
+/// Shifts and slants an outline on its way to another builder.
+struct Altered<'a> {
+    inner: &'a mut dyn OutlineBuilder,
+    slant: f32,
+    dx: f32,
+}
+
+impl Altered<'_> {
+    fn x(&self, x: f32, y: f32) -> f32 {
+        x + y * self.slant + self.dx
+    }
+}
+
+impl OutlineBuilder for Altered<'_> {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.inner.move_to(self.x(x, y), y);
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.inner.line_to(self.x(x, y), y);
+    }
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        self.inner.quad_to(self.x(x1, y1), y1, self.x(x, y), y);
+    }
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        self.inner.curve_to(self.x(x1, y1), y1, self.x(x2, y2), y2, self.x(x, y), y);
+    }
+    fn close(&mut self) {
+        self.inner.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::weight_distance;
+
+    #[test]
+    fn weight_matching() {
+        let best = |want, have: &[u16]| *have.iter().min_by_key(|w| weight_distance(want, (**w, **w))).unwrap();
+        assert_eq!(best(400, &[300, 500, 700]), 500);
+        assert_eq!(best(400, &[300, 700]), 300);
+        assert_eq!(best(500, &[400, 600]), 400);
+        assert_eq!(best(700, &[400, 600]), 600);
+        assert_eq!(best(600, &[400, 900]), 900);
+        assert_eq!(best(300, &[100, 400]), 100);
+        assert_eq!(weight_distance(650, (100, 900)), 0);
     }
 }

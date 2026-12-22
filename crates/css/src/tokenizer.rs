@@ -78,7 +78,22 @@ pub fn tokenize(input: &str) -> Vec<Token> {
     let mut t = Tokenizer { s, p: 0 };
     let mut out = Vec::new();
     while let Some(tok) = t.next() {
+        let ranges = tok.is_ident("unicode-range");
         out.push(tok);
+        // Code point ranges do not follow the usual token syntax. They are
+        // kept as one identifier per range.
+        while ranges {
+            let raw = t.raw_until(&[',', ';', '}']);
+            let raw = raw.trim().trim_start_matches(':').trim();
+            if !raw.is_empty() {
+                out.push(if out.last().is_some_and(|t| t.is_ident("unicode-range")) { Token::Colon } else { Token::Comma });
+                out.push(Token::Ident(raw.into()));
+            }
+            if t.peek(0) != Some(',') {
+                break;
+            }
+            t.p += 1;
+        }
     }
     out
 }
@@ -249,6 +264,14 @@ impl Tokenizer {
             }
         }
         Token::BadUrl
+    }
+
+    fn raw_until(&mut self, stop: &[char]) -> String {
+        let start = self.p;
+        while self.peek(0).is_some_and(|c| !stop.contains(&c)) {
+            self.p += 1;
+        }
+        self.s[start..self.p].iter().collect()
     }
 
     fn next(&mut self) -> Option<Token> {

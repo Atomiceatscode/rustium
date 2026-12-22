@@ -24,7 +24,7 @@ pub fn run(o: &Options) -> Result<(), String> {
         let reply = wait(&rx, deadline).ok_or("timed out waiting for the page")?;
         let response = match reply.result {
             Ok(Payload::Response(r)) => r,
-            Ok(Payload::Image(_)) => return Err("unexpected image".into()),
+            Ok(_) => return Err("unexpected kind of response".into()),
             Err(e) => return Err(format!("{url}: {e}")),
         };
         let mut page = Page::new(load, &response, viewport, &fetcher);

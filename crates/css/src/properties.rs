@@ -61,7 +61,11 @@ fn longhands(name: &str) -> Option<&'static [&'static str]> {
             "background-position",
             "background-size",
             "background-repeat",
+            "background-origin",
+            "background-clip",
+            "background-attachment",
         ],
+        "mask" => &["mask-image", "mask-position", "mask-size", "mask-repeat", "mask-origin", "mask-clip"],
         "font" => &["font-family", "font-size", "font-weight", "font-style", "line-height"],
         "list-style" => &["list-style-type", "list-style-position"],
         "text-decoration" => &["text-decoration-line", "text-decoration-color"],
@@ -121,6 +125,17 @@ fn canonical_name(name: &str) -> &str {
         "-webkit-transform" => "transform",
         "-webkit-border-radius" | "-moz-border-radius" => "border-radius",
         "-webkit-flex" => "flex",
+        "-webkit-mask" => "mask",
+        "-webkit-mask-image" => "mask-image",
+        "-webkit-mask-position" => "mask-position",
+        "-webkit-mask-size" => "mask-size",
+        "-webkit-mask-repeat" => "mask-repeat",
+        "-webkit-mask-origin" => "mask-origin",
+        "-webkit-mask-clip" => "mask-clip",
+        "-webkit-background-clip" => "background-clip",
+        "-webkit-background-size" => "background-size",
+        "-webkit-transform-origin" => "transform-origin",
+        "-webkit-appearance" | "-moz-appearance" => "appearance",
         n => n,
     }
 }
@@ -128,6 +143,9 @@ fn canonical_name(name: &str) -> &str {
 /// Copies one longhand from `src`. Returns whether the property inherits, or
 /// `None` if it is unknown.
 fn copy(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> Option<bool> {
+    if name == "font-size" {
+        dst.text_mut().size_origin = src.text.size_origin;
+    }
     macro_rules! table {
         (text { $($t:literal => $tf:ident,)* } own { $($b:literal => { $($bf:tt)+ },)* }) => {
             match name {
@@ -148,6 +166,7 @@ fn copy(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> Option<bool
             "border-collapse" => border_collapse, "border-spacing" => border_spacing,
             "fill" => fill, "stroke" => stroke, "stroke-width" => stroke_width, "fill-opacity" => fill_opacity,
             "stroke-opacity" => stroke_opacity, "fill-rule" => fill_even_odd, "stroke-linejoin" => stroke_round_join,
+            "accent-color" => accent_color, "text-shadow" => shadow, "quotes" => quotes, "color-scheme" => dark,
         }
         own {
             "display" => { display }, "position" => { position }, "float" => { float }, "clear" => { clear },
@@ -170,11 +189,19 @@ fn copy(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> Option<bool
             "border-bottom-right-radius" => { border_radius[2] }, "border-bottom-left-radius" => { border_radius[3] },
             "outline" => { outline }, "outline-offset" => { outline_offset }, "opacity" => { opacity },
             "box-shadow" => { box_shadow }, "transform" => { transform },
-            "background-color" => { background_color }, "background-image" => { background_image },
-            "background-position" => { background_position }, "background-size" => { background_size },
-            "background-repeat" => { background_repeat }, "vertical-align" => { vertical_align },
+            "background-color" => { background_color }, "background-image" => { background.image },
+            "background-position" => { background.position }, "background-size" => { background.size },
+            "background-repeat" => { background.repeat }, "background-origin" => { background.origin },
+            "background-clip" => { background.clip }, "background-attachment" => { background.fixed },
+            "mask-image" => { mask.image }, "mask-position" => { mask.position }, "mask-size" => { mask.size },
+            "mask-repeat" => { mask.repeat }, "mask-origin" => { mask.origin }, "mask-clip" => { mask.clip },
+            "vertical-align" => { vertical_align }, "transform-origin" => { transform_origin },
+            "translate" => { translate }, "rotate" => { rotate }, "scale" => { scale },
+            "counter-reset" => { counter_reset }, "counter-increment" => { counter_increment },
+            "counter-set" => { counter_set },
             "text-decoration-line" => { text_decoration }, "text-decoration-color" => { text_decoration_color },
             "text-overflow" => { text_overflow_ellipsis }, "content" => { content }, "object-fit" => { object_fit },
+            "appearance" => { appearance },
             "table-layout" => { table_layout_fixed }, "flex-direction" => { flex_direction },
             "flex-wrap" => { flex_wrap }, "flex-grow" => { flex_grow }, "flex-shrink" => { flex_shrink },
             "flex-basis" => { flex_basis }, "order" => { order }, "justify-content" => { justify_content },
@@ -194,11 +221,11 @@ fn copy(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> Option<bool
 /// `unset`: rolling back to the UA origin is not implemented.
 fn apply_wide_keyword(s: &mut ComputedStyle, name: &str, kw: &str, ctx: &ApplyContext) -> Option<()> {
     if name == "all" {
-        let font_size = s.text.font_size;
+        let (font_size, origin) = (s.text.font_size, s.text.size_origin);
         let vars = s.text.vars.clone();
         *s = if kw == "initial" { ComputedStyle::default() } else { ComputedStyle::inherit_from(ctx.parent) };
         s.text_mut().vars = vars;
-        s.text_mut().font_size = font_size;
+        (s.text_mut().font_size, s.text_mut().size_origin) = (font_size, origin);
         return Some(());
     }
     if let Some(l) = longhands(name) {
@@ -230,7 +257,8 @@ pub fn apply(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCont
         em: if matches!(name, "font-size" | "font") { ctx.parent.text.font_size } else { s.text.font_size },
         rem: ctx.root_font_size,
         line_height: used_line_height(&s.text),
-        viewport: ctx.viewport,
+        // `light-dark()` follows the element's own colour scheme.
+        viewport: Viewport { dark: s.text.dark, ..ctx.viewport },
     };
     let mut c = Cur::new(value, units);
     let c = &mut c;
@@ -423,6 +451,30 @@ pub fn apply(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCont
             set!(s.vertical_align, v)
         }
         "object-fit" => keyword!(s.object_fit, ObjectFit),
+        "appearance" => set!(
+            s.appearance,
+            match c.ident()?.as_str() {
+                "none" => Appearance::None,
+                "textfield" => Appearance::TextField,
+                "button" => Appearance::Button,
+                "-rustium-select" => Appearance::Select,
+                "-rustium-listbox" => Appearance::ListBox,
+                "-rustium-checkbox" => Appearance::Checkbox,
+                "-rustium-radio" => Appearance::Radio,
+                "-rustium-range" => Appearance::Range,
+                "-rustium-progress" => Appearance::Progress,
+                "-rustium-meter" => Appearance::Meter,
+                "-rustium-color" => Appearance::Color,
+                // These keep the element's own look.
+                "auto" | "menulist" | "menulist-button" | "checkbox" | "radio" | "listbox" | "meter"
+                | "progress-bar" | "searchfield" | "textarea" => s.appearance,
+                _ => return None,
+            }
+        ),
+        "accent-color" => {
+            let v = if c.eat_ident("auto") { None } else { Some(c.color()?.unwrap_or(s.text.color)) };
+            set!(s.text_mut().accent_color, v)
+        }
         "transform" => {
             if c.eat_ident("none") {
                 return set!(s.transform, Rc::new([]));
@@ -433,6 +485,43 @@ pub fn apply(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCont
             }
             s.transform = out.into();
             Some(())
+        }
+        "transform-origin" => {
+            let v = position(c)?;
+            // The depth has no effect on a flat page.
+            c.lp();
+            set!(s.transform_origin, v)
+        }
+        "translate" => {
+            let v = if c.eat_ident("none") {
+                None
+            } else {
+                let x = c.lp()?;
+                let y = c.lp().unwrap_or(Lp::ZERO);
+                c.lp();
+                Some((x, y))
+            };
+            set!(s.translate, v)
+        }
+        "rotate" => {
+            let v = if c.eat_ident("none") {
+                None
+            } else {
+                c.eat_ident("z");
+                Some(c.number()?)
+            };
+            set!(s.rotate, v)
+        }
+        "scale" => {
+            let v = if c.eat_ident("none") {
+                None
+            } else {
+                let x = c.number()?;
+                let y = c.number().unwrap_or(x);
+                c.number();
+                Some((x, y))
+            };
+            set!(s.scale, v)
         }
 
         // ---- text --------------------------------------------------------
@@ -448,7 +537,7 @@ pub fn apply(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCont
         }
         "font-size" => {
             let v = font_size(c, ctx.parent)?;
-            set!(s.text_mut().font_size, v)
+            set!((s.text_mut().font_size, s.text_mut().size_origin), v)
         }
         "font-weight" => {
             let v = font_weight(c, ctx.parent)?;
@@ -574,18 +663,31 @@ pub fn apply(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCont
                         match (&**f, a.peek()) {
                             ("attr", Some(Token::Ident(n))) => out.push(ContentItem::Attr(n.clone())),
                             ("counter" | "counters", Some(Token::Ident(n))) => {
-                                out.push(ContentItem::Counter(n.clone()))
+                                let name = n.clone();
+                                let mut a = a;
+                                a.bump();
+                                let mut join = None;
+                                if &**f == "counters" {
+                                    a.eat(&Token::Comma).then_some(())?;
+                                    let Token::String(j) = a.bump()? else { return None };
+                                    join = Some(j.clone());
+                                }
+                                let style = if a.eat(&Token::Comma) { list_style(&mut a)? } else { ListStyle::Decimal };
+                                out.push(ContentItem::Counter { name, join, style });
                             }
+                            ("url", Some(Token::String(u))) => out.push(ContentItem::Url(u.clone())),
                             _ => {}
                         }
                         continue;
                     }
                     Token::Ident(i) => match &*i.to_ascii_lowercase() {
-                        "open-quote" => out.push(ContentItem::Text("\u{201c}".into())),
-                        "close-quote" => out.push(ContentItem::Text("\u{201d}".into())),
+                        "open-quote" => out.push(ContentItem::OpenQuote),
+                        "close-quote" => out.push(ContentItem::CloseQuote),
+                        "no-open-quote" => out.push(ContentItem::NoOpenQuote),
+                        "no-close-quote" => out.push(ContentItem::NoCloseQuote),
                         _ => {}
                     },
-                    Token::Url(_) => {}
+                    Token::Url(u) => out.push(ContentItem::Url(u.clone())),
                     _ => return None,
                 }
                 c.bump();
@@ -594,13 +696,64 @@ pub fn apply(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCont
             Some(())
         }
 
+        "counter-reset" => set!(s.counter_reset, counters(c, 0)?),
+        "counter-increment" => set!(s.counter_increment, counters(c, 1)?),
+        "counter-set" => set!(s.counter_set, counters(c, 0)?),
+        "quotes" => {
+            let v = if c.eat_ident("auto") {
+                None
+            } else if c.eat_ident("none") {
+                Some(Rc::from([]))
+            } else {
+                let mut pairs = Vec::new();
+                while let Some(t) = c.bump() {
+                    let (Token::String(a), Some(Token::String(b))) = (t, c.bump()) else { return None };
+                    pairs.push((a.clone(), b.clone()));
+                }
+                Some(pairs.into())
+            };
+            set!(s.text_mut().quotes, v)
+        }
+        "text-shadow" => {
+            let v = if c.eat_ident("none") { Rc::from([]) } else { comma_list(value, units, shadow)? };
+            s.text_mut().shadow = v;
+            Some(())
+        }
+        "color-scheme" => {
+            let mut has = (false, false);
+            while let Some(i) = c.ident() {
+                has.0 |= i == "light";
+                has.1 |= i == "dark";
+            }
+            s.text_mut().dark = has.1 && (ctx.viewport.dark || !has.0);
+            Some(())
+        }
+
         // ---- backgrounds -------------------------------------------------
         "background-color" => set!(s.background_color, c.color()?),
-        "background-image" => comma_list(value, units, image).map(|v| s.background_image = v),
-        "background-position" => comma_list(value, units, position).map(|v| s.background_position = v),
-        "background-size" => comma_list(value, units, bg_size).map(|v| s.background_size = v),
-        "background-repeat" => comma_list(value, units, bg_repeat).map(|v| s.background_repeat = v),
-        "background" => background(s, value, units),
+        "background" => {
+            (s.background, s.background_color) = fill_shorthand(value, units, true)?;
+            Some(())
+        }
+        "mask" => fill_shorthand(value, units, false).map(|v| s.mask = v.0),
+        "background-image" | "background-position" | "background-size" | "background-repeat" | "background-origin"
+        | "background-clip" | "background-attachment" => fill_longhand(&mut s.background, &name[11..], value, units),
+        "background-position-x" | "background-position-y" => {
+            let p = comma_list(value, units, position)?;
+            let x = name.ends_with('x');
+            let old = s.background.position.clone();
+            let merged = p.iter().enumerate().map(|(i, new)| {
+                let old = old.get(i).cloned().unwrap_or((Lp::ZERO, Lp::ZERO));
+                // A lone keyword or length lands on the first axis.
+                let v = if new.0 == Lp::pct(0.5) { new.1.clone() } else { new.0.clone() };
+                if x { (v, old.1) } else { (old.0, v) }
+            });
+            s.background.position = merged.collect();
+            Some(())
+        }
+        "mask-image" | "mask-position" | "mask-size" | "mask-repeat" | "mask-origin" | "mask-clip" => {
+            fill_longhand(&mut s.mask, &name[5..], value, units)
+        }
 
         // ---- tables ------------------------------------------------------
         "border-collapse" => {
@@ -869,23 +1022,40 @@ fn display(c: &mut Cur) -> Option<Display> {
     })
 }
 
-fn font_size(c: &mut Cur, parent: &ComputedStyle) -> Option<f32> {
+/// Sizes of the font size keywords, normally and in monospace fonts.
+pub(crate) const KEYWORD_SIZES: [(&str, f32, f32); 8] = [
+    ("xx-small", 9.0, 9.0),
+    ("x-small", 10.0, 10.0),
+    ("small", 13.0, 12.0),
+    ("medium", 16.0, 13.0),
+    ("large", 18.0, 16.0),
+    ("x-large", 24.0, 20.0),
+    ("xx-large", 32.0, 26.0),
+    ("xxx-large", 48.0, 39.0),
+];
+
+fn font_size(c: &mut Cur, parent: &ComputedStyle) -> Option<(f32, SizeOrigin)> {
     let base = parent.text.font_size;
+    let relative = match parent.text.size_origin {
+        SizeOrigin::Absolute => SizeOrigin::Absolute,
+        _ => SizeOrigin::Relative,
+    };
+    let origin = match c.peek() {
+        Some(Token::Percentage(_)) => relative,
+        Some(Token::Dimension(_, u)) if matches!(&*u.to_ascii_lowercase(), "em" | "ex" | "ch") => relative,
+        _ => SizeOrigin::Absolute,
+    };
     if let Some(l) = c.lp() {
-        return Some(l.resolve(base).max(0.0));
+        return Some((l.resolve(base).max(0.0), origin));
     }
     c.attempt(|c| {
-        Some(match c.ident()?.as_str() {
-            "xx-small" => 9.0,
-            "x-small" => 10.0,
-            "small" => 13.0,
-            "medium" => 16.0,
-            "large" => 18.0,
-            "x-large" => 24.0,
-            "xx-large" => 32.0,
-            "xxx-large" => 48.0,
-            "smaller" => base / 1.2,
-            "larger" => base * 1.2,
+        let k = c.ident()?;
+        if let Some(i) = KEYWORD_SIZES.iter().position(|e| e.0 == k) {
+            return Some((KEYWORD_SIZES[i].1, SizeOrigin::Keyword(i as u8)));
+        }
+        Some(match k.as_str() {
+            "smaller" => (base / 1.2, relative),
+            "larger" => (base * 1.2, relative),
             _ => return None,
         })
     })
@@ -953,10 +1123,11 @@ fn font(s: &mut ComputedStyle, c: &mut Cur, ctx: &ApplyContext) -> Option<()> {
             let t = s.text_mut();
             t.font_family = [Rc::from("system-ui")].into();
             (t.font_size, t.font_weight, t.italic, t.line_height) = (13.333, 400, false, LineHeight::Normal);
+            t.size_origin = SizeOrigin::Absolute;
             return Some(());
         }
     }
-    let size = loop {
+    let (size, origin) = loop {
         if c.eat_ident("italic") || c.eat_ident("oblique") {
             italic = true;
         } else if c.eat_ident("normal") || c.eat_ident("small-caps") {
@@ -975,6 +1146,7 @@ fn font(s: &mut ComputedStyle, c: &mut Cur, ctx: &ApplyContext) -> Option<()> {
     let family = font_family(&c.t[c.i..])?;
     let t = s.text_mut();
     (t.font_family, t.font_size, t.font_weight, t.italic, t.line_height) = (family, size, weight, italic, lh);
+    t.size_origin = origin;
     Some(())
 }
 
@@ -985,6 +1157,8 @@ fn list_style(c: &mut Cur) -> Option<ListStyle> {
             "disc" => ListStyle::Disc,
             "circle" => ListStyle::Circle,
             "square" => ListStyle::Square,
+            "disclosure-open" => ListStyle::DisclosureOpen,
+            "disclosure-closed" => ListStyle::DisclosureClosed,
             "decimal" => ListStyle::Decimal,
             "decimal-leading-zero" => ListStyle::DecimalLeadingZero,
             "lower-alpha" | "lower-latin" => ListStyle::LowerAlpha,
@@ -1271,17 +1445,58 @@ fn bg_repeat(c: &mut Cur) -> Option<(bool, bool)> {
     })
 }
 
-fn background(s: &mut ComputedStyle, value: &[Token], units: Units) -> Option<()> {
+fn box_area(c: &mut Cur) -> Option<BoxArea> {
+    c.attempt(|c| {
+        Some(match c.ident()?.as_str() {
+            "border-box" => BoxArea::Border,
+            "padding-box" => BoxArea::Padding,
+            "content-box" => BoxArea::Content,
+            "text" => BoxArea::Text,
+            "no-clip" => BoxArea::Border,
+            _ => return None,
+        })
+    })
+}
+
+fn attachment(c: &mut Cur) -> Option<bool> {
+    c.attempt(|c| match c.ident()?.as_str() {
+        "fixed" => Some(true),
+        "scroll" | "local" => Some(false),
+        _ => None,
+    })
+}
+
+/// One longhand of `background` or `mask`, by the name after the prefix.
+fn fill_longhand(l: &mut FillLayers, name: &str, value: &[Token], units: Units) -> Option<()> {
+    match name {
+        "image" => l.image = comma_list(value, units, image)?,
+        "position" => l.position = comma_list(value, units, position)?,
+        "size" => l.size = comma_list(value, units, bg_size)?,
+        "repeat" => l.repeat = comma_list(value, units, bg_repeat)?,
+        "origin" => l.origin = comma_list(value, units, box_area)?,
+        "clip" => l.clip = comma_list(value, units, box_area)?,
+        "attachment" => l.fixed = comma_list(value, units, attachment)?,
+        _ => return None,
+    }
+    Some(())
+}
+
+/// The `background` and `mask` shorthands. Only the last layer of a
+/// background may have a colour.
+fn fill_shorthand(value: &[Token], units: Units, with_color: bool) -> Option<(FillLayers, Option<Color>)> {
     let layers = split_commas(value);
     let n = layers.len();
     let mut color = Some(Color::TRANSPARENT);
     let (mut images, mut positions, mut sizes, mut repeats) = (vec![], vec![], vec![], vec![]);
+    let (mut origins, mut clips, mut fixed) = (vec![], vec![], vec![]);
     for (i, layer) in layers.into_iter().enumerate() {
         let mut c = Cur::new(layer, units);
         let mut img = Image::None;
         let mut pos = (Lp::ZERO, Lp::ZERO);
         let mut size = BgSize::Explicit(Size::Auto, Size::Auto);
         let mut rep = (true, true);
+        let mut areas = Vec::new();
+        let mut fix = false;
         if c.done() {
             return None;
         }
@@ -1290,34 +1505,53 @@ fn background(s: &mut ComputedStyle, value: &[Token], units: Units) -> Option<()
                 img = v;
             } else if let Some(v) = c.attempt(bg_repeat) {
                 rep = v;
+            } else if let Some(v) = attachment(&mut c) {
+                fix = v;
+            } else if let Some(v) = box_area(&mut c) {
+                areas.push(v);
             } else if let Some(v) = c.attempt(position) {
                 pos = v;
                 if c.eat(&Token::Delim('/')) {
                     size = bg_size(&mut c)?;
                 }
-            } else if let Some(v) = c.color() {
-                if i != n - 1 {
-                    return None;
-                }
+            } else if let Some(v) = c.color().filter(|_| with_color && i == n - 1) {
                 color = v;
-            } else {
-                match c.ident()?.as_str() {
-                    "scroll" | "fixed" | "local" | "border-box" | "padding-box" | "content-box" | "text" => {}
-                    _ => return None,
-                }
+            } else if with_color || !matches!(c.ident()?.as_str(), "alpha" | "luminance" | "match-source" | "add") {
+                return None;
             }
         }
         images.push(img);
         positions.push(pos);
         sizes.push(size);
         repeats.push(rep);
+        origins.push(areas.first().copied().unwrap_or(if with_color { BoxArea::Padding } else { BoxArea::Border }));
+        clips.push(areas.last().copied().unwrap_or(BoxArea::Border));
+        fixed.push(fix);
     }
-    s.background_color = color;
-    s.background_image = images.into();
-    s.background_position = positions.into();
-    s.background_size = sizes.into();
-    s.background_repeat = repeats.into();
-    Some(())
+    let l = FillLayers {
+        image: images.into(),
+        position: positions.into(),
+        size: sizes.into(),
+        repeat: repeats.into(),
+        origin: origins.into(),
+        clip: clips.into(),
+        fixed: fixed.into(),
+    };
+    Some((l, color))
+}
+
+/// `counter-reset` and friends: names with optional numbers.
+fn counters(c: &mut Cur, default: i32) -> Option<Rc<[(Rc<str>, i32)]>> {
+    if c.eat_ident("none") {
+        return Some(Rc::new([]));
+    }
+    let mut out = Vec::new();
+    while let Some(t) = c.bump() {
+        let Token::Ident(n) = t else { return None };
+        let n = n.clone();
+        out.push((n, c.number().map_or(default, |v| v as i32)));
+    }
+    Some(out.into())
 }
 
 // ---- grid -------------------------------------------------------------
@@ -1453,12 +1687,12 @@ mod tests {
     #[test]
     fn backgrounds() {
         let s = styled("background: url(a.png) no-repeat right 10px top 50% / cover, linear-gradient(to right, red, blue 50%) #fff");
-        assert_eq!(s.background_image.len(), 2);
-        assert_eq!(s.background_repeat[0], (false, false));
-        assert_eq!(s.background_size[0], BgSize::Cover);
-        assert_eq!(s.background_position[0], (Lp::Linear { px: -10.0, pct: 1.0 }, Lp::pct(0.5)));
+        assert_eq!(s.background.image.len(), 2);
+        assert_eq!(s.background.repeat[0], (false, false));
+        assert_eq!(s.background.size[0], BgSize::Cover);
+        assert_eq!(s.background.position[0], (Lp::Linear { px: -10.0, pct: 1.0 }, Lp::pct(0.5)));
         assert_eq!(s.background_color, Some(Color::WHITE));
-        assert!(matches!(&s.background_image[1], Image::Linear { angle, .. } if *angle == 90.0));
+        assert!(matches!(&s.background.image[1], Image::Linear { angle, .. } if *angle == 90.0));
     }
 
     #[test]

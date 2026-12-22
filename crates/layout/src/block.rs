@@ -113,7 +113,8 @@ impl Layouter<'_> {
         let b = self.tree.get(id);
         let s = &b.style;
         !matches!(b.kind, BoxKind::BlockContainer | BoxKind::InlineContainer)
-            || s.clips()
+            || b.legend.is_some()
+            || s.is_scroll_container()
             || s.is_floating()
             || s.is_out_of_flow()
             || matches!(s.display, Display::FlowRoot | Display::InlineBlock | Display::TableCell | Display::TableCaption)
@@ -382,38 +383,87 @@ impl Layouter<'_> {
         (min, max)
     }
 
+    /// Size and distance from the baseline of a marker shape, and the space
+    /// it takes when it is part of the text. The proportions reproduce what
+    /// Chrome draws.
+    pub(crate) fn shape_metrics(&mut self, shape: Shape, s: &ComputedStyle) -> ShapeMetrics {
+        let size = s.text.font_size;
+        match shape {
+            Shape::Disc | Shape::Circle | Shape::Square => {
+                let ascent = self.fonts.metrics(&s.text).ascent;
+                let w = self.fonts.exact_ascent(&s.text) / 3.0;
+                let rounded = (((ascent * 2.0 / 3.0).floor() + 1.0) / 2.0).floor();
+                ShapeMetrics { w, h: w, rise: w * 1.5, before: 2.0 * w + 1.75, advance: rounded + size.floor() + 1.0 }
+            }
+            Shape::Open => ShapeMetrics {
+                w: size * 0.655,
+                h: size * 0.568,
+                rise: size * 0.62,
+                before: size * 0.66 + 1.85,
+                advance: size * 1.0595,
+            },
+            Shape::Closed => ShapeMetrics {
+                w: size * 0.568,
+                h: size * 0.655,
+                rise: size * 0.655,
+                before: size * 0.66 + 1.85,
+                advance: size * 1.0595,
+            },
+        }
+    }
+
     /// Adds the marker of a list item.
     pub(crate) fn add_marker(&mut self, id: BoxId, c: &mut Contents) {
         let b = self.tree.get(id);
-        let Some(text) = &b.marker else { return };
+        let Some(marker) = &b.marker else { return };
         if b.style.text.list_style_inside {
             // Inline layout has already placed it.
             return;
         }
-        let m = self.fonts.metrics(&b.style.text);
-        let shaped = self.fonts.shape(text, &b.style.text);
+        let ms = &marker.style;
+        let m = self.fonts.metrics(&ms.text);
         let baseline = c.first_baseline.unwrap_or_else(|| {
+            let m = self.fonts.metrics(&b.style.text);
             let lh = self.line_height(&b.style);
             (lh - m.ascent - m.descent) / 2.0 + m.ascent
         });
-        let mut f = Fragment::new(b.style.clone(), b.node, shaped.width, m.ascent + m.descent);
-        f.style = {
-            let mut s = ComputedStyle::inherit_from(&b.style);
-            s.display = Display::Inline;
-            Rc::new(s)
+        let f = match &marker.content {
+            MarkerContent::Shape(shape) => {
+                let g = self.shape_metrics(*shape, ms);
+                let mut f = Fragment::new(ms.clone(), b.node, g.w, g.h);
+                (f.x, f.y) = (-g.before, baseline - g.rise);
+                f.kind = FragmentKind::Shape(*shape);
+                f
+            }
+            MarkerContent::Text(text) => {
+                let shaped = self.fonts.shape(text, &ms.text);
+                let mut style = ComputedStyle::inherit_from(ms);
+                style.display = Display::Inline;
+                let mut f = Fragment::new(Rc::new(style), b.node, shaped.width, m.ascent + m.descent);
+                (f.x, f.y) = (-shaped.width, baseline - m.ascent);
+                f.kind = FragmentKind::Text(TextRun {
+                    glyphs: shaped.glyphs,
+                    font_size: ms.text.font_size,
+                    baseline: m.ascent,
+                    decorations: Vec::new(),
+                });
+                f
+            }
         };
-        f.x = -shaped.width - b.style.text.font_size * 0.45;
-        f.y = baseline - m.ascent;
-        f.kind = FragmentKind::Text(TextRun {
-            glyphs: shaped.glyphs,
-            font_size: b.style.text.font_size,
-            baseline: m.ascent,
-            decorations: Vec::new(),
-        });
         if c.first_baseline.is_none() {
             c.height = c.height.max(self.line_height(&b.style));
             c.first_baseline = Some(baseline);
         }
         c.children.push(f);
     }
+}
+
+pub(crate) struct ShapeMetrics {
+    pub w: f32,
+    pub h: f32,
+    /// Distance from the baseline up to the top.
+    pub rise: f32,
+    /// Distance from the text back to the left edge, outside the text.
+    pub before: f32,
+    pub advance: f32,
 }
