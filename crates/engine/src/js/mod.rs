@@ -3,7 +3,7 @@
 pub mod classes;
 mod canvas;
 mod collection;
-mod css;
+pub(crate) mod css;
 mod custom;
 mod event;
 pub(crate) mod frames;

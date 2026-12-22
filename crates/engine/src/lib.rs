@@ -8,6 +8,7 @@ mod images;
 mod interact;
 mod js;
 mod mutate;
+mod popup;
 mod page;
 mod script;
 mod sheets;

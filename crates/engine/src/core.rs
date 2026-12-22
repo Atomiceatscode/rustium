@@ -272,6 +272,8 @@ pub struct Core {
     pub(crate) after: VecDeque<After>,
     pub(crate) observers: BTreeMap<u32, Observer>,
     pub(crate) ranges: Vec<Weak<LiveRange>>,
+    /// The open list of a select.
+    pub(crate) popup: Option<crate::popup::Popup>,
     /// What the user or a script has selected.
     pub(crate) selected: Option<Rc<LiveRange>>,
     pub(crate) iterators: Vec<Weak<LiveIterator>>,
@@ -354,6 +356,7 @@ impl Core {
             after: VecDeque::new(),
             observers: BTreeMap::new(),
             ranges: Vec::new(),
+            popup: None,
             selected: None,
             iterators: Vec::new(),
             owners: HashMap::new(),
@@ -827,6 +830,14 @@ impl Core {
         self.ancestors(node).into_iter().find_map(|n| self.doc.attr(n, "id").map(str::to_string))
     }
 
+    /// How much room the content takes, however small the viewport.
+    pub(crate) fn content(&self) -> (f32, f32) {
+        self.layout.as_ref().and_then(|l| l.children.first()).map_or((0.0, 0.0), |r| {
+            let (w, _) = content_extent(r);
+            (w.max(r.w), r.h)
+        })
+    }
+
     /// The size of the whole scrollable page in CSS pixels.
     pub fn size(&self) -> (f32, f32) {
         let (w, h) = self.layout.as_ref().map_or((0.0, 0.0), content_extent);
@@ -898,6 +909,10 @@ impl Core {
         let one = caret.len() == 1 && caret[0].w() <= 1.0;
         for r in caret {
             canvas.fill_box(&r, self.viewport.scale, if one { [0, 0, 0, 255] } else { [18, 51, 90, 90] });
+        }
+        if let Some(mut p) = self.popup.take() {
+            p.paint(canvas, self.viewport.scale);
+            self.popup = Some(p);
         }
     }
 

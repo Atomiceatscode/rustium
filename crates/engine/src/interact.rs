@@ -287,6 +287,9 @@ fn element_at(core: &mut Core, x: f32, y: f32) -> Option<NodeId> {
 
 /// The pointer has moved, or left the page.
 pub(crate) fn mouse_move(vm: &mut Vm, at: Option<(f32, f32)>, keys: Modifiers) {
+    if at.is_some_and(|(x, y)| crate::popup::mouse_move(vm, x, y)) {
+        return;
+    }
     let core_ = core(vm);
     let new = at.and_then(|(x, y)| element_at(core_, x, y));
     if let Some((x, y)) = at {
@@ -331,6 +334,9 @@ fn button_bit(button: i32) -> u8 {
 }
 
 pub(crate) fn mouse_down(vm: &mut Vm, x: f32, y: f32, button: i32, keys: Modifiers) {
+    if crate::popup::mouse_down(vm, x, y) {
+        return;
+    }
     let core_ = core(vm);
     let Some(n) = element_at(core_, x, y) else { return };
     let now = Instant::now();
@@ -368,6 +374,11 @@ pub(crate) fn mouse_down(vm: &mut Vm, x: f32, y: f32, button: i32, keys: Modifie
         let _ = js::hosted(vm, "clickedAt", &[]);
     }
     if button == 0 {
+        let core_ = core(vm);
+        if let Some(s) = core_.ancestors(Some(n)).into_iter().find(|&a| core_.doc.is_html(a, "select")) {
+            crate::popup::open(vm, s);
+            return;
+        }
         start_selecting(vm, n, x, y, count, keys);
     }
 }
@@ -443,6 +454,10 @@ fn drag_selection(vm: &mut Vm, x: f32, y: f32) {
 }
 
 pub(crate) fn mouse_up(vm: &mut Vm, x: f32, y: f32, button: i32, keys: Modifiers) {
+    if crate::popup::mouse_up(vm, x, y) {
+        core(vm).pointer.buttons = 0;
+        return;
+    }
     let core_ = core(vm);
     let n = element_at(core_, x, y);
     let p = &mut core_.pointer;
@@ -479,12 +494,18 @@ pub(crate) fn mouse_up(vm: &mut Vm, x: f32, y: f32, button: i32, keys: Modifiers
     }
     let core_ = core(vm);
     if let Some(s) = core_.ancestors(Some(n)).into_iter().find(|&a| core_.doc.is_html(a, "select")).filter(|_| button == 0 && ok) {
-        next_option(vm, s, 1, true);
+        let option = core_.ancestors(Some(n)).into_iter().find(|&a| core_.doc.is_html(a, "option"));
+        if let Some(o) = option.filter(|_| core_.doc.is_list_box(s)) {
+            crate::popup::pick_in_list(vm, s, o, keys.ctrl || keys.meta);
+        }
     }
 }
 
 /// Turns the wheel. Returns false if the page wants to handle it alone.
 pub(crate) fn wheel(vm: &mut Vm, x: f32, y: f32, dx: f32, dy: f32, keys: Modifiers) -> bool {
+    if crate::popup::wheel(vm, dy) {
+        return false;
+    }
     let core_ = core(vm);
     let Some(n) = element_at(core_, x, y) else { return true };
     (core_.pointer.x, core_.pointer.y) = (x, y);
@@ -722,7 +743,7 @@ pub(crate) fn reset_form(vm: &mut Vm, form: NodeId) {
     checkpoint(vm);
 }
 
-fn next_option(vm: &mut Vm, select: NodeId, step: i32, around: bool) {
+fn next_option(vm: &mut Vm, select: NodeId, step: i32) {
     let core_ = core(vm);
     if is_disabled(&core_.doc, select) || core_.doc.is_list_box(select) {
         return;
@@ -732,13 +753,7 @@ fn next_option(vm: &mut Vm, select: NodeId, step: i32, around: bool) {
     let mut i = now;
     loop {
         i += step;
-        if around {
-            i = i.rem_euclid(options.len().max(1) as i32);
-        }
         let Some(&o) = usize::try_from(i).ok().and_then(|i| options.get(i)) else { return };
-        if i == now {
-            return;
-        }
         if !is_disabled(&core_.doc, o) {
             break;
         }
@@ -984,6 +999,9 @@ fn key_event(vm: &mut Vm, kind: &str, k: &Key, m: Modifiers) -> bool {
 
 /// Presses a key. Returns true if the page has used it.
 pub(crate) fn key_down(vm: &mut Vm, k: &Key, m: Modifiers) -> bool {
+    if crate::popup::key_down(vm, k) {
+        return true;
+    }
     if !key_event(vm, "keydown", k, m) {
         return true;
     }
@@ -1004,9 +1022,9 @@ pub(crate) fn key_down(vm: &mut Vm, k: &Key, m: Modifiers) -> bool {
     let doc = &core_.doc;
     if doc.is_html(n, "select") {
         match k.key.as_str() {
-            "ArrowDown" | "ArrowRight" => next_option(vm, n, 1, false),
-            "ArrowUp" | "ArrowLeft" => next_option(vm, n, -1, false),
-            " " | "Enter" => {}
+            "ArrowDown" | "ArrowRight" => next_option(vm, n, 1),
+            "ArrowUp" | "ArrowLeft" => next_option(vm, n, -1),
+            " " | "Enter" => drop(crate::popup::open(vm, n)),
             _ => return false,
         }
         return true;

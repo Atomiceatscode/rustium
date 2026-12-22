@@ -289,7 +289,7 @@ fn is_replaced(core: &Core, n: NodeId) -> bool {
     })
 }
 
-fn computed(core: &mut Core, n: NodeId, pseudo: Option<PseudoElement>, name: &str) -> String {
+pub(crate) fn computed(core: &mut Core, n: NodeId, pseudo: Option<PseudoElement>, name: &str) -> String {
     let Some(s) = style_of(core, n, pseudo) else { return String::new() };
     let layout = needs_layout(name) && pseudo.is_none();
     if layout {
