@@ -26,7 +26,7 @@ pub enum Filter {
     Opacity(f32),
     Saturate(f32),
     Sepia(f32),
-    /// A reference to an SVG filter, which has no effect yet.
+    /// A reference to an SVG filter.
     Url(Rc<str>),
 }
 
@@ -666,6 +666,14 @@ pub fn settle(name: &str, value: &[Token], units: Units, current: Option<Color>)
             _ => clip_path(value, units).map(|c| clip_path_text(&c)),
         },
         "mix-blend-mode" => word(&BLENDS),
+        "clip" => match value {
+            [Token::Ident(k)] if k.eq_ignore_ascii_case("auto") => Some("auto".into()),
+            [Token::Function(f), ..] if f.eq_ignore_ascii_case("rect") => clip_edges(value, units).map(|e| {
+                let one = |v: &Option<f32>| v.map_or("auto".into(), |v| num(v) + "px");
+                format!("rect({})", e.iter().map(one).collect::<Vec<_>>().join(", "))
+            }),
+            _ => None,
+        },
         "background-blend-mode" => list(&BLENDS[..16]),
         "isolation" => word(&["auto", "isolate"]),
         "mask-composite" => list(&["add", "subtract", "intersect", "exclude"]),
@@ -703,6 +711,19 @@ pub fn blend(name: &str, a: &[Token], b: &[Token], x: f32, y: f32, mix: &dyn Fn(
     Some(tokenize(&s).into())
 }
 
+/// The edges in `rect()`, with commas between all of them or none.
+fn clip_edges(value: &[Token], units: Units) -> Option<[Option<f32>; 4]> {
+    let mut c = Cur::new(value, units);
+    let mut a = c.enter()?;
+    let mut out = [None; 4];
+    let mut commas = 0;
+    for (i, v) in out.iter_mut().enumerate() {
+        commas += (i > 0 && a.eat(&Token::Comma)) as i32;
+        *v = if a.eat_ident("auto") { None } else { Some(a.length()?) };
+    }
+    (a.done() && c.done() && matches!(commas, 0 | 3)).then_some(out)
+}
+
 const CONTAINED: [&str; 4] = ["paint", "layout", "strict", "content"];
 
 fn has(v: &[Token], words: &[&str]) -> bool {
@@ -711,9 +732,7 @@ fn has(v: &[Token], words: &[&str]) -> bool {
 
 impl ComputedStyle {
     fn filter_list(&self, name: &str) -> Vec<Filter> {
-        let v = self.raw(name).and_then(|v| filters(v, Units::default())).unwrap_or_default();
-        // References to filters that cannot be followed do nothing.
-        v.into_iter().filter(|f| !matches!(f, Filter::Url(_))).collect()
+        self.raw(name).and_then(|v| filters(v, Units::default())).unwrap_or_default()
     }
     pub fn filters(&self) -> Vec<Filter> {
         if self.raw.is_empty() { Vec::new() } else { self.filter_list("filter") }
@@ -727,14 +746,7 @@ impl ComputedStyle {
         if self.raw.is_empty() || !self.is_out_of_flow() {
             return None;
         }
-        let mut c = Cur::new(self.raw("clip")?, Units::default());
-        let mut a = c.enter()?;
-        let mut out = [None; 4];
-        for v in &mut out {
-            a.eat(&Token::Comma);
-            *v = if a.eat_ident("auto") { None } else { Some(a.length()?) };
-        }
-        Some(out)
+        clip_edges(self.raw("clip")?, Units::default())
     }
     pub fn clip_path(&self) -> Option<ClipPath> {
         if self.raw.is_empty() { None } else { clip_path(self.raw("clip-path")?, Units::default()) }

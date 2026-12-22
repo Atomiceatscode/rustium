@@ -1,10 +1,16 @@
 //! A static SVG renderer: shapes, paths, text, groups, `use`, strokes and
-//! gradients. Filters, masks, clip paths and patterns are not implemented.
+//! gradients, patterns, clip paths, masks and filters.
 
+mod filter;
+mod noise;
+mod refs;
 mod text;
 
+pub use refs::{clip_reference, Outside};
+
 use crate::bitmap::{Bitmap, GradientPaint, GradientShape};
-use crate::canvas::{premultiply, Bounds, Canvas, Clip, Matrix, Path, PathBuilder, Rect};
+use crate::canvas::{premultiply, Bounds, Canvas, Clip, Mask, Matrix, Path, PathBuilder, Rect};
+use refs::Mode;
 use rustium_css::style::{ColorStop, ComputedStyle, SvgPaint};
 use rustium_css::tokenizer::Token;
 use rustium_css::values::{Cursor, Units};
@@ -24,6 +30,9 @@ struct Renderer<'a> {
     viewport: (f32, f32),
     /// Without fonts, text is left out.
     fonts: Option<&'a mut FontContext>,
+    mode: Mode,
+    /// Patterns within patterns.
+    nesting: usize,
 }
 
 thread_local! {
@@ -47,7 +56,7 @@ pub fn draw(
     canvas: &mut Canvas,
     fonts: Option<&mut FontContext>,
 ) {
-    let mut r = Renderer { doc, styles, root: node, clip, canvas, viewport: (content.w(), content.h()), fonts };
+    let mut r = Renderer { doc, styles, root: node, clip, canvas, viewport: (content.w(), content.h()), fonts, mode: Mode::Draw, nesting: 0 };
     r.viewport_element(node, content, m, 0);
 }
 
@@ -630,11 +639,36 @@ impl Renderer<'_> {
         let moved = style.translate.is_some() || style.rotate.is_some() || style.scale.is_some();
         if moved || !style.transform.is_empty() {
             let (w, h) = self.viewport;
-            m = m.then(crate::transform_matrix(&style, Rect::new(0.0, 0.0, w, h)));
+            let mut area = Rect::new(0.0, 0.0, w, h);
+            let own = |t: &Token| ["fill-box", "content-box", "stroke-box", "border-box"].iter().any(|b| t.is_ident(b));
+            if style.raw("transform-box").is_some_and(|v| v.iter().any(own)) {
+                area = self.bounding_box(n, &style, depth).unwrap_or(area);
+            }
+            m = m.then(crate::transform_matrix(&style, area));
         }
         if let Some(t) = e.attr("transform").filter(|_| style.transform.is_empty()) {
             m = m.then(transform(t));
         }
+        let drawing = matches!(self.mode, Mode::Draw);
+        if drawing && self.has_effects(&style) {
+            return self.with_effects(n, &style, &m, depth);
+        }
+        let first = if let Mode::Stencil(l) = &self.mode { l.len() } else { 0 };
+        self.body(n, &style, &m, depth, style.opacity);
+        // Shapes that clip can be clipped themselves.
+        if let (Mode::Stencil(_), Some(id)) = (&self.mode, clip_reference(&style)) {
+            let bounds = self.bounding_box(n, &style, depth).unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
+            let area = self.clip.bounds;
+            let mask = self.clip_mask(id, &bounds, &m, &area, depth + 8);
+            if let (Mode::Stencil(l), Some(mask)) = (&mut self.mode, mask) {
+                l[first..].iter_mut().for_each(|l| l.multiply(&mask));
+            }
+        }
+    }
+
+    /// Draws an element whose transform and effects are taken care of.
+    fn body(&mut self, n: NodeId, style: &ComputedStyle, m: &Matrix, depth: usize, opacity: f32) {
+        let Some(e) = self.doc.element(n) else { return };
         let get = |name: &str| self.coordinate(e, name).unwrap_or(0.0);
         let mut shape = Outline { lines: Vec::new(), tolerance: 1.0 / m.mean_scale().max(1e-6) };
         let ellipse = |shape: &mut Outline, cx: f32, cy: f32, rx: f32, ry: f32| {
@@ -651,10 +685,10 @@ impl Renderer<'_> {
         };
         match e.name.as_str() {
             "g" | "a" | "switch" => {
-                if style.opacity < 1.0 {
-                    return self.group(n, &m, depth, style.opacity);
+                if opacity < 1.0 && matches!(self.mode, Mode::Draw) {
+                    return self.group(n, m, depth, opacity);
                 }
-                return self.children(n, &m, depth);
+                return self.children(n, m, depth);
             }
             "svg" => {
                 let (w, h) = self.viewport;
@@ -664,7 +698,7 @@ impl Renderer<'_> {
                     self.coordinate(e, "width").unwrap_or(w),
                     self.coordinate(e, "height").unwrap_or(h),
                 );
-                return self.viewport_element(n, &area, &m, depth);
+                return self.viewport_element(n, &area, m, depth);
             }
             "use" => {
                 let href = e.attrs.iter().find(|a| a.name == "href" || a.name == "xlink:href").map(|a| a.value.as_str());
@@ -682,7 +716,7 @@ impl Renderer<'_> {
                 }
                 return self.element(target, &m, depth + 1);
             }
-            "text" => return self.text(n, &m),
+            "text" => return self.text(n, m),
             "path" => shape.path_data(e.attr("d").unwrap_or("")),
             "rect" => {
                 let r = Rect::new(get("x"), get("y"), get("width"), get("height"));
@@ -703,12 +737,21 @@ impl Renderer<'_> {
             _ => return,
         }
         if !shape.lines.is_empty() && style.text.visible {
-            self.fill_and_stroke(&shape, &shape.bounds(), &style, style.opacity, &m, e.name != "line");
+            self.fill_and_stroke(&shape, &shape.bounds(), style, opacity, m, e.name != "line");
         }
     }
 
     fn fill_and_stroke(&mut self, shape: &Outline, bounds: &Rect, s: &ComputedStyle, opacity: f32, m: &Matrix, fill: bool) {
         let t = &s.text;
+        match &mut self.mode {
+            Mode::Draw => {}
+            Mode::Measure(_) => return self.mode.measure(bounds.map(m)),
+            Mode::Stencil(l) => {
+                let even_odd = s.raw("clip-rule").is_some_and(|v| v.iter().any(|t| t.is_ident("evenodd")));
+                l.push(Mask::from_path(&shape.fill(even_odd), m, &self.clip.bounds));
+                return;
+            }
+        }
         if fill {
             let path = shape.fill(t.fill_even_odd);
             self.paint(&path, bounds, &t.fill, t.fill_opacity * opacity, t.color, m);
@@ -739,8 +782,8 @@ impl Renderer<'_> {
             return;
         }
         let mut layer = Canvas::layer(&b);
-        let mut inner = Renderer { canvas: &mut layer, fonts: self.fonts.as_deref_mut(), ..*self };
-        inner.children(n, m, depth);
+        let clip = self.clip;
+        self.onto(&mut layer, clip, Mode::Draw).children(n, m, depth);
         self.canvas.draw_layer(&layer, opacity);
     }
 
@@ -776,6 +819,8 @@ impl Renderer<'_> {
             SvgPaint::Url(id) => {
                 if let Some(g) = self.gradient(id, bounds, opacity, current, m) {
                     self.canvas.fill_path(path, m, &g, self.clip);
+                } else if let Some(p) = self.pattern(id, bounds, opacity, m) {
+                    self.canvas.fill_path(path, m, &p, self.clip);
                 }
             }
         }
@@ -783,7 +828,7 @@ impl Renderer<'_> {
 
     fn gradient(&self, id: &str, bounds: &Rect, opacity: f32, current: Color, m: &Matrix) -> Option<GradientPaint> {
         let n = self.by_id(id)?;
-        let e = self.doc.element(n)?;
+        let e = self.doc.element(n).filter(|e| e.name.ends_with("Gradient"))?;
         // Attributes and stops may come from a referenced gradient.
         let mut chain = vec![(n, e)];
         while chain.len() < 8 {

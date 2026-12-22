@@ -129,7 +129,11 @@ fn mix(op: Operator, b: [f32; 3], s: [f32; 3]) -> [f32; 3] {
 
 /// Combines two premultiplied pixels.
 fn combine(op: Operator, d: Pixel, s: Pixel) -> Pixel {
-    let (d, s) = (d.map(|v| v as f32 / 255.0), s.map(|v| v as f32 / 255.0));
+    combine_exact(op, d.map(|v| v as f32 / 255.0), s.map(|v| v as f32 / 255.0)).map(|v| (v * 255.0 + 0.5) as u8)
+}
+
+/// The same with values from 0 to 1.
+pub fn combine_exact(op: Operator, d: [f32; 4], s: [f32; 4]) -> [f32; 4] {
     let (ad, a_s) = (d[3], s[3]);
     let (fs, fd) = match op {
         SourceIn => (ad, 0.0),
@@ -155,7 +159,7 @@ fn combine(op: Operator, d: Pixel, s: Pixel) -> Pixel {
             out[i] = (1.0 - a_s) * d[i] + (1.0 - ad) * s[i] + ad * a_s * m[i];
         }
     }
-    out.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
+    out.map(|v| v.clamp(0.0, 1.0))
 }
 
 /// Puts a layer onto a canvas. Operators that remove what is underneath

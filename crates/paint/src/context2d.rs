@@ -370,7 +370,7 @@ impl Context2d {
         }
         let all = self.canvas.bounds();
         // Shadows can fall into view from outside of it.
-        let reach = if has_shadow { (s.shadow_blur * 1.5 + s.shadow_offset.0.abs().max(s.shadow_offset.1.abs())).min(4096.0) as i32 + 2 } else { 0 } + crate::effects::reach(filters, 1.0);
+        let reach = if has_shadow { (s.shadow_blur * 1.5 + s.shadow_offset.0.abs().max(s.shadow_offset.1.abs())).min(4096.0) as i32 + 2 } else { 0 } + crate::effects::reach(filters, 1.0, &Rect::new(0.0, 0.0, 0.0, 0.0));
         let around = Bounds { x0: all.x0 - reach, y0: all.y0 - reach, x1: all.x1 + reach, y1: all.y1 + reach };
         let mut layer = Canvas::layer(&around);
         step(&mut layer, paint, &Clip::new(around));

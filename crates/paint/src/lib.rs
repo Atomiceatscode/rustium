@@ -21,7 +21,7 @@ use bitmap::{GradientPaint, GradientShape, ImagePaint};
 use blend::composite;
 use canvas::{premultiply, Mask, Paint, PathBuilder};
 use effects::Lens;
-use rustium_css::effects::RefBox;
+use rustium_css::effects::{Filter, RefBox};
 use rustium_css::gradient::{Gradient, Line};
 use rustium_css::style::*;
 use rustium_css::{Color, ComputedStyle, Size, StyleTree};
@@ -667,6 +667,15 @@ impl<'a> Painter<'a> {
                 }
             }
         }
+        if let (Some(id), Target::Canvas(c)) = (svg::clip_reference(s), &self.target) {
+            let (r, area) = (border_box(f, x, y), cx.clip.bounds.intersect(&c.bounds()));
+            if area.is_empty() {
+                return;
+            }
+            if let Some(mask) = self.outside(&area, |o| o.clip(id, &r, &cx.m, &area)) {
+                cx.clip = cx.clip.intersect_mask(mask);
+            }
+        }
         if let Some([t, right, b, l]) = s.clip_rect() {
             let r = border_box(f, x, y);
             let far = |v: Option<f32>, d: f32| v.unwrap_or(d);
@@ -697,20 +706,22 @@ impl<'a> Painter<'a> {
         let mut inner = cx.clone();
         if !filters.is_empty() {
             clip = cx.clip.clone();
-            let pad = effects::reach(&filters, k);
+            let pad = effects::reach(&filters, k, &border_box(f, x, y));
             area = Bounds { x0: area.x0 - pad, y0: area.y0 - pad, x1: area.x1 + pad, y1: area.y1 + pad };
             inner.clip = Clip::new(area);
         }
         let mut layer = Canvas::layer(&area);
         self.nested(&mut layer).paint_self(f, x, y, &inner, own_layers);
-        effects::filter(&mut layer, &filters, k, s.text.color);
         let r = border_box(f, x, y);
         if let (false, Target::Canvas(c)) = (behind.is_empty(), &self.target) {
-            if let Some(b) = effects::backdrop(c, &Bounds::around(&r.map(&cx.m)), &behind, k) {
-                let shape = Clip::new(bounds).intersect(&r, &radii(s, &r), &cx.m);
+            let pad = effects::reach(&behind, k, &r);
+            if let Some(mut b) = effects::backdrop(c, &Bounds::around(&r.map(&cx.m)), pad) {
+                self.run_filters(&mut b, &behind, &r, &cx.m, s);
+                let shape = Clip::new(area).intersect(&r, &radii(s, &r), &cx.m);
                 composite(&mut layer, &b, Operator::DestinationOver, &shape);
             }
         }
+        self.run_filters(&mut layer, &filters, &r, &cx.m, s);
         if masked {
             inner.clip = Clip::new(area);
             let mask = self.mask(f, &Boxes::new(f, x, y), &area, &inner);
@@ -722,6 +733,24 @@ impl<'a> Painter<'a> {
         }
     }
 
+    fn run_filters(&mut self, layer: &mut Canvas, filters: &[Filter], r: &Rect, m: &Matrix, s: &ComputedStyle) {
+        if filters.iter().any(|f| matches!(f, Filter::Url(_))) {
+            let area = layer.bounds();
+            self.outside(&area, |o| o.filter(layer, filters, r, m, s));
+        } else {
+            effects::filter(layer, filters, m.mean_scale(), s.text.color);
+        }
+    }
+
+    /// Follows references to SVG elements.
+    fn outside<T>(&mut self, area: &Bounds, f: impl FnOnce(&mut svg::Outside) -> T) -> T {
+        let b = self.root_context.clip.bounds;
+        let k = self.scene.scale;
+        let size = ((b.x1 - b.x0) as f32 / k, (b.y1 - b.y0) as f32 / k);
+        let (mut canvas, clip) = (Canvas::new(1, 1), Clip::new(*area));
+        f(&mut svg::Outside::new(self.scene.doc, self.scene.styles, size, self.fonts, &mut canvas, &clip))
+    }
+
     /// The layers of a mask put together, as alpha.
     fn mask(&mut self, f: &Fragment, boxes: &Boxes, area: &Bounds, cx: &Context) -> Canvas {
         let s = &f.style;
@@ -731,8 +760,12 @@ impl<'a> Painter<'a> {
         for i in (0..count).rev() {
             let mut layer = Canvas::layer(area);
             match &s.mask.image[i] {
-                // References to mask elements are not followed.
-                Image::Url(u) if u.contains('#') && !self.res.images.contains_key(&**u) => layer.pixels.fill([0, 0, 0, 255]),
+                Image::Url(u) if u.contains('#') && !self.res.images.contains_key(&**u) => {
+                    let id = u.split_once('#').map_or("", |u| u.1);
+                    if let Some(l) = self.outside(area, |o| o.mask(id, &boxes.border, &cx.m, area)) {
+                        layer = l;
+                    }
+                }
                 _ => self.nested(&mut layer).paint_image(s, &s.mask, i, BoxArea::Border, boxes, &corners, cx),
             }
             if s.layer_word("mask-mode", i).as_deref() == Some("luminance") {

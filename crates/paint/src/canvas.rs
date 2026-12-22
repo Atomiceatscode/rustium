@@ -293,6 +293,29 @@ impl Mask {
         mask
     }
 
+    /// Covers what another mask of the same place covers as well.
+    pub fn unite(&mut self, o: &Mask) {
+        let b = self.bounds.intersect(&o.bounds);
+        let (w, ow) = (self.width(), o.width());
+        for y in b.y0..b.y1 {
+            for x in b.x0..b.x1 {
+                let v = o.data[(y - o.bounds.y0) as usize * ow + (x - o.bounds.x0) as usize];
+                let d = &mut self.data[(y - self.bounds.y0) as usize * w + (x - self.bounds.x0) as usize];
+                *d = v.max(*d);
+            }
+        }
+    }
+    /// Keeps only what another mask covers.
+    pub fn multiply(&mut self, o: &Mask) {
+        let (b, w) = (self.bounds, self.width().max(1));
+        for (i, d) in self.data.iter_mut().enumerate() {
+            let (x, y) = (b.x0 + (i % w) as i32, b.y0 + (i / w) as i32);
+            let inside = x >= o.bounds.x0 && x < o.bounds.x1;
+            let v = o.row(y).filter(|_| inside).map_or(0, |r| r[(x - o.bounds.x0) as usize]);
+            *d = ((*d as u32 * v as u32 + 127) / 255) as u8;
+        }
+    }
+
     fn row(&self, y: i32) -> Option<&[u8]> {
         if y < self.bounds.y0 || y >= self.bounds.y1 {
             return None;
@@ -558,6 +581,13 @@ impl Clip {
 
     pub fn intersect_path(&self, p: &Path, m: &Matrix) -> Clip {
         let mask = Mask::from_path(p, m, &self.bounds);
+        let mut c = self.clone();
+        c.bounds = c.bounds.intersect(&mask.bounds);
+        c.shapes.push(Shape::Mask(Rc::new(mask)));
+        c
+    }
+
+    pub fn intersect_mask(&self, mask: Mask) -> Clip {
         let mut c = self.clone();
         c.bounds = c.bounds.intersect(&mask.bounds);
         c.shapes.push(Shape::Mask(Rc::new(mask)));

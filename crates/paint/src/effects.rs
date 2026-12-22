@@ -47,10 +47,12 @@ impl crate::canvas::Paint for Texels<'_> {
 }
 
 /// How many pixels around the visible part filters can bring into view.
-pub fn reach(filters: &[Filter], scale: f32) -> i32 {
+pub fn reach(filters: &[Filter], scale: f32, bounds: &Rect) -> i32 {
     let one = |f: &Filter| match f {
         Filter::Blur(r) => r * 3.0,
         Filter::DropShadow(x, y, r, _) => r * 3.0 + x.abs().max(y.abs()),
+        // Most filter elements reach a tenth further on each side.
+        Filter::Url(_) => (bounds.w().max(bounds.h()) * 0.2 + 20.0).min(600.0),
         _ => 0.0,
     };
     (filters.iter().map(one).sum::<f32>() * scale).ceil().min(4000.0) as i32 + if filters.is_empty() { 0 } else { 2 }
@@ -78,10 +80,10 @@ pub fn filter(layer: &mut Canvas, filters: &[Filter], scale: f32, current: Color
 }
 
 /// Rows of factors for red, green and blue, and something to add.
-type ColorMatrix = [[f32; 4]; 3];
+pub(crate) type ColorMatrix = [[f32; 4]; 3];
 
 /// The matrices of Filter Effects 1 §9.
-fn matrix(f: &Filter) -> ColorMatrix {
+pub(crate) fn matrix(f: &Filter) -> ColorMatrix {
     let each = |k: f32, add: f32| [[k, 0.0, 0.0, add], [0.0, k, 0.0, add], [0.0, 0.0, k, add]];
     // Between the plain colours and a matrix.
     let part = |full: [[f32; 3]; 3], a: f32| -> ColorMatrix {
@@ -127,10 +129,15 @@ fn recolor(layer: &mut Canvas, m: &ColorMatrix) {
     }
 }
 
+/// How far each of three box blurs reaches for a Gaussian one.
+pub fn box_size(sigma: f32) -> usize {
+    ((((sigma * sigma * 4.0 + 1.0).sqrt() - 1.0) / 2.0).round() as usize).min(1000)
+}
+
 /// Approximates a Gaussian blur with three box blurs. What is outside of the
 /// layer counts as transparent.
 pub fn blur(layer: &mut Canvas, sigma: f32) {
-    let r = ((((sigma * sigma * 4.0 + 1.0).sqrt() - 1.0) / 2.0).round() as usize).min(1000);
+    let r = box_size(sigma);
     if r == 0 {
         return;
     }
@@ -179,14 +186,13 @@ fn box_blur(src: &[Pixel], r: usize, out: &mut Vec<Pixel>) {
     }
 }
 
-/// What is behind a box, filtered. The edges are mirrored, so that nothing
-/// from outside of the box shows in it.
-pub fn backdrop(from: &Canvas, area: &Bounds, filters: &[Filter], scale: f32) -> Option<Canvas> {
+/// What is behind a box, ready to be filtered. The edges are mirrored, so
+/// that nothing from outside of the box shows in it.
+pub fn backdrop(from: &Canvas, area: &Bounds, pad: i32) -> Option<Canvas> {
     let (all, area) = (from.bounds(), area.intersect(&from.bounds()));
     if area.is_empty() {
         return None;
     }
-    let pad = reach(filters, scale);
     let mut wide = Canvas::layer(&Bounds { x0: area.x0 - pad, y0: area.y0 - pad, x1: area.x1 + pad, y1: area.y1 + pad });
     let mirror = |v: i32, a: i32, b: i32| {
         let n = b - a;
@@ -202,7 +208,6 @@ pub fn backdrop(from: &Canvas, area: &Bounds, filters: &[Filter], scale: f32) ->
                 from.pixels[((sy - all.y0) * from.width + sx - all.x0) as usize];
         }
     }
-    filter(&mut wide, filters, scale, Color::BLACK);
     Some(wide)
 }
 
