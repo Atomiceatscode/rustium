@@ -100,7 +100,11 @@ pub fn store(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCont
     }
     if let Some(v) = crate::effects::settle(i.name, value, units_for(s, name, value, ctx), Some(s.text.color)) {
         let v = v?;
-        let usual = v == i.initial || (i.name == "clip-path" && v == "none");
+        let usual = match i.name {
+            "clip-path" => v == "none",
+            "perspective-origin" => v == "50% 50%",
+            _ => v == i.initial,
+        };
         s.set_raw(i.name, if usual { None } else { Some(tokenize(&v).into()) });
         return Some(());
     }

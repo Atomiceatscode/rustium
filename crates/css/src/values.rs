@@ -564,10 +564,11 @@ fn color_function(name: &str, c: &mut Cursor) -> Option<Color> {
             return Some(if c.units.viewport.dark { dark } else { light });
         }
         "color-mix" => {
-            // The interpolation space is ignored; mixing happens in sRGB.
-            while !c.eat(&Token::Comma) {
-                c.bump()?;
+            let method = crate::gradient::method(c);
+            if method.is_some() && !c.eat(&Token::Comma) {
+                return None;
             }
+            let (space, hue) = method.unwrap_or((crate::gradient::Space::Oklab, crate::gradient::Hue::Shorter));
             let side = |c: &mut Cursor| {
                 let pct = |c: &mut Cursor| match c.peek() {
                     Some(Token::Percentage(p)) => {
@@ -589,7 +590,14 @@ fn color_function(name: &str, c: &mut Cursor) -> Option<Color> {
                 (None, Some(b)) => b,
                 _ => 0.5,
             };
-            return Some(a.mix(b, t));
+            // Less than everything leaves the rest transparent.
+            let part = match (pa, pb) {
+                (Some(a), Some(b)) => (a + b).min(1.0),
+                _ => 1.0,
+            };
+            let m = crate::gradient::mix(space, hue, a, b, t);
+            let [r, g, b] = [m[0], m[1], m[2]].map(|v| if m[3] > 0.0 { (v / m[3] * 255.0).round() as u8 } else { 0 });
+            return Some(Color { r, g, b, a: (m[3] * part * 255.0).round() as u8 });
         }
         "color" => {
             c.ident()?;

@@ -545,7 +545,7 @@ impl<'a> Painter<'a> {
             self.gather(Layer { f, x, y, cx: cx.clone(), z: 0 }, &mut planes);
             planes.sort_by(|a, b| a.depth.total_cmp(&b.depth));
             for Plane { layer: l, .. } in &planes {
-                self.paint_plane(l.f, l.x, l.y, &l.cx, is_stacking_context(&l.f.style));
+                self.paint_plane(l.f, l.x, l.y, &l.cx, true);
             }
             return;
         }
@@ -801,9 +801,11 @@ impl<'a> Painter<'a> {
         let mut cx = cx.clone();
         let outer = border_box(f, x, y);
         let plane = cx.plane.take();
-        cx.lens = None;
+        if f.node.is_some() {
+            cx.lens = None;
+        }
         if !s.raw.is_empty() {
-            cx.lens = effects::lens_below(s, &outer, &cx.m, plane.map(|p| (*p).clone())).map(Rc::new);
+            cx.lens = effects::lens_below(f, &outer, &cx.m, plane.map(|p| (*p).clone())).map(Rc::new);
         }
         if !s.clips() || !matches!(f.kind, FragmentKind::Box) {
             return (cx, x, y);
@@ -876,8 +878,15 @@ impl<'a> Painter<'a> {
             }
             if is_layer(s) {
                 let z = if s.is_positioned() { s.z_index.unwrap_or(0) } else { 0 };
-                out.push(Layer { f, x: fx, y: fy, cx: own.clone(), z });
-                if is_stacking_context(s) {
+                let mut own = own.clone();
+                // Boxes can be placed in a box that is not their parent.
+                let boxless = |n: &NodeId| self.scene.styles.get(*n).is_some_and(|s| s.display == Display::Contents);
+                let up = |n: &NodeId| self.scene.doc.flat_parent(*n);
+                let parent = f.node.map(|n| std::iter::successors(up(&n), up).find(|n| !boxless(n)));
+                own.lens = own.lens.filter(|l| f.node.is_none() || f.node == l.owner || parent == Some(l.owner));
+                let spatial = own.lens.as_ref().is_some_and(|l| l.kept);
+                out.push(Layer { f, x: fx, y: fy, cx: own, z });
+                if spatial || is_stacking_context(s) {
                     continue;
                 }
             }
@@ -1880,14 +1889,16 @@ fn turned(f: &Fragment, x: f32, y: f32, cx: &Context) -> (Context, Option<Projec
     let mut cx = cx.clone();
     let lens = cx.lens.take().filter(|_| is_layer(s));
     cx.plane = None;
-    if lens.is_none() && !s.is_transformed() {
+    // Parts of a line are not transformed.
+    let moved = s.is_transformed() && !matches!(f.kind, FragmentKind::Inline { .. });
+    if lens.is_none() && !moved {
         return (cx, None, false);
     }
     let (base, mut space) = lens.map_or((cx.m, Space::IDENTITY), |l| (l.base, l.space));
-    if s.is_transformed() {
+    if moved {
         space = space.then(transform_space(s, border_box(f, x, y)));
     }
-    cx.plane = Some(Rc::new(Lens { base, space, kept: true }));
+    cx.plane = Some(Rc::new(Lens { base, space, kept: true, owner: None }));
     let p = space.projection();
     let mut hidden = p.det().abs() < 1e-9 || (s.hides_back() && space.shows_back());
     let affine = p.affine();

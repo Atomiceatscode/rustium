@@ -1157,7 +1157,8 @@ impl Core {
                 let (x, y) = if c.fixed { (fixed.0 + c.x, fixed.1 + c.y) } else { (x + c.x, y + c.y) };
                 let is_box = !matches!(c.kind, FragmentKind::Text(_) | FragmentKind::Shape(_));
                 let r = Rect::new(x, y, c.w, c.h);
-                let inner = if is_box && c.style.is_transformed() { m.then(transform_space(&c.style, r)) } else { *m };
+                let moved = is_box && c.style.is_transformed() && !matches!(c.kind, FragmentKind::Inline { .. });
+                let inner = if moved { m.then(transform_space(&c.style, r)) } else { *m };
                 if let Some(n) = c.node.filter(|_| is_box) {
                     let (rect, empty) = (inner.projection().bounds(&r), c.is_empty_inline());
                     let side = |i: usize| c.style.border(i) + c.padding[i];

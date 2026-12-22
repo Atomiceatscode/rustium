@@ -8,6 +8,7 @@ use crate::{border_box, svg, Corners};
 use rustium_css::effects::{BasicShape, Filter, Reach, Step};
 use rustium_css::style::ComputedStyle;
 use rustium_css::{Color, Lp};
+use rustium_dom::NodeId;
 use rustium_layout::Fragment;
 
 /// Puts a layer onto a canvas.
@@ -360,16 +361,21 @@ pub struct Lens {
     pub space: Space,
     /// The children share the depth of their parent, and are sorted by it.
     pub kept: bool,
+    /// The element whose children this is for.
+    pub owner: Option<NodeId>,
 }
 
 /// The lens for the children of a box, whose own is `own`.
-pub fn lens_below(s: &ComputedStyle, r: &Rect, m: &Matrix, own: Option<Lens>) -> Option<Lens> {
-    let mut lens = s.preserves_3d().then(|| own.unwrap_or(Lens { base: *m, space: Space::IDENTITY, kept: true }));
+pub fn lens_below(f: &Fragment, r: &Rect, m: &Matrix, own: Option<Lens>) -> Option<Lens> {
+    let s = &f.style;
+    let plain = Lens { base: *m, space: Space::IDENTITY, kept: false, owner: f.node };
+    let mut lens = s.preserves_3d().then(|| own.unwrap_or(plain.clone()));
     if let Some(l) = &mut lens {
         l.kept = true;
+        l.owner = f.node;
     }
     if let Some(p) = perspective(s, r) {
-        let l = lens.unwrap_or(Lens { base: *m, space: Space::IDENTITY, kept: false });
+        let l = lens.unwrap_or(plain);
         lens = Some(Lens { space: l.space.then(p), ..l });
     }
     lens

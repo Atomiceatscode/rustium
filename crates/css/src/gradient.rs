@@ -90,7 +90,7 @@ fn is_modern(t: &[Token]) -> bool {
 }
 
 /// `in <space> [<hue> hue]`.
-fn method(c: &mut Cur) -> Option<(Space, Hue)> {
+pub(crate) fn method(c: &mut Cur) -> Option<(Space, Hue)> {
     c.eat_ident("in").then_some(())?;
     let k = c.ident()?;
     let space = SPACES.iter().find(|s| s.0 == k)?.1;
@@ -584,6 +584,10 @@ impl Gradient {
             }
             out.push((t, tint(c)));
             last = Some((t, c));
+        }
+        // Repeating something without a length gives its last colour.
+        if let (true, Some(&(b, c))) = (self.repeating && out[0].0 >= out[out.len() - 1].0, out.last()) {
+            return vec![(b, c), (b, c)];
         }
         out
     }

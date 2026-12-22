@@ -1282,16 +1282,18 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
         "box-shadow" => shadows(&s.box_shadow, current, true),
         "text-shadow" => shadows(&t.shadow, current, false),
         "transform" => if s.transform.is_empty() { "none".into() } else { matrix() },
-        "transform-origin" => {
-            let depth = if s.transform_depth != 0.0 { format!(" {}", px(s.transform_depth)) } else { String::new() };
+        "transform-origin" | "perspective-origin" => {
+            let turned = name == "transform-origin";
+            let origin = if turned { s.transform_origin.clone() } else { s.perspective_origin() };
+            let depth = if turned && s.transform_depth != 0.0 { format!(" {}", px(s.transform_depth)) } else { String::new() };
             let (w, h) = used.and_then(|u| u.size).unwrap_or((0.0, 0.0));
             if used.is_some() {
                 let u = used.copied().unwrap_or_default();
                 let edge = |a: usize, b: usize| u.padding[a] + u.padding[b] + s.border(a) + s.border(b);
                 let (w, h) = if s.border_box { (w, h) } else { (w + edge(1, 3), h + edge(0, 2)) };
-                format!("{} {}{depth}", px(s.transform_origin.0.resolve(w)), px(s.transform_origin.1.resolve(h)))
+                format!("{} {}{depth}", px(origin.0.resolve(w)), px(origin.1.resolve(h)))
             } else {
-                format!("{} {}{depth}", lp(&s.transform_origin.0), lp(&s.transform_origin.1))
+                format!("{} {}{depth}", lp(&origin.0), lp(&origin.1))
             }
         }
         "translate" => s.translate.as_ref().map_or("none".into(), |(x, y, z)| {
