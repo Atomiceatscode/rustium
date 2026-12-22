@@ -379,6 +379,7 @@ fn adjust(s: &mut ComputedStyle, parent: &ComputedStyle, is_root: bool) {
         s.float = Float::None;
     }
     if is_root || s.is_floating() || s.is_out_of_flow() || in_flex_or_grid {
+        s.static_inline = s.is_out_of_flow() && s.display.is_inline_level();
         s.display = s.display.blockified();
     }
     if (s.overflow_x == Overflow::Visible) != (s.overflow_y == Overflow::Visible) {

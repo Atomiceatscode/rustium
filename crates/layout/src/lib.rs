@@ -1,0 +1,755 @@
+//! Layout: box tree construction and the CSS formatting contexts.
+//!
+//! [`layout_document`] produces a tree of positioned [`Fragment`]s. Every
+//! fragment's position is relative to the border box of its parent.
+
+mod block;
+mod boxes;
+mod flex;
+mod fonts;
+mod grid;
+mod inline;
+mod table;
+
+pub use boxes::{BoxId, BoxKind, BoxNode, BoxTree, Replaced};
+pub use fonts::{FaceId, FontContext, FontMetrics, Glyph, ShapedText};
+
+use rustium_css::style::*;
+use rustium_css::{Color, ComputedStyle, Lp, Size, StyleTree};
+use rustium_dom::{Document, NodeId};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Decoration {
+    pub lines: DecorationLines,
+    pub color: Color,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextRun {
+    pub glyphs: Vec<Glyph>,
+    pub font_size: f32,
+    /// Distance from the top of the fragment to the baseline.
+    pub baseline: f32,
+    pub decorations: Vec<Decoration>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FragmentKind {
+    Box,
+    /// One line's piece of an inline element. The flags say whether it has
+    /// the element's left and right edges.
+    Inline { left: bool, right: bool },
+    Text(TextRun),
+    Replaced(Replaced),
+}
+
+#[derive(Clone, Debug)]
+pub struct Fragment {
+    /// Border box, relative to the parent fragment's border box.
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub style: Rc<ComputedStyle>,
+    pub node: Option<NodeId>,
+    pub kind: FragmentKind,
+    pub children: Vec<Fragment>,
+    /// Positioned relative to the viewport rather than the page.
+    pub fixed: bool,
+    /// Padding resolved to pixels, for painting replaced content.
+    pub padding: [f32; 4],
+    /// Where the box's own border and background start; table captions sit
+    /// above them.
+    pub box_top: f32,
+    first_baseline: Option<f32>,
+    last_baseline: Option<f32>,
+    /// Absolutely positioned boxes still waiting for their containing block,
+    /// with their static position relative to this fragment.
+    pending: Vec<Pending>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Pending {
+    id: BoxId,
+    x: f32,
+    y: f32,
+}
+
+/// Border and padding plus margins, with `auto` margins as zero.
+#[derive(Clone, Copy, Debug, Default)]
+struct Edges {
+    margin: [f32; 4],
+    border: [f32; 4],
+    padding: [f32; 4],
+}
+
+impl Edges {
+    fn bp(&self, side: usize) -> f32 {
+        self.border[side] + self.padding[side]
+    }
+    fn bp_h(&self) -> f32 {
+        self.bp(LEFT) + self.bp(RIGHT)
+    }
+    fn bp_v(&self) -> f32 {
+        self.bp(TOP) + self.bp(BOTTOM)
+    }
+    fn margin_h(&self) -> f32 {
+        self.margin[LEFT] + self.margin[RIGHT]
+    }
+    fn margin_v(&self) -> f32 {
+        self.margin[TOP] + self.margin[BOTTOM]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Width {
+    /// Block-level: `auto` fills the containing block.
+    Fill,
+    /// `auto` shrinks to fit the given available width.
+    Shrink(f32),
+    /// The border-box width is already decided by the parent.
+    Exact(f32),
+}
+
+/// Constraints on an independently laid out box.
+#[derive(Clone, Copy, Debug)]
+struct Constraint {
+    /// Containing block size, for percentages.
+    cbw: f32,
+    cbh: Option<f32>,
+    width: Width,
+    /// Border-box height decided by the parent.
+    height: Option<f32>,
+    /// Ignore the `height` property, to find the height of the content.
+    auto_height: bool,
+}
+
+impl Constraint {
+    fn new(cbw: f32, cbh: Option<f32>, width: Width) -> Self {
+        Constraint { cbw, cbh, width, height: None, auto_height: false }
+    }
+
+    fn key(&self) -> [u32; 6] {
+        // NaN marks an absent value; no real size is NaN.
+        let opt = |v: Option<f32>| v.unwrap_or(f32::NAN).to_bits();
+        let (kind, w) = match self.width {
+            Width::Fill => (0, 0.0),
+            Width::Shrink(w) => (1, w),
+            Width::Exact(w) => (2, w),
+        };
+        [self.cbw.to_bits(), opt(self.cbh), kind, w.to_bits(), opt(self.height), self.auto_height as u32]
+    }
+}
+
+/// The outcome of a trial layout.
+#[derive(Clone, Copy, Debug)]
+struct Measured {
+    h: f32,
+    first_baseline: Option<f32>,
+}
+
+/// Looks up the natural size of a loaded image.
+pub type ImageSizes<'a> = &'a dyn Fn(&str) -> Option<(f32, f32)>;
+
+struct Layouter<'a> {
+    tree: &'a BoxTree,
+    fonts: &'a mut FontContext,
+    images: ImageSizes<'a>,
+    viewport: (f32, f32),
+    /// Text decorations propagated from block ancestors.
+    decorations: Vec<Decoration>,
+    /// Shaped inline content, by container.
+    segments: HashMap<BoxId, Rc<Vec<inline::Segment>>>,
+    /// Trial layouts. Flex, grid and table containers measure their items
+    /// before placing them; without this, nesting would cost exponential time.
+    measured: HashMap<(BoxId, [u32; 6]), Measured>,
+}
+
+/// Lays out a styled document. The result's size covers the whole page.
+pub fn layout_document(
+    doc: &Document,
+    styles: &StyleTree,
+    fonts: &mut FontContext,
+    images: ImageSizes,
+    width: f32,
+    height: f32,
+) -> Option<Fragment> {
+    let (tree, root) = BoxTree::build(doc, styles)?;
+    let mut l = Layouter {
+        tree: &tree,
+        fonts,
+        images,
+        viewport: (width, height),
+        decorations: Vec::new(),
+        segments: HashMap::new(),
+        measured: HashMap::new(),
+    };
+    let c = Constraint::new(width, Some(height), Width::Fill);
+    let mut page = Fragment::new(Rc::default(), None, width, height);
+    let mut frag = l.layout(root, c);
+    let e = l.edges(root, width);
+    frag.x = e.margin[LEFT];
+    frag.y = e.margin[TOP];
+    let bottom = frag.y + frag.h + e.margin[BOTTOM];
+    let pending = page.adopt(frag);
+    page.h = height.max(bottom);
+    // Whatever is left is positioned against the initial containing block.
+    for p in pending {
+        let f = l.layout_absolute(p, width, height);
+        page.pending.extend(f.pending.iter().copied());
+        page.children.push(f);
+    }
+    Some(page)
+}
+
+impl Fragment {
+    fn new(style: Rc<ComputedStyle>, node: Option<NodeId>, w: f32, h: f32) -> Self {
+        Fragment {
+            x: 0.0,
+            y: 0.0,
+            w,
+            h,
+            style,
+            node,
+            kind: FragmentKind::Box,
+            children: Vec::new(),
+            fixed: false,
+            padding: [0.0; 4],
+            box_top: 0.0,
+            first_baseline: None,
+            last_baseline: None,
+            pending: Vec::new(),
+        }
+    }
+
+    /// Adds a child whose position is already set, returning its pending
+    /// absolute boxes in this fragment's coordinates.
+    fn adopt(&mut self, mut child: Fragment) -> Vec<Pending> {
+        let pending = child.take_pending();
+        self.children.push(child);
+        pending
+    }
+
+    fn take_pending(&mut self) -> Vec<Pending> {
+        let (x, y) = (self.x, self.y);
+        std::mem::take(&mut self.pending).into_iter().map(|p| Pending { x: p.x + x, y: p.y + y, ..p }).collect()
+    }
+}
+
+/// The result of laying out a box's contents, in content-box coordinates.
+#[derive(Default)]
+struct Contents {
+    children: Vec<Fragment>,
+    pending: Vec<Pending>,
+    height: f32,
+    first_baseline: Option<f32>,
+    last_baseline: Option<f32>,
+}
+
+impl Contents {
+    /// Adds a positioned child, applying relative offsets.
+    fn push(&mut self, mut f: Fragment, cbw: f32, cbh: Option<f32>) {
+        if matches!(f.style.position, Position::Relative) {
+            let (dx, dy) = relative_offset(&f.style, cbw, cbh);
+            f.x += dx;
+            f.y += dy;
+        }
+        let in_flow = !f.style.is_floating();
+        if in_flow {
+            if self.first_baseline.is_none() {
+                self.first_baseline = f.first_baseline.map(|b| b + f.y);
+            }
+            if let Some(b) = f.last_baseline {
+                self.last_baseline = Some(b + f.y);
+            }
+        }
+        self.pending.extend(f.take_pending());
+        self.children.push(f);
+    }
+}
+
+fn relative_offset(s: &ComputedStyle, cbw: f32, cbh: Option<f32>) -> (f32, f32) {
+    let get = |i: usize, basis: Option<f32>| definite(&s.inset[i], basis);
+    let dx = get(LEFT, Some(cbw)).or(get(RIGHT, Some(cbw)).map(|v| -v)).unwrap_or(0.0);
+    let dy = get(TOP, cbh).or(get(BOTTOM, cbh).map(|v| -v)).unwrap_or(0.0);
+    (dx, dy)
+}
+
+/// Resolves a size that does not depend on content.
+fn definite(s: &Size, basis: Option<f32>) -> Option<f32> {
+    match s {
+        Size::Lp(l) if l.has_pct() => basis.map(|b| l.resolve(b)),
+        Size::Lp(l) => Some(l.resolve(0.0)),
+        _ => None,
+    }
+}
+
+impl<'a> Layouter<'a> {
+    fn style(&self, id: BoxId) -> &'a ComputedStyle {
+        &self.tree.get(id).style
+    }
+
+    fn edges(&self, id: BoxId, cbw: f32) -> Edges {
+        let s = self.style(id);
+        let mut e = Edges::default();
+        for i in 0..4 {
+            // Percentages of margins and padding refer to the width on all sides.
+            e.margin[i] = definite(&s.margin[i], Some(cbw)).unwrap_or(0.0);
+            e.padding[i] = s.padding[i].resolve(cbw).max(0.0);
+            e.border[i] = s.border(i);
+        }
+        // Cells in a collapsed table have no spacing; table boxes themselves
+        // have no padding in that mode.
+        if self.tree.get(id).kind == BoxKind::Table && s.text.border_collapse {
+            e.padding = [0.0; 4];
+        }
+        e
+    }
+
+    /// Converts a specified width or height to a border-box size.
+    fn to_border_box(s: &ComputedStyle, v: f32, bp: f32) -> f32 {
+        if s.border_box {
+            v.max(bp)
+        } else {
+            v.max(0.0) + bp
+        }
+    }
+
+    /// Resolves a width property to a border-box width.
+    fn resolve_width(&mut self, id: BoxId, size: &Size, cbw: f32, avail: f32, e: &Edges) -> Option<f32> {
+        Some(match size {
+            Size::Auto => return None,
+            Size::Lp(l) => Self::to_border_box(self.style(id), l.resolve(cbw), e.bp_h()),
+            Size::MinContent => self.intrinsic(id).0,
+            Size::MaxContent => self.intrinsic(id).1,
+            Size::FitContent => {
+                let (min, max) = self.intrinsic(id);
+                max.min(avail.max(min))
+            }
+        })
+    }
+
+    fn clamp_width(&mut self, id: BoxId, mut w: f32, cbw: f32, avail: f32, e: &Edges) -> f32 {
+        let s = self.style(id);
+        if let Some(max) = self.resolve_width(id, &s.max_width, cbw, avail, e) {
+            w = w.min(max);
+        }
+        if let Some(min) = self.resolve_width(id, &s.min_width, cbw, avail, e) {
+            w = w.max(min);
+        }
+        w.max(e.bp_h())
+    }
+
+    /// Used border-box width of a box under `c`.
+    fn used_width(&mut self, id: BoxId, c: &Constraint, e: &Edges) -> f32 {
+        let s = self.style(id);
+        let (avail, shrink) = match c.width {
+            Width::Exact(w) => return w,
+            Width::Fill => (c.cbw - e.margin_h(), false),
+            Width::Shrink(a) => (a - e.margin_h(), true),
+        };
+        let w = match self.resolve_width(id, &s.width, c.cbw, avail, e) {
+            Some(w) => w,
+            None => {
+                let from_ratio = s.aspect_ratio.and_then(|r| {
+                    let h = c.height.or_else(|| {
+                        definite(&s.height, c.cbh).map(|h| Self::to_border_box(s, h, e.bp_v()))
+                    })?;
+                    Some((h - e.bp_v()).max(0.0) * r + e.bp_h())
+                });
+                match from_ratio {
+                    Some(w) => w,
+                    None if shrink || self.tree.get(id).kind == BoxKind::Table => {
+                        let (min, max) = self.intrinsic(id);
+                        max.min(avail.max(min))
+                    }
+                    None => avail,
+                }
+            }
+        };
+        let w = self.clamp_width(id, w, c.cbw, avail, e);
+        if self.tree.get(id).kind == BoxKind::Table {
+            // Tables never become narrower than their content.
+            return w.max(self.intrinsic(id).0);
+        }
+        w
+    }
+
+    /// The border-box height, if it does not depend on content.
+    fn definite_height(&self, id: BoxId, c: &Constraint, e: &Edges, w: f32) -> Option<f32> {
+        if c.height.is_some() {
+            return c.height;
+        }
+        let s = self.style(id);
+        let specified = if c.auto_height { None } else { definite(&s.height, c.cbh) };
+        let h = match specified {
+            Some(h) => Self::to_border_box(s, h, e.bp_v()),
+            None => (w - e.bp_h()).max(0.0) / s.aspect_ratio? + e.bp_v(),
+        };
+        Some(self.clamp_height(id, h, c.cbh, e))
+    }
+
+    fn clamp_height(&self, id: BoxId, mut h: f32, cbh: Option<f32>, e: &Edges) -> f32 {
+        let s = self.style(id);
+        if let Some(max) = definite(&s.max_height, cbh) {
+            h = h.min(Self::to_border_box(s, max, e.bp_v()));
+        }
+        if let Some(min) = definite(&s.min_height, cbh) {
+            h = h.max(Self::to_border_box(s, min, e.bp_v()));
+        }
+        h.max(e.bp_v())
+    }
+
+    /// Lays out a box that establishes its own formatting context.
+    fn layout(&mut self, id: BoxId, c: Constraint) -> Fragment {
+        let b = self.tree.get(id);
+        // Decorations do not propagate into atomic inlines, floats or
+        // absolutely positioned boxes.
+        let isolated = b.style.display.is_inline_level() || b.style.is_floating() || b.style.is_out_of_flow();
+        let saved = isolated.then(|| std::mem::take(&mut self.decorations));
+        let depth = self.push_decoration(&b.style);
+        let e = self.edges(id, c.cbw);
+        let mut f = match &b.kind {
+            BoxKind::Replaced(r) => self.layout_replaced(id, r, &c, &e),
+            _ => {
+                let w = self.used_width(id, &c, &e);
+                let h = self.definite_height(id, &c, &e, w);
+                let cw = (w - e.bp_h()).max(0.0);
+                let ch = h.map(|h| (h - e.bp_v()).max(0.0));
+                match b.kind {
+                    BoxKind::Table => self.layout_table(id, w, h, &c, &e),
+                    BoxKind::Flex => {
+                        let k = self.flex_contents(id, cw, ch, &c, &e);
+                        self.finish(id, w, h, k, &c, &e)
+                    }
+                    BoxKind::Grid => {
+                        let k = self.grid_contents(id, cw, ch, &c, &e);
+                        self.finish(id, w, h, k, &c, &e)
+                    }
+                    _ => {
+                        let k = self.block_root_contents(id, cw, ch);
+                        self.finish(id, w, h, k, &c, &e)
+                    }
+                }
+            }
+        };
+        self.decorations.truncate(depth);
+        if let Some(s) = saved {
+            self.decorations = s;
+        }
+        f.padding = e.padding;
+        f
+    }
+
+    /// Finds the size a box would have, without keeping its layout.
+    fn measure(&mut self, id: BoxId, c: Constraint) -> Measured {
+        let key = (id, c.key());
+        if let Some(m) = self.measured.get(&key) {
+            return *m;
+        }
+        let f = self.layout(id, c);
+        let m = Measured { h: f.h, first_baseline: f.first_baseline };
+        self.measured.insert(key, m);
+        m
+    }
+
+    /// The content-box height an auto-height container ends up with once its
+    /// own `min-height` and `max-height` apply.
+    fn clamped_content_height(&self, id: BoxId, h: f32, c: &Constraint, e: &Edges) -> f32 {
+        self.clamp_height(id, h + e.bp_v(), c.cbh, e) - e.bp_v()
+    }
+
+    fn push_decoration(&mut self, s: &ComputedStyle) -> usize {
+        let depth = self.decorations.len();
+        if s.text_decoration.any() {
+            let color = s.text_decoration_color.unwrap_or(s.text.color);
+            self.decorations.push(Decoration { lines: s.text_decoration, color });
+        }
+        depth
+    }
+
+    /// Builds the fragment for a box from its laid out contents.
+    fn finish(
+        &mut self,
+        id: BoxId,
+        w: f32,
+        definite_h: Option<f32>,
+        mut c: Contents,
+        cx: &Constraint,
+        e: &Edges,
+    ) -> Fragment {
+        let b = self.tree.get(id);
+        let h = definite_h.unwrap_or_else(|| self.clamp_height(id, c.height + e.bp_v(), cx.cbh, e));
+        if b.marker.is_some() {
+            self.add_marker(id, &mut c);
+        }
+        let mut dy = e.bp(TOP);
+        if b.center_content {
+            dy += ((h - e.bp_v() - c.height) / 2.0).max(0.0).floor();
+        }
+        let dx = e.bp(LEFT);
+        for k in &mut c.children {
+            k.x += dx;
+            k.y += dy;
+        }
+        let mut f = Fragment::new(b.style.clone(), b.node, w, h);
+        f.children = c.children;
+        f.first_baseline = c.first_baseline.map(|b| b + dy);
+        f.last_baseline = c.last_baseline.map(|b| b + dy);
+        f.padding = e.padding;
+        f.pending = c.pending.into_iter().map(|p| Pending { x: p.x + dx, y: p.y + dy, ..p }).collect();
+        if b.style.is_positioned() || !b.style.transform.is_empty() {
+            self.resolve_pending(&mut f, e);
+        }
+        f
+    }
+
+    /// Positions pending absolute boxes against this fragment's padding box.
+    fn resolve_pending(&mut self, f: &mut Fragment, e: &Edges) {
+        let transformed = !f.style.transform.is_empty();
+        let (keep, mine): (Vec<_>, Vec<_>) = std::mem::take(&mut f.pending)
+            .into_iter()
+            .partition(|p| self.style(p.id).position == Position::Fixed && !transformed);
+        f.pending = keep;
+        let (bl, bt) = (e.border[LEFT], e.border[TOP]);
+        let (cbw, cbh) = (f.w - bl - e.border[RIGHT], f.h - bt - e.border[BOTTOM]);
+        for p in mine {
+            let mut a = self.layout_absolute(Pending { x: p.x - bl, y: p.y - bt, ..p }, cbw, cbh);
+            a.x += bl;
+            a.y += bt;
+            let inner = f.adopt(a);
+            f.pending.extend(inner);
+        }
+    }
+
+    /// Lays out an absolutely positioned box (CSS 2 §10.3.7, §10.6.4).
+    fn layout_absolute(&mut self, p: Pending, cbw: f32, cbh: f32) -> Fragment {
+        let s = self.style(p.id);
+        let fixed = s.position == Position::Fixed;
+        let (cbw, cbh) = if fixed { self.viewport } else { (cbw, cbh) };
+        let e = self.edges(p.id, cbw);
+        let side = |i: usize, basis: f32| definite(&s.inset[i], Some(basis));
+        let (l, r) = (side(LEFT, cbw), side(RIGHT, cbw));
+        let (t, b) = (side(TOP, cbh), side(BOTTOM, cbh));
+        let replaced = matches!(self.tree.get(p.id).kind, BoxKind::Replaced(_));
+
+        let mut c = Constraint::new(cbw, Some(cbh), Width::Shrink(cbw));
+        match (l, r) {
+            (Some(l), Some(r)) if s.width == Size::Auto && !replaced && s.aspect_ratio.is_none() => {
+                let avail = cbw - l - r;
+                let w = self.clamp_width(p.id, avail - e.margin_h(), cbw, avail, &e);
+                c.width = Width::Exact(w);
+            }
+            _ => c.width = Width::Shrink((cbw - l.or(r).unwrap_or(0.0)).max(0.0)),
+        }
+        if let (Some(t), Some(b), Size::Auto, false) = (t, b, &s.height, replaced) {
+            c.height = Some(self.clamp_height(p.id, cbh - t - b - e.margin_v(), Some(cbh), &e));
+        }
+        let mut f = self.layout(p.id, c);
+
+        let place = |start: Option<f32>, end: Option<f32>, cb: f32, len: f32, m: [usize; 2], stat: f32| {
+            let auto = [s.margin[m[0]] == Size::Auto, s.margin[m[1]] == Size::Auto];
+            match (start, end) {
+                (Some(a), Some(z)) => {
+                    let free = cb - a - z - len - e.margin[m[0]] - e.margin[m[1]];
+                    a + e.margin[m[0]]
+                        + match auto {
+                            [true, true] => (free / 2.0).max(0.0),
+                            [true, false] => free,
+                            _ => 0.0,
+                        }
+                }
+                (Some(a), None) => a + e.margin[m[0]],
+                (None, Some(z)) => cb - z - e.margin[m[1]] - len,
+                (None, None) => stat + e.margin[m[0]],
+            }
+        };
+        f.x = place(l, r, cbw, f.w, [LEFT, RIGHT], p.x);
+        f.y = place(t, b, cbh, f.h, [TOP, BOTTOM], p.y);
+        f.fixed = fixed;
+        f
+    }
+
+    // ---- replaced elements --------------------------------------------
+
+    /// Natural size and aspect ratio of replaced content.
+    fn natural_size(&self, r: &Replaced) -> (Option<(f32, f32)>, bool) {
+        match r {
+            Replaced::Image { url, .. } => match (self.images)(url) {
+                Some(s) => (Some(s), true),
+                None => (None, false),
+            },
+            _ => (None, false),
+        }
+    }
+
+    fn layout_replaced(&mut self, id: BoxId, r: &Replaced, c: &Constraint, e: &Edges) -> Fragment {
+        let b = self.tree.get(id);
+        let s: &ComputedStyle = &b.style;
+        let (natural, loaded) = self.natural_size(r);
+        // A missing image with alternative text renders as that text.
+        if let (Replaced::Image { alt, .. }, false) = (r, loaded) {
+            if !alt.is_empty() && s.width == Size::Auto && s.height == Size::Auto {
+                return self.layout_alt_text(id, alt, c, e);
+            }
+        }
+        let ratio = natural.filter(|n| n.0 > 0.0 && n.1 > 0.0).map(|n| n.0 / n.1).or(s.aspect_ratio);
+        let avail = match c.width {
+            Width::Shrink(a) => a,
+            _ => c.cbw,
+        } - e.margin_h();
+        let css_w = match c.width {
+            Width::Exact(w) => Some(w),
+            _ => match &s.width {
+                Size::Lp(l) => Some(Self::to_border_box(s, l.resolve(c.cbw), e.bp_h())),
+                _ => None,
+            },
+        }
+        .map(|w| w - e.bp_h());
+        let css_h = c
+            .height
+            .or_else(|| definite(&s.height, c.cbh).map(|h| Self::to_border_box(s, h, e.bp_v())))
+            .map(|h| h - e.bp_v());
+        let (nw, nh) = natural.unwrap_or((0.0, 0.0));
+        let (mut w, mut h) = match (css_w, css_h, ratio) {
+            (Some(w), Some(h), _) => (w, h),
+            (Some(w), None, Some(r)) => (w, w / r),
+            (Some(w), None, None) => (w, nh),
+            (None, Some(h), Some(r)) => (h * r, h),
+            (None, Some(h), None) => (nw, h),
+            (None, None, _) => (nw, nh),
+        };
+        let forced_w = matches!(c.width, Width::Exact(_));
+        if !forced_w {
+            let clamped = self.clamp_width(id, w + e.bp_h(), c.cbw, avail, e) - e.bp_h();
+            if clamped != w && css_h.is_none() {
+                if let Some(r) = ratio {
+                    h = clamped / r;
+                }
+            }
+            w = clamped;
+        }
+        if c.height.is_none() {
+            let clamped = self.clamp_height(id, h + e.bp_v(), c.cbh, e) - e.bp_v();
+            if clamped != h && css_w.is_none() && !forced_w {
+                if let Some(r) = ratio {
+                    w = clamped * r;
+                }
+            }
+            h = clamped;
+        }
+        let mut f = Fragment::new(b.style.clone(), b.node, w + e.bp_h(), h + e.bp_v());
+        f.kind = FragmentKind::Replaced(r.clone());
+        f
+    }
+
+    fn layout_alt_text(&mut self, id: BoxId, alt: &str, c: &Constraint, e: &Edges) -> Fragment {
+        let b = self.tree.get(id);
+        let m = self.fonts.metrics(&b.style.text);
+        let shaped = self.fonts.shape(alt, &b.style.text);
+        let avail = match c.width {
+            Width::Exact(w) => w - e.bp_h(),
+            Width::Shrink(a) => a,
+            Width::Fill => c.cbw,
+        };
+        let h = m.ascent + m.descent;
+        let mut f = Fragment::new(b.style.clone(), b.node, shaped.width.min(avail) + e.bp_h(), h + e.bp_v());
+        let mut t = Fragment::new(b.style.clone(), b.node, shaped.width, h);
+        (t.x, t.y) = (e.bp(LEFT), e.bp(TOP));
+        t.kind = FragmentKind::Text(TextRun {
+            glyphs: shaped.glyphs,
+            font_size: b.style.text.font_size,
+            baseline: m.ascent,
+            decorations: Vec::new(),
+        });
+        f.children.push(t);
+        f.last_baseline = Some(e.bp(TOP) + m.ascent);
+        f
+    }
+
+    // ---- intrinsic sizes ----------------------------------------------
+
+    /// Minimum and maximum content widths, as border-box sizes.
+    fn intrinsic(&mut self, id: BoxId) -> (f32, f32) {
+        let b = self.tree.get(id);
+        if let Some(i) = b.intrinsic.get() {
+            return i;
+        }
+        // Percentages have no basis here, so they contribute nothing.
+        let e = self.edges(id, 0.0);
+        let s: &ComputedStyle = &b.style;
+        let fixed = |z: &Size| match z {
+            Size::Lp(l) if !l.has_pct() => Some(Self::to_border_box(s, l.resolve(0.0), e.bp_h())),
+            _ => None,
+        };
+        let (mut min, mut max) = match fixed(&s.width) {
+            Some(w) if b.kind != BoxKind::Table => (w, w),
+            w => {
+                let (lo, hi) = self.content_intrinsic(id);
+                (lo.max(w.unwrap_or(0.0)), hi.max(lo).max(w.unwrap_or(0.0)))
+            }
+        };
+        if let Some(m) = fixed(&s.max_width) {
+            (min, max) = (min.min(m), max.min(m));
+        }
+        if let Some(m) = fixed(&s.min_width) {
+            (min, max) = (min.max(m), max.max(m));
+        }
+        b.intrinsic.set(Some((min, max)));
+        (min, max)
+    }
+
+    /// Border-box widths from content alone, ignoring the width properties.
+    fn content_intrinsic(&mut self, id: BoxId) -> (f32, f32) {
+        let b = self.tree.get(id);
+        let e = self.edges(id, 0.0);
+        let (lo, hi) = match &b.kind {
+            BoxKind::Replaced(r) => {
+                let full = self.replaced_natural_width(id, r, &e);
+                // Images limited by a percentage can shrink to nothing.
+                let pct = |z: &Size| matches!(z, Size::Lp(l) if l.has_pct());
+                let shrinks = pct(&b.style.width) || pct(&b.style.max_width);
+                (if shrinks { 0.0 } else { full }, full)
+            }
+            BoxKind::BlockContainer => self.block_intrinsic(id),
+            BoxKind::Flex => self.flex_intrinsic(id),
+            BoxKind::Grid => self.grid_intrinsic(id),
+            BoxKind::Table => self.table_intrinsic(id),
+            _ => self.inline_intrinsic(id),
+        };
+        (lo + e.bp_h(), hi.max(lo) + e.bp_h())
+    }
+
+    fn replaced_natural_width(&mut self, id: BoxId, r: &Replaced, e: &Edges) -> f32 {
+        let s = self.style(id);
+        let (natural, loaded) = self.natural_size(r);
+        if let (Replaced::Image { alt, .. }, false) = (r, loaded) {
+            if !alt.is_empty() && s.width == Size::Auto && s.height == Size::Auto {
+                let c = Constraint::new(0.0, None, Width::Shrink(f32::MAX));
+                return self.layout_alt_text(id, alt, &c, e).w - e.bp_h();
+            }
+        }
+        let ratio = natural.filter(|n| n.1 > 0.0).map(|n| n.0 / n.1).or(s.aspect_ratio);
+        match (definite(&s.height, None), ratio) {
+            (Some(h), Some(r)) => (Self::to_border_box(s, h, e.bp_v()) - e.bp_v()) * r,
+            _ => natural.map_or(0.0, |n| n.0),
+        }
+    }
+
+    /// Intrinsic sizes including margins.
+    fn outer_intrinsic(&mut self, id: BoxId) -> (f32, f32) {
+        let m = self.edges(id, 0.0).margin_h();
+        let (lo, hi) = self.intrinsic(id);
+        (lo + m, hi + m)
+    }
+}
+
+/// Resolves a gap, treating percentages of an unknown size as zero.
+fn resolve_gap(g: &Lp, basis: Option<f32>) -> f32 {
+    g.resolve(basis.unwrap_or(0.0)).max(0.0)
+}
+
+#[cfg(test)]
+mod tests;
