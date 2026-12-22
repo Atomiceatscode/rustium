@@ -13,6 +13,7 @@ pub(crate) mod motion;
 mod node;
 pub(crate) mod range;
 mod window;
+mod worker;
 
 use crate::core::{After, Core, Task};
 use crate::script;
@@ -31,6 +32,7 @@ pub(crate) use html::{is_focusable, labeled_control, select_index, selected_inde
 pub(crate) use geometry::{scroll_into_view, Align};
 pub(crate) use node::{byte_at, units};
 pub(crate) use window::{enter, fetched, go_to, is_busy, next_wake, restore, socket_event, tick, Timers};
+pub(crate) use worker::{mail, worker_event};
 
 /// How a property reflects a content attribute.
 #[derive(Clone, Copy)]
@@ -87,6 +89,12 @@ pub(crate) struct Js {
     pub fetches: HashMap<u32, Value>,
     /// Open connections, and whether they were ever open.
     pub sockets: HashMap<u32, (rustium_net::Socket, bool)>,
+    pub workers: HashMap<u32, crate::worker::Handle>,
+    pub ports: crate::post::Ports,
+    pub blobs: crate::post::BlobUrls,
+    /// Some offscreen canvas belongs to an element, and one was drawn on.
+    pub showing: bool,
+    pub drawn: bool,
     pub next_id: u32,
     pub observers_queued: bool,
     /// The event that listeners are handling, for `window.event`.
@@ -244,6 +252,12 @@ pub(crate) fn dom_error(vm: &mut Vm, name: &str, message: impl Into<String>) -> 
     let proto = js(vm).protos[c::DOM_EXCEPTION as usize];
     let mark = vm.mark();
     let message: String = message.into();
+    if name == "QuotaExceededError" {
+        let m = vm.new_str(message.as_str());
+        if let Ok(e) = hosted(vm, "quotaError", &[m]) {
+            return e;
+        }
+    }
     let o = vm.error_object(proto, None);
     vm.keep(Value::Obj(o));
     let trace = vm.trace(format!("{name}: {message}").as_str().into());
@@ -578,6 +592,7 @@ const BOOT: &str = concat!(
     include_str!("boot/3-dom.js"),
     include_str!("boot/4-svg.js"),
     include_str!("boot/5-animation.js"),
+    include_str!("boot/6-worker.js"),
 );
 
 /// Gives a new world the interfaces of the web.
@@ -651,6 +666,7 @@ pub(crate) fn install(vm: &mut Vm) {
     geometry::natives(vm, natives);
     canvas::natives(vm, natives);
     motion::natives(vm, natives);
+    worker::natives(vm, natives);
     match vm.run_internal(BOOT, "internal:boot.js") {
         Ok(boot) => {
             let g = Value::Obj(vm.global);

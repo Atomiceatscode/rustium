@@ -871,14 +871,17 @@ fn post(vm: &mut Vm, target: u32, args: &[Value]) -> Res {
     let origin = if origin.starts_with("null") { "null".to_string() } else { origin };
     let me = here(vm);
     let realm = realm_of_context(vm, target);
-    let list: Vec<Value> = args.to_vec();
+    let packed = hosted(vm, "packMessage", args)?;
+    vm.keep(packed);
+    let [to, list] = vm.array_like(packed)?[..] else { return Ok(Value::Undefined) };
+    let items = super::worker::to_items(vm, list)?;
     within(vm, realm, |vm| {
         let source = within_as(vm, from, me);
         let o = vm.new_str(origin);
         vm.keep(o);
-        let mut all = vec![source, o];
-        all.extend(list);
-        hosted(vm, "postMessage", &all)
+        let list = super::worker::from_items(vm, items);
+        vm.keep(list);
+        hosted(vm, "postMessage", &[source, o, to, list])
     })
 }
 /// The window of a context as the current realm sees it, for a sender that

@@ -292,8 +292,36 @@ extend(global.HTMLCanvasElement.prototype, {
     const b = this.width && this.height ? asBlob(this, type, quality) : null;
     setTimeout(() => call(f, undefined, b));
   },
-  transferControlToOffscreen() { throw error('NotSupportedError', 'Not supported.'); },
+  transferControlToOffscreen() {
+    if (contextOf.has(this) || taken.has(this)) throw error('InvalidStateError', `Failed to execute 'transferControlToOffscreen' on 'HTMLCanvasElement': Cannot ${taken.has(this) ? 'transfer control from a canvas for more than one time' : 'transfer control from a canvas that has a rendering context'}.`);
+    taken.add(this);
+    const { port1, port2 } = new MessageChannel(), o = new OffscreenCanvas(this.width, this.height);
+    let c = null;
+    port1.onmessage = ({ data: b }) => {
+      if (this.width !== b.width) this.width = b.width;
+      if (this.height !== b.height) this.height = b.height;
+      c ??= N.context2d(this, false);
+      c.reset(); c.drawImage(b, 0, 0); b.close();
+    };
+    showOn(o, port2);
+    return o;
+  },
   captureStream() { throw error('NotSupportedError', 'Not supported.'); },
+});
+// What is drawn on an offscreen canvas that belongs to an element is sent to
+// it once the script that draws is over.
+const taken = new WeakSet(), goneCanvases = new WeakSet(), screens = new WeakMap();
+const shown = new Set();
+const showOn = (o, port) => { screens.set(o, port); shown.add(o); N.watchCanvases(); };
+register('showCanvases', () => {
+  for (const o of shown) {
+    const port = screens.get(o);
+    if (!port) shown.delete(o);
+    else if (contextOf.has(o) && N.canvasTake(offscreen(o)) && o.width && o.height) {
+      const b = N.newImageBitmap(offscreen(o), 0, 0, 0, 0, 0, 0, false);
+      port.postMessage(b, [b]);
+    }
+  }
 });
 class OffscreenCanvas extends EventTarget {
   #w; #h; #c = null;
@@ -302,7 +330,7 @@ class OffscreenCanvas extends EventTarget {
   get width() { return this.#w; } set width(v) { this.#w = v >>> 0; this.#resize(); }
   get height() { return this.#h; } set height(v) { this.#h = v >>> 0; this.#resize(); }
   static surface(o) { return o.#c ??= N.context2d(null, false, o.#w, o.#h); }
-  getContext(kind, options = null) { return getContext(this, kind, options, (opaque) => this.#c = N.context2d(null, opaque, this.#w, this.#h)); }
+  getContext(kind, options = null) { if (goneCanvases.has(this)) throw error('InvalidStateError', "Failed to execute 'getContext' on 'OffscreenCanvas': OffscreenCanvas object is detached"); return getContext(this, kind, options, (opaque) => this.#c = N.context2d(null, opaque, this.#w, this.#h)); }
   async convertToBlob({ type = 'image/png', quality } = {}) { return asBlob(offscreen(this), type, quality); }
   transferToImageBitmap() { const c = offscreen(this), b = N.newImageBitmap(c, 0, 0, 0, 0, 0, 0, false); c.reset(); return b; }
 }
@@ -335,3 +363,27 @@ extend(global, {
     return N.newImageBitmap(image, x, y, w, h, o.resizeWidth ?? 0, o.resizeHeight ?? 0, o.imageOrientation === 'flipY');
   },
 });
+
+copies('ImageData', (v) => v instanceof ImageData, (i, put) => { const [d, w, h] = imageBytes(i); put(d); put(w); put(h); }, (get) => { const d = get(), w = get(); get(); return new ImageData(d, w); });
+for (const [n, keys] of [['DOMPoint', ['x', 'y', 'z', 'w']], ['DOMRect', ['x', 'y', 'width', 'height']]]) for (const name of [n, `${n}ReadOnly`]) {
+  const cls = global[name];
+  copies(name, (v) => v instanceof cls && Object.getPrototypeOf(v) === cls.prototype, (p, put) => { for (const k of keys) put(p[k]); }, (get) => new cls(...keys.map(get)));
+}
+copies('DOMQuad', (v) => v instanceof DOMQuad, (q, put) => { for (const k of ['p1', 'p2', 'p3', 'p4']) put(q[k]); }, (get) => new DOMQuad(get(), get(), get(), get()));
+for (const name of ['DOMMatrixReadOnly', 'DOMMatrix']) {
+  const cls = global[name];
+  copies(name, (v) => v instanceof cls && Object.getPrototypeOf(v) === cls.prototype, (m, put) => { put(m.is2D); put(m.toFloat64Array()); },
+    (get) => { const flat = get(), m = [...get()]; return new cls(flat ? [m[0], m[1], m[4], m[5], m[12], m[13]] : m); });
+}
+{
+  const { ImageBitmap } = global;
+  const write = (b, put) => { const l = N.imagePixels(b); if (!l) throw error('DataCloneError', 'An ImageBitmap with data from another origin could not be cloned.'); l.forEach(put.raw); };
+  const read = (raw) => { const w = raw(), h = raw(); return N.bitmapFromPixels(raw(), w, h); };
+  copies('ImageBitmap', (v) => v instanceof ImageBitmap && v.width > 0, write, (get) => read(get.raw));
+  moves('ImageBitmap', (v) => v instanceof ImageBitmap, (b) => b.width === 0, (b, put) => { write(b, put); b.close(); }, read);
+}
+moves('OffscreenCanvas', (v) => v instanceof OffscreenCanvas, (c) => goneCanvases.has(c), (c, put) => {
+  if (contextOf.has(c)) throw error('InvalidStateError', 'An OffscreenCanvas could not be transferred because it had a rendering context.');
+  put.raw(c.width); put.raw(c.height); put.raw(screens.has(c) ? givePort(screens.get(c)) : 0);
+  goneCanvases.add(c); screens.delete(c);
+}, (raw) => { const c = new OffscreenCanvas(raw(), raw()), port = raw(); if (port) { N.portTake(port); showOn(c, new MessagePort(SECRET, port)); } return c; });

@@ -13,9 +13,13 @@ const has = (o, k) => own.call(o, k);
 const SECRET = Symbol('secret');
 const iteratorPrototype = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()));
 
+const platform = new WeakSet();
+/** Whether an object is of one of the classes made here. */
+const isPlatform = (v) => { while ((v = Object.getPrototypeOf(v))) if (platform.has(v)) return true; return false; };
 /** Makes a class look like one of the platform's own and shows it to pages. */
 function expose(name, cls, { hidden = false, alias = [] } = {}) {
   const proto = cls.prototype;
+  platform.add(proto);
   for (const [o, skip] of [[proto, 'constructor'], [cls, 'prototype']]) {
     for (const k of Object.getOwnPropertyNames(o)) {
       if (k === skip || k === 'name' || k === 'length') continue;
@@ -48,7 +52,9 @@ function secret(key) {
   if (key !== SECRET) throw new TypeError('Illegal constructor');
 }
 const register = N.register;
-const error = (name, message) => new DOMException(message, name);
+const error = (name, message) => name === 'QuotaExceededError' ? new QuotaExceededError(message) : new DOMException(message, name);
+register('quotaError', (message) => new QuotaExceededError(message));
+delete global.SharedArrayBuffer; // Only for pages that keep others out.
 const hide = (o, k, value) => Object.defineProperty(o, k, { value, writable: true, configurable: true, enumerable: false });
 
 /** Converts to a sequence, as Web IDL does. */
@@ -123,6 +129,19 @@ function indexed(cls, list, named) {
   Object.defineProperty(cls.prototype, Symbol.iterator, { value: Array.prototype.values, writable: true, configurable: true });
   return (o) => { const p = new Proxy(o, handler); real.set(p, o); return p; };
 }
+
+class QuotaExceededError extends DOMException {
+  #quota = null; #requested = null;
+  constructor(message = '', { quota, requested } = {}) {
+    super(message, 'QuotaExceededError');
+    const number = (v, n) => { v = Number(v); if (!isFinite(v)) throw new TypeError(`Failed to construct 'QuotaExceededError': Failed to read the '${n}' property from 'QuotaExceededErrorOptions': The provided double value is non-finite.`); if (v < 0) throw new RangeError(`Failed to construct 'QuotaExceededError': ${n} must be greater than or equal to 0.`); return v; };
+    if (quota !== undefined) this.#quota = number(quota, 'quota');
+    if (requested !== undefined) this.#requested = number(requested, 'requested');
+    if (this.#quota !== null && this.#requested !== null && this.#requested < this.#quota) throw new RangeError("Failed to construct 'QuotaExceededError': requested must be greater than or equal to quota.");
+  }
+  get quota() { return this.#quota; } get requested() { return this.#requested; }
+}
+expose('QuotaExceededError', QuotaExceededError);
 
 // ---- URLs ----------------------------------------------------------------
 
@@ -220,7 +239,6 @@ function need(args, n, method, name) {
 pairs(URLSearchParams, 'URLSearchParams', (p) => paramsList(p));
 expose('URLSearchParams', URLSearchParams);
 
-const blobs = new Map();
 class URL {
   #p;
   #params = null;
@@ -234,10 +252,10 @@ class URL {
   static createObjectURL(o) {
     if (!(o instanceof Blob)) throw new TypeError("Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.");
     const url = `blob:${origin()}/${uuid()}`;
-    blobs.set(url, o);
+    N.putBlob(url, blobBytes(o), o.type);
     return url;
   }
-  static revokeObjectURL(url) { blobs.delete(`${url}`); }
+  static revokeObjectURL(url) { N.dropBlob(`${url}`); }
   #set(part, v) {
     this.#p = N.setUrlPart(this.#p[HREF], part, v) ?? this.#p;
     if (part === 'search' && this.#params) setParams(this.#params, this.#p[SEARCH].slice(1));

@@ -28,6 +28,14 @@ pub enum Kind {
     /// A web font, by its absolute URL.
     Font(String),
     Icon,
+    /// A message for a port, by its number.
+    Mail(u64),
+    /// News of a worker, by its number.
+    Worker(u32),
+    /// A new connection to a shared worker, by its port.
+    Connect(u64),
+    /// Nothing but a reason to look around.
+    Wake,
 }
 
 pub struct Job {
@@ -43,6 +51,8 @@ pub enum Payload {
     /// Unpacked OpenType data.
     Font(Vec<u8>),
     Socket(SocketEvent),
+    Worker(crate::worker::WorkerEvent),
+    Nothing,
 }
 
 pub struct Reply {
@@ -51,10 +61,13 @@ pub struct Reply {
     pub result: Result<Payload, String>,
 }
 
-type Deliver = Arc<dyn Fn(Reply) + Send + Sync>;
+pub(crate) type Deliver = Arc<dyn Fn(Reply) + Send + Sync>;
+
+/// A job, whom to give the result, and the response if it is there already.
+type Order = (Job, Deliver, Option<Result<Response, String>>);
 
 pub struct Fetcher {
-    jobs: Sender<Job>,
+    jobs: Sender<Order>,
     deliver: Deliver,
     pub client: Arc<Client>,
 }
@@ -64,15 +77,15 @@ const WORKERS: usize = 12;
 impl Fetcher {
     /// Starts the workers. `deliver` is called on them with each result.
     pub fn new(deliver: impl Fn(Reply) + Send + Sync + 'static) -> Self {
-        let (tx, rx) = channel::<Job>();
+        let (tx, rx) = channel::<Order>();
         let rx = Arc::new(Mutex::new(rx));
         let client = Arc::new(Client::new());
         let deliver: Deliver = Arc::new(deliver);
         for _ in 0..WORKERS {
-            let (rx, client, deliver) = (rx.clone(), client.clone(), deliver.clone());
+            let (rx, client) = (rx.clone(), client.clone());
             let work = move || {
-                while let Some(job) = next(&rx) {
-                    let result = run(&client, &job);
+                while let Some((job, deliver, ready)) = next(&rx) {
+                    let result = run(&client, &job, ready);
                     deliver(Reply { load: job.load, kind: job.kind, result });
                 }
             };
@@ -81,6 +94,14 @@ impl Fetcher {
             spawned.expect("failed to start a worker thread");
         }
         Fetcher { jobs: tx, deliver, client }
+    }
+
+    /// One with the same threads that delivers to someone else.
+    pub(crate) fn sharing(&self, deliver: impl Fn(Reply) + Send + Sync + 'static) -> Self {
+        Fetcher { jobs: self.jobs.clone(), deliver: Arc::new(deliver), client: self.client.clone() }
+    }
+    pub(crate) fn deliver(&self) -> Deliver {
+        self.deliver.clone()
     }
 
     /// Delivers something that is known already like any other result.
@@ -98,18 +119,23 @@ impl Fetcher {
 
     pub fn send(&self, job: Job) {
         // Workers only stop when the program exits.
-        let _ = self.jobs.send(job);
+        // A blob is looked up now, as its address may stop working any time.
+        let ready = (job.url.scheme == "blob").then(|| self.client.fetch(&job.url, &job.request).map_err(|e| e.to_string()));
+        let _ = self.jobs.send((job, self.deliver.clone(), ready));
     }
 }
 
-fn next(rx: &Mutex<Receiver<Job>>) -> Option<Job> {
+fn next(rx: &Mutex<Receiver<Order>>) -> Option<Order> {
     rx.lock().unwrap_or_else(|e| e.into_inner()).recv().ok()
 }
 
-fn run(client: &Client, job: &Job) -> Result<Payload, String> {
-    let r = client.fetch(&job.url, &job.request).map_err(|e| e.to_string())?;
+fn run(client: &Client, job: &Job, ready: Option<Result<Response, String>>) -> Result<Payload, String> {
+    let r = match ready {
+        Some(r) => r?,
+        None => client.fetch(&job.url, &job.request).map_err(|e| e.to_string())?,
+    };
     match job.kind {
-        Kind::Document | Kind::Fetch(_) | Kind::Socket(_) => Ok(Payload::Response(r)),
+        Kind::Document | Kind::Fetch(_) | Kind::Socket(_) | Kind::Mail(_) | Kind::Worker(_) | Kind::Connect(_) | Kind::Wake => Ok(Payload::Response(r)),
         _ if r.status >= 400 => Err(format!("HTTP status {}", r.status)),
         Kind::Sheet(_) | Kind::Script(_) | Kind::Preload(_) => Ok(Payload::Response(r)),
         Kind::Font(_) => {

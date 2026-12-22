@@ -1,7 +1,7 @@
 //! Loading and running the scripts of a page, in step with its parser
 //! (HTML Standard §4.12.1, §8.1.3 and §13.2.6).
 
-use crate::core::{Core, Dirty, Parser};
+use crate::core::{Core, Cors, Dirty, Parser};
 use crate::fetcher::{Kind as Load, Payload};
 use crate::js::{self, checkpoint, core, fire, fire_simple, js, report, settle, wrap, Target};
 use rustium_dom::NodeId;
@@ -87,7 +87,9 @@ pub(crate) struct Scripts {
     ordered: VecDeque<usize>,
     /// Scripts that run as soon as they arrive.
     eager: Vec<usize>,
-    wanted: Vec<Wanted>,
+    wanted: Vec<(Wanted, Cors)>,
+    /// How the modules of a page are requested.
+    pub module_cors: Cors,
     modules: Vec<Module>,
     module_at: HashMap<(String, String), usize>,
     module_urls: HashMap<u32, String>,
@@ -142,6 +144,10 @@ const JAVASCRIPT: &[&str] = &[
     "text/javascript1.3", "text/javascript1.4", "text/javascript1.5", "text/jscript", "text/livescript",
     "text/x-ecmascript", "text/x-javascript",
 ];
+
+pub(crate) fn is_javascript(mime: &str) -> bool {
+    JAVASCRIPT.contains(&mime)
+}
 
 fn type_of(core: &Core, n: NodeId) -> Option<Type> {
     let e = core.doc.element(n)?;
@@ -221,16 +227,17 @@ fn load(vm: &mut Vm, n: NodeId, ty: Type, url: Option<Url>, detached: bool) -> O
         js(vm).scripts.list[i].state = State::Module(m);
         return Some(i);
     }
-    if !request(vm, Wanted::Script(i), url) {
+    let cors = Cors::from_attr(core(vm).doc.attr(n, "crossorigin"));
+    if !request(vm, Wanted::Script(i), url, cors) {
         js(vm).scripts.list[i].state = State::Failed;
     }
     Some(i)
 }
-fn request(vm: &mut Vm, w: Wanted, url: Url) -> bool {
+fn request(vm: &mut Vm, w: Wanted, url: Url, cors: Cors) -> bool {
     let core = core(vm);
-    core.js.scripts.wanted.push(w);
+    core.js.scripts.wanted.push((w, cors));
     let id = core.js.scripts.wanted.len() as u32 - 1;
-    core.request(Load::Script(id), url, "*/*")
+    core.request_as(Load::Script(id), url, "*/*", cors)
 }
 
 /// Handles a script that the parser has reached the end of.
@@ -416,7 +423,11 @@ fn want_module(vm: &mut Vm, url: Url, ty: &str) -> usize {
     s.modules.push(Module::Loading);
     let m = s.modules.len() - 1;
     s.module_at.insert(key, m);
-    if !request(vm, Wanted::Module(m), url) {
+    let cors = match js(vm).scripts.module_cors {
+        Cors::No => Cors::SameOrigin,
+        c => c,
+    };
+    if !request(vm, Wanted::Module(m), url, cors) {
         js(vm).scripts.modules[m] = Module::Failed;
     }
     m
@@ -545,6 +556,34 @@ fn resolve(vm: &mut Vm, specifier: &str, base: &str) -> Result<Url, String> {
     }
 }
 
+/// How far a module that was started by itself is.
+pub(crate) enum Outcome {
+    Waiting,
+    Done,
+    Failed(String),
+}
+
+/// Loads the module that a worker consists of.
+pub(crate) fn start_module(vm: &mut Vm, url: &Url, code: &str) -> usize {
+    let text = url.to_string();
+    let m = compiled(vm, Vm::new_source(code, &text, 1), text.clone());
+    let s = &mut js(vm).scripts;
+    s.modules.push(m);
+    s.module_at.insert((text, String::new()), s.modules.len() - 1);
+    s.modules.len() - 1
+}
+/// Runs it once everything is there.
+pub(crate) fn run_module(vm: &mut Vm, m: usize) -> Outcome {
+    match graph(vm, m) {
+        Graph::Loading => return Outcome::Waiting,
+        Graph::Failed(url) => return Outcome::Failed(format!("{url} could not be loaded")),
+        // Code that cannot be parsed counts as not loaded.
+        Graph::Broken(e) => return Outcome::Failed(vm.error_text(e)),
+        Graph::Ready(id) => evaluate(vm, id),
+    }
+    Outcome::Done
+}
+
 /// `import()`.
 pub(crate) fn import(vm: &mut Vm, _: Option<u32>, specifier: Str, ty: Str, promise: ObjId) {
     let base = vm.base_url();
@@ -609,9 +648,14 @@ pub(crate) fn import_meta(vm: &mut Vm, id: u32, meta: ObjId) {
 pub(crate) fn received(vm: &mut Vm, id: u32, result: Result<Payload, String>) {
     let core_ = core(vm);
     core_.pending = core_.pending.saturating_sub(1);
-    let Some(&w) = core_.js.scripts.wanted.get(id as usize) else { return };
+    let Some(&(w, cors)) = core_.js.scripts.wanted.get(id as usize) else { return };
     let r = match result {
-        Ok(Payload::Response(r)) => Some(r),
+        Ok(Payload::Response(r)) if cors == Cors::No || core_.may_read(&r, cors) => Some(r),
+        Ok(Payload::Response(r)) => {
+            let from = core_.origin_text().to_string();
+            core_.log("error", &format!("Access to script at '{}' from origin '{from}' has been blocked by CORS policy.", r.url));
+            None
+        }
         _ => None,
     };
     match w {

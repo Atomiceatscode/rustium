@@ -274,6 +274,13 @@ pub(super) fn construct(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
                     d.related.set(as_node(vm, v));
                     v
                 }
+                F::List => {
+                    let l = vm.array_like(v)?;
+                    let l = vm.new_array(l);
+                    vm.keep(Value::Obj(l));
+                    vm.freeze(l)?;
+                    Value::Obj(l)
+                }
                 _ => v,
             };
             vm.keep(v);
@@ -840,24 +847,34 @@ pub(crate) fn report(vm: &mut Vm, e: Value) {
     let column = parts.next().and_then(|p| p.parse::<f64>().ok());
     let line = parts.next().and_then(|p| p.parse::<f64>().ok());
     let file = parts.next().filter(|_| line.is_some()).unwrap_or("").to_string();
-    let message = format!("Uncaught {first}");
+    report_as(vm, &format!("Uncaught {first}"), &format!("Uncaught {text}"), &file, line.unwrap_or(0.0), column.unwrap_or(0.0), e);
+}
+/// Reports an error of which this much is known.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn report_as(vm: &mut Vm, message: &str, text: &str, file: &str, line: f64, column: f64, e: Value) {
     let mut handled = false;
     if is_listened(vm, "error") && !js(vm).reporting {
         js(vm).reporting = true;
-        let (m, f) = (vm.new_str(message.as_str()), vm.new_str(file));
+        let (m, f) = (vm.new_str(message), vm.new_str(file));
         let fields = [
             ("message", m),
             ("filename", f),
-            ("lineno", Value::Num(line.unwrap_or(0.0))),
-            ("colno", Value::Num(column.unwrap_or(0.0))),
+            ("lineno", Value::Num(line)),
+            ("colno", Value::Num(column)),
             ("error", e),
         ];
         let ev = new_event(vm, c::ERROR_EVENT, "error", false, true, &fields);
         handled = !fire(vm, Target::Window, ev);
         js(vm).reporting = false;
     }
-    if !handled {
-        core(vm).log("error", &format!("Uncaught {text}"));
+    if handled {
+        return;
+    }
+    match &core(vm).worker {
+        Some(w) if !w.shared => {
+            w.tell(crate::worker::WorkerEvent::Error { message: message.into(), file: file.into(), line, column });
+        }
+        _ => core(vm).log("error", text),
     }
 }
 

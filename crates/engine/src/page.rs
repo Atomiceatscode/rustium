@@ -150,6 +150,11 @@ impl Page {
             }
         }
     }
+    /// Whether something outside may still have a say, like a worker.
+    pub fn is_listening(&self) -> bool {
+        let open = |c: &Core| !c.js.workers.is_empty() || !c.js.sockets.is_empty();
+        open(self) || self.frames().into_iter().any(open)
+    }
     /// Whether the `load` event is over.
     pub fn is_loaded(&self) -> bool {
         self.js.scripts.is_complete()
@@ -355,6 +360,8 @@ pub(crate) fn deliver(vm: &mut Vm, reply: Reply) {
     match reply.kind {
         Kind::Fetch(id) => js::fetched(vm, id, reply.result),
         Kind::Socket(id) => js::socket_event(vm, id, reply.result),
+        Kind::Mail(id) => js::mail(vm, id),
+        Kind::Worker(id) => js::worker_event(vm, id, reply.result),
         Kind::Script(id) => script::received(vm, id, reply.result),
         _ => js::core(vm).receive(reply),
     }

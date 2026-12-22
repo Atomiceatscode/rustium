@@ -11,9 +11,11 @@ mod motion;
 mod mutate;
 mod popup;
 mod page;
+mod post;
 mod script;
 mod sheets;
 mod webfonts;
+mod worker;
 
 pub use crate::core::{Action, Core, Env, Shared};
 pub use interact::{Key, Modifiers};

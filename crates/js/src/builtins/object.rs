@@ -339,6 +339,12 @@ impl Vm {
     }
 }
 
+impl Vm {
+    pub fn freeze(&mut self, o: ObjId) -> Res {
+        set_integrity(self, Value::Obj(o), true)
+    }
+}
+
 fn set_integrity(vm: &mut Vm, v: Value, freeze: bool) -> Res {
     let Value::Obj(o) = v else { return Ok(v) };
     let what = if freeze { "Cannot freeze" } else { "Cannot seal" };

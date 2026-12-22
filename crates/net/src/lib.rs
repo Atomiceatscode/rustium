@@ -4,6 +4,7 @@
 //! HTTP/1.1 (RFC 9112) with keep-alive; HTTP/2, HTTP/3, an HTTP cache, HSTS
 //! and CORS are not implemented.
 
+pub mod blobs;
 mod cookies;
 mod data;
 mod socket;
@@ -224,6 +225,7 @@ impl Client {
                     return Ok(Response::local(&url, &mime, body));
                 }
                 "file" => return fetch_file(&url),
+                "blob" => return fetch_blob(&url, &request),
                 "about" => return Ok(Response::local(&url, "text/html;charset=utf-8", Vec::new())),
                 s => return Err(Error::UnsupportedScheme(s.to_string())),
             }
@@ -533,6 +535,22 @@ fn decode_content(h: &Headers, mut body: Vec<u8>) -> Result<Vec<u8>, Error> {
         body = out;
     }
     Ok(body)
+}
+
+fn fetch_blob(url: &Url, request: &Request) -> Result<Response, Error> {
+    let gone = || Error::Io(io::Error::new(io::ErrorKind::NotFound, "the blob is gone"));
+    let b = blobs::get(&url.to_string()).filter(|_| request.method == "GET").ok_or_else(gone)?;
+    let (status, bytes, part) = match request.headers.iter().find(|h| h.0.eq_ignore_ascii_case("range")) {
+        Some((_, r)) => {
+            let r = blobs::range(r, b.bytes.len()).ok_or_else(gone)?;
+            let part = format!("bytes {}-{}/{}", r.start, r.end - 1, b.bytes.len());
+            (206, b.bytes[r].to_vec(), Some(part))
+        }
+        None => (200, b.bytes.to_vec(), None),
+    };
+    let mut headers = vec![("Content-Length".to_string(), bytes.len().to_string()), ("Content-Type".to_string(), b.mime)];
+    headers.extend(part.map(|p| ("Content-Range".to_string(), p)));
+    Ok(Response { url: url.clone(), status, headers: Headers(headers), body: bytes })
 }
 
 fn fetch_file(url: &Url) -> Result<Response, Error> {

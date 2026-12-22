@@ -136,6 +136,35 @@ impl Parser {
     }
 }
 
+/// How a request treats other origins: not at all, or by the rules of CORS
+/// with cookies for everyone, for the own origin or for no one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum Cors {
+    #[default]
+    No,
+    Include,
+    SameOrigin,
+    Omit,
+}
+
+impl Cors {
+    /// What a `crossorigin` attribute asks for.
+    pub fn from_attr(v: Option<&str>) -> Cors {
+        match v {
+            None => Cors::No,
+            Some(v) if v.eq_ignore_ascii_case("use-credentials") => Cors::Include,
+            Some(_) => Cors::SameOrigin,
+        }
+    }
+    /// The same for modules, which always go by the rules.
+    pub fn of_module(v: Option<&str>) -> Cors {
+        match Cors::from_attr(v) {
+            Cors::No => Cors::SameOrigin,
+            c => c,
+        }
+    }
+}
+
 /// How much work is needed before the next frame.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(crate) enum Dirty {
@@ -297,6 +326,8 @@ pub struct Core {
     /// The address that `document.referrer` shows.
     pub(crate) referrer: String,
     pub(crate) pointer: crate::interact::Pointer,
+    /// Set for the world of a worker.
+    pub(crate) worker: Option<Box<crate::worker::Side>>,
 }
 
 impl Core {
@@ -372,6 +403,7 @@ impl Core {
             generation: 0,
             referrer: String::new(),
             pointer: Default::default(),
+            worker: None,
         };
         if scripting && !markup.is_xml() {
             c.preload(&markup.text);
@@ -427,14 +459,16 @@ impl Core {
                 rustium_css::media::matches(&rustium_css::tokenizer::tokenize(m), &self.viewport)
             });
             if let Some(url) = link.filter(|l| !l.trim().is_empty() && media).and_then(|l| base.join(l).ok()) {
-                wanted.push(url);
+                let cors = e.attr("crossorigin");
+                let module = rel() == "modulepreload" || e.attr("type").is_some_and(|t| t.trim().eq_ignore_ascii_case("module"));
+                wanted.push((url, if module { Cors::of_module(cors) } else { Cors::from_attr(cors) }));
             }
         }
-        for url in wanted {
+        for (url, cors) in wanted {
             let key = url.to_string();
             if matches!(url.scheme.as_str(), "http" | "https") && !self.preloads.contains_key(&key) {
                 self.preloads.insert(key.clone(), Preload::Pending(Vec::new()));
-                self.request(Kind::Preload(key), url, "*/*");
+                self.request_as(Kind::Preload(key), url, "*/*", cors);
             }
         }
     }
@@ -456,7 +490,29 @@ impl Core {
         url.scheme != "file" || self.url.scheme == "file"
     }
 
+    /// The origin as other sites get to see it.
+    pub(crate) fn origin_text(&self) -> &str {
+        if self.origin.starts_with("null") { "null" } else { &self.origin }
+    }
+    /// Whether a response to a request with `Cors` may be used here.
+    pub(crate) fn may_read(&self, r: &Response, cors: Cors) -> bool {
+        if !matches!(r.url.scheme.as_str(), "http" | "https") || r.url.origin() == self.origin {
+            return true;
+        }
+        match r.headers.get("access-control-allow-origin").map(str::trim) {
+            Some("*") => cors != Cors::Include,
+            Some(o) => {
+                let cookies = r.headers.get("access-control-allow-credentials").map(str::trim) == Some("true");
+                o == self.origin_text() && (cors != Cors::Include || cookies)
+            }
+            None => false,
+        }
+    }
+
     pub(crate) fn request(&mut self, kind: Kind, url: Url, accept: &str) -> bool {
+        self.request_as(kind, url, accept, Cors::No)
+    }
+    pub(crate) fn request_as(&mut self, kind: Kind, url: Url, accept: &str, cors: Cors) -> bool {
         if !self.may_load(&url) {
             return false;
         }
@@ -475,11 +531,16 @@ impl Core {
                 None => {}
             }
         }
-        let request = Request {
+        let mut request = Request {
             headers: vec![("Accept".into(), accept.into())],
             referrer: Some(self.url.clone()),
             ..Default::default()
         };
+        let other = url.origin() != self.origin;
+        if cors != Cors::No && other && matches!(url.scheme.as_str(), "http" | "https") {
+            request.headers.push(("Origin".into(), self.origin_text().into()));
+        }
+        request.anonymous = cors == Cors::Omit || cors == Cors::SameOrigin && other;
         self.env.fetcher.send(Job { load: self.load, kind, url, request });
         true
     }
@@ -662,6 +723,9 @@ impl Core {
         self.js.scripts.finish();
         self.js.fetches.clear();
         self.js.sockets.clear();
+        self.js.workers.clear();
+        self.js.ports = Default::default();
+        self.js.blobs = Default::default();
         self.load = LoadId(u64::MAX);
         self.layout = None;
     }

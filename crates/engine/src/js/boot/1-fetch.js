@@ -677,20 +677,17 @@ const isSafe = ([n, v]) => SAFE.has(n) && v.length <= 128 && (n !== 'content-typ
 
 /** One request with the rules that keep the data of other sites private.
  * Calls back with an error, or type, status, url, headers, bytes. */
-function load({ parts, method, headers, body, mode = 'cors', credentials = 'same-origin', redirect = 'follow', background = true }, done) {
+function load({ sync = false, parts, method, headers, body, mode = 'cors', credentials = 'same-origin', redirect = 'follow', background = true }, done) {
   let id = 0, stopped = false;
   const fail = (why) => { if (!stopped) done(why ?? 'Failed to fetch'); };
-  const self = origin();
+  const self = origin(), later = sync ? (f) => f() : queueMicrotask;
+  const request = sync ? (...a) => { const f = a.pop(); f(...N.fetchNow(...a)); return 0; } : N.fetch;
   const step = (parts, method, body, hops, tainted) => {
     const scheme = parts[PROTOCOL];
-    if (scheme === 'blob:') {
-      const b = blobs.get(parts[HREF].split('#')[0]);
-      if (!b) return queueMicrotask(() => fail());
-      return queueMicrotask(() => { if (!stopped) done(null, { type: 'basic', status: 200, url: parts[HREF], headers: [['content-length', `${b.size}`], ['content-type', b.type]], bytes: blobBytes(b), redirected: false }); });
-    }
-    const local = scheme === 'data:' || scheme === 'about:';
+    const local = scheme === 'data:' || scheme === 'about:' || scheme === 'blob:' && parts[ORIGIN] === self;
+    if (scheme === 'blob:' && !local) return later(() => fail());
     const cross = !local && (tainted || parts[ORIGIN] !== self || self === 'null');
-    if (cross && mode === 'same-origin') return queueMicrotask(() => fail());
+    if (cross && mode === 'same-origin') return later(() => fail());
     const cookies = credentials === 'include' || credentials === 'same-origin' && !cross;
     const checked = cross && mode === 'cors';
     const list = headers.slice();
@@ -700,7 +697,7 @@ function load({ parts, method, headers, body, mode = 'cors', credentials = 'same
     extra.push(['sec-fetch-dest', 'empty'], ['sec-fetch-mode', mode], ['sec-fetch-site', cross ? 'cross-site' : 'same-origin']);
     const allowed = (h) => { const o = h.get('access-control-allow-origin'); return o === self || o === '*' && !cookies ? !cookies || h.get('access-control-allow-credentials') === 'true' : false; };
     const go = () => {
-      id = N.fetch(parts[HREF], method, [...list, ...extra].flat(), body, (cookies ? 0 : 1) | 2, (err, status, url, pairs, buffer) => {
+      id = request(parts[HREF], method, [...list, ...extra].flat(), body, (cookies ? 0 : 1) | 2, (err, status, url, pairs, buffer) => {
         if (stopped) return;
         if (err) return fail(err);
         const h = [];
@@ -736,7 +733,7 @@ function load({ parts, method, headers, body, mode = 'cors', credentials = 'same
     // Ask the other site first.
     const ask = ['accept', '*/*', 'origin', self, 'access-control-request-method', method];
     if (unsafe.length) ask.push('access-control-request-headers', [...new Set(unsafe)].join(','));
-    id = N.fetch(parts[HREF], 'OPTIONS', ask, null, 3, (err, status, url, pairs) => {
+    id = request(parts[HREF], 'OPTIONS', ask, null, 3, (err, status, url, pairs) => {
       if (stopped) return;
       const h = [];
       if (!err) for (let i = 0; i < pairs.length; i += 2) h.push([pairs[i].toLowerCase(), pairs[i + 1]]);
@@ -836,11 +833,11 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
       if (!own && type) this.#headers.push(['content-type', type]);
     }
     this.#sent = true;
-    this.#progress(this, 'loadstart');
-    if (bytes) this.#progress(this.#upload, 'loadstart', 0, bytes.length);
+    if (!this.#sync) this.#progress(this, 'loadstart');
+    if (bytes && !this.#sync) this.#progress(this.#upload, 'loadstart', 0, bytes.length);
     if (this.#state !== 1 || !this.#sent) return;
     if (this.#timeout) this.#timer = setTimeout(() => this.#end('timeout'), this.#timeout);
-    if (this.#sync) N.log('warning', 'Synchronous XMLHttpRequest is treated as asynchronous.');
+    if (this.#sync) return this.#now(bytes);
     this.#stop = load({ parts: this.#parts, method: this.#method, headers: this.#headers, body: bytes, credentials: this.#credentials ? 'include' : 'same-origin' }, (err, r) => {
       if (err) return this.#end('error');
       if (bytes) for (const k of ['progress', 'load', 'loadend']) this.#progress(this.#upload, k, bytes.length, bytes.length);
@@ -857,6 +854,19 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
       this.#progress(this, 'load', n, n);
       this.#progress(this, 'loadend', n, n);
     });
+  }
+  /** The synchronous kind, which has hardly any events. */
+  #now(bytes) {
+    let failed = false;
+    load({ sync: true, parts: this.#parts, method: this.#method, headers: this.#headers, body: bytes, credentials: this.#credentials ? 'include' : 'same-origin' }, (err, r) => {
+      if (err) { failed = true; return; }
+      this.#r = r; this.#bytes = r.bytes ?? new Uint8Array(0);
+    });
+    this.#finish(); this.#state = 4;
+    if (failed) { this.#r = null; throw error('NetworkError', `Failed to execute 'send' on 'XMLHttpRequest': Failed to load '${this.#parts[HREF]}'.`); }
+    N.fire(this, 'readystatechange');
+    const n = this.#bytes.length;
+    this.#progress(this, 'load', n, n); this.#progress(this, 'loadend', n, n);
   }
   #finish() { clearTimeout(this.#timer); this.#stop = null; this.#sent = false; }
   #end(kind) {

@@ -352,4 +352,4 @@ fill(Element, {
 for (const c of [Document, ShadowRoot]) extend(c.prototype, { getAnimations() { return listed('all', true, this); } });
 extend(Document.prototype, { get timeline() { let t = timelines.get(this); if (!t) timelines.set(this, t = this.defaultView ? new DocumentTimeline() : new DocumentTimeline({}, PRIVATE)); return t; } });
 }
-})
+

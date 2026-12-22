@@ -84,6 +84,8 @@ fn drawn(vm: &mut Vm, s: &Surface) {
     s.changed.set(true);
     if s.node.is_some() {
         core(vm).canvas_changed = true;
+    } else {
+        js(vm).drawn = true;
     }
 }
 
@@ -888,6 +890,13 @@ fn crop(b: &Bitmap, [x, y, w, h]: [i32; 4]) -> Bitmap {
     Bitmap { width: w as u32, height: h as u32, size: (w as f32, h as f32), pixels }
 }
 
+/// A pixel without the alpha that its colours are multiplied by.
+fn straight(p: &[u8; 4]) -> [u8; 4] {
+    let a = p[3] as u32;
+    let f = |v: u8| if a == 0 { 0 } else { ((v as u32 * 255 + a / 2) / a).min(255) as u8 };
+    [f(p[0]), f(p[1]), f(p[2]), p[3]]
+}
+
 pub(super) fn natives(vm: &mut Vm, o: ObjId) {
     const NATIVES: &[M] = &[
         // `context2d(canvas, opaque)`, or `context2d(null, opaque, w, h)`.
@@ -918,6 +927,16 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let s = surface(vm, arg(args, 0))?;
             let size = (vm.to_uint32(arg(args, 1))?, vm.to_uint32(arg(args, 2))?);
             s.resize(size);
+            drawn(vm, &s);
+            Ok(Value::Undefined)
+        }),
+        // Whether something was drawn since the last time.
+        M::Fn("canvasTake", 1, |vm, _, args| {
+            let s = surface(vm, arg(args, 0))?;
+            Ok(Value::Bool(s.changed.replace(false)))
+        }),
+        M::Fn("watchCanvases", 0, |vm, _, _| {
+            (js(vm).showing, js(vm).drawn) = (true, true);
             Ok(Value::Undefined)
         }),
         // The numbers of a CSS transform without units that depend on a box.
@@ -990,11 +1009,6 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 _ => 92,
             };
             let mut out = std::io::Cursor::new(Vec::new());
-            let straight = |p: &[u8; 4]| {
-                let a = p[3] as u32;
-                let f = |v: u8| if a == 0 { 0 } else { ((v as u32 * 255 + a / 2) / a).min(255) as u8 };
-                [f(p[0]), f(p[1]), f(p[2]), p[3]]
-            };
             let (w, h) = (b.width, b.height);
             let done = if kind == "image/jpeg" {
                 let rgb: Vec<u8> = b.pixels.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
@@ -1012,6 +1026,13 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             vm.keep(kind);
             let bytes = Value::Obj(vm.new_buffer(out.into_inner()));
             Ok(Value::Obj(vm.new_array(vec![kind, bytes])))
+        }),
+        // Width, height and RGBA bytes of an image, if pages may see them.
+        M::Fn("imagePixels", 1, |vm, _, args| {
+            let Some((b, true)) = image_source(vm, arg(args, 0))? else { return Ok(Value::Null) };
+            let bytes = b.pixels.iter().flat_map(straight).collect();
+            let list = vec![Value::Num(b.width as f64), Value::Num(b.height as f64), Value::Obj(vm.new_buffer(bytes))];
+            Ok(Value::Obj(vm.new_array(list)))
         }),
         // `newImageBitmap(source, x, y, w, h, toWidth, toHeight, flip)`
         M::Fn("newImageBitmap", 8, |vm, _, args| {

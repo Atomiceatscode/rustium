@@ -1,114 +1,191 @@
 // ---- copying and messages ------------------------------------------------
 
-const cloneError = (v) => error('DataCloneError', `Failed to execute 'structuredClone' on 'Window': ${callable(v) ? `${v}`.slice(0, 200) : N.describe(v)} could not be cloned.`);
-function clone(value, transfer = []) {
-  const seen = new Map();
-  const moved = new Set(transfer);
-  const copyBuffer = (b) => {
-    if (seen.has(b)) return seen.get(b);
-    const c = moved.has(b) ? b.transfer() : b.slice(0);
-    seen.set(b, c);
-    return c;
-  };
-  const copy = (v) => {
-    if (typeof v === 'symbol') throw cloneError(v);
-    if (v === null || typeof v !== 'object' && typeof v !== 'function') return v;
-    if (seen.has(v)) return seen.get(v);
+// Values travel between worlds as flat lists of primitives and buffers, which
+// `pack` makes and `unpack` reads. Every value starts with what it is.
+const [PLAIN, AGAIN, BOX, DATE, REGEXP, BUFFER, VIEW, MAP, SET, ERROR, DOM_ERROR, ARRAY, OBJECT, HOSTED] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+/** Classes of the platform that can be copied, and those that can be moved. */
+const copied = [], movable = [];
+function copies(name, is, write, read) { copied.push({ name, is, write, read }); }
+function moves(name, is, gone, write, read) { movable.push({ name, is, gone, write, read }); }
+const T = { Map, Set, Date, RegExp, Object, Array, Error, EvalError: global.EvalError, RangeError, ReferenceError: global.ReferenceError, SyntaxError, TypeError, URIError: global.URIError };
+const VIEWS = {};
+for (const n of ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float16Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array', 'DataView']) if (global[n]) VIEWS[n] = global[n];
+const viewName = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;
+/** An object as errors about it call it. */
+const described = (v) => { const kind = N.kind(v), s = N.describe(v); return kind === 'platform' || kind === 'node' || kind === 'object' && isPlatform(v) ? s.replace(/^#<(.*)>$/, '$1 object') : s; };
+moves('ArrayBuffer', (v) => N.kind(v) === 'buffer' && v instanceof ArrayBuffer, (b) => b.detached,
+  (b, put) => { const max = b.resizable ? b.maxByteLength : null; put.raw(b.transferToFixedLength()); put.raw(max); },
+  (raw) => grown(raw(), raw()));
+const grown = (b, max) => { if (max === null) return b; const r = new ArrayBuffer(b.byteLength, { maxByteLength: max }); new Uint8Array(r).set(new Uint8Array(b)); return r; };
+
+/** Takes a value apart. What is in `transfer` leaves this world. `how` names
+ * the method for errors. */
+function pack(value, transfer = [], how = "'structuredClone' on 'Window'") {
+  const refuse = (why) => error('DataCloneError', `Failed to execute ${how}: ${why}`), cloneError = (what) => refuse(`${what} could not be cloned.`);
+  const seen = new Map(), out = [transfer.length], ways = [];
+  for (const t of transfer) {
+    const way = movable.find((m) => m.is(t));
+    if (!way) throw refuse(`Value at index ${ways.length} does not have a transferable type.`);
+    if (seen.has(t)) throw refuse(`${way.name} at index ${ways.length} is a duplicate of an earlier ${way.name}.`);
+    seen.set(t, seen.size); ways.push(way);
+  }
+  const put = (v) => {
+    if (v === null || typeof v !== 'object' && typeof v !== 'function') {
+      if (typeof v === 'symbol') throw cloneError(N.describe(v));
+      out.push(PLAIN, v);
+      return;
+    }
+    const n = seen.get(v);
+    if (n !== undefined) { out.push(AGAIN, n); return; }
     const kind = N.kind(v);
-    let out;
+    if ((kind === 'object' || kind === 'error') && Object.getPrototypeOf(v) !== Object.prototype || kind === 'platform' || kind === 'proxy') {
+      const i = copied.findIndex((c) => c.is(v));
+      if (i >= 0) { seen.set(v, seen.size); out.push(HOSTED, copied[i].name); copied[i].write(v, put); return; }
+      if (kind === 'platform' || kind === 'object' && isPlatform(v)) {
+        const m = movable.find((m) => m.is(v));
+        throw m ? refuse(`${/^[AO]/.test(m.name) ? 'An' : 'A'} ${m.name} could not be cloned because it was not transferred.`) : cloneError(described(v));
+      }
+    }
+    seen.set(v, seen.size);
     switch (kind) {
-      case 'box': out = Object(v.valueOf()); break;
-      case 'date': out = new Date(+v); break;
-      case 'regexp': out = new RegExp(v.source, v.flags); break;
-      case 'buffer': return copyBuffer(v);
+      case 'box': if (typeof v.valueOf() === 'symbol') throw cloneError('Object(Symbol())'); out.push(BOX, N.unbox(v)); return;
+      case 'date': out.push(DATE, N.unbox(v)); return;
+      case 'regexp': out.push(REGEXP, v.source, v.flags); return;
+      case 'buffer':
+        if (!(v instanceof ArrayBuffer)) throw cloneError('A SharedArrayBuffer');
+        if (v.detached) throw refuse('An ArrayBuffer is detached and could not be cloned.');
+        out.push(BUFFER, v, v.resizable ? v.maxByteLength : null);
+        return;
       case 'view': {
-        const b = copyBuffer(v.buffer);
-        const name = v instanceof DataView ? 'DataView' : v[Symbol.toStringTag];
-        out = new global[name](b, v.byteOffset, name === 'DataView' ? v.byteLength : v.length);
-        break;
+        const name = v instanceof DataView ? 'DataView' : Reflect.apply(viewName, v, []), free = N.tracksLength(v);
+        if (N.outOfBounds(v)) throw refuse('An ArrayBufferView is detached or out of bounds and could not be cloned.');
+        const [at, n] = [v.byteOffset, name === 'DataView' ? v.byteLength : v.length];
+        out.push(VIEW, name);
+        put(v.buffer);
+        out.push(at, free ? null : n);
+        return;
       }
-      case 'map': {
-        out = new Map(); seen.set(v, out);
-        for (const [k, x] of [...v]) out.set(copy(k), copy(x));
-        return out;
-      }
-      case 'set': {
-        out = new Set(); seen.set(v, out);
-        for (const x of [...v]) out.add(copy(x));
-        return out;
-      }
+      case 'map': { const l = [...Map.prototype.entries.call(v)]; out.push(MAP, l.length); for (const [k, x] of l) { put(k); put(x); } return; }
+      case 'set': { const l = [...Set.prototype.values.call(v)]; out.push(SET, l.length); for (const x of l) put(x); return; }
       case 'error': {
-        const names = { EvalError: 1, RangeError: 1, ReferenceError: 1, SyntaxError: 1, TypeError: 1, URIError: 1 };
-        if (v instanceof DOMException) { out = new DOMException(v.message, v.name); break; }
-        out = new global[names[v.name] ? v.name : 'Error'](v.message);
-        if (has(v, 'cause')) hide(out, 'cause', copy(v.cause));
-        hide(out, 'stack', `${v.stack}`);
-        break;
+        const m = Object.getOwnPropertyDescriptor(v, 'message'), name = v.name;
+        out.push(ERROR, ['EvalError', 'RangeError', 'ReferenceError', 'SyntaxError', 'TypeError', 'URIError'].includes(`${name}`) ? `${name}` : 'Error');
+        out.push(m && 'value' in m ? `${m.value}` : undefined, `${v.stack}`, has(v, 'cause'));
+        if (has(v, 'cause')) put(v.cause);
+        return;
       }
       case 'array': case 'object': {
-        out = kind === 'array' ? new Array(v.length) : {};
-        seen.set(v, out);
-        for (const k of Object.keys(v)) out[k] = copy(v[k]);
-        return out;
+        const keys = Object.keys(v), at = out.push(kind === 'array' ? ARRAY : OBJECT, kind === 'array' ? v.length : 0, 0) - 1;
+        let n = 0;
+        for (const k of keys) if (has(v, k)) { const x = v[k]; n++; out.push(k); put(x); }
+        out[at] = n;
+        return;
       }
-      case 'platform': {
-        if (moved.has(v)) return v;
-        throw cloneError(v);
-      }
-      default: throw cloneError(v);
+      default: throw cloneError(kind === 'function' ? `${v}`.slice(0, 200) : described(v));
     }
-    seen.set(v, out);
-    return out;
   };
-  // Objects whose classes are written here look like ordinary ones.
-  const plain = copy;
-  const special = (v) => {
-    if (v instanceof Blob) return v;
-    if (v instanceof MessagePort || v instanceof ReadableStream || v instanceof WritableStream || v instanceof ImageData) return v;
-    return undefined;
-  };
-  const walk = (v) => {
-    if (v !== null && typeof v === 'object') { const s = special(v); if (s !== undefined) return s; }
-    return plain(v);
-  };
-  const base = copy;
-  return deep(value, walk, base, seen);
+  put.raw = (v) => { out.push(v); };
+  put(value);
+  transfer.forEach((t, i) => { if (ways[i].gone(t)) throw refuse(`${ways[i].name} at index ${i} is already detached.`); });
+  const rest = out.splice(1);
+  transfer.forEach((t, i) => { out.push(ways[i].name); ways[i].write(t, put); });
+  for (const x of rest) out.push(x);
+  return out;
 }
-/** Lets values that cannot be taken apart pass through `clone`. */
-function deep(value, walk) { return walk(value); }
+/** Puts a value together again. Buffers are used as they are unless `keep`
+ * is set. Gives the value and what was transferred. */
+function unpack(list, keep = false) {
+  let i = 0;
+  const seen = [], raw = () => list[i++];
+  const add = (v) => { seen.push(v); return v; };
+  const get = () => {
+    switch (raw()) {
+      case PLAIN: return raw();
+      case AGAIN: return seen[raw()];
+      case BOX: return add(Object(raw()));
+      case DATE: return add(new T.Date(raw()));
+      case REGEXP: return add(new T.RegExp(raw(), raw()));
+      case BUFFER: { const b = raw(), max = raw(); return add(max !== null ? grown(b, max) : keep ? b.slice() : b); }
+      case VIEW: { const n = seen.push(null) - 1, name = raw(), b = get(), at = raw(), length = raw(); return seen[n] = new VIEWS[name](b, at, length ?? undefined); }
+      case MAP: { const m = add(new T.Map()); for (let n = raw(); n--;) { const k = get(); m.set(k, get()); } return m; }
+      case SET: { const s = add(new T.Set()); for (let n = raw(); n--;) s.add(get()); return s; }
+      case ERROR: {
+        const cls = T[raw()], m = raw(), e = add(m === undefined ? new cls() : new cls(m)), stack = raw();
+        hide(e, 'stack', stack);
+        if (raw()) hide(e, 'cause', get());
+        return e;
+      }
+      case ARRAY: { const a = add(new T.Array(raw())); for (let n = raw(); n--;) { const k = raw(), v = get(); if (k in a) a[k] = v; else Object.defineProperty(a, k, { value: v, writable: true, enumerable: true, configurable: true }); } return a; }
+      case OBJECT: { raw(); const o = add({}); for (let n = raw(); n--;) { const k = raw(), v = get(); if (k in o) Object.defineProperty(o, k, { value: v, writable: true, enumerable: true, configurable: true }); else o[k] = v; } return o; }
+      case HOSTED: { const n = seen.push(null) - 1, name = raw(), c = copied.find((c) => c.name === name); return seen[n] = c.read(get); }
+    }
+  };
+  get.raw = raw;
+  for (let n = raw(); n--;) { const name = raw(); seen.push(movable.find((m) => m.name === name).read(raw, get)); }
+  const moved = seen.slice();
+  return [get(), moved];
+}
+const clone = (value, transfer = [], how = undefined) => unpack(pack(value, transfer, how), true)[0];
+/** The objects that an argument of `postMessage` or the like says to move. */
+function transfers(o, how) {
+  if (o === undefined || o === null) return [];
+  const fail = (why) => { throw new TypeError(`Failed to execute ${how}: ${why}`); };
+  if (typeof o !== 'object' && !callable(o)) fail('Overload resolution failed.');
+  const direct = callable(o[Symbol.iterator]), list = direct ? o : o.transfer, where = direct ? '' : "Failed to read the 'transfer' property from 'StructuredSerializeOptions': ";
+  if (list === undefined) return [];
+  if (list === null || typeof list !== 'object' && !callable(list) || !callable(list[Symbol.iterator])) fail(`${where}The provided value cannot be converted to a sequence.`);
+  const all = [...list];
+  if (all.some((x) => x === null || typeof x !== 'object' && !callable(x))) fail(`${where}Failed to convert value to 'object'.`);
+  return all;
+}
 extend(global, {
   structuredClone(value, options = {}) {
     need(arguments, 1, 'structuredClone', 'Window');
-    return clone(value, options?.transfer === undefined ? [] : sequence(options.transfer));
+    return clone(value, transfers(options, "'structuredClone' on 'Window'"));
   },
 });
-const transfers = (o) => o === undefined || o === null ? [] : o[Symbol.iterator] ? [...o] : [...o.transfer ?? []];
+copies('Blob', (v) => v instanceof Blob && !(v instanceof File), (b, put) => { put(b.type); put.raw(join([blobBytes(b)]).buffer); }, (get) => new Blob(SECRET, { type: get(), bytes: new Uint8Array(get.raw()) }));
+copies('File', (v) => v instanceof File, (f, put) => { put(f.type); put(f.name); put(f.lastModified); put.raw(join([blobBytes(f)]).buffer); },
+  (get) => { const type = get(), name = get(), lastModified = get(); return new File([get.raw()], name, { type, lastModified }); });
+copies('FileList', (v) => v instanceof FileList, (l, put) => put([...l]), (get) => newFileList(get()));
+copies('DOMException', (v) => v instanceof DOMException, (e, put) => { put(e.message); put(e.name); put(`${e.stack}`); }, (get) => { const e = new DOMException(get(), get()); hide(e, 'stack', get()); return e; });
 
-let portState;
-class MessagePort extends EventTarget {
-  #p = { other: null, queue: [], open: false, closed: false };
-  static { portState = (p) => p.#p; }
-  constructor(key) { secret(key); super(); }
-  postMessage(message, options = undefined) {
-    const t = transfers(options), other = this.#p.other;
-    const data = clone(message, t);
-    if (!other) return;
-    const o = other.#p;
-    o.queue.push([data, t.filter((x) => x instanceof MessagePort)]);
-    if (o.open) setTimeout(() => other.#deliver());
-  }
-  #deliver() {
-    const m = this.#p.open && !this.#p.closed && this.#p.queue.shift();
-    if (m) N.fire(this, new MessageEvent('message', { data: m[0], ports: m[1] }));
-  }
-  start() {
-    if (this.#p.open) return;
-    this.#p.open = true;
-    for (const _ of this.#p.queue) setTimeout(() => this.#deliver());
-  }
-  close() { this.#p.closed = true; if (this.#p.other) { this.#p.other.#p.other = null; this.#p.other = null; } }
+/** What handles the messages of a port or worker, by the number of its port. */
+const mail = new Map();
+register('mail', (id, list) => mail.get(id)?.(list));
+/** Fires the event for a message that came in. */
+function arrived(target, list, from = '', source = null) {
+  let data, ports, kind = 'message';
+  try {
+    const [v, moved] = unpack(list);
+    data = v; ports = moved.filter((x) => x instanceof MessagePort);
+  } catch { kind = 'messageerror'; data = null; ports = []; }
+  N.fire(target, N.message(kind, data, from, source, ports));
 }
-N.handlers(MessagePort.prototype, ['message', 'messageerror', 'close']);
+let portNumber, givePort;
+class MessagePort extends EventTarget {
+  #id;
+  static { portNumber = (p) => p.#id; givePort = (p) => { const id = p.#id; mail.delete(id); p.#id = 0; N.portGive(id); return id; }; }
+  constructor(key, id) {
+    secret(key); super();
+    this.#id = id;
+    mail.set(id, (list) => {
+      if (list) return arrived(this, list);
+      mail.delete(id); this.#id = 0;
+    });
+  }
+  postMessage(message, options = undefined) {
+    need(arguments, 1, 'postMessage', 'MessagePort');
+    const how = "'postMessage' on 'MessagePort'", t = transfers(options, how);
+    if (t.includes(this)) throw error('DataCloneError', "Failed to execute 'postMessage' on 'MessagePort': Port at index " + t.indexOf(this) + ' contains the source port.');
+    const list = pack(message, t, how);
+    if (this.#id) N.portPost(this.#id, list);
+  }
+  start() { if (this.#id) N.portOpen(this.#id); }
+  close() { const id = this.#id; if (id) { mail.delete(id); this.#id = 0; N.portClose(id); } }
+}
+moves('MessagePort', (v) => v instanceof MessagePort, (p) => !portNumber(p), (p, put) => put.raw(givePort(p)), (raw) => { const id = raw(); N.portTake(id); return new MessagePort(SECRET, id); });
+N.handlers(MessagePort.prototype, ['message', 'messageerror']);
 {
   // Setting the handler also opens the port.
   const d = Object.getOwnPropertyDescriptor(MessagePort.prototype, 'onmessage');
@@ -119,25 +196,26 @@ N.handlers(MessagePort.prototype, ['message', 'messageerror', 'close']);
 }
 expose('MessagePort', MessagePort);
 class MessageChannel {
-  #a = new MessagePort(SECRET); #b = new MessagePort(SECRET);
-  constructor() { portState(this.#a).other = this.#b; portState(this.#b).other = this.#a; }
+  #a; #b;
+  constructor() { const [a, b] = N.ports(); this.#a = new MessagePort(SECRET, a); this.#b = new MessagePort(SECRET, b); }
   get port1() { return this.#a; }
   get port2() { return this.#b; }
 }
 expose('MessageChannel', MessageChannel);
-const channels = new Set();
 class BroadcastChannel extends EventTarget {
-  #name; #closed = false;
-  constructor(name) { need(arguments, 1, 'constructor', 'BroadcastChannel'); super(); this.#name = `${name}`; channels.add(this); }
+  #name; #id;
+  constructor(name) {
+    need(arguments, 1, 'constructor', 'BroadcastChannel'); super();
+    this.#name = usv(name); this.#id = N.channel(this.#name);
+    mail.set(this.#id, (list) => list && arrived(this, list, origin()));
+  }
   get name() { return this.#name; }
   postMessage(message) {
-    if (this.#closed) throw error('InvalidStateError', "Failed to execute 'postMessage' on 'BroadcastChannel': Channel is closed");
-    for (const c of channels) if (c !== this && c.#name === this.#name) {
-      const data = clone(message);
-      setTimeout(() => { if (!c.#closed) N.fire(c, new MessageEvent('message', { data, origin: origin() })); });
-    }
+    need(arguments, 1, 'postMessage', 'BroadcastChannel');
+    if (!this.#id) throw error('InvalidStateError', "Failed to execute 'postMessage' on 'BroadcastChannel': Channel is closed");
+    N.portPost(this.#id, pack(message, [], "'postMessage' on 'BroadcastChannel'"));
   }
-  close() { this.#closed = true; channels.delete(this); }
+  close() { if (this.#id) { mail.delete(this.#id); N.portClose(this.#id); this.#id = 0; } }
 }
 N.handlers(BroadcastChannel.prototype, ['message', 'messageerror']);
 expose('BroadcastChannel', BroadcastChannel);
@@ -915,7 +993,7 @@ class History {
       if (!same) throw error('SecurityError', `Failed to execute '${name}' on 'History': A history state object with URL '${p[HREF]}' cannot be created in a document with origin '${here[ORIGIN]}' and URL '${here[HREF]}'.`);
       href = p[HREF];
     }
-    state = clone(data === undefined ? null : data);
+    state = clone(data === undefined ? null : data, [], `'${name}' on 'History'`);
     states.set(++stateId, state);
     if (!replace) entries++;
     N.setPageUrl(href, replace, stateId);
@@ -1212,12 +1290,6 @@ extend(global, {
   },
   postMessage(message, target = '/', transfer = undefined) {
     need(arguments, 1, 'postMessage', 'Window');
-    if (target !== null && typeof target === 'object') ({ targetOrigin: target = '/', transfer } = target);
-    if (target !== '*' && target !== '/') {
-      const p = N.url(target);
-      if (!p) throw error('SyntaxError', `Failed to execute 'postMessage' on 'Window': Invalid target origin '${target}' in a call to 'postMessage'.`);
-      target = p[ORIGIN];
-    }
     N.post(message, target, transfer);
   },
   matchMedia(query) { need(arguments, 1, 'matchMedia', 'Window'); return new MediaQueryList(SECRET, `${query}`); },
@@ -1226,17 +1298,21 @@ extend(global, {
   find() { return false; },
   getMatchedCSSRules() { return null; },
 });
-// Runs in the window that gets the message, with values of the one that sends.
-register('postMessage', (source, from, message, target = '/', transfer) => {
+// This runs in the window that sends a message, and the next one in the other.
+register('packMessage', (message, target = '/', transfer) => {
   if (target !== null && typeof target === 'object') ({ targetOrigin: target = '/', transfer } = target);
   if (target !== '*' && target !== '/') {
     const p = N.url(`${target}`);
     if (!p) throw error('SyntaxError', `Failed to execute 'postMessage' on 'Window': Invalid target origin '${target}' in a call to 'postMessage'.`);
     target = p[ORIGIN];
   }
-  const t = transfers(transfer), data = clone(message, t);
+  const how = "'postMessage' on 'Window'";
+  if (transfer === null) throw new TypeError(`Failed to execute ${how}: The provided value cannot be converted to a sequence.`);
+  return [target, pack(message, transfers(transfer, how), how)];
+});
+register('postMessage', (source, from, target, list) => {
   if (target !== '*' && target !== (target === '/' ? '/' : N.origin()) || target === '/' && from !== N.origin()) return;
-  setTimeout(() => N.fire(global, new MessageEvent('message', { data, origin: from, source, ports: t.filter((x) => x instanceof MessagePort) })));
+  setTimeout(() => arrived(global, list, from, source));
 });
 for (const k of [global.HTMLIFrameElement, global.HTMLFrameElement]) extend(k.prototype, {
   get contentWindow() { return N.contentWindow(this); },
@@ -1326,15 +1402,3 @@ class NodeFilter { constructor(key) { secret(key); } }
 constants(NodeFilter, { FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3, SHOW_ALL: 0xFFFFFFFF, SHOW_ELEMENT: 1, SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4, SHOW_CDATA_SECTION: 8, SHOW_ENTITY_REFERENCE: 16, SHOW_ENTITY: 32, SHOW_PROCESSING_INSTRUCTION: 64, SHOW_COMMENT: 128, SHOW_DOCUMENT: 256, SHOW_DOCUMENT_TYPE: 512, SHOW_DOCUMENT_FRAGMENT: 1024, SHOW_NOTATION: 2048 });
 expose('NodeFilter', NodeFilter);
 
-class Worker extends EventTarget {
-  constructor(url) {
-    need(arguments, 1, 'constructor', 'Worker');
-    super();
-    resolve(url);
-    N.log('warning', 'Workers are not supported yet.');
-    setTimeout(() => N.fire(this, new global.ErrorEvent('error', { message: 'Workers are not supported yet.', cancelable: true })));
-  }
-  postMessage() {} terminate() {}
-}
-N.handlers(Worker.prototype, ['message', 'messageerror', 'error']);
-expose('Worker', Worker);

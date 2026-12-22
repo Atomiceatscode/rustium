@@ -90,6 +90,7 @@ pub fn run(o: &Options) -> Result<(), String> {
 /// Lets a page load and run until nothing more happens, or it goes elsewhere.
 fn settle(page: &mut Page, rx: &Receiver<Reply>, mut deadline: Instant, o: &Options) -> Option<Action> {
     let mut loaded = false;
+    let mut heard = Instant::now();
     loop {
         page.tick();
         page.update();
@@ -114,13 +115,18 @@ fn settle(page: &mut Page, rx: &Receiver<Reply>, mut deadline: Instant, o: &Opti
                 deadline = deadline.min(now + PATIENCE);
             }
         }
-        let settled = page.is_settled(1000.0) && (o.until_console.is_none() || page.next_wake().is_none());
+        // Workers and servers get a moment to answer.
+        let quiet = heard + Duration::from_millis(400);
+        let listening = page.is_listening() && now < quiet;
+        let settled = !listening && page.is_settled(1000.0) && (o.until_console.is_none() || page.next_wake().is_none() && !page.is_listening());
         if settled || now >= deadline {
             return None;
         }
         let until = page.next_wake().map_or(deadline, |w| w.min(deadline));
+        let until = if listening { until.min(quiet) } else { until };
         if let Some(r) = wait(rx, until) {
             page.receive(r);
+            heard = Instant::now();
             // Whatever else has arrived is dealt with at once.
             while let Ok(r) = rx.try_recv() {
                 page.receive(r);

@@ -145,7 +145,7 @@ impl Vm {
     pub(crate) fn typed_len(&self, o: ObjId) -> usize {
         self.view_len(o).unwrap_or(0)
     }
-    pub(crate) fn is_out_of_bounds(&self, o: ObjId) -> bool {
+    pub fn is_out_of_bounds(&self, o: ObjId) -> bool {
         self.view_len(o).is_none()
     }
     /// Whether an index that is any number refers to an element.

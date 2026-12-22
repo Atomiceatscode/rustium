@@ -113,7 +113,11 @@ pub(crate) fn enter(vm: &mut Vm) {
     js(vm).timers.entered = Instant::now();
 }
 fn patience(vm: &mut Vm) -> bool {
-    js(vm).timers.entered.elapsed() < PATIENCE
+    match &core(vm).worker {
+        // Nobody waits for a worker.
+        Some(w) => !w.is_killed(),
+        None => js(vm).timers.entered.elapsed() < PATIENCE,
+    }
 }
 
 /// One turn of the event loop: tasks, timers that are due, then a frame.
@@ -150,6 +154,12 @@ pub(crate) fn tick(vm: &mut Vm) {
     }
     if time - js(vm).timers.last_frame >= FRAME - 1.0 {
         frame(vm, time);
+    }
+    if js(vm).showing && std::mem::take(&mut js(vm).drawn) {
+        if let Err(e) = hosted(vm, "showCanvases", &[]) {
+            report(vm, e);
+        }
+        checkpoint(vm);
     }
     if core(vm).tasks.is_empty() {
         for (_, f) in std::mem::take(&mut js(vm).timers.idle) {
@@ -302,7 +312,7 @@ fn set_url_part(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     u.set_part(p, &value);
     Ok(url_parts(vm, &u))
 }
-fn url_arg(vm: &mut Vm, args: &[Value], i: usize) -> Res<Url> {
+pub(super) fn url_arg(vm: &mut Vm, args: &[Value], i: usize) -> Res<Url> {
     let s = text(vm, args, i)?;
     Url::parse(&s).map_err(|_| vm.type_error("Invalid URL"))
 }
@@ -372,6 +382,39 @@ pub(crate) fn restore(vm: &mut Vm, url: &Url, state: u32) {
 /// leave out cookies, 2 to keep redirects, 4 not to delay `load`. The
 /// callback gets an error, or the status, address, headers and body.
 fn fetch(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+    let (url, request) = request_arg(vm, args)?;
+    let core_ = core(vm);
+    core_.js.next_id += 1;
+    let id = core_.js.next_id;
+    core_.js.fetches.insert(id, arg(args, 5));
+    core_.background += 1;
+    if !core_.may_load(&url) {
+        let reply = crate::fetcher::Reply { load: core_.load, kind: Load::Fetch(id), result: Err("not allowed".into()) };
+        core_.env.fetcher.answer(reply);
+        return Ok(Value::Num(id as f64));
+    }
+    core_.env.fetcher.send(Send { load: core_.load, kind: Load::Fetch(id), url, request });
+    Ok(Value::Num(id as f64))
+}
+/// Like `fetch`, but waits for the answer and returns a list of what the
+/// callback would get.
+fn fetch_now(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+    let (url, request) = request_arg(vm, args)?;
+    let core_ = core(vm);
+    let result = if core_.may_load(&url) {
+        core_.env.fetcher.client.fetch(&url, &request).map(crate::fetcher::Payload::Response).map_err(|e| e.to_string())
+    } else {
+        Err("not allowed".into())
+    };
+    let mark = vm.mark();
+    let l = answer(vm, result);
+    let l = Value::Obj(vm.new_array(l));
+    vm.release(mark);
+    // The time that went by was not the script's fault.
+    enter(vm);
+    Ok(l)
+}
+fn request_arg(vm: &mut Vm, args: &[Value]) -> Res<(Url, Request)> {
     let url = url_arg(vm, args, 0)?;
     let method = text(vm, args, 1)?;
     let list = vm.array_like(arg(args, 2))?;
@@ -397,18 +440,7 @@ fn fetch(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
         anonymous: flags & 1 != 0,
         keep_redirects: flags & 2 != 0,
     };
-    core_.js.next_id += 1;
-    let id = core_.js.next_id;
-    core_.js.fetches.insert(id, arg(args, 5));
-    if !core_.may_load(&url) {
-        let reply = crate::fetcher::Reply { load: core_.load, kind: Load::Fetch(id), result: Err("not allowed".into()) };
-        core_.background += 1;
-        core_.env.fetcher.answer(reply);
-        return Ok(Value::Num(id as f64));
-    }
-    core_.background += 1;
-    core_.env.fetcher.send(Send { load: core_.load, kind: Load::Fetch(id), url, request });
-    Ok(Value::Num(id as f64))
+    Ok((url, request))
 }
 
 /// A request made by a script is finished.
@@ -418,7 +450,13 @@ pub(crate) fn fetched(vm: &mut Vm, id: u32, result: Result<crate::fetcher::Paylo
     let mark = vm.mark();
     vm.keep(f);
     enter(vm);
-    let args = match result {
+    let args = answer(vm, result);
+    callback(vm, f, Value::Undefined, &args);
+    vm.release(mark);
+}
+/// An error, or null, the status, address, headers and body. They are kept.
+fn answer(vm: &mut Vm, result: Result<crate::fetcher::Payload, String>) -> Vec<Value> {
+    let l = match result {
         Ok(crate::fetcher::Payload::Response(r)) => {
             let url = vm.new_str(r.url.to_string());
             vm.keep(url);
@@ -431,9 +469,8 @@ pub(crate) fn fetched(vm: &mut Vm, id: u32, result: Result<crate::fetcher::Paylo
         Ok(_) => vec![vm.new_str("unexpected response")],
         Err(e) => vec![vm.new_str(e)],
     };
-    args.iter().for_each(|&a| vm.keep(a));
-    callback(vm, f, Value::Undefined, &args);
-    vm.release(mark);
+    l.iter().for_each(|&a| vm.keep(a));
+    l
 }
 
 fn open_socket(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
@@ -445,7 +482,7 @@ fn open_socket(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     let id = core_.js.next_id;
     core_.js.fetches.insert(id, arg(args, 2));
     core_.background += 1;
-    let from = if core_.origin.starts_with("null") { "null".to_string() } else { core_.origin.clone() };
+    let from = core_.origin_text().to_string();
     let s = core_.env.fetcher.connect(core_.load, id, url, protocols, from);
     core_.js.sockets.insert(id, (s, false));
     Ok(Value::Num(id as f64))
@@ -806,6 +843,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let id = vm.to_uint32(arg(args, 0))?;
             Ok(Value::Num(js(vm).sockets.get(&id).map_or(0, |s| s.0.buffered()) as f64))
         }),
+        M::Fn("fetchNow", 5, fetch_now),
         M::Fn("abort", 1, |vm, _, args| {
             let id = vm.to_uint32(arg(args, 0))?;
             js(vm).fetches.remove(&id);
@@ -887,6 +925,27 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             Ok(Value::Obj(vm.new_buffer(tag.as_ref().to_vec())))
         }),
         M::Fn("kind", 1, kind),
+        // The primitive inside an object.
+        M::Fn("unbox", 1, |vm, _, args| {
+            let Some(o) = arg(args, 0).as_obj() else { return Ok(arg(args, 0)) };
+            Ok(match &vm.heap[o].kind {
+                Kind::Boolean(b) => Value::Bool(*b),
+                Kind::Number(n) | Kind::Date(n) => Value::Num(*n),
+                Kind::String(s) => Value::Str(*s),
+                Kind::BigInt(b) => Value::Big(*b),
+                _ => Value::Undefined,
+            })
+        }),
+        // Whether a view has lost its buffer or part of it.
+        M::Fn("outOfBounds", 1, |vm, _, args| Ok(Value::Bool(arg(args, 0).as_obj().is_some_and(|o| vm.is_out_of_bounds(o))))),
+        // Whether a view is as long as its resizable buffer.
+        M::Fn("tracksLength", 1, |vm, _, args| {
+            let free = match arg(args, 0).as_obj().map(|o| &vm.heap[o].kind) {
+                Some(Kind::TypedArray(t) | Kind::DataView(t)) => t.len.is_none(),
+                _ => false,
+            };
+            Ok(Value::Bool(free))
+        }),
         M::Fn("observe", 4, observe),
         M::Fn("takeRecords", 1, take_records),
         M::Fn("disconnect", 1, |vm, _, args| {
