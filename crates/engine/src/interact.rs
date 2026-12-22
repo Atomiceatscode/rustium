@@ -206,7 +206,7 @@ impl Core {
         let n = chain.iter().find(|&&n| {
             self.doc.element(n).is_some_and(|e| matches!(e.name.as_str(), "a" | "area") && e.attr("href").is_some())
         })?;
-        self.base.join(self.doc.attr(*n, "href")?).ok()
+        self.resolve(self.doc.attr(*n, "href")?).ok()
     }
 
     /// Updates `:hover` and returns the cursor and the link under it.
@@ -621,7 +621,7 @@ fn activate(vm: &mut Vm, n: NodeId, clicked: NodeId, new_tab: bool, links_only: 
     let attr = |a: &str| e.attr(a).map(str::to_string);
     match e.name.as_str() {
         "a" | "area" => {
-            let Some(url) = attr("href").and_then(|h| core_.base.join(h.trim()).ok()) else { return };
+            let Some(url) = attr("href").and_then(|h| core_.resolve(h.trim()).ok()) else { return };
             let base = || doc.descendants(doc.page).find(|&n| doc.is_html(n, "base") && doc.attr(n, "target").is_some());
             let target = attr("target").or_else(|| doc.attr(base()?, "target").map(str::to_string)).unwrap_or_default();
             if new_tab && url.scheme != "javascript" {
@@ -713,7 +713,7 @@ pub(crate) fn send_form(vm: &mut Vm, form: NodeId, submitter: Option<NodeId>) {
         return;
     }
     let target = attr("formtarget", "target").unwrap_or("").to_string();
-    let Some((url, mut request)) = forms::submit(doc, form, submitter, &core_.base, &core_.url) else { return };
+    let Some((url, mut request)) = forms::submit(doc, form, submitter, &|u| core_.resolve(u).ok(), &core_.url, core_.charset()) else { return };
     request.referrer = Some(core_.url.clone());
     js::frames::follow(vm, &target, url, request);
 }

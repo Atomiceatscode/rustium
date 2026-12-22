@@ -102,6 +102,16 @@ pub(crate) struct Scripts {
     pub hurry: bool,
     /// Scripts that `document.write` can write after.
     nesting: u32,
+    /// Scripts that may not begin the page again by writing.
+    external: u32,
+    /// The document is about to go.
+    pub leaving: bool,
+    /// The parser has made elements that are now looked at, and constructors
+    /// that run because of that.
+    pub settling: bool,
+    pub constructing: u32,
+    /// Parsers of documents without a window.
+    loose: HashMap<NodeId, Box<TreeBuilder>>,
 }
 
 impl Scripts {
@@ -196,7 +206,7 @@ fn examine(core: &mut Core, n: NodeId) -> Prepared {
     }
     match src {
         Some(s) if ty != Type::ImportMap => {
-            let url = (!s.is_empty()).then(|| core.base.join(&s).ok()).flatten();
+            let url = (!s.is_empty()).then(|| core.resolve(&s).ok()).flatten();
             Prepared::External(ty, url)
         }
         Some(_) => Prepared::No,
@@ -320,6 +330,8 @@ fn run(vm: &mut Vm, i: usize) {
     let s = &mut js(vm).scripts.list[i];
     let (n, external, detached) = (s.node, s.external, s.detached);
     let state = std::mem::replace(&mut s.state, State::Failed);
+    let guarded = external || matches!(state, State::Module(_));
+    js(vm).scripts.external += guarded as u32;
     // Kept alive while its script runs.
     wrap(vm, n);
     let ok = match state {
@@ -359,6 +371,7 @@ fn run(vm: &mut Vm, i: usize) {
         },
         _ => false,
     };
+    js(vm).scripts.external -= guarded as u32;
     if external || !ok {
         let url = core(vm).doc.attr(n, "src").unwrap_or("").to_string();
         if !ok {
@@ -669,6 +682,7 @@ pub(crate) fn received(vm: &mut Vm, id: u32, result: Result<Payload, String>) {
             });
             let charset = core(vm).js.scripts.list.get(i).map(|s| s.node);
             let charset = charset.and_then(|n| encoding_rs::Encoding::for_label(core(vm).doc.attr(n, "charset")?.as_bytes()));
+            let charset = charset.or_else(|| Some(crate::encoding::named(core(vm).charset())));
             js(vm).scripts.list[i].state = match r {
                 Some(r) => {
                     let text = rustium_net::decode_css(&r.body, r.content_type(), charset);
@@ -782,7 +796,7 @@ fn step(vm: &mut Vm) -> bool {
     match js(vm).scripts.phase {
         Phase::Loading => match core(vm).parse() {
             Some(Step::Script(n)) => {
-                settle(vm);
+                settle_parsed(vm);
                 if core(vm).scripting {
                     from_parser(vm, n);
                 }
@@ -861,28 +875,81 @@ fn parse_written(vm: &mut Vm) {
     while js(vm).scripts.blocking.is_none() {
         match core(vm).parse() {
             Some(Step::Script(n)) => {
-                settle(vm);
-                from_parser(vm, n);
+                settle_parsed(vm);
+                if core(vm).scripting {
+                    from_parser(vm, n);
+                }
             }
             _ => break,
         }
     }
+    settle_parsed(vm);
+}
+/// Lets elements react that come from the parser.
+fn settle_parsed(vm: &mut Vm) {
+    let before = std::mem::replace(&mut js(vm).scripts.settling, true);
     settle(vm);
+    js(vm).scripts.settling = before;
+}
+
+/// Whether scripts may write to a document at all now.
+pub(crate) fn check_dynamic(vm: &mut Vm, d: NodeId) -> Result<(), Value> {
+    if core(vm).is_xml(d) {
+        return Err(js::failed(vm, "InvalidStateError", "Only HTML documents support this method."));
+    }
+    if js(vm).scripts.constructing > 0 {
+        return Err(js::failed(vm, "InvalidStateError", "Custom Element constructor should not use this method."));
+    }
+    Ok(())
+}
+/// Lets the parser of a document without a window go on.
+fn parse_loose(vm: &mut Vm, d: NodeId) {
+    let Some(mut p) = js(vm).scripts.loose.remove(&d) else { return };
+    let core_ = core(vm);
+    let shown = (core_.doc.page, core_.doc.quirks);
+    core_.doc.page = d;
+    let step = loop {
+        match p.resume(&mut core_.doc) {
+            Step::Script(_) => {}
+            s => break s,
+        }
+    };
+    let quirks = core_.doc.quirks != rustium_dom::QuirksMode::NoQuirks;
+    (core_.doc.page, core_.doc.quirks) = shown;
+    core_.documents.entry(d).or_default().quirks = quirks;
+    if step == Step::Done {
+        for n in core_.doc.descendants(d).collect::<Vec<_>>() {
+            js::own(core_, n, d);
+        }
+    }
+    if step != Step::Done {
+        js(vm).scripts.loose.insert(d, p);
+    }
 }
 
 /// `document.write`.
-pub(crate) fn write(vm: &mut Vm, text: &str) {
+pub(crate) fn write(vm: &mut Vm, d: NodeId, text: &str) {
+    if d != js::page(vm) {
+        if !js(vm).scripts.loose.contains_key(&d) {
+            self::open(vm, d, None);
+        }
+        if let Some(p) = js(vm).scripts.loose.get_mut(&d) {
+            p.input().write(text);
+        }
+        return parse_loose(vm, d);
+    }
     let s = &js(vm).scripts;
     let nested = s.nesting > 0;
-    let detached = s.current.is_some() && !nested;
+    let ignored = s.external > 0 || s.leaving;
     let open = core(vm).parser.as_mut().and_then(|p| p.input()).map(|p| p.open_ended);
-    if detached || (open == Some(false) && !nested) {
-        // There is no place in the input that this belongs to.
-        core(vm).log("warning", "Ignored a call to 'document.write()' from an asynchronously loaded script.");
-        return;
-    }
-    if open.is_none() {
-        self::open(vm);
+    if open != Some(true) && !(open.is_some() && nested) {
+        if ignored {
+            // There is no place in the input that this belongs to.
+            core(vm).log("warning", "Ignored a call to 'document.write()' from an asynchronously loaded script.");
+            return;
+        }
+        let from = if core(vm).frames.is_empty() { vm.realm } else { vm.caller };
+        self::open(vm, d, Some(from));
     }
     if let Some(p) = core(vm).parser.as_mut().and_then(|p| p.input()) {
         p.write(text);
@@ -891,37 +958,75 @@ pub(crate) fn write(vm: &mut Vm, text: &str) {
 }
 
 /// `document.open`: the page begins again.
-pub(crate) fn open(vm: &mut Vm) {
-    if js(vm).scripts.nesting > 0 && core(vm).parser.is_some() {
+/// `from` is the realm of the script that wants it.
+pub(crate) fn open(vm: &mut Vm, d: NodeId, from: Option<u32>) {
+    let shown = d == js::page(vm);
+    if shown && (js(vm).scripts.nesting > 0 && core(vm).parser.is_some() || js(vm).scripts.leaving) {
         return;
     }
+    for n in core(vm).everything_in(d) {
+        js::forget_listeners(vm, Target::Node(n));
+    }
+    if shown {
+        js::forget_listeners(vm, Target::Window);
+    }
+    core(vm).remove_children(d);
+    if !shown {
+        let mut p = Box::new(TreeBuilder::new("", &Options { scripting: false, shadow_roots: false }));
+        p.input().open_ended = true;
+        js(vm).scripts.loose.insert(d, p);
+        return settle(vm);
+    }
+    if js::frames::is_shown(vm) {
+        // The page now has the address of the one that writes it.
+        if let Some(from) = from.filter(|&r| r != vm.realm) {
+            let url = js::frames::within(vm, from, |vm| core(vm).url.without_fragment());
+            let core_ = core(vm);
+            core_.url = url;
+            core_.fallback_base = None;
+        }
+        js::frames::reopened(vm);
+        core(vm).actions.retain(|a| !matches!(a, crate::core::Action::Navigate { .. } | crate::core::Action::Reload));
+    }
     let core_ = core(vm);
-    core_.remove_children(core_.doc.page);
-    let mut p = Box::new(TreeBuilder::new("", &Options { scripting: true, shadow_roots: true }));
+    core_.doc.quirks = rustium_dom::QuirksMode::NoQuirks;
+    core_.rebase();
+    let scripting = core_.scripting;
+    let mut p = Box::new(TreeBuilder::new("", &Options { scripting, shadow_roots: true }));
     p.input().open_ended = true;
     core_.parser = Some(Parser::Html(p));
     core_.focused = None;
     core_.mark(Dirty::Sheets);
     let s = &mut js(vm).scripts;
     s.phase = Phase::Loading;
+    s.hurry = true;
     s.blocking = None;
     s.deferred.clear();
     settle(vm);
 }
 
 /// `document.close`.
-pub(crate) fn close(vm: &mut Vm) {
+pub(crate) fn close(vm: &mut Vm, d: NodeId) {
+    if let Some(p) = js(vm).scripts.loose.get_mut(&d) {
+        p.input().open_ended = false;
+        return parse_loose(vm, d);
+    }
+    if d != js::page(vm) {
+        return;
+    }
     let Some(p) = core(vm).parser.as_mut().and_then(|p| p.input()) else { return };
     if !p.open_ended {
         return;
     }
     p.open_ended = false;
+    js(vm).scripts.hurry = true;
     parse_written(vm);
 }
 
 /// Shows other content, for `javascript:` URLs that return it.
 pub(crate) fn replace_document(vm: &mut Vm, html: &str) {
-    open(vm);
-    write(vm, html);
-    close(vm);
+    let page = js::page(vm);
+    open(vm, page, None);
+    write(vm, page, html);
+    close(vm, page);
 }

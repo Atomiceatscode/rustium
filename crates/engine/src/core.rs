@@ -9,7 +9,7 @@ use rustium_css::{MatchContext, PseudoElement, StyleTree, Stylesheet, Stylist, V
 use rustium_dom::{Document, NodeData, NodeId};
 use rustium_html::{Options, Step, TreeBuilder};
 use rustium_layout::{Glyph, layout_document, Scrollbars, FontContext, Fragment, FragmentKind, PageUnits};
-use rustium_net::{decode_css, mime_essence, Request, Response};
+use rustium_net::{decode_sheet, mime_essence, Request, Response};
 use rustium_paint::{
     content_extent, hit_test, Bar, paint, transform_matrix, Bitmap, Canvas, Hit, Matrix, Rect, Resources, Scene, Scroll,
 };
@@ -445,6 +445,7 @@ impl Core {
     fn preload(&mut self, html: &str) {
         let doc = rustium_html::parse(html, true);
         let base = base_url(&doc, &self.url, &self.url);
+        let encode = crate::encoding::query_encoder(self.charset());
         let mut wanted = Vec::new();
         for n in doc.descendants(doc.page) {
             let Some(e) = doc.element(n) else { continue };
@@ -458,7 +459,7 @@ impl Core {
             let media = e.attr("media").is_none_or(|m| {
                 rustium_css::media::matches(&rustium_css::tokenizer::tokenize(m), &self.viewport)
             });
-            if let Some(url) = link.filter(|l| !l.trim().is_empty() && media).and_then(|l| base.join(l).ok()) {
+            if let Some(url) = link.filter(|l| !l.trim().is_empty() && media).and_then(|l| Url::parse_encoding(l, Some(&base), encode.as_ref().map(|e| e as _)).ok()) {
                 let cors = e.attr("crossorigin");
                 let module = rel() == "modulepreload" || e.attr("type").is_some_and(|t| t.trim().eq_ignore_ascii_case("module"));
                 wanted.push((url, if module { Cors::of_module(cors) } else { Cors::from_attr(cors) }));
@@ -551,7 +552,7 @@ impl Core {
         }
         self.images.insert(key.to_string(), ImageState { density, ..Default::default() });
         let accept = "image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8";
-        let sent = self.base.join(key).is_ok_and(|url| self.request(Kind::Image(key.to_string()), url, accept));
+        let sent = self.resolve(key).is_ok_and(|url| self.request(Kind::Image(key.to_string()), url, accept));
         if !sent {
             self.image_done(key, false);
         }
@@ -646,7 +647,11 @@ impl Core {
                     let mime = mime_essence(r.content_type());
                     // Standards mode insists on the right type.
                     if mime == "text/css" || mime.is_empty() || self.quirks() {
-                        let css = decode_css(&r.body, r.content_type(), None);
+                        let s = &self.slots[slot];
+                        let own = s.owner.and_then(|n| encoding_rs::Encoding::for_label(self.doc.attr(n, "charset")?.as_bytes()));
+                        let around = own.unwrap_or_else(|| crate::encoding::named(s.charset.unwrap_or(self.charset())));
+                        let (css, charset) = decode_sheet(&r.body, r.content_type(), Some(around));
+                        self.slots[slot].charset = Some(charset);
                         self.fill_slot(slot, &css, &r.url);
                         ok = true;
                     }
@@ -706,6 +711,15 @@ impl Core {
 
     pub(crate) fn is_xml(&self, document: NodeId) -> bool {
         self.documents.get(&document).is_some_and(|d| is_xml(&d.mime))
+    }
+    /// The name of the encoding of the page.
+    pub(crate) fn charset(&self) -> &'static str {
+        self.info.charset
+    }
+    /// The address that a text in the document stands for.
+    pub(crate) fn resolve(&self, url: &str) -> Result<Url, rustium_url::ParseError> {
+        let encode = crate::encoding::query_encoder(self.info.charset);
+        Url::parse_encoding(url, Some(&self.base), encode.as_ref().map(|e| e as _))
     }
     /// Works out the base URL again.
     pub(crate) fn rebase(&mut self) {

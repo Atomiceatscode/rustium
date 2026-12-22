@@ -1,5 +1,7 @@
 //! Form controls: editing, toggling and submission (HTML Standard §4.10).
 
+use crate::encoding::{encode, named, percent_encode};
+use encoding_rs::Encoding;
 use rustium_dom::{Document, NodeId};
 use rustium_net::Request;
 use rustium_url::Url;
@@ -120,55 +122,85 @@ fn entries(doc: &Document, form: NodeId, submitter: Option<NodeId>) -> Vec<(Stri
 }
 
 /// `application/x-www-form-urlencoded` serialisation (URL Standard §5.2).
-fn urlencoded(entries: &[(String, String)]) -> String {
+fn urlencoded(entries: &[(String, String)], charset: &'static Encoding) -> String {
     let encode = |s: &str| {
         let mut out = String::new();
-        for b in s.bytes() {
-            match b {
-                b' ' => out.push('+'),
-                b'*' | b'-' | b'.' | b'_' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' => out.push(b as char),
-                _ => out.push_str(&format!("%{b:02X}")),
+        // A space becomes a plus, whatever byte it is before.
+        for (i, part) in s.split(' ').enumerate() {
+            if i > 0 {
+                out.push('+');
             }
+            let keep = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'*' | b'-' | b'.' | b'_');
+            percent_encode(charset, part, keep, &mut out);
         }
         out
     };
     entries.iter().map(|(k, v)| format!("{}={}", encode(k), encode(v))).collect::<Vec<_>>().join("&")
 }
 
+/// The encoding for what a form sends: the first that it accepts, or that of
+/// the document.
+fn encoding_of(doc: &Document, form: NodeId, charset: &str) -> &'static Encoding {
+    let e = match doc.attr(form, "accept-charset") {
+        Some(l) => l.split_ascii_whitespace().find_map(|l| Encoding::for_label(l.as_bytes())).unwrap_or(encoding_rs::UTF_8),
+        None => named(charset),
+    };
+    e.output_encoding()
+}
+
+/// Line breaks as forms send them.
+fn normalize(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n")
+}
+
 /// Builds the navigation for submitting a form.
-pub fn submit(doc: &Document, form: NodeId, submitter: Option<NodeId>, base: &Url, page: &Url) -> Option<(Url, Request)> {
+pub fn submit(
+    doc: &Document, form: NodeId, submitter: Option<NodeId>, resolve: &dyn Fn(&str) -> Option<Url>, page: &Url, charset: &str,
+) -> Option<(Url, Request)> {
     let attr = |on_button: &str, on_form: &str| {
         submitter.and_then(|s| doc.attr(s, on_button)).or_else(|| doc.attr(form, on_form)).map(str::to_string)
     };
     let action = attr("formaction", "action").filter(|a| !a.trim().is_empty());
     let mut url = match action {
-        Some(a) => base.join(&a).ok()?,
+        Some(a) => resolve(&a)?,
         None => page.without_fragment(),
     };
-    let entries = entries(doc, form, submitter);
+    let charset = encoding_of(doc, form, charset);
+    let mut entries = entries(doc, form, submitter);
+    for (k, v) in &mut entries {
+        // A field with this name tells the server what the encoding is.
+        if k.eq_ignore_ascii_case("_charset_") && v.is_empty() {
+            *v = charset.name().into();
+        }
+        (*k, *v) = (normalize(k), normalize(v));
+    }
     if !attr("formmethod", "method").is_some_and(|m| m.eq_ignore_ascii_case("post")) {
-        url.query = Some(urlencoded(&entries));
+        url.query = Some(urlencoded(&entries, charset));
         return Some((url, Request::default()));
     }
-    let multipart = attr("formenctype", "enctype").is_some_and(|e| e.eq_ignore_ascii_case("multipart/form-data"));
-    let (content_type, body) = if multipart {
-        let boundary = "----RustiumFormBoundary7sTq9mZk2vXcLw4d";
-        let mut b = String::new();
-        for (k, v) in &entries {
-            let k = k.replace('\n', "%0A").replace('\r', "%0D").replace('"', "%22");
-            b.push_str(&format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n"));
+    let kind = attr("formenctype", "enctype").unwrap_or_default().to_ascii_lowercase();
+    let mut body = Vec::new();
+    let mut put = |s: &str| encode(charset, s, |b, _| body.push(b));
+    let content_type = match kind.as_str() {
+        "multipart/form-data" => {
+            let boundary = "----RustiumFormBoundary7sTq9mZk2vXcLw4d";
+            for (k, v) in &entries {
+                let k = k.replace('\n', "%0A").replace('\r', "%0D").replace('"', "%22");
+                put(&format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n"));
+            }
+            put(&format!("--{boundary}--\r\n"));
+            format!("multipart/form-data; boundary={boundary}")
         }
-        b.push_str(&format!("--{boundary}--\r\n"));
-        (format!("multipart/form-data; boundary={boundary}"), b)
-    } else {
-        ("application/x-www-form-urlencoded".to_string(), urlencoded(&entries))
+        "text/plain" => {
+            entries.iter().for_each(|(k, v)| put(&format!("{k}={v}\r\n")));
+            kind
+        }
+        _ => {
+            put(&urlencoded(&entries, charset));
+            "application/x-www-form-urlencoded".to_string()
+        }
     };
-    let request = Request {
-        method: "POST".into(),
-        headers: vec![("Content-Type".into(), content_type)],
-        body: body.into_bytes(),
-        ..Default::default()
-    };
+    let request = Request { method: "POST".into(), headers: vec![("Content-Type".into(), content_type)], body, ..Default::default() };
     Some((url, request))
 }
 
@@ -192,7 +224,7 @@ mod tests {
         let base = Url::parse("http://h/dir/page").unwrap();
         let form = d.find_html("form").unwrap();
         let b = by_id(&d, "b");
-        let url = |d: &Document| submit(d, form, Some(b), &base, &base).unwrap().0.to_string();
+        let url = |d: &Document| submit(d, form, Some(b), &|u| base.join(u).ok(), &base, "UTF-8").unwrap().0.to_string();
         assert_eq!(url(&d), "http://h/s?q=a+b%26c&e=%C3%A9&on=on&r=1&s=One&t=x%0D%0Ay&b=go");
         let r2 = by_id(&d, "r2");
         check(&mut d, r2, true);
@@ -203,10 +235,22 @@ mod tests {
     }
 
     #[test]
+    fn encodings() {
+        let send = |html: &str, charset: &str| {
+            let d = rustium_html::parse(html, false);
+            let base = Url::parse("http://h/p").unwrap();
+            submit(&d, d.find_html("form").unwrap(), None, &|u| base.join(u).ok(), &base, charset).unwrap().0.to_string()
+        };
+        let field = "<input type=hidden name=_charset_><input name=a value='\u{e9} \u{3042}'></form>";
+        assert_eq!(send(&format!("<form>{field}"), "windows-1252"), "http://h/p?_charset_=windows-1252&a=%E9+%26%2312354%3B");
+        assert_eq!(send(&format!("<form accept-charset='x Shift_JIS'>{field}"), "UTF-8"), "http://h/p?_charset_=Shift_JIS&a=%26%23233%3B+%82%A0");
+    }
+
+    #[test]
     fn post_submission() {
         let d = rustium_html::parse("<form method=post><input name=a value=1></form>", false);
         let base = Url::parse("http://h/p#f").unwrap();
-        let (url, r) = submit(&d, d.find_html("form").unwrap(), None, &base, &base).unwrap();
+        let (url, r) = submit(&d, d.find_html("form").unwrap(), None, &|u| base.join(u).ok(), &base, "UTF-8").unwrap();
         assert_eq!((url.to_string().as_str(), r.method.as_str(), &r.body[..]), ("http://h/p", "POST", &b"a=1"[..]));
     }
 }

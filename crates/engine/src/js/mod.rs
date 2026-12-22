@@ -27,7 +27,8 @@ use std::rc::Rc;
 
 pub(crate) use canvas::{canvas_size, Surface};
 pub(crate) use frames::Frames;
-pub(crate) use event::{field, fire, fire_simple, is_listened, new_event, report, EventData, Target};
+pub(crate) use node::own;
+pub(crate) use event::{field, forget_listeners, fire, fire_simple, is_listened, new_event, report, EventData, Target};
 pub(crate) use html::{is_focusable, labeled_control, select_index, selected_index, set_checked};
 pub(crate) use geometry::{scroll_into_view, Align};
 pub(crate) use node::{byte_at, units};
@@ -486,11 +487,11 @@ fn get_reflected(vm: &mut Vm, this: Value, _: &[Value]) -> Res {
         Reflect::Url => {
             let v = v.unwrap_or("");
             let url = if name == "action" || name == "formaction" {
-                if v.is_empty() { core.url.to_string() } else { core.base.join(v).map_or(v.to_string(), |u| u.to_string()) }
+                if v.is_empty() { core.url.to_string() } else { core.resolve(v).map_or(v.to_string(), |u| u.to_string()) }
             } else if core.doc.attr(n, name).is_none() {
                 String::new()
             } else {
-                core.base.join(v).map_or(v.to_string(), |u| u.to_string())
+                core.resolve(v).map_or(v.to_string(), |u| u.to_string())
             };
             vm.new_str(url)
         }

@@ -860,7 +860,7 @@ const FORM: &[M] = &[
 // ---- links -------------------------------------------------------------
 
 fn link_url(core: &Core, n: NodeId) -> Option<rustium_url::Url> {
-    core.base.join(core.doc.attr(n, "href")?).ok()
+    core.resolve(core.doc.attr(n, "href")?).ok()
 }
 macro_rules! url_part {
     ($name:literal, $part:expr) => {
@@ -990,7 +990,7 @@ const IMAGE: &[M] = &[
     M::Get("currentSrc", |vm, this, _| {
         let n = element(vm, this)?;
         let core = core(vm);
-        let s = shown(core, n).map_or(String::new(), |u| core.base.join(u).map_or(u.to_string(), |u| u.to_string()));
+        let s = shown(core, n).map_or(String::new(), |u| core.resolve(u).map_or(u.to_string(), |u| u.to_string()));
         string(vm, s)
     }),
     M::Get("x", |vm, this, _| {

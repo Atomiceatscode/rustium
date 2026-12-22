@@ -2,6 +2,7 @@
 //! interaction, without any window.
 
 mod core;
+mod encoding;
 pub mod fetcher;
 mod forms;
 mod images;

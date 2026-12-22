@@ -128,7 +128,11 @@ pub(super) fn upgrade(vm: &mut Vm, n: NodeId) -> bool {
     let ctor = d.ctor;
     let mark = vm.mark();
     let this = wrap(vm, n);
+    // Such code must not write to the parser that made the element.
+    let parsing = js(vm).scripts.settling;
+    js(vm).scripts.constructing += parsing as u32;
     let made = vm.construct(ctor, &[], ctor);
+    js(vm).scripts.constructing -= parsing as u32;
     js(vm).custom.defs[i].making.pop();
     let made = made.and_then(|o| {
         if this.as_obj() == Some(o) {

@@ -21,7 +21,7 @@
     return { name: o.name === undefined ? '' : `${o.name}`, module: type === 'module', credentials: type === 'module' ? credentials : 'include' };
   };
   const start = (name, worker, url, o, shared) => {
-    const p = N.url(usv(url), N.baseUrl());
+    const p = N.resolve(usv(url));
     if (!p) throw error('SyntaxError', `Failed to construct '${name}': '${url}' is not a valid URL.`);
     if (p[PROTOCOL] !== 'data:' && p[ORIGIN] !== origin())
       throw error('SecurityError', `Failed to construct '${name}': Script at '${p[HREF]}' cannot be accessed from origin '${origin()}'.`);

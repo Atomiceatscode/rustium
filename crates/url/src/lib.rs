@@ -229,6 +229,12 @@ impl Url {
     }
 
     pub fn parse_with_base(input: &str, base: Option<&Url>) -> Result<Url, ParseError> {
+        Self::parse_encoding(input, base, None)
+    }
+
+    /// Parses with another encoding for the query than UTF-8. `encode` appends
+    /// the percent-encoded bytes of a text.
+    pub fn parse_encoding(input: &str, base: Option<&Url>, encode: Option<&dyn Fn(&str, &mut String)>) -> Result<Url, ParseError> {
         let input: Vec<char> = input
             .trim_matches(|c: char| c <= ' ')
             .chars()
@@ -539,7 +545,18 @@ impl Url {
                     }
                 }
                 State::Query => {
-                    if c == Some('#') {
+                    let encode = encode.filter(|_| special && !matches!(url.scheme.as_str(), "ws" | "wss"));
+                    if let Some(encode) = encode {
+                        // Some encodings have states, so the whole query is encoded at once.
+                        match c.filter(|&c| c != '#') {
+                            Some(c) => buf.push(c),
+                            None => {
+                                encode(&buf, url.query.get_or_insert_default());
+                                buf.clear();
+                                url.begin_suffix(c, &mut state);
+                            }
+                        }
+                    } else if c == Some('#') {
                         url.begin_suffix(c, &mut state);
                     } else if let Some(c) = c {
                         let set = if special { special_query_set } else { query_set };

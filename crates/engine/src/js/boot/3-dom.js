@@ -31,10 +31,17 @@ fill(Document, {
   get hidden() { return !isPage(this); },
   get webkitVisibilityState() { return this.visibilityState; }, get webkitHidden() { return this.hidden; },
   get prerendering() { return false; }, get wasDiscarded() { return false; },
-  write(...a) { if (isPage(this)) N.write(a.join('')); },
-  writeln(...a) { if (isPage(this)) N.write(`${a.join('')}\n`); },
-  open(...a) { if (a.length > 2) return global.open(...a); if (isPage(this)) N.openDocument(); return this; },
-  close() { if (isPage(this)) N.closeDocument(); },
+  write(...a) { N.write(this, a.map((x) => `${x}`).join('')); },
+  writeln(...a) { N.write(this, `${a.map((x) => `${x}`).join('')}\n`); },
+  open(...a) {
+    if (a.length > 2) {
+      if (!isPage(this)) throw error('InvalidAccessError', "Failed to execute 'open' on 'Document': The document has no window associated.");
+      return global.open(...a);
+    }
+    N.openDocument(this);
+    return this;
+  },
+  close() { N.closeDocument(this); },
   get fonts() { return isPage(this) ? fonts : null; },
   get scrollingElement() { return this.compatMode === 'BackCompat' ? this.body : this.documentElement; },
   get designMode() { return 'off'; }, set designMode(v) {},

@@ -758,6 +758,14 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let u = core(vm).base.to_string();
             string(vm, u)
         }),
+        // The parts of an address in the page, or if there is a second
+        // argument, in the page whose script called.
+        M::Fn("resolve", 1, |vm, _, args| {
+            let s = text(vm, args, 0)?;
+            let from = if vm.truthy(arg(args, 1)) && !core(vm).frames.is_empty() { vm.caller } else { vm.realm };
+            let u = super::frames::within(vm, from, |vm| core(vm).resolve(&s));
+            Ok(u.map_or(Value::Null, |u| url_parts(vm, &u)))
+        }),
         M::Fn("navigate", 1, navigate),
         M::Fn("go", 1, |vm, _, args| {
             let n = vm.to_int32(arg(args, 0))?;
@@ -810,16 +818,22 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             Ok(wrap_opt(vm, n))
         }),
         M::Fn("write", 1, |vm, _, args| {
-            let s = text(vm, args, 0)?;
-            script::write(vm, &s);
+            let (d, s) = (node_arg(vm, args, 0)?, text(vm, args, 1)?);
+            script::check_dynamic(vm, d)?;
+            script::write(vm, d, &s);
             Ok(Value::Undefined)
         }),
-        M::Fn("openDocument", 0, |vm, _, _| {
-            script::open(vm);
+        M::Fn("openDocument", 0, |vm, _, args| {
+            let d = node_arg(vm, args, 0)?;
+            script::check_dynamic(vm, d)?;
+            let from = if core(vm).frames.is_empty() { vm.realm } else { vm.caller };
+            script::open(vm, d, Some(from));
             Ok(Value::Undefined)
         }),
-        M::Fn("closeDocument", 0, |vm, _, _| {
-            script::close(vm);
+        M::Fn("closeDocument", 0, |vm, _, args| {
+            let d = node_arg(vm, args, 0)?;
+            script::check_dynamic(vm, d)?;
+            script::close(vm, d);
             Ok(Value::Undefined)
         }),
         M::Fn("activeElement", 0, |vm, _, _| {

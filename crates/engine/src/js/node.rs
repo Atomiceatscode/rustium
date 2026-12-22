@@ -1341,7 +1341,7 @@ const ELEMENT: &[M] = &[
 // ---- documents ---------------------------------------------------------
 
 /// Makes a node belong to a document other than the page's.
-pub(super) fn own(core: &mut Core, n: NodeId, document: NodeId) {
+pub(crate) fn own(core: &mut Core, n: NodeId, document: NodeId) {
     if document != Document::ROOT {
         core.owners.insert(n, document);
     }

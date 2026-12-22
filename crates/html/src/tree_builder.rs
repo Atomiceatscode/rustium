@@ -416,6 +416,24 @@ impl TreeBuilder {
         }
     }
 
+    /// Moves a node, or only takes it out if it cannot be there. Scripts can
+    /// have changed the tree in ways that the parser never does.
+    fn move_to(&mut self, n: NodeId, parent: NodeId, before: Option<NodeId>) {
+        self.doc.detach(n);
+        let mut around = Some(parent);
+        while let Some(a) = around {
+            if a == n {
+                return;
+            }
+            around = self.doc.parent(a).or_else(|| self.doc.shadow(a).map(|s| s.host));
+        }
+        if matches!(self.doc.node(parent).data, NodeData::Document) && self.doc.children(parent).iter().any(|&c| self.doc.element(c).is_some()) {
+            return;
+        }
+        let before = before.filter(|&b| self.doc.parent(b) == Some(parent));
+        self.doc.insert(parent, n, before);
+    }
+
     fn insert_foreign(&mut self, tag: &Tag, ns: Namespace) -> NodeId {
         let (parent, before) = self.appropriate_place(None);
         let id = self.doc.create_element(ns, &tag.name, tag.attrs.clone());
@@ -1180,11 +1198,11 @@ impl TreeBuilder {
                 if last == furthest {
                     bookmark = a + 1;
                 }
-                self.doc.append(clone, last);
+                self.move_to(last, clone, None);
                 last = clone;
             }
             let (parent, before) = self.appropriate_place(Some(ancestor));
-            self.doc.insert(parent, last, before);
+            self.move_to(last, parent, before);
 
             let fe_active = self.active_index(fe).expect("formatting element is still listed");
             let Formatting::Element(_, tag) = self.active.remove(fe_active) else { unreachable!() };
@@ -1193,7 +1211,7 @@ impl TreeBuilder {
             }
             let new = self.doc.create_element(Html, &tag.name, tag.attrs.clone());
             self.doc.reparent_children(furthest, new);
-            self.doc.append(furthest, new);
+            self.move_to(new, furthest, None);
             self.active.insert(bookmark, Formatting::Element(new, tag));
             self.stack.retain(|&n| n != fe);
             let fb = self.stack.iter().rposition(|&n| n == furthest).unwrap();
