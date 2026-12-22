@@ -27,6 +27,8 @@ pub struct StyleRule {
 pub struct Import {
     pub url: Rc<str>,
     pub media: Rc<[Token]>,
+    /// The layer the imported rules go into; an empty name is anonymous.
+    pub layer: Option<Rc<str>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -46,10 +48,41 @@ struct Context {
 
 impl Stylesheet {
     pub fn parse(css: &str) -> Stylesheet {
-        let tokens = tokenize(css);
+        Self::parse_resolving(css, &|u| u.to_string())
+    }
+
+    /// Parses a style sheet, passing every `url()` through `resolve` so that
+    /// relative URLs can be made absolute against the sheet's own address.
+    pub fn parse_resolving(css: &str, resolve: &dyn Fn(&str) -> String) -> Stylesheet {
+        let mut tokens = tokenize(css);
+        let mut in_url = false;
+        for t in &mut tokens {
+            match t {
+                Token::Url(u) => *u = resolve(u).into(),
+                Token::String(u) if in_url => *u = resolve(u).into(),
+                Token::Whitespace => continue,
+                _ => {}
+            }
+            in_url = matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("url"));
+        }
         let mut sheet = Stylesheet::default();
         sheet.rule_list(&tokens, &Context::default());
         sheet
+    }
+
+    /// A copy whose rules also depend on `media` and sit inside `layer`, as
+    /// for a sheet brought in by `@import` or `<link media>`.
+    pub fn nested_in(&self, media: &Rc<[Token]>, layer: Option<&Rc<str>>) -> Stylesheet {
+        let mut s = self.clone();
+        if !media.is_empty() {
+            s.rules.iter_mut().for_each(|r| r.media.insert(0, media.clone()));
+        }
+        if let Some(outer) = layer {
+            let inside = |l: &Rc<str>| Rc::from(format!("{outer}.{l}"));
+            s.rules.iter_mut().for_each(|r| r.layer = Some(r.layer.as_ref().map_or(outer.clone(), inside)));
+            s.layers = std::iter::once(outer.clone()).chain(s.layers.iter().map(inside)).collect();
+        }
+        s
     }
 
     fn rule_list(&mut self, t: &[Token], ctx: &Context) {
@@ -105,8 +138,25 @@ impl Stylesheet {
                     _ => None,
                 };
                 if let Some((url, n)) = url {
-                    let media = trim(prelude.get(n..).unwrap_or(&[])).into();
-                    self.imports.push(Import { url: url.clone(), media });
+                    let mut rest = trim(prelude.get(n..).unwrap_or(&[]));
+                    let mut layer = None;
+                    if rest.first().is_some_and(|t| t.is_ident("layer")) {
+                        layer = Some(format!("(import {})", self.imports.len()));
+                        rest = trim(&rest[1..]);
+                    } else if matches!(rest.first(), Some(Token::Function(f)) if &**f == "layer") {
+                        let end = block_end(rest, 0);
+                        layer = layer_names(&rest[1..end]).into_iter().next();
+                        rest = trim(rest.get(end + 1..).unwrap_or(&[]));
+                    }
+                    if matches!(rest.first(), Some(Token::Function(f)) if &**f == "supports") {
+                        let end = block_end(rest, 0);
+                        if !media::supports(&rest[1..end]) {
+                            return end + 1;
+                        }
+                        rest = trim(rest.get(end + 1..).unwrap_or(&[]));
+                    }
+                    let layer = layer.map(|l| l.into());
+                    self.imports.push(Import { url: url.clone(), media: rest.into(), layer });
                 }
             }
             // @scope is approximated by its unscoped contents; the rest

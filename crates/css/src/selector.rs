@@ -473,6 +473,17 @@ fn parent_element(doc: &Document, n: NodeId) -> Option<NodeId> {
 }
 
 impl Selector {
+    pub fn uses_hover(&self) -> bool {
+        fn simple(s: &Simple) -> bool {
+            match s {
+                Simple::Hover => true,
+                Simple::Is(l) | Simple::Not(l) | Simple::Where(l) => l.iter().any(Selector::uses_hover),
+                _ => false,
+            }
+        }
+        self.compounds.iter().any(|c| c.0.iter().any(simple))
+    }
+
     pub fn matches(&self, doc: &Document, n: NodeId, ctx: &MatchContext) -> bool {
         matches_from(&self.compounds, doc, n, ctx)
     }

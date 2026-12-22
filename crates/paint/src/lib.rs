@@ -186,11 +186,11 @@ fn inner_radii(outer: [(f32, f32); 4], s: &ComputedStyle) -> [(f32, f32); 4] {
     ]
 }
 
-/// The furthest a box's content can scroll. Positions are relative to the
-/// fragment's border box.
-fn scroll_range(f: &Fragment) -> (f32, f32) {
+/// The right and bottom edges of everything inside a fragment, relative to
+/// its border box. Fixed boxes and clipped content do not count.
+pub fn content_extent(f: &Fragment) -> (f32, f32) {
     fn extent(f: &Fragment, x: f32, y: f32, max: &mut (f32, f32)) {
-        for c in &f.children {
+        for c in f.children.iter().filter(|c| !c.fixed) {
             let (cx, cy) = (x + c.x, y + c.y);
             max.0 = max.0.max(cx + c.w);
             max.1 = max.1.max(cy + c.h);
@@ -199,9 +199,16 @@ fn scroll_range(f: &Fragment) -> (f32, f32) {
             }
         }
     }
-    let p = padding_box(f, 0.0, 0.0);
     let mut max = (0.0, 0.0);
     extent(f, 0.0, 0.0, &mut max);
+    max
+}
+
+/// The furthest a box's content can scroll. Positions are relative to the
+/// fragment's border box.
+fn scroll_range(f: &Fragment) -> (f32, f32) {
+    let p = padding_box(f, 0.0, 0.0);
+    let mut max = content_extent(f);
     if max.1 > p.y1 {
         max.1 += f.padding[BOTTOM];
     }

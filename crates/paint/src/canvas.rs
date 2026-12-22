@@ -733,6 +733,14 @@ impl Canvas {
         }
     }
 
+    /// Fills a rectangle given in CSS pixels, ignoring clips.
+    pub fn fill_box(&mut self, r: &Rect, scale: f32, color: Pixel) {
+        let clip = Clip::new(self.bounds());
+        let d = r.map(&Matrix::scale(scale, scale));
+        let d = Rect { x0: d.x0.round(), y0: d.y0.round(), x1: d.x1.round().max(d.x0.round() + 1.0), y1: d.y1.round() };
+        self.fill_rect(&d, &Matrix::IDENTITY, &color, &clip);
+    }
+
     /// Composites a layer with uniform opacity.
     pub fn draw_layer(&mut self, layer: &Canvas, opacity: f32) {
         let b = layer.bounds().intersect(&self.bounds());

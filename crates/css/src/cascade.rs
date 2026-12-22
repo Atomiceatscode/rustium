@@ -115,6 +115,11 @@ impl Stylist {
         s
     }
 
+    /// Whether any selector depends on the pointer position.
+    pub fn uses_hover(&self) -> bool {
+        self.entries.iter().any(|e| e.selector.uses_hover())
+    }
+
     fn add(&mut self, sheet: &Stylesheet, origin: u8, ranks: &HashMap<Rc<str>, u32>) {
         for rule in &sheet.rules {
             if !rule.media.iter().all(|m| media::matches(m, &self.viewport)) {

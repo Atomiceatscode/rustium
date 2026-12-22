@@ -1,1 +1,210 @@
-fn main() {}
+//! The Rustium browser: a window with tabs, and a headless mode whose flags
+//! match Chromium's.
+
+// Release builds open without a console window behind the browser.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod fetcher;
+mod forms;
+mod headless;
+mod images;
+mod page;
+mod ui;
+
+use rustium_url::Url;
+use std::process::ExitCode;
+
+const HELP: &str = "\
+Usage: rustium [options] [url...]
+
+Without --headless, opens a window with each URL in a tab.
+
+Options:
+  --headless                    Run without a window
+  --screenshot[=FILE]           Save a PNG of the page (default screenshot.png)
+  --dump-dom                    Print the parsed document as HTML
+  --window-size=W,H             Window size in CSS pixels (default 800,600)
+  --force-device-scale-factor=N Device pixels per CSS pixel
+  --force-dark-mode             Prefer dark colour schemes
+  --hide-scrollbars             Do not draw scroll bars
+  --timeout=MS                  Longest time to wait for a page (default 30000)
+  --full-page                   Make the screenshot as tall as the page
+  --version                     Print the version
+  --help                        Print this text
+";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Options {
+    pub headless: bool,
+    pub screenshot: Option<String>,
+    pub dump_dom: bool,
+    pub size: Option<(f32, f32)>,
+    pub scale: Option<f32>,
+    pub dark: bool,
+    pub hide_scrollbars: bool,
+    pub timeout_ms: u64,
+    pub full_page: bool,
+    pub urls: Vec<Url>,
+}
+
+enum Command {
+    Run(Options),
+    Print(String),
+}
+
+fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
+    let mut o = Options {
+        headless: false,
+        screenshot: None,
+        dump_dom: false,
+        size: None,
+        scale: None,
+        dark: false,
+        hide_scrollbars: false,
+        timeout_ms: 30_000,
+        full_page: false,
+        urls: Vec::new(),
+    };
+    for a in args {
+        let Some(flag) = a.strip_prefix("--") else {
+            o.urls.push(parse_location(&a).ok_or_else(|| format!("invalid URL: {a}"))?);
+            continue;
+        };
+        let (name, value) = match flag.split_once('=') {
+            Some((n, v)) => (n, Some(v)),
+            None => (flag, None),
+        };
+        let bad = || format!("invalid value for --{name}");
+        match name {
+            "headless" => o.headless = true,
+            "screenshot" => o.screenshot = Some(value.unwrap_or("screenshot.png").to_string()),
+            "dump-dom" => o.dump_dom = true,
+            "window-size" => {
+                let (w, h) = value.and_then(|v| v.split_once(',')).ok_or_else(bad)?;
+                let parse = |v: &str| v.trim().parse::<f32>().ok().filter(|v| (1.0..=16384.0).contains(v));
+                o.size = Some((parse(w).ok_or_else(bad)?, parse(h).ok_or_else(bad)?));
+            }
+            "force-device-scale-factor" => {
+                let k = value.and_then(|v| v.parse::<f32>().ok()).filter(|k| (0.25..=8.0).contains(k));
+                o.scale = Some(k.ok_or_else(bad)?);
+            }
+            "timeout" => o.timeout_ms = value.and_then(|v| v.parse().ok()).ok_or_else(bad)?,
+            "force-dark-mode" => o.dark = true,
+            "hide-scrollbars" => o.hide_scrollbars = true,
+            "full-page" => o.full_page = true,
+            "version" => return Ok(Command::Print(format!("Rustium {}\n", env!("CARGO_PKG_VERSION")))),
+            "help" => return Ok(Command::Print(HELP.into())),
+            // Chromium ignores switches it does not know; saying so is kinder.
+            _ => eprintln!("rustium: ignoring unknown option --{name}"),
+        }
+    }
+    if o.headless && o.urls.is_empty() {
+        return Err("--headless needs a URL".into());
+    }
+    Ok(Command::Run(o))
+}
+
+/// Interprets a command-line argument or address bar entry as a URL.
+pub fn parse_location(input: &str) -> Option<Url> {
+    let s = input.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let b = s.as_bytes();
+    let has_drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
+    if has_drive || (!s.contains(':') && std::path::Path::new(s).exists()) {
+        let path = std::path::absolute(s).ok()?;
+        let path = path.to_string_lossy().replace('\\', "/");
+        let path = rustium_url::percent_encode(&path, |c| matches!(c, '%' | '?' | '#') || !(' '..='~').contains(&c));
+        return Url::parse(&format!("file:///{}", path.trim_start_matches('/'))).ok();
+    }
+    let known = ["about:", "data:", "file:", "http:", "https:"];
+    if known.iter().any(|k| s.get(..k.len()).is_some_and(|p| p.eq_ignore_ascii_case(k))) {
+        return Url::parse(s).ok();
+    }
+    let host = s.split(['/', '?', '#']).next().unwrap_or("");
+    let name = host.split(':').next().unwrap_or("");
+    let local = name.eq_ignore_ascii_case("localhost") || name.parse::<std::net::Ipv4Addr>().is_ok();
+    let looks_like_host = !s.contains(char::is_whitespace) && (local || (name.contains('.') && !name.ends_with('.')));
+    let scheme = if local { "http" } else { "https" };
+    looks_like_host.then(|| Url::parse(&format!("{scheme}://{s}")).ok()).flatten()
+}
+
+fn main() -> ExitCode {
+    attach_console();
+    let options = match parse_args(std::env::args().skip(1)) {
+        Ok(Command::Run(o)) => o,
+        Ok(Command::Print(s)) => {
+            print!("{s}");
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => {
+            eprintln!("rustium: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let result = if options.headless {
+        // Layout recurses to the depth of the page.
+        let t = std::thread::Builder::new().stack_size(256 << 20).spawn(move || headless::run(&options));
+        match t.map(|t| t.join()) {
+            Ok(Ok(r)) => r,
+            _ => Err("the page crashed the engine".to_string()),
+        }
+    } else {
+        ui::run(options)
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("rustium: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Release builds are windowed programs, which start without a console.
+/// Joining the parent's makes command-line output visible.
+#[cfg(all(windows, not(debug_assertions)))]
+fn attach_console() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(process: u32) -> i32;
+    }
+    const PARENT: u32 = u32::MAX;
+    // SAFETY: the function takes a plain integer and only affects this
+    // process. Failure means there is no console to join, which is fine.
+    unsafe { AttachConsole(PARENT) };
+}
+#[cfg(not(all(windows, not(debug_assertions))))]
+fn attach_console() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locations() {
+        let p = |s: &str| parse_location(s).map(|u| u.to_string());
+        assert_eq!(p("example.com/a b").as_deref(), None);
+        assert_eq!(p("example.com/a?b").as_deref(), Some("https://example.com/a?b"));
+        assert_eq!(p("localhost:8080").as_deref(), Some("http://localhost:8080/"));
+        assert_eq!(p("HTTP://x.y").as_deref(), Some("http://x.y/"));
+        assert_eq!(p("about:blank").as_deref(), Some("about:blank"));
+        assert_eq!(p("rust borrow checker"), None);
+        if cfg!(windows) {
+            assert_eq!(p("C:\\a b\\100%.html").as_deref(), Some("file:///C:/a%20b/100%25.html"));
+        }
+    }
+
+    #[test]
+    fn arguments() {
+        let run = |a: &[&str]| match parse_args(a.iter().map(|s| s.to_string())) {
+            Ok(Command::Run(o)) => o,
+            _ => panic!("expected options"),
+        };
+        let o = run(&["--headless=new", "--screenshot", "--window-size=1280,720", "https://a.b/"]);
+        assert_eq!((o.headless, o.screenshot.as_deref(), o.size), (true, Some("screenshot.png"), Some((1280.0, 720.0))));
+        assert!(parse_args(["--window-size=big".to_string()].into_iter()).is_err());
+        assert!(parse_args(["--headless".to_string()].into_iter()).is_err());
+    }
+}

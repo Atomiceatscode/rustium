@@ -36,6 +36,9 @@ pub struct Element {
     pub attrs: Vec<Attribute>,
     /// The template contents fragment, for HTML `template` elements.
     pub template: Option<NodeId>,
+    /// The image source chosen from `srcset` or `<picture>`, as in
+    /// `HTMLImageElement.currentSrc`.
+    pub current_src: Option<String>,
 }
 
 impl Element {
@@ -107,7 +110,7 @@ impl Document {
 
     pub fn create_element(&mut self, ns: Namespace, name: &str, attrs: Vec<Attribute>) -> NodeId {
         let template = (ns == Namespace::Html && name == "template").then(|| self.create(NodeData::Fragment));
-        self.create(NodeData::Element(Element { ns, name: name.to_string(), attrs, template }))
+        self.create(NodeData::Element(Element { ns, name: name.to_string(), attrs, template, current_src: None }))
     }
 
     pub fn node(&self, id: NodeId) -> &Node {

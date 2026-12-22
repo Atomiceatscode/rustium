@@ -538,7 +538,7 @@ fn replaced(e: &Element) -> Option<Replaced> {
     }
     match e.name.as_str() {
         "img" => Some(Replaced::Image {
-            url: e.attr("src").unwrap_or("").into(),
+            url: e.current_src.as_deref().or(e.attr("src")).unwrap_or("").into(),
             alt: e.attr("alt").unwrap_or("").into(),
         }),
         "input" if e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("image")) => Some(Replaced::Image {
