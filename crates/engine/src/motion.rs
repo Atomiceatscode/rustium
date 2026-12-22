@@ -1,0 +1,1137 @@
+//! Animations of a document: those that style sheets ask for, transitions,
+//! and those of scripts (Web Animations 1, CSS Animations 2, CSS Transitions 2).
+
+use crate::core::{Core, Dirty};
+use rustium_css::animate::{
+    self, apply_layers, differs, is_gradual, targets, AnimationSpec, Apply, Composite, Easing, Fill, Frames, Keyframe,
+    Layer, Moment, Phase, Timing, TransitionSpec,
+};
+use rustium_css::parser::Declaration;
+use rustium_css::{Animator, ComputedStyle, KeyframeList, PseudoElement, StyleTree};
+use rustium_dom::NodeId;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
+
+pub(crate) type Target = (NodeId, Option<PseudoElement>);
+
+/// Milliseconds between two frames.
+pub(crate) const FRAME: f64 = 1000.0 / 60.0;
+
+pub(crate) struct Effect {
+    pub target: Option<Target>,
+    pub frames: Frames,
+    pub composite: Composite,
+    pub timing: Timing,
+    /// The duration and fill mode were given as `auto`.
+    pub auto: [bool; 2],
+    /// The animation that it belongs to.
+    pub owner: Option<u32>,
+}
+
+pub(crate) enum Kind {
+    Script,
+    Animation { spec: AnimationSpec, keys: KeyframeList },
+    Transition {
+        property: Rc<str>,
+        from: Rc<ComputedStyle>,
+        to: Rc<ComputedStyle>,
+        /// Where a change back would lead, and how much shorter it is.
+        back: Rc<ComputedStyle>,
+        shorten: f64,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Pending {
+    Play,
+    Pause,
+}
+
+pub(crate) struct Anim {
+    pub kind: Kind,
+    /// The element whose style asked for it.
+    pub owner: Option<Target>,
+    pub effect: Option<u32>,
+    pub start: Option<f64>,
+    hold: Option<f64>,
+    previous: Option<f64>,
+    pub rate: f64,
+    pending_rate: Option<f64>,
+    pub pending: Option<Pending>,
+    pub timeline: bool,
+    /// Whether scripts have been told that it has finished.
+    finished: bool,
+    phase: Phase,
+    iteration: f64,
+    /// What the style was last computed with.
+    shown: Option<(Option<f64>, f64)>,
+    /// A script knows it.
+    pub wrapped: bool,
+    /// Scripts have played or paused it, so that the style no longer does.
+    pub taken: bool,
+}
+
+/// What scripts want to know about animations.
+pub(crate) enum Note {
+    /// It has started or paused as it was asked to.
+    Ready(u32),
+    /// It was asked to start or pause.
+    Waiting(u32),
+    Finished { id: u32, at_once: bool },
+    Unfinished(u32),
+    Cancelled { id: u32 },
+}
+
+pub(crate) struct MotionEvent {
+    pub target: Target,
+    pub transition: bool,
+    pub kind: &'static str,
+    /// The animation or property.
+    pub name: Rc<str>,
+    /// In seconds.
+    pub elapsed: f64,
+}
+
+#[derive(Default)]
+pub(crate) struct Motion {
+    /// The time of the last frame.
+    pub now: f64,
+    pub anims: BTreeMap<u32, Anim>,
+    pub effects: BTreeMap<u32, Effect>,
+    /// Animations that change with time.
+    running: BTreeSet<u32>,
+    /// Animations that may have an effect on an element.
+    by_target: HashMap<Target, BTreeSet<u32>>,
+    css: HashMap<Target, Vec<u32>>,
+    transitions: HashMap<Target, HashMap<Rc<str>, u32>>,
+    /// Styles without animations, of elements that have some.
+    bases: HashMap<Target, Rc<ComputedStyle>>,
+    /// Elements whose style must be computed again.
+    pub moved: HashSet<NodeId>,
+    pub notes: Vec<Note>,
+    pub events: Vec<MotionEvent>,
+    last: u32,
+}
+
+impl Motion {
+    fn next(&mut self) -> u32 {
+        self.last += 1;
+        self.last
+    }
+
+    pub fn add_effect(&mut self, target: Option<Target>) -> u32 {
+        let id = self.next();
+        let e = Effect {
+            target,
+            frames: Frames::Keys(Rc::new([])),
+            composite: Composite::Replace,
+            timing: Timing::default(),
+            auto: [false; 2],
+            owner: None,
+        };
+        self.effects.insert(id, e);
+        id
+    }
+    pub fn add(&mut self, kind: Kind, owner: Option<Target>, effect: Option<u32>) -> u32 {
+        let id = self.next();
+        let a = Anim {
+            kind,
+            owner,
+            effect: None,
+            start: None,
+            hold: None,
+            previous: None,
+            rate: 1.0,
+            pending_rate: None,
+            pending: None,
+            timeline: true,
+            finished: false,
+            phase: Phase::Idle,
+            iteration: 0.0,
+            shown: None,
+            wrapped: false,
+            taken: false,
+        };
+        self.anims.insert(id, a);
+        if effect.is_some() {
+            self.set_effect(id, effect);
+        }
+        id
+    }
+
+    // ---- times --------------------------------------------------------
+
+    pub fn current(&self, id: u32) -> Option<f64> {
+        let a = &self.anims[&id];
+        if a.hold.is_some() {
+            return a.hold;
+        }
+        let v = (self.now - a.start.filter(|_| a.timeline)?) * a.rate;
+        Some(if v == 0.0 { 0.0 } else { v })
+    }
+    pub fn end(&self, id: u32) -> f64 {
+        self.anims[&id].effect.and_then(|e| self.effects.get(&e)).map_or(0.0, |e| e.timing.end())
+    }
+    fn effective_rate(&self, id: u32) -> f64 {
+        let a = &self.anims[&id];
+        a.pending_rate.unwrap_or(a.rate)
+    }
+    pub fn state(&self, id: u32) -> &'static str {
+        let a = &self.anims[&id];
+        let now = self.current(id);
+        let rate = self.effective_rate(id);
+        match now {
+            None if a.pending.is_none() => "idle",
+            _ if a.pending == Some(Pending::Pause) || (a.start.is_none() && a.pending != Some(Pending::Play)) => "paused",
+            Some(t) if (rate > 0.0 && t >= self.end(id)) || (rate < 0.0 && t <= 0.0) => "finished",
+            _ => "running",
+        }
+    }
+    /// Where the effect of an animation is.
+    pub fn moment(&self, id: u32) -> Moment {
+        let a = &self.anims[&id];
+        match a.effect.and_then(|e| self.effects.get(&e)) {
+            Some(e) => e.timing.at(self.current(id), a.rate),
+            None => Moment { phase: Phase::Idle, progress: None, iteration: 0.0 },
+        }
+    }
+
+    fn get(&mut self, id: u32) -> &mut Anim {
+        self.anims.get_mut(&id).expect("animations are kept while something uses them")
+    }
+
+    // ---- what scripts can do ------------------------------------------
+
+    pub fn set_effect(&mut self, id: u32, effect: Option<u32>) {
+        self.touch(id);
+        if let Some(old) = self.get(id).effect.take() {
+            if let Some(e) = self.effects.get_mut(&old) {
+                e.owner = None;
+            }
+        }
+        self.unlink(id);
+        if let Some(e) = effect {
+            if let Some(o) = self.effects.get(&e).and_then(|e| e.owner) {
+                self.set_effect(o, None);
+            }
+            if let Some(e) = self.effects.get_mut(&e) {
+                e.owner = Some(id);
+            }
+            self.get(id).effect = effect;
+        }
+        self.settle(id, false, false);
+    }
+    pub fn set_timeline(&mut self, id: u32, on: bool) {
+        let now = self.current(id);
+        let a = self.get(id);
+        if a.timeline == on {
+            return;
+        }
+        a.timeline = on;
+        if a.start.is_some() {
+            a.hold = None;
+        }
+        if !on && a.start.is_none() && a.hold.is_none() {
+            a.hold = now;
+        }
+        self.settle(id, false, false);
+    }
+
+    /// The effect has changed.
+    pub fn effect_changed(&mut self, effect: u32) {
+        if let Some(id) = self.effects.get(&effect).and_then(|e| e.owner) {
+            self.settle(id, false, false);
+        }
+    }
+    /// Another element is animated from now on.
+    pub fn retarget(&mut self, effect: u32, target: Option<Target>) {
+        let owner = self.effects.get(&effect).and_then(|e| e.owner);
+        if let Some(id) = owner {
+            self.touch(id);
+            self.unlink(id);
+        }
+        if let Some(e) = self.effects.get_mut(&effect) {
+            e.target = target;
+        }
+        if let Some(id) = owner {
+            self.settle(id, false, false);
+        }
+    }
+
+    fn silently_set_current(&mut self, id: u32, t: f64) {
+        let now = self.now;
+        let a = self.get(id);
+        if a.hold.is_some() || a.start.is_none() || !a.timeline || a.rate == 0.0 {
+            a.hold = Some(t);
+        } else {
+            a.start = Some(now - t / a.rate);
+        }
+        if !a.timeline {
+            a.start = None;
+        }
+        a.previous = None;
+    }
+    pub fn set_current(&mut self, id: u32, t: f64) {
+        self.silently_set_current(id, t);
+        let a = self.get(id);
+        if a.pending == Some(Pending::Pause) {
+            a.hold = Some(t);
+            a.rate = a.pending_rate.take().unwrap_or(a.rate);
+            a.start = None;
+            a.pending = None;
+            self.notes.push(Note::Ready(id));
+        }
+        self.settle(id, true, false);
+    }
+    pub fn set_start(&mut self, id: u32, t: Option<f64>) {
+        let now = self.now;
+        let before = self.current(id);
+        let a = self.get(id);
+        if !a.timeline && t.is_some() {
+            a.hold = None;
+        }
+        let before = if a.hold.is_none() && !a.timeline { None } else { before };
+        a.rate = a.pending_rate.take().unwrap_or(a.rate);
+        a.start = t;
+        if t.is_some() {
+            a.hold = if a.rate == 0.0 { before.or(Some(now - t.unwrap_or(0.0))) } else { None };
+        } else {
+            a.hold = before;
+        }
+        if a.pending.take().is_some() {
+            self.notes.push(Note::Ready(id));
+        }
+        self.settle(id, true, false);
+    }
+
+    /// Returns false if there is no end to start from.
+    pub fn play(&mut self, id: u32, rewind: bool) -> bool {
+        let rate = self.effective_rate(id);
+        let end = self.end(id);
+        let now = self.current(id);
+        let a = self.get(id);
+        let was_pausing = a.pending == Some(Pending::Pause);
+        let mut seek = None;
+        let mut ready = false;
+        if rewind && rate >= 0.0 && now.is_none_or(|t| t < 0.0 || t >= end) {
+            seek = Some(0.0);
+        } else if rewind && rate < 0.0 && now.is_none_or(|t| t <= 0.0 || t > end) {
+            if end.is_infinite() {
+                return false;
+            }
+            seek = Some(end);
+        }
+        if seek.is_none() && a.start.is_none() && now.is_none() {
+            seek = Some(0.0);
+        }
+        if seek.is_some() {
+            a.start = None;
+            a.hold = seek;
+        } else if a.hold.is_some() && a.start.is_some() {
+            a.start = None;
+        }
+        if a.pending.take().is_some() {
+            ready = true;
+        }
+        if a.hold.is_none() && seek.is_none() && !was_pausing && a.pending_rate.is_none() {
+            // It is running already.
+            if ready {
+                self.get(id).pending = Some(Pending::Play);
+            }
+            return true;
+        }
+        if a.hold.is_some() {
+            a.start = None;
+        }
+        a.pending = Some(Pending::Play);
+        if !ready {
+            self.notes.push(Note::Waiting(id));
+        }
+        self.settle(id, false, false);
+        true
+    }
+    pub fn pause(&mut self, id: u32) -> bool {
+        if self.anims[&id].pending == Some(Pending::Pause) || self.state(id) == "paused" {
+            return true;
+        }
+        let now = self.current(id);
+        let end = self.end(id);
+        let a = self.get(id);
+        if now.is_none() {
+            let seek = if a.pending_rate.unwrap_or(a.rate) >= 0.0 { 0.0 } else { end };
+            if seek.is_infinite() {
+                return false;
+            }
+            a.hold = Some(seek);
+        }
+        let ready = a.pending.take().is_some();
+        a.pending = Some(Pending::Pause);
+        if !ready {
+            self.notes.push(Note::Waiting(id));
+        }
+        self.settle(id, false, false);
+        true
+    }
+    pub fn cancel(&mut self, id: u32) {
+        let was = self.state(id) != "idle";
+        self.touch(id);
+        if was {
+            self.notes.push(Note::Cancelled { id });
+        }
+        self.tell(id, true);
+        let a = self.get(id);
+        a.rate = a.pending_rate.take().unwrap_or(a.rate);
+        (a.pending, a.hold, a.start, a.previous, a.finished) = (None, None, None, None, false);
+        a.shown = None;
+        self.unlink(id);
+        self.running.remove(&id);
+    }
+    /// Returns false if it has no end.
+    pub fn finish(&mut self, id: u32) -> bool {
+        let rate = self.effective_rate(id);
+        let end = self.end(id);
+        if rate == 0.0 || (rate > 0.0 && end.is_infinite()) {
+            return false;
+        }
+        let now = self.now;
+        let a = self.get(id);
+        a.rate = a.pending_rate.take().unwrap_or(a.rate);
+        let limit = if rate > 0.0 { end } else { 0.0 };
+        self.silently_set_current(id, limit);
+        let a = self.get(id);
+        if a.start.is_none() && a.timeline {
+            a.start = Some(now - limit / a.rate);
+        }
+        if a.pending == Some(Pending::Pause) && a.start.is_some() {
+            a.hold = None;
+        }
+        if a.pending.take().is_some() && a.start.is_some() {
+            self.notes.push(Note::Ready(id));
+        }
+        self.settle(id, true, true);
+        true
+    }
+    pub fn set_rate(&mut self, id: u32, rate: f64) {
+        let before = self.current(id);
+        let end = self.end(id);
+        let a = self.get(id);
+        a.pending_rate = None;
+        let old = a.rate;
+        a.rate = rate;
+        if !a.timeline && a.start.is_some() && before.is_some() && (old < 0.0) != (rate < 0.0) {
+            a.start = a.start.map(|s| s + end / rate);
+        } else if let Some(t) = before {
+            self.set_current(id, t);
+            return;
+        }
+        self.settle(id, false, false);
+    }
+    pub fn update_rate(&mut self, id: u32, rate: f64) {
+        let state = self.state(id);
+        let current = self.current(id);
+        let now = self.now;
+        let a = self.get(id);
+        a.pending_rate = Some(rate);
+        if a.pending.is_some() {
+            return;
+        }
+        match state {
+            "idle" | "paused" => {
+                a.rate = rate;
+                a.pending_rate = None;
+            }
+            "finished" => {
+                let t = a.start.map(|s| (now - s) * a.rate).or(current).unwrap_or(0.0);
+                a.start = if rate == 0.0 { Some(now) } else { Some(now - t / rate) };
+                a.rate = rate;
+                a.pending_rate = None;
+                self.settle(id, false, false);
+            }
+            _ => drop(self.play(id, false)),
+        }
+        self.settle(id, false, false);
+    }
+    pub fn reverse(&mut self, id: u32) -> bool {
+        let old = self.anims[&id].pending_rate;
+        self.get(id).pending_rate = Some(-self.effective_rate(id));
+        let ok = self.play(id, true);
+        if !ok {
+            self.get(id).pending_rate = old;
+        }
+        ok
+    }
+
+    // ---- as time passes -----------------------------------------------
+
+    /// Updates the finished state, and everything that depends on the time.
+    fn settle(&mut self, id: u32, seek: bool, at_once: bool) {
+        let end = self.end(id);
+        let now = self.now;
+        let current = self.current(id);
+        let a = self.get(id);
+        let free = if seek || !a.timeline { current } else { a.start.map(|s| (now - s) * a.rate).or(current) };
+        if let (Some(t), true, None) = (free, a.start.is_some(), a.pending) {
+            if a.rate > 0.0 && t >= end {
+                a.hold = Some(if seek { t } else { a.previous.map_or(end, |p| p.max(end)) });
+            } else if a.rate < 0.0 && t <= 0.0 {
+                a.hold = Some(if seek { t } else { a.previous.map_or(0.0, |p| p.min(0.0)) });
+            } else if a.rate != 0.0 {
+                if let (true, Some(h)) = (seek, a.hold) {
+                    a.start = Some(now - h / a.rate);
+                }
+                a.hold = None;
+            }
+        }
+        let current = self.current(id);
+        self.get(id).previous = current;
+        let finished = self.state(id) == "finished";
+        if finished && !self.anims[&id].finished {
+            self.notes.push(Note::Finished { id, at_once });
+        } else if !finished && self.anims[&id].finished {
+            self.notes.push(Note::Unfinished(id));
+        }
+        self.get(id).finished = finished;
+        self.link(id);
+        self.running.insert(id);
+    }
+
+    fn target(&self, id: u32) -> Option<Target> {
+        self.anims.get(&id)?.effect.and_then(|e| self.effects.get(&e)?.target)
+    }
+    /// The style of the element must be computed again.
+    fn touch(&mut self, id: u32) {
+        if let Some(t) = self.target(id) {
+            if self.by_target.get(&t).is_some_and(|l| l.contains(&id)) {
+                self.moved.insert(t.0);
+            }
+        }
+    }
+    fn unlink(&mut self, id: u32) {
+        let Some(t) = self.target(id) else { return };
+        if let Some(l) = self.by_target.get_mut(&t) {
+            l.remove(&id);
+            if l.is_empty() {
+                self.by_target.remove(&t);
+            }
+        }
+    }
+    /// Notes which element the animation has an effect on now, and whether
+    /// that has changed.
+    fn link(&mut self, id: u32) {
+        let m = self.moment(id);
+        let shows = (m.progress, m.iteration);
+        let Some(t) = self.target(id) else { return };
+        let ends = matches!(m.phase, Phase::Idle | Phase::After) && m.progress.is_none();
+        let changed = self.anims[&id].shown != Some(shows);
+        if ends {
+            if self.by_target.get(&t).is_some_and(|l| l.contains(&id)) {
+                self.moved.insert(t.0);
+                self.unlink(id);
+            }
+        } else {
+            self.by_target.entry(t).or_default().insert(id);
+            if changed {
+                self.moved.insert(t.0);
+            }
+        }
+        self.get(id).shown = None;
+        if !changed || ends {
+            self.get(id).shown = Some(shows);
+        }
+    }
+
+    /// Moves the time on for a new frame.
+    pub fn tick(&mut self, now: f64) {
+        self.now = now;
+        for id in self.running.clone() {
+            let Some(a) = self.anims.get_mut(&id) else {
+                self.running.remove(&id);
+                continue;
+            };
+            if let Some(p) = a.pending.filter(|_| a.timeline) {
+                match p {
+                    Pending::Play => {
+                        if let Some(h) = a.hold {
+                            a.rate = a.pending_rate.take().unwrap_or(a.rate);
+                            a.start = Some(if a.rate == 0.0 { now } else { now - h / a.rate });
+                            if a.rate != 0.0 {
+                                a.hold = None;
+                            }
+                        } else if let (Some(s), Some(r)) = (a.start, a.pending_rate.take()) {
+                            let t = (now - s) * a.rate;
+                            a.rate = r;
+                            a.start = Some(if r == 0.0 { now } else { now - t / r });
+                            if r == 0.0 {
+                                a.hold = Some(t);
+                            }
+                        }
+                    }
+                    Pending::Pause => {
+                        if let (Some(s), None) = (a.start, a.hold) {
+                            a.hold = Some((now - s) * a.rate);
+                        }
+                        a.rate = a.pending_rate.take().unwrap_or(a.rate);
+                        a.start = None;
+                    }
+                }
+                a.pending = None;
+                self.notes.push(Note::Ready(id));
+            }
+            self.settle(id, false, false);
+            self.tell(id, false);
+            let a = &self.anims[&id];
+            let still = a.start.is_none() || a.finished || a.rate == 0.0;
+            if still && a.pending.is_none() {
+                self.running.remove(&id);
+                if matches!(a.kind, Kind::Transition { .. }) && a.finished {
+                    self.end_transition(id);
+                }
+            }
+        }
+    }
+
+    /// A transition that is over makes way for the style itself.
+    fn end_transition(&mut self, id: u32) {
+        let a = &self.anims[&id];
+        let (Some(owner), Kind::Transition { property, .. }) = (a.owner, &a.kind) else { return };
+        let property = property.clone();
+        if let Some(l) = self.transitions.get_mut(&owner) {
+            if l.get(&property) == Some(&id) {
+                l.remove(&property);
+            }
+            if l.is_empty() {
+                self.transitions.remove(&owner);
+            }
+        }
+        self.forget(id);
+    }
+    /// Drops an animation that nobody can see any more.
+    fn forget(&mut self, id: u32) {
+        if self.anims[&id].wrapped {
+            return;
+        }
+        self.touch(id);
+        self.unlink(id);
+        self.running.remove(&id);
+        if let Some(e) = self.anims.remove(&id).and_then(|a| a.effect) {
+            self.effects.remove(&e);
+        }
+        self.notes.retain(|n| {
+            !matches!(n, Note::Ready(i) | Note::Waiting(i) | Note::Finished { id: i, .. } | Note::Unfinished(i) | Note::Cancelled { id: i } if *i == id)
+        });
+    }
+
+    /// Queues the events of an animation from a style sheet.
+    fn tell(&mut self, id: u32, cancelled: bool) {
+        let m = if cancelled { Moment { phase: Phase::Idle, progress: None, iteration: 0.0 } } else { self.moment(id) };
+        let current = self.current(id);
+        let a = &self.anims[&id];
+        let (Some(target), Some(e)) = (a.owner, a.effect.and_then(|e| self.effects.get(&e))) else { return };
+        let (name, transition) = match &a.kind {
+            Kind::Script => return,
+            Kind::Animation { spec, .. } => (spec.name.clone(), false),
+            Kind::Transition { property, .. } => (property.clone(), true),
+        };
+        let t = &e.timing;
+        let active = t.active();
+        let first = (-t.delay).min(active).max(0.0);
+        let last = (t.end() - t.delay).min(active).max(0.0);
+        let (old, new) = (a.phase, m.phase);
+        let mut out: Vec<(&'static str, f64)> = Vec::new();
+        const START: usize = 0;
+        const END: usize = 1;
+        const CANCEL: usize = 2;
+        let names = if transition {
+            ["transitionstart", "transitionend", "transitioncancel"]
+        } else {
+            ["animationstart", "animationend", "animationcancel"]
+        };
+        if transition && old == Phase::Idle && new != Phase::Idle {
+            out.push(("transitionrun", first));
+        }
+        match (old, new) {
+            (Phase::Idle | Phase::Before, Phase::Active) => out.push((names[START], first)),
+            (Phase::Idle | Phase::Before, Phase::After) => out.extend([(names[START], first), (names[END], last)]),
+            (Phase::Active, Phase::Before) => out.push((names[END], first)),
+            (Phase::Active, Phase::After) => out.push((names[END], last)),
+            (Phase::After, Phase::Active) => out.push((names[START], last)),
+            (Phase::After, Phase::Before) => out.extend([(names[START], last), (names[END], first)]),
+            (Phase::Before | Phase::Active, Phase::Idle) => {
+                out.push((names[CANCEL], current.map_or(0.0, |c| (c - t.delay).clamp(0.0, active.max(0.0)))));
+            }
+            (Phase::Active, Phase::Active) if !transition => {
+                // The iteration is known without a progress as well.
+                let now = m.iteration;
+                if now != a.iteration {
+                    let edge = if a.iteration > now { now + 1.0 } else { now };
+                    out.push(("animationiteration", (edge - t.iteration_start) * t.duration));
+                }
+            }
+            _ => {}
+        }
+        for (kind, elapsed) in out {
+            self.events.push(MotionEvent { target, transition, kind, name: name.clone(), elapsed: elapsed / 1000.0 });
+        }
+        let a = self.get(id);
+        (a.phase, a.iteration) = (m.phase, m.iteration);
+    }
+
+    /// When something changes next, in the page's time.
+    pub fn wake(&self) -> Option<f64> {
+        if !self.moved.is_empty() || !self.events.is_empty() {
+            return Some(self.now + FRAME);
+        }
+        self.running
+            .iter()
+            .filter_map(|&id| {
+                let a = &self.anims[&id];
+                if a.pending.is_some() {
+                    return a.timeline.then_some(self.now + FRAME);
+                }
+                let e = a.effect.and_then(|e| self.effects.get(&e));
+                let (Some(start), Some(e)) = (a.start.filter(|_| a.timeline), e) else { return Some(self.now + FRAME) };
+                let local = (self.now - start) * a.rate;
+                // Nothing happens during a delay, nor in frames without a target.
+                if a.rate > 0.0 && local < e.timing.delay {
+                    return Some((start + e.timing.delay / a.rate).max(self.now + FRAME));
+                }
+                Some(self.now + FRAME)
+            })
+            .reduce(f64::min)
+    }
+    /// Whether something will come to an end soon.
+    pub fn is_busy(&self, within: f64) -> bool {
+        !self.events.is_empty()
+            || self.running.iter().any(|&id| {
+                let a = &self.anims[&id];
+                a.pending.is_some() && self.end(id) <= within
+                    || a.start.is_some_and(|s| a.rate > 0.0 && s + self.end(id) / a.rate - self.now <= within)
+            })
+    }
+
+    /// The animations of an element that have or will have an effect.
+    pub fn of(&self, t: Target) -> Vec<u32> {
+        let mut l: Vec<u32> = self.by_target.get(&t).into_iter().flatten().copied().collect();
+        l.sort_by_key(|&id| self.rank(id));
+        l
+    }
+    pub fn targets(&self) -> impl Iterator<Item = &Target> {
+        self.by_target.keys()
+    }
+    /// Transitions come first, then animations of style sheets, then others.
+    pub fn rank(&self, id: u32) -> (u8, usize, u32) {
+        let a = &self.anims[&id];
+        match (&a.kind, a.owner) {
+            (Kind::Transition { .. }, Some(_)) => (0, 0, id),
+            (Kind::Animation { .. }, Some(o)) => {
+                let at = self.css.get(&o).and_then(|l| l.iter().position(|&i| i == id)).unwrap_or(usize::MAX);
+                (1, at, id)
+            }
+            _ => (2, 0, id),
+        }
+    }
+
+    /// The keyframes of an animation from a style sheet with their longhands
+    /// and the first and last ones, which can be left out there.
+    pub fn full_frames(&self, effect: u32) -> Option<Vec<Keyframe>> {
+        let e = self.effects.get(&effect)?;
+        let Kind::Animation { spec, keys } = &self.anims.get(&e.owner?)?.kind else { return None };
+        let Frames::Keys(k) = &e.frames else { return None };
+        let base = self.bases.get(&e.target?).cloned().unwrap_or_default();
+        // Scripts may have set others.
+        if k.len() != keyframes(keys, spec).len() {
+            return None;
+        }
+        let mut out: Vec<Keyframe> = k.to_vec();
+        for k in &mut out {
+            let split = |d: &Declaration| -> Vec<Declaration> {
+                let l = rustium_css::cssom::expand(&d.name, &d.value);
+                l.into_iter().filter_map(|(n, v)| declaration(n, &v)).collect()
+            };
+            k.declarations = k.declarations.iter().flat_map(split).collect();
+        }
+        let mut names: Vec<Rc<str>> = Vec::new();
+        for d in out.iter().flat_map(|k| k.declarations.iter()) {
+            if !names.contains(&d.name) {
+                names.push(d.name.clone());
+            }
+        }
+        for at in [0.0, 1.0] {
+            let has = |n: &Rc<str>| out.iter().any(|k| k.at == at && k.declarations.iter().any(|d| d.name == *n));
+            let missing: Vec<Declaration> = names
+                .iter()
+                .filter(|n| !has(n))
+                .filter_map(|n| {
+                    let v = rustium_css::cssom::computed(&base, n, None, &|| "none".into());
+                    declaration(n, &v)
+                })
+                .collect();
+            if missing.is_empty() {
+                continue;
+            }
+            let k = Keyframe { offset: Some(at), at, easing: spec.easing.clone(), composite: Some(Composite::Replace), declarations: missing.into() };
+            if at == 0.0 { out.insert(0, k) } else { out.push(k) }
+        }
+        Some(out)
+    }
+
+    // ---- style sheets -------------------------------------------------
+
+    /// Starts, changes and ends the animations that a style asks for.
+    fn update_css(&mut self, el: Target, specs: Vec<AnimationSpec>, rules: &HashMap<Rc<str>, KeyframeList>) {
+        let mut old = self.css.remove(&el).unwrap_or_default();
+        if specs.is_empty() && old.is_empty() {
+            return;
+        }
+        let mut new = Vec::new();
+        for spec in specs.into_iter().rev() {
+            let Some(keys) = rules.get(&spec.name) else { continue };
+            let same = old.iter().rposition(|id| matches!(&self.anims[id].kind, Kind::Animation { spec: s, .. } if s.name == spec.name));
+            if let Some(i) = same {
+                let id = old.remove(i);
+                self.adjust(id, spec, keys);
+                new.push(id);
+                continue;
+            }
+            let e = self.add_effect(Some(el));
+            self.describe(e, &spec, keys);
+            let paused = spec.paused;
+            let id = self.add(Kind::Animation { spec, keys: keys.clone() }, Some(el), Some(e));
+            if paused {
+                self.pause(id);
+            } else {
+                self.play(id, true);
+            }
+            new.push(id);
+        }
+        new.reverse();
+        for id in old {
+            self.drop_css(id);
+        }
+        if !new.is_empty() {
+            self.css.insert(el, new);
+        }
+    }
+    fn drop_css(&mut self, id: u32) {
+        self.cancel(id);
+        self.get(id).owner = None;
+        self.forget(id);
+    }
+    fn describe(&mut self, effect: u32, spec: &AnimationSpec, keys: &KeyframeList) {
+        let Some(e) = self.effects.get_mut(&effect) else { return };
+        e.timing = spec.timing.clone();
+        e.composite = spec.composite;
+        e.frames = Frames::Keys(keyframes(keys, spec));
+    }
+    fn adjust(&mut self, id: u32, spec: AnimationSpec, keys: &KeyframeList) {
+        let Kind::Animation { spec: s, keys: k } = &mut self.get(id).kind else { return };
+        let fresh = !Rc::ptr_eq(k, keys);
+        if *s == spec && !fresh {
+            return;
+        }
+        let (was, paused) = (s.paused, spec.paused);
+        (*s, *k) = (spec.clone(), keys.clone());
+        if let Some(e) = self.anims[&id].effect {
+            self.describe(e, &spec, keys);
+        }
+        if was != paused && !self.anims[&id].taken {
+            if paused {
+                self.pause(id);
+            } else {
+                self.play(id, false);
+            }
+        }
+        self.settle(id, false, false);
+    }
+
+    /// Starts and ends transitions between the style from before and `after`.
+    fn update_transitions(&mut self, el: Target, before: Option<&Rc<ComputedStyle>>, after: &Rc<ComputedStyle>) {
+        let running = self.transitions.get(&el).cloned().unwrap_or_default();
+        let specs = animate::transitions(after);
+        let changed = before.is_some_and(|b| **b != **after);
+        if running.is_empty() && (!changed || specs.is_empty()) {
+            return;
+        }
+        let mut wanted: HashMap<Rc<str>, &TransitionSpec> = HashMap::new();
+        for s in &specs {
+            for t in targets(&s.property, after) {
+                wanted.insert(t, s);
+            }
+            if &*s.property == "all" {
+                for v in after.text.vars.keys() {
+                    wanted.insert(v.clone(), s);
+                }
+            }
+        }
+        for (property, &id) in &running {
+            if !wanted.contains_key(property) {
+                self.stop_transition(el, property, id);
+            }
+        }
+        let Some(before) = before.filter(|_| changed || !running.is_empty()) else { return };
+        for (property, spec) in wanted {
+            let lasts = spec.duration.max(0.0) + spec.delay > 0.0;
+            let Some(&id) = running.get(&property) else {
+                if lasts && differs(before, after, &property) && (spec.discrete || is_gradual(before, after, &property)) {
+                    self.start_transition(el, &property, before.clone(), after, spec, before.clone(), 1.0, 1.0);
+                }
+                continue;
+            };
+            let progress = self.moment(id).progress;
+            let Kind::Transition { from, to, back, shorten, .. } = &self.anims[&id].kind else { continue };
+            if !differs(to, after, &property) {
+                continue;
+            }
+            // What is shown at the moment.
+            let mut now = (**to).clone();
+            animate::interpolate(&mut now, &property, from, to, progress.unwrap_or(0.0) as f32);
+            let now = Rc::new(now);
+            if !lasts || !differs(&now, after, &property) || !(spec.discrete || is_gradual(&now, after, &property)) {
+                self.stop_transition(el, &property, id);
+                continue;
+            }
+            let (mut next_back, mut portion) = (now.clone(), 1.0);
+            let reversed = !differs(back, after, &property);
+            if reversed {
+                portion = (progress.unwrap_or(0.0) * shorten + (1.0 - shorten)).abs().min(1.0);
+                next_back = to.clone();
+            }
+            self.stop_transition(el, &property, id);
+            self.start_transition(el, &property, now, after, spec, next_back, portion, if reversed { portion } else { 1.0 });
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn start_transition(
+        &mut self,
+        el: Target,
+        property: &Rc<str>,
+        from: Rc<ComputedStyle>,
+        to: &Rc<ComputedStyle>,
+        spec: &TransitionSpec,
+        back: Rc<ComputedStyle>,
+        shorten: f64,
+        portion: f64,
+    ) {
+        let id = self.add_effect(Some(el));
+        if let Some(e) = self.effects.get_mut(&id) {
+            e.frames = Frames::Between { property: property.clone(), from: from.clone(), to: to.clone() };
+            e.timing = Timing {
+                delay: if spec.delay < 0.0 { spec.delay * portion } else { spec.delay },
+                duration: spec.duration * portion,
+                fill: Fill::Backwards,
+                easing: spec.easing.clone(),
+                ..Timing::default()
+            };
+        }
+        let kind = Kind::Transition { property: property.clone(), from, to: to.clone(), back, shorten };
+        let id = self.add(kind, Some(el), Some(id));
+        self.play(id, true);
+        self.transitions.entry(el).or_default().insert(property.clone(), id);
+    }
+    fn stop_transition(&mut self, el: Target, property: &Rc<str>, id: u32) {
+        if let Some(l) = self.transitions.get_mut(&el) {
+            l.remove(property);
+            if l.is_empty() {
+                self.transitions.remove(&el);
+            }
+        }
+        self.drop_css(id);
+    }
+
+    /// The element is no longer there or not shown.
+    fn vanish(&mut self, el: Target) {
+        self.bases.remove(&el);
+        for id in self.css.remove(&el).unwrap_or_default() {
+            self.drop_css(id);
+        }
+        for (_, id) in self.transitions.remove(&el).unwrap_or_default() {
+            self.drop_css(id);
+        }
+    }
+}
+
+/// Keyframes from a style sheet.
+fn keyframes(keys: &KeyframeList, spec: &AnimationSpec) -> Rc<[Keyframe]> {
+    let mut out: Vec<Keyframe> = Vec::new();
+    for (at, d) in keys.iter() {
+        let find = |n: &str| d.iter().rev().find(|d| *d.name == *n).map(|d| &d.value);
+        let easing = find("animation-timing-function").and_then(|v| Easing::parse(v)).unwrap_or(spec.easing.clone());
+        let composite = find("animation-composition").and_then(|v| match &v[..] {
+            [rustium_css::tokenizer::Token::Ident(k)] => Composite::parse(k),
+            _ => None,
+        });
+        let own = d.iter().filter(|d| !d.important && !d.name.starts_with("animation")).cloned();
+        let at = *at as f64;
+        let at = (at * 1e6).round() / 1e6;
+        match out.last_mut() {
+            Some(l) if l.at == at && l.easing == easing && l.composite == composite => {
+                l.declarations = l.declarations.iter().cloned().chain(own).collect();
+            }
+            _ => out.push(Keyframe { offset: Some(at), at, easing, composite, declarations: own.collect() }),
+        }
+    }
+    out.into()
+}
+
+/// Applies animations while the document is styled.
+struct Driver<'a> {
+    motion: RefCell<&'a mut Motion>,
+    /// The styles from before, if all of them are computed again.
+    before: Option<&'a StyleTree>,
+    keyframes: &'a HashMap<Rc<str>, KeyframeList>,
+    seen: RefCell<HashSet<Target>>,
+}
+
+impl Animator for Driver<'_> {
+    fn style(&self, el: Target, mut s: ComputedStyle, important: &dyn Fn(&str) -> bool, apply: Apply) -> ComputedStyle {
+        let mut m = self.motion.borrow_mut();
+        let named = s.raw("animation-name").is_some();
+        let moves = animate::has_transitions(&s);
+        if !named && !moves && !m.by_target.contains_key(&el) && !m.css.contains_key(&el) && !m.transitions.contains_key(&el) {
+            if !m.bases.is_empty() {
+                m.bases.remove(&el);
+            }
+            return s;
+        }
+        self.seen.borrow_mut().insert(el);
+        m.update_css(el, animate::animations(&s), self.keyframes);
+        let base = Rc::new(s.clone());
+        let before = m.bases.get(&el).cloned().or_else(|| {
+            let t = self.before?;
+            match el.1 {
+                None => t.computed(el.0).cloned(),
+                Some(p) => t.pseudo(el.0, p).cloned(),
+            }
+        });
+        let before = before.filter(|b| b.display != rustium_css::style::Display::None);
+        m.update_transitions(el, before.as_ref(), &base);
+        m.bases.insert(el, base);
+        let mut layers = Vec::new();
+        for id in m.of(el) {
+            let moment = m.moment(id);
+            m.get(id).shown = Some((moment.progress, moment.iteration));
+            let a = &m.anims[&id];
+            let (Some(progress), Some(e)) = (moment.progress, a.effect.and_then(|e| m.effects.get(&e))) else { continue };
+            layers.push(Layer {
+                frames: e.frames.clone(),
+                composite: e.composite,
+                progress,
+                before: moment.phase == Phase::Before,
+            });
+        }
+        drop(m);
+        if !layers.is_empty() {
+            apply_layers(&mut s, &layers, important, apply);
+        }
+        s
+    }
+
+    fn hidden(&self, n: NodeId) {
+        let mut m = self.motion.borrow_mut();
+        if m.bases.is_empty() && m.css.is_empty() {
+            return;
+        }
+        for p in [None, Some(PseudoElement::Before), Some(PseudoElement::After), Some(PseudoElement::Marker)] {
+            m.vanish((n, p));
+        }
+    }
+}
+
+impl Core {
+    /// Styles everything, and moves animations along.
+    pub(crate) fn style_all(&mut self, fonts: &dyn rustium_css::FontUnits) {
+        let Some(stylist) = &self.stylist else { return };
+        let cx = self.match_context();
+        let old = std::mem::take(&mut self.styles);
+        let mut motion = std::mem::take(&mut self.motion);
+        let driver = Driver {
+            motion: RefCell::new(&mut motion),
+            before: Some(&old),
+            keyframes: &stylist.keyframes,
+            seen: RefCell::default(),
+        };
+        self.styles = stylist.style_document(&self.doc, &cx, fonts, Some(&driver));
+        let seen = driver.seen.take();
+        drop(driver);
+        let gone: Vec<Target> = motion.bases.keys().filter(|t| !seen.contains(t)).copied().collect();
+        for t in gone {
+            motion.vanish(t);
+        }
+        motion.moved.clear();
+        self.motion = motion;
+    }
+
+    /// Styles the elements whose animations have moved on. Returns false if
+    /// everything must be styled again.
+    pub(crate) fn style_moved(&mut self, fonts: &dyn rustium_css::FontUnits) -> bool {
+        let Some(stylist) = &self.stylist else { return false };
+        let cx = self.match_context();
+        let mut motion = std::mem::take(&mut self.motion);
+        let moved: Vec<NodeId> = std::mem::take(&mut motion.moved).into_iter().filter(|&n| self.in_page(n)).collect();
+        let driver =
+            Driver { motion: RefCell::new(&mut motion), before: None, keyframes: &stylist.keyframes, seen: RefCell::default() };
+        let change = stylist.restyle(&mut self.styles, &self.doc, &moved, &cx, fonts, &driver);
+        drop(driver);
+        motion.moved.clear();
+        self.motion = motion;
+        match change {
+            rustium_css::Change::All => return false,
+            rustium_css::Change::Layout => self.dirty = self.dirty.max(Dirty::Layout),
+            rustium_css::Change::Paint(swaps) => {
+                if self.dirty == Dirty::Clean && !swaps.is_empty() {
+                    let found = self.layout.as_mut().map_or(0, |l| swap_styles(l, &swaps));
+                    if found == 0 {
+                        self.dirty = Dirty::Layout;
+                    }
+                    self.rects.replace(None);
+                    self.generation += 1;
+                    self.canvas_changed = true;
+                }
+            }
+        }
+        true
+    }
+}
+
+fn swap_styles(f: &mut rustium_layout::Fragment, swaps: &HashMap<*const ComputedStyle, Rc<ComputedStyle>>) -> usize {
+    let mut n = 0;
+    if let Some(s) = swaps.get(&Rc::as_ptr(&f.style)) {
+        f.style = s.clone();
+        n = 1;
+    }
+    n + f.children.iter_mut().map(|c| swap_styles(c, swaps)).sum::<usize>()
+}
+
+/// Works out where keyframes without an offset are.
+pub(crate) fn spread(offsets: &[Option<f64>]) -> Vec<f64> {
+    let n = offsets.len();
+    let mut at = offsets.to_vec();
+    if n > 0 {
+        at[n - 1].get_or_insert(1.0);
+        if n > 1 {
+            at[0].get_or_insert(0.0);
+        }
+    }
+    let mut i = 0;
+    while i < n {
+        if at[i].is_some() {
+            i += 1;
+            continue;
+        }
+        let end = (i..n).find(|&k| at[k].is_some()).unwrap_or(n - 1);
+        let (a, b) = (at[i - 1].unwrap_or(0.0), at[end].unwrap_or(1.0));
+        for k in i..end {
+            at[k] = Some(a + (b - a) * (k + 1 - i) as f64 / (end + 1 - i) as f64);
+        }
+        i = end;
+    }
+    at.into_iter().map(|v| v.unwrap_or(0.0)).collect()
+}
+
+/// The declaration of a property in a keyframe, if it is a valid one.
+pub(crate) fn declaration(name: &str, value: &str) -> Option<Declaration> {
+    let t = rustium_css::tokenizer::tokenize(value);
+    let t = rustium_css::parser::trim(&t);
+    rustium_css::cssom::accepts(name, t).then(|| Declaration { name: name.into(), value: t.into(), important: false })
+}

@@ -412,7 +412,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         // Width, height, scale, whether dark, scroll position.
         M::Fn("viewport", 0, |vm, _, _| {
             let core = core(vm);
-            if core.dirty != crate::core::Dirty::Clean && core.scroll.page != (0.0, 0.0) {
+            if core.needs_update() && core.scroll.page != (0.0, 0.0) {
                 core.update();
             }
             let v = core.viewport;

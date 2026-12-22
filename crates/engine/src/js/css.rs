@@ -206,6 +206,7 @@ pub(crate) fn style_of(core: &mut Core, n: NodeId, pseudo: Option<PseudoElement>
         Some(p) => core.styles.pseudo(n, p),
         None => core.styles.computed(n),
     };
+    let known = known.filter(|s| pseudo.is_some() || s.display != Display::None || core.doc.element(n).is_some());
     if let Some(s) = known {
         return Some(s.clone());
     }

@@ -1,17 +1,19 @@
 //! CSS: parsing, selector matching, the cascade and computed style.
 
+pub mod animate;
 mod cascade;
 mod hints;
 pub mod cssom;
 pub mod media;
 pub mod parser;
 pub mod properties;
+mod raw;
 pub mod selector;
 pub mod style;
 pub mod tokenizer;
 pub mod values;
 
-pub use cascade::{StyleTree, Stylist};
+pub use cascade::{Animator, Change, KeyframeList, StyleTree, Stylist};
 pub use media::Viewport;
 pub use parser::Stylesheet;
 pub use selector::{MatchContext, PseudoElement};

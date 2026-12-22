@@ -43,8 +43,7 @@ fill(Document, {
   exitFullscreen() { return Promise.reject(new TypeError('Document not active')); },
   get webkitFullscreenElement() { return null; }, get webkitFullscreenEnabled() { return false; },
   get pictureInPictureElement() { return null; }, get pictureInPictureEnabled() { return false; }, get pointerLockElement() { return null; },
-  exitPointerLock() {}, getAnimations() { return []; },
-  get timeline() { return { get currentTime() { return N.now(); } }; },
+  exitPointerLock() {},
   get featurePolicy() { return { allowsFeature: () => true, features: () => [], allowedFeatures: () => [], getAllowlistForFeature: () => [] }; },
   queryCommandSupported(c) { return has(COMMANDS, `${c}`.toLowerCase()); },
   queryCommandEnabled(c) { return has(COMMANDS, `${c}`.toLowerCase()) && selectionHost() !== null; },
@@ -535,38 +534,7 @@ fill(cls('HTMLImageElement'), {
   },
   get x() { return Math.round(this.getBoundingClientRect().x); }, get y() { return Math.round(this.getBoundingClientRect().y); },
 });
-// Animations are not run: they are over at once, at their end.
-class Animation extends EventTarget {
-  #e; #ready = Promise.resolve(this); #state = 'finished'; #done = Promise.withResolvers();
-  constructor(effect = null) {
-    super(); this.#e = effect;
-    setTimeout(() => { this.#done.resolve(this); N.fire(this, new Event('finish')); });
-  }
-  get effect() { return this.#e; } get finished() { return this.#done.promise; } get ready() { return this.#ready; } get playState() { return this.#state; }
-  get currentTime() { return 0; } set currentTime(v) {} get startTime() { return 0; } set startTime(v) {} get playbackRate() { return 1; } set playbackRate(v) {}
-  get id() { return ''; } set id(v) {} get pending() { return false; } get timeline() { return document.timeline; } get replaceState() { return 'active'; }
-  play() {} pause() {} reverse() {} finish() {} cancel() { this.#state = 'idle'; } persist() {} commitStyles() {} updatePlaybackRate() {}
-}
-N.handlers(Animation.prototype, ['finish', 'cancel', 'remove']);
-expose('Animation', Animation);
-class KeyframeEffect {
-  #t; #k; #o;
-  constructor(target, keyframes, options = {}) { this.#t = target; this.#k = keyframes; this.#o = typeof options === 'number' ? { duration: options } : options ?? {}; }
-  get target() { return this.#t; } getKeyframes() { return Array.isArray(this.#k) ? this.#k : []; } setKeyframes(k) { this.#k = k; }
-  getTiming() { return { ...this.#o }; } getComputedTiming() { return { ...this.#o, progress: 1 }; } updateTiming(o) { this.#o = { ...this.#o, ...o }; }
-}
-expose('KeyframeEffect', KeyframeEffect);
 fill(Element, {
-  animate(keyframes, options = {}) {
-    const o = typeof options === 'number' ? { duration: options } : options ?? {};
-    // What an animation leaves behind is kept as a style.
-    if ((o.fill === 'forwards' || o.fill === 'both') && keyframes) {
-      const last = Array.isArray(keyframes) ? keyframes.at(-1) : Object.fromEntries(Object.entries(keyframes).map(([k, v]) => [k, Array.isArray(v) ? v.at(-1) : v]));
-      for (const k of Object.keys(last ?? {})) if (this.style && k in this.style && k !== 'offset' && k !== 'easing') this.style[k] = last[k];
-    }
-    return new Animation(new KeyframeEffect(this, keyframes, options));
-  },
-  getAnimations() { return []; },
   requestFullscreen() { return Promise.reject(new TypeError('fullscreen error')); }, webkitRequestFullscreen() {},
   requestPointerLock() { return Promise.reject(error('NotSupportedError', 'Not supported.')); },
   setPointerCapture() {}, releasePointerCapture() {}, hasPointerCapture() { return false; },

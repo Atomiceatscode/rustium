@@ -94,6 +94,13 @@ impl Page {
         if let Some(vm) = self.vm() {
             js::tick(vm);
             js::frames::tick(vm);
+            return;
+        }
+        let now = self.js.timers.now();
+        if now - self.motion.now >= crate::motion::FRAME - 1.0 {
+            self.motion.tick(now);
+            self.motion.notes.clear();
+            self.motion.events.clear();
         }
     }
     /// Whether a reply is for this page or a frame in it.
@@ -136,7 +143,7 @@ impl Page {
     /// When `tick` has something to do next.
     pub fn next_wake(&self) -> Option<Instant> {
         match &self.inner {
-            Inner::Plain(_) => None,
+            Inner::Plain(c) => js::next_wake(c),
             Inner::Web(vm) => {
                 let all = js::frames::cores(vm).into_iter().chain([js::core_ref(vm)]);
                 all.filter_map(js::next_wake).min()

@@ -490,4 +490,3 @@ extend(cls('SVGSVGElement').prototype, {
   getEnclosureList(r) { return N.nodeList(...[...this.querySelectorAll('*')].filter((e) => e instanceof cls('SVGGeometryElement') && this.checkEnclosure(e, r))); },
 });
 }
-})

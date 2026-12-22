@@ -55,7 +55,7 @@ pub struct FontFace {
 #[derive(Clone, Debug)]
 pub struct Keyframes {
     pub name: Rc<str>,
-    pub frames: Vec<(f32, Rc<[Declaration]>)>,
+    pub frames: Rc<[(f32, Rc<[Declaration]>)]>,
     pub media: Vec<Rc<[Token]>>,
 }
 
@@ -194,7 +194,7 @@ impl Stylesheet {
             "font-face" if has_block => self.fonts.extend(font_face(body, ctx)),
             "keyframes" | "-webkit-keyframes" if has_block => {
                 if let [Token::Ident(n) | Token::String(n)] = prelude {
-                    self.keyframes.push(Keyframes { name: n.clone(), frames: keyframes(body), media: ctx.media.clone() });
+                    self.keyframes.push(Keyframes { name: n.clone(), frames: keyframes(body).into(), media: ctx.media.clone() });
                 }
             }
             // @scope, @container and the rest are not supported yet.
@@ -411,7 +411,7 @@ fn declaration_list(t: &[Token]) -> Vec<Declaration> {
     let mut i = 0;
     while i < t.len() {
         let stop = find_top_level(t, i, |t| *t == Token::Semicolon);
-        out.extend(declaration(&t[i..stop]));
+        out.extend(declaration(&t[i..stop]).into_iter().flat_map(crate::raw::take_apart));
         i = stop + 1;
     }
     out

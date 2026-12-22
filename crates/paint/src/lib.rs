@@ -1324,15 +1324,73 @@ pub fn transform_matrix(s: &ComputedStyle, r: Rect) -> Matrix {
     if let Some((x, y)) = s.scale {
         m = m.then(Matrix::scale(x, y));
     }
-    for t in s.transform.iter() {
-        m = m.then(match t {
+    transform_list(&s.transform, w, h, m).then(Matrix::translate(-ox, -oy))
+}
+
+fn transform_list(l: &[Transform], w: f32, h: f32, start: Matrix) -> Matrix {
+    l.iter().fold(start, |m, t| {
+        m.then(match t {
             Transform::Translate(tx, ty) => Matrix::translate(tx.resolve(w), ty.resolve(h)),
             Transform::Scale(sx, sy) => Matrix::scale(*sx, *sy),
             Transform::Rotate(deg) => Matrix::rotate(deg.to_radians()),
             Transform::Matrix(v) => Matrix(*v),
-        });
+            Transform::Mix(a, b, p) => {
+                let one = || Matrix::translate(0.0, 0.0);
+                mix_matrices(transform_list(a, w, h, one()), transform_list(b, w, h, one()), *p)
+            }
+        })
+    })
+}
+
+/// A matrix between two others (CSS Transforms 1 §12.2).
+fn mix_matrices(a: Matrix, b: Matrix, p: f32) -> Matrix {
+    /// Translation, scale, angle in degrees, and the remaining matrix.
+    struct Parts {
+        translate: [f32; 2],
+        scale: [f32; 2],
+        angle: f32,
+        rest: [f32; 4],
     }
-    m.then(Matrix::translate(-ox, -oy))
+    fn take_apart(m: Matrix) -> Option<Parts> {
+        let [a, b, c, d, e, f] = m.0;
+        let det = a * d - b * c;
+        if det == 0.0 || !det.is_finite() {
+            return None;
+        }
+        let mut scale = [a.hypot(b), c.hypot(d)];
+        if det < 0.0 {
+            if a < d { scale[0] = -scale[0] } else { scale[1] = -scale[1] }
+        }
+        let (mut r0, mut r1) = ([a / scale[0], b / scale[0]], [c / scale[1], d / scale[1]]);
+        let angle = r0[1].atan2(r0[0]);
+        if angle != 0.0 {
+            let (sn, cs) = (-r0[1], r0[0]);
+            (r0, r1) = (
+                [cs * r0[0] + sn * r1[0], cs * r0[1] + sn * r1[1]],
+                [cs * r1[0] - sn * r0[0], cs * r1[1] - sn * r0[1]],
+            );
+        }
+        Some(Parts { translate: [e, f], scale, angle: angle.to_degrees(), rest: [r0[0], r0[1], r1[0], r1[1]] })
+    }
+    let (Some(mut x), Some(mut y)) = (take_apart(a), take_apart(b)) else { return if p < 0.5 { a } else { b } };
+    if (x.scale[0] < 0.0 && y.scale[1] < 0.0) || (x.scale[1] < 0.0 && y.scale[0] < 0.0) {
+        x.scale = x.scale.map(|v| -v);
+        x.angle += if x.angle < 0.0 { 180.0 } else { -180.0 };
+    }
+    if x.angle == 0.0 {
+        x.angle = 360.0;
+    }
+    if y.angle == 0.0 {
+        y.angle = 360.0;
+    }
+    if (x.angle - y.angle).abs() > 180.0 {
+        if x.angle > y.angle { x.angle -= 360.0 } else { y.angle -= 360.0 }
+    }
+    let mix = |a: f32, b: f32| a + (b - a) * p;
+    let rest: [f32; 4] = std::array::from_fn(|i| mix(x.rest[i], y.rest[i]));
+    Matrix([rest[0], rest[1], rest[2], rest[3], mix(x.translate[0], y.translate[0]), mix(x.translate[1], y.translate[1])])
+        .then(Matrix::rotate(mix(x.angle, y.angle).to_radians()))
+        .then(Matrix::scale(mix(x.scale[0], y.scale[0]), mix(x.scale[1], y.scale[1])))
 }
 
 /// Aligns a rectangle's edges to device pixels.

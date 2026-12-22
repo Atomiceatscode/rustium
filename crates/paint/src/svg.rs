@@ -60,7 +60,7 @@ pub fn render_document(source: &str, min_pixels: f32) -> Option<Bitmap> {
         return None;
     }
     let vp = Viewport { width: w, height: h, scale: 1.0, dark: false };
-    let styles = Stylist::new(&sheets, vp, false).style_document(&doc, &MatchContext::default(), &NoFonts);
+    let styles = Stylist::new(&sheets, vp, false).style_document(&doc, &MatchContext::default(), &NoFonts, None);
     let k = (min_pixels / w.max(h)).max(1.0).min(4096.0 / w.max(h));
     let (pw, ph) = ((w * k).ceil().max(1.0), (h * k).ceil().max(1.0));
     let mut canvas = Canvas::new(pw as i32, ph as i32);

@@ -7,6 +7,7 @@ mod forms;
 mod images;
 mod interact;
 mod js;
+mod motion;
 mod mutate;
 mod popup;
 mod page;

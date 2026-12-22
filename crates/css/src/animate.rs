@@ -1,0 +1,1219 @@
+//! Animations: easing functions (CSS Easing 2), the timing model (Web
+//! Animations 1) and interpolation of computed values (CSS Values 4).
+
+use crate::cssom::{self, num};
+use crate::parser::Declaration;
+use crate::properties::{assign, longhands_of, same, NAMES};
+use crate::selector::split_commas;
+use crate::style::*;
+use crate::tokenizer::Token;
+use crate::values::{Color, Cursor as Cur, Lp, Size, Units};
+use std::rc::Rc;
+
+// ---- easing -----------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Easing {
+    /// Points of input and output progress.
+    Linear(Rc<[(f64, f64)]>),
+    Bezier([f64; 4]),
+    Steps(i32, Jump),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Jump {
+    Start,
+    End,
+    None,
+    Both,
+}
+
+const EASE: [f64; 4] = [0.25, 0.1, 0.25, 1.0];
+const NAMED: [(&str, [f64; 4]); 4] = [
+    ("ease", EASE),
+    ("ease-in", [0.42, 0.0, 1.0, 1.0]),
+    ("ease-out", [0.0, 0.0, 0.58, 1.0]),
+    ("ease-in-out", [0.42, 0.0, 0.58, 1.0]),
+];
+
+impl Easing {
+    pub fn linear() -> Easing {
+        Easing::Linear(Rc::new([(0.0, 0.0), (1.0, 1.0)]))
+    }
+    pub fn ease() -> Easing {
+        Easing::Bezier(EASE)
+    }
+
+    pub fn parse(t: &[Token]) -> Option<Easing> {
+        let mut c = Cur::new(t, Units::default());
+        if let Some(Token::Ident(_)) = c.peek() {
+            let k = c.ident()?;
+            let e = match k.as_str() {
+                "linear" => Easing::linear(),
+                "step-start" => Easing::Steps(1, Jump::Start),
+                "step-end" => Easing::Steps(1, Jump::End),
+                k => Easing::Bezier(NAMED.iter().find(|n| n.0 == k)?.1),
+            };
+            return c.done().then_some(e);
+        }
+        let Some(Token::Function(f)) = c.peek() else { return None };
+        let f = f.to_ascii_lowercase();
+        let inner = c.enter()?;
+        if !c.done() {
+            return None;
+        }
+        let parts = split_commas(inner.t);
+        let one = |t: &[Token]| {
+            let mut c = Cur::new(t, Units::default());
+            c.number().filter(|_| c.done()).map(|v| v as f64)
+        };
+        match f.as_str() {
+            "cubic-bezier" => {
+                let v: Vec<f64> = parts.iter().map(|p| one(p)).collect::<Option<_>>()?;
+                let v: [f64; 4] = v.try_into().ok()?;
+                ((0.0..=1.0).contains(&v[0]) && (0.0..=1.0).contains(&v[2])).then_some(Easing::Bezier(v))
+            }
+            "steps" => {
+                let n = one(parts.first()?)?;
+                let jump = match parts.get(1) {
+                    None => Jump::End,
+                    Some(p) => {
+                        let mut c = Cur::new(p, Units::default());
+                        let k = c.ident()?;
+                        if !c.done() {
+                            return None;
+                        }
+                        match k.as_str() {
+                            "jump-start" | "start" => Jump::Start,
+                            "jump-end" | "end" => Jump::End,
+                            "jump-none" => Jump::None,
+                            "jump-both" => Jump::Both,
+                            _ => return None,
+                        }
+                    }
+                };
+                let least = if jump == Jump::None { 2.0 } else { 1.0 };
+                (parts.len() < 3 && n.fract() == 0.0 && n >= least).then_some(Easing::Steps(n as i32, jump))
+            }
+            "linear" => {
+                let mut points: Vec<(Option<f64>, f64)> = Vec::new();
+                for p in parts {
+                    let mut c = Cur::new(p, Units::default());
+                    let (mut out, mut at) = (None, Vec::new());
+                    while !c.done() {
+                        if let Some(Token::Percentage(v)) = c.peek() {
+                            c.bump();
+                            c.eat(&Token::Whitespace);
+                            at.push(*v as f64 / 100.0);
+                        } else if out.is_none() {
+                            out = Some(c.number()? as f64);
+                        } else {
+                            return None;
+                        }
+                    }
+                    let out = out?;
+                    if at.len() > 2 {
+                        return None;
+                    }
+                    points.push((at.first().copied(), out));
+                    points.extend(at.get(1).map(|&a| (Some(a), out)));
+                }
+                if points.is_empty() {
+                    return None;
+                }
+                let last = points.len() - 1;
+                points[0].0.get_or_insert(0.0);
+                if last > 0 {
+                    points[last].0.get_or_insert(1.0);
+                }
+                let mut most = f64::NEG_INFINITY;
+                for p in &mut points {
+                    if let Some(a) = &mut p.0 {
+                        most = most.max(*a);
+                        *a = most;
+                    }
+                }
+                // Points without a place are spread evenly between the others.
+                let mut i = 0;
+                while i < points.len() {
+                    if points[i].0.is_some() {
+                        i += 1;
+                        continue;
+                    }
+                    let end = (i..points.len()).find(|&k| points[k].0.is_some())?;
+                    let (a, b) = (points[i - 1].0?, points[end].0?);
+                    for k in i..end {
+                        points[k].0 = Some(a + (b - a) * (k + 1 - i) as f64 / (end + 1 - i) as f64);
+                    }
+                    i = end;
+                }
+                Some(Easing::Linear(points.into_iter().map(|(a, b)| (a.unwrap_or(0.0), b)).collect()))
+            }
+            _ => None,
+        }
+    }
+
+    /// The output for a progress. `before` is the flag of step functions that
+    /// decides on which side of a jump a value lies.
+    pub fn at(&self, t: f64, before: bool) -> f64 {
+        match self {
+            Easing::Linear(p) => {
+                if p.len() == 1 {
+                    return p[0].1;
+                }
+                let mut i = p.iter().rposition(|q| q.0 <= t).unwrap_or(0);
+                if i == p.len() - 1 {
+                    // On or past the last point.
+                    if p[i].0 == t {
+                        return p[i].1;
+                    }
+                    i = p.len() - 2;
+                }
+                let (a, b) = (p[i], p[i + 1]);
+                if a.0 == b.0 {
+                    return if t < a.0 { a.1 } else { b.1 };
+                }
+                a.1 + (t - a.0) / (b.0 - a.0) * (b.1 - a.1)
+            }
+            &Easing::Bezier([x1, y1, x2, y2]) => {
+                let slope = |a: (f64, f64), b: (f64, f64)| if b.0 == a.0 { 0.0 } else { (b.1 - a.1) / (b.0 - a.0) };
+                if t <= 0.0 {
+                    let k = if x1 > 0.0 {
+                        y1 / x1
+                    } else if y1 == 0.0 && x2 > 0.0 {
+                        y2 / x2
+                    } else if y1 == 0.0 && y2 == 0.0 {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    return t * k;
+                }
+                if t >= 1.0 {
+                    let k = if x2 < 1.0 {
+                        slope((x2, y2), (1.0, 1.0))
+                    } else if y2 == 1.0 && x1 < 1.0 {
+                        slope((x1, y1), (1.0, 1.0))
+                    } else if y2 == 1.0 && y1 == 1.0 {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    return 1.0 + (t - 1.0) * k;
+                }
+                let curve = |a: f64, b: f64, s: f64| {
+                    let r = 1.0 - s;
+                    3.0 * r * r * s * a + 3.0 * r * s * s * b + s * s * s
+                };
+                let (mut lo, mut hi, mut s) = (0.0, 1.0, t);
+                for _ in 0..60 {
+                    let x = curve(x1, x2, s);
+                    if (x - t).abs() < 1e-9 {
+                        break;
+                    }
+                    if x < t {
+                        lo = s;
+                    } else {
+                        hi = s;
+                    }
+                    let r = 1.0 - s;
+                    let d = 3.0 * r * r * x1 + 6.0 * r * s * (x2 - x1) + 3.0 * s * s * (1.0 - x2);
+                    let next = s - (x - t) / d;
+                    s = if d.abs() > 1e-6 && next > lo && next < hi { next } else { (lo + hi) / 2.0 };
+                }
+                curve(y1, y2, s)
+            }
+            &Easing::Steps(n, jump) => {
+                let v = t * n as f64;
+                let mut step = v.floor();
+                if matches!(jump, Jump::Start | Jump::Both) {
+                    step += 1.0;
+                }
+                if before && v.fract() == 0.0 {
+                    step -= 1.0;
+                }
+                if t >= 0.0 && step < 0.0 {
+                    step = 0.0;
+                }
+                let jumps = match jump {
+                    Jump::Start | Jump::End => n,
+                    Jump::None => n - 1,
+                    Jump::Both => n + 1,
+                } as f64;
+                if t <= 1.0 && step > jumps {
+                    step = jumps;
+                }
+                step / jumps
+            }
+        }
+    }
+}
+
+fn long(v: f64) -> String {
+    num(v as f32)
+}
+
+impl std::fmt::Display for Easing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Easing::Linear(p) if p[..] == [(0.0, 0.0), (1.0, 1.0)] => f.write_str("linear"),
+            Easing::Linear(p) => {
+                let l: Vec<String> = p.iter().map(|(a, b)| format!("{} {}%", long(*b), long(a * 100.0))).collect();
+                write!(f, "linear({})", l.join(", "))
+            }
+            Easing::Bezier(b) => match NAMED.iter().find(|n| n.1 == *b) {
+                Some(n) => f.write_str(n.0),
+                None => write!(f, "cubic-bezier({})", b.map(long).join(", ")),
+            },
+            Easing::Steps(n, j) => match j {
+                Jump::Start => write!(f, "steps({n}, start)"),
+                Jump::End => write!(f, "steps({n})"),
+                Jump::None => write!(f, "steps({n}, jump-none)"),
+                Jump::Both => write!(f, "steps({n}, jump-both)"),
+            },
+        }
+    }
+}
+
+// ---- timing -----------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Direction {
+    Normal,
+    Reverse,
+    Alternate,
+    AlternateReverse,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fill {
+    None,
+    Forwards,
+    Backwards,
+    Both,
+}
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+pub enum Phase {
+    Idle,
+    Before,
+    Active,
+    After,
+}
+
+/// When an effect happens, in milliseconds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Timing {
+    pub delay: f64,
+    pub end_delay: f64,
+    pub iteration_start: f64,
+    pub iterations: f64,
+    pub duration: f64,
+    pub direction: Direction,
+    pub fill: Fill,
+    pub easing: Easing,
+}
+
+impl Default for Timing {
+    fn default() -> Timing {
+        Timing {
+            delay: 0.0,
+            end_delay: 0.0,
+            iteration_start: 0.0,
+            iterations: 1.0,
+            duration: 0.0,
+            direction: Direction::Normal,
+            fill: Fill::None,
+            easing: Easing::linear(),
+        }
+    }
+}
+
+/// Where an effect is at some time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Moment {
+    pub phase: Phase,
+    /// After the easing of the effect.
+    pub progress: Option<f64>,
+    pub iteration: f64,
+}
+
+impl Timing {
+    pub fn active(&self) -> f64 {
+        if self.duration == 0.0 || self.iterations == 0.0 { 0.0 } else { self.duration * self.iterations }
+    }
+    pub fn end(&self) -> f64 {
+        (self.delay + self.active() + self.end_delay).max(0.0)
+    }
+
+    pub fn at(&self, local: Option<f64>, rate: f64) -> Moment {
+        const IDLE: Moment = Moment { phase: Phase::Idle, progress: None, iteration: 0.0 };
+        let Some(local) = local else { return IDLE };
+        let (active, end) = (self.active(), self.end());
+        let before = self.delay.min(end).max(0.0);
+        let after = (self.delay + active).min(end).max(0.0);
+        let phase = if local < before || (rate < 0.0 && local == before) {
+            Phase::Before
+        } else if local > after || (rate >= 0.0 && local == after) {
+            Phase::After
+        } else {
+            Phase::Active
+        };
+        let time = match phase {
+            Phase::Before if matches!(self.fill, Fill::Backwards | Fill::Both) => (local - self.delay).max(0.0),
+            Phase::Active => local - self.delay,
+            Phase::After if matches!(self.fill, Fill::Forwards | Fill::Both) => (local - self.delay).min(active).max(0.0),
+            _ => return Moment { phase, ..IDLE },
+        };
+        let overall = self.iteration_start
+            + if self.duration == 0.0 {
+                if phase == Phase::Before { 0.0 } else { self.iterations }
+            } else {
+                time / self.duration
+            };
+        let mut simple = if overall.is_infinite() { self.iteration_start } else { overall }.rem_euclid(1.0);
+        if simple == 0.0 && phase >= Phase::Active && time == active && self.iterations != 0.0 {
+            simple = 1.0;
+        }
+        let iteration = if phase == Phase::After && self.iterations.is_infinite() {
+            f64::INFINITY
+        } else if simple == 1.0 {
+            overall.floor() - 1.0
+        } else {
+            overall.floor()
+        };
+        let odd = iteration.is_finite() && iteration.rem_euclid(2.0) == 1.0;
+        let forwards = match self.direction {
+            Direction::Normal => true,
+            Direction::Reverse => false,
+            Direction::Alternate => !odd,
+            Direction::AlternateReverse => odd,
+        };
+        let directed = if forwards { simple } else { 1.0 - simple };
+        let flag = if forwards { phase == Phase::Before } else { phase == Phase::After };
+        Moment { phase, progress: Some(self.easing.at(directed, flag)), iteration }
+    }
+}
+
+// ---- what styles ask for ----------------------------------------------
+
+/// One entry of the `animation-*` lists.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnimationSpec {
+    pub name: Rc<str>,
+    pub timing: Timing,
+    /// Of the keyframes, unless they have their own.
+    pub easing: Easing,
+    pub paused: bool,
+    pub composite: Composite,
+}
+
+/// One entry of the `transition-*` lists.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TransitionSpec {
+    pub property: Rc<str>,
+    pub delay: f64,
+    pub duration: f64,
+    pub easing: Easing,
+    pub discrete: bool,
+}
+
+fn time(t: &[Token]) -> Option<f64> {
+    match t {
+        [Token::Dimension(v, u)] if u.eq_ignore_ascii_case("s") => Some((*v as f64 * 1e6).round() / 1e3),
+        [Token::Dimension(v, u)] if u.eq_ignore_ascii_case("ms") => Some((*v as f64 * 1e3).round() / 1e3),
+        _ => None,
+    }
+}
+fn keyword(t: &[Token]) -> &str {
+    match t {
+        [Token::Ident(k)] => k,
+        _ => "",
+    }
+}
+
+/// Reads the value of a list at some index, over and over again.
+fn nth<T>(s: &ComputedStyle, name: &str, i: usize, initial: T, f: impl Fn(&[Token]) -> Option<T>) -> T {
+    let Some(v) = s.raw(name) else { return initial };
+    let l = split_commas(v);
+    f(crate::parser::trim(l[i % l.len()])).unwrap_or(initial)
+}
+
+/// The animations of an element. They have the time that `animation-duration`
+/// says, or none for `auto`.
+pub fn animations(s: &ComputedStyle) -> Vec<AnimationSpec> {
+    let Some(names) = s.raw("animation-name") else { return Vec::new() };
+    split_commas(names)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, n)| {
+            let name = match crate::parser::trim(n) {
+                [Token::Ident(n)] if !n.eq_ignore_ascii_case("none") => n.clone(),
+                [Token::String(n)] => n.clone(),
+                _ => return None,
+            };
+            let timing = Timing {
+                delay: nth(s, "animation-delay", i, 0.0, time),
+                duration: nth(s, "animation-duration", i, 0.0, time).max(0.0),
+                iterations: nth(s, "animation-iteration-count", i, 1.0, |t| match t {
+                    [Token::Number(n)] => Some(*n as f64),
+                    t => (keyword(t).eq_ignore_ascii_case("infinite")).then_some(f64::INFINITY),
+                })
+                .max(0.0),
+                direction: nth(s, "animation-direction", i, Direction::Normal, |t| {
+                    Some(match keyword(t).to_ascii_lowercase().as_str() {
+                        "reverse" => Direction::Reverse,
+                        "alternate" => Direction::Alternate,
+                        "alternate-reverse" => Direction::AlternateReverse,
+                        _ => return None,
+                    })
+                }),
+                fill: nth(s, "animation-fill-mode", i, Fill::None, |t| {
+                    Some(match keyword(t).to_ascii_lowercase().as_str() {
+                        "forwards" => Fill::Forwards,
+                        "backwards" => Fill::Backwards,
+                        "both" => Fill::Both,
+                        _ => return None,
+                    })
+                }),
+                ..Timing::default()
+            };
+            Some(AnimationSpec {
+                name,
+                timing,
+                easing: nth(s, "animation-timing-function", i, Easing::ease(), Easing::parse),
+                paused: nth(s, "animation-play-state", i, false, |t| Some(keyword(t).eq_ignore_ascii_case("paused"))),
+                composite: nth(s, "animation-composition", i, Composite::Replace, |t| Composite::parse(keyword(t))),
+            })
+        })
+        .collect()
+}
+
+pub fn has_transitions(s: &ComputedStyle) -> bool {
+    s.raw("transition-duration").is_some() || s.raw("transition-delay").is_some()
+}
+
+/// The transitions of an element that take any time.
+pub fn transitions(s: &ComputedStyle) -> Vec<TransitionSpec> {
+    if !has_transitions(s) {
+        return Vec::new();
+    }
+    let one = |i: usize, property: Rc<str>| TransitionSpec {
+        property,
+        delay: nth(s, "transition-delay", i, 0.0, time),
+        duration: nth(s, "transition-duration", i, 0.0, time).max(0.0),
+        easing: nth(s, "transition-timing-function", i, Easing::ease(), Easing::parse),
+        discrete: nth(s, "transition-behavior", i, false, |t| Some(keyword(t).eq_ignore_ascii_case("allow-discrete"))),
+    };
+    match s.raw("transition-property") {
+        None => vec![one(0, "all".into())],
+        Some(v) => split_commas(v)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, p)| match crate::parser::trim(p) {
+                [Token::Ident(p)] if !p.eq_ignore_ascii_case("none") => {
+                    let name = if p.starts_with("--") { p.clone() } else { p.to_ascii_lowercase().into() };
+                    Some(one(i, name))
+                }
+                _ => None,
+            })
+            .collect(),
+    }
+}
+
+/// The properties that a name in `transition-property` or a keyframe stands
+/// for, as far as they are kept apart.
+pub fn targets(name: &str, s: &ComputedStyle) -> Vec<Rc<str>> {
+    fn add(name: &str, s: &ComputedStyle, out: &mut Vec<Rc<str>>) {
+        if name.starts_with("--") {
+            out.push(name.into());
+            return;
+        }
+        let name = cssom::physical(cssom::canonical(name), s.text.rtl);
+        if name == "all" {
+            out.extend(NAMES.iter().map(|&n| Rc::from(n)));
+            let raw = s.raw.iter().chain(s.text.raw.iter()).map(|r| r.0);
+            out.extend(raw.filter(|r| !is_unanimated(r)).map(Rc::from));
+        } else if let Some(l) = longhands_of(&name) {
+            l.iter().for_each(|l| add(l, s, out));
+        } else if NAMES.contains(&name.as_str()) || name.starts_with("font-") {
+            out.push(name.into());
+        } else if name.starts_with("outline-") {
+            out.push("outline".into());
+        } else if let Some(i) = cssom::info(&name) {
+            if i.longhands.len() > 1 {
+                i.longhands.iter().for_each(|l| add(l, s, out));
+            } else if !is_unanimated(&name) {
+                out.push(name.into());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    add(name, s, &mut out);
+    out
+}
+
+fn is_unanimated(name: &str) -> bool {
+    name.starts_with("animation") || name.starts_with("transition")
+}
+
+// ---- keyframes --------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Composite {
+    Replace,
+    Add,
+    Accumulate,
+}
+impl Composite {
+    pub fn parse(k: &str) -> Option<Composite> {
+        Some(match k.to_ascii_lowercase().as_str() {
+            "replace" => Composite::Replace,
+            "add" => Composite::Add,
+            "accumulate" => Composite::Accumulate,
+            _ => return None,
+        })
+    }
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Composite::Replace => "replace",
+            Composite::Add => "add",
+            Composite::Accumulate => "accumulate",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Keyframe {
+    /// As given, and as worked out.
+    pub offset: Option<f64>,
+    pub at: f64,
+    pub easing: Easing,
+    pub composite: Option<Composite>,
+    pub declarations: Rc<[Declaration]>,
+}
+
+/// The values that an effect goes through.
+#[derive(Clone, Debug)]
+pub enum Frames {
+    Keys(Rc<[Keyframe]>),
+    /// A transition of one property.
+    Between { property: Rc<str>, from: Rc<ComputedStyle>, to: Rc<ComputedStyle> },
+}
+
+/// An effect at some progress.
+pub struct Layer {
+    pub frames: Frames,
+    pub composite: Composite,
+    pub progress: f64,
+    /// `Before` for the before flag of keyframes' easing functions.
+    pub before: bool,
+}
+
+/// Applies declarations to a style.
+pub type Apply<'a> = &'a dyn Fn(&mut ComputedStyle, &[&Declaration]);
+
+/// Puts effects on top of a style, the first at the bottom.
+pub fn apply_layers(s: &mut ComputedStyle, layers: &[Layer], skip: &dyn Fn(&str) -> bool, apply: Apply) {
+    for layer in layers {
+        let p = layer.progress;
+        let keys = match &layer.frames {
+            Frames::Between { property, from, to } => {
+                if !interpolate(s, property, from, to, p as f32) {
+                    let end = if p < 0.5 { from } else { to };
+                    assign(s, end, property);
+                }
+                continue;
+            }
+            Frames::Keys(k) => k,
+        };
+        let base = s.clone();
+        let styles: Vec<ComputedStyle> = keys
+            .iter()
+            .map(|k| {
+                let mut f = base.clone();
+                let d: Vec<&Declaration> = k.declarations.iter().collect();
+                apply(&mut f, &d);
+                f
+            })
+            .collect();
+        let sets: Vec<Vec<Rc<str>>> =
+            keys.iter().map(|k| k.declarations.iter().flat_map(|d| targets(&d.name, &base)).collect()).collect();
+        let mut names: Vec<&Rc<str>> = Vec::new();
+        for n in sets.iter().flatten() {
+            if !names.contains(&n) {
+                names.push(n);
+            }
+        }
+        for name in names {
+            if skip(name) {
+                continue;
+            }
+            // Position, frame and style; none for the implied first and last.
+            let mut own: Vec<(f64, Option<usize>)> =
+                (0..keys.len()).filter(|&i| sets[i].contains(name)).map(|i| (keys[i].at, Some(i))).collect();
+            if own.first().is_none_or(|f| f.0 != 0.0) {
+                own.insert(0, (0.0, None));
+            }
+            if own.last().is_none_or(|f| f.0 != 1.0) {
+                own.push((1.0, None));
+            }
+            let value = |k: &(f64, Option<usize>)| {
+                let Some(i) = k.1 else { return base.clone() };
+                match keys[i].composite.unwrap_or(layer.composite) {
+                    Composite::Replace => styles[i].clone(),
+                    c => {
+                        let mut v = styles[i].clone();
+                        add(&mut v, name, &base, &styles[i], c == Composite::Accumulate);
+                        v
+                    }
+                }
+            };
+            let firsts = own.iter().filter(|k| k.0 == 0.0).count();
+            let lasts = own.iter().filter(|k| k.0 == 1.0).count();
+            if p < 0.0 && firsts > 1 {
+                assign(s, &value(&own[0]), name);
+                continue;
+            }
+            if p >= 1.0 && lasts > 1 {
+                assign(s, &value(&own[own.len() - 1]), name);
+                continue;
+            }
+            let i = own.iter().rposition(|k| k.0 <= p && k.0 < 1.0).unwrap_or(firsts.max(1) - 1).min(own.len() - 2);
+            let (a, b) = (&own[i], &own[i + 1]);
+            let mut local = if b.0 == a.0 { 0.0 } else { (p - a.0) / (b.0 - a.0) };
+            if let Some(i) = a.1 {
+                local = keys[i].easing.at(local, layer.before);
+            }
+            let (va, vb) = (value(a), value(b));
+            if local == 0.0 || !interpolate(s, name, &va, &vb, local as f32) {
+                assign(s, if local < 0.5 { &va } else { &vb }, name);
+            }
+        }
+    }
+}
+
+// ---- interpolation ----------------------------------------------------
+
+/// Values that can be combined as `self * a + other * b`.
+trait Blend: Sized {
+    fn blend(&self, o: &Self, a: f32, b: f32) -> Option<Self>;
+}
+
+impl Blend for f32 {
+    fn blend(&self, o: &f32, a: f32, b: f32) -> Option<f32> {
+        Some(self * a + o * b)
+    }
+}
+impl Blend for i32 {
+    fn blend(&self, o: &i32, a: f32, b: f32) -> Option<i32> {
+        Some((*self as f64 * a as f64 + *o as f64 * b as f64 + 0.5).floor() as i32)
+    }
+}
+impl Blend for u16 {
+    fn blend(&self, o: &u16, a: f32, b: f32) -> Option<u16> {
+        Some((*self as f32 * a + *o as f32 * b).round().clamp(1.0, 1000.0) as u16)
+    }
+}
+impl Blend for Lp {
+    fn blend(&self, o: &Lp, a: f32, b: f32) -> Option<Lp> {
+        Some(self.clone().scale(a).add(o.clone().scale(b)))
+    }
+}
+impl Blend for Size {
+    fn blend(&self, o: &Size, a: f32, b: f32) -> Option<Size> {
+        match (self, o) {
+            (Size::Lp(x), Size::Lp(y)) => x.blend(y, a, b).map(Size::Lp),
+            (x, y) if x == y => Some(x.clone()),
+            _ => None,
+        }
+    }
+}
+impl Blend for Color {
+    fn blend(&self, o: &Color, a: f32, b: f32) -> Option<Color> {
+        // Colours are mixed premultiplied.
+        let (p, q) = (self.a as f32 / 255.0 * a, o.a as f32 / 255.0 * b);
+        let alpha = (p + q).clamp(0.0, 1.0);
+        if alpha == 0.0 {
+            return Some(Color::TRANSPARENT);
+        }
+        let c = |x: u8, y: u8| ((x as f32 * p + y as f32 * q) / alpha).round().clamp(0.0, 255.0) as u8;
+        Some(Color { r: c(self.r, o.r), g: c(self.g, o.g), b: c(self.b, o.b), a: (alpha * 255.0).round() as u8 })
+    }
+}
+impl<A: Blend, B: Blend> Blend for (A, B) {
+    fn blend(&self, o: &Self, a: f32, b: f32) -> Option<Self> {
+        Some((self.0.blend(&o.0, a, b)?, self.1.blend(&o.1, a, b)?))
+    }
+}
+impl Blend for BgSize {
+    fn blend(&self, o: &Self, a: f32, b: f32) -> Option<Self> {
+        match (self, o) {
+            (BgSize::Explicit(x, y), BgSize::Explicit(z, w)) => Some(BgSize::Explicit(x.blend(z, a, b)?, y.blend(w, a, b)?)),
+            (x, y) if x == y => Some(x.clone()),
+            _ => None,
+        }
+    }
+}
+/// Lists of different lengths repeat until they fit.
+impl<T: Blend> Blend for Rc<[T]> {
+    fn blend(&self, o: &Self, a: f32, b: f32) -> Option<Self> {
+        if self.is_empty() || o.is_empty() {
+            return None;
+        }
+        let gcd = |mut a: usize, mut b: usize| {
+            while b > 0 {
+                (a, b) = (b, a % b);
+            }
+            a
+        };
+        let n = self.len() * o.len() / gcd(self.len(), o.len());
+        (0..n.min(1000)).map(|i| self[i % self.len()].blend(&o[i % o.len()], a, b)).collect()
+    }
+}
+impl Blend for Token {
+    fn blend(&self, o: &Token, a: f32, b: f32) -> Option<Token> {
+        Some(match (self, o) {
+            (Token::Number(x), Token::Number(y)) => Token::Number(x * a + y * b),
+            (Token::Percentage(x), Token::Percentage(y)) => Token::Percentage(x * a + y * b),
+            (Token::Dimension(x, u), Token::Dimension(y, v)) if u == v => Token::Dimension(x * a + y * b, u.clone()),
+            (Token::Dimension(x, u), Token::Number(0.0)) => Token::Dimension(x * a, u.clone()),
+            (Token::Number(0.0), Token::Dimension(y, u)) => Token::Dimension(y * b, u.clone()),
+            (x, y) if x == y => x.clone(),
+            _ => return None,
+        })
+    }
+}
+
+fn shadows(x: &Rc<[Shadow]>, y: &Rc<[Shadow]>, now: (Color, Color), a: f32, b: f32) -> Option<Rc<[Shadow]>> {
+    let nothing = |inset| Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.0, color: Some(Color::TRANSPARENT), inset };
+    (0..x.len().max(y.len()))
+        .map(|i| {
+            let s = x.get(i).cloned().unwrap_or_else(|| nothing(y[i].inset));
+            let t = y.get(i).cloned().unwrap_or_else(|| nothing(s.inset));
+            if s.inset != t.inset {
+                return None;
+            }
+            let color = match (s.color, t.color) {
+                (None, None) => None,
+                (p, q) => Some(p.unwrap_or(now.0).blend(&q.unwrap_or(now.1), a, b)?),
+            };
+            Some(Shadow {
+                x: s.x * a + t.x * b,
+                y: s.y * a + t.y * b,
+                blur: (s.blur * a + t.blur * b).max(0.0),
+                spread: s.spread * a + t.spread * b,
+                color,
+                inset: s.inset,
+            })
+        })
+        .collect()
+}
+
+fn neutral(t: &Transform) -> Transform {
+    match t {
+        Transform::Translate(..) => Transform::Translate(Lp::ZERO, Lp::ZERO),
+        Transform::Scale(..) => Transform::Scale(1.0, 1.0),
+        Transform::Rotate(_) => Transform::Rotate(0.0),
+        Transform::Matrix(_) | Transform::Mix(..) => Transform::Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+    }
+}
+fn transforms(x: &Rc<[Transform]>, y: &Rc<[Transform]>, p: f32) -> Rc<[Transform]> {
+    let n = x.len().max(y.len());
+    let get = |l: &[Transform], o: &[Transform], i: usize| l.get(i).cloned().unwrap_or_else(|| neutral(&o[i]));
+    let mut out = Vec::new();
+    for i in 0..n {
+        let (s, t) = (get(x, y, i), get(y, x, i));
+        out.push(match (&s, &t) {
+            (Transform::Translate(a, b), Transform::Translate(c, d)) => {
+                let m = |a: &Lp, b: &Lp| a.blend(b, 1.0 - p, p).unwrap_or(Lp::ZERO);
+                Transform::Translate(m(a, c), m(b, d))
+            }
+            (Transform::Scale(a, b), Transform::Scale(c, d)) => {
+                Transform::Scale(a + (c - a) * p, b + (d - b) * p)
+            }
+            (Transform::Rotate(a), Transform::Rotate(b)) => Transform::Rotate(a + (b - a) * p),
+            _ => {
+                let rest = |l: &[Transform], o: &[Transform]| (i..n).map(|i| get(l, o, i)).collect();
+                out.push(Transform::Mix(rest(x, y), rest(y, x), p));
+                break;
+            }
+        });
+    }
+    out.into()
+}
+
+/// Sets a property to the value between two others. Returns false if there
+/// are none between them, and leaves the style alone.
+pub fn interpolate(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedStyle, p: f32) -> bool {
+    if let (Some(x), Some(y)) = (transform_of(a, name), transform_of(b, name)) {
+        out.transform = transforms(x, y, p);
+        return true;
+    }
+    let now = (a.text.color, b.text.color);
+    match name {
+        "box-shadow" => return shadows(&a.box_shadow, &b.box_shadow, now, 1.0 - p, p).map(|v| out.box_shadow = v).is_some(),
+        "text-shadow" => {
+            return shadows(&a.text.shadow, &b.text.shadow, now, 1.0 - p, p).map(|v| out.text_mut().shadow = v).is_some()
+        }
+        "visibility" if a.text.visible != b.text.visible => {
+            out.text_mut().visible = if p <= 0.0 { a.text.visible } else if p >= 1.0 { b.text.visible } else { true };
+            return true;
+        }
+        "rotate" => {
+            if a.rotate.is_some() || b.rotate.is_some() {
+                let (x, y) = (a.rotate.unwrap_or(0.0), b.rotate.unwrap_or(0.0));
+                out.rotate = Some(x + (y - x) * p);
+            } else {
+                out.rotate = None;
+            }
+            return true;
+        }
+        "scale" => {
+            let one = Some((1.0, 1.0));
+            out.scale = if a.scale == b.scale { a.scale } else { a.scale.or(one).unwrap().blend(&b.scale.or(one).unwrap(), 1.0 - p, p) };
+            return true;
+        }
+        "translate" => {
+            let zero = || (Lp::ZERO, Lp::ZERO);
+            out.translate = if a.translate == b.translate {
+                a.translate.clone()
+            } else {
+                a.translate.clone().unwrap_or_else(zero).blend(&b.translate.clone().unwrap_or_else(zero), 1.0 - p, p)
+            };
+            return true;
+        }
+        _ => {}
+    }
+    blend(out, name, a, b, 1.0 - p, p)
+}
+
+fn transform_of<'a>(s: &'a ComputedStyle, name: &str) -> Option<&'a Rc<[Transform]>> {
+    (name == "transform").then_some(&s.transform)
+}
+
+/// Adds a value to the one below it.
+fn add(out: &mut ComputedStyle, name: &str, under: &ComputedStyle, over: &ComputedStyle, accumulate: bool) {
+    let now = (under.text.color, over.text.color);
+    match name {
+        "transform" => {
+            let fits = under.transform.len() == over.transform.len();
+            let same_kinds = || {
+                under.transform.iter().zip(over.transform.iter()).map(|p| Some(match p {
+                    (Transform::Translate(a, b), Transform::Translate(c, d)) => {
+                        Transform::Translate(a.blend(c, 1.0, 1.0)?, b.blend(d, 1.0, 1.0)?)
+                    }
+                    (Transform::Scale(a, b), Transform::Scale(c, d)) => Transform::Scale(a + c - 1.0, b + d - 1.0),
+                    (Transform::Rotate(a), Transform::Rotate(b)) => Transform::Rotate(a + b),
+                    _ => return None,
+                })).collect::<Option<Rc<[Transform]>>>()
+            };
+            out.transform = Some(accumulate && fits).filter(|y| *y).and_then(|_| same_kinds()).unwrap_or_else(|| {
+                under.transform.iter().chain(over.transform.iter()).cloned().collect()
+            });
+        }
+        "box-shadow" if !accumulate => out.box_shadow = under.box_shadow.iter().chain(over.box_shadow.iter()).cloned().collect(),
+        "text-shadow" if !accumulate => {
+            out.text_mut().shadow = under.text.shadow.iter().chain(over.text.shadow.iter()).cloned().collect()
+        }
+        "box-shadow" => drop(shadows(&under.box_shadow, &over.box_shadow, now, 1.0, 1.0).map(|v| out.box_shadow = v)),
+        "text-shadow" => drop(shadows(&under.text.shadow, &over.text.shadow, now, 1.0, 1.0).map(|v| out.text_mut().shadow = v)),
+        "rotate" => {
+            if let Some(r) = over.rotate {
+                out.rotate = Some(r + under.rotate.unwrap_or(0.0));
+            }
+        }
+        "scale" => {
+            if let (Some(o), Some(u)) = (over.scale, under.scale) {
+                out.scale = Some(if accumulate { (o.0 + u.0 - 1.0, o.1 + u.1 - 1.0) } else { (o.0 * u.0, o.1 * u.1) });
+            }
+        }
+        "translate" => {
+            if let (Some(o), Some(u)) = (&over.translate, &under.translate) {
+                out.translate = u.blend(o, 1.0, 1.0);
+            }
+        }
+        "visibility" | "font-weight" if !accumulate && name == "visibility" => {}
+        _ => drop(blend(out, name, under, over, 1.0, 1.0)),
+    }
+}
+
+fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedStyle, x: f32, y: f32) -> bool {
+    let now = (a.text.color, b.text.color);
+    macro_rules! set {
+        ($($f:tt)+) => { a.$($f)+.blend(&b.$($f)+, x, y).map(|v| out.$($f)+ = v).is_some() };
+    }
+    macro_rules! least {
+        ($min:expr, $($f:tt)+) => { a.$($f)+.blend(&b.$($f)+, x, y).map(|v| out.$($f)+ = v.max($min)).is_some() };
+    }
+    macro_rules! text {
+        ($f:ident) => { a.text.$f.blend(&b.text.$f, x, y).map(|v| out.text_mut().$f = v).is_some() };
+    }
+    macro_rules! maybe {
+        ($($f:tt)+) => {
+            match (a.$($f)+, b.$($f)+) {
+                (None, None) => { out.$($f)+ = None; true }
+                (p, q) => p.unwrap_or(now.0).blend(&q.unwrap_or(now.1), x, y).map(|v| out.$($f)+ = Some(v)).is_some(),
+            }
+        };
+    }
+    /// Lengths that cannot be negative.
+    fn positive(l: Lp) -> Lp {
+        match l {
+            Lp::Linear { px, pct } if pct == 0.0 => Lp::px(px.max(0.0)),
+            Lp::Linear { px, pct } if px == 0.0 => Lp::pct(pct.max(0.0)),
+            l => l,
+        }
+    }
+    macro_rules! size {
+        ($($f:tt)+) => {
+            match a.$($f)+.blend(&b.$($f)+, x, y) {
+                Some(Size::Lp(l)) => { out.$($f)+ = Size::Lp(positive(l)); true }
+                Some(v) => { out.$($f)+ = v; true }
+                None => false,
+            }
+        };
+    }
+    macro_rules! length {
+        ($($f:tt)+) => { a.$($f)+.blend(&b.$($f)+, x, y).map(|v| out.$($f)+ = positive(v)).is_some() };
+    }
+    match name {
+        "color" => text!(color),
+        "font-size" => {
+            let Some(v) = a.text.font_size.blend(&b.text.font_size, x, y) else { return false };
+            let t = out.text_mut();
+            (t.font_size, t.size_origin) = (v.max(0.0), SizeOrigin::Absolute);
+            true
+        }
+        "font-weight" => text!(font_weight),
+        "font-stretch" => {
+            let v = a.text.font_options.stretch * x + b.text.font_options.stretch * y;
+            let mut o = (*out.text.font_options).clone();
+            o.stretch = v.max(0.0);
+            out.text_mut().font_options = Rc::new(o);
+            true
+        }
+        "line-height" => match (a.text.line_height, b.text.line_height) {
+            (LineHeight::Number(p), LineHeight::Number(q)) => {
+                out.text_mut().line_height = LineHeight::Number((p * x + q * y).max(0.0));
+                true
+            }
+            (LineHeight::Px(p), LineHeight::Px(q)) => {
+                out.text_mut().line_height = LineHeight::Px((p * x + q * y).max(0.0));
+                true
+            }
+            _ => false,
+        },
+        "text-indent" => text!(text_indent),
+        "letter-spacing" => text!(letter_spacing),
+        "word-spacing" => text!(word_spacing),
+        "tab-size" => text!(tab_size),
+        "border-spacing" => text!(border_spacing),
+        "stroke-width" => text!(stroke_width),
+        "fill-opacity" | "stroke-opacity" => {
+            let v = |p: f32, q: f32| (p * x + q * y).clamp(0.0, 1.0);
+            if name == "fill-opacity" {
+                out.text_mut().fill_opacity = v(a.text.fill_opacity, b.text.fill_opacity);
+            } else {
+                out.text_mut().stroke_opacity = v(a.text.stroke_opacity, b.text.stroke_opacity);
+            }
+            true
+        }
+        "fill" | "stroke" => {
+            let of = |s: &ComputedStyle, c: Color| match if name == "fill" { &s.text.fill } else { &s.text.stroke } {
+                SvgPaint::Color(v) => Some(v.unwrap_or(c)),
+                _ => None,
+            };
+            let (Some(p), Some(q)) = (of(a, now.0), of(b, now.1)) else { return false };
+            let v = SvgPaint::Color(p.blend(&q, x, y));
+            if name == "fill" {
+                out.text_mut().fill = v;
+            } else {
+                out.text_mut().stroke = v;
+            }
+            true
+        }
+        "accent-color" => match (a.text.accent_color, b.text.accent_color) {
+            (Some(p), Some(q)) => {
+                out.text_mut().accent_color = p.blend(&q, x, y);
+                true
+            }
+            _ => false,
+        },
+        "top" => set!(inset[0]),
+        "right" => set!(inset[1]),
+        "bottom" => set!(inset[2]),
+        "left" => set!(inset[3]),
+        "margin-top" => set!(margin[0]),
+        "margin-right" => set!(margin[1]),
+        "margin-bottom" => set!(margin[2]),
+        "margin-left" => set!(margin[3]),
+        "padding-top" => length!(padding[0]),
+        "padding-right" => length!(padding[1]),
+        "padding-bottom" => length!(padding[2]),
+        "padding-left" => length!(padding[3]),
+        "border-top-width" => least!(0.0, border_width[0]),
+        "border-right-width" => least!(0.0, border_width[1]),
+        "border-bottom-width" => least!(0.0, border_width[2]),
+        "border-left-width" => least!(0.0, border_width[3]),
+        "border-top-color" => maybe!(border_color[0]),
+        "border-right-color" => maybe!(border_color[1]),
+        "border-bottom-color" => maybe!(border_color[2]),
+        "border-left-color" => maybe!(border_color[3]),
+        "border-top-left-radius" => length!(border_radius[0]),
+        "border-top-right-radius" => length!(border_radius[1]),
+        "border-bottom-right-radius" => length!(border_radius[2]),
+        "border-bottom-left-radius" => length!(border_radius[3]),
+        "outline" => match (a.outline, b.outline) {
+            (Some(p), Some(q)) => {
+                let color = match (p.1, q.1) {
+                    (None, None) => None,
+                    (c, d) => c.unwrap_or(now.0).blend(&d.unwrap_or(now.1), x, y),
+                };
+                out.outline = Some(((p.0 * x + q.0 * y).max(0.0), color));
+                true
+            }
+            _ => false,
+        },
+        "outline-offset" => set!(outline_offset),
+        "opacity" => {
+            out.opacity = (a.opacity * x + b.opacity * y).clamp(0.0, 1.0);
+            true
+        }
+        "width" => size!(width),
+        "height" => size!(height),
+        "min-width" => size!(min_width),
+        "min-height" => size!(min_height),
+        "max-width" => size!(max_width),
+        "max-height" => size!(max_height),
+        "flex-basis" => size!(flex_basis),
+        "flex-grow" => least!(0.0, flex_grow),
+        "flex-shrink" => least!(0.0, flex_shrink),
+        "order" => set!(order),
+        "row-gap" => length!(row_gap),
+        "column-gap" => length!(column_gap),
+        "z-index" => match (a.z_index, b.z_index) {
+            (Some(p), Some(q)) => {
+                out.z_index = p.blend(&q, x, y);
+                true
+            }
+            _ => false,
+        },
+        "-webkit-line-clamp" => false,
+        "aspect-ratio" => match (a.aspect_ratio, b.aspect_ratio) {
+            // Ratios are mixed on a logarithmic scale.
+            (Some(p), Some(q)) if p > 0.0 && q > 0.0 && a.aspect_auto == b.aspect_auto => {
+                out.aspect_ratio = Some((p.ln() * x + q.ln() * y).exp());
+                true
+            }
+            _ => false,
+        },
+        "transform-origin" => set!(transform_origin),
+        "background-color" => maybe!(background_color),
+        "background-position" => set!(background.position),
+        "background-size" => set!(background.size),
+        "mask-position" => set!(mask.position),
+        "mask-size" => set!(mask.size),
+        "text-decoration-color" => maybe!(text_decoration_color),
+        "vertical-align" => match (&a.vertical_align, &b.vertical_align) {
+            (VerticalAlign::Length(p), VerticalAlign::Length(q)) => {
+                out.vertical_align = p.blend(q, x, y).map_or(VerticalAlign::Baseline, VerticalAlign::Length);
+                true
+            }
+            _ => false,
+        },
+        n if NAMES.contains(&n) || n.starts_with("--") => false,
+        // Values that are only known as tokens.
+        n => {
+            let Some(i) = cssom::info(n) else { return false };
+            let initial: Rc<[Token]>;
+            let (p, q) = (a.raw(n), b.raw(n));
+            if p.is_none() && q.is_none() {
+                return true;
+            }
+            initial = crate::tokenizer::tokenize(i.initial).into();
+            let (p, q) = (p.unwrap_or(&initial), q.unwrap_or(&initial));
+            if n.ends_with("-color") {
+                let of = |t: &Rc<[Token]>, c: Color| Cur::new(t, Units::default()).color().map(|v| v.unwrap_or(c));
+                let v = of(p, now.0).zip(of(q, now.1)).and_then(|(p, q)| p.blend(&q, x, y));
+                return v.is_some_and(|v| {
+                    out.set_raw(i.name, Some(crate::tokenizer::tokenize(&cssom::color(v)).into()));
+                    true
+                });
+            }
+            let ends = |t: &[Token]| t.iter().any(|t| matches!(t, Token::Number(_) | Token::Percentage(_) | Token::Dimension(..)));
+            if p.len() != q.len() || !ends(p) || !ends(q) {
+                return false;
+            }
+            match p.blend(q, x, y) {
+                Some(v) => {
+                    out.set_raw(i.name, Some(v));
+                    true
+                }
+                None => false,
+            }
+        }
+    }
+}
+
+/// Whether two styles differ in a property.
+pub fn differs(a: &ComputedStyle, b: &ComputedStyle, name: &str) -> bool {
+    if name.starts_with("--") {
+        return a.text.vars.get(name) != b.text.vars.get(name);
+    }
+    !same(a, b, name)
+}
+
+/// Whether a change between two values can be gradual.
+pub fn is_gradual(a: &ComputedStyle, b: &ComputedStyle, name: &str) -> bool {
+    interpolate(&mut a.clone(), name, a, b, 0.5)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tokenizer::tokenize;
+
+    fn easing(s: &str) -> Option<Easing> {
+        Easing::parse(&tokenize(s))
+    }
+
+    #[test]
+    fn easings() {
+        let e = easing("ease").unwrap();
+        assert!((e.at(0.5, false) - 0.8024033877399112).abs() < 1e-6);
+        assert_eq!((e.at(0.0, false), e.at(1.0, false)), (0.0, 1.0));
+        assert_eq!(easing("steps(4, start)").unwrap().at(0.3, false), 0.5);
+        assert_eq!(easing("steps(2)").unwrap().at(0.5, true), 0.0);
+        assert_eq!(easing("linear(0, 1 50%, 0)").unwrap().at(0.25, false), 0.5);
+        assert_eq!(easing("cubic-bezier(.1, 2, .3, 4)").unwrap().to_string(), "cubic-bezier(0.1, 2, 0.3, 4)");
+        assert_eq!(easing("steps(3, end)").unwrap().to_string(), "steps(3)");
+        assert!(easing("cubic-bezier(2, 0, 0, 0)").is_none());
+        assert!(easing("steps(0)").is_none());
+    }
+
+    #[test]
+    fn timing() {
+        let t = Timing { duration: 100.0, iterations: 2.0, direction: Direction::Alternate, delay: 10.0, ..Timing::default() };
+        assert_eq!(t.at(Some(5.0), 1.0), Moment { phase: Phase::Before, progress: None, iteration: 0.0 });
+        assert_eq!(t.at(Some(35.0), 1.0).progress, Some(0.25));
+        let m = t.at(Some(135.0), 1.0);
+        assert_eq!((m.progress, m.iteration), (Some(0.75), 1.0));
+        assert_eq!(t.at(Some(210.0), 1.0).phase, Phase::After);
+        let t = Timing { fill: Fill::Both, ..t };
+        assert_eq!(t.at(Some(500.0), 1.0).progress, Some(0.0));
+        assert_eq!(t.at(None, 1.0).phase, Phase::Idle);
+    }
+
+    #[test]
+    fn values() {
+        let (a, mut b, mut o) = (ComputedStyle::default(), ComputedStyle::default(), ComputedStyle::default());
+        b.opacity = 0.0;
+        b.width = Size::Lp(Lp::px(5.0));
+        b.transform = Rc::new([Transform::Rotate(90.0)]);
+        assert!(interpolate(&mut o, "opacity", &a, &b, 0.25));
+        assert_eq!(o.opacity, 0.75);
+        assert!(!interpolate(&mut o, "width", &a, &b, 0.5));
+        assert!(interpolate(&mut o, "transform", &a, &b, 0.5));
+        assert_eq!(o.transform[..], [Transform::Rotate(45.0)]);
+        assert!(differs(&a, &b, "opacity") && !differs(&a, &b, "height"));
+    }
+}

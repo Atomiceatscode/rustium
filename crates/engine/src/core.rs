@@ -137,7 +137,7 @@ impl Parser {
 }
 
 /// How much work is needed before the next frame.
-#[derive(Clone, Copy, PartialEq, PartialOrd, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(crate) enum Dirty {
     Clean,
     Layout,
@@ -250,6 +250,7 @@ pub struct Core {
     pub(crate) styles: StyleTree,
     pub(crate) layout: Option<Fragment>,
     pub(crate) dirty: Dirty,
+    pub(crate) motion: crate::motion::Motion,
     pub(crate) res: Resources,
     pub scroll: Scroll,
     bars: Scrollbars,
@@ -290,7 +291,7 @@ pub struct Core {
     /// Messages for the console: level and text.
     pub console: Vec<(&'static str, String)>,
     /// Boxes of the elements in page coordinates, for the current layout.
-    rects: RefCell<Option<Rc<HashMap<NodeId, Rect>>>>,
+    pub(crate) rects: RefCell<Option<Rc<HashMap<NodeId, Rect>>>>,
     /// Changes whenever something may have moved.
     pub(crate) generation: u64,
     /// The address that `document.referrer` shows.
@@ -338,6 +339,7 @@ impl Core {
             styles: StyleTree::default(),
             layout: None,
             dirty: Dirty::Sheets,
+            motion: Default::default(),
             res: Resources::default(),
             scroll: Scroll::default(),
             bars: Scrollbars::default(),
@@ -685,6 +687,9 @@ impl Core {
     /// Brings styles up to date.
     pub(crate) fn restyle(&mut self) {
         if self.dirty < Dirty::Style && self.stylist.is_some() {
+            if !self.motion.moved.is_empty() {
+                self.restyle_moved();
+            }
             return;
         }
         if self.dirty == Dirty::Sheets || self.stylist.is_none() {
@@ -697,16 +702,32 @@ impl Core {
         let env = self.env.clone();
         let mut fonts = env.fonts.borrow_mut();
         self.web_fonts.install(&mut fonts);
-        let cx = self.match_context();
-        if let Some(s) = &self.stylist {
-            let units = PageUnits::new(&mut fonts);
-            self.styles = s.style_document(&self.doc, &cx, &units);
-            self.font_units = units.used.get();
-        }
+        let units = PageUnits::new(&mut fonts);
+        self.style_all(&units);
+        self.font_units = units.used.get();
+        drop(units);
         drop(fonts);
         self.collect_backgrounds();
         self.collect_fonts(true);
         self.dirty = Dirty::Layout;
+    }
+
+    /// Styles only what animations have changed.
+    fn restyle_moved(&mut self) {
+        let env = self.env.clone();
+        let mut fonts = env.fonts.borrow_mut();
+        self.web_fonts.install(&mut fonts);
+        let units = PageUnits::new(&mut fonts);
+        let done = self.style_moved(&units);
+        self.font_units |= units.used.get();
+        drop(units);
+        drop(fonts);
+        if !done {
+            self.dirty = self.dirty.max(Dirty::Style);
+            self.restyle();
+        } else if self.dirty == Dirty::Layout {
+            self.collect_backgrounds();
+        }
     }
 
     pub(crate) fn match_context(&self) -> MatchContext {
@@ -723,6 +744,9 @@ impl Core {
 
     /// Brings styles and layout up to date.
     pub fn update(&mut self) {
+        if self.dirty < Dirty::Style && !self.motion.moved.is_empty() {
+            self.restyle();
+        }
         if self.dirty == Dirty::Clean {
             return;
         }

@@ -89,13 +89,13 @@ impl Lp {
             },
         }
     }
-    fn add(self, o: Lp) -> Lp {
+    pub(crate) fn add(self, o: Lp) -> Lp {
         match (&self, &o) {
             (Lp::Linear { px: a, pct: b }, Lp::Linear { px: c, pct: d }) => Lp::Linear { px: a + c, pct: b + d },
             _ => Lp::Expr(Rc::new(LpExpr::Add(self, o))),
         }
     }
-    fn scale(self, f: f32) -> Lp {
+    pub(crate) fn scale(self, f: f32) -> Lp {
         match self {
             Lp::Linear { px, pct } => Lp::Linear { px: px * f, pct: pct * f },
             e => Lp::Expr(Rc::new(LpExpr::Scale(e, f))),

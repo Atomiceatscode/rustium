@@ -338,6 +338,8 @@ pub struct TextStyle {
     /// Thumb and track.
     pub scrollbar_color: Option<(Color, Color)>,
     pub vars: Rc<HashMap<Rc<str>, Rc<[Token]>>>,
+    /// Properties that inherit and have no field here.
+    pub raw: crate::raw::Raw,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -430,6 +432,8 @@ pub enum Transform {
     Scale(f32, f32),
     Rotate(f32),
     Matrix([f32; 6]),
+    /// Part of the way from one list to another that does not fit it.
+    Mix(Rc<[Transform]>, Rc<[Transform]>, f32),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -547,6 +551,8 @@ pub struct ComputedStyle {
     pub grid_areas: Rc<[Vec<Rc<str>>]>,
     /// Row start, column start, row end, column end.
     pub grid_placement: [GridLine; 4],
+    /// Properties that do not inherit and have no field here.
+    pub raw: crate::raw::Raw,
 }
 
 impl Default for TextStyle {
@@ -597,6 +603,7 @@ impl Default for TextStyle {
             accent_color: None,
             scrollbar_color: None,
             vars: Rc::default(),
+            raw: Rc::default(),
         }
     }
 }
@@ -683,6 +690,7 @@ impl Default for ComputedStyle {
             grid_auto_flow_column: false,
             grid_areas: Rc::new([]),
             grid_placement: [LINE; 4],
+            raw: Rc::default(),
         }
     }
 }
@@ -695,6 +703,29 @@ impl ComputedStyle {
 
     pub fn text_mut(&mut self) -> &mut TextStyle {
         Rc::make_mut(&mut self.text)
+    }
+
+    /// Whether another style differs only in ways that leave the layout alone.
+    pub fn paints_only(&self, o: &ComputedStyle) -> bool {
+        let s = ComputedStyle {
+            opacity: o.opacity,
+            transform: o.transform.clone(),
+            transform_origin: o.transform_origin.clone(),
+            translate: o.translate.clone(),
+            rotate: o.rotate,
+            scale: o.scale,
+            background_color: o.background_color,
+            background: FillLayers { image: self.background.image.clone(), ..o.background.clone() },
+            box_shadow: o.box_shadow.clone(),
+            border_color: o.border_color,
+            border_radius: o.border_radius.clone(),
+            outline: o.outline,
+            outline_offset: o.outline_offset,
+            text_decoration_color: o.text_decoration_color,
+            raw: o.raw.clone(),
+            ..self.clone()
+        };
+        s == *o && self.is_transformed() == o.is_transformed()
     }
 
     /// Used border width: zero when the style is `none` or `hidden`.

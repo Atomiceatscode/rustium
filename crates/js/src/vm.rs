@@ -736,12 +736,16 @@ impl Vm {
         let Kind::Closure(c) = &self.heap[f].kind else { return Err(self.type_error("not a function")) };
         let env = c.env;
         let implicit = c.default_constructor;
+        if implicit && new_target.is_undefined() {
+            let n = self.function_name(f);
+            return Err(self.type_error(format!("Class constructor {n} cannot be invoked without 'new'")));
+        }
         let code = match &c.code {
             Some(c) => c.clone(),
             None => self.code_of(f)?,
         };
         let construct = !new_target.is_undefined();
-        if !construct && (implicit || matches!(code.kind, FuncKind::Constructor | FuncKind::DerivedConstructor)) {
+        if !construct && matches!(code.kind, FuncKind::Constructor | FuncKind::DerivedConstructor) {
             let n = self.function_name(f);
             return Err(self.type_error(format!("Class constructor {n} cannot be invoked without 'new'")));
         }

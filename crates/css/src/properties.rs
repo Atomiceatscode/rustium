@@ -27,14 +27,26 @@ pub fn supports(name: &str, value: &[Token]) -> bool {
     if value.iter().any(|t| matches!(t, Token::Function(f) if &**f == "var")) {
         return longhands(&name).is_some() || copy(&mut s, &parent, &name).is_some();
     }
-    apply(&mut s, &name, value, &ctx).is_some()
+    let motion = name.starts_with("animation") || name.starts_with("transition");
+    if motion && !name.contains("range") && !name.contains("trigger") {
+        return crate::raw::store(&mut s, &name, value, &ctx).is_some();
+    }
+    apply_known(&mut s, &name, value, &ctx).is_some()
 }
 
 /// Whether the engine does anything with a property.
 pub fn is_known(name: &str) -> bool {
-    let name = canonical_name(name);
+    thread_local! {
+        static KNOWN: std::cell::RefCell<std::collections::HashMap<Box<str>, bool>> = Default::default();
+    }
+    if let Some(k) = KNOWN.with(|m| m.borrow().get(name).copied()) {
+        return k;
+    }
+    let n = canonical_name(name);
     let s = ComputedStyle::default();
-    longhands(name).is_some() || copy(&mut s.clone(), &s, name).is_some()
+    let known = longhands(n).is_some() || copy(&mut s.clone(), &s, n).is_some();
+    KNOWN.with(|m| m.borrow_mut().insert(name.into(), known));
+    known
 }
 
 /// Longhands reset by a shorthand.
@@ -187,78 +199,119 @@ fn copy(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> Option<bool
     if copy_font_option(dst, src, name).is_some() {
         return Some(true);
     }
-    macro_rules! table {
-        (text { $($t:literal => $tf:ident,)* } own { $($b:literal => { $($bf:tt)+ },)* }) => {
-            match name {
+    copy_field(dst, src, name)
+}
+
+/// Copies any longhand.
+pub(crate) fn assign(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
+    if name.starts_with("--") {
+        let mut vars = (*dst.text.vars).clone();
+        match src.text.vars.get(name) {
+            Some(v) => vars.insert(name.into(), v.clone()),
+            None => vars.remove(name),
+        };
+        dst.text_mut().vars = Rc::new(vars);
+    } else if copy(dst, src, name).is_none() {
+        crate::raw::copy(dst, src, name);
+    }
+}
+/// Whether two styles have the same value for a longhand.
+pub(crate) fn same(a: &ComputedStyle, b: &ComputedStyle, name: &str) -> bool {
+    if name.starts_with("font-") && !NAMES.contains(&name) {
+        return a.text.font_options == b.text.font_options;
+    }
+    same_field(a, b, name).unwrap_or_else(|| a.raw(name) == b.raw(name))
+}
+pub(crate) fn longhands_of(name: &str) -> Option<&'static [&'static str]> {
+    longhands(name)
+}
+pub(crate) fn wide(s: &mut ComputedStyle, name: &str, kw: &str, ctx: &ApplyContext) -> Option<()> {
+    apply_wide_keyword(s, name, kw, ctx)
+}
+
+macro_rules! fields {
+    (text { $($t:literal => $tf:ident,)* } own { $($b:literal => { $($bf:tt)+ },)* }) => {
+        /// The longhands with a field in the computed style.
+        pub(crate) const NAMES: &[&str] = &[$($t,)* $($b,)*];
+
+        fn copy_field(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> Option<bool> {
+            Some(match name {
                 $($t => { dst.text_mut().$tf = src.text.$tf.clone(); true })*
                 $($b => { dst.$($bf)+ = src.$($bf)+.clone(); false })*
                 _ => return None,
-            }
-        };
+            })
+        }
+        fn same_field(a: &ComputedStyle, b: &ComputedStyle, name: &str) -> Option<bool> {
+            Some(match name {
+                $($t => a.text.$tf == b.text.$tf,)*
+                $($b => a.$($bf)+ == b.$($bf)+,)*
+                _ => return None,
+            })
+        }
+    };
+}
+fields! {
+    text {
+        "color" => color, "font-family" => font_family, "font-size" => font_size, "font-weight" => font_weight,
+        "font-style" => italic, "line-height" => line_height, "text-align" => text_align,
+        "text-indent" => text_indent, "text-transform" => text_transform, "white-space" => white_space,
+        "overflow-wrap" => overflow_wrap, "word-break" => word_break, "hyphens" => hyphens,
+        "text-wrap" => balance, "tab-size" => tab_size, "direction" => rtl, "letter-spacing" => letter_spacing, "word-spacing" => word_spacing,
+        "list-style-type" => list_style_type, "list-style-position" => list_style_inside,
+        "visibility" => visible, "cursor" => cursor, "pointer-events" => pointer_events,
+        "border-collapse" => border_collapse, "border-spacing" => border_spacing,
+        "caption-side" => caption_bottom,
+        "fill" => fill, "stroke" => stroke, "stroke-width" => stroke_width, "fill-opacity" => fill_opacity,
+        "stroke-opacity" => stroke_opacity, "fill-rule" => fill_even_odd, "stroke-linejoin" => stroke_round_join,
+        "accent-color" => accent_color, "user-select" => no_select, "scrollbar-color" => scrollbar_color, "text-shadow" => shadow, "quotes" => quotes, "color-scheme" => dark,
     }
-    Some(table! {
-        text {
-            "color" => color, "font-family" => font_family, "font-size" => font_size, "font-weight" => font_weight,
-            "font-style" => italic, "line-height" => line_height, "text-align" => text_align,
-            "text-indent" => text_indent, "text-transform" => text_transform, "white-space" => white_space,
-            "overflow-wrap" => overflow_wrap, "word-break" => word_break, "hyphens" => hyphens,
-            "text-wrap" => balance, "tab-size" => tab_size, "direction" => rtl, "letter-spacing" => letter_spacing, "word-spacing" => word_spacing,
-            "list-style-type" => list_style_type, "list-style-position" => list_style_inside,
-            "visibility" => visible, "cursor" => cursor, "pointer-events" => pointer_events,
-            "border-collapse" => border_collapse, "border-spacing" => border_spacing,
-            "caption-side" => caption_bottom,
-            "fill" => fill, "stroke" => stroke, "stroke-width" => stroke_width, "fill-opacity" => fill_opacity,
-            "stroke-opacity" => stroke_opacity, "fill-rule" => fill_even_odd, "stroke-linejoin" => stroke_round_join,
-            "accent-color" => accent_color, "user-select" => no_select, "scrollbar-color" => scrollbar_color, "text-shadow" => shadow, "quotes" => quotes, "color-scheme" => dark,
-        }
-        own {
-            "display" => { display }, "position" => { position }, "float" => { float }, "clear" => { clear },
-            "overflow-x" => { overflow_x }, "overflow-y" => { overflow_y }, "scrollbar-width" => { scrollbar_width },
-            "top" => { inset[0] }, "right" => { inset[1] }, "bottom" => { inset[2] }, "left" => { inset[3] },
-            "z-index" => { z_index }, "width" => { width }, "height" => { height }, "min-width" => { min_width },
-            "min-height" => { min_height }, "max-width" => { max_width }, "max-height" => { max_height },
-            "aspect-ratio" => { aspect_ratio }, "box-sizing" => { border_box },
-            "margin-top" => { margin[0] }, "margin-right" => { margin[1] },
-            "margin-bottom" => { margin[2] }, "margin-left" => { margin[3] },
-            "padding-top" => { padding[0] }, "padding-right" => { padding[1] },
-            "padding-bottom" => { padding[2] }, "padding-left" => { padding[3] },
-            "border-top-width" => { border_width[0] }, "border-right-width" => { border_width[1] },
-            "border-bottom-width" => { border_width[2] }, "border-left-width" => { border_width[3] },
-            "border-top-style" => { border_style[0] }, "border-right-style" => { border_style[1] },
-            "border-bottom-style" => { border_style[2] }, "border-left-style" => { border_style[3] },
-            "border-top-color" => { border_color[0] }, "border-right-color" => { border_color[1] },
-            "border-bottom-color" => { border_color[2] }, "border-left-color" => { border_color[3] },
-            "border-top-left-radius" => { border_radius[0] }, "border-top-right-radius" => { border_radius[1] },
-            "border-bottom-right-radius" => { border_radius[2] }, "border-bottom-left-radius" => { border_radius[3] },
-            "outline" => { outline }, "outline-offset" => { outline_offset }, "opacity" => { opacity },
-            "box-shadow" => { box_shadow }, "transform" => { transform },
-            "background-color" => { background_color }, "background-image" => { background.image },
-            "background-position" => { background.position }, "background-size" => { background.size },
-            "background-repeat" => { background.repeat }, "background-origin" => { background.origin },
-            "background-clip" => { background.clip }, "background-attachment" => { background.fixed },
-            "mask-image" => { mask.image }, "mask-position" => { mask.position }, "mask-size" => { mask.size },
-            "mask-repeat" => { mask.repeat }, "mask-origin" => { mask.origin }, "mask-clip" => { mask.clip },
-            "vertical-align" => { vertical_align }, "unicode-bidi" => { unicode_bidi }, "transform-origin" => { transform_origin },
-            "translate" => { translate }, "rotate" => { rotate }, "scale" => { scale },
-            "counter-reset" => { counter_reset }, "counter-increment" => { counter_increment },
-            "counter-set" => { counter_set },
-            "text-decoration-line" => { text_decoration }, "text-decoration-color" => { text_decoration_color },
-            "-webkit-line-clamp" => { line_clamp }, "-webkit-box-orient" => { legacy_box_vertical },
-            "text-overflow" => { text_overflow_ellipsis }, "content" => { content }, "object-fit" => { object_fit },
-            "appearance" => { appearance },
-            "table-layout" => { table_layout_fixed }, "flex-direction" => { flex_direction },
-            "flex-wrap" => { flex_wrap }, "flex-grow" => { flex_grow }, "flex-shrink" => { flex_shrink },
-            "flex-basis" => { flex_basis }, "order" => { order }, "justify-content" => { justify_content },
-            "align-items" => { align_items }, "align-content" => { align_content }, "align-self" => { align_self },
-            "justify-items" => { justify_items }, "justify-self" => { justify_self }, "row-gap" => { row_gap },
-            "column-gap" => { column_gap }, "grid-template-columns" => { grid_columns },
-            "grid-template-rows" => { grid_rows }, "grid-template-areas" => { grid_areas },
-            "grid-auto-columns" => { grid_auto_columns }, "grid-auto-rows" => { grid_auto_rows },
-            "grid-auto-flow" => { grid_auto_flow_column }, "grid-row-start" => { grid_placement[0] },
-            "grid-column-start" => { grid_placement[1] }, "grid-row-end" => { grid_placement[2] },
-            "grid-column-end" => { grid_placement[3] },
-        }
-    })
+    own {
+        "display" => { display }, "position" => { position }, "float" => { float }, "clear" => { clear },
+        "overflow-x" => { overflow_x }, "overflow-y" => { overflow_y }, "scrollbar-width" => { scrollbar_width },
+        "top" => { inset[0] }, "right" => { inset[1] }, "bottom" => { inset[2] }, "left" => { inset[3] },
+        "z-index" => { z_index }, "width" => { width }, "height" => { height }, "min-width" => { min_width },
+        "min-height" => { min_height }, "max-width" => { max_width }, "max-height" => { max_height },
+        "aspect-ratio" => { aspect_ratio }, "box-sizing" => { border_box },
+        "margin-top" => { margin[0] }, "margin-right" => { margin[1] },
+        "margin-bottom" => { margin[2] }, "margin-left" => { margin[3] },
+        "padding-top" => { padding[0] }, "padding-right" => { padding[1] },
+        "padding-bottom" => { padding[2] }, "padding-left" => { padding[3] },
+        "border-top-width" => { border_width[0] }, "border-right-width" => { border_width[1] },
+        "border-bottom-width" => { border_width[2] }, "border-left-width" => { border_width[3] },
+        "border-top-style" => { border_style[0] }, "border-right-style" => { border_style[1] },
+        "border-bottom-style" => { border_style[2] }, "border-left-style" => { border_style[3] },
+        "border-top-color" => { border_color[0] }, "border-right-color" => { border_color[1] },
+        "border-bottom-color" => { border_color[2] }, "border-left-color" => { border_color[3] },
+        "border-top-left-radius" => { border_radius[0] }, "border-top-right-radius" => { border_radius[1] },
+        "border-bottom-right-radius" => { border_radius[2] }, "border-bottom-left-radius" => { border_radius[3] },
+        "outline" => { outline }, "outline-offset" => { outline_offset }, "opacity" => { opacity },
+        "box-shadow" => { box_shadow }, "transform" => { transform },
+        "background-color" => { background_color }, "background-image" => { background.image },
+        "background-position" => { background.position }, "background-size" => { background.size },
+        "background-repeat" => { background.repeat }, "background-origin" => { background.origin },
+        "background-clip" => { background.clip }, "background-attachment" => { background.fixed },
+        "mask-image" => { mask.image }, "mask-position" => { mask.position }, "mask-size" => { mask.size },
+        "mask-repeat" => { mask.repeat }, "mask-origin" => { mask.origin }, "mask-clip" => { mask.clip },
+        "vertical-align" => { vertical_align }, "unicode-bidi" => { unicode_bidi }, "transform-origin" => { transform_origin },
+        "translate" => { translate }, "rotate" => { rotate }, "scale" => { scale },
+        "counter-reset" => { counter_reset }, "counter-increment" => { counter_increment },
+        "counter-set" => { counter_set },
+        "text-decoration-line" => { text_decoration }, "text-decoration-color" => { text_decoration_color },
+        "-webkit-line-clamp" => { line_clamp }, "-webkit-box-orient" => { legacy_box_vertical },
+        "text-overflow" => { text_overflow_ellipsis }, "content" => { content }, "object-fit" => { object_fit },
+        "appearance" => { appearance },
+        "table-layout" => { table_layout_fixed }, "flex-direction" => { flex_direction },
+        "flex-wrap" => { flex_wrap }, "flex-grow" => { flex_grow }, "flex-shrink" => { flex_shrink },
+        "flex-basis" => { flex_basis }, "order" => { order }, "justify-content" => { justify_content },
+        "align-items" => { align_items }, "align-content" => { align_content }, "align-self" => { align_self },
+        "justify-items" => { justify_items }, "justify-self" => { justify_self }, "row-gap" => { row_gap },
+        "column-gap" => { column_gap }, "grid-template-columns" => { grid_columns },
+        "grid-template-rows" => { grid_rows }, "grid-template-areas" => { grid_areas },
+        "grid-auto-columns" => { grid_auto_columns }, "grid-auto-rows" => { grid_auto_rows },
+        "grid-auto-flow" => { grid_auto_flow_column }, "grid-row-start" => { grid_placement[0] },
+        "grid-column-start" => { grid_placement[1] }, "grid-row-end" => { grid_placement[2] },
+        "grid-column-end" => { grid_placement[3] },
+    }
 }
 
 /// Applies `inherit`, `initial`, `unset` and `revert`. `revert` behaves like
@@ -279,7 +332,7 @@ fn apply_wide_keyword(s: &mut ComputedStyle, name: &str, kw: &str, ctx: &ApplyCo
         return Some(());
     }
     let initial = ComputedStyle::default();
-    let inherits = copy(s, &initial, name)?;
+    let Some(inherits) = copy(s, &initial, name) else { return crate::raw::apply_wide(s, name, kw, ctx) };
     if kw == "inherit" || (kw != "initial" && inherits) {
         copy(s, ctx.parent, name);
     }
@@ -289,13 +342,14 @@ fn apply_wide_keyword(s: &mut ComputedStyle, name: &str, kw: &str, ctx: &ApplyCo
 /// Applies one declaration. Returns `None`, leaving the style unchanged, if the
 /// property is unknown or the value is invalid.
 pub fn apply(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyContext) -> Option<()> {
-    let name = canonical_name(name);
-    if let [Token::Ident(kw)] = value {
-        let kw = kw.to_ascii_lowercase();
-        if matches!(kw.as_str(), "inherit" | "initial" | "unset" | "revert" | "revert-layer") {
-            return apply_wide_keyword(s, name, &kw, ctx);
-        }
-    }
+    let done = apply_known(s, name, value, ctx);
+    let mut plain = name.starts_with("outline") || (done.is_some() && matches!(value, [Token::Ident(k)] if k.eq_ignore_ascii_case("inherit")));
+    plain = plain || is_known(name);
+    if plain { done } else { done.or(crate::raw::store(s, name, value, ctx)) }
+}
+
+/// What the units in a value stand for.
+pub(crate) fn units_for(s: &ComputedStyle, name: &str, value: &[Token], ctx: &ApplyContext) -> Units {
     // Font-relative units in `font-size` itself refer to the parent.
     let of = if matches!(name, "font-size" | "font") { &ctx.parent.text } else { &s.text };
     let sizes = if value.iter().any(|t| matches!(t, Token::Dimension(_, u) if is_font_unit(u))) {
@@ -303,7 +357,7 @@ pub fn apply(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCont
     } else {
         FontSizes::fallback(of.font_size)
     };
-    let units = Units {
+    Units {
         em: of.font_size,
         font: sizes,
         rem: ctx.root_font_size,
@@ -314,7 +368,18 @@ pub fn apply(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCont
         },
         // `light-dark()` follows the element's own colour scheme.
         viewport: Viewport { dark: s.text.dark, ..ctx.viewport },
-    };
+    }
+}
+
+fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyContext) -> Option<()> {
+    let name = canonical_name(name);
+    if let [Token::Ident(kw)] = value {
+        let kw = kw.to_ascii_lowercase();
+        if matches!(kw.as_str(), "inherit" | "initial" | "unset" | "revert" | "revert-layer") {
+            return apply_wide_keyword(s, name, &kw, ctx);
+        }
+    }
+    let units = units_for(s, name, value, ctx);
     let mut c = Cur::new(value, units);
     let c = &mut c;
 

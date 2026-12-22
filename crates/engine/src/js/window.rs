@@ -70,13 +70,13 @@ impl Timers {
         }
         out.extend(self.frames.iter().chain(&self.idle).map(|f| f.1));
     }
-    fn now(&self) -> f64 {
+    pub fn now(&self) -> f64 {
         // Browsers show a tenth of a millisecond to pages that share their process.
         (self.start.elapsed().as_secs_f64() * 10_000.0).floor() / 10.0
     }
 }
 
-const FRAME: f64 = 1000.0 / 60.0;
+use crate::motion::FRAME;
 /// Code that runs longer than this is stopped.
 const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -92,6 +92,7 @@ pub(crate) fn next_wake(core: &Core) -> Option<Instant> {
         return Some(Instant::now());
     }
     let frame = (!t.frames.is_empty() || (t.watching && t.seen != core.generation)).then_some(t.last_frame + FRAME);
+    let frame = [frame, super::motion::wake(core)].into_iter().flatten().reduce(f64::min);
     let timer = t.list.iter().map(|t| t.due).reduce(f64::min);
     let due = match (frame, timer) {
         (Some(a), Some(b)) => a.min(b),
@@ -104,7 +105,7 @@ pub(crate) fn next_wake(core: &Core) -> Option<Instant> {
 pub(crate) fn is_busy(core: &Core, within: f64) -> bool {
     let t = &core.js.timers;
     let soon = t.now() + within;
-    !core.tasks.is_empty() || t.list.iter().any(|t| t.every.is_none() && t.due <= soon)
+    !core.tasks.is_empty() || core.motion.is_busy(within) || t.list.iter().any(|t| t.every.is_none() && t.due <= soon)
 }
 
 /// Marks the start of code that the event loop runs.
@@ -144,6 +145,9 @@ pub(crate) fn tick(vm: &mut Vm) {
         }
     }
     let time = now(vm);
+    if time - core(vm).motion.now >= FRAME - 1.0 {
+        super::motion::frame(vm, time);
+    }
     if time - js(vm).timers.last_frame >= FRAME - 1.0 {
         frame(vm, time);
     }

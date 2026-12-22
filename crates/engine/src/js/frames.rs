@@ -300,7 +300,8 @@ fn show(vm: &mut Vm, ctx: u32, load: Option<LoadId>, url: &Url, html: &Markup, i
     let document = core(vm).doc.create(NodeData::Document);
     let element = frames(vm).contexts[ctx as usize].element;
     let Some(outer) = core_of(vm, parent) else { return };
-    let bars = element.and_then(|n| outer.doc.attr(n, "scrolling").map(str::to_ascii_lowercase));
+    // All nodes are with the current realm.
+    let bars = element.and_then(|n| core_ref(vm).doc.attr(n, "scrolling").map(str::to_ascii_lowercase));
     let scripting = outer.scripting && allows("allow-scripts");
     let mut viewport = outer.viewport();
     if let Some(b) = core_of(vm, old).filter(|_| old != parent) {

@@ -199,7 +199,7 @@ impl Core {
 
 
     pub fn needs_update(&self) -> bool {
-        self.dirty != Dirty::Clean || self.canvas_changed
+        self.dirty != Dirty::Clean || self.canvas_changed || !self.motion.moved.is_empty()
     }
 
     pub(crate) fn link_at(&self, chain: &[NodeId]) -> Option<Url> {

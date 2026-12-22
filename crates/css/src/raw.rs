@@ -1,0 +1,159 @@
+//! Properties without a field in the computed style. Their values are kept
+//! as tokens, so that scripts and animations can still work with them.
+
+use crate::cssom::{self, info};
+use crate::parser::Declaration;
+use crate::properties::{apply, units_for, ApplyContext};
+use crate::style::ComputedStyle;
+use crate::tokenizer::{tokenize, Token};
+use crate::values::Cursor as Cur;
+use std::rc::Rc;
+
+/// Values by property. Few elements have more than a handful.
+pub type Raw = Rc<Vec<(&'static str, Rc<[Token]>)>>;
+
+const INHERITED: &[&str] = &[
+    "caret-animation", "caret-color", "caret-shape", "clip-rule", "color-interpolation", "color-interpolation-filters",
+    "color-rendering", "dominant-baseline", "dynamic-range-limit", "empty-cells", "font-language-override",
+    "font-optical-sizing", "font-palette", "font-size-adjust", "font-synthesis-small-caps", "font-synthesis-style",
+    "font-synthesis-weight", "font-variant-emoji", "forced-color-adjust", "hyphenate-character",
+    "hyphenate-limit-chars", "image-orientation", "image-rendering", "interactivity", "interpolate-size", "line-break",
+    "list-style-image", "marker-end", "marker-mid", "marker-start", "math-depth", "math-shift", "math-style",
+    "orphans", "paint-order", "print-color-adjust", "ruby-align", "ruby-overhang", "ruby-position", "shape-rendering",
+    "speak", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-miterlimit", "text-align-last",
+    "text-anchor", "text-autospace", "text-combine-upright", "text-decoration-skip-ink", "text-emphasis-color",
+    "text-emphasis-position", "text-emphasis-style", "text-justify", "text-orientation", "text-rendering",
+    "text-size-adjust", "text-spacing-trim", "text-underline-offset", "text-underline-position", "widows",
+    "writing-mode", "-webkit-border-horizontal-spacing", "-webkit-border-vertical-spacing", "-webkit-font-smoothing",
+    "-webkit-line-break", "-webkit-locale", "-webkit-rtl-ordering", "-webkit-tap-highlight-color",
+    "-webkit-text-fill-color", "-webkit-text-security", "-webkit-text-stroke-color", "-webkit-text-stroke-width",
+    "-webkit-user-modify", "-webkit-writing-mode",
+];
+
+fn find<'a>(raw: &'a Raw, name: &str) -> Option<&'a Rc<[Token]>> {
+    raw.iter().find(|r| r.0 == name).map(|r| &r.1)
+}
+fn place(raw: &mut Raw, name: &'static str, value: Option<Rc<[Token]>>) {
+    let at = raw.iter().position(|r| r.0 == name);
+    match (at, value) {
+        (None, None) => {}
+        (Some(i), None) => drop(Rc::make_mut(raw).remove(i)),
+        (Some(i), Some(v)) if raw[i].1 == v => {}
+        (Some(i), Some(v)) => Rc::make_mut(raw)[i].1 = v,
+        (None, Some(v)) => Rc::make_mut(raw).push((name, v)),
+    }
+}
+
+impl ComputedStyle {
+    /// The value of a property that has no field, if it is not the initial one.
+    pub fn raw(&self, name: &str) -> Option<&Rc<[Token]>> {
+        find(&self.raw, name).or_else(|| find(&self.text.raw, name))
+    }
+    pub(crate) fn set_raw(&mut self, name: &'static str, value: Option<Rc<[Token]>>) {
+        if !INHERITED.contains(&name) {
+            place(&mut self.raw, name, value);
+        } else if find(&self.text.raw, name) != value.as_ref() {
+            place(&mut self.text_mut().raw, name, value);
+        }
+    }
+}
+
+/// Copies a property without a field. Returns whether it is one.
+pub fn copy(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
+    let Some(i) = info(cssom::canonical(name)).filter(|i| i.longhands.len() < 2) else { return false };
+    dst.set_raw(i.name, src.raw(i.name).cloned());
+    true
+}
+
+/// `inherit`, `initial` and the like.
+pub fn apply_wide(s: &mut ComputedStyle, name: &str, kw: &str, ctx: &ApplyContext) -> Option<()> {
+    let i = info(cssom::canonical(name))?;
+    if i.longhands.len() > 1 {
+        i.longhands.iter().for_each(|l| {
+            crate::properties::wide(s, l, kw, ctx);
+        });
+        return Some(());
+    }
+    let from_parent = kw == "inherit" || (kw != "initial" && INHERITED.contains(&i.name));
+    let v = if from_parent { ctx.parent.raw(i.name).cloned() } else { None };
+    s.set_raw(i.name, v);
+    Some(())
+}
+
+/// Keeps the value of a property without a field.
+pub fn store(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyContext) -> Option<()> {
+    let i = info(cssom::canonical(name))?;
+    if i.longhands.len() > 1 {
+        let parts = cssom::expand(i.name, value);
+        if let [(only, _)] = &parts[..] {
+            if *only == i.name {
+                return None;
+            }
+        }
+        for (l, v) in parts {
+            apply(s, l, &tokenize(&v), ctx);
+        }
+        return Some(());
+    }
+    if !cssom::plausible(i.name, value) {
+        return None;
+    }
+    let value = settle(s, i.name, value, ctx);
+    let initial = cssom::token_text(&value) == i.initial;
+    s.set_raw(i.name, Some(value).filter(|_| !initial));
+    Some(())
+}
+
+/// Makes lengths absolute, and colours plain.
+fn settle(s: &ComputedStyle, name: &str, value: &[Token], ctx: &ApplyContext) -> Rc<[Token]> {
+    if name.starts_with("animation") || name.starts_with("transition") {
+        return value.into();
+    }
+    let relative = |t: &Token| matches!(t, Token::Dimension(..) | Token::Function(_));
+    let color = name.ends_with("-color");
+    if !color && !value.iter().any(relative) {
+        return value.into();
+    }
+    let units = units_for(s, name, value, ctx);
+    if color {
+        let mut c = Cur::new(value, units);
+        if let Some(Some(v)) = c.color().filter(|_| c.done()) {
+            return tokenize(&cssom::color(v)).into();
+        }
+        return value.into();
+    }
+    if matches!(value.first(), Some(Token::Function(f)) if matches!(&**f, "calc" | "min" | "max" | "clamp")) {
+        let mut c = Cur::new(value, units);
+        if let Some(v) = c.lp().filter(|_| c.done()) {
+            return tokenize(&cssom::lp(&v)).into();
+        }
+    }
+    value
+        .iter()
+        .map(|t| match t {
+            Token::Dimension(v, u) if u.eq_ignore_ascii_case("ms") => Token::Dimension(v / 1000.0, "s".into()),
+            Token::Dimension(..) => match Cur::new(std::slice::from_ref(t), units).length() {
+                Some(px) => Token::Dimension(px, "px".into()),
+                None => t.clone(),
+            },
+            t => t.clone(),
+        })
+        .collect()
+}
+
+/// The longhands of shorthands that are common enough to take apart once,
+/// when a style sheet is read.
+pub fn take_apart(d: Declaration) -> Vec<Declaration> {
+    let motion = matches!(&*d.name, "transition" | "animation" | "-webkit-transition" | "-webkit-animation");
+    if !motion || d.value.iter().any(|t| matches!(t, Token::Function(f) if &**f == "var")) {
+        return vec![d];
+    }
+    let name = cssom::canonical(&d.name);
+    if !cssom::accepts(name, &d.value) {
+        return Vec::new();
+    }
+    cssom::expand(name, &d.value)
+        .into_iter()
+        .map(|(l, v)| Declaration { name: l.into(), value: tokenize(&v).into(), important: d.important })
+        .collect()
+}

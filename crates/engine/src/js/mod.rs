@@ -9,6 +9,7 @@ mod event;
 pub(crate) mod frames;
 mod geometry;
 mod html;
+pub(crate) mod motion;
 mod node;
 pub(crate) mod range;
 mod window;
@@ -574,6 +575,7 @@ const BOOT: &str = concat!(
     include_str!("boot/2-canvas.js"),
     include_str!("boot/3-dom.js"),
     include_str!("boot/4-svg.js"),
+    include_str!("boot/5-animation.js"),
 );
 
 /// Gives a new world the interfaces of the web.
@@ -646,6 +648,7 @@ pub(crate) fn install(vm: &mut Vm) {
     css::natives(vm, natives);
     geometry::natives(vm, natives);
     canvas::natives(vm, natives);
+    motion::natives(vm, natives);
     match vm.run_internal(BOOT, "internal:boot.js") {
         Ok(boot) => {
             let g = Value::Obj(vm.global);

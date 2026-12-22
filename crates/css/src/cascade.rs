@@ -67,6 +67,33 @@ struct Rules {
     parts: Vec<u32>,
 }
 
+/// Changes styles as time passes.
+pub trait Animator {
+    /// The style of an element, given the one that it has without animations.
+    /// `important` tells which properties animations must leave alone.
+    fn style(
+        &self,
+        element: (NodeId, Option<PseudoElement>),
+        style: ComputedStyle,
+        important: &dyn Fn(&str) -> bool,
+        apply: crate::animate::Apply,
+    ) -> ComputedStyle;
+    /// The element is not shown.
+    fn hidden(&self, element: NodeId);
+}
+
+/// The frames of a `@keyframes` rule.
+pub type KeyframeList = Rc<[(f32, Rc<[Declaration]>)]>;
+
+/// How much the restyling of some elements has changed.
+pub enum Change {
+    /// Styles that make no difference to the layout, by address.
+    Paint(HashMap<*const ComputedStyle, Rc<ComputedStyle>>),
+    Layout,
+    /// Everything must be styled again.
+    All,
+}
+
 /// The rules of the browser, a document and its shadow trees.
 pub struct Stylist {
     ua: Rules,
@@ -74,6 +101,7 @@ pub struct Stylist {
     /// By shadow root. Trees with the same sheets share their rules.
     shadows: HashMap<NodeId, Rc<Rules>>,
     viewport: Viewport,
+    pub keyframes: HashMap<Rc<str>, KeyframeList>,
 }
 
 #[derive(Default)]
@@ -146,12 +174,23 @@ impl Stylist {
         if quirks {
             ua.add(&QUIRKS.with(Rc::clone), ORIGIN_UA, &HashMap::new(), &viewport);
         }
-        Stylist { ua, author: Rules::author(author, &viewport), shadows: HashMap::new(), viewport }
+        let mut s = Stylist { ua, author: Rules::author(author, &viewport), shadows: HashMap::new(), viewport, keyframes: HashMap::new() };
+        s.add_keyframes(author);
+        s
+    }
+
+    fn add_keyframes(&mut self, sheets: &[Rc<Stylesheet>]) {
+        for k in sheets.iter().flat_map(|s| &s.keyframes) {
+            if k.media.iter().all(|m| media::matches(m, &self.viewport)) {
+                self.keyframes.insert(k.name.clone(), k.frames.clone());
+            }
+        }
     }
 
     /// Gives a set of shadow trees with the same sheets their rules.
     pub fn set_shadow_sheets(&mut self, roots: &[NodeId], sheets: &[Rc<Stylesheet>]) {
         let rules = Rc::new(Rules::author(sheets, &self.viewport));
+        self.add_keyframes(sheets);
         self.shadows.extend(roots.iter().map(|&r| (r, rules.clone())));
     }
 
@@ -321,10 +360,16 @@ impl Stylist {
         ctx: &MatchContext,
         fonts: &dyn FontUnits,
     ) -> ComputedStyle {
-        self.compute(doc, n, pseudo, parent, root_size, false, ctx, fonts)
+        self.compute(doc, n, pseudo, parent, root_size, false, ctx, fonts, None)
     }
 
-    pub fn style_document(&self, doc: &Document, ctx: &MatchContext, fonts: &dyn FontUnits) -> StyleTree {
+    pub fn style_document(
+        &self,
+        doc: &Document,
+        ctx: &MatchContext,
+        fonts: &dyn FontUnits,
+        anim: Option<&dyn Animator>,
+    ) -> StyleTree {
         let mut tree = StyleTree { styles: vec![None; doc.len()], ..Default::default() };
         let Some(root) = doc.document_element() else { return tree };
         let initial = ComputedStyle::default();
@@ -333,10 +378,42 @@ impl Stylist {
         // Depth-first without recursion, so deep documents cannot overflow the stack.
         let mut stack = vec![(root, None::<Rc<ComputedStyle>>)];
         while let Some((n, parent)) = stack.pop() {
+            let is_root = parent.is_none();
+            let Some(style) = self.visit(doc, n, parent, root_size, bars, ctx, fonts, anim, &mut tree) else { continue };
+            if is_root {
+                root_size = style.text.font_size;
+            }
+            for &c in doc.flat_children(n).iter().rev() {
+                if doc.element(c).is_some() {
+                    stack.push((c, Some(style.clone())));
+                }
+            }
+        }
+        tree.propagate_to_viewport(doc, root);
+        tree
+    }
+
+    /// Styles an element and its pseudo-elements. Returns nothing if it is
+    /// not displayed.
+    #[allow(clippy::too_many_arguments)]
+    fn visit(
+        &self,
+        doc: &Document,
+        n: NodeId,
+        parent: Option<Rc<ComputedStyle>>,
+        mut root_size: f32,
+        bars: bool,
+        ctx: &MatchContext,
+        fonts: &dyn FontUnits,
+        anim: Option<&dyn Animator>,
+        tree: &mut StyleTree,
+    ) -> Option<Rc<ComputedStyle>> {
+        {
+            let initial = ComputedStyle::default();
             let parent_style = parent.as_deref().unwrap_or(&initial);
-            let mut style = self.compute(doc, n, None, parent_style, root_size, parent.is_none(), ctx, fonts);
+            let mut style = self.compute(doc, n, None, parent_style, root_size, parent.is_none(), ctx, fonts, anim);
             if bars && (style.is_scroll_container() || parent.is_none() || doc.is_html(n, "body")) {
-                let part = |p| self.compute(doc, n, Some(p), &style, root_size, false, ctx, fonts);
+                let part = |p| self.compute(doc, n, Some(p), &style, root_size, false, ctx, fonts, None);
                 let bar = part(PseudoElement::Scrollbar);
                 // Rules that say nothing about the size leave the usual bar.
                 let given = [&bar.width, &bar.height].into_iter().find_map(|s| match s {
@@ -355,31 +432,88 @@ impl Stylist {
             }
             if style.display == Display::None {
                 tree.styles[n.0 as usize] = Some(style);
-                continue;
+                if let Some(a) = anim {
+                    a.hidden(n);
+                }
+                return None;
             }
             for p in [PseudoElement::Before, PseudoElement::After] {
-                let ps = self.compute(doc, n, Some(p), &style, root_size, false, ctx, fonts);
+                let ps = self.compute(doc, n, Some(p), &style, root_size, false, ctx, fonts, anim);
                 if ps.content.is_some() && ps.display != Display::None {
                     tree.pseudo.insert((n, p), Rc::new(ps));
                 }
             }
             if style.display == Display::ListItem {
-                let ps = self.compute(doc, n, Some(PseudoElement::Marker), &style, root_size, false, ctx, fonts);
+                let ps = self.compute(doc, n, Some(PseudoElement::Marker), &style, root_size, false, ctx, fonts, anim);
                 tree.pseudo.insert((n, PseudoElement::Marker), Rc::new(ps));
             }
             if doc.is_html(n, "input") || doc.is_html(n, "textarea") {
-                let ps = self.compute(doc, n, Some(PseudoElement::Placeholder), &style, root_size, false, ctx, fonts);
+                let ps = self.compute(doc, n, Some(PseudoElement::Placeholder), &style, root_size, false, ctx, fonts, None);
                 tree.pseudo.insert((n, PseudoElement::Placeholder), Rc::new(ps));
             }
-            for &c in doc.flat_children(n).iter().rev() {
-                if doc.element(c).is_some() {
-                    stack.push((c, Some(style.clone())));
+            tree.styles[n.0 as usize] = Some(style.clone());
+            Some(style)
+        }
+    }
+
+    /// Styles some elements again whose animations have moved on, and
+    /// whatever inherits from them.
+    pub fn restyle(
+        &self,
+        tree: &mut StyleTree,
+        doc: &Document,
+        elements: &[NodeId],
+        ctx: &MatchContext,
+        fonts: &dyn FontUnits,
+        anim: &dyn Animator,
+    ) -> Change {
+        const PARTS: [PseudoElement; 3] = [PseudoElement::Before, PseudoElement::After, PseudoElement::Marker];
+        let Some(root) = doc.document_element() else { return Change::All };
+        if tree.styles.len() < doc.len() || elements.iter().any(|&n| tree.own.iter().any(|o| o.0 == n)) {
+            return Change::All;
+        }
+        let root_size = tree.get(root).map_or(16.0, |r| r.text.font_size);
+        let bars = self.has_scrollbar_rules();
+        let mut swaps = HashMap::new();
+        let mut layout = false;
+        let mut done: std::collections::HashSet<NodeId> = Default::default();
+        let mut stack: Vec<NodeId> = elements.to_vec();
+        while let Some(n) = stack.pop() {
+            let Some(old) = tree.styles.get(n.0 as usize).cloned().flatten() else { continue };
+            let Some(parent) = doc.flat_parent(n).and_then(|p| tree.computed(p)).cloned() else { continue };
+            if !done.insert(n) && !elements.contains(&n) {
+                continue;
+            }
+            let parts = PARTS.map(|p| tree.pseudo.remove(&(n, p)));
+            let shown = self.visit(doc, n, Some(parent), root_size, bars, ctx, fonts, Some(anim), tree);
+            let new = tree.styles[n.0 as usize].clone().expect("the element was just styled");
+            if shown.is_none() || old.display == Display::None {
+                return Change::All;
+            }
+            let mut pairs = vec![(old.clone(), new.clone())];
+            for (p, old) in PARTS.into_iter().zip(parts) {
+                match (old, tree.pseudo.get(&(n, p))) {
+                    (Some(o), Some(new)) => pairs.push((o, new.clone())),
+                    (None, None) => {}
+                    _ => layout = true,
                 }
             }
-            tree.styles[n.0 as usize] = Some(style);
+            for (o, new) in pairs {
+                if *o == *new {
+                    // The boxes keep the style that they have.
+                    swaps.insert(Rc::as_ptr(&o), new);
+                } else if o.paints_only(&new) {
+                    swaps.insert(Rc::as_ptr(&o), new);
+                } else {
+                    layout = true;
+                }
+            }
+            if old.text != new.text {
+                layout = true;
+                stack.extend(doc.flat_children(n).iter().copied().filter(|&c| doc.element(c).is_some()));
+            }
         }
-        tree.propagate_to_viewport(doc, root);
-        tree
+        if layout { Change::Layout } else { Change::Paint(swaps) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -393,6 +527,7 @@ impl Stylist {
         is_root: bool,
         ctx: &MatchContext,
         fonts: &dyn FontUnits,
+        anim: Option<&dyn Animator>,
     ) -> ComputedStyle {
         let e = doc.element(n).expect("only elements are styled");
         let mut matched = self.collect(doc, n, pseudo, ctx);
@@ -432,7 +567,15 @@ impl Stylist {
                 s.text_mut().locale = locale;
             }
         }
-        self.apply_all(&mut s, &decls, &ApplyContext { parent, root_font_size: root_size, viewport: self.viewport, fonts });
+        let cx = ApplyContext { parent, root_font_size: root_size, viewport: self.viewport, fonts };
+        self.apply_all(&mut s, &decls, &cx);
+        if let Some(a) = anim.filter(|_| pseudo.is_none() || pseudo == Some(PseudoElement::Marker) || s.content.is_some()) {
+            let rtl = ComputedStyle::default();
+            let important = |name: &str| {
+                decls.iter().filter(|d| d.important).any(|d| crate::animate::targets(&d.name, &rtl).iter().any(|t| **t == *name))
+            };
+            s = a.style((n, pseudo), s, &important, &|s, d| self.apply_all(s, d, &cx));
+        }
         adjust(&mut s, parent, is_root);
         if s.appearance != Appearance::None {
             s.restyled = matched.iter().any(|(k, l)| {
@@ -655,7 +798,7 @@ mod tests {
     fn style(html: &str, css: &str, id: &str) -> ComputedStyle {
         let doc = rustium_html::parse(html, false);
         let stylist = Stylist::new(&[Rc::new(Stylesheet::parse(css))], Viewport::default(), false);
-        let tree = stylist.style_document(&doc, &MatchContext::default(), &NoFonts);
+        let tree = stylist.style_document(&doc, &MatchContext::default(), &NoFonts, None);
         let n = doc.descendants(Document::ROOT).find(|&n| doc.attr(n, "id") == Some(id)).unwrap();
         (**tree.get(n).unwrap()).clone()
     }
