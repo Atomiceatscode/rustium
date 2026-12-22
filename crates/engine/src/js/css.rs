@@ -449,7 +449,8 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let (source, href, media) = (s.source.to_string(), s.href.clone(), s.media_text.clone());
             let (owner, disabled, imports) = (s.owner, s.disabled, s.imports.clone());
             let base = s.base.origin();
-            let own = core(vm).origin.clone();
+            // Sheets written in the page itself are always its own.
+            let readable = s.href.is_none() || base == core(vm).origin;
             let imports = imports.into_iter().map(|i| Value::Num(i as f64)).collect();
             let v = vec![
                 vm.new_str(source),
@@ -458,7 +459,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 wrap_opt(vm, owner),
                 Value::Bool(disabled),
                 Value::Obj(vm.new_array(imports)),
-                Value::Bool(base == own),
+                Value::Bool(readable),
             ];
             Ok(Value::Obj(vm.new_array(v)))
         }),

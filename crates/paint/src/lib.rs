@@ -1494,15 +1494,24 @@ fn gradient_paint(image: &Image, r: &Rect, m: &Matrix) -> Option<GradientPaint> 
                 .then(Matrix([dx * length, dy * length, -dy * length, dx * length, 0.0, 0.0]));
             Some(GradientPaint::new(GradientShape::Linear, to_device.invert()?, stops, length, *repeating))
         }
-        Image::Radial { circle, center, stops, repeating } => {
+        Image::Radial { circle, extent, center, stops, repeating } => {
             let (gx, gy) = (r.x0 + center.0.resolve(r.w()), r.y0 + center.1.resolve(r.h()));
             let (far_x, far_y) = ((gx - r.x0).max(r.x1 - gx), (gy - r.y0).max(r.y1 - gy));
-            // Farthest corner: ellipses keep the farthest-side aspect ratio.
-            let (rx, ry) = if *circle {
-                let d = far_x.hypot(far_y);
-                (d, d)
-            } else {
-                (far_x * std::f32::consts::SQRT_2, far_y * std::f32::consts::SQRT_2)
+            let near = |a: f32, b: f32| a.abs().min(b.abs());
+            let (near_x, near_y) = (near(gx - r.x0, r.x1 - gx), near(gy - r.y0, r.y1 - gy));
+            let round = |d: f32| (d, d);
+            // Ellipses to a corner have the aspect ratio of those to the sides.
+            let corner = std::f32::consts::SQRT_2;
+            let (rx, ry) = match extent {
+                Extent::Size(x, y) => (x.resolve(r.w()), y.resolve(r.h())),
+                Extent::ClosestSide if *circle => round(near_x.min(near_y)),
+                Extent::ClosestSide => (near_x, near_y),
+                Extent::FarthestSide if *circle => round(far_x.max(far_y)),
+                Extent::FarthestSide => (far_x, far_y),
+                Extent::ClosestCorner if *circle => round(near_x.hypot(near_y)),
+                Extent::ClosestCorner => (near_x * corner, near_y * corner),
+                Extent::FarthestCorner if *circle => round(far_x.hypot(far_y)),
+                Extent::FarthestCorner => (far_x * corner, far_y * corner),
             };
             let to_device = m.then(Matrix::translate(gx, gy)).then(Matrix::scale(rx.max(0.01), ry.max(0.01)));
             Some(GradientPaint::new(GradientShape::Radial, to_device.invert()?, stops, rx, *repeating))

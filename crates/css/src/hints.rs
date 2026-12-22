@@ -23,6 +23,10 @@ pub fn svg_presentation_attributes(e: &Element) -> Vec<Declaration> {
             }
         }
     }
+    if e.name != "svg" {
+        // Elements without a CSS box turn around the corner of the viewport.
+        css.push_str("transform-origin:0 0;");
+    }
     parse_declarations(&css)
 }
 
@@ -61,7 +65,7 @@ pub fn presentational_hints(doc: &Document, n: NodeId, e: &Element) -> Vec<Decla
             dimension("height", "height");
         }
         "tr" | "thead" | "tbody" | "tfoot" => dimension("height", "height"),
-        "img" | "iframe" | "video" | "canvas" | "object" | "embed" | "svg" | "source" => {
+        "img" | "iframe" | "video" | "object" | "embed" | "svg" | "source" => {
             dimension("width", "width");
             dimension("height", "height");
         }

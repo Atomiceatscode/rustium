@@ -603,10 +603,16 @@ impl Renderer<'_> {
         if style.display == rustium_css::style::Display::None || style.opacity <= 0.0 {
             return;
         }
-        let m = match e.attr("transform") {
-            Some(t) => m.then(transform(t)),
-            None => *m,
-        };
+        // The property takes the place of the attribute.
+        let mut m = *m;
+        let moved = style.translate.is_some() || style.rotate.is_some() || style.scale.is_some();
+        if moved || !style.transform.is_empty() {
+            let (w, h) = self.viewport;
+            m = m.then(crate::transform_matrix(&style, Rect::new(0.0, 0.0, w, h)));
+        }
+        if let Some(t) = e.attr("transform").filter(|_| style.transform.is_empty()) {
+            m = m.then(transform(t));
+        }
         let get = |name: &str| self.coordinate(e, name).unwrap_or(0.0);
         let mut shape = Outline { lines: Vec::new(), tolerance: 1.0 / m.mean_scale().max(1e-6) };
         let ellipse = |shape: &mut Outline, cx: f32, cy: f32, rx: f32, ry: f32| {

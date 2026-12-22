@@ -349,12 +349,24 @@ pub struct ColorStop {
     pub at: Option<(f32, f32)>,
 }
 
+/// How far a radial gradient reaches.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub enum Extent {
+    ClosestSide,
+    ClosestCorner,
+    FarthestSide,
+    #[default]
+    FarthestCorner,
+    /// The radii.
+    Size(Lp, Lp),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Image {
     None,
     Url(Rc<str>),
     Linear { corner: Option<(f32, f32)>, angle: f32, stops: Rc<[ColorStop]>, repeating: bool },
-    Radial { circle: bool, center: (Lp, Lp), stops: Rc<[ColorStop]>, repeating: bool },
+    Radial { circle: bool, extent: Extent, center: (Lp, Lp), stops: Rc<[ColorStop]>, repeating: bool },
 }
 
 #[derive(Clone, Debug, PartialEq)]

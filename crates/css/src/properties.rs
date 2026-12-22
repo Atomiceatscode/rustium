@@ -1712,23 +1712,41 @@ fn linear_gradient(c: &mut Cur, repeating: bool) -> Option<Image> {
 
 fn radial_gradient(c: &mut Cur, repeating: bool) -> Option<Image> {
     let mut circle = false;
+    let mut ellipse = false;
+    let mut extent = Extent::default();
     let mut center = (Lp::pct(0.5), Lp::pct(0.5));
     let start = c.i;
     if c.color().is_none() {
-        // Explicit sizes and extent keywords are read but drawn as farthest-corner.
         while !c.eat(&Token::Comma) {
             if c.eat_ident("circle") {
                 circle = true;
+            } else if c.eat_ident("ellipse") {
+                ellipse = true;
             } else if c.eat_ident("at") {
                 center = position(c)?;
+            } else if let Some(x) = c.lp() {
+                extent = match c.lp() {
+                    Some(y) if !circle => Extent::Size(x, y),
+                    None if !ellipse => {
+                        circle = true;
+                        Extent::Size(x.clone(), x)
+                    }
+                    _ => return None,
+                };
             } else {
-                c.lp().map(drop).or_else(|| c.ident().map(drop))?;
+                extent = match c.ident()?.to_ascii_lowercase().as_str() {
+                    "closest-side" => Extent::ClosestSide,
+                    "closest-corner" => Extent::ClosestCorner,
+                    "farthest-side" => Extent::FarthestSide,
+                    "farthest-corner" => Extent::FarthestCorner,
+                    _ => return None,
+                };
             }
         }
     } else {
         c.i = start;
     }
-    Some(Image::Radial { circle, center, stops: color_stops(c)?, repeating })
+    Some(Image::Radial { circle, extent, center, stops: color_stops(c)?, repeating })
 }
 
 fn color_stops(c: &mut Cur) -> Option<Rc<[ColorStop]>> {

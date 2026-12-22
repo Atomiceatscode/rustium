@@ -1132,10 +1132,19 @@ fn image(i: &Image, current: Color) -> String {
             };
             format!("{}linear-gradient({to}{})", if *repeating { "repeating-" } else { "" }, stops(s))
         }
-        Image::Radial { circle, center, stops: s, repeating } => {
+        Image::Radial { circle, extent, center, stops: s, repeating } => {
             let middle = *center == (Lp::pct(0.5), Lp::pct(0.5));
             let at = if middle { String::new() } else { format!("at {} {}", lp(&center.0), lp(&center.1)) };
-            let shape = [if *circle { "circle" } else { "" }, &at].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>();
+            let size = match extent {
+                Extent::ClosestSide => "closest-side".to_string(),
+                Extent::ClosestCorner => "closest-corner".to_string(),
+                Extent::FarthestSide => "farthest-side".to_string(),
+                Extent::FarthestCorner => String::new(),
+                Extent::Size(x, _) if *circle => lp(x),
+                Extent::Size(x, y) => format!("{} {}", lp(x), lp(y)),
+            };
+            let named = *circle && !matches!(extent, Extent::Size(..));
+            let shape = [if named { "circle" } else { "" }, &size, &at].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>();
             let shape = if shape.is_empty() { String::new() } else { shape.join(" ") + ", " };
             format!("{}radial-gradient({shape}{})", if *repeating { "repeating-" } else { "" }, stops(s))
         }
