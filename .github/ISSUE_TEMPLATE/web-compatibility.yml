@@ -1,0 +1,25 @@
+name: Website looks or behaves wrong
+description: A page that works in other browsers but not in Rustium
+labels: [web-compat]
+body:
+  - type: input
+    id: url
+    attributes: { label: Address, placeholder: "https://example.com/page" }
+    validations: { required: true }
+  - type: textarea
+    id: actual
+    attributes: { label: What happens, description: "Screenshots help. Drag them into this field." }
+    validations: { required: true }
+  - type: textarea
+    id: expected
+    attributes: { label: What another browser does }
+    validations: { required: true }
+  - type: textarea
+    id: console
+    attributes:
+      label: Console messages
+      description: "Output of: rustium --headless --enable-logging ADDRESS"
+      render: text
+  - type: input
+    id: commit
+    attributes: { label: Commit, description: "Output of: git rev-parse --short HEAD" }

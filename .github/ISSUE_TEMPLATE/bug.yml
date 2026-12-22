@@ -1,0 +1,22 @@
+name: Bug
+description: A crash, a freeze or a fault in the browser itself
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes: { label: What happened, description: "What did you expect instead?" }
+    validations: { required: true }
+  - type: textarea
+    id: steps
+    attributes: { label: Steps to reproduce, placeholder: "1. Open…\n2. Click…" }
+    validations: { required: true }
+  - type: textarea
+    id: page
+    attributes: { label: Smallest page that shows it, description: "If you can make one.", render: html }
+  - type: textarea
+    id: output
+    attributes: { label: Output, description: "The panic message, if there is one.", render: text }
+  - type: input
+    id: system
+    attributes: { label: System and commit, placeholder: "Windows 11, 1a2b3c4" }
+    validations: { required: true }

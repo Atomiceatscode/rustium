@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Build and test (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - run: cargo test --release --locked
+      - name: Render a page
+        shell: bash
+        run: |
+          ./target/release/rustium.exe --headless --timeout=10000 --window-size=1240,700 --screenshot=demo.png examples/demo.html
+          test -s demo.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: demo
+          path: demo.png

@@ -1,8 +1,8 @@
 //! Networking: fetching `http`, `https`, `file`, `data` and `about` URLs.
 //!
 //! The client is blocking and can be shared between threads. It speaks
-//! HTTP/1.1 (RFC 9112) with keep-alive; HTTP/2, HTTP/3, an HTTP cache, HSTS
-//! and CORS are not implemented.
+//! HTTP/1.1 (RFC 9112) with keep-alive; HTTP/2, HTTP/3, an HTTP cache and HSTS
+//! are not implemented. Cross-origin checks are up to the caller.
 
 pub mod blobs;
 mod cookies;

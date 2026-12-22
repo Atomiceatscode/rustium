@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 590" width="800" height="590" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="Share of conformance tests passed, by area">
+<text x="0" y="18" font-size="16" font-weight="600" fill="#f0f6fc">Conformance tests passed</text>
+<text x="0" y="38" font-size="12.5" fill="#9198a1">Share of checks passed, by area. December 2026</text>
+<path d="M232.5 58V556" stroke="#3d444d"/>
+<text x="232.5" y="574" font-size="11.5" text-anchor="middle" fill="#9198a1">0%</text>
+<path d="M357.5 58V556" stroke="#3d444d"/>
+<text x="357.5" y="574" font-size="11.5" text-anchor="middle" fill="#9198a1">25%</text>
+<path d="M482.5 58V556" stroke="#3d444d"/>
+<text x="482.5" y="574" font-size="11.5" text-anchor="middle" fill="#9198a1">50%</text>
+<path d="M607.5 58V556" stroke="#3d444d"/>
+<text x="607.5" y="574" font-size="11.5" text-anchor="middle" fill="#9198a1">75%</text>
+<path d="M732.5 58V556" stroke="#3d444d"/>
+<text x="732.5" y="574" font-size="11.5" text-anchor="middle" fill="#9198a1">100%</text>
+<text x="220" y="77" font-size="13" text-anchor="end" fill="#f0f6fc">URL parsing (urltestdata)</text>
+<path d="M232 66h496.0a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-496.0z" fill="#f0692b"/>
+<text x="740.0" y="77" font-size="12.5" fill="#f0f6fc">100%</text>
+<text x="220" y="103" font-size="13" text-anchor="end" fill="#f0f6fc">HTML tokenizer (html5lib)</text>
+<path d="M232 92h496.0a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-496.0z" fill="#f0692b"/>
+<text x="740.0" y="103" font-size="12.5" fill="#f0f6fc">100%</text>
+<text x="220" y="129" font-size="13" text-anchor="end" fill="#f0f6fc">HTML tree construction</text>
+<path d="M232 118h496.0a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-496.0z" fill="#f0692b"/>
+<text x="740.0" y="129" font-size="12.5" fill="#f0f6fc">100%</text>
+<text x="220" y="155" font-size="13" text-anchor="end" fill="#f0f6fc">JavaScript: language</text>
+<path d="M232 144h486.8a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-486.8z" fill="#f0692b"/>
+<text x="730.8" y="155" font-size="12.5" fill="#f0f6fc">98.1%</text>
+<text x="220" y="181" font-size="13" text-anchor="end" fill="#f0f6fc">HTML elements in the DOM</text>
+<path d="M232 170h458.0a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-458.0z" fill="#f0692b"/>
+<text x="702.0" y="181" font-size="12.5" fill="#f0f6fc">92.4%</text>
+<text x="220" y="207" font-size="13" text-anchor="end" fill="#f0f6fc">DOM</text>
+<path d="M232 196h455.8a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-455.8z" fill="#f0692b"/>
+<text x="699.8" y="207" font-size="12.5" fill="#f0f6fc">91.9%</text>
+<text x="220" y="233" font-size="13" text-anchor="end" fill="#f0f6fc">Web workers</text>
+<path d="M232 222h442.9a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-442.9z" fill="#f0692b"/>
+<text x="686.9" y="233" font-size="12.5" fill="#f0f6fc">89.3%</text>
+<text x="220" y="259" font-size="13" text-anchor="end" fill="#f0f6fc">WebSocket</text>
+<path d="M232 248h411.9a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-411.9z" fill="#f0692b"/>
+<text x="655.9" y="259" font-size="12.5" fill="#f0f6fc">83.1%</text>
+<text x="220" y="285" font-size="13" text-anchor="end" fill="#f0f6fc">Web Animations</text>
+<path d="M232 274h406.3a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-406.3z" fill="#f0692b"/>
+<text x="650.3" y="285" font-size="12.5" fill="#f0f6fc">82.0%</text>
+<text x="220" y="311" font-size="13" text-anchor="end" fill="#f0f6fc">Fetch</text>
+<path d="M232 300h387.3a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-387.3z" fill="#f0692b"/>
+<text x="631.3" y="311" font-size="12.5" fill="#f0f6fc">78.2%</text>
+<text x="220" y="337" font-size="13" text-anchor="end" fill="#f0f6fc">JavaScript: built-ins</text>
+<path d="M232 326h377.3a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-377.3z" fill="#f0692b"/>
+<text x="621.3" y="337" font-size="12.5" fill="#f0f6fc">76.2%</text>
+<text x="220" y="363" font-size="13" text-anchor="end" fill="#f0f6fc">HTML semantics and forms</text>
+<path d="M232 352h328.5a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-328.5z" fill="#f0692b"/>
+<text x="572.5" y="363" font-size="12.5" fill="#f0f6fc">66.4%</text>
+<text x="220" y="389" font-size="13" text-anchor="end" fill="#f0f6fc">Canvas 2D</text>
+<path d="M232 378h319.0a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-319.0z" fill="#f0692b"/>
+<text x="563.0" y="389" font-size="12.5" fill="#f0f6fc">64.5%</text>
+<text x="220" y="415" font-size="13" text-anchor="end" fill="#f0f6fc">Custom elements</text>
+<path d="M232 404h317.8a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-317.8z" fill="#f0692b"/>
+<text x="561.8" y="415" font-size="12.5" fill="#f0f6fc">64.3%</text>
+<text x="220" y="441" font-size="13" text-anchor="end" fill="#f0f6fc">SVG</text>
+<path d="M232 430h268.8a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-268.8z" fill="#f0692b"/>
+<text x="512.8" y="441" font-size="12.5" fill="#f0f6fc">54.5%</text>
+<text x="220" y="467" font-size="13" text-anchor="end" fill="#f0f6fc">Navigation and windows</text>
+<path d="M232 456h180.8a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-180.8z" fill="#f0692b"/>
+<text x="424.8" y="467" font-size="12.5" fill="#f0f6fc">36.9%</text>
+<text x="220" y="493" font-size="13" text-anchor="end" fill="#f0f6fc">Shadow DOM</text>
+<path d="M232 482h117.2a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-117.2z" fill="#f0692b"/>
+<text x="361.2" y="493" font-size="12.5" fill="#f0f6fc">24.2%</text>
+<text x="220" y="519" font-size="13" text-anchor="end" fill="#f0f6fc">Web Cryptography</text>
+<path d="M232 508h54.1a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-54.1z" fill="#f0692b"/>
+<text x="298.1" y="519" font-size="12.5" fill="#f0f6fc">11.6%</text>
+<text x="220" y="545" font-size="13" text-anchor="end" fill="#f0f6fc">Encoding</text>
+<path d="M232 534h22.5a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-22.5z" fill="#f0692b"/>
+<text x="266.5" y="545" font-size="12.5" fill="#f0f6fc">5.2%</text>
+</svg>

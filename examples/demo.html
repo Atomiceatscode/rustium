@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Rustium</title>
+<link rel="icon" href="../docs/assets/logo.svg">
+<style>
+  :root { color-scheme: dark; --ink: #fafaf9; --dim: #a8a29e; --line: rgb(255 255 255 / .09); --hot: #fb923c; --rust: #ea580c; }
+  * { box-sizing: border-box; margin: 0; }
+  body { min-height: 100vh; font: 15px/1.55 "Segoe UI", system-ui, sans-serif; color: var(--ink);
+    background: radial-gradient(900px 500px at 85% -10%, #7c2d1299, transparent), radial-gradient(700px 500px at -10% 110%, #1e3a8a66, transparent), #0c0a09; }
+  main { max-width: 1120px; margin: auto; padding: 30px 32px; display: grid; grid-template-columns: repeat(12, 1fr); gap: 18px; }
+  header { grid-column: 1 / -1; display: flex; align-items: center; gap: 20px; }
+  header img { width: 72px; height: 72px; }
+  h1 { font-size: 40px; line-height: 1.05; letter-spacing: -.02em; }
+  h1 + p { color: var(--dim); font-size: 17px; margin-top: 4px; }
+  .live { margin-left: auto; display: flex; align-items: center; gap: 9px; padding: 7px 14px; border: 1px solid var(--line); border-radius: 99px; color: var(--dim); font-size: 13px; }
+  .live i { width: 9px; height: 9px; border-radius: 50%; background: #4ade80; animation: beat 1.6s ease-in-out infinite; }
+  @keyframes beat { 50% { transform: scale(.55); opacity: .5; } }
+  section { background: rgb(255 255 255 / .045); border: 1px solid var(--line); border-radius: 16px; padding: 18px; box-shadow: 0 18px 40px rgb(0 0 0 / .35); }
+  h2 { font-size: 14px; font-weight: 600; margin-bottom: 12px; display: flex; }
+  h2 span { margin-left: auto; font-weight: 400; color: var(--dim); font-variant-numeric: tabular-nums; }
+  .fractal { grid-column: span 7; } .side { grid-column: span 5; display: grid; gap: 18px; grid-template-rows: auto 1fr; }
+  canvas { display: block; width: 100%; border-radius: 10px; background: #1c1917; }
+  .pipe { display: flex; gap: 6px; } .pipe b { flex: 1; padding: 11px 0; border-radius: 9px; text-align: center; font-size: 12.5px; font-weight: 600; color: #fff7ed;
+    background: linear-gradient(160deg, #c2410c, #7c2d12); animation: flow 3s infinite; animation-delay: calc(var(--i) * .3s); }
+  @keyframes flow { 0%, 30%, 100% { filter: none; translate: 0; } 12% { translate: 0 -5px; } }
+  .orbit { display: flex; align-items: center; gap: 18px; } .orbit svg { width: 148px; height: 148px; flex: none; overflow: visible; }
+  .spin { transform-origin: 80px 80px; animation: spin 14s linear infinite; } .spin.b { animation-duration: 9s; animation-direction: reverse; }
+  @keyframes spin { to { transform: rotate(1turn); } }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: 3px 14px; font-size: 13.5px; } dt { color: var(--dim); } dd { font-variant-numeric: tabular-nums; }
+  .text { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(4, 1fr); gap: 18px; }
+  .text p { color: var(--dim); font-size: 13.5px; } .text strong { display: block; font-size: 15px; color: var(--ink); margin-bottom: 2px; }
+  .text div { border-left: 2px solid var(--rust); padding-left: 13px; }
+</style>
+<main>
+  <header><img src="../docs/assets/logo.svg" alt=""><div><h1>Rustium</h1><p>A browser engine written from scratch in Rust</p></div>
+    <div class="live"><i></i><span id="fps">starting…</span></div></header>
+  <section class="fractal"><h2>Mandelbrot set, drawn by 4 web workers <span id="took"></span></h2><canvas id="set" width="620" height="330"></canvas></section>
+  <div class="side">
+    <section><h2>From bytes to pixels</h2><div class="pipe"><b style="--i:0">net</b><b style="--i:1">html</b><b style="--i:2">css</b><b style="--i:3">js</b><b style="--i:4">layout</b><b style="--i:5">paint</b></div></section>
+    <section><h2>This page</h2><div class="orbit">
+      <svg viewBox="0 0 160 160" fill="none"><circle cx="80" cy="80" r="70" stroke="#ffffff1a" stroke-width="2"/><circle cx="80" cy="80" r="46" stroke="#ffffff1a" stroke-width="2"/>
+        <g class="spin"><circle cx="80" cy="10" r="8" fill="#fb923c"/><circle cx="80" cy="150" r="5" fill="#fdba74"/></g>
+        <g class="spin b"><circle cx="126" cy="80" r="6" fill="#60a5fa"/></g>
+        <path d="M80 56 101 68V92L80 104 59 92V68Z" fill="#ea580c" stroke="#ea580c" stroke-width="8" stroke-linejoin="round"/></svg>
+      <dl id="facts"></dl></div></section>
+  </div>
+  <section class="text"><div><strong>No Chromium inside</strong><p>Parser, styles, layout, painting and the JavaScript engine are all written here, from the public specs.</p></div>
+    <div><strong>Its own JavaScript</strong><p>Classes, modules, generators, proxies, BigInt and RegExp, on a bytecode interpreter.</p></div>
+    <div><strong>Many scripts</strong><p>Ελληνικά, Русский, 日本語, 한국어, 中文 and ligatures: office, first, waffle.</p></div>
+    <div><strong>Measured</strong><p>Checked against the same public tests that all browsers share, not by eye.</p></div></section>
+</main>
+<script>
+  const set = document.getElementById('set'), g = set.getContext('2d'), began = performance.now();
+  const code = `onmessage = ({ data: [w, h, from, to] }) => {
+    const out = new ImageData(w, to - from), d = out.data;
+    for (let y = from, i = 0; y < to; y++) for (let x = 0; x < w; x++, i += 4) {
+      const a = (x / w - .72) * 3.1, b = (y / h - .5) * 1.65; let r = 0, s = 0, n = 0;
+      while (n < 90 && r * r + s * s < 16) { const t = r * r - s * s + a; s = 2 * r * s + b; r = t; n++; }
+      const v = n === 90 ? 0 : (n + 1 - Math.log2(Math.log(r * r + s * s) / 2)) / 28;
+      d[i] = 28 + 255 * Math.min(1, v * 1.5); d[i + 1] = 25 + 200 * Math.min(1, v * v * 1.7); d[i + 2] = 23 + 190 * Math.min(1, v ** 4); d[i + 3] = 255;
+    }
+    postMessage([out, from]);
+  }`;
+  const url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+  let left = 4;
+  for (let i = 0; i < 4; i++) {
+    const w = new Worker(url), step = Math.ceil(set.height / 4);
+    w.onmessage = ({ data: [image, y] }) => {
+      g.putImageData(image, 0, y); w.terminate();
+      if (!--left) { document.getElementById('took').textContent = `${Math.round(performance.now() - began)} ms`; console.log('drawn'); }
+    };
+    w.postMessage([set.width, set.height, i * step, Math.min(set.height, (i + 1) * step)]);
+  }
+  const facts = { Elements: document.querySelectorAll('*').length + 14, 'CSS rules': [...document.styleSheets].reduce((n, s) => n + s.cssRules.length, 0), Animations: document.getAnimations().length, Language: navigator.language, Pixels: `${innerWidth} × ${innerHeight}`, Workers: 4 };
+  document.getElementById('facts').innerHTML = Object.entries(facts).map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
+  let frames = 0, since = performance.now();
+  requestAnimationFrame(function tick(t) {
+    frames++;
+    if (t - since > 1000) { document.getElementById('fps').textContent = `${Math.round(frames * 1000 / (t - since))} frames per second`; frames = 0; since = t; }
+    requestAnimationFrame(tick);
+  });
+</script>
+</html>

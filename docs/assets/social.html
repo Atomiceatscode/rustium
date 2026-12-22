@@ -1,0 +1,26 @@
+<!doctype html>
+<!-- The social preview of the repository. Rustium draws it itself:
+     rustium --headless --screenshot=docs/assets/social.png --window-size=1280,640 docs/assets/social.html -->
+<html lang="en">
+<meta charset="utf-8">
+<title>Rustium</title>
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  body { width: 1280px; height: 640px; overflow: hidden; position: relative; color: #fafaf9; font-family: "Segoe UI", system-ui, sans-serif;
+    background: radial-gradient(900px 620px at 100% 0%, #7c2d12, transparent), radial-gradient(700px 500px at 0% 110%, #1e3a8a88, transparent), #0c0a09; }
+  .text { position: absolute; left: 80px; top: 112px; width: 560px; }
+  img.logo { width: 116px; height: 116px; display: block; margin-left: -8px; }
+  h1 { font-size: 88px; line-height: 1; letter-spacing: -.03em; margin: 26px 0 20px; }
+  p { font-size: 30px; line-height: 1.35; color: #d6d3d1; }
+  .tags { display: flex; gap: 10px; margin-top: 34px; }
+  .tags span { font-size: 19px; padding: 7px 16px 8px; border-radius: 99px; border: 1px solid #ffffff2e; background: #ffffff12; }
+  .window { position: absolute; left: 690px; top: 96px; width: 780px; border-radius: 14px; overflow: hidden; border: 1px solid #ffffff2e; box-shadow: 0 40px 90px #000c; }
+  .window img { display: block; width: 100%; }
+</style>
+<div class="text">
+  <img class="logo" src="logo.svg" alt="">
+  <h1>Rustium</h1>
+  <p>A web browser and engine written from scratch in Rust</p>
+  <div class="tags"><span>HTML</span><span>CSS</span><span>JavaScript</span><span>Layout</span><span>Paint</span></div>
+</div>
+<div class="window"><img src="demo.png" alt=""></div>

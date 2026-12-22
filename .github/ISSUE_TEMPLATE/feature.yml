@@ -1,0 +1,15 @@
+name: Missing feature
+description: Part of a web standard, or of a browser, that Rustium lacks
+labels: [enhancement]
+body:
+  - type: input
+    id: feature
+    attributes: { label: Feature, placeholder: "CSS multi-column layout" }
+    validations: { required: true }
+  - type: input
+    id: spec
+    attributes: { label: Specification, placeholder: "https://drafts.csswg.org/…" }
+  - type: textarea
+    id: why
+    attributes: { label: Who needs it, description: "Websites that depend on it are the best argument." }
+    validations: { required: true }
