@@ -62,6 +62,15 @@ impl Server {
     }
 }
 
+impl Drop for Server {
+    /// Closing with something unread would throw away what is on its way.
+    fn drop(&mut self) {
+        let _ = self.tcp.shutdown(Shutdown::Write);
+        let _ = self.tcp.set_read_timeout(Some(Duration::from_millis(300)));
+        while matches!(self.tcp.read(&mut [0; 4096]), Ok(1..)) {}
+    }
+}
+
 fn run<T: Send + 'static>(serve: impl FnOnce(TcpListener) -> T + Send + 'static) -> (Client, Url, JoinHandle<T>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = Url::parse(&format!("http://{}/", l.local_addr().unwrap())).unwrap();
