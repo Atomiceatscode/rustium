@@ -1,0 +1,9 @@
+[package]
+name = "rustium-paint"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+rustium-css.workspace = true
+rustium-layout.workspace = true

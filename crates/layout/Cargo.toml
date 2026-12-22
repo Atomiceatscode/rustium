@@ -1,0 +1,11 @@
+[package]
+name = "rustium-layout"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+rustium-dom.workspace = true
+rustium-css.workspace = true
+fontdb = "0.23"
+fontdue = "0.9"

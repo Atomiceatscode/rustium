@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace.dependencies]
+rustium-url = { path = "crates/url" }
+rustium-dom = { path = "crates/dom" }
+rustium-html = { path = "crates/html" }
+rustium-css = { path = "crates/css" }
+rustium-layout = { path = "crates/layout" }
+rustium-paint = { path = "crates/paint" }
+rustium-net = { path = "crates/net" }
+serde_json = "1"
+
+# Dependencies are always optimised so debug builds stay usable.
+[profile.dev.package."*"]
+opt-level = 3
+[profile.dev]
+opt-level = 1
+[profile.release]
+debug = 1
