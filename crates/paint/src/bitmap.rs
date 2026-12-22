@@ -132,6 +132,10 @@ pub enum GradientShape {
     Linear,
     /// Position is the distance from the origin.
     Radial,
+    /// Position is the angle around the origin.
+    Conic,
+    /// Position grows from one circle to another, each a centre and radius.
+    Circles([f32; 6]),
 }
 
 pub struct GradientPaint {
@@ -202,12 +206,38 @@ fn resolve_stops(stops: &[ColorStop], length: f32) -> Vec<(f32, Color)> {
     at.iter().zip(stops).map(|(a, s)| (a.unwrap_or(0.0), s.color)).collect()
 }
 
+/// The largest `t` for which the point is on the circle that is `t` of the
+/// way between two others.
+fn on_circles(c: &[f32; 6], x: f32, y: f32) -> Option<f32> {
+    let (dx, dy, dr) = (c[3] - c[0], c[4] - c[1], c[5] - c[2]);
+    let (px, py, r0) = (x - c[0], y - c[1], c[2]);
+    let a = dx * dx + dy * dy - dr * dr;
+    let b = px * dx + py * dy + r0 * dr;
+    let k = px * px + py * py - r0 * r0;
+    let valid = |t: &f32| r0 + t * dr >= 0.0;
+    if a.abs() < 1e-6 {
+        return (b != 0.0).then(|| k / (2.0 * b)).filter(valid);
+    }
+    let d = b * b - a * k;
+    if d < 0.0 {
+        return None;
+    }
+    let d = d.sqrt();
+    let (t, u) = ((b + d) / a, (b - d) / a);
+    Some(t.max(u)).filter(valid).or(Some(t.min(u)).filter(valid))
+}
+
 impl Paint for GradientPaint {
     fn at(&self, x: f32, y: f32) -> Pixel {
         let (u, v) = self.inverse.apply(x, y);
         let t = match self.shape {
             GradientShape::Linear => u,
             GradientShape::Radial => u.hypot(v),
+            GradientShape::Conic => (v.atan2(u) / std::f32::consts::TAU).rem_euclid(1.0),
+            GradientShape::Circles(c) => match on_circles(&c, u, v) {
+                Some(t) => t,
+                None => return [0; 4],
+            },
         };
         let (a, b) = self.range;
         let f = if b > a {

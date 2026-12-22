@@ -33,7 +33,9 @@ pub enum Replaced {
     Image { url: Rc<str>, alt: Rc<str> },
     /// An `<svg>` element and the aspect ratio from its `viewBox`.
     Svg { ratio: Option<f32> },
-    /// Content this engine cannot render: video, canvas, frames, plug-ins.
+    /// The name of the pixels, and their size.
+    Canvas { key: Rc<str>, size: (f32, f32) },
+    /// Content this engine cannot render: video, frames, plug-ins.
     Placeholder,
 }
 
@@ -210,7 +212,7 @@ impl Builder<'_> {
             self.text("\u{200b}", &style, Some(n), out);
             return;
         }
-        if let Some(r) = replaced(e) {
+        if let Some(r) = replaced(n, e) {
             out.push(self.tree.push(node(BoxKind::Replaced(r), style, Some(n), Vec::new())));
             return;
         }
@@ -770,7 +772,7 @@ impl Builder<'_> {
     }
 }
 
-fn replaced(e: &Element) -> Option<Replaced> {
+fn replaced(n: NodeId, e: &Element) -> Option<Replaced> {
     if e.ns == Namespace::Svg && e.name == "svg" {
         let numbers = |v: &str| -> Vec<f32> {
             v.split([' ', ',', '\t', '\n']).filter(|p| !p.is_empty()).filter_map(|p| p.parse().ok()).collect()
@@ -790,7 +792,15 @@ fn replaced(e: &Element) -> Option<Replaced> {
             url: e.attr("src").unwrap_or("").into(),
             alt: e.attr("alt").unwrap_or("").into(),
         }),
-        "video" | "canvas" | "iframe" | "embed" => Some(Replaced::Placeholder),
+        "canvas" => {
+            let side = |name: &str, d: f32| {
+                let v = e.attr(name).map(str::trim).unwrap_or("");
+                let digits = v.find(|c: char| !c.is_ascii_digit()).map_or(v, |i| &v[..i]);
+                digits.parse::<u32>().map_or(d, |v| v as f32)
+            };
+            Some(Replaced::Canvas { key: format!("canvas:{}", n.0).into(), size: (side("width", 300.0), side("height", 150.0)) })
+        }
+        "video" | "iframe" | "embed" => Some(Replaced::Placeholder),
         _ => None,
     }
 }

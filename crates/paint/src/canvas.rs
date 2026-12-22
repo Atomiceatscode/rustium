@@ -176,6 +176,23 @@ impl Path {
         Path::polygon(p)
     }
 
+    /// Whether a point is inside.
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        let mut winding = 0;
+        for p in &self.polygons {
+            for (i, a) in p.iter().enumerate() {
+                let b = p[(i + 1) % p.len()];
+                let side = (b.0 - a.0) * (y - a.1) - (x - a.0) * (b.1 - a.1);
+                if a.1 <= y && b.1 > y && side > 0.0 {
+                    winding += 1;
+                } else if a.1 > y && b.1 <= y && side < 0.0 {
+                    winding -= 1;
+                }
+            }
+        }
+        if self.even_odd { winding % 2 != 0 } else { winding != 0 }
+    }
+
     /// Adds `inner` with the opposite winding, cutting a hole.
     pub fn minus(mut self, inner: Path) -> Path {
         self.polygons.extend(inner.polygons.into_iter().map(|mut p| {
@@ -548,7 +565,7 @@ impl Clip {
         ix >= b.x0 && ix < b.x1 && iy >= b.y0 && iy < b.y1 && self.coverage(ix, iy) > 0.5
     }
 
-    fn coverage(&self, x: i32, y: i32) -> f32 {
+    pub(crate) fn coverage(&self, x: i32, y: i32) -> f32 {
         let mut c = 1.0;
         for s in &self.shapes {
             c *= match s {

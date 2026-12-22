@@ -1,6 +1,7 @@
 //! The web platform's interfaces for scripts.
 
 pub mod classes;
+mod canvas;
 mod collection;
 mod css;
 mod custom;
@@ -21,6 +22,7 @@ use rustium_js::vm::*;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+pub(crate) use canvas::{canvas_size, Surface};
 pub(crate) use event::{field, fire, fire_simple, is_listened, new_event, report, EventData, Target};
 pub(crate) use html::{is_focusable, labeled_control, select_index, selected_index, set_checked};
 pub(crate) use geometry::{scroll_into_view, Align};
@@ -558,6 +560,7 @@ const BOOT: &str = concat!(
     include_str!("boot/0-tools.js"),
     include_str!("boot/1-fetch.js"),
     include_str!("boot/2-window.js"),
+    include_str!("boot/2-canvas.js"),
     include_str!("boot/3-dom.js"),
 );
 
@@ -576,7 +579,7 @@ pub(crate) fn install(vm: &mut Vm) {
     let object = vm.p(P::Object);
     let function = vm.p(P::Function);
     let mut defs: HashMap<u32, Vec<&'static Def>> = HashMap::new();
-    let all = [event::DEFS, node::DEFS, html::DEFS, collection::DEFS, css::DEFS, geometry::DEFS, range::DEFS, window::DEFS];
+    let all = [event::DEFS, node::DEFS, html::DEFS, collection::DEFS, css::DEFS, geometry::DEFS, range::DEFS, canvas::DEFS, window::DEFS];
     for d in all.into_iter().flatten() {
         defs.entry(d.class).or_default().push(d);
     }
@@ -622,6 +625,7 @@ pub(crate) fn install(vm: &mut Vm) {
     window::natives(vm, natives);
     css::natives(vm, natives);
     geometry::natives(vm, natives);
+    canvas::natives(vm, natives);
     match vm.run_script(BOOT, "internal:boot.js") {
         Ok(boot) => {
             let g = Value::Obj(vm.global);

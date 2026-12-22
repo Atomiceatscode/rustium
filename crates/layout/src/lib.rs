@@ -718,6 +718,7 @@ impl<'a> Layouter<'a> {
             // The default object size, for content without a natural one.
             Replaced::Svg { ratio: None } | Replaced::Placeholder => (Some((300.0, 150.0)), true),
             Replaced::Svg { .. } => (None, true),
+            Replaced::Canvas { size, .. } => (Some(*size), true),
         }
     }
 
@@ -735,7 +736,7 @@ impl<'a> Layouter<'a> {
             Replaced::Svg { ratio } => *ratio,
             _ => None,
         };
-        let is_image = matches!(r, Replaced::Image { .. });
+        let is_image = matches!(r, Replaced::Image { .. } | Replaced::Canvas { .. });
         let own = svg_ratio.or_else(|| natural.filter(|n| is_image && n.0 > 0.0 && n.1 > 0.0).map(|n| n.0 / n.1));
         let ratio = if s.aspect_auto { own.or(s.aspect_ratio) } else { s.aspect_ratio.or(own) };
         let avail = match c.width {

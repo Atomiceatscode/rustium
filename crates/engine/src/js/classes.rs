@@ -159,6 +159,11 @@ classes! {
     // Window objects.
     STORAGE "Storage" NONE,
     CANVAS_2D "CanvasRenderingContext2D" NONE,
+    OFFSCREEN_2D "OffscreenCanvasRenderingContext2D" NONE,
+    CANVAS_GRADIENT "CanvasGradient" NONE,
+    CANVAS_PATTERN "CanvasPattern" NONE,
+    PATH_2D "Path2D" NONE,
+    IMAGE_BITMAP "ImageBitmap" NONE,
     // Events. Their numbers follow each other.
     EVENT "Event" NONE,
     CUSTOM_EVENT "CustomEvent" EVENT,

@@ -153,6 +153,10 @@ pub struct Core {
     /// Constructed sheets that a document or shadow root uses.
     pub(crate) adopted: HashMap<NodeId, Vec<usize>>,
     pub(crate) images: HashMap<String, ImageState>,
+    /// What scripts have drawn, by canvas element.
+    pub(crate) canvases: HashMap<NodeId, Rc<crate::js::Surface>>,
+    /// Some canvas was drawn on since the last frame.
+    pub(crate) canvas_changed: bool,
     pub(crate) preloads: HashMap<String, Preload>,
     pub(crate) pending_sheets: usize,
     /// Requests that delay the `load` event.
@@ -216,6 +220,8 @@ impl Core {
             sheet_of: HashMap::new(),
             adopted: HashMap::new(),
             images: HashMap::new(),
+            canvases: HashMap::new(),
+            canvas_changed: false,
             preloads: HashMap::new(),
             pending_sheets: 0,
             pending: 0,
@@ -623,7 +629,19 @@ impl Core {
         Scene { doc: &self.doc, page: layout, styles: &self.styles, scroll: &self.scroll, scale: self.viewport.scale }
     }
 
+    /// Whether an image could not be loaded.
+    pub(crate) fn image_failed(&self, url: &str) -> bool {
+        self.images.get(url).is_some_and(|i| i.loaded == Some(false))
+    }
+
     pub fn paint(&mut self, canvas: &mut Canvas) {
+        if std::mem::take(&mut self.canvas_changed) {
+            for (n, s) in &self.canvases {
+                if let Some(b) = s.take_changes() {
+                    self.res.set_canvas(&format!("canvas:{}", n.0), b);
+                }
+            }
+        }
         let mut res = std::mem::take(&mut self.res);
         if let Some(l) = &self.layout {
             paint(&self.scene(l), canvas, &mut self.env.fonts.borrow_mut(), &mut res);

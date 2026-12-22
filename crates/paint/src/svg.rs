@@ -3,7 +3,7 @@
 
 use crate::bitmap::{Bitmap, GradientPaint, GradientShape};
 use crate::canvas::{premultiply, Bounds, Canvas, Clip, Matrix, Path, PathBuilder, Rect};
-use rustium_css::style::{ColorStop, SvgPaint, TextStyle};
+use rustium_css::style::{ColorStop, SvgPaint};
 use rustium_css::values::{Cursor, Units};
 use rustium_css::{Color, MatchContext, NoFonts, StyleTree, Stylesheet, Stylist, Viewport};
 use rustium_dom::{Document, Element, NodeId};
@@ -170,18 +170,35 @@ fn transform(s: &str) -> Matrix {
 }
 
 /// A flattened subpath.
-#[derive(Debug)]
-struct Line {
-    points: Vec<(f32, f32)>,
-    closed: bool,
+#[derive(Clone, Debug)]
+pub(crate) struct Line {
+    pub points: Vec<(f32, f32)>,
+    pub closed: bool,
 }
 
-struct Shape {
-    lines: Vec<Line>,
-    tolerance: f32,
+/// How to draw along a line.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stroke {
+    pub width: f32,
+    pub round_cap: bool,
+    pub square_cap: bool,
+    pub round_join: bool,
+    pub bevel_join: bool,
+    pub miter_limit: f32,
 }
 
-impl Shape {
+impl Default for Stroke {
+    fn default() -> Stroke {
+        Stroke { width: 1.0, round_cap: false, square_cap: false, round_join: false, bevel_join: false, miter_limit: 10.0 }
+    }
+}
+
+pub(crate) struct Outline {
+    pub lines: Vec<Line>,
+    pub tolerance: f32,
+}
+
+impl Outline {
     fn builder(&self) -> PathBuilder {
         PathBuilder::new(self.tolerance)
     }
@@ -190,7 +207,7 @@ impl Shape {
     }
 
     /// Parses path data (SVG 2 §9.3). Errors end the path where they occur.
-    fn path_data(&mut self, d: &str) {
+    pub fn path_data(&mut self, d: &str) {
         let mut s = Scanner(d.as_bytes());
         let mut b = self.builder();
         let (mut start, mut cur) = ((0.0, 0.0), (0.0, 0.0));
@@ -296,8 +313,8 @@ impl Shape {
 
     /// The outline of a stroke, as overlapping polygons that all wind the
     /// same way so that their union fills correctly.
-    fn stroke(&self, s: &TextStyle) -> Path {
-        let r = s.stroke_width / 2.0;
+    pub fn stroke(&self, s: &Stroke) -> Path {
+        let r = s.width / 2.0;
         let mut out = Path::default();
         let mut add = |mut p: Vec<(f32, f32)>| {
             let area: f32 = (0..p.len())
@@ -327,7 +344,7 @@ impl Shape {
                 p.pop();
             }
             if p.len() < 2 {
-                if s.stroke_round_cap && !p.is_empty() {
+                if s.round_cap && !p.is_empty() {
                     add(circle(p[0]));
                 }
                 continue;
@@ -341,7 +358,7 @@ impl Shape {
             };
             for i in 0..count {
                 let (mut a, mut b, d) = (p[i], p[(i + 1) % n], dir(i));
-                if s.stroke_square_cap && !l.closed {
+                if s.square_cap && !l.closed {
                     if i == 0 {
                         a = (a.0 - d.0 * r, a.1 - d.1 * r);
                     }
@@ -362,7 +379,7 @@ impl Shape {
                 if cross.abs() < 1e-4 && dot > 0.0 {
                     continue;
                 }
-                if s.stroke_round_join {
+                if s.round_join {
                     add(circle(c));
                     continue;
                 }
@@ -371,7 +388,7 @@ impl Shape {
                 let p2 = (c.0 - e.1 * r * side, c.1 + e.0 * r * side);
                 // Mitre length over width is 1 / sin(half the join angle).
                 let half = ((1.0 + dot) / 2.0).max(0.0).sqrt();
-                if half > 0.25 {
+                if !s.bevel_join && half * s.miter_limit > 1.0 {
                     let mid = ((p1.0 + p2.0) / 2.0 - c.0, (p1.1 + p2.1) / 2.0 - c.1);
                     let len = mid.0.hypot(mid.1).max(1e-9);
                     let k = r / half / len;
@@ -380,9 +397,64 @@ impl Shape {
                     add(vec![c, p1, p2]);
                 }
             }
-            if s.stroke_round_cap && !l.closed {
+            if s.round_cap && !l.closed {
                 add(circle(p[0]));
                 add(circle(p[n - 1]));
+            }
+        }
+        out
+    }
+
+    /// The parts of the lines that dashes cover.
+    pub fn dashed(&self, pattern: &[f32], offset: f32) -> Outline {
+        let total: f32 = pattern.iter().sum();
+        let mut out = Outline { lines: Vec::new(), tolerance: self.tolerance };
+        if total <= 0.0 {
+            out.lines = self.lines.clone();
+            return out;
+        }
+        for l in &self.lines {
+            let mut points = l.points.clone();
+            if l.closed {
+                points.push(points[0]);
+            }
+            let length: f32 = points.windows(2).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum();
+            if length / total > 100_000.0 {
+                out.lines.push(l.clone());
+                continue;
+            }
+            // Find the place in the pattern to start from.
+            let period = if pattern.len() % 2 == 1 { total * 2.0 } else { total };
+            let (mut i, mut at) = (0, offset.rem_euclid(period));
+            while at >= pattern[i % pattern.len()] {
+                at -= pattern[i % pattern.len()];
+                i += 1;
+            }
+            let mut left = pattern[i % pattern.len()] - at;
+            let mut dash: Vec<(f32, f32)> = if i % 2 == 0 { vec![points[0]] } else { Vec::new() };
+            for w in points.windows(2) {
+                let (a, b) = (w[0], w[1]);
+                let len = (b.0 - a.0).hypot(b.1 - a.1);
+                let mut done = 0.0;
+                while len - done > left {
+                    done += left;
+                    let p = (a.0 + (b.0 - a.0) * done / len, a.1 + (b.1 - a.1) * done / len);
+                    if i % 2 == 0 {
+                        dash.push(p);
+                        out.lines.push(Line { points: std::mem::take(&mut dash), closed: false });
+                    } else {
+                        dash = vec![p];
+                    }
+                    i += 1;
+                    left = pattern[i % pattern.len()].max(1e-4);
+                }
+                left -= len - done;
+                if i % 2 == 0 {
+                    dash.push(b);
+                }
+            }
+            if dash.len() > 1 {
+                out.lines.push(Line { points: dash, closed: false });
             }
         }
         out
@@ -406,7 +478,7 @@ fn reflect(control: Option<((f32, f32), bool)>, cur: (f32, f32), cubic: bool) ->
 }
 
 /// Line segments per radian that keep an arc within 1/20 of a pixel.
-fn arc_density(radius_in_pixels: f32) -> f32 {
+pub(crate) fn arc_density(radius_in_pixels: f32) -> f32 {
     (2.5 * radius_in_pixels).sqrt()
 }
 
@@ -523,8 +595,8 @@ impl Renderer<'_> {
             None => *m,
         };
         let get = |name: &str| self.coordinate(e, name).unwrap_or(0.0);
-        let mut shape = Shape { lines: Vec::new(), tolerance: 1.0 / m.mean_scale().max(1e-6) };
-        let ellipse = |shape: &mut Shape, cx: f32, cy: f32, rx: f32, ry: f32| {
+        let mut shape = Outline { lines: Vec::new(), tolerance: 1.0 / m.mean_scale().max(1e-6) };
+        let ellipse = |shape: &mut Outline, cx: f32, cy: f32, rx: f32, ry: f32| {
             if rx > 0.0 && ry > 0.0 {
                 let tau = std::f32::consts::TAU;
                 let n = (tau * arc_density(rx.max(ry) / shape.tolerance)).ceil().clamp(12.0, 256.0) as i32;
@@ -597,7 +669,15 @@ impl Renderer<'_> {
             self.paint(&path, &shape, &t.fill, t.fill_opacity * style.opacity, t.color, &m);
         }
         if t.stroke != SvgPaint::None && t.stroke_width > 0.0 {
-            let path = shape.stroke(t);
+            let line = Stroke {
+                width: t.stroke_width,
+                round_cap: t.stroke_round_cap,
+                square_cap: t.stroke_square_cap,
+                round_join: t.stroke_round_join,
+                miter_limit: 4.0,
+                ..Stroke::default()
+            };
+            let path = shape.stroke(&line);
             self.paint(&path, &shape, &t.stroke, t.stroke_opacity * style.opacity, t.color, &m);
         }
     }
@@ -618,7 +698,7 @@ impl Renderer<'_> {
         find(self.root).or_else(|| find(Document::ROOT))
     }
 
-    fn paint(&mut self, path: &Path, shape: &Shape, p: &SvgPaint, opacity: f32, current: Color, m: &Matrix) {
+    fn paint(&mut self, path: &Path, shape: &Outline, p: &SvgPaint, opacity: f32, current: Color, m: &Matrix) {
         match p {
             SvgPaint::None => {}
             SvgPaint::Color(c) => {

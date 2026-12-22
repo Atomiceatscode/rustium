@@ -282,6 +282,12 @@ impl Core {
                 });
                 img.into_iter().for_each(|i| self.refresh_image(i));
             }
+            ("canvas", "width" | "height") => {
+                if let Some(s) = self.canvases.get(&n) {
+                    s.resize(crate::js::canvas_size(self, n));
+                    self.canvas_changed = true;
+                }
+            }
             ("base", "href") => self.base = base_url(&self.doc, &self.url),
             ("script", "src") if self.scripting => self.after.push_back(After::Script(n)),
             _ => {}

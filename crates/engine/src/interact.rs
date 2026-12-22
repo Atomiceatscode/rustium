@@ -138,7 +138,7 @@ impl Core {
 
 
     pub fn needs_update(&self) -> bool {
-        self.dirty != Dirty::Clean
+        self.dirty != Dirty::Clean || self.canvas_changed
     }
 
     pub(crate) fn link_at(&self, chain: &[NodeId]) -> Option<Url> {

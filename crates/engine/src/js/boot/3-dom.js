@@ -535,24 +535,6 @@ fill(cls('HTMLImageElement'), {
   },
   get x() { return Math.round(this.getBoundingClientRect().x); }, get y() { return Math.round(this.getBoundingClientRect().y); },
 });
-class ImageData {
-  #d; #w; #h;
-  constructor(a, b, c) {
-    if (typeof a === 'number') { this.#w = a >>> 0; this.#h = b >>> 0; this.#d = new global.Uint8ClampedArray(this.#w * this.#h * 4); } else {
-      this.#d = a; this.#w = b >>> 0; this.#h = c === undefined || typeof c === 'object' ? a.length / 4 / this.#w : c >>> 0;
-      if (this.#d.length !== this.#w * this.#h * 4) throw error('IndexSizeError', "Failed to construct 'ImageData': The input data length is not equal to (4 * width * height).");
-    }
-    if (!this.#w || !this.#h) throw error('IndexSizeError', "Failed to construct 'ImageData': The source width or height is zero or not a number.");
-  }
-  get data() { return this.#d; } get width() { return this.#w; } get height() { return this.#h; } get colorSpace() { return 'srgb'; }
-}
-expose('ImageData', ImageData);
-fill(cls('HTMLCanvasElement'), {
-  getContext() { return null; },
-  toDataURL() { return 'data:,'; },
-  toBlob(f) { setTimeout(() => call(f, undefined, null)); },
-});
-
 // Animations are not run: they are over at once, at their end.
 class Animation extends EventTarget {
   #e; #ready = Promise.resolve(this); #state = 'finished'; #done = Promise.withResolvers();

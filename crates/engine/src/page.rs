@@ -218,6 +218,7 @@ impl Page {
     pub fn evaluate(&mut self, code: &str) -> Result<String, String> {
         let Some(vm) = self.vm() else { return Err("no scripts here".into()) };
         let r = match vm.run_script(code, "console") {
+            Ok(v @ rustium_js::heap::Value::Str(_)) => Ok(vm.text(v).to_string()),
             Ok(v) => Ok(vm.describe(v)),
             Err(e) => Err(vm.error_text(e)),
         };

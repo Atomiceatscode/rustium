@@ -2,13 +2,16 @@
 //! and draws it on a software canvas. The same walk answers hit tests.
 
 mod bitmap;
+mod blend;
 mod canvas;
+pub mod context2d;
 mod controls;
 mod svg;
 
 pub use bitmap::Bitmap;
+pub use blend::Operator;
 pub use canvas::{Bounds, Canvas, Clip, Matrix, Path, Pixel, Rect};
-pub use svg::render_document as render_svg;
+pub use svg::{render_document as render_svg, Stroke};
 
 use bitmap::{GradientPaint, GradientShape, ImagePaint};
 use canvas::{premultiply, Mask, Paint, PathBuilder};
@@ -36,6 +39,11 @@ impl Resources {
     pub fn add_image(&mut self, url: &str, b: Bitmap) {
         self.scaled.clear();
         self.images.insert(url.to_string(), Rc::new(b));
+    }
+
+    /// Replaces the pixels of a canvas, which are never scaled beforehand.
+    pub fn set_canvas(&mut self, key: &str, b: Bitmap) {
+        self.images.insert(key.to_string(), Rc::new(b));
     }
 
     /// Forgets everything that belongs to a page, keeping glyphs.
@@ -1004,6 +1012,19 @@ impl<'a> Painter<'a> {
                 }
                 if let Target::Canvas(c) = &mut self.target {
                     svg::draw(self.scene.doc, self.scene.styles, node, &content, &cx.m, &cx.clip, c);
+                }
+            }
+            Replaced::Canvas { key, .. } => {
+                let Some(b) = self.res.images.get(&**key).cloned() else { return };
+                let dest = object_rect(s.object_fit, &content, b.size);
+                let k = cx.m.then(Matrix::translate(dest.x0, dest.y0)).then(Matrix::scale(dest.w(), dest.h()));
+                let area = dest.intersect(&content);
+                // The contents change all the time, so nothing is cached.
+                let same = (dest.w() * cx.m.mean_scale() - b.width as f32).abs() < 0.01;
+                if let (Some(inverse), Target::Canvas(c)) = (k.invert(), &mut self.target) {
+                    let smooth = !same || !cx.m.is_axis_aligned();
+                    let p = ImagePaint { bitmap: b, inverse, repeat: (false, false), smooth };
+                    c.fill_rect(&snap(&area, &cx.m), &cx.m, &p, &cx.clip);
                 }
             }
             Replaced::Placeholder => {}
