@@ -1,0 +1,826 @@
+//! A software canvas: anti-aliased path filling, clipping and compositing.
+
+use rustium_css::Color;
+use std::rc::Rc;
+
+/// Premultiplied RGBA.
+pub type Pixel = [u8; 4];
+
+pub fn premultiply(c: Color) -> Pixel {
+    let m = |v: u8| ((v as u32 * c.a as u32 + 127) / 255) as u8;
+    [m(c.r), m(c.g), m(c.b), c.a]
+}
+
+/// An affine transform, in the order of CSS `matrix()`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Matrix(pub [f32; 6]);
+
+impl Matrix {
+    pub const IDENTITY: Matrix = Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+
+    pub fn scale(x: f32, y: f32) -> Self {
+        Matrix([x, 0.0, 0.0, y, 0.0, 0.0])
+    }
+    pub fn translate(x: f32, y: f32) -> Self {
+        Matrix([1.0, 0.0, 0.0, 1.0, x, y])
+    }
+    pub fn rotate(radians: f32) -> Self {
+        let (s, c) = radians.sin_cos();
+        Matrix([c, s, -s, c, 0.0, 0.0])
+    }
+    /// Applies `inner` first, then `self`.
+    pub fn then(self, inner: Matrix) -> Matrix {
+        let (a, b) = (self.0, inner.0);
+        Matrix([
+            a[0] * b[0] + a[2] * b[1],
+            a[1] * b[0] + a[3] * b[1],
+            a[0] * b[2] + a[2] * b[3],
+            a[1] * b[2] + a[3] * b[3],
+            a[0] * b[4] + a[2] * b[5] + a[4],
+            a[1] * b[4] + a[3] * b[5] + a[5],
+        ])
+    }
+    pub fn apply(&self, x: f32, y: f32) -> (f32, f32) {
+        let m = &self.0;
+        (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+    }
+    pub fn invert(&self) -> Option<Matrix> {
+        let [a, b, c, d, e, f] = self.0;
+        let det = a * d - b * c;
+        if det.abs() < 1e-9 {
+            return None;
+        }
+        let k = 1.0 / det;
+        Some(Matrix([d * k, -b * k, -c * k, a * k, (c * f - d * e) * k, (b * e - a * f) * k]))
+    }
+    /// No rotation or skew, so rectangles stay rectangles.
+    pub fn is_axis_aligned(&self) -> bool {
+        self.0[1].abs() < 1e-6 && self.0[2].abs() < 1e-6
+    }
+    /// The uniform scale that best matches the transform.
+    pub fn mean_scale(&self) -> f32 {
+        let m = &self.0;
+        (m[0] * m[3] - m[1] * m[2]).abs().sqrt()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+}
+
+impl Rect {
+    pub fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Rect { x0: x, y0: y, x1: x + w, y1: y + h }
+    }
+    pub fn w(&self) -> f32 {
+        self.x1 - self.x0
+    }
+    pub fn h(&self) -> f32 {
+        self.y1 - self.y0
+    }
+    pub fn is_empty(&self) -> bool {
+        self.x1 <= self.x0 || self.y1 <= self.y0
+    }
+    pub fn intersect(&self, o: &Rect) -> Rect {
+        Rect { x0: self.x0.max(o.x0), y0: self.y0.max(o.y0), x1: self.x1.min(o.x1), y1: self.y1.min(o.y1) }
+    }
+    pub fn inset(&self, top: f32, right: f32, bottom: f32, left: f32) -> Rect {
+        Rect { x0: self.x0 + left, y0: self.y0 + top, x1: self.x1 - right, y1: self.y1 - bottom }
+    }
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x0 && x < self.x1 && y >= self.y0 && y < self.y1
+    }
+    /// Bounding box after a transform.
+    pub fn map(&self, m: &Matrix) -> Rect {
+        let p = [m.apply(self.x0, self.y0), m.apply(self.x1, self.y0), m.apply(self.x0, self.y1), m.apply(self.x1, self.y1)];
+        Rect {
+            x0: p.iter().map(|p| p.0).fold(f32::INFINITY, f32::min),
+            y0: p.iter().map(|p| p.1).fold(f32::INFINITY, f32::min),
+            x1: p.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max),
+            y1: p.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max),
+        }
+    }
+}
+
+/// Integer pixel bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bounds {
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+}
+
+impl Bounds {
+    pub fn is_empty(&self) -> bool {
+        self.x1 <= self.x0 || self.y1 <= self.y0
+    }
+    pub fn intersect(&self, o: &Bounds) -> Bounds {
+        Bounds { x0: self.x0.max(o.x0), y0: self.y0.max(o.y0), x1: self.x1.min(o.x1), y1: self.y1.min(o.y1) }
+    }
+    fn around(r: &Rect) -> Bounds {
+        // Limits keep the conversion and later arithmetic in range.
+        let c = |v: f32| v.clamp(-1e8, 1e8);
+        Bounds {
+            x0: c(r.x0).floor() as i32,
+            y0: c(r.y0).floor() as i32,
+            x1: c(r.x1).ceil() as i32,
+            y1: c(r.y1).ceil() as i32,
+        }
+    }
+}
+
+/// A path as closed polygons in local coordinates; curves are flattened.
+#[derive(Clone, Debug, Default)]
+pub struct Path {
+    pub polygons: Vec<Vec<(f32, f32)>>,
+    /// Fill with the even-odd rule instead of non-zero.
+    pub even_odd: bool,
+}
+
+impl Path {
+    pub fn polygon(points: Vec<(f32, f32)>) -> Path {
+        Path { polygons: vec![points], even_odd: false }
+    }
+
+    pub fn rect(r: &Rect) -> Path {
+        Path::polygon(vec![(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)])
+    }
+
+    /// A rectangle with elliptical corners: top-left, top-right,
+    /// bottom-right, bottom-left radii as (horizontal, vertical).
+    pub fn rounded(r: &Rect, radii: &[(f32, f32); 4]) -> Path {
+        let mut p = Vec::new();
+        let corners = [
+            (r.x0, r.y0, 1.0, 1.0, 180.0f32),
+            (r.x1, r.y0, -1.0, 1.0, 270.0),
+            (r.x1, r.y1, -1.0, -1.0, 0.0),
+            (r.x0, r.y1, 1.0, -1.0, 90.0),
+        ];
+        for (&(x, y, sx, sy, start), &(rx, ry)) in corners.iter().zip(radii) {
+            if rx <= 0.0 || ry <= 0.0 {
+                p.push((x, y));
+                continue;
+            }
+            let (cx, cy) = (x + sx * rx, y + sy * ry);
+            let n = (rx.max(ry).sqrt() * 2.5).ceil().clamp(4.0, 64.0) as i32;
+            for i in 0..=n {
+                let (s, c) = (start + 90.0 * i as f32 / n as f32).to_radians().sin_cos();
+                p.push((cx + rx * c, cy + ry * s));
+            }
+        }
+        Path::polygon(p)
+    }
+
+    /// Adds `inner` with the opposite winding, cutting a hole.
+    pub fn minus(mut self, inner: Path) -> Path {
+        self.polygons.extend(inner.polygons.into_iter().map(|mut p| {
+            p.reverse();
+            p
+        }));
+        self
+    }
+
+}
+
+/// Builds a [`Path`] from drawing commands. `tolerance` is the size of a
+/// device pixel in path units.
+pub struct PathBuilder {
+    pub path: Path,
+    current: Vec<(f32, f32)>,
+    pub tolerance: f32,
+}
+
+impl PathBuilder {
+    pub fn new(tolerance: f32) -> Self {
+        PathBuilder { path: Path::default(), current: Vec::new(), tolerance: tolerance.max(1e-6) }
+    }
+    pub fn last(&self) -> (f32, f32) {
+        self.current.last().copied().unwrap_or_default()
+    }
+    pub fn move_to(&mut self, x: f32, y: f32) {
+        self.finish_polygon();
+        self.current.push((x, y));
+    }
+    pub fn line_to(&mut self, x: f32, y: f32) {
+        self.current.push((x, y));
+    }
+    fn steps(&self, length: f32) -> i32 {
+        ((length / self.tolerance).sqrt() * 1.5).ceil().clamp(2.0, 64.0) as i32
+    }
+    pub fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        let (x0, y0) = self.last();
+        let n = self.steps((x1 - x0).hypot(y1 - y0) + (x - x1).hypot(y - y1));
+        for i in 1..=n {
+            let t = i as f32 / n as f32;
+            let u = 1.0 - t;
+            self.current.push((
+                u * u * x0 + 2.0 * u * t * x1 + t * t * x,
+                u * u * y0 + 2.0 * u * t * y1 + t * t * y,
+            ));
+        }
+    }
+    pub fn cubic_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        let (x0, y0) = self.last();
+        let n = self.steps((x1 - x0).hypot(y1 - y0) + (x2 - x1).hypot(y2 - y1) + (x - x2).hypot(y - y2));
+        for i in 1..=n {
+            let t = i as f32 / n as f32;
+            let u = 1.0 - t;
+            let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+            self.current.push((a * x0 + b * x1 + c * x2 + d * x, a * y0 + b * y1 + c * y2 + d * y));
+        }
+    }
+    pub fn finish_polygon(&mut self) {
+        let p = std::mem::take(&mut self.current);
+        if p.len() > 1 {
+            self.path.polygons.push(p);
+        }
+    }
+    pub fn finish(mut self) -> Path {
+        self.finish_polygon();
+        self.path
+    }
+}
+
+/// Coverage values for a rectangle of pixels.
+#[derive(Clone, Debug)]
+pub struct Mask {
+    pub bounds: Bounds,
+    pub data: Vec<u8>,
+}
+
+impl Mask {
+    fn width(&self) -> usize {
+        (self.bounds.x1 - self.bounds.x0).max(0) as usize
+    }
+
+    pub fn from_path(path: &Path, m: &Matrix, limit: &Bounds) -> Mask {
+        let mut mask = Mask { bounds: path_bounds(path, m).intersect(limit), data: Vec::new() };
+        if mask.bounds.is_empty() {
+            mask.bounds = Bounds { x0: 0, y0: 0, x1: 0, y1: 0 };
+            return mask;
+        }
+        let w = mask.width();
+        let b = mask.bounds;
+        mask.data = vec![0; w * (b.y1 - b.y0) as usize];
+        rasterize(path, m, &b, |y, x, cov| {
+            let row = (y - b.y0) as usize * w + (x - b.x0) as usize;
+            for (d, c) in mask.data[row..].iter_mut().zip(cov) {
+                *d = (c * 255.0 + 0.5) as u8;
+            }
+        });
+        mask
+    }
+
+    fn row(&self, y: i32) -> Option<&[u8]> {
+        if y < self.bounds.y0 || y >= self.bounds.y1 {
+            return None;
+        }
+        let w = self.width();
+        let start = (y - self.bounds.y0) as usize * w;
+        Some(&self.data[start..start + w])
+    }
+
+    /// Approximates a Gaussian blur with three box blurs.
+    pub fn blurred(&self, sigma: f32) -> Mask {
+        let ideal = (sigma * sigma * 4.0 + 1.0).sqrt();
+        let r = (((ideal - 1.0) / 2.0).round() as i32).max(0);
+        if r == 0 {
+            return self.clone();
+        }
+        let pad = 3 * r;
+        let b = Bounds {
+            x0: self.bounds.x0 - pad,
+            y0: self.bounds.y0 - pad,
+            x1: self.bounds.x1 + pad,
+            y1: self.bounds.y1 + pad,
+        };
+        let (w, h) = ((b.x1 - b.x0) as usize, (b.y1 - b.y0) as usize);
+        let mut data = vec![0u8; w * h];
+        for (i, row) in self.data.chunks_exact(self.width().max(1)).enumerate() {
+            let at = (i + pad as usize) * w + pad as usize;
+            data[at..at + row.len()].copy_from_slice(row);
+        }
+        let mut line = Vec::new();
+        for _ in 0..3 {
+            for row in data.chunks_exact_mut(w) {
+                box_blur(row.iter().copied(), r as usize, &mut line);
+                row.copy_from_slice(&line);
+            }
+        }
+        // Work on columns through a transposed copy, which is kinder to caches.
+        let mut t = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                t[x * h + y] = data[y * w + x];
+            }
+        }
+        for _ in 0..3 {
+            for col in t.chunks_exact_mut(h) {
+                box_blur(col.iter().copied(), r as usize, &mut line);
+                col.copy_from_slice(&line);
+            }
+        }
+        for y in 0..h {
+            for x in 0..w {
+                data[y * w + x] = t[x * h + y];
+            }
+        }
+        Mask { bounds: b, data }
+    }
+}
+
+fn box_blur(src: impl Iterator<Item = u8>, r: usize, out: &mut Vec<u8>) {
+    let src: Vec<u8> = src.collect();
+    let n = src.len();
+    let size = (2 * r + 1) as u32;
+    out.clear();
+    let mut sum: u32 = src.iter().take(r).map(|&v| v as u32).sum();
+    for i in 0..n {
+        if i + r < n {
+            sum += src[i + r] as u32;
+        }
+        out.push(((sum + size / 2) / size) as u8);
+        if i >= r {
+            sum -= src[i - r] as u32;
+        }
+    }
+}
+
+fn path_bounds(path: &Path, m: &Matrix) -> Bounds {
+    let mut r = Rect { x0: f32::INFINITY, y0: f32::INFINITY, x1: f32::NEG_INFINITY, y1: f32::NEG_INFINITY };
+    for &(x, y) in path.polygons.iter().flatten() {
+        let (x, y) = m.apply(x, y);
+        r = Rect { x0: r.x0.min(x), y0: r.y0.min(y), x1: r.x1.max(x), y1: r.y1.max(y) };
+    }
+    if r.x0 > r.x1 || !(r.w() + r.h()).is_finite() {
+        return Bounds { x0: 0, y0: 0, x1: 0, y1: 0 };
+    }
+    Bounds::around(&r)
+}
+
+struct Edge {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    dir: f32,
+}
+
+/// Scan-converts a path with exact area coverage. `emit` receives a row, the
+/// first pixel and coverage values from 0 to 1. Overlaps saturate, which
+/// matches the non-zero rule for the shapes drawn here.
+fn rasterize(path: &Path, m: &Matrix, b: &Bounds, mut emit: impl FnMut(i32, i32, &[f32])) {
+    let (w, h) = ((b.x1 - b.x0) as usize, b.y1 - b.y0);
+    let (ox, oy) = (b.x0 as f32, b.y0 as f32);
+    let mut edges = Vec::new();
+    for p in &path.polygons {
+        let pt = |i: usize| {
+            let (x, y) = m.apply(p[i].0, p[i].1);
+            (x - ox, y - oy)
+        };
+        for i in 0..p.len() {
+            let (a, c) = (pt(i), pt((i + 1) % p.len()));
+            if a.1 == c.1 {
+                continue;
+            }
+            let (a, c, dir) = if a.1 < c.1 { (a, c, 1.0) } else { (c, a, -1.0) };
+            if c.1 > 0.0 && a.1 < h as f32 {
+                edges.push(Edge { x0: a.0, y0: a.1, x1: c.0, y1: c.1, dir });
+            }
+        }
+    }
+    edges.sort_by(|a, b| a.y0.total_cmp(&b.y0));
+    let mut active: Vec<usize> = Vec::new();
+    let mut next = 0;
+    let mut acc = vec![0.0f32; w + 2];
+    let mut cov = vec![0.0f32; w];
+    let maxx = w as f32;
+    for y in 0..h {
+        let (top, bottom) = (y as f32, (y + 1) as f32);
+        while next < edges.len() && edges[next].y0 < bottom {
+            active.push(next);
+            next += 1;
+        }
+        active.retain(|&e| edges[e].y1 > top);
+        if active.is_empty() {
+            if next == edges.len() {
+                break;
+            }
+            continue;
+        }
+        let (mut lo, mut hi) = (w, 0);
+        for &e in &active {
+            let e = &edges[e];
+            let slope = (e.x1 - e.x0) / (e.y1 - e.y0);
+            let (ya, yb) = (e.y0.max(top), e.y1.min(bottom));
+            let xa = (e.x0 + (ya - e.y0) * slope).clamp(0.0, maxx);
+            let xb = (e.x0 + (yb - e.y0) * slope).clamp(0.0, maxx);
+            let d = (yb - ya) * e.dir;
+            let (x0, x1) = if xa < xb { (xa, xb) } else { (xb, xa) };
+            let first = x0.floor();
+            let i = first as usize;
+            let last = x1.ceil() as usize;
+            lo = lo.min(i);
+            hi = hi.max(last + 1);
+            if last <= i + 1 {
+                // Within one pixel column.
+                let mid = 0.5 * (x0 + x1) - first;
+                acc[i] += d * (1.0 - mid);
+                acc[i + 1] += d * mid;
+            } else {
+                let s = 1.0 / (x1 - x0);
+                let f0 = 1.0 - (x0 - first);
+                let a0 = 0.5 * s * f0 * f0;
+                let f1 = x1 - last as f32 + 1.0;
+                let am = 0.5 * s * f1 * f1;
+                acc[i] += d * a0;
+                if last == i + 2 {
+                    acc[i + 1] += d * (1.0 - a0 - am);
+                } else {
+                    let a1 = s * (1.5 - (x0 - first));
+                    acc[i + 1] += d * (a1 - a0);
+                    for v in &mut acc[i + 2..last - 1] {
+                        *v += d * s;
+                    }
+                    let a2 = a1 + (last - i - 3) as f32 * s;
+                    acc[last - 1] += d * (1.0 - a2 - am);
+                }
+                acc[last] += d * am;
+            }
+        }
+        let hi = hi.min(w);
+        if lo < hi {
+            let mut sum = 0.0;
+            for i in lo..hi {
+                sum += acc[i];
+                let mut c = sum.abs();
+                if path.even_odd {
+                    c %= 2.0;
+                    c = c.min(2.0 - c);
+                }
+                cov[i] = if c > 0.998 { 1.0 } else if c < 0.002 { 0.0 } else { c };
+            }
+            emit(b.y0 + y, b.x0 + lo as i32, &cov[lo..hi]);
+        }
+        let end = (hi + 2).min(w + 2);
+        acc[lo.min(end)..end].fill(0.0);
+        acc[w..].fill(0.0);
+    }
+}
+
+/// What a shape is filled with, sampled at device pixel centres.
+pub trait Paint {
+    fn at(&self, x: f32, y: f32) -> Pixel;
+    fn solid(&self) -> Option<Pixel> {
+        None
+    }
+}
+
+impl Paint for Pixel {
+    fn at(&self, _: f32, _: f32) -> Pixel {
+        *self
+    }
+    fn solid(&self) -> Option<Pixel> {
+        Some(*self)
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Shape {
+    /// An axis-aligned rounded rectangle, evaluated analytically.
+    Rounded(Rect, [(f32, f32); 4]),
+    Mask(Rc<Mask>),
+}
+
+/// The intersection of a pixel rectangle and any number of shapes.
+#[derive(Clone, Debug)]
+pub struct Clip {
+    pub bounds: Bounds,
+    shapes: Vec<Shape>,
+}
+
+impl Clip {
+    pub fn new(bounds: Bounds) -> Self {
+        Clip { bounds, shapes: Vec::new() }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bounds.is_empty()
+    }
+
+    pub fn intersect(&self, r: &Rect, radii: &[(f32, f32); 4], m: &Matrix) -> Clip {
+        let mut c = self.clone();
+        let mapped = r.map(m);
+        let round = |v: f32| v.clamp(-1e8, 1e8).round() as i32;
+        let square = radii.iter().all(|r| r.0 <= 0.0 || r.1 <= 0.0);
+        if !m.is_axis_aligned() {
+            let mask = Mask::from_path(&Path::rounded(r, radii), m, &self.bounds);
+            c.bounds = c.bounds.intersect(&mask.bounds);
+            c.shapes.push(Shape::Mask(Rc::new(mask)));
+            return c;
+        }
+        // Rectangular clips snap to whole pixels.
+        let b = Bounds { x0: round(mapped.x0), y0: round(mapped.y0), x1: round(mapped.x1), y1: round(mapped.y1) };
+        c.bounds = c.bounds.intersect(&b);
+        if !square {
+            let (sx, sy) = (m.0[0].abs(), m.0[3].abs());
+            c.shapes.push(Shape::Rounded(mapped, radii.map(|r| (r.0 * sx, r.1 * sy))));
+        }
+        c
+    }
+
+    pub fn intersect_path(&self, p: &Path, m: &Matrix) -> Clip {
+        let mask = Mask::from_path(p, m, &self.bounds);
+        let mut c = self.clone();
+        c.bounds = c.bounds.intersect(&mask.bounds);
+        c.shapes.push(Shape::Mask(Rc::new(mask)));
+        c
+    }
+
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        let (ix, iy) = (x.floor() as i32, y.floor() as i32);
+        let b = &self.bounds;
+        ix >= b.x0 && ix < b.x1 && iy >= b.y0 && iy < b.y1 && self.coverage(ix, iy) > 0.5
+    }
+
+    fn coverage(&self, x: i32, y: i32) -> f32 {
+        let mut c = 1.0;
+        for s in &self.shapes {
+            c *= match s {
+                Shape::Rounded(r, radii) => rounded_coverage(r, radii, x as f32 + 0.5, y as f32 + 0.5),
+                Shape::Mask(m) => {
+                    if x < m.bounds.x0 || x >= m.bounds.x1 {
+                        0.0
+                    } else {
+                        m.row(y).map_or(0.0, |r| r[(x - m.bounds.x0) as usize] as f32 / 255.0)
+                    }
+                }
+            };
+        }
+        c
+    }
+
+    /// Whether every pixel of a row span is fully inside.
+    fn row_is_open(&self, y: i32, x0: i32, x1: i32) -> bool {
+        self.shapes.iter().all(|s| match s {
+            Shape::Rounded(r, radii) => {
+                let yc = y as f32 + 0.5;
+                let clear = |x: i32| {
+                    let x = x as f32 + 0.5;
+                    !radii.iter().enumerate().any(|(i, &(rx, ry))| {
+                        let left = i == 0 || i == 3;
+                        let top = i < 2;
+                        (if left { x < r.x0 + rx } else { x > r.x1 - rx })
+                            && (if top { yc < r.y0 + ry } else { yc > r.y1 - ry })
+                    })
+                };
+                clear(x0) && clear(x1 - 1)
+            }
+            Shape::Mask(_) => false,
+        })
+    }
+}
+
+fn rounded_coverage(r: &Rect, radii: &[(f32, f32); 4], x: f32, y: f32) -> f32 {
+    let (left, top) = (x < (r.x0 + r.x1) / 2.0, y < (r.y0 + r.y1) / 2.0);
+    let (rx, ry) = radii[match (left, top) {
+        (true, true) => 0,
+        (false, true) => 1,
+        (false, false) => 2,
+        (true, false) => 3,
+    }];
+    if rx <= 0.0 || ry <= 0.0 {
+        return 1.0;
+    }
+    let dx = if left { r.x0 + rx - x } else { x - (r.x1 - rx) };
+    let dy = if top { r.y0 + ry - y } else { y - (r.y1 - ry) };
+    if dx <= 0.0 || dy <= 0.0 {
+        return 1.0;
+    }
+    // First-order distance to the ellipse.
+    let (nx, ny) = (dx / rx, dy / ry);
+    let f = nx.hypot(ny);
+    let grad = (nx / rx).hypot(ny / ry) / f.max(1e-6);
+    (0.5 - (f - 1.0) / grad.max(1e-6)).clamp(0.0, 1.0)
+}
+
+pub struct Canvas {
+    pub width: i32,
+    pub height: i32,
+    /// Device position of the top-left pixel; non-zero for layers.
+    origin: (i32, i32),
+    pub pixels: Vec<Pixel>,
+}
+
+#[inline]
+fn blend(dst: &mut Pixel, src: Pixel, coverage: u32) {
+    if coverage == 255 && src[3] == 255 {
+        *dst = src;
+        return;
+    }
+    let div = |v: u32| (v + 128 + ((v + 128) >> 8)) >> 8;
+    let a = div(src[3] as u32 * coverage);
+    let inv = 255 - a;
+    for i in 0..4 {
+        let s = div(src[i] as u32 * coverage);
+        dst[i] = (s + div(dst[i] as u32 * inv)).min(255) as u8;
+    }
+}
+
+impl Canvas {
+    pub fn new(width: i32, height: i32) -> Self {
+        let (width, height) = (width.max(1), height.max(1));
+        Canvas { width, height, origin: (0, 0), pixels: vec![[0; 4]; (width * height) as usize] }
+    }
+
+    pub fn layer(b: &Bounds) -> Self {
+        let mut c = Canvas::new(b.x1 - b.x0, b.y1 - b.y0);
+        c.origin = (b.x0, b.y0);
+        c
+    }
+
+    pub fn bounds(&self) -> Bounds {
+        let (x, y) = self.origin;
+        Bounds { x0: x, y0: y, x1: x + self.width, y1: y + self.height }
+    }
+
+    fn span(&mut self, y: i32, x0: i32, x1: i32) -> &mut [Pixel] {
+        let row = (y - self.origin.1) as usize * self.width as usize;
+        let at = |x: i32| row + (x - self.origin.0) as usize;
+        let (a, b) = (at(x0), at(x1));
+        &mut self.pixels[a..b]
+    }
+
+    fn fill_row(&mut self, y: i32, x: i32, cov: Option<&[f32]>, len: usize, paint: &dyn Paint, clip: &Clip) {
+        let x1 = x + len as i32;
+        let open = clip.row_is_open(y, x, x1);
+        let solid = paint.solid();
+        let row = self.span(y, x, x1);
+        if let (true, None, Some(p)) = (open, cov, solid) {
+            if p[3] == 255 {
+                row.fill(p);
+                return;
+            }
+        }
+        for (i, d) in row.iter_mut().enumerate() {
+            let mut c = cov.map_or(1.0, |c| c[i]);
+            if c <= 0.0 {
+                continue;
+            }
+            let px = x + i as i32;
+            if !open {
+                c *= clip.coverage(px, y);
+            }
+            let s = solid.unwrap_or_else(|| paint.at(px as f32 + 0.5, y as f32 + 0.5));
+            blend(d, s, (c * 255.0 + 0.5) as u32);
+        }
+    }
+
+    pub fn fill_path(&mut self, path: &Path, m: &Matrix, paint: &dyn Paint, clip: &Clip) {
+        let b = path_bounds(path, m).intersect(&clip.bounds).intersect(&self.bounds());
+        if b.is_empty() {
+            return;
+        }
+        rasterize(path, m, &b, |y, x, cov| self.fill_row(y, x, Some(cov), cov.len(), paint, clip));
+    }
+
+    pub fn fill_rect(&mut self, r: &Rect, m: &Matrix, paint: &dyn Paint, clip: &Clip) {
+        if r.is_empty() {
+            return;
+        }
+        if !m.is_axis_aligned() {
+            return self.fill_path(&Path::rect(r), m, paint, clip);
+        }
+        let d = r.map(m);
+        let near = |v: f32| (v - v.round()).abs() < 0.01;
+        if !(near(d.x0) && near(d.y0) && near(d.x1) && near(d.y1)) {
+            return self.fill_path(&Path::rect(r), m, paint, clip);
+        }
+        let d = Rect { x0: d.x0.round(), y0: d.y0.round(), x1: d.x1.round(), y1: d.y1.round() };
+        let b = Bounds::around(&d).intersect(&clip.bounds).intersect(&self.bounds());
+        if b.is_empty() {
+            return;
+        }
+        for y in b.y0..b.y1 {
+            self.fill_row(y, b.x0, None, (b.x1 - b.x0) as usize, paint, clip);
+        }
+    }
+
+    /// Fills through a mask placed at an offset.
+    pub fn fill_mask(&mut self, mask: &Mask, dx: i32, dy: i32, paint: &dyn Paint, clip: &Clip) {
+        let mb = &mask.bounds;
+        let at = Bounds { x0: mb.x0 + dx, y0: mb.y0 + dy, x1: mb.x1 + dx, y1: mb.y1 + dy };
+        let b = at.intersect(&clip.bounds).intersect(&self.bounds());
+        if b.is_empty() {
+            return;
+        }
+        let mut cov = vec![0.0; (b.x1 - b.x0) as usize];
+        for y in b.y0..b.y1 {
+            let Some(row) = mask.row(y - dy) else { continue };
+            let row = &row[(b.x0 - at.x0) as usize..];
+            if row.iter().take(cov.len()).all(|&v| v == 0) {
+                continue;
+            }
+            for (c, v) in cov.iter_mut().zip(row) {
+                *c = *v as f32 / 255.0;
+            }
+            self.fill_row(y, b.x0, Some(&cov), cov.len(), paint, clip);
+        }
+    }
+
+    /// Composites a layer with uniform opacity.
+    pub fn draw_layer(&mut self, layer: &Canvas, opacity: f32) {
+        let b = layer.bounds().intersect(&self.bounds());
+        let alpha = (opacity.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        if b.is_empty() || alpha == 0 {
+            return;
+        }
+        for y in b.y0..b.y1 {
+            let start = (y - layer.origin.1) as usize * layer.width as usize + (b.x0 - layer.origin.0) as usize;
+            let src = &layer.pixels[start..start + (b.x1 - b.x0) as usize];
+            for (d, s) in self.span(y, b.x0, b.x1).iter_mut().zip(src) {
+                if s[3] != 0 {
+                    blend(d, *s, alpha);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RED: Pixel = [255, 0, 0, 255];
+
+    fn total(c: &Canvas) -> f32 {
+        c.pixels.iter().map(|p| p[3] as f32 / 255.0).sum()
+    }
+
+    #[test]
+    fn coverage_equals_area() {
+        let clip = Clip::new(Bounds { x0: 0, y0: 0, x1: 100, y1: 100 });
+        let shapes = [
+            (Path::rect(&Rect::new(10.3, 20.6, 30.5, 7.25)), 30.5 * 7.25),
+            (Path::polygon(vec![(5.0, 5.0), (90.0, 20.0), (30.0, 80.0)]), 0.5 * (85.0 * 75.0 - 25.0 * 15.0)),
+            (Path::rounded(&Rect::new(10.0, 10.0, 60.0, 60.0), &[(30.0, 30.0); 4]), std::f32::consts::PI * 900.0),
+        ];
+        for (p, area) in shapes {
+            let mut c = Canvas::new(100, 100);
+            c.fill_path(&p, &Matrix::IDENTITY, &RED, &clip);
+            let got = total(&c);
+            assert!((got - area).abs() < area * 0.005, "{got} vs {area}");
+        }
+    }
+
+    #[test]
+    fn paths_leaving_the_canvas() {
+        // Parts outside on the left must still fill the pixels inside.
+        let clip = Clip::new(Bounds { x0: 0, y0: 0, x1: 10, y1: 10 });
+        let mut c = Canvas::new(10, 10);
+        c.fill_path(&Path::rect(&Rect::new(-50.0, -50.0, 55.0, 200.0)), &Matrix::IDENTITY, &RED, &clip);
+        assert!((total(&c) - 50.0).abs() < 0.01);
+        assert_eq!((c.pixels[4], c.pixels[5]), (RED, [0; 4]));
+    }
+
+    #[test]
+    fn rounded_clip_matches_rounded_path() {
+        let r = Rect::new(10.0, 10.0, 60.0, 40.0);
+        let radii = [(20.0, 20.0), (5.0, 5.0), (0.0, 0.0), (20.0, 10.0)];
+        let full = Clip::new(Bounds { x0: 0, y0: 0, x1: 100, y1: 100 });
+        let (mut a, mut b) = (Canvas::new(100, 100), Canvas::new(100, 100));
+        a.fill_path(&Path::rounded(&r, &radii), &Matrix::IDENTITY, &RED, &full);
+        let clip = full.intersect(&r, &radii, &Matrix::IDENTITY);
+        b.fill_rect(&Rect::new(0.0, 0.0, 100.0, 100.0), &Matrix::IDENTITY, &RED, &clip);
+        assert!((total(&a) - total(&b)).abs() < 5.0, "{} vs {}", total(&a), total(&b));
+    }
+
+    #[test]
+    fn blending() {
+        let mut d = [255, 255, 255, 255];
+        blend(&mut d, premultiply(Color { r: 0, g: 0, b: 0, a: 128 }), 255);
+        assert_eq!(d, [127, 127, 127, 255]);
+    }
+
+    #[test]
+    fn blur_preserves_mass() {
+        let b = Bounds { x0: 0, y0: 0, x1: 20, y1: 20 };
+        let m = Mask { bounds: b, data: vec![255; 400] }.blurred(4.0);
+        let sum: f32 = m.data.iter().map(|&v| v as f32 / 255.0).sum();
+        assert!((sum - 400.0).abs() < 12.0, "{sum}");
+    }
+
+    #[test]
+    fn matrices() {
+        let m = Matrix::translate(5.0, 0.0).then(Matrix::rotate(std::f32::consts::FRAC_PI_2));
+        let (x, y) = m.apply(1.0, 0.0);
+        assert!((x - 5.0).abs() < 1e-5 && (y - 1.0).abs() < 1e-5);
+        let (x, y) = m.invert().unwrap().apply(x, y);
+        assert!((x - 1.0).abs() < 1e-5 && y.abs() < 1e-5);
+    }
+}

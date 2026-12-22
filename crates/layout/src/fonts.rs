@@ -285,6 +285,10 @@ impl FontContext {
         out
     }
 
+    pub fn units_per_em(&self, face: FaceId) -> f32 {
+        self.faces[face.0 as usize].upem
+    }
+
     /// Feeds a glyph outline to `builder` in font units (y up). Returns the
     /// scale from font units to pixels at the given size.
     pub fn outline(&self, face: FaceId, glyph: u16, size: f32, builder: &mut dyn OutlineBuilder) -> f32 {

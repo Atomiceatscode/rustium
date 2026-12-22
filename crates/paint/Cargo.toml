@@ -6,4 +6,6 @@ publish.workspace = true
 
 [dependencies]
 rustium-css.workspace = true
+rustium-dom.workspace = true
+rustium-html.workspace = true
 rustium-layout.workspace = true

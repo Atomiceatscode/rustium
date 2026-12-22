@@ -446,6 +446,8 @@ name = "rustium-paint"
 version = "0.1.0"
 dependencies = [
  "rustium-css",
+ "rustium-dom",
+ "rustium-html",
  "rustium-layout",
 ]
 

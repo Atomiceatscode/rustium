@@ -13,6 +13,7 @@ mod table;
 
 pub use boxes::{BoxId, BoxKind, BoxNode, BoxTree, Replaced};
 pub use fonts::{FaceId, FontContext, FontMetrics, Glyph, ShapedText};
+pub use rustybuzz::ttf_parser::OutlineBuilder;
 
 use rustium_css::style::*;
 use rustium_css::{Color, ComputedStyle, Lp, Size, StyleTree};
@@ -157,7 +158,6 @@ struct Layouter<'a> {
     tree: &'a BoxTree,
     fonts: &'a mut FontContext,
     images: ImageSizes<'a>,
-    viewport: (f32, f32),
     /// Text decorations propagated from block ancestors.
     decorations: Vec<Decoration>,
     /// Shaped inline content, by container.
@@ -181,7 +181,6 @@ pub fn layout_document(
         tree: &tree,
         fonts,
         images,
-        viewport: (width, height),
         decorations: Vec::new(),
         segments: HashMap::new(),
         measured: HashMap::new(),
@@ -193,13 +192,15 @@ pub fn layout_document(
     frag.x = e.margin[LEFT];
     frag.y = e.margin[TOP];
     let bottom = frag.y + frag.h + e.margin[BOTTOM];
-    let pending = page.adopt(frag);
+    let mut pending = page.adopt(frag);
     page.h = height.max(bottom);
     // Whatever is left is positioned against the initial containing block.
-    for p in pending {
-        let f = l.layout_absolute(p, width, height);
-        page.pending.extend(f.pending.iter().copied());
-        page.children.push(f);
+    // These boxes may in turn contain fixed ones.
+    pending.reverse();
+    while let Some(p) = pending.pop() {
+        let mut f = l.layout_absolute(p, width, height);
+        f.fixed = f.style.position == Position::Fixed;
+        pending.extend(page.adopt(f));
     }
     Some(page)
 }
@@ -527,8 +528,6 @@ impl<'a> Layouter<'a> {
     /// Lays out an absolutely positioned box (CSS 2 §10.3.7, §10.6.4).
     fn layout_absolute(&mut self, p: Pending, cbw: f32, cbh: f32) -> Fragment {
         let s = self.style(p.id);
-        let fixed = s.position == Position::Fixed;
-        let (cbw, cbh) = if fixed { self.viewport } else { (cbw, cbh) };
         let e = self.edges(p.id, cbw);
         let side = |i: usize, basis: f32| definite(&s.inset[i], Some(basis));
         let (l, r) = (side(LEFT, cbw), side(RIGHT, cbw));
@@ -568,7 +567,6 @@ impl<'a> Layouter<'a> {
         };
         f.x = place(l, r, cbw, f.w, [LEFT, RIGHT], p.x);
         f.y = place(t, b, cbh, f.h, [TOP, BOTTOM], p.y);
-        f.fixed = fixed;
         f
     }
 
@@ -581,7 +579,9 @@ impl<'a> Layouter<'a> {
                 Some(s) => (Some(s), true),
                 None => (None, false),
             },
-            _ => (None, false),
+            // The default object size, for content without a natural one.
+            Replaced::Svg { ratio: None } | Replaced::Placeholder => (Some((300.0, 150.0)), true),
+            Replaced::Svg { .. } => (None, true),
         }
     }
 
@@ -595,7 +595,15 @@ impl<'a> Layouter<'a> {
                 return self.layout_alt_text(id, alt, c, e);
             }
         }
-        let ratio = natural.filter(|n| n.0 > 0.0 && n.1 > 0.0).map(|n| n.0 / n.1).or(s.aspect_ratio);
+        let svg_ratio = match r {
+            Replaced::Svg { ratio } => *ratio,
+            _ => None,
+        };
+        let is_image = matches!(r, Replaced::Image { .. });
+        let ratio = s
+            .aspect_ratio
+            .or(svg_ratio)
+            .or_else(|| natural.filter(|n| is_image && n.0 > 0.0 && n.1 > 0.0).map(|n| n.0 / n.1));
         let avail = match c.width {
             Width::Shrink(a) => a,
             _ => c.cbw,
@@ -619,6 +627,11 @@ impl<'a> Layouter<'a> {
             (Some(w), None, None) => (w, nh),
             (None, Some(h), Some(r)) => (h * r, h),
             (None, Some(h), None) => (nw, h),
+            // A ratio without a size fills the available width.
+            (None, None, Some(r)) if svg_ratio.is_some() => {
+                let w = if avail < 1e6 { (avail - e.bp_h()).max(0.0) } else { 300.0 };
+                (w, w / r)
+            }
             (None, None, _) => (nw, nh),
         };
         let forced_w = matches!(c.width, Width::Exact(_));
@@ -731,10 +744,13 @@ impl<'a> Layouter<'a> {
                 return self.layout_alt_text(id, alt, &c, e).w - e.bp_h();
             }
         }
-        let ratio = natural.filter(|n| n.1 > 0.0).map(|n| n.0 / n.1).or(s.aspect_ratio);
-        match (definite(&s.height, None), ratio) {
+        let ratio = match r {
+            Replaced::Svg { ratio } => *ratio,
+            _ => natural.filter(|n| n.1 > 0.0).map(|n| n.0 / n.1),
+        };
+        match (definite(&s.height, None), s.aspect_ratio.or(ratio)) {
             (Some(h), Some(r)) => (Self::to_border_box(s, h, e.bp_v()) - e.bp_v()) * r,
-            _ => natural.map_or(0.0, |n| n.0),
+            _ => natural.map_or(if ratio.is_some() { 300.0 } else { 0.0 }, |n| n.0),
         }
     }
 

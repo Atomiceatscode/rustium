@@ -142,6 +142,16 @@ impl DecorationLines {
     }
 }
 
+/// The `fill` or `stroke` of an SVG shape.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SvgPaint {
+    None,
+    /// `None` is `currentcolor`.
+    Color(Option<Color>),
+    /// A paint server such as a gradient, by element id.
+    Url(Rc<str>),
+}
+
 /// Inherited properties.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextStyle {
@@ -165,6 +175,15 @@ pub struct TextStyle {
     pub pointer_events: bool,
     pub border_collapse: bool,
     pub border_spacing: (f32, f32),
+    pub fill: SvgPaint,
+    pub stroke: SvgPaint,
+    pub stroke_width: f32,
+    pub fill_opacity: f32,
+    pub stroke_opacity: f32,
+    pub fill_even_odd: bool,
+    pub stroke_round_cap: bool,
+    pub stroke_square_cap: bool,
+    pub stroke_round_join: bool,
     pub vars: Rc<HashMap<Rc<str>, Rc<[Token]>>>,
 }
 
@@ -343,6 +362,15 @@ impl Default for TextStyle {
             pointer_events: true,
             border_collapse: false,
             border_spacing: (0.0, 0.0),
+            fill: SvgPaint::Color(Some(Color::BLACK)),
+            stroke: SvgPaint::None,
+            stroke_width: 1.0,
+            fill_opacity: 1.0,
+            stroke_opacity: 1.0,
+            fill_even_odd: false,
+            stroke_round_cap: false,
+            stroke_square_cap: false,
+            stroke_round_join: false,
             vars: Rc::default(),
         }
     }

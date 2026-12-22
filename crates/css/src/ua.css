@@ -114,8 +114,6 @@ video, canvas, object, embed { width: 300px; height: 150px; }
 object, embed { width: auto; height: auto; }
 video { object-fit: contain; background: black; }
 audio:not([controls]) { display: none; }
-svg:not([width]) { width: 300px; }
-svg:not([height]) { height: 150px; }
 img, svg, video, canvas, iframe { overflow: hidden; }
 
 details > summary:first-of-type { display: list-item; list-style: disc inside; cursor: default; }

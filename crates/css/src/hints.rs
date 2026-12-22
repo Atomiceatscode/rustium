@@ -6,6 +6,26 @@ use crate::values::{hex_color, named_color, Color};
 use rustium_dom::{Document, Element, NodeId};
 use std::fmt::Write;
 
+/// SVG presentation attributes (SVG 2 §6.6).
+pub fn svg_presentation_attributes(e: &Element) -> Vec<Declaration> {
+    const PROPERTIES: &[&str] = &[
+        "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "fill-rule", "fill-opacity",
+        "stroke-opacity", "opacity", "color", "display", "visibility",
+    ];
+    let mut css = String::new();
+    for a in &e.attrs {
+        let name = a.name.as_str();
+        if PROPERTIES.contains(&name) {
+            let _ = write!(css, "{name}:{};", a.value);
+        } else if e.name == "svg" && matches!(name, "width" | "height") {
+            if let Some(d) = parse_dimension(&a.value) {
+                let _ = write!(css, "{name}:{d};");
+            }
+        }
+    }
+    parse_declarations(&css)
+}
+
 pub fn presentational_hints(doc: &Document, n: NodeId, e: &Element) -> Vec<Declaration> {
     if e.attrs.is_empty() && !matches!(e.name.as_str(), "td" | "th") {
         return Vec::new();

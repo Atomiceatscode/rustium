@@ -29,7 +29,8 @@ pub enum BoxKind {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Replaced {
     Image { url: Rc<str>, alt: Rc<str> },
-    Svg,
+    /// An `<svg>` element and the aspect ratio from its `viewBox`.
+    Svg { ratio: Option<f32> },
     /// Content this engine cannot render: video, canvas, frames, plug-ins.
     Placeholder,
 }
@@ -526,7 +527,11 @@ fn selected_option(doc: &Document, select: NodeId) -> Option<NodeId> {
 
 fn replaced(e: &Element) -> Option<Replaced> {
     if e.ns == Namespace::Svg && e.name == "svg" {
-        return Some(Replaced::Svg);
+        let numbers = |v: &str| -> Vec<f32> {
+            v.split([' ', ',', '\t', '\n']).filter(|p| !p.is_empty()).filter_map(|p| p.parse().ok()).collect()
+        };
+        let ratio = e.attr("viewBox").map(numbers).filter(|v| v.len() == 4 && v[2] > 0.0 && v[3] > 0.0);
+        return Some(Replaced::Svg { ratio: ratio.map(|v| v[2] / v[3]) });
     }
     if e.ns != Namespace::Html {
         return None;

@@ -1,0 +1,1077 @@
+//! Painting: walks the fragment tree in CSS painting order (CSS 2 Appendix E)
+//! and draws it on a software canvas. The same walk answers hit tests.
+
+mod bitmap;
+mod canvas;
+mod svg;
+
+pub use bitmap::Bitmap;
+pub use canvas::{Bounds, Canvas, Clip, Matrix, Path, Pixel, Rect};
+pub use svg::render_document as render_svg;
+
+use bitmap::{GradientPaint, GradientShape, ImagePaint};
+use canvas::{premultiply, Mask, Paint, PathBuilder};
+use rustium_css::style::*;
+use rustium_css::{Color, ComputedStyle, Size, StyleTree};
+use rustium_dom::{Document, NodeId};
+use rustium_layout::{FaceId, FontContext, Fragment, FragmentKind, Replaced, TextRun};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// Identifies a shadow: size, blur and radii as bits.
+type ShadowKey = [u32; 11];
+
+/// Images and rendering caches, kept between frames.
+#[derive(Default)]
+pub struct Resources {
+    /// Decoded images by the URL used in the page.
+    pub images: HashMap<String, Rc<Bitmap>>,
+    scaled: HashMap<(usize, u32, u32), Rc<Bitmap>>,
+    glyphs: HashMap<(FaceId, u16, u32, u8), Rc<Mask>>,
+    shadows: HashMap<ShadowKey, Rc<Mask>>,
+}
+
+impl Resources {
+    pub fn add_image(&mut self, url: &str, b: Bitmap) {
+        self.scaled.clear();
+        self.images.insert(url.to_string(), Rc::new(b));
+    }
+
+    /// Forgets everything that belongs to a page, keeping glyphs.
+    pub fn clear_page(&mut self) {
+        self.images.clear();
+        self.scaled.clear();
+        self.shadows.clear();
+    }
+
+    fn scaled(&mut self, b: &Rc<Bitmap>, w: u32, h: u32) -> Rc<Bitmap> {
+        if (w, h) == (b.width, b.height) {
+            return b.clone();
+        }
+        let key = (Rc::as_ptr(b) as usize, w, h);
+        self.scaled.entry(key).or_insert_with(|| Rc::new(b.scaled(w, h))).clone()
+    }
+}
+
+/// Scroll offsets of the page and of scrollable elements.
+#[derive(Clone, Debug, Default)]
+pub struct Scroll {
+    pub page: (f32, f32),
+    pub elements: HashMap<NodeId, (f32, f32)>,
+}
+
+/// Everything needed to paint a page or to look something up in it.
+pub struct Scene<'a> {
+    pub doc: &'a Document,
+    pub styles: &'a StyleTree,
+    pub page: &'a Fragment,
+    pub scroll: &'a Scroll,
+    /// Device pixels per CSS pixel.
+    pub scale: f32,
+}
+
+/// What lies under a point.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Hit {
+    pub node: Option<NodeId>,
+    /// Scrollable boxes under the point, innermost last, with how far each
+    /// can scroll.
+    pub scrollers: Vec<(NodeId, f32, f32)>,
+}
+
+enum Target<'a> {
+    Canvas(&'a mut Canvas),
+    /// Nothing is drawn; the topmost box at this device position is recorded.
+    Probe(f32, f32, Hit),
+}
+
+struct Painter<'a> {
+    scene: &'a Scene<'a>,
+    target: Target<'a>,
+    fonts: &'a mut FontContext,
+    res: &'a mut Resources,
+    root_context: Context,
+}
+
+/// State inherited down the tree while painting.
+#[derive(Clone)]
+struct Context {
+    m: Matrix,
+    clip: Clip,
+    /// Top of the visible part of the nearest scroll container, for sticky
+    /// positioning.
+    port_top: f32,
+}
+
+/// A positioned box waiting for its turn in the painting order.
+struct Layer<'f> {
+    f: &'f Fragment,
+    x: f32,
+    y: f32,
+    cx: Context,
+    z: i32,
+}
+
+pub fn paint(scene: &Scene, canvas: &mut Canvas, fonts: &mut FontContext, res: &mut Resources) {
+    let bounds = canvas.bounds();
+    canvas.fill_rect(
+        &Rect { x0: bounds.x0 as f32, y0: bounds.y0 as f32, x1: bounds.x1 as f32, y1: bounds.y1 as f32 },
+        &Matrix::IDENTITY,
+        &[255u8; 4],
+        &Clip::new(bounds),
+    );
+    Painter::new(scene, Target::Canvas(canvas), fonts, res, bounds).run();
+}
+
+/// Finds what is at a position given in CSS pixels relative to the viewport.
+pub fn hit_test(scene: &Scene, x: f32, y: f32, fonts: &mut FontContext, res: &mut Resources) -> Hit {
+    let huge = Bounds { x0: -1_000_000, y0: -1_000_000, x1: 1_000_000, y1: 1_000_000 };
+    let target = Target::Probe(x * scene.scale, y * scene.scale, Hit::default());
+    let mut p = Painter::new(scene, target, fonts, res, huge);
+    p.run();
+    match p.target {
+        Target::Probe(_, _, h) => h,
+        Target::Canvas(_) => unreachable!(),
+    }
+}
+
+fn is_layer(s: &ComputedStyle) -> bool {
+    s.is_positioned() || s.opacity < 1.0 || !s.transform.is_empty()
+}
+
+fn is_stacking_context(s: &ComputedStyle) -> bool {
+    s.z_index.is_some() && s.is_positioned()
+        || s.opacity < 1.0
+        || !s.transform.is_empty()
+        || matches!(s.position, Position::Fixed | Position::Sticky)
+}
+
+fn is_inline_level(f: &Fragment) -> bool {
+    !matches!(f.kind, FragmentKind::Box | FragmentKind::Replaced(_)) || f.style.display.is_inline_level()
+}
+
+fn border_box(f: &Fragment, x: f32, y: f32) -> Rect {
+    Rect { x0: x, y0: y + f.box_top, x1: x + f.w, y1: y + f.h }
+}
+
+fn padding_box(f: &Fragment, x: f32, y: f32) -> Rect {
+    let s = &f.style;
+    border_box(f, x, y).inset(s.border(TOP), s.border(RIGHT), s.border(BOTTOM), s.border(LEFT))
+}
+
+/// Corner radii, scaled down when neighbours would overlap.
+fn radii(s: &ComputedStyle, r: &Rect) -> [(f32, f32); 4] {
+    let (w, h) = (r.w(), r.h());
+    let mut out = [0, 1, 2, 3].map(|i| {
+        let l = &s.border_radius[i];
+        (l.resolve(w).max(0.0), l.resolve(h).max(0.0))
+    });
+    let fit = |sum: f32, len: f32| if sum > len && sum > 0.0 { len / sum } else { 1.0 };
+    let k = fit(out[0].0 + out[1].0, w)
+        .min(fit(out[3].0 + out[2].0, w))
+        .min(fit(out[0].1 + out[3].1, h))
+        .min(fit(out[1].1 + out[2].1, h));
+    out.iter_mut().for_each(|r| *r = (r.0 * k, r.1 * k));
+    out
+}
+
+fn inner_radii(outer: [(f32, f32); 4], s: &ComputedStyle) -> [(f32, f32); 4] {
+    let b = [s.border(TOP), s.border(RIGHT), s.border(BOTTOM), s.border(LEFT)];
+    let shrink = |r: (f32, f32), h: usize, v: usize| ((r.0 - b[h]).max(0.0), (r.1 - b[v]).max(0.0));
+    [
+        shrink(outer[0], LEFT, TOP),
+        shrink(outer[1], RIGHT, TOP),
+        shrink(outer[2], RIGHT, BOTTOM),
+        shrink(outer[3], LEFT, BOTTOM),
+    ]
+}
+
+/// The furthest a box's content can scroll. Positions are relative to the
+/// fragment's border box.
+fn scroll_range(f: &Fragment) -> (f32, f32) {
+    fn extent(f: &Fragment, x: f32, y: f32, max: &mut (f32, f32)) {
+        for c in &f.children {
+            let (cx, cy) = (x + c.x, y + c.y);
+            max.0 = max.0.max(cx + c.w);
+            max.1 = max.1.max(cy + c.h);
+            if !c.style.clips() {
+                extent(c, cx, cy, max);
+            }
+        }
+    }
+    let p = padding_box(f, 0.0, 0.0);
+    let mut max = (0.0, 0.0);
+    extent(f, 0.0, 0.0, &mut max);
+    if max.1 > p.y1 {
+        max.1 += f.padding[BOTTOM];
+    }
+    ((max.0 - p.x1).max(0.0), (max.1 - p.y1).max(0.0))
+}
+
+impl<'a> Painter<'a> {
+    fn new(
+        scene: &'a Scene<'a>,
+        target: Target<'a>,
+        fonts: &'a mut FontContext,
+        res: &'a mut Resources,
+        bounds: Bounds,
+    ) -> Self {
+        let root = Context { m: Matrix::scale(scene.scale, scene.scale), clip: Clip::new(bounds), port_top: 0.0 };
+        Painter { scene, target, fonts, res, root_context: root }
+    }
+
+    fn run(&mut self) {
+        let page = self.scene.page;
+        let (sx, sy) = self.scene.scroll.page;
+        let mut cx = self.root_context.clone();
+        // Whole device pixels keep text crisp while scrolling.
+        let k = self.scene.scale;
+        let snap = |v: f32| (v * k).round() / k;
+        cx.m = cx.m.then(Matrix::translate(-snap(sx), -snap(sy)));
+        cx.port_top = sy;
+        if let Some(root) = page.children.first().filter(|r| r.style.has_background()) {
+            // The root element's background covers the whole canvas.
+            let b = self.root_context.clip.bounds;
+            let area = Rect { x0: b.x0 as f32 / k + sx, y0: b.y0 as f32 / k + sy, x1: b.x1 as f32 / k + sx, y1: b.y1 as f32 / k + sy };
+            let origin = border_box(root, root.x, root.y);
+            self.paint_background(&root.style, &area, &origin, &[(0.0, 0.0); 4], &cx);
+        }
+        self.paint_contents(page, 0.0, 0.0, &cx, true);
+    }
+
+    /// Records a hit if the probed point is inside.
+    fn probe(&mut self, node: Option<NodeId>, s: &ComputedStyle, r: &Rect, cx: &Context) {
+        let Target::Probe(px, py, hit) = &mut self.target else { return };
+        if !s.text.pointer_events || !s.text.visible || !cx.clip.contains(*px, *py) {
+            return;
+        }
+        let Some((x, y)) = cx.m.invert().map(|i| i.apply(*px, *py)) else { return };
+        if r.contains(x, y) && node.is_some() {
+            hit.node = node;
+        }
+    }
+
+    fn drawing(&self) -> bool {
+        matches!(self.target, Target::Canvas(_))
+    }
+
+    /// Paints a box as a unit. `own_layers` is false when positioned
+    /// descendants belong to an enclosing stacking context.
+    fn paint_unit(&mut self, f: &Fragment, x: f32, y: f32, cx: &Context, own_layers: bool) {
+        let s = &f.style;
+        let mut cx = cx.clone();
+        if !s.transform.is_empty() {
+            let (ox, oy) = (x + f.w / 2.0, y + f.h / 2.0);
+            let mut m = Matrix::translate(ox, oy);
+            for t in s.transform.iter() {
+                m = m.then(match t {
+                    Transform::Translate(tx, ty) => Matrix::translate(tx.resolve(f.w), ty.resolve(f.h)),
+                    Transform::Scale(sx, sy) => Matrix::scale(*sx, *sy),
+                    Transform::Rotate(deg) => Matrix::rotate(deg.to_radians()),
+                    Transform::Matrix(v) => Matrix(*v),
+                });
+            }
+            cx.m = cx.m.then(m).then(Matrix::translate(-ox, -oy));
+        }
+        if cx.clip.is_empty() {
+            return;
+        }
+        if s.opacity < 1.0 && self.drawing() {
+            if s.opacity <= 0.0 {
+                return;
+            }
+            let Target::Canvas(canvas) = &mut self.target else { return };
+            let b = cx.clip.bounds.intersect(&canvas.bounds());
+            if b.is_empty() {
+                return;
+            }
+            let mut layer = Canvas::layer(&b);
+            let mut sub = Painter {
+                scene: self.scene,
+                target: Target::Canvas(&mut layer),
+                fonts: self.fonts,
+                res: self.res,
+                root_context: self.root_context.clone(),
+            };
+            sub.paint_self(f, x, y, &cx, own_layers);
+            canvas.draw_layer(&layer, s.opacity);
+            return;
+        }
+        self.paint_self(f, x, y, &cx, own_layers);
+    }
+
+    fn paint_self(&mut self, f: &Fragment, x: f32, y: f32, cx: &Context, own_layers: bool) {
+        match &f.kind {
+            FragmentKind::Text(t) => self.paint_text(f, t, x, y, cx),
+            _ => {
+                self.paint_box(f, x, y, cx);
+                self.paint_replaced(f, x, y, cx);
+                self.paint_contents(f, x, y, cx, own_layers);
+            }
+        }
+    }
+
+    /// Context for a box's children: clipped and scrolled.
+    fn inner_context(&mut self, f: &Fragment, x: f32, y: f32, cx: &Context) -> (Context, f32, f32) {
+        let s = &f.style;
+        if !s.clips() || !matches!(f.kind, FragmentKind::Box) {
+            return (cx.clone(), x, y);
+        }
+        let outer = border_box(f, x, y);
+        let inner = padding_box(f, x, y);
+        let mut cx = cx.clone();
+        cx.clip = cx.clip.intersect(&inner, &inner_radii(radii(s, &outer), s), &cx.m);
+        let scrolls = |o| matches!(o, Overflow::Auto | Overflow::Scroll);
+        let Some(node) = f.node.filter(|_| scrolls(s.overflow_x) || scrolls(s.overflow_y)) else {
+            return (cx, x, y);
+        };
+        cx.port_top = inner.y0;
+        let (dx, dy) = self.scene.scroll.elements.get(&node).copied().unwrap_or_default();
+        if let Target::Probe(px, py, hit) = &mut self.target {
+            if cx.clip.contains(*px, *py) {
+                let (mx, my) = scroll_range(f);
+                hit.scrollers.push((
+                    node,
+                    if scrolls(s.overflow_x) { mx } else { 0.0 },
+                    if scrolls(s.overflow_y) { my } else { 0.0 },
+                ));
+            }
+        }
+        (cx, x - dx, y - dy)
+    }
+
+    /// Paints the children of a box in the order of CSS 2 Appendix E.
+    fn paint_contents(&mut self, f: &Fragment, x: f32, y: f32, cx: &Context, own_layers: bool) {
+        if f.children.is_empty() {
+            return;
+        }
+        let (cx, x, y) = self.inner_context(f, x, y, cx);
+        let mut layers = Vec::new();
+        if own_layers {
+            self.collect_layers(f, x, y, &cx, &mut layers);
+            layers.sort_by_key(|l| l.z);
+        }
+        let split = layers.partition_point(|l| l.z < 0);
+        for l in &layers[..split] {
+            self.paint_unit(l.f, l.x, l.y, &l.cx, is_stacking_context(&l.f.style));
+        }
+        self.paint_blocks(f, x, y, &cx);
+        self.paint_floats(f, x, y, &cx);
+        self.paint_inline(f, x, y, &cx);
+        for l in &layers[split..] {
+            self.paint_unit(l.f, l.x, l.y, &l.cx, is_stacking_context(&l.f.style));
+        }
+    }
+
+    fn collect_layers<'f>(&mut self, parent: &'f Fragment, x: f32, y: f32, cx: &Context, out: &mut Vec<Layer<'f>>) {
+        for f in &parent.children {
+            if matches!(f.kind, FragmentKind::Text(_)) {
+                continue;
+            }
+            let (mut fx, mut fy) = (x + f.x, y + f.y);
+            let mut own = cx;
+            let root = self.root_context.clone();
+            let s = &f.style;
+            if f.fixed {
+                own = &root;
+                (fx, fy) = (f.x, f.y);
+            }
+            if s.position == Position::Sticky {
+                if let Size::Lp(top) = &s.inset[TOP] {
+                    let stuck = cx.port_top + top.resolve(0.0) - fy;
+                    let room = y + parent.h - f.h - fy;
+                    fy += stuck.min(room).max(0.0);
+                }
+            }
+            if is_layer(s) {
+                let z = if s.is_positioned() { s.z_index.unwrap_or(0) } else { 0 };
+                out.push(Layer { f, x: fx, y: fy, cx: own.clone(), z });
+                if is_stacking_context(s) {
+                    continue;
+                }
+            }
+            if !f.children.is_empty() {
+                let (inner, ix, iy) = self.layer_context(f, fx, fy, own);
+                self.collect_layers(f, ix, iy, &inner, out);
+            }
+        }
+    }
+
+    /// [`Self::inner_context`] without recording scrollers, which happens
+    /// when the box itself is painted.
+    fn layer_context(&mut self, f: &Fragment, x: f32, y: f32, cx: &Context) -> (Context, f32, f32) {
+        let n = match &self.target {
+            Target::Probe(_, _, h) => h.scrollers.len(),
+            _ => 0,
+        };
+        let r = self.inner_context(f, x, y, cx);
+        if let Target::Probe(_, _, h) = &mut self.target {
+            h.scrollers.truncate(n);
+        }
+        r
+    }
+
+    fn paint_blocks(&mut self, parent: &Fragment, x: f32, y: f32, cx: &Context) {
+        for f in &parent.children {
+            if is_layer(&f.style) || f.style.is_floating() || is_inline_level(f) {
+                continue;
+            }
+            let (fx, fy) = (x + f.x, y + f.y);
+            self.paint_box(f, fx, fy, cx);
+            if !f.children.is_empty() {
+                let (inner, ix, iy) = self.inner_context(f, fx, fy, cx);
+                self.paint_blocks(f, ix, iy, &inner);
+            }
+        }
+    }
+
+    fn paint_floats(&mut self, parent: &Fragment, x: f32, y: f32, cx: &Context) {
+        for f in &parent.children {
+            if is_layer(&f.style) {
+                continue;
+            }
+            let (fx, fy) = (x + f.x, y + f.y);
+            if f.style.is_floating() {
+                self.paint_unit(f, fx, fy, cx, false);
+            } else if !is_inline_level(f) && !f.children.is_empty() {
+                let (inner, ix, iy) = self.layer_context(f, fx, fy, cx);
+                self.paint_floats(f, ix, iy, &inner);
+            }
+        }
+    }
+
+    fn paint_inline(&mut self, parent: &Fragment, x: f32, y: f32, cx: &Context) {
+        for f in &parent.children {
+            let (fx, fy) = (x + f.x, y + f.y);
+            if let FragmentKind::Text(t) = &f.kind {
+                self.paint_text(f, t, fx, fy, cx);
+                continue;
+            }
+            if is_layer(&f.style) || f.style.is_floating() {
+                continue;
+            }
+            match &f.kind {
+                FragmentKind::Inline { .. } => {
+                    self.paint_box(f, fx, fy, cx);
+                    self.paint_inline(f, fx, fy, cx);
+                }
+                _ if is_inline_level(f) => self.paint_unit(f, fx, fy, cx, false),
+                _ => {
+                    self.paint_replaced(f, fx, fy, cx);
+                    if !f.children.is_empty() {
+                        let (inner, ix, iy) = self.layer_context(f, fx, fy, cx);
+                        self.paint_inline(f, ix, iy, &inner);
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- boxes --------------------------------------------------------
+
+    fn fill_path(&mut self, p: &Path, paint: &dyn Paint, cx: &Context) {
+        if let Target::Canvas(c) = &mut self.target {
+            c.fill_path(p, &cx.m, paint, &cx.clip);
+        }
+    }
+
+    fn fill_rect(&mut self, r: &Rect, color: Color, cx: &Context) {
+        if let Target::Canvas(c) = &mut self.target {
+            c.fill_rect(&snap(r, &cx.m), &cx.m, &premultiply(color), &cx.clip);
+        }
+    }
+
+    /// Whether anything in the rectangle could be visible.
+    fn visible(&self, r: &Rect, cx: &Context) -> bool {
+        let d = r.map(&cx.m);
+        let b = &cx.clip.bounds;
+        d.x1 >= b.x0 as f32 && d.x0 <= b.x1 as f32 && d.y1 >= b.y0 as f32 && d.y0 <= b.y1 as f32
+    }
+
+    /// Shadows, background, border and outline.
+    fn paint_box(&mut self, f: &Fragment, x: f32, y: f32, cx: &Context) {
+        let s = &f.style;
+        let r = border_box(f, x, y);
+        self.probe(f.node, s, &r, cx);
+        if !self.drawing() || !s.text.visible {
+            return;
+        }
+        let reach = s.box_shadow.iter().map(|b| b.blur * 1.5 + b.spread + b.x.abs().max(b.y.abs())).fold(0.0, f32::max)
+            + s.outline.map_or(0.0, |o| o.0 + s.outline_offset.max(0.0));
+        if !self.visible(&r.inset(-reach, -reach, -reach, -reach), cx) {
+            return;
+        }
+        let corners = radii(s, &r);
+        for b in s.box_shadow.iter().rev().filter(|b| !b.inset) {
+            self.paint_shadow(b, s, &r, &corners, cx);
+        }
+        // The root's background was already painted on the canvas.
+        let is_root = f.node.is_some() && f.node == self.scene.doc.document_element();
+        if !is_root && s.has_background() {
+            self.paint_background(s, &r, &padding_box(f, x, y), &corners, cx);
+        }
+        for b in s.box_shadow.iter().rev().filter(|b| b.inset) {
+            self.paint_inset_shadow(b, s, &padding_box(f, x, y), &inner_radii(corners, s), cx);
+        }
+        self.paint_border(f, &r, &corners, cx);
+        if let Some((w, color)) = s.outline.filter(|o| o.0 > 0.0) {
+            let o = s.outline_offset;
+            let inner = r.inset(-o, -o, -o, -o);
+            let outer = inner.inset(-w, -w, -w, -w);
+            let grow = |by: f32| corners.map(|c| if c.0 > 0.0 { (c.0 + by, c.1 + by) } else { c });
+            let ring = Path::rounded(&outer, &grow(o + w)).minus(Path::rounded(&inner, &grow(o)));
+            self.fill_path(&ring, &premultiply(color.unwrap_or(s.text.color)), cx);
+        }
+    }
+
+    fn paint_background(
+        &mut self,
+        s: &ComputedStyle,
+        area: &Rect,
+        origin: &Rect,
+        corners: &[(f32, f32); 4],
+        cx: &Context,
+    ) {
+        let square = corners.iter().all(|c| c.0 <= 0.0 || c.1 <= 0.0);
+        let color = s.background();
+        if color.a > 0 {
+            if square {
+                self.fill_rect(area, color, cx);
+            } else {
+                self.fill_path(&Path::rounded(area, corners), &premultiply(color), cx);
+            }
+        }
+        if s.background_image.iter().all(|i| *i == Image::None) {
+            return;
+        }
+        let mut cx = cx.clone();
+        cx.clip = cx.clip.intersect(area, corners, &cx.m);
+        if cx.clip.is_empty() || !self.drawing() {
+            return;
+        }
+        for (i, image) in s.background_image.iter().enumerate().rev() {
+            let bitmap = match image {
+                Image::None => continue,
+                Image::Url(u) => match self.res.images.get(&**u) {
+                    Some(b) => Some(b.clone()),
+                    None => continue,
+                },
+                _ => None,
+            };
+            let natural = bitmap.as_ref().map(|b| b.size);
+            let size = s.background_size.get(i % s.background_size.len().max(1));
+            let (w, h) = background_size(size, natural, origin);
+            if !(w > 0.0 && h > 0.0) {
+                continue;
+            }
+            let (px, py) = match s.background_position.get(i % s.background_position.len().max(1)) {
+                Some((px, py)) => (px.resolve(origin.w() - w), py.resolve(origin.h() - h)),
+                None => (0.0, 0.0),
+            };
+            let repeat = s.background_repeat.get(i % s.background_repeat.len().max(1)).copied().unwrap_or((true, true));
+            let tile = Rect::new(origin.x0 + px, origin.y0 + py, w, h);
+            self.paint_tiles(image, bitmap, &tile, repeat, area, &cx);
+        }
+    }
+
+    fn paint_tiles(
+        &mut self,
+        image: &Image,
+        bitmap: Option<Rc<Bitmap>>,
+        tile: &Rect,
+        repeat: (bool, bool),
+        area: &Rect,
+        cx: &Context,
+    ) {
+        let mut dest = *area;
+        if !repeat.0 {
+            (dest.x0, dest.x1) = (dest.x0.max(tile.x0), dest.x1.min(tile.x1));
+        }
+        if !repeat.1 {
+            (dest.y0, dest.y1) = (dest.y0.max(tile.y0), dest.y1.min(tile.y1));
+        }
+        if dest.is_empty() {
+            return;
+        }
+        if let Some(b) = bitmap {
+            let paint = self.image_paint(&b, tile, repeat, cx);
+            if let (Some(p), Target::Canvas(c)) = (paint, &mut self.target) {
+                c.fill_rect(&snap(&dest, &cx.m), &cx.m, &p, &cx.clip);
+            }
+            return;
+        }
+        // Gradients are drawn tile by tile.
+        let covers = |a: f32, b: f32, lo: f32, hi: f32| a <= lo + 0.5 && b >= hi - 0.5;
+        let start = |t0: f32, len: f32, lo: f32| t0 + ((lo - t0) / len).floor() * len;
+        let single_x = !repeat.0 || covers(tile.x0, tile.x1, dest.x0, dest.x1);
+        let single_y = !repeat.1 || covers(tile.y0, tile.y1, dest.y0, dest.y1);
+        let mut y = if single_y { tile.y0 } else { start(tile.y0, tile.h(), dest.y0) };
+        let mut count = 0;
+        loop {
+            let mut x = if single_x { tile.x0 } else { start(tile.x0, tile.w(), dest.x0) };
+            loop {
+                let t = Rect::new(x, y, tile.w(), tile.h());
+                let part = t.intersect(&dest);
+                if !part.is_empty() && self.visible(&part, cx) {
+                    if let Some(g) = gradient_paint(image, &t, &cx.m) {
+                        if let Target::Canvas(c) = &mut self.target {
+                            c.fill_rect(&snap(&part, &cx.m), &cx.m, &g, &cx.clip);
+                        }
+                    }
+                }
+                x += tile.w();
+                count += 1;
+                if single_x || x >= dest.x1 || count > 20_000 {
+                    break;
+                }
+            }
+            y += tile.h();
+            if single_y || y >= dest.y1 || count > 20_000 {
+                break;
+            }
+        }
+    }
+
+    /// Prepares a bitmap for drawing so that one copy exactly fills `tile`.
+    fn image_paint(&mut self, b: &Rc<Bitmap>, tile: &Rect, repeat: (bool, bool), cx: &Context) -> Option<ImagePaint> {
+        if b.width == 0 || b.height == 0 {
+            return None;
+        }
+        let k = cx.m.mean_scale();
+        let aligned = cx.m.is_axis_aligned();
+        let tile = if aligned { snap(tile, &cx.m) } else { *tile };
+        let px = |v: f32| (v * k).round().clamp(1.0, 8192.0) as u32;
+        let (w, h) = (px(tile.w()), px(tile.h()));
+        // Very large magnifications sample the original directly.
+        let huge = w as u64 * h as u64 > 16_000_000;
+        let bitmap = if huge { b.clone() } else { self.res.scaled(b, w, h) };
+        let to_device = cx.m.then(Matrix::translate(tile.x0, tile.y0)).then(Matrix::scale(tile.w(), tile.h()));
+        Some(ImagePaint { bitmap, inverse: to_device.invert()?, repeat, smooth: huge || !aligned })
+    }
+
+    fn paint_shadow(&mut self, b: &Shadow, s: &ComputedStyle, r: &Rect, corners: &[(f32, f32); 4], cx: &Context) {
+        let color = b.color.unwrap_or(s.text.color);
+        let grow = b.spread;
+        let shape = r.inset(-grow, -grow, -grow, -grow);
+        if color.a == 0 || shape.is_empty() {
+            return;
+        }
+        let corners2 = corners.map(|c| if c.0 > 0.0 { ((c.0 + grow).max(0.0), (c.1 + grow).max(0.0)) } else { c });
+        // Shadows are not drawn underneath the box itself.
+        let outside = {
+            let reach = b.blur * 2.0 + grow.abs() + b.x.abs().max(b.y.abs()) + 10.0;
+            let around = r.inset(-reach, -reach, -reach, -reach);
+            Path::rect(&around).minus(Path::rounded(r, corners))
+        };
+        let clip = cx.clip.intersect_path(&outside, &cx.m);
+        if clip.is_empty() {
+            return;
+        }
+        let k = cx.m.mean_scale();
+        let paint = premultiply(color);
+        let (dx, dy) = cx.m.apply(shape.x0 + b.x, shape.y0 + b.y);
+        let sigma = b.blur / 2.0 * k;
+        if sigma < 0.3 || !cx.m.is_axis_aligned() || shape.w() * k > 6000.0 || shape.h() * k > 6000.0 {
+            let moved = Rect::new(shape.x0 + b.x, shape.y0 + b.y, shape.w(), shape.h());
+            if let Target::Canvas(c) = &mut self.target {
+                c.fill_path(&Path::rounded(&moved, &corners2), &cx.m, &paint, &clip);
+            }
+            return;
+        }
+        let mut key = [0u32; 11];
+        let parts = [shape.w() * k, shape.h() * k, sigma].into_iter().chain(corners2.iter().flat_map(|c| [c.0 * k, c.1 * k]));
+        for (slot, v) in key.iter_mut().zip(parts) {
+            *slot = v.to_bits();
+        }
+        let mask = self.res.shadows.entry(key).or_insert_with(|| {
+            let local = Rect::new(0.0, 0.0, shape.w(), shape.h());
+            let huge = Bounds { x0: 0, y0: 0, x1: 8192, y1: 8192 };
+            Rc::new(Mask::from_path(&Path::rounded(&local, &corners2), &Matrix::scale(k, k), &huge).blurred(sigma))
+        });
+        if let Target::Canvas(c) = &mut self.target {
+            c.fill_mask(mask, dx.round() as i32, dy.round() as i32, &paint, &clip);
+        }
+    }
+
+    fn paint_inset_shadow(&mut self, b: &Shadow, s: &ComputedStyle, r: &Rect, corners: &[(f32, f32); 4], cx: &Context) {
+        let color = b.color.unwrap_or(s.text.color);
+        let clip = cx.clip.intersect(r, corners, &cx.m);
+        if color.a == 0 || clip.is_empty() {
+            return;
+        }
+        let reach = b.blur * 2.0 + 10.0 + b.x.abs().max(b.y.abs());
+        let g = b.spread;
+        let hole = Rect::new(r.x0 + b.x, r.y0 + b.y, r.w(), r.h()).inset(g, g, g, g);
+        let shrunk = corners.map(|c| ((c.0 - g).max(0.0), (c.1 - g).max(0.0)));
+        let mut frame = Path::rect(&r.inset(-reach, -reach, -reach, -reach));
+        if !hole.is_empty() {
+            frame = frame.minus(Path::rounded(&hole, &shrunk));
+        }
+        let sigma = b.blur / 2.0 * cx.m.mean_scale();
+        let paint = premultiply(color);
+        let Target::Canvas(c) = &mut self.target else { return };
+        if sigma < 0.3 {
+            c.fill_path(&frame, &cx.m, &paint, &clip);
+            return;
+        }
+        // Blur only the visible part, with enough margin around it.
+        let pad = (sigma * 3.0).ceil() as i32 + 2;
+        let v = clip.bounds;
+        let limit = Bounds { x0: v.x0 - pad, y0: v.y0 - pad, x1: v.x1 + pad, y1: v.y1 + pad };
+        let mask = Mask::from_path(&frame, &cx.m, &limit).blurred(sigma);
+        c.fill_mask(&mask, 0, 0, &paint, &clip);
+    }
+
+    fn paint_border(&mut self, f: &Fragment, r: &Rect, corners: &[(f32, f32); 4], cx: &Context) {
+        let s = &f.style;
+        let mut w = [0, 1, 2, 3].map(|i| s.border(i));
+        if let FragmentKind::Inline { left, right } = f.kind {
+            w[LEFT] = if left { w[LEFT] } else { 0.0 };
+            w[RIGHT] = if right { w[RIGHT] } else { 0.0 };
+        }
+        if w.iter().all(|&v| v <= 0.0) {
+            return;
+        }
+        let square = corners.iter().all(|c| c.0 <= 0.0 || c.1 <= 0.0);
+        let colors = [0, 1, 2, 3].map(|i| s.border_color(i));
+        let styles = s.border_style;
+        let uniform = colors.iter().all(|c| *c == colors[0])
+            && styles.iter().zip(&w).all(|(k, w)| *w == 0.0 || *k == BorderStyle::Solid);
+        let r = &snap(r, &cx.m);
+        let inner = r.inset(w[TOP], w[RIGHT], w[BOTTOM], w[LEFT]);
+        let ring = || {
+            let outer = Path::rounded(r, corners);
+            if inner.is_empty() {
+                outer
+            } else {
+                outer.minus(Path::rounded(&inner, &inner_radii(*corners, s)))
+            }
+        };
+        if uniform {
+            if colors[0].a == 0 {
+                return;
+            }
+            return self.fill_path(&ring(), &premultiply(colors[0]), cx);
+        }
+        for side in 0..4 {
+            if w[side] <= 0.0 || colors[side].a == 0 {
+                continue;
+            }
+            let (tl, tr, br, bl) = ((r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1));
+            let (itl, itr, ibr, ibl) =
+                ((inner.x0, inner.y0), (inner.x1, inner.y0), (inner.x1, inner.y1), (inner.x0, inner.y1));
+            let quad = match side {
+                TOP => vec![tl, tr, itr, itl],
+                RIGHT => vec![tr, br, ibr, itr],
+                BOTTOM => vec![br, bl, ibl, ibr],
+                _ => vec![bl, tl, itl, ibl],
+            };
+            let quad = Path::polygon(quad);
+            if !square {
+                let mut cx = cx.clone();
+                cx.clip = cx.clip.intersect_path(&quad, &cx.m);
+                self.fill_path(&ring(), &premultiply(colors[side]), &cx);
+                continue;
+            }
+            self.paint_side(side, styles[side], w[side], colors[side], r, &quad, cx);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_side(&mut self, side: usize, style: BorderStyle, w: f32, color: Color, r: &Rect, quad: &Path, cx: &Context) {
+        let horizontal = side == TOP || side == BOTTOM;
+        // A strip along the side covering part of its width.
+        let strip = |from: f32, to: f32| match side {
+            TOP => Rect { y0: r.y0 + from, y1: r.y0 + to, ..*r },
+            BOTTOM => Rect { y0: r.y1 - to, y1: r.y1 - from, ..*r },
+            LEFT => Rect { x0: r.x0 + from, x1: r.x0 + to, ..*r },
+            _ => Rect { x0: r.x1 - to, x1: r.x1 - from, ..*r },
+        };
+        let dark = shade(color, 0.55);
+        let lit_from_top_left = side == TOP || side == LEFT;
+        match style {
+            BorderStyle::Dashed | BorderStyle::Dotted if w >= 1.0 => {
+                let band = strip(0.0, w);
+                let length = if horizontal { band.w() } else { band.h() };
+                let dotted = style == BorderStyle::Dotted;
+                let dash = if dotted { w } else { w * if w < 3.0 { 3.0 } else { 2.0 } };
+                // Fit a whole number of dashes with one at each end.
+                let n = (((length + dash) / (dash * 2.0)).round().max(1.0)).min(5000.0);
+                let gap = if n > 1.0 { (length - n * dash) / (n - 1.0) } else { 0.0 };
+                for i in 0..n as i32 {
+                    let at = i as f32 * (dash + gap);
+                    let d = if horizontal {
+                        Rect::new(band.x0 + at, band.y0, dash, w)
+                    } else {
+                        Rect::new(band.x0, band.y0 + at, w, dash)
+                    };
+                    if !self.visible(&d, cx) {
+                        continue;
+                    }
+                    if dotted && w > 1.5 {
+                        self.fill_path(&Path::rounded(&d, &[(w / 2.0, w / 2.0); 4]), &premultiply(color), cx);
+                    } else {
+                        self.fill_rect(&d, color, cx);
+                    }
+                }
+            }
+            BorderStyle::Double if w >= 3.0 => {
+                let third = (w / 3.0).round();
+                let mut cx = cx.clone();
+                cx.clip = cx.clip.intersect_path(quad, &cx.m);
+                self.fill_rect(&strip(0.0, third), color, &cx);
+                self.fill_rect(&strip(w - third, w), color, &cx);
+            }
+            BorderStyle::Groove | BorderStyle::Ridge => {
+                let raised = (style == BorderStyle::Ridge) == lit_from_top_left;
+                let (outer, inner) = if raised { (color, dark) } else { (dark, color) };
+                let mut cx = cx.clone();
+                cx.clip = cx.clip.intersect_path(quad, &cx.m);
+                self.fill_rect(&strip(0.0, w / 2.0), outer, &cx);
+                self.fill_rect(&strip(w / 2.0, w), inner, &cx);
+            }
+            BorderStyle::Inset if lit_from_top_left => self.fill_path(quad, &premultiply(dark), cx),
+            BorderStyle::Outset if !lit_from_top_left => self.fill_path(quad, &premultiply(dark), cx),
+            _ => self.fill_path(quad, &premultiply(color), cx),
+        }
+    }
+
+    // ---- replaced elements --------------------------------------------
+
+    fn paint_replaced(&mut self, f: &Fragment, x: f32, y: f32, cx: &Context) {
+        let FragmentKind::Replaced(kind) = &f.kind else { return };
+        let s = &f.style;
+        if !self.drawing() || !s.text.visible {
+            return;
+        }
+        let p = &f.padding;
+        let content = padding_box(f, x, y).inset(p[TOP], p[RIGHT], p[BOTTOM], p[LEFT]);
+        if content.is_empty() || !self.visible(&content, cx) {
+            return;
+        }
+        let mut cx = cx.clone();
+        let corners = radii(s, &border_box(f, x, y));
+        if corners.iter().any(|c| c.0 > 0.0) {
+            cx.clip = cx.clip.intersect(&padding_box(f, x, y), &inner_radii(corners, s), &cx.m);
+        }
+        match kind {
+            Replaced::Image { url, .. } => {
+                let Some(b) = self.res.images.get(&**url).cloned() else { return };
+                let dest = object_rect(s.object_fit, &content, b.size);
+                let paint = self.image_paint(&b, &dest, (false, false), &cx);
+                let area = dest.intersect(&content);
+                if let (Some(p), Target::Canvas(c)) = (paint, &mut self.target) {
+                    c.fill_rect(&snap(&area, &cx.m), &cx.m, &p, &cx.clip);
+                }
+            }
+            Replaced::Svg { .. } => {
+                let Some(node) = f.node else { return };
+                if s.clips() {
+                    cx.clip = cx.clip.intersect(&content, &[(0.0, 0.0); 4], &cx.m);
+                }
+                if let Target::Canvas(c) = &mut self.target {
+                    svg::draw(self.scene.doc, self.scene.styles, node, &content, &cx.m, &cx.clip, c);
+                }
+            }
+            Replaced::Placeholder => {}
+        }
+    }
+
+    // ---- text ---------------------------------------------------------
+
+    fn paint_text(&mut self, f: &Fragment, t: &TextRun, x: f32, y: f32, cx: &Context) {
+        let s = &f.style;
+        let r = border_box(f, x, y);
+        // Text belongs to the element around it.
+        let parent = f.node.and_then(|n| match self.scene.doc.element(n) {
+            Some(_) => Some(n),
+            None => self.scene.doc.parent(n),
+        });
+        self.probe(parent, s, &r, cx);
+        // Glyphs may overhang their advance widths.
+        let slack = t.font_size;
+        if !self.drawing() || !s.text.visible || !self.visible(&r.inset(-slack, -slack, -slack, -slack), cx) {
+            return;
+        }
+        let baseline = y + t.baseline;
+        let thickness = (t.font_size / 16.0).max(1.0);
+        let line = |y: f32| Rect::new(x, y, f.w, thickness);
+        for d in &t.decorations {
+            if d.lines.underline {
+                self.fill_rect(&line(baseline + (t.font_size * 0.11).max(1.0)), d.color, cx);
+            }
+            if d.lines.overline {
+                self.fill_rect(&line(y), d.color, cx);
+            }
+        }
+        let paint = premultiply(s.text.color);
+        if s.text.color.a > 0 {
+            for g in &t.glyphs {
+                self.paint_glyph(g.face, g.id, t.font_size, x + g.x, baseline + g.y, &paint, cx);
+            }
+        }
+        for d in t.decorations.iter().filter(|d| d.lines.line_through) {
+            self.fill_rect(&line(baseline - t.font_size * 0.28), d.color, cx);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_glyph(&mut self, face: FaceId, id: u16, size: f32, x: f32, y: f32, paint: &Pixel, cx: &Context) {
+        let Target::Canvas(canvas) = &mut self.target else { return };
+        let k = cx.m.0[0];
+        let upright = cx.m.is_axis_aligned() && k > 0.0 && (k - cx.m.0[3]).abs() < 1e-4;
+        let px = size * k;
+        if !upright || px > 200.0 {
+            let (path, scale) = glyph_path(self.fonts, face, id, size, cx.m.mean_scale());
+            let m = cx.m.then(Matrix::translate(x, y)).then(Matrix::scale(scale, -scale));
+            canvas.fill_path(&path, &m, paint, &cx.clip);
+            return;
+        }
+        // Baselines snap to whole pixels; horizontal positions to quarters.
+        let (dx, dy) = cx.m.apply(x, y);
+        let quarter = (dx * 4.0).round() as i32;
+        let (ix, sub) = (quarter.div_euclid(4), quarter.rem_euclid(4) as u8);
+        let key = (face, id, px.to_bits(), sub);
+        if self.res.glyphs.len() > 20_000 {
+            self.res.glyphs.clear();
+        }
+        let mask = self.res.glyphs.entry(key).or_insert_with(|| {
+            let (path, scale) = glyph_path(self.fonts, face, id, px, 1.0);
+            let m = Matrix::translate(sub as f32 / 4.0, 0.0).then(Matrix::scale(scale, -scale));
+            let limit = Bounds { x0: -2048, y0: -2048, x1: 2048, y1: 2048 };
+            Rc::new(Mask::from_path(&path, &m, &limit))
+        });
+        canvas.fill_mask(mask, ix, dy.round() as i32, paint, &cx.clip);
+    }
+}
+
+/// Aligns a rectangle's edges to device pixels.
+fn snap(r: &Rect, m: &Matrix) -> Rect {
+    let (Some(inv), true) = (m.invert(), m.is_axis_aligned()) else { return *r };
+    let d = r.map(m);
+    let round = |v: f32| v.round();
+    let mut s = Rect { x0: round(d.x0), y0: round(d.y0), x1: round(d.x1), y1: round(d.y1) };
+    // Thin lines stay at least one pixel thick.
+    if s.x1 == s.x0 && d.w() > 0.0 {
+        s.x1 += 1.0;
+    }
+    if s.y1 == s.y0 && d.h() > 0.0 {
+        s.y1 += 1.0;
+    }
+    s.map(&inv)
+}
+
+fn shade(c: Color, f: f32) -> Color {
+    let m = |v: u8| (v as f32 * f) as u8;
+    Color { r: m(c.r), g: m(c.g), b: m(c.b), a: c.a }
+}
+
+fn background_size(size: Option<&BgSize>, natural: Option<(f32, f32)>, area: &Rect) -> (f32, f32) {
+    let (aw, ah) = (area.w(), area.h());
+    let fit = |cover: bool| match natural {
+        Some((w, h)) => {
+            let (a, b) = (aw / w, ah / h);
+            let k = if cover { a.max(b) } else { a.min(b) };
+            (w * k, h * k)
+        }
+        None => (aw, ah),
+    };
+    match size {
+        Some(BgSize::Cover) => fit(true),
+        Some(BgSize::Contain) => fit(false),
+        Some(BgSize::Explicit(w, h)) => {
+            let get = |s: &Size, basis: f32| match s {
+                Size::Lp(l) => Some(l.resolve(basis).max(0.0)),
+                _ => None,
+            };
+            match (get(w, aw), get(h, ah), natural) {
+                (Some(w), Some(h), _) => (w, h),
+                (Some(w), None, Some(n)) => (w, w * n.1 / n.0),
+                (None, Some(h), Some(n)) => (h * n.0 / n.1, h),
+                (w, h, None) => (w.unwrap_or(aw), h.unwrap_or(ah)),
+                (None, None, Some(n)) => n,
+            }
+        }
+        None => natural.unwrap_or((aw, ah)),
+    }
+}
+
+/// Position of replaced content inside its box (`object-fit`, centred).
+fn object_rect(fit: ObjectFit, r: &Rect, (nw, nh): (f32, f32)) -> Rect {
+    if nw <= 0.0 || nh <= 0.0 {
+        return *r;
+    }
+    let contain = (r.w() / nw).min(r.h() / nh);
+    let k = match fit {
+        ObjectFit::Fill => return *r,
+        ObjectFit::Contain => contain,
+        ObjectFit::Cover => (r.w() / nw).max(r.h() / nh),
+        ObjectFit::None => 1.0,
+        ObjectFit::ScaleDown => contain.min(1.0),
+    };
+    let (w, h) = (nw * k, nh * k);
+    Rect::new(r.x0 + (r.w() - w) / 2.0, r.y0 + (r.h() - h) / 2.0, w, h)
+}
+
+fn gradient_paint(image: &Image, r: &Rect, m: &Matrix) -> Option<GradientPaint> {
+    let (cx, cy) = ((r.x0 + r.x1) / 2.0, (r.y0 + r.y1) / 2.0);
+    match image {
+        Image::Linear { corner, angle, stops, repeating } => {
+            // Angles run clockwise from straight up. Corner gradients are
+            // aimed so that the 50% line crosses the other two corners.
+            let a = match corner {
+                Some((sx, sy)) => (sx * r.h()).atan2(-sy * r.w()),
+                None => angle.to_radians(),
+            };
+            let (dx, dy) = (a.sin(), -a.cos());
+            let length = (r.w() * dx).abs() + (r.h() * dy).abs();
+            if length <= 0.0 {
+                return None;
+            }
+            let to_device = m
+                .then(Matrix::translate(cx - dx * length / 2.0, cy - dy * length / 2.0))
+                .then(Matrix([dx * length, dy * length, -dy * length, dx * length, 0.0, 0.0]));
+            Some(GradientPaint::new(GradientShape::Linear, to_device.invert()?, stops, length, *repeating))
+        }
+        Image::Radial { circle, center, stops, repeating } => {
+            let (gx, gy) = (r.x0 + center.0.resolve(r.w()), r.y0 + center.1.resolve(r.h()));
+            let (far_x, far_y) = ((gx - r.x0).max(r.x1 - gx), (gy - r.y0).max(r.y1 - gy));
+            // Farthest corner: ellipses keep the farthest-side aspect ratio.
+            let (rx, ry) = if *circle {
+                let d = far_x.hypot(far_y);
+                (d, d)
+            } else {
+                (far_x * std::f32::consts::SQRT_2, far_y * std::f32::consts::SQRT_2)
+            };
+            let to_device = m.then(Matrix::translate(gx, gy)).then(Matrix::scale(rx.max(0.01), ry.max(0.01)));
+            Some(GradientPaint::new(GradientShape::Radial, to_device.invert()?, stops, rx, *repeating))
+        }
+        _ => None,
+    }
+}
+
+/// A glyph outline in font units, and the scale to pixels at `size`.
+fn glyph_path(fonts: &FontContext, face: FaceId, id: u16, size: f32, device_scale: f32) -> (Path, f32) {
+    struct Outline(PathBuilder);
+    impl rustium_layout::OutlineBuilder for Outline {
+        fn move_to(&mut self, x: f32, y: f32) {
+            self.0.move_to(x, y);
+        }
+        fn line_to(&mut self, x: f32, y: f32) {
+            self.0.line_to(x, y);
+        }
+        fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+            self.0.quad_to(x1, y1, x, y);
+        }
+        fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+            self.0.cubic_to(x1, y1, x2, y2, x, y);
+        }
+        fn close(&mut self) {
+            self.0.finish_polygon();
+        }
+    }
+    let unit = fonts.units_per_em(face) / (size * device_scale).max(0.01);
+    let mut o = Outline(PathBuilder::new(unit));
+    let scale = fonts.outline(face, id, size, &mut o);
+    (o.0.finish(), scale)
+}

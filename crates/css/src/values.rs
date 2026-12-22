@@ -128,6 +128,12 @@ pub struct Units {
     pub viewport: Viewport,
 }
 
+impl Default for Units {
+    fn default() -> Self {
+        Units { em: 16.0, rem: 16.0, line_height: 19.2, viewport: Viewport::default() }
+    }
+}
+
 impl Units {
     fn to_px(self, v: f32, unit: &str) -> Option<f32> {
         let vp = self.viewport;

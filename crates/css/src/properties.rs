@@ -146,6 +146,8 @@ fn copy(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> Option<bool
             "list-style-type" => list_style_type, "list-style-position" => list_style_inside,
             "visibility" => visible, "cursor" => cursor, "pointer-events" => pointer_events,
             "border-collapse" => border_collapse, "border-spacing" => border_spacing,
+            "fill" => fill, "stroke" => stroke, "stroke-width" => stroke_width, "fill-opacity" => fill_opacity,
+            "stroke-opacity" => stroke_opacity, "fill-rule" => fill_even_odd, "stroke-linejoin" => stroke_round_join,
         }
         own {
             "display" => { display }, "position" => { position }, "float" => { float }, "clear" => { clear },
@@ -387,6 +389,19 @@ pub fn apply(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCont
             // Custom cursor images fall through to the final keyword.
             let kw = value.iter().rev().find_map(|t| if let Token::Ident(i) = t { Some(i) } else { None })?;
             s.text_mut().cursor = Cursor::from_keyword(&kw.to_ascii_lowercase()).unwrap_or(Cursor::Default);
+            Some(())
+        }
+        "fill" => set!(s.text_mut().fill, svg_paint(c)?),
+        "stroke" => set!(s.text_mut().stroke, svg_paint(c)?),
+        "stroke-width" => set!(s.text_mut().stroke_width, c.length().or_else(|| c.number())?),
+        "fill-opacity" => set!(s.text_mut().fill_opacity, c.number()?.clamp(0.0, 1.0)),
+        "stroke-opacity" => set!(s.text_mut().stroke_opacity, c.number()?.clamp(0.0, 1.0)),
+        "fill-rule" => set!(s.text_mut().fill_even_odd, c.ident()? == "evenodd"),
+        "stroke-linejoin" => set!(s.text_mut().stroke_round_join, c.ident()? == "round"),
+        "stroke-linecap" => {
+            let kw = c.ident()?;
+            s.text_mut().stroke_round_cap = kw == "round";
+            s.text_mut().stroke_square_cap = kw == "square";
             Some(())
         }
         "pointer-events" => set!(s.text_mut().pointer_events, c.ident()? != "none"),
@@ -1032,6 +1047,16 @@ fn transform(c: &mut Cur, out: &mut Vec<Transform>) -> Option<()> {
 }
 
 // ---- backgrounds ------------------------------------------------------
+
+fn svg_paint(c: &mut Cur) -> Option<SvgPaint> {
+    if c.eat_ident("none") {
+        return Some(SvgPaint::None);
+    }
+    if let Some(Image::Url(u)) = c.attempt(image) {
+        return Some(SvgPaint::Url(u.trim_start_matches('#').into()));
+    }
+    c.color().map(SvgPaint::Color)
+}
 
 fn image(c: &mut Cur) -> Option<Image> {
     match c.peek()? {

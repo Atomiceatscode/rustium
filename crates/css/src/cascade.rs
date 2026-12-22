@@ -8,6 +8,7 @@ use crate::properties::{apply, ApplyContext};
 use crate::selector::{MatchContext, PseudoElement, Selector, Simple};
 use crate::style::*;
 use crate::tokenizer::Token;
+use crate::Color;
 use rustium_dom::{Document, Namespace, NodeId};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -47,9 +48,43 @@ pub struct Stylist {
 pub struct StyleTree {
     styles: Vec<Option<Rc<ComputedStyle>>>,
     pseudo: HashMap<(NodeId, PseudoElement), Rc<ComputedStyle>>,
+    /// The page asked for the viewport not to scroll.
+    pub viewport_locked: bool,
 }
 
 impl StyleTree {
+    /// Moves the overflow and background of the root or `<body>` to the
+    /// viewport and canvas (CSS Overflow 3 §3.3, CSS Backgrounds 3 §2.11.2).
+    /// The canvas takes its background from the root element's style.
+    fn propagate_to_viewport(&mut self, doc: &Document, root: NodeId) {
+        let body = doc.children(root).iter().copied().find(|&c| doc.is_html(c, "body"));
+        let Some(mut root_style) = self.styles[root.0 as usize].take() else { return };
+        let mut body_style = body.and_then(|b| self.styles[b.0 as usize].take());
+        let r = Rc::make_mut(&mut root_style);
+        let b = body_style.as_mut().map(Rc::make_mut);
+        if let Some(b) = b {
+            if !r.clips() {
+                std::mem::swap(&mut r.overflow_x, &mut b.overflow_x);
+                std::mem::swap(&mut r.overflow_y, &mut b.overflow_y);
+            }
+            if !r.has_background() && b.has_background() {
+                let color = b.background();
+                r.background_color = Some(color);
+                r.background_image = std::mem::replace(&mut b.background_image, Rc::new([]));
+                r.background_position = b.background_position.clone();
+                r.background_size = b.background_size.clone();
+                r.background_repeat = b.background_repeat.clone();
+                b.background_color = Some(Color::TRANSPARENT);
+            }
+        }
+        self.viewport_locked = matches!(r.overflow_y, Overflow::Hidden | Overflow::Clip);
+        (r.overflow_x, r.overflow_y) = (Overflow::Visible, Overflow::Visible);
+        self.styles[root.0 as usize] = Some(root_style);
+        if let Some(b) = body {
+            self.styles[b.0 as usize] = body_style;
+        }
+    }
+
     pub fn get(&self, n: NodeId) -> Option<&Rc<ComputedStyle>> {
         self.styles.get(n.0 as usize)?.as_ref()
     }
@@ -123,7 +158,7 @@ impl Stylist {
     }
 
     pub fn style_document(&self, doc: &Document, ctx: &MatchContext) -> StyleTree {
-        let mut tree = StyleTree { styles: vec![None; doc.len()], pseudo: HashMap::new() };
+        let mut tree = StyleTree { styles: vec![None; doc.len()], ..Default::default() };
         let Some(root) = doc.document_element() else { return tree };
         let initial = ComputedStyle::default();
         let mut root_size = initial.text.font_size;
@@ -152,6 +187,7 @@ impl Stylist {
             }
             tree.styles[n.0 as usize] = Some(style);
         }
+        tree.propagate_to_viewport(doc, root);
         tree
     }
 
@@ -189,11 +225,13 @@ impl Stylist {
             }
         }
         if pseudo.is_none() {
-            if e.ns == Namespace::Html {
-                let h = hints::presentational_hints(doc, n, e);
-                if !h.is_empty() {
-                    matched.push(((ORIGIN_AUTHOR, 0, 0, 0), h.into()));
-                }
+            let h = match e.ns {
+                Namespace::Html => hints::presentational_hints(doc, n, e),
+                Namespace::Svg => hints::svg_presentation_attributes(e),
+                Namespace::MathMl => Vec::new(),
+            };
+            if !h.is_empty() {
+                matched.push(((ORIGIN_AUTHOR, 0, 0, 0), h.into()));
             }
             if let Some(css) = e.attr("style") {
                 matched.push(((ORIGIN_INLINE, 0, 0, 0), parse_declarations(css).into()));

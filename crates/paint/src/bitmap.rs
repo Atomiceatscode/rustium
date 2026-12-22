@@ -1,0 +1,253 @@
+//! Bitmaps, resampling, and the image and gradient paints.
+
+use crate::canvas::{premultiply, Matrix, Paint, Pixel};
+use rustium_css::style::ColorStop;
+use rustium_css::Color;
+use std::rc::Rc;
+
+/// A decoded image with premultiplied pixels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bitmap {
+    pub width: u32,
+    pub height: u32,
+    /// Natural size in CSS pixels, which differs for rasterised SVG.
+    pub size: (f32, f32),
+    pub pixels: Vec<Pixel>,
+}
+
+impl Bitmap {
+    /// From straight-alpha RGBA bytes.
+    pub fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> Bitmap {
+        let pixels =
+            rgba.chunks_exact(4).map(|p| premultiply(Color { r: p[0], g: p[1], b: p[2], a: p[3] })).collect();
+        Bitmap { width, height, size: (width as f32, height as f32), pixels }
+    }
+
+    /// Resamples with a triangle filter that widens when shrinking.
+    pub fn scaled(&self, w: u32, h: u32) -> Bitmap {
+        let (w, h) = (w.max(1), h.max(1));
+        if (w, h) == (self.width, self.height) || self.pixels.is_empty() {
+            return self.clone();
+        }
+        let xs = filter(self.width, w);
+        let ys = filter(self.height, h);
+        // Rows first, keeping full precision between the passes.
+        let mut mid = vec![[0.0f32; 4]; (w * self.height) as usize];
+        for y in 0..self.height as usize {
+            let src = &self.pixels[y * self.width as usize..][..self.width as usize];
+            for (d, (start, weights)) in mid[y * w as usize..].iter_mut().zip(&xs) {
+                for (s, k) in src[*start..].iter().zip(weights) {
+                    for c in 0..4 {
+                        d[c] += s[c] as f32 * k;
+                    }
+                }
+            }
+        }
+        let mut pixels = Vec::with_capacity((w * h) as usize);
+        let mut row = vec![[0.0f32; 4]; w as usize];
+        for (start, weights) in &ys {
+            row.fill([0.0; 4]);
+            for (i, k) in weights.iter().enumerate() {
+                let src = &mid[(start + i) * w as usize..][..w as usize];
+                for (d, s) in row.iter_mut().zip(src) {
+                    for c in 0..4 {
+                        d[c] += s[c] * k;
+                    }
+                }
+            }
+            pixels.extend(row.iter().map(|p| p.map(|v| (v + 0.5) as u8)));
+        }
+        Bitmap { width: w, height: h, size: self.size, pixels }
+    }
+}
+
+/// For each output sample, the first input sample and the weights to apply.
+fn filter(from: u32, to: u32) -> Vec<(usize, Vec<f32>)> {
+    let ratio = from as f32 / to as f32;
+    let radius = ratio.max(1.0);
+    (0..to)
+        .map(|i| {
+            let center = (i as f32 + 0.5) * ratio - 0.5;
+            let lo = ((center - radius).ceil().max(0.0)) as usize;
+            let hi = ((center + radius).floor() as usize).min(from as usize - 1);
+            let mut w: Vec<f32> = (lo..=hi).map(|j| (1.0 - (j as f32 - center).abs() / radius).max(0.0)).collect();
+            let sum: f32 = w.iter().sum();
+            if sum > 0.0 {
+                w.iter_mut().for_each(|v| *v /= sum);
+            } else {
+                w = vec![1.0];
+            }
+            (lo.min(from as usize - 1), w)
+        })
+        .collect()
+}
+
+/// Tiles a bitmap. `inverse` maps device pixels to units of one tile.
+pub struct ImagePaint {
+    pub bitmap: Rc<Bitmap>,
+    pub inverse: Matrix,
+    pub repeat: (bool, bool),
+    pub smooth: bool,
+}
+
+impl ImagePaint {
+    fn texel(&self, x: i32, y: i32) -> Pixel {
+        let b = &self.bitmap;
+        let (w, h) = (b.width as i32, b.height as i32);
+        let fit = |v: i32, n: i32, repeat: bool| if repeat { v.rem_euclid(n) } else { v.clamp(0, n - 1) };
+        b.pixels[(fit(y, h, self.repeat.1) * w + fit(x, w, self.repeat.0)) as usize]
+    }
+}
+
+impl Paint for ImagePaint {
+    fn at(&self, x: f32, y: f32) -> Pixel {
+        let (u, v) = self.inverse.apply(x, y);
+        // Pixels just past the edge belong to a neighbouring tile.
+        const EPS: f32 = 1e-4;
+        if (!self.repeat.0 && !(-EPS..1.0 + EPS).contains(&u)) || (!self.repeat.1 && !(-EPS..1.0 + EPS).contains(&v)) {
+            return [0; 4];
+        }
+        let (tx, ty) = (u * self.bitmap.width as f32, v * self.bitmap.height as f32);
+        if !self.smooth {
+            return self.texel(tx.floor() as i32, ty.floor() as i32);
+        }
+        let (tx, ty) = (tx - 0.5, ty - 0.5);
+        let (x0, y0) = (tx.floor(), ty.floor());
+        let (fx, fy) = (tx - x0, ty - y0);
+        let (x0, y0) = (x0 as i32, y0 as i32);
+        let p = [self.texel(x0, y0), self.texel(x0 + 1, y0), self.texel(x0, y0 + 1), self.texel(x0 + 1, y0 + 1)];
+        let mut out = [0; 4];
+        for (c, o) in out.iter_mut().enumerate() {
+            let top = p[0][c] as f32 * (1.0 - fx) + p[1][c] as f32 * fx;
+            let bottom = p[2][c] as f32 * (1.0 - fx) + p[3][c] as f32 * fx;
+            *o = (top * (1.0 - fy) + bottom * fy + 0.5) as u8;
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum GradientShape {
+    /// Position along the gradient is `x` after the inverse transform.
+    Linear,
+    /// Position is the distance from the origin.
+    Radial,
+}
+
+pub struct GradientPaint {
+    shape: GradientShape,
+    inverse: Matrix,
+    table: Vec<Pixel>,
+    range: (f32, f32),
+    repeating: bool,
+}
+
+impl GradientPaint {
+    /// `inverse` maps device pixels to a space where the gradient runs from
+    /// 0 to 1; `length` is its size in CSS pixels.
+    pub fn new(shape: GradientShape, inverse: Matrix, stops: &[ColorStop], length: f32, repeating: bool) -> Self {
+        let stops = resolve_stops(stops, length);
+        let range = (stops[0].0, stops[stops.len() - 1].0);
+        const N: usize = 512;
+        let mut table = Vec::with_capacity(N);
+        let mut i = 0;
+        for k in 0..N {
+            let t = range.0 + (range.1 - range.0) * k as f32 / (N - 1) as f32;
+            while i + 2 < stops.len() && t > stops[i + 1].0 {
+                i += 1;
+            }
+            let ((t0, a), (t1, b)) = (stops[i], stops[i + 1]);
+            let f = if t1 > t0 { ((t - t0) / (t1 - t0)).clamp(0.0, 1.0) } else { 1.0 };
+            // Colours interpolate premultiplied.
+            let (a, b) = (premultiply(a), premultiply(b));
+            let mut p = [0; 4];
+            for c in 0..4 {
+                p[c] = (a[c] as f32 + (b[c] as f32 - a[c] as f32) * f + 0.5) as u8;
+            }
+            table.push(p);
+        }
+        GradientPaint { shape, inverse, table, range, repeating }
+    }
+}
+
+/// Fills in missing stop positions and makes them non-decreasing
+/// (CSS Images 3 §3.4.3).
+fn resolve_stops(stops: &[ColorStop], length: f32) -> Vec<(f32, Color)> {
+    let mut at: Vec<Option<f32>> = stops
+        .iter()
+        .map(|s| s.at.map(|(px, pct)| pct + if length > 0.0 { px / length } else { 0.0 }))
+        .collect();
+    let n = at.len();
+    at[0] = at[0].or(Some(0.0));
+    at[n - 1] = at[n - 1].or(Some(1.0));
+    let mut max = f32::NEG_INFINITY;
+    for a in at.iter_mut().flatten() {
+        max = max.max(*a);
+        *a = max;
+    }
+    let mut i = 0;
+    while i < n {
+        if at[i].is_some() {
+            i += 1;
+            continue;
+        }
+        let end = (i..n).find(|&j| at[j].is_some()).unwrap_or(n - 1);
+        let (a, b) = (at[i - 1].unwrap_or(0.0), at[end].unwrap_or(1.0));
+        let count = (end - i + 1) as f32;
+        for (k, slot) in at[i..end].iter_mut().enumerate() {
+            *slot = Some(a + (b - a) * (k + 1) as f32 / count);
+        }
+        i = end;
+    }
+    at.iter().zip(stops).map(|(a, s)| (a.unwrap_or(0.0), s.color)).collect()
+}
+
+impl Paint for GradientPaint {
+    fn at(&self, x: f32, y: f32) -> Pixel {
+        let (u, v) = self.inverse.apply(x, y);
+        let t = match self.shape {
+            GradientShape::Linear => u,
+            GradientShape::Radial => u.hypot(v),
+        };
+        let (a, b) = self.range;
+        let f = if b > a {
+            let f = (t - a) / (b - a);
+            if self.repeating { f.rem_euclid(1.0) } else { f.clamp(0.0, 1.0) }
+        } else if t < a {
+            0.0
+        } else {
+            1.0
+        };
+        self.table[(f * (self.table.len() - 1) as f32 + 0.5) as usize]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scaling_keeps_flat_colours() {
+        let b = Bitmap { width: 7, height: 5, size: (7.0, 5.0), pixels: vec![[10, 20, 30, 255]; 35] };
+        for (w, h) in [(3, 2), (20, 11), (1, 1)] {
+            let s = b.scaled(w, h);
+            assert_eq!(s.pixels.len(), (w * h) as usize);
+            assert!(s.pixels.iter().all(|p| *p == [10, 20, 30, 255]));
+        }
+    }
+
+    #[test]
+    fn halving_averages() {
+        let b = Bitmap { width: 4, height: 1, size: (4.0, 1.0), pixels: vec![[0; 4], [0; 4], [200; 4], [200; 4]] };
+        let s = b.scaled(2, 1);
+        assert!(s.pixels[0][0] < 60 && s.pixels[1][0] > 140, "{:?}", s.pixels);
+    }
+
+    #[test]
+    fn stop_positions() {
+        let c = Color::BLACK;
+        let s = |at| ColorStop { color: c, at };
+        let r = resolve_stops(&[s(None), s(None), s(Some((50.0, 0.0))), s(Some((0.0, 0.2))), s(None)], 100.0);
+        assert_eq!(r.iter().map(|x| x.0).collect::<Vec<_>>(), [0.0, 0.25, 0.5, 0.5, 1.0]);
+    }
+}
