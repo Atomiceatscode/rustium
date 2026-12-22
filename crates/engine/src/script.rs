@@ -917,6 +917,7 @@ fn parse_loose(vm: &mut Vm, d: NodeId) {
     let quirks = core_.doc.quirks != rustium_dom::QuirksMode::NoQuirks;
     (core_.doc.page, core_.doc.quirks) = shown;
     core_.documents.entry(d).or_default().quirks = quirks;
+    js::keep_from_running(core_, d);
     if step == Step::Done {
         for n in core_.doc.descendants(d).collect::<Vec<_>>() {
             js::own(core_, n, d);

@@ -27,7 +27,7 @@ use std::rc::Rc;
 
 pub(crate) use canvas::{canvas_size, Surface};
 pub(crate) use frames::Frames;
-pub(crate) use node::own;
+pub(crate) use node::{keep_from_running, own};
 pub(crate) use event::{field, forget_listeners, fire, fire_simple, is_listened, new_event, report, EventData, Target};
 pub(crate) use html::{is_focusable, labeled_control, select_index, selected_index, set_checked};
 pub(crate) use geometry::{scroll_into_view, Align};

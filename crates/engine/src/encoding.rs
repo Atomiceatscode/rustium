@@ -2,7 +2,7 @@
 //! the page (HTML Standard §13.2.3, Encoding Standard, URL Standard §5.2).
 
 use encoding_rs::{EncoderResult, Encoding, UTF_8, WINDOWS_1252};
-use rustium_html::tokenizer::{RawKind, State, Token, Tokenizer};
+use rustium_html::tokenizer::{State, Token, Tokenizer};
 use rustium_net::text::{charset, decode_as};
 
 /// Decodes an HTML or plain text document. What declares no encoding gets

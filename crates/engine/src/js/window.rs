@@ -985,7 +985,8 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         M::Fn("upgradeTree", 1, custom::upgrade_tree),
         M::Fn("parseHTML", 1, |vm, _, args| {
             let s = text(vm, args, 0)?;
-            let d = node::parse_document(core(vm), &s);
+            let roots = vm.truthy(arg(args, 1));
+            let d = node::parse_document(core(vm), &s, roots);
             Ok(wrap(vm, d))
         }),
         // A document, or the text of an error.
@@ -999,8 +1000,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                         let n = core.doc.import(&parsed, n);
                         core.doc.append(d, n);
                     }
-                    let scripts: Vec<NodeId> = core.doc.descendants(d).filter(|&n| core.doc.element(n).is_some_and(|e| e.name == "script")).collect();
-                    core.started.extend(scripts);
+                    node::keep_from_running(core, d);
                     Ok(wrap(vm, d))
                 }
                 Err(e) => string(vm, e),

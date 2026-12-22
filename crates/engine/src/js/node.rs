@@ -299,10 +299,7 @@ pub(crate) fn parse_html(vm: &mut Vm, context: NodeId, html: &str, scripts_run: 
     core.doc.quirks = quirks;
     let nodes: Vec<NodeId> = parsed.children(root).iter().map(|&n| core.doc.import(&parsed, n)).collect();
     if !scripts_run {
-        for &n in &nodes {
-            let scripts: Vec<NodeId> = core.doc.descendants(n).filter(|&d| core.doc.is_html(d, "script")).collect();
-            core.started.extend(scripts);
-        }
+        nodes.iter().for_each(|&n| keep_from_running(core, n));
     }
     nodes
 }
@@ -1473,8 +1470,9 @@ pub(crate) fn new_document(core: &mut Core, mime: &str) -> NodeId {
     d
 }
 /// Parses a complete HTML document without running its scripts.
-pub(crate) fn parse_document(core: &mut Core, html: &str) -> NodeId {
-    let parsed = rustium_html::parse(html, false);
+pub(crate) fn parse_document(core: &mut Core, html: &str, shadow_roots: bool) -> NodeId {
+    let options = rustium_html::Options { scripting: false, shadow_roots };
+    let parsed = rustium_html::TreeBuilder::new(html, &options).parse_document();
     let d = new_document(core, "text/html");
     if let Some(i) = core.documents.get_mut(&d) {
         i.quirks = parsed.quirks == rustium_dom::QuirksMode::Quirks;
@@ -1483,9 +1481,14 @@ pub(crate) fn parse_document(core: &mut Core, html: &str) -> NodeId {
         let n = core.doc.import(&parsed, n);
         core.doc.append(d, n);
     }
-    let scripts: Vec<NodeId> = core.doc.descendants(d).filter(|&n| core.doc.is_html(n, "script")).collect();
-    core.started.extend(scripts);
+    keep_from_running(core, d);
     d
+}
+/// The scripts below a node never run, wherever they go.
+pub(crate) fn keep_from_running(core: &mut Core, n: NodeId) {
+    let is_script = |&n: &NodeId| core.doc.element(n).is_some_and(|e| e.name == "script");
+    let scripts: Vec<NodeId> = core.doc.descendants(n).filter(is_script).collect();
+    core.started.extend(scripts);
 }
 
 fn charset(vm: &mut Vm, this: Value, _: Args) -> Res {
@@ -1707,7 +1710,7 @@ const IMPLEMENTATION: &[M] = &[
     M::Fn("createHTMLDocument", 0, |vm, _, args| {
         let title = if arg(args, 0).is_undefined() { None } else { Some(text(vm, args, 0)?) };
         let core = core(vm);
-        let d = parse_document(core, "<!DOCTYPE html><html><head></head><body></body></html>");
+        let d = parse_document(core, "<!DOCTYPE html><html><head></head><body></body></html>", false);
         if let (Some(t), Some(head)) = (title, html_child(core, d, &["head"])) {
             let e = core.doc.create_element(Namespace::Html, "title", Vec::new());
             let s = core.doc.create(NodeData::Text(t));

@@ -15,7 +15,7 @@ for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
         if problem := re.search(r" (HANG|CRASH.*|NORESULT.*)$", line.rstrip()):
             reason = "!! " + problem[1][:100]
     elif line.startswith("    ") and " | " in line:
-        reason = re.sub(r"\d+", "N", line.rstrip().split(" | ", 1)[1])[:110]
+        reason = re.sub(r"\d+", "N", line.split(" | ", 1)[1].strip())[:110]
     if reason:
         counts[reason] += 1
         example.setdefault(reason, page)

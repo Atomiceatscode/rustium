@@ -1387,6 +1387,7 @@ class DOMParser {
   }
 }
 expose('DOMParser', DOMParser);
+extend(Document, { parseHTMLUnsafe(html) { need(arguments, 1, 'parseHTMLUnsafe', 'Document'); return N.parseHTML(`${html}`, true); } });
 class XMLSerializer { serializeToString(n) { if (!(n instanceof Node)) throw new TypeError("Failed to execute 'serializeToString' on 'XMLSerializer': parameter 1 is not of type 'Node'."); return N.serializeXML(n); } }
 expose('XMLSerializer', XMLSerializer);
 register('parseJSON', (s) => JSON.parse(s));
