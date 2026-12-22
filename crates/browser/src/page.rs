@@ -487,7 +487,16 @@ impl Page {
         }
         let mut out = String::new();
         for n in self.doc.descendants(Document::ROOT) {
-            let Some(r) = rects.get(&n) else { continue };
+            let r = rects.get(&n).copied().or_else(|| {
+                // Inline boxes around blocks alone take up the blocks' area.
+                let hides = |s: &rustium_css::ComputedStyle| s.display != rustium_css::style::Display::Inline;
+                if self.styles.get(n).is_none_or(|s| hides(s)) {
+                    return None;
+                }
+                let kids = self.doc.children(n).iter().filter_map(|k| rects.get(k)).copied();
+                kids.reduce(|a, b| Rect { x0: a.x0.min(b.x0), y0: a.y0.min(b.y0), x1: a.x1.max(b.x1), y1: a.y1.max(b.y1) })
+            });
+            let Some(r) = r else { continue };
             let mut path = Vec::new();
             for a in self.ancestors(Some(n)) {
                 let (Some(e), Some(p)) = (self.doc.element(a), self.doc.parent(a)) else { continue };

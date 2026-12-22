@@ -19,7 +19,7 @@ pub use rustybuzz::ttf_parser::OutlineBuilder;
 use boxes::ControlSize;
 use rustium_css::style::*;
 use rustium_css::{Color, ComputedStyle, Lp, Size, StyleTree};
-use rustium_dom::{Document, NodeId};
+use rustium_dom::{Document, NodeId, QuirksMode};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -161,6 +161,7 @@ pub type ImageSizes<'a> = &'a dyn Fn(&str) -> Option<(f32, f32)>;
 
 struct Layouter<'a> {
     tree: &'a BoxTree,
+    quirks: bool,
     fonts: &'a mut FontContext,
     images: ImageSizes<'a>,
     /// Text decorations propagated from block ancestors.
@@ -181,9 +182,14 @@ pub fn layout_document(
     width: f32,
     height: f32,
 ) -> Option<Fragment> {
-    let (tree, root) = BoxTree::build(doc, styles)?;
+    let (mut tree, root) = BoxTree::build(doc, styles)?;
+    let quirks = doc.quirks == QuirksMode::Quirks;
+    if quirks {
+        fill_viewport(doc, &mut tree, root, width, height);
+    }
     let mut l = Layouter {
         tree: &tree,
+        quirks,
         fonts,
         images,
         decorations: Vec::new(),
@@ -208,6 +214,28 @@ pub fn layout_document(
         pending.extend(page.adopt(f));
     }
     Some(page)
+}
+
+/// In quirks mode the root and body elements are at least as tall as the
+/// viewport (Quirks Mode Standard §3.6 and §3.7).
+fn fill_viewport(doc: &Document, tree: &mut BoxTree, root: BoxId, width: f32, height: f32) {
+    let mut room = height;
+    let is_body = |t: &BoxTree, id: BoxId| t.get(id).node.is_some_and(|n| doc.is_html(n, "body"));
+    let body = tree.get(root).children.iter().copied().find(|&k| is_body(tree, k));
+    for id in [Some(root), body].into_iter().flatten() {
+        let s = &tree.get(id).style;
+        if s.height != Size::Auto || s.is_floating() || s.is_out_of_flow() {
+            return;
+        }
+        let margin = |i: usize| if let Size::Lp(l) = &s.margin[i] { l.resolve(width) } else { 0.0 };
+        room -= margin(TOP) + margin(BOTTOM);
+        let bp = s.border(TOP) + s.border(BOTTOM) + s.padding[TOP].resolve(width) + s.padding[BOTTOM].resolve(width);
+        let min = if s.border_box { room } else { room - bp };
+        if min > 0.0 && matches!(s.min_height, Size::Auto) {
+            Rc::make_mut(&mut tree.get_mut(id).style).min_height = Size::Lp(Lp::px(min));
+        }
+        room -= bp;
+    }
 }
 
 impl Fragment {

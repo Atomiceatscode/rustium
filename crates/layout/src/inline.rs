@@ -175,6 +175,9 @@ struct Level {
     group: usize,
     /// Baseline within the group, growing downwards.
     baseline: f32,
+    /// Extent of the box for the line height, around the baseline.
+    above: f32,
+    below: f32,
     ascent: f32,
     descent: f32,
     x_height: f32,
@@ -190,6 +193,9 @@ struct Group {
 }
 
 impl Group {
+    fn empty(align: VerticalAlign) -> Group {
+        Group { top: f32::INFINITY, bottom: f32::NEG_INFINITY, align }
+    }
     fn include(&mut self, top: f32, bottom: f32) {
         self.top = self.top.min(top);
         self.bottom = self.bottom.max(bottom);
@@ -332,6 +338,10 @@ impl Layouter<'_> {
         let out = Rc::new(out);
         self.segments.insert(id, out.clone());
         out
+    }
+
+    fn include_strut(&self, l: Level, groups: &mut [Group]) {
+        groups[l.group].include(l.baseline - l.above, l.baseline + l.below);
     }
 
     /// Where `line-height` is `normal`, fallback fonts can make a line taller.
@@ -611,6 +621,8 @@ impl Layouter<'_> {
         let l = Level {
             group,
             baseline,
+            above,
+            below: lh - above,
             ascent: m.ascent,
             descent: m.descent,
             x_height: m.x_height,
@@ -635,11 +647,15 @@ impl Layouter<'_> {
             a @ (VerticalAlign::Top | VerticalAlign::Bottom) => {
                 group = groups.len();
                 baseline = 0.0;
-                groups.push(Group { top: 0.0, bottom: 0.0, align: a.clone() });
+                groups.push(Group::empty(a.clone()));
             }
         }
         let (l, top, bottom) = self.level(s, group, baseline);
-        groups[group].include(top, bottom);
+        // In quirks mode, boxes only count where they contain text.
+        let e = self.edges(id, 0.0);
+        if !self.quirks || (0..4).any(|i| e.margin[i] + e.border[i] + e.padding[i] != 0.0) {
+            groups[group].include(top, bottom);
+        }
         l
     }
 
@@ -705,7 +721,9 @@ impl Layouter<'_> {
 
         // Pass 1: widths and vertical extents.
         let (root, top, bottom) = self.level(style, 0, 0.0);
-        let mut groups = vec![Group { top, bottom, align: VerticalAlign::Baseline }];
+        let mut groups = vec![if self.quirks { Group::empty(VerticalAlign::Baseline) } else {
+            Group { top, bottom, align: VerticalAlign::Baseline }
+        }];
         let mut levels = vec![root];
         for &b in open.iter() {
             let l = self.open_level(b, levels[levels.len() - 1], &mut groups);
@@ -740,6 +758,9 @@ impl Layouter<'_> {
                 }
                 Kind::Text(..) | Kind::Marker(..) => {
                     empty = false;
+                    if self.quirks && (s.width > 0.0 || Some(i) != last) {
+                        self.include_strut(cur, &mut groups);
+                    }
                     if let Kind::Text(b, t) = &s.kind {
                         self.include_fallbacks(*b, t, cur, &mut groups);
                     }
@@ -755,11 +776,15 @@ impl Layouter<'_> {
                     used += f.w + self.edges(*b, cw).margin_h();
                     here = self.place_atomic(*b, f, cw, cur, &mut groups);
                 }
-                Kind::Break => empty = false,
+                Kind::Break => {
+                    empty = false;
+                    self.include_strut(cur, &mut groups);
+                }
                 Kind::Float(_) | Kind::Abs(_) => {}
             }
             at.push(here);
         }
+        groups.iter_mut().filter(|g| g.top > g.bottom).for_each(|g| (g.top, g.bottom) = (0.0, 0.0));
         let (mut line_top, mut line_bottom) = (groups[0].top, groups[0].bottom);
         for g in &groups[1..] {
             let h = g.bottom - g.top;
@@ -813,6 +838,8 @@ impl Layouter<'_> {
                     let l = Level {
                         group,
                         baseline: v - offsets[group],
+                        above: 0.0,
+                        below: 0.0,
                         ascent: m.ascent,
                         descent: m.descent,
                         x_height: m.x_height,
