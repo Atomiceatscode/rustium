@@ -36,4 +36,4 @@ Always use `--release` to judge speed. Debug builds are much slower.
 
 ## Conduct
 
-Be kind, assume good intentions, and discuss the work rather than the person. Maintainers may remove comments and contributors that make the project unpleasant for others.
+The [code of conduct](CODE_OF_CONDUCT.md) applies everywhere in the project.
