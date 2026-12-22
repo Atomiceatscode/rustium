@@ -6,7 +6,7 @@ use super::*;
 use crate::core::Action;
 use crate::fetcher::{Job as Send, Kind as Load};
 use crate::mutate::{Change, Interest, Observer};
-use rustium_net::Request;
+use rustium_net::{CacheMode, Request};
 use rustium_url::{Part, Url};
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
@@ -379,8 +379,8 @@ pub(crate) fn restore(vm: &mut Vm, url: &Url, state: u32) {
 }
 
 /// `fetch(url, method, headers, body, flags, callback)`. The flags are 1 to
-/// leave out cookies, 2 to keep redirects, 4 not to delay `load`. The
-/// callback gets an error, or the status, address, headers and body.
+/// leave out cookies, 2 to keep redirects, 4 not to delay `load`, and 16
+/// times the number of the cache mode. The callback gets an error, or the status, address, headers and body.
 fn fetch(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     let (url, request) = request_arg(vm, args)?;
     let core_ = core(vm);
@@ -439,6 +439,15 @@ fn request_arg(vm: &mut Vm, args: &[Value]) -> Res<(Url, Request)> {
         referrer: Some(core_.url.clone()),
         anonymous: flags & 1 != 0,
         keep_redirects: flags & 2 != 0,
+        cache: match flags >> 4 & 7 {
+            1 => CacheMode::NoStore,
+            2 => CacheMode::Reload,
+            3 => CacheMode::NoCache,
+            4 => CacheMode::ForceCache,
+            5 => CacheMode::OnlyIfCached,
+            _ => CacheMode::Default,
+        },
+        navigation: false,
     };
     Ok((url, request))
 }

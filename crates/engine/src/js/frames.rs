@@ -11,7 +11,7 @@ use crate::fetcher::{Job as Send, Kind as Load, LoadId, Payload, Reply};
 use rustium_css::Viewport;
 use rustium_dom::QuirksMode;
 use rustium_js::object::{Desc, Prop};
-use rustium_net::Request;
+use rustium_net::{CacheMode, Request};
 use rustium_paint::{Bitmap, Canvas};
 use rustium_url::Url;
 use std::cell::RefCell;
@@ -601,7 +601,7 @@ pub(crate) fn carry_out(vm: &mut Vm) {
                 Action::Navigate { url, request, .. } => load(vm, ctx, url, request),
                 Action::Reload => {
                     if let Some(u) = core_of(vm, realm).map(|c| c.url.clone()) {
-                        load(vm, ctx, u, Request::default());
+                        load(vm, ctx, u, Request { cache: CacheMode::NoCache, ..Default::default() });
                     }
                 }
                 Action::SetUrl { .. } | Action::Close => {}
