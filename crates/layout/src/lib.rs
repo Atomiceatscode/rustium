@@ -675,7 +675,7 @@ impl<'a> Layouter<'a> {
         f.padding = e.padding;
         f.bars = e.bars;
         f.pending = c.pending.into_iter().map(|p| Pending { x: p.x + dx, y: p.y + dy, ..p }).collect();
-        if b.style.is_positioned() || b.style.is_transformed() {
+        if b.style.is_positioned() || b.style.holds_fixed() {
             self.resolve_pending(&mut f, e);
         }
         f
@@ -683,7 +683,7 @@ impl<'a> Layouter<'a> {
 
     /// Positions pending absolute boxes against this fragment's padding box.
     fn resolve_pending(&mut self, f: &mut Fragment, e: &Edges) {
-        let transformed = f.style.is_transformed();
+        let transformed = f.style.holds_fixed();
         let (keep, mine): (Vec<_>, Vec<_>) = std::mem::take(&mut f.pending)
             .into_iter()
             .partition(|p| self.style(p.id).position == Position::Fixed && !transformed);

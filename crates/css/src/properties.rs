@@ -175,6 +175,8 @@ fn canonical_name(name: &str) -> &str {
         "-webkit-mask" => "mask",
         "-webkit-mask-image" => "mask-image",
         "-webkit-mask-position" => "mask-position",
+        "-webkit-mask-position-x" => "mask-position-x",
+        "-webkit-mask-position-y" => "mask-position-y",
         "-webkit-mask-size" => "mask-size",
         "-webkit-mask-repeat" => "mask-repeat",
         "-webkit-mask-origin" => "mask-origin",
@@ -501,14 +503,7 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
         "border-right-color" => set!(s.border_color[RIGHT], c.color()?),
         "border-bottom-color" => set!(s.border_color[BOTTOM], c.color()?),
         "border-left-color" => set!(s.border_color[LEFT], c.color()?),
-        "border-radius" => {
-            // Elliptical radii use the horizontal value for both axes.
-            let r = sides(c, Cur::lp)?;
-            if c.eat(&Token::Delim('/')) {
-                sides(c, Cur::lp)?;
-            }
-            set!(s.border_radius, r)
-        }
+        "border-radius" => set!(s.border_radius, crate::effects::round_corners(c)?),
         "border-top-left-radius" => radius(c).map(|r| s.border_radius[0] = r),
         "border-top-right-radius" => radius(c).map(|r| s.border_radius[1] = r),
         "border-bottom-right-radius" => radius(c).map(|r| s.border_radius[2] = r),
@@ -655,10 +650,17 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
             Some(())
         }
         "transform-origin" => {
-            let v = position(c)?;
-            // The depth has no effect on a flat page.
-            c.lp();
-            set!(s.transform_origin, v)
+            // Two lengths leave a third to be the depth.
+            let two = c.attempt(|c| Some((c.lp()?, c.lp()?)));
+            let v = match two {
+                Some(v) => v,
+                None => match c.attempt(two_words) {
+                    Some(v) => v,
+                    None => position(c)?,
+                },
+            };
+            let depth = c.length().unwrap_or(0.0);
+            c.done().then(|| (s.transform_origin, s.transform_depth) = (v, depth))
         }
         "translate" => {
             let v = if c.eat_ident("none") {
@@ -666,8 +668,7 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
             } else {
                 let x = c.lp()?;
                 let y = c.lp().unwrap_or(Lp::ZERO);
-                c.lp();
-                Some((x, y))
+                Some((x, y, c.length().unwrap_or(0.0)))
             };
             set!(s.translate, v)
         }
@@ -675,8 +676,23 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
             let v = if c.eat_ident("none") {
                 None
             } else {
-                c.eat_ident("z");
-                Some(c.number()?)
+                let bare = |c: &Cur| matches!(c.peek(), Some(Token::Number(n)) if *n != 0.0);
+                let axis = |c: &mut Cur| {
+                    c.attempt(|c| match c.ident()?.as_str() {
+                        "x" => Some([1.0, 0.0, 0.0]),
+                        "y" => Some([0.0, 1.0, 0.0]),
+                        "z" => Some([0.0, 0.0, 1.0]),
+                        _ => None,
+                    })
+                    .or_else(|| c.attempt(|c| Some([c.number()?, c.number()?, c.number()?])))
+                };
+                let before = axis(c);
+                if bare(c) {
+                    return None;
+                }
+                let angle = c.number()?;
+                let [x, y, z] = before.or_else(|| axis(c)).unwrap_or([0.0, 0.0, 1.0]);
+                Some([x, y, z, angle])
             };
             set!(s.rotate, v)
         }
@@ -684,10 +700,9 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
             let v = if c.eat_ident("none") {
                 None
             } else {
-                let x = c.number()?;
-                let y = c.number().unwrap_or(x);
-                c.number();
-                Some((x, y))
+                let x = factor(c)?;
+                let y = factor(c).unwrap_or(x);
+                Some([x, y, factor(c).unwrap_or(1.0)])
             };
             set!(s.scale, v)
         }
@@ -1033,20 +1048,46 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
             (s.background, s.background_color) = fill_shorthand(value, units, true)?;
             Some(())
         }
-        "mask" => fill_shorthand(value, units, false).map(|v| s.mask = v.0),
+        "mask" => {
+            s.mask = fill_shorthand(value, units, false)?.0;
+            for (name, usual, words) in [
+                ("mask-composite", "add", &["add", "subtract", "intersect", "exclude"][..]),
+                ("mask-mode", "match-source", &["match-source", "alpha", "luminance"]),
+            ] {
+                let of = |l: &[Token]| l.iter().find(|t| words.iter().any(|w| t.is_ident(w))).cloned();
+                let l: Vec<Token> = split_commas(value).into_iter().map(|l| of(l).unwrap_or(Token::Ident(usual.into()))).collect();
+                let plain = l.iter().all(|t| t.is_ident(usual));
+                let l = l.into_iter().flat_map(|t| [Token::Comma, t]).skip(1).collect();
+                s.set_raw(name, if plain { None } else { Some(l) });
+            }
+            Some(())
+        }
         "background-image" | "background-position" | "background-size" | "background-repeat" | "background-origin"
         | "background-clip" | "background-attachment" => fill_longhand(&mut s.background, &name[11..], value, units),
-        "background-position-x" | "background-position-y" => {
-            let p = comma_list(value, units, position)?;
+        "background-position-x" | "background-position-y" | "mask-position-x" | "mask-position-y" => {
             let x = name.ends_with('x');
-            let old = s.background.position.clone();
+            let list = if name.starts_with('m') { &mut s.mask.position } else { &mut s.background.position };
+            let p = comma_list(value, units, |c| {
+                let start = c.clone();
+                position(c).or_else(|| {
+                    // Keywords for logical sides.
+                    *c = start.clone();
+                    let end = match c.ident()?.as_str() {
+                        "x-start" | "y-start" => 0.0,
+                        "x-end" | "y-end" => 1.0,
+                        _ => return None,
+                    };
+                    Some((Lp::pct(end), Lp::pct(end)))
+                })
+            })?;
+            let old = list.clone();
             let merged = p.iter().enumerate().map(|(i, new)| {
                 let old = old.get(i).cloned().unwrap_or((Lp::ZERO, Lp::ZERO));
                 // A lone keyword or length lands on the first axis.
                 let v = if new.0 == Lp::pct(0.5) { new.1.clone() } else { new.0.clone() };
                 if x { (v, old.1) } else { (old.0, v) }
             });
-            s.background.position = merged.collect();
+            *list = merged.collect();
             Some(())
         }
         "mask-image" | "mask-position" | "mask-size" | "mask-repeat" | "mask-origin" | "mask-clip" => {
@@ -1182,7 +1223,7 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
 // ---- value helpers ----------------------------------------------------
 
 /// Parses one to four values in top/right/bottom/left order.
-fn sides<'a, T: Clone>(c: &mut Cur<'a>, f: impl Fn(&mut Cur<'a>) -> Option<T>) -> Option<[T; 4]> {
+pub(crate) fn sides<'a, T: Clone>(c: &mut Cur<'a>, f: impl Fn(&mut Cur<'a>) -> Option<T>) -> Option<[T; 4]> {
     let mut v = vec![f(c)?];
     while v.len() < 4 && !c.done() && c.peek() != Some(&Token::Delim('/')) {
         v.push(f(c)?);
@@ -1221,8 +1262,8 @@ fn gap(c: &mut Cur) -> Option<Lp> {
     c.lp()
 }
 
-fn radius(c: &mut Cur) -> Option<Lp> {
-    pair(c, Cur::lp).map(|p| p.0)
+fn radius(c: &mut Cur) -> Option<(Lp, Lp)> {
+    pair(c, Cur::lp)
 }
 
 fn line_width(c: &mut Cur) -> Option<f32> {
@@ -1529,6 +1570,33 @@ fn font_stretch(c: &mut Cur) -> Option<f32> {
     })
 }
 
+/// The position keywords that leave room for a depth: `left top 5px`.
+fn two_words(c: &mut Cur) -> Option<(Lp, Lp)> {
+    let start = c.i;
+    let word = |c: &mut Cur| {
+        c.attempt(|c| {
+            let k = c.ident()?;
+            ["left", "right", "top", "bottom", "center"].contains(&k.as_str()).then_some(())
+        })
+    };
+    let a = word(c).is_some();
+    let b = word(c).is_some();
+    if !a || !(b || c.lp().is_some()) {
+        return None;
+    }
+    let mut head = Cur::new(&c.t[start..c.i], c.units);
+    position(&mut head)
+}
+
+/// A number or percentage.
+fn factor(c: &mut Cur) -> Option<f32> {
+    c.attempt(|c| match c.calc_value()? {
+        Calc::Num(n) => Some(n),
+        Calc::Len(Lp::Linear { px: 0.0, pct }) => Some(pct),
+        _ => None,
+    })
+}
+
 fn font(s: &mut ComputedStyle, c: &mut Cur, ctx: &ApplyContext) -> Option<()> {
     let (mut italic, mut weight) = (false, 400);
     let mut options = FontOptions::default();
@@ -1613,13 +1681,13 @@ fn transform(c: &mut Cur, out: &mut Vec<Transform>) -> Option<()> {
         v
     };
     out.push(match &*f {
-        "translate" | "translate3d" => {
+        "translate" => {
             let x = len(&mut a)?;
             Transform::Translate(x, len(&mut a).unwrap_or(Lp::ZERO))
         }
         "translatex" => Transform::Translate(len(&mut a)?, Lp::ZERO),
         "translatey" => Transform::Translate(Lp::ZERO, len(&mut a)?),
-        "scale" | "scale3d" => {
+        "scale" => {
             let x = num(&mut a)?;
             Transform::Scale(x, num(&mut a).unwrap_or(x))
         }
@@ -1633,8 +1701,31 @@ fn transform(c: &mut Cur, out: &mut Vec<Transform>) -> Option<()> {
             }
             Transform::Matrix(m)
         }
-        // 3D-only functions have no effect on the 2D projection used here.
-        "translatez" | "perspective" | "rotatex" | "rotatey" | "scalez" => return Some(()),
+        "translatez" => Transform::Translate3(Lp::ZERO, Lp::ZERO, a.length()?),
+        "scalez" => Transform::Scale3([1.0, 1.0, num(&mut a)?]),
+        "rotatex" => Transform::Rotate3([1.0, 0.0, 0.0, num(&mut a)?]),
+        "rotatey" => Transform::Rotate3([0.0, 1.0, 0.0, num(&mut a)?]),
+        "rotate3d" => Transform::Rotate3([num(&mut a)?, num(&mut a)?, num(&mut a)?, num(&mut a)?]),
+        "translate3d" => Transform::Translate3(len(&mut a)?, len(&mut a)?, a.length()?),
+        "scale3d" => Transform::Scale3([num(&mut a)?, num(&mut a)?, num(&mut a)?]),
+        "matrix3d" => {
+            let mut m = [0.0; 16];
+            for v in &mut m {
+                *v = num(&mut a)?;
+            }
+            Transform::Matrix3(m)
+        }
+        "perspective" => {
+            let negative = matches!(a.peek(), Some(Token::Dimension(n, _)) if *n < 0.0);
+            Transform::Perspective(if a.eat_ident("none") { None } else { Some(a.length().filter(|_| !negative)?) })
+        }
+        "skew" => {
+            let x = num(&mut a)?.to_radians().tan();
+            let y = num(&mut a).unwrap_or(0.0).to_radians().tan();
+            Transform::Matrix([1.0, y, x, 1.0, 0.0, 0.0])
+        }
+        "skewx" => Transform::Matrix([1.0, 0.0, num(&mut a)?.to_radians().tan(), 1.0, 0.0, 0.0]),
+        "skewy" => Transform::Matrix([1.0, num(&mut a)?.to_radians().tan(), 0.0, 1.0, 0.0, 0.0]),
         _ => return None,
     });
     Some(())
@@ -1665,15 +1756,15 @@ fn image(c: &mut Cur) -> Option<Image> {
         Token::Function(f) => {
             let f = f.clone();
             let mut a = c.enter()?;
-            let name = f.strip_prefix("-webkit-").unwrap_or(&f);
-            let repeating = name.starts_with("repeating-");
-            match name.strip_prefix("repeating-").unwrap_or(name) {
+            let f = f.to_ascii_lowercase();
+            if f.ends_with("gradient") {
+                return crate::gradient::parse(&f, &mut a).map(|g| Image::Gradient(Rc::new(g)));
+            }
+            match f.strip_prefix("-webkit-").unwrap_or(&f) {
                 "url" => match a.peek()? {
                     Token::String(u) => Some(Image::Url(u.clone())),
                     _ => None,
                 },
-                "linear-gradient" => linear_gradient(&mut a, repeating),
-                "radial-gradient" => radial_gradient(&mut a, repeating),
                 "image-set" => image(&mut a).or_else(|| match a.peek()? {
                     Token::String(u) => Some(Image::Url(u.clone())),
                     _ => None,
@@ -1685,98 +1776,7 @@ fn image(c: &mut Cur) -> Option<Image> {
     }
 }
 
-fn linear_gradient(c: &mut Cur, repeating: bool) -> Option<Image> {
-    let (mut angle, mut corner) = (180.0, None);
-    if c.eat_ident("to") {
-        let (mut x, mut y) = (0.0f32, 0.0f32);
-        while let Some(k) = c.ident() {
-            match k.as_str() {
-                "left" => x = -1.0,
-                "right" => x = 1.0,
-                "top" => y = -1.0,
-                "bottom" => y = 1.0,
-                _ => return None,
-            }
-        }
-        if x != 0.0 && y != 0.0 {
-            corner = Some((x, y));
-        }
-        angle = x.atan2(-y).to_degrees();
-        c.eat(&Token::Comma).then_some(())?;
-    } else if let Some(a) = c.number() {
-        angle = a;
-        c.eat(&Token::Comma).then_some(())?;
-    }
-    Some(Image::Linear { corner, angle, stops: color_stops(c)?, repeating })
-}
-
-fn radial_gradient(c: &mut Cur, repeating: bool) -> Option<Image> {
-    let mut circle = false;
-    let mut ellipse = false;
-    let mut extent = Extent::default();
-    let mut center = (Lp::pct(0.5), Lp::pct(0.5));
-    let start = c.i;
-    if c.color().is_none() {
-        while !c.eat(&Token::Comma) {
-            if c.eat_ident("circle") {
-                circle = true;
-            } else if c.eat_ident("ellipse") {
-                ellipse = true;
-            } else if c.eat_ident("at") {
-                center = position(c)?;
-            } else if let Some(x) = c.lp() {
-                extent = match c.lp() {
-                    Some(y) if !circle => Extent::Size(x, y),
-                    None if !ellipse => {
-                        circle = true;
-                        Extent::Size(x.clone(), x)
-                    }
-                    _ => return None,
-                };
-            } else {
-                extent = match c.ident()?.to_ascii_lowercase().as_str() {
-                    "closest-side" => Extent::ClosestSide,
-                    "closest-corner" => Extent::ClosestCorner,
-                    "farthest-side" => Extent::FarthestSide,
-                    "farthest-corner" => Extent::FarthestCorner,
-                    _ => return None,
-                };
-            }
-        }
-    } else {
-        c.i = start;
-    }
-    Some(Image::Radial { circle, extent, center, stops: color_stops(c)?, repeating })
-}
-
-fn color_stops(c: &mut Cur) -> Option<Rc<[ColorStop]>> {
-    let at = |l: Lp| match l {
-        Lp::Linear { px, pct } => (px, pct),
-        l => (l.resolve(0.0), 0.0),
-    };
-    let mut out: Vec<ColorStop> = Vec::new();
-    loop {
-        match c.color() {
-            Some(color) => {
-                // `currentcolor` stops are rare; treat them as black.
-                let color = color.unwrap_or(Color::BLACK);
-                let first = c.lp().map(at);
-                out.push(ColorStop { color, at: first });
-                if let Some(second) = c.lp() {
-                    out.push(ColorStop { color, at: Some(at(second)) });
-                }
-            }
-            // Interpolation hints are ignored.
-            None => drop(c.lp()?),
-        }
-        if !c.eat(&Token::Comma) {
-            break;
-        }
-    }
-    (c.done() && out.len() >= 2).then(|| out.into())
-}
-
-fn position(c: &mut Cur) -> Option<(Lp, Lp)> {
+pub(crate) fn position(c: &mut Cur) -> Option<(Lp, Lp)> {
     #[derive(PartialEq)]
     enum Part {
         X(f32),
@@ -1866,21 +1866,16 @@ fn bg_size(c: &mut Cur) -> Option<BgSize> {
     Some(BgSize::Explicit(w, h))
 }
 
-fn bg_repeat(c: &mut Cur) -> Option<(bool, bool)> {
-    let one = |c: &mut Cur| {
-        c.attempt(|c| match c.ident()?.as_str() {
-            "repeat" | "round" | "space" => Some((true, true)),
-            "no-repeat" => Some((false, false)),
-            "repeat-x" => Some((true, false)),
-            "repeat-y" => Some((false, true)),
-            _ => None,
-        })
-    };
+fn bg_repeat(c: &mut Cur) -> Option<(Repeat, Repeat)> {
+    if c.eat_ident("repeat-x") {
+        return Some((Repeat::Repeat, Repeat::No));
+    }
+    if c.eat_ident("repeat-y") {
+        return Some((Repeat::No, Repeat::Repeat));
+    }
+    let one = |c: &mut Cur| c.attempt(|c| Repeat::from_keyword(&c.ident()?));
     let a = one(c)?;
-    Some(match one(c) {
-        Some(b) => (a.0, b.0),
-        None => a,
-    })
+    Some((a, one(c).unwrap_or(a)))
 }
 
 fn box_area(c: &mut Cur) -> Option<BoxArea> {
@@ -1890,7 +1885,10 @@ fn box_area(c: &mut Cur) -> Option<BoxArea> {
             "padding-box" => BoxArea::Padding,
             "content-box" => BoxArea::Content,
             "text" => BoxArea::Text,
-            "no-clip" => BoxArea::Border,
+            "fill-box" => BoxArea::Fill,
+            "stroke-box" => BoxArea::Stroke,
+            "view-box" => BoxArea::View,
+            "no-clip" => BoxArea::None,
             _ => return None,
         })
     })
@@ -1932,7 +1930,7 @@ fn fill_shorthand(value: &[Token], units: Units, with_color: bool) -> Option<(Fi
         let mut img = Image::None;
         let mut pos = (Lp::ZERO, Lp::ZERO);
         let mut size = BgSize::Explicit(Size::Auto, Size::Auto);
-        let mut rep = (true, true);
+        let mut rep = (Repeat::Repeat, Repeat::Repeat);
         let mut areas = Vec::new();
         let mut fix = false;
         if c.done() {
@@ -1954,7 +1952,7 @@ fn fill_shorthand(value: &[Token], units: Units, with_color: bool) -> Option<(Fi
                 }
             } else if let Some(v) = c.color().filter(|_| with_color && i == n - 1) {
                 color = v;
-            } else if with_color || !matches!(c.ident()?.as_str(), "alpha" | "luminance" | "match-source" | "add") {
+            } else if with_color || !matches!(c.ident()?.as_str(), "alpha" | "luminance" | "match-source" | "add" | "subtract" | "intersect" | "exclude") {
                 return None;
             }
         }
@@ -1962,7 +1960,7 @@ fn fill_shorthand(value: &[Token], units: Units, with_color: bool) -> Option<(Fi
         positions.push(pos);
         sizes.push(size);
         repeats.push(rep);
-        origins.push(areas.first().copied().unwrap_or(if with_color { BoxArea::Padding } else { BoxArea::Border }));
+        origins.push(areas.iter().copied().find(|a| *a != BoxArea::None).unwrap_or(if with_color { BoxArea::Padding } else { BoxArea::Border }));
         clips.push(areas.last().copied().unwrap_or(BoxArea::Border));
         fixed.push(fix);
     }
@@ -2126,11 +2124,11 @@ mod tests {
     fn backgrounds() {
         let s = styled("background: url(a.png) no-repeat right 10px top 50% / cover, linear-gradient(to right, red, blue 50%) #fff");
         assert_eq!(s.background.image.len(), 2);
-        assert_eq!(s.background.repeat[0], (false, false));
+        assert_eq!(s.background.repeat[0], (Repeat::No, Repeat::No));
         assert_eq!(s.background.size[0], BgSize::Cover);
         assert_eq!(s.background.position[0], (Lp::Linear { px: -10.0, pct: 1.0 }, Lp::pct(0.5)));
         assert_eq!(s.background_color, Some(Color::WHITE));
-        assert!(matches!(&s.background.image[1], Image::Linear { angle, .. } if *angle == 90.0));
+        assert!(matches!(&s.background.image[1], Image::Gradient(g) if matches!(g.line, crate::gradient::Line::Linear { angle, .. } if angle == 90.0)));
     }
 
     #[test]

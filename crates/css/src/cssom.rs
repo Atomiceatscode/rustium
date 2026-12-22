@@ -162,7 +162,7 @@ pub(crate) fn plausible(name: &str, value: &[Token]) -> bool {
             })
         }
         n if n.ends_with("-color") => first.clone().color().is_some(),
-        _ => true,
+        n => crate::effects::settle(n, value, Units::default(), None).is_none_or(|v| v.is_some()),
     }
 }
 
@@ -1108,46 +1108,10 @@ fn shadows(l: &[Shadow], current: Color, boxes: bool) -> String {
     l.iter().map(one).collect::<Vec<_>>().join(", ")
 }
 fn image(i: &Image, current: Color) -> String {
-    let stops = |l: &[ColorStop]| -> String {
-        let one = |s: &ColorStop| match s.at {
-            Some((px_, pct)) if px_ == 0.0 => format!("{} {}%", color(s.color), num(pct * 100.0)),
-            Some((px_, _)) => format!("{} {}", color(s.color), px(px_)),
-            None => color(s.color),
-        };
-        let _ = current;
-        l.iter().map(one).collect::<Vec<_>>().join(", ")
-    };
     match i {
         Image::None => "none".into(),
         Image::Url(u) => format!("url({})", quoted(u)),
-        Image::Linear { corner, angle, stops: s, repeating } => {
-            let to = match corner {
-                Some((x, y)) => format!(
-                    "to {} {}, ",
-                    if *x < 0.0 { "left" } else { "right" },
-                    if *y < 0.0 { "top" } else { "bottom" }
-                ),
-                None if (*angle - 180.0).abs() < 1e-3 => String::new(),
-                None => format!("{}deg, ", num(*angle)),
-            };
-            format!("{}linear-gradient({to}{})", if *repeating { "repeating-" } else { "" }, stops(s))
-        }
-        Image::Radial { circle, extent, center, stops: s, repeating } => {
-            let middle = *center == (Lp::pct(0.5), Lp::pct(0.5));
-            let at = if middle { String::new() } else { format!("at {} {}", lp(&center.0), lp(&center.1)) };
-            let size = match extent {
-                Extent::ClosestSide => "closest-side".to_string(),
-                Extent::ClosestCorner => "closest-corner".to_string(),
-                Extent::FarthestSide => "farthest-side".to_string(),
-                Extent::FarthestCorner => String::new(),
-                Extent::Size(x, _) if *circle => lp(x),
-                Extent::Size(x, y) => format!("{} {}", lp(x), lp(y)),
-            };
-            let named = *circle && !matches!(extent, Extent::Size(..));
-            let shape = [if named { "circle" } else { "" }, &size, &at].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>();
-            let shape = if shape.is_empty() { String::new() } else { shape.join(" ") + ", " };
-            format!("{}radial-gradient({shape}{})", if *repeating { "repeating-" } else { "" }, stops(s))
-        }
+        Image::Gradient(g) => g.text(current),
     }
 }
 fn track(t: &Track) -> String {
@@ -1199,6 +1163,10 @@ fn area(b: BoxArea) -> &'static str {
         BoxArea::Padding => "padding-box",
         BoxArea::Content => "content-box",
         BoxArea::Text => "text",
+        BoxArea::Fill => "fill-box",
+        BoxArea::Stroke => "stroke-box",
+        BoxArea::View => "view-box",
+        BoxArea::None => "no-clip",
     }
 }
 fn list<T>(l: &[T], empty: &str, f: impl Fn(&T) -> String) -> String {
@@ -1247,6 +1215,11 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
     let current = t.color;
     let side = |n: &str| ["top", "right", "bottom", "left"].iter().position(|x| n.contains(x)).unwrap_or(0);
     let physical = physical(name, t.rtl);
+    let fill = if name.contains("mask") { &s.mask } else { &s.background };
+    let corner = |i: usize| {
+        let (x, y) = &s.border_radius[i];
+        if x == y { lp(x) } else { format!("{} {}", lp(x), lp(y)) }
+    };
     let v: String = match physical.as_str() {
         "color" => color(current),
         "display" => display(s.display).into(),
@@ -1296,10 +1269,10 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
         "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color" => {
             color(s.border_color(side(&physical)))
         }
-        "border-top-left-radius" => lp(&s.border_radius[0]),
-        "border-top-right-radius" => lp(&s.border_radius[1]),
-        "border-bottom-right-radius" => lp(&s.border_radius[2]),
-        "border-bottom-left-radius" => lp(&s.border_radius[3]),
+        "border-top-left-radius" => corner(0),
+        "border-top-right-radius" => corner(1),
+        "border-bottom-right-radius" => corner(2),
+        "border-bottom-left-radius" => corner(3),
         "outline-width" => px(s.outline.map_or(3.0, |o| o.0)),
         "outline-style" => if s.outline.is_some() { "solid" } else { "none" }.into(),
         "outline-color" => color(s.outline.and_then(|o| o.1).unwrap_or(current)),
@@ -1310,43 +1283,65 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
         "text-shadow" => shadows(&t.shadow, current, false),
         "transform" => if s.transform.is_empty() { "none".into() } else { matrix() },
         "transform-origin" => {
+            let depth = if s.transform_depth != 0.0 { format!(" {}", px(s.transform_depth)) } else { String::new() };
             let (w, h) = used.and_then(|u| u.size).unwrap_or((0.0, 0.0));
             if used.is_some() {
                 let u = used.copied().unwrap_or_default();
                 let edge = |a: usize, b: usize| u.padding[a] + u.padding[b] + s.border(a) + s.border(b);
                 let (w, h) = if s.border_box { (w, h) } else { (w + edge(1, 3), h + edge(0, 2)) };
-                format!("{} {}", px(s.transform_origin.0.resolve(w)), px(s.transform_origin.1.resolve(h)))
+                format!("{} {}{depth}", px(s.transform_origin.0.resolve(w)), px(s.transform_origin.1.resolve(h)))
             } else {
-                format!("{} {}", lp(&s.transform_origin.0), lp(&s.transform_origin.1))
+                format!("{} {}{depth}", lp(&s.transform_origin.0), lp(&s.transform_origin.1))
             }
         }
-        "translate" => s.translate.as_ref().map_or("none".into(), |(x, y)| {
-            if *y == Lp::ZERO { lp(x) } else { format!("{} {}", lp(x), lp(y)) }
+        "translate" => s.translate.as_ref().map_or("none".into(), |(x, y, z)| {
+            if *z != 0.0 {
+                format!("{} {} {}", lp(x), lp(y), px(*z))
+            } else if *y == Lp::ZERO {
+                lp(x)
+            } else {
+                format!("{} {}", lp(x), lp(y))
+            }
         }),
-        "rotate" => s.rotate.map_or("none".into(), |r| num(r) + "deg"),
-        "scale" => s.scale.map_or("none".into(), |(x, y)| if x == y { num(x) } else { format!("{} {}", num(x), num(y)) }),
+        "rotate" => s.rotate.map_or("none".into(), |[x, y, z, r]| {
+            let axis = match (x, y, z) {
+                (x, 0.0, 0.0) if x > 0.0 => "x ".into(),
+                (0.0, y, 0.0) if y > 0.0 => "y ".into(),
+                (0.0, 0.0, z) if z > 0.0 => String::new(),
+                _ => format!("{} {} {} ", num(x), num(y), num(z)),
+            };
+            format!("{axis}{}deg", num(r))
+        }),
+        "scale" => s.scale.map_or("none".into(), |[x, y, z]| {
+            if z != 1.0 {
+                format!("{} {} {}", num(x), num(y), num(z))
+            } else if x == y {
+                num(x)
+            } else {
+                format!("{} {}", num(x), num(y))
+            }
+        }),
         "background-color" => color(s.background_fill()),
-        "background-image" => list(&s.background.image, "none", |i| image(i, current)),
-        "background-position-x" => list(&s.background.position, "0%", |p| lp(&p.0)),
-        "background-position-y" => list(&s.background.position, "0%", |p| lp(&p.1)),
-        "background-size" => list(&s.background.size, "auto", |b| match b {
+        "background-image" | "mask-image" => list(&fill.image, "none", |i| image(i, current)),
+        "background-position-x" | "-webkit-mask-position-x" => list(&fill.position, "0%", |p| lp(&p.0)),
+        "background-position-y" | "-webkit-mask-position-y" => list(&fill.position, "0%", |p| lp(&p.1)),
+        "background-size" | "mask-size" => list(&fill.size, "auto", |b| match b {
             BgSize::Cover => "cover".into(),
             BgSize::Contain => "contain".into(),
             BgSize::Explicit(w, h) if *h == Size::Auto => size(w, "auto"),
             BgSize::Explicit(w, h) => format!("{} {}", size(w, "auto"), size(h, "auto")),
         }),
-        "background-repeat" => list(&s.background.repeat, "repeat", |r| {
+        "background-repeat" | "mask-repeat" => list(&fill.repeat, "repeat", |r| {
             match r {
-                (true, true) => "repeat",
-                (true, false) => "repeat-x",
-                (false, true) => "repeat-y",
-                (false, false) => "no-repeat",
+                (Repeat::Repeat, Repeat::No) => "repeat-x".into(),
+                (Repeat::No, Repeat::Repeat) => "repeat-y".into(),
+                (a, b) if a == b => a.keyword().into(),
+                (a, b) => format!("{} {}", a.keyword(), b.keyword()),
             }
-            .into()
         }),
-        "background-origin" => list(&s.background.origin, "padding-box", |b| area(*b).into()),
-        "background-clip" => list(&s.background.clip, "border-box", |b| area(*b).into()),
-        "background-attachment" => list(&s.background.fixed, "scroll", |f| if *f { "fixed" } else { "scroll" }.into()),
+        "background-origin" | "mask-origin" => list(&fill.origin, if name.contains("mask") { "border-box" } else { "padding-box" }, |b| area(*b).into()),
+        "background-clip" | "mask-clip" => list(&fill.clip, "border-box", |b| area(*b).into()),
+        "background-attachment" => list(&fill.fixed, "scroll", |f| if *f { "fixed" } else { "scroll" }.into()),
         "vertical-align" => match &s.vertical_align {
             VerticalAlign::Baseline => "baseline".into(),
             VerticalAlign::Top => "top".into(),

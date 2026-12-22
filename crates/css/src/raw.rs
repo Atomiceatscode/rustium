@@ -98,6 +98,12 @@ pub fn store(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCont
     if !cssom::plausible(i.name, value) {
         return None;
     }
+    if let Some(v) = crate::effects::settle(i.name, value, units_for(s, name, value, ctx), Some(s.text.color)) {
+        let v = v?;
+        let usual = v == i.initial || (i.name == "clip-path" && v == "none");
+        s.set_raw(i.name, if usual { None } else { Some(tokenize(&v).into()) });
+        return Some(());
+    }
     let value = settle(s, i.name, value, ctx);
     let initial = cssom::token_text(&value) == i.initial;
     s.set_raw(i.name, Some(value).filter(|_| !initial));

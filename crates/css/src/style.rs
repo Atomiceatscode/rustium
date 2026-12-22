@@ -99,6 +99,8 @@ keywords! {
             Baseline = "baseline", SpaceBetween = "space-between", SpaceAround = "space-around",
             SpaceEvenly = "space-evenly" }
     ObjectFit { Fill = "fill", Contain = "contain", Cover = "cover", None = "none", ScaleDown = "scale-down" }
+    /// How an image fills its area along one axis.
+    Repeat { Repeat = "repeat", No = "no-repeat", Space = "space", Round = "round" }
     Cursor { Auto = "auto", Default = "default", Pointer = "pointer", Text = "text", Move = "move",
              NotAllowed = "not-allowed", Wait = "wait", Crosshair = "crosshair", Grab = "grab" | "grabbing" }
 }
@@ -365,8 +367,7 @@ pub enum Extent {
 pub enum Image {
     None,
     Url(Rc<str>),
-    Linear { corner: Option<(f32, f32)>, angle: f32, stops: Rc<[ColorStop]>, repeating: bool },
-    Radial { circle: bool, extent: Extent, center: (Lp, Lp), stops: Rc<[ColorStop]>, repeating: bool },
+    Gradient(Rc<crate::gradient::Gradient>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -383,6 +384,11 @@ pub enum BoxArea {
     Padding,
     Content,
     Text,
+    /// The boxes of SVG, and no clipping at all, which only masks have.
+    Fill,
+    Stroke,
+    View,
+    None,
 }
 
 /// The image layers of a background or mask. Lists shorter than `image`
@@ -392,7 +398,7 @@ pub struct FillLayers {
     pub image: Rc<[Image]>,
     pub position: Rc<[(Lp, Lp)]>,
     pub size: Rc<[BgSize]>,
-    pub repeat: Rc<[(bool, bool)]>,
+    pub repeat: Rc<[(Repeat, Repeat)]>,
     pub origin: Rc<[BoxArea]>,
     pub clip: Rc<[BoxArea]>,
     /// `background-attachment: fixed`.
@@ -444,6 +450,14 @@ pub enum Transform {
     Scale(f32, f32),
     Rotate(f32),
     Matrix([f32; 6]),
+    /// The functions that leave the plane. Angles are in degrees.
+    Translate3(Lp, Lp, f32),
+    Scale3([f32; 3]),
+    /// An axis and the angle around it.
+    Rotate3([f32; 4]),
+    Matrix3([f32; 16]),
+    /// The distance of the viewer; `None` is infinitely far.
+    Perspective(Option<f32>),
     /// Part of the way from one list to another that does not fit it.
     Mix(Rc<[Transform]>, Rc<[Transform]>, f32),
 }
@@ -502,18 +516,21 @@ pub struct ComputedStyle {
     /// `None` is `currentcolor`.
     pub border_color: [Option<Color>; 4],
     /// Top-left, top-right, bottom-right, bottom-left.
-    pub border_radius: [Lp; 4],
+    /// Horizontal and vertical.
+    pub border_radius: [(Lp, Lp); 4],
     pub outline: Option<(f32, Option<Color>)>,
     pub outline_offset: f32,
     pub opacity: f32,
     pub box_shadow: Rc<[Shadow]>,
     pub transform: Rc<[Transform]>,
     pub transform_origin: (Lp, Lp),
+    pub transform_depth: f32,
     /// The `translate`, `rotate` and `scale` properties, applied in that
     /// order before `transform`.
-    pub translate: Option<(Lp, Lp)>,
-    pub rotate: Option<f32>,
-    pub scale: Option<(f32, f32)>,
+    pub translate: Option<(Lp, Lp, f32)>,
+    /// An axis and the angle around it.
+    pub rotate: Option<[f32; 4]>,
+    pub scale: Option<[f32; 3]>,
 
     pub background_color: Option<Color>,
     pub background: FillLayers,
@@ -652,13 +669,14 @@ impl Default for ComputedStyle {
             border_width: [3.0; 4],
             border_style: [BorderStyle::None; 4],
             border_color: [None; 4],
-            border_radius: [ZERO; 4],
+            border_radius: [const { (Lp::ZERO, Lp::ZERO) }; 4],
             outline: None,
             outline_offset: 0.0,
             opacity: 1.0,
             box_shadow: Rc::new([]),
             transform: Rc::new([]),
             transform_origin: (Lp::pct(0.5), Lp::pct(0.5)),
+            transform_depth: 0.0,
             translate: None,
             rotate: None,
             scale: None,
@@ -723,6 +741,7 @@ impl ComputedStyle {
             opacity: o.opacity,
             transform: o.transform.clone(),
             transform_origin: o.transform_origin.clone(),
+            transform_depth: o.transform_depth,
             translate: o.translate.clone(),
             rotate: o.rotate,
             scale: o.scale,
@@ -737,7 +756,7 @@ impl ComputedStyle {
             raw: o.raw.clone(),
             ..self.clone()
         };
-        s == *o && self.is_transformed() == o.is_transformed()
+        s == *o && self.holds_fixed() == o.holds_fixed()
     }
 
     /// Used border width: zero when the style is `none` or `hidden`.

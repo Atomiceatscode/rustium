@@ -813,16 +813,54 @@ fn neutral(t: &Transform) -> Transform {
         Transform::Translate(..) => Transform::Translate(Lp::ZERO, Lp::ZERO),
         Transform::Scale(..) => Transform::Scale(1.0, 1.0),
         Transform::Rotate(_) => Transform::Rotate(0.0),
-        Transform::Matrix(_) | Transform::Mix(..) => Transform::Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+        Transform::Translate3(..) => Transform::Translate3(Lp::ZERO, Lp::ZERO, 0.0),
+        Transform::Scale3(_) => Transform::Scale3([1.0; 3]),
+        Transform::Rotate3([x, y, z, _]) => Transform::Rotate3([*x, *y, *z, 0.0]),
+        Transform::Perspective(_) => Transform::Perspective(None),
+        Transform::Matrix(_) | Transform::Matrix3(_) | Transform::Mix(..) => Transform::Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
     }
+}
+/// The three-dimensional form of a function that moves or scales.
+fn deepened(t: Transform) -> Transform {
+    match t {
+        Transform::Translate(x, y) => Transform::Translate3(x, y, 0.0),
+        Transform::Scale(x, y) => Transform::Scale3([x, y, 1.0]),
+        Transform::Rotate(a) => Transform::Rotate3([0.0, 0.0, 1.0, a]),
+        t => t,
+    }
+}
+fn same_axis(a: &[f32; 4], b: &[f32; 4]) -> bool {
+    let unit = |v: &[f32; 4]| {
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-9);
+        [v[0] / l, v[1] / l, v[2] / l]
+    };
+    unit(a).iter().zip(unit(b)).all(|(x, y)| (x - y).abs() < 1e-4)
 }
 fn transforms(x: &Rc<[Transform]>, y: &Rc<[Transform]>, p: f32) -> Rc<[Transform]> {
     let n = x.len().max(y.len());
     let get = |l: &[Transform], o: &[Transform], i: usize| l.get(i).cloned().unwrap_or_else(|| neutral(&o[i]));
     let mut out = Vec::new();
     for i in 0..n {
-        let (s, t) = (get(x, y, i), get(y, x, i));
+        let (mut s, mut t) = (get(x, y, i), get(y, x, i));
+        if std::mem::discriminant(&s) != std::mem::discriminant(&t) {
+            (s, t) = (deepened(s), deepened(t));
+        }
+        let mix = |a: f32, b: f32| a + (b - a) * p;
         out.push(match (&s, &t) {
+            (Transform::Translate3(a, b, z), Transform::Translate3(c, d, w)) => {
+                let m = |a: &Lp, b: &Lp| a.blend(b, 1.0 - p, p).unwrap_or(Lp::ZERO);
+                Transform::Translate3(m(a, c), m(b, d), mix(*z, *w))
+            }
+            (Transform::Scale3(a), Transform::Scale3(b)) => Transform::Scale3(std::array::from_fn(|i| mix(a[i], b[i]))),
+            (Transform::Rotate3(a), Transform::Rotate3(b)) if same_axis(a, b) || a[3] == 0.0 || b[3] == 0.0 => {
+                let [x, y, z, _] = if a[3] == 0.0 { *b } else { *a };
+                Transform::Rotate3([x, y, z, mix(a[3], b[3])])
+            }
+            (Transform::Perspective(a), Transform::Perspective(b)) => {
+                // Halfway to infinity is twice as far.
+                let v = mix(a.map_or(0.0, |v| 1.0 / v.max(1.0)), b.map_or(0.0, |v| 1.0 / v.max(1.0)));
+                Transform::Perspective((v > 0.0).then(|| 1.0 / v))
+            }
             (Transform::Translate(a, b), Transform::Translate(c, d)) => {
                 let m = |a: &Lp, b: &Lp| a.blend(b, 1.0 - p, p).unwrap_or(Lp::ZERO);
                 Transform::Translate(m(a, c), m(b, d))
@@ -860,30 +898,70 @@ pub fn interpolate(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &C
         }
         "rotate" => {
             if a.rotate.is_some() || b.rotate.is_some() {
-                let (x, y) = (a.rotate.unwrap_or(0.0), b.rotate.unwrap_or(0.0));
-                out.rotate = Some(x + (y - x) * p);
+                let idle = |o: Option<[f32; 4]>| o.map_or([0.0, 0.0, 1.0, 0.0], |[x, y, z, _]| [x, y, z, 0.0]);
+                let (x, y) = (a.rotate.unwrap_or_else(|| idle(b.rotate)), b.rotate.unwrap_or_else(|| idle(a.rotate)));
+                out.rotate = Some(turn_between(x, y, p));
             } else {
                 out.rotate = None;
             }
             return true;
         }
         "scale" => {
-            let one = Some((1.0, 1.0));
-            out.scale = if a.scale == b.scale { a.scale } else { a.scale.or(one).unwrap().blend(&b.scale.or(one).unwrap(), 1.0 - p, p) };
+            let one = Some([1.0; 3]);
+            out.scale = if a.scale == b.scale { a.scale } else { a.scale.or(one).zip(b.scale.or(one)).map(|(a, b)| std::array::from_fn(|i| a[i] + (b[i] - a[i]) * p)) };
             return true;
         }
         "translate" => {
-            let zero = || (Lp::ZERO, Lp::ZERO);
+            let zero = || (Lp::ZERO, Lp::ZERO, 0.0);
             out.translate = if a.translate == b.translate {
                 a.translate.clone()
             } else {
-                a.translate.clone().unwrap_or_else(zero).blend(&b.translate.clone().unwrap_or_else(zero), 1.0 - p, p)
+                let (a, b) = (a.translate.clone().unwrap_or_else(zero), b.translate.clone().unwrap_or_else(zero));
+                move_by(&a, &b, 1.0 - p, p)
             };
             return true;
         }
         _ => {}
     }
     blend(out, name, a, b, 1.0 - p, p)
+}
+
+fn move_by(a: &(Lp, Lp, f32), b: &(Lp, Lp, f32), x: f32, y: f32) -> Option<(Lp, Lp, f32)> {
+    Some((a.0.blend(&b.0, x, y)?, a.1.blend(&b.1, x, y)?, a.2 * x + b.2 * y))
+}
+type Quaternion = [f32; 4];
+fn quaternion([x, y, z, a]: [f32; 4]) -> Quaternion {
+    let l = (x * x + y * y + z * z).sqrt();
+    if l == 0.0 {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let (s, c) = (a.to_radians() / 2.0).sin_cos();
+    [x / l * s, y / l * s, z / l * s, c]
+}
+fn from_quaternion([x, y, z, w]: Quaternion) -> [f32; 4] {
+    let l = (x * x + y * y + z * z).sqrt();
+    if l < 1e-6 {
+        return [0.0, 0.0, 1.0, 0.0];
+    }
+    [x / l, y / l, z / l, (2.0 * l.atan2(w)).to_degrees()]
+}
+/// A rotation between two others.
+fn turn_between(a: [f32; 4], b: [f32; 4], p: f32) -> [f32; 4] {
+    if same_axis(&a, &b) || a[3] == 0.0 || b[3] == 0.0 {
+        let [x, y, z, _] = if a[3] == 0.0 && !same_axis(&a, &b) { b } else { a };
+        return [x, y, z, a[3] + (b[3] - a[3]) * p];
+    }
+    let (q, mut r) = (quaternion(a), quaternion(b));
+    let mut dot: f32 = q.iter().zip(r).map(|(x, y)| x * y).sum();
+    if dot < 0.0 {
+        (r, dot) = (r.map(|v| -v), -dot);
+    }
+    if dot > 0.9999 {
+        return if p < 0.5 { a } else { b };
+    }
+    let t = dot.acos();
+    let (u, v) = (((1.0 - p) * t).sin() / t.sin(), (p * t).sin() / t.sin());
+    from_quaternion(std::array::from_fn(|i| q[i] * u + r[i] * v))
 }
 
 fn transform_of<'a>(s: &'a ComputedStyle, name: &str) -> Option<&'a Rc<[Transform]>> {
@@ -903,6 +981,11 @@ fn add(out: &mut ComputedStyle, name: &str, under: &ComputedStyle, over: &Comput
                     }
                     (Transform::Scale(a, b), Transform::Scale(c, d)) => Transform::Scale(a + c - 1.0, b + d - 1.0),
                     (Transform::Rotate(a), Transform::Rotate(b)) => Transform::Rotate(a + b),
+                    (Transform::Translate3(a, b, z), Transform::Translate3(c, d, w)) => {
+                        Transform::Translate3(a.blend(c, 1.0, 1.0)?, b.blend(d, 1.0, 1.0)?, z + w)
+                    }
+                    (Transform::Scale3(a), Transform::Scale3(b)) => Transform::Scale3(std::array::from_fn(|i| a[i] + b[i] - 1.0)),
+                    (Transform::Rotate3(a), Transform::Rotate3(b)) if same_axis(a, b) => Transform::Rotate3([a[0], a[1], a[2], a[3] + b[3]]),
                     _ => return None,
                 })).collect::<Option<Rc<[Transform]>>>()
             };
@@ -918,17 +1001,28 @@ fn add(out: &mut ComputedStyle, name: &str, under: &ComputedStyle, over: &Comput
         "text-shadow" => drop(shadows(&under.text.shadow, &over.text.shadow, now, 1.0, 1.0).map(|v| out.text_mut().shadow = v)),
         "rotate" => {
             if let Some(r) = over.rotate {
-                out.rotate = Some(r + under.rotate.unwrap_or(0.0));
+                let u = under.rotate.unwrap_or([r[0], r[1], r[2], 0.0]);
+                out.rotate = Some(if same_axis(&u, &r) {
+                    [r[0], r[1], r[2], r[3] + u[3]]
+                } else {
+                    let ([a, b, c, d], [x, y, z, w]) = (quaternion(u), quaternion(r));
+                    from_quaternion([
+                        d * x + a * w + b * z - c * y,
+                        d * y - a * z + b * w + c * x,
+                        d * z + a * y - b * x + c * w,
+                        d * w - a * x - b * y - c * z,
+                    ])
+                });
             }
         }
         "scale" => {
             if let (Some(o), Some(u)) = (over.scale, under.scale) {
-                out.scale = Some(if accumulate { (o.0 + u.0 - 1.0, o.1 + u.1 - 1.0) } else { (o.0 * u.0, o.1 * u.1) });
+                out.scale = Some(std::array::from_fn(|i| if accumulate { o[i] + u[i] - 1.0 } else { o[i] * u[i] }));
             }
         }
         "translate" => {
             if let (Some(o), Some(u)) = (&over.translate, &under.translate) {
-                out.translate = u.blend(o, 1.0, 1.0);
+                out.translate = move_by(u, o, 1.0, 1.0);
             }
         }
         "visibility" | "font-weight" if !accumulate && name == "visibility" => {}
@@ -974,6 +1068,9 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
     }
     macro_rules! length {
         ($($f:tt)+) => { a.$($f)+.blend(&b.$($f)+, x, y).map(|v| out.$($f)+ = positive(v)).is_some() };
+    }
+    macro_rules! corner {
+        ($i:expr) => { a.border_radius[$i].blend(&b.border_radius[$i], x, y).map(|v| out.border_radius[$i] = (positive(v.0), positive(v.1))).is_some() };
     }
     match name {
         "color" => text!(color),
@@ -1058,10 +1155,10 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
         "border-right-color" => maybe!(border_color[1]),
         "border-bottom-color" => maybe!(border_color[2]),
         "border-left-color" => maybe!(border_color[3]),
-        "border-top-left-radius" => length!(border_radius[0]),
-        "border-top-right-radius" => length!(border_radius[1]),
-        "border-bottom-right-radius" => length!(border_radius[2]),
-        "border-bottom-left-radius" => length!(border_radius[3]),
+        "border-top-left-radius" => corner!(0),
+        "border-top-right-radius" => corner!(1),
+        "border-bottom-right-radius" => corner!(2),
+        "border-bottom-left-radius" => corner!(3),
         "outline" => match (a.outline, b.outline) {
             (Some(p), Some(q)) => {
                 let color = match (p.1, q.1) {
@@ -1106,7 +1203,10 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
             }
             _ => false,
         },
-        "transform-origin" => set!(transform_origin),
+        "transform-origin" => {
+            out.transform_depth = a.transform_depth * x + b.transform_depth * y;
+            set!(transform_origin)
+        }
         "background-color" => maybe!(background_color),
         "background-position" => set!(background.position),
         "background-size" => set!(background.size),
@@ -1138,6 +1238,16 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
                     out.set_raw(i.name, Some(crate::tokenizer::tokenize(&cssom::color(v)).into()));
                     true
                 });
+            }
+            if matches!(n, "filter" | "backdrop-filter" | "clip-path") {
+                let mix = |c: Color, d: Color| c.blend(&d, x, y).unwrap_or(c);
+                let v = crate::effects::blend(i.name, p, q, x, y, &mix);
+                let some = v.is_some();
+                if some {
+                    // Settled again, as a list without effect is still a list.
+                    out.set_raw(i.name, v);
+                }
+                return some;
             }
             let ends = |t: &[Token]| t.iter().any(|t| matches!(t, Token::Number(_) | Token::Percentage(_) | Token::Dimension(..)));
             if p.len() != q.len() || !ends(p) || !ends(q) {

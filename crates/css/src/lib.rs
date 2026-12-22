@@ -2,6 +2,8 @@
 
 pub mod animate;
 mod cascade;
+pub mod effects;
+pub mod gradient;
 mod hints;
 pub mod cssom;
 pub mod media;
