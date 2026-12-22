@@ -13,6 +13,12 @@ pub struct LoadId(pub u64);
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
     Document,
+    /// Something that the page will need, by its absolute URL.
+    Preload(String),
+    /// A script, by its number in the page.
+    Script(u32),
+    /// A request of a script, by its number.
+    Fetch(u32),
     /// A style sheet, by its slot in the page.
     Sheet(usize),
     /// An image, by the URL the page uses for it.
@@ -42,7 +48,13 @@ pub struct Reply {
     pub result: Result<Payload, String>,
 }
 
-pub struct Fetcher(Sender<Job>);
+type Deliver = Arc<dyn Fn(Reply) + Send + Sync>;
+
+pub struct Fetcher {
+    jobs: Sender<Job>,
+    deliver: Deliver,
+    pub client: Arc<Client>,
+}
 
 const WORKERS: usize = 12;
 
@@ -52,7 +64,7 @@ impl Fetcher {
         let (tx, rx) = channel::<Job>();
         let rx = Arc::new(Mutex::new(rx));
         let client = Arc::new(Client::new());
-        let deliver = Arc::new(deliver);
+        let deliver: Deliver = Arc::new(deliver);
         for _ in 0..WORKERS {
             let (rx, client, deliver) = (rx.clone(), client.clone(), deliver.clone());
             let work = move || {
@@ -65,12 +77,17 @@ impl Fetcher {
             let spawned = std::thread::Builder::new().name("fetch".into()).stack_size(32 << 20).spawn(work);
             spawned.expect("failed to start a worker thread");
         }
-        Fetcher(tx)
+        Fetcher { jobs: tx, deliver, client }
+    }
+
+    /// Delivers something that is known already like any other result.
+    pub fn answer(&self, r: Reply) {
+        (self.deliver)(r);
     }
 
     pub fn send(&self, job: Job) {
         // Workers only stop when the program exits.
-        let _ = self.0.send(job);
+        let _ = self.jobs.send(job);
     }
 }
 
@@ -81,9 +98,9 @@ fn next(rx: &Mutex<Receiver<Job>>) -> Option<Job> {
 fn run(client: &Client, job: &Job) -> Result<Payload, String> {
     let r = client.fetch(&job.url, &job.request).map_err(|e| e.to_string())?;
     match job.kind {
-        Kind::Document => Ok(Payload::Response(r)),
+        Kind::Document | Kind::Fetch(_) => Ok(Payload::Response(r)),
         _ if r.status >= 400 => Err(format!("HTTP status {}", r.status)),
-        Kind::Sheet(_) => Ok(Payload::Response(r)),
+        Kind::Sheet(_) | Kind::Script(_) | Kind::Preload(_) => Ok(Payload::Response(r)),
         Kind::Font(_) => {
             let font = std::panic::catch_unwind(|| rustium_layout::woff::unpack(&r.body));
             font.unwrap_or(None).map(Payload::Font).ok_or_else(|| "unsupported font".to_string())

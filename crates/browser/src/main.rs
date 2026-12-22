@@ -4,13 +4,8 @@
 // Release builds open without a console window behind the browser.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod fetcher;
-mod forms;
 mod headless;
-mod images;
-mod page;
 mod ui;
-mod webfonts;
 
 use rustium_url::Url;
 use std::process::ExitCode;

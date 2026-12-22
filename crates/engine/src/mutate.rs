@@ -1,0 +1,408 @@
+//! Changes of the document, with everything that follows from them.
+
+use crate::core::{base_url, After, Core, Dirty};
+use rustium_dom::{Attribute, Document, Namespace, NodeData, NodeId};
+use std::cell::Cell;
+use std::rc::Weak;
+
+/// A position in the document that follows its changes: a node and an offset
+/// among its children or characters.
+pub(crate) type Place = (NodeId, u32);
+
+/// The two ends of a `Range`.
+pub(crate) struct LiveRange {
+    pub start: Cell<Place>,
+    pub end: Cell<Place>,
+}
+
+/// The position of a `NodeIterator`.
+pub(crate) struct LiveIterator {
+    pub root: NodeId,
+    pub node: Cell<NodeId>,
+    pub before: Cell<bool>,
+}
+
+/// What a mutation observer wants to know about a node.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Interest {
+    pub children: bool,
+    pub attributes: bool,
+    pub text: bool,
+    pub subtree: bool,
+    pub old_attribute: bool,
+    pub old_text: bool,
+    /// Only these attributes.
+    pub filter: Option<Vec<String>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Change {
+    Children,
+    Attribute,
+    Text,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Record {
+    pub change: Change,
+    pub target: NodeId,
+    pub added: Vec<NodeId>,
+    pub removed: Vec<NodeId>,
+    pub prev: Option<NodeId>,
+    pub next: Option<NodeId>,
+    pub attribute: Option<(String, Option<String>)>,
+    pub old: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct Observer {
+    /// The last entry of each is set for observers that only linger on
+    /// removed nodes until the records are delivered.
+    pub targets: Vec<(NodeId, Interest, bool)>,
+    pub records: Vec<Record>,
+}
+
+impl Core {
+    /// Whether a node is part of the page that is shown.
+    pub(crate) fn in_page(&self, n: NodeId) -> bool {
+        self.doc.composed_root(n) == Document::ROOT
+    }
+
+    /// A node with its descendants, going into shadow trees.
+    pub(crate) fn everything_in(&self, n: NodeId) -> Vec<NodeId> {
+        if !self.doc.has_shadow {
+            return self.doc.descendants(n).collect();
+        }
+        let mut out = Vec::new();
+        let mut stack = vec![n];
+        while let Some(n) = stack.pop() {
+            out.push(n);
+            stack.extend(self.doc.children(n).iter().rev());
+            stack.extend(self.doc.element(n).and_then(|e| e.shadow));
+        }
+        out
+    }
+
+    /// An element became part of the page, or the parser made it there.
+    pub(crate) fn arrived(&mut self, n: NodeId) {
+        let Some(e) = self.doc.element(n) else { return };
+        if self.scripting {
+            for a in &e.attrs {
+                if a.ns == Namespace::Null && a.name.starts_with("on") {
+                    self.after.push_back(After::Handler(n, a.name.clone()));
+                }
+            }
+            if e.name.contains('-') || e.attr("is").is_some() {
+                self.after.push_back(After::Connected(n));
+            }
+        }
+        match e.name.as_str() {
+            "style" | "link" => self.refresh_sheet(n),
+            "img" | "input" if e.ns == Namespace::Html && self.doc.element(n).is_some_and(|e| e.current_src.is_none()) => {
+                self.refresh_image(n)
+            }
+            "base" => self.base = base_url(&self.doc, &self.url),
+            "script" if self.scripting => self.after.push_back(After::Script(n)),
+            _ => {}
+        }
+    }
+
+    fn departed(&mut self, n: NodeId) {
+        let Some(e) = self.doc.element(n) else { return };
+        match e.name.as_str() {
+            "style" | "link" => self.refresh_sheet(n),
+            "base" => self.base = base_url(&self.doc, &self.url),
+            name if self.scripting && (name.contains('-') || e.attr("is").is_some()) => {
+                self.after.push_back(After::Disconnected(n))
+            }
+            _ => {}
+        }
+        if self.focused == Some(n) {
+            self.focused = None;
+        }
+    }
+
+    /// Something about the children of an element has changed.
+    fn children_changed(&mut self, parent: NodeId) {
+        let Some(e) = self.doc.element(parent) else { return };
+        match e.name.as_str() {
+            "style" => self.refresh_sheet(parent),
+            "script" if self.scripting => self.after.push_back(After::Script(parent)),
+            _ => {}
+        }
+    }
+
+    /// Inserts a node, or the children of a fragment, before another child
+    /// or at the end.
+    pub(crate) fn insert(&mut self, parent: NodeId, node: NodeId, mut before: Option<NodeId>) {
+        let fragment = matches!(self.doc.node(node).data, NodeData::Fragment | NodeData::Shadow(_));
+        let nodes = if fragment { self.doc.children(node).to_vec() } else { vec![node] };
+        if nodes.is_empty() {
+            return;
+        }
+        if before == Some(node) {
+            before = self.doc.next_sibling(node);
+        }
+        if fragment {
+            for &n in &nodes {
+                self.doc.detach(n);
+            }
+            self.record(Record { removed: nodes.clone(), ..Record::of(Change::Children, node) });
+        } else {
+            self.remove(node);
+        }
+        let prev = match before {
+            Some(b) => self.doc.prev_sibling(b),
+            None => self.doc.children(parent).last().copied(),
+        };
+        if let Some(b) = before.filter(|_| !self.ranges.is_empty()) {
+            let at = self.doc.index(b) as u32;
+            self.move_places(|(n, i)| if n == parent && i > at { (n, i + nodes.len() as u32) } else { (n, i) });
+        }
+        for &n in &nodes {
+            self.doc.insert(parent, n, before);
+        }
+        self.record(Record { added: nodes.clone(), prev, next: before, ..Record::of(Change::Children, parent) });
+        if self.in_page(parent) {
+            self.mark(Dirty::Style);
+            for &n in &nodes {
+                for d in self.everything_in(n) {
+                    self.arrived(d);
+                }
+            }
+        }
+        self.children_changed(parent);
+    }
+
+    /// Takes a node out of its parent.
+    pub(crate) fn remove(&mut self, node: NodeId) {
+        let Some(parent) = self.doc.parent(node) else { return };
+        let shown = self.in_page(node);
+        let (prev, next) = (self.doc.prev_sibling(node), self.doc.next_sibling(node));
+        if !self.ranges.is_empty() {
+            let at = self.doc.index(node) as u32;
+            let inside: Vec<NodeId> = self.doc.descendants(node).collect();
+            self.move_places(|(n, i)| match n {
+                n if inside.contains(&n) => (parent, at),
+                n if n == parent && i > at => (n, i - 1),
+                n => (n, i),
+            });
+        }
+        self.move_iterators(node);
+        self.linger(node, parent);
+        self.record(Record { removed: vec![node], prev, next, ..Record::of(Change::Children, parent) });
+        let document = self.doc.root(node);
+        self.doc.detach(node);
+        if document != Document::ROOT && matches!(self.doc.node(document).data, NodeData::Document) {
+            self.owners.insert(node, document);
+        }
+        if shown {
+            self.mark(Dirty::Style);
+            for d in self.everything_in(node) {
+                self.departed(d);
+            }
+            self.hovered.retain(|&h| self.doc.composed_root(h) == Document::ROOT);
+        }
+        self.children_changed(parent);
+    }
+
+    pub(crate) fn remove_children(&mut self, parent: NodeId) {
+        for c in self.doc.children(parent).to_vec().into_iter().rev() {
+            self.remove(c);
+        }
+    }
+
+    /// Changes the text of a text node, comment or processing instruction.
+    pub(crate) fn set_data(&mut self, node: NodeId, text: String) {
+        let place = match &mut self.doc.node_mut(node).data {
+            NodeData::Text(t) | NodeData::Comment(t) | NodeData::ProcessingInstruction { data: t, .. } => t,
+            _ => return,
+        };
+        let old = std::mem::replace(place, text);
+        self.record(Record { old: Some(old), ..Record::of(Change::Text, node) });
+        if self.in_page(node) {
+            self.mark(Dirty::Style);
+        }
+        if let Some(p) = self.doc.parent(node) {
+            self.children_changed(p);
+        }
+    }
+
+    pub(crate) fn set_attribute(&mut self, node: NodeId, name: &str, value: &str) {
+        self.put_attribute(node, Attribute::new(name, value));
+    }
+    pub(crate) fn put_attribute(&mut self, node: NodeId, a: Attribute) {
+        let Some(e) = self.doc.element(node) else { return };
+        let old = e.attrs.iter().find(|x| x.ns == a.ns && x.name == a.name).map(|a| a.value.clone());
+        let (ns, name, new) = (a.ns, a.name.clone(), a.value.clone());
+        // Styles only depend on it if it changes.
+        let same = old.as_deref() == Some(&*new);
+        self.doc.set_attr_ns(node, a);
+        self.attribute_changed(node, ns, name, old, Some(new), same);
+    }
+    pub(crate) fn remove_attribute(&mut self, node: NodeId, ns: Namespace, name: &str) -> Option<Attribute> {
+        let a = self.doc.remove_attr(node, ns, name)?;
+        self.attribute_changed(node, ns, name.to_string(), Some(a.value.clone()), None, false);
+        Some(a)
+    }
+
+    fn attribute_changed(
+        &mut self,
+        n: NodeId,
+        ns: Namespace,
+        name: String,
+        old: Option<String>,
+        new: Option<String>,
+        same: bool,
+    ) {
+        let uri = self.doc.namespace_uri(ns).map(str::to_string);
+        if !self.observers.is_empty() {
+            let attribute = Some((name.clone(), uri.clone()));
+            self.record(Record { attribute, old: old.clone(), ..Record::of(Change::Attribute, n) });
+        }
+        let Some(e) = self.doc.element(n) else { return };
+        let custom = e.name.contains('-') || e.attr("is").is_some();
+        let element = e.name.clone();
+        if self.scripting && ns == Namespace::Null && name.starts_with("on") {
+            self.after.push_back(After::Handler(n, name.clone()));
+        }
+        if custom && self.scripting {
+            self.after.push_back(After::Attribute { node: n, name: name.clone(), ns: uri, old, new });
+        }
+        if ns != Namespace::Null {
+            return self.mark(Dirty::Style);
+        }
+        match (element.as_str(), name.as_str()) {
+            ("style" | "link", "media" | "type" | "rel" | "href" | "disabled") => self.refresh_sheet(n),
+            ("img", "src" | "srcset" | "sizes") => self.refresh_image(n),
+            ("input", "src" | "type") => self.refresh_image(n),
+            ("source", "src" | "srcset" | "media" | "type" | "sizes") => {
+                let img = self.doc.parent(n).and_then(|p| {
+                    self.doc.children(p).iter().copied().find(|&c| self.doc.is_html(c, "img"))
+                });
+                img.into_iter().for_each(|i| self.refresh_image(i));
+            }
+            ("base", "href") => self.base = base_url(&self.doc, &self.url),
+            ("script", "src") if self.scripting => self.after.push_back(After::Script(n)),
+            _ => {}
+        }
+        if !same && self.in_page(n) {
+            self.mark(Dirty::Style);
+        }
+    }
+
+    // ---- mutation observers -------------------------------------------
+
+    fn record(&mut self, r: Record) {
+        if self.observers.is_empty() {
+            return;
+        }
+        let chain: Vec<NodeId> = std::iter::successors(Some(r.target), |&n| self.doc.parent(n)).collect();
+        let mut noted = false;
+        for o in self.observers.values_mut() {
+            let mut wanted = false;
+            let mut old = false;
+            for (node, i, _) in &o.targets {
+                if *node != r.target && !(i.subtree && chain.contains(node)) {
+                    continue;
+                }
+                match r.change {
+                    Change::Children => wanted |= i.children,
+                    Change::Text => {
+                        wanted |= i.text;
+                        old |= i.text && i.old_text;
+                    }
+                    Change::Attribute => {
+                        let (name, ns) = r.attribute.as_ref().expect("the record names its attribute");
+                        let passes = i.filter.as_ref().is_none_or(|f| ns.is_none() && f.contains(name));
+                        wanted |= i.attributes && passes;
+                        old |= i.attributes && passes && i.old_attribute;
+                    }
+                }
+            }
+            if wanted {
+                let mut r = r.clone();
+                if !old {
+                    r.old = None;
+                }
+                o.records.push(r);
+                noted = true;
+            }
+        }
+        if noted {
+            self.after.push_back(After::Observers);
+        }
+    }
+
+    /// Observers of a subtree go on watching a node that leaves it, until
+    /// their records are delivered.
+    fn linger(&mut self, node: NodeId, parent: NodeId) {
+        if self.observers.is_empty() {
+            return;
+        }
+        let chain: Vec<NodeId> = std::iter::successors(Some(parent), |&n| self.doc.parent(n)).collect();
+        for o in self.observers.values_mut() {
+            let more: Vec<_> =
+                o.targets.iter().filter(|(n, i, _)| i.subtree && chain.contains(n)).map(|(_, i, _)| (node, i.clone(), true)).collect();
+            o.targets.extend(more);
+        }
+    }
+
+    // ---- ranges -------------------------------------------------------
+
+    pub(crate) fn move_places(&mut self, f: impl Fn(Place) -> Place) {
+        self.ranges.retain(|r: &Weak<LiveRange>| {
+            let Some(r) = r.upgrade() else { return false };
+            r.start.set(f(r.start.get()));
+            r.end.set(f(r.end.get()));
+            true
+        });
+    }
+
+    fn move_iterators(&mut self, gone: NodeId) {
+        let doc = &self.doc;
+        self.iterators.retain(|i| {
+            let Some(i) = i.upgrade() else { return false };
+            if i.root == gone || !doc.contains(gone, i.node.get()) || !doc.contains(i.root, gone) {
+                return true;
+            }
+            let last_in = |mut n: NodeId| {
+                while let Some(&c) = doc.children(n).last() {
+                    n = c;
+                }
+                n
+            };
+            if i.before.get() {
+                // The next node that stays, within the root.
+                let next = std::iter::successors(Some(gone), |&n| doc.parent(n))
+                    .take_while(|&n| n != i.root)
+                    .find_map(|n| doc.next_sibling(n));
+                if let Some(n) = next {
+                    i.node.set(n);
+                    return true;
+                }
+                i.before.set(false);
+            }
+            i.node.set(match doc.prev_sibling(gone) {
+                Some(p) => last_in(p),
+                None => doc.parent(gone).unwrap_or(i.root),
+            });
+            true
+        });
+    }
+}
+
+impl Record {
+    pub(crate) fn of(change: Change, target: NodeId) -> Record {
+        Record {
+            change,
+            target,
+            added: Vec::new(),
+            removed: Vec::new(),
+            prev: None,
+            next: None,
+            attribute: None,
+            old: None,
+        }
+    }
+}

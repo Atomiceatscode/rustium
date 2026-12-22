@@ -1,0 +1,15 @@
+//! The page engine: documents with their resources, layout, scripts and
+//! interaction, without any window.
+
+mod core;
+pub mod fetcher;
+mod forms;
+mod images;
+mod interact;
+mod mutate;
+mod page;
+mod sheets;
+mod webfonts;
+
+pub use crate::core::{Action, Core, Env, Shared};
+pub use page::{error_page, message_page, Page};

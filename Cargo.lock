@@ -1705,7 +1705,7 @@ dependencies = [
  "image",
  "rustium-css",
  "rustium-dom",
- "rustium-html",
+ "rustium-engine",
  "rustium-layout",
  "rustium-net",
  "rustium-paint",
@@ -1725,6 +1725,21 @@ dependencies = [
 [[package]]
 name = "rustium-dom"
 version = "0.1.0"
+
+[[package]]
+name = "rustium-engine"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "rustium-css",
+ "rustium-dom",
+ "rustium-html",
+ "rustium-js",
+ "rustium-layout",
+ "rustium-net",
+ "rustium-paint",
+ "rustium-url",
+]
 
 [[package]]
 name = "rustium-html"

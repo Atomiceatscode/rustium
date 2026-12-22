@@ -1,10 +1,9 @@
 //! Loading a page without a window, for screenshots and DOM dumps.
 
-use crate::fetcher::{Fetcher, Job, Kind, LoadId, Payload, Reply};
-use crate::page::Page;
+use rustium_engine::fetcher::{Fetcher, Job, Kind, LoadId, Payload, Reply};
+use rustium_engine::{Page, Shared};
 use crate::Options;
 use rustium_css::Viewport;
-use rustium_layout::FontContext;
 use rustium_net::Request;
 use rustium_paint::Canvas;
 use std::sync::mpsc::{channel, Receiver};
@@ -13,28 +12,28 @@ use std::time::{Duration, Instant};
 pub fn run(o: &Options) -> Result<(), String> {
     let (tx, rx) = channel::<Reply>();
     let fetcher = Fetcher::new(move |r| drop(tx.send(r)));
-    let mut fonts = FontContext::new();
+    let env = Shared::new(fetcher);
     for url in &o.urls {
         let (w, h) = o.size.unwrap_or((800.0, 600.0));
         let viewport = Viewport { width: w, height: h, scale: o.scale.unwrap_or(1.0), dark: o.dark };
         let deadline = Instant::now() + Duration::from_millis(o.timeout_ms);
         let load = LoadId(0);
         let request = Request { headers: vec![("Accept".into(), crate::ui::ACCEPT.into())], ..Default::default() };
-        fetcher.send(Job { load, kind: Kind::Document, url: url.clone(), request });
+        env.fetcher.send(Job { load, kind: Kind::Document, url: url.clone(), request });
         let reply = wait(&rx, deadline).ok_or("timed out waiting for the page")?;
         let response = match reply.result {
             Ok(Payload::Response(r)) => r,
             Ok(_) => return Err("unexpected kind of response".into()),
             Err(e) => return Err(format!("{url}: {e}")),
         };
-        let mut page = Page::new(load, &response, viewport, &fetcher);
+        let mut page = Page::new(load, &response, viewport, &env);
         // Styles can ask for more images, so settle until nothing is left.
         loop {
             while !page.is_idle() {
                 let Some(r) = wait(&rx, deadline) else { break };
-                page.receive(r, &fetcher);
+                page.receive(r);
             }
-            page.update(&mut fonts, &fetcher);
+            page.update();
             if page.is_idle() || Instant::now() >= deadline {
                 break;
             }
@@ -49,9 +48,9 @@ pub fn run(o: &Options) -> Result<(), String> {
             if o.full_page {
                 let (_, h) = page.size();
                 page.set_viewport(Viewport { height: h.min(16384.0), ..viewport });
-                page.update(&mut fonts, &fetcher);
+                page.update();
             }
-            screenshot(&mut page, &mut fonts, path, o)?;
+            screenshot(&mut page, path, o)?;
         }
     }
     Ok(())
@@ -61,11 +60,11 @@ fn wait(rx: &Receiver<Reply>, deadline: Instant) -> Option<Reply> {
     rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok()
 }
 
-fn screenshot(page: &mut Page, fonts: &mut FontContext, path: &str, o: &Options) -> Result<(), String> {
+fn screenshot(page: &mut Page, path: &str, o: &Options) -> Result<(), String> {
     let v = page.viewport();
     let (w, h) = ((v.width * v.scale).round() as i32, (v.height * v.scale).round() as i32);
     let mut canvas = Canvas::new(w, h);
-    page.paint(&mut canvas, fonts);
+    page.paint(&mut canvas);
     if !o.hide_scrollbars && !o.full_page {
         crate::ui::draw_scrollbar(page, &mut canvas);
     }

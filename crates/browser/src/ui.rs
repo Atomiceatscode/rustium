@@ -1,12 +1,11 @@
 //! The browser window. Its own controls are HTML, rendered by the same engine
 //! as web pages; clicks are recognised by element id.
 
-use crate::fetcher::{Fetcher, Job, Kind, LoadId, Payload, Reply};
-use crate::page::{error_page, Action, Page};
+use rustium_engine::fetcher::{Fetcher, Job, Kind, LoadId, Payload, Reply};
+use rustium_engine::{error_page, Action, Env, Page, Shared};
 use crate::{parse_location, Options};
 use rustium_css::style::Cursor;
 use rustium_css::Viewport;
-use rustium_layout::FontContext;
 use rustium_net::Request;
 use rustium_paint::{Bitmap, Canvas, Rect};
 use rustium_url::Url;
@@ -51,7 +50,7 @@ impl Tab {
         self.history.get(self.index).map(|e| &e.url)
     }
     fn title(&self) -> String {
-        let page = self.page.as_ref().filter(|p| !p.title.is_empty()).map(|p| p.title.clone());
+        let page = self.page.as_ref().filter(|p| !p.title().is_empty()).map(|p| p.title());
         page.or_else(|| self.url().filter(|u| u.scheme != "about").map(|u| u.to_string()))
             .unwrap_or_else(|| "New Tab".into())
     }
@@ -69,8 +68,7 @@ struct Edit {
 
 struct App {
     options: Options,
-    fetcher: Fetcher,
-    fonts: FontContext,
+    env: Env,
     window: Option<Rc<Window>>,
     surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
     tabs: Vec<Tab>,
@@ -94,8 +92,7 @@ pub fn run(options: Options) -> Result<(), String> {
     let proxy: EventLoopProxy<Reply> = event_loop.create_proxy();
     let fetcher = Fetcher::new(move |r| drop(proxy.send_event(r)));
     let mut app = App {
-        fetcher,
-        fonts: FontContext::new(),
+        env: Shared::new(fetcher),
         window: None,
         surface: None,
         tabs: Vec::new(),
@@ -304,7 +301,7 @@ impl App {
         tab.loading = Some(load);
         tab.incoming = None;
         self.edit = None;
-        self.fetcher.send(Job { load, kind: Kind::Document, url, request });
+        self.env.fetcher.send(Job { load, kind: Kind::Document, url, request });
         self.redraw();
     }
 
@@ -313,7 +310,7 @@ impl App {
         let ours = |t: &Tab| t.loading == Some(reply.load) || t.load == reply.load || (t.incoming.is_some() && t.incoming_load == reply.load);
         // Replies for pages that were left are dropped.
         let Some(i) = self.tabs.iter().position(ours) else { return };
-        let fetcher = &self.fetcher;
+        let env = self.env.clone();
         let tab = &mut self.tabs[i];
         match reply.kind {
             Kind::Document if tab.loading == Some(reply.load) => {
@@ -322,12 +319,12 @@ impl App {
                 let page = match reply.result {
                     Ok(Payload::Response(r)) => {
                         tab.history[tab.index].url = r.url.clone();
-                        Page::new(reply.load, &r, viewport, fetcher)
+                        Page::new(reply.load, &r, viewport, &env)
                     }
                     Ok(_) => return,
                     Err(e) => {
                         let html = error_page(&requested, &e);
-                        Page::from_html(reply.load, &requested, &html, viewport, fetcher)
+                        Page::from_html(reply.load, &requested, &html, viewport, &env)
                     }
                 };
                 tab.incoming = Some(page);
@@ -345,7 +342,7 @@ impl App {
                     _ => tab.page.as_mut(),
                 };
                 if let Some(p) = page {
-                    p.receive(reply, fetcher);
+                    p.receive(reply);
                 }
             }
         }
@@ -358,34 +355,37 @@ impl App {
     /// Shows a loading page once it can be drawn with its styles.
     fn promote(&mut self, i: usize) {
         let tab = &mut self.tabs[i];
-        if !tab.incoming.as_ref().is_some_and(Page::is_ready) {
+        if !tab.incoming.as_ref().is_some_and(|p| p.is_ready()) {
             return;
         }
         let Some(mut page) = tab.incoming.take() else { return };
         tab.load = tab.incoming_load;
         tab.icon = None;
-        page.update(&mut self.fonts, &self.fetcher);
+        page.update();
         let entry = &tab.history[tab.index];
         if entry.scroll != (0.0, 0.0) {
             page.scroll_to(entry.scroll.0, entry.scroll.1);
         }
         if let Some(url) = page.icon_url() {
             let request = Request { headers: vec![("Accept".into(), "image/*".into())], ..Default::default() };
-            self.fetcher.send(Job { load: tab.load, kind: Kind::Icon, url, request });
+            self.env.fetcher.send(Job { load: tab.load, kind: Kind::Icon, url, request });
         }
         tab.page = Some(page);
         self.status = None;
         self.redraw();
     }
 
-    fn act(&mut self, action: Action) {
+    fn act(&mut self, action: Option<Action>) {
+        let Some(action) = action else { return self.redraw() };
         match action {
-            Action::None => self.redraw(),
-            Action::Navigate(url, request) => self.navigate(self.active, url, request),
+            Action::Navigate { url, request, .. } => self.navigate(self.active, url, request),
             Action::OpenTab(url) => {
                 self.open_tab(Some(url), false);
                 self.redraw();
             }
+            Action::SetUrl { .. } | Action::Close => {}
+            Action::Go(n) => self.go(n as isize),
+            Action::Reload => self.reload(),
         }
     }
 
@@ -485,7 +485,7 @@ impl App {
         let html = self.build_chrome();
         if self.chrome.is_none() || html != self.chrome_html {
             let url = Url::parse("about:chrome").expect("a valid URL");
-            let mut page = Page::from_html(LoadId(0), &url, &html, viewport, &self.fetcher);
+            let mut page = Page::from_html(LoadId(0), &url, &html, viewport, &self.env);
             for t in &self.tabs {
                 if let Some(b) = &t.icon {
                     page.add_image(&format!("icon:{}", t.id), b.clone());
@@ -497,9 +497,9 @@ impl App {
         let (x, y) = self.mouse;
         if let Some(c) = &mut self.chrome {
             c.set_viewport(viewport);
-            c.update(&mut self.fonts, &self.fetcher);
-            c.hover(x, if y < CHROME_HEIGHT { y } else { -1.0 }, &mut self.fonts);
-            c.update(&mut self.fonts, &self.fetcher);
+            c.update();
+            c.hover(x, if y < CHROME_HEIGHT { y } else { -1.0 });
+            c.update();
         }
         if let Some(w) = &self.window {
             w.set_title(&format!("{} - Rustium", self.tabs[self.active].title()));
@@ -508,7 +508,7 @@ impl App {
 
     fn click_chrome(&mut self, middle: bool, event_loop: &ActiveEventLoop) {
         let (x, y) = self.mouse;
-        let id = self.chrome.as_mut().and_then(|c| c.id_at(x, y, &mut self.fonts)).unwrap_or_default();
+        let id = self.chrome.as_mut().and_then(|c| c.id_at(x, y)).unwrap_or_default();
         let index = |s: &str| s.parse::<usize>().unwrap_or(usize::MAX);
         if let Some(i) = id.strip_prefix("close:") {
             return self.close_tab(index(i), event_loop);
@@ -551,8 +551,8 @@ impl App {
         let mut content = Canvas::new(w.get() as i32, (h.get() as i32 - top).max(1));
         if let Some(p) = &mut self.tabs[self.active].page {
             p.set_viewport(viewport);
-            p.update(&mut self.fonts, &self.fetcher);
-            p.paint(&mut content, &mut self.fonts);
+            p.update();
+            p.paint(&mut content);
             draw_scrollbar(p, &mut content);
         } else {
             content.pixels.fill([255; 4]);
@@ -562,7 +562,7 @@ impl App {
         }
         let mut bar = Canvas::new(w.get() as i32, top.max(1));
         if let Some(c) = &mut self.chrome {
-            c.paint(&mut bar, &mut self.fonts);
+            c.paint(&mut bar);
         }
         let Some(surface) = &mut self.surface else { return Ok(()) };
         surface.resize(w, h).map_err(|e| e.to_string())?;
@@ -585,11 +585,11 @@ impl App {
         let width = (text.chars().count() as f32 * 6.5 + 20.0).min(self.window_size().0 * 0.6);
         let v = Viewport { width, height: 20.0, scale, dark: false };
         let url = Url::parse("about:status").expect("a valid URL");
-        let mut p = Page::from_html(LoadId(0), &url, &html, v, &self.fetcher);
-        p.update(&mut self.fonts, &self.fetcher);
+        let mut p = Page::from_html(LoadId(0), &url, &html, v, &self.env);
+        p.update();
         let (w, h) = ((width * scale) as i32, (20.0 * scale) as i32);
         let mut c = Canvas::new(w, h);
-        p.paint(&mut c, &mut self.fonts);
+        p.paint(&mut c);
         for y in 0..h.min(content.height) {
             let to = ((content.height - h.min(content.height) + y) * content.width) as usize;
             let n = w.min(content.width) as usize;
@@ -613,7 +613,8 @@ impl App {
                 if let Some((track, thumb)) = scrollbar(p) {
                     let room = (track.h() - thumb.h()).max(1.0);
                     let at = (y - grab) / room * p.max_scroll().1;
-                    p.scroll_to(p.scroll.page.0, at);
+                    let x = p.scroll.page.0;
+                    p.scroll_to(x, at);
                 }
             }
             return self.redraw();
@@ -622,7 +623,7 @@ impl App {
         let mut status = None;
         if let Some((x, y)) = self.page_mouse() {
             if let Some(p) = &mut self.tabs[self.active].page {
-                let (cursor, link) = p.hover(x, y, &mut self.fonts);
+                let (cursor, link) = p.hover(x, y);
                 icon = match cursor {
                     Cursor::Pointer => CursorIcon::Pointer,
                     Cursor::Text => CursorIcon::Text,
@@ -668,14 +669,14 @@ impl App {
             return self.pointer_moved();
         }
         p.press(true);
-        let action = p.click(x, y, new_tab, &mut self.fonts);
+        let action = p.click(x, y, new_tab);
         self.act(action);
     }
 
     fn scroll(&mut self, dx: f32, dy: f32) {
         let (x, y) = self.page_mouse().unwrap_or((1.0, 1.0));
         if let Some(p) = &mut self.tabs[self.active].page {
-            p.scroll_by(x, y, dx, dy, &mut self.fonts);
+            p.scroll_by(x, y, dx, dy);
         }
         self.redraw();
     }
