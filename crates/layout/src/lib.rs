@@ -5,6 +5,7 @@
 
 mod block;
 mod boxes;
+mod fallback;
 mod flex;
 mod fonts;
 mod grid;

@@ -694,7 +694,10 @@ impl Layouter<'_> {
             VerticalAlign::Length(l) => baseline -= l.resolve(self.line_height(s)),
             VerticalAlign::TextTop => baseline += m.ascent - parent.ascent,
             VerticalAlign::TextBottom => baseline += parent.descent - m.descent,
-            VerticalAlign::Middle => baseline += (m.ascent - m.descent - parent.x_height) / 2.0,
+            VerticalAlign::Middle => {
+                let (l, ..) = self.level(s, group, 0.0);
+                baseline += middle_shift(l.above, l.below, &parent);
+            }
             a @ (VerticalAlign::Top | VerticalAlign::Bottom) => {
                 group = groups.len();
                 baseline = 0.0;
@@ -745,7 +748,7 @@ impl Layouter<'_> {
             VerticalAlign::Length(l) => p.baseline - ascent - l.resolve(self.line_height(s)),
             VerticalAlign::TextTop => p.baseline - p.ascent,
             VerticalAlign::TextBottom => p.baseline + p.descent - h,
-            VerticalAlign::Middle => p.baseline - p.x_height / 2.0 - h / 2.0,
+            VerticalAlign::Middle => p.baseline + middle_shift(ascent, h - ascent, &p) - ascent,
             a @ (VerticalAlign::Top | VerticalAlign::Bottom) => {
                 groups.push(Group { top: 0.0, bottom: h, align: a.clone() });
                 return (groups.len() - 1, 0.0);
@@ -1124,6 +1127,12 @@ fn attach(mut f: Fragment, stack: &mut [OpenBox], out: &mut Contents, cw: f32, c
     };
     list.extend(pending);
     children.push(f);
+}
+
+/// How far `vertical-align: middle` moves a box, given the parts of it above
+/// and below its baseline.
+fn middle_shift(above: f32, below: f32, parent: &Level) -> f32 {
+    unit((above - below) / 2.0) - nearest_unit(parent.x_height / 2.0)
 }
 
 /// The width of the widest cluster of glyphs.

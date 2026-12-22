@@ -3,6 +3,7 @@
 //! Font files come from the system (via `fontdb`) and are shaped with
 //! `rustybuzz`. Text is shaped one word at a time and cached.
 
+use crate::fallback;
 use rustium_css::style::{FontOptions, Locale, SmallCaps, TextStyle};
 use rustium_css::{FontSizes, FontUnits};
 use rustybuzz::ttf_parser::OutlineBuilder;
@@ -225,29 +226,10 @@ fn fallback_families(c: char, locale: Locale) -> &'static [&'static str] {
             _ => {}
         }
     }
-    match c as u32 {
-        0x0530..=0x05ff | 0x0600..=0x06ff => &["Arial", "Segoe UI"],
-        0x0700..=0x074f | 0x10000..=0x13fff => &["Segoe UI Historic"],
-        0x0780..=0x07bf => &["MV Boli"],
-        0x07c0..=0x07ff | 0x1200..=0x139f | 0x2d30..=0x2ddf => &["Ebrima"],
-        0x0900..=0x0dff | 0x1c50..=0x1c7f | 0xa8e0..=0xa8ff => &["Nirmala UI"],
-        0x0e00..=0x0e7f => &["Tahoma", "Leelawadee UI"],
-        0x0e80..=0x0eff | 0x1780..=0x17ff => &["Leelawadee UI"],
-        0x0f00..=0x0fff => &["Microsoft Himalaya"],
-        0x1000..=0x109f => &["Myanmar Text"],
-        0x10a0..=0x10ff => &["Sylfaen", "Segoe UI"],
-        0x13a0..=0x167f | 0xab70..=0xabbf => &["Gadugi"],
-        0x1800..=0x18af => &["Mongolian Baiti"],
-        0x1100..=0x11ff | 0x3130..=0x318f | 0xac00..=0xd7ff => &["Malgun Gothic"],
-        0x2070..=0x209f | 0x2100..=0x214f => &["Times New Roman", "Segoe UI Symbol"],
-        0x23e9..=0x23f3 | 0x1f000..=0x1faff => &["Segoe UI Emoji", "Segoe UI Symbol"],
-        0x2190..=0x23ff | 0x27c0..=0x27ef | 0x2900..=0x2aff | 0x1d400..=0x1d7ff => &["Cambria Math", "Segoe UI Symbol"],
-        0x2460..=0x24ff | 0x2150..=0x218f => &["Arial Unicode MS", "Segoe UI Symbol"],
-        0x25a0..=0x27bf | 0x2800..=0x28ff | 0x2b00..=0x2bff => &["Segoe UI Symbol"],
-        0x3040..=0x30ff | 0x31f0..=0x31ff => &["Yu Gothic", "MS Gothic"],
-        0x2e80..=0x303f | 0x3100..=0x312f | 0x3200..=0x9fff | 0xf900..=0xfaff | 0xff00..=0xffef | 0x20000..=0x3ffff => {
-            &["Microsoft YaHei", "Yu Gothic", "SimSun", "Noto Sans CJK SC"]
-        }
+    let c = c as u32;
+    let at = fallback::RANGES.partition_point(|r| r.1 < c);
+    match fallback::RANGES.get(at) {
+        Some(&(first, _, font)) if first <= c => std::slice::from_ref(&fallback::FONTS[font as usize]),
         _ => &[],
     }
 }
@@ -684,13 +666,13 @@ impl FontContext {
         let mut previous = None;
         for g in &shaped.glyphs {
             if let Some(p) = previous.filter(|&p| p != g.at) {
-                extra += s.letter_spacing + if text[p as usize..].starts_with(' ') { s.word_spacing } else { 0.0 };
+                extra += s.letter_spacing + if text[p as usize..].starts_with([' ', '\u{a0}']) { s.word_spacing } else { 0.0 };
             }
             previous = Some(g.at);
             out.glyphs.push(Glyph { x: g.x + base + extra, at: g.at + start as u32, ..*g });
         }
         if let Some(p) = previous {
-            extra += s.letter_spacing + if text[p as usize..].starts_with(' ') { s.word_spacing } else { 0.0 };
+            extra += s.letter_spacing + if text[p as usize..].starts_with([' ', '\u{a0}']) { s.word_spacing } else { 0.0 };
         }
         out.width += shaped.width + extra;
     }
