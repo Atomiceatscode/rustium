@@ -354,6 +354,7 @@ pub(crate) fn deliver(vm: &mut Vm, reply: Reply) {
     js::js(vm).scripts.hurry = true;
     match reply.kind {
         Kind::Fetch(id) => js::fetched(vm, id, reply.result),
+        Kind::Socket(id) => js::socket_event(vm, id, reply.result),
         Kind::Script(id) => script::received(vm, id, reply.result),
         _ => js::core(vm).receive(reply),
     }

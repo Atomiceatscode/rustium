@@ -661,6 +661,7 @@ impl Core {
         self.js.timers.stop();
         self.js.scripts.finish();
         self.js.fetches.clear();
+        self.js.sockets.clear();
         self.load = LoadId(u64::MAX);
         self.layout = None;
     }

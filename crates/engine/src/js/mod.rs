@@ -30,7 +30,7 @@ pub(crate) use event::{field, fire, fire_simple, is_listened, new_event, report,
 pub(crate) use html::{is_focusable, labeled_control, select_index, selected_index, set_checked};
 pub(crate) use geometry::{scroll_into_view, Align};
 pub(crate) use node::{byte_at, units};
-pub(crate) use window::{enter, fetched, go_to, is_busy, next_wake, restore, tick, Timers};
+pub(crate) use window::{enter, fetched, go_to, is_busy, next_wake, restore, socket_event, tick, Timers};
 
 /// How a property reflects a content attribute.
 #[derive(Clone, Copy)]
@@ -85,6 +85,8 @@ pub(crate) struct Js {
     pub hosted: HashMap<&'static str, Value>,
     /// Callbacks of requests by number.
     pub fetches: HashMap<u32, Value>,
+    /// Open connections, and whether they were ever open.
+    pub sockets: HashMap<u32, (rustium_net::Socket, bool)>,
     pub next_id: u32,
     pub observers_queued: bool,
     /// The event that listeners are handling, for `window.event`.

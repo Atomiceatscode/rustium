@@ -436,6 +436,73 @@ pub(crate) fn fetched(vm: &mut Vm, id: u32, result: Result<crate::fetcher::Paylo
     vm.release(mark);
 }
 
+fn open_socket(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+    let url = url_arg(vm, args, 0)?;
+    let list = vm.array_like(arg(args, 1))?;
+    let protocols = list.into_iter().map(|p| vm.to_text(p)).collect::<Res<Vec<_>>>()?;
+    let core_ = core(vm);
+    core_.js.next_id += 1;
+    let id = core_.js.next_id;
+    core_.js.fetches.insert(id, arg(args, 2));
+    core_.background += 1;
+    let from = if core_.origin.starts_with("null") { "null".to_string() } else { core_.origin.clone() };
+    let s = core_.env.fetcher.connect(core_.load, id, url, protocols, from);
+    core_.js.sockets.insert(id, (s, false));
+    Ok(Value::Num(id as f64))
+}
+/// Hands an event of a connection to the script: its name, then what goes
+/// with it.
+pub(crate) fn socket_event(vm: &mut Vm, id: u32, result: Result<crate::fetcher::Payload, String>) {
+    use rustium_net::SocketEvent::*;
+    let Ok(crate::fetcher::Payload::Socket(e)) = result else { return };
+    let Some(f) = js(vm).fetches.get(&id).copied() else { return };
+    let mark = vm.mark();
+    vm.keep(f);
+    enter(vm);
+    // Until then the page is still loading something.
+    let first = match js(vm).sockets.get_mut(&id) {
+        Some(s) => !std::mem::replace(&mut s.1, true),
+        None => false,
+    };
+    if first {
+        core(vm).background = core(vm).background.saturating_sub(1);
+    }
+    let args = match e {
+        Open { protocol } => vec![vm.new_str("open"), vm.new_str(protocol)],
+        Text(s) => vec![vm.new_str("text"), vm.new_str(s)],
+        Binary(b) => vec![vm.new_str("binary"), Value::Obj(vm.new_buffer(b))],
+        Closed { code, reason, clean } => {
+            js(vm).fetches.remove(&id);
+            js(vm).sockets.remove(&id);
+            vec![vm.new_str("close"), Value::Num(code as f64), vm.new_str(reason), Value::Bool(clean)]
+        }
+    };
+    args.iter().for_each(|&a| vm.keep(a));
+    callback(vm, f, Value::Undefined, &args);
+    vm.release(mark);
+}
+fn socket_send(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+    let id = vm.to_uint32(arg(args, 0))?;
+    let bytes = vm.view_bytes(arg(args, 1));
+    let words = if bytes.is_none() { text(vm, args, 1)? } else { String::new() };
+    if let Some((s, _)) = js(vm).sockets.get(&id) {
+        match bytes {
+            Some(b) => s.send_binary(b),
+            None => s.send_text(&words),
+        }
+    }
+    Ok(Value::Undefined)
+}
+fn socket_close(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+    let id = vm.to_uint32(arg(args, 0))?;
+    let code = if arg(args, 1).is_undefined() { None } else { Some(vm.to_uint32(arg(args, 1))? as u16) };
+    let reason = text(vm, args, 2)?;
+    if let Some((s, open)) = js(vm).sockets.get(&id) {
+        if *open { s.close(code, &reason) } else { s.abort() }
+    }
+    Ok(Value::Undefined)
+}
+
 struct Decoder(RefCell<encoding_rs::Decoder>);
 impl HostData for Decoder {}
 
@@ -732,6 +799,13 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             Ok(wrap_opt(vm, n))
         }),
         M::Fn("fetch", 6, fetch),
+        M::Fn("socket", 3, open_socket),
+        M::Fn("socketSend", 2, socket_send),
+        M::Fn("socketClose", 3, socket_close),
+        M::Fn("socketBuffered", 1, |vm, _, args| {
+            let id = vm.to_uint32(arg(args, 0))?;
+            Ok(Value::Num(js(vm).sockets.get(&id).map_or(0, |s| s.0.buffered()) as f64))
+        }),
         M::Fn("abort", 1, |vm, _, args| {
             let id = vm.to_uint32(arg(args, 0))?;
             js(vm).fetches.remove(&id);

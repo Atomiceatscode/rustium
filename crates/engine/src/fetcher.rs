@@ -1,6 +1,6 @@
 //! Background loading: worker threads that fetch URLs and decode images.
 
-use rustium_net::{mime_essence, Client, Request, Response};
+use rustium_net::{mime_essence, Client, Request, Response, Socket, SocketEvent};
 use rustium_paint::Bitmap;
 use rustium_url::Url;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -19,6 +19,8 @@ pub enum Kind {
     Script(u32),
     /// A request of a script, by its number.
     Fetch(u32),
+    /// A connection of a script, by its number.
+    Socket(u32),
     /// A style sheet, by its slot in the page.
     Sheet(usize),
     /// An image, by the URL the page uses for it.
@@ -40,6 +42,7 @@ pub enum Payload {
     Image(Bitmap),
     /// Unpacked OpenType data.
     Font(Vec<u8>),
+    Socket(SocketEvent),
 }
 
 pub struct Reply {
@@ -85,6 +88,14 @@ impl Fetcher {
         (self.deliver)(r);
     }
 
+    /// Opens a WebSocket, whose events come as replies.
+    pub fn connect(&self, load: LoadId, id: u32, url: Url, protocols: Vec<String>, origin: String) -> Socket {
+        let deliver = self.deliver.clone();
+        Socket::open(self.client.clone(), url, protocols, origin, move |e| {
+            deliver(Reply { load, kind: Kind::Socket(id), result: Ok(Payload::Socket(e)) });
+        })
+    }
+
     pub fn send(&self, job: Job) {
         // Workers only stop when the program exits.
         let _ = self.jobs.send(job);
@@ -98,7 +109,7 @@ fn next(rx: &Mutex<Receiver<Job>>) -> Option<Job> {
 fn run(client: &Client, job: &Job) -> Result<Payload, String> {
     let r = client.fetch(&job.url, &job.request).map_err(|e| e.to_string())?;
     match job.kind {
-        Kind::Document | Kind::Fetch(_) => Ok(Payload::Response(r)),
+        Kind::Document | Kind::Fetch(_) | Kind::Socket(_) => Ok(Payload::Response(r)),
         _ if r.status >= 400 => Err(format!("HTTP status {}", r.status)),
         Kind::Sheet(_) | Kind::Script(_) | Kind::Preload(_) => Ok(Payload::Response(r)),
         Kind::Font(_) => {

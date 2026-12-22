@@ -6,8 +6,10 @@
 
 mod cookies;
 mod data;
+mod socket;
 mod text;
 
+pub use socket::{Socket, SocketEvent};
 pub use text::{decode_css, decode_html, decode_xml, mime_essence};
 
 use cookies::Jar;
@@ -28,6 +30,15 @@ const MAX_BODY: u64 = 512 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Ports of other protocols (Fetch, "port blocking"), in order: a page must
+/// not be able to talk to a mail or IRC server in the user's name.
+const BLOCKED_PORTS: [u16; 83] = [
+    0, 1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102, 103, 104, 109,
+    110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531,
+    532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060,
+    5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+];
+
 #[derive(Debug)]
 pub enum Error {
     Io(io::Error),
@@ -36,6 +47,8 @@ pub enum Error {
     Protocol(&'static str),
     TooManyRedirects,
     UnsupportedScheme(String),
+    /// A port that belongs to another protocol.
+    BlockedPort(u16),
     BadUrl,
 }
 
@@ -47,6 +60,7 @@ impl fmt::Display for Error {
             Error::Protocol(m) => write!(f, "invalid response: {m}"),
             Error::TooManyRedirects => f.write_str("too many redirects"),
             Error::UnsupportedScheme(s) => write!(f, "cannot open {s}: URLs"),
+            Error::BlockedPort(p) => write!(f, "port {p} is not used for the web"),
             Error::BadUrl => f.write_str("invalid URL"),
         }
     }
@@ -299,6 +313,9 @@ impl Client {
 
     fn connect(&self, origin: &Origin) -> Result<Connection, Error> {
         let (secure, host, port) = origin;
+        if BLOCKED_PORTS.binary_search(port).is_ok() {
+            return Err(Error::BlockedPort(*port));
+        }
         let bare = host.trim_start_matches('[').trim_end_matches(']');
         let mut last = io::Error::new(io::ErrorKind::NotFound, "no addresses found for the server");
         // Names under localhost never leave this machine (RFC 6761).

@@ -940,21 +940,64 @@ constants(EventSource, { CONNECTING: 0, OPEN: 1, CLOSED: 2 });
 N.handlers(EventSource.prototype, ['open', 'message', 'error']);
 expose('EventSource', EventSource);
 
+const liveSockets = new Set(); // Connections stay while something can still come from them.
 class WebSocket extends EventTarget {
-  #url; #state = 0; #type = 'blob';
+  #url; #id; #origin; #state = 0; #type = 'blob'; #protocol = ''; #unsent = 0;
   constructor(url, protocols = []) {
+    if (arguments.length === 0) throw new TypeError("Failed to construct 'WebSocket': 1 argument required, but only 0 present.");
     super();
+    url = usv(url);
+    const list = protocols !== null && typeof protocols === 'object' && callable(protocols[Symbol.iterator]) ? [...protocols].map((p) => `${p}`) : [`${protocols}`];
     const p = N.url(url, N.baseUrl());
     if (!p) throw error('SyntaxError', `Failed to construct 'WebSocket': The URL '${url}' is invalid.`);
-    this.#url = p[HREF].replace(/^http/, 'ws');
-    // There is no support for the protocol yet, so every connection fails.
-    setTimeout(() => { if (this.#state === 3) return; this.#state = 3; N.fire(this, 'error'); N.fire(this, new global.CloseEvent('close', { code: 1006, wasClean: false })); });
+    const u = new URL(p[HREF]);
+    if (u.protocol === 'http:') u.protocol = 'ws:'; else if (u.protocol === 'https:') u.protocol = 'wss:';
+    if (u.protocol !== 'ws:' && u.protocol !== 'wss:') throw error('SyntaxError', `Failed to construct 'WebSocket': The URL's scheme must be either 'http', 'https', 'ws', or 'wss'. '${u.protocol.slice(0, -1)}' is not allowed.`);
+    if (u.href.includes('#')) throw error('SyntaxError', `Failed to construct 'WebSocket': The URL contains a fragment identifier ('${u.hash.slice(1)}'). Fragment identifiers are not allowed in WebSocket URLs.`);
+    for (const x of list) if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(x)) throw error('SyntaxError', `Failed to construct 'WebSocket': The subprotocol '${x}' is invalid.`);
+    if (new Set(list).size !== list.length) throw error('SyntaxError', "Failed to construct 'WebSocket': The subprotocol list contains duplicates.");
+    this.#url = u.href; this.#origin = u.origin;
+    liveSockets.add(this);
+    this.#id = N.socket(u.href, list, (kind, a, reason, wasClean) => {
+      switch (kind) {
+        case 'open': if (this.#state !== 0) return; this.#state = 1; this.#protocol = a; N.fire(this, 'open'); break;
+        case 'text': case 'binary':
+          if (this.#state !== 1) return;
+          N.fire(this, new MessageEvent('message', { data: kind === 'text' ? a : this.#type === 'blob' ? new Blob([a]) : a, origin: this.#origin }));
+          break;
+        case 'close': {
+          this.#state = 3; liveSockets.delete(this);
+          if (!wasClean) N.fire(this, 'error');
+          N.fire(this, new global.CloseEvent('close', { code: a, reason, wasClean }));
+        }
+      }
+    });
   }
-  get url() { return this.#url; } get readyState() { return this.#state; } get bufferedAmount() { return 0; } get extensions() { return ''; } get protocol() { return ''; }
-  get binaryType() { return this.#type; } set binaryType(v) { if (v === 'blob' || v === 'arraybuffer') this.#type = v; }
-  send() { if (this.#state === 0) throw error('InvalidStateError', "Failed to execute 'send' on 'WebSocket': Still in CONNECTING state."); }
-  close() { if (this.#state < 2) this.#state = 2; }
+  get url() { return this.#url; } get readyState() { return this.#state; } get bufferedAmount() { return N.socketBuffered(this.#id) + this.#unsent; }
+  get extensions() { return ''; } get protocol() { return this.#protocol; }
+  get binaryType() { return this.#type; } set binaryType(v) { v = `${v}`; if (v === 'blob' || v === 'arraybuffer') this.#type = v; }
+  send(data) {
+    if (arguments.length === 0) throw new TypeError("Failed to execute 'send' on 'WebSocket': 1 argument required, but only 0 present.");
+    if (this.#state === 0) throw error('InvalidStateError', "Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.");
+    const b = data instanceof Blob ? blobBytes(data) : N.kind(data) === 'buffer' || N.kind(data) === 'view' ? data : usv(data);
+    if (this.#state === 1) N.socketSend(this.#id, b);
+    else this.#unsent += typeof b === 'string' ? encodeText(b).length : b.byteLength;
+  }
+  close(code = undefined, reason = undefined) {
+    if (code !== undefined) {
+      code = Math.max(0, Math.min(65535, Math.round(+code) || 0));
+      if (code !== 1000 && !(code >= 3000 && code <= 4999)) throw error('InvalidAccessError', `Failed to execute 'close' on 'WebSocket': The close code must be either 1000, or between 3000 and 4999. ${code} is neither.`);
+    }
+    if (reason !== undefined) {
+      reason = usv(reason);
+      if (encodeText(reason).length > 123) throw error('SyntaxError', "Failed to execute 'close' on 'WebSocket': The close reason must not be greater than 123 UTF-8 bytes.");
+    }
+    if (this.#state >= 2) return;
+    this.#state = 2;
+    N.socketClose(this.#id, code ?? (reason ? 1000 : undefined), reason ?? '');
+  }
 }
+Object.defineProperty(WebSocket, 'length', { value: 1, configurable: true });
 constants(WebSocket, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
 N.handlers(WebSocket.prototype, ['open', 'message', 'error', 'close']);
 expose('WebSocket', WebSocket);
