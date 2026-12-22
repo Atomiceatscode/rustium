@@ -25,6 +25,14 @@ impl HostData for Style {
     }
 }
 
+/// The element whose styles an object has.
+pub(super) fn styled(_: &Vm, h: &HostObject) -> Option<NodeId> {
+    match &h.get::<Style>()?.0 {
+        Of::Inline(n, ..) | Of::Computed(n, ..) => Some(*n),
+        _ => None,
+    }
+}
+
 /// `element.style`.
 pub(super) fn inline_style(vm: &mut Vm, n: NodeId) -> Value {
     same(vm, n, 30, |vm| {
@@ -319,6 +327,10 @@ pub(super) fn get_computed_style(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
             ))
         }
     };
+    if let Some(r) = frames::realm_of_node(vm, n).filter(|&r| r != vm.realm) {
+        let args = args.to_vec();
+        return frames::within(vm, r, |vm| get_computed_style(vm, Value::Undefined, &args));
+    }
     let pseudo = nullable_text(vm, args, 1)?.unwrap_or_default().to_ascii_lowercase();
     let pseudo = match pseudo.trim_start_matches(':') {
         "before" => Some(PseudoElement::Before),
@@ -436,7 +448,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let (source, href, media) = (s.source.to_string(), s.href.clone(), s.media_text.clone());
             let (owner, disabled, imports) = (s.owner, s.disabled, s.imports.clone());
             let base = s.base.origin();
-            let own = core(vm).url.origin();
+            let own = core(vm).origin.clone();
             let imports = imports.into_iter().map(|i| Value::Num(i as f64)).collect();
             let v = vec![
                 vm.new_str(source),

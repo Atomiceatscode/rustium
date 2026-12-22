@@ -8,7 +8,7 @@ use rustium_dom::{Document, NodeId};
 /// open elements. Doing it once at the end gives the same final tree while
 /// scripts cannot observe the intermediate states.
 pub fn update_selectedcontent(doc: &mut Document) {
-    let selects: Vec<NodeId> = doc.descendants(Document::ROOT).filter(|&n| doc.is_html(n, "select")).collect();
+    let selects: Vec<NodeId> = doc.descendants(doc.page).filter(|&n| doc.is_html(n, "select")).collect();
     for select in selects {
         if doc.attr(select, "multiple").is_some() {
             continue;

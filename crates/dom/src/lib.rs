@@ -165,6 +165,9 @@ type Slots = (u64, HashMap<NodeId, Vec<NodeId>>);
 #[derive(Clone, Debug)]
 pub struct Document {
     nodes: Vec<Node>,
+    /// The document node that parsing, styles and layout are about. There
+    /// are others for frames and those that scripts make.
+    pub page: NodeId,
     pub quirks: QuirksMode,
     /// Changes with every change of the tree.
     pub version: u64,
@@ -191,6 +194,7 @@ impl Document {
         let root = Node { parent: None, children: Vec::new(), data: NodeData::Document, place: Cell::new(0) };
         Self {
             nodes: vec![root],
+            page: Self::ROOT,
             quirks: QuirksMode::NoQuirks,
             version: 1,
             ids: HashMap::new(),
@@ -644,12 +648,12 @@ impl Document {
     }
 
     pub fn find_html(&self, name: &str) -> Option<NodeId> {
-        self.descendants(Self::ROOT).find(|&n| self.is_html(n, name))
+        self.descendants(self.page).find(|&n| self.is_html(n, name))
     }
 
     /// The root element of the document.
     pub fn document_element(&self) -> Option<NodeId> {
-        self.children(Self::ROOT).iter().copied().find(|&c| self.element(c).is_some())
+        self.children(self.page).iter().copied().find(|&c| self.element(c).is_some())
     }
 
     pub fn text_content(&self, id: NodeId) -> String {

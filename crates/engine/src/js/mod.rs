@@ -6,6 +6,7 @@ mod collection;
 mod css;
 mod custom;
 mod event;
+pub(crate) mod frames;
 mod geometry;
 mod html;
 mod node;
@@ -23,6 +24,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 pub(crate) use canvas::{canvas_size, Surface};
+pub(crate) use frames::Frames;
 pub(crate) use event::{field, fire, fire_simple, is_listened, new_event, report, EventData, Target};
 pub(crate) use html::{is_focusable, labeled_control, select_index, selected_index, set_checked};
 pub(crate) use geometry::{scroll_into_view, Align};
@@ -108,6 +110,10 @@ pub(crate) fn core(vm: &mut Vm) -> &mut Core {
 }
 pub(crate) fn core_ref(vm: &Vm) -> &Core {
     vm.host.as_ref().and_then(|h| h.downcast_ref::<Core>()).expect("the page belongs to its scripts")
+}
+/// The document of the current realm.
+pub(crate) fn page(vm: &Vm) -> NodeId {
+    core_ref(vm).doc.page
 }
 pub(crate) fn js(vm: &mut Vm) -> &mut Js {
     &mut core(vm).js
@@ -299,7 +305,7 @@ pub(crate) fn same(vm: &mut Vm, owner: NodeId, purpose: u8, make: impl FnOnce(&m
 /// The class of a node.
 fn class_of(core: &Core, n: NodeId) -> u32 {
     match &core.doc.node(n).data {
-        NodeData::Document if n == Document::ROOT => c::HTML_DOCUMENT,
+        NodeData::Document if n == core.doc.page => c::HTML_DOCUMENT,
         NodeData::Document => {
             if core.xml_documents.contains(&n) {
                 c::XML_DOCUMENT
@@ -327,6 +333,10 @@ pub(crate) fn wrap(vm: &mut Vm, n: NodeId) -> Value {
     let i = n.0 as usize;
     if let Some(Some(o)) = js(vm).wrappers.get(i) {
         return Value::Obj(*o);
+    }
+    // It gets the prototypes of its document's realm.
+    if let Some(r) = frames::realm_of_node(vm, n).filter(|&r| r != vm.realm) {
+        return frames::within(vm, r, |vm| wrap(vm, n));
     }
     let class = class_of(core(vm), n);
     // These have properties for their controls.
@@ -370,6 +380,8 @@ pub(crate) fn settle(vm: &mut Vm) {
                 After::Disconnected(n) => custom::disconnected(vm, n),
                 After::Attribute { node, name, ns, old, new } => custom::attribute(vm, node, &name, ns, old, new),
                 After::Observers => queue_observers(vm),
+                After::Frame(n) => frames::arrived(vm, n),
+                After::FrameGone(n) => frames::departed(vm, n),
             }
         }
     }
@@ -569,11 +581,19 @@ pub(crate) fn install(vm: &mut Vm) {
     vm.hooks.trace = Some(trace);
     vm.hooks.get_own = Some(collection::get_own);
     vm.hooks.set = Some(collection::set);
+    vm.hooks.define = Some(frames::define);
+    vm.hooks.realm_of = Some(frames::realm_of);
+    vm.hooks.switched = Some(frames::switched);
     vm.hooks.delete = Some(collection::delete);
     vm.hooks.own_keys = Some(collection::own_keys);
     vm.hooks.import = Some(script::import);
     vm.hooks.import_meta = Some(script::import_meta);
-    let (n, m) = (vm.heap.new_symbol(Some("name".into()), true), vm.heap.new_symbol(Some("message".into()), true));
+    // Exceptions keep what they are in other realms.
+    let known = vm.parked.first().and_then(|r| r.host.as_ref()?.downcast_ref::<Core>());
+    let (n, m) = match known.and_then(|c| c.js.name_key.zip(c.js.message_key)) {
+        Some(k) => k,
+        None => (vm.heap.new_symbol(Some("name".into()), true), vm.heap.new_symbol(Some("message".into()), true)),
+    };
     (js(vm).name_key, js(vm).message_key) = (Some(n), Some(m));
 
     let object = vm.p(P::Object);
@@ -644,7 +664,14 @@ pub(crate) fn install(vm: &mut Vm) {
 
 /// What the bindings keep alive.
 fn trace(vm: &Vm, out: &mut Vec<Value>) {
-    let Some(core) = vm.host.as_ref().and_then(|h| h.downcast_ref::<Core>()) else { return };
+    for host in vm.parked.iter().map(|r| &r.host).chain([&vm.host]) {
+        if let Some(core) = host.as_ref().and_then(|h| h.downcast_ref::<Core>()) {
+            trace_core(core, out);
+        }
+    }
+}
+fn trace_core(core: &Core, out: &mut Vec<Value>) {
+    core.frames.trace(out);
     let js = &core.js;
     out.extend(js.protos.iter().chain(&js.ctors).map(|&o| Value::Obj(o)));
     out.extend(js.wrappers.iter().flatten().map(|&o| Value::Obj(o)));

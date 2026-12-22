@@ -27,12 +27,29 @@ pub struct Shared {
     /// `localStorage` by origin.
     local: RefCell<HashMap<String, Rc<RefCell<Storage>>>>,
     session: RefCell<HashMap<String, Rc<RefCell<Storage>>>>,
+    /// The last number given to something.
+    last: Cell<u64>,
 }
 pub type Env = Rc<Shared>;
 
 impl Shared {
     pub fn new(fetcher: Fetcher) -> Env {
-        Rc::new(Shared { fonts: RefCell::new(FontContext::new()), fetcher, scripting: Cell::new(true), local: RefCell::default(), session: RefCell::default() })
+        Rc::new(Shared { fonts: RefCell::new(FontContext::new()), fetcher, scripting: Cell::new(true), local: RefCell::default(), session: RefCell::default(), last: Cell::new(1 << 32) })
+    }
+    fn next(&self) -> u64 {
+        self.last.set(self.last.get() + 1);
+        self.last.get()
+    }
+    /// A number for the requests of a frame, unlike those of the browser.
+    pub(crate) fn new_load(&self) -> LoadId {
+        LoadId(self.next())
+    }
+    /// An origin that is like no other.
+    pub(crate) fn opaque_origin(&self) -> String {
+        format!("null {}", self.next())
+    }
+    fn origin_of(&self, url: &Url) -> String {
+        Some(url.origin()).filter(|o| o != "null").unwrap_or_else(|| self.opaque_origin())
     }
 }
 
@@ -136,6 +153,9 @@ pub(crate) enum After {
     Attribute { node: NodeId, name: String, ns: Option<String>, old: Option<String>, new: Option<String> },
     /// The records of mutation observers are waiting.
     Observers,
+    /// An `<iframe>` that is new or has a new address, or that is gone.
+    Frame(NodeId),
+    FrameGone(NodeId),
 }
 
 pub struct Core {
@@ -143,6 +163,14 @@ pub struct Core {
     pub url: Url,
     pub doc: Document,
     pub(crate) base: Url,
+    /// The base URL of the document around it, for those without an address.
+    pub(crate) fallback_base: Option<Url>,
+    pub(crate) origin: String,
+    /// The name of the window.
+    pub(crate) name: String,
+    pub(crate) frames: crate::js::Frames,
+    /// The document node and its mode while another realm is current.
+    pub(crate) view: (NodeId, rustium_dom::QuirksMode),
     pub(crate) load: LoadId,
     pub(crate) parser: Option<Box<TreeBuilder>>,
     /// Scripts run on this page.
@@ -213,6 +241,11 @@ impl Core {
             url: url.clone(),
             doc: Document::new(),
             base: url.clone(),
+            fallback_base: None,
+            origin: env.origin_of(url),
+            name: String::new(),
+            frames: Default::default(),
+            view: (Document::ROOT, rustium_dom::QuirksMode::NoQuirks),
             load,
             parser: Some(Box::new(TreeBuilder::new(html, &Options { scripting, shadow_roots: true }))),
             scripting,
@@ -291,9 +324,9 @@ impl Core {
     /// that they do not have to wait for each other.
     fn preload(&mut self, html: &str) {
         let doc = rustium_html::parse(html, true);
-        let base = base_url(&doc, &self.url);
+        let base = base_url(&doc, &self.url, &self.url);
         let mut wanted = Vec::new();
-        for n in doc.descendants(Document::ROOT) {
+        for n in doc.descendants(doc.page) {
             let Some(e) = doc.element(n) else { continue };
             let rel = || e.attr("rel").unwrap_or("").to_ascii_lowercase();
             let link = match e.name.as_str() {
@@ -420,7 +453,7 @@ impl Core {
     /// Requests background images used by the current styles.
     fn collect_backgrounds(&mut self) {
         let mut urls: Vec<Rc<str>> = Vec::new();
-        for n in self.doc.flat_descendants(Document::ROOT) {
+        for n in self.doc.flat_descendants(self.doc.page) {
             let pseudo = |p| self.styles.pseudo(n, p);
             let all = [self.styles.get(n), pseudo(PseudoElement::Before), pseudo(PseudoElement::After)];
             for s in all.into_iter().flatten() {
@@ -518,7 +551,27 @@ impl Core {
 
     pub(crate) fn storage(&self, local: bool) -> Rc<RefCell<Storage>> {
         let all = if local { &self.env.local } else { &self.env.session };
-        all.borrow_mut().entry(self.url.origin()).or_default().clone()
+        let key = if self.url.scheme == "file" { "file://".to_string() } else { self.origin.clone() };
+        all.borrow_mut().entry(key).or_default().clone()
+    }
+
+    /// Works out the base URL again.
+    pub(crate) fn rebase(&mut self) {
+        self.base = base_url(&self.doc, self.fallback_base.as_ref().unwrap_or(&self.url), &self.url);
+    }
+
+    /// Ends everything that goes on, as the document will not be seen again.
+    pub(crate) fn stop(&mut self) {
+        self.parser = None;
+        self.tasks.clear();
+        self.after.clear();
+        self.actions.clear();
+        (self.pending, self.background, self.pending_sheets) = (0, 0, 0);
+        self.js.timers.stop();
+        self.js.scripts.finish();
+        self.js.fetches.clear();
+        self.load = LoadId(u64::MAX);
+        self.layout = None;
     }
 
     pub(crate) fn quirks(&self) -> bool {
@@ -634,7 +687,28 @@ impl Core {
         self.images.get(url).is_some_and(|i| i.loaded == Some(false))
     }
 
+    /// The size of an element's content box.
+    pub(crate) fn content_size(&self, n: NodeId) -> Option<(f32, f32)> {
+        let (f, ..) = find_fragment(self.layout.as_ref()?, n, 0.0, 0.0)?;
+        let sides = |a: usize, b: usize| f.style.border(a) + f.style.border(b) + f.padding[a] + f.padding[b];
+        Some(((f.w - sides(1, 3)).max(0.0), (f.h - sides(0, 2)).max(0.0)))
+    }
+    /// The corner of an element's content box, in viewport coordinates.
+    pub(crate) fn content_origin(&self, n: NodeId) -> Option<(f32, f32)> {
+        let (f, ..) = find_fragment(self.layout.as_ref()?, n, 0.0, 0.0)?;
+        let r = *self.rects().get(&n)?;
+        let side = |i: usize| f.style.border(i) + f.padding[i];
+        Some((r.x0 + side(3) - self.scroll.page.0, r.y0 + side(0) - self.scroll.page.1))
+    }
+
     pub fn paint(&mut self, canvas: &mut Canvas) {
+        self.paint_with(canvas, paint);
+    }
+    /// Paints without a backdrop.
+    pub(crate) fn paint_over(&mut self, canvas: &mut Canvas) {
+        self.paint_with(canvas, rustium_paint::paint_over);
+    }
+    fn paint_with(&mut self, canvas: &mut Canvas, paint: fn(&Scene, &mut Canvas, &mut FontContext, &mut Resources)) {
         if std::mem::take(&mut self.canvas_changed) {
             for (n, s) in &self.canvases {
                 if let Some(b) = s.take_changes() {
@@ -675,7 +749,7 @@ impl Core {
         self.rects.replace(None);
         self.generation += 1;
         if self.scripting {
-            let target = Some(n.unwrap_or(Document::ROOT));
+            let target = Some(n.unwrap_or(self.doc.page));
             for kind in ["scroll", "scrollend"] {
                 let same = |t: &Task| matches!(t, Task::Event { target: t, kind: k, .. } if *t == target && *k == kind);
                 self.tasks.retain(|t| !same(t));
@@ -773,7 +847,7 @@ impl Core {
         let is_inline = |n: NodeId| {
             self.styles.get(n).is_some_and(|s| s.display == rustium_css::style::Display::Inline)
         };
-        let order: Vec<NodeId> = self.doc.descendants(Document::ROOT).collect();
+        let order: Vec<NodeId> = self.doc.descendants(self.doc.page).collect();
         let mut wide = std::collections::HashSet::new();
         for &n in order.iter().rev().filter(|&&n| is_inline(n)) {
             let mut area = found.get(&n).map(|f| f.rect);
@@ -806,7 +880,7 @@ impl Core {
     pub fn dump_layout(&self) -> String {
         let rects = self.element_rects();
         let mut out = String::new();
-        for n in self.doc.descendants(Document::ROOT) {
+        for n in self.doc.descendants(self.doc.page) {
             let Some(r) = rects.get(&n) else { continue };
             let mut path = Vec::new();
             for a in self.ancestors(Some(n)) {
@@ -894,7 +968,7 @@ impl Core {
 
     /// The address of the page's icon.
     pub fn icon_url(&self) -> Option<Url> {
-        let link = self.doc.descendants(Document::ROOT).find(|&n| {
+        let link = self.doc.descendants(self.doc.page).find(|&n| {
             self.doc.is_html(n, "link")
                 && self.doc.attr(n, "href").is_some()
                 && self.doc.attr(n, "rel").is_some_and(|r| r.to_ascii_lowercase().split_ascii_whitespace().any(|r| r == "icon"))
@@ -917,9 +991,9 @@ pub(crate) fn find_fragment(f: &Fragment, n: NodeId, x: f32, y: f32) -> Option<(
 }
 
 /// The base URL that a document asks for, or its own address.
-pub(crate) fn base_url(doc: &Document, url: &Url) -> Url {
-    doc.descendants(Document::ROOT)
+pub(crate) fn base_url(doc: &Document, url: &Url, own: &Url) -> Url {
+    doc.descendants(doc.page)
         .find(|&n| doc.is_html(n, "base") && doc.attr(n, "href").is_some())
         .and_then(|n| url.join(doc.attr(n, "href")?).ok())
-        .unwrap_or_else(|| url.clone())
+        .unwrap_or_else(|| if own.scheme == "about" { url.clone() } else { own.clone() })
 }

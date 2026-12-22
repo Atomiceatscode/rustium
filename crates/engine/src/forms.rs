@@ -63,7 +63,7 @@ pub fn set_value(doc: &mut Document, n: NodeId, v: &str) {
 
 pub fn form_of(doc: &Document, n: NodeId) -> Option<NodeId> {
     if let Some(id) = doc.attr(n, "form") {
-        return doc.descendants(Document::ROOT).find(|&f| doc.is_html(f, "form") && doc.attr(f, "id") == Some(id));
+        return doc.descendants(doc.page).find(|&f| doc.is_html(f, "form") && doc.attr(f, "id") == Some(id));
     }
     let mut cur = doc.parent(n);
     while let Some(p) = cur {
@@ -78,7 +78,7 @@ pub fn form_of(doc: &Document, n: NodeId) -> Option<NodeId> {
 /// The name-value pairs a form submits.
 fn entries(doc: &Document, form: NodeId, submitter: Option<NodeId>) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for n in doc.descendants(Document::ROOT) {
+    for n in doc.descendants(doc.page) {
         let Some(e) = doc.element(n) else { continue };
         if !["input", "button", "select", "textarea"].iter().any(|t| e.is_html(t)) {
             continue;

@@ -193,7 +193,7 @@ impl TreeBuilder {
             }
         }
         let root = self.doc.create_element(Html, "html", vec![]);
-        self.doc.append(Document::ROOT, root);
+        self.doc.append(self.doc.page, root);
         self.stack.push(root);
         self.reset_insertion_mode();
         self.run();
@@ -436,7 +436,7 @@ impl TreeBuilder {
 
     fn insert_char(&mut self, c: char) {
         let (parent, before) = self.appropriate_place(None);
-        if parent != Document::ROOT {
+        if parent != self.doc.page {
             self.doc.insert_text(parent, c.encode_utf8(&mut [0; 4]), before);
         }
     }
@@ -581,7 +581,7 @@ impl TreeBuilder {
         match token {
             Token::Char(c) if is_ws(c) => Done,
             Token::Comment(_) | Token::ProcessingInstruction { .. } => {
-                self.insert_misc(token, Some((Document::ROOT, None)))
+                self.insert_misc(token, Some((self.doc.page, None)))
             }
             Token::Doctype(d) => {
                 self.doc.quirks = quirks::from_doctype(&d);
@@ -590,7 +590,7 @@ impl TreeBuilder {
                     public_id: d.public_id.unwrap_or_default(),
                     system_id: d.system_id.unwrap_or_default(),
                 });
-                self.doc.append(Document::ROOT, node);
+                self.doc.append(self.doc.page, node);
                 self.mode = Mode::BeforeHtml;
                 Done
             }
@@ -606,7 +606,7 @@ impl TreeBuilder {
         let (tag, rest) = match token {
             Token::Doctype(_) => return Done,
             Token::Comment(_) | Token::ProcessingInstruction { .. } => {
-                return self.insert_misc(token, Some((Document::ROOT, None)))
+                return self.insert_misc(token, Some((self.doc.page, None)))
             }
             Token::Char(c) if is_ws(c) => return Done,
             Token::Start(t) if t.name == "html" => (t, None),
@@ -614,7 +614,7 @@ impl TreeBuilder {
             t => (Tag { name: "html".into(), ..Default::default() }, Some(t)),
         };
         let id = self.doc.create_element(Html, "html", tag.attrs);
-        self.doc.append(Document::ROOT, id);
+        self.doc.append(self.doc.page, id);
         self.stack.push(id);
         self.mode = Mode::BeforeHead;
         rest.map_or(Done, Reprocess)
@@ -1639,7 +1639,7 @@ impl TreeBuilder {
     fn after_after_body(&mut self, token: Token) -> Next {
         match &token {
             Token::Comment(_) | Token::ProcessingInstruction { .. } => {
-                self.insert_misc(token, Some((Document::ROOT, None)))
+                self.insert_misc(token, Some((self.doc.page, None)))
             }
             Token::Doctype(_) => self.in_body(token),
             Token::Char(c) if is_ws(*c) => self.in_body(token),
@@ -1655,7 +1655,7 @@ impl TreeBuilder {
     fn after_after_frameset(&mut self, token: Token) -> Next {
         match &token {
             Token::Comment(_) | Token::ProcessingInstruction { .. } => {
-                self.insert_misc(token, Some((Document::ROOT, None)))
+                self.insert_misc(token, Some((self.doc.page, None)))
             }
             Token::Doctype(_) => self.in_body(token),
             Token::Char(c) if is_ws(*c) => self.in_body(token),

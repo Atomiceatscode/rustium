@@ -1154,7 +1154,9 @@ const performance = new Performance(SECRET);
 
 // ---- the window ----------------------------------------------------------
 
-let windowName = '', status = '';
+let status = '';
+/** This window as pages know it, which for frames is not the global object. */
+const win = N.window('self');
 /** Attributes that pages may replace by assigning to them. */
 function replaceable(name, get) {
   Object.defineProperty(global, name, {
@@ -1164,28 +1166,28 @@ function replaceable(name, get) {
 }
 const view = (i) => () => N.viewport()[i];
 for (const [name, get] of Object.entries({
-  self: () => global, frames: () => global, parent: () => global,
+  self: () => win, frames: () => win, parent: () => N.window('parent'),
   innerWidth: () => Math.round(N.viewport()[0]), innerHeight: () => Math.round(N.viewport()[1]),
   outerWidth: () => Math.round(N.viewport()[0]), outerHeight: () => Math.round(N.viewport()[1]) + 78,
   devicePixelRatio: view(2), scrollX: view(4), scrollY: view(5), pageXOffset: view(4), pageYOffset: view(5),
   screenX: () => 0, screenY: () => 0, screenLeft: () => 0, screenTop: () => 0,
-  screen: () => screen, performance: () => performance, visualViewport: () => visualViewport, length: () => 0,
+  screen: () => screen, performance: () => performance, visualViewport: () => visualViewport, length: () => N.window('length'),
   origin: () => origin(), locationbar: () => bar, menubar: () => bar, personalbar: () => bar, scrollbars: () => bar, statusbar: () => bar, toolbar: () => bar,
   external: () => external, clientInformation: () => navigator,
 })) replaceable(name, get);
 const external = Object.freeze({ AddSearchProvider() {}, IsSearchProviderInstalled() {} });
 const fixed = (name, get, set) => Object.defineProperty(global, name, { get, set, enumerable: true, configurable: false });
-fixed('window', { window() { return global; } }.window);
+fixed('window', { window() { return win; } }.window);
 fixed('document', { document() { return document; } }.document);
-fixed('top', { top() { return global; } }.top);
+fixed('top', { top() { return N.window('top'); } }.top);
 fixed('location', { location() { return location; } }.location, { location(v) { location.href = v; } }.location);
 let opener = null;
 extend(global, {
-  get name() { return windowName; }, set name(v) { windowName = `${v}`; },
+  get name() { return N.windowName(); }, set name(v) { N.windowName(v); },
   get status() { return status; }, set status(v) { status = `${v}`; },
   get opener() { return opener; }, set opener(v) { opener = v; },
-  get closed() { return false; },
-  get frameElement() { return null; },
+  get closed() { return N.window('closed'); },
+  get frameElement() { return N.window('element'); },
   get history() { return history; },
   get navigator() { return navigator; },
   get customElements() { return customElements; },
@@ -1203,7 +1205,8 @@ extend(global, {
     if (`${url}` === '') return null;
     const p = N.url(url, N.baseUrl());
     if (!p) throw error('SyntaxError', `Failed to execute 'open' on 'Window': Unable to open a window with invalid URL '${url}'.`);
-    if (/^_(self|parent|top)$/.test(target)) { N.navigate(p[HREF], false); return global; }
+    const w = N.navigateNamed(`${target}`, p[HREF]);
+    if (w) return w;
     N.openTab(p[HREF]);
     return null;
   },
@@ -1215,15 +1218,30 @@ extend(global, {
       if (!p) throw error('SyntaxError', `Failed to execute 'postMessage' on 'Window': Invalid target origin '${target}' in a call to 'postMessage'.`);
       target = p[ORIGIN];
     }
-    const t = transfers(transfer), data = clone(message, t), from = origin();
-    if (target !== '*' && target !== '/' && target !== from) return;
-    setTimeout(() => N.fire(global, new MessageEvent('message', { data, origin: from, source: global, ports: t.filter((x) => x instanceof MessagePort) })));
+    N.post(message, target, transfer);
   },
   matchMedia(query) { need(arguments, 1, 'matchMedia', 'Window'); return new MediaQueryList(SECRET, `${query}`); },
   scroll(...a) { N.scrollTo(...a); }, scrollTo(...a) { N.scrollTo(...a); }, scrollBy(...a) { N.scrollBy(...a); },
   moveTo() {}, moveBy() {}, resizeTo() {}, resizeBy() {}, captureEvents() {}, releaseEvents() {},
   find() { return false; },
   getMatchedCSSRules() { return null; },
+});
+// Runs in the window that gets the message, with values of the one that sends.
+register('postMessage', (source, from, message, target = '/', transfer) => {
+  if (target !== null && typeof target === 'object') ({ targetOrigin: target = '/', transfer } = target);
+  if (target !== '*' && target !== '/') {
+    const p = N.url(`${target}`);
+    if (!p) throw error('SyntaxError', `Failed to execute 'postMessage' on 'Window': Invalid target origin '${target}' in a call to 'postMessage'.`);
+    target = p[ORIGIN];
+  }
+  const t = transfers(transfer), data = clone(message, t);
+  if (target !== '*' && target !== (target === '/' ? '/' : N.origin()) || target === '/' && from !== N.origin()) return;
+  setTimeout(() => N.fire(global, new MessageEvent('message', { data, origin: from, source, ports: t.filter((x) => x instanceof MessagePort) })));
+});
+for (const k of [global.HTMLIFrameElement, global.HTMLFrameElement]) extend(k.prototype, {
+  get contentWindow() { return N.contentWindow(this); },
+  get contentDocument() { return N.contentDocument(this); },
+  getSVGDocument() { return null; },
 });
 const crypto = new Crypto(SECRET);
 Object.defineProperty(global, Symbol.toStringTag, { value: 'Window', configurable: true });

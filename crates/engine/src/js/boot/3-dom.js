@@ -577,7 +577,7 @@ fill(Element, {
   },
   get currentCSSZoom() { return 1; },
 });
-for (const n of ['HTMLIFrameElement', 'HTMLObjectElement', 'HTMLFrameElement']) if (cls(n)) fill(cls(n), { get contentDocument() { return null; }, get contentWindow() { return null; }, getSVGDocument() { return null; } });
+for (const n of ['HTMLObjectElement']) if (cls(n)) fill(cls(n), { get contentDocument() { return null; }, get contentWindow() { return null; }, getSVGDocument() { return null; } });
 fill(cls('HTMLScriptElement'), {});
 extend(cls('HTMLScriptElement'), { supports(type) { return ['classic', 'module', 'importmap'].includes(`${type}`); } });
 for (const [n, tag, set] of [['Image', 'img', (e, [w, h]) => { if (w !== undefined) e.width = w; if (h !== undefined) e.height = h; }],

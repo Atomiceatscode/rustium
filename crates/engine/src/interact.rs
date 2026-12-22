@@ -5,7 +5,7 @@ use crate::forms;
 use crate::js::{self, checkpoint, classes as c, core, fire, fire_simple, is_listened, new_event, units, wrap, wrap_opt, Target};
 use rustium_css::selector::{is_disabled, Simple};
 use rustium_css::style::Cursor;
-use rustium_dom::{Document, NodeId};
+use rustium_dom::NodeId;
 use rustium_js::heap::{ObjId, Value};
 use rustium_js::vm::Vm;
 use rustium_url::Url;
@@ -91,7 +91,7 @@ impl Core {
         let decoded = String::from_utf8_lossy(&rustium_url::percent_decode(f.as_bytes())).into_owned();
         let doc = &self.doc;
         let find = |id: &str| {
-            doc.descendants(Document::ROOT)
+            doc.descendants(doc.page)
                 .find(|&n| doc.attr(n, "id") == Some(id) || (doc.is_html(n, "a") && doc.attr(n, "name") == Some(id)))
         };
         let target = find(f).or_else(|| find(&decoded));
@@ -463,14 +463,15 @@ fn activate(vm: &mut Vm, n: NodeId, clicked: NodeId, new_tab: bool, links_only: 
     match e.name.as_str() {
         "a" | "area" => {
             let Some(url) = attr("href").and_then(|h| core_.base.join(h.trim()).ok()) else { return };
-            let blank = attr("target").is_some_and(|t| t.eq_ignore_ascii_case("_blank"));
-            if (new_tab || blank) && url.scheme != "javascript" {
+            let base = || doc.descendants(doc.page).find(|&n| doc.is_html(n, "base") && doc.attr(n, "target").is_some());
+            let target = attr("target").or_else(|| doc.attr(base()?, "target").map(str::to_string)).unwrap_or_default();
+            if new_tab && url.scheme != "javascript" {
                 if core_.may_load(&url) {
                     core_.actions.push(Action::OpenTab(url));
                 }
                 return;
             }
-            js::go_to(vm, url, false);
+            js::frames::follow(vm, &target, url, Default::default());
         }
         _ if links_only => {}
         "summary" => {
@@ -552,16 +553,10 @@ pub(crate) fn send_form(vm: &mut Vm, form: NodeId, submitter: Option<NodeId>) {
         }
         return;
     }
-    let blank = attr("formtarget", "target").is_some_and(|t| t.eq_ignore_ascii_case("_blank"));
+    let target = attr("formtarget", "target").unwrap_or("").to_string();
     let Some((url, mut request)) = forms::submit(doc, form, submitter, &core_.base, &core_.url) else { return };
-    if url.scheme == "javascript" {
-        return js::go_to(vm, url, false);
-    }
-    if !core_.may_load(&url) {
-        return;
-    }
     request.referrer = Some(core_.url.clone());
-    core_.actions.push(if blank && request.body.is_empty() { Action::OpenTab(url) } else { Action::navigate(url, request) });
+    js::frames::follow(vm, &target, url, request);
 }
 
 pub(crate) fn reset_form(vm: &mut Vm, form: NodeId) {
@@ -712,7 +707,7 @@ pub(crate) fn autofocus(vm: &mut Vm) {
     if core_.focused.is_some() || core_.url.fragment.is_some() {
         return;
     }
-    let n = core_.doc.descendants(Document::ROOT).find(|&n| core_.doc.attr(n, "autofocus").is_some());
+    let n = core_.doc.descendants(core_.doc.page).find(|&n| core_.doc.attr(n, "autofocus").is_some());
     if let Some(n) = n {
         focus_element(vm, n, true);
     }
@@ -723,7 +718,7 @@ fn focus_next(vm: &mut Vm, back: bool) {
     let core_ = core(vm);
     core_.update();
     let mut order: Vec<(i32, NodeId)> = Vec::new();
-    for n in core_.doc.flat_descendants(Document::ROOT) {
+    for n in core_.doc.flat_descendants(core_.doc.page) {
         let index = core_.doc.attr(n, "tabindex").and_then(|t| t.trim().parse::<i32>().ok()).unwrap_or(0);
         let shown = core_.styles.get(n).is_some_and(|s| s.text.visible);
         if index >= 0 && shown && js::is_focusable(core_, n) {

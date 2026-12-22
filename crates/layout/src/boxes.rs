@@ -800,7 +800,8 @@ fn replaced(n: NodeId, e: &Element) -> Option<Replaced> {
             };
             Some(Replaced::Canvas { key: format!("canvas:{}", n.0).into(), size: (side("width", 300.0), side("height", 150.0)) })
         }
-        "video" | "iframe" | "embed" => Some(Replaced::Placeholder),
+        "iframe" => Some(Replaced::Canvas { key: format!("canvas:{}", n.0).into(), size: (300.0, 150.0) }),
+        "video" | "embed" => Some(Replaced::Placeholder),
         _ => None,
     }
 }

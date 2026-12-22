@@ -172,7 +172,7 @@ fn image_source(vm: &mut Vm, v: Value) -> Res<Option<(Rc<Bitmap>, bool)>> {
                 return Ok(None);
             };
             let clean = with_cors
-                || core_.base.join(src).is_ok_and(|u| matches!(u.scheme.as_str(), "data" | "blob") || u.origin() == core_.url.origin());
+                || core_.base.join(src).is_ok_and(|u| matches!(u.scheme.as_str(), "data" | "blob") || u.origin() == core_.origin);
             return Ok(Some((b, clean)));
         }
         if e.is_some_and(|e| e.is_html("video")) {

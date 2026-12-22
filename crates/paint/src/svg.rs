@@ -695,7 +695,7 @@ impl Renderer<'_> {
 
     fn by_id(&self, id: &str) -> Option<NodeId> {
         let find = |root| self.doc.descendants(root).find(|&n| self.doc.attr(n, "id") == Some(id));
-        find(self.root).or_else(|| find(Document::ROOT))
+        find(self.root).or_else(|| find(self.doc.page))
     }
 
     fn paint(&mut self, path: &Path, shape: &Outline, p: &SvgPaint, opacity: f32, current: Color, m: &Matrix) {

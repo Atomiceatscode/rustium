@@ -4,7 +4,7 @@ use crate::core::{Core, Dirty};
 use crate::fetcher::Kind;
 use rustium_css::tokenizer::{tokenize, Token};
 use rustium_css::{media, Stylesheet};
-use rustium_dom::{Document, NodeId};
+use rustium_dom::NodeId;
 use rustium_net::mime_essence;
 use rustium_url::Url;
 use std::collections::HashMap;
@@ -91,7 +91,7 @@ impl Core {
 
     /// The sheets of the page itself in cascade order.
     pub(crate) fn sheets(&self) -> Vec<Rc<Stylesheet>> {
-        self.sheets_of(Document::ROOT)
+        self.sheets_of(self.doc.page)
     }
     pub(crate) fn sheets_of(&self, root: NodeId) -> Vec<Rc<Stylesheet>> {
         fn add(p: &Core, slot: usize, out: &mut Vec<Rc<Stylesheet>>) {
@@ -124,7 +124,7 @@ impl Core {
         }
         // Trees of the same kind of component often share their sheets.
         let mut groups: Vec<(Vec<usize>, Vec<NodeId>)> = Vec::new();
-        for n in self.everything_in(Document::ROOT) {
+        for n in self.everything_in(self.doc.page) {
             if self.doc.shadow(n).is_none() {
                 continue;
             }

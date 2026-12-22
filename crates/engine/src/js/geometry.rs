@@ -302,7 +302,7 @@ fn at_point(vm: &mut Vm, args: &[Value], all: bool) -> Res<Vec<NodeId>> {
     }
     let Some(n) = hit else { return Ok(Vec::new()) };
     if !all {
-        return Ok(vec![event::retarget(core, n, Some(Document::ROOT))]);
+        return Ok(vec![event::retarget(core, n, Some(core.doc.page))]);
     }
     let rects = core.rects();
     let (sx, sy) = core.scroll.page;
@@ -322,7 +322,8 @@ fn is_rendered(core: &mut Core, n: NodeId) -> bool {
 /// `IntersectionObserver`.
 fn intersection(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     let n = node_arg(vm, args, 0)?;
-    let root = optional_node(vm, args, 1)?.filter(|&r| r != Document::ROOT);
+    let page = page(vm);
+    let root = optional_node(vm, args, 1)?.filter(|&r| r != page);
     let mut margins = [0.0f32; 4];
     for (i, m) in vm.array_like(arg(args, 2))?.into_iter().enumerate().take(4) {
         // Numbers are pixels; strings are percentages.

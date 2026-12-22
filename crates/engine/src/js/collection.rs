@@ -395,7 +395,7 @@ fn named(core: &Core, list: &[NodeId], name: &str) -> Option<NodeId> {
 }
 
 /// What `window.name` finds in the document.
-fn window_named(vm: &mut Vm, name: &str) -> Option<Value> {
+pub(super) fn window_named(vm: &mut Vm, name: &str) -> Option<Value> {
     if name.is_empty() {
         return None;
     }
@@ -403,7 +403,7 @@ fn window_named(vm: &mut Vm, name: &str) -> Option<Value> {
     let version = core.doc.version;
     if core.js.names.0 != version {
         let mut names: HashMap<String, Vec<NodeId>> = HashMap::new();
-        for n in core.doc.descendants(Document::ROOT) {
+        for n in core.doc.descendants(core.doc.page) {
             let Some(e) = core.doc.element(n) else { continue };
             let has_name = matches!(e.name.as_str(), "embed" | "form" | "img" | "object" | "iframe" | "frame");
             let mut put = |v: Option<&str>| {
@@ -443,9 +443,15 @@ fn form_named(vm: &mut Vm, form: NodeId, name: &str) -> Option<Value> {
 
 /// Own properties of exotic objects.
 pub(super) fn get_own(vm: &mut Vm, o: ObjId, key: PropKey) -> Res<Option<Prop>> {
+    if let Some(r) = frames::home(vm, o) {
+        return frames::within(vm, r, |vm| get_own(vm, o, key));
+    }
     let this = Value::Obj(o);
     let Some((class, id)) = host_object(vm, this).map(|h| (h.class, h.id)) else { return Ok(None) };
     let prop = |value: Value, attrs: Attrs| Ok(Some(Prop { value, attrs }));
+    if class == c::WINDOW && id < frames::NAMES {
+        return frames::get_own(vm, o, key);
+    }
     match class {
         c::NODE_LIST | c::RADIO_NODE_LIST | c::HTML_COLLECTION | c::HTML_OPTIONS | c::HTML_FORM_CONTROLS | c::HTML_ALL => {
             if let PropKey::Index(i) = key {
@@ -532,7 +538,7 @@ pub(super) fn get_own(vm: &mut Vm, o: ObjId, key: PropKey) -> Res<Option<Prop>> 
         }
         c::WINDOW => {
             let Some(name) = key_name(vm, key) else { return Ok(None) };
-            match window_named(vm, &name) {
+            match frames::named(vm, id, &name) {
                 Some(v) => prop(v, W | C),
                 None => Ok(None),
             }
@@ -570,9 +576,13 @@ pub(super) fn get_own(vm: &mut Vm, o: ObjId, key: PropKey) -> Res<Option<Prop>> 
 }
 
 pub(super) fn set(vm: &mut Vm, o: ObjId, key: PropKey, v: Value) -> Res<Option<bool>> {
+    if let Some(r) = frames::home(vm, o) {
+        return frames::within(vm, r, |vm| set(vm, o, key, v));
+    }
     let this = Value::Obj(o);
     let Some((class, id)) = host_object(vm, this).map(|h| (h.class, h.id)) else { return Ok(None) };
     match class {
+        c::WINDOW if id < frames::NAMES => frames::set(vm, o, key, v),
         c::NODE_LIST | c::RADIO_NODE_LIST | c::HTML_COLLECTION | c::HTML_FORM_CONTROLS | c::DOM_TOKEN_LIST | c::NAMED_NODE_MAP
             if matches!(key, PropKey::Index(_)) =>
         {
@@ -614,8 +624,14 @@ pub(super) fn set(vm: &mut Vm, o: ObjId, key: PropKey, v: Value) -> Res<Option<b
 }
 
 pub(super) fn delete(vm: &mut Vm, o: ObjId, key: PropKey) -> Res<Option<bool>> {
+    if let Some(r) = frames::home(vm, o) {
+        return frames::within(vm, r, |vm| delete(vm, o, key));
+    }
     let this = Value::Obj(o);
-    let Some(class) = host_object(vm, this).map(|h| h.class) else { return Ok(None) };
+    let Some((class, id)) = host_object(vm, this).map(|h| (h.class, h.id)) else { return Ok(None) };
+    if class == c::WINDOW && id < frames::NAMES {
+        return frames::delete(vm, o, key);
+    }
     let Some(name) = key_name(vm, key) else { return Ok(None) };
     match class {
         c::DOM_STRING_MAP => {
@@ -636,10 +652,14 @@ pub(super) fn delete(vm: &mut Vm, o: ObjId, key: PropKey) -> Res<Option<bool>> {
 }
 
 pub(super) fn own_keys(vm: &mut Vm, o: ObjId) -> Res<Vec<PropKey>> {
+    if let Some(r) = frames::home(vm, o) {
+        return frames::within(vm, r, |vm| own_keys(vm, o));
+    }
     let this = Value::Obj(o);
     let Some((class, id)) = host_object(vm, this).map(|h| (h.class, h.id)) else { return Ok(Vec::new()) };
     let indices = |n: usize| (0..n as u32).map(PropKey::Index).collect::<Vec<_>>();
     Ok(match class {
+        c::WINDOW if id < frames::NAMES => return frames::own_keys(vm, o),
         c::NODE_LIST | c::RADIO_NODE_LIST => indices(listed(vm, this)?.len()),
         c::HTML_COLLECTION | c::HTML_OPTIONS | c::HTML_FORM_CONTROLS => {
             let list = listed(vm, this)?;
@@ -735,7 +755,7 @@ pub(super) fn install(vm: &mut Vm) {
     // Names of elements are found behind everything else in the window.
     let events = js(vm).protos[c::EVENT_TARGET as usize];
     let window = js(vm).protos[c::WINDOW as usize];
-    let names = vm.new_with(Some(events), Kind::Host(HostObject { class: c::WINDOW, id: 0, data: None }));
+    let names = vm.new_with(Some(events), Kind::Host(HostObject { class: c::WINDOW, id: frames::NAMES | vm.realm as u64, data: None }));
     vm.tag(names, "WindowProperties");
     vm.force_proto(window, Some(names));
 }
@@ -928,7 +948,10 @@ pub(super) const DEFS: &[Def] = &[
                 let d: Rc<AttrData> = host_data(vm, this)?;
                 Ok(wrap_opt(vm, d.owner.get()))
             }),
-            M::Get("ownerDocument", |vm, _, _| Ok(wrap(vm, Document::ROOT))),
+            M::Get("ownerDocument", |vm, _, _| Ok({
+                let d = page(vm);
+                wrap(vm, d)
+            })),
             M::Get("specified", |_, _, _| Ok(Value::Bool(true))),
             M::Get("isConnected", |_, _, _| Ok(Value::Bool(false))),
             M::Get("parentNode", |_, _, _| Ok(Value::Null)),

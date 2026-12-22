@@ -116,11 +116,13 @@ fn common(doc: &Document, a: NodeId, b: NodeId) -> NodeId {
 /// collapses to after moving.
 fn contents(vm: &mut Vm, start: Place, end: Place, take: bool) -> (NodeId, Place) {
     let f = core(vm).doc.create(NodeData::Fragment);
+    let owner = node::doc_of(core(vm), start.0);
+    node::own(core(vm), f, owner);
     if start == end {
         return (f, start);
     }
     let part = |vm: &mut Vm, n: NodeId, from: u32, to: u32| {
-        let copy = node::clone(vm, n, false, Document::ROOT);
+        let copy = node::clone(vm, n, false, owner);
         let s = char_data(core(vm), n).map(|s| substring(s, from, to - from)).unwrap_or_default();
         core(vm).set_data(copy, s);
         if take {
@@ -155,7 +157,7 @@ fn contents(vm: &mut Vm, start: Place, end: Place, take: bool) -> (NodeId, Place
             let len = length(core(vm), n);
             part(vm, n, start.1, len)
         } else {
-            let copy = node::clone(vm, n, false, Document::ROOT);
+            let copy = node::clone(vm, n, false, owner);
             let len = length(core(vm), n);
             let (k, _) = contents(vm, start, (n, len), take);
             for k in core(vm).doc.children(k).to_vec() {
@@ -171,7 +173,7 @@ fn contents(vm: &mut Vm, start: Place, end: Place, take: bool) -> (NodeId, Place
             core(vm).remove(n);
             n
         } else {
-            node::clone(vm, n, true, Document::ROOT)
+            node::clone(vm, n, true, owner)
         };
         core(vm).doc.append(f, n);
     }
@@ -179,7 +181,7 @@ fn contents(vm: &mut Vm, start: Place, end: Place, take: bool) -> (NodeId, Place
         let copy = if char_data(core(vm), n).is_some() {
             part(vm, n, 0, end.1)
         } else {
-            let copy = node::clone(vm, n, false, Document::ROOT);
+            let copy = node::clone(vm, n, false, owner);
             let (k, _) = contents(vm, (n, 0), end, take);
             for k in core(vm).doc.children(k).to_vec() {
                 core(vm).doc.detach(k);
@@ -302,7 +304,7 @@ fn selection_range(vm: &mut Vm) -> Option<(Place, Place)> {
     ends(vm, Value::Obj(r)).ok()
 }
 fn selection_changed(vm: &mut Vm) {
-    let t = Task::Event { target: Some(Document::ROOT), kind: "selectionchange", bubbles: false };
+    let t = Task::Event { target: Some(page(vm)), kind: "selectionchange", bubbles: false };
     let tasks = &mut core(vm).tasks;
     if !tasks.iter().any(|t| matches!(t, Task::Event { kind: "selectionchange", .. })) {
         tasks.push_back(t);
@@ -331,7 +333,7 @@ fn clear_selection(vm: &mut Vm) {
     }
 }
 pub(crate) fn get_selection(vm: &mut Vm, _: Value, _: &[Value]) -> Res {
-    Ok(same(vm, Document::ROOT, 31, |vm| new_object(vm, c::SELECTION, 0, None)))
+    Ok(same(vm, page(vm), 31, |vm| new_object(vm, c::SELECTION, 0, None)))
 }
 fn selection_part(vm: &mut Vm, which: u8) -> Res {
     let Some((a, f)) = anchor_and_focus(vm) else {
@@ -624,7 +626,7 @@ pub(super) const DEFS: &[Def] = &[
     Def {
         class: c::STATIC_RANGE,
         ctor: Some((1, |vm, _, args| {
-            let mut ends = [(Document::ROOT, 0); 2];
+            let mut ends = [(page(vm), 0); 2];
             for (e, (n, o)) in ends.iter_mut().zip([("startContainer", "startOffset"), ("endContainer", "endOffset")]) {
                 let v = member(vm, arg(args, 0), n)?;
                 let o = member(vm, arg(args, 0), o)?;
@@ -637,7 +639,7 @@ pub(super) const DEFS: &[Def] = &[
     Def {
         class: c::RANGE,
         ctor: Some((0, |vm, _, _| {
-            let r = Rc::new(LiveRange { start: Cell::new((Document::ROOT, 0)), end: Cell::new((Document::ROOT, 0)) });
+            let r = Rc::new(LiveRange { start: Cell::new((page(vm), 0)), end: Cell::new((page(vm), 0)) });
             core(vm).ranges.push(Rc::downgrade(&r));
             construct(vm, c::RANGE, 0, Some(Rc::new(RangeData(r))))
         })),
@@ -799,7 +801,7 @@ pub(super) const DEFS: &[Def] = &[
                 let html = text(vm, args, 0)?;
                 let doc = &core(vm).doc;
                 let at = std::iter::successors(Some(s.0), |&n| doc.parent(n)).find(|&n| doc.element(n).is_some());
-                let at = at.or(doc.document_element()).unwrap_or(Document::ROOT);
+                let at = at.or(doc.document_element()).unwrap_or(doc.page);
                 let f = node::parse_to_fragment(vm, at, &html, true);
                 Ok(wrap(vm, f))
             }),

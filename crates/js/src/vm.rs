@@ -99,6 +99,7 @@ pub struct Hooks {
     pub import_meta: Option<fn(&mut Vm, u32, ObjId)>,
     pub get_own: Option<fn(&mut Vm, ObjId, PropKey) -> Res<Option<Prop>>>,
     pub set: Option<fn(&mut Vm, ObjId, PropKey, Value) -> Res<Option<bool>>>,
+    pub define: Option<fn(&mut Vm, ObjId, PropKey, &crate::object::Desc) -> Res<Option<bool>>>,
     pub delete: Option<fn(&mut Vm, ObjId, PropKey) -> Res<Option<bool>>>,
     pub own_keys: Option<fn(&mut Vm, ObjId) -> Res<Vec<PropKey>>>,
     /// Finds global names that no variable has, such as element ids.
@@ -206,6 +207,8 @@ pub struct Vm {
     /// All realms if there are several. The current one's place holds nothing
     /// of value.
     pub parked: Vec<Realm>,
+    /// The realm of the code that called into the current one.
+    pub caller: u32,
     intrinsics: Vec<ObjId>,
     pub global: ObjId,
     /// The value of `this` at the top level.
@@ -279,6 +282,7 @@ impl Vm {
             pc: 0,
             realm: 0,
             parked: Vec::new(),
+            caller: 0,
             intrinsics: vec![object; INTRINSICS],
             global: object,
             global_this: object,
@@ -375,6 +379,7 @@ impl Vm {
             self.swap_with(from);
             self.swap_with(to);
             self.realm = to;
+            self.caller = to;
             if let Some(f) = self.hooks.switched {
                 f(self, from);
             }
@@ -571,7 +576,7 @@ impl Vm {
                 break;
             }
             let f = &self.frames[i];
-            if f.code.unit.source.is_internal() {
+            if f.code.unit.source.is_internal() && std::env::var_os("RUSTIUM_TRACE").is_none() {
                 continue;
             }
             let pc = if i + 1 == self.frames.len() { self.pc } else { f.pc.saturating_sub(1) };
@@ -819,9 +824,12 @@ impl Vm {
         let Value::Obj(id) = f else { return Err(self.not_callable(f)) };
         if !self.parked.is_empty() {
             if let Some(r) = self.other_realm(id, this) {
+                let caller = self.caller;
                 let before = self.switch(r);
+                self.caller = before;
                 let r = self.call_here(f, id, this, args);
                 self.switch(before);
+                self.caller = caller;
                 return r;
             }
         }
@@ -918,9 +926,12 @@ impl Vm {
     pub fn construct(&mut self, f: ObjId, args: &[Value], new_target: ObjId) -> Res<ObjId> {
         if !self.parked.is_empty() {
             if let Some(r) = self.other_realm(f, Value::Undefined) {
+                let caller = self.caller;
                 let before = self.switch(r);
+                self.caller = before;
                 let r = self.construct_here(f, args, new_target);
                 self.switch(before);
+                self.caller = caller;
                 return r;
             }
         }
@@ -1659,6 +1670,9 @@ impl Vm {
         self.hooks.set.map_or(Ok(None), |f| f(self, o, k, v))
     }
     pub(crate) fn host_define(&mut self, o: ObjId, k: PropKey, d: &crate::object::Desc) -> Res<Option<bool>> {
+        if let Some(r) = self.hooks.define.map_or(Ok(None), |f| f(self, o, k, d))? {
+            return Ok(Some(r));
+        }
         match d.value {
             Some(v) => self.host_set(o, k, v),
             None => Ok(None),

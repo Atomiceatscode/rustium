@@ -8,6 +8,7 @@ use rustium_css::style::Cursor;
 use rustium_css::Viewport;
 use rustium_html::Step;
 use rustium_js::vm::Vm;
+use rustium_paint::Canvas;
 use rustium_net::{decode_html, mime_essence, Response};
 use rustium_url::Url;
 use std::ops::{Deref, DerefMut};
@@ -77,11 +78,11 @@ impl Page {
 
     pub fn receive(&mut self, reply: Reply) {
         let Some(vm) = self.vm() else { return self.deref_mut().receive(reply) };
-        js::js(vm).scripts.hurry = true;
-        match reply.kind {
-            Kind::Fetch(id) => js::fetched(vm, id, reply.result),
-            Kind::Script(id) => script::received(vm, id, reply.result),
-            _ => js::core(vm).receive(reply),
+        if js::core(vm).frames.is_empty() {
+            return deliver(vm, reply);
+        }
+        if let Some(r) = js::frames::receive(vm, reply) {
+            deliver(vm, r);
         }
     }
 
@@ -89,13 +90,54 @@ impl Page {
     pub fn tick(&mut self) {
         if let Some(vm) = self.vm() {
             js::tick(vm);
+            js::frames::tick(vm);
         }
+    }
+    /// Whether a reply is for this page or a frame in it.
+    pub fn expects(&self, load: LoadId) -> bool {
+        self.load == load || matches!(&self.inner, Inner::Web(vm) if js::frames::expects(vm, load))
+    }
+
+    /// Brings styles and layout of the page and its frames up to date.
+    pub fn update(&mut self) {
+        match self.framed() {
+            Some(vm) => js::frames::update(vm),
+            None => self.deref_mut().update(),
+        }
+    }
+    pub fn needs_update(&self) -> bool {
+        self.deref().needs_update() || self.frames().iter().any(|c| c.needs_update())
+    }
+    pub fn paint(&mut self, canvas: &mut Canvas) {
+        if let Some(vm) = self.framed() {
+            js::frames::paint(vm);
+        }
+        self.deref_mut().paint(canvas);
+    }
+    pub fn is_idle(&self) -> bool {
+        self.deref().is_idle() && self.frames().iter().all(|c| c.is_idle())
+    }
+    fn frames(&self) -> Vec<&Core> {
+        match &self.inner {
+            Inner::Plain(_) => Vec::new(),
+            Inner::Web(vm) => js::frames::cores(vm),
+        }
+    }
+    /// The world of the scripts, if there are frames in it.
+    fn framed(&mut self) -> Option<&mut Vm> {
+        if self.frames.is_empty() {
+            return None;
+        }
+        self.vm()
     }
     /// When `tick` has something to do next.
     pub fn next_wake(&self) -> Option<Instant> {
         match &self.inner {
             Inner::Plain(_) => None,
-            Inner::Web(vm) => js::next_wake(js::core_ref(vm)),
+            Inner::Web(vm) => {
+                let all = js::frames::cores(vm).into_iter().chain([js::core_ref(vm)]);
+                all.filter_map(js::next_wake).min()
+            }
         }
     }
     /// Whether the `load` event is over.
@@ -104,7 +146,9 @@ impl Page {
     }
     /// Whether the page has loaded and nothing will happen for a while.
     pub fn is_settled(&self, within_ms: f64) -> bool {
-        self.is_idle() && self.js.scripts.is_complete() && !self.js.scripts.hurry && !js::is_busy(self, within_ms)
+        let quiet = |c: &Core| c.js.scripts.is_complete() && !c.js.scripts.hurry && !js::is_busy(c, within_ms);
+        let loading = matches!(&self.inner, Inner::Web(vm) if js::frames::is_loading(vm));
+        self.is_idle() && !loading && quiet(self) && self.frames().into_iter().all(quiet)
     }
 
     pub fn set_viewport(&mut self, v: Viewport) {
@@ -137,6 +181,11 @@ impl Page {
     /// The user is about to leave the page.
     pub fn leave(&mut self) {
         let Some(vm) = self.vm() else { return };
+        js::frames::each(vm, |vm| {
+            for kind in ["pagehide", "unload"] {
+                js::fire_simple(vm, js::Target::Window, kind, false, false);
+            }
+        });
         for kind in ["pagehide", "unload"] {
             js::fire_simple(vm, js::Target::Window, kind, false, false);
             js::checkpoint(vm);
@@ -148,6 +197,22 @@ impl Page {
     /// Moves the pointer. Gives the cursor and the address of a link.
     pub fn mouse_move(&mut self, x: f32, y: f32, keys: Modifiers) -> (Cursor, Option<String>) {
         self.update();
+        if let Some(vm) = self.framed() {
+            let (ctx, ix, iy) = js::frames::at(vm, x, y);
+            if let Some(old) = js::frames::pointer_over(vm, ctx) {
+                js::frames::enter_context(vm, old, |vm| {
+                    if old != 0 {
+                        js::core(vm).hover(-1.0, -1.0);
+                    }
+                    interact::mouse_move(vm, (old == 0).then_some((x, y)), keys);
+                });
+            }
+            return js::frames::enter_context(vm, ctx, |vm| {
+                let r = js::core(vm).hover(ix, iy);
+                interact::mouse_move(vm, Some((ix, iy)), keys);
+                r
+            });
+        }
         let r = self.hover(x, y);
         if let Some(vm) = self.vm() {
             interact::mouse_move(vm, Some((x, y)), keys);
@@ -162,16 +227,40 @@ impl Page {
     }
     pub fn mouse_down(&mut self, x: f32, y: f32, button: i32, keys: Modifiers) {
         if let Some(vm) = self.vm() {
-            interact::mouse_down(vm, x, y, button, keys);
+            let (ctx, x, y) = js::frames::at(vm, x, y);
+            if !js::core(vm).frames.is_empty() {
+                js::frames::press(vm, ctx);
+            }
+            js::frames::enter_context(vm, ctx, |vm| interact::mouse_down(vm, x, y, button, keys));
+            js::frames::carry_out(vm);
         }
     }
     /// Releases a button, which may click something.
     pub fn mouse_up(&mut self, x: f32, y: f32, button: i32, keys: Modifiers) {
         if let Some(vm) = self.vm() {
-            interact::mouse_up(vm, x, y, button, keys);
+            let (ctx, x, y) = js::frames::pressed_at(vm, x, y);
+            js::frames::enter_context(vm, ctx, |vm| interact::mouse_up(vm, x, y, button, keys));
+            js::frames::carry_out(vm);
         }
     }
     pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32, keys: Modifiers) {
+        if let Some(vm) = self.framed() {
+            let (ctx, ix, iy) = js::frames::at(vm, x, y);
+            if ctx != 0 {
+                let done = js::frames::enter_context(vm, ctx, |vm| {
+                    if !interact::wheel(vm, ix, iy, dx, dy, keys) {
+                        return true;
+                    }
+                    let core = js::core(vm);
+                    let before = core.generation;
+                    core.scroll_by(ix, iy, dx, dy);
+                    core.generation != before
+                });
+                if done {
+                    return;
+                }
+            }
+        }
         let go = self.vm().is_none_or(|vm| interact::wheel(vm, x, y, dx, dy, keys));
         if go {
             self.scroll_by(x, y, dx, dy);
@@ -179,39 +268,41 @@ impl Page {
     }
     /// Presses a key. Returns true if the page made use of it.
     pub fn key_down(&mut self, k: &Key, keys: Modifiers) -> bool {
-        self.vm().is_some_and(|vm| interact::key_down(vm, k, keys))
+        self.at_focus(|vm| interact::key_down(vm, k, keys)).unwrap_or(false)
     }
     pub fn key_up(&mut self, k: &Key, keys: Modifiers) {
-        if let Some(vm) = self.vm() {
-            interact::key_up(vm, k, keys);
-        }
+        self.at_focus(|vm| interact::key_up(vm, k, keys));
     }
     pub fn paste(&mut self, text: &str) {
-        if let Some(vm) = self.vm() {
-            interact::type_text(vm, text, "insertFromPaste");
-        }
+        self.at_focus(|vm| interact::type_text(vm, text, "insertFromPaste"));
     }
     /// Cuts the selected text of a field.
     pub fn cut(&mut self) {
-        if let Some(vm) = self.vm() {
-            interact::type_text(vm, "", "deleteByCut");
-        }
+        self.at_focus(|vm| interact::type_text(vm, "", "deleteByCut"));
     }
     /// The text that would be copied.
     pub fn selected_text(&mut self) -> String {
-        if let Some(t) = self.selected_field_text() {
-            return t;
-        }
-        let Some(vm) = self.vm() else { return String::new() };
-        match js::hosted(vm, "selectedText", &[]) {
-            Ok(t) => vm.text(t).to_string(),
-            Err(_) => String::new(),
-        }
+        let text = self.at_focus(|vm| {
+            if let Some(t) = js::core(vm).selected_field_text() {
+                return t;
+            }
+            match js::hosted(vm, "selectedText", &[]) {
+                Ok(t) => vm.text(t).to_string(),
+                Err(_) => String::new(),
+            }
+        });
+        text.unwrap_or_default()
     }
     pub fn blur(&mut self) {
-        if let Some(vm) = self.vm() {
-            interact::set_focus(vm, None);
-        }
+        self.at_focus(|vm| interact::set_focus(vm, None));
+    }
+    /// Does something in the document that has the focus.
+    fn at_focus<R>(&mut self, f: impl FnOnce(&mut Vm) -> R) -> Option<R> {
+        let vm = self.vm()?;
+        let ctx = js::frames::focused(vm);
+        let r = js::frames::enter_context(vm, ctx, f);
+        js::frames::carry_out(vm);
+        Some(r)
     }
 
     /// Runs a script as if it were in the page, and describes the result.
@@ -227,12 +318,22 @@ impl Page {
     }
 }
 
+/// Handles a reply for the current realm.
+pub(crate) fn deliver(vm: &mut Vm, reply: Reply) {
+    js::js(vm).scripts.hurry = true;
+    match reply.kind {
+        Kind::Fetch(id) => js::fetched(vm, id, reply.result),
+        Kind::Script(id) => script::received(vm, id, reply.result),
+        _ => js::core(vm).receive(reply),
+    }
+}
+
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;")
 }
 
 /// Produces the HTML shown for a response, wrapping anything that is not HTML.
-fn to_html(r: &Response) -> String {
+pub(crate) fn to_html(r: &Response) -> String {
     let start = &r.body[..r.body.len().min(512)];
     let mime = mime_essence(r.content_type());
     let looks_like_html = || String::from_utf8_lossy(start).trim_start_matches(['\u{feff}', ' ', '\n', '\r', '\t']).starts_with('<');

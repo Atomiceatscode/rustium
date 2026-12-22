@@ -175,6 +175,11 @@ pub fn paint(scene: &Scene, canvas: &mut Canvas, fonts: &mut FontContext, res: &
     );
     Painter::new(scene, Target::Canvas(canvas), fonts, res, bounds).run();
 }
+/// Paints a page over what is on the canvas, for frames.
+pub fn paint_over(scene: &Scene, canvas: &mut Canvas, fonts: &mut FontContext, res: &mut Resources) {
+    let bounds = canvas.bounds();
+    Painter::new(scene, Target::Canvas(canvas), fonts, res, bounds).run();
+}
 
 /// Finds what is at a position given in CSS pixels relative to the viewport.
 pub fn hit_test(scene: &Scene, x: f32, y: f32, fonts: &mut FontContext, res: &mut Resources) -> Hit {

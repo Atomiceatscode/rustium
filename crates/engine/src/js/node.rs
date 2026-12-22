@@ -7,7 +7,7 @@ use rustium_dom::{can_host_shadow, Attribute, Shadow};
 
 type Args<'a> = &'a [Value];
 
-fn doc_of(core: &Core, n: NodeId) -> NodeId {
+pub(crate) fn doc_of(core: &Core, n: NodeId) -> NodeId {
     let root = core.doc.composed_root(n);
     match core.doc.node(root).data {
         NodeData::Document => root,
@@ -440,7 +440,8 @@ pub(super) fn clone(vm: &mut Vm, n: NodeId, deep: bool, owner: NodeId) -> NodeId
     let c = copy(core(vm), n, deep, &mut made);
     if owner != Document::ROOT {
         core(vm).owners.insert(c, owner);
-    } else {
+    }
+    if owner == page(vm) {
         for m in made {
             prepare_element(vm, m);
         }
@@ -1483,7 +1484,7 @@ const DOCUMENT: &[M] = &[
     }),
     M::Get("compatMode", |vm, this, _| {
         let d = node(vm, this)?;
-        let quirks = d == Document::ROOT && core(vm).quirks();
+        let quirks = d == page(vm) && core(vm).quirks();
         string(vm, if quirks { "BackCompat" } else { "CSS1Compat" })
     }),
     M::Get("characterSet", |vm, _, _| string(vm, "UTF-8")),
@@ -1698,6 +1699,8 @@ const IMPLEMENTATION: &[M] = &[
 
 fn new_node(vm: &mut Vm, data: NodeData) -> Res {
     let n = core(vm).doc.create(data);
+    let d = page(vm);
+    own(core(vm), n, d);
     let class = class_of(core(vm), n);
     let v = construct(vm, class, n.0 as u64, None)?;
     if let Some(o) = v.as_obj() {

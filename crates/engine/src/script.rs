@@ -4,7 +4,7 @@
 use crate::core::{Core, Dirty};
 use crate::fetcher::{Kind as Load, Payload};
 use crate::js::{self, checkpoint, core, fire, fire_simple, js, report, settle, wrap, Target};
-use rustium_dom::{Document, NodeId};
+use rustium_dom::NodeId;
 use rustium_html::{Options, Step, TreeBuilder};
 use rustium_js::code::Source;
 use rustium_js::heap::{ObjId, Value};
@@ -109,6 +109,16 @@ impl Scripts {
             Phase::Interactive | Phase::Loaded => "interactive",
             Phase::Complete => "complete",
         }
+    }
+    /// Forgets all that is left to do.
+    pub fn finish(&mut self) {
+        self.phase = Phase::Complete;
+        self.blocking = None;
+        self.deferred.clear();
+        self.ordered.clear();
+        self.eager.clear();
+        self.imports.clear();
+        self.hurry = false;
     }
     pub fn is_complete(&self) -> bool {
         self.phase == Phase::Complete
@@ -756,7 +766,7 @@ fn step(vm: &mut Vm) -> bool {
                 return true;
             }
             js(vm).scripts.phase = Phase::Loaded;
-            fire_simple(vm, Target::Node(Document::ROOT), "DOMContentLoaded", true, false);
+            fire_simple(vm, Target::Node(js::page(vm)), "DOMContentLoaded", true, false);
             checkpoint(vm);
             crate::interact::autofocus(vm);
             true
@@ -769,7 +779,7 @@ fn step(vm: &mut Vm) -> bool {
                 core_.restyle();
                 return true;
             }
-            if core_.pending > 0 || !core_.tasks.is_empty() || !s.eager.is_empty() || !s.ordered.is_empty() {
+            if core_.pending > 0 || !core_.tasks.is_empty() || !s.eager.is_empty() || !s.ordered.is_empty() || js::frames::waiting(vm) {
                 return false;
             }
             js(vm).scripts.phase = Phase::Complete;
@@ -788,6 +798,7 @@ fn step(vm: &mut Vm) -> bool {
                 vm.release(mark);
             }
             checkpoint(vm);
+            js::frames::completed(vm);
             false
         }
         Phase::Complete => false,
@@ -795,7 +806,7 @@ fn step(vm: &mut Vm) -> bool {
 }
 
 fn changed_state(vm: &mut Vm) {
-    fire_simple(vm, Target::Node(Document::ROOT), "readystatechange", false, false);
+    fire_simple(vm, Target::Node(js::page(vm)), "readystatechange", false, false);
     checkpoint(vm);
 }
 
@@ -841,7 +852,7 @@ pub(crate) fn open(vm: &mut Vm) {
         return;
     }
     let core_ = core(vm);
-    core_.remove_children(Document::ROOT);
+    core_.remove_children(core_.doc.page);
     let mut p = Box::new(TreeBuilder::new("", &Options { scripting: true, shadow_roots: true }));
     p.input().open_ended = true;
     core_.parser = Some(p);

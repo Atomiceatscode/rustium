@@ -1,6 +1,6 @@
 //! Changes of the document, with everything that follows from them.
 
-use crate::core::{base_url, After, Core, Dirty};
+use crate::core::{After, Core, Dirty};
 use rustium_dom::{Attribute, Document, Namespace, NodeData, NodeId};
 use std::cell::Cell;
 use std::rc::Weak;
@@ -65,7 +65,11 @@ pub(crate) struct Observer {
 impl Core {
     /// Whether a node is part of the page that is shown.
     pub(crate) fn in_page(&self, n: NodeId) -> bool {
-        self.doc.composed_root(n) == Document::ROOT
+        let root = self.doc.composed_root(n);
+        if root != self.doc.page && !self.frames.is_empty() {
+            self.frames.stray(root);
+        }
+        root == self.doc.page
     }
 
     /// A node with its descendants, going into shadow trees.
@@ -101,8 +105,9 @@ impl Core {
             "img" | "input" if e.ns == Namespace::Html && self.doc.element(n).is_some_and(|e| e.current_src.is_none()) => {
                 self.refresh_image(n)
             }
-            "base" => self.base = base_url(&self.doc, &self.url),
+            "base" => self.rebase(),
             "script" if self.scripting => self.after.push_back(After::Script(n)),
+            "iframe" | "frame" => self.after.push_back(After::Frame(n)),
             _ => {}
         }
     }
@@ -111,7 +116,8 @@ impl Core {
         let Some(e) = self.doc.element(n) else { return };
         match e.name.as_str() {
             "style" | "link" => self.refresh_sheet(n),
-            "base" => self.base = base_url(&self.doc, &self.url),
+            "base" => self.rebase(),
+            "iframe" | "frame" => self.after.push_back(After::FrameGone(n)),
             name if self.scripting && (name.contains('-') || e.attr("is").is_some()) => {
                 self.after.push_back(After::Disconnected(n))
             }
@@ -201,7 +207,7 @@ impl Core {
             for d in self.everything_in(node) {
                 self.departed(d);
             }
-            self.hovered.retain(|&h| self.doc.composed_root(h) == Document::ROOT);
+            self.hovered.retain(|&h| self.doc.composed_root(h) == self.doc.page);
         }
         self.children_changed(parent);
     }
@@ -288,7 +294,17 @@ impl Core {
                     self.canvas_changed = true;
                 }
             }
-            ("base", "href") => self.base = base_url(&self.doc, &self.url),
+            ("iframe" | "frame", "src" | "srcdoc") => {
+                let hidden = name == "src" && self.doc.attr(n, "srcdoc").is_some();
+                if !hidden && self.frames.is_frame(n) {
+                    self.after.push_back(After::Frame(n));
+                }
+            }
+            ("iframe" | "frame", "name") => {
+                let name = self.doc.attr(n, "name").unwrap_or("").to_string();
+                self.frames.rename(n, name);
+            }
+            ("base", "href") => self.rebase(),
             ("script", "src") if self.scripting => self.after.push_back(After::Script(n)),
             _ => {}
         }

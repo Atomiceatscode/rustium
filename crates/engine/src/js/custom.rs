@@ -73,7 +73,7 @@ pub(super) fn define_element(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     r.defs.push(d);
     let core = core(vm);
     let waiting: Vec<NodeId> = core
-        .everything_in(Document::ROOT)
+        .everything_in(core.doc.page)
         .into_iter()
         .filter(|&n| core.doc.element(n).is_some_and(|e| e.name == local && (local == name || e.attr("is") == Some(&name))))
         .collect();

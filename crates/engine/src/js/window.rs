@@ -35,7 +35,7 @@ pub(crate) struct Timers {
     pub watching: bool,
     seen: u64,
     /// When the code that is running began.
-    entered: Instant,
+    pub entered: Instant,
 }
 
 impl Default for Timers {
@@ -57,6 +57,12 @@ impl Default for Timers {
 }
 
 impl Timers {
+    pub fn stop(&mut self) {
+        self.list.clear();
+        self.frames.clear();
+        self.idle.clear();
+        self.watching = false;
+    }
     pub fn trace(&self, out: &mut Vec<Value>) {
         for t in &self.list {
             out.push(t.callback);
@@ -607,7 +613,10 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             report(vm, arg(args, 0));
             Ok(Value::Undefined)
         }),
-        M::Fn("document", 0, |vm, _, _| Ok(wrap(vm, Document::ROOT))),
+        M::Fn("document", 0, |vm, _, _| {
+            let d = page(vm);
+            Ok(wrap(vm, d))
+        }),
         M::Fn("now", 0, |vm, _, _| Ok(Value::Num(now(vm)))),
         M::Fn("userAgent", 0, |vm, _, _| string(vm, rustium_net::USER_AGENT)),
         M::Fn("copy", 1, |vm, _, args| {
@@ -665,7 +674,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let state = vm.to_uint32(arg(args, 2))?;
             let core = core(vm);
             core.url = url.clone();
-            core.base = crate::core::base_url(&core.doc, &core.url);
+            core.rebase();
             core.actions.push(Action::SetUrl { url, replace, state });
             Ok(Value::Undefined)
         }),
@@ -707,7 +716,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         }),
         M::Fn("activeElement", 0, |vm, _, _| {
             let core_ = core(vm);
-            let n = core_.focused.map(|n| event::retarget(core_, n, Some(Document::ROOT)));
+            let n = core_.focused.map(|n| event::retarget(core_, n, Some(core_.doc.page)));
             let n = n.or_else(|| core_.doc.find_html("body")).or(core_.doc.document_element());
             Ok(wrap_opt(vm, n))
         }),
@@ -844,7 +853,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         }),
         M::Fn("storage", 1, |vm, _, args| {
             let local = vm.truthy(arg(args, 0));
-            Ok(same(vm, Document::ROOT, 40 + local as u8, |vm| {
+            Ok(same(vm, page(vm), 40 + local as u8, |vm| {
                 new_exotic(vm, c::STORAGE, 0, Some(Rc::new(collection::Area { local })))
             }))
         }),
@@ -886,17 +895,18 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         // Width, height and whether an image failed.
         M::Fn("clone", 2, |vm, _, args| {
             let n = node_arg(vm, args, 0)?;
-            let n = node::clone(vm, n, vm.truthy(arg(args, 1)), Document::ROOT);
+            let n = node::clone(vm, n, vm.truthy(arg(args, 1)), page(vm));
             Ok(wrap(vm, n))
         }),
     ];
     define(vm, o, "", NATIVES, None);
+    define(vm, o, "", frames::NATIVES, None);
 }
 
 pub(super) fn install(vm: &mut Vm) {
     let global = vm.global;
     let proto = js(vm).protos[c::WINDOW as usize];
-    vm.heap[global].kind = Kind::Platform(HostObject { class: c::WINDOW, id: 0, data: None });
+    vm.heap[global].kind = Kind::Platform(HostObject { class: c::WINDOW, id: vm.realm as u64, data: None });
     vm.force_proto(global, Some(proto));
     vm.hooks.tick = Some(patience);
     const GLOBALS: &[M] = &[

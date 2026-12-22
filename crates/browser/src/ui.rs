@@ -353,7 +353,9 @@ impl App {
 
     fn receive(&mut self, reply: Reply) {
         let viewport = self.viewport();
-        let ours = |t: &Tab| t.loading == Some(reply.load) || t.load == reply.load || (t.incoming.is_some() && t.incoming_load == reply.load);
+        let ours = |t: &Tab| {
+            t.loading == Some(reply.load) || t.page.iter().chain(&t.incoming).any(|p| p.expects(reply.load))
+        };
         // Replies for pages that were left are dropped.
         let Some(i) = self.tabs.iter().position(ours) else { return };
         let env = self.env.clone();
@@ -388,7 +390,7 @@ impl App {
             }
             _ => {
                 let page = match &mut tab.incoming {
-                    Some(p) if tab.incoming_load == reply.load => Some(p),
+                    Some(p) if p.expects(reply.load) => Some(p),
                     _ => tab.page.as_mut(),
                 };
                 if let Some(p) = page {

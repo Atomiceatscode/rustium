@@ -378,7 +378,7 @@ fn add_listener(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     let top = match t {
         Target::Window => true,
         Target::Node(n) => {
-            n == Document::ROOT || core(vm).doc.document_element() == Some(n) || core(vm).doc.is_html(n, "body")
+            n == page(vm) || core(vm).doc.document_element() == Some(n) || core(vm).doc.is_html(n, "body")
         }
         Target::Object(_) => false,
     };
@@ -546,7 +546,7 @@ fn path(vm: &mut Vm, t: Target, d: &EventData, kind: &Str) -> Vec<Step> {
         }
         out.push(Step { at: Target::Node(next), target: at_target, related: related_here });
     }
-    if cur == Document::ROOT && !kind.is("load") {
+    if cur == core.doc.page && !kind.is("load") {
         let related = related.map(|r| retarget(core, r, None));
         out.push(Step { at: Target::Window, target: None, related });
     }
@@ -650,7 +650,8 @@ fn handler_function(vm: &mut Vm, at: Target, all: &Rc<Listeners>, kind: &Str) ->
     };
     let params =
         if kind.is("error") && at == Target::Window { "event,source,lineno,colno,error" } else { "event" };
-    let doc = wrap(vm, Document::ROOT);
+    let doc = page(vm);
+    let doc = wrap(vm, doc);
     let (form, el) = match at {
         Target::Node(n) => {
             let form = crate::forms::form_of(&core(vm).doc, n);

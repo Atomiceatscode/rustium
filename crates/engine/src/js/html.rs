@@ -1724,9 +1724,15 @@ pub(super) const DEFS: &[Def] = &[
         M::Attr("frameBorder", "frameborder", Text),
         M::Attr("marginHeight", "marginheight", Text),
         M::Attr("marginWidth", "marginwidth", Text),
-        M::Get("sandbox", |vm, this, _| {
+        M::GetSet("sandbox", |vm, this, _| {
             let n = html(vm, this, &["iframe"])?;
             Ok(token_list(vm, n, "sandbox", 27))
+        }, |vm, this, args| {
+            let n = html(vm, this, &["iframe"])?;
+            let v = text(vm, args, 0)?;
+            core(vm).set_attribute(n, "sandbox", &v);
+            settle(vm);
+            Ok(Value::Undefined)
         }),
     ]),
     def(c::HTML_EMBED, &[

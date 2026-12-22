@@ -278,7 +278,7 @@ function resolve(url, what = 'URL') {
   return p;
 }
 const pageParts = () => N.url(N.pageUrl());
-const origin = () => pageParts()[ORIGIN];
+const origin = () => N.origin();
 
 // ---- events and signals --------------------------------------------------
 
