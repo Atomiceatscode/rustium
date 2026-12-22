@@ -294,6 +294,8 @@ impl Client {
         let (secure, host, port) = origin;
         let bare = host.trim_start_matches('[').trim_end_matches(']');
         let mut last = io::Error::new(io::ErrorKind::NotFound, "no addresses found for the server");
+        // Names under localhost never leave this machine (RFC 6761).
+        let bare = if bare.to_ascii_lowercase().ends_with(".localhost") { "localhost" } else { bare };
         for addr in (bare, *port).to_socket_addrs()? {
             let tcp = match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
                 Ok(s) => s,

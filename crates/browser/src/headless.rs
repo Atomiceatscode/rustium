@@ -45,7 +45,7 @@ pub fn run(o: &Options) -> Result<(), String> {
             if let Some(r) = &referrer {
                 page.set_referrer(&r.to_string());
             }
-            let next = settle(&mut page, &rx, deadline, o.logging);
+            let next = settle(&mut page, &rx, deadline, o);
             match next {
                 Some(Action::Navigate { url: to, request: r, .. }) if last < 20 => {
                     page.leave();
@@ -64,7 +64,7 @@ pub fn run(o: &Options) -> Result<(), String> {
                 Ok(s) => println!("{s}"),
                 Err(e) => println!("{e}"),
             }
-            settle(&mut page, &rx, deadline.max(Instant::now() + PATIENCE), o.logging);
+            settle(&mut page, &rx, deadline.max(Instant::now() + PATIENCE), o);
         }
         if o.dump_dom {
             println!("{}", page.doc.inner_html(rustium_dom::Document::ROOT));
@@ -85,15 +85,20 @@ pub fn run(o: &Options) -> Result<(), String> {
 }
 
 /// Lets a page load and run until nothing more happens, or it goes elsewhere.
-fn settle(page: &mut Page, rx: &Receiver<Reply>, mut deadline: Instant, logging: bool) -> Option<Action> {
+fn settle(page: &mut Page, rx: &Receiver<Reply>, mut deadline: Instant, o: &Options) -> Option<Action> {
     let mut loaded = false;
     loop {
         page.tick();
         page.update();
+        let mut done = false;
         for (level, text) in page.console.drain(..) {
-            if logging {
+            done |= o.until_console.as_ref().is_some_and(|t| text.starts_with(t));
+            if o.logging {
                 eprintln!("[{level}] {text}");
             }
+        }
+        if done {
+            return None;
         }
         let next = page.actions.drain(..).find(|a| matches!(a, Action::Navigate { .. } | Action::Reload));
         if next.is_some() {
@@ -102,7 +107,9 @@ fn settle(page: &mut Page, rx: &Receiver<Reply>, mut deadline: Instant, logging:
         let now = Instant::now();
         if page.is_loaded() && !loaded {
             loaded = true;
-            deadline = deadline.min(now + PATIENCE);
+            if o.until_console.is_none() {
+                deadline = deadline.min(now + PATIENCE);
+            }
         }
         if page.is_settled(1000.0) || now >= deadline {
             return None;

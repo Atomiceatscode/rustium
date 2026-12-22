@@ -28,7 +28,8 @@ Options:
   --enable-logging              Print the page's console messages
   --disable-javascript          Do not run scripts
   --evaluate=CODE               Run a script in the loaded page, print the result
-  --full-page                   Make the screenshot as tall as the page
+  --until-console=TEXT          Stop once the page logs a message starting so
+--full-page                   Make the screenshot as tall as the page
   --version                     Print the version
   --help                        Print this text
 ";
@@ -48,6 +49,7 @@ pub struct Options {
     pub logging: bool,
     pub scripting: bool,
     pub evaluate: Vec<String>,
+    pub until_console: Option<String>,
     pub urls: Vec<Url>,
 }
 
@@ -71,6 +73,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
         logging: false,
         scripting: true,
         evaluate: Vec::new(),
+        until_console: None,
         urls: Vec::new(),
     };
     for a in args {
@@ -104,6 +107,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
             "enable-logging" => o.logging = true,
             "disable-javascript" => o.scripting = false,
             "evaluate" => o.evaluate.push(value.ok_or_else(bad)?.to_string()),
+            "until-console" => o.until_console = Some(value.ok_or_else(bad)?.to_string()),
             "version" => return Ok(Command::Print(format!("Rustium {}\n", env!("CARGO_PKG_VERSION")))),
             "help" => return Ok(Command::Print(HELP.into())),
             // Chromium ignores switches it does not know; saying so is kinder.
