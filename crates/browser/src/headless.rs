@@ -4,7 +4,7 @@ use rustium_engine::fetcher::{Fetcher, Job, Kind, LoadId, Payload, Reply};
 use rustium_engine::{Action, Page, Shared};
 use crate::Options;
 use rustium_css::Viewport;
-use rustium_net::Request;
+use rustium_net::{CacheMode, Request};
 use rustium_paint::Canvas;
 use rustium_url::Url;
 use std::sync::mpsc::{channel, Receiver};
@@ -57,7 +57,7 @@ pub fn run(o: &Options) -> Result<(), String> {
                 }
                 Some(Action::Reload) if last < 5 => {
                     url = page.url.clone();
-                    request = Request::default();
+                    request = Request { cache: CacheMode::NoCache, ..Default::default() };
                 }
                 _ => break 'pages page,
             }

@@ -117,7 +117,8 @@ impl Fetcher {
         })
     }
 
-    pub fn send(&self, job: Job) {
+    pub fn send(&self, mut job: Job) {
+        job.request.navigation = job.kind == Kind::Document;
         // Workers only stop when the program exits.
         // A blob is looked up now, as its address may stop working any time.
         let ready = (job.url.scheme == "blob").then(|| self.client.fetch(&job.url, &job.request).map_err(|e| e.to_string()));

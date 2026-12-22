@@ -6,7 +6,7 @@ use rustium_engine::{error_page, Action, Env, Key as PageKey, Modifiers, Page, S
 use crate::{parse_location, Options};
 use rustium_css::style::Cursor;
 use rustium_css::Viewport;
-use rustium_net::Request;
+use rustium_net::{CacheMode, Request};
 use rustium_paint::{Bitmap, Canvas};
 use rustium_url::Url;
 use std::num::NonZeroU32;
@@ -309,7 +309,7 @@ impl App {
     fn reload(&mut self, i: usize) {
         self.remember_scroll(i);
         if let Some(url) = self.tabs[i].url().cloned() {
-            self.load(i, url, Request::default());
+            self.load(i, url, Request { cache: CacheMode::NoCache, ..Default::default() });
         }
     }
 
