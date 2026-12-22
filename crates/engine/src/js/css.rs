@@ -302,8 +302,7 @@ pub(crate) fn computed(core: &mut Core, n: NodeId, pseudo: Option<PseudoElement>
         let zero = (rustium_css::Lp::ZERO, rustium_css::Lp::ZERO);
         let only = ComputedStyle { transform: s.transform.clone(), transform_origin: zero, ..Default::default() };
         let r = rect.map_or(rustium_paint::Rect::new(0.0, 0.0, 0.0, 0.0), |r| rustium_paint::Rect::new(0.0, 0.0, r.w(), r.h()));
-        let m = rustium_paint::transform_matrix(&only, r);
-        format!("matrix({})", m.0.map(cssom::num).join(", "))
+        rustium_paint::transform_space(&only, r).text()
     };
     if layout && matches!(name, "grid-template-columns" | "grid-template-rows") {
         if let Some(t) = track_sizes(core, n, name == "grid-template-columns") {

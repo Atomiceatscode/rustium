@@ -956,6 +956,18 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let m = s.context.borrow().state.m.0;
             Ok(Value::Obj(vm.new_array(m.iter().map(|&v| Value::Num(v as f64)).collect())))
         }),
+        // Without an argument, the filter as it was written.
+        M::Fn("canvasFilter", 2, |vm, _, args| {
+            let s = surface(vm, arg(args, 0))?;
+            if !matches!(arg(args, 1), Value::Undefined) {
+                let t = text(vm, args, 1)?;
+                if let Some(l) = rustium_css::effects::filters(&tokenize(&t), Default::default()) {
+                    s.context.borrow_mut().state.filters = Rc::new((t, l));
+                }
+            }
+            let t = s.context.borrow().state.filters.0.clone();
+            Ok(vm.new_str(if t.is_empty() { "none".into() } else { t }))
+        }),
         M::Fn("canvasSpacing", 3, |vm, _, args| {
             let s = surface(vm, arg(args, 0))?;
             let (word, v) = (vm.truthy(arg(args, 1)), number(vm, args, 2)? as f32);

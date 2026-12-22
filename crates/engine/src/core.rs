@@ -11,7 +11,7 @@ use rustium_html::{Options, Step, TreeBuilder};
 use rustium_layout::{Glyph, layout_document, Scrollbars, FontContext, Fragment, FragmentKind, PageUnits};
 use rustium_net::{decode_css, mime_essence, Request, Response};
 use rustium_paint::{
-    content_extent, hit_test, Bar, paint, transform_matrix, Bitmap, Canvas, Hit, Matrix, Rect, Resources, Scene, Scroll,
+    content_extent, hit_test, space_below, transform_space, Bar, Space, paint, Bitmap, Canvas, Hit, Rect, Resources, Scene, Scroll,
 };
 use rustium_url::Url;
 use std::cell::{Cell, RefCell};
@@ -1148,7 +1148,7 @@ impl Core {
         fn visit(
             f: &Fragment,
             (x, y): (f32, f32),
-            m: &Matrix,
+            m: &Space,
             fixed: (f32, f32),
             scroll: &HashMap<NodeId, (f32, f32)>,
             out: &mut Boxes,
@@ -1157,9 +1157,9 @@ impl Core {
                 let (x, y) = if c.fixed { (fixed.0 + c.x, fixed.1 + c.y) } else { (x + c.x, y + c.y) };
                 let is_box = !matches!(c.kind, FragmentKind::Text(_) | FragmentKind::Shape(_));
                 let r = Rect::new(x, y, c.w, c.h);
-                let inner = if is_box && c.style.is_transformed() { m.then(transform_matrix(&c.style, r)) } else { *m };
+                let inner = if is_box && c.style.is_transformed() { m.then(transform_space(&c.style, r)) } else { *m };
                 if let Some(n) = c.node.filter(|_| is_box) {
-                    let (rect, empty) = (r.map(&inner), c.is_empty_inline());
+                    let (rect, empty) = (inner.projection().bounds(&r), c.is_empty_inline());
                     let side = |i: usize| c.style.border(i) + c.padding[i];
                     let content = (rect.x0 + side(3), rect.x1 - side(1));
                     match out.get_mut(&n) {
@@ -1169,12 +1169,13 @@ impl Core {
                     }
                 }
                 let scrolled = c.node.filter(|_| is_box).and_then(|n| scroll.get(&n)).copied().unwrap_or_default();
-                visit(c, (x - scrolled.0, y - scrolled.1), &inner, fixed, scroll, out);
+                let below = if is_box && inner != Space::IDENTITY || !c.style.raw.is_empty() { space_below(&c.style, &r, inner) } else { inner };
+                visit(c, (x - scrolled.0, y - scrolled.1), &below, fixed, scroll, out);
             }
         }
         let mut found = HashMap::new();
         if let Some(l) = &self.layout {
-            visit(l, (0.0, 0.0), &Matrix::IDENTITY, self.scroll.page, &self.scroll.elements, &mut found);
+            visit(l, (0.0, 0.0), &Space::IDENTITY, self.scroll.page, &self.scroll.elements, &mut found);
         }
         // Blocks inside an inline element belong to its area, along with the
         // rest of the line they interrupt.

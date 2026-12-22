@@ -5,6 +5,7 @@ use crate::bitmap::{Bitmap, GradientPaint, GradientShape, ImagePaint};
 use crate::blend::{composite, Operator};
 use crate::canvas::{premultiply, Bounds, Canvas, Clip, Matrix, Paint, Path, PathBuilder, Pixel, Rect};
 use crate::svg::{arc_density, Line, Outline, Stroke};
+use rustium_css::effects::Filter;
 use rustium_css::style::{ColorStop, TextStyle};
 use rustium_css::Color;
 use rustium_layout::{FontContext, FontMetrics};
@@ -75,6 +76,8 @@ pub struct State {
     pub text: Rc<TextStyle>,
     pub align: Align,
     pub baseline: Baseline,
+    /// The filters, and how they were written.
+    pub filters: Rc<(String, Vec<Filter>)>,
 }
 
 /// Scales the alpha of another paint.
@@ -284,6 +287,7 @@ impl Context2d {
             text,
             align: Align::Start,
             baseline: Baseline::Alphabetic,
+            filters: Rc::default(),
         };
         let mut c = Context2d { canvas, state, stack: Vec::new(), path: Path2d::default(), clean: true, opaque };
         c.erase();
@@ -360,15 +364,17 @@ impl Context2d {
             None => paint,
         };
         let has_shadow = s.shadow_color.a > 0 && (s.shadow_blur > 0.0 || s.shadow_offset != (0.0, 0.0));
-        if s.operator == Operator::SourceOver && !has_shadow {
+        let filters = &s.filters.1;
+        if s.operator == Operator::SourceOver && !has_shadow && filters.is_empty() {
             return step(&mut self.canvas, paint, &s.clip);
         }
         let all = self.canvas.bounds();
         // Shadows can fall into view from outside of it.
-        let reach = if has_shadow { (s.shadow_blur * 1.5 + s.shadow_offset.0.abs().max(s.shadow_offset.1.abs())).min(4096.0) as i32 + 2 } else { 0 };
+        let reach = if has_shadow { (s.shadow_blur * 1.5 + s.shadow_offset.0.abs().max(s.shadow_offset.1.abs())).min(4096.0) as i32 + 2 } else { 0 } + crate::effects::reach(filters, 1.0);
         let around = Bounds { x0: all.x0 - reach, y0: all.y0 - reach, x1: all.x1 + reach, y1: all.y1 + reach };
         let mut layer = Canvas::layer(&around);
         step(&mut layer, paint, &Clip::new(around));
+        crate::effects::filter(&mut layer, filters, 1.0, Color::BLACK);
         if has_shadow {
             let mask = layer.alpha_mask().blurred(s.shadow_blur / 2.0);
             let mut shade = Canvas::layer(&all);

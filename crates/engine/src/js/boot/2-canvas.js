@@ -207,7 +207,7 @@ class TextMetrics { constructor(key) { secret(key); } }
 expose('TextMetrics', TextMetrics);
 
 const canvasOf = new WeakMap(), contextOf = new WeakMap(), canvasExtras = new WeakMap();
-const extras = (c) => { let e = canvasExtras.get(c); if (!e) canvasExtras.set(c, e = { letterSpacing: '0px', wordSpacing: '0px', filter: 'none', fontKerning: 'auto', fontStretch: 'normal', fontVariantCaps: 'normal', textRendering: 'auto', lang: 'inherit', imageSmoothingQuality: 'low' }); return e; };
+const extras = (c) => { let e = canvasExtras.get(c); if (!e) canvasExtras.set(c, e = { letterSpacing: '0px', wordSpacing: '0px', fontKerning: 'auto', fontStretch: 'normal', fontVariantCaps: 'normal', textRendering: 'auto', lang: 'inherit', imageSmoothingQuality: 'low' }); return e; };
 const contextMembers = {
   get canvas() { return canvasOf.get(this); },
   getContextAttributes() { return { alpha: true, colorSpace: 'srgb', desynchronized: false, willReadFrequently: false }; },
@@ -242,12 +242,14 @@ const contextMembers = {
     if (dh < 0) { dy += dh; dh = -dh; }
     N.canvasWrite(this, b, w, h, x | 0, y | 0, dx, dy, dw, dh);
   },
+  get filter() { return N.canvasFilter(this); },
+  set filter(v) { N.canvasFilter(this, `${v}`); },
   get letterSpacing() { return extras(this).letterSpacing; },
   set letterSpacing(v) { const n = /^(-?[\d.]+)px$/.exec(`${v}`.trim()); if (n) { extras(this).letterSpacing = `${v}`; N.canvasSpacing(this, false, Number(n[1])); } },
   get wordSpacing() { return extras(this).wordSpacing; },
   set wordSpacing(v) { const n = /^(-?[\d.]+)px$/.exec(`${v}`.trim()); if (n) { extras(this).wordSpacing = `${v}`; N.canvasSpacing(this, true, Number(n[1])); } },
 };
-for (const [n, l] of Object.entries({ fontKerning: ['auto', 'normal', 'none'], fontStretch: null, fontVariantCaps: null, textRendering: null, lang: null, imageSmoothingQuality: ['low', 'medium', 'high'], filter: null }))
+for (const [n, l] of Object.entries({ fontKerning: ['auto', 'normal', 'none'], fontStretch: null, fontVariantCaps: null, textRendering: null, lang: null, imageSmoothingQuality: ['low', 'medium', 'high'] }))
   Object.defineProperty(contextMembers, n, { get() { return extras(this)[n]; }, set(v) { v = `${v}`; if (!l || l.includes(v)) extras(this)[n] = v; }, enumerable: true, configurable: true });
 for (const c of ['CanvasRenderingContext2D', 'OffscreenCanvasRenderingContext2D']) extend(global[c].prototype, contextMembers);
 // The context for windows without an element has the same members.

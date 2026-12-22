@@ -530,6 +530,11 @@ impl Clip {
         self.bounds.is_empty()
     }
 
+    /// Whether only the bounds matter.
+    pub fn is_plain(&self) -> bool {
+        self.shapes.is_empty()
+    }
+
     pub fn intersect(&self, r: &Rect, radii: &[(f32, f32); 4], m: &Matrix) -> Clip {
         let mut c = self.clone();
         let mapped = r.map(m);

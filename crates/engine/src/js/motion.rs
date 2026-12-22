@@ -310,7 +310,7 @@ fn frames(vm: &mut Vm, id: u32) -> Res {
             for (at, s) in [(0.0, from), (1.0, to)] {
                 let v = cssom::computed(&s, &property, None, &|| {
                     let r = rustium_paint::Rect::new(0.0, 0.0, 0.0, 0.0);
-                    format!("matrix({})", rustium_paint::transform_matrix(&s, r).0.map(cssom::num).join(", "))
+                    rustium_paint::transform_space(&s, r).text()
                 });
                 let mut l = vec![Value::Num(at), Value::Num(at)];
                 for s in ["linear".to_string(), "auto".into(), property.to_string(), v] {

@@ -52,7 +52,7 @@ def tests():
 
 def picture(page, name):
     out = os.path.join(folder.name, name)
-    command = [args.exe, "--headless", "--hide-scrollbars", "--window-size=800,600", "--timeout=10000",
+    command = [args.exe, "--headless", "--hide-scrollbars", "--reftest", "--window-size=800,600", "--timeout=10000",
                f"--screenshot={out}", args.http + page]
     subprocess.run(command, capture_output=True, timeout=40)
     image = Image.open(out).convert("RGB")

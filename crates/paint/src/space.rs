@@ -61,10 +61,32 @@ impl Space {
         let m = &self.0;
         [2, 3, 6, 7, 8, 9, 11, 14].iter().all(|&i| m[i] == 0.0) && m[10] == 1.0 && m[15] == 1.0
     }
+    /// As `getComputedStyle()` shows it.
+    pub fn text(&self) -> String {
+        let m = &self.0;
+        let list = |v: &[f32]| v.iter().map(|&v| rustium_css::cssom::num(v)).collect::<Vec<_>>().join(", ");
+        if self.is_flat() {
+            format!("matrix({})", list(&[m[0], m[1], m[4], m[5], m[12], m[13]]))
+        } else {
+            format!("matrix3d({})", list(m))
+        }
+    }
     /// What happens to the plane of the page, without its depth.
     pub fn projection(&self) -> Projection {
         let m = &self.0;
         Projection([m[0], m[4], m[12], m[1], m[5], m[13], m[3], m[7], m[15]])
+    }
+    /// Whether the viewer sees the plane from behind.
+    pub fn shows_back(&self) -> bool {
+        invert(&self.0).is_some_and(|m| m[10] < 0.0)
+    }
+    /// The same without depth, as for a parent that is flat.
+    pub fn flat(mut self) -> Space {
+        for i in [2, 6, 8, 9, 11, 14] {
+            self.0[i] = 0.0;
+        }
+        self.0[10] = 1.0;
+        self
     }
     /// The depth at which a point of the plane ends up.
     pub fn depth(&self, x: f32, y: f32) -> f32 {
@@ -90,6 +112,10 @@ impl Projection {
             return None;
         }
         Some(Matrix([m[0], m[3], m[1], m[4], m[2], m[5]].map(|v| v / m[8])))
+    }
+    pub fn space(&self) -> Space {
+        let m = &self.0;
+        Space([m[0], m[3], 0.0, m[6], m[1], m[4], 0.0, m[7], 0.0, 0.0, 1.0, 0.0, m[2], m[5], 0.0, m[8]])
     }
     pub fn apply(&self, x: f32, y: f32) -> (f32, f32, f32) {
         let m = &self.0;
@@ -176,6 +202,12 @@ pub fn warp(to: &mut Canvas, layer: &Canvas, p: &Projection, clip: &Clip) {
         }
     }
     crate::effects::place(to, &out, 1.0, crate::Operator::SourceOver, clip);
+}
+
+/// The space of the children of a box that itself is in `own`.
+pub fn space_below(s: &ComputedStyle, r: &Rect, own: Space) -> Space {
+    let own = if s.preserves_3d() { own } else { own.flat() };
+    crate::effects::perspective(s, r).map_or(own, |p| own.then(p))
 }
 
 /// The combined transform of a box, about its transform origin.
@@ -342,16 +374,15 @@ fn mix(a: &Space, b: &Space, p: f32) -> Space {
     let t = three(x.translate, y.translate);
     out = out.then(Space::translate(t[0], t[1], t[2]));
     let [a, b, c, w] = q;
-    // The quaternion's sign convention follows the rows used above.
     let mut r = Space::IDENTITY;
     r.0[0] = 1.0 - 2.0 * (b * b + c * c);
-    r.0[1] = 2.0 * (a * b - c * w);
-    r.0[2] = 2.0 * (a * c + b * w);
-    r.0[4] = 2.0 * (a * b + c * w);
+    r.0[1] = 2.0 * (a * b + c * w);
+    r.0[2] = 2.0 * (a * c - b * w);
+    r.0[4] = 2.0 * (a * b - c * w);
     r.0[5] = 1.0 - 2.0 * (a * a + c * c);
-    r.0[6] = 2.0 * (b * c - a * w);
-    r.0[8] = 2.0 * (a * c - b * w);
-    r.0[9] = 2.0 * (b * c + a * w);
+    r.0[6] = 2.0 * (b * c + a * w);
+    r.0[8] = 2.0 * (a * c + b * w);
+    r.0[9] = 2.0 * (b * c - a * w);
     r.0[10] = 1.0 - 2.0 * (a * a + b * b);
     out = out.then(r);
     let k = three(x.skew, y.skew);

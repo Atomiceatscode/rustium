@@ -91,6 +91,7 @@ pub fn run(o: &Options) -> Result<(), String> {
 fn settle(page: &mut Page, rx: &Receiver<Reply>, mut deadline: Instant, o: &Options) -> Option<Action> {
     let mut loaded = false;
     let mut heard = Instant::now();
+    let mut told = false;
     loop {
         page.tick();
         page.update();
@@ -111,7 +112,7 @@ fn settle(page: &mut Page, rx: &Receiver<Reply>, mut deadline: Instant, o: &Opti
         let now = Instant::now();
         if page.is_loaded() && !loaded {
             loaded = true;
-            if o.until_console.is_none() {
+            if o.until_console.is_none() && !o.reftest {
                 deadline = deadline.min(now + PATIENCE);
             }
         }
@@ -119,7 +120,15 @@ fn settle(page: &mut Page, rx: &Receiver<Reply>, mut deadline: Instant, o: &Opti
         let quiet = heard + Duration::from_millis(400);
         let listening = page.is_listening() && now < quiet;
         let settled = !listening && page.is_settled(1000.0) && (o.until_console.is_none() || page.next_wake().is_none() && !page.is_listening());
-        if settled || now >= deadline {
+        let root = page.doc.document_element().filter(|_| o.reftest);
+        let class = root.and_then(|r| page.doc.attr(r, "class")).unwrap_or_default();
+        let held = class.split_ascii_whitespace().any(|c| c == "reftest-wait");
+        if settled && held && !told {
+            told = true;
+            drop(page.evaluate("document.documentElement.dispatchEvent(new Event('TestRendered', { bubbles: true })), 0"));
+            continue;
+        }
+        if settled && !held || now >= deadline {
             return None;
         }
         let until = page.next_wake().map_or(deadline, |w| w.min(deadline));

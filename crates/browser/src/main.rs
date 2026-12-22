@@ -29,7 +29,8 @@ Options:
   --disable-javascript          Do not run scripts
   --evaluate=CODE               Run a script in the loaded page, print the result
   --until-console=TEXT          Stop once the page logs a message starting so
---full-page                   Make the screenshot as tall as the page
+  --reftest                     Wait while the root element has the class reftest-wait
+  --full-page                   Make the screenshot as tall as the page
   --version                     Print the version
   --help                        Print this text
 ";
@@ -46,6 +47,7 @@ pub struct Options {
     pub hide_scrollbars: bool,
     pub timeout_ms: u64,
     pub full_page: bool,
+    pub reftest: bool,
     pub logging: bool,
     pub scripting: bool,
     pub evaluate: Vec<String>,
@@ -70,6 +72,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
         hide_scrollbars: false,
         timeout_ms: 30_000,
         full_page: false,
+        reftest: false,
         logging: false,
         scripting: true,
         evaluate: Vec::new(),
@@ -103,6 +106,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
             "timeout" => o.timeout_ms = value.and_then(|v| v.parse().ok()).ok_or_else(bad)?,
             "force-dark-mode" => o.dark = true,
             "hide-scrollbars" => o.hide_scrollbars = true,
+            "reftest" => o.reftest = true,
             "full-page" => o.full_page = true,
             "enable-logging" => o.logging = true,
             "disable-javascript" => o.scripting = false,

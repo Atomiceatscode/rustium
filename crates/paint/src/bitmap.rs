@@ -141,37 +141,51 @@ pub enum GradientShape {
 pub struct GradientPaint {
     shape: GradientShape,
     inverse: Matrix,
-    table: Vec<Pixel>,
+    /// Colours along the line, premultiplied, from 0 to 255.
+    ramp: Vec<(f32, [f32; 4])>,
+    /// The colours at both ends of equal parts of the range, or `None` where
+    /// there is a stop in between.
+    table: Vec<Option<[[f32; 4]; 2]>>,
     range: (f32, f32),
     repeating: bool,
 }
+
+const PARTS: usize = 256;
 
 impl GradientPaint {
     /// `inverse` maps device pixels to a space where the gradient runs from
     /// 0 to 1; `length` is its size in CSS pixels.
     pub fn new(shape: GradientShape, inverse: Matrix, stops: &[ColorStop], length: f32, repeating: bool) -> Self {
-        let stops = resolve_stops(stops, length);
-        let range = (stops[0].0, stops[stops.len() - 1].0);
-        const N: usize = 512;
-        let mut table = Vec::with_capacity(N);
-        let mut i = 0;
-        for k in 0..N {
-            let t = range.0 + (range.1 - range.0) * k as f32 / (N - 1) as f32;
-            while i + 2 < stops.len() && t > stops[i + 1].0 {
-                i += 1;
-            }
-            let ((t0, a), (t1, b)) = (stops[i], stops[i + 1]);
-            let f = if t1 > t0 { ((t - t0) / (t1 - t0)).clamp(0.0, 1.0) } else { 1.0 };
-            // Colours interpolate premultiplied.
-            let (a, b) = (premultiply(a), premultiply(b));
-            let mut p = [0; 4];
-            for c in 0..4 {
-                p[c] = (a[c] as f32 + (b[c] as f32 - a[c] as f32) * f + 0.5) as u8;
-            }
-            table.push(p);
-        }
-        GradientPaint { shape, inverse, table, range, repeating }
+        let ramp = resolve_stops(stops, length).into_iter().map(|(t, c)| (t, rustium_css::gradient::tint(c)));
+        GradientPaint::from_ramp(shape, inverse, ramp.collect(), repeating)
     }
+
+    /// The colours are premultiplied, from 0 to 1.
+    pub fn from_ramp(shape: GradientShape, inverse: Matrix, ramp: Vec<(f32, [f32; 4])>, repeating: bool) -> Self {
+        let ramp: Vec<_> = ramp.into_iter().map(|(t, c)| (t, c.map(|v| v * 255.0))).collect();
+        let range = (ramp[0].0, ramp[ramp.len() - 1].0);
+        let at = |k: usize| range.0 + (range.1 - range.0) * k as f32 / PARTS as f32;
+        let table = (0..PARTS)
+            .map(|k| {
+                let (a, b) = (at(k), at(k + 1));
+                let clear = !ramp.iter().any(|s| s.0 > a && s.0 < b) && b > a;
+                // Just inside, for stops on the border.
+                let e = (b - a) * 1e-3;
+                clear.then(|| [color_at(&ramp, a + e), color_at(&ramp, b - e)])
+            })
+            .collect();
+        GradientPaint { shape, inverse, ramp, table, range, repeating }
+    }
+}
+
+fn color_at(ramp: &[(f32, [f32; 4])], t: f32) -> [f32; 4] {
+    let i = ramp.partition_point(|s| s.0 <= t);
+    if i == 0 {
+        return ramp[0].1;
+    }
+    let (a, Some(b)) = (&ramp[i - 1], ramp.get(i)) else { return ramp[i - 1].1 };
+    let f = (t - a.0) / (b.0 - a.0);
+    std::array::from_fn(|k| a.1[k] + (b.1[k] - a.1[k]) * f)
 }
 
 /// Fills in missing stop positions and makes them non-decreasing
@@ -248,7 +262,17 @@ impl Paint for GradientPaint {
         } else {
             1.0
         };
-        self.table[(f * (self.table.len() - 1) as f32 + 0.5) as usize]
+        let place = f * PARTS as f32;
+        let k = (place as usize).min(PARTS - 1);
+        let c = match &self.table[k] {
+            Some([p, q]) if b > a => {
+                let f = place - k as f32;
+                std::array::from_fn(|i| p[i] + (q[i] - p[i]) * f)
+            }
+            _ if b > a => color_at(&self.ramp, a + (b - a) * f),
+            _ => self.ramp[if f < 1.0 { 0 } else { self.ramp.len() - 1 }].1,
+        };
+        c.map(|v| (v + 0.5) as u8)
     }
 }
 

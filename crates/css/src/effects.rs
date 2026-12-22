@@ -721,6 +721,21 @@ impl ComputedStyle {
     pub fn backdrop_filters(&self) -> Vec<Filter> {
         if self.raw.is_empty() { Vec::new() } else { self.filter_list("backdrop-filter") }
     }
+    /// The edges given to `clip`, from the top left corner; it only applies to
+    /// boxes that are positioned absolutely.
+    pub fn clip_rect(&self) -> Option<[Option<f32>; 4]> {
+        if self.raw.is_empty() || !self.is_out_of_flow() {
+            return None;
+        }
+        let mut c = Cur::new(self.raw("clip")?, Units::default());
+        let mut a = c.enter()?;
+        let mut out = [None; 4];
+        for v in &mut out {
+            a.eat(&Token::Comma);
+            *v = if a.eat_ident("auto") { None } else { Some(a.length()?) };
+        }
+        Some(out)
+    }
     pub fn clip_path(&self) -> Option<ClipPath> {
         if self.raw.is_empty() { None } else { clip_path(self.raw("clip-path")?, Units::default()) }
     }
@@ -767,6 +782,14 @@ impl ComputedStyle {
             ]),
             _ => false,
         })
+    }
+    /// Whether filters for the backdrop only see what is inside.
+    pub fn is_backdrop_root(&self) -> bool {
+        const PROPERTIES: [&str; 5] = ["filter", "backdrop-filter", "clip-path", "mix-blend-mode", "mask"];
+        self.opacity < 1.0
+            || self.mask.has_image()
+            || PROPERTIES.iter().any(|p| self.raw(p).is_some())
+            || self.raw("will-change").is_some_and(|v| has(v, &["opacity"]) || has(v, &PROPERTIES))
     }
     /// Whether fixed boxes inside are placed relative to this one.
     pub fn holds_fixed(&self) -> bool {
