@@ -84,6 +84,56 @@ impl Storage {
     }
 }
 
+/// The text of a document that is about to be parsed.
+pub struct Markup {
+    pub text: String,
+    pub mime: String,
+    pub charset: &'static str,
+}
+
+impl Markup {
+    pub fn html(text: impl Into<String>) -> Markup {
+        Markup { text: text.into(), mime: "text/html".into(), charset: "UTF-8" }
+    }
+    fn is_xml(&self) -> bool {
+        is_xml(&self.mime)
+    }
+}
+pub(crate) fn is_xml(mime: &str) -> bool {
+    matches!(mime, "text/xml" | "application/xml") || mime.ends_with("+xml")
+}
+
+/// What is known about a document besides its nodes.
+#[derive(Clone)]
+pub(crate) struct DocInfo {
+    pub mime: String,
+    pub charset: &'static str,
+    /// Its address, if it is not the one that is shown.
+    pub url: Option<String>,
+    pub quirks: bool,
+}
+
+impl Default for DocInfo {
+    fn default() -> DocInfo {
+        DocInfo { mime: "text/html".into(), charset: "UTF-8", url: None, quirks: false }
+    }
+}
+
+pub(crate) enum Parser {
+    Html(Box<TreeBuilder>),
+    Xml(Box<rustium_html::xml::Feed>),
+}
+
+impl Parser {
+    /// What HTML is read from, which scripts can add to.
+    pub fn input(&mut self) -> Option<&mut rustium_html::tokenizer::Tokenizer> {
+        match self {
+            Parser::Html(p) => Some(p.input()),
+            Parser::Xml(_) => None,
+        }
+    }
+}
+
 /// How much work is needed before the next frame.
 #[derive(Clone, Copy, PartialEq, PartialOrd, Debug)]
 pub(crate) enum Dirty {
@@ -172,7 +222,7 @@ pub struct Core {
     /// The document node and its mode while another realm is current.
     pub(crate) view: (NodeId, rustium_dom::QuirksMode),
     pub(crate) load: LoadId,
-    pub(crate) parser: Option<Box<TreeBuilder>>,
+    pub(crate) parser: Option<Parser>,
     /// Scripts run on this page.
     pub(crate) scripting: bool,
     pub(crate) slots: Vec<Slot>,
@@ -217,7 +267,9 @@ pub struct Core {
     pub(crate) iterators: Vec<Weak<LiveIterator>>,
     /// The documents of nodes outside any tree, where that is not the page's.
     pub(crate) owners: HashMap<NodeId, NodeId>,
-    pub(crate) xml_documents: HashSet<NodeId>,
+    pub(crate) documents: HashMap<NodeId, DocInfo>,
+    /// About the document that is parsed.
+    info: DocInfo,
     /// Scripts that have run or must never run.
     pub(crate) started: HashSet<NodeId>,
     /// Shadow roots that came with the markup.
@@ -235,7 +287,16 @@ pub struct Core {
 }
 
 impl Core {
-    pub(crate) fn new(load: LoadId, url: &Url, html: &str, scripting: bool, viewport: Viewport, env: &Env) -> Core {
+    pub(crate) fn new(load: LoadId, url: &Url, markup: &Markup, scripting: bool, viewport: Viewport, env: &Env) -> Core {
+        let parser = if markup.is_xml() {
+            let (mut doc, error) = rustium_html::xml::parse_partially(&markup.text);
+            if let Some(e) = error {
+                add_parse_error(&mut doc, &e);
+            }
+            Parser::Xml(Box::new(rustium_html::xml::Feed::new(doc)))
+        } else {
+            Parser::Html(Box::new(TreeBuilder::new(&markup.text, &Options { scripting, shadow_roots: true })))
+        };
         let mut c = Core {
             env: env.clone(),
             url: url.clone(),
@@ -247,7 +308,7 @@ impl Core {
             frames: Default::default(),
             view: (Document::ROOT, rustium_dom::QuirksMode::NoQuirks),
             load,
-            parser: Some(Box::new(TreeBuilder::new(html, &Options { scripting, shadow_roots: true }))),
+            parser: Some(parser),
             scripting,
             slots: Vec::new(),
             sheet_of: HashMap::new(),
@@ -281,7 +342,8 @@ impl Core {
             ranges: Vec::new(),
             iterators: Vec::new(),
             owners: HashMap::new(),
-            xml_documents: HashSet::new(),
+            documents: HashMap::new(),
+            info: DocInfo { mime: markup.mime.clone(), charset: markup.charset, url: None, quirks: false },
             started: HashSet::new(),
             declared_shadows: HashSet::new(),
             js: Default::default(),
@@ -291,8 +353,8 @@ impl Core {
             referrer: String::new(),
             pointer: Default::default(),
         };
-        if scripting {
-            c.preload(html);
+        if scripting && !markup.is_xml() {
+            c.preload(&markup.text);
         }
         c
     }
@@ -303,7 +365,13 @@ impl Core {
     pub(crate) fn parse(&mut self) -> Option<Step> {
         let mut p = self.parser.take()?;
         let first = self.doc.len();
-        let step = p.resume(&mut self.doc);
+        if self.doc.children(self.doc.page).is_empty() {
+            self.documents.insert(self.doc.page, self.info.clone());
+        }
+        let step = match &mut p {
+            Parser::Html(p) => p.resume(&mut self.doc),
+            Parser::Xml(p) => p.resume(&mut self.doc),
+        };
         self.parser = Some(p);
         for i in first..self.doc.len() {
             let n = NodeId(i as u32);
@@ -555,6 +623,9 @@ impl Core {
         all.borrow_mut().entry(key).or_default().clone()
     }
 
+    pub(crate) fn is_xml(&self, document: NodeId) -> bool {
+        self.documents.get(&document).is_some_and(|d| is_xml(&d.mime))
+    }
     /// Works out the base URL again.
     pub(crate) fn rebase(&mut self) {
         self.base = base_url(&self.doc, self.fallback_base.as_ref().unwrap_or(&self.url), &self.url);
@@ -988,6 +1059,42 @@ pub(crate) fn find_fragment(f: &Fragment, n: NodeId, x: f32, y: f32) -> Option<(
         return Some((f, x, y));
     }
     f.children.iter().find_map(|c| find_fragment(c, n, x, y))
+}
+
+/// Shows what is wrong with an XML document at its start.
+fn add_parse_error(doc: &mut Document, error: &str) {
+    let ns = rustium_dom::Namespace::Html;
+    let e = doc.create_element(ns, "parsererror", vec![rustium_dom::Attribute::new(
+        "style",
+        "display: block; white-space: pre; border: 2px solid #c77; padding: 0 1em 0 1em; margin: 1em; background-color: #fdd; color: black",
+    )]);
+    let parts = [
+        ("h3", "", "This page contains the following errors:"),
+        ("div", "font-family:monospace;font-size:12px", error),
+        ("h3", "", "Below is a rendering of the page up to the first error."),
+    ];
+    for (name, style, text) in parts {
+        let attrs = if style.is_empty() { Vec::new() } else { vec![rustium_dom::Attribute::new("style", style)] };
+        let part = doc.create_element(ns, name, attrs);
+        let t = doc.create(rustium_dom::NodeData::Text(text.into()));
+        doc.append(part, t);
+        doc.append(e, part);
+    }
+    match doc.document_element() {
+        Some(root) => {
+            let body = doc.children(root).iter().copied().find(|&n| doc.is_html(n, "body"));
+            let at = body.unwrap_or(root);
+            let first = doc.children(at).first().copied();
+            doc.insert(at, e, first);
+        }
+        None => {
+            let root = doc.create_element(ns, "html", Vec::new());
+            let body = doc.create_element(ns, "body", Vec::new());
+            doc.append(body, e);
+            doc.append(root, body);
+            doc.append(Document::ROOT, root);
+        }
+    }
 }
 
 /// The base URL that a document asks for, or its own address.

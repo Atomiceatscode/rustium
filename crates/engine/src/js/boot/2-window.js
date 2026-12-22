@@ -1299,14 +1299,15 @@ class DOMParser {
   parseFromString(text, type) {
     need(arguments, 2, 'parseFromString', 'DOMParser');
     type = `${type}`;
-    if (type === 'text/html') return N.parseHTML(text);
+    const done = (d) => { N.documentUrl(d, N.pageUrl()); return d; };
+    if (type === 'text/html') return done(N.parseHTML(text));
     if (!['text/xml', 'application/xml', 'application/xhtml+xml', 'image/svg+xml'].includes(type))
       throw new TypeError(`Failed to execute 'parseFromString' on 'DOMParser': The provided value '${type}' is not a valid enum value of type SupportedType.`);
-    const d = N.parseXML(text);
-    if (typeof d !== 'string') return d;
-    const e = N.parseXML('<html xmlns="http://www.w3.org/1999/xhtml"><body><parsererror style="display: block; white-space: pre; border: 2px solid #c77; padding: 0 1em 0 1em; margin: 1em; background-color: #fdd; color: black"><h3>This page contains the following errors:</h3><div style="font-family:monospace;font-size:12px"></div><h3>Below is a rendering of the page up to the first error.</h3></parsererror></body></html>');
+    const d = N.parseXML(text, type);
+    if (typeof d !== 'string') return done(d);
+    const e = N.parseXML('<html xmlns="http://www.w3.org/1999/xhtml"><body><parsererror style="display: block; white-space: pre; border: 2px solid #c77; padding: 0 1em 0 1em; margin: 1em; background-color: #fdd; color: black"><h3>This page contains the following errors:</h3><div style="font-family:monospace;font-size:12px"></div><h3>Below is a rendering of the page up to the first error.</h3></parsererror></body></html>', type);
     e.querySelector('div').textContent = d;
-    return e;
+    return done(e);
   }
 }
 expose('DOMParser', DOMParser);

@@ -18,7 +18,7 @@ fill(Document, {
   get readyState() { return isPage(this) ? N.readyState() : 'complete'; },
   get currentScript() { return isPage(this) ? N.currentScript() : null; },
   get referrer() { return isPage(this) ? N.referrer() : ''; },
-  get URL() { return isPage(this) ? N.pageUrl() : 'about:blank'; },
+  get URL() { return isPage(this) ? N.pageUrl() : N.documentUrl(this) ?? 'about:blank'; },
   get documentURI() { return this.URL; },
   get domain() { return isPage(this) ? pageParts()[HOSTNAME] : ''; }, set domain(v) {},
   get lastModified() {

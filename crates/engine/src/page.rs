@@ -1,6 +1,6 @@
 //! Pages as the browser sees them.
 
-use crate::core::{Core, Env, Task};
+use crate::core::{is_xml, Core, Env, Markup, Task};
 use crate::fetcher::{Kind, LoadId, Reply};
 use crate::interact::{self, Key, Modifiers};
 use crate::{js, script};
@@ -9,7 +9,7 @@ use rustium_css::Viewport;
 use rustium_html::Step;
 use rustium_js::vm::Vm;
 use rustium_paint::Canvas;
-use rustium_net::{decode_html, mime_essence, Response};
+use rustium_net::{decode_html, decode_xml, mime_essence, Response};
 use rustium_url::Url;
 use std::ops::{Deref, DerefMut};
 use std::time::Instant;
@@ -47,9 +47,12 @@ impl DerefMut for Page {
 impl Page {
     /// Starts to show a response. What scripts there are run in `tick`.
     pub fn new(load: LoadId, r: &Response, viewport: Viewport, env: &Env) -> Page {
-        Page::web(load, &r.url, &to_html(r), viewport, env)
+        Page::with(load, &r.url, &to_markup(r), viewport, env)
     }
     pub fn web(load: LoadId, url: &Url, html: &str, viewport: Viewport, env: &Env) -> Page {
+        Page::with(load, url, &Markup::html(html), viewport, env)
+    }
+    fn with(load: LoadId, url: &Url, html: &Markup, viewport: Viewport, env: &Env) -> Page {
         let core = Core::new(load, url, html, env.scripting.get(), viewport, env);
         let mut vm = Box::new(Vm::new());
         // Threads that run pages have large stacks.
@@ -60,7 +63,7 @@ impl Page {
     }
     /// A complete page of the browser's own interface.
     pub fn plain(url: &Url, html: &str, viewport: Viewport, env: &Env) -> Page {
-        let mut core = Box::new(Core::new(LoadId(0), url, html, false, viewport, env));
+        let mut core = Box::new(Core::new(LoadId(0), url, &Markup::html(html), false, viewport, env));
         while matches!(core.parse(), Some(Step::Script(_))) {}
         core.tasks.clear();
         Page { inner: Inner::Plain(core) }
@@ -332,25 +335,30 @@ fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;")
 }
 
-/// Produces the HTML shown for a response, wrapping anything that is not HTML.
-pub(crate) fn to_html(r: &Response) -> String {
+/// The document shown for a response, made up for anything that is not one.
+pub(crate) fn to_markup(r: &Response) -> Markup {
     let start = &r.body[..r.body.len().min(512)];
     let mime = mime_essence(r.content_type());
     let looks_like_html = || String::from_utf8_lossy(start).trim_start_matches(['\u{feff}', ' ', '\n', '\r', '\t']).starts_with('<');
     let url = escape(&r.url.to_string());
-    match mime.as_str() {
-        "text/html" | "application/xhtml+xml" => decode_html(&r.body, r.content_type()),
-        "" if looks_like_html() => decode_html(&r.body, ""),
+    let decoded = |(text, charset)| Markup { text, mime: mime.clone(), charset };
+    let html = match mime.as_str() {
+        m if is_xml(m) => return decoded(decode_xml(&r.body, r.content_type())),
+        "text/html" => return decoded(decode_html(&r.body, r.content_type())),
+        "" if looks_like_html() => return Markup { mime: "text/html".into(), ..decoded(decode_html(&r.body, "")) },
         m if m.starts_with("image/") => format!(
             "<!doctype html><title>{url}</title><body style=\"margin:0;min-height:100vh;display:grid;place-items:center;background:#0e0e0e\">\
              <img src=\"{url}\" style=\"max-width:100%;max-height:100vh\">"
         ),
         m if m.starts_with("text/") || m.is_empty() || m.contains("json") || m.contains("javascript") || m.contains("xml") => {
-            let text = escape(&decode_html(&r.body, r.content_type()));
-            format!("<!doctype html><title>{url}</title><pre style=\"white-space:pre-wrap;overflow-wrap:anywhere\">\n{text}</pre>")
+            let (text, charset) = decode_html(&r.body, r.content_type());
+            let text = escape(&text);
+            let text = format!("<!doctype html><title>{url}</title><pre style=\"white-space:pre-wrap;overflow-wrap:anywhere\">\n{text}</pre>");
+            return Markup { text, mime: if m.is_empty() { "text/plain".into() } else { mime.clone() }, charset };
         }
         m => message_page("This file can't be displayed", &format!("Files of type {} are not supported yet.", escape(m))),
-    }
+    };
+    Markup::html(html)
 }
 
 /// A plain page with a heading and an explanation.

@@ -117,7 +117,7 @@ fn run(client: &Client, job: &Job) -> Result<Payload, String> {
 pub fn decode_image(bytes: &[u8], content_type: &str) -> Option<Bitmap> {
     let start = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]);
     if mime_essence(content_type) == "image/svg+xml" || start.contains("<svg") {
-        return rustium_paint::render_svg(&rustium_net::decode_html(bytes, content_type), 512.0);
+        return rustium_paint::render_svg(&rustium_net::decode_xml(bytes, content_type).0, 512.0);
     }
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();

@@ -8,7 +8,7 @@ mod cookies;
 mod data;
 mod text;
 
-pub use text::{decode_css, decode_html, mime_essence};
+pub use text::{decode_css, decode_html, decode_xml, mime_essence};
 
 use cookies::Jar;
 use rustium_url::Url;
@@ -163,7 +163,14 @@ impl Default for Client {
 
 impl Client {
     pub fn new() -> Self {
-        let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+        let mut roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+        // Certificates of the user's own, for tests and companies.
+        if let Some(path) = std::env::var_os("SSL_CERT_FILE") {
+            use rustls::pki_types::{pem::PemObject, CertificateDer};
+            if let Ok(all) = CertificateDer::pem_file_iter(path) {
+                roots.add_parsable_certificates(all.flatten());
+            }
+        }
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut tls = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

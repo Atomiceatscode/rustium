@@ -1,7 +1,7 @@
 //! Loading and running the scripts of a page, in step with its parser
 //! (HTML Standard §4.12.1, §8.1.3 and §13.2.6).
 
-use crate::core::{Core, Dirty};
+use crate::core::{Core, Dirty, Parser};
 use crate::fetcher::{Kind as Load, Payload};
 use crate::js::{self, checkpoint, core, fire, fire_simple, js, report, settle, wrap, Target};
 use rustium_dom::NodeId;
@@ -374,14 +374,14 @@ fn evaluate(vm: &mut Vm, id: u32) {
 
 fn begin_writing(vm: &mut Vm) {
     js(vm).scripts.nesting += 1;
-    if let Some(p) = &mut core(vm).parser {
-        p.input().push_limit();
+    if let Some(p) = core(vm).parser.as_mut().and_then(|p| p.input()) {
+        p.push_limit();
     }
 }
 fn end_writing(vm: &mut Vm) {
     js(vm).scripts.nesting -= 1;
-    if let Some(p) = &mut core(vm).parser {
-        p.input().pop_limit();
+    if let Some(p) = core(vm).parser.as_mut().and_then(|p| p.input()) {
+        p.pop_limit();
     }
 }
 
@@ -831,7 +831,7 @@ pub(crate) fn write(vm: &mut Vm, text: &str) {
     let s = &js(vm).scripts;
     let nested = s.nesting > 0;
     let detached = s.current.is_some() && !nested;
-    let open = core(vm).parser.as_mut().map(|p| p.input().open_ended);
+    let open = core(vm).parser.as_mut().and_then(|p| p.input()).map(|p| p.open_ended);
     if detached || (open == Some(false) && !nested) {
         // There is no place in the input that this belongs to.
         core(vm).log("warning", "Ignored a call to 'document.write()' from an asynchronously loaded script.");
@@ -840,8 +840,8 @@ pub(crate) fn write(vm: &mut Vm, text: &str) {
     if open.is_none() {
         self::open(vm);
     }
-    if let Some(p) = &mut core(vm).parser {
-        p.input().write(text);
+    if let Some(p) = core(vm).parser.as_mut().and_then(|p| p.input()) {
+        p.write(text);
     }
     parse_written(vm);
 }
@@ -855,7 +855,7 @@ pub(crate) fn open(vm: &mut Vm) {
     core_.remove_children(core_.doc.page);
     let mut p = Box::new(TreeBuilder::new("", &Options { scripting: true, shadow_roots: true }));
     p.input().open_ended = true;
-    core_.parser = Some(p);
+    core_.parser = Some(Parser::Html(p));
     core_.focused = None;
     core_.mark(Dirty::Sheets);
     let s = &mut js(vm).scripts;
@@ -867,11 +867,11 @@ pub(crate) fn open(vm: &mut Vm) {
 
 /// `document.close`.
 pub(crate) fn close(vm: &mut Vm) {
-    let Some(p) = &mut core(vm).parser else { return };
-    if !p.input().open_ended {
+    let Some(p) = core(vm).parser.as_mut().and_then(|p| p.input()) else { return };
+    if !p.open_ended {
         return;
     }
-    p.input().open_ended = false;
+    p.open_ended = false;
     parse_written(vm);
 }
 

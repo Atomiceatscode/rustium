@@ -305,9 +305,8 @@ pub(crate) fn same(vm: &mut Vm, owner: NodeId, purpose: u8, make: impl FnOnce(&m
 /// The class of a node.
 fn class_of(core: &Core, n: NodeId) -> u32 {
     match &core.doc.node(n).data {
-        NodeData::Document if n == core.doc.page => c::HTML_DOCUMENT,
         NodeData::Document => {
-            if core.xml_documents.contains(&n) {
+            if core.is_xml(n) {
                 c::XML_DOCUMENT
             } else {
                 c::HTML_DOCUMENT

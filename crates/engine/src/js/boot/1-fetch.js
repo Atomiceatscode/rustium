@@ -890,7 +890,8 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     const type = this.#contentType().toLowerCase(), text = N.decodeText(this.#bytes, type);
     let d = null;
     if (type.startsWith('text/html')) d = html ? N.parseHTML(text) : null;
-    else if (!type || /[/+]xml/.test(type)) { d = N.parseXML(text); if (typeof d === 'string') d = null; }
+    else if (!type || /[/+]xml/.test(type)) { d = N.parseXML(text, type.split(';')[0].trim() || 'text/xml'); if (typeof d === 'string') d = null; }
+    if (d) N.documentUrl(d, this.responseURL);
     return this.#cached = d;
   }
   get response() {

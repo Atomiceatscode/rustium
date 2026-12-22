@@ -599,18 +599,21 @@ impl Document {
 
     /// Copies a node of another document, with all its descendants.
     pub fn import(&mut self, from: &Document, id: NodeId) -> NodeId {
+        let copy = self.import_one(from, id);
+        for &c in from.children(id) {
+            let c = self.import(from, c);
+            self.append(copy, c);
+        }
+        copy
+    }
+    /// Copies a node of another document without its children.
+    pub fn import_one(&mut self, from: &Document, id: NodeId) -> NodeId {
         let mut data = from.node(id).data.clone();
         if let NodeData::Element(e) = &mut data {
             e.template = e.template.map(|t| self.import(from, t));
             e.shadow = None;
         }
-        let copy = self.create(data);
-        for &c in from.children(id) {
-            let c = self.import(from, c);
-            self.node_mut(c).parent = Some(copy);
-            self.node_mut(copy).children.push(c);
-        }
-        copy
+        self.create(data)
     }
 
     /// Inserts text, merging with an adjacent preceding text node.

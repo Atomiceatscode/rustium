@@ -3,6 +3,7 @@
 use super::classes as c;
 use super::collection::*;
 use super::*;
+use rustium_url::Url;
 use rustium_dom::{can_host_shadow, Attribute, Shadow};
 
 type Args<'a> = &'a [Value];
@@ -16,7 +17,7 @@ pub(crate) fn doc_of(core: &Core, n: NodeId) -> NodeId {
 }
 
 fn is_html_doc(core: &Core, n: NodeId) -> bool {
-    !core.xml_documents.contains(&doc_of(core, n))
+    !core.is_xml(doc_of(core, n))
 }
 
 fn node_type(core: &Core, n: NodeId) -> u8 {
@@ -616,9 +617,17 @@ const NODE: &[M] = &[
         string(vm, s)
     }),
     M::Get("baseURI", |vm, this, _| {
-        node(vm, this)?;
-        let s = core(vm).base.to_string();
-        string(vm, s)
+        let n = node(vm, this)?;
+        let core = core(vm);
+        let d = doc_of(core, n);
+        if d == core.doc.page {
+            let s = core.base.to_string();
+            return string(vm, s);
+        }
+        let own = core.documents.get(&d).and_then(|i| i.url.clone()).unwrap_or("about:blank".into());
+        let base = core.doc.descendants(d).find(|&n| core.doc.is_html(n, "base") && core.doc.attr(n, "href").is_some());
+        let base = base.and_then(|b| Url::parse(&own).ok()?.join(core.doc.attr(b, "href")?).ok());
+        string(vm, base.map_or(own, |u| u.to_string()))
     }),
     M::Get("isConnected", |vm, this, _| {
         let n = node(vm, this)?;
@@ -679,8 +688,9 @@ const NODE: &[M] = &[
         let deep = vm.truthy(arg(args, 0));
         let owner = doc_of(core(vm), n);
         let copy = clone(vm, n, deep, owner);
-        if matches!(core(vm).doc.node(n).data, NodeData::Document) && core(vm).xml_documents.contains(&n) {
-            core(vm).xml_documents.insert(copy);
+        if matches!(core(vm).doc.node(n).data, NodeData::Document) {
+            let info = core(vm).documents.get(&n).cloned().unwrap_or_default();
+            core(vm).documents.insert(copy, info);
         }
         Ok(wrap(vm, copy))
     }),
@@ -1344,7 +1354,7 @@ fn create_element(vm: &mut Vm, this: Value, args: Args) -> Res {
         let m = format!("The tag name provided ('{name}') is not a valid name.");
         return Err(failed(vm, "InvalidCharacterError", &m));
     }
-    let html = !core(vm).xml_documents.contains(&d);
+    let html = !core(vm).is_xml(d);
     let name = if html { name.to_ascii_lowercase() } else { name };
     let is = match arg(args, 1) {
         o @ Value::Obj(_) => {
@@ -1457,17 +1467,18 @@ macro_rules! collection {
 }
 
 /// A new document in the same world.
-pub(crate) fn new_document(core: &mut Core, xml: bool) -> NodeId {
+pub(crate) fn new_document(core: &mut Core, mime: &str) -> NodeId {
     let d = core.doc.create(NodeData::Document);
-    if xml {
-        core.xml_documents.insert(d);
-    }
+    core.documents.insert(d, crate::core::DocInfo { mime: mime.into(), ..Default::default() });
     d
 }
 /// Parses a complete HTML document without running its scripts.
 pub(crate) fn parse_document(core: &mut Core, html: &str) -> NodeId {
     let parsed = rustium_html::parse(html, false);
-    let d = new_document(core, false);
+    let d = new_document(core, "text/html");
+    if let Some(i) = core.documents.get_mut(&d) {
+        i.quirks = parsed.quirks == rustium_dom::QuirksMode::Quirks;
+    }
     for &n in parsed.children(Document::ROOT) {
         let n = core.doc.import(&parsed, n);
         core.doc.append(d, n);
@@ -1477,6 +1488,12 @@ pub(crate) fn parse_document(core: &mut Core, html: &str) -> NodeId {
     d
 }
 
+fn charset(vm: &mut Vm, this: Value, _: Args) -> Res {
+    let d = node(vm, this)?;
+    let name = core(vm).documents.get(&d).map_or("UTF-8", |i| i.charset);
+    string(vm, name)
+}
+
 const DOCUMENT: &[M] = &[
     M::Get("implementation", |vm, this, _| {
         let d = node(vm, this)?;
@@ -1484,16 +1501,16 @@ const DOCUMENT: &[M] = &[
     }),
     M::Get("compatMode", |vm, this, _| {
         let d = node(vm, this)?;
-        let quirks = d == page(vm) && core(vm).quirks();
+        let quirks = if d == page(vm) { core(vm).quirks() } else { core(vm).documents.get(&d).is_some_and(|i| i.quirks) };
         string(vm, if quirks { "BackCompat" } else { "CSS1Compat" })
     }),
-    M::Get("characterSet", |vm, _, _| string(vm, "UTF-8")),
-    M::Get("charset", |vm, _, _| string(vm, "UTF-8")),
-    M::Get("inputEncoding", |vm, _, _| string(vm, "UTF-8")),
+    M::Get("characterSet", charset),
+    M::Get("charset", charset),
+    M::Get("inputEncoding", charset),
     M::Get("contentType", |vm, this, _| {
         let d = node(vm, this)?;
-        let xml = core(vm).xml_documents.contains(&d);
-        string(vm, if xml { "application/xml" } else { "text/html" })
+        let mime = core(vm).documents.get(&d).map_or("text/html".to_string(), |i| i.mime.clone());
+        string(vm, mime)
     }),
     M::Get("doctype", relative!(|c, d| c.doc.children(d).iter().copied().find(|&n| matches!(c.doc.node(n).data, NodeData::Doctype { .. })))),
     M::Get("documentElement", relative!(|c, d| c.doc.children(d).iter().copied().find(|&n| c.doc.element(n).is_some()))),
@@ -1506,7 +1523,7 @@ const DOCUMENT: &[M] = &[
     }),
     M::Fn("createCDATASection", 1, |vm, this, args| {
         let d = node(vm, this)?;
-        if !core(vm).xml_documents.contains(&d) {
+        if !core(vm).is_xml(d) {
             return Err(failed(vm, "NotSupportedError", "This operation is not supported for HTML documents."));
         }
         let s = text(vm, args, 0)?;
@@ -1529,7 +1546,7 @@ const DOCUMENT: &[M] = &[
         if !valid_attribute_name(&name) {
             return Err(bad_name(vm, &name));
         }
-        let name = if core(vm).xml_documents.contains(&d) { name } else { name.to_ascii_lowercase() };
+        let name = if core(vm).is_xml(d) { name } else { name.to_ascii_lowercase() };
         Ok(attr_object(vm, None, Attribute::new(name, "")))
     }),
     M::Fn("createAttributeNS", 2, |vm, _, args| {
@@ -1666,9 +1683,14 @@ const IMPLEMENTATION: &[M] = &[
         let ns = nullable_text(vm, args, 0)?;
         let name = text_or_empty(vm, args, 1)?;
         let doctype = optional_node(vm, args, 2)?;
+        let mime = match ns.as_deref() {
+            Some("http://www.w3.org/1999/xhtml") => "application/xhtml+xml",
+            Some("http://www.w3.org/2000/svg") => "image/svg+xml",
+            _ => "application/xml",
+        };
         let parts = if name.is_empty() { None } else { Some(split_name(vm, ns, &name, true)?) };
         let core = core(vm);
-        let d = new_document(core, true);
+        let d = new_document(core, mime);
         if let Some(t) = doctype {
             core.doc.detach(t);
             core.doc.append(d, t);
@@ -1798,7 +1820,7 @@ pub(super) const DEFS: &[Def] = &[
     Def {
         class: c::DOCUMENT,
         ctor: Some((0, |vm, _, _| {
-            let n = new_document(core(vm), true);
+            let n = new_document(core(vm), "application/xml");
             let v = construct(vm, c::DOCUMENT, n.0 as u64, None)?;
             if let Some(o) = v.as_obj() {
                 set_wrapper(vm, n, o);

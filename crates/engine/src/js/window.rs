@@ -829,12 +829,12 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             Ok(wrap(vm, d))
         }),
         // A document, or the text of an error.
-        M::Fn("parseXML", 1, |vm, _, args| {
-            let s = text(vm, args, 0)?;
+        M::Fn("parseXML", 2, |vm, _, args| {
+            let (s, mime) = (text(vm, args, 0)?, text(vm, args, 1)?);
             match rustium_html::xml::parse(&s) {
                 Ok(parsed) => {
                     let core = core(vm);
-                    let d = node::new_document(core, true);
+                    let d = node::new_document(core, &mime);
                     for &n in parsed.children(Document::ROOT) {
                         let n = core.doc.import(&parsed, n);
                         core.doc.append(d, n);
@@ -845,6 +845,17 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 }
                 Err(e) => string(vm, e),
             }
+        }),
+        // The address of a document that is not shown, or a new one for it.
+        M::Fn("documentUrl", 1, |vm, _, args| {
+            let d = node_arg(vm, args, 0)?;
+            if arg(args, 1).is_undefined() {
+                let u = core(vm).documents.get(&d).and_then(|i| i.url.clone());
+                return nullable_string(vm, u);
+            }
+            let u = text(vm, args, 1)?;
+            core(vm).documents.entry(d).or_default().url = Some(u);
+            Ok(Value::Undefined)
         }),
         M::Fn("serializeXML", 1, |vm, _, args| {
             let n = node_arg(vm, args, 0)?;

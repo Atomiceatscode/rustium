@@ -17,18 +17,33 @@ fn charset(content_type: &str) -> Option<&'static Encoding> {
 }
 
 fn decode(bytes: &[u8], fallback: &'static Encoding) -> String {
+    decode_as(bytes, fallback).0
+}
+/// The text and the name of its encoding.
+fn decode_as(bytes: &[u8], fallback: &'static Encoding) -> (String, &'static str) {
     // A byte order mark overrides everything else.
     let encoding = Encoding::for_bom(bytes).map_or(fallback, |b| b.0);
-    encoding.decode(bytes).0.into_owned()
+    (encoding.decode(bytes).0.into_owned(), encoding.name())
 }
 
 /// Decodes an HTML document using the BOM, the `Content-Type` header, then a
 /// `<meta>` declaration near the start. Undeclared text is taken as UTF-8 if
 /// it is valid, and otherwise as windows-1252.
-pub fn decode_html(bytes: &[u8], content_type: &str) -> String {
+pub fn decode_html(bytes: &[u8], content_type: &str) -> (String, &'static str) {
     let declared = charset(content_type).or_else(|| prescan(&bytes[..bytes.len().min(1024)]));
     let guess = || if std::str::from_utf8(bytes).is_ok() { UTF_8 } else { WINDOWS_1252 };
-    decode(bytes, declared.unwrap_or_else(guess))
+    decode_as(bytes, declared.unwrap_or_else(guess))
+}
+
+/// Decodes an XML document, whose own declaration can name the encoding.
+pub fn decode_xml(bytes: &[u8], content_type: &str) -> (String, &'static str) {
+    let own = || {
+        let start = String::from_utf8_lossy(&bytes[..bytes.len().min(200)]).into_owned();
+        let rest = start.strip_prefix("<?xml")?.split("?>").next()?.split_once("encoding")?.1.trim_start().strip_prefix('=')?.trim_start().to_string();
+        let quote = rest.chars().next().filter(|q| matches!(q, '"' | '\''))?;
+        Encoding::for_label(rest[1..].split(quote).next()?.as_bytes())
+    };
+    decode_as(bytes, charset(content_type).or_else(own).unwrap_or(UTF_8))
 }
 
 /// Decodes a style sheet (CSS Syntax §3.2).
@@ -75,12 +90,12 @@ mod tests {
 
     #[test]
     fn html_encodings() {
-        assert_eq!(decode_html(b"caf\xe9", "text/html"), "caf\u{e9}");
-        assert_eq!(decode_html("caf\u{e9}".as_bytes(), "text/html"), "caf\u{e9}");
-        assert_eq!(decode_html(b"\xef\xbb\xbfhi", "text/html; charset=windows-1252"), "hi");
-        assert_eq!(decode_html(b"\x82\xa0", "text/html; charset=\"Shift_JIS\""), "\u{3042}");
+        assert_eq!(decode_html(b"caf\xe9", "text/html").0, "caf\u{e9}");
+        assert_eq!(decode_html("caf\u{e9}".as_bytes(), "text/html").0, "caf\u{e9}");
+        assert_eq!(decode_html(b"\xef\xbb\xbfhi", "text/html; charset=windows-1252").0, "hi");
+        assert_eq!(decode_html(b"\x82\xa0", "text/html; charset=\"Shift_JIS\"").0, "\u{3042}");
         let meta = b"<!-- <meta charset=big5> --><meta http-equiv=content-type content='text/html; charset=shift_jis'>\x82\xa0";
-        assert!(decode_html(meta, "").ends_with('\u{3042}'));
+        assert!(decode_html(meta, "").0.ends_with('\u{3042}'));
     }
 
     #[test]

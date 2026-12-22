@@ -111,7 +111,8 @@ fn settle(page: &mut Page, rx: &Receiver<Reply>, mut deadline: Instant, o: &Opti
                 deadline = deadline.min(now + PATIENCE);
             }
         }
-        if page.is_settled(1000.0) || now >= deadline {
+        let settled = page.is_settled(1000.0) && (o.until_console.is_none() || page.next_wake().is_none());
+        if settled || now >= deadline {
             return None;
         }
         let until = page.next_wake().map_or(deadline, |w| w.min(deadline));

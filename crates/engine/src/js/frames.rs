@@ -6,7 +6,7 @@
 
 use super::classes as c;
 use super::*;
-use crate::core::Action;
+use crate::core::{Action, Markup};
 use crate::fetcher::{Job as Send, Kind as Load, LoadId, Payload, Reply};
 use rustium_css::Viewport;
 use rustium_dom::QuirksMode;
@@ -94,7 +94,7 @@ pub(super) fn switched(vm: &mut Vm, from: u32) {
         swap(&mut old.ranges, &mut new.ranges);
         swap(&mut old.iterators, &mut new.iterators);
         swap(&mut old.canvases, &mut new.canvases);
-        swap(&mut old.xml_documents, &mut new.xml_documents);
+        swap(&mut old.documents, &mut new.documents);
         swap(&mut old.started, &mut new.started);
         swap(&mut old.declared_shadows, &mut new.declared_shadows);
         swap(&mut old.console, &mut new.console);
@@ -195,7 +195,7 @@ pub(super) fn arrived(vm: &mut Vm, n: NodeId) {
     if let Some(html) = srcdoc {
         if let Ok(url) = Url::parse("about:srcdoc") {
             frames(vm).contexts[ctx as usize].loaded = false;
-            show(vm, ctx, None, &url, &html, true);
+            show(vm, ctx, None, &url, &Markup::html(html), true);
         }
         return;
     }
@@ -225,7 +225,7 @@ pub(super) fn arrived(vm: &mut Vm, n: NodeId) {
         _ => {
             if known.is_some() {
                 if let Ok(u) = Url::parse("about:blank") {
-                    show(vm, ctx, None, &u, "", true);
+                    show(vm, ctx, None, &u, &Markup::html(""), true);
                     finish(vm, ctx);
                 }
             }
@@ -269,7 +269,7 @@ fn create(vm: &mut Vm, n: NodeId) -> Option<u32> {
     });
     f.of_element.insert(n, ctx);
     let url = Url::parse("about:blank").ok()?;
-    show(vm, ctx, None, &url, "", true);
+    show(vm, ctx, None, &url, &Markup::html(""), true);
     finish(vm, ctx);
     count_children(vm);
     Some(ctx)
@@ -289,7 +289,7 @@ fn finish(vm: &mut Vm, ctx: u32) {
 }
 
 /// Puts a new document into a context.
-fn show(vm: &mut Vm, ctx: u32, load: Option<LoadId>, url: &Url, html: &str, inherits: bool) {
+fn show(vm: &mut Vm, ctx: u32, load: Option<LoadId>, url: &Url, html: &Markup, inherits: bool) {
     let c = &core_ref(vm).frames.contexts[ctx as usize];
     let (element, parent, old, proxy) = (c.element, realm_of_context(vm, c.parent), c.realm, c.proxy);
     let sandbox = element.and_then(|n| core(vm).doc.attr(n, "sandbox")).map(|s| s.to_ascii_lowercase());
@@ -474,16 +474,16 @@ fn document_came(vm: &mut Vm, ctx: u32, load: LoadId, result: Result<Payload, St
             });
             if denied {
                 let html = crate::page::message_page("This content is blocked", &format!("{} refused to connect.", r.url.host_str()));
-                return show(vm, ctx, Some(load), &r.url, &html, false);
+                return show(vm, ctx, Some(load), &r.url, &Markup::html(html), false);
             }
-            let html = crate::page::to_html(&r);
+            let html = crate::page::to_markup(&r);
             show(vm, ctx, Some(load), &r.url, &html, false);
         }
         other => {
             let e = other.err().unwrap_or_default();
             if let Ok(u) = Url::parse("about:blank#blocked") {
                 let html = crate::page::message_page("This page can't be reached", &e.replace('<', "&lt;"));
-                show(vm, ctx, Some(load), &u, &html, false);
+                show(vm, ctx, Some(load), &u, &Markup::html(html), false);
             }
         }
     }

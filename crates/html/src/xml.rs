@@ -7,6 +7,14 @@ use std::rc::Rc;
 
 /// Parses a complete document. The error names the place and the problem.
 pub fn parse(input: &str) -> Result<Document, String> {
+    match parse_partially(input) {
+        (d, None) => Ok(d),
+        (_, Some(e)) => Err(e),
+    }
+}
+
+/// Parses up to the first error, which it returns too.
+pub fn parse_partially(input: &str) -> (Document, Option<String>) {
     let text = input.replace("\r\n", "\n").replace('\r', "\n");
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let mut p = Parser {
@@ -20,13 +28,47 @@ pub fn parse(input: &str) -> Result<Document, String> {
         expanded: 0,
     };
     match p.run() {
-        Ok(()) => Ok(p.doc),
+        Ok(()) => (p.doc, None),
         Err(m) => {
             let before = &text[..p.pos.min(text.len())];
             let line = before.matches('\n').count() + 1;
             let column = before.chars().rev().take_while(|&c| c != '\n').count() + 1;
-            Err(format!("error on line {line} at column {column}: {m}"))
+            (p.doc, Some(format!("error on line {line} at column {column}: {m}")))
         }
+    }
+}
+
+/// Puts a parsed document into another bit by bit, so that scripts can run in
+/// between.
+pub struct Feed {
+    from: Document,
+    /// Open nodes with their copies and the number of children copied.
+    open: Vec<(NodeId, NodeId, usize)>,
+}
+
+impl Feed {
+    pub fn new(from: Document) -> Feed {
+        Feed { from, open: Vec::new() }
+    }
+    pub fn resume(&mut self, doc: &mut Document) -> crate::Step {
+        if self.open.is_empty() {
+            self.open.push((Document::ROOT, doc.page, 0));
+        }
+        while let Some(top) = self.open.last_mut() {
+            let (from, to) = (top.0, top.1);
+            let Some(&c) = self.from.children(from).get(top.2) else {
+                self.open.pop();
+                if self.from.element(from).is_some_and(|e| e.name == "script" && matches!(e.ns, Namespace::Html | Namespace::Svg)) {
+                    return crate::Step::Script(to);
+                }
+                continue;
+            };
+            top.2 += 1;
+            let n = doc.import_one(&self.from, c);
+            doc.append(to, n);
+            self.open.push((c, n, 0));
+        }
+        crate::Step::Done
     }
 }
 
