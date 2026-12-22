@@ -4,7 +4,7 @@ The goal is to do everything Chromium does. That is a very large goal, so the or
 
 ## Next
 
-- [ ] Text in SVG images, SVG presentation attributes as CSS
+- [ ] SVG clip paths, masks, patterns, markers and filters
 - [ ] IndexedDB
 - [ ] Streams that follow the specification exactly, and their transfer between threads
 - [ ] The missing algorithms of Web Cryptography
@@ -40,7 +40,7 @@ The goal is to do everything Chromium does. That is a very large goal, so the or
 - [x] Block, inline, table, flexbox and grid layout
 - [x] A JavaScript engine that passes 98% of the language tests of test262
 - [x] Forms, frames, custom elements, shadow DOM
-- [x] Canvas 2D, SVG shapes, web fonts
+- [x] Canvas 2D, SVG shapes and text, web fonts
 - [x] CSS animations, transitions and the Web Animations API
 - [x] Fetch, XMLHttpRequest, WebSocket, CORS
 - [x] Web workers, shared workers, transferable objects

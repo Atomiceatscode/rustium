@@ -1,12 +1,17 @@
-//! A static SVG renderer: shapes, paths, groups, `use`, strokes and gradients.
-//! Text, filters, masks, clip paths and patterns are not implemented.
+//! A static SVG renderer: shapes, paths, text, groups, `use`, strokes and
+//! gradients. Filters, masks, clip paths and patterns are not implemented.
+
+mod text;
 
 use crate::bitmap::{Bitmap, GradientPaint, GradientShape};
 use crate::canvas::{premultiply, Bounds, Canvas, Clip, Matrix, Path, PathBuilder, Rect};
-use rustium_css::style::{ColorStop, SvgPaint};
+use rustium_css::style::{ColorStop, ComputedStyle, SvgPaint};
+use rustium_css::tokenizer::Token;
 use rustium_css::values::{Cursor, Units};
 use rustium_css::{Color, MatchContext, NoFonts, StyleTree, Stylesheet, Stylist, Viewport};
 use rustium_dom::{Document, Element, NodeId};
+use rustium_layout::FontContext;
+use std::cell::RefCell;
 use std::rc::Rc;
 
 struct Renderer<'a> {
@@ -17,12 +22,21 @@ struct Renderer<'a> {
     canvas: &'a mut Canvas,
     /// Size of the innermost viewport, for percentages.
     viewport: (f32, f32),
+    /// Without fonts, text is left out.
+    fonts: Option<&'a mut FontContext>,
+}
+
+thread_local! {
+    /// For images, which are decoded on threads of their own. Looking for the
+    /// installed fonts takes time, so it waits for the first image with text.
+    static FONTS: RefCell<Option<FontContext>> = const { RefCell::new(None) };
 }
 
 /// Guards against `use` cycles and runaway nesting.
 const MAX_DEPTH: usize = 64;
 
 /// Draws an `<svg>` element into a content box.
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
     doc: &Document,
     styles: &StyleTree,
@@ -31,8 +45,9 @@ pub fn draw(
     m: &Matrix,
     clip: &Clip,
     canvas: &mut Canvas,
+    fonts: Option<&mut FontContext>,
 ) {
-    let mut r = Renderer { doc, styles, root: node, clip, canvas, viewport: (content.w(), content.h()) };
+    let mut r = Renderer { doc, styles, root: node, clip, canvas, viewport: (content.w(), content.h()), fonts };
     r.viewport_element(node, content, m, 0);
 }
 
@@ -66,7 +81,14 @@ pub fn render_document(source: &str, min_pixels: f32) -> Option<Bitmap> {
     let mut canvas = Canvas::new(pw as i32, ph as i32);
     let clip = Clip::new(Bounds { x0: 0, y0: 0, x1: pw as i32, y1: ph as i32 });
     let content = Rect::new(0.0, 0.0, w, h);
-    draw(&doc, &styles, root, &content, &Matrix::scale(pw / w, ph / h), &clip, &mut canvas);
+    let m = Matrix::scale(pw / w, ph / h);
+    if doc.descendants(root).any(|n| doc.element(n).is_some_and(|e| e.name == "text")) {
+        FONTS.with_borrow_mut(|f| {
+            draw(&doc, &styles, root, &content, &m, &clip, &mut canvas, Some(f.get_or_insert_with(FontContext::new)));
+        });
+    } else {
+        draw(&doc, &styles, root, &content, &m, &clip, &mut canvas, None);
+    }
     Some(Bitmap { width: pw as u32, height: ph as u32, size: (w, h), pixels: canvas.pixels })
 }
 
@@ -660,6 +682,7 @@ impl Renderer<'_> {
                 }
                 return self.element(target, &m, depth + 1);
             }
+            "text" => return self.text(n, &m),
             "path" => shape.path_data(e.attr("d").unwrap_or("")),
             "rect" => {
                 let r = Rect::new(get("x"), get("y"), get("width"), get("height"));
@@ -679,13 +702,16 @@ impl Renderer<'_> {
             "polygon" => shape.polygon(&numbers(e.attr("points").unwrap_or("")), true),
             _ => return,
         }
-        let t = &style.text;
-        if shape.lines.is_empty() || !t.visible {
-            return;
+        if !shape.lines.is_empty() && style.text.visible {
+            self.fill_and_stroke(&shape, &shape.bounds(), &style, style.opacity, &m, e.name != "line");
         }
-        if e.name != "line" {
+    }
+
+    fn fill_and_stroke(&mut self, shape: &Outline, bounds: &Rect, s: &ComputedStyle, opacity: f32, m: &Matrix, fill: bool) {
+        let t = &s.text;
+        if fill {
             let path = shape.fill(t.fill_even_odd);
-            self.paint(&path, &shape, &t.fill, t.fill_opacity * style.opacity, t.color, &m);
+            self.paint(&path, bounds, &t.fill, t.fill_opacity * opacity, t.color, m);
         }
         if t.stroke != SvgPaint::None && t.stroke_width > 0.0 {
             let line = Stroke {
@@ -693,11 +719,17 @@ impl Renderer<'_> {
                 round_cap: t.stroke_round_cap,
                 square_cap: t.stroke_square_cap,
                 round_join: t.stroke_round_join,
-                miter_limit: 4.0,
+                miter_limit: self.lengths(s, "stroke-miterlimit").first().copied().unwrap_or(4.0),
                 ..Stroke::default()
             };
-            let path = shape.stroke(&line);
-            self.paint(&path, &shape, &t.stroke, t.stroke_opacity * style.opacity, t.color, &m);
+            let dashes = self.lengths(s, "stroke-dasharray");
+            let path = if dashes.iter().sum::<f32>() > 0.0 && dashes.iter().all(|&d| d >= 0.0) {
+                let offset = self.lengths(s, "stroke-dashoffset").first().copied().unwrap_or(0.0);
+                shape.dashed(&dashes, offset).stroke(&line)
+            } else {
+                shape.stroke(&line)
+            };
+            self.paint(&path, bounds, &t.stroke, t.stroke_opacity * opacity, t.color, m);
         }
     }
 
@@ -707,7 +739,7 @@ impl Renderer<'_> {
             return;
         }
         let mut layer = Canvas::layer(&b);
-        let mut inner = Renderer { canvas: &mut layer, ..*self };
+        let mut inner = Renderer { canvas: &mut layer, fonts: self.fonts.as_deref_mut(), ..*self };
         inner.children(n, m, depth);
         self.canvas.draw_layer(&layer, opacity);
     }
@@ -717,7 +749,22 @@ impl Renderer<'_> {
         find(self.root).or_else(|| find(self.doc.page))
     }
 
-    fn paint(&mut self, path: &Path, shape: &Outline, p: &SvgPaint, opacity: f32, current: Color, m: &Matrix) {
+    /// The numbers and lengths of a property without a field of its own.
+    fn lengths(&self, s: &ComputedStyle, name: &str) -> Vec<f32> {
+        let (w, h) = self.viewport;
+        let value = |t: &Token| match t {
+            Token::Number(v) => Some(*v),
+            Token::Percentage(p) => Some(p / 100.0 * ((w * w + h * h) / 2.0).sqrt()),
+            Token::Dimension(v, u) => Some(match &**u {
+                "em" => v * s.text.font_size,
+                _ => length(&format!("{v}{u}"))?,
+            }),
+            _ => None,
+        };
+        s.raw(name).map(|t| t.iter().filter_map(value).collect()).unwrap_or_default()
+    }
+
+    fn paint(&mut self, path: &Path, bounds: &Rect, p: &SvgPaint, opacity: f32, current: Color, m: &Matrix) {
         match p {
             SvgPaint::None => {}
             SvgPaint::Color(c) => {
@@ -727,7 +774,7 @@ impl Renderer<'_> {
                 }
             }
             SvgPaint::Url(id) => {
-                if let Some(g) = self.gradient(id, &shape.bounds(), opacity, current, m) {
+                if let Some(g) = self.gradient(id, bounds, opacity, current, m) {
                     self.canvas.fill_path(path, m, &g, self.clip);
                 }
             }
@@ -835,6 +882,23 @@ mod tests {
             let got = opaque(&svg(body), 100.0);
             assert!((got - area).abs() < area * 0.01 + 0.5, "{body}: {got} vs {area}");
         }
+    }
+
+    #[test]
+    fn text_and_dashes() {
+        let svg = |body: &str| format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>{body}</svg>");
+        // The middle of the ink, for text that is placed around x = 50.
+        let middle = |anchor: &str| {
+            let b = render_document(&svg(&format!("<text x=50 y=50 font-size=20 text-anchor={anchor}>HHH</text>")), 100.0).unwrap();
+            let ink = || b.pixels.iter().enumerate().filter(|p| p.1[3] > 0).map(|p| p.0 % 100);
+            (ink().min().unwrap() + ink().max().unwrap()) / 2
+        };
+        // Systems without any font draw nothing, which is no failure here.
+        if opaque(&svg("<text y=50>HHH</text>"), 100.0) > 0.0 {
+            assert!(middle("start") > 60 && (48..=52).contains(&middle("middle")) && middle("end") < 40);
+        }
+        let dashed = opaque(&svg("<path d='M0 50H100' stroke='red' stroke-width='10' stroke-dasharray='5'/>"), 100.0);
+        assert!((dashed - 500.0).abs() < 5.0, "{dashed}");
     }
 
     #[test]

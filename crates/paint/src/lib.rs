@@ -1181,7 +1181,7 @@ impl<'a> Painter<'a> {
                     cx.clip = cx.clip.intersect(&content, &[(0.0, 0.0); 4], &cx.m);
                 }
                 if let Target::Canvas(c) = &mut self.target {
-                    svg::draw(self.scene.doc, self.scene.styles, node, &content, &cx.m, &cx.clip, c);
+                    svg::draw(self.scene.doc, self.scene.styles, node, &content, &cx.m, &cx.clip, c, Some(self.fonts));
                 }
             }
             Replaced::Canvas { key, .. } => {

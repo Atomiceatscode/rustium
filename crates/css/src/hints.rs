@@ -10,13 +10,25 @@ use std::fmt::Write;
 pub fn svg_presentation_attributes(e: &Element) -> Vec<Declaration> {
     const PROPERTIES: &[&str] = &[
         "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "fill-rule", "fill-opacity",
-        "stroke-opacity", "opacity", "color", "display", "visibility",
+        "stroke-opacity", "opacity", "color", "display", "visibility", "clip-path", "clip-rule", "color-interpolation",
+        "color-interpolation-filters", "cursor", "direction", "dominant-baseline", "filter", "flood-color",
+        "flood-opacity", "font-family", "font-size", "font-size-adjust", "font-stretch", "font-style", "font-variant",
+        "font-weight", "image-rendering", "letter-spacing", "lighting-color", "marker-end", "marker-mid",
+        "marker-start", "mask", "mask-type", "overflow", "paint-order", "pointer-events", "shape-rendering",
+        "stop-color", "stop-opacity", "stroke-dasharray", "stroke-dashoffset", "stroke-miterlimit", "text-anchor",
+        "text-decoration", "text-overflow", "text-rendering", "transform-origin", "unicode-bidi", "vector-effect",
+        "white-space", "word-spacing", "writing-mode",
     ];
+    /// Those that need a unit in style sheets but not here.
+    const LENGTHS: &[&str] = &["font-size", "letter-spacing", "word-spacing", "stroke-dashoffset"];
     let mut css = String::new();
     for a in &e.attrs {
         let name = a.name.as_str();
-        if PROPERTIES.contains(&name) {
-            let _ = write!(css, "{name}:{};", a.value);
+        if PROPERTIES.contains(&name) && !a.value.contains([';', '{', '}']) {
+            let unit = if LENGTHS.contains(&name) && a.value.trim().parse::<f32>().is_ok() { "px" } else { "" };
+            let _ = write!(css, "{name}:{}{unit};", a.value.trim());
+        } else if a.name == "space" && a.value == "preserve" {
+            css.push_str("white-space:pre;");
         } else if e.name == "svg" && matches!(name, "width" | "height") {
             if let Some(d) = parse_dimension(&a.value) {
                 let _ = write!(css, "{name}:{d};");
@@ -25,7 +37,7 @@ pub fn svg_presentation_attributes(e: &Element) -> Vec<Declaration> {
     }
     if e.name != "svg" {
         // Elements without a CSS box turn around the corner of the viewport.
-        css.push_str("transform-origin:0 0;");
+        css.insert_str(0, "transform-origin:0 0;");
     }
     parse_declarations(&css)
 }

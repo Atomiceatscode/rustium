@@ -95,7 +95,7 @@ cargo run --release -p rustium-js -- -e "[1, 2, 3].map(x => x ** 2).join()"
 | **HTML** | Parser that passes the shared suite, forms, frames, custom elements, shadow DOM, templates |
 | **CSS** | Cascade layers, nesting, custom properties, media queries, `:has()`, animations and transitions |
 | **Layout** | Block, inline, floats, positioning, tables, flexbox, grid |
-| **Painting** | Anti-aliased software renderer: gradients, shadows, rounded corners, 2D transforms, SVG shapes |
+| **Painting** | Anti-aliased software renderer: gradients, shadows, rounded corners, 2D transforms, SVG shapes and text |
 | **JavaScript** | Classes, modules, async, generators, proxies, BigInt, typed arrays, on a bytecode interpreter |
 | **Web APIs** | DOM, fetch, XHR, WebSocket, canvas 2D, web and shared workers, messaging, blobs, storage, observers |
 | **Text** | Shaping, ligatures, font fallback across scripts, WOFF and WOFF2 |
@@ -107,7 +107,7 @@ cargo run --release -p rustium-js -- -e "[1, 2, 3].map(x => x ** 2).join()"
 - Audio, video, WebGL, WebGPU, WebRTC and WebAssembly
 - IndexedDB, service workers, most of Web Cryptography
 - HTTP/2 and HTTP/3, a disk cache
-- Text inside SVG images, multi-column layout, CSS filters, 3D transforms, right-to-left text, colour emoji
+- SVG filters, masks and patterns, multi-column layout, CSS filters, 3D transforms, right-to-left text, colour emoji
 - `Intl` in languages other than English
 - Extensions, developer tools, downloads, find in page
 - Profiles: cookies and storage last until the program ends
