@@ -24,6 +24,7 @@ Options:
   --headless                    Run without a window
   --screenshot[=FILE]           Save a PNG of the page (default screenshot.png)
   --dump-dom                    Print the parsed document as HTML
+  --dump-layout                 Print the position and size of every element
   --window-size=W,H             Window size in CSS pixels (default 800,600)
   --force-device-scale-factor=N Device pixels per CSS pixel
   --force-dark-mode             Prefer dark colour schemes
@@ -39,6 +40,7 @@ pub struct Options {
     pub headless: bool,
     pub screenshot: Option<String>,
     pub dump_dom: bool,
+    pub dump_layout: bool,
     pub size: Option<(f32, f32)>,
     pub scale: Option<f32>,
     pub dark: bool,
@@ -58,6 +60,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
         headless: false,
         screenshot: None,
         dump_dom: false,
+        dump_layout: false,
         size: None,
         scale: None,
         dark: false,
@@ -80,6 +83,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
             "headless" => o.headless = true,
             "screenshot" => o.screenshot = Some(value.unwrap_or("screenshot.png").to_string()),
             "dump-dom" => o.dump_dom = true,
+            "dump-layout" => o.dump_layout = true,
             "window-size" => {
                 let (w, h) = value.and_then(|v| v.split_once(',')).ok_or_else(bad)?;
                 let parse = |v: &str| v.trim().parse::<f32>().ok().filter(|v| (1.0..=16384.0).contains(v));

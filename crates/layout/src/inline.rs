@@ -18,6 +18,8 @@ pub(crate) struct Segment {
     spaces: u32,
     /// A line may end after this segment.
     breakable: bool,
+    /// Width of the hyphen shown if a line ends here.
+    hyphen: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -34,12 +36,13 @@ enum Kind {
     Break,
 }
 
+#[derive(Clone)]
 enum Flat {
     Marker(Rc<Marker>, Shape),
     Open(BoxId),
     Close(BoxId),
     Text(BoxId, usize, usize),
-    Atomic(BoxId, usize, bool),
+    Atomic(BoxId),
     Float(BoxId),
     Abs(BoxId),
     Break,
@@ -70,11 +73,21 @@ impl Flattener {
                 _ if b.style.is_floating() => self.items.push(Flat::Float(c)),
                 BoxKind::Inline => {
                     self.items.push(Flat::Open(c));
+                    let isolate = match b.style.unicode_bidi {
+                        UnicodeBidi::Normal | UnicodeBidi::Embed | UnicodeBidi::Override => "",
+                        UnicodeBidi::Plaintext => "\u{2068}",
+                        _ if b.style.text.rtl => "\u{2067}",
+                        _ => "\u{2066}",
+                    };
+                    self.text.push_str(isolate);
                     self.add_children(tree, c);
+                    if !isolate.is_empty() {
+                        self.text.push('\u{2069}');
+                    }
                     self.items.push(Flat::Close(c));
                 }
                 _ => {
-                    self.items.push(Flat::Atomic(c, self.text.len(), wraps(&parent.style)));
+                    self.items.push(Flat::Atomic(c));
                     self.text.push('\u{fffc}');
                     self.after_space = false;
                     self.column += 1;
@@ -108,8 +121,12 @@ impl Flattener {
                 }
                 c if is_collapsible(c) => {
                     if preserve {
-                        // Tab stops are every eight columns.
-                        let n = if c == '\t' { 8 - self.column % 8 } else { 1 };
+                        let stop = (s.text.tab_size as usize).min(100);
+                        let n = match (c, stop) {
+                            ('\t', 0) => 0,
+                            ('\t', _) => stop - self.column % stop,
+                            _ => 1,
+                        };
                         self.text.extend(std::iter::repeat_n(' ', n));
                         self.column += n;
                         self.after_space = false;
@@ -121,8 +138,9 @@ impl Flattener {
                     word_start = true;
                     continue;
                 }
-                // Soft hyphens and directional controls have no visible effect.
-                '\u{ad}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}' => {
+                '\u{ad}' if !s.text.hyphens => continue,
+                // Directional controls have no visible effect.
+                '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}' => {
                     continue
                 }
                 _ => {}
@@ -207,13 +225,39 @@ impl Layouter<'_> {
         f.add_children(tree, id);
 
         let mut allowed = vec![false; f.text.len() + 1];
-        for (at, _) in linebreaks(&f.text) {
-            allowed[at] = at < f.text.len();
+        break_opportunities(&f.text, &mut allowed);
+        for item in &f.items {
+            if let Flat::Text(c, start, end) = *item {
+                word_break(&f.text, start, end, tree.get(c).style.text.word_break, &mut allowed);
+            }
         }
-        let mut out = Vec::new();
-        let plain = |kind| Segment { kind, width: 0.0, space: 0.0, spaces: 0, breakable: false };
-        for item in f.items {
+        allowed[f.text.len()] = false;
+        let mut out: Vec<Segment> = Vec::new();
+        // The last piece of text and its final character, while the next one
+        // can still be kerned against it.
+        let mut previous: Option<(usize, BoxId, char)> = None;
+        let plain = |kind| Segment { kind, width: 0.0, space: 0.0, spaces: 0, breakable: false, hyphen: 0.0 };
+        // The inline boxes around the current item.
+        let mut around = vec![id];
+        for (index, item) in f.items.iter().enumerate() {
             match item {
+                Flat::Open(c) => around.push(*c),
+                Flat::Close(_) => drop(around.pop()),
+                _ => {}
+            }
+            let joins = match item {
+                Flat::Open(c) | Flat::Close(c) => {
+                    let e = self.edges(*c, 0.0);
+                    let side = if matches!(item, Flat::Open(_)) { LEFT } else { RIGHT };
+                    e.margin[side] + e.bp(side) == 0.0
+                }
+                Flat::Text(..) | Flat::Abs(_) => true,
+                _ => false,
+            };
+            if !joins {
+                previous = None;
+            }
+            match item.clone() {
                 Flat::Open(c) => out.push(plain(Kind::Open(c))),
                 Flat::Close(c) => out.push(plain(Kind::Close(c))),
                 Flat::Float(c) => out.push(plain(Kind::Float(c))),
@@ -223,13 +267,33 @@ impl Layouter<'_> {
                     let width = self.shape_metrics(s, &m.style).advance;
                     out.push(Segment { width, ..plain(Kind::Marker(m, s)) });
                 }
-                Flat::Atomic(c, at, wrap) => {
-                    out.push(Segment { breakable: wrap && allowed[at + '\u{fffc}'.len_utf8()], ..plain(Kind::Atomic(c)) })
+                Flat::Atomic(c) => {
+                    let breakable = match next_content(&f.items, index, &around) {
+                        Some((shared, next)) => {
+                            // Not before a space, which goes on this line.
+                            let space = matches!(next, Flat::Text(_, at, _) if f.text.as_bytes()[*at] == b' ');
+                            wraps(self.style(shared)) && !space
+                        }
+                        None => false,
+                    };
+                    out.push(Segment { breakable, ..plain(Kind::Atomic(c)) })
                 }
                 Flat::Text(c, start, end) => {
                     let s = &tree.get(c).style;
                     let wrap = wraps(s);
-                    let space = self.fonts.shape(" ", &s.text).width;
+                    // The boundary to the next item belongs to the box around both.
+                    let end_wraps = match next_content(&f.items, index, &around) {
+                        Some((shared, next)) => {
+                            let spaced = !wrap && f.text[start..end].ends_with(' ');
+                            // Isolation marks may sit in between.
+                            let open = match next {
+                                Flat::Text(_, at, _) => allowed[end..=*at].contains(&true),
+                                _ => true,
+                            };
+                            wraps(self.style(shared)) && open && !spaced
+                        }
+                        None => false,
+                    };
                     let mut from = start;
                     for at in start + 1..=end {
                         if at != end && !allowed[at] {
@@ -238,17 +302,27 @@ impl Layouter<'_> {
                         let piece = &f.text[from..at];
                         from = at;
                         let word = piece.trim_end_matches(' ');
-                        let spaces = (piece.len() - word.len()) as u32;
-                        let shaped = if word.contains('\u{200b}') {
-                            self.fonts.shape(&word.replace('\u{200b}', ""), &s.text)
+                        // `<wbr>` works even where wrapping is off.
+                        let breakable = if at != end { wrap && allowed[at] } else { end_wraps || piece == "\u{200b}" };
+                        let hyphen = if breakable && piece.ends_with('\u{ad}') {
+                            self.fonts.shape("\u{2010}", &s.text).width
                         } else {
-                            self.fonts.shape(word, &s.text)
+                            0.0
                         };
+                        let spaces = (piece.len() - word.len()) as u32;
+                        let (shaped, space) = self.shape_piece(piece, word.len(), &s.text);
+                        if let (Some((i, b, last)), Some(first)) = (previous, piece.chars().next()) {
+                            if same_font(&tree.get(b).style.text, &s.text) {
+                                out[i].space += self.fonts.kerning(last, first, &s.text);
+                            }
+                        }
+                        previous = piece.chars().last().map(|l| (out.len(), c, l));
                         out.push(Segment {
                             width: shaped.width,
-                            space: space * spaces as f32,
+                            space,
                             spaces,
-                            breakable: wrap && allowed[at],
+                            breakable,
+                            hyphen,
                             kind: Kind::Text(c, Rc::new(shaped)),
                         });
                     }
@@ -258,6 +332,61 @@ impl Layouter<'_> {
         let out = Rc::new(out);
         self.segments.insert(id, out.clone());
         out
+    }
+
+    /// Where `line-height` is `normal`, fallback fonts can make a line taller.
+    fn include_fallbacks(&mut self, id: BoxId, t: &ShapedText, at: Level, groups: &mut [Group]) {
+        let s = &self.tree.get(id).style.text;
+        if s.line_height != LineHeight::Normal {
+            return;
+        }
+        let mut seen = self.fonts.primary_face(s);
+        for g in &t.glyphs {
+            if seen == Some(g.face) {
+                continue;
+            }
+            seen = Some(g.face);
+            let m = self.fonts.face_metrics(g.face, s.font_size);
+            let lh = m.normal_line_height();
+            let above = m.ascent + ((lh - m.ascent - m.descent) / 2.0).floor();
+            groups[at.group].include(at.baseline - above, at.baseline - above + lh);
+        }
+    }
+
+    /// Shows the hyphen of a line that ends at a soft one.
+    fn add_hyphen(&mut self, segs: &mut Rc<Vec<Segment>>, start: usize, end: usize) {
+        let is_text = |s: &Segment| matches!(s.kind, Kind::Text(..) | Kind::Atomic(_));
+        let Some(i) = (start..end).rev().find(|&i| is_text(&segs[i])).filter(|&i| segs[i].hyphen > 0.0) else { return };
+        let s = &mut Rc::make_mut(segs)[i];
+        if let Kind::Text(b, t) = &mut s.kind {
+            let hyphen = self.fonts.shape("\u{2010}", &self.tree.get(*b).style.text);
+            let t = Rc::make_mut(t);
+            t.glyphs.extend(hyphen.glyphs.iter().map(|g| Glyph { x: g.x + t.width, ..*g }));
+            t.width += hyphen.width;
+            s.width = t.width;
+            s.hyphen = 0.0;
+        }
+    }
+
+    /// Shapes a word with the spaces after it. Returns the word and the
+    /// width of the spaces.
+    fn shape_piece(&mut self, piece: &str, word: usize, s: &TextStyle) -> (ShapedText, f32) {
+        let mut t = self.fonts.shape(piece, s);
+        if word == piece.len() {
+            return (t, 0.0);
+        }
+        let n = t.glyphs.iter().take_while(|g| (g.at as usize) < word).count();
+        if t.glyphs[n..].iter().any(|g| (g.at as usize) < word) || n == t.glyphs.len() {
+            // Right-to-left text, where the spaces come first.
+            let alone = self.fonts.shape(&piece[..word], s);
+            let space = t.width - alone.width;
+            return (alone, space);
+        }
+        let width = t.glyphs[n].x;
+        t.glyphs.truncate(n);
+        let space = t.width - width;
+        t.width = width;
+        (t, space)
     }
 
     pub(crate) fn inline_intrinsic(&mut self, id: BoxId) -> (f32, f32) {
@@ -270,7 +399,23 @@ impl Layouter<'_> {
         let (mut run, mut line, mut floats) = (indent, indent, 0.0f32);
         // Spaces count only once something follows them on the line.
         let mut hanging = 0.0;
+        let mut run_hangs = false;
         for s in segs.iter() {
+            let anywhere = match &s.kind {
+                Kind::Text(b, t) => {
+                    let s = self.style(*b);
+                    (s.text.overflow_wrap == OverflowWrap::Anywhere && wraps(s)).then(|| widest_cluster(t))
+                }
+                _ => None,
+            };
+            if let Some(w) = anywhere {
+                min = min.max(run).max(w);
+                line += std::mem::take(&mut hanging) + s.width;
+                max = max.max(line + floats);
+                hanging = s.space;
+                (run, run_hangs) = (0.0, false);
+                continue;
+            }
             let (lo, hi) = match s.kind {
                 Kind::Open(b) | Kind::Close(b) => {
                     let e = self.edges(b, 0.0);
@@ -294,14 +439,19 @@ impl Layouter<'_> {
                 }
             };
             if hi != 0.0 || s.space != 0.0 {
-                line += std::mem::take(&mut hanging);
+                line += hanging;
+                run += if run_hangs { hanging } else { 0.0 };
+                hanging = 0.0;
             }
             run += lo;
             line += hi;
-            min = min.max(run);
+            min = min.max(run + s.hyphen);
             max = max.max(line + floats);
             hanging += s.space;
-            run = if s.breakable { 0.0 } else { run + s.space };
+            if s.breakable {
+                run = 0.0;
+            }
+            run_hangs = !s.breakable;
         }
         (min, max)
     }
@@ -385,11 +535,17 @@ impl Layouter<'_> {
                                 }
                             }
                             if let Kind::Text(b, t) = &s.kind {
-                                if self.style(*b).text.break_words && wraps(self.style(*b)) {
+                                let s = self.style(*b);
+                                if s.text.overflow_wrap != OverflowWrap::Normal && wraps(s) {
                                     // A glyph fits if the next one starts inside.
                                     let mut n = t.glyphs.iter().skip(1).take_while(|g| x + g.x <= avail).count();
                                     if n == 0 && !content {
                                         n = 1;
+                                    }
+                                    // Combined characters stay in one piece.
+                                    let joined = |n: usize| t.glyphs.get(n).is_some_and(|g| g.at == t.glyphs[n - 1].at);
+                                    while n > 0 && joined(n) {
+                                        n += 1;
                                     }
                                     if n == 0 {
                                         break i;
@@ -406,7 +562,7 @@ impl Layouter<'_> {
                         }
                         x += w + s.space;
                         content = true;
-                        if s.breakable {
+                        if s.breakable && (s.hyphen == 0.0 || x + s.hyphen <= band.1 - band.0 || last_break.is_none()) {
                             last_break = Some(i + 1);
                         }
                     }
@@ -416,6 +572,9 @@ impl Layouter<'_> {
             // Always make progress, even if nothing fits.
             let end = end.max(pos + 1);
             let last = end == segs.len();
+            if !last && !forced {
+                self.add_hyphen(&mut segs, pos, end);
+            }
             let h = self.build_line(
                 id,
                 &segs[pos..end],
@@ -467,8 +626,8 @@ impl Layouter<'_> {
         let m = self.fonts.metrics(&s.text);
         match &s.vertical_align {
             VerticalAlign::Baseline => {}
-            VerticalAlign::Sub => baseline += parent.font_size * 0.2,
-            VerticalAlign::Super => baseline -= parent.font_size * 0.34,
+            VerticalAlign::Sub => baseline += parent.font_size / 5.0 + 1.0,
+            VerticalAlign::Super => baseline -= parent.font_size / 3.0 + 1.0,
             VerticalAlign::Length(l) => baseline -= l.resolve(self.line_height(s)),
             VerticalAlign::TextTop => baseline += m.ascent - parent.ascent,
             VerticalAlign::TextBottom => baseline += parent.descent - m.descent,
@@ -514,8 +673,8 @@ impl Layouter<'_> {
     fn place_at(&mut self, p: Level, s: &ComputedStyle, h: f32, ascent: f32, groups: &mut Vec<Group>) -> (usize, f32) {
         let top = match &s.vertical_align {
             VerticalAlign::Baseline => p.baseline - ascent,
-            VerticalAlign::Sub => p.baseline - ascent + p.font_size * 0.2,
-            VerticalAlign::Super => p.baseline - ascent - p.font_size * 0.34,
+            VerticalAlign::Sub => p.baseline - ascent + p.font_size / 5.0 + 1.0,
+            VerticalAlign::Super => p.baseline - ascent - p.font_size / 3.0 - 1.0,
             VerticalAlign::Length(l) => p.baseline - ascent - l.resolve(self.line_height(s)),
             VerticalAlign::TextTop => p.baseline - p.ascent,
             VerticalAlign::TextBottom => p.baseline + p.descent - h,
@@ -581,6 +740,9 @@ impl Layouter<'_> {
                 }
                 Kind::Text(..) | Kind::Marker(..) => {
                     empty = false;
+                    if let Kind::Text(b, t) = &s.kind {
+                        self.include_fallbacks(*b, t, cur, &mut groups);
+                    }
                     used += s.width;
                     if Some(i) != last {
                         used += s.space;
@@ -626,6 +788,7 @@ impl Layouter<'_> {
             TextAlign::Center | TextAlign::BlockCenter => x += free.max(0.0) / 2.0,
             TextAlign::Right | TextAlign::BlockRight => x += free.max(0.0),
             TextAlign::Justify if space.justify && gaps > 0 => gap_extra = free.max(0.0) / gaps as f32,
+            TextAlign::Start | TextAlign::Justify if style.text.rtl => x += free.max(0.0),
             _ => {}
         }
         let ellipsis = (style.text_overflow_ellipsis && style.clips() && free < -0.01).then(|| {
@@ -671,7 +834,9 @@ impl Layouter<'_> {
                     }
                 }
                 Kind::Text(b, shaped) => {
-                    let trailing = if Some(i) == last { 0.0 } else { s.space + gap_extra * s.spaces as f32 };
+                    // Preserved spaces at the end of a line hang.
+                    let hangs = Some(i) == last && !preserves_space(self.style(*b));
+                    let trailing = if hangs { 0.0 } else { s.space + gap_extra * s.spaces as f32 };
                     let w = s.width + trailing;
                     if !truncated {
                         let mut shaped = shaped.clone();
@@ -859,6 +1024,94 @@ fn attach(mut f: Fragment, stack: &mut [OpenBox], out: &mut Contents, cw: f32, c
     children.push(f);
 }
 
+/// The width of the widest cluster of glyphs.
+fn widest_cluster(t: &ShapedText) -> f32 {
+    let starts = t.glyphs.iter().enumerate().filter(|(i, g)| *i == 0 || t.glyphs[i - 1].at != g.at).map(|(_, g)| g.x);
+    let mut widest = 0.0f32;
+    let mut last = 0.0;
+    for x in starts.chain([t.width]) {
+        widest = widest.max(x - last);
+        last = x;
+    }
+    widest
+}
+
+/// The next text or atomic box after an item, and the innermost inline box
+/// that contains both.
+fn next_content<'a>(items: &'a [Flat], index: usize, around: &[BoxId]) -> Option<(BoxId, &'a Flat)> {
+    let mut depth = 0usize;
+    let mut shared = around.len() - 1;
+    for item in &items[index + 1..] {
+        match item {
+            Flat::Open(_) => depth += 1,
+            Flat::Close(_) if depth > 0 => depth -= 1,
+            Flat::Close(_) => shared = shared.saturating_sub(1),
+            Flat::Float(_) | Flat::Abs(_) => {}
+            Flat::Break => return None,
+            Flat::Text(..) | Flat::Atomic(_) | Flat::Marker(..) => return Some((around[shared], item)),
+        }
+    }
+    None
+}
+
+/// Applies `word-break` to the text of one element.
+fn word_break(text: &str, start: usize, end: usize, rule: WordBreak, allowed: &mut [bool]) {
+    if rule == WordBreak::Normal {
+        return;
+    }
+    let wide = |c: char| matches!(c as u32, 0x1100..=0x11ff | 0x2e80..=0x9fff | 0xac00..=0xd7ff | 0xf900..=0xfaff | 0x20000..=0x3ffff);
+    let mut previous: Option<char> = None;
+    for (i, c) in text[start..end].char_indices() {
+        if let Some(p) = previous {
+            if rule == WordBreak::BreakAll && p.is_alphanumeric() && c.is_alphanumeric() {
+                allowed[start + i] = true;
+            }
+            if rule == WordBreak::KeepAll && (wide(p) || p.is_alphanumeric()) && (wide(c) || c.is_alphanumeric()) {
+                allowed[start + i] = false;
+            }
+        }
+        previous = Some(c);
+    }
+}
+
+/// Marks the byte offsets where a line may end. The rules are those of
+/// UAX #14, except between ASCII characters, where Chrome is known to use
+/// simpler ones; the sets below were measured from its behaviour.
+fn break_opportunities(text: &str, allowed: &mut [bool]) {
+    if !text.is_ascii() {
+        for (at, _) in linebreaks(text) {
+            allowed[at] = true;
+        }
+    }
+    let b = text.as_bytes();
+    for at in 1..b.len() {
+        let (p, c) = (b[at - 1], b[at]);
+        if p.is_ascii() && c.is_ascii() {
+            allowed[at] = c != b' ' && c != b'\n' && match p {
+                b' ' | b'\n' => true,
+                // A hyphen before a digit may be a minus sign.
+                b'-' if c.is_ascii_digit() => at >= 2 && b[at - 2].is_ascii_alphanumeric(),
+                b'-' => !b"!$),./:;?]}".contains(&c),
+                b'?' => !b"!\"'),./:;?]}".contains(&c),
+                b'$' | b'\'' | b'(' | b'/' | b'<' | b'@' | b'[' | b'^' | b'_' | b'`' | b'{' => false,
+                _ => !p.is_ascii_alphanumeric() && b"(<[{".contains(&c),
+            };
+        }
+    }
+    allowed[text.len()] = false;
+}
+
+/// Whether text in both styles is shaped together.
+fn same_font(a: &TextStyle, b: &TextStyle) -> bool {
+    std::ptr::eq(a, b)
+        || (a.font_size == b.font_size
+            && a.font_weight == b.font_weight
+            && a.italic == b.italic
+            && a.letter_spacing == b.letter_spacing
+            && a.word_spacing == b.word_spacing
+            && a.font_family == b.font_family)
+}
+
 /// Splits a text segment after `n` glyphs.
 fn split(segs: &mut Rc<Vec<Segment>>, i: usize, n: usize) {
     let segs = Rc::make_mut(segs);
@@ -870,6 +1123,34 @@ fn split(segs: &mut Rc<Vec<Segment>>, i: usize, n: usize) {
         glyphs: t.glyphs[n..].iter().map(|g| Glyph { x: g.x - at, ..*g }).collect(),
         width: t.width - at,
     };
-    segs[i] = Segment { width: at, space: 0.0, spaces: 0, breakable: true, kind: Kind::Text(*id, Rc::new(head)) };
+    segs[i] = Segment { width: at, space: 0.0, spaces: 0, breakable: true, hyphen: 0.0, kind: Kind::Text(*id, Rc::new(head)) };
     segs.insert(i + 1, Segment { width: tail.width, kind: Kind::Text(*id, Rc::new(tail)), ..s });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::break_opportunities;
+
+    fn pieces(text: &str) -> Vec<&str> {
+        let mut allowed = vec![false; text.len() + 1];
+        break_opportunities(text, &mut allowed);
+        let mut out = Vec::new();
+        let mut from = 0;
+        for at in (1..=text.len()).filter(|&i| i == text.len() || allowed[i]) {
+            out.push(&text[from..at]);
+            from = at;
+        }
+        out
+    }
+
+    #[test]
+    fn breaking_like_chrome() {
+        assert_eq!(pieces("C and C++ x"), ["C ", "and ", "C++ ", "x"]);
+        assert_eq!(pieces("on 2018-12-25"), ["on ", "2018-", "12-", "25"]);
+        assert_eq!(pieces("is -5 or a-b"), ["is ", "-5 ", "or ", "a-", "b"]);
+        assert_eq!(pieces("http://a.b/c/d?e=f&g"), ["http://a.b/c/d?", "e=f&g"]);
+        assert_eq!(pieces("f(x) or f)(x"), ["f(x) ", "or ", "f)", "(x"]);
+        // Other scripts follow the Unicode rules.
+        assert_eq!(pieces("\u{6f22}\u{5b57}\u{3002}a"), ["\u{6f22}", "\u{5b57}\u{3002}", "a"]);
+    }
 }

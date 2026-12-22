@@ -1,7 +1,7 @@
 //! Table layout (CSS 2 §17, CSS Tables 3).
 //!
-//! Collapsed borders are approximated by overlapping the borders of
-//! neighbouring cells instead of resolving conflicts between them.
+//! Collapsed borders are resolved when boxes are built: cells get invisible
+//! borders of half the winning widths, and the table draws the winners.
 
 use crate::boxes::*;
 use crate::*;
@@ -14,8 +14,16 @@ struct Cell {
     cols: usize,
 }
 
+/// A `<col>` or `<colgroup>` box and the columns it covers.
+struct ColumnBox {
+    id: BoxId,
+    cols: std::ops::Range<usize>,
+}
+
 struct TableGrid {
     captions: Vec<BoxId>,
+    /// Column groups come before the columns inside them.
+    columns: Vec<ColumnBox>,
     /// Row groups with the range of rows each contains.
     groups: Vec<(BoxId, std::ops::Range<usize>)>,
     rows: Vec<BoxId>,
@@ -29,34 +37,151 @@ struct Column {
     max: f32,
     fixed: Option<f32>,
     pct: Option<f32>,
+    /// Padding and borders that a percentage comes on top of in fixed layout.
+    extra: f32,
 }
 
-/// Space between columns and rows; negative where borders overlap.
+/// Space between columns and rows.
 struct Spacing {
-    /// Before each column, and after the last.
-    x: Vec<f32>,
-    y: Vec<f32>,
+    x: f32,
+    y: f32,
 }
 
-impl Layouter<'_> {
+/// The border that won the contest for one edge of the grid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Edge {
+    width: f32,
+    style: BorderStyle,
+    color: Color,
+}
+
+/// Winning borders on every grid line of a table (CSS 2 §17.6.2).
+#[derive(Debug)]
+pub(crate) struct Collapsed {
+    cols: usize,
+    rows: usize,
+    /// `rows + 1` lines of `cols` edges.
+    horizontal: Vec<Option<Edge>>,
+    /// `cols + 1` lines of `rows` edges.
+    vertical: Vec<Option<Edge>>,
+}
+
+impl Collapsed {
+    fn h(&self, line: usize, col: usize) -> Option<Edge> {
+        self.horizontal[line * self.cols + col]
+    }
+    fn v(&self, line: usize, row: usize) -> Option<Edge> {
+        self.vertical[line * self.rows + row]
+    }
+}
+
+/// Collects candidates for the edges of the grid.
+struct Contest {
+    cols: usize,
+    rows: usize,
+    horizontal: Vec<Option<Edge>>,
+    vertical: Vec<Option<Edge>>,
+}
+
+impl Contest {
+    /// Offers the borders of a box. Boxes are offered from the most to the
+    /// least important, so ties go to the one already there.
+    fn offer(&mut self, s: &ComputedStyle, rows: std::ops::Range<usize>, cols: std::ops::Range<usize>) {
+        if rows.is_empty() || cols.is_empty() {
+            return;
+        }
+        let edge = |side: usize| Edge {
+            width: s.border(side),
+            style: s.border_style[side],
+            color: s.border_color(side),
+        };
+        for c in cols.clone() {
+            contend(&mut self.horizontal[rows.start * self.cols + c], edge(TOP));
+            contend(&mut self.horizontal[rows.end * self.cols + c], edge(BOTTOM));
+        }
+        for r in rows {
+            contend(&mut self.vertical[cols.start * self.rows + r], edge(LEFT));
+            contend(&mut self.vertical[cols.end * self.rows + r], edge(RIGHT));
+        }
+    }
+}
+
+fn contend(slot: &mut Option<Edge>, new: Edge) {
+    let rank = |s: BorderStyle| match s {
+        BorderStyle::Hidden => 9,
+        BorderStyle::Double => 8,
+        BorderStyle::Solid => 7,
+        BorderStyle::Dashed => 6,
+        BorderStyle::Dotted => 5,
+        BorderStyle::Ridge => 4,
+        BorderStyle::Outset => 3,
+        BorderStyle::Groove => 2,
+        BorderStyle::Inset => 1,
+        BorderStyle::None => 0,
+    };
+    let wins = match slot {
+        _ if new.style == BorderStyle::None => false,
+        None => true,
+        Some(old) if old.style == BorderStyle::Hidden => false,
+        Some(_) if new.style == BorderStyle::Hidden => true,
+        Some(old) => (new.width, rank(new.style)) > (old.width, rank(old.style)),
+    };
+    if wins {
+        *slot = Some(new);
+    }
+}
+
+impl BoxTree {
     fn table_grid(&self, id: BoxId) -> TableGrid {
-        let mut g = TableGrid { captions: Vec::new(), groups: Vec::new(), rows: Vec::new(), cells: Vec::new(), cols: 0 };
+        let mut g = TableGrid {
+            captions: Vec::new(),
+            columns: Vec::new(),
+            groups: Vec::new(),
+            rows: Vec::new(),
+            cells: Vec::new(),
+            cols: 0,
+        };
         // Rows each column stays occupied for, from cells above.
         let mut busy: Vec<usize> = Vec::new();
-        for &k in &self.tree.get(id).children {
-            if self.style(k).display == Display::TableCaption {
-                g.captions.push(k);
-                continue;
+        let mut column = 0;
+        for &k in &self.get(id).children {
+            let b = self.get(k);
+            match b.style.display {
+                Display::TableCaption => {
+                    g.captions.push(k);
+                    continue;
+                }
+                Display::TableColumn => {
+                    let cols = column..column + b.colspan as usize;
+                    column = cols.end;
+                    g.columns.push(ColumnBox { id: k, cols });
+                    continue;
+                }
+                Display::TableColumnGroup => {
+                    let start = column;
+                    let at = g.columns.len();
+                    for &c in &b.children {
+                        let cols = column..column + self.get(c).colspan as usize;
+                        column = cols.end;
+                        g.columns.push(ColumnBox { id: c, cols });
+                    }
+                    if b.children.is_empty() {
+                        column += b.colspan as usize;
+                    }
+                    g.columns.insert(at, ColumnBox { id: k, cols: start..column });
+                    continue;
+                }
+                _ => {}
             }
             let start = g.rows.len();
-            let rows = &self.tree.get(k).children;
+            let rows = &b.children;
             for (n, &r) in rows.iter().enumerate() {
                 let mut col = 0;
-                for &c in &self.tree.get(r).children {
-                    if self.style(c).is_out_of_flow() {
+                for &c in &self.get(r).children {
+                    if self.get(c).style.is_out_of_flow() {
                         continue;
                     }
-                    let b = self.tree.get(c);
+                    let b = self.get(c);
                     while busy.get(col).is_some_and(|&b| b > 0) {
                         col += 1;
                     }
@@ -75,38 +200,99 @@ impl Layouter<'_> {
             }
             g.groups.push((k, start..g.rows.len()));
         }
-        // Columns that only wide spans reach would take no space.
-        g.cols = g.cells.iter().map(|c| c.col + c.cols).max().unwrap_or(0);
+        g.cols = g.cells.iter().map(|c| c.col + c.cols).max().unwrap_or(0).max(column);
         g
     }
 
-    fn spacing(&self, id: BoxId, g: &TableGrid) -> Spacing {
-        let s = self.style(id);
-        let (nx, ny) = (g.cols + 1, g.rows.len() + 1);
-        if !s.text.border_collapse {
-            let (h, v) = s.text.border_spacing;
-            return Spacing { x: vec![h; nx], y: vec![v; ny] };
+    /// Resolves the borders of a collapsed table. Every box on the grid then
+    /// gets borders half as wide as the winners, and nothing to paint; the
+    /// table paints the winners themselves.
+    pub(crate) fn collapse_borders(&mut self, id: BoxId) {
+        let g = self.table_grid(id);
+        let (cols, rows) = (g.cols, g.rows.len());
+        if cols == 0 || rows == 0 || (cols + 1) * (rows + 1) > 4_000_000 {
+            return;
         }
-        // A shared edge is as thin as the thinner of the borders that meet.
-        const NONE: f32 = f32::INFINITY;
-        let mut before = (vec![NONE; nx], vec![NONE; ny]);
-        let mut after = (vec![NONE; nx], vec![NONE; ny]);
-        before.0[0] = s.border(LEFT);
-        before.1[0] = s.border(TOP);
-        after.0[g.cols] = s.border(RIGHT);
-        after.1[g.rows.len()] = s.border(BOTTOM);
-        for c in &g.cells {
-            let b = self.style(c.id);
-            let set = |v: &mut f32, w: f32| *v = v.min(w);
-            set(&mut after.0[c.col], b.border(LEFT));
-            set(&mut before.0[c.col + c.cols], b.border(RIGHT));
-            set(&mut after.1[c.row], b.border(TOP));
-            set(&mut before.1[c.row + c.rows], b.border(BOTTOM));
-        }
-        let overlap = |a: Vec<f32>, b: Vec<f32>| {
-            a.into_iter().zip(b).map(|(a, b)| if a.min(b).is_finite() { -a.min(b) } else { 0.0 }).collect()
+        let mut t = Contest {
+            cols,
+            rows,
+            horizontal: vec![None; (rows + 1) * cols],
+            vertical: vec![None; (cols + 1) * rows],
         };
-        Spacing { x: overlap(before.0, after.0), y: overlap(before.1, after.1) }
+        for c in &g.cells {
+            t.offer(&self.get(c.id).style, c.row..c.row + c.rows, c.col..c.col + c.cols);
+        }
+        for (i, &r) in g.rows.iter().enumerate() {
+            t.offer(&self.get(r).style, i..i + 1, 0..cols);
+        }
+        for (k, r) in &g.groups {
+            t.offer(&self.get(*k).style, r.clone(), 0..cols);
+        }
+        for c in g.columns.iter().rev() {
+            t.offer(&self.get(c.id).style, 0..rows, c.cols.clone());
+        }
+        t.offer(&self.get(id).style, 0..rows, 0..cols);
+        // Nothing is drawn through the middle of a spanning cell.
+        for c in g.cells.iter().filter(|c| c.rows > 1 || c.cols > 1) {
+            for r in c.row + 1..c.row + c.rows {
+                t.horizontal[r * cols + c.col..][..c.cols].fill(None);
+            }
+            for x in c.col + 1..c.col + c.cols {
+                t.vertical[x * rows + c.row..][..c.rows].fill(None);
+            }
+        }
+        let visible = |e: &mut Option<Edge>| *e = e.filter(|e| e.width > 0.0 && e.style != BorderStyle::Hidden);
+        t.horizontal.iter_mut().for_each(visible);
+        t.vertical.iter_mut().for_each(visible);
+        let t = Collapsed { cols, rows, horizontal: t.horizontal, vertical: t.vertical };
+
+        let half = |edges: &mut dyn Iterator<Item = Option<Edge>>| {
+            edges.flatten().map(|e| e.width).fold(0.0, f32::max) / 2.0
+        };
+        for c in &g.cells {
+            let (r, k) = (c.row..c.row + c.rows, c.col..c.col + c.cols);
+            let widths = [
+                half(&mut k.clone().map(|x| t.h(r.start, x))),
+                half(&mut r.clone().map(|y| t.v(k.end, y))),
+                half(&mut k.clone().map(|x| t.h(r.end, x))),
+                half(&mut r.clone().map(|y| t.v(k.start, y))),
+            ];
+            self.set_borders(c.id, widths);
+        }
+        let boxes = g.rows.iter().copied().chain(g.groups.iter().map(|g| g.0)).chain(g.columns.iter().map(|c| c.id));
+        for b in boxes {
+            self.set_borders(b, [0.0; 4]);
+        }
+        let widths = [
+            half(&mut (0..cols).map(|x| t.h(0, x))),
+            half(&mut (0..rows).map(|y| t.v(cols, y))),
+            half(&mut (0..cols).map(|x| t.h(rows, x))),
+            half(&mut (0..rows).map(|y| t.v(0, y))),
+        ];
+        self.set_borders(id, widths);
+        let s = Rc::make_mut(&mut self.get_mut(id).style);
+        s.padding = [const { Lp::ZERO }; 4];
+        self.get_mut(id).collapsed = Some(Rc::new(t));
+    }
+
+    /// Gives a box invisible borders of the given widths.
+    fn set_borders(&mut self, id: BoxId, widths: [f32; 4]) {
+        let b = self.get_mut(id);
+        if (0..4).all(|i| b.style.border(i) == 0.0 && widths[i] == 0.0) {
+            return;
+        }
+        let s = Rc::make_mut(&mut b.style);
+        s.border_width = widths;
+        s.border_style = [BorderStyle::Solid; 4];
+        s.border_color = [Some(Color::TRANSPARENT); 4];
+    }
+}
+
+impl Layouter<'_> {
+    fn spacing(&self, id: BoxId) -> Spacing {
+        let s = &self.style(id).text;
+        let (x, y) = if s.border_collapse { (0.0, 0.0) } else { s.border_spacing };
+        Spacing { x, y }
     }
 
     fn columns(&mut self, id: BoxId, g: &TableGrid, sp: &Spacing) -> Vec<Column> {
@@ -122,7 +308,8 @@ impl Layouter<'_> {
             let (lo, hi) = if fixed_layout { (0.0, 0.0) } else { self.content_intrinsic(c.id) };
             let border_box = |v: f32| Self::to_border_box(s, v, e.bp_h());
             let lo = definite(&s.min_width, None).filter(|_| !fixed_layout).map_or(lo, |m| lo.max(border_box(m)));
-            let mut col = Column { min: lo, max: hi.max(lo), fixed: None, pct: None };
+            let extra = if s.border_box { 0.0 } else { e.bp_h() };
+            let mut col = Column { min: lo, max: hi.max(lo), fixed: None, pct: None, extra };
             match &s.width {
                 Size::Lp(l) if l.has_pct() => col.pct = Some(l.resolve(1.0).max(0.0)),
                 Size::Lp(l) => {
@@ -137,6 +324,7 @@ impl Layouter<'_> {
             }
             if c.cols == 1 {
                 let t = &mut cols[c.col];
+                t.extra = t.extra.max(col.extra);
                 t.min = t.min.max(col.min);
                 t.max = t.max.max(col.max);
                 t.fixed = match (t.fixed, col.fixed) {
@@ -151,6 +339,30 @@ impl Layouter<'_> {
                 wide.push((c.col..c.col + c.cols, col));
             }
         }
+        for c in &g.columns {
+            // A group's width applies to its columns unless they have one.
+            let inner = g.columns.iter().any(|o| o.id != c.id && c.cols.contains(&o.cols.start) && o.cols.end <= c.cols.end);
+            let is_group = self.style(c.id).display == Display::TableColumnGroup;
+            if is_group && inner {
+                continue;
+            }
+            let s = self.style(c.id);
+            for t in &mut cols[c.cols.clone()] {
+                match &s.width {
+                    Size::Lp(l) if l.has_pct() => t.pct = Some(t.pct.unwrap_or(0.0).max(l.resolve(1.0))),
+                    // The first row does not matter where columns are sized.
+                    Size::Lp(l) if fixed_layout => t.fixed = Some(l.resolve(0.0)),
+                    Size::Lp(l) => {
+                        t.fixed = Some(t.fixed.unwrap_or(0.0).max(l.resolve(0.0)).max(t.min));
+                        t.max = t.max.max(l.resolve(0.0));
+                    }
+                    _ => {}
+                }
+                if let Some(m) = definite(&s.min_width, None).filter(|_| !fixed_layout) {
+                    (t.min, t.max) = (t.min.max(m), t.max.max(m));
+                }
+            }
+        }
         for t in &mut cols {
             if let Some(f) = t.fixed {
                 t.max = f.max(t.min);
@@ -159,37 +371,51 @@ impl Layouter<'_> {
         // Spanning cells push out the columns they cover, narrowest first.
         wide.sort_by_key(|(r, _)| r.len());
         for (r, need) in wide {
-            let inner: f32 = sp.x[r.start + 1..r.end].iter().sum();
             let n = r.len() as f32;
-            let min_sum: f32 = cols[r.clone()].iter().map(|c| c.min).sum::<f32>() + inner;
-            let max_sum: f32 = cols[r.clone()].iter().map(|c| c.max).sum::<f32>() + inner;
-            let auto_max: f32 = cols[r.clone()].iter().filter(|c| c.fixed.is_none()).map(|c| c.max).sum();
-            let weight = |c: &Column| match (c.fixed, auto_max > 0.0) {
-                (Some(_), true) => 0.0,
-                (None, true) => c.max / auto_max,
-                _ => 1.0 / n,
-            };
-            for c in &mut cols[r.clone()] {
-                let w = weight(c);
-                c.min += (need.min - min_sum).max(0.0) * w;
-                c.max += (need.max - max_sum).max(0.0) * w;
-                c.max = c.max.max(c.min);
-            }
+            let inner = sp.x * (n - 1.0);
+            let part = &mut cols[r];
             if fixed_layout {
-                if let Some(f) = need.fixed {
-                    let each = ((f - inner) / n).max(0.0);
-                    cols[r].iter_mut().for_each(|c| c.fixed = c.fixed.or(Some(each)));
+                let each = |v: f32| ((v - inner) / n).max(0.0);
+                for c in part.iter_mut().filter(|c| c.fixed.is_none() && c.pct.is_none()) {
+                    c.fixed = need.fixed.map(each);
+                    c.pct = need.pct.map(|p| p / n);
+                }
+                continue;
+            }
+            if let Some(p) = need.pct {
+                // Columns without a percentage share what is left of it.
+                let left = p - part.iter().filter_map(|c| c.pct).sum::<f32>();
+                let open: Vec<usize> = (0..part.len()).filter(|&i| part[i].pct.is_none()).collect();
+                let total: f32 = open.iter().map(|&i| part[i].max).sum();
+                if left > 0.0 {
+                    for &i in &open {
+                        let share = if total > 0.0 { part[i].max / total } else { 1.0 / open.len() as f32 };
+                        part[i].pct = Some(left * share);
+                    }
                 }
             }
+            for (i, w) in distribute_columns(part, need.min - inner, false).into_iter().enumerate() {
+                part[i].min = part[i].min.max(w);
+                part[i].max = part[i].max.max(part[i].min);
+            }
+            for (i, w) in distribute_columns(part, need.max - inner, false).into_iter().enumerate() {
+                part[i].max = part[i].max.max(w);
+            }
+        }
+        // Percentages never add up to more than the whole table.
+        let mut left = 1.0f32;
+        for p in cols.iter_mut().filter_map(|c| c.pct.as_mut()) {
+            *p = p.min(left);
+            left -= *p;
         }
         cols
     }
 
     pub(crate) fn table_intrinsic(&mut self, id: BoxId) -> (f32, f32) {
-        let g = self.table_grid(id);
-        let sp = self.spacing(id, &g);
+        let g = self.tree.table_grid(id);
+        let sp = self.spacing(id);
         let cols = self.columns(id, &g, &sp);
-        let gaps: f32 = if g.cols == 0 { 0.0 } else { sp.x.iter().sum() };
+        let gaps = if g.cols == 0 { 0.0 } else { sp.x * (g.cols + 1) as f32 };
         let mut min: f32 = cols.iter().map(|c| c.min).sum();
         let mut max: f32 = cols.iter().map(|c| c.max).sum();
         // Percentage columns imply a width that makes the rest fit.
@@ -211,17 +437,17 @@ impl Layouter<'_> {
 
     /// Lays out a table and its captions. `w` and `h` are border-box sizes.
     pub(crate) fn layout_table(&mut self, id: BoxId, w: f32, h: Option<f32>, c: &Constraint, e: &Edges) -> Fragment {
-        let g = self.table_grid(id);
-        let sp = self.spacing(id, &g);
+        let g = self.tree.table_grid(id);
+        let sp = self.spacing(id);
         let cols = self.columns(id, &g, &sp);
         let cw = (w - e.bp_h()).max(0.0);
-        let gaps: f32 = if g.cols == 0 { 0.0 } else { sp.x.iter().sum() };
+        let gaps = if g.cols == 0 { 0.0 } else { sp.x * (g.cols + 1) as f32 };
         let fixed = self.style(id).table_layout_fixed && self.style(id).width != Size::Auto;
         let widths = distribute_columns(&cols, cw - gaps, fixed);
         let mut xs = Vec::with_capacity(g.cols);
         let mut x = 0.0;
-        for (i, w) in widths.iter().enumerate() {
-            x += sp.x[i];
+        for w in &widths {
+            x += sp.x;
             xs.push(x);
             x += w;
         }
@@ -263,7 +489,7 @@ impl Layouter<'_> {
         for (c, f) in spanning {
             let range = c.row..c.row + c.rows;
             let have: f32 =
-                heights[range.clone()].iter().sum::<f32>() + sp.y[range.start + 1..range.end].iter().sum::<f32>();
+                heights[range.clone()].iter().sum::<f32>() + sp.y * (c.rows - 1) as f32;
             let extra = needed(self, c, f, &ascents) - have;
             if extra > 0.0 {
                 let total: f32 = heights[range.clone()].iter().sum();
@@ -273,31 +499,41 @@ impl Layouter<'_> {
             }
         }
         // A taller table spreads the difference over its rows.
-        let v_gaps: f32 = if g.rows.is_empty() { 0.0 } else { sp.y.iter().sum() };
+        let v_gaps = if g.rows.is_empty() { 0.0 } else { sp.y * (g.rows.len() + 1) as f32 };
         let natural: f32 = heights.iter().sum::<f32>() + v_gaps;
         if let Some(target) = h.map(|h| h - e.bp_v()).filter(|&t| t > natural) {
-            let rows: f32 = heights.iter().sum();
-            let n = heights.len().max(1) as f32;
-            for h in &mut heights {
+            // Rows without a height of their own take it first.
+            let has_height = |s: &ComputedStyle| definite(&s.height, None).is_some();
+            let mut grows: Vec<bool> = g.rows.iter().map(|&r| !has_height(self.style(r))).collect();
+            for c in g.cells.iter().filter(|c| c.rows == 1 && has_height(self.style(c.id))) {
+                grows[c.row] = false;
+            }
+            if !grows.contains(&true) {
+                grows.fill(true);
+            }
+            let growing = heights.iter().zip(&grows).filter(|(_, g)| **g);
+            let (n, rows) = growing.fold((0.0, 0.0), |(n, sum), (h, _)| (n + 1.0, sum + h));
+            for (h, _) in heights.iter_mut().zip(&grows).filter(|(_, g)| **g) {
                 *h += if rows > 0.0 { (target - natural) * *h / rows } else { (target - natural) / n };
             }
         }
         let mut ys = Vec::with_capacity(g.rows.len());
         let mut y = 0.0;
-        for (i, h) in heights.iter().enumerate() {
-            y += sp.y[i];
+        for h in &heights {
+            y += sp.y;
             ys.push(y);
             y += h;
         }
-        let mut out = Contents { height: if g.rows.is_empty() { 0.0 } else { y + sp.y[g.rows.len()] }, ..Default::default() };
+        let mut out = Contents { height: if g.rows.is_empty() { 0.0 } else { y + sp.y }, ..Default::default() };
 
         // Backgrounds of groups and rows go beneath every cell.
         let (left, right) = match (xs.first(), xs.last(), widths.last()) {
             (Some(a), Some(b), Some(w)) => (*a, b + w),
             _ => (0.0, cw),
         };
+        let mut columns = Vec::new();
         let mut strip = |l: &Self, id: BoxId, rows: std::ops::Range<usize>| {
-            if rows.is_empty() || !l.style(id).has_background() {
+            if rows.is_empty() {
                 return;
             }
             let b = l.tree.get(id);
@@ -306,12 +542,23 @@ impl Layouter<'_> {
             (f.x, f.y) = (left, ys[rows.start]);
             out.children.push(f);
         };
+        if let (Some(top), Some(bottom), Some(last)) = (ys.first(), ys.last(), heights.last()) {
+            for c in g.columns.iter().filter(|c| !c.cols.is_empty()) {
+                let b = self.tree.get(c.id);
+                let end = xs[c.cols.end - 1] + widths[c.cols.end - 1];
+                let mut f = Fragment::new(b.style.clone(), b.node, end - xs[c.cols.start], bottom + last - top);
+                (f.x, f.y) = (xs[c.cols.start], *top);
+                columns.push(f);
+            }
+        }
         for (id, rows) in &g.groups {
             strip(self, *id, rows.clone());
         }
         for (i, &r) in g.rows.iter().enumerate() {
             strip(self, r, i..i + 1);
         }
+
+        out.children.splice(0..0, columns);
 
         for (c, mut f) in g.cells.iter().zip(frags) {
             let last = c.row + c.rows - 1;
@@ -322,8 +569,7 @@ impl Layouter<'_> {
                 VerticalAlign::Bottom => free,
                 VerticalAlign::Baseline => ascents[c.row] - f.first_baseline.unwrap_or(ascents[c.row]),
                 _ => 0.0,
-            }
-            .floor();
+            };
             for k in &mut f.children {
                 k.y += shift;
             }
@@ -336,34 +582,100 @@ impl Layouter<'_> {
             (f.x, f.y) = (xs[c.col], ys[c.row]);
             out.push(f, cw, None);
         }
+        if let Some(t) = &self.tree.get(id).collapsed {
+            let at = |starts: &[f32], sizes: &[f32]| {
+                let end = starts.last().zip(sizes.last()).map(|(a, b)| a + b);
+                starts.iter().copied().chain(end).collect::<Vec<f32>>()
+            };
+            collapsed_fragments(t, &at(&xs, &widths), &at(&ys, &heights), &mut out.children);
+        }
 
         let h = h.map(|h| h.max(out.height + e.bp_v()));
         let captions = g.captions;
         let mut f = self.finish(id, w, h, out, c, e);
-        // Captions sit above the table's own box.
+        // Captions sit outside the table's own box.
         let mut top = 0.0;
-        let mut above = Vec::new();
+        let mut bottom = 0.0;
+        let mut placed = Vec::new();
         for cap in captions {
             let ce = self.edges(cap, w);
             let cc = Constraint::new(w, None, Width::Exact((w - ce.margin_h()).max(0.0)));
             let mut k = self.layout(cap, cc);
-            (k.x, k.y) = (ce.margin[LEFT], top + ce.margin[TOP]);
-            top += k.h + ce.margin_v();
-            above.push(k);
+            let below = self.style(cap).text.caption_bottom;
+            let at = if below { &mut bottom } else { &mut top };
+            (k.x, k.y) = (ce.margin[LEFT], *at + ce.margin[TOP]);
+            *at += k.h + ce.margin_v();
+            placed.push((below, k));
         }
-        if !above.is_empty() {
+        if !placed.is_empty() {
             f.children.iter_mut().for_each(|k| k.y += top);
             f.pending.iter_mut().for_each(|p| p.y += top);
             f.first_baseline = f.first_baseline.map(|b| b + top);
             f.last_baseline = f.last_baseline.map(|b| b + top);
             f.h += top;
             f.box_top = top;
-            for k in above {
+            let end = f.h;
+            for (below, mut k) in placed {
+                if below {
+                    k.y += end;
+                }
                 let p = f.adopt(k);
                 f.pending.extend(p);
             }
+            f.h += bottom;
+            f.box_bottom = bottom;
         }
         f
+    }
+}
+
+/// Boxes that draw the winning borders of a collapsed table, centred on the
+/// grid lines at `xs` and `ys`. Equal neighbours are joined.
+fn collapsed_fragments(t: &Collapsed, xs: &[f32], ys: &[f32], out: &mut Vec<Fragment>) {
+    let mut line = |e: Edge, x: f32, y: f32, w: f32, h: f32, side: usize| {
+        let mut s = ComputedStyle { display: Display::Block, ..Default::default() };
+        s.border_style[side] = match e.style {
+            BorderStyle::Inset => BorderStyle::Ridge,
+            BorderStyle::Outset => BorderStyle::Groove,
+            other => other,
+        };
+        s.border_width[side] = e.width;
+        s.border_color[side] = Some(e.color);
+        let mut f = Fragment::new(Rc::new(s), None, w, h);
+        (f.x, f.y) = (x, y);
+        out.push(f);
+    };
+    // Horizontal lines reach over the vertical ones they meet.
+    let reach = |x: usize, y: usize| {
+        let meets = [y.checked_sub(1), Some(y).filter(|&y| y < t.rows)];
+        meets.into_iter().flatten().filter_map(|r| t.v(x, r)).map(|e| e.width).fold(0.0, f32::max) / 2.0
+    };
+    for y in 0..=t.rows {
+        let mut c = 0;
+        while c < t.cols {
+            let start = c;
+            let e = t.h(y, c);
+            while c < t.cols && t.h(y, c) == e {
+                c += 1;
+            }
+            if let Some(e) = e {
+                let (a, b) = (xs[start] - reach(start, y), xs[c] + reach(c, y));
+                line(e, a, ys[y] - e.width / 2.0, b - a, e.width, TOP);
+            }
+        }
+    }
+    for x in 0..=t.cols {
+        let mut r = 0;
+        while r < t.rows {
+            let start = r;
+            let e = t.v(x, r);
+            while r < t.rows && t.v(x, r) == e {
+                r += 1;
+            }
+            if let Some(e) = e {
+                line(e, xs[x] - e.width / 2.0, ys[start], e.width, ys[r] - ys[start], LEFT);
+            }
+        }
     }
 }
 
@@ -377,7 +689,7 @@ fn distribute_columns(cols: &[Column], space: f32, fixed_layout: bool) -> Vec<f3
     }
     let pct = |c: &Column| c.pct.map(|p| (p * space).max(c.min));
     if fixed_layout {
-        let known: Vec<Option<f32>> = cols.iter().map(|c| pct(c).or(c.fixed)).collect();
+        let known: Vec<Option<f32>> = cols.iter().map(|c| pct(c).map(|p| p + c.extra).or(c.fixed)).collect();
         let used: f32 = known.iter().flatten().sum();
         let unknown = known.iter().filter(|k| k.is_none()).count();
         let free = (space - used).max(0.0);
@@ -408,17 +720,30 @@ fn distribute_columns(cols: &[Column], space: f32, fixed_layout: bool) -> Vec<f3
     let mut out = guesses[3].clone();
     let free = space - sums[3];
     let pick = |f: &dyn Fn(&Column) -> bool| (0..n).filter(|&i| f(&cols[i])).collect::<Vec<_>>();
-    let mut to = pick(&|c| c.pct.is_none() && c.fixed.is_none());
+    // CSS Tables 3 §3.9.3.1: each rule applies if the ones above match nothing.
+    // Like Chrome, empty automatic columns come before fixed ones.
+    let auto = |c: &Column| c.pct.is_none() && c.fixed.is_none();
+    let mut to = pick(&|c| auto(c) && c.max > 0.0);
+    let mut weight: fn(&Column) -> f32 = |c| c.max;
     if to.is_empty() {
-        to = pick(&|c| c.pct.is_none());
+        to = pick(&auto);
+        weight = |_| 1.0;
+    }
+    if to.is_empty() {
+        to = pick(&|c| c.pct.is_none() && c.fixed.is_some() && c.max > 0.0);
+        weight = |c| c.max;
+    }
+    if to.is_empty() {
+        to = pick(&|c| c.pct.is_some_and(|p| p > 0.0));
+        weight = |c| c.pct.unwrap_or(0.0);
     }
     if to.is_empty() {
         to = pick(&|_| true);
+        weight = |_| 1.0;
     }
-    let total: f32 = to.iter().map(|&i| out[i]).sum();
-    let count = to.len() as f32;
+    let total: f32 = to.iter().map(|&i| weight(&cols[i])).sum();
     for i in to {
-        out[i] += if total > 0.0 { free * out[i] / total } else { free / count };
+        out[i] += free * weight(&cols[i]) / total.max(1e-9);
     }
     out
 }

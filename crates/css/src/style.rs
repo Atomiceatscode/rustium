@@ -83,6 +83,10 @@ keywords! {
     TextTransform { None = "none", Uppercase = "uppercase", Lowercase = "lowercase", Capitalize = "capitalize" }
     WhiteSpace { Normal = "normal", Pre = "pre", Nowrap = "nowrap", PreWrap = "pre-wrap", PreLine = "pre-line",
                  BreakSpaces = "break-spaces" }
+    OverflowWrap { Normal = "normal", BreakWord = "break-word", Anywhere = "anywhere" }
+    WordBreak { Normal = "normal", BreakAll = "break-all", KeepAll = "keep-all" }
+    UnicodeBidi { Normal = "normal", Embed = "embed", Isolate = "isolate" | "-webkit-isolate",
+                  Override = "bidi-override", IsolateOverride = "isolate-override", Plaintext = "plaintext" }
     FlexDirection { Row = "row", RowReverse = "row-reverse", Column = "column", ColumnReverse = "column-reverse" }
     FlexWrap { Nowrap = "nowrap", Wrap = "wrap", WrapReverse = "wrap-reverse" }
     /// Shared by the `justify-*` and `align-*` properties.
@@ -197,7 +201,14 @@ pub struct TextStyle {
     pub text_indent: Lp,
     pub text_transform: TextTransform,
     pub white_space: WhiteSpace,
-    pub break_words: bool,
+    pub overflow_wrap: OverflowWrap,
+    pub word_break: WordBreak,
+    /// Soft hyphens allow breaks.
+    pub hyphens: bool,
+    /// `text-wrap: balance`.
+    pub balance: bool,
+    pub tab_size: f32,
+    pub rtl: bool,
     pub letter_spacing: f32,
     pub word_spacing: f32,
     pub shadow: Rc<[Shadow]>,
@@ -212,6 +223,7 @@ pub struct TextStyle {
     pub pointer_events: bool,
     pub border_collapse: bool,
     pub border_spacing: (f32, f32),
+    pub caption_bottom: bool,
     pub fill: SvgPaint,
     pub stroke: SvgPaint,
     pub stroke_width: f32,
@@ -357,6 +369,8 @@ pub struct ComputedStyle {
     pub max_width: Size,
     pub max_height: Size,
     pub aspect_ratio: Option<f32>,
+    /// The ratio yields to an image's natural one (`auto && <ratio>`).
+    pub aspect_auto: bool,
     pub border_box: bool,
     /// `Size::Auto` or `Size::Lp`.
     pub margin: [Size; 4],
@@ -384,6 +398,7 @@ pub struct ComputedStyle {
     pub mask: FillLayers,
 
     pub vertical_align: VerticalAlign,
+    pub unicode_bidi: UnicodeBidi,
     pub text_decoration: DecorationLines,
     pub text_decoration_color: Option<Color>,
     pub text_overflow_ellipsis: bool,
@@ -437,7 +452,12 @@ impl Default for TextStyle {
             text_indent: Lp::ZERO,
             text_transform: TextTransform::None,
             white_space: WhiteSpace::Normal,
-            break_words: false,
+            overflow_wrap: OverflowWrap::Normal,
+            word_break: WordBreak::Normal,
+            hyphens: true,
+            balance: false,
+            tab_size: 8.0,
+            rtl: false,
             letter_spacing: 0.0,
             word_spacing: 0.0,
             shadow: Rc::new([]),
@@ -450,6 +470,7 @@ impl Default for TextStyle {
             pointer_events: true,
             border_collapse: false,
             border_spacing: (0.0, 0.0),
+            caption_bottom: false,
             fill: SvgPaint::Color(Some(Color::BLACK)),
             stroke: SvgPaint::None,
             stroke_width: 1.0,
@@ -488,6 +509,7 @@ impl Default for ComputedStyle {
             max_width: AUTO,
             max_height: AUTO,
             aspect_ratio: None,
+            aspect_auto: true,
             border_box: false,
             margin: [const { Size::Lp(Lp::ZERO) }; 4],
             padding: [ZERO; 4],
@@ -508,6 +530,7 @@ impl Default for ComputedStyle {
             background: FillLayers::default(),
             mask: FillLayers::default(),
             vertical_align: VerticalAlign::Baseline,
+            unicode_bidi: UnicodeBidi::Normal,
             text_decoration: DecorationLines::default(),
             text_decoration_color: None,
             text_overflow_ellipsis: false,

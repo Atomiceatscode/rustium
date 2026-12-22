@@ -68,6 +68,7 @@ pub struct Fragment {
     /// Where the box's own border and background start; table captions sit
     /// above them.
     pub box_top: f32,
+    pub box_bottom: f32,
     first_baseline: Option<f32>,
     last_baseline: Option<f32>,
     /// Absolutely positioned boxes still waiting for their containing block,
@@ -223,6 +224,7 @@ impl Fragment {
             fixed: false,
             padding: [0.0; 4],
             box_top: 0.0,
+            box_bottom: 0.0,
             first_baseline: None,
             last_baseline: None,
             pending: Vec::new(),
@@ -679,10 +681,8 @@ impl<'a> Layouter<'a> {
             _ => None,
         };
         let is_image = matches!(r, Replaced::Image { .. });
-        let ratio = s
-            .aspect_ratio
-            .or(svg_ratio)
-            .or_else(|| natural.filter(|n| is_image && n.0 > 0.0 && n.1 > 0.0).map(|n| n.0 / n.1));
+        let own = svg_ratio.or_else(|| natural.filter(|n| is_image && n.0 > 0.0 && n.1 > 0.0).map(|n| n.0 / n.1));
+        let ratio = if s.aspect_auto { own.or(s.aspect_ratio) } else { s.aspect_ratio.or(own) };
         let avail = match c.width {
             Width::Shrink(a) => a,
             _ => c.cbw,
@@ -835,7 +835,7 @@ impl<'a> Layouter<'a> {
             Replaced::Svg { ratio } => *ratio,
             _ => natural.filter(|n| n.1 > 0.0).map(|n| n.0 / n.1),
         };
-        match (definite(&s.height, None), s.aspect_ratio.or(ratio)) {
+        match (definite(&s.height, None), if s.aspect_auto { ratio.or(s.aspect_ratio) } else { s.aspect_ratio.or(ratio) }) {
             (Some(h), Some(r)) => (Self::to_border_box(s, h, e.bp_v()) - e.bp_v()) * r,
             _ => natural.map_or(if ratio.is_some() { 300.0 } else { 0.0 }, |n| n.0),
         }

@@ -4,6 +4,7 @@
 use rustium_css::style::*;
 use rustium_css::{ComputedStyle, PseudoElement, StyleTree};
 use rustium_dom::{Document, Element, Namespace, NodeData, NodeId};
+use crate::table::Collapsed;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -91,6 +92,8 @@ pub struct BoxNode {
     pub rowspan: u32,
     /// Vertically centres content (buttons and single-line inputs).
     pub center_content: bool,
+    /// The borders of a table with `border-collapse: collapse`.
+    pub(crate) collapsed: Option<Rc<Collapsed>>,
     pub(crate) intrinsic: Cell<Option<(f32, f32)>>,
 }
 
@@ -105,6 +108,9 @@ const MAX_DEPTH: usize = 512;
 impl BoxTree {
     pub fn get(&self, id: BoxId) -> &BoxNode {
         &self.nodes[id.0 as usize]
+    }
+    pub(crate) fn get_mut(&mut self, id: BoxId) -> &mut BoxNode {
+        &mut self.nodes[id.0 as usize]
     }
     fn push(&mut self, n: BoxNode) -> BoxId {
         self.nodes.push(n);
@@ -147,6 +153,7 @@ fn node(kind: BoxKind, style: Rc<ComputedStyle>, node: Option<NodeId>, children:
         control: None,
         legend: None,
         colspan: 1,
+        collapsed: None,
         rowspan: 1,
         center_content: false,
         intrinsic: Cell::new(None),
@@ -255,9 +262,17 @@ impl Builder<'_> {
         out: &mut Vec<BoxId>,
     ) {
         match style.display {
-            Display::None | Display::TableColumn | Display::TableColumnGroup => return,
+            Display::None => return,
+            Display::TableColumn | Display::TableColumnGroup => {
+                kids.retain(|&k| self.is_column(k));
+                let mut b = node(BoxKind::BlockContainer, style, n, kids);
+                let span = n.and_then(|n| self.doc.attr(n, "span")).and_then(|v| v.trim().parse::<u32>().ok());
+                b.colspan = span.unwrap_or(1).clamp(1, 1000);
+                return out.push(self.tree.push(b));
+            }
             Display::Contents => return out.extend(kids),
             Display::Inline => {
+                kids.retain(|&k| !self.is_column(k));
                 // Block-level children split the inline: each piece becomes its
                 // own inline box around the blocks (CSS 2 §9.2.1.1).
                 if kids.iter().all(|&k| self.is_inline_level(k) || self.is_neutral(k)) {
@@ -293,6 +308,9 @@ impl Builder<'_> {
                 | Display::TableHeaderGroup
                 | Display::TableFooterGroup
         );
+        if !matches!(style.display, Display::Table | Display::InlineTable) {
+            kids.retain(|&k| !self.is_column(k));
+        }
         if !is_table_part {
             kids = self.wrap_orphan_table_parts(&style, kids);
         }
@@ -331,7 +349,18 @@ impl Builder<'_> {
                 || (self.doc.is_html(n, "select") && !self.doc.is_list_box(n));
         }
         b.marker = marker;
-        out.push(self.tree.push(b));
+        let collapse = b.kind == BoxKind::Table && b.style.text.border_collapse;
+        let id = self.tree.push(b);
+        if collapse {
+            self.tree.collapse_borders(id);
+        }
+        out.push(id);
+    }
+
+    fn is_column(&self, id: BoxId) -> bool {
+        let b = self.tree.get(id);
+        matches!(b.style.display, Display::TableColumn | Display::TableColumnGroup)
+            && !matches!(b.kind, BoxKind::Text(_))
     }
 
     /// Ensures children are all inline-level or all block-level.
@@ -425,7 +454,7 @@ impl Builder<'_> {
         for k in kids {
             let d = self.tree.get(k).style.display;
             let is_text = matches!(self.tree.get(k).kind, BoxKind::Text(_));
-            if !is_text && (is_group(d) || d == Display::TableCaption) {
+            if !is_text && (is_group(d) || d == Display::TableCaption) || self.is_column(k) {
                 self.flush_rows(style, &mut rows, &mut out);
                 out.push(k);
             } else {
@@ -434,7 +463,7 @@ impl Builder<'_> {
         }
         self.flush_rows(style, &mut rows, &mut out);
         out.sort_by_key(|&k| match self.tree.get(k).style.display {
-            Display::TableCaption => 0,
+            Display::TableCaption | Display::TableColumn | Display::TableColumnGroup => 0,
             Display::TableHeaderGroup => 1,
             Display::TableFooterGroup => 3,
             _ => 2,

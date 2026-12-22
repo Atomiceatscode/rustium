@@ -42,6 +42,9 @@ pub fn run(o: &Options) -> Result<(), String> {
         if o.dump_dom {
             println!("{}", page.doc.inner_html(rustium_dom::Document::ROOT));
         }
+        if o.dump_layout {
+            print!("{}", page.dump_layout());
+        }
         if let Some(path) = &o.screenshot {
             if o.full_page {
                 let (_, h) = page.size();

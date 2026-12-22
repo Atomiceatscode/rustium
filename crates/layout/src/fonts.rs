@@ -20,6 +20,8 @@ pub struct Glyph {
     /// Offset from the start of the text, on the baseline (y grows downwards).
     pub x: f32,
     pub y: f32,
+    /// Byte offset of the characters it stands for.
+    pub at: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -45,6 +47,8 @@ impl FontMetrics {
 struct LoadedFace {
     face: rustybuzz::Face<'static>,
     upem: f32,
+    /// Ascent, descent and line gap in font units.
+    vertical: (f32, f32, f32),
     /// Code points the face may be used for; empty means all.
     ranges: Rc<[(u32, u32)]>,
     /// The family lacks a bold or italic face, so this one is altered.
@@ -116,7 +120,7 @@ pub struct FontContext {
     web_version: u64,
     families: HashMap<FamilyKey, Rc<[FaceId]>>,
     fallback: HashMap<(char, bool), Option<FaceId>>,
-    shaped: HashMap<(FaceId, u32, String), Rc<ShapedText>>,
+    shaped: HashMap<(FaceId, u32, bool, String), Rc<ShapedText>>,
 }
 
 /// Fonts tried when nothing in `font-family` covers a character.
@@ -137,6 +141,35 @@ const FALLBACK_FAMILIES: &[&str] = &[
     "Noto Sans CJK SC",
     "Noto Emoji",
 ];
+
+/// The fonts Chrome was seen to use for characters the page's fonts lack.
+fn fallback_families(c: char) -> &'static [&'static str] {
+    match c as u32 {
+        0x0530..=0x05ff | 0x0600..=0x06ff => &["Arial", "Segoe UI"],
+        0x0700..=0x074f | 0x10000..=0x13fff => &["Segoe UI Historic"],
+        0x0780..=0x07bf => &["MV Boli"],
+        0x07c0..=0x07ff | 0x1200..=0x139f | 0x2d30..=0x2ddf => &["Ebrima"],
+        0x0900..=0x0dff | 0x1c50..=0x1c7f | 0xa8e0..=0xa8ff => &["Nirmala UI"],
+        0x0e00..=0x0e7f => &["Tahoma", "Leelawadee UI"],
+        0x0e80..=0x0eff | 0x1780..=0x17ff => &["Leelawadee UI"],
+        0x0f00..=0x0fff => &["Microsoft Himalaya"],
+        0x1000..=0x109f => &["Myanmar Text"],
+        0x10a0..=0x10ff => &["Sylfaen", "Segoe UI"],
+        0x13a0..=0x167f | 0xab70..=0xabbf => &["Gadugi"],
+        0x1800..=0x18af => &["Mongolian Baiti"],
+        0x1100..=0x11ff | 0x3130..=0x318f | 0xac00..=0xd7ff => &["Malgun Gothic"],
+        0x2070..=0x209f | 0x2100..=0x214f => &["Times New Roman", "Segoe UI Symbol"],
+        0x23e9..=0x23f3 | 0x1f000..=0x1faff => &["Segoe UI Emoji", "Segoe UI Symbol"],
+        0x2190..=0x23ff | 0x27c0..=0x27ef | 0x2900..=0x2aff | 0x1d400..=0x1d7ff => &["Cambria Math", "Segoe UI Symbol"],
+        0x2460..=0x24ff | 0x2150..=0x218f => &["Arial Unicode MS", "Segoe UI Symbol"],
+        0x25a0..=0x27bf | 0x2800..=0x28ff | 0x2b00..=0x2bff => &["Segoe UI Symbol"],
+        0x3040..=0x30ff | 0x31f0..=0x31ff => &["Yu Gothic", "MS Gothic"],
+        0x2e80..=0x303f | 0x3100..=0x312f | 0x3200..=0x9fff | 0xf900..=0xfaff | 0xff00..=0xffef | 0x20000..=0x3ffff => {
+            &["Microsoft YaHei", "Yu Gothic", "SimSun", "Noto Sans CJK SC"]
+        }
+        _ => &[],
+    }
+}
 
 fn generic_families(name: &str) -> Option<&'static [&'static str]> {
     Some(match name.to_ascii_lowercase().as_str() {
@@ -206,6 +239,7 @@ impl FontContext {
         index: u32,
         instance: Instance,
         ranges: Rc<[(u32, u32)]>,
+        installed: bool,
     ) -> Option<FaceId> {
         let mut face = rustybuzz::Face::from_slice(data, index)?;
         if instance.weight != 0 {
@@ -213,8 +247,9 @@ impl FontContext {
             face.set_variations(&[rustybuzz::Variation { tag, value: instance.weight as f32 }]);
         }
         let upem = face.units_per_em() as f32;
+        let vertical = vertical_metrics(&face, installed);
         let f = FaceId(u16::try_from(self.faces.len()).ok()?);
-        self.faces.push(LoadedFace { face, upem, ranges, bold: instance.bold, oblique: instance.oblique });
+        self.faces.push(LoadedFace { face, upem, vertical, ranges, bold: instance.bold, oblique: instance.oblique });
         Some(f)
     }
 
@@ -236,7 +271,7 @@ impl FontContext {
             return Some(f);
         }
         let (data, index) = self.db.with_face_data(id, |d, i| (d.to_vec(), i))?;
-        let f = self.add_face(Box::leak(data.into_boxed_slice()), index, instance, Rc::new([]))?;
+        let f = self.add_face(Box::leak(data.into_boxed_slice()), index, instance, Rc::new([]), true)?;
         self.by_db_id.insert((id, instance), f);
         Some(f)
     }
@@ -267,7 +302,7 @@ impl FontContext {
                                 .web_data
                                 .entry(url.clone())
                                 .or_insert_with(|| Box::leak(data.to_vec().into_boxed_slice()));
-                            let face = self.add_face(data, 0, instance, f.ranges.clone());
+                            let face = self.add_face(data, 0, instance, f.ranges.clone(), false);
                             self.by_url.insert(key, face);
                             face
                         }
@@ -325,9 +360,13 @@ impl FontContext {
         if let Some(&f) = self.fallback.get(&(c, bold)) {
             return f;
         }
+        // Private characters mean nothing in another font.
+        if matches!(c as u32, 0xe000..=0xf8ff) {
+            return None;
+        }
         let weight = if bold { 700 } else { 400 };
         let mut found = None;
-        for name in FALLBACK_FAMILIES {
+        for name in fallback_families(c).iter().chain(FALLBACK_FAMILIES) {
             if let Some(f) = self.query(name, weight, false).filter(|&f| self.covers(f, c)) {
                 found = Some(f);
                 break;
@@ -337,19 +376,28 @@ impl FontContext {
         found
     }
 
+    pub fn primary_face(&mut self, s: &TextStyle) -> Option<FaceId> {
+        self.faces_for(s).first().copied()
+    }
+
     pub fn metrics(&mut self, s: &TextStyle) -> FontMetrics {
-        let Some(&f) = self.faces_for(s).first() else {
+        let Some(f) = self.primary_face(s) else {
             let z = s.font_size;
             return FontMetrics { ascent: z * 0.8, descent: z * 0.2, line_gap: 0.0, x_height: z * 0.5 };
         };
+        self.face_metrics(f, s.font_size)
+    }
+
+    pub fn face_metrics(&self, f: FaceId, size: f32) -> FontMetrics {
         let l = &self.faces[f.0 as usize];
-        let k = s.font_size / l.upem;
+        let k = size / l.upem;
+        // Rounding keeps line boxes on whole pixels.
+        let (ascent, descent, gap) = l.vertical;
         FontMetrics {
-            // Rounding keeps line boxes on whole pixels.
-            ascent: (l.face.ascender() as f32 * k).round(),
-            descent: (-l.face.descender() as f32 * k).round(),
-            line_gap: (l.face.line_gap() as f32 * k).max(0.0),
-            x_height: l.face.x_height().map_or(s.font_size * 0.5, |x| x as f32 * k),
+            ascent: (ascent * k).round(),
+            descent: (descent * k).round(),
+            line_gap: (gap * k).round(),
+            x_height: l.face.x_height().map_or(size * 0.5, |x| x as f32 * k),
         }
     }
 
@@ -357,7 +405,7 @@ impl FontContext {
     pub fn exact_ascent(&mut self, s: &TextStyle) -> f32 {
         let Some(&f) = self.faces_for(s).first() else { return s.font_size * 0.8 };
         let l = &self.faces[f.0 as usize];
-        l.face.ascender() as f32 * s.font_size / l.upem
+        l.vertical.0 * s.font_size / l.upem
     }
 
     /// Average and maximum character widths, which size text fields.
@@ -377,46 +425,63 @@ impl FontContext {
         let bold = s.font_weight >= 600;
         let mut run = String::new();
         let mut run_face: Option<FaceId> = None;
-        for c in text.chars() {
+        let mut start = 0;
+        for (at, c) in text.char_indices() {
             // Joiners, variation selectors and spaces stay with the current run.
-            let sticky = matches!(c, ' ' | '\u{200c}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}');
+            let sticky = matches!(c, ' ' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{ad}' | '\u{fe00}'..='\u{fe0f}');
             let face = match run_face {
                 Some(f) if sticky => Some(f),
                 _ => self.face_for_char(&faces, c, bold).or(faces.first().copied()),
             };
             if face != run_face && !run.is_empty() {
-                self.shape_run(&run, run_face, s, &mut out);
+                self.shape_run(&run, run_face, s, &mut out, start);
                 run.clear();
+                start = at;
             }
             run_face = face;
             run.push(c);
         }
         if !run.is_empty() {
-            self.shape_run(&run, run_face, s, &mut out);
+            self.shape_run(&run, run_face, s, &mut out, start);
         }
         out
     }
 
-    fn shape_run(&mut self, text: &str, face: Option<FaceId>, s: &TextStyle, out: &mut ShapedText) {
+    fn shape_run(&mut self, text: &str, face: Option<FaceId>, s: &TextStyle, out: &mut ShapedText, start: usize) {
         let Some(face) = face else { return };
-        let shaped = self.shape_word(text, face, s.font_size);
-        if s.letter_spacing == 0.0 && s.word_spacing == 0.0 {
-            let base = out.width;
-            out.glyphs.extend(shaped.glyphs.iter().map(|g| Glyph { x: g.x + base, ..*g }));
+        let spaced = s.letter_spacing != 0.0;
+        let shaped = self.shape_word(text, face, s.font_size, !spaced);
+        let base = out.width;
+        if !spaced && s.word_spacing == 0.0 {
+            out.glyphs.extend(shaped.glyphs.iter().map(|g| Glyph { x: g.x + base, at: g.at + start as u32, ..*g }));
             out.width += shaped.width;
             return;
         }
-        // With extra spacing, shape per character so every cluster gets its gap.
-        for c in text.chars() {
-            let g = self.shape_word(c.encode_utf8(&mut [0; 4]), face, s.font_size);
-            let base = out.width;
-            out.glyphs.extend(g.glyphs.iter().map(|g| Glyph { x: g.x + base, ..*g }));
-            out.width += g.width + s.letter_spacing + if c == ' ' { s.word_spacing } else { 0.0 };
+        // Every cluster is followed by a gap.
+        let mut extra = 0.0;
+        let mut previous = None;
+        for g in &shaped.glyphs {
+            if let Some(p) = previous.filter(|&p| p != g.at) {
+                extra += s.letter_spacing + if text[p as usize..].starts_with(' ') { s.word_spacing } else { 0.0 };
+            }
+            previous = Some(g.at);
+            out.glyphs.push(Glyph { x: g.x + base + extra, at: g.at + start as u32, ..*g });
         }
+        if let Some(p) = previous {
+            extra += s.letter_spacing + if text[p as usize..].starts_with(' ') { s.word_spacing } else { 0.0 };
+        }
+        out.width += shaped.width + extra;
     }
 
-    fn shape_word(&mut self, text: &str, face: FaceId, size: f32) -> Rc<ShapedText> {
-        let key = (face, size.to_bits(), text.to_string());
+    /// How much closer two characters are than their widths suggest.
+    pub fn kerning(&mut self, a: char, b: char, s: &TextStyle) -> f32 {
+        let mut buf = [0; 4];
+        let alone = self.shape(a.encode_utf8(&mut buf), s).width + self.shape(b.encode_utf8(&mut buf), s).width;
+        self.shape(&String::from_iter([a, b]), s).width - alone
+    }
+
+    fn shape_word(&mut self, text: &str, face: FaceId, size: f32, ligatures: bool) -> Rc<ShapedText> {
+        let key = (face, size.to_bits(), ligatures, text.to_string());
         if let Some(s) = self.shaped.get(&key) {
             return s.clone();
         }
@@ -425,7 +490,8 @@ impl FontContext {
         let mut buf = UnicodeBuffer::new();
         buf.push_str(text);
         buf.guess_segment_properties();
-        let shaped = rustybuzz::shape(&l.face, &[], buf);
+        let off = [b"liga", b"clig"].map(|t| rustybuzz::Feature::new(ttf_parser::Tag::from_bytes(t), 0, ..));
+        let shaped = rustybuzz::shape(&l.face, if ligatures { &[] } else { &off }, buf);
         let mut out = ShapedText::default();
         let mut x = 0;
         for (i, p) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
@@ -434,6 +500,7 @@ impl FontContext {
                 id: i.glyph_id as u16,
                 x: (x + p.x_offset) as f32 * k,
                 y: -p.y_offset as f32 * k,
+                at: i.cluster,
             });
             x += p.x_advance;
         }
@@ -469,6 +536,27 @@ impl FontContext {
         }
         size / l.upem
     }
+}
+
+/// Installed fonts use the metrics Windows gives them; web fonts have the
+/// same ones everywhere.
+fn vertical_metrics(face: &ttf_parser::Face, installed: bool) -> (f32, f32, f32) {
+    let (a, d, g) = (face.ascender() as f32, -face.descender() as f32, face.line_gap() as f32);
+    if installed {
+        if let Some(o) = face.tables().os2 {
+            // Windows heeds USE_TYPO_METRICS whatever the table's version.
+            let selection = face.raw_face().table(ttf_parser::Tag::from_bytes(b"OS/2")).and_then(|t| t.get(63));
+            if selection.is_some_and(|b| b & 0x80 != 0) {
+                let (a, d, g) = (o.typographic_ascender(), o.typographic_descender(), o.typographic_line_gap());
+                return (a as f32, -d as f32, (g as f32).max(0.0));
+            }
+            let (wa, wd) = (o.windows_ascender() as f32, -o.windows_descender() as f32);
+            if wa + wd > 0.0 {
+                return (wa, wd, (a + d + g - wa - wd).max(0.0));
+            }
+        }
+    }
+    (a, d, g.max(0.0))
 }
 
 /// The range of a variable font's weight axis.

@@ -462,6 +462,44 @@ impl Page {
         find_fragment(self.layout.as_ref()?, n, 0.0, 0.0).map(|(f, x, y)| Rect::new(x, y, f.w, f.h))
     }
 
+    /// One line per element with a box: a selector path, then the left, top,
+    /// width and height of its bounding box.
+    pub fn dump_layout(&self) -> String {
+        fn visit(f: &Fragment, x: f32, y: f32, fixed: (f32, f32), out: &mut HashMap<NodeId, Rect>) {
+            for c in &f.children {
+                let (x, y) = if c.fixed { (fixed.0 + c.x, fixed.1 + c.y) } else { (x + c.x, y + c.y) };
+                let is_box = !matches!(c.kind, FragmentKind::Text(_) | FragmentKind::Shape(_));
+                if let Some(n) = c.node.filter(|_| is_box) {
+                    let r = Rect::new(x, y, c.w, c.h);
+                    out.entry(n)
+                        .and_modify(|o| {
+                            let (a, b) = (*o, r);
+                            *o = Rect { x0: a.x0.min(b.x0), y0: a.y0.min(b.y0), x1: a.x1.max(b.x1), y1: a.y1.max(b.y1) };
+                        })
+                        .or_insert(r);
+                }
+                visit(c, x, y, fixed, out);
+            }
+        }
+        let mut rects = HashMap::new();
+        if let Some(l) = &self.layout {
+            visit(l, 0.0, 0.0, self.scroll.page, &mut rects);
+        }
+        let mut out = String::new();
+        for n in self.doc.descendants(Document::ROOT) {
+            let Some(r) = rects.get(&n) else { continue };
+            let mut path = Vec::new();
+            for a in self.ancestors(Some(n)) {
+                let (Some(e), Some(p)) = (self.doc.element(a), self.doc.parent(a)) else { continue };
+                let index = self.doc.children(p).iter().filter(|&&c| self.doc.element(c).is_some()).take_while(|&&c| c != a).count();
+                path.push(format!("{}:{}", e.name, index + 1));
+            }
+            path.reverse();
+            out += &format!("{}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\n", path.join(">"), r.x0, r.y0, r.w(), r.h());
+        }
+        out
+    }
+
     /// A caret after the text of the focused field, in viewport coordinates.
     fn caret(&self) -> Option<Rect> {
         let n = self.focused?;

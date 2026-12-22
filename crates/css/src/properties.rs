@@ -160,10 +160,12 @@ fn copy(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> Option<bool
             "color" => color, "font-family" => font_family, "font-size" => font_size, "font-weight" => font_weight,
             "font-style" => italic, "line-height" => line_height, "text-align" => text_align,
             "text-indent" => text_indent, "text-transform" => text_transform, "white-space" => white_space,
-            "overflow-wrap" => break_words, "letter-spacing" => letter_spacing, "word-spacing" => word_spacing,
+            "overflow-wrap" => overflow_wrap, "word-break" => word_break, "hyphens" => hyphens,
+            "text-wrap" => balance, "tab-size" => tab_size, "direction" => rtl, "letter-spacing" => letter_spacing, "word-spacing" => word_spacing,
             "list-style-type" => list_style_type, "list-style-position" => list_style_inside,
             "visibility" => visible, "cursor" => cursor, "pointer-events" => pointer_events,
             "border-collapse" => border_collapse, "border-spacing" => border_spacing,
+            "caption-side" => caption_bottom,
             "fill" => fill, "stroke" => stroke, "stroke-width" => stroke_width, "fill-opacity" => fill_opacity,
             "stroke-opacity" => stroke_opacity, "fill-rule" => fill_even_odd, "stroke-linejoin" => stroke_round_join,
             "accent-color" => accent_color, "text-shadow" => shadow, "quotes" => quotes, "color-scheme" => dark,
@@ -195,7 +197,7 @@ fn copy(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> Option<bool
             "background-clip" => { background.clip }, "background-attachment" => { background.fixed },
             "mask-image" => { mask.image }, "mask-position" => { mask.position }, "mask-size" => { mask.size },
             "mask-repeat" => { mask.repeat }, "mask-origin" => { mask.origin }, "mask-clip" => { mask.clip },
-            "vertical-align" => { vertical_align }, "transform-origin" => { transform_origin },
+            "vertical-align" => { vertical_align }, "unicode-bidi" => { unicode_bidi }, "transform-origin" => { transform_origin },
             "translate" => { translate }, "rotate" => { rotate }, "scale" => { scale },
             "counter-reset" => { counter_reset }, "counter-increment" => { counter_increment },
             "counter-set" => { counter_set },
@@ -314,6 +316,7 @@ pub fn apply(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCont
                 None if auto => None,
                 None => return None,
             };
+            s.aspect_auto = auto;
             set!(s.aspect_ratio, ratio)
         }
         "box-sizing" => set!(
@@ -603,13 +606,64 @@ pub fn apply(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCont
             set!(s.text_mut().white_space, v)
         }
         "overflow-wrap" => {
-            let v = matches!(c.ident()?.as_str(), "break-word" | "anywhere");
-            set!(s.text_mut().break_words, v)
+            let v = OverflowWrap::from_keyword(&c.ident()?)?;
+            set!(s.text_mut().overflow_wrap, v)
         }
         "word-break" => {
-            let v = matches!(c.ident()?.as_str(), "break-all" | "break-word");
-            set!(s.text_mut().break_words, v)
+            let k = c.ident()?;
+            if k == "break-word" {
+                s.text_mut().overflow_wrap = OverflowWrap::Anywhere;
+                set!(s.text_mut().word_break, WordBreak::Normal)
+            } else {
+                let v = WordBreak::from_keyword(&k)?;
+                set!(s.text_mut().word_break, v)
+            }
         }
+        "line-break" => {
+            if c.ident()? == "anywhere" {
+                s.text_mut().overflow_wrap = OverflowWrap::Anywhere;
+                s.text_mut().word_break = WordBreak::BreakAll;
+            }
+            Some(())
+        }
+        "hyphens" => {
+            let v = c.ident()? != "none";
+            set!(s.text_mut().hyphens, v)
+        }
+        "text-wrap" | "text-wrap-mode" | "text-wrap-style" => {
+            while let Some(k) = c.ident() {
+                let t = s.text_mut();
+                match k.as_str() {
+                    "nowrap" => {
+                        t.white_space = match t.white_space {
+                            WhiteSpace::Normal => WhiteSpace::Nowrap,
+                            WhiteSpace::PreWrap => WhiteSpace::Pre,
+                            w => w,
+                        }
+                    }
+                    "wrap" => {
+                        t.white_space = match t.white_space {
+                            WhiteSpace::Nowrap => WhiteSpace::Normal,
+                            WhiteSpace::Pre => WhiteSpace::PreWrap,
+                            w => w,
+                        }
+                    }
+                    "balance" => t.balance = true,
+                    "auto" | "pretty" | "stable" => t.balance = false,
+                    _ => return None,
+                }
+            }
+            Some(())
+        }
+        "tab-size" => {
+            let v = c.number()?;
+            set!(s.text_mut().tab_size, v.max(0.0))
+        }
+        "direction" => {
+            let v = c.ident()? == "rtl";
+            set!(s.text_mut().rtl, v)
+        }
+        "unicode-bidi" => keyword!(s.unicode_bidi, UnicodeBidi),
         "letter-spacing" => {
             let v = if c.eat_ident("normal") { 0.0 } else { c.length()? };
             set!(s.text_mut().letter_spacing, v)
@@ -764,6 +818,10 @@ pub fn apply(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCont
             let x = c.length()?;
             let y = if c.done() { x } else { c.length()? };
             set!(s.text_mut().border_spacing, (x, y))
+        }
+        "caption-side" => {
+            let v = matches!(c.ident()?.as_str(), "bottom" | "block-end");
+            set!(s.text_mut().caption_bottom, v)
         }
         "table-layout" => set!(s.table_layout_fixed, c.ident()? == "fixed"),
 

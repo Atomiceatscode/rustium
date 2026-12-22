@@ -131,7 +131,7 @@ pub fn presentational_hints(doc: &Document, n: NodeId, e: &Element) -> Vec<Decla
         "table" => {
             if let Some(b) = e.attr("border") {
                 let w = b.trim().parse::<u32>().unwrap_or(1);
-                let _ = write!(css, "border:{w}px outset gray;");
+                let _ = write!(css, "border:{w}px outset;");
             }
             if let Some(s) = e.attr("cellspacing").and_then(parse_dimension) {
                 let _ = write!(css, "border-spacing:{s};");
@@ -154,7 +154,7 @@ pub fn presentational_hints(doc: &Document, n: NodeId, e: &Element) -> Vec<Decla
                     let _ = write!(css, "padding:{d};");
                 }
                 if t.attr("border").is_some_and(|b| b.trim() != "0") {
-                    css.push_str("border:1px inset gray;");
+                    css.push_str("border:1px inset;");
                 }
             }
         }

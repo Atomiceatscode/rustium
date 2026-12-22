@@ -237,8 +237,8 @@ fn tables() {
          <td id=b rowspan=2 style='border:1px solid;padding:0;width:50px'><tr><td id=c style='border:1px solid;padding:0;height:10px'></table>",
         &[
             ("t", [0.0, 0.0, 103.0, 23.0]),
-            ("b", [51.0, 0.0, 52.0, 23.0]),
-            ("c", [0.0, 11.0, 52.0, 12.0]),
+            ("b", [51.5, 0.5, 51.0, 22.0]),
+            ("c", [0.5, 11.5, 51.0, 11.0]),
         ],
     );
 }

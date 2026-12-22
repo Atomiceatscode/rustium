@@ -197,7 +197,7 @@ fn is_inline_level(f: &Fragment) -> bool {
 }
 
 fn border_box(f: &Fragment, x: f32, y: f32) -> Rect {
-    Rect { x0: x, y0: y + f.box_top, x1: x + f.w, y1: y + f.h }
+    Rect { x0: x, y0: y + f.box_top, x1: x + f.w, y1: y + f.h - f.box_bottom }
 }
 
 fn padding_box(f: &Fragment, x: f32, y: f32) -> Rect {
@@ -952,13 +952,14 @@ impl<'a> Painter<'a> {
                 self.fill_rect(&strip(0.0, third), color, &cx);
                 self.fill_rect(&strip(w - third, w), color, &cx);
             }
-            BorderStyle::Groove | BorderStyle::Ridge => {
+            BorderStyle::Groove | BorderStyle::Ridge if w >= 2.0 => {
                 let raised = (style == BorderStyle::Ridge) == lit_from_top_left;
                 let (outer, inner) = if raised { (light, dark) } else { (dark, light) };
                 let mut cx = cx.clone();
                 cx.clip = cx.clip.intersect_path(quad, &cx.m);
-                self.fill_rect(&strip(0.0, w / 2.0), outer, &cx);
-                self.fill_rect(&strip(w / 2.0, w), inner, &cx);
+                let half = (w / 2.0).round();
+                self.fill_rect(&strip(0.0, half), outer, &cx);
+                self.fill_rect(&strip(half, w), inner, &cx);
             }
             BorderStyle::Inset | BorderStyle::Outset => {
                 let raised = (style == BorderStyle::Outset) == lit_from_top_left;
