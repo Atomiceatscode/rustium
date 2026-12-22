@@ -132,6 +132,12 @@ fn species(vm: &mut Vm, o: ObjId, len: f64) -> Res<ObjId> {
         if x == vm.p(P::ArrayCtor) && vm.has_own_species(x) {
             return new_len(vm, len);
         }
+        if !vm.parked.is_empty() && vm.is_constructor(c) {
+            let r = vm.realm_of_function(x);
+            if r != vm.realm && x == vm.intrinsic_of(r, P::ArrayCtor) {
+                return new_len(vm, len);
+            }
+        }
         c = vm.get(x, PropKey::Sym(SYM_SPECIES))?;
         if matches!(c, Value::Null) {
             c = Value::Undefined;

@@ -744,11 +744,11 @@ impl Vm {
                         let Value::Obj(id) = r!(f) else { break 'run self.call_error(&code, r!(f)) };
                         let at = base + f as usize + 2;
                         match &self.heap.objs[id.i()].kind {
-                            Kind::Closure(_) => {
+                            Kind::Closure(c) if c.realm == self.realm => {
                                 tri!(self.enter(id, at, n as usize, d, Value::Undefined, false));
                                 continue 'frame;
                             }
-                            Kind::Native(native) => {
+                            Kind::Native(native) if self.parked.is_empty() => {
                                 if (n as usize) < native.required as usize {
                                     break 'run self.too_few_arguments(id, n as usize);
                                 }
@@ -1123,6 +1123,9 @@ impl Vm {
     /// has no code of its own.
     fn enter_constructor(&mut self, f: ObjId, target: ObjId, at: usize, n: usize, ret: Reg) -> Res<bool> {
         let Kind::Closure(c) = &self.heap[f].kind else { return Ok(false) };
+        if c.realm != self.realm {
+            return Ok(false);
+        }
         if c.default_constructor {
             return Ok(false);
         }
@@ -1656,6 +1659,7 @@ impl Vm {
         let proto = self.new_with(proto_parent, Kind::Ordinary);
         let func = info.constructor.clone().unwrap_or_else(|| self.empty_func.clone());
         let c = Closure {
+            realm: self.realm,
             unit: code.unit.clone(),
             code: func.code.get().cloned(),
             env,

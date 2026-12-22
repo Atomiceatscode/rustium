@@ -297,6 +297,7 @@ pub struct Object {
 pub type Native = fn(&mut Vm, Value, &[Value]) -> Result<Value, Value>;
 
 pub struct NativeFn {
+    pub realm: u32,
     pub f: Native,
     pub constructor: bool,
     /// How many arguments it insists on.
@@ -316,6 +317,8 @@ pub struct Field {
 }
 
 pub struct Closure {
+    /// The realm it was made in.
+    pub realm: u32,
     pub func: Rc<Func>,
     pub unit: Rc<Unit>,
     pub code: Option<Rc<Code>>,

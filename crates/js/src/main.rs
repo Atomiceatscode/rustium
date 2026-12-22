@@ -278,6 +278,15 @@ fn install_262(vm: &mut Vm) {
         }
         Ok(Value::Null)
     });
+    vm.method(o, "createRealm", 0, |vm, _, _| {
+        let r = vm.new_realm(None);
+        let before = vm.switch(r);
+        install_262(vm);
+        let k = vm.heap.key("$262");
+        let made = vm.get(vm.global, k);
+        vm.switch(before);
+        made
+    });
     let all = vm.new_native("", 0, |_, _, _| Ok(Value::Null));
     vm.undefined_like = Some(all);
     vm.permanent.push(Value::Obj(all));
@@ -290,6 +299,7 @@ fn run_test(suite: &Suite, path: &Path, text: &str, m: &Meta, strict: bool) -> R
     let mut vm = new_vm(false, suite.stress);
     host(&mut vm).deadline = Some(Instant::now() + Duration::from_secs(if suite.stress { 60 } else { 20 }));
     install_262(&mut vm);
+    vm.hooks.switched = Some(|vm, from| vm.host = vm.parked[from as usize].host.take());
     let mut harness: Vec<&str> = Vec::new();
     if !has("raw") {
         harness.extend(["assert.js", "sta.js"]);

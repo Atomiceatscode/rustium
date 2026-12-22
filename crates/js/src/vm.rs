@@ -107,6 +107,11 @@ pub struct Hooks {
     pub trace: Option<fn(&Vm, &mut Vec<Value>)>,
     /// Called now and then by long running code. False stops it.
     pub tick: Option<fn(&mut Vm) -> bool>,
+    /// The realm that a native function should run in because of its `this`,
+    /// if that isn't its own.
+    pub realm_of: Option<fn(&Vm, Value) -> Option<u32>>,
+    /// Called after going from one realm, whose number it gets, to another.
+    pub switched: Option<fn(&mut Vm, u32)>,
 }
 
 /// The registers of all frames.
@@ -164,6 +169,27 @@ const STACK: usize = 1 << 19;
 const MAX_FRAMES: usize = 10_000;
 pub const TICKS: u32 = 20_000;
 
+/// A set of global objects, of the page or of a frame in it.
+///
+/// That of the running code is in the fields of the same names of [`Vm`]. The
+/// others are kept here.
+pub struct Realm {
+    intrinsics: Vec<ObjId>,
+    pub global: ObjId,
+    pub global_this: ObjId,
+    lexical_index: FastMap<Atom, u32>,
+    lexicals: Vec<(Value, bool)>,
+    object_shape: ShapeId,
+    array_shape: ShapeId,
+    fn_shapes: [ShapeId; 4],
+    immutable_proto: Option<ObjId>,
+    pub undefined_like: Option<ObjId>,
+    typed_ctors: Vec<ObjId>,
+    last_match: Option<(Str, Vec<usize>)>,
+    regexp_proto_shape: ShapeId,
+    pub host: Option<Box<dyn std::any::Any>>,
+}
+
 pub struct Vm {
     pub heap: Heap,
     /// The registers of all frames. Never reallocated, so that running code
@@ -175,6 +201,11 @@ pub struct Vm {
     pub(crate) tries: Vec<TryEntry>,
     /// The instruction being executed.
     pub(crate) pc: usize,
+    /// The current realm.
+    pub realm: u32,
+    /// All realms if there are several. The current one's place holds nothing
+    /// of value.
+    pub parked: Vec<Realm>,
     intrinsics: Vec<ObjId>,
     pub global: ObjId,
     /// The value of `this` at the top level.
@@ -246,6 +277,8 @@ impl Vm {
             frames: Vec::new(),
             tries: Vec::new(),
             pc: 0,
+            realm: 0,
+            parked: Vec::new(),
             intrinsics: vec![object; INTRINSICS],
             global: object,
             global_this: object,
@@ -300,6 +333,96 @@ impl Vm {
     }
     fn stack_overflow(&mut self) -> Value {
         self.range_error("Maximum call stack size exceeded")
+    }
+
+    // ---- realms -------------------------------------------------------
+
+    /// Makes a realm with fresh globals. The current one stays the same.
+    pub fn new_realm(&mut self, host: Option<Box<dyn std::any::Any>>) -> u32 {
+        let null = ShapeId(1);
+        let object = self.heap.new_obj(null, Kind::Ordinary);
+        let new = |host| Realm {
+            intrinsics: vec![object; INTRINSICS],
+            global: object,
+            global_this: object,
+            lexical_index: FastMap::default(),
+            lexicals: Vec::new(),
+            object_shape: null,
+            array_shape: null,
+            fn_shapes: [null; 4],
+            immutable_proto: Some(object),
+            undefined_like: None,
+            typed_ctors: Vec::new(),
+            last_match: None,
+            regexp_proto_shape: null,
+            host,
+        };
+        if self.parked.is_empty() {
+            self.parked.push(new(None));
+        }
+        self.parked.push(new(host));
+        let id = self.parked.len() as u32 - 1;
+        let before = self.switch(id);
+        crate::builtins::install(self);
+        self.switch(before);
+        id
+    }
+
+    /// Makes another realm the current one, and returns which one was.
+    pub fn switch(&mut self, to: u32) -> u32 {
+        let from = self.realm;
+        if to != from {
+            self.swap_with(from);
+            self.swap_with(to);
+            self.realm = to;
+            if let Some(f) = self.hooks.switched {
+                f(self, from);
+            }
+        }
+        from
+    }
+    fn swap_with(&mut self, i: u32) {
+        use std::mem::swap;
+        let r = &mut self.parked[i as usize];
+        swap(&mut r.intrinsics, &mut self.intrinsics);
+        swap(&mut r.global, &mut self.global);
+        swap(&mut r.global_this, &mut self.global_this);
+        swap(&mut r.lexical_index, &mut self.lexical_index);
+        swap(&mut r.lexicals, &mut self.lexicals);
+        swap(&mut r.object_shape, &mut self.object_shape);
+        swap(&mut r.array_shape, &mut self.array_shape);
+        swap(&mut r.fn_shapes, &mut self.fn_shapes);
+        swap(&mut r.immutable_proto, &mut self.immutable_proto);
+        swap(&mut r.undefined_like, &mut self.undefined_like);
+        swap(&mut r.typed_ctors, &mut self.typed_ctors);
+        swap(&mut r.last_match, &mut self.last_match);
+        swap(&mut r.regexp_proto_shape, &mut self.regexp_proto_shape);
+        swap(&mut r.host, &mut self.host);
+    }
+
+    /// The realm to run a function in, if it is not the current one.
+    fn other_realm(&self, f: ObjId, this: Value) -> Option<u32> {
+        let r = match &self.heap[f].kind {
+            Kind::Native(n) => self.hooks.realm_of.and_then(|h| h(self, this)).unwrap_or(n.realm),
+            Kind::Closure(c) => c.realm,
+            _ => return None,
+        };
+        (r != self.realm).then_some(r)
+    }
+    /// GetFunctionRealm (§7.3.24).
+    pub fn realm_of_function(&self, mut f: ObjId) -> u32 {
+        loop {
+            f = match &self.heap[f].kind {
+                Kind::Native(n) => return n.realm,
+                Kind::Closure(c) => return c.realm,
+                Kind::Bound { target, .. } | Kind::Proxy { target: Some(target), .. } => *target,
+                _ => return self.realm,
+            }
+        }
+    }
+    /// An intrinsic object of any realm.
+    pub fn intrinsic_of(&self, realm: u32, p: P) -> ObjId {
+        if realm == self.realm { self.p(p) } else { self.parked[realm as usize].intrinsics[p as usize] }
     }
 
     #[inline(always)]
@@ -360,6 +483,10 @@ impl Vm {
         roots.extend(self.intrinsics.iter().map(|&o| Value::Obj(o)));
         roots.extend([Value::Obj(self.global), Value::Obj(self.global_this), Value::Obj(self.callee), self.new_target]);
         roots.extend(self.lexicals.iter().map(|l| l.0));
+        for r in &self.parked {
+            roots.extend(r.intrinsics.iter().chain([&r.global, &r.global_this]).chain(&r.undefined_like).map(|&o| Value::Obj(o)));
+            roots.extend(r.lexicals.iter().map(|l| l.0));
+        }
         roots.extend(&self.permanent);
         roots.extend(self.handles.iter().flatten());
         roots.extend(&self.uncaught);
@@ -532,6 +659,7 @@ impl Vm {
         }
         let code = func.code.get().cloned();
         let c = Closure {
+            realm: self.realm,
             func,
             unit,
             code,
@@ -554,7 +682,7 @@ impl Vm {
     pub fn new_native_with(&mut self, name: impl Into<Str>, length: u32, f: Native, data: Vec<Value>, constructor: bool) -> ObjId {
         let shape = self.fn_shapes[0];
         let name = self.new_str(name);
-        let o = self.heap.new_obj(shape, Kind::Native(Box::new(NativeFn { f, constructor, required: 0, owner: "", data })));
+        let o = self.heap.new_obj(shape, Kind::Native(Box::new(NativeFn { realm: self.realm, f, constructor, required: 0, owner: "", data })));
         self.heap[o].slots = vec![Value::Num(length as f64), name];
         o
     }
@@ -689,6 +817,17 @@ impl Vm {
     /// Calls any function from native code.
     pub fn call(&mut self, f: Value, this: Value, args: &[Value]) -> Res {
         let Value::Obj(id) = f else { return Err(self.not_callable(f)) };
+        if !self.parked.is_empty() {
+            if let Some(r) = self.other_realm(id, this) {
+                let before = self.switch(r);
+                let r = self.call_here(f, id, this, args);
+                self.switch(before);
+                return r;
+            }
+        }
+        self.call_here(f, id, this, args)
+    }
+    fn call_here(&mut self, f: Value, id: ObjId, this: Value, args: &[Value]) -> Res {
         match &self.heap[id].kind {
             Kind::Native(n) => {
                 let native = n.f;
@@ -777,6 +916,17 @@ impl Vm {
     }
 
     pub fn construct(&mut self, f: ObjId, args: &[Value], new_target: ObjId) -> Res<ObjId> {
+        if !self.parked.is_empty() {
+            if let Some(r) = self.other_realm(f, Value::Undefined) {
+                let before = self.switch(r);
+                let r = self.construct_here(f, args, new_target);
+                self.switch(before);
+                return r;
+            }
+        }
+        self.construct_here(f, args, new_target)
+    }
+    fn construct_here(&mut self, f: ObjId, args: &[Value], new_target: ObjId) -> Res<ObjId> {
         self.check_stack()?;
         let r = match &self.heap[f].kind {
             Kind::Native(n) if n.constructor => {
@@ -856,6 +1006,9 @@ impl Vm {
         if let Value::Obj(t) = new_target {
             if let Value::Obj(p) = self.get(t, a::PROTOTYPE)? {
                 return Ok(p);
+            }
+            if !self.parked.is_empty() {
+                return Ok(self.intrinsic_of(self.realm_of_function(t), default));
             }
         }
         Ok(self.p(default))
@@ -1356,6 +1509,17 @@ impl Vm {
 
     /// Continues a coroutine until it is suspended again or ends.
     pub(crate) fn resume(&mut self, id: ObjId, how: Resume, v: Value) -> Res {
+        if !self.parked.is_empty() {
+            if let Some(r) = self.coroutine(id).map(|c| c.func).and_then(|f| self.other_realm(f, Value::Undefined)) {
+                let before = self.switch(r);
+                let r = self.resume_here(id, how, v);
+                self.switch(before);
+                return r;
+            }
+        }
+        self.resume_here(id, how, v)
+    }
+    fn resume_here(&mut self, id: ObjId, how: Resume, v: Value) -> Res {
         self.check_stack()?;
         let at = self.top;
         let tries = self.tries.len();

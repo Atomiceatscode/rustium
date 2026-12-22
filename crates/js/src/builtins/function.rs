@@ -8,7 +8,7 @@ use crate::vm::*;
 pub fn install(vm: &mut Vm) {
     let p = vm.p(P::Function);
     // The prototype is itself a function, which does nothing.
-    vm.heap[p].kind = Kind::Native(Box::new(NativeFn { f: |_, _, _| Ok(Value::Undefined), constructor: false, required: 0, owner: "", data: vec![] }));
+    vm.heap[p].kind = Kind::Native(Box::new(NativeFn { realm: vm.realm, f: |_, _, _| Ok(Value::Undefined), constructor: false, required: 0, owner: "", data: vec![] }));
     let empty = vm.atom_value(a::EMPTY);
     vm.put(p, a::LENGTH.into(), Value::Num(0.0), C);
     vm.put(p, a::NAME.into(), empty, C);
