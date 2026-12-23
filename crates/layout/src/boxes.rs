@@ -10,7 +10,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BoxId(pub u32);
 
 #[derive(Clone, Debug, PartialEq)]
@@ -92,6 +92,8 @@ pub struct BoxNode {
     pub kind: BoxKind,
     pub style: Rc<ComputedStyle>,
     pub node: Option<NodeId>,
+    /// The pseudo-element it is for.
+    pub(crate) of: Option<(NodeId, PseudoElement)>,
     pub children: Vec<BoxId>,
     /// List marker, drawn outside the box unless `inside`.
     pub marker: Option<Rc<Marker>>,
@@ -205,6 +207,9 @@ impl BoxTree {
         for &n in doc.top_layer.iter().filter(|&&n| styles.get(n).is_some_and(|s| s.display != Display::None)) {
             if let Some(s) = styles.pseudo(n, PseudoElement::Backdrop).cloned() {
                 b.finish(s, None, Vec::new(), None, &mut top);
+                if let Some(&k) = top.last() {
+                    b.tree.get_mut(k).of = Some((n, PseudoElement::Backdrop));
+                }
             }
             b.on_top = true;
             b.element(n, &mut top, 1);
@@ -250,6 +255,7 @@ fn node(kind: BoxKind, style: Rc<ComputedStyle>, node: Option<NodeId>, children:
         collapsed: None,
         rowspan: 1,
         center_content: false,
+        of: None,
         intrinsic: Cell::new(None),
         frame: Turn::default(),
         settled: false,
@@ -864,7 +870,11 @@ impl Builder<'_> {
             }
         }
         self.text(&text, &style, None, &mut kids);
+        let before = out.len();
         self.finish(style, None, kids, marker, out);
+        if out.len() > before {
+            self.tree.get_mut(out[before]).of = Some((n, which));
+        }
     }
 
     /// Appends the text of one item of a `content` property.

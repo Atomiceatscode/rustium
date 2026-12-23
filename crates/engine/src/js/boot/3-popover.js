@@ -127,7 +127,7 @@ function openPopover(e, loud, source = null) {
     s.back = null;
     s.invoker = source;
     const focused = focusedNow();
-    N.setLayer(e, 1);
+    N.setLayer(e, 1, source);
     focusPopover(e);
     if (restore && e.popover !== null) s.back = focused;
     toggled(e, 'closed', 'open', source);

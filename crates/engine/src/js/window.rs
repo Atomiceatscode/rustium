@@ -248,9 +248,11 @@ const EARLY: u32 = u32::MAX;
 /// Animation frame callbacks, then observers of the layout.
 fn frame(vm: &mut Vm, time: f64) {
     let t = &mut js(vm).timers;
-    if t.frames.is_empty() && !t.watching {
+    let is_idle = t.frames.is_empty() && !t.watching;
+    if is_idle && core(vm).placed.is_empty() {
         return;
     }
+    let t = &mut js(vm).timers;
     t.last_frame = time;
     // The browser's own come first, and may ask for more in this frame.
     let (early, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut t.frames).into_iter().partition(|f| f.0 == EARLY);
@@ -271,9 +273,11 @@ fn frame(vm: &mut Vm, time: f64) {
         callback(vm, f, Value::Undefined, &[Value::Num(time)]);
     }
     vm.release(mark);
+    // What a frame shows is what boxes with fallbacks stay with.
+    super::frames::refit(vm);
+    core(vm).update();
+    core(vm).keep_places();
     if js(vm).timers.watching {
-        super::frames::refit(vm);
-        core(vm).update();
         if js(vm).timers.seen != core(vm).generation {
             js(vm).timers.seen = core(vm).generation;
             if let Err(e) = hosted(vm, "layoutChanged", &[Value::Num(time)]) {
@@ -1017,8 +1021,14 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         M::Fn("setLayer", 2, |vm, _, args| {
             let n = node_arg(vm, args, 0)?;
             let layer = vm.to_uint32(arg(args, 1))? as u8;
+            // What has opened it is what it is placed by.
+            let by = as_node(vm, arg(args, 2));
             let core = core(vm);
             core.doc.set_layer(n, layer);
+            match by {
+                Some(by) => core.bars.implicit.insert(n, by),
+                None => core.bars.implicit.remove(&n),
+            };
             core.mark(crate::core::Dirty::Style);
             Ok(Value::Undefined)
         }),

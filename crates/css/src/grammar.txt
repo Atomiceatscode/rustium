@@ -3,7 +3,15 @@
 # number or percentage, `<ident!a,b>` any name but those, and `name()` a
 # function with anything in it.
 
-<area>: left | center | right | span-left | span-right | x-start | x-end | span-x-start | span-x-end | self-x-start | self-x-end | span-self-x-start | span-self-x-end | span-all | top | bottom | span-top | span-bottom | y-start | y-end | span-y-start | span-y-end | self-y-start | self-y-end | span-self-y-start | span-self-y-end | block-start | block-end | span-block-start | span-block-end | self-block-start | self-block-end | span-self-block-start | span-self-block-end | inline-start | inline-end | span-inline-start | span-inline-end | self-inline-start | self-inline-end | span-self-inline-start | span-self-inline-end | start | end | span-start | span-end | self-start | self-end | span-self-start | span-self-end
+<area-x>: left | right | span-left | span-right | x-start | x-end | span-x-start | span-x-end | self-x-start | self-x-end | span-self-x-start | span-self-x-end
+<area-y>: top | bottom | span-top | span-bottom | y-start | y-end | span-y-start | span-y-end | self-y-start | self-y-end | span-self-y-start | span-self-y-end
+<area-block>: block-start | block-end | span-block-start | span-block-end
+<area-inline>: inline-start | inline-end | span-inline-start | span-inline-end
+<area-any>: start | end | span-start | span-end | center | span-all
+<area-self-block>: self-block-start | self-block-end | span-self-block-start | span-self-block-end
+<area-self-inline>: self-inline-start | self-inline-end | span-self-inline-start | span-self-inline-end
+<area-self-any>: self-start | self-end | span-self-start | span-self-end | center | span-all
+<area>: [ center | span-all ]{1,2}= | <area-x> || [ <area-y> | center | span-all^ ] | [ <area-x> | center | span-all^ ] || <area-y> | <area-block> || [ <area-inline> | center | span-all^ ] | [ <area-block> | center | span-all^ ] || <area-inline> | <area-self-block> || [ <area-self-inline> | center | span-all^ ] | [ <area-self-block> | center | span-all^ ] || <area-self-inline> | <area-any>{1,2}= | <area-self-any>{1,2}=
 <around>: from <turn> <at>? | <at>
 <at>: at <position>
 <basic-shape>: <plain-shape> | <fill-path>
@@ -21,7 +29,7 @@
 <east-asian>: jis78 | jis83 | jis90 | jis04 | simplified | traditional
 <east-width>: full-width | proportional-width
 <ending>: <no-ending>^ | circle && farthest-corner^ | circle | circle^ && <length+> | <length+> | ellipse^ && <lp+>{2} | <lp+>{2} | ellipse^ && <side> | circle && <side> | <side>
-<fallbacks>: none | [ <dashed> || <tactic> | <area>{1,2}= ]#
+<fallbacks>: none | [ <dashed> || <tactic> | <area> ]#
 <figure>: lining-nums | oldstyle-nums
 <fill-path>: path( [ [ nonzero , ]^ | evenodd , ]? <path> )
 <fill-rule>: nonzero | evenodd
@@ -189,6 +197,10 @@ padding-top padding-right padding-bottom padding-left padding-block-start paddin
 padding: <lp+>{1,4}
 page: auto | <ident!auto>
 perspective-origin: <position>
+position-area: none | <area>
+-rustium-fallback: none | [ <dashed> || <tactic> | <area> ]
+anchor-name: none | <dashed>#
+position-anchor: normal | none | auto | match-parent | <dashed>
 position-try-fallbacks: <fallbacks>
 position-try-order: normal | most-width | most-height | most-block-size | most-inline-size
 position-try: [ normal^ | most-width | most-height | most-block-size | most-inline-size ]? <fallbacks>

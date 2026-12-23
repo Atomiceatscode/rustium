@@ -98,6 +98,12 @@ impl Lp {
         let n = crate::math::Node::from(self).settled(find)?;
         Some(crate::math::to_lp(n.simplify(None)))
     }
+    pub fn with_anchors(&self, f: &mut dyn FnMut(&crate::math::Anchored) -> crate::math::Anchored) -> Lp {
+        if !self.has_anchor() {
+            return self.clone();
+        }
+        crate::math::to_lp(crate::math::Node::from(self).with_anchors(f).simplify(None))
+    }
     pub fn has_pct(&self) -> bool {
         match self {
             Lp::Linear { pct, .. } => pct.to_bits() != 0,
@@ -215,6 +221,20 @@ impl Size {
             }
             s => s.clone(),
         })
+    }
+
+    pub fn with_anchors(&self, f: &mut dyn FnMut(&crate::math::Anchored) -> crate::math::Anchored) -> Size {
+        match self {
+            Size::Lp(l) => Size::Lp(l.with_anchors(f)),
+            Size::Calc(c) => {
+                let basis = match &c.basis {
+                    Basis::Of(s) => Basis::Of(s.with_anchors(f)),
+                    b => b.clone(),
+                };
+                Size::Calc(Rc::new(CalcSize { basis, made: c.made.with_anchors(f) }))
+            }
+            s => s.clone(),
+        }
     }
 
     /// Whether the size is about the content.

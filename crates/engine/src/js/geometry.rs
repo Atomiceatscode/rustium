@@ -195,6 +195,10 @@ fn offset_parent(core: &Core, n: NodeId) -> Option<NodeId> {
     }
     fragment(core, n)?;
     let still = s.position == Position::Static;
+    // What is above the page is not in anything else.
+    if core.doc.element(n).is_some_and(|e| e.state.layer != 0) {
+        return core.doc.descendants(core.doc.page).find(|&n| core.doc.is_html(n, "body"));
+    }
     let mut up = core.doc.flat_parent(n);
     while let Some(p) = up {
         let positioned = core.styles.get(p).is_some_and(|s| s.position != Position::Static || s.is_transformed() || s.holds_fixed());

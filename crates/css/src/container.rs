@@ -54,6 +54,12 @@ pub struct Axes {
     pub width: bool,
     pub height: bool,
 }
+/// What a condition needs of a container.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Needs {
+    axes: Axes,
+    anchored: bool,
+}
 
 /// What happens to a box that is laid out as if it had no contents, or that
 /// keeps to itself in other ways (CSS Containment 2 §3).
@@ -80,6 +86,11 @@ impl ComputedStyle {
         let inline = v.iter().any(|t| t.is_ident("inline-size"));
         let vertical = self.is_vertical();
         Axes { width: inline && !vertical, height: inline && vertical }
+    }
+
+    /// Whether queries can ask how it is placed.
+    pub fn is_anchored_container(&self) -> bool {
+        !self.raw.is_empty() && self.raw("container-type").is_some_and(|v| v.iter().any(|t| t.is_ident("anchored")))
     }
 
     pub fn containment(&self) -> Containment {
@@ -128,6 +139,8 @@ impl ComputedStyle {
 pub struct Containers {
     /// The content boxes of the containers, from the last layout.
     pub sizes: HashMap<NodeId, (f32, f32)>,
+    /// The `position-try-fallbacks` in use there.
+    pub fallbacks: HashMap<NodeId, Rc<[Token]>>,
     /// Styles of elements that queries can be about.
     pub(crate) styles: RefCell<HashMap<NodeId, Rc<ComputedStyle>>>,
     /// Whether some style depends on the size of a container.
@@ -146,7 +159,7 @@ pub(crate) struct Around<'a> {
 impl Containers {
     /// Whether styles have to follow the layout.
     pub fn follow_layout(&self) -> bool {
-        self.sized.get() && self.styles.borrow().values().any(|s| s.container_axes() != Axes::default())
+        self.sized.get() && self.styles.borrow().values().any(|s| s.container_axes() != Axes::default() || s.is_anchored_container())
     }
     pub fn is_container(&self, n: NodeId) -> bool {
         self.styles.borrow().get(&n).is_some_and(|s| s.container_axes() != Axes::default())
@@ -201,7 +214,7 @@ impl Around<'_> {
         while let Some(p) = at {
             if let Some(s) = styles.get(&p) {
                 let axes = s.container_axes();
-                let fits = (axes.width || !needed.width) && (axes.height || !needed.height);
+                let fits = (axes.width || !needed.axes.width) && (axes.height || !needed.axes.height) && (!needed.anchored || s.is_anchored_container());
                 if fits && q.name.as_ref().is_none_or(|name| s.is_named(name)) {
                     return self.condition(&q.condition, p, s);
                 }
@@ -223,6 +236,7 @@ impl Around<'_> {
             Some(match kind {
                 Kind::Size => this.size(t, p, s, size),
                 Kind::Style => this.style(t, p, s),
+                Kind::Anchored => this.anchored(t, p, s),
                 Kind::Other => None,
             })
         })?
@@ -284,16 +298,41 @@ impl Around<'_> {
         })
     }
 
+    fn anchored(&self, t: &[Token], n: NodeId, s: &ComputedStyle) -> Option<bool> {
+        let query = fallback_query(t)?;
+        let got = self.all.fallbacks.get(&n);
+        if query.is_empty() {
+            return Some(got.is_some());
+        }
+        let styles = self.all.styles.borrow();
+        let around = std::iter::successors(self.doc.flat_parent(n), |&p| self.doc.flat_parent(p)).filter_map(|p| styles.get(&p)).find(|s| s.is_positioned() || s.holds_fixed());
+        let cb = around.map_or(Default::default(), |s| s.text.course());
+        Some(crate::tries::asks_for(query, got.map(|t| &**t), cb, s.text.course()))
+    }
+
     fn style(&self, t: &[Token], n: NodeId, s: &ComputedStyle) -> Option<bool> {
         self.with(n, s, |c| c.style(t, &mut false))
     }
 }
 
+/// The value that `(fallback: …)` asks about, empty for any at all.
+fn fallback_query(t: &[Token]) -> Option<&[Token]> {
+    match t {
+        [Token::Ident(k)] if k.eq_ignore_ascii_case("fallback") => Some(&[]),
+        [Token::Ident(k), rest @ ..] if k.eq_ignore_ascii_case("fallback") => {
+            let [Token::Colon, value @ ..] = trim(rest) else { return None };
+            Some(trim(value)).filter(|v| crate::tries::is_query(v))
+        }
+        _ => None,
+    }
+}
+
 /// What the axes are that a condition needs, or nothing if it has parts that
 /// are not known and so never holds.
-fn needs(t: &[Token]) -> Option<Axes> {
+fn needs(t: &[Token]) -> Option<Needs> {
     let axes = Cell::new(Axes::default());
     let known = Cell::new(true);
+    let anchored = Cell::new(false);
     if !t.is_empty() {
         check(t, &|kind, t| {
             match kind {
@@ -323,6 +362,12 @@ fn needs(t: &[Token]) -> Option<Axes> {
                         known.set(false);
                     }
                 }
+                Kind::Anchored => {
+                    anchored.set(true);
+                    if fallback_query(t).is_none() {
+                        known.set(false);
+                    }
+                }
                 Kind::Other => known.set(false),
             }
             Some(None)
@@ -330,13 +375,14 @@ fn needs(t: &[Token]) -> Option<Axes> {
     }
     // Conditions with unknown parts can still hold through the others, but
     // no container is right for them.
-    known.get().then_some(axes.get())
+    known.get().then_some(Needs { axes: axes.get(), anchored: anchored.get() })
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Size,
     Style,
+    Anchored,
     Other,
 }
 
@@ -383,6 +429,7 @@ fn part<'a>(
     let kind = match t.first()? {
         Token::OpenParen => kind,
         Token::Function(f) if f.eq_ignore_ascii_case("style") && kind == Kind::Size => Kind::Style,
+        Token::Function(f) if f.eq_ignore_ascii_case("anchored") && kind == Kind::Size => Kind::Anchored,
         Token::Function(_) => Kind::Other,
         _ => return None,
     };
@@ -395,7 +442,7 @@ fn part<'a>(
     let nested = kind != Kind::Other
         && match inner.first() {
             Some(Token::OpenParen) => true,
-            Some(Token::Function(f)) => kind == Kind::Size && f.eq_ignore_ascii_case("style"),
+            Some(Token::Function(f)) => kind == Kind::Size && (f.eq_ignore_ascii_case("style") || f.eq_ignore_ascii_case("anchored")),
             Some(t) => t.is_ident("not"),
             None => false,
         };
@@ -488,7 +535,7 @@ mod tests {
     fn preludes() {
         let q = parse(&tokenize("card (width > 40em)")).unwrap();
         assert_eq!(q[0].name.as_deref(), Some("card"));
-        assert_eq!(needs(&q[0].condition), Some(Axes { width: true, height: false }));
+        assert_eq!(needs(&q[0].condition), Some(Needs { axes: Axes { width: true, height: false }, anchored: false }));
         assert_eq!(parse(&tokenize("card")).unwrap()[0].condition.len(), 0);
         assert_eq!(parse(&tokenize("a, (height)")).unwrap().len(), 2);
         assert!(parse(&tokenize("none (width)")).is_none());

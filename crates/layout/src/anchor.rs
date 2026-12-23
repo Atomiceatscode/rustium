@@ -4,6 +4,7 @@ use crate::boxes::*;
 use crate::*;
 use rustium_css::flow::Turn;
 use rustium_css::math::{Anchored, Part};
+use rustium_css::tries::Span;
 use rustium_css::tokenizer::Token;
 
 /// An element that others can be placed by.
@@ -11,8 +12,25 @@ use rustium_css::tokenizer::Token;
 struct Anchor {
     node: Option<NodeId>,
     names: Vec<Rc<str>>,
-    /// The edges, relative to what the search began at.
+    /// The edges, relative to what the search began at, as if nothing was scrolled.
     edges: [f32; 4],
+    /// How far it is scrolled in there, and what with.
+    moved: Moved,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Moved {
+    by: (f32, f32),
+    scroller: Option<NodeId>,
+    /// It stays where it is when the page scrolls.
+    fixed: bool,
+}
+
+/// An anchor that has been found for a box.
+#[derive(Clone, Copy)]
+struct Found {
+    edges: [f32; 4],
+    moved: Moved,
 }
 
 /// The boxes laid out so far in what positioned boxes are in.
@@ -26,17 +44,21 @@ fn words(s: &ComputedStyle, name: &str) -> Vec<Rc<str>> {
 }
 
 /// Whether the place of a box can depend on another one.
-pub(crate) fn is_anchored(s: &ComputedStyle) -> bool {
+pub fn is_anchored(s: &ComputedStyle) -> bool {
     s.tries.is_some()
         || s.inset.iter().chain(&s.margin).chain([&s.width, &s.height, &s.min_width, &s.min_height, &s.max_width, &s.max_height]).any(Size::has_anchor)
         || s.align_self.to == Align::AnchorCenter
         || s.justify_self.to == Align::AnchorCenter
-        || !s.raw.is_empty() && s.raw("position-area").is_some()
+        || !s.raw.is_empty() && (s.raw("position-area").is_some() || s.raw("position-anchor").is_some())
 }
 
 impl Anchors {
-    /// Adds what is in a fragment. `at` is where the container of the fragment is.
-    pub fn collect(&mut self, f: &Fragment, at: (f32, f32), wanted: &dyn Fn(&Fragment) -> bool, scrolls: &HashMap<NodeId, (f32, f32)>) {
+    /// Adds what is in a fragment.
+    pub fn add(&mut self, f: &Fragment, wanted: &dyn Fn(&Fragment) -> bool, scrolls: &HashMap<NodeId, (f32, f32)>) {
+        self.collect(f, (0.0, 0.0), Moved { fixed: f.fixed, ..Default::default() }, wanted, scrolls);
+    }
+    /// `at` is where the container of the fragment is.
+    fn collect(&mut self, f: &Fragment, at: (f32, f32), moved: Moved, wanted: &dyn Fn(&Fragment) -> bool, scrolls: &HashMap<NodeId, (f32, f32)>) {
         let (x, y) = (at.0 + f.x, at.1 + f.y);
         if !matches!(f.kind, FragmentKind::Text(_)) && (!f.style.raw.is_empty() || f.node.is_some()) {
             let names = if f.style.raw.is_empty() { Vec::new() } else { words(&f.style, "anchor-name") };
@@ -49,112 +71,26 @@ impl Anchors {
                         let e = a.edges;
                         a.edges = [e[0].min(edges[0]), e[1].min(edges[1]), e[2].max(edges[2]), e[3].max(edges[3])];
                     }
-                    None => self.0.push(Anchor { node: f.node, names, edges }),
+                    None => self.0.push(Anchor { node: f.node, names, edges, moved }),
                 }
             }
         }
-        let moved = f.node.filter(|_| f.style.is_scroll_container()).and_then(|n| scrolls.get(&n)).copied().unwrap_or_default();
+        let mut inside = moved;
+        if let Some(n) = f.node.filter(|_| f.style.is_scroll_container() && matches!(f.kind, FragmentKind::Box)) {
+            let (dx, dy) = scrolls.get(&n).copied().unwrap_or_default();
+            inside.by = (moved.by.0 + dx, moved.by.1 + dy);
+            inside.scroller = Some(n);
+        }
         for c in &f.children {
-            self.collect(c, (x - moved.0, y - moved.1), wanted, scrolls);
+            self.collect(c, (x, y), inside, wanted, scrolls);
         }
     }
-}
-
-/// Which part of the axis a word of `position-area` is about.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Span {
-    Start,
-    Center,
-    End,
-    ToStart,
-    ToEnd,
-    All,
 }
 
 /// The two parts of `position-area`, across and down.
 fn area_of(s: &ComputedStyle, sides: &Sides) -> Option<[Span; 2]> {
     let v = words(s, "position-area");
-    if v.is_empty() || v[0].eq_ignore_ascii_case("none") {
-        return None;
-    }
-    /// The side that a word names, or the axis and whether it is the end.
-    enum Place {
-        Side(usize),
-        Any(&'static str, bool),
-        Middle(Span),
-    }
-    let read = |w: &str| -> Option<(Place, bool)> {
-        let w = w.to_ascii_lowercase();
-        match w.as_str() {
-            "center" => return Some((Place::Middle(Span::Center), false)),
-            "span-all" => return Some((Place::Middle(Span::All), false)),
-            _ => {}
-        }
-        let (spans, w) = w.strip_prefix("span-").map_or((false, w.as_str()), |r| (true, r));
-        let (own, w) = w.strip_prefix("self-").map_or((false, w), |r| (true, r));
-        let end = w.ends_with("end");
-        let place = match w {
-            "left" => Place::Side(sides.physical(LEFT)),
-            "right" => Place::Side(sides.physical(RIGHT)),
-            "top" => Place::Side(sides.physical(TOP)),
-            "bottom" => Place::Side(sides.physical(BOTTOM)),
-            "start" | "end" => Place::Any(if own { "self" } else { "" }, end),
-            _ => {
-                let (axis, _) = w.split_once('-')?;
-                let starts = if own { sides.own } else { sides.starts };
-                // Lines run along the first one, blocks along the second.
-                let across = |side: usize| matches!(side, LEFT | RIGHT);
-                let start = match axis {
-                    "inline" => starts[0],
-                    "block" => starts[1],
-                    "x" | "y" => {
-                        let is_x = across(sides.physical(if axis == "x" { LEFT } else { TOP }));
-                        *starts.iter().find(|s| across(**s) == is_x)?
-                    }
-                    _ => return None,
-                };
-                Place::Side(if end { opposite(start) } else { start })
-            }
-        };
-        Some((place, spans))
-    };
-    let list: Vec<(Place, bool)> = v.iter().filter_map(|w| read(w)).collect();
-    let mut out: [Option<Span>; 2] = [None; 2];
-    let span = |side: usize, spans: bool| match (matches!(side, LEFT | TOP), spans) {
-        (true, false) => Span::Start,
-        (false, false) => Span::End,
-        (true, true) => Span::ToStart,
-        (false, true) => Span::ToEnd,
-    };
-    let axis = |side: usize| matches!(side, TOP | BOTTOM) as usize;
-    for (p, spans) in &list {
-        if let Place::Side(side) = p {
-            out[axis(*side)] = Some(span(*side, *spans));
-        }
-    }
-    let known = out.iter().flatten().count();
-    let vague: Vec<&(Place, bool)> = list.iter().filter(|p| !matches!(p.0, Place::Side(_))).collect();
-    for (i, (p, spans)) in vague.iter().enumerate() {
-        // The first one is about blocks, unless the other is.
-        let own = matches!(p, Place::Any("self", _));
-        let starts = if own { sides.own } else { sides.starts };
-        let to = if known == 1 { out[1].is_some() as usize ^ 1 } else { axis(starts[if i == 0 { 1 } else { 0 }]) };
-        let set = |out: &mut [Option<Span>; 2], to: usize| {
-            out[to] = Some(match p {
-                Place::Middle(m) => *m,
-                Place::Any(_, end) => {
-                    let start = *starts.iter().find(|s| axis(**s) == to).unwrap_or(&starts[0]);
-                    span(if *end { opposite(start) } else { start }, *spans)
-                }
-                Place::Side(_) => Span::All,
-            });
-        };
-        set(&mut out, to);
-        if list.len() == 1 {
-            set(&mut out, 1 - to);
-        }
-    }
-    Some(out.map(|s| s.unwrap_or(Span::All)))
+    rustium_css::tries::area(&v, &|i| sides.physical(i), sides.starts, sides.own).map(|a| a.map(|s| s.unwrap_or(Span::All)))
 }
 
 fn opposite(side: usize) -> usize {
@@ -191,8 +127,9 @@ pub(crate) struct Scene<'a> {
     pub anchors: &'a Anchors,
     /// What it is positioned against.
     pub around: [f32; 4],
-    /// What scrolls there.
     pub rtl: bool,
+    /// For what is positioned against the whole page, whether it is fixed.
+    pub page: Option<bool>,
 }
 
 impl Layouter<'_> {
@@ -223,35 +160,60 @@ impl Layouter<'_> {
         }
     }
 
-    fn find_anchor(&self, id: BoxId, name: &str, scene: &Scene) -> Option<[f32; 4]> {
+    /// An anchor as a box sees it, which can scroll with the page itself.
+    fn found(&self, a: &Anchor, scene: &Scene) -> Found {
+        let mut moved = a.moved;
+        if let Some(fixed) = scene.page.filter(|f| *f != moved.fixed) {
+            let by = self.bars.page_scroll;
+            let sign = if fixed { 1.0 } else { -1.0 };
+            moved.by = (moved.by.0 + by.0 * sign, moved.by.1 + by.1 * sign);
+            moved.scroller = moved.scroller.or(Some(self.doc.page));
+        }
+        Found { edges: a.edges, moved }
+    }
+
+    pub(crate) fn has_anchor(&self, id: BoxId, scene: &Scene) -> bool {
+        self.default_anchor(id, self.style(id), scene).is_some()
+    }
+
+    fn find_anchor(&self, id: BoxId, name: &str, scene: &Scene) -> Option<Found> {
         let from = self.tree.get(id).node;
-        scene.anchors.0.iter().rev().find(|a| a.names.iter().any(|n| &**n == name) && (a.node != from || from.is_none()) && self.sees_anchor(from, a, name)).map(|a| a.edges)
+        scene.anchors.0.iter().rev().find(|a| a.names.iter().any(|n| &**n == name) && (a.node != from || from.is_none()) && self.sees_anchor(from, a, name)).map(|a| self.found(a, scene))
     }
 
     /// The anchor that is meant where none is named.
-    fn default_anchor(&self, id: BoxId, s: &ComputedStyle, scene: &Scene) -> Option<[f32; 4]> {
+    fn default_anchor(&self, id: BoxId, s: &ComputedStyle, scene: &Scene) -> Option<Found> {
         let v = words(s, "position-anchor");
         let name = v.first().map_or("normal", |n| &**n);
         if name.starts_with("--") {
             return self.find_anchor(id, name, scene);
         }
-        let has_area = s.raw("position-area").is_some();
-        if name.eq_ignore_ascii_case("none") || name.eq_ignore_ascii_case("normal") && !has_area && !self.bars.implicit.contains_key(&self.tree.get(id).node?) {
+        if name.eq_ignore_ascii_case("none") {
             return None;
         }
-        let of = self.bars.implicit.get(&self.tree.get(id).node?)?;
-        scene.anchors.0.iter().rev().find(|a| a.node == Some(*of)).map(|a| a.edges)
+        // Pseudo-elements belong to their element.
+        let b = self.tree.get(id);
+        let of = b.of.map(|o| o.0).filter(|_| b.node.is_none()).or_else(|| self.bars.implicit.get(&b.node?).copied())?;
+        scene.anchors.0.iter().rev().find(|a| a.node == Some(of)).map(|a| self.found(a, scene))
     }
 
     /// Lays out a box that is placed by others. Returns it and which of the
     /// styles it can have was used.
     pub(crate) fn layout_anchored(&mut self, p: Pending, scene: &Scene) -> Fragment {
         let base = self.tree.get(p.id).style.clone();
+        let of = {
+            let b = self.tree.get(p.id);
+            b.node.map(|n| (n, None)).or(b.of.map(|(n, p)| (n, Some(p))))
+        };
+        let fallbacks = base.raw("position-try-fallbacks").cloned().unwrap_or_else(|| Rc::new([]));
         let frame = self.tree.get(p.id).frame;
         let tries = base.tries.clone();
         let mut options = vec![base.clone()];
-        for t in tries.iter().flat_map(|t| t.iter()) {
+        // Which ones they are, zero being the style itself.
+        let mut numbers = vec![0];
+        for (i, t) in tries.iter().flat_map(|t| t.iter()) {
             options.push(if frame.is_none() { t.clone() } else { Rc::new(t.turned(frame)) });
+            numbers.push(i + 1);
         }
         // The largest ones come first if that is asked for.
         let mut order: Vec<usize> = (0..options.len()).collect();
@@ -274,28 +236,56 @@ impl Layouter<'_> {
                 .collect();
             order.sort_by(|a, b| sizes[*b].total_cmp(&sizes[*a]));
         }
+        // A box stays as it is while it fits, and if nothing does.
+        let kept = of.and_then(|o| self.bars.tried.get(&o)).filter(|t| t.0 == fallbacks).and_then(|t| numbers.iter().position(|n| *n == t.1));
+        if let Some(k) = kept {
+            order.retain(|&i| i != k);
+            order.insert(0, k);
+        }
         let mut first = None;
+        let mut done = None;
         for &i in &order {
             let (style, cb) = self.settle(p.id, &options[i], scene);
-            let (f, fits) = self.try_style(p, style, cb, scene, options.len() > 1);
-            if fits || options.len() == 1 {
-                self.chosen.push((self.tree.get(p.id).node, i));
-                return f;
+            let (f, fits) = self.try_style(p, style.clone(), cb, scene);
+            if fits {
+                done = Some((i, f, style, cb));
+                break;
             }
-            if first.is_none() || i == 0 {
-                first = Some(f);
+            if first.is_none() || i == 0 && kept.is_none() {
+                first = Some((i, f, style, cb));
             }
         }
-        self.chosen.push((self.tree.get(p.id).node, 0));
-        first.expect("there is always the style itself")
+        let fits = done.is_some();
+        let (i, f, style, cb) = done.or(first).expect("there is always the style itself");
+        if let Some(of) = of {
+            let (s, e) = (&style.style, self.edges(p.id, cb[2] - cb[0]));
+            let page = Rc::new(ComputedStyle { justify_self: options[i].justify_self, align_self: options[i].align_self, ..(**s).clone() }.turned(s.turn.inverse()));
+            let inset = std::array::from_fn(|k| definite(&s.inset[k], Some(if k % 2 == 1 { cb[2] - cb[0] } else { cb[3] - cb[1] })));
+            self.placed.retain(|p| p.of != of);
+            self.placed.push(Placed {
+                of,
+                inset: s.turn.sides(&inset),
+                size: s.turn.size((f.w, f.h)),
+                margin: s.turn.sides(&e.margin),
+                padding: s.turn.sides(&e.padding),
+                style: page,
+                used: tries.is_some().then(|| (fallbacks, numbers[i])),
+                fits: fits || kept == Some(i),
+            });
+        }
+        f
     }
 
     /// Lays out a box with a settled style, and says whether it fits.
-    fn try_style(&mut self, p: Pending, style: Settled, cb: [f32; 4], scene: &Scene, _several: bool) -> (Fragment, bool) {
+    fn try_style(&mut self, p: Pending, style: Settled, cb: [f32; 4], scene: &Scene) -> (Fragment, bool) {
         let Settled { style, centered, shift, .. } = style;
         let id = self.with_style(p.id, style);
         let (cbw, cbh) = ((cb[2] - cb[0]).max(0.0), (cb[3] - cb[1]).max(0.0));
         let s = self.style(id);
+        if let BoxKind::Turned(inner) = self.tree.get(id).kind {
+            let [_, top, _, bottom] = inner_edges_of(s, cbw, cbh);
+            self.set_room(inner, Some((bottom - top).max(0.0)));
+        }
         let mut f = self.layout_absolute(Pending { id, x: p.x - cb[0], y: p.y - cb[1], ..p }, cbw, cbh, scene.rtl);
         let e = self.edges(id, cbw);
         let room = inner_edges_of(s, cbw, cbh);
@@ -347,6 +337,33 @@ impl Layouter<'_> {
         let sides = Sides::new(s, scene.rtl);
         let anchor = self.default_anchor(id, s, scene);
         let mut cb = scene.around;
+        let is_centered = |axis: usize| (if axis == 0 { s.justify_self } else { s.align_self }).to == Align::AnchorCenter;
+        let has_area = anchor.is_some() && area_of(s, &sides).is_some();
+        let find = |q: &Anchored| match &q.name {
+            Some(n) => self.find_anchor(id, n, scene),
+            None => anchor,
+        };
+        // A box follows its anchor where that scrolls, if anything on the
+        // axis is about something that scrolls in the same way.
+        let shift_by = {
+            let (dx, dy) = anchor.map_or((0.0, 0.0), |a| a.moved.by);
+            let t = s.turn.inverse();
+            let (dx, dy) = t.size((dx, dy));
+            [if t.flip_x { -dx } else { dx }, if t.flip_y { -dy } else { dy }]
+        };
+        let follows: [f32; 2] = std::array::from_fn(|axis| {
+            let Some(own) = anchor.filter(|_| shift_by[axis] != 0.0) else { return 0.0 };
+            let mut on = has_area || is_centered(axis);
+            for i in if axis == 0 { [LEFT, RIGHT] } else { [TOP, BOTTOM] } {
+                s.inset[i].settled(&mut |q| {
+                    on |= !q.is_size && find(q).is_some_and(|a| a.moved.scroller == own.moved.scroller);
+                    Some(0.0)
+                });
+            }
+            if on { shift_by[axis] } else { 0.0 }
+        });
+        let edges_of = |a: Found| -> [f32; 4] { std::array::from_fn(|i| a.edges[i] - follows[i % 2]) };
+        let anchor = anchor.map(edges_of);
         let area = anchor.and_then(|a| Some((a, area_of(s, &sides)?)));
         let mut n = (**s).clone();
         let mut centered = [None; 2];
@@ -360,7 +377,7 @@ impl Layouter<'_> {
                     Span::End => (a[axis + 2], hi),
                     Span::ToStart => (lo, a[axis + 2]),
                     Span::ToEnd => (a[axis], hi),
-                    Span::All => (lo, hi),
+                    Span::All | Span::Any => (lo, hi),
                 };
                 (cb[axis], cb[axis + 2]) = (from, to);
             }
@@ -369,7 +386,7 @@ impl Layouter<'_> {
         let edge = |side: usize| [cb[1], cb[2], cb[3], cb[0]][side];
         let place = |a: [f32; 4], side: usize| [a[1], a[2], a[3], a[0]][side];
         let of = |q: &Anchored| match &q.name {
-            Some(n) => self.find_anchor(id, n, scene),
+            Some(n) => self.find_anchor(id, n, scene).map(edges_of),
             None => anchor,
         };
         let inset = |i: usize, q: &Anchored| -> Option<f32> {
@@ -500,6 +517,7 @@ impl Layouter<'_> {
     }
 }
 
+#[derive(Clone)]
 struct Settled {
     style: Rc<ComputedStyle>,
     /// What the box is centered on, if it is, across and down.

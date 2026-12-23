@@ -20,6 +20,7 @@ mod turn;
 pub mod woff;
 
 pub use boxes::{BoxId, BoxKind, BoxNode, BoxTree, Replaced, Shape};
+pub use anchor::is_anchored;
 pub use grid::UsedTracks;
 pub use fonts::{face_distance, ColorLayer, FaceId, FontContext, FontMetrics, Glyph, PageUnits, ShapedText, WebFont, WebFontSource};
 pub use rustybuzz::ttf_parser::OutlineBuilder;
@@ -136,8 +137,30 @@ pub struct Scrollbars {
     pub anchored: HashMap<NodeId, [f32; 4]>,
     /// The elements that others are placed by without naming them.
     pub implicit: HashMap<NodeId, NodeId>,
-    /// How far elements are scrolled, if that matters.
+    /// How far elements and the page are scrolled, if that matters.
     pub scrolls: HashMap<NodeId, (f32, f32)>,
+    pub page_scroll: (f32, f32),
+    /// The `position-try-fallbacks` of boxes, and which one was used last.
+    pub tried: HashMap<(NodeId, Option<rustium_css::selector::PseudoElement>), Tried>,
+}
+
+/// Some `position-try-fallbacks` with the number of the one in use, zero
+/// being the style without them.
+pub type Tried = (Rc<[rustium_css::tokenizer::Token]>, usize);
+
+/// What has become of a box that is placed by others.
+#[derive(Clone, Debug)]
+pub struct Placed {
+    pub of: (NodeId, Option<rustium_css::selector::PseudoElement>),
+    /// With the values that anchors gave, for its size, margins and insets.
+    pub style: Rc<ComputedStyle>,
+    pub inset: [Option<f32>; 4],
+    pub size: (f32, f32),
+    pub margin: [f32; 4],
+    pub padding: [f32; 4],
+    pub used: Option<Tried>,
+    /// It has room there, or had before.
+    pub fits: bool,
 }
 
 impl Edges {
@@ -224,8 +247,9 @@ struct Layouter<'a> {
     tree: &'a BoxTree,
     doc: &'a Document,
     styles: &'a StyleTree,
-    /// Which of the styles in `position-try-fallbacks` boxes got, zero being their own.
-    chosen: Vec<(Option<NodeId>, usize)>,
+    placed: &'a mut Vec<Placed>,
+    /// The elements that boxes can be placed by without naming them.
+    origins: Vec<NodeId>,
     quirks: bool,
     fonts: &'a mut FontContext,
     images: ImageSizes<'a>,
@@ -270,9 +294,11 @@ pub fn layout_document(
     fonts: &mut FontContext,
     images: ImageSizes,
     bars: &Scrollbars,
+    placed: &mut Vec<Placed>,
     width: f32,
     height: f32,
 ) -> Option<Fragment> {
+    placed.clear();
     let all = styles;
     let (mut tree, root) = BoxTree::build(doc, styles)?;
     let quirks = doc.quirks == QuirksMode::Quirks;
@@ -286,11 +312,14 @@ pub fn layout_document(
     }
     let view = (width, height);
     let (width, height) = turn.inverse().size(view);
+    let of = tree.all().filter_map(|b| b.of.filter(|_| b.style.is_out_of_flow() && anchor::is_anchored(&b.style))).map(|o| o.0);
+    let origins = of.chain(bars.implicit.values().copied()).collect();
     let mut l = Layouter {
         tree: &tree,
         doc,
         styles: all,
-        chosen: Vec::new(),
+        placed,
+        origins,
         quirks,
         fonts,
         images,
@@ -324,11 +353,12 @@ pub fn layout_document(
     page.h = height.max(bottom);
     // Whatever is left is positioned against the initial containing block.
     // These boxes may in turn contain fixed ones.
-    pending.reverse();
+    pending.sort_by_key(|p| std::cmp::Reverse(p.id));
     while let Some(p) = pending.pop() {
         let mut f = if anchor::is_anchored(l.style(p.id)) {
             let anchors = l.anchors_in(&page);
-            l.layout_anchored(p, &anchor::Scene { anchors: &anchors, around: [0.0, 0.0, width, height], rtl: course.rtl })
+            let fixed = l.style(p.id).position == Position::Fixed;
+            l.layout_anchored(p, &anchor::Scene { anchors: &anchors, around: [0.0, 0.0, width, height], rtl: course.rtl, page: Some(fixed) })
         } else {
             l.layout_absolute(p, width, height, course.rtl)
         };
@@ -439,6 +469,17 @@ impl Contents {
         self.pending.extend(f.take_pending());
         self.children.push(f);
     }
+}
+
+/// What can be scrolled to in a box, given the edges of its padding.
+fn scrollable_area(f: &Fragment, [l, t, r, b]: [f32; 4]) -> [f32; 4] {
+    let (mut w, mut h) = (r, b);
+    for c in f.children.iter().filter(|c| !c.style.is_out_of_flow()) {
+        let (dx, dy) = if c.style.position == Position::Relative { relative_offset(&c.style, r - l, None) } else { (0.0, 0.0) };
+        w = w.max(c.x - dx + c.w + c.margin[RIGHT] + f.padding[RIGHT]);
+        h = h.max(c.y - dy + c.h + c.margin[BOTTOM] + f.padding[BOTTOM]);
+    }
+    [l, t, w, h]
 }
 
 fn relative_offset(s: &ComputedStyle, cbw: f32, cbh: Option<f32>) -> (f32, f32) {
@@ -894,28 +935,35 @@ impl<'a> Layouter<'a> {
         out
     }
     fn add_anchors(&self, to: &mut anchor::Anchors, f: &Fragment) {
-        let wanted = |f: &Fragment| !self.bars.implicit.is_empty() && f.node.is_some_and(|n| self.bars.implicit.values().any(|v| *v == n));
-        to.collect(f, (0.0, 0.0), &wanted, &self.bars.scrolls);
+        let wanted = |f: &Fragment| f.node.is_some_and(|n| self.origins.contains(&n));
+        to.add(f, &wanted, &self.bars.scrolls);
     }
 
     /// Positions pending absolute boxes against this fragment's padding box.
     fn resolve_pending(&mut self, f: &mut Fragment, e: &Edges) {
         let transformed = f.style.holds_fixed();
-        let (keep, mine): (Vec<_>, Vec<_>) = std::mem::take(&mut f.pending)
+        let (keep, mut mine): (Vec<_>, Vec<_>) = std::mem::take(&mut f.pending)
             .into_iter()
             .partition(|p| self.style(p.id).position == Position::Fixed && !transformed);
         f.pending = keep;
+        // Text from right to left can have changed their order.
+        mine.sort_by_key(|p| p.id);
         let (bl, bt) = (e.border[LEFT] + e.bars[LEFT], e.border[TOP] + e.bars[TOP]);
         let (cbw, cbh) = (f.w - bl - e.border[RIGHT] - e.bars[RIGHT], f.h - bt - e.border[BOTTOM] - e.bars[BOTTOM]);
         let rtl = f.style.text.rtl;
         let mut anchors = None;
+        let scrollable = f.style.is_scroll_container().then(|| scrollable_area(f, [bl, bt, bl + cbw, bt + cbh]));
         for p in mine {
             let edges = [bl, bt, bl + cbw, bt + cbh];
             let area = p.area.unwrap_or(edges);
             let [l, t, r, b]: [f32; 4] = std::array::from_fn(|i| if area[i].is_finite() { area[i] } else { edges[i] });
             if anchor::is_anchored(self.style(p.id)) {
                 let anchors = anchors.get_or_insert_with(|| self.anchors_in(f));
-                let a = self.layout_anchored(p, &anchor::Scene { anchors, around: [l, t, r, b], rtl });
+                let mut scene = anchor::Scene { anchors, around: [l, t, r, b], rtl, page: None };
+                if let Some(all) = scrollable.filter(|_| p.area.is_none() && self.has_anchor(p.id, &scene)) {
+                    scene.around = all;
+                }
+                let a = self.layout_anchored(p, &scene);
                 self.add_anchors(anchors, &a);
                 let inner = f.adopt(a);
                 f.pending.extend(inner);

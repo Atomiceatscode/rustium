@@ -168,6 +168,7 @@ pub struct Stylesheet {
     pub keyframes: Vec<Keyframes>,
     pub properties: Vec<crate::register::PropertyRule>,
     pub counter_styles: Vec<crate::counter_style::CounterRule>,
+    pub tries: Vec<crate::tries::TryRule>,
     /// What `@scope` without a start is about, if not a whole tree.
     pub owner: Option<rustium_dom::NodeId>,
     pub namespaces: selector::Namespaces,
@@ -236,6 +237,7 @@ impl Stylesheet {
             s.keyframes.iter_mut().for_each(|k| k.media.insert(0, media.clone()));
             s.properties.iter_mut().for_each(|p| p.media.insert(0, media.clone()));
             s.counter_styles.iter_mut().for_each(|c| c.media.insert(0, media.clone()));
+            s.tries.iter_mut().for_each(|t| t.media.insert(0, media.clone()));
             s.layers.iter_mut().for_each(|l| l.media.insert(0, media.clone()));
         }
         if let Some(outer) = layer {
@@ -246,6 +248,7 @@ impl Stylesheet {
             s.keyframes.iter_mut().for_each(|k| put(&mut k.layer));
             s.properties.iter_mut().for_each(|p| put(&mut p.layer));
             s.counter_styles.iter_mut().for_each(|c| put(&mut c.layer));
+            s.tries.iter_mut().for_each(|t| put(&mut t.layer));
             s.layers.iter_mut().for_each(|l| l.name = inside(&l.name));
             let media = if media.is_empty() { Vec::new() } else { vec![media.clone()] };
             s.layers.insert(0, LayerName { name: outer.clone(), media });
@@ -332,6 +335,17 @@ impl Stylesheet {
             "counter-style" if has_block => {
                 let list = declaration_list(body);
                 self.counter_styles.extend(crate::counter_style::CounterRule::new(prelude, &list, &ctx.media, &ctx.layer));
+            }
+            "position-try" if has_block => {
+                if let Some(name) = crate::tries::rule_name(prelude) {
+                    let list = declaration_list(body).into_iter().filter(|d| !d.important && crate::tries::allows(&d.name));
+                    self.tries.push(crate::tries::TryRule {
+                        name,
+                        declarations: list.flat_map(crate::raw::take_apart).collect(),
+                        media: ctx.media.clone(),
+                        layer: ctx.layer.clone(),
+                    });
+                }
             }
             "property" if has_block => {
                 self.properties.extend(crate::register::PropertyRule::new(prelude, &declaration_list(body), &ctx.media, &ctx.layer));

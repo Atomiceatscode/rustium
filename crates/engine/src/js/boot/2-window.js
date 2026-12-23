@@ -737,6 +737,19 @@ for (const k of ['margin', 'marginTop', 'marginRight', 'marginBottom', 'marginLe
   extend(CSSPageDescriptors.prototype, { get [k]() { return this.getPropertyValue(name); }, set [k](v) { this.setProperty(name, v); } });
 }
 expose('CSSPageDescriptors', CSSPageDescriptors);
+class CSSPositionTryDescriptors extends CSSStyleDeclaration { constructor(key) { if (key !== SECRET) throw new TypeError('Illegal constructor'); } }
+{
+  const ends = (p) => ['', '-block', '-block-start', '-block-end', '-inline', '-inline-start', '-inline-end'].map((e) => p + e);
+  const sizes = ['width', 'height', 'block-size', 'inline-size'];
+  const all = [...ends('margin'), 'margin-top', 'margin-right', 'margin-bottom', 'margin-left', ...ends('inset'), 'top', 'left', 'right', 'bottom',
+    ...sizes, ...sizes.map((s) => `min-${s}`), ...sizes.map((s) => `max-${s}`), 'place-self', 'align-self', 'justify-self', 'position-anchor', 'position-area'];
+  for (const name of all) {
+    for (const k of new Set([name, name.replace(/-(.)/g, (_, c) => c.toUpperCase())])) {
+      extend(CSSPositionTryDescriptors.prototype, { get [k]() { return this.getPropertyValue(name); }, set [k](v) { this.setProperty(name, v); } });
+    }
+  }
+}
+expose('CSSPositionTryDescriptors', CSSPositionTryDescriptors);
 const MARGIN_BOXES = /^(top-left-corner|top-left|top-center|top-right|top-right-corner|bottom-left-corner|bottom-left|bottom-center|bottom-right|bottom-right-corner|left-top|left-middle|left-bottom|right-top|right-middle|right-bottom)$/i;
 class CSSPageRule extends CSSGroupingRule {
   #selector; #style;
@@ -744,7 +757,7 @@ class CSSPageRule extends CSSGroupingRule {
     const parts = splitBlock(body);
     super(key, sheet, parent, parts.filter((p) => typeof p !== 'string'));
     this.#selector = selector;
-    this.#style = Object.setPrototypeOf(N.newStyle(parts.filter((p) => typeof p === 'string').join(';'), () => touch(this), true), CSSPageDescriptors.prototype);
+    this.#style = Object.setPrototypeOf(N.newStyle(parts.filter((p) => typeof p === 'string').join(';'), () => touch(this), 1), CSSPageDescriptors.prototype);
   }
   get type() { this.#style; return 6; }
   get selectorText() { return this.#selector; }
@@ -753,6 +766,18 @@ class CSSPageRule extends CSSGroupingRule {
   get cssText() { return `@page ${this.#selector}${this.#selector ? ' ' : ''}${block([this.#style.cssText, ...[...this.cssRules].map((r) => r.cssText)].filter(Boolean).join(' '))}`; }
 }
 expose('CSSPageRule', CSSPageRule);
+class CSSPositionTryRule extends CSSRule {
+  #name; #style;
+  constructor(key, sheet, parent, name, body) {
+    super(key, sheet, parent); this.#name = name;
+    const own = splitBlock(body).filter((p) => typeof p === 'string').join(';');
+    this.#style = Object.setPrototypeOf(N.newStyle(own, () => touch(this), 2), CSSPositionTryDescriptors.prototype);
+  }
+  get name() { return N.escapeCss(this.#name); }
+  get style() { return this.#style; } set style(v) { this.#style.cssText = v; }
+  get cssText() { return `@position-try ${this.name} ${block(this.#style.cssText)}`; }
+}
+expose('CSSPositionTryRule', CSSPositionTryRule);
 class CSSMarginRule extends CSSRule {
   #name; #style;
   constructor(key, sheet, parent, name, body) { super(key, sheet, parent); this.#name = name; this.#style = N.newStyle(body, () => touch(this)); }
@@ -917,6 +942,7 @@ function makeRules(css, sheet, parent, imports = []) {
       case 'starting-style': if (body !== null) out.push(new CSSStartingStyleRule(...args, body)); break;
       case 'font-face': if (body !== null) out.push(new CSSFontFaceRule(...args, body)); break;
       case 'page': { const p = body === null ? null : N.pageSelector(rest); if (p !== null) out.push(new CSSPageRule(...args, p, body)); break; }
+      case 'position-try': { const n = body === null ? null : N.tryName(rest); if (n !== null) out.push(new CSSPositionTryRule(...args, n, body)); break; }
       case 'keyframes': { const n = body === null ? null : N.keyframesName(rest); if (n !== null) { const r = new CSSKeyframesRule(...args, n, body), p = makeFrames(r); shownAs.set(r, p); out.push(p); } break; }
       case 'counter-style': { const n = N.counterName(rest); if (body !== null && n !== null) out.push(new CSSCounterStyleRule(...args, n, body)); break; }
       case 'property': if (body !== null) out.push(new CSSPropertyRule(...args, rest, body)); break;
@@ -926,7 +952,7 @@ function makeRules(css, sheet, parent, imports = []) {
   return out;
 }
 
-for (const C of [CSSStyleRule, CSSImportRule, CSSNamespaceRule, CSSPageRule, CSSMarginRule, CSSStyleProperties, CSSPageDescriptors, CSSKeyframeRule, CSSKeyframesRule, CSSFontFaceRule, CSSConditionRule, CSSMediaRule, CSSSupportsRule, CSSContainerRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSScopeRule, CSSStartingStyleRule, CSSPropertyRule, CSSCounterStyleRule, CSSNestedDeclarations, MediaList])
+for (const C of [CSSStyleRule, CSSImportRule, CSSNamespaceRule, CSSPageRule, CSSPositionTryRule, CSSPositionTryDescriptors, CSSMarginRule, CSSStyleProperties, CSSPageDescriptors, CSSKeyframeRule, CSSKeyframesRule, CSSFontFaceRule, CSSConditionRule, CSSMediaRule, CSSSupportsRule, CSSContainerRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSScopeRule, CSSStartingStyleRule, CSSPropertyRule, CSSCounterStyleRule, CSSNestedDeclarations, MediaList])
   Object.defineProperty(C, 'length', { value: 0, configurable: true });
 
 class StyleSheet {

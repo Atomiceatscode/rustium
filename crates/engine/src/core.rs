@@ -404,7 +404,9 @@ pub struct Core {
     pub(crate) motion: crate::motion::Motion,
     pub(crate) res: Resources,
     pub scroll: Scroll,
-    bars: Scrollbars,
+    pub(crate) bars: Scrollbars,
+    /// The boxes that others give a place.
+    pub(crate) placed: Vec<rustium_layout::Placed>,
     page_bars: [f32; 2],
     /// A frame that must not have scroll bars.
     pub(crate) no_bars: bool,
@@ -543,6 +545,7 @@ impl Core {
             res: Resources::default(),
             scroll: Scroll::default(),
             bars: Scrollbars::default(),
+            placed: Vec::new(),
             page_bars: [0.0; 2],
             no_bars: false,
             grabbed: None,
@@ -1466,6 +1469,8 @@ impl Core {
         let (w, h) = (self.viewport.width, self.viewport.height);
         let size = if self.no_bars { 0.0 } else { self.env.scrollbar.get() };
         self.bars.size = size;
+        self.bars.scrolls.clone_from(&self.scroll.elements);
+        self.bars.page_scroll = self.scroll.page;
         // Styles can depend on the sizes of containers, and those on styles.
         for _ in 0..12 {
             self.lay_out(&mut fonts, size, w, h);
@@ -1495,6 +1500,20 @@ impl Core {
             }
         }
         self.clamp_scroll();
+    }
+
+    /// Boxes that others place stay with the styles they have now, as long as
+    /// they can.
+    pub(crate) fn keep_places(&mut self) {
+        if self.placed.is_empty() && self.bars.tried.is_empty() {
+            return;
+        }
+        self.bars.tried.retain(|of, _| self.placed.iter().any(|p| p.of == *of));
+        for p in &self.placed {
+            if let Some(t) = p.used.as_ref().filter(|_| p.fits) {
+                self.bars.tried.insert(p.of, t.clone());
+            }
+        }
     }
 
     /// Whether styles depend on the layout.
@@ -1529,8 +1548,16 @@ impl Core {
         if let Some(l) = &self.layout {
             visit(l, &stylist.containers, &mut sizes);
         }
-        let same = sizes == stylist.containers.sizes;
+        let mut fallbacks = HashMap::new();
+        for p in self.placed.iter().filter(|p| p.of.1.is_none()) {
+            if let Some((list, i)) = p.used.as_ref().filter(|u| u.1 > 0) {
+                let item = rustium_css::selector::split_commas(list).get(i - 1).map(|t| rustium_css::parser::trim(t).into());
+                fallbacks.extend(item.map(|t| (p.of.0, t)));
+            }
+        }
+        let same = sizes == stylist.containers.sizes && fallbacks == stylist.containers.fallbacks;
         stylist.containers.sizes = sizes;
+        stylist.containers.fallbacks = fallbacks;
         !same
     }
 
@@ -1539,7 +1566,7 @@ impl Core {
         for pass in 0..5 {
             let images = |u: &str| self.res.images.get(u).map(|b| b.size);
             let (pw, ph) = ((w - self.page_bars[0]).max(0.0), (h - self.page_bars[1]).max(0.0));
-            self.layout = layout_document(&self.doc, &self.styles, fonts, &images, &self.bars, pw, ph);
+            self.layout = layout_document(&self.doc, &self.styles, fonts, &images, &self.bars, &mut self.placed, pw, ph);
             if size == 0.0 {
                 self.page_bars = [0.0; 2];
                 break;
@@ -1691,6 +1718,7 @@ impl Core {
         self.paint_with(canvas, rustium_paint::paint_over);
     }
     fn paint_with(&mut self, canvas: &mut Canvas, paint: fn(&Scene, &mut Canvas, &mut FontContext, &mut Resources)) {
+        self.keep_places();
         if std::mem::take(&mut self.canvas_changed) {
             for (n, s) in &self.canvases {
                 if let Some(b) = s.take_changes() {
@@ -1755,7 +1783,7 @@ impl Core {
     /// An element or the page has scrolled.
     pub(crate) fn scrolled(&mut self, n: Option<NodeId>) {
         self.rects.replace(None);
-        if !self.bars.anchored.is_empty() {
+        if !self.bars.anchored.is_empty() || !self.placed.is_empty() {
             self.mark(Dirty::Layout);
         }
         self.generation += 1;

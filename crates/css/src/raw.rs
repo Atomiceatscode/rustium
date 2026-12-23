@@ -172,6 +172,11 @@ fn each(value: &[Token], with: &dyn Fn(&[Token]) -> Option<Vec<Token>>) -> Rc<[T
 /// Makes lengths absolute, and colours plain.
 fn settle(s: &ComputedStyle, name: &str, value: &[Token], ctx: &ApplyContext) -> Rc<[Token]> {
     let has_math = value.iter().any(|t| matches!(t, Token::Function(f) if crate::math::is_math(f)));
+    if name == "position-area" {
+        // Animations have it as it was written.
+        let value = &*crate::grammar::arrange(name, value).unwrap_or(value.into());
+        return crate::tries::computed_area(value).map_or_else(|| value.into(), |v| v.into());
+    }
     let settled;
     let mut value = value;
     if has_math {

@@ -244,7 +244,7 @@ impl Layouter<'_> {
         let view = if down { self.view.1 } else { self.view.0 };
         // The container and what scrolls around it can say more.
         let mut next = self.tree.parents.get(&inner);
-        if let Some(r) = next.and_then(|id| self.rooms.get(id)) {
+        if let Some(r) = self.rooms.get(&inner).or_else(|| next.and_then(|id| self.rooms.get(id))) {
             return *r;
         }
         let mut is_first = true;

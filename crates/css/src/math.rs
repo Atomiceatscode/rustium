@@ -584,6 +584,9 @@ fn plain_clamp(name: &'static str, mut args: Vec<Node>) -> (&'static str, Vec<No
 // ---- simplification ----------------------------------------------------
 
 impl Node {
+    pub(crate) fn percent(v: f64) -> Node {
+        Node::Value(v, Unit::Percent)
+    }
     pub(crate) fn px(v: f64) -> Node {
         Node::Value(v, Unit::Dimension("px".into()))
     }
@@ -701,6 +704,19 @@ impl Node {
             Node::Value(..) | Node::Word(_) => false,
             Node::Negate(n) | Node::Invert(n) => n.has_anchor(),
             Node::Sum(l) | Node::Product(l) | Node::Call(_, l) => l.iter().any(Node::has_anchor),
+        }
+    }
+    /// The same with other anchors.
+    pub fn with_anchors(&self, f: &mut dyn FnMut(&Anchored) -> Anchored) -> Node {
+        let mut all = |l: &[Node]| l.iter().map(|n| n.with_anchors(f)).collect::<Vec<_>>();
+        match self {
+            Node::Sum(l) => Node::Sum(all(l)),
+            Node::Product(l) => Node::Product(all(l)),
+            Node::Call(name, l) => Node::Call(name, all(l)),
+            Node::Negate(n) => Node::Negate(n.with_anchors(f).into()),
+            Node::Invert(n) => Node::Invert(n.with_anchors(f).into()),
+            Node::Anchor(a) => Node::Anchor(f(a).into()),
+            n => n.clone(),
         }
     }
     /// The same with what `find` knows about anchors. Nothing if something is not known.

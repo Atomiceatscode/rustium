@@ -678,6 +678,9 @@ pub const RIGHT: usize = 1;
 pub const BOTTOM: usize = 2;
 pub const LEFT: usize = 3;
 
+/// Styles for `position-try-fallbacks`, with the numbers of those.
+pub type Tries = Rc<[(usize, Rc<ComputedStyle>)]>;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ComputedStyle {
     pub text: Rc<TextStyle>,
@@ -697,7 +700,7 @@ pub struct ComputedStyle {
     pub scrollbar: Option<(f32, Option<Color>, Option<Color>, [f32; 2])>,
     pub inset: [Size; 4],
     /// The styles from `position-try-fallbacks`, for a box that does not fit.
-    pub tries: Option<Rc<[Rc<ComputedStyle>]>>,
+    pub tries: Option<Tries>,
     pub z_index: Option<i32>,
     pub width: Size,
     pub height: Size,

@@ -74,7 +74,7 @@ pub fn computed_names() -> &'static [&'static str] {
 /// Shorthands that stay as they are in a declaration block.
 const KEPT: &[&str] = &[
     "border-spacing", "mask-position",
-    "offset", "position-try", "text-box", "marker",
+    "offset", "text-box", "marker",
     "scroll-timeline", "view-timeline", "timeline-trigger",
 ];
 
@@ -217,6 +217,9 @@ pub(crate) fn plausible(name: &str, value: &[Token]) -> bool {
             let mut l: Vec<String> = words_of(value).into_iter().map(ident).collect();
             l.sort();
             let l: Vec<&str> = l.iter().map(String::as_str).collect();
+            if l.contains(&"anchored") {
+                return matches!(l[..], ["anchored"] | ["anchored", "size" | "inline-size" | "scroll-state"] | ["anchored", "scroll-state", "size"] | ["anchored", "inline-size", "scroll-state"]);
+            }
             matches!(l[..], ["normal" | "size" | "inline-size" | "scroll-state"] | ["scroll-state", "size"] | ["inline-size", "scroll-state"])
         }
         "container-name" => {
@@ -353,20 +356,28 @@ pub struct Decl {
     pub important: bool,
 }
 
+/// What kind of rule a block belongs to, as some have their own properties.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum BlockOf {
+    #[default]
+    Style,
+    Page,
+    PositionTry,
+}
+
 /// A CSS declaration block.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Block {
     pub decls: Vec<Decl>,
-    /// It belongs to an `@page` rule.
-    pub page: bool,
+    pub of: BlockOf,
 }
 
 impl Block {
     pub fn parse(text: &str) -> Block {
-        Block::parse_for(text, false)
+        Block::parse_for(text, BlockOf::Style)
     }
-    pub fn parse_for(text: &str, page: bool) -> Block {
-        let mut b = Block { page, ..Default::default() };
+    pub fn parse_for(text: &str, of: BlockOf) -> Block {
+        let mut b = Block { of, ..Default::default() };
         for d in parse_declarations(text) {
             b.put(&d.name, &d.value, d.important, true);
         }
@@ -377,6 +388,9 @@ impl Block {
     pub fn set(&mut self, name: &str, value: &str, important: bool) -> bool {
         let tokens = tokenize(value);
         let tokens = trim(&tokens);
+        if self.of == BlockOf::PositionTry && !crate::tries::allows(name) {
+            return false;
+        }
         if !name.starts_with("--") && crate::substitute::is_pending(tokens) && !value.contains("/*") {
             // The text stays as it is.
             let name = canonical(name);
@@ -387,10 +401,13 @@ impl Block {
     }
 
     fn put(&mut self, name: &str, value: &[Token], important: bool, last_wins: bool) -> bool {
+        if self.of == BlockOf::PositionTry && (important || !crate::tries::allows(name)) {
+            return false;
+        }
         if name.starts_with("--") {
             return self.store(name, custom_value(value), important, last_wins);
         }
-        if self.page && matches!(name, "size" | "page-orientation") {
+        if self.of == BlockOf::Page && matches!(name, "size" | "page-orientation") {
             return match page_descriptor(name, trim(value)) {
                 Some(v) => self.store(name, v, important, last_wins),
                 None => false,
@@ -900,6 +917,12 @@ pub fn expand(name: &str, value: &[Token]) -> Vec<(&'static str, String)> {
             let color = color.first().map_or("currentcolor".into(), |t| serialize("color", t));
             vec![(i.longhands[0], if style.is_empty() { "none".into() } else { style }), (i.longhands[1], color)]
         }
+        "position-try" => {
+            let ordered = w.len() > 1 && matches!(ident(w[0]).as_str(), "normal" | "most-width" | "most-height" | "most-inline-size" | "most-block-size");
+            let order = if ordered { ident(w[0]) } else { "normal".into() };
+            let at = if ordered { w[0].len() } else { 0 };
+            vec![(i.longhands[0], order), (i.longhands[1], serialize(i.longhands[1], trim(&value[at..])))]
+        }
         "font-synthesis" => {
             let has = |k: &str| w.iter().any(|t| ident(t) == k);
             let of = |k: &str| if has(k) { "auto" } else { "none" }.to_string();
@@ -1374,6 +1397,10 @@ pub fn compose(name: &str, longhands: &[&str], v: &[&str]) -> String {
             ("none" | "initial", c) => c.into(),
             _ => v.join(" "),
         },
+        "position-try" => {
+            let tries = if v[1] == "initial" { "none" } else { v[1] };
+            if matches!(v[0], "normal" | "initial") { tries.into() } else { format!("{} {tries}", v[0]) }
+        }
         "font-synthesis" => {
             let on = |k: usize| matches!(v[k], "auto" | "initial");
             let mut l: Vec<&str> = on(0).then_some("weight").into_iter().collect();

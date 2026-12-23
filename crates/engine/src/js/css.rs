@@ -4,7 +4,7 @@
 use super::classes as c;
 use super::*;
 use crate::core::Dirty;
-use rustium_css::cssom::{self, Block, Used};
+use rustium_css::cssom::{self, Block, BlockOf, Used};
 use rustium_css::style::{Display, Position};
 use rustium_css::{ComputedStyle, PseudoElement, Size};
 use rustium_js::object::Prop;
@@ -120,6 +120,11 @@ fn property_of(vm: &mut Vm, key: PropKey) -> Option<&'static str> {
     p
 }
 
+/// Whether a block has no such property, as those of `@position-try`.
+fn lacks(vm: &mut Vm, s: &Style, name: &str) -> bool {
+    matches!(s.0, Of::Rule(..)) && block(vm, s).is_some_and(|b| b.of == BlockOf::PositionTry) && !rustium_css::tries::allows(name)
+}
+
 pub(super) fn get_own(vm: &mut Vm, o: ObjId, class: u32, key: PropKey) -> Res<Option<Prop>> {
     if class != c::CSS_STYLE_DECLARATION {
         return geometry::get_own(vm, o, class, key);
@@ -132,7 +137,7 @@ pub(super) fn get_own(vm: &mut Vm, o: ObjId, class: u32, key: PropKey) -> Res<Op
         };
         return Ok(name.map(|n| Prop { value: vm.new_str(n), attrs: E | C }));
     }
-    let Some(name) = property_of(vm, key) else { return Ok(None) };
+    let Some(name) = property_of(vm, key).filter(|n| !lacks(vm, &s, n)) else { return Ok(None) };
     let v = value(vm, &s, name);
     Ok(Some(Prop { value: vm.new_str(v), attrs: WEC }))
 }
@@ -146,6 +151,9 @@ pub(super) fn set(vm: &mut Vm, o: ObjId, class: u32, key: PropKey, v: Value) -> 
     }
     let Some(name) = property_of(vm, key) else { return Ok(None) };
     let s: Rc<Style> = host_data(vm, Value::Obj(o))?;
+    if lacks(vm, &s, name) {
+        return Ok(None);
+    }
     let v = if matches!(v, Value::Null) { String::new() } else { vm.to_text(v)? };
     change(vm, &s, name, &v, false)?;
     Ok(Some(true))
@@ -189,6 +197,12 @@ fn value(vm: &mut Vm, s: &Style, name: &str) -> String {
         Of::Computed(n, p) => computed(super::frames::fitted(vm), *n, *p, name),
         _ => block(vm, s).map_or(String::new(), |b| b.get(name)),
     }
+}
+
+/// Properties that boxes can give each other values for.
+fn is_about_place(name: &str) -> bool {
+    ["margin", "inset", "min-", "max-", "position-a"].iter().any(|p| name.starts_with(p))
+        || matches!(name, "width" | "height" | "top" | "right" | "bottom" | "left" | "inline-size" | "block-size" | "align-self" | "justify-self" | "place-self")
 }
 
 /// Properties whose resolved values come from layout.
@@ -307,11 +321,27 @@ fn is_replaced(core: &Core, n: NodeId) -> bool {
 
 pub(crate) fn computed(core: &mut Core, n: NodeId, pseudo: Option<PseudoElement>, name: &str) -> String {
     let Some(s) = style_of(core, n, pseudo) else { return String::new() };
+    // What other boxes give a box its place by shows in its style.
+    let anchored = is_about_place(name) && rustium_layout::is_anchored(&s);
+    if anchored {
+        core.update();
+    }
+    let placed = core.placed.iter().find(|p| anchored && p.of == (n, pseudo)).cloned();
+    let s = placed.as_ref().map_or(s, |p| p.style.clone());
+    if let Some(p) = placed.as_ref().filter(|_| pseudo.is_some()) {
+        let bp = |i: usize| s.border(i) + p.padding[i];
+        let (w, h) = if s.border_box { p.size } else { ((p.size.0 - bp(1) - bp(3)).max(0.0), (p.size.1 - bp(0) - bp(2)).max(0.0)) };
+        let used = Used { size: Some((w, h)), margin: p.margin, padding: p.padding, inset: Some(p.inset) };
+        return cssom::computed(&s, name, Some(&used), &String::new);
+    }
     let layout = needs_layout(name) && pseudo.is_none();
     if layout {
         core.update();
     }
-    let sizes = layout.then(|| used(core, n, &s)).flatten();
+    let mut sizes = layout.then(|| used(core, n, &s)).flatten();
+    if let (Some(p), Some(i)) = (&placed, sizes.as_mut().and_then(|u| u.inset.as_mut())) {
+        *i = std::array::from_fn(|k| p.inset[k].or(i[k]));
+    }
     let rect = if layout { core.element_rect(n) } else { None };
     let matrix = || {
         let zero = (rustium_css::Lp::ZERO, rustium_css::Lp::ZERO);
@@ -417,6 +447,10 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let name = text(vm, args, 1)?;
             let core = core(vm);
             let Some(s) = style_of(core, n, None) else { return string(vm, "") };
+            if is_about_place(&name) && rustium_layout::is_anchored(&s) && s.is_out_of_flow() {
+                let v = computed(core, n, None, &name);
+                return string(vm, v);
+            }
             let v = cssom::computed(&s, &name, None, &|| cssom::transform_text(&s.transform));
             string(vm, v)
         }),
@@ -425,9 +459,20 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             string(vm, cssom::escape(&s))
         }),
         M::Fn("newStyle", 2, |vm, _, args| {
-            let b = Block::parse_for(&text(vm, args, 0)?, vm.truthy(arg(args, 2)));
+            let b = Block::parse_for(&text(vm, args, 0)?, match arg(args, 2) {
+                Value::Num(1.0) => BlockOf::Page,
+                Value::Num(2.0) => BlockOf::PositionTry,
+                _ => BlockOf::Style,
+            });
             let s = Style(Of::Rule(RefCell::new(Rc::new(b)), arg(args, 1)));
             Ok(Value::Obj(new_exotic(vm, c::CSS_STYLE_DECLARATION, 0, Some(Rc::new(s)))))
+        }),
+        M::Fn("tryName", 1, |vm, _, args| {
+            let t = rustium_css::tokenizer::tokenize(&text(vm, args, 0)?);
+            match rustium_css::tries::rule_name(&t) {
+                Some(n) => string(vm, &*n),
+                None => Ok(Value::Null),
+            }
         }),
         // The canonical text of declarations.
         M::Fn("styleText", 1, |vm, _, args| {
@@ -737,8 +782,8 @@ pub(super) const DEFS: &[Def] = &[Def {
                 if let Of::Computed(..) | Of::Nothing = s.0 {
                     return Err(read_only(vm, "cssText"));
                 }
-                let page = block(vm, &s).is_some_and(|b| b.page);
-                store(vm, &s, Block::parse_for(&t, page))?;
+                let of = block(vm, &s).map(|b| b.of).unwrap_or_default();
+                store(vm, &s, Block::parse_for(&t, of))?;
                 Ok(Value::Undefined)
             },
         ),

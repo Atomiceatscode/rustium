@@ -134,6 +134,8 @@ pub struct Stylist {
     pub keyframes: HashMap<Rc<str>, KeyframeList>,
     counters: Rc<CounterStyles>,
     counter_rules: Vec<CounterRule>,
+    /// What `@position-try` rules say, by name.
+    tries: HashMap<Rc<str>, Rc<[Declaration]>>,
     pub containers: Containers,
     /// What the selectors ask for, once somebody wants to know.
     features: OnceCell<Features>,
@@ -291,6 +293,7 @@ impl Stylist {
             keyframes: HashMap::new(),
             counters: Rc::default(),
             counter_rules: Vec::new(),
+            tries: HashMap::new(),
             containers: Containers::default(),
             features: OnceCell::new(),
             log: Rc::default(),
@@ -317,6 +320,11 @@ impl Stylist {
         for k in by_layer(sheets, &self.viewport, |s| &s.keyframes, |k| &k.layer) {
             if k.media.iter().all(|m| media::matches(m, &self.viewport)) {
                 self.keyframes.insert(k.name.clone(), k.frames.clone());
+            }
+        }
+        for t in by_layer(sheets, &self.viewport, |s| &s.tries, |t| &t.layer) {
+            if t.media.iter().all(|m| media::matches(m, &self.viewport)) {
+                self.tries.insert(t.name.clone(), t.declarations.clone());
             }
         }
     }
@@ -355,10 +363,10 @@ impl Stylist {
             counts |= e.declarations.iter().any(|d| d.value.iter().any(count));
             asks |= e.declarations.iter().any(|d| asks_attributes(&d.value));
             styled |= e.containers.iter().flat_map(|q| q.iter()).any(|q| {
-                q.condition.is_empty() || q.condition.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("style")))
+                q.condition.is_empty() || q.condition.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("style") || f.eq_ignore_ascii_case("anchored")))
             });
         }
-        let mut frames = self.keyframes.values().flat_map(|k| k.iter()).flat_map(|f| f.1.iter());
+        let mut frames = self.keyframes.values().flat_map(|k| k.iter()).flat_map(|f| f.1.iter()).chain(self.tries.values().flat_map(|t| t.iter()));
         for d in frames.by_ref() {
             sized |= d.value.iter().any(unit);
             counts |= d.value.iter().any(count);
@@ -1180,6 +1188,14 @@ impl Stylist {
                 });
             }
         };
+        if s.is_out_of_flow() && !s.raw.is_empty() {
+            let usual = matched.iter().flat_map(|m| m.1.iter()).filter(|d| !d.important).count();
+            let levels = || {
+                let normal = matched.iter().enumerate().flat_map(|(i, (k, l))| l.iter().filter(|d| !d.important).map(move |_| (k.0, k.1, i)));
+                normal.chain(important.iter().map(|i| i.2)).collect()
+            };
+            s.tries = self.tries_of(&s, parent, &decls, usual, &levels, &cx, &finish);
+        }
         if !animated(&s) {
             finish(&mut s);
             let s = Rc::new(s);
@@ -1224,6 +1240,45 @@ impl Stylist {
         }
         finish(&mut s);
         Rc::new(s)
+    }
+
+    /// The styles that `position-try-fallbacks` gives a box. `usual` says
+    /// where important declarations begin.
+    #[allow(clippy::too_many_arguments)]
+    fn tries_of(
+        &self,
+        s: &ComputedStyle,
+        parent: &ComputedStyle,
+        decls: &[&Declaration],
+        usual: usize,
+        levels: &dyn Fn() -> Vec<Level>,
+        cx: &ApplyContext,
+        finish: &dyn Fn(&mut ComputedStyle),
+    ) -> Option<crate::style::Tries> {
+        let value = s.raw("position-try-fallbacks")?;
+        let make = |(i, f): (usize, crate::tries::Fallback)| {
+            let mut more: Vec<&Declaration> = match f.name {
+                Some(n) => self.tries.get(n)?.iter().collect(),
+                None => Vec::new(),
+            };
+            let area = Declaration { name: "position-area".into(), value: f.area.into(), important: false };
+            if !area.value.is_empty() {
+                more.push(&area);
+            }
+            let mut levels = if decls.iter().chain(&more).any(|d| reverts(d).is_some() || may_revert(d)) { levels() } else { Vec::new() };
+            if !levels.is_empty() || decls.is_empty() {
+                levels.splice(usual..usual, more.iter().map(|_| (ORIGIN_INLINE, 1, usize::MAX)));
+            }
+            let mut all = decls.to_vec();
+            all.splice(usual..usual, more);
+            let mut t = self.inherit(parent);
+            self.apply_all(&mut t, &all, &levels, cx);
+            crate::tries::flip(&mut t, &f.flips);
+            finish(&mut t);
+            Some((i, Rc::new(t)))
+        };
+        let l: Vec<_> = crate::tries::fallbacks(value).into_iter().filter_map(make).collect();
+        (!l.is_empty()).then(|| l.into())
     }
 
     /// A style with what is inherited. Not all custom properties are.
