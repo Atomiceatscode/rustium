@@ -613,6 +613,8 @@ const BOOT: &str = concat!(
 
 /// Gives a new world the interfaces of the web.
 pub(crate) fn install(vm: &mut Vm) {
+    // A running script may be making this world for a frame.
+    let mark = vm.mark();
     vm.hooks.trace = Some(trace);
     vm.hooks.get_own = Some(collection::get_own);
     vm.hooks.set = Some(collection::set);
@@ -698,7 +700,7 @@ pub(crate) fn install(vm: &mut Vm) {
             eprintln!("rustium: the web interfaces failed to start: {e}");
         }
     }
-    vm.release(0);
+    vm.release(mark);
 }
 
 /// What the bindings keep alive.
