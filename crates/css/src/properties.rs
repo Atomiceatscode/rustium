@@ -369,6 +369,7 @@ pub(crate) fn units_for(s: &ComputedStyle, name: &str, value: &[Token], ctx: &Ap
         },
         // `light-dark()` follows the element's own colour scheme.
         viewport: Viewport { dark: s.text.dark, ..ctx.viewport },
+        current: if name == "color" { ctx.parent.text.color } else { s.text.color },
     }
 }
 
@@ -459,6 +460,11 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
             };
             for i in range {
                 (s.border_width[i], s.border_style[i], s.border_color[i]) = (w, st, col);
+            }
+            if name == "border" && !s.raw.is_empty() {
+                for l in ["source", "slice", "width", "outset", "repeat"] {
+                    s.set_raw(crate::cssom::info(&format!("border-image-{l}"))?.name, None);
+                }
             }
             Some(())
         }
@@ -1772,7 +1778,7 @@ fn svg_paint(c: &mut Cur) -> Option<SvgPaint> {
     c.color().map(SvgPaint::Color)
 }
 
-fn image(c: &mut Cur) -> Option<Image> {
+pub(crate) fn image(c: &mut Cur) -> Option<Image> {
     match c.peek()? {
         t if t.is_ident("none") => {
             c.bump();
@@ -1923,11 +1929,9 @@ fn box_area(c: &mut Cur) -> Option<BoxArea> {
     })
 }
 
-fn attachment(c: &mut Cur) -> Option<bool> {
+fn attachment(c: &mut Cur) -> Option<Attachment> {
     c.attempt(|c| match c.ident()?.as_str() {
-        "fixed" => Some(true),
-        "scroll" | "local" => Some(false),
-        _ => None,
+        k => Attachment::from_keyword(k),
     })
 }
 
@@ -1961,7 +1965,7 @@ fn fill_shorthand(value: &[Token], units: Units, with_color: bool) -> Option<(Fi
         let mut size = BgSize::Explicit(Size::Auto, Size::Auto);
         let mut rep = (Repeat::Repeat, Repeat::Repeat);
         let mut areas = Vec::new();
-        let mut fix = false;
+        let mut fix = Attachment::Scroll;
         if c.done() {
             return None;
         }

@@ -322,7 +322,7 @@ impl Renderer<'_> {
         for p in &mut canvas.pixels {
             *p = p.map(|v| (v as f32 * opacity + 0.5) as u8);
         }
-        let bitmap = Bitmap { width: pw as u32, height: ph as u32, size: (pw, ph), pixels: canvas.pixels };
+        let bitmap = Bitmap { width: pw as u32, height: ph as u32, size: (pw, ph), pixels: canvas.pixels, vector: None };
         let inverse = place.then(unit_box(&tile)).invert()?;
         Some(ImagePaint { bitmap: Rc::new(bitmap), inverse, repeat: (true, true), smooth: !place.is_axis_aligned() })
     }

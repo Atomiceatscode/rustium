@@ -391,6 +391,8 @@ const FROM_LMS: [[f32; 3]; 3] = [
 /// Linear sRGB to and from XYZ with a D50 white.
 const TO_D50: [[f32; 3]; 3] =
     [[0.4360747, 0.3850649, 0.1430804], [0.2225045, 0.7168786, 0.0606169], [0.0139322, 0.0971045, 0.7141733]];
+const TO_D65: [[f32; 3]; 3] =
+    [[0.4123908, 0.3575843, 0.1804808], [0.212639, 0.7151687, 0.0721923], [0.0193308, 0.1191948, 0.9505322]];
 const FROM_D50: [[f32; 3]; 3] =
     [[3.1338561, -1.6168667, -0.4906146], [-0.9787684, 1.9161415, 0.033454], [0.0719453, -0.2289914, 1.4052427]];
 const WHITE: [f32; 3] = [0.96422, 1.0, 0.82521];
@@ -433,7 +435,7 @@ impl Space {
             _ => None,
         }
     }
-    fn encode(self, v: [f32; 3]) -> [f32; 3] {
+    pub(crate) fn encode(self, v: [f32; 3]) -> [f32; 3] {
         let (max, min) = (v[0].max(v[1]).max(v[2]), v[0].min(v[1]).min(v[2]));
         match self {
             Space::SrgbLinear | Space::XyzD50 | Space::XyzD65 => v.map(linear),
@@ -462,6 +464,16 @@ impl Space {
     pub(crate) fn named(name: &str) -> Option<Space> {
         let polar = |s| matches!(s, Space::Lab | Space::Oklab | Space::Hsl | Space::Hwb | Space::Lch | Space::Oklch);
         SPACES.iter().find(|s| s.0.eq_ignore_ascii_case(name)).map(|s| s.1).filter(|&s| !polar(s))
+    }
+    /// The other way round. The RGB spaces with other primaries are taken for
+    /// sRGB, which is only right for grays.
+    pub(crate) fn from_srgb(self, v: [f32; 3]) -> [f32; 3] {
+        match self {
+            Space::SrgbLinear => v.map(linear),
+            Space::XyzD50 => times(&TO_D50, v.map(linear)),
+            Space::XyzD65 => times(&TO_D65, v.map(linear)),
+            _ => v,
+        }
     }
     /// Converts a colour of one of those spaces (CSS Color 4 §10).
     pub(crate) fn to_srgb(self, v: [f32; 3]) -> [f32; 3] {

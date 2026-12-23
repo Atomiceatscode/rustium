@@ -3,7 +3,9 @@
 use crate::canvas::{premultiply, Matrix, Paint, Pixel};
 use rustium_css::style::ColorStop;
 use rustium_css::Color;
+use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// A decoded image with premultiplied pixels.
 #[derive(Clone, Debug, PartialEq)]
@@ -13,14 +15,37 @@ pub struct Bitmap {
     /// Natural size in CSS pixels, which differs for rasterised SVG.
     pub size: (f32, f32),
     pub pixels: Vec<Pixel>,
+    /// The drawing that the pixels were made from, for other sizes.
+    pub vector: Option<Arc<Vector>>,
+}
+
+/// An SVG document that is used as an image.
+#[derive(Debug, PartialEq)]
+pub struct Vector {
+    pub source: String,
+    pub fragment: String,
+    /// Sizes that it gives itself, and its ratio of width to height.
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+    pub ratio: Option<f32>,
+    /// The images inside.
+    pub images: HashMap<String, Bitmap>,
 }
 
 impl Bitmap {
+    /// Natural width, height and ratio, as far as there are any.
+    pub fn natural(&self) -> (Option<f32>, Option<f32>, Option<f32>) {
+        match &self.vector {
+            Some(v) => (v.width, v.height, v.ratio),
+            None => (Some(self.size.0), Some(self.size.1), Some(self.size.0 / self.size.1)),
+        }
+    }
+
     /// From straight-alpha RGBA bytes.
     pub fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> Bitmap {
         let pixels =
             rgba.chunks_exact(4).map(|p| premultiply(Color { r: p[0], g: p[1], b: p[2], a: p[3] })).collect();
-        Bitmap { width, height, size: (width as f32, height as f32), pixels }
+        Bitmap { width, height, size: (width as f32, height as f32), pixels, vector: None }
     }
 
     /// Resamples with a triangle filter that widens when shrinking.
@@ -57,7 +82,7 @@ impl Bitmap {
             }
             pixels.extend(row.iter().map(|p| p.map(|v| (v + 0.5) as u8)));
         }
-        Bitmap { width: w, height: h, size: self.size, pixels }
+        Bitmap { width: w, height: h, size: self.size, pixels, vector: None }
     }
 }
 
@@ -316,7 +341,7 @@ mod tests {
 
     #[test]
     fn scaling_keeps_flat_colours() {
-        let b = Bitmap { width: 7, height: 5, size: (7.0, 5.0), pixels: vec![[10, 20, 30, 255]; 35] };
+        let b = Bitmap { width: 7, height: 5, size: (7.0, 5.0), pixels: vec![[10, 20, 30, 255]; 35], vector: None };
         for (w, h) in [(3, 2), (20, 11), (1, 1)] {
             let s = b.scaled(w, h);
             assert_eq!(s.pixels.len(), (w * h) as usize);
@@ -326,7 +351,7 @@ mod tests {
 
     #[test]
     fn halving_averages() {
-        let b = Bitmap { width: 4, height: 1, size: (4.0, 1.0), pixels: vec![[0; 4], [0; 4], [200; 4], [200; 4]] };
+        let b = Bitmap { width: 4, height: 1, size: (4.0, 1.0), pixels: vec![[0; 4], [0; 4], [200; 4], [200; 4]], vector: None };
         let s = b.scaled(2, 1);
         assert!(s.pixels[0][0] < 60 && s.pixels[1][0] > 140, "{:?}", s.pixels);
     }

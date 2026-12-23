@@ -1,6 +1,7 @@
 //! CSS: parsing, selector matching, the cascade and computed style.
 
 pub mod animate;
+pub mod border_image;
 mod cascade;
 pub mod container;
 pub mod effects;

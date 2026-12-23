@@ -69,7 +69,7 @@ pub fn computed_names() -> &'static [&'static str] {
 
 /// Shorthands that stay as they are in a declaration block.
 const KEPT: &[&str] = &[
-    "white-space", "border-spacing", "mask", "mask-position", "grid", "grid-template", "text-wrap", "border-image",
+    "white-space", "border-spacing", "mask", "mask-position", "grid", "grid-template", "text-wrap",
     "font-variant", "font-synthesis", "offset", "position-try", "text-box", "text-emphasis", "marker",
     "animation-range", "scroll-timeline", "view-timeline", "timeline-trigger",
 ];
@@ -594,6 +594,10 @@ pub fn expand(name: &str, value: &[Token]) -> Vec<(&'static str, String)> {
             }
             out
         }
+        "border-image" => {
+            let parts = crate::border_image::take_apart(&w).unwrap_or_default();
+            i.longhands.iter().copied().zip(parts).collect()
+        }
         "columns" => {
             let mut out = all("auto");
             let slash = w.iter().position(|t| matches!(t, [Token::Delim('/')]));
@@ -890,6 +894,25 @@ pub fn compose(name: &str, longhands: &[&str], v: &[&str]) -> String {
             v[..n].join(" / ")
         }
         "flex" => v.join(" "),
+        "border-image" => {
+            let usual = ["none", "100%", "1", "0", "stretch"];
+            let own = |k: usize| v[k] != usual[k] && v[k] != "initial";
+            let mut out = Vec::new();
+            if own(0) {
+                out.push(v[0].to_string());
+            }
+            if own(1) || own(2) || own(3) {
+                out.push(match (own(2), own(3)) {
+                    (_, true) => format!("{} / {} / {}", v[1], if own(2) { v[2] } else { "" }, v[3]).replace("/  /", "/ /"),
+                    (true, _) => format!("{} / {}", v[1], v[2]),
+                    _ => v[1].to_string(),
+                });
+            }
+            if own(4) {
+                out.push(v[4].to_string());
+            }
+            if out.is_empty() { "none".into() } else { out.join(" ") }
+        }
         "columns" => {
             let set = |x: &&&str| !matches!(**x, "auto" | "initial");
             let r: Vec<&str> = v[..2].iter().filter(set).copied().collect();
@@ -1472,7 +1495,7 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
         }),
         "background-origin" | "mask-origin" => list(&fill.origin, if name.contains("mask") { "border-box" } else { "padding-box" }, |b| area(*b).into()),
         "background-clip" | "mask-clip" => list(&fill.clip, "border-box", |b| area(*b).into()),
-        "background-attachment" => list(&fill.fixed, "scroll", |f| if *f { "fixed" } else { "scroll" }.into()),
+        "background-attachment" => list(&fill.fixed, "scroll", |f| f.keyword().into()),
         "vertical-align" => match &s.vertical_align {
             VerticalAlign::Baseline => "baseline".into(),
             VerticalAlign::Top => "top".into(),

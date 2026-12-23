@@ -12,6 +12,9 @@ mod view;
 
 pub use refs::{clip_reference, Outside};
 
+use crate::bitmap::Vector;
+use std::collections::HashMap;
+use std::sync::Arc;
 use crate::bitmap::Bitmap;
 use crate::canvas::{Bounds, Canvas, Clip, Mask, Matrix, Path, PathBuilder, Rect};
 use crate::{Resources, Scene};
@@ -144,28 +147,73 @@ pub fn render_document(source: &str, min_pixels: f32) -> Option<Bitmap> {
 /// whose addresses are `data:` URLs.
 /// `fragment` is that of its own address and can choose a part to show.
 pub fn render_document_with(source: &str, min_pixels: f32, fragment: &str, load: &dyn Fn(&str) -> Option<Bitmap>) -> Option<Bitmap> {
-    let mut doc = rustium_html::parse(source, false);
+    let doc = rustium_html::parse(source, false);
+    let inside = doc.descendants(Document::ROOT).filter_map(|n| doc.element(n));
+    let mut images = HashMap::new();
+    for url in inside.filter(|e| matches!(e.name.as_str(), "image" | "feImage")).filter_map(href).filter(|u| u.starts_with("data:")) {
+        if !images.contains_key(url) {
+            images.extend(load(url).map(|b| (url.to_string(), b)));
+        }
+    }
+    let root = doc.descendants(Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.name == "svg"))?;
+    let (width, height, ratio) = own_size(doc.element(root)?);
+    let v = Vector { source: source.into(), fragment: fragment.into(), width, height, ratio, images };
+    let size = match (width, height, ratio) {
+        (Some(w), Some(h), _) => (w, h),
+        (Some(w), None, Some(r)) => (w, w / r),
+        (None, Some(h), Some(r)) => (h * r, h),
+        (None, None, Some(_)) => {
+            let view = doc.element(root)?.attr("viewBox").map(numbers)?;
+            (view[2], view[3])
+        }
+        (w, h, None) => (w.unwrap_or(300.0), h.unwrap_or(150.0)),
+    };
+    let (mut b, region) = draw_vector(&v, size, &|w, h| {
+        let k = (min_pixels / w.max(h)).max(1.0).min(4096.0 / w.max(h));
+        ((w * k).ceil(), (h * k).ceil())
+    })?;
+    if !region {
+        b.vector = Some(Arc::new(v));
+    }
+    Some(b)
+}
+
+/// Width, height and ratio that an `<svg>` element gives itself.
+fn own_size(e: &Element) -> (Option<f32>, Option<f32>, Option<f32>) {
+    let view = e.attr("viewBox").map(numbers).filter(|v| v.len() == 4 && v[2] > 0.0 && v[3] > 0.0);
+    let dimension = |name| e.attr(name).filter(|v| !v.trim_end().ends_with('%')).and_then(length);
+    let (w, h) = (dimension("width"), dimension("height"));
+    let ratio = match (w, h) {
+        (Some(w), Some(h)) if h > 0.0 => Some(w / h),
+        _ => view.map(|v| v[2] / v[3]),
+    };
+    (w, h, ratio)
+}
+
+/// Draws an image again, `size` large and with other pixels.
+pub(crate) fn redraw(v: &Vector, size: (f32, f32), pixels: (u32, u32)) -> Option<Bitmap> {
+    draw_vector(v, size, &|_, _| (pixels.0 as f32, pixels.1 as f32)).map(|b| b.0)
+}
+
+/// The flag tells whether only a part was drawn, as the fragment asks for.
+fn draw_vector(v: &Vector, size: (f32, f32), pixels: &dyn Fn(f32, f32) -> (f32, f32)) -> Option<(Bitmap, bool)> {
+    let mut doc = rustium_html::parse(&v.source, false);
     let root = doc.descendants(Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.name == "svg"))?;
     let sheets: Vec<_> = doc
         .descendants(root)
         .filter(|&n| doc.element(n).is_some_and(|e| e.name == "style"))
         .map(|n| Rc::new(Stylesheet::parse(&doc.text_content(n))))
         .collect();
-    let region = view::choose(&mut doc, root, fragment);
+    let region = view::choose(&mut doc, root, &v.fragment);
     let e = doc.element(root)?;
     let view = e.attr("viewBox").map(numbers).filter(|v| v.len() == 4 && v[2] > 0.0 && v[3] > 0.0);
-    let dimension = |name| e.attr(name).filter(|v| !v.trim_end().ends_with('%')).and_then(length);
-    let (w, h) = match (dimension("width"), dimension("height"), &view) {
-        (Some(w), Some(h), _) => (w, h),
-        (Some(w), None, Some(v)) => (w, w * v[3] / v[2]),
-        (None, Some(h), Some(v)) => (h * v[2] / v[3], h),
-        (None, None, Some(v)) => (v[2], v[3]),
-        (w, h, None) => (w.unwrap_or(300.0), h.unwrap_or(150.0)),
-    };
+    let (w, h) = size;
     if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
         return None;
     }
-    let (w, h) = match region.and_then(|r| r.within(w, h)) {
+    let region = region.and_then(|r| r.within(w, h));
+    let part = region.is_some();
+    let (w, h) = match region {
         Some([x, y, rw, rh]) => {
             let v = view.unwrap_or(vec![0.0, 0.0, w, h]);
             let (kx, ky) = (v[2] / w, v[3] / h);
@@ -179,20 +227,15 @@ pub fn render_document_with(source: &str, min_pixels: f32, fragment: &str, load:
     };
     let vp = Viewport { width: w, height: h, scale: 1.0, ..Default::default() };
     let styles = Stylist::new(&sheets, vp, false).style_document(&doc, &MatchContext::default(), &NoFonts, None);
-    let k = (min_pixels / w.max(h)).max(1.0).min(4096.0 / w.max(h));
-    let (pw, ph) = ((w * k).ceil().max(1.0), (h * k).ceil().max(1.0));
+    let (pw, ph) = pixels(w, h);
+    let (pw, ph) = (pw.max(1.0), ph.max(1.0));
     let mut canvas = Canvas::new(pw as i32, ph as i32);
     let clip = Clip::new(Bounds { x0: 0, y0: 0, x1: pw as i32, y1: ph as i32 });
     let content = Rect::new(0.0, 0.0, w, h);
     let m = Matrix::scale(pw / w, ph / h);
     let mut res = Resources::default();
-    let images = doc.descendants(root).filter_map(|n| doc.element(n)).filter(|e| matches!(e.name.as_str(), "image" | "feImage"));
-    for url in images.filter_map(href).filter(|u| u.starts_with("data:")) {
-        if !res.images.contains_key(url) {
-            if let Some(b) = load(url) {
-                res.add_image(url, b);
-            }
-        }
+    for (url, b) in &v.images {
+        res.add_image(url, b.clone());
     }
     let mut run = |fonts: Option<&mut FontContext>| draw(&doc, &styles, root, None, &content, &m, &clip, &mut canvas, fonts, Some(&mut res));
     if doc.descendants(root).any(|n| doc.element(n).is_some_and(|e| e.name == "text")) {
@@ -200,7 +243,7 @@ pub fn render_document_with(source: &str, min_pixels: f32, fragment: &str, load:
     } else {
         run(None);
     }
-    Some(Bitmap { width: pw as u32, height: ph as u32, size: (w, h), pixels: canvas.pixels })
+    Some((Bitmap { width: pw as u32, height: ph as u32, size: (w, h), pixels: canvas.pixels, vector: None }, part))
 }
 
 fn keyword<'a>(s: &'a ComputedStyle, name: &str) -> &'a str {

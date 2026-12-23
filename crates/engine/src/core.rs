@@ -657,6 +657,11 @@ impl Core {
                     ContentItem::Url(u) => Some(u),
                     _ => None,
                 });
+                let border = match rustium_css::border_image::BorderImage::of(s).map(|b| b.source) {
+                    Some(Image::Url(u)) => Some(u),
+                    _ => None,
+                };
+                urls.extend(border.filter(|u| !self.images.contains_key(&**u)));
                 urls.extend(layers.chain(content).filter(|u| !self.images.contains_key(&***u)).cloned());
             }
         }
@@ -1200,6 +1205,9 @@ impl Core {
     }
 
     pub fn paint(&mut self, canvas: &mut Canvas) {
+        if self.layout.is_none() {
+            canvas.pixels.fill([255; 4]);
+        }
         self.paint_with(canvas, paint);
     }
     /// Paints without a backdrop.

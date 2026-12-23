@@ -84,6 +84,26 @@ impl Resources {
         let key = (Rc::as_ptr(b) as usize, w, h);
         self.scaled.entry(key).or_insert_with(|| Rc::new(b.scaled(w, h))).clone()
     }
+
+    /// An image for a tile with the given size, on `w` by `h` pixels. Drawings
+    /// are made anew if they fit themselves to it, or would be blurred.
+    fn sized(&mut self, b: &Rc<Bitmap>, tile: (f32, f32), w: u32, h: u32) -> Rc<Bitmap> {
+        let Some(v) = b.vector.as_ref().filter(|v| v.width.is_none() || v.height.is_none() || w > b.width) else {
+            return self.scaled(b, w, h);
+        };
+        let key = (Rc::as_ptr(b) as usize, w, h);
+        if let Some(b) = self.scaled.get(&key) {
+            return b.clone();
+        }
+        let size = match (v.width, v.height, v.ratio) {
+            (Some(w), Some(h), _) => (w, h),
+            (w, h, None) => (w.unwrap_or(tile.0), h.unwrap_or(tile.1)),
+            _ => tile,
+        };
+        let new = Rc::new(svg::redraw(v, size, (w, h)).unwrap_or_else(|| b.scaled(w, h)));
+        self.scaled.insert(key, new.clone());
+        new
+    }
 }
 
 /// Scroll offsets of the page and of scrollable elements.
@@ -242,6 +262,8 @@ struct Boxes {
     content: Rect,
     /// Lengths of an inline element on the lines before and after.
     beside: [f32; 2],
+    /// What there is to scroll to, where it is now.
+    scrolled: Option<Rect>,
     /// Set for the root element, whose background covers everything.
     canvas: Option<Rect>,
 }
@@ -259,7 +281,7 @@ impl Boxes {
         }
         let beside = if let FragmentKind::Inline { beside, .. } = f.kind { beside } else { [0.0; 2] };
         let content = padding.inset(p[TOP], p[RIGHT], p[BOTTOM], p[LEFT]);
-        Boxes { border: border_box(f, x, y), padding, content, beside, canvas: None }
+        Boxes { border: border_box(f, x, y), padding, content, beside, scrolled: None, canvas: None }
     }
 
     fn clip(&self, area: BoxArea, corners: &Corners, s: &ComputedStyle) -> (Rect, Corners) {
@@ -1080,7 +1102,7 @@ impl<'a> Painter<'a> {
         for b in s.box_shadow.iter().rev().filter(|b| b.inset) {
             self.paint_inset_shadow(b, s, &padding_box(f, x, y), &inner_radii(corners, s), cx);
         }
-        if !native {
+        if !native && !self.paint_border_image(f, &r, cx) {
             self.paint_border(f, &r, &corners, cx);
         }
         if let Target::Canvas(canvas) = &mut self.target {
@@ -1112,6 +1134,16 @@ impl<'a> Painter<'a> {
         cx: &Context,
     ) {
         let s = &f.style;
+        let mut own;
+        let mut boxes = boxes;
+        if s.background.fixed.contains(&Attachment::Local) && s.is_scroll_container() && s.background.has_image() {
+            let (dx, dy) = f.node.and_then(|n| self.scene.scroll.elements.get(&n).copied()).unwrap_or_default();
+            let (p, (r, b)) = (boxes.padding, scroll_extent(f));
+            own = Boxes::new(f, at.0, at.1);
+            let (x1, y1) = ((at.0 + r).max(p.x1), (at.1 + b).max(p.y1));
+            own.scrolled = Some(Rect { x0: p.x0 - dx, y0: p.y0 - dy, x1: x1 - dx, y1: y1 - dy });
+            boxes = &own;
+        }
         let clip_text = s.background.clip.contains(&BoxArea::Text);
         if clip_text && self.drawing() {
             // Draw the whole background, then keep what the text covers.
@@ -1160,7 +1192,13 @@ impl<'a> Painter<'a> {
             }
             return;
         }
-        self.paint_color(s, color, last, boxes, corners, cx);
+        if boxes.scrolled.is_some() && layers.fixed.last() == Some(&Attachment::Local) {
+            let mut cut = cx.clone();
+            cut.clip = cut.clip.intersect(&boxes.padding, &inner_radii(*corners, s), &cx.m);
+            self.paint_color(s, color, last, boxes, corners, &cut);
+        } else {
+            self.paint_color(s, color, last, boxes, corners, cx);
+        }
         if self.drawing() {
             for i in (0..layers.image.len()).rev() {
                 self.paint_image(s, layers, i, BoxArea::Padding, boxes, corners, cx);
@@ -1204,6 +1242,12 @@ impl<'a> Painter<'a> {
         let clip = pick(&layers.clip, i).unwrap_or(BoxArea::Border);
         let (mut area, corners) = boxes.clip(clip, corners, s);
         let mut cx = cx.clone();
+        let attachment = pick(&layers.fixed, i);
+        // Moves with the content, and covers all of it.
+        let local = boxes.scrolled.filter(|_| attachment == Some(Attachment::Local));
+        if local.is_some() {
+            area = area.intersect(&boxes.padding);
+        }
         if clip == BoxArea::None {
             let b = cx.clip.bounds;
             let device = Rect { x0: b.x0 as f32, y0: b.y0 as f32, x1: b.x1 as f32, y1: b.y1 as f32 };
@@ -1215,13 +1259,20 @@ impl<'a> Painter<'a> {
             return;
         }
         let origin = match pick(&layers.origin, i).unwrap_or(usual_origin) {
-            _ if pick(&layers.fixed, i) == Some(true) => self.viewport_rect(&cx),
+            _ if attachment == Some(Attachment::Fixed) => self.viewport_rect(&cx),
+            BoxArea::Content if local.is_some() => local.map_or(boxes.content, |r| r.inset(
+                boxes.content.y0 - boxes.padding.y0,
+                boxes.padding.x1 - boxes.content.x1,
+                boxes.padding.y1 - boxes.content.y1,
+                boxes.content.x0 - boxes.padding.x0,
+            )),
+            _ if local.is_some() => local.unwrap_or(boxes.padding),
             BoxArea::Padding => boxes.padding,
             BoxArea::Content | BoxArea::Fill => boxes.content,
             _ => boxes.border,
         };
         let origin = Rect { x0: origin.x0 - boxes.beside[0], x1: origin.x1 + boxes.beside[1], ..origin };
-        let natural = bitmap.as_ref().map(|b| b.size);
+        let natural = bitmap.as_ref().map_or((None, None, None), |b| b.natural());
         let size = layers.size.get(i % layers.size.len().max(1));
         let (mut w, mut h) = background_size(size, natural, &origin);
         if !(w > 0.0 && h > 0.0) {
@@ -1238,13 +1289,13 @@ impl<'a> Painter<'a> {
         let (w0, h0) = (w, h);
         if repeat.0 == Repeat::Round {
             w = whole(origin.w(), w0);
-            if repeat.1 != Repeat::Round && natural.is_some() && !own_h {
+            if repeat.1 != Repeat::Round && natural.2.is_some() && !own_h {
                 h = h0 * w / w0;
             }
         }
         if repeat.1 == Repeat::Round {
             h = whole(origin.h(), h0);
-            if repeat.0 != Repeat::Round && natural.is_some() && !own_w {
+            if repeat.0 != Repeat::Round && natural.2.is_some() && !own_w {
                 w = w0 * h / h0;
             }
         }
@@ -1372,12 +1423,13 @@ impl<'a> Painter<'a> {
         }
         let k = cx.m.mean_scale();
         let aligned = cx.m.is_axis_aligned();
+        let given = (tile.w(), tile.h());
         let tile = if aligned { snap(tile, &cx.m) } else { *tile };
         let px = |v: f32| (v * k).round().clamp(1.0, 8192.0) as u32;
         let (w, h) = (px(tile.w()), px(tile.h()));
         // Very large magnifications sample the original directly.
         let huge = w as u64 * h as u64 > 16_000_000;
-        let bitmap = if huge { b.clone() } else { self.res.scaled(b, w, h) };
+        let bitmap = if huge { b.clone() } else { self.res.sized(b, given, w, h) };
         let to_device = cx.m.then(Matrix::translate(tile.x0, tile.y0)).then(Matrix::scale(tile.w(), tile.h()));
         Some(ImagePaint { bitmap, inverse: to_device.invert()?, repeat, smooth: huge || !aligned })
     }
@@ -1453,6 +1505,119 @@ impl<'a> Painter<'a> {
         let limit = Bounds { x0: v.x0 - pad, y0: v.y0 - pad, x1: v.x1 + pad, y1: v.y1 + pad };
         let mask = Mask::from_path(&frame, &cx.m, &limit).blurred(sigma);
         c.fill_mask(&mask, 0, 0, &paint, &clip);
+    }
+
+    /// Paints the image that takes the place of a border. Returns whether
+    /// there is one.
+    fn paint_border_image(&mut self, f: &Fragment, r: &Rect, cx: &Context) -> bool {
+        use rustium_css::border_image::{BorderImage, Extent, Fill};
+        let s = &f.style;
+        let Some(b) = BorderImage::of(s) else { return false };
+        let bitmap = match &b.source {
+            Image::Url(u) => match self.res.images.get(&**u) {
+                Some(b) => Some(b.clone()),
+                None => return false,
+            },
+            _ => None,
+        };
+        if !self.drawing() {
+            return true;
+        }
+        let border = [0, 1, 2, 3].map(|i| s.border(i));
+        let out = [0, 1, 2, 3].map(|i| match &b.outset[i] {
+            Extent::Times(n) => n * border[i],
+            Extent::Length(l) => l.resolve(0.0),
+            Extent::Auto => 0.0,
+        });
+        let area = r.inset(-out[TOP], -out[RIGHT], -out[BOTTOM], -out[LEFT]);
+        let (iw, ih) = bitmap.as_ref().map_or((area.w(), area.h()), |b| b.size);
+        let along = |i: usize, w: f32, h: f32| if i % 2 == 0 { h } else { w };
+        let slice = [0, 1, 2, 3].map(|i| {
+            let len = along(i, iw, ih);
+            match &b.slice[i] {
+                Extent::Times(n) => n.min(len),
+                Extent::Length(l) => l.resolve(len).clamp(0.0, len),
+                Extent::Auto => 0.0,
+            }
+        });
+        let mut w = [0, 1, 2, 3].map(|i| match &b.width[i] {
+            Extent::Times(n) => n * border[i],
+            Extent::Length(l) => l.resolve(along(i, area.w(), area.h())).max(0.0),
+            Extent::Auto => slice[i],
+        });
+        // Opposite sides that would overlap shrink together.
+        let fit = |len: f32, a: f32, b: f32| if a + b > len { len / (a + b) } else { 1.0 };
+        let k = fit(area.w(), w[LEFT], w[RIGHT]).min(fit(area.h(), w[TOP], w[BOTTOM]));
+        w.iter_mut().for_each(|v| *v *= k);
+
+        // The lines that cut the image and the area into nine parts.
+        let sx = [0.0, slice[LEFT], (iw - slice[RIGHT]).max(slice[LEFT]), iw];
+        let sy = [0.0, slice[TOP], (ih - slice[BOTTOM]).max(slice[TOP]), ih];
+        let dx = [area.x0, area.x0 + w[LEFT], area.x1 - w[RIGHT], area.x1];
+        let dy = [area.y0, area.y0 + w[TOP], area.y1 - w[BOTTOM], area.y1];
+        // Start and length of each copy along one direction.
+        let copies = |from: f32, len: f32, size: f32, fill: Fill| -> Vec<(f32, f32)> {
+            if size <= 0.0 || len / size > 5000.0 {
+                return Vec::new();
+            }
+            match fill {
+                Fill::Stretch => vec![(from, len)],
+                Fill::Repeat => {
+                    // One copy is in the middle.
+                    let first = (len - size) / 2.0;
+                    let before = (first / size).ceil().max(0.0);
+                    let n = ((len - first + before * size) / size).ceil() as usize;
+                    (0..n).map(|i| (from + first + (i as f32 - before) * size, size)).collect()
+                }
+                Fill::Round => {
+                    let n = (len / size).round().max(1.0);
+                    (0..n as usize).map(|i| (from + i as f32 * len / n, len / n)).collect()
+                }
+                Fill::Space => {
+                    let n = (len / size + 1e-3).floor();
+                    let gap = (len - n * size) / (n + 1.0);
+                    (0..n as usize).map(|i| (from + gap + i as f32 * (size + gap), size)).collect()
+                }
+            }
+        };
+        let ratio = |to: f32, from: f32| if from > 0.0 && to > 0.0 { to / from } else { 0.0 };
+        for row in 0..3 {
+            for col in 0..3 {
+                let (sw, sh) = (sx[col + 1] - sx[col], sy[row + 1] - sy[row]);
+                let part = Rect::new(dx[col], dy[row], dx[col + 1] - dx[col], dy[row + 1] - dy[row]);
+                let middle = (row, col) == (1, 1);
+                if part.is_empty() || sw <= 0.0 || sh <= 0.0 || (middle && !b.fill) {
+                    continue;
+                }
+                // Copies are scaled like the side they belong to; the middle
+                // follows the top and the left.
+                let kx = [ratio(w[TOP], slice[TOP]), ratio(w[BOTTOM], slice[BOTTOM])];
+                let ky = [ratio(w[LEFT], slice[LEFT]), ratio(w[RIGHT], slice[RIGHT])];
+                let or_one = |k: [f32; 2]| k.into_iter().find(|&k| k > 0.0).unwrap_or(1.0);
+                let (wide, high) = match (row, col) {
+                    (0, 1) => (sw * kx[0], part.h()),
+                    (2, 1) => (sw * kx[1], part.h()),
+                    (1, 0) => (part.w(), sh * ky[0]),
+                    (1, 2) => (part.w(), sh * ky[1]),
+                    (1, 1) => (sw * or_one(kx), sh * or_one(ky)),
+                    _ => (part.w(), part.h()),
+                };
+                let across = copies(part.x0, part.w(), wide, if col == 1 { b.repeat.0 } else { Fill::Stretch });
+                let down = copies(part.y0, part.h(), high, if row == 1 { b.repeat.1 } else { Fill::Stretch });
+                for &(y, h) in &down {
+                    for &(x, w) in &across {
+                        // The whole image, placed so that its slice is here.
+                        let (kx, ky) = (w / sw, h / sh);
+                        let whole = Rect::new(x - sx[col] * kx, y - sy[row] * ky, iw * kx, ih * ky);
+                        let piece = Rect::new(x, y, w, h).intersect(&part);
+                        if !piece.is_empty() {
+                            self.paint_tiles(&b.source, bitmap.clone(), &whole, (None, None), &piece, s.text.color, cx);
+                        }
+                    }
+                }
+            }
+        }
+        true
     }
 
     fn paint_border(&mut self, f: &Fragment, r: &Rect, corners: &Corners, cx: &Context) {
@@ -1773,12 +1938,30 @@ impl<'a> Painter<'a> {
         let paint = premultiply(own);
         if own.a > 0 {
             for g in &t.glyphs {
+                if let Some(layers) = self.fonts.color_layers(g.face, g.id, own) {
+                    for l in layers {
+                        let c = color.unwrap_or(Color { a: (l.color.a as u32 * own.a as u32 / 255) as u8, ..l.color });
+                        self.paint_layer(&l, g, x + g.x, baseline + g.y, &premultiply(c), cx);
+                    }
+                    continue;
+                }
                 self.paint_glyph(g.face, g.id, g.size, x + g.x, baseline + g.y, &paint, cx);
             }
         }
         for d in t.decorations.iter().filter(|d| d.lines.line_through) {
             self.fill_rect(&line(baseline - t.font_size * 0.28), color.unwrap_or(d.color), cx);
         }
+    }
+
+    /// Draws one part of a glyph with colours of its own.
+    fn paint_layer(&mut self, l: &rustium_layout::ColorLayer, g: &rustium_layout::Glyph, x: f32, y: f32, paint: &Pixel, cx: &Context) {
+        if l.transform == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] {
+            return self.paint_glyph(g.face, l.glyph, g.size, x, y, paint, cx);
+        }
+        let Target::Canvas(canvas) = &mut self.target else { return };
+        let (path, scale) = glyph_path(self.fonts, g.face, l.glyph, g.size, cx.m.mean_scale());
+        let m = cx.m.then(Matrix::translate(x, y)).then(Matrix::scale(scale, -scale)).then(Matrix(l.transform));
+        canvas.fill_path(&path, &m, paint, &cx.clip);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1906,33 +2089,39 @@ fn relief(c: Color) -> (Color, Color) {
     }
 }
 
-fn background_size(size: Option<&BgSize>, natural: Option<(f32, f32)>, area: &Rect) -> (f32, f32) {
+/// `natural` is the width, height and ratio of the image (CSS Images 3 §5.3).
+fn background_size(size: Option<&BgSize>, natural: (Option<f32>, Option<f32>, Option<f32>), area: &Rect) -> (f32, f32) {
     let (aw, ah) = (area.w(), area.h());
-    let fit = |cover: bool| match natural {
-        Some((w, h)) => {
-            let (a, b) = (aw / w, ah / h);
-            let k = if cover { a.max(b) } else { a.min(b) };
-            (w * k, h * k)
-        }
+    let (nw, nh, ratio) = natural;
+    let ratio = ratio.filter(|r| *r > 0.0 && r.is_finite());
+    let fit = |cover: bool| match ratio {
+        Some(r) if (aw / r > ah) != cover => (ah * r, ah),
+        Some(r) => (aw, aw / r),
         None => (aw, ah),
     };
-    match size {
-        Some(BgSize::Cover) => fit(true),
-        Some(BgSize::Contain) => fit(false),
+    let (w, h) = match size {
+        Some(BgSize::Cover) => return fit(true),
+        Some(BgSize::Contain) => return fit(false),
         Some(BgSize::Explicit(w, h)) => {
             let get = |s: &Size, basis: f32| match s {
                 Size::Lp(l) => Some(l.resolve(basis).max(0.0)),
                 _ => None,
             };
-            match (get(w, aw), get(h, ah), natural) {
-                (Some(w), Some(h), _) => (w, h),
-                (Some(w), None, Some(n)) => (w, w * n.1 / n.0),
-                (None, Some(h), Some(n)) => (h * n.0 / n.1, h),
-                (w, h, None) => (w.unwrap_or(aw), h.unwrap_or(ah)),
-                (None, None, Some(n)) => n,
-            }
+            (get(w, aw), get(h, ah))
         }
-        None => natural.unwrap_or((aw, ah)),
+        None => (None, None),
+    };
+    match (w, h) {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => (w, ratio.map(|r| w / r).or(nh).unwrap_or(ah)),
+        (None, Some(h)) => (ratio.map(|r| h * r).or(nw).unwrap_or(aw), h),
+        (None, None) => match (nw, nh, ratio) {
+            (Some(w), Some(h), _) => (w, h),
+            (Some(w), None, Some(r)) => (w, w / r),
+            (None, Some(h), Some(r)) => (h * r, h),
+            (None, None, Some(_)) => fit(false),
+            (w, h, None) => (w.unwrap_or(aw), h.unwrap_or(ah)),
+        },
     }
 }
 

@@ -524,12 +524,13 @@ impl Context2d {
     }
     pub fn bitmap(&self) -> Bitmap {
         let (w, h) = (self.canvas.width as u32, self.canvas.height as u32);
-        Bitmap { width: w, height: h, size: (w as f32, h as f32), pixels: self.canvas.pixels.clone() }
+        Bitmap { width: w, height: h, size: (w as f32, h as f32), pixels: self.canvas.pixels.clone(), vector: None }
     }
 
     // ---- text ---------------------------------------------------------
 
-    fn text_path(&self, text: &str, fonts: &mut FontContext) -> (Path, TextMeasure) {
+    /// The outlines of text, and parts of it that have colours of their own.
+    fn text_path(&self, text: &str, fonts: &mut FontContext, plain: bool) -> (Path, Vec<(Path, Color)>, TextMeasure) {
         let s = &self.state;
         let text: String = text.chars().map(|c| if matches!(c, '\t' | '\n' | '\x0c' | '\r') { ' ' } else { c }).collect();
         let shaped = fonts.shape(&text, &s.text);
@@ -548,26 +549,38 @@ impl Context2d {
             a => if (a == Align::Start) == s.text.rtl { -shaped.width } else { 0.0 },
         };
         let mut path = Path::default();
+        let mut parts = Vec::new();
         for g in &shaped.glyphs {
+            let layers = if plain { None } else { fonts.color_layers(g.face, g.id, Color::BLACK) };
+            let colored = layers.is_some();
+            for l in layers.into_iter().flatten() {
+                let (p, k) = crate::glyph_path(fonts, g.face, l.glyph, g.size, s.m.mean_scale());
+                let m = Matrix::translate(left + g.x, shift + g.y).then(Matrix::scale(k, -k)).then(Matrix(l.transform));
+                let place = |p: Vec<(f32, f32)>| p.into_iter().map(|(x, y)| m.apply(x, y)).collect();
+                parts.push((Path { polygons: p.polygons.into_iter().map(place).collect(), ..Path::default() }, l.color));
+            }
+            if colored {
+                continue;
+            }
             let (p, k) = crate::glyph_path(fonts, g.face, g.id, g.size, s.m.mean_scale());
             for polygon in p.polygons {
                 path.polygons.push(polygon.into_iter().map(|(x, y)| (left + g.x + x * k, shift + g.y - y * k)).collect());
             }
         }
         let mut ink = [f32::MIN; 4];
-        for &(x, y) in path.polygons.iter().flatten() {
+        for &(x, y) in path.polygons.iter().chain(parts.iter().flat_map(|p| &p.0.polygons)).flatten() {
             ink = [ink[0].max(-x), ink[1].max(x), ink[2].max(-y), ink[3].max(y)];
         }
-        if path.polygons.is_empty() {
+        if path.polygons.is_empty() && parts.is_empty() {
             ink = [0.0; 4];
         }
-        (path, TextMeasure { width: shaped.width, ink, font, shift })
+        (path, parts, TextMeasure { width: shaped.width, ink, font, shift })
     }
     pub fn measure(&self, text: &str, fonts: &mut FontContext) -> TextMeasure {
-        self.text_path(text, fonts).1
+        self.text_path(text, fonts, true).2
     }
     pub fn draw_text(&mut self, text: &str, x: f32, y: f32, max: Option<f32>, stroke: bool, fonts: &mut FontContext) {
-        let (path, measure) = self.text_path(text, fonts);
+        let (path, parts, measure) = self.text_path(text, fonts, stroke);
         let squeeze = max.filter(|&w| w < measure.width).map_or(1.0, |w| w / measure.width);
         if max.is_some_and(|w| w <= 0.0) {
             return;
@@ -575,7 +588,13 @@ impl Context2d {
         let local = Matrix::translate(x, y).then(Matrix::scale(squeeze, 1.0));
         let m = self.state.m.then(local);
         if !stroke {
-            return self.draw_path(&path, &m, false);
+            self.draw_path(&path, &m, false);
+            for (path, color) in parts {
+                let own = std::mem::replace(&mut self.state.fill, Fill::Color(color));
+                self.draw_path(&path, &m, false);
+                self.state.fill = own;
+            }
+            return;
         }
         let mut p = Path2d::default();
         p.lines = path.polygons.into_iter().map(|points| Line { points, closed: true }).collect();

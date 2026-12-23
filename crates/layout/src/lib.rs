@@ -15,7 +15,7 @@ mod table;
 pub mod woff;
 
 pub use boxes::{BoxId, BoxKind, BoxNode, BoxTree, Replaced, Shape};
-pub use fonts::{face_distance, FaceId, FontContext, FontMetrics, Glyph, PageUnits, ShapedText, WebFont, WebFontSource};
+pub use fonts::{face_distance, ColorLayer, FaceId, FontContext, FontMetrics, Glyph, PageUnits, ShapedText, WebFont, WebFontSource};
 pub use rustybuzz::ttf_parser::OutlineBuilder;
 
 use boxes::ControlSize;

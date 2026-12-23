@@ -181,11 +181,13 @@ pub struct Units {
     pub rem: f32,
     pub line_height: f32,
     pub viewport: Viewport,
+    /// What `currentcolor` is inside of colour functions.
+    pub current: Color,
 }
 
 impl Default for Units {
     fn default() -> Self {
-        Units { em: 16.0, font: FontSizes::fallback(16.0), rem: 16.0, line_height: 19.2, viewport: Viewport::default() }
+        Units { em: 16.0, font: FontSizes::fallback(16.0), rem: 16.0, line_height: 19.2, viewport: Viewport::default(), current: Color::BLACK }
     }
 }
 
@@ -571,13 +573,61 @@ fn channel(c: &mut Cursor) -> Option<(f32, bool)> {
     }
 }
 
+/// A colour made from another one: its channels become numbers, and what is
+/// left is read as usual (CSS Color 5 §4).
+fn relative_color(name: &str, c: &mut Cursor) -> Option<Color> {
+    use crate::gradient::Space;
+    let origin = c.color()?.unwrap_or(c.units.current);
+    let v = [origin.r, origin.g, origin.b].map(|v| v as f32 / 255.0);
+    let mut out = Vec::new();
+    let (names, channels) = match name {
+        "rgb" | "rgba" => (["r", "g", "b"], v.map(|v| v * 255.0)),
+        "hsl" | "hsla" => (["h", "s", "l"], Space::Hsl.encode(v)),
+        "hwb" => (["h", "w", "b"], Space::Hwb.encode(v)),
+        "lab" => (["l", "a", "b"], Space::Lab.encode(v)),
+        "oklab" => (["l", "a", "b"], Space::Oklab.encode(v)),
+        "lch" => (["l", "c", "h"], Space::Lch.encode(v)),
+        "oklch" => (["l", "c", "h"], Space::Oklch.encode(v)),
+        "color" => {
+            let given = c.ident()?;
+            let space = Space::named(&given)?;
+            out.extend([Token::Ident(given.as_str().into()), Token::Whitespace]);
+            let xyz = given.to_ascii_lowercase().starts_with("xyz");
+            (if xyz { ["x", "y", "z"] } else { ["r", "g", "b"] }, space.from_srgb(v))
+        }
+        _ => return None,
+    };
+    let scale = |i: usize| if i > 0 && matches!(name, "hsl" | "hsla" | "hwb") { 100.0 } else { 1.0 };
+    let alpha = origin.a as f32 / 255.0;
+    let mut slash = false;
+    for t in &c.t[c.i..] {
+        slash |= *t == Token::Delim('/') && out.iter().filter(|t| matches!(t, Token::Function(_) | Token::OpenParen)).count()
+            == out.iter().filter(|t| matches!(t, Token::CloseParen)).count();
+        out.push(match t {
+            Token::Ident(w) => match names.iter().position(|n| w.eq_ignore_ascii_case(n)) {
+                Some(i) => Token::Number(channels[i] * scale(i)),
+                None if w.eq_ignore_ascii_case("alpha") => Token::Number(alpha),
+                None => t.clone(),
+            },
+            _ => t.clone(),
+        });
+    }
+    if !slash {
+        out.extend([Token::Whitespace, Token::Delim('/'), Token::Whitespace, Token::Number(alpha)]);
+    }
+    color_function(name, &mut Cursor::new(&out, c.units))
+}
+
 fn color_function(name: &str, c: &mut Cursor) -> Option<Color> {
+    if c.eat_ident("from") {
+        return relative_color(name, c);
+    }
     let mut space = crate::gradient::Space::Srgb;
     match name {
         "light-dark" => {
-            let light = c.color()??;
+            let light = c.color()?.unwrap_or(c.units.current);
             c.eat(&Token::Comma);
-            let dark = c.color()??;
+            let dark = c.color()?.unwrap_or(c.units.current);
             return Some(if c.units.viewport.dark { dark } else { light });
         }
         "color-mix" => {
@@ -595,7 +645,7 @@ fn color_function(name: &str, c: &mut Cursor) -> Option<Color> {
                     _ => None,
                 };
                 let before = pct(c);
-                let col = c.color()??;
+                let col = c.color()?.unwrap_or(c.units.current);
                 Some((col, before.or_else(|| pct(c))))
             };
             let (a, pa) = side(c)?;
@@ -770,6 +820,7 @@ mod tests {
             font: FontSizes::fallback(10.0),
             rem: 16.0,
             line_height: 20.0,
+            current: Color::BLACK,
             viewport: Viewport { width: 1000.0, height: 500.0, ..Default::default() },
         }
     }
@@ -801,6 +852,12 @@ mod tests {
         assert_eq!(color("color(xyz 0.1515153 0.2298175 0.2108785)"), Some(Color::rgb(0x33, 0x93, 0x77)));
         assert_eq!(color("color(display-p3 1 1 1)"), Some(Color::WHITE));
         assert_eq!(color("color(hsl 1 1 1)"), None);
+        assert_eq!(color("rgb(from red r g 128)"), Some(Color::rgb(255, 0, 128)));
+        assert_eq!(color("rgb(from #11223344 b calc(g * 2) r)"), Some(Color { r: 51, g: 68, b: 17, a: 68 }));
+        assert_eq!(color("hsl(from red calc(h + 120) s l / 50%)"), Some(Color { r: 0, g: 255, b: 0, a: 128 }));
+        assert_eq!(color("oklch(from white l c h / alpha)"), Some(Color::WHITE));
+        assert_eq!(color("color(from red srgb g r b)"), Some(Color::rgb(0, 255, 0)));
+        assert_eq!(color("color-mix(in srgb, currentcolor 50%, transparent)"), Some(Color { r: 0, g: 0, b: 0, a: 128 }));
         assert_eq!(color("#12"), None);
         assert_eq!(color("notacolor"), None);
     }

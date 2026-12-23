@@ -444,7 +444,6 @@ y=0px
 z-index=auto
 zoom=1
 -webkit-border-horizontal-spacing=0px
--webkit-border-image=none
 -webkit-border-vertical-spacing=0px
 -webkit-box-align=stretch
 -webkit-box-decoration-break=slice
@@ -652,6 +651,7 @@ view-timeline>view-timeline-name,view-timeline-axis,view-timeline-inset
 -webkit-column-rule-width>column-rule-width
 -webkit-column-span>column-span
 -webkit-column-width>column-width
+-webkit-border-image>border-image-source,border-image-slice,border-image-width,border-image-outset,border-image-repeat
 -webkit-columns>column-width,column-count,column-height,column-wrap
 -webkit-filter>filter
 -webkit-flex>flex-grow,flex-shrink,flex-basis

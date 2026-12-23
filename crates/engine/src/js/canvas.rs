@@ -887,7 +887,7 @@ fn crop(b: &Bitmap, [x, y, w, h]: [i32; 4]) -> Bitmap {
             pixels.push(if inside { b.pixels[(py * b.width as i32 + px) as usize] } else { [0; 4] });
         }
     }
-    Bitmap { width: w as u32, height: h as u32, size: (w as f32, h as f32), pixels }
+    Bitmap { width: w as u32, height: h as u32, size: (w as f32, h as f32), pixels, vector: None }
 }
 
 /// A pixel without the alpha that its colours are multiplied by.

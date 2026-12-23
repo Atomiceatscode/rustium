@@ -13,7 +13,7 @@ The goal is to do everything Chromium does. That is a very large goal, so the or
 - [ ] `@starting-style`, `@scope`
 - [ ] Right-to-left text
 - [ ] SMIL animations
-- [ ] Colour emoji
+- [x] Colour emoji
 - [ ] HTTP/3 and a disk cache
 - [ ] Service workers
 - [ ] Every CSS module measured with reftests

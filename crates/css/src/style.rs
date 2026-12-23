@@ -88,6 +88,7 @@ macro_rules! keywords {
 }
 
 keywords! {
+    Attachment { Scroll = "scroll", Fixed = "fixed", Local = "local" }
     Position { Static = "static", Relative = "relative", Absolute = "absolute", Fixed = "fixed",
                Sticky = "sticky" | "-webkit-sticky" }
     Float { None = "none", Left = "left" | "inline-start", Right = "right" | "inline-end" }
@@ -472,8 +473,7 @@ pub struct FillLayers {
     pub repeat: Rc<[(Repeat, Repeat)]>,
     pub origin: Rc<[BoxArea]>,
     pub clip: Rc<[BoxArea]>,
-    /// `background-attachment: fixed`.
-    pub fixed: Rc<[bool]>,
+    pub fixed: Rc<[Attachment]>,
 }
 
 impl FillLayers {

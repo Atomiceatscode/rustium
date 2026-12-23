@@ -6,6 +6,7 @@
 use crate::fallback;
 use rustium_css::style::{FontOptions, Locale, SmallCaps, TextStyle};
 use rustium_css::{FontSizes, FontUnits, QuickMap};
+use rustium_css::Color;
 use rustybuzz::ttf_parser::OutlineBuilder;
 use rustybuzz::{ttf_parser, UnicodeBuffer};
 use std::cell::{Cell, OnceCell, RefCell};
@@ -648,11 +649,18 @@ impl FontContext {
         let mut run = String::new();
         let mut run_face: Option<FaceId> = None;
         let mut start = 0;
+        let mut joined = false;
         for (at, c) in text.char_indices() {
             // Joiners, variation selectors and spaces stay with the current run.
             let sticky = matches!(c, ' ' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{ad}' | '\u{fe00}'..='\u{fe0f}');
             let face = match run_face {
                 Some(f) if sticky => Some(f),
+                // Parts of one emoji.
+                Some(f) if (joined || matches!(c, '\u{1f3fb}'..='\u{1f3ff}' | '\u{20e3}')) && self.covers(f, c) => Some(f),
+                _ if !c.is_ascii_alphabetic() && text[at + c.len_utf8()..].starts_with('\u{fe0f}') => self
+                    .query("Segoe UI Emoji", &Want::plain(400))
+                    .filter(|&f| self.covers(f, c))
+                    .or_else(|| self.face_for_char(&faces, c, bold, s.locale)),
                 _ => self.face_for_char(&faces, c, bold, s.locale).or(faces.first().copied()),
             };
             if face != run_face && !run.is_empty() {
@@ -661,6 +669,7 @@ impl FontContext {
                 start = at;
             }
             run_face = face;
+            joined = c == '\u{200d}';
             run.push(c);
         }
         if !run.is_empty() {
@@ -758,6 +767,20 @@ impl FontContext {
         self.faces[face.0 as usize].upem
     }
 
+    /// The coloured glyphs that a glyph consists of, from the bottom up, if it
+    /// is not simply filled with the colour of the text.
+    pub fn color_layers(&self, face: FaceId, glyph: u16, text: Color) -> Option<Vec<ColorLayer>> {
+        let l = &self.faces[face.0 as usize];
+        let id = ttf_parser::GlyphId(glyph);
+        if !l.face.is_color_glyph(id) {
+            return None;
+        }
+        let text = ttf_parser::RgbaColor::new(text.r, text.g, text.b, text.a);
+        let mut p = Layers { glyph: None, spaces: vec![[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]], out: Vec::new() };
+        l.face.paint_color_glyph(id, 0, text, &mut p)?;
+        Some(p.out)
+    }
+
     /// Feeds a glyph outline to `builder` in font units (y up). Returns the
     /// scale from font units to pixels at the given size.
     pub fn outline(&self, face: FaceId, glyph: u16, size: f32, builder: &mut dyn OutlineBuilder) -> f32 {
@@ -775,6 +798,69 @@ impl FontContext {
             l.face.outline_glyph(id, &mut Altered { inner: builder, slant, dx: half });
         }
         size / l.upem
+    }
+}
+
+/// A glyph filled with one colour, as a part of another.
+pub struct ColorLayer {
+    pub glyph: u16,
+    pub color: Color,
+    /// Applies to font units.
+    pub transform: [f32; 6],
+}
+
+struct Layers {
+    glyph: Option<(u16, [f32; 6])>,
+    spaces: Vec<[f32; 6]>,
+    out: Vec<ColorLayer>,
+}
+
+impl ttf_parser::colr::Painter<'_> for Layers {
+    fn outline_glyph(&mut self, id: ttf_parser::GlyphId) {
+        self.glyph = self.spaces.last().map(|&s| (id.0, s));
+    }
+    fn paint(&mut self, paint: ttf_parser::colr::Paint) {
+        use ttf_parser::colr::Paint;
+        let mean = |stops: &mut dyn Iterator<Item = ttf_parser::colr::ColorStop>| {
+            let (mut sum, mut n) = ([0u32; 4], 0);
+            for s in stops {
+                let c = s.color;
+                [c.red, c.green, c.blue, c.alpha].iter().zip(&mut sum).for_each(|(&v, t)| *t += v as u32);
+                n += 1;
+            }
+            sum.map(|v| (v / n.max(1)) as u8)
+        };
+        // Gradients become their average.
+        let [r, g, b, a] = match &paint {
+            Paint::Solid(c) => [c.red, c.green, c.blue, c.alpha],
+            Paint::LinearGradient(l) => mean(&mut l.stops(0, &[])),
+            Paint::RadialGradient(l) => mean(&mut l.stops(0, &[])),
+            Paint::SweepGradient(l) => mean(&mut l.stops(0, &[])),
+        };
+        if let Some((glyph, transform)) = self.glyph {
+            self.out.push(ColorLayer { glyph, color: Color { r, g, b, a }, transform });
+        }
+    }
+    fn push_clip(&mut self) {}
+    fn push_clip_box(&mut self, _: ttf_parser::colr::ClipBox) {}
+    fn pop_clip(&mut self) {}
+    fn push_layer(&mut self, _: ttf_parser::colr::CompositeMode) {}
+    fn pop_layer(&mut self) {}
+    fn push_transform(&mut self, t: ttf_parser::Transform) {
+        let [a, b, c, d, e, f] = self.spaces[self.spaces.len() - 1];
+        self.spaces.push([
+            a * t.a + c * t.b,
+            b * t.a + d * t.b,
+            a * t.c + c * t.d,
+            b * t.c + d * t.d,
+            a * t.e + c * t.f + e,
+            b * t.e + d * t.f + f,
+        ]);
+    }
+    fn pop_transform(&mut self) {
+        if self.spaces.len() > 1 {
+            self.spaces.pop();
+        }
     }
 }
 
