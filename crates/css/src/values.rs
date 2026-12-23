@@ -61,6 +61,11 @@ pub enum LpExpr {
 impl Lp {
     pub const ZERO: Lp = Lp::Linear { px: 0.0, pct: 0.0 };
 
+    /// What `normal` is as a gap; one that is given as zero is negative.
+    pub fn is_normal_gap(&self) -> bool {
+        matches!(self, Lp::Linear { px, pct } if *px == 0.0 && *pct == 0.0 && px.is_sign_positive())
+    }
+
     pub fn px(px: f32) -> Lp {
         Lp::Linear { px, pct: 0.0 }
     }

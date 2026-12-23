@@ -495,6 +495,7 @@ impl Layouter<'_> {
         let mut indent = unit(style.text.text_indent.resolve(cw));
         let mut y = 0.0;
         let mut pos = 0;
+        let mut lines = Vec::new();
         let measure = if style.text.balance { self.balanced_width(&segs, cw - indent, flow) } else { f32::INFINITY };
         while pos < segs.len() && self.clamp != Some(0) {
             let mut deferred = Vec::new();
@@ -615,6 +616,9 @@ impl Layouter<'_> {
                 &mut out,
             );
             if h > 0.0 {
+                if self.in_columns {
+                    lines.push(y);
+                }
                 y += h;
                 indent = 0.0;
                 self.clamp = self.clamp.map(|n| n - 1);
@@ -626,6 +630,15 @@ impl Layouter<'_> {
             pos = end;
         }
         out.height = y;
+        if std::mem::take(&mut self.sliced) {
+            let mut widths = HashMap::new();
+            join_pieces(&mut out.children, &mut widths, true);
+            join_pieces(&mut out.children, &mut widths, false);
+        }
+        if !lines.is_empty() {
+            lines.push(y);
+            out.lines = Some(lines.into());
+        }
         out
     }
 
@@ -1025,7 +1038,7 @@ impl Layouter<'_> {
         let mut f = Fragment::new(b.style.clone(), b.node, 0.0, l.ascent + l.descent + e.bp_v());
         f.x = x;
         f.y = l.baseline + offset - l.ascent - e.bp(TOP);
-        f.kind = FragmentKind::Inline { left, right: false };
+        f.kind = FragmentKind::Inline { left, right: false, beside: [0.0; 2] };
         OpenBox { id, fragment: f, edges: e }
     }
 
@@ -1045,6 +1058,7 @@ impl Layouter<'_> {
         fragment.w = (x - fragment.x).max(0.0);
         if let FragmentKind::Inline { right, .. } = &mut fragment.kind {
             *right = right_edge;
+            self.sliced |= !right_edge && fragment.style.background.image.iter().any(|i| !matches!(i, Image::None));
         }
         // Children were placed in the container's coordinates.
         let (fx, fy) = (fragment.x, fragment.y);
@@ -1276,5 +1290,23 @@ mod tests {
         assert_eq!(pieces("f(x) or f)(x"), ["f(x) ", "or ", "f)", "(x"]);
         // Other scripts follow the Unicode rules.
         assert_eq!(pieces("\u{6f22}\u{5b57}\u{3002}a"), ["\u{6f22}", "\u{5b57}\u{3002}", "a"]);
+    }
+}
+
+/// Tells the pieces of inline elements how wide the others are: a background
+/// is placed as though all lines were next to each other. The first pass adds
+/// the widths up, by element; the second one hands them out.
+fn join_pieces(kids: &mut [Fragment], widths: &mut HashMap<(Option<NodeId>, *const ComputedStyle), [f32; 2]>, adding: bool) {
+    for f in kids {
+        let w = f.w;
+        let FragmentKind::Inline { beside, .. } = &mut f.kind else { continue };
+        let seen = widths.entry((f.node, Rc::as_ptr(&f.style))).or_default();
+        if adding {
+            seen[1] += w;
+        } else {
+            *beside = [seen[0], seen[1] - seen[0] - w];
+            seen[0] += w;
+        }
+        join_pieces(&mut f.children, widths, adding);
     }
 }

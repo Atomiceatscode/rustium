@@ -305,3 +305,23 @@ fn trailing_newlines_do_not_extend_elements() {
         &[("a", [0.0, -1.0, 22.25, 22.0]), ("b", [0.0, 19.0, 21.13, 22.0])],
     );
 }
+
+#[test]
+fn columns() {
+    // Blocks go to the next column, and a tall one is divided.
+    check(
+        "<div id=a style='columns:2;column-gap:10px;width:210px'><div id=b style='height:30px'></div>\
+         <div id=c style='height:30px'></div></div>",
+        &[("a", [0.0, 0.0, 210.0, 30.0]), ("b", [0.0, 0.0, 100.0, 30.0]), ("c", [110.0, 0.0, 100.0, 30.0])],
+    );
+    check(
+        "<div id=a style='columns:2 60px;column-gap:0;width:200px;height:50px;column-fill:auto'>\
+         <div id=b style='height:20px'></div><div id=c style='height:20px;break-before:column'></div></div>",
+        &[("a", [0.0, 0.0, 200.0, 50.0]), ("b", [0.0, 0.0, 100.0, 20.0]), ("c", [100.0, 0.0, 100.0, 20.0])],
+    );
+    // Four lines of text, and a box across all columns.
+    check(
+        "<div id=a style='columns:2;column-gap:0;width:200px'><div>a<br>b<br>c<br>d</div><div id=b style='column-span:all'>e</div></div>",
+        &[("a", [0.0, 0.0, 200.0, 60.0]), ("b", [0.0, 40.0, 200.0, 20.0])],
+    );
+}

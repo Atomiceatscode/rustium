@@ -5,6 +5,7 @@
 
 mod block;
 mod boxes;
+mod columns;
 mod fallback;
 mod flex;
 mod fonts;
@@ -43,8 +44,9 @@ pub struct TextRun {
 pub enum FragmentKind {
     Box,
     /// One line's piece of an inline element. The flags say whether it has
-    /// the element's left and right edges.
-    Inline { left: bool, right: bool },
+    /// the element's left and right edges, and `beside` how wide the pieces
+    /// before and after it are, if it has a background image.
+    Inline { left: bool, right: bool, beside: [f32; 2] },
     Text(TextRun),
     Replaced(Replaced),
     /// A list marker that is not text.
@@ -79,6 +81,10 @@ pub struct Fragment {
     /// Absolutely positioned boxes still waiting for their containing block,
     /// with their static position relative to this fragment.
     pending: Vec<Pending>,
+    /// Where the lines start, and the last one ends, for columns to break at.
+    lines: Option<Box<[f32]>>,
+    /// Stands for this box, which will span all columns.
+    spanner: Option<BoxId>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -202,6 +208,13 @@ struct Layouter<'a> {
     measured: HashMap<(BoxId, [u32; 6]), Measured>,
     /// Lines left before `-webkit-line-clamp` cuts the text off.
     clamp: Option<u32>,
+    /// Inside of columns, which need to know where lines start.
+    in_columns: bool,
+    /// An inline element with a background image takes more than one line.
+    sliced: bool,
+    /// Boxes with `column-span: all` leave the columns: nothing between here
+    /// and the columns starts a formatting context.
+    spans: bool,
 }
 
 /// Lays out a styled document. The result's size covers the whole page.
@@ -229,6 +242,9 @@ pub fn layout_document(
         segments: HashMap::new(),
         measured: HashMap::new(),
         clamp: None,
+        in_columns: false,
+        sliced: false,
+        spans: false,
     };
     let c = Constraint::new(width, Some(height), Width::Fill);
     let mut page = Fragment::new(Rc::default(), None, width, height);
@@ -297,6 +313,8 @@ impl Fragment {
             first_baseline: None,
             last_baseline: None,
             pending: Vec::new(),
+            lines: None,
+            spanner: None,
         }
     }
 
@@ -322,6 +340,7 @@ struct Contents {
     height: f32,
     first_baseline: Option<f32>,
     last_baseline: Option<f32>,
+    lines: Option<Box<[f32]>>,
 }
 
 impl Contents {
@@ -514,6 +533,7 @@ impl<'a> Layouter<'a> {
         let saved = isolated.then(|| std::mem::take(&mut self.decorations));
         let depth = self.push_decoration(&b.style);
         let clamp = std::mem::replace(&mut self.clamp, b.style.line_clamp);
+        let spans = std::mem::replace(&mut self.spans, false);
         let e = self.edges(id, c.cbw);
         let mut f = match &b.kind {
             BoxKind::Replaced(r) => self.layout_replaced(id, r, &c, &e),
@@ -533,7 +553,10 @@ impl<'a> Layouter<'a> {
                         self.finish(id, w, h, k, &c, &e)
                     }
                     _ => {
-                        let k = self.block_root_contents(id, cw, ch);
+                        let k = match columns::wanted(b) {
+                            Some(want) => self.column_contents(id, cw, ch, want),
+                            None => self.block_root_contents(id, cw, ch),
+                        };
                         self.finish(id, w, h, k, &c, &e)
                     }
                 }
@@ -544,6 +567,7 @@ impl<'a> Layouter<'a> {
         }
         self.decorations.truncate(depth);
         self.clamp = clamp;
+        self.spans = spans;
         if let Some(s) = saved {
             self.decorations = s;
         }
@@ -687,6 +711,10 @@ impl<'a> Layouter<'a> {
         f.children = c.children;
         f.first_baseline = c.first_baseline.map(|b| b + dy);
         f.last_baseline = c.last_baseline.map(|b| b + dy);
+        f.lines = c.lines.map(|mut l| {
+            l.iter_mut().for_each(|y| *y += dy);
+            l
+        });
         f.padding = e.padding;
         f.bars = e.bars;
         f.pending = c.pending.into_iter().map(|p| Pending { x: p.x + dx, y: p.y + dy, ..p }).collect();
@@ -960,6 +988,15 @@ impl<'a> Layouter<'a> {
             BoxKind::Table => self.table_intrinsic(id),
             _ => self.inline_intrinsic(id),
         };
+        if let Some(want) = columns::wanted(b).filter(|_| !b.style.containment().width) {
+            (lo, hi) = want.intrinsic(&b.style, lo, hi);
+            for &c in b.children.iter().filter(|_| b.kind == BoxKind::BlockContainer) {
+                if columns::is_spanner(self.style(c)) {
+                    let (a, b) = self.outer_intrinsic(c);
+                    (lo, hi) = (lo.max(a), hi.max(b));
+                }
+            }
+        }
         if let Some(l) = b.legend {
             let (a, b) = self.outer_intrinsic(l);
             (lo, hi) = (lo.max(a), hi.max(b));

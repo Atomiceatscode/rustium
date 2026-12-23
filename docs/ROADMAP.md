@@ -6,7 +6,7 @@ The goal is to do everything Chromium does. That is a very large goal, so the or
 
 - [ ] Less memory and faster layout on large pages
 - [ ] Popup windows and complete session history
-- [ ] Multi-column layout
+- [x] Multi-column layout (columns inside of columns are not divided further)
 
 ## Then
 

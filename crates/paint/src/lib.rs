@@ -240,6 +240,8 @@ struct Boxes {
     border: Rect,
     padding: Rect,
     content: Rect,
+    /// Lengths of an inline element on the lines before and after.
+    beside: [f32; 2],
     /// Set for the root element, whose background covers everything.
     canvas: Option<Rect>,
 }
@@ -250,13 +252,14 @@ impl Boxes {
     fn new(f: &Fragment, x: f32, y: f32) -> Self {
         let padding = padding_box(f, x, y);
         let mut p = f.padding;
-        if let FragmentKind::Inline { left, right } = f.kind {
+        if let FragmentKind::Inline { left, right, .. } = f.kind {
             p = [0, 1, 2, 3].map(|i| f.style.padding[i].resolve(0.0));
             p[LEFT] = if left { p[LEFT] } else { 0.0 };
             p[RIGHT] = if right { p[RIGHT] } else { 0.0 };
         }
+        let beside = if let FragmentKind::Inline { beside, .. } = f.kind { beside } else { [0.0; 2] };
         let content = padding.inset(p[TOP], p[RIGHT], p[BOTTOM], p[LEFT]);
-        Boxes { border: border_box(f, x, y), padding, content, canvas: None }
+        Boxes { border: border_box(f, x, y), padding, content, beside, canvas: None }
     }
 
     fn clip(&self, area: BoxArea, corners: &Corners, s: &ComputedStyle) -> (Rect, Corners) {
@@ -1217,6 +1220,7 @@ impl<'a> Painter<'a> {
             BoxArea::Content | BoxArea::Fill => boxes.content,
             _ => boxes.border,
         };
+        let origin = Rect { x0: origin.x0 - boxes.beside[0], x1: origin.x1 + boxes.beside[1], ..origin };
         let natural = bitmap.as_ref().map(|b| b.size);
         let size = layers.size.get(i % layers.size.len().max(1));
         let (mut w, mut h) = background_size(size, natural, &origin);
@@ -1454,7 +1458,7 @@ impl<'a> Painter<'a> {
     fn paint_border(&mut self, f: &Fragment, r: &Rect, corners: &Corners, cx: &Context) {
         let s = &f.style;
         let mut w = [0, 1, 2, 3].map(|i| s.border(i));
-        if let FragmentKind::Inline { left, right } = f.kind {
+        if let FragmentKind::Inline { left, right, .. } = f.kind {
             w[LEFT] = if left { w[LEFT] } else { 0.0 };
             w[RIGHT] = if right { w[RIGHT] } else { 0.0 };
         }

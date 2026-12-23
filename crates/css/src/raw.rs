@@ -119,6 +119,15 @@ fn settle(s: &ComputedStyle, name: &str, value: &[Token], ctx: &ApplyContext) ->
     if name.starts_with("animation") || name.starts_with("transition") {
         return value.into();
     }
+    if name == "column-rule-width" {
+        let px = |v| [Token::Dimension(v, "px".into())].into();
+        match value {
+            [Token::Ident(k)] if k.eq_ignore_ascii_case("thin") => return px(1.0),
+            [Token::Ident(k)] if k.eq_ignore_ascii_case("medium") => return px(3.0),
+            [Token::Ident(k)] if k.eq_ignore_ascii_case("thick") => return px(5.0),
+            _ => {}
+        }
+    }
     let relative = |t: &Token| matches!(t, Token::Dimension(..) | Token::Function(_));
     let color = name.ends_with("-color");
     if !color && !value.iter().any(relative) {

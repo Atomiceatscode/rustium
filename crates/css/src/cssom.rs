@@ -70,7 +70,7 @@ pub fn computed_names() -> &'static [&'static str] {
 /// Shorthands that stay as they are in a declaration block.
 const KEPT: &[&str] = &[
     "white-space", "border-spacing", "mask", "mask-position", "grid", "grid-template", "text-wrap", "border-image",
-    "font-variant", "font-synthesis", "offset", "position-try", "text-box", "text-emphasis", "columns", "marker",
+    "font-variant", "font-synthesis", "offset", "position-try", "text-box", "text-emphasis", "marker",
     "animation-range", "scroll-timeline", "view-timeline", "timeline-trigger",
 ];
 
@@ -160,6 +160,49 @@ pub(crate) fn plausible(name: &str, value: &[Token]) -> bool {
                 let t = crate::tokenizer::tokenize(v);
                 n.contains("range") || n.contains("timeline") || *n == name || plausible(n, &t)
             })
+        }
+        "column-count" | "column-width" | "column-height" => match value {
+            [t @ Token::Function(_), ..] => computed(std::slice::from_ref(t)),
+            [Token::Number(n)] if name == "column-count" => *n >= 1.0 && n.fract() == 0.0,
+            [_] if ident(value) == "auto" => true,
+            [_] => name != "column-count" && Cur::new(value, Units::default()).length().is_some_and(|l| l >= 0.0),
+            _ => false,
+        },
+        "columns" => {
+            let w = words_of(value);
+            let slash = w.iter().position(|t| matches!(t, [Token::Delim('/')]));
+            let front = &w[..slash.unwrap_or(w.len())];
+            let is = |n: &str| front.iter().filter(|t| ident(t) != "auto" && plausible(n, t)).count();
+            let (counts, widths, autos) = (is("column-count"), is("column-width"), front.iter().filter(|t| ident(t) == "auto").count());
+            let numbers = front.iter().filter(|t| matches!(t, [Token::Number(_)])).count();
+            // A lone zero is a width.
+            let sound = if front.iter().any(|t| matches!(t, [Token::Function(_), ..])) { true } else { numbers <= 2 && counts <= 1 && widths <= 1 && counts + widths + autos == front.len() };
+            let back = slash.is_none_or(|k| w.len() == k + 2 && plausible("column-height", w[k + 1]));
+            (1..=2).contains(&front.len()) && sound && back
+        }
+        "column-rule-width" => match value {
+            [t @ Token::Function(_), ..] => computed(std::slice::from_ref(t)),
+            [_] => matches!(ident(value).as_str(), "thin" | "medium" | "thick") || Cur::new(value, Units::default()).length().is_some_and(|l| l >= 0.0),
+            _ => false,
+        },
+        "column-rule-style" => value.len() == 1 && BorderStyle::from_keyword(&ident(value)).is_some(),
+        "column-rule-color" => {
+            let mut c = Cur::new(value, Units::default());
+            c.color().is_some() && c.done()
+        }
+        "column-span" => matches!(ident(value).as_str(), "none" | "all") && value.len() == 1,
+        "column-fill" => matches!(ident(value).as_str(), "auto" | "balance") && value.len() == 1,
+        "column-wrap" => matches!(ident(value).as_str(), "auto" | "wrap" | "nowrap") && value.len() == 1,
+        "break-before" | "break-after" => {
+            value.len() == 1
+                && matches!(
+                    ident(value).as_str(),
+                    "auto" | "avoid" | "always" | "all" | "avoid-page" | "page" | "left" | "right" | "recto" | "verso"
+                        | "avoid-column" | "column" | "avoid-region" | "region"
+                )
+        }
+        "break-inside" => {
+            value.len() == 1 && matches!(ident(value).as_str(), "auto" | "avoid" | "avoid-page" | "avoid-column" | "avoid-region")
         }
         "container-type" => {
             let mut l: Vec<String> = words_of(value).into_iter().map(ident).collect();
@@ -551,6 +594,21 @@ pub fn expand(name: &str, value: &[Token]) -> Vec<(&'static str, String)> {
             }
             out
         }
+        "columns" => {
+            let mut out = all("auto");
+            let slash = w.iter().position(|t| matches!(t, [Token::Delim('/')]));
+            for t in &w[..slash.unwrap_or(w.len())] {
+                match t {
+                    [Token::Number(n)] if *n != 0.0 => out[1].1 = serialize("column-count", t),
+                    _ if ident(t) == "auto" => {}
+                    _ => out[0].1 = serialize("column-width", t),
+                }
+            }
+            if let Some(t) = slash.and_then(|k| w.get(k + 1)) {
+                out[2].1 = serialize("column-height", t);
+            }
+            out
+        }
         "flex-flow" => {
             let mut out = all("initial");
             for t in &w {
@@ -832,6 +890,15 @@ pub fn compose(name: &str, longhands: &[&str], v: &[&str]) -> String {
             v[..n].join(" / ")
         }
         "flex" => v.join(" "),
+        "columns" => {
+            let set = |x: &&&str| !matches!(**x, "auto" | "initial");
+            let r: Vec<&str> = v[..2].iter().filter(set).copied().collect();
+            let front = if r.is_empty() { "auto".to_string() } else { r.join(" ") };
+            match v.get(2).filter(set) {
+                Some(h) => format!("{front} / {h}"),
+                None => front,
+            }
+        }
         "container" => if matches!(v[1], "normal" | "initial") { v[0].to_string() } else { format!("{} / {}", if v[0] == "initial" { "none" } else { v[0] }, v[1]) },
         "list-style" | "text-decoration" | "outline" | "column-rule" | "flex-flow" => {
             let skip = |l: &str, x: &str| x == "initial" || (name != "outline" && info(l).is_some_and(|i| i.initial == x));
@@ -1475,8 +1542,8 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
         "align-self" => s.align_self.keyword().into(),
         "justify-items" => s.justify_items.keyword().into(),
         "justify-self" => s.justify_self.keyword().into(),
-        "row-gap" => if s.row_gap == Lp::ZERO { "normal".into() } else { lp(&s.row_gap) },
-        "column-gap" => if s.column_gap == Lp::ZERO { "normal".into() } else { lp(&s.column_gap) },
+        "row-gap" => if s.row_gap.is_normal_gap() { "normal".into() } else { lp(&s.row_gap) },
+        "column-gap" => if s.column_gap.is_normal_gap() { "normal".into() } else { lp(&s.column_gap) },
         "grid-template-columns" => tracks(&s.grid_columns),
         "grid-template-rows" => tracks(&s.grid_rows),
         "grid-template-areas" => {

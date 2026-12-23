@@ -6,7 +6,7 @@ use crate::*;
 
 /// A set of adjoining margins.
 #[derive(Clone, Copy, Debug, Default)]
-struct Margin {
+pub(crate) struct Margin {
     pos: f32,
     neg: f32,
 }
@@ -18,7 +18,7 @@ impl Margin {
     fn join(self, o: Margin) -> Self {
         Margin { pos: self.pos.max(o.pos), neg: self.neg.min(o.neg) }
     }
-    fn value(self) -> f32 {
+    pub fn value(self) -> f32 {
         self.pos + self.neg
     }
 }
@@ -118,6 +118,7 @@ impl Layouter<'_> {
             || s.containment() != Default::default()
             || s.is_floating()
             || s.is_out_of_flow()
+            || crate::columns::wanted(b).is_some()
             || matches!(s.display, Display::FlowRoot | Display::InlineBlock | Display::TableCell | Display::TableCaption)
     }
 
@@ -132,7 +133,7 @@ impl Layouter<'_> {
 
     /// Lays out children in normal flow. `collapse_top` is set when the first
     /// child's top margin has been absorbed by the parent.
-    fn flow_contents(
+    pub(crate) fn flow_contents(
         &mut self,
         id: BoxId,
         cw: f32,
@@ -163,6 +164,14 @@ impl Layouter<'_> {
             if s.is_floating() {
                 let f = self.layout_float(c, cw, ch, flow, y + pending.value());
                 out.push(f, cw, ch);
+                continue;
+            }
+            if self.spans && crate::columns::is_spanner(s) {
+                y = (y + std::mem::take(&mut pending).value()).max(flow.floats.bottom() - flow.y);
+                let mut f = Fragment::new(b.style.clone(), None, cw, 0.0);
+                (f.y, f.spanner) = (y, Some(c));
+                out.push(f, cw, ch);
+                (at_top, cleared) = (false, false);
                 continue;
             }
             let base = flow.y + y + if at_top { 0.0 } else { pending.value() };
@@ -210,7 +219,7 @@ impl Layouter<'_> {
 
     /// Horizontal position of an in-flow block, handling `auto` margins and
     /// the alignment `<center>` applies to blocks.
-    fn block_x(&self, id: BoxId, cw: f32, w: f32, e: &Edges, parent: &BoxNode) -> f32 {
+    pub(crate) fn block_x(&self, id: BoxId, cw: f32, w: f32, e: &Edges, parent: &BoxNode) -> f32 {
         let s = self.style(id);
         let free = cw - w - e.margin_h();
         let auto = (s.margin[LEFT] == Size::Auto, s.margin[RIGHT] == Size::Auto);
@@ -241,6 +250,8 @@ impl Layouter<'_> {
         let w = self.used_width(id, &c, &e);
         let h = self.definite_height(id, &c, &e, w);
         let x = self.block_x(id, cw, w, &e, parent);
+        let spans = self.spans;
+        self.spans &= !b.style.holds_fixed();
         let mut inner =
             Flow { floats: flow.floats, x: flow.x + x + e.bp(LEFT), y: flow.y + y + e.bp(TOP) };
         let (mut contents, last) = self.flow_contents(
@@ -250,6 +261,7 @@ impl Layouter<'_> {
             &mut inner,
             e.bp(TOP) == 0.0,
         );
+        self.spans = spans;
         let mut bottom = Margin::of(e.margin[BOTTOM]);
         let collapses_bottom = h.is_none() && e.bp(BOTTOM) == 0.0;
         let empty = contents.height == 0.0;
@@ -347,6 +359,9 @@ impl Layouter<'_> {
             if s.is_floating() || s.is_out_of_flow() {
                 continue;
             }
+            if self.spans && crate::columns::is_spanner(s) {
+                break;
+            }
             // Margins do not collapse across clearance.
             let inside = match s.clear {
                 Clear::None => false,
@@ -399,9 +414,10 @@ impl Layouter<'_> {
 
     pub(crate) fn block_intrinsic(&mut self, id: BoxId) -> (f32, f32) {
         let (mut min, mut max, mut floats) = (0.0f32, 0.0f32, 0.0f32);
+        let columns = crate::columns::wanted(self.tree.get(id)).is_some();
         for &c in &self.tree.get(id).children {
             let s = self.style(c);
-            if s.is_out_of_flow() {
+            if s.is_out_of_flow() || columns && crate::columns::is_spanner(s) {
                 continue;
             }
             let (lo, hi) = self.outer_intrinsic(c);

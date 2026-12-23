@@ -109,7 +109,7 @@ cargo run --release -p rustium-js -- -e "[1, 2, 3].map(x => x ** 2).join()"
 - Vorbis sound, text tracks, protected video
 - Service workers
 - HTTP/3, a cache on disk
-- Multi-column layout, right-to-left text, colour emoji, SMIL animations
+- Right-to-left text, colour emoji, SMIL animations
 - `Temporal`
 - `Intl` in languages other than English
 - Extensions, developer tools, downloads, find in page
