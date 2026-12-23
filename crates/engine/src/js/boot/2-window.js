@@ -1280,7 +1280,7 @@ extend(global, {
   get navigator() { return navigator; },
   get customElements() { return customElements; },
   get crypto() { return crypto; },
-  get isSecureContext() { const u = pageParts(); return u[PROTOCOL] === 'https:' || u[PROTOCOL] === 'file:' || /^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$/.test(u[HOSTNAME]) || u[HOSTNAME].endsWith('.localhost'); },
+  get isSecureContext() { let u = pageParts(); if (/^(about|blob):$/.test(u[PROTOCOL]) && origin() !== 'null') u = N.url(origin()) ?? u; return u[PROTOCOL] === 'https:' || u[PROTOCOL] === 'file:' || /^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$/.test(u[HOSTNAME]) || u[HOSTNAME].endsWith('.localhost'); },
   get crossOriginIsolated() { return false; },
   get originAgentCluster() { return false; },
   get localStorage() { return N.storage(true); },
@@ -1329,7 +1329,6 @@ for (const k of [global.HTMLIFrameElement, global.HTMLFrameElement]) extend(k.pr
   get contentDocument() { return N.contentDocument(this); },
   getSVGDocument() { return null; },
 });
-const crypto = new Crypto(SECRET);
 Object.defineProperty(global, Symbol.toStringTag, { value: 'Window', configurable: true });
 
 // ---- custom elements -----------------------------------------------------

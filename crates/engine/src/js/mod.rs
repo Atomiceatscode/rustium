@@ -3,6 +3,7 @@
 pub mod classes;
 mod canvas;
 mod collection;
+mod crypto;
 pub(crate) mod css;
 mod custom;
 mod event;
@@ -256,8 +257,6 @@ pub(crate) fn nullable_string(vm: &mut Vm, s: Option<String>) -> Res {
 
 /// A `DOMException`.
 pub(crate) fn dom_error(vm: &mut Vm, name: &str, message: impl Into<String>) -> Value {
-    let proto = js(vm).protos[c::DOM_EXCEPTION as usize];
-    let mark = vm.mark();
     let message: String = message.into();
     if name == "QuotaExceededError" {
         let m = vm.new_str(message.as_str());
@@ -265,6 +264,13 @@ pub(crate) fn dom_error(vm: &mut Vm, name: &str, message: impl Into<String>) -> 
             return e;
         }
     }
+    plain_error(vm, name, message)
+}
+/// The same without a class of its own for the quota, whose constructor
+/// builds on this.
+pub(crate) fn plain_error(vm: &mut Vm, name: &str, message: String) -> Value {
+    let proto = js(vm).protos[c::DOM_EXCEPTION as usize];
+    let mark = vm.mark();
     let o = vm.error_object(proto, None);
     vm.keep(Value::Obj(o));
     let trace = vm.trace(format!("{name}: {message}").as_str().into());
@@ -597,6 +603,7 @@ const BOOT: &str = concat!(
     include_str!("boot/1-fetch.js"),
     include_str!("boot/2-window.js"),
     include_str!("boot/2-transfer.js"),
+    include_str!("boot/2-crypto.js"),
     include_str!("boot/2-canvas.js"),
     include_str!("boot/3-dom.js"),
     include_str!("boot/4-svg.js"),
@@ -677,6 +684,7 @@ pub(crate) fn install(vm: &mut Vm) {
     motion::natives(vm, natives);
     worker::natives(vm, natives);
     streams::natives(vm, natives);
+    crypto::natives(vm, natives);
     match vm.run_internal(BOOT, "internal:boot.js") {
         Ok(boot) => {
             let g = Value::Obj(vm.global);

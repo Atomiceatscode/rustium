@@ -955,33 +955,6 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             }
             Ok(Value::Undefined)
         }),
-        M::Fn("digest", 2, |vm, _, args| {
-            use aws_lc_rs::digest as d;
-            let name = text(vm, args, 0)?.to_ascii_uppercase();
-            let bytes = vm.view_bytes(arg(args, 1)).unwrap_or_default();
-            let algorithm = match name.as_str() {
-                "SHA-1" => &d::SHA1_FOR_LEGACY_USE_ONLY,
-                "SHA-256" => &d::SHA256,
-                "SHA-384" => &d::SHA384,
-                "SHA-512" => &d::SHA512,
-                _ => return Ok(Value::Null),
-            };
-            Ok(Value::Obj(vm.new_buffer(d::digest(algorithm, &bytes).as_ref().to_vec())))
-        }),
-        M::Fn("hmac", 3, |vm, _, args| {
-            use aws_lc_rs::hmac as h;
-            let name = text(vm, args, 0)?.to_ascii_uppercase();
-            let (key, bytes) = (vm.view_bytes(arg(args, 1)).unwrap_or_default(), vm.view_bytes(arg(args, 2)).unwrap_or_default());
-            let algorithm = match name.as_str() {
-                "SHA-1" => h::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
-                "SHA-256" => h::HMAC_SHA256,
-                "SHA-384" => h::HMAC_SHA384,
-                "SHA-512" => h::HMAC_SHA512,
-                _ => return Ok(Value::Null),
-            };
-            let tag = h::sign(&h::Key::new(algorithm, &key), &bytes);
-            Ok(Value::Obj(vm.new_buffer(tag.as_ref().to_vec())))
-        }),
         M::Fn("kind", 1, kind),
         // The primitive inside an object.
         M::Fn("unbox", 1, |vm, _, args| {

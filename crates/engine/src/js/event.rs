@@ -1041,7 +1041,7 @@ fn new_exception(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
         }
         _ => text(vm, args, 1)?,
     };
-    let e = dom_error(vm, &name, message);
+    let e = plain_error(vm, &name, message);
     if let (Value::Obj(t), Some(o)) = (vm.new_target, e.as_obj()) {
         let key = vm.heap.key("prototype");
         if let Value::Obj(p) = vm.get(t, key)? {

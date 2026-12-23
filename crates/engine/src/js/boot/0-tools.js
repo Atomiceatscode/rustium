@@ -502,7 +502,7 @@ extend(global, {
   },
 });
 
-// ---- cryptography --------------------------------------------------------
+// ---- random names --------------------------------------------------------
 
 const hex = (b) => b.toString(16).padStart(2, '0');
 function uuid() {
@@ -512,61 +512,3 @@ function uuid() {
   const s = Array.from(b, hex).join('');
   return `${s.slice(0, 8)}-${s.slice(8, 12)}-${s.slice(12, 16)}-${s.slice(16, 20)}-${s.slice(20)}`;
 }
-const algorithm = (a) => `${typeof a === 'object' ? a.name : a}`.toUpperCase();
-let keyData;
-class CryptoKey {
-  #k;
-  static { keyData = (k) => k.#k; }
-  constructor(key, k) { secret(key); this.#k = k; }
-  get type() { return 'secret'; }
-  get extractable() { return this.#k.extractable; }
-  get algorithm() { return this.#k.algorithm; }
-  get usages() { return this.#k.usages; }
-}
-expose('CryptoKey', CryptoKey);
-const unsupported = () => { throw error('NotSupportedError', 'Unrecognized name.'); };
-class SubtleCrypto {
-  constructor(key) { secret(key); }
-  async digest(a, data) { return N.digest(algorithm(a), viewBytes(data)) ?? unsupported(); }
-  async importKey(format, data, a, extractable, usages) {
-    if (algorithm(a) !== 'HMAC' || format !== 'raw') unsupported();
-    const hash = algorithm(a.hash);
-    const bytes = viewBytes(data).slice();
-    return new CryptoKey(SECRET, { bytes, hash, extractable: !!extractable, usages: [...usages], algorithm: { name: 'HMAC', hash: { name: hash }, length: bytes.length * 8 } });
-  }
-  async exportKey(format, key) {
-    if (!key.extractable) throw error('InvalidAccessError', 'key is not extractable');
-    return format === 'raw' ? keyData(key).bytes.slice().buffer : unsupported();
-  }
-  async sign(a, key, data) { return N.hmac(keyData(key).hash, keyData(key).bytes, viewBytes(data)) ?? unsupported(); }
-  async verify(a, key, signature, data) {
-    const x = new Uint8Array(N.hmac(keyData(key).hash, keyData(key).bytes, viewBytes(data)) ?? unsupported()), y = viewBytes(signature);
-    let d = x.length ^ y.length;
-    for (let i = 0; i < x.length; i++) d |= x[i] ^ y[i];
-    return d === 0;
-  }
-  async encrypt() { unsupported(); }
-  async decrypt() { unsupported(); }
-  async generateKey(a, extractable, usages) {
-    if (algorithm(a) !== 'HMAC') unsupported();
-    const bytes = new Uint8Array(64);
-    N.random(bytes);
-    return this.importKey('raw', bytes, a, extractable, usages);
-  }
-  async deriveBits() { unsupported(); }
-  async deriveKey() { unsupported(); }
-}
-expose('SubtleCrypto', SubtleCrypto);
-class Crypto {
-  #subtle = new SubtleCrypto(SECRET);
-  constructor(key) { secret(key); }
-  get subtle() { return this.#subtle; }
-  getRandomValues(a) {
-    if (!ArrayBuffer.isView(a) || a instanceof DataView || /Float/.test(a[Symbol.toStringTag])) throw error('TypeMismatchError', "Failed to execute 'getRandomValues' on 'Crypto': The provided ArrayBufferView is not an integer array type.");
-    if (a.byteLength > 65536) throw error('QuotaExceededError', `Failed to execute 'getRandomValues' on 'Crypto': The ArrayBufferView's byte length (${a.byteLength}) exceeds the number of bytes of entropy available via this API (65536).`);
-    N.random(a);
-    return a;
-  }
-  randomUUID() { return uuid(); }
-}
-expose('Crypto', Crypto);
