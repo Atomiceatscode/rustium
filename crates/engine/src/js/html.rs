@@ -1188,8 +1188,33 @@ fn get_inner_text(vm: &mut Vm, this: Value, _: &[Value]) -> Res {
 // ---- all elements ------------------------------------------------------
 
 /// Whether an element takes part in the order of the Tab key by itself.
+/// Whether an element is what a `<details>` shows when it is closed.
+fn is_summary(core: &Core, n: NodeId) -> bool {
+    let doc = &core.doc;
+    doc.parent(n).is_some_and(|p| doc.is_html(p, "details") && doc.children(p).iter().find(|&&c| doc.is_html(c, "summary")) == Some(&n))
+}
+
+/// Whether an element is inert, by an attribute or a modal dialog.
+pub(crate) fn is_blocked(core: &Core, n: NodeId) -> bool {
+    let doc = &core.doc;
+    let modal = doc.top_layer.iter().copied().rfind(|&m| doc.element(m).is_some_and(|e| e.state.layer == 2));
+    for a in std::iter::successors(Some(n), |&n| doc.flat_parent(n)) {
+        let Some(e) = doc.element(a) else { continue };
+        if e.attr("inert").is_some() {
+            return true;
+        }
+        if e.state.layer == 2 {
+            return Some(a) != modal;
+        }
+    }
+    modal.is_some()
+}
+
 pub(crate) fn is_focusable(core: &Core, n: NodeId) -> bool {
     let Some(e) = core.doc.element(n) else { return false };
+    if is_blocked(core, n) {
+        return false;
+    }
     if e.attr("tabindex").and_then(parse_int).is_some() {
         return true;
     }
@@ -1201,7 +1226,7 @@ pub(crate) fn is_focusable(core: &Core, n: NodeId) -> bool {
         "input" => forms::input_type(&core.doc, n) != "hidden" && !rustium_css::selector::is_disabled(&core.doc, n),
         "button" | "select" | "textarea" => !rustium_css::selector::is_disabled(&core.doc, n),
         "iframe" => true,
-        "summary" => core.doc.parent(n).is_some_and(|p| is(core, p, "details")),
+        "summary" => is_summary(core, n),
         _ => e.attr("contenteditable").is_some_and(|v| !v.eq_ignore_ascii_case("false")),
     }
 }
@@ -1232,7 +1257,12 @@ const ANY: &[M] = &[
             let n = element(vm, this)?;
             let core = core(vm);
             let own = core.doc.attr(n, "tabindex").and_then(parse_int);
-            Ok(Value::Num(own.unwrap_or(if is_focusable(core, n) { 0 } else { -1 }) as f64))
+            let usual = || match core.doc.element(n).map_or("", |e| e.name.as_str()) {
+                "a" | "area" | "button" | "frame" | "iframe" | "input" | "object" | "select" | "textarea" => 0,
+                "summary" if is_summary(core, n) => 0,
+                _ => -1,
+            };
+            Ok(Value::Num(own.unwrap_or_else(usual) as f64))
         },
         |vm, this, args| {
             let n = element(vm, this)?;

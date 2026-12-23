@@ -185,6 +185,8 @@ pub struct Document {
     pub manual_slots: HashMap<NodeId, Vec<NodeId>>,
     /// Trees of other documents that elements refer to, by address.
     pub externals: HashMap<String, NodeId>,
+    /// Modal dialogs and open popovers, the topmost last.
+    pub top_layer: Vec<NodeId>,
 }
 
 impl Default for Document {
@@ -211,6 +213,7 @@ impl Document {
             slots: RefCell::default(),
             manual_slots: HashMap::new(),
             externals: HashMap::new(),
+            top_layer: Vec::new(),
         }
     }
 
@@ -383,9 +386,26 @@ impl Document {
         self.element(id).is_some_and(|e| e.is_html(name))
     }
 
+    /// Shows a popover (1) or modal dialog (2) above the page, or not.
+    pub fn set_layer(&mut self, n: NodeId, layer: u8) {
+        self.top_layer.retain(|&m| m != n);
+        if layer != 0 {
+            self.top_layer.push(n);
+        }
+        if let Some(e) = self.element_mut(n) {
+            e.state.layer = layer;
+        }
+    }
+
     pub fn detach(&mut self, id: NodeId) {
         let Some(p) = self.nodes[id.0 as usize].parent else { return };
         self.disturbed |= id.0 < self.watched;
+        for n in self.top_layer.clone() {
+            let up = |&n: &NodeId| self.parent(n).or_else(|| self.shadow(n).map(|s| s.host));
+            if std::iter::successors(Some(n), up).any(|a| a == id) {
+                self.set_layer(n, 0);
+            }
+        }
         let i = self.index(id);
         self.nodes[id.0 as usize].parent = None;
         self.node_mut(p).children.remove(i);

@@ -328,91 +328,7 @@ fill(cls('HTMLTableRowElement'), {
 });
 fill(cls('HTMLTableCellElement'), { get cellIndex() { return isTag(this.parentNode, 'tr') ? kids(this.parentNode, 'td', 'th').indexOf(this) : -1; } });
 
-// ---- dialogs and popovers ------------------------------------------------
-
-const returned = new WeakMap(), before = new WeakMap(), modals = [];
-const focusIn = (e) => {
-  const to = e.querySelector('[autofocus]') ?? [...e.querySelectorAll('button, input, select, textarea, a[href], [tabindex]')].find((x) => N.wantsFocus(x));
-  if (to) to.focus(); else if (N.wantsFocus(e)) e.focus();
-};
-const toggled = (e, oldState, newState) => setTimeout(() => N.fire(e, new global.ToggleEvent('toggle', { oldState, newState })));
-const beforeToggle = (e, oldState, newState) => N.fire(e, new global.ToggleEvent('beforetoggle', { oldState, newState, cancelable: newState === 'open' }));
-fill(cls('HTMLDialogElement'), {
-  get returnValue() { return returned.get(this) ?? ''; }, set returnValue(v) { returned.set(this, `${v}`); },
-  show() {
-    if (this.open) { if (modals.includes(this)) throw error('InvalidStateError', "Failed to execute 'show' on 'HTMLDialogElement': The dialog is already open as modal, and therefore cannot be opened as non-modal."); return; }
-    if (!beforeToggle(this, 'closed', 'open')) return;
-    before.set(this, N.activeElement());
-    this.setAttribute('open', '');
-    toggled(this, 'closed', 'open');
-    focusIn(this);
-  },
-  showModal() {
-    const fail = (m) => { throw error('InvalidStateError', `Failed to execute 'showModal' on 'HTMLDialogElement': ${m}`); };
-    if (this.open) { if (modals.includes(this)) return; fail("The element already has an 'open' attribute, and therefore cannot be opened modally."); }
-    if (!this.isConnected) fail('The element is not in a Document.');
-    if (!beforeToggle(this, 'closed', 'open')) return;
-    before.set(this, N.activeElement());
-    this.setAttribute('open', '');
-    N.setLayer(this, 2);
-    modals.push(this);
-    toggled(this, 'closed', 'open');
-    focusIn(this);
-  },
-  close(value = undefined) {
-    if (value !== undefined) this.returnValue = value;
-    if (!this.open) return;
-    beforeToggle(this, 'open', 'closed');
-    this.removeAttribute('open');
-    N.setLayer(this, 0);
-    const i = modals.indexOf(this);
-    if (i >= 0) modals.splice(i, 1);
-    toggled(this, 'open', 'closed');
-    before.get(this)?.focus?.({ preventScroll: true });
-    before.delete(this);
-    setTimeout(() => N.fire(this, 'close'));
-  },
-  requestClose(value = undefined) { if (this.open && N.fire(this, 'cancel', false, true)) this.close(value); },
-  get closedBy() { return this.getAttribute('closedby') ?? (modals.includes(this) ? 'closerequest' : 'none'); }, set closedBy(v) { this.setAttribute('closedby', v); },
-});
-register('closeDialog', (form, submitter) => {
-  const d = form.closest('dialog');
-  if (d?.open) d.close(submitter?.hasAttribute('value') ? submitter.getAttribute('value') : undefined);
-});
-const popovers = [];
-const isOpen = (e) => popovers.includes(e);
-const isAuto = (e) => e.popover !== 'manual';
-function openPopover(e, name) {
-  if (e.popover === null) throw error('NotSupportedError', `Failed to execute '${name}' on 'HTMLElement': Not supported on elements that do not have a valid value for the 'popover' attribute.`);
-  if (!e.isConnected) throw error('InvalidStateError', `Failed to execute '${name}' on 'HTMLElement': Invalid on disconnected popover elements.`);
-  if (isOpen(e)) return;
-  if (!beforeToggle(e, 'closed', 'open')) return;
-  if (isAuto(e)) for (const p of [...popovers].reverse()) if (isAuto(p) && !p.contains(e) && !(invoker.get(e) && p.contains(invoker.get(e)))) closePopover(p);
-  popovers.push(e);
-  N.setLayer(e, 1);
-  toggled(e, 'closed', 'open');
-  const f = e.querySelector('[autofocus]') ?? (e.hasAttribute('autofocus') ? e : null);
-  if (f) f.focus();
-}
-function closePopover(e) {
-  const i = popovers.indexOf(e);
-  if (i < 0) return;
-  if (isAuto(e)) for (const p of popovers.slice(i + 1).reverse()) if (isAuto(p)) closePopover(p);
-  beforeToggle(e, 'open', 'closed');
-  const at = popovers.indexOf(e);
-  if (at >= 0) popovers.splice(at, 1);
-  N.setLayer(e, 0);
-  toggled(e, 'open', 'closed');
-}
-const invoker = new WeakMap();
 fill(HTMLElement, {
-  showPopover(o = {}) { if (o?.source) invoker.set(this, o.source); openPopover(this, 'showPopover'); },
-  hidePopover() { closePopover(this); },
-  togglePopover(force = undefined) {
-    if (force !== null && typeof force === 'object') force = force.force;
-    if (isOpen(this) && force !== true) closePopover(this); else if (!isOpen(this) && force !== false) openPopover(this, 'togglePopover');
-    return isOpen(this);
-  },
   attachInternals() {
     const name = this.localName;
     if (!name.includes('-') || !definitions.has(name)) throw error('NotSupportedError', "Failed to execute 'attachInternals' on 'HTMLElement': Unable to attach ElementInternals to non-custom elements.");
@@ -424,48 +340,6 @@ fill(HTMLElement, {
   get editContext() { return null; },
   get virtualKeyboardPolicy() { return ''; }, set virtualKeyboardPolicy(v) {},
 });
-const targetOf = (b, name) => { const id = b.getAttribute(name); return id ? b.getRootNode().querySelector(`#${CSS.escape(id)}`) : null; };
-for (const n of ['HTMLButtonElement', 'HTMLInputElement']) fill(cls(n), {
-  get popoverTargetElement() { return targetOf(this, 'popovertarget'); }, set popoverTargetElement(e) { if (e) this.setAttribute('popovertarget', e.id); else this.removeAttribute('popovertarget'); },
-  get popoverTargetAction() { const a = this.getAttribute('popovertargetaction')?.toLowerCase(); return a === 'show' || a === 'hide' ? a : 'toggle'; }, set popoverTargetAction(v) { this.setAttribute('popovertargetaction', v); },
-  get commandForElement() { return targetOf(this, 'commandfor'); }, set commandForElement(e) { if (e) this.setAttribute('commandfor', e.id); else this.removeAttribute('commandfor'); },
-  get command() { return this.getAttribute('command') ?? ''; }, set command(v) { this.setAttribute('command', v); },
-});
-register('pressedButton', (b) => {
-  const t = b.commandForElement;
-  if (t) {
-    const c = b.command;
-    const e = new Event('command', { cancelable: true });
-    hide(e, 'command', c); hide(e, 'source', b);
-    if (!N.fire(t, e)) return;
-    if (c === 'show-modal' && !t.open) t.showModal?.();
-    else if (c === 'close') t.close?.(b.hasAttribute('value') ? b.value : undefined);
-    else if (c === 'request-close') t.requestClose?.();
-    else if (c === 'show-popover' || c === 'toggle-popover' || c === 'hide-popover') { invoker.set(t, b); if (t.popover !== null) t.togglePopover(c === 'show-popover' ? true : c === 'hide-popover' ? false : undefined); }
-    return;
-  }
-  const p = b.popoverTargetElement, a = b.popoverTargetAction;
-  if (!p || p.popover === null) return;
-  invoker.set(p, b);
-  if (isOpen(p) && a !== 'show') closePopover(p); else if (!isOpen(p) && a !== 'hide') openPopover(p, 'showPopover');
-});
-document.addEventListener('pointerup', (e) => {
-  if (!e.isTrusted || !popovers.length) return;
-  const path = e.composedPath();
-  for (const p of [...popovers].reverse()) if (isAuto(p)) {
-    const b = invoker.get(p);
-    if (path.includes(p) || b && path.includes(b)) break;
-    closePopover(p);
-  }
-});
-global.addEventListener('keydown', (e) => {
-  if (e.key !== 'Escape' || !e.isTrusted || e.defaultPrevented) return;
-  const p = popovers.findLast(isAuto);
-  if (p) closePopover(p); else modals.at(-1)?.requestClose();
-});
-document.addEventListener('DOMContentLoaded', () => setTimeout(() => {
-  for (const d of document.querySelectorAll('details[open]')) toggled(d, 'closed', 'open');
-}), { once: true });
 
 const internals = new WeakMap();
 class CustomStateSet {

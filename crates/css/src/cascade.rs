@@ -713,6 +713,24 @@ impl Stylist {
                 fonts,
                 anim,
             );
+            if !doc.top_layer.is_empty() {
+                // A modal dialog keeps everything else from being used.
+                let modal = doc.top_layer.iter().rfind(|&&m| doc.element(m).is_some_and(|e| e.state.layer == 2));
+                let layer = doc.element(n).map_or(0, |e| e.state.layer);
+                if modal.is_some() && (parent.is_none() || layer == 2) {
+                    Rc::make_mut(&mut style).set_inert(modal != Some(&n));
+                }
+                if layer != 0 {
+                    Rc::make_mut(&mut style).set_raw("overlay", Some([Token::Ident("auto".into())].into()));
+                }
+            }
+            if doc.element(n).is_some_and(|e| e.state.layer != 0) && (!style.is_out_of_flow() || style.display == Display::Contents) {
+                let s = Rc::make_mut(&mut style);
+                if !s.is_out_of_flow() {
+                    s.position = Position::Absolute;
+                }
+                s.display = if s.display == Display::Contents { Display::Block } else { s.display.blockified() };
+            }
             if bars && (style.is_scroll_container() || parent.is_none() || doc.is_html(n, "body")) {
                 let part = |p| {
                     self.compute(

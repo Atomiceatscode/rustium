@@ -33,7 +33,7 @@ pub(crate) use canvas::{canvas_size, Surface};
 pub(crate) use frames::Frames;
 pub(crate) use node::{keep_from_running, own};
 pub(crate) use event::{field, forget_listeners, fire, fire_simple, is_listened, new_event, report, EventData, Target};
-pub(crate) use html::{is_focusable, labeled_control, select_index, selected_index, set_checked};
+pub(crate) use html::{is_blocked, is_focusable, labeled_control, select_index, selected_index, set_checked};
 pub(crate) use geometry::{scroll_into_view, Align};
 pub(crate) use node::{byte_at, units};
 pub(crate) use window::{enter, fetched, go_to, is_busy, next_wake, restore, socket_event, tick, Timers};
@@ -425,6 +425,18 @@ pub(crate) fn settle(vm: &mut Vm) {
                         report(vm, e);
                     }
                 }
+                After::Details(n, new) => {
+                    let d = [wrap(vm, n), Value::Bool(new)];
+                    if let Err(e) = hosted(vm, "detailsChanged", &d) {
+                        report(vm, e);
+                    }
+                }
+                After::Layer(n, gone) => {
+                    let args = [wrap(vm, n), Value::Bool(gone)];
+                    if let Err(e) = hosted(vm, "leftLayer", &args) {
+                        report(vm, e);
+                    }
+                }
                 After::Frame(n) => frames::arrived(vm, n),
                 After::FrameGone(n) => frames::departed(vm, n),
             }
@@ -629,6 +641,7 @@ const BOOT: &str = concat!(
     include_str!("boot/2-crypto.js"),
     include_str!("boot/2-canvas.js"),
     include_str!("boot/3-dom.js"),
+    include_str!("boot/3-popover.js"),
     include_str!("boot/3-media.js"),
     include_str!("boot/4-svg.js"),
     include_str!("boot/5-animation.js"),

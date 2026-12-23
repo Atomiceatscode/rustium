@@ -518,7 +518,7 @@ impl<'a> Cursor<'a> {
                 match i.as_str() {
                     "currentcolor" => Some(None),
                     "transparent" => Some(Some(Color::TRANSPARENT)),
-                    _ => named_color(&i).map(Some),
+                    _ => named_color(&i).or_else(|| system_color(&i, c.units.viewport.dark)).map(Some),
                 }
             }
             Token::Function(f) => {
@@ -768,6 +768,35 @@ fn lab(l: f32, a: f32, b: f32) -> (f32, f32, f32) {
 pub fn named_color(name: &str) -> Option<Color> {
     let i = NAMED.binary_search_by_key(&name, |(n, _)| n).ok()?;
     let v = NAMED[i].1;
+    Some(Color::rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
+}
+
+/// The colours of the system, in light and dark (CSS Color 4 §6.2 and
+/// appendix A).
+fn system_color(name: &str, dark: bool) -> Option<Color> {
+    let v = match name {
+        "canvas" | "activecaption" | "appworkspace" | "background" | "inactivecaption" | "infobackground" | "menu" | "scrollbar" | "window" => (0xffffff, 0x121212),
+        "canvastext" | "captiontext" | "infotext" | "menutext" | "windowtext" => (0x000000, 0xffffff),
+        "linktext" => (0x0000ee, 0x9e9eff),
+        "visitedtext" => (0x551a8b, 0xd0adf0),
+        "activetext" => (0xff0000, 0xff9e9e),
+        "buttonface" | "buttonhighlight" | "buttonshadow" | "threedface" => (0xefefef, 0x6b6b6b),
+        "buttontext" => (0x000000, 0xffffff),
+        "buttonborder" | "activeborder" | "inactiveborder" | "threeddarkshadow" | "threedhighlight" | "threedlightshadow" | "threedshadow" | "windowframe" => (0x000000, 0xffffff),
+        "field" => (0xffffff, 0x3b3b3b),
+        "fieldtext" => (0x000000, 0xffffff),
+        "highlight" => (0x0078d7, 0x0078d7),
+        "highlighttext" => (0xffffff, 0xffffff),
+        "selecteditem" => (0x0078d7, 0x0078d7),
+        "selecteditemtext" => (0xffffff, 0xffffff),
+        "mark" => (0xffff00, 0xffff00),
+        "marktext" => (0x000000, 0x000000),
+        "graytext" | "inactivecaptiontext" => (0x808080, 0x808080),
+        "accentcolor" => (0x0075ff, 0x0075ff),
+        "accentcolortext" => (0xffffff, 0xffffff),
+        _ => return None,
+    };
+    let v = if dark { v.1 } else { v.0 };
     Some(Color::rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
 }
 

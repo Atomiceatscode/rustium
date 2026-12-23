@@ -144,12 +144,19 @@ impl BoxTree {
     pub fn build(doc: &Document, styles: &StyleTree) -> Option<(BoxTree, BoxId)> {
         let root = doc.document_element()?;
         let mut b =
-            Builder { doc, styles, tree: BoxTree::default(), counters: HashMap::new(), quote_depth: 0, top: Vec::new(), on_top: false };
+            Builder { doc, styles, tree: BoxTree::default(), counters: HashMap::new(), quote_depth: 0, on_top: false };
         let mut out = Vec::new();
         b.element(root, &mut out, 0);
         let root = *out.first()?;
         // The top layer comes last, whatever its boxes are in.
-        let top = std::mem::take(&mut b.top);
+        let mut top = Vec::new();
+        for &n in doc.top_layer.iter().filter(|&&n| styles.get(n).is_some_and(|s| s.display != Display::None)) {
+            if let Some(s) = styles.pseudo(n, PseudoElement::Backdrop).cloned() {
+                b.finish(s, None, Vec::new(), None, &mut top);
+            }
+            b.on_top = true;
+            b.element(n, &mut top, 1);
+        }
         if !matches!(b.tree.get(root).kind, BoxKind::Replaced(_)) {
             b.tree.get_mut(root).children.extend(top);
         }
@@ -163,8 +170,7 @@ struct Builder<'a> {
     tree: BoxTree,
     counters: HashMap<Rc<str>, Vec<Counter>>,
     quote_depth: usize,
-    top: Vec<BoxId>,
-    /// The next element has its place in the top layer already.
+    /// The next element is one of the top layer.
     on_top: bool,
 }
 
@@ -272,16 +278,10 @@ impl Builder<'_> {
         if style.display == Display::None || depth > MAX_DEPTH {
             return;
         }
-        if e.state.layer != 0 && style.is_out_of_flow() && !std::mem::take(&mut self.on_top) {
-            let mut own = Vec::new();
-            if let Some(s) = self.styles.pseudo(n, PseudoElement::Backdrop).cloned() {
-                self.finish(s, None, Vec::new(), None, &mut own);
-            }
-            self.on_top = true;
-            self.element(n, &mut own, depth);
-            self.top.extend(own);
+        if e.state.layer != 0 && !self.on_top {
             return;
         }
+        self.on_top = false;
         self.count(&style, depth);
         self.count_items(n, &style, depth);
         if e.is_html("br") {

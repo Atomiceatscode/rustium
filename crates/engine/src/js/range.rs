@@ -231,10 +231,10 @@ fn insert_node(vm: &mut Vm, this: Value, n: NodeId) -> Res<()> {
     Ok(())
 }
 
-fn range_text(core: &Core, start: Place, end: Place) -> String {
+fn range_text(core: &Core, start: Place, end: Place, shown: &dyn Fn(NodeId) -> bool) -> String {
     let doc = &core.doc;
     let text = |n: NodeId| match &doc.node(n).data {
-        NodeData::Text(t) => Some(t.as_str()),
+        NodeData::Text(t) if shown(n) => Some(t.as_str()),
         _ => None,
     };
     if start.0 == end.0 {
@@ -796,7 +796,7 @@ pub(super) const DEFS: &[Def] = &[
             M::Fn("detach", 0, |_, _, _| Ok(Value::Undefined)),
             M::Fn("toString", 0, |vm, this, _| {
                 let (s, e) = ends(vm, this)?;
-                let t = range_text(core(vm), s, e);
+                let t = range_text(core(vm), s, e, &|_| true);
                 string(vm, t)
             }),
             M::Fn("createContextualFragment", 1, |vm, this, args| {
@@ -944,7 +944,14 @@ pub(super) const DEFS: &[Def] = &[
             }),
             M::Fn("modify", 0, |_, _, _| Ok(Value::Undefined)),
             M::Fn("toString", 0, |vm, _, _| {
-                let t = selection_range(vm).map(|(s, e)| range_text(core(vm), s, e));
+                let t = selection_range(vm).map(|(s, e)| {
+                    let core = core(vm);
+                    core.update();
+                    // What can be selected, that is.
+                    let core = &*core;
+                    let style = |n: NodeId| core.styles.get(core.doc.flat_parent(n)?);
+                    range_text(core, s, e, &|n| style(n).is_some_and(|s| s.display != rustium_css::style::Display::None && !s.text.no_select && !s.is_inert()))
+                });
                 string(vm, t.unwrap_or_default())
             }),
         ],

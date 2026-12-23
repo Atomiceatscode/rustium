@@ -90,6 +90,9 @@ impl Core {
     /// An element became part of the page, or the parser made it there.
     pub(crate) fn arrived(&mut self, n: NodeId) {
         let Some(e) = self.doc.element(n) else { return };
+        if self.scripting && e.attr("autofocus").is_some() {
+            self.autofocus.push(n);
+        }
         if self.scripting {
             for a in &e.attrs {
                 if a.ns == Namespace::Null && a.name.starts_with("on") {
@@ -108,6 +111,7 @@ impl Core {
             "image" if e.ns == Namespace::Svg => self.refresh_image(n),
             "object" | "embed" if e.ns == Namespace::Html => self.refresh_image(n),
             "base" => self.rebase(),
+            "details" if self.scripting && e.attr("open").is_some() => self.after.push_back(After::Details(n, true)),
             "script" if self.scripting => self.after.push_back(After::Script(n)),
             "iframe" | "frame" => self.after.push_back(After::Frame(n)),
             "video" | "audio" if e.ns == Namespace::Html => {
@@ -211,7 +215,12 @@ impl Core {
         self.linger(node, parent);
         self.record(Record { removed: vec![node], prev, next, ..Record::of(Change::Children, parent) });
         let document = self.doc.root(node);
+        let above = self.doc.top_layer.clone();
         self.doc.detach(node);
+        if self.scripting {
+            let gone = above.into_iter().filter(|n| !self.doc.top_layer.contains(n));
+            self.after.extend(gone.map(|n| After::Layer(n, true)));
+        }
         if document != Document::ROOT && matches!(self.doc.node(document).data, NodeData::Document) {
             self.owners.insert(node, document);
         }
@@ -292,10 +301,14 @@ impl Core {
             self.touch(|s, t, doc| s.touch_attribute(t, doc, n, &name, old.as_deref(), new.as_deref()));
         }
         let Some(e) = self.doc.element(n) else { return };
+        let (was, has) = (old.is_some(), new.is_some());
         let custom = e.name.contains('-') || e.attr("is").is_some();
         let element = e.name.clone();
         if self.scripting && ns == Namespace::Null && name.starts_with("on") {
             self.after.push_back(After::Handler(n, name.clone()));
+        }
+        if name == "popover" && self.scripting && e.state.layer != 0 {
+            self.after.push_back(After::Layer(n, false));
         }
         if custom && self.scripting {
             self.after.push_back(After::Attribute { node: n, name: name.clone(), ns: uri, old, new });
@@ -317,6 +330,7 @@ impl Core {
             ("video" | "audio", "src" | "autoplay" | "controls") if self.scripting => {
                 self.after.push_back(After::Media(n, match name.as_str() { "src" => "src", "controls" => "controls", _ => "autoplay" }));
             }
+            ("details", "open") if self.scripting && was != has => self.after.push_back(After::Details(n, false)),
             ("video", "poster") => self.request_poster(n),
             ("canvas", "width" | "height") => {
                 if let Some(s) = self.canvases.get(&n) {

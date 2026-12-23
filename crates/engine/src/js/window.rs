@@ -153,7 +153,9 @@ pub(crate) fn tick(vm: &mut Vm) {
         super::motion::frame(vm, time);
     }
     if time - js(vm).timers.last_frame >= FRAME - 1.0 {
+        crate::interact::autofocus(vm);
         frame(vm, time);
+        crate::interact::settle_focus(vm);
     }
     if js(vm).showing && std::mem::take(&mut js(vm).drawn) {
         if let Err(e) = hosted(vm, "showCanvases", &[]) {
@@ -779,11 +781,13 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let n = node_arg(vm, args, 0)?;
             let layer = vm.to_uint32(arg(args, 1))? as u8;
             let core = core(vm);
-            if let Some(e) = core.doc.element_mut(n) {
-                e.state.layer = layer;
-            }
+            core.doc.set_layer(n, layer);
             core.mark(crate::core::Dirty::Style);
             Ok(Value::Undefined)
+        }),
+        M::Fn("layer", 1, |vm, _, args| {
+            let n = node_arg(vm, args, 0)?;
+            Ok(Value::Num(core(vm).doc.element(n).map_or(0, |e| e.state.layer) as f64))
         }),
         M::Fn("shadowOf", 1, |vm, _, args| {
             let n = node_arg(vm, args, 0)?;
@@ -880,7 +884,8 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         }),
         M::Fn("activeElement", 0, |vm, _, _| {
             let core_ = core(vm);
-            let n = core_.focused.map(|n| event::retarget(core_, n, Some(core_.doc.page)));
+            let n = core_.focused.filter(|&n| !html::is_blocked(core_, n));
+            let n = n.map(|n| event::retarget(core_, n, Some(core_.doc.page)));
             let n = n.or_else(|| core_.doc.find_html("body")).or(core_.doc.document_element());
             Ok(wrap_opt(vm, n))
         }),
@@ -1073,9 +1078,23 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             crate::interact::set_focus(vm, n);
             Ok(Value::Undefined)
         }),
+        // Focuses an element even if it does not usually take part, or nothing
+        // if it cannot be.
+        M::Fn("focusOn", 1, |vm, _, args| {
+            let n = node_arg(vm, args, 0)?;
+            let core = core(vm);
+            core.update();
+            let able = core.in_page(n) && core.styles.get(n).is_some_and(|s| s.text.visible && !s.is_inert());
+            core.no_autofocus = true;
+            crate::interact::set_focus(vm, Some(n).filter(|_| able));
+            Ok(Value::Undefined)
+        }),
         M::Fn("wantsFocus", 1, |vm, _, args| {
             let n = node_arg(vm, args, 0)?;
-            Ok(Value::Bool(html::is_focusable(core(vm), n)))
+            let core = core(vm);
+            core.update();
+            let shown = core.styles.get(n).is_some_and(|s| s.text.visible && s.display != rustium_css::style::Display::None);
+            Ok(Value::Bool(shown && html::is_focusable(core, n)))
         }),
         // Width, height and whether an image failed.
         M::Fn("clone", 2, |vm, _, args| {

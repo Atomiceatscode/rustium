@@ -241,6 +241,11 @@ pub(crate) enum After {
     FrameGone(NodeId),
     /// Something about a `<video>` or `<audio>` has changed.
     Media(NodeId, &'static str),
+    /// The `open` attribute of a `<details>` has come or gone, or it is new
+    /// and open.
+    Details(NodeId, bool),
+    /// Something above the page is gone, or a popover may be of another kind.
+    Layer(NodeId, bool),
 }
 
 pub struct Core {
@@ -266,6 +271,10 @@ pub struct Core {
     /// Constructed sheets that a document or shadow root uses.
     pub(crate) adopted: HashMap<NodeId, Vec<usize>>,
     pub(crate) images: HashMap<String, ImageState>,
+    /// Elements that ask for the focus, in the order that they came.
+    pub(crate) autofocus: Vec<NodeId>,
+    /// A script has moved the focus in a way that settles where it goes.
+    pub(crate) no_autofocus: bool,
     /// The addresses of other documents that have been asked for.
     pub(crate) externals: HashSet<String>,
     /// What scripts have drawn, by canvas element.
@@ -370,6 +379,8 @@ impl Core {
             sheet_of: HashMap::new(),
             adopted: HashMap::new(),
             images: HashMap::new(),
+            autofocus: Vec::new(),
+            no_autofocus: false,
             externals: Default::default(),
             canvases: HashMap::new(),
             media: HashMap::new(),
@@ -1342,7 +1353,7 @@ impl Core {
         let parts = self.selected_parts();
         let mut out = Vec::new();
         self.text_runs(&mut |n, r, f, g| {
-            if let Some(&(from, to)) = parts.get(&n).filter(|_| !f.style.text.no_select && (styled || !self.has_selection_style(n))) {
+            if let Some(&(from, to)) = parts.get(&n).filter(|_| !f.style.text.no_select && !f.style.is_inert() && (styled || !self.has_selection_style(n))) {
                 out.extend(part_of(&r, g, from, to));
             }
         });
@@ -1390,7 +1401,7 @@ impl Core {
     pub(crate) fn text_at(&self, x: f32, y: f32) -> Option<(NodeId, u32)> {
         let mut best = (f32::INFINITY, None);
         self.text_runs(&mut |n, r, f, g| {
-            if f.style.text.no_select || !f.style.text.visible || g.is_empty() {
+            if f.style.text.no_select || f.style.is_inert() || !f.style.text.visible || g.is_empty() {
                 return;
             }
             let dy = (r.y0 - y).max(y - r.y1).max(0.0);

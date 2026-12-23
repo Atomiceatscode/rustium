@@ -49,6 +49,13 @@ impl ComputedStyle {
     pub fn raw(&self, name: &str) -> Option<&Rc<[Token]>> {
         find(&self.raw, name).or_else(|| find(&self.text.raw, name))
     }
+    /// Whether nobody can interact with it.
+    pub fn is_inert(&self) -> bool {
+        !self.text.raw.is_empty() && find(&self.text.raw, "interactivity").is_some_and(|v| matches!(&**v, [Token::Ident(k)] if k.eq_ignore_ascii_case("inert")))
+    }
+    pub(crate) fn set_inert(&mut self, on: bool) {
+        self.set_raw("interactivity", on.then(|| [Token::Ident("inert".into())].into()));
+    }
     pub(crate) fn set_raw(&mut self, name: &'static str, value: Option<Rc<[Token]>>) {
         if !INHERITED.contains(&name) {
             place(&mut self.raw, name, value);

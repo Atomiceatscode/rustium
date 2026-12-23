@@ -391,7 +391,7 @@ fn start_selecting(vm: &mut Vm, n: NodeId, x: f32, y: f32, count: u32, keys: Mod
     let control = chain.iter().any(|&a| {
         core_.doc.element(a).is_some_and(|e| matches!(e.name.as_str(), "button" | "select" | "input" | "img" | "video" | "canvas" | "iframe" | "svg"))
     });
-    if control || core_.styles.get(n).is_some_and(|s| s.text.no_select) {
+    if control || core_.styles.get(n).is_some_and(|s| s.text.no_select || s.is_inert()) {
         return;
     }
     let Some((t, i)) = core_.text_at(x, y) else { return };
@@ -660,8 +660,8 @@ fn activate(vm: &mut Vm, n: NodeId, clicked: NodeId, new_tab: bool, links_only: 
                 Some(f) if is_submit => submit_form(vm, f, Some(n)),
                 Some(f) if ty == "reset" => reset_form(vm, f),
                 _ if popover => {
-                    let b = wrap(vm, n);
-                    if let Err(e) = js::hosted(vm, "pressedButton", &[b]) {
+                    let (b, on) = (wrap(vm, n), wrap(vm, clicked));
+                    if let Err(e) = js::hosted(vm, "pressedButton", &[b, on]) {
                         js::report(vm, e);
                     }
                 }
@@ -848,10 +848,13 @@ pub(crate) fn focus_element(vm: &mut Vm, n: NodeId, scroll: bool) {
             }
         }
     }
-    if !core_.in_page(target) || !js::is_focusable(core_, target) {
+    if !core_.in_page(target) {
         return;
     }
     core_.update();
+    if !js::is_focusable(core_, target) {
+        return;
+    }
     if core_.styles.get(target).is_none() {
         return;
     }
@@ -861,15 +864,33 @@ pub(crate) fn focus_element(vm: &mut Vm, n: NodeId, scroll: bool) {
     }
 }
 
-/// Focuses the element that asks for it.
+/// Focuses the first element that asked for it, once.
 pub(crate) fn autofocus(vm: &mut Vm) {
     let core_ = core(vm);
-    if core_.focused.is_some() || core_.url.fragment.is_some() {
+    if core_.autofocus.is_empty() || core_.pending_sheets > 0 {
         return;
     }
-    let n = core_.doc.descendants(core_.doc.page).find(|&n| core_.doc.attr(n, "autofocus").is_some());
-    if let Some(n) = n {
+    let list = std::mem::take(&mut core_.autofocus);
+    let target = core_.url.fragment.as_deref().is_some_and(|f| core_.doc.by_id(core_.doc.page, f).is_some());
+    for n in list {
+        let core_ = core(vm);
+        if core_.focused.is_some() || core_.no_autofocus || target {
+            return;
+        }
         focus_element(vm, n, true);
+    }
+}
+
+/// Takes the focus from what can no longer have it, before a page is shown.
+pub(crate) fn settle_focus(vm: &mut Vm) {
+    let core_ = core(vm);
+    let Some(n) = core_.focused else { return };
+    core_.update();
+    let shown = core_.styles.get(n).is_some_and(|s| s.text.visible && s.display != rustium_css::style::Display::None);
+    let able = js::is_focusable(core_, n) || (core_.doc.is_html(n, "dialog") && !js::is_blocked(core_, n));
+    // Areas are never shown themselves.
+    if !(shown || core_.doc.is_html(n, "area")) || !able {
+        set_focus(vm, None);
     }
 }
 

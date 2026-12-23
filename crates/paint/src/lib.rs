@@ -578,7 +578,7 @@ impl<'a> Painter<'a> {
     /// Records a hit if the probed point is inside.
     fn probe(&mut self, node: Option<NodeId>, s: &ComputedStyle, r: &Rect, cx: &Context) {
         let Target::Probe(px, py, hit) = &mut self.target else { return };
-        if s.text.pointer_events == PointerEvents::None || !s.text.visible || !cx.clip.contains(*px, *py) {
+        if s.text.pointer_events == PointerEvents::None || s.is_inert() || !s.text.visible || !cx.clip.contains(*px, *py) {
             return;
         }
         let Some((x, y)) = cx.m.invert().map(|i| i.apply(*px, *py)) else { return };
@@ -1928,7 +1928,7 @@ impl<'a> Painter<'a> {
                 c.fill_mask(&mask, 0, 0, &premultiply(color), &cx.clip);
             }
         }
-        let part = f.node.and_then(|n| self.scene.selection.get(&n)).filter(|_| !s.text.no_select);
+        let part = f.node.and_then(|n| self.scene.selection.get(&n)).filter(|_| !s.text.no_select && !s.is_inert());
         let Some(&(from, to)) = part else { return self.draw_text(f, t, x, y, None, cx) };
         let look = parent.and_then(|p| self.scene.styles.pseudo(p, PseudoElement::Selection));
         if let (Some(look), Some(r)) = (look, part_of(&r, &t.glyphs, from, to)) {
