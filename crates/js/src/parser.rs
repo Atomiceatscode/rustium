@@ -63,6 +63,9 @@ pub struct Parser<'a> {
     await_name: Option<u32>,
     /// In parameters, where neither expression is allowed.
     in_params: bool,
+    /// At the top level of a script or directly in a `case`, where `using` is
+    /// not allowed.
+    no_using: bool,
     depth: u32,
 }
 
@@ -139,6 +142,7 @@ struct Saved {
     in_params: bool,
     suspends: Option<u32>,
     await_name: Option<u32>,
+    no_using: bool,
 }
 
 struct FuncHead {
@@ -217,6 +221,7 @@ impl<'a> Parser<'a> {
             suspends: None,
             await_name: None,
             in_params: false,
+            no_using: !module,
             depth: 0,
         })
     }
@@ -430,6 +435,7 @@ impl<'a> Parser<'a> {
             in_params: std::mem::replace(&mut self.in_params, false),
             suspends: self.suspends,
             await_name: self.await_name,
+            no_using: std::mem::replace(&mut self.no_using, false),
         }
     }
 
@@ -473,6 +479,7 @@ impl<'a> Parser<'a> {
             }
         }
         (self.cx, self.labels, self.no_in, self.in_params) = (saved.cx, saved.labels, saved.no_in, saved.in_params);
+        self.no_using = saved.no_using;
         if braces {
             (self.suspends, self.await_name) = (saved.suspends, saved.await_name);
         }
@@ -1019,7 +1026,7 @@ impl<'a> Parser<'a> {
             self.new_expr()?
         } else if self.is_word(a::IMPORT) {
             let next = self.peek()?.t.clone();
-            if next != Tok::Punct(P::Dot) {
+            if next != Tok::Punct(P::Dot) || matches!(self.after_next()?.t, Tok::Ident(a::DEFER | a::SOURCE)) {
                 return self.error("Cannot use new with import", start);
             }
             self.primary()?
@@ -1343,12 +1350,17 @@ impl<'a> Parser<'a> {
     fn import_expr(&mut self) -> R<Expr> {
         let start = self.tok.start;
         self.advance()?;
+        let mut phase = Phase::Evaluation;
         if self.eat(P::Dot)? {
-            if !self.is_word(a::META) || !self.module {
+            if self.is_word(a::DEFER) || self.is_word(a::SOURCE) {
+                phase = if self.is_word(a::DEFER) { Phase::Defer } else { Phase::Source };
+            } else if !self.is_word(a::META) || !self.module {
                 return self.error("Cannot use 'import.meta' outside a module", start);
             }
             self.advance()?;
-            return Ok(Expr::ImportMeta);
+            if phase == Phase::Evaluation {
+                return Ok(Expr::ImportMeta);
+            }
         }
         self.expect(P::LParen)?;
         let from = self.assign_in()?;
@@ -1358,7 +1370,7 @@ impl<'a> Parser<'a> {
             self.eat(P::Comma)?;
         }
         self.expect(P::RParen)?;
-        Ok(Expr::Import(Box::new((from, options))))
+        Ok(Expr::Import(Box::new((from, options)), phase))
     }
 
     /// A property name. Private names are only allowed in classes.
@@ -1701,10 +1713,44 @@ impl<'a> Parser<'a> {
                     }
                 }
                 a::EXPORT => return self.export(),
+                a::USING | a::AWAIT => {
+                    if let Some(kind) = self.using_kind()? {
+                        if self.no_using {
+                            return self.error("'using' declarations are not allowed at the top level of scripts and cases", start);
+                        }
+                        if kind == VarKind::AwaitUsing {
+                            self.suspend()?;
+                            self.advance()?;
+                        }
+                        return self.lexical(kind);
+                    }
+                }
                 _ => {}
             }
         }
         self.statement()
+    }
+
+    /// Whether `using x` or `await using x` starts here.
+    fn using_kind(&mut self) -> R<Option<VarKind>> {
+        let is_await = self.is_word(a::AWAIT);
+        if !(is_await && self.cx.is_async || self.is_word(a::USING)) {
+            return Ok(None);
+        }
+        let names = |t: &Token| matches!(t.t, Tok::Ident(w) if !t.nl && (t.odd || !w.is_reserved()));
+        let next = self.peek()?.clone();
+        if !is_await {
+            return Ok(names(&next).then_some(VarKind::Using));
+        }
+        if next.t != Tok::Ident(a::USING) || next.odd || next.nl {
+            return Ok(None);
+        }
+        Ok(names(&self.after_next()?).then_some(VarKind::AwaitUsing))
+    }
+    /// The token after the next one.
+    fn after_next(&mut self) -> R<Token> {
+        self.peek()?;
+        self.lexer.clone().next(self.atoms)
     }
 
     fn lexical(&mut self, kind: VarKind) -> R<Stmt> {
@@ -1731,6 +1777,12 @@ impl<'a> Parser<'a> {
                 if kind == VarKind::Const {
                     return self.error("Missing initializer in const declaration", self.tok.start);
                 }
+                if matches!(kind, VarKind::Using | VarKind::AwaitUsing) {
+                    return self.error("Missing initializer in using declaration", self.tok.start);
+                }
+            }
+            if matches!(kind, VarKind::Using | VarKind::AwaitUsing) && !matches!(pat, Pat::Ident(..)) {
+                return self.error("Patterns are not allowed in using declarations", pos);
             }
             list.push((pat, init));
             if !self.eat(P::Comma)? {
@@ -1741,6 +1793,7 @@ impl<'a> Parser<'a> {
 
     fn block(&mut self) -> R<Block> {
         self.expect(P::LBrace)?;
+        let outer = std::mem::replace(&mut self.no_using, false);
         let mut stmts = Vec::new();
         while !self.is(P::RBrace) {
             if self.tok.t == Tok::Eof {
@@ -1748,6 +1801,7 @@ impl<'a> Parser<'a> {
             }
             stmts.push(self.statement_item()?);
         }
+        self.no_using = outer;
         self.advance()?;
         Ok(Block { stmts, scope: Cell::new(NO_SCOPE) })
     }
@@ -2030,9 +2084,11 @@ impl<'a> Parser<'a> {
             };
             self.expect(P::Colon)?;
             let mut body = Vec::new();
+            let outer = std::mem::replace(&mut self.no_using, true);
             while !self.is(P::RBrace) && !self.is_word(a::CASE) && !self.is_word(a::DEFAULT) {
                 body.push(self.statement_item()?);
             }
+            self.no_using = outer;
             cases.push((test, body));
         }
         self.labels.switches -= 1;
@@ -2062,11 +2118,18 @@ impl<'a> Parser<'a> {
                 _ => false,
             };
             is_name.then_some(VarKind::Let)
+        } else if self.is_word(a::USING) && self.peek()?.t == Tok::Ident(a::OF) {
+            // `for (using of x)` goes through `x`.
+            (self.after_next()?.t == Tok::Punct(P::Assign)).then_some(VarKind::Using)
         } else {
-            None
+            self.using_kind()?
         };
         let init;
         if let Some(kind) = kind {
+            if kind == VarKind::AwaitUsing {
+                self.suspend()?;
+                self.advance()?;
+            }
             self.advance()?;
             self.no_in = true;
             let mut list = self.declarations(kind, true)?;
@@ -2074,6 +2137,9 @@ impl<'a> Parser<'a> {
             let of = self.is_word(a::OF);
             if (of || self.is_word(a::IN)) && list.len() == 1 {
                 let (pat, value) = list.remove(0);
+                if !of && matches!(kind, VarKind::Using | VarKind::AwaitUsing) {
+                    return self.error("Invalid left-hand side in for-in loop", start);
+                }
                 let relic = kind == VarKind::Var && !of && !self.cx.strict && matches!(pat, Pat::Ident(..));
                 if value.is_some() && !relic {
                     let which = if of { "for-of" } else { "for-in" };
@@ -2213,13 +2279,29 @@ impl<'a> Parser<'a> {
         let mut names = Vec::new();
         if matches!(self.tok.t, Tok::Str(_)) {
             let from = self.module_request()?;
-            return Ok(Stmt::Import(ImportDecl { from, names }));
+            return Ok(Stmt::Import(ImportDecl { from, phase: Phase::Evaluation, names }));
+        }
+        let mut phase = Phase::Evaluation;
+        if self.is_word(a::DEFER) && self.peek()?.t == Tok::Punct(P::Mul) {
+            phase = Phase::Defer;
+            self.advance()?;
+        } else if self.is_word(a::SOURCE) {
+            // `source` can also be the name of the import.
+            let is_phase = match self.peek()?.t {
+                Tok::Ident(a::FROM) => matches!(self.after_next()?.t, Tok::Ident(a::FROM)),
+                Tok::Ident(_) => true,
+                _ => false,
+            };
+            if is_phase {
+                phase = Phase::Source;
+                self.advance()?;
+            }
         }
         let mut more = true;
         if matches!(self.tok.t, Tok::Ident(_)) {
             let (local, _) = self.binding_ident()?;
             names.push((a::DEFAULT, local));
-            more = self.eat(P::Comma)?;
+            more = phase != Phase::Source && self.eat(P::Comma)?;
         }
         if more && self.eat(P::Mul)? {
             self.expect_word(a::AS)?;
@@ -2246,7 +2328,7 @@ impl<'a> Parser<'a> {
         }
         self.expect_word(a::FROM)?;
         let from = self.module_request()?;
-        Ok(Stmt::Import(ImportDecl { from, names }))
+        Ok(Stmt::Import(ImportDecl { from, phase, names }))
     }
 
     fn export(&mut self) -> R<Stmt> {

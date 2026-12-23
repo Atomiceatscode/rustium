@@ -553,7 +553,7 @@ impl Analyzer<'_> {
             Stmt::ForEach(f) => {
                 f.head_scope.set(self.open(ScopeKind::Block, strict));
                 self.expr(&f.object);
-                if let ForHead::Var(k @ (VarKind::Let | VarKind::Const), p, _) = &f.head {
+                if let ForHead::Var(k @ (VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing), p, _) = &f.head {
                     // The names exist but cannot be used yet.
                     self.names(p, bind_of(*k));
                 }
@@ -790,7 +790,7 @@ impl Analyzer<'_> {
             }
             Expr::Seq(l) => self.list(l),
             Expr::Yield { arg, .. } => arg.iter().for_each(|e| self.expr(e)),
-            Expr::Import(p) => {
+            Expr::Import(p, _) => {
                 self.expr(&p.0);
                 self.opt(&p.1);
             }
@@ -802,6 +802,6 @@ fn bind_of(k: VarKind) -> Bind {
     match k {
         VarKind::Var => Bind::Var,
         VarKind::Let => Bind::Let,
-        VarKind::Const => Bind::Const,
+        VarKind::Const | VarKind::Using | VarKind::AwaitUsing => Bind::Const,
     }
 }

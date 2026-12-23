@@ -95,6 +95,8 @@ pub struct Compiler<'a> {
     chain: Vec<Vec<usize>>,
     part: Part,
     labels: Vec<Atom>,
+    /// The resources of the innermost block with `using`.
+    using: Option<Reg>,
     too_big: bool,
 }
 
@@ -136,6 +138,7 @@ pub fn compile(f: &Func, unit: &Rc<Unit>, atoms: &mut Atoms, part: Part) -> Resu
         chain: Vec::new(),
         part,
         labels: Vec::new(),
+        using: None,
         too_big: false,
     };
     c.code.nregs = c.next;
@@ -171,7 +174,7 @@ fn may_assign(e: &Expr) -> bool {
         Expr::Call { callee, args, .. } | Expr::New { callee, args, .. } => may_assign(callee) || args.iter().any(may_assign),
         Expr::Member { obj, .. } | Expr::Private { obj, .. } => may_assign(obj),
         Expr::Index { obj, key, .. } => may_assign(obj) || may_assign(key),
-        Expr::Object(_) | Expr::Class(_) | Expr::TaggedTemplate { .. } | Expr::SuperCall(..) | Expr::Import(_) => true,
+        Expr::Object(_) | Expr::Class(_) | Expr::TaggedTemplate { .. } | Expr::SuperCall(..) | Expr::Import(..) => true,
     }
 }
 
@@ -218,7 +221,7 @@ impl<'a> Compiler<'a> {
             | JUndef { to, .. } | JNotUndef { to, .. } | JNotInt { to, .. } | JLt { to, .. } | JNotLt { to, .. }
             | JLe { to, .. } | JNotLe { to, .. } | JGt { to, .. } | JNotGt { to, .. } | JGe { to, .. } | JNotGe { to, .. }
             | JStrictEq { to, .. } | JStrictNe { to, .. } | IterNext { to, .. } | IterResult { to, .. }
-            | ForInNext { to, .. } | Try { to, .. } => *to = target,
+            | ForInNext { to, .. } | Try { to, .. } | Dispose { to, .. } => *to = target,
             op => debug_assert!(false, "not a jump: {op:?}"),
         }
     }
@@ -610,7 +613,7 @@ impl<'a> Compiler<'a> {
         if f.is_generator {
             self.emit(Op::StartGenerator);
         }
-        self.statements(&f.body);
+        self.with_resources(&f.body);
         let value = self.completion;
         self.finish_return(value);
     }
@@ -789,11 +792,54 @@ impl<'a> Compiler<'a> {
         list.iter().for_each(|s| self.stmt(s));
     }
 
+    /// The same for a whole block, whose `using` declarations end with it.
+    fn with_resources(&mut self, list: &[Stmt]) {
+        let kinds = list.iter().filter_map(|s| match s {
+            Stmt::Var(k @ (VarKind::Using | VarKind::AwaitUsing), _) => Some(*k),
+            _ => None,
+        });
+        let strongest = kinds.fold(None, |a, k| if a == Some(VarKind::AwaitUsing) { a } else { Some(k) });
+        match strongest {
+            Some(k) => self.disposing(k == VarKind::AwaitUsing, |c| c.statements(list)),
+            None => self.statements(list),
+        }
+    }
+
+    /// Compiles code so that resources it declares are disposed of on all ways
+    /// out. This works like `finally`.
+    fn disposing(&mut self, is_async: bool, body: impl FnOnce(&mut Self)) {
+        let s = self.temp();
+        self.emit(Op::Disposer { d: s });
+        let kind = self.temps(2);
+        let value = kind + 1;
+        let at = self.emit(Op::Try { d: value, to: 0 });
+        self.ctl.push(Ctl::Finally { kind, value, exits: vec![], jumps: vec![], envs: self.envs });
+        self.ctl.push(Ctl::Handler { envs: self.envs });
+        let outer = self.using.replace(s);
+        body(self);
+        self.using = outer;
+        let exits = self.end_protected(kind, at);
+        let d = self.temp();
+        let start = self.here();
+        let done = self.emit(Op::Dispose { s, k: kind, d, to: 0 });
+        if is_async {
+            let failed = self.emit(Op::Try { d, to: 0 });
+            self.emit(Op::Await { d, s: d });
+            self.emit(Op::EndTry);
+            self.emit(Op::Loop { to: start });
+            self.patch(failed);
+            self.emit(Op::Suppress { k: kind, e: d });
+        }
+        self.emit(Op::Loop { to: start });
+        self.patch(done);
+        self.go_on(kind, exits);
+    }
+
     fn block(&mut self, b: &Block) {
         let mark = self.next;
         self.open_scope(b.scope.get());
         self.hoist(&b.stmts);
-        self.statements(&b.stmts);
+        self.with_resources(&b.stmts);
         self.close_scope();
         self.next = mark;
     }
@@ -1019,11 +1065,13 @@ impl<'a> Compiler<'a> {
                         let f = self.find(*n);
                         if let Place::Reg { r, check: false } = f.place {
                             self.named(e, Some(*n), r);
+                            self.register(kind, r);
                             self.mark_ready(*n);
                             continue;
                         }
                         let t = self.temp();
                         self.named(e, Some(*n), t);
+                        self.register(kind, t);
                         self.init(*n, t);
                     } else {
                         let o = self.find_dynamic(*n);
@@ -1055,6 +1103,13 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// Remembers the value of a `using` declaration for its disposal.
+    fn register(&mut self, kind: VarKind, v: Reg) {
+        if let (VarKind::Using | VarKind::AwaitUsing, Some(s)) = (kind, self.using) {
+            self.emit(Op::Use { s, v, is_async: kind == VarKind::AwaitUsing });
+        }
+    }
+
     fn enter_loop(&mut self, labels: Vec<Atom>) {
         let envs = self.envs;
         self.ctl.push(Ctl::Target { labels, is_loop: true, plain: true, breaks: vec![], continues: vec![], envs });
@@ -1068,6 +1123,14 @@ impl<'a> Compiler<'a> {
 
     fn for_loop(&mut self, init: &ForInit, test: &Option<Expr>, update: &Option<Expr>, body: &Stmt, scope: ScopeId, labels: Vec<Atom>) {
         self.open_scope(scope);
+        if let ForInit::Var(k @ (VarKind::Using | VarKind::AwaitUsing), _) = init {
+            self.disposing(*k == VarKind::AwaitUsing, |c| c.for_parts(init, test, update, body, scope, labels));
+        } else {
+            self.for_parts(init, test, update, body, scope, labels);
+        }
+        self.close_scope();
+    }
+    fn for_parts(&mut self, init: &ForInit, test: &Option<Expr>, update: &Option<Expr>, body: &Stmt, scope: ScopeId, labels: Vec<Atom>) {
         match init {
             ForInit::None => {}
             ForInit::Expr(e) => self.effect(e),
@@ -1100,7 +1163,6 @@ impl<'a> Compiler<'a> {
         self.emit(Op::Loop { to: start });
         self.patch_all(out);
         self.patch_all(breaks);
-        self.close_scope();
     }
 
     fn for_each(&mut self, f: &ForEach, labels: Vec<Atom>) {
@@ -1149,10 +1211,22 @@ impl<'a> Compiler<'a> {
         let mark = self.next;
         self.open_scope(f.scope.get());
         match &f.head {
-            ForHead::Var(k, p, _) => self.assign_to(p, value, Some(*k)),
-            ForHead::Pat(p) => self.assign_to(p, value, None),
+            ForHead::Var(k @ (VarKind::Using | VarKind::AwaitUsing), p, _) => {
+                self.disposing(*k == VarKind::AwaitUsing, |c| {
+                    c.register(*k, value);
+                    c.assign_to(p, value, Some(*k));
+                    c.stmt(&f.body);
+                });
+            }
+            ForHead::Var(k, p, _) => {
+                self.assign_to(p, value, Some(*k));
+                self.stmt(&f.body);
+            }
+            ForHead::Pat(p) => {
+                self.assign_to(p, value, None);
+                self.stmt(&f.body);
+            }
         }
-        self.stmt(&f.body);
         self.close_scope();
         self.next = mark;
         if f.of {
@@ -1257,15 +1331,7 @@ impl<'a> Compiler<'a> {
         } else {
             self.block(block);
         }
-        self.ctl.pop();
-        self.emit(Op::EndTry);
-        self.emit(Op::Int { d: kind, v: 0 });
-        let normal = self.jump();
-        self.patch(at);
-        self.emit(Op::Int { d: kind, v: 1 });
-        let Some(Ctl::Finally { exits, jumps, .. }) = self.ctl.pop() else { return };
-        self.patch(normal);
-        self.patch_all(jumps);
+        let exits = self.end_protected(kind, at);
         // The value of the block survives the `finally` code.
         let outer = self.completion;
         if outer.is_some() {
@@ -1273,6 +1339,26 @@ impl<'a> Compiler<'a> {
         }
         self.block(finalizer);
         self.completion = outer;
+        self.go_on(kind, exits);
+    }
+
+    /// Ends the part of a `try` statement before the `finally` code. Gives the
+    /// ways to go on after that.
+    fn end_protected(&mut self, kind: Reg, at: usize) -> Vec<Exit> {
+        self.ctl.pop();
+        self.emit(Op::EndTry);
+        self.emit(Op::Int { d: kind, v: 0 });
+        let normal = self.jump();
+        self.patch(at);
+        self.emit(Op::Int { d: kind, v: 1 });
+        let Some(Ctl::Finally { exits, jumps, .. }) = self.ctl.pop() else { return vec![] };
+        self.patch(normal);
+        self.patch_all(jumps);
+        exits
+    }
+    /// Goes on after `finally` code the way `kind` says.
+    fn go_on(&mut self, kind: Reg, exits: Vec<Exit>) {
+        let value = kind + 1;
         let next = self.emit(Op::JNotInt { s: kind, v: 1, to: 0 });
         self.emit(Op::Throw { s: value });
         self.patch(next);
@@ -1704,10 +1790,10 @@ impl<'a> Compiler<'a> {
             }
             Expr::NewTarget => self.special(a::P_NEW_TARGET, d),
             Expr::ImportMeta => drop(self.emit(Op::ImportMeta { d })),
-            Expr::Import(p) => {
+            Expr::Import(p, phase) => {
                 let s = self.expr_temp(&p.0);
                 let options = p.1.as_ref().map_or(NO_REG, |o| self.expr_temp(o));
-                self.emit(Op::Import { d, s, options });
+                self.emit(Op::Import { d, s, options, phase: *phase });
             }
             Expr::Paren(e) => self.expr_inner(e, d),
         }

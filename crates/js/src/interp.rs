@@ -894,9 +894,37 @@ impl Vm {
                         };
                         set!(d, v);
                     }
-                    Op::Import { d, s, options } => {
+                    Op::Disposer { d } => {
+                        safe_point!();
+                        set!(d, Value::Obj(self.new_disposer()));
+                    }
+                    Op::Use { s, v, is_async } => {
+                        if let Value::Obj(o) = r!(s) {
+                            tri!(self.add_resource(o, r!(v), is_async));
+                        }
+                    }
+                    Op::Dispose { s, k, d, to } => {
+                        let Value::Obj(o) = r!(s) else { continue };
+                        let mut e = matches!(r!(k), Value::Num(1.0)).then(|| r!(k + 1));
+                        let next = tri!(self.dispose_step(o, &mut e));
+                        if let Some(e) = e {
+                            set!(k, Value::Num(1.0));
+                            set!(k + 1, e);
+                        }
+                        match next {
+                            Some(v) => set!(d, v),
+                            None => jump!(to),
+                        }
+                    }
+                    Op::Suppress { k, e } => {
+                        let old = matches!(r!(k), Value::Num(1.0)).then(|| r!(k + 1));
+                        let e = self.suppress(r!(e), old);
+                        set!(k, Value::Num(1.0));
+                        set!(k + 1, e);
+                    }
+                    Op::Import { d, s, options, phase } => {
                         let options = if options == NO_REG { Value::Undefined } else { r!(options) };
-                        set!(d, self.dynamic_import(code.unit.module, r!(s), options));
+                        set!(d, self.dynamic_import(code.unit.module, r!(s), options, phase));
                     }
                     Op::CheckReturn { s, this } => {
                         let v = r!(s);

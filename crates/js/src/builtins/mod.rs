@@ -3,6 +3,7 @@
 mod array;
 mod collections;
 mod date;
+mod dispose;
 mod error;
 mod function;
 mod intl;
@@ -23,6 +24,7 @@ use crate::string::{is_space, Str, StrBuf};
 use crate::vm::*;
 
 pub use date::{abbreviation, local_parts, now, set_local_zone, to_iso, Parts};
+pub use dispose::Disposer;
 pub use intl::IntlObject;
 
 /// Creates all standard objects.
@@ -53,6 +55,7 @@ pub(crate) fn install(vm: &mut Vm) {
     number::install(vm);
     collections::install(vm);
     promise::install(vm);
+    dispose::install(vm);
     regexp::install(vm);
     date::install(vm);
     json::install(vm);

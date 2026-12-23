@@ -80,6 +80,7 @@ atoms! {
     PREVENT_EXTENSIONS "preventExtensions", REVOKE "revoke", PROXY "proxy", ADD "add", KEYS "keys", SIZE "size",
     GLOBAL_THIS "globalThis", OBJECT "object", STRING "string", NUMBER "number", BOOLEAN "boolean", SYMBOL "symbol",
     BIGINT "bigint", STAR_DEFAULT "*default*", STAR "*", ANONYMOUS "anonymous", DESCRIPTION "description",
+    USING "using", DEFER "defer",
     // Variables the compiler adds, under names that no program can spell.
     NUMBER_CTOR "Number", P_NEW_TARGET "%new.target", P_CALLEE "%callee",
 }

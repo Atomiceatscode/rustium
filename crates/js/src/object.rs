@@ -326,6 +326,9 @@ impl Vm {
 
     /// Own property keys in order, without private names.
     pub fn own_keys(&mut self, o: ObjId) -> Res<Vec<PropKey>> {
+        if matches!(&self.heap[o].kind, Kind::Module(m) if m.deferred) {
+            self.run_deferred(o)?;
+        }
         let obj = &self.heap.objs[o.i()];
         let mut out: Vec<PropKey> = Vec::new();
         match &obj.kind {
@@ -527,6 +530,10 @@ impl Vm {
     pub fn delete(&mut self, o: ObjId, key: PropKey) -> Res<bool> {
         match &self.heap[o].kind {
             Kind::Proxy { .. } => return self.proxy_delete(o, key),
+            Kind::Module(m) if m.deferred && !m.is_plain(key) => {
+                self.run_deferred(o)?;
+                return Ok(self.module_find(o, key).is_none());
+            }
             Kind::Module(_) if self.module_find(o, key).is_some() => return Ok(false),
             Kind::Module(_) | Kind::TypedArray(_) | Kind::String(_) | Kind::Array { .. } => {
                 let own = self.get_own(o, key)?;
@@ -753,7 +760,10 @@ impl Vm {
     }
 
     pub fn has_property(&mut self, o: ObjId, key: PropKey) -> Res<bool> {
-        if let Kind::Module(_) = self.heap[o].kind {
+        if let Kind::Module(m) = &self.heap[o].kind {
+            if m.deferred && !m.is_plain(key) {
+                self.run_deferred(o)?;
+            }
             // Unlike reading, this works before the variable has a value.
             return Ok(self.module_find(o, key).is_some() || key == PropKey::Sym(crate::vm::SYM_TO_STRING_TAG));
         }

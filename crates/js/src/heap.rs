@@ -8,7 +8,7 @@
 use crate::ast::Func;
 use crate::atoms::{Atom, Atoms};
 use crate::bigint::BigInt;
-use crate::builtins::IntlObject;
+use crate::builtins::{Disposer, IntlObject};
 use crate::code::{Code, Unit};
 use crate::regex::Regex;
 use crate::string::{FastMap, Str, StrBuf};
@@ -534,6 +534,8 @@ pub struct TypedArray {
 }
 
 pub struct ModuleNs {
+    /// Reading a property runs the module first.
+    pub deferred: bool,
     pub module: u32,
     /// Exported names in order.
     pub exports: Vec<(PropKey, Export)>,
@@ -646,6 +648,8 @@ pub enum Kind {
     /// Made by `JSON.rawJSON`.
     RawJson,
     Intl(Box<IntlObject>),
+    /// Resources of a block or of a `DisposableStack`.
+    Disposer(Box<Disposer>),
     /// An object of the embedder with properties like any other.
     Platform(HostObject),
     /// An object of the embedder whose properties its hooks can provide.
@@ -1139,6 +1143,12 @@ impl Heap {
                 envs.extend(c.tries.iter().map(|t| t.env));
             }
             Kind::Intl(i) => one(i.bound),
+            Kind::Disposer(d) => {
+                d.error.iter().for_each(|&v| one(v));
+                for r in &d.list {
+                    [r.this, r.method].into_iter().chain(r.arg).for_each(&mut one);
+                }
+            }
             Kind::Platform(h) | Kind::Host(h) => h.data.iter().for_each(|d| d.trace(&mut one)),
             Kind::TypedArray(t) | Kind::DataView(t) => one(Value::Obj(t.buffer)),
             Kind::Arguments { env, .. } | Kind::Import { env, .. } => first = *env,

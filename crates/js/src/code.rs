@@ -3,7 +3,7 @@
 //! A function's registers start with its arguments. The callee sits two below
 //! the first argument and `this` one below, so a call needs no copying.
 
-use crate::ast::{Func, FuncKind, ScopeId};
+use crate::ast::{Func, FuncKind, Phase, ScopeId};
 use crate::atoms::Atom;
 use crate::bigint::BigInt;
 use crate::regex::Regex;
@@ -189,7 +189,16 @@ pub enum Op {
     Super { d: Reg, f: Reg, n: u16 },
     SuperSpread { d: Reg, f: Reg },
     CallEval { d: Reg, f: Reg, n: u16, scope: ScopeId },
-    Import { d: Reg, s: Reg, options: Reg },
+    Import { d: Reg, s: Reg, options: Reg, phase: Phase },
+
+    /// An empty list of resources for a block with `using`.
+    Disposer { d: Reg },
+    Use { s: Reg, v: Reg, is_async: bool },
+    /// Disposes of resources. `k` says 1 if there is an error, which is in the
+    /// next register. Jumps when done; else `d` has to be awaited.
+    Dispose { s: Reg, k: Reg, d: Reg, to: u32 },
+    /// Adds an error to that in `k`.
+    Suppress { k: Reg, e: Reg },
     /// Checks what a derived constructor returns.
     CheckReturn { s: Reg, this: Reg },
 

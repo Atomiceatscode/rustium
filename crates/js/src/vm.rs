@@ -43,6 +43,7 @@ intrinsics! {
     PromiseCtor, ArrayCtor, RegExpCtor, SymbolCtor, ArrayBufferCtor, TypedArrayCtor, Eval, ArrayValues, ArrayIteratorNext,
     GeneratorNext, PromiseThen, PromiseResolve, FunctionHasInstance, ThrowTypeError, RegExpExec, ObjectToString,
     MapIteratorNext, SetIteratorNext,
+    DisposableStack, AsyncDisposableStack,
 }
 
 macro_rules! symbols {
@@ -225,6 +226,8 @@ pub struct Vm {
     pub(crate) fn_shapes: [ShapeId; 4],
     /// Some prototype has elements, so holes are not simply undefined.
     pub(crate) indexed_protos: bool,
+    /// See `Vm::phase_key`.
+    pub(crate) phase_name: Option<SymId>,
     pub(crate) immutable_proto: Option<ObjId>,
     /// `document.all`.
     pub undefined_like: Option<ObjId>,
@@ -298,6 +301,7 @@ impl Vm {
             array_shape: null,
             fn_shapes: [null; 4],
             indexed_protos: false,
+            phase_name: None,
             immutable_proto: Some(object),
             undefined_like: None,
             callee: object,

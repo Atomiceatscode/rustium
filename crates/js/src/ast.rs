@@ -97,7 +97,7 @@ pub enum Expr {
     Await(Box<Expr>),
     NewTarget,
     ImportMeta,
-    Import(Box<(Expr, Option<Expr>)>),
+    Import(Box<(Expr, Option<Expr>)>, Phase),
     Paren(Box<Expr>),
 }
 
@@ -242,6 +242,8 @@ pub enum VarKind {
     Var,
     Let,
     Const,
+    Using,
+    AwaitUsing,
 }
 
 #[derive(Debug)]
@@ -303,12 +305,22 @@ pub enum Stmt {
     Export(ExportDecl),
 }
 
+/// How far an import goes: to the module's source, to a namespace that runs
+/// it when needed, or all the way.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Phase {
+    Source,
+    Defer,
+    Evaluation,
+}
+
 /// A module specifier and the value of its `type` attribute.
 pub type Request = (Atom, Atom);
 
 #[derive(Debug)]
 pub struct ImportDecl {
     pub from: Request,
+    pub phase: Phase,
     /// Imported name (`*` for the namespace) and local name.
     pub names: Vec<(Atom, Atom)>,
 }

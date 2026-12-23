@@ -30,7 +30,7 @@ pub struct Module {
     code: Option<(Rc<Func>, Rc<Unit>)>,
     env: EnvId,
     /// Specifiers in source order and the modules they led to.
-    requests: Vec<(Request, Option<u32>)>,
+    requests: Vec<(Request, Option<u32>, Phase)>,
     /// Request, imported name and local name.
     imports: Vec<(usize, Atom, Atom)>,
     /// Exported and local name.
@@ -42,6 +42,8 @@ pub struct Module {
     error: Option<Value>,
     body: Option<ObjId>,
     namespace: Option<ObjId>,
+    /// The namespace that runs the module when used.
+    deferred: Option<ObjId>,
     meta: Option<ObjId>,
     index: u32,
     ancestor: u32,
@@ -59,7 +61,7 @@ impl Module {
     pub(crate) fn roots(&self, out: &mut Vec<Value>, envs: &mut Vec<EnvId>) {
         envs.push(self.env);
         out.extend(self.error);
-        out.extend(self.namespace.iter().chain(&self.body).chain(&self.meta).chain(&self.promise).map(|&o| Value::Obj(o)));
+        out.extend(self.namespace.iter().chain(&self.deferred).chain(&self.body).chain(&self.meta).chain(&self.promise).map(|&o| Value::Obj(o)));
     }
 }
 
@@ -78,6 +80,7 @@ impl Module {
             error: None,
             body: None,
             namespace: None,
+            deferred: None,
             meta: None,
             index: 0,
             ancestor: 0,
@@ -91,10 +94,13 @@ impl Module {
     }
 
     fn request(&mut self, name: Request) -> usize {
-        match self.requests.iter().position(|r| r.0 == name) {
+        self.phase_request(name, Phase::Evaluation)
+    }
+    fn phase_request(&mut self, name: Request, phase: Phase) -> usize {
+        match self.requests.iter().position(|r| r.0 == name && r.2 == phase) {
             Some(i) => i,
             None => {
-                self.requests.push((name, None));
+                self.requests.push((name, None, phase));
                 self.requests.len() - 1
             }
         }
@@ -163,7 +169,7 @@ impl Vm {
         for s in &func.body {
             match s {
                 Stmt::Import(d) => {
-                    let r = m.request(d.from);
+                    let r = m.phase_request(d.from, d.phase);
                     m.imports.extend(d.names.iter().map(|&(name, local)| (r, name, local)));
                 }
                 Stmt::Export(e) => m.export(e),
@@ -255,6 +261,9 @@ impl Vm {
                 let s = self.heap.atoms.get(self.modules[id as usize].requests[r].0 .0).to_string();
                 return Err(self.type_error(format!("Failed to resolve module specifier '{s}'")));
             };
+            if self.modules[id as usize].requests[r].2 == Phase::Source {
+                return Err(self.no_source(t));
+            }
             self.link(t, stack, index)?;
             if self.modules[t as usize].status == Status::Linking {
                 let other = self.modules[t as usize].ancestor;
@@ -304,6 +313,9 @@ impl Vm {
             let t = self.target(id, r);
             let b = if imported == a::STAR { Binding::Namespace(t) } else { self.resolve_export(t, imported, &mut Vec::new()) };
             let v = match b {
+                Binding::Namespace(m) if imported == a::STAR && self.modules[id as usize].requests[r].2 == Phase::Defer => {
+                    Value::Obj(self.deferred_namespace(m)?)
+                }
                 Binding::Namespace(m) => Value::Obj(self.module_namespace(m)?),
                 Binding::Var(m, name) => {
                     let (env, slot) = (self.modules[m as usize].env, self.variable(m, name));
@@ -401,7 +413,7 @@ impl Vm {
             return Ok(n);
         }
         // Set first, since modules can refer to each other.
-        let o = self.new_with(None, Kind::Module(Box::new(ModuleNs { module: id, exports: Vec::new() })));
+        let o = self.new_with(None, Kind::Module(Box::new(ModuleNs { deferred: false, module: id, exports: Vec::new() })));
         self.heap[o].extensible = false;
         self.modules[id as usize].namespace = Some(o);
         let mut names = Vec::new();
@@ -429,6 +441,69 @@ impl Vm {
         Ok(o)
     }
 
+    /// The object that `import defer * as` gives.
+    pub fn deferred_namespace(&mut self, id: u32) -> Res<ObjId> {
+        if let Some(n) = self.modules[id as usize].deferred {
+            return Ok(n);
+        }
+        let n = self.module_namespace(id)?;
+        let exports = match &self.heap[n].kind {
+            Kind::Module(m) => m.exports.iter().filter(|e| e.0 != PropKey::Str(a::THEN)).copied().collect(),
+            _ => Vec::new(),
+        };
+        let o = self.new_with(None, Kind::Module(Box::new(ModuleNs { deferred: true, module: id, exports })));
+        self.heap[o].extensible = false;
+        self.modules[id as usize].deferred = Some(o);
+        Ok(o)
+    }
+
+    /// Runs the module of a deferred namespace, which is about to be used
+    /// (EvaluateModuleSync).
+    pub(crate) fn run_deferred(&mut self, o: ObjId) -> Res<()> {
+        let id = match &self.heap[o].kind {
+            Kind::Module(m) if m.deferred => m.module,
+            _ => return Ok(()),
+        };
+        if !self.can_run_now(id, &mut Vec::new()) {
+            return Err(self.type_error("The deferred module cannot be evaluated synchronously"));
+        }
+        let p = self.evaluate_module(id);
+        let Some(Promise { state: PromiseState::Rejected, value, .. }) = self.promise(p) else { return Ok(()) };
+        let e = *value;
+        self.unhandled.retain(|&x| x != p);
+        Err(e)
+    }
+    fn can_run_now(&self, id: u32, seen: &mut Vec<u32>) -> bool {
+        let m = &self.modules[id as usize];
+        if seen.contains(&id) || m.code.is_none() || m.status == Status::Evaluated {
+            return true;
+        }
+        seen.push(id);
+        m.status == Status::Linked && !m.has_await && (0..m.requests.len()).all(|r| self.can_run_now(self.target(id, r), seen))
+    }
+    /// The modules with `await` that a deferred module needs, which run early.
+    fn eager_parts(&self, id: u32, seen: &mut Vec<u32>, out: &mut Vec<u32>) {
+        let m = &self.modules[id as usize];
+        if seen.contains(&id) || m.code.is_none() {
+            return;
+        }
+        seen.push(id);
+        if !matches!(m.status, Status::Linked) {
+            return;
+        }
+        if m.has_await {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+            return;
+        }
+        (0..m.requests.len()).for_each(|r| self.eager_parts(self.target(id, r), seen, out));
+    }
+    fn no_source(&mut self, id: u32) -> Value {
+        let url = self.modules[id as usize].url.clone();
+        self.syntax_error(format!("Source phase import object is not defined for module '{url}'"))
+    }
+
     fn export_value(&self, e: Export) -> Value {
         match e {
             Export::Var(m, name) => {
@@ -450,7 +525,11 @@ impl Vm {
     }
     pub(crate) fn module_get_own(&mut self, o: ObjId, key: PropKey) -> Res<Option<Prop>> {
         if key == PropKey::Sym(SYM_TO_STRING_TAG) {
-            return Ok(Some(Prop { value: self.new_str("Module"), attrs: 0 }));
+            let deferred = matches!(&self.heap[o].kind, Kind::Module(m) if m.deferred);
+            return Ok(Some(Prop { value: self.new_str(if deferred { "Deferred Module" } else { "Module" }), attrs: 0 }));
+        }
+        if matches!(&self.heap[o].kind, Kind::Module(m) if m.deferred && !m.is_plain(key)) {
+            self.run_deferred(o)?;
         }
         let Some(e) = self.module_find(o, key) else { return Ok(None) };
         let value = self.export_value(e);
@@ -508,8 +587,16 @@ impl Vm {
         (m.status, m.index, m.ancestor, m.pending) = (Status::Evaluating, *index, *index, 0);
         *index += 1;
         stack.push(id);
+        let mut list = Vec::new();
         for r in 0..self.modules[id as usize].requests.len() {
-            let mut t = self.target(id, r);
+            let t = self.target(id, r);
+            if self.modules[id as usize].requests[r].2 == Phase::Defer {
+                self.eager_parts(t, &mut Vec::new(), &mut list);
+            } else if !list.contains(&t) {
+                list.push(t);
+            }
+        }
+        for mut t in list {
             self.evaluate(t, stack, index)?;
             if self.modules[t as usize].status == Status::Evaluating {
                 let other = self.modules[t as usize].ancestor;
@@ -644,8 +731,12 @@ impl Vm {
     }
 
     /// `import()`.
-    pub(crate) fn dynamic_import(&mut self, from: Option<u32>, specifier: Value, options: Value) -> Value {
+    pub(crate) fn dynamic_import(&mut self, from: Option<u32>, specifier: Value, options: Value, phase: Phase) -> Value {
         let p = self.new_promise();
+        if phase != Phase::Evaluation {
+            let key = self.phase_key();
+            self.put(p, key, (phase == Phase::Defer).into(), 0);
+        }
         let request = self.to_str(specifier).and_then(|s| Ok((s, self.import_type(options)?)));
         match (request, self.hooks.import) {
             (Err(e), _) => self.reject_promise(p, e),
@@ -692,12 +783,34 @@ impl Vm {
             None => Ok(ty),
         }
     }
+    /// A private name under which the promise of an `import()` for another phase
+    /// says so. The embedder passes the promise on.
+    fn phase_key(&mut self) -> PropKey {
+        let s = match self.phase_name {
+            Some(s) => s,
+            None => *self.phase_name.insert(self.heap.new_symbol(None, true)),
+        };
+        PropKey::Sym(s)
+    }
+
     /// Links and runs a module that `import()` asked for, in a later job, and
     /// settles the promise.
     pub fn finish_import(&mut self, id: u32, promise: ObjId) {
         fn start(vm: &mut Vm, _: Value, _: &[Value]) -> Res {
             if let (Value::Num(id), Value::Obj(p)) = (vm.captured(0), vm.captured(1)) {
+                let key = vm.phase_key();
+                let phase = vm.slot(p, key).map(|p| matches!(p.value, Value::Bool(true)));
+                if phase == Some(false) {
+                    let e = vm.no_source(id as u32);
+                    vm.reject_promise(p, e);
+                    return Ok(Value::Undefined);
+                }
                 match vm.link_module(id as u32) {
+                    Ok(()) if phase == Some(true) => {
+                        let mut list = Vec::new();
+                        vm.eager_parts(id as u32, &mut Vec::new(), &mut list);
+                        vm.run_eager(id, list, p);
+                    }
                     Ok(()) => vm.run_import(id as u32, p),
                     Err(e) => vm.reject_promise(p, e),
                 }
@@ -706,6 +819,45 @@ impl Vm {
         }
         let f = self.new_native_with("", 0, start, vec![Value::Num(id as f64), Value::Obj(promise)], false);
         self.jobs.push_back(Job::Call(Value::Obj(f), Vec::new()));
+    }
+
+    /// Runs the parts of a deferred module that cannot wait and gives its
+    /// namespace to the promise when they are done.
+    fn run_eager(&mut self, id: f64, mut list: Vec<u32>, promise: ObjId) {
+        fn number(v: Value) -> f64 {
+            if let Value::Num(n) = v { n } else { 0.0 }
+        }
+        fn next(vm: &mut Vm, _: Value, _: &[Value]) -> Res {
+            let (Value::Obj(o), Value::Obj(p)) = (vm.captured(1), vm.captured(2)) else { return Ok(Value::Undefined) };
+            let keys = vm.heap[o].elem_keys();
+            let list = keys.into_iter().filter_map(|i| vm.heap[o].elem(i)).map(|p| number(p.value) as u32).collect();
+            vm.run_eager(number(vm.captured(0)), list, p);
+            Ok(Value::Undefined)
+        }
+        // Starts all of them; waiting for each in turn waits for all.
+        list.iter().for_each(|&m| {
+            self.evaluate_module(m);
+        });
+        let Some(first) = list.pop() else {
+            match self.deferred_namespace(id as u32) {
+                Ok(n) => self.resolve_promise(promise, Value::Obj(n)),
+                Err(e) => self.reject_promise(promise, e),
+            }
+            return;
+        };
+        let p = self.evaluate_module(first);
+        let rest = list.iter().map(|&m| Value::Num(m as f64)).collect();
+        let rest = Value::Obj(self.new_array(rest));
+        let fulfilled = Value::Obj(self.new_native_with("", 0, next, vec![Value::Num(id), rest, Value::Obj(promise)], false));
+        let failed: Native = |vm, _, args| {
+            if let Value::Obj(p) = vm.captured(0) {
+                vm.reject_promise(p, arg(args, 0));
+            }
+            Ok(Value::Undefined)
+        };
+        let rejected = Value::Obj(self.new_native_with("", 1, failed, vec![Value::Obj(promise)], false));
+        let u = Value::Undefined;
+        self.add_reaction(p, Reaction::Then { fulfilled, rejected, promise: u, resolve: u, reject: u });
     }
 
     fn run_import(&mut self, id: u32, promise: ObjId) {
@@ -720,5 +872,12 @@ impl Vm {
         let promise = Value::Obj(promise);
         let r = Reaction::Then { fulfilled, rejected: Value::Undefined, promise, resolve: Value::Empty, reject: Value::Empty };
         self.add_reaction(p, r);
+    }
+}
+
+impl ModuleNs {
+    /// Whether looking up a key leaves a deferred module alone.
+    pub fn is_plain(&self, key: PropKey) -> bool {
+        matches!(key, PropKey::Sym(_)) || key == PropKey::Str(a::THEN)
     }
 }
