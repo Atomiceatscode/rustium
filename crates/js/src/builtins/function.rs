@@ -66,13 +66,30 @@ pub fn install(vm: &mut Vm) {
 
 fn make(vm: &mut Vm, args: &[Value], prefix: &str, default: P) -> Res {
     let target = vm.new_target;
-    if vm.hooks.code.is_some() {
+    if let Some(f) = vm.hooks.code {
         let mut texts = Vec::new();
+        let mark = vm.mark();
+        let mut plain = Vec::new();
         for &a in args {
-            texts.push(vm.to_text(a)?);
+            let own = match (a, vm.hooks.code_text) {
+                (Value::Obj(_), Some(f)) => f(vm, a),
+                _ => None,
+            };
+            let text = match own {
+                Some(t) => t,
+                None => vm.to_text(a)?,
+            };
+            let s = vm.new_str(text.as_str());
+            vm.keep(s);
+            plain.push(s);
+            texts.push(text);
         }
         let body = texts.pop().unwrap_or_default();
-        vm.check_code(&format!("({prefix} anonymous({}\n) {{\n{body}\n}})", texts.join(",")))?;
+        let text = format!("{prefix} anonymous({}\n) {{\n{body}\n}}", texts.join(","));
+        f(vm, args, &text, false)?;
+        let r = vm.new_function(&plain, prefix, target, default);
+        vm.release(mark);
+        return r;
     }
     vm.new_function(args, prefix, target, default)
 }

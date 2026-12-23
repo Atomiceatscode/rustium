@@ -1699,6 +1699,7 @@ const customElements = new CustomElementRegistry(SECRET);
 class DOMParser {
   parseFromString(text, type) {
     need(arguments, 2, 'parseFromString', 'DOMParser');
+    text = trustedText('TrustedHTML', text, 'DOMParser parseFromString');
     type = `${type}`;
     const done = (d) => { N.documentUrl(d, N.pageUrl()); return d; };
     if (type === 'text/html') return done(N.parseHTML(text));
@@ -1712,7 +1713,7 @@ class DOMParser {
   }
 }
 expose('DOMParser', DOMParser);
-extend(Document, { parseHTMLUnsafe(html) { need(arguments, 1, 'parseHTMLUnsafe', 'Document'); return N.parseHTML(`${html}`, true); } });
+extend(Document, { parseHTMLUnsafe(html) { need(arguments, 1, 'parseHTMLUnsafe', 'Document'); return N.parseHTML(trustedText('TrustedHTML', html, 'Document parseHTMLUnsafe'), true); } });
 class XMLSerializer { serializeToString(n) { if (!(n instanceof Node)) throw new TypeError("Failed to execute 'serializeToString' on 'XMLSerializer': parameter 1 is not of type 'Node'."); return N.serializeXML(n); } }
 expose('XMLSerializer', XMLSerializer);
 register('parseJSON', (s) => JSON.parse(s));
@@ -1723,6 +1724,7 @@ register('importMap', (s) => {
   const add = (scope, map) => { for (const k of Object.keys(map ?? {})) if (k) out.push(scope, k, typeof map[k] === 'string' ? map[k] : ''); };
   add(null, m.imports);
   for (const k of Object.keys(m.scopes ?? {})) add(k, m.scopes[k]);
+  for (const k of Object.keys(m.integrity ?? {})) if (typeof m.integrity[k] === 'string') out.push(true, k, m.integrity[k]);
   return out;
 });
 

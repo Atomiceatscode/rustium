@@ -417,6 +417,7 @@ pub(crate) fn settle(vm: &mut Vm) {
         for a in std::mem::take(&mut core(vm).after) {
             match a {
                 After::Script(n) => script::prepare(vm, n),
+                After::Ahead(n, fresh) => crate::ahead::element(vm, n, fresh),
                 After::Handler(n, name) => event::attribute_handler(vm, n, &name),
                 After::Connected(n) => custom::connected(vm, n),
                 After::Disconnected(n) => custom::disconnected(vm, n),
@@ -555,6 +556,45 @@ fn get_reflected(vm: &mut Vm, this: Value, _: &[Value]) -> Res {
     })
 }
 
+/// The text of a value for a place where text can turn into code.
+pub(crate) fn trusted(vm: &mut Vm, v: Value, kind: &str, sink: &str) -> Res<String> {
+    if crate::policy::trusted_state(&core(vm).rules.csp) == 0 {
+        return vm.to_text(v);
+    }
+    let mark = vm.mark();
+    vm.keep(v);
+    let (k, s) = (vm.new_str(kind), vm.new_str(sink));
+    vm.keep(k);
+    vm.keep(s);
+    let r = hosted(vm, "trust", &[k, v, s]);
+    vm.release(mark);
+    Ok(vm.text(r?).to_string())
+}
+/// The kind of value that an attribute needs, with the name of the place.
+pub(crate) fn trusted_attribute(of: Namespace, element: &str, ns: Namespace, name: &str) -> Option<(&'static str, String)> {
+    let (html, svg) = (of == Namespace::Html, of == Namespace::Svg);
+    if (html || svg || of == Namespace::MathMl) && ns == Namespace::Null && name.starts_with("on") && event::is_handler(&name[2..]) {
+        return Some(("TrustedScript", format!("Element {name}")));
+    }
+    Some(match (element, name) {
+        ("iframe", "srcdoc") if html && ns == Namespace::Null => ("TrustedHTML", "HTMLIFrameElement srcdoc".into()),
+        ("script", "src") if html && ns == Namespace::Null => ("TrustedScriptURL", "HTMLScriptElement src".into()),
+        ("script", "href" | "xlink:href") if svg && matches!(ns, Namespace::Null | Namespace::XLink) => ("TrustedScriptURL", "SVGScriptElement href".into()),
+        _ => return None,
+    })
+}
+/// The text for an attribute, which may have to be a trusted one.
+pub(crate) fn trusted_value(vm: &mut Vm, n: NodeId, ns: Namespace, name: &str, v: Value) -> Res<String> {
+    if crate::policy::trusted_state(&core(vm).rules.csp) == 0 {
+        return vm.to_text(v);
+    }
+    let sink = core(vm).doc.element(n).and_then(|e| trusted_attribute(e.ns, &e.name, ns, name));
+    match sink {
+        Some((kind, sink)) => trusted(vm, v, kind, &sink),
+        None => vm.to_text(v),
+    }
+}
+
 fn set_reflected(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     let n = element(vm, this)?;
     let Value::Num(i) = vm.captured(0) else { return Ok(Value::Undefined) };
@@ -569,7 +609,7 @@ fn set_reflected(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
         }
         Reflect::Float(_) => Some(rustium_js::number::to_string(vm.to_number(v)?)),
         Reflect::Nullable if v.is_nullish() => None,
-        _ => Some(vm.to_text(v)?),
+        _ => Some(trusted_value(vm, n, Namespace::Null, name, v)?),
     };
     match value {
         Some(v) => core(vm).set_attribute(n, name, &v),
@@ -639,6 +679,7 @@ const BOOT: &str = concat!(
     include_str!("boot/0-tools.js"),
     include_str!("boot/1-streams.js"),
     include_str!("boot/1-fetch.js"),
+    include_str!("boot/1-trusted.js"),
     include_str!("boot/2-window.js"),
     include_str!("boot/2-transfer.js"),
     include_str!("boot/2-crypto.js"),
@@ -668,15 +709,41 @@ pub(crate) fn install(vm: &mut Vm) {
     vm.hooks.delete = Some(collection::delete);
     vm.hooks.own_keys = Some(collection::own_keys);
     vm.hooks.import = Some(script::import);
-    vm.hooks.code = Some(|vm, text| {
+    vm.hooks.code_text = Some(|vm, v| {
+        let r = hosted(vm, "codeText", &[v]).ok()?;
+        matches!(r, Value::Str(_)).then(|| vm.text(r).to_string())
+    });
+    vm.hooks.code = Some(|vm, args, text, eval| {
+        let plain = args.iter().all(|a| !matches!(a, Value::Obj(_)));
+        let mut other = None;
+        if eval && !plain || crate::policy::trusted_state(&core(vm).rules.csp) > 0 {
+            let mark = vm.mark();
+            let l = Value::Obj(vm.new_array(args.to_vec()));
+            vm.keep(l);
+            let t = vm.new_str(text);
+            vm.keep(t);
+            let r = hosted(vm, "trustCode", &[l, t, Value::Num(if eval { 0.0 } else { 1.0 })]);
+            vm.release(mark);
+            match r? {
+                Value::Null => return Ok(None),
+                Value::Undefined => {}
+                v => other = Some(vm.text(v).to_string()),
+            }
+        }
+        let text = other.as_deref().unwrap_or(text);
         let c = core(vm);
         if c.rules.csp.is_empty() {
-            return Ok(());
+            return Ok(other);
         }
         let r = crate::policy::allows_eval(&c.rules.csp, &c.violations, text);
         let at = vm.position();
         core(vm).tell_violations(at);
-        r.map_err(|p| format!("Refused to evaluate a string as JavaScript because 'unsafe-eval' is not an allowed source of script in the following Content Security Policy directive: \"{p}\"."))
+        let text = text.to_string();
+        let _ = text;
+        match r {
+            Ok(()) => Ok(other),
+            Err(p) => Err(vm.make_error(P::EvalError, format!("Refused to evaluate a string as JavaScript because 'unsafe-eval' is not an allowed source of script in the following Content Security Policy directive: \"{p}\"."))),
+        }
     });
     vm.hooks.import_meta = Some(script::import_meta);
     // Exceptions keep what they are in other realms.

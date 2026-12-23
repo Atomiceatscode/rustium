@@ -1,6 +1,6 @@
 //! Author style sheets: where they come from and in which order they apply.
 
-use crate::core::{Core, Dirty};
+use crate::core::{Core, Cors, Dirty};
 use crate::fetcher::Kind;
 use crate::policy::Inline;
 use rustium_css::parser::LayerName;
@@ -65,7 +65,8 @@ impl Core {
 
     fn request_sheet(&mut self, slot: usize, url: Url) -> bool {
         self.slots[slot].href = Some(url.to_string());
-        if self.request(Kind::Sheet(slot), url, "text/css,*/*;q=0.1") {
+        let cors = Cors::from_attr(self.slots[slot].owner.and_then(|n| self.doc.attr(n, "crossorigin")));
+        if self.request_as(Kind::Sheet(slot), url, "text/css,*/*;q=0.1", cors) {
             self.pending_sheets += 1;
             return true;
         }

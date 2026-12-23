@@ -14,6 +14,11 @@ pub(crate) struct Rules {
     pub csp: Vec<Arc<Csp>>,
     /// What a sandbox around the document still allows, if there is one.
     pub sandbox: Option<String>,
+    /// The `Reporting-Endpoints` header, `Integrity-Policy` with whether it
+    /// only reports, and `Link`.
+    pub endpoints: String,
+    pub integrity: Vec<(IntegrityPolicy, bool)>,
+    pub links: String,
     /// The `Refresh` header.
     pub refresh: Option<String>,
 }
@@ -24,6 +29,11 @@ impl Rules {
         let mut rules = Rules::default();
         if let Some(p) = r.headers.all("referrer-policy").and_then(|p| ReferrerPolicy::from_header(&p)) {
             rules.referrer = p;
+        }
+        rules.endpoints = r.headers.all("reporting-endpoints").unwrap_or_default();
+        rules.links = r.headers.all("link").unwrap_or_default();
+        for (name, report_only) in [("integrity-policy", false), ("integrity-policy-report-only", true)] {
+            rules.integrity.extend(r.headers.all(name).and_then(|t| IntegrityPolicy::parse(&t)).map(|p| (p, report_only)));
         }
         rules.refresh = r.headers.get("refresh").map(str::to_string);
         for (name, value) in &r.headers.0 {
@@ -143,6 +153,8 @@ pub(crate) struct Violation {
     /// Where reports go.
     pub reports: Vec<String>,
     pub group: String,
+    /// It was against an `Integrity-Policy`.
+    pub integrity: bool,
 }
 pub(crate) type Violations = Arc<Mutex<Vec<Violation>>>;
 
@@ -192,6 +204,7 @@ impl Csp {
             node,
             reports: if self.get("report-to").is_some() { Vec::new() } else { self.get("report-uri").unwrap_or(&[]).to_vec() },
             group: self.get("report-to").and_then(|g| g.first()).cloned().unwrap_or_default(),
+            integrity: false,
         }
     }
 
@@ -408,7 +421,8 @@ pub(crate) fn allows_eval(csp: &[Arc<Csp>], out: &Violations, text: &str) -> Res
     let mut r = Ok(());
     for c in csp {
         let Some(list) = c.first(&["script-src", "default-src"]) else { continue };
-        if !list.iter().any(|s| s.eq_ignore_ascii_case("'unsafe-eval'")) {
+        let word = |w: &str| list.iter().any(|s| s.eq_ignore_ascii_case(w));
+        if !word("'unsafe-eval'") && !(word("'trusted-types-eval'") && trusted_state(csp) == 2) {
             let v = c.violation("script-src", "eval".into(), list, text, None);
             out.lock().unwrap_or_else(|e| e.into_inner()).push(v);
             if !c.report_only && r.is_ok() {
@@ -435,6 +449,104 @@ pub(crate) fn allows_ancestors(csp: &[Arc<Csp>], out: &Violations, url: &Url, ar
 /// Whether there are `frame-ancestors`, which make `X-Frame-Options` moot.
 pub(crate) fn names_ancestors(csp: &[Arc<Csp>]) -> bool {
     csp.iter().any(|c| !c.report_only && c.get("frame-ancestors").is_some())
+}
+/// Which scripts and styles must have an `integrity` attribute.
+#[derive(Clone, Debug)]
+pub(crate) struct IntegrityPolicy {
+    destinations: Vec<String>,
+    endpoints: Vec<String>,
+}
+impl IntegrityPolicy {
+    /// Reads a dictionary of lists of words.
+    fn parse(text: &str) -> Option<IntegrityPolicy> {
+        let mut all: Vec<(String, Vec<String>)> = Vec::new();
+        let mut rest = text.trim();
+        while !rest.is_empty() {
+            let end = rest.find(['=', ',']).unwrap_or(rest.len());
+            let key = rest[..end].trim().to_string();
+            rest = rest[end..].strip_prefix('=').unwrap_or(&rest[end..]);
+            let mut list = Vec::new();
+            if let Some(inner) = rest.strip_prefix('(') {
+                let end = inner.find(')')?;
+                list = inner[..end].split_ascii_whitespace().map(str::to_string).collect();
+                rest = &inner[end + 1..];
+            } else if !rest.is_empty() && !rest.starts_with(',') {
+                let end = rest.find(',').unwrap_or(rest.len());
+                rest = &rest[end..];
+            }
+            rest = rest.trim_start();
+            rest = if rest.is_empty() { rest } else { rest.strip_prefix(',')?.trim_start() };
+            all.push((key, list));
+        }
+        let take = |k: &str| all.iter().find(|a| a.0 == k).map(|a| a.1.clone());
+        // The only source that there is stands for all if none is named.
+        if take("sources").is_some_and(|s| !s.iter().any(|s| s == "inline")) {
+            return None;
+        }
+        let destinations: Vec<String> = take("blocked-destinations")?.into_iter().filter(|d| d == "script" || d == "style").collect();
+        (!destinations.is_empty()).then(|| IntegrityPolicy { destinations, endpoints: take("endpoints").unwrap_or_default() })
+    }
+}
+/// Whether a script or style may be loaded without knowing what it is.
+/// `checked` is whether its contents will be.
+pub(crate) fn allows_unchecked(rules: &Rules, out: &Violations, what: Use, url: &Url, checked: bool) -> bool {
+    let name = match what {
+        Use::Script => "script",
+        Use::Style => "style",
+        _ => return true,
+    };
+    if checked || !matches!(url.scheme.as_str(), "http" | "https") {
+        return true;
+    }
+    let mut ok = true;
+    for (p, report_only) in &rules.integrity {
+        if p.destinations.iter().any(|d| d == name) {
+            ok &= report_only;
+            let v = Violation { directive: name, blocked: blocked_name(url), report_only: *report_only, group: p.endpoints.join(" "), integrity: true, ..Default::default() };
+            out.lock().unwrap_or_else(|e| e.into_inner()).push(v);
+        }
+    }
+    ok
+}
+/// Whether an `integrity` attribute says anything.
+pub(crate) fn is_known(integrity: &str) -> bool {
+    integrity.split_ascii_whitespace().any(|h| HASHES.iter().any(|p| starts(h, &p[1..])))
+}
+fn for_script(c: &Csp) -> bool {
+    c.get("require-trusted-types-for").is_some_and(|l| l.iter().any(|s| s == "'script'"))
+}
+/// Whether scripts need trusted values: 0 no, 1 it is only reported, 2 yes.
+pub(crate) fn trusted_state(csp: &[Arc<Csp>]) -> u8 {
+    csp.iter().filter(|c| for_script(c)).map(|c| if c.report_only { 1 } else { 2 }).max().unwrap_or(0)
+}
+/// Notes that text was used where a trusted value belongs. Gives whether that
+/// is forbidden.
+pub(crate) fn untrusted(csp: &[Arc<Csp>], out: &Violations, sink: &str, text: &str) -> bool {
+    let mut no = false;
+    for c in csp.iter().filter(|c| for_script(c)) {
+        no |= !c.report_only;
+        let mut v = c.violation("require-trusted-types-for", "trusted-types-sink".into(), &[], "", None);
+        let text = if sink == "Function" { ["function", "function*", "async function", "async function*"].iter().find_map(|p| text.strip_prefix(p)?.strip_prefix(" anonymous")).unwrap_or(text) } else { text };
+        v.sample = format!("{sink}|{}", text.chars().take(40).collect::<String>());
+        out.lock().unwrap_or_else(|e| e.into_inner()).push(v);
+    }
+    no
+}
+/// Whether there may be a policy for trusted types with this name.
+pub(crate) fn allows_policy(csp: &[Arc<Csp>], out: &Violations, name: &str, exists: bool) -> bool {
+    let mut ok = true;
+    for c in csp {
+        let Some(list) = c.get("trusted-types") else { continue };
+        let word = |w: &str| list.iter().any(|s| s.eq_ignore_ascii_case(w));
+        let fine = !(list.len() == 1 && word("'none'")) && (!exists || word("'allow-duplicates'")) && (word("*") || list.iter().any(|s| s == name));
+        if !fine {
+            ok &= c.report_only;
+            let mut v = c.violation("trusted-types", "trusted-types-policy".into(), list, "", None);
+            v.sample = name.chars().take(40).collect();
+            out.lock().unwrap_or_else(|e| e.into_inner()).push(v);
+        }
+    }
+    ok
 }
 /// Whether requests go to the secure address of the same place.
 pub(crate) fn upgrades(csp: &[Arc<Csp>]) -> bool {

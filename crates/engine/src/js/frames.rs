@@ -4,7 +4,7 @@
 //! Each document has a realm with a [`Core`] of its own. The parts of it that
 //! belong to all of them move to the one that is current, see [`switched`].
 
-use crate::policy::{Asker, Inline, Use};
+use crate::policy::{Asker, Use};
 use rustium_net::ReferrerPolicy;
 use super::classes as c;
 use super::*;
@@ -370,13 +370,12 @@ pub(super) fn arrived(vm: &mut Vm, n: NodeId) {
                 around = outside(vm, c);
             }
             if u.scheme == "javascript" {
-                let asker = Asker { node: Some(n), ..Default::default() };
-                if !core(vm).may_inline(Inline::Navigation, &asker, &u.to_string()) {
-                    fire_load(vm, n);
+                let Some(u) = window::vet(vm, u, Some(n)) else { return fire_load(vm, n) };
+                if frames(vm).of_element.get(&n) != Some(&ctx) {
                     return;
                 }
                 let r = realm_of_context(vm, ctx);
-                within(vm, r, |vm| window::go_to(vm, u, true));
+                within(vm, r, |vm| window::run_url(vm, &u));
                 fire_load(vm, n);
                 return;
             }
@@ -565,10 +564,9 @@ fn allowed(vm: &mut Vm) -> bool {
 fn first(vm: &mut Vm, ctx: u32, url: Url, request: Request) {
     let from = vm.realm;
     if url.scheme == "javascript" {
-        if !core(vm).may_inline(Inline::Navigation, &Asker::default(), &url.to_string()) {
-            return;
+        if let Some(url) = window::vet(vm, url, None) {
+            enter_context(vm, ctx, |vm| window::run_url(vm, &url));
         }
-        enter_context(vm, ctx, |vm| window::go_to(vm, url, true));
     } else if url.to_string() != "about:blank" {
         frames(vm).reason = Reason::default();
         frames(vm).contexts[ctx as usize].source = Some(from);
@@ -903,7 +901,7 @@ pub(super) fn announce(vm: &mut Vm, kind: &str, url: &Url, same: bool) -> bool {
     matches!(go, Value::Num(1.0))
 }
 /// Calls a part of the Navigation API.
-pub(super) fn told(vm: &mut Vm, what: &'static str, args: &[Value]) -> Value {
+pub(crate) fn told(vm: &mut Vm, what: &'static str, args: &[Value]) -> Value {
     hosted(vm, what, args).unwrap_or_else(|e| {
         report(vm, e);
         Value::Undefined
@@ -1689,6 +1687,9 @@ pub(crate) fn fitted(vm: &mut Vm) -> &mut Core {
 pub(crate) fn update(vm: &mut Vm) {
     let strays = std::mem::take(&mut *frames(vm).strays.borrow_mut());
     for r in strays {
+        if core_of(vm, r).is_none() {
+            continue;
+        }
         within(vm, r, |vm| core(vm).mark(crate::core::Dirty::Sheets));
     }
     core(vm).update();
@@ -2072,15 +2073,18 @@ pub(crate) fn navigate(vm: &mut Vm, ctx: u32, url: Url, mut request: Request) {
     if !may_steer(vm, ctx) {
         return core(vm).log("error", &format!("Unsafe attempt to initiate navigation to '{url}'. The frame attempting it is not allowed to."));
     }
-    if url.scheme == "javascript" && !core(vm).may_inline(Inline::Navigation, &Asker::default(), &url.to_string()) {
-        return;
-    }
+    let url = if url.scheme == "javascript" {
+        let Some(u) = window::vet(vm, url, None) else { return };
+        u
+    } else {
+        url
+    };
     let me = core(vm).origin.clone();
     frames(vm).contexts[ctx as usize].source = Some(vm.realm);
     enter_context(vm, ctx, |vm| {
         if url.scheme == "javascript" {
             if core(vm).origin == me {
-                window::go_to(vm, url, false);
+                window::run_url(vm, &url);
             }
         } else {
             begin_navigation(vm, url, request, None);

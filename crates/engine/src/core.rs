@@ -279,6 +279,8 @@ pub(crate) enum After {
     /// An `<iframe>` that is new or has a new address, or that is gone.
     Frame(NodeId),
     FrameGone(NodeId),
+    /// A `<link>` that may load something ahead is new, or was changed.
+    Ahead(NodeId, bool),
     /// Something about a `<video>` or `<audio>` has changed.
     Media(NodeId, &'static str),
     /// The `open` attribute of a `<details>` has come or gone, or it is new
@@ -311,6 +313,13 @@ pub struct Core {
     pub(crate) by_cssom: bool,
     /// Where the script stands that does something now, if that matters.
     pub(crate) at: Option<(String, u32, u32)>,
+    /// What links said the last time, who waits for things that load ahead,
+    /// and the requests that `load` does not wait for.
+    pub(crate) links: HashMap<NodeId, crate::ahead::Link>,
+    pub(crate) waiting: Vec<crate::ahead::Waiting>,
+    pub(crate) aside: Vec<Kind>,
+    /// The text that trusted code has given to scripts.
+    pub(crate) trusted_text: HashMap<NodeId, String>,
     /// Requests of style sheets come from their own addresses.
     pub(crate) url_from: HashMap<String, (Url, ReferrerPolicy)>,
     pub(crate) sheet_policy: ReferrerPolicy,
@@ -458,6 +467,10 @@ impl Core {
             by_cssom: false,
             at: None,
             url_from: HashMap::new(),
+            links: HashMap::new(),
+            waiting: Vec::new(),
+            aside: Vec::new(),
+            trusted_text: HashMap::new(),
             sheet_policy: Default::default(),
             line: (0, 0),
             name: String::new(),
@@ -676,6 +689,13 @@ impl Core {
         let new = std::mem::take(&mut *self.violations.lock().unwrap_or_else(|e| e.into_inner()));
         self.tasks.extend(new.into_iter().map(|v| Task::Violation(Box::new(v), at.clone())));
     }
+    /// Notes that what a script contains now is what it should.
+    pub(crate) fn trust_text(&mut self, n: NodeId) {
+        if policy::trusted_state(&self.rules.csp) > 0 {
+            let text = self.doc.text_content(n);
+            self.trusted_text.insert(n, text);
+        }
+    }
     /// What policies want to know about an element.
     pub(crate) fn asker_of(&self, n: NodeId, parser_inserted: bool) -> Asker {
         let Some(e) = self.doc.element(n) else { return Asker::default() };
@@ -772,11 +792,20 @@ impl Core {
             Kind::Script(_) => Some(asker.what.unwrap_or(Use::Script)),
             Kind::Image(_) => Some(if asker.node.is_some_and(|n| self.doc.is_html(n, "object") || self.doc.is_html(n, "embed")) { Use::Object } else { Use::Image }),
             Kind::Font(_) => Some(Use::Font),
+            Kind::Preload(_) => asker.what,
             _ => None,
         };
         asker.node = None;
         if what.is_some_and(|w| !self.may_use(w, &url, &url, &asker)) {
             return false;
+        }
+        if !self.rules.integrity.is_empty() {
+            let checked = cors != Cors::No && policy::is_known(&asker.integrity);
+            let ok = what.is_none_or(|w| policy::allows_unchecked(&self.rules, &self.violations, w, &url, checked));
+            self.tell_violations(None);
+            if !ok {
+                return false;
+            }
         }
         let from = match &kind {
             Kind::Sheet(_) => self.url_from.get(&url.to_string()),
@@ -799,6 +828,8 @@ impl Core {
                 None => {}
             }
         }
+        // Pages are asked for in the same way ahead.
+        let accept = if asker.what.is_none() && matches!(&kind, Kind::Preload(k) if k.starts_with("prefetch:")) { "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" } else { accept };
         let mut request = Request {
             headers: vec![("Accept".into(), accept.into())],
             referrer: Some(from.as_ref().map_or_else(|| self.source_url(), |f| f.0.clone())),
@@ -810,6 +841,9 @@ impl Core {
         if cors != Cors::No && other && matches!(url.scheme.as_str(), "http" | "https") {
             request.headers.push(("Origin".into(), self.origin_text().into()));
         }
+        if matches!(&kind, Kind::Preload(k) if k.starts_with("prefetch:")) {
+            request.headers.push(("Sec-Purpose".into(), "prefetch".into()));
+        }
         request.anonymous = cors == Cors::Omit || cors == Cors::SameOrigin && other;
         self.env.fetcher.send(Job { load: self.load, kind, url, request });
         true
@@ -817,6 +851,7 @@ impl Core {
 
     pub(crate) fn request_image(&mut self, key: &str, density: f32) {
         if key.is_empty() || self.images.contains_key(key) {
+            self.promote(&Kind::Image(key.to_string()));
             return;
         }
         self.images.insert(key.to_string(), ImageState { density, ..Default::default() });
@@ -1002,6 +1037,7 @@ impl Core {
     /// Handles a finished request made by this page.
     pub(crate) fn receive(&mut self, reply: Reply) {
         self.tell_violations(None);
+        self.promote(&reply.kind);
         self.pending = self.pending.saturating_sub(1);
         match (reply.kind, reply.result) {
             (Kind::Preload(url), result) => {
@@ -1017,6 +1053,7 @@ impl Core {
                     }
                 }
             }
+            (Kind::Ahead(id), result) => crate::ahead::arrived(self, id, result),
             (Kind::Sheet(slot), result) => {
                 self.pending_sheets = self.pending_sheets.saturating_sub(1);
                 let mut ok = false;
@@ -1026,7 +1063,7 @@ impl Core {
                     let owner = self.slots[slot].owner;
                     let integrity = owner.and_then(|n| self.doc.attr(n, "integrity")).unwrap_or("");
                     let cors = Cors::from_attr(owner.and_then(|n| self.doc.attr(n, "crossorigin")));
-                    let known = integrity.trim().is_empty() || self.may_read(&r, if cors == Cors::No { Cors::Omit } else { cors }) && policy::is_intact(integrity, &r.body);
+                    let known = integrity.trim().is_empty() || (!policy::is_known(integrity) || if cors == Cors::No { r.url.origin() == self.origin } else { self.may_read(&r, cors) }) && policy::is_intact(integrity, &r.body);
                     if !known {
                         self.log("error", &format!("Failed to find a valid digest in the 'integrity' attribute for resource '{}'.", r.url));
                     } else if mime == "text/css" || mime.is_empty() || self.quirks() && self.is_near(&r.url, slot) {
@@ -1144,6 +1181,7 @@ impl Core {
         self.tasks.clear();
         self.after.clear();
         self.actions.clear();
+        self.aside.clear();
         (self.pending, self.background, self.pending_sheets) = (0, 0, 0);
         self.js.timers.stop();
         self.js.scripts.finish();

@@ -31,8 +31,8 @@ fill(Document, {
   get hidden() { return !isPage(this); },
   get webkitVisibilityState() { return this.visibilityState; }, get webkitHidden() { return this.hidden; },
   get prerendering() { return false; }, get wasDiscarded() { return false; },
-  write(...a) { N.write(this, a.map((x) => `${x}`).join('')); },
-  writeln(...a) { N.write(this, `${a.map((x) => `${x}`).join('')}\n`); },
+  write(...a) { N.write(this, writtenText(a, 'write')); },
+  writeln(...a) { N.write(this, `${writtenText(a, 'writeln')}\n`); },
   open(...a) {
     if (a.length > 2) {
       if (!isPage(this)) throw error('InvalidAccessError', "Failed to execute 'open' on 'Document': The document has no window associated.");
@@ -59,6 +59,7 @@ fill(Document, {
   queryCommandState() { return false; }, queryCommandValue() { return ''; }, queryCommandIndeterm() { return false; },
   execCommand(command, ui = false, value = '') {
     command = `${command}`.toLowerCase();
+    if (command === 'inserthtml') value = trustedText('TrustedHTML', value, 'Document execCommand');
     if (command === 'copy' || command === 'cut') {
       const t = selected();
       const e = new global.ClipboardEvent('copy', { bubbles: true, cancelable: true });

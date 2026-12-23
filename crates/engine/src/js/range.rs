@@ -801,7 +801,7 @@ pub(super) const DEFS: &[Def] = &[
             }),
             M::Fn("createContextualFragment", 1, |vm, this, args| {
                 let (s, _) = ends(vm, this)?;
-                let html = text(vm, args, 0)?;
+                let html = super::trusted(vm, arg(args, 0), "TrustedHTML", "Range createContextualFragment")?;
                 let doc = &core(vm).doc;
                 let at = std::iter::successors(Some(s.0), |&n| doc.parent(n)).find(|&n| doc.element(n).is_some());
                 let at = at.or(doc.document_element()).unwrap_or(doc.page);

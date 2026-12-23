@@ -278,9 +278,13 @@ fn frame(vm: &mut Vm, time: f64) {
 fn add_timer(vm: &mut Vm, args: &[Value], repeat: bool) -> Res {
     let mut f = arg(args, 0);
     if !vm.is_callable(f) {
-        f = Value::Str(vm.to_string(f)?);
-        let code = vm.text(f).to_string();
-        if vm.hooks.code.is_some_and(|c| c(vm, &code).is_err()) {
+        let who = if core(vm).worker.is_some() { "WorkerGlobalScope" } else { "Window" };
+        let code = super::trusted(vm, f, "TrustedScript", &format!("{who} {}", if repeat { "setInterval" } else { "setTimeout" }))?;
+        f = vm.new_str(code.as_str());
+        let core = core(vm);
+        if !core.rules.csp.is_empty() && crate::policy::allows_eval(&core.rules.csp, &core.violations, &code).is_err() {
+            let at = vm.position();
+            super::core(vm).tell_violations(at);
             return Ok(Value::Num(0.0));
         }
     }
@@ -363,6 +367,14 @@ pub(super) fn url_arg(vm: &mut Vm, args: &[Value], i: usize) -> Res<Url> {
 fn navigate(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     let url = url_arg(vm, args, 0)?;
     let replace = vm.truthy(arg(args, 1));
+    // The one who wants to go there answers for a script.
+    if url.scheme == "javascript" && vm.caller != vm.realm && !core(vm).frames.is_empty() {
+        let from = vm.caller;
+        if let Some(u) = frames::within(vm, from, |vm| vet(vm, url, None)) {
+            run_url(vm, &u);
+        }
+        return Ok(Value::Undefined);
+    }
     go_to(vm, url, replace);
     Ok(Value::Undefined)
 }
@@ -373,11 +385,34 @@ pub(crate) fn go_to(vm: &mut Vm, url: Url, replace: bool) {
 }
 pub(super) fn go_with(vm: &mut Vm, url: Url, replace: Option<bool>) {
     if url.scheme == "javascript" {
-        let code = url.to_string();
-        let core_ = core(vm);
-        if !core_.scripting || !core_.may_inline(Inline::Navigation, &Asker::default(), &code) {
-            return;
+        if let Some(u) = vet(vm, url, None) {
+            run_url(vm, &u);
         }
+        return;
+    }
+    frames::begin_navigation(vm, url, Request::default(), replace);
+}
+/// Looks at a `javascript:` URL that the page wants to use, and gives the one
+/// to use instead, if it may.
+pub(super) fn vet(vm: &mut Vm, url: Url, node: Option<NodeId>) -> Option<Url> {
+    let code = url.to_string();
+    let asker = Asker { node, ..Default::default() };
+    if !core(vm).may_inline(Inline::Navigation, &asker, &code) {
+        return None;
+    }
+    if crate::policy::trusted_state(&core(vm).rules.csp) == 0 {
+        return Some(url);
+    }
+    let v = vm.new_str(code);
+    match hosted(vm, "trustUrl", &[v]) {
+        Ok(v @ Value::Str(_)) => Url::parse(&vm.text(v).to_string()).ok(),
+        _ => None,
+    }
+}
+/// Runs a `javascript:` URL.
+pub(super) fn run_url(vm: &mut Vm, url: &Url) {
+    if core(vm).scripting {
+        let code = url.to_string();
         let code = rustium_url::percent_decode(&code.as_bytes()["javascript:".len()..]);
         let code = String::from_utf8_lossy(&code).into_owned();
         let page = core(vm).url.to_string();
@@ -391,9 +426,7 @@ pub(super) fn go_with(vm: &mut Vm, url: Url, replace: Option<bool>) {
             Err(e) => report(vm, e),
         }
         checkpoint(vm);
-        return;
     }
-    frames::begin_navigation(vm, url, Request::default(), replace);
 }
 pub(super) fn hash_changed(vm: &mut Vm, old: &Url, new: &Url) {
     let args = [vm.new_str(old.to_string()), vm.new_str(new.to_string())];
@@ -526,7 +559,7 @@ pub(super) fn violated(vm: &mut Vm, v: crate::policy::Violation, at: Option<(Str
     }
     let reports = strings(vm, v.reports);
     vm.keep(reports);
-    args.extend([reports, Value::Num(line as f64), Value::Num(column as f64), Value::Num(status as f64)]);
+    args.extend([reports, Value::Num(line as f64), Value::Num(column as f64), Value::Num(status as f64), Value::Bool(v.integrity)]);
     if let Err(e) = hosted(vm, "violated", &args) {
         report(vm, e);
     }
@@ -976,6 +1009,37 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let core = core(vm);
             core.env.fetcher.client.set_script_cookie(&core.url, &s);
             Ok(Value::Undefined)
+        }),
+        // The `Reporting-Endpoints` header and what its addresses are
+        // relative to.
+        M::Fn("endpoints", 0, |vm, _, _| {
+            let core = core(vm);
+            let l = vec![core.rules.endpoints.clone(), core.source_url().to_string()];
+            Ok(strings(vm, l))
+        }),
+        M::Fn("trustedState", 0, |vm, _, _| Ok(Value::Num(crate::policy::trusted_state(&core(vm).rules.csp) as f64))),
+        M::Fn("untrusted", 2, |vm, _, args| {
+            let (sink, t) = (text(vm, args, 0)?, text(vm, args, 1)?);
+            let at = vm.position();
+            let core = core(vm);
+            let no = crate::policy::untrusted(&core.rules.csp, &core.violations, &sink, &t);
+            core.tell_violations(at);
+            Ok(Value::Bool(no))
+        }),
+        M::Fn("mayCreatePolicy", 2, |vm, _, args| {
+            let (name, exists) = (text(vm, args, 0)?, vm.truthy(arg(args, 1)));
+            let at = vm.position();
+            let core = core(vm);
+            let ok = crate::policy::allows_policy(&core.rules.csp, &core.violations, &name, exists);
+            core.tell_violations(at);
+            Ok(Value::Bool(ok))
+        }),
+        M::Fn("trustedAttribute", 4, |vm, _, args| {
+            let [tag, name, of, ns] = [0, 1, 2, 3].map(|i| text(vm, args, i));
+            let (of, ns) = (of?, ns?);
+            let ns = core(vm).doc.namespace(&ns);
+            let k = super::trusted_attribute(core(vm).doc.namespace(&of), &tag?, ns, &name?);
+            Ok(k.map_or(Value::Null, |k| vm.new_str(k.0)))
         }),
         // The origins of the documents around this one.
         M::Fn("ancestors", 0, |vm, _, _| {

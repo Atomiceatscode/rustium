@@ -113,7 +113,12 @@ impl Core {
             }
         }
         match e.name.as_str() {
-            "style" | "link" => self.refresh_sheet(n),
+            "style" | "link" => {
+                if self.scripting && e.attr("rel").is_some_and(crate::ahead::is_ahead) {
+                    self.after.push_back(After::Ahead(n, true));
+                }
+                self.refresh_sheet(n)
+            }
             "img" | "input" if e.ns == Namespace::Html && self.doc.element(n).is_some_and(|e| e.current_src.is_none()) => {
                 self.refresh_image(n)
             }
@@ -377,6 +382,9 @@ impl Core {
                 }
             }
             _ => {}
+        }
+        if element == "link" && self.scripting && matches!(name.as_str(), "rel" | "href" | "as" | "type" | "media" | "crossorigin" | "imagesrcset" | "imagesizes") {
+            self.after.push_back(After::Ahead(n, false));
         }
         match (element.as_str(), name.as_str()) {
             ("meta", "content" | "name") if self.in_page(n) && self.doc.attr(n, "name").is_some() => self.read_meta(n),

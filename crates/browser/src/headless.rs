@@ -151,6 +151,7 @@ impl Script {
             "down" => page.mouse_down(num(1), num(2), num(3) as i32, keys(4)),
             "up" => page.mouse_up(num(1), num(2), num(3) as i32, keys(4)),
             "wheel" => page.wheel(num(1), num(2), num(3), num(4), keys(5)),
+            "report" => page.test_report(text(1)),
             "keydown" => drop(page.key_down(&key(), keys(4))),
             "keyup" => page.key_up(&key(), keys(4)),
             _ => {}

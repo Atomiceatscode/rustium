@@ -793,6 +793,10 @@ fn handler_target(vm: &mut Vm, t: Target, kind: &Str) -> Target {
     }
 }
 
+/// Whether there are events of a type that attributes can have code for.
+pub(super) fn is_handler(kind: &str) -> bool {
+    HANDLERS.contains(&kind) || WINDOW_HANDLERS.contains(&kind)
+}
 /// An `on…` attribute was set or removed.
 pub(super) fn attribute_handler(vm: &mut Vm, n: NodeId, name: &str) {
     let kind = &name[2..];

@@ -15,6 +15,8 @@ pub enum Kind {
     Document,
     /// Something that the page will need, by its absolute URL.
     Preload(String),
+    /// Someone who waits for such a thing, by their number.
+    Ahead(u32),
     /// A script, by its number in the page.
     Script(u32),
     /// A request of a script, by its number.
@@ -147,10 +149,11 @@ fn run(client: &Client, job: &Job, ready: Option<Result<Response, String>>) -> R
         Some(r) => r?,
         None => client.fetch(&job.url, &job.request).map_err(|e| e.to_string())?,
     };
-    match job.kind {
+    match &job.kind {
         Kind::Document | Kind::Download(_) | Kind::Fetch(_) | Kind::Socket(_) | Kind::Mail(_) | Kind::Worker(_) | Kind::Connect(_) | Kind::Media(_) | Kind::Idb | Kind::Wake => Ok(Payload::Response(r)),
+        Kind::Preload(k) if k.starts_with("prefetch:") => Ok(Payload::Response(r)),
         _ if r.status >= 400 => Err(format!("HTTP status {}", r.status)),
-        Kind::Sheet(_) | Kind::Script(_) | Kind::Preload(_) | Kind::External(_) => Ok(Payload::Response(r)),
+        Kind::Sheet(_) | Kind::Script(_) | Kind::Preload(_) | Kind::Ahead(_) | Kind::External(_) => Ok(Payload::Response(r)),
         Kind::Font(_) => {
             let font = std::panic::catch_unwind(|| rustium_layout::woff::unpack(&r.body));
             font.unwrap_or(None).map(Payload::Font).ok_or_else(|| "unsupported font".to_string())

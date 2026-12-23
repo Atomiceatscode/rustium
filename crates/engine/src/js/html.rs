@@ -967,9 +967,32 @@ fn get_text_member(vm: &mut Vm, this: Value, _: &[Value]) -> Res {
     let s = core(vm).doc.text_content(n);
     string(vm, s)
 }
+/// The text for an element, which must be a trusted one for scripts.
+pub(crate) fn script_text(vm: &mut Vm, n: NodeId, v: Value, sink: &str) -> Res<String> {
+    if crate::policy::trusted_state(&core(vm).rules.csp) == 0 || !core(vm).doc.element(n).is_some_and(|e| e.name == "script") {
+        return vm.to_text(v);
+    }
+    let sink = if core(vm).doc.is_html(n, "script") { sink.to_string() } else { sink.replace("HTML", "SVG") };
+    let s = super::trusted(vm, v, "TrustedScript", &sink)?;
+    core(vm).trusted_text.insert(n, s.clone());
+    Ok(s)
+}
+fn set_inner_text(vm: &mut Vm, n: NodeId, s: &str) {
+    let core = core(vm);
+    let f = text_fragment(core, s);
+    core.remove_children(n);
+    core.insert(n, f, None);
+    settle(vm);
+}
+/// What a script gets from the page's scripts.
+fn from_script(vm: &mut Vm, this: Value, args: &[Value], sink: &str) -> Res<(NodeId, String)> {
+    let n = html(vm, this, &["script"])?;
+    let v = if arg(args, 0).is_nullish() && sink.ends_with('t') { vm.new_str(if matches!(arg(args, 0), Value::Null) || sink.ends_with("Content") { "" } else { "undefined" }) } else { arg(args, 0) };
+    Ok((n, script_text(vm, n, v, sink)?))
+}
 fn set_text_member(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     let n = element(vm, this)?;
-    let s = text(vm, args, 0)?;
+    let s = script_text(vm, n, arg(args, 0), "HTMLScriptElement text")?;
     node::set_text(core(vm), n, &s);
     settle(vm);
     Ok(Value::Undefined)
@@ -1197,6 +1220,17 @@ const SCRIPT: &[M] = &[
             Ok(Value::Undefined)
         },
     ),
+    M::GetSet("innerText", get_inner_text, |vm, this, args| {
+        let (n, s) = from_script(vm, this, args, "HTMLScriptElement innerText")?;
+        set_inner_text(vm, n, &s);
+        Ok(Value::Undefined)
+    }),
+    M::GetSet("textContent", node::get_text_content, |vm, this, args| {
+        let (n, s) = from_script(vm, this, args, "HTMLScriptElement textContent")?;
+        node::set_text(core(vm), n, &s);
+        settle(vm);
+        Ok(Value::Undefined)
+    }),
     M::GetSet("text", get_text_member, set_text_member),
     M::Static("supports", 1, |vm, _, args| {
         let s = text(vm, args, 0)?;
@@ -1554,11 +1588,7 @@ const HTML_ELEMENT: &[M] = &[
     M::GetSet("innerText", get_inner_text, |vm, this, args| {
         let n = element(vm, this)?;
         let s = text_or_empty(vm, args, 0)?;
-        let core = core(vm);
-        let f = text_fragment(core, &s);
-        core.remove_children(n);
-        core.insert(n, f, None);
-        settle(vm);
+        set_inner_text(vm, n, &s);
         Ok(Value::Undefined)
     }),
     M::GetSet("outerText", get_inner_text, |vm, this, args| {
@@ -1803,7 +1833,7 @@ pub(super) const DEFS: &[Def] = &[
             M::Attr("integrity", "integrity", Text),
             M::Attr("hreflang", "hreflang", Text),
             M::Attr("type", "type", Text),
-            M::Attr("as", "as", Text),
+            M::Attr("as", "as", Keyword(crate::ahead::DESTINATIONS, "", "")),
             M::Attr("referrerPolicy", "referrerpolicy", Keyword(REFERRERS, "", "")),
             M::Attr("fetchPriority", "fetchpriority", Keyword(&["high", "low", "auto"], "auto", "auto")),
             M::Attr("imageSrcset", "imagesrcset", Text),

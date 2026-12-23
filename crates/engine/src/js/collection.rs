@@ -261,7 +261,10 @@ fn attr_value(vm: &mut Vm, d: &AttrData) -> String {
 }
 fn set_attr_value(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     let d: Rc<AttrData> = host_data(vm, this)?;
-    let v = text(vm, args, 0)?;
+    let v = match d.owner.get() {
+        Some(n) => super::trusted_value(vm, n, d.name.ns, &d.name.name, arg(args, 0))?,
+        None => text(vm, args, 0)?,
+    };
     *d.value.borrow_mut() = v.clone();
     if let Some(n) = d.owner.get() {
         core(vm).put_attribute(n, Attribute { value: v, ..d.name.clone() });
@@ -290,6 +293,14 @@ pub(crate) fn attach_attr(vm: &mut Vm, n: NodeId, v: Value) -> Res {
         Ok(d) => d,
         Err(_) => return Err(wrong_type(vm, 0, "Attr")),
     };
+    {
+        let v = d.value.borrow().clone();
+        let s = vm.new_str(v.as_str());
+        let new = super::trusted_value(vm, n, d.name.ns, &d.name.name, s)?;
+        if new != v {
+            *d.value.borrow_mut() = new;
+        }
+    }
     if d.owner.get().is_some_and(|o| o != n) {
         return Err(failed(vm, "InUseAttributeError", "The node provided is an attribute node that is already an attribute of another Element; attribute nodes must be explicitly cloned."));
     }

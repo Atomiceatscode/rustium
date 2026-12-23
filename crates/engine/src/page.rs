@@ -400,6 +400,14 @@ impl Page {
         Some(r)
     }
 
+    /// Makes a report for those who observe them, as tests want.
+    pub fn test_report(&mut self, message: &str) {
+        let Some(vm) = self.vm() else { return };
+        let message = vm.new_str(message);
+        js::frames::told(vm, "testReport", &[message]);
+        js::checkpoint(vm);
+    }
+
     /// Runs a script as if it were in the page, and describes the result.
     pub fn evaluate(&mut self, code: &str) -> Result<String, String> {
         let Some(vm) = self.vm() else { return Err("no scripts here".into()) };

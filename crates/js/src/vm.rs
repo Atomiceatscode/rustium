@@ -96,8 +96,12 @@ pub struct Hooks {
     /// Loads a module for `import()`: referrer, specifier, options and the
     /// promise to settle.
     pub import: Option<fn(&mut Vm, Option<u32>, Str, Str, ObjId)>,
-    /// Decides whether text may become code; if not, why.
-    pub code: Option<fn(&mut Vm, &str) -> Result<(), String>>,
+    /// Decides about what `eval` (true) or a constructor of functions was
+    /// given, whose text comes after. Throws, gives other text to run, or
+    /// `None` to go on. For values that are no text, `None` ends it.
+    pub code: Option<fn(&mut Vm, &[Value], &str, bool) -> Res<Option<String>>>,
+    /// The text of an object that stands for code.
+    pub code_text: Option<fn(&mut Vm, Value) -> Option<String>>,
     /// Completes `import.meta`.
     pub import_meta: Option<fn(&mut Vm, u32, ObjId)>,
     pub get_own: Option<fn(&mut Vm, ObjId, PropKey) -> Res<Option<Prop>>>,
@@ -701,8 +705,10 @@ impl Vm {
     }
     /// Where the running code is: URL, line and column.
     pub fn position(&self) -> Option<(String, u32, u32)> {
-        let f = self.frames.last()?;
-        let (line, column) = f.code.unit.source.line_column(f.code.position(self.pc)?);
+        let i = self.frames.iter().rposition(|f| !f.code.unit.source.is_internal())?;
+        let f = &self.frames[i];
+        let pc = if i + 1 == self.frames.len() { self.pc } else { f.pc.saturating_sub(1) };
+        let (line, column) = f.code.unit.source.line_column(f.code.position(pc)?);
         Some((f.code.unit.source.url.clone(), line, column))
     }
 
@@ -1295,9 +1301,20 @@ impl Vm {
 
     /// `eval`. `scope` and `env` tell where a direct call stands.
     pub(crate) fn eval(&mut self, src: Value, place: Option<(Rc<Unit>, ScopeId, EnvId)>) -> Res {
-        let Value::Str(s) = src else { return Ok(src) };
-        let text = source_text(&self.heap.str(s));
-        self.check_code(&text)?;
+        let text = match (src, self.hooks.code) {
+            (Value::Str(s), hook) => {
+                let text = source_text(&self.heap.str(s));
+                match hook {
+                    Some(f) => f(self, &[src], &text, true)?.unwrap_or(text),
+                    None => text,
+                }
+            }
+            (Value::Obj(_), Some(f)) => match f(self, &[src], "", true)? {
+                Some(t) => t,
+                None => return Ok(src),
+            },
+            _ => return Ok(src),
+        };
         let source = self.nested_source(&text);
         let mut cx = Context::default();
         let mut privates = Vec::new();
@@ -1413,13 +1430,6 @@ impl Vm {
     }
 
     /// What the `Function` constructor and its relatives do.
-    /// Throws if text must not become code here.
-    pub(crate) fn check_code(&mut self, text: &str) -> Res<()> {
-        match self.hooks.code.map(|f| f(self, text)) {
-            Some(Err(why)) => Err(self.make_error(P::EvalError, why)),
-            _ => Ok(()),
-        }
-    }
     pub fn new_function(&mut self, args: &[Value], prefix: &str, new_target: Value, default: P) -> Res {
         let mut params = String::new();
         let (body, first) = args.split_last().map_or((Value::Undefined, args), |(b, f)| (*b, f));

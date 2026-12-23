@@ -82,6 +82,11 @@ fn set_node_value(vm: &mut Vm, this: Value, args: Args) -> Res {
     }
     Ok(Value::Undefined)
 }
+pub(super) fn get_text_content(vm: &mut Vm, this: Value, _: Args) -> Res {
+    let n = node(vm, this)?;
+    let s = text_content(core(vm), n);
+    nullable_string(vm, s)
+}
 fn set_text_content(vm: &mut Vm, this: Value, args: Args) -> Res {
     let n = node(vm, this)?;
     let v = if arg(args, 0).is_nullish() { String::new() } else { text(vm, args, 0)? };
@@ -311,6 +316,11 @@ pub(super) fn parse_to_fragment(vm: &mut Vm, context: NodeId, html: &str, script
     for n in nodes {
         doc.append(f, n);
     }
+    if crate::policy::trusted_state(&core(vm).rules.csp) > 0 {
+        let doc = &core(vm).doc;
+        let scripts: Vec<_> = doc.descendants(f).filter(|&n| doc.element(n).is_some_and(|e| e.name == "script")).collect();
+        scripts.into_iter().for_each(|n| core(vm).trust_text(n));
+    }
     f
 }
 
@@ -325,15 +335,27 @@ pub(super) fn inner_xml(core: &Core, n: NodeId) -> String {
 }
 fn set_inner(vm: &mut Vm, this: Value, args: Args) -> Res {
     let n = node(vm, this)?;
-    let html = text_or_empty(vm, args, 0)?;
+    let v = if matches!(arg(args, 0), Value::Null) { vm.new_str("") } else { arg(args, 0) };
+    let on = if core(vm).doc.element(n).is_some() { "Element innerHTML" } else { "ShadowRoot innerHTML" };
+    let html = trusted(vm, v, "TrustedHTML", on)?;
+    set_html(vm, n, &html)
+}
+/// Like `innerHTML`, with shadow roots.
+fn set_html_unsafe(vm: &mut Vm, this: Value, args: Args) -> Res {
+    let n = node(vm, this)?;
+    let on = if core(vm).doc.element(n).is_some() { "Element setHTMLUnsafe" } else { "ShadowRoot setHTMLUnsafe" };
+    let html = trusted(vm, arg(args, 0), "TrustedHTML", on)?;
+    set_html(vm, n, &html)
+}
+fn set_html(vm: &mut Vm, n: NodeId, html: &str) -> Res {
     // Without markup there is nothing to parse.
     let target = core(vm).doc.element(n).and_then(|e| e.template).unwrap_or(n);
     if !html.contains(['<', '&', '\r', '\0']) && core(vm).doc.element(n).is_some_and(|e| plain_context(&e.name)) {
-        set_text(core(vm), target, &html);
+        set_text(core(vm), target, html);
         settle(vm);
         return Ok(Value::Undefined);
     }
-    let f = parse_to_fragment(vm, n, &html, false);
+    let f = parse_to_fragment(vm, n, html, false);
     core(vm).remove_children(target);
     core(vm).insert(target, f, None);
     settle(vm);
@@ -345,7 +367,8 @@ fn plain_context(name: &str) -> bool {
 }
 fn set_outer(vm: &mut Vm, this: Value, args: Args) -> Res {
     let n = element(vm, this)?;
-    let html = text_or_empty(vm, args, 0)?;
+    let v = if matches!(arg(args, 0), Value::Null) { vm.new_str("") } else { arg(args, 0) };
+    let html = trusted(vm, v, "TrustedHTML", "Element outerHTML")?;
     let Some(parent) = core(vm).doc.parent(n) else { return Ok(Value::Undefined) };
     if matches!(core(vm).doc.node(parent).data, NodeData::Document) {
         return Err(failed(vm, "NoModificationAllowedError", "This element's parent is of type '#document', which is not an element node."));
@@ -374,7 +397,8 @@ fn adjacent(vm: &mut Vm, n: NodeId, place: &str) -> Res<Option<(NodeId, Option<N
 }
 fn insert_adjacent_html(vm: &mut Vm, this: Value, args: Args) -> Res {
     let n = element(vm, this)?;
-    let (place, html) = (text(vm, args, 0)?, text(vm, args, 1)?);
+    let place = text(vm, args, 0)?;
+    let html = trusted(vm, arg(args, 1), "TrustedHTML", "Element insertAdjacentHTML")?;
     let Some((parent, before)) = adjacent(vm, n, &place)? else {
         return Err(failed(vm, "NoModificationAllowedError", "The element has no parent."));
     };
@@ -669,11 +693,7 @@ const NODE: &[M] = &[
     ),
     M::GetSet(
         "textContent",
-        |vm, this, _| {
-            let n = node(vm, this)?;
-            let s = text_content(core(vm), n);
-            nullable_string(vm, s)
-        },
+        get_text_content,
         set_text_content,
     ),
     M::Fn("normalize", 0, normalize),
@@ -996,11 +1016,12 @@ fn get_attribute(vm: &mut Vm, this: Value, args: Args) -> Res {
 }
 fn set_attribute(vm: &mut Vm, this: Value, args: Args) -> Res {
     let n = element(vm, this)?;
-    let (name, value) = (text(vm, args, 0)?, text(vm, args, 1)?);
+    let name = text(vm, args, 0)?;
     if !valid_attribute_name(&name) {
         return Err(bad_name(vm, &name));
     }
     let name = lower_name(vm, n, name);
+    let value = trusted_value(vm, n, Namespace::Null, &name, arg(args, 1))?;
     let a = match find_attribute(core(vm), n, &name) {
         Some(a) => Attribute { value, ..a },
         None => Attribute::new(name, value),
@@ -1185,8 +1206,9 @@ const ELEMENT: &[M] = &[
     M::Fn("setAttributeNS", 3, |vm, this, args| {
         let n = element(vm, this)?;
         let ns = nullable_text(vm, args, 0)?;
-        let (name, value) = (text(vm, args, 1)?, text(vm, args, 2)?);
+        let name = text(vm, args, 1)?;
         let (ns, prefix, name) = split_name(vm, ns, &name, false)?;
+        let value = trusted_value(vm, n, ns, &name, arg(args, 2))?;
         core(vm).put_attribute(n, Attribute { ns, prefix, name, value });
         settle(vm);
         Ok(Value::Undefined)
@@ -1269,7 +1291,7 @@ const ELEMENT: &[M] = &[
     M::Fn("matches", 1, matches),
     M::Fn("webkitMatchesSelector", 1, matches),
     M::GetSet("innerHTML", get_inner, set_inner),
-    M::Fn("setHTMLUnsafe", 1, set_inner),
+    M::Fn("setHTMLUnsafe", 1, set_html_unsafe),
     M::Fn("getHTML", 0, get_inner),
     M::GetSet(
         "outerHTML",
@@ -1648,7 +1670,7 @@ const SHADOW_ROOT: &[M] = &[
         string(vm, if manual { "manual" } else { "named" })
     }),
     M::GetSet("innerHTML", get_inner, set_inner),
-    M::Fn("setHTMLUnsafe", 1, set_inner),
+    M::Fn("setHTMLUnsafe", 1, set_html_unsafe),
     M::Fn("getHTML", 0, get_inner),
 ];
 

@@ -60,6 +60,8 @@ enum Wanted {
 struct ImportMap {
     imports: Vec<(String, Option<Url>)>,
     scopes: Vec<(String, Vec<(String, Option<Url>)>)>,
+    /// What the modules at some addresses must be.
+    integrity: Vec<(String, String)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -89,12 +91,14 @@ pub(crate) struct Scripts {
     ordered: VecDeque<usize>,
     /// Scripts that run as soon as they arrive.
     eager: Vec<usize>,
-    wanted: Vec<(Wanted, Cors)>,
+    wanted: Vec<(Wanted, Cors, String)>,
     /// How the modules of a page are requested.
     pub module_cors: Cors,
     modules: Vec<Module>,
     module_at: HashMap<(String, String), usize>,
     module_urls: HashMap<u32, String>,
+    /// Modules that links wait for.
+    ahead: Vec<(Option<NodeId>, usize)>,
     /// Calls of `import()` with the promise that each settles.
     imports: Vec<(usize, ObjId)>,
     map: ImportMap,
@@ -153,7 +157,7 @@ impl Scripts {
     }
 }
 
-const JAVASCRIPT: &[&str] = &[
+pub(crate) const JAVASCRIPT: &[&str] = &[
     "application/ecmascript", "application/javascript", "application/x-ecmascript", "application/x-javascript",
     "text/ecmascript", "text/javascript", "text/javascript1.0", "text/javascript1.1", "text/javascript1.2",
     "text/javascript1.3", "text/javascript1.4", "text/javascript1.5", "text/jscript", "text/livescript",
@@ -270,7 +274,8 @@ fn ask_for(vm: &mut Vm, n: NodeId) {
 }
 fn request(vm: &mut Vm, w: Wanted, url: Url, cors: Cors) -> bool {
     let core = core(vm);
-    core.js.scripts.wanted.push((w, cors));
+    let integrity = core.asker.integrity.clone();
+    core.js.scripts.wanted.push((w, cors, integrity));
     let id = core.js.scripts.wanted.len() as u32 - 1;
     core.request_as(Load::Script(id), url, "*/*", cors)
 }
@@ -282,6 +287,7 @@ fn from_parser(vm: &mut Vm, n: NodeId) {
     js(vm).scripts.by_parser = false;
 }
 fn parsed(vm: &mut Vm, n: NodeId) {
+    core(vm).trust_text(n);
     let has = |vm: &mut Vm, a: &str| core(vm).doc.attr(n, a).is_some();
     let is_async = has(vm, "async");
     match examine(core(vm), n) {
@@ -336,6 +342,26 @@ pub(crate) fn prepare(vm: &mut Vm, n: NodeId) {
     js(vm).scripts.by_parser = before;
 }
 fn prepare_now(vm: &mut Vm, n: NodeId) {
+    // What a script contains must have come from a trusted value.
+    if crate::policy::trusted_state(&core(vm).rules.csp) > 0 && !core(vm).started.contains(&n) && core(vm).in_page(n) {
+        let text = core(vm).doc.text_content(n);
+        if type_of(core(vm), n).is_some() && core(vm).doc.script_address(n).is_none() && core(vm).trusted_text.get(&n).map_or("", |t| t.as_str()) != text {
+            let v = vm.new_str(text.as_str());
+            match js::html::script_text(vm, n, v, "HTMLScriptElement text") {
+                Ok(t) if t != text => {
+                    js::node::set_text(core(vm), n, &t);
+                    if t.is_empty() {
+                        return;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    core(vm).started.insert(n);
+                    return;
+                }
+            }
+        }
+    }
     let forced = js(vm).scripts.forces_async(n);
     let is_async = forced || core(vm).doc.attr(n, "async").is_some();
     let i = match examine(core(vm), n) {
@@ -465,6 +491,9 @@ fn compiled(vm: &mut Vm, source: Rc<Source>, base: String) -> Module {
 fn want_module(vm: &mut Vm, url: Url, ty: &str) -> usize {
     let key = (url.to_string(), ty.to_string());
     if let Some(&m) = js(vm).scripts.module_at.get(&key) {
+        if let Some(id) = js(vm).scripts.wanted.iter().position(|w| matches!(w.0, Wanted::Module(x) if x == m)) {
+            core(vm).promote(&Load::Script(id as u32));
+        }
         return m;
     }
     let s = &mut js(vm).scripts;
@@ -479,6 +508,10 @@ fn want_module(vm: &mut Vm, url: Url, ty: &str) -> usize {
         js(vm).scripts.modules[m] = Module::Failed;
         return m;
     }
+    if core(vm).asker.integrity.is_empty() {
+        let known = js(vm).scripts.map.integrity.iter().find(|i| i.0 == url.to_string()).map(|i| i.1.clone());
+        core(vm).asker.integrity = known.unwrap_or_default();
+    }
     core(vm).asker.what = match ty {
         "css" => Some(crate::policy::Use::Style),
         "json" | "text" => Some(crate::policy::Use::Connect),
@@ -488,6 +521,30 @@ fn want_module(vm: &mut Vm, url: Url, ty: &str) -> usize {
         js(vm).scripts.modules[m] = Module::Failed;
     }
     m
+}
+
+/// Requests a module that a link names, and nothing that it imports.
+pub(crate) fn want_ahead(vm: &mut Vm, n: Option<NodeId>, url: Url, ty: &str, cors: Cors) {
+    let before = std::mem::replace(&mut js(vm).scripts.module_cors, cors);
+    let count = js(vm).scripts.wanted.len();
+    let m = want_module(vm, url, ty);
+    js(vm).scripts.module_cors = before;
+    if js(vm).scripts.wanted.len() > count && matches!(js(vm).scripts.modules[m], Module::Loading) {
+        core(vm).set_aside(Load::Script(count as u32));
+    }
+    (core(vm).asker, core(vm).asker_policy) = Default::default();
+    js(vm).scripts.ahead.push((n, m));
+    tell_ahead(vm);
+}
+/// Fires the events of links whose modules are there.
+fn tell_ahead(vm: &mut Vm) {
+    let s = &mut js(vm).scripts;
+    let (still, over) = std::mem::take(&mut s.ahead).into_iter().partition(|a| matches!(s.modules[a.1], Module::Loading));
+    s.ahead = still;
+    for (n, m) in over {
+        let ok = !matches!(js(vm).scripts.modules[m], Module::Failed);
+        crate::ahead::told(core(vm), n, ok);
+    }
 }
 
 enum Graph {
@@ -553,6 +610,16 @@ fn import_map(vm: &mut Vm, text: &str) {
     for row in list.chunks(3) {
         let [scope, key, target] = row else { break };
         let (key, target) = (vm.text(*key).to_string(), vm.text(*target).to_string());
+        if let Value::Bool(_) = scope {
+            let url = if ["/", "./", "../"].iter().any(|p| key.starts_with(p)) { base.join(&key) } else { Url::parse(&key) };
+            if let Ok(u) = url {
+                let list = &mut js(vm).scripts.map.integrity;
+                if !list.iter().any(|i| i.0 == u.to_string()) {
+                    list.push((u.to_string(), target));
+                }
+            }
+            continue;
+        }
         let like_url = |s: &str| {
             if s.starts_with('/') || s.starts_with("./") || s.starts_with("../") {
                 base.join(s).ok()
@@ -704,8 +771,9 @@ pub(crate) fn import_meta(vm: &mut Vm, id: u32, meta: ObjId) {
 /// The answer to one of the numbered requests.
 pub(crate) fn received(vm: &mut Vm, id: u32, result: Result<Payload, String>) {
     let core_ = core(vm);
+    core_.promote(&Load::Script(id));
     core_.pending = core_.pending.saturating_sub(1);
-    let Some(&(w, cors)) = core_.js.scripts.wanted.get(id as usize) else { return };
+    let Some((w, cors, integrity)) = core_.js.scripts.wanted.get(id as usize).cloned() else { return };
     let r = match result {
         Ok(Payload::Response(r)) if cors == Cors::No || core_.may_read(&r, cors) => Some(r),
         Ok(Payload::Response(r)) => {
@@ -715,15 +783,9 @@ pub(crate) fn received(vm: &mut Vm, id: u32, result: Result<Payload, String>) {
         }
         _ => None,
     };
-    // The element may insist on what the script is.
-    let list = &core_.js.scripts.list;
-    let node = match w {
-        Wanted::Script(i) => list.get(i).map(|s| s.node),
-        Wanted::Module(m) => list.iter().find(|s| matches!(s.state, State::Module(x) if x == m)).map(|s| s.node),
-    };
-    let integrity = node.and_then(|n| core_.doc.attr(n, "integrity")).unwrap_or("").to_string();
+    // The page may insist on what the script is.
     let r = r.filter(|r| {
-        let ok = integrity.trim().is_empty() || (cors != Cors::No || core_.may_read(r, Cors::Omit)) && crate::policy::is_intact(&integrity, &r.body);
+        let ok = (!crate::policy::is_known(&integrity) || cors != Cors::No || r.url.origin() == core_.origin) && crate::policy::is_intact(&integrity, &r.body);
         if !ok {
             core_.log("error", &format!("Failed to find a valid digest in the 'integrity' attribute for resource '{}'.", r.url));
         }
@@ -772,7 +834,14 @@ pub(crate) fn received(vm: &mut Vm, id: u32, result: Result<Payload, String>) {
                 }
                 None => Module::Failed,
             };
+            let failed = matches!(new, Module::Failed);
             js(vm).scripts.modules[m] = new;
+            // Others may ask for it without being as strict.
+            let s = &mut js(vm).scripts;
+            if failed && s.ahead.iter().any(|a| a.1 == m) && !integrity.is_empty() {
+                s.module_at.retain(|_, x| *x != m);
+            }
+            tell_ahead(vm);
         }
     }
 }
@@ -851,6 +920,9 @@ pub(crate) fn advance(vm: &mut Vm) {
 }
 
 fn step(vm: &mut Vm) -> bool {
+    if !core(vm).rules.links.is_empty() {
+        crate::ahead::header(vm);
+    }
     if run_eager(vm) {
         return true;
     }

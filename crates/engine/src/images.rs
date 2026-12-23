@@ -25,13 +25,7 @@ pub fn select(doc: &Document, img: NodeId, vp: &Viewport) -> Option<Source> {
                 break;
             }
             let Some(source) = doc.element(s).filter(|e| e.is_html("source")) else { continue };
-            let supported = source.attr("type").is_none_or(|t| {
-                let t = rustium_net::mime_essence(t);
-                matches!(
-                    t.as_str(),
-                    "" | "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/svg+xml" | "image/bmp" | "image/x-icon"
-                )
-            });
+            let supported = source.attr("type").is_none_or(|t| is_supported(&rustium_net::mime_essence(t)));
             let applies = source.attr("media").is_none_or(|m| media::matches(&tokenize(m), vp));
             if supported && applies {
                 if let Some(s) = from_attributes(source, None, vp) {
@@ -43,10 +37,18 @@ pub fn select(doc: &Document, img: NodeId, vp: &Viewport) -> Option<Source> {
     from_attributes(e, e.attr("src"), vp)
 }
 
+/// Whether images of a type can be shown.
+pub fn is_supported(mime: &str) -> bool {
+    matches!(mime, "" | "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/svg+xml" | "image/bmp" | "image/x-icon")
+}
 fn from_attributes(e: &Element, src: Option<&str>, vp: &Viewport) -> Option<Source> {
+    from_set(e.attr("srcset").unwrap_or(""), e.attr("sizes").unwrap_or(""), src, vp)
+}
+/// Picks one of the images of a set.
+pub fn from_set(set: &str, sizes: &str, src: Option<&str>, vp: &Viewport) -> Option<Source> {
     let mut list = Vec::new();
     let mut by_width = false;
-    for (url, descriptor) in candidates(e.attr("srcset").unwrap_or("")) {
+    for (url, descriptor) in candidates(set) {
         let value = |suffix: char| descriptor.strip_suffix(suffix).and_then(|v| v.parse::<f32>().ok()).filter(|v| *v > 0.0);
         let density = if descriptor.is_empty() {
             1.0
@@ -54,7 +56,7 @@ fn from_attributes(e: &Element, src: Option<&str>, vp: &Viewport) -> Option<Sour
             x
         } else if let Some(w) = value('w') {
             by_width = true;
-            w / slot_width(e.attr("sizes").unwrap_or(""), vp).max(1.0)
+            w / slot_width(sizes, vp).max(1.0)
         } else {
             continue;
         };

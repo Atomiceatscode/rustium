@@ -33,6 +33,7 @@
     constructor(url, init = undefined) {
       need(arguments, 1, 'constructor', 'Worker');
       super();
+      url = trustedText('TrustedScriptURL', url, 'Worker constructor');
       [this.#id, this.#port] = start('Worker', this, url, options('Worker', init), false);
       mail.set(this.#port, (list) => { if (list) arrived(this, list); else mail.delete(this.#port); });
       N.portOpen(this.#port);
@@ -52,6 +53,7 @@
     constructor(url, init = undefined) {
       need(arguments, 1, 'constructor', 'SharedWorker');
       super();
+      url = trustedText('TrustedScriptURL', url, 'SharedWorker constructor');
       const [, port] = start('SharedWorker', this, url, options('SharedWorker', init), true);
       this.#port = new MessagePort(SECRET, port);
     }
@@ -113,6 +115,7 @@ register('workerScope', (shared, module, name) => {
     importScripts(...urls) {
       if (module) throw new TypeError("Failed to execute 'importScripts' on 'WorkerGlobalScope': Module scripts don't support importScripts().");
       const list = urls.map((u) => {
+        u = trustedText('TrustedScriptURL', u, 'WorkerGlobalScope importScripts');
         const p = N.url(usv(u), N.baseUrl());
         if (!p) throw error('SyntaxError', `Failed to execute 'importScripts' on 'WorkerGlobalScope': The URL '${u}' is invalid.`);
         return p;

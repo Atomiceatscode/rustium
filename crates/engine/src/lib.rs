@@ -1,6 +1,7 @@
 //! The page engine: documents with their resources, layout, scripts and
 //! interaction, without any window.
 
+mod ahead;
 mod core;
 mod encoding;
 pub mod fetcher;
