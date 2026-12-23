@@ -38,6 +38,22 @@ impl Display {
             Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable
         )
     }
+    pub fn is_table(self) -> bool {
+        matches!(self, Display::Table | Display::InlineTable)
+    }
+    /// The parts of tables other than captions.
+    pub fn is_table_part(self) -> bool {
+        matches!(
+            self,
+            Display::TableRow
+                | Display::TableHeaderGroup
+                | Display::TableRowGroup
+                | Display::TableFooterGroup
+                | Display::TableCell
+                | Display::TableColumn
+                | Display::TableColumnGroup
+        )
+    }
     /// The display type of floats, absolutely positioned boxes and flex items.
     pub fn blockified(self) -> Display {
         match self {

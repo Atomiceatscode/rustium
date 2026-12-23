@@ -1040,10 +1040,15 @@ impl Animator for Driver<'_> {
 
 impl Core {
     /// Styles everything, and moves animations along.
-    pub(crate) fn style_all(&mut self, fonts: &dyn rustium_css::FontUnits) {
+    /// Styles the whole page. `again` is set when that is because of what the
+    /// layout turned out to be, so that nothing seems to have changed since.
+    pub(crate) fn style_all(&mut self, fonts: &dyn rustium_css::FontUnits, again: bool) {
         let Some(stylist) = &self.stylist else { return };
         let cx = self.match_context();
-        let old = std::mem::take(&mut self.styles);
+        let mut old = std::mem::take(&mut self.styles);
+        if again {
+            old = std::mem::take(&mut self.styles_before);
+        }
         let mut motion = std::mem::take(&mut self.motion);
         let driver = Driver {
             motion: RefCell::new(&mut motion),
@@ -1060,6 +1065,9 @@ impl Core {
         }
         motion.moved.clear();
         self.motion = motion;
+        if self.follows_layout() {
+            self.styles_before = old;
+        }
     }
 
     /// Styles the elements whose animations have moved on. Returns false if

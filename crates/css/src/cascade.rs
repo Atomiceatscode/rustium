@@ -1,6 +1,7 @@
 //! The cascade (CSS Cascading and Inheritance Level 5): collects matching
 //! declarations, sorts them, resolves custom properties and computes styles.
 
+use crate::container::{Around, Containers, Queries};
 use crate::hints;
 use crate::media::{self, Viewport};
 use crate::parser::{block_end, parse_declarations, trim, Declaration, Stylesheet};
@@ -50,6 +51,7 @@ struct Entry {
     origin: u8,
     layer: u32,
     order: u32,
+    containers: Vec<Queries>,
 }
 
 /// All active style rules of a tree, indexed by the rightmost compound
@@ -102,6 +104,7 @@ pub struct Stylist {
     shadows: HashMap<NodeId, Rc<Rules>>,
     viewport: Viewport,
     pub keyframes: HashMap<Rc<str>, KeyframeList>,
+    pub containers: Containers,
 }
 
 #[derive(Default)]
@@ -176,8 +179,9 @@ impl Stylist {
         if quirks {
             ua.add(&QUIRKS.with(Rc::clone), ORIGIN_UA, &HashMap::new(), &viewport);
         }
-        let mut s = Stylist { ua, author: Rules::author(author, &viewport), shadows: HashMap::new(), viewport, keyframes: HashMap::new() };
+        let mut s = Stylist { ua, author: Rules::author(author, &viewport), shadows: HashMap::new(), viewport, keyframes: HashMap::new(), containers: Containers::default() };
         s.add_keyframes(author);
+        s.look_for_containers();
         s
     }
 
@@ -194,6 +198,22 @@ impl Stylist {
         let rules = Rc::new(Rules::author(sheets, &self.viewport));
         self.add_keyframes(sheets);
         self.shadows.extend(roots.iter().map(|&r| (r, rules.clone())));
+        self.look_for_containers();
+    }
+
+    /// Finds out whether rules depend on containers.
+    fn look_for_containers(&mut self) {
+        let all = [&self.author].into_iter().chain(self.shadows.values().map(|r| &**r));
+        let unit = |t: &Token| matches!(t, Token::Dimension(_, u) if u.starts_with("cq"));
+        let (mut sized, mut styled) = (false, false);
+        for e in all.flat_map(|r| &r.entries) {
+            sized |= !e.containers.is_empty() || e.declarations.iter().any(|d| d.value.iter().any(unit));
+            styled |= e.containers.iter().flat_map(|q| q.iter()).any(|q| {
+                q.condition.is_empty() || q.condition.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("style")))
+            });
+        }
+        self.containers.sized.set(sized);
+        self.containers.styled = styled;
     }
 
     fn has_scrollbar_rules(&self) -> bool {
@@ -269,18 +289,19 @@ impl Rules {
                     origin,
                     layer,
                     order: i,
+                    containers: rule.containers.clone(),
                 });
             }
         }
     }
 
     /// Adds the rules that match an element of the tree they belong to.
-    fn collect(&self, doc: &Document, n: NodeId, pseudo: Option<PseudoElement>, ctx: &MatchContext, out: &mut Vec<Matched>) {
+    fn collect(&self, doc: &Document, n: NodeId, pseudo: Option<PseudoElement>, ctx: &MatchContext, around: &Around, out: &mut Vec<Matched>) {
         let Some(e) = doc.element(n) else { return };
         let mut visit = |ids: &[u32]| {
             for &i in ids {
                 let r = &self.entries[i as usize];
-                if r.selector.pseudo == pseudo && r.selector.matches(doc, n, ctx) {
+                if r.selector.pseudo == pseudo && r.selector.matches(doc, n, ctx) && r.is_inside(around, n, pseudo) {
                     out.push(((r.origin, r.layer, r.selector.specificity, r.order), r.declarations.clone()));
                 }
             }
@@ -302,24 +323,31 @@ impl Rules {
 
 type Matched = (Key, Rc<[Declaration]>);
 
+impl Entry {
+    /// Whether the containers around an element are as the rule wants them.
+    fn is_inside(&self, around: &Around, n: NodeId, pseudo: Option<PseudoElement>) -> bool {
+        self.containers.iter().all(|q| around.matches(q, n, pseudo.is_some()))
+    }
+}
+
 impl Stylist {
     /// All rules for an element, wherever they come from.
-    fn collect(&self, doc: &Document, n: NodeId, pseudo: Option<PseudoElement>, ctx: &MatchContext) -> Vec<Matched> {
+    fn collect(&self, doc: &Document, n: NodeId, pseudo: Option<PseudoElement>, ctx: &MatchContext, around: &Around) -> Vec<Matched> {
         let mut out = Vec::new();
-        self.ua.collect(doc, n, pseudo, ctx, &mut out);
+        self.ua.collect(doc, n, pseudo, ctx, around, &mut out);
         if !doc.has_shadow {
-            self.author.collect(doc, n, pseudo, ctx, &mut out);
+            self.author.collect(doc, n, pseudo, ctx, around, &mut out);
             return out;
         }
         let root = doc.root(n);
         let of = |tree: NodeId| if doc.shadow(tree).is_some() { self.shadows.get(&tree).map(|r| &**r) } else { Some(&self.author) };
         if let Some(r) = of(root) {
-            r.collect(doc, n, pseudo, ctx, &mut out);
+            r.collect(doc, n, pseudo, ctx, around, &mut out);
         }
         // Rules from inside for the host.
         if let Some(r) = doc.element(n).and_then(|e| e.shadow).and_then(of) {
             for r in r.host.iter().map(|&i| &r.entries[i as usize]) {
-                if r.selector.pseudo == pseudo && r.selector.matches_host(doc, n, ctx) {
+                if r.selector.pseudo == pseudo && r.selector.matches_host(doc, n, ctx) && r.is_inside(around, n, pseudo) {
                     out.push(((ORIGIN_SHADOW, r.layer, r.selector.specificity, r.order), r.declarations.clone()));
                 }
             }
@@ -331,7 +359,7 @@ impl Stylist {
                 for r in r.slotted.iter().map(|&i| &r.entries[i as usize]) {
                     let hit = r.selector.pseudo == pseudo && matches!(r.selector.subject().first(), Some(Simple::Slotted(l)) if l.iter().any(|x| x.matches(doc, n, ctx)));
                     let rest = Selector { compounds: r.selector.compounds[1..].to_vec(), pseudo: None, specificity: 0 };
-                    if hit && rest.matches(doc, s, ctx) {
+                    if hit && rest.matches(doc, s, ctx) && r.is_inside(around, n, pseudo) {
                         out.push(((ORIGIN_SHADOW, r.layer, r.selector.specificity, r.order), r.declarations.clone()));
                     }
                 }
@@ -342,7 +370,7 @@ impl Stylist {
         if let Some(host) = doc.shadow(root).map(|s| s.host).filter(|_| doc.attr(n, "part").is_some()) {
             if let Some(r) = of(doc.root(host)) {
                 for r in r.parts.iter().map(|&i| &r.entries[i as usize]) {
-                    if r.selector.pseudo == pseudo && r.selector.matches(doc, n, ctx) {
+                    if r.selector.pseudo == pseudo && r.selector.matches(doc, n, ctx) && r.is_inside(around, n, pseudo) {
                         out.push(((ORIGIN_AUTHOR, u32::MAX, u32::MAX, r.order), r.declarations.clone()));
                     }
                 }
@@ -372,6 +400,7 @@ impl Stylist {
         fonts: &dyn FontUnits,
         anim: Option<&dyn Animator>,
     ) -> StyleTree {
+        self.containers.styles.borrow_mut().clear();
         let mut tree = StyleTree { styles: vec![None; doc.len()], ..Default::default() };
         let Some(root) = doc.document_element() else { return tree };
         let initial = ComputedStyle::default();
@@ -434,6 +463,7 @@ impl Stylist {
                 }
             }
             let style = Rc::new(style);
+            self.containers.record(n, &style);
             if parent.is_none() {
                 root_size = style.text.font_size;
             }
@@ -543,7 +573,20 @@ impl Stylist {
         anim: Option<&dyn Animator>,
     ) -> ComputedStyle {
         let e = doc.element(n).expect("only elements are styled");
-        let mut matched = self.collect(doc, n, pseudo, ctx);
+        let mut viewport = self.viewport;
+        let inline = e.attr("style").filter(|_| pseudo.is_none());
+        if inline.is_some_and(|s| s.contains("cq")) {
+            self.containers.sized.set(true);
+        }
+        if self.containers.sized.get() {
+            viewport.container = self.containers.unit_sizes(doc, n, pseudo.is_some());
+        }
+        let around = Around {
+            doc,
+            all: &self.containers,
+            cx: ApplyContext { parent, root_font_size: root_size, viewport, fonts },
+        };
+        let mut matched = self.collect(doc, n, pseudo, ctx, &around);
         if pseudo.is_none() {
             let h = match e.ns {
                 Namespace::Html => hints::presentational_hints(doc, n, e),
@@ -580,7 +623,7 @@ impl Stylist {
                 s.text_mut().locale = locale;
             }
         }
-        let cx = ApplyContext { parent, root_font_size: root_size, viewport: self.viewport, fonts };
+        let cx = ApplyContext { parent, root_font_size: root_size, viewport, fonts };
         self.apply_all(&mut s, &decls, &cx);
         if let Some(a) = anim.filter(|_| pseudo.is_none() || pseudo == Some(PseudoElement::Marker) || s.content.is_some()) {
             let rtl = ComputedStyle::default();
@@ -737,7 +780,7 @@ fn resolve_custom<'a>(
 }
 
 /// Replaces `var()` references. Returns `None` if one cannot be resolved.
-fn substitute(value: &[Token], lookup: &mut dyn FnMut(&str) -> Option<Vec<Token>>) -> Option<Vec<Token>> {
+pub(crate) fn substitute(value: &[Token], lookup: &mut dyn FnMut(&str) -> Option<Vec<Token>>) -> Option<Vec<Token>> {
     let mut out = Vec::with_capacity(value.len());
     let mut i = 0;
     while i < value.len() {

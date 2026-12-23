@@ -658,6 +658,18 @@ impl<'a> Layouter<'a> {
         if let Some(control) = &b.control {
             c.height = self.control_height(&b.style, control, c.height);
         }
+        if !b.style.raw.is_empty() {
+            let contained = b.style.containment();
+            if contained.height {
+                c.height = b.style.contained_size(false);
+                if b.kind == BoxKind::Grid && c.height == 0.0 {
+                    c.height = self.empty_grid(id).1;
+                }
+            }
+            if contained.layout && !b.style.display.is_table_part() {
+                (c.first_baseline, c.last_baseline) = (None, None);
+            }
+        }
         let h = definite_h.unwrap_or_else(|| self.clamp_height(id, c.height + e.bp_v(), cx.cbh, e));
         if b.marker.is_some() {
             self.add_marker(id, &mut c);
@@ -929,6 +941,11 @@ impl<'a> Layouter<'a> {
             return (w, w);
         }
         let (mut lo, mut hi) = match &b.kind {
+            _ if b.style.containment().width => {
+                let given = b.style.contained_size(true);
+                let w = if b.kind == BoxKind::Grid && given == 0.0 { self.empty_grid(id).0 } else { given };
+                (w, w)
+            }
             BoxKind::Replaced(r) => {
                 let full = self.replaced_natural_width(id, r, &e);
                 (full, full)

@@ -4,7 +4,7 @@ use crate::fetcher::{Fetcher, Job, Kind, LoadId, Payload, Reply};
 use crate::mutate::{LiveIterator, LiveRange, Observer};
 use crate::sheets::Slot;
 use crate::{forms, images, webfonts::PageFonts};
-use rustium_css::style::{ContentItem, Image, Overflow};
+use rustium_css::style::{ContentItem, Image, Overflow, BOTTOM, LEFT, RIGHT, TOP};
 use rustium_css::{MatchContext, PseudoElement, StyleTree, Stylesheet, Stylist, Viewport};
 use rustium_dom::{Document, NodeData, NodeId};
 use rustium_html::{Options, Step, TreeBuilder};
@@ -279,6 +279,8 @@ pub struct Core {
     font_units: bool,
     pub(crate) stylist: Option<Stylist>,
     pub(crate) styles: StyleTree,
+    /// The styles before the last change, if they depend on the layout.
+    pub(crate) styles_before: StyleTree,
     pub(crate) layout: Option<Fragment>,
     pub(crate) dirty: Dirty,
     pub(crate) motion: crate::motion::Motion,
@@ -371,6 +373,7 @@ impl Core {
             font_units: false,
             stylist: None,
             styles: StyleTree::default(),
+            styles_before: StyleTree::default(),
             layout: None,
             dirty: Dirty::Sheets,
             motion: Default::default(),
@@ -857,13 +860,16 @@ impl Core {
             self.web_fonts.set_rules(&sheets, &self.viewport);
             let mut stylist = Stylist::new(&sheets, self.viewport, self.quirks());
             self.add_shadow_sheets(&mut stylist);
+            if let Some(old) = self.stylist.take() {
+                stylist.containers.sizes = old.containers.sizes;
+            }
             self.stylist = Some(stylist);
         }
         let env = self.env.clone();
         let mut fonts = env.fonts.borrow_mut();
         self.web_fonts.install(&mut fonts);
         let units = PageUnits::new(&mut fonts);
-        self.style_all(&units);
+        self.style_all(&units, false);
         self.font_units = units.used.get();
         drop(units);
         drop(fonts);
@@ -917,13 +923,75 @@ impl Core {
         let env = self.env.clone();
         let mut fonts = env.fonts.borrow_mut();
         self.web_fonts.install(&mut fonts);
-        let images = |u: &str| self.res.images.get(u).map(|b| b.size);
         let (w, h) = (self.viewport.width, self.viewport.height);
         let size = if self.no_bars { 0.0 } else { self.env.scrollbar.get() };
         self.bars.size = size;
+        // Styles can depend on the sizes of containers, and those on styles.
+        for _ in 0..12 {
+            self.lay_out(&mut fonts, size, w, h);
+            if !self.measure_containers() {
+                break;
+            }
+            let units = PageUnits::new(&mut fonts);
+            self.style_all(&units, true);
+            self.font_units |= units.used.get();
+            drop(units);
+            self.collect_backgrounds();
+        }
+        drop(fonts);
+        self.dirty = Dirty::Clean;
+        self.generation += 1;
+        self.rects.replace(None);
+        if self.seek_fragment && self.is_ready() {
+            self.seek_fragment = self.parser.is_some();
+            self.scroll_to_fragment();
+        }
+        self.clamp_scroll();
+    }
+
+    /// Whether styles depend on the layout.
+    pub(crate) fn follows_layout(&self) -> bool {
+        self.stylist.as_ref().is_some_and(|s| s.containers.follow_layout())
+    }
+
+    /// Brings styles up to date, for which the layout may be needed.
+    pub(crate) fn settle_styles(&mut self) {
+        self.restyle();
+        if self.follows_layout() {
+            self.update();
+        }
+    }
+
+    /// Notes how large the query containers are. Returns whether styles have
+    /// to be worked out again.
+    fn measure_containers(&mut self) -> bool {
+        if !self.follows_layout() {
+            return false;
+        }
+        fn visit(f: &Fragment, all: &rustium_css::container::Containers, out: &mut HashMap<NodeId, (f32, f32)>) {
+            if let Some(n) = f.node.filter(|&n| matches!(f.kind, FragmentKind::Box | FragmentKind::Replaced(_)) && all.is_container(n)) {
+                let s = &f.style;
+                let (h, v) = (s.border(LEFT) + s.border(RIGHT) + f.padding[LEFT] + f.padding[RIGHT] + f.bars[0], s.border(TOP) + s.border(BOTTOM) + f.padding[TOP] + f.padding[BOTTOM] + f.bars[1]);
+                out.entry(n).or_insert(((f.w - h).max(0.0), (f.h - v).max(0.0)));
+            }
+            f.children.iter().chain(f.foreign.iter()).for_each(|c| visit(c, all, out));
+        }
+        let mut sizes = HashMap::new();
+        let Some(stylist) = &mut self.stylist else { return false };
+        if let Some(l) = &self.layout {
+            visit(l, &stylist.containers, &mut sizes);
+        }
+        let same = sizes == stylist.containers.sizes;
+        stylist.containers.sizes = sizes;
+        !same
+    }
+
+    /// Lays out the page, with the scroll bars that it needs.
+    fn lay_out(&mut self, fonts: &mut FontContext, size: f32, w: f32, h: f32) {
         for pass in 0..5 {
+            let images = |u: &str| self.res.images.get(u).map(|b| b.size);
             let (pw, ph) = ((w - self.page_bars[0]).max(0.0), (h - self.page_bars[1]).max(0.0));
-            self.layout = layout_document(&self.doc, &self.styles, &mut fonts, &images, &self.bars, pw, ph);
+            self.layout = layout_document(&self.doc, &self.styles, fonts, &images, &self.bars, pw, ph);
             if size == 0.0 {
                 self.page_bars = [0.0; 2];
                 break;
@@ -942,15 +1010,6 @@ impl Core {
             }
             (self.page_bars, self.bars.elements) = (page, elements);
         }
-        drop(fonts);
-        self.dirty = Dirty::Clean;
-        self.generation += 1;
-        self.rects.replace(None);
-        if self.seek_fragment && self.is_ready() {
-            self.seek_fragment = self.parser.is_some();
-            self.scroll_to_fragment();
-        }
-        self.clamp_scroll();
     }
 
     /// Which scroll bars the current layout asks for.

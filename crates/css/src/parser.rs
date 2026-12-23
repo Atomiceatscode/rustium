@@ -19,6 +19,8 @@ pub struct StyleRule {
     pub declarations: Rc<[Declaration]>,
     /// Every media query list that must match, outermost first.
     pub media: Vec<Rc<[Token]>>,
+    /// The container queries around it, of which all must match.
+    pub containers: Vec<crate::container::Queries>,
     /// Full dotted name of the cascade layer, if any.
     pub layer: Option<Rc<str>>,
 }
@@ -72,6 +74,7 @@ pub struct Stylesheet {
 #[derive(Clone, Default)]
 struct Context {
     media: Vec<Rc<[Token]>>,
+    containers: Vec<crate::container::Queries>,
     layer: Option<Rc<str>>,
     parent: Option<Rc<[Selector]>>,
 }
@@ -198,7 +201,14 @@ impl Stylesheet {
                     self.keyframes.push(Keyframes { name: n.clone(), frames: keyframes(body).into(), media: ctx.media.clone() });
                 }
             }
-            // @scope, @container and the rest are not supported yet.
+            "container" if has_block => {
+                if let Some(q) = crate::container::parse(prelude) {
+                    let mut c = ctx.clone();
+                    c.containers.push(q);
+                    self.nested_body(body, &c);
+                }
+            }
+            // @scope and the rest are not supported yet.
             _ => {}
         }
         end + 1
@@ -265,6 +275,7 @@ impl Stylesheet {
                 selectors: selectors.clone(),
                 declarations: std::mem::take(decls).into(),
                 media: ctx.media.clone(),
+                containers: ctx.containers.clone(),
                 layer: ctx.layer.clone(),
             });
         }

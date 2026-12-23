@@ -11,7 +11,7 @@ fn boxes(html: &str) -> Vec<(String, [f32; 4])> {
         .filter(|&n| doc.is_html(n, "style"))
         .map(|n| Rc::new(rustium_css::Stylesheet::parse(&doc.text_content(n))))
         .collect();
-    let vp = Viewport { width: 800.0, height: 600.0, scale: 1.0, dark: false };
+    let vp = Viewport { width: 800.0, height: 600.0, scale: 1.0, ..Default::default() };
     let mut fonts = FontContext::new();
     let units = PageUnits::new(&mut fonts);
     let styles = Stylist::new(&sheets, vp, false).style_document(&doc, &MatchContext::default(), &units, None);

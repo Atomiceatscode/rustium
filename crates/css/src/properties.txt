@@ -117,7 +117,6 @@ contain=none
 contain-intrinsic-block-size=none
 contain-intrinsic-height=none
 contain-intrinsic-inline-size=none
-contain-intrinsic-size=none
 contain-intrinsic-width=none
 container-name=none
 container-type=normal
@@ -516,6 +515,7 @@ column-rule-inset-end>column-rule-inset-cap-end,column-rule-inset-junction-end
 column-rule-inset-junction>column-rule-inset-junction-start,column-rule-inset-junction-end
 column-rule-inset-start>column-rule-inset-cap-start,column-rule-inset-junction-start
 columns>column-width,column-count,column-height,column-wrap
+contain-intrinsic-size>contain-intrinsic-width,contain-intrinsic-height
 container>container-name,container-type
 corner-block-end-shape>corner-end-start-shape,corner-end-end-shape
 corner-block-start-shape>corner-start-start-shape,corner-start-end-shape

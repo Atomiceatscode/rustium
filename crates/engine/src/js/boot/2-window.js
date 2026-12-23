@@ -551,8 +551,14 @@ class CSSSupportsRule extends CSSConditionRule {
 }
 expose('CSSSupportsRule', CSSSupportsRule);
 class CSSContainerRule extends CSSConditionRule {
-  get containerName() { return /^([\w-]+)\s*\(/.exec(this.conditionText)?.[1] ?? ''; }
-  get containerQuery() { return this.conditionText.replace(/^[\w-]+\s*(?=\()/, ''); }
+  #list;
+  constructor(key, sheet, parent, list, body) {
+    const all = []; for (let i = 0; i < list.length; i += 2) all.push(Object.freeze({ name: list[i], query: list[i + 1] }));
+    super(key, sheet, parent, all.map((c) => `${c.name} ${c.query}`.trim()).join(', '), body); this.#list = Object.freeze(all);
+  }
+  get conditions() { return this.#list; }
+  get containerName() { return this.#list.length === 1 ? this.#list[0].name : ''; }
+  get containerQuery() { return this.#list.length === 1 ? this.#list[0].query : ''; }
   get cssText() { return `@container ${this.conditionText} ${bodyText(this)}`; }
 }
 expose('CSSContainerRule', CSSContainerRule);
@@ -692,7 +698,11 @@ function makeRules(css, sheet, parent, imports = []) {
       case 'layer': out.push(body === null ? new CSSLayerStatementRule(...args, rest) : new CSSLayerBlockRule(...args, rest, body)); break;
       case 'media': if (body !== null) out.push(new CSSMediaRule(...args, rest, body)); break;
       case 'supports': if (body !== null) out.push(new CSSSupportsRule(...args, rest, body)); break;
-      case 'container': if (body !== null) out.push(new CSSContainerRule(...args, rest, body)); break;
+      case 'container': {
+        const list = body === null ? null : N.containerConditions(rest);
+        if (list) out.push(new CSSContainerRule(...args, list, body));
+        break;
+      }
       case 'scope': if (body !== null) out.push(new CSSScopeRule(...args, rest, body)); break;
       case 'starting-style': if (body !== null) out.push(new CSSStartingStyleRule(...args, body)); break;
       case 'font-face': if (body !== null) out.push(new CSSFontFaceRule(...args, body)); break;

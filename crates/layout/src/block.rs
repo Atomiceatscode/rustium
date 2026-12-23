@@ -115,6 +115,7 @@ impl Layouter<'_> {
         !matches!(b.kind, BoxKind::BlockContainer | BoxKind::InlineContainer)
             || b.legend.is_some()
             || s.is_scroll_container()
+            || s.containment() != Default::default()
             || s.is_floating()
             || s.is_out_of_flow()
             || matches!(s.display, Display::FlowRoot | Display::InlineBlock | Display::TableCell | Display::TableCaption)

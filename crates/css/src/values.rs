@@ -187,6 +187,17 @@ impl Default for Units {
 impl Units {
     fn to_px(self, v: f32, unit: &str) -> Option<f32> {
         let vp = self.viewport;
+        if unit.starts_with("cq") {
+            let (w, h) = (vp.container.0.unwrap_or(vp.width), vp.container.1.unwrap_or(vp.height));
+            let part = match unit {
+                "cqw" | "cqi" => w,
+                "cqh" | "cqb" => h,
+                "cqmin" => w.min(h),
+                "cqmax" => w.max(h),
+                _ => return None,
+            };
+            return Some(v * part / 100.0);
+        }
         Some(match unit {
             "px" => v,
             "em" => v * self.em,
@@ -199,10 +210,10 @@ impl Units {
             "ric" | "rcap" => v * self.rem,
             "rlh" => v * self.rem * 1.2,
             "lh" => v * self.line_height,
-            "vw" | "svw" | "lvw" | "dvw" | "vi" | "svi" | "lvi" | "dvi" | "cqw" | "cqi" => v * vp.width / 100.0,
-            "vh" | "svh" | "lvh" | "dvh" | "vb" | "svb" | "lvb" | "dvb" | "cqh" | "cqb" => v * vp.height / 100.0,
-            "vmin" | "svmin" | "lvmin" | "dvmin" | "cqmin" => v * vp.width.min(vp.height) / 100.0,
-            "vmax" | "svmax" | "lvmax" | "dvmax" | "cqmax" => v * vp.width.max(vp.height) / 100.0,
+            "vw" | "svw" | "lvw" | "dvw" | "vi" | "svi" | "lvi" | "dvi" => v * vp.width / 100.0,
+            "vh" | "svh" | "lvh" | "dvh" | "vb" | "svb" | "lvb" | "dvb" => v * vp.height / 100.0,
+            "vmin" | "svmin" | "lvmin" | "dvmin" => v * vp.width.min(vp.height) / 100.0,
+            "vmax" | "svmax" | "lvmax" | "dvmax" => v * vp.width.max(vp.height) / 100.0,
             "pt" => v * 4.0 / 3.0,
             "pc" => v * 16.0,
             "in" => v * 96.0,

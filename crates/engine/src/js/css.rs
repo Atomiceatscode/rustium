@@ -201,7 +201,7 @@ pub(crate) fn style_of(core: &mut Core, n: NodeId, pseudo: Option<PseudoElement>
     if !core.in_page(n) || core.doc.element(n).is_none() {
         return None;
     }
-    core.restyle();
+    core.settle_styles();
     let known = match pseudo {
         Some(p) => core.styles.pseudo(n, p),
         None => core.styles.computed(n),
@@ -395,6 +395,13 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let t = rustium_css::tokenizer::tokenize(&text(vm, args, 0)?);
             let vp = core(vm).viewport;
             Ok(Value::Bool(rustium_css::media::matches(&t, &vp)))
+        }),
+        M::Fn("containerConditions", 1, |vm, _, args| {
+            let prelude = text(vm, args, 0)?;
+            let Some(list) = rustium_css::container::describe(&prelude) else { return Ok(Value::Null) };
+            let list: Result<Vec<Value>, _> = list.into_iter().flat_map(|(n, q)| [n, q]).map(|s| string(vm, s)).collect();
+            let list = list?;
+            Ok(Value::Obj(vm.new_array(list)))
         }),
         M::Fn("mediaText", 1, |vm, _, args| {
             let t = rustium_css::tokenizer::tokenize(&text(vm, args, 0)?);

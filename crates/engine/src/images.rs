@@ -122,7 +122,7 @@ mod tests {
     fn pick(html: &str, width: f32, scale: f32) -> (String, f32) {
         let doc = rustium_html::parse(html, false);
         let img = doc.find_html("img").unwrap();
-        let vp = Viewport { width, height: 600.0, scale, dark: false };
+        let vp = Viewport { width, height: 600.0, scale, dark: false, ..Default::default() };
         let s = select(&doc, img, &vp).unwrap();
         (s.url, s.density)
     }

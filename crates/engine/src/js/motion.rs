@@ -57,7 +57,7 @@ fn anim(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     let time = if x.is_nullish() || !matches!(x, Value::Num(_)) { None } else { Some(vm.to_number(x)?) };
     // Styles may have changed the animations.
     if matches!(op.as_str(), "of" | "all" | "state" | "current" | "pending" | "start" | "timing" | "frames" | "moment" | "play" | "pause") {
-        core(vm).restyle();
+        core(vm).settle_styles();
     }
     let m = &mut core(vm).motion;
     Ok(match op.as_str() {

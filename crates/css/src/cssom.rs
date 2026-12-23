@@ -71,7 +71,7 @@ pub fn computed_names() -> &'static [&'static str] {
 const KEPT: &[&str] = &[
     "white-space", "border-spacing", "mask", "mask-position", "grid", "grid-template", "text-wrap", "border-image",
     "font-variant", "font-synthesis", "offset", "position-try", "text-box", "text-emphasis", "columns", "marker",
-    "contain-intrinsic-size", "container", "animation-range", "scroll-timeline", "view-timeline", "timeline-trigger",
+    "animation-range", "scroll-timeline", "view-timeline", "timeline-trigger",
 ];
 
 /// The property that another name stands for.
@@ -160,6 +160,44 @@ pub(crate) fn plausible(name: &str, value: &[Token]) -> bool {
                 let t = crate::tokenizer::tokenize(v);
                 n.contains("range") || n.contains("timeline") || *n == name || plausible(n, &t)
             })
+        }
+        "container-type" => {
+            let mut l: Vec<String> = words_of(value).into_iter().map(ident).collect();
+            l.sort();
+            let l: Vec<&str> = l.iter().map(String::as_str).collect();
+            matches!(l[..], ["normal" | "size" | "inline-size" | "scroll-state"] | ["scroll-state", "size"] | ["inline-size", "scroll-state"])
+        }
+        "container-name" => {
+            let l = words_of(value);
+            let named = |t: &&[Token]| matches!(t, [Token::Ident(n)] if crate::container::is_name(n));
+            ident(value) == "none" || !l.is_empty() && l.iter().all(named)
+        }
+        "container" => {
+            let w = words_of(value);
+            let at = w.iter().position(|t| matches!(t, [Token::Delim('/')]));
+            let kind = at.is_none_or(|k| w.len() > k + 1);
+            let parts = expand(name, value);
+            kind && parts.len() == 2 && parts.iter().all(|(n, v)| plausible(n, &crate::tokenizer::tokenize(v)))
+        }
+        "contain" => {
+            let mut l: Vec<String> = words_of(value).into_iter().map(ident).collect();
+            let single = l.len() == 1 && matches!(l[0].as_str(), "none" | "strict" | "content");
+            let count = l.len();
+            l.sort();
+            l.dedup();
+            let both = l.iter().filter(|k| matches!(k.as_str(), "size" | "inline-size")).count() > 1;
+            let known = |k: &String| matches!(k.as_str(), "size" | "inline-size" | "layout" | "style" | "paint");
+            single || count > 0 && count == l.len() && !both && l.iter().all(known)
+        }
+        "contain-intrinsic-size" => {
+            let parts = expand(name, value);
+            parts.len() == 2 && parts.iter().all(|(n, v)| plausible(n, &crate::tokenizer::tokenize(v)))
+        }
+        "contain-intrinsic-width" | "contain-intrinsic-height" | "contain-intrinsic-inline-size" | "contain-intrinsic-block-size" => {
+            let mut c = first.clone();
+            c.eat_ident("auto");
+            let fine = c.eat_ident("none") || c.lp().is_some_and(|l| !l.has_pct() && (value.iter().any(|t| matches!(t, Token::Function(_))) || l.resolve(0.0) >= 0.0));
+            fine && c.done()
         }
         "fill-rule" | "clip-rule" => matches!(ident(value).as_str(), "nonzero" | "evenodd"),
         "x" | "y" | "cx" | "cy" => first.clone().lp().is_some(),
@@ -405,6 +443,21 @@ pub fn expand(name: &str, value: &[Token]) -> Vec<(&'static str, String)> {
                     (i.longhands[k], v)
                 })
                 .collect()
+        }
+        "container" => {
+            let (name, kind) = match w.iter().position(|t| matches!(t, [Token::Delim('/')])) {
+                Some(k) => (&w[..k], serialize("container-type", w[k + 1..].concat().as_slice())),
+                None => (&w[..], "normal".into()),
+            };
+            let name = name.iter().map(|t| serialize("container-name", t)).collect::<Vec<_>>().join(" ");
+            vec![(i.longhands[0], name), (i.longhands[1], kind)]
+        }
+        "contain-intrinsic-size" => {
+            let first = 1 + (w.len() > 1 && ident(w[0]) == "auto") as usize;
+            let join = |w: &[&[Token]]| w.iter().map(|t| serialize("contain-intrinsic-width", t)).collect::<Vec<_>>().join(" ");
+            let (a, b) = (join(&w[..first.min(w.len())]), join(&w[first.min(w.len())..]));
+            let b = if b.is_empty() { a.clone() } else { b };
+            vec![(i.longhands[0], a), (i.longhands[1], b)]
         }
         "flex" => {
             let (mut grow, mut shrink, mut basis) = (None, None, None);
@@ -779,6 +832,7 @@ pub fn compose(name: &str, longhands: &[&str], v: &[&str]) -> String {
             v[..n].join(" / ")
         }
         "flex" => v.join(" "),
+        "container" => if matches!(v[1], "normal" | "initial") { v[0].to_string() } else { format!("{} / {}", if v[0] == "initial" { "none" } else { v[0] }, v[1]) },
         "list-style" | "text-decoration" | "outline" | "column-rule" | "flex-flow" => {
             let skip = |l: &str, x: &str| x == "initial" || (name != "outline" && info(l).is_some_and(|i| i.initial == x));
             let r: Vec<&str> = longhands.iter().zip(v).filter(|(l, x)| !skip(l, x)).map(|x| *x.1).collect();

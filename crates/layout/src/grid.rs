@@ -423,6 +423,17 @@ impl Layouter<'_> {
         c
     }
 
+    /// The size of a grid without its items.
+    pub(crate) fn empty_grid(&mut self, id: BoxId) -> (f32, f32) {
+        let g = self.build_grid(id, Vec::new(), None, None);
+        let s = self.style(id);
+        let size = |tracks: &[Track], gap: f32| {
+            let t = size_tracks(tracks, &[], Space::MaxContent, gap, false);
+            t.iter().sum::<f32>() + gap * t.len().saturating_sub(1) as f32
+        };
+        (size(&g.cols, resolve_gap(&s.column_gap, None)), size(&g.rows, resolve_gap(&s.row_gap, None)))
+    }
+
     pub(crate) fn grid_intrinsic(&mut self, id: BoxId) -> (f32, f32) {
         let items = self.ordered_items(id, &mut Contents::default());
         let g = self.build_grid(id, items, None, None);

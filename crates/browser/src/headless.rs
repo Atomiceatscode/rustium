@@ -24,7 +24,7 @@ pub fn run(o: &Options) -> Result<(), String> {
     let mut last = 0;
     for url in &o.urls {
         let (w, h) = o.size.unwrap_or((800.0, 600.0));
-        let viewport = Viewport { width: w, height: h, scale: o.scale.unwrap_or(1.0), dark: o.dark };
+        let viewport = Viewport { width: w, height: h, scale: o.scale.unwrap_or(1.0), dark: o.dark, ..Default::default() };
         let deadline = Instant::now() + Duration::from_millis(o.timeout_ms);
         let (mut url, mut request, mut referrer) = (url.clone(), Request::default(), None::<Url>);
         // Pages can send us elsewhere, though not forever.

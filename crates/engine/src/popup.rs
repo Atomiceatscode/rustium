@@ -80,7 +80,7 @@ pub(crate) fn open(vm: &mut Vm, select: NodeId) -> bool {
     let (sx, sy) = core_.scroll.page;
     let r = Rect { x0: r.x0 - sx, y0: r.y0 - sy, x1: r.x1 - sx, y1: r.y1 - sy };
     let make = |w: f32, h: f32| {
-        let viewport = Viewport { width: w, height: h, scale, dark };
+        let viewport = Viewport { width: w, height: h, scale, dark, ..Default::default() };
         let mut page = Box::new(Core::new(LoadId(0), &core_.url, &Markup::html(html.as_str()), false, viewport, &core_.env));
         while matches!(page.parse(), Some(Step::Script(_))) {}
         page.tasks.clear();
@@ -95,7 +95,7 @@ pub(crate) fn open(vm: &mut Vm, select: NodeId) -> bool {
     let down = below >= content.1.min(limit) || below >= above;
     let h = content.1.min(limit).min(if down { below } else { above }.max(40.0)).ceil();
     let w = if content.1 > h { content.0 + 15.0 } else { content.0 }.max(r.w()).min(vw).ceil();
-    page.set_viewport(Viewport { width: w, height: h, scale, dark });
+    page.set_viewport(Viewport { width: w, height: h, scale, dark, ..Default::default() });
     page.update();
     let x = r.x0.min(vw - w).max(0.0);
     let y = if down { r.y1 } else { r.y0 - h };

@@ -190,6 +190,7 @@ impl App {
             height: ((h - CHROME_HEIGHT) / self.zoom).max(1.0),
             scale: self.scale() * self.zoom,
             dark: self.dark(),
+            ..Default::default()
         }
     }
 
@@ -552,7 +553,7 @@ impl App {
     /// Rebuilds the controls if anything they show has changed.
     fn update_chrome(&mut self) {
         let (w, _) = self.window_size();
-        let viewport = Viewport { width: w.max(1.0), height: CHROME_HEIGHT, scale: self.scale(), dark: self.dark() };
+        let viewport = Viewport { width: w.max(1.0), height: CHROME_HEIGHT, scale: self.scale(), dark: self.dark(), ..Default::default() };
         let html = self.build_chrome();
         if self.chrome.is_none() || html != self.chrome_html {
             let url = Url::parse("about:chrome").expect("a valid URL");
@@ -658,7 +659,7 @@ impl App {
         );
         let scale = self.scale();
         let width = (text.chars().count() as f32 * 6.5 + 20.0).min(self.window_size().0 * 0.6);
-        let v = Viewport { width, height: 20.0, scale, dark: false };
+        let v = Viewport { width, height: 20.0, scale, dark: false, ..Default::default() };
         let url = Url::parse("about:status").expect("a valid URL");
         let mut p = Page::plain(&url, &html, v, &self.env);
         p.update();

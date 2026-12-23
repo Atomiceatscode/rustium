@@ -11,11 +11,13 @@ pub struct Viewport {
     pub height: f32,
     pub scale: f32,
     pub dark: bool,
+    /// The sizes that `cqw` and `cqh` refer to instead.
+    pub container: (Option<f32>, Option<f32>),
 }
 
 impl Default for Viewport {
     fn default() -> Self {
-        Self { width: 1280.0, height: 720.0, scale: 1.0, dark: false }
+        Self { width: 1280.0, height: 720.0, scale: 1.0, dark: false, container: (None, None) }
     }
 }
 
@@ -75,7 +77,7 @@ fn condition(t: &[Token], leaf: &dyn Fn(&[Token]) -> Option<bool>) -> Option<boo
                 if nested { condition(inner, leaf) } else { leaf(inner) }.unwrap_or(false)
             }
             Token::Function(f) if &**f == "selector" => selector::parse_list(trim(&t[1..end]), None).is_some(),
-            Token::Function(_) => false,
+            Token::Function(f) => feature_function(f, trim(&t[1..end])),
             _ => return None,
         };
         acc = Some(match (acc, op) {
@@ -94,11 +96,39 @@ fn condition(t: &[Token], leaf: &dyn Fn(&[Token]) -> Option<bool>) -> Option<boo
     }
 }
 
+/// The other functions in the conditions of `@supports`.
+fn feature_function(name: &str, t: &[Token]) -> bool {
+    match (&*name.to_ascii_lowercase(), t) {
+        ("at-rule", [Token::AtKeyword(k)]) => matches!(
+            &**k,
+            "media" | "supports" | "layer" | "import" | "container" | "font-face" | "keyframes" | "namespace" | "page"
+        ),
+        ("font-format", [Token::Ident(f)]) => ["woff", "woff2", "truetype", "opentype"].iter().any(|k| f.eq_ignore_ascii_case(k)),
+        ("font-tech", [Token::Ident(f)]) => ["features-opentype", "variations"].iter().any(|k| f.eq_ignore_ascii_case(k)),
+        _ => false,
+    }
+}
+
+/// Whether a property that is only stored has an effect too.
+fn is_done(name: &str, value: &[Token]) -> bool {
+    const MISSING: [&str; 16] = [
+        "anchor-", "position-", "view-", "scroll-timeline", "animation-timeline", "animation-range", "timeline-", "offset",
+        "initial-letter", "corner-", "interpolate-size", "column", "reading-", "field-sizing", "text-box", "ruby-",
+    ];
+    let name = name.to_ascii_lowercase();
+    let vertical = name == "writing-mode" && !value.iter().any(|t| t.is_ident("horizontal-tb"));
+    let scroll = value.iter().any(|t| t.is_ident("scroll-state"));
+    !vertical && !scroll && !MISSING.iter().any(|m| name.starts_with(m))
+}
+
 pub fn supports(t: &[Token]) -> bool {
     condition(t, &|decl| {
         let Token::Ident(name) = decl.first()? else { return None };
         let rest = trim(&decl[1..]);
-        (rest.first()? == &Token::Colon).then(|| crate::properties::supports(name, trim(&rest[1..])))
+        (rest.first()? == &Token::Colon).then(|| {
+            let value = trim(&rest[1..]);
+            crate::properties::supports(name, value) || is_done(name, value) && crate::cssom::accepts(&name.to_ascii_lowercase(), value)
+        })
     })
     .unwrap_or(false)
 }
@@ -123,8 +153,10 @@ fn numeric(t: &[Token], vp: &Viewport) -> Option<f32> {
             // Relative units use the initial font size, not the page's.
             "em" | "rem" => n * 16.0,
             "ex" | "ch" => n * 8.0,
-            "vw" => n * vp.width / 100.0,
-            "vh" => n * vp.height / 100.0,
+            "vw" | "vi" | "svw" | "lvw" | "dvw" | "cqw" | "cqi" => n * vp.width / 100.0,
+            "vh" | "vb" | "svh" | "lvh" | "dvh" | "cqh" | "cqb" => n * vp.height / 100.0,
+            "vmin" | "cqmin" => n * vp.width.min(vp.height) / 100.0,
+            "vmax" | "cqmax" => n * vp.width.max(vp.height) / 100.0,
             "dpi" => n / 96.0,
             "dpcm" => n * 2.54 / 96.0,
             "pt" => n * 4.0 / 3.0,
@@ -189,6 +221,14 @@ fn keyword_feature(name: &str, v: &str, vp: &Viewport) -> Option<bool> {
 
 /// Range syntax: `width >= 600px`, `400px <= width < 700px`.
 fn range_feature(t: &[Token], vp: &Viewport) -> Option<bool> {
+    range(t, &|p| match p {
+        [Token::Ident(n)] => feature_value(&n.to_ascii_lowercase(), vp),
+        p => numeric(p, vp),
+    })
+}
+
+/// The same with any values.
+pub(crate) fn range(t: &[Token], value: &dyn Fn(&[Token]) -> Option<f32>) -> Option<bool> {
     let mut parts: Vec<&[Token]> = Vec::new();
     let mut ops: Vec<(char, bool)> = Vec::new();
     let (mut start, mut i) = (0, 0);
@@ -203,11 +243,8 @@ fn range_feature(t: &[Token], vp: &Viewport) -> Option<bool> {
         i += 1;
     }
     parts.push(trim(&t[start..]));
-    let value = |p: &[Token]| match p {
-        [Token::Ident(n)] => feature_value(&n.to_ascii_lowercase(), vp),
-        p => numeric(p, vp),
-    };
-    if ops.is_empty() {
+    let mixed = ops.len() == 2 && (ops[0].0 != ops[1].0 || ops[0].0 == '=');
+    if ops.is_empty() || ops.len() > 2 || mixed {
         return None;
     }
     for (i, (c, eq)) in ops.iter().enumerate() {

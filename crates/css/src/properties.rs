@@ -347,7 +347,7 @@ pub fn apply(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCont
     let done = apply_known(s, name, value, ctx);
     let mut plain = name.starts_with("outline") || (done.is_some() && matches!(value, [Token::Ident(k)] if k.eq_ignore_ascii_case("inherit")));
     plain = plain || is_known(name);
-    if plain { done } else { done.or(crate::raw::store(s, name, value, ctx)) }
+    if plain { done } else { done.or_else(|| crate::raw::store(s, name, value, ctx)) }
 }
 
 /// What the units in a value stand for.
