@@ -147,8 +147,9 @@ pub struct ScopeTree {
     pub scopes: Vec<Scope>,
     /// The scope around `eval` code.
     pub outer: Option<(Rc<ScopeTree>, ScopeId)>,
-    /// Functions whose block-level name is also a variable outside the block.
-    pub hoisted_functions: std::collections::HashSet<*const Func>,
+    /// Where functions start whose block-level name is also a variable
+    /// outside the block.
+    pub hoisted_functions: std::collections::HashSet<u32>,
 }
 
 impl ScopeTree {
@@ -176,6 +177,8 @@ struct Analyzer<'a> {
     cur: ScopeId,
     atoms: &'a Atoms,
     error: Option<SyntaxError>,
+    /// The number of the first scope.
+    first: ScopeId,
 }
 
 /// Analyses a whole program. `kind` tells what the program is.
@@ -186,11 +189,11 @@ pub fn analyze(
     atoms: &Atoms,
 ) -> LexResult<ScopeTree> {
     let tree = ScopeTree { scopes: Vec::new(), outer, hoisted_functions: Default::default() };
-    let mut an = Analyzer { tree, cur: NO_SCOPE, atoms, error: None };
+    let mut an = Analyzer { tree, cur: NO_SCOPE, atoms, error: None, first: 0 };
     let s = an.open(kind, program.strict);
     program.scope.set(s);
     program.body_scope.set(s);
-    an.statements(&program.body);
+    an.statements(&program.body.borrow());
     an.close_function_body();
     if an.tree.outer.is_none() {
         an.program_specials();
@@ -202,7 +205,18 @@ pub fn analyze(
     }
 }
 
+/// Numbers the scopes in a body that was parsed again as they were before.
+pub fn number_scopes(f: &Func, body: &[Stmt], atoms: &Atoms) {
+    let tree = ScopeTree { scopes: Vec::new(), outer: None, hoisted_functions: Default::default() };
+    let mut an = Analyzer { tree, cur: NO_SCOPE, atoms, error: None, first: f.body_scope.get() };
+    an.open(ScopeKind::Function, f.strict);
+    an.statements(body);
+}
+
 impl Analyzer<'_> {
+    fn opened(&mut self, kind: ScopeKind, strict: bool) -> ScopeId {
+        self.open(kind, strict) + self.first
+    }
     fn scope(&mut self) -> &mut Scope {
         &mut self.tree.scopes[self.cur as usize]
     }
@@ -379,7 +393,7 @@ impl Analyzer<'_> {
                 if own.is_none() {
                     self.add(home, name, Bind::Var);
                 }
-                self.tree.hoisted_functions.insert(Rc::as_ptr(&f));
+                self.tree.hoisted_functions.insert(f.start);
             }
         }
     }
@@ -389,7 +403,7 @@ impl Analyzer<'_> {
     fn function(&mut self, f: &Func) {
         let arrow = f.kind == FuncKind::Arrow;
         let id = self.open(if arrow { ScopeKind::Arrow } else { ScopeKind::Function }, f.strict);
-        f.scope.set(id);
+        f.scope.set(id + self.first);
         let mut names = Vec::new();
         f.params.iter().for_each(|p| pattern_names(&p.pat, &mut names));
         f.rest.iter().for_each(|p| pattern_names(p, &mut names));
@@ -419,8 +433,8 @@ impl Analyzer<'_> {
         }
         self.scope().separate_body = separate;
         let body = if separate { self.open(ScopeKind::Body, f.strict) } else { id };
-        f.body_scope.set(body);
-        self.statements(&f.body);
+        f.body_scope.set(body + self.first);
+        self.statements(&f.body.borrow());
         self.close_function_body();
         if separate {
             self.close();
@@ -482,7 +496,7 @@ impl Analyzer<'_> {
 
     fn block(&mut self, b: &Block) {
         let strict = self.strict();
-        b.scope.set(self.open(ScopeKind::Block, strict));
+        b.scope.set(self.opened(ScopeKind::Block, strict));
         self.statements(&b.stmts);
         self.close();
     }
@@ -539,7 +553,7 @@ impl Analyzer<'_> {
                 n.iter().for_each(|n| self.stmt(n));
             }
             Stmt::For { init, test, update, body, scope } => {
-                scope.set(self.open(ScopeKind::Block, strict));
+                scope.set(self.opened(ScopeKind::Block, strict));
                 match init {
                     ForInit::None => {}
                     ForInit::Expr(e) => self.expr(e),
@@ -551,14 +565,14 @@ impl Analyzer<'_> {
                 self.close();
             }
             Stmt::ForEach(f) => {
-                f.head_scope.set(self.open(ScopeKind::Block, strict));
+                f.head_scope.set(self.opened(ScopeKind::Block, strict));
                 self.expr(&f.object);
                 if let ForHead::Var(k @ (VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing), p, _) = &f.head {
                     // The names exist but cannot be used yet.
                     self.names(p, bind_of(*k));
                 }
                 self.close();
-                f.scope.set(self.open(ScopeKind::Block, strict));
+                f.scope.set(self.opened(ScopeKind::Block, strict));
                 match &f.head {
                     ForHead::Var(k, p, init) => {
                         self.opt(init);
@@ -577,7 +591,7 @@ impl Analyzer<'_> {
             Stmt::Try { block, param, handler, param_scope, finalizer } => {
                 self.block(block);
                 if let Some(h) = handler {
-                    param_scope.set(self.open(ScopeKind::Catch, strict));
+                    param_scope.set(self.opened(ScopeKind::Catch, strict));
                     if let Some(p) = param {
                         self.scope().simple_catch = matches!(p, Pat::Ident(..));
                         self.names(p, Bind::CatchParam);
@@ -590,7 +604,7 @@ impl Analyzer<'_> {
             }
             Stmt::Switch { on, cases, scope } => {
                 self.expr(on);
-                scope.set(self.open(ScopeKind::Switch, strict));
+                scope.set(self.opened(ScopeKind::Switch, strict));
                 for (test, body) in cases {
                     self.opt(test);
                     self.statements(body);
@@ -602,7 +616,7 @@ impl Analyzer<'_> {
             Stmt::With(e, b, scope) => {
                 self.expr(e);
                 let id = self.open(ScopeKind::With, strict);
-                scope.set(id);
+                scope.set(id + self.first);
                 self.scope().dynamic = true;
                 self.stmt(b);
                 self.close();
@@ -680,7 +694,7 @@ impl Analyzer<'_> {
     }
 
     fn class(&mut self, c: &Class) {
-        c.scope.set(self.open(ScopeKind::Class, true));
+        c.scope.set(self.opened(ScopeKind::Class, true));
         let id = self.cur;
         self.opt(&c.parent);
         for m in &c.members {

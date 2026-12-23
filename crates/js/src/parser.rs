@@ -6,7 +6,7 @@
 use crate::ast::*;
 use crate::atoms::{self as a, Atom, Atoms};
 use crate::lexer::{describe, LexResult, Lexer, SyntaxError, Tok, Token, P};
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 
 type R<T> = LexResult<T>;
@@ -57,6 +57,8 @@ pub struct Parser<'a> {
     privates: Vec<Privates>,
     /// Private names of the classes around an `eval` call.
     outer_privates: Vec<Atom>,
+    /// The code has been parsed before without errors.
+    known: bool,
     /// Where this function's last `yield` or `await` expression is, and the
     /// last use of `await` as a name.
     suspends: Option<u32>,
@@ -168,7 +170,10 @@ pub fn parse_program(src: Rc<str>, atoms: &mut Atoms, cx: Context, module: bool,
         name: None,
         params: Vec::new(),
         rest: None,
-        body,
+        body: RefCell::new(body),
+        body_at: 0,
+        dropped: Cell::new(false),
+            trimmed: Cell::new(false),
         kind: FuncKind::Normal,
         is_async: module,
         is_generator: false,
@@ -180,6 +185,25 @@ pub fn parse_program(src: Rc<str>, atoms: &mut Atoms, cx: Context, module: bool,
         body_scope: Cell::new(NO_SCOPE),
         code: OnceCell::new(),
     })
+}
+
+/// Parses the body of a function again after `drop_body`.
+pub fn parse_body(src: Rc<str>, atoms: &mut Atoms, f: &Func, module: bool) -> R<Vec<Stmt>> {
+    let cx = Context {
+        strict: f.strict,
+        in_func: true,
+        is_async: f.is_async,
+        is_generator: f.is_generator,
+        new_target: true,
+        super_prop: true,
+        super_call: true,
+        no_arguments: false,
+        no_await: false,
+    };
+    let mut p = Parser::at(src, atoms, cx, module, f.body_at as usize)?;
+    p.known = true;
+    p.no_using = false;
+    Ok(p.body(&[], false)?.0)
 }
 
 /// Parses the source that the `Function` constructor puts together.
@@ -201,7 +225,13 @@ pub fn parse_function(src: Rc<str>, atoms: &mut Atoms) -> R<Rc<Func>> {
 
 impl<'a> Parser<'a> {
     fn new(src: Rc<str>, atoms: &'a mut Atoms, cx: Context, module: bool) -> R<Parser<'a>> {
+        Parser::at(src, atoms, cx, module, 0)
+    }
+    fn at(src: Rc<str>, atoms: &'a mut Atoms, cx: Context, module: bool, pos: usize) -> R<Parser<'a>> {
         let mut lexer = Lexer::new(src);
+        if pos > 0 {
+            lexer.pos = pos;
+        }
         lexer.html_comments = !module;
         let tok = lexer.next(atoms)?;
         Ok(Parser {
@@ -218,6 +248,7 @@ impl<'a> Parser<'a> {
             cover: None,
             privates: Vec::new(),
             outer_privates: Vec::new(),
+            known: false,
             suspends: None,
             await_name: None,
             in_params: false,
@@ -452,6 +483,8 @@ impl<'a> Parser<'a> {
         // Arrow functions in static blocks may use `await` as a name.
         self.cx.no_await &= h.kind != FuncKind::Arrow;
         let body;
+        let after = self.prev_end;
+        let body_at = if braces && self.lexer.src[..after as usize].ends_with('{') { after } else { 0 };
         if braces {
             body = self.body(&params, rest.is_some())?.0;
         } else {
@@ -492,7 +525,10 @@ impl<'a> Parser<'a> {
             name: h.name,
             params,
             rest,
-            body,
+            body: RefCell::new(body),
+            body_at,
+            dropped: Cell::new(false),
+            trimmed: Cell::new(false),
             kind: h.kind,
             is_async: h.is_async,
             is_generator: h.is_generator,
@@ -1505,7 +1541,7 @@ impl<'a> Parser<'a> {
     fn use_private(&mut self, name: Atom, pos: u32) -> R<()> {
         if let Some(c) = self.privates.last_mut() {
             c.used.push((name, pos));
-        } else if !self.outer_privates.contains(&name) {
+        } else if !self.known && !self.outer_privates.contains(&name) {
             let m = format!("Private field '{}' must be declared in an enclosing class", self.atoms.get(name));
             return self.error(m, pos);
         }
@@ -1544,7 +1580,7 @@ impl<'a> Parser<'a> {
         // Names not declared here must belong to an outer class.
         let Some(mine) = self.privates.pop() else { return self.unexpected() };
         for (n, pos) in mine.used {
-            if mine.declared.iter().any(|d| d.0 == n) || self.outer_privates.contains(&n) {
+            if self.known || mine.declared.iter().any(|d| d.0 == n) || self.outer_privates.contains(&n) {
                 continue;
             }
             if base == 0 {

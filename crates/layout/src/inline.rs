@@ -889,7 +889,7 @@ impl Layouter<'_> {
             TextAlign::Start | TextAlign::Justify if style.text.rtl => x += free.max(0.0),
             _ => {}
         }
-        let overflows = style.text_overflow_ellipsis && style.clips() && free < -0.01;
+        let overflows = style.text_overflow_ellipsis && style.clips() && free < -0.05;
         let ellipsis = (space.clamped || overflows).then(|| {
             let dots = self.fonts.shape("\u{2026}", &style.text);
             (space.x + space.width - dots.width, dots)

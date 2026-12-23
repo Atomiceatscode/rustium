@@ -2,7 +2,7 @@
 
 use crate::atoms::Atom;
 use crate::code::Code;
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -157,7 +157,13 @@ pub struct Func {
     pub name: Option<Atom>,
     pub params: Vec<Elem>,
     pub rest: Option<Pat>,
-    pub body: Vec<Stmt>,
+    /// Empty while `dropped` is set.
+    pub body: RefCell<Vec<Stmt>>,
+    /// Where the body can be parsed again from, or 0.
+    pub body_at: u32,
+    pub dropped: Cell<bool>,
+    /// The functions inside have been seen by `Vm::trim`.
+    pub trimmed: Cell<bool>,
     pub kind: FuncKind,
     pub is_async: bool,
     pub is_generator: bool,
@@ -180,6 +186,12 @@ impl std::fmt::Debug for Func {
 }
 
 impl Func {
+    /// Frees the syntax tree of the body, if it can be made again.
+    pub fn drop_body(&self) {
+        if self.body_at != 0 && !self.dropped.replace(true) {
+            self.body.take();
+        }
+    }
     pub fn is_simple(&self) -> bool {
         self.rest.is_none() && self.params.iter().all(|p| p.init.is_none() && matches!(p.pat, Pat::Ident(..)))
     }

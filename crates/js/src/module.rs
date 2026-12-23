@@ -166,7 +166,7 @@ impl Vm {
         };
         let id = self.modules.len() as u32;
         let mut m = Module { url: source.url.clone(), ..Module::empty() };
-        for s in &func.body {
+        for s in func.body.borrow().iter() {
             match s {
                 Stmt::Import(d) => {
                     let r = m.phase_request(d.from, d.phase);

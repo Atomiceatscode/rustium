@@ -598,7 +598,7 @@ impl<'a> Compiler<'a> {
             self.completion = Some(r);
             self.program_start(tree.scope(id));
         }
-        self.hoist(&f.body);
+        self.hoist(&f.body.borrow());
         if self.part == Part::ModuleSetup {
             self.finish_return(None);
             return;
@@ -613,7 +613,7 @@ impl<'a> Compiler<'a> {
         if f.is_generator {
             self.emit(Op::StartGenerator);
         }
-        self.with_resources(&f.body);
+        self.with_resources(&f.body.borrow());
         let value = self.completion;
         self.finish_return(value);
     }
@@ -868,7 +868,7 @@ impl<'a> Compiler<'a> {
                 // The function exists already. Sloppy mode now also assigns it
                 // to the variable outside the block.
                 let name = f.name.unwrap_or(a::EMPTY);
-                if self.unit.tree.hoisted_functions.contains(&Rc::as_ptr(f)) {
+                if self.unit.tree.hoisted_functions.contains(&f.start) {
                     let t = self.temp();
                     self.load(name, t, false, None);
                     self.store_outside(name, t);
@@ -1971,7 +1971,7 @@ impl<'a> Compiler<'a> {
                     if let Some(f) = init {
                         self.closure(f, a::EMPTY, t + 1);
                         self.emit(Op::SetHome { f: t + 1, o });
-                        if matches!(&f.body[..], [Stmt::Return(Some(e))] if is_anonymous(e)) {
+                        if matches!(&f.body.borrow()[..], [Stmt::Return(Some(e))] if is_anonymous(e)) {
                             // It passes its name on to the function it returns.
                             self.emit(Op::SetName { f: t + 1, k: t, prefix: 0 });
                         }

@@ -8,11 +8,11 @@ use crate::heap::*;
 use crate::lexer::SyntaxError;
 use crate::module::Module;
 use crate::object::Prop;
-use crate::parser::{parse_function, parse_program, Context};
+use crate::parser::{parse_body, parse_function, parse_program, Context};
 use crate::regex::Regex;
-use crate::scope::{analyze, Bind, ScopeKind, ScopeTree};
+use crate::scope::{analyze, number_scopes, Bind, ScopeKind, ScopeTree};
 use crate::string::{FastMap, Str};
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
@@ -208,6 +208,8 @@ pub struct Vm {
     /// Scripts of the program itself, by where their text is.
     /// The private names of internal code, by where they are.
     pub(crate) private: HashMap<(usize, usize, usize, Atom), SymId>,
+    /// When unused syntax trees were last freed.
+    trimmed: std::time::Instant,
     internal: FastMap<usize, (Rc<Func>, Rc<Unit>, Rc<Code>)>,
     /// All realms if there are several. The current one's place holds nothing
     /// of value.
@@ -289,6 +291,7 @@ impl Vm {
             pc: 0,
             realm: 0,
             private: HashMap::new(),
+            trimmed: std::time::Instant::now(),
             internal: FastMap::default(),
             parked: Vec::new(),
             caller: 0,
@@ -488,6 +491,10 @@ impl Vm {
     }
 
     pub fn collect_garbage(&mut self) {
+        if self.trimmed.elapsed().as_secs() >= 5 || self.stress {
+            self.trim();
+            self.trimmed = std::time::Instant::now();
+        }
         let mut roots: Vec<Value> = self.stack[0..self.top].to_vec();
         let mut envs: Vec<EnvId> = self.tries.iter().map(|t| t.env).collect();
         for f in &self.frames {
@@ -726,7 +733,7 @@ impl Vm {
         let (func, unit) = (c.func.clone(), c.unit.clone());
         let code = match func.code.get() {
             Some(c) => c.clone(),
-            None => match compile(&func, &unit, &mut self.heap.atoms, Part::Function) {
+            None => match self.compile_function(&func, &unit) {
                 Ok(code) => func.code.get_or_init(|| Rc::new(code)).clone(),
                 Err(e) => return Err(self.syntax_error(e)),
             },
@@ -735,6 +742,40 @@ impl Vm {
             c.code = Some(code.clone());
         }
         Ok(code)
+    }
+
+    /// Compiles a function. After that its syntax tree is of no more use.
+    fn compile_function(&mut self, func: &Rc<Func>, unit: &Rc<Unit>) -> Result<Code, String> {
+        if func.dropped.get() {
+            let body = parse_body(unit.source.text.clone(), &mut self.heap.atoms, func, unit.module.is_some());
+            let body = body.map_err(|e| e.message)?;
+            number_scopes(func, &body, &self.heap.atoms);
+            func.body.replace(body);
+            func.dropped.set(false);
+        }
+        let code = compile(func, unit, &mut self.heap.atoms, Part::Function);
+        func.drop_body();
+        code
+    }
+
+    /// Frees the syntax trees of functions that nobody has called so far,
+    /// which are most of those on a page. They are parsed again if needed.
+    fn trim(&mut self) {
+        let mut todo: Vec<Rc<Func>> = Vec::new();
+        for o in &self.heap.objs {
+            if let Kind::Closure(c) = &o.kind {
+                todo.push(c.func.clone());
+                todo.extend(c.code.iter().flat_map(|c| c.funcs.iter().map(|f| f.0.clone())));
+            }
+        }
+        while let Some(f) = todo.pop() {
+            match f.code.get() {
+                // Its own functions have been looked at if the flag is set.
+                Some(c) if !f.trimmed.replace(true) => todo.extend(c.funcs.iter().map(|f| f.0.clone())),
+                Some(_) => {}
+                None => f.drop_body(),
+            }
+        }
     }
 
     /// Pushes a frame for the closure whose callee, `this` and arguments are
@@ -1761,7 +1802,10 @@ fn empty_program(body: Vec<Stmt>) -> Func {
         name: None,
         params: Vec::new(),
         rest: None,
-        body,
+        body: RefCell::new(body),
+        body_at: 0,
+        dropped: Cell::new(false),
+        trimmed: Cell::new(false),
         kind: FuncKind::Normal,
         is_async: false,
         is_generator: false,
