@@ -24,7 +24,7 @@ The goal is to do everything Chromium does. That is a very large goal, so the or
 - [ ] Separate, sandboxed processes
 - [ ] Pages off the window's thread
 - [ ] A faster JavaScript engine: inline caches, then a compiler to machine code
-- [ ] WebAssembly
+- [ ] A compiler to machine code for WebAssembly, and its modules in `import`
 - [ ] GPU rendering, WebGL and WebGPU
 - [ ] Developer tools
 - [ ] Accessibility tree
@@ -41,6 +41,7 @@ The goal is to do everything Chromium does. That is a very large goal, so the or
 - [x] SVG patterns, markers, masks, clip paths and filters
 - [x] CSS filters, blending, 3D transforms and container queries
 - [x] Styling only what a change affects
+- [x] WebAssembly, interpreted, with its JavaScript interface
 - [x] Streams, compression and Web Cryptography
 - [x] Every encoding of the Encoding standard
 - [x] HTTP/2 and a cache in memory

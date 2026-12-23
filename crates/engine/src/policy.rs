@@ -424,12 +424,20 @@ pub(crate) fn allows_inline(csp: &[Arc<Csp>], out: &Violations, what: Inline, as
 }
 /// Whether text may become code. If not, gives the policy that forbids it.
 pub(crate) fn allows_eval(csp: &[Arc<Csp>], out: &Violations, text: &str) -> Result<(), String> {
+    let trusted = trusted_state(csp) == 2;
+    allows_making(csp, out, "eval", text, &|w| w("'unsafe-eval'") || trusted && w("'trusted-types-eval'"))
+}
+/// The same for WebAssembly.
+pub(crate) fn allows_wasm(csp: &[Arc<Csp>], out: &Violations) -> Result<(), String> {
+    allows_making(csp, out, "wasm-eval", "", &|w| w("'unsafe-eval'") || w("'wasm-unsafe-eval'"))
+}
+fn allows_making(csp: &[Arc<Csp>], out: &Violations, what: &str, text: &str, fine: &dyn Fn(&dyn Fn(&str) -> bool) -> bool) -> Result<(), String> {
     let mut r = Ok(());
     for c in csp {
         let Some(list) = c.first(&["script-src", "default-src"]) else { continue };
         let word = |w: &str| list.iter().any(|s| s.eq_ignore_ascii_case(w));
-        if !word("'unsafe-eval'") && !(word("'trusted-types-eval'") && trusted_state(csp) == 2) {
-            let v = c.violation("script-src", "eval".into(), list, text, None);
+        if !fine(&word) {
+            let v = c.violation("script-src", what.into(), list, text, None);
             out.lock().unwrap_or_else(|e| e.into_inner()).push(v);
             if !c.report_only && r.is_ok() {
                 r = Err(c.text.clone());

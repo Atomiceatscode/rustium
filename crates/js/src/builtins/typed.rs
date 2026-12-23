@@ -257,7 +257,7 @@ impl Vm {
 
     pub fn new_buffer(&mut self, data: Vec<u8>) -> ObjId {
         self.heap.allocated += data.len();
-        self.new_kind(P::ArrayBuffer, Kind::Buffer(Box::new(Buffer { data: Some(data), max: None, shared: false, fixed: false })))
+        self.new_kind(P::ArrayBuffer, Kind::Buffer(Box::new(Buffer { data: Some(data), max: None, shared: false, fixed: false, pinned: false })))
     }
     /// A typed array over a whole buffer.
     pub fn new_typed_array(&mut self, ty: ElemType, buffer: ObjId) -> ObjId {
@@ -351,7 +351,7 @@ fn new_buffer(vm: &mut Vm, args: &[Value], shared: bool) -> Res {
         return Err(vm.range_error("Array buffer allocation failed"));
     }
     let data = vm.allocate(n)?;
-    let b = Buffer { data: Some(data), max: max.map(|m| m as usize), shared, fixed: false };
+    let b = Buffer { data: Some(data), max: max.map(|m| m as usize), shared, fixed: false, pinned: false };
     Ok(Value::Obj(vm.new_with(Some(p), Kind::Buffer(Box::new(b)))))
 }
 
@@ -415,6 +415,9 @@ fn resize(vm: &mut Vm, this: Value, args: &[Value], shared: bool) -> Res {
     if n > max as f64 || shared && n < old as f64 {
         return Err(vm.range_error(format!("ArrayBuffer.prototype.{name}: Invalid length parameter")));
     }
+    if vm.buffer(o).is_some_and(|b| b.pinned) && (n < old as f64 || n % 65536.0 != 0.0) {
+        return Err(vm.range_error(format!("ArrayBuffer.prototype.{name}: The memory can only grow by whole pages")));
+    }
     vm.heap.allocated += (n as usize).saturating_sub(old);
     if let Some(d) = vm.bytes_mut(o) {
         d.resize(n as usize, 0);
@@ -429,6 +432,9 @@ fn transfer(vm: &mut Vm, this: Value, args: &[Value], fixed: bool, immutable: bo
     if vm.buffer(o).is_some_and(|b| b.fixed) {
         return Err(vm.type_error("Cannot transfer an immutable ArrayBuffer"));
     }
+    if vm.buffer(o).is_some_and(|b| b.pinned) {
+        return Err(vm.type_error("Cannot perform ArrayBuffer.prototype.transfer on a WebAssembly memory"));
+    }
     let n = n.unwrap_or(old as f64);
     let max = vm.buffer(o).and_then(|b| b.max).filter(|_| !fixed);
     if n > MAX_BYTES || max.is_some_and(|m| n > m as f64) {
@@ -436,7 +442,7 @@ fn transfer(vm: &mut Vm, this: Value, args: &[Value], fixed: bool, immutable: bo
     }
     let mut data = vm.buffer_mut(o).and_then(|b| b.data.take()).unwrap_or_default();
     data.resize(n as usize, 0);
-    let b = Buffer { data: Some(data), max, shared: false, fixed: immutable };
+    let b = Buffer { data: Some(data), max, shared: false, fixed: immutable, pinned: false };
     Ok(Value::Obj(vm.new_kind(P::ArrayBuffer, Kind::Buffer(Box::new(b)))))
 }
 
@@ -630,7 +636,7 @@ fn allocate_elements(vm: &mut Vm, ty: ElemType, n: f64) -> Res<ObjId> {
         return Err(vm.range_error(format!("Invalid typed array length: {}", number::to_string(n))));
     }
     let data = vm.allocate(n * ty.size() as f64)?;
-    Ok(vm.new_kind(P::ArrayBuffer, Kind::Buffer(Box::new(Buffer { data: Some(data), max: None, shared: false, fixed: false }))))
+    Ok(vm.new_kind(P::ArrayBuffer, Kind::Buffer(Box::new(Buffer { data: Some(data), max: None, shared: false, fixed: false, pinned: false }))))
 }
 
 /// Copies elements between typed arrays of the same content type.

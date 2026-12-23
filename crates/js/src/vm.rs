@@ -43,6 +43,7 @@ intrinsics! {
     PromiseCtor, ArrayCtor, RegExpCtor, SymbolCtor, ArrayBufferCtor, TypedArrayCtor, Eval, ArrayValues, ArrayIteratorNext,
     GeneratorNext, PromiseThen, PromiseResolve, FunctionHasInstance, ThrowTypeError, RegExpExec, ObjectToString,
     MapIteratorNext, SetIteratorNext,
+    CompileError, LinkError, RuntimeError, SuspendError, WasmSuspending, WasmModule, WasmInstance, WasmMemory, WasmTable, WasmGlobal, WasmTag, WasmException, WasmJsTag,
     DisposableStack, AsyncDisposableStack,
 }
 
@@ -122,6 +123,8 @@ pub struct Hooks {
     pub probes: Option<fn(&Vm, u32, &mut Vec<ObjId>)>,
     /// Called after a collection, with the realms that are gone.
     pub swept: Option<fn(&mut Vm, &[u32])>,
+    /// Whether WebAssembly may be compiled. Gives why not.
+    pub wasm: Option<fn(&mut Vm) -> Option<String>>,
     /// Called now and then by long running code. False stops it.
     pub tick: Option<fn(&mut Vm) -> bool>,
     /// The realm that a native function should run in because of its `this`,
@@ -278,6 +281,7 @@ pub struct Vm {
     pub(crate) regexp_proto_shape: ShapeId,
     pub(crate) regex_cache: FastMap<(Str, Str), Rc<Regex>>,
     pub hooks: Hooks,
+    pub(crate) wasm: crate::wasm::State,
     /// Belongs to the embedder.
     pub host: Option<Box<dyn std::any::Any>>,
     pub(crate) ticks: u32,
@@ -344,6 +348,7 @@ impl Vm {
             regexp_proto_shape: null,
             regex_cache: FastMap::default(),
             hooks: Hooks::default(),
+            wasm: Default::default(),
             host: None,
             ticks: TICKS,
             stack_limit: 0,
@@ -369,7 +374,7 @@ impl Vm {
         }
         Ok(())
     }
-    fn stack_overflow(&mut self) -> Value {
+    pub(crate) fn stack_overflow(&mut self) -> Value {
         self.range_error("Maximum call stack size exceeded")
     }
 
@@ -566,6 +571,7 @@ impl Vm {
                 roots.append(&mut own);
             }
         }
+        self.wasm.roots(&self.heap, &mut roots);
         roots.extend(&self.permanent);
         roots.extend(self.handles.iter().flatten());
         roots.extend(&self.uncaught);

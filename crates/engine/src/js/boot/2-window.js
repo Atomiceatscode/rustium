@@ -40,7 +40,10 @@ function pack(value, transfer = [], how = "'structuredClone' on 'Window'") {
     const kind = N.kind(v);
     if ((kind === 'object' || kind === 'error') && Object.getPrototypeOf(v) !== Object.prototype || kind === 'platform' || kind === 'proxy') {
       const i = copied.findIndex((c) => c.is(v));
-      if (i >= 0) { seen.set(v, seen.size); out.push(HOSTED, copied[i].name); copied[i].write(v, put); return; }
+      if (i >= 0) {
+        // Modules are for those who are there, not for later.
+        if (copied[i].name === 'WebAssembly.Module' && !/structuredClone|postMessage/.test(how)) throw refuse('A WebAssembly.Module can not be serialized for storage.');
+        seen.set(v, seen.size); out.push(HOSTED, copied[i].name); copied[i].write(v, put); return; }
       if (kind === 'platform' || kind === 'object' && isPlatform(v)) {
         const m = movable.find((m) => m.is(v));
         throw m ? refuse(`${/^[AO]/.test(m.name) ? 'An' : 'A'} ${m.name} could not be cloned because it was not transferred.`) : cloneError(described(v));
@@ -149,6 +152,14 @@ copies('File', (v) => v instanceof File, (f, put) => { put(f.type); put(f.name);
   (get) => { const type = get(), name = get(), lastModified = get(); return new File([get.raw()], name, { type, lastModified }); });
 copies('FileList', (v) => v instanceof FileList, (l, put) => put([...l]), (get) => newFileList(get()));
 copies('DOMException', (v) => v instanceof DOMException, (e, put) => { put(e.message); put(e.name); put(`${e.stack}`); }, (get) => { const e = new DOMException(get(), get()); hide(e, 'stack', get()); return e; });
+
+/** Documents and workers that could share memory. */
+const agents = () => (global.SharedWorkerGlobalScope || global.ServiceWorkerGlobalScope ? 'shared ' : '') + N.originKey();
+copies('WebAssembly.Module', (v) => N.wasmBytes(v) !== null, (m, put) => { put.raw(agents()); put.raw(N.wasmBytes(m)); }, (get) => {
+  const [from, bytes] = [get.raw(), get.raw()], here = agents(), [a, b] = [from, here].map((s) => s.replace('shared ', ''));
+  if (from !== here && ((a === from) !== (b === here) || !N.sameSite(a, b))) throw error('DataCloneError', 'A WebAssembly.Module can only be sent to the same agent cluster.');
+  return N.wasmCompile(bytes, undefined, 'WebAssembly.Module()');
+});
 
 /** What handles the messages of a port or worker, by the number of its port. */
 const mail = new Map();

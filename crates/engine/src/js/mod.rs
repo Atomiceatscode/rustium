@@ -750,6 +750,16 @@ pub(crate) fn install(vm: &mut Vm) {
             Err(p) => Err(vm.make_error(P::EvalError, format!("Refused to evaluate a string as JavaScript because 'unsafe-eval' is not an allowed source of script in the following Content Security Policy directive: \"{p}\"."))),
         }
     });
+    vm.hooks.wasm = Some(|vm| {
+        let c = core(vm);
+        if c.rules.csp.is_empty() {
+            return None;
+        }
+        let r = crate::policy::allows_wasm(&c.rules.csp, &c.violations);
+        let at = vm.position();
+        core(vm).tell_violations(at);
+        r.err().map(|p| format!("Refused to compile or instantiate WebAssembly module because neither 'wasm-eval' nor 'unsafe-eval' is an allowed source of script in the following Content Security Policy directive: \"{p}\""))
+    });
     vm.hooks.import_meta = Some(script::import_meta);
     // Exceptions keep what they are in other realms.
     let known = vm.parked.first().and_then(|r| r.host.as_ref()?.downcast_ref::<Core>());

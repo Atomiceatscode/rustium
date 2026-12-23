@@ -19,3 +19,4 @@ pub mod regex;
 pub mod scope;
 pub mod string;
 pub mod vm;
+pub mod wasm;

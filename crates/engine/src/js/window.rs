@@ -852,6 +852,7 @@ fn kind(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
         Kind::Platform(_) | Kind::Host(_) => "platform",
         Kind::Ordinary | Kind::Arguments { .. } => "object",
         Kind::Proxy { .. } => "proxy",
+        Kind::Wasm(_) => "platform",
         _ => "other",
     };
     string(vm, k)
@@ -1275,6 +1276,19 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             Ok(Value::Undefined)
         }),
         M::Fn("kind", 1, kind),
+        // Compiles a WebAssembly module: bytes, options, and who asks.
+        M::Fn("wasmCompile", 3, |vm, _, args| {
+            let bytes = vm.view_bytes(arg(args, 0)).unwrap_or_default();
+            let what = text(vm, args, 2)?;
+            rustium_js::wasm::compile_module(vm, bytes, arg(args, 1), &what)
+        }),
+        // The bytes of a module.
+        M::Fn("wasmBytes", 1, |vm, _, args| {
+            Ok(match rustium_js::wasm::module_bytes(vm, arg(args, 0)) {
+                Some(b) => Value::Obj(vm.new_buffer(b.to_vec())),
+                None => Value::Null,
+            })
+        }),
         // The primitive inside an object.
         M::Fn("unbox", 1, |vm, _, args| {
             let Some(o) = arg(args, 0).as_obj() else { return Ok(arg(args, 0)) };

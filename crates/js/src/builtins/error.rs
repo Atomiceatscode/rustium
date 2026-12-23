@@ -117,7 +117,7 @@ fn options(vm: &mut Vm, o: ObjId, v: Value) -> Res<()> {
     Ok(())
 }
 
-fn error(vm: &mut Vm, args: &[Value], p: P) -> Res {
+pub(crate) fn error(vm: &mut Vm, args: &[Value], p: P) -> Res {
     let o = create(vm, arg(args, 0), p)?;
     options(vm, o, arg(args, 1))?;
     Ok(Value::Obj(o))

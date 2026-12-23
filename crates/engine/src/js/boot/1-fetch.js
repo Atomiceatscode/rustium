@@ -497,6 +497,24 @@ class Response {
 }
 extend(Response.prototype, bodyMembers);
 expose('Response', Response);
+/** The module in a response, or in what a promise for one gives. */
+async function streamed(source, options, how) {
+  const r = await source, fail = (why) => { throw new TypeError(`Failed to execute '${how}' on 'WebAssembly': ${why}`); };
+  if (!bodies.has(r) || !(r instanceof Response)) fail('An argument must be provided, which must be a Response or Promise<Response> object');
+  if (!['basic', 'cors', 'default'].includes(r.type)) fail('Response is of a type that cannot be read');
+  if (!r.ok) fail('HTTP status code is not ok');
+  if ((r.headers.get('content-type') ?? '').toLowerCase() !== 'application/wasm') fail("Incorrect response MIME type. Expected 'application/wasm'.");
+  return N.wasmCompile(await readAll(r), options, `WebAssembly.${how}()`);
+}
+const { WebAssembly: wasm } = global, readAll = (r) => Reflect.apply(bodyMembers.arrayBuffer, r, []), makeInstance = wasm.instantiate;
+extend(wasm, {
+  compileStreaming(source, options = undefined) { return streamed(source, options, 'compileStreaming'); },
+  async instantiateStreaming(source, importObject = undefined, options = undefined) {
+    if (importObject !== undefined && (typeof importObject !== 'object' && typeof importObject !== 'function' || importObject === null)) throw new TypeError("Failed to execute 'instantiateStreaming' on 'WebAssembly': The provided value is not of type 'object'.");
+    const module = await streamed(source, options, 'instantiateStreaming');
+    return { module, instance: await makeInstance(module, importObject) };
+  },
+});
 
 const EXPOSED = new Set(['cache-control', 'content-language', 'content-length', 'content-type', 'expires', 'last-modified', 'pragma']);
 /** What other sites have allowed, and until when. */

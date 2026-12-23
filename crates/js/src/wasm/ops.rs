@@ -1,0 +1,393 @@
+//! The instructions of the interpreter.
+
+use super::types::Val::{self, *};
+
+/// An instruction: what it does, usually to register `a` with registers `b`
+/// and `c` and a constant.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct Ins {
+    pub op: Op,
+    pub a: u16,
+    pub b: u16,
+    pub c: u16,
+    pub imm: u64,
+}
+
+/// `I` at the end stands for a second operand that is a constant. Comparisons
+/// that start with `Br` jump if they are true.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u16)]
+pub enum Op {
+    // Control.
+    Unreachable, Tick, Br, BrIf, BrIfNot, BrNull, BrNonNull, BrTable, Ret, Call, CallOuter, CallTable, CallRef,
+    TailCall, TailCallTable, TailCallRef, Throw, ThrowRef,
+    // Values.
+    Const, Mov, Mov2, Select, Select2, GlobalGet, GlobalGet2, GlobalSet, GlobalSet2,
+    // Memory.
+    UseMemory, AddOffset, Load8, Load8S32, Load8S64, Load16, Load16S32, Load16S64, Load32, Load32S64, Load64, Store8,
+    Store16, Store32, Store64, MemorySize, MemoryGrow, MemoryFill, MemoryCopy, MemoryInit, DataDrop,
+    // Tables and references.
+    TableGet, TableSet, TableSize, TableGrow, TableFill, TableCopy, TableInit, ElemDrop, RefFunc, RefIsNull, RefEq,
+    RefAsNonNull, RefTest, RefCast, AnyFromExtern, ExternFromAny, I31New, I31GetS, I31GetU,
+    // Structs and arrays.
+    StructNew, StructDefault, StructGet, StructSet, ArrayNew, ArrayDefault, ArrayFixed, ArrayData, ArrayElem,
+    ArrayGet, ArraySet, ArrayLen, ArrayFill, ArrayCopy, ArrayInitData, ArrayInitElem,
+    // Integers of 32 bits.
+    Add32, Sub32, Mul32, And32, Or32, Xor32, Shl32, ShrS32, ShrU32, Rotl32, Rotr32, Add32I, Sub32I, Mul32I, And32I,
+    Or32I, Xor32I, Shl32I, ShrS32I, ShrU32I, Rotl32I, Rotr32I, DivS32, DivU32, RemS32, RemU32, Clz32, Ctz32,
+    Popcnt32, Eq32, Ne32, LtS32, LtU32, GtS32, GtU32, LeS32, LeU32, GeS32, GeU32, Eq32I, Ne32I, LtS32I, LtU32I,
+    GtS32I, GtU32I, LeS32I, LeU32I, GeS32I, GeU32I, BrEq32, BrNe32, BrLtS32, BrLtU32, BrGtS32, BrGtU32, BrLeS32,
+    BrLeU32, BrGeS32, BrGeU32, BrEq32I, BrNe32I, BrLtS32I, BrLtU32I, BrGtS32I, BrGtU32I, BrLeS32I, BrLeU32I,
+    BrGeS32I, BrGeU32I,
+    // Integers of 64 bits.
+    Add64, Sub64, Mul64, And64, Or64, Xor64, Shl64, ShrS64, ShrU64, Rotl64, Rotr64, Add64I, Sub64I, Mul64I, And64I,
+    Or64I, Xor64I, Shl64I, ShrS64I, ShrU64I, Rotl64I, Rotr64I, DivS64, DivU64, RemS64, RemU64, Clz64, Ctz64,
+    Popcnt64, Eq64, Ne64, LtS64, LtU64, GtS64, GtU64, LeS64, LeU64, GeS64, GeU64, Eq64I, Ne64I, LtS64I, LtU64I,
+    GtS64I, GtU64I, LeS64I, LeU64I, GeS64I, GeU64I, BrEq64, BrNe64, BrLtS64, BrLtU64, BrGtS64, BrGtU64, BrLeS64,
+    BrLeU64, BrGeS64, BrGeU64, BrEq64I, BrNe64I, BrLtS64I, BrLtU64I, BrGtS64I, BrGtU64I, BrLeS64I, BrLeU64I,
+    BrGeS64I, BrGeU64I,
+    // Numbers of 32 bits.
+    FAdd32, FSub32, FMul32, FDiv32, FMin32, FMax32, FCopySign32, FEq32, FNe32, FLt32, FGt32, FLe32, FGe32, FAbs32,
+    FNeg32, FCeil32, FFloor32, FTrunc32, FNearest32, FSqrt32,
+    // Numbers of 64 bits.
+    FAdd64, FSub64, FMul64, FDiv64, FMin64, FMax64, FCopySign64, FEq64, FNe64, FLt64, FGt64, FLe64, FGe64, FAbs64,
+    FNeg64, FCeil64, FFloor64, FTrunc64, FNearest64, FSqrt64,
+    // Conversions.
+    Wrap, TruncF32S32, TruncF32U32, TruncF64S32, TruncF64U32, Extend32, TruncF32S64, TruncF32U64, TruncF64S64,
+    TruncF64U64, SatF32S32, SatF32U32, SatF64S32, SatF64U32, SatF32S64, SatF32U64, SatF64S64, SatF64U64, F32FromS32,
+    F32FromU32, F32FromS64, F32FromU64, Demote, F64FromS32, F64FromU32, F64FromS64, F64FromU64, Promote, Extend8To32,
+    Extend16To32, Extend8To64, Extend16To64,
+    // Vectors and atomics.
+    Vector, Shuffle, VectorShift, Splat, VectorTest, Extract, Replace, VectorLoad, Load128, Store128, LoadLane,
+    StoreLane, AtomicAddress, Atomic, Notify, Wait,
+}
+
+impl Op {
+    /// The jump that takes the place of a comparison.
+    pub fn branch(self) -> Option<Op> {
+        match self {
+            Op::Eq32 => Some(Op::BrEq32),
+            Op::Ne32 => Some(Op::BrNe32),
+            Op::LtS32 => Some(Op::BrLtS32),
+            Op::LtU32 => Some(Op::BrLtU32),
+            Op::GtS32 => Some(Op::BrGtS32),
+            Op::GtU32 => Some(Op::BrGtU32),
+            Op::LeS32 => Some(Op::BrLeS32),
+            Op::LeU32 => Some(Op::BrLeU32),
+            Op::GeS32 => Some(Op::BrGeS32),
+            Op::GeU32 => Some(Op::BrGeU32),
+            Op::Eq32I => Some(Op::BrEq32I),
+            Op::Ne32I => Some(Op::BrNe32I),
+            Op::LtS32I => Some(Op::BrLtS32I),
+            Op::LtU32I => Some(Op::BrLtU32I),
+            Op::GtS32I => Some(Op::BrGtS32I),
+            Op::GtU32I => Some(Op::BrGtU32I),
+            Op::LeS32I => Some(Op::BrLeS32I),
+            Op::LeU32I => Some(Op::BrLeU32I),
+            Op::GeS32I => Some(Op::BrGeS32I),
+            Op::GeU32I => Some(Op::BrGeU32I),
+            Op::Eq64 => Some(Op::BrEq64),
+            Op::Ne64 => Some(Op::BrNe64),
+            Op::LtS64 => Some(Op::BrLtS64),
+            Op::LtU64 => Some(Op::BrLtU64),
+            Op::GtS64 => Some(Op::BrGtS64),
+            Op::GtU64 => Some(Op::BrGtU64),
+            Op::LeS64 => Some(Op::BrLeS64),
+            Op::LeU64 => Some(Op::BrLeU64),
+            Op::GeS64 => Some(Op::BrGeS64),
+            Op::GeU64 => Some(Op::BrGeU64),
+            Op::Eq64I => Some(Op::BrEq64I),
+            Op::Ne64I => Some(Op::BrNe64I),
+            Op::LtS64I => Some(Op::BrLtS64I),
+            Op::LtU64I => Some(Op::BrLtU64I),
+            Op::GtS64I => Some(Op::BrGtS64I),
+            Op::GtU64I => Some(Op::BrGtU64I),
+            Op::LeS64I => Some(Op::BrLeS64I),
+            Op::LeU64I => Some(Op::BrLeU64I),
+            Op::GeS64I => Some(Op::BrGeS64I),
+            Op::GeU64I => Some(Op::BrGeU64I),
+            _ => None,
+        }
+    }
+    /// The jump that happens when this one does not.
+    pub fn opposite(self) -> Option<Op> {
+        match self {
+            Op::BrEq32 => Some(Op::BrNe32),
+            Op::BrNe32 => Some(Op::BrEq32),
+            Op::BrLtS32 => Some(Op::BrGeS32),
+            Op::BrLtU32 => Some(Op::BrGeU32),
+            Op::BrGtS32 => Some(Op::BrLeS32),
+            Op::BrGtU32 => Some(Op::BrLeU32),
+            Op::BrLeS32 => Some(Op::BrGtS32),
+            Op::BrLeU32 => Some(Op::BrGtU32),
+            Op::BrGeS32 => Some(Op::BrLtS32),
+            Op::BrGeU32 => Some(Op::BrLtU32),
+            Op::BrEq32I => Some(Op::BrNe32I),
+            Op::BrNe32I => Some(Op::BrEq32I),
+            Op::BrLtS32I => Some(Op::BrGeS32I),
+            Op::BrLtU32I => Some(Op::BrGeU32I),
+            Op::BrGtS32I => Some(Op::BrLeS32I),
+            Op::BrGtU32I => Some(Op::BrLeU32I),
+            Op::BrLeS32I => Some(Op::BrGtS32I),
+            Op::BrLeU32I => Some(Op::BrGtU32I),
+            Op::BrGeS32I => Some(Op::BrLtS32I),
+            Op::BrGeU32I => Some(Op::BrLtU32I),
+            Op::BrEq64 => Some(Op::BrNe64),
+            Op::BrNe64 => Some(Op::BrEq64),
+            Op::BrLtS64 => Some(Op::BrGeS64),
+            Op::BrLtU64 => Some(Op::BrGeU64),
+            Op::BrGtS64 => Some(Op::BrLeS64),
+            Op::BrGtU64 => Some(Op::BrLeU64),
+            Op::BrLeS64 => Some(Op::BrGtS64),
+            Op::BrLeU64 => Some(Op::BrGtU64),
+            Op::BrGeS64 => Some(Op::BrLtS64),
+            Op::BrGeU64 => Some(Op::BrLtU64),
+            Op::BrEq64I => Some(Op::BrNe64I),
+            Op::BrNe64I => Some(Op::BrEq64I),
+            Op::BrLtS64I => Some(Op::BrGeS64I),
+            Op::BrLtU64I => Some(Op::BrGeU64I),
+            Op::BrGtS64I => Some(Op::BrLeS64I),
+            Op::BrGtU64I => Some(Op::BrLeU64I),
+            Op::BrLeS64I => Some(Op::BrGtS64I),
+            Op::BrLeU64I => Some(Op::BrGtU64I),
+            Op::BrGeS64I => Some(Op::BrLtS64I),
+            Op::BrGeU64I => Some(Op::BrLtU64I),
+            _ => None,
+        }
+    }
+    /// The same with the operands the other way around.
+    pub fn swapped(self) -> Option<Op> {
+        match self {
+            Op::Eq32 => Some(Op::Eq32),
+            Op::Ne32 => Some(Op::Ne32),
+            Op::LtS32 => Some(Op::GtS32),
+            Op::LtU32 => Some(Op::GtU32),
+            Op::GtS32 => Some(Op::LtS32),
+            Op::GtU32 => Some(Op::LtU32),
+            Op::LeS32 => Some(Op::GeS32),
+            Op::LeU32 => Some(Op::GeU32),
+            Op::GeS32 => Some(Op::LeS32),
+            Op::GeU32 => Some(Op::LeU32),
+            Op::Eq64 => Some(Op::Eq64),
+            Op::Ne64 => Some(Op::Ne64),
+            Op::LtS64 => Some(Op::GtS64),
+            Op::LtU64 => Some(Op::GtU64),
+            Op::GtS64 => Some(Op::LtS64),
+            Op::GtU64 => Some(Op::LtU64),
+            Op::LeS64 => Some(Op::GeS64),
+            Op::LeU64 => Some(Op::GeU64),
+            Op::GeS64 => Some(Op::LeS64),
+            Op::GeU64 => Some(Op::LeU64),
+            Op::Add32 => Some(Op::Add32),
+            Op::Mul32 => Some(Op::Mul32),
+            Op::And32 => Some(Op::And32),
+            Op::Or32 => Some(Op::Or32),
+            Op::Xor32 => Some(Op::Xor32),
+            Op::Add64 => Some(Op::Add64),
+            Op::Mul64 => Some(Op::Mul64),
+            Op::And64 => Some(Op::And64),
+            Op::Or64 => Some(Op::Or64),
+            Op::Xor64 => Some(Op::Xor64),
+            _ => None,
+        }
+    }
+    /// The same with a constant for the second operand.
+    pub fn with_const(self) -> Option<Op> {
+        match self {
+            Op::Eq32 => Some(Op::Eq32I),
+            Op::Ne32 => Some(Op::Ne32I),
+            Op::LtS32 => Some(Op::LtS32I),
+            Op::LtU32 => Some(Op::LtU32I),
+            Op::GtS32 => Some(Op::GtS32I),
+            Op::GtU32 => Some(Op::GtU32I),
+            Op::LeS32 => Some(Op::LeS32I),
+            Op::LeU32 => Some(Op::LeU32I),
+            Op::GeS32 => Some(Op::GeS32I),
+            Op::GeU32 => Some(Op::GeU32I),
+            Op::Add32 => Some(Op::Add32I),
+            Op::Sub32 => Some(Op::Sub32I),
+            Op::Mul32 => Some(Op::Mul32I),
+            Op::And32 => Some(Op::And32I),
+            Op::Or32 => Some(Op::Or32I),
+            Op::Xor32 => Some(Op::Xor32I),
+            Op::Shl32 => Some(Op::Shl32I),
+            Op::ShrS32 => Some(Op::ShrS32I),
+            Op::ShrU32 => Some(Op::ShrU32I),
+            Op::Rotl32 => Some(Op::Rotl32I),
+            Op::Rotr32 => Some(Op::Rotr32I),
+            Op::Eq64 => Some(Op::Eq64I),
+            Op::Ne64 => Some(Op::Ne64I),
+            Op::LtS64 => Some(Op::LtS64I),
+            Op::LtU64 => Some(Op::LtU64I),
+            Op::GtS64 => Some(Op::GtS64I),
+            Op::GtU64 => Some(Op::GtU64I),
+            Op::LeS64 => Some(Op::LeS64I),
+            Op::LeU64 => Some(Op::LeU64I),
+            Op::GeS64 => Some(Op::GeS64I),
+            Op::GeU64 => Some(Op::GeU64I),
+            Op::Add64 => Some(Op::Add64I),
+            Op::Sub64 => Some(Op::Sub64I),
+            Op::Mul64 => Some(Op::Mul64I),
+            Op::And64 => Some(Op::And64I),
+            Op::Or64 => Some(Op::Or64I),
+            Op::Xor64 => Some(Op::Xor64I),
+            Op::Shl64 => Some(Op::Shl64I),
+            Op::ShrS64 => Some(Op::ShrS64I),
+            Op::ShrU64 => Some(Op::ShrU64I),
+            Op::Rotl64 => Some(Op::Rotl64I),
+            Op::Rotr64 => Some(Op::Rotr64I),
+            _ => None,
+        }
+    }
+    /// Whether a comparison or jump compares with a constant.
+    pub fn has_const(self) -> bool {
+        matches!(
+            self,
+            Op::Eq32I | Op::BrEq32I | Op::Ne32I | Op::BrNe32I | Op::LtS32I | Op::BrLtS32I | Op::LtU32I
+                | Op::BrLtU32I | Op::GtS32I | Op::BrGtS32I | Op::GtU32I | Op::BrGtU32I | Op::LeS32I | Op::BrLeS32I
+                | Op::LeU32I | Op::BrLeU32I | Op::GeS32I | Op::BrGeS32I | Op::GeU32I | Op::BrGeU32I | Op::Eq64I
+                | Op::BrEq64I | Op::Ne64I | Op::BrNe64I | Op::LtS64I | Op::BrLtS64I | Op::LtU64I | Op::BrLtU64I
+                | Op::GtS64I | Op::BrGtS64I | Op::GtU64I | Op::BrGtU64I | Op::LeS64I | Op::BrLeS64I | Op::LeU64I
+                | Op::BrLeU64I | Op::GeS64I | Op::BrGeS64I | Op::GeU64I | Op::BrGeU64I
+        )
+    }
+    /// Whether it compares 32 bits with a constant.
+    pub fn is_narrow(self) -> bool {
+        matches!(
+            self,
+            Op::Eq32I | Op::BrEq32I | Op::Ne32I | Op::BrNe32I | Op::LtS32I | Op::BrLtS32I | Op::LtU32I
+                | Op::BrLtU32I | Op::GtS32I | Op::BrGtS32I | Op::GtU32I | Op::BrGtU32I | Op::LeS32I | Op::BrLeS32I
+                | Op::LeU32I | Op::BrLeU32I | Op::GeS32I | Op::BrGeS32I | Op::GeU32I | Op::BrGeU32I
+        )
+    }
+}
+
+/// What a numeric instruction takes and gives, what it does, and whether it
+/// takes two of them.
+pub fn numeric(opcode: u8) -> Option<(Val, Val, Op, bool)> {
+    Some(match opcode {
+        0x46 => (I32, I32, Op::Eq32, true),
+        0x47 => (I32, I32, Op::Ne32, true),
+        0x48 => (I32, I32, Op::LtS32, true),
+        0x49 => (I32, I32, Op::LtU32, true),
+        0x4a => (I32, I32, Op::GtS32, true),
+        0x4b => (I32, I32, Op::GtU32, true),
+        0x4c => (I32, I32, Op::LeS32, true),
+        0x4d => (I32, I32, Op::LeU32, true),
+        0x4e => (I32, I32, Op::GeS32, true),
+        0x4f => (I32, I32, Op::GeU32, true),
+        0x51 => (I64, I32, Op::Eq64, true),
+        0x52 => (I64, I32, Op::Ne64, true),
+        0x53 => (I64, I32, Op::LtS64, true),
+        0x54 => (I64, I32, Op::LtU64, true),
+        0x55 => (I64, I32, Op::GtS64, true),
+        0x56 => (I64, I32, Op::GtU64, true),
+        0x57 => (I64, I32, Op::LeS64, true),
+        0x58 => (I64, I32, Op::LeU64, true),
+        0x59 => (I64, I32, Op::GeS64, true),
+        0x5a => (I64, I32, Op::GeU64, true),
+        0x5b => (F32, I32, Op::FEq32, true),
+        0x5c => (F32, I32, Op::FNe32, true),
+        0x5d => (F32, I32, Op::FLt32, true),
+        0x5e => (F32, I32, Op::FGt32, true),
+        0x5f => (F32, I32, Op::FLe32, true),
+        0x60 => (F32, I32, Op::FGe32, true),
+        0x61 => (F64, I32, Op::FEq64, true),
+        0x62 => (F64, I32, Op::FNe64, true),
+        0x63 => (F64, I32, Op::FLt64, true),
+        0x64 => (F64, I32, Op::FGt64, true),
+        0x65 => (F64, I32, Op::FLe64, true),
+        0x66 => (F64, I32, Op::FGe64, true),
+        0x67 => (I32, I32, Op::Clz32, false),
+        0x68 => (I32, I32, Op::Ctz32, false),
+        0x69 => (I32, I32, Op::Popcnt32, false),
+        0x6a => (I32, I32, Op::Add32, true),
+        0x6b => (I32, I32, Op::Sub32, true),
+        0x6c => (I32, I32, Op::Mul32, true),
+        0x6d => (I32, I32, Op::DivS32, true),
+        0x6e => (I32, I32, Op::DivU32, true),
+        0x6f => (I32, I32, Op::RemS32, true),
+        0x70 => (I32, I32, Op::RemU32, true),
+        0x71 => (I32, I32, Op::And32, true),
+        0x72 => (I32, I32, Op::Or32, true),
+        0x73 => (I32, I32, Op::Xor32, true),
+        0x74 => (I32, I32, Op::Shl32, true),
+        0x75 => (I32, I32, Op::ShrS32, true),
+        0x76 => (I32, I32, Op::ShrU32, true),
+        0x77 => (I32, I32, Op::Rotl32, true),
+        0x78 => (I32, I32, Op::Rotr32, true),
+        0x79 => (I64, I64, Op::Clz64, false),
+        0x7a => (I64, I64, Op::Ctz64, false),
+        0x7b => (I64, I64, Op::Popcnt64, false),
+        0x7c => (I64, I64, Op::Add64, true),
+        0x7d => (I64, I64, Op::Sub64, true),
+        0x7e => (I64, I64, Op::Mul64, true),
+        0x7f => (I64, I64, Op::DivS64, true),
+        0x80 => (I64, I64, Op::DivU64, true),
+        0x81 => (I64, I64, Op::RemS64, true),
+        0x82 => (I64, I64, Op::RemU64, true),
+        0x83 => (I64, I64, Op::And64, true),
+        0x84 => (I64, I64, Op::Or64, true),
+        0x85 => (I64, I64, Op::Xor64, true),
+        0x86 => (I64, I64, Op::Shl64, true),
+        0x87 => (I64, I64, Op::ShrS64, true),
+        0x88 => (I64, I64, Op::ShrU64, true),
+        0x89 => (I64, I64, Op::Rotl64, true),
+        0x8a => (I64, I64, Op::Rotr64, true),
+        0x8b => (F32, F32, Op::FAbs32, false),
+        0x8c => (F32, F32, Op::FNeg32, false),
+        0x8d => (F32, F32, Op::FCeil32, false),
+        0x8e => (F32, F32, Op::FFloor32, false),
+        0x8f => (F32, F32, Op::FTrunc32, false),
+        0x90 => (F32, F32, Op::FNearest32, false),
+        0x91 => (F32, F32, Op::FSqrt32, false),
+        0x92 => (F32, F32, Op::FAdd32, true),
+        0x93 => (F32, F32, Op::FSub32, true),
+        0x94 => (F32, F32, Op::FMul32, true),
+        0x95 => (F32, F32, Op::FDiv32, true),
+        0x96 => (F32, F32, Op::FMin32, true),
+        0x97 => (F32, F32, Op::FMax32, true),
+        0x98 => (F32, F32, Op::FCopySign32, true),
+        0x99 => (F64, F64, Op::FAbs64, false),
+        0x9a => (F64, F64, Op::FNeg64, false),
+        0x9b => (F64, F64, Op::FCeil64, false),
+        0x9c => (F64, F64, Op::FFloor64, false),
+        0x9d => (F64, F64, Op::FTrunc64, false),
+        0x9e => (F64, F64, Op::FNearest64, false),
+        0x9f => (F64, F64, Op::FSqrt64, false),
+        0xa0 => (F64, F64, Op::FAdd64, true),
+        0xa1 => (F64, F64, Op::FSub64, true),
+        0xa2 => (F64, F64, Op::FMul64, true),
+        0xa3 => (F64, F64, Op::FDiv64, true),
+        0xa4 => (F64, F64, Op::FMin64, true),
+        0xa5 => (F64, F64, Op::FMax64, true),
+        0xa6 => (F64, F64, Op::FCopySign64, true),
+        0xa7 => (I64, I32, Op::Wrap, false),
+        0xa8 => (F32, I32, Op::TruncF32S32, false),
+        0xa9 => (F32, I32, Op::TruncF32U32, false),
+        0xaa => (F64, I32, Op::TruncF64S32, false),
+        0xab => (F64, I32, Op::TruncF64U32, false),
+        0xac => (I32, I64, Op::Extend32, false),
+        0xae => (F32, I64, Op::TruncF32S64, false),
+        0xaf => (F32, I64, Op::TruncF32U64, false),
+        0xb0 => (F64, I64, Op::TruncF64S64, false),
+        0xb1 => (F64, I64, Op::TruncF64U64, false),
+        0xb2 => (I32, F32, Op::F32FromS32, false),
+        0xb3 => (I32, F32, Op::F32FromU32, false),
+        0xb4 => (I64, F32, Op::F32FromS64, false),
+        0xb5 => (I64, F32, Op::F32FromU64, false),
+        0xb6 => (F64, F32, Op::Demote, false),
+        0xb7 => (I32, F64, Op::F64FromS32, false),
+        0xb8 => (I32, F64, Op::F64FromU32, false),
+        0xb9 => (I64, F64, Op::F64FromS64, false),
+        0xba => (I64, F64, Op::F64FromU64, false),
+        0xbb => (F32, F64, Op::Promote, false),
+        0xc0 => (I32, I32, Op::Extend8To32, false),
+        0xc1 => (I32, I32, Op::Extend16To32, false),
+        0xc2 => (I64, I64, Op::Extend8To64, false),
+        0xc3 => (I64, I64, Op::Extend16To64, false),
+        0xc4 => (I64, I64, Op::Extend32, false),
+        _ => return None,
+    })
+}

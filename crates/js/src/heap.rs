@@ -568,6 +568,8 @@ pub struct Buffer {
     pub shared: bool,
     /// Never changes and cannot be detached.
     pub fixed: bool,
+    /// Belongs to a memory of WebAssembly, so nothing else may detach it.
+    pub pinned: bool,
 }
 
 pub struct TypedArray {
@@ -699,6 +701,8 @@ pub enum Kind {
     Platform(HostObject),
     /// An object of the embedder whose properties its hooks can provide.
     Host(HostObject),
+    /// Something of WebAssembly.
+    Wasm(Box<crate::wasm::Entity>),
     /// `document.all` in all its glory: falsy and `undefined` to `typeof`.
     Free,
 }
@@ -1102,6 +1106,15 @@ impl Heap {
         any
     }
 
+    /// Whether a value that might be anything refers to something.
+    pub fn is_live(&self, v: Value) -> bool {
+        match v {
+            Value::Obj(o) => self.objs.get(o.i()).is_some_and(|o| !matches!(o.kind, Kind::Free)),
+            Value::Str(s) => self.strs.get(s.i()).is_some_and(|s| !matches!(s.data, StrData::Free)),
+            Value::Big(b) => self.bigs.get(b.i()).is_some_and(|b| b.is_some()),
+            _ => false,
+        }
+    }
     fn mark(&self, v: Value, m: &mut Marks, gray: &mut Vec<ObjId>) {
         match v {
             Value::Obj(o) => {
@@ -1162,6 +1175,7 @@ impl Heap {
         let realm = match k {
             Kind::Closure(f) => Some(f.realm),
             Kind::Native(f) => Some(f.realm),
+            Kind::Wasm(e) => e.realm(),
             _ => None,
         };
         if let Some(r) = realm.and_then(|r| m.realms.get_mut(r as usize)) {
@@ -1235,6 +1249,7 @@ impl Heap {
                 envs.push(c.env);
                 envs.extend(c.tries.iter().map(|t| t.env));
             }
+            Kind::Wasm(e) => e.trace(self, &mut one),
             Kind::Intl(i) => one(i.bound),
             Kind::Disposer(d) => {
                 d.error.iter().for_each(|&v| one(v));
