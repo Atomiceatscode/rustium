@@ -341,6 +341,13 @@ fn listeners(vm: &mut Vm, t: Target) -> Option<Rc<Listeners>> {
     };
     host_object(vm, Value::Obj(o))?.get()
 }
+/// Takes all listeners and handlers away from a target.
+pub(crate) fn forget_listeners(vm: &mut Vm, t: Target) {
+    if let Some(l) = listeners(vm, t) {
+        l.handlers.borrow_mut().clear();
+        l.list.borrow_mut().drain(..).for_each(|x| x.removed.set(true));
+    }
+}
 fn listeners_mut(vm: &mut Vm, t: Target) -> Rc<Listeners> {
     if let Some(l) = listeners(vm, t) {
         return l;

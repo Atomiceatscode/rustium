@@ -23,6 +23,8 @@ pub(crate) struct Slot {
     /// Slots of `@import`ed sheets, which come before this one's own rules.
     pub imports: Vec<usize>,
     depth: usize,
+    /// The name of the encoding, for the sheets that it imports.
+    pub charset: Option<&'static str>,
     /// The `<style>` or `<link>` element.
     pub owner: Option<NodeId>,
     pub href: Option<String>,
@@ -41,6 +43,7 @@ impl Core {
             layer,
             imports: Vec::new(),
             depth,
+            charset: None,
             owner: None,
             href: None,
             disabled: false,
@@ -66,6 +69,7 @@ impl Core {
             let Some(url) = base.join(&i.url).ok().filter(|_| depth < 8) else { continue };
             let child = self.add_slot("", i.layer.clone(), depth);
             self.slots[child].media = i.media.clone();
+            self.slots[child].charset = self.slots[slot].charset;
             self.slots[slot].imports.push(child);
             if media::matches(&i.media, &self.viewport) {
                 self.request_sheet(child, url);
@@ -171,7 +175,7 @@ impl Core {
                 return;
             }
             let href = e.attr("href").filter(|h| !h.trim().is_empty());
-            let Some(url) = href.and_then(|h| self.base.join(h).ok()) else { return };
+            let Some(url) = href.and_then(|h| self.resolve(h).ok()) else { return };
             // Only its media may have changed.
             if let Some(s) = had.filter(|&s| self.slots[s].href.as_ref() == Some(&url.to_string())) {
                 self.slots[s].media = tokenize(&media).into();

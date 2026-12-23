@@ -191,7 +191,7 @@ pub(super) fn arrived(vm: &mut Vm, n: NodeId) {
     let lazy = e.and_then(|e| e.attr("loading")).is_some_and(|l| l.eq_ignore_ascii_case("lazy"));
     let srcdoc = e.and_then(|e| e.attr("srcdoc")).map(str::to_string);
     let src = e.and_then(|e| e.attr("src")).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let url = src.and_then(|s| core_.base.join(&s).ok());
+    let url = src.and_then(|s| core_.resolve(&s).ok());
     if let Some(html) = srcdoc {
         if let Ok(url) = Url::parse("about:srcdoc") {
             frames(vm).contexts[ctx as usize].loaded = false;
@@ -222,15 +222,12 @@ pub(super) fn arrived(vm: &mut Vm, n: NodeId) {
             load(vm, ctx, u, Request { referrer, ..Default::default() });
             frames(vm).contexts[ctx as usize].loaded = lazy;
         }
-        _ => {
-            if known.is_some() {
-                if let Ok(u) = Url::parse("about:blank") {
-                    show(vm, ctx, None, &u, &Markup::html(""), true);
-                    finish(vm, ctx);
-                }
+        _ if known.is_some() => {
+            if let Some(u) = url.or(Url::parse("about:blank").ok()) {
+                load(vm, ctx, u, Request::default());
             }
-            fire_load(vm, n);
         }
+        _ => fire_load(vm, n),
     }
 }
 fn fire_load(vm: &mut Vm, n: NodeId) {
@@ -295,6 +292,10 @@ fn show(vm: &mut Vm, ctx: u32, load: Option<LoadId>, url: &Url, html: &Markup, i
     let sandbox = element.and_then(|n| core(vm).doc.attr(n, "sandbox")).map(|s| s.to_ascii_lowercase());
     let allows = |what: &str| sandbox.as_ref().is_none_or(|s| s.split_ascii_whitespace().any(|t| t == what));
     if old != parent {
+        within(vm, old, |vm| fire_simple(vm, Target::Window, "beforeunload", false, true));
+        if !core_ref(vm).frames.contexts[ctx as usize].open {
+            return;
+        }
         leave(vm, ctx);
     }
     let document = core(vm).doc.create(NodeData::Document);
@@ -344,14 +345,16 @@ fn show(vm: &mut Vm, ctx: u32, load: Option<LoadId>, url: &Url, html: &Markup, i
 /// Tells a document that it is about to go, and stops what it does.
 fn leave(vm: &mut Vm, ctx: u32) {
     let realm = realm_of_context(vm, ctx);
+    within(vm, realm, |vm| js(vm).scripts.leaving = true);
     let inner: Vec<u32> = children(vm, ctx);
     for c in inner {
         close(vm, c);
     }
     within(vm, realm, |vm| {
-        for kind in ["pagehide", "unload"] {
-            fire_simple(vm, Target::Window, kind, false, false);
-        }
+        fire_simple(vm, Target::Window, "pagehide", false, false);
+        let page = core(vm).doc.page;
+        fire_simple(vm, Target::Node(page), "visibilitychange", true, false);
+        fire_simple(vm, Target::Window, "unload", false, false);
         let core = core(vm);
         core.stop();
         let page = core.doc.page;
@@ -461,9 +464,9 @@ pub(crate) fn receive(vm: &mut Vm, reply: Reply) -> Option<Reply> {
 }
 
 fn document_came(vm: &mut Vm, ctx: u32, load: LoadId, result: Result<Payload, String>) {
-    let origin = {
+    let (origin, charset) = {
         let parent = frames(vm).contexts[ctx as usize].parent;
-        core_of(vm, realm_of_context(vm, parent)).map_or(String::new(), |c| c.origin.clone())
+        core_of(vm, realm_of_context(vm, parent)).map_or((String::new(), "UTF-8"), |c| (c.origin.clone(), c.charset()))
     };
     match result {
         Ok(Payload::Response(r)) => {
@@ -471,6 +474,7 @@ fn document_came(vm: &mut Vm, ctx: u32, load: LoadId, result: Result<Payload, St
                 frames(vm).contexts[ctx as usize].loaded = true;
                 return;
             }
+            let around = (r.url.origin() == origin).then_some(charset);
             let denied = r.headers.get("x-frame-options").map(|v| v.trim().to_ascii_lowercase()).is_some_and(|v| match v.as_str() {
                 "deny" => true,
                 "sameorigin" => r.url.origin() != origin,
@@ -480,8 +484,16 @@ fn document_came(vm: &mut Vm, ctx: u32, load: LoadId, result: Result<Payload, St
                 let html = crate::page::message_page("This content is blocked", &format!("{} refused to connect.", r.url.host_str()));
                 return show(vm, ctx, Some(load), &r.url, &Markup::html(html), false);
             }
-            let html = crate::page::to_markup(&r);
-            show(vm, ctx, Some(load), &r.url, &html, false);
+            let blank = r.url.scheme == "about";
+            let html = if blank { Markup::html("") } else { crate::page::to_markup(&r, around) };
+            show(vm, ctx, Some(load), &r.url, &html, blank);
+            if blank {
+                // It is there at once, but its `load` event comes as usual.
+                finish(vm, ctx);
+                frames(vm).contexts[ctx as usize].loaded = false;
+                let r = realm_of_context(vm, ctx);
+                within(vm, r, completed);
+            }
         }
         other => {
             let e = other.err().unwrap_or_default();
@@ -506,6 +518,19 @@ pub(crate) fn completed(vm: &mut Vm) {
     let (n, parent) = (c.element, c.parent);
     let parent = realm_of_context(vm, parent);
     within(vm, parent, |vm| core(vm).tasks.push_back(Task::Event { target: n, kind: "load", bubbles: false }));
+}
+/// Whether the document of the current realm is the one that its context shows.
+pub(crate) fn is_shown(vm: &Vm) -> bool {
+    let f = &core_ref(vm).frames;
+    f.is_empty() || f.contexts.get(here(vm) as usize).is_some_and(|c| c.open && c.realm == vm.realm)
+}
+/// `document.open` ends the navigation of its frame, which loads again.
+pub(crate) fn reopened(vm: &mut Vm) {
+    let ctx = here(vm);
+    if let Some(c) = frames(vm).contexts.get_mut(ctx as usize).filter(|_| ctx != 0) {
+        c.loading = None;
+        c.loaded = false;
+    }
 }
 /// Whether the `load` event has to wait for frames.
 pub(crate) fn waiting(vm: &Vm) -> bool {
@@ -1013,7 +1038,7 @@ pub(super) fn get_own(vm: &mut Vm, o: ObjId, key: PropKey) -> Res<Option<Prop>> 
 fn go(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     let Value::Num(ctx) = vm.captured(0) else { return Ok(Value::Undefined) };
     let to = text(vm, args, 0)?;
-    match core(vm).base.join(&to) {
+    match core(vm).resolve(&to) {
         Ok(url) => navigate(vm, ctx as u32, url, Request::default()),
         Err(_) => return Err(dom_error(vm, "SyntaxError", format!("'{to}' is not a valid URL."))),
     }
@@ -1027,7 +1052,7 @@ pub(super) fn set(vm: &mut Vm, o: ObjId, key: PropKey, v: Value) -> Res<Option<b
     if matches!(key, PropKey::Str(_)) && &*vm.key_text(key).to_string() == "location" {
         let (ctx, _) = context_of(vm, o);
         let to = vm.to_text(v)?;
-        if let Ok(url) = core(vm).base.join(&to) {
+        if let Ok(url) = core(vm).resolve(&to) {
             navigate(vm, ctx, url, Request::default());
         }
         return Ok(Some(true));

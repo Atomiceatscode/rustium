@@ -192,6 +192,10 @@ impl Tokenizer {
         }
     }
 
+    /// How many characters have been read.
+    pub fn position(&self) -> usize {
+        self.pos
+    }
     /// Makes the current position the insertion point of `document.write`.
     pub fn push_limit(&mut self) {
         self.limits.push(self.pos);

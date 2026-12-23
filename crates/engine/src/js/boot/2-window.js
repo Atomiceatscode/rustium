@@ -941,7 +941,7 @@ const location = new Location(SECRET);
   const go = (url, replace) => N.navigate(url, replace || N.readyState() !== 'complete' && false);
   const set = (name) => function (v) { const p = N.setUrlPart(N.pageUrl(), name, v); if (p) go(p[HREF], false); };
   const to = (url, replace) => {
-    const p = N.url(url, N.baseUrl());
+    const p = N.resolve(url, true);
     if (!p) throw error('SyntaxError', `Failed to set the 'href' property on 'Location': '${url}' is not a valid URL.`);
     go(p[HREF], replace);
   };
@@ -987,7 +987,7 @@ class History {
     const here = pageParts();
     let href = here[HREF];
     if (url !== undefined && url !== null) {
-      const p = N.url(url, N.baseUrl());
+      const p = N.resolve(url);
       if (!p) throw error('SecurityError', `Failed to execute '${name}' on 'History': A history state object with URL '${url}' cannot be created in a document with origin '${here[ORIGIN]}' and URL '${here[HREF]}'.`);
       const same = [PROTOCOL, USERNAME, PASSWORD, HOST].every((i) => p[i] === here[i]) && (here[PROTOCOL] !== 'file:' || p[PATHNAME] === here[PATHNAME]);
       if (!same) throw error('SecurityError', `Failed to execute '${name}' on 'History': A history state object with URL '${p[HREF]}' cannot be created in a document with origin '${here[ORIGIN]}' and URL '${here[HREF]}'.`);
@@ -1281,7 +1281,7 @@ extend(global, {
   print() {}, stop() {}, focus() {}, blur() {}, close() { N.close(); },
   open(url = '', target = '_blank') {
     if (`${url}` === '') return null;
-    const p = N.url(url, N.baseUrl());
+    const p = N.resolve(url, true);
     if (!p) throw error('SyntaxError', `Failed to execute 'open' on 'Window': Unable to open a window with invalid URL '${url}'.`);
     const w = N.navigateNamed(`${target}`, p[HREF]);
     if (w) return w;
@@ -1387,6 +1387,7 @@ class DOMParser {
   }
 }
 expose('DOMParser', DOMParser);
+extend(Document, { parseHTMLUnsafe(html) { need(arguments, 1, 'parseHTMLUnsafe', 'Document'); return N.parseHTML(`${html}`, true); } });
 class XMLSerializer { serializeToString(n) { if (!(n instanceof Node)) throw new TypeError("Failed to execute 'serializeToString' on 'XMLSerializer': parameter 1 is not of type 'Node'."); return N.serializeXML(n); } }
 expose('XMLSerializer', XMLSerializer);
 register('parseJSON', (s) => JSON.parse(s));

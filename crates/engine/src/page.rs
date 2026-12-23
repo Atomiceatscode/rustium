@@ -9,7 +9,8 @@ use rustium_css::Viewport;
 use rustium_html::Step;
 use rustium_js::vm::Vm;
 use rustium_paint::Canvas;
-use rustium_net::{decode_html, decode_xml, mime_essence, Response};
+use crate::encoding::decode_html;
+use rustium_net::{decode_xml, mime_essence, Response};
 use rustium_url::Url;
 use std::ops::{Deref, DerefMut};
 use std::time::Instant;
@@ -47,7 +48,7 @@ impl DerefMut for Page {
 impl Page {
     /// Starts to show a response. What scripts there are run in `tick`.
     pub fn new(load: LoadId, r: &Response, viewport: Viewport, env: &Env) -> Page {
-        Page::with(load, &r.url, &to_markup(r), viewport, env)
+        Page::with(load, &r.url, &to_markup(r, None), viewport, env)
     }
     pub fn web(load: LoadId, url: &Url, html: &str, viewport: Viewport, env: &Env) -> Page {
         Page::with(load, url, &Markup::html(html), viewport, env)
@@ -372,7 +373,9 @@ fn escape(s: &str) -> String {
 }
 
 /// The document shown for a response, made up for anything that is not one.
-pub(crate) fn to_markup(r: &Response) -> Markup {
+/// `around` is the encoding of the document that this one is a frame of.
+pub(crate) fn to_markup(r: &Response, around: Option<&'static str>) -> Markup {
+    let decode_html = |body, kind: &str| decode_html(body, kind, around, r.url.scheme == "file");
     let start = &r.body[..r.body.len().min(512)];
     let mime = mime_essence(r.content_type());
     let looks_like_html = || String::from_utf8_lossy(start).trim_start_matches(['\u{feff}', ' ', '\n', '\r', '\t']).starts_with('<');

@@ -14,11 +14,11 @@ mod hpack;
 mod hsts;
 mod pool;
 mod socket;
-mod text;
+pub mod text;
 
 pub use cache::CacheMode;
 pub use socket::{Socket, SocketEvent};
-pub use text::{decode_css, decode_html, decode_xml, mime_essence};
+pub use text::{decode_css, decode_sheet, decode_xml, mime_essence};
 
 use cache::{Cache, Found};
 use cookies::{From, Jar};

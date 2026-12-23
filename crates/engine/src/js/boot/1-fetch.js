@@ -804,7 +804,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     method = `${method}`;
     if (!TOKEN.test(method)) throw error('SyntaxError', `Failed to execute 'open' on 'XMLHttpRequest': '${method}' is not a valid HTTP method.`);
     if (/^(CONNECT|TRACE|TRACK)$/i.test(method)) throw error('SecurityError', `Failed to execute 'open' on 'XMLHttpRequest': '${method}' HTTP method is unsupported.`);
-    const parts = N.url(usv(url), N.baseUrl());
+    const parts = N.resolve(usv(url));
     if (!parts) throw error('SyntaxError', "Failed to execute 'open' on 'XMLHttpRequest': Invalid URL");
     this.#stop?.(); clearTimeout(this.#timer);
     this.#method = /^(DELETE|GET|HEAD|OPTIONS|POST|PUT)$/i.test(method) ? method.toUpperCase() : method;
@@ -924,7 +924,7 @@ expose('XMLHttpRequest', XMLHttpRequest);
 
 class EventSource extends EventTarget {
   #url; #state = 0; #stop = null; #last = ''; #credentials; #timer = 0; #wait = 3000;
-  constructor(url, init = {}) { super(); this.#url = resolve(url)[HREF]; this.#credentials = !!init?.withCredentials; this.#connect(); }
+  constructor(url, init = {}) { super(); const p = N.resolve(usv(url)); if (!p) throw error('SyntaxError', `Failed to construct 'EventSource': Cannot open an EventSource to '${url}'. The URL is invalid.`); this.#url = p[HREF]; this.#credentials = !!init?.withCredentials; this.#connect(); }
   get url() { return this.#url; } get readyState() { return this.#state; } get withCredentials() { return this.#credentials; }
   #connect() {
     const headers = [['accept', 'text/event-stream'], ['cache-control', 'no-cache']];
