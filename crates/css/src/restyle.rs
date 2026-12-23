@@ -102,6 +102,11 @@ impl Features {
         self.selector(s, OWN);
     }
 
+    /// The selectors that a rule's scopes consist of.
+    pub fn add_scope(&mut self, s: &crate::parser::Scope) {
+        s.roots.iter().flat_map(|r| r.iter()).chain(s.limits.iter()).for_each(|s| self.selector(s, OWN | BELOW));
+    }
+
     fn selector(&mut self, s: &Selector, base: u8) {
         let mut path = 0;
         for (i, (simples, comb)) in s.compounds.iter().enumerate() {

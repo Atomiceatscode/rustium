@@ -435,21 +435,43 @@ function splitRules(css) {
   return out;
 }
 const strip = (s) => s.replace(/\/\*[^]*?(\*\/|$)/g, '').replace(/<!--|-->/g, '').trim().replace(/\s+/g, ' ');
-/** Separates the declarations of a block from the rules nested in it. */
+/// Splits a block into runs of declarations and `[RULE, text]`.
+const RULE = Symbol();
 function splitBlock(css) {
-  let decls = '', rules = '';
-  let i = 0, start = 0;
+  const out = [];
+  let run = '', i = 0, start = 0;
   const n = css.length;
+  const rule = () => { if (strip(run)) out.push(run); run = ''; out.push([RULE, css.slice(start, i)]); start = i; };
   while (i < n) {
     const c = css[i];
     if (c === '"' || c === "'") { i++; while (i < n && css[i] !== c) i += css[i] === '\\' ? 2 : 1; i++; }
+    else if (c === '\\') i += 2;
     else if (c === '(') { let d = 0; do { if (css[i] === '(') d++; else if (css[i] === ')') d--; i++; } while (i < n && d); }
     else if (c === '/' && css[i + 1] === '*') { const e = css.indexOf('*/', i + 2); i = e < 0 ? n : e + 2; }
-    else if (c === ';') { i++; decls += css.slice(start, i); start = i; }
-    else if (c === '{') { let d = 0; do { if (css[i] === '{') d++; else if (css[i] === '}') d--; i++; } while (i < n && d); rules += css.slice(start, i); start = i; }
+    else if (c === ';') { i++; if (strip(css.slice(start, i))[0] === '@') rule(); else { run += css.slice(start, i); start = i; } }
+    else if (c === '{') {
+      let d = 0; do { if (css[i] === '{') d++; else if (css[i] === '}') d--; i++; } while (i < n && d);
+      // Custom properties can hold blocks.
+      if (!/^\s*--[-\w]*\s*:/.test(css.slice(start, i))) rule();
+    }
     else i++;
   }
-  return [decls + css.slice(start), rules];
+  run += css.slice(start);
+  if (strip(run)) out.push(run);
+  return out;
+}
+
+/// Whether declarations may stand among the rules of `r`.
+const isNested = (r) => { while (r) { if (r instanceof CSSStyleRule || r instanceof CSSScopeRule) return true; r = r.parentRule; } return false; };
+/// Shows what a nested selector is relative to.
+function relativeSelector(s) {
+  let out = '', depth = 0, first = true;
+  for (const c of s) {
+    if (first && c !== ' ') { if ('>+~'.includes(c)) out += '& '; first = false; }
+    if (c === '(' || c === '[') depth++; else if (c === ')' || c === ']') depth--; else if (c === ',' && !depth) first = true;
+    out += c;
+  }
+  return out;
 }
 
 const RULES = {};
@@ -500,13 +522,14 @@ expose('CSSGroupingRule', CSSGroupingRule);
 class CSSStyleRule extends CSSGroupingRule {
   #selector; #style;
   constructor(key, sheet, parent, prelude, body) {
-    const [decls, rules] = splitBlock(body);
-    super(key, sheet, parent, rules);
-    this.#selector = prelude; this.#style = N.newStyle(decls, () => touch(this));
+    const [first, ...others] = splitBlock(body), plain = typeof first === 'string';
+    super(key, sheet, parent, plain ? others : first ? [first, ...others] : []);
+    const decls = plain ? first : '';
+    this.#selector = parent ? relativeSelector(prelude) : prelude; this.#style = N.newStyle(decls, () => touch(this));
   }
   get type() { return 1; }
   get selectorText() { return this.#selector; }
-  set selectorText(v) { v = strip(`${v}`); if (N.validSelector(v)) { this.#selector = v; touch(this); } }
+  set selectorText(v) { v = strip(`${v}`); if (N.validSelector(v, isNested(this.parentRule))) { this.#selector = isNested(this.parentRule) ? relativeSelector(v) : v; touch(this); } }
   get style() { return this.#style; } set style(v) { this.#style.cssText = v; }
   get cssText() {
     const d = this.#style.cssText, l = [...this.cssRules];
@@ -515,6 +538,13 @@ class CSSStyleRule extends CSSGroupingRule {
   }
 }
 expose('CSSStyleRule', CSSStyleRule);
+class CSSNestedDeclarations extends CSSRule {
+  #style;
+  constructor(key, sheet, parent, text) { super(key, sheet, parent); this.#style = N.newStyle(text, () => touch(this)); }
+  get style() { return this.#style; } set style(v) { this.#style.cssText = v; }
+  get cssText() { return this.#style.cssText; }
+}
+expose('CSSNestedDeclarations', CSSNestedDeclarations);
 class CSSConditionRule extends CSSGroupingRule {
   #condition;
   constructor(key, sheet, parent, prelude, body) { super(key, sheet, parent, body); this.#condition = prelude; }
@@ -580,9 +610,10 @@ expose('CSSLayerStatementRule', CSSLayerStatementRule);
 class CSSScopeRule extends CSSGroupingRule {
   #text;
   constructor(key, sheet, parent, prelude, body) { super(key, sheet, parent, body); this.#text = prelude; }
-  get start() { return /^\(([^)]*)\)/.exec(this.#text)?.[1] ?? null; }
-  get end() { return /to \(([^)]*)\)/.exec(this.#text)?.[1] ?? null; }
-  get cssText() { return `@scope${this.#text ? ` ${this.#text}` : ''} ${bodyText(this)}`; }
+  #part(i) { const t = /^(?:\(([^]*?)\))?\s*(?:to\s*\(([^]*)\))?$/i.exec(this.#text)?.[i]; return t === undefined ? null : relativeSelector(strip(t)); }
+  get start() { return this.#part(1); }
+  get end() { return this.#part(2); }
+  get cssText() { return `@scope${this.start === null ? '' : ` (${this.start})`}${this.end === null ? '' : ` to (${this.end})`} ${bodyText(this)}`; }
 }
 expose('CSSScopeRule', CSSScopeRule);
 class CSSStartingStyleRule extends CSSGroupingRule {
@@ -684,10 +715,23 @@ class OtherRule extends CSSRule {
 
 function makeRules(css, sheet, parent, imports = []) {
   const out = [];
-  for (const [prelude, body] of splitRules(css)) {
+  const nested = isNested(parent);
+  let list = css;
+  if (nested || Array.isArray(css)) {
+    list = [];
+    for (const s of Array.isArray(css) ? css : splitBlock(css)) {
+      if (Array.isArray(s)) list.push(...splitRules(s[1])); else list.push([null, s]);
+    }
+  } else list = splitRules(css);
+  for (const [prelude, body] of list) {
     const args = [SECRET, sheet, parent];
+    if (prelude === null) {
+      const r = new CSSNestedDeclarations(...args, body);
+      if (r.style.length) out.push(r);
+      continue;
+    }
     if (prelude[0] !== '@') {
-      if (body !== null && (parent || N.validSelector(prelude))) out.push(new CSSStyleRule(...args, prelude, body));
+      if (body !== null && N.validSelector(prelude, nested)) out.push(new CSSStyleRule(...args, prelude, body));
       continue;
     }
     const [, name, raw] = /^@([-\w]+)\s*([^]*)$/.exec(prelude) ?? [, '', ''];
@@ -704,7 +748,7 @@ function makeRules(css, sheet, parent, imports = []) {
         if (list) out.push(new CSSContainerRule(...args, list, body));
         break;
       }
-      case 'scope': if (body !== null) out.push(new CSSScopeRule(...args, rest, body)); break;
+      case 'scope': if (body !== null && N.validScope(rest)) out.push(new CSSScopeRule(...args, rest, body)); break;
       case 'starting-style': if (body !== null) out.push(new CSSStartingStyleRule(...args, body)); break;
       case 'font-face': if (body !== null) out.push(new CSSFontFaceRule(...args, body)); break;
       case 'page': if (body !== null) out.push(new CSSPageRule(...args, body)); break;

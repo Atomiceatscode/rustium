@@ -116,7 +116,15 @@ impl Core {
         }
         let mut out = Vec::new();
         for s in self.sheet_order(root) {
+            let start = out.len();
             add(self, s, &mut out);
+            let Some(parent) = self.slots[s].owner.and_then(|n| self.doc.parent(n)) else { continue };
+            for sheet in &mut out[start..] {
+                if sheet.rules.iter().any(|r| r.scopes.iter().any(|s| s.roots.is_none())) {
+                    let owner = self.doc.shadow(parent).map_or(parent, |s| s.host);
+                    *sheet = Rc::new(Stylesheet { owner: Some(owner), ..(**sheet).clone() });
+                }
+            }
         }
         out
     }

@@ -21,8 +21,43 @@ pub struct StyleRule {
     pub media: Vec<Rc<[Token]>>,
     /// The container queries around it, of which all must match.
     pub containers: Vec<crate::container::Queries>,
+    /// The `@scope` rules around it, outermost first.
+    pub scopes: Vec<Rc<Scope>>,
+    /// From `@starting-style`: what transitions of new boxes start with.
+    pub starting: bool,
     /// Full dotted name of the cascade layer, if any.
     pub layer: Option<Rc<str>>,
+}
+
+/// The part of the tree that an `@scope` rule is about.
+#[derive(Debug)]
+pub struct Scope {
+    /// The elements that scopes start at; the root element without any.
+    pub roots: Option<Rc<[Selector]>>,
+    /// The elements that are outside again.
+    pub limits: Rc<[Selector]>,
+}
+
+/// Parses what follows `@scope`.
+pub fn scope(prelude: &[Token], parent: Option<&Rc<[Selector]>>) -> Option<Scope> {
+    let part = |t: &[Token]| {
+        let end = block_end(t, 0);
+        (t.first() == Some(&Token::OpenParen) && end < t.len()).then(|| (end, t[1..end].to_vec()))
+    };
+    let valid = |l: &[Selector]| l.iter().all(|s| s.pseudo.is_none() && !s.any(&|s| matches!(s, crate::selector::Simple::Slotted(_) | crate::selector::Simple::Part(_))));
+    let mut rest = trim(prelude);
+    let mut roots = None;
+    if let Some((end, t)) = part(rest) {
+        roots = Some(selector::parse_related(&t, parent).filter(|l| valid(l))?);
+        rest = trim(&rest[end + 1..]);
+    }
+    let mut limits: Rc<[Selector]> = Rc::new([]);
+    if rest.first().is_some_and(|t| t.is_ident("to")) {
+        let (end, t) = part(trim(&rest[1..]))?;
+        limits = selector::parse_list(&t, Some(&selector::scope_itself())).filter(|l| valid(l))?.into();
+        rest = trim(&trim(&rest[1..])[end + 1..]);
+    }
+    rest.is_empty().then_some(Scope { roots, limits })
 }
 
 #[derive(Clone, Debug)]
@@ -72,6 +107,8 @@ pub struct Stylesheet {
     pub fonts: Vec<FontFace>,
     pub keyframes: Vec<Keyframes>,
     pub properties: Vec<crate::register::PropertyRule>,
+    /// What `@scope` without a start is about, if not a whole tree.
+    pub owner: Option<rustium_dom::NodeId>,
 }
 
 #[derive(Clone, Default)]
@@ -80,6 +117,8 @@ struct Context {
     containers: Vec<crate::container::Queries>,
     layer: Option<Rc<str>>,
     parent: Option<Rc<[Selector]>>,
+    scopes: Vec<Rc<Scope>>,
+    starting: bool,
 }
 
 impl Stylesheet {
@@ -150,6 +189,7 @@ impl Stylesheet {
         let has_block = t.get(stop) == Some(&Token::OpenCurly);
         let end = if has_block { block_end(t, stop) } else { stop };
         let body = if has_block { &t[stop + 1..end] } else { &[][..] };
+        let after = end + 1;
         match name {
             "media" if has_block => {
                 let mut c = ctx.clone();
@@ -215,7 +255,17 @@ impl Stylesheet {
                     self.nested_body(body, &c);
                 }
             }
-            // @scope and the rest are not supported yet.
+            "scope" if has_block => {
+                let Some(scope) = scope(prelude, ctx.parent.as_ref()) else { return after };
+                let mut c = ctx.clone();
+                c.scopes.push(Rc::new(scope));
+                c.parent = Some(selector::scope_itself());
+                self.nested_body(body, &c);
+            }
+            "starting-style" if has_block => {
+                let c = Context { starting: true, ..ctx.clone() };
+                self.nested_body(body, &c);
+            }
             _ => {}
         }
         end + 1
@@ -284,6 +334,8 @@ impl Stylesheet {
                 media: ctx.media.clone(),
                 containers: ctx.containers.clone(),
                 layer: ctx.layer.clone(),
+                scopes: ctx.scopes.clone(),
+                starting: ctx.starting,
             });
         }
     }

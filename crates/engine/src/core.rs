@@ -1010,7 +1010,7 @@ impl Core {
             focused: self.focused,
             focus_visible: self.focus_visible,
             target: self.target,
-            scope: None,
+            scope: Default::default(),
             upgraded: self.js.custom.upgraded.clone(),
             log: None,
         }

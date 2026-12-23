@@ -1113,8 +1113,8 @@ fn matches(vm: &mut Vm, this: Value, args: Args) -> Res {
     let s = text(vm, args, 0)?;
     let list = parse_selectors(vm, &s)?;
     let core = core(vm);
-    let mut cx = core.match_context();
-    cx.scope = Some(n);
+    let cx = core.match_context();
+    cx.scope.set(Some(n));
     Ok(Value::Bool(list.iter().any(|s| s.pseudo.is_none() && s.matches(&core.doc, n, &cx))))
 }
 
@@ -1259,8 +1259,8 @@ const ELEMENT: &[M] = &[
         let s = text(vm, args, 0)?;
         let list = parse_selectors(vm, &s)?;
         let core = core(vm);
-        let mut cx = core.match_context();
-        cx.scope = Some(n);
+        let cx = core.match_context();
+        cx.scope.set(Some(n));
         let found = std::iter::successors(Some(n), |&n| core.doc.parent(n)).find(|&a| {
             core.doc.element(a).is_some() && list.iter().any(|s| s.pseudo.is_none() && s.matches(&core.doc, a, &cx))
         });

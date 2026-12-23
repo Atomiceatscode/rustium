@@ -446,7 +446,13 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         }),
         M::Fn("validSelector", 1, |vm, _, args| {
             let t = rustium_css::tokenizer::tokenize(&text(vm, args, 0)?);
-            Ok(Value::Bool(rustium_css::selector::parse_list(rustium_css::parser::trim(&t), None).is_some()))
+            let nested = args.get(1).is_some_and(|v| matches!(v, Value::Bool(true)));
+            let parent = nested.then(rustium_css::selector::scope_itself);
+            Ok(Value::Bool(rustium_css::selector::parse_list(rustium_css::parser::trim(&t), parent.as_ref()).is_some()))
+        }),
+        M::Fn("validScope", 1, |vm, _, args| {
+            let t = rustium_css::tokenizer::tokenize(&text(vm, args, 0)?);
+            Ok(Value::Bool(rustium_css::parser::scope(&t, None).is_some()))
         }),
         // Slots of style sheets, in cascade order.
         M::Fn("sheetsOf", 1, |vm, _, args| {

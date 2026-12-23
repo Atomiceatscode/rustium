@@ -110,7 +110,7 @@ pub struct MatchContext {
     /// The element the URL's fragment points at.
     pub target: Option<NodeId>,
     /// What `:scope` stands for, instead of the root.
-    pub scope: Option<NodeId>,
+    pub scope: std::cell::Cell<Option<NodeId>>,
     /// Custom elements that have been upgraded.
     pub upgraded: Rc<HashSet<NodeId>>,
     /// Notes what matching depends on.
@@ -158,7 +158,9 @@ pub fn parse_list(t: &[Token], parent: Option<&Rc<[Selector]>>) -> Option<Vec<Se
             if p.p != part.len() {
                 return None;
             }
-            let nests = part.contains(&Token::Delim('&'));
+            let in_scope = parent.is_some_and(|p| matches!(&p[..], [s] if matches!(&s.compounds[..], [(l, _)] if matches!(l[..], [Simple::Scope]))));
+            let named = |w: &[Token]| matches!(w, [Token::Colon, Token::Ident(n)] if n.eq_ignore_ascii_case("scope"));
+            let nests = part.contains(&Token::Delim('&')) || in_scope && part.windows(2).any(named);
             match parent {
                 // Nested selectors without `&` are relative to the parent rule.
                 Some(par) if leading.is_some() || !nests => {
@@ -172,6 +174,27 @@ pub fn parse_list(t: &[Token], parent: Option<&Rc<[Selector]>>) -> Option<Vec<Se
             Some(sel)
         })
         .collect()
+}
+
+/// What rules directly inside of `@scope` are relative to.
+pub fn scope_itself() -> Rc<[Selector]> {
+    Rc::new([Selector { compounds: vec![(vec![Simple::Scope], Combinator::Descendant)], pseudo: None, specificity: 0 }])
+}
+
+/// The selectors that `@scope` starts at. They need not be inside of the
+/// parent rule but may refer to it.
+pub(crate) fn parse_related(t: &[Token], parent: Option<&Rc<[Selector]>>) -> Option<Rc<[Selector]>> {
+    split_commas(t).into_iter().map(|p| parse_plain(p, parent)).collect()
+}
+
+/// Whether nothing but `:scope` is asked for.
+fn is_scope(l: &[Simple]) -> bool {
+    !l.is_empty()
+        && l.iter().all(|s| match s {
+            Simple::Scope => true,
+            Simple::Is(l) | Simple::Where(l) => l.iter().any(|s| matches!(&s.compounds[..], [(l, _)] if is_scope(l))),
+            _ => false,
+        })
 }
 
 /// `:is()` and `:where()` drop invalid entries instead of failing.
@@ -614,6 +637,10 @@ fn matches_as_host(simples: &[Simple], doc: &Document, n: NodeId, ctx: &MatchCon
             hit
         }
         Simple::Not(l) => !l.iter().any(|s| s.pseudo.is_none() && s.matches_host(doc, n, ctx)),
+        Simple::Scope if ctx.scope.get() == Some(n) => {
+            is_host = true;
+            true
+        }
         Simple::Hover | Simple::Active | Simple::Focus | Simple::FocusVisible | Simple::FocusWithin | Simple::Has(_) => {
             doc.element(n).is_some_and(|e| matches_simple(s, doc, n, e, ctx))
         }
@@ -672,6 +699,10 @@ fn matches_from(c: &[(Vec<Simple>, Combinator)], doc: &Document, n: NodeId, ctx:
         if let Some(s) = doc.parent(top).and_then(|p| doc.shadow(p)) {
             return matches_from(rest, doc, s.host, ctx, true);
         }
+    }
+    // A scope can also be the whole document.
+    if matches!(comb, Combinator::Descendant | Combinator::Child) && rest.len() == 1 && is_scope(&rest[0].0) {
+        return ctx.scope.get().is_some_and(|s| doc.element(s).is_none() && doc.parent(top) == Some(s));
     }
     false
 }
@@ -794,6 +825,7 @@ fn matches_simple(s: &Simple, doc: &Document, n: NodeId, e: &Element, ctx: &Matc
         }
         Simple::Scope => ctx
             .scope
+            .get()
             .map_or_else(|| doc.document_element() == Some(n), |s| s == n),
         Simple::Slotted(l) => l.iter().any(|s| s.matches(doc, n, ctx)),
         Simple::Part(names) => {

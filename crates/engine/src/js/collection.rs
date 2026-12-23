@@ -764,8 +764,8 @@ pub(super) fn install(vm: &mut Vm) {
 pub(crate) fn select(vm: &mut Vm, root: NodeId, selectors: &str, first: bool) -> Res<Vec<NodeId>> {
     let list = parse_selectors(vm, selectors)?;
     let core = core(vm);
-    let mut cx = core.match_context();
-    cx.scope = Some(root);
+    let cx = core.match_context();
+    cx.scope.set(Some(root));
     let mut out = Vec::new();
     // Ids are indexed.
     if let [s] = &list[..] {

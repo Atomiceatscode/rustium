@@ -981,9 +981,32 @@ struct Driver<'a> {
     before: Option<&'a StyleTree>,
     keyframes: &'a HashMap<Rc<str>, KeyframeList>,
     seen: RefCell<HashSet<Target>>,
+    first: std::cell::Cell<Option<Rc<ComputedStyle>>>,
+}
+
+impl Driver<'_> {
+    /// The style that an element had before, if it was shown.
+    fn before(&self, m: &Motion, el: Target) -> Option<Rc<ComputedStyle>> {
+        let before = m.bases.get(&el).cloned().or_else(|| {
+            let t = self.before?;
+            match el.1 {
+                None => t.computed(el.0).cloned(),
+                Some(p) => t.pseudo(el.0, p).cloned(),
+            }
+        });
+        before.filter(|b| b.display != rustium_css::style::Display::None)
+    }
 }
 
 impl Animator for Driver<'_> {
+    fn is_new(&self, el: Target) -> bool {
+        self.before(&self.motion.borrow(), el).is_none()
+    }
+
+    fn starts_as(&self, s: ComputedStyle) {
+        self.first.set(Some(Rc::new(s)));
+    }
+
     fn is_idle(&self, el: Target, s: &ComputedStyle) -> bool {
         let mut m = self.motion.borrow_mut();
         let still = s.raw("animation-name").is_none()
@@ -1002,14 +1025,10 @@ impl Animator for Driver<'_> {
         self.seen.borrow_mut().insert(el);
         m.update_css(el, animate::animations(&s), self.keyframes);
         let base = Rc::new(s.clone());
-        let before = m.bases.get(&el).cloned().or_else(|| {
-            let t = self.before?;
-            match el.1 {
-                None => t.computed(el.0).cloned(),
-                Some(p) => t.pseudo(el.0, p).cloned(),
-            }
-        });
-        let before = before.filter(|b| b.display != rustium_css::style::Display::None);
+        let before = match self.first.take() {
+            Some(s) => Some(s).filter(|b| b.display != rustium_css::style::Display::None),
+            None => self.before(&m, el),
+        };
         m.update_transitions(el, before.as_ref(), &base);
         m.bases.insert(el, base);
         let mut layers = Vec::new();
@@ -1060,6 +1079,7 @@ impl Core {
             before: Some(&old),
             keyframes: &stylist.keyframes,
             seen: RefCell::default(),
+            first: Default::default(),
         };
         self.styles = stylist.style_document(&self.doc, &cx, fonts, Some(&driver));
         let seen = driver.seen.take();
@@ -1089,6 +1109,7 @@ impl Core {
             before: Some(&old),
             keyframes: &stylist.keyframes,
             seen: RefCell::default(),
+            first: Default::default(),
         };
         let looked = stylist.restyle_touched(&mut self.styles, &self.doc, &self.touched, &moved, &cx, fonts, &driver);
         let seen = driver.seen.take();
@@ -1119,7 +1140,7 @@ impl Core {
         let mut motion = std::mem::take(&mut self.motion);
         let moved: Vec<NodeId> = std::mem::take(&mut motion.moved).into_iter().filter(|&n| self.in_page(n)).collect();
         let driver =
-            Driver { motion: RefCell::new(&mut motion), before: None, keyframes: &stylist.keyframes, seen: RefCell::default() };
+            Driver { motion: RefCell::new(&mut motion), before: None, keyframes: &stylist.keyframes, seen: RefCell::default(), first: Default::default() };
         let change = stylist.restyle(&mut self.styles, &self.doc, &moved, &cx, fonts, &driver);
         drop(driver);
         motion.moved.clear();

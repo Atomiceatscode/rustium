@@ -5,7 +5,7 @@ use crate::container::{Around, Containers, Queries};
 use crate::fast::{above, subject_keys, Ancestors, Names, QuickMap, Vars};
 use crate::hints;
 use crate::media::{self, Viewport};
-use crate::parser::{block_end, parse_declarations, trim, Declaration, Stylesheet};
+use crate::parser::{block_end, parse_declarations, trim, Declaration, Scope, Stylesheet};
 use crate::properties::{apply, units_for, ApplyContext, KEYWORD_SIZES};
 use crate::register::{is_relative, Registry};
 use crate::restyle::{Features, Log};
@@ -35,7 +35,11 @@ img[align=right i] { margin-left: 3px; }
 
 /// Precedence of a declaration block: origin and importance, cascade layer,
 /// specificity, then order of appearance.
-type Key = (u8, u32, u32, u32);
+/// Origin, layer, specificity with nearness of the scope, and order.
+type Key = (u8, u32, u64, u32);
+
+/// Added to the origin of rules inside of `@starting-style`.
+const STARTING: u8 = 100;
 
 const ORIGIN_UA: u8 = 0;
 const ORIGIN_HINT: u8 = 1;
@@ -56,6 +60,9 @@ struct Entry {
     layer: u32,
     order: u32,
     containers: Vec<Queries>,
+    scopes: Vec<Rc<Scope>>,
+    /// Where scopes without a start begin.
+    owner: Option<NodeId>,
     /// What has to be found around the element.
     above: Box<[u32]>,
 }
@@ -87,6 +94,12 @@ pub trait Animator {
     ) -> ComputedStyle;
     /// Whether `style` would change nothing.
     fn is_idle(&self, element: (NodeId, Option<PseudoElement>), style: &ComputedStyle) -> bool;
+    /// Whether the element was not shown before.
+    fn is_new(&self, _element: (NodeId, Option<PseudoElement>)) -> bool {
+        false
+    }
+    /// The style that the transitions of the next element begin with.
+    fn starts_as(&self, _style: ComputedStyle) {}
     /// The element is not shown.
     fn hidden(&self, element: NodeId);
 }
@@ -327,7 +340,10 @@ impl Stylist {
                 .into_iter()
                 .chain(self.shadows.values().map(|r| &**r));
             all.flat_map(|r| &r.entries)
-                .for_each(|e| f.add(&e.selector));
+                .for_each(|e| {
+                    f.add(&e.selector);
+                    e.scopes.iter().for_each(|s| f.add_scope(s));
+                });
             f
         })
     }
@@ -367,7 +383,7 @@ impl Rules {
                 let i = self.entries.len() as u32;
                 let subject = sel.subject();
                 let host = Selector { compounds: vec![(subject.to_vec(), sel.compounds[0].1)], pseudo: None, specificity: 0 };
-                if host.any(&|s| matches!(s, Simple::Host(_) | Simple::HostContext(_))) {
+                if host.any(&|s| matches!(s, Simple::Host(_) | Simple::HostContext(_)) || !rule.scopes.is_empty() && matches!(s, Simple::Scope)) {
                     self.host.push(i);
                 }
                 match subject.first() {
@@ -385,10 +401,12 @@ impl Rules {
                 self.entries.push(Entry {
                     selector: sel.clone(),
                     declarations: rule.declarations.clone(),
-                    origin,
+                    origin: origin + if rule.starting { STARTING } else { 0 },
                     layer,
                     order: i,
                     containers: rule.containers.clone(),
+                    scopes: rule.scopes.clone(),
+                    owner: sheet.owner,
                     above: above(sel),
                 });
             }
@@ -411,14 +429,12 @@ impl Rules {
         let mut visit = |ids: &[u32]| {
             for &i in ids {
                 let r = &self.entries[i as usize];
-                if up.is_none_or(|u| u.may_have(&r.above))
-                    && r.selector.matches(doc, n, ctx)
-                    && r.is_inside(around, n, pseudo)
-                {
-                    out.push((
-                        (r.origin, r.layer, r.selector.specificity, r.order),
-                        r.declarations.clone(),
-                    ));
+                if !up.is_none_or(|u| u.may_have(&r.above)) {
+                    continue;
+                }
+                let Some(near) = r.near(doc, (n, false), ctx, &|| r.selector.matches(doc, n, ctx)) else { continue };
+                if r.is_inside(around, n, pseudo) {
+                    out.push(((r.origin, r.layer, r.strength(near), r.order), r.declarations.clone()));
                 }
             }
         };
@@ -437,7 +453,69 @@ impl Rules {
 
 type Matched = (Key, Rc<[Declaration]>);
 
+/// How many steps up the nearest scope begins in which `test` is true of an
+/// element (CSS Cascade 6 §2.5).
+fn scoped(scopes: &[Rc<Scope>], tree: &Tree, n: Place, test: &dyn Fn() -> bool) -> Option<u32> {
+    let Some((own, outer)) = scopes.split_last() else { return test().then_some(u32::MAX) };
+    let Tree { doc, ctx, .. } = *tree;
+    let any = |l: &[Selector], (n, host): Place| {
+        l.iter().any(|s| s.pseudo.is_none() && if host { s.matches_host(doc, n, ctx) } else { s.matches(doc, n, ctx) })
+    };
+    // The scope around does not matter to most.
+    let alone = own.roots.as_ref().is_none_or(|l| !l.iter().any(|s| s.any(&|s| matches!(s, Simple::Scope))));
+    let mut steps = 0;
+    let mut at = Some(n);
+    while let Some(root) = at {
+        at = tree.up(root);
+        let starts = || match &own.roots {
+            Some(l) => any(l, root),
+            None => tree.owner.map_or(at.is_none(), |o| o == root.0),
+        };
+        if (!alone || starts()) && scoped(outer, tree, root, &|| alone || starts()).is_some() {
+            let before = ctx.scope.replace(Some(root.0));
+            let mut cut = false;
+            let mut inside = Some(n).filter(|_| !own.limits.is_empty());
+            while let Some(i) = inside.filter(|_| !cut) {
+                cut = any(&own.limits, i);
+                inside = if i == root { None } else { tree.up(i) };
+            }
+            let hit = !cut && test();
+            ctx.scope.set(before);
+            if hit {
+                return Some(steps);
+            }
+        }
+        steps += 1;
+    }
+    None
+}
+
+/// A node, and whether it is there as the host of the tree in question.
+type Place = (NodeId, bool);
+
+struct Tree<'a> {
+    doc: &'a Document,
+    ctx: &'a MatchContext,
+    /// Where the sheet of a rule stands.
+    owner: Option<NodeId>,
+}
+
+impl Tree<'_> {
+    /// What a node is in: an element, the host or at last the document.
+    fn up(&self, (n, host): Place) -> Option<Place> {
+        let p = self.doc.parent(n).filter(|_| !host)?;
+        Some(self.doc.shadow(p).map_or((p, false), |s| (s.host, true)))
+    }
+}
+
 impl Entry {
+    /// How near the scope of the rule is, if it applies.
+    fn near(&self, doc: &Document, at: Place, ctx: &MatchContext, test: &dyn Fn() -> bool) -> Option<u32> {
+        scoped(&self.scopes, &Tree { doc, ctx, owner: self.owner }, at, test)
+    }
+    fn strength(&self, near: u32) -> u64 {
+        (self.selector.specificity as u64) << 32 | (u32::MAX - near) as u64
+    }
     /// Whether the containers around an element are as the rule wants them.
     fn is_inside(&self, around: &Around, n: NodeId, pseudo: Option<PseudoElement>) -> bool {
         self.containers.iter().all(|q| around.matches(q, n, pseudo.is_some()))
@@ -472,8 +550,12 @@ impl Stylist {
         // Rules from inside for the host.
         if let Some(r) = doc.element(n).and_then(|e| e.shadow).and_then(of) {
             for r in r.host.iter().map(|&i| &r.entries[i as usize]) {
-                if r.selector.pseudo == pseudo && r.selector.matches_host(doc, n, ctx) && r.is_inside(around, n, pseudo) {
-                    out.push(((ORIGIN_SHADOW, r.layer, r.selector.specificity, r.order), r.declarations.clone()));
+                if r.selector.pseudo != pseudo {
+                    continue;
+                }
+                let Some(near) = r.near(doc, (n, true), ctx, &|| r.selector.matches_host(doc, n, ctx)) else { continue };
+                if r.is_inside(around, n, pseudo) {
+                    out.push(((ORIGIN_SHADOW + r.origin - ORIGIN_AUTHOR, r.layer, r.strength(near), r.order), r.declarations.clone()));
                 }
             }
         }
@@ -484,8 +566,9 @@ impl Stylist {
                 for r in r.slotted.iter().map(|&i| &r.entries[i as usize]) {
                     let hit = r.selector.pseudo == pseudo && matches!(r.selector.subject().first(), Some(Simple::Slotted(l)) if l.iter().any(|x| x.matches(doc, n, ctx)));
                     let rest = Selector { compounds: r.selector.compounds[1..].to_vec(), pseudo: None, specificity: 0 };
-                    if hit && rest.matches(doc, s, ctx) && r.is_inside(around, n, pseudo) {
-                        out.push(((ORIGIN_SHADOW, r.layer, r.selector.specificity, r.order), r.declarations.clone()));
+                    let Some(near) = r.near(doc, (s, false), ctx, &|| hit && rest.matches(doc, s, ctx)) else { continue };
+                    if r.is_inside(around, n, pseudo) {
+                        out.push(((ORIGIN_SHADOW + r.origin - ORIGIN_AUTHOR, r.layer, r.strength(near), r.order), r.declarations.clone()));
                     }
                 }
             }
@@ -495,8 +578,9 @@ impl Stylist {
         if let Some(host) = doc.shadow(root).map(|s| s.host).filter(|_| doc.attr(n, "part").is_some()) {
             if let Some(r) = of(doc.root(host)) {
                 for r in r.parts.iter().map(|&i| &r.entries[i as usize]) {
-                    if r.selector.pseudo == pseudo && r.selector.matches(doc, n, ctx) && r.is_inside(around, n, pseudo) {
-                        out.push(((ORIGIN_AUTHOR, u32::MAX, u32::MAX, r.order), r.declarations.clone()));
+                    let hit = || r.selector.pseudo == pseudo && r.selector.matches(doc, n, ctx);
+                    if r.near(doc, (host, false), ctx, &hit).is_some() && r.is_inside(around, n, pseudo) {
+                        out.push(((r.origin, u32::MAX, u64::MAX, r.order), r.declarations.clone()));
                     }
                 }
             }
@@ -808,7 +892,12 @@ impl Stylist {
             cx: ApplyContext { parent, root_font_size: root_size, viewport, fonts },
         };
         let mut matched = self.collect(doc, n, pseudo, ctx, &around);
-        let mut share = share.filter(|_| e.attr("lang").or_else(|| e.attr("xml:lang")).is_none());
+        let mut starting: Vec<Matched> = Vec::new();
+        if matched.iter().any(|m| m.0 .0 >= STARTING) {
+            (starting, matched) = matched.into_iter().partition(|m| m.0 .0 >= STARTING);
+            starting.iter_mut().for_each(|m| m.0 .0 -= STARTING);
+        }
+        let mut share = share.filter(|_| starting.is_empty() && e.attr("lang").or_else(|| e.attr("xml:lang")).is_none());
         if pseudo.is_none() {
             let h = match e.ns {
                 Namespace::Html => hints::presentational_hints(doc, n, e),
@@ -908,6 +997,18 @@ impl Stylist {
             let important = |name: &str| {
                 decls.iter().filter(|d| d.important).any(|d| crate::animate::targets(&d.name, &rtl).iter().any(|t| **t == *name))
             };
+            if !starting.is_empty() && s.display != Display::None && a.is_new(target) {
+                // What the box would look like just before it appears.
+                let mut all: Vec<(Key, &Declaration, bool)> = Vec::new();
+                for (list, first) in [(&matched, false), (&starting, true)] {
+                    all.extend(list.iter().flat_map(|(k, l)| l.iter().map(move |d| (if d.important { important_key(*k) } else { *k }, d, first))));
+                }
+                all.sort_by_key(|d| (d.0, d.2));
+                let list: Vec<&Declaration> = all.iter().map(|d| d.1).collect();
+                let mut from = self.inherit(parent);
+                self.apply_all(&mut from, &list, &cx);
+                a.starts_as(from);
+            }
             s = a.style(target, s, &important, &|s, d| self.apply_all(s, d, &cx));
         }
         finish(&mut s);
