@@ -25,9 +25,15 @@ pub struct Shared {
     pub fetcher: Fetcher,
     /// Whether pages may run scripts.
     pub scripting: Cell<bool>,
+    /// Whether they may open windows although the user has done nothing.
+    pub popups: Cell<bool>,
     /// `localStorage` by origin.
     local: RefCell<HashMap<String, Rc<RefCell<Storage>>>>,
     session: RefCell<HashMap<String, Rc<RefCell<Storage>>>>,
+    /// The latest changes of these, for documents that listen, and how many
+    /// there have been.
+    changes: RefCell<VecDeque<Rc<StorageChange>>>,
+    changed: Cell<u64>,
     /// The last number given to something.
     last: Cell<u64>,
     /// How wide scroll bars are.
@@ -37,7 +43,7 @@ pub type Env = Rc<Shared>;
 
 impl Shared {
     pub fn new(fetcher: Fetcher) -> Env {
-        Rc::new(Shared { fonts: RefCell::new(FontContext::new()), fetcher, scripting: Cell::new(true), scrollbar: Cell::new(15.0), local: RefCell::default(), session: RefCell::default(), last: Cell::new(1 << 32) })
+        Rc::new(Shared { fonts: RefCell::new(FontContext::new()), fetcher, scripting: Cell::new(true), popups: Cell::new(true), scrollbar: Cell::new(15.0), local: RefCell::default(), session: RefCell::default(), changes: RefCell::default(), changed: Cell::new(0), last: Cell::new(1 << 32) })
     }
     fn next(&self) -> u64 {
         self.last.set(self.last.get() + 1);
@@ -54,6 +60,17 @@ impl Shared {
     fn origin_of(&self, url: &Url) -> String {
         Some(url.origin()).filter(|o| o != "null").unwrap_or_else(|| self.opaque_origin())
     }
+}
+
+/// A change that a document has made to a storage area. No key stands for all.
+pub(crate) struct StorageChange {
+    by: LoadId,
+    area: String,
+    pub local: bool,
+    pub key: Option<String>,
+    pub old: Option<String>,
+    pub new: Option<String>,
+    pub url: String,
 }
 
 /// What `localStorage` or `sessionStorage` holds.
@@ -184,8 +201,10 @@ pub enum Action {
     /// `replace` is set.
     Navigate { url: Url, request: Request, replace: bool },
     OpenTab(Url),
+    /// A script has opened a window, see `Page::within`.
+    Popup(u32),
     /// The page changed its own address.
-    /// `state` numbers what the page remembers for the entry.
+    /// `state` is the step in the history of the page, see `Page::restore`.
     SetUrl { url: Url, replace: bool, state: u32 },
     /// Moves through the history.
     Go(i32),
@@ -193,6 +212,8 @@ pub enum Action {
     Close,
     /// Puts text on the clipboard.
     Copy(String),
+    /// Shows nothing but the page, or no longer.
+    Fullscreen(bool),
 }
 
 impl Action {
@@ -279,6 +300,8 @@ pub struct Core {
     /// Where Tab goes on from if nothing has the focus.
     pub(crate) start_at: Option<NodeId>,
     pub(crate) activation: Option<crate::js::frames::Activation>,
+    /// How many changes of storage areas the document knows of.
+    storage_seen: u64,
     pub(crate) resetting: Vec<NodeId>,
     /// Names that the controls of forms have been found by.
     pub(crate) past_names: HashMap<(NodeId, String), NodeId>,
@@ -395,6 +418,7 @@ impl Core {
             submitting: Vec::new(),
             start_at: None,
             activation: None,
+            storage_seen: env.changed.get(),
             resetting: Vec::new(),
             past_names: HashMap::new(),
             no_autofocus: false,
@@ -863,10 +887,35 @@ impl Core {
         self.console.push((level, text.to_string()));
     }
 
+    fn storage_key(&self) -> String {
+        if self.url.scheme == "file" { "file://".to_string() } else { self.origin.clone() }
+    }
     pub(crate) fn storage(&self, local: bool) -> Rc<RefCell<Storage>> {
         let all = if local { &self.env.local } else { &self.env.session };
-        let key = if self.url.scheme == "file" { "file://".to_string() } else { self.origin.clone() };
-        all.borrow_mut().entry(key).or_default().clone()
+        all.borrow_mut().entry(self.storage_key()).or_default().clone()
+    }
+    /// Tells other documents of a change of a storage area.
+    pub(crate) fn storage_changed(&self, local: bool, key: Option<String>, old: Option<String>, new: Option<String>) {
+        if old == new && key.is_some() {
+            return;
+        }
+        let mut all = self.env.changes.borrow_mut();
+        all.push_back(Rc::new(StorageChange { by: self.load, area: self.storage_key(), local, key, old, new, url: self.url.to_string() }));
+        if all.len() > 500 {
+            all.pop_front();
+        }
+        self.env.changed.set(self.env.changed.get() + 1);
+    }
+    pub(crate) fn has_storage_news(&self) -> bool {
+        self.storage_seen != self.env.changed.get()
+    }
+    /// The changes that others have made since the last time.
+    pub(crate) fn storage_news(&mut self) -> Vec<Rc<StorageChange>> {
+        let new = self.env.changed.get() - std::mem::replace(&mut self.storage_seen, self.env.changed.get());
+        let all = self.env.changes.borrow();
+        let area = self.storage_key();
+        let from = all.len().saturating_sub(new as usize);
+        all.iter().skip(from).filter(|c| c.by != self.load && c.area == area).cloned().collect()
     }
 
     pub(crate) fn is_xml(&self, document: NodeId) -> bool {

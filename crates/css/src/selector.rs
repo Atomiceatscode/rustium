@@ -887,7 +887,7 @@ impl<'a> Parser<'a> {
             "seeking" => Simple::State(SEEKING),
             "stalled" => Simple::State(STALLED),
             "buffering" => Simple::State(BUFFERING),
-            "fullscreen" | "-webkit-full-screen" => Simple::State(FULLSCREEN),
+            "fullscreen" | "-webkit-full-screen" => Simple::Layer(3),
             "visited" | "autofill" | "-webkit-autofill" | "picture-in-picture" | "active-view-transition"
             | "volume-locked" | "target-current" => Simple::Never,
             _ => return None,
@@ -1360,7 +1360,7 @@ fn matches_simple(s: &Simple, doc: &Document, n: NodeId, e: &Element, ctx: &Matc
             let field = e.is_html("textarea") || (e.is_html("input") && !is_push_control(e));
             editable || (field && e.attr("readonly").is_none() && e.attr("disabled").is_none())
         }
-        Simple::Layer(l) => e.state.layer == *l,
+        Simple::Layer(l) => e.state.layer == *l || *l == 2 && e.state.layer == 3,
         Simple::Open => matches!(e.name.as_str(), "details" | "dialog") && e.attr("open").is_some(),
         Simple::Enabled => is_form_control(e) && !is_disabled(doc, n),
         Simple::Disabled => is_form_control(e) && is_disabled(doc, n),

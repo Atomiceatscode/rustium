@@ -178,23 +178,64 @@ pub struct Shape {
     pub unique: bool,
 }
 
+/// Shapes by number, without those that are gone.
+#[derive(Default)]
+struct ShapeList(Vec<Option<Box<Shape>>>);
+
+impl std::ops::Index<usize> for ShapeList {
+    type Output = Shape;
+    #[inline]
+    fn index(&self, i: usize) -> &Shape {
+        self.0[i].as_ref().expect("shapes in use stay")
+    }
+}
+impl std::ops::IndexMut<usize> for ShapeList {
+    #[inline]
+    fn index_mut(&mut self, i: usize) -> &mut Shape {
+        self.0[i].as_mut().expect("shapes in use stay")
+    }
+}
+
 #[derive(Default)]
 pub struct Shapes {
-    list: Vec<Shape>,
+    list: ShapeList,
     roots: FastMap<Option<ObjId>, ShapeId>,
 }
 
 impl Shapes {
+    /// Empties shapes that no object can get anymore. Their numbers aren't
+    /// used again, as caches may still have them.
+    fn sweep(&mut self, used: impl Iterator<Item = ShapeId>) {
+        let mut live = vec![false; self.list.0.len()];
+        let mut todo: Vec<ShapeId> = Vec::new();
+        for s in used.chain(self.roots.values().copied()).chain([ShapeId(1)]) {
+            if s.0 != 0 && live.get_mut(s.i()).is_some_and(|l| !std::mem::replace(l, true)) {
+                todo.push(s);
+            }
+        }
+        while let Some(s) = todo.pop() {
+            for t in &self.list[s.i()].transitions {
+                if !std::mem::replace(&mut live[t.2.i()], true) {
+                    todo.push(t.2);
+                }
+            }
+        }
+        for (s, live) in self.list.0.iter_mut().zip(live) {
+            if !live {
+                *s = None;
+            }
+        }
+    }
     pub fn get(&self, id: ShapeId) -> &Shape {
         &self.list[id.i()]
     }
     fn add(&mut self, s: Shape) -> ShapeId {
-        if self.list.is_empty() {
+        if self.list.0.is_empty() {
             // Shape 0 marks unused caches.
-            self.list.push(Shape { proto: None, table: Rc::default(), len: 0, transitions: vec![], unique: true });
+            self.list.0.push(None);
         }
-        self.list.push(s);
-        ShapeId(self.list.len() as u32 - 1)
+        self.list.0.push(Some(Box::new(s)));
+        ShapeId(self.list.0.len() as u32 - 1)
     }
 
     /// The shape of empty objects with this prototype.
@@ -685,7 +726,19 @@ pub struct Env {
 }
 
 #[derive(Default)]
+/// What a realm that is no longer in use keeps alive, if something else still
+/// refers to it.
+pub struct Retired {
+    pub realm: u32,
+    /// Objects that need the whole realm.
+    pub probes: Vec<ObjId>,
+    pub roots: Vec<Value>,
+    pub envs: Vec<EnvId>,
+}
+
 struct Marks {
+    /// Realms that functions belong to, by number. Empty if no one asks.
+    realms: Vec<bool>,
     objs: Vec<bool>,
     strs: Vec<bool>,
     envs: Vec<bool>,
@@ -995,8 +1048,15 @@ impl Heap {
 
     /// Frees everything that cannot be reached from the roots. Returns the
     /// callbacks and held values of finalised objects.
-    pub fn collect(&mut self, roots: impl Iterator<Item = Value>, envs: impl Iterator<Item = EnvId>) -> Vec<(Value, Value)> {
+    /// Leaves in `retired` only the realms that are gone.
+    pub fn collect(
+        &mut self,
+        roots: impl Iterator<Item = Value>,
+        envs: impl Iterator<Item = EnvId>,
+        retired: &mut Vec<Retired>,
+    ) -> Vec<(Value, Value)> {
         let mut m = Marks {
+            realms: vec![false; retired.iter().map(|r| r.realm as usize + 1).max().unwrap_or(0)],
             objs: vec![false; self.objs.len()],
             strs: vec![false; self.strs.len()],
             envs: vec![false; self.envs.len()],
@@ -1013,10 +1073,30 @@ impl Heap {
             m.strs[s.i()] = true;
         }
         self.trace(&mut m, &mut gray);
-        self.weak_maps(&mut m, &mut gray);
+        loop {
+            self.revive(retired, &mut m, &mut gray);
+            self.weak_maps(&mut m, &mut gray);
+            if !self.revive(retired, &mut m, &mut gray) {
+                break;
+            }
+        }
         let finalized = self.weak_references(&mut m, &mut gray);
+        self.revive(retired, &mut m, &mut gray);
         self.sweep(&m);
         finalized
+    }
+
+    /// Marks what retired realms need that turned out to be in use.
+    fn revive(&self, retired: &mut Vec<Retired>, m: &mut Marks, gray: &mut Vec<ObjId>) -> bool {
+        let mut any = false;
+        while let Some(i) = retired.iter().position(|r| m.realms[r.realm as usize] || r.probes.iter().any(|o| m.objs[o.i()])) {
+            let r = retired.swap_remove(i);
+            any = true;
+            r.roots.into_iter().for_each(|v| self.mark(v, m, gray));
+            r.envs.into_iter().for_each(|e| self.mark_env(e, m, gray));
+            self.trace(m, gray);
+        }
+        any
     }
 
     fn mark(&self, v: Value, m: &mut Marks, gray: &mut Vec<ObjId>) {
@@ -1076,6 +1156,14 @@ impl Heap {
         // Allocates nothing for the common kinds with a single environment.
         let mut envs: Vec<EnvId> = Vec::new();
         let mut first = NO_ENV;
+        let realm = match k {
+            Kind::Closure(f) => Some(f.realm),
+            Kind::Native(f) => Some(f.realm),
+            _ => None,
+        };
+        if let Some(r) = realm.and_then(|r| m.realms.get_mut(r as usize)) {
+            *r = true;
+        }
         let mut one = |v: Value| self.mark(v, m, gray);
         match k {
             Kind::Closure(c) => {
@@ -1304,6 +1392,7 @@ impl Heap {
         }
         // An object index can be used again, so its shape must not survive.
         self.shapes.roots.retain(|p, _| p.is_none_or(|p| m.objs[p.i()]));
+        self.shapes.sweep(self.objs.iter().map(|o| o.shape));
         self.allocated = 0;
         self.threshold = live.max(32 << 20);
     }

@@ -345,6 +345,20 @@ fn listeners(vm: &mut Vm, t: Target) -> Option<Rc<Listeners>> {
     };
     host_object(vm, Value::Obj(o))?.get()
 }
+/// The listeners of the window, for the one that takes its place.
+pub(super) fn window_listeners(vm: &mut Vm) -> Option<Rc<dyn HostData>> {
+    let g = vm.global;
+    match &vm.heap[g].kind {
+        Kind::Platform(h) | Kind::Host(h) => h.data.clone(),
+        _ => None,
+    }
+}
+pub(super) fn give_listeners(vm: &mut Vm, l: Rc<dyn HostData>) {
+    let g = vm.global;
+    if let Kind::Platform(h) | Kind::Host(h) = &mut vm.heap[g].kind {
+        h.data = Some(l);
+    }
+}
 /// Takes all listeners and handlers away from a target.
 pub(crate) fn forget_listeners(vm: &mut Vm, t: Target) {
     if let Some(l) = listeners(vm, t) {

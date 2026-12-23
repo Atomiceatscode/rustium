@@ -1284,12 +1284,6 @@ const ELEMENT: &[M] = &[
     M::Fn("insertAdjacentHTML", 2, insert_adjacent_html),
     M::Fn("insertAdjacentElement", 2, insert_adjacent_element),
     M::Fn("insertAdjacentText", 2, insert_adjacent_text),
-    M::Fn("requestFullscreen", 0, |vm, _, _| {
-        let p = vm.new_promise();
-        let e = vm.type_error("fullscreen error");
-        vm.reject_promise(p, e);
-        Ok(Value::Obj(p))
-    }),
     M::Fn("setPointerCapture", 1, |_, _, _| Ok(Value::Undefined)),
     M::Fn("releasePointerCapture", 1, |_, _, _| Ok(Value::Undefined)),
     M::Fn("hasPointerCapture", 1, |_, _, _| Ok(Value::Bool(false))),

@@ -26,6 +26,7 @@ enum Status {
 
 pub struct Module {
     pub url: String,
+    pub(crate) realm: u32,
     /// `None` for modules that are not code, such as JSON.
     code: Option<(Rc<Func>, Rc<Unit>)>,
     env: EnvId,
@@ -58,6 +59,13 @@ pub struct Module {
 }
 
 impl Module {
+    pub(crate) fn namespaces(&self) -> impl Iterator<Item = ObjId> {
+        self.namespace.into_iter().chain(self.deferred)
+    }
+    /// The realm is gone.
+    pub(crate) fn forget(&mut self) {
+        *self = Module { realm: self.realm, ..Module::empty() };
+    }
     pub(crate) fn roots(&self, out: &mut Vec<Value>, envs: &mut Vec<EnvId>) {
         envs.push(self.env);
         out.extend(self.error);
@@ -69,6 +77,7 @@ impl Module {
     fn empty() -> Module {
         Module {
             url: String::new(),
+            realm: 0,
             code: None,
             env: NO_ENV,
             requests: Vec::new(),
@@ -165,7 +174,7 @@ impl Vm {
             Err(e) => return Err(self.syntax_failure(e, &source)),
         };
         let id = self.modules.len() as u32;
-        let mut m = Module { url: source.url.clone(), ..Module::empty() };
+        let mut m = Module { url: source.url.clone(), realm: self.realm, ..Module::empty() };
         for s in func.body.borrow().iter() {
             match s {
                 Stmt::Import(d) => {
@@ -207,7 +216,7 @@ impl Vm {
     /// A module with ready values, such as parsed JSON as `default`.
     pub fn new_value_module(&mut self, url: &str, exports: &[(&str, Value)]) -> u32 {
         let env = self.heap.new_env(NO_ENV, exports.iter().map(|e| e.1).collect());
-        let mut m = Module { url: url.into(), env, status: Status::Evaluated, ..Module::empty() };
+        let mut m = Module { url: url.into(), realm: self.realm, env, status: Status::Evaluated, ..Module::empty() };
         for (name, _) in exports {
             let n = self.heap.atoms.intern(name);
             m.local_exports.push((n, n));

@@ -117,7 +117,11 @@ impl Page {
         }
     }
     pub fn needs_update(&self) -> bool {
-        self.deref().needs_update() || self.frames().iter().any(|c| c.needs_update())
+        let frames = match &self.inner {
+            Inner::Plain(_) => Vec::new(),
+            Inner::Web(vm) => js::frames::cores_shown(vm),
+        };
+        self.deref().needs_update() || frames.iter().any(|c| c.needs_update())
     }
     pub fn paint(&mut self, canvas: &mut Canvas) {
         if let Some(vm) = self.framed() {
@@ -188,11 +192,54 @@ impl Page {
         }
         true
     }
-    /// Goes to a history entry that belongs to this document.
-    pub fn restore(&mut self, url: &Url, state: u32) {
+    /// Goes to a step in the history of this document and its frames.
+    pub fn restore(&mut self, step: u32) {
         if let Some(vm) = self.vm() {
-            js::restore(vm, url, state);
+            js::frames::travel(vm, step as usize);
         }
+    }
+    /// Does that relative to the current one.
+    pub fn restore_by(&mut self, delta: i32) {
+        if let Some(vm) = self.vm() {
+            js::frames::travel_by(vm, delta);
+        }
+    }
+    /// How many entries there are in the history before this page.
+    pub fn set_history(&mut self, before: usize) {
+        self.frames.before = before as u32;
+    }
+    /// Opens a window for an address, without a connection to this page.
+    pub fn open(&mut self, url: Url) {
+        if let Some(vm) = self.vm() {
+            js::frames::open_alone(vm, url);
+        }
+    }
+    /// Ends what fills the screen because the user wants that.
+    pub fn end_fullscreen(&mut self) {
+        if let Some(vm) = self.vm() {
+            if let Err(e) = js::hosted(vm, "endFullscreen", &[]) {
+                js::report(vm, e);
+            }
+            js::checkpoint(vm);
+        }
+    }
+    /// The windows that the page has opened.
+    pub fn windows(&self) -> Vec<u32> {
+        match &self.inner {
+            Inner::Plain(_) => Vec::new(),
+            Inner::Web(vm) => js::frames::windows(vm),
+        }
+    }
+    /// Does something with a window that the page has opened as if that were
+    /// the page. `None` if it is closed.
+    pub fn within<R>(&mut self, window: u32, f: impl FnOnce(&mut Page) -> R) -> Option<R> {
+        let Inner::Web(vm) = &mut self.inner else { return None };
+        let before = js::frames::select(vm, window)?;
+        let r = f(self);
+        if let Inner::Web(vm) = &mut self.inner {
+            js::frames::deselect(vm, before);
+        }
+        Some(r)
     }
     /// The user is about to leave the page.
     pub fn leave(&mut self) {
@@ -224,12 +271,13 @@ impl Page {
         }
         if let Some(vm) = self.framed() {
             let (ctx, ix, iy) = js::frames::at(vm, x, y);
+            let top = js::frames::top(vm);
             if let Some(old) = js::frames::pointer_over(vm, ctx) {
                 js::frames::enter_context(vm, old, |vm| {
-                    if old != 0 {
+                    if old != top {
                         js::core(vm).hover(-1.0, -1.0);
                     }
-                    interact::mouse_move(vm, (old == 0).then_some((x, y)), keys);
+                    interact::mouse_move(vm, (old == top).then_some((x, y)), keys);
                 });
             }
             return js::frames::enter_context(vm, ctx, |vm| {
@@ -284,7 +332,7 @@ impl Page {
     pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32, keys: Modifiers) {
         if let Some(vm) = self.framed() {
             let (ctx, ix, iy) = js::frames::at(vm, x, y);
-            if ctx != 0 {
+            if ctx != js::frames::top(vm) {
                 let done = js::frames::enter_context(vm, ctx, |vm| {
                     if !interact::wheel(vm, ix, iy, dx, dy, keys) {
                         return true;

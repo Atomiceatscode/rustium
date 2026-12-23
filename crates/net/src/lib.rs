@@ -560,7 +560,7 @@ fn origin(url: &Url) -> Result<Origin, Error> {
 }
 
 /// The `Referer` value under `strict-origin-when-cross-origin`.
-fn referrer(from: &Url, to: &Url) -> Option<String> {
+pub fn referrer(from: &Url, to: &Url) -> Option<String> {
     if !matches!(from.scheme.as_str(), "http" | "https") || (from.scheme == "https" && to.scheme != "https") {
         return None;
     }

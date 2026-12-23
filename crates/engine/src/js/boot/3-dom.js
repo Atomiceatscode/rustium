@@ -12,7 +12,7 @@ const cls = (name) => global[name];
 fill(Document, {
   get location() { return isPage(this) ? location : null; },
   set location(v) { if (isPage(this)) location.href = v; },
-  get defaultView() { return isPage(this) ? global : null; },
+  get defaultView() { return isPage(this) ? win : null; },
   get cookie() { return isPage(this) ? N.cookie() : ''; },
   set cookie(v) { if (isPage(this)) N.setCookie(`${v}`); },
   get readyState() { return isPage(this) ? N.readyState() : 'complete'; },
@@ -46,9 +46,11 @@ fill(Document, {
   get scrollingElement() { return this.compatMode === 'BackCompat' ? this.body : this.documentElement; },
   get designMode() { return 'off'; }, set designMode(v) {},
   get dir() { return this.documentElement?.dir ?? ''; }, set dir(v) { if (this.documentElement) this.documentElement.dir = v; },
-  get fullscreenElement() { return null; }, get fullscreenEnabled() { return false; }, get fullscreen() { return false; },
-  exitFullscreen() { return Promise.reject(new TypeError('Document not active')); },
-  get webkitFullscreenElement() { return null; }, get webkitFullscreenEnabled() { return false; },
+  get fullscreenElement() { return fullscreenIn(this); }, get fullscreenEnabled() { return isPage(this) && N.mayFullscreen(); }, get fullscreen() { return isPage(this) && full.length > 0; },
+  set fullscreenElement(v) {}, set fullscreenEnabled(v) {}, set fullscreen(v) {},
+  exitFullscreen() { return isPage(this) ? exitFullscreen() : Promise.reject(new TypeError('Document not active')); },
+  get webkitFullscreenElement() { return this.fullscreenElement; }, get webkitFullscreenEnabled() { return this.fullscreenEnabled; }, get webkitCurrentFullScreenElement() { return this.fullscreenElement; }, get webkitIsFullScreen() { return this.fullscreen; },
+  webkitExitFullscreen() { this.exitFullscreen().catch(() => {}); }, webkitCancelFullScreen() { this.exitFullscreen().catch(() => {}); },
   get pictureInPictureElement() { return null; }, get pictureInPictureEnabled() { return false; }, get pointerLockElement() { return null; },
   exitPointerLock() {},
   get featurePolicy() { return { allowsFeature: () => true, features: () => [], allowedFeatures: () => [], getAllowlistForFeature: () => [] }; },
@@ -83,7 +85,7 @@ Object.defineProperty(document, 'location', { get: { location() { return locatio
 delete Document.prototype.location;
 fill(ShadowRoot, {
   get activeElement() { return N.activeIn(this); },
-  get fullscreenElement() { return null; }, get pointerLockElement() { return null; }, get pictureInPictureElement() { return null; },
+  get fullscreenElement() { return fullscreenIn(this); }, set fullscreenElement(v) {}, get pointerLockElement() { return null; }, get pictureInPictureElement() { return null; },
   getAnimations() { return []; },
 });
 
@@ -229,8 +231,8 @@ fill(cls('HTMLSelectElement'), {
   showPicker() {
     if (N.isDisabled(this)) throw error('InvalidStateError', "Failed to execute 'showPicker' on 'HTMLSelectElement': showPicker() cannot be used on immutable controls.");
     allowPicker(this, true);
-    if (this.multiple || this.size > 1 || !N.isShown(this)) throw error('NotSupportedError', "Failed to execute 'showPicker' on 'HTMLSelectElement': showPicker() requires the select is rendered as a drop-down box.");
-    N.openSelect(this);
+    if (!N.isShown(this)) throw error('NotSupportedError', "Failed to execute 'showPicker' on 'HTMLSelectElement': showPicker() requires the select is rendered as a drop-down box.");
+    if (!this.multiple && this.size <= 1) N.openSelect(this);
   },
 });
 
@@ -481,7 +483,7 @@ fill(cls('HTMLImageElement'), {
   get x() { return Math.round(this.getBoundingClientRect().x); }, get y() { return Math.round(this.getBoundingClientRect().y); },
 });
 fill(Element, {
-  requestFullscreen() { return Promise.reject(new TypeError('fullscreen error')); }, webkitRequestFullscreen() {},
+  requestFullscreen(options) { return enterFullscreen(this); }, webkitRequestFullscreen() { enterFullscreen(this).catch(() => {}); }, webkitRequestFullScreen() { enterFullscreen(this).catch(() => {}); },
   requestPointerLock() { return Promise.reject(error('NotSupportedError', 'Not supported.')); },
   setPointerCapture() {}, releasePointerCapture() {}, hasPointerCapture() { return false; },
   computedStyleMap() {

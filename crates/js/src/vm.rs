@@ -105,8 +105,12 @@ pub struct Hooks {
     pub own_keys: Option<fn(&mut Vm, ObjId) -> Res<Vec<PropKey>>>,
     /// Finds global names that no variable has, such as element ids.
     pub global: Option<fn(&mut Vm, Atom) -> Option<Value>>,
-    /// Adds the values that the embedder keeps alive.
-    pub trace: Option<fn(&Vm, &mut Vec<Value>)>,
+    /// Adds the values that the embedder keeps alive for a realm.
+    pub trace: Option<fn(&Vm, u32, &mut Vec<Value>)>,
+    /// Adds objects that lead to a retired realm in ways the heap can't see.
+    pub probes: Option<fn(&Vm, u32, &mut Vec<ObjId>)>,
+    /// Called after a collection, with the realms that are gone.
+    pub swept: Option<fn(&mut Vm, &[u32])>,
     /// Called now and then by long running code. False stops it.
     pub tick: Option<fn(&mut Vm) -> bool>,
     /// The realm that a native function should run in because of its `this`,
@@ -190,6 +194,9 @@ pub struct Realm {
     last_match: Option<(Str, Vec<usize>)>,
     regexp_proto_shape: ShapeId,
     pub host: Option<Box<dyn std::any::Any>>,
+    permanent: Vec<Value>,
+    /// Goes when nothing refers to it anymore.
+    retired: bool,
 }
 
 pub struct Vm {
@@ -238,6 +245,8 @@ pub struct Vm {
     pub new_target: Value,
     /// Objects that are never collected.
     pub permanent: Vec<Value>,
+    /// Realms that native code goes back to.
+    pub held: Vec<u32>,
     /// Objects the embedder holds, by handle.
     pub handles: Vec<Option<Value>>,
     free_handles: Vec<u32>,
@@ -310,6 +319,7 @@ impl Vm {
             callee: object,
             new_target: Value::Undefined,
             permanent: Vec::new(),
+            held: Vec::new(),
             handles: Vec::new(),
             free_handles: Vec::new(),
             jobs: VecDeque::new(),
@@ -373,6 +383,8 @@ impl Vm {
             last_match: None,
             regexp_proto_shape: null,
             host,
+            permanent: Vec::new(),
+            retired: false,
         };
         if self.parked.is_empty() {
             self.parked.push(new(None));
@@ -416,6 +428,15 @@ impl Vm {
         swap(&mut r.last_match, &mut self.last_match);
         swap(&mut r.regexp_proto_shape, &mut self.regexp_proto_shape);
         swap(&mut r.host, &mut self.host);
+        swap(&mut r.permanent, &mut self.permanent);
+    }
+    /// Lets a realm go as soon as nothing refers to it.
+    pub fn retire(&mut self, realm: u32) {
+        if let Some(r) = self.parked.get_mut(realm as usize).filter(|_| realm != 0) {
+            r.retired = true;
+            // What the embedder has for it isn't counted otherwise.
+            self.heap.allocated += 4 << 20;
+        }
     }
 
     /// The realm to run a function in, if it is not the current one.
@@ -505,9 +526,28 @@ impl Vm {
         roots.extend(self.intrinsics.iter().map(|&o| Value::Obj(o)));
         roots.extend([Value::Obj(self.global), Value::Obj(self.global_this), Value::Obj(self.callee), self.new_target]);
         roots.extend(self.lexicals.iter().map(|l| l.0));
-        for r in &self.parked {
-            roots.extend(r.intrinsics.iter().chain([&r.global, &r.global_this]).chain(&r.undefined_like).map(|&o| Value::Obj(o)));
-            roots.extend(r.lexicals.iter().map(|l| l.0));
+        let mut retired: Vec<Retired> = Vec::new();
+        for (i, r) in self.parked.iter().enumerate() {
+            let i = i as u32;
+            if r.global == ObjId(u32::MAX) {
+                continue;
+            }
+            let mut own = Vec::new();
+            own.extend(r.intrinsics.iter().chain([&r.global, &r.global_this]).chain(&r.undefined_like).map(|&o| Value::Obj(o)));
+            own.extend(r.lexicals.iter().map(|l| l.0));
+            own.extend(&r.permanent);
+            if let Some(f) = self.hooks.trace.filter(|_| i != self.realm) {
+                f(self, i, &mut own);
+            }
+            if r.retired && i != self.realm && !self.held.contains(&i) {
+                let mut probes = vec![r.global];
+                if let Some(f) = self.hooks.probes {
+                    f(self, i, &mut probes);
+                }
+                retired.push(Retired { realm: i, probes, roots: own, envs: Vec::new() });
+            } else {
+                roots.append(&mut own);
+            }
         }
         roots.extend(&self.permanent);
         roots.extend(self.handles.iter().flatten());
@@ -529,13 +569,46 @@ impl Vm {
             }
         }
         for m in &self.modules {
-            m.roots(&mut roots, &mut envs);
+            match retired.iter_mut().find(|r| r.realm == m.realm) {
+                Some(r) => {
+                    m.roots(&mut r.roots, &mut r.envs);
+                    r.probes.extend(m.namespaces());
+                }
+                None => m.roots(&mut roots, &mut envs),
+            }
         }
         if let Some(f) = self.hooks.trace {
-            f(self, &mut roots);
+            f(self, self.realm, &mut roots);
         }
-        for (callback, held) in self.heap.collect(roots.into_iter(), envs.into_iter()) {
+        for (callback, held) in self.heap.collect(roots.into_iter(), envs.into_iter(), &mut retired) {
             self.jobs.push_back(Job::Call(callback, vec![held]));
+        }
+        let gone: Vec<u32> = retired.into_iter().map(|r| r.realm).collect();
+        for &i in &gone {
+            self.modules.iter_mut().filter(|m| m.realm == i).for_each(|m| m.forget());
+            let nothing = ObjId(u32::MAX);
+            let null = ShapeId(1);
+            self.parked[i as usize] = Realm {
+                intrinsics: Vec::new(),
+                global: nothing,
+                global_this: nothing,
+                lexical_index: FastMap::default(),
+                lexicals: Vec::new(),
+                object_shape: null,
+                array_shape: null,
+                fn_shapes: [null; 4],
+                immutable_proto: None,
+                undefined_like: None,
+                typed_ctors: Vec::new(),
+                last_match: None,
+                regexp_proto_shape: null,
+                host: None,
+                permanent: Vec::new(),
+                retired: true,
+            };
+        }
+        if let Some(f) = self.hooks.swept {
+            f(self, &gone);
         }
     }
 
@@ -880,10 +953,12 @@ impl Vm {
         if !self.parked.is_empty() {
             if let Some(r) = self.other_realm(id, this) {
                 let caller = self.caller;
+                self.held.extend([self.realm, r]);
                 let before = self.switch(r);
                 self.caller = before;
                 let r = self.call_here(f, id, this, args);
                 self.switch(before);
+                self.held.truncate(self.held.len() - 2);
                 self.caller = caller;
                 return r;
             }
@@ -982,10 +1057,12 @@ impl Vm {
         if !self.parked.is_empty() {
             if let Some(r) = self.other_realm(f, Value::Undefined) {
                 let caller = self.caller;
+                self.held.extend([self.realm, r]);
                 let before = self.switch(r);
                 self.caller = before;
                 let r = self.construct_here(f, args, new_target);
                 self.switch(before);
+                self.held.truncate(self.held.len() - 2);
                 self.caller = caller;
                 return r;
             }
@@ -1609,9 +1686,11 @@ impl Vm {
     pub(crate) fn resume(&mut self, id: ObjId, how: Resume, v: Value) -> Res {
         if !self.parked.is_empty() {
             if let Some(r) = self.coroutine(id).map(|c| c.func).and_then(|f| self.other_realm(f, Value::Undefined)) {
+                self.held.extend([self.realm, r]);
                 let before = self.switch(r);
                 let r = self.resume_here(id, how, v);
                 self.switch(before);
+                self.held.truncate(self.held.len() - 2);
                 return r;
             }
         }

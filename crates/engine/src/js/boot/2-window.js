@@ -1243,7 +1243,7 @@ class Location {
 }
 const location = new Location(SECRET);
 {
-  const go = (url, replace) => N.navigate(url, replace || N.readyState() !== 'complete' && false);
+  const go = (url, replace) => N.navigate(url, replace || N.readyState() !== 'complete' && N.activation() < 2);
   const set = (name) => function (v) { const p = N.setUrlPart(N.pageUrl(), name, v); if (p) go(p[HREF], false); };
   const to = (url, replace) => {
     const p = N.resolve(url, true);
@@ -1278,10 +1278,10 @@ const location = new Location(SECRET);
 expose('Location', Location);
 
 const states = new Map();
-let stateId = 0, state = null, entries = 1;
+let stateId = 0, state = null;
 class History {
   constructor(key) { secret(key); }
-  get length() { return entries; }
+  get length() { return N.historyLength(); }
   get state() { return state; }
   get scrollRestoration() { return this === history ? restoration : 'auto'; }
   set scrollRestoration(v) { if (v === 'auto' || v === 'manual') restoration = v; }
@@ -1300,8 +1300,7 @@ class History {
     }
     state = clone(data === undefined ? null : data, [], `'${name}' on 'History'`);
     states.set(++stateId, state);
-    if (!replace) entries++;
-    N.setPageUrl(href, replace, stateId);
+    N.setPageUrl(href, replace, stateId, pack(state, [], `'${name}' on 'History'`));
   }
   pushState(data, title, url = null) { need(arguments, 2, 'pushState', 'History'); this.#change('pushState', data, url, false); }
   replaceState(data, title, url = null) { need(arguments, 2, 'replaceState', 'History'); this.#change('replaceState', data, url, true); }
@@ -1313,6 +1312,8 @@ register('popState', (id) => {
   state = states.get(id) ?? null;
   N.fire(global, new global.PopStateEvent('popstate', { state }));
 });
+register('stored', (local, key, oldValue, newValue, url) => { N.fire(global, new global.StorageEvent('storage', { key, oldValue, newValue, url, storageArea: N.storage(local) })); });
+register('giveState', (list, id) => { [state] = unpack(list); states.set(stateId = id, state); });
 register('hashChanged', (oldURL, newURL) => {
   setTimeout(() => N.fire(global, new global.HashChangeEvent('hashchange', { oldURL, newURL })));
 });
@@ -1378,9 +1379,9 @@ class Screen extends EventTarget {
 }
 expose('Screen', Screen);
 const screen = new Screen(SECRET);
-class BarProp { constructor(key) { secret(key); } get visible() { return true; } }
+class BarProp { constructor(key) { secret(key); } get visible() { return !N.window('popup'); } }
 expose('BarProp', BarProp);
-const bar = new BarProp(SECRET);
+const BARS = Array.from({ length: 6 }, () => new BarProp(SECRET));
 class VisualViewport extends EventTarget {
   constructor(key) { secret(key); super(); }
   get width() { return N.viewport()[0]; } get height() { return N.viewport()[1]; } get scale() { return 1; } get offsetLeft() { return 0; } get offsetTop() { return 0; }
@@ -1559,9 +1560,9 @@ for (const [name, get] of Object.entries({
   innerWidth: () => Math.round(N.viewport()[0]), innerHeight: () => Math.round(N.viewport()[1]),
   outerWidth: () => Math.round(N.viewport()[0]), outerHeight: () => Math.round(N.viewport()[1]) + 78,
   devicePixelRatio: view(2), scrollX: view(4), scrollY: view(5), pageXOffset: view(4), pageYOffset: view(5),
-  screenX: () => 0, screenY: () => 0, screenLeft: () => 0, screenTop: () => 0,
+  screenX: () => N.window('left'), screenY: () => N.window('top edge'), screenLeft: () => N.window('left'), screenTop: () => N.window('top edge'),
   screen: () => screen, performance: () => performance, visualViewport: () => visualViewport, length: () => N.window('length'),
-  origin: () => origin(), locationbar: () => bar, menubar: () => bar, personalbar: () => bar, scrollbars: () => bar, statusbar: () => bar, toolbar: () => bar,
+  origin: () => origin(), locationbar: () => BARS[0], menubar: () => BARS[1], personalbar: () => BARS[2], scrollbars: () => BARS[3], statusbar: () => BARS[4], toolbar: () => BARS[5],
   external: () => external, clientInformation: () => navigator,
 })) replaceable(name, get);
 const external = Object.freeze({ AddSearchProvider() {}, IsSearchProviderInstalled() {} });
@@ -1570,11 +1571,17 @@ fixed('window', { window() { return win; } }.window);
 fixed('document', { document() { return document; } }.document);
 fixed('top', { top() { return N.window('top'); } }.top);
 fixed('location', { location() { return location; } }.location, { location(v) { location.href = v; } }.location);
-let opener = null;
+const windowFeatures = (s) => {
+  const out = new Map();
+  for (const [, name, value = ''] of s.toLowerCase().matchAll(/([^\t\n\f\r =,]+)(?:[\t\n\f\r ]*=[\t\n\f\r =]*([^\t\n\f\r =,]*))?/g))
+    out.set(name, value === '' || value === 'yes' || value === 'true' ? 1 : parseInt(value, 10) || 0);
+  return out;
+};
 extend(global, {
   get name() { return N.windowName(); }, set name(v) { N.windowName(v); },
   get status() { return status; }, set status(v) { status = `${v}`; },
-  get opener() { return opener; }, set opener(v) { opener = v; },
+  get opener() { return N.window.call(this ?? win, 'opener'); },
+  set opener(v) { if (v === null) N.window.call(this ?? win, 'disown'); else Object.defineProperty(this ?? global, 'opener', { value: v, writable: true, enumerable: true, configurable: true }); },
   get closed() { return N.window('closed'); },
   get frameElement() { return N.window('element'); },
   get history() { return history; },
@@ -1590,14 +1597,20 @@ extend(global, {
   confirm(message = '') { N.log('info', `confirm: ${message}`); return false; },
   prompt(message = '', value = '') { N.log('info', `prompt: ${message}`); return null; },
   print() {}, stop() {}, focus() {}, blur() {}, close() { N.close(); },
-  open(url = '', target = '_blank') {
-    if (`${url}` === '') return null;
-    const p = N.resolve(url, true);
-    if (!p) throw error('SyntaxError', `Failed to execute 'open' on 'Window': Unable to open a window with invalid URL '${url}'.`);
-    const w = N.navigateNamed(`${target}`, p[HREF]);
-    if (w) return w;
-    N.openTab(p[HREF]);
-    return null;
+  open(url = '', target = '_blank', features = '') {
+    let p = null;
+    if ((url = `${url}`) !== '') {
+      p = N.resolve(url, true);
+      if (!p) throw error('SyntaxError', `Failed to execute 'open' on 'Window': Unable to open a window with invalid URL '${url}'.`);
+    }
+    const f = windowFeatures(`${features}`), on = (k) => f.has(k) && f.get(k) !== 0;
+    const size = (...names) => { const k = names.find((n) => f.get(n)); return k ? Math.max(100, f.get(k)) : null; };
+    const w = size('width', 'innerwidth'), h = size('height', 'innerheight');
+    const quiet = on('noreferrer');
+    for (const [k, o] of [['screenx', 'left'], ['screeny', 'top'], ['innerwidth', 'width'], ['innerheight', 'height']]) if (f.has(k) && !f.has(o)) f.set(o, f.get(k));
+    const has = (k, other) => f.has(k) ? f.get(k) !== 0 : other, some = (a, b) => has(a, false) || has(b, false);
+    const popup = !quiet && !on('noopener') && (f.has('popup') ? on('popup') : f.size > (f.has('noopener') + f.has('noreferrer')) && !(some('location', 'toolbar') && has('menubar', false) && has('resizable', true) && has('scrollbars', false) && has('status', false)));
+    return N.open(p && p[HREF], `${target}`, (quiet || on('noopener') ? 1 : 0) | (quiet ? 2 : 0) | (popup ? 4 : 0), w ?? (h && global.innerWidth), h ?? (w && global.innerHeight), f.get('left') ?? 0, f.get('top') ?? 0);
   },
   postMessage(message, target = '/', transfer = undefined) {
     need(arguments, 1, 'postMessage', 'Window');

@@ -88,7 +88,7 @@ pub(crate) fn now(vm: &mut Vm) -> f64 {
 /// When a page has something to do again.
 pub(crate) fn next_wake(core: &Core) -> Option<Instant> {
     let t = &core.js.timers;
-    if !core.tasks.is_empty() || !t.idle.is_empty() || core.js.scripts.hurry {
+    if !core.tasks.is_empty() || !t.idle.is_empty() || core.js.scripts.hurry || core.has_storage_news() {
         return Some(Instant::now());
     }
     let frame = (!t.frames.is_empty() || (t.watching && t.seen != core.generation)).then_some(t.last_frame + FRAME);
@@ -126,6 +126,9 @@ pub(crate) fn tick(vm: &mut Vm) {
     let budget = Duration::from_millis(12);
     enter(vm);
     script::advance(vm);
+    if core(vm).has_storage_news() {
+        storage_news(vm);
+    }
     while let Some(t) = core(vm).tasks.pop_front() {
         enter(vm);
         run_task(vm, t);
@@ -178,6 +181,27 @@ pub(crate) fn tick(vm: &mut Vm) {
     }
 }
 
+/// Fires events for what other documents have stored.
+fn storage_news(vm: &mut Vm) {
+    for c in core(vm).storage_news() {
+        if !super::is_listened(vm, "storage") {
+            return;
+        }
+        let mark = vm.mark();
+        let mut args = vec![Value::Bool(c.local)];
+        for s in [&c.key, &c.old, &c.new, &Some(c.url.clone())] {
+            let v = s.as_ref().map_or(Value::Null, |s| vm.new_str(s.as_str()));
+            vm.keep(v);
+            args.push(v);
+        }
+        if let Err(e) = hosted(vm, "stored", &args) {
+            report(vm, e);
+        }
+        vm.release(mark);
+        checkpoint(vm);
+    }
+}
+
 fn run_timer(vm: &mut Vm, i: usize) {
     let mark = vm.mark();
     let time = now(vm);
@@ -208,6 +232,9 @@ fn run_timer(vm: &mut Vm, i: usize) {
     vm.release(mark);
 }
 
+/// Marks what is to be done at the start of a frame.
+const EARLY: u32 = u32::MAX;
+
 /// Animation frame callbacks, then observers of the layout.
 fn frame(vm: &mut Vm, time: f64) {
     let t = &mut js(vm).timers;
@@ -215,8 +242,16 @@ fn frame(vm: &mut Vm, time: f64) {
         return;
     }
     t.last_frame = time;
-    let frames = std::mem::take(&mut t.frames);
+    // The browser's own come first, and may ask for more in this frame.
+    let (early, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut t.frames).into_iter().partition(|f| f.0 == EARLY);
+    t.frames = rest;
     let mark = vm.mark();
+    early.iter().for_each(|f| vm.keep(f.1));
+    for (_, f) in early {
+        enter(vm);
+        callback(vm, f, Value::Undefined, &[]);
+    }
+    let frames = std::mem::take(&mut js(vm).timers.frames);
     frames.iter().for_each(|f| vm.keep(f.1));
     for (id, f) in frames {
         if id == 0 {
@@ -347,7 +382,7 @@ pub(crate) fn go_to(vm: &mut Vm, url: Url, replace: bool) {
     let old = core(vm).url.clone();
     if core(vm).navigate_within(&url) {
         if old.to_string() != url.to_string() {
-            core(vm).actions.push(Action::SetUrl { url: url.clone(), replace, state: 0 });
+            frames::moved(vm, old.clone(), replace, 0, None);
             hash_changed(vm, &old, &url);
         }
         return;
@@ -785,6 +820,15 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             core.mark(crate::core::Dirty::Style);
             Ok(Value::Undefined)
         }),
+        M::Fn("beforeFrame", 1, |vm, _, args| {
+            js(vm).timers.frames.push((EARLY, arg(args, 0)));
+            Ok(Value::Undefined)
+        }),
+        M::Fn("fullscreen", 1, |vm, _, args| {
+            let on = vm.truthy(arg(args, 0));
+            core(vm).actions.push(Action::Fullscreen(on));
+            Ok(Value::Undefined)
+        }),
         M::Fn("layer", 1, |vm, _, args| {
             let n = node_arg(vm, args, 0)?;
             Ok(Value::Num(core(vm).doc.element(n).map_or(0, |e| e.state.layer) as f64))
@@ -818,26 +862,16 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             core(vm).actions.push(if n == 0 { Action::Reload } else { Action::Go(n) });
             Ok(Value::Undefined)
         }),
-        M::Fn("close", 0, |vm, _, _| {
-            core(vm).actions.push(Action::Close);
-            Ok(Value::Undefined)
-        }),
-        M::Fn("openTab", 1, |vm, _, args| {
-            let u = url_arg(vm, args, 0)?;
-            if core(vm).may_load(&u) && u.scheme != "javascript" {
-                core(vm).actions.push(Action::OpenTab(u));
-            }
-            Ok(Value::Undefined)
-        }),
         // Changes the address without loading anything.
-        M::Fn("setPageUrl", 3, |vm, _, args| {
+        M::Fn("setPageUrl", 4, |vm, _, args| {
             let url = url_arg(vm, args, 0)?;
             let replace = vm.truthy(arg(args, 1));
             let state = vm.to_uint32(arg(args, 2))?;
+            let data = super::worker::to_items(vm, arg(args, 3))?;
             let core = core(vm);
-            core.url = url.clone();
+            let old = std::mem::replace(&mut core.url, url);
             core.rebase();
-            core.actions.push(Action::SetUrl { url, replace, state });
+            frames::moved(vm, old, replace, state, Some(data));
             Ok(Value::Undefined)
         }),
         M::Fn("cookie", 0, |vm, _, _| {

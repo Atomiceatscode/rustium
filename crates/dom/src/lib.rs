@@ -181,6 +181,8 @@ pub struct Document {
     pub quirks: QuirksMode,
     /// Changes with every change of the tree.
     pub version: u64,
+    /// The last answer of `selected_option`, for a version and a `<select>`.
+    chosen: std::cell::Cell<(u64, NodeId, Option<NodeId>)>,
     /// Nodes made before this one are being watched: whether the parser has
     /// moved or changed any of them.
     pub watched: u32,
@@ -217,6 +219,7 @@ impl Document {
             page: Self::ROOT,
             quirks: QuirksMode::NoQuirks,
             version: 1,
+            chosen: std::cell::Cell::new((0, NodeId(0), None)),
             watched: 0,
             disturbed: false,
             ids: HashMap::new(),
@@ -554,6 +557,20 @@ impl Document {
 
     /// The option a drop-down `<select>` shows.
     pub fn selected_option(&self, select: NodeId) -> Option<NodeId> {
+        let (version, of, o) = self.chosen.get();
+        if version == self.version && of == select {
+            return o;
+        }
+        let o = self.find_selected(select);
+        self.chosen.set((self.version, select, o));
+        o
+    }
+    /// Whether a drop-down surely has an option that was chosen.
+    pub fn has_checked(&self, select: NodeId) -> bool {
+        let (_, of, o) = self.chosen.get();
+        o.is_some_and(|o| of == select && self.is_checked(o) && self.parent(o).and_then(|p| self.select_around(p)) == Some(select))
+    }
+    fn find_selected(&self, select: NodeId) -> Option<NodeId> {
         let options = self.options(select);
         let chosen = options.iter().rev().copied().find(|&o| self.is_checked(o));
         if chosen.is_none() && self.element(select).is_some_and(|e| e.state.soft & BLANK != 0) {
@@ -566,7 +583,8 @@ impl Document {
         self.element(id).is_some_and(|e| e.is_html(name))
     }
 
-    /// Shows a popover (1) or modal dialog (2) above the page, or not.
+    /// Shows a popover (1), a modal dialog (2) or what fills the screen (3)
+    /// above the page, or not.
     pub fn set_layer(&mut self, n: NodeId, layer: u8) {
         self.top_layer.retain(|&m| m != n);
         if layer != 0 {

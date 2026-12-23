@@ -96,6 +96,8 @@ pub fn run(o: &Options) -> Result<(), String> {
 struct Script {
     steps: VecDeque<Step>,
     pause: Option<Instant>,
+    /// The window that input is for, if not the page.
+    window: Option<u32>,
 }
 enum Step {
     Input(Vec<String>),
@@ -122,6 +124,9 @@ impl Script {
                 let id: String = id.chars().filter(char::is_ascii_digit).collect();
                 let tell = format!("(function f(w) {{ try {{ w.__inputDone?.({id}) }} catch {{}} for (let i = 0; i < w.length; i++) f(w[i]) }})(window)");
                 drop(page.evaluate(&tell));
+                for w in page.windows() {
+                    page.within(w, |p| drop(p.evaluate(&tell)));
+                }
                 return true;
             }
             Some(Step::Input(s)) => s,
@@ -133,7 +138,14 @@ impl Script {
             Modifiers { ctrl: has('c'), shift: has('s'), alt: has('a'), meta: has('m') }
         };
         let key = || Key { key: text(1).into(), code: text(2).into(), text: Some(text(3).to_string()).filter(|t| !t.is_empty()), repeat: false };
-        match text(0) {
+        // `in` and a number: what follows is for the window that has this
+        // number as `__inputWindow`.
+        if text(0) == "in" {
+            let is = |p: &mut Page| p.evaluate("String(window.__inputWindow)").is_ok_and(|s| s == text(1));
+            self.window = page.windows().into_iter().find(|&w| page.within(w, is) == Some(true));
+            return true;
+        }
+        let mut play = |page: &mut Page| match text(0) {
             "wait" => self.pause = Some(Instant::now() + Duration::from_millis(num(1) as u64)),
             "move" => drop(page.mouse_move(num(1), num(2), keys(3))),
             "down" => page.mouse_down(num(1), num(2), num(3) as i32, keys(4)),
@@ -142,6 +154,10 @@ impl Script {
             "keydown" => drop(page.key_down(&key(), keys(4))),
             "keyup" => page.key_up(&key(), keys(4)),
             _ => {}
+        };
+        match self.window {
+            Some(w) => drop(page.within(w, play)),
+            None => play(page),
         }
         true
     }
@@ -170,9 +186,13 @@ fn settle(page: &mut Page, rx: &Receiver<Reply>, mut deadline: Instant, o: &Opti
         if done {
             return None;
         }
-        let next = page.actions.drain(..).find(|a| matches!(a, Action::Navigate { .. } | Action::Reload));
-        if next.is_some() {
-            return next;
+        for a in std::mem::take(&mut page.actions) {
+            match a {
+                Action::Navigate { .. } | Action::Reload => return Some(a),
+                Action::OpenTab(url) => page.open(url),
+                Action::Go(n) => page.restore_by(n),
+                _ => {}
+            }
         }
         let now = Instant::now();
         if input.play(page) && now < deadline {

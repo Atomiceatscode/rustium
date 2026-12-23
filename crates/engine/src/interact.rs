@@ -641,7 +641,8 @@ fn activate(vm: &mut Vm, n: NodeId, clicked: NodeId, new_tab: bool, links_only: 
                 }
                 return;
             }
-            js::frames::follow(vm, &target, url, Default::default());
+            let rel = attr("rel").unwrap_or_default();
+            js::frames::follow(vm, &target, &rel, url, Default::default());
         }
         _ if links_only => {}
         "summary" => {
@@ -735,6 +736,7 @@ pub(crate) fn send_form(vm: &mut Vm, form: NodeId, submitter: Option<NodeId>) {
         return;
     }
     let target = attr("formtarget", "target").unwrap_or("").to_string();
+    let rel = doc.attr(form, "rel").unwrap_or("").to_string();
     let charset = forms::encoding_of(doc, form, core_.charset()).name();
     let entries = {
         let mark = vm.mark();
@@ -756,7 +758,7 @@ pub(crate) fn send_form(vm: &mut Vm, form: NodeId, submitter: Option<NodeId>) {
     }
     let Some((url, mut request)) = forms::submit(doc, form, submitter, entries, &|u| core_.resolve(u).ok(), &core_.url, core_.charset()) else { return };
     request.referrer = Some(core_.url.clone());
-    js::frames::follow(vm, &target, url, request);
+    js::frames::follow(vm, &target, &rel, url, request);
 }
 
 /// The list that `formEntries` makes; nothing while another is being made.

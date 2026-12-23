@@ -36,7 +36,7 @@ pub(crate) use event::{field, forget_listeners, fire, fire_simple, is_listened, 
 pub(crate) use html::{is_blocked, is_focusable, labeled_control, select_index, selected_index, set_checked};
 pub(crate) use geometry::{scroll_into_view, Align};
 pub(crate) use node::{byte_at, units};
-pub(crate) use window::{enter, fetched, go_to, is_busy, next_wake, restore, socket_event, tick, Timers};
+pub(crate) use window::{enter, fetched, go_to, is_busy, next_wake, socket_event, tick, Timers};
 pub(crate) use idb::idb_news;
 pub(crate) use media::{media_click, media_news, Media};
 pub(crate) use worker::{mail, worker_event};
@@ -84,6 +84,8 @@ pub(crate) struct Js {
     pub wrappers: Vec<Option<ObjId>>,
     /// Objects that a property returns every time, by owner and purpose.
     pub same: HashMap<(u32, u8), ObjId>,
+    /// Nodes whose objects go with a realm that is no longer in use.
+    pub faded: HashMap<u32, std::collections::HashSet<NodeId>>,
     pub reflected: Vec<(&'static str, Reflect)>,
     pub custom: custom::Registry,
     pub timers: Timers,
@@ -654,6 +656,8 @@ pub(crate) fn install(vm: &mut Vm) {
     // A running script may be making this world for a frame.
     let mark = vm.mark();
     vm.hooks.trace = Some(trace);
+    vm.hooks.probes = Some(frames::probes);
+    vm.hooks.swept = Some(swept);
     vm.hooks.get_own = Some(collection::get_own);
     vm.hooks.set = Some(collection::set);
     vm.hooks.define = Some(frames::define);
@@ -743,24 +747,81 @@ pub(crate) fn install(vm: &mut Vm) {
     vm.release(mark);
 }
 
-/// What the bindings keep alive.
-fn trace(vm: &Vm, out: &mut Vec<Value>) {
-    for host in vm.parked.iter().map(|r| &r.host).chain([&vm.host]) {
-        if let Some(core) = host.as_ref().and_then(|h| h.downcast_ref::<Core>()) {
-            trace_core(core, out);
+/// What the bindings keep alive for a realm.
+fn trace(vm: &Vm, realm: u32, out: &mut Vec<Value>) {
+    let shared = vm.host.as_ref().and_then(|h| h.downcast_ref::<Core>());
+    let host = if realm == vm.realm { &vm.host } else { &vm.parked[realm as usize].host };
+    if let Some(core) = host.as_ref().and_then(|h| h.downcast_ref::<Core>()) {
+        trace_core(core, out);
+    }
+    let Some(shared) = shared else { return };
+    if realm != vm.realm {
+        if let Some(nodes) = shared.js.faded.get(&realm) {
+            nodes.iter().for_each(|n| out.extend(shared.js.wrappers[n.0 as usize].map(Value::Obj)));
+            out.extend(shared.js.same.iter().filter(|(k, _)| nodes.contains(&NodeId(k.0))).map(|(_, &o)| Value::Obj(o)));
+            out.extend(shared.js.attributes.iter().filter(|(k, _)| nodes.contains(&NodeId(k.0))).map(|(_, &o)| Value::Obj(o)));
         }
+    }
+}
+/// Notes the objects of nodes that go with a realm.
+pub(crate) fn fade(vm: &mut Vm, realm: u32) {
+    let protos: std::collections::HashSet<ObjId> = js(vm).protos.iter().copied().collect();
+    let core = core_ref(vm);
+    let mut nodes = std::collections::HashSet::new();
+    for (i, w) in core.js.wrappers.iter().enumerate() {
+        let mut o = *w;
+        while let Some(p) = o {
+            if protos.contains(&p) {
+                nodes.insert(NodeId(i as u32));
+                break;
+            }
+            o = vm.proto_of(p);
+        }
+    }
+    js(vm).faded.insert(realm, nodes);
+}
+/// Whether an object goes with a realm. It doesn't if its node has found a
+/// home elsewhere.
+fn is_faded(core: &Core, n: NodeId) -> bool {
+    core.js.faded.values().any(|f| f.contains(&n)) && !core.frames.shows(node::doc_of(core, n))
+}
+/// Forgets what was collected.
+fn swept(vm: &mut Vm, gone: &[u32]) {
+    use rustium_js::heap::Kind;
+    if vm.host.is_none() {
+        return;
+    }
+    frames::swept(vm, gone);
+    for r in gone {
+        let nodes = js(vm).faded.remove(r).unwrap_or_default();
+        let dead: std::collections::HashSet<u32> = nodes
+            .into_iter()
+            .filter(|n| js(vm).wrappers[n.0 as usize].is_some_and(|o| matches!(vm.heap[o].kind, Kind::Free)))
+            .map(|n| n.0)
+            .collect();
+        let js = js(vm);
+        dead.iter().for_each(|&n| js.wrappers[n as usize] = None);
+        js.same.retain(|k, _| !dead.contains(&k.0));
+        js.attributes.retain(|k, _| !dead.contains(&k.0));
     }
 }
 fn trace_core(core: &Core, out: &mut Vec<Value>) {
     core.frames.trace(out);
     let js = &core.js;
     out.extend(js.protos.iter().chain(&js.ctors).map(|&o| Value::Obj(o)));
-    out.extend(js.wrappers.iter().flatten().map(|&o| Value::Obj(o)));
-    out.extend(js.same.values().map(|&o| Value::Obj(o)));
+    if js.faded.is_empty() {
+        out.extend(js.wrappers.iter().flatten().map(|&o| Value::Obj(o)));
+        out.extend(js.same.values().map(|&o| Value::Obj(o)));
+        out.extend(js.attributes.values().map(|&o| Value::Obj(o)));
+    } else {
+        let stays = |n: u32| !is_faded(core, NodeId(n));
+        out.extend(js.wrappers.iter().enumerate().filter_map(|(i, w)| w.filter(|_| stays(i as u32))).map(Value::Obj));
+        out.extend(js.same.iter().filter(|(k, _)| stays(k.0)).map(|(_, &o)| Value::Obj(o)));
+        out.extend(js.attributes.iter().filter(|(k, _)| stays(k.0)).map(|(_, &o)| Value::Obj(o)));
+    }
     out.extend(js.hosted.values().chain(js.fetches.values()).copied());
     out.push(js.event);
     out.extend(js.selection.into_iter().chain(js.shared).map(Value::Obj));
-    out.extend(js.attributes.values().map(|&o| Value::Obj(o)));
     js.custom.trace(out);
     js.scripts.trace(out);
     js.timers.trace(out);

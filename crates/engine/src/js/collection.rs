@@ -404,7 +404,7 @@ pub(super) fn window_named(vm: &mut Vm, name: &str) -> Option<Value> {
         let mut names: HashMap<String, Vec<NodeId>> = HashMap::new();
         for n in core.doc.descendants(core.doc.page) {
             let Some(e) = core.doc.element(n) else { continue };
-            let has_name = matches!(e.name.as_str(), "embed" | "form" | "img" | "object" | "iframe" | "frame");
+            let has_name = matches!(e.name.as_str(), "embed" | "form" | "img" | "object") && core.doc.is_html(n, &e.name);
             let mut put = |v: Option<&str>| {
                 if let Some(v) = v.filter(|v| !v.is_empty()) {
                     let l = names.entry(v.to_string()).or_default();
@@ -553,6 +553,8 @@ pub(super) fn get_own(vm: &mut Vm, o: ObjId, key: PropKey) -> Res<Option<Prop>> 
         c::WINDOW => {
             let Some(name) = key_name(vm, key) else { return Ok(None) };
             match frames::named(vm, id, &name) {
+                // What objects further up have goes first.
+                Some(_) if vm.proto_of(o).is_some_and(|p| vm.has_property(p, key).unwrap_or(false)) => Ok(None),
                 Some(v) => prop(v, W | C),
                 None => Ok(None),
             }
@@ -717,14 +719,21 @@ pub(super) fn own_keys(vm: &mut Vm, o: ObjId) -> Res<Vec<PropKey>> {
 
 fn store(vm: &mut Vm, this: Value, name: String, value: String) -> Res<()> {
     let a = area(vm, this)?;
-    if !a.borrow_mut().set(name.clone(), value) {
+    let old = a.borrow().get(&name).map(str::to_string);
+    if !a.borrow_mut().set(name.clone(), value.clone()) {
         let m = format!("Failed to execute 'setItem' on 'Storage': Setting the value of '{name}' exceeded the quota.");
         return Err(dom_error(vm, "QuotaExceededError", m));
     }
+    let local = host_data::<Area>(vm, this)?.local;
+    core(vm).storage_changed(local, Some(name), old, Some(value));
     Ok(())
 }
 fn unstore(vm: &mut Vm, this: Value, name: &str) -> Res<()> {
-    area(vm, this)?.borrow_mut().remove(name);
+    let a = area(vm, this)?;
+    let old = a.borrow().get(name).map(str::to_string);
+    a.borrow_mut().remove(name);
+    let local = host_data::<Area>(vm, this)?.local;
+    core(vm).storage_changed(local, Some(name.to_string()), old, None);
     Ok(())
 }
 
@@ -1054,7 +1063,12 @@ pub(super) const DEFS: &[Def] = &[
                 Ok(Value::Undefined)
             }),
             M::Fn("clear", 0, |vm, this, _| {
-                area(vm, this)?.borrow_mut().clear();
+                let a = area(vm, this)?;
+                if !a.borrow().items.is_empty() {
+                    a.borrow_mut().clear();
+                    let local = host_data::<Area>(vm, this)?.local;
+                    core(vm).storage_changed(local, None, None, None);
+                }
                 Ok(Value::Undefined)
             }),
         ],

@@ -162,6 +162,7 @@ function hidePopover(e, focus, loud, strict, source = null) {
 /** A popover or modal dialog has left the page, or a popover has another type. */
 register('leftLayer', (e, gone) => {
   const s = popupOf(e);
+  if (gone && full.includes(e)) return leftFullscreen(e);
   if (!gone) {
     if (isShown(e) && e.popover !== s.mode) hidePopover(e, true, true, false);
     return;
@@ -357,3 +358,77 @@ global.addEventListener('keydown', (e) => {
     if (modals.includes(d)) return;
   }
 });
+
+// ---- fullscreen ----------------------------------------------------------
+
+/** The elements of this document that fill the screen, the visible one last. */
+const full = [];
+function fullscreenIn(root) {
+  let e = full.at(-1);
+  if (!e || root.nodeType === 9 && !isPage(root)) return null;
+  for (let r; e && (r = e.getRootNode()) !== root; e = r.host ?? null);
+  return e;
+}
+const fullscreenEvent = (e, type) => { N.fire(e && e.isConnected && e.ownerDocument === document ? e : document, new global.Event(type, { bubbles: true, composed: true })); };
+const mayFill = (e) => e.isConnected && e.ownerDocument === document && N.mayFullscreen() && !isShown(e)
+  && (e.namespaceURI === 'http://www.w3.org/1999/xhtml' ? !isTag(e, 'dialog') : e.namespaceURI === 'http://www.w3.org/2000/svg' ? e.localName === 'svg' : e.namespaceURI === 'http://www.w3.org/1998/Math/MathML' && e.localName === 'math');
+function enterFullscreen(e) {
+  return new Promise((ok, no) => {
+    const failed = !mayFill(e) || N.activation() !== 2;
+    if (!failed) { N.useActivation(); N.fullscreen(true); }
+    N.beforeFrame(() => {
+      if (failed || !mayFill(e)) {
+        no(new TypeError('fullscreen error'));
+        if (!failed && !full.length) N.fullscreen(false);
+        return Promise.resolve().then(() => {}).then(() => fullscreenEvent(e, 'fullscreenerror'));
+      }
+      fillScreen(e);
+      ok();
+    });
+  });
+}
+function fillScreen(e) {
+  if (e !== full.at(-1)) {
+    closePopovers(popoverAncestor(e, autos, null), false, true);
+    N.setLayer(e, 3);
+    drop(full, e); full.push(e);
+    N.aroundFrame('fillScreen');
+    fullscreenEvent(e, 'fullscreenchange');
+  } else N.aroundFrame('fillScreen');
+}
+register('fillScreen', fillScreen);
+/** Takes the topmost element back, and if it was the last one, the frame. */
+function leaveScreen() {
+  const e = full.pop();
+  N.setLayer(e, 0);
+  outerScreen();
+  fullscreenEvent(e, 'fullscreenchange');
+}
+const outerScreen = () => { if (!full.length && !N.aroundFrame('leaveScreen')) N.fullscreen(false); };
+register('leaveScreen', (frame) => { if (full.at(-1) === frame) leaveScreen(); });
+function clearScreen() {
+  if (!full.length) return;
+  const e = full.at(-1);
+  for (const x of full.splice(0)) N.setLayer(x, 0);
+  fullscreenEvent(e, 'fullscreenchange');
+}
+register('clearScreen', clearScreen);
+/** The user wants the rest of the screen back. */
+register('endFullscreen', () => { N.insideFrames('clearScreen'); clearScreen(); N.fullscreen(false); });
+function exitFullscreen() {
+  if (!full.length || !N.mayFullscreen()) return Promise.reject(new TypeError('Document not active'));
+  return new Promise((ok) => {
+    N.beforeFrame(() => {
+      if (full.length) { N.insideFrames('clearScreen'); leaveScreen(); }
+      ok();
+    });
+  });
+}
+function leftFullscreen(e) {
+  const top = e === full.at(-1);
+  drop(full, e);
+  if (!top) return;
+  N.insideFrames('clearScreen');
+  outerScreen();
+  N.beforeFrame(() => fullscreenEvent(null, 'fullscreenchange'));
+}

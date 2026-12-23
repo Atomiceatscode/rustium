@@ -17,7 +17,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
-use winit::window::{CursorIcon, Theme, Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, Theme, Window, WindowId};
 
 pub const ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8";
 
@@ -27,7 +27,7 @@ const CHROME_HEIGHT: f32 = 78.0;
 struct Entry {
     url: Url,
     scroll: (f32, f32),
-    /// What the page remembers for the entry, by its own number.
+    /// The step in the history of the page itself.
     state: u32,
     /// The document that the entry was made for, once there is one.
     document: Option<LoadId>,
@@ -54,6 +54,11 @@ struct Tab {
     icon: Option<Bitmap>,
     /// The page that led to the one being loaded.
     referrer: Option<Url>,
+    /// The tab whose page has opened this one as a window, and its number
+    /// there. That page also has what is shown here.
+    popup: Option<(u64, u32)>,
+    /// The title of such a window.
+    caption: String,
 }
 
 impl Tab {
@@ -68,6 +73,9 @@ impl Tab {
         self.history.get(self.index).map(|e| &e.url)
     }
     fn title(&self) -> String {
+        if self.popup.is_some() && !self.caption.is_empty() {
+            return self.caption.clone();
+        }
         let page = self.page.as_ref().filter(|p| !p.title().is_empty()).map(|p| p.title());
         page.or_else(|| self.url().filter(|u| u.scheme != "about").map(|u| u.to_string()))
             .unwrap_or_else(|| "New Tab".into())
@@ -104,6 +112,8 @@ struct App {
     closing: Vec<u64>,
     /// Whether the pointer was over the page.
     over_page: bool,
+    /// The tab that has the whole screen.
+    fullscreen: Option<u64>,
     error: Option<String>,
 }
 
@@ -113,6 +123,7 @@ pub fn run(options: Options) -> Result<(), String> {
     let fetcher = Fetcher::new(move |r| drop(proxy.send_event(r)));
     let env = Shared::new(fetcher);
     env.scripting.set(options.scripting);
+    env.popups.set(false);
     let mut app = App {
         env,
         window: None,
@@ -130,6 +141,7 @@ pub fn run(options: Options) -> Result<(), String> {
         clipboard: None,
         closing: Vec::new(),
         over_page: false,
+        fullscreen: None,
         error: None,
         options,
     };
@@ -183,11 +195,27 @@ impl App {
         (s.width as f32 / self.scale(), s.height as f32 / self.scale())
     }
 
+    /// How much of the window is for the browser's own controls.
+    fn bar(&self) -> f32 {
+        if self.fullscreen.is_some() { 0.0 } else { CHROME_HEIGHT }
+    }
+    /// Gives a tab the whole screen, or ends that.
+    fn set_fullscreen(&mut self, tab: Option<u64>) {
+        if self.fullscreen == tab {
+            return;
+        }
+        self.fullscreen = tab;
+        if let Some(w) = &self.window {
+            w.set_fullscreen(tab.map(|_| Fullscreen::Borderless(None)));
+        }
+        self.redraw();
+    }
+
     fn viewport(&self) -> Viewport {
         let (w, h) = self.window_size();
         Viewport {
             width: (w / self.zoom).max(1.0),
-            height: ((h - CHROME_HEIGHT) / self.zoom).max(1.0),
+            height: ((h - self.bar()) / self.zoom).max(1.0),
             scale: self.scale() * self.zoom,
             dark: self.dark(),
             ..Default::default()
@@ -207,6 +235,81 @@ impl App {
 
     // ---- tabs and navigation ------------------------------------------
 
+    /// Does something with what a tab shows.
+    fn with_page<R>(&mut self, i: usize, f: impl FnOnce(&mut Page) -> R) -> Option<R> {
+        match self.tabs[i].popup {
+            None => self.tabs[i].page.as_mut().map(f),
+            Some((owner, window)) => self.tabs.iter_mut().find(|t| t.id == owner)?.page.as_mut()?.within(window, f),
+        }
+    }
+    /// Asks something of a window that a page has opened. Returns whether the
+    /// tab is one.
+    fn ask_popup(&mut self, i: usize, action: Action) -> bool {
+        let is = self.tabs[i].popup.is_some();
+        if is {
+            self.with_page(i, |p| p.actions.push(action));
+            self.pump(i);
+        }
+        is
+    }
+    /// Gives tabs whose window belongs to a page that is gone one of their own.
+    fn release_popups(&mut self, owner: u64) {
+        for i in 0..self.tabs.len() {
+            if self.tabs[i].popup.is_some_and(|p| p.0 == owner) {
+                self.tabs[i].popup = None;
+                let url = self.tabs[i].url().cloned();
+                if let Some(url) = url {
+                    self.load(i, url, Request::default());
+                }
+            }
+        }
+    }
+    /// Notes what has become of the windows of a page.
+    fn sync_popups(&mut self, owner: u64) {
+        for i in 0..self.tabs.len() {
+            if self.tabs[i].popup.is_none_or(|p| p.0 != owner) {
+                continue;
+            }
+            let now = self.with_page(i, |p| (p.title(), p.url.clone(), p.needs_update()));
+            let tab = &mut self.tabs[i];
+            match now {
+                None => self.closing.push(tab.id),
+                Some((title, url, changed)) => {
+                    let new = tab.caption != title || tab.history[0].url.to_string() != url.to_string();
+                    (tab.caption, tab.history[0].url) = (title, url);
+                    if new || changed && i == self.active {
+                        self.redraw();
+                    }
+                }
+            }
+        }
+    }
+
+    fn open_popup(&mut self, i: usize, window: u32) {
+        let id = self.new_id();
+        let owner = self.tabs[i].id;
+        let load = LoadId(self.new_id());
+        let url = Url::parse("about:blank").expect("a valid URL");
+        self.tabs.insert(i + 1, Tab {
+            id,
+            history: vec![Entry::new(url)],
+            index: 0,
+            page: None,
+            incoming: None,
+            loading: None,
+            load,
+            incoming_load: load,
+            icon: None,
+            referrer: None,
+            popup: Some((owner, window)),
+            caption: String::new(),
+        });
+        if self.active >= i {
+            self.active = i + 1;
+            self.edit = None;
+        }
+    }
+
     fn open_tab(&mut self, url: Option<Url>, activate: bool) {
         let id = self.new_id();
         let load = LoadId(self.new_id());
@@ -221,6 +324,8 @@ impl App {
             incoming_load: load,
             icon: None,
             referrer: None,
+            popup: None,
+            caption: String::new(),
         };
         let at = if self.tabs.is_empty() { 0 } else { self.active + 1 };
         self.tabs.insert(at, tab);
@@ -241,19 +346,30 @@ impl App {
         if i >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(i);
+        if self.tabs[i].popup.is_some() {
+            self.with_page(i, |p| p.actions.push(Action::Close));
+        }
+        let gone = self.tabs.remove(i);
         if self.tabs.is_empty() {
             return event_loop.exit();
         }
-        if self.active > i || self.active == self.tabs.len() {
+        let opener = gone.popup.and_then(|p| self.tabs.iter().position(|t| t.id == p.0));
+        if let Some(o) = opener.filter(|_| self.active == i) {
+            self.active = o;
+        } else if self.active > i || self.active == self.tabs.len() {
             self.active -= 1;
         }
+        self.release_popups(gone.id);
         self.edit = None;
         self.redraw();
     }
 
     /// Starts a navigation that adds a history entry, or replaces the current.
     fn navigate(&mut self, i: usize, url: Url, request: Request, replace: bool) {
+        if self.tabs[i].popup.is_some() {
+            self.ask_popup(i, Action::Navigate { url, request, replace });
+            return;
+        }
         self.remember_scroll(i);
         let tab = &mut self.tabs[i];
         let is_get = request.method.is_empty() || request.method == "GET";
@@ -288,16 +404,19 @@ impl App {
     }
 
     fn go(&mut self, i: usize, delta: isize) {
+        if self.ask_popup(i, Action::Go(delta as i32)) {
+            return;
+        }
         self.remember_scroll(i);
         let tab = &mut self.tabs[i];
         let Some(index) = tab.index.checked_add_signed(delta).filter(|&n| n < tab.history.len()) else { return };
         tab.index = index;
         let entry = &tab.history[index];
-        let (url, state, scroll) = (entry.url.clone(), entry.state, entry.scroll);
+        let (url, step, scroll) = (entry.url.clone(), entry.state, entry.scroll);
         // Entries of the document that is shown only change its state.
         if entry.document.is_some() && entry.document == Some(tab.load) && !tab.is_loading() {
             if let Some(p) = &mut tab.page {
-                p.restore(&url, state);
+                p.restore(step);
                 p.update();
                 p.scroll_to(scroll.0, scroll.1);
             }
@@ -308,6 +427,9 @@ impl App {
     }
 
     fn reload(&mut self, i: usize) {
+        if self.ask_popup(i, Action::Reload) {
+            return;
+        }
         self.remember_scroll(i);
         if let Some(url) = self.tabs[i].url().cloned() {
             self.load(i, url, Request { cache: CacheMode::NoCache, ..Default::default() });
@@ -353,7 +475,8 @@ impl App {
                 if let Some(r) = &tab.referrer {
                     page.set_referrer(&r.to_string());
                 }
-                tab.history[tab.index].document = Some(reply.load);
+                page.set_history(tab.index);
+                (tab.history[tab.index].document, tab.history[tab.index].state) = (Some(reply.load), 0);
                 tab.incoming = Some(page);
                 tab.incoming_load = reply.load;
             }
@@ -386,8 +509,10 @@ impl App {
             return;
         }
         let Some(mut page) = tab.incoming.take() else { return };
+        let mut left = None;
         if let Some(mut old) = tab.page.take() {
             old.leave();
+            left = Some(tab.id);
         }
         tab.load = tab.incoming_load;
         tab.icon = None;
@@ -402,11 +527,20 @@ impl App {
         }
         tab.page = Some(page);
         self.status = None;
+        if let Some(id) = left {
+            self.release_popups(id);
+        }
         self.redraw();
     }
 
     /// Runs what is due in a tab and does what its page asks for.
     fn pump(&mut self, i: usize) {
+        if let Some((owner, _)) = self.tabs[i].popup {
+            if let Some(o) = self.tabs.iter().position(|t| t.id == owner) {
+                self.pump(o);
+            }
+            return;
+        }
         let tab = &mut self.tabs[i];
         let mut actions = Vec::new();
         for p in tab.page.iter_mut().chain(&mut tab.incoming) {
@@ -429,6 +563,7 @@ impl App {
         }
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
         self.promote(i);
+        self.sync_popups(id);
         if changed && i == self.active {
             self.redraw();
         }
@@ -442,6 +577,7 @@ impl App {
                 self.navigate(i, url, request, replace || early);
             }
             Action::OpenTab(url) => self.open_tab(Some(url), false),
+            Action::Popup(window) => self.open_popup(i, window),
             Action::SetUrl { url, replace, state } => {
                 self.remember_scroll(i);
                 let tab = &self.tabs[i];
@@ -455,6 +591,17 @@ impl App {
                 }
             }
             Action::Copy(s) => self.copy(s),
+            Action::Fullscreen(on) => {
+                let id = self.tabs[i].id;
+                // A window asks through the page that opened it.
+                let shown = &self.tabs[self.active];
+                let is = shown.id == id || shown.popup.is_some_and(|p| p.0 == id);
+                if on && is {
+                    self.set_fullscreen(Some(shown.id));
+                } else if !on {
+                    self.set_fullscreen(None);
+                }
+            }
             Action::Go(n) => self.go(i, n as isize),
             Action::Reload => self.reload(i),
         }
@@ -467,9 +614,7 @@ impl App {
         let url = self.tabs[self.active].url().filter(|u| u.scheme != "about").map(|u| u.to_string());
         let text: Vec<char> = url.unwrap_or_default().chars().collect();
         self.edit = Some(Edit { caret: text.len(), all_selected: !text.is_empty(), text });
-        if let Some(p) = &mut self.tabs[self.active].page {
-            p.blur();
-        }
+        self.with_page(self.active, |p| p.blur());
         self.redraw();
     }
 
@@ -567,10 +712,11 @@ impl App {
             self.chrome_html = html;
         }
         let (x, y) = self.mouse;
+        let bar = self.bar();
         if let Some(c) = &mut self.chrome {
             c.set_viewport(viewport);
             c.update();
-            c.hover(x, if y < CHROME_HEIGHT { y } else { -1.0 });
+            c.hover(x, if y < bar { y } else { -1.0 });
             c.update();
         }
         if let Some(w) = &self.window {
@@ -619,25 +765,29 @@ impl App {
     }
 
     fn draw(&mut self) -> Result<(), String> {
+        if self.fullscreen.is_some_and(|t| t != self.tabs[self.active].id) {
+            self.set_fullscreen(None);
+        }
         let Some(window) = self.window.clone() else { return Ok(()) };
         let size = window.inner_size();
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return Ok(()) };
         self.update_chrome();
         let viewport = self.viewport();
-        let top = (CHROME_HEIGHT * self.scale()).round() as i32;
+        let top = (self.bar() * self.scale()).round() as i32;
         let mut content = Canvas::new(w.get() as i32, (h.get() as i32 - top).max(1));
-        if let Some(p) = &mut self.tabs[self.active].page {
+        let painted = self.with_page(self.active, |p| {
             p.set_viewport(viewport);
             p.update();
             p.paint(&mut content);
-        } else {
+        });
+        if painted.is_none() {
             content.pixels.fill([255; 4]);
         }
         if let Some(s) = self.status.clone() {
             self.draw_status(&s, &mut content);
         }
-        let mut bar = Canvas::new(w.get() as i32, top.max(1));
-        if let Some(c) = &mut self.chrome {
+        let mut bar = Canvas::new(w.get() as i32, top);
+        if let Some(c) = self.chrome.as_mut().filter(|_| top > 0) {
             c.paint(&mut bar);
         }
         let Some(surface) = &mut self.surface else { return Ok(()) };
@@ -679,7 +829,7 @@ impl App {
     /// The pointer in page coordinates, if it is over the page.
     fn page_mouse(&self) -> Option<(f32, f32)> {
         let (x, y) = self.mouse;
-        (y >= CHROME_HEIGHT).then(|| (x / self.zoom, (y - CHROME_HEIGHT) / self.zoom))
+        (y >= self.bar()).then(|| (x / self.zoom, (y - self.bar()) / self.zoom))
     }
 
     fn pointer_moved(&mut self) {
@@ -687,8 +837,7 @@ impl App {
         let mut icon = CursorIcon::Default;
         let mut status = None;
         if let Some((x, y)) = self.page_mouse() {
-            if let Some(p) = &mut self.tabs[self.active].page {
-                let (cursor, link) = p.mouse_move(x, y, keys);
+            if let Some((cursor, link)) = self.with_page(self.active, |p| p.mouse_move(x, y, keys)) {
                 self.over_page = true;
                 icon = match cursor {
                     Cursor::Pointer => CursorIcon::Pointer,
@@ -705,9 +854,7 @@ impl App {
             }
         } else {
             if std::mem::take(&mut self.over_page) {
-                if let Some(p) = &mut self.tabs[self.active].page {
-                    p.mouse_leave();
-                }
+                self.with_page(self.active, |p| p.mouse_leave());
             }
             self.redraw();
         }
@@ -736,17 +883,16 @@ impl App {
         };
         self.edit = None;
         let keys = self.modifiers();
-        let Some(p) = &mut self.tabs[self.active].page else { return self.redraw() };
-        p.mouse_down(x, y, number, keys);
+        self.with_page(self.active, |p| p.mouse_down(x, y, number, keys));
         self.pump(self.active);
         self.redraw();
     }
 
     fn released(&mut self, button: MouseButton) {
         let keys = self.modifiers();
-        let (x, y) = (self.mouse.0 / self.zoom, (self.mouse.1 - CHROME_HEIGHT) / self.zoom);
-        let (Some(n), Some(p)) = (button_number(button), &mut self.tabs[self.active].page) else { return };
-        p.mouse_up(x, y, n, keys);
+        let (x, y) = (self.mouse.0 / self.zoom, (self.mouse.1 - self.bar()) / self.zoom);
+        let Some(n) = button_number(button) else { return };
+        self.with_page(self.active, |p| p.mouse_up(x, y, n, keys));
         self.pump(self.active);
         self.redraw();
     }
@@ -754,18 +900,14 @@ impl App {
     fn wheel(&mut self, dx: f32, dy: f32) {
         let Some((x, y)) = self.page_mouse() else { return };
         let keys = self.modifiers();
-        if let Some(p) = &mut self.tabs[self.active].page {
-            p.wheel(x, y, dx, dy, keys);
-        }
+        self.with_page(self.active, |p| p.wheel(x, y, dx, dy, keys));
         self.pump(self.active);
         self.redraw();
     }
 
     fn scroll(&mut self, dx: f32, dy: f32) {
         let (x, y) = self.page_mouse().unwrap_or((1.0, 1.0));
-        if let Some(p) = &mut self.tabs[self.active].page {
-            p.scroll_by(x, y, dx, dy);
-        }
+        self.with_page(self.active, |p| p.scroll_by(x, y, dx, dy));
         self.redraw();
     }
 
@@ -835,6 +977,11 @@ impl App {
                 _ => {}
             }
         }
+        if self.fullscreen.is_some() && matches!(key, Key::Named(NamedKey::Escape | NamedKey::F11)) {
+            self.with_page(self.active, |p| p.end_fullscreen());
+            self.pump(self.active);
+            return self.set_fullscreen(None);
+        }
         if *key == Key::Named(NamedKey::F5) {
             return self.reload(self.active);
         }
@@ -850,24 +997,25 @@ impl App {
     fn key_in_page(&mut self, event: &KeyEvent, shortcut: &str) {
         let keys = self.modifiers();
         let i = self.active;
-        let Some(p) = &mut self.tabs[i].page else { return };
-        let used = p.key_down(&page_key(event, keys), keys);
+        let down = self.with_page(i, |p| (p.key_down(&page_key(event, keys), keys), p.is_editing()));
+        let Some((used, editing)) = down else { return };
         if !used {
             match shortcut {
                 "c" | "x" => {
-                    let t = p.selected_text();
-                    if shortcut == "x" && !t.is_empty() {
-                        p.cut();
-                    }
-                    self.copy(t);
+                    let t = self.with_page(i, |p| {
+                        let t = p.selected_text();
+                        if shortcut == "x" && !t.is_empty() {
+                            p.cut();
+                        }
+                        t
+                    });
+                    self.copy(t.unwrap_or_default());
                 }
                 "v" => {
                     let t = self.paste();
-                    if let Some(p) = &mut self.tabs[i].page {
-                        p.paste(&t);
-                    }
+                    self.with_page(i, |p| p.paste(&t));
                 }
-                _ if keys.ctrl || keys.alt || p.is_editing() => {}
+                _ if keys.ctrl || keys.alt || editing => {}
                 _ => self.scroll_by_key(&event.logical_key, keys.shift),
             }
         }
@@ -877,8 +1025,7 @@ impl App {
 
     fn scroll_by_key(&mut self, key: &Key, shift: bool) {
         let page_step = self.viewport().height * 0.875;
-        let Some(p) = &mut self.tabs[self.active].page else { return };
-        let max = p.max_scroll().1;
+        let Some(max) = self.with_page(self.active, |p| p.max_scroll().1) else { return };
         match key {
             Key::Named(NamedKey::ArrowDown) => self.scroll(0.0, 40.0),
             Key::Named(NamedKey::ArrowUp) => self.scroll(0.0, -40.0),
@@ -887,8 +1034,8 @@ impl App {
             Key::Named(NamedKey::PageDown) => self.scroll(0.0, page_step),
             Key::Named(NamedKey::PageUp) => self.scroll(0.0, -page_step),
             Key::Named(NamedKey::Space) => self.scroll(0.0, if shift { -page_step } else { page_step }),
-            Key::Named(NamedKey::Home) => p.scroll_to(0.0, 0.0),
-            Key::Named(NamedKey::End) => p.scroll_to(0.0, max),
+            Key::Named(NamedKey::Home) => drop(self.with_page(self.active, |p| p.scroll_to(0.0, 0.0))),
+            Key::Named(NamedKey::End) => drop(self.with_page(self.active, |p| p.scroll_to(0.0, max))),
             _ => {}
         }
     }
@@ -1063,8 +1210,8 @@ impl ApplicationHandler<Reply> for App {
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => self.key(&event, event_loop),
             WindowEvent::KeyboardInput { event, .. } => {
                 let keys = self.modifiers();
-                if let Some(p) = self.tabs[self.active].page.as_mut().filter(|_| self.edit.is_none()) {
-                    p.key_up(&page_key(&event, keys), keys);
+                if self.edit.is_none() {
+                    self.with_page(self.active, |p| p.key_up(&page_key(&event, keys), keys));
                 }
             }
             _ => {}

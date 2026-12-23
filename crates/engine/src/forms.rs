@@ -73,7 +73,7 @@ fn uncheck(doc: &mut Document, n: NodeId) {
 /// Notes which option a drop-down `<select>` shows by itself, before the
 /// options change.
 pub fn keep_option(doc: &mut Document, select: NodeId) {
-    if doc.is_list_box(select) {
+    if doc.is_list_box(select) || doc.has_checked(select) {
         return;
     }
     let Some(o) = doc.selected_option(select).filter(|&o| !doc.is_checked(o)) else { return };
