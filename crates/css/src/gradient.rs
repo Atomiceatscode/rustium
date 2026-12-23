@@ -251,11 +251,12 @@ fn stops(c: &mut Cur, conic: bool) -> Option<Vec<Stop>> {
                 return Some((0.0, a / 360.0));
             }
         }
-        match c.lp()? {
+        // Lengths mean nothing here and make the whole gradient invalid.
+        c.attempt(|c| match c.lp()? {
             Lp::Linear { px, .. } if conic && px != 0.0 => None,
             Lp::Linear { px, pct } => Some((px, pct)),
             l => Some((l.resolve(0.0), l.resolve(1.0) - l.resolve(0.0))),
-        }
+        })
     };
     let mut out = Vec::new();
     let mut colors = 0;
