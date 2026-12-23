@@ -154,9 +154,10 @@ copies('FileList', (v) => v instanceof FileList, (l, put) => put([...l]), (get) 
 copies('DOMException', (v) => v instanceof DOMException, (e, put) => { put(e.message); put(e.name); put(`${e.stack}`); }, (get) => { const e = new DOMException(get(), get()); hide(e, 'stack', get()); return e; });
 
 /** Documents and workers that could share memory. */
-const agents = () => (global.SharedWorkerGlobalScope || global.ServiceWorkerGlobalScope ? 'shared ' : '') + N.originKey();
+const agents = () => (global.SharedWorkerGlobalScope || global.ServiceWorkerGlobalScope ? 'shared ' : '') + (global.isSecureContext && N.isKeyed() ? 'keyed ' : '') + N.originKey();
 copies('WebAssembly.Module', (v) => N.wasmBytes(v) !== null, (m, put) => { put.raw(agents()); put.raw(N.wasmBytes(m)); }, (get) => {
   const [from, bytes] = [get.raw(), get.raw()], here = agents(), [a, b] = [from, here].map((s) => s.replace('shared ', ''));
+  // A key with 'keyed' in front is no address, so those are never of the same site.
   if (from !== here && ((a === from) !== (b === here) || !N.sameSite(a, b))) throw error('DataCloneError', 'A WebAssembly.Module can only be sent to the same agent cluster.');
   return N.wasmCompile(bytes, undefined, 'WebAssembly.Module()');
 });
