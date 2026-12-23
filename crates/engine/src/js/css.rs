@@ -253,34 +253,42 @@ fn used(core: &Core, n: NodeId, s: &ComputedStyle) -> Option<Used> {
         },
     });
     let inset = (s.position != Position::Static).then(|| {
-        if matches!(s.position, Position::Relative | Position::Sticky) {
-            let r = |i: usize, basis: f32| match &s.inset[i] {
-                Size::Lp(l) => Some(l.resolve(basis)),
-                _ => None,
-            };
-            let (t, b) = (r(0, 0.0), r(2, 0.0));
-            let (l, rr) = (r(3, basis), r(1, basis));
-            let t2 = t.or(b.map(|b| -b)).unwrap_or(0.0);
-            let l2 = l.or(rr.map(|r| -r)).unwrap_or(0.0);
-            return [t2, -l2, -t2, l2];
+        let find = |p: NodeId| crate::core::find_fragment(core.layout.as_ref()?, p, 0.0, 0.0);
+        let up = |&p: &NodeId| core.doc.flat_parent(p);
+        // Left, top, right and bottom of what is inside of a box's border, and
+        // of its padding too.
+        let inside = |p: NodeId, content: bool| {
+            let (h, hx, hy) = find(p)?;
+            let side = |i: usize| h.style.border(i) + if content { h.padding[i] } else { 0.0 };
+            Some([hx + side(3), hy + side(0), hx + h.w - side(1) - h.bars[0], hy + h.h - side(2) - h.bars[1]])
+        };
+        let above = |test: &dyn Fn(&ComputedStyle) -> bool| std::iter::successors(core.doc.flat_parent(n), up).find(|&p| core.styles.get(p).is_some_and(|s| test(s)));
+        let port = [0.0, 0.0, core.port().0, core.port().1];
+        let own = |i: usize, area: &[f32; 4], percent: bool| match &s.inset[i] {
+            Size::Lp(l) if percent || !l.has_pct() => Some(l.resolve(if i % 2 == 0 { area[3] - area[1] } else { area[2] - area[0] })),
+            _ => None,
+        };
+        match s.position {
+            Position::Relative => {
+                let block = above(&|s| !matches!(s.display, Display::Inline | Display::Contents));
+                let area = block.and_then(|b| inside(b, true)).unwrap_or(port);
+                let definite = block.and_then(|b| core.styles.get(b)).is_none_or(|b| b.height != Size::Auto || b.is_out_of_flow());
+                std::array::from_fn(|i| {
+                    let side = |i| own(i, &area, definite || i % 2 == 1);
+                    Some(side(i).or_else(|| side((i + 2) % 4).map(|v| -v)).unwrap_or(0.0))
+                })
+            }
+            Position::Sticky => {
+                let area = above(&|s| s.is_scroll_container()).and_then(|b| inside(b, true)).unwrap_or(port);
+                std::array::from_fn(|i| own(i, &area, true))
+            }
+            _ => {
+                let fixed = s.position == Position::Fixed;
+                let area = above(&|s| s.holds_fixed() || !fixed && s.position != Position::Static).and_then(|h| inside(h, false)).unwrap_or(port);
+                let laid = [y - area[1] - margin[0], area[2] - x - f.w - margin[1], area[3] - y - f.h - margin[2], x - area[0] - margin[3]];
+                std::array::from_fn(|i| own(i, &area, true).or(Some(laid[i])))
+            }
         }
-        // From the box that it is positioned in.
-        let holder = std::iter::successors(core.doc.flat_parent(n), |&p| core.doc.flat_parent(p))
-            .filter(|_| s.position == Position::Absolute)
-            .find(|&p| core.styles.get(p).is_some_and(|s| s.position != Position::Static || s.is_transformed()));
-        let area = holder.and_then(|h| crate::core::find_fragment(core.layout.as_ref()?, h, 0.0, 0.0)).map_or(
-            (0.0, 0.0, core.port().0, core.port().1),
-            |(h, hx, hy)| {
-                let b = |i| h.style.border(i);
-                (hx + b(3), hy + b(0), hx + h.w - b(1) - h.bars[0], hy + h.h - b(2) - h.bars[1])
-            },
-        );
-        [
-            y - area.1 - margin[0],
-            area.2 - x - f.w - margin[1],
-            area.3 - y - f.h - margin[2],
-            x - area.0 - margin[3],
-        ]
     });
     Some(Used { size, margin, padding: f.padding, inset })
 }

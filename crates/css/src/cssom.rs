@@ -1166,7 +1166,8 @@ pub struct Used {
     pub size: Option<(f32, f32)>,
     pub margin: [f32; 4],
     pub padding: [f32; 4],
-    pub inset: Option<[f32; 4]>,
+    /// `None` where it stays `auto`.
+    pub inset: Option<[Option<f32>; 4]>,
 }
 
 pub fn lp(v: &Lp) -> String {
@@ -1381,7 +1382,7 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
         "top" | "right" | "bottom" | "left" => {
             let k = side(&physical);
             match used.and_then(|u| u.inset) {
-                Some(v) => px(v[k]),
+                Some(v) => v[k].map_or("auto".into(), px),
                 None => size(&s.inset[k], "auto"),
             }
         }
