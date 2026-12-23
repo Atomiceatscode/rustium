@@ -593,7 +593,15 @@ impl Vm {
                     }
                     Op::NewPrivate { d, name } => {
                         let text = self.heap.atoms.get(name).clone();
-                        set!(d, Value::Sym(self.heap.new_symbol(Some(text), true)));
+                        // Built-in classes take objects of other realms too, so
+                        // all realms use the same names in them.
+                        let at = (Rc::as_ptr(&code.unit) as usize, ops.len(), pc, name);
+                        let known = self.private.get(&at).filter(|_| code.unit.source.is_internal()).copied();
+                        let s = known.unwrap_or_else(|| self.heap.new_symbol(Some(text), true));
+                        if known.is_none() && code.unit.source.is_internal() {
+                            self.private.insert(at, s);
+                        }
+                        set!(d, Value::Sym(s));
                     }
 
                     // ---- literals -------------------------------------

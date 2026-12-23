@@ -143,7 +143,7 @@ impl Bar {
         let dark = s.text.dark;
         let (thumb, track) = match (s.scrollbar, s.text.scrollbar_color) {
             (_, Some((a, b))) => (premultiply(a), premultiply(b)),
-            (Some((_, a, b)), _) => {
+            (Some((_, a, b, _)), _) => {
                 let or = |c: Option<Color>, d: Pixel| c.map_or(d, premultiply);
                 (or(a, [0; 4]), or(b, [0; 4]))
             }
@@ -151,9 +151,13 @@ impl Bar {
             _ => ([139, 139, 139, 255], [252, 252, 252, 255]),
         };
         canvas.fill_rect(&self.track, m, &track, clip);
-        let plain = s.scrollbar.is_none();
-        if !plain {
-            canvas.fill_rect(&self.thumb, m, &thumb, clip);
+        if let Some((.., [round, gap])) = s.scrollbar {
+            // Without anything to scroll there is no thumb.
+            if self.max > 0.0 {
+                let r = self.thumb.inset(gap, gap, gap, gap);
+                let round = (round - gap).clamp(0.0, r.w().min(r.h()).max(0.0) / 2.0);
+                canvas.fill_path(&Path::rounded(&r, &[(round, round); 4]), m, &thumb, clip);
+            }
             return;
         }
         let wide = if self.vertical { self.track.w() } else { self.track.h() };
@@ -1456,7 +1460,8 @@ impl<'a> Painter<'a> {
         let square = corners.iter().all(|c| c.0 <= 0.0 || c.1 <= 0.0);
         let colors = [0, 1, 2, 3].map(|i| s.border_color(i));
         let styles = s.border_style;
-        let uniform = colors.iter().all(|c| *c == colors[0])
+        let shown = (0..4).find(|&i| w[i] > 0.0).unwrap_or(0);
+        let uniform = colors.iter().zip(&w).all(|(c, w)| *w == 0.0 || *c == colors[shown])
             && styles.iter().zip(&w).all(|(k, w)| *w == 0.0 || *k == BorderStyle::Solid);
         let r = &snap(r, &cx.m);
         let inner = r.inset(w[TOP], w[RIGHT], w[BOTTOM], w[LEFT]);
@@ -1469,18 +1474,29 @@ impl<'a> Painter<'a> {
             }
         };
         if uniform {
-            if colors[0].a == 0 {
+            if colors[shown].a == 0 {
                 return;
             }
-            return self.fill_path(&ring(), &premultiply(colors[0]), cx);
+            return self.fill_path(&ring(), &premultiply(colors[shown]), cx);
         }
         for side in 0..4 {
             if w[side] <= 0.0 || colors[side].a == 0 {
                 continue;
             }
             let (tl, tr, br, bl) = ((r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1));
-            let (itl, itr, ibr, ibl) =
-                ((inner.x0, inner.y0), (inner.x1, inner.y0), (inner.x1, inner.y1), (inner.x0, inner.y1));
+            // Where sides meet. With round corners the line goes on to the end
+            // of the curve.
+            let joint = |i: usize, x: f32, y: f32, dx: f32, dy: f32| {
+                let ((a, b), (rx, ry)) = ((dx.abs(), dy.abs()), corners[i]);
+                let far = |r: f32, d: f32| if d > 0.0 { r / d } else { 0.0 };
+                let end = |d: f32, len: f32| if d > 0.0 { len / 2.0 / d } else { f32::MAX };
+                let k = far(rx, a).max(far(ry, b)).min(end(a, r.w())).min(end(b, r.h())).max(1.0);
+                if rx <= 0.0 || ry <= 0.0 { (x + dx, y + dy) } else { (x + dx * k, y + dy * k) }
+            };
+            let itl = joint(0, r.x0, r.y0, w[LEFT], w[TOP]);
+            let itr = joint(1, r.x1, r.y0, -w[RIGHT], w[TOP]);
+            let ibr = joint(2, r.x1, r.y1, -w[RIGHT], -w[BOTTOM]);
+            let ibl = joint(3, r.x0, r.y1, w[LEFT], -w[BOTTOM]);
             let quad = match side {
                 TOP => vec![tl, tr, itr, itl],
                 RIGHT => vec![tr, br, ibr, itr],

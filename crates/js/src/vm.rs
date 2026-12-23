@@ -13,7 +13,7 @@ use crate::regex::Regex;
 use crate::scope::{analyze, Bind, ScopeKind, ScopeTree};
 use crate::string::{FastMap, Str};
 use std::cell::{Cell, OnceCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 /// The error is the value that was thrown. `Value::Empty` cannot be caught;
@@ -205,6 +205,8 @@ pub struct Vm {
     /// The current realm.
     pub realm: u32,
     /// Scripts of the program itself, by where their text is.
+    /// The private names of internal code, by where they are.
+    pub(crate) private: HashMap<(usize, usize, usize, Atom), SymId>,
     internal: FastMap<usize, (Rc<Func>, Rc<Unit>, Rc<Code>)>,
     /// All realms if there are several. The current one's place holds nothing
     /// of value.
@@ -283,6 +285,7 @@ impl Vm {
             tries: Vec::new(),
             pc: 0,
             realm: 0,
+            private: HashMap::new(),
             internal: FastMap::default(),
             parked: Vec::new(),
             caller: 0,

@@ -1082,7 +1082,7 @@ fn attach_shadow(vm: &mut Vm, this: Value, args: Args) -> Res {
         return Err(failed(vm, "NotSupportedError", "Shadow root cannot be created on a host which already hosts a shadow tree."));
     }
     let root = core.doc.attach_shadow(shadow);
-    core.mark(crate::core::Dirty::Style);
+    core.touch(|_, t, _| t.mark(host, true));
     Ok(wrap(vm, root))
 }
 

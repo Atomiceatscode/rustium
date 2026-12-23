@@ -1,9 +1,7 @@
 //! Computed style. Inherited properties live in [`TextStyle`], which is shared
 //! between elements until one of them changes it.
 
-use crate::tokenizer::Token;
 use crate::values::{Color, Lp, Size};
-use std::collections::HashMap;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -352,6 +350,9 @@ impl Default for FontOptions {
     }
 }
 
+// Lets references to the same object count as equal without a look at it.
+impl Eq for TextStyle {}
+
 /// Inherited properties.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextStyle {
@@ -407,7 +408,7 @@ pub struct TextStyle {
     pub accent_color: Option<Color>,
     /// Thumb and track.
     pub scrollbar_color: Option<(Color, Color)>,
-    pub vars: Rc<HashMap<Rc<str>, Rc<[Token]>>>,
+    pub vars: Rc<crate::fast::Vars>,
     /// Properties that inherit and have no field here.
     pub raw: crate::raw::Raw,
 }
@@ -562,8 +563,9 @@ pub struct ComputedStyle {
     pub overflow_x: Overflow,
     pub overflow_y: Overflow,
     pub scrollbar_width: ScrollbarWidth,
-    /// From `::-webkit-scrollbar` and its parts: width, thumb, track.
-    pub scrollbar: Option<(f32, Option<Color>, Option<Color>)>,
+    /// From `::-webkit-scrollbar` and its parts: width, thumb, track, and the
+    /// radius of the thumb with the space around it.
+    pub scrollbar: Option<(f32, Option<Color>, Option<Color>, [f32; 2])>,
     pub inset: [Size; 4],
     pub z_index: Option<i32>,
     pub width: Size,

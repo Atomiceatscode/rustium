@@ -163,6 +163,8 @@ impl Containers {
     pub(crate) fn record(&self, n: NodeId, s: &Rc<ComputedStyle>) {
         if self.styled || !s.raw.is_empty() && (s.raw("container-type").is_some() || s.raw("container-name").is_some()) {
             self.styles.borrow_mut().insert(n, s.clone());
+        } else if !self.styles.borrow().is_empty() {
+            self.styles.borrow_mut().remove(&n);
         }
     }
 

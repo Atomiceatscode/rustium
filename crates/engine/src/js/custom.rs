@@ -143,7 +143,7 @@ pub(super) fn upgrade(vm: &mut Vm, n: NodeId) -> bool {
     match made {
         Ok(()) => {
             js(vm).custom.defined(n, i);
-            core(vm).mark(crate::core::Dirty::Style);
+            core(vm).touch_feature(n, rustium_css::Feature::Defined);
             let attrs = core(vm).doc.element(n).map_or(Vec::new(), |e| e.attrs.clone());
             for a in attrs {
                 let ns = core(vm).doc.namespace_uri(a.ns).map(str::to_string);

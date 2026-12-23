@@ -1,0 +1,645 @@
+//! Styling only what a change can have affected. Selectors tell which
+//! elements depend on a feature of another one: a class, an attribute or a
+//! state. What depends on the order of siblings is noted while matching.
+
+use crate::cascade::{Animator, StyleTree, Stylist};
+use crate::selector::{Combinator, MatchContext, PseudoElement, Selector, Simple};
+use crate::style::{ComputedStyle, Display};
+use crate::values::FontUnits;
+use rustium_dom::{Document, NodeId};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+/// Something that selectors ask about an element and that can change.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Feature {
+    /// In lower case, as some documents ignore the case.
+    Class(String),
+    Id(String),
+    Attribute(String),
+    Hover,
+    Active,
+    Focus,
+    Target,
+    Defined,
+    /// Other states, most of which follow from attributes.
+    State,
+}
+
+/// Which elements a feature matters to: the element, those below it, and the
+/// siblings after it, together with `BELOW` including what is in them.
+const OWN: u8 = 1;
+const BELOW: u8 = 2;
+const AFTER: u8 = 4;
+/// The feature is asked for inside `:has()`.
+const HAS: u8 = 8;
+/// All children, because their order has changed.
+const CHILDREN: u8 = 16;
+
+type HasList = Rc<[(Combinator, Selector)]>;
+
+/// What has been noted while matching.
+#[derive(Default)]
+pub struct Log {
+    /// By node: whether it matters which children it has, and in which order.
+    flags: RefCell<Vec<u8>>,
+    /// The results of `:has()` for elements.
+    has: RefCell<HashMap<(NodeId, usize), (HasList, bool)>>,
+}
+const ORDER: u8 = 1;
+const EMPTY: u8 = 2;
+
+impl std::fmt::Debug for Log {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Log")
+    }
+}
+
+impl Log {
+    fn flag(&self, n: NodeId, bit: u8) {
+        let mut f = self.flags.borrow_mut();
+        let i = n.0 as usize;
+        if f.len() <= i {
+            f.resize(i + 256, 0);
+        }
+        f[i] |= bit;
+    }
+    pub(crate) fn order(&self, parent: Option<NodeId>) {
+        parent.into_iter().for_each(|p| self.flag(p, ORDER));
+    }
+    pub(crate) fn empty(&self, n: NodeId) {
+        self.flag(n, EMPTY);
+    }
+    pub(crate) fn has(&self, n: NodeId, l: &HasList, on: bool) {
+        self.has
+            .borrow_mut()
+            .insert((n, address(l)), (l.clone(), on));
+    }
+    fn flags(&self, n: NodeId) -> u8 {
+        self.flags.borrow().get(n.0 as usize).copied().unwrap_or(0)
+    }
+}
+
+fn address(l: &HasList) -> usize {
+    Rc::as_ptr(l) as *const u8 as usize
+}
+
+/// What the selectors of all rules ask for.
+#[derive(Default)]
+pub(crate) struct Features {
+    scopes: HashMap<Feature, u8>,
+    /// Which elements depend on the result of a `:has()`.
+    has: HashMap<usize, u8>,
+    /// Element names inside `:has()`.
+    has_types: HashSet<String>,
+    /// Any element can make a difference to a `:has()`.
+    has_any: bool,
+}
+
+impl Features {
+    pub fn add(&mut self, s: &Selector) {
+        self.selector(s, OWN);
+    }
+
+    fn selector(&mut self, s: &Selector, base: u8) {
+        let mut path = 0;
+        for (i, (simples, comb)) in s.compounds.iter().enumerate() {
+            let bits = if i == 0 { base } else { base & !OWN | path };
+            for s in simples {
+                self.simple(s, bits);
+            }
+            // Anything can come between two neighbours.
+            self.has_any |= base & HAS != 0 && *comb == Combinator::NextSibling;
+            path |= match comb {
+                Combinator::NextSibling | Combinator::LaterSibling => AFTER,
+                _ => BELOW,
+            };
+        }
+    }
+
+    fn simple(&mut self, s: &Simple, bits: u8) {
+        let lower = |s: &str| s.to_ascii_lowercase();
+        let f = match s {
+            Simple::Class(c) => Feature::Class(lower(c)),
+            Simple::Id(i) => Feature::Id(lower(i)),
+            Simple::Attr { name, .. } => Feature::Attribute(lower(name)),
+            Simple::Part(_) => Feature::Attribute("part".into()),
+            Simple::Hover => Feature::Hover,
+            Simple::Active => Feature::Active,
+            Simple::Focus | Simple::FocusVisible | Simple::FocusWithin => Feature::Focus,
+            Simple::Target => Feature::Target,
+            Simple::Defined => Feature::Defined,
+            Simple::Type(t) => {
+                if bits & HAS != 0 {
+                    self.has_types.insert(lower(t));
+                }
+                return;
+            }
+            Simple::Not(l) | Simple::Is(l) | Simple::Where(l) | Simple::Slotted(l) => {
+                // `:not()` is true for what lacks a feature.
+                self.has_any |= bits & HAS != 0 && matches!(s, Simple::Not(_));
+                return l.iter().for_each(|s| self.selector(s, bits));
+            }
+            Simple::Host(l) => {
+                return l
+                    .iter()
+                    .flat_map(|l| l.iter())
+                    .for_each(|s| self.selector(s, bits | BELOW))
+            }
+            Simple::HostContext(l) => return l.iter().for_each(|s| self.selector(s, bits | BELOW)),
+            Simple::Has(l) => {
+                *self.has.entry(address(l)).or_default() |= bits & !HAS;
+                self.has_any |= l.iter().any(|(c, _)| *c == Combinator::NextSibling);
+                return l.iter().for_each(|(_, s)| self.selector(s, HAS));
+            }
+            Simple::Universal
+            | Simple::Nth { .. }
+            | Simple::OnlyOfType
+            | Simple::Empty
+            | Simple::Root
+            | Simple::Scope => {
+                self.has_any |= bits & HAS != 0;
+                return;
+            }
+            Simple::Never => return,
+            _ => Feature::State,
+        };
+        *self.scopes.entry(f).or_default() |= bits;
+    }
+
+    fn scope(&self, f: &Feature) -> u8 {
+        self.scopes.get(f).copied().unwrap_or(0)
+    }
+
+    /// Whether adding or removing a node can change the result of a `:has()`.
+    fn has_cares(&self, doc: &Document, n: NodeId) -> bool {
+        if self.has.is_empty() {
+            return false;
+        }
+        let cares = |f: Feature| self.scope(&f) & HAS != 0;
+        self.has_any
+            || cares(Feature::State)
+            || doc.descendants(n).any(|n| {
+                doc.element(n).is_some_and(|e| {
+                    self.has_types.contains(&e.name.to_ascii_lowercase())
+                        || e.attrs.iter().any(|a| {
+                            let name = a.name.to_ascii_lowercase();
+                            let words = || {
+                                a.value
+                                    .split_ascii_whitespace()
+                                    .map(str::to_ascii_lowercase)
+                            };
+                            let word = match name.as_str() {
+                                "class" => words().any(|c| cares(Feature::Class(c))),
+                                "id" => cares(Feature::Id(a.value.to_ascii_lowercase())),
+                                _ => false,
+                            };
+                            word || cares(Feature::Attribute(name))
+                        })
+                })
+            })
+    }
+}
+
+/// What has changed since the last styling.
+#[derive(Default)]
+pub struct Touched {
+    marks: HashMap<NodeId, u8>,
+    /// Where something changed that `:has()` can ask for.
+    has: Vec<NodeId>,
+    removed: Vec<NodeId>,
+}
+
+impl Touched {
+    pub fn clear(&mut self) {
+        *self = Touched::default();
+    }
+    /// Has an element styled again, with all in it if `below`.
+    pub fn mark(&mut self, n: NodeId, below: bool) {
+        self.add(n, if below { OWN | BELOW } else { OWN });
+    }
+    fn add(&mut self, n: NodeId, bits: u8) {
+        if bits & !HAS != 0 {
+            *self.marks.entry(n).or_default() |= bits & !HAS;
+        }
+        if bits & HAS != 0 {
+            self.has.push(n);
+        }
+    }
+}
+
+/// Attributes that only selectors, `attr()` and scripts look at.
+fn is_plain(name: &str) -> bool {
+    name.starts_with("data-")
+        || name.starts_with("aria-")
+        || name.starts_with("on")
+        || matches!(
+            name,
+            "role"
+                | "title"
+                | "tabindex"
+                | "alt"
+                | "class"
+                | "id"
+                | "style"
+                | "name"
+                | "for"
+                | "rel"
+                | "target"
+                | "nonce"
+                | "loading"
+                | "decoding"
+        )
+}
+
+impl Stylist {
+    pub fn touch(&self, t: &mut Touched, n: NodeId, f: Feature) {
+        t.add(n, self.features().scope(&f));
+    }
+
+    /// An attribute has another value.
+    pub fn touch_attribute(
+        &self,
+        t: &mut Touched,
+        doc: &Document,
+        n: NodeId,
+        name: &str,
+        old: Option<&str>,
+        new: Option<&str>,
+    ) {
+        let all = self.features();
+        let name = name.to_ascii_lowercase();
+        let mut bits = 0;
+        let (a, b) = (old.unwrap_or(""), new.unwrap_or(""));
+        match name.as_str() {
+            "class" => {
+                let words = |s: &str| {
+                    s.split_ascii_whitespace()
+                        .map(str::to_ascii_lowercase)
+                        .collect::<HashSet<_>>()
+                };
+                for w in words(a).symmetric_difference(&words(b)) {
+                    bits |= all.scope(&Feature::Class(w.clone()));
+                }
+            }
+            "id" => {
+                for i in [a, b] {
+                    bits |= all.scope(&Feature::Id(i.to_ascii_lowercase()));
+                }
+            }
+            n if is_plain(n) => {}
+            // The slot decides where an element is shown.
+            _ => bits |= OWN | BELOW | all.scope(&Feature::State),
+        }
+        // `attr()` in the content of a pseudo-element.
+        bits |= OWN * (name != "class" && name != "id") as u8;
+        bits |= all.scope(&Feature::Attribute(name.clone()));
+        t.add(n, bits);
+        if doc.has_shadow && matches!(name.as_str(), "slot" | "name") {
+            for p in [doc.parent(n), doc.shadow(doc.root(n)).map(|s| s.host)]
+                .into_iter()
+                .flatten()
+            {
+                t.mark(p, true);
+            }
+        }
+    }
+
+    /// Nodes were added to `parent` or removed from it. Called when they are
+    /// there, and `gone` says that this is not for long.
+    pub fn touch_children(
+        &self,
+        t: &mut Touched,
+        doc: &Document,
+        parent: NodeId,
+        nodes: &[NodeId],
+        gone: bool,
+    ) {
+        for &n in nodes {
+            if gone {
+                t.removed.push(n);
+                t.marks.remove(&n);
+            } else if doc.element(n).is_some() {
+                t.mark(n, true);
+            }
+        }
+        let flags = self.log.flags(parent);
+        if flags & ORDER != 0 && nodes.iter().any(|&n| doc.element(n).is_some()) {
+            t.add(parent, CHILDREN);
+        }
+        self.touch_text(t, parent);
+        // What changed before in something that goes counts here.
+        if gone && !t.has.is_empty() || nodes.iter().any(|&n| self.features().has_cares(doc, n)) {
+            t.has.push(parent);
+        }
+        // Slots take the children of a host.
+        let host = doc.shadow(doc.root(parent)).map(|s| s.host);
+        let shadow = doc.element(parent).is_some_and(|e| e.shadow.is_some());
+        for h in host.into_iter().chain(shadow.then_some(parent)) {
+            t.mark(h, true);
+        }
+    }
+
+    /// The text in an element has changed.
+    pub fn touch_text(&self, t: &mut Touched, parent: NodeId) {
+        if self.log.flags(parent) & EMPTY != 0 {
+            t.add(parent, OWN | BELOW | AFTER);
+        }
+    }
+
+    /// Styles what may have changed. Returns the elements that it looked at,
+    /// or nothing if everything must be styled again.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restyle_touched(
+        &self,
+        tree: &mut StyleTree,
+        doc: &Document,
+        touched: &Touched,
+        moved: &[NodeId],
+        ctx: &MatchContext,
+        fonts: &dyn FontUnits,
+        anim: &dyn Animator,
+    ) -> Option<HashSet<NodeId>> {
+        let root = doc.document_element()?;
+        if self.containers.styled
+            || tree.get(root).is_none()
+            || touched.marks.contains_key(&root) && touched.marks[&root] & BELOW != 0
+        {
+            return None;
+        }
+        self.begin();
+        tree.take_back();
+        tree.grow(doc.len());
+        for &r in &touched.removed {
+            if doc.composed_root(r) != doc.page {
+                tree.forget(doc, r);
+            }
+        }
+
+        // The elements to style, and whether with all in them.
+        let mut marks: HashMap<NodeId, bool> = HashMap::new();
+        let mut mark = |n: NodeId, below: bool| *marks.entry(n).or_default() |= below;
+        let mut spread = |n: NodeId, bits: u8| {
+            if bits & OWN != 0 || bits & BELOW != 0 {
+                mark(n, bits & BELOW != 0);
+            }
+            if bits & CHILDREN != 0 {
+                doc.children(n).iter().for_each(|&c| mark(c, true));
+            }
+            if bits & AFTER != 0 {
+                let all = doc.parent(n).map_or(&[][..], |p| doc.children(p));
+                let at = all
+                    .iter()
+                    .position(|&x| x == n)
+                    .map_or(all.len(), |i| i + 1);
+                all[at..].iter().for_each(|&c| mark(c, bits & BELOW != 0));
+            }
+        };
+        touched.marks.iter().for_each(|(&n, &bits)| spread(n, bits));
+        moved.iter().for_each(|&n| spread(n, OWN));
+        if !touched.has.is_empty() {
+            let mut around = HashSet::new();
+            for &n in &touched.has {
+                let mut at = Some(n);
+                while let Some(n) = at.filter(|&n| around.insert(n)) {
+                    at = doc.composed_parent(n);
+                }
+            }
+            let near = |n: NodeId| {
+                around.contains(&n) || doc.parent(n).is_some_and(|p| around.contains(&p))
+            };
+            let known: Vec<_> = self
+                .log
+                .has
+                .borrow()
+                .iter()
+                .filter(|(k, _)| near(k.0))
+                .map(|(k, v)| (*k, v.clone()))
+                .collect();
+            for ((n, at), (list, was)) in known {
+                let is = crate::selector::matches_any_has(&list, doc, n, ctx);
+                if is != was {
+                    self.log.has.borrow_mut().insert((n, at), (list, is));
+                    spread(
+                        n,
+                        self.features()
+                            .has
+                            .get(&at)
+                            .copied()
+                            .unwrap_or(OWN | BELOW | AFTER),
+                    );
+                }
+            }
+        }
+        if marks.get(&root) == Some(&true) {
+            return None;
+        }
+
+        // What leads to them.
+        let mut path = HashSet::new();
+        for &n in marks.keys() {
+            let mut at = doc.flat_parent(n);
+            while let Some(p) = at.filter(|&p| path.insert(p)) {
+                at = doc.flat_parent(p);
+            }
+        }
+
+        let bars = self.has_scrollbar_rules();
+        let root_size = tree.get(root).map_or(16.0, |s| s.text.font_size);
+        let mut seen = HashSet::new();
+        let around = Rc::new(ComputedStyle::default());
+        // With the style of the parent, and whether to style it in any case.
+        let mut stack: Vec<(NodeId, Option<Rc<ComputedStyle>>, bool, bool)> =
+            vec![(root, None, false, false)];
+        let outside = doc
+            .externals
+            .values()
+            .filter(|&&n| doc.element(n).is_some());
+        stack.extend(outside.map(|&n| (n, Some(around.clone()), false, false)));
+        while let Some((n, parent, whole, must)) = stack.pop() {
+            let old = tree.styles[n.0 as usize].clone();
+            let own = marks.get(&n).copied();
+            let mut whole = whole || own == Some(true);
+            let is_root = n == root;
+            let mut changed = false;
+            let style = match old {
+                Some(s) if !whole && !must && own.is_none() => s,
+                old => {
+                    seen.insert(n);
+                    for p in [
+                        PseudoElement::Before,
+                        PseudoElement::After,
+                        PseudoElement::Marker,
+                        PseudoElement::Placeholder,
+                    ] {
+                        tree.pseudo.remove(&(n, p));
+                    }
+                    let shown = self.visit(
+                        doc,
+                        n,
+                        parent,
+                        root_size,
+                        bars,
+                        ctx,
+                        fonts,
+                        Some(anim),
+                        tree,
+                    );
+                    let Some(new) = shown else {
+                        if old.is_some_and(|o| o.display != Display::None) {
+                            doc.flat_children(n)
+                                .iter()
+                                .for_each(|&c| tree.forget(doc, c));
+                            tree.uses.remove(&n);
+                        }
+                        continue;
+                    };
+                    if is_root && new.text.font_size != root_size {
+                        return None;
+                    }
+                    match old {
+                        // The boxes keep the style that they have.
+                        Some(o) if *o == *new => {
+                            tree.styles[n.0 as usize] = Some(o.clone());
+                            o
+                        }
+                        o => {
+                            changed = true;
+                            // Queries can ask for anything about a container.
+                            let named = |s: &ComputedStyle| s.raw("container-type").is_some() || s.raw("container-name").is_some();
+                            whole |= named(&new) || o.is_some_and(|o| named(&o));
+                            new
+                        }
+                    }
+                }
+            };
+            if style.display == Display::None || !(whole || changed || path.contains(&n)) {
+                continue;
+            }
+            for &c in doc.flat_children(n).iter() {
+                let wanted = || {
+                    whole
+                        || changed
+                        || path.contains(&c)
+                        || marks.contains_key(&c)
+                        || tree.styles[c.0 as usize].is_none()
+                };
+                if doc.element(c).is_some() && wanted() {
+                    stack.push((c, Some(style.clone()), whole, changed));
+                }
+            }
+        }
+        // What has not been reached is in something hidden.
+        marks.keys().filter(|&&n| doc.element(n).is_some() && !seen.contains(&n)).for_each(|&n| tree.forget(doc, n));
+        self.begin();
+        self.instantiate(tree, doc, root_size, ctx, fonts);
+        tree.propagate_to_viewport(doc, root);
+        Some(seen)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::Viewport;
+    use crate::parser::Stylesheet;
+    use crate::values::NoFonts;
+    use rustium_dom::Namespace;
+
+    struct Still;
+    impl Animator for Still {
+        fn style(&self, _: (NodeId, Option<PseudoElement>), s: ComputedStyle, _: &dyn Fn(&str) -> bool, _: crate::animate::Apply) -> ComputedStyle {
+            s
+        }
+        fn is_idle(&self, _: (NodeId, Option<PseudoElement>), _: &ComputedStyle) -> bool {
+            true
+        }
+        fn hidden(&self, _: NodeId) {}
+    }
+
+    const RULES: &str = "
+        .a { color: red; --v: 1px } .b .c { width: var(--v, 3px) } .a > .b { height: 2px }
+        .a + .b { margin-top: 1px } .c ~ p { margin-top: 2px } .c ~ p .b { margin-left: 5px }
+        p:first-child { padding-top: 1px } :nth-last-child(2n + 1) { padding-left: 1px }
+        p:only-of-type { padding-right: 3px } div:empty { min-width: 4px }
+        div:has(.c) { max-width: 90px } p:has(> .a + .b) b { max-width: 80px }
+        :not(.a):has(+ [t]) { max-height: 7px } [t='1'] .a { left: 1px } [t] { --v: 2px }
+        .b::before { content: 'x'; width: var(--v) } #i .c::after { content: attr(t) }
+        .a .b:is(.c, b, #i) { top: 4px } :is(.a, #j) p { bottom: 6px } #j { display: none }
+        .c { display: list-item; font-size: 2em } b { width: 3em } :nth-child(2 of .a) { right: 2px }";
+
+    /// Changes documents at random. Partial styling has to give the same as
+    /// styling everything.
+    #[test]
+    fn is_like_styling_everything() {
+        for seed in 1..60u64 {
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut any = |n: usize| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 20) as usize % n
+            };
+            let html = "<body><div class=a><p class=b><b class=c>x</b><p t=1><b class=a></b></div><div><p id=i><b></b><b></b></div>";
+            let mut doc = rustium_html::parse(html, false);
+            let s = Stylist::new(&[Rc::new(Stylesheet::parse(RULES))], Viewport::default(), false);
+            let cx = || MatchContext { log: Some(s.log.clone()), ..MatchContext::default() };
+            let mut tree = s.style_document(&doc, &cx(), &NoFonts, Some(&Still));
+            let body = doc.descendants(Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.name == "body")).unwrap();
+            for step in 0..40 {
+                let mut touched = Touched::default();
+                // States are noted for the document as well.
+                touched.mark(Document::ROOT, false);
+                for _ in 0..1 + any(3) {
+                    let all: Vec<_> = doc.descendants(body).filter(|&n| doc.element(n).is_some()).collect();
+                    let n = all[any(all.len())];
+                    match any(6) {
+                        0 if n != body => {
+                            let p = doc.parent(n).unwrap();
+                            s.touch_children(&mut touched, &doc, p, &[n], true);
+                            doc.detach(n);
+                            s.touch_children(&mut touched, &doc, p, &[], true);
+                            if any(2) == 0 {
+                                let rest: Vec<_> = doc.descendants(body).filter(|&n| doc.element(n).is_some()).collect();
+                                let to = rest[any(rest.len())];
+                                doc.append(to, n);
+                                s.touch_children(&mut touched, &doc, to, &[n], false);
+                            }
+                        }
+                        1 => {
+                            let c = doc.create_element(Namespace::Html, ["p", "b", "div"][any(3)], vec![]);
+                            doc.set_attr(c, "class", ["a", "b", "c"][any(3)]);
+                            let before = doc.children(n).get(any(3)).copied();
+                            doc.insert(n, c, before);
+                            s.touch_children(&mut touched, &doc, n, &[c], false);
+                        }
+                        k => {
+                            let (name, values) = match k {
+                                2 => ("t", ["", "1", "2", "1"]),
+                                3 => ("id", ["i", "j", "", "k"]),
+                                _ => ("class", ["a b", "c", "b c", ""]),
+                            };
+                            let new = values[any(4)];
+                            let old = doc.attr(n, name).map(str::to_owned);
+                            doc.set_attr(n, name, new);
+                            s.touch_attribute(&mut touched, &doc, n, name, old.as_deref(), Some(new));
+                        }
+                    }
+                }
+                if s.restyle_touched(&mut tree, &doc, &touched, &[], &cx(), &NoFonts, &Still).is_none() {
+                    tree = s.style_document(&doc, &cx(), &NoFonts, Some(&Still));
+                    continue;
+                }
+                let full = Stylist::new(&[Rc::new(Stylesheet::parse(RULES))], Viewport::default(), false)
+                    .style_document(&doc, &MatchContext::default(), &NoFonts, None);
+                for n in doc.descendants(body) {
+                    assert_eq!(tree.get(n), full.get(n), "seed {seed} step {step} {:?}", doc.element(n));
+                    for p in [PseudoElement::Before, PseudoElement::After, PseudoElement::Marker] {
+                        assert_eq!(tree.pseudo(n, p), full.pseudo(n, p), "seed {seed} step {step} {p:?}");
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,7 +1,7 @@
 //! The `@font-face` fonts of a page: which ones its text needs, and their data.
 
 use rustium_css::parser::{FontFace, FontSource};
-use rustium_css::{media, PseudoElement, StyleTree, Stylesheet, Viewport};
+use rustium_css::{media, PseudoElement, QuickMap, StyleTree, Stylesheet, Viewport};
 use rustium_dom::{Document, NodeData, NodeId};
 use rustium_layout::{face_distance, FontContext, WebFont, WebFontSource};
 use std::collections::{HashMap, HashSet};
@@ -51,18 +51,21 @@ impl PageFonts {
     /// Finds the faces that match some text of the page by family, weight,
     /// style and characters. The others are never loaded.
     pub fn find_needed(&mut self, doc: &Document, styles: &StyleTree) {
-        if self.rules.is_empty() {
+        if self.rules.iter().all(|r| r.needed) {
             return;
         }
         let families: HashSet<Rc<str>> = self.rules.iter().map(|r| r.face.family.clone()).collect();
         let mut uses: HashSet<(Rc<str>, u16, bool)> = HashSet::new();
         let mut seen: HashSet<*const rustium_css::style::TextStyle> = HashSet::new();
-        let mut chars: HashSet<u32> = (0x20..0x7f).collect();
+        let mut chars: QuickMap<u32, ()> = (0x20..0x7f).map(|c| (c, ())).collect();
+        let add = |chars: &mut QuickMap<u32, ()>, t: &str| {
+            chars.extend(t.chars().map(|c| (c as u32, ())).filter(|c| !(0x20..0x7f).contains(&c.0)));
+        };
         let visible = |n: NodeId| styles.get(n).is_some();
         for n in doc.flat_descendants(doc.page) {
             if let NodeData::Text(t) = &doc.node(n).data {
                 if doc.flat_parent(n).is_some_and(visible) {
-                    chars.extend(t.chars().map(|c| c as u32));
+                    add(&mut chars, t);
                 }
                 continue;
             }
@@ -77,7 +80,7 @@ impl PageFonts {
             for s in all.into_iter().flatten() {
                 for item in s.content.iter().flat_map(|c| c.iter()) {
                     if let rustium_css::style::ContentItem::Text(t) = item {
-                        chars.extend(t.chars().map(|c| c as u32));
+                        add(&mut chars, t);
                     }
                 }
                 if seen.insert(Rc::as_ptr(&s.text)) {
@@ -97,7 +100,7 @@ impl PageFonts {
             for r in self.rules.iter_mut().filter(of_family).filter(|r| score(r) == best) {
                 let ranges = &r.face.ranges;
                 let covers = |c: &u32| ranges.iter().any(|&(a, b)| (a..=b).contains(c));
-                if !r.needed && (ranges.is_empty() || chars.iter().any(covers)) {
+                if !r.needed && (ranges.is_empty() || chars.keys().any(covers)) {
                     r.needed = true;
                     self.stale = true;
                 }

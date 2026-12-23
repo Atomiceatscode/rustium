@@ -7,6 +7,7 @@ use crate::forms;
 use crate::js::{self, checkpoint, classes as c, core, fire, fire_simple, is_listened, new_event, units, wrap, wrap_opt, Target};
 use rustium_css::selector::{is_disabled, Simple};
 use rustium_css::style::Cursor;
+use rustium_css::Feature;
 use rustium_dom::NodeId;
 use rustium_js::heap::{ObjId, Value};
 use rustium_js::vm::Vm;
@@ -191,10 +192,8 @@ impl Core {
 
     /// Updates `:active` when the mouse button goes down or up.
     pub fn press(&mut self, down: bool) {
-        self.active = if down { self.hovered.clone() } else { Vec::new() };
-        if self.uses(|s| matches!(s, Simple::Active)) {
-            self.mark(Dirty::Style);
-        }
+        let old = std::mem::replace(&mut self.active, if down { self.hovered.clone() } else { Vec::new() });
+        self.touch_states(&old, &self.active.clone(), Feature::Active);
     }
 
 
@@ -214,10 +213,8 @@ impl Core {
         let hit = self.hit(x, y);
         let chain = self.ancestors(hit.node);
         if chain != self.hovered {
-            self.hovered = chain;
-            if self.uses(|s| matches!(s, Simple::Hover)) {
-                self.mark(Dirty::Style);
-            }
+            let old = std::mem::replace(&mut self.hovered, chain.clone());
+            self.touch_states(&old, &chain, Feature::Hover);
         }
         let link = self.link_at(&self.hovered).map(|u| u.to_string());
         let style = hit.node.and_then(|n| self.styles.get(n));
@@ -817,7 +814,12 @@ pub(crate) fn set_focus(vm: &mut Vm, n: Option<NodeId>) {
     core_.focus_visible = n.is_some();
     core_.pointer.before = value;
     core_.pointer.edited = false;
-    core_.mark(Dirty::Style);
+    for f in old.into_iter().chain(n) {
+        for a in core_.ancestors(Some(f)) {
+            core_.touch_feature(a, Feature::Focus);
+        }
+    }
+    core_.mark(Dirty::Layout);
     if let Some(o) = old.filter(|&o| core(vm).in_page(o)) {
         focus_event(vm, "blur", o, n, false);
         focus_event(vm, "focusout", o, n, true);

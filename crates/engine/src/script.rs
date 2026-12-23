@@ -833,7 +833,7 @@ fn step(vm: &mut Vm) -> bool {
             let core_ = core(vm);
             let s = &core_.js.scripts;
             // Images are found once there are styles.
-            if core_.pending == 0 && core_.dirty >= Dirty::Style {
+            if core_.pending == 0 && core_.dirty >= Dirty::Some {
                 core_.restyle();
                 return true;
             }

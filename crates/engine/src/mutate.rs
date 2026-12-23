@@ -171,7 +171,7 @@ impl Core {
         }
         self.record(Record { added: nodes.clone(), prev, next: before, ..Record::of(Change::Children, parent) });
         if self.in_page(parent) {
-            self.mark(Dirty::Style);
+            self.touch_children(parent, &nodes, false);
             for &n in &nodes {
                 for d in self.everything_in(n) {
                     self.arrived(d);
@@ -204,9 +204,15 @@ impl Core {
             self.owners.insert(node, document);
         }
         if shown {
-            self.mark(Dirty::Style);
+            self.touch_children(parent, &[node], true);
+            let focused = self.focused;
             for d in self.everything_in(node) {
                 self.departed(d);
+            }
+            if self.focused != focused {
+                for a in self.ancestors(Some(parent)) {
+                    self.touch_feature(a, rustium_css::Feature::Focus);
+                }
             }
             self.hovered.retain(|&h| self.doc.composed_root(h) == self.doc.page);
         }
@@ -228,7 +234,10 @@ impl Core {
         let old = std::mem::replace(place, text);
         self.record(Record { old: Some(old), ..Record::of(Change::Text, node) });
         if self.in_page(node) {
-            self.mark(Dirty::Style);
+            self.mark(Dirty::Layout);
+            if let Some(p) = self.doc.parent(node) {
+                self.touch(|s, t, _| s.touch_text(t, p));
+            }
         }
         if let Some(p) = self.doc.parent(node) {
             self.children_changed(p);
@@ -267,6 +276,9 @@ impl Core {
             let attribute = Some((name.clone(), uri.clone()));
             self.record(Record { attribute, old: old.clone(), ..Record::of(Change::Attribute, n) });
         }
+        if ns == Namespace::Null && !same && self.in_page(n) {
+            self.touch(|s, t, doc| s.touch_attribute(t, doc, n, &name, old.as_deref(), new.as_deref()));
+        }
         let Some(e) = self.doc.element(n) else { return };
         let custom = e.name.contains('-') || e.attr("is").is_some();
         let element = e.name.clone();
@@ -277,7 +289,7 @@ impl Core {
             self.after.push_back(After::Attribute { node: n, name: name.clone(), ns: uri, old, new });
         }
         if ns != Namespace::Null {
-            return self.mark(Dirty::Style);
+            return self.touch(|_, t, _| t.mark(n, true));
         }
         match (element.as_str(), name.as_str()) {
             ("style" | "link", "media" | "type" | "rel" | "href" | "disabled") => self.refresh_sheet(n),
@@ -308,9 +320,6 @@ impl Core {
             ("base", "href") => self.rebase(),
             ("script", "src" | "href") if self.scripting => self.after.push_back(After::Script(n)),
             _ => {}
-        }
-        if !same && self.in_page(n) {
-            self.mark(Dirty::Style);
         }
     }
 

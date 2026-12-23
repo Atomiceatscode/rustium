@@ -207,12 +207,11 @@ fn copy(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> Option<bool
 /// Copies any longhand.
 pub(crate) fn assign(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
     if name.starts_with("--") {
-        let mut vars = (*dst.text.vars).clone();
-        match src.text.vars.get(name) {
-            Some(v) => vars.insert(name.into(), v.clone()),
-            None => vars.remove(name),
-        };
-        dst.text_mut().vars = Rc::new(vars);
+        let vars = crate::fast::Vars::with(
+            &dst.text.vars,
+            [(name.into(), src.text.vars.get(name).cloned())],
+        );
+        dst.text_mut().vars = vars;
     } else if copy(dst, src, name).is_none() {
         crate::raw::copy(dst, src, name);
     }

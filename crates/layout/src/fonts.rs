@@ -5,7 +5,7 @@
 
 use crate::fallback;
 use rustium_css::style::{FontOptions, Locale, SmallCaps, TextStyle};
-use rustium_css::{FontSizes, FontUnits};
+use rustium_css::{FontSizes, FontUnits, QuickMap};
 use rustybuzz::ttf_parser::OutlineBuilder;
 use rustybuzz::{ttf_parser, UnicodeBuffer};
 use std::cell::{Cell, OnceCell, RefCell};
@@ -152,6 +152,8 @@ fn weight_distance(want: u16, (lo, hi): (u16, u16)) -> u32 {
     }
 }
 
+type KnownKey = (usize, (u32, u32), u16, bool, Locale);
+
 #[derive(PartialEq, Eq, Hash)]
 struct FamilyKey {
     families: Rc<[Rc<str>]>,
@@ -176,6 +178,8 @@ pub struct FontContext {
     web: Vec<Rc<WebFont>>,
     web_version: u64,
     families: HashMap<FamilyKey, Rc<[FaceId]>>,
+    /// The same by the address of the list of families, which is kept here.
+    known: QuickMap<KnownKey, (Rc<[Rc<str>]>, Rc<[FaceId]>)>,
     fallback: HashMap<(char, bool, Locale), Option<FaceId>>,
     shaped: HashMap<(FaceId, u32, u64, String), Rc<ShapedText>>,
 }
@@ -294,6 +298,7 @@ impl FontContext {
             web: Vec::new(),
             web_version: 0,
             families: HashMap::new(),
+            known: QuickMap::default(),
             fallback: HashMap::new(),
             shaped: HashMap::new(),
         }
@@ -307,6 +312,7 @@ impl FontContext {
             // Most pages have no fonts of their own and share these caches.
             if !(self.web.is_empty() && fonts.is_empty()) {
                 self.families.clear();
+                self.known.clear();
             }
             self.web = fonts.to_vec();
         }
@@ -439,6 +445,24 @@ impl FontContext {
     /// Faces for a `font-family` list, in priority order. Never empty unless
     /// the system has no usable fonts at all.
     fn faces_for(&mut self, s: &TextStyle) -> Rc<[FaceId]> {
+        let options = &s.font_options;
+        if !options.variations.is_empty() {
+            return self.find_faces(s);
+        }
+        let sizes = (s.font_size.to_bits(), options.stretch.to_bits());
+        let key = (Rc::as_ptr(&s.font_family) as *const u8 as usize, sizes, s.font_weight, s.italic, s.locale);
+        if let Some(f) = self.known.get(&key) {
+            return f.1.clone();
+        }
+        let out = self.find_faces(s);
+        if self.known.len() > 2000 {
+            self.known.clear();
+        }
+        self.known.insert(key, (s.font_family.clone(), out.clone()));
+        out
+    }
+
+    fn find_faces(&mut self, s: &TextStyle) -> Rc<[FaceId]> {
         let options = &s.font_options;
         let key = FamilyKey {
             families: s.font_family.clone(),

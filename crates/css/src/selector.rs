@@ -113,6 +113,8 @@ pub struct MatchContext {
     pub scope: Option<NodeId>,
     /// Custom elements that have been upgraded.
     pub upgraded: Rc<HashSet<NodeId>>,
+    /// Notes what matching depends on.
+    pub log: Option<Rc<crate::restyle::Log>>,
 }
 
 fn pack(a: u32, b: u32, c: u32) -> u32 {
@@ -645,6 +647,13 @@ fn matches_from(c: &[(Vec<Simple>, Combinator)], doc: &Document, n: NodeId, ctx:
         Combinator::Descendant | Combinator::Child => parent_element,
         Combinator::NextSibling | Combinator::LaterSibling => prev_element,
     };
+    if let Some(l) = ctx
+        .log
+        .as_ref()
+        .filter(|_| matches!(comb, Combinator::NextSibling | Combinator::LaterSibling))
+    {
+        l.order(doc.parent(n));
+    }
     let once = matches!(comb, Combinator::Child | Combinator::NextSibling);
     let mut cur = step(doc, n);
     let mut top = n;
@@ -693,11 +702,16 @@ fn matches_simple(s: &Simple, doc: &Document, n: NodeId, e: &Element, ctx: &Matc
             }
         }
         Simple::Root => doc.document_element() == Some(n),
-        Simple::Empty => doc.children(n).iter().all(|&c| match &doc.node(c).data {
-            NodeData::Element(_) => false,
-            NodeData::Text(t) => t.is_empty(),
-            _ => true,
-        }),
+        Simple::Empty => {
+            if let Some(l) = &ctx.log {
+                l.empty(n);
+            }
+            doc.children(n).iter().all(|&c| match &doc.node(c).data {
+                NodeData::Element(_) => false,
+                NodeData::Text(t) => t.is_empty(),
+                _ => true,
+            })
+        }
         Simple::Link => is_link(e),
         Simple::Checked => match e.name.as_str() {
             "input" => {
@@ -732,7 +746,15 @@ fn matches_simple(s: &Simple, doc: &Document, n: NodeId, e: &Element, ctx: &Matc
         Simple::Enabled => is_form_control(e) && !is_disabled(doc, n),
         Simple::Disabled => is_form_control(e) && is_disabled(doc, n),
         Simple::Hover => ctx.hovered.contains(&n),
-        Simple::Nth { a, b, from_end, of_type } => {
+        Simple::Nth {
+            a,
+            b,
+            from_end,
+            of_type,
+        } => {
+            if let Some(l) = &ctx.log {
+                l.order(doc.parent(n));
+            }
             let i = sibling_index(doc, n, e, *from_end, *of_type) - b;
             if *a == 0 {
                 i == 0
@@ -741,6 +763,9 @@ fn matches_simple(s: &Simple, doc: &Document, n: NodeId, e: &Element, ctx: &Matc
             }
         }
         Simple::OnlyOfType => {
+            if let Some(l) = &ctx.log {
+                l.order(doc.parent(n));
+            }
             sibling_index(doc, n, e, false, true) == 1 && sibling_index(doc, n, e, true, true) == 1
         }
         Simple::Lang(want) => {
@@ -754,10 +779,22 @@ fn matches_simple(s: &Simple, doc: &Document, n: NodeId, e: &Element, ctx: &Matc
             }
             false
         }
-        Simple::Not(l) => !l.iter().any(|s| s.pseudo.is_none() && s.matches(doc, n, ctx)),
-        Simple::Is(l) | Simple::Where(l) => l.iter().any(|s| s.pseudo.is_none() && s.matches(doc, n, ctx)),
-        Simple::Has(l) => l.iter().any(|(c, s)| matches_has(*c, s, doc, n, ctx)),
-        Simple::Scope => ctx.scope.map_or_else(|| doc.document_element() == Some(n), |s| s == n),
+        Simple::Not(l) => !l
+            .iter()
+            .any(|s| s.pseudo.is_none() && s.matches(doc, n, ctx)),
+        Simple::Is(l) | Simple::Where(l) => l
+            .iter()
+            .any(|s| s.pseudo.is_none() && s.matches(doc, n, ctx)),
+        Simple::Has(l) => {
+            let on = matches_any_has(l, doc, n, ctx);
+            if let Some(log) = &ctx.log {
+                log.has(n, l, on);
+            }
+            on
+        }
+        Simple::Scope => ctx
+            .scope
+            .map_or_else(|| doc.document_element() == Some(n), |s| s == n),
         Simple::Slotted(l) => l.iter().any(|s| s.matches(doc, n, ctx)),
         Simple::Part(names) => {
             let own = e.attr("part").unwrap_or("");
@@ -768,6 +805,15 @@ fn matches_simple(s: &Simple, doc: &Document, n: NodeId, e: &Element, ctx: &Matc
         }
         Simple::Host(_) | Simple::HostContext(_) | Simple::Never => false,
     }
+}
+
+pub(crate) fn matches_any_has(
+    l: &[(Combinator, Selector)],
+    doc: &Document,
+    n: NodeId,
+    ctx: &MatchContext,
+) -> bool {
+    l.iter().any(|(c, s)| matches_has(*c, s, doc, n, ctx))
 }
 
 fn matches_has(c: Combinator, s: &Selector, doc: &Document, n: NodeId, ctx: &MatchContext) -> bool {

@@ -2,16 +2,19 @@
 //! declarations, sorts them, resolves custom properties and computes styles.
 
 use crate::container::{Around, Containers, Queries};
+use crate::fast::{above, subject_keys, Ancestors, Names, QuickMap, Vars};
 use crate::hints;
 use crate::media::{self, Viewport};
 use crate::parser::{block_end, parse_declarations, trim, Declaration, Stylesheet};
 use crate::properties::{apply, ApplyContext, KEYWORD_SIZES};
+use crate::restyle::{Features, Log};
 use crate::selector::{MatchContext, PseudoElement, Selector, Simple};
 use crate::style::*;
 use crate::tokenizer::Token;
 use crate::values::FontUnits;
 use crate::Color;
 use rustium_dom::{Document, Namespace, NodeId};
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -52,6 +55,8 @@ struct Entry {
     layer: u32,
     order: u32,
     containers: Vec<Queries>,
+    /// What has to be found around the element.
+    above: Box<[u32]>,
 }
 
 /// All active style rules of a tree, indexed by the rightmost compound
@@ -59,10 +64,9 @@ struct Entry {
 #[derive(Default)]
 struct Rules {
     entries: Vec<Entry>,
-    by_id: HashMap<String, Vec<u32>>,
-    by_class: HashMap<String, Vec<u32>>,
-    by_type: HashMap<String, Vec<u32>>,
-    other: Vec<u32>,
+    /// By pseudo-element, those that can only match elements with a name.
+    named: HashMap<Option<PseudoElement>, QuickMap<u32, Vec<u32>>>,
+    other: HashMap<Option<PseudoElement>, Vec<u32>>,
     /// Rules with `:host`, `::slotted()` and `::part()`.
     host: Vec<u32>,
     slotted: Vec<u32>,
@@ -80,6 +84,8 @@ pub trait Animator {
         important: &dyn Fn(&str) -> bool,
         apply: crate::animate::Apply,
     ) -> ComputedStyle;
+    /// Whether `style` would change nothing.
+    fn is_idle(&self, element: (NodeId, Option<PseudoElement>), style: &ComputedStyle) -> bool;
     /// The element is not shown.
     fn hidden(&self, element: NodeId);
 }
@@ -105,12 +111,24 @@ pub struct Stylist {
     viewport: Viewport,
     pub keyframes: HashMap<Rc<str>, KeyframeList>,
     pub containers: Containers,
+    /// What the selectors ask for, once somebody wants to know.
+    features: OnceCell<Features>,
+    /// What they have asked for.
+    pub log: Rc<Log>,
+    ancestors: RefCell<Ancestors>,
+    shared: RefCell<Shared>,
 }
+
+/// Styles for elements with the same rules in the same surroundings: by the
+/// parent's style, the pseudo-element, the size of the container and the
+/// declarations. The parent is kept so that its address stays its own.
+type Shared = QuickMap<ShareKey, (Rc<ComputedStyle>, Rc<ComputedStyle>)>;
+type ShareKey = (usize, Option<PseudoElement>, [Option<u32>; 2], Vec<usize>);
 
 #[derive(Default)]
 pub struct StyleTree {
-    styles: Vec<Option<Rc<ComputedStyle>>>,
-    pseudo: HashMap<(NodeId, PseudoElement), Rc<ComputedStyle>>,
+    pub(crate) styles: Vec<Option<Rc<ComputedStyle>>>,
+    pub(crate) pseudo: HashMap<(NodeId, PseudoElement), Rc<ComputedStyle>>,
     /// The `overflow` of the viewport.
     pub overflow: (Overflow, Overflow),
     /// Styles of the root and body before the viewport took parts of them.
@@ -120,12 +138,62 @@ pub struct StyleTree {
 }
 
 impl StyleTree {
+    /// A copy to compare with, without what `use` elements show.
+    pub fn snapshot(&self) -> StyleTree {
+        StyleTree {
+            styles: self.styles.clone(),
+            pseudo: self.pseudo.clone(),
+            overflow: self.overflow,
+            own: self.own.clone(),
+            uses: HashMap::new(),
+        }
+    }
+    /// Gives the root and body back what the viewport took.
+    pub(crate) fn take_back(&mut self) {
+        for (n, s) in std::mem::take(&mut self.own) {
+            self.styles[n.0 as usize] = Some(s);
+        }
+    }
+    pub(crate) fn grow(&mut self, n: usize) {
+        if self.styles.len() < n {
+            self.styles.resize(n, None);
+        }
+    }
+    /// Drops the styles of a node and all in it.
+    pub(crate) fn forget(&mut self, doc: &Document, n: NodeId) {
+        let mut stack = vec![n];
+        while let Some(n) = stack.pop() {
+            if let Some(Some(_)) = self.styles.get(n.0 as usize) {
+                self.styles[n.0 as usize] = None;
+                self.uses.remove(&n);
+                if !self.pseudo.is_empty() {
+                    for p in [
+                        PseudoElement::Before,
+                        PseudoElement::After,
+                        PseudoElement::Marker,
+                        PseudoElement::Placeholder,
+                    ] {
+                        self.pseudo.remove(&(n, p));
+                    }
+                }
+            }
+            stack.extend(doc.children(n));
+            stack.extend(doc.element(n).and_then(|e| e.shadow));
+        }
+    }
+
     /// Moves the overflow and background of the root or `<body>` to the
     /// viewport and canvas (CSS Overflow 3 §3.3, CSS Backgrounds 3 §2.11.2).
     /// The canvas takes its background from the root element's style.
-    fn propagate_to_viewport(&mut self, doc: &Document, root: NodeId) {
-        let body = doc.children(root).iter().copied().find(|&c| doc.is_html(c, "body"));
-        let Some(mut root_style) = self.styles[root.0 as usize].take() else { return };
+    pub(crate) fn propagate_to_viewport(&mut self, doc: &Document, root: NodeId) {
+        let body = doc
+            .children(root)
+            .iter()
+            .copied()
+            .find(|&c| doc.is_html(c, "body"));
+        let Some(mut root_style) = self.styles[root.0 as usize].take() else {
+            return;
+        };
         let mut body_style = body.and_then(|b| self.styles[b.0 as usize].take());
         self.own.push((root, root_style.clone()));
         self.own.extend(body.zip(body_style.clone()));
@@ -179,7 +247,18 @@ impl Stylist {
         if quirks {
             ua.add(&QUIRKS.with(Rc::clone), ORIGIN_UA, &HashMap::new(), &viewport);
         }
-        let mut s = Stylist { ua, author: Rules::author(author, &viewport), shadows: HashMap::new(), viewport, keyframes: HashMap::new(), containers: Containers::default() };
+        let mut s = Stylist {
+            ua,
+            author: Rules::author(author, &viewport),
+            shadows: HashMap::new(),
+            viewport,
+            keyframes: HashMap::new(),
+            containers: Containers::default(),
+            features: OnceCell::new(),
+            log: Rc::default(),
+            ancestors: RefCell::default(),
+            shared: RefCell::default(),
+        };
         s.add_keyframes(author);
         s.look_for_containers();
         s
@@ -197,7 +276,9 @@ impl Stylist {
     pub fn set_shadow_sheets(&mut self, roots: &[NodeId], sheets: &[Rc<Stylesheet>]) {
         let rules = Rc::new(Rules::author(sheets, &self.viewport));
         self.add_keyframes(sheets);
-        self.shadows.extend(roots.iter().map(|&r| (r, rules.clone())));
+        self.shadows
+            .extend(roots.iter().map(|&r| (r, rules.clone())));
+        self.features = OnceCell::new();
         self.look_for_containers();
     }
 
@@ -216,9 +297,30 @@ impl Stylist {
         self.containers.styled = styled;
     }
 
-    fn has_scrollbar_rules(&self) -> bool {
-        let all = [&self.author].into_iter().chain(self.shadows.values().map(|r| &**r));
-        all.flat_map(|r| &r.entries).any(|e| e.selector.pseudo == Some(PseudoElement::Scrollbar))
+    /// Forgets what is only right for one version of the document.
+    pub(crate) fn begin(&self) {
+        self.ancestors.borrow_mut().clear();
+        self.shared.borrow_mut().clear();
+    }
+
+    pub(crate) fn features(&self) -> &Features {
+        self.features.get_or_init(|| {
+            let mut f = Features::default();
+            let all = [&self.ua, &self.author]
+                .into_iter()
+                .chain(self.shadows.values().map(|r| &**r));
+            all.flat_map(|r| &r.entries)
+                .for_each(|e| f.add(&e.selector));
+            f
+        })
+    }
+
+    pub(crate) fn has_scrollbar_rules(&self) -> bool {
+        let all = [&self.author]
+            .into_iter()
+            .chain(self.shadows.values().map(|r| &**r));
+        all.flat_map(|r| &r.entries)
+            .any(|e| e.selector.pseudo == Some(PseudoElement::Scrollbar))
     }
 
     /// Whether any selector contains a simple selector satisfying `f`.
@@ -251,37 +353,17 @@ impl Rules {
                 if host.any(&|s| matches!(s, Simple::Host(_) | Simple::HostContext(_))) {
                     self.host.push(i);
                 }
-                // Index by the most selective simple selector: ID, class, then type.
-                let mut key = (0, "");
-                for simple in &sel.compounds[0].0 {
-                    let candidate = match simple {
-                        Simple::Id(k) => (3, &**k),
-                        Simple::Class(k) => (2, &**k),
-                        Simple::Type(k) => (1, &**k),
-                        _ => continue,
-                    };
-                    if candidate.0 > key.0 {
-                        key = candidate;
-                    }
-                }
-                let map = match key.0 {
-                    _ if matches!(subject.first(), Some(Simple::Slotted(_))) => {
-                        self.slotted.push(i);
-                        None
-                    }
-                    _ if matches!(subject.first(), Some(Simple::Part(_))) => {
-                        self.parts.push(i);
-                        None
-                    }
-                    3 => Some(&mut self.by_id),
-                    2 => Some(&mut self.by_class),
-                    1 => Some(&mut self.by_type),
-                    _ => None,
-                };
-                match map {
-                    Some(m) => m.entry(key.1.to_ascii_lowercase()).or_default().push(i),
-                    None if matches!(subject.first(), Some(Simple::Slotted(_) | Simple::Part(_))) => {}
-                    None => self.other.push(i),
+                match subject.first() {
+                    Some(Simple::Slotted(_)) => self.slotted.push(i),
+                    Some(Simple::Part(_)) => self.parts.push(i),
+                    _ => match subject_keys(subject) {
+                        Some(keys) => {
+                            let map = self.named.entry(sel.pseudo).or_default();
+                            keys.into_iter()
+                                .for_each(|k| map.entry(k).or_default().push(i));
+                        }
+                        None => self.other.entry(sel.pseudo).or_default().push(i),
+                    },
                 }
                 self.entries.push(Entry {
                     selector: sel.clone(),
@@ -290,33 +372,48 @@ impl Rules {
                     layer,
                     order: i,
                     containers: rule.containers.clone(),
+                    above: above(sel),
                 });
             }
         }
     }
 
     /// Adds the rules that match an element of the tree they belong to.
-    fn collect(&self, doc: &Document, n: NodeId, pseudo: Option<PseudoElement>, ctx: &MatchContext, around: &Around, out: &mut Vec<Matched>) {
-        let Some(e) = doc.element(n) else { return };
+    #[allow(clippy::too_many_arguments)]
+    fn collect(
+        &self,
+        doc: &Document,
+        n: NodeId,
+        names: &Names,
+        pseudo: Option<PseudoElement>,
+        ctx: &MatchContext,
+        around: &Around,
+        up: Option<&Ancestors>,
+        out: &mut Vec<Matched>,
+    ) {
         let mut visit = |ids: &[u32]| {
             for &i in ids {
                 let r = &self.entries[i as usize];
-                if r.selector.pseudo == pseudo && r.selector.matches(doc, n, ctx) && r.is_inside(around, n, pseudo) {
-                    out.push(((r.origin, r.layer, r.selector.specificity, r.order), r.declarations.clone()));
+                if up.is_none_or(|u| u.may_have(&r.above))
+                    && r.selector.matches(doc, n, ctx)
+                    && r.is_inside(around, n, pseudo)
+                {
+                    out.push((
+                        (r.origin, r.layer, r.selector.specificity, r.order),
+                        r.declarations.clone(),
+                    ));
                 }
             }
         };
-        visit(&self.other);
-        if let Some(l) = self.by_type.get(e.name.to_ascii_lowercase().as_str()) {
+        if let Some(l) = self.other.get(&pseudo) {
             visit(l);
         }
-        if let Some(l) = e.attr("id").and_then(|id| self.by_id.get(&id.to_ascii_lowercase())) {
-            visit(l);
-        }
-        for class in e.attr("class").unwrap_or("").split_ascii_whitespace() {
-            if let Some(l) = self.by_class.get(&class.to_ascii_lowercase()) {
-                visit(l);
-            }
+        if let Some(m) = self.named.get(&pseudo) {
+            names
+                .all
+                .iter()
+                .filter_map(|h| m.get(h))
+                .for_each(|l| visit(l));
         }
     }
 }
@@ -334,15 +431,26 @@ impl Stylist {
     /// All rules for an element, wherever they come from.
     fn collect(&self, doc: &Document, n: NodeId, pseudo: Option<PseudoElement>, ctx: &MatchContext, around: &Around) -> Vec<Matched> {
         let mut out = Vec::new();
-        self.ua.collect(doc, n, pseudo, ctx, around, &mut out);
+        let Some(e) = doc.element(n) else { return out };
+        // Pseudo-elements often have no rules at all.
+        let any = |r: &Rules| r.named.contains_key(&pseudo) || r.other.contains_key(&pseudo);
+        if !doc.has_shadow && !any(&self.ua) && !any(&self.author) {
+            return out;
+        }
+        let names = Names::of(e);
+        let up = self.ancestors.borrow();
+        let up = ctx.log.is_some().then_some(&*up);
+        self.ua
+            .collect(doc, n, &names, pseudo, ctx, around, up, &mut out);
         if !doc.has_shadow {
-            self.author.collect(doc, n, pseudo, ctx, around, &mut out);
+            self.author
+                .collect(doc, n, &names, pseudo, ctx, around, up, &mut out);
             return out;
         }
         let root = doc.root(n);
         let of = |tree: NodeId| if doc.shadow(tree).is_some() { self.shadows.get(&tree).map(|r| &**r) } else { Some(&self.author) };
         if let Some(r) = of(root) {
-            r.collect(doc, n, pseudo, ctx, around, &mut out);
+            r.collect(doc, n, &names, pseudo, ctx, around, up, &mut out);
         }
         // Rules from inside for the host.
         if let Some(r) = doc.element(n).and_then(|e| e.shadow).and_then(of) {
@@ -390,7 +498,10 @@ impl Stylist {
         ctx: &MatchContext,
         fonts: &dyn FontUnits,
     ) -> ComputedStyle {
-        self.compute(doc, n, pseudo, parent, root_size, false, ctx, fonts, None)
+        let s = self.compute(
+            doc, n, pseudo, parent, None, root_size, false, ctx, fonts, None,
+        );
+        Rc::try_unwrap(s).unwrap_or_else(|s| (*s).clone())
     }
 
     pub fn style_document(
@@ -401,8 +512,14 @@ impl Stylist {
         anim: Option<&dyn Animator>,
     ) -> StyleTree {
         self.containers.styles.borrow_mut().clear();
-        let mut tree = StyleTree { styles: vec![None; doc.len()], ..Default::default() };
-        let Some(root) = doc.document_element() else { return tree };
+        self.begin();
+        let mut tree = StyleTree {
+            styles: vec![None; doc.len()],
+            ..Default::default()
+        };
+        let Some(root) = doc.document_element() else {
+            return tree;
+        };
         let initial = ComputedStyle::default();
         let mut root_size = initial.text.font_size;
         let bars = self.has_scrollbar_rules();
@@ -424,6 +541,7 @@ impl Stylist {
                 }
             }
         }
+        self.begin();
         self.instantiate(&mut tree, doc, root_size, ctx, fonts);
         tree.propagate_to_viewport(doc, root);
         tree
@@ -432,7 +550,7 @@ impl Stylist {
     /// Styles an element and its pseudo-elements. Returns nothing if it is
     /// not displayed.
     #[allow(clippy::too_many_arguments)]
-    fn visit(
+    pub(crate) fn visit(
         &self,
         doc: &Document,
         n: NodeId,
@@ -447,9 +565,34 @@ impl Stylist {
         {
             let initial = ComputedStyle::default();
             let parent_style = parent.as_deref().unwrap_or(&initial);
-            let mut style = self.compute(doc, n, None, parent_style, root_size, parent.is_none(), ctx, fonts, anim);
+            self.ancestors.borrow_mut().enter(doc, n);
+            let mut style = self.compute(
+                doc,
+                n,
+                None,
+                parent_style,
+                parent.as_ref(),
+                root_size,
+                parent.is_none(),
+                ctx,
+                fonts,
+                anim,
+            );
             if bars && (style.is_scroll_container() || parent.is_none() || doc.is_html(n, "body")) {
-                let part = |p| self.compute(doc, n, Some(p), &style, root_size, false, ctx, fonts, None);
+                let part = |p| {
+                    self.compute(
+                        doc,
+                        n,
+                        Some(p),
+                        &style,
+                        None,
+                        root_size,
+                        false,
+                        ctx,
+                        fonts,
+                        None,
+                    )
+                };
                 let bar = part(PseudoElement::Scrollbar);
                 // Rules that say nothing about the size leave the usual bar.
                 let given = [&bar.width, &bar.height].into_iter().find_map(|s| match s {
@@ -457,12 +600,27 @@ impl Stylist {
                     _ => None,
                 });
                 if bar.display == Display::None || given.is_some() {
-                    let fill = |p| Some(part(p).background_fill()).filter(|c| c.a != 0);
-                    let width = if bar.display == Display::None { 0.0 } else { given.unwrap_or(0.0) };
-                    style.scrollbar = Some((width, fill(PseudoElement::ScrollbarThumb), fill(PseudoElement::ScrollbarTrack)));
+                    let fill = |s: &ComputedStyle| Some(s.background_fill()).filter(|c| c.a != 0);
+                    let thumb = part(PseudoElement::ScrollbarThumb);
+                    // A border that the background leaves out sets it apart.
+                    let gap = match thumb.background.clip.last() {
+                        Some(BoxArea::Padding | BoxArea::Content) => thumb.border(LEFT),
+                        _ => 0.0,
+                    };
+                    let round = thumb.border_radius[0].0.resolve(given.unwrap_or(0.0));
+                    let width = if bar.display == Display::None {
+                        0.0
+                    } else {
+                        given.unwrap_or(0.0)
+                    };
+                    Rc::make_mut(&mut style).scrollbar = Some((
+                        width,
+                        fill(&thumb),
+                        fill(&part(PseudoElement::ScrollbarTrack)),
+                        [round, gap],
+                    ));
                 }
             }
-            let style = Rc::new(style);
             self.containers.record(n, &style);
             if parent.is_none() {
                 root_size = style.text.font_size;
@@ -475,19 +633,53 @@ impl Stylist {
                 return None;
             }
             for p in [PseudoElement::Before, PseudoElement::After] {
-                let ps = self.compute(doc, n, Some(p), &style, root_size, false, ctx, fonts, anim);
+                let ps = self.compute(
+                    doc,
+                    n,
+                    Some(p),
+                    &style,
+                    Some(&style),
+                    root_size,
+                    false,
+                    ctx,
+                    fonts,
+                    anim,
+                );
                 if ps.content.is_some() && ps.display != Display::None {
-                    tree.pseudo.insert((n, p), Rc::new(ps));
+                    tree.pseudo.insert((n, p), ps);
                 }
             }
             if style.display == Display::ListItem {
-                let ps = self.compute(doc, n, Some(PseudoElement::Marker), &style, root_size, false, ctx, fonts, anim);
-                tree.pseudo.insert((n, PseudoElement::Marker), Rc::new(ps));
+                let ps = self.compute(
+                    doc,
+                    n,
+                    Some(PseudoElement::Marker),
+                    &style,
+                    Some(&style),
+                    root_size,
+                    false,
+                    ctx,
+                    fonts,
+                    anim,
+                );
+                tree.pseudo.insert((n, PseudoElement::Marker), ps);
             }
             if doc.is_html(n, "input") || doc.is_html(n, "textarea") {
-                let ps = self.compute(doc, n, Some(PseudoElement::Placeholder), &style, root_size, false, ctx, fonts, None);
-                tree.pseudo.insert((n, PseudoElement::Placeholder), Rc::new(ps));
+                let ps = self.compute(
+                    doc,
+                    n,
+                    Some(PseudoElement::Placeholder),
+                    &style,
+                    Some(&style),
+                    root_size,
+                    false,
+                    ctx,
+                    fonts,
+                    None,
+                );
+                tree.pseudo.insert((n, PseudoElement::Placeholder), ps);
             }
+            self.ancestors.borrow_mut().descend(doc, n);
             tree.styles[n.0 as usize] = Some(style.clone());
             if crate::instances::is_use(doc, n) {
                 tree.uses.insert(n, crate::Instance::default());
@@ -518,6 +710,12 @@ impl Stylist {
         let mut layout = false;
         let mut done: std::collections::HashSet<NodeId> = Default::default();
         let mut stack: Vec<NodeId> = elements.to_vec();
+        self.begin();
+        // Boxes with a style that other elements have too cannot be told apart.
+        let mut users: QuickMap<usize, u32> = Default::default();
+        for s in tree.styles.iter().flatten().chain(tree.pseudo.values()) {
+            *users.entry(Rc::as_ptr(s) as usize).or_default() += 1;
+        }
         while let Some(n) = stack.pop() {
             let Some(old) = tree.styles.get(n.0 as usize).cloned().flatten() else { continue };
             let Some(parent) = doc.flat_parent(n).and_then(|p| tree.computed(p)).cloned() else { continue };
@@ -539,7 +737,12 @@ impl Stylist {
                 }
             }
             for (o, new) in pairs {
-                if *o == *new {
+                if users
+                    .get(&(Rc::as_ptr(&o) as usize))
+                    .is_some_and(|&n| n > 1)
+                {
+                    layout |= *o != *new;
+                } else if *o == *new {
                     // The boxes keep the style that they have.
                     swaps.insert(Rc::as_ptr(&o), new);
                 } else if o.paints_only(&new) {
@@ -553,6 +756,7 @@ impl Stylist {
                 stack.extend(doc.flat_children(n).iter().copied().filter(|&c| doc.element(c).is_some()));
             }
         }
+        self.begin();
         if layout || !swaps.is_empty() {
             self.instantiate(tree, doc, root_size, ctx, fonts);
         }
@@ -566,12 +770,13 @@ impl Stylist {
         n: NodeId,
         pseudo: Option<PseudoElement>,
         parent: &ComputedStyle,
+        share: Option<&Rc<ComputedStyle>>,
         root_size: f32,
         is_root: bool,
         ctx: &MatchContext,
         fonts: &dyn FontUnits,
         anim: Option<&dyn Animator>,
-    ) -> ComputedStyle {
+    ) -> Rc<ComputedStyle> {
         let e = doc.element(n).expect("only elements are styled");
         let mut viewport = self.viewport;
         let inline = e.attr("style").filter(|_| pseudo.is_none());
@@ -587,6 +792,7 @@ impl Stylist {
             cx: ApplyContext { parent, root_font_size: root_size, viewport, fonts },
         };
         let mut matched = self.collect(doc, n, pseudo, ctx, &around);
+        let mut share = share.filter(|_| e.attr("lang").or_else(|| e.attr("xml:lang")).is_none());
         if pseudo.is_none() {
             let h = match e.ns {
                 Namespace::Html => hints::presentational_hints(doc, n, e),
@@ -594,17 +800,49 @@ impl Stylist {
                 _ => Vec::new(),
             };
             if !h.is_empty() {
+                share = None;
                 matched.push(((ORIGIN_HINT, 0, 0, 0), h.into()));
             }
             if let Some(css) = e.attr("style") {
+                share = None;
                 matched.push(((ORIGIN_INLINE, 0, 0, 0), parse_declarations(css).into()));
             }
         } else if matched.is_empty() {
-            return ComputedStyle::inherit_from(parent);
+            thread_local!(static NONE: Rc<ComputedStyle> = Rc::default());
+            // Without content there is nothing to see.
+            if matches!(pseudo, Some(PseudoElement::Before | PseudoElement::After)) {
+                return NONE.with(Rc::clone);
+            }
+            return Rc::new(ComputedStyle::inherit_from(parent));
         }
         // The same rule can match through several selectors; the stable sort
         // leaves its most specific occurrence last.
         matched.sort_by_key(|m| m.0);
+        let target = (n, pseudo);
+        let animated = |s: &ComputedStyle| {
+            anim.is_some_and(|a| {
+                (pseudo.is_none() || pseudo == Some(PseudoElement::Marker) || s.content.is_some())
+                    && !a.is_idle(target, s)
+            })
+        };
+        let key = share.map(|p| {
+            let size = [viewport.container.0, viewport.container.1].map(|x| x.map(f32::to_bits));
+            (
+                Rc::as_ptr(p) as usize,
+                pseudo,
+                size,
+                matched
+                    .iter()
+                    .map(|m| Rc::as_ptr(&m.1) as *const u8 as usize)
+                    .collect::<Vec<_>>(),
+            )
+        });
+        let known = key
+            .as_ref()
+            .and_then(|k| self.shared.borrow().get(k).map(|s| s.1.clone()));
+        if let Some(s) = known.as_ref().filter(|s| !animated(s)) {
+            return s.clone();
+        }
 
         // Flatten to individual declarations, important ones after normal ones.
         let mut decls: Vec<&Declaration> =
@@ -616,6 +854,12 @@ impl Stylist {
         important.sort_by_key(|i| i.0);
         decls.extend(important.into_iter().map(|i| i.1));
 
+        let cx = ApplyContext {
+            parent,
+            root_font_size: root_size,
+            viewport,
+            fonts,
+        };
         let mut s = ComputedStyle::inherit_from(parent);
         if let Some(lang) = e.attr("lang").or_else(|| e.attr("xml:lang")).filter(|_| pseudo.is_none()) {
             let locale = Locale::from_tag(lang);
@@ -623,37 +867,53 @@ impl Stylist {
                 s.text_mut().locale = locale;
             }
         }
-        let cx = ApplyContext { parent, root_font_size: root_size, viewport, fonts };
         self.apply_all(&mut s, &decls, &cx);
-        if let Some(a) = anim.filter(|_| pseudo.is_none() || pseudo == Some(PseudoElement::Marker) || s.content.is_some()) {
+        let finish = |s: &mut ComputedStyle| {
+            adjust(s, parent, is_root);
+            if s.appearance != Appearance::None {
+                s.restyled = matched.iter().any(|(k, l)| {
+                    k.0 != ORIGIN_UA
+                        && l.iter().any(|d| {
+                            d.name.starts_with("border") || d.name.starts_with("background")
+                        })
+                });
+            }
+        };
+        if !animated(&s) {
+            finish(&mut s);
+            let s = Rc::new(s);
+            if let Some((k, p)) = key.zip(share) {
+                self.shared.borrow_mut().insert(k, (p.clone(), s.clone()));
+            }
+            return s;
+        }
+        if let Some(a) = anim {
             let rtl = ComputedStyle::default();
             let important = |name: &str| {
                 decls.iter().filter(|d| d.important).any(|d| crate::animate::targets(&d.name, &rtl).iter().any(|t| **t == *name))
             };
-            s = a.style((n, pseudo), s, &important, &|s, d| self.apply_all(s, d, &cx));
+            s = a.style(target, s, &important, &|s, d| self.apply_all(s, d, &cx));
         }
-        adjust(&mut s, parent, is_root);
-        if s.appearance != Appearance::None {
-            s.restyled = matched.iter().any(|(k, l)| {
-                k.0 != ORIGIN_UA && l.iter().any(|d| d.name.starts_with("border") || d.name.starts_with("background"))
-            });
-        }
-        s
+        finish(&mut s);
+        Rc::new(s)
     }
 
     fn apply_all(&self, s: &mut ComputedStyle, decls: &[&Declaration], ctx: &ApplyContext) {
         let custom: Vec<_> = decls.iter().filter(|d| d.name.starts_with("--")).collect();
         if !custom.is_empty() {
-            let own: HashMap<&str, &[Token]> = custom.iter().map(|d| (&*d.name, &*d.value)).collect();
-            let mut vars = (*ctx.parent.text.vars).clone();
-            for name in own.keys() {
-                let mut active = Vec::new();
-                match resolve_custom(name, &own, &ctx.parent.text.vars, &mut active) {
-                    Some(v) => vars.insert(Rc::from(*name), v.into()),
-                    None => vars.remove(*name),
-                };
-            }
-            s.text_mut().vars = Rc::new(vars);
+            let own: HashMap<&str, &[Token]> =
+                custom.iter().map(|d| (&*d.name, &*d.value)).collect();
+            let around = &ctx.parent.text.vars;
+            let vars = Vars::with(
+                around,
+                own.keys().map(|n| {
+                    (
+                        Rc::from(*n),
+                        resolve_custom(n, &own, around, &mut Vec::new()).map(Rc::from),
+                    )
+                }),
+            );
+            s.text_mut().vars = vars;
         }
 
         let run = |s: &mut ComputedStyle, d: &Declaration| {
@@ -750,7 +1010,7 @@ fn layer_ranks(sheets: &[Rc<Stylesheet>]) -> HashMap<Rc<str>, u32> {
 fn resolve_custom<'a>(
     name: &'a str,
     own: &HashMap<&'a str, &'a [Token]>,
-    inherited: &HashMap<Rc<str>, Rc<[Token]>>,
+    inherited: &Vars,
     active: &mut Vec<String>,
 ) -> Option<Vec<Token>> {
     let value = match own.get(name) {

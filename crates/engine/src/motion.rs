@@ -106,7 +106,7 @@ pub(crate) struct Motion {
     css: HashMap<Target, Vec<u32>>,
     transitions: HashMap<Target, HashMap<Rc<str>, u32>>,
     /// Styles without animations, of elements that have some.
-    bases: HashMap<Target, Rc<ComputedStyle>>,
+    pub(crate) bases: HashMap<Target, Rc<ComputedStyle>>,
     /// Elements whose style must be computed again.
     pub moved: HashSet<NodeId>,
     pub notes: Vec<Note>,
@@ -860,7 +860,7 @@ impl Motion {
             }
             if &*s.property == "all" {
                 for v in after.text.vars.keys() {
-                    wanted.insert(v.clone(), s);
+                    wanted.insert(v, s);
                 }
             }
         }
@@ -984,16 +984,21 @@ struct Driver<'a> {
 }
 
 impl Animator for Driver<'_> {
+    fn is_idle(&self, el: Target, s: &ComputedStyle) -> bool {
+        let mut m = self.motion.borrow_mut();
+        let still = s.raw("animation-name").is_none()
+            && !animate::has_transitions(s)
+            && !m.by_target.contains_key(&el)
+            && !m.css.contains_key(&el)
+            && !m.transitions.contains_key(&el);
+        if still && !m.bases.is_empty() {
+            m.bases.remove(&el);
+        }
+        still
+    }
+
     fn style(&self, el: Target, mut s: ComputedStyle, important: &dyn Fn(&str) -> bool, apply: Apply) -> ComputedStyle {
         let mut m = self.motion.borrow_mut();
-        let named = s.raw("animation-name").is_some();
-        let moves = animate::has_transitions(&s);
-        if !named && !moves && !m.by_target.contains_key(&el) && !m.css.contains_key(&el) && !m.transitions.contains_key(&el) {
-            if !m.bases.is_empty() {
-                m.bases.remove(&el);
-            }
-            return s;
-        }
         self.seen.borrow_mut().insert(el);
         m.update_css(el, animate::animations(&s), self.keyframes);
         let base = Rc::new(s.clone());
@@ -1020,6 +1025,7 @@ impl Animator for Driver<'_> {
                 before: moment.phase == Phase::Before,
             });
         }
+        m.moved.remove(&el.0);
         drop(m);
         if !layers.is_empty() {
             apply_layers(&mut s, &layers, important, apply);
@@ -1039,12 +1045,11 @@ impl Animator for Driver<'_> {
 }
 
 impl Core {
-    /// Styles everything, and moves animations along.
     /// Styles the whole page. `again` is set when that is because of what the
     /// layout turned out to be, so that nothing seems to have changed since.
     pub(crate) fn style_all(&mut self, fonts: &dyn rustium_css::FontUnits, again: bool) {
         let Some(stylist) = &self.stylist else { return };
-        let cx = self.match_context();
+        let cx = rustium_css::MatchContext { log: Some(stylist.log.clone()), ..self.match_context() };
         let mut old = std::mem::take(&mut self.styles);
         if again {
             old = std::mem::take(&mut self.styles_before);
@@ -1068,6 +1073,42 @@ impl Core {
         if self.follows_layout() {
             self.styles_before = old;
         }
+    }
+
+    /// Styles what has been touched, and moves animations along. Returns false
+    /// if everything must be styled again.
+    pub(crate) fn style_touched(&mut self, fonts: &dyn rustium_css::FontUnits) -> bool {
+        let Some(stylist) = &self.stylist else { return false };
+        let cx = rustium_css::MatchContext { log: Some(stylist.log.clone()), ..self.match_context() };
+        let old = self.styles.snapshot();
+        let mut motion = std::mem::take(&mut self.motion);
+        let moved: Vec<NodeId> = std::mem::take(&mut motion.moved).into_iter().filter(|&n| self.in_page(n)).collect();
+        let Some(stylist) = &self.stylist else { return false };
+        let driver = Driver {
+            motion: RefCell::new(&mut motion),
+            before: Some(&old),
+            keyframes: &stylist.keyframes,
+            seen: RefCell::default(),
+        };
+        let looked = stylist.restyle_touched(&mut self.styles, &self.doc, &self.touched, &moved, &cx, fonts, &driver);
+        let seen = driver.seen.take();
+        drop(driver);
+        let Some(looked) = looked else {
+            self.motion = motion;
+            self.styles = old;
+            return false;
+        };
+        let gone = |t: &&Target| !seen.contains(t) && (looked.contains(&t.0) || self.styles.get(t.0).is_none());
+        let gone: Vec<Target> = motion.bases.keys().filter(gone).copied().collect();
+        for t in gone {
+            motion.vanish(t);
+        }
+        self.motion = motion;
+        self.touched.clear();
+        if self.follows_layout() {
+            self.styles_before = old;
+        }
+        true
     }
 
     /// Styles the elements whose animations have moved on. Returns false if

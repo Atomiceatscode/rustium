@@ -5,7 +5,7 @@ use crate::mutate::{LiveIterator, LiveRange, Observer};
 use crate::sheets::Slot;
 use crate::{forms, images, webfonts::PageFonts};
 use rustium_css::style::{ContentItem, Image, Overflow, BOTTOM, LEFT, RIGHT, TOP};
-use rustium_css::{MatchContext, PseudoElement, StyleTree, Stylesheet, Stylist, Viewport};
+use rustium_css::{Feature, MatchContext, PseudoElement, StyleTree, Stylesheet, Stylist, Viewport};
 use rustium_dom::{Document, NodeData, NodeId};
 use rustium_html::{Options, Step, TreeBuilder};
 use rustium_layout::{Glyph, layout_document, Scrollbars, FontContext, Fragment, FragmentKind, PageUnits};
@@ -170,6 +170,8 @@ impl Cors {
 pub(crate) enum Dirty {
     Clean,
     Layout,
+    /// Some elements have to be styled again.
+    Some,
     Style,
     Sheets,
 }
@@ -283,6 +285,8 @@ pub struct Core {
     pub(crate) styles_before: StyleTree,
     pub(crate) layout: Option<Fragment>,
     pub(crate) dirty: Dirty,
+    /// What `Dirty::Some` is about.
+    pub(crate) touched: rustium_css::Touched,
     pub(crate) motion: crate::motion::Motion,
     pub(crate) res: Resources,
     pub scroll: Scroll,
@@ -376,6 +380,7 @@ impl Core {
             styles_before: StyleTree::default(),
             layout: None,
             dirty: Dirty::Sheets,
+            touched: Default::default(),
             motion: Default::default(),
             res: Resources::default(),
             scroll: Scroll::default(),
@@ -426,6 +431,7 @@ impl Core {
         if self.doc.children(self.doc.page).is_empty() {
             self.documents.insert(self.doc.page, self.info.clone());
         }
+        (self.doc.watched, self.doc.disturbed) = (first as u32, false);
         let step = match &mut p {
             Parser::Html(p) => p.resume(&mut self.doc),
             Parser::Xml(p) => p.resume(&mut self.doc),
@@ -439,7 +445,18 @@ impl Core {
         }
         // The parser decides when its own scripts run.
         self.after.retain(|a| !matches!(a, After::Script(n) if n.0 as usize >= first));
-        self.mark(Dirty::Style);
+        self.doc.watched = 0;
+        if self.doc.disturbed {
+            self.mark(Dirty::Style);
+        } else {
+            for i in first..self.doc.len() {
+                let n = NodeId(i as u32);
+                if let Some(p) = self.doc.parent(n).filter(|p| (p.0 as usize) < first) {
+                    self.touch_children(p, &[n], false);
+                }
+            }
+            self.mark(Dirty::Layout);
+        }
         if step == Step::Done {
             self.parser = None;
         }
@@ -849,7 +866,14 @@ impl Core {
 
     /// Brings styles up to date.
     pub(crate) fn restyle(&mut self) {
-        if self.dirty < Dirty::Style && self.stylist.is_some() {
+        if self.dirty < Dirty::Some && self.stylist.is_some() {
+            if !self.motion.moved.is_empty() {
+                self.restyle_moved();
+            }
+            return;
+        }
+        if self.dirty == Dirty::Some && self.stylist.is_some() && self.restyle_touched() {
+            // Some animations of other elements may have ended with it.
             if !self.motion.moved.is_empty() {
                 self.restyle_moved();
             }
@@ -876,7 +900,56 @@ impl Core {
         self.collect_backgrounds();
         self.collect_externals();
         self.collect_fonts(true);
+        self.touched.clear();
         self.dirty = Dirty::Layout;
+    }
+
+    /// Styles what has been touched. Returns false if that is not enough.
+    fn restyle_touched(&mut self) -> bool {
+        let env = self.env.clone();
+        let mut fonts = env.fonts.borrow_mut();
+        self.web_fonts.install(&mut fonts);
+        let units = PageUnits::new(&mut fonts);
+        let done = self.style_touched(&units);
+        self.font_units |= units.used.get();
+        drop(units);
+        drop(fonts);
+        if done {
+            self.collect_backgrounds();
+            self.collect_externals();
+            self.collect_fonts(true);
+            self.dirty = self.dirty.max(Dirty::Layout);
+            if self.dirty == Dirty::Some {
+                self.dirty = Dirty::Layout;
+            }
+        }
+        done
+    }
+
+    /// Takes note of a change that styles may depend on. `f` gets the rules
+    /// that tell what it affects.
+    pub(crate) fn touch(&mut self, f: impl FnOnce(&Stylist, &mut rustium_css::Touched, &Document)) {
+        if self.dirty >= Dirty::Style {
+            return;
+        }
+        match &self.stylist {
+            Some(s) => {
+                f(s, &mut self.touched, &self.doc);
+                self.dirty = Dirty::Some;
+            }
+            None => self.dirty = Dirty::Style,
+        }
+    }
+    pub(crate) fn touch_children(&mut self, parent: NodeId, nodes: &[NodeId], gone: bool) {
+        self.touch(|s, t, doc| s.touch_children(t, doc, parent, nodes, gone));
+    }
+    pub(crate) fn touch_feature(&mut self, n: NodeId, f: Feature) {
+        self.touch(|s, t, _| s.touch(t, n, f));
+    }
+    /// The elements with a state have changed.
+    pub(crate) fn touch_states(&mut self, old: &[NodeId], new: &[NodeId], f: Feature) {
+        let l: Vec<NodeId> = old.iter().filter(|n| !new.contains(n)).chain(new.iter().filter(|n| !old.contains(n))).copied().collect();
+        l.into_iter().for_each(|n| self.touch_feature(n, f.clone()));
     }
 
     /// Styles only what animations have changed.
@@ -890,7 +963,7 @@ impl Core {
         drop(units);
         drop(fonts);
         if !done {
-            self.dirty = self.dirty.max(Dirty::Style);
+            self.dirty = Dirty::Style;
             self.restyle();
         } else if self.dirty == Dirty::Layout {
             self.collect_backgrounds();
@@ -907,12 +980,13 @@ impl Core {
             target: self.target,
             scope: None,
             upgraded: self.js.custom.upgraded.clone(),
+            log: None,
         }
     }
 
     /// Brings styles and layout up to date.
     pub fn update(&mut self) {
-        if self.dirty < Dirty::Style && !self.motion.moved.is_empty() {
+        if self.dirty < Dirty::Some && !self.motion.moved.is_empty() {
             self.restyle();
         }
         if self.dirty == Dirty::Clean {

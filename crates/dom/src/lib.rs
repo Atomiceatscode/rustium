@@ -171,6 +171,10 @@ pub struct Document {
     pub quirks: QuirksMode,
     /// Changes with every change of the tree.
     pub version: u64,
+    /// Nodes made before this one are being watched: whether the parser has
+    /// moved or changed any of them.
+    pub watched: u32,
+    pub disturbed: bool,
     /// Elements that have had each id, in or out of the tree.
     ids: HashMap<String, Vec<NodeId>>,
     namespaces: Vec<String>,
@@ -199,6 +203,8 @@ impl Document {
             page: Self::ROOT,
             quirks: QuirksMode::NoQuirks,
             version: 1,
+            watched: 0,
+            disturbed: false,
             ids: HashMap::new(),
             namespaces: Vec::new(),
             has_shadow: false,
@@ -269,6 +275,7 @@ impl Document {
     }
     pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
         self.version += 1;
+        self.disturbed |= id.0 < self.watched;
         if name == "id" {
             self.ids.entry(value.to_string()).or_default().push(id);
         }
@@ -378,6 +385,7 @@ impl Document {
 
     pub fn detach(&mut self, id: NodeId) {
         let Some(p) = self.nodes[id.0 as usize].parent else { return };
+        self.disturbed |= id.0 < self.watched;
         let i = self.index(id);
         self.nodes[id.0 as usize].parent = None;
         self.node_mut(p).children.remove(i);
@@ -586,6 +594,7 @@ impl Document {
     pub fn reparent_children(&mut self, from: NodeId, to: NodeId) {
         let kids = std::mem::take(&mut self.node_mut(from).children);
         for &k in &kids {
+            self.disturbed |= k.0 < self.watched;
             self.node_mut(k).parent = Some(to);
         }
         self.node_mut(to).children.extend(kids);
