@@ -457,11 +457,57 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let t = rustium_css::tokenizer::tokenize(&text(vm, args, 0)?);
             string(vm, cssom::serialize("", &t))
         }),
-        M::Fn("validSelector", 1, |vm, _, args| {
+        // The text of a selector, nested in nothing (0), in `@scope` (1) or in
+        // a style rule (2), below the given `@namespace` rules. Nothing if it
+        // is invalid.
+        M::Fn("selectorText", 3, |vm, _, args| {
+            use rustium_css::selector::{self, Around};
             let t = rustium_css::tokenizer::tokenize(&text(vm, args, 0)?);
-            let nested = args.get(1).is_some_and(|v| matches!(v, Value::Bool(true)));
-            let parent = nested.then(rustium_css::selector::scope_itself);
-            Ok(Value::Bool(rustium_css::selector::parse_list(rustium_css::parser::trim(&t), parent.as_ref()).is_some()))
+            let parent = match vm.to_uint32(arg(args, 1))? {
+                0 => None,
+                1 => Some(selector::scope_itself()),
+                _ => selector::parse_list(&rustium_css::tokenizer::tokenize("x"), None).map(Into::into),
+            };
+            let spaces = text(vm, args, 2)?;
+            let spaces = if spaces.is_empty() { Default::default() } else { rustium_css::Stylesheet::parse(&spaces).namespaces };
+            let around = Around { parent: parent.as_ref(), namespaces: &spaces };
+            nullable_string(vm, selector::text(rustium_css::parser::trim(&t), around).map(|t| t.0))
+        }),
+        // The prefix and the address of an `@namespace` rule.
+        M::Fn("namespaceRule", 1, |vm, _, args| {
+            let t = rustium_css::tokenizer::tokenize(&text(vm, args, 0)?);
+            let Some((prefix, uri)) = rustium_css::selector::namespace_rule(&t) else { return Ok(Value::Null) };
+            let l = vec![string(vm, prefix.map_or(String::new(), |p| p.to_string()))?, string(vm, uri.to_string())?];
+            Ok(Value::Obj(vm.new_array(l)))
+        }),
+        // Why the value of a control is not acceptable, as bits.
+        M::Fn("problems", 1, |vm, _, args| {
+            let n = node_arg(vm, args, 0)?;
+            Ok(Value::Num(crate::validity::problems(core(vm), n) as f64))
+        }),
+        M::Fn("isBarred", 1, |vm, _, args| {
+            let n = node_arg(vm, args, 0)?;
+            Ok(Value::Bool(crate::validity::is_barred(&core(vm).doc, n)))
+        }),
+        // Sets the flags in a mask.
+        M::Fn("setFlags", 3, |vm, _, args| {
+            let n = node_arg(vm, args, 0)?;
+            let (mask, bits) = (vm.to_uint32(arg(args, 1))?, vm.to_uint32(arg(args, 2))?);
+            core(vm).set_flags(n, mask, bits);
+            Ok(Value::Undefined)
+        }),
+        M::Fn("customStates", 2, |vm, _, args| {
+            let n = node_arg(vm, args, 0)?;
+            let mut l = Vec::new();
+            for v in vm.array_like(arg(args, 1))? {
+                l.push(vm.to_text(v)?);
+            }
+            let core = core(vm);
+            if let Some(e) = core.doc.element_mut(n) {
+                e.state.custom = (!l.is_empty()).then(|| l.into());
+            }
+            core.touch_feature(n, rustium_css::Feature::State);
+            Ok(Value::Undefined)
         }),
         M::Fn("counterDescriptor", 2, |vm, _, args| {
             let name = text(vm, args, 0)?;
@@ -482,7 +528,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         }),
         M::Fn("validScope", 1, |vm, _, args| {
             let t = rustium_css::tokenizer::tokenize(&text(vm, args, 0)?);
-            Ok(Value::Bool(rustium_css::parser::scope(&t, None).is_some()))
+            Ok(Value::Bool(rustium_css::parser::scope(&t, rustium_css::selector::Around { parent: None, namespaces: &Default::default() }).is_some()))
         }),
         // Slots of style sheets, in cascade order.
         M::Fn("sheetsOf", 1, |vm, _, args| {
@@ -554,11 +600,18 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let i = slot_arg(vm, args)?;
             let (at, count) = (vm.to_uint32(arg(args, 1))? as usize, vm.to_uint32(arg(args, 2))? as usize);
             let mut new = Vec::new();
+            let mut spaces = rustium_css::selector::Namespaces::default();
+            for p in &core(vm).slots[i].parts {
+                if p.namespaces.default.is_some() {
+                    spaces.default = p.namespaces.default.clone();
+                }
+                spaces.prefixes.extend(p.namespaces.prefixes.iter().filter(|p| !spaces.prefixes.contains(p)).cloned().collect::<Vec<_>>());
+            }
             for v in vm.array_like(arg(args, 3))? {
                 let css = vm.to_text(v)?;
                 let base = core(vm).slots[i].base.clone();
                 let resolve = |u: &str| base.join(u).map_or_else(|_| u.to_string(), |u| u.to_string());
-                new.push(Rc::new(rustium_css::Stylesheet::parse_resolving(&css, &resolve)));
+                new.push(Rc::new(rustium_css::Stylesheet::parse_with(&css, &resolve, spaces.clone())));
             }
             let core = core(vm);
             let parts = &mut core.slots[i].parts;

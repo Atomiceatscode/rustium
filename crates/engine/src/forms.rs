@@ -64,17 +64,7 @@ pub fn set_value(doc: &mut Document, n: NodeId, v: &str) {
 }
 
 pub fn form_of(doc: &Document, n: NodeId) -> Option<NodeId> {
-    if let Some(id) = doc.attr(n, "form") {
-        return doc.descendants(doc.page).find(|&f| doc.is_html(f, "form") && doc.attr(f, "id") == Some(id));
-    }
-    let mut cur = doc.parent(n);
-    while let Some(p) = cur {
-        if doc.is_html(p, "form") {
-            return Some(p);
-        }
-        cur = doc.parent(p);
-    }
-    None
+    doc.form_of(n)
 }
 
 /// The name-value pairs a form submits.

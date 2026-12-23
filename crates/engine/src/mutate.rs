@@ -257,7 +257,7 @@ impl Core {
         if self.in_page(node) {
             self.mark(Dirty::Layout);
             if let Some(p) = self.doc.parent(node) {
-                self.touch(|s, t, _| s.touch_text(t, p));
+                self.touch(|s, t, doc| s.touch_text(t, doc, p));
             }
         }
         if let Some(p) = self.doc.parent(node) {

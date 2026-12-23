@@ -428,6 +428,11 @@ function splitRules(css) {
       let depth = 1;
       while (i < n) { if (css[i] === '{') depth++; else if (css[i] === '}' && --depth === 0) break; skip(); }
       add(css.slice(from, i)); i++;
+    } else if (c === '(' || c === '[') {
+      const from = i;
+      let depth = 0;
+      do { if ('([{'.includes(css[i])) depth++; else if (')]}'.includes(css[i])) depth--; skip(); } while (i < n && depth);
+      prelude += css.slice(from, i);
     } else if (c === ';' || c === '}') { i++; add(null); } else { const from = i; skip(); prelude += css.slice(from, i); }
   }
   add(null);
@@ -446,7 +451,7 @@ function splitBlock(css) {
     const c = css[i];
     if (c === '"' || c === "'") { i++; while (i < n && css[i] !== c) i += css[i] === '\\' ? 2 : 1; i++; }
     else if (c === '\\') i += 2;
-    else if (c === '(') { let d = 0; do { if (css[i] === '(') d++; else if (css[i] === ')') d--; i++; } while (i < n && d); }
+    else if (c === '(' || c === '[') { let d = 0; do { if ('([{'.includes(css[i])) d++; else if (')]}'.includes(css[i])) d--; i++; } while (i < n && d); }
     else if (c === '/' && css[i + 1] === '*') { const e = css.indexOf('*/', i + 2); i = e < 0 ? n : e + 2; }
     else if (c === ';') { i++; if (strip(css.slice(start, i))[0] === '@') rule(); else { run += css.slice(start, i); start = i; } }
     else if (c === '{') {
@@ -469,21 +474,13 @@ function splitBlock(css) {
 
 /// Whether declarations may stand among the rules of `r`.
 const isNested = (r) => { while (r) { if (r instanceof CSSStyleRule || r instanceof CSSScopeRule) return true; r = r.parentRule; } return false; };
-/// Shows what a nested selector is relative to. Inside of `@scope` that is
-/// only shown before combinators.
-function relativeSelector(s, scoped = false) {
-  const parts = [];
-  let part = '', depth = 0;
-  for (const c of s) {
-    if (c === '(' || c === '[') depth++; else if (c === ')' || c === ']') depth--;
-    if (c === ',' && !depth) { parts.push(part); part = ''; } else part += c;
-  }
-  parts.push(part);
-  return parts.map((p) => {
-    p = p.trim();
-    return '>+~'.includes(p[0]) || !scoped && !p.includes('&') ? `& ${p}` : p;
-  }).join(', ');
+/** The canonical text of a selector in a rule, or null if it is invalid. */
+function selectorIn(text, sheet, parent) {
+  return N.selectorText(text, !isNested(parent) ? 0 : isScoped(parent) ? 1 : 2, sheet ? namespacesOf(sheet) : '');
 }
+/** The `@namespace` rules of sheets, which decide what selectors mean. */
+const namesIn = new WeakMap();
+const namespacesOf = (sheet) => namesIn.get(sheet) ?? '';
 const isScoped = (r) => { while (r && !(r instanceof CSSStyleRule)) { if (r instanceof CSSScopeRule) return true; r = r.parentRule; } return false; };
 
 const RULES = {};
@@ -539,11 +536,11 @@ class CSSStyleRule extends CSSGroupingRule {
     const [first, ...others] = splitBlock(body), plain = typeof first === 'string';
     super(key, sheet, parent, plain ? others : first ? [first, ...others] : []);
     const decls = plain ? first : '';
-    this.#selector = isNested(parent) ? relativeSelector(prelude, isScoped(parent)) : prelude; this.#style = N.newStyle(decls, () => touch(this));
+    this.#selector = prelude; this.#style = N.newStyle(decls, () => touch(this));
   }
   get type() { return 1; }
   get selectorText() { return this.#selector; }
-  set selectorText(v) { v = strip(`${v}`); if (N.validSelector(v, isNested(this.parentRule))) { this.#selector = isNested(this.parentRule) ? relativeSelector(v, isScoped(this.parentRule)) : v; touch(this); } }
+  set selectorText(v) { v = selectorIn(`${v}`, this.parentStyleSheet, this.parentRule); if (v !== null) { this.#selector = v; touch(this); } }
   get style() { return this.#style; } set style(v) { this.#style.cssText = v; }
   get cssText() {
     const d = this.#style.cssText, l = shownRules(this);
@@ -701,12 +698,12 @@ class CSSKeyframesRule extends CSSRule {
 }
 expose('CSSKeyframesRule', CSSKeyframesRule);
 class CSSNamespaceRule extends CSSRule {
-  #text;
-  constructor(key, sheet, parent, prelude) { super(key, sheet, parent); this.#text = prelude; }
+  #prefix; #uri;
+  constructor(key, sheet, parent, [prefix, uri]) { super(key, sheet, parent); this.#prefix = prefix; this.#uri = uri; }
   get type() { return 10; }
-  get namespaceURI() { return /["'(]([^"')]*)["')]/.exec(this.#text)?.[1] ?? ''; }
-  get prefix() { return /^([\w-]+)\s+/.exec(this.#text)?.[1] ?? ''; }
-  get cssText() { return `@namespace ${this.#text};`; }
+  get namespaceURI() { return this.#uri; }
+  get prefix() { return this.#prefix; }
+  get cssText() { return `@namespace ${this.#prefix ? `${N.escapeCss(this.#prefix)} ` : ''}url(${JSON.stringify(this.#uri)});`; }
 }
 expose('CSSNamespaceRule', CSSNamespaceRule);
 class CSSPropertyRule extends CSSRule {
@@ -774,6 +771,7 @@ class OtherRule extends CSSRule {
 
 function makeRules(css, sheet, parent, imports = []) {
   const out = [];
+  let late = false;
   const nested = isNested(parent);
   let list = css;
   if (nested || Array.isArray(css)) {
@@ -790,16 +788,24 @@ function makeRules(css, sheet, parent, imports = []) {
       continue;
     }
     if (prelude[0] !== '@') {
-      if (body !== null && N.validSelector(prelude, nested)) out.push(new CSSStyleRule(...args, prelude, body));
+      const selector = body === null ? null : selectorIn(prelude, sheet, parent);
+      if (selector !== null) { late = true; out.push(new CSSStyleRule(...args, selector, body)); }
       continue;
     }
     const [, name, raw] = /^@([-\w]+)\s*([^]*)$/.exec(prelude) ?? [, '', ''];
     const rest = raw.trim();
+    if (!/^(import|namespace|charset)$/i.test(name) && !(body === null && /^layer$/i.test(name))) late = true;
     if (nested && !isScoped(parent) && !/^(media|supports|container|layer|scope|starting-style)$/i.test(name)) continue;
     switch (name.toLowerCase().replace(/^-(webkit|moz|o)-(?=keyframes)/, '')) {
       case 'charset': break;
-      case 'import': if (body === null) out.push(new CSSImportRule(...args, rest, imports.shift())); break;
-      case 'namespace': if (body === null) out.push(new CSSNamespaceRule(...args, rest)); break;
+      case 'import': if (body === null && !parent && !late && !out.some((r) => r instanceof CSSNamespaceRule)) out.push(new CSSImportRule(...args, rest, imports.shift())); break;
+      case 'namespace': {
+        const known = body === null && !parent && !late ? N.namespaceRule(rest) : null;
+        if (!known) break;
+        const rule = new CSSNamespaceRule(...args, known);
+        namesIn.set(sheet, `${namespacesOf(sheet)}${rule.cssText}`);
+        out.push(rule); break;
+      }
       case 'layer': out.push(body === null ? new CSSLayerStatementRule(...args, rest) : new CSSLayerBlockRule(...args, rest, body)); break;
       case 'media': if (body !== null) out.push(new CSSMediaRule(...args, rest, body)); break;
       case 'supports': if (body !== null) out.push(new CSSSupportsRule(...args, rest, body)); break;

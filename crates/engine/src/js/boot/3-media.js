@@ -40,13 +40,23 @@ const media = (e) => {
       duration: NaN, width: 0, height: 0, sound: false, picture: false, played: [], from: 0,
       volume: 1, muted: null, rate: 1, defaultRate: 1, pitch: true, waiting: [], timer: 0, told: 0, frames: [],
     });
+    // Selectors ask for some of it.
+    for (const k of ['paused', 'seeking', 'ready', 'network']) {
+      let v = s[k];
+      Object.defineProperty(s, k, { get: () => v, set(to) { if (v === to) return; v = to; showPlaying(e, s); } });
+    }
   }
   return s;
 };
+/** `:playing`, `:muted`, `:seeking`, `:stalled` and `:buffering`, as in `selector.rs`. */
+function showPlaying(e, s) {
+  const waits = !s.paused && s.network === LOADING && s.ready < 3;
+  N.setFlags(e, 0b111101 << 6, !s.paused << 6 | e.muted << 8 | s.seeking << 9 | (waits && s.stuck) << 10 | waits << 11);
+}
 const isVideo = (e) => e instanceof cls('HTMLVideoElement');
 /** Fires an event at an element in a task, unless another file is loaded by then. */
 const tell = (e, type) => { const s = media(e), turn = s.turn; setTimeout(() => { if (s.turn === turn) N.fire(e, type); }); };
-const toVolume = (e) => { const s = media(e); if (s.id) N.mediaControl(s.id, 'volume', e.muted ? 0 : s.volume); showControls(e); setTimeout(() => N.fire(e, 'volumechange')); };
+const toVolume = (e) => { const s = media(e); if (s.id) N.mediaControl(s.id, 'volume', e.muted ? 0 : s.volume); showControls(e); showPlaying(e, s); setTimeout(() => N.fire(e, 'volumechange')); };
 const now = (s) => s.seeking ? s.target : s.id && s.ready > 0 ? N.mediaState(s.id)[0] : s.start;
 const settlePlay = (s, reason) => { for (const w of s.waiting.splice(0)) if (reason === undefined) w.resolve(); else w.reject(reason); };
 

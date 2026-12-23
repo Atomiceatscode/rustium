@@ -3,7 +3,6 @@
 
 use super::classes as c;
 use super::*;
-use rustium_css::selector::split_commas;
 use rustium_css::tokenizer::tokenize;
 use rustium_dom::Attribute;
 use rustium_js::object::Prop;
@@ -795,6 +794,9 @@ pub(crate) fn select(vm: &mut Vm, root: NodeId, selectors: &str, first: bool) ->
     Ok(out)
 }
 pub(crate) fn parse_selectors(vm: &mut Vm, text: &str) -> Res<Rc<Vec<rustium_css::selector::Selector>>> {
+    if text.contains("valid") || text.contains("-range") {
+        core(vm).refresh_validity();
+    }
     if let Some(l) = js(vm).selectors.get(text) {
         return Ok(l.clone());
     }
@@ -810,10 +812,6 @@ pub(crate) fn parse_selectors(vm: &mut Vm, text: &str) -> Res<Rc<Vec<rustium_css
             Ok(l)
         }
         None => {
-            // Forgive the pseudo-elements that select nothing.
-            if !split_commas(&tokens).is_empty() && text.contains("::") {
-                return Ok(Rc::new(Vec::new()));
-            }
             let m = format!("'{text}' is not a valid selector.");
             Err(failed(vm, "SyntaxError", &m))
         }

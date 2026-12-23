@@ -604,7 +604,10 @@ pub struct ComputedStyle {
     /// Top-left, top-right, bottom-right, bottom-left.
     /// Horizontal and vertical.
     pub border_radius: [(Lp, Lp); 4],
-    pub outline: Option<(f32, Option<Color>)>,
+    pub outline_width: f32,
+    /// Nothing for `auto`.
+    pub outline_style: Option<BorderStyle>,
+    pub outline_color: Option<Color>,
     pub outline_offset: f32,
     pub opacity: f32,
     pub box_shadow: Rc<[Shadow]>,
@@ -758,7 +761,9 @@ impl Default for ComputedStyle {
             border_style: [BorderStyle::None; 4],
             border_color: [None; 4],
             border_radius: [const { (Lp::ZERO, Lp::ZERO) }; 4],
-            outline: None,
+            outline_width: 3.0,
+            outline_style: Some(BorderStyle::None),
+            outline_color: None,
             outline_offset: 0.0,
             opacity: 1.0,
             box_shadow: Rc::new([]),
@@ -859,7 +864,9 @@ impl ComputedStyle {
             box_shadow: o.box_shadow.clone(),
             border_color: o.border_color,
             border_radius: o.border_radius.clone(),
-            outline: o.outline,
+            outline_width: o.outline_width,
+            outline_style: o.outline_style,
+            outline_color: o.outline_color,
             outline_offset: o.outline_offset,
             text_decoration_color: o.text_decoration_color,
             raw: o.raw.clone(),

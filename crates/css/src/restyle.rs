@@ -23,6 +23,8 @@ pub enum Feature {
     Focus,
     Target,
     Defined,
+    /// Which way the text goes.
+    Direction,
     /// Other states, most of which follow from attributes.
     State,
 }
@@ -37,6 +39,9 @@ const HAS: u8 = 8;
 /// All children, because their order has changed.
 const CHILDREN: u8 = 16;
 
+/// All siblings, for `:nth-child(… of S)`.
+const SIBLINGS: u8 = 32;
+
 type HasList = Rc<[(Combinator, Selector)]>;
 
 /// What has been noted while matching.
@@ -45,7 +50,7 @@ pub struct Log {
     /// By node: whether it matters which children it has, and in which order.
     flags: RefCell<Vec<u8>>,
     /// The results of `:has()` for elements.
-    has: RefCell<HashMap<(NodeId, usize), (HasList, bool)>>,
+    has: RefCell<HashMap<(NodeId, usize, bool), (HasList, bool)>>,
 }
 const ORDER: u8 = 1;
 const EMPTY: u8 = 2;
@@ -71,10 +76,10 @@ impl Log {
     pub(crate) fn empty(&self, n: NodeId) {
         self.flag(n, EMPTY);
     }
-    pub(crate) fn has(&self, n: NodeId, l: &HasList, on: bool) {
+    pub(crate) fn has(&self, n: NodeId, l: &HasList, on: bool, as_host: bool) {
         self.has
             .borrow_mut()
-            .insert((n, address(l)), (l.clone(), on));
+            .insert((n, address(l), as_host), (l.clone(), on));
     }
     fn flags(&self, n: NodeId) -> u8 {
         self.flags.borrow().get(n.0 as usize).copied().unwrap_or(0)
@@ -95,6 +100,8 @@ pub(crate) struct Features {
     has_types: HashSet<String>,
     /// Any element can make a difference to a `:has()`.
     has_any: bool,
+    /// The [`states`](crate::selector::state) that are asked for.
+    pub states: u32,
 }
 
 impl Features {
@@ -134,6 +141,11 @@ impl Features {
             Simple::Active => Feature::Active,
             Simple::Focus | Simple::FocusVisible | Simple::FocusWithin => Feature::Focus,
             Simple::Target => Feature::Target,
+            Simple::Dir(_) => Feature::Direction,
+            Simple::State(b) => {
+                self.states |= b;
+                Feature::State
+            }
             Simple::Defined => Feature::Defined,
             Simple::Type(t) => {
                 if bits & HAS != 0 {
@@ -158,7 +170,16 @@ impl Features {
                 self.has_any |= l.iter().any(|(c, _)| *c == Combinator::NextSibling);
                 return l.iter().for_each(|(_, s)| self.selector(s, HAS));
             }
+            Simple::Nth { of: Some(l), .. } => {
+                self.has_any |= bits & HAS != 0;
+                // What it is about can change the place of any sibling.
+                let bits = if bits & HAS != 0 { bits } else { bits | SIBLINGS };
+                return l.iter().for_each(|s| self.selector(s, bits));
+            }
             Simple::Universal
+            | Simple::Space(_)
+            | Simple::Heading(_)
+            | Simple::Anchor
             | Simple::Nth { .. }
             | Simple::OnlyOfType
             | Simple::Empty
@@ -259,6 +280,11 @@ fn is_plain(name: &str) -> bool {
 }
 
 impl Stylist {
+    /// Whether some rule asks for one of these states.
+    pub fn asks_for(&self, states: u32) -> bool {
+        self.features().states & states != 0
+    }
+
     pub fn touch(&self, t: &mut Touched, n: NodeId, f: Feature) {
         t.add(n, self.features().scope(&f));
     }
@@ -293,9 +319,17 @@ impl Stylist {
                     bits |= all.scope(&Feature::Id(i.to_ascii_lowercase()));
                 }
             }
+            "headingoffset" | "headingreset" => {
+                // This changes the level of the headings in it.
+                bits |= OWN | BELOW;
+                let heading = |&n: &NodeId| matches!(doc.element(n).map(|e| e.name.as_bytes()), Some([b'h', b'1'..=b'6']));
+                if !all.has.is_empty() {
+                    t.has.extend(doc.descendants(n).filter(heading));
+                }
+            }
             n if is_plain(n) => {}
             // The slot decides where an element is shown.
-            _ => bits |= OWN | BELOW | all.scope(&Feature::State),
+            _ => bits |= OWN | BELOW | all.scope(&Feature::State) | all.scope(&Feature::Direction),
         }
         // `attr()` in the content of a pseudo-element.
         bits |= OWN * (name != "class" && name != "id") as u8;
@@ -333,7 +367,7 @@ impl Stylist {
         if flags & ORDER != 0 && nodes.iter().any(|&n| doc.element(n).is_some()) {
             t.add(parent, CHILDREN);
         }
-        self.touch_text(t, parent);
+        self.touch_text(t, doc, parent);
         // What changed before in something that goes counts here.
         if gone && !t.has.is_empty() || nodes.iter().any(|&n| self.features().has_cares(doc, n)) {
             t.has.push(parent);
@@ -347,9 +381,16 @@ impl Stylist {
     }
 
     /// The text in an element has changed.
-    pub fn touch_text(&self, t: &mut Touched, parent: NodeId) {
+    pub fn touch_text(&self, t: &mut Touched, doc: &Document, parent: NodeId) {
         if self.log.flags(parent) & EMPTY != 0 {
             t.add(parent, OWN | BELOW | AFTER);
+        }
+        // Text decides the direction of what is around it.
+        let bits = self.features().scope(&Feature::Direction);
+        if bits != 0 {
+            let auto = |&n: &NodeId| doc.is_html(n, "bdi") || doc.attr(n, "dir").is_some_and(|d| d.eq_ignore_ascii_case("auto"));
+            let around = std::iter::successors(Some(parent), |&n| doc.composed_parent(n));
+            around.filter(auto).for_each(|n| t.add(n, bits | OWN | BELOW));
         }
     }
 
@@ -392,6 +433,10 @@ impl Stylist {
             if bits & CHILDREN != 0 {
                 doc.children(n).iter().for_each(|&c| mark(c, true));
             }
+            if bits & SIBLINGS != 0 {
+                let all = doc.parent(n).map_or(&[][..], |p| doc.children(p));
+                all.iter().for_each(|&c| mark(c, true));
+            }
             if bits & AFTER != 0 {
                 let all = doc.parent(n).map_or(&[][..], |p| doc.children(p));
                 let at = all
@@ -422,10 +467,10 @@ impl Stylist {
                 .filter(|(k, _)| near(k.0))
                 .map(|(k, v)| (*k, v.clone()))
                 .collect();
-            for ((n, at), (list, was)) in known {
-                let is = crate::selector::matches_any_has(&list, doc, n, ctx);
+            for ((n, at, as_host), (list, was)) in known {
+                let is = crate::selector::matches_any_has(&list, doc, n, ctx, as_host);
                 if is != was {
-                    self.log.has.borrow_mut().insert((n, at), (list, is));
+                    self.log.has.borrow_mut().insert((n, at, as_host), (list, is));
                     spread(
                         n,
                         self.features()

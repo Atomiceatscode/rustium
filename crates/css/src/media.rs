@@ -76,7 +76,10 @@ fn condition(t: &[Token], leaf: &dyn Fn(&[Token]) -> Option<bool>) -> Option<boo
                     || inner.first().is_some_and(|t| t.is_ident("not"));
                 if nested { condition(inner, leaf) } else { leaf(inner) }.unwrap_or(false)
             }
-            Token::Function(f) if &**f == "selector" => selector::parse_list(trim(&t[1..end]), None).is_some(),
+            Token::Function(f) if &**f == "selector" => {
+                let around = selector::Around { parent: None, namespaces: &Default::default() };
+                selector::text(trim(&t[1..end]), around).is_some_and(|(_, whole)| whole)
+            },
             Token::Function(f) => feature_function(f, trim(&t[1..end])),
             _ => return None,
         };

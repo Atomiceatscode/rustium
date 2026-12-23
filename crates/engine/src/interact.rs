@@ -365,6 +365,7 @@ pub(crate) fn mouse_down(vm: &mut Vm, x: f32, y: f32, button: i32, keys: Modifie
     let core_ = core(vm);
     if let Some(f) = core_.focused {
         core_.focus_visible = forms::is_text_field(&core_.doc, f);
+        core_.pointed = true;
         core_.place_caret(f, x, y, count);
     }
     if to.is_none() || !is_editable(core(vm), n) {
@@ -812,11 +813,13 @@ pub(crate) fn set_focus(vm: &mut Vm, n: Option<NodeId>) {
     if old == n {
         return;
     }
+    // Scripts pass on whether the focus is shown.
+    let hidden = old.is_some() && core(vm).pointed && !core(vm).focus_visible;
     commit(vm);
     let core_ = core(vm);
     let value = n.map(|n| core_.doc.control_value(n)).unwrap_or_default();
     core_.focused = n;
-    core_.focus_visible = n.is_some();
+    core_.focus_visible = n.is_some_and(|n| !hidden || forms::is_text_field(&core_.doc, n));
     core_.pointer.before = value;
     core_.pointer.edited = false;
     for f in old.into_iter().chain(n) {
@@ -858,6 +861,7 @@ pub(crate) fn focus_element(vm: &mut Vm, n: NodeId, scroll: bool) {
     if core_.styles.get(target).is_none() {
         return;
     }
+    core(vm).pointed = false;
     set_focus(vm, Some(target));
     if scroll {
         js::scroll_into_view(core(vm), target, js::Align::Nearest, js::Align::Nearest);

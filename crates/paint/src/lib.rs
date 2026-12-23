@@ -1092,7 +1092,7 @@ impl<'a> Painter<'a> {
             return;
         }
         let reach = s.box_shadow.iter().map(|b| b.blur * 1.5 + b.spread + b.x.abs().max(b.y.abs())).fold(0.0, f32::max)
-            + s.outline.map_or(0.0, |o| o.0 + s.outline_offset.max(0.0));
+            + if s.outline_style == Some(BorderStyle::None) { 0.0 } else { s.outline_width.max(2.0) + s.outline_offset.max(0.0) };
         if !self.visible(&r.inset(-reach, -reach, -reach, -reach), cx) {
             return;
         }
@@ -1124,13 +1124,24 @@ impl<'a> Painter<'a> {
                 canvas.fill_rect(&corner, &cx.m, &if s.text.dark { [44, 44, 44, 255] } else { [252, 252, 252, 255] }, &cx.clip);
             }
         }
-        if let Some((w, color)) = s.outline.filter(|o| o.0 > 0.0) {
+        // An automatic one is a ring that can be seen well.
+        let w = s.outline_style.map_or(s.outline_width.max(2.0), |_| s.outline_width);
+        if w > 0.0 && s.outline_style != Some(BorderStyle::None) {
+            let color = s.outline_color.unwrap_or(s.text.color);
             let o = s.outline_offset;
             let inner = r.inset(-o, -o, -o, -o);
             let outer = inner.inset(-w, -w, -w, -w);
             let grow = |by: f32| corners.map(|c| if c.0 > 0.0 { (c.0 + by, c.1 + by) } else { c });
+            if let Some(style) = s.outline_style.filter(|k| *k != BorderStyle::Solid) {
+                let mut like = (**s).clone();
+                like.border_style = [style; 4];
+                like.border_color = [Some(color); 4];
+                like.border_width = [w; 4];
+                self.paint_sides(&like, [w; 4], None, &outer, &grow(o + w), cx);
+                return;
+            }
             let ring = Path::rounded(&outer, &grow(o + w)).minus(Path::rounded(&inner, &grow(o)));
-            self.fill_path(&ring, &premultiply(color.unwrap_or(s.text.color)), cx);
+            self.fill_path(&ring, &premultiply(color), cx);
         }
     }
 
@@ -1646,9 +1657,14 @@ impl<'a> Painter<'a> {
             let is = |n: Option<NodeId>, name| n.is_some_and(|n| self.scene.doc.is_html(n, name));
             f.box_top > 0.0 && is(f.node, "fieldset") && is(l.node, "legend")
         });
+        let hole = legend.map(|l| Rect::new(r.x0 + l.x, r.y0 - f.box_top + l.y, l.w, l.h));
+        self.paint_sides(s, w, hole, r, corners, cx);
+    }
+
+    /// Paints the borders of a style, but not in the `hole`.
+    fn paint_sides(&mut self, s: &ComputedStyle, w: [f32; 4], hole: Option<Rect>, r: &Rect, corners: &Corners, cx: &Context) {
         let mut cut = cx.clone();
-        if let Some(l) = legend {
-            let hole = Rect::new(r.x0 + l.x, r.y0 - f.box_top + l.y, l.w, l.h);
+        if let Some(hole) = hole {
             let around = r.inset(-1.0, -1.0, -1.0, -1.0);
             cut.clip = cut.clip.intersect_path(&Path::rect(&around).minus(Path::rect(&hole.intersect(&around))), &cx.m);
         }

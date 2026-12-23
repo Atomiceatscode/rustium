@@ -285,7 +285,7 @@ fields! {
         "border-bottom-color" => { border_color[2] }, "border-left-color" => { border_color[3] },
         "border-top-left-radius" => { border_radius[0] }, "border-top-right-radius" => { border_radius[1] },
         "border-bottom-right-radius" => { border_radius[2] }, "border-bottom-left-radius" => { border_radius[3] },
-        "outline" => { outline }, "outline-offset" => { outline_offset }, "opacity" => { opacity },
+        "outline-width" => { outline_width }, "outline-style" => { outline_style }, "outline-color" => { outline_color }, "outline-offset" => { outline_offset }, "opacity" => { opacity },
         "box-shadow" => { box_shadow }, "transform" => { transform },
         "background-color" => { background_color }, "background-image" => { background.image },
         "background-position" => { background.position }, "background-size" => { background.size },
@@ -349,7 +349,7 @@ fn apply_wide_keyword(s: &mut ComputedStyle, name: &str, kw: &str, ctx: &ApplyCo
 /// property is unknown or the value is invalid.
 pub fn apply(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyContext) -> Option<()> {
     let done = apply_known(s, name, value, ctx);
-    let mut plain = name.starts_with("outline") || (done.is_some() && matches!(value, [Token::Ident(k)] if k.eq_ignore_ascii_case("inherit")));
+    let mut plain = done.is_some() && matches!(value, [Token::Ident(k)] if k.eq_ignore_ascii_case("inherit"));
     plain = plain || is_known(name);
     if plain { done } else { done.or_else(|| crate::raw::store(s, name, value, ctx)) }
 }
@@ -519,13 +519,23 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
         "border-bottom-right-radius" => radius(c).map(|r| s.border_radius[2] = r),
         "border-bottom-left-radius" => radius(c).map(|r| s.border_radius[3] = r),
         "outline" => {
-            if c.eat_ident("none") || c.eat(&Token::Number(0.0)) {
-                return set!(s.outline, None);
+            let (mut w, mut st, mut col) = (None, None, None);
+            while !c.done() {
+                if w.is_none() && { w = line_width(c); w.is_some() } || st.is_none() && { st = outline_style(c); st.is_some() } || col.is_none() && c.eat_ident("auto") {
+                    continue;
+                }
+                if col.is_some() {
+                    return None;
+                }
+                col = Some(c.color()?);
             }
-            let (w, st, col) = border(c)?;
-            s.outline = (st != BorderStyle::None).then_some((w, col));
-            Some(())
+            s.outline_width = w.unwrap_or(3.0);
+            s.outline_style = st.unwrap_or(Some(BorderStyle::None));
+            set!(s.outline_color, col.flatten())
         }
+        "outline-width" => set!(s.outline_width, line_width(c)?),
+        "outline-style" => set!(s.outline_style, outline_style(c)?),
+        "outline-color" => set!(s.outline_color, if c.eat_ident("auto") { None } else { c.color()? }),
         "outline-offset" => set!(s.outline_offset, c.length()?),
         "box-shadow" | "-webkit-box-shadow" => {
             if c.eat_ident("none") {
@@ -1325,6 +1335,14 @@ fn line_width(c: &mut Cur) -> Option<f32> {
 
 fn border_style(c: &mut Cur) -> Option<BorderStyle> {
     c.attempt(|c| BorderStyle::from_keyword(&c.ident()?))
+}
+
+/// As for borders, without `hidden`; nothing for `auto`.
+fn outline_style(c: &mut Cur) -> Option<Option<BorderStyle>> {
+    if c.eat_ident("auto") {
+        return Some(None);
+    }
+    c.attempt(|c| border_style(c).filter(|s| *s != BorderStyle::Hidden)).map(Some)
 }
 
 fn border(c: &mut Cur) -> Option<(f32, BorderStyle, Option<Color>)> {

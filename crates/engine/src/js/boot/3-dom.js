@@ -89,7 +89,7 @@ fill(ShadowRoot, {
 
 // ---- validation of forms -------------------------------------------------
 
-const custom = new WeakMap(), touched = new WeakSet();
+const custom = new WeakMap();
 const isInput = (e) => e instanceof cls('HTMLInputElement');
 const DAY = 86400000;
 /** Values of date and time fields as numbers. */
@@ -117,65 +117,21 @@ const limits = (e, f) => {
   return { min, max, step, base: own === own ? own : v === v ? v : f.base ?? 0 };
 };
 const near = (x, step) => { const r = Math.abs(x / step - Math.round(x / step)); return r < 1e-9 * Math.max(1, Math.abs(x / step)) || r * step < 1e-10; };
-const URL_LIKE = (s) => { const p = N.url(s.trim()); return !!p; };
-const EMAIL = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
-const TEXTS = new Set(['text', 'search', 'url', 'tel', 'email', 'password']);
-
+const REASONS = ['valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort', 'rangeUnderflow', 'rangeOverflow', 'stepMismatch', 'badInput', 'customError'];
+// Flags of elements, as in `validity.rs`.
+const EDITED = 1 << 16, USED = 1 << 17, MESSAGE = 1 << 18, ASSOCIATED = 1 << 19, REASON = 20;
+const setFlag = (e, flag, on = true) => N.setFlags(e, flag, on ? flag : 0);
 /** The reasons why the value of a control is not acceptable. */
-function problems(e) {
-  const p = {};
-  const c = custom.get(e);
-  if (c?.flags) Object.assign(p, c.flags);
-  if (c?.message) p.customError = true;
-  if (!('value' in e) || e.localName === 'button' || e.localName === 'output') return p;
-  const v = e.value, type = isInput(e) ? e.type : e.localName;
-  if (e.required) {
-    if (type === 'checkbox') p.valueMissing = !e.checked;
-    else if (type === 'radio') p.valueMissing = !group(e).some((r) => r.checked);
-    else if (type === 'file') p.valueMissing = !e.files?.length;
-    else if (type === 'select') { const o = e.selectedOptions; p.valueMissing = !o.length || !e.multiple && e.size <= 1 && o[0].value === '' && e.options[0] === o[0]; }
-    else if (!['hidden', 'range', 'color', 'submit', 'reset', 'button', 'image'].includes(type)) p.valueMissing = v === '';
-  }
-  if (type === 'textarea' || TEXTS.has(type)) {
-    if (touched.has(e)) {
-      if (e.maxLength >= 0 && v.length > e.maxLength) p.tooLong = true;
-      if (e.minLength > 0 && v && v.length < e.minLength) p.tooShort = true;
-    }
-    if (v && type !== 'textarea') {
-      const each = type === 'email' && e.multiple ? v.split(',').map((x) => x.trim()) : [v];
-      if (type === 'email' && !each.every((x) => EMAIL.test(x)) || type === 'url' && !URL_LIKE(v)) p.typeMismatch = true;
-      const pattern = e.getAttribute('pattern');
-      if (pattern !== null) {
-        let r;
-        try { new RegExp(pattern, 'v'); r = new RegExp(`^(?:${pattern})$`, 'v'); } catch { }
-        if (r && !each.every((x) => r.test(x))) p.patternMismatch = true;
-      }
-    }
-  } else if (has(FORMATS, type) && v) {
-    const f = FORMATS[type], n = f.read(v), { min, max, step, base } = limits(e, f);
-    if (type === 'time' && min > max) { if (n > max && n < min) p.rangeUnderflow = p.rangeOverflow = true; } else {
-      if (n < min) p.rangeUnderflow = true;
-      if (n > max) p.rangeOverflow = true;
-    }
-    if (step === step && n === n && !near(n - base, step)) p.stepMismatch = true;
-  }
-  return p;
-}
-function group(e) {
-  if (!e.name) return [e];
-  const root = e.form ?? e.getRootNode();
-  return [...root.querySelectorAll('input[type=radio i]')].filter((r) => r.name === e.name && r.form === e.form);
-}
+const problems = (e) => { const p = N.problems(e); return Object.fromEntries(REASONS.map((k, i) => [k, !!(p >> i & 1)])); };
 const validityOf = new WeakMap();
 class ValidityState {
   constructor(key, e) { secret(key); validityOf.set(this, e); }
-  get valid() { const p = problems(validityOf.get(this)); return !Object.keys(p).some((k) => p[k]); }
+  get valid() { return !N.problems(validityOf.get(this)); }
 }
-for (const k of ['valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort', 'rangeUnderflow', 'rangeOverflow', 'stepMismatch', 'badInput', 'customError'])
-  Object.defineProperty(ValidityState.prototype, k, { get: { [k]() { return !!problems(validityOf.get(this))[k]; } }[k], enumerable: true, configurable: true });
+for (const k of REASONS)
+  Object.defineProperty(ValidityState.prototype, k, { get: { get [k]() { return problems(validityOf.get(this))[k]; } }.__lookupGetter__(k), enumerable: true, configurable: true });
 expose('ValidityState', ValidityState);
-const barred = (e) => N.isDisabled(e) || e.closest('datalist') !== null || ['object', 'output', 'fieldset'].includes(e.localName)
-  || ['hidden', 'reset', 'button'].includes(e.type) || e.readOnly === true && (isInput(e) || e.localName === 'textarea');
+const barred = (e) => N.isBarred(e);
 const say = (e) => {
   const c = custom.get(e);
   if (c?.message) return c.message;
@@ -202,11 +158,12 @@ const validation = {
     if (N.fire(this, 'invalid', false, true)) complain(this);
     return false;
   },
-  setCustomValidity(message) { need(arguments, 1, 'setCustomValidity', this.constructor.name); custom.set(this, { ...custom.get(this), message: `${message}` }); },
+  setCustomValidity(message) { need(arguments, 1, 'setCustomValidity', this.constructor.name); message = `${message}`; custom.set(this, { message }); setFlag(this, MESSAGE, message !== ''); },
 };
 function complain(e) { e.focus(); N.log('info', say(e)); }
 for (const n of ['Input', 'Select', 'TextArea', 'Button', 'Output', 'FieldSet', 'Object']) fill(cls(`HTML${n}Element`), validation);
-document.addEventListener('input', (e) => { if (e.isTrusted) touched.add(e.composedPath()[0]); }, true);
+document.addEventListener('input', (e) => { if (e.isTrusted) setFlag(e.composedPath()[0], EDITED); }, true);
+document.addEventListener('change', (e) => { if (e.isTrusted) setFlag(e.composedPath()[0], USED); }, true);
 const LISTED = new Set(['input', 'select', 'textarea', 'button']);
 const invalidIn = (form) => {
   const bad = [];
@@ -215,7 +172,8 @@ const invalidIn = (form) => {
 };
 const checkForm = (form, tell) => { const bad = invalidIn(form); if (tell && bad.length) complain(bad[0]); return !bad.length && !bad.quiet; };
 fill(cls('HTMLFormElement'), { checkValidity() { return checkForm(this, false); }, reportValidity() { return checkForm(this, true); } });
-register('validateForm', (form) => checkForm(form, true));
+register('validateForm', (form) => { for (const e of [...form.elements]) setFlag(e, USED); return checkForm(form, true); });
+document.addEventListener('reset', (e) => { const f = e.target; if (f instanceof cls('HTMLFormElement')) queueMicrotask(() => { if (!e.defaultPrevented) for (const c of [...f.elements]) setFlag(c, EDITED | USED, false); }); }, true);
 
 const format = (e) => FORMATS[e.type];
 function stepBy(e, n, name) {
@@ -343,17 +301,18 @@ fill(HTMLElement, {
 
 const internals = new WeakMap();
 class CustomStateSet {
-  #s = new Set();
-  constructor(key) { secret(key); }
+  #s = new Set(); #e;
+  constructor(key, e) { secret(key); this.#e = e; }
+  #tell() { N.customStates(this.#e, [...this.#s]); }
   get size() { return this.#s.size; }
-  add(v) { this.#s.add(`${v}`); return this; } delete(v) { return this.#s.delete(`${v}`); } has(v) { return this.#s.has(`${v}`); } clear() { this.#s.clear(); }
+  add(v) { this.#s.add(`${v}`); this.#tell(); return this; } delete(v) { const had = this.#s.delete(`${v}`); if (had) this.#tell(); return had; } has(v) { return this.#s.has(`${v}`); } clear() { this.#s.clear(); this.#tell(); }
   keys() { return this.#s.keys(); } values() { return this.#s.values(); } entries() { return this.#s.entries(); } forEach(f, self) { this.#s.forEach((x) => Reflect.apply(f, self, [x, x, this])); }
   [Symbol.iterator]() { return this.#s.values(); }
 }
 expose('CustomStateSet', CustomStateSet);
 class ElementInternals {
-  #e; #states = new CustomStateSet(SECRET); #anchor;
-  constructor(key, e) { secret(key); this.#e = e; }
+  #e; #states; #anchor;
+  constructor(key, e) { secret(key); this.#e = e; this.#states = new CustomStateSet(SECRET, e); if (e.constructor.formAssociated) setFlag(e, ASSOCIATED); }
   get shadowRoot() { return N.shadowOf(this.#e); }
   get form() { const id = this.#e.getAttribute('form'); return id ? document.getElementById(id) : this.#e.closest('form'); }
   get labels() { return this.#e.id ? document.querySelectorAll(`label[for="${CSS.escape(this.#e.id)}"]`) : document.createDocumentFragment().childNodes; }
@@ -364,7 +323,8 @@ class ElementInternals {
   setFormValue(v) { formValues.set(this.#e, v); }
   setValidity(flags = {}, message = '', anchor = undefined) {
     if (Object.values(flags).some(Boolean) && !message) throw new TypeError("Failed to execute 'setValidity' on 'ElementInternals': The second argument should not be empty if one or more flags in the first argument are true.");
-    custom.set(this.#e, { flags, message: `${message}` }); this.#anchor = anchor;
+    custom.set(this.#e, { message: `${message}` }); this.#anchor = anchor;
+    N.setFlags(this.#e, 1023 << REASON, REASONS.reduce((b, k, i) => flags[k] ? b | 1 << i : b, 0) << REASON);
   }
   checkValidity() { return this.validity.valid || (N.fire(this.#e, 'invalid', false, true), false); }
   reportValidity() { return this.checkValidity(); }

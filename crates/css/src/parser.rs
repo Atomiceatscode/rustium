@@ -39,7 +39,7 @@ pub struct Scope {
 }
 
 /// Parses what follows `@scope`.
-pub fn scope(prelude: &[Token], parent: Option<&Rc<[Selector]>>) -> Option<Scope> {
+pub fn scope(prelude: &[Token], around: selector::Around) -> Option<Scope> {
     let part = |t: &[Token]| {
         let end = block_end(t, 0);
         (t.first() == Some(&Token::OpenParen) && end < t.len()).then(|| (end, t[1..end].to_vec()))
@@ -48,13 +48,13 @@ pub fn scope(prelude: &[Token], parent: Option<&Rc<[Selector]>>) -> Option<Scope
     let mut rest = trim(prelude);
     let mut roots = None;
     if let Some((end, t)) = part(rest) {
-        roots = Some(selector::parse_related(&t, parent).filter(|l| valid(l))?);
+        roots = Some(selector::parse_related(&t, around).filter(|l| valid(l))?);
         rest = trim(&rest[end + 1..]);
     }
     let mut limits: Rc<[Selector]> = Rc::new([]);
     if rest.first().is_some_and(|t| t.is_ident("to")) {
         let (end, t) = part(trim(&rest[1..]))?;
-        limits = selector::parse_list(&t, Some(&selector::scope_itself())).filter(|l| valid(l))?.into();
+        limits = selector::parse_in(&t, selector::Around { parent: Some(&selector::scope_itself()), ..around }).filter(|l| valid(l))?.into();
         rest = trim(&trim(&rest[1..])[end + 1..]);
     }
     rest.is_empty().then_some(Scope { roots, limits })
@@ -127,6 +127,9 @@ pub struct Stylesheet {
     pub counter_styles: Vec<crate::counter_style::CounterRule>,
     /// What `@scope` without a start is about, if not a whole tree.
     pub owner: Option<rustium_dom::NodeId>,
+    pub namespaces: selector::Namespaces,
+    /// Something came that no `@import` or `@namespace` may follow.
+    pub late: bool,
 }
 
 #[derive(Clone, Default)]
@@ -137,6 +140,8 @@ struct Context {
     parent: Option<Rc<[Selector]>>,
     scopes: Vec<Rc<Scope>>,
     starting: bool,
+    /// Not at the top level of a sheet.
+    inside: bool,
 }
 
 impl Stylesheet {
@@ -147,9 +152,23 @@ impl Stylesheet {
     /// Parses a style sheet, passing every `url()` through `resolve` so that
     /// relative URLs can be made absolute against the sheet's own address.
     pub fn parse_resolving(css: &str, resolve: &dyn Fn(&str) -> String) -> Stylesheet {
+        Self::parse_with(css, resolve, Default::default())
+    }
+
+    /// Parses a part of a sheet whose namespaces have been named before.
+    pub fn parse_with(css: &str, resolve: &dyn Fn(&str) -> String, namespaces: selector::Namespaces) -> Stylesheet {
         let mut tokens = tokenize(css);
         let mut in_url = false;
+        let mut in_namespace = false;
         for t in &mut tokens {
+            // Names of namespaces are no addresses.
+            in_namespace = match t {
+                Token::AtKeyword(k) if &**k == "namespace" => true,
+                _ => in_namespace && *t != Token::Semicolon,
+            };
+            if in_namespace {
+                continue;
+            }
             match t {
                 // A mere fragment always means the document of the element.
                 Token::Url(u) if !u.starts_with('#') => *u = resolve(u).into(),
@@ -159,7 +178,7 @@ impl Stylesheet {
             }
             in_url = matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("url"));
         }
-        let mut sheet = Stylesheet::default();
+        let mut sheet = Stylesheet { namespaces, ..Default::default() };
         sheet.rule_list(&tokens, &Context::default());
         sheet
     }
@@ -222,6 +241,9 @@ impl Stylesheet {
         if nested && !(has_block && matches!(name, "media" | "supports" | "layer" | "container" | "scope" | "starting-style")) {
             return after;
         }
+        let early = !self.late && !ctx.inside;
+        self.late |= !(ctx.inside || matches!(name, "import" | "namespace" | "charset" | "layer" if !has_block));
+        let ctx = &Context { inside: true, ..ctx.clone() };
         match name {
             "media" if has_block => {
                 let mut c = ctx.clone();
@@ -243,7 +265,7 @@ impl Stylesheet {
                     self.declare_layer(ctx, &n);
                 }
             }
-            "import" if !has_block => {
+            "import" if !has_block && early && self.namespaces == Default::default() => {
                 let url = match prelude {
                     [Token::Url(u) | Token::String(u), ..] => Some((u, 1)),
                     [Token::Function(f), Token::String(u), ..] if &**f == "url" => Some((u, 3)),
@@ -272,6 +294,9 @@ impl Stylesheet {
                     self.imports.push(Import { url: url.clone(), media: rest.into(), layer, before: self.layers.clone() });
                 }
             }
+            "namespace" if !has_block && early => {
+                self.namespaces.add(prelude);
+            }
             "font-face" if has_block => self.fonts.extend(font_face(body, ctx)),
             "keyframes" | "-webkit-keyframes" if has_block => {
                 if let [Token::Ident(n) | Token::String(n)] = prelude {
@@ -293,7 +318,7 @@ impl Stylesheet {
                 }
             }
             "scope" if has_block => {
-                let Some(scope) = scope(prelude, ctx.parent.as_ref()) else { return after };
+                let Some(scope) = scope(prelude, selector::Around { parent: ctx.parent.as_ref(), namespaces: &self.namespaces }) else { return after };
                 let mut c = ctx.clone();
                 c.scopes.push(Rc::new(scope));
                 c.parent = Some(selector::scope_itself());
@@ -328,7 +353,8 @@ impl Stylesheet {
     }
 
     fn style_rule(&mut self, prelude: &[Token], body: &[Token], ctx: &Context) {
-        let Some(sel) = selector::parse_list(trim(prelude), ctx.parent.as_ref()) else { return };
+        let Some(sel) = selector::parse_in(trim(prelude), selector::Around { parent: ctx.parent.as_ref(), namespaces: &self.namespaces }) else { return };
+        self.late = true;
         self.style_block(body, sel.into(), ctx);
     }
 

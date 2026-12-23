@@ -16,6 +16,7 @@ mod idb;
 mod post;
 mod script;
 mod sheets;
+mod validity;
 mod webfonts;
 mod worker;
 

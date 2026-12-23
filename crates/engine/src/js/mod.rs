@@ -9,7 +9,7 @@ mod custom;
 mod event;
 pub(crate) mod frames;
 mod geometry;
-mod html;
+pub(crate) mod html;
 mod idb;
 mod media;
 pub(crate) mod motion;

@@ -536,8 +536,6 @@ pub fn targets(name: &str, s: &ComputedStyle) -> Vec<Rc<str>> {
             l.iter().for_each(|l| add(l, s, out));
         } else if NAMES.contains(&name.as_str()) || name.starts_with("font-") {
             out.push(name.into());
-        } else if name.starts_with("outline-") {
-            out.push("outline".into());
         } else if let Some(i) = cssom::info(&name) {
             if i.longhands.len() > 1 {
                 i.longhands.iter().for_each(|l| add(l, s, out));
@@ -1166,17 +1164,8 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
         "border-top-right-radius" => corner!(1),
         "border-bottom-right-radius" => corner!(2),
         "border-bottom-left-radius" => corner!(3),
-        "outline" => match (a.outline, b.outline) {
-            (Some(p), Some(q)) => {
-                let color = match (p.1, q.1) {
-                    (None, None) => None,
-                    (c, d) => c.unwrap_or(now.0).blend(&d.unwrap_or(now.1), x, y),
-                };
-                out.outline = Some(((p.0 * x + q.0 * y).max(0.0), color));
-                true
-            }
-            _ => false,
-        },
+        "outline-width" => set!(outline_width),
+        "outline-color" => maybe!(outline_color),
         "outline-offset" => set!(outline_offset),
         "opacity" => {
             out.opacity = (a.opacity * x + b.opacity * y).clamp(0.0, 1.0);

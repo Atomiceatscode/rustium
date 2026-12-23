@@ -5,6 +5,7 @@ use crate::mutate::{LiveIterator, LiveRange, Observer};
 use crate::sheets::Slot;
 use crate::{forms, images, webfonts::PageFonts};
 use rustium_css::style::{ContentItem, Image, Overflow, BOTTOM, LEFT, RIGHT, TOP};
+use rustium_css::selector::state::VALIDITY;
 use rustium_css::{Feature, MatchContext, PseudoElement, StyleTree, Stylesheet, Stylist, Viewport};
 use rustium_dom::{Document, NodeData, NodeId};
 use rustium_html::{Options, Step, TreeBuilder};
@@ -314,6 +315,8 @@ pub struct Core {
     pub(crate) active: Vec<NodeId>,
     pub(crate) focused: Option<NodeId>,
     pub(crate) focus_visible: bool,
+    /// The focus has come from the pointer once.
+    pub(crate) pointed: bool,
     pub(crate) target: Option<NodeId>,
     /// Scroll to the URL's fragment once the page has a layout.
     seek_fragment: bool,
@@ -338,6 +341,7 @@ pub struct Core {
     /// Shadow roots that came with the markup.
     pub(crate) declared_shadows: HashSet<NodeId>,
     pub(crate) js: crate::js::Js,
+    pub(crate) patterns: crate::validity::Patterns,
     /// Messages for the console: level and text.
     pub console: Vec<(&'static str, String)>,
     /// Boxes of the elements in page coordinates, for the current layout.
@@ -397,6 +401,7 @@ impl Core {
             layout: None,
             dirty: Dirty::Sheets,
             touched: Default::default(),
+            patterns: Default::default(),
             motion: Default::default(),
             res: Resources::default(),
             scroll: Scroll::default(),
@@ -409,6 +414,7 @@ impl Core {
             active: Vec::new(),
             focused: None,
             focus_visible: false,
+            pointed: false,
             target: None,
             seek_fragment: url.fragment.is_some(),
             actions: Vec::new(),
@@ -907,6 +913,9 @@ impl Core {
 
     /// Brings styles up to date.
     pub(crate) fn restyle(&mut self) {
+        if self.dirty >= Dirty::Some && self.stylist.as_ref().is_some_and(|s| s.asks_for(VALIDITY)) {
+            self.refresh_validity();
+        }
         if self.dirty < Dirty::Some && self.stylist.is_some() {
             if !self.motion.moved.is_empty() {
                 self.restyle_moved();
@@ -927,6 +936,9 @@ impl Core {
             self.add_shadow_sheets(&mut stylist);
             if let Some(old) = self.stylist.take() {
                 stylist.containers.sizes = old.containers.sizes;
+            }
+            if stylist.asks_for(VALIDITY) {
+                self.refresh_validity();
             }
             self.stylist = Some(stylist);
         }
@@ -1014,6 +1026,7 @@ impl Core {
 
     pub(crate) fn match_context(&self) -> MatchContext {
         MatchContext {
+            anchor: Default::default(),
             hovered: self.hovered.clone(),
             active: self.active.clone(),
             focused: self.focused,

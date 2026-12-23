@@ -88,6 +88,10 @@ pub struct ControlState {
     /// Set once checkedness or selectedness has been changed.
     pub checked: Option<bool>,
     pub indeterminate: bool,
+    /// States that selectors ask for, and what form validation has noted.
+    pub flags: u32,
+    /// The states that a custom element has given itself.
+    pub custom: Option<Rc<[String]>>,
     /// Shown above the page: 1 for an open popover, 2 for a modal dialog.
     pub layer: u8,
     /// Start and end of the selected text in UTF-16 units, and whether the
@@ -358,6 +362,97 @@ impl Document {
             None if e.is_html("textarea") => self.text_content(id),
             None => e.attr("value").unwrap_or("").to_string(),
         }
+    }
+
+    /// All elements that there are, whether in a tree or not.
+    pub fn elements(&self) -> impl Iterator<Item = NodeId> {
+        (0..self.nodes.len() as u32).map(NodeId)
+    }
+
+    /// The form that a control belongs to.
+    pub fn form_of(&self, n: NodeId) -> Option<NodeId> {
+        if let Some(id) = self.attr(n, "form") {
+            return self.descendants(self.root(n)).find(|&f| self.attr(f, "id") == Some(id)).filter(|&f| self.is_html(f, "form"));
+        }
+        std::iter::successors(self.parent(n), |&p| self.parent(p)).find(|&p| self.is_html(p, "form"))
+    }
+
+    /// The level of a heading, with the offsets of what it is in.
+    pub fn heading_level(&self, n: NodeId) -> Option<i32> {
+        let e = self.element(n).filter(|e| e.ns == Namespace::Html)?;
+        let own = match e.name.as_bytes() {
+            [b'h', d @ b'1'..=b'6'] => (d - b'0') as i32,
+            _ => return None,
+        };
+        let mut offset = 0;
+        for m in std::iter::successors(Some(n), |&m| self.composed_parent(m)) {
+            let Some(e) = self.element(m).filter(|e| e.ns == Namespace::Html) else { continue };
+            offset += e.attr("headingoffset").and_then(|s| s.trim().parse::<i32>().ok()).unwrap_or(0).clamp(0, 8);
+            if e.attr("headingreset").is_some() {
+                break;
+            }
+        }
+        Some((own + offset).min(9))
+    }
+
+    /// Whether text in an element goes from right to left (its
+    /// "directionality").
+    pub fn is_rtl(&self, n: NodeId) -> bool {
+        for m in std::iter::successors(Some(n), |&m| self.composed_parent(m)) {
+            let Some(e) = self.element(m).filter(|e| e.ns == Namespace::Html) else { continue };
+            let dir = e.attr("dir").unwrap_or("");
+            if dir.eq_ignore_ascii_case("ltr") {
+                return false;
+            } else if dir.eq_ignore_ascii_case("rtl") {
+                return true;
+            } else if dir.eq_ignore_ascii_case("auto") || e.name == "bdi" {
+                return self.text_direction(m).unwrap_or(false);
+            } else if e.name == "input" && e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("tel")) {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// The direction of the first text in an element that has one.
+    fn text_direction(&self, n: NodeId) -> Option<bool> {
+        let e = self.element(n)?;
+        if e.is_html("textarea") {
+            return first_strong(&self.control_value(n));
+        }
+        if e.is_html("input") {
+            let ty = e.attr("type").unwrap_or("text").to_ascii_lowercase();
+            let no_text = ["checkbox", "radio", "number", "range", "color", "date", "month", "week", "time", "datetime-local", "file", "image"];
+            return first_strong(&self.control_value(n)).filter(|_| !no_text.contains(&ty.as_str()));
+        }
+        if e.is_html("slot") && self.shadow(self.root(n)).is_some() {
+            return self.slotted(n).into_iter().find_map(|m| match &self.node(m).data {
+                NodeData::Text(t) => first_strong(t),
+                _ => self.text_direction(m),
+            });
+        }
+        let mut todo: Vec<NodeId> = self.children(n).iter().rev().copied().collect();
+        while let Some(m) = todo.pop() {
+            match &self.node(m).data {
+                NodeData::Text(t) => {
+                    if let Some(d) = first_strong(t) {
+                        return Some(d);
+                    }
+                }
+                NodeData::Element(e) => {
+                    let own = e.attr("dir").is_some_and(|d| ["ltr", "rtl", "auto"].iter().any(|k| d.eq_ignore_ascii_case(k)));
+                    if own || e.ns == Namespace::Html && matches!(e.name.as_str(), "bdi" | "script" | "style" | "textarea" | "input") {
+                        continue;
+                    }
+                    if let Some(s) = self.shadow(self.root(m)).filter(|_| e.is_html("slot")) {
+                        return Some(self.is_rtl(s.host));
+                    }
+                    todo.extend(self.children(m).iter().rev());
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     pub fn is_checked(&self, id: NodeId) -> bool {
@@ -652,6 +747,16 @@ impl Document {
     /// Copies a node of another document without its children.
     pub fn import_one(&mut self, from: &Document, id: NodeId) -> NodeId {
         let mut data = from.node(id).data.clone();
+        // Each document has its own numbers for namespaces.
+        let mut here = |ns: &mut Namespace| {
+            if let (Namespace::Other(_), Some(uri)) = (*ns, from.namespace_uri(*ns)) {
+                *ns = self.namespace(uri);
+            }
+        };
+        if let NodeData::Element(e) = &mut data {
+            here(&mut e.ns);
+            e.attrs.iter_mut().for_each(|a| here(&mut a.ns));
+        }
         if let NodeData::Element(e) = &mut data {
             e.template = e.template.map(|t| self.import(from, t));
             e.shadow = None;
@@ -902,6 +1007,20 @@ impl Iterator for Descendants<'_> {
         self.stack.extend(self.doc.children(id).iter().rev());
         Some(id)
     }
+}
+
+/// Whether the first letter in a text with a direction goes from right to
+/// left.
+fn first_strong(s: &str) -> Option<bool> {
+    let right = |c: char| {
+        matches!(c, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{feff}' | '\u{10800}'..='\u{10fff}' | '\u{1e800}'..='\u{1efff}')
+    };
+    s.chars().find_map(|c| match c {
+        '\u{200e}' => Some(false),
+        '\u{200f}' | '\u{61c}' => Some(true),
+        c if c.is_alphabetic() => Some(right(c)),
+        _ => None,
+    })
 }
 
 #[cfg(test)]

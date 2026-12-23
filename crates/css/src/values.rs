@@ -792,6 +792,7 @@ fn system_color(name: &str, dark: bool) -> Option<Color> {
         "mark" => (0xffff00, 0xffff00),
         "marktext" => (0x000000, 0x000000),
         "graytext" | "inactivecaptiontext" => (0x808080, 0x808080),
+        "-webkit-focus-ring-color" => (0x101010, 0xffffff),
         "accentcolor" => (0x0075ff, 0x0075ff),
         "accentcolortext" => (0xffffff, 0xffffff),
         _ => return None,
