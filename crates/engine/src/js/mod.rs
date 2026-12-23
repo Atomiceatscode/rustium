@@ -17,7 +17,7 @@ pub(crate) mod motion;
 pub(crate) mod node;
 mod streams;
 pub(crate) mod range;
-mod window;
+pub(crate) mod window;
 mod worker;
 
 use crate::core::{After, Core, Task};
@@ -125,6 +125,8 @@ pub(crate) struct Js {
     pub selection_backwards: bool,
     /// Private symbols for hidden properties of errors.
     pub name_key: Option<SymId>,
+    /// How the last response to a script came about.
+    pub timing: Option<(Box<rustium_net::Timing>, u16, String)>,
     pub message_key: Option<SymId>,
     /// An error is being reported, whose handlers must not cause more.
     pub reporting: bool,
@@ -681,6 +683,7 @@ const BOOT: &str = concat!(
     include_str!("boot/1-fetch.js"),
     include_str!("boot/1-trusted.js"),
     include_str!("boot/2-window.js"),
+    include_str!("boot/2-performance.js"),
     include_str!("boot/2-transfer.js"),
     include_str!("boot/2-crypto.js"),
     include_str!("boot/2-canvas.js"),
@@ -704,6 +707,8 @@ pub(crate) fn install(vm: &mut Vm) {
     vm.hooks.get_own = Some(collection::get_own);
     vm.hooks.set = Some(collection::set);
     vm.hooks.define = Some(frames::define);
+    vm.hooks.foreign = Some(|vm, o| frames::is_foreign(vm, o));
+    vm.hooks.denied = Some(frames::blocked);
     vm.hooks.realm_of = Some(frames::realm_of);
     vm.hooks.switched = Some(frames::switched);
     vm.hooks.delete = Some(collection::delete);
@@ -834,6 +839,7 @@ fn trace(vm: &Vm, realm: u32, out: &mut Vec<Value>) {
         trace_core(core, out);
     }
     let Some(shared) = shared else { return };
+    shared.frames.trace_foreign(realm, out);
     if realm != vm.realm {
         if let Some(nodes) = shared.js.faded.get(&realm) {
             nodes.iter().for_each(|n| out.extend(shared.js.wrappers[n.0 as usize].map(Value::Obj)));

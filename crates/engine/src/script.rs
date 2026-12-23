@@ -253,6 +253,7 @@ fn load(vm: &mut Vm, n: NodeId, ty: Type, url: Option<Url>, detached: bool) -> O
         return None;
     };
     let i = add(vm, Script { node: n, external: true, detached, state: State::Loading });
+    core(vm).lazy = detached;
     if ty == Type::Module {
         ask_for(vm, n);
         let m = want_module(vm, url, "");
@@ -950,6 +951,7 @@ fn step(vm: &mut Vm) -> bool {
             }
             Some(Step::Done) | None => {
                 js(vm).scripts.phase = Phase::Interactive;
+                js(vm).timers.reach(0);
                 checkpoint(vm);
                 changed_state(vm);
                 true
@@ -965,8 +967,10 @@ fn step(vm: &mut Vm) -> bool {
                 return true;
             }
             js(vm).scripts.phase = Phase::Loaded;
+            js(vm).timers.reach(1);
             fire_simple(vm, Target::Node(js::page(vm)), "DOMContentLoaded", true, false);
             checkpoint(vm);
+            js(vm).timers.reach(2);
             crate::interact::autofocus(vm);
             true
         }
@@ -982,7 +986,9 @@ fn step(vm: &mut Vm) -> bool {
                 return false;
             }
             js(vm).scripts.phase = Phase::Complete;
+            js(vm).timers.reach(3);
             changed_state(vm);
+            js(vm).timers.reach(4);
             if js::is_listened(vm, "load") {
                 let mark = vm.mark();
                 let e = js::new_event(vm, js::classes::EVENT, "load", false, false, &[]);
@@ -991,6 +997,8 @@ fn step(vm: &mut Vm) -> bool {
             }
             checkpoint(vm);
             js(vm).scripts.load_over = true;
+            js(vm).timers.reach(5);
+            js::frames::told(vm, "navigated", &[]);
             js::frames::completed(vm, true);
             if !js::frames::is_shown(vm) {
                 return true;

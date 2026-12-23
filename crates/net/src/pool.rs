@@ -169,17 +169,23 @@ impl Pool {
         let bare = host.trim_start_matches('[').trim_end_matches(']');
         // Names under localhost never leave this machine (RFC 6761).
         let bare = if bare.to_ascii_lowercase().ends_with(".localhost") { "localhost" } else { bare };
-        let mut tcp = dial((bare, *port).to_socket_addrs()?.collect())?;
+        let began = Instant::now();
+        crate::mark(|m| m.connect = Some((began, began)));
+        let mapped = crate::mapped(bare);
+        let bare_or = mapped.as_deref().unwrap_or(bare);
+        let mut tcp = dial((bare_or, *port).to_socket_addrs()?.collect())?;
         tcp.set_read_timeout(Some(CONNECT_TIMEOUT))?;
         tcp.set_write_timeout(Some(READ_TIMEOUT))?;
         tcp.set_nodelay(true)?;
         let stream = if *secure {
+            crate::mark(|m| m.secure = Some(Instant::now()));
             let name = ServerName::try_from(bare.to_string()).map_err(|_| Error::BadUrl)?;
             let config = if http1 { &self.tls1 } else { &self.tls };
             let mut c = rustls::ClientConnection::new(config.clone(), name).map_err(Error::Tls)?;
             while c.is_handshaking() {
                 c.complete_io(&mut tcp)?;
             }
+            crate::mark(|m| m.connect = Some((began, Instant::now())));
             if c.alpn_protocol() == Some(b"h2") {
                 return Ok(Lane::Shared(Session::start(tcp, Wire::Tls(Box::new(c)))?));
             }

@@ -34,7 +34,7 @@ pub fn run(o: &Options) -> Result<(), String> {
             last += 1;
             let load = LoadId(last);
             request.headers.push(("Accept".into(), crate::ui::ACCEPT.into()));
-            env.fetcher.send(Job { load, kind: Kind::Document, url: url.clone(), request });
+            env.fetcher.send(Job { load, kind: Kind::Document, url: url.clone(), request, initiator: None });
             let reply = loop {
                 let r = wait(&rx, deadline).ok_or("timed out waiting for the page")?;
                 if r.load == load {
@@ -151,6 +151,7 @@ impl Script {
             "down" => page.mouse_down(num(1), num(2), num(3) as i32, keys(4)),
             "up" => page.mouse_up(num(1), num(2), num(3) as i32, keys(4)),
             "wheel" => page.wheel(num(1), num(2), num(3), num(4), keys(5)),
+            "forget" => page.clear_cookies(),
             "report" => page.test_report(text(1)),
             "keydown" => drop(page.key_down(&key(), keys(4))),
             "keyup" => page.key_up(&key(), keys(4)),

@@ -74,7 +74,7 @@ DOMRect DOMRectReadOnly DOMStringList DataView Date DecompressionStream Disposab
 FileList FileReader FileReaderSync FinalizationRegistry Float16Array Float32Array Float64Array FontFace FontFaceSet FontFaceSetLoadEvent FormData Function Headers IDBCursor
 IDBCursorWithValue IDBDatabase IDBFactory IDBIndex IDBKeyRange IDBObjectStore IDBOpenDBRequest IDBRecord IDBRequest IDBTransaction IDBVersionChangeEvent
 ImageBitmap ImageBitmapRenderingContext ImageData Infinity Int16Array Int32Array Int8Array Intl Iterator JSON Lock LockManager Map Math MessageChannel
-MessageEvent MessagePort NaN NavigatorUAData NetworkInformation Notification Number Object Observable OffscreenCanvas OffscreenCanvasRenderingContext2D
+MessageEvent MessagePort NaN NavigatorUAData NetworkInformation Notification Number Object Observable Origin OffscreenCanvas OffscreenCanvasRenderingContext2D
 Origin Path2D Performance PerformanceEntry PerformanceMark PerformanceMeasure PerformanceObserver PerformanceObserverEntryList PerformanceResourceTiming
 PerformanceServerTiming PermissionStatus Permissions ProgressEvent Promise PromiseRejectionEvent Proxy QuotaExceededError RangeError
 ReadableByteStreamController ReadableStream ReadableStreamBYOBReader ReadableStreamBYOBRequest ReadableStreamDefaultController ReadableStreamDefaultReader
@@ -137,7 +137,7 @@ register('workerScope', (shared, module, name) => {
 
   delete XMLHttpRequest.prototype.responseXML;
   delete Performance.prototype.timing; delete Performance.prototype.navigation; delete Performance.prototype.eventCounts;
-  entryList.length = 0;
+  entries.navigation = [];
   N.reduce(IN_WORKERS, cls.prototype);
   Object.defineProperty(global, 'name', {
     get: { name() { return name; } }.name, enumerable: true, configurable: true,

@@ -30,6 +30,7 @@ Options:
   --disable-javascript          Do not run scripts
   --evaluate=CODE               Run a script in the loaded page, print the result
   --input-from-console          Let the page play a user: see `Script` in headless.rs
+  --host-resolver-rules=RULES   Look for hosts elsewhere, as with MAP *.test 127.0.0.1
   --until-console=TEXT          Stop once the page logs a message starting so
   --reftest                     Wait while the root element has the class reftest-wait
   --full-page                   Make the screenshot as tall as the page
@@ -116,6 +117,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
             "disable-javascript" => o.scripting = false,
             "evaluate" => o.evaluate.push(value.ok_or_else(bad)?.to_string()),
             "input-from-console" => o.input_from_console = true,
+            "host-resolver-rules" => rustium_net::map_hosts(value.ok_or_else(bad)?),
             "until-console" => o.until_console = Some(value.ok_or_else(bad)?.to_string()),
             "version" => return Ok(Command::Print(format!("Rustium {}\n", env!("CARGO_PKG_VERSION")))),
             "help" => return Ok(Command::Print(HELP.into())),

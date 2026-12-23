@@ -85,7 +85,7 @@ def run(page):
     """Returns the page, what the harness reported, and why there is no report."""
     origin = args.https if ".https." in page else args.http
     command = [args.exe, "--headless", "--enable-logging", "--window-size=800,600",
-               f"--timeout={args.timeout}", "--input-from-console", "--until-console=WPT:", origin + page]
+               f"--timeout={args.timeout}", "--input-from-console", "--until-console=WPT:", "--host-resolver-rules=MAP nonexistent.* ^NOTFOUND, MAP *.test 127.0.0.1, MAP *.localhost 127.0.0.1, MAP *not-localhost 127.0.0.1", origin + page]
     try:
         done = subprocess.run(command, capture_output=True, timeout=args.timeout / 1000 + 28)
     except subprocess.TimeoutExpired:

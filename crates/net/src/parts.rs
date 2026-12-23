@@ -75,7 +75,7 @@ impl<'a> Passer<'a> {
             _ => return false,
         };
         self.sink.begun.store(true, Ordering::Relaxed);
-        (self.sink.tell)(Part::Head(Response { url: self.url.clone(), status, headers: h.clone(), body: Vec::new(), referrer: None }));
+        (self.sink.tell)(Part::Head(Response { url: self.url.clone(), status, headers: h.clone(), body: Vec::new(), referrer: None, timing: None }));
         true
     }
     pub fn push(&mut self, b: &[u8]) -> Result<(), Error> {
@@ -83,6 +83,7 @@ impl<'a> Passer<'a> {
             return Err(Error::Io(io::ErrorKind::Interrupted.into()));
         }
         self.packed = true;
+        crate::mark(|m| m.encoded += b.len());
         let mut out = Vec::new();
         let ok = match &mut self.unpacker {
             Some(u) => u.push(b, &mut out).is_ok(),
@@ -92,6 +93,7 @@ impl<'a> Passer<'a> {
             }
         };
         for b in out {
+            crate::mark(|m| m.decoded += b.len());
             match &mut self.copy {
                 Some(c) if c.len() + b.len() <= MAX_COPY => c.extend_from_slice(&b),
                 c => *c = None,

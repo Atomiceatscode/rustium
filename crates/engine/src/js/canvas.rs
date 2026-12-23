@@ -173,7 +173,7 @@ fn image_source(vm: &mut Vm, v: Value) -> Res<Option<(Rc<Bitmap>, bool)>> {
                 }
                 return Ok(None);
             };
-            let clean = with_cors
+            let clean = with_cors && core_.images.get(src).is_none_or(|i| i.clean)
                 || core_.base.join(src).is_ok_and(|u| matches!(u.scheme.as_str(), "data" | "blob") || u.origin() == core_.origin);
             return Ok(Some((b, clean)));
         }

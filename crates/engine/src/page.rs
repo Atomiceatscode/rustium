@@ -77,6 +77,8 @@ impl Page {
         match &mut self.inner {
             Inner::Plain(_) => None,
             Inner::Web(vm) => {
+                // Nothing that ran before still holds on to values.
+                vm.release(0);
                 js::enter(vm);
                 Some(vm)
             }
@@ -400,6 +402,10 @@ impl Page {
         Some(r)
     }
 
+    /// Forgets all cookies.
+    pub fn clear_cookies(&mut self) {
+        self.env.fetcher.client.clear_cookies();
+    }
     /// Makes a report for those who observe them, as tests want.
     pub fn test_report(&mut self, message: &str) {
         let Some(vm) = self.vm() else { return };
@@ -430,6 +436,11 @@ pub(crate) fn deliver(vm: &mut Vm, reply: Reply) {
         Kind::Mail(id) => js::mail(vm, id),
         Kind::Worker(id) => js::worker_event(vm, id, reply.result),
         Kind::Media(id) => js::media_news(vm, id),
+        Kind::Timing => {
+            if let Ok(Payload::Timing(t)) = reply.result {
+                js::window::timed(vm, *t);
+            }
+        }
         Kind::Idb => {
             if let Ok(Payload::News(items)) = reply.result {
                 js::idb_news(vm, items);

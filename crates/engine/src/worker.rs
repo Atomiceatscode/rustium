@@ -149,8 +149,7 @@ pub(crate) fn start(s: Start) -> Result<Handle, String> {
 const STACK: usize = 64 << 20;
 
 fn load(s: &Start, ready: Option<Result<Response, String>>) -> Result<(Url, String, Rules), String> {
-    let site = if s.origin == s.url.origin() { "same-origin" } else { "cross-site" };
-    let headers = [("Accept", "*/*"), ("Sec-Fetch-Dest", if s.shared { "sharedworker" } else { "worker" }), ("Sec-Fetch-Mode", "same-origin"), ("Sec-Fetch-Site", site)];
+    let headers = [("Accept", "*/*"), ("Sec-Fetch-Dest", if s.shared { "sharedworker" } else { "worker" }), ("Sec-Fetch-Mode", "same-origin")];
     let request = Request {
         headers: headers.map(|(k, v)| (k.to_string(), v.to_string())).to_vec(),
         referrer: Some(s.referrer.clone()),
@@ -228,6 +227,7 @@ fn run(s: Start, kill: Arc<AtomicBool>, ready: Option<Result<Response, String>>,
     if s.module {
         root = Some(script::start_module(vm, &url, &code));
     } else {
+        vm.release(0);
         js::enter(vm);
         let this = Value::Obj(vm.global_this);
         match vm.compile_script(Vm::new_source(&code, &url.to_string(), 1)) {
@@ -303,6 +303,7 @@ fn run(s: Start, kill: Arc<AtomicBool>, ready: Option<Result<Response, String>>,
             if is_over(vm) {
                 break;
             }
+            vm.release(0);
             js::enter(vm);
             match r.kind {
                 Kind::Wake => {}

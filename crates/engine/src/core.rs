@@ -238,6 +238,9 @@ pub(crate) struct ImageState {
     pub loaded: Option<bool>,
     /// Elements that want to know when it is there.
     pub waiting: Vec<NodeId>,
+    pub cors: Cors,
+    /// Whether scripts may read it.
+    pub clean: bool,
 }
 
 /// A script or style sheet requested before the parser got to it.
@@ -318,6 +321,12 @@ pub struct Core {
     pub(crate) links: HashMap<NodeId, crate::ahead::Link>,
     pub(crate) waiting: Vec<crate::ahead::Waiting>,
     pub(crate) aside: Vec<Kind>,
+    /// The script that is asked for next has time, and when the document
+    /// before was told to go.
+    pub(crate) lazy: bool,
+    pub(crate) unloaded: Option<(std::time::Instant, std::time::Instant)>,
+    /// What the next requests are because of, if not of what they are for.
+    pub(crate) because: Option<&'static str>,
     /// The text that trusted code has given to scripts.
     pub(crate) trusted_text: HashMap<NodeId, String>,
     /// Requests of style sheets come from their own addresses.
@@ -433,6 +442,8 @@ pub struct Core {
     pub(crate) generation: u64,
     /// The address that `document.referrer` shows.
     pub(crate) referrer: String,
+    /// What `document.domain` was set to.
+    pub(crate) domain: Option<String>,
     pub(crate) pointer: crate::interact::Pointer,
     /// Set for the world of a worker.
     pub(crate) worker: Option<Box<crate::worker::Side>>,
@@ -470,6 +481,9 @@ impl Core {
             links: HashMap::new(),
             waiting: Vec::new(),
             aside: Vec::new(),
+            because: None,
+            lazy: false,
+            unloaded: None,
             trusted_text: HashMap::new(),
             sheet_policy: Default::default(),
             line: (0, 0),
@@ -544,12 +558,14 @@ impl Core {
             rects: RefCell::new(None),
             generation: 0,
             referrer: String::new(),
+            domain: None,
             pointer: Default::default(),
             worker: None,
         };
         if scripting && !markup.is_xml() {
             c.preload(&markup.text);
         }
+        c.set_clock();
         c
     }
 
@@ -620,14 +636,17 @@ impl Core {
             if let Some(url) = link.filter(|l| !l.trim().is_empty() && media).and_then(|l| Url::parse_encoding(l, Some(&base), encode.as_ref().map(|e| e as _)).ok()) {
                 let cors = e.attr("crossorigin");
                 let module = rel() == "modulepreload" || e.attr("type").is_some_and(|t| t.trim().eq_ignore_ascii_case("module"));
-                wanted.push((url, if module { Cors::of_module(cors) } else { Cors::from_attr(cors) }));
+                wanted.push((url, if module { Cors::of_module(cors) } else { Cors::from_attr(cors) }, e.name == "script", module));
             }
         }
-        for (url, cors) in wanted {
+        for (url, cors, script, module) in wanted {
             let key = url.to_string();
             if matches!(url.scheme.as_str(), "http" | "https") && !self.preloads.contains_key(&key) {
                 self.preloads.insert(key.clone(), Preload::Pending(Vec::new()));
+                self.because = Some(if script { "script" } else { "link" });
+                self.asker.what = Some(if script || module { Use::Script } else { Use::Style });
                 self.request_as(Kind::Preload(key), url, "*/*", cors);
+                self.because = None;
             }
         }
     }
@@ -652,6 +671,11 @@ impl Core {
     /// The address that requests of this document come from.
     pub(crate) fn source_url(&self) -> Url {
         self.creator.clone().filter(|_| self.url.scheme == "about" && self.url.pathname() == "srcdoc").unwrap_or_else(|| self.url.clone())
+    }
+    /// Who requests come from, if the address does not tell.
+    pub(crate) fn initiator(&self) -> Option<Url> {
+        let plain = matches!(self.url.scheme.as_str(), "http" | "https" | "file");
+        (!plain).then(|| Url::parse(&self.origin).or_else(|_| Url::parse("data:,")).ok()).flatten()
     }
     /// How much requests tell about the document.
     pub(crate) fn referral(&self) -> ReferrerPolicy {
@@ -688,6 +712,13 @@ impl Core {
         let at = at.or(self.at.take());
         let new = std::mem::take(&mut *self.violations.lock().unwrap_or_else(|e| e.into_inner()));
         self.tasks.extend(new.into_iter().map(|v| Task::Violation(Box::new(v), at.clone())));
+    }
+    /// Lets the time of the page begin with the request for it.
+    pub(crate) fn set_clock(&mut self) {
+        if let Some((t, ..)) = &self.rules.timing {
+            self.js.timers.start = t.start;
+        }
+        self.js.timers.reach(6);
     }
     /// Notes that what a script contains now is what it should.
     pub(crate) fn trust_text(&mut self, n: NodeId) {
@@ -795,6 +826,33 @@ impl Core {
             Kind::Preload(_) => asker.what,
             _ => None,
         };
+        let because = self.because.or_else(|| Some(match &kind {
+            Kind::Sheet(slot) if self.slots[*slot].owner.is_some() => "link",
+            Kind::Image(_) => match self.doc.element(asker.node?)?.name.as_str() {
+                "img" => "img",
+                "input" => "input",
+                "image" => "image",
+                "video" => "video",
+                "object" => "object",
+                "embed" => "embed",
+                "link" => "link",
+                _ => "other",
+            },
+            Kind::Script(_) => "script",
+            Kind::Preload(_) => "link",
+            Kind::External(_) => "use",
+            _ => return None,
+        })).unwrap_or("css");
+        let dest = match (&kind, what) {
+            (Kind::Font(_), _) | (_, Some(Use::Font)) => "font",
+            (Kind::Image(_) | Kind::External(_), _) => "image",
+            (Kind::Preload(k), None) if k.starts_with("prefetch:") => "empty",
+            (_, Some(Use::Style)) => "style",
+            (_, Some(Use::Script)) => "script",
+            (_, Some(Use::Media)) => "video",
+            _ => "empty",
+        };
+        let by_cors = cors != Cors::No || matches!(kind, Kind::Font(_));
         asker.node = None;
         if what.is_some_and(|w| !self.may_use(w, &url, &url, &asker)) {
             return false;
@@ -814,6 +872,11 @@ impl Core {
         };
         let from = from.cloned();
         self.pending += 1;
+        let blocking = match &kind {
+            Kind::Sheet(_) => self.parser.is_some(),
+            Kind::Script(_) => self.parser.is_some() && self.js.scripts.by_parser && !self.lazy,
+            _ => false,
+        };
         if matches!(kind, Kind::Sheet(_) | Kind::Script(_)) {
             match self.preloads.get_mut(&url.to_string()) {
                 Some(Preload::Pending(waiting)) => {
@@ -833,10 +896,14 @@ impl Core {
         let mut request = Request {
             headers: vec![("Accept".into(), accept.into())],
             referrer: Some(from.as_ref().map_or_else(|| self.source_url(), |f| f.0.clone())),
+            initiator: self.initiator(),
             policy: policy.or(from.map(|f| f.1)).unwrap_or(self.referral()),
             guard: what.and_then(|w| self.guard(w, &url, &asker)),
             ..Default::default()
         };
+        for (k, v) in [("Sec-Fetch-Dest", dest), ("Sec-Fetch-Mode", if by_cors { "cors" } else { "no-cors" })] {
+            request.headers.push((k.into(), v.into()));
+        }
         let other = url.origin() != self.origin;
         if cors != Cors::No && other && matches!(url.scheme.as_str(), "http" | "https") {
             request.headers.push(("Origin".into(), self.origin_text().into()));
@@ -845,18 +912,22 @@ impl Core {
             request.headers.push(("Sec-Purpose".into(), "prefetch".into()));
         }
         request.anonymous = cors == Cors::Omit || cors == Cors::SameOrigin && other;
-        self.env.fetcher.send(Job { load: self.load, kind, url, request });
+        self.env.fetcher.send(Job { load: self.load, kind, url, request, initiator: Some((because, by_cors, blocking)) });
         true
     }
 
     pub(crate) fn request_image(&mut self, key: &str, density: f32) {
-        if key.is_empty() || self.images.contains_key(key) {
+        let cors = Cors::from_attr(self.asker.node.and_then(|n| self.doc.attr(n, "crossorigin")));
+        // One that nobody may read is of no use for those who want to.
+        let known = self.images.get(key).is_some_and(|i| cors == Cors::No || i.cors == cors || i.clean);
+        if key.is_empty() || known {
             self.promote(&Kind::Image(key.to_string()));
             return;
         }
-        self.images.insert(key.to_string(), ImageState { density, ..Default::default() });
+        let waiting = self.images.remove(key).map(|i| i.waiting).unwrap_or_default();
+        self.images.insert(key.to_string(), ImageState { density, cors, waiting, ..Default::default() });
         let accept = "image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8";
-        let sent = self.resolve(key).is_ok_and(|url| self.request(Kind::Image(key.to_string()), url, accept));
+        let sent = self.resolve(key).is_ok_and(|url| self.request_as(Kind::Image(key.to_string()), url, accept, cors));
         if !sent {
             self.image_done(key, false);
         }
@@ -1079,7 +1150,16 @@ impl Core {
                 }
                 self.settle_sheet(slot, ok);
             }
-            (Kind::Image(key), Ok(Payload::Image(mut b))) => {
+            (Kind::Image(key), Ok(Payload::Image(mut b, r))) => {
+                let cors = self.images.get(&key).map_or(Cors::No, |i| i.cors);
+                let clean = r.url.origin() == self.origin || !matches!(r.url.scheme.as_str(), "http" | "https") || cors != Cors::No && self.may_read(&r, cors);
+                if cors != Cors::No && !clean {
+                    self.log("error", &format!("Access to image at '{}' from origin '{}' has been blocked by CORS policy.", r.url, self.origin_text()));
+                    return self.image_done(&key, false);
+                }
+                if let Some(i) = self.images.get_mut(&key) {
+                    i.clean = clean;
+                }
                 let density = self.images.get(&key).map_or(1.0, |i| i.density);
                 b.size = (b.size.0 / density, b.size.1 / density);
                 self.res.add_image(&key, b);

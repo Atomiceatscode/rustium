@@ -24,8 +24,12 @@ struct Timer {
 }
 
 /// Work that waits for its time.
+/// When a page got to its stages: interactive, before and after
+/// `DOMContentLoaded`, complete, before and after `load`, and its beginning.
+pub(crate) type Stages = [f64; 7];
 pub(crate) struct Timers {
-    start: Instant,
+    pub start: Instant,
+    pub stages: Stages,
     list: Vec<Timer>,
     next: u32,
     depth: u8,
@@ -44,6 +48,7 @@ impl Default for Timers {
         let now = Instant::now();
         Timers {
             start: now,
+            stages: Stages::default(),
             list: Vec::new(),
             next: 1,
             depth: 0,
@@ -70,6 +75,10 @@ impl Timers {
             out.extend(&t.args);
         }
         out.extend(self.frames.iter().chain(&self.idle).map(|f| f.1));
+    }
+    /// Notes that the page has got to a stage.
+    pub fn reach(&mut self, stage: usize) {
+        self.stages[stage] = self.now();
     }
     pub fn now(&self) -> f64 {
         // Browsers show a tenth of a millisecond to pages that share their process.
@@ -496,7 +505,7 @@ fn fetch(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
         return Ok(Value::Num(id as f64));
     }
     let core_ = core(vm);
-    core_.env.fetcher.send(Send { load: core_.load, kind: Load::Fetch(id), url, request });
+    core_.env.fetcher.send(Send { load: core_.load, kind: Load::Fetch(id), url, request, initiator: None });
     Ok(Value::Num(id as f64))
 }
 /// Like `fetch`, but waits for the answer and returns a list of what the
@@ -593,13 +602,24 @@ fn request_arg(vm: &mut Vm, args: &[Value]) -> Res<(Url, Request)> {
             s => referrer = Url::parse(&s).ok().or(referrer),
         }
     }
+    let mut crossed = rustium_net::Crossed::default();
+    if arg(args, 9).as_obj().is_some() {
+        for u in vm.array_like(arg(args, 9))? {
+            let u = vm.to_text(u)?;
+            if let (Some(from), Ok(u)) = (core(vm).initiator().or(referrer.clone()), Url::parse(&u)) {
+                crossed = crossed.max(rustium_net::Crossed::between(&from, &u));
+            }
+        }
+    }
     let request = Request {
         method,
         headers,
         body,
         referrer,
+        initiator: core(vm).initiator(),
         policy,
         guard: None,
+        crossed,
         anonymous: flags & 1 != 0,
         keep_redirects: flags & 2 != 0,
         sink: None,
@@ -642,6 +662,10 @@ pub(crate) fn fetched(vm: &mut Vm, id: u32, result: Result<crate::fetcher::Paylo
             l
         }
         Ok(Payload::Part(Part::Bytes(b))) => vec![Value::Null, Value::Obj(vm.new_buffer(b))],
+        Ok(Payload::Response(r)) if begun => {
+            note_timing(vm, &r);
+            vec![Value::Null, Value::Null]
+        }
         Ok(_) if begun => vec![Value::Null, Value::Null],
         r => answer(vm, r),
     };
@@ -652,9 +676,11 @@ pub(crate) fn fetched(vm: &mut Vm, id: u32, result: Result<crate::fetcher::Paylo
 fn answer(vm: &mut Vm, result: Result<crate::fetcher::Payload, String>) -> Vec<Value> {
     let l = match result {
         Ok(crate::fetcher::Payload::Response(r)) => {
+            note_timing(vm, &r);
             let url = vm.new_str(r.url.to_string());
             vm.keep(url);
-            let headers = r.headers.0.into_iter().flat_map(|(k, v)| [k, v]).collect();
+            let from = r.referrer.map(|f| (":referrer".to_string(), f));
+            let headers = r.headers.0.into_iter().chain(from).flat_map(|(k, v)| [k, v]).collect();
             let headers = strings(vm, headers);
             vm.keep(headers);
             let body = Value::Obj(vm.new_buffer(r.body));
@@ -667,6 +693,61 @@ fn answer(vm: &mut Vm, result: Result<crate::fetcher::Payload, String>) -> Vec<V
     l
 }
 
+/// Keeps how a response came about for the script that asked for it.
+fn note_timing(vm: &mut Vm, r: &rustium_net::Response) {
+    js(vm).timing = r.timing.clone().map(|t| (t, r.status, r.content_type().to_string()));
+}
+/// The numbers of a request, then its type, protocol, and the addresses with
+/// what they allow.
+fn times(vm: &mut Vm, (t, status, ty): (Box<rustium_net::Timing>, u16, String)) -> Value {
+    let zero = js(vm).timers.start;
+    let at = |i: std::time::Instant| i.saturating_duration_since(zero).as_secs_f64() * 1000.0;
+    let m = t.marks;
+    let fetch = at(t.fetch);
+    let (c0, c1) = m.connect.map_or((fetch, fetch), |c| (at(c.0), at(c.1)));
+    let request = m.request.map_or(fetch, at);
+    let end = at(t.end);
+    let response = m.response.map_or(if m.cached { fetch } else { end }, at);
+    let secure = m.secure.map_or(0.0, at);
+    let list = [at(t.start), fetch, c0, c1, secure, request, response, end, m.encoded as f64, m.decoded as f64, m.cached as u8 as f64, status as f64];
+    let mut out: Vec<Value> = list.into_iter().map(Value::Num).collect();
+    let mark = vm.mark();
+    let mut words = vec![ty, m.protocol.to_string(), t.coding.clone(), t.server.clone()];
+    for (u, allowed) in t.hops {
+        words.extend([u.origin(), allowed.unwrap_or_default()]);
+    }
+    for w in words {
+        let w = vm.new_str(w);
+        vm.keep(w);
+        out.push(w);
+    }
+    let l = Value::Obj(vm.new_array(out));
+    vm.release(mark);
+    l
+}
+/// Puts a request among the resources of the page.
+pub(crate) fn timed(vm: &mut Vm, t: crate::fetcher::Timed) {
+    if !core(vm).scripting {
+        return;
+    }
+    let mark = vm.mark();
+    let zero = js(vm).timers.start;
+    let at = |i: std::time::Instant| Value::Num(i.saturating_duration_since(zero).as_secs_f64() * 1000.0);
+    let (start, end) = (at(t.start), at(t.end));
+    let name = vm.new_str(t.url.to_string());
+    vm.keep(name);
+    let initiator = vm.new_str(t.initiator);
+    vm.keep(initiator);
+    let list = match t.rest {
+        Some(r) => times(vm, r),
+        None => Value::Null,
+    };
+    vm.keep(list);
+    if let Err(e) = hosted(vm, "loaded", &[name, initiator, Value::Bool(t.cors), start, end, list, Value::Bool(t.blocking)]) {
+        report(vm, e);
+    }
+    vm.release(mark);
+}
 fn open_socket(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     let url = url_arg(vm, args, 0)?;
     let list = vm.array_like(arg(args, 1))?;
@@ -1010,6 +1091,31 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             core.env.fetcher.client.set_script_cookie(&core.url, &s);
             Ok(Value::Undefined)
         }),
+        // The stages of the page, the kind of navigation, when the page before
+        // was told to go, and what `timing` tells about its response.
+        M::Fn("navTiming", 0, |vm, _, _| {
+            if core(vm).worker.is_some() {
+                return Ok(Value::Null);
+            }
+            let stages = js(vm).timers.stages;
+            let stages = Value::Obj(vm.new_array(stages.into_iter().map(Value::Num).collect()));
+            vm.keep(stages);
+            let kind = frames::kind(vm);
+            let kind = vm.new_str(kind);
+            vm.keep(kind);
+            let zero = js(vm).timers.start;
+            let unload = core(vm).unloaded.map(|u| [u.0, u.1].map(|i| Value::Num(i.saturating_duration_since(zero).as_secs_f64() * 1000.0)));
+            let unload = unload.map_or(Value::Null, |u| Value::Obj(vm.new_array(u.to_vec())));
+            vm.keep(unload);
+            let t = core(vm).rules.timing.clone();
+            let t = t.map_or(Value::Null, |t| times(vm, t));
+            Ok(Value::Obj(vm.new_array(vec![stages, kind, unload, t])))
+        }),
+        // How the last response came about.
+        M::Fn("timing", 0, |vm, _, _| Ok(match js(vm).timing.take() {
+            Some(t) => times(vm, t),
+            None => Value::Null,
+        })),
         // The `Reporting-Endpoints` header and what its addresses are
         // relative to.
         M::Fn("endpoints", 0, |vm, _, _| {
@@ -1267,6 +1373,17 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             Ok(Value::Bool(fire_simple(vm, t, &kind, bubbles, cancelable)))
         }),
         // Gives an object the attributes for event handlers.
+        M::Fn("isPage", 0, |vm, _, _| Ok(Value::Bool(core(vm).worker.is_none()))),
+        // Whether anyone listens to a target.
+        M::Fn("isHeard", 1, |vm, _, args| {
+            let Some(o) = arg(args, 0).as_obj() else { return Ok(Value::Bool(false)) };
+            Ok(Value::Bool(event::is_heard(vm, o)))
+        }),
+        M::Fn("isIntact", 2, |vm, _, args| {
+            let expected = text(vm, args, 0)?;
+            let data = vm.view_bytes(arg(args, 1)).unwrap_or_default();
+            Ok(Value::Bool(crate::policy::is_intact(&expected, &data)))
+        }),
         M::Fn("handlers", 2, |vm, _, args| {
             let Some(o) = arg(args, 0).as_obj() else { return Ok(Value::Undefined) };
             for v in vm.array_like(arg(args, 1))? {

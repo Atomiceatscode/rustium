@@ -778,6 +778,7 @@ pub(crate) fn send_form(vm: &mut Vm, form: NodeId, submitter: Option<NodeId>) {
     }
     request.guard = core_.guard(Use::FormAction, &url, &Asker::default());
     request.referrer = Some(core_.source_url());
+    request.initiator = core_.initiator();
     request.policy = core_.referral();
     let mut reason = std::mem::take(&mut core_.frames.reason);
     (reason.source, reason.form) = (submitter.or(Some(form)), request.method == "POST");

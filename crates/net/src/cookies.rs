@@ -67,6 +67,10 @@ fn is_suffix(domain: &str) -> bool {
     !domain.contains('.') || SUFFIXES.contains(&format!(" {domain} "))
 }
 
+/// Whether a page may give up a part of its host for its origin.
+pub fn may_relax(host: &str, to: &str) -> bool {
+    host == to || !is_suffix(to) && host.strip_suffix(to).is_some_and(|p| p.ends_with('.')) && host.parse::<std::net::Ipv4Addr>().is_err()
+}
 /// The part of a host that one owner has: `example.co.uk` for all hosts below.
 fn registrable(url: &Url) -> String {
     let host = url.host_str();
@@ -126,6 +130,9 @@ const SPACE: [char; 2] = [' ', '\t'];
 
 impl Jar {
     /// Takes one `Set-Cookie` header, or what a script gives.
+    pub fn clear(&mut self) {
+        self.cookies.clear();
+    }
     pub fn store(&mut self, url: &Url, header: &str, from: From) {
         self.store_at(url, header, from, SystemTime::now());
     }
@@ -154,7 +161,7 @@ impl Jar {
             made: now,
             used: self.clock,
         };
-        let (mut max_age, mut domain) = (None, String::new());
+        let (mut max_age, mut domain, mut rooted) = (None, String::new(), false);
         for p in parts {
             let (k, v) = p.split_once('=').unwrap_or((p, ""));
             let v = v.trim_matches(SPACE);
@@ -164,7 +171,10 @@ impl Jar {
             // The last of several counts.
             match k.trim_matches(SPACE).to_ascii_lowercase().as_str() {
                 "domain" => domain = v.strip_prefix('.').unwrap_or(v).to_ascii_lowercase(),
-                "path" => c.path = if v.starts_with('/') { v.into() } else { default_path(url) },
+                "path" => {
+                    rooted = v == "/";
+                    c.path = if v.starts_with('/') { v.into() } else { default_path(url) };
+                }
                 "secure" => c.secure = true,
                 "httponly" => c.hidden = true,
                 "max-age" => {
@@ -215,7 +225,7 @@ impl Jar {
         let is_http = label.starts_with("__http-") || label.starts_with("__host-http-");
         let marked = is_host || is_http || label.starts_with("__secure-");
         if marked && (c.name.is_empty() || !c.secure)
-            || is_host && (!c.host_only || c.path != "/" || !domain.is_empty())
+            || is_host && (!c.host_only || !rooted || !domain.is_empty())
             || is_http && (!c.hidden || from == From::Script)
         {
             return;

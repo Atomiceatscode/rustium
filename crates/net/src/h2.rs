@@ -684,6 +684,7 @@ impl Session {
         if st.heard.elapsed() > PAUSE && st.streams.is_empty() {
             self.probe(&mut st, Duration::from_secs(5));
         }
+        crate::mark(|m| (m.request, m.response, m.protocol) = (Some(Instant::now()), None, "h2"));
         let id = st.next;
         st.next += 2;
         st.leaving = st.next > MAX_ID - 2;
@@ -718,6 +719,9 @@ impl Session {
             let max_frame = st.max_frame;
             let (window, full, over) = (st.window, st.out.len() >= MAX_QUEUE, st.end.is_some());
             let Some(s) = st.streams.get_mut(&id) else { return Err(timeout()) };
+            if s.status != 0 {
+                crate::mark(|m| m.response = m.response.or(Some(Instant::now())));
+            }
             if s.done || s.failed.is_some() || over {
                 break;
             }

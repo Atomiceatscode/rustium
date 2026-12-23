@@ -351,6 +351,9 @@ impl Vm {
             _ => {}
         }
         let obj = &self.heap.objs[o.i()];
+        if self.is_foreign(o) {
+            return Ok(out);
+        }
         let mixed = !out.is_empty();
         out.extend(obj.elem_keys().into_iter().map(PropKey::Index));
         if mixed && matches!(obj.kind, Kind::Arguments { .. }) {
@@ -599,14 +602,20 @@ impl Vm {
         if matches!(self.heap[o].kind, Kind::Proxy { .. }) {
             return self.proxy_get_proto(o);
         }
+        if self.is_foreign(o) {
+            return Ok(None);
+        }
         Ok(self.proto_of(o))
+    }
+    fn is_foreign(&self, o: ObjId) -> bool {
+        self.heap[o].locked && matches!(self.heap[o].kind, Kind::Host(_)) && self.hooks.foreign.is_some_and(|f| f(self, o))
     }
 
     pub fn set_proto(&mut self, o: ObjId, proto: Option<ObjId>) -> Res<bool> {
         if matches!(self.heap[o].kind, Kind::Proxy { .. }) {
             return self.proxy_set_proto(o, proto);
         }
-        if self.proto_of(o) == proto {
+        if self.get_proto(o)? == proto {
             return Ok(true);
         }
         if !self.heap[o].extensible || self.heap[o].locked || self.immutable_proto == Some(o) || matches!(self.heap[o].kind, Kind::Module(_)) {
@@ -705,7 +714,11 @@ impl Vm {
             Ok(None) => return Ok(Value::Undefined),
             Ok(Some((_, p))) if !p.is_accessor() => p.value,
             Ok(Some((_, p))) => match self.accessor_parts(p.value).0 {
-                Value::Undefined => return Ok(Value::Undefined),
+                Value::Undefined => {
+                    // Those of other origins do not even tell that.
+                    let denied = self.hooks.denied.filter(|_| self.is_foreign(o));
+                    return denied.map_or(Ok(Value::Undefined), |f| Err(f(self)));
+                }
                 f => self.call(f, receiver, &[])?,
             },
             Err(proxy) => self.proxy_get(proxy, key, receiver)?,

@@ -9,6 +9,7 @@ pub mod blobs;
 mod cache;
 pub mod coding;
 mod cookies;
+pub use cookies::{may_relax, same_site};
 pub mod data;
 mod h2;
 mod hpack;
@@ -32,7 +33,7 @@ use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Rustium/0.1";
 
@@ -129,6 +130,67 @@ pub struct Response {
     pub body: Vec<u8>,
     /// What the last request told about where it came from.
     pub referrer: Option<String>,
+    pub timing: Option<Box<Timing>>,
+}
+
+/// When the parts of the last request of a chain happened.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Marks {
+    /// The new connection, if there was one, and its encryption.
+    pub connect: Option<(Instant, Instant)>,
+    pub secure: Option<Instant>,
+    pub request: Option<Instant>,
+    pub response: Option<Instant>,
+    /// The name of the version of HTTP.
+    pub protocol: &'static str,
+    /// The size of the body as it came, and unpacked.
+    pub encoded: usize,
+    pub decoded: usize,
+    pub cached: bool,
+}
+/// How a response came about.
+#[derive(Clone, Debug)]
+pub struct Timing {
+    pub start: Instant,
+    /// When the last request of the chain began.
+    pub fetch: Instant,
+    pub end: Instant,
+    pub marks: Marks,
+    /// The addresses of the chain, with their `Timing-Allow-Origin`.
+    pub hops: Vec<(Url, Option<String>)>,
+    /// `Content-Encoding` and `Server-Timing`.
+    pub coding: String,
+    pub server: String,
+}
+static RULES: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+/// Sets which hosts are looked for under other names: `MAP pattern name`,
+/// set apart by commas. A pattern can have a star. Works once.
+pub fn map_hosts(rules: &str) {
+    let rule = |r: &str| {
+        let mut words = r.split_ascii_whitespace();
+        words.next().filter(|w| w.eq_ignore_ascii_case("map"))?;
+        Some((words.next()?.to_ascii_lowercase(), words.next()?.to_string()))
+    };
+    let _ = RULES.set(rules.split(',').filter_map(rule).collect());
+}
+pub(crate) fn mapped(host: &str) -> Option<String> {
+    let host = host.to_ascii_lowercase();
+    let fits = |p: &str| match p.split_once('*') {
+        Some((a, b)) => host.len() >= a.len() + b.len() && host.starts_with(a) && host.ends_with(b),
+        None => p == host,
+    };
+    RULES.get()?.iter().find(|r| fits(&r.0)).map(|r| r.1.clone())
+}
+thread_local! {
+    static MARKS: std::cell::Cell<Marks> = const { std::cell::Cell::new(Marks { connect: None, secure: None, request: None, response: None, protocol: "", encoded: 0, decoded: 0, cached: false }) };
+}
+/// Notes something about the request that this thread is making.
+pub(crate) fn mark(f: impl FnOnce(&mut Marks)) {
+    MARKS.with(|m| {
+        let mut new = m.get();
+        f(&mut new);
+        m.set(new);
+    });
 }
 
 impl Response {
@@ -137,7 +199,7 @@ impl Response {
     }
     fn local(url: &Url, content_type: &str, body: Vec<u8>) -> Self {
         let headers = Headers(vec![("Content-Type".into(), content_type.into())]);
-        Response { url: url.clone(), status: 200, headers, body, referrer: None }
+        Response { url: url.clone(), status: 200, headers, body, referrer: None, timing: None }
     }
 }
 
@@ -192,12 +254,16 @@ pub struct Request {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub referrer: Option<Url>,
+    /// Who asks, if that is not the address of `referrer`.
+    pub initiator: Option<Url>,
     /// How much of it is sent. Redirects can change it.
     pub policy: ReferrerPolicy,
     /// Asked before each redirect is followed.
     pub guard: Option<Guard>,
     /// Neither sends cookies nor keeps the ones that come back.
     pub anonymous: bool,
+    /// It has gone through another origin, or another site.
+    pub crossed: Crossed,
     /// Redirects are returned as they are instead of being followed.
     pub keep_redirects: bool,
     pub cache: CacheMode,
@@ -208,6 +274,26 @@ pub struct Request {
     pub sink: Option<parts::Sink>,
 }
 
+/// How far the addresses of a request are from where it comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Crossed {
+    #[default]
+    No,
+    Origin,
+    Site,
+}
+impl Crossed {
+    pub fn between(from: &Url, to: &Url) -> Crossed {
+        if !cookies::same_site(from, to) {
+            Crossed::Site
+        } else if origin(from).ok() != origin(to).ok() {
+            Crossed::Origin
+        } else {
+            Crossed::No
+        }
+    }
+}
+
 type Fields = Vec<(String, String)>;
 type Origin = (bool, String, u16);
 
@@ -215,6 +301,8 @@ pub struct Client {
     pool: Pool,
     cookies: Mutex<Jar>,
     cache: Mutex<Cache>,
+    /// What the sites that ask who we are were told.
+    logins: Mutex<Vec<(Origin, String, String)>>,
     hsts: Mutex<Hsts>,
 }
 
@@ -288,12 +376,15 @@ impl Client {
             .with_root_certificates(roots)
             .with_no_client_auth();
         tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-        Client { pool: Pool::new(tls), cookies: Mutex::default(), cache: Mutex::default(), hsts: Mutex::default() }
+        Client { pool: Pool::new(tls), cookies: Mutex::default(), cache: Mutex::default(), logins: Mutex::default(), hsts: Mutex::default() }
     }
 
     /// What `document.cookie` shows for a page.
     pub fn script_cookies(&self, url: &Url) -> String {
         lock(&self.cookies).header(url, From::Script).unwrap_or_default()
+    }
+    pub fn clear_cookies(&self) {
+        lock(&self.cookies).clear();
     }
     /// Sets a cookie from a script.
     pub fn set_script_cookie(&self, url: &Url, cookie: &str) {
@@ -311,7 +402,11 @@ impl Client {
         if request.method.is_empty() {
             request.method = "GET".into();
         }
+        let start = Instant::now();
+        let mut hops = Vec::new();
         for _ in 0..=MAX_REDIRECTS {
+            mark(|m| *m = Marks::default());
+            let began = Instant::now();
             lock(&self.hsts).upgrade(&mut url, SystemTime::now());
             match url.scheme.as_str() {
                 "http" | "https" => {}
@@ -324,13 +419,18 @@ impl Client {
                 "about" => return Ok(Response::local(&url, "text/html;charset=utf-8", Vec::new())),
                 s => return Err(Error::UnsupportedScheme(s.to_string())),
             }
-            let mut r = self.exchange(&url, &request)?;
+            if let Some(from) = request.initiator.as_ref().or(request.referrer.as_ref()) {
+                request.crossed = request.crossed.max(Crossed::between(from, &url));
+            }
+            let mut r = self.exchange_as(&url, &request)?;
+            hops.push((url.clone(), r.headers.all("timing-allow-origin")));
             r.referrer = request.referrer.as_ref().and_then(|from| referrer(from, &url, request.policy));
             let location = match r.status {
                 301 | 302 | 303 | 307 | 308 => r.headers.get("location"),
                 _ => None,
             };
             let Some(location) = location.filter(|_| !request.keep_redirects) else {
+                r.timing = Some(Box::new(Timing { start, fetch: began, end: Instant::now(), marks: MARKS.with(|m| m.get()), hops, coding: r.headers.all("content-encoding").unwrap_or_default(), server: r.headers.all("server-timing").unwrap_or_default() }));
                 return Ok(r);
             };
             // Header bytes outside ASCII are read as UTF-8 where possible.
@@ -342,7 +442,10 @@ impl Client {
                 next.fragment = url.fragment.clone();
             }
             let is_post = request.method == "POST";
-            if (r.status == 303 && request.method != "HEAD") || (matches!(r.status, 301 | 302) && is_post) {
+            // What was sent is all that the next one can know.
+            let from = r.referrer.as_deref().and_then(|f| Url::parse(f).ok());
+            let mute = from.is_none() && request.referrer.is_some();
+            if (r.status == 303 && !matches!(request.method.as_str(), "GET" | "HEAD")) || (matches!(r.status, 301 | 302) && is_post) {
                 request.method = "GET".into();
                 request.body.clear();
                 request.headers.retain(|h| !h.0.to_ascii_lowercase().starts_with("content-"));
@@ -353,12 +456,53 @@ impl Client {
             if let Some(p) = r.headers.all("referrer-policy").and_then(|p| ReferrerPolicy::from_header(&p)) {
                 request.policy = p;
             }
+            match from {
+                Some(f) => request.referrer = Some(f),
+                None if mute => request.policy = ReferrerPolicy::NoReferrer,
+                None => {}
+            }
             if request.guard.as_ref().is_some_and(|g| !(g.0)(&next)) {
                 return Err(Error::Blocked);
             }
             url = next;
         }
         Err(Error::TooManyRedirects)
+    }
+
+    /// One request and response with the name and password of the address, or
+    /// those that the site got before.
+    fn exchange_as(&self, url: &Url, request: &Request) -> Result<Response, Error> {
+        let given = request.headers.iter().any(|h| h.0.eq_ignore_ascii_case("authorization"));
+        if request.anonymous || given {
+            return self.exchange(url, request);
+        }
+        let place = origin(url)?;
+        let target = url.request_target();
+        let folder = target.split('?').next().and_then(|p| p.rsplit_once('/')).map_or("", |p| p.0).to_string() + "/";
+        let own = (!url.username.is_empty() || !url.password.is_empty()).then(|| {
+            let plain = |s: &str| rustium_url::percent_decode(s.as_bytes());
+            format!("Basic {}", socket::base64(&[plain(&url.username), plain(&url.password)].join(&b':')))
+        });
+        let known = || lock(&self.logins).iter().find(|l| l.0 == place && folder.starts_with(&l.1)).map(|l| l.2.clone());
+        let with = |login: &str| {
+            let mut request = request.clone();
+            request.headers.push(("Authorization".into(), login.into()));
+            self.exchange(url, &request)
+        };
+        let first = known();
+        let r = match &first {
+            Some(l) if own.as_ref().is_none_or(|o| o == l) => with(l)?,
+            _ => self.exchange(url, request)?,
+        };
+        let asks = r.status == 401 && r.headers.all("www-authenticate").is_some_and(|a| a.to_ascii_lowercase().contains("basic"));
+        let Some(own) = own.filter(|o| asks && first.as_ref() != Some(o)) else { return Ok(r) };
+        let r = with(&own)?;
+        if r.status != 401 {
+            let mut logins = lock(&self.logins);
+            logins.retain(|l| l.0 != place || l.1 != folder);
+            logins.push((place, folder, own));
+        }
+        Ok(r)
     }
 
     /// One request and response, without following redirects. The body comes
@@ -384,12 +528,19 @@ impl Client {
             CacheMode::NoCache => add("Cache-Control", "max-age=0"),
             _ => {}
         }
-        let make = |(status, headers, body)| Response { url: url.clone(), status, headers, body, referrer: None };
+        let make = |(status, headers, body)| Response { url: url.clone(), status, headers, body, referrer: None, timing: None };
         let asked = SystemTime::now();
         let found = if is_get { lock(&self.cache).find(url, request.anonymous, &fields, mode, asked) } else { Found::Nothing };
         let mut stale = None;
         match found {
-            Found::Fresh(e) => return Ok(make((e.status, e.headers.clone(), e.body.clone()))),
+            Found::Fresh(e) => {
+                mark(|m| {
+                    m.cached = true;
+                    m.decoded = e.body.len();
+                    m.encoded = e.headers.get("content-length").filter(|_| e.headers.get("content-encoding").is_some()).and_then(|l| l.trim().parse().ok()).unwrap_or(m.decoded);
+                });
+                return Ok(make((e.status, e.headers.clone(), e.body.clone())));
+            }
             Found::Stale(e) if !e.conditions().is_empty() => stale = Some(e),
             _ if mode == CacheMode::OnlyIfCached => return Err(Error::NotCached),
             _ => {}
@@ -411,15 +562,22 @@ impl Client {
             lock(&self.hsts).note(url, v, now);
         }
         if let Some(e) = stale.filter(|_| status == 304) {
+            mark(|m| m.cached = true);
             return Ok(make(lock(&self.cache).refresh(url, request.anonymous, &fields, &e, &headers, asked, now)));
         }
         let begun = to.as_ref().is_some_and(|t| t.begun());
         let copy = to.and_then(|t| t.copy);
+        if !begun {
+            mark(|m| m.encoded = body.len());
+        }
         let body = match if begun { Ok(Vec::new()) } else { decode_content(&headers, body) } {
             // Nobody reads the bodies of redirects.
             Err(_) if (300..400).contains(&status) => Vec::new(),
             r => r?,
         };
+        if !begun {
+            mark(|m| m.decoded = body.len());
+        }
         if is_get && mode != CacheMode::NoStore {
             let whole = if begun { copy.as_ref() } else { Some(&body) };
             if let Some(b) = whole {
@@ -487,14 +645,32 @@ impl Client {
                 fields.push((name.into(), value.into()));
             }
         };
-        add("User-Agent", USER_AGENT);
+        if !r.headers.iter().any(|h| h.0.eq_ignore_ascii_case("user-agent")) {
+            add("User-Agent", USER_AGENT);
+        }
         if !r.headers.iter().any(|h| h.0.eq_ignore_ascii_case("accept")) {
             add("Accept", "*/*");
         }
         add("Accept-Encoding", "gzip, deflate, br");
-        add("Accept-Language", "en-US,en;q=0.9");
+        if !r.headers.iter().any(|h| h.0.eq_ignore_ascii_case("accept-language")) {
+            add("Accept-Language", "en-US,en;q=0.9");
+        }
+        // Only sites that others cannot listen to are told what it is for.
+        let told = is_trustworthy(url);
         for (n, v) in &r.headers {
-            add(n, v);
+            let about = n.len() > 9 && n.is_char_boundary(9) && n[..9].eq_ignore_ascii_case("sec-fetch");
+            if !about || told {
+                add(n, v);
+            }
+        }
+        if told && r.headers.iter().any(|h| h.0.eq_ignore_ascii_case("sec-fetch-mode")) {
+            let site = match (r.initiator.as_ref().or(r.referrer.as_ref()), r.crossed) {
+                (None, _) => "none",
+                (_, Crossed::No) => "same-origin",
+                (_, Crossed::Origin) => "same-site",
+                _ => "cross-site",
+            };
+            add("Sec-Fetch-Site", site);
         }
         if let Some(v) = r.referrer.as_ref().and_then(|from| referrer(from, url, r.policy)) {
             add("Referer", &v);
@@ -508,6 +684,7 @@ impl Client {
     fn exchange_on(&self, mut c: Connection, request: &Request, head: &[u8], origin: &Origin, to: &mut Option<Passer>) -> Result<(u16, Headers, Vec<u8>), Error> {
         let w = c.0.get_mut();
         w.tcp().set_read_timeout(Some(HEAD_TIMEOUT))?;
+        mark(|m| (m.request, m.protocol) = (Some(Instant::now()), "http/1.1"));
         // Small bodies travel with the headers.
         let sent = if request.body.len() < 16 * 1024 {
             w.write_all(&[head, &request.body].concat())
@@ -531,6 +708,7 @@ impl Client {
                 return Err(Error::Protocol("unexpected protocol switch"));
             }
         };
+        mark(|m| m.response = Some(Instant::now()));
         c.0.get_ref().tcp().set_read_timeout(Some(READ_TIMEOUT))?;
         let (body, delimited) = match to {
             Some(to) => parts::pass_body(&mut c.0, &request.method, status, &headers, to)?,
@@ -556,7 +734,7 @@ fn is_timeout(e: &io::Error) -> bool {
 
 /// How a request looks to the cookies of its target.
 fn source(url: &Url, r: &Request) -> From {
-    match &r.referrer {
+    match r.initiator.as_ref().or(r.referrer.as_ref()) {
         // Empty pages belong to the one that made them.
         Some(p) if p.scheme != "about" && !cookies::same_site(p, url) => {
             let harmless = matches!(r.method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE");
@@ -579,7 +757,10 @@ fn has_length(r: &Request) -> bool {
 
 /// The start of a request in HTTP/1.1.
 fn request_head(url: &Url, r: &Request, fields: &Fields) -> Vec<u8> {
-    let mut head = format!("{} {} HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive\r\n", r.method, url.request_target(), authority(url));
+    let mut head = format!("{} {} HTTP/1.1\r\nHost: {}\r\n", r.method, url.request_target(), authority(url));
+    if !fields.iter().any(|f| f.0.eq_ignore_ascii_case("connection")) {
+        head.push_str("Connection: keep-alive\r\n");
+    }
     for (n, v) in fields {
         head.push_str(&format!("{n}: {v}\r\n"));
     }
@@ -689,8 +870,17 @@ fn read_head(r: &mut impl BufRead) -> Result<(u16, Headers, bool), Error> {
     }
     let code = parts.next().and_then(|c| c.parse().ok()).ok_or(Error::Protocol("bad status line"))?;
     let mut headers = Headers::default();
+    // A name that no server can send.
+    headers.0.push((":reason".into(), parts.next().unwrap_or("").trim().to_string()));
     loop {
-        let line = read_line(r, &mut budget)?;
+        let line = match read_line(r, &mut budget) {
+            // Some end there.
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok((code, headers, false)),
+            l => l?,
+        };
+        if line.contains(&0) {
+            return Err(Error::Protocol("a null byte in the headers"));
+        }
         if line.is_empty() {
             return Ok((code, headers, version != "HTTP/1.0"));
         }
@@ -704,7 +894,7 @@ fn read_head(r: &mut impl BufRead) -> Result<(u16, Headers, bool), Error> {
             continue;
         }
         if let Some((n, v)) = line.split_once(':') {
-            headers.0.push((n.trim().to_string(), v.trim().to_string()));
+            headers.0.push((n.trim().to_string(), v.trim_matches([' ', '\t']).to_string()));
         }
     }
 }
@@ -795,7 +985,7 @@ fn fetch_blob(url: &Url, request: &Request) -> Result<Response, Error> {
     };
     let mut headers = vec![("Content-Length".to_string(), bytes.len().to_string()), ("Content-Type".to_string(), b.mime)];
     headers.extend(part.map(|p| ("Content-Range".to_string(), p)));
-    Ok(Response { url: url.clone(), status, headers: Headers(headers), body: bytes, referrer: None })
+    Ok(Response { url: url.clone(), status, headers: Headers(headers), body: bytes, referrer: None, timing: None })
 }
 
 fn fetch_file(url: &Url) -> Result<Response, Error> {

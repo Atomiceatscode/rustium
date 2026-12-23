@@ -160,8 +160,49 @@ function arrived(target, list, from = '', source = null) {
     const [v, moved] = unpack(list);
     data = v; ports = moved.filter((x) => x instanceof MessagePort);
   } catch { kind = 'messageerror'; data = null; ports = []; }
-  N.fire(target, N.message(kind, data, from, source, ports));
+  const opaque = from.startsWith('null'), e = N.message(kind, data, opaque ? 'null' : from, source, ports);
+  if (from) senders.set(e, from);
+  N.fire(target, e);
 }
+/** The origins of messages, with what tells opaque ones apart. */
+const senders = new WeakMap();
+class Origin {
+  #key = N.newOrigin();
+  static #of(key) { const o = new Origin(); o.#key = key; return o; }
+  static #parse(url, base) {
+    const p = N.url(url, base);
+    return p && Origin.#of(p[ORIGIN] === 'null' ? N.newOrigin() : p[ORIGIN]);
+  }
+  static from(value) {
+    need(arguments, 1, 'from', 'Origin');
+    let o = null;
+    if (typeof value === 'string') o = Origin.#parse(value);
+    else if (value !== null && typeof value === 'object') {
+      if (#key in value) o = Origin.#of(value.#key);
+      else {
+        const key = value === global ? N.originKey() : senders.get(value) ?? N.originKey(value);
+        if (key) o = Origin.#of(key);
+        else if (value instanceof URL) o = Origin.#parse(value.href);
+        else if (global.HTMLAnchorElement) {
+          const { HTMLAnchorElement: A, HTMLAreaElement: B, SVGAElement: S } = global;
+          if ((value instanceof A || value instanceof B) && value.hasAttribute('href')) o = Origin.#parse(value.href);
+          else if (value instanceof S && (value.hasAttribute('href') || value.hasAttributeNS('http://www.w3.org/1999/xlink', 'href'))) o = Origin.#parse(value.href.baseVal, value.baseURI);
+        }
+      }
+    }
+    if (!o) throw new TypeError("Failed to execute 'from' on 'Origin': The value has no origin.");
+    return o;
+  }
+  get opaque() { return this.#key.startsWith('null'); }
+  isSameOrigin(other) { need(arguments, 1, 'isSameOrigin', 'Origin'); return this.#key === Origin.#known(other); }
+  isSameSite(other) {
+    need(arguments, 1, 'isSameSite', 'Origin');
+    const b = Origin.#known(other);
+    return this.#key === b || !this.opaque && !b.startsWith('null') && N.sameSite(this.#key, b);
+  }
+  static #known(o) { if (o === null || typeof o !== 'object' || !(#key in o)) throw new TypeError("parameter 1 is not of type 'Origin'."); return o.#key; }
+}
+expose('Origin', Origin);
 let portNumber, givePort;
 class MessagePort extends EventTarget {
   #id;
@@ -1337,7 +1378,7 @@ class Navigator {
   javaEnabled() { return false; }
   sendBeacon(url, data = null) {
     const parts = resolve(url), b = toBody(data);
-    load({ parts, method: 'POST', headers: b.type ? [['content-type', b.type]] : [], body: b.bytes, mode: 'no-cors', credentials: 'include' }, () => {});
+    load({ initiator: 'beacon', parts, method: 'POST', headers: b.type ? [['content-type', b.type]] : [], body: b.bytes, mode: 'no-cors', credentials: 'include' }, () => {});
     return true;
   }
   vibrate() { return false; }
@@ -1392,112 +1433,6 @@ class VisualViewport extends EventTarget {
 N.handlers(VisualViewport.prototype, ['resize', 'scroll', 'scrollend']);
 expose('VisualViewport', VisualViewport);
 const visualViewport = new VisualViewport(SECRET);
-
-// ---- performance ---------------------------------------------------------
-
-const timeOrigin = Date.now() - N.now();
-const entryList = [];
-const perfObservers = new Set();
-class PerformanceEntry {
-  #e;
-  constructor(key, e) { secret(key); this.#e = e; }
-  get name() { return this.#e.name; } get entryType() { return this.#e.entryType; } get startTime() { return this.#e.startTime; } get duration() { return this.#e.duration; }
-  toJSON() { return { ...this.#e }; }
-}
-expose('PerformanceEntry', PerformanceEntry);
-class PerformanceMark extends PerformanceEntry {
-  #detail;
-  constructor(name, { startTime = N.now(), detail = null } = {}) { super(SECRET, { name: `${name}`, entryType: 'mark', startTime: Number(startTime), duration: 0 }); this.#detail = clone(detail); }
-  get detail() { return this.#detail; }
-}
-expose('PerformanceMark', PerformanceMark);
-class PerformanceMeasure extends PerformanceEntry { #detail; constructor(key, e, detail) { super(key, e); this.#detail = detail; } get detail() { return this.#detail; } }
-expose('PerformanceMeasure', PerformanceMeasure);
-const zeros = ['unloadEventStart', 'unloadEventEnd', 'domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd', 'domComplete', 'loadEventStart', 'loadEventEnd', 'workerStart', 'redirectStart', 'redirectEnd', 'fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart', 'secureConnectionStart', 'connectEnd', 'requestStart', 'responseStart', 'responseEnd', 'transferSize', 'encodedBodySize', 'decodedBodySize', 'redirectCount'];
-class PerformanceResourceTiming extends PerformanceEntry {}
-class PerformanceNavigationTiming extends PerformanceResourceTiming { get type() { return 'navigate'; } get initiatorType() { return 'navigation'; } get nextHopProtocol() { return 'http/1.1'; } }
-const marks = {};
-for (const z of zeros) Object.defineProperty(PerformanceNavigationTiming.prototype, z, { get() { return marks[z] ?? 0; }, configurable: true, enumerable: true });
-expose('PerformanceResourceTiming', PerformanceResourceTiming);
-expose('PerformanceNavigationTiming', PerformanceNavigationTiming);
-entryList.push(new PerformanceNavigationTiming(SECRET, { name: N.pageUrl(), entryType: 'navigation', startTime: 0, duration: 0 }));
-document.addEventListener('DOMContentLoaded', () => { marks.domInteractive = marks.domContentLoadedEventStart = marks.domContentLoadedEventEnd = N.now(); }, { once: true });
-global.addEventListener('load', () => { marks.domComplete = marks.loadEventStart = marks.loadEventEnd = N.now(); }, { once: true });
-function record(e) {
-  entryList.push(e);
-  for (const o of perfObservers) perfQueue(o, e);
-  return e;
-}
-class PerformanceObserverEntryList {
-  #l; constructor(key, l) { secret(key); this.#l = l; }
-  getEntries() { return [...this.#l]; } getEntriesByType(t) { return this.#l.filter((e) => e.entryType === t); }
-  getEntriesByName(n, t) { return this.#l.filter((e) => e.name === n && (t === undefined || e.entryType === t)); }
-}
-expose('PerformanceObserverEntryList', PerformanceObserverEntryList);
-let perfQueue;
-class PerformanceObserver {
-  #f; #types = []; #queue = []; #waiting = false;
-  static {
-    perfQueue = (o, e) => {
-      if (!o.#types.includes(e.entryType)) return;
-      o.#queue.push(e);
-      if (o.#waiting) return;
-      o.#waiting = true;
-      setTimeout(() => { o.#waiting = false; const l = o.takeRecords(); if (l.length) call(o.#f, o, new PerformanceObserverEntryList(SECRET, l), o); });
-    };
-  }
-  constructor(f) { if (!callable(f)) throw new TypeError("Failed to construct 'PerformanceObserver': parameter 1 is not of type 'Function'."); this.#f = f; }
-  static get supportedEntryTypes() { return Object.freeze(['mark', 'measure', 'navigation']); }
-  observe({ entryTypes, type, buffered } = {}) {
-    if (type !== undefined) this.#types.push(`${type}`); else this.#types = sequence(entryTypes).map(String);
-    perfObservers.add(this);
-    if (buffered) for (const e of entryList) if (e.entryType === type) perfQueue(this, e);
-  }
-  disconnect() { perfObservers.delete(this); this.#types = []; this.#queue = []; }
-  takeRecords() { return this.#queue.splice(0); }
-}
-expose('PerformanceObserver', PerformanceObserver);
-class Performance extends EventTarget {
-  constructor(key) { secret(key); super(); }
-  now() { return N.now(); }
-  get timeOrigin() { return timeOrigin; }
-  get timing() {
-    const t = { navigationStart: Math.round(timeOrigin), toJSON() { return { ...this }; } };
-    for (const z of zeros.slice(0, 8).concat(zeros.slice(9, 20))) t[z] = marks[z] || !z.startsWith('dom') && !z.startsWith('load') ? Math.round(timeOrigin + (marks[z] ?? 0)) : 0;
-    t.domLoading = Math.round(timeOrigin);
-    return t;
-  }
-  get navigation() { return { type: 0, redirectCount: 0 }; }
-  get memory() { return { jsHeapSizeLimit: 4294967296, totalJSHeapSize: 50000000, usedJSHeapSize: 30000000 }; }
-  get eventCounts() { return new Map(); }
-  mark(name, options = {}) { need(arguments, 1, 'mark', 'Performance'); return record(new PerformanceMark(name, options ?? {})); }
-  measure(name, start = undefined, end = undefined) {
-    let detail = null, duration;
-    if (start !== null && typeof start === 'object') ({ start, end, duration, detail = null } = start);
-    const at = (x) => {
-      if (typeof x === 'number') return x;
-      const m = entryList.findLast((e) => e.entryType === 'mark' && e.name === `${x}`);
-      if (m) return m.startTime;
-      if (x === 'navigationStart') return 0;
-      if (zeros.includes(x)) return marks[x] ?? 0;
-      throw error('SyntaxError', `Failed to execute 'measure' on 'Performance': The mark '${x}' does not exist.`);
-    };
-    const to = end !== undefined ? at(end) : duration !== undefined && start !== undefined ? at(start) + duration : N.now();
-    const from = start !== undefined ? at(start) : duration !== undefined ? to - duration : 0;
-    return record(new PerformanceMeasure(SECRET, { name: `${name}`, entryType: 'measure', startTime: from, duration: to - from }, clone(detail)));
-  }
-  #clear(type, name) { for (let i = entryList.length; i--;) if (entryList[i].entryType === type && (name === undefined || entryList[i].name === `${name}`)) entryList.splice(i, 1); }
-  clearMarks(name) { this.#clear('mark', name); }
-  clearMeasures(name) { this.#clear('measure', name); }
-  clearResourceTimings() {} setResourceTimingBufferSize() {}
-  getEntries() { return entryList.slice().sort((a, b) => a.startTime - b.startTime); }
-  getEntriesByType(t) { return this.getEntries().filter((e) => e.entryType === t); }
-  getEntriesByName(n, t = undefined) { return this.getEntries().filter((e) => e.name === n && (t === undefined || e.entryType === t)); }
-  toJSON() { return { timeOrigin }; }
-}
-N.handlers(Performance.prototype, ['resourcetimingbufferfull']);
-expose('Performance', Performance);
-const performance = new Performance(SECRET);
 
 // ---- the console ---------------------------------------------------------
 
@@ -1592,7 +1527,7 @@ extend(global, {
   get crypto() { return crypto; },
   get isSecureContext() { let u = pageParts(); if (/^(about|blob):$/.test(u[PROTOCOL]) && origin() !== 'null') u = N.url(origin()) ?? u; return u[PROTOCOL] === 'https:' || u[PROTOCOL] === 'file:' || /^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$/.test(u[HOSTNAME]) || u[HOSTNAME].endsWith('.localhost'); },
   get crossOriginIsolated() { return false; },
-  get originAgentCluster() { return false; },
+  get originAgentCluster() { return origin() === 'null' || global.isSecureContext && N.isKeyed(); },
   get localStorage() { return N.storage(true); },
   get sessionStorage() { return N.storage(false); },
   alert(message = '') { if (N.permits('allow-modals')) N.log('info', `alert: ${message}`); },
@@ -1637,7 +1572,7 @@ register('packMessage', (message, target = '/', transfer) => {
   return [target, pack(message, transfers(transfer, how), how)];
 });
 register('postMessage', (source, from, target, list) => {
-  if (target !== '*' && target !== (target === '/' ? '/' : N.origin()) || target === '/' && from !== N.origin()) return;
+  if (target !== '*' && target !== (target === '/' ? '/' : N.origin()) || target === '/' && from !== N.originKey()) return;
   setTimeout(() => arrived(global, list, from, source));
 });
 for (const k of [global.HTMLIFrameElement, global.HTMLFrameElement]) extend(k.prototype, {

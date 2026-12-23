@@ -107,6 +107,11 @@ pub struct Hooks {
     pub get_own: Option<fn(&mut Vm, ObjId, PropKey) -> Res<Option<Prop>>>,
     pub set: Option<fn(&mut Vm, ObjId, PropKey, Value) -> Res<Option<bool>>>,
     pub define: Option<fn(&mut Vm, ObjId, PropKey, &crate::object::Desc) -> Res<Option<bool>>>,
+    /// Whether a host object belongs to others, who only show a few of its
+    /// properties and not even its prototype.
+    pub foreign: Option<fn(&Vm, ObjId) -> bool>,
+    /// What to throw when an object of others has no getter.
+    pub denied: Option<fn(&mut Vm) -> Value>,
     pub delete: Option<fn(&mut Vm, ObjId, PropKey) -> Res<Option<bool>>>,
     pub own_keys: Option<fn(&mut Vm, ObjId) -> Res<Vec<PropKey>>>,
     /// Finds global names that no variable has, such as element ids.
@@ -397,8 +402,9 @@ impl Vm {
         }
         self.parked.push(new(host));
         let id = self.parked.len() as u32 - 1;
-        let before = self.switch(id);
+        let (before, mark) = (self.switch(id), self.mark());
         crate::builtins::install(self);
+        self.release(mark);
         self.switch(before);
         id
     }
@@ -453,6 +459,11 @@ impl Vm {
             _ => return None,
         };
         (r != self.realm).then_some(r)
+    }
+    /// The realm of the script that is running, whatever it has called.
+    pub fn calling_realm(&self) -> Option<u32> {
+        let f = self.frames.iter().rev().find(|f| !f.code.unit.source.is_internal())?;
+        Some(self.realm_of_function(f.func))
     }
     /// GetFunctionRealm (§7.3.24).
     pub fn realm_of_function(&self, mut f: ObjId) -> u32 {

@@ -44,6 +44,8 @@ pub enum Kind {
     Media(u32),
     /// News of the databases that a page uses.
     Idb,
+    /// How long a request took that will be answered next.
+    Timing,
     /// Nothing but a reason to look around.
     Wake,
 }
@@ -53,17 +55,34 @@ pub struct Job {
     pub kind: Kind,
     pub url: Url,
     pub request: Request,
+    /// What made the page ask, if it is to find it among its resources, and
+    /// whether the page may read the answer by CORS and waits for it.
+    pub initiator: Option<(&'static str, bool, bool)>,
+}
+
+/// What a page gets to know about how something was loaded.
+pub struct Timed {
+    pub url: Url,
+    pub initiator: &'static str,
+    pub cors: bool,
+    /// Nothing was shown before it was there.
+    pub blocking: bool,
+    pub start: std::time::Instant,
+    pub end: std::time::Instant,
+    /// The rest, with the status and the type, unless it failed.
+    pub rest: Option<(Box<rustium_net::Timing>, u16, String)>,
 }
 
 pub enum Payload {
     Response(Response),
     /// A piece of a response that is still loading.
     Part(rustium_net::parts::Part),
-    Image(Bitmap),
+    Image(Bitmap, Box<Response>),
     /// Unpacked OpenType data.
     Font(Vec<u8>),
     Socket(SocketEvent),
     Worker(crate::worker::WorkerEvent),
+    Timing(Box<Timed>),
     /// News in a form that the boot code reads.
     News(Vec<crate::post::Item>),
     Nothing,
@@ -99,7 +118,17 @@ impl Fetcher {
             let (rx, client) = (rx.clone(), client.clone());
             let work = move || {
                 while let Some((job, deliver, ready)) = next(&rx) {
-                    let result = run(&client, &job, ready);
+                    let start = std::time::Instant::now();
+                    let response = match ready {
+                        Some(r) => r,
+                        None => client.fetch(&job.url, &job.request).map_err(|e| e.to_string()),
+                    };
+                    if let Some((initiator, cors, blocking)) = job.initiator.filter(|_| matches!(job.url.scheme.as_str(), "http" | "https")) {
+                        let rest = response.as_ref().ok().and_then(|r| Some((r.timing.clone()?, r.status, r.content_type().to_string())));
+                        let timed = Timed { url: job.url.clone(), initiator, cors, blocking, start, end: std::time::Instant::now(), rest };
+                        deliver(Reply { load: job.load, kind: Kind::Timing, result: Ok(Payload::Timing(Box::new(timed))) });
+                    }
+                    let result = run(&job, response);
                     deliver(Reply { load: job.load, kind: job.kind, result });
                 }
             };
@@ -133,6 +162,11 @@ impl Fetcher {
 
     pub fn send(&self, mut job: Job) {
         job.request.navigation = job.kind == Kind::Document;
+        if job.request.navigation && !job.request.headers.iter().any(|h| h.0.eq_ignore_ascii_case("sec-fetch-mode")) {
+            for (k, v) in [("Sec-Fetch-Dest", "document"), ("Sec-Fetch-Mode", "navigate"), ("Upgrade-Insecure-Requests", "1")] {
+                job.request.headers.push((k.into(), v.into()));
+            }
+        }
         // Workers only stop when the program exits.
         // A blob is looked up now, as its address may stop working any time.
         let ready = (job.url.scheme == "blob").then(|| self.client.fetch(&job.url, &job.request).map_err(|e| e.to_string()));
@@ -144,13 +178,10 @@ fn next(rx: &Mutex<Receiver<Order>>) -> Option<Order> {
     rx.lock().unwrap_or_else(|e| e.into_inner()).recv().ok()
 }
 
-fn run(client: &Client, job: &Job, ready: Option<Result<Response, String>>) -> Result<Payload, String> {
-    let r = match ready {
-        Some(r) => r?,
-        None => client.fetch(&job.url, &job.request).map_err(|e| e.to_string())?,
-    };
+fn run(job: &Job, response: Result<Response, String>) -> Result<Payload, String> {
+    let r = response?;
     match &job.kind {
-        Kind::Document | Kind::Download(_) | Kind::Fetch(_) | Kind::Socket(_) | Kind::Mail(_) | Kind::Worker(_) | Kind::Connect(_) | Kind::Media(_) | Kind::Idb | Kind::Wake => Ok(Payload::Response(r)),
+        Kind::Document | Kind::Download(_) | Kind::Fetch(_) | Kind::Socket(_) | Kind::Mail(_) | Kind::Worker(_) | Kind::Connect(_) | Kind::Media(_) | Kind::Idb | Kind::Timing | Kind::Wake => Ok(Payload::Response(r)),
         Kind::Preload(k) if k.starts_with("prefetch:") => Ok(Payload::Response(r)),
         _ if r.status >= 400 => Err(format!("HTTP status {}", r.status)),
         Kind::Sheet(_) | Kind::Script(_) | Kind::Preload(_) | Kind::Ahead(_) | Kind::External(_) => Ok(Payload::Response(r)),
@@ -162,7 +193,7 @@ fn run(client: &Client, job: &Job, ready: Option<Result<Response, String>>) -> R
             // A malformed image must not take the worker down with it.
             let fragment = job.url.fragment.as_deref().unwrap_or("");
             let decoded = std::panic::catch_unwind(|| decode_part(&r.body, r.content_type(), fragment));
-            decoded.unwrap_or(None).map(Payload::Image).ok_or_else(|| "unsupported image".to_string())
+            decoded.unwrap_or(None).map(|b| Payload::Image(b, Box::new(Response { body: Vec::new(), ..r }))).ok_or_else(|| "unsupported image".to_string())
         }
     }
 }

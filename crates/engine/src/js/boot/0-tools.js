@@ -87,7 +87,7 @@ function pairs(cls, name, list) {
     entries() { return make(this, 2); },
     keys() { return make(this, 0); },
     values() { return make(this, 1); },
-    forEach(callback, self) {
+    forEach(callback, self = undefined) {
       if (!callable(callback)) throw new TypeError(`Failed to execute 'forEach' on '${name}': parameter 1 is not of type 'Function'.`);
       for (let i = 0; i < list(this).length; i++) { const [k, v] = list(this)[i]; Reflect.apply(callback, self, [v, k, this]); }
     },
@@ -412,7 +412,7 @@ class Blob {
   get size() { return this.#bytes.length; }
   get type() { return this.#type; }
   slice(start = 0, end = this.size, type = '') {
-    return new Blob(SECRET, { bytes: this.#bytes.slice(start, end), type: `${type}`.toLowerCase() });
+    return new Blob(SECRET, { bytes: this.#bytes.slice(start, end), type: /^[\x20-\x7e]*$/.test(type = `${type}`) ? type.toLowerCase() : '' });
   }
   async text() { return decodeUtf8(this.#bytes); }
   async arrayBuffer() { return this.#bytes.slice().buffer; }

@@ -345,6 +345,10 @@ fn listeners(vm: &mut Vm, t: Target) -> Option<Rc<Listeners>> {
     };
     host_object(vm, Value::Obj(o))?.get()
 }
+/// Whether an object has any listeners or handlers.
+pub(super) fn is_heard(vm: &mut Vm, o: ObjId) -> bool {
+    listeners(vm, Target::Object(o)).is_some_and(|l| !l.handlers.borrow().is_empty() || l.list.borrow().iter().any(|x| !x.removed.get()))
+}
 /// The listeners of the window, for the one that takes its place.
 pub(super) fn window_listeners(vm: &mut Vm) -> Option<Rc<dyn HostData>> {
     let g = vm.global;

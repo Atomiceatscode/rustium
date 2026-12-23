@@ -20,7 +20,8 @@ fill(Document, {
   get referrer() { return isPage(this) ? N.referrer() : ''; },
   get URL() { return isPage(this) ? N.pageUrl() : N.documentUrl(this) ?? 'about:blank'; },
   get documentURI() { return this.URL; },
-  get domain() { return isPage(this) ? pageParts()[HOSTNAME] : ''; }, set domain(v) {},
+  get domain() { return isPage(this) ? N.domain() : ''; },
+  set domain(v) { v = `${v}`; if (!isPage(this)) throw error('SecurityError', "Failed to set the 'domain' property on 'Document': Assignment is forbidden for documents without a browsing context."); N.setDomain(v); },
   get lastModified() {
     const d = new Date(), two = (n) => `${n}`.padStart(2, '0');
     return `${two(d.getMonth() + 1)}/${two(d.getDate())}/${d.getFullYear()} ${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`;

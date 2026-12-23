@@ -191,7 +191,8 @@ impl Cache {
         *used = self.clock;
         let e = e.clone();
         if matches!(mode, CacheMode::ForceCache | CacheMode::OnlyIfCached) {
-            return Found::Fresh(e);
+            let varies = e.headers.all("vary").is_some_and(|v| v.contains('*'));
+            return if varies { Found::Stale(e) } else { Found::Fresh(e) };
         }
         let control = Control::new(all_of(fields, "cache-control"));
         let pragma = control.0.is_empty() && all_of(fields, "pragma").any(|p| p.to_ascii_lowercase().contains("no-cache"));
@@ -262,7 +263,7 @@ impl Cache {
         let mut headers = old.headers.clone();
         // These describe the stored bytes, not the empty body of the answer.
         const FIXED: [&str; 6] = ["content-length", "content-encoding", "content-type", "content-range", "transfer-encoding", "connection"];
-        let of_new: Vec<_> = new.0.iter().filter(|h| !FIXED.iter().any(|f| h.0.eq_ignore_ascii_case(f))).cloned().collect();
+        let of_new: Vec<_> = new.0.iter().filter(|h| !h.0.starts_with(':') && !FIXED.iter().any(|f| h.0.eq_ignore_ascii_case(f))).cloned().collect();
         // An age belongs to one answer only.
         headers.0.retain(|h| !h.0.eq_ignore_ascii_case("age") && !of_new.iter().any(|n| n.0.eq_ignore_ascii_case(&h.0)));
         headers.0.extend(of_new);

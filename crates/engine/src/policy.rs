@@ -14,11 +14,15 @@ pub(crate) struct Rules {
     pub csp: Vec<Arc<Csp>>,
     /// What a sandbox around the document still allows, if there is one.
     pub sandbox: Option<String>,
+    /// `document.domain` may widen the origin.
+    pub loose: bool,
     /// The `Reporting-Endpoints` header, `Integrity-Policy` with whether it
     /// only reports, and `Link`.
     pub endpoints: String,
     pub integrity: Vec<(IntegrityPolicy, bool)>,
     pub links: String,
+    /// How the response came about, with its status and type.
+    pub timing: Option<(Box<rustium_net::Timing>, u16, String)>,
     /// The `Refresh` header.
     pub refresh: Option<String>,
 }
@@ -30,11 +34,13 @@ impl Rules {
         if let Some(p) = r.headers.all("referrer-policy").and_then(|p| ReferrerPolicy::from_header(&p)) {
             rules.referrer = p;
         }
+        rules.loose = r.headers.get("origin-agent-cluster").is_some_and(|v| v.trim() == "?0");
         rules.endpoints = r.headers.all("reporting-endpoints").unwrap_or_default();
         rules.links = r.headers.all("link").unwrap_or_default();
         for (name, report_only) in [("integrity-policy", false), ("integrity-policy-report-only", true)] {
             rules.integrity.extend(r.headers.all(name).and_then(|t| IntegrityPolicy::parse(&t)).map(|p| (p, report_only)));
         }
+        rules.timing = r.timing.clone().map(|t| (t, r.status, r.content_type().to_string()));
         rules.refresh = r.headers.get("refresh").map(str::to_string);
         for (name, value) in &r.headers.0 {
             let report_only = name.eq_ignore_ascii_case("content-security-policy-report-only");

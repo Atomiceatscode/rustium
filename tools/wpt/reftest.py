@@ -52,7 +52,7 @@ def tests():
 
 def picture(page, name):
     out = os.path.join(folder.name, name)
-    command = [args.exe, "--headless", "--hide-scrollbars", "--reftest", "--window-size=800,600", "--timeout=10000",
+    command = [args.exe, "--headless", "--hide-scrollbars", "--reftest", "--window-size=800,600", "--timeout=10000", "--host-resolver-rules=MAP nonexistent.* ^NOTFOUND, MAP *.test 127.0.0.1, MAP *.localhost 127.0.0.1, MAP *not-localhost 127.0.0.1",
                f"--screenshot={out}", args.http + page]
     subprocess.run(command, capture_output=True, timeout=40)
     image = Image.open(out).convert("RGB")

@@ -446,7 +446,7 @@ impl App {
         tab.incoming = None;
         tab.referrer = request.referrer.clone();
         self.edit = None;
-        self.env.fetcher.send(Job { load, kind: Kind::Document, url, request });
+        self.env.fetcher.send(Job { load, kind: Kind::Document, url, request, initiator: None });
         self.redraw();
     }
 
@@ -528,7 +528,7 @@ impl App {
                 tab.incoming_load = reply.load;
             }
             Kind::Icon => {
-                if let Ok(Payload::Image(b)) = reply.result {
+                if let Ok(Payload::Image(b, _)) = reply.result {
                     tab.icon = Some(b);
                     self.chrome_html.clear();
                 }
@@ -570,7 +570,7 @@ impl App {
         }
         if let Some(url) = page.icon_url() {
             let request = Request { headers: vec![("Accept".into(), "image/*".into())], ..Default::default() };
-            self.env.fetcher.send(Job { load: tab.load, kind: Kind::Icon, url, request });
+            self.env.fetcher.send(Job { load: tab.load, kind: Kind::Icon, url, request, initiator: None });
         }
         tab.page = Some(page);
         self.status = None;
@@ -653,7 +653,7 @@ impl App {
                 let load = LoadId(self.new_id());
                 self.downloads.push(load);
                 self.status = Some(format!("Downloading {url}"));
-                self.env.fetcher.send(Job { load, kind: Kind::Download(name), url, request: Request::default() });
+                self.env.fetcher.send(Job { load, kind: Kind::Download(name), url, request: Request::default(), initiator: None });
             }
             Action::Save { url, name, body } => self.save(&url, &name, &body),
             Action::Go(n) => self.go(i, n as isize),
