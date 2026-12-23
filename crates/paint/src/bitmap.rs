@@ -44,7 +44,7 @@ impl Bitmap {
     /// From straight-alpha RGBA bytes.
     pub fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> Bitmap {
         let pixels =
-            rgba.chunks_exact(4).map(|p| premultiply(Color { r: p[0], g: p[1], b: p[2], a: p[3] })).collect();
+            rgba.chunks_exact(4).map(|p| premultiply(Color::rgba(p[0], p[1], p[2], p[3]))).collect();
         Bitmap { width, height, size: (width as f32, height as f32), pixels, vector: None }
     }
 

@@ -2123,7 +2123,7 @@ fn relief(c: Color) -> (Color, Color) {
     let level = |v: f32| {
         let v = v.clamp(0.0, 255.0);
         let m = |x: u8| if max == 0 { v } else { x as f32 * v / max as f32 }.round() as u8;
-        Color { r: m(c.r), g: m(c.g), b: m(c.b), a: c.a }
+        Color::rgba(m(c.r), m(c.g), m(c.b), c.a)
     };
     let (v, step) = (max as f32, 84.0);
     match max {

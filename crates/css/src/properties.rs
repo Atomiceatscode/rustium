@@ -594,7 +594,8 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
         "opacity" => {
             let v = match c.calc_value()? {
                 Calc::Num(n) => n,
-                Calc::Len(l) => l.resolve(1.0),
+                // Only percentages are meant.
+                Calc::Len(l) if l.resolve(0.0) == 0.0 => l.resolve(1.0),
                 _ => return None,
             };
             set!(s.opacity, v.clamp(0.0, 1.0))
@@ -1859,6 +1860,12 @@ pub(crate) fn image(c: &mut Cur) -> Option<Image> {
                     _ => None,
                 },
                 "image-set" => image_set(&mut a),
+                "light-dark" => {
+                    let light = image(&mut a)?;
+                    a.eat(&Token::Comma).then_some(())?;
+                    let dark = image(&mut a)?;
+                    a.done().then_some(if c.units.viewport.dark { dark } else { light })
+                }
                 _ => None,
             }
         }

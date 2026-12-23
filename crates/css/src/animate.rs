@@ -592,6 +592,14 @@ pub struct Keyframe {
     pub declarations: Rc<[Declaration]>,
 }
 
+impl Keyframe {
+    /// The offset of a frame that a rule leaves out.
+    pub const IMPLIED: f64 = -1.0;
+    pub fn is_implied(&self) -> bool {
+        self.offset == Some(Self::IMPLIED)
+    }
+}
+
 /// The values that an effect goes through.
 #[derive(Clone, Debug)]
 pub enum Frames {
@@ -683,6 +691,8 @@ pub fn apply_layers(s: &mut ComputedStyle, layers: &[Layer], skip: &dyn Fn(&str)
             let mut local = if b.0 == a.0 { 0.0 } else { (p - a.0) / (b.0 - a.0) };
             if let Some(i) = a.1 {
                 local = keys[i].easing.at(local, layer.before);
+            } else if let Some(k) = keys.first().filter(|k| k.at == a.0 && k.is_implied()) {
+                local = k.easing.at(local, layer.before);
             }
             let (va, vb) = (value(a), value(b));
             if local == 0.0 || !interpolate(s, name, &va, &vb, local as f32) {
@@ -730,6 +740,9 @@ impl Blend for Size {
 }
 impl Blend for Color {
     fn blend(&self, o: &Color, a: f32, b: f32) -> Option<Color> {
+        if (a + b - 1.0).abs() < 1e-4 {
+            return Some(self.mix(*o, b));
+        }
         // Colours are mixed premultiplied.
         let (p, q) = (self.a as f32 / 255.0 * a, o.a as f32 / 255.0 * b);
         let alpha = (p + q).clamp(0.0, 1.0);
@@ -737,7 +750,7 @@ impl Blend for Color {
             return Some(Color::TRANSPARENT);
         }
         let c = |x: u8, y: u8| ((x as f32 * p + y as f32 * q) / alpha).round().clamp(0.0, 255.0) as u8;
-        Some(Color { r: c(self.r, o.r), g: c(self.g, o.g), b: c(self.b, o.b), a: (alpha * 255.0).round() as u8 })
+        Some(Color::rgba(c(self.r, o.r), c(self.g, o.g), c(self.b, o.b), (alpha * 255.0).round() as u8))
     }
 }
 impl<A: Blend, B: Blend> Blend for (A, B) {

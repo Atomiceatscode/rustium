@@ -385,7 +385,7 @@ impl Renderer<'_> {
         let s = self.styles.get(n);
         let own = s.map_or(current, |s| s.text.color);
         let color = s.and_then(|s| s.raw(name)).and_then(|v| Cursor::new(v, Units::default()).color());
-        let usual = if name == "lighting-color" { Color { r: 255, g: 255, b: 255, a: 255 } } else { Color::BLACK };
+        let usual = if name == "lighting-color" { Color::rgba(255, 255, 255, 255) } else { Color::BLACK };
         let opacity = s.filter(|_| name == "flood-color").and_then(|s| s.raw("flood-opacity"));
         let a = opacity.and_then(|v| Cursor::new(v, Units::default()).number()).unwrap_or(1.0).clamp(0.0, 1.0);
         premultiply(color.map_or(usual, |c| c.unwrap_or(own))).map(|v| v as f32 / 255.0 * a)

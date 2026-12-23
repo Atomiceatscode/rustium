@@ -745,7 +745,7 @@ impl Motion {
         if k.len() != keyframes(keys, spec).len() {
             return None;
         }
-        let mut out: Vec<Keyframe> = k.to_vec();
+        let mut out: Vec<Keyframe> = k.iter().filter(|k| !k.is_implied()).cloned().collect();
         for k in &mut out {
             let split = |d: &Declaration| -> Vec<Declaration> {
                 let l = rustium_css::cssom::expand(&d.name, &d.value);
@@ -773,7 +773,9 @@ impl Motion {
                 continue;
             }
             let k = Keyframe { offset: Some(at), at, easing: spec.easing.clone(), composite: Some(Composite::Replace), declarations: missing.into() };
-            if at == 0.0 { out.insert(0, k) } else { out.push(k) }
+            if at == 0.0 {
+                out.insert(0, k)
+            } else { out.push(k) }
         }
         Some(out)
     }
@@ -972,6 +974,10 @@ fn keyframes(keys: &KeyframeList, spec: &AnimationSpec) -> Rc<[Keyframe]> {
             }
             _ => out.push(Keyframe { offset: Some(at), at, easing, composite, declarations: own.collect() }),
         }
+    }
+    // The frame that is implied at the start has the usual easing.
+    if out.first().is_some_and(|k| k.at != 0.0) {
+        out.insert(0, Keyframe { offset: Some(Keyframe::IMPLIED), at: 0.0, easing: spec.easing.clone(), composite: None, declarations: [].into() });
     }
     out.into()
 }

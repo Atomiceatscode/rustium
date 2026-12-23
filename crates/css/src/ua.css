@@ -53,10 +53,10 @@ small { font-size: smaller; }
 sub { vertical-align: sub; }
 sup { vertical-align: super; }
 sub, sup { line-height: normal; font-size: smaller; }
-:link { color: #0000ee; text-decoration: underline; cursor: pointer; }
-:link:active { color: #ff0000; }
+:link { color: linktext; text-decoration: underline; cursor: pointer; }
+:link:active { color: activetext; }
 :focus-visible { outline: auto 1px -webkit-focus-ring-color; }
-mark { background: yellow; color: black; }
+mark { background: mark; color: marktext; }
 abbr[title], acronym[title] { text-decoration: dotted underline; }
 ins, u { text-decoration: underline; }
 del, s, strike { text-decoration: line-through; }
@@ -102,30 +102,30 @@ thead, tbody, tfoot, tr { border-color: inherit; }
 input, select, button, textarea {
   display: inline-block; letter-spacing: initial; word-spacing: initial; line-height: initial;
   text-transform: initial; text-indent: initial; text-align: initial; margin: 0;
-  font: 13.3333px Arial, sans-serif; color: black;
+  font: 13.3333px Arial, sans-serif; color: fieldtext;
 }
 input {
-  background: white; border: 2px inset #767676; padding: 1px 2px; cursor: text;
+  background: field; border: 2px inset #767676; padding: 1px 2px; cursor: text;
   appearance: textfield; overflow: clip; white-space: pre;
 }
 input[type=search i] { box-sizing: border-box; }
 textarea {
-  background: white; border: 1px solid #767676; padding: 2px; font-family: monospace; cursor: text;
+  background: field; border: 1px solid #767676; padding: 2px; font-family: monospace; cursor: text;
   appearance: textfield; overflow: auto; white-space: pre-wrap; overflow-wrap: break-word;
 }
 ::file-selector-button {
   display: inline-block; box-sizing: border-box; margin-inline-end: 4px; padding: 1px 6px; border: 2px outset #767676;
-  background-color: #efefef; color: black; text-align: center; white-space: nowrap; appearance: button; cursor: default;
+  background-color: buttonface; color: buttontext; text-align: center; white-space: nowrap; appearance: button; cursor: default;
 }
 input::placeholder, textarea::placeholder { color: #757575; }
 button, input:is([type=button i], [type=submit i], [type=reset i]) {
-  background: #efefef; border: 2px outset black; padding: 1px 6px; box-sizing: border-box; text-align: center;
+  color: buttontext; background: buttonface; border: 2px outset buttonborder; padding: 1px 6px; box-sizing: border-box; text-align: center;
   cursor: default; appearance: button;
 }
 button { overflow: visible; }
 input:is([type=button i], [type=submit i], [type=reset i]) { white-space: pre; }
 select {
-  background: white; border: 1px solid #767676; box-sizing: border-box; white-space: pre; cursor: default;
+  background: field; border: 1px solid #767676; box-sizing: border-box; white-space: pre; cursor: default;
   appearance: -rustium-select; overflow: clip;
 }
 select:not(:-rustium-base-picker) > *, select:not(:-rustium-base-picker) optgroup > * { display: none; }
@@ -190,7 +190,7 @@ input[type=range i] {
   appearance: -rustium-range;
 }
 input[type=color i] {
-  width: 50px; height: 27px; box-sizing: border-box; border: 1px solid black; background: #efefef; cursor: default;
+  width: 50px; height: 27px; box-sizing: border-box; border: 1px solid buttonborder; background: buttonface; cursor: default;
   appearance: -rustium-color;
 }
 input[type=file i] {

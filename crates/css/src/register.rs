@@ -297,7 +297,7 @@ impl Registry {
             if whole { (v + 0.5).floor() } else { v }
         };
         let color = |t: &[Token], i: usize| -> Option<(Color, usize)> {
-            matches!(&t[i], Token::Function(f) if matches!(&**f, "rgb" | "rgba")).then_some(())?;
+            matches!(&t[i], Token::Function(f) if crate::color::is_function(f)).then_some(())?;
             let end = block_end(t, i);
             Some((Cursor::new(&t[i..=end.min(t.len() - 1)], Units::default()).color()??, end + 1))
         };

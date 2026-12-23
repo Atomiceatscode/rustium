@@ -280,7 +280,7 @@ impl Context2d {
             dash_offset: 0.0,
             alpha: 1.0,
             operator: Operator::SourceOver,
-            shadow_color: Color { r: 0, g: 0, b: 0, a: 0 },
+            shadow_color: Color::rgba(0, 0, 0, 0),
             shadow_blur: 0.0,
             shadow_offset: (0.0, 0.0),
             smooth: true,
@@ -317,6 +317,24 @@ impl Context2d {
                 let mut stops: Vec<ColorStop> =
                     g.stops.borrow().iter().map(|s| ColorStop { color: s.1, at: Some((0.0, s.0)) }).collect();
                 stops.sort_by(|a, b| a.at.map(|x| x.1).unwrap_or(0.0).total_cmp(&b.at.map(|x| x.1).unwrap_or(0.0)));
+                // The newer colours are mixed evenly for the eye.
+                if stops.iter().any(|s| s.color.exact.is_some()) {
+                    let mut all = Vec::new();
+                    for s in stops {
+                        let last: Option<&ColorStop> = all.last();
+                        if let Some((l, a, b)) = last.and_then(|l| Some((l.color, l.at?.1, s.at?.1))).filter(|x| x.2 > x.1) {
+                            const PARTS: usize = 32;
+                            all.extend((1..PARTS).map(|i| {
+                                let t = i as f32 / PARTS as f32;
+                                let ok = |c| Color { exact: None, ..c };
+                                let color = ok(rustium_css::color::between_modern(l, s.color, t));
+                                ColorStop { color, at: Some((0.0, a + (b - a) * t)) }
+                            }));
+                        }
+                        all.push(s);
+                    }
+                    stops = all;
+                }
                 let first = stops.first()?.clone();
                 if stops.len() == 1 {
                     stops.push(first);
@@ -514,7 +532,7 @@ impl Context2d {
             for ix in dx.max(0).max(-x)..dx.saturating_add(dw).min(w).min(self.canvas.width - x) {
                 let s = (iy * w + ix) as usize * 4;
                 let Some(p) = data.get(s..s + 4) else { return };
-                let mut c = premultiply(Color { r: p[0], g: p[1], b: p[2], a: p[3] });
+                let mut c = premultiply(Color::rgba(p[0], p[1], p[2], p[3]));
                 if self.opaque {
                     c[3] = 255;
                 }
@@ -624,7 +642,7 @@ mod tests {
         let mut c = context();
         c.save();
         c.state.m = Matrix::translate(5.0, 5.0);
-        c.state.fill = Fill::Color(Color { r: 255, g: 0, b: 0, a: 255 });
+        c.state.fill = Fill::Color(Color::rgba(255, 0, 0, 255));
         c.fill_rect(0.0, 0.0, 5.0, 5.0);
         assert!(c.restore() && !c.restore());
         assert_eq!((at(&c, 4, 4), at(&c, 5, 5), at(&c, 10, 10)), ([0; 4], [255, 0, 0, 255], [0; 4]));
@@ -653,7 +671,7 @@ mod tests {
         let mut c = context();
         c.fill_rect(0.0, 0.0, 10.0, 20.0);
         c.state.operator = Operator::SourceIn;
-        let g = Gradient { kind: GradientKind::Linear([0.0, 0.0, 20.0, 0.0]), stops: RefCell::new(vec![(0.0, Color::BLACK), (1.0, Color { r: 255, g: 255, b: 255, a: 255 })]) };
+        let g = Gradient { kind: GradientKind::Linear([0.0, 0.0, 20.0, 0.0]), stops: RefCell::new(vec![(0.0, Color::BLACK), (1.0, Color::rgba(255, 255, 255, 255))]) };
         c.state.fill = Fill::Gradient(Rc::new(g));
         c.fill_rect(0.0, 0.0, 20.0, 20.0);
         assert_eq!(at(&c, 15, 5), [0; 4]);

@@ -1208,14 +1208,7 @@ fn px(v: f32) -> String {
 }
 
 pub fn color(c: Color) -> String {
-    if c.a == 255 {
-        return format!("rgb({}, {}, {})", c.r, c.g, c.b);
-    }
-    // The shortest alpha that gives the same byte.
-    let a = c.a as f32 / 255.0;
-    let two = (a * 100.0).round() / 100.0;
-    let a = if (two * 255.0).round() as u8 == c.a { two } else { (a * 1000.0).round() / 1000.0 };
-    format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, num(a))
+    crate::color::text(c)
 }
 
 pub fn quoted(s: &str) -> String {
@@ -1278,6 +1271,11 @@ fn custom_value(value: &[Token]) -> String {
 }
 /// The text of a value in its canonical form.
 pub fn serialize(name: &str, value: &[Token]) -> String {
+    if name == "opacity" || name.ends_with("-opacity") || name == "shape-image-threshold" {
+        if let Some(v) = crate::color::alpha_text(trim(value)) {
+            return v;
+        }
+    }
     text(trim(value), takes_length(name), !has_names(name), false)
 }
 /// Any tokens as text.
@@ -1295,10 +1293,10 @@ fn text(t: &[Token], lengths: bool, lower: bool, raw: bool) -> String {
         match &t[i] {
             Token::Ident(s) => out += &case(&if lower { s.to_string() } else { escape(s) }),
             Token::Function(f) => {
-                if !raw && matches!(&**f, "rgb" | "rgba" | "hsl" | "hsla" | "hwb") {
+                if !raw && crate::color::is_function(f) {
                     let end = block_end(t, i).min(t.len() - 1);
-                    if let Some(Some(c)) = Cur::new(&t[i..=end], Units::default()).color() {
-                        out += &color(c);
+                    if let Some(c) = crate::color::specified(&t[i..=end]) {
+                        out += &c;
                         i = end + 1;
                         continue;
                     }

@@ -878,7 +878,7 @@ mod tests {
     #[test]
     fn blending() {
         let mut d = [255, 255, 255, 255];
-        blend(&mut d, premultiply(Color { r: 0, g: 0, b: 0, a: 128 }), 255);
+        blend(&mut d, premultiply(Color::rgba(0, 0, 0, 128)), 255);
         assert_eq!(d, [127, 127, 127, 255]);
     }
 

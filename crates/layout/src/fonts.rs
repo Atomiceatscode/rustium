@@ -838,7 +838,7 @@ impl ttf_parser::colr::Painter<'_> for Layers {
             Paint::SweepGradient(l) => mean(&mut l.stops(0, &[])),
         };
         if let Some((glyph, transform)) = self.glyph {
-            self.out.push(ColorLayer { glyph, color: Color { r, g, b, a }, transform });
+            self.out.push(ColorLayer { glyph, color: Color::rgba(r, g, b, a), transform });
         }
     }
     fn push_clip(&mut self) {}

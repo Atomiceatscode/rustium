@@ -300,7 +300,7 @@ fn frames(vm: &mut Vm, id: u32) -> Res {
     let mut out = Vec::new();
     match f {
         Frames::Keys(k) => {
-            for k in core(vm).motion.full_frames(id).unwrap_or_else(|| k.to_vec()) {
+            for k in core(vm).motion.full_frames(id).unwrap_or_else(|| k.to_vec()).iter().filter(|k| !k.is_implied()) {
                 let mut l = vec![opt(k.offset), Value::Num(k.at), vm.new_str(k.easing.to_string())];
                 l.push(vm.new_str(k.composite.map_or("auto", Composite::keyword)));
                 for d in k.declarations.iter() {

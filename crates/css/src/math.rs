@@ -32,6 +32,12 @@ impl Kind {
         k.0[base] = 1;
         k
     }
+    pub(crate) fn is_angle(self) -> bool {
+        self == Kind::of(ANGLE)
+    }
+    pub(crate) fn is_percent(self) -> bool {
+        self == Kind::of(PERCENT)
+    }
     fn times(self, o: Kind, sign: i8) -> Option<Kind> {
         let mut k = self;
         for (a, b) in k.0.iter_mut().zip(o.0) {
@@ -75,6 +81,9 @@ pub enum Node {
     /// A keyword among the arguments of a function.
     Word(&'static str),
 }
+
+/// The words that may stand for the components of a colour.
+const NAMED: [&str; 13] = ["r", "g", "b", "h", "s", "l", "w", "a", "c", "x", "y", "z", "alpha"];
 
 const FUNCTIONS: &[&str] = &[
     "calc", "min", "max", "clamp", "round", "mod", "rem", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "pow",
@@ -135,8 +144,20 @@ fn is_canonical(u: &Unit) -> bool {
 // ---- parsing -----------------------------------------------------------
 
 /// The decimal number that a token stood for, rather than what is left of it.
-fn exact(v: f32) -> f64 {
+pub(crate) fn exact(v: f32) -> f64 {
     if v.fract() == 0.0 || !v.is_finite() { v as f64 } else { v.to_string().parse().unwrap_or(v as f64) }
+}
+
+thread_local! {
+    /// Words that stand for numbers, for now.
+    static NAMES: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+/// Runs `f` with words that stand for numbers in calculations.
+pub(crate) fn with_names<T>(names: &[&'static str], f: impl FnOnce() -> T) -> T {
+    let old = NAMES.replace(names.to_vec());
+    let r = f();
+    NAMES.set(old);
+    r
 }
 
 /// Reads the math function at the cursor.
@@ -169,7 +190,11 @@ fn value(c: &mut Cursor) -> Option<(Node, Kind)> {
                 "infinity" => f64::INFINITY,
                 "-infinity" => f64::NEG_INFINITY,
                 "nan" => f64::NAN,
-                _ => return None,
+                i => {
+                    let name = NAMES.with_borrow(|l| l.iter().find(|n| **n == i).copied())?;
+                    c.bump();
+                    return Some((Node::Word(name), Kind::NUMBER));
+                }
             };
             c.bump();
             Some((Node::Value(v, Unit::None), Kind::NUMBER))
@@ -514,6 +539,35 @@ impl Node {
             Node::Sum(l) | Node::Product(l) | Node::Call(_, l) => l.iter().any(|n| n.any(f)),
         }
     }
+    /// Whether nothing about the element is needed to work it out.
+    pub(crate) fn is_known(&self) -> bool {
+        match self {
+            Node::Value(_, u) => match u {
+                Unit::Dimension(d) => matches!(canonical(1.0, d), Node::Value(_, u) if is_canonical(&u)),
+                _ => true,
+            },
+            Node::Word(w) => !NAMED.contains(w),
+            Node::Negate(n) | Node::Invert(n) => n.is_known(),
+            Node::Call(name, _) if name.starts_with("sibling") => false,
+            Node::Sum(l) | Node::Product(l) | Node::Call(_, l) => l.iter().all(Node::is_known),
+        }
+    }
+    /// Puts numbers in the places of the words for them.
+    pub(crate) fn with_values(self, values: &[(&'static str, f64)]) -> Node {
+        let all = |l: Vec<Node>| l.into_iter().map(|n| n.with_values(values)).collect();
+        match self {
+            Node::Word(w) => match values.iter().find(|v| v.0 == w) {
+                Some(v) => Node::Value(if v.1.is_nan() { 0.0 } else { v.1 }, Unit::None),
+                None => self,
+            },
+            Node::Negate(n) => Node::Negate(n.with_values(values).into()),
+            Node::Invert(n) => Node::Invert(n.with_values(values).into()),
+            Node::Sum(l) => Node::Sum(all(l)),
+            Node::Product(l) => Node::Product(all(l)),
+            Node::Call(name, l) => Node::Call(name, all(l)),
+            n => n,
+        }
+    }
     pub fn has_percent(&self) -> bool {
         self.any(&|_, u| *u == Unit::Percent)
     }
@@ -641,6 +695,9 @@ fn simple_call(name: &'static str, args: Vec<Node>) -> Node {
     }
     if matches!(args.first(), Some(Node::Word("nearest"))) {
         args.remove(0);
+    }
+    if args.iter().any(|a| matches!(a, Node::Word(w) if NAMED.contains(w))) {
+        return Node::Call(name, args);
     }
     let word = if let Some(Node::Word(w)) = args.first() { *w } else { "" };
     let mut unit: Option<Unit> = None;
@@ -884,6 +941,11 @@ pub(crate) fn calculate(c: &mut Cursor) -> Option<Calc> {
         Some(FLEX) => Calc::Flex(whole(v)),
         _ => return None,
     })
+}
+
+/// Whether a calculation without words gives a percentage.
+pub(crate) fn gives_percent(n: &Node) -> bool {
+    gives(&tokenize(&n.text(false)), "%")
 }
 
 /// Whether a value is a single math function that gives a number (`""`), a

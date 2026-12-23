@@ -16,7 +16,7 @@ const TICK: [(f32, f32); 6] =
 /// Scales a colour's brightness.
 fn mix(a: Color, b: Color, t: f32) -> Color {
     let m = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
-    Color { r: m(a.r, b.r), g: m(a.g, b.g), b: m(a.b, b.b), a: a.a }
+    Color::rgba(m(a.r, b.r), m(a.g, b.g), m(a.b, b.b), a.a)
 }
 
 fn number(doc: &Document, n: NodeId, attr: &str) -> Option<f32> {

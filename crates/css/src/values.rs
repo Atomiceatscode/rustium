@@ -13,32 +13,24 @@ pub struct Color {
     pub g: u8,
     pub b: u8,
     pub a: u8,
+    /// The numbers of a colour that eight bits are not enough for.
+    pub exact: Option<crate::color::Exact>,
 }
 
 impl Color {
     pub const BLACK: Color = Color::rgb(0, 0, 0);
     pub const WHITE: Color = Color::rgb(255, 255, 255);
-    pub const TRANSPARENT: Color = Color { r: 0, g: 0, b: 0, a: 0 };
+    pub const TRANSPARENT: Color = Color::rgba(0, 0, 0, 0);
 
     pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
-        Self { r, g, b, a: 255 }
+        Self::rgba(r, g, b, 255)
     }
-    fn from_f32(r: f32, g: f32, b: f32, a: f32) -> Self {
-        let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-        Self { r: c(r), g: c(g), b: c(b), a: c(a) }
-    }
-    pub fn with_alpha(self, f: f32) -> Self {
-        Self { a: (self.a as f32 * f.clamp(0.0, 1.0)).round() as u8, ..self }
+    pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a, exact: None }
     }
     /// Interpolates with premultiplied alpha.
     pub fn mix(self, o: Color, t: f32) -> Color {
-        let (a0, a1) = (self.a as f32 / 255.0 * (1.0 - t), o.a as f32 / 255.0 * t);
-        let a = a0 + a1;
-        if a <= 0.0 {
-            return Color::TRANSPARENT;
-        }
-        let c = |x: u8, y: u8| (x as f32 * a0 + y as f32 * a1) / a / 255.0;
-        Color::from_f32(c(self.r, o.r), c(self.g, o.g), c(self.b, o.b), a)
+        crate::color::between(self, o, t)
     }
 }
 
@@ -442,6 +434,9 @@ impl<'a> Cursor<'a> {
 
     /// Parses a colour; `None` inside the result means `currentcolor`.
     pub fn color(&mut self) -> Option<Option<Color>> {
+        if matches!(self.peek()?, Token::Function(_)) {
+            return crate::color::read(self);
+        }
         self.attempt(|c| match c.bump()? {
             Token::Hash(h, _) => hex_color(h).map(Some),
             Token::Ident(i) => {
@@ -451,14 +446,6 @@ impl<'a> Cursor<'a> {
                     "transparent" => Some(Some(Color::TRANSPARENT)),
                     _ => named_color(&i).or_else(|| system_color(&i, c.units.viewport.dark)).map(Some),
                 }
-            }
-            Token::Function(f) => {
-                c.i -= 1;
-                while c.t.get(c.i) == Some(&Token::Whitespace) {
-                    c.i -= 1;
-                }
-                let mut inner = c.enter()?;
-                color_function(f, &mut inner).map(Some)
             }
             _ => None,
         })
@@ -478,13 +465,11 @@ pub fn input_color(s: &str, wide: bool, alpha: bool) -> String {
     if !wide && !alpha {
         return format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b);
     }
-    let mut v = [c.r, c.g, c.b].map(|v| v as f32 / 255.0);
-    if wide {
-        v = crate::gradient::Space::DisplayP3.from_srgb(v);
-    }
-    let round = |v: f32| (v as f64 * 1e6).round() / 1e6 + 0.0;
+    let space = if wide { crate::gradient::Space::DisplayP3 } else { crate::gradient::Space::Srgb };
+    let (v, a) = crate::color::field(c, space);
+    let round = |v: f64| (v * 1e6).round() / 1e6 + 0.0;
     let v = v.map(|v| round(v).to_string());
-    let a = if alpha && c.a != 255 { format!(" / {}", round(c.a as f32 / 255.0)) } else { String::new() };
+    let a = if alpha && a != 1.0 { format!(" / {}", round(a)) } else { String::new() };
     format!("color({} {} {} {}{a})", if wide { "display-p3" } else { "srgb" }, v[0], v[1], v[2])
 }
 
@@ -493,216 +478,11 @@ pub fn hex_color(h: &str) -> Option<Color> {
     let two = |i: usize| d[i] * 16 + d[i + 1];
     Some(match d.len() {
         3 => Color::rgb(d[0] * 17, d[1] * 17, d[2] * 17),
-        4 => Color { r: d[0] * 17, g: d[1] * 17, b: d[2] * 17, a: d[3] * 17 },
+        4 => Color::rgba(d[0] * 17, d[1] * 17, d[2] * 17, d[3] * 17),
         6 => Color::rgb(two(0), two(2), two(4)),
-        8 => Color { r: two(0), g: two(2), b: two(4), a: two(6) },
+        8 => Color::rgba(two(0), two(2), two(4), two(6)),
         _ => return None,
     })
-}
-
-/// One colour channel; the flag marks a percentage.
-fn channel(c: &mut Cursor) -> Option<(f32, bool)> {
-    if c.eat_ident("none") {
-        return Some((0.0, false));
-    }
-    if let Some(Token::Percentage(p)) = c.peek() {
-        c.bump();
-        return Some((p / 100.0, true));
-    }
-    match c.calc_value()? {
-        Calc::Num(n) => Some((n, false)),
-        Calc::Len(l) => Some((l.resolve(1.0), true)),
-        Calc::Angle(a) => Some((a, false)),
-        _ => None,
-    }
-}
-
-/// A colour made from another one: its channels become numbers, and what is
-/// left is read as usual (CSS Color 5 §4).
-fn relative_color(name: &str, c: &mut Cursor) -> Option<Color> {
-    use crate::gradient::Space;
-    let origin = c.color()?.unwrap_or(c.units.current);
-    let v = [origin.r, origin.g, origin.b].map(|v| v as f32 / 255.0);
-    let mut out = Vec::new();
-    let (names, channels) = match name {
-        "rgb" | "rgba" => (["r", "g", "b"], v.map(|v| v * 255.0)),
-        "hsl" | "hsla" => (["h", "s", "l"], Space::Hsl.encode(v)),
-        "hwb" => (["h", "w", "b"], Space::Hwb.encode(v)),
-        "lab" => (["l", "a", "b"], Space::Lab.encode(v)),
-        "oklab" => (["l", "a", "b"], Space::Oklab.encode(v)),
-        "lch" => (["l", "c", "h"], Space::Lch.encode(v)),
-        "oklch" => (["l", "c", "h"], Space::Oklch.encode(v)),
-        "color" => {
-            let given = c.ident()?;
-            let space = Space::named(&given)?;
-            out.extend([Token::Ident(given.as_str().into()), Token::Whitespace]);
-            let xyz = given.to_ascii_lowercase().starts_with("xyz");
-            (if xyz { ["x", "y", "z"] } else { ["r", "g", "b"] }, space.from_srgb(v))
-        }
-        _ => return None,
-    };
-    let scale = |i: usize| if i > 0 && matches!(name, "hsl" | "hsla" | "hwb") { 100.0 } else { 1.0 };
-    let alpha = origin.a as f32 / 255.0;
-    let mut slash = false;
-    for t in &c.t[c.i..] {
-        slash |= *t == Token::Delim('/') && out.iter().filter(|t| matches!(t, Token::Function(_) | Token::OpenParen)).count()
-            == out.iter().filter(|t| matches!(t, Token::CloseParen)).count();
-        out.push(match t {
-            Token::Ident(w) => match names.iter().position(|n| w.eq_ignore_ascii_case(n)) {
-                Some(i) => Token::Number(channels[i] * scale(i)),
-                None if w.eq_ignore_ascii_case("alpha") => Token::Number(alpha),
-                None => t.clone(),
-            },
-            _ => t.clone(),
-        });
-    }
-    if !slash {
-        out.extend([Token::Whitespace, Token::Delim('/'), Token::Whitespace, Token::Number(alpha)]);
-    }
-    color_function(name, &mut Cursor::new(&out, c.units))
-}
-
-fn color_function(name: &str, c: &mut Cursor) -> Option<Color> {
-    if c.eat_ident("from") {
-        return relative_color(name, c);
-    }
-    let mut space = crate::gradient::Space::Srgb;
-    match name {
-        "light-dark" => {
-            let light = c.color()?.unwrap_or(c.units.current);
-            c.eat(&Token::Comma);
-            let dark = c.color()?.unwrap_or(c.units.current);
-            return Some(if c.units.viewport.dark { dark } else { light });
-        }
-        "color-mix" => {
-            let method = crate::gradient::method(c);
-            if method.is_some() && !c.eat(&Token::Comma) {
-                return None;
-            }
-            let (space, hue) = method.unwrap_or((crate::gradient::Space::Oklab, crate::gradient::Hue::Shorter));
-            let side = |c: &mut Cursor| {
-                let pct = |c: &mut Cursor| match c.peek() {
-                    Some(Token::Percentage(p)) => {
-                        c.bump();
-                        Some(p / 100.0)
-                    }
-                    _ => None,
-                };
-                let before = pct(c);
-                let col = c.color()?.unwrap_or(c.units.current);
-                Some((col, before.or_else(|| pct(c))))
-            };
-            let (a, pa) = side(c)?;
-            c.eat(&Token::Comma);
-            let (b, pb) = side(c)?;
-            let t = match (pa, pb) {
-                (Some(a), Some(b)) if a + b > 0.0 => b / (a + b),
-                (Some(a), _) => 1.0 - a,
-                (None, Some(b)) => b,
-                _ => 0.5,
-            };
-            // Less than everything leaves the rest transparent.
-            let part = match (pa, pb) {
-                (Some(a), Some(b)) => (a + b).min(1.0),
-                _ => 1.0,
-            };
-            let m = crate::gradient::mix(space, hue, a, b, t);
-            let [r, g, b] = [m[0], m[1], m[2]].map(|v| if m[3] > 0.0 { (v / m[3] * 255.0).round() as u8 } else { 0 });
-            return Some(Color { r, g, b, a: (m[3] * part * 255.0).round() as u8 });
-        }
-        "color" => {
-            let name = c.ident()?;
-            space = crate::gradient::Space::named(&name)?;
-        }
-        _ => {}
-    }
-    let mut ch = [(0.0, false); 3];
-    let mut comma = false;
-    for (i, slot) in ch.iter_mut().enumerate() {
-        if i > 0 {
-            comma |= c.eat(&Token::Comma);
-        }
-        *slot = channel(c)?;
-    }
-    let alpha = if c.eat(&Token::Delim('/')) || (comma && c.eat(&Token::Comma)) { channel(c)?.0 } else { 1.0 };
-    if !c.done() {
-        return None;
-    }
-    let [(x, xp), (y, yp), (z, zp)] = ch;
-    let unit = |v: f32, pct: bool| if pct { v } else { v / 100.0 };
-    let (r, g, b) = match name {
-        "rgb" | "rgba" => {
-            let f = |v: f32, p: bool| if p { v } else { v / 255.0 };
-            (f(x, xp), f(y, yp), f(z, zp))
-        }
-        "color" => space.to_srgb([x, y, z]).into(),
-        "hsl" | "hsla" => hsl(x, unit(y, yp), unit(z, zp)),
-        "hwb" => {
-            let (w, bl) = (unit(y, yp), unit(z, zp));
-            if w + bl >= 1.0 {
-                let g = w / (w + bl);
-                (g, g, g)
-            } else {
-                let (r, g, b) = hsl(x, 1.0, 0.5);
-                let f = |v: f32| v * (1.0 - w - bl) + w;
-                (f(r), f(g), f(b))
-            }
-        }
-        "oklab" => oklab(x, if yp { y * 0.4 } else { y }, if zp { z * 0.4 } else { z }),
-        "oklch" => {
-            let chroma = if yp { y * 0.4 } else { y };
-            oklab(x, chroma * z.to_radians().cos(), chroma * z.to_radians().sin())
-        }
-        "lab" => lab(if xp { x * 100.0 } else { x }, if yp { y * 125.0 } else { y }, if zp { z * 125.0 } else { z }),
-        "lch" => {
-            let chroma = if yp { y * 150.0 } else { y };
-            let h = z.to_radians();
-            lab(if xp { x * 100.0 } else { x }, chroma * h.cos(), chroma * h.sin())
-        }
-        _ => return None,
-    };
-    Some(Color::from_f32(r, g, b, alpha))
-}
-
-fn hsl(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
-    let (s, l) = (s.clamp(0.0, 1.0), l.clamp(0.0, 1.0));
-    let f = |n: f32| {
-        let k = (n + h.rem_euclid(360.0) / 30.0) % 12.0;
-        l - s * l.min(1.0 - l) * (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0)
-    };
-    (f(0.0), f(8.0), f(4.0))
-}
-
-fn srgb_gamma(v: f32) -> f32 {
-    if v <= 0.0031308 {
-        12.92 * v
-    } else {
-        1.055 * v.powf(1.0 / 2.4) - 0.055
-    }
-}
-
-fn oklab(l: f32, a: f32, b: f32) -> (f32, f32, f32) {
-    let l_ = (l + 0.396_337_78 * a + 0.215_803_76 * b).powi(3);
-    let m_ = (l - 0.105_561_346 * a - 0.063_854_17 * b).powi(3);
-    let s_ = (l - 0.089_484_18 * a - 1.291_485_5 * b).powi(3);
-    (
-        srgb_gamma(4.076_741_7 * l_ - 3.307_711_6 * m_ + 0.230_969_94 * s_),
-        srgb_gamma(-1.268_438 * l_ + 2.609_757_4 * m_ - 0.341_319_4 * s_),
-        srgb_gamma(-0.0041960863 * l_ - 0.703_418_6 * m_ + 1.707_614_7 * s_),
-    )
-}
-
-fn lab(l: f32, a: f32, b: f32) -> (f32, f32, f32) {
-    let fy = (l + 16.0) / 116.0;
-    let (fx, fz) = (fy + a / 500.0, fy - b / 200.0);
-    let f = |t: f32| if t > 6.0 / 29.0 { t.powi(3) } else { (116.0 * t - 16.0) / 903.2963 };
-    // D50 white, converted with the Bradford-adapted D50 → sRGB matrix.
-    let (x, y, z) = (0.96422 * f(fx), f(fy), 0.82521 * f(fz));
-    (
-        srgb_gamma(3.1338561 * x - 1.6168667 * y - 0.4906146 * z),
-        srgb_gamma(-0.9787684 * x + 1.9161415 * y + 0.033454 * z),
-        srgb_gamma(0.0719453 * x - 0.2289914 * y + 1.4052427 * z),
-    )
 }
 
 pub fn named_color(name: &str) -> Option<Color> {
@@ -713,7 +493,7 @@ pub fn named_color(name: &str) -> Option<Color> {
 
 /// The colours of the system, in light and dark (CSS Color 4 §6.2 and
 /// appendix A).
-fn system_color(name: &str, dark: bool) -> Option<Color> {
+pub(crate) fn system_color(name: &str, dark: bool) -> Option<Color> {
     let v = match name {
         "canvas" | "activecaption" | "appworkspace" | "background" | "inactivecaption" | "infobackground" | "menu" | "scrollbar" | "window" => (0xffffff, 0x121212),
         "canvastext" | "captiontext" | "infotext" | "menutext" | "windowtext" => (0x000000, 0xffffff),
@@ -725,9 +505,9 @@ fn system_color(name: &str, dark: bool) -> Option<Color> {
         "buttonborder" | "activeborder" | "inactiveborder" | "threeddarkshadow" | "threedhighlight" | "threedlightshadow" | "threedshadow" | "windowframe" => (0x000000, 0xffffff),
         "field" => (0xffffff, 0x3b3b3b),
         "fieldtext" => (0x000000, 0xffffff),
-        "highlight" => (0x0078d7, 0x0078d7),
+        "highlight" => (0x0078d7, 0x2f8fe5),
         "highlighttext" => (0xffffff, 0xffffff),
-        "selecteditem" => (0x0078d7, 0x0078d7),
+        "selecteditem" => (0x0078d7, 0x2f8fe5),
         "selecteditemtext" => (0xffffff, 0xffffff),
         "mark" => (0xffff00, 0xffff00),
         "marktext" => (0x000000, 0x000000),
@@ -802,7 +582,7 @@ mod tests {
     fn color(s: &str) -> Option<Color> {
         let t = tokenize(s);
         let mut c = Cursor::new(&t, units());
-        c.color().flatten().filter(|_| c.done())
+        c.color().flatten().filter(|_| c.done()).map(|c| Color { exact: None, ..c })
     }
     fn lp(s: &str, basis: f32) -> Option<f32> {
         let t = tokenize(s);
@@ -814,10 +594,10 @@ mod tests {
     fn colors() {
         assert!(NAMED.windows(2).all(|w| w[0].0 < w[1].0));
         assert_eq!(color("#F00"), Some(Color::rgb(255, 0, 0)));
-        assert_eq!(color("#11223344"), Some(Color { r: 17, g: 34, b: 51, a: 68 }));
+        assert_eq!(color("#11223344"), Some(Color::rgba(17, 34, 51, 68)));
         assert_eq!(color("RebeccaPurple"), Some(Color::rgb(0x66, 0x33, 0x99)));
-        assert_eq!(color("rgba(1, 2, 3, .5)"), Some(Color { r: 1, g: 2, b: 3, a: 128 }));
-        assert_eq!(color("rgb(100% 0% 0% / 50%)"), Some(Color { r: 255, g: 0, b: 0, a: 128 }));
+        assert_eq!(color("rgba(1, 2, 3, .5)"), Some(Color::rgba(1, 2, 3, 128)));
+        assert_eq!(color("rgb(100% 0% 0% / 50%)"), Some(Color::rgba(255, 0, 0, 128)));
         assert_eq!(color("hsl(120deg 100% 25%)"), Some(Color::rgb(0, 128, 0)));
         assert_eq!(color("hwb(0 100% 0%)"), Some(Color::WHITE));
         assert_eq!(color("oklch(1 0 0)"), Some(Color::WHITE));
@@ -828,11 +608,11 @@ mod tests {
         assert_eq!(color("color(display-p3 1 1 1)"), Some(Color::WHITE));
         assert_eq!(color("color(hsl 1 1 1)"), None);
         assert_eq!(color("rgb(from red r g 128)"), Some(Color::rgb(255, 0, 128)));
-        assert_eq!(color("rgb(from #11223344 b calc(g * 2) r)"), Some(Color { r: 51, g: 68, b: 17, a: 68 }));
-        assert_eq!(color("hsl(from red calc(h + 120) s l / 50%)"), Some(Color { r: 0, g: 255, b: 0, a: 128 }));
+        assert_eq!(color("rgb(from #11223344 b calc(g * 2) r)"), Some(Color::rgba(51, 68, 17, 68)));
+        assert_eq!(color("hsl(from red calc(h + 120) s l / 50%)"), Some(Color::rgba(0, 255, 0, 128)));
         assert_eq!(color("oklch(from white l c h / alpha)"), Some(Color::WHITE));
         assert_eq!(color("color(from red srgb g r b)"), Some(Color::rgb(0, 255, 0)));
-        assert_eq!(color("color-mix(in srgb, currentcolor 50%, transparent)"), Some(Color { r: 0, g: 0, b: 0, a: 128 }));
+        assert_eq!(color("color-mix(in srgb, currentcolor 50%, transparent)"), Some(Color::rgba(0, 0, 0, 128)));
         assert_eq!(color("#12"), None);
         assert_eq!(color("notacolor"), None);
     }

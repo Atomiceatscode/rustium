@@ -100,7 +100,7 @@ fn numbers<const N: usize>(vm: &mut Vm, args: &[Value], from: usize) -> Res<Opti
 
 /// Colours as canvases write them.
 fn color_text(c: Color) -> String {
-    if c.a == 255 {
+    if c.a == 255 && c.exact.is_none() {
         format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b)
     } else {
         cssom::color(c)
@@ -110,6 +110,9 @@ fn parse_color(vm: &mut Vm, s: &Surface, text: &str) -> Option<Color> {
     let tokens = tokenize(text);
     let mut cursor = Cursor::new(&tokens, Default::default());
     let found = cursor.color().filter(|_| cursor.done())?;
+    if s.node.is_none() && rustium_css::color::is_relative(&tokens) {
+        return None;
+    }
     Some(found.unwrap_or_else(|| {
         let core = core(vm);
         s.node.and_then(|n| core.styles.get(n)).map_or(Color::BLACK, |s| s.text.color)
@@ -127,12 +130,18 @@ fn matrix_arg(vm: &mut Vm, args: &[Value], i: usize) -> Res<Option<Matrix>> {
     }
     let mut m = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     for (k, names) in [["a", "m11"], ["b", "m12"], ["c", "m21"], ["d", "m22"], ["e", "m41"], ["f", "m42"]].iter().enumerate() {
+        let mut given: Option<f64> = None;
         for name in names {
             let x = member(vm, v, name)?;
-            if !x.is_undefined() {
-                m[k] = vm.to_number(x)? as f32;
-                break;
+            if x.is_undefined() {
+                continue;
             }
+            let x = vm.to_number(x)?;
+            if given.is_some_and(|g| g != x && !(g.is_nan() && x.is_nan())) {
+                return Err(vm.type_error(format!("The '{}' and '{}' properties are not the same.", names[0], names[1])));
+            }
+            given = Some(x);
+            m[k] = x as f32;
         }
     }
     Ok(m.iter().all(|v| v.is_finite()).then_some(Matrix(m)))
@@ -181,8 +190,14 @@ fn image_source(vm: &mut Vm, v: Value) -> Res<Option<(Rc<Bitmap>, bool)>> {
             return Ok(core_.video_picture(n));
         }
     } else if let Ok(s) = host_data::<Surface>(vm, v) {
-        let c = s.context.borrow();
-        return Ok(Some((Rc::new(c.bitmap()), c.clean)));
+        let (b, clean) = {
+            let c = s.context.borrow();
+            (Rc::new(c.bitmap()), c.clean)
+        };
+        if b.width == 0 || b.height == 0 {
+            return Err(invalid_state(vm, "The image argument is a canvas element with a width or height of 0."));
+        }
+        return Ok(Some((b, clean)));
     } else if let Ok(b) = host_data::<BitmapData>(vm, v) {
         return match &*b.0.borrow() {
             Some(p) => Ok(Some((p.clone(), b.1))),
