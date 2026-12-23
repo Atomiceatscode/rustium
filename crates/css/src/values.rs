@@ -112,12 +112,99 @@ pub enum Size {
     MinContent,
     MaxContent,
     FitContent,
+    /// All of the space there is.
+    Stretch,
+    Calc(Rc<CalcSize>),
+}
+
+/// A `calc-size()`: something made of another size.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalcSize {
+    pub basis: Basis,
+    /// The word `size` in it stands for the basis.
+    pub made: crate::math::Node,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum Basis {
+    Any,
+    /// All of the size around it. If that is not known, everything made of
+    /// it is like `auto`.
+    Percent,
+    /// The size of the content, for `flex-basis`.
+    Content,
+    Of(Size),
+}
+
+impl CalcSize {
+    /// Whether it is made of what `auto` gives.
+    pub fn is_auto(&self) -> bool {
+        match &self.basis {
+            Basis::Of(Size::Auto) => true,
+            Basis::Of(Size::Calc(c)) => c.is_auto(),
+            _ => false,
+        }
+    }
+    /// Without other functions like it or lengths as its basis. Nothing if
+    /// that takes too much.
+    fn flat(&self) -> Option<CalcSize> {
+        Some(match &self.basis {
+            Basis::Of(Size::Lp(l)) if l.has_pct() => {
+                let of = match l {
+                    Lp::Linear { px, pct } => {
+                        let part = crate::math::Node::Word("size").weigh(*pct, crate::math::Node::px(*px as f64), 1.0);
+                        if *px == 0.0 { crate::math::Node::Word("size").times(*pct) } else { part }
+                    }
+                    l => l.into(),
+                };
+                CalcSize { basis: Basis::Percent, made: self.made.of_size(&of) }
+            }
+            Basis::Of(Size::Lp(l)) => CalcSize { basis: Basis::Any, made: self.made.of_size(&l.into()) },
+            Basis::Of(Size::Calc(c)) => {
+                let c = c.flat()?;
+                let made = self.made.of_size(&c.made);
+                (made.count() < 10_000).then_some(())?;
+                CalcSize { basis: c.basis, made }
+            }
+            Basis::Content => CalcSize { basis: Basis::Of(Size::MaxContent), made: self.made.clone() },
+            _ => self.clone(),
+        })
+    }
 }
 
 impl Size {
-    /// Whether the size is one of the keywords that measure content.
+    /// Whether the size is about the content.
     pub fn is_content(&self) -> bool {
-        matches!(self, Size::MinContent | Size::MaxContent | Size::FitContent)
+        match self {
+            Size::MinContent | Size::MaxContent | Size::FitContent => true,
+            Size::Calc(c) => match &c.basis {
+                Basis::Any | Basis::Percent => false,
+                Basis::Content => true,
+                Basis::Of(s) => *s == Size::Auto || s.is_content(),
+            },
+            _ => false,
+        }
+    }
+
+    /// Part of the way from one size to another. `keywords` allows it
+    /// between lengths and words.
+    pub(crate) fn weigh(&self, a: f32, o: &Size, b: f32, keywords: bool) -> Option<Size> {
+        let flat = |s: &Size| match s {
+            Size::Lp(l) => Some(CalcSize { basis: Basis::Any, made: l.into() }),
+            Size::Calc(c) => c.flat(),
+            s => Some(CalcSize { basis: Basis::Of(s.clone()), made: crate::math::Node::Word("size") }),
+        };
+        if self == o && (a + b - 1.0).abs() < 1e-4 {
+            return Some(self.clone());
+        }
+        if !keywords && !matches!((self, o), (Size::Calc(_), _) | (_, Size::Calc(_))) {
+            return None;
+        }
+        let (x, y) = (flat(self)?, flat(o)?);
+        let basis = match (x.basis, y.basis) {
+            (Basis::Any, b) | (b, Basis::Any) => b,
+            (a, b) => (a == b).then_some(a)?,
+        };
+        Some(Size::Calc(Rc::new(CalcSize { basis, made: x.made.weigh(a, y.made, b) })))
     }
 }
 
@@ -414,19 +501,40 @@ impl<'a> Cursor<'a> {
         if let Some(l) = self.lp() {
             return Some(Size::Lp(l));
         }
-        self.attempt(|c| match c.peek()? {
-            Token::Function(f) if &**f == "fit-content" => {
-                c.enter();
-                Some(Size::FitContent)
-            }
-            _ => Some(match c.ident()?.as_str() {
+        fn calc(start: crate::math::Start, made: crate::math::Node, units: &Units) -> Option<Size> {
+            use crate::math::Start;
+            let basis = match start {
+                Start::Word(w) => match &*w {
+                    "any" => Basis::Any,
+                    "content" => Basis::Content,
+                    w => Basis::Of(sizing(w).filter(|_| w != "none")?),
+                },
+                Start::Length(n) => Basis::Of(Size::Lp(crate::math::to_lp(n.simplify(Some(units))))),
+                Start::Nested(n) => Basis::Of(calc(n.0, n.1, units)?),
+            };
+            Some(Size::Calc(Rc::new(CalcSize { basis, made: made.simplify(Some(units)) })))
+        }
+        fn sizing(word: &str) -> Option<Size> {
+            Some(match word {
                 "auto" | "none" => Size::Auto,
                 "min-content" => Size::MinContent,
                 "max-content" => Size::MaxContent,
                 "fit-content" | "-moz-fit-content" | "-webkit-fit-content" => Size::FitContent,
-                "stretch" | "-webkit-fill-available" | "-moz-available" => Size::Lp(Lp::pct(1.0)),
+                "stretch" | "-webkit-fill-available" | "-moz-available" => Size::Stretch,
                 _ => return None,
-            }),
+            })
+        }
+        self.attempt(|c| match c.peek()? {
+            Token::Function(f) if f.eq_ignore_ascii_case("calc-size") => {
+                let units = c.units;
+                let (start, made) = crate::math::calc_size(c)?;
+                calc(start, made, &units)
+            }
+            Token::Function(f) if &**f == "fit-content" => {
+                c.enter();
+                Some(Size::FitContent)
+            }
+            _ => sizing(&c.ident()?),
         })
     }
 

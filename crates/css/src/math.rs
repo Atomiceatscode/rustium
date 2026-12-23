@@ -83,7 +83,7 @@ pub enum Node {
 }
 
 /// The words that may stand for the components of a colour.
-const NAMED: [&str; 13] = ["r", "g", "b", "h", "s", "l", "w", "a", "c", "x", "y", "z", "alpha"];
+const NAMED: [&str; 14] = ["size", "r", "g", "b", "h", "s", "l", "w", "a", "c", "x", "y", "z", "alpha"];
 
 const FUNCTIONS: &[&str] = &[
     "calc", "min", "max", "clamp", "round", "mod", "rem", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "pow",
@@ -193,7 +193,7 @@ fn value(c: &mut Cursor) -> Option<(Node, Kind)> {
                 i => {
                     let name = NAMES.with_borrow(|l| l.iter().find(|n| **n == i).copied())?;
                     c.bump();
-                    return Some((Node::Word(name), Kind::NUMBER));
+                    return Some((Node::Word(name), if name == "size" { Kind::of(LENGTH) } else { Kind::NUMBER }));
                 }
             };
             c.bump();
@@ -461,7 +461,7 @@ fn plain_clamp(name: &'static str, mut args: Vec<Node>) -> (&'static str, Vec<No
 // ---- simplification ----------------------------------------------------
 
 impl Node {
-    fn px(v: f64) -> Node {
+    pub(crate) fn px(v: f64) -> Node {
         Node::Value(v, Unit::Dimension("px".into()))
     }
 
@@ -815,9 +815,104 @@ impl Node {
     }
 }
 
+/// What `calc-size()` starts from.
+pub(crate) enum Start {
+    Word(String),
+    Length(Node),
+    Nested(Box<(Start, Node)>),
+}
+
+/// Reads a `calc-size()` function: what it starts from and what it makes of
+/// that. Words are not checked.
+pub(crate) fn calc_size(c: &mut Cursor) -> Option<(Start, Node)> {
+    let Some(Token::Function(f)) = c.peek() else { return None };
+    f.eq_ignore_ascii_case("calc-size").then_some(())?;
+    let mut inner = c.enter()?;
+    let c = &mut inner;
+    let length = |(n, k): (Node, Kind)| (k.of_lengths() == Kind::of(LENGTH)).then_some(n);
+    let start = match c.peek()? {
+        Token::Ident(_) => Start::Word(c.ident()?),
+        Token::Function(f) if f.eq_ignore_ascii_case("calc-size") => Start::Nested(calc_size(c)?.into()),
+        _ => Start::Length(length(value(c)?)?),
+    };
+    c.eat(&Token::Comma).then_some(())?;
+    let any = matches!(&start, Start::Word(w) if w == "any");
+    let made = length(with_names(if any { &[] } else { &["size"] }, || sum(c))?)?;
+    c.done().then_some((start, made))
+}
+impl Node {
+    /// Puts something in the place of `size`.
+    pub(crate) fn of_size(&self, size: &Node) -> Node {
+        let all = |l: &[Node]| l.iter().map(|n| n.of_size(size)).collect();
+        match self {
+            Node::Word("size") => size.clone(),
+            Node::Negate(n) => Node::Negate(n.of_size(size).into()),
+            Node::Invert(n) => Node::Invert(n.of_size(size).into()),
+            Node::Sum(l) => Node::Sum(all(l)),
+            Node::Product(l) => Node::Product(all(l)),
+            Node::Call(name, l) => Node::Call(name, all(l)),
+            n => n.clone(),
+        }
+    }
+    /// How many parts there are.
+    pub(crate) fn count(&self) -> usize {
+        match self {
+            Node::Value(..) | Node::Word(_) => 1,
+            Node::Negate(n) | Node::Invert(n) => 1 + n.count(),
+            Node::Sum(l) | Node::Product(l) | Node::Call(_, l) => 1 + l.iter().map(Node::count).sum::<usize>(),
+        }
+    }
+    /// The same for a known size, worked out.
+    pub fn sized(&self, size: f32, basis: f32) -> f32 {
+        length(&self.of_size(&Node::px(size as f64)), basis)
+    }
+    /// The text inside of a function.
+    pub(crate) fn inner(&self) -> String {
+        bare(self)
+    }
+    pub(crate) fn times(self, f: f32) -> Node {
+        Node::Product(vec![Node::Value(exact(f), Unit::None), self])
+    }
+    /// `self * a + other * b`.
+    pub(crate) fn weigh(self, a: f32, other: Node, b: f32) -> Node {
+        let part = |n: Node, f: f64| match n {
+            Node::Value(v, u) => Node::Value(v * f, u),
+            Node::Product(mut l) if matches!(l[0], Node::Value(_, Unit::None)) => {
+                let Node::Value(v, _) = l.remove(0) else { unreachable!() };
+                match (v * f == 1.0, l.len()) {
+                    (true, 1) => l.remove(0),
+                    (true, _) => Node::Product(l),
+                    _ => {
+                        l.insert(0, Node::Value(v * f, Unit::None));
+                        Node::Product(l)
+                    }
+                }
+            }
+            n => Node::Product(vec![Node::Value(f, Unit::None), n]),
+        };
+        let (x, y) = if a == 1.0 && b == 1.0 { (self, other) } else { (part(self, exact(a)), part(other, exact(b))) };
+        match (x, y) {
+            (Node::Value(v, u), Node::Value(w, x)) if u == x => Node::Value(v + w, u),
+            (x, y @ Node::Value(..)) => Node::Sum(vec![y, x]),
+            (x, y) => Node::Sum(vec![x, y]),
+        }
+    }
+}
+fn calc_size_text((start, made): (Start, Node)) -> String {
+    let start = match start {
+        Start::Word(w) => w,
+        Start::Length(n) => n.simplify(None).text(true),
+        Start::Nested(n) => calc_size_text(*n),
+    };
+    format!("calc-size({start}, {})", made.simplify(None).inner())
+}
+
 /// The canonical text of a value that is a math function.
 pub fn specified(t: &[Token]) -> Option<String> {
     let mut c = Cursor::new(t, Units::default());
+    if matches!(&t[0], Token::Function(f) if f.eq_ignore_ascii_case("calc-size")) {
+        return calc_size(&mut c).filter(|_| c.done()).map(calc_size_text);
+    }
     let (n, _) = parse(&mut c)?;
     if !c.done() {
         return None;
@@ -890,7 +985,7 @@ impl From<&Lp> for Node {
     }
 }
 
-fn to_lp(n: Node) -> Lp {
+pub(crate) fn to_lp(n: Node) -> Lp {
     if n.any(&|v, _| v.is_nan()) {
         return Lp::ZERO;
     }

@@ -5,7 +5,7 @@ use crate::properties::{is_known, supports};
 use crate::style::*;
 use crate::tokenizer::{tokenize, Token};
 use crate::math::gives;
-use crate::values::{Color, Cursor as Cur, Lp, Size, Units};
+use crate::values::{Basis, Color, Cursor as Cur, Lp, Size, Units};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -121,6 +121,7 @@ pub(crate) fn plausible(name: &str, value: &[Token]) -> bool {
     // One of some keywords, for each entry of the list.
     let words = |l: &[&str]| commas(value).into_iter().all(|t| l.contains(&ident(trim(t)).as_str()));
     match name {
+        "interpolate-size" => words(&["numeric-only", "allow-keywords"]) && commas(value).len() == 1,
         "transition-duration" | "transition-delay" | "animation-duration" | "animation-delay" => commas(value).into_iter().all(|t| {
             let t = trim(t);
             let negative = matches!(t, [Token::Dimension(v, _)] if *v < 0.0);
@@ -1344,7 +1345,7 @@ fn text(t: &[Token], lengths: bool, lower: bool, raw: bool) -> String {
                         continue;
                     }
                 }
-                if !raw && crate::math::is_math(f) {
+                if !raw && (crate::math::is_math(f) || f.eq_ignore_ascii_case("calc-size")) {
                     let end = block_end(t, i).min(t.len() - 1);
                     if let Some(v) = crate::math::specified(&t[i..=end]) {
                         out += &v;
@@ -1447,6 +1448,16 @@ fn size(s: &Size, auto: &str) -> String {
         Size::MinContent => "min-content".into(),
         Size::MaxContent => "max-content".into(),
         Size::FitContent => "fit-content".into(),
+        Size::Stretch => "stretch".into(),
+        Size::Calc(c) => {
+            let basis = match &c.basis {
+                Basis::Any => "any".into(),
+                Basis::Percent => "100%".into(),
+                Basis::Content => "content".into(),
+                Basis::Of(s) => size(s, "auto"),
+            };
+            format!("calc-size({basis}, {})", c.made.inner())
+        }
     }
 }
 fn display(d: Display) -> &'static str {

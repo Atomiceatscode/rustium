@@ -174,6 +174,12 @@ impl Layouter<'_> {
                 (at_top, cleared) = (false, false);
                 continue;
             }
+            let fills = |z: &Size| matches!(z, Size::Stretch | Size::Calc(_));
+            if fills(&s.height) || fills(&s.min_height) || fills(&s.max_height) {
+                let e = self.edges(id, cw);
+                let open = |side: usize| !self.establishes_bfc(id) && e.bp(side) == 0.0;
+                self.joined = Some((c, [open(TOP), open(BOTTOM)]));
+            }
             let base = flow.y + y + if at_top { 0.0 } else { pending.value() };
             let top = self.collapsed_top(c, cw, flow.floats, base);
             let mut cy = if at_top { y } else { y + pending.join(top).value() };

@@ -112,19 +112,26 @@ impl Layouter<'_> {
             let bp = e.bp_h();
             let avail = cw - e.margin_h();
             let basis = if s.flex_basis == Size::Auto { &s.width } else { &s.flex_basis };
-            item.base = match self.resolve_width(id, basis, cw, avail, &e) {
+            let mut auto = |this: &mut Self| {
+                let mut own = |this: &mut Self| this.own_intrinsic(id, &e).1;
+                if s.flex_basis == Size::Auto {
+                    return own(this);
+                }
+                this.width_of(id, &s.width, cw, avail, &e, &mut own).unwrap_or_else(|| own(this))
+            };
+            item.base = match self.width_of(id, basis, cw, avail, &e, &mut auto) {
                 Some(w) => w,
                 None => {
                     let c = Constraint::new(cw, ch, Width::Shrink(f32::MAX));
                     match s.aspect_ratio.and_then(|_| self.definite_height(id, &c, &e, bp)) {
-                        Some(h) if definite(&s.height, ch).is_some() => {
+                        Some(h) if height_of(s, &s.height, ch, &e, None).is_some() => {
                             (h - e.bp_v()) * s.aspect_ratio.unwrap_or(1.0) + bp
                         }
                         _ => self.intrinsic(id).1,
                     }
                 }
             };
-            item.min = match self.resolve_width(id, &s.min_width, cw, avail, &e) {
+            item.min = match self.width_of(id, &s.min_width, cw, avail, &e, &mut |this| this.auto_min_width(id, cw, &e)) {
                 Some(w) => w,
                 None => self.auto_min_width(id, cw, &e),
             };
@@ -136,25 +143,38 @@ impl Layouter<'_> {
             let w = self.cross_width(&item, cw, ch);
             let c = Constraint::new(cw, ch, Width::Exact(w));
             let basis = if s.flex_basis == Size::Auto { &s.height } else { &s.flex_basis };
-            let specified = definite(basis, ch).map(|h| Self::to_border_box(s, h, e.box_v()));
+            let specified = height_of(s, basis, ch, &e, None);
             item.base = match specified {
                 Some(h) => h,
+                None if matches!(s.flex_basis, Size::Calc(_)) => {
+                    let of_height = matches!(&s.flex_basis, Size::Calc(c) if c.is_auto());
+                    let content = self.measure(id, Constraint { auto_height: !of_height, ..c }).h;
+                    height_of(s, basis, ch, &e, Some(content)).unwrap_or(content)
+                }
                 None => self.measure(id, Constraint { auto_height: s.flex_basis != Size::Auto, ..c }).h,
             };
-            item.min = match definite(&s.min_height, ch) {
-                Some(h) => Self::to_border_box(s, h, e.box_v()),
+            item.min = match height_of(s, &s.min_height, ch, &e, None) {
+                Some(h) => h,
+                None if matches!(&s.min_height, Size::Calc(c) if c.is_auto()) && s.clips() => {
+                    height_of(s, &s.min_height, ch, &e, Some(bp)).unwrap_or(bp)
+                }
+                None if s.min_height.is_content() => {
+                    let content = self.measure(id, Constraint { auto_height: true, ..c }).h;
+                    height_of(s, &s.min_height, ch, &e, Some(content)).unwrap_or(bp)
+                }
                 None if s.min_height != Size::Auto || s.clips() => bp,
                 None if specified.is_none() && s.flex_basis == Size::Auto => item.base,
                 None => {
                     let content = self.measure(id, Constraint { auto_height: true, ..c }).h;
-                    match definite(&s.height, ch) {
-                        Some(h) => content.min(Self::to_border_box(s, h, e.box_v())),
+                    match height_of(s, &s.height, ch, &e, None) {
+                        Some(h) => content.min(h),
                         None => content,
                     }
                 }
             };
-            if let Some(h) = definite(&s.max_height, ch) {
-                item.max = Self::to_border_box(s, h, e.box_v());
+            let content = s.max_height.is_content().then(|| self.measure(id, Constraint { auto_height: true, ..c }).h);
+            if let Some(h) = height_of(s, &s.max_height, ch, &e, content) {
+                item.max = h;
             }
         }
         item.hypothetical = item.base.min(item.max).max(item.min);

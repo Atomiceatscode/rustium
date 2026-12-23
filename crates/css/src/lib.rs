@@ -34,4 +34,4 @@ pub use fast::QuickMap;
 pub use restyle::{Feature, Touched};
 pub use selector::{MatchContext, PseudoElement};
 pub use style::ComputedStyle;
-pub use values::{Color, FontSizes, FontUnits, Lp, NoFonts, Size};
+pub use values::{Basis, Color, FontSizes, FontUnits, Lp, NoFonts, Size};

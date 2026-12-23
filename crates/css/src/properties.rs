@@ -4,7 +4,7 @@ use crate::media::Viewport;
 use crate::selector::split_commas;
 use crate::style::*;
 use crate::tokenizer::Token;
-use crate::values::{is_font_unit, Calc, Color, Cursor as Cur, FontSizes, FontUnits, Lp, NoFonts, Size, Units};
+use crate::values::{Basis, is_font_unit, Calc, Color, Cursor as Cur, FontSizes, FontUnits, Lp, NoFonts, Size, Units};
 use std::rc::Rc;
 
 /// Everything a declaration's computed value can depend on.
@@ -430,12 +430,12 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
         "right" => set!(s.inset[RIGHT], margin(c)?),
         "bottom" => set!(s.inset[BOTTOM], margin(c)?),
         "left" => set!(s.inset[LEFT], margin(c)?),
-        "width" => set!(s.width, c.size()?),
-        "height" => set!(s.height, c.size()?),
-        "min-width" => set!(s.min_width, c.size()?),
-        "min-height" => set!(s.min_height, c.size()?),
-        "max-width" => set!(s.max_width, c.size()?),
-        "max-height" => set!(s.max_height, c.size()?),
+        "width" => set!(s.width, sizing(c, false)?),
+        "height" => set!(s.height, sizing(c, false)?),
+        "min-width" => set!(s.min_width, sizing(c, false)?),
+        "min-height" => set!(s.min_height, sizing(c, false)?),
+        "max-width" => set!(s.max_width, sizing(c, false).filter(|z| !matches!(z, Size::Calc(c) if c.is_auto()))?),
+        "max-height" => set!(s.max_height, sizing(c, false).filter(|z| !matches!(z, Size::Calc(c) if c.is_auto()))?),
         "aspect-ratio" => {
             let auto = c.eat_ident("auto");
             let ratio = match c.number() {
@@ -1190,7 +1190,7 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
         }
         "flex-grow" => set!(s.flex_grow, c.number()?.max(0.0)),
         "flex-shrink" => set!(s.flex_shrink, c.number()?.max(0.0)),
-        "flex-basis" => set!(s.flex_basis, if c.eat_ident("content") { Size::MaxContent } else { c.size()? }),
+        "flex-basis" => set!(s.flex_basis, if c.eat_ident("content") { Size::MaxContent } else { sizing(c, true)? }),
         "flex" => {
             let (mut g, mut sh, mut b) = (1.0, 1.0, Size::Lp(Lp::ZERO));
             if c.eat_ident("none") {
@@ -1209,7 +1209,7 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
                         }
                         numbers += 1;
                     } else {
-                        b = if c.eat_ident("content") { Size::MaxContent } else { c.size()? };
+                        b = if c.eat_ident("content") { Size::MaxContent } else { sizing(c, true)? };
                     }
                 }
             }
@@ -1310,6 +1310,21 @@ fn comma_list<T>(value: &[Token], units: Units, f: impl Fn(&mut Cur) -> Option<T
             f(&mut c).filter(|_| c.done())
         })
         .collect()
+}
+
+/// A size. Only `flex-basis` can be about `content`.
+fn sizing(c: &mut Cur, content: bool) -> Option<Size> {
+    fn has_content(z: &Size) -> bool {
+        match z {
+            Size::Calc(c) => match &c.basis {
+                Basis::Content => true,
+                Basis::Of(z) => has_content(z),
+                Basis::Any | Basis::Percent => false,
+            },
+            _ => false,
+        }
+    }
+    c.size().filter(|z| content || !has_content(z))
 }
 
 fn margin(c: &mut Cur) -> Option<Size> {

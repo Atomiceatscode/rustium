@@ -695,11 +695,27 @@ pub fn apply_layers(s: &mut ComputedStyle, layers: &[Layer], skip: &dyn Fn(&str)
                 local = k.easing.at(local, layer.before);
             }
             let (va, vb) = (value(a), value(b));
-            if local == 0.0 || !interpolate(s, name, &va, &vb, local as f32) {
+            if local == 0.0 && !sizes_of_content(&va, &vb, name) || !interpolate(s, name, &va, &vb, local as f32) {
                 assign(s, if local < 0.5 { &va } else { &vb }, name);
             }
         }
     }
+}
+
+/// Whether one of two sizes depends on the content. That shows even where
+/// the other one counts for nothing.
+fn sizes_of_content(a: &ComputedStyle, b: &ComputedStyle, name: &str) -> bool {
+    let of = |s: &ComputedStyle| match name {
+        "width" => s.width.clone(),
+        "height" => s.height.clone(),
+        "min-width" => s.min_width.clone(),
+        "min-height" => s.min_height.clone(),
+        "max-width" => s.max_width.clone(),
+        "max-height" => s.max_height.clone(),
+        "flex-basis" => s.flex_basis.clone(),
+        _ => Size::Lp(Lp::ZERO),
+    };
+    [a, b].into_iter().any(|s| !matches!(of(s), Size::Lp(_)))
 }
 
 // ---- interpolation ----------------------------------------------------
@@ -1080,7 +1096,12 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
     }
     macro_rules! size {
         ($($f:tt)+) => {
-            match a.$($f)+.blend(&b.$($f)+, x, y) {
+            match a.$($f)+.blend(&b.$($f)+, x, y).or_else(|| {
+                // `none` is no size.
+                let none = name.starts_with("max") && (a.$($f)+ == Size::Auto || b.$($f)+ == Size::Auto);
+                let words = out.raw("interpolate-size").is_some_and(|v| v.iter().any(|t| t.is_ident("allow-keywords")));
+                a.$($f)+.weigh(x, &b.$($f)+, y, words).filter(|_| !none)
+            }) {
                 Some(Size::Lp(l)) => { out.$($f)+ = Size::Lp(positive(l)); true }
                 Some(v) => { out.$($f)+ = v; true }
                 None => false,
@@ -1286,7 +1307,7 @@ pub fn differs(a: &ComputedStyle, b: &ComputedStyle, name: &str) -> bool {
 
 /// Whether a change between two values can be gradual.
 pub fn is_gradual(a: &ComputedStyle, b: &ComputedStyle, name: &str) -> bool {
-    interpolate(&mut a.clone(), name, a, b, 0.5)
+    interpolate(&mut b.clone(), name, a, b, 0.5)
 }
 
 #[cfg(test)]
