@@ -120,7 +120,17 @@ impl Vm {
         self.buffer(o)?.data.as_ref()
     }
     pub fn bytes_mut(&mut self, o: ObjId) -> Option<&mut Vec<u8>> {
-        self.buffer_mut(o)?.data.as_mut()
+        self.buffer_mut(o).filter(|b| !b.fixed)?.data.as_mut()
+    }
+    /// Whether an array or `DataView` shows a buffer that never changes.
+    pub(crate) fn is_immutable(&self, o: ObjId) -> bool {
+        self.view(o).and_then(|t| self.buffer(t.buffer)).is_some_and(|b| b.fixed)
+    }
+    fn check_writable(&mut self, o: ObjId) -> Res<()> {
+        if self.is_immutable(o) {
+            return Err(self.type_error("Cannot write to an immutable ArrayBuffer"));
+        }
+        Ok(())
     }
     pub(crate) fn is_resizable(&self, buffer: ObjId) -> bool {
         self.buffer(buffer).is_some_and(|b| b.max.is_some())
@@ -164,7 +174,7 @@ impl Vm {
     pub(crate) fn typed_store(&mut self, o: ObjId, i: usize, v: f64) -> bool {
         let Some((buffer, ty, at)) = self.typed_place(o, i) else { return false };
         let Kind::Buffer(b) = &mut self.heap[buffer].kind else { return false };
-        let (None, Some(data)) = (b.max, &mut b.data) else { return false };
+        let (None, false, Some(data)) = (b.max, b.fixed, &mut b.data) else { return false };
         let int = crate::number::to_int32;
         macro_rules! put {
             ($v:expr) => {{
@@ -247,7 +257,7 @@ impl Vm {
 
     pub fn new_buffer(&mut self, data: Vec<u8>) -> ObjId {
         self.heap.allocated += data.len();
-        self.new_kind(P::ArrayBuffer, Kind::Buffer(Box::new(Buffer { data: Some(data), max: None, shared: false })))
+        self.new_kind(P::ArrayBuffer, Kind::Buffer(Box::new(Buffer { data: Some(data), max: None, shared: false, fixed: false })))
     }
     /// A typed array over a whole buffer.
     pub fn new_typed_array(&mut self, ty: ElemType, buffer: ObjId) -> ObjId {
@@ -341,7 +351,7 @@ fn new_buffer(vm: &mut Vm, args: &[Value], shared: bool) -> Res {
         return Err(vm.range_error("Array buffer allocation failed"));
     }
     let data = vm.allocate(n)?;
-    let b = Buffer { data: Some(data), max: max.map(|m| m as usize), shared };
+    let b = Buffer { data: Some(data), max: max.map(|m| m as usize), shared, fixed: false };
     Ok(Value::Obj(vm.new_with(Some(p), Kind::Buffer(Box::new(b)))))
 }
 
@@ -381,6 +391,9 @@ fn slice_buffer(vm: &mut Vm, this: Value, args: &[Value], shared: bool) -> Res {
     if (size as f64) < len {
         return Err(vm.type_error("Species constructor returned a too small ArrayBuffer"));
     }
+    if vm.buffer(new).is_some_and(|b| b.fixed) {
+        return Err(vm.type_error("Species constructor returned an immutable ArrayBuffer"));
+    }
     let Some(data) = vm.bytes(o) else { return detached(vm, &name) };
     // The buffer may have shrunk meanwhile.
     let from = (from as usize).min(data.len());
@@ -409,10 +422,13 @@ fn resize(vm: &mut Vm, this: Value, args: &[Value], shared: bool) -> Res {
     Ok(Value::Undefined)
 }
 
-fn transfer(vm: &mut Vm, this: Value, args: &[Value], fixed: bool) -> Res {
+fn transfer(vm: &mut Vm, this: Value, args: &[Value], fixed: bool, immutable: bool) -> Res {
     let o = this_buffer(vm, this, false, "transfer")?;
     let n = if arg(args, 0).is_undefined() { None } else { Some(vm.to_index(args[0])?) };
     let Some(old) = vm.bytes(o).map(Vec::len) else { return detached(vm, "ArrayBuffer.prototype.transfer") };
+    if vm.buffer(o).is_some_and(|b| b.fixed) {
+        return Err(vm.type_error("Cannot transfer an immutable ArrayBuffer"));
+    }
     let n = n.unwrap_or(old as f64);
     let max = vm.buffer(o).and_then(|b| b.max).filter(|_| !fixed);
     if n > MAX_BYTES || max.is_some_and(|m| n > m as f64) {
@@ -420,7 +436,7 @@ fn transfer(vm: &mut Vm, this: Value, args: &[Value], fixed: bool) -> Res {
     }
     let mut data = vm.buffer_mut(o).and_then(|b| b.data.take()).unwrap_or_default();
     data.resize(n as usize, 0);
-    let b = Buffer { data: Some(data), max, shared: false };
+    let b = Buffer { data: Some(data), max, shared: false, fixed: immutable };
     Ok(Value::Obj(vm.new_kind(P::ArrayBuffer, Kind::Buffer(Box::new(b)))))
 }
 
@@ -451,8 +467,29 @@ fn buffers(vm: &mut Vm) {
     });
     vm.method(p, "slice", 2, |vm, this, args| slice_buffer(vm, this, args, false));
     vm.method(p, "resize", 1, |vm, this, args| resize(vm, this, args, false));
-    vm.method(p, "transfer", 0, |vm, this, args| transfer(vm, this, args, false));
-    vm.method(p, "transferToFixedLength", 0, |vm, this, args| transfer(vm, this, args, true));
+    vm.method(p, "transfer", 0, |vm, this, args| transfer(vm, this, args, false, false));
+    vm.method(p, "transferToFixedLength", 0, |vm, this, args| transfer(vm, this, args, true, false));
+    vm.method(p, "transferToImmutable", 0, |vm, this, args| transfer(vm, this, args, true, true));
+    vm.method(p, "sliceToImmutable", 2, |vm, this, args| {
+        let o = this_buffer(vm, this, false, "sliceToImmutable")?;
+        let Some(n) = vm.bytes(o).map(|b| b.len() as f64) else { return detached(vm, "sliceToImmutable") };
+        let from = vm.relative(arg(args, 0), n, 0.0)?;
+        let to = vm.relative(arg(args, 1), n, n)?;
+        let Some(data) = vm.bytes(o) else { return detached(vm, "sliceToImmutable") };
+        if (data.len() as f64) < to {
+            return Err(vm.range_error("The ArrayBuffer became too short"));
+        }
+        let data = data[from as usize..to.max(from) as usize].to_vec();
+        let new = vm.new_buffer(data);
+        if let Some(b) = vm.buffer_mut(new) {
+            b.fixed = true;
+        }
+        Ok(Value::Obj(new))
+    });
+    vm.getter(p, "immutable", |vm, this, _| {
+        let o = this_buffer(vm, this, false, "immutable")?;
+        Ok(vm.buffer(o).is_some_and(|b| b.fixed).into())
+    });
     vm.tag(p, "ArrayBuffer");
 
     let p = vm.new_proto(P::SharedArrayBuffer, P::Object);
@@ -593,7 +630,7 @@ fn allocate_elements(vm: &mut Vm, ty: ElemType, n: f64) -> Res<ObjId> {
         return Err(vm.range_error(format!("Invalid typed array length: {}", number::to_string(n))));
     }
     let data = vm.allocate(n * ty.size() as f64)?;
-    Ok(vm.new_kind(P::ArrayBuffer, Kind::Buffer(Box::new(Buffer { data: Some(data), max: None, shared: false }))))
+    Ok(vm.new_kind(P::ArrayBuffer, Kind::Buffer(Box::new(Buffer { data: Some(data), max: None, shared: false, fixed: false }))))
 }
 
 /// Copies elements between typed arrays of the same content type.
@@ -601,6 +638,9 @@ fn copy(vm: &mut Vm, from: ObjId, start: usize, to: ObjId, at: usize, n: usize) 
     let (Some(x), Some(y)) = (vm.elem_type(from), vm.elem_type(to)) else { return Ok(()) };
     if x == y {
         let size = x.size();
+        if start >= vm.typed_len(from) {
+            return Ok(());
+        }
         let n = n.min(vm.typed_len(from).saturating_sub(start)).min(vm.typed_len(to).saturating_sub(at)) * size;
         let (Some(a), Some(b)) = (vm.view(from), vm.view(to)) else { return Ok(()) };
         let (fb, fo, tb, to) = (a.buffer, a.offset + start * size, b.buffer, b.offset + at * size);
@@ -650,6 +690,7 @@ fn create(vm: &mut Vm, c: ObjId, args: &[Value], name: &str) -> Res<ObjId> {
     let o = vm.construct(c, args, c)?;
     let (o, n) = validate(vm, Value::Obj(o), name)?;
     if let [Value::Num(want)] = args {
+        vm.check_writable(o)?;
         if (n as f64) < *want {
             return Err(vm.type_error("Derived TypedArray constructor created an array which was too small"));
         }
@@ -744,6 +785,7 @@ fn arrays(vm: &mut Vm) {
         ("join", 1, join),
         ("reverse", 0, |vm, this, _| {
             let (o, n) = validate(vm, this, "reverse")?;
+            vm.check_writable(o)?;
             reverse(vm, o, n);
             Ok(this)
         }),
@@ -759,6 +801,7 @@ fn arrays(vm: &mut Vm) {
         ("sort", 1, |vm, this, args| {
             check_comparator(vm, args)?;
             let (o, n) = validate(vm, this, "sort")?;
+            vm.check_writable(o)?;
             sort(vm, o, o, n, arg(args, 0))?;
             Ok(this)
         }),
@@ -862,6 +905,7 @@ fn at(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
 
 fn copy_within(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     let (o, n) = validate(vm, this, "copyWithin")?;
+    vm.check_writable(o)?;
     let len = n as f64;
     let to = vm.relative(arg(args, 0), len, 0.0)?;
     let from = vm.relative(arg(args, 1), len, 0.0)?;
@@ -972,6 +1016,7 @@ fn reduce(vm: &mut Vm, this: Value, args: &[Value], right: bool) -> Res {
 
 fn fill(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     let (o, n) = validate(vm, this, "fill")?;
+    vm.check_writable(o)?;
     let ty = vm.elem_type(o).unwrap_or(U8);
     let raw = vm.to_raw(ty, arg(args, 0))?;
     let from = vm.relative(arg(args, 1), n as f64, 0.0)? as usize;
@@ -1071,6 +1116,7 @@ fn reverse(vm: &mut Vm, o: ObjId, n: usize) {
 fn set(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     let Value::Obj(o) = this else { return Err(vm.type_error("this is not a typed array.")) };
     let Some(ty) = vm.elem_type(o) else { return Err(vm.type_error("this is not a typed array.")) };
+    vm.check_writable(o)?;
     let at = vm.to_integer(arg(args, 1))?;
     if at < 0.0 {
         return Err(vm.range_error("offset is out of bounds"));
@@ -1114,7 +1160,8 @@ fn slice(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
         let (_, now) = validate(vm, this, "slice")?;
         let from = from as usize;
         let count = (to as usize).min(now).saturating_sub(from);
-        if vm.elem_type(o) == vm.elem_type(new) {
+        let same = |vm: &Vm| Some(vm.view(o)?.buffer == vm.view(new)?.buffer);
+        if vm.elem_type(o) == vm.elem_type(new) && same(vm) != Some(true) {
             copy(vm, o, from, new, 0, count)?;
         } else {
             for i in 0..count {
@@ -1153,6 +1200,11 @@ fn with(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     }
     let new = create_same(vm, o, n)?;
     copy(vm, o, 0, new, 0, n)?;
+    // The array may have become shorter meanwhile.
+    for k in vm.typed_len(o)..n {
+        let none = vm.to_raw(ty, Value::Undefined)?;
+        vm.store(new, k, none);
+    }
     vm.store(new, i as usize, raw);
     Ok(Value::Obj(new))
 }
@@ -1379,6 +1431,7 @@ fn text_forms(vm: &mut Vm, c: ObjId, p: ObjId) {
     }
     vm.method(p, "setFromBase64", 1, |vm, this, args| {
         let o = this_u8(vm, this, "setFromBase64")?;
+        vm.check_writable(o)?;
         let s = string(vm, arg(args, 0))?;
         let (url, last) = base64_options(vm, arg(args, 1))?;
         let Some(n) = vm.view_len(o) else { return detached(vm, "Uint8Array.prototype.setFromBase64") };
@@ -1386,6 +1439,7 @@ fn text_forms(vm: &mut Vm, c: ObjId, p: ObjId) {
     });
     vm.method(p, "setFromHex", 1, |vm, this, args| {
         let o = this_u8(vm, this, "setFromHex")?;
+        vm.check_writable(o)?;
         let s = string(vm, arg(args, 0))?;
         let Some(n) = vm.view_len(o) else { return detached(vm, "Uint8Array.prototype.setFromHex") };
         if s.len() % 2 == 1 {
@@ -1495,12 +1549,12 @@ fn data_view(vm: &mut Vm) {
     });
     vm.getter(p, "byteLength", |vm, this, _| {
         let o = this_view(vm, this, "byteLength")?;
-        Ok(Value::Num(length(vm, o, "byteLength")? as f64))
+        Ok(Value::Num(vm.typed_len(o) as f64))
     });
     vm.getter(p, "byteOffset", |vm, this, _| {
         let o = this_view(vm, this, "byteOffset")?;
-        length(vm, o, "byteOffset")?;
-        Ok(Value::Num(vm.view(o).map_or(0, |t| t.offset) as f64))
+        let gone = vm.is_out_of_bounds(o);
+        Ok(Value::Num(vm.view(o).filter(|_| !gone).map_or(0, |t| t.offset) as f64))
     });
     fn get(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
         let Value::Num(i) = vm.captured(0) else { return Ok(Value::Undefined) };
@@ -1538,6 +1592,7 @@ fn data_view(vm: &mut Vm) {
         let (ty, name, _) = TYPES[i as usize];
         let name = format!("set{name}");
         let o = this_view(vm, this, &name)?;
+        vm.check_writable(o)?;
         let at = index(vm, arg(args, 0))?;
         let mut raw = vm.to_raw(ty, arg(args, 1))?;
         let little = vm.truthy(arg(args, 2));
@@ -1583,6 +1638,12 @@ fn atomics(vm: &mut Vm) {
         }
         Ok((x, i as usize, vm.elem_type(x).unwrap_or(U8)))
     }
+    fn target_mut(vm: &mut Vm, args: &[Value]) -> Res<(ObjId, usize, ElemType)> {
+        if let Value::Obj(o) = arg(args, 0) {
+            vm.check_writable(o)?;
+        }
+        target(vm, args, false)
+    }
     fn validate_atomic(vm: &mut Vm, v: Value, waitable: bool) -> Res<(ObjId, usize)> {
         let ty = v.as_obj().and_then(|o| vm.elem_type(o));
         let fine = match ty {
@@ -1597,12 +1658,20 @@ fn atomics(vm: &mut Vm) {
         }
         validate(vm, v, "Atomics")
     }
-    fn modify(vm: &mut Vm, args: &[Value], f: fn(u64, u64) -> u64) -> Res {
-        let (o, i, ty) = target(vm, args, false)?;
-        let v = operand(vm, ty, arg(args, 2))?;
+    /// Converting the arguments may have changed the buffer.
+    fn again(vm: &mut Vm, o: ObjId, i: usize, name: &str) -> Res<()> {
         if vm.is_out_of_bounds(o) {
-            return detached(vm, "Atomics operation");
+            return detached(vm, name);
         }
+        if i >= vm.typed_len(o) {
+            return Err(vm.range_error("Invalid atomic access index"));
+        }
+        Ok(())
+    }
+    fn modify(vm: &mut Vm, args: &[Value], f: fn(u64, u64) -> u64) -> Res {
+        let (o, i, ty) = target_mut(vm, args)?;
+        let v = operand(vm, ty, arg(args, 2))?;
+        again(vm, o, i, "Atomics operation")?;
         let Some(old) = vm.typed_get(o, i) else { return Ok(Value::Undefined) };
         let before = vm.to_raw(ty, old)?;
         vm.store(o, i, f(u64::from_le_bytes(before), u64::from_le_bytes(v)).to_le_bytes());
@@ -1627,22 +1696,18 @@ fn atomics(vm: &mut Vm) {
     }
     vm.method(o, "load", 2, |vm, _, args| {
         let (o, i, _) = target(vm, args, false)?;
-        if vm.is_out_of_bounds(o) {
-            return detached(vm, "Atomics.load");
-        }
+        again(vm, o, i, "Atomics.load")?;
         Ok(vm.typed_get(o, i).unwrap_or_default())
     });
     vm.method(o, "store", 3, |vm, _, args| {
-        let (o, i, ty) = target(vm, args, false)?;
+        let (o, i, ty) = target_mut(vm, args)?;
         let v = if ty.is_big() {
             let b = vm.to_bigint(arg(args, 2))?;
             vm.heap.new_big(b)
         } else {
             Value::Num(vm.to_integer(arg(args, 2))? + 0.0)
         };
-        if vm.is_out_of_bounds(o) {
-            return detached(vm, "Atomics.store");
-        }
+        again(vm, o, i, "Atomics.store")?;
         let raw = vm.to_raw(ty, v)?;
         if vm.typed_has(o, i as f64) {
             vm.store(o, i, raw);
@@ -1650,12 +1715,10 @@ fn atomics(vm: &mut Vm) {
         Ok(v)
     });
     vm.method(o, "compareExchange", 4, |vm, _, args| {
-        let (o, i, ty) = target(vm, args, false)?;
+        let (o, i, ty) = target_mut(vm, args)?;
         let expected = operand(vm, ty, arg(args, 2))?;
         let new = operand(vm, ty, arg(args, 3))?;
-        if vm.is_out_of_bounds(o) {
-            return detached(vm, "Atomics.compareExchange");
-        }
+        again(vm, o, i, "Atomics.compareExchange")?;
         let Some(old) = vm.typed_get(o, i) else { return Ok(Value::Undefined) };
         if vm.to_raw(ty, old)?[..ty.size()] == expected[..ty.size()] {
             vm.store(o, i, new);

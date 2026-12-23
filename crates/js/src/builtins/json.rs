@@ -9,13 +9,14 @@ pub fn install(vm: &mut Vm) {
     let j = vm.new_object();
     vm.method(j, "parse", 2, |vm, _, args| {
         let s = vm.to_str(arg(args, 0))?;
-        let v = vm.parse_json(&s)?;
         if vm.is_callable(arg(args, 1)) {
+            let mut p = Parser { s: &s, i: 0, trace: Some(Text::default()) };
+            let v = p.all(vm)?;
             let root = vm.new_object();
             vm.put_data(root, a::EMPTY, v);
-            return revive(vm, root, a::EMPTY.into(), arg(args, 1));
+            return revive(vm, root, a::EMPTY.into(), arg(args, 1), p.trace.as_ref(), &s);
         }
-        Ok(v)
+        vm.parse_json(&s)
     });
     vm.method(j, "stringify", 3, stringify);
     vm.method(j, "rawJSON", 1, |vm, _, args| {
@@ -40,9 +41,19 @@ pub fn install(vm: &mut Vm) {
     vm.constant(g, "JSON", j, WC);
 }
 
-fn revive(vm: &mut Vm, holder: ObjId, key: PropKey, f: Value) -> Res {
+/// Where a value came from, for `context.source`.
+#[derive(Default)]
+struct Text {
+    value: Value,
+    range: (usize, usize),
+    parts: std::collections::HashMap<PropKey, Text>,
+}
+
+fn revive(vm: &mut Vm, holder: ObjId, key: PropKey, f: Value, text: Option<&Text>, s: &Str) -> Res {
     vm.check_stack()?;
     let v = vm.get(holder, key)?;
+    // A value that was changed since has no source.
+    let text = text.filter(|t| vm.same_value(t.value, v));
     if let Value::Obj(o) = v {
         let keys = if vm.is_array(v)? {
             (0..vm.length_of(o)? as u32).map(PropKey::Index).collect()
@@ -51,7 +62,7 @@ fn revive(vm: &mut Vm, holder: ObjId, key: PropKey, f: Value) -> Res {
             keys.into_iter().map(|k| vm.to_key(k)).collect::<Res<Vec<_>>>()?
         };
         for k in keys {
-            let new = revive(vm, o, k, f)?;
+            let new = revive(vm, o, k, f, text.and_then(|t| t.parts.get(&k)), s)?;
             if new.is_undefined() {
                 vm.delete(o, k)?;
             } else {
@@ -61,23 +72,12 @@ fn revive(vm: &mut Vm, holder: ObjId, key: PropKey, f: Value) -> Res {
     }
     let k = vm.key_value(key);
     let context = vm.new_object();
-    if !matches!(v, Value::Obj(_)) {
-        // Numbers may have lost precision; the text would tell.
+    if let (Some(t), false) = (text, matches!(v, Value::Obj(_))) {
         let k = vm.heap.key("source");
-        let s = quote_primitive(vm, v);
+        let s = vm.new_str(s.slice(t.range.0, t.range.1));
         vm.put(context, k, s, WEC);
     }
     vm.call(f, Value::Obj(holder), &[k, v, Value::Obj(context)])
-}
-fn quote_primitive(vm: &mut Vm, v: Value) -> Value {
-    match v {
-        Value::Str(s) => {
-            let mut out = StrBuf::new();
-            quote(&vm.heap.str(s), &mut out);
-            vm.new_str(out.finish())
-        }
-        _ => vm.to_string(v).map(Value::Str).unwrap_or_default(),
-    }
 }
 
 // ---- parsing ----------------------------------------------------------
@@ -85,21 +85,48 @@ fn quote_primitive(vm: &mut Vm, v: Value) -> Value {
 struct Parser<'a> {
     s: &'a Str,
     i: usize,
+    /// The text of the last value, if that is asked for.
+    trace: Option<Text>,
 }
 
 impl Vm {
     pub fn parse_json(&mut self, s: &Str) -> Res {
-        let mut p = Parser { s, i: 0 };
-        let v = p.value(self)?;
-        p.space();
-        if p.i < s.len() {
-            return p.fail(self);
-        }
-        Ok(v)
+        Parser { s, i: 0, trace: None }.all(self)
     }
 }
 
 impl Parser<'_> {
+    fn all(&mut self, vm: &mut Vm) -> Res {
+        let v = self.value(vm)?;
+        self.space();
+        if self.i < self.s.len() {
+            return self.fail(vm);
+        }
+        Ok(v)
+    }
+    /// Remembers the text of the value just read as a part of another.
+    #[inline]
+    fn part(&mut self, parts: &mut std::collections::HashMap<PropKey, Text>, key: PropKey) {
+        if let Some(t) = &mut self.trace {
+            parts.insert(key, std::mem::take(t));
+        }
+    }
+    fn value(&mut self, vm: &mut Vm) -> Res {
+        self.space();
+        let from = self.i;
+        let v = self.any(vm)?;
+        if let Some(t) = &mut self.trace {
+            vm.keep(v);
+            t.value = v;
+            t.range = (from, self.i);
+        }
+        Ok(v)
+    }
+    fn end(&mut self, parts: std::collections::HashMap<PropKey, Text>) {
+        if let Some(t) = &mut self.trace {
+            t.parts = parts;
+        }
+    }
     #[inline]
     fn peek(&self) -> Option<u16> {
         (self.i < self.s.len()).then(|| self.s.at(self.i))
@@ -133,8 +160,7 @@ impl Parser<'_> {
         Ok(v)
     }
 
-    fn value(&mut self, vm: &mut Vm) -> Res {
-        self.space();
+    fn any(&mut self, vm: &mut Vm) -> Res {
         let Some(u) = self.peek() else { return self.fail(vm) };
         match u as u8 as char {
             _ if u > 127 => self.fail(vm),
@@ -143,6 +169,7 @@ impl Parser<'_> {
                 vm.check_stack()?;
                 self.i += 1;
                 let mut items = Vec::new();
+                let mut parts = Default::default();
                 self.space();
                 if self.peek() == Some(b']' as u16) {
                     self.i += 1;
@@ -150,11 +177,13 @@ impl Parser<'_> {
                 }
                 loop {
                     items.push(self.value(vm)?);
+                    self.part(&mut parts, PropKey::Index(items.len() as u32 - 1));
                     self.space();
                     match self.peek() {
                         Some(0x2c) => self.i += 1,
                         Some(0x5d) => {
                             self.i += 1;
+                            self.end(parts);
                             return Ok(Value::Obj(vm.new_array(items)));
                         }
                         _ => return self.fail(vm),
@@ -177,6 +206,7 @@ impl Parser<'_> {
         vm.check_stack()?;
         self.i += 1;
         let o = vm.new_object();
+        let mut parts = Default::default();
         self.space();
         if self.peek() == Some(b'}' as u16) {
             self.i += 1;
@@ -199,11 +229,13 @@ impl Parser<'_> {
             self.i += 1;
             let v = self.value(vm)?;
             vm.put(o, k, v, WEC);
+            self.part(&mut parts, k);
             self.space();
             match self.peek() {
                 Some(0x2c) => self.i += 1,
                 Some(0x7d) => {
                     self.i += 1;
+                    self.end(parts);
                     return Ok(Value::Obj(o));
                 }
                 _ => return self.fail(vm),

@@ -617,6 +617,23 @@ impl Parser<'_> {
         let Some(c) = self.peek() else { return err("\\ at end of pattern") };
         let ch = char::from_u32(c).unwrap_or('\0');
         match ch {
+            'A' | 'z' | 'Z' if self.unicode => {
+                self.pos += 1;
+                let edge = match ch {
+                    'A' => Node::LineStart(false),
+                    'z' => Node::LineEnd(false),
+                    _ => {
+                        let set = |c: u32| Node::Set(vec![(c, c)]);
+                        let ends = vec![
+                            Node::LineEnd(false),
+                            Node::Seq(vec![Node::Set(NEWLINES.to_vec()), Node::LineEnd(false)]),
+                            Node::Seq(vec![set(13), set(10), Node::LineEnd(false)]),
+                        ];
+                        Node::Look { node: Box::new(Node::Alt(ends)), ahead: true, negate: false }
+                    }
+                };
+                return Ok((edge, false));
+            }
             'b' | 'B' => {
                 self.pos += 1;
                 let folded = self.unicode && self.flags.ignore_case;
@@ -1423,17 +1440,32 @@ impl<I: Input + ?Sized> Matcher<'_, I> {
         Some(if back { start } else { start + n })
     }
 
+    /// The next place to look for a match, which is not within a pair.
+    #[inline]
+    fn after(&self, at: usize) -> usize {
+        if self.pairs && at + 1 < self.input.len() {
+            let (h, l) = (self.input.unit(at), self.input.unit(at + 1));
+            if (0xd800..0xdc00).contains(&h) && (0xdc00..0xe000).contains(&l) {
+                return at + 2;
+            }
+        }
+        at + 1
+    }
     fn search(&mut self, mut at: usize, sticky: bool) -> bool {
         let mut stack = self.re.stack.take();
         stack.clear();
         let mut found = false;
+        // Starting within a pair means starting with that pair.
+        if self.pairs && at > 0 && self.after(at - 1) > at {
+            at -= 1;
+        }
         loop {
             if let (Some(first), false) = (&self.re.first, sticky) {
                 // Skip places where no match can start.
                 while at < self.input.len() {
                     match self.step(at, false) {
                         Some((c, _)) if first.has(c) => break,
-                        _ => at += 1,
+                        _ => at = self.after(at),
                     }
                 }
                 if at >= self.input.len() {
@@ -1449,13 +1481,7 @@ impl<I: Input + ?Sized> Matcher<'_, I> {
             if sticky || at >= self.input.len() {
                 break;
             }
-            at += 1;
-            if self.pairs && at < self.input.len() {
-                let (h, l) = (self.input.unit(at - 1), self.input.unit(at));
-                if (0xd800..0xdc00).contains(&h) && (0xdc00..0xe000).contains(&l) {
-                    at += 1;
-                }
-            }
+            at = self.after(at);
         }
         *self.re.stack.borrow_mut() = stack;
         found

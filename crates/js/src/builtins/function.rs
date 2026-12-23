@@ -28,7 +28,11 @@ pub fn install(vm: &mut Vm) {
     vm.put(p, PropKey::Sym(SYM_HAS_INSTANCE), Value::Obj(f), 0);
     vm.set_intrinsic(P::FunctionHasInstance, f);
 
-    let thrower = vm.new_native("", 0, |vm, _, _| {
+    let thrower = vm.new_native("", 0, |vm, this, _| {
+        // Old code asks its own functions; there is nothing to tell.
+        if matches!(this, Value::Obj(o) if matches!(&vm.heap[o].kind, Kind::Closure(c) if c.code.as_ref().is_some_and(|c| !c.strict))) {
+            return Ok(Value::Null);
+        }
         Err(vm.type_error("'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them"))
     });
     vm.put(thrower, a::LENGTH.into(), Value::Num(0.0), 0);

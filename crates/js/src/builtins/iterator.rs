@@ -186,7 +186,7 @@ fn helper(vm: &mut Vm, this: Value, args: &[Value], kind: u8) -> Res {
             Err(e) => return Err(vm.iter_abort(&open, e)),
         };
         count = if n.is_nan() { -1.0 } else { n.trunc() };
-        if n.is_nan() || count < 0.0 {
+        if n.is_nan() || count < 0.0 || n.is_finite() && n > crate::convert::MAX_SAFE {
             let what = vm.describe(v);
             let e = vm.range_error(format!("{what} must be positive"));
             return Err(vm.iter_abort(&open, e));
@@ -606,9 +606,11 @@ fn advance(vm: &mut Vm, o: ObjId) -> Res<Option<Value>> {
                 return vm.iter_step(&mut it);
             }
             DROP => {
-                let Some(v) = vm.iter_step(&mut it)? else { return Ok(None) };
                 if n == 0.0 {
-                    return Ok(Some(v));
+                    return vm.iter_step(&mut it);
+                }
+                if !step_only(vm, &mut it)? {
+                    return Ok(None);
                 }
                 state(vm, o).count -= 1.0;
             }

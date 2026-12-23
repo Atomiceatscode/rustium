@@ -260,7 +260,10 @@ impl Vm {
         if let PropKey::Index(i) = key {
             match &obj.kind {
                 Kind::Proxy { .. } => return self.proxy_get_own(o, key),
-                Kind::TypedArray(_) => return Ok(self.typed_get(o, i as usize).map(|value| Prop { value, attrs: WEC })),
+                Kind::TypedArray(_) => {
+                    let attrs = if self.is_immutable(o) { E } else { WEC };
+                    return Ok(self.typed_get(o, i as usize).map(|value| Prop { value, attrs }));
+                }
                 Kind::String(s) => {
                     let s = *s;
                     if (i as usize) < self.heap.str_len(s) {
@@ -311,7 +314,7 @@ impl Vm {
 
     /// Whether a string key is the text of a number that is not an array
     /// index, such as "-0" or "1.5", which typed arrays treat specially.
-    pub fn numeric_key(&mut self, key: PropKey) -> Option<f64> {
+    pub fn numeric_key(&self, key: PropKey) -> Option<f64> {
         let PropKey::Str(k) = key else { return None };
         let s = self.heap.atoms.get(k);
         if s.is_empty() || !matches!(s.at(0), 0x2d | 0x30..=0x39 | 0x49 | 0x4e) {
@@ -377,9 +380,13 @@ impl Vm {
             }
             Kind::TypedArray(_) => {
                 if let PropKey::Index(i) = key {
-                    let wrong = d.is_accessor() || d.has & !d.attrs & WEC != 0;
+                    let wrong = d.is_accessor() || d.has & !d.attrs & WEC != 0 && !self.is_immutable(o);
                     if wrong || i as usize >= self.typed_len(o) {
                         return Ok(false);
+                    }
+                    if self.is_immutable(o) {
+                        let cur = self.get_own(o, key)?;
+                        return Ok(self.merge_desc(cur, &d, false).is_some());
                     }
                     if let Some(v) = d.value {
                         self.typed_set(o, i as f64, v)?;
@@ -791,6 +798,9 @@ impl Vm {
                         _ => self.numeric_key(key),
                     };
                     if let Some(i) = index {
+                        if self.is_immutable(cur) {
+                            return Ok(false);
+                        }
                         if receiver_is(receiver, cur) {
                             self.typed_set(cur, i, v)?;
                             return Ok(true);

@@ -37,12 +37,18 @@ pub fn install(vm: &mut Vm) {
     });
     vm.set_intrinsic(P::PromiseResolve, r);
     vm.method(c, "try", 1, |vm, this, args| {
-        let c = vm.new_capability(this)?;
+        if this.as_obj().is_none() {
+            return Err(vm.type_error("Promise.try called on non-object"));
+        }
         match vm.call(arg(args, 0), Value::Undefined, args.get(1..).unwrap_or(&[])) {
-            Ok(v) => vm.call(c.resolve, Value::Undefined, &[v])?,
-            Err(e) => vm.call(c.reject, Value::Undefined, &[e])?,
-        };
-        Ok(c.promise)
+            Ok(v) => vm.resolve_with(this, v),
+            Err(Value::Empty) => Err(Value::Empty),
+            Err(e) => {
+                let c = vm.new_capability(this)?;
+                vm.call(c.reject, Value::Undefined, &[e])?;
+                Ok(c.promise)
+            }
+        }
     });
     vm.method(c, "withResolvers", 0, |vm, this, _| {
         let c = vm.new_capability(this)?;

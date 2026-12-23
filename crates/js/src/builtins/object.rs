@@ -349,7 +349,7 @@ fn set_integrity(vm: &mut Vm, v: Value, freeze: bool) -> Res {
     let Value::Obj(o) = v else { return Ok(v) };
     let what = if freeze { "Cannot freeze" } else { "Cannot seal" };
     if let Kind::TypedArray(_) = vm.heap[o].kind {
-        if freeze && vm.typed_len(o) > 0 {
+        if freeze && vm.typed_len(o) > 0 && !vm.is_immutable(o) {
             return Err(vm.type_error("Cannot freeze array buffer views with elements"));
         }
     }

@@ -279,16 +279,17 @@ fn from(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
 
 /// `Array.fromAsync`, written in JavaScript since it is mostly waiting.
 fn from_async(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
-    const SOURCE: &str = "(async function fromAsync(isConstructor, define, C, items, f, t) {
-        if (f !== undefined && typeof f !== 'function') throw new TypeError(String(f) + ' is not a function');
+    const SOURCE: &str = "(async function fromAsync(isConstructor, define, C, items, f, t, Symbol, Array, Object, Math, TypeError) {
+        'use strict';
+        if (f !== undefined && typeof f !== 'function') throw new TypeError('The mapping function is not callable');
         let m = items[Symbol.asyncIterator];
         const isAsync = m !== undefined && m !== null;
         if (!isAsync) m = items[Symbol.iterator];
-        const make = (...a) => isConstructor(C) ? new C(...a) : a.length ? new Array(...a) : [];
+        const made = isConstructor(C);
         let i = 0;
         if (m !== undefined && m !== null) {
-            const a = make();
-            for await (let v of isAsync ? items : { [Symbol.iterator]() { return m.call(items); } }) {
+            const a = made ? new C() : [];
+            for await (let v of { [isAsync ? Symbol.asyncIterator : Symbol.iterator]() { return m.call(items); } }) {
                 if (f !== undefined) v = await f.call(t, v, i);
                 define(a, i++, v);
             }
@@ -296,8 +297,8 @@ fn from_async(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
             return a;
         }
         const list = Object(items);
-        const n = Math.min(Math.max(Math.trunc(Number(list.length)) || 0, 0), Number.MAX_SAFE_INTEGER);
-        const a = make(n);
+        const n = Math.min(Math.max(Math.trunc(+list.length) || 0, 0), 9007199254740991);
+        const a = made ? new C(n) : new Array(n);
         for (; i < n; i++) {
             let v = await list[i];
             if (f !== undefined) v = await f.call(t, v, i);
@@ -315,7 +316,21 @@ fn from_async(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
         }
         Ok(Value::Undefined)
     });
-    let all = [Value::Obj(is_constructor), Value::Obj(define), this, arg(args, 0), arg(args, 1), arg(args, 2)];
+    // The names the script uses, as they were at the start.
+    let mut all = vec![Value::Obj(is_constructor), Value::Obj(define), this, arg(args, 0), arg(args, 1), arg(args, 2)];
+    let symbols = vm.new_object();
+    vm.constant(symbols, "iterator", Value::Sym(SYM_ITERATOR), 0);
+    vm.constant(symbols, "asyncIterator", Value::Sym(SYM_ASYNC_ITERATOR), 0);
+    all.push(Value::Obj(symbols));
+    for p in [P::Array, P::Object] {
+        let p = vm.p(p);
+        all.push(vm.slot(p, a::CONSTRUCTOR.into()).map_or(Value::Undefined, |p| p.value));
+    }
+    for name in ["Math", "TypeError"] {
+        let k = vm.heap.key(name);
+        let g = vm.global;
+        all.push(vm.get(g, k)?);
+    }
     vm.call(f, Value::Undefined, &all)
 }
 
@@ -846,9 +861,8 @@ fn concat(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     Ok(Value::Obj(out))
 }
 
-fn flatten(vm: &mut Vm, out: ObjId, from: ObjId, to: &mut f64, depth: f64, f: Option<(Value, Value)>) -> Res<()> {
+fn flatten(vm: &mut Vm, out: ObjId, from: ObjId, n: f64, to: &mut f64, depth: f64, f: Option<(Value, Value)>) -> Res<()> {
     vm.check_stack()?;
-    let n = vm.length_of(from)?;
     let mut i = 0.0;
     while i < n {
         if let Some(mut v) = vm.element(from, i)? {
@@ -857,7 +871,8 @@ fn flatten(vm: &mut Vm, out: ObjId, from: ObjId, to: &mut f64, depth: f64, f: Op
             }
             if depth > 0.0 && vm.is_array(v)? {
                 if let Value::Obj(x) = v {
-                    flatten(vm, out, x, to, depth - 1.0, None)?;
+                    let n = vm.length_of(x)?;
+                    flatten(vm, out, x, n, to, depth - 1.0, None)?;
                 }
             } else {
                 vm.create_index(out, *to, v)?;
@@ -870,18 +885,18 @@ fn flatten(vm: &mut Vm, out: ObjId, from: ObjId, to: &mut f64, depth: f64, f: Op
 }
 fn flat(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     let o = vm.to_object(this)?;
-    vm.length_of(o)?;
+    let n = vm.length_of(o)?;
     let depth = if arg(args, 0).is_undefined() { 1.0 } else { vm.to_integer(args[0])? };
     let out = species(vm, o, 0.0)?;
-    flatten(vm, out, o, &mut 0.0, depth, None)?;
+    flatten(vm, out, o, n, &mut 0.0, depth, None)?;
     Ok(Value::Obj(out))
 }
 fn flat_map(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     let o = vm.to_object(this)?;
-    vm.length_of(o)?;
+    let n = vm.length_of(o)?;
     let f = vm.callback(arg(args, 0))?;
     let out = species(vm, o, 0.0)?;
-    flatten(vm, out, o, &mut 0.0, 1.0, Some((f, arg(args, 1))))?;
+    flatten(vm, out, o, n, &mut 0.0, 1.0, Some((f, arg(args, 1))))?;
     Ok(Value::Obj(out))
 }
 
@@ -1047,6 +1062,9 @@ fn sort(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     comparator(vm, f)?;
     let o = vm.to_object(this)?;
     let n = vm.length_of(o)?;
+    if n <= 1.0 {
+        return Ok(Value::Obj(o));
+    }
     let mut v = Vec::new();
     let mut i = 0.0;
     while i < n {
@@ -1063,9 +1081,7 @@ fn sort(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     let mut i = count as f64;
     while i < n {
         let k = vm.index_key(i);
-        if vm.has_property(o, k)? {
-            vm.delete_or_throw(o, k)?;
-        }
+        vm.delete_or_throw(o, k)?;
         i += 1.0;
     }
     Ok(Value::Obj(o))

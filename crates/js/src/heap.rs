@@ -523,6 +523,8 @@ pub struct Buffer {
     pub data: Option<Vec<u8>>,
     pub max: Option<usize>,
     pub shared: bool,
+    /// Never changes and cannot be detached.
+    pub fixed: bool,
 }
 
 pub struct TypedArray {

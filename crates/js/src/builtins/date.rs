@@ -423,6 +423,10 @@ fn number(b: &[u8], i: &mut usize) -> (f64, usize) {
 
 pub fn parse(s: &str) -> f64 {
     let s = s.trim();
+    // There is no year minus zero.
+    if s.starts_with("-000000") {
+        return f64::NAN;
+    }
     clip(parse_iso(s).or_else(|| parse_loose(s)).unwrap_or(f64::NAN))
 }
 
@@ -430,7 +434,7 @@ pub fn parse(s: &str) -> f64 {
 
 fn year_text(y: i64) -> String {
     if y < 0 {
-        format!("-{:06}", -y)
+        format!("-{:04}", -y)
     } else {
         format!("{y:04}")
     }

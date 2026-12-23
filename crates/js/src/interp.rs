@@ -1488,7 +1488,7 @@ impl Vm {
                 Kind::Array { len, .. } if name == a::LENGTH => return Ok(Value::Num(*len as f64)),
                 Kind::Proxy { .. } | Kind::Module(_) | Kind::Host(_) => return self.get_with(start, key, v),
                 Kind::String(_) if name == a::LENGTH => return self.get_with(start, key, v),
-                Kind::TypedArray(_) if matches!(name, a::INFINITY | a::NAN) => return Ok(Value::Undefined),
+                Kind::TypedArray(_) if self.numeric_key(key).is_some() => return Ok(Value::Undefined),
                 _ => {}
             }
             if let Some((slot, attrs)) = self.heap.shapes.find(obj.shape, key) {
@@ -1518,10 +1518,11 @@ impl Vm {
     fn set_prop(&mut self, code: &Code, o: Value, name: Atom, v: Value, c: u16) -> Res<()> {
         let key = PropKey::Str(name);
         let Value::Obj(id) = o else { return self.set_on_primitive(o, key, v, code.strict) };
+        let numeric = matches!(self.heap[id].kind, Kind::TypedArray(_)) && self.numeric_key(key).is_some();
         let obj = &mut self.heap.objs[id.i()];
         let special = match &obj.kind {
             Kind::Array { .. } | Kind::String(_) => name == a::LENGTH,
-            Kind::TypedArray(_) => matches!(name, a::INFINITY | a::NAN),
+            Kind::TypedArray(_) => numeric,
             Kind::Proxy { .. } | Kind::Module(_) | Kind::Host(_) => true,
             _ => false,
         };

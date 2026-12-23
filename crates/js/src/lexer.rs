@@ -555,6 +555,9 @@ impl Lexer {
 
 /// The value of digits in a power-of-two radix, correctly rounded.
 pub fn parse_radix(s: &str, radix: u32) -> f64 {
+    if !radix.is_power_of_two() {
+        return s.chars().fold(0.0, |n, c| n * radix as f64 + c.to_digit(radix).unwrap_or(0) as f64);
+    }
     let bits = radix.trailing_zeros();
     let mut m: u64 = 0;
     let mut dropped = 0u32;

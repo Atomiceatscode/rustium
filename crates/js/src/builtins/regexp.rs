@@ -189,27 +189,46 @@ fn escape(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
 }
 
 fn legacy(vm: &mut Vm, c: ObjId) {
+    // They work on the constructor itself, not on classes that extend it.
+    fn check(vm: &mut Vm, this: Value) -> Res<()> {
+        let p = vm.p(P::RegExp);
+        let own = vm.slot(p, a::CONSTRUCTOR.into()).map(|p| p.value);
+        match (this, own) {
+            (Value::Obj(x), Some(Value::Obj(y))) if x == y => Ok(()),
+            _ => Err(vm.type_error("Receiver is not the RegExp constructor")),
+        }
+    }
     macro_rules! group {
         ($($name:literal $i:literal)*) => { $(
-            vm.define_getter_setter(c, $name, |vm, _, _| {
+            vm.getter(c, $name, |vm, this, _| {
+                check(vm, this)?;
                 let v = match &vm.last_match {
                     Some((s, caps)) if caps.len() > $i * 2 && caps[$i * 2] != NONE => s.slice(caps[$i * 2], caps[$i * 2 + 1]),
                     _ => Str::empty(),
                 };
                 Ok(vm.new_str(v))
-            }, |_, _, _| Ok(Value::Undefined));
+            });
         )* };
     }
     group! { "$1" 1 "$2" 2 "$3" 3 "$4" 4 "$5" 5 "$6" 6 "$7" 7 "$8" 8 "$9" 9 "lastMatch" 0 "$&" 0 }
     macro_rules! part {
         ($($name:literal |$s:ident, $c:ident| $e:expr;)*) => { $(
-            vm.define_getter_setter(c, $name, |vm, _, _| {
+            vm.define_getter_setter(c, $name, |vm, this, _| {
+                check(vm, this)?;
                 let v = match &vm.last_match {
                     Some(($s, $c)) => $e,
                     None => Str::empty(),
                 };
                 Ok(vm.new_str(v))
-            }, |_, _, _| Ok(Value::Undefined));
+            }, |vm, this, _| check(vm, this).map(|_| Value::Undefined));
+            if !matches!($name, "input" | "$_") {
+                let key = vm.heap.key($name);
+                if let Some(old) = vm.slot(c, key) {
+                    let get = vm.accessor_parts(old.value).0;
+                    let v = vm.accessor(get, Value::Undefined);
+                    vm.put(c, key, v, C | ACCESSOR);
+                }
+            }
         )* };
     }
     part! {
