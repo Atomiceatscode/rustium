@@ -1003,6 +1003,7 @@ fn mouse_offset(vm: &mut Vm, this: Value) -> Res<(f64, f64)> {
     let (x, y) = mouse_position(vm, this);
     let target = data(vm, this)?.target.get();
     let Some(n) = as_node(vm, target) else { return Ok((x, y)) };
+    super::frames::refit(vm);
     let core = core(vm);
     core.update();
     Ok(core.element_rect(n).map_or((x, y), |r| {

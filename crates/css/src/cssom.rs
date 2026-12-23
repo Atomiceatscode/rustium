@@ -254,7 +254,7 @@ pub(crate) fn plausible(name: &str, value: &[Token]) -> bool {
 }
 
 fn is_wide(value: &[Token]) -> bool {
-    matches!(value, [Token::Ident(k)] if ["initial", "inherit", "unset", "revert", "revert-layer"].iter().any(|w| k.eq_ignore_ascii_case(w)))
+    matches!(value, [Token::Ident(k)] if ["initial", "inherit", "unset", "revert", "revert-layer", "revert-rule"].iter().any(|w| k.eq_ignore_ascii_case(w)))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -803,7 +803,7 @@ fn expand_font(i: &'static Info, value: &[Token], w: &[&[Token]]) -> Vec<(&'stat
 /// The value of a shorthand from those of its longhands, or nothing if it
 /// cannot express them.
 pub fn compose(name: &str, longhands: &[&str], v: &[&str]) -> String {
-    let wide = |s: &str| matches!(s, "inherit" | "unset" | "revert" | "revert-layer");
+    let wide = |s: &str| matches!(s, "inherit" | "unset" | "revert" | "revert-layer" | "revert-rule");
     if v.iter().any(|x| wide(x) || x.is_empty()) {
         return if v.iter().all(|x| *x == v[0]) { v[0].to_string() } else { String::new() };
     }

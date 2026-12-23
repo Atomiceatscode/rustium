@@ -931,6 +931,7 @@ fn image_size(core: &Core, n: NodeId) -> (f32, f32) {
 /// The size an image is shown with, or its own.
 fn image_side(vm: &mut Vm, this: Value, height: bool) -> Res {
     let n = element(vm, this)?;
+    super::frames::refit(vm);
     let core = core(vm);
     core.update();
     let shown = core.styles.get(n).filter(|_| core.in_page(n)).and_then(|s| {
@@ -995,11 +996,13 @@ const IMAGE: &[M] = &[
     }),
     M::Get("x", |vm, this, _| {
         let n = element(vm, this)?;
+        super::frames::refit(vm);
         core(vm).update();
         Ok(Value::Num(core(vm).element_rect(n).map_or(0.0, |r| r.x0).round() as f64))
     }),
     M::Get("y", |vm, this, _| {
         let n = element(vm, this)?;
+        super::frames::refit(vm);
         core(vm).update();
         Ok(Value::Num(core(vm).element_rect(n).map_or(0.0, |r| r.y0).round() as f64))
     }),

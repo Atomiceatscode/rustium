@@ -634,6 +634,22 @@ fn fit(vm: &mut Vm, ctx: u32) {
         }
     });
 }
+/// Gives the current document the size that its frame has by now, before a
+/// script asks for something that depends on it.
+pub(crate) fn refit(vm: &mut Vm) {
+    let mut chain = Vec::new();
+    let mut ctx = here(vm);
+    while ctx != 0 && chain.len() < 64 {
+        chain.push(ctx);
+        ctx = core_ref(vm).frames.contexts.get(ctx as usize).map_or(0, |c| c.parent);
+    }
+    chain.into_iter().rev().for_each(|c| fit(vm, c));
+}
+/// The document, in the size that it has by now.
+pub(crate) fn fitted(vm: &mut Vm) -> &mut Core {
+    refit(vm);
+    core(vm)
+}
 /// Brings the layouts of all frames up to date.
 pub(crate) fn update(vm: &mut Vm) {
     let strays = std::mem::take(&mut *frames(vm).strays.borrow_mut());

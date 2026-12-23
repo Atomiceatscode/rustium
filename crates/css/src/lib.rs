@@ -2,7 +2,7 @@
 
 pub mod animate;
 pub mod border_image;
-mod cascade;
+pub mod cascade;
 pub mod container;
 pub mod effects;
 mod fast;

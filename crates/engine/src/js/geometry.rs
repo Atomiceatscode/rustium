@@ -247,12 +247,13 @@ fn scroll_args(vm: &mut Vm, args: &[Value]) -> Res<(Option<f32>, Option<f32>)> {
 fn scroll_to(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     let n = element(vm, this)?;
     let (x, y) = scroll_args(vm, args)?;
-    scroll_element(core(vm), n, x, y);
+    scroll_element(super::frames::fitted(vm), n, x, y);
     Ok(Value::Undefined)
 }
 /// `window.scrollTo()` and `window.scrollBy()`.
 fn scroll_page(vm: &mut Vm, args: &[Value], by: bool) -> Res {
     let (x, y) = scroll_args(vm, args)?;
+    super::frames::refit(vm);
     let core = core(vm);
     core.update();
     let (px, py) = core.scroll.page;
@@ -283,13 +284,14 @@ fn into_view(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     } else if !o.is_undefined() && !vm.truthy(o) {
         block = Align::End;
     }
-    scroll_into_view(core(vm), n, block, inline);
+    scroll_into_view(super::frames::fitted(vm), n, block, inline);
     Ok(Value::Undefined)
 }
 
 /// Elements under a point, topmost first.
 fn at_point(vm: &mut Vm, args: &[Value], all: bool) -> Res<Vec<NodeId>> {
     let (x, y) = (number(vm, args, 0)? as f32, number(vm, args, 1)? as f32);
+    super::frames::refit(vm);
     let core = core(vm);
     core.update();
     if !(0.0..=core.viewport.width).contains(&x) || !(0.0..=core.viewport.height).contains(&y) {
@@ -336,6 +338,7 @@ fn intersection(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
             }
         };
     }
+    super::frames::refit(vm);
     let core = core(vm);
     core.update();
     let target = client_rect(core, n);
@@ -384,6 +387,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         // Left and top padding, then the sizes of the content and border boxes.
         M::Fn("boxes", 1, |vm, _, args| {
             let n = node_arg(vm, args, 0)?;
+            super::frames::refit(vm);
             let core = core(vm);
             core.update();
             let v = match fragment(core, n) {
@@ -479,7 +483,7 @@ macro_rules! size {
     ($name:literal, $f:ident, $side:tt) => {
         M::Get($name, |vm, this, _| {
             let n = element(vm, this)?;
-            round($f(core(vm), n).$side)
+            round($f(super::frames::fitted(vm), n).$side)
         })
     };
 }
@@ -487,6 +491,7 @@ macro_rules! border {
     ($name:literal, $side:literal) => {
         M::Get($name, |vm, this, _| {
             let n = element(vm, this)?;
+            super::frames::refit(vm);
             let core = core(vm);
             core.update();
             round(fragment(core, n).filter(|f| !is_inline(f.0)).map_or(0.0, |(f, ..)| f.style.border($side)))
@@ -562,12 +567,12 @@ pub(super) const DEFS: &[Def] = &[
         members: &[
             M::Fn("getBoundingClientRect", 0, |vm, this, _| {
                 let n = element(vm, this)?;
-                let r = client_rect(core(vm), n).unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
+                let r = client_rect(super::frames::fitted(vm), n).unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
                 Ok(new_rect(vm, r))
             }),
             M::Fn("getClientRects", 0, |vm, this, _| {
                 let n = element(vm, this)?;
-                let l = client_rects(core(vm), n);
+                let l = client_rects(super::frames::fitted(vm), n);
                 Ok(rect_list(vm, l))
             }),
             size!("clientWidth", client_size, 0),
@@ -580,12 +585,12 @@ pub(super) const DEFS: &[Def] = &[
                 "scrollLeft",
                 |vm, this, _| {
                     let n = element(vm, this)?;
-                    Ok(Value::Num(scroll_position(core(vm), n).0 as f64))
+                    Ok(Value::Num(scroll_position(super::frames::fitted(vm), n).0 as f64))
                 },
                 |vm, this, args| {
                     let n = element(vm, this)?;
                     let v = number(vm, args, 0)? as f32;
-                    scroll_element(core(vm), n, Some(if v.is_finite() { v } else { 0.0 }), None);
+                    scroll_element(super::frames::fitted(vm), n, Some(if v.is_finite() { v } else { 0.0 }), None);
                     Ok(Value::Undefined)
                 },
             ),
@@ -593,12 +598,12 @@ pub(super) const DEFS: &[Def] = &[
                 "scrollTop",
                 |vm, this, _| {
                     let n = element(vm, this)?;
-                    Ok(Value::Num(scroll_position(core(vm), n).1 as f64))
+                    Ok(Value::Num(scroll_position(super::frames::fitted(vm), n).1 as f64))
                 },
                 |vm, this, args| {
                     let n = element(vm, this)?;
                     let v = number(vm, args, 0)? as f32;
-                    scroll_element(core(vm), n, None, Some(if v.is_finite() { v } else { 0.0 }));
+                    scroll_element(super::frames::fitted(vm), n, None, Some(if v.is_finite() { v } else { 0.0 }));
                     Ok(Value::Undefined)
                 },
             ),
@@ -647,6 +652,7 @@ pub(super) const DEFS: &[Def] = &[
         members: &[
             M::Get("offsetParent", |vm, this, _| {
                 let n = element(vm, this)?;
+                super::frames::refit(vm);
                 let core = core(vm);
                 core.update();
                 let p = offset_parent(core, n);

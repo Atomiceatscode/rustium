@@ -95,6 +95,8 @@ pub(crate) struct MotionEvent {
 
 #[derive(Default)]
 pub(crate) struct Motion {
+    /// Scripts animate to sizes relative to containers.
+    pub containers: bool,
     /// The time of the last frame.
     pub now: f64,
     pub anims: BTreeMap<u32, Anim>,
@@ -999,6 +1001,10 @@ impl Driver<'_> {
 }
 
 impl Animator for Driver<'_> {
+    fn asks_containers(&self) -> bool {
+        self.motion.borrow().containers
+    }
+
     fn is_new(&self, el: Target) -> bool {
         self.before(&self.motion.borrow(), el).is_none()
     }

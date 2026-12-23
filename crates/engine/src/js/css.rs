@@ -181,7 +181,7 @@ fn change(vm: &mut Vm, s: &Style, name: &str, v: &str, important: bool) -> Res<(
 
 fn value(vm: &mut Vm, s: &Style, name: &str) -> String {
     match &s.0 {
-        Of::Computed(n, p) => computed(core(vm), *n, *p, name),
+        Of::Computed(n, p) => computed(super::frames::fitted(vm), *n, *p, name),
         _ => block(vm, s).map_or(String::new(), |b| b.get(name)),
     }
 }

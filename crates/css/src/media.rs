@@ -104,7 +104,7 @@ fn feature_function(name: &str, t: &[Token]) -> bool {
             "media" | "supports" | "layer" | "import" | "container" | "font-face" | "keyframes" | "namespace" | "page"
         ),
         ("font-format", [Token::Ident(f)]) => ["woff", "woff2", "truetype", "opentype"].iter().any(|k| f.eq_ignore_ascii_case(k)),
-        ("font-tech", [Token::Ident(f)]) => ["features-opentype", "variations"].iter().any(|k| f.eq_ignore_ascii_case(k)),
+        ("font-tech", [Token::Ident(f)]) => ["features-opentype", "variations", "color-colrv0", "color-colrv1"].iter().any(|k| f.eq_ignore_ascii_case(k)),
         _ => false,
     }
 }
@@ -126,7 +126,12 @@ pub fn supports(t: &[Token]) -> bool {
         let Token::Ident(name) = decl.first()? else { return None };
         let rest = trim(&decl[1..]);
         (rest.first()? == &Token::Colon).then(|| {
-            let value = trim(&rest[1..]);
+            let mut value = trim(&rest[1..]);
+            if let [v @ .., Token::Delim('!'), w] = value {
+                if w.is_ident("important") {
+                    value = trim(v);
+                }
+            }
             crate::properties::supports(name, value) || is_done(name, value) && crate::cssom::accepts(&name.to_ascii_lowercase(), value)
         })
     })

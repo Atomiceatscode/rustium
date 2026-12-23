@@ -3,7 +3,7 @@
 use super::*;
 use crate::motion::{declaration, spread, Kind, MotionEvent, Note, Target, FRAME};
 use rustium_css::animate::{Composite, Direction, Easing, Fill, Frames, Keyframe, Phase, Timing};
-use rustium_css::{cssom, tokenizer::tokenize, PseudoElement};
+use rustium_css::{cssom, tokenizer::{tokenize, Token}, PseudoElement};
 
 const DIRECTIONS: [(&str, Direction); 4] = [
     ("normal", Direction::Normal),
@@ -341,7 +341,10 @@ fn set_frames(vm: &mut Vm, id: u32, v: Value) -> Res {
     }
     let at = spread(&keys.iter().map(|k| k.0.offset.or(k.1)).collect::<Vec<_>>());
     let keys: Vec<Keyframe> = keys.into_iter().zip(at).map(|(k, at)| Keyframe { at, ..k.0 }).collect();
+    let unit = |t: &Token| matches!(t, Token::Dimension(_, u) if u.starts_with("cq"));
+    let asks = keys.iter().flat_map(|k| k.declarations.iter()).any(|d| d.value.iter().any(unit));
     let m = &mut core(vm).motion;
+    m.containers |= asks;
     if let Some(e) = m.effects.get_mut(&id) {
         e.frames = Frames::Keys(keys.into());
         if let Some(t) = e.target.filter(|_| e.owner.is_some()) {

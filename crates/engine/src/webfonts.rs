@@ -40,9 +40,8 @@ enum Choice<'a> {
 
 impl PageFonts {
     pub fn set_rules(&mut self, sheets: &[Rc<Stylesheet>], viewport: &Viewport) {
-        let active = sheets
-            .iter()
-            .flat_map(|s| &s.fonts)
+        let active = rustium_css::cascade::by_layer(sheets, viewport, |s| &s.fonts, |f| &f.layer)
+            .into_iter()
             .filter(|f| f.media.iter().all(|m| media::matches(m, viewport)));
         self.rules = active.map(|f| Rule { face: f.clone(), needed: false }).collect();
         self.stale = true;

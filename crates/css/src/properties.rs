@@ -319,11 +319,16 @@ fields! {
 /// `unset`: rolling back to the UA origin is not implemented.
 fn apply_wide_keyword(s: &mut ComputedStyle, name: &str, kw: &str, ctx: &ApplyContext) -> Option<()> {
     if name == "all" {
-        let (font_size, origin) = (s.text.font_size, s.text.size_origin);
-        let vars = s.text.vars.clone();
-        *s = if kw == "initial" { ComputedStyle::default() } else { ComputedStyle::inherit_from(ctx.parent) };
-        s.text_mut().vars = vars;
-        (s.text_mut().font_size, s.text_mut().size_origin) = (font_size, origin);
+        let from = match kw {
+            "initial" => ComputedStyle::default(),
+            "inherit" => ctx.parent.clone(),
+            _ => ComputedStyle::inherit_from(ctx.parent),
+        };
+        let old = std::mem::replace(s, from);
+        s.text_mut().vars = old.text.vars.clone();
+        // The two that text itself decides about stay.
+        copy(s, &old, "direction");
+        copy(s, &old, "unicode-bidi");
         return Some(());
     }
     if let Some(l) = longhands(name) {
@@ -377,7 +382,7 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
     let name = canonical_name(name);
     if let [Token::Ident(kw)] = value {
         let kw = kw.to_ascii_lowercase();
-        if matches!(kw.as_str(), "inherit" | "initial" | "unset" | "revert" | "revert-layer") {
+        if matches!(kw.as_str(), "inherit" | "initial" | "unset" | "revert" | "revert-layer" | "revert-rule") {
             return apply_wide_keyword(s, name, &kw, ctx);
         }
     }

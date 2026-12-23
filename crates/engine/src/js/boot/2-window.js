@@ -573,11 +573,13 @@ class CSSMediaRule extends CSSConditionRule {
   get media() { return this.#media ??= makeMedia(new MediaList(SECRET, () => this.#text, (t) => { this.#text = t; touch(this); })); }
   set media(v) { this.media.mediaText = v; }
   get conditionText() { return this.media.mediaText; }
+  get matches() { return N.matchMedia(this.conditionText); }
   get cssText() { return `@media ${this.conditionText} ${bodyText(this)}`; }
 }
 expose('CSSMediaRule', CSSMediaRule);
 class CSSSupportsRule extends CSSConditionRule {
   get type() { return 12; }
+  get matches() { return N.supports(this.conditionText); }
   get cssText() { return `@supports ${this.conditionText} ${bodyText(this)}`; }
 }
 expose('CSSSupportsRule', CSSSupportsRule);

@@ -2,6 +2,7 @@
 
 use crate::core::{Core, Dirty};
 use crate::fetcher::Kind;
+use rustium_css::parser::LayerName;
 use rustium_css::tokenizer::{tokenize, Token};
 use rustium_css::{media, Stylesheet};
 use rustium_dom::NodeId;
@@ -20,9 +21,15 @@ pub(crate) struct Slot {
     pub media: Rc<[Token]>,
     pub media_text: String,
     pub layer: Option<Rc<str>>,
+    /// The layers that the importing sheet declares before.
+    before: Vec<LayerName>,
     /// Slots of `@import`ed sheets, which come before this one's own rules.
     pub imports: Vec<usize>,
     depth: usize,
+    /// The sheet that imports it, and how many of its own imports are not
+    /// there yet.
+    importer: Option<usize>,
+    waiting: usize,
     /// The name of the encoding, for the sheets that it imports.
     pub charset: Option<&'static str>,
     /// The `<style>` or `<link>` element.
@@ -41,8 +48,11 @@ impl Core {
             media: tokenize(media).into(),
             media_text: media.trim().to_string(),
             layer,
+            before: Vec::new(),
             imports: Vec::new(),
             depth,
+            importer: None,
+            waiting: 0,
             charset: None,
             owner: None,
             href: None,
@@ -52,10 +62,35 @@ impl Core {
         self.slots.len() - 1
     }
 
-    fn request_sheet(&mut self, slot: usize, url: Url) {
+    fn request_sheet(&mut self, slot: usize, url: Url) -> bool {
         self.slots[slot].href = Some(url.to_string());
         if self.request(Kind::Sheet(slot), url, "text/css,*/*;q=0.1") {
             self.pending_sheets += 1;
+            return true;
+        }
+        false
+    }
+
+    /// Whether a sheet came from the origin of the page all the way.
+    pub(crate) fn is_near(&self, url: &Url, slot: usize) -> bool {
+        let asked = self.slots[slot].href.as_ref().and_then(|h| self.base.join(h).ok());
+        url.origin() == self.origin && asked.is_some_and(|u| u.origin() == self.origin)
+    }
+
+    /// Tells the element that a sheet belongs to when it and all that it
+    /// imports have arrived.
+    pub(crate) fn settle_sheet(&mut self, slot: usize, ok: bool) {
+        let s = &mut self.slots[slot];
+        if s.waiting > 0 {
+            return;
+        }
+        let (owner, importer) = (s.owner, s.importer.take());
+        if let Some(n) = owner.filter(|n| self.scripting && self.sheet_of.get(n).is_none_or(|&s| s == slot)) {
+            self.image_event(n, ok);
+        }
+        if let Some(i) = importer {
+            self.slots[i].waiting -= 1;
+            self.settle_sheet(i, true);
         }
     }
 
@@ -69,10 +104,14 @@ impl Core {
             let Some(url) = base.join(&i.url).ok().filter(|_| depth < 8) else { continue };
             let child = self.add_slot("", i.layer.clone(), depth);
             self.slots[child].media = i.media.clone();
+            self.slots[child].before = i.before.clone();
             self.slots[child].charset = self.slots[slot].charset;
             self.slots[slot].imports.push(child);
             if media::matches(&i.media, &self.viewport) {
-                self.request_sheet(child, url);
+                if self.request_sheet(child, url) {
+                    self.slots[child].importer = Some(slot);
+                    self.slots[slot].waiting += 1;
+                }
             }
         }
         let s = &mut self.slots[slot];
@@ -100,6 +139,9 @@ impl Core {
     pub(crate) fn sheets_of(&self, root: NodeId) -> Vec<Rc<Stylesheet>> {
         fn add(p: &Core, slot: usize, out: &mut Vec<Rc<Stylesheet>>) {
             let s = &p.slots[slot];
+            if !s.before.is_empty() {
+                out.push(Rc::new(Stylesheet { layers: s.before.clone(), ..Default::default() }));
+            }
             if s.disabled || !media::matches(&s.media, &p.viewport) {
                 return;
             }
@@ -109,6 +151,7 @@ impl Core {
             }
             out.extend(s.parts.iter().cloned());
             if s.layer.is_some() {
+                out.insert(start, Rc::default());
                 for sheet in &mut out[start..] {
                     *sheet = Rc::new(sheet.nested_in(&Rc::from([]), s.layer.as_ref()));
                 }
@@ -173,9 +216,7 @@ impl Core {
             self.sheet_of.insert(n, slot);
             let base = self.base.clone();
             self.fill_slot(slot, &css, &base);
-            if self.scripting {
-                self.image_event(n, true);
-            }
+            self.settle_sheet(slot, true);
         } else if e.attr("disabled").is_none() {
             let rel = e.attr("rel").unwrap_or("").to_ascii_lowercase();
             let is_sheet = rel.split_ascii_whitespace().any(|r| r == "stylesheet");

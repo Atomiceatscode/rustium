@@ -66,6 +66,8 @@ pub struct Import {
     pub media: Rc<[Token]>,
     /// The layer the imported rules go into; an empty name is anonymous.
     pub layer: Option<Rc<str>>,
+    /// The layers that are declared before it.
+    pub before: Vec<LayerName>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -85,6 +87,7 @@ pub struct FontFace {
     pub italic: bool,
     /// Code points covered; empty means all of them.
     pub ranges: Vec<(u32, u32)>,
+    pub layer: Option<Rc<str>>,
     /// Names and values as scripts see them, a line each.
     pub text: Rc<str>,
     pub media: Vec<Rc<[Token]>>,
@@ -96,6 +99,20 @@ pub struct Keyframes {
     pub name: Rc<str>,
     pub frames: Rc<[(f32, Rc<[Declaration]>)]>,
     pub media: Vec<Rc<[Token]>>,
+    pub layer: Option<Rc<str>>,
+}
+
+/// A layer that a sheet declares, if its media queries are true.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerName {
+    pub name: Rc<str>,
+    pub media: Vec<Rc<[Token]>>,
+}
+
+/// Names that no other layer has.
+fn anonymous() -> String {
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!("(anonymous {})", COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -103,7 +120,7 @@ pub struct Stylesheet {
     pub rules: Vec<StyleRule>,
     pub imports: Vec<Import>,
     /// Layer names in order of first appearance.
-    pub layers: Vec<Rc<str>>,
+    pub layers: Vec<LayerName>,
     pub fonts: Vec<FontFace>,
     pub keyframes: Vec<Keyframes>,
     pub properties: Vec<crate::register::PropertyRule>,
@@ -155,11 +172,18 @@ impl Stylesheet {
             s.fonts.iter_mut().for_each(|f| f.media.insert(0, media.clone()));
             s.keyframes.iter_mut().for_each(|k| k.media.insert(0, media.clone()));
             s.properties.iter_mut().for_each(|p| p.media.insert(0, media.clone()));
+            s.layers.iter_mut().for_each(|l| l.media.insert(0, media.clone()));
         }
         if let Some(outer) = layer {
             let inside = |l: &Rc<str>| Rc::from(format!("{outer}.{l}"));
             s.rules.iter_mut().for_each(|r| r.layer = Some(r.layer.as_ref().map_or(outer.clone(), inside)));
-            s.layers = std::iter::once(outer.clone()).chain(s.layers.iter().map(inside)).collect();
+            let put = |l: &mut Option<Rc<str>>| *l = Some(l.as_ref().map_or(outer.clone(), inside));
+            s.fonts.iter_mut().for_each(|f| put(&mut f.layer));
+            s.keyframes.iter_mut().for_each(|k| put(&mut k.layer));
+            s.properties.iter_mut().for_each(|p| put(&mut p.layer));
+            s.layers.iter_mut().for_each(|l| l.name = inside(&l.name));
+            let media = if media.is_empty() { Vec::new() } else { vec![media.clone()] };
+            s.layers.insert(0, LayerName { name: outer.clone(), media });
         }
         s
     }
@@ -201,14 +225,14 @@ impl Stylesheet {
                 let mut c = ctx.clone();
                 let name = match layer_names(prelude).into_iter().next() {
                     Some(n) => n,
-                    None => format!("(anonymous {})", self.layers.len()),
+                    None => anonymous(),
                 };
-                c.layer = Some(self.declare_layer(ctx.layer.as_deref(), &name));
+                c.layer = Some(self.declare_layer(ctx, &name));
                 self.nested_body(body, &c);
             }
             "layer" => {
                 for n in layer_names(prelude) {
-                    self.declare_layer(ctx.layer.as_deref(), &n);
+                    self.declare_layer(ctx, &n);
                 }
             }
             "import" if !has_block => {
@@ -221,7 +245,7 @@ impl Stylesheet {
                     let mut rest = trim(prelude.get(n..).unwrap_or(&[]));
                     let mut layer = None;
                     if rest.first().is_some_and(|t| t.is_ident("layer")) {
-                        layer = Some(format!("(import {})", self.imports.len()));
+                        layer = Some(anonymous());
                         rest = trim(&rest[1..]);
                     } else if matches!(rest.first(), Some(Token::Function(f)) if &**f == "layer") {
                         let end = block_end(rest, 0);
@@ -230,23 +254,24 @@ impl Stylesheet {
                     }
                     if matches!(rest.first(), Some(Token::Function(f)) if &**f == "supports") {
                         let end = block_end(rest, 0);
-                        if !media::supports(&rest[1..end]) {
+                        let bare = [&[Token::OpenParen], &rest[1..end], &[Token::CloseParen]].concat();
+                        if !media::supports(&rest[1..end]) && !media::supports(&bare) {
                             return end + 1;
                         }
                         rest = trim(rest.get(end + 1..).unwrap_or(&[]));
                     }
                     let layer = layer.map(|l| l.into());
-                    self.imports.push(Import { url: url.clone(), media: rest.into(), layer });
+                    self.imports.push(Import { url: url.clone(), media: rest.into(), layer, before: self.layers.clone() });
                 }
             }
             "font-face" if has_block => self.fonts.extend(font_face(body, ctx)),
             "keyframes" | "-webkit-keyframes" if has_block => {
                 if let [Token::Ident(n) | Token::String(n)] = prelude {
-                    self.keyframes.push(Keyframes { name: n.clone(), frames: keyframes(body).into(), media: ctx.media.clone() });
+                    self.keyframes.push(Keyframes { name: n.clone(), frames: keyframes(body).into(), media: ctx.media.clone(), layer: ctx.layer.clone() });
                 }
             }
             "property" if has_block => {
-                self.properties.extend(crate::register::PropertyRule::new(prelude, &declaration_list(body), &ctx.media));
+                self.properties.extend(crate::register::PropertyRule::new(prelude, &declaration_list(body), &ctx.media, &ctx.layer));
             }
             "container" if has_block => {
                 if let Some(q) = crate::container::parse(prelude) {
@@ -278,13 +303,14 @@ impl Stylesheet {
         }
     }
 
-    fn declare_layer(&mut self, parent: Option<&str>, name: &str) -> Rc<str> {
-        let full: Rc<str> = match parent {
+    fn declare_layer(&mut self, ctx: &Context, name: &str) -> Rc<str> {
+        let full: Rc<str> = match &ctx.layer {
             Some(p) => format!("{p}.{name}").into(),
             None => name.into(),
         };
-        if !self.layers.contains(&full) {
-            self.layers.push(full.clone());
+        let l = LayerName { name: full.clone(), media: ctx.media.clone() };
+        if !self.layers.contains(&l) {
+            self.layers.push(l);
         }
         full
     }
@@ -373,6 +399,7 @@ fn font_face(body: &[Token], ctx: &Context) -> Option<FontFace> {
         weight: (400, 400),
         italic: false,
         ranges: Vec::new(),
+        layer: ctx.layer.clone(),
         text: "".into(),
         media: ctx.media.clone(),
     };
@@ -584,7 +611,7 @@ mod tests {
              @layer theme { @media (width > 1px) { p { x: y !important } } }
              @supports (display: flex) { q { a: b } } @supports (display: nonsense) { q { a: c } }",
         );
-        assert_eq!(s.layers.iter().map(|l| &**l).collect::<Vec<_>>(), ["base", "theme"]);
+        assert_eq!(s.layers.iter().map(|l| &*l.name).collect::<Vec<_>>(), ["base", "theme"]);
         assert_eq!(s.rules.len(), 6);
         assert_eq!(s.rules[4].layer.as_deref(), Some("theme"));
         assert_eq!(s.rules[4].media.len(), 1);

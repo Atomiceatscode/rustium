@@ -810,12 +810,12 @@ pub(super) const DEFS: &[Def] = &[
             }),
             M::Fn("getClientRects", 0, |vm, this, _| {
                 let (s, e) = ends(vm, this)?;
-                let l = range_rects(core(vm), s, e);
+                let l = range_rects(super::frames::fitted(vm), s, e);
                 Ok(geometry::rect_list(vm, l))
             }),
             M::Fn("getBoundingClientRect", 0, |vm, this, _| {
                 let (s, e) = ends(vm, this)?;
-                let l = range_rects(core(vm), s, e);
+                let l = range_rects(super::frames::fitted(vm), s, e);
                 let all = l.into_iter().reduce(|a, b| Rect {
                     x0: a.x0.min(b.x0),
                     y0: a.y0.min(b.y0),

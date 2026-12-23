@@ -48,6 +48,8 @@ const ORIGIN_HINT: u8 = 1;
 const ORIGIN_SHADOW: u8 = 2;
 const ORIGIN_AUTHOR: u8 = 3;
 const ORIGIN_INLINE: u8 = 4;
+/// Only for telling levels apart.
+const ANIMATED: u8 = 99;
 const IMPORTANT_AUTHOR: u8 = 5;
 const IMPORTANT_INLINE: u8 = 6;
 const IMPORTANT_SHADOW: u8 = 7;
@@ -94,6 +96,10 @@ pub trait Animator {
     ) -> ComputedStyle;
     /// Whether `style` would change nothing.
     fn is_idle(&self, element: (NodeId, Option<PseudoElement>), style: &ComputedStyle) -> bool;
+    /// Whether something is animated to a size relative to containers.
+    fn asks_containers(&self) -> bool {
+        false
+    }
     /// Whether the element was not shown before.
     fn is_new(&self, _element: (NodeId, Option<PseudoElement>)) -> bool {
         false
@@ -283,7 +289,7 @@ impl Stylist {
             passed: RefCell::default(),
         };
         s.add_keyframes(author);
-        let registry = Registry::new(author.iter().flat_map(|s| &s.properties), &s.viewport);
+        let registry = Registry::new(by_layer(author, &s.viewport, |s| &s.properties, |p| &p.layer).into_iter(), &s.viewport);
         if !registry.is_empty() {
             let t = s.initial.text_mut();
             t.vars = Vars::with(&Rc::default(), registry.initials(true));
@@ -294,7 +300,7 @@ impl Stylist {
     }
 
     fn add_keyframes(&mut self, sheets: &[Rc<Stylesheet>]) {
-        for k in sheets.iter().flat_map(|s| &s.keyframes) {
+        for k in by_layer(sheets, &self.viewport, |s| &s.keyframes, |k| &k.layer) {
             if k.media.iter().all(|m| media::matches(m, &self.viewport)) {
                 self.keyframes.insert(k.name.clone(), k.frames.clone());
             }
@@ -322,6 +328,8 @@ impl Stylist {
                 q.condition.is_empty() || q.condition.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("style")))
             });
         }
+        let mut frames = self.keyframes.values().flat_map(|k| k.iter()).flat_map(|f| f.1.iter());
+        sized |= frames.any(|d| d.value.iter().any(unit));
         self.containers.sized.set(sized);
         self.containers.styled = styled;
     }
@@ -366,7 +374,7 @@ impl Stylist {
 impl Rules {
     fn author(sheets: &[Rc<Stylesheet>], viewport: &Viewport) -> Rules {
         let mut r = Rules::default();
-        let ranks = layer_ranks(sheets);
+        let ranks = layer_ranks(sheets, viewport);
         for s in sheets {
             r.add(s, ORIGIN_AUTHOR, &ranks, viewport);
         }
@@ -451,6 +459,8 @@ impl Rules {
     }
 }
 
+/// The origin and layer of a rule, and which of the matched ones it is.
+type Level = (u8, u32, usize);
 type Matched = (Key, Rc<[Declaration]>);
 
 /// How many steps up the nearest scope begins in which `test` is true of an
@@ -883,6 +893,9 @@ impl Stylist {
         if inline.is_some_and(|s| s.contains("cq")) {
             self.containers.sized.set(true);
         }
+        if !self.containers.sized.get() && anim.is_some_and(|a| a.asks_containers()) {
+            self.containers.sized.set(true);
+        }
         if self.containers.sized.get() {
             viewport.container = self.containers.unit_sizes(doc, n, pseudo.is_some());
         }
@@ -952,12 +965,18 @@ impl Stylist {
         // Flatten to individual declarations, important ones after normal ones.
         let mut decls: Vec<&Declaration> =
             matched.iter().flat_map(|m| m.1.iter()).filter(|d| !d.important).collect();
-        let mut important: Vec<(Key, &Declaration)> = matched
+        let mut important: Vec<(Key, &Declaration, Level)> = matched
             .iter()
-            .flat_map(|(k, l)| l.iter().filter(|d| d.important).map(move |d| (important_key(*k), d)))
+            .enumerate()
+            .flat_map(|(i, (k, l))| l.iter().filter(|d| d.important).map(move |d| (important_key(*k), d, (k.0, k.1, i))))
             .collect();
         important.sort_by_key(|i| i.0);
-        decls.extend(important.into_iter().map(|i| i.1));
+        decls.extend(important.iter().map(|i| i.1));
+        let mut levels: Vec<Level> = Vec::new();
+        if decls.iter().any(|d| reverts(d).is_some()) {
+            let normal = matched.iter().enumerate().flat_map(|(i, (k, l))| l.iter().filter(|d| !d.important).map(move |_| (k.0, k.1, i)));
+            levels = normal.chain(important.iter().map(|i| i.2)).collect();
+        }
 
         let cx = ApplyContext {
             parent,
@@ -972,7 +991,7 @@ impl Stylist {
                 s.text_mut().locale = locale;
             }
         }
-        self.apply_all(&mut s, &decls, &cx);
+        self.apply_all(&mut s, &decls, &levels, &cx);
         let finish = |s: &mut ComputedStyle| {
             adjust(s, parent, is_root);
             if s.appearance != Appearance::None {
@@ -999,17 +1018,32 @@ impl Stylist {
             };
             if !starting.is_empty() && s.display != Display::None && a.is_new(target) {
                 // What the box would look like just before it appears.
-                let mut all: Vec<(Key, &Declaration, bool)> = Vec::new();
+                let mut all: Vec<(Key, &Declaration, bool, Level)> = Vec::new();
                 for (list, first) in [(&matched, false), (&starting, true)] {
-                    all.extend(list.iter().flat_map(|(k, l)| l.iter().map(move |d| (if d.important { important_key(*k) } else { *k }, d, first))));
+                    all.extend(list.iter().enumerate().flat_map(|(i, (k, l))| {
+                        l.iter().map(move |d| (if d.important { important_key(*k) } else { *k }, d, first, (k.0, k.1, i * 2 + first as usize)))
+                    }));
                 }
                 all.sort_by_key(|d| (d.0, d.2));
                 let list: Vec<&Declaration> = all.iter().map(|d| d.1).collect();
                 let mut from = self.inherit(parent);
-                self.apply_all(&mut from, &list, &cx);
+                let levels: Vec<Level> = all.iter().map(|d| d.3).collect();
+                self.apply_all(&mut from, &list, &levels, &cx);
                 a.starts_as(from);
             }
-            s = a.style(target, s, &important, &|s, d| self.apply_all(s, d, &cx));
+            s = a.style(target, s, &important, &|s, d| {
+                if !d.iter().any(|d| reverts(d).is_some()) {
+                    return self.apply_all(s, d, &[], &cx);
+                }
+                // Animations go back to what there is without them, or
+                // what is not from the author.
+                let mut levels: Vec<Level> = matched.iter().flat_map(|(k, l)| l.iter().filter(|d| !d.important).map(|_| (k.0, k.1, 0))).collect();
+                levels.resize(decls.len(), (ORIGIN_INLINE, 0, 0));
+                let mut all: Vec<&Declaration> = decls.clone();
+                all.extend(d);
+                levels.resize(all.len(), (ANIMATED, 0, 1));
+                self.apply_all(s, &all, &levels, &cx);
+            });
         }
         finish(&mut s);
         Rc::new(s)
@@ -1033,9 +1067,46 @@ impl Stylist {
         s
     }
 
-    fn apply_all(&self, s: &mut ComputedStyle, decls: &[&Declaration], ctx: &ApplyContext) {
-        let custom: HashMap<&str, &[Token]> =
-            decls.iter().filter(|d| d.name.starts_with("--")).map(|d| (&*d.name, &*d.value)).collect();
+    /// Applies declarations in their order. `levels` tells where they are
+    /// from if some of them go back to what others say.
+    fn apply_all(&self, s: &mut ComputedStyle, decls: &[&Declaration], levels: &[Level], ctx: &ApplyContext) {
+        let below = |i: usize| {
+            let (how, at) = (reverts(decls[i])?, *levels.get(i)?);
+            let origin = |l: Level| if l.0 == ORIGIN_UA { 0 } else { 1 };
+            let kept = move |l: Level| match how {
+                Revert::Origin => origin(l) < origin(at),
+                Revert::Layer => (l.0, l.1) != (at.0, at.1),
+                Revert::Rule => l.2 != at.2,
+            };
+            Some((0..i).filter(move |&j| kept(levels[j])))
+        };
+        let mut custom: HashMap<&str, &[Token]> = HashMap::new();
+        for (i, d) in decls.iter().enumerate().filter(|(_, d)| d.name.starts_with("--")) {
+            let mut at = i;
+            // Each step goes further down.
+            while let Some(j) = below(at).and_then(|mut l| l.rfind(|&j| decls[j].name == d.name)) {
+                at = j;
+            }
+            custom.insert(&d.name, &decls[at].value);
+        }
+        // The styles without the levels that something goes back from.
+        let mut past: Vec<ComputedStyle> = Vec::new();
+        let mut which: Vec<(usize, usize)> = Vec::new();
+        if !levels.is_empty() {
+            let mut made: Vec<Vec<usize>> = Vec::new();
+            for (i, d) in decls.iter().enumerate().filter(|(_, d)| !d.name.starts_with("--")) {
+                let Some(kept) = below(i).map(|l| l.collect::<Vec<_>>()) else { continue };
+                let k = made.iter().position(|m| *m == kept).unwrap_or_else(|| {
+                    let mut t = s.clone();
+                    let (l, v): (Vec<_>, Vec<_>) = kept.iter().map(|&j| (decls[j], levels[j])).unzip();
+                    self.apply_all(&mut t, &l, &v, ctx);
+                    past.push(t);
+                    made.push(kept);
+                    past.len() - 1
+                });
+                which.push((*d as *const Declaration as usize, k));
+            }
+        }
         let around = s.text.vars.clone();
         let set_custom = |s: &mut ComputedStyle| {
             let units = |t: &[Token]| units_for(s, "width", t, ctx);
@@ -1048,6 +1119,11 @@ impl Stylist {
         }
 
         let run = |s: &mut ComputedStyle, d: &Declaration| {
+            if let Some(&(_, k)) = which.iter().find(|w| w.0 == d as *const Declaration as usize) {
+                let ctx = ApplyContext { parent: &past[k], ..*ctx };
+                apply(s, &d.name, &[Token::Ident("inherit".into())], &ctx);
+                return;
+            }
             let uses_var = d.value.iter().any(|t| matches!(t, Token::Function(f) if &**f == "var"));
             if !uses_var {
                 apply(s, &d.name, &d.value, ctx);
@@ -1104,6 +1180,27 @@ impl Stylist {
     }
 }
 
+/// What a declaration goes back from.
+#[derive(Clone, Copy)]
+enum Revert {
+    Origin,
+    Layer,
+    Rule,
+}
+
+fn reverts(d: &Declaration) -> Option<Revert> {
+    let [Token::Ident(k)] = &d.value[..] else { return None };
+    if !k.starts_with(['r', 'R']) {
+        return None;
+    }
+    match &*k.to_ascii_lowercase() {
+        "revert" => Some(Revert::Origin),
+        "revert-layer" => Some(Revert::Layer),
+        "revert-rule" => Some(Revert::Rule),
+        _ => None,
+    }
+}
+
 fn important_key((origin, layer, spec, order): Key) -> Key {
     match origin {
         ORIGIN_UA => (IMPORTANT_UA, 0, spec, order),
@@ -1113,15 +1210,31 @@ fn important_key((origin, layer, spec, order): Key) -> Key {
     }
 }
 
+/// Rules other than style rules in an order in which later ones win.
+pub fn by_layer<'a, T: 'a>(
+    sheets: &'a [Rc<Stylesheet>],
+    viewport: &Viewport,
+    of: impl Fn(&'a Stylesheet) -> &'a Vec<T>,
+    layer: impl Fn(&T) -> &Option<Rc<str>>,
+) -> Vec<&'a T> {
+    let mut all: Vec<&T> = sheets.iter().flat_map(|s| of(s)).collect();
+    if all.iter().any(|t| layer(t).is_some()) {
+        let ranks = layer_ranks(sheets, viewport);
+        all.sort_by_key(|t| layer(t).as_ref().map_or(u32::MAX, |l| ranks.get(l).copied().unwrap_or(0)));
+    }
+    all
+}
+
 /// Orders layers so that nested layers sort before their parent's own rules.
-fn layer_ranks(sheets: &[Rc<Stylesheet>]) -> HashMap<Rc<str>, u32> {
+fn layer_ranks(sheets: &[Rc<Stylesheet>], viewport: &Viewport) -> HashMap<Rc<str>, u32> {
     let mut names: Vec<Rc<str>> = Vec::new();
     let mut add = |n: &str| {
         if !names.iter().any(|x| &**x == n) {
             names.push(n.into());
         }
     };
-    for l in sheets.iter().flat_map(|s| &s.layers) {
+    let active = |m: &[Rc<[Token]>]| m.iter().all(|m| media::matches(m, viewport));
+    for l in sheets.iter().flat_map(|s| &s.layers).filter(|l| active(&l.media)).map(|l| &l.name) {
         for (i, _) in l.match_indices('.') {
             add(&l[..i]);
         }
@@ -1162,7 +1275,7 @@ impl Customs<'_> {
             match &*k.to_ascii_lowercase() {
                 "initial" => return initial(),
                 "inherit" => return self.parent.get(name).map(|v| v.to_vec()),
-                "unset" | "revert" | "revert-layer" => return unset(),
+                "unset" | "revert" | "revert-layer" | "revert-rule" => return unset(),
                 _ => {}
             }
         }

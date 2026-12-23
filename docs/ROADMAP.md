@@ -10,7 +10,7 @@ The goal is to do everything Chromium does. That is a very large goal, so the or
 
 ## Then
 
-- [ ] `@starting-style`, `@scope`
+- [x] `@starting-style`, `@scope`, `revert` and `revert-layer`
 - [ ] Right-to-left text
 - [ ] SMIL animations
 - [x] Colour emoji

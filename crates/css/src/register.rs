@@ -14,6 +14,7 @@ use std::rc::Rc;
 pub struct PropertyRule {
     pub name: Rc<str>,
     pub media: Vec<Rc<[Token]>>,
+    pub layer: Option<Rc<str>>,
     property: Rc<Property>,
 }
 
@@ -56,7 +57,7 @@ enum Kind {
     Word(Rc<str>),
 }
 
-const WIDE: [&str; 6] = ["initial", "inherit", "unset", "revert", "revert-layer", "default"];
+const WIDE: [&str; 7] = ["initial", "inherit", "unset", "revert", "revert-layer", "revert-rule", "default"];
 const TRANSFORMS: [&str; 21] = [
     "matrix", "matrix3d", "translate", "translatex", "translatey", "translatez", "translate3d", "scale", "scalex",
     "scaley", "scalez", "scale3d", "rotate", "rotatex", "rotatey", "rotatez", "rotate3d", "skew", "skewx", "skewy",
@@ -239,7 +240,7 @@ impl Property {
 
 impl PropertyRule {
     /// Reads a rule from its descriptors.
-    pub(crate) fn new(name: &[Token], descriptors: &[crate::parser::Declaration], media: &[Rc<[Token]>]) -> Option<PropertyRule> {
+    pub(crate) fn new(name: &[Token], descriptors: &[crate::parser::Declaration], media: &[Rc<[Token]>], layer: &Option<Rc<str>>) -> Option<PropertyRule> {
         let [Token::Ident(name)] = name else { return None };
         (name.starts_with("--") && name.len() > 2).then_some(())?;
         let get = |n: &str| descriptors.iter().rev().find(|d| &*d.name == n).map(|d| trim(&d.value));
@@ -262,7 +263,7 @@ impl PropertyRule {
             None if p.syntax.is_some() => return None,
             None => None,
         };
-        Some(PropertyRule { name: name.clone(), media: media.to_vec(), property: Rc::new(p) })
+        Some(PropertyRule { name: name.clone(), media: media.to_vec(), layer: layer.clone(), property: Rc::new(p) })
     }
 }
 

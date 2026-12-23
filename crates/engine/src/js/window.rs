@@ -225,6 +225,7 @@ fn frame(vm: &mut Vm, time: f64) {
     }
     vm.release(mark);
     if js(vm).timers.watching {
+        super::frames::refit(vm);
         core(vm).update();
         if js(vm).timers.seen != core(vm).generation {
             js(vm).timers.seen = core(vm).generation;

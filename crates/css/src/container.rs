@@ -28,7 +28,7 @@ const RESERVED: [&str; 5] = ["none", "and", "or", "not", "default"];
 
 /// Whether an identifier can name a container.
 pub(crate) fn is_name(s: &str) -> bool {
-    let wide = ["initial", "inherit", "unset", "revert", "revert-layer"];
+    let wide = ["initial", "inherit", "unset", "revert", "revert-layer", "revert-rule"];
     !RESERVED.iter().chain(&wide).any(|r| s.eq_ignore_ascii_case(r))
 }
 
@@ -224,10 +224,13 @@ impl Around<'_> {
             return Some(true);
         }
         let size = self.all.sizes.get(&p).copied();
+        // Relative units are about what is around the container.
+        let viewport = media::Viewport { container: self.all.unit_sizes(self.doc, p, false), ..self.cx.viewport };
+        let this = Around { doc: self.doc, all: self.all, cx: ApplyContext { viewport, ..self.cx } };
         check(t, &|kind, t| {
             Some(match kind {
-                Kind::Size => self.size(t, s, size),
-                Kind::Style => self.style(t, s),
+                Kind::Size => this.size(t, s, size),
+                Kind::Style => this.style(t, s),
                 Kind::Other => None,
             })
         })?

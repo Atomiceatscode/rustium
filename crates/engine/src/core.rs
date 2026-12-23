@@ -777,7 +777,7 @@ impl Core {
                 if let Ok(Payload::Response(r)) = result {
                     let mime = mime_essence(r.content_type());
                     // Standards mode insists on the right type.
-                    if mime == "text/css" || mime.is_empty() || self.quirks() {
+                    if mime == "text/css" || mime.is_empty() || self.quirks() && self.is_near(&r.url, slot) {
                         let s = &self.slots[slot];
                         let own = s.owner.and_then(|n| encoding_rs::Encoding::for_label(self.doc.attr(n, "charset")?.as_bytes()));
                         let around = own.unwrap_or_else(|| crate::encoding::named(s.charset.unwrap_or(self.charset())));
@@ -787,10 +787,7 @@ impl Core {
                         ok = true;
                     }
                 }
-                if let Some(target) = self.slots[slot].owner {
-                    let kind = if ok { "load" } else { "error" };
-                    self.tasks.push_back(Task::Event { target: Some(target), kind, bubbles: false });
-                }
+                self.settle_sheet(slot, ok);
             }
             (Kind::Image(key), Ok(Payload::Image(mut b))) => {
                 let density = self.images.get(&key).map_or(1.0, |i| i.density);
