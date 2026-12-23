@@ -231,11 +231,13 @@ impl Core {
             }
         }
         self.record(Record { added: nodes.clone(), prev, next: before, ..Record::of(Change::Children, parent) });
+        self.options_inserted(parent, &nodes);
         if self.in_page(parent) {
             self.touch_children(parent, &nodes, false);
             for &n in &nodes {
                 for d in self.everything_in(n) {
                     self.arrived(d);
+                    self.option_arrived(d, n);
                 }
             }
         }
@@ -265,8 +267,12 @@ impl Core {
             forms::keep_option(&mut self.doc, s);
             forms::unblank(&mut self.doc, s);
         }
+        let select = self.doc.select_around(parent);
         self.doc.detach(node);
-        if self.scripting {
+        if let Some(s) = select.filter(|_| self.scripting) {
+            self.options_removed(s);
+        }
+        if self.scripting && !self.moving {
             let gone = above.into_iter().filter(|n| !self.doc.top_layer.contains(n));
             self.after.extend(gone.map(|n| After::Layer(n, true)));
         }
@@ -288,6 +294,20 @@ impl Core {
             self.hovered.retain(|&h| self.doc.composed_root(h) == self.doc.page);
         }
         self.children_changed(parent);
+    }
+
+    /// Puts what is in a fragment in the place of all children, as one change.
+    pub(crate) fn replace_all(&mut self, parent: NodeId, fragment: NodeId) {
+        let removed = self.doc.children(parent).to_vec();
+        let added = self.doc.children(fragment).to_vec();
+        if removed.is_empty() && added.is_empty() {
+            return;
+        }
+        let before = std::mem::replace(&mut self.unrecorded, true);
+        self.remove_children(parent);
+        self.insert(parent, fragment, None);
+        self.unrecorded = before;
+        self.record(Record { added, removed, ..Record::of(Change::Children, parent) });
     }
 
     pub(crate) fn remove_children(&mut self, parent: NodeId) {
@@ -369,6 +389,11 @@ impl Core {
         if matches!(element.as_str(), "input" | "option" | "select") {
             crate::js::html::control_changed(self, n, &name, old.as_deref(), new.as_deref());
         }
+        if self.mirrors.any && was != has && matches!((element.as_str(), name.as_str()), ("option", "selected" | "disabled") | ("optgroup", "disabled") | ("select", "multiple"))
+            || self.mirrors.any && element == "select" && name == "size"
+        {
+            self.after.push_back(After::Options(n));
+        }
         match name.as_str() {
             "style" => self.vet_style(n),
             "disabled" if element == "link" => {
@@ -428,6 +453,9 @@ impl Core {
     // ---- mutation observers -------------------------------------------
 
     fn record(&mut self, r: Record) {
+        if self.unrecorded {
+            return;
+        }
         if self.observers.is_empty() {
             return;
         }

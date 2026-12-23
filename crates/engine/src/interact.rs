@@ -53,6 +53,8 @@ pub(crate) struct Pointer {
     selecting: Option<((NodeId, u32), (NodeId, u32))>,
     /// The place in a field where a press put the caret.
     from: Option<u32>,
+    /// Where a press opened a picker.
+    pub(crate) opened: Option<(f32, f32)>,
 }
 
 impl Core {
@@ -219,7 +221,11 @@ impl Core {
     /// Updates `:hover` and returns the cursor and the link under it.
     pub fn hover(&mut self, x: f32, y: f32) -> (Cursor, Option<String>) {
         let hit = self.hit(x, y);
-        let chain = self.ancestors(hit.node);
+        let mut chain = self.ancestors(hit.node);
+        // What is around a select is not under a pointer in its picker.
+        if let Some(i) = chain.iter().position(|&a| self.doc.picker_of(a).is_some()) {
+            chain.truncate(i + 1);
+        }
         if chain != self.hovered {
             let old = std::mem::replace(&mut self.hovered, chain.clone());
             self.touch_states(&old, &chain, Feature::Hover);
@@ -369,6 +375,15 @@ pub(crate) fn mouse_down(vm: &mut Vm, x: f32, y: f32, button: i32, keys: Modifie
     if to.is_none() && core_.ancestors(Some(n)).into_iter().any(|a| core_.doc.is_html(a, "label")) {
         return;
     }
+    if button == 0 && crate::picker::would_open(core_, n) {
+        core_.pointed = true;
+        core_.focus_visible = false;
+        crate::picker::mouse_down(vm, n, x, y);
+        let core_ = core(vm);
+        core_.focus_visible = false;
+        core_.mark(Dirty::Style);
+        return;
+    }
     set_focus(vm, to);
     let core_ = core(vm);
     if let Some(f) = core_.focused {
@@ -381,9 +396,7 @@ pub(crate) fn mouse_down(vm: &mut Vm, x: f32, y: f32, button: i32, keys: Modifie
         let _ = js::hosted(vm, "clickedAt", &[]);
     }
     if button == 0 {
-        let core_ = core(vm);
-        if let Some(s) = core_.ancestors(Some(n)).into_iter().find(|&a| core_.doc.is_html(a, "select")) {
-            crate::popup::open(vm, s);
+        if crate::picker::mouse_down(vm, n, x, y) {
             return;
         }
         start_selecting(vm, n, x, y, count, keys);
@@ -480,7 +493,9 @@ pub(crate) fn mouse_up(vm: &mut Vm, x: f32, y: f32, button: i32, keys: Modifiers
     let Some(n) = n else { return };
     let m = |detail| Mouse { button, detail, keys, related: None };
     mouse_event(vm, c::POINTER_EVENT, if last { "pointerup" } else { "pointermove" }, n, &m(0), true);
-    mouse_event(vm, c::MOUSE_EVENT, "mouseup", n, &m(count), true);
+    if mouse_event(vm, c::MOUSE_EVENT, "mouseup", n, &m(count), true) && button == 0 {
+        crate::picker::mouse_up(vm, n, x, y);
+    }
     // A click happens where both ends of it were.
     let core_ = core(vm);
     let from = core_.ancestors(down);
@@ -503,7 +518,8 @@ pub(crate) fn mouse_up(vm: &mut Vm, x: f32, y: f32, button: i32, keys: Modifiers
     if let Some(s) = core_.ancestors(Some(n)).into_iter().find(|&a| core_.doc.is_html(a, "select")).filter(|_| button == 0 && ok) {
         let option = core_.ancestors(Some(n)).into_iter().find(|&a| core_.doc.is_html(a, "option"));
         if let Some(o) = option.filter(|_| core_.doc.is_list_box(s)) {
-            crate::popup::pick_in_list(vm, s, o, keys.ctrl || keys.meta);
+            let base = core_.is_base_list(s);
+            crate::popup::pick_in_list(vm, s, o, base || keys.ctrl || keys.meta);
         }
     }
 }
@@ -823,6 +839,7 @@ pub(crate) fn reset_form(vm: &mut Vm, form: NodeId) {
     let core_ = core(vm);
     let doc = &core_.doc;
     let controls: Vec<NodeId> = doc.descendants(doc.root(form)).filter(|&n| doc.element(n).is_some() && forms::form_of(doc, n) == Some(form)).collect();
+    let mut selects = Vec::new();
     for n in controls {
         if core_.doc.is_html(n, "output") {
             let v = js::html::output_default(core_, n);
@@ -831,6 +848,7 @@ pub(crate) fn reset_form(vm: &mut Vm, form: NodeId) {
         let mut all = vec![n];
         if core_.doc.is_html(n, "select") {
             all.extend(core_.doc.options(n));
+            selects.push(n);
         }
         for n in all {
             if let Some(e) = core_.doc.element_mut(n) {
@@ -844,6 +862,9 @@ pub(crate) fn reset_form(vm: &mut Vm, form: NodeId) {
         }
     }
     core_.mark(Dirty::Style);
+    for s in selects {
+        crate::picker::show_selected(vm, s);
+    }
     checkpoint(vm);
 }
 
@@ -861,27 +882,6 @@ pub(crate) fn fire_input(vm: &mut Vm, n: NodeId) {
     }
     fire(vm, Target::Node(n), e);
     vm.release(mark);
-}
-
-fn next_option(vm: &mut Vm, select: NodeId, step: i32) {
-    let core_ = core(vm);
-    if is_disabled(&core_.doc, select) || core_.doc.is_list_box(select) {
-        return;
-    }
-    let options = core_.doc.options(select);
-    let now = js::selected_index(core_, select);
-    let mut i = now;
-    loop {
-        i += step;
-        let Some(&o) = usize::try_from(i).ok().and_then(|i| options.get(i)) else { return };
-        if !is_disabled(&core_.doc, o) {
-            break;
-        }
-    }
-    js::select_index(core_, select, i);
-    fire_input(vm, select);
-    fire_simple(vm, Target::Node(select), "change", true, false);
-    checkpoint(vm);
 }
 
 // ---- focus -------------------------------------------------------------
@@ -1041,7 +1041,7 @@ fn tab_stops(core: &Core) -> Vec<NodeId> {
             let index = given.unwrap_or(0);
             let shown = core.styles.get(n).is_some_and(|s| s.text.visible);
             let gives = e.shadow.and_then(|s| doc.shadow(s)).is_some_and(|s| s.delegates_focus);
-            let stop = shown && !slot && !gives && js::is_focusable(core, n) && radio_stop(core, n);
+            let stop = shown && !slot && !gives && js::is_focusable(core, n) && radio_stop(core, n) && core.is_list_stop(n);
             if host || slot {
                 if index >= 0 {
                     let inside = doc.flat_children(n).to_vec();
@@ -1242,11 +1242,21 @@ pub(crate) fn key_down(vm: &mut Vm, k: &Key, m: Modifiers) -> bool {
     if crate::popup::key_down(vm, k) {
         return true;
     }
-    if !key_event(vm, "keydown", k, m) {
+    let go_on = key_event(vm, "keydown", k, m);
+    if k.key == "Escape" {
+        crate::picker::leave_closed(vm);
+    }
+    if !go_on {
         return true;
     }
     if k.key == "Tab" && !m.ctrl && !m.alt {
+        if crate::picker::key_in_picker(vm, k, m) {
+            return true;
+        }
         focus_next(vm, m.shift);
+        return true;
+    }
+    if matches!(k.key.as_str(), "Enter" | " ") && crate::picker::key_in_picker(vm, k, m) {
         return true;
     }
     let command = m.ctrl && !m.alt || m.meta;
@@ -1256,18 +1266,16 @@ pub(crate) fn key_down(vm: &mut Vm, k: &Key, m: Modifiers) -> bool {
     }
     let core_ = core(vm);
     let Some(n) = core_.focused else { return false };
+    if !forms::is_text_field(&core_.doc, n) && crate::picker::key_in_picker(vm, k, m) {
+        return true;
+    }
+    let core_ = core(vm);
     if forms::is_text_field(&core_.doc, n) {
         return field_key(vm, n, k, m, typed);
     }
     let doc = &core_.doc;
     if doc.is_html(n, "select") {
-        match k.key.as_str() {
-            "ArrowDown" | "ArrowRight" => next_option(vm, n, 1),
-            "ArrowUp" | "ArrowLeft" => next_option(vm, n, -1),
-            " " | "Enter" => drop(crate::popup::open(vm, n)),
-            _ => return false,
-        }
-        return true;
+        return !doc.is_list_box(n) && crate::picker::key_on_select(vm, n, k, m);
     }
     if is_editable(core_, n) {
         let (what, text) = match k.key.as_str() {

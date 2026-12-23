@@ -148,7 +148,10 @@ pub(crate) fn control_changed(core: &mut Core, n: NodeId, name: &str, old: Optio
                     }
                 }
             }
-            forms::single_option(doc, n, None);
+            // Of several, the first stays chosen.
+            let keep = doc.options(n).into_iter().find(|&o| doc.is_checked(o)).filter(|_| name == "multiple" && !has);
+            forms::single_option(doc, n, keep);
+            core.fit_picker(n, false);
         }
         ("input", "checked") if had != has && undecided => {
             if let Some(e) = doc.element_mut(n) {
@@ -418,6 +421,7 @@ fn put_value(vm: &mut Vm, n: NodeId, v: String) -> Res<()> {
         "select" => {
             let i = core_.doc.options(n).iter().position(|&o| option_value(core_, o) == v);
             select_index(core_, n, i.map_or(-1, |i| i as i32));
+            crate::picker::show_selected(vm, n);
             return Ok(());
         }
         "input" => {
@@ -848,6 +852,7 @@ const SELECT: &[M] = &[
             let n = html(vm, this, &["select"])?;
             let i = vm.to_int32(arg(args, 0))?;
             select_index(core(vm), n, i);
+            crate::picker::show_selected(vm, n);
             Ok(Value::Undefined)
         },
     ),
@@ -862,7 +867,7 @@ const SELECT: &[M] = &[
         let n = html(vm, this, &["select"])?;
         let name = text(vm, args, 0)?;
         let doc = &core(vm).doc;
-        let o = doc.options(n).into_iter().find(|&o| doc.attr(o, "id") == Some(&name) || doc.attr(o, "name") == Some(&name));
+        let o = doc.options(n).into_iter().filter(|_| !name.is_empty()).find(|&o| doc.attr(o, "id") == Some(&name) || doc.attr(o, "name") == Some(&name));
         Ok(wrap_opt(vm, o))
     }),
     M::Fn("add", 1, |vm, this, args| {
@@ -928,6 +933,9 @@ const OPTION: &[M] = &[
                 }
             }
             core.mark(crate::core::Dirty::Style);
+            if let Some(s) = select {
+                crate::picker::show_selected(vm, s);
+            }
             Ok(Value::Undefined)
         },
     ),
@@ -1413,9 +1421,17 @@ pub(crate) fn is_focusable(core: &Core, n: NodeId) -> bool {
     match e.name.as_str() {
         "a" | "area" => e.attr("href").is_some(),
         "input" => forms::input_type(&core.doc, n) != "hidden" && !rustium_css::selector::is_disabled(&core.doc, n),
+        // The focus goes to the options of these, or to the whole drop-down.
+        "select" if core.is_base_list(n) => false,
+        "button" if core.doc.parent(n).is_some_and(|s| core.doc.is_html(s, "select") && core.doc.picker_button(s) == Some(n)) => false,
         "button" | "select" | "textarea" => !rustium_css::selector::is_disabled(&core.doc, n),
         "iframe" => true,
         "summary" => is_summary(core, n),
+        "option" => {
+            let select = core.doc.parent(n).and_then(|p| core.doc.select_around(p));
+            let bits = rustium_dom::BASE_SELECT | rustium_dom::BASE_PICKER | rustium_dom::PICKING;
+            select.is_some_and(|s| core.doc.looks(s, bits) || core.is_base_list(s)) && !rustium_css::selector::is_disabled(&core.doc, n)
+        }
         _ => e.attr("contenteditable").is_some_and(|v| !v.eq_ignore_ascii_case("false")),
     }
 }

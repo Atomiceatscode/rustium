@@ -100,6 +100,8 @@ pub(crate) fn open(vm: &mut Vm, select: NodeId) -> bool {
     let x = r.x0.min(vw - w).max(0.0);
     let y = if down { r.y1 } else { r.y0 - h };
     let at = js::selected_index(core_, select);
+    core_.doc.set_look(select, rustium_dom::PICKING, true);
+    core_.mark(crate::core::Dirty::Style);
     core_.popup = Some(Popup { select, page, area: Rect::new(x, y, w, h), at: -1, fresh: true });
     mark(core_, at, true);
     true
@@ -132,15 +134,25 @@ fn mark(core: &mut Core, at: i32, show: bool) {
     core.generation += 1;
 }
 
+/// Takes the list away.
+fn close(core: &mut Core) -> Option<Popup> {
+    let p = core.popup.take()?;
+    core.doc.set_look(p.select, rustium_dom::PICKING, false);
+    core.mark(crate::core::Dirty::Style);
+    core.generation += 1;
+    Some(p)
+}
+
 /// Picks an option and closes the list.
 fn pick(vm: &mut Vm, i: i32) {
-    let Some(p) = core(vm).popup.take() else { return };
+    let Some(p) = close(core(vm)) else { return };
     let core_ = core(vm);
     core_.generation += 1;
     if i < 0 || i == js::selected_index(core_, p.select) {
         return;
     }
     js::select_index(core_, p.select, i);
+    crate::picker::show_selected(vm, p.select);
     fire_simple(vm, Target::Node(p.select), "input", true, false);
     fire_simple(vm, Target::Node(p.select), "change", true, false);
     checkpoint(vm);
@@ -181,8 +193,7 @@ pub(crate) fn mouse_down(vm: &mut Vm, x: f32, y: f32) -> bool {
     if p.area.contains(x, y) {
         p.page.grab_bar(x - p.area.x0, y - p.area.y0);
     } else {
-        core_.popup = None;
-        core_.generation += 1;
+        close(core_);
     }
     true
 }
@@ -240,8 +251,7 @@ pub(crate) fn key_down(vm: &mut Vm, k: &Key) -> bool {
         }
         "Enter" | " " => pick(vm, at),
         "Tab" | "Escape" => {
-            core_.popup = None;
-            core_.generation += 1;
+            close(core_);
         }
         t if t.chars().count() == 1 => {
             // The next option that starts so.
@@ -278,7 +288,9 @@ pub(crate) fn pick_in_list(vm: &mut Vm, select: NodeId, option: NodeId, toggle: 
     } else {
         js::select_index(core_, select, i as i32);
     }
-    set_focus(vm, Some(select));
+    let base = core_.is_base_list(select);
+    crate::picker::show_selected(vm, select);
+    set_focus(vm, Some(if base { option } else { select }));
     fire_simple(vm, Target::Node(select), "input", true, false);
     fire_simple(vm, Target::Node(select), "change", true, false);
     checkpoint(vm);

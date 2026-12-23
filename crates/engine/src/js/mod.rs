@@ -443,6 +443,8 @@ pub(crate) fn settle(vm: &mut Vm) {
                         report(vm, e);
                     }
                 }
+                After::Options(n) => crate::picker::options_changed(vm, n),
+                After::OptionsLater(n) => crate::picker::options_later(vm, n),
                 After::Frame(n) => frames::arrived(vm, n),
                 After::FrameGone(n) => frames::departed(vm, n),
             }

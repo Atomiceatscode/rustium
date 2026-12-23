@@ -20,6 +20,8 @@ fn pseudo_name(p: Option<PseudoElement>) -> &'static str {
         Some(PseudoElement::After) => "::after",
         Some(PseudoElement::Marker) => "::marker",
         Some(PseudoElement::Backdrop) => "::backdrop",
+        Some(PseudoElement::Checkmark) => "::checkmark",
+        Some(PseudoElement::PickerIcon) => "::picker-icon",
         _ => "",
     }
 }
@@ -29,6 +31,8 @@ fn pseudo(s: &str) -> Option<PseudoElement> {
         "::after" | ":after" => Some(PseudoElement::After),
         "::marker" => Some(PseudoElement::Marker),
         "::backdrop" => Some(PseudoElement::Backdrop),
+        "::checkmark" => Some(PseudoElement::Checkmark),
+        "::picker-icon" => Some(PseudoElement::PickerIcon),
         _ => None,
     }
 }

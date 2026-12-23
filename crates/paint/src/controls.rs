@@ -81,7 +81,7 @@ impl Painter<'_> {
     /// background and border.
     pub(crate) fn paint_control(&mut self, f: &Fragment, r: &Rect, cx: &Context) -> bool {
         let s = &f.style;
-        if s.appearance == Appearance::None {
+        if matches!(s.appearance, Appearance::None | Appearance::Auto) {
             return false;
         }
         let doc = self.scene.doc;

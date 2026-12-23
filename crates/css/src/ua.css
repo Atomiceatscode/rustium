@@ -128,16 +128,58 @@ select {
   background: white; border: 1px solid #767676; box-sizing: border-box; white-space: pre; cursor: default;
   appearance: -rustium-select; overflow: clip;
 }
-select > *, select optgroup > * { display: none; }
+select:not(:-rustium-base-picker) > *, select:not(:-rustium-base-picker) optgroup > * { display: none; }
 select:is([multiple], [size]:not([size="0"], [size="1"])) {
   appearance: -rustium-listbox; border-radius: 2px; overflow: hidden scroll; vertical-align: text-bottom;
 }
-select:is([multiple], [size]:not([size="0"], [size="1"])) :is(option, optgroup) {
+select:is([multiple], [size]:not([size="0"], [size="1"])):not(:-rustium-base) :is(option, optgroup) {
   display: block; padding: 0 2px 1px; min-height: 1.2em;
 }
 select option:checked { background-color: #cecece; }
 select optgroup { font-weight: bold; }
 select optgroup option { font-weight: normal; }
+/* Selects with `appearance: base-select` (HTML Standard §15.5.17). */
+select:-rustium-base {
+  display: inline-flex; box-sizing: border-box; gap: 0.5em; background-color: transparent;
+  color: inherit; font: inherit; letter-spacing: inherit; word-spacing: inherit; line-height: inherit;
+  text-shadow: inherit; text-rendering: inherit; text-transform: initial; text-indent: initial;
+  text-align: initial; white-space: initial; align-items: initial; user-select: none; cursor: default;
+  border: 1px solid currentColor; border-radius: 0.5em; padding-block: 0.25em; padding-inline: 0.5em;
+  min-inline-size: 24px; min-block-size: max(24px, 1lh); overflow: visible; vertical-align: baseline;
+}
+select:-rustium-base:enabled:hover { background-color: color-mix(in lab, currentColor 10%, transparent); }
+select:-rustium-base:enabled:active { background-color: color-mix(in lab, currentColor 20%, transparent); }
+select:-rustium-base:disabled {
+  color: color-mix(in lab, currentColor 50%, transparent); border-color: currentColor; opacity: 1; cursor: not-allowed;
+}
+select:-rustium-base:is([multiple], [size]:not([size="0"], [size="1"])) {
+  display: inline-block; overflow: auto; padding: 0; border-radius: 0; block-size: calc(max(24px, 1lh) * 4);
+}
+select:-rustium-base > button:first-child { all: unset; display: contents; }
+selectedcontent option { display: block; }
+selectedcontent option:not(:checked) { display: none; }
+select::picker-icon { content: counter(fake-counter-name, disclosure-open); display: block; margin-inline-start: auto; }
+[part=-rustium-picker]:not(:-rustium-base-picker) { appearance: none; }
+[part=-rustium-picker] {
+  box-sizing: border-box; border: 1px solid; padding: 0; margin: 0; inset: auto; overflow: auto;
+  color: CanvasText; background-color: Canvas;
+  position-area: self-block-end span-self-inline-end; position-try-order: most-block-size;
+  position-try-fallbacks: self-block-start span-self-inline-end, self-block-end span-self-inline-start, self-block-start span-self-inline-start;
+}
+select:-rustium-base-picker option {
+  display: flex; align-items: center; gap: 0.5em; min-inline-size: 24px; min-block-size: max(24px, 1lh);
+  padding-block: 0; padding-inline: 0.5em; white-space: nowrap; box-sizing: border-box; background-color: transparent;
+}
+select:-rustium-base-picker option:enabled:hover { background-color: color-mix(in lab, currentColor 10%, transparent); }
+select:-rustium-base-picker option:enabled:active { background-color: color-mix(in lab, currentColor 20%, transparent); }
+select:-rustium-base-picker option:disabled { color: color-mix(in lab, currentColor 50%, transparent); }
+select:-rustium-base-picker option::checkmark { content: '\2713' / ''; }
+select:-rustium-base-picker option:not(:checked)::checkmark { visibility: hidden; }
+select:-rustium-base-picker optgroup { display: block; font-weight: bolder; min-block-size: 0; padding: 0; }
+select:-rustium-base-picker optgroup option { font-weight: normal; }
+select:-rustium-base-picker optgroup legend {
+  display: block; padding-inline: 0.5em; min-block-size: 1lh; unicode-bidi: isolate;
+}
 input:is([type=checkbox i], [type=radio i]) {
   width: 13px; height: 13px; padding: 0; border: 0; background: none; margin: 3px 3px 3px 4px; cursor: default;
   box-sizing: border-box; appearance: -rustium-checkbox; overflow: visible;

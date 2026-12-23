@@ -311,7 +311,10 @@ fn at_point(vm: &mut Vm, args: &[Value], all: bool) -> Res<Vec<NodeId>> {
         rects.get(n).is_some_and(|r| (r.x0..r.x1).contains(&(x + sx)) && (r.y0..r.y1).contains(&(y + sy)))
     };
     let chain = core.ancestors(Some(n));
-    Ok(chain.into_iter().filter(|a| core.doc.element(*a).is_some() && (*a == n || covers(a))).collect())
+    let chain = chain.into_iter().filter(|a| core.doc.element(*a).is_some() && (*a == n || covers(a)));
+    let mut out: Vec<NodeId> = chain.map(|a| event::retarget(core, a, Some(core.doc.page))).collect();
+    out.dedup();
+    Ok(out)
 }
 
 fn is_rendered(core: &mut Core, n: NodeId) -> bool {

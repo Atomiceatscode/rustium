@@ -183,7 +183,7 @@ fn find_problems(core: &Core, n: NodeId, patterns: &mut Patterns) -> u32 {
             "select" => {
                 let options = doc.options(n);
                 let chosen = doc.chosen_options(n);
-                let placeholder = !doc.is_list_box(n) && chosen == options[..options.len().min(1)] && v.is_empty();
+                let placeholder = !doc.is_list_box(n) && chosen == options[..options.len().min(1)] && v.is_empty() && !options.first().is_some_and(|&o| doc.option_group(o).is_some());
                 chosen.is_empty() || placeholder
             }
             "hidden" | "range" | "color" | "submit" | "reset" | "button" | "image" => false,

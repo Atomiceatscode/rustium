@@ -2,35 +2,41 @@
 
 use rustium_dom::{Document, NodeId};
 
-/// Clones the selected option of each `select` into its `selectedcontent`.
+/// Clones the chosen option of each `select` into its `selectedcontent`, or
+/// all of its options if there may be several.
 ///
 /// The specification does this whenever an option is popped off the stack of
-/// open elements. Doing it once at the end gives the same final tree while
-/// scripts cannot observe the intermediate states.
+/// open elements. Doing it once at the end gives the same final tree where no
+/// scripts can observe the intermediate states; the engine takes care of the
+/// others.
 pub fn update_selectedcontent(doc: &mut Document) {
-    let selects: Vec<NodeId> = doc.descendants(doc.page).filter(|&n| doc.is_html(n, "select")).collect();
+    fn copy(doc: &mut Document, n: NodeId) -> Option<NodeId> {
+        if doc.element(n).is_some_and(rustium_dom::is_omitted) {
+            return None;
+        }
+        let c = doc.clone_node(n);
+        for k in doc.children(n).to_vec() {
+            if let Some(k) = copy(doc, k) {
+                doc.append(c, k);
+            }
+        }
+        Some(c)
+    }
+    let mut roots = vec![doc.page];
+    let templates: Vec<NodeId> = (0..doc.len() as u32).filter_map(|i| doc.element(NodeId(i))?.template).collect();
+    roots.extend(templates);
+    let selects: Vec<NodeId> = roots.iter().flat_map(|&r| doc.descendants(r).filter(|&n| doc.is_html(n, "select")).collect::<Vec<_>>()).collect();
     for select in selects {
-        if doc.attr(select, "multiple").is_some() {
-            continue;
-        }
-        let Some(target) = doc.descendants(select).find(|&n| doc.is_html(n, "selectedcontent")) else { continue };
-        let Some(option) = selected_option(doc, select) else { continue };
-        for old in doc.children(target).to_vec() {
-            doc.detach(old);
-        }
-        for child in doc.children(option).to_vec() {
-            let copy = doc.clone_subtree(child);
-            doc.append(target, copy);
+        for target in doc.mirrors(select) {
+            let shown = doc.mirrored(select);
+            for old in doc.children(target).to_vec() {
+                doc.detach(old);
+            }
+            for n in shown {
+                if let Some(c) = copy(doc, n) {
+                    doc.append(target, c);
+                }
+            }
         }
     }
-}
-
-/// The option a single-choice `select` displays: the last one marked
-/// `selected`, otherwise the first that is not disabled.
-pub fn selected_option(doc: &Document, select: NodeId) -> Option<NodeId> {
-    let options = || doc.descendants(select).filter(|&n| doc.is_html(n, "option"));
-    options()
-        .filter(|&o| doc.attr(o, "selected").is_some())
-        .last()
-        .or_else(|| options().find(|&o| doc.attr(o, "disabled").is_none()))
 }

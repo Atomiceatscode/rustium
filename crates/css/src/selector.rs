@@ -102,6 +102,8 @@ pub enum Simple {
     /// The argument of `::slotted()`.
     Slotted(Rc<[Selector]>),
     Part(Rc<[Rc<str>]>),
+    /// What a `<select>` looks like: bits of [`rustium_dom::Element::look`].
+    Look(u8),
     /// Not a custom element without a definition.
     Defined,
     /// A valid pseudo-class whose state this engine never enters.
@@ -122,11 +124,13 @@ pub enum PseudoElement {
     Scrollbar,
     ScrollbarThumb,
     ScrollbarTrack,
+    Checkmark,
+    PickerIcon,
 }
 
 impl PseudoElement {
     /// Those with a style in a [`crate::StyleTree`].
-    pub const STYLED: [PseudoElement; 9] = [
+    pub const STYLED: [PseudoElement; 11] = [
         PseudoElement::Before,
         PseudoElement::After,
         PseudoElement::Marker,
@@ -136,6 +140,8 @@ impl PseudoElement {
         PseudoElement::Selection,
         PseudoElement::Backdrop,
         PseudoElement::FileButton,
+        PseudoElement::Checkmark,
+        PseudoElement::PickerIcon,
     ];
 }
 
@@ -383,10 +389,13 @@ fn max_specificity(l: &[Selector]) -> u32 {
     l.iter().map(|s| s.specificity).max().unwrap_or(0)
 }
 
+/// The `part` of what `::picker(select)` stands for.
+pub const PICKER: &str = "-rustium-picker";
+
 /// Pseudo-elements that exist but that no page can see here.
 const UNSEEN: &[&str] = &[
-    "cue", "target-text", "spelling-error", "grammar-error", "details-content", "view-transition", "picker-icon",
-    "checkmark", "scroll-marker", "scroll-marker-group", "column", "search-text",
+    "cue", "target-text", "spelling-error", "grammar-error", "details-content", "view-transition",
+    "scroll-marker", "scroll-marker-group", "column", "search-text",
 ];
 
 /// States that the engine keeps up to date for elements ([`Simple::State`]).
@@ -761,6 +770,8 @@ impl<'a> Parser<'a> {
             "selection" => Some(PseudoElement::Selection),
             "backdrop" => Some(PseudoElement::Backdrop),
             "file-selector-button" | "-webkit-file-upload-button" => Some(PseudoElement::FileButton),
+            "checkmark" => Some(PseudoElement::Checkmark),
+            "picker-icon" => Some(PseudoElement::PickerIcon),
             "-webkit-scrollbar" => Some(PseudoElement::Scrollbar),
             "-webkit-scrollbar-thumb" => Some(PseudoElement::ScrollbarThumb),
             "-webkit-scrollbar-track" => Some(PseudoElement::ScrollbarTrack),
@@ -871,6 +882,8 @@ impl<'a> Parser<'a> {
             "read-write" => Simple::ReadWrite,
             "read-only" => not(Simple::ReadWrite),
             "open" => Simple::Open,
+            "-rustium-base" => Simple::Look(rustium_dom::BASE_SELECT),
+            "-rustium-base-picker" => Simple::Look(rustium_dom::BASE_PICKER),
             "popover-open" => Simple::Layer(1),
             "modal" => Simple::Layer(2),
             "default" => Simple::Default,
@@ -919,6 +932,11 @@ impl<'a> Parser<'a> {
                 out.push(Simple::Part(words.into_iter().cloned().collect()));
             }
             "highlight" | "picker" if !(plain && words.len() == 1) => return None,
+            "picker" if words[0].eq_ignore_ascii_case("select") => {
+                self.env.stage = Stage::Part;
+                self.put("select");
+                out.push(Simple::Part([PICKER.into()].into()));
+            }
             "highlight" | "picker" | "scroll-button" | "view-transition-group" | "view-transition-image-pair"
             | "view-transition-old" | "view-transition-new" | "cue"
                 if !args.is_empty() =>
@@ -1343,7 +1361,8 @@ fn matches_simple(s: &Simple, doc: &Document, n: NodeId, e: &Element, ctx: &Matc
             "input" if matches!(input_type(e).as_str(), "checkbox" | "radio") => e.attr("checked").is_some(),
             "button" | "input" if submits(e) => {
                 let form = doc.form_of(n);
-                let one = |&m: &NodeId| doc.element(m).is_some_and(submits) && doc.form_of(m) == form;
+                let of_select = |m: NodeId| doc.is_html(m, "button") && doc.parent(m).is_some_and(|s| doc.is_html(s, "select"));
+                let one = |&m: &NodeId| doc.element(m).is_some_and(submits) && !of_select(m) && doc.form_of(m) == form;
                 form.is_some() && doc.descendants(doc.root(n)).find(one) == Some(n)
             }
             _ => false,
@@ -1361,6 +1380,8 @@ fn matches_simple(s: &Simple, doc: &Document, n: NodeId, e: &Element, ctx: &Matc
             editable || (field && e.attr("readonly").is_none() && e.attr("disabled").is_none())
         }
         Simple::Layer(l) => e.state.layer == *l || *l == 2 && e.state.layer == 3,
+        Simple::Look(bits) => e.look.get() & bits != 0,
+        Simple::Open if e.is_html("select") => e.look.get() & rustium_dom::PICKING != 0,
         Simple::Open => matches!(e.name.as_str(), "details" | "dialog") && e.attr("open").is_some(),
         Simple::Enabled => is_form_control(e) && !is_disabled(doc, n),
         Simple::Disabled => is_form_control(e) && is_disabled(doc, n),
@@ -1554,6 +1575,12 @@ pub fn is_disabled(doc: &Document, n: NodeId) -> bool {
     if doc.attr(n, "disabled").is_some() {
         return true;
     }
+    if doc.is_html(n, "option") || doc.is_html(n, "optgroup") {
+        let above = doc.parent(n).and_then(|p| doc.select_around(p)).is_some_and(|s| is_disabled(doc, s));
+        // A group in a group is none.
+        let grouped = || std::iter::successors(doc.parent(n), |&p| doc.parent(p)).take_while(|&p| !doc.is_html(p, "select")).any(|p| doc.is_html(p, "optgroup"));
+        return if doc.is_html(n, "option") { above || doc.option_disabled(n) } else { above && !grouped() };
+    }
     let mut child = n;
     while let Some(p) = doc.parent(child) {
         if doc.is_html(p, "fieldset") && doc.attr(p, "disabled").is_some() {
@@ -1561,10 +1588,6 @@ pub fn is_disabled(doc: &Document, n: NodeId) -> bool {
             if legend != Some(child) {
                 return true;
             }
-        }
-        let group = doc.is_html(p, "select") && (doc.is_html(n, "option") || doc.is_html(n, "optgroup"));
-        if (group || doc.is_html(p, "optgroup") && doc.is_html(n, "option")) && doc.attr(p, "disabled").is_some() {
-            return true;
         }
         child = p;
     }

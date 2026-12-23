@@ -346,6 +346,13 @@ pub(super) fn get_computed_style(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
         return frames::within(vm, r, |vm| get_computed_style(vm, Value::Undefined, &args));
     }
     let pseudo = nullable_text(vm, args, 1)?.unwrap_or_default();
+    if pseudo.trim().eq_ignore_ascii_case("::picker(select)") && core(vm).doc.is_html(n, "select") {
+        let core = core(vm);
+        core.settle_styles();
+        core.fit_picker(n, true);
+        let of = core.doc.picker(n).map_or(Of::Nothing, |p| Of::Computed(p, None));
+        return Ok(Value::Obj(new_exotic(vm, c::CSS_STYLE_DECLARATION, 0, Some(Rc::new(Style(of))))));
+    }
     // Without a colon it means the element.
     let pseudo = if pseudo.starts_with(':') { Some(rustium_css::selector::pseudo_element(&rustium_css::tokenizer::tokenize(&pseudo))) } else { None };
     if let Some(None) = pseudo {

@@ -657,26 +657,32 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
             set!(s.vertical_align, v)
         }
         "object-fit" => keyword!(s.object_fit, ObjectFit),
-        "appearance" => set!(
-            s.appearance,
-            match c.ident()?.as_str() {
+        "appearance" => {
+            let v = match c.ident()?.as_str() {
                 "none" => Appearance::None,
-                "textfield" => Appearance::TextField,
-                "button" => Appearance::Button,
-                "-rustium-select" => Appearance::Select,
-                "-rustium-listbox" => Appearance::ListBox,
-                "-rustium-checkbox" => Appearance::Checkbox,
-                "-rustium-radio" => Appearance::Radio,
-                "-rustium-range" => Appearance::Range,
-                "-rustium-progress" => Appearance::Progress,
-                "-rustium-meter" => Appearance::Meter,
-                "-rustium-color" => Appearance::Color,
+                "base-select" => Appearance::Base,
                 // These keep the element's own look.
                 "auto" | "menulist" | "menulist-button" | "checkbox" | "radio" | "listbox" | "meter"
-                | "progress-bar" | "searchfield" | "textarea" => s.appearance,
-                _ => return None,
-            }
-        ),
+                | "progress-bar" | "searchfield" | "textarea" => s.own_look,
+                own => {
+                    s.own_look = match own {
+                        "textfield" => Appearance::TextField,
+                        "button" => Appearance::Button,
+                        "-rustium-select" => Appearance::Select,
+                        "-rustium-listbox" => Appearance::ListBox,
+                        "-rustium-checkbox" => Appearance::Checkbox,
+                        "-rustium-radio" => Appearance::Radio,
+                        "-rustium-range" => Appearance::Range,
+                        "-rustium-progress" => Appearance::Progress,
+                        "-rustium-meter" => Appearance::Meter,
+                        "-rustium-color" => Appearance::Color,
+                        _ => return None,
+                    };
+                    s.own_look
+                }
+            };
+            set!(s.appearance, v)
+        }
         "accent-color" => {
             let v = if c.eat_ident("auto") { None } else { Some(c.color()?.unwrap_or(s.text.color)) };
             set!(s.text_mut().accent_color, v)

@@ -1035,6 +1035,13 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let n = node_arg(vm, args, 0)?;
             Ok(Value::Num(core(vm).doc.element(n).map_or(0, |e| e.state.layer) as f64))
         }),
+        // The parent in what is displayed, even in closed shadow trees.
+        M::Fn("flatParent", 1, |vm, _, args| {
+            let n = node_arg(vm, args, 0)?;
+            let doc = &core(vm).doc;
+            let p = doc.flat_parent(n).or_else(|| doc.composed_parent(n));
+            Ok(wrap_opt(vm, p))
+        }),
         M::Fn("shadowOf", 1, |vm, _, args| {
             let n = node_arg(vm, args, 0)?;
             let s = core(vm).doc.element(n).and_then(|e| e.shadow);
@@ -1428,7 +1435,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         }),
         M::Fn("openSelect", 1, |vm, _, args| {
             let n = node_arg(vm, args, 0)?;
-            crate::popup::open(vm, n);
+            crate::picker::open(vm, n);
             Ok(Value::Undefined)
         }),
         M::Fn("chooseSoftly", 2, |vm, _, args| {

@@ -925,6 +925,7 @@ pub(super) const DEFS: &[Def] = &[
                     let i = vm.to_int32(arg(args, 0))?;
                     if let Items::Listed(n, _) = &host_data::<Collection>(vm, this)?.items {
                         html::select_index(core(vm), *n, i);
+                        crate::picker::show_selected(vm, *n);
                     }
                     Ok(Value::Undefined)
                 },

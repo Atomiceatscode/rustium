@@ -3,7 +3,7 @@
 
 use rustium_css::style::*;
 use rustium_css::{ComputedStyle, PseudoElement, StyleTree};
-use rustium_dom::{Document, Element, Namespace, NodeData, NodeId};
+use rustium_dom::{Document, Element, Namespace, NodeData, NodeId, BASE_SELECT};
 use crate::table::Collapsed;
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -320,7 +320,12 @@ impl Builder<'_> {
                     marker = marker.and_then(|m| self.inside_marker(m, &mut kids));
                 }
             }
+            if e.is_html("option") {
+                self.pseudo(n, PseudoElement::Checkmark, &mut kids, depth + 1);
+            }
             self.pseudo(n, PseudoElement::Before, &mut kids, depth + 1);
+            self.picker_text(n, e, &style, &mut kids);
+            let labelled = e.is_html("option") && e.attr("label").is_some_and(|l| !l.is_empty());
             // A closed <details> shows only its first summary.
             let closed = e.is_html("details") && e.attr("open").is_none();
             let summary = self.doc.children(n).iter().copied().find(|&c| self.doc.is_html(c, "summary"));
@@ -329,12 +334,16 @@ impl Builder<'_> {
                     continue;
                 }
                 match &self.doc.node(c).data {
+                    NodeData::Text(_) if labelled => {}
                     NodeData::Text(t) => self.text(t, &style, Some(c), &mut kids),
                     NodeData::Element(_) => self.element(c, &mut kids, depth + 1),
                     _ => {}
                 }
             }
             self.pseudo(n, PseudoElement::After, &mut kids, depth + 1);
+            if e.is_html("select") {
+                self.pseudo(n, PseudoElement::PickerIcon, &mut kids, depth + 1);
+            }
         }
         if e.is_html("fieldset") {
             let is_legend = |&k: &BoxId| {
@@ -451,7 +460,7 @@ impl Builder<'_> {
             b.rowspan = span("rowspan").unwrap_or(1).clamp(1, 65534);
             b.center_content = self.doc.is_html(n, "button")
                 || self.doc.is_html(n, "input")
-                || (self.doc.is_html(n, "select") && !self.doc.is_list_box(n));
+                || (self.doc.is_html(n, "select") && !self.doc.is_list_box(n) && !self.doc.looks(n, BASE_SELECT));
         }
         b.marker = marker;
         let collapse = b.kind == BoxKind::Table && b.style.text.border_collapse;
@@ -989,6 +998,8 @@ impl Builder<'_> {
                 }
                 Some(Some(ControlSize::Area { cols: number("cols", 20.0), rows: number("rows", 2.0) }))
             }
+            // The style sheet says it all.
+            "select" if e.look.get() & BASE_SELECT != 0 => None,
             "select" if self.doc.is_list_box(n) => {
                 for &c in self.doc.children(n) {
                     self.element(c, out, 0);
@@ -1012,6 +1023,28 @@ impl Builder<'_> {
             "progress" | "meter" => Some(None),
             _ => None,
         }
+    }
+
+    /// The text that a customizable select shows in its button, or for the
+    /// `label` attributes of what is in its picker.
+    fn picker_text(&mut self, n: NodeId, e: &Element, style: &Rc<ComputedStyle>, out: &mut Vec<BoxId>) {
+        let label = match e.name.as_str() {
+            "div" if self.doc.has_shadow && e.attr("part") == Some("-rustium-label") => {
+                let host = self.doc.shadow(self.doc.root(n)).map(|s| s.host);
+                let Some(o) = host.and_then(|s| self.doc.selected_option(s)) else { return };
+                let own = self.doc.attr(o, "label").filter(|l| !l.is_empty()).map(str::to_string);
+                own.unwrap_or_else(|| self.doc.option_text(o))
+            }
+            "option" | "optgroup" => {
+                let legend = || self.doc.children(n).iter().any(|&c| self.doc.is_html(c, "legend"));
+                match e.attr("label").filter(|l| !l.is_empty() && (e.name == "option" || !legend())) {
+                    Some(l) => l.to_string(),
+                    None => return,
+                }
+            }
+            _ => return,
+        };
+        self.text(&label, style, None, out);
     }
 
     fn placeholder(&mut self, n: NodeId, e: &Element, out: &mut Vec<BoxId>) {

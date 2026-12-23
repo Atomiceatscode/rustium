@@ -259,6 +259,10 @@ pub enum Appearance {
     Progress,
     Meter,
     Color,
+    /// `auto` on something that has no look of its own.
+    Auto,
+    /// `base-select`, which leaves everything to the style sheet.
+    Base,
 }
 
 /// Where a font size came from. Sizes that trace back to a keyword are
@@ -641,6 +645,8 @@ pub struct ComputedStyle {
     pub counter_set: Rc<[(Rc<str>, i32)]>,
     pub object_fit: ObjectFit,
     pub appearance: Appearance,
+    /// What `appearance: auto` stands for.
+    pub own_look: Appearance,
     /// The page restyled the control's border or background, so that those
     /// are drawn as for any other box.
     pub restyled: bool,
@@ -790,6 +796,7 @@ impl Default for ComputedStyle {
             counter_set: Rc::new([]),
             object_fit: ObjectFit::Fill,
             appearance: Appearance::None,
+            own_look: Appearance::Auto,
             restyled: false,
             table_layout_fixed: false,
             flex_direction: FlexDirection::Row,

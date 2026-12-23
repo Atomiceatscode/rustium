@@ -154,11 +154,15 @@ impl TreeBuilder {
     pub fn resume(&mut self, doc: &mut Document) -> Step {
         std::mem::swap(&mut self.doc, doc);
         let step = self.advance();
-        if step == Step::Done {
+        if step == Step::Done && !self.scripting {
             crate::select::update_selectedcontent(&mut self.doc);
         }
         std::mem::swap(&mut self.doc, doc);
         step
+    }
+    /// Whether more may still come into an element.
+    pub fn is_open(&self, n: NodeId) -> bool {
+        self.stack.contains(&n)
     }
     /// Input, with the insertion point of `document.write`.
     pub fn input(&mut self) -> &mut Tokenizer {

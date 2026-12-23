@@ -229,7 +229,7 @@ fill(cls('HTMLInputElement'), {
 });
 function allowPicker(e, sameOnly) {
   const name = e.constructor.name;
-  if (sameOnly && N.isForeign?.()) throw error('SecurityError', `Failed to execute 'showPicker' on '${name}': showPicker() called from cross-origin iframe.`);
+  if (sameOnly && [...location.ancestorOrigins].some(o => o !== self.origin)) throw error('SecurityError', `Failed to execute 'showPicker' on '${name}': showPicker() called from cross-origin iframe.`);
   if (N.activation() !== 2) throw error('NotAllowedError', `Failed to execute 'showPicker' on '${name}': showPicker() requires a user gesture.`);
   N.useActivation();
 }

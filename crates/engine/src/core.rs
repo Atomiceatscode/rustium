@@ -291,6 +291,11 @@ pub(crate) enum After {
     Details(NodeId, bool),
     /// Something above the page is gone, or a popover may be of another kind.
     Layer(NodeId, bool),
+    /// An option or `<selectedcontent>` has arrived, or something about the
+    /// options of a select may have changed.
+    Options(NodeId),
+    /// The same, but the change shows a little later.
+    OptionsLater(NodeId),
 }
 
 pub struct Core {
@@ -359,6 +364,9 @@ pub struct Core {
     /// How many changes of storage areas the document knows of.
     storage_seen: u64,
     pub(crate) resetting: Vec<NodeId>,
+    /// What has been typed to find an option, when that was and in which
+    /// select.
+    pub(crate) typing: (String, Option<(std::time::Instant, NodeId)>),
     /// Names that the controls of forms have been found by.
     pub(crate) past_names: HashMap<(NodeId, String), NodeId>,
     /// A script has moved the focus in a way that settles where it goes.
@@ -420,6 +428,11 @@ pub struct Core {
     pub(crate) ranges: Vec<Weak<LiveRange>>,
     /// The open list of a select.
     pub(crate) popup: Option<crate::popup::Popup>,
+    pub(crate) mirrors: crate::picker::Mirrors,
+    /// `moveBefore()` is at work.
+    pub(crate) moving: bool,
+    /// Changes are not noted for mutation observers.
+    pub(crate) unrecorded: bool,
     /// What the user or a script has selected.
     pub(crate) selected: Option<Rc<LiveRange>>,
     pub(crate) iterators: Vec<Weak<LiveIterator>>,
@@ -503,6 +516,7 @@ impl Core {
             activation: None,
             storage_seen: env.changed.get(),
             resetting: Vec::new(),
+            typing: Default::default(),
             past_names: HashMap::new(),
             no_autofocus: false,
             focus_moves: 0,
@@ -546,6 +560,9 @@ impl Core {
             observers: BTreeMap::new(),
             ranges: Vec::new(),
             popup: None,
+            mirrors: Default::default(),
+            moving: false,
+            unrecorded: false,
             selected: None,
             iterators: Vec::new(),
             owners: HashMap::new(),
@@ -583,6 +600,9 @@ impl Core {
             Parser::Html(p) => p.resume(&mut self.doc),
             Parser::Xml(p) => p.resume(&mut self.doc),
         };
+        if self.scripting {
+            self.options_parsed(first, |n| step != Step::Done && matches!(&p, Parser::Html(p) if p.is_open(n)));
+        }
         self.parser = Some(p);
         for i in first..self.doc.len() {
             let n = NodeId(i as u32);
@@ -1296,6 +1316,15 @@ impl Core {
 
     /// Brings styles up to date.
     pub(crate) fn restyle(&mut self) {
+        // Few selects change their look, and not often.
+        for _ in 0..4 {
+            self.restyle_once();
+            if !self.switch_pickers() {
+                break;
+            }
+        }
+    }
+    fn restyle_once(&mut self) {
         if self.dirty >= Dirty::Some && self.stylist.as_ref().is_some_and(|s| s.asks_for(VALIDITY)) {
             self.refresh_validity();
         }
@@ -1440,6 +1469,11 @@ impl Core {
         // Styles can depend on the sizes of containers, and those on styles.
         for _ in 0..12 {
             self.lay_out(&mut fonts, size, w, h);
+            let places = self.picker_places();
+            if places != self.bars.anchored {
+                self.bars.anchored = places;
+                self.lay_out(&mut fonts, size, w, h);
+            }
             if !self.measure_containers() {
                 break;
             }
@@ -1702,6 +1736,9 @@ impl Core {
     /// An element or the page has scrolled.
     pub(crate) fn scrolled(&mut self, n: Option<NodeId>) {
         self.rects.replace(None);
+        if !self.bars.anchored.is_empty() {
+            self.mark(Dirty::Layout);
+        }
         self.generation += 1;
         if self.scripting {
             let target = Some(n.unwrap_or(self.doc.page));

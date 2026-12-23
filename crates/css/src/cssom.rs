@@ -1760,10 +1760,10 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
             Appearance::None => "none",
             Appearance::TextField => "textfield",
             Appearance::Button => "button",
-            Appearance::Select => "menulist",
-            Appearance::ListBox => "listbox",
+            Appearance::Select | Appearance::ListBox => "auto",
             Appearance::Checkbox => "checkbox",
             Appearance::Radio => "radio",
+            Appearance::Base => "base-select",
             _ => "auto",
         }
         .into(),

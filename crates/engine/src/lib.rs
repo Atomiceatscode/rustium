@@ -11,6 +11,7 @@ mod interact;
 mod js;
 mod motion;
 mod mutate;
+mod picker;
 mod popup;
 mod page;
 mod idb;

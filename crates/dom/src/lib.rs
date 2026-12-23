@@ -78,7 +78,16 @@ pub struct Element {
     /// `HTMLImageElement.currentSrc`.
     pub current_src: Option<String>,
     pub state: ControlState,
+    /// How a `<select>` and its picker are drawn: `BASE_SELECT`,
+    /// `BASE_PICKER` and `PICKING`.
+    pub look: Cell<u8>,
 }
+/// `appearance: base-select` applies to the box of the select.
+pub const BASE_SELECT: u8 = 1;
+/// It applies to the picker too, or the select shows its options in a list.
+pub const BASE_PICKER: u8 = 2;
+/// The options of a drop-down are on the screen.
+pub const PICKING: u8 = 4;
 
 /// The state of a form control where it differs from its attributes.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -288,6 +297,7 @@ impl Document {
             ns,
             prefix: None,
             name: name.to_string(),
+            look: Cell::new(0),
             attrs,
             shadow: None,
             template,
@@ -492,7 +502,7 @@ impl Document {
                 let html = e.ns == Namespace::Html;
                 match e.name.as_str() {
                     "option" if html => out.push(c),
-                    "select" | "hr" | "datalist" if html => {}
+                    "select" | "hr" | "datalist" | "selectedcontent" if html => {}
                     "optgroup" if html => {
                         if !grouped {
                             walk(doc, c, true, out);
@@ -514,20 +524,26 @@ impl Document {
             let Some(e) = self.element(p).filter(|e| e.ns == Namespace::Html) else { continue };
             match e.name.as_str() {
                 "select" => return Some(p),
-                "option" | "hr" | "datalist" => return None,
+                "option" | "hr" | "datalist" | "selectedcontent" => return None,
                 "optgroup" if std::mem::replace(&mut grouped, true) => return None,
                 _ => {}
             }
         }
         None
     }
+    /// The group that an option is in, wherever that is.
+    pub fn option_group(&self, o: NodeId) -> Option<NodeId> {
+        let p = std::iter::successors(self.parent(o), |&p| self.parent(p))
+            .find(|&p| ["option", "optgroup", "select", "hr", "datalist"].iter().any(|t| self.is_html(p, t)))?;
+        let nested = || {
+            let up = std::iter::successors(self.parent(p), |&p| self.parent(p));
+            up.take_while(|&p| !self.is_html(p, "select")).any(|p| self.is_html(p, "optgroup"))
+        };
+        (self.is_html(p, "optgroup") && !nested()).then_some(p)
+    }
     /// Whether an option cannot be chosen, itself or with its group.
     pub fn option_disabled(&self, o: NodeId) -> bool {
-        self.attr(o, "disabled").is_some()
-            || std::iter::successors(self.parent(o), |&p| self.parent(p))
-                .take_while(|&p| !self.is_html(p, "select"))
-                .find(|&p| self.is_html(p, "optgroup"))
-                .is_some_and(|g| self.attr(g, "disabled").is_some())
+        self.attr(o, "disabled").is_some() || self.option_group(o).is_some_and(|g| self.attr(g, "disabled").is_some())
     }
     /// The options of a `<select>` that are chosen.
     pub fn chosen_options(&self, select: NodeId) -> Vec<NodeId> {
@@ -563,6 +579,46 @@ impl Document {
     pub fn is_list_box(&self, select: NodeId) -> bool {
         self.attr(select, "multiple").is_some()
             || self.attr(select, "size").and_then(|s| s.trim().parse::<u32>().ok()).is_some_and(|s| s > 1)
+    }
+
+    /// A bit of what is known about the look of an element.
+    pub fn looks(&self, n: NodeId, bits: u8) -> bool {
+        self.element(n).is_some_and(|e| e.look.get() & bits == bits)
+    }
+    pub fn set_look(&self, n: NodeId, bits: u8, on: bool) {
+        if let Some(e) = self.element(n) {
+            e.look.set(if on { e.look.get() | bits } else { e.look.get() & !bits });
+        }
+    }
+    /// The button that a drop-down has instead of the usual one.
+    pub fn picker_button(&self, select: NodeId) -> Option<NodeId> {
+        self.children(select).iter().copied().find(|&c| self.element(c).is_some()).filter(|&c| self.is_html(c, "button"))
+    }
+    /// The element that stands for `::picker(select)`.
+    pub fn picker(&self, select: NodeId) -> Option<NodeId> {
+        self.children(self.element(select).filter(|e| e.is_html("select"))?.shadow?).last().copied()
+    }
+    /// The select that an element is the picker of.
+    pub fn picker_of(&self, n: NodeId) -> Option<NodeId> {
+        let host = self.shadow(self.parent(n)?)?.host;
+        (self.picker(host) == Some(n)).then_some(host)
+    }
+
+    /// The `<selectedcontent>` elements that a select keeps up to date.
+    pub fn mirrors(&self, select: NodeId) -> Vec<NodeId> {
+        let up = |n: NodeId| std::iter::successors(self.parent(n), |&p| self.parent(p));
+        let enabled = |&n: &NodeId| {
+            let selects = up(n).filter(|&p| self.is_html(p, "select")).count();
+            selects == 1 && !up(n).any(|p| self.is_html(p, "option") || self.is_html(p, "selectedcontent"))
+        };
+        self.descendants(select).filter(|&n| self.is_html(n, "selectedcontent")).filter(enabled).collect()
+    }
+    /// What they show copies of: what is in the chosen option, or all options.
+    pub fn mirrored(&self, select: NodeId) -> Vec<NodeId> {
+        if self.attr(select, "multiple").is_some() {
+            return self.options(select);
+        }
+        self.chosen_options(select).first().map_or(Vec::new(), |&o| self.children(o).to_vec())
     }
 
     /// The option a drop-down `<select>` shows.
@@ -602,6 +658,9 @@ impl Document {
         }
         if let Some(e) = self.element_mut(n) {
             e.state.layer = layer;
+        }
+        if let Some(s) = self.picker_of(n) {
+            self.set_look(s, PICKING, layer != 0);
         }
     }
 
@@ -741,6 +800,16 @@ impl Document {
                 }
                 continue;
             }
+            if self.is_html(s.host, "select") {
+                // The button, if it comes first, and what the picker shows.
+                let button = self.picker_button(s.host);
+                for &c in self.children(s.host) {
+                    if matches!(self.node(c).data, NodeData::Element(_) | NodeData::Text(_)) {
+                        out.entry(slots[(Some(c) != button) as usize]).or_default().push(c);
+                    }
+                }
+                continue;
+            }
             let mut names: HashMap<&str, NodeId> = HashMap::new();
             for &slot in &slots {
                 names.entry(self.attr(slot, "name").unwrap_or("")).or_insert(slot);
@@ -851,6 +920,7 @@ impl Document {
             e.state.selection = (0, 0, 0);
             e.state.layer = 0;
             e.shadow = None;
+            e.look = Cell::new(0);
         }
         self.create(data)
     }
@@ -880,6 +950,7 @@ impl Document {
         if let NodeData::Element(e) = &mut data {
             e.template = e.template.map(|t| self.import(from, t));
             e.shadow = None;
+            e.look = Cell::new(0);
         }
         self.create(data)
     }
@@ -1080,6 +1151,15 @@ impl Document {
                 let _ = write!(out, "</{}>", e.qualified());
             }
         }
+    }
+}
+
+/// Whether an element is left out where a `<selectedcontent>` copies options.
+pub fn is_omitted(e: &Element) -> bool {
+    match e.ns {
+        Namespace::Html => matches!(e.name.as_str(), "script" | "frame" | "iframe" | "embed" | "object"),
+        Namespace::Svg => e.name == "script",
+        _ => false,
     }
 }
 

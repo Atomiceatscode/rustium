@@ -9,8 +9,8 @@ const popupOf = (e) => { let s = popup.get(e); if (!s) popup.set(e, s = { value:
 const isShown = (e) => N.layer(e) === 1;
 const isModal = (e) => N.layer(e) === 2;
 const drop = (list, e) => { const i = list.indexOf(e); if (i >= 0) list.splice(i, 1); };
-const flatParent = (n) => n.assignedSlot ?? (n.parentNode instanceof ShadowRoot ? n.parentNode.host : n.parentNode);
-const holds = (e, n) => { for (; n; n = n.parentNode ?? n.host) if (n === e) return true; return false; };
+const flatParent = (n) => N.flatParent(n);
+const holds = (e, n) => { for (let m = n; m; m = m.parentNode ?? m.host) if (m === e) return true; for (; n; n = flatParent(n)) if (n === e) return true; return false; };
 const focusedNow = () => { let e = N.activeElement(); for (let s; e && (s = N.shadowOf(e)) && s.activeElement;) e = s.activeElement; return e === document.body ? null : e; };
 const popoverError = (name, m) => error(name, `Failed to execute on 'HTMLElement': ${m}`);
 const isActive = (e) => !!e.ownerDocument.defaultView;
@@ -159,6 +159,9 @@ function hidePopover(e, focus, loud, strict, source = null) {
     if (back && focus && holds(e, focusedNow())) back.focus({ preventScroll: true });
   } finally { if (!nested) s.busy = false; }
 }
+/** The options of a customizable select, which are in a popover of the engine. */
+register('openPicker', (p) => { openPopover(p, false, null); pressed = null; });
+register('closePicker', (p) => { if (isShown(p)) hidePopover(p, false, true, false); });
 /** A popover or modal dialog has left the page, or a popover has another type. */
 register('leftLayer', (e, gone) => {
   const s = popupOf(e);

@@ -15,7 +15,7 @@ use crate::style::*;
 use crate::tokenizer::Token;
 use crate::values::{FontUnits, Units};
 use crate::Color;
-use rustium_dom::{Document, Namespace, NodeId};
+use rustium_dom::{Document, Namespace, NodeId, BASE_PICKER, BASE_SELECT};
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -163,6 +163,9 @@ pub struct StyleTree {
     pub counters: Rc<CounterStyles>,
     /// What each SVG `use` element shows.
     pub(crate) uses: HashMap<NodeId, crate::Instance>,
+    /// Selects that have become customizable, with their pickers or without,
+    /// or that no longer are.
+    pub switched: Vec<NodeId>,
 }
 
 impl StyleTree {
@@ -175,6 +178,7 @@ impl StyleTree {
             own: self.own.clone(),
             counters: self.counters.clone(),
             uses: HashMap::new(),
+            switched: Vec::new(),
         }
     }
     /// Gives the root and body back what the viewport took.
@@ -613,8 +617,11 @@ impl Stylist {
             if let Some(r) = of(doc.root(host)) {
                 for r in r.parts.iter().map(|&i| &r.entries[i as usize]) {
                     let hit = || r.selector.pseudo == pseudo && r.selector.matches(doc, n, ctx);
-                    if r.near(doc, (host, false), ctx, &hit).is_some() && r.is_inside(around, n, pseudo) {
-                        out.push(((r.origin, u32::MAX, u64::MAX, r.order), r.declarations.clone()));
+                    let near = r.near(doc, (host, false), ctx, &hit).filter(|_| r.is_inside(around, n, pseudo));
+                    let own = doc.picker(host) == Some(n);
+                    if let Some(near) = near {
+                        let place = if own { (r.layer, r.strength(near)) } else { (u32::MAX, u64::MAX) };
+                        out.push(((r.origin, place.0, place.1, r.order), r.declarations.clone()));
                     }
                 }
             }
@@ -713,6 +720,12 @@ impl Stylist {
                 fonts,
                 anim,
             );
+            if self.has_new_look(doc, n, &style, tree) {
+                style = self.compute(doc, n, None, parent_style, parent.as_ref(), root_size, false, ctx, fonts, anim);
+            }
+            if doc.has_shadow && doc.is_html(n, "button") && doc.parent(n).is_some_and(|p| doc.looks(p, BASE_SELECT) && doc.picker_button(p) == Some(n)) {
+                Rc::make_mut(&mut style).set_inert(true);
+            }
             if !doc.top_layer.is_empty() {
                 // A modal dialog keeps everything else from being used.
                 let modal = doc.top_layer.iter().rfind(|&&m| doc.element(m).is_some_and(|e| e.state.layer == 2));
@@ -785,7 +798,15 @@ impl Stylist {
                 }
                 return None;
             }
-            for p in [PseudoElement::Before, PseudoElement::After] {
+            for p in [PseudoElement::Checkmark, PseudoElement::Before, PseudoElement::After, PseudoElement::PickerIcon] {
+                let shown = match p {
+                    PseudoElement::Checkmark => doc.is_html(n, "option"),
+                    PseudoElement::PickerIcon => doc.looks(n, BASE_SELECT) && doc.is_html(n, "select") && !doc.is_list_box(n),
+                    _ => true,
+                };
+                if !shown {
+                    continue;
+                }
                 let ps = self.compute(
                     doc,
                     n,
@@ -894,6 +915,29 @@ impl Stylist {
         }
     }
 
+    /// Notes whether a select or its picker has `appearance: base-select`,
+    /// and returns whether that has changed.
+    fn has_new_look(&self, doc: &Document, n: NodeId, style: &ComputedStyle, tree: &mut StyleTree) -> bool {
+        let base = style.appearance == Appearance::Base;
+        let (select, bit) = if doc.is_html(n, "select") {
+            (n, BASE_SELECT)
+        } else {
+            match doc.picker_of(n) {
+                Some(s) => (s, BASE_PICKER),
+                None => return false,
+            }
+        };
+        if doc.looks(select, bit) == base {
+            return false;
+        }
+        doc.set_look(select, bit, base);
+        if bit == BASE_SELECT && doc.is_list_box(n) {
+            doc.set_look(n, BASE_PICKER, base);
+        }
+        tree.switched.push(select);
+        true
+    }
+
     /// Styles some elements again whose animations have moved on, and
     /// whatever inherits from them.
     pub fn restyle(
@@ -905,7 +949,7 @@ impl Stylist {
         fonts: &dyn FontUnits,
         anim: &dyn Animator,
     ) -> Change {
-        const PARTS: [PseudoElement; 9] = PseudoElement::STYLED;
+        const PARTS: [PseudoElement; 11] = PseudoElement::STYLED;
         let Some(root) = doc.document_element() else { return Change::All };
         if tree.styles.len() < doc.len() || elements.iter().any(|&n| tree.own.iter().any(|o| o.0 == n)) {
             return Change::All;
@@ -1091,7 +1135,7 @@ impl Stylist {
         self.apply_all(&mut s, &decls, &levels, &cx);
         let finish = |s: &mut ComputedStyle| {
             adjust(s, parent, is_root);
-            if s.appearance != Appearance::None {
+            if !matches!(s.appearance, Appearance::None | Appearance::Auto) {
                 s.restyled = matched.iter().any(|(k, l)| {
                     k.0 != ORIGIN_UA
                         && l.iter().any(|d| {

@@ -110,6 +110,8 @@ pub struct Scrollbars {
     /// How wide they usually are.
     pub size: f32,
     pub elements: HashMap<NodeId, [bool; 2]>,
+    /// Pickers, and the edges of what they belong to in the viewport.
+    pub anchored: HashMap<NodeId, [f32; 4]>,
 }
 
 impl Edges {
@@ -751,6 +753,11 @@ impl<'a> Layouter<'a> {
         let (t, b) = (side(TOP, cbh), side(BOTTOM, cbh));
         let replaced = matches!(self.tree.get(p.id).kind, BoxKind::Replaced(_));
 
+        let around = self.tree.get(p.id).node.and_then(|n| self.bars.anchored.get(&n)).copied();
+        if let Some(a) = around.filter(|_| s.inset.iter().all(|i| *i == Size::Auto)) {
+            return self.layout_picker(p.id, a, cbw, cbh);
+        }
+
         let mut c = Constraint::new(cbw, Some(cbh), Width::Shrink(cbw));
         match (l, r) {
             (Some(l), Some(r)) if s.width == Size::Auto && !replaced && s.aspect_ratio.is_none() => {
@@ -784,6 +791,30 @@ impl<'a> Layouter<'a> {
         };
         f.x = place(l, r, cbw, f.w, [LEFT, RIGHT], p.x);
         f.y = place(t, b, cbh, f.h, [TOP, BOTTOM], p.y);
+        f
+    }
+
+    /// Lays out a picker next to its select, below it if there is room: what
+    /// `position-area` and the rest say in the style sheet of the engine.
+    fn layout_picker(&mut self, id: BoxId, [x0, y0, x1, y1]: [f32; 4], cbw: f32, cbh: f32) -> Fragment {
+        let s = self.style(id);
+        let e = self.edges(id, cbw);
+        let mut c = Constraint::new(cbw, Some(cbh), Width::Shrink(cbw));
+        let mut f = self.layout(id, c);
+        if s.min_width == Size::Auto && s.width == Size::Auto && f.w < x1 - x0 {
+            c.width = Width::Exact(x1 - x0);
+            f = self.layout(id, c);
+        }
+        let (below, above) = ((cbh - y1 - e.margin_v()).max(0.0), (y0 - e.margin_v()).max(0.0));
+        let down = f.h <= below || below >= above;
+        let room = if down { below } else { above };
+        if f.h > room && s.height == Size::Auto && s.max_height == Size::Auto && room > 0.0 {
+            c.height = Some(room);
+            f = self.layout(id, c);
+        }
+        f.y = if down { y1 + e.margin[TOP] } else { y0 - e.margin[BOTTOM] - f.h };
+        let right = x0 + e.margin_h() + f.w;
+        f.x = if right > cbw && x1 - e.margin_h() - f.w >= 0.0 { x1 - e.margin[RIGHT] - f.w } else { x0 + e.margin[LEFT] };
         f
     }
 

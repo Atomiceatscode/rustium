@@ -435,7 +435,11 @@ fn insert_adjacent_text(vm: &mut Vm, this: Value, args: Args) -> Res {
 
 /// Copies a node into the document `owner`.
 pub(super) fn clone(vm: &mut Vm, n: NodeId, deep: bool, owner: NodeId) -> NodeId {
-    fn copy(core: &mut Core, n: NodeId, deep: bool, made: &mut Vec<NodeId>) -> NodeId {
+    clone_with(vm, n, deep, owner, |_, _| false)
+}
+/// The same, without the descendants that `omit` tells of.
+pub(crate) fn clone_with(vm: &mut Vm, n: NodeId, deep: bool, owner: NodeId, omit: fn(&Document, NodeId) -> bool) -> NodeId {
+    fn copy(core: &mut Core, n: NodeId, deep: bool, made: &mut Vec<NodeId>, omit: fn(&Document, NodeId) -> bool) -> NodeId {
         let c = core.doc.clone_node(n);
         made.push(c);
         if core.started.contains(&n) {
@@ -443,7 +447,10 @@ pub(super) fn clone(vm: &mut Vm, n: NodeId, deep: bool, owner: NodeId) -> NodeId
         }
         if deep {
             for k in core.doc.children(n).to_vec() {
-                let k = copy(core, k, true, made);
+                if omit(&core.doc, k) {
+                    continue;
+                }
+                let k = copy(core, k, true, made, omit);
                 core.doc.append(c, k);
             }
         }
@@ -452,14 +459,17 @@ pub(super) fn clone(vm: &mut Vm, n: NodeId, deep: bool, owner: NodeId) -> NodeId
         if let Some((s, info)) = shadow.filter(|(_, i)| i.clonable) {
             let root = core.doc.attach_shadow(Shadow { host: c, ..info });
             for k in core.doc.children(s).to_vec() {
-                let k = copy(core, k, true, made);
+                if omit(&core.doc, k) {
+                    continue;
+                }
+                let k = copy(core, k, true, made, omit);
                 core.doc.append(root, k);
             }
         }
         c
     }
     let mut made = Vec::new();
-    let c = copy(core(vm), n, deep, &mut made);
+    let c = copy(core(vm), n, deep, &mut made, omit);
     if owner != Document::ROOT {
         core(vm).owners.insert(c, owner);
     }
@@ -784,7 +794,22 @@ const PARENT_NODE: &[M] = &[
     M::Fn("prepend", 0, prepend),
     M::Fn("replaceChildren", 0, replace_children),
     M::Fn("moveBefore", 2, |vm, this, args| {
-        insert_before(vm, this, args)?;
+        let core_ = core(vm);
+        core_.moving = true;
+        // What is above the page stays there.
+        let above: Vec<(NodeId, u8)> = core_.doc.top_layer.iter().map(|&n| (n, core_.doc.element(n).map_or(0, |e| e.state.layer))).collect();
+        let r = insert_before(vm, this, args);
+        let core_ = core(vm);
+        core_.moving = false;
+        if above.len() > core_.doc.top_layer.len() {
+            for (n, layer) in above {
+                if core_.in_page(n) {
+                    core_.doc.set_layer(n, layer);
+                }
+            }
+            core_.mark(crate::core::Dirty::Style);
+        }
+        r?;
         Ok(Value::Undefined)
     }),
     M::Fn("querySelector", 1, |vm, this, args| {
