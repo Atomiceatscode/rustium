@@ -4,23 +4,22 @@ The goal is to do everything Chromium does. That is a very large goal, so the or
 
 ## Next
 
-- [ ] SVG clip paths, masks, patterns, markers and filters
+- [ ] Audio and video
 - [ ] IndexedDB
-- [ ] Streams that follow the specification exactly, and their transfer between threads
-- [ ] The missing algorithms of Web Cryptography
+- [ ] Less memory and faster layout on large pages
 - [ ] Popup windows and complete session history
 - [ ] Multi-column layout
-- [ ] Legacy text encodings in both directions
 
 ## Then
 
-- [ ] Container queries, `@starting-style`, filters, blend modes of elements
-- [ ] 3D transforms and right-to-left text
+- [ ] `@starting-style`, `@scope`, `@property`
+- [ ] Right-to-left text
+- [ ] SMIL animations
 - [ ] Colour emoji
-- [ ] HTTP/2 and a disk cache
+- [ ] HTTP/3 and a disk cache
 - [ ] Service workers
-- [ ] A runner for reftests, so that layout is measured too
-- [ ] Temporal, explicit resource management, `Intl` beyond English
+- [ ] Every CSS module measured with reftests
+- [ ] Temporal, `Intl` beyond English
 
 ## Large projects
 
@@ -28,7 +27,6 @@ The goal is to do everything Chromium does. That is a very large goal, so the or
 - [ ] Pages off the window's thread
 - [ ] A faster JavaScript engine: inline caches, then a compiler to machine code
 - [ ] WebAssembly
-- [ ] Audio and video
 - [ ] GPU rendering, WebGL and WebGPU
 - [ ] Developer tools
 - [ ] Accessibility tree
@@ -38,9 +36,16 @@ The goal is to do everything Chromium does. That is a very large goal, so the or
 
 - [x] HTML parsing, with every test of the shared suite passing
 - [x] Block, inline, table, flexbox and grid layout
-- [x] A JavaScript engine that passes 98% of the language tests of test262
+- [x] A JavaScript engine that passes 99% of the language tests of test262
 - [x] Forms, frames, custom elements, shadow DOM
 - [x] Canvas 2D, SVG shapes and text, web fonts
 - [x] CSS animations, transitions and the Web Animations API
+- [x] SVG patterns, markers, masks, clip paths and filters
+- [x] CSS filters, blending, 3D transforms and container queries
+- [x] Styling only what a change affects
+- [x] Streams, compression and Web Cryptography
+- [x] Every encoding of the Encoding standard
+- [x] HTTP/2 and a cache in memory
+- [x] A runner for reftests
 - [x] Fetch, XMLHttpRequest, WebSocket, CORS
 - [x] Web workers, shared workers, transferable objects
