@@ -91,14 +91,17 @@ pub(crate) fn canonical(name: &str) -> &str {
 /// Whether a declaration would be kept.
 pub fn accepts(name: &str, value: &[Token]) -> bool {
     let value = trim(value);
+    let sound = crate::substitute::is_sound(value);
     if name.starts_with("--") {
-        return true;
+        return sound;
+    }
+    if crate::substitute::is_pending(value) {
+        return sound && info(name).is_some() && !value.iter().any(|t| matches!(t, Token::BadString))
+            && crate::substitute::pieces(value, &Token::Semicolon).is_empty()
+            && crate::substitute::pieces(value, &Token::Delim('!')).is_empty();
     }
     if value.is_empty() || value.iter().any(|t| matches!(t, Token::Semicolon | Token::Delim('!') | Token::BadString)) {
         return false;
-    }
-    if value.iter().any(|t| matches!(t, Token::Function(f) if matches!(&**f, "var" | "env"))) {
-        return info(name).is_some();
     }
     if name == "background-position" && !is_wide(value) && !commas(value).into_iter().all(|t| {
         let w = words(t);
@@ -373,7 +376,14 @@ impl Block {
     /// Sets a property from text. Returns false if that changes nothing.
     pub fn set(&mut self, name: &str, value: &str, important: bool) -> bool {
         let tokens = tokenize(value);
-        self.put(name, trim(&tokens), important, false)
+        let tokens = trim(&tokens);
+        if !name.starts_with("--") && crate::substitute::is_pending(tokens) && !value.contains("/*") {
+            // The text stays as it is.
+            let name = canonical(name);
+            let first = expand(name, tokens).into_iter().next();
+            return accepts(name, tokens) && first.is_some_and(|f| self.store(f.0, value.trim().to_string() + &unclosed(tokens), important, false));
+        }
+        self.put(name, tokens, important, false)
     }
 
     fn put(&mut self, name: &str, value: &[Token], important: bool, last_wins: bool) -> bool {
@@ -438,6 +448,12 @@ impl Block {
                 self.decls.push(new);
                 true
             }
+            // It has to come after others that say something about the same.
+            Some(i) if self.decls[i + 1..].iter().any(|d| overlap(&d.name, name)) => {
+                self.decls.remove(i);
+                self.decls.push(new);
+                true
+            }
             Some(i) => {
                 let changed = self.decls[i] != new;
                 self.decls[i] = new;
@@ -459,8 +475,17 @@ impl Block {
         if name == "all" && self.decls.iter().any(|d| !beyond_all(&d.name) && d.name != "all") {
             return String::new();
         }
-        if let Some(d) = self.find(name) {
-            return d.value.clone();
+        if let Some(i) = self.decls.iter().position(|d| d.name == name) {
+            // It is not known what a shorthand sets before all is replaced.
+            let hides = |d: &Decl| {
+                let (Some(x), Some(y)) = (info(&d.name), info(name)) else { return false };
+                y.longhands.len() > 1 && y.longhands.contains(&x.name) && crate::substitute::is_pending(&tokenize(&self.decls[i].value))
+                    || x.longhands.len() > 1 && x.longhands.contains(&y.name) && crate::substitute::is_pending(&tokenize(&d.value))
+            };
+            if self.decls[i + 1..].iter().any(hides) {
+                return String::new();
+            }
+            return self.decls[i].value.clone();
         }
         let Some(i) = info(name).filter(|i| i.longhands.len() > 1) else {
             return self.from_all(name).map_or(String::new(), |d| d.value.clone());
@@ -559,6 +584,24 @@ fn commas(t: &[Token]) -> Vec<&[Token]> {
     crate::selector::split_commas(t)
 }
 
+/// What is missing at the end of a value that was cut off.
+fn unclosed(t: &[Token]) -> String {
+    let mut open: Vec<Token> = Vec::new();
+    for t in t {
+        match t.closer() {
+            Some(c) => open.push(c),
+            None if open.last() == Some(t) => drop(open.pop()),
+            None => {}
+        }
+    }
+    open.reverse();
+    token_text(&open)
+}
+/// Whether two properties set some of the same longhands.
+fn overlap(a: &str, b: &str) -> bool {
+    let (Some(x), Some(y)) = (info(a), info(b)) else { return false };
+    x.longhands.iter().any(|l| y.longhands.contains(l) || *l == y.name) || y.longhands.contains(&x.name)
+}
 fn ident(t: &[Token]) -> String {
     match t {
         [Token::Ident(i)] => i.to_ascii_lowercase(),
@@ -579,7 +622,7 @@ const STYLES: &[&str] =
 pub fn expand(name: &str, value: &[Token]) -> Vec<(&'static str, String)> {
     let Some(i) = info(name) else { return Vec::new() };
     let whole = || vec![(i.name, serialize(name, value))];
-    let has_var = value.iter().any(|t| matches!(t, Token::Function(f) if &**f == "var"));
+    let has_var = crate::substitute::is_pending(value);
     if i.longhands.len() < 2 || has_var {
         return whole();
     }
@@ -1723,7 +1766,6 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
                 .iter()
                 .map(|i| match i {
                     ContentItem::Text(t) => quoted(t),
-                    ContentItem::Attr(a) => format!("attr({a})"),
                     ContentItem::Counter { name, join, style } => {
                         let mut s = match join {
                             Some(j) => format!("counters({}, {}", escape(name), quoted(j)),
@@ -1846,6 +1888,7 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
         "cursor" => t.cursor.keyword().into(),
         "pointer-events" => t.pointer_events.keyword().into(),
         "border-collapse" => if t.border_collapse { "collapse" } else { "separate" }.into(),
+        "border-spacing" if t.border_spacing.0 == t.border_spacing.1 => px(t.border_spacing.0),
         "border-spacing" => format!("{} {}", px(t.border_spacing.0), px(t.border_spacing.1)),
         "caption-side" => if t.caption_bottom { "bottom" } else { "top" }.into(),
         "fill" => svg_paint(&t.fill, current),

@@ -331,8 +331,8 @@ impl Stylist {
             // The slot decides where an element is shown.
             _ => bits |= OWN | BELOW | all.scope(&Feature::State) | all.scope(&Feature::Direction),
         }
-        // `attr()` in the content of a pseudo-element.
-        bits |= OWN * (name != "class" && name != "id") as u8;
+        // For `attr()`.
+        bits |= OWN * (self.asks_attributes.get() || name != "class" && name != "id") as u8;
         bits |= all.scope(&Feature::Attribute(name.clone()));
         t.add(n, bits);
         if doc.has_shadow && matches!(name.as_str(), "slot" | "name") {

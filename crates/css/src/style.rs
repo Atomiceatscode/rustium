@@ -554,7 +554,6 @@ pub enum Transform {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ContentItem {
     Text(Rc<str>),
-    Attr(Rc<str>),
     /// A counter's value, or all of its nested values joined by a string.
     Counter { name: Rc<str>, join: Option<Rc<str>>, style: ListStyle },
     OpenQuote,

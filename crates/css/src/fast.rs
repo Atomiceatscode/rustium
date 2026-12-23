@@ -315,7 +315,7 @@ impl Vars {
             out.extend(v.own.keys().cloned());
             at = v.parent.as_deref();
         }
-        out.retain(|k| self.get(k).is_some());
+        out.retain(|k| k.starts_with("--") && self.get(k).is_some());
         out.into_iter()
     }
 }

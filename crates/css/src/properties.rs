@@ -15,6 +15,8 @@ pub struct ApplyContext<'a> {
     pub fonts: &'a dyn FontUnits,
     /// The place among the siblings, and how many they are.
     pub sibling: (u32, u32),
+    /// The element whose attributes `attr()` is about.
+    pub element: Option<(&'a rustium_dom::Document, rustium_dom::NodeId)>,
 }
 
 /// Whether the engine understands `name: value` (for `@supports`).
@@ -23,10 +25,10 @@ pub fn supports(name: &str, value: &[Token]) -> bool {
         return true;
     }
     let parent = ComputedStyle::default();
-    let ctx = ApplyContext { parent: &parent, root_font_size: 16.0, viewport: Viewport::default(), fonts: &NoFonts, sibling: (1, 1) };
+    let ctx = ApplyContext { parent: &parent, root_font_size: 16.0, viewport: Viewport::default(), fonts: &NoFonts, sibling: (1, 1), element: None };
     let mut s = parent.clone();
     let name = name.to_ascii_lowercase();
-    if value.iter().any(|t| matches!(t, Token::Function(f) if &**f == "var")) {
+    if crate::substitute::is_pending(value) {
         return longhands(&name).is_some() || copy(&mut s, &parent, &name).is_some();
     }
     let motion = name.starts_with("animation") || name.starts_with("transition");
@@ -1037,7 +1039,6 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
                     Token::Function(f) => {
                         let a = c.enter()?;
                         match (&**f, a.peek()) {
-                            ("attr", Some(Token::Ident(n))) => out.push(ContentItem::Attr(n.clone())),
                             ("counter" | "counters", Some(Token::Ident(n))) => {
                                 let name = n.clone();
                                 let mut a = a;
@@ -2237,7 +2238,7 @@ mod tests {
     fn styled(css: &str) -> ComputedStyle {
         let mut parent = ComputedStyle::default();
         parent.text_mut().font_size = 20.0;
-        let ctx = ApplyContext { parent: &parent, root_font_size: 16.0, viewport: Viewport::default(), fonts: &NoFonts, sibling: (1, 1) };
+        let ctx = ApplyContext { parent: &parent, root_font_size: 16.0, viewport: Viewport::default(), fonts: &NoFonts, sibling: (1, 1), element: None };
         let mut s = ComputedStyle::inherit_from(&parent);
         for d in crate::parser::parse_declarations(css) {
             apply(&mut s, &d.name, &d.value, &ctx);

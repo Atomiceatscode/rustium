@@ -1,13 +1,12 @@
 //! Container queries (CSS Conditional Rules 5 §4 and §5).
 
-use crate::cssom::token_text;
 use crate::media;
 use crate::parser::{block_end, trim};
-use crate::cascade::substitute;
+use crate::cssom::token_text;
+use crate::substitute::Substitution;
 use crate::properties::{units_for, ApplyContext};
 use crate::style::{ComputedStyle, Display};
 use crate::tokenizer::Token;
-use crate::values::Cursor;
 use rustium_dom::{Document, NodeId};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -229,67 +228,27 @@ impl Around<'_> {
         let this = Around { doc: self.doc, all: self.all, cx: ApplyContext { viewport, ..self.cx } };
         check(t, &|kind, t| {
             Some(match kind {
-                Kind::Size => this.size(t, s, size),
-                Kind::Style => this.style(t, s),
+                Kind::Size => this.size(t, p, s, size),
+                Kind::Style => this.style(t, p, s),
                 Kind::Other => None,
             })
         })?
     }
 
-    fn length(&self, t: &[Token], s: &ComputedStyle) -> Option<f32> {
-        let (value, vars) = (t, &s.text.vars);
-        let value = substitute(value, &mut |n| vars.get(n).map(|v| v.to_vec()))?;
-        let value = trim(&value);
-        let mut c = Cursor::new(value, units_for(s, "width", value, &self.cx));
-        if let Some(l) = c.lp().filter(|l| c.done() && !l.has_pct()) {
-            return Some(l.resolve(0.0));
-        }
-        let mut c = Cursor::new(value, units_for(s, "width", value, &self.cx));
-        if let Some(v) = c.number() {
-            if c.done() {
-                return Some(v);
-            }
-            // A ratio such as `16 / 9`.
-            if c.eat(&Token::Delim('/')) {
-                return c.number().filter(|_| c.done()).map(|d| v / d);
-            }
-        }
-        None
+    fn with<T>(&self, n: NodeId, s: &ComputedStyle, f: impl FnOnce(&Substitution) -> T) -> T {
+        let none = HashMap::new();
+        let units = |t: &[Token]| units_for(s, "width", t, &self.cx);
+        let styles = self.all.styles.borrow();
+        let parent = self.doc.flat_parent(n).and_then(|p| styles.get(&p)).map_or(s, |p| p);
+        let vars = (&*s.text.vars, &*parent.text.vars);
+        f(&Substitution::new(&none, vars, &s.text.registry, &units, self.cx.viewport, Some((self.doc, n))))
     }
 
-    /// A value with the unit of its type.
-    fn typed(&self, t: &[Token], s: &ComputedStyle) -> Option<(&'static str, f32)> {
-        let vars = &s.text.vars;
-        let value = substitute(t, &mut |n| vars.get(n).map(|v| v.to_vec()))?;
-        if let [Token::Dimension(v, u)] = trim(&value) {
-            let unit = match &*u.to_ascii_lowercase() {
-                "deg" => ("deg", 1.0),
-                "grad" => ("deg", 0.9),
-                "rad" => ("deg", 1f32.to_degrees()),
-                "turn" => ("deg", 360.0),
-                "s" => ("s", 1.0),
-                "ms" => ("s", 0.001),
-                "dppx" | "x" => ("dppx", 1.0),
-                "dpi" => ("dppx", 1.0 / 96.0),
-                "dpcm" => ("dppx", 2.54 / 96.0),
-                _ => ("px", 0.0),
-            };
-            if unit.1 != 0.0 {
-                return Some((unit.0, v * unit.1));
-            }
-        }
-        let value = trim(&value);
-        if let [Token::Percentage(v)] = value {
-            return Some(("%", *v));
-        }
-        let mut c = Cursor::new(value, units_for(s, "width", value, &self.cx));
-        if let Some(v) = c.number().filter(|_| c.done()) {
-            return Some(("", v));
-        }
-        self.length(value, s).map(|v| ("px", v))
+    fn length(&self, t: &[Token], n: NodeId, s: &ComputedStyle) -> Option<f32> {
+        self.with(n, s, |c| c.typed(&c.value(t)?)).filter(|v| matches!(v.0, "" | "px")).map(|v| v.1)
     }
 
-    fn size(&self, t: &[Token], s: &ComputedStyle, size: Option<(f32, f32)>) -> Option<bool> {
+    fn size(&self, t: &[Token], n: NodeId, s: &ComputedStyle, size: Option<(f32, f32)>) -> Option<bool> {
         let (w, h) = size?;
         let vertical = s.is_vertical();
         let feature = |name: &str| {
@@ -315,71 +274,25 @@ impl Around<'_> {
                 };
             }
             if let Some(f) = name.strip_prefix("min-") {
-                return Some(feature(f)? >= self.length(value, s)?);
+                return Some(feature(f)? >= self.length(value, n, s)?);
             }
             if let Some(f) = name.strip_prefix("max-") {
-                return Some(feature(f)? <= self.length(value, s)?);
+                return Some(feature(f)? <= self.length(value, n, s)?);
             }
-            return Some(feature(&name)? == self.length(value, s)?);
+            return Some(feature(&name)? == self.length(value, n, s)?);
         }
         if let [Token::Ident(name)] = t {
             let name = name.to_ascii_lowercase();
             return if name == "orientation" { Some(true) } else { feature(&name).map(|v| v != 0.0) };
         }
         media::range(t, &|p| match p {
-            [Token::Ident(n)] => feature(&n.to_ascii_lowercase()),
-            p => self.length(p, s),
+            [Token::Ident(k)] => feature(&k.to_ascii_lowercase()),
+            p => self.length(p, n, s),
         })
     }
 
-    fn style(&self, t: &[Token], s: &ComputedStyle) -> Option<bool> {
-        if t.contains(&Token::Semicolon) {
-            return None;
-        }
-        let vars = &s.text.vars;
-        let of = |t: &[Token]| match trim(t) {
-            [Token::Ident(n)] if n.starts_with("--") => Some(n.clone()),
-            _ => None,
-        };
-        if let Some(i) = t.iter().position(|t| *t == Token::Colon) {
-            let have = vars.get(&*of(&t[..i])?);
-            let mut value = trim(&t[i + 1..]);
-            if let [rest @ .., Token::Delim('!'), Token::Ident(_)] = value {
-                value = trim(rest);
-            }
-            if let [Token::Ident(k)] = value {
-                if k.eq_ignore_ascii_case("initial") {
-                    return Some(have.is_none());
-                }
-            }
-            let value = substitute(value, &mut |n| vars.get(n).map(|v| v.to_vec()));
-            return Some(match (have, value) {
-                (Some(a), Some(b)) => token_text(trim(a)) == token_text(trim(&b)),
-                (None, None) => true,
-                _ => false,
-            });
-        }
-        if let Some(name) = of(t) {
-            return Some(vars.get(&*name).is_some());
-        }
-        if t.contains(&Token::Delim('!')) || t.first().is_some_and(|t| matches!(t, Token::Delim(_))) {
-            return None;
-        }
-        // Whether the form is right does not depend on the values.
-        media::range(t, &|_| Some(0.0))?;
-        // Only values of the same type can be compared.
-        let kinds = RefCell::new(Vec::new());
-        let value = |p: &[Token]| {
-            let (kind, v) = match of(p) {
-                Some(n) => self.typed(vars.get(&*n)?, s)?,
-                None => self.typed(p, s)?,
-            };
-            kinds.borrow_mut().push(kind);
-            Some(v)
-        };
-        let holds = media::range(t, &value).unwrap_or(false);
-        let kinds = kinds.into_inner();
-        Some(holds && kinds.iter().all(|k| *k == kinds[0]))
+    fn style(&self, t: &[Token], n: NodeId, s: &ComputedStyle) -> Option<bool> {
+        self.with(n, s, |c| c.style(t, &mut false))
     }
 }
 

@@ -1,19 +1,20 @@
 //! The cascade (CSS Cascading and Inheritance Level 5): collects matching
 //! declarations, sorts them, resolves custom properties and computes styles.
 
+use crate::substitute::{asks_attributes, is_pending, Substitution};
 use crate::container::{Around, Containers, Queries};
 use crate::fast::{above, subject_keys, Ancestors, Names, QuickMap, Vars};
 use crate::hints;
 use crate::media::{self, Viewport};
 use crate::counter_style::{CounterRule, CounterStyles};
-use crate::parser::{block_end, parse_declarations, trim, Declaration, Scope, Stylesheet};
+use crate::parser::{parse_declarations, trim, Declaration, Scope, Stylesheet};
 use crate::properties::{apply, units_for, ApplyContext, KEYWORD_SIZES};
 use crate::register::{is_relative, Registry};
 use crate::restyle::{Features, Log};
 use crate::selector::{MatchContext, PseudoElement, Selector, Simple};
 use crate::style::*;
 use crate::tokenizer::Token;
-use crate::values::{FontUnits, Units};
+use crate::values::FontUnits;
 use crate::Color;
 use rustium_dom::{Document, Namespace, NodeId, BASE_PICKER, BASE_SELECT};
 use std::cell::{OnceCell, RefCell};
@@ -142,6 +143,8 @@ pub struct Stylist {
     shared: RefCell<Shared>,
     /// Whether any rule has `sibling-index()` or `sibling-count()`.
     counts_siblings: std::cell::Cell<bool>,
+    /// Whether some declaration has the value of an attribute.
+    pub(crate) asks_attributes: std::cell::Cell<bool>,
     /// What the root inherits: the initial values of registered properties.
     initial: ComputedStyle,
     /// For custom properties of a parent, what children get of them.
@@ -294,6 +297,7 @@ impl Stylist {
             ancestors: RefCell::default(),
             shared: RefCell::default(),
             counts_siblings: Default::default(),
+            asks_attributes: Default::default(),
             initial: ComputedStyle::default(),
             passed: RefCell::default(),
         };
@@ -345,10 +349,11 @@ impl Stylist {
         let all = [&self.author].into_iter().chain(self.shadows.values().map(|r| &**r));
         let unit = |t: &Token| matches!(t, Token::Dimension(_, u) if u.starts_with("cq"));
         let count = |t: &Token| matches!(t, Token::Function(f) if f.len() > 8 && f.as_bytes()[..8].eq_ignore_ascii_case(b"sibling-"));
-        let (mut sized, mut styled, mut counts) = (false, false, false);
+        let (mut sized, mut styled, mut counts, mut asks) = (false, false, false, false);
         for e in all.flat_map(|r| &r.entries) {
             sized |= !e.containers.is_empty() || e.declarations.iter().any(|d| d.value.iter().any(unit));
             counts |= e.declarations.iter().any(|d| d.value.iter().any(count));
+            asks |= e.declarations.iter().any(|d| asks_attributes(&d.value));
             styled |= e.containers.iter().flat_map(|q| q.iter()).any(|q| {
                 q.condition.is_empty() || q.condition.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("style")))
             });
@@ -357,9 +362,11 @@ impl Stylist {
         for d in frames.by_ref() {
             sized |= d.value.iter().any(unit);
             counts |= d.value.iter().any(count);
+            asks |= asks_attributes(&d.value);
         }
         self.containers.sized.set(sized);
         self.counts_siblings.set(counts);
+        self.asks_attributes.set(asks);
         self.containers.styled = styled;
     }
 
@@ -652,6 +659,9 @@ impl Stylist {
         let s = self.compute(
             doc, n, pseudo, parent, None, root_size, false, ctx, fonts, None,
         );
+        if NONE.with(|none| Rc::ptr_eq(&s, none)) {
+            return self.inherit(parent);
+        }
         Rc::try_unwrap(s).unwrap_or_else(|s| (*s).clone())
     }
 
@@ -1061,7 +1071,7 @@ impl Stylist {
         let around = Around {
             doc,
             all: &self.containers,
-            cx: ApplyContext { parent, root_font_size: root_size, viewport, fonts, sibling },
+            cx: ApplyContext { parent, root_font_size: root_size, viewport, fonts, sibling, element: Some((doc, n)) },
         };
         let mut matched = self.collect(doc, n, pseudo, ctx, &around);
         let mut starting: Vec<Matched> = Vec::new();
@@ -1082,6 +1092,9 @@ impl Stylist {
             }
             if let Some(css) = e.inline_style() {
                 share = None;
+                if css.contains("attr(") {
+                    self.asks_attributes.set(true);
+                }
                 matched.push(((ORIGIN_INLINE, 0, 0, 0), parse_declarations(css).into()));
             }
         } else if matched.is_empty() || pseudo == Some(PseudoElement::Selection) && !matched.iter().any(|m| m.1.iter().any(colors)) {
@@ -1091,6 +1104,9 @@ impl Stylist {
                 return NONE.with(Rc::clone);
             }
             return Rc::new(self.inherit(parent));
+        }
+        if share.is_some() && self.asks_attributes.get() && matched.iter().any(|m| m.1.iter().any(|d| asks_attributes(&d.value))) {
+            share = None;
         }
         // The same rule can match through several selectors; the stable sort
         // leaves its most specific occurrence last.
@@ -1132,7 +1148,7 @@ impl Stylist {
         important.sort_by_key(|i| i.0);
         decls.extend(important.iter().map(|i| i.1));
         let mut levels: Vec<Level> = Vec::new();
-        if decls.iter().any(|d| reverts(d).is_some()) {
+        if decls.iter().any(|d| reverts(d).is_some() || may_revert(d)) {
             let normal = matched.iter().enumerate().flat_map(|(i, (k, l))| l.iter().filter(|d| !d.important).map(move |_| (k.0, k.1, i)));
             levels = normal.chain(important.iter().map(|i| i.2)).collect();
         }
@@ -1143,6 +1159,7 @@ impl Stylist {
             viewport,
             fonts,
             sibling,
+            element: Some((doc, n)),
         };
         let mut s = self.inherit(parent);
         if let Some(lang) = e.attr("lang").or_else(|| e.attr("xml:lang")).filter(|_| pseudo.is_none()) {
@@ -1240,6 +1257,7 @@ impl Stylist {
             };
             Some((0..i).filter(move |&j| kept(levels[j])))
         };
+        let start = (!levels.is_empty()).then(|| s.clone());
         let mut custom: HashMap<&str, &[Token]> = HashMap::new();
         for (i, d) in decls.iter().enumerate().filter(|(_, d)| d.name.starts_with("--")) {
             let mut at = i;
@@ -1270,27 +1288,36 @@ impl Stylist {
         let around = s.text.vars.clone();
         let set_custom = |s: &mut ComputedStyle| {
             let units = |t: &[Token]| units_for(s, "width", t, ctx);
-            let c = Customs { own: &custom, around: &around, parent: &ctx.parent.text.vars, registry: &s.text.registry, units: &units };
-            let vars = Vars::with(&around, custom.keys().map(|n| (Rc::from(*n), c.resolve(n, &mut Vec::new()).map(Rc::from))));
+            let c = Substitution::new(&custom, (&around, &ctx.parent.text.vars), &s.text.registry, &units, ctx.viewport, ctx.element);
+            let vars = Vars::with(&around, c.all());
             s.text_mut().vars = vars;
         };
         if !custom.is_empty() {
             set_custom(s);
         }
 
+        // Those that turned out to go back to what others say.
+        let late: std::cell::RefCell<Vec<(usize, Declaration)>> = Default::default();
         let run = |s: &mut ComputedStyle, d: &Declaration| {
             if let Some(&(_, k)) = which.iter().find(|w| w.0 == d as *const Declaration as usize) {
                 let ctx = ApplyContext { parent: &past[k], ..*ctx };
                 apply(s, &d.name, &[Token::Ident("inherit".into())], &ctx);
                 return;
             }
-            let uses_var = d.value.iter().any(|t| matches!(t, Token::Function(f) if &**f == "var"));
-            if !uses_var {
+            if !is_pending(&d.value) {
                 apply(s, &d.name, &d.value, ctx);
                 return;
             }
-            let vars = s.text.vars.clone();
-            let value = substitute(&d.value, &mut |n| vars.get(n).map(|v| v.to_vec()));
+            let (vars, none) = (s.text.vars.clone(), HashMap::new());
+            let units = |t: &[Token]| units_for(s, "width", t, ctx);
+            let value = Substitution::new(&none, (&vars, &ctx.parent.text.vars), &s.text.registry, &units, ctx.viewport, ctx.element).value(&d.value);
+            if let Some(v) = value.as_ref().filter(|_| !levels.is_empty()) {
+                let new = Declaration { value: trim(v).into(), ..d.clone() };
+                if reverts(&new).is_some() {
+                    late.borrow_mut().push((d as *const Declaration as usize, new));
+                    return;
+                }
+            }
             if value.and_then(|v| apply(s, &d.name, trim(&v), ctx)).is_none() {
                 // Invalid at computed-value time behaves as `unset`.
                 apply(s, &d.name, &[Token::Ident("unset".into())], ctx);
@@ -1337,7 +1364,19 @@ impl Stylist {
                 (t.font_size, t.size_origin, t.color) = (size, origin, color);
             }
         }
+        let late = late.into_inner();
+        if let Some(start) = start.filter(|_| !late.is_empty()) {
+            let new = |d: &&Declaration| late.iter().find(|l| std::ptr::eq(l.0 as *const Declaration, *d)).map(|l| &l.1);
+            let decls: Vec<&Declaration> = decls.iter().map(|d| new(d).unwrap_or(d)).collect();
+            *s = start;
+            self.apply_all(s, &decls, levels, ctx);
+        }
     }
+}
+
+/// Whether the value could turn into one that `reverts`.
+fn may_revert(d: &Declaration) -> bool {
+    is_pending(&d.value) && d.value.iter().any(|t| matches!(t, Token::Ident(k) if k.len() >= 6 && k.as_bytes()[..6].eq_ignore_ascii_case(b"revert")))
 }
 
 /// What a declaration goes back from.
@@ -1412,74 +1451,6 @@ fn layer_ranks(sheets: &[Rc<Stylesheet>], viewport: &Viewport) -> HashMap<Rc<str
     keyed.sort();
     // Rank 0 is not used.
     keyed.into_iter().enumerate().map(|(i, (_, n))| (n, i as u32 + 1)).collect()
-}
-
-/// What the custom properties of an element are computed from.
-struct Customs<'a> {
-    own: &'a HashMap<&'a str, &'a [Token]>,
-    /// The values of those that it does not declare.
-    around: &'a Vars,
-    parent: &'a Vars,
-    registry: &'a Registry,
-    units: &'a dyn Fn(&[Token]) -> Units,
-}
-
-impl Customs<'_> {
-    /// Computes a custom property. `None` means the guaranteed-invalid value
-    /// (missing reference or a cycle).
-    fn resolve(&self, name: &str, active: &mut Vec<String>) -> Option<Vec<Token>> {
-        let Some(value) = self.own.get(name) else { return self.around.get(name).map(|v| v.to_vec()) };
-        let initial = || self.registry.initial(name).map(|v| v.to_vec());
-        let unset = || if self.registry.inherits(name) { self.parent.get(name).map(|v| v.to_vec()) } else { initial() };
-        if let [Token::Ident(k)] = value {
-            match &*k.to_ascii_lowercase() {
-                "initial" => return initial(),
-                "inherit" => return self.parent.get(name).map(|v| v.to_vec()),
-                "unset" | "revert" | "revert-layer" | "revert-rule" => return unset(),
-                _ => {}
-            }
-        }
-        if active.iter().any(|a| a == name) || active.len() > 64 {
-            return None;
-        }
-        active.push(name.to_string());
-        let r = substitute(value, &mut |n| self.resolve(n, active));
-        active.pop();
-        if !self.registry.has(name) {
-            return r;
-        }
-        // What does not fit the type counts as if nothing was declared.
-        r.and_then(|v| self.registry.compute(name, &v, (self.units)(&v))).map(|v| v.to_vec()).or_else(unset)
-    }
-}
-
-/// Replaces `var()` references. Returns `None` if one cannot be resolved.
-pub(crate) fn substitute(value: &[Token], lookup: &mut dyn FnMut(&str) -> Option<Vec<Token>>) -> Option<Vec<Token>> {
-    let mut out = Vec::with_capacity(value.len());
-    let mut i = 0;
-    while i < value.len() {
-        if !matches!(&value[i], Token::Function(f) if &**f == "var") {
-            out.push(value[i].clone());
-            i += 1;
-            continue;
-        }
-        let end = block_end(value, i);
-        let args = trim(&value[i + 1..end]);
-        let Some(Token::Ident(name)) = args.first() else { return None };
-        match lookup(name) {
-            Some(v) => out.extend(v),
-            None => {
-                let comma = args.iter().position(|t| *t == Token::Comma)?;
-                out.extend(substitute(trim(&args[comma + 1..]), lookup)?);
-            }
-        }
-        // A guard against exponential expansion ("billion laughs").
-        if out.len() > 1 << 16 {
-            return None;
-        }
-        i = end + 1;
-    }
-    Some(out)
 }
 
 /// Fix-ups that depend on several properties at once.

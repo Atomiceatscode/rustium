@@ -788,7 +788,7 @@ impl Builder<'_> {
                 let s = Rc::new(ComputedStyle::inherit_from(&style));
                 kids.push(self.tree.push(node(BoxKind::Replaced(image), s, None, Vec::new())));
             } else {
-                self.content_text(item, Some(n), &style, &mut text);
+                self.content_text(item, &style, &mut text);
             }
         }
         self.text(&text, &style, None, &mut kids);
@@ -796,10 +796,9 @@ impl Builder<'_> {
     }
 
     /// Appends the text of one item of a `content` property.
-    fn content_text(&mut self, item: &ContentItem, n: Option<NodeId>, s: &ComputedStyle, out: &mut String) {
+    fn content_text(&mut self, item: &ContentItem, s: &ComputedStyle, out: &mut String) {
         match item {
             ContentItem::Text(t) => out.push_str(t),
-            ContentItem::Attr(a) => out.push_str(n.and_then(|n| self.doc.attr(n, a)).unwrap_or("")),
             ContentItem::Counter { name, join, style } => {
                 let values: Vec<i32> = self.counters.get(name).map_or(vec![0], |c| c.iter().map(|c| c.value).collect());
                 let text = |v: &i32| self.styles.counters.counter(style, *v);
@@ -853,7 +852,7 @@ impl Builder<'_> {
         let style = n.and_then(|n| self.styles.pseudo(n, PseudoElement::Marker)).unwrap_or(style).clone();
         let own_text = style.content.clone().map(|c| {
             let mut t = String::new();
-            c.iter().for_each(|i| self.content_text(i, n, &style, &mut t));
+            c.iter().for_each(|i| self.content_text(i, &style, &mut t));
             t
         });
         let image = style.list_image().filter(|_| own_text.is_none());

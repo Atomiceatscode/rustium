@@ -237,7 +237,7 @@ impl PropertyRule {
         let mut p = Property { syntax: syntax(s)?, inherits, initial: None };
         // It must mean the same everywhere.
         let depends = |t: &Token| match t {
-            Token::Function(f) => matches!(&*f.to_ascii_lowercase(), "var" | "env" | "attr"),
+            Token::Function(_) => crate::substitute::is_pending(std::slice::from_ref(t)),
             Token::Dimension(_, u) => is_relative(u),
             _ => false,
         };
@@ -249,6 +249,11 @@ impl PropertyRule {
         };
         Some(PropertyRule { name: name.clone(), media: media.to_vec(), layer: layer.clone(), property: Rc::new(p) })
     }
+}
+
+/// Whether a value is of the type of a syntax.
+pub(crate) fn fits(kind: &str, value: &[Token], units: Units) -> bool {
+    syntax(kind).is_some_and(|syntax| Property { syntax, inherits: false, initial: None }.compute(value, units).is_some())
 }
 
 /// All registered properties of a document.

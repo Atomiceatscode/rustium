@@ -18,6 +18,7 @@ pub mod parser;
 pub mod path;
 pub mod properties;
 mod raw;
+mod substitute;
 pub mod register;
 mod restyle;
 pub mod selector;

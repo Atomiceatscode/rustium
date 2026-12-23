@@ -299,7 +299,7 @@ fn set_font(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     let done = {
         let mut fonts = core_.env.fonts.borrow_mut();
         let units = PageUnits::new(&mut fonts);
-        let cx = ApplyContext { parent: &parent, root_font_size: 16.0, viewport: core_.viewport, fonts: &units, sibling: (1, 1) };
+        let cx = ApplyContext { parent: &parent, root_font_size: 16.0, viewport: core_.viewport, fonts: &units, sibling: (1, 1), element: None };
         !matches!(value.trim(), "inherit" | "initial" | "unset" | "revert") && apply(&mut style, "font", &tokens, &cx).is_some()
     };
     if !done {
@@ -959,7 +959,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let t = text(vm, args, 0)?;
             let parent = ComputedStyle::default();
             let mut s = ComputedStyle::default();
-            let cx = ApplyContext { parent: &parent, root_font_size: 16.0, viewport: core(vm).viewport, fonts: &rustium_css::NoFonts, sibling: (1, 1) };
+            let cx = ApplyContext { parent: &parent, root_font_size: 16.0, viewport: core(vm).viewport, fonts: &rustium_css::NoFonts, sibling: (1, 1), element: None };
             if t.contains('%') || apply(&mut s, "transform", &tokenize(&t), &cx).is_none() {
                 return Ok(Value::Null);
             }

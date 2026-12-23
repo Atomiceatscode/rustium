@@ -614,6 +614,9 @@ fn declaration(t: &[Token]) -> Option<Declaration> {
     if (value.is_empty() && !custom) || value.iter().any(|t| matches!(t, Token::BadString | Token::BadUrl)) {
         return None;
     }
+    if !crate::substitute::is_sound(value) {
+        return None;
+    }
     let name = if custom { name.clone() } else { name.to_ascii_lowercase().into() };
     Some(Declaration { name, value: value.into(), important })
 }

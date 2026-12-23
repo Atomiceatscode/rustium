@@ -186,7 +186,7 @@ fn settle(s: &ComputedStyle, name: &str, value: &[Token], ctx: &ApplyContext) ->
 /// when a style sheet is read.
 pub fn take_apart(d: Declaration) -> Vec<Declaration> {
     let motion = matches!(&*d.name, "transition" | "animation" | "-webkit-transition" | "-webkit-animation");
-    if !motion || d.value.iter().any(|t| matches!(t, Token::Function(f) if &**f == "var")) {
+    if !motion || crate::substitute::is_pending(&d.value) {
         return vec![d];
     }
     let name = cssom::canonical(&d.name);
