@@ -32,6 +32,7 @@ pub fn supports(name: &str, value: &[Token]) -> bool {
     if crate::substitute::is_pending(value) {
         return longhands(&name).is_some() || copy(&mut s, &parent, &name).is_some();
     }
+    let Some(value) = &crate::grammar::arrange(&name, value) else { return false };
     let motion = name.starts_with("animation") || name.starts_with("transition");
     if motion && !name.contains("range") && !name.contains("trigger") {
         return crate::raw::store(&mut s, &name, value, &ctx).is_some();
@@ -112,7 +113,7 @@ fn longhands(name: &str) -> Option<&'static [&'static str]> {
             "font-variation-settings",
         ],
         "list-style" => &["list-style-type", "list-style-position", "list-style-image"],
-        "text-decoration" => &["text-decoration-line", "text-decoration-color"],
+        "text-decoration" => &["text-decoration-line", "text-decoration-color", "text-decoration-style", "text-decoration-thickness"],
         "overflow" => &["overflow-x", "overflow-y"],
         "flex" => &["flex-grow", "flex-shrink", "flex-basis"],
         "flex-flow" => &["flex-direction", "flex-wrap"],
@@ -204,10 +205,34 @@ fn copy(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> Option<bool
     if name == "display" {
         dst.legacy_box = src.legacy_box;
     }
-    if copy_font_option(dst, src, name).is_some() {
+    if matches!(name, "white-space-collapse" | "text-wrap-mode") {
+        let (own, other) = (dst.text.white_space.parts(), src.text.white_space.parts());
+        let v = if name == "text-wrap-mode" { WhiteSpace::of(own.0, other.1) } else { WhiteSpace::of(other.0, own.1) };
+        dst.text_mut().white_space = v;
         return Some(true);
     }
-    copy_field(dst, src, name)
+    let known = copy_font_option(dst, src, name).map(|()| true).or_else(|| copy_field(dst, src, name));
+    if let Some(k) = WORDED.iter().find(|k| **k == name).filter(|_| known.is_some()) {
+        dst.set_raw(k, src.raw(k).cloned());
+    }
+    known
+}
+
+/// Properties whose fields do not tell everything that was said, which is kept as well.
+const WORDED: &[&str] = &[
+    "content", "cursor", "font-feature-settings", "font-style", "font-variant-alternates", "font-variant-east-asian",
+    "font-variant-ligatures", "font-variant-numeric", "font-variant-position", "text-decoration-line",
+];
+
+/// Whether the words of such a property have to be kept.
+fn has_more_to_say(name: &str, value: &[Token]) -> bool {
+    match name {
+        "content" => value.contains(&Token::Delim('/')),
+        "cursor" => value.len() > 1,
+        "font-style" => value.len() > 1 || value.iter().any(|t| t.is_ident("oblique")),
+        "text-decoration-line" => value.iter().any(|t| ["blink", "spelling-error", "grammar-error"].iter().any(|k| t.is_ident(k))),
+        _ => !value.iter().any(|t| t.is_ident("normal")),
+    }
 }
 
 /// Copies any longhand.
@@ -264,7 +289,7 @@ fields! {
         "font-style" => italic, "line-height" => line_height, "text-align" => text_align,
         "text-indent" => text_indent, "text-transform" => text_transform, "white-space" => white_space,
         "overflow-wrap" => overflow_wrap, "word-break" => word_break, "hyphens" => hyphens,
-        "text-wrap" => balance, "tab-size" => tab_size, "direction" => rtl, "writing-mode" => writing_mode, "text-orientation" => text_orientation, "letter-spacing" => letter_spacing, "word-spacing" => word_spacing,
+        "text-wrap-style" => wrap_style, "tab-size" => tab_size, "direction" => rtl, "writing-mode" => writing_mode, "text-orientation" => text_orientation, "letter-spacing" => letter_spacing, "word-spacing" => word_spacing,
         "list-style-type" => list_style_type, "list-style-position" => list_style_inside,
         "visibility" => visible, "cursor" => cursor, "pointer-events" => pointer_events,
         "border-collapse" => border_collapse, "border-spacing" => border_spacing,
@@ -365,7 +390,22 @@ fn real_name(s: &ComputedStyle, name: &str) -> Option<String> {
 pub fn apply(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyContext) -> Option<()> {
     let real = real_name(s, name);
     let name = real.as_deref().unwrap_or(name);
+    if matches!(name, "text-decoration" | "font-variant" | "font-synthesis") {
+        crate::raw::store(s, name, value, ctx)?;
+        return Some(());
+    }
     let done = apply_known(s, name, value, ctx);
+    if let Some(k) = WORDED.iter().find(|k| **k == name).filter(|_| done.is_some() && !crate::cssom::is_wide(value)) {
+        let mut said: Option<Vec<Token>> = has_more_to_say(k, value).then(|| value.to_vec());
+        if *k == "font-style" && value.len() > 1 {
+            let mut c = Cur::new(&value[1..], units_for(s, name, value, ctx));
+            while c.eat(&Token::Whitespace) {}
+            let v = c.angle()?.clamp(-90.0, 90.0);
+            s.text_mut().italic = v != 0.0;
+            said = (v != 0.0).then(|| crate::tokenizer::tokenize(&format!("oblique {}deg", crate::cssom::num(v))));
+        }
+        s.set_raw(k, said.map(Rc::from));
+    }
     let mut plain = done.is_some() && matches!(value, [Token::Ident(k)] if k.eq_ignore_ascii_case("inherit"));
     plain = plain || is_known(name);
     if plain { done } else { done.or_else(|| crate::raw::store(s, name, value, ctx)) }
@@ -784,7 +824,16 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
             let col = c.color()?.unwrap_or(ctx.parent.text.color);
             set!(s.text_mut().color, col)
         }
-        "font" => font(s, c, ctx),
+        "font" => {
+            font(s, c, ctx)?;
+            for k in WORDED.iter().filter(|k| k.starts_with("font-")) {
+                s.set_raw(k, None);
+            }
+            if value.iter().any(|t| t.is_ident("oblique")) {
+                s.set_raw("font-style", Some([Token::Ident("oblique".into())].into()));
+            }
+            Some(())
+        }
         "font-variant" => {
             let mut o = FontOptions { variants: Vec::new(), no_ligatures: false, ..(*s.text.font_options).clone() };
             o.small_caps = SmallCaps::None;
@@ -945,7 +994,13 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
         "text-decoration-color" => set!(s.text_decoration_color, c.color()?),
         "text-overflow" => set!(s.text_overflow_ellipsis, c.ident()? == "ellipsis"),
         "white-space" => {
-            let v = WhiteSpace::from_keyword(&c.ident()?)?;
+            let (collapse, nowrap) = white_space(&crate::cssom::token_text(value))?;
+            s.text_mut().white_space = WhiteSpace::of(collapse, nowrap);
+            Some(())
+        }
+        "white-space-collapse" => {
+            let k = c.ident()?;
+            let v = WhiteSpace::of(&k, s.text.white_space.parts().1);
             set!(s.text_mut().white_space, v)
         }
         "overflow-wrap" => {
@@ -977,23 +1032,8 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
             while let Some(k) = c.ident() {
                 let t = s.text_mut();
                 match k.as_str() {
-                    "nowrap" => {
-                        t.white_space = match t.white_space {
-                            WhiteSpace::Normal => WhiteSpace::Nowrap,
-                            WhiteSpace::PreWrap => WhiteSpace::Pre,
-                            w => w,
-                        }
-                    }
-                    "wrap" => {
-                        t.white_space = match t.white_space {
-                            WhiteSpace::Nowrap => WhiteSpace::Normal,
-                            WhiteSpace::Pre => WhiteSpace::PreWrap,
-                            w => w,
-                        }
-                    }
-                    "balance" => t.balance = true,
-                    "auto" | "pretty" | "stable" => t.balance = false,
-                    _ => return None,
+                    "nowrap" | "wrap" => t.white_space = WhiteSpace::of(t.white_space.parts().0, k == "nowrap"),
+                    k => t.wrap_style = WrapStyle::from_keyword(k)?,
                 }
             }
             Some(())
@@ -2069,11 +2109,11 @@ pub(crate) fn position(c: &mut Cur) -> Option<(Lp, Lp)> {
         match &parts[i] {
             Part::X(e) => {
                 i += offset.is_some() as usize;
-                x = Some(two_axis(*e, offset.unwrap_or(Lp::ZERO)));
+                x = Some(offset.map_or(Lp::pct(*e), |o| two_axis(*e, o)));
             }
             Part::Y(e) => {
                 i += offset.is_some() as usize;
-                y = Some(two_axis(*e, offset.unwrap_or(Lp::ZERO)));
+                y = Some(offset.map_or(Lp::pct(*e), |o| two_axis(*e, o)));
             }
             Part::Center => {
                 let next_is_x = matches!(parts.get(i + 1), Some(Part::X(_)));
@@ -2228,6 +2268,24 @@ fn counters(c: &mut Cur, default: i32) -> Option<Rc<[(Rc<str>, i32)]>> {
         out.push((n, c.number().map_or(default, |v| v as i32)));
     }
     Some(out.into())
+}
+
+/// What `white-space` says about spaces, and whether lines stay whole.
+pub(crate) fn white_space(text: &str) -> Option<(&'static str, bool)> {
+    let text = text.trim().to_ascii_lowercase();
+    if let Some(v) = WhiteSpace::from_keyword(&text) {
+        return Some(v.parts());
+    }
+    let (mut collapse, mut nowrap) = (None, None);
+    for k in text.split_whitespace() {
+        let known = ["collapse", "preserve", "preserve-breaks", "preserve-spaces", "break-spaces"].into_iter().find(|c| *c == k);
+        match k {
+            "wrap" | "nowrap" if nowrap.is_none() => nowrap = Some(k == "nowrap"),
+            _ if collapse.is_none() => collapse = Some(known?),
+            _ => return None,
+        }
+    }
+    (collapse.is_some() || nowrap.is_some()).then(|| (collapse.unwrap_or("collapse"), nowrap.unwrap_or(false)))
 }
 
 #[cfg(test)]

@@ -70,7 +70,7 @@ struct Flattener {
 }
 
 fn wraps(s: &ComputedStyle) -> bool {
-    !matches!(s.text.white_space, WhiteSpace::Pre | WhiteSpace::Nowrap)
+    !s.text.white_space.parts().1
 }
 
 /// The characters that set the direction of text in an element, and those that
@@ -133,7 +133,7 @@ impl Flattener {
 
     fn add_text(&mut self, id: BoxId, text: &str, s: &ComputedStyle, first: u32) {
         let preserve = preserves_space(s);
-        let keep_newlines = preserve || s.text.white_space == WhiteSpace::PreLine;
+        let keep_newlines = preserve || s.text.white_space.keeps_lines();
         let mut start = self.text.len();
         let mut word_start = true;
         let mut source = first;
@@ -604,7 +604,7 @@ impl Layouter<'_> {
         let mut y = 0.0;
         let mut pos = 0;
         let mut lines = Vec::new();
-        let measure = if style.text.balance { self.balanced_width(&segs, cw - indent, flow) } else { f32::INFINITY };
+        let measure = if style.text.wrap_style == rustium_css::style::WrapStyle::Balance { self.balanced_width(&segs, cw - indent, flow) } else { f32::INFINITY };
         while pos < segs.len() && self.clamp != Some(0) {
             let mut deferred = Vec::new();
             let mut content = false;

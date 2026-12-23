@@ -409,7 +409,7 @@ impl Stylesheet {
                 i = end + 1;
             } else {
                 let stop = find_top_level(t, i, |t| *t == Token::Semicolon);
-                decls.extend(declaration(&t[i..stop]));
+                decls.extend(declaration(&t[i..stop]).into_iter().flat_map(crate::raw::take_apart));
                 i = stop + 1;
             }
         }

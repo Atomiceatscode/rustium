@@ -6,7 +6,7 @@ use super::collection::*;
 use super::*;
 use crate::forms;
 use crate::interact;
-use rustium_css::style::{Display, WhiteSpace};
+use rustium_css::style::Display;
 use rustium_dom::{Element, BLANK, SOFT_CHECK};
 use rustium_url::Part;
 use Reflect::*;
@@ -1265,7 +1265,7 @@ fn inner_text(core: &mut Core, n: NodeId) -> String {
                 let NodeData::Text(t) = &core.doc.node(k).data else { continue };
                 let Some(s) = core.styles.get(n).filter(|s| s.text.visible) else { continue };
                 let keep = s.text.white_space;
-                if matches!(keep, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces) {
+                if keep.keeps_spaces() {
                     out.push(Item::Text(t.clone()));
                     continue;
                 }
@@ -1276,7 +1276,7 @@ fn inner_text(core: &mut Core, n: NodeId) -> String {
                 };
                 let mut s = String::new();
                 for c in t.chars() {
-                    if c == '\n' && keep == WhiteSpace::PreLine {
+                    if c == '\n' && keep.keeps_lines() {
                         s.push('\n');
                         after_space = true;
                     } else if matches!(c, ' ' | '\n' | '\t' | '\r') {

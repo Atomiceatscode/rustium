@@ -608,6 +608,7 @@ class CSSStyleRule extends CSSGroupingRule {
   get selectorText() { return this.#selector; }
   set selectorText(v) { v = selectorIn(`${v}`, this.parentStyleSheet, this.parentRule); if (v !== null) { this.#selector = v; touch(this); } }
   get style() { return this.#style; } set style(v) { this.#style.cssText = v; }
+  get styleMap() { return declaredMap(this); }
   get cssText() {
     const d = this.#style.cssText, l = shownRules(this);
     if (!l.length) return `${this.#selector} { ${d}${d ? ' ' : ''}}`;
@@ -1083,21 +1084,10 @@ for (const name of ['HTMLStyleElement', 'HTMLLinkElement', 'SVGStyleElement']) e
 extend(global.HTMLStyleElement.prototype, { get disabled() { return this.sheet?.disabled ?? false; }, set disabled(v) { if (this.sheet) this.sheet.disabled = v; } });
 
 const units = {};
-for (const [k, u] of Object.entries({ number: 'number', percent: 'percent', em: 'em', ex: 'ex', ch: 'ch', rem: 'rem', vw: 'vw', vh: 'vh', vmin: 'vmin', vmax: 'vmax', cm: 'cm', mm: 'mm', in: 'in', pt: 'pt', pc: 'pc', px: 'px', Q: 'Q', deg: 'deg', grad: 'grad', rad: 'rad', turn: 'turn', s: 's', ms: 'ms', Hz: 'Hz', kHz: 'kHz', dpi: 'dpi', dpcm: 'dpcm', dppx: 'dppx', fr: 'fr' }))
-  units[k] = { [k](v) { return new CSSUnitValue(v, u); } }[k];
-class CSSStyleValue { toString() { return ''; } }
-expose('CSSStyleValue', CSSStyleValue);
-class CSSNumericValue extends CSSStyleValue {}
-expose('CSSNumericValue', CSSNumericValue);
-class CSSUnitValue extends CSSNumericValue {
-  #v; #u;
-  constructor(v, u) { super(); this.#v = Number(v); this.#u = `${u}`; }
-  get value() { return this.#v; } set value(v) { this.#v = Number(v); } get unit() { return this.#u; }
-  toString() { return `${this.#v}${this.#u === 'number' ? '' : this.#u === 'percent' ? '%' : this.#u}`; }
-}
-expose('CSSUnitValue', CSSUnitValue);
-class CSSKeywordValue extends CSSStyleValue { #v; constructor(v) { super(); this.#v = `${v}`; } get value() { return this.#v; } toString() { return this.#v; } }
-expose('CSSKeywordValue', CSSKeywordValue);
+for (const u of ['number', 'percent', 'em', 'ex', 'ch', 'ic', 'rem', 'lh', 'rlh', 'cap', 'rex', 'rch', 'ric', 'rcap', 'vw', 'vh', 'vi', 'vb', 'vmin', 'vmax', 'svw', 'svh', 'svi', 'svb', 'svmin', 'svmax',
+  'lvw', 'lvh', 'lvi', 'lvb', 'lvmin', 'lvmax', 'dvw', 'dvh', 'dvi', 'dvb', 'dvmin', 'dvmax', 'cqw', 'cqh', 'cqi', 'cqb', 'cqmin', 'cqmax', 'cm', 'mm', 'in', 'pt', 'pc', 'px', 'Q',
+  'deg', 'grad', 'rad', 'turn', 's', 'ms', 'Hz', 'kHz', 'dpi', 'dpcm', 'dppx', 'x', 'fr'])
+  units[u] = { [u](v) { need(arguments, 1, u, 'CSS'); return new CSSUnitValue(v, u); } }[u];
 const CSS = extend({}, {
   supports(name, value) { need(arguments, 1, 'supports', 'CSS'); return arguments.length > 1 ? N.supports(name, value) : N.supports(name); },
   escape(s) { need(arguments, 1, 'escape', 'CSS'); return N.cssEscape(s); },

@@ -234,6 +234,9 @@ enum Stage {
     Part,
     Slotted,
     Scrollbar,
+    /// `::view-transition`, and those inside of it.
+    Transition,
+    TransitionPart,
     /// Any other pseudo-element.
     Pseudo,
 }
@@ -778,7 +781,7 @@ impl<'a> Parser<'a> {
             n if n.starts_with("-webkit-") || UNSEEN.contains(&n) => None,
             _ => return None,
         };
-        self.env.stage = if name.starts_with("-webkit-scrollbar") { Stage::Scrollbar } else { Stage::Pseudo };
+        self.env.stage = if name.starts_with("-webkit-scrollbar") { Stage::Scrollbar } else if name == "view-transition" { Stage::Transition } else { Stage::Pseudo };
         *spec += 1;
         match (was, element) {
             (Stage::Element | Stage::Part | Stage::Slotted, Some(e)) => *pseudo = Some(e),
@@ -837,6 +840,7 @@ impl<'a> Parser<'a> {
             Stage::Element => {}
             Stage::Part if !order => {}
             Stage::Scrollbar | Stage::Pseudo if acts => {}
+            Stage::TransitionPart if name == "only-child" => {}
             Stage::Scrollbar => {
                 match name {
                     "enabled" | "vertical" => {}
@@ -937,8 +941,25 @@ impl<'a> Parser<'a> {
                 self.put("select");
                 out.push(Simple::Part([PICKER.into()].into()));
             }
-            "highlight" | "picker" | "scroll-button" | "view-transition-group" | "view-transition-image-pair"
-            | "view-transition-old" | "view-transition-new" | "cue"
+            "view-transition-group" | "view-transition-image-pair" | "view-transition-old" | "view-transition-new"
+            | "view-transition-group-children" => {
+                // A name or `*`, and then classes, without spaces.
+                let args = trim(args);
+                let named = !matches!(args.first(), Some(Token::Delim('.')));
+                match args.first()? {
+                    Token::Ident(k) if !crate::cssom::is_wide(&args[..1]) && !k.eq_ignore_ascii_case("default") => self.put_name("", k),
+                    Token::Delim('*') => self.put("*"),
+                    Token::Delim('.') => {}
+                    _ => return None,
+                }
+                for c in args[named as usize..].chunks(2) {
+                    let [Token::Delim('.'), Token::Ident(k)] = c else { return None };
+                    self.put_name(".", k);
+                }
+                self.env.stage = Stage::TransitionPart;
+                out.push(Simple::Never);
+            }
+            "highlight" | "picker" | "scroll-button" | "cue"
                 if !args.is_empty() =>
             {
                 self.env.stage = Stage::Pseudo;

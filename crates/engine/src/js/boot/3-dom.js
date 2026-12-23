@@ -492,14 +492,11 @@ fill(Element, {
   requestFullscreen(options) { return enterFullscreen(this); }, webkitRequestFullscreen() { enterFullscreen(this).catch(() => {}); }, webkitRequestFullScreen() { enterFullscreen(this).catch(() => {}); },
   requestPointerLock() { return Promise.reject(error('NotSupportedError', 'Not supported.')); },
   setPointerCapture() {}, releasePointerCapture() {}, hasPointerCapture() { return false; },
-  computedStyleMap() {
-    const s = global.getComputedStyle(this);
-    const typed = (v) => { const m = /^(-?[\d.]+(?:e-?\d+)?)([a-z%]*)$/i.exec(v); return m ? new CSSUnitValue(m[1], m[2] === '%' ? 'percent' : m[2] || 'number') : new CSSKeywordValue(v); };
-    return { get: (n) => { const v = s.getPropertyValue(n); return v === '' ? undefined : typed(v); }, has: (n) => s.getPropertyValue(n) !== '', getAll: (n) => [typed(s.getPropertyValue(n))] };
-  },
+  computedStyleMap() { return computedMap(this); },
   get currentCSSZoom() { return 1; },
 });
 for (const n of ['HTMLObjectElement']) if (cls(n)) fill(cls(n), { get contentDocument() { return null; }, get contentWindow() { return null; }, getSVGDocument() { return null; } });
+for (const n of ['HTMLElement', 'SVGElement', 'MathMLElement']) if (cls(n)) fill(cls(n), { get attributeStyleMap() { return declaredMap(this); } });
 fill(cls('HTMLScriptElement'), {});
 extend(cls('HTMLScriptElement'), { supports(type) { return ['classic', 'module', 'importmap'].includes(`${type}`); } });
 for (const [n, tag, set] of [['Image', 'img', (e, [w, h]) => { if (w !== undefined) e.width = w; if (h !== undefined) e.height = h; }],

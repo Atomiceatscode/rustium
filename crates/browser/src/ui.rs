@@ -894,14 +894,8 @@ impl App {
             if let Some((cursor, link)) = self.with_page(self.active, |p| p.mouse_move(x, y, keys)) {
                 self.over_page = true;
                 icon = match cursor {
-                    Cursor::Pointer => CursorIcon::Pointer,
-                    Cursor::Text => CursorIcon::Text,
-                    Cursor::Move => CursorIcon::Move,
-                    Cursor::NotAllowed => CursorIcon::NotAllowed,
-                    Cursor::Wait => CursorIcon::Wait,
-                    Cursor::Crosshair => CursorIcon::Crosshair,
-                    Cursor::Grab => CursorIcon::Grab,
-                    _ => CursorIcon::Default,
+                    Cursor::Auto => CursorIcon::Default,
+                    c => c.keyword().parse().unwrap_or(CursorIcon::Default),
                 };
                 status = link;
                 self.pump(self.active);

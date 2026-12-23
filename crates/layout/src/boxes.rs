@@ -1174,7 +1174,7 @@ pub fn is_collapsible(c: char) -> bool {
 }
 
 pub fn preserves_space(s: &ComputedStyle) -> bool {
-    matches!(s.text.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces)
+    s.text.white_space.keeps_spaces()
 }
 
 #[cfg(test)]

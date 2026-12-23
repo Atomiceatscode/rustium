@@ -46,6 +46,10 @@ impl Space {
         (v[0], v[1], v[2]) = (t * x * x + c, t * x * y + s * z, t * x * z - s * y);
         (v[4], v[5], v[6]) = (t * x * y - s * z, t * y * y + c, t * y * z + s * x);
         (v[8], v[9], v[10]) = (t * x * z + s * y, t * y * z - s * x, t * z * z + c);
+        // A turn in the plane stays there.
+        if x == 0.0 && y == 0.0 {
+            (v[0], v[5], v[10]) = (c, c, 1.0);
+        }
         m
     }
     /// Applies `inner` first, then `self`.

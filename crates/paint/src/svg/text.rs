@@ -4,7 +4,7 @@
 use super::{href, keyword, length, numbers, Line, Outline, Renderer, MAX_DEPTH};
 use super::refs::Mode;
 use crate::canvas::{Matrix, Rect};
-use rustium_css::style::{ComputedStyle, SvgPaint, DecorationLines, Display, WhiteSpace};
+use rustium_css::style::{ComputedStyle, SvgPaint, DecorationLines, Display};
 use rustium_dom::{Element, NodeData, NodeId};
 use rustium_layout::ShapedText;
 use std::rc::Rc;
@@ -373,7 +373,7 @@ fn place(runs: &mut [Run], all: &Characters, squeeze: f32) {
 }
 
 fn collapses(s: &ComputedStyle) -> bool {
-    matches!(s.text.white_space, WhiteSpace::Normal | WhiteSpace::Nowrap | WhiteSpace::PreLine)
+    !s.text.white_space.keeps_spaces()
 }
 
 /// A list of lengths, with percentages and font-relative units.

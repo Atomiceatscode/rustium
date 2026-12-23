@@ -1126,6 +1126,18 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
             true
         }
         "font-weight" => text!(font_weight),
+        "font-style" => {
+            let turn = |s: &ComputedStyle| match s.raw("font-style").map(|v| &v[..]) {
+                None if s.text.italic => None,
+                None => Some(0.0),
+                Some(v) => Some(v.iter().find_map(|t| if let Token::Dimension(d, _) = t { Some(*d) } else { None }).unwrap_or(14.0)),
+            };
+            let Some((p, q)) = turn(a).zip(turn(b)) else { return false };
+            let v = (p * x + q * y).clamp(-90.0, 90.0);
+            out.text_mut().italic = v != 0.0;
+            out.set_raw("font-style", (v != 0.0).then(|| crate::tokenizer::tokenize(&format!("oblique {}deg", cssom::num(v))).into()));
+            true
+        }
         "font-stretch" => {
             let v = a.text.font_options.stretch * x + b.text.font_options.stretch * y;
             let mut o = (*out.text.font_options).clone();
@@ -1252,8 +1264,9 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
         "mask-size" => set!(mask.size),
         "text-decoration-color" => maybe!(text_decoration_color),
         "vertical-align" => match (&a.vertical_align, &b.vertical_align) {
-            (VerticalAlign::Length(p), VerticalAlign::Length(q)) => {
-                out.vertical_align = p.blend(q, x, y).map_or(VerticalAlign::Baseline, VerticalAlign::Length);
+            (VerticalAlign::Length(_) | VerticalAlign::Baseline, VerticalAlign::Length(_) | VerticalAlign::Baseline) => {
+                let of = |v: &VerticalAlign| if let VerticalAlign::Length(l) = v { l.clone() } else { crate::Lp::ZERO };
+                out.vertical_align = of(&a.vertical_align).blend(&of(&b.vertical_align), x, y).map_or(VerticalAlign::Baseline, VerticalAlign::Length);
                 true
             }
             _ => false,
@@ -1267,8 +1280,36 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
             if p.is_none() && q.is_none() {
                 return true;
             }
-            initial = crate::tokenizer::tokenize(i.initial).into();
+            let own_color = n.ends_with("-color") && i.initial == "rgb(0, 0, 0)" && !matches!(n, "flood-color" | "stop-color");
+            initial = crate::tokenizer::tokenize(if own_color { "currentcolor" } else { i.initial }).into();
             let (p, q) = (p.unwrap_or(&initial), q.unwrap_or(&initial));
+            if n.contains("-rule-") && (n.ends_with("-width") || n.ends_with("-color")) {
+                let v = blend_rules(p, q, |p, q| {
+                    if n.ends_with("-width") {
+                        let of = |t: &[Token]| if let [Token::Dimension(v, _)] = t { Some(*v) } else { None };
+                        let v = (of(p)? * x + of(q)? * y).max(0.0);
+                        // Lines take whole pixels.
+                        return Some(vec![Token::Dimension(if v > 0.0 { (v + 1e-3).floor().max(1.0) } else { 0.0 }, "px".into())]);
+                    }
+                    let of = |t: &[Token], c: Color| Cur::new(t, Units::default()).color().map(|v| v.unwrap_or(c));
+                    of(p, now.0)?.blend(&of(q, now.1)?, x, y).map(|v| crate::tokenizer::tokenize(&cssom::color(v)))
+                });
+                return v.is_some_and(|v| {
+                    out.set_raw(i.name, Some(v.into()));
+                    true
+                });
+            }
+            if n.contains("rule-inset") && p.len() == 1 && q.len() == 1 && std::mem::discriminant(&p[0]) != std::mem::discriminant(&q[0]) || p.len() != q.len() && n.contains("rule-inset") {
+                let of = |t: &[Token]| {
+                    let mut c = Cur::new(t, Units::default());
+                    c.lp().filter(|_| c.done())
+                };
+                let v = of(p).zip(of(q)).and_then(|(p, q)| p.blend(&q, x, y));
+                return v.is_some_and(|v| {
+                    out.set_raw(i.name, Some(crate::tokenizer::tokenize(&cssom::lp(&v)).into()));
+                    true
+                });
+            }
             if n.ends_with("-color") {
                 let of = |t: &Rc<[Token]>, c: Color| Cur::new(t, Units::default()).color().map(|v| v.unwrap_or(c));
                 let v = of(p, now.0).zip(of(q, now.1)).and_then(|(p, q)| p.blend(&q, x, y));
@@ -1300,6 +1341,58 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
             }
         }
     }
+}
+
+/// Mixes two lists of what the lines in gaps look like. Counted repetitions are written out; the parts before, inside
+/// and after `repeat(auto, …)` belong together.
+fn blend_rules(p: &[Token], q: &[Token], mix: impl Fn(&[Token], &[Token]) -> Option<Vec<Token>>) -> Option<Vec<Token>> {
+    type Parts = (Vec<Vec<Token>>, Option<Vec<Vec<Token>>>, Vec<Vec<Token>>);
+    fn parts(t: &[Token]) -> Parts {
+        let mut out: Parts = Default::default();
+        for t in cssom::commas(t) {
+            let t = crate::parser::trim(t);
+            let mut add = vec![t.to_vec()];
+            if let [Token::Function(f), inner @ .., Token::CloseParen] = t {
+                if f.eq_ignore_ascii_case("repeat") {
+                    let l = cssom::commas(inner);
+                    let own: Vec<Vec<Token>> = l[1..].iter().map(|t| crate::parser::trim(t).to_vec()).collect();
+                    if let [Token::Number(n)] = crate::parser::trim(l[0]) {
+                        add = own.iter().cycle().take(own.len() * (*n as usize).min(1000)).cloned().collect();
+                    } else {
+                        out.1 = Some(own);
+                        continue;
+                    }
+                }
+            }
+            if out.1.is_some() { &mut out.2 } else { &mut out.0 }.extend(add);
+        }
+        out
+    }
+    let (a, b) = (parts(p), parts(q));
+    let even = |a: &[Vec<Token>], b: &[Vec<Token>]| -> Option<Vec<Vec<Token>>> {
+        let (n, m) = (a.len(), b.len());
+        if n == 0 || m == 0 {
+            return (n == m).then(Vec::new);
+        }
+        let count = (1..=m).map(|k| k * n).find(|k| k % m == 0)?;
+        (0..count).map(|k| mix(&a[k % n], &b[k % m])).collect()
+    };
+    let comma = |l: Vec<Vec<Token>>| l.join(&[Token::Comma, Token::Whitespace][..]);
+    let (auto_a, auto_b) = match (a.1, b.1) {
+        (None, None) => return Some(comma(even(&a.0, &b.0)?)),
+        (Some(a), Some(b)) => (a, b),
+        _ => return None,
+    };
+    if a.0.len() != b.0.len() || a.2.len() != b.2.len() {
+        return None;
+    }
+    let mut out = even(&a.0, &b.0)?;
+    let mut auto = vec![Token::Function("repeat".into()), Token::Ident("auto".into()), Token::Comma, Token::Whitespace];
+    auto.extend(comma(even(&auto_a, &auto_b)?));
+    auto.push(Token::CloseParen);
+    out.push(auto);
+    out.extend(even(&a.2, &b.2)?);
+    Some(comma(out))
 }
 
 /// Whether two styles differ in a property.

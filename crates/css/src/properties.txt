@@ -87,7 +87,7 @@ break-inside=auto
 buffered-rendering=auto
 caption-side=top
 caret-animation=auto
-caret-color=rgb(0, 0, 0)
+caret-color=auto
 caret-shape=auto
 clear=none
 clip=auto
@@ -167,6 +167,7 @@ font-size=16px
 font-size-adjust=none
 font-stretch=100%
 font-style=normal
+font-synthesis-position=auto
 font-synthesis-small-caps=auto
 font-synthesis-style=auto
 font-synthesis-weight=auto
@@ -528,7 +529,7 @@ flex>flex-grow,flex-shrink,flex-basis
 flex-flow>flex-direction,flex-wrap
 font-variant>font-variant-ligatures,font-variant-caps,font-variant-alternates,font-variant-numeric,font-variant-east-asian,font-variant-position,font-variant-emoji
 font>font-style,font-variant-ligatures,font-variant-caps,font-variant-numeric,font-variant-east-asian,font-variant-alternates,font-variant-position,font-variant-emoji,font-weight,font-stretch,font-size,line-height,font-family,font-optical-sizing,font-size-adjust,font-kerning,font-feature-settings,font-variation-settings,font-language-override
-font-synthesis>font-synthesis-weight,font-synthesis-style,font-synthesis-small-caps
+font-synthesis>font-synthesis-weight,font-synthesis-style,font-synthesis-small-caps,font-synthesis-position
 gap>row-gap,column-gap
 grid>grid-template-rows,grid-template-columns,grid-template-areas,grid-auto-flow,grid-auto-rows,grid-auto-columns
 grid-area>grid-row-start,grid-column-start,grid-row-end,grid-column-end
@@ -547,7 +548,7 @@ margin>margin-top,margin-right,margin-bottom,margin-left
 margin-block>margin-block-start,margin-block-end
 margin-inline>margin-inline-start,margin-inline-end
 marker>marker-start,marker-mid,marker-end
-mask>mask-image,-webkit-mask-position-x,-webkit-mask-position-y,mask-size,mask-repeat,mask-origin,mask-clip,mask-composite,mask-mode
+mask>mask-image,mask-position,mask-size,mask-repeat,mask-origin,mask-clip,mask-composite,mask-mode
 offset>offset-position,offset-path,offset-distance,offset-rotate,offset-anchor
 outline>outline-width,outline-style,outline-color
 overflow>overflow-x,overflow-y
@@ -591,6 +592,7 @@ scroll-padding-inline>scroll-padding-inline-start,scroll-padding-inline-end
 scroll-timeline>scroll-timeline-name,scroll-timeline-axis
 size~
 text-box>text-box-trim,text-box-edge
+text-decoration>text-decoration-line,text-decoration-thickness,text-decoration-style,text-decoration-color
 text-emphasis>text-emphasis-style,text-emphasis-color
 text-wrap>text-wrap-mode,text-wrap-style
 timeline-trigger>timeline-trigger-name,timeline-trigger-source,timeline-trigger-activation-range-start,timeline-trigger-activation-range-end,timeline-trigger-active-range-start,timeline-trigger-active-range-end
@@ -670,7 +672,7 @@ view-timeline>view-timeline-name,view-timeline-axis,view-timeline-inset
 -webkit-margin-before>margin-block-start
 -webkit-margin-end>margin-inline-end
 -webkit-margin-start>margin-inline-start
--webkit-mask>mask-image,-webkit-mask-position-x,-webkit-mask-position-y,mask-size,mask-repeat,mask-origin,mask-clip,mask-composite,mask-mode
+-webkit-mask>mask-image,mask-position,mask-size,mask-repeat,mask-origin,mask-clip,mask-composite,mask-mode
 -webkit-mask-clip>mask-clip
 -webkit-mask-composite>mask-composite
 -webkit-mask-image>mask-image

@@ -410,6 +410,16 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
     const NATIVES: &[M] = &[
         M::Fn("getComputedStyle", 1, get_computed_style),
         M::Fn("supports", 1, supports),
+        M::Fn("isShorthand", 1, |vm, _, args| Ok(Value::Bool(cssom::is_shorthand(&text(vm, args, 0)?)))),
+        // A computed value, where `getComputedStyle` may show the used one.
+        M::Fn("computedValue", 2, |vm, _, args| {
+            let Some(n) = as_node(vm, arg(args, 0)) else { return Ok(Value::Null) };
+            let name = text(vm, args, 1)?;
+            let core = core(vm);
+            let Some(s) = style_of(core, n, None) else { return string(vm, "") };
+            let v = cssom::computed(&s, &name, None, &|| cssom::transform_text(&s.transform));
+            string(vm, v)
+        }),
         M::Fn("cssEscape", 1, |vm, _, args| {
             let s = text(vm, args, 0)?;
             string(vm, cssom::escape(&s))

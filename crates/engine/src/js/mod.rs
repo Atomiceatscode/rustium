@@ -684,6 +684,7 @@ const BOOT: &str = concat!(
     include_str!("boot/1-streams.js"),
     include_str!("boot/1-fetch.js"),
     include_str!("boot/1-trusted.js"),
+    include_str!("boot/2-typed.js"),
     include_str!("boot/2-window.js"),
     include_str!("boot/2-performance.js"),
     include_str!("boot/2-transfer.js"),

@@ -1318,7 +1318,7 @@ impl Stylist {
                     return;
                 }
             }
-            if value.and_then(|v| apply(s, &d.name, trim(&v), ctx)).is_none() {
+            if value.and_then(|v| apply(s, &d.name, &crate::grammar::arrange(&d.name, trim(&v))?, ctx)).is_none() {
                 // Invalid at computed-value time behaves as `unset`.
                 apply(s, &d.name, &[Token::Ident("unset".into())], ctx);
             }

@@ -104,7 +104,10 @@ keywords! {
                 BlockCenter = "-webkit-center" | "-moz-center", BlockRight = "-webkit-right" }
     TextTransform { None = "none", Uppercase = "uppercase", Lowercase = "lowercase", Capitalize = "capitalize" }
     WhiteSpace { Normal = "normal", Pre = "pre", Nowrap = "nowrap", PreWrap = "pre-wrap", PreLine = "pre-line",
-                 BreakSpaces = "break-spaces" }
+                 BreakSpaces = "break-spaces", LinesNowrap = "preserve-breaks nowrap",
+                 BreakSpacesNowrap = "break-spaces nowrap" }
+    /// `text-wrap-style`.
+    WrapStyle { Auto = "auto", Balance = "balance", Stable = "stable", Pretty = "pretty" }
     OverflowWrap { Normal = "normal", BreakWord = "break-word", Anywhere = "anywhere" }
     WordBreak { Normal = "normal", BreakAll = "break-all", KeepAll = "keep-all" }
     UnicodeBidi { Normal = "normal", Embed = "embed", Isolate = "isolate" | "-webkit-isolate",
@@ -119,8 +122,50 @@ keywords! {
     ObjectFit { Fill = "fill", Contain = "contain", Cover = "cover", None = "none", ScaleDown = "scale-down" }
     /// How an image fills its area along one axis.
     Repeat { Repeat = "repeat", No = "no-repeat", Space = "space", Round = "round" }
-    Cursor { Auto = "auto", Default = "default", Pointer = "pointer", Text = "text", Move = "move",
-             NotAllowed = "not-allowed", Wait = "wait", Crosshair = "crosshair", Grab = "grab" | "grabbing" }
+    Cursor { Auto = "auto", Default = "default", Pointer = "pointer" | "hand", Text = "text", Move = "move",
+             NotAllowed = "not-allowed", Wait = "wait", Crosshair = "crosshair", Grab = "grab" | "-webkit-grab",
+             Grabbing = "grabbing" | "-webkit-grabbing", None = "none", ContextMenu = "context-menu", Help = "help",
+             Progress = "progress", Cell = "cell", VerticalText = "vertical-text", Alias = "alias", Copy = "copy",
+             NoDrop = "no-drop", E = "e-resize", N = "n-resize", Ne = "ne-resize", Nw = "nw-resize", S = "s-resize",
+             Se = "se-resize", Sw = "sw-resize", W = "w-resize", Ew = "ew-resize", Ns = "ns-resize", Nesw = "nesw-resize",
+             Nwse = "nwse-resize", Col = "col-resize", Row = "row-resize", AllScroll = "all-scroll",
+             ZoomIn = "zoom-in" | "-webkit-zoom-in", ZoomOut = "zoom-out" | "-webkit-zoom-out" }
+}
+
+impl WhiteSpace {
+    /// Its two halves: what happens to spaces, and whether lines stay whole.
+    pub fn parts(self) -> (&'static str, bool) {
+        match self {
+            WhiteSpace::Normal => ("collapse", false),
+            WhiteSpace::Nowrap => ("collapse", true),
+            WhiteSpace::PreWrap => ("preserve", false),
+            WhiteSpace::Pre => ("preserve", true),
+            WhiteSpace::PreLine => ("preserve-breaks", false),
+            WhiteSpace::LinesNowrap => ("preserve-breaks", true),
+            WhiteSpace::BreakSpaces => ("break-spaces", false),
+            WhiteSpace::BreakSpacesNowrap => ("break-spaces", true),
+        }
+    }
+    pub fn of(collapse: &str, nowrap: bool) -> WhiteSpace {
+        match (collapse, nowrap) {
+            ("preserve" | "preserve-spaces", false) => WhiteSpace::PreWrap,
+            ("preserve" | "preserve-spaces", true) => WhiteSpace::Pre,
+            ("preserve-breaks", false) => WhiteSpace::PreLine,
+            ("preserve-breaks", true) => WhiteSpace::LinesNowrap,
+            ("break-spaces", false) => WhiteSpace::BreakSpaces,
+            ("break-spaces", true) => WhiteSpace::BreakSpacesNowrap,
+            (_, false) => WhiteSpace::Normal,
+            (_, true) => WhiteSpace::Nowrap,
+        }
+    }
+    /// Whether spaces and lines stay as they are.
+    pub fn keeps_spaces(self) -> bool {
+        matches!(self.parts().0, "preserve" | "break-spaces")
+    }
+    /// Whether only the ends of lines stay.
+    pub fn keeps_lines(self) -> bool {
+        self.parts().0 == "preserve-breaks"
+    }
 }
 
 /// The value of an alignment property.
@@ -420,8 +465,8 @@ pub struct TextStyle {
     pub word_break: WordBreak,
     /// Soft hyphens allow breaks.
     pub hyphens: bool,
-    /// `text-wrap: balance`.
-    pub balance: bool,
+    /// `text-wrap-style`.
+    pub wrap_style: WrapStyle,
     pub tab_size: f32,
     pub rtl: bool,
     pub writing_mode: WritingMode,
@@ -744,7 +789,7 @@ impl Default for TextStyle {
             overflow_wrap: OverflowWrap::Normal,
             word_break: WordBreak::Normal,
             hyphens: true,
-            balance: false,
+            wrap_style: WrapStyle::Auto,
             tab_size: 8.0,
             rtl: false,
             writing_mode: WritingMode::HorizontalTb,
@@ -892,7 +937,7 @@ impl ComputedStyle {
         follow!(
             color font_family font_size size_origin font_weight italic
             font_options locale line_height text_transform overflow_wrap word_break
-            hyphens balance tab_size letter_spacing word_spacing shadow
+            hyphens wrap_style tab_size letter_spacing word_spacing shadow
             quotes list_style_type list_style_inside visible cursor pointer_events
             no_select caption_bottom fill stroke stroke_width stroke_part
             fill_opacity stroke_opacity fill_even_odd stroke_round_cap stroke_square_cap stroke_join

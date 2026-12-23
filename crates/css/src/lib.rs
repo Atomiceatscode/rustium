@@ -10,6 +10,7 @@ pub mod counter_style;
 mod fast;
 pub mod flow;
 pub mod gradient;
+mod grammar;
 pub mod grid;
 mod hints;
 mod instances;

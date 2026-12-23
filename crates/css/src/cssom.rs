@@ -47,7 +47,9 @@ fn table() -> &'static Table {
                     t.parents.entry(l).or_default().push(name);
                 }
             }
-            t.names.push(name);
+            if !t.infos.contains_key(name) {
+                t.names.push(name);
+            }
             t.infos.insert(name, Info { name, longhands, initial });
         }
         for p in t.parents.values_mut() {
@@ -71,9 +73,9 @@ pub fn computed_names() -> &'static [&'static str] {
 
 /// Shorthands that stay as they are in a declaration block.
 const KEPT: &[&str] = &[
-    "white-space", "border-spacing", "mask", "mask-position", "text-wrap",
-    "font-synthesis", "offset", "position-try", "text-box", "text-emphasis", "marker",
-    "animation-range", "scroll-timeline", "view-timeline", "timeline-trigger",
+    "border-spacing", "mask-position",
+    "offset", "position-try", "text-box", "text-emphasis", "marker",
+    "scroll-timeline", "view-timeline", "timeline-trigger",
 ];
 
 /// The property that another name stands for.
@@ -110,7 +112,13 @@ pub fn accepts(name: &str, value: &[Token]) -> bool {
     }) {
         return false;
     }
-    supports(name, value) || (info(name).is_some() && !is_known(canonical(name)) && plausible(name, value))
+    let Some(value) = &crate::grammar::arrange(name, value) else { return false };
+    supports(name, value) || (info(name).is_some() && !is_known(canonical(name)) && fits(name, value))
+}
+
+/// Whether a value is one for a property that has no field in the computed style.
+pub(crate) fn fits(name: &str, value: &[Token]) -> bool {
+    is_wide(value) || crate::grammar::check(name, value).unwrap_or_else(|| plausible(name, value))
 }
 
 /// A rough check for properties that have no effect here.
@@ -191,16 +199,6 @@ pub(crate) fn plausible(name: &str, value: &[Token]) -> bool {
             let back = slash.is_none_or(|k| w.len() == k + 2 && plausible("column-height", w[k + 1]));
             (1..=2).contains(&front.len()) && sound && back
         }
-        "column-rule-width" => match value {
-            [Token::Function(_), ..] => gives(value, "px"),
-            [_] => matches!(ident(value).as_str(), "thin" | "medium" | "thick") || Cur::new(value, Units::default()).length().is_some_and(|l| l >= 0.0),
-            _ => false,
-        },
-        "column-rule-style" => value.len() == 1 && BorderStyle::from_keyword(&ident(value)).is_some(),
-        "column-rule-color" => {
-            let mut c = Cur::new(value, Units::default());
-            c.color().is_some() && c.done()
-        }
         "column-span" => matches!(ident(value).as_str(), "none" | "all") && value.len() == 1,
         "column-fill" => matches!(ident(value).as_str(), "auto" | "balance") && value.len() == 1,
         "column-wrap" => matches!(ident(value).as_str(), "auto" | "wrap" | "nowrap") && value.len() == 1,
@@ -269,7 +267,7 @@ pub fn is_reserved(s: &str) -> bool {
     ["none", "default"].iter().any(|w| s.eq_ignore_ascii_case(w)) || is_wide(&[Token::Ident(s.into())])
 }
 
-fn is_wide(value: &[Token]) -> bool {
+pub(crate) fn is_wide(value: &[Token]) -> bool {
     matches!(value, [Token::Ident(k)] if ["initial", "inherit", "unset", "revert", "revert-layer", "revert-rule"].iter().any(|w| k.eq_ignore_ascii_case(w)))
 }
 
@@ -399,6 +397,7 @@ impl Block {
             };
         }
         let name = canonical(name);
+        let Some(value) = &crate::grammar::arrange(name, value) else { return false };
         if !accepts(name, value) {
             return false;
         }
@@ -582,7 +581,7 @@ fn words(t: &[Token]) -> Vec<&[Token]> {
     }
     out
 }
-fn commas(t: &[Token]) -> Vec<&[Token]> {
+pub(crate) fn commas(t: &[Token]) -> Vec<&[Token]> {
     crate::selector::split_commas(t)
 }
 
@@ -680,6 +679,7 @@ pub fn expand(name: &str, value: &[Token]) -> Vec<(&'static str, String)> {
             vec![(i.longhands[0], a), (i.longhands[1], b)]
         }
         "flex" => {
+            let is_number = |t: &[Token]| matches!(t, [Token::Number(_)]) || gives(t, "");
             let (mut grow, mut shrink, mut basis) = (None, None, None);
             match ident(value).as_str() {
                 "none" => return flex(i, "0", "0", "auto"),
@@ -688,8 +688,8 @@ pub fn expand(name: &str, value: &[Token]) -> Vec<(&'static str, String)> {
             }
             for t in &w {
                 match t {
-                    [Token::Number(n)] if grow.is_none() => grow = Some(num(*n)),
-                    [Token::Number(n)] if shrink.is_none() && basis.is_none() => shrink = Some(num(*n)),
+                    t if grow.is_none() && is_number(t) => grow = Some(serialize("flex-grow", t)),
+                    t if shrink.is_none() && basis.is_none() && is_number(t) => shrink = Some(serialize("flex-shrink", t)),
                     t => basis = Some(serialize("flex-basis", t)),
                 }
             }
@@ -824,6 +824,95 @@ pub fn expand(name: &str, value: &[Token]) -> Vec<(&'static str, String)> {
             }
             out
         }
+        "column-rule" | "row-rule" | "rule" => {
+            // Each longhand has a list of the same shape.
+            let mut out = [Vec::new(), Vec::new(), Vec::new()];
+            let sort = |t: &[Token]| {
+                let mut v = ["medium", "none", "currentcolor"].map(str::to_string);
+                for t in words(t) {
+                    if BorderStyle::from_keyword(&ident(t)).is_some() {
+                        v[1] = ident(t);
+                    } else if is_color(t) {
+                        v[2] = serialize("color", t);
+                    } else {
+                        v[0] = serialize("column-rule-width", t);
+                    }
+                }
+                v
+            };
+            for t in commas(value) {
+                match trim(t) {
+                    [Token::Function(f), inner @ .., Token::CloseParen] if f.eq_ignore_ascii_case("repeat") => {
+                        let l = commas(inner);
+                        let times = token_text(trim(l[0]));
+                        let rows: Vec<_> = l[1..].iter().map(|t| sort(t)).collect();
+                        for (k, o) in out.iter_mut().enumerate() {
+                            let l: Vec<&str> = rows.iter().map(|r| r[k].as_str()).collect();
+                            o.push(format!("repeat({times}, {})", l.join(", ")));
+                        }
+                    }
+                    t => out.iter_mut().zip(sort(t)).for_each(|(o, v)| o.push(v)),
+                }
+            }
+            i.longhands.iter().zip(out.iter().cycle()).map(|(l, v)| (*l, v.join(", "))).collect()
+        }
+        _ if name.starts_with("rule-") && !name.contains("inset") => all(&serialize(i.longhands[0], value)),
+        _ if name.contains("rule-inset") => {
+            let mut halves = w.split(|t| matches!(t, [Token::Delim('/')]));
+            let first = halves.next().unwrap_or_default();
+            let second = halves.next().unwrap_or(first);
+            let pick = |l: &str| {
+                let half = if l.contains("-junction-") { second } else { first };
+                let at = if l.ends_with("-end") { half.len().saturating_sub(1) } else { 0 };
+                half.get(at).map(|t| serialize(l, t)).unwrap_or_default()
+            };
+            i.longhands.iter().map(|l| (*l, pick(l))).collect()
+        }
+        "animation-range" => layers(i, value, |w| {
+            // Each end is `normal`, a length, or the name of a range with a length.
+            let mut ends: Vec<(String, bool)> = Vec::new();
+            for t in w {
+                let v = serialize("animation-range-start", t);
+                let named = !matches!(ident(t).as_str(), "" | "normal");
+                match ends.last_mut() {
+                    Some((last, open)) if *open && !named && v != "normal" => {
+                        *last += &format!(" {v}");
+                        *open = false;
+                    }
+                    _ => ends.push((v, named)),
+                }
+            }
+            let mut ends = ends.into_iter().map(|e| e.0);
+            let start = ends.next().unwrap_or("normal".into());
+            let own = start.split(' ').next().filter(|k| k.starts_with(|c: char| c.is_ascii_alphabetic()) && !k.contains('(')).unwrap_or("normal");
+            let end = ends.next().unwrap_or(own.to_string());
+            let short = |v: &str, usual: &str| v.strip_suffix(usual).filter(|k| !k.is_empty()).unwrap_or(v).to_string();
+            vec![Some(short(&start, " 0%")), Some(short(&end, " 100%"))]
+        }),
+        "mask" => {
+            let layers: Option<Vec<_>> = commas(value).into_iter().map(mask_layer).collect();
+            let Some(l) = layers else { return whole() };
+            i.longhands.iter().enumerate().map(|(k, n)| (*n, l.iter().map(|l| l[k].as_str()).collect::<Vec<_>>().join(", "))).collect()
+        }
+        "font-synthesis" => {
+            let has = |k: &str| w.iter().any(|t| ident(t) == k);
+            let of = |k: &str| if has(k) { "auto" } else { "none" }.to_string();
+            let style = if has("oblique-only") { "oblique-only".into() } else { of("style") };
+            vec![(i.longhands[0], of("weight")), (i.longhands[1], style), (i.longhands[2], of("small-caps")), (i.longhands[3], of("position"))]
+        }
+        "white-space" => match crate::properties::white_space(&token_text(value)) {
+            Some((a, b)) => vec![(i.longhands[0], a.into()), (i.longhands[1], if b { "nowrap" } else { "wrap" }.into())],
+            None => whole(),
+        },
+        "text-wrap" => {
+            let mut out = vec![(i.longhands[0], "wrap".to_string()), (i.longhands[1], "auto".to_string())];
+            for t in &w {
+                let k = ident(t);
+                let at = !matches!(k.as_str(), "wrap" | "nowrap") as usize;
+                out[at].1 = k;
+            }
+            out
+        }
         "flex-flow" => {
             let mut out = all("initial");
             for t in &w {
@@ -866,10 +955,11 @@ pub fn expand(name: &str, value: &[Token]) -> Vec<(&'static str, String)> {
                 }
             }
             let of = |l: &str| match l.rsplit('-').next() {
+                _ if l.contains("image") => info(l).map_or("initial", |i| i.initial).into(),
                 Some("width") => width.clone(),
                 Some("style") => style.clone(),
                 Some("color") => color.clone(),
-                _ => "initial".into(),
+                _ => info(l).map_or("initial", |i| i.initial).into(),
             };
             i.longhands.iter().map(|l| (*l, of(l))).collect()
         }
@@ -954,9 +1044,12 @@ fn position(mut w: Vec<String>) -> Option<(String, String)> {
     Some((w.pop()?, b))
 }
 
+/// What the parts of a layer of `background` are when they are left out.
+const BACKGROUND: [&str; 9] = ["none", "0%", "0%", "auto", "repeat", "scroll", "padding-box", "border-box", "transparent"];
+
 fn expand_background(value: &[Token]) -> Vec<(&'static str, String)> {
     let i = info("background").expect("a known property");
-    let mut color = "initial".to_string();
+    let color;
     let mut out = layers(i, value, |w| {
         // image, position x, position y, size, repeat, attachment, origin, clip, color
         let mut out: Vec<Option<String>> = vec![None; 9];
@@ -989,18 +1082,120 @@ fn expand_background(value: &[Token]) -> Vec<(&'static str, String)> {
             out[2] = Some(y);
         }
         if !size.is_empty() {
+            if size.len() == 1 && !matches!(size[0].as_str(), "cover" | "contain" | "auto") {
+                size.push("auto".into());
+            }
+            size.dedup_by(|a, b| a == "auto" && b == "auto");
             out[3] = Some(size.join(" "));
         }
+        out.iter_mut().zip(BACKGROUND).take(8).for_each(|(o, d)| *o = Some(o.take().unwrap_or(d.into())));
         out
     });
     // Only the last layer has a colour.
     if let Some(c) = out.last_mut() {
-        if c.1 != "initial" {
-            color = c.1.rsplit(", rgb").next().map_or(c.1.clone(), |r| if r.len() < c.1.len() { format!("rgb{r}") } else { c.1.clone() });
-        }
+        color = match split_top(&c.1).last() {
+            Some(l) if *l != "initial" => l.to_string(),
+            _ => BACKGROUND[8].into(),
+        };
         c.1 = color;
     }
     out
+}
+
+/// What the parts of a layer of `mask` are when they are left out: the image, position, size, repetition, origin,
+/// clip, operator and mode.
+const MASK: [&str; 8] = ["none", "0% 0%", "auto", "repeat", "border-box", "border-box", "add", "match-source"];
+
+/// Takes a layer of `mask` apart.
+fn mask_layer(t: &[Token]) -> Option<[String; 8]> {
+    let mut out = MASK.map(str::to_string);
+    let mut seen = [false; 8];
+    let mut set = |k: usize, v: String| {
+        out[k] = v;
+        !std::mem::replace(&mut seen[k], true)
+    };
+    let w = words(t);
+    let (mut boxes, mut k) = (Vec::new(), 0);
+    if w.is_empty() {
+        return None;
+    }
+    let arranged = |name: &str, w: &[&[Token]]| {
+        let t: Vec<Token> = w.join(&Token::Whitespace);
+        crate::grammar::arrange(name, &t).map(|v| serialize(name, &v))
+    };
+    while k < w.len() {
+        let id = ident(w[k]);
+        let fresh = match id.as_str() {
+            "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "round" | "space" => {
+                let two = w.get(k + 1).is_some_and(|t| matches!(ident(t).as_str(), "repeat" | "no-repeat" | "round" | "space")) && !id.ends_with(['x', 'y']);
+                k += two as usize;
+                set(3, arranged("mask-repeat", &w[k - two as usize..=k])?)
+            }
+            "border-box" | "padding-box" | "content-box" | "fill-box" | "stroke-box" | "view-box" | "no-clip" => {
+                boxes.push(id);
+                true
+            }
+            "add" | "subtract" | "intersect" | "exclude" => set(6, id),
+            "alpha" | "luminance" | "match-source" => set(7, id),
+            "none" => set(0, id),
+            _ if crate::grammar::check("mask-image", w[k]) == Some(true) => set(0, serialize("mask-image", w[k])),
+            _ => {
+                let place = (1..=4.min(w.len() - k)).rev().find_map(|n| arranged("mask-position", &w[k..k + n]).map(|v| (n, v)));
+                let (n, v) = place?;
+                k += n;
+                if matches!(w.get(k), Some([Token::Delim('/')])) {
+                    let size = (1..=2.min(w.len() - k - 1)).rev().find_map(|n| arranged("mask-size", &w[k + 1..k + 1 + n]).map(|v| (n, v)));
+                    let (n, v) = size?;
+                    k += n + 1;
+                    set(2, v);
+                }
+                k -= 1;
+                set(1, v)
+            }
+        };
+        if !fresh {
+            return None;
+        }
+        k += 1;
+    }
+    match &boxes[..] {
+        [] => {}
+        [a] if a == "no-clip" => out[5] = a.clone(),
+        [a] => (out[4], out[5]) = (a.clone(), a.clone()),
+        [a, b] if a == "no-clip" && b != "no-clip" => (out[4], out[5]) = (b.clone(), a.clone()),
+        [a, b] if a != "no-clip" => (out[4], out[5]) = (a.clone(), b.clone()),
+        _ => return None,
+    }
+    // A size with the usual height only has a width.
+    Some(out)
+}
+
+/// Writes a layer of `mask`, without what is usual.
+fn mask_text(l: &[String; 8]) -> String {
+    let own = |k: usize| l[k] != MASK[k];
+    let mut out: Vec<&str> = Vec::new();
+    out.extend(own(0).then_some(l[0].as_str()));
+    if own(1) || own(2) {
+        out.push(&l[1]);
+    }
+    if own(2) {
+        out.extend(["/", &l[2]]);
+    }
+    out.extend(own(3).then_some(l[3].as_str()));
+    if l[4] == l[5] {
+        out.extend(own(4).then_some(l[4].as_str()));
+    } else {
+        out.extend((own(4) || l[5] != "no-clip").then_some(l[4].as_str()));
+        out.push(&l[5]);
+    }
+    out.extend(own(6).then_some(l[6].as_str()));
+    out.extend(own(7).then_some(l[7].as_str()));
+    if out.is_empty() { "none".into() } else { out.join(" ") }
+}
+
+/// A `mask` in its usual form, if it is valid.
+pub(crate) fn mask(value: &[Token]) -> Option<String> {
+    commas(value).into_iter().map(|t| Some(mask_text(&mask_layer(t)?))).collect::<Option<Vec<_>>>().map(|l| l.join(", "))
 }
 
 fn expand_font(i: &'static Info, value: &[Token], w: &[&[Token]]) -> Vec<(&'static str, String)> {
@@ -1069,6 +1264,9 @@ pub fn compose(name: &str, longhands: &[&str], v: &[&str]) -> String {
             if a == b { four(&a) } else { format!("{} / {}", four(&a), four(&b)) }
         }
         "border" | "border-block" | "border-inline" => {
+            if longhands.iter().zip(v).any(|(l, x)| l.contains("image") && *x != "initial" && info(l).is_some_and(|i| i.initial != *x)) {
+                return String::new();
+            }
             let of = |end: &str| -> Option<&str> {
                 let mut all = longhands.iter().zip(v).filter(|(l, _)| l.ends_with(end) && !l.contains("image"));
                 let first = all.next()?.1;
@@ -1089,23 +1287,38 @@ pub fn compose(name: &str, longhands: &[&str], v: &[&str]) -> String {
             for k in 0..count {
                 let at = |c: usize| {
                     let x = columns[c].get(k % columns[c].len().max(1)).copied().unwrap_or("initial");
-                    if x == "initial" { "" } else { x }
+                    if x == "initial" || x == BACKGROUND[c] || c == 8 && x == "rgba(0, 0, 0, 0)" { "" } else { x }
                 };
                 let mut s: Vec<String> = vec![at(0).into()];
-                let position = [at(1), at(2)].join(" ").trim().to_string();
-                let has_size = !at(3).is_empty() && at(3) != "auto";
-                s.push(if has_size && position.is_empty() { "0% 0%".into() } else { position });
+                let has_size = !at(3).is_empty();
+                if has_size || !at(1).is_empty() || !at(2).is_empty() {
+                    // An offset from an edge needs one on both sides.
+                    let or = |c: usize| if at(c).is_empty() { "0%" } else { at(c) };
+                    let (x, y) = (or(1), or(2));
+                    let edges = |s: &str| s.contains(' ') && !s.starts_with("calc(");
+                    let is_edge = |s: &str| matches!(s, "left" | "right" | "top" | "bottom" | "center");
+                    let (x, y) = match (edges(x), edges(y)) {
+                        (true, false) if !is_edge(y) => (x.to_string(), format!("top {y}")),
+                        (false, true) if !is_edge(x) => (format!("left {x}"), y.to_string()),
+                        _ => (x.to_string(), y.to_string()),
+                    };
+                    s.push(format!("{x} {y}"));
+                }
                 if has_size {
                     s.push(format!("/ {}", at(3)));
                 }
-                s.extend([4, 5, 6].map(|c| at(c).to_string()));
-                if at(7) != at(6) {
-                    s.push(at(7).into());
+                s.extend([4, 5].map(|c| at(c).to_string()));
+                let area = |c: usize| if at(c).is_empty() { BACKGROUND[c] } else { at(c) };
+                if area(6) == area(7) {
+                    s.push(area(6).into());
+                } else if !at(6).is_empty() || !at(7).is_empty() {
+                    s.extend([area(6).to_string(), area(7).to_string()]);
                 }
-                if k + 1 == count && columns[8][0] != "initial" {
+                if k + 1 == count && !at(8).is_empty() {
                     s.push(v[8].into());
                 }
-                out.push(s.into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" "));
+                let s = s.into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" ");
+                out.push(if s.is_empty() { "none".into() } else { s });
             }
             out.join(", ")
         }
@@ -1150,6 +1363,50 @@ pub fn compose(name: &str, longhands: &[&str], v: &[&str]) -> String {
             a.iter().zip(&b).map(|(a, b)| format!("{} {}", of(a), of(b))).collect::<Vec<_>>().join(", ")
         }
         "flex" => v.join(" "),
+        "font-synthesis" => {
+            let on = |k: usize| matches!(v[k], "auto" | "initial");
+            let mut l: Vec<&str> = on(0).then_some("weight").into_iter().collect();
+            l.extend(if v[1] == "oblique-only" { Some("oblique-only") } else { on(1).then_some("style") });
+            l.extend(on(2).then_some("small-caps"));
+            l.extend(on(3).then_some("position"));
+            if l.is_empty() { "none".into() } else { l.join(" ") }
+        }
+        "mask" => {
+            let columns: Vec<Vec<&str>> = v.iter().map(|x| split_top(x)).collect();
+            let count = columns[0].len();
+            let layer = |k: usize| std::array::from_fn(|c| match columns[c][k % columns[c].len()] {
+                "initial" => MASK[c].to_string(),
+                "0px 0px" if c == 1 => MASK[c].to_string(),
+                x => x.to_string(),
+            });
+            if columns.iter().any(|c| c.len() > count) {
+                return String::new();
+            }
+            (0..count).map(|k| mask_text(&layer(k))).collect::<Vec<_>>().join(", ")
+        }
+        "animation-range" => {
+            let (a, b) = (split_top(v[0]), split_top(v[1]));
+            let count = a.len().max(b.len());
+            let one = |k: usize| {
+                let of = |s: &str| if s == "initial" { "normal".to_string() } else { s.to_string() };
+                let (a, b) = (of(a[k % a.len()]), of(b[k % b.len()]));
+                let own = a.split(' ').next().filter(|k| k.starts_with(|c: char| c.is_ascii_alphabetic()) && !k.contains('(')).unwrap_or("normal");
+                if b == own || own == "normal" && b == "100%" { a } else { format!("{a} {b}") }
+            };
+            (0..count).map(one).collect::<Vec<_>>().join(", ")
+        }
+        "white-space" => {
+            let nowrap = v[1] == "nowrap";
+            if matches!(v[0], "collapse" | "initial" | "preserve" | "preserve-breaks" | "break-spaces") {
+                return WhiteSpace::of(v[0], nowrap).keyword().into();
+            }
+            if nowrap { format!("{} nowrap", v[0]) } else { v[0].into() }
+        }
+        "text-wrap" => match (v[0], v[1]) {
+            (a, "auto" | "initial") => if a == "initial" { "wrap" } else { a }.into(),
+            ("wrap" | "initial", b) => b.into(),
+            (a, b) => format!("{a} {b}"),
+        },
         "font-variant" => {
             let own: Vec<&str> = v.iter().copied().filter(|x| !matches!(*x, "normal" | "initial")).collect();
             match own[..] {
@@ -1187,7 +1444,59 @@ pub fn compose(name: &str, longhands: &[&str], v: &[&str]) -> String {
             }
         }
         "container" => if matches!(v[1], "normal" | "initial") { v[0].to_string() } else { format!("{} / {}", if v[0] == "initial" { "none" } else { v[0] }, v[1]) },
-        "list-style" | "text-decoration" | "outline" | "column-rule" | "flex-flow" => {
+        "column-rule" | "row-rule" | "rule" => {
+            if v.len() == 6 && v[..3] != v[3..] {
+                return String::new();
+            }
+            let usual = ["medium", "none", "currentcolor"];
+            let join = |row: [&str; 3]| {
+                let own: Vec<&str> = row.into_iter().zip(usual).filter(|(x, d)| x != d && *x != "initial").map(|x| x.0).collect();
+                if own.is_empty() { "medium".to_string() } else { own.join(" ") }
+            };
+            let columns = [split_top(v[0]), split_top(v[1]), split_top(v[2])];
+            if columns.iter().any(|c| c.len() != columns[0].len()) {
+                return String::new();
+            }
+            let mut out = Vec::new();
+            for k in 0..columns[0].len() {
+                let row = [columns[0][k], columns[1][k], columns[2][k]];
+                let inner = row.map(|x| x.strip_prefix("repeat(").and_then(|x| x.strip_suffix(')')).map(split_top));
+                out.push(match inner {
+                    [None, None, None] => join(row),
+                    [Some(a), Some(b), Some(c)] if a.len() == b.len() && a.len() == c.len() && a[0] == b[0] && a[0] == c[0] => {
+                        let l: Vec<String> = (1..a.len()).map(|i| join([a[i], b[i], c[i]])).collect();
+                        format!("repeat({}, {})", a[0], l.join(", "))
+                    }
+                    _ => return String::new(),
+                });
+            }
+            out.join(", ")
+        }
+        n if n.contains("rule-inset") => {
+            // The edges and the crossings, for columns and for rows.
+            let all = |end: &str| -> Option<&str> {
+                let mut l = longhands.iter().zip(v).filter(|(l, _)| l.ends_with(end)).map(|x| *x.1);
+                let first = l.next()?;
+                l.all(|x| x == first).then_some(first)
+            };
+            let same = v.iter().all(|x| *x == v[0]);
+            if same {
+                return v[0].into();
+            }
+            let pair = |part: &str| Some(format!("{} {}", all(&format!("-{part}-start"))?, all(&format!("-{part}-end"))?));
+            let text = if n.ends_with("-start") || n.ends_with("-end") {
+                None
+            } else if n.ends_with("-cap") {
+                pair("cap")
+            } else if n.ends_with("-junction") {
+                pair("junction")
+            } else {
+                pair("cap").zip(pair("junction")).map(|(a, b)| format!("{a} / {b}"))
+            };
+            text.unwrap_or_default()
+        }
+        n if n.starts_with("rule-") => if v[0] == v[1] { v[0].into() } else { String::new() },
+        "list-style" | "text-decoration" | "outline" | "flex-flow" => {
             let skip = |l: &str, x: &str| x == "initial" || (name != "outline" && info(l).is_some_and(|i| i.initial == x));
             let r: Vec<&str> = longhands.iter().zip(v).filter(|(l, x)| !skip(l, x)).map(|x| *x.1).collect();
             if r.is_empty() { v[0].to_string() } else { r.join(" ") }
@@ -1337,6 +1646,27 @@ pub fn serialize(name: &str, value: &[Token]) -> String {
     }
     text(trim(value), takes_length(name), !has_names(name), false)
 }
+/// Whether a property stands for others.
+pub fn is_shorthand(name: &str) -> bool {
+    name == "all" || crate::properties::longhands_of(&name.to_ascii_lowercase()).is_some()
+}
+/// A list of transforms as the functions that make it.
+pub fn transform_text(l: &[Transform]) -> String {
+    let join = |v: &[f32]| v.iter().map(|v| num(*v)).collect::<Vec<_>>().join(", ");
+    let one = |t: &Transform| match t {
+        Transform::Translate(x, y) => format!("translate({}, {})", lp(x), lp(y)),
+        Transform::Scale(x, y) => format!("scale({})", join(&[*x, *y])),
+        Transform::Rotate(a) => format!("rotate({}deg)", num(*a)),
+        Transform::Matrix(m) => format!("matrix({})", join(m)),
+        Transform::Translate3(x, y, z) => format!("translate3d({}, {}, {})", lp(x), lp(y), px(*z)),
+        Transform::Scale3(v) => format!("scale3d({})", join(v)),
+        Transform::Rotate3([x, y, z, a]) => format!("rotate3d({}, {}deg)", join(&[*x, *y, *z]), num(*a)),
+        Transform::Matrix3(m) => format!("matrix3d({})", join(m)),
+        Transform::Perspective(d) => format!("perspective({})", d.map_or("none".into(), px)),
+        Transform::Mix(..) => String::new(),
+    };
+    list(l, "none", one).replace("), ", ") ")
+}
 /// Any tokens as text.
 pub fn token_text(value: &[Token]) -> String {
     text(trim(value), false, false, true)
@@ -1368,7 +1698,9 @@ fn text(t: &[Token], lengths: bool, lower: bool, raw: bool) -> String {
                         continue;
                     }
                 }
-                out += f;
+                const SPELLED: [&str; 6] =
+                    ["translateX", "translateY", "translateZ", "rotateX", "rotateY", "rotateZ"];
+                out += SPELLED.iter().find(|s| !raw && f.eq_ignore_ascii_case(s)).copied().unwrap_or(f);
                 out.push('(');
                 depth.push(f.to_ascii_lowercase());
             }
@@ -1718,9 +2050,11 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
             VerticalAlign::TextBottom => "text-bottom".into(),
             VerticalAlign::Sub => "sub".into(),
             VerticalAlign::Super => "super".into(),
+            VerticalAlign::Length(l) if *l == crate::Lp::ZERO => "baseline".into(),
             VerticalAlign::Length(l) => lp(l),
         },
         "unicode-bidi" => s.unicode_bidi.keyword().into(),
+        "text-decoration-line" if s.raw("text-decoration-line").is_some() => s.raw("text-decoration-line").map(|v| token_text(v)).unwrap_or_default(),
         "text-decoration-line" => {
             let d = s.text_decoration;
             let l: Vec<&str> = [(d.underline, "underline"), (d.overline, "overline"), (d.line_through, "line-through")]
@@ -1756,7 +2090,9 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
                     ContentItem::Url(u) => format!("url({})", quoted(u)),
                 })
                 .collect::<Vec<_>>()
-                .join(" "),
+                .join(" ")
+                // What it says to those who do not see it.
+                + &s.raw("content").and_then(|v| v.iter().position(|t| *t == Token::Delim('/')).map(|k| format!(" / {}", serialize("content", trim(&v[k + 1..]))))).unwrap_or_default(),
         },
         "counter-reset" => counters(&s.counter_reset),
         "counter-increment" => counters(&s.counter_increment),
@@ -1801,6 +2137,7 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
         }
         "font-size" => px(t.font_size),
         "font-weight" => t.font_weight.to_string(),
+        "font-style" if s.raw("font-style").is_some() => s.raw("font-style").map(|v| token_text(v)).unwrap_or_default(),
         "font-style" => if t.italic { "italic" } else { "normal" }.into(),
         "font-stretch" => num(t.font_options.stretch) + "%",
         "font-variant-caps" => match t.font_options.small_caps {
@@ -1819,19 +2156,9 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
         "text-indent" => lp(&t.text_indent),
         "text-transform" => t.text_transform.keyword().into(),
         "white-space" => t.white_space.keyword().into(),
-        "white-space-collapse" => match t.white_space {
-            WhiteSpace::Normal | WhiteSpace::Nowrap => "collapse",
-            WhiteSpace::Pre | WhiteSpace::PreWrap => "preserve",
-            WhiteSpace::PreLine => "preserve-breaks",
-            WhiteSpace::BreakSpaces => "break-spaces",
-        }
-        .into(),
-        "text-wrap-mode" => match t.white_space {
-            WhiteSpace::Nowrap | WhiteSpace::Pre => "nowrap",
-            _ => "wrap",
-        }
-        .into(),
-        "text-wrap-style" => if t.balance { "balance" } else { "auto" }.into(),
+        "white-space-collapse" => t.white_space.parts().0.into(),
+        "text-wrap-mode" => if t.white_space.parts().1 { "nowrap" } else { "wrap" }.into(),
+        "text-wrap-style" => t.wrap_style.keyword().into(),
         "overflow-wrap" => t.overflow_wrap.keyword().into(),
         "word-break" => t.word_break.keyword().into(),
         "hyphens" => if t.hyphens { "manual" } else { "none" }.into(),
@@ -1842,7 +2169,7 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
         "color-scheme" => if t.dark { "dark" } else { "normal" }.into(),
         "list-style-type" => list_style(&t.list_style_type),
         "list-style-position" => if t.list_style_inside { "inside" } else { "outside" }.into(),
-        "cursor" => t.cursor.keyword().into(),
+        "cursor" => s.raw("cursor").map_or_else(|| t.cursor.keyword().into(), |v| serialize("cursor", v)),
         "pointer-events" => t.pointer_events.keyword().into(),
         "border-collapse" => if t.border_collapse { "collapse" } else { "separate" }.into(),
         "border-spacing" if t.border_spacing.0 == t.border_spacing.1 => px(t.border_spacing.0),
@@ -1876,6 +2203,7 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
                     let v = &refs;
                     format!("{} {} {} {} {} {} / {} {} {}", v[8], v[0], v[4], v[5], v[1], v[2], v[3], v[6], v[7])
                 }
+                "text-decoration" if refs[3] == color(current) => compose(name, &i.longhands, &[refs[0], refs[1], refs[2], "initial"]),
                 "outline" | "border" => compose(name, &i.longhands, &refs),
                 "font" => {
                     let get = |l: &str| i.longhands.iter().position(|x| *x == l).map_or("", |k| refs[k]);
@@ -1885,6 +2213,8 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
                     }
                     o.extend((get("font-weight") != "400").then(|| get("font-weight").to_string()));
                     let lh = get("line-height");
+                    let widths = [("50%", "ultra-condensed"), ("62.5%", "extra-condensed"), ("75%", "condensed"), ("87.5%", "semi-condensed"), ("112.5%", "semi-expanded"), ("125%", "expanded"), ("150%", "extra-expanded"), ("200%", "ultra-expanded")];
+                    o.extend(widths.iter().find(|w| w.0 == get("font-stretch")).map(|w| w.1.to_string()));
                     o.push(get("font-size").to_string() + &if lh == "normal" { String::new() } else { format!(" / {lh}") });
                     o.push(get("font-family").to_string());
                     o.join(" ")
@@ -1898,6 +2228,7 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
             Some(v) if matches!(&v[..], [Token::Ident(k)] if k.eq_ignore_ascii_case("currentcolor")) => color(current),
             Some(v) => serialize(i.name, v),
             None if i.name.ends_with("-color") && i.initial == "rgb(0, 0, 0)" && !matches!(i.name, "flood-color" | "stop-color") => color(current),
+            None if i.name == "caret-color" => color(current),
             None => i.initial.into(),
         },
     };
@@ -1942,7 +2273,7 @@ mod tests {
         assert_eq!(b.get("transform"), "none");
         b.set("background", "red", false);
         assert_eq!((b.get("background-color"), b.get("background")), ("red".into(), "red".into()));
-        assert_eq!(b.get("background-image"), "initial");
+        assert_eq!(b.get("background-image"), "none");
     }
 
     #[test]

@@ -13,9 +13,11 @@ use std::rc::Rc;
 pub type Raw = Rc<Vec<(&'static str, Rc<[Token]>)>>;
 
 const INHERITED: &[&str] = &[
+    "font-feature-settings", "font-style", "font-variant-alternates", "font-variant-east-asian",
+    "font-variant-ligatures", "font-variant-numeric", "font-variant-position",
     "caret-animation", "caret-color", "caret-shape", "clip-rule", "color-interpolation", "color-interpolation-filters",
-    "color-rendering", "dominant-baseline", "dynamic-range-limit", "empty-cells", "font-language-override",
-    "font-optical-sizing", "font-palette", "font-size-adjust", "font-synthesis-small-caps", "font-synthesis-style",
+    "color-rendering", "cursor", "dominant-baseline", "dynamic-range-limit", "empty-cells", "font-language-override",
+    "font-optical-sizing", "font-palette", "font-size-adjust", "font-synthesis-position", "font-synthesis-small-caps", "font-synthesis-style",
     "font-synthesis-weight", "font-variant-emoji", "forced-color-adjust", "hyphenate-character",
     "hyphenate-limit-chars", "image-orientation", "image-rendering", "interactivity", "interpolate-size", "line-break",
     "list-style-image", "marker-end", "marker-mid", "marker-start", "math-depth", "math-shift", "math-style",
@@ -102,7 +104,7 @@ pub fn store(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCont
         }
         return Some(());
     }
-    if !cssom::plausible(i.name, value) {
+    if !cssom::fits(i.name, value) {
         return None;
     }
     if let Some(v) = crate::effects::settle(i.name, value, units_for(s, name, value, ctx), Some(s.text.color)) {
@@ -116,9 +118,36 @@ pub fn store(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCont
         return Some(());
     }
     let value = settle(s, i.name, value, ctx);
+    let place = matches!(i.name, "object-position").then(|| {
+        let mut c = Cur::new(&value, units_for(s, name, &value, ctx));
+        crate::properties::position(&mut c).filter(|_| c.done())
+    });
+    let value = match place.flatten() {
+        Some((x, y)) => tokenize(&format!("{} {}", cssom::lp(&x), cssom::lp(&y))).into(),
+        None => value,
+    };
     let initial = cssom::token_text(&value) == i.initial;
     s.set_raw(i.name, Some(value).filter(|_| !initial));
     Some(())
+}
+
+/// Replaces the parts of a list, which can have `repeat()`.
+fn each(value: &[Token], with: &dyn Fn(&[Token]) -> Option<Vec<Token>>) -> Rc<[Token]> {
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i < value.len() {
+        let end = if value[i].closer().is_some() { crate::parser::block_end(value, i) + 1 } else { i + 1 }.min(value.len());
+        match (&value[i], with(&value[i..end])) {
+            (_, Some(t)) => out.extend(t),
+            (Token::Function(f), _) if f.eq_ignore_ascii_case("repeat") => {
+                out.push(value[i].clone());
+                out.extend_from_slice(&each(&value[i + 1..end - 1], with));
+                out.push(Token::CloseParen);
+            }
+            _ => out.extend_from_slice(&value[i..end]),
+        }
+        i = end;
+    }
+    out.into()
 }
 
 /// Makes lengths absolute, and colours plain.
@@ -141,14 +170,21 @@ fn settle(s: &ComputedStyle, name: &str, value: &[Token], ctx: &ApplyContext) ->
         });
         return times.collect();
     }
-    if name == "column-rule-width" {
-        let px = |v| [Token::Dimension(v, "px".into())].into();
-        match value {
-            [Token::Ident(k)] if k.eq_ignore_ascii_case("thin") => return px(1.0),
-            [Token::Ident(k)] if k.eq_ignore_ascii_case("medium") => return px(3.0),
-            [Token::Ident(k)] if k.eq_ignore_ascii_case("thick") => return px(5.0),
-            _ => {}
-        }
+    if matches!(name, "column-rule-width" | "row-rule-width") {
+        let units = units_for(s, name, value, ctx);
+        return each(value, &|t| {
+            Some(match t {
+                [Token::Ident(k)] if k.eq_ignore_ascii_case("thin") => 1.0,
+                [Token::Ident(k)] if k.eq_ignore_ascii_case("medium") => 3.0,
+                [Token::Ident(k)] if k.eq_ignore_ascii_case("thick") => 5.0,
+                // Lines take whole pixels.
+                _ => match Cur::new(t, units).length()? {
+                    v if v > 0.0 => (v + 1e-3).floor().max(1.0),
+                    _ => 0.0,
+                },
+            })
+            .map(|px| vec![Token::Dimension(px, "px".into())])
+        });
     }
     let relative = |t: &Token| matches!(t, Token::Dimension(..) | Token::Function(_));
     let color = name.ends_with("-color");
@@ -161,7 +197,11 @@ fn settle(s: &ComputedStyle, name: &str, value: &[Token], ctx: &ApplyContext) ->
         if let Some(Some(v)) = c.color().filter(|_| c.done()) {
             return tokenize(&cssom::color(v)).into();
         }
-        return value.into();
+        return each(value, &|t| {
+            let mut c = Cur::new(t, units);
+            let color = c.color().filter(|_| c.done())??;
+            Some(tokenize(&cssom::color(color)))
+        });
     }
     if matches!(value.first(), Some(Token::Function(f)) if crate::math::is_math(f)) {
         let mut c = Cur::new(value, units);
@@ -182,9 +222,15 @@ fn settle(s: &ComputedStyle, name: &str, value: &[Token], ctx: &ApplyContext) ->
         .collect()
 }
 
-/// The longhands of shorthands that are common enough to take apart once,
+/// Drops declarations that are not valid and gives the longhands of shorthands that are common enough to take apart once,
 /// when a style sheet is read.
 pub fn take_apart(d: Declaration) -> Vec<Declaration> {
+    let mut d = d;
+    match crate::grammar::arrange(&d.name, &d.value) {
+        Some(std::borrow::Cow::Owned(v)) if v[..] != d.value[..] => d.value = v.into(),
+        Some(_) => {}
+        None => return Vec::new(),
+    }
     let motion = matches!(&*d.name, "transition" | "animation" | "-webkit-transition" | "-webkit-animation");
     if !motion || crate::substitute::is_pending(&d.value) {
         return vec![d];
