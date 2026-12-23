@@ -266,6 +266,9 @@ pub fn to_int32(n: f64) -> i32 {
     if i as f64 == n {
         return i;
     }
+    if n.abs() < 9e18 {
+        return n as i64 as i32;
+    }
     if !n.is_finite() {
         return 0;
     }

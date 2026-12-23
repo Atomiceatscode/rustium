@@ -152,7 +152,64 @@ impl Vm {
     pub(crate) fn typed_has(&self, o: ObjId, i: f64) -> bool {
         i.trunc() == i && !(i == 0.0 && i.is_sign_negative()) && i >= 0.0 && i < self.typed_len(o) as f64
     }
+    /// The buffer's bytes, the type and the place of an element, if the array
+    /// has a fixed length and its buffer too.
+    #[inline(always)]
+    fn typed_place(&self, o: ObjId, i: usize) -> Option<(ObjId, ElemType, usize)> {
+        let Kind::TypedArray(t) = &self.heap[o].kind else { return None };
+        (i < t.len?).then(|| (t.buffer, t.ty, t.offset + i * t.ty.size()))
+    }
+    /// Stores a number in the usual case. False if it takes more than that.
+    #[inline]
+    pub(crate) fn typed_store(&mut self, o: ObjId, i: usize, v: f64) -> bool {
+        let Some((buffer, ty, at)) = self.typed_place(o, i) else { return false };
+        let Kind::Buffer(b) = &mut self.heap[buffer].kind else { return false };
+        let (None, Some(data)) = (b.max, &mut b.data) else { return false };
+        let int = crate::number::to_int32;
+        macro_rules! put {
+            ($v:expr) => {{
+                let raw = $v.to_le_bytes();
+                match data.get_mut(at..at + raw.len()) {
+                    Some(to) => to.copy_from_slice(&raw),
+                    None => return false,
+                }
+            }};
+        }
+        match ty {
+            I8 | U8 => put!(int(v) as u8),
+            I16 | U16 => put!(int(v) as u16),
+            I32 | U32 => put!(int(v)),
+            F32 => put!(v as f32),
+            F64 => put!(v),
+            _ => return false,
+        }
+        true
+    }
+    fn typed_load(&self, o: ObjId, i: usize) -> Option<f64> {
+        let (buffer, ty, at) = self.typed_place(o, i)?;
+        let Kind::Buffer(b) = &self.heap[buffer].kind else { return None };
+        let (None, Some(data)) = (b.max, &b.data) else { return None };
+        macro_rules! get {
+            ($t:ty) => {
+                <$t>::from_le_bytes(data.get(at..at + size_of::<$t>())?.try_into().ok()?) as f64
+            };
+        }
+        Some(match ty {
+            U8 | U8Clamped => *data.get(at)? as f64,
+            I8 => get!(i8),
+            I16 => get!(i16),
+            U16 => get!(u16),
+            I32 => get!(i32),
+            U32 => get!(u32),
+            F32 => get!(f32),
+            F64 => get!(f64),
+            _ => return None,
+        })
+    }
     pub(crate) fn typed_get(&mut self, o: ObjId, i: usize) -> Option<Value> {
+        if let Some(n) = self.typed_load(o, i) {
+            return Some(Value::Num(n));
+        }
         if i >= self.typed_len(o) {
             return None;
         }

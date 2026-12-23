@@ -614,8 +614,16 @@ pub fn number_op(op: Op, x: f64, y: f64) -> f64 {
 }
 
 pub fn remainder(x: f64, y: f64) -> f64 {
-    if x > 0.0 && y > 0.0 && x < 9e15 && y < 9e15 && x.trunc() == x && y.trunc() == y {
-        return (x as u64 % y as u64) as f64;
+    let (i, j) = (x as i32, y as i32);
+    // A result of 0 for a negative number would have a sign.
+    if i > 0 && j > 0 && i as f64 == x && j as f64 == y {
+        return (i as u32 % j as u32) as f64;
+    }
+    if x > 0.0 && y > 0.0 && x < 9e15 && y < 9e15 {
+        let (i, j) = (x as i64, y as i64);
+        if i as f64 == x && j as f64 == y {
+            return (i % j) as f64;
+        }
     }
     x % y
 }

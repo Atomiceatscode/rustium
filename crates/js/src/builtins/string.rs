@@ -242,6 +242,11 @@ fn char_at(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     Ok(part(vm, s, i, i + 1.0))
 }
 fn char_code_at(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
+    if let (Value::Str(s), Value::Num(n)) = (this, arg(args, 0)) {
+        if n >= 0.0 {
+            return Ok(Value::Num(vm.heap.unit_at(s, n as usize).map_or(f64::NAN, |u| u as f64)));
+        }
+    }
     let s = this_str(vm, this, "charCodeAt")?;
     let i = vm.to_integer(arg(args, 0))?;
     if i < 0.0 || i >= s.len() as f64 {

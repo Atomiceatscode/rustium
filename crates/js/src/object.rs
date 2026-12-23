@@ -708,8 +708,9 @@ impl Vm {
                 match key {
                     PropKey::Str(a::LENGTH) => return Ok(Value::Num(self.heap.str_len(s) as f64)),
                     PropKey::Index(i) if (i as usize) < self.heap.str_len(s) => {
-                        let c = self.heap.str(s).slice(i as usize, i as usize + 1);
-                        return Ok(self.new_str(c));
+                        if let Some(u) = self.heap.unit_at(s, i as usize) {
+                            return Ok(Value::Str(self.heap.unit_str(u)));
+                        }
                     }
                     _ => {}
                 }

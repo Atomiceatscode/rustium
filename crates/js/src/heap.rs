@@ -33,9 +33,13 @@ ids!(ObjId, StrId, SymId, BigId, EnvId, ShapeId);
 
 /// The end of a chain of environments.
 pub const NO_ENV: EnvId = EnvId(u32::MAX);
+/// The parent of environments that are not in use.
+const FREE_ENV: EnvId = EnvId(u32::MAX - 1);
 
 #[derive(Clone, Copy, Debug)]
-#[repr(u8)]
+/// The tag takes a whole word, so that it is written and read in one piece:
+/// processors stall on a load that covers several recent stores.
+#[repr(u64)]
 pub enum Value {
     /// Not a JavaScript value: a hole in an array, a variable that is not
     /// initialised, or a property that is created on first use.
@@ -51,6 +55,24 @@ pub enum Value {
 }
 
 impl Value {
+    /// Copies a value as two words, for the same reason.
+    ///
+    /// # Safety
+    /// `p` must be valid for reads.
+    #[inline(always)]
+    pub(crate) unsafe fn load(p: *const Value) -> Value {
+        type Word = std::mem::MaybeUninit<u64>;
+        let p = p as *const Word;
+        // SAFETY: a value has the size and alignment of two words. The reads
+        // are volatile only to keep the compiler from joining them.
+        unsafe { std::mem::transmute::<[Word; 2], Value>([p.read_volatile(), p.add(1).read_volatile()]) }
+    }
+    /// The same from a reference.
+    #[inline(always)]
+    pub(crate) fn read(&self) -> Value {
+        // SAFETY: references are valid.
+        unsafe { Value::load(self) }
+    }
     pub fn is_undefined(self) -> bool {
         matches!(self, Value::Undefined)
     }
@@ -733,15 +755,23 @@ impl Heap {
     // ---- allocation ---------------------------------------------------
 
     pub fn new_obj(&mut self, shape: ShapeId, kind: Kind) -> ObjId {
-        let o = Object { shape, extensible: true, is_proto: false, slots: Vec::new(), elems: Elems::Dense(Vec::new()), kind };
         self.allocated += 160;
         let id = match self.free_objs.pop() {
             Some(i) => {
-                self.objs[i as usize] = o;
+                // The other fields were reset when it was freed.
+                let o = &mut self.objs[i as usize];
+                (o.shape, o.kind) = (shape, kind);
                 ObjId(i)
             }
             None => {
-                self.objs.push(o);
+                self.objs.push(Object {
+                    shape,
+                    extensible: true,
+                    is_proto: false,
+                    slots: Vec::new(),
+                    elems: Elems::Dense(Vec::new()),
+                    kind,
+                });
                 ObjId(self.objs.len() as u32 - 1)
             }
         };
@@ -786,6 +816,23 @@ impl Heap {
                 EnvId(self.envs.len() as u32 - 1)
             }
         }
+    }
+
+    /// An environment with the first `undef` of `n` variables undefined and
+    /// the others not initialised.
+    pub fn blank_env(&mut self, parent: EnvId, n: usize, undef: usize) -> EnvId {
+        let Some(i) = self.free_envs.pop() else {
+            let mut vars = vec![Value::Empty; n];
+            vars[..undef].fill(Value::Undefined);
+            return self.new_env(parent, vars);
+        };
+        self.allocated += 48 + n * 16;
+        let e = &mut self.envs[i as usize];
+        e.parent = parent;
+        e.vars.clear();
+        e.vars.resize(undef, Value::Undefined);
+        e.vars.resize(n, Value::Empty);
+        EnvId(i)
     }
 
     pub fn new_big(&mut self, b: Rc<BigInt>) -> Value {
@@ -840,6 +887,23 @@ impl Heap {
         self.allocated += s.len();
         self.strs[id.i()].data = StrData::Flat(s.clone());
         s
+    }
+
+    /// The code unit at `i` of a string.
+    #[inline]
+    pub fn unit_at(&mut self, id: StrId, i: usize) -> Option<u16> {
+        if let StrData::Flat(s) = &self.strs[id.i()].data {
+            return (i < s.len()).then(|| s.at(i));
+        }
+        let s = self.str(id);
+        (i < s.len()).then(|| s.at(i))
+    }
+    /// The string of one code unit.
+    pub fn unit_str(&mut self, u: u16) -> StrId {
+        match self.chars.get(u as usize) {
+            Some(&s) => s,
+            None => self.new_str(Str::from_units(&[u])),
+        }
     }
 
     pub fn concat(&mut self, a: StrId, b: StrId) -> Option<StrId> {
@@ -957,7 +1021,11 @@ impl Heap {
                 }
             }
             Value::Str(s) => {
-                let mut todo = vec![s];
+                if std::mem::replace(&mut m.strs[s.i()], true) {
+                    return;
+                }
+                let StrData::Rope(a, b, _) = self.strs[s.i()].data else { return };
+                let mut todo = vec![a, b];
                 while let Some(s) = todo.pop() {
                     if !std::mem::replace(&mut m.strs[s.i()], true) {
                         if let StrData::Rope(a, b, _) = self.strs[s.i()].data {
@@ -999,7 +1067,9 @@ impl Heap {
     }
 
     fn trace_kind(&self, k: &Kind, m: &mut Marks, gray: &mut Vec<ObjId>) {
+        // Allocates nothing for the common kinds with a single environment.
         let mut envs: Vec<EnvId> = Vec::new();
+        let mut first = NO_ENV;
         let mut one = |v: Value| self.mark(v, m, gray);
         match k {
             Kind::Closure(c) => {
@@ -1008,7 +1078,7 @@ impl Heap {
                     one(f.init.into());
                     one(f.key);
                 }
-                envs.push(c.env);
+                first = c.env;
             }
             Kind::Native(n) => n.data.iter().for_each(|&v| one(v)),
             Kind::Bound { target, this, args } => {
@@ -1071,7 +1141,7 @@ impl Heap {
             Kind::Intl(i) => one(i.bound),
             Kind::Platform(h) | Kind::Host(h) => h.data.iter().for_each(|d| d.trace(&mut one)),
             Kind::TypedArray(t) | Kind::DataView(t) => one(Value::Obj(t.buffer)),
-            Kind::Arguments { env, .. } | Kind::Import { env, .. } => envs.push(*env),
+            Kind::Arguments { env, .. } | Kind::Import { env, .. } => first = *env,
             Kind::Accessor { get, set } => {
                 one(*get);
                 one(*set);
@@ -1083,6 +1153,7 @@ impl Heap {
             }
             _ => {}
         }
+        self.mark_env(first, m, gray);
         for e in envs {
             self.mark_env(e, m, gray);
         }
@@ -1177,9 +1248,18 @@ impl Heap {
                 }
             } else if !matches!(o.kind, Kind::Free) {
                 o.kind = Kind::Free;
-                o.slots = Vec::new();
-                o.elems = Elems::Dense(Vec::new());
-                o.shape = ShapeId(0);
+                // Small buffers serve the next object, which saves a trip to
+                // the system's allocator.
+                if o.slots.capacity() <= 8 {
+                    o.slots.clear();
+                } else {
+                    o.slots = Vec::new();
+                }
+                match &mut o.elems {
+                    Elems::Dense(v) if v.capacity() == 0 => {}
+                    e => *e = Elems::Dense(Vec::new()),
+                }
+                (o.shape, o.extensible, o.is_proto) = (ShapeId(0), true, false);
                 self.free_objs.push(i as u32);
             }
         }
@@ -1197,8 +1277,11 @@ impl Heap {
         for (i, e) in self.envs.iter_mut().enumerate() {
             if m.envs[i] {
                 live += 48 + e.vars.len() * 16;
-            } else if e.vars.capacity() > 0 || e.parent != NO_ENV {
-                (e.vars, e.parent) = (Vec::new(), NO_ENV);
+            } else if e.parent != FREE_ENV {
+                if e.vars.capacity() > 8 {
+                    e.vars = Vec::new();
+                }
+                e.parent = FREE_ENV;
                 self.free_envs.push(i as u32);
             }
         }
