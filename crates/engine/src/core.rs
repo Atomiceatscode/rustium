@@ -1946,7 +1946,7 @@ impl Core {
         // Blocks inside an inline element belong to its area, along with the
         // rest of the line they interrupt.
         let is_inline = |n: NodeId| {
-            self.styles.get(n).is_some_and(|s| s.display == rustium_css::style::Display::Inline)
+            self.styles.get(n).is_some_and(|s| s.display.is_inline_box())
         };
         let order: Vec<NodeId> = self.doc.descendants(self.doc.page).collect();
         let mut wide = std::collections::HashSet::new();

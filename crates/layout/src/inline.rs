@@ -36,12 +36,17 @@ enum Kind {
     Abs(BoxId),
     /// A list marker shape inside the text.
     Marker(Rc<Marker>, Shape),
+    /// Around some text with an annotation, whose box it is.
+    Ruby(BoxId),
+    RubyEnd(BoxId, Rc<Fragment>),
     /// A forced break.
     Break,
 }
 
 #[derive(Clone)]
 enum Flat {
+    Ruby(BoxId),
+    RubyEnd(BoxId),
     Marker(Rc<Marker>, Shape),
     Open(BoxId),
     Close(BoxId),
@@ -93,9 +98,52 @@ impl Flattener {
         self.items.push(i);
     }
 
+    /// Text with annotations: each belongs to what is between it and the one before.
+    fn add_ruby(&mut self, tree: &BoxTree, id: BoxId) {
+        let kids = &tree.get(id).children;
+        let note = |c: BoxId| {
+            let b = tree.get(c);
+            b.style.display == Display::RubyText && !b.style.is_floating() && !b.style.is_out_of_flow()
+        };
+        let mut from = 0;
+        for (i, &c) in kids.iter().enumerate() {
+            if !note(c) {
+                continue;
+            }
+            let spaced = std::mem::replace(&mut self.after_space, true);
+            let start = self.text.len();
+            self.item(Flat::Ruby(c));
+            self.add_boxes(tree, &kids[from..i]);
+            // A space at the end is not a part of it.
+            if self.after_space && self.text.len() > start {
+                if let Some(Flat::Text(_, _, end)) = self.items.last_mut() {
+                    if *end == self.text.len() && self.text.ends_with(' ') {
+                        *end -= 1;
+                        self.text.pop();
+                        self.origin.truncate(self.text.len());
+                    }
+                }
+                self.after_space = false;
+            }
+            if self.text.len() == start {
+                self.after_space = spaced;
+            }
+            self.item(Flat::RubyEnd(c));
+            from = i + 1;
+        }
+        // Spaces after the last annotation do not count, either.
+        let blank = |&c: &BoxId| matches!(&tree.get(c).kind, BoxKind::Text(t) if t.chars().all(is_collapsible));
+        if from == 0 || !kids[from..].iter().all(blank) {
+            self.add_boxes(tree, &kids[from..]);
+        }
+    }
+
     fn add_children(&mut self, tree: &BoxTree, id: BoxId) {
-        let parent = tree.get(id);
-        for &c in &parent.children {
+        self.add_boxes(tree, &tree.get(id).children);
+    }
+
+    fn add_boxes(&mut self, tree: &BoxTree, boxes: &[BoxId]) {
+        for &c in boxes {
             let b = tree.get(c);
             match &b.kind {
                 BoxKind::Text(t) => self.add_text(c, t, &b.style, b.start),
@@ -107,7 +155,11 @@ impl Flattener {
                     let (start, end) = controls(&b.style);
                     self.text.push_str(start);
                     self.within.push(start);
-                    self.add_children(tree, c);
+                    if b.style.display == Display::Ruby {
+                        self.add_ruby(tree, c);
+                    } else {
+                        self.add_children(tree, c);
+                    }
                     self.within.pop();
                     self.text.push_str(end);
                     self.item(Flat::Close(c));
@@ -214,6 +266,7 @@ struct OpenBox {
     id: BoxId,
     fragment: Fragment,
     edges: Edges,
+    baseline: f32,
 }
 
 /// Vertical position of an inline box while a line is being measured.
@@ -340,6 +393,7 @@ impl Layouter<'_> {
                 _ => {}
             }
             let joins = match item {
+                Flat::Ruby(_) | Flat::RubyEnd(_) => false,
                 Flat::Open(c) | Flat::Close(c) => {
                     let e = self.edges(*c, 0.0);
                     let side = if matches!(item, Flat::Open(_)) { LEFT } else { RIGHT };
@@ -365,6 +419,11 @@ impl Layouter<'_> {
                 Flat::Open(c) => out.push(plain(Kind::Open(c))),
                 Flat::Close(c) => out.push(plain(Kind::Close(c))),
                 Flat::Float(c) => out.push(plain(Kind::Float(c))),
+                Flat::Ruby(c) => out.push(plain(Kind::Ruby(c))),
+                Flat::RubyEnd(c) => {
+                    let end = plain(Kind::RubyEnd(c, Rc::new(Fragment::new(tree.get(c).style.clone(), None, 0.0, 0.0))));
+                    self.close_ruby(c, end, &mut out);
+                }
                 Flat::Abs(c) => out.push(plain(Kind::Abs(c))),
                 Flat::Break => out.push(plain(Kind::Break)),
                 Flat::Marker(m, s) => {
@@ -555,7 +614,7 @@ impl Layouter<'_> {
                     let w = e.margin[side] + e.bp(side);
                     (w, w)
                 }
-                Kind::Text(..) | Kind::Marker(..) => (s.width, s.width),
+                Kind::Text(..) | Kind::Marker(..) | Kind::Ruby(_) | Kind::RubyEnd(..) => (s.width, s.width),
                 Kind::Atomic(b) => self.outer_intrinsic(b),
                 Kind::Float(b) => {
                     let (lo, hi) = self.outer_intrinsic(b);
@@ -594,6 +653,10 @@ impl Layouter<'_> {
         let mut first = self.tree.get(id).first_line.clone().map(|f| (std::mem::replace(&mut segs, self.segments(f.container)), f));
         let style = &self.tree.get(first.as_ref().map_or(id, |f| f.1.container)).style;
         let mut out = Contents::default();
+        let around = self.decorations.clone();
+        self.fit_decorations(style);
+        let mut starts = Vec::new();
+        let mut beside = (0.0, 0.0);
         // Atomic boxes, laid out when first reached.
         let mut atoms: HashMap<usize, Fragment> = HashMap::new();
         // Inline boxes that continue from the previous line.
@@ -610,7 +673,9 @@ impl Layouter<'_> {
             let mut content = false;
             let mut forced = false;
             let mut last_break: Option<usize> = None;
-            let mut x = indent;
+            // Some boxes start again on every line, and end there.
+            let (before, after) = open.iter().map(|&b| self.repeated_edges(b, cw)).fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
+            let (mut x, mut room) = (indent + before, after);
             let mut i = pos;
             let mut band = flow.floats.band(flow.y + y, strut, flow.x, flow.x + cw);
             let end = loop {
@@ -619,10 +684,12 @@ impl Layouter<'_> {
                     Kind::Open(b) => {
                         let (e, side) = (self.edges(b, cw), self.side(b, true));
                         x += e.margin[side] + e.bp(side);
+                        room += self.repeated_edges(b, cw).1;
                     }
                     Kind::Close(b) => {
                         let (e, side) = (self.edges(b, cw), self.side(b, false));
                         x += e.margin[side] + e.bp(side);
+                        room -= self.repeated_edges(b, cw).1;
                         if last_break == Some(i) {
                             last_break = Some(i + 1);
                         }
@@ -648,7 +715,8 @@ impl Layouter<'_> {
                             }
                         }
                     }
-                    Kind::Text(..) | Kind::Atomic(_) | Kind::Marker(..) => {
+                    Kind::Ruby(_) => x += s.width,
+                    Kind::Text(..) | Kind::Atomic(_) | Kind::Marker(..) | Kind::RubyEnd(..) => {
                         let w = match s.kind {
                             Kind::Atomic(b) => {
                                 let e = self.edges(b, cw);
@@ -660,7 +728,7 @@ impl Layouter<'_> {
                             _ => s.width,
                         };
                         let avail = (band.1 - band.0).min(measure);
-                        if x + w > avail + 0.01 {
+                        if x + w + room > avail + 0.01 {
                             if let Some(b) = last_break {
                                 break b;
                             }
@@ -669,7 +737,7 @@ impl Layouter<'_> {
                                 if let Some(n) = flow.floats.next_edge(flow.y + y) {
                                     y = n - flow.y;
                                     band = flow.floats.band(flow.y + y, strut, flow.x, flow.x + cw);
-                                    (x, i, content) = (indent, pos, false);
+                                    (x, room, i, content) = (indent + before, after, pos, false);
                                     continue;
                                 }
                             }
@@ -727,16 +795,18 @@ impl Layouter<'_> {
             if !last && !forced {
                 self.add_hyphen(&mut segs, pos, end);
             }
-            let h = self.build_line(
+            starts.push(out.children.len());
+            let (h, now) = self.build_line(
                 first.as_ref().map_or(id, |f| f.1.container),
                 &segs[pos..end],
                 pos,
-                LineSpace { x: band.0 - flow.x, y, width: band.1 - band.0, indent, cw, ch, justify: !(forced || last), clamped },
+                LineSpace { beside, x: band.0 - flow.x, y, width: band.1 - band.0, indent, cw, ch, justify: !(forced || last), clamped },
                 &mut open,
                 &mut atoms,
                 &mut out,
             );
             if h > 0.0 {
+                beside = now;
                 if self.in_columns {
                     lines.push(y);
                 }
@@ -760,7 +830,9 @@ impl Layouter<'_> {
                 }
             }
         }
-        out.height = y;
+        out.height = y + beside.0;
+        crate::decor::inset_lines(&mut out.children, &starts, &self.decorations, style.text.rtl);
+        self.decorations = around;
         if std::mem::take(&mut self.sliced) {
             let mut widths = HashMap::new();
             join_pieces(&mut out.children, &mut widths, true);
@@ -928,8 +1000,8 @@ impl Layouter<'_> {
         open: &mut Vec<BoxId>,
         atoms: &mut HashMap<usize, Fragment>,
         out: &mut Contents,
-    ) -> f32 {
-        let LineSpace { cw, ch, y, .. } = space;
+    ) -> (f32, (f32, f32)) {
+        let LineSpace { cw, ch, mut y, .. } = space;
         // Preserved spaces at the end of a line go the way of the paragraph,
         // so they may have to be apart from the word before them.
         let apart = line.iter().rposition(|s| matches!(s.kind, Kind::Text(..) | Kind::Atomic(_))).filter(|&i| {
@@ -973,7 +1045,18 @@ impl Layouter<'_> {
         let mut boxes: Vec<(BoxId, Level)> = open.iter().copied().zip(levels[1..].iter().copied()).collect();
         let mut empty = true;
         let mut used = space.indent;
+        for &b in open.iter() {
+            let edges = self.repeated_edges(b, cw);
+            used += edges.0 + edges.1;
+        }
         let mut gaps = 0;
+        // Annotations being gone through: the first segment, and what they go around.
+        let mut notes: Vec<(usize, f32, f32)> = Vec::new();
+        // What is on the line, by group: the text and what is beside it.
+        let mut inked: Vec<(usize, f32, f32)> = Vec::new();
+        let mut noted: Vec<(usize, f32, f32)> = Vec::new();
+        // How far emphasis marks are from their text.
+        let mut lifts = vec![0.0f32; line.len()];
         for (i, s) in line.iter().enumerate() {
             let cur = levels[levels.len() - 1];
             let mut here = (cur.group, cur.baseline);
@@ -985,6 +1068,7 @@ impl Layouter<'_> {
                     let (e, side) = (self.edges(*b, cw), self.side(*b, true));
                     let w = e.margin[side] + e.bp(side);
                     used += w;
+                    used += self.repeated_edges(*b, cw).1;
                     empty &= w == 0.0;
                     let l = self.open_level(*b, cur, &mut groups);
                     levels.push(l);
@@ -994,7 +1078,7 @@ impl Layouter<'_> {
                 Kind::Close(b) => {
                     let (e, side) = (self.edges(*b, cw), self.side(*b, false));
                     let w = e.margin[side] + e.bp(side);
-                    used += w;
+                    used += w - self.repeated_edges(*b, cw).1;
                     empty &= w == 0.0;
                     levels.pop();
                 }
@@ -1005,6 +1089,15 @@ impl Layouter<'_> {
                     }
                     if let Kind::Text(b, t) = &s.kind {
                         self.include_fallbacks(*b, t, cur, &mut groups);
+                        let (above, below) = if s.width > 0.0 { self.mark_room(self.style(*b)) } else { (0.0, 0.0) };
+                        if s.width > 0.0 {
+                            let (a, b) = (cur.baseline - cur.ascent, cur.baseline + cur.descent);
+                            inked.push((cur.group, a - above, b + below));
+                            notes.iter_mut().for_each(|n| (n.1, n.2) = (n.1.min(a), n.2.max(b)));
+                        }
+                        if above + below > 0.0 {
+                            groups[cur.group].include(cur.baseline - cur.ascent - above, cur.baseline + cur.descent + below);
+                        }
                     }
                     used += s.width;
                     if !hangs(i) {
@@ -1016,7 +1109,10 @@ impl Layouter<'_> {
                     empty = false;
                     let f = &atoms[&(first_index + i)];
                     used += f.w + self.edges(*b, cw).margin_h();
+                    let h = f.h + self.edges(*b, cw).margin_v();
                     here = self.place_atomic(*b, f, cw, cur, &mut groups);
+                    inked.push((here.0, here.1, here.1 + h));
+                    notes.iter_mut().for_each(|n| (n.1, n.2) = (n.1.min(here.1), n.2.max(here.1 + h)));
                 }
                 Kind::Break => {
                     // In quirks mode a break is only as tall as text on lines
@@ -1025,6 +1121,34 @@ impl Layouter<'_> {
                         self.include_strut(cur, &mut groups);
                     }
                     empty = false;
+                }
+                Kind::Ruby(_) => {
+                    used += s.width;
+                    notes.push((i, f32::INFINITY, f32::NEG_INFINITY));
+                }
+                Kind::RubyEnd(b, f) => {
+                    empty = false;
+                    used += s.width;
+                    let (from, mut top, mut bottom) = notes.pop().unwrap_or((i, f32::INFINITY, f32::NEG_INFINITY));
+                    if top > bottom {
+                        (top, bottom) = (cur.baseline - cur.ascent, cur.baseline + cur.descent);
+                    }
+                    let (over, under) = self.note_extent(*b, f, cw);
+                    let is_over = crate::decor::notes_are_over(self.style(*b)) != (cur.over == BOTTOM);
+                    here.1 = if is_over { top - under } else { bottom + over };
+                    // Marks go outside of annotations.
+                    let mut room = (here.1 - over, here.1 + under);
+                    for j in from..i {
+                        let Kind::Text(t, _) = &line[j].kind else { continue };
+                        let marks = self.mark_room(self.style(*t));
+                        let mark = if is_over { marks.0 } else { marks.1 };
+                        if mark > 0.0 && line[j].width > 0.0 {
+                            lifts[j] += over + under;
+                            room = if is_over { (room.0.min(here.1 - over - mark), room.1) } else { (room.0, room.1.max(here.1 + under + mark)) };
+                        }
+                    }
+                    noted.push((cur.group, room.0, room.1));
+                    notes.iter_mut().for_each(|n| (n.1, n.2) = (n.1.min(room.0), n.2.max(room.1)));
                 }
                 Kind::Float(_) | Kind::Abs(_) => {}
             }
@@ -1042,6 +1166,32 @@ impl Layouter<'_> {
             }
         }
         let height = if empty { 0.0 } else { line_bottom - line_top };
+        // Annotations can be in the space between lines, but not on what is on the others.
+        let place = |g: usize| match groups[g].align {
+            VerticalAlign::Top => line_top - groups[g].top,
+            VerticalAlign::Bottom => line_bottom - groups[g].bottom,
+            _ => 0.0,
+        };
+        let reach = |all: &[(usize, f32, f32)]| {
+            all.iter().fold((0.0f32, 0.0f32), |r, &(g, a, b)| (r.0.max(line_top - a - place(g)), r.1.max(b + place(g) - line_bottom)))
+        };
+        let room = inked.iter().chain(&noted).fold((f32::INFINITY, f32::INFINITY), |r, &(g, a, b)| {
+            (r.0.min(a + place(g) - line_top), r.1.min(line_bottom - b - place(g)))
+        });
+        let finite = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+        let (mut past, mut free) = (reach(&noted), (finite(room.0), finite(room.1)));
+        if root.over == BOTTOM {
+            (past, free) = ((past.1, past.0), (free.1, free.0));
+        }
+        let (before, before_free) = space.beside;
+        let shift = match (before > 0.0, past.0 > 0.0) {
+            _ if height == 0.0 => 0.0,
+            (true, true) => before + past.0,
+            (true, false) => (before - free.0).max(0.0),
+            _ => (past.0 - before_free).max(0.0),
+        };
+        let after = (past.1, if past.1 > 0.0 { 0.0 } else { free.1 });
+        y += shift;
         let offsets: Vec<f32> = groups
             .iter()
             .map(|g| match g.align {
@@ -1089,7 +1239,10 @@ impl Layouter<'_> {
             (if rtl { space.x + dots.width } else { space.x + space.width - dots.width }, dots)
         });
         let (mut truncated, mut dotted) = (false, false);
+        // Where the text of annotations begins.
+        let mut begun: Vec<(BoxId, f32)> = Vec::new();
 
+        self.line_baseline = root.baseline + offsets[0];
         let placed = out.children.len();
         // Pass 2: fragments, nested like the inline boxes they come from.
         let mut stack: Vec<OpenBox> = Vec::new();
@@ -1124,6 +1277,7 @@ impl Layouter<'_> {
             let v = v + offsets[group];
             match &s.kind {
                 Kind::Text(b, shaped) => {
+                    self.mark_lift = lifts[i];
                     // Preserved spaces at the end of a line hang.
                     let trailing = if hangs(i) && !preserves_space(self.style(*b)) { 0.0 } else { s.space + gap_extra * s.spaces as f32 };
                     let mut w = s.width + trailing;
@@ -1170,6 +1324,28 @@ impl Layouter<'_> {
                         self.push_text(*b, &shaped, to_left, x, v, width, &mut stack, out);
                     }
                     x += w;
+                }
+                Kind::Ruby(b) | Kind::RubyEnd(b, _) => {
+                    // From right to left the end comes first.
+                    let Some(k) = begun.iter().position(|n| n.0 == *b) else {
+                        begun.push((*b, x));
+                        x += s.width;
+                        continue;
+                    };
+                    x += s.width;
+                    let (_, from) = begun.remove(k);
+                    let end = (0..line.len()).find(|&j| matches!(line[j].kind, Kind::RubyEnd(e, _) if e == *b)).unwrap_or(i);
+                    let Kind::RubyEnd(_, f) = &line[end].kind else { continue };
+                    let (group, v) = at[end];
+                    let v = v + offsets[group];
+                    let e = self.edges(*b, cw);
+                    let mut f = (**f).clone();
+                    let free = x - from - f.w - e.margin_h();
+                    let start = matches!(self.align_of(*b), RubyAlign::Start | RubyAlign::Between);
+                    let part = if !start { 0.5 } else if f.style.text.rtl { 1.0 } else { 0.0 };
+                    f.x = from + e.margin[LEFT] + free * part;
+                    f.y = v - self.note_baseline(*b, &f);
+                    attach(f, &mut stack, out, cw, ch);
                 }
                 Kind::Marker(m, shape) => {
                     let g = self.shape_metrics(*shape, &m.style);
@@ -1222,7 +1398,93 @@ impl Layouter<'_> {
             out.first_baseline.get_or_insert(baseline);
             out.last_baseline = Some(baseline);
         }
-        height
+        (height + shift, after)
+    }
+
+    /// The space that an annotation has above its baseline and below.
+    fn note_extent(&mut self, id: BoxId, f: &Fragment, cw: f32) -> (f32, f32) {
+        let e = self.edges(id, cw);
+        let (top, bottom) = if self.style(id).text.is_flipped() { (BOTTOM, TOP) } else { (TOP, BOTTOM) };
+        let (over, under) = (e.margin[top] + e.bp(top), e.margin[bottom] + e.bp(bottom));
+        if f.children.is_empty() || !is_text(f) {
+            let b = self.note_baseline(id, f);
+            return (b + e.margin[top], f.h - b + e.margin[bottom]);
+        }
+        // Only the text counts, whatever the line height.
+        let m = self.line_metrics(&self.style(id).text);
+        (m.ascent + over, m.descent + under)
+    }
+
+    fn note_baseline(&self, id: BoxId, f: &Fragment) -> f32 {
+        let _ = id;
+        f.first_baseline.unwrap_or(f.h)
+    }
+
+    fn align_of(&self, id: BoxId) -> RubyAlign {
+        let v = self.style(id).raw("ruby-align");
+        let is = |k: &str| v.is_some_and(|v| v.iter().any(|t| t.is_ident(k)));
+        match () {
+            _ if is("start") => RubyAlign::Start,
+            _ if is("center") => RubyAlign::Center,
+            _ if is("space-between") => RubyAlign::Between,
+            _ => RubyAlign::Around,
+        }
+    }
+
+    /// Lays out an annotation, and makes it and its text as wide as each other.
+    fn close_ruby(&mut self, id: BoxId, mut end: Segment, out: &mut Vec<Segment>) {
+        let Some(from) = out.iter().rposition(|s| matches!(s.kind, Kind::Ruby(b) if b == id)) else { return };
+        // Lines may end after both, but not in between.
+        let mut hangs = 0.0;
+        for s in &mut out[from + 1..] {
+            if matches!(s.kind, Kind::Text(..) | Kind::Atomic(_) | Kind::RubyEnd(..)) {
+                end.breakable = std::mem::take(&mut s.breakable);
+                hangs = s.space;
+            }
+        }
+        let mut width = -hangs;
+        for i in from..out.len() {
+            let s = &out[i];
+            width += s.space + match s.kind {
+                Kind::Open(b) | Kind::Close(b) => {
+                    let (e, side) = (self.edges(b, 0.0), self.side(b, matches!(s.kind, Kind::Open(_))));
+                    e.margin[side] + e.bp(side)
+                }
+                Kind::Atomic(b) => self.outer_intrinsic(b).1,
+                _ => s.width,
+            };
+        }
+        let e = self.edges(id, 0.0);
+        let mut wide = self.intrinsic(id).1.max(0.0);
+        let free = width - wide - e.margin_h();
+        let base = self.align_of(id);
+        if free > 0.0 && self.tree.get(id).kind == BoxKind::InlineContainer {
+            let segs = self.segments(id);
+            let mut own = (*segs).clone();
+            let (inner, _) = spread(&mut own, free, base, self.fonts);
+            if inner > 0.0 {
+                self.segments.insert(id, Rc::new(own));
+                wide += inner;
+            }
+        } else if free < 0.0 {
+            let (inner, side) = spread(&mut out[from + 1..], -free, base, self.fonts);
+            out[from].width = side;
+            end.width = -free - inner - side;
+        }
+        let mut f = self.layout(id, Constraint::new(wide, None, Width::Exact(wide)));
+        f.padding = e.padding;
+        end.kind = Kind::RubyEnd(id, Rc::new(f));
+        out.push(end);
+    }
+
+    /// How wide the edges are that an inline box has on every line, at the start and the end.
+    fn repeated_edges(&self, id: BoxId, cw: f32) -> (f32, f32) {
+        if !self.style(id).repeats_edges() {
+            return (0.0, 0.0);
+        }
+        let e = self.edges(id, cw);
+        let (start, end) = (self.side(id, true), self.side(id, false));
+        (e.margin[start] + e.bp(start), e.margin[end] + e.bp(end))
     }
 
     /// The side of an inline box on which its text starts or ends.
@@ -1237,21 +1499,21 @@ impl Layouter<'_> {
         let rtl = |b: &BoxId| self.style(*b).text.rtl;
         let turns = |s: &Segment| s.level > 0 || matches!(&s.kind, Kind::Open(b) if rtl(b));
         if !line.iter().any(turns) && !open.iter().any(rtl) {
-            out.extend(open.iter().map(|&b| Step::Open(b, false)));
-            let mut depth = open.len();
+            out.extend(open.iter().map(|&b| Step::Open(b, self.style(b).repeats_edges())));
+            let mut inside = open.to_vec();
             for (i, s) in line.iter().enumerate() {
                 out.push(match s.kind {
                     Kind::Open(b) => Step::Open(b, true),
                     Kind::Close(_) => Step::Close(true),
                     _ => Step::Item(i),
                 });
-                depth = match s.kind {
-                    Kind::Open(_) => depth + 1,
-                    Kind::Close(_) => depth.saturating_sub(1),
-                    _ => depth,
-                };
+                match s.kind {
+                    Kind::Open(b) => inside.push(b),
+                    Kind::Close(_) => drop(inside.pop()),
+                    _ => {}
+                }
             }
-            out.extend((0..depth).map(|_| Step::Close(false)));
+            out.extend(inside.iter().rev().map(|&b| Step::Close(self.style(b).repeats_edges())));
             return out;
         }
 
@@ -1265,12 +1527,13 @@ impl Layouter<'_> {
         let mut pieces: Vec<Piece> = Vec::new();
         let mut path = open.to_vec();
         // For each box whether it starts and ends here.
-        let mut edges: Vec<(BoxId, bool, bool)> = open.iter().map(|&b| (b, false, false)).collect();
+        let whole = |b: BoxId| self.style(b).repeats_edges();
+        let mut edges: Vec<(BoxId, bool, bool)> = open.iter().map(|&b| (b, whole(b), whole(b))).collect();
         for (i, s) in line.iter().enumerate() {
             match s.kind {
                 Kind::Open(b) => {
                     path.push(b);
-                    edges.push((b, true, false));
+                    edges.push((b, true, whole(b)));
                 }
                 Kind::Close(b) => {
                     if !pieces.iter().any(|p| p.path.contains(&b)) {
@@ -1338,7 +1601,7 @@ impl Layouter<'_> {
         f.x = x;
         f.y = l.baseline + offset - l.ascent - e.bp(l.over);
         f.kind = FragmentKind::Inline { left, right: false, beside: [0.0; 2] };
-        OpenBox { id, fragment: f, edges: e }
+        OpenBox { id, fragment: f, edges: e, baseline: l.baseline + offset }
     }
 
     /// Completes an inline box fragment that ends at `x`.
@@ -1389,13 +1652,13 @@ impl Layouter<'_> {
     ) {
         let b = self.tree.get(id);
         let mut decorations = self.decorations.clone();
+        decorations.iter_mut().for_each(|d| d.set_baseline(self.line_baseline));
         for o in stack.iter() {
             let s = self.style(o.id);
-            if s.text_decoration.any() {
-                let color = s.text_decoration_color.unwrap_or(s.text.color);
-                decorations.push(Decoration { lines: s.text_decoration, color });
-            }
+            decorations.extend(self.decoration_at(s, o.baseline));
         }
+        self.align_decorations(&b.style, baseline, &mut decorations);
+        let marks = self.marks(id, &b.style, shaped, width);
         let siblings = match stack.last_mut() {
             Some(o) => &mut o.fragment.children,
             None => &mut out.children,
@@ -1413,6 +1676,13 @@ impl Layouter<'_> {
             if let (true, FragmentKind::Text(run)) = (adjoins, &mut prev.kind) {
                 let dx = x - prev.x;
                 run.glyphs.extend(shaped.glyphs.iter().map(|g| Glyph { x: g.x + dx, ..*g }));
+                if let Some(mut m) = marks {
+                    m.glyphs.iter_mut().for_each(|g| g.x += dx);
+                    match &mut run.marks {
+                        Some(old) => old.glyphs.extend(m.glyphs),
+                        none => *none = Some(Box::new(m)),
+                    }
+                }
                 prev.w = dx + width;
                 return;
             }
@@ -1426,13 +1696,105 @@ impl Layouter<'_> {
             font_size: b.style.text.font_size,
             baseline: self.fonts.metrics(&b.style.text).ascent,
             decorations,
+            marks: marks.map(Box::new),
         });
         siblings.push(f);
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum RubyAlign {
+    Start,
+    Center,
+    Between,
+    Around,
+}
+
+/// Whether there is only text in a box.
+fn is_text(f: &Fragment) -> bool {
+    f.children.iter().all(|c| match c.kind {
+        FragmentKind::Text(_) => true,
+        FragmentKind::Inline { .. } => is_text(c),
+        _ => false,
+    })
+}
+
+/// Makes text wider where it can be justified. Returns how much wider it got,
+/// and what there has to be before it.
+fn spread(line: &mut [Segment], extra: f32, align: RubyAlign, fonts: &FontContext) -> (f32, f32) {
+    let wide = |t: &ShapedText| {
+        let mut out: Vec<(usize, bool)> = Vec::new();
+        for (i, g) in t.glyphs.iter().enumerate() {
+            if i == 0 || t.glyphs[i - 1].at != g.at {
+                out.push((i, fonts.is_ideograph(g.face, g.id)));
+            }
+        }
+        out
+    };
+    // Whether text can be justified after what came last.
+    let count = |line: &[Segment]| {
+        let (mut n, mut last) = (0, None);
+        for s in line {
+            if let Kind::Text(_, t) = &s.kind {
+                for (_, w) in wide(t) {
+                    n += last.is_some_and(|l: bool| l || w) as usize;
+                    last = Some(w);
+                }
+                n += 2 * s.spaces as usize;
+                if s.spaces > 0 {
+                    last = Some(false);
+                }
+            }
+        }
+        n
+    };
+    let hanging = line.iter().rev().find(|s| matches!(s.kind, Kind::Text(..))).map_or(0, |s| 2 * s.spaces as usize);
+    let n = count(line).saturating_sub(hanging);
+    let gap = match align {
+        RubyAlign::Between if n > 0 => extra / n as f32,
+        RubyAlign::Around if n > 0 => extra / (n + 1) as f32,
+        RubyAlign::Start => return (0.0, 0.0),
+        _ => return (0.0, extra / 2.0),
+    };
+    let mut last: Option<(usize, bool)> = None;
+    let mut done = 0;
+    for i in 0..line.len() {
+        let Kind::Text(_, t) = &line[i].kind else { continue };
+        let units = wide(t);
+        let mut t = (**t).clone();
+        let mut shift = 0.0;
+        for (k, &(from, w)) in units.iter().enumerate() {
+            if last.is_some_and(|(_, l)| l || w) && done < n {
+                done += 1;
+                match last {
+                    Some((j, _)) if k == 0 => line[j].space += gap,
+                    _ => shift += gap,
+                }
+            }
+            let to = units.get(k + 1).map_or(t.glyphs.len(), |u| u.0);
+            t.glyphs[from..to].iter_mut().for_each(|g| g.x += shift);
+            last = Some((i, w));
+        }
+        t.width += shift;
+        let s = &mut line[i];
+        s.width += shift;
+        let spaces = (2 * s.spaces as usize).min(n - done);
+        done += spaces;
+        s.space += gap * spaces as f32;
+        if s.spaces > 0 {
+            last = Some((i, false));
+        }
+        if let Kind::Text(_, old) = &mut s.kind {
+            *old = Rc::new(t);
+        }
+    }
+    (gap * n as f32, if align == RubyAlign::Around { gap / 2.0 } else { 0.0 })
+}
+
 /// The room available to a line, in content-box coordinates.
 struct LineSpace {
+    /// How far annotations go past the line before, and what space there is.
+    beside: (f32, f32),
     x: f32,
     y: f32,
     width: f32,
@@ -1504,7 +1866,7 @@ fn next_content<'a>(items: &'a [Flat], index: usize, around: &[BoxId]) -> Option
             Flat::Open(_) => depth += 1,
             Flat::Close(_) if depth > 0 => depth -= 1,
             Flat::Close(_) => shared = shared.saturating_sub(1),
-            Flat::Float(_) | Flat::Abs(_) => {}
+            Flat::Float(_) | Flat::Abs(_) | Flat::Ruby(_) | Flat::RubyEnd(_) => {}
             Flat::Break => return None,
             Flat::Text(..) | Flat::Atomic(_) | Flat::Marker(..) => return Some((around[shared], item)),
         }

@@ -241,7 +241,7 @@ fn used(core: &Core, n: NodeId, s: &ComputedStyle) -> Option<Used> {
     };
     let basis = right - left;
     let edge = |a: usize, b: usize| s.border(a) + s.border(b) + f.padding[a] + f.padding[b];
-    let size = (s.display != Display::Inline || s.is_out_of_flow() || s.is_floating() || is_replaced(core, n)).then(|| {
+    let size = (!s.display.is_inline_box() || s.is_out_of_flow() || s.is_floating() || is_replaced(core, n)).then(|| {
         if s.border_box {
             (f.w, f.h)
         } else {
@@ -276,7 +276,7 @@ fn used(core: &Core, n: NodeId, s: &ComputedStyle) -> Option<Used> {
         };
         match s.position {
             Position::Relative => {
-                let block = above(&|s| !matches!(s.display, Display::Inline | Display::Contents));
+                let block = above(&|s| !matches!(s.display, Display::Inline | Display::Ruby | Display::Contents));
                 let area = block.and_then(|b| inside(b, true)).unwrap_or(port);
                 let definite = block.and_then(|b| core.styles.get(b)).is_none_or(|b| b.height != Size::Auto || b.is_out_of_flow());
                 std::array::from_fn(|i| {

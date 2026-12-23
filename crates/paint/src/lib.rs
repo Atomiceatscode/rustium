@@ -6,6 +6,7 @@ mod blend;
 mod canvas;
 pub mod context2d;
 mod controls;
+mod decor;
 mod effects;
 mod selection;
 mod space;
@@ -1933,7 +1934,9 @@ impl<'a> Painter<'a> {
         }
         // Glyphs may overhang their advance widths.
         let shadow = s.text.shadow.iter().map(|b| b.blur * 1.5 + b.x.abs().max(b.y.abs())).fold(0.0, f32::max);
-        let slack = t.font_size + shadow;
+        let line = |d: &rustium_layout::Decoration| 4.0 * d.thickness + d.offset.unwrap_or(0.0).abs() + d.top.abs() + d.from.abs().max(d.to.abs());
+        let lines = t.decorations.iter().map(line).fold(0.0, f32::max);
+        let slack = t.font_size + shadow + lines + s.text_stroke().map_or(0.0, |s| s.0);
         if !self.visible(&r.inset(-slack, -slack, -slack, -slack), cx) {
             return;
         }
@@ -1997,26 +2000,40 @@ impl<'a> Painter<'a> {
         let (flat, turned) = (cx, Context { m: cx.m.then(selection::run_matrix(&place, mode)), ..cx.clone() });
         let (x, y, cx) = if mode.is_vertical() { (0.0, 0.0, &turned) } else { (x, y, cx) };
         let baseline = y + t.baseline;
-        let thickness = (t.font_size / 16.0).max(1.0);
-        let line = |y: f32| Rect::new(x, y, long, thickness);
+        let line = decor::Line { x, y, baseline, long, run: t };
         for d in &t.decorations {
-            let c = color.unwrap_or(d.color);
-            if d.lines.underline {
-                self.fill_rect(&line(baseline + (t.font_size * 0.11).max(1.0)), c, cx);
-            }
-            if d.lines.overline {
-                self.fill_rect(&line(y), c, cx);
-            }
+            self.draw_lines(d, &line, color, false, cx);
         }
-        let own = color.unwrap_or(f.style.text.color);
-        let paint = premultiply(own);
+        let own = color.unwrap_or_else(|| f.style.text_fill());
         if own.a > 0 {
-            for g in &t.glyphs {
+            self.draw_glyphs(&t.glyphs, own, color, None, (x, baseline), &place, flat, cx);
+        }
+        if let Some((width, c)) = f.style.text_stroke() {
+            self.draw_glyphs(&t.glyphs, color.unwrap_or(c), color, Some(width), (x, baseline), &place, flat, cx);
+        }
+        if let Some(m) = &t.marks {
+            self.draw_glyphs(&m.glyphs, color.unwrap_or(m.color), color, None, (x, baseline), &place, flat, cx);
+        }
+        for d in &t.decorations {
+            self.draw_lines(d, &line, color, true, cx);
+        }
+    }
+
+    /// Draws glyphs, of which those that stand upright go by the box of the run.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_glyphs(&mut self, glyphs: &[rustium_layout::Glyph], own: Color, color: Option<Color>, stroke: Option<f32>, (x, baseline): (f32, f32), place: &Rect, flat: &Context, cx: &Context) {
+        let paint = premultiply(own);
+        {
+            for g in glyphs {
                 let mut at = (x + g.x, baseline + g.y, cx);
                 if let Some((side, down)) = g.upright {
                     at = ((place.x0 + place.x1) / 2.0 + side, place.y0 + g.x + down, flat);
                 }
                 let (x, y, cx) = at;
+                if let Some(width) = stroke {
+                    self.stroke_glyph(g, width, x, y, &paint, cx);
+                    continue;
+                }
                 if let Some(layers) = self.fonts.color_layers(g.face, g.id, own) {
                     for l in layers {
                         let c = color.unwrap_or(Color { a: (l.color.a as u32 * own.a as u32 / 255) as u8, ..l.color });
@@ -2027,9 +2044,17 @@ impl<'a> Painter<'a> {
                 self.paint_glyph(g.face, g.id, g.size, x, y, &paint, cx);
             }
         }
-        for d in t.decorations.iter().filter(|d| d.lines.line_through) {
-            self.fill_rect(&line(baseline - t.font_size * 0.28), color.unwrap_or(d.color), cx);
-        }
+    }
+
+    /// Draws the outline of a glyph.
+    fn stroke_glyph(&mut self, g: &rustium_layout::Glyph, width: f32, x: f32, y: f32, paint: &Pixel, cx: &Context) {
+        let Target::Canvas(canvas) = &mut self.target else { return };
+        let (path, k) = glyph_path(self.fonts, g.face, g.id, g.size, cx.m.mean_scale());
+        let points = |p: Vec<(f32, f32)>| p.into_iter().map(|(a, b)| (a * k, -b * k)).collect();
+        let mut outline = svg::Outline::new(0.1 / cx.m.mean_scale().max(0.01));
+        outline.lines = path.polygons.into_iter().map(|p| svg::Line { points: points(p), closed: true }).collect();
+        let path = outline.stroke(&svg::Stroke { width, miter_limit: 4.0, ..Default::default() });
+        canvas.fill_path(&path, &cx.m.then(Matrix::translate(x, y)), paint, &cx.clip);
     }
 
     /// Draws one part of a glyph with colours of its own.

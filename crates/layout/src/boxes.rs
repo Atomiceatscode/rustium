@@ -128,9 +128,42 @@ pub(crate) struct FirstLine {
     pub of: HashMap<BoxId, BoxId>,
 }
 
+/// A list that grows without moving what is in it.
+#[derive(Default)]
+struct Chunk {
+    here: std::cell::OnceCell<Vec<std::cell::OnceCell<BoxNode>>>,
+    next: std::cell::OnceCell<Box<Chunk>>,
+}
+
+impl Chunk {
+    const SIZE: usize = 256;
+
+    fn get(&self, i: usize) -> &BoxNode {
+        let mut at = self;
+        for _ in 0..i / Self::SIZE {
+            at = at.next.get().expect("the box was added");
+        }
+        at.here.get().and_then(|h| h[i % Self::SIZE].get()).expect("the box was added")
+    }
+    fn add(&self, n: BoxNode) -> usize {
+        let (mut at, mut before) = (self, 0);
+        loop {
+            let here = at.here.get_or_init(|| (0..Self::SIZE).map(|_| std::cell::OnceCell::new()).collect());
+            if let Some(i) = here.iter().position(|c| c.get().is_none()) {
+                let _ = here[i].set(n);
+                return before + i;
+            }
+            before += Self::SIZE;
+            at = at.next.get_or_init(Box::default);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct BoxTree {
     nodes: Vec<BoxNode>,
+    /// Boxes that layout adds.
+    extra: Chunk,
     /// The tables with collapsed borders.
     pub(crate) collapsing: Vec<BoxId>,
     /// What boxes are in, if there is more than one writing mode.
@@ -142,7 +175,12 @@ const MAX_DEPTH: usize = 512;
 
 impl BoxTree {
     pub fn get(&self, id: BoxId) -> &BoxNode {
-        &self.nodes[id.0 as usize]
+        let i = id.0 as usize;
+        self.nodes.get(i).unwrap_or_else(|| self.extra.get(i - self.nodes.len()))
+    }
+    /// Adds a box while others are in use.
+    pub(crate) fn add(&self, n: BoxNode) -> BoxId {
+        BoxId((self.nodes.len() + self.extra.add(n)) as u32)
     }
     pub(crate) fn get_mut(&mut self, id: BoxId) -> &mut BoxNode {
         &mut self.nodes[id.0 as usize]
@@ -376,7 +414,7 @@ impl Builder<'_> {
             legend = kids.iter().position(is_legend).map(|i| kids.remove(i));
         }
         self.leave(depth);
-        let is_box = !matches!(style.display, Display::Inline | Display::Contents);
+        let is_box = !matches!(style.display, Display::Inline | Display::Ruby | Display::Contents);
         self.finish(style, Some(n), kids, marker, out);
         if is_box {
             let b = &mut self.tree.nodes[out.last().expect("every box was just added").0 as usize];
@@ -395,8 +433,22 @@ impl Builder<'_> {
         marker: Option<Rc<Marker>>,
         out: &mut Vec<BoxId>,
     ) {
+        if !matches!(style.display, Display::Ruby | Display::BlockRuby | Display::Contents) {
+            // Annotations are nothing special without anything to annotate.
+            for &k in &kids {
+                let b = self.tree.get(k);
+                if b.style.display == Display::RubyText && (b.kind == BoxKind::InlineContainer || b.children.is_empty()) {
+                    self.tree.get_mut(k).kind = BoxKind::Inline;
+                }
+            }
+        }
         match style.display {
             Display::None => return,
+            Display::BlockRuby => {
+                let kind = if kids.is_empty() { BoxKind::BlockContainer } else { BoxKind::InlineContainer };
+                let kids = if kids.is_empty() { kids } else { vec![self.anonymous(BoxKind::Inline, &style, Display::Ruby, kids)] };
+                return out.push(self.tree.push(node(kind, style, n, kids)));
+            }
             Display::TableColumn | Display::TableColumnGroup => {
                 kids.retain(|&k| self.is_column(k));
                 let mut b = node(BoxKind::BlockContainer, style, n, kids);
@@ -405,7 +457,7 @@ impl Builder<'_> {
                 return out.push(self.tree.push(b));
             }
             Display::Contents => return out.extend(kids),
-            Display::Inline => {
+            Display::Inline | Display::Ruby => {
                 kids.retain(|&k| !self.is_column(k));
                 // Block-level children split the inline: each piece becomes its
                 // own inline box around the blocks (CSS 2 §9.2.1.1).

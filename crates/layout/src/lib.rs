@@ -4,10 +4,12 @@
 //! fragment's position is relative to the border box of its parent.
 
 mod align;
+mod anchor;
 mod bidi;
 mod block;
 mod boxes;
 mod columns;
+mod decor;
 mod fallback;
 mod flex;
 mod fonts;
@@ -23,18 +25,13 @@ pub use fonts::{face_distance, ColorLayer, FaceId, FontContext, FontMetrics, Gly
 pub use rustybuzz::ttf_parser::OutlineBuilder;
 
 use boxes::ControlSize;
+pub use decor::{Decoration, LineLook, Marks, UnderlinePlace};
 use rustium_css::flow::Turn;
 use rustium_css::style::*;
 use rustium_css::{Basis, Color, ComputedStyle, Lp, Size, StyleTree};
 use rustium_dom::{Document, NodeId, QuirksMode};
 use std::collections::HashMap;
 use std::rc::Rc;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Decoration {
-    pub lines: DecorationLines,
-    pub color: Color,
-}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextRun {
@@ -45,6 +42,7 @@ pub struct TextRun {
     /// Distance from the top of the fragment to the baseline.
     pub baseline: f32,
     pub decorations: Vec<Decoration>,
+    pub marks: Option<Box<Marks>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -136,6 +134,10 @@ pub struct Scrollbars {
     pub elements: HashMap<NodeId, [bool; 2]>,
     /// Pickers, and the edges of what they belong to in the viewport.
     pub anchored: HashMap<NodeId, [f32; 4]>,
+    /// The elements that others are placed by without naming them.
+    pub implicit: HashMap<NodeId, NodeId>,
+    /// How far elements are scrolled, if that matters.
+    pub scrolls: HashMap<NodeId, (f32, f32)>,
 }
 
 impl Edges {
@@ -220,10 +222,18 @@ pub type ImageSizes<'a> = &'a dyn Fn(&str) -> Option<(f32, f32)>;
 
 struct Layouter<'a> {
     tree: &'a BoxTree,
+    doc: &'a Document,
+    styles: &'a StyleTree,
+    /// Which of the styles in `position-try-fallbacks` boxes got, zero being their own.
+    chosen: Vec<(Option<NodeId>, usize)>,
     quirks: bool,
     fonts: &'a mut FontContext,
     images: ImageSizes<'a>,
     bars: &'a Scrollbars,
+    /// The baseline of the block itself on the line that is being put together.
+    line_baseline: f32,
+    /// What is between the text being placed and its emphasis marks.
+    mark_lift: f32,
     /// Text decorations propagated from block ancestors.
     decorations: Vec<Decoration>,
     /// Shaped inline content, by container.
@@ -263,6 +273,7 @@ pub fn layout_document(
     width: f32,
     height: f32,
 ) -> Option<Fragment> {
+    let all = styles;
     let (mut tree, root) = BoxTree::build(doc, styles)?;
     let quirks = doc.quirks == QuirksMode::Quirks;
     if quirks {
@@ -277,10 +288,15 @@ pub fn layout_document(
     let (width, height) = turn.inverse().size(view);
     let mut l = Layouter {
         tree: &tree,
+        doc,
+        styles: all,
+        chosen: Vec::new(),
         quirks,
         fonts,
         images,
         bars,
+        line_baseline: 0.0,
+        mark_lift: 0.0,
         decorations: Vec::new(),
         segments: HashMap::new(),
         measured: HashMap::new(),
@@ -310,7 +326,12 @@ pub fn layout_document(
     // These boxes may in turn contain fixed ones.
     pending.reverse();
     while let Some(p) = pending.pop() {
-        let mut f = l.layout_absolute(p, width, height, course.rtl);
+        let mut f = if anchor::is_anchored(l.style(p.id)) {
+            let anchors = l.anchors_in(&page);
+            l.layout_anchored(p, &anchor::Scene { anchors: &anchors, around: [0.0, 0.0, width, height], rtl: course.rtl })
+        } else {
+            l.layout_absolute(p, width, height, course.rtl)
+        };
         f.fixed = f.style.position == Position::Fixed;
         pending.extend(page.adopt(f));
     }
@@ -792,10 +813,8 @@ impl<'a> Layouter<'a> {
 
     fn push_decoration(&mut self, s: &ComputedStyle) -> usize {
         let depth = self.decorations.len();
-        if s.text_decoration.any() {
-            let color = s.text_decoration_color.unwrap_or(s.text.color);
-            self.decorations.push(Decoration { lines: s.text_decoration, color });
-        }
+        let d = self.decoration(s);
+        self.decorations.extend(d);
         depth
     }
 
@@ -866,6 +885,19 @@ impl<'a> Layouter<'a> {
         f
     }
 
+    /// What boxes in a fragment can be placed by.
+    fn anchors_in(&self, f: &Fragment) -> anchor::Anchors {
+        let mut out = anchor::Anchors::default();
+        for c in &f.children {
+            self.add_anchors(&mut out, c);
+        }
+        out
+    }
+    fn add_anchors(&self, to: &mut anchor::Anchors, f: &Fragment) {
+        let wanted = |f: &Fragment| !self.bars.implicit.is_empty() && f.node.is_some_and(|n| self.bars.implicit.values().any(|v| *v == n));
+        to.collect(f, (0.0, 0.0), &wanted, &self.bars.scrolls);
+    }
+
     /// Positions pending absolute boxes against this fragment's padding box.
     fn resolve_pending(&mut self, f: &mut Fragment, e: &Edges) {
         let transformed = f.style.holds_fixed();
@@ -876,13 +908,25 @@ impl<'a> Layouter<'a> {
         let (bl, bt) = (e.border[LEFT] + e.bars[LEFT], e.border[TOP] + e.bars[TOP]);
         let (cbw, cbh) = (f.w - bl - e.border[RIGHT] - e.bars[RIGHT], f.h - bt - e.border[BOTTOM] - e.bars[BOTTOM]);
         let rtl = f.style.text.rtl;
+        let mut anchors = None;
         for p in mine {
             let edges = [bl, bt, bl + cbw, bt + cbh];
             let area = p.area.unwrap_or(edges);
             let [l, t, r, b]: [f32; 4] = std::array::from_fn(|i| if area[i].is_finite() { area[i] } else { edges[i] });
+            if anchor::is_anchored(self.style(p.id)) {
+                let anchors = anchors.get_or_insert_with(|| self.anchors_in(f));
+                let a = self.layout_anchored(p, &anchor::Scene { anchors, around: [l, t, r, b], rtl });
+                self.add_anchors(anchors, &a);
+                let inner = f.adopt(a);
+                f.pending.extend(inner);
+                continue;
+            }
             let mut a = self.layout_absolute(Pending { x: p.x - l, y: p.y - t, ..p }, (r - l).max(0.0), (b - t).max(0.0), rtl);
             a.x += l;
             a.y += t;
+            if let Some(all) = &mut anchors {
+                self.add_anchors(all, &a);
+            }
             let inner = f.adopt(a);
             f.pending.extend(inner);
         }
@@ -1127,6 +1171,7 @@ impl<'a> Layouter<'a> {
             font_size: b.style.text.font_size,
             baseline: m.ascent,
             decorations: Vec::new(),
+            marks: None,
         });
         f.children.push(t);
         f.last_baseline = Some(e.bp(TOP) + m.ascent);

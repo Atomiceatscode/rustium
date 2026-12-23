@@ -859,7 +859,7 @@ impl Stylist {
             }
             let part = |p, anim| self.compute(doc, n, Some(p), &style, Some(&style), root_size, false, ctx, fonts, anim);
             let given = |s: &Rc<ComputedStyle>| !NONE.with(|n| Rc::ptr_eq(s, n));
-            let block = !matches!(style.display, Display::Inline | Display::Contents | Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid);
+            let block = !matches!(style.display, Display::Inline | Display::Ruby | Display::Contents | Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid);
             let mut letter = if block { part(PseudoElement::FirstLetter, None) } else { NONE.with(Rc::clone) };
             if given(&letter) {
                 let l = Rc::make_mut(&mut letter);
@@ -1468,8 +1468,10 @@ fn adjust(s: &mut ComputedStyle, parent: &ComputedStyle, is_root: bool) {
     if is_root || s.is_floating() || s.is_out_of_flow() || in_flex_or_grid {
         s.static_inline = s.is_out_of_flow() && s.display.is_inline_level();
         s.display = s.display.blockified();
+    } else if matches!(parent.display, Display::Ruby | Display::BlockRuby | Display::RubyText) {
+        s.display = s.display.inlinified();
     }
-    if s.text.writing_mode != parent.text.writing_mode && s.display == Display::Inline && !is_root {
+    if s.text.writing_mode != parent.text.writing_mode && s.display.is_inline_box() && !is_root {
         s.display = Display::InlineBlock;
     }
     if s.legacy_box && matches!(s.display, Display::Flex | Display::InlineFlex) {

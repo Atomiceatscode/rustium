@@ -568,6 +568,9 @@ fn tidy(name: &str, mut t: Vec<Token>) -> Vec<Token> {
 /// Whether a value is one for a property, or `None` if that is not known here.
 /// CSS-wide keywords and values that need substitution are for the caller.
 pub fn check(name: &str, value: &[Token]) -> Option<bool> {
+    if crate::math::has_stray_anchor(name, value) {
+        return Some(false);
+    }
     if name == "mask" {
         return Some(crate::cssom::mask(value).is_some());
     }
@@ -579,6 +582,9 @@ pub fn check(name: &str, value: &[Token]) -> Option<bool> {
 pub fn arrange<'a>(name: &str, value: &'a [Token]) -> Option<Cow<'a, [Token]>> {
     if name.starts_with("--") || crate::cssom::is_wide(value) || crate::substitute::is_pending(value) {
         return Some(value.into());
+    }
+    if crate::math::has_stray_anchor(name, value) {
+        return None;
     }
     if matches!(name, "mask" | "-webkit-mask") {
         return crate::cssom::mask(value).map(|v| crate::tokenizer::tokenize(&v).into());

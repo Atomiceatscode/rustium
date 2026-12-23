@@ -1483,6 +1483,8 @@ fn display(c: &mut Cur) -> Option<Display> {
     let key = match (first.as_str(), second.as_deref()) {
         (a, None) => a.to_string(),
         ("block", Some("flow")) => "block".into(),
+        ("block", Some("ruby")) | ("ruby", Some("block")) => return Some(Display::BlockRuby),
+        ("inline", Some("ruby")) | ("ruby", Some("inline")) => return Some(Display::Ruby),
         ("block", Some(x)) | (x, Some("block")) => x.to_string(),
         ("inline", Some("flow")) => "inline".into(),
         ("inline", Some("flow-root")) => "inline-block".into(),
@@ -1492,7 +1494,9 @@ fn display(c: &mut Cur) -> Option<Display> {
     Some(match key.as_str() {
         "none" => Display::None,
         "contents" => Display::Contents,
-        "inline" | "ruby" | "math" => Display::Inline,
+        "inline" | "math" => Display::Inline,
+        "ruby" => Display::Ruby,
+        "ruby-text" => Display::RubyText,
         "block" => Display::Block,
         "inline-block" => Display::InlineBlock,
         "list-item" => Display::ListItem,

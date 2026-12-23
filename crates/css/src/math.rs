@@ -80,6 +80,126 @@ pub enum Node {
     Call(&'static str, Vec<Node>),
     /// A keyword among the arguments of a function.
     Word(&'static str),
+    /// `anchor()` or `anchor-size()`, which only layout knows.
+    Anchor(Rc<Anchored>),
+}
+
+/// A place at an anchor, or a size of it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Anchored {
+    pub is_size: bool,
+    pub name: Option<Rc<str>>,
+    pub part: Part,
+    pub fallback: Option<Node>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum Part {
+    /// The size that the property is about.
+    Same,
+    Word(&'static str),
+    /// Between the start and the end. The flag says whether it was calculated.
+    Percent(Node, bool),
+}
+
+const ANCHOR_SIDES: [&str; 11] =
+    ["inside", "outside", "left", "right", "top", "bottom", "start", "end", "self-start", "self-end", "center"];
+const ANCHOR_SIZES: [&str; 6] = ["width", "height", "block", "inline", "self-block", "self-inline"];
+
+fn is_anchor(name: &str) -> bool {
+    name.eq_ignore_ascii_case("anchor") || name.eq_ignore_ascii_case("anchor-size")
+}
+/// Whether a value has functions about anchors that the property does not take.
+pub(crate) fn has_stray_anchor(property: &str, value: &[Token]) -> bool {
+    let mut place = false;
+    let mut size = false;
+    for t in value {
+        if let Token::Function(f) = t {
+            place |= f.eq_ignore_ascii_case("anchor");
+            size |= f.eq_ignore_ascii_case("anchor-size");
+        }
+    }
+    if !place && !size {
+        return false;
+    }
+    let inset = matches!(property, "left" | "right" | "top" | "bottom") || property.starts_with("inset");
+    let size = property.trim_start_matches("min-").trim_start_matches("max-");
+    let sized = inset || matches!(size, "width" | "height" | "block-size" | "inline-size") || property.starts_with("margin") && property != "margin-trim";
+    place && !inset || !sized
+}
+
+fn anchor(name: &str, c: &mut Cursor) -> Option<(Node, Kind)> {
+    let is_size = name == "anchor-size";
+    let (mut of, mut part) = (None, Part::Same);
+    loop {
+        match c.peek() {
+            Some(Token::Ident(i)) if i.starts_with("--") && of.is_none() => {
+                of = Some(i.clone());
+                c.bump();
+            }
+            Some(Token::Ident(i)) if part == Part::Same => {
+                let words: &[&'static str] = if is_size { &ANCHOR_SIZES } else { &ANCHOR_SIDES };
+                part = Part::Word(words.iter().find(|w| i.eq_ignore_ascii_case(w))?);
+                c.bump();
+            }
+            Some(t @ (Token::Percentage(_) | Token::Function(_))) if part == Part::Same && !is_size => {
+                let (n, k) = value(c)?;
+                (k == Kind::of(PERCENT)).then_some(())?;
+                part = Part::Percent(n, matches!(t, Token::Function(_)));
+            }
+            _ => break,
+        }
+    }
+    if part == Part::Same && !is_size {
+        return None;
+    }
+    // A size can have nothing but a fallback.
+    let bare = of.is_none() && part == Part::Same;
+    let fallback = if c.eat(&Token::Comma) && !bare || bare && !c.done() {
+        if matches!(c.peek(), Some(Token::Number(0.0))) {
+            c.bump();
+            Some(Node::px(0.0))
+        } else {
+            let (n, k) = value(c)?;
+            (k.of_lengths() == Kind::of(LENGTH)).then_some(())?;
+            Some(n)
+        }
+    } else {
+        None
+    };
+    Some((Node::Anchor(Rc::new(Anchored { is_size, name: of, part, fallback })), Kind::of(LENGTH)))
+}
+
+impl Anchored {
+    fn map(&self, f: impl Fn(Node) -> Node) -> Rc<Anchored> {
+        let part = match &self.part {
+            Part::Percent(n, calc) => Part::Percent(f(n.clone()), *calc),
+            p => p.clone(),
+        };
+        Rc::new(Anchored { part, fallback: self.fallback.clone().map(f), ..self.clone() })
+    }
+    fn text(&self) -> String {
+        let mut words = Vec::new();
+        words.extend(self.name.as_deref().map(crate::cssom::escape));
+        match &self.part {
+            Part::Same => {}
+            Part::Word(w) => words.push(w.to_string()),
+            Part::Percent(n, true) if matches!(n, Node::Value(..)) => words.push(format!("calc({})", tree_text(n))),
+            Part::Percent(n, _) => words.push(inside(n)),
+        }
+        let mut out = words.join(" ");
+        if let Some(n) = &self.fallback {
+            out += if out.is_empty() { "" } else { ", " };
+            out += &inside(n);
+        }
+        format!("{}({out})", if self.is_size { "anchor-size" } else { "anchor" })
+    }
+}
+/// The text of an argument that is a value of its own.
+fn inside(n: &Node) -> String {
+    match n {
+        Node::Sum(_) | Node::Product(_) | Node::Negate(_) | Node::Invert(_) => format!("calc({})", bare(n)),
+        _ => tree_text(n),
+    }
 }
 
 /// The words that may stand for the components of a colour.
@@ -87,7 +207,7 @@ const NAMED: [&str; 14] = ["size", "r", "g", "b", "h", "s", "l", "w", "a", "c", 
 
 const FUNCTIONS: &[&str] = &[
     "calc", "min", "max", "clamp", "round", "mod", "rem", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "pow",
-    "sqrt", "hypot", "log", "exp", "abs", "sign", "progress", "sibling-index", "sibling-count",
+    "sqrt", "hypot", "log", "exp", "abs", "sign", "progress", "sibling-index", "sibling-count", "anchor", "anchor-size",
 ];
 
 /// Whether a function is one of those that calculate.
@@ -222,6 +342,9 @@ fn function(name: &str, c: &mut Cursor) -> Option<(Node, Kind)> {
     }
     if matches!(name, "calc" | "-webkit-calc") {
         return sum(c);
+    }
+    if is_anchor(name) {
+        return anchor(name, c);
     }
     let name = *FUNCTIONS.iter().find(|f| **f == name)?;
     if name.starts_with("sibling") {
@@ -480,6 +603,7 @@ impl Node {
                 }
             }
             Node::Value(..) | Node::Word(_) => self,
+            Node::Anchor(a) => Node::Anchor(a.map(|n| n.simplify(cx))),
             Node::Negate(n) => match n.simplify(cx) {
                 Node::Value(v, u) => Node::Value(-v, u),
                 Node::Negate(n) => *n,
@@ -509,6 +633,7 @@ impl Node {
             Node::Value(v, Unit::Percent) => v / 100.0 * basis,
             Node::Value(v, _) => *v,
             Node::Word(_) => 0.0,
+            Node::Anchor(a) => a.fallback.as_ref().map_or(0.0, |n| n.resolve(basis)),
             Node::Negate(n) => -n.resolve(basis),
             Node::Invert(n) => 1.0 / n.resolve(basis),
             Node::Sum(l) => l.iter().map(|n| n.resolve(basis)).sum(),
@@ -528,13 +653,14 @@ impl Node {
             Node::Sum(l) => l.iter().any(Node::is_angle),
             Node::Product(l) => l.iter().filter(|n| n.is_angle()).count() % 2 == 1,
             Node::Negate(n) | Node::Invert(n) => n.is_angle(),
-            Node::Word(_) | Node::Value(..) => false,
+            Node::Word(_) | Node::Value(..) | Node::Anchor(_) => false,
         }
     }
     fn any(&self, f: &dyn Fn(f64, &Unit) -> bool) -> bool {
         match self {
             Node::Value(v, u) => f(*v, u),
             Node::Word(_) => false,
+            Node::Anchor(a) => a.fallback.as_ref().is_some_and(|n| n.any(f)),
             Node::Negate(n) | Node::Invert(n) => n.any(f),
             Node::Sum(l) | Node::Product(l) | Node::Call(_, l) => l.iter().any(|n| n.any(f)),
         }
@@ -547,6 +673,7 @@ impl Node {
                 _ => true,
             },
             Node::Word(w) => !NAMED.contains(w),
+            Node::Anchor(_) => false,
             Node::Negate(n) | Node::Invert(n) => n.is_known(),
             Node::Call(name, _) if name.starts_with("sibling") => false,
             Node::Sum(l) | Node::Product(l) | Node::Call(_, l) => l.iter().all(Node::is_known),
@@ -567,6 +694,30 @@ impl Node {
             Node::Call(name, l) => Node::Call(name, all(l)),
             n => n,
         }
+    }
+    pub fn has_anchor(&self) -> bool {
+        match self {
+            Node::Anchor(_) => true,
+            Node::Value(..) | Node::Word(_) => false,
+            Node::Negate(n) | Node::Invert(n) => n.has_anchor(),
+            Node::Sum(l) | Node::Product(l) | Node::Call(_, l) => l.iter().any(Node::has_anchor),
+        }
+    }
+    /// The same with what `find` knows about anchors. Nothing if something is not known.
+    pub fn settled(&self, find: &mut dyn FnMut(&Anchored) -> Option<f32>) -> Option<Node> {
+        let mut all = |l: &[Node]| l.iter().map(|n| n.settled(find)).collect::<Option<Vec<_>>>();
+        Some(match self {
+            Node::Sum(l) => Node::Sum(all(l)?),
+            Node::Product(l) => Node::Product(all(l)?),
+            Node::Call(name, l) => Node::Call(name, all(l)?),
+            Node::Negate(n) => Node::Negate(n.settled(find)?.into()),
+            Node::Invert(n) => Node::Invert(n.settled(find)?.into()),
+            Node::Anchor(a) => match find(a) {
+                Some(v) => Node::px(v as f64),
+                None => a.fallback.as_ref()?.settled(find)?,
+            },
+            n => n.clone(),
+        })
     }
     pub fn has_percent(&self) -> bool {
         self.any(&|_, u| *u == Unit::Percent)
@@ -762,6 +913,7 @@ fn tree_text(n: &Node) -> String {
     match n {
         Node::Value(v, u) => value_text(*v, u),
         Node::Word(w) => w.to_string(),
+        Node::Anchor(a) => a.text(),
         Node::Call(name, args) => {
             let mut out = format!("{name}(");
             for (i, a) in args.iter().enumerate() {
@@ -809,7 +961,7 @@ impl Node {
     pub fn text(&self, computed: bool) -> String {
         match self {
             Node::Value(v, u) if computed && v.is_finite() => value_text(*v, u),
-            Node::Call(..) | Node::Word(_) => tree_text(self),
+            Node::Call(..) | Node::Word(_) | Node::Anchor(_) => tree_text(self),
             _ => format!("calc({})", bare(self)),
         }
     }
@@ -857,7 +1009,7 @@ impl Node {
     /// How many parts there are.
     pub(crate) fn count(&self) -> usize {
         match self {
-            Node::Value(..) | Node::Word(_) => 1,
+            Node::Value(..) | Node::Word(_) | Node::Anchor(_) => 1,
             Node::Negate(n) | Node::Invert(n) => 1 + n.count(),
             Node::Sum(l) | Node::Product(l) | Node::Call(_, l) => 1 + l.iter().map(Node::count).sum::<usize>(),
         }

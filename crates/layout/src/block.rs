@@ -530,6 +530,7 @@ impl Layouter<'_> {
                     font_size: ms.text.font_size,
                     baseline: self.fonts.metrics(&ms.text).ascent,
                     decorations: Vec::new(),
+                    marks: None,
                 });
                 f
             }

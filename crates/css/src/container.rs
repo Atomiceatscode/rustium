@@ -5,7 +5,7 @@ use crate::parser::{block_end, trim};
 use crate::cssom::token_text;
 use crate::substitute::Substitution;
 use crate::properties::{units_for, ApplyContext};
-use crate::style::{ComputedStyle, Display};
+use crate::style::ComputedStyle;
 use crate::tokenizer::Token;
 use rustium_dom::{Document, NodeId};
 use std::cell::{Cell, RefCell};
@@ -71,7 +71,7 @@ impl ComputedStyle {
     /// The axes along which this is a container for queries of sizes.
     pub fn container_axes(&self) -> Axes {
         let Some(v) = self.raw("container-type") else { return Axes::default() };
-        if self.display.is_table() || self.display.is_table_part() || self.display == Display::Inline {
+        if self.display.is_table() || self.display.is_table_part() || self.display.is_inline_box() {
             return Axes::default();
         }
         if v.iter().any(|t| t.is_ident("size")) {

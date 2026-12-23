@@ -234,8 +234,8 @@ details > summary:first-of-type { display: list-item; list-style: disclosure-clo
 details[open] > summary:first-of-type { list-style-type: disclosure-open; }
 center { text-align: -webkit-center; }
 marquee { display: inline-block; }
-ruby, rt { display: inline; }
-rt { font-size: 50%; }
+ruby { display: ruby; }
+rt { display: ruby-text; font-size: 50%; text-align: start; text-emphasis: none; }
 
 /* ---- bidirectional text ---- */
 [dir=rtl i] { direction: rtl; unicode-bidi: isolate; }

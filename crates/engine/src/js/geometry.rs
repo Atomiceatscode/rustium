@@ -81,7 +81,7 @@ fn fragment(core: &Core, n: NodeId) -> Option<(&Fragment, f32, f32)> {
     find_fragment(core.layout.as_ref()?, n, 0.0, 0.0)
 }
 fn is_inline(f: &Fragment) -> bool {
-    f.style.display == Display::Inline && !matches!(f.kind, FragmentKind::Replaced(_)) && !f.style.is_out_of_flow() && !f.style.is_floating()
+    f.style.display.is_inline_box() && !matches!(f.kind, FragmentKind::Replaced(_)) && !f.style.is_out_of_flow() && !f.style.is_floating()
 }
 
 /// The size of the padding box.

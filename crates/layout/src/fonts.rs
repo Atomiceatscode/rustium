@@ -11,7 +11,7 @@ use rustybuzz::ttf_parser::OutlineBuilder;
 use rustybuzz::{ttf_parser, UnicodeBuffer};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
@@ -211,6 +211,8 @@ pub struct FontContext {
     known: QuickMap<KnownKey, (Rc<[Rc<str>]>, Rc<[FaceId]>)>,
     fallback: HashMap<(char, bool, Locale), Option<FaceId>>,
     shaped: HashMap<(FaceId, u32, u64, String), Rc<ShapedText>>,
+    /// Glyphs that ideographs and syllables of the same shape were drawn with.
+    square: HashSet<(FaceId, u16)>,
 }
 
 /// Fonts tried when nothing in `font-family` covers a character.
@@ -330,6 +332,7 @@ impl FontContext {
             families: HashMap::new(),
             known: QuickMap::default(),
             fallback: HashMap::new(),
+            square: HashSet::new(),
             shaped: HashMap::new(),
         }
     }
@@ -593,6 +596,15 @@ impl FontContext {
         }
     }
 
+    /// How far below the baseline the font wants underlines, and how thick.
+    pub fn underline(&mut self, s: &TextStyle) -> Option<(f32, f32)> {
+        let f = self.primary_face(s)?;
+        let l = &self.faces[f.0 as usize];
+        let m = l.face.underline_metrics()?;
+        let k = s.font_size / l.upem;
+        Some((-m.position as f32 * k, m.thickness as f32 * k))
+    }
+
     /// The sizes that font-relative CSS units stand for.
     fn unit_sizes(&mut self, s: &TextStyle) -> FontSizes {
         let mut out = FontSizes::fallback(s.font_size);
@@ -843,6 +855,11 @@ impl FontContext {
             });
             x += if upright { -p.y_advance } else { p.x_advance };
         }
+        let is_square = |c: char| matches!(c as u32, 0x2e80..=0x9fff | 0xac00..=0xd7ff | 0xf900..=0xfaff | 0xff00..=0xffef | 0x20000..=0x3fffd);
+        if text.contains(is_square) {
+            let own = out.glyphs.iter().filter(|g| text[g.at as usize..].starts_with(is_square));
+            self.square.extend(own.map(|g| (face, g.id)));
+        }
         out.width = x as f32 * k;
         // A simple bound; word shapes are cheap to recompute.
         if self.shaped.len() > 100_000 {
@@ -851,6 +868,11 @@ impl FontContext {
         let out = Rc::new(out);
         self.shaped.insert(key, out.clone());
         out
+    }
+
+    /// Whether a glyph that was shaped stands for an ideograph or the like.
+    pub fn is_ideograph(&self, face: FaceId, glyph: u16) -> bool {
+        self.square.contains(&(face, glyph))
     }
 
     pub fn units_per_em(&self, face: FaceId) -> f32 {

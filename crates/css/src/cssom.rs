@@ -74,7 +74,7 @@ pub fn computed_names() -> &'static [&'static str] {
 /// Shorthands that stay as they are in a declaration block.
 const KEPT: &[&str] = &[
     "border-spacing", "mask-position",
-    "offset", "position-try", "text-box", "text-emphasis", "marker",
+    "offset", "position-try", "text-box", "marker",
     "scroll-timeline", "view-timeline", "timeline-trigger",
 ];
 
@@ -894,6 +894,12 @@ pub fn expand(name: &str, value: &[Token]) -> Vec<(&'static str, String)> {
             let Some(l) = layers else { return whole() };
             i.longhands.iter().enumerate().map(|(k, n)| (*n, l.iter().map(|l| l[k].as_str()).collect::<Vec<_>>().join(", "))).collect()
         }
+        "text-emphasis" => {
+            let (color, rest): (Vec<&[Token]>, Vec<&[Token]>) = w.iter().copied().partition(|t| is_color(t));
+            let style = rest.iter().map(|t| serialize("text-emphasis-style", t)).collect::<Vec<_>>().join(" ");
+            let color = color.first().map_or("currentcolor".into(), |t| serialize("color", t));
+            vec![(i.longhands[0], if style.is_empty() { "none".into() } else { style }), (i.longhands[1], color)]
+        }
         "font-synthesis" => {
             let has = |k: &str| w.iter().any(|t| ident(t) == k);
             let of = |k: &str| if has(k) { "auto" } else { "none" }.to_string();
@@ -1363,6 +1369,11 @@ pub fn compose(name: &str, longhands: &[&str], v: &[&str]) -> String {
             a.iter().zip(&b).map(|(a, b)| format!("{} {}", of(a), of(b))).collect::<Vec<_>>().join(", ")
         }
         "flex" => v.join(" "),
+        "text-emphasis" => match (v[0], v[1]) {
+            (s, "currentcolor" | "initial") => if s == "initial" { "none" } else { s }.into(),
+            ("none" | "initial", c) => c.into(),
+            _ => v.join(" "),
+        },
         "font-synthesis" => {
             let on = |k: usize| matches!(v[k], "auto" | "initial");
             let mut l: Vec<&str> = on(0).then_some("weight").into_iter().collect();
@@ -1812,6 +1823,9 @@ fn display(d: Display) -> &'static str {
         Display::None => "none",
         Display::Contents => "contents",
         Display::Inline => "inline",
+        Display::Ruby => "ruby",
+        Display::BlockRuby => "block ruby",
+        Display::RubyText => "ruby-text",
         Display::Block => "block",
         Display::InlineBlock => "inline-block",
         Display::ListItem => "list-item",

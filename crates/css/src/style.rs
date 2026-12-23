@@ -27,14 +27,22 @@ pub enum Display {
     TableCaption,
     TableColumn,
     TableColumnGroup,
+    /// Text with annotations, on a line or as a block of its own.
+    Ruby,
+    BlockRuby,
+    RubyText,
 }
 
 impl Display {
     pub fn is_inline_level(self) -> bool {
         matches!(
             self,
-            Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable
+            Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable | Display::Ruby | Display::RubyText
         )
+    }
+    /// Whether its boxes are parts of lines that can break inside of them.
+    pub fn is_inline_box(self) -> bool {
+        matches!(self, Display::Inline | Display::Ruby)
     }
     pub fn is_table(self) -> bool {
         matches!(self, Display::Table | Display::InlineTable)
@@ -52,12 +60,24 @@ impl Display {
                 | Display::TableColumnGroup
         )
     }
+    /// The display type of what is in text with annotations.
+    pub fn inlinified(self) -> Display {
+        match self {
+            Display::Block | Display::FlowRoot | Display::ListItem => Display::InlineBlock,
+            Display::Flex => Display::InlineFlex,
+            Display::Grid => Display::InlineGrid,
+            Display::Table => Display::InlineTable,
+            Display::BlockRuby => Display::Ruby,
+            d => d,
+        }
+    }
     /// The display type of floats, absolutely positioned boxes and flex items.
     pub fn blockified(self) -> Display {
         match self {
             Display::InlineFlex => Display::Flex,
             Display::InlineGrid => Display::Grid,
             Display::InlineTable => Display::Table,
+            Display::Ruby | Display::BlockRuby => Display::BlockRuby,
             Display::None
             | Display::Contents
             | Display::Block
@@ -374,6 +394,7 @@ pub enum Locale {
     Devanagari,
     /// Greek and languages in the Cyrillic script.
     Greek,
+    Mongolian,
 }
 
 impl Locale {
@@ -404,6 +425,7 @@ impl Locale {
             "ur" => Locale::Urdu,
             "ar" | "fa" | "ckb" | "arz" | "ps" | "sd" | "ug" | "syr" => Locale::Arabic,
             "hi" | "mr" | "ne" | "sa" | "mai" | "bho" => Locale::Devanagari,
+            "mn" if !rest.contains(&"cyrl") => Locale::Mongolian,
             "el" | "ru" | "uk" | "bg" | "sr" | "mk" | "be" | "mn" | "kk" | "ky" | "tg" | "tt" | "ba" | "cv" => Locale::Greek,
             _ => Locale::Other,
         }
@@ -674,6 +696,8 @@ pub struct ComputedStyle {
     /// radius of the thumb with the space around it.
     pub scrollbar: Option<(f32, Option<Color>, Option<Color>, [f32; 2])>,
     pub inset: [Size; 4],
+    /// The styles from `position-try-fallbacks`, for a box that does not fit.
+    pub tries: Option<Rc<[Rc<ComputedStyle>]>>,
     pub z_index: Option<i32>,
     pub width: Size,
     pub height: Size,
@@ -881,6 +905,7 @@ impl Default for ComputedStyle {
             text_decoration_color: None,
             text_overflow_ellipsis: false,
             line_clamp: None,
+            tries: None,
             legacy_box: false,
             legacy_box_vertical: false,
             content: None,

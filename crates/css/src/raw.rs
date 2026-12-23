@@ -6,7 +6,7 @@ use crate::parser::Declaration;
 use crate::properties::{apply, units_for, ApplyContext};
 use crate::style::ComputedStyle;
 use crate::tokenizer::{tokenize, Token};
-use crate::values::Cursor as Cur;
+use crate::values::{Color, Cursor, Cursor as Cur};
 use std::rc::Rc;
 
 /// Values by property. Few elements have more than a handful.
@@ -50,6 +50,25 @@ impl ComputedStyle {
     /// The value of a property that has no field, if it is not the initial one.
     pub fn raw(&self, name: &str) -> Option<&Rc<[Token]>> {
         find(&self.raw, name).or_else(|| find(&self.text.raw, name))
+    }
+    /// Whether every piece of a box that is broken has all edges.
+    pub fn repeats_edges(&self) -> bool {
+        !self.raw.is_empty()
+            && ["box-decoration-break", "-webkit-box-decoration-break"].iter().any(|n| find(&self.raw, n).is_some_and(|v| v.iter().any(|t| t.is_ident("clone"))))
+    }
+    /// The colour that text is filled with.
+    pub fn text_fill(&self) -> Color {
+        self.raw_color("-webkit-text-fill-color")
+    }
+    /// How wide the outlines of text are, and their colour.
+    pub fn text_stroke(&self) -> Option<(f32, Color)> {
+        let v = self.raw("-webkit-text-stroke-width")?;
+        let width = Cursor::new(v, Default::default()).lp()?.resolve(0.0);
+        (width > 0.0).then(|| (width, self.raw_color("-webkit-text-stroke-color")))
+    }
+    fn raw_color(&self, name: &str) -> Color {
+        let own = self.raw(name).and_then(|v| Cursor::new(v, Default::default()).color());
+        own.flatten().unwrap_or(self.text.color)
     }
     /// Whether nobody can interact with it.
     pub fn is_inert(&self) -> bool {

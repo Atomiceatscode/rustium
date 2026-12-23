@@ -80,6 +80,24 @@ impl Lp {
             },
         }
     }
+    /// Whether it depends on an anchor.
+    pub fn has_anchor(&self) -> bool {
+        let Lp::Expr(e) = self else { return false };
+        match &**e {
+            LpExpr::Min(l) | LpExpr::Max(l) => l.iter().any(Lp::has_anchor),
+            LpExpr::Add(a, b) => a.has_anchor() || b.has_anchor(),
+            LpExpr::Scale(a, _) => a.has_anchor(),
+            LpExpr::Math(n) => n.has_anchor(),
+        }
+    }
+    /// The same with what `find` knows about anchors.
+    pub fn settled(&self, find: &mut dyn FnMut(&crate::math::Anchored) -> Option<f32>) -> Option<Lp> {
+        if !self.has_anchor() {
+            return Some(self.clone());
+        }
+        let n = crate::math::Node::from(self).settled(find)?;
+        Some(crate::math::to_lp(n.simplify(None)))
+    }
     pub fn has_pct(&self) -> bool {
         match self {
             Lp::Linear { pct, .. } => pct.to_bits() != 0,
@@ -176,6 +194,29 @@ impl CalcSize {
 }
 
 impl Size {
+    /// Whether it depends on an anchor.
+    pub fn has_anchor(&self) -> bool {
+        match self {
+            Size::Lp(l) => l.has_anchor(),
+            Size::Calc(c) => c.made.has_anchor() || matches!(&c.basis, Basis::Of(s) if s.has_anchor()),
+            _ => false,
+        }
+    }
+    /// The same with what `find` knows about anchors.
+    pub fn settled(&self, find: &mut dyn FnMut(&crate::math::Anchored) -> Option<f32>) -> Option<Size> {
+        Some(match self {
+            Size::Lp(l) => Size::Lp(l.settled(find)?),
+            Size::Calc(c) => {
+                let basis = match &c.basis {
+                    Basis::Of(s) => Basis::Of(s.settled(find)?),
+                    b => b.clone(),
+                };
+                Size::Calc(Rc::new(CalcSize { basis, made: c.made.settled(find)? }))
+            }
+            s => s.clone(),
+        })
+    }
+
     /// Whether the size is about the content.
     pub fn is_content(&self) -> bool {
         match self {
