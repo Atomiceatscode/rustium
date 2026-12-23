@@ -2,6 +2,7 @@
 
 use crate::atoms as a;
 use crate::heap::*;
+use crate::interp::Iter;
 use crate::vm::*;
 
 /// A promise with the functions that settle it (§27.2.1.1).
@@ -19,6 +20,8 @@ pub fn install(vm: &mut Vm) {
     vm.species(c);
     vm.method(c, "all", 1, |vm, this, args| combinator(vm, this, args, Mode::All));
     vm.method(c, "allSettled", 1, |vm, this, args| combinator(vm, this, args, Mode::AllSettled));
+    vm.method(c, "allKeyed", 1, |vm, this, args| combinator(vm, this, args, Mode::AllKeyed));
+    vm.method(c, "allSettledKeyed", 1, |vm, this, args| combinator(vm, this, args, Mode::AllSettledKeyed));
     vm.method(c, "any", 1, |vm, this, args| combinator(vm, this, args, Mode::Any));
     vm.method(c, "race", 1, |vm, this, args| combinator(vm, this, args, Mode::Race));
     vm.method(c, "reject", 1, |vm, this, args| {
@@ -188,6 +191,8 @@ fn finally(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
 enum Mode {
     All,
     AllSettled,
+    AllKeyed,
+    AllSettledKeyed,
     Any,
     Race,
 }
@@ -205,12 +210,37 @@ fn combinator(vm: &mut Vm, this: Value, args: &[Value], mode: Mode) -> Res {
 fn combine(vm: &mut Vm, c: Value, items: Value, mode: Mode, cap: Capability) -> Res<()> {
     let resolve = vm.get_v(c, a::RESOLVE)?;
     let resolve = vm.callback(resolve)?;
-    let mut it = vm.iter_open(items)?;
+    let keyed = matches!(mode, Mode::AllKeyed | Mode::AllSettledKeyed);
+    let mut it = Iter { iter: Value::Undefined, next: Value::Undefined, index: Value::Undefined };
+    let mut entries = Vec::new().into_iter();
+    let mut names = Value::Undefined;
+    if !keyed {
+        it = vm.iter_open(items)?;
+    } else if let Value::Obj(o) = items {
+        entries = vm.own_keys(o)?.into_iter();
+        names = Value::Obj(vm.new_array(Vec::new()));
+    } else {
+        let what = vm.describe(items);
+        return Err(vm.type_error(format!("{what} is not an object")));
+    }
     let values = Value::Obj(vm.new_array(Vec::new()));
     // How many are left, counting the loop itself.
     let left = Value::Obj(vm.new_with(None, Kind::Number(1.0)));
     let mut i = 0.0;
-    while let Some(v) = vm.iter_step(&mut it)? {
+    loop {
+        let v = if let (Value::Obj(o), true) = (items, keyed) {
+            let Some(k) = entries.next() else { break };
+            if !vm.get_own(o, k)?.is_some_and(|p| p.attrs & E != 0) {
+                continue;
+            }
+            let v = vm.get(o, k)?;
+            let k = vm.key_value(k);
+            vm.push_elem(names, k);
+            v
+        } else {
+            let Some(v) = vm.iter_step(&mut it)? else { break };
+            v
+        };
         vm.keep(v);
         let mut one = || {
             let p = vm.call(resolve, c, &[v])?;
@@ -221,10 +251,10 @@ fn combine(vm: &mut Vm, c: Value, items: Value, mode: Mode, cap: Capability) -> 
             let called = Value::Obj(vm.new_with(None, Kind::Boolean(false)));
             let settle = if mode == Mode::Any { cap.reject } else { cap.resolve };
             let mut make = |how: f64| {
-                Value::Obj(vm.new_native_with("", 1, element, vec![values, Value::Num(i), left, called, settle, Value::Num(how)], false))
+                Value::Obj(vm.new_native_with("", 1, element, vec![values, Value::Num(i), left, called, settle, Value::Num(how), names], false))
             };
             let (x, y) = match mode {
-                Mode::All => (make(0.0), cap.reject),
+                Mode::All | Mode::AllKeyed => (make(0.0), cap.reject),
                 Mode::Any => (cap.resolve, make(3.0)),
                 _ => (make(1.0), make(2.0)),
             };
@@ -237,7 +267,7 @@ fn combine(vm: &mut Vm, c: Value, items: Value, mode: Mode, cap: Capability) -> 
         i += 1.0;
     }
     if mode != Mode::Race && count(vm, left, -1.0) == 0.0 {
-        finish(vm, values, if mode == Mode::Any { cap.reject } else { cap.resolve }, mode == Mode::Any)?;
+        finish(vm, values, if mode == Mode::Any { cap.reject } else { cap.resolve }, mode == Mode::Any, names)?;
     }
     Ok(())
 }
@@ -255,8 +285,18 @@ fn count(vm: &mut Vm, counter: Value, by: f64) -> f64 {
     }
 }
 
-fn finish(vm: &mut Vm, values: Value, settle: Value, any: bool) -> Res<()> {
+fn finish(vm: &mut Vm, values: Value, settle: Value, any: bool, names: Value) -> Res<()> {
     let mut v = values;
+    if let (Value::Obj(names), Value::Obj(values)) = (names, values) {
+        let o = vm.new_with(None, Kind::Ordinary);
+        for i in vm.heap[names].elem_keys() {
+            if let (Some(k), Some(x)) = (vm.heap[names].elem(i), vm.heap[values].elem(i)) {
+                let k = vm.to_key(k.value)?;
+                vm.put(o, k, x.value, WEC);
+            }
+        }
+        v = Value::Obj(o);
+    }
     if any {
         let e = vm.make_error(P::AggregateError, "All promises were rejected");
         if let Value::Obj(e) = e {
@@ -269,7 +309,7 @@ fn finish(vm: &mut Vm, values: Value, settle: Value, any: bool) -> Res<()> {
 
 /// Stores the result of one promise. The last one settles the whole.
 fn element(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
-    let [values, i, left, called, settle, how] = std::array::from_fn(|i| vm.captured(i));
+    let [values, i, left, called, settle, how, names] = std::array::from_fn(|i| vm.captured(i));
     let (Value::Obj(list), Value::Num(i), Value::Obj(flag), Value::Num(how)) = (values, i, called, how) else {
         return Ok(Value::Undefined);
     };
@@ -287,7 +327,7 @@ fn element(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     }
     vm.put(list, PropKey::Index(i as u32), v, WEC);
     if count(vm, left, -1.0) == 0.0 {
-        finish(vm, values, settle, how == 3.0)?;
+        finish(vm, values, settle, how == 3.0, names)?;
     }
     Ok(Value::Undefined)
 }

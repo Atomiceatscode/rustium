@@ -13,12 +13,18 @@ pub fn install(vm: &mut Vm) {
     vm.put(c, a::PROTOTYPE.into(), Value::Obj(p), 0);
     vm.method(c, "from", 1, from);
     vm.method(c, "concat", 0, concat);
+    vm.method(c, "zip", 1, |vm, _, args| zip(vm, args, false));
+    vm.method(c, "zipKeyed", 1, |vm, _, args| zip(vm, args, true));
     for (name, n, f) in [
         ("map", 1, (|vm, this, args| helper(vm, this, args, MAP)) as Native),
         ("filter", 1, |vm, this, args| helper(vm, this, args, FILTER)),
         ("flatMap", 1, |vm, this, args| helper(vm, this, args, FLAT_MAP)),
         ("take", 1, |vm, this, args| helper(vm, this, args, TAKE)),
         ("drop", 1, |vm, this, args| helper(vm, this, args, DROP)),
+        ("chunks", 1, |vm, this, args| sized(vm, this, args, CHUNKS)),
+        ("windows", 1, |vm, this, args| sized(vm, this, args, WINDOWS)),
+        ("includes", 1, includes),
+        ("join", 1, join),
         ("reduce", 1, reduce),
         ("toArray", 0, to_array),
         ("forEach", 1, |vm, this, args| consume(vm, this, args, 0)),
@@ -154,6 +160,13 @@ const FLAT_MAP: u8 = 2;
 const TAKE: u8 = 3;
 const DROP: u8 = 4;
 const CONCAT: u8 = 5;
+const CHUNKS: u8 = 6;
+const WINDOWS: u8 = 7;
+/// `windows` that also gives a window that is too short.
+const PARTIAL: u8 = 8;
+/// `func` holds the iterators and their `next` methods, `inner` what to use for
+/// finished ones and the names of the results, `count` one of `MODES`.
+const ZIP: u8 = 9;
 
 fn need_object(vm: &mut Vm, this: Value) -> Res<()> {
     if this.as_obj().is_none() {
@@ -207,6 +220,321 @@ fn concat(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     let u = Value::Undefined;
     let h = Helper { kind: CONCAT, iter: u, next: u, func, count: 0.0, inner: None, state: GenState::Start };
     Ok(Value::Obj(vm.new_kind(P::IteratorHelper, Kind::Helper(Box::new(h)))))
+}
+
+/// `chunks` and `windows`.
+fn sized(vm: &mut Vm, this: Value, args: &[Value], mut kind: u8) -> Res {
+    need_object(vm, this)?;
+    let open = Iter { iter: this, next: Value::Undefined, index: Value::Undefined };
+    let size = match arg(args, 0) {
+        Value::Num(n) if n.is_finite() && n.fract() == 0.0 => n,
+        v => {
+            let what = vm.describe(v);
+            let e = vm.type_error(format!("{what} is not an integer"));
+            return Err(vm.iter_abort(&open, e));
+        }
+    };
+    if !(1.0..=u32::MAX as f64).contains(&size) {
+        let e = vm.range_error(format!("Size {size} is out of range"));
+        return Err(vm.iter_abort(&open, e));
+    }
+    if kind == WINDOWS {
+        let how = arg(args, 1);
+        let text = if let Value::Str(s) = how { vm.heap.str(s).to_string() } else { String::new() };
+        if text == "allow-partial" {
+            kind = PARTIAL;
+        } else if !how.is_undefined() && text != "only-full" {
+            let what = vm.describe(how);
+            let e = vm.type_error(format!("{what} must be 'only-full' or 'allow-partial'"));
+            return Err(vm.iter_abort(&open, e));
+        }
+    }
+    let it = direct(vm, this)?;
+    let func = Value::Obj(vm.new_array(Vec::new()));
+    let h = Helper { kind, iter: it.iter, next: it.next, func, count: size, inner: None, state: GenState::Start };
+    Ok(Value::Obj(vm.new_kind(P::IteratorHelper, Kind::Helper(Box::new(h)))))
+}
+
+fn includes(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
+    need_object(vm, this)?;
+    let open = Iter { iter: this, next: Value::Undefined, index: Value::Undefined };
+    let mut skip = match arg(args, 1) {
+        Value::Undefined => 0.0,
+        Value::Num(n) if n.is_infinite() || n.fract() == 0.0 => n,
+        v => {
+            let what = vm.describe(v);
+            let e = vm.type_error(format!("{what} is not an integer"));
+            return Err(vm.iter_abort(&open, e));
+        }
+    };
+    if skip < 0.0 || skip.is_finite() && skip > crate::convert::MAX_SAFE {
+        let e = vm.range_error(format!("{skip} is out of range"));
+        return Err(vm.iter_abort(&open, e));
+    }
+    let mut it = direct(vm, this)?;
+    let wanted = vm.hash_key(arg(args, 0));
+    while let Some(v) = vm.iter_step(&mut it)? {
+        if skip > 0.0 {
+            skip -= 1.0;
+        } else if vm.hash_key(v) == wanted {
+            vm.iter_close(&it)?;
+            return Ok(true.into());
+        }
+    }
+    Ok(false.into())
+}
+
+fn join(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
+    need_object(vm, this)?;
+    let open = Iter { iter: this, next: Value::Undefined, index: Value::Undefined };
+    let sep = match arg(args, 0) {
+        Value::Undefined => ",".into(),
+        v => match vm.to_str(v) {
+            Ok(s) => s,
+            Err(e) => return Err(vm.iter_abort(&open, e)),
+        },
+    };
+    let mut it = direct(vm, this)?;
+    let mut parts = Vec::new();
+    while let Some(v) = vm.iter_step(&mut it)? {
+        parts.push(match v {
+            Value::Undefined | Value::Null => crate::string::Str::empty(),
+            v => match vm.to_str(v) {
+                Ok(s) => s,
+                Err(e) => return Err(vm.iter_abort(&it, e)),
+            },
+        });
+    }
+    vm.join(&parts, &sep)
+}
+
+const MODES: [&str; 3] = ["shortest", "longest", "strict"];
+const LONGEST: usize = 1;
+const STRICT: usize = 2;
+
+/// Closes iterators, last first. The first error wins (IteratorCloseAll).
+fn close_all(vm: &mut Vm, list: &[Iter], mut r: Res<()>) -> Res<()> {
+    for it in list.iter().rev() {
+        r = match r {
+            Err(e) => Err(vm.iter_abort(it, e)),
+            Ok(()) => vm.iter_close(it),
+        };
+    }
+    r
+}
+
+/// `Iterator.zip` and `Iterator.zipKeyed` (joint iteration proposal).
+fn zip(vm: &mut Vm, args: &[Value], keyed: bool) -> Res {
+    let (Value::Obj(items), options) = (arg(args, 0), arg(args, 1)) else {
+        let what = vm.describe(arg(args, 0));
+        return Err(vm.type_error(format!("{what} is not an object")));
+    };
+    let mut mode = 0;
+    let mut padding = Value::Undefined;
+    match options {
+        Value::Undefined => {}
+        Value::Obj(o) => {
+            let k = vm.heap.key("mode");
+            let m = vm.get(o, k)?;
+            if !m.is_undefined() {
+                let text = if let Value::Str(s) = m { vm.heap.str(s).to_string() } else { String::new() };
+                let Some(i) = MODES.iter().position(|x| *x == text) else {
+                    let what = vm.describe(m);
+                    return Err(vm.type_error(format!("{what} is not a valid mode")));
+                };
+                mode = i;
+            }
+            if mode == LONGEST {
+                let k = vm.heap.key("padding");
+                padding = vm.get(o, k)?;
+                if !padding.is_undefined() && padding.as_obj().is_none() {
+                    return Err(vm.type_error("padding is not an object"));
+                }
+            }
+        }
+        _ => return Err(vm.type_error("options is not an object")),
+    }
+    let mut iters: Vec<Iter> = Vec::new();
+    let mut keys = Vec::new();
+    // What is found here stays alive until the helper holds it.
+    macro_rules! check {
+        ($e:expr) => {
+            match $e {
+                Ok(v) => v,
+                Err(e) => return Err(close_all(vm, &iters, Err(e)).err().unwrap_or(e)),
+            }
+        };
+    }
+    if keyed {
+        for k in vm.own_keys(items)? {
+            if !check!(vm.get_own(items, k)).is_some_and(|p| p.attrs & E != 0) {
+                continue;
+            }
+            let v = check!(vm.get(items, k));
+            if v.is_undefined() {
+                continue;
+            }
+            let it = check!(flattenable(vm, v, false));
+            vm.keep(it.iter);
+            vm.keep(it.next);
+            keys.push(k);
+            iters.push(it);
+        }
+    } else {
+        let mut list = vm.iter_open(Value::Obj(items))?;
+        while let Some(v) = check!(vm.iter_step(&mut list)) {
+            match flattenable(vm, v, false) {
+                Ok(it) => {
+                    vm.keep(it.iter);
+                    vm.keep(it.next);
+                    iters.push(it);
+                }
+                Err(e) => {
+                    iters.insert(0, list);
+                    return Err(close_all(vm, &iters, Err(e)).err().unwrap_or(e));
+                }
+            }
+        }
+    }
+    let mut pads = vec![Value::Undefined; iters.len()];
+    if let Value::Obj(p) = padding {
+        if keyed {
+            for (i, &k) in keys.iter().enumerate() {
+                pads[i] = check!(vm.get(p, k));
+                vm.keep(pads[i]);
+            }
+        } else {
+            let mut list = check!(vm.iter_open(padding));
+            let mut more = true;
+            for x in &mut pads {
+                match check!(vm.iter_step(&mut list)) {
+                    Some(v) => *x = v,
+                    None => {
+                        more = false;
+                        break;
+                    }
+                }
+                vm.keep(*x);
+            }
+            if more {
+                check!(vm.iter_close(&list));
+            }
+        }
+    }
+    let names = if keyed {
+        let names = keys.into_iter().map(|k| vm.key_value(k)).collect();
+        Value::Obj(vm.new_array(names))
+    } else {
+        Value::Undefined
+    };
+    let func = Value::Obj(vm.new_array(iters.iter().flat_map(|i| [i.iter, i.next]).collect()));
+    let inner = Some((Value::Obj(vm.new_array(pads)), names));
+    let u = Value::Undefined;
+    let h = Helper { kind: ZIP, iter: u, next: u, func, count: mode as f64, inner, state: GenState::Start };
+    Ok(Value::Obj(vm.new_kind(P::IteratorHelper, Kind::Helper(Box::new(h)))))
+}
+
+/// The items of an array that only this file knows about.
+fn items(vm: &Vm, v: Value) -> Vec<Value> {
+    match v {
+        Value::Obj(o) => match &vm.heap[o].elems {
+            Elems::Dense(v) => v.clone(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+/// The iterators of a `zip` that are not finished.
+fn open_ones(vm: &Vm, list: Value) -> Vec<Iter> {
+    let all = items(vm, list);
+    all.chunks(2).filter(|c| !c[0].is_undefined()).map(|c| Iter { iter: c[0], next: c[1], index: Value::Undefined }).collect()
+}
+
+fn zip_next(vm: &mut Vm, o: ObjId) -> Res<Option<Value>> {
+    let h = state(vm, o);
+    let (list, mode) = (h.func, h.count as usize);
+    let Some((pads, names)) = h.inner else { return Ok(None) };
+    let (all, pads) = (items(vm, list), items(vm, pads));
+    let n = pads.len();
+    let mut out = Vec::with_capacity(n);
+    let finished = |vm: &mut Vm, i: usize| {
+        if let Value::Obj(l) = list {
+            vm.put(l, PropKey::Index(i as u32 * 2), Value::Undefined, WEC);
+        }
+    };
+    for i in 0..n {
+        let mut it = Iter { iter: all[i * 2], next: all[i * 2 + 1], index: Value::Undefined };
+        if it.iter.is_undefined() {
+            out.push(pads[i]);
+            continue;
+        }
+        match vm.iter_step(&mut it) {
+            Ok(Some(v)) => {
+                vm.keep(v);
+                out.push(v);
+                continue;
+            }
+            Err(e) => {
+                finished(vm, i);
+                let open = open_ones(vm, list);
+                return close_all(vm, &open, Err(e)).map(|_| None);
+            }
+            Ok(None) => finished(vm, i),
+        }
+        if mode == LONGEST {
+            if open_ones(vm, list).is_empty() {
+                return Ok(None);
+            }
+            out.push(pads[i]);
+            continue;
+        }
+        let mut r = Ok(());
+        if mode == STRICT {
+            let mut uneven = i > 0;
+            for k in 1..if uneven { 0 } else { n } {
+                let mut it = Iter { iter: all[k * 2], next: all[k * 2 + 1], index: Value::Undefined };
+                match step_only(vm, &mut it) {
+                    Ok(true) => {
+                        uneven = true;
+                        break;
+                    }
+                    Ok(false) => finished(vm, k),
+                    Err(e) => {
+                        finished(vm, k);
+                        r = Err(e);
+                        break;
+                    }
+                }
+            }
+            if uneven {
+                r = Err(vm.type_error("Iterators passed to Iterator.zip have different lengths"));
+            }
+        }
+        let open = open_ones(vm, list);
+        return close_all(vm, &open, r).map(|_| None);
+    }
+    if n == 0 {
+        return Ok(None);
+    }
+    if names.is_undefined() {
+        return Ok(Some(Value::Obj(vm.new_array(out))));
+    }
+    let result = vm.new_with(None, Kind::Ordinary);
+    for (k, v) in items(vm, names).into_iter().zip(out) {
+        let k = vm.to_key(k)?;
+        vm.put(result, k, v, WEC);
+    }
+    Ok(Some(Value::Obj(result)))
+}
+/// Whether there is another value, without asking for it.
+fn step_only(vm: &mut Vm, it: &mut Iter) -> Res<bool> {
+    let r = vm.call(it.next, it.iter, &[])?;
+    let Value::Obj(r) = r else {
+        let what = vm.describe(r);
+        return Err(vm.type_error(format!("Iterator result {what} is not an object")));
+    };
+    let done = vm.get(r, a::DONE)?;
+    Ok(!vm.truthy(done))
 }
 
 fn this_helper<'a>(vm: &'a mut Vm, this: Value, name: &str) -> Res<(ObjId, &'a mut Helper)> {
@@ -284,6 +612,31 @@ fn advance(vm: &mut Vm, o: ObjId) -> Res<Option<Value>> {
                 }
                 state(vm, o).count -= 1.0;
             }
+            CHUNKS | WINDOWS | PARTIAL => {
+                let Value::Obj(buffer) = func else { return Ok(None) };
+                let v = vm.iter_step(&mut it)?;
+                let Elems::Dense(list) = &mut vm.heap[buffer].elems else { return Ok(None) };
+                if v.is_some() && list.len() as f64 == n {
+                    list.remove(0);
+                }
+                list.extend(v);
+                let full = list.len() as f64 == n;
+                let copy = if kind == CHUNKS && (full || v.is_none()) { std::mem::take(list) } else { list.clone() };
+                if v.is_none() {
+                    // What is left comes out once, and then it is over.
+                    state(vm, o).iter = Value::Undefined;
+                    if copy.is_empty() || kind == WINDOWS || kind == PARTIAL && full {
+                        return Ok(None);
+                    }
+                } else if !full {
+                    continue;
+                }
+                if v.is_none() && kind == PARTIAL {
+                    vm.heap[buffer].elems = Elems::Dense(Vec::new());
+                }
+                return Ok(Some(Value::Obj(vm.new_array(copy))));
+            }
+            ZIP => return zip_next(vm, o),
             FLAT_MAP => {
                 if let Some((iter, next)) = state(vm, o).inner {
                     let mut inner = Iter { iter, next, index: Value::Undefined };
@@ -328,7 +681,16 @@ fn helper_return(vm: &mut Vm, this: Value, _: &[Value]) -> Res {
         GenState::Running => return Err(vm.type_error("Generator is already running")),
         GenState::Done => {}
         s => {
-            h.state = GenState::Running;
+            // It counts as running only once it has begun.
+            h.state = if s == GenState::Start { GenState::Done } else { GenState::Running };
+            if h.kind == ZIP {
+                let list = h.func;
+                let open = open_ones(vm, list);
+                let r = close_all(vm, &open, Ok(()));
+                state(vm, o).state = GenState::Done;
+                r?;
+                return Ok(vm.iter_result(Value::Undefined, true));
+            }
             let (iter, next, inner) = (h.iter, h.next, h.inner.take());
             let outer = Iter { iter, next, index: Value::Undefined };
             let mut r = Ok(());

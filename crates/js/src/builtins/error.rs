@@ -37,6 +37,34 @@ pub fn install(vm: &mut Vm) {
     }
     let p = vm.p(P::Error);
     vm.method(p, "toString", 0, to_string);
+    // Errors have a property of their own as well, like in V8.
+    let get = vm.new_native("get stack", 0, |vm, this, _| {
+        let Value::Obj(o) = this else { return vm.incompatible("get Error.prototype.stack", this) };
+        let Kind::Error(t) = &vm.heap[o].kind else { return Ok(Value::Undefined) };
+        let s = match t.clone() {
+            Some(t) => vm.format_trace(&t),
+            None => String::new(),
+        };
+        Ok(vm.new_str(s))
+    });
+    let set = vm.new_native("set stack", 1, |vm, this, args| {
+        let Value::Obj(o) = this else { return vm.incompatible("set Error.prototype.stack", this) };
+        let v = arg(args, 0);
+        if !matches!(v, Value::Str(_)) {
+            return Err(vm.type_error("The stack of an error must be a string"));
+        }
+        if o == vm.p(P::Error) {
+            return Err(vm.type_error("Cannot assign to read only property 'stack' of object"));
+        }
+        if vm.get_own(o, a::STACK.into())?.is_none() {
+            vm.create(o, a::STACK, v)?;
+        } else {
+            vm.set(o, a::STACK, v)?;
+        }
+        Ok(Value::Undefined)
+    });
+    let both = vm.accessor(Value::Obj(get), Value::Obj(set));
+    vm.put(p, a::STACK.into(), both, C | ACCESSOR);
     if let Some(c) = base {
         vm.constant(c, "stackTraceLimit", Value::Num(10.0), WEC);
         vm.method(c, "captureStackTrace", 2, |vm, _, args| {
