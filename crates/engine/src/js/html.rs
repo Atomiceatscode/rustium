@@ -677,6 +677,7 @@ macro_rules! state_flag {
 }
 
 const METHODS: &[&str] = &["get", "post", "dialog"];
+const REFERRERS: &[&str] = &["no-referrer", "no-referrer-when-downgrade", "same-origin", "origin", "strict-origin", "origin-when-cross-origin", "strict-origin-when-cross-origin", "unsafe-url"];
 const ENCTYPES: &[&str] = &["application/x-www-form-urlencoded", "multipart/form-data", "text/plain"];
 const CORS: Reflect = Nullable;
 
@@ -1064,7 +1065,7 @@ const HYPERLINK: &[M] = &[
     M::Attr("download", "download", Text),
     M::Attr("ping", "ping", Text),
     M::Attr("rel", "rel", Text),
-    M::Attr("referrerPolicy", "referrerpolicy", Text),
+    M::Attr("referrerPolicy", "referrerpolicy", Keyword(REFERRERS, "", "")),
     REL_LIST,
 ];
 const REL_LIST: M = M::Get("relList", |vm, this, _| {
@@ -1112,7 +1113,7 @@ const IMAGE: &[M] = &[
     M::Attr("crossOrigin", "crossorigin", CORS),
     M::Attr("useMap", "usemap", Text),
     M::Attr("isMap", "ismap", Flag),
-    M::Attr("referrerPolicy", "referrerpolicy", Text),
+    M::Attr("referrerPolicy", "referrerpolicy", Keyword(REFERRERS, "", "")),
     M::Attr("decoding", "decoding", Keyword(&["async", "sync", "auto"], "auto", "auto")),
     M::Attr("loading", "loading", LOADING),
     M::Attr("fetchPriority", "fetchpriority", Keyword(&["high", "low", "auto"], "auto", "auto")),
@@ -1171,7 +1172,7 @@ const SCRIPT: &[M] = &[
     M::Attr("defer", "defer", Flag),
     M::Attr("crossOrigin", "crossorigin", CORS),
     M::Attr("integrity", "integrity", Text),
-    M::Attr("referrerPolicy", "referrerpolicy", Text),
+    M::Attr("referrerPolicy", "referrerpolicy", Keyword(REFERRERS, "", "")),
     M::Attr("fetchPriority", "fetchpriority", Keyword(&["high", "low", "auto"], "auto", "auto")),
     M::Attr("charset", "charset", Text),
     M::Attr("event", "event", Text),
@@ -1426,7 +1427,23 @@ const ANY: &[M] = &[
             Ok(Value::Undefined)
         },
     ),
-    M::Attr("nonce", "nonce", Text),
+    M::GetSet(
+        "nonce",
+        |vm, this, _| {
+            let n = element(vm, this)?;
+            let e = core(vm).doc.element(n);
+            let v = e.map(|e| e.state.nonce.as_deref().or(e.attr("nonce")).unwrap_or("").to_string());
+            Ok(vm.new_str(v.unwrap_or_default()))
+        },
+        |vm, this, args| {
+            let n = element(vm, this)?;
+            let v = vm.to_text(arg(args, 0))?;
+            if let Some(e) = core(vm).doc.element_mut(n) {
+                e.state.nonce = Some(v);
+            }
+            Ok(Value::Undefined)
+        },
+    ),
     M::Attr("autofocus", "autofocus", Flag),
     M::Fn("focus", 0, |vm, this, args| {
         let n = element(vm, this)?;
@@ -1787,7 +1804,7 @@ pub(super) const DEFS: &[Def] = &[
             M::Attr("hreflang", "hreflang", Text),
             M::Attr("type", "type", Text),
             M::Attr("as", "as", Text),
-            M::Attr("referrerPolicy", "referrerpolicy", Text),
+            M::Attr("referrerPolicy", "referrerpolicy", Keyword(REFERRERS, "", "")),
             M::Attr("fetchPriority", "fetchpriority", Keyword(&["high", "low", "auto"], "auto", "auto")),
             M::Attr("imageSrcset", "imagesrcset", Text),
             M::Attr("imageSizes", "imagesizes", Text),
@@ -1929,7 +1946,7 @@ pub(super) const DEFS: &[Def] = &[
         M::Attr("allowFullscreen", "allowfullscreen", Flag),
         M::Attr("width", "width", Text),
         M::Attr("height", "height", Text),
-        M::Attr("referrerPolicy", "referrerpolicy", Text),
+        M::Attr("referrerPolicy", "referrerpolicy", Keyword(REFERRERS, "", "")),
         M::Attr("loading", "loading", LOADING),
         M::Attr("align", "align", Text),
         M::Attr("scrolling", "scrolling", Text),

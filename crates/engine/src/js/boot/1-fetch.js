@@ -291,6 +291,12 @@ class Request {
       redirect: pick('redirect', 'follow'), referrer: pick('referrer', 'about:client'), referrerPolicy: pick('referrerPolicy', ''),
       integrity: pick('integrity', ''), keepalive: !!(init.keepalive ?? from?.keepalive), destination: '',
     };
+    if (!POLICIES.has(this.#r.referrerPolicy)) throw new TypeError(`Failed to construct 'Request': The provided value '${this.#r.referrerPolicy}' is not a valid enum value of type ReferrerPolicy.`);
+    if (init.referrer !== undefined) {
+      const text = usv(init.referrer), p = text && N.resolve(text);
+      if (text && !p) throw new TypeError(`Failed to construct 'Request': Referrer '${text}' is not a valid URL.`);
+      this.#r.referrer = !text ? '' : p[HREF] === 'about:client' || p[ORIGIN] !== origin() ? 'about:client' : p[HREF];
+    }
     let body = null;
     if (init.body !== undefined && init.body !== null) {
       if (method === 'GET' || method === 'HEAD') throw new TypeError("Failed to construct 'Request': Request with GET/HEAD method cannot have body.");
@@ -394,17 +400,24 @@ const SAFE = new Set(['accept', 'accept-language', 'content-language', 'content-
 const EXPOSED = new Set(['cache-control', 'content-language', 'content-length', 'content-type', 'expires', 'last-modified', 'pragma']);
 const isSafe = ([n, v]) => SAFE.has(n) && v.length <= 128 && (n !== 'content-type' || /^\s*(application\/x-www-form-urlencoded|multipart\/form-data|text\/plain)\s*(;|$)/i.test(v));
 
+const POLICIES = new Set(['', 'no-referrer', 'no-referrer-when-downgrade', 'same-origin', 'origin', 'strict-origin', 'origin-when-cross-origin', 'strict-origin-when-cross-origin', 'unsafe-url']);
 const CACHE_MODES = ['default', 'no-store', 'reload', 'no-cache', 'force-cache', 'only-if-cached'];
 
 /** One request with the rules that keep the data of other sites private.
  * Calls back with an error, or type, status, url, headers, and bytes. With
  * `live` there can be a stream in place of the bytes. */
-function load({ sync = false, parts, method, headers, body, mode = 'cors', credentials = 'same-origin', redirect = 'follow', cache = 'default', background = true, live = false, media = false }, done) {
+function load({ sync = false, parts, method, headers, body, mode = 'cors', credentials = 'same-origin', redirect = 'follow', cache = 'default', background = true, live = false, media = false, quiet = false, referrer, policy }, done) {
+  const first = parts[HREF];
   let id = 0, stopped = false, feed = null;
   const fail = (why) => { if (!stopped) done(why ?? 'Failed to fetch'); };
   const self = origin(), later = sync ? (f) => f() : queueMicrotask;
-  const request = sync ? (...a) => { const f = a.pop(); f(...N.fetchNow(...a)); return 0; } : N.fetch;
   const step = (parts, method, body, hops, tainted) => {
+    const request = (...a) => {
+      const f = a.pop(), rest = [referrer, policy, hops ? first : undefined];
+      if (!sync) return N.fetch(...a, f, ...rest);
+      f(...N.fetchNow(...a, null, ...rest));
+      return 0;
+    };
     const scheme = parts[PROTOCOL];
     const local = scheme === 'data:' || scheme === 'blob:' && parts[ORIGIN] === self;
     if (scheme === 'blob:' && !local || scheme === 'about:') return later(() => fail());
@@ -419,7 +432,7 @@ function load({ sync = false, parts, method, headers, body, mode = 'cors', crede
     extra.push(['sec-fetch-dest', 'empty'], ['sec-fetch-mode', mode], ['sec-fetch-site', cross ? 'cross-site' : 'same-origin']);
     const allowed = (h) => { const o = h.get('access-control-allow-origin'); return o === self || o === '*' && !cookies ? !cookies || h.get('access-control-allow-credentials') === 'true' : false; };
     const go = () => {
-      id = request(parts[HREF], method, [...list, ...extra].flat(), body, (cookies ? 0 : 1) | 2 | (live && (media || mode !== 'no-cors') ? 8 : 0) | CACHE_MODES.indexOf(cache) << 4, (err, status, url, pairs, buffer, more) => {
+      id = request(parts[HREF], method, [...list, ...extra].flat(), body, (cookies ? 0 : 1) | 2 | (live && (media || mode !== 'no-cors') ? 8 : 0) | CACHE_MODES.indexOf(cache) << 4 | (quiet ? 256 : 0) | (media ? 512 : 0), (err, status, url, pairs, buffer, more) => {
         if (stopped) return;
         if (feed) return feed(err, status);
         if (err) return fail(err);
@@ -438,6 +451,8 @@ function load({ sync = false, parts, method, headers, body, mode = 'cors', crede
           if (mode === 'cors' && next && next[ORIGIN] !== parts[ORIGIN] && (next[USERNAME] || next[PASSWORD])) return fail();
           if (!next || hops >= 20 || !/^https?:$/.test(next[PROTOCOL])) return fail();
           if (!next[HASH] && parts[HASH]) { const n = N.setUrlPart(next[HREF], 'hash', parts[HASH]); if (n) next.splice(0, next.length, ...n); }
+          const told = (all.get('referrer-policy') ?? '').split(',').map((x) => x.trim().toLowerCase()).filter((x) => x && POLICIES.has(x)).pop();
+          if (told) policy = told;
           const get = status === 303 && method !== 'HEAD' || (status === 301 || status === 302) && method === 'POST';
           return step(next, get ? 'GET' : method, get ? null : body, hops + 1, cross && next[ORIGIN] !== parts[ORIGIN]);
         }
@@ -498,7 +513,7 @@ extend(global, {
       let got = null;
       const send = (bytes) => {
         if (s.signal.aborted) return;
-        stop = load({ ...s, headers: headerList(s.headers), body: bytes, live: true }, (err, x) => {
+        stop = load({ ...s, referrer: s.referrer === 'about:client' ? undefined : s.referrer, policy: s.referrerPolicy || undefined, headers: headerList(s.headers), body: bytes, live: true }, (err, x) => {
           if (err) return fail();
           const r = newResponse({ type: x.type, url: x.url, status: x.status, statusText: x.type === 'opaque' ? '' : x.reason ?? STATUS[x.status] ?? '', redirected: x.redirected }, x.headers, x.bytes, x.stream);
           got = bodies.get(r);
@@ -771,3 +786,44 @@ Object.defineProperty(WebSocket, 'length', { value: 1, configurable: true });
 constants(WebSocket, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
 N.handlers(WebSocket.prototype, ['open', 'message', 'error', 'close']);
 expose('WebSocket', WebSocket);
+
+// ---- content security policy --------------------------------------------
+
+const VIOLATION = { documentURI: '', referrer: '', blockedURI: '', violatedDirective: '', effectiveDirective: '', originalPolicy: '', sourceFile: '', sample: '', disposition: 'enforce', statusCode: 0, lineNumber: 0, columnNumber: 0 };
+class SecurityPolicyViolationEvent extends Event {
+  #v;
+  constructor(type, init = {}) {
+    need(arguments, 1, 'constructor', 'SecurityPolicyViolationEvent');
+    super(type, init);
+    init ??= {};
+    this.#v = { ...VIOLATION };
+    for (const [k, d] of Object.entries(VIOLATION)) if (init[k] !== undefined) this.#v[k] = typeof d === 'number' ? init[k] >>> 0 : `${init[k]}`;
+    if (!['enforce', 'report'].includes(this.#v.disposition)) throw new TypeError(`Failed to construct 'SecurityPolicyViolationEvent': The provided value '${init.disposition}' is not a valid enum value of type SecurityPolicyViolationEventDisposition.`);
+  }
+  get documentURI() { return this.#v.documentURI; }
+  get referrer() { return this.#v.referrer; }
+  get blockedURI() { return this.#v.blockedURI; }
+  get violatedDirective() { return this.#v.violatedDirective; }
+  get effectiveDirective() { return this.#v.effectiveDirective; }
+  get originalPolicy() { return this.#v.originalPolicy; }
+  get sourceFile() { return this.#v.sourceFile; }
+  get sample() { return this.#v.sample; }
+  get disposition() { return this.#v.disposition; }
+  get statusCode() { return this.#v.statusCode; }
+  get lineNumber() { return this.#v.lineNumber; }
+  get columnNumber() { return this.#v.columnNumber; }
+}
+expose('SecurityPolicyViolationEvent', SecurityPolicyViolationEvent);
+register('violated', (node, reportOnly, directive, blockedURI, originalPolicy, sample, documentURI, referrer, sourceFile, group, reports, lineNumber, columnNumber, statusCode) => {
+  const disposition = reportOnly ? 'report' : 'enforce';
+  const init = { documentURI, referrer, blockedURI, violatedDirective: directive, effectiveDirective: directive, originalPolicy, sourceFile, sample, disposition, statusCode, lineNumber, columnNumber };
+  N.fire(node ?? global.document ?? global, new SecurityPolicyViolationEvent('securitypolicyviolation', { ...init, bubbles: true, composed: true }));
+  if (!reports.length) return;
+  const report = { 'document-uri': documentURI, referrer, 'violated-directive': directive, 'effective-directive': directive, 'original-policy': originalPolicy, disposition, 'blocked-uri': blockedURI, 'status-code': statusCode, 'script-sample': sample };
+  if (sourceFile) Object.assign(report, { 'source-file': sourceFile, 'line-number': lineNumber, 'column-number': columnNumber });
+  const body = N.utf8 ? N.utf8(JSON.stringify({ 'csp-report': report })) : new TextEncoder().encode(JSON.stringify({ 'csp-report': report }));
+  for (const u of reports) {
+    const parts = N.resolve(u);
+    if (parts) load({ parts, method: 'POST', headers: [['content-type', 'application/csp-report']], body, mode: 'no-cors', credentials: 'same-origin', quiet: true }, () => {});
+  }
+});

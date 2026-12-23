@@ -75,7 +75,7 @@ impl<'a> Passer<'a> {
             _ => return false,
         };
         self.sink.begun.store(true, Ordering::Relaxed);
-        (self.sink.tell)(Part::Head(Response { url: self.url.clone(), status, headers: h.clone(), body: Vec::new() }));
+        (self.sink.tell)(Part::Head(Response { url: self.url.clone(), status, headers: h.clone(), body: Vec::new(), referrer: None }));
         true
     }
     pub fn push(&mut self, b: &[u8]) -> Result<(), Error> {

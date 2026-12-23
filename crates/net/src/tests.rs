@@ -108,9 +108,12 @@ fn bad_responses() {
 fn referrers() {
     let u = |s| Url::parse(s).unwrap();
     let from = u("https://user:pw@a.com/p?q#f");
-    assert_eq!(referrer(&from, &u("https://a.com/x")).as_deref(), Some("https://a.com/p?q"));
-    assert_eq!(referrer(&from, &u("https://b.com/x")).as_deref(), Some("https://a.com/"));
-    assert_eq!(referrer(&from, &u("http://a.com/x")), None);
+    assert_eq!(referrer(&from, &u("https://a.com/x"), ReferrerPolicy::default()).as_deref(), Some("https://a.com/p?q"));
+    assert_eq!(referrer(&from, &u("https://b.com/x"), ReferrerPolicy::default()).as_deref(), Some("https://a.com/"));
+    assert_eq!(referrer(&from, &u("http://a.com/x"), ReferrerPolicy::default()), None);
+    assert_eq!(referrer(&from, &u("http://b.com/x"), ReferrerPolicy::UnsafeUrl).as_deref(), Some("https://a.com/p?q"));
+    assert_eq!(referrer(&from, &u("https://a.com/x"), ReferrerPolicy::Origin).as_deref(), Some("https://a.com/"));
+    assert_eq!(referrer(&from, &u("https://a.com/x"), ReferrerPolicy::from_header("no-referrer, what").unwrap()), None);
 }
 
 #[test]

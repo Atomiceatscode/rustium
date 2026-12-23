@@ -1,5 +1,6 @@
 //! What the boot code needs for messages, `blob:` URLs and workers.
 
+use crate::policy::Use;
 use super::window::url_arg;
 use super::*;
 use crate::core::Cors;
@@ -116,6 +117,10 @@ fn new_worker(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
         "include" => Cors::Include,
         _ => Cors::SameOrigin,
     };
+    let core_ = core(vm);
+    let allowed = core_.may_use(Use::Worker, &url, &url, &Default::default());
+    let guard = core_.guard(Use::Worker, &url, &Default::default());
+    let rules = core_.rules.clone();
     let owner = address(vm);
     let (here, there) = post::pair();
     post::assign(here, Some(owner.clone()));
@@ -126,11 +131,11 @@ fn new_worker(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     core_.background += 1;
     core_.js.fetches.insert(id, arg(args, 5));
     let origin = if url.scheme == "data" { core_.env.opaque_origin() } else { core_.origin.clone() };
-    let referrer = core_.url.clone();
+    let referrer = core_.source_url();
     let deliver = owner.deliver.clone();
     let fetcher = core_.env.fetcher.sharing(move |r| deliver(r));
-    let start = worker::Start { url, name, module, shared, port: there, origin, referrer, cors, owner: (owner.clone(), id), fetcher };
-    match worker::start(start) {
+    let start = worker::Start { url, name, module, shared, port: there, origin, referrer, cors, owner: (owner.clone(), id), fetcher, rules, guard };
+    match if allowed { worker::start(start) } else { Err("a policy forbids it".into()) } {
         Ok(h) => drop(core_.js.workers.insert(id, h)),
         Err(e) => owner.send(crate::fetcher::Kind::Worker(id), Payload::Worker(WorkerEvent::Failed(e))),
     }

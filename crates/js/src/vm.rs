@@ -96,6 +96,8 @@ pub struct Hooks {
     /// Loads a module for `import()`: referrer, specifier, options and the
     /// promise to settle.
     pub import: Option<fn(&mut Vm, Option<u32>, Str, Str, ObjId)>,
+    /// Decides whether text may become code; if not, why.
+    pub code: Option<fn(&mut Vm, &str) -> Result<(), String>>,
     /// Completes `import.meta`.
     pub import_meta: Option<fn(&mut Vm, u32, ObjId)>,
     pub get_own: Option<fn(&mut Vm, ObjId, PropKey) -> Res<Option<Prop>>>,
@@ -1295,6 +1297,7 @@ impl Vm {
     pub(crate) fn eval(&mut self, src: Value, place: Option<(Rc<Unit>, ScopeId, EnvId)>) -> Res {
         let Value::Str(s) = src else { return Ok(src) };
         let text = source_text(&self.heap.str(s));
+        self.check_code(&text)?;
         let source = self.nested_source(&text);
         let mut cx = Context::default();
         let mut privates = Vec::new();
@@ -1410,6 +1413,13 @@ impl Vm {
     }
 
     /// What the `Function` constructor and its relatives do.
+    /// Throws if text must not become code here.
+    pub(crate) fn check_code(&mut self, text: &str) -> Res<()> {
+        match self.hooks.code.map(|f| f(self, text)) {
+            Some(Err(why)) => Err(self.make_error(P::EvalError, why)),
+            _ => Ok(()),
+        }
+    }
     pub fn new_function(&mut self, args: &[Value], prefix: &str, new_target: Value, default: P) -> Res {
         let mut params = String::new();
         let (body, first) = args.split_last().map_or((Value::Undefined, args), |(b, f)| (*b, f));

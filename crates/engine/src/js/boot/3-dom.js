@@ -81,8 +81,12 @@ fill(Document, {
   clear() {}, captureEvents() {}, releaseEvents() {},
 });
 const fonts = pageFonts = new FontFaceSet(SECRET);
-Object.defineProperty(document, 'location', { get: { location() { return location; } }.location, set: { location(v) { location.href = v; } }.location, enumerable: true, configurable: false });
-delete Document.prototype.location;
+{
+  // Every document has its own, but with the same functions.
+  const at = { ...Object.getOwnPropertyDescriptor(Document.prototype, 'location'), enumerable: true, configurable: false };
+  delete Document.prototype.location;
+  Object.defineProperty(document, 'location', at);
+}
 fill(ShadowRoot, {
   get activeElement() { return N.activeIn(this); },
   get fullscreenElement() { return fullscreenIn(this); }, set fullscreenElement(v) {}, get pointerLockElement() { return null; }, get pictureInPictureElement() { return null; },

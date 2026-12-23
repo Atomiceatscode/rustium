@@ -192,6 +192,16 @@ impl Tokenizer {
         }
     }
 
+    /// The line of the current position. `known` keeps where that was last
+    /// asked, so that long documents are only gone through once.
+    pub fn line(&self, known: &mut (usize, u32)) -> u32 {
+        if known.0 > self.pos {
+            *known = (0, 0);
+        }
+        known.1 += self.input[known.0..self.pos.min(self.input.len())].iter().filter(|&&c| c == '\n').count() as u32;
+        known.0 = self.pos.min(self.input.len());
+        known.1 + 1
+    }
     /// How many characters have been read.
     pub fn position(&self) -> usize {
         self.pos

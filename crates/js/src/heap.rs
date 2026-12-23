@@ -350,6 +350,8 @@ pub enum Elems {
 pub struct Object {
     pub shape: ShapeId,
     pub extensible: bool,
+    /// Its prototype stays, and it stays extensible.
+    pub locked: bool,
     /// Some object has this one as its prototype.
     pub is_proto: bool,
     pub slots: Vec<Value>,
@@ -826,6 +828,7 @@ impl Heap {
                 self.objs.push(Object {
                     shape,
                     extensible: true,
+                    locked: false,
                     is_proto: false,
                     slots: Vec::new(),
                     elems: Elems::Dense(Vec::new()),
@@ -1359,7 +1362,7 @@ impl Heap {
                     Elems::Dense(v) if v.capacity() == 0 => {}
                     e => *e = Elems::Dense(Vec::new()),
                 }
-                (o.shape, o.extensible, o.is_proto) = (ShapeId(0), true, false);
+                (o.shape, o.extensible, o.locked, o.is_proto) = (ShapeId(0), true, false, false);
                 self.free_objs.push(i as u32);
             }
         }

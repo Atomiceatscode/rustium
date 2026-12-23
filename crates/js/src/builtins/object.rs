@@ -87,6 +87,9 @@ pub fn install(vm: &mut Vm) {
 
 fn proto_error(vm: &mut Vm, o: ObjId, p: Value) -> Value {
     let what = vm.describe_object(o);
+    if vm.heap[o].locked {
+        return vm.type_error(format!("Immutable prototype object '{what}' cannot have their prototype set"));
+    }
     if vm.heap[o].extensible && vm.immutable_proto != Some(o) {
         if p.as_obj().is_some() {
             return vm.type_error("Cyclic __proto__ value");

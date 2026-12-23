@@ -1250,6 +1250,7 @@ const location = new Location(SECRET);
     if (!p) throw error('SyntaxError', `Failed to set the 'href' property on 'Location': '${url}' is not a valid URL.`);
     go(p[HREF], replace);
   };
+  let ancestorList = null;
   const members = {
     get href() { return N.pageUrl(); }, set href(v) { to(v, false); },
     get origin() { return part(ORIGIN); },
@@ -1264,8 +1265,12 @@ const location = new Location(SECRET);
     assign(url) { need(arguments, 1, 'assign', 'Location'); to(url, false); },
     replace(url) { need(arguments, 1, 'replace', 'Location'); to(url, true); },
     reload() { N.go(0); },
-    toString() { return N.pageUrl(); },
-    get ancestorOrigins() { return Object.freeze([]); },
+    toString() { if (this !== location) throw new TypeError('Illegal invocation'); return N.pageUrl(); },
+    get ancestorOrigins() {
+      const l = N.ancestors();
+      if (!ancestorList || l.length !== ancestorList[0]) ancestorList = [l.length, wrapNames(new DOMStringList(SECRET, l))];
+      return ancestorList[1];
+    },
   };
   for (const k of Reflect.ownKeys(members)) {
     const d = Object.getOwnPropertyDescriptor(members, k);
@@ -1275,6 +1280,7 @@ const location = new Location(SECRET);
   Object.defineProperty(location, 'valueOf', { value: Object.prototype.valueOf });
   Object.defineProperty(location, Symbol.toPrimitive, { value: undefined });
 }
+N.lock(location);
 expose('Location', Location);
 
 const states = new Map();
@@ -1291,7 +1297,7 @@ class History {
   #change(name, data, url, replace) {
     const here = pageParts();
     let href = here[HREF];
-    if (url !== undefined && url !== null) {
+    if (url !== undefined && url !== null && `${url}` !== '') {
       const p = N.resolve(url);
       if (!p) throw error('SecurityError', `Failed to execute '${name}' on 'History': A history state object with URL '${url}' cannot be created in a document with origin '${here[ORIGIN]}' and URL '${here[HREF]}'.`);
       const same = [PROTOCOL, USERNAME, PASSWORD, HOST].every((i) => p[i] === here[i]) && (here[PROTOCOL] !== 'file:' || p[PATHNAME] === here[PATHNAME]);
@@ -1589,7 +1595,7 @@ extend(global, {
   get originAgentCluster() { return false; },
   get localStorage() { return N.storage(true); },
   get sessionStorage() { return N.storage(false); },
-  alert(message = '') { N.log('info', `alert: ${message}`); },
+  alert(message = '') { if (N.permits('allow-modals')) N.log('info', `alert: ${message}`); },
   confirm(message = '') { N.log('info', `confirm: ${message}`); return false; },
   prompt(message = '', value = '') { N.log('info', `prompt: ${message}`); return null; },
   print() {}, stop() { if (navigationObject) abortNavigation(); N.stop(); }, focus() {}, blur() {}, close() { N.close(); },
@@ -1710,6 +1716,8 @@ extend(Document, { parseHTMLUnsafe(html) { need(arguments, 1, 'parseHTMLUnsafe',
 class XMLSerializer { serializeToString(n) { if (!(n instanceof Node)) throw new TypeError("Failed to execute 'serializeToString' on 'XMLSerializer': parameter 1 is not of type 'Node'."); return N.serializeXML(n); } }
 expose('XMLSerializer', XMLSerializer);
 register('parseJSON', (s) => JSON.parse(s));
+register('keepText', (s) => s);
+register('parseSheet', (s) => { const x = new CSSStyleSheet(); x.replaceSync(s); return x; });
 register('importMap', (s) => {
   const m = JSON.parse(s), out = [];
   const add = (scope, map) => { for (const k of Object.keys(map ?? {})) if (k) out.push(scope, k, typeof map[k] === 'string' ? map[k] : ''); };

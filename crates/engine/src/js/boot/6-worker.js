@@ -119,7 +119,7 @@ register('workerScope', (shared, module, name) => {
       });
       for (const p of list) {
         const fail = () => { throw error('NetworkError', `Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '${p[HREF]}' failed to load.`); };
-        const [err, status, url, headers, body] = N.fetchNow(p[HREF], 'GET', ['accept', '*/*', 'sec-fetch-dest', 'script', 'sec-fetch-mode', 'no-cors'], null, 0);
+        const [err, status, url, headers, body] = N.fetchNow(p[HREF], 'GET', ['accept', '*/*', 'sec-fetch-dest', 'script', 'sec-fetch-mode', 'no-cors'], null, 1024);
         if (err || status < 200 || status > 299) fail();
         let type = '';
         for (let i = 0; i < headers.length; i += 2) if (headers[i].toLowerCase() === 'content-type') type = headers[i + 1];

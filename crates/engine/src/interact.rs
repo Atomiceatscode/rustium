@@ -1,5 +1,6 @@
 //! What pointer and keyboard do to a page.
 
+use crate::policy::{Asker, Use};
 use rustium_css::style::Overflow;
 use rustium_paint::Bar;
 use crate::core::{Action, Core, Dirty, Task};
@@ -747,6 +748,9 @@ pub(crate) fn send_form(vm: &mut Vm, form: NodeId, submitter: Option<NodeId>) {
         }
         return;
     }
+    if !core_.rules.permits("allow-forms") {
+        return core_.log("error", "Blocked form submission because the form's frame is sandboxed and the 'allow-forms' permission is not set.");
+    }
     let target = attr("formtarget", "target").unwrap_or("").to_string();
     let rel = doc.attr(form, "rel").unwrap_or("").to_string();
     let charset = forms::encoding_of(doc, form, core_.charset()).name();
@@ -769,7 +773,12 @@ pub(crate) fn send_form(vm: &mut Vm, form: NodeId, submitter: Option<NodeId>) {
         return;
     }
     let Some((url, mut request)) = forms::submit(doc, form, submitter, entries, &|u| core_.resolve(u).ok(), &core_.url, core_.charset()) else { return };
-    request.referrer = Some(core_.url.clone());
+    if !core_.may_use(Use::FormAction, &url, &url, &Asker::default()) {
+        return;
+    }
+    request.guard = core_.guard(Use::FormAction, &url, &Asker::default());
+    request.referrer = Some(core_.source_url());
+    request.policy = core_.referral();
     let mut reason = std::mem::take(&mut core_.frames.reason);
     (reason.source, reason.form) = (submitter.or(Some(form)), request.method == "POST");
     reason.early = !core_.js.scripts.load_over && !reason.user;

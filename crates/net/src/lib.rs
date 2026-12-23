@@ -62,6 +62,8 @@ pub enum Error {
     /// The server's reply was not valid HTTP.
     Protocol(&'static str),
     TooManyRedirects,
+    /// A policy of the page forbids it.
+    Blocked,
     UnsupportedScheme(String),
     /// A port that belongs to another protocol.
     BlockedPort(u16),
@@ -77,6 +79,7 @@ impl fmt::Display for Error {
             Error::Tls(e) => write!(f, "secure connection failed: {e}"),
             Error::Protocol(m) => write!(f, "invalid response: {m}"),
             Error::TooManyRedirects => f.write_str("too many redirects"),
+            Error::Blocked => f.write_str("blocked by a policy"),
             Error::UnsupportedScheme(s) => write!(f, "cannot open {s}: URLs"),
             Error::BlockedPort(p) => write!(f, "port {p} is not used for the web"),
             Error::BadUrl => f.write_str("invalid URL"),
@@ -103,6 +106,11 @@ impl Headers {
     pub fn get(&self, name: &str) -> Option<&str> {
         self.0.iter().find(|h| h.0.eq_ignore_ascii_case(name)).map(|h| h.1.as_str())
     }
+    /// All values of a header, as one list.
+    pub fn all(&self, name: &str) -> Option<String> {
+        let l: Vec<&str> = self.0.iter().filter(|h| h.0.eq_ignore_ascii_case(name)).map(|h| h.1.as_str()).collect();
+        (!l.is_empty()).then(|| l.join(", "))
+    }
     fn has_token(&self, name: &str, token: &str) -> bool {
         self.0
             .iter()
@@ -119,6 +127,8 @@ pub struct Response {
     pub status: u16,
     pub headers: Headers,
     pub body: Vec<u8>,
+    /// What the last request told about where it came from.
+    pub referrer: Option<String>,
 }
 
 impl Response {
@@ -127,7 +137,50 @@ impl Response {
     }
     fn local(url: &Url, content_type: &str, body: Vec<u8>) -> Self {
         let headers = Headers(vec![("Content-Type".into(), content_type.into())]);
-        Response { url: url.clone(), status: 200, headers, body }
+        Response { url: url.clone(), status: 200, headers, body, referrer: None }
+    }
+}
+
+/// How much a request tells about the page that it comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReferrerPolicy {
+    NoReferrer,
+    NoReferrerWhenDowngrade,
+    Origin,
+    OriginWhenCrossOrigin,
+    SameOrigin,
+    StrictOrigin,
+    #[default]
+    StrictOriginWhenCrossOrigin,
+    UnsafeUrl,
+}
+impl ReferrerPolicy {
+    pub fn parse(s: &str) -> Option<ReferrerPolicy> {
+        use ReferrerPolicy::*;
+        Some(match s.trim_matches([' ', '\t', '\n', '\r', '\x0c']).to_ascii_lowercase().as_str() {
+            "no-referrer" => NoReferrer,
+            "no-referrer-when-downgrade" => NoReferrerWhenDowngrade,
+            "origin" => Origin,
+            "origin-when-cross-origin" => OriginWhenCrossOrigin,
+            "same-origin" => SameOrigin,
+            "strict-origin" => StrictOrigin,
+            "strict-origin-when-cross-origin" => StrictOriginWhenCrossOrigin,
+            "unsafe-url" => UnsafeUrl,
+            _ => return None,
+        })
+    }
+    /// The last one that is known in a list.
+    pub fn from_header(list: &str) -> Option<ReferrerPolicy> {
+        list.split(',').filter_map(ReferrerPolicy::parse).next_back()
+    }
+}
+
+/// Decides whether a request may go on to another address.
+#[derive(Clone)]
+pub struct Guard(pub std::sync::Arc<dyn Fn(&Url) -> bool + Send + Sync>);
+impl std::fmt::Debug for Guard {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Guard")
     }
 }
 
@@ -139,6 +192,10 @@ pub struct Request {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub referrer: Option<Url>,
+    /// How much of it is sent. Redirects can change it.
+    pub policy: ReferrerPolicy,
+    /// Asked before each redirect is followed.
+    pub guard: Option<Guard>,
     /// Neither sends cookies nor keeps the ones that come back.
     pub anonymous: bool,
     /// Redirects are returned as they are instead of being followed.
@@ -267,7 +324,8 @@ impl Client {
                 "about" => return Ok(Response::local(&url, "text/html;charset=utf-8", Vec::new())),
                 s => return Err(Error::UnsupportedScheme(s.to_string())),
             }
-            let r = self.exchange(&url, &request)?;
+            let mut r = self.exchange(&url, &request)?;
+            r.referrer = request.referrer.as_ref().and_then(|from| referrer(from, &url, request.policy));
             let location = match r.status {
                 301 | 302 | 303 | 307 | 308 => r.headers.get("location"),
                 _ => None,
@@ -291,6 +349,12 @@ impl Client {
             }
             if origin(&next)? != origin(&url)? {
                 request.headers.retain(|h| !h.0.eq_ignore_ascii_case("authorization"));
+            }
+            if let Some(p) = r.headers.all("referrer-policy").and_then(|p| ReferrerPolicy::from_header(&p)) {
+                request.policy = p;
+            }
+            if request.guard.as_ref().is_some_and(|g| !(g.0)(&next)) {
+                return Err(Error::Blocked);
             }
             url = next;
         }
@@ -320,7 +384,7 @@ impl Client {
             CacheMode::NoCache => add("Cache-Control", "max-age=0"),
             _ => {}
         }
-        let make = |(status, headers, body)| Response { url: url.clone(), status, headers, body };
+        let make = |(status, headers, body)| Response { url: url.clone(), status, headers, body, referrer: None };
         let asked = SystemTime::now();
         let found = if is_get { lock(&self.cache).find(url, request.anonymous, &fields, mode, asked) } else { Found::Nothing };
         let mut stale = None;
@@ -432,7 +496,7 @@ impl Client {
         for (n, v) in &r.headers {
             add(n, v);
         }
-        if let Some(v) = r.referrer.as_ref().and_then(|from| referrer(from, url)) {
+        if let Some(v) = r.referrer.as_ref().and_then(|from| referrer(from, url, r.policy)) {
             add("Referer", &v);
         }
         if let Some(c) = (!r.anonymous).then(|| lock(&self.cookies).header(url, from)).flatten() {
@@ -515,7 +579,7 @@ fn has_length(r: &Request) -> bool {
 
 /// The start of a request in HTTP/1.1.
 fn request_head(url: &Url, r: &Request, fields: &Fields) -> Vec<u8> {
-    let mut head = format!("{} {} HTTP/1.1\r\nHost: {}\r\n", r.method, url.request_target(), authority(url));
+    let mut head = format!("{} {} HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive\r\n", r.method, url.request_target(), authority(url));
     for (n, v) in fields {
         head.push_str(&format!("{n}: {v}\r\n"));
     }
@@ -559,20 +623,42 @@ fn origin(url: &Url) -> Result<Origin, Error> {
     Ok((secure, host, url.port.unwrap_or(if secure { 443 } else { 80 })))
 }
 
-/// The `Referer` value under `strict-origin-when-cross-origin`.
-pub fn referrer(from: &Url, to: &Url) -> Option<String> {
-    if !matches!(from.scheme.as_str(), "http" | "https") || (from.scheme == "https" && to.scheme != "https") {
+/// The `Referer` value for a request.
+pub fn referrer(from: &Url, to: &Url, policy: ReferrerPolicy) -> Option<String> {
+    use ReferrerPolicy::*;
+    if !matches!(from.scheme.as_str(), "http" | "https") {
         return None;
     }
     let mut from = from.without_fragment();
     from.username.clear();
     from.password.clear();
-    if origin(&from).ok()? == origin(to).ok()? {
-        return Some(from.to_string());
+    let same = origin(&from).ok()? == origin(to).ok()?;
+    let unsafer = is_trustworthy(&from) && !is_trustworthy(to);
+    let whole = match policy {
+        NoReferrer => return None,
+        NoReferrerWhenDowngrade | StrictOrigin if unsafer => return None,
+        SameOrigin if !same => return None,
+        StrictOriginWhenCrossOrigin if !same && unsafer => return None,
+        NoReferrerWhenDowngrade | SameOrigin | UnsafeUrl => true,
+        Origin | StrictOrigin => false,
+        OriginWhenCrossOrigin | StrictOriginWhenCrossOrigin => same,
+    };
+    let text = from.to_string();
+    if whole && text.len() <= 4096 {
+        return Some(text);
     }
     from.query = None;
     from.path = rustium_url::Path::List(vec![String::new()]);
     Some(from.to_string())
+}
+/// Whether nobody on the way can change what comes from an address.
+pub fn is_trustworthy(url: &Url) -> bool {
+    let host = url.host_str();
+    matches!(url.scheme.as_str(), "https" | "wss" | "file" | "about" | "data")
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.starts_with("127.") && host.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        || host == "[::1]"
 }
 
 /// Reads a line, without its terminator, against a byte budget.
@@ -709,7 +795,7 @@ fn fetch_blob(url: &Url, request: &Request) -> Result<Response, Error> {
     };
     let mut headers = vec![("Content-Length".to_string(), bytes.len().to_string()), ("Content-Type".to_string(), b.mime)];
     headers.extend(part.map(|p| ("Content-Range".to_string(), p)));
-    Ok(Response { url: url.clone(), status, headers: Headers(headers), body: bytes })
+    Ok(Response { url: url.clone(), status, headers: Headers(headers), body: bytes, referrer: None })
 }
 
 fn fetch_file(url: &Url) -> Result<Response, Error> {

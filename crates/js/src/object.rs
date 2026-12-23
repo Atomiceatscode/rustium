@@ -609,7 +609,7 @@ impl Vm {
         if self.proto_of(o) == proto {
             return Ok(true);
         }
-        if !self.heap[o].extensible || self.immutable_proto == Some(o) || matches!(self.heap[o].kind, Kind::Module(_)) {
+        if !self.heap[o].extensible || self.heap[o].locked || self.immutable_proto == Some(o) || matches!(self.heap[o].kind, Kind::Module(_)) {
             return Ok(false);
         }
         let mut p = proto;
@@ -650,6 +650,7 @@ impl Vm {
     pub fn prevent_extensions(&mut self, o: ObjId) -> Res<bool> {
         match &self.heap[o].kind {
             Kind::Proxy { .. } => return self.proxy_prevent_extensions(o),
+            _ if self.heap[o].locked => return Ok(false),
             Kind::TypedArray(t) if t.len.is_none() || self.is_resizable(t.buffer) => return Ok(false),
             _ => {}
         }

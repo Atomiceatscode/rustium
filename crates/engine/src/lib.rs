@@ -17,6 +17,7 @@ mod post;
 mod script;
 mod sheets;
 mod validity;
+mod policy;
 mod webfonts;
 mod worker;
 

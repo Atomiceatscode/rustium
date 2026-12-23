@@ -99,6 +99,12 @@ pub struct ControlState {
     pub selection: (u32, u32, u8),
     /// `SOFT_CHECK` and `BLANK`.
     pub soft: u8,
+    /// A policy forbids what the `style` attribute says.
+    pub style_off: bool,
+    /// An alternative style sheet that has been chosen.
+    pub chosen: bool,
+    /// What the `nonce` attribute was before it was hidden.
+    pub nonce: Option<String>,
 }
 /// `checked` follows from other controls: an attribute may still change it.
 pub const SOFT_CHECK: u8 = 1;
@@ -106,6 +112,10 @@ pub const SOFT_CHECK: u8 = 1;
 pub const BLANK: u8 = 4;
 
 impl Element {
+    /// The `style` attribute, if it counts.
+    pub fn inline_style(&self) -> Option<&str> {
+        self.attr("style").filter(|_| !self.state.style_off)
+    }
     /// Checkedness of an input, or selectedness of an option.
     pub fn is_checked(&self) -> bool {
         self.state.checked.unwrap_or_else(|| {

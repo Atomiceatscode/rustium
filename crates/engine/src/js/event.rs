@@ -801,7 +801,13 @@ pub(super) fn attribute_handler(vm: &mut Vm, n: NodeId, name: &str) {
     }
     let kind = Str::from(kind);
     let t = handler_target(vm, Target::Node(n), &kind);
-    let code = core(vm).doc.attr(n, name).map(|c| Handler::Code(c.to_string()));
+    let mut code = core(vm).doc.attr(n, name).map(str::to_string);
+    if let Some(c) = code.clone() {
+        let asker = crate::policy::Asker { node: Some(n), ..Default::default() };
+        core(vm).at = if core(vm).rules.csp.is_empty() { None } else { vm.position() };
+        code = code.filter(|_| core(vm).may_inline(crate::policy::Inline::ScriptAttr, &asker, &c));
+    }
+    let code = code.map(Handler::Code);
     put_handler(vm, t, kind, code);
 }
 

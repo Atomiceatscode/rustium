@@ -1,6 +1,7 @@
 //! The window: timers, animation frames, and what the self-hosted part of
 //! the interfaces is built from (HTML Standard §7 and §8).
 
+use crate::policy::{Asker, Inline, Use};
 use super::classes as c;
 use super::*;
 use crate::core::Action;
@@ -278,6 +279,10 @@ fn add_timer(vm: &mut Vm, args: &[Value], repeat: bool) -> Res {
     let mut f = arg(args, 0);
     if !vm.is_callable(f) {
         f = Value::Str(vm.to_string(f)?);
+        let code = vm.text(f).to_string();
+        if vm.hooks.code.is_some_and(|c| c(vm, &code).is_err()) {
+            return Ok(Value::Num(0.0));
+        }
     }
     let delay = if arg(args, 1).is_undefined() { 0.0 } else { vm.to_int32(arg(args, 1))? as f64 };
     let time = now(vm);
@@ -369,6 +374,10 @@ pub(crate) fn go_to(vm: &mut Vm, url: Url, replace: bool) {
 pub(super) fn go_with(vm: &mut Vm, url: Url, replace: Option<bool>) {
     if url.scheme == "javascript" {
         let code = url.to_string();
+        let core_ = core(vm);
+        if !core_.scripting || !core_.may_inline(Inline::Navigation, &Asker::default(), &code) {
+            return;
+        }
         let code = rustium_url::percent_decode(&code.as_bytes()["javascript:".len()..]);
         let code = String::from_utf8_lossy(&code).into_owned();
         let page = core(vm).url.to_string();
@@ -447,11 +456,13 @@ fn fetch(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     }
     core_.js.fetches.insert(id, arg(args, 5));
     core_.background += 1;
-    if !core_.may_load(&url) {
+    if !may_fetch(vm, args, &url)? {
+        let core_ = core(vm);
         let reply = crate::fetcher::Reply { load: core_.load, kind: Load::Fetch(id), result: Err("not allowed".into()) };
         core_.env.fetcher.answer(reply);
         return Ok(Value::Num(id as f64));
     }
+    let core_ = core(vm);
     core_.env.fetcher.send(Send { load: core_.load, kind: Load::Fetch(id), url, request });
     Ok(Value::Num(id as f64))
 }
@@ -459,9 +470,8 @@ fn fetch(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
 /// callback would get.
 fn fetch_now(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     let (url, request) = request_arg(vm, args)?;
-    let core_ = core(vm);
-    let result = if core_.may_load(&url) {
-        core_.env.fetcher.client.fetch(&url, &request).map(crate::fetcher::Payload::Response).map_err(|e| e.to_string())
+    let result = if may_fetch(vm, args, &url)? {
+        core(vm).env.fetcher.client.fetch(&url, &request).map(crate::fetcher::Payload::Response).map_err(|e| e.to_string())
     } else {
         Err("not allowed".into())
     };
@@ -472,6 +482,55 @@ fn fetch_now(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     // The time that went by was not the script's fault.
     enter(vm);
     Ok(l)
+}
+/// Whether the policies allow a request of a script. After the usual
+/// arguments come where it says that it comes from, how much of that is sent,
+/// and the address that led here by redirects.
+fn may_fetch(vm: &mut Vm, args: &[Value], url: &Url) -> Res<bool> {
+    let flags = vm.to_uint32(arg(args, 4))?;
+    let first = match arg(args, 8) {
+        Value::Str(_) => url_arg(vm, args, 8)?,
+        _ => url.clone(),
+    };
+    let at = if core(vm).rules.csp.is_empty() { None } else { vm.position() };
+    let core = core(vm);
+    let what = match flags & 1536 {
+        512 => Use::Media,
+        1024 => Use::Script,
+        _ => Use::Connect,
+    };
+    // 256 is for what the browser itself has to say.
+    if flags & 256 == 0 && !core.rules.csp.is_empty() && !crate::policy::allows_url(&core.rules.csp, &core.violations, what, url, &first, &Asker::default()) {
+        core.log("error", &format!("Refused to connect to '{url}' because it violates the document's Content Security Policy."));
+        core.tell_violations(at);
+        return Ok(false);
+    }
+    core.tell_violations(at);
+    Ok(core.may_load(url))
+}
+/// Tells a document what was against its policies.
+pub(super) fn violated(vm: &mut Vm, v: crate::policy::Violation, at: Option<(String, u32, u32)>) {
+    let mark = vm.mark();
+    let node = v.node.filter(|&n| core(vm).in_page(n));
+    let node = super::wrap_opt(vm, node);
+    vm.keep(node);
+    let core_ = core(vm);
+    let (url, referrer, status) = (core_.source_url().without_fragment().to_string(), core_.referrer.clone(), core_.status);
+    let (file, line, column) = at.unwrap_or_default();
+    let file = Url::parse(&file).map_or(file, |u| crate::policy::blocked_name(&u));
+    let mut args = vec![node, Value::Bool(v.report_only)];
+    for s in [v.directive, &v.blocked, &v.policy, &v.sample, &url, &referrer, &file, &v.group] {
+        let s = vm.new_str(s);
+        vm.keep(s);
+        args.push(s);
+    }
+    let reports = strings(vm, v.reports);
+    vm.keep(reports);
+    args.extend([reports, Value::Num(line as f64), Value::Num(column as f64), Value::Num(status as f64)]);
+    if let Err(e) = hosted(vm, "violated", &args) {
+        report(vm, e);
+    }
+    vm.release(mark);
 }
 fn request_arg(vm: &mut Vm, args: &[Value]) -> Res<(Url, Request)> {
     let url = url_arg(vm, args, 0)?;
@@ -490,12 +549,24 @@ fn request_arg(vm: &mut Vm, args: &[Value]) -> Res<(Url, Request)> {
         },
     };
     let flags = vm.to_uint32(arg(args, 4))?;
+    let (from, policy) = (arg(args, 6), arg(args, 7));
+    let policy = if policy.is_nullish() { None } else { rustium_net::ReferrerPolicy::parse(&vm.to_text(policy)?) };
     let core_ = core(vm);
+    let mut referrer = Some(core_.source_url());
+    let mut policy = policy.unwrap_or(core_.referral());
+    if let Value::Str(_) = from {
+        match vm.text(from).to_string() {
+            s if s.is_empty() => policy = rustium_net::ReferrerPolicy::NoReferrer,
+            s => referrer = Url::parse(&s).ok().or(referrer),
+        }
+    }
     let request = Request {
         method,
         headers,
         body,
-        referrer: Some(core_.url.clone()),
+        referrer,
+        policy,
+        guard: None,
         anonymous: flags & 1 != 0,
         keep_redirects: flags & 2 != 0,
         sink: None,
@@ -567,11 +638,14 @@ fn open_socket(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     let url = url_arg(vm, args, 0)?;
     let list = vm.array_like(arg(args, 1))?;
     let protocols = list.into_iter().map(|p| vm.to_text(p)).collect::<Res<Vec<_>>>()?;
+    let ok = core(vm).may_use(Use::Connect, &url, &url, &Asker::default());
     let core_ = core(vm);
     core_.js.next_id += 1;
     let id = core_.js.next_id;
     core_.js.fetches.insert(id, arg(args, 2));
     core_.background += 1;
+    // Nobody listens at this address.
+    let url = if ok { url } else { Url::parse("ws://127.0.0.1:1").unwrap_or(url) };
     let from = core_.origin_text().to_string();
     let s = core_.env.fetcher.connect(core_.load, id, url, protocols, from);
     core_.js.sockets.insert(id, (s, false));
@@ -901,6 +975,23 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let s = text(vm, args, 0)?;
             let core = core(vm);
             core.env.fetcher.client.set_script_cookie(&core.url, &s);
+            Ok(Value::Undefined)
+        }),
+        // The origins of the documents around this one.
+        M::Fn("ancestors", 0, |vm, _, _| {
+            let l = if frames::is_shown(vm) { core(vm).ancestors.clone() } else { Vec::new() };
+            Ok(strings(vm, l))
+        }),
+        M::Fn("permits", 1, |vm, _, args| {
+            let w = text(vm, args, 0)?;
+            Ok(Value::Bool(core(vm).rules.permits(&w)))
+        }),
+        // The object can neither get another prototype nor be closed to new
+        // properties.
+        M::Fn("lock", 1, |vm, _, args| {
+            if let Value::Obj(o) = arg(args, 0) {
+                vm.heap[o].locked = true;
+            }
             Ok(Value::Undefined)
         }),
         M::Fn("referrer", 0, |vm, _, _| {

@@ -4,6 +4,7 @@ pub mod classes;
 mod canvas;
 mod collection;
 mod crypto;
+pub(crate) use crypto::plain as digest;
 pub(crate) mod css;
 mod custom;
 mod event;
@@ -667,6 +668,16 @@ pub(crate) fn install(vm: &mut Vm) {
     vm.hooks.delete = Some(collection::delete);
     vm.hooks.own_keys = Some(collection::own_keys);
     vm.hooks.import = Some(script::import);
+    vm.hooks.code = Some(|vm, text| {
+        let c = core(vm);
+        if c.rules.csp.is_empty() {
+            return Ok(());
+        }
+        let r = crate::policy::allows_eval(&c.rules.csp, &c.violations, text);
+        let at = vm.position();
+        core(vm).tell_violations(at);
+        r.map_err(|p| format!("Refused to evaluate a string as JavaScript because 'unsafe-eval' is not an allowed source of script in the following Content Security Policy directive: \"{p}\"."))
+    });
     vm.hooks.import_meta = Some(script::import_meta);
     // Exceptions keep what they are in other realms.
     let known = vm.parked.first().and_then(|r| r.host.as_ref()?.downcast_ref::<Core>());
@@ -835,6 +846,7 @@ pub(crate) fn run_task(vm: &mut Vm, t: Task) {
             let target = target.map_or(Target::Window, Target::Node);
             fire_simple(vm, target, kind, bubbles, false);
         }
+        Task::Violation(v, at) => window::violated(vm, *v, at),
         Task::Submit(s) => {
             let entries = if s.reason.form { frames::told(vm, "lastEntries", &[]) } else { Value::Undefined };
             vm.keep(entries);

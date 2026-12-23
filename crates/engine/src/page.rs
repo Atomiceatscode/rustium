@@ -3,6 +3,7 @@
 use crate::core::{is_xml, Core, Env, Markup, Task};
 use crate::fetcher::{Kind, LoadId, Payload, Reply};
 use crate::interact::{self, Key, Modifiers};
+use crate::policy::Rules;
 use crate::{js, script};
 use rustium_css::style::Cursor;
 use rustium_css::Viewport;
@@ -48,7 +49,9 @@ impl DerefMut for Page {
 impl Page {
     /// Starts to show a response. What scripts there are run in `tick`.
     pub fn new(load: LoadId, r: &Response, viewport: Viewport, env: &Env) -> Page {
-        Page::with(load, &r.url, &to_markup(r, None), viewport, env)
+        let mut p = Page::with(load, &r.url, &to_markup(r, None), viewport, env);
+        p.status = r.status;
+        p
     }
     pub fn web(load: LoadId, url: &Url, html: &str, viewport: Viewport, env: &Env) -> Page {
         Page::with(load, url, &Markup::html(html), viewport, env)
@@ -436,12 +439,15 @@ fn escape(s: &str) -> String {
 /// The document shown for a response, made up for anything that is not one.
 /// `around` is the encoding of the document that this one is a frame of.
 pub(crate) fn to_markup(r: &Response, around: Option<&'static str>) -> Markup {
+    Markup { rules: Rules::of(r), ..read_markup(r, around) }
+}
+fn read_markup(r: &Response, around: Option<&'static str>) -> Markup {
     let decode_html = |body, kind: &str| decode_html(body, kind, around, r.url.scheme == "file");
     let start = &r.body[..r.body.len().min(512)];
     let mime = mime_essence(r.content_type());
     let looks_like_html = || String::from_utf8_lossy(start).trim_start_matches(['\u{feff}', ' ', '\n', '\r', '\t']).starts_with('<');
     let url = escape(&r.url.to_string());
-    let decoded = |(text, charset)| Markup { text, mime: mime.clone(), charset };
+    let decoded = |(text, charset)| Markup { text, mime: mime.clone(), charset, rules: Rules::default() };
     let html = match mime.as_str() {
         m if is_xml(m) => return decoded(decode_xml(&r.body, r.content_type())),
         "text/html" => return decoded(decode_html(&r.body, r.content_type())),
@@ -454,7 +460,7 @@ pub(crate) fn to_markup(r: &Response, around: Option<&'static str>) -> Markup {
             let (text, charset) = decode_html(&r.body, r.content_type());
             let text = escape(&text);
             let text = format!("<!doctype html><pre style=\"white-space:pre-wrap;overflow-wrap:anywhere\">\n{text}</pre>");
-            return Markup { text, mime: if m.is_empty() { "text/plain".into() } else { mime.clone() }, charset };
+            return Markup { text, mime: if m.is_empty() { "text/plain".into() } else { mime.clone() }, charset, rules: Rules::default() };
         }
         m => message_page("This file can't be displayed", &format!("Files of type {} are not supported yet.", escape(m))),
     };

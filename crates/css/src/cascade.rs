@@ -986,7 +986,7 @@ impl Stylist {
     ) -> Rc<ComputedStyle> {
         let e = doc.element(n).expect("only elements are styled");
         let mut viewport = self.viewport;
-        let inline = e.attr("style").filter(|_| pseudo.is_none());
+        let inline = e.inline_style().filter(|_| pseudo.is_none());
         if inline.is_some_and(|s| s.contains("cq")) {
             self.containers.sized.set(true);
         }
@@ -1018,7 +1018,7 @@ impl Stylist {
                 share = None;
                 matched.push(((ORIGIN_HINT, 0, 0, 0), h.into()));
             }
-            if let Some(css) = e.attr("style") {
+            if let Some(css) = e.inline_style() {
                 share = None;
                 matched.push(((ORIGIN_INLINE, 0, 0, 0), parse_declarations(css).into()));
             }

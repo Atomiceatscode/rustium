@@ -97,6 +97,10 @@ fn md(name: &str) -> Out<*const sys::EVP_MD> {
 }
 /// The longest digest: SHA-512.
 const LONGEST: usize = 64;
+/// A digest, or nothing if there is no such algorithm.
+pub(crate) fn plain(name: &str, data: &[u8]) -> Option<Vec<u8>> {
+    digest(name, data).ok()
+}
 fn digest(name: &str, data: &[u8]) -> Out {
     let (md, mut out, mut n) = (md(name)?, vec![0; LONGEST], 0);
     // SAFETY: `out` has room for the longest digest.

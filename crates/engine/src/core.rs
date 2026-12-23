@@ -2,6 +2,7 @@
 
 use crate::fetcher::{Fetcher, Job, Kind, LoadId, Payload, Reply};
 use crate::mutate::{LiveIterator, LiveRange, Observer};
+use crate::policy::{self, Asker, Csp, Inline, Rules, Use, Violation, Violations};
 use crate::sheets::Slot;
 use crate::{forms, images, webfonts::PageFonts};
 use rustium_css::style::{ContentItem, Image, Overflow, BOTTOM, LEFT, RIGHT, TOP};
@@ -10,7 +11,7 @@ use rustium_css::{Feature, MatchContext, PseudoElement, StyleTree, Stylesheet, S
 use rustium_dom::{Document, NodeData, NodeId};
 use rustium_html::{Options, Step, TreeBuilder};
 use rustium_layout::{Glyph, layout_document, Scrollbars, FontContext, Fragment, FragmentKind, PageUnits};
-use rustium_net::{decode_sheet, mime_essence, Request, Response};
+use rustium_net::{decode_sheet, mime_essence, Guard, ReferrerPolicy, Request, Response};
 use rustium_paint::{part_of, place_in,
     content_extent, hit_test, space_below, transform_space, Bar, Space, paint, Bitmap, Canvas, Hit, Rect, Resources, Scene, Scroll,
 };
@@ -109,11 +110,13 @@ pub struct Markup {
     pub text: String,
     pub mime: String,
     pub charset: &'static str,
+    /// What the response says about what the document may do.
+    pub(crate) rules: Rules,
 }
 
 impl Markup {
     pub fn html(text: impl Into<String>) -> Markup {
-        Markup { text: text.into(), mime: "text/html".into(), charset: "UTF-8" }
+        Markup { text: text.into(), mime: "text/html".into(), charset: "UTF-8", rules: Rules::default() }
     }
     fn is_xml(&self) -> bool {
         is_xml(&self.mime)
@@ -247,6 +250,8 @@ pub(crate) enum Preload {
 pub(crate) enum Task {
     /// Fires a simple event at a node, or at the window.
     Event { target: Option<NodeId>, kind: &'static str, bubbles: bool },
+    /// Tells that something was against a policy.
+    Violation(Box<Violation>, Option<(String, u32, u32)>),
     /// Goes where a form wants to, whose element this is.
     Submit(Box<Submission>),
 }
@@ -291,6 +296,26 @@ pub struct Core {
     /// The base URL of the document around it, for those without an address.
     pub(crate) fallback_base: Option<Url>,
     pub(crate) origin: String,
+    /// What the document may do, and who is waiting to be told what was not.
+    pub(crate) rules: Rules,
+    pub(crate) violations: Violations,
+    /// The element that the next request is for.
+    pub(crate) asker: Asker,
+    pub(crate) asker_policy: Option<ReferrerPolicy>,
+    /// The page that an empty document comes from.
+    pub(crate) creator: Option<Url>,
+    /// The origins of the documents around it.
+    pub(crate) ancestors: Vec<String>,
+    pub(crate) status: u16,
+    /// The object for styles is changing an attribute.
+    pub(crate) by_cssom: bool,
+    /// Where the script stands that does something now, if that matters.
+    pub(crate) at: Option<(String, u32, u32)>,
+    /// Requests of style sheets come from their own addresses.
+    pub(crate) url_from: HashMap<String, (Url, ReferrerPolicy)>,
+    pub(crate) sheet_policy: ReferrerPolicy,
+    /// See `Tokenizer::line`.
+    pub(crate) line: (usize, u32),
     /// The name of the window.
     pub(crate) name: String,
     pub(crate) frames: crate::js::Frames,
@@ -406,6 +431,7 @@ pub struct Core {
 
 impl Core {
     pub(crate) fn new(load: LoadId, url: &Url, markup: &Markup, scripting: bool, viewport: Viewport, env: &Env) -> Core {
+        let scripting = scripting && markup.rules.permits("allow-scripts");
         let parser = if markup.is_xml() {
             let (mut doc, error) = rustium_html::xml::parse_partially(&markup.text);
             if let Some(e) = error {
@@ -421,7 +447,19 @@ impl Core {
             doc: Document::new(),
             base: url.clone(),
             fallback_base: None,
-            origin: env.origin_of(url),
+            origin: if markup.rules.permits("allow-same-origin") { env.origin_of(url) } else { env.opaque_origin() },
+            rules: markup.rules.clone(),
+            violations: Default::default(),
+            asker: Default::default(),
+            asker_policy: None,
+            creator: None,
+            ancestors: Vec::new(),
+            status: 200,
+            by_cssom: false,
+            at: None,
+            url_from: HashMap::new(),
+            sheet_policy: Default::default(),
+            line: (0, 0),
             name: String::new(),
             frames: Default::default(),
             view: (Document::ROOT, rustium_dom::QuirksMode::NoQuirks),
@@ -546,6 +584,10 @@ impl Core {
     /// Finds the scripts and style sheets of a page and requests them, so
     /// that they do not have to wait for each other.
     fn preload(&mut self, html: &str) {
+        // They would go around the policies.
+        if !self.rules.csp.is_empty() || html.to_ascii_lowercase().contains("content-security-policy") || html.contains("referrer") {
+            return;
+        }
         let doc = rustium_html::parse(html, true);
         let base = base_url(&doc, &self.url, &self.url);
         let encode = crate::encoding::query_encoder(self.charset());
@@ -594,6 +636,103 @@ impl Core {
         url.scheme != "file" || self.url.scheme == "file"
     }
 
+    /// The address that requests of this document come from.
+    pub(crate) fn source_url(&self) -> Url {
+        self.creator.clone().filter(|_| self.url.scheme == "about" && self.url.pathname() == "srcdoc").unwrap_or_else(|| self.url.clone())
+    }
+    /// How much requests tell about the document.
+    pub(crate) fn referral(&self) -> ReferrerPolicy {
+        if self.origin.starts_with("null") { ReferrerPolicy::NoReferrer } else { self.rules.referrer }
+    }
+    /// Asks the policies whether something may come from an address. `first`
+    /// is where a chain of redirects began.
+    pub(crate) fn may_use(&mut self, what: Use, url: &Url, first: &Url, asker: &Asker) -> bool {
+        let ok = self.rules.csp.is_empty() || policy::allows_url(&self.rules.csp, &self.violations, what, url, first, asker);
+        if !ok {
+            self.log("error", &format!("Refused to load '{url}' because it violates the page's Content Security Policy."));
+        }
+        self.tell_violations(None);
+        ok
+    }
+    pub(crate) fn may_inline(&mut self, what: Inline, asker: &Asker, text: &str) -> bool {
+        let ok = self.rules.csp.is_empty() || policy::allows_inline(&self.rules.csp, &self.violations, what, asker, text);
+        if !ok {
+            self.log("error", "Refused to use what is written in the page because it violates its Content Security Policy.");
+        }
+        self.tell_violations(None);
+        ok
+    }
+    /// Checks the redirects of a request.
+    pub(crate) fn guard(&self, what: Use, url: &Url, asker: &Asker) -> Option<Guard> {
+        if self.rules.csp.is_empty() {
+            return None;
+        }
+        let (csp, out, first, asker) = (self.rules.csp.clone(), self.violations.clone(), url.clone(), asker.clone());
+        Some(Guard(std::sync::Arc::new(move |u| policy::allows_url(&csp, &out, what, u, &first, &asker))))
+    }
+    /// Makes tasks of what was against the policies.
+    pub(crate) fn tell_violations(&mut self, at: Option<(String, u32, u32)>) {
+        let at = at.or(self.at.take());
+        let new = std::mem::take(&mut *self.violations.lock().unwrap_or_else(|e| e.into_inner()));
+        self.tasks.extend(new.into_iter().map(|v| Task::Violation(Box::new(v), at.clone())));
+    }
+    /// What policies want to know about an element.
+    pub(crate) fn asker_of(&self, n: NodeId, parser_inserted: bool) -> Asker {
+        let Some(e) = self.doc.element(n) else { return Asker::default() };
+        let mut nonce = e.state.nonce.as_deref().or(e.attr("nonce")).unwrap_or("").trim().to_string();
+        // Markup that was broken into must not count.
+        let odd = |s: &str| ["<script", "<style", "<link"].iter().any(|t| s.to_ascii_lowercase().contains(t));
+        if e.attrs.iter().any(|a| odd(&a.name) || odd(&a.value)) {
+            nonce.clear();
+        }
+        Asker { node: Some(n), nonce, parser_inserted, integrity: e.attr("integrity").unwrap_or("").to_string(), what: None }
+    }
+    /// The `referrerpolicy` of an element.
+    pub(crate) fn policy_of(&self, n: NodeId) -> Option<ReferrerPolicy> {
+        self.doc.attr(n, "referrerpolicy").and_then(ReferrerPolicy::parse)
+    }
+    /// Looks at a `style` attribute that is new.
+    pub(crate) fn vet_style(&mut self, n: NodeId) {
+        if self.rules.csp.is_empty() {
+            return;
+        }
+        let Some(text) = self.doc.attr(n, "style").map(str::to_string) else { return };
+        let off = !self.by_cssom && !self.may_inline(Inline::StyleAttr, &Asker { node: Some(n), ..Default::default() }, &text);
+        if let Some(e) = self.doc.element_mut(n).filter(|e| e.state.style_off != off) {
+            e.state.style_off = off;
+            self.mark(Dirty::Style);
+        }
+    }
+    /// Reads the policies that a `<meta>` brings.
+    pub(crate) fn read_meta(&mut self, n: NodeId) {
+        let Some(e) = self.doc.element(n) else { return };
+        let Some(content) = e.attr("content") else { return };
+        if e.attr("name").is_some_and(|m| m.eq_ignore_ascii_case("referrer")) {
+            let policy = match content.trim().to_ascii_lowercase().as_str() {
+                "never" => Some(ReferrerPolicy::NoReferrer),
+                "default" => Some(ReferrerPolicy::default()),
+                "always" => Some(ReferrerPolicy::UnsafeUrl),
+                "origin-when-crossorigin" => Some(ReferrerPolicy::OriginWhenCrossOrigin),
+                c => ReferrerPolicy::parse(c),
+            };
+            self.rules.referrer = policy.unwrap_or(self.rules.referrer);
+        } else if e.attr("http-equiv").is_some_and(|h| h.eq_ignore_ascii_case("content-security-policy")) {
+            let in_head = self.doc.parent(n).is_some_and(|p| self.doc.is_html(p, "head"));
+            if in_head {
+                self.rules.csp.extend(Csp::of_meta(content, Some(&self.source_url())));
+            }
+        }
+    }
+    /// Hides the `nonce` of an element where a header has set a policy.
+    pub(crate) fn hide_nonce(&mut self, n: NodeId) {
+        if let Some(v) = self.doc.attr(n, "nonce").filter(|v| !v.is_empty()).map(str::to_string) {
+            self.set_attribute(n, "nonce", "");
+            if let Some(e) = self.doc.element_mut(n) {
+                e.state.nonce = Some(v);
+            }
+        }
+    }
+
     /// The origin as other sites get to see it.
     pub(crate) fn origin_text(&self) -> &str {
         if self.origin.starts_with("null") { "null" } else { &self.origin }
@@ -617,9 +756,34 @@ impl Core {
         self.request_as(kind, url, accept, Cors::No)
     }
     pub(crate) fn request_as(&mut self, kind: Kind, url: Url, accept: &str, cors: Cors) -> bool {
+        let (mut asker, policy) = (std::mem::take(&mut self.asker), self.asker_policy.take());
         if !self.may_load(&url) {
             return false;
         }
+        let mut url = url;
+        if policy::upgrades(&self.rules.csp) && url.scheme == "http" {
+            url.scheme = "https".into();
+        }
+        let what = match &kind {
+            Kind::Sheet(slot) => {
+                asker = self.slots[*slot].owner.map(|n| self.asker_of(n, false)).unwrap_or_default();
+                Some(Use::Style)
+            }
+            Kind::Script(_) => Some(asker.what.unwrap_or(Use::Script)),
+            Kind::Image(_) => Some(if asker.node.is_some_and(|n| self.doc.is_html(n, "object") || self.doc.is_html(n, "embed")) { Use::Object } else { Use::Image }),
+            Kind::Font(_) => Some(Use::Font),
+            _ => None,
+        };
+        asker.node = None;
+        if what.is_some_and(|w| !self.may_use(w, &url, &url, &asker)) {
+            return false;
+        }
+        let from = match &kind {
+            Kind::Sheet(_) => self.url_from.get(&url.to_string()),
+            Kind::Image(k) | Kind::Font(k) | Kind::External(k) => self.url_from.get(k),
+            _ => None,
+        };
+        let from = from.cloned();
         self.pending += 1;
         if matches!(kind, Kind::Sheet(_) | Kind::Script(_)) {
             match self.preloads.get_mut(&url.to_string()) {
@@ -637,7 +801,9 @@ impl Core {
         }
         let mut request = Request {
             headers: vec![("Accept".into(), accept.into())],
-            referrer: Some(self.url.clone()),
+            referrer: Some(from.as_ref().map_or_else(|| self.source_url(), |f| f.0.clone())),
+            policy: policy.or(from.map(|f| f.1)).unwrap_or(self.referral()),
+            guard: what.and_then(|w| self.guard(w, &url, &asker)),
             ..Default::default()
         };
         let other = url.origin() != self.origin;
@@ -713,7 +879,10 @@ impl Core {
             }
         }
         let Some(s) = source else { return };
+        self.asker = Asker { node: Some(n), ..Default::default() };
+        self.asker_policy = self.policy_of(n);
         self.request_image(&s.url, s.density);
+        (self.asker, self.asker_policy) = Default::default();
         if !is_img && !svg {
             return;
         }
@@ -832,6 +1001,7 @@ impl Core {
 
     /// Handles a finished request made by this page.
     pub(crate) fn receive(&mut self, reply: Reply) {
+        self.tell_violations(None);
         self.pending = self.pending.saturating_sub(1);
         match (reply.kind, reply.result) {
             (Kind::Preload(url), result) => {
@@ -853,12 +1023,19 @@ impl Core {
                 if let Ok(Payload::Response(r)) = result {
                     let mime = mime_essence(r.content_type());
                     // Standards mode insists on the right type.
-                    if mime == "text/css" || mime.is_empty() || self.quirks() && self.is_near(&r.url, slot) {
+                    let owner = self.slots[slot].owner;
+                    let integrity = owner.and_then(|n| self.doc.attr(n, "integrity")).unwrap_or("");
+                    let cors = Cors::from_attr(owner.and_then(|n| self.doc.attr(n, "crossorigin")));
+                    let known = integrity.trim().is_empty() || self.may_read(&r, if cors == Cors::No { Cors::Omit } else { cors }) && policy::is_intact(integrity, &r.body);
+                    if !known {
+                        self.log("error", &format!("Failed to find a valid digest in the 'integrity' attribute for resource '{}'.", r.url));
+                    } else if mime == "text/css" || mime.is_empty() || self.quirks() && self.is_near(&r.url, slot) {
                         let s = &self.slots[slot];
                         let own = s.owner.and_then(|n| encoding_rs::Encoding::for_label(self.doc.attr(n, "charset")?.as_bytes()));
                         let around = own.unwrap_or_else(|| crate::encoding::named(s.charset.unwrap_or(self.charset())));
                         let (css, charset) = decode_sheet(&r.body, r.content_type(), Some(around));
                         self.slots[slot].charset = Some(charset);
+                        self.sheet_policy = r.headers.all("referrer-policy").and_then(|p| ReferrerPolicy::from_header(&p)).unwrap_or_default();
                         self.fill_slot(slot, &css, &r.url);
                         ok = true;
                     }
@@ -953,7 +1130,12 @@ impl Core {
     }
     /// Works out the base URL again.
     pub(crate) fn rebase(&mut self) {
-        self.base = base_url(&self.doc, self.fallback_base.as_ref().unwrap_or(&self.url), &self.url);
+        let usual = self.fallback_base.as_ref().unwrap_or(&self.url).clone();
+        let mut base = base_url(&self.doc, &usual, &self.url);
+        if base != self.base && base != usual && !self.may_use(Use::BaseUri, &base, &base, &Asker::default()) {
+            base = usual;
+        }
+        self.base = base;
     }
 
     /// Ends everything that goes on, as the document will not be seen again.

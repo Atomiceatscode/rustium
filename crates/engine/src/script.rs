@@ -102,6 +102,8 @@ pub(crate) struct Scripts {
     running: bool,
     /// There is more to do right away.
     pub hurry: bool,
+    /// The script that is being prepared comes from the parser.
+    pub by_parser: bool,
     /// Scripts that `document.write` can write after.
     nesting: u32,
     /// Scripts that may not begin the page again by writing.
@@ -213,7 +215,13 @@ fn examine(core: &mut Core, n: NodeId) -> Prepared {
             Prepared::External(ty, url)
         }
         Some(_) => Prepared::No,
-        None => Prepared::Inline(ty, text),
+        None => {
+            let asker = core.asker_of(n, core.js.scripts.by_parser);
+            if !core.may_inline(crate::policy::Inline::Script, &asker, &text) {
+                return Prepared::No;
+            }
+            Prepared::Inline(ty, text)
+        }
     }
 }
 
@@ -223,9 +231,15 @@ fn add(vm: &mut Vm, s: Script) -> usize {
     l.len() - 1
 }
 
-fn inline_source(core: &Core, text: &str) -> Rc<Source> {
+fn inline_source(core: &mut Core, text: &str) -> Rc<Source> {
     let url = core.url.to_string();
-    Rc::new(Source { text: text.into(), url, base: core.base.to_string(), first_line: 1, lines: Default::default() })
+    let mut first_line = 1;
+    if core.js.scripts.by_parser {
+        if let Some(i) = core.parser.as_mut().and_then(|p| p.input()) {
+            first_line = i.line(&mut core.line).saturating_sub(text.matches('\n').count() as u32).max(1);
+        }
+    }
+    Rc::new(Source { text: text.into(), url, base: core.base.to_string(), first_line, lines: Default::default() })
 }
 
 /// Makes the entry for a script and sends its request.
@@ -236,15 +250,23 @@ fn load(vm: &mut Vm, n: NodeId, ty: Type, url: Option<Url>, detached: bool) -> O
     };
     let i = add(vm, Script { node: n, external: true, detached, state: State::Loading });
     if ty == Type::Module {
+        ask_for(vm, n);
         let m = want_module(vm, url, "");
         js(vm).scripts.list[i].state = State::Module(m);
         return Some(i);
     }
     let cors = Cors::from_attr(core(vm).doc.attr(n, "crossorigin"));
+    ask_for(vm, n);
     if !request(vm, Wanted::Script(i), url, cors) {
         js(vm).scripts.list[i].state = State::Failed;
     }
     Some(i)
+}
+/// Notes the element that a request is for.
+fn ask_for(vm: &mut Vm, n: NodeId) {
+    let core = core(vm);
+    core.asker = core.asker_of(n, core.js.scripts.by_parser);
+    core.asker_policy = core.policy_of(n);
 }
 fn request(vm: &mut Vm, w: Wanted, url: Url, cors: Cors) -> bool {
     let core = core(vm);
@@ -255,6 +277,11 @@ fn request(vm: &mut Vm, w: Wanted, url: Url, cors: Cors) -> bool {
 
 /// Handles a script that the parser has reached the end of.
 fn from_parser(vm: &mut Vm, n: NodeId) {
+    js(vm).scripts.by_parser = true;
+    parsed(vm, n);
+    js(vm).scripts.by_parser = false;
+}
+fn parsed(vm: &mut Vm, n: NodeId) {
     let has = |vm: &mut Vm, a: &str| core(vm).doc.attr(n, a).is_some();
     let is_async = has(vm, "async");
     match examine(core(vm), n) {
@@ -304,6 +331,11 @@ fn from_parser(vm: &mut Vm, n: NodeId) {
 
 /// Handles a script element that a script inserted or changed.
 pub(crate) fn prepare(vm: &mut Vm, n: NodeId) {
+    let before = std::mem::replace(&mut js(vm).scripts.by_parser, false);
+    prepare_now(vm, n);
+    js(vm).scripts.by_parser = before;
+}
+fn prepare_now(vm: &mut Vm, n: NodeId) {
     let forced = js(vm).scripts.forces_async(n);
     let is_async = forced || core(vm).doc.attr(n, "async").is_some();
     let i = match examine(core(vm), n) {
@@ -442,6 +474,15 @@ fn want_module(vm: &mut Vm, url: Url, ty: &str) -> usize {
     let cors = match js(vm).scripts.module_cors {
         Cors::No => Cors::SameOrigin,
         c => c,
+    };
+    if !matches!(ty, "" | "css" | "json" | "text") {
+        js(vm).scripts.modules[m] = Module::Failed;
+        return m;
+    }
+    core(vm).asker.what = match ty {
+        "css" => Some(crate::policy::Use::Style),
+        "json" | "text" => Some(crate::policy::Use::Connect),
+        _ => None,
     };
     if !request(vm, Wanted::Module(m), url, cors) {
         js(vm).scripts.modules[m] = Module::Failed;
@@ -674,6 +715,20 @@ pub(crate) fn received(vm: &mut Vm, id: u32, result: Result<Payload, String>) {
         }
         _ => None,
     };
+    // The element may insist on what the script is.
+    let list = &core_.js.scripts.list;
+    let node = match w {
+        Wanted::Script(i) => list.get(i).map(|s| s.node),
+        Wanted::Module(m) => list.iter().find(|s| matches!(s.state, State::Module(x) if x == m)).map(|s| s.node),
+    };
+    let integrity = node.and_then(|n| core_.doc.attr(n, "integrity")).unwrap_or("").to_string();
+    let r = r.filter(|r| {
+        let ok = integrity.trim().is_empty() || (cors != Cors::No || core_.may_read(r, Cors::Omit)) && crate::policy::is_intact(&integrity, &r.body);
+        if !ok {
+            core_.log("error", &format!("Failed to find a valid digest in the 'integrity' attribute for resource '{}'.", r.url));
+        }
+        ok
+    });
     match w {
         Wanted::Script(i) => {
             let r = r.filter(|r| {
@@ -695,15 +750,20 @@ pub(crate) fn received(vm: &mut Vm, id: u32, result: Result<Payload, String>) {
             };
         }
         Wanted::Module(m) => {
-            let json = js(vm).scripts.module_at.iter().any(|x| *x.1 == m && x.0 .1 == "json");
+            let ty = js(vm).scripts.module_at.iter().find(|x| *x.1 == m).map(|x| x.0 .1.clone()).unwrap_or_default();
             let new = match r {
                 Some(r) => {
                     let mime = mime_essence(r.content_type());
                     let text = rustium_net::decode_css(&r.body, "text/plain; charset=utf-8", None);
                     let url = r.url.to_string();
-                    if json && (mime.ends_with("/json") || mime.ends_with("+json")) {
-                        json_module(vm, &url, &text)
-                    } else if !json && JAVASCRIPT.contains(&mime.as_str()) {
+                    let fits = match ty.as_str() {
+                        "json" => mime.ends_with("/json") || mime.ends_with("+json"),
+                        "css" => mime == "text/css",
+                        t => t == "text",
+                    };
+                    if fits {
+                        data_module(vm, &url, &text, &ty)
+                    } else if ty.is_empty() && JAVASCRIPT.contains(&mime.as_str()) {
                         compiled(vm, Vm::new_source(&text, &url, 1), url)
                     } else {
                         core(vm).log("error", &format!("Failed to load module script {url}: its type is \"{mime}\""));
@@ -717,9 +777,15 @@ pub(crate) fn received(vm: &mut Vm, id: u32, result: Result<Payload, String>) {
     }
 }
 
-fn json_module(vm: &mut Vm, url: &str, text: &str) -> Module {
+/// A module whose only export is what a file contains.
+fn data_module(vm: &mut Vm, url: &str, text: &str, ty: &str) -> Module {
     let text = vm.new_str(text);
-    match js::hosted(vm, "parseJSON", &[text]) {
+    let name = match ty {
+        "json" => "parseJSON",
+        "css" => "parseSheet",
+        _ => "keepText",
+    };
+    match js::hosted(vm, name, &[text]) {
         Ok(v) => Module::Ready(vm.new_value_module(url, &[("default", v)])),
         Err(e) => Module::Broken(e),
     }
@@ -868,6 +934,7 @@ fn step(vm: &mut Vm) -> bool {
             let doc = &core_.doc;
             let refresh = |&n: &NodeId| doc.is_html(n, "meta") && doc.attr(n, "http-equiv").is_some_and(|h| h.eq_ignore_ascii_case("refresh"));
             let content = doc.descendants(doc.page).find(refresh).and_then(|n| doc.attr(n, "content")).map(str::to_string);
+            let content = core_.rules.refresh.take().or(content);
             if let Some(c) = content.filter(|_| js::frames::is_shown(vm)) {
                 let c = vm.new_str(c);
                 if let Err(e) = js::hosted(vm, "refresh", &[c]) {

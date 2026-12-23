@@ -91,6 +91,14 @@ impl Core {
     /// An element became part of the page, or the parser made it there.
     pub(crate) fn arrived(&mut self, n: NodeId) {
         let Some(e) = self.doc.element(n) else { return };
+        if self.rules.csp.iter().any(|c| c.by_header) && e.attr("nonce").is_some() {
+            self.hide_nonce(n);
+        }
+        let Some(e) = self.doc.element(n) else { return };
+        if !self.rules.csp.is_empty() && e.attr("style").is_some() {
+            self.vet_style(n);
+        }
+        let Some(e) = self.doc.element(n) else { return };
         if self.scripting && e.attr("autofocus").is_some() {
             self.autofocus.push(n);
         }
@@ -112,6 +120,7 @@ impl Core {
             "image" if e.ns == Namespace::Svg => self.refresh_image(n),
             "object" | "embed" if e.ns == Namespace::Html => self.refresh_image(n),
             "base" => self.rebase(),
+            "meta" => self.read_meta(n),
             "details" if self.scripting && e.attr("open").is_some() => self.after.push_back(After::Details(n, true)),
             "script" if self.scripting => self.after.push_back(After::Script(n)),
             "iframe" | "frame" => self.after.push_back(After::Frame(n)),
@@ -355,7 +364,22 @@ impl Core {
         if matches!(element.as_str(), "input" | "option" | "select") {
             crate::js::html::control_changed(self, n, &name, old.as_deref(), new.as_deref());
         }
+        match name.as_str() {
+            "style" => self.vet_style(n),
+            "disabled" if element == "link" => {
+                if let Some(e) = self.doc.element_mut(n) {
+                    e.state.chosen = !has;
+                }
+            }
+            "nonce" => {
+                if let Some(e) = self.doc.element_mut(n) {
+                    e.state.nonce = None;
+                }
+            }
+            _ => {}
+        }
         match (element.as_str(), name.as_str()) {
+            ("meta", "content" | "name") if self.in_page(n) && self.doc.attr(n, "name").is_some() => self.read_meta(n),
             ("style" | "link", "media" | "type" | "rel" | "href" | "disabled") => self.refresh_sheet(n),
             ("img", "src" | "srcset" | "sizes") => self.refresh_image(n),
             ("object", "data" | "type") | ("embed", "src" | "type") => self.refresh_image(n),

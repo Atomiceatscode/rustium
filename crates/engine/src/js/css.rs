@@ -48,7 +48,7 @@ pub(super) fn inline_style(vm: &mut Vm, n: NodeId) -> Value {
 fn block(vm: &mut Vm, s: &Style) -> Option<Rc<Block>> {
     match &s.0 {
         Of::Inline(n, cache) => {
-            let text = core(vm).doc.attr(*n, "style").unwrap_or("");
+            let text = core(vm).doc.element(*n).and_then(|e| e.inline_style()).unwrap_or("");
             let mut cache = cache.borrow_mut();
             if cache.0 != text {
                 *cache = (text.to_string(), Rc::new(Block::parse(text)));
@@ -66,7 +66,9 @@ fn store(vm: &mut Vm, s: &Style, b: Block) -> Res<()> {
         Of::Inline(n, cache) => {
             let text = b.to_string();
             *cache.borrow_mut() = (text.clone(), Rc::new(b));
+            core(vm).by_cssom = true;
             core(vm).set_attribute(*n, "style", &text);
+            core(vm).by_cssom = false;
             settle(vm);
         }
         Of::Rule(old, f) => {

@@ -2,6 +2,7 @@
 
 use crate::core::{Core, Dirty};
 use crate::fetcher::Kind;
+use crate::policy::Inline;
 use rustium_css::parser::LayerName;
 use rustium_css::tokenizer::{tokenize, Token};
 use rustium_css::{media, Stylesheet};
@@ -95,8 +96,19 @@ impl Core {
     }
 
     pub(crate) fn fill_slot(&mut self, slot: usize, css: &str, base: &Url) {
-        let resolve = |u: &str| base.join(u).map_or_else(|_| u.to_string(), |u| u.to_string());
+        let seen = std::cell::RefCell::new(Vec::new());
+        let resolve = |u: &str| {
+            let u = base.join(u).map_or_else(|_| u.to_string(), |u| u.to_string());
+            seen.borrow_mut().push(u.clone());
+            u
+        };
         let sheet = Stylesheet::parse_resolving(css, &resolve);
+        if self.slots[slot].href.is_some() {
+            let imports = sheet.imports.iter().filter_map(|i| base.join(&i.url).ok()).map(|u| u.to_string());
+            for u in seen.into_inner().into_iter().chain(imports) {
+                self.url_from.insert(u, (base.clone(), self.sheet_policy));
+            }
+        }
         let depth = self.slots[slot].depth + 1;
         self.slots[slot].imports.clear();
         for i in &sheet.imports {
@@ -108,7 +120,10 @@ impl Core {
             self.slots[child].charset = self.slots[slot].charset;
             self.slots[slot].imports.push(child);
             if media::matches(&i.media, &self.viewport) {
-                if self.request_sheet(child, url) {
+                self.slots[child].owner = self.slots[slot].owner;
+                let sent = self.request_sheet(child, url);
+                self.slots[child].owner = None;
+                if sent {
                     self.slots[child].importer = Some(slot);
                     self.slots[slot].waiting += 1;
                 }
@@ -211,6 +226,13 @@ impl Core {
         let media = e.attr("media").unwrap_or("").to_string();
         if e.name == "style" {
             let css = self.doc.text_content(n);
+            let asker = self.asker_of(n, false);
+            if !css.is_empty() && !self.may_inline(Inline::Style, &asker, &css) {
+                if self.scripting {
+                    self.image_event(n, false);
+                }
+                return;
+            }
             let slot = self.add_slot(&media, None, 0);
             self.slots[slot].owner = Some(n);
             self.sheet_of.insert(n, slot);
@@ -220,7 +242,7 @@ impl Core {
         } else if e.attr("disabled").is_none() {
             let rel = e.attr("rel").unwrap_or("").to_ascii_lowercase();
             let is_sheet = rel.split_ascii_whitespace().any(|r| r == "stylesheet");
-            if !is_sheet || rel.split_ascii_whitespace().any(|r| r == "alternate") {
+            if !is_sheet || !e.state.chosen && rel.split_ascii_whitespace().any(|r| r == "alternate") {
                 return;
             }
             let href = e.attr("href").filter(|h| !h.trim().is_empty());
@@ -235,7 +257,10 @@ impl Core {
             let slot = self.add_slot(&media, None, 0);
             self.slots[slot].owner = Some(n);
             self.sheet_of.insert(n, slot);
-            self.request_sheet(slot, url);
+            self.asker_policy = self.policy_of(n);
+            if !self.request_sheet(slot, url) {
+                self.settle_sheet(slot, false);
+            }
         }
     }
 }

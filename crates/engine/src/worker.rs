@@ -1,6 +1,7 @@
 //! Workers: pages without a document that run in threads of their own
 //! (HTML Standard §10.2).
 
+use crate::policy::Rules;
 use crate::core::{Core, Cors, Shared};
 use crate::fetcher::{Fetcher, Kind, LoadId, Payload, Reply};
 use crate::js::{self, checkpoint, core, js};
@@ -103,6 +104,9 @@ pub(crate) struct Start {
     pub cors: Cors,
     pub owner: (Address, u32),
     pub fetcher: Fetcher,
+    /// Those of the owner.
+    pub rules: Rules,
+    pub guard: Option<rustium_net::Guard>,
 }
 
 /// Starts a worker, or connects to the one that is there. An error says why
@@ -144,12 +148,14 @@ pub(crate) fn start(s: Start) -> Result<Handle, String> {
 
 const STACK: usize = 64 << 20;
 
-fn load(s: &Start, ready: Option<Result<Response, String>>) -> Result<(Url, String), String> {
+fn load(s: &Start, ready: Option<Result<Response, String>>) -> Result<(Url, String, Rules), String> {
     let site = if s.origin == s.url.origin() { "same-origin" } else { "cross-site" };
     let headers = [("Accept", "*/*"), ("Sec-Fetch-Dest", if s.shared { "sharedworker" } else { "worker" }), ("Sec-Fetch-Mode", "same-origin"), ("Sec-Fetch-Site", site)];
     let request = Request {
         headers: headers.map(|(k, v)| (k.to_string(), v.to_string())).to_vec(),
         referrer: Some(s.referrer.clone()),
+        policy: s.rules.referrer,
+        guard: s.guard.clone(),
         anonymous: s.cors == Cors::Omit,
         ..Request::default()
     };
@@ -171,7 +177,9 @@ fn load(s: &Start, ready: Option<Result<Response, String>>) -> Result<(Url, Stri
         }
     }
     url.fragment = s.url.fragment.clone();
-    Ok((url, rustium_net::decode_css(&r.body, "text/plain; charset=utf-8", None)))
+    // What has no response of its own follows the rules of its owner.
+    let rules = if matches!(url.scheme.as_str(), "http" | "https" | "file") { Rules::of(&r) } else { s.rules.clone() };
+    Ok((url, rustium_net::decode_css(&r.body, "text/plain; charset=utf-8", None), rules))
 }
 
 fn run(s: Start, kill: Arc<AtomicBool>, ready: Option<Result<Response, String>>, tx: Sender<Reply>, rx: &Receiver<Reply>) {
@@ -181,7 +189,7 @@ fn run(s: Start, kill: Arc<AtomicBool>, ready: Option<Result<Response, String>>,
             known().retain(|_, k| !Arc::ptr_eq(&k.kill, &kill));
         }
     };
-    let (url, code) = match load(&s, ready) {
+    let (url, code, rules) = match load(&s, ready) {
         Ok(l) => l,
         Err(e) => {
             forget(&s);
@@ -197,6 +205,7 @@ fn run(s: Start, kill: Arc<AtomicBool>, ready: Option<Result<Response, String>>,
     c.tasks.clear();
     c.after.clear();
     c.origin = s.origin.clone();
+    (c.rules, c.rules.sandbox) = (rules, None);
     c.js.scripts.finish();
     c.js.scripts.module_cors = s.cors;
     c.worker = Some(Box::new(side));
