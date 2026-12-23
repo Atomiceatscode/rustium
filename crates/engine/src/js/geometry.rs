@@ -50,7 +50,7 @@ pub(crate) fn client_rects(core: &mut Core, n: NodeId) -> Vec<Rect> {
         let (sx, sy) = f.node.and_then(|n| core.scroll.elements.get(&n).copied()).unwrap_or_default();
         for c in &f.children {
             let (x, y) = (x + c.x - sx, y + c.y - sy);
-            if c.node == Some(n) && !matches!(c.kind, FragmentKind::Text(_)) {
+            if (c.node == Some(n) || c.split == Some(n)) && !matches!(c.kind, FragmentKind::Text(_)) {
                 out.push(Rect::new(x, y, c.w, c.h));
                 continue;
             }

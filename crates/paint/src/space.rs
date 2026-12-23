@@ -214,6 +214,19 @@ pub fn space_below(s: &ComputedStyle, r: &Rect, own: Space) -> Space {
     crate::effects::perspective(s, r).map_or(own, |p| own.then(p))
 }
 
+/// For boxes that are placed by others, which may be transformed.
+pub const SPACES: rustium_layout::Spaces = rustium_layout::Spaces {
+    enter: |s, [x0, y0, x1, y1], around| {
+        let r = Rect { x0, y0, x1, y1 };
+        let own = if s.is_transformed() { Space(*around).then(transform_space(s, r)) } else { Space(*around) };
+        (own.0, space_below(s, &r, own).0)
+    },
+    bounds: |m, [x0, y0, x1, y1]| {
+        let r = Space(*m).projection().bounds(&Rect { x0, y0, x1, y1 });
+        [r.x0, r.y0, r.x1, r.y1]
+    },
+};
+
 /// The combined transform of a box, about its transform origin.
 pub fn transform_space(s: &ComputedStyle, r: Rect) -> Space {
     let (w, h) = (r.w(), r.h());

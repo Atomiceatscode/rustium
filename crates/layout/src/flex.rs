@@ -59,7 +59,7 @@ impl Layouter<'_> {
         let mut items = Vec::new();
         for &c in &self.tree.get(id).children {
             if self.style(c).is_out_of_flow() {
-                out.pending.push(Pending { id: c, x: 0.0, y: 0.0, area: None, spot: None });
+                out.pending.push(Pending { id: c, x: 0.0, y: 0.0, area: None, spot: None, within: None });
             } else {
                 items.push(c);
             }

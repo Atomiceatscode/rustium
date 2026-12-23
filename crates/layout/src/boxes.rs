@@ -119,6 +119,11 @@ pub struct BoxNode {
     /// The frame that the style is about, once that is settled.
     pub(crate) frame: Turn,
     pub(crate) settled: bool,
+    /// The inline element with blocks inside that this is a part of: a piece
+    /// of it, or what holds some of the blocks.
+    pub(crate) split: Option<NodeId>,
+    /// Where it comes in the document.
+    pub(crate) order: u32,
 }
 
 /// Copies of what an inline container has in it with the style of its first
@@ -184,6 +189,28 @@ impl BoxTree {
     pub(crate) fn add(&self, n: BoxNode) -> BoxId {
         BoxId((self.nodes.len() + self.extra.add(n)) as u32)
     }
+    /// Numbers all boxes in the order of the document, as far as `order` does
+    /// not change it.
+    fn number(&mut self, root: BoxId) {
+        let mut left = vec![root];
+        let mut next = 1;
+        while let Some(id) = left.pop() {
+            self.get_mut(id).order = next;
+            next += 1;
+            let b = self.get(id);
+            let at = left.len();
+            left.extend(b.children.iter().rev().chain(&b.legend));
+            if matches!(b.kind, BoxKind::Flex | BoxKind::Grid) {
+                // It is only for the items.
+                let order = |k: BoxId| Some(&self.get(k).style).filter(|s| !s.is_out_of_flow()).map_or(0, |s| s.order);
+                let key = |k: &BoxId| std::cmp::Reverse(order(*k));
+                if b.children.iter().any(|k| order(*k) != 0) {
+                    left[at..].sort_by_key(key);
+                }
+            }
+        }
+    }
+
     pub(crate) fn get_mut(&mut self, id: BoxId) -> &mut BoxNode {
         &mut self.nodes[id.0 as usize]
     }
@@ -217,6 +244,7 @@ impl BoxTree {
         if !matches!(b.tree.get(root).kind, BoxKind::Replaced(_)) {
             b.tree.get_mut(root).children.extend(top);
         }
+        b.tree.number(root);
         Some((b.tree, root))
     }
 }
@@ -258,6 +286,8 @@ fn node(kind: BoxKind, style: Rc<ComputedStyle>, node: Option<NodeId>, children:
         of: None,
         intrinsic: Cell::new(None),
         frame: Turn::default(),
+        order: 0,
+        split: None,
         settled: false,
     }
 }
@@ -470,6 +500,9 @@ impl Builder<'_> {
                 if kids.iter().all(|&k| self.is_inline_level(k) || self.is_neutral(k)) {
                     out.push(self.tree.push(node(BoxKind::Inline, style, n, kids)));
                     return;
+                }
+                if style.position != Position::Static || style.opacity != 1.0 {
+                    return self.split_inline(style, n, kids, out);
                 }
                 let mut run = Vec::new();
                 for k in kids {
@@ -707,6 +740,37 @@ impl Builder<'_> {
         }
         self.flush_run(style, &mut run, &mut out);
         out
+    }
+
+    /// Makes pieces of an inline box around the blocks in it, and boxes that
+    /// move and fade the blocks along with those.
+    fn split_inline(&mut self, style: Rc<ComputedStyle>, n: Option<NodeId>, kids: Vec<BoxId>, out: &mut Vec<BoxId>) {
+        let mut around = ComputedStyle::inherit_from(&style);
+        around.display = Display::Block;
+        (around.position, around.inset, around.z_index) = (style.position, style.inset.clone(), style.z_index);
+        around.opacity = style.opacity;
+        let around = Rc::new(around);
+        let mut parts: Vec<(bool, Vec<BoxId>)> = vec![(true, Vec::new())];
+        for k in kids {
+            let inline = self.is_inline_level(k) || self.is_neutral(k);
+            match parts.last_mut().filter(|p| p.0 == inline) {
+                Some(p) => p.1.push(k),
+                None => parts.push((inline, vec![k])),
+            }
+        }
+        if parts.last().is_some_and(|p| !p.0) {
+            parts.push((true, Vec::new()));
+        }
+        let last = parts.len() - 1;
+        for (i, (inline, kids)) in parts.into_iter().enumerate() {
+            // The edges are there even without anything in them.
+            if inline && i != 0 && i != last && kids.iter().all(|&k| self.is_blank(k)) {
+                continue;
+            }
+            let mut b = if inline { node(BoxKind::Inline, style.clone(), n, kids) } else { node(BoxKind::BlockContainer, around.clone(), None, kids) };
+            b.split = n;
+            out.push(self.tree.push(b));
+        }
     }
 
     /// Wraps runs of children whose display fails `ok` in an anonymous box.

@@ -541,33 +541,32 @@ impl Layouter<'_> {
             _ => (0.0, cw),
         };
         let mut columns = Vec::new();
-        let mut strip = |l: &Self, id: BoxId, rows: std::ops::Range<usize>| {
+        let strip = |l: &Self, id: BoxId, rows: std::ops::Range<usize>| {
             if rows.is_empty() {
-                return;
+                return None;
             }
             let b = l.tree.get(id);
             let end = ys[rows.end - 1] + heights[rows.end - 1];
-            let mut f = Fragment::new(b.style.clone(), b.node, right - left, end - ys[rows.start]);
+            let mut f = Fragment::of(b, right - left, end - ys[rows.start]);
             (f.x, f.y) = (left, ys[rows.start]);
-            out.children.push(f);
+            Some(f)
         };
         if let (Some(top), Some(bottom), Some(last)) = (ys.first(), ys.last(), heights.last()) {
             for c in g.columns.iter().filter(|c| !c.cols.is_empty()) {
                 let b = self.tree.get(c.id);
                 let end = xs[c.cols.end - 1] + widths[c.cols.end - 1];
-                let mut f = Fragment::new(b.style.clone(), b.node, end - xs[c.cols.start], bottom + last - top);
+                let mut f = Fragment::of(b, end - xs[c.cols.start], bottom + last - top);
                 (f.x, f.y) = (xs[c.cols.start], *top);
                 columns.push(f);
             }
         }
-        for (id, rows) in &g.groups {
-            strip(self, *id, rows.clone());
-        }
-        for (i, &r) in g.rows.iter().enumerate() {
-            strip(self, r, i..i + 1);
-        }
-
-        out.children.splice(0..0, columns);
+        let mut groups: Vec<Option<Fragment>> = g.groups.iter().map(|(id, rows)| strip(self, *id, rows.clone())).collect();
+        let mut rows: Vec<Fragment> = g.rows.iter().enumerate().filter_map(|(i, &r)| strip(self, r, i..i + 1)).collect();
+        // Boxes that can move, or have others positioned in them, hold their
+        // cells. The others only have a background.
+        let holds = |f: &Fragment| f.style.position != Position::Static || f.style.holds_fixed() || f.style.opacity != 1.0 || !f.style.raw.is_empty();
+        let group_of = |row: usize| g.groups.iter().position(|(_, r)| r.contains(&row));
+        let mut loose = Vec::new();
 
         for (c, mut f) in g.cells.iter().zip(frags) {
             let last = c.row + c.rows - 1;
@@ -607,6 +606,33 @@ impl Layouter<'_> {
             f.last_baseline = f.last_baseline.map(|b| b + shift);
             f.h = h;
             (f.x, f.y) = (xs[c.col], ys[c.row]);
+            if rows.get(c.row).is_some_and(&holds) {
+                rows[c.row].hold(f, cw);
+            } else {
+                loose.push((group_of(c.row), f));
+            }
+        }
+        let is_held = |groups: &[Option<Fragment>], i: Option<usize>| i.filter(|&i| groups[i].as_ref().is_some_and(holds));
+        let mut free_rows = Vec::new();
+        for (i, mut r) in rows.into_iter().enumerate() {
+            self.settle_part(&mut r);
+            match is_held(&groups, group_of(i)) {
+                Some(k) => groups[k].as_mut().expect("it was just looked at").hold(r, cw),
+                None => free_rows.push(r),
+            }
+        }
+        let mut free_cells = Vec::new();
+        for (i, f) in loose {
+            match is_held(&groups, i) {
+                Some(k) => groups[k].as_mut().expect("it was just looked at").hold(f, cw),
+                None => free_cells.push(f),
+            }
+        }
+        for f in groups.iter_mut().flatten() {
+            self.settle_part(f);
+        }
+        out.children.extend(columns);
+        for f in groups.into_iter().flatten().chain(free_rows).chain(free_cells) {
             out.push(f, cw, None);
         }
         if let Some(t) = &self.tree.get(id).collapsed {
@@ -632,6 +658,11 @@ impl Layouter<'_> {
             let at = if below { &mut bottom } else { &mut top };
             (k.x, k.y) = (ce.margin[LEFT], *at + ce.margin[TOP]);
             *at += k.h + ce.margin_v();
+            if k.style.position == Position::Relative {
+                let (dx, dy) = relative_offset(&k.style, w, None);
+                k.x += dx;
+                k.y += dy;
+            }
             placed.push((below, k));
         }
         if !placed.is_empty() {

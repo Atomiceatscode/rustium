@@ -1160,6 +1160,8 @@ impl Core {
         match change {
             rustium_css::Change::All => return false,
             rustium_css::Change::Layout => self.dirty = self.dirty.max(Dirty::Layout),
+            // Boxes can be placed by others that move.
+            rustium_css::Change::Paint(swaps) if !swaps.is_empty() && !self.placed.is_empty() => self.dirty = self.dirty.max(Dirty::Layout),
             rustium_css::Change::Paint(swaps) => {
                 if self.dirty == Dirty::Clean && !swaps.is_empty() {
                     let found = self.layout.as_mut().map_or(0, |l| swap_styles(l, &swaps));

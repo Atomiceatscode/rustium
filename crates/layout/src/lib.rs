@@ -15,12 +15,14 @@ mod flex;
 mod fonts;
 mod grid;
 mod inline;
+mod sticky;
 mod table;
 mod turn;
 pub mod woff;
 
 pub use boxes::{BoxId, BoxKind, BoxNode, BoxTree, Replaced, Shape};
 pub use anchor::is_anchored;
+pub use sticky::stick;
 pub use grid::UsedTracks;
 pub use fonts::{face_distance, ColorLayer, FaceId, FontContext, FontMetrics, Glyph, PageUnits, ShapedText, WebFont, WebFontSource};
 pub use rustybuzz::ttf_parser::OutlineBuilder;
@@ -68,12 +70,21 @@ pub struct Fragment {
     pub h: f32,
     pub style: Rc<ComputedStyle>,
     pub node: Option<NodeId>,
+    /// The inline element that this holds blocks of, or is a piece around some.
+    pub split: Option<NodeId>,
     pub kind: FragmentKind,
     pub children: Vec<Fragment>,
     /// The `foreignObject` elements inside an SVG element.
     pub foreign: Vec<Fragment>,
     /// Positioned relative to the viewport rather than the page.
     pub fixed: bool,
+    /// Where its box comes in the document. Boxes on the same layer are
+    /// painted in this order.
+    pub order: u32,
+    /// How far a sticky box has been moved from its place.
+    pub stuck: (f32, f32),
+    /// Not shown at all, for `position-visibility`.
+    pub hidden: bool,
     /// Padding resolved to pixels, for painting replaced content.
     pub padding: [f32; 4],
     pub margin: [f32; 4],
@@ -104,13 +115,15 @@ struct Pending {
     area: Option<[f32; 4]>,
     /// Its alignment there, on both axes.
     spot: Option<[align::Spot; 2]>,
+    /// The inline box that it is positioned in, if that is in pieces.
+    within: Option<BoxId>,
 }
 
 impl Pending {
     /// Where a block would have started.
     fn at_start(id: BoxId, cw: f32, y: f32, rtl: bool) -> Pending {
         let spot = rtl.then(|| [align::Spot::default().mirrored(true), align::Spot::default()]);
-        Pending { id, x: if rtl { cw } else { 0.0 }, y, area: None, spot }
+        Pending { id, x: if rtl { cw } else { 0.0 }, y, area: None, spot, within: None }
     }
 }
 
@@ -127,9 +140,24 @@ struct Edges {
     shared: f32,
 }
 
+/// A 4×4 matrix in the order of CSS `matrix3d()`.
+pub type Space = [f32; 16];
+
+/// What painting knows about transforms.
+#[derive(Clone, Copy, Debug)]
+pub struct Spaces {
+    /// The space of a box with these edges, and that of what is in it, given
+    /// the space around it.
+    pub enter: fn(&ComputedStyle, [f32; 4], &Space) -> (Space, Space),
+    /// The box around some edges once they are seen.
+    pub bounds: fn(&Space, [f32; 4]) -> [f32; 4],
+}
+
 /// Which boxes have scroll bars, vertical and horizontal.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct Scrollbars {
+    /// How to work with transforms, which boxes that others place need.
+    pub spaces: Option<Spaces>,
     /// How wide they usually are.
     pub size: f32,
     pub elements: HashMap<NodeId, [bool; 2]>,
@@ -349,14 +377,24 @@ pub fn layout_document(
     frag.x = if course.rtl { width - frag.w - e.margin[RIGHT] } else { e.margin[LEFT] };
     frag.y = e.margin[TOP];
     let bottom = frag.y + frag.h + e.margin[BOTTOM];
+    if frag.style.position == Position::Relative {
+        let (dx, dy) = relative_offset(&frag.style, width, Some(height));
+        frag.x += dx;
+        frag.y += dy;
+    }
     let mut pending = page.adopt(frag);
     page.h = height.max(bottom);
     // Whatever is left is positioned against the initial containing block.
     // These boxes may in turn contain fixed ones.
     pending.sort_by_key(|p| std::cmp::Reverse(p.id));
-    while let Some(p) = pending.pop() {
+    while let Some(mut p) = pending.pop() {
+        if tree.get(p.id).node.and_then(|n| doc.element(n)).is_some_and(|e| e.state.layer != 0) {
+            // The top layer starts from here too.
+            p = Pending::at_start(p.id, width, 0.0, course.rtl);
+        }
         let mut f = if anchor::is_anchored(l.style(p.id)) {
-            let anchors = l.anchors_in(&page);
+            sticky::stick(&mut page, turn.inverse(), &l.bars.scrolls, l.bars.page_scroll, (width, height));
+            let anchors = l.anchors_in(&page, turn.inverse());
             let fixed = l.style(p.id).position == Position::Fixed;
             l.layout_anchored(p, &anchor::Scene { anchors: &anchors, around: [0.0, 0.0, width, height], rtl: course.rtl, page: Some(fixed) })
         } else {
@@ -398,6 +436,11 @@ impl Fragment {
         matches!(self.kind, FragmentKind::Inline { .. }) && self.children.is_empty() && self.w == 0.0
     }
 
+    /// The fragment of a box.
+    fn of(b: &BoxNode, w: f32, h: f32) -> Self {
+        Fragment { order: b.order, split: b.split, ..Fragment::new(b.style.clone(), b.node, w, h) }
+    }
+
     fn new(style: Rc<ComputedStyle>, node: Option<NodeId>, w: f32, h: f32) -> Self {
         Fragment {
             x: 0.0,
@@ -406,10 +449,14 @@ impl Fragment {
             h,
             style,
             node,
+            split: None,
             kind: FragmentKind::Box,
             children: Vec::new(),
             foreign: Vec::new(),
             fixed: false,
+            hidden: false,
+            order: 0,
+            stuck: (0.0, 0.0),
             padding: [0.0; 4],
             margin: [0.0; 4],
             bars: [0.0; 2],
@@ -421,6 +468,21 @@ impl Fragment {
             lines: None,
             spanner: None,
         }
+    }
+
+    /// Adds a part of a table that is laid out next to this one.
+    fn hold(&mut self, mut f: Fragment, cbw: f32) {
+        f.x -= self.x;
+        f.y -= self.y;
+        if f.style.position == Position::Relative {
+            let (dx, dy) = relative_offset(&f.style, cbw, None);
+            f.x += dx;
+            f.y += dy;
+        }
+        self.first_baseline = self.first_baseline.or(f.first_baseline.map(|b| b + f.y));
+        self.last_baseline = f.last_baseline.map(|b| b + f.y).or(self.last_baseline);
+        let pending = self.adopt(f);
+        self.pending.extend(pending);
     }
 
     /// Adds a child whose position is already set, returning its pending
@@ -907,7 +969,16 @@ impl<'a> Layouter<'a> {
             k.x += dx;
             k.y += dy;
         }
-        let mut f = Fragment::new(b.style.clone(), b.node, w, h);
+        if b.split.is_some() {
+            // These are for the element that this is a part of.
+            let fixed = |p: &Pending| self.style(p.id).position == Position::Fixed;
+            for p in c.pending.iter_mut().filter(|p| !fixed(p)) {
+                p.within.get_or_insert(id);
+            }
+        } else if b.node.is_some() || b.of.is_some() {
+            self.resolve_pieces(&mut c, w - e.bp_h(), true);
+        }
+        let mut f = Fragment::of(b, w, h);
         f.children = c.children;
         f.first_baseline = c.first_baseline.map(|b| b + dy);
         f.last_baseline = c.last_baseline.map(|b| b + dy);
@@ -920,15 +991,15 @@ impl<'a> Layouter<'a> {
         f.tracks = c.tracks;
         let area = |a: [f32; 4]| [a[0] + dx, a[1] + dy, a[2] + dx, a[3] + dy];
         f.pending = c.pending.into_iter().map(|p| Pending { x: p.x + dx, y: p.y + dy, area: p.area.map(area), ..p }).collect();
-        if b.style.is_positioned() || b.style.holds_fixed() {
+        if b.split.is_none() && (b.style.is_positioned() || b.style.holds_fixed()) {
             self.resolve_pending(&mut f, e);
         }
         f
     }
 
     /// What boxes in a fragment can be placed by.
-    fn anchors_in(&self, f: &Fragment) -> anchor::Anchors {
-        let mut out = anchor::Anchors::default();
+    fn anchors_in(&self, f: &Fragment, into: Turn) -> anchor::Anchors {
+        let mut out = anchor::Anchors::new(into);
         for c in &f.children {
             self.add_anchors(&mut out, c);
         }
@@ -936,7 +1007,14 @@ impl<'a> Layouter<'a> {
     }
     fn add_anchors(&self, to: &mut anchor::Anchors, f: &Fragment) {
         let wanted = |f: &Fragment| f.node.is_some_and(|n| self.origins.contains(&n));
-        to.add(f, &wanted, &self.bars.scrolls);
+        to.add(f, &wanted, self.bars);
+    }
+
+    /// Places the boxes that are positioned in a row or a group of rows.
+    fn settle_part(&mut self, f: &mut Fragment) {
+        if f.style.is_positioned() || f.style.holds_fixed() {
+            self.resolve_pending(f, &Edges::default());
+        }
     }
 
     /// Positions pending absolute boxes against this fragment's padding box.
@@ -958,7 +1036,10 @@ impl<'a> Layouter<'a> {
             let area = p.area.unwrap_or(edges);
             let [l, t, r, b]: [f32; 4] = std::array::from_fn(|i| if area[i].is_finite() { area[i] } else { edges[i] });
             if anchor::is_anchored(self.style(p.id)) {
-                let anchors = anchors.get_or_insert_with(|| self.anchors_in(f));
+                if anchors.is_none() {
+                    sticky::stick_inside(f, f.style.turn.inverse(), &self.bars.scrolls);
+                }
+                let anchors = anchors.get_or_insert_with(|| self.anchors_in(f, f.style.turn.inverse()));
                 let mut scene = anchor::Scene { anchors, around: [l, t, r, b], rtl, page: None };
                 if let Some(all) = scrollable.filter(|_| p.area.is_none() && self.has_anchor(p.id, &scene)) {
                     scene.around = all;
@@ -986,9 +1067,19 @@ impl<'a> Layouter<'a> {
         let s = self.style(p.id);
         let e = self.edges(p.id, cbw);
         let side = |i: usize, basis: f32| definite(&s.inset[i], Some(basis));
-        let (l, r) = (side(LEFT, cbw), side(RIGHT, cbw));
-        let (t, b) = (side(TOP, cbh), side(BOTTOM, cbh));
-        let replaced = matches!(self.tree.get(p.id).kind, BoxKind::Replaced(_));
+        let (mut l, mut r) = (side(LEFT, cbw), side(RIGHT, cbw));
+        let (t, mut b) = (side(TOP, cbh), side(BOTTOM, cbh));
+        // Insets that leave less than nothing give way at the end.
+        if let (Some(from), Some(to)) = (l, r) {
+            if from + to > cbw {
+                if rtl { l = Some(cbw - to) } else { r = Some(cbw - from) }
+            }
+        }
+        if let (Some(from), Some(to)) = (t, b) {
+            b = Some(to.min(cbh - from));
+        }
+        // Tables are as large as their content too.
+        let replaced = matches!(self.tree.get(p.id).kind, BoxKind::Replaced(_) | BoxKind::Table);
 
         let around = self.tree.get(p.id).node.and_then(|n| self.bars.anchored.get(&n)).copied();
         if let Some(a) = around.filter(|_| s.inset.iter().all(|i| *i == Size::Auto)) {
@@ -1003,6 +1094,15 @@ impl<'a> Layouter<'a> {
                 let avail = cbw - l - r;
                 let w = self.clamp_width(p.id, avail - e.margin_h(), cbw, avail, &e);
                 c.width = Width::Exact(w);
+            }
+            (None, None) => {
+                // There is as much room as it can take where it is without
+                // going past an edge.
+                let at = |len: f32| p.x + p.spot.map_or(0.0, |z| z[0].offset(len, s.text.rtl));
+                let (from, part) = (at(0.0), (at(0.0) - at(1.0)).clamp(0.0, 1.0));
+                let before = if part > 0.0 { from / part } else { f32::INFINITY };
+                let after = if part < 1.0 { (cbw - from) / (1.0 - part) } else { f32::INFINITY };
+                c.width = Width::Shrink(before.min(after).max(0.0));
             }
             _ => c.width = Width::Shrink((cbw - l.or(r).unwrap_or(0.0)).max(0.0)),
         }
@@ -1038,7 +1138,9 @@ impl<'a> Layouter<'a> {
                     let free = cb - a - z - len - e.margin[m[0]] - e.margin[m[1]];
                     a + e.margin[m[0]]
                         + match auto {
-                            [true, true] => (free / 2.0).max(0.0),
+                            // What is too wide sticks out at the end.
+                            [true, _] | [_, true] if free < 0.0 && m[0] == LEFT => if rtl { free } else { 0.0 },
+                            [true, true] => free / 2.0,
                             [true, false] => free,
                             [false, true] => 0.0,
                             // Text from right to left starts at the right.
@@ -1172,7 +1274,7 @@ impl<'a> Layouter<'a> {
             }
             h = clamped;
         }
-        let mut f = Fragment::new(b.style.clone(), b.node, w + e.bp_h(), h + e.bp_v());
+        let mut f = Fragment::of(b, w + e.bp_h(), h + e.bp_v());
         f.kind = FragmentKind::Replaced(r.clone());
         if let Replaced::Svg { view } = r {
             let kids = b.children.clone();
@@ -1210,8 +1312,8 @@ impl<'a> Layouter<'a> {
             Width::Fill => c.cbw,
         };
         let h = m.ascent + m.descent;
-        let mut f = Fragment::new(b.style.clone(), b.node, shaped.width.min(avail) + e.bp_h(), h + e.bp_v());
-        let mut t = Fragment::new(b.style.clone(), b.node, shaped.width, h);
+        let mut f = Fragment::of(b, shaped.width.min(avail) + e.bp_h(), h + e.bp_v());
+        let mut t = Fragment::of(b, shaped.width, h);
         (t.x, t.y) = (e.bp(LEFT), e.bp(TOP));
         t.kind = FragmentKind::Text(TextRun {
             rtl: b.style.text.rtl,

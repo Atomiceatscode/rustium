@@ -16,6 +16,30 @@ struct Anchor {
     edges: [f32; 4],
     /// How far it is scrolled in there, and what with.
     moved: Moved,
+    /// Whether any of it can be seen in there.
+    seen: bool,
+}
+
+/// What boxes are seen through: the edges, and whether nothing is seen at all.
+#[derive(Clone, Copy)]
+struct Window {
+    edges: [f32; 4],
+    shut: bool,
+}
+
+const IDENTITY: Space = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+
+impl Window {
+    const OPEN: Window = Window { edges: [f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY], shut: false };
+
+    fn shows(&self, r: [f32; 4]) -> bool {
+        // Boxes without a size are somewhere too.
+        let along = |i: usize| {
+            let (a, z) = (r[i].max(self.edges[i]), r[i + 2].min(self.edges[i + 2]));
+            a < z || a == z && r[i] == r[i + 2]
+        };
+        !self.shut && along(0) && along(1)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -26,16 +50,28 @@ struct Moved {
     fixed: bool,
 }
 
+impl Moved {
+    /// Where something is with all the scrolling.
+    fn seen_at(&self, r: [f32; 4]) -> [f32; 4] {
+        [r[0] - self.by.0, r[1] - self.by.1, r[2] - self.by.0, r[3] - self.by.1]
+    }
+}
+
 /// An anchor that has been found for a box.
 #[derive(Clone, Copy)]
 struct Found {
     edges: [f32; 4],
     moved: Moved,
+    seen: bool,
 }
 
 /// The boxes laid out so far in what positioned boxes are in.
 #[derive(Default)]
-pub(crate) struct Anchors(Vec<Anchor>);
+pub(crate) struct Anchors {
+    all: Vec<Anchor>,
+    /// From the page to the frame that this is laid out in.
+    turn: Turn,
+}
 
 /// What a style asks of layout: names after `anchor-name`, for one.
 fn words(s: &ComputedStyle, name: &str) -> Vec<Rc<str>> {
@@ -49,40 +85,71 @@ pub fn is_anchored(s: &ComputedStyle) -> bool {
         || s.inset.iter().chain(&s.margin).chain([&s.width, &s.height, &s.min_width, &s.min_height, &s.max_width, &s.max_height]).any(Size::has_anchor)
         || s.align_self.to == Align::AnchorCenter
         || s.justify_self.to == Align::AnchorCenter
-        || !s.raw.is_empty() && (s.raw("position-area").is_some() || s.raw("position-anchor").is_some())
+        || !s.raw.is_empty() && (s.raw("position-area").is_some() || s.raw("position-anchor").is_some() || s.raw("position-visibility").is_some())
 }
 
 impl Anchors {
+    pub fn new(turn: Turn) -> Anchors {
+        Anchors { all: Vec::new(), turn }
+    }
     /// Adds what is in a fragment.
-    pub fn add(&mut self, f: &Fragment, wanted: &dyn Fn(&Fragment) -> bool, scrolls: &HashMap<NodeId, (f32, f32)>) {
-        self.collect(f, (0.0, 0.0), Moved { fixed: f.fixed, ..Default::default() }, wanted, scrolls);
+    pub fn add(&mut self, f: &Fragment, wanted: &dyn Fn(&Fragment) -> bool, bars: &Scrollbars) {
+        self.collect(f, (0.0, 0.0), Moved { fixed: f.fixed, ..Default::default() }, Window::OPEN, None, wanted, bars);
     }
     /// `at` is where the container of the fragment is.
-    fn collect(&mut self, f: &Fragment, at: (f32, f32), moved: Moved, wanted: &dyn Fn(&Fragment) -> bool, scrolls: &HashMap<NodeId, (f32, f32)>) {
+    #[allow(clippy::too_many_arguments)]
+    fn collect(&mut self, f: &Fragment, at: (f32, f32), moved: Moved, through: Window, space: Option<Space>, wanted: &dyn Fn(&Fragment) -> bool, bars: &Scrollbars) {
         let (x, y) = (at.0 + f.x, at.1 + f.y);
+        let is_box = !matches!(f.kind, FragmentKind::Text(_) | FragmentKind::Shape(_));
+        // Transforms are only known about for what is laid out as on the page.
+        let spaces = bars.spaces.as_ref().filter(|_| self.turn == Turn::default());
+        let (space, below) = match spaces {
+            Some(s) if is_box && (space.is_some() || f.style.is_transformed()) && !matches!(f.kind, FragmentKind::Inline { .. }) => {
+                let (own, below) = (s.enter)(&f.style, [x, y, x + f.w, y + f.h], &space.unwrap_or(IDENTITY));
+                (Some(own), Some(below))
+            }
+            _ => (space, space),
+        };
+        let seen_as = |e: [f32; 4]| match (spaces, &space) {
+            (Some(s), Some(m)) => (s.bounds)(m, e),
+            _ => e,
+        };
+        let through = Window { shut: through.shut || f.hidden, ..through };
         if !matches!(f.kind, FragmentKind::Text(_)) && (!f.style.raw.is_empty() || f.node.is_some()) {
             let names = if f.style.raw.is_empty() { Vec::new() } else { words(&f.style, "anchor-name") };
             let names: Vec<_> = names.into_iter().filter(|n| n.starts_with("--")).collect();
             if !names.is_empty() || wanted(f) {
-                let edges = [x, y, x + f.w, y + f.h];
+                let edges = seen_as([x, y, x + f.w, y + f.h]);
+                let seen = f.style.text.visible && through.shows(moved.seen_at(edges));
                 // The pieces of an element on different lines are one.
-                match self.0.iter_mut().find(|a| a.node.is_some() && a.node == f.node && !a.names.is_empty() == !names.is_empty()) {
+                match self.all.iter_mut().find(|a| a.node.is_some() && a.node == f.node && !a.names.is_empty() == !names.is_empty()) {
                     Some(a) => {
                         let e = a.edges;
                         a.edges = [e[0].min(edges[0]), e[1].min(edges[1]), e[2].max(edges[2]), e[3].max(edges[3])];
+                        a.seen |= seen;
                     }
-                    None => self.0.push(Anchor { node: f.node, names, edges, moved }),
+                    None => self.all.push(Anchor { node: f.node, names, edges, moved, seen }),
                 }
             }
         }
         let mut inside = moved;
+        let mut window = through;
+        if f.style.clips() && !matches!(f.kind, FragmentKind::Inline { .. } | FragmentKind::Text(_)) {
+            let b = |i: usize| f.style.border(i);
+            let own = moved.seen_at(seen_as([x + b(LEFT), y + b(TOP), x + f.w - b(RIGHT) - f.bars[0], y + f.h - b(BOTTOM) - f.bars[1]]));
+            for i in 0..4 {
+                window.edges[i] = if i < 2 { window.edges[i].max(own[i]) } else { window.edges[i].min(own[i]) };
+            }
+        }
         if let Some(n) = f.node.filter(|_| f.style.is_scroll_container() && matches!(f.kind, FragmentKind::Box)) {
-            let (dx, dy) = scrolls.get(&n).copied().unwrap_or_default();
+            let (dx, dy) = in_frame(self.turn, bars.scrolls.get(&n).copied().unwrap_or_default());
+            let (from, to) = (seen_as([0.0; 4]), seen_as([dx, dy, dx, dy]));
+            let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
             inside.by = (moved.by.0 + dx, moved.by.1 + dy);
             inside.scroller = Some(n);
         }
         for c in &f.children {
-            self.collect(c, (x, y), inside, wanted, scrolls);
+            self.collect(c, (x, y), inside, window, below, wanted, bars);
         }
     }
 }
@@ -120,6 +187,12 @@ impl Sides {
     fn physical(&self, side: usize) -> usize {
         self.into.side(side)
     }
+}
+
+/// A distance on the page as it is in a frame.
+pub(crate) fn in_frame(into: Turn, by: (f32, f32)) -> (f32, f32) {
+    let (x, y) = into.size(by);
+    (if into.flip_x { -x } else { x }, if into.flip_y { -y } else { y })
 }
 
 /// Everything that is known when a box is about to be placed.
@@ -164,12 +237,12 @@ impl Layouter<'_> {
     fn found(&self, a: &Anchor, scene: &Scene) -> Found {
         let mut moved = a.moved;
         if let Some(fixed) = scene.page.filter(|f| *f != moved.fixed) {
-            let by = self.bars.page_scroll;
+            let by = in_frame(scene.anchors.turn, self.bars.page_scroll);
             let sign = if fixed { 1.0 } else { -1.0 };
             moved.by = (moved.by.0 + by.0 * sign, moved.by.1 + by.1 * sign);
             moved.scroller = moved.scroller.or(Some(self.doc.page));
         }
-        Found { edges: a.edges, moved }
+        Found { edges: a.edges, moved, seen: a.seen }
     }
 
     pub(crate) fn has_anchor(&self, id: BoxId, scene: &Scene) -> bool {
@@ -178,7 +251,7 @@ impl Layouter<'_> {
 
     fn find_anchor(&self, id: BoxId, name: &str, scene: &Scene) -> Option<Found> {
         let from = self.tree.get(id).node;
-        scene.anchors.0.iter().rev().find(|a| a.names.iter().any(|n| &**n == name) && (a.node != from || from.is_none()) && self.sees_anchor(from, a, name)).map(|a| self.found(a, scene))
+        scene.anchors.all.iter().rev().find(|a| a.names.iter().any(|n| &**n == name) && (a.node != from || from.is_none()) && self.sees_anchor(from, a, name)).map(|a| self.found(a, scene))
     }
 
     /// The anchor that is meant where none is named.
@@ -194,7 +267,7 @@ impl Layouter<'_> {
         // Pseudo-elements belong to their element.
         let b = self.tree.get(id);
         let of = b.of.map(|o| o.0).filter(|_| b.node.is_none()).or_else(|| self.bars.implicit.get(&b.node?).copied())?;
-        scene.anchors.0.iter().rev().find(|a| a.node == Some(of)).map(|a| self.found(a, scene))
+        scene.anchors.all.iter().rev().find(|a| a.node == Some(of)).map(|a| self.found(a, scene))
     }
 
     /// Lays out a box that is placed by others. Returns it and which of the
@@ -256,7 +329,19 @@ impl Layouter<'_> {
             }
         }
         let fits = done.is_some();
-        let (i, f, style, cb) = done.or(first).expect("there is always the style itself");
+        let (i, mut f, style, cb) = done.or(first).expect("there is always the style itself");
+        let anchor = self.default_anchor(p.id, &options[i], scene);
+        let asked = words(&options[i], "position-visibility");
+        f.hidden = if asked.is_empty() {
+            anchor.is_some_and(|a| !a.seen)
+        } else {
+            asked.iter().any(|w| match &*w.to_ascii_lowercase() {
+                "no-overflow" => !fits,
+                "anchor-valid" | "anchors-valid" => anchor.is_none(),
+                "anchor-visible" | "anchors-visible" => anchor.is_some_and(|a| !a.seen),
+                _ => false,
+            })
+        };
         if let Some(of) = of {
             let (s, e) = (&style.style, self.edges(p.id, cb[2] - cb[0]));
             let page = Rc::new(ComputedStyle { justify_self: options[i].justify_self, align_self: options[i].align_self, ..(**s).clone() }.turned(s.turn.inverse()));
@@ -345,12 +430,7 @@ impl Layouter<'_> {
         };
         // A box follows its anchor where that scrolls, if anything on the
         // axis is about something that scrolls in the same way.
-        let shift_by = {
-            let (dx, dy) = anchor.map_or((0.0, 0.0), |a| a.moved.by);
-            let t = s.turn.inverse();
-            let (dx, dy) = t.size((dx, dy));
-            [if t.flip_x { -dx } else { dx }, if t.flip_y { -dy } else { dy }]
-        };
+        let shift_by: [f32; 2] = anchor.map_or((0.0, 0.0), |a| a.moved.by).into();
         let follows: [f32; 2] = std::array::from_fn(|axis| {
             let Some(own) = anchor.filter(|_| shift_by[axis] != 0.0) else { return 0.0 };
             let mut on = has_area || is_centered(axis);

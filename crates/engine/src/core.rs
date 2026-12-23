@@ -410,6 +410,8 @@ pub struct Core {
     page_bars: [f32; 2],
     /// A frame that must not have scroll bars.
     pub(crate) no_bars: bool,
+    /// Whether there are boxes that stay in sight.
+    has_sticky: bool,
     /// The scroll bar that is dragged, where from, and the position then.
     pub(crate) grabbed: Option<(Bar, (f32, f32), f32)>,
     pub(crate) viewport: Viewport,
@@ -544,10 +546,11 @@ impl Core {
             motion: Default::default(),
             res: Resources::default(),
             scroll: Scroll::default(),
-            bars: Scrollbars::default(),
+            bars: Scrollbars { spaces: Some(rustium_paint::SPACES), ..Default::default() },
             placed: Vec::new(),
             page_bars: [0.0; 2],
             no_bars: false,
+            has_sticky: false,
             grabbed: None,
             viewport,
             hovered: Vec::new(),
@@ -1500,6 +1503,16 @@ impl Core {
             }
         }
         self.clamp_scroll();
+        self.stick();
+    }
+
+    /// Moves sticky boxes to where they belong now.
+    fn stick(&mut self) {
+        let view = self.port();
+        if let Some(l) = &mut self.layout {
+            self.has_sticky = rustium_layout::stick(l, Default::default(), &self.scroll.elements, self.scroll.page, view);
+            self.rects.replace(None);
+        }
     }
 
     /// Boxes that others place stay with the styles they have now, as long as
@@ -1783,6 +1796,9 @@ impl Core {
     /// An element or the page has scrolled.
     pub(crate) fn scrolled(&mut self, n: Option<NodeId>) {
         self.rects.replace(None);
+        if self.has_sticky {
+            self.stick();
+        }
         if !self.bars.anchored.is_empty() || !self.placed.is_empty() {
             self.mark(Dirty::Layout);
         }

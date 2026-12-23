@@ -17,7 +17,7 @@ pub use blend::Operator;
 pub use canvas::{Bounds, Canvas, Clip, Matrix, Path, Pixel, Rect};
 pub use effects::filter;
 pub use selection::{along_run, part_of, place_in, run_length, run_piece};
-pub use space::{space_below, transform_space, Projection, Space};
+pub use space::{SPACES, space_below, transform_space, Projection, Space};
 pub use svg::{foreign_spaces, href, path_lines, render_document as render_svg, render_document_with as render_svg_with, Stroke};
 
 use bitmap::{GradientPaint, GradientShape, ImagePaint};
@@ -320,7 +320,6 @@ struct Context {
     clip: Clip,
     /// Top of the visible part of the nearest scroll container, for sticky
     /// positioning.
-    port_top: f32,
     /// How layers inside the current box appear, if not simply in its plane.
     lens: Option<Rc<Lens>>,
     /// The box about to be painted itself, if it was turned.
@@ -385,7 +384,7 @@ fn paint_foreign(
     fonts: &mut FontContext,
     res: &mut Resources,
 ) -> Option<NodeId> {
-    let cx = Context { m: *m, clip: clip.clone(), port_top: 0.0, lens: None, plane: None };
+    let cx = Context { m: *m, clip: clip.clone(), lens: None, plane: None };
     let target = match probe {
         Some((x, y)) => Target::Probe(x, y, Hit::default()),
         None => Target::Canvas(canvas),
@@ -467,20 +466,38 @@ fn shrink_radii(outer: Corners, b: [f32; 4]) -> Corners {
 /// top left corner is always part of it. Fixed boxes and clipped content do
 /// not count.
 pub fn content_area(f: &Fragment) -> Rect {
-    fn extent(f: &Fragment, x: f32, y: f32, all: &mut Rect) {
+    fn extent(f: &Fragment, x: f32, y: f32, around: Option<&Space>, whole: &Fragment, all: &mut Rect) {
+        let (left, up) = whole.style.text.course().backwards();
+        let edges = padding_box(whole, 0.0, 0.0);
         for c in f.children.iter().filter(|c| !c.fixed) {
-            let (cx, cy) = (x + c.x, y + c.y);
-            all.x0 = all.x0.min(cx);
-            all.y0 = all.y0.min(cy);
-            all.x1 = all.x1.max(cx + c.w);
-            all.y1 = all.y1.max(cy + c.h);
+            // Sticky boxes count where they would be otherwise.
+            let (cx, cy) = (x + c.x - c.stuck.0, y + c.y - c.stuck.1);
+            let mut r = Rect::new(cx, cy, c.w, c.h);
+            let is_box = matches!(c.kind, FragmentKind::Box | FragmentKind::Replaced(_));
+            let mut own = None;
+            if is_box && (around.is_some() || c.style.is_transformed()) {
+                let around = around.copied().unwrap_or(Space::IDENTITY);
+                let space = if c.style.is_transformed() { around.then(transform_space(&c.style, r)) } else { around };
+                own = Some(space_below(&c.style, &r, space));
+                r = space.projection().bounds(&r);
+            } else if let Some(s) = around {
+                r = s.projection().bounds(&r);
+            }
+            // What cannot be scrolled to does not make more room elsewhere.
+            let beyond = if left { r.x0 >= edges.x1 } else { r.x1 <= edges.x0 } || if up { r.y0 >= edges.y1 } else { r.y1 <= edges.y0 };
+            if !beyond || r.w() == 0.0 || r.h() == 0.0 {
+                all.x0 = all.x0.min(r.x0);
+                all.y0 = all.y0.min(r.y0);
+                all.x1 = all.x1.max(r.x1);
+                all.y1 = all.y1.max(r.y1);
+            }
             if !c.style.clips() {
-                extent(c, cx, cy, all);
+                extent(c, cx, cy, own.as_ref().or(around), whole, all);
             }
         }
     }
     let mut all = Rect::new(0.0, 0.0, 0.0, 0.0);
-    extent(f, 0.0, 0.0, &mut all);
+    extent(f, 0.0, 0.0, None, f, &mut all);
     all
 }
 
@@ -525,11 +542,12 @@ pub fn scroll_area(f: &Fragment) -> Rect {
         }
         for c in f.children.iter().filter(|c| in_flow(c)) {
             let boxed = matches!(c.kind, FragmentKind::Box);
+            let (x, y) = (c.x - c.stuck.0, c.y - c.stuck.1);
             let side = |i| if boxed { margin(c, i) } else { 0.0 } + f.padding[i];
-            all.x0 = all.x0.min(c.x - side(LEFT));
-            all.y0 = all.y0.min(c.y - side(TOP));
-            all.x1 = all.x1.max(c.x + c.w + side(RIGHT));
-            all.y1 = all.y1.max(c.y + c.h + side(BOTTOM));
+            all.x0 = all.x0.min(x - side(LEFT));
+            all.y0 = all.y0.min(y - side(TOP));
+            all.x1 = all.x1.max(x + c.w + side(RIGHT));
+            all.y1 = all.y1.max(y + c.h + side(BOTTOM));
         }
     }
     Rect {
@@ -555,7 +573,7 @@ impl<'a> Painter<'a> {
         res: &'a mut Resources,
         bounds: Bounds,
     ) -> Self {
-        let root = Context { m: Matrix::scale(scene.scale, scene.scale), clip: Clip::new(bounds), port_top: 0.0, lens: None, plane: None };
+        let root = Context { m: Matrix::scale(scene.scale, scene.scale), clip: Clip::new(bounds), lens: None, plane: None };
         let blends = effects::blends_anywhere(scene.page, scene);
         let backdrops = effects::any(scene.page, &|s| !s.backdrop_filters().is_empty());
         Painter { scene, target, fonts, res, root_context: root, stencil: false, blends, backdrops, root_waits: false }
@@ -583,7 +601,6 @@ impl<'a> Painter<'a> {
         let k = self.scene.scale;
         let snap = |v: f32| (v * k).round() / k;
         cx.m = cx.m.then(Matrix::translate(-snap(sx), -snap(sy)));
-        cx.port_top = sy;
         if let Some(root) = page.children.first().filter(|r| r.style.has_background()) {
             // The root element's background covers the whole canvas. It takes
             // part in the effects of the element.
@@ -665,7 +682,7 @@ impl<'a> Painter<'a> {
             let (inner, x, y) = self.layer_context(f, l.x, l.y, &cx);
             self.collect_layers(f, x, y, &inner, &mut inside);
             inside.retain(|l| l.cx.lens.as_ref().is_some_and(|l| l.kept));
-            inside.sort_by_key(|l| l.z);
+            inside.sort_by_key(|l| (l.z, l.f.order));
         }
         let r = border_box(f, l.x, l.y);
         let depth = cx.plane.map_or(0.0, |p| p.space.depth((r.x0 + r.x1) / 2.0, (r.y0 + r.y1) / 2.0));
@@ -922,13 +939,12 @@ impl<'a> Painter<'a> {
         let inner = padding_box(f, x, y);
         cx.clip = cx.clip.intersect(&inner, &inner_radii(radii(s, &outer), s), &cx.m);
         let scrolls = |o| matches!(o, Overflow::Auto | Overflow::Scroll);
-        let Some(node) = f.node.filter(|_| scrolls(s.overflow_x) || scrolls(s.overflow_y)) else {
+        let Some(node) = f.node.filter(|_| s.is_scroll_container()) else {
             return (cx, x, y);
         };
-        cx.port_top = inner.y0;
         let (dx, dy) = self.scene.scroll.elements.get(&node).copied().unwrap_or_default();
         if let Target::Probe(px, py, hit) = &mut self.target {
-            if cx.clip.contains(*px, *py) {
+            if (scrolls(s.overflow_x) || scrolls(s.overflow_y)) && cx.clip.contains(*px, *py) {
                 let mut range = scroll_range(f);
                 if !scrolls(s.overflow_x) {
                     (range.x0, range.x1) = (0.0, 0.0);
@@ -951,7 +967,7 @@ impl<'a> Painter<'a> {
         let mut layers = Vec::new();
         if own_layers {
             self.collect_layers(f, x, y, &cx, &mut layers);
-            layers.sort_by_key(|l| l.z);
+            layers.sort_by_key(|l| (l.z, l.f.order));
             // Boxes in the same space were gathered before.
             layers.retain(|l| !l.cx.lens.as_ref().is_some_and(|l| l.kept));
         }
@@ -969,7 +985,7 @@ impl<'a> Painter<'a> {
 
     fn collect_layers<'f>(&mut self, parent: &'f Fragment, x: f32, y: f32, cx: &Context, out: &mut Vec<Layer<'f>>) {
         for f in &parent.children {
-            if matches!(f.kind, FragmentKind::Text(_) | FragmentKind::Shape(_)) {
+            if f.hidden || matches!(f.kind, FragmentKind::Text(_) | FragmentKind::Shape(_)) {
                 continue;
             }
             let (mut fx, mut fy) = (x + f.x, y + f.y);
@@ -979,13 +995,6 @@ impl<'a> Painter<'a> {
             if f.fixed {
                 own = &root;
                 (fx, fy) = (f.x, f.y);
-            }
-            if s.position == Position::Sticky {
-                if let Size::Lp(top) = &s.inset[TOP] {
-                    let stuck = cx.port_top + top.resolve(0.0) - fy;
-                    let room = y + parent.h - f.h - fy;
-                    fy += stuck.min(room).max(0.0);
-                }
             }
             if is_layer(s) {
                 let on_top = f.node.and_then(|n| self.scene.doc.element(n)).is_some_and(|e| e.state.layer != 0);

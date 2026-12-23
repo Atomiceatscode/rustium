@@ -267,6 +267,8 @@ struct OpenBox {
     fragment: Fragment,
     edges: Edges,
     baseline: f32,
+    /// Its line will be turned over.
+    upside_down: bool,
 }
 
 /// Vertical position of an inline box while a line is being measured.
@@ -648,6 +650,12 @@ impl Layouter<'_> {
     }
 
     pub(crate) fn inline_contents(&mut self, id: BoxId, cw: f32, ch: Option<f32>, flow: &mut Flow) -> Contents {
+        let mut out = self.lines_of(id, cw, ch, flow);
+        self.resolve_pieces(&mut out, cw, false);
+        out
+    }
+
+    fn lines_of(&mut self, id: BoxId, cw: f32, ch: Option<f32>, flow: &mut Flow) -> Contents {
         let mut segs = self.segments(id);
         // The first line has its own boxes, all in one that the others lack.
         let mut first = self.tree.get(id).first_line.clone().map(|f| (std::mem::replace(&mut segs, self.segments(f.container)), f));
@@ -1255,7 +1263,7 @@ impl Layouter<'_> {
                     let mut f = self.start_inline(b, *l, offsets[l.group], x, cw, edge);
                     if empty {
                         // Nothing on the line has any size.
-                        f.fragment.h = 0.0;
+                        (f.fragment.y, f.fragment.h) = (y, 0.0);
                     }
                     x += if edge { e.bp(LEFT) } else { 0.0 };
                     stack.push(f);
@@ -1370,7 +1378,7 @@ impl Layouter<'_> {
                     let inline = self.style(*b).static_inline;
                     // Block-level boxes would have started below this line.
                     let p = if inline || height == 0.0 {
-                        Pending { x, ..Pending::at_start(*b, cw, y, rtl) }
+                        Pending { x, ..Pending::at_start(*b, cw, y, s.level % 2 == 1) }
                     } else {
                         Pending::at_start(*b, cw, y + height, rtl)
                     };
@@ -1597,11 +1605,68 @@ impl Layouter<'_> {
     fn start_inline(&mut self, id: BoxId, l: Level, offset: f32, x: f32, cw: f32, left: bool) -> OpenBox {
         let b = self.tree.get(id);
         let e = self.edges(id, cw);
-        let mut f = Fragment::new(b.style.clone(), b.node, 0.0, l.ascent + l.descent + e.bp_v());
+        let mut f = Fragment::of(b, 0.0, l.ascent + l.descent + e.bp_v());
         f.x = x;
         f.y = l.baseline + offset - l.ascent - e.bp(l.over);
         f.kind = FragmentKind::Inline { left, right: false, beside: [0.0; 2] };
-        OpenBox { id, fragment: f, edges: e, baseline: l.baseline + offset }
+        OpenBox { id, fragment: f, edges: e, baseline: l.baseline + offset, upside_down: l.over == BOTTOM }
+    }
+
+    /// Places the boxes that are positioned in inline boxes with several
+    /// pieces: from the start of the first one to the end of the last.
+    /// `split` is about the ones that have blocks inside.
+    pub(crate) fn resolve_pieces(&mut self, out: &mut Contents, cw: f32, split: bool) {
+        let tree = self.tree;
+        while let Some(id) = out.pending.iter().filter_map(|p| p.within).find(|b| tree.get(*b).split.is_some() == split) {
+            let whose = tree.get(id).split;
+            let is_mine = |p: &Pending| p.within.is_some_and(|b| b == id || split && tree.get(b).split == whose);
+            let (mine, rest) = std::mem::take(&mut out.pending).into_iter().partition(is_mine);
+            out.pending = rest;
+            let order = tree.get(id).order;
+            let is_piece = |f: &Fragment| if split { f.split == whose } else { f.order == order };
+            let mut pieces = Vec::new();
+            each_piece(&mut out.children, &is_piece, (0.0, 0.0), &mut |f, (x, y)| {
+                let mut inside = std::mem::take(&mut f.children);
+                inside.iter_mut().for_each(|c| (c.x, c.y) = (c.x + x, c.y + y));
+                let is_block = !matches!(f.kind, FragmentKind::Inline { .. });
+                pieces.push(([x, y, x + f.w, y + f.h], inside, is_block));
+            });
+            let rtl = self.style(id).text.rtl;
+            let mut whole = Fragment::of(self.tree.get(id), 0.0, 0.0);
+            // Lines without anything on them do not count, if there are others.
+            let is_real = |e: &[f32; 4]| e[3] > e[1];
+            let mut found = pieces.iter().filter(|p| !p.2).map(|p| p.0);
+            let Some(mut first) = found.next() else { return };
+            let mut last = first;
+            for e in found {
+                if !is_real(&first) && is_real(&e) {
+                    (first, last) = (e, e);
+                } else if is_real(&e) {
+                    last = e;
+                }
+            }
+            let (x0, x1) = if rtl { (last[0], first[2]) } else { (first[0], last[2]) };
+            (whole.x, whole.y, whole.w, whole.h) = (x0, first[1], x1 - x0, last[3] - first[1]);
+            let counts: Vec<usize> = pieces.iter().map(|p| p.1.len()).collect();
+            whole.children = pieces.into_iter().flat_map(|p| p.1).collect();
+            let total = whole.children.len();
+            whole.children.iter_mut().for_each(|c| (c.x, c.y) = (c.x - x0, c.y - first[1]));
+            whole.pending = mine.into_iter().map(|p| Pending { x: p.x - x0, y: p.y - first[1], within: None, ..p }).collect();
+            let edges = self.edges(id, cw);
+            self.resolve_pending(&mut whole, &edges);
+            // Everything goes back to where it was, with the new boxes in the
+            // first piece.
+            let left = whole.take_pending();
+            out.pending.extend(left);
+            let mut added = whole.children.split_off(total);
+            let mut all = whole.children.into_iter();
+            let mut counts = counts.into_iter();
+            each_piece(&mut out.children, &is_piece, (0.0, 0.0), &mut |f, (x, y)| {
+                f.children = all.by_ref().take(counts.next().unwrap_or(0)).collect();
+                f.children.append(&mut added);
+                f.children.iter_mut().for_each(|c| (c.x, c.y) = (c.x + x0 - x, c.y + first[1] - y));
+            });
+        }
     }
 
     /// Completes an inline box fragment that ends at `x`.
@@ -1616,7 +1681,7 @@ impl Layouter<'_> {
         cw: f32,
         ch: Option<f32>,
     ) {
-        let OpenBox { mut fragment, edges, .. } = o;
+        let OpenBox { id, mut fragment, edges, upside_down, .. } = o;
         fragment.w = (x - fragment.x).max(0.0);
         if let FragmentKind::Inline { right, .. } = &mut fragment.kind {
             *right = right_edge;
@@ -1633,7 +1698,14 @@ impl Layouter<'_> {
             p.y -= fy;
         }
         if fragment.style.is_positioned() {
-            self.resolve_pending(&mut fragment, &edges);
+            if matches!(fragment.kind, FragmentKind::Inline { left: true, .. }) && right_edge && !upside_down && self.tree.get(id).split.is_none() {
+                self.resolve_pending(&mut fragment, &edges);
+            } else {
+                // The other pieces are needed first, and where they end up.
+                for p in &mut fragment.pending {
+                    p.within.get_or_insert(id);
+                }
+            }
         }
         attach(fragment, stack, out, cw, ch);
     }
@@ -1687,7 +1759,7 @@ impl Layouter<'_> {
                 return;
             }
         }
-        let mut f = Fragment::new(b.style.clone(), b.node, width, m.ascent + m.descent);
+        let mut f = Fragment::of(b, width, m.ascent + m.descent);
         f.x = x;
         f.y = baseline - m.ascent;
         f.kind = FragmentKind::Text(TextRun {
@@ -1804,6 +1876,18 @@ struct LineSpace {
     justify: bool,
     /// The last line `-webkit-line-clamp` leaves of a longer text.
     clamped: bool,
+}
+
+/// Visits the pieces of an inline box, with where they are.
+fn each_piece(all: &mut [Fragment], is_piece: &dyn Fn(&Fragment) -> bool, (x, y): (f32, f32), visit: &mut dyn FnMut(&mut Fragment, (f32, f32))) {
+    for f in all.iter_mut().filter(|f| matches!(f.kind, FragmentKind::Inline { .. }) || f.node.is_none() && matches!(f.kind, FragmentKind::Box)) {
+        let at = (x + f.x, y + f.y);
+        if is_piece(f) {
+            visit(f, at);
+        } else {
+            each_piece(&mut f.children, is_piece, at, visit);
+        }
+    }
 }
 
 /// Adds a finished fragment to the innermost open inline box.
