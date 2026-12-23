@@ -65,7 +65,19 @@ struct Context {
     loaded: bool,
     /// Its size has been settled at least once.
     fitted: bool,
+    /// The kind of navigation that brought the document, and the entry before.
+    came: Came,
+    /// The same for the document that is on its way.
+    before: Came,
+    /// The Navigation API's state for the document that is on its way.
+    note: Option<Vec<Item>>,
+    /// The document knows that it is about to go.
+    asked: bool,
+    /// Where to scroll to when it is there.
+    back_to: Option<(f32, f32)>,
 }
+
+type Came = Option<(&'static str, (u64, u64, String, String))>;
 
 /// The frames of a page. The first context is the page itself. Empty as long
 /// as there are no others.
@@ -92,6 +104,7 @@ pub(crate) struct Frames {
     leaving: u32,
     /// The histories of windows.
     sessions: HashMap<u32, Session>,
+    pub reason: Reason,
     /// How many entries the page's history had before it.
     pub before: u32,
 }
@@ -103,6 +116,49 @@ struct Entry {
     /// The number and the serialized form of `history.state`.
     state: u32,
     data: Option<Vec<Item>>,
+    origin: String,
+    /// What the Navigation API calls it. An entry that takes the place of
+    /// another gets the key of that.
+    key: u64,
+    id: u64,
+    /// The state that the Navigation API keeps for it.
+    note: Option<Vec<Item>>,
+    scroll: Option<(f32, f32)>,
+}
+impl Entry {
+    fn new(url: Url, realm: u32, origin: String) -> Entry {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        Entry { url, realm, state: 0, data: None, origin, key: id, id, note: None, scroll: None }
+    }
+}
+impl Entry {
+    fn names(&self) -> (u64, u64, String, String) {
+        (self.key, self.id, self.url.to_string(), self.origin.clone())
+    }
+}
+/// A random UUID for a number.
+fn uuid_of(n: u64) -> String {
+    use std::hash::{BuildHasher, RandomState};
+    static KEY: std::sync::OnceLock<RandomState> = std::sync::OnceLock::new();
+    let key = KEY.get_or_init(RandomState::new);
+    let (a, b) = (key.hash_one((n, 0)), key.hash_one((n, 1)));
+    format!("{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}", a >> 32, a >> 16 & 0xffff, a & 0xfff, b >> 48 & 0x3fff | 0x8000, b & 0xffff_ffff_ffff)
+}
+
+/// What is known about the reason for a navigation that is about to begin.
+#[derive(Default)]
+pub(crate) struct Reason {
+    pub user: bool,
+    /// The link, button or form.
+    pub source: Option<NodeId>,
+    pub form: bool,
+    /// What the form sends, as long as something else holds it.
+    pub entries: Option<Value>,
+    pub download: Option<String>,
+    /// It comes too early to make an entry in the history.
+    pub early: bool,
 }
 /// The history of a window and the frames in it.
 #[derive(Default)]
@@ -282,8 +338,19 @@ pub(super) fn arrived(vm: &mut Vm, n: NodeId) {
     let url = src.and_then(|s| core_.resolve(&s).ok());
     if let Some(html) = srcdoc {
         if let Ok(url) = Url::parse("about:srcdoc") {
-            frames(vm).contexts[ctx as usize].loaded = false;
+            if known.is_some() && !hears(vm, ctx, &url) {
+                return;
+            }
+            let how = manner(vm, ctx, &url, false);
+            let c = &mut frames(vm).contexts[ctx as usize];
+            (c.loaded, c.loading, c.how) = (false, None, how);
+            let realm = c.realm;
+            let old = core_of(vm, realm).map(|c| (c.url.clone(), realm)).filter(|_| known.is_some());
             show(vm, ctx, None, &url, &Markup::html(html), true);
+            if let Some(old) = old.filter(|_| frames(vm).contexts[ctx as usize].open) {
+                let was_fresh = std::mem::replace(&mut frames(vm).contexts[ctx as usize].fresh, false);
+                arrived_at(vm, ctx, old, was_fresh);
+            }
         }
         return;
     }
@@ -306,6 +373,9 @@ pub(super) fn arrived(vm: &mut Vm, n: NodeId) {
                 fire_load(vm, n);
                 return;
             }
+            if known.is_some() && !hears(vm, ctx, &u) {
+                return;
+            }
             let referrer = Some(core(vm).url.clone());
             let how = manner(vm, ctx, &u, false);
             load(vm, ctx, u, Request { referrer, ..Default::default() }, how);
@@ -320,6 +390,15 @@ pub(super) fn arrived(vm: &mut Vm, n: NodeId) {
         _ => fire_load(vm, n),
     }
 }
+/// Tells the document in a frame that its element brings another one.
+fn hears(vm: &mut Vm, ctx: u32, url: &Url) -> bool {
+    if frames(vm).contexts[ctx as usize].fresh {
+        return true;
+    }
+    let kind = if manner(vm, ctx, url, false) == How::Replace { "replace" } else { "push" };
+    frames(vm).reason = Reason::default();
+    enter_context(vm, ctx, |vm| announce(vm, kind, url, false)) && frames(vm).contexts[ctx as usize].open
+}
 fn fire_load(vm: &mut Vm, n: NodeId) {
     fire_simple(vm, Target::Node(n), "load", false, false);
 }
@@ -328,7 +407,7 @@ impl Context {
     fn new(realm: u32, proxy: Option<ObjId>, name: String) -> Context {
         Context {
             element: None, parent: 0, opener: None, group: 0, sandbox: None, source: None, how: How::Replace, referrer: None, fresh: true, closing: false, place: [0.0; 2], popup: false,
-            realm, proxy, name, open: true, loading: None, loaded: true, fitted: true,
+            realm, proxy, name, open: true, loading: None, loaded: true, fitted: true, came: None, before: None, note: None, asked: false, back_to: None,
         }
     }
 }
@@ -440,7 +519,7 @@ fn open(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
         let me = here(vm);
         if let Some(url) = url {
             if core(vm).frames.is_empty() {
-                window::go_to(vm, url, false);
+                window::go_with(vm, url, None);
             } else {
                 navigate(vm, ctx, url, Request::default());
             }
@@ -492,6 +571,7 @@ fn first(vm: &mut Vm, ctx: u32, url: Url, request: Request) {
     if url.scheme == "javascript" {
         enter_context(vm, ctx, |vm| window::go_to(vm, url, true));
     } else if url.to_string() != "about:blank" {
+        frames(vm).reason = Reason::default();
         frames(vm).contexts[ctx as usize].source = Some(from);
         load(vm, ctx, url, request, How::Replace);
     }
@@ -508,23 +588,44 @@ fn session(vm: &mut Vm) -> (u32, &mut Session) {
     }
     (top, s)
 }
+/// The number of the entry that a context is at. If it has none yet, it gets
+/// the given one.
+fn entry_of(s: &mut Session, ctx: u32, first: impl FnOnce() -> Entry) -> usize {
+    let known = |step: &Vec<(u32, usize)>| step.iter().find(|e| e.0 == ctx).map(|e| e.1);
+    if let Some(e) = known(&s.steps[s.at]) {
+        return e;
+    }
+    s.entries.push(first());
+    let e = s.entries.len() - 1;
+    for step in s.steps.iter_mut().filter(|s| known(s).is_none()) {
+        step.push((ctx, e));
+    }
+    e
+}
 /// A context, whose realm this is, went from one entry to another.
 fn record(vm: &mut Vm, ctx: u32, old: Entry, new: Entry, replace: bool) {
     let page = core_of(vm, 0).map(|c| c.url.clone());
+    // Entries of others that come later go as well.
     let (top, s) = session(vm);
-    let known = |step: &Vec<(u32, usize)>| step.iter().find(|e| e.0 == ctx).map(|e| e.1);
-    let at = match known(&s.steps[s.at]) {
-        Some(e) => e,
-        None => {
-            s.entries.push(old);
-            let e = s.entries.len() - 1;
-            for step in s.steps.iter_mut().filter(|s| known(s).is_none()) {
-                step.push((ctx, e));
-            }
-            e
-        }
-    };
+    let mut others = Vec::new();
+    if !replace && s.at + 1 < s.steps.len() {
+        others = open_realms(vm).into_iter().filter(|&(c, _)| c != ctx && top_of(vm, c) == top).collect();
+    }
+    for &(_, r) in &others {
+        within(vm, r, |vm| told(vm, "pruning", &[]));
+    }
+    record_in(vm, ctx, old, new, replace, page);
+    for (_, r) in others {
+        within(vm, r, |vm| told(vm, "pruned", &[]));
+    }
+}
+fn record_in(vm: &mut Vm, ctx: u32, old: Entry, mut new: Entry, replace: bool, page: Option<Url>) {
+    let (top, s) = session(vm);
+    let at = entry_of(s, ctx, || old);
     if replace {
+        if s.entries[at].origin == new.origin {
+            new.key = s.entries[at].key;
+        }
         s.entries[at] = new;
     } else {
         s.entries.push(new);
@@ -547,8 +648,264 @@ pub(super) fn moved(vm: &mut Vm, old: Url, replace: bool, state: u32, data: Opti
         return;
     }
     let ctx = here(vm);
-    let (realm, url) = (vm.realm, core(vm).url.clone());
-    record(vm, ctx, Entry { url: old, realm, state: 0, data: None }, Entry { url, realm, state, data }, replace);
+    let (realm, url, origin) = (vm.realm, core(vm).url.clone(), core(vm).origin.clone());
+    let new = Entry { state, data, ..Entry::new(url, realm, origin.clone()) };
+    record(vm, ctx, Entry::new(old, realm, origin), new, replace);
+}
+/// The entry that the current document is at.
+fn current_entry(vm: &mut Vm) -> &mut Entry {
+    let (ctx, realm) = (here(vm), vm.realm);
+    let (url, origin) = (core(vm).url.clone(), core(vm).origin.clone());
+    let (_, s) = session(vm);
+    let e = entry_of(s, ctx, || Entry::new(url, realm, origin));
+    &mut s.entries[e]
+}
+/// Notes how far the document is scrolled, before it goes to another entry.
+pub(super) fn keep_scroll(vm: &mut Vm) {
+    if is_shown(vm) {
+        let core = core(vm);
+        let at = Some(core.scroll.page).filter(|_| !core.keeps_scroll);
+        current_entry(vm).scroll = at;
+    }
+}
+/// Where the document was scrolled when it was at this entry.
+pub(super) fn known_scroll(vm: &mut Vm) -> Option<(f32, f32)> {
+    is_shown(vm).then(|| current_entry(vm).scroll).flatten()
+}
+/// Goes to an address in the current window. `replace` is `None` to go by the
+/// circumstances.
+pub(super) fn begin_navigation(vm: &mut Vm, url: Url, mut request: Request, replace: Option<bool>) {
+    let ctx = here(vm);
+    let fresh = frames(vm).contexts.get(ctx as usize).is_some_and(|c| c.fresh && ctx != 0);
+    let core_ = core(vm);
+    let early = request.method != "POST" && core_.url.to_string() == url.to_string();
+    let replace = fresh || std::mem::take(&mut core_.frames.reason.early) || replace.unwrap_or(early);
+    let within_page = request.body.is_empty() && url.fragment.is_some() && core_.url.without_fragment() == url.without_fragment();
+    if !within_page && !core_.may_load(&url) {
+        frames(vm).reason = Reason::default();
+        return core(vm).log("error", &format!("Not allowed to load local resource: {url}"));
+    }
+    let download = frames(vm).reason.download.clone();
+    let go = announce(vm, if replace { "replace" } else { "push" }, &url, within_page) && is_shown(vm);
+    if let Some(c) = frames(vm).contexts.get_mut(ctx as usize).filter(|_| !go || within_page) {
+        c.note = None;
+    }
+    if !go {
+        return;
+    }
+    if let Some(name) = download {
+        told(vm, "stopped", &[]);
+        return core(vm).actions.push(Action::Download { url, name });
+    }
+    if !within_page && !fresh {
+        about_to_leave(vm, ctx);
+        if !is_shown(vm) {
+            return;
+        }
+        if let Some(c) = frames(vm).contexts.get_mut(ctx as usize) {
+            c.asked = true;
+        }
+    }
+    if within_page {
+        keep_scroll(vm);
+        let old = core(vm).url.clone();
+        core(vm).navigate_within(&url);
+        moved(vm, old.clone(), replace, 0, None);
+        told(vm, "navigated", &[]);
+        if old.to_string() != url.to_string() {
+            window::hash_changed(vm, &old, &url);
+        }
+        return;
+    }
+    request.referrer.get_or_insert(core(vm).url.clone());
+    let actions = &mut core(vm).actions;
+    // The latest one wins.
+    actions.retain(|a| !matches!(a, Action::Navigate { .. } | Action::Reload));
+    actions.push(Action::Navigate { url, request, replace });
+}
+/// Loads the document again.
+pub(super) fn reload(vm: &mut Vm) {
+    let url = core(vm).url.clone();
+    if announce(vm, "reload", &url, false) {
+        core(vm).actions.push(Action::Reload);
+    }
+}
+/// `stop(only)`: also in frames, unless `only` is set.
+fn stop(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+    if !is_shown(vm) {
+        return Ok(Value::Undefined);
+    }
+    let ctx = here(vm);
+    core(vm).actions.retain(|a| !matches!(a, Action::Navigate { .. } | Action::Reload));
+    if let Some(c) = frames(vm).contexts.get_mut(ctx as usize).filter(|c| c.loading.is_some()) {
+        c.loading = None;
+        c.loaded = true;
+        c.note = None;
+    }
+    if vm.truthy(arg(args, 0)) {
+        return Ok(Value::Undefined);
+    }
+    for c in children(vm, ctx) {
+        let r = realm_of_context(vm, c);
+        within(vm, r, |vm| {
+            told(vm, "stopped", &[]);
+            stop(vm, Value::Undefined, &[])
+        })?;
+    }
+    Ok(Value::Undefined)
+}
+/// Whether the document is one that the Navigation API is there for.
+fn has_entries(vm: &mut Vm) -> bool {
+    is_shown(vm) && !core(vm).origin.starts_with("null") && !is_initial(vm)
+}
+/// The first document has got content of its own.
+pub(super) fn settled(vm: &mut Vm) {
+    let ctx = here(vm);
+    if let Some(c) = frames(vm).contexts.get_mut(ctx as usize) {
+        c.fresh = false;
+    }
+}
+/// Whether this is the empty document that a window begins with.
+fn is_initial(vm: &mut Vm) -> bool {
+    let ctx = here(vm);
+    frames(vm).contexts.get(ctx as usize).is_some_and(|c| ctx != 0 && c.fresh) && core(vm).url.without_fragment().to_string() == "about:blank"
+}
+/// The entries of the current context with the origin of its document that
+/// follow each other, as their step and number, and which of them is current.
+fn own_entries(vm: &mut Vm) -> (Vec<(usize, usize)>, usize) {
+    current_entry(vm);
+    let ctx = here(vm);
+    let (_, s) = session(vm);
+    let mut list: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0;
+    for (i, step) in s.steps.iter().enumerate() {
+        let Some(e) = step.iter().find(|e| e.0 == ctx).map(|e| e.1) else { continue };
+        if list.last().is_none_or(|l| l.1 != e) {
+            list.push((i, e));
+        }
+        if i == s.at {
+            at = list.len() - 1;
+        }
+    }
+    let origin = &s.entries[list[at].1].origin;
+    let other = |l: &(usize, usize)| s.entries[l.1].origin != *origin;
+    let end = list[at..].iter().position(other).map_or(list.len(), |i| at + i);
+    let start = list[..at].iter().rposition(other).map_or(0, |i| i + 1);
+    (list[start..end].to_vec(), at - start)
+}
+fn entry_list(vm: &mut Vm, key: u64, id: u64, url: &str, same: bool) -> Value {
+    let mark = vm.mark();
+    let mut l = Vec::new();
+    for s in [uuid_of(key), uuid_of(id), url.to_string()] {
+        let s = vm.new_str(s);
+        vm.keep(s);
+        l.push(s);
+    }
+    l.push(Value::Bool(same));
+    let a = vm.new_array(l);
+    vm.release(mark);
+    Value::Obj(a)
+}
+/// `navEntries()`: the number of the current one, then all, each with key, ID,
+/// address and whether it has this document; or null.
+fn nav_entries(vm: &mut Vm, _: Value, _: &[Value]) -> Res {
+    if !has_entries(vm) {
+        return Ok(Value::Null);
+    }
+    let (list, at) = own_entries(vm);
+    let realm = vm.realm;
+    let (_, s) = session(vm);
+    let list: Vec<_> = list.iter().map(|l| &s.entries[l.1]).map(|e| (e.key, e.id, e.url.to_string(), e.realm == realm)).collect();
+    let mut out = vec![Value::Num(at as f64)];
+    for (key, id, url, same) in list {
+        let v = entry_list(vm, key, id, &url, same);
+        vm.keep(v);
+        out.push(v);
+    }
+    Ok(Value::Obj(vm.new_array(out)))
+}
+/// `navState(id, list)`: the state of an entry, or sets it.
+fn nav_state(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+    let id = super::text(vm, args, 0)?;
+    let new = match arg(args, 1) {
+        Value::Undefined => None,
+        l => Some(super::worker::to_items(vm, l)?),
+    };
+    let (_, s) = session(vm);
+    let Some(e) = s.entries.iter_mut().find(|e| uuid_of(e.id) == id) else { return Ok(Value::Undefined) };
+    if new.is_some() {
+        e.note = new;
+        return Ok(Value::Undefined);
+    }
+    Ok(match e.note.clone() {
+        Some(l) => super::worker::from_items(vm, l),
+        None => Value::Undefined,
+    })
+}
+/// `navGo(id)`: asks to go to an entry.
+fn nav_go(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+    let id = super::text(vm, args, 0)?;
+    let (list, at) = own_entries(vm);
+    let (_, s) = session(vm);
+    let Some(i) = list.iter().position(|l| uuid_of(s.entries[l.1].id) == id) else { return Ok(Value::Bool(false)) };
+    // The last step of an earlier entry is the nearest.
+    let step = if i < at { list[i + 1].0 - 1 } else { list[i].0 };
+    let n = step as i32 - s.at as i32;
+    if n != 0 {
+        core(vm).actions.push(Action::Go(n));
+    }
+    Ok(Value::Bool(true))
+}
+/// `navCame()`: how the document came here, and the entry before it.
+fn nav_came(vm: &mut Vm, _: Value, _: &[Value]) -> Res {
+    let ctx = here(vm);
+    let origin = core(vm).origin.clone();
+    let Some((kind, (key, id, url, from))) = frames(vm).contexts.get(ctx as usize).and_then(|c| c.came.clone()) else { return Ok(Value::Null) };
+    let kind = vm.new_str(kind);
+    vm.keep(kind);
+    let from = if from == origin { entry_list(vm, key, id, &url, false) } else { Value::Null };
+    vm.keep(from);
+    Ok(Value::Obj(vm.new_array(vec![kind, from])))
+}
+
+/// Tells the Navigation API of the current document that it is about to go
+/// somewhere. Returns whether it may.
+pub(super) fn announce(vm: &mut Vm, kind: &str, url: &Url, same: bool) -> bool {
+    let r = std::mem::take(&mut frames(vm).reason);
+    if !is_shown(vm) {
+        return true;
+    }
+    let mark = vm.mark();
+    let mine = core(vm).doc.page;
+    let source = r.source.filter(|&n| {
+        let core = core_ref(vm);
+        node::doc_of(core, n) == mine || realm_of_node(vm, n).is_some_and(|r| is_same_origin(vm, r))
+    });
+    let source = source.map(|n| super::event::retarget(core_ref(vm), n, None));
+    let mut args = vec![vm.new_str(kind)];
+    vm.keep(args[0]);
+    args.push(vm.new_str(url.to_string()));
+    vm.keep(args[1]);
+    args.extend([Value::Bool(same), Value::Bool(r.user)]);
+    let source = super::wrap_opt(vm, source);
+    vm.keep(source);
+    args.extend([source, r.entries.unwrap_or(Value::Undefined)]);
+    let d = match r.download {
+        Some(d) => vm.new_str(d),
+        None => Value::Null,
+    };
+    vm.keep(d);
+    args.push(d);
+    let go = told(vm, "navigating", &args);
+    vm.release(mark);
+    matches!(go, Value::Num(1.0))
+}
+/// Calls a part of the Navigation API.
+pub(super) fn told(vm: &mut Vm, what: &'static str, args: &[Value]) -> Value {
+    hosted(vm, what, args).unwrap_or_else(|e| {
+        report(vm, e);
+        Value::Undefined
+    })
 }
 fn history_length(vm: &mut Vm, _: Value, _: &[Value]) -> Res {
     let before = frames(vm).before;
@@ -569,27 +926,87 @@ pub(crate) fn travel(vm: &mut Vm, to: usize) {
     if to == s.at || to >= s.steps.len() {
         return;
     }
-    let from = std::mem::replace(&mut s.at, to);
+    let from = s.at;
     let mut todo = Vec::new();
     for &(ctx, e) in &s.steps[to] {
         if s.steps[from].iter().any(|o| o.0 == ctx && o.1 != e) {
             let e = &s.entries[e];
-            todo.push((ctx, e.url.clone(), e.realm, e.state));
+            todo.push((ctx, e.url.clone(), e.realm, (e.state, e.data.clone()), uuid_of(e.id), e.scroll));
         }
     }
-    for (ctx, url, realm, state) in todo {
-        if frames(vm).contexts.get(ctx as usize).is_some_and(|c| !c.open) {
+    let gone = |vm: &mut Vm, ctx: u32| frames(vm).contexts.get(ctx as usize).is_some_and(|c| !c.open);
+    // The documents hear of it first. That of the window can forbid it.
+    let mut taken = HashSet::new();
+    todo.sort_by_key(|t| t.0);
+    for (ctx, url, realm, _, id, _) in &todo {
+        if gone(vm, *ctx) {
+            continue;
+        }
+        let now = realm_of_context(vm, *ctx);
+        if now != *realm && frames(vm).contexts.get(*ctx as usize).is_some_and(|c| !c.fresh) {
+            about_to_leave(vm, *ctx);
+            if gone(vm, *ctx) {
+                continue;
+            }
+            frames(vm).contexts[*ctx as usize].asked = true;
+        }
+        let answer = within(vm, now, |vm| {
+            let mark = vm.mark();
+            let a = [vm.new_str(id.clone()), vm.new_str(url.to_string())];
+            a.iter().for_each(|&v| vm.keep(v));
+            let top = outside(vm, *ctx).is_none();
+            let v = told(vm, "travelling", &[a[0], a[1], Value::Bool(now == *realm), Value::Bool(top)]);
+            vm.release(mark);
+            v
+        });
+        checkpoint(vm);
+        match answer {
+            Value::Num(0.0) => {
+                for (c, .., id, _) in todo.iter().filter(|t| t.0 != *ctx) {
+                    if !gone(vm, *c) {
+                        let r = realm_of_context(vm, *c);
+                        let id = vm.new_str(id.clone());
+                        within(vm, r, |vm| told(vm, "travelEnded", &[id]));
+                    }
+                }
+                return checkpoint(vm);
+            }
+            Value::Num(2.0) => {
+                taken.insert(*ctx);
+            }
+            _ => {}
+        }
+    }
+    let mut left = HashMap::new();
+    for t in &todo {
+        if !gone(vm, t.0) {
+            let r = realm_of_context(vm, t.0);
+            within(vm, r, keep_scroll);
+            left.insert(t.0, within(vm, r, |vm| current_entry(vm).names()));
+        }
+    }
+    let (_, s) = session(vm);
+    if s.at != from || to >= s.steps.len() {
+        return;
+    }
+    s.at = to;
+    for (ctx, url, realm, state, _, scroll) in todo {
+        if gone(vm, ctx) {
             continue;
         }
         if realm_of_context(vm, ctx) == realm {
-            within(vm, realm, |vm| window::restore(vm, &url, state));
+            let scroll = scroll.filter(|_| !taken.contains(&ctx));
+            within(vm, realm, |vm| window::restore(vm, &url, state, scroll));
         } else {
+            let before = left.remove(&ctx);
             load(vm, ctx, url, Request::default(), How::Travel);
+            let c = &mut frames(vm).contexts[ctx as usize];
+            (c.back_to, c.before) = (scroll, before.map(|b| ("traverse", b)));
         }
     }
 }
 /// A document has come into a context that showed another one.
-fn arrived_at(vm: &mut Vm, ctx: u32, old: (Url, u32)) {
+fn arrived_at(vm: &mut Vm, ctx: u32, old: (Url, u32), was_fresh: bool) {
     let realm = realm_of_context(vm, ctx);
     let Some(url) = core_of(vm, realm).map(|c| c.url.clone()) else { return };
     let c = &mut frames(vm).contexts[ctx as usize];
@@ -599,13 +1016,31 @@ fn arrived_at(vm: &mut Vm, ctx: u32, old: (Url, u32)) {
             frames(vm).contexts[ctx as usize].name.clear();
         }
         if how != How::Travel {
-            let entry = |(url, realm)| Entry { url, realm, state: 0, data: None };
-            return record(vm, ctx, entry(old), entry((url, realm)), how == How::Replace);
+            let before = core_of(vm, old.1).map(|c| c.origin.clone()).unwrap_or_default();
+            let origin = core(vm).origin.clone();
+            let note = frames(vm).contexts[ctx as usize].note.take();
+            let (_, s) = session(vm);
+            let e = entry_of(s, ctx, || Entry::new(old.0.clone(), old.1, before.clone()));
+            let e = &s.entries[e];
+            let came = e.names();
+            let blank = came.2 == "about:blank" && was_fresh;
+            frames(vm).contexts[ctx as usize].came = Some((if how == How::Replace { "replace" } else { "push" }, if blank { (0, 0, String::new(), String::new()) } else { came }));
+            let new = Entry { note, ..Entry::new(url, realm, origin) };
+            return record(vm, ctx, Entry::new(old.0, old.1, before), new, how == How::Replace);
         }
+        let before = std::mem::take(&mut frames(vm).contexts[ctx as usize].before);
+        frames(vm).contexts[ctx as usize].came = before;
+        let origin = core(vm).origin.clone();
         let (_, s) = session(vm);
         let Some(e) = s.steps[s.at].iter().find(|e| e.0 == ctx).map(|e| e.1) else { return };
+        let (gone, same) = (s.entries[e].realm, s.entries[e].origin == origin);
+        // Other entries of the document come back with it.
+        s.entries.iter_mut().filter(|e| e.realm == gone).for_each(|e| e.realm = realm);
         let e = &mut s.entries[e];
-        e.realm = realm;
+        if !same {
+            // Nothing may leak to another site.
+            *e = Entry::new(url, realm, origin);
+        }
         let (data, state) = (e.data.clone(), e.state);
         if let Some(d) = data {
             let mark = vm.mark();
@@ -683,15 +1118,13 @@ fn show(vm: &mut Vm, ctx: u32, load: Option<LoadId>, url: &Url, html: &Markup, i
     let mut kept = None;
     if goes_on {
         let global = global_of(vm, old);
-        kept = Some((within(vm, old, event::window_listeners), global));
+        let navigation = within(vm, old, |vm| told(vm, "navigationObject", &[Value::Bool(false)]));
+        let navigation = navigation.as_obj().and_then(|o| event::listeners_on(vm, o));
+        kept = Some((within(vm, old, event::window_listeners), global, navigation));
     }
     if goes_on {
         leave(vm, ctx, true);
     } else if !first {
-        about_to_leave(vm, ctx);
-        if !core_ref(vm).frames.contexts[ctx as usize].open {
-            return;
-        }
         leave(vm, ctx, false);
     }
     let document = core(vm).doc.create(NodeData::Document);
@@ -743,9 +1176,14 @@ fn show(vm: &mut Vm, ctx: u32, load: Option<LoadId>, url: &Url, html: &Markup, i
             let proto = js(vm).protos[c::WINDOW as usize];
             vm.force_proto(p, Some(proto));
         }
-        if let Some((listeners, global)) = kept {
+        if let Some((listeners, global, navigation)) = kept {
             if let Some(l) = listeners {
-                event::give_listeners(vm, l);
+                event::give_listeners(vm, vm.global, l);
+            }
+            if let Some(l) = navigation {
+                if let Value::Obj(o) = told(vm, "navigationObject", &[Value::Bool(true)]) {
+                    event::give_listeners(vm, o, l);
+                }
             }
             let known = vm.own_keys(vm.global).unwrap_or_default();
             let known: HashSet<PropKey> = known.into_iter().collect();
@@ -804,6 +1242,11 @@ fn say_goodbye(vm: &mut Vm, ctx: u32, quietly: bool) {
 }
 /// Ends a context for good.
 fn close(vm: &mut Vm, ctx: u32) {
+    if !frames(vm).contexts[ctx as usize].open {
+        return;
+    }
+    let realm = realm_of_context(vm, ctx);
+    within(vm, realm, |vm| told(vm, "stopped", &[Value::Bool(true)]));
     if !frames(vm).contexts[ctx as usize].open {
         return;
     }
@@ -869,6 +1312,13 @@ fn manner(vm: &Vm, ctx: u32, url: &Url, replace: bool) -> How {
 }
 /// Requests a document for a context.
 fn load(vm: &mut Vm, ctx: u32, url: Url, mut request: Request, how: How) {
+    let c = &mut frames(vm).contexts[ctx as usize];
+    if !std::mem::take(&mut c.asked) && !c.fresh {
+        about_to_leave(vm, ctx);
+        if !frames(vm).contexts[ctx as usize].open {
+            return;
+        }
+    }
     let core_ = core(vm);
     let id = core_.env.new_load();
     request.headers.push(("Accept".into(), "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8".into()));
@@ -896,7 +1346,8 @@ pub(crate) fn receive(vm: &mut Vm, reply: Reply) -> Option<Reply> {
         document_came(vm, ctx, reply.load, reply.result);
         let c = &mut frames(vm).contexts[ctx as usize];
         if let Some(old) = old.filter(|_| c.open && c.realm != realm) {
-            c.fresh = false;
+            let was_fresh = std::mem::replace(&mut c.fresh, false);
+            let back_to = c.back_to.take();
             let (new, from) = (c.realm, c.referrer.take());
             within(vm, new, |vm| {
                 let core = core(vm);
@@ -904,7 +1355,8 @@ pub(crate) fn receive(vm: &mut Vm, reply: Reply) -> Option<Reply> {
                     core.referrer = from.and_then(|f| rustium_net::referrer(&f, &core.url)).unwrap_or_default();
                 }
             });
-            arrived_at(vm, ctx, old);
+            within(vm, new, |vm| core(vm).back_to = back_to);
+            arrived_at(vm, ctx, old, was_fresh);
         }
         return None;
     }
@@ -927,7 +1379,11 @@ fn document_came(vm: &mut Vm, ctx: u32, load: LoadId, result: Result<Payload, St
     };
     match result {
         Ok(Payload::Response(r)) => {
-            if matches!(r.status, 204 | 205) {
+            let file = crate::page::attachment(&r);
+            if matches!(r.status, 204 | 205) || file.is_some() {
+                if let Some(name) = file {
+                    core(vm).actions.push(Action::Save { url: r.url, name, body: r.body });
+                }
                 frames(vm).contexts[ctx as usize].loaded = true;
                 return;
             }
@@ -949,7 +1405,7 @@ fn document_came(vm: &mut Vm, ctx: u32, load: LoadId, result: Result<Payload, St
                 finish(vm, ctx);
                 frames(vm).contexts[ctx as usize].loaded = false;
                 let r = realm_of_context(vm, ctx);
-                within(vm, r, completed);
+                within(vm, r, |vm| completed(vm, false));
             }
         }
         other => {
@@ -963,7 +1419,7 @@ fn document_came(vm: &mut Vm, ctx: u32, load: LoadId, result: Result<Payload, St
 }
 
 /// The document of this realm has loaded: its element hears of it.
-pub(crate) fn completed(vm: &mut Vm) {
+pub(crate) fn completed(vm: &mut Vm, at_once: bool) {
     if core(vm).frames.is_empty() {
         return;
     }
@@ -974,7 +1430,15 @@ pub(crate) fn completed(vm: &mut Vm) {
     }
     let (n, parent) = (c.element, c.parent);
     let parent = realm_of_context(vm, parent);
-    within(vm, parent, |vm| core(vm).tasks.push_back(Task::Event { target: n, kind: "load", bubbles: false }));
+    within(vm, parent, |vm| match n {
+        Some(n) if at_once => {
+            fire_simple(vm, Target::Node(n), "load", false, false);
+            checkpoint(vm);
+            // It may be what the `load` event of the page waited for.
+            js(vm).scripts.hurry = true;
+        }
+        _ => core(vm).tasks.push_back(Task::Event { target: n, kind: "load", bubbles: false }),
+    });
 }
 /// Whether the document of the current realm is the one that its context shows.
 pub(crate) fn is_shown(vm: &Vm) -> bool {
@@ -1084,13 +1548,15 @@ pub(crate) fn carry_out(vm: &mut Vm) {
             }
             match a {
                 Action::Navigate { url, request, replace } => {
-                    let how = manner(vm, ctx, &url, replace);
+                    let how = if replace { How::Replace } else { How::Push };
                     load(vm, ctx, url, request, how);
                 }
                 Action::Reload => {
                     if let Some(u) = core_of(vm, realm).map(|c| c.url.clone()) {
                         let how = if core_ref(vm).frames.sessions.contains_key(&top_of(vm, ctx)) { How::Travel } else { How::Replace };
+                        let before = within(vm, realm, |vm| current_entry(vm).names());
                         load(vm, ctx, u, Request { cache: CacheMode::NoCache, ..Default::default() }, how);
+                        frames(vm).contexts[ctx as usize].before = Some(("reload", before));
                     }
                 }
                 Action::Close if ctx != 0 && outside(vm, ctx).is_none() => {
@@ -1510,10 +1976,8 @@ pub(crate) fn navigate(vm: &mut Vm, ctx: u32, url: Url, mut request: Request) {
             if core(vm).origin == me {
                 window::go_to(vm, url, false);
             }
-        } else if request.body.is_empty() && core(vm).url.without_fragment() == url.without_fragment() && url.fragment.is_some() {
-            window::go_to(vm, url, false);
-        } else if core(vm).may_load(&url) {
-            core(vm).actions.push(Action::navigate(url, request));
+        } else {
+            begin_navigation(vm, url, request, None);
         }
     });
 }
@@ -1540,10 +2004,12 @@ pub(crate) fn follow(vm: &mut Vm, target: &str, rel: &str, url: Url, mut request
                 first(vm, ctx, url, request);
             }
         }
-        Some(c) if c != me => navigate(vm, c, url, request),
-        Some(_) if request.body.is_empty() || url.scheme == "javascript" => window::go_to(vm, url, false),
-        Some(_) if core(vm).may_load(&url) => core(vm).actions.push(Action::navigate(url, request)),
-        Some(_) => {}
+        Some(c) if c != me => {
+            frames(vm).reason.early = false;
+            navigate(vm, c, url, request);
+        }
+        Some(_) if url.scheme == "javascript" => window::go_to(vm, url, false),
+        Some(_) => begin_navigation(vm, url, request, None),
     }
 }
 
@@ -1669,7 +2135,7 @@ pub(super) fn get_own(vm: &mut Vm, o: ObjId, key: PropKey) -> Res<Option<Prop>> 
                 let v = vm.accessor(Value::Undefined, Value::Obj(set));
                 let key = vm.heap.key("href");
                 vm.put(l, key, v, C | ACCESSOR);
-                let replace = vm.new_native_with("replace", 1, go, data, false);
+                let replace = vm.new_native_with("replace", 1, go, vec![data[0], Value::Bool(true)], false);
                 let key = vm.heap.key("replace");
                 vm.put(l, key, Value::Obj(replace), C);
                 Ok(Value::Obj(l))
@@ -1711,6 +2177,7 @@ pub(super) fn get_own(vm: &mut Vm, o: ObjId, key: PropKey) -> Res<Option<Prop>> 
 fn go(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     let Value::Num(ctx) = vm.captured(0) else { return Ok(Value::Undefined) };
     let to = text(vm, args, 0)?;
+    frames(vm).reason = Reason { early: matches!(vm.captured(1), Value::Bool(true)), ..Default::default() };
     match core(vm).resolve(&to) {
         Ok(url) => navigate(vm, ctx as u32, url, Request::default()),
         Err(_) => return Err(dom_error(vm, "SyntaxError", format!("'{to}' is not a valid URL."))),
@@ -1790,6 +2257,57 @@ pub(super) const NATIVES: &[M] = &[
     M::Fn("contentWindow", 1, content_window),
     M::Fn("contentDocument", 1, content_document),
     M::Fn("window", 1, relative),
+    M::Fn("navEntries", 0, nav_entries),
+    M::Fn("navState", 1, nav_state),
+    M::Fn("navGo", 1, nav_go),
+    M::Fn("navCame", 0, nav_came),
+    // Whether the document is there, is about to go, and is the first one.
+    M::Fn("navStage", 0, |vm, _, _| {
+        let n = is_shown(vm) as u8 | if frames(vm).leaving > 0 { 2 } else { 0 } | if is_initial(vm) { 4 } else { 0 };
+        Ok(Value::Num(n as f64))
+    }),
+    // Goes to an address: 0 as the circumstances are, 1 to add an entry, 2 to
+    // replace it. The state is for the document that comes.
+    M::Fn("navTo", 2, |vm, _, args| {
+        let url = window::url_arg(vm, args, 0)?;
+        let how = match vm.to_uint32(arg(args, 1))? {
+            0 if !core(vm).js.scripts.load_over => 2,
+            n => n,
+        };
+        if let l @ Value::Obj(_) = arg(args, 2) {
+            let l = super::worker::to_items(vm, l)?;
+            let ctx = here(vm);
+            if let Some(c) = frames(vm).contexts.get_mut(ctx as usize) {
+                c.note = Some(l);
+            }
+        }
+        frames(vm).reason = Reason::default();
+        window::go_with(vm, url, [None, Some(false), Some(true)][how.min(2) as usize]);
+        Ok(Value::Undefined)
+    }),
+    M::Fn("stop", 0, stop),
+    M::Fn("scrollMode", 1, |vm, _, args| {
+        core(vm).keeps_scroll = vm.truthy(arg(args, 0));
+        Ok(Value::Undefined)
+    }),
+    // Scrolls to where an entry was, or to the fragment, or to the top.
+    M::Fn("scrollBack", 1, |vm, _, args| {
+        let back = vm.truthy(arg(args, 0));
+        let to = known_scroll(vm);
+        let core = core(vm);
+        core.update();
+        if back {
+            if let Some((x, y)) = to.filter(|_| !core.keeps_scroll) {
+                core.scroll_to(x, y);
+            }
+        } else {
+            core.scroll_to_fragment();
+            if core.target.is_none() {
+                core.scroll_to(0.0, 0.0);
+            }
+        }
+        Ok(Value::Undefined)
+    }),
     M::Fn("windowName", 0, window_name),
     // Sends a message to this window from the one whose code called.
     M::Fn("post", 1, |vm, _, args| {

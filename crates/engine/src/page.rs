@@ -461,6 +461,54 @@ pub(crate) fn to_markup(r: &Response, around: Option<&'static str>) -> Markup {
     Markup::html(html)
 }
 
+/// The name of a response that is a file for the user rather than something to
+/// look at.
+pub fn attachment(r: &Response) -> Option<String> {
+    let d = r.headers.get("content-disposition").unwrap_or("");
+    let forced = d.split(';').next().is_some_and(|k| k.trim().eq_ignore_ascii_case("attachment"));
+    let mime = mime_essence(r.content_type());
+    let shown = mime.is_empty() || is_xml(&mime) || ["text/", "image/"].iter().any(|p| mime.starts_with(p)) || mime.contains("json") || mime.contains("javascript") || mime.contains("xml");
+    (forced || !shown && r.status < 400).then(|| file_name(d, &r.url))
+}
+/// A name for a file from a header and the address.
+fn file_name(disposition: &str, url: &Url) -> String {
+    let decode = |s: &str| String::from_utf8_lossy(&rustium_url::percent_decode(s.as_bytes())).into_owned();
+    // Values can be quoted, with semicolons in them.
+    let mut rest = disposition;
+    let (mut plain, mut extended) = (None, None);
+    while let Some(i) = rest.find(';') {
+        rest = &rest[i + 1..];
+        let Some((k, v)) = rest.split_once('=') else { break };
+        let v = v.trim_start();
+        let value = if let Some(q) = v.strip_prefix('"') {
+            let mut out = String::new();
+            let mut chars = q.char_indices();
+            let mut end = q.len();
+            while let Some((i, c)) = chars.next() {
+                match c {
+                    '"' => {
+                        end = i;
+                        break;
+                    }
+                    '\\' => out.extend(chars.next().map(|c| c.1)),
+                    c => out.push(c),
+                }
+            }
+            rest = &q[end..];
+            out
+        } else {
+            v.split(';').next().unwrap_or("").trim().to_string()
+        };
+        match k.trim().to_ascii_lowercase().as_str() {
+            "filename" => plain = Some(value),
+            "filename*" => extended = value.splitn(3, '\'').nth(2).map(decode),
+            _ => {}
+        }
+    }
+    let from_url = || decode(url.pathname().rsplit('/').next().unwrap_or(""));
+    extended.or(plain).filter(|n| !n.is_empty()).unwrap_or_else(from_url)
+}
+
 /// A plain page with a heading and an explanation.
 pub fn message_page(title: &str, detail: &str) -> String {
     format!(

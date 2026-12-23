@@ -150,7 +150,13 @@ impl Core {
     }
 
     pub(crate) fn scroll_to_fragment(&mut self) {
-        let Some(f) = &self.url.fragment.clone() else { return };
+        let Some(f) = &self.url.fragment.clone() else {
+            if self.target.take().is_some() && self.uses(|s| matches!(s, Simple::Target)) {
+                self.mark(Dirty::Style);
+            }
+            return;
+        };
+        self.update();
         let decoded = String::from_utf8_lossy(&rustium_url::percent_decode(f.as_bytes())).into_owned();
         let doc = &self.doc;
         let find = |id: &str| {
@@ -615,7 +621,10 @@ pub(crate) fn click_with(vm: &mut Vm, n: NodeId, e: ObjId) -> bool {
     let middle = matches!(js::field(vm, Value::Obj(e), "button"), Value::Num(1.0));
     let new_tab = middle || is(vm, "ctrlKey") || is(vm, "metaKey");
     if trusted || middle {
+        let by_user = js::host_object(vm, Value::Obj(e)).and_then(|h| h.get::<js::EventData>()).is_some_and(|d| d.trusted.get());
+        core(vm).frames.reason = js::frames::Reason { user: by_user, ..Default::default() };
         activate(vm, t, n, new_tab, middle);
+        core(vm).frames.reason = Default::default();
         checkpoint(vm);
     }
     true
@@ -642,6 +651,9 @@ fn activate(vm: &mut Vm, n: NodeId, clicked: NodeId, new_tab: bool, links_only: 
                 return;
             }
             let rel = attr("rel").unwrap_or_default();
+            let download = attr("download");
+            let reason = &mut core_.frames.reason;
+            (reason.source, reason.download) = (Some(n), download);
             js::frames::follow(vm, &target, &rel, url, Default::default());
         }
         _ if links_only => {}
@@ -758,7 +770,12 @@ pub(crate) fn send_form(vm: &mut Vm, form: NodeId, submitter: Option<NodeId>) {
     }
     let Some((url, mut request)) = forms::submit(doc, form, submitter, entries, &|u| core_.resolve(u).ok(), &core_.url, core_.charset()) else { return };
     request.referrer = Some(core_.url.clone());
-    js::frames::follow(vm, &target, &rel, url, request);
+    let mut reason = std::mem::take(&mut core_.frames.reason);
+    (reason.source, reason.form) = (submitter.or(Some(form)), request.method == "POST");
+    reason.early = !core_.js.scripts.load_over && !reason.user;
+    // The latest one wins.
+    core_.tasks.retain(|t| !matches!(t, Task::Submit(s) if s.form == form));
+    core_.tasks.push_back(Task::Submit(Box::new(crate::core::Submission { form, target, rel, url, request, reason })));
 }
 
 /// The list that `formEntries` makes; nothing while another is being made.
@@ -904,6 +921,7 @@ pub(crate) fn set_focus(vm: &mut Vm, n: Option<NodeId>) {
         return;
     }
     // Scripts pass on whether the focus is shown.
+    core(vm).focus_moves += 1;
     let hidden = old.is_some() && core(vm).pointed && !core(vm).focus_visible;
     commit(vm);
     let core_ = core(vm);
@@ -973,6 +991,9 @@ pub(crate) fn autofocus(vm: &mut Vm) {
             return;
         }
         focus_element(vm, n, true);
+        if core(vm).focused.is_some() {
+            core(vm).no_autofocus = true;
+        }
     }
 }
 

@@ -80,6 +80,8 @@ pub(crate) struct Scripts {
     /// Elements whose `async` was turned off by a script.
     pub not_async: HashSet<NodeId>,
     phase: Phase,
+    /// Its `load` event is over.
+    pub load_over: bool,
     list: Vec<Script>,
     /// The script that the parser waits for.
     blocking: Option<usize>,
@@ -125,6 +127,7 @@ impl Scripts {
     /// Forgets all that is left to do.
     pub fn finish(&mut self) {
         self.phase = Phase::Complete;
+        self.load_over = true;
         self.blocking = None;
         self.deferred.clear();
         self.ordered.clear();
@@ -849,6 +852,11 @@ fn step(vm: &mut Vm) -> bool {
                 vm.release(mark);
             }
             checkpoint(vm);
+            js(vm).scripts.load_over = true;
+            js::frames::completed(vm, true);
+            if !js::frames::is_shown(vm) {
+                return true;
+            }
             if js::is_listened(vm, "pageshow") {
                 let mark = vm.mark();
                 let e = js::new_event(vm, js::classes::PAGE_TRANSITION_EVENT, "pageshow", false, false, &[]);
@@ -856,7 +864,16 @@ fn step(vm: &mut Vm) -> bool {
                 vm.release(mark);
             }
             checkpoint(vm);
-            js::frames::completed(vm);
+            let core_ = core(vm);
+            let doc = &core_.doc;
+            let refresh = |&n: &NodeId| doc.is_html(n, "meta") && doc.attr(n, "http-equiv").is_some_and(|h| h.eq_ignore_ascii_case("refresh"));
+            let content = doc.descendants(doc.page).find(refresh).and_then(|n| doc.attr(n, "content")).map(str::to_string);
+            if let Some(c) = content.filter(|_| js::frames::is_shown(vm)) {
+                let c = vm.new_str(c);
+                if let Err(e) = js::hosted(vm, "refresh", &[c]) {
+                    js::report(vm, e);
+                }
+            }
             false
         }
         Phase::Complete => false,

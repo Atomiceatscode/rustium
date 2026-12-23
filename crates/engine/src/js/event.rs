@@ -348,13 +348,16 @@ fn listeners(vm: &mut Vm, t: Target) -> Option<Rc<Listeners>> {
 /// The listeners of the window, for the one that takes its place.
 pub(super) fn window_listeners(vm: &mut Vm) -> Option<Rc<dyn HostData>> {
     let g = vm.global;
+    listeners_on(vm, g)
+}
+/// The listeners of any target that is not a node.
+pub(super) fn listeners_on(vm: &Vm, g: ObjId) -> Option<Rc<dyn HostData>> {
     match &vm.heap[g].kind {
         Kind::Platform(h) | Kind::Host(h) => h.data.clone(),
         _ => None,
     }
 }
-pub(super) fn give_listeners(vm: &mut Vm, l: Rc<dyn HostData>) {
-    let g = vm.global;
+pub(super) fn give_listeners(vm: &mut Vm, g: ObjId, l: Rc<dyn HostData>) {
     if let Kind::Platform(h) | Kind::Host(h) = &mut vm.heap[g].kind {
         h.data = Some(l);
     }
@@ -879,6 +882,27 @@ pub(crate) fn report(vm: &mut Vm, e: Value) {
     if e.is_empty() {
         return;
     }
+    let (first, text, file, line, column) = about(vm, e);
+    report_as(vm, &format!("Uncaught {first}"), &format!("Uncaught {text}"), &file, line, column, e);
+}
+/// `errorInfo(e)`: the message, file, line and column for an error event.
+pub(super) fn error_info(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+    let e = super::arg(args, 0);
+    let (first, _, mut file, line, column) = about(vm, e);
+    if file.is_empty() {
+        file = core(vm).url.to_string();
+    }
+    let (m, f) = (vm.new_str(format!("Uncaught {first}")), vm.new_str(file));
+    Ok(Value::Obj(vm.new_array(vec![m, f, Value::Num(line), Value::Num(column)])))
+}
+/// `cancel(event)`: cancels an event, even one that can't be.
+pub(super) fn cancel(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+    data(vm, super::arg(args, 0))?.canceled.set(true);
+    Ok(Value::Undefined)
+}
+/// The message of an error, all that can be said about it, and where it was
+/// made.
+fn about(vm: &mut Vm, e: Value) -> (String, String, String, f64, f64) {
     vm.keep(e);
     let text = vm.error_text(e);
     let first = match e {
@@ -892,7 +916,7 @@ pub(crate) fn report(vm: &mut Vm, e: Value) {
     let column = parts.next().and_then(|p| p.parse::<f64>().ok());
     let line = parts.next().and_then(|p| p.parse::<f64>().ok());
     let file = parts.next().filter(|_| line.is_some()).unwrap_or("").to_string();
-    report_as(vm, &format!("Uncaught {first}"), &format!("Uncaught {text}"), &file, line.unwrap_or(0.0), column.unwrap_or(0.0), e);
+    (first, text, file, line.unwrap_or(0.0), column.unwrap_or(0.0))
 }
 /// Reports an error of which this much is known.
 #[allow(clippy::too_many_arguments)]

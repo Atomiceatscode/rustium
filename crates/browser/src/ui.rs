@@ -104,6 +104,7 @@ struct App {
     chrome_html: String,
     edit: Option<Edit>,
     status: Option<String>,
+    downloads: Vec<LoadId>,
     mouse: (f32, f32),
     modifiers: ModifiersState,
     zoom: f32,
@@ -135,6 +136,7 @@ pub fn run(options: Options) -> Result<(), String> {
         chrome_html: String::new(),
         edit: None,
         status: None,
+        downloads: Vec::new(),
         mouse: (0.0, 0.0),
         modifiers: ModifiersState::empty(),
         zoom: 1.0,
@@ -448,7 +450,45 @@ impl App {
         self.redraw();
     }
 
+    /// Keeps a file for the user, and says where it is.
+    fn save(&mut self, url: &Url, name: &str, body: &[u8]) {
+        let from_web = matches!(url.scheme.as_str(), "http" | "https");
+        self.status = Some(match crate::downloads::save(&crate::downloads::folder(), name, body, from_web) {
+            Ok(path) => format!("Saved as {}", path.display()),
+            Err(e) => format!("Could not save {name}: {e}"),
+        });
+        self.redraw();
+    }
+    /// A navigation turned out to be a download, so that the page stays.
+    fn stay(&mut self, i: usize) {
+        let tab = &mut self.tabs[i];
+        let Some(page) = &tab.page else { return };
+        let (url, load) = (page.url.clone(), tab.load);
+        if tab.index > 0 && tab.history[tab.index - 1].document == Some(load) {
+            tab.history.remove(tab.index);
+            tab.index -= 1;
+        } else {
+            (tab.history[tab.index].url, tab.history[tab.index].document) = (url, Some(load));
+        }
+    }
+
     fn receive(&mut self, reply: Reply) {
+        if let Some(k) = self.downloads.iter().position(|&l| l == reply.load) {
+            self.downloads.remove(k);
+            match (reply.kind, reply.result) {
+                (Kind::Download(name), Ok(Payload::Response(r))) => {
+                    let known = rustium_engine::attachment(&r);
+                    let name = if name.is_empty() { known.unwrap_or_else(|| r.url.pathname().rsplit('/').next().unwrap_or("").to_string()) } else { name };
+                    self.save(&r.url, &name, &r.body);
+                }
+                (_, Err(e)) => {
+                    self.status = Some(format!("Download failed: {e}"));
+                    self.redraw();
+                }
+                _ => {}
+            }
+            return;
+        }
         let viewport = self.viewport();
         let ours = |t: &Tab| {
             t.loading == Some(reply.load) || t.page.iter().chain(&t.incoming).any(|p| p.expects(reply.load))
@@ -460,6 +500,13 @@ impl App {
         match reply.kind {
             Kind::Document if tab.loading == Some(reply.load) => {
                 tab.loading = None;
+                if let Ok(Payload::Response(r)) = &reply.result {
+                    if let Some(name) = rustium_engine::attachment(r).filter(|_| tab.page.is_some()) {
+                        let (url, body) = (r.url.clone(), r.body.clone());
+                        self.stay(i);
+                        return self.save(&url, &name, &body);
+                    }
+                }
                 let requested = tab.history[tab.index].url.clone();
                 let mut page = match reply.result {
                     Ok(Payload::Response(r)) => {
@@ -602,6 +649,13 @@ impl App {
                     self.set_fullscreen(None);
                 }
             }
+            Action::Download { url, name } => {
+                let load = LoadId(self.new_id());
+                self.downloads.push(load);
+                self.status = Some(format!("Downloading {url}"));
+                self.env.fetcher.send(Job { load, kind: Kind::Download(name), url, request: Request::default() });
+            }
+            Action::Save { url, name, body } => self.save(&url, &name, &body),
             Action::Go(n) => self.go(i, n as isize),
             Action::Reload => self.reload(i),
         }

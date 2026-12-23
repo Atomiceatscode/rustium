@@ -212,6 +212,10 @@ pub enum Action {
     Close,
     /// Puts text on the clipboard.
     Copy(String),
+    /// Fetches a file for the user. The name can be empty.
+    Download { url: Url, name: String },
+    /// Keeps a file for the user that is there already.
+    Save { url: Url, name: String, body: Vec<u8> },
     /// Shows nothing but the page, or no longer.
     Fullscreen(bool),
 }
@@ -240,10 +244,19 @@ pub(crate) enum Preload {
 }
 
 /// Something to do once no script is running.
-#[derive(Debug, Clone)]
 pub(crate) enum Task {
     /// Fires a simple event at a node, or at the window.
     Event { target: Option<NodeId>, kind: &'static str, bubbles: bool },
+    /// Goes where a form wants to, whose element this is.
+    Submit(Box<Submission>),
+}
+pub(crate) struct Submission {
+    pub form: NodeId,
+    pub target: String,
+    pub rel: String,
+    pub url: Url,
+    pub request: Request,
+    pub reason: crate::js::frames::Reason,
 }
 
 /// Work for scripts that a change of the document has caused.
@@ -307,6 +320,11 @@ pub struct Core {
     pub(crate) past_names: HashMap<(NodeId, String), NodeId>,
     /// A script has moved the focus in a way that settles where it goes.
     pub(crate) no_autofocus: bool,
+    pub(crate) focus_moves: u32,
+    /// Whether scripts take care of scrolling when the user goes back.
+    pub(crate) keeps_scroll: bool,
+    /// How far the document was scrolled when it was last here.
+    pub(crate) back_to: Option<(f32, f32)>,
     /// The addresses of other documents that have been asked for.
     pub(crate) externals: HashSet<String>,
     /// What scripts have drawn, by canvas element.
@@ -422,6 +440,9 @@ impl Core {
             resetting: Vec::new(),
             past_names: HashMap::new(),
             no_autofocus: false,
+            focus_moves: 0,
+            keeps_scroll: false,
+            back_to: None,
             externals: Default::default(),
             canvases: HashMap::new(),
             media: HashMap::new(),
@@ -1134,7 +1155,10 @@ impl Core {
         self.rects.replace(None);
         if self.seek_fragment && self.is_ready() {
             self.seek_fragment = self.parser.is_some();
-            self.scroll_to_fragment();
+            match self.back_to.take() {
+                Some((x, y)) => self.scroll_to(x, y),
+                None => self.scroll_to_fragment(),
+            }
         }
         self.clamp_scroll();
     }

@@ -644,6 +644,7 @@ const BOOT: &str = concat!(
     include_str!("boot/2-canvas.js"),
     include_str!("boot/3-dom.js"),
     include_str!("boot/3-popover.js"),
+    include_str!("boot/3-navigation.js"),
     include_str!("boot/3-media.js"),
     include_str!("boot/4-svg.js"),
     include_str!("boot/5-animation.js"),
@@ -833,6 +834,13 @@ pub(crate) fn run_task(vm: &mut Vm, t: Task) {
         Task::Event { target, kind, bubbles } => {
             let target = target.map_or(Target::Window, Target::Node);
             fire_simple(vm, target, kind, bubbles, false);
+        }
+        Task::Submit(s) => {
+            let entries = if s.reason.form { frames::told(vm, "lastEntries", &[]) } else { Value::Undefined };
+            vm.keep(entries);
+            core(vm).frames.reason = frames::Reason { entries: Some(entries), ..s.reason };
+            frames::follow(vm, &s.target, &s.rel, s.url, s.request);
+            core(vm).frames.reason = Default::default();
         }
     }
     checkpoint(vm);

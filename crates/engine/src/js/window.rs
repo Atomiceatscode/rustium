@@ -88,7 +88,7 @@ pub(crate) fn now(vm: &mut Vm) -> f64 {
 /// When a page has something to do again.
 pub(crate) fn next_wake(core: &Core) -> Option<Instant> {
     let t = &core.js.timers;
-    if !core.tasks.is_empty() || !t.idle.is_empty() || core.js.scripts.hurry || core.has_storage_news() {
+    if !core.tasks.is_empty() || !core.actions.is_empty() || !t.idle.is_empty() || core.js.scripts.hurry || core.has_storage_news() {
         return Some(Instant::now());
     }
     let frame = (!t.frames.is_empty() || (t.watching && t.seen != core.generation)).then_some(t.last_frame + FRAME);
@@ -363,6 +363,10 @@ fn navigate(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
 }
 /// Navigates the page, which for `javascript:` URLs runs them.
 pub(crate) fn go_to(vm: &mut Vm, url: Url, replace: bool) {
+    let early = !core(vm).js.scripts.load_over;
+    go_with(vm, url, (replace || early).then_some(true));
+}
+pub(super) fn go_with(vm: &mut Vm, url: Url, replace: Option<bool>) {
     if url.scheme == "javascript" {
         let code = url.to_string();
         let code = rustium_url::percent_decode(&code.as_bytes()["javascript:".len()..]);
@@ -371,6 +375,7 @@ pub(crate) fn go_to(vm: &mut Vm, url: Url, replace: bool) {
         match vm.run_script(&code, &page) {
             Ok(v @ Value::Str(_)) => {
                 let html = vm.text(v).to_string();
+                frames::settled(vm);
                 script::replace_document(vm, &html);
             }
             Ok(_) => {}
@@ -379,39 +384,45 @@ pub(crate) fn go_to(vm: &mut Vm, url: Url, replace: bool) {
         checkpoint(vm);
         return;
     }
-    let old = core(vm).url.clone();
-    if core(vm).navigate_within(&url) {
-        if old.to_string() != url.to_string() {
-            frames::moved(vm, old.clone(), replace, 0, None);
-            hash_changed(vm, &old, &url);
-        }
-        return;
-    }
-    if !core(vm).may_load(&url) {
-        core(vm).log("error", &format!("Not allowed to load local resource: {url}"));
-        return;
-    }
-    let referrer = Some(core(vm).url.clone());
-    let request = Request { referrer, ..Default::default() };
-    core(vm).actions.push(Action::Navigate { url, request, replace });
+    frames::begin_navigation(vm, url, Request::default(), replace);
 }
-fn hash_changed(vm: &mut Vm, old: &Url, new: &Url) {
+pub(super) fn hash_changed(vm: &mut Vm, old: &Url, new: &Url) {
     let args = [vm.new_str(old.to_string()), vm.new_str(new.to_string())];
     if let Err(e) = hosted(vm, "hashChanged", &args) {
         report(vm, e);
     }
 }
 /// The browser went to another history entry of the same document.
-pub(crate) fn restore(vm: &mut Vm, url: &Url, state: u32) {
+pub(crate) fn restore(vm: &mut Vm, url: &Url, (state, data): (u32, Option<Vec<crate::post::Item>>), scroll: Option<(f32, f32)>) {
     let old = core(vm).url.clone();
     core(vm).url = url.clone();
+    core(vm).rebase();
     enter(vm);
-    if let Err(e) = hosted(vm, "popState", &[Value::Num(state as f64)]) {
+    // The document may have been loaded again since.
+    let mark = vm.mark();
+    let data = data.map_or(Value::Undefined, |d| super::worker::from_items(vm, d));
+    vm.keep(data);
+    let r = hosted(vm, "popState", &[Value::Num(state as f64), data]);
+    vm.release(mark);
+    if let Err(e) = r {
         report(vm, e);
     }
     checkpoint(vm);
+    if !frames::is_shown(vm) {
+        return;
+    }
+    if let Err(e) = hosted(vm, "poppedState", &[]) {
+        report(vm, e);
+    }
+    checkpoint(vm);
+    if let Some((x, y)) = scroll {
+        core(vm).update();
+        core(vm).scroll_to(x, y);
+    }
     if old.fragment != url.fragment {
+        let (x, y) = core(vm).scroll.page;
         core(vm).scroll_to_fragment();
+        core(vm).scroll_to(x, y);
         hash_changed(vm, &old, url);
     }
 }
@@ -796,6 +807,8 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let s = vm.error_text(Value::Obj(t));
             string(vm, s.split_once('\n').map_or("", |s| s.1).to_string())
         }),
+        M::Fn("errorInfo", 1, super::event::error_info),
+        M::Fn("cancel", 1, super::event::cancel),
         M::Fn("report", 1, |vm, _, args| {
             report(vm, arg(args, 0));
             Ok(Value::Undefined)
@@ -859,7 +872,11 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         M::Fn("navigate", 1, navigate),
         M::Fn("go", 1, |vm, _, args| {
             let n = vm.to_int32(arg(args, 0))?;
-            core(vm).actions.push(if n == 0 { Action::Reload } else { Action::Go(n) });
+            if n == 0 {
+                frames::reload(vm);
+            } else {
+                core(vm).actions.push(Action::Go(n));
+            }
             Ok(Value::Undefined)
         }),
         // Changes the address without loading anything.
@@ -868,6 +885,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let replace = vm.truthy(arg(args, 1));
             let state = vm.to_uint32(arg(args, 2))?;
             let data = super::worker::to_items(vm, arg(args, 3))?;
+            frames::keep_scroll(vm);
             let core = core(vm);
             let old = std::mem::replace(&mut core.url, url);
             core.rebase();
@@ -1156,6 +1174,16 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             core.no_autofocus = true;
             crate::interact::set_focus(vm, Some(n).filter(|_| able));
             Ok(Value::Undefined)
+        }),
+        // How often the focus has moved. With an argument, Tab starts from
+        // the beginning again.
+        M::Fn("focusMoves", 0, |vm, _, args| {
+            let reset = vm.truthy(arg(args, 0));
+            let core = core(vm);
+            if reset {
+                core.start_at = None;
+            }
+            Ok(Value::Num(core.focus_moves as f64))
         }),
         M::Fn("wantsFocus", 1, |vm, _, args| {
             let n = node_arg(vm, args, 0)?;

@@ -1284,7 +1284,7 @@ class History {
   get length() { return N.historyLength(); }
   get state() { return state; }
   get scrollRestoration() { return this === history ? restoration : 'auto'; }
-  set scrollRestoration(v) { if (v === 'auto' || v === 'manual') restoration = v; }
+  set scrollRestoration(v) { if (v === 'auto' || v === 'manual') { restoration = v; N.scrollMode(v === 'manual'); } }
   go(n = 0) { N.go(Number(n) | 0); }
   back() { N.go(-1); }
   forward() { N.go(1); }
@@ -1298,9 +1298,9 @@ class History {
       if (!same) throw error('SecurityError', `Failed to execute '${name}' on 'History': A history state object with URL '${p[HREF]}' cannot be created in a document with origin '${here[ORIGIN]}' and URL '${here[HREF]}'.`);
       href = p[HREF];
     }
-    state = clone(data === undefined ? null : data, [], `'${name}' on 'History'`);
-    states.set(++stateId, state);
-    N.setPageUrl(href, replace, stateId, pack(state, [], `'${name}' on 'History'`));
+    if (!isCurrentPage()) throw error('SecurityError', `Failed to execute '${name}' on 'History': May not use a History object associated with a Document that is not fully active`);
+    const value = clone(data === undefined ? null : data, [], `'${name}' on 'History'`), packed = pack(value, [], `'${name}' on 'History'`);
+    if (navigating({ type: replace ? 'replace' : 'push', url: href, same: true, classic: { value, packed } }) === 1) changeUrl(href, replace, value, packed);
   }
   pushState(data, title, url = null) { need(arguments, 2, 'pushState', 'History'); this.#change('pushState', data, url, false); }
   replaceState(data, title, url = null) { need(arguments, 2, 'replaceState', 'History'); this.#change('replaceState', data, url, true); }
@@ -1308,10 +1308,6 @@ class History {
 let restoration = 'auto';
 expose('History', History);
 const history = new History(SECRET);
-register('popState', (id) => {
-  state = states.get(id) ?? null;
-  N.fire(global, new global.PopStateEvent('popstate', { state }));
-});
 register('stored', (local, key, oldValue, newValue, url) => { N.fire(global, new global.StorageEvent('storage', { key, oldValue, newValue, url, storageArea: N.storage(local) })); });
 register('giveState', (list, id) => { [state] = unpack(list); states.set(stateId = id, state); });
 register('hashChanged', (oldURL, newURL) => {
@@ -1596,7 +1592,7 @@ extend(global, {
   alert(message = '') { N.log('info', `alert: ${message}`); },
   confirm(message = '') { N.log('info', `confirm: ${message}`); return false; },
   prompt(message = '', value = '') { N.log('info', `prompt: ${message}`); return null; },
-  print() {}, stop() {}, focus() {}, blur() {}, close() { N.close(); },
+  print() {}, stop() { if (navigationObject) abortNavigation(); N.stop(); }, focus() {}, blur() {}, close() { N.close(); },
   open(url = '', target = '_blank', features = '') {
     let p = null;
     if ((url = `${url}`) !== '') {

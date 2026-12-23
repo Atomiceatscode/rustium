@@ -160,8 +160,11 @@ function makeEntries(form, submitter, charset, data = new FormData()) {
   } finally { listing.delete(form); }
   return data;
 }
+/** What was last sent, for `navigate` events. */
+let lastMade = null;
+register('lastEntries', () => { const d = lastMade; lastMade = null; return d; });
 register('formEntries', (form, submitter, charset) => {
-  const d = makeEntries(form, submitter, charset);
+  const d = lastMade = makeEntries(form, submitter, charset);
   return d && formData(d).map(([k, v]) => typeof v === 'string' ? [k, v] : [k, v.name, v.type || 'application/octet-stream', blobBytes(v)]);
 });
 

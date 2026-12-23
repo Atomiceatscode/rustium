@@ -30,6 +30,8 @@ pub enum Kind {
     /// A web font, by its absolute URL.
     Font(String),
     Icon,
+    /// A file for the user, by the name it should have, if that is known.
+    Download(String),
     /// A message for a port, by its number.
     Mail(u64),
     /// News of a worker, by its number.
@@ -146,7 +148,7 @@ fn run(client: &Client, job: &Job, ready: Option<Result<Response, String>>) -> R
         None => client.fetch(&job.url, &job.request).map_err(|e| e.to_string())?,
     };
     match job.kind {
-        Kind::Document | Kind::Fetch(_) | Kind::Socket(_) | Kind::Mail(_) | Kind::Worker(_) | Kind::Connect(_) | Kind::Media(_) | Kind::Idb | Kind::Wake => Ok(Payload::Response(r)),
+        Kind::Document | Kind::Download(_) | Kind::Fetch(_) | Kind::Socket(_) | Kind::Mail(_) | Kind::Worker(_) | Kind::Connect(_) | Kind::Media(_) | Kind::Idb | Kind::Wake => Ok(Payload::Response(r)),
         _ if r.status >= 400 => Err(format!("HTTP status {}", r.status)),
         Kind::Sheet(_) | Kind::Script(_) | Kind::Preload(_) | Kind::External(_) => Ok(Payload::Response(r)),
         Kind::Font(_) => {

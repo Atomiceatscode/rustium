@@ -4,6 +4,7 @@
 // Release builds open without a console window behind the browser.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod downloads;
 mod headless;
 mod ui;
 
