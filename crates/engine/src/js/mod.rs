@@ -11,6 +11,7 @@ mod geometry;
 mod html;
 pub(crate) mod motion;
 mod node;
+mod streams;
 pub(crate) mod range;
 mod window;
 mod worker;
@@ -88,6 +89,11 @@ pub(crate) struct Js {
     pub hosted: HashMap<&'static str, Value>,
     /// Callbacks of requests by number.
     pub fetches: HashMap<u32, Value>,
+    /// Ends requests whose answers come in parts.
+    /// The flag says whether they have begun to come.
+    pub stops: HashMap<u32, (std::sync::Arc<std::sync::atomic::AtomicBool>, bool)>,
+    /// An object that is the same in all realms.
+    pub shared: Option<ObjId>,
     /// Open connections, and whether they were ever open.
     pub sockets: HashMap<u32, (rustium_net::Socket, bool)>,
     pub workers: HashMap<u32, crate::worker::Handle>,
@@ -587,8 +593,10 @@ pub(crate) fn define(vm: &mut Vm, o: ObjId, owner: &'static str, members: &'stat
 
 const BOOT: &str = concat!(
     include_str!("boot/0-tools.js"),
+    include_str!("boot/1-streams.js"),
     include_str!("boot/1-fetch.js"),
     include_str!("boot/2-window.js"),
+    include_str!("boot/2-transfer.js"),
     include_str!("boot/2-canvas.js"),
     include_str!("boot/3-dom.js"),
     include_str!("boot/4-svg.js"),
@@ -668,6 +676,7 @@ pub(crate) fn install(vm: &mut Vm) {
     canvas::natives(vm, natives);
     motion::natives(vm, natives);
     worker::natives(vm, natives);
+    streams::natives(vm, natives);
     match vm.run_internal(BOOT, "internal:boot.js") {
         Ok(boot) => {
             let g = Value::Obj(vm.global);
@@ -700,7 +709,7 @@ fn trace_core(core: &Core, out: &mut Vec<Value>) {
     out.extend(js.same.values().map(|&o| Value::Obj(o)));
     out.extend(js.hosted.values().chain(js.fetches.values()).copied());
     out.push(js.event);
-    out.extend(js.selection.map(Value::Obj));
+    out.extend(js.selection.into_iter().chain(js.shared).map(Value::Obj));
     out.extend(js.attributes.values().map(|&o| Value::Obj(o)));
     js.custom.trace(out);
     js.scripts.trace(out);

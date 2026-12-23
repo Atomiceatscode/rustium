@@ -3,6 +3,7 @@
 //! that writes, so that nobody holds the lock while waiting for the network.
 
 use crate::hpack::{Decoder, Encoder};
+use crate::parts::Passer;
 use crate::{text_of, Error, Headers, MAX_BODY, MAX_HEAD, READ_TIMEOUT, HEAD_TIMEOUT};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -121,6 +122,8 @@ struct Stream {
     status: u16,
     headers: Headers,
     body: Vec<u8>,
+    /// How much of the body has been taken away.
+    passed: u64,
     /// The length that the headers promise.
     length: Option<u64>,
     is_head: bool,
@@ -196,7 +199,7 @@ impl State {
     fn finish_stream(&mut self, id: u32) {
         let Some(s) = self.streams.get_mut(&id) else { return };
         let empty = s.is_head || matches!(s.status, 204 | 304);
-        if s.length.is_some_and(|l| l != s.body.len() as u64 && !(empty && s.body.is_empty())) {
+        if s.length.is_some_and(|l| l != s.passed + s.body.len() as u64 && !(empty && s.passed == 0 && s.body.is_empty())) {
             return self.fail(id, PROTOCOL_ERROR, "the body has another length than promised");
         }
         s.done = true;
@@ -219,7 +222,7 @@ impl State {
                 self.fail(id, FLOW_CONTROL_ERROR, "the server sent more than allowed");
             } else if s.status == 0 {
                 self.fail(id, PROTOCOL_ERROR, "a body without headers");
-            } else if (s.body.len() + body.len()) as u64 > MAX_BODY {
+            } else if s.passed + (s.body.len() + body.len()) as u64 > MAX_BODY {
                 self.fail(id, CANCEL, "body too large");
             } else {
                 s.body.extend_from_slice(body);
@@ -661,9 +664,9 @@ impl Session {
         st
     }
 
-    /// Sends a request and waits for all of the response. The fields have to
-    /// be right for HTTP/2 already.
-    pub fn exchange(&self, fields: &[(&str, &str)], body: &[u8]) -> Result<(u16, Headers, Vec<u8>), Failure> {
+    /// Sends a request and waits for all of the response, whose parts it may
+    /// pass on. The fields have to be right for HTTP/2 already.
+    pub fn exchange(&self, fields: &[(&str, &str)], body: &[u8], to: &mut Option<Passer>) -> Result<(u16, Headers, Vec<u8>), Failure> {
         let mut st = self.lock();
         let began = Instant::now();
         loop {
@@ -702,6 +705,7 @@ impl Session {
             status: 0,
             headers: Headers::default(),
             body: Vec::new(),
+            passed: 0,
             length: None,
             is_head: fields.contains(&(":method", "HEAD")),
             done: false,
@@ -716,6 +720,36 @@ impl Session {
             let Some(s) = st.streams.get_mut(&id) else { return Err(timeout()) };
             if s.done || s.failed.is_some() || over {
                 break;
+            }
+            if s.status != 0 && !s.body.is_empty() && to.is_some() {
+                let part = std::mem::take(&mut s.body);
+                s.passed += part.len() as u64;
+                let head = (s.passed == part.len() as u64).then(|| (s.status, s.headers.clone()));
+                drop(st);
+                let method = fields.iter().find(|f| f.0 == ":method").map_or("", |f| f.1);
+                let passed = to.as_mut().map(|t| {
+                    if head.is_some_and(|(status, h)| !t.begin(method, status, &h)) { Ok(false) } else { t.push(&part).map(|_| true) }
+                });
+                st = self.lock();
+                match passed {
+                    Some(Ok(true)) => {}
+                    Some(Err(error)) => {
+                        st.streams.remove(&id);
+                        st.reset(id, CANCEL);
+                        self.filled.notify_all();
+                        self.changed.notify_all();
+                        return Err(Failure { error, again: Again::Never });
+                    }
+                    _ => {
+                        // It wants this one whole after all.
+                        *to = None;
+                        if let Some(s) = st.streams.get_mut(&id) {
+                            s.passed = 0;
+                            s.body.splice(0..0, part);
+                        }
+                    }
+                }
+                continue;
             }
             let n = (left.len() as i64).min(window).min(s.window).min(max_frame as i64);
             if n > 0 && !full {
@@ -748,6 +782,12 @@ impl Session {
         // Someone may wait for the place.
         self.changed.notify_all();
         if s.done {
+            if let Some(t) = to.as_mut().filter(|_| s.passed > 0) {
+                drop(st);
+                let end = if s.body.is_empty() { Ok(()) } else { t.push(&s.body) };
+                end.and_then(|_| t.end()).map_err(|error| Failure { error, again: Again::Never })?;
+                return Ok((s.status, s.headers, Vec::new()));
+            }
             return Ok((s.status, s.headers, s.body));
         }
         let end = st.end.clone();

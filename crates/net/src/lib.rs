@@ -7,11 +7,13 @@
 
 pub mod blobs;
 mod cache;
+pub mod coding;
 mod cookies;
 pub mod data;
 mod h2;
 mod hpack;
 mod hsts;
+pub mod parts;
 mod pool;
 mod socket;
 pub mod text;
@@ -23,6 +25,7 @@ pub use text::{decode_css, decode_sheet, decode_xml, mime_essence};
 use cache::{Cache, Found};
 use cookies::{From, Jar};
 use hsts::Hsts;
+use parts::Passer;
 use pool::{Lane, Pool};
 use rustium_url::Url;
 use std::fmt;
@@ -144,6 +147,8 @@ pub struct Request {
     /// The response becomes the page itself, which lets some cookies follow
     /// links from other sites.
     pub navigation: bool,
+    /// Who gets the body while it loads.
+    pub sink: Option<parts::Sink>,
 }
 
 type Fields = Vec<(String, String)>;
@@ -329,7 +334,8 @@ impl Client {
             Some(e) => fields.iter().cloned().chain(e.conditions()).collect(),
             None => fields.clone(),
         };
-        let (status, headers, body) = self.send(url, request, &sent)?;
+        let mut to = request.sink.as_ref().map(|s| Passer::new(s, url, is_get && mode != CacheMode::NoStore));
+        let (status, headers, body) = self.send(url, request, &sent, &mut to)?;
         let now = SystemTime::now();
         if !request.anonymous {
             let mut jar = lock(&self.cookies);
@@ -343,13 +349,18 @@ impl Client {
         if let Some(e) = stale.filter(|_| status == 304) {
             return Ok(make(lock(&self.cache).refresh(url, request.anonymous, &fields, &e, &headers, asked, now)));
         }
-        let body = match decode_content(&headers, body) {
+        let begun = to.as_ref().is_some_and(|t| t.begun());
+        let copy = to.and_then(|t| t.copy);
+        let body = match if begun { Ok(Vec::new()) } else { decode_content(&headers, body) } {
             // Nobody reads the bodies of redirects.
             Err(_) if (300..400).contains(&status) => Vec::new(),
             r => r?,
         };
         if is_get && mode != CacheMode::NoStore {
-            lock(&self.cache).store(url, request.anonymous, &fields, status, &headers, &body, asked, now);
+            let whole = if begun { copy.as_ref() } else { Some(&body) };
+            if let Some(b) = whole {
+                lock(&self.cache).store(url, request.anonymous, &fields, status, &headers, b, asked, now);
+            }
         } else if !matches!(request.method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE") && (200..400).contains(&status) {
             // It may have changed what we know.
             let mut cache = lock(&self.cache);
@@ -365,7 +376,7 @@ impl Client {
     }
 
     /// Asks the server, again if that is safe when a connection breaks.
-    fn send(&self, url: &Url, request: &Request, fields: &Fields) -> Result<(u16, Headers, Vec<u8>), Error> {
+    fn send(&self, url: &Url, request: &Request, fields: &Fields, to: &mut Option<Passer>) -> Result<(u16, Headers, Vec<u8>), Error> {
         let origin = origin(url)?;
         let harmless = matches!(request.method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE" | "PUT" | "DELETE");
         let mut last = Error::BadUrl;
@@ -374,13 +385,15 @@ impl Client {
                 Lane::Shared(s) => {
                     let own = h2_fields(url, request, fields);
                     let own: Vec<(&str, &str)> = own.iter().map(|f| (&*f.0, &*f.1)).collect();
-                    let f = match s.exchange(&own, &request.body) {
+                    let f = match s.exchange(&own, &request.body, to) {
                         Ok(r) => return Ok(r),
                         Err(f) => f,
                     };
                     // A server that makes mistakes would make them again.
+                    let begun = to.as_ref().is_some_and(|t| t.begun());
                     let invalid = matches!(&f.error, Error::Io(e) if e.kind() == io::ErrorKind::InvalidData);
                     match f.again {
+                        _ if begun => return Err(f.error),
                         h2::Again::Always => {}
                         h2::Again::IfHarmless if harmless && !invalid => {}
                         h2::Again::Http1 => self.pool.only_http1(&origin),
@@ -390,9 +403,9 @@ impl Client {
                 }
                 Lane::Own(c, reused) => {
                     let head = request_head(url, request, fields);
-                    match self.exchange_on(c, request, &head, &origin) {
+                    match self.exchange_on(c, request, &head, &origin, to) {
                         // The server may have closed an idle connection.
-                        Err(Error::Io(e)) if reused && harmless && !is_timeout(&e) => last = Error::Io(e),
+                        Err(Error::Io(e)) if !to.as_ref().is_some_and(|t| t.begun()) && reused && harmless && !is_timeout(&e) => last = Error::Io(e),
                         r => return r,
                     }
                 }
@@ -428,7 +441,7 @@ impl Client {
         fields
     }
 
-    fn exchange_on(&self, mut c: Connection, request: &Request, head: &[u8], origin: &Origin) -> Result<(u16, Headers, Vec<u8>), Error> {
+    fn exchange_on(&self, mut c: Connection, request: &Request, head: &[u8], origin: &Origin, to: &mut Option<Passer>) -> Result<(u16, Headers, Vec<u8>), Error> {
         let w = c.0.get_mut();
         w.tcp().set_read_timeout(Some(HEAD_TIMEOUT))?;
         // Small bodies travel with the headers.
@@ -455,7 +468,10 @@ impl Client {
             }
         };
         c.0.get_ref().tcp().set_read_timeout(Some(READ_TIMEOUT))?;
-        let (body, delimited) = read_body(&mut c.0, &request.method, status, &headers)?;
+        let (body, delimited) = match to {
+            Some(to) => parts::pass_body(&mut c.0, &request.method, status, &headers, to)?,
+            None => read_body(&mut c.0, &request.method, status, &headers)?,
+        };
         let keep = sent.is_ok() && delimited && !headers.has_token("connection", "close")
             && (http11 || headers.has_token("connection", "keep-alive"));
         if keep && c.0.buffer().is_empty() {

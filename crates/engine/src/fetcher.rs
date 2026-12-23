@@ -49,6 +49,8 @@ pub struct Job {
 
 pub enum Payload {
     Response(Response),
+    /// A piece of a response that is still loading.
+    Part(rustium_net::parts::Part),
     Image(Bitmap),
     /// Unpacked OpenType data.
     Font(Vec<u8>),
@@ -147,7 +149,8 @@ fn run(client: &Client, job: &Job, ready: Option<Result<Response, String>>) -> R
         }
         Kind::Image(_) | Kind::Icon => {
             // A malformed image must not take the worker down with it.
-            let decoded = std::panic::catch_unwind(|| decode_part(&r.body, r.content_type(), job.url.fragment.as_deref().unwrap_or("")));
+            let fragment = job.url.fragment.as_deref().unwrap_or("");
+            let decoded = std::panic::catch_unwind(|| decode_part(&r.body, r.content_type(), fragment));
             decoded.unwrap_or(None).map(Payload::Image).ok_or_else(|| "unsupported image".to_string())
         }
     }

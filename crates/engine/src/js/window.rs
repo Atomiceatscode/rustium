@@ -379,13 +379,23 @@ pub(crate) fn restore(vm: &mut Vm, url: &Url, state: u32) {
 }
 
 /// `fetch(url, method, headers, body, flags, callback)`. The flags are 1 to
-/// leave out cookies, 2 to keep redirects, 4 not to delay `load`, and 16
-/// times the number of the cache mode. The callback gets an error, or the status, address, headers and body.
+/// leave out cookies, 2 to keep redirects, 4 not to delay `load`, 8 to get the
+/// body in parts, and 16 times the number of the cache mode. The callback gets an error, or the status, address, headers
+/// and body. In place of the body there can be null and true: then more calls
+/// follow with null and a buffer, or null at the end.
 fn fetch(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
-    let (url, request) = request_arg(vm, args)?;
+    let (url, mut request) = request_arg(vm, args)?;
+    let parts = vm.to_uint32(arg(args, 4))? & 8 != 0;
     let core_ = core(vm);
     core_.js.next_id += 1;
     let id = core_.js.next_id;
+    if parts {
+        let (stop, deliver, load) = (std::sync::Arc::default(), core_.env.fetcher.deliver(), core_.load);
+        core_.js.stops.insert(id, (std::sync::Arc::clone(&stop), false));
+        request.sink = Some(rustium_net::parts::Sink::new(stop, move |p| {
+            deliver(crate::fetcher::Reply { load, kind: Load::Fetch(id), result: Ok(crate::fetcher::Payload::Part(p)) });
+        }));
+    }
     core_.js.fetches.insert(id, arg(args, 5));
     core_.background += 1;
     if !core_.may_load(&url) {
@@ -439,6 +449,7 @@ fn request_arg(vm: &mut Vm, args: &[Value]) -> Res<(Url, Request)> {
         referrer: Some(core_.url.clone()),
         anonymous: flags & 1 != 0,
         keep_redirects: flags & 2 != 0,
+        sink: None,
         cache: match flags >> 4 & 7 {
             1 => CacheMode::NoStore,
             2 => CacheMode::Reload,
@@ -454,12 +465,33 @@ fn request_arg(vm: &mut Vm, args: &[Value]) -> Res<(Url, Request)> {
 
 /// A request made by a script is finished.
 pub(crate) fn fetched(vm: &mut Vm, id: u32, result: Result<crate::fetcher::Payload, String>) {
-    core(vm).background = core(vm).background.saturating_sub(1);
-    let Some(f) = js(vm).fetches.remove(&id) else { return };
+    use crate::fetcher::Payload;
+    use rustium_net::parts::Part;
+    let partial = matches!(result, Ok(Payload::Part(_)));
+    let mut begun = false;
+    if !partial {
+        core(vm).background = core(vm).background.saturating_sub(1);
+        begun = js(vm).stops.remove(&id).is_some_and(|s| s.1);
+    }
+    let f = if partial { js(vm).fetches.get(&id).copied() } else { js(vm).fetches.remove(&id) };
+    let Some(f) = f else { return };
     let mark = vm.mark();
     vm.keep(f);
     enter(vm);
-    let args = answer(vm, result);
+    let args = match result {
+        Ok(Payload::Part(Part::Head(r))) => {
+            if let Some(s) = js(vm).stops.get_mut(&id) {
+                s.1 = true;
+            }
+            let mut l = answer(vm, Ok(Payload::Response(r)));
+            l[4] = Value::Null;
+            l.push(Value::Bool(true));
+            l
+        }
+        Ok(Payload::Part(Part::Bytes(b))) => vec![Value::Null, Value::Obj(vm.new_buffer(b))],
+        Ok(_) if begun => vec![Value::Null, Value::Null],
+        r => answer(vm, r),
+    };
     callback(vm, f, Value::Undefined, &args);
     vm.release(mark);
 }
@@ -870,6 +902,9 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         M::Fn("abort", 1, |vm, _, args| {
             let id = vm.to_uint32(arg(args, 0))?;
             js(vm).fetches.remove(&id);
+            if let Some((stop, _)) = js(vm).stops.remove(&id) {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             Ok(Value::Undefined)
         }),
         M::Fn("encode", 1, |vm, _, args| {
