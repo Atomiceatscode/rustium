@@ -1,5 +1,5 @@
 /* User agent stylesheet, from the HTML Standard §15 "Rendering".
-   Features the engine lacks (bidi, appearance, counters) are omitted. */
+   Features the engine lacks (appearance, counters) are omitted. */
 
 area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp,
 script, style, template, title, source, track { display: none; }
@@ -245,4 +245,4 @@ rt { font-size: 50%; }
 [dir=auto i]:dir(ltr), bdi:not([dir]):dir(ltr) { direction: ltr; }
 input[type=tel i]:not([dir]):dir(ltr) { direction: ltr; }
 bdi, output { unicode-bidi: isolate; }
-bdo { unicode-bidi: isolate-override; }
+bdo, bdo[dir] { unicode-bidi: isolate-override; }

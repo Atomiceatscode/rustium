@@ -1,6 +1,7 @@
 //! Box tree construction: turns styled elements into boxes, adding the
 //! anonymous boxes CSS requires (CSS 2 §9.2, §17.2.1; Flexbox §4).
 
+use rustium_css::flow::Turn;
 use rustium_css::style::*;
 use rustium_css::{ComputedStyle, PseudoElement, StyleTree};
 use rustium_dom::{Document, Element, Namespace, NodeData, NodeId, BASE_SELECT};
@@ -26,6 +27,9 @@ pub enum BoxKind {
     Flex,
     Grid,
     Table,
+    /// A box whose contents have another writing mode. The other box is the
+    /// same in the frame of those.
+    Turned(BoxId),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -110,6 +114,9 @@ pub struct BoxNode {
     pub(crate) is_marker: bool,
     pub(crate) collapsed: Option<Rc<Collapsed>>,
     pub(crate) intrinsic: Cell<Option<(f32, f32)>>,
+    /// The frame that the style is about, once that is settled.
+    pub(crate) frame: Turn,
+    pub(crate) settled: bool,
 }
 
 /// Copies of what an inline container has in it with the style of its first
@@ -124,6 +131,10 @@ pub(crate) struct FirstLine {
 #[derive(Default)]
 pub struct BoxTree {
     nodes: Vec<BoxNode>,
+    /// The tables with collapsed borders.
+    pub(crate) collapsing: Vec<BoxId>,
+    /// What boxes are in, if there is more than one writing mode.
+    pub(crate) parents: HashMap<BoxId, BoxId>,
 }
 
 /// Elements nested deeper than this are not rendered, which bounds recursion.
@@ -136,7 +147,10 @@ impl BoxTree {
     pub(crate) fn get_mut(&mut self, id: BoxId) -> &mut BoxNode {
         &mut self.nodes[id.0 as usize]
     }
-    fn push(&mut self, n: BoxNode) -> BoxId {
+    pub(crate) fn all(&self) -> impl Iterator<Item = &BoxNode> {
+        self.nodes.iter()
+    }
+    pub(crate) fn push(&mut self, n: BoxNode) -> BoxId {
         self.nodes.push(n);
         BoxId(self.nodes.len() as u32 - 1)
     }
@@ -199,6 +213,8 @@ fn node(kind: BoxKind, style: Rc<ComputedStyle>, node: Option<NodeId>, children:
         rowspan: 1,
         center_content: false,
         intrinsic: Cell::new(None),
+        frame: Turn::default(),
+        settled: false,
     }
 }
 
@@ -222,6 +238,10 @@ impl Builder<'_> {
     fn anonymous(&mut self, kind: BoxKind, parent: &Rc<ComputedStyle>, display: Display, kids: Vec<BoxId>) -> BoxId {
         let mut s = ComputedStyle::inherit_from(parent);
         s.display = display;
+        if matches!(parent.unicode_bidi, UnicodeBidi::Override | UnicodeBidi::IsolateOverride | UnicodeBidi::Plaintext) {
+            // It is about all text right in the element.
+            s.unicode_bidi = parent.unicode_bidi;
+        }
         self.tree.push(node(kind, Rc::new(s), None, kids))
     }
 
@@ -475,7 +495,7 @@ impl Builder<'_> {
             self.first_line(id, &block, &s);
         }
         if collapse {
-            self.tree.collapse_borders(id);
+            self.tree.collapsing.push(id);
         }
         out.push(id);
     }

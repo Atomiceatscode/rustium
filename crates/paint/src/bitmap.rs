@@ -314,7 +314,11 @@ impl Paint for GradientPaint {
         };
         let place = f * PARTS as f32;
         let k = (place as usize).min(PARTS - 1);
+        let once = !self.reflect && !self.repeating;
         let c = match &self.table[k] {
+            // Two stops at an end change the colour right there.
+            _ if once && t < a => self.ramp[0].1,
+            _ if once && t >= b => self.ramp[self.ramp.len() - 1].1,
             Some([p, q]) if b > a => {
                 let f = place - k as f32;
                 std::array::from_fn(|i| p[i] + (q[i] - p[i]) * f)

@@ -95,7 +95,7 @@ impl Layouter<'_> {
             let [x, y, r, b]: [f32; 4] = std::array::from_fn(|i| if area[i].is_finite() { area[i] } else { edges[i] });
             (p.x, p.y) = (x, y);
             let [across, down] = to(self.style(p.id));
-            p.spot = Some([Spot { room: r - x, course: axes[0], to: across }, Spot { room: b - y, course: axes[1], to: down }]);
+            p.spot = Some([Spot { room: r - x, course: axes[0], to: across, mirrored: false }, Spot { room: b - y, course: axes[1], to: down, mirrored: false }]);
         }
     }
 }
@@ -103,16 +103,29 @@ impl Layouter<'_> {
 /// How an absolutely positioned box aligns within its static position.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Spot {
-    room: f32,
+    pub room: f32,
     course: Course,
     to: Alignment,
+    /// Seen from the other end.
+    mirrored: bool,
+}
+
+impl Default for Spot {
+    /// A box starts at the point.
+    fn default() -> Self {
+        let to = Alignment { to: Align::Start, safe: None, legacy: false };
+        Spot { room: 0.0, course: Course::default(), to, mirrored: false }
+    }
 }
 
 impl Spot {
+    pub fn mirrored(self, flip: bool) -> Spot {
+        Spot { mirrored: self.mirrored != flip, ..self }
+    }
     /// How far from the left or top a box of some size is.
     pub fn offset(&self, len: f32, rtl: bool) -> f32 {
         let free = self.room - len;
         let o = self.course.offset(self.to, rtl, free);
-        if self.course.is_flipped() { free - o } else { o }
+        if self.course.is_flipped() != self.mirrored { free - o } else { o }
     }
 }

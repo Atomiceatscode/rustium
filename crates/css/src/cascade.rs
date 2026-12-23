@@ -1335,7 +1335,7 @@ impl Stylist {
             }
         }
         // Font size and colour first: other properties are computed from them.
-        let is_early = |d: &Declaration| matches!(&*d.name, "font" | "font-size" | "font-family" | "color" | "all");
+        let is_early = |d: &Declaration| matches!(&*d.name, "font" | "font-size" | "font-family" | "color" | "all" | "direction" | "writing-mode" | "-webkit-writing-mode");
         for d in decls.iter().filter(|d| is_early(d)) {
             run(s, d);
         }
@@ -1468,6 +1468,9 @@ fn adjust(s: &mut ComputedStyle, parent: &ComputedStyle, is_root: bool) {
     if is_root || s.is_floating() || s.is_out_of_flow() || in_flex_or_grid {
         s.static_inline = s.is_out_of_flow() && s.display.is_inline_level();
         s.display = s.display.blockified();
+    }
+    if s.text.writing_mode != parent.text.writing_mode && s.display == Display::Inline && !is_root {
+        s.display = Display::InlineBlock;
     }
     if s.legacy_box && matches!(s.display, Display::Flex | Display::InlineFlex) {
         if s.line_clamp.is_some() && s.legacy_box_vertical {

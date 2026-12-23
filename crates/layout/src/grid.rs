@@ -805,55 +805,72 @@ impl Layouter<'_> {
             (None, Some(min)) if min > 0.0 => Some((min, true)),
             _ => None,
         });
-        let (g, cols, col_pos) = self.grid_across(id, cw, room);
+        let (mut g, mut cols, mut col_pos) = self.grid_across(id, cw, room);
         let area = |pos: &[f32], size: &[f32], (a, b): (usize, usize)| (pos[a], pos[b - 1] + size[b - 1] - pos[a]);
 
-        // Rows are sized from the height of items at their final width.
-        let shims = self.baseline_shims(id, &g, ch, &|cols_at| area(&col_pos, &cols, cols_at));
         let course = Course::default();
-        let (rows, row_pos, height) = match g.rows.inherited.as_ref().and_then(|i| i.tracks.clone()) {
-            Some(t) => {
-                let total = t.last().map_or(0.0, |t| t.0 + t.1);
-                let (sizes, pos): (Vec<f32>, Vec<f32>) = t.into_iter().map(|t| (t.1, t.0)).unzip();
-                (sizes, pos, ch.unwrap_or(total))
-            }
-            None => {
-                let run = |this: &mut Self, basis: Option<f32>, space: Space| {
-                    let gap = resolve_gap(&s.row_gap, basis);
-                    let gaps = g.rows.gaps(gap);
-                    let sizing = sizing(&g.rows, basis);
-                    let mut shares = Vec::new();
-                    this.row_shares(id, &g, (&col_pos, &cols), &shims, &sizing, (&gaps, gap), None, &mut shares);
-                    let sizes = size_tracks(&sizing, &shares, space, &gaps, fills(s.align_content), false);
-                    (sizes, gaps)
-                };
-                let total = |(sizes, gaps): &(Vec<f32>, Vec<f32>)| sizes.iter().sum::<f32>() + gaps.iter().sum::<f32>();
-                let mut rows = run(self, ch, ch.map_or(Space::MaxContent, Space::Definite));
-                let height = ch.unwrap_or_else(|| self.clamped_content_height(id, total(&rows), c, e));
-                if ch.is_none() {
-                    let flexible = g.rows.tracks.iter().any(|t| match t {
-                        Track::Fr(_) => true,
-                        Track::MinMax(_, m) => matches!(**m, Track::Fr(_)),
-                        _ => false,
-                    });
-                    let of = |l: &Lp| l.has_pct();
-                    let relative = of(&s.row_gap) || g.rows.tracks.iter().any(|t| match t {
-                        Track::Size(Size::Lp(l)) | Track::Fit(l) => of(l),
-                        Track::MinMax(a, b) => matches!(a, Size::Lp(l) if of(l)) || matches!(&**b, Track::Size(Size::Lp(l)) if of(l)),
-                        _ => false,
-                    });
-                    let free = height - total(&rows);
-                    if relative {
-                        // Percentages are of the height that comes out without them.
-                        rows = run(self, Some(height), Space::Definite(height));
-                    } else if free > 0.01 || flexible && free < -0.01 {
-                        // `min-height` leaves room that tracks can use.
-                        rows = run(self, None, Space::Definite(height));
-                    }
+        let mut again = g.items.iter().any(|i| self.is_orthogonal(i.id));
+        let ((rows, row_pos, height), shims) = loop {
+            // Rows are sized from the height of items at their final width.
+            let shims = self.baseline_shims(id, &g, ch, &|cols_at| area(&col_pos, &cols, cols_at));
+            let found = match g.rows.inherited.as_ref().and_then(|i| i.tracks.clone()) {
+                Some(t) => {
+                    let total = t.last().map_or(0.0, |t| t.0 + t.1);
+                    let (sizes, pos): (Vec<f32>, Vec<f32>) = t.into_iter().map(|t| (t.1, t.0)).unzip();
+                    (sizes, pos, ch.unwrap_or(total))
                 }
-                let pos = positions(&rows.0, &rows.1, &g.rows.shut, height, course, s.align_content);
-                (rows.0, pos, height)
+                None => {
+                    let run = |this: &mut Self, basis: Option<f32>, space: Space| {
+                        let gap = resolve_gap(&s.row_gap, basis);
+                        let gaps = g.rows.gaps(gap);
+                        let sizing = sizing(&g.rows, basis);
+                        let mut shares = Vec::new();
+                        this.row_shares(id, &g, (&col_pos, &cols), &shims, &sizing, (&gaps, gap), None, &mut shares);
+                        let sizes = size_tracks(&sizing, &shares, space, &gaps, fills(s.align_content), false);
+                        (sizes, gaps)
+                    };
+                    let total = |(sizes, gaps): &(Vec<f32>, Vec<f32>)| sizes.iter().sum::<f32>() + gaps.iter().sum::<f32>();
+                    let mut rows = run(self, ch, ch.map_or(Space::MaxContent, Space::Definite));
+                    let height = ch.unwrap_or_else(|| self.clamped_content_height(id, total(&rows), c, e));
+                    if ch.is_none() {
+                        let flexible = g.rows.tracks.iter().any(|t| match t {
+                            Track::Fr(_) => true,
+                            Track::MinMax(_, m) => matches!(**m, Track::Fr(_)),
+                            _ => false,
+                        });
+                        let of = |l: &Lp| l.has_pct();
+                        let relative = of(&s.row_gap) || g.rows.tracks.iter().any(|t| match t {
+                            Track::Size(Size::Lp(l)) | Track::Fit(l) => of(l),
+                            Track::MinMax(a, b) => matches!(a, Size::Lp(l) if of(l)) || matches!(&**b, Track::Size(Size::Lp(l)) if of(l)),
+                            _ => false,
+                        });
+                        let free = height - total(&rows);
+                        if relative {
+                            // Percentages are of the height that comes out without them.
+                            rows = run(self, Some(height), Space::Definite(height));
+                        } else if free > 0.01 || flexible && free < -0.01 {
+                            // `min-height` leaves room that tracks can use.
+                            rows = run(self, None, Space::Definite(height));
+                        }
+                    }
+                    let pos = positions(&rows.0, &rows.1, &g.rows.shut, height, course, s.align_content);
+                    (rows.0, pos, height)
+                }
+            };
+            if std::mem::take(&mut again) {
+                // Where lines go down, widths follow from the rows.
+                for i in &g.items {
+                    let (_, h) = area(&found.1, &found.0, i.rows);
+                    let m = self.edges(i.id, cw).margin_v();
+                    self.set_room(i.id, Some((h - m).max(0.0)));
+                }
+                let new = self.grid_across(id, cw, room);
+                if new.1 != cols {
+                    (g, cols, col_pos) = new;
+                    continue;
+                }
             }
+            break (found, shims);
         };
         let row_gap = resolve_gap(&s.row_gap, Some(height));
         self.hand_down(&g, 1, Some((&row_pos, &rows)), row_gap, cw);

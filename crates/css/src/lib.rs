@@ -8,6 +8,7 @@ pub mod effects;
 pub mod color;
 pub mod counter_style;
 mod fast;
+pub mod flow;
 pub mod gradient;
 pub mod grid;
 mod hints;

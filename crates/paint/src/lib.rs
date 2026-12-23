@@ -15,7 +15,7 @@ pub use bitmap::Bitmap;
 pub use blend::Operator;
 pub use canvas::{Bounds, Canvas, Clip, Matrix, Path, Pixel, Rect};
 pub use effects::filter;
-pub use selection::{part_of, place_in};
+pub use selection::{along_run, part_of, place_in, run_length, run_piece};
 pub use space::{space_below, transform_space, Projection, Space};
 pub use svg::{foreign_spaces, href, path_lines, render_document as render_svg, render_document_with as render_svg_with, Stroke};
 
@@ -133,7 +133,7 @@ pub struct Hit {
     pub node: Option<NodeId>,
     /// Scrollable boxes under the point, innermost last, with how far each
     /// can scroll.
-    pub scrollers: Vec<(NodeId, f32, f32)>,
+    pub scrollers: Vec<(NodeId, Rect)>,
     /// The scroll bar under the point.
     pub bar: Option<Bar>,
 }
@@ -146,8 +146,9 @@ pub struct Bar {
     pub vertical: bool,
     pub track: Rect,
     pub thumb: Rect,
-    /// How far it can go.
+    /// How far it can go, and from where.
     pub max: f32,
+    pub min: f32,
     /// Where the pointer is on it, along its length.
     pub at: f32,
 }
@@ -155,18 +156,18 @@ pub struct Bar {
 impl Bar {
     /// Places the bar for something that shows `track`'s length of its
     /// content and is scrolled to `pos`.
-    pub fn new(node: Option<NodeId>, vertical: bool, track: Rect, pos: f32, max: f32) -> Bar {
+    pub fn new(node: Option<NodeId>, vertical: bool, track: Rect, pos: f32, (min, max): (f32, f32)) -> Bar {
         let (len, wide) = if vertical { (track.h(), track.w()) } else { (track.w(), track.h()) };
         let button = Bar::button(wide, len);
         let room = len - button * 2.0;
-        let size = (room * len / (len + max)).max(17.0).min(room);
-        let at = button + if max > 0.0 { (room - size) * pos / max } else { 0.0 };
+        let size = (room * len / (len + max - min)).max(17.0).min(room);
+        let at = button + if max > min { (room - size) * (pos - min) / (max - min) } else { 0.0 };
         let thumb = if vertical {
             Rect::new(track.x0, track.y0 + at, wide, size)
         } else {
             Rect::new(track.x0 + at, track.y0, size, wide)
         };
-        Bar { node, vertical, track, thumb, max, at: 0.0 }
+        Bar { node, vertical, track, thumb, max, min, at: 0.0 }
     }
     /// The length of the buttons with arrows at both ends, if there is room.
     pub fn button(wide: f32, len: f32) -> f32 {
@@ -177,7 +178,7 @@ impl Bar {
         let len = |r: &Rect| if self.vertical { r.h() } else { r.w() };
         let wide = if self.vertical { self.track.w() } else { self.track.h() };
         let button = Bar::button(wide, len(&self.track));
-        self.max / (len(&self.track) - button * 2.0 - len(&self.thumb)).max(1.0)
+        (self.max - self.min) / (len(&self.track) - button * 2.0 - len(&self.thumb)).max(1.0)
     }
     fn paint(&self, s: &ComputedStyle, canvas: &mut Canvas, m: &Matrix, clip: &Clip) {
         let dark = s.text.dark;
@@ -265,7 +266,7 @@ struct Boxes {
     padding: Rect,
     content: Rect,
     /// Lengths of an inline element on the lines before and after.
-    beside: [f32; 2],
+    beside: [f32; 4],
     /// What there is to scroll to, where it is now.
     scrolled: Option<Rect>,
     /// Set for the root element, whose background covers everything.
@@ -278,14 +279,16 @@ impl Boxes {
     fn new(f: &Fragment, x: f32, y: f32) -> Self {
         let padding = padding_box(f, x, y);
         let mut p = f.padding;
-        if let FragmentKind::Inline { left, right, .. } = f.kind {
-            p = [0, 1, 2, 3].map(|i| f.style.padding[i].resolve(0.0));
-            p[LEFT] = if left { p[LEFT] } else { 0.0 };
-            p[RIGHT] = if right { p[RIGHT] } else { 0.0 };
+        if let FragmentKind::Inline { .. } = f.kind {
+            p = without_cuts(f, [0, 1, 2, 3].map(|i| f.style.padding[i].resolve(0.0)));
         }
-        let beside = if let FragmentKind::Inline { beside, .. } = f.kind { beside } else { [0.0; 2] };
+        let mut around = [0.0; 4];
+        if let FragmentKind::Inline { beside, .. } = f.kind {
+            let [a, b] = f.style.text.writing_mode.line_sides();
+            (around[a], around[b]) = (beside[0], beside[1]);
+        }
         let content = padding.inset(p[TOP], p[RIGHT], p[BOTTOM], p[LEFT]);
-        Boxes { border: border_box(f, x, y), padding, content, beside, scrolled: None, canvas: None }
+        Boxes { border: border_box(f, x, y), padding, content, beside: around, scrolled: None, canvas: None }
     }
 
     fn clip(&self, area: BoxArea, corners: &Corners, s: &ComputedStyle) -> (Rect, Corners) {
@@ -415,12 +418,23 @@ fn is_inline_level(f: &Fragment) -> bool {
 }
 
 fn border_box(f: &Fragment, x: f32, y: f32) -> Rect {
-    Rect { x0: x, y0: y + f.box_top, x1: x + f.w, y1: y + f.h - f.box_bottom }
+    Rect::new(x, y, f.w, f.h).inset(f.outside[TOP], f.outside[RIGHT], f.outside[BOTTOM], f.outside[LEFT])
 }
 
 fn padding_box(f: &Fragment, x: f32, y: f32) -> Rect {
     let s = &f.style;
     border_box(f, x, y).inset(s.border(TOP), s.border(RIGHT) + f.bars[0], s.border(BOTTOM) + f.bars[1], s.border(LEFT))
+}
+
+/// What is on the sides of a box, less where an inline element was cut at the
+/// end of a line.
+fn without_cuts(f: &Fragment, mut sides: [f32; 4]) -> [f32; 4] {
+    if let FragmentKind::Inline { left, right, .. } = f.kind {
+        let [a, b] = f.style.text.writing_mode.line_sides();
+        sides[a] = if left { sides[a] } else { 0.0 };
+        sides[b] = if right { sides[b] } else { 0.0 };
+    }
+    sides
 }
 
 /// Corner radii, scaled down when neighbours would overlap.
@@ -448,22 +462,25 @@ fn shrink_radii(outer: Corners, b: [f32; 4]) -> Corners {
     ]
 }
 
-/// The right and bottom edges of everything inside a fragment, relative to
-/// its border box. Fixed boxes and clipped content do not count.
-pub fn content_extent(f: &Fragment) -> (f32, f32) {
-    fn extent(f: &Fragment, x: f32, y: f32, max: &mut (f32, f32)) {
+/// The area of everything inside a fragment, relative to its border box, whose
+/// top left corner is always part of it. Fixed boxes and clipped content do
+/// not count.
+pub fn content_area(f: &Fragment) -> Rect {
+    fn extent(f: &Fragment, x: f32, y: f32, all: &mut Rect) {
         for c in f.children.iter().filter(|c| !c.fixed) {
             let (cx, cy) = (x + c.x, y + c.y);
-            max.0 = max.0.max(cx + c.w);
-            max.1 = max.1.max(cy + c.h);
+            all.x0 = all.x0.min(cx);
+            all.y0 = all.y0.min(cy);
+            all.x1 = all.x1.max(cx + c.w);
+            all.y1 = all.y1.max(cy + c.h);
             if !c.style.clips() {
-                extent(c, cx, cy, max);
+                extent(c, cx, cy, all);
             }
         }
     }
-    let mut max = (0.0, 0.0);
-    extent(f, 0.0, 0.0, &mut max);
-    max
+    let mut all = Rect::new(0.0, 0.0, 0.0, 0.0);
+    extent(f, 0.0, 0.0, &mut all);
+    all
 }
 
 /// The scroll bars of a box.
@@ -475,50 +492,58 @@ fn bars_of(f: &Fragment, x: f32, y: f32, scroll: &Scroll) -> Vec<Bar> {
     let at = f.node.and_then(|n| scroll.elements.get(&n).copied()).unwrap_or_default();
     let mut out = Vec::new();
     if f.bars[0] > 0.0 {
-        out.push(Bar::new(f.node, true, Rect::new(p.x1, p.y0, f.bars[0], p.h()), at.1, max.1));
+        out.push(Bar::new(f.node, true, Rect::new(p.x1, p.y0, f.bars[0], p.h()), at.1, (max.y0, max.y1)));
     }
     if f.bars[1] > 0.0 {
-        out.push(Bar::new(f.node, false, Rect::new(p.x0, p.y1, p.w(), f.bars[1]), at.0, max.0));
+        out.push(Bar::new(f.node, false, Rect::new(p.x0, p.y1, p.w(), f.bars[1]), at.0, (max.x0, max.x1)));
     }
     out
 }
 
-/// The right and bottom edges of what a box can scroll to, relative to its
-/// border box.
-pub fn scroll_extent(f: &Fragment) -> (f32, f32) {
-    let mut max = content_extent(f);
-    if !f.style.is_scroll_container() {
-        return max;
-    }
-    // Content in the normal flow keeps its margins and the box's padding.
-    fn margin(f: &Fragment, side: usize) -> f32 {
-        let own = match &f.style.margin[side] {
-            Size::Lp(l) if !l.has_pct() => l.resolve(0.0),
-            _ => 0.0,
-        };
-        let last = f.children.iter().rev().find(|c| in_flow(c));
-        match last {
-            Some(c) if side == BOTTOM && f.style.border(BOTTOM) + f.padding[BOTTOM] == 0.0 && !c.style.display.is_inline_level() && c.y + c.h >= f.h - 0.1 => own.max(margin(c, side)),
-            _ => own,
+/// The area that a box can scroll to, relative to its border box. It has the
+/// padding box in it.
+pub fn scroll_area(f: &Fragment) -> Rect {
+    let p = padding_box(f, 0.0, 0.0);
+    let mut all = content_area(f);
+    let (left, up) = f.style.text.course().backwards();
+    if f.style.is_scroll_container() {
+        // Content in the normal flow keeps its margins and the box's padding.
+        fn margin(f: &Fragment, side: usize) -> f32 {
+            let own = match &f.style.margin[side] {
+                Size::Lp(l) if !l.has_pct() => l.resolve(0.0),
+                _ => 0.0,
+            };
+            let last = f.children.iter().rev().find(|c| in_flow(c));
+            match last {
+                Some(c) if side == BOTTOM && f.style.border(BOTTOM) + f.padding[BOTTOM] == 0.0 && !c.style.display.is_inline_level() && c.y + c.h >= f.h - 0.1 => own.max(margin(c, side)),
+                _ => own,
+            }
+        }
+        fn in_flow(f: &Fragment) -> bool {
+            !f.style.is_out_of_flow() && !f.style.is_floating()
+        }
+        for c in f.children.iter().filter(|c| in_flow(c)) {
+            let boxed = matches!(c.kind, FragmentKind::Box);
+            let side = |i| if boxed { margin(c, i) } else { 0.0 } + f.padding[i];
+            all.x0 = all.x0.min(c.x - side(LEFT));
+            all.y0 = all.y0.min(c.y - side(TOP));
+            all.x1 = all.x1.max(c.x + c.w + side(RIGHT));
+            all.y1 = all.y1.max(c.y + c.h + side(BOTTOM));
         }
     }
-    fn in_flow(f: &Fragment) -> bool {
-        !f.style.is_out_of_flow() && !f.style.is_floating()
+    Rect {
+        x0: if left { all.x0.min(p.x0) } else { p.x0 },
+        y0: if up { all.y0.min(p.y0) } else { p.y0 },
+        x1: if left { p.x1 } else { all.x1.max(p.x1) },
+        y1: if up { p.y1 } else { all.y1.max(p.y1) },
     }
-    for c in f.children.iter().filter(|c| in_flow(c)) {
-        let boxed = matches!(c.kind, FragmentKind::Box);
-        let side = |i| if boxed { margin(c, i) } else { 0.0 };
-        max.0 = max.0.max(c.x + c.w + side(RIGHT) + f.padding[RIGHT]);
-        max.1 = max.1.max(c.y + c.h + side(BOTTOM) + f.padding[BOTTOM]);
-    }
-    max
 }
 
-/// The furthest a box's content can scroll.
-pub fn scroll_range(f: &Fragment) -> (f32, f32) {
-    let p = padding_box(f, 0.0, 0.0);
-    let max = scroll_extent(f);
-    ((max.0 - p.x1).max(0.0), (max.1 - p.y1).max(0.0))
+/// How far a box's content can scroll in each direction. Nothing is scrolled
+/// at zero.
+pub fn scroll_range(f: &Fragment) -> Rect {
+    let (p, all) = (padding_box(f, 0.0, 0.0), scroll_area(f));
+    Rect { x0: all.x0 - p.x0, y0: all.y0 - p.y0, x1: all.x1 - p.x1, y1: all.y1 - p.y1 }
 }
 
 impl<'a> Painter<'a> {
@@ -903,12 +928,14 @@ impl<'a> Painter<'a> {
         let (dx, dy) = self.scene.scroll.elements.get(&node).copied().unwrap_or_default();
         if let Target::Probe(px, py, hit) = &mut self.target {
             if cx.clip.contains(*px, *py) {
-                let (mx, my) = scroll_range(f);
-                hit.scrollers.push((
-                    node,
-                    if scrolls(s.overflow_x) { mx } else { 0.0 },
-                    if scrolls(s.overflow_y) { my } else { 0.0 },
-                ));
+                let mut range = scroll_range(f);
+                if !scrolls(s.overflow_x) {
+                    (range.x0, range.x1) = (0.0, 0.0);
+                }
+                if !scrolls(s.overflow_y) {
+                    (range.y0, range.y1) = (0.0, 0.0);
+                }
+                hit.scrollers.push((node, range));
             }
         }
         (cx, x - dx, y - dy)
@@ -1158,10 +1185,10 @@ impl<'a> Painter<'a> {
         let mut boxes = boxes;
         if s.background.fixed.contains(&Attachment::Local) && s.is_scroll_container() && s.background.has_image() {
             let (dx, dy) = f.node.and_then(|n| self.scene.scroll.elements.get(&n).copied()).unwrap_or_default();
-            let (p, (r, b)) = (boxes.padding, scroll_extent(f));
+            let all = scroll_area(f);
             own = Boxes::new(f, at.0, at.1);
-            let (x1, y1) = ((at.0 + r).max(p.x1), (at.1 + b).max(p.y1));
-            own.scrolled = Some(Rect { x0: p.x0 - dx, y0: p.y0 - dy, x1: x1 - dx, y1: y1 - dy });
+            let (x, y) = (at.0 - dx, at.1 - dy);
+            own.scrolled = Some(Rect { x0: x + all.x0, y0: y + all.y0, x1: x + all.x1, y1: y + all.y1 });
             boxes = &own;
         }
         let clip_text = s.background.clip.contains(&BoxArea::Text);
@@ -1291,7 +1318,7 @@ impl<'a> Painter<'a> {
             BoxArea::Content | BoxArea::Fill => boxes.content,
             _ => boxes.border,
         };
-        let origin = Rect { x0: origin.x0 - boxes.beside[0], x1: origin.x1 + boxes.beside[1], ..origin };
+        let origin = origin.inset(-boxes.beside[TOP], -boxes.beside[RIGHT], -boxes.beside[BOTTOM], -boxes.beside[LEFT]);
         let natural = bitmap.as_ref().map_or((None, None, None), |b| b.natural());
         let size = layers.size.get(i % layers.size.len().max(1));
         let (mut w, mut h) = background_size(size, natural, &origin);
@@ -1644,20 +1671,16 @@ impl<'a> Painter<'a> {
 
     fn paint_border(&mut self, f: &Fragment, r: &Rect, corners: &Corners, cx: &Context) {
         let s = &f.style;
-        let mut w = [0, 1, 2, 3].map(|i| s.border(i));
-        if let FragmentKind::Inline { left, right, .. } = f.kind {
-            w[LEFT] = if left { w[LEFT] } else { 0.0 };
-            w[RIGHT] = if right { w[RIGHT] } else { 0.0 };
-        }
+        let w = without_cuts(f, [0, 1, 2, 3].map(|i| s.border(i)));
         if w.iter().all(|&v| v <= 0.0) {
             return;
         }
         // The legend of a fieldset interrupts its top border.
         let legend = f.children.first().filter(|l| {
             let is = |n: Option<NodeId>, name| n.is_some_and(|n| self.scene.doc.is_html(n, name));
-            f.box_top > 0.0 && is(f.node, "fieldset") && is(l.node, "legend")
+            f.outside.iter().any(|o| *o > 0.0) && is(f.node, "fieldset") && is(l.node, "legend")
         });
-        let hole = legend.map(|l| Rect::new(r.x0 + l.x, r.y0 - f.box_top + l.y, l.w, l.h));
+        let hole = legend.map(|l| Rect::new(r.x0 - f.outside[LEFT] + l.x, r.y0 - f.outside[TOP] + l.y, l.w, l.h));
         self.paint_sides(s, w, hole, r, corners, cx);
     }
 
@@ -1947,14 +1970,16 @@ impl<'a> Painter<'a> {
         let part = f.node.and_then(|n| self.scene.selection.get(&n)).filter(|_| !s.text.no_select && !s.is_inert());
         let Some(&(from, to)) = part else { return self.draw_text(f, t, x, y, None, cx) };
         let look = parent.and_then(|p| self.scene.styles.pseudo(p, PseudoElement::Selection));
-        if let (Some(look), Some(r)) = (look, part_of(&r, &t.glyphs, from, to)) {
+        if let (Some(look), Some(r)) = (look, part_of(&r, s.text.writing_mode, t, from, to)) {
             self.fill_rect(&r, look.background_fill(), cx);
             let edge = 1e6;
-            let pieces = [
-                (Rect { x0: -edge, x1: r.x0, y0: -edge, y1: edge }, None),
-                (Rect { x0: r.x1, x1: edge, y0: -edge, y1: edge }, None),
-                (Rect { y0: -edge, y1: edge, ..r }, Some(look.text.color)),
-            ];
+            let all = Rect { x0: -edge, y0: -edge, x1: edge, y1: edge };
+            let areas = if s.is_vertical() {
+                [Rect { y1: r.y0, ..all }, Rect { y0: r.y1, ..all }, Rect { y0: r.y0, y1: r.y1, ..all }]
+            } else {
+                [Rect { x1: r.x0, ..all }, Rect { x0: r.x1, ..all }, Rect { x0: r.x0, x1: r.x1, ..all }]
+            };
+            let pieces = areas.into_iter().zip([None, None, Some(look.text.color)]);
             for (area, color) in pieces {
                 let clip = cx.clip.intersect(&area, &[(0.0, 0.0); 4], &cx.m);
                 self.draw_text(f, t, x, y, color, &Context { clip, ..cx.clone() });
@@ -1966,9 +1991,14 @@ impl<'a> Painter<'a> {
 
     /// Draws glyphs and decorations, all in one colour if one is given.
     fn draw_text(&mut self, f: &Fragment, t: &TextRun, x: f32, y: f32, color: Option<Color>, cx: &Context) {
+        let place = Rect::new(x, y, f.w, f.h);
+        let mode = f.style.text.writing_mode;
+        let long = run_length(&place, mode);
+        let (flat, turned) = (cx, Context { m: cx.m.then(selection::run_matrix(&place, mode)), ..cx.clone() });
+        let (x, y, cx) = if mode.is_vertical() { (0.0, 0.0, &turned) } else { (x, y, cx) };
         let baseline = y + t.baseline;
         let thickness = (t.font_size / 16.0).max(1.0);
-        let line = |y: f32| Rect::new(x, y, f.w, thickness);
+        let line = |y: f32| Rect::new(x, y, long, thickness);
         for d in &t.decorations {
             let c = color.unwrap_or(d.color);
             if d.lines.underline {
@@ -1982,14 +2012,19 @@ impl<'a> Painter<'a> {
         let paint = premultiply(own);
         if own.a > 0 {
             for g in &t.glyphs {
+                let mut at = (x + g.x, baseline + g.y, cx);
+                if let Some((side, down)) = g.upright {
+                    at = ((place.x0 + place.x1) / 2.0 + side, place.y0 + g.x + down, flat);
+                }
+                let (x, y, cx) = at;
                 if let Some(layers) = self.fonts.color_layers(g.face, g.id, own) {
                     for l in layers {
                         let c = color.unwrap_or(Color { a: (l.color.a as u32 * own.a as u32 / 255) as u8, ..l.color });
-                        self.paint_layer(&l, g, x + g.x, baseline + g.y, &premultiply(c), cx);
+                        self.paint_layer(&l, g, x, y, &premultiply(c), cx);
                     }
                     continue;
                 }
-                self.paint_glyph(g.face, g.id, g.size, x + g.x, baseline + g.y, &paint, cx);
+                self.paint_glyph(g.face, g.id, g.size, x, y, &paint, cx);
             }
         }
         for d in t.decorations.iter().filter(|d| d.lines.line_through) {

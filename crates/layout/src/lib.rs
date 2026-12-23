@@ -4,6 +4,7 @@
 //! fragment's position is relative to the border box of its parent.
 
 mod align;
+mod bidi;
 mod block;
 mod boxes;
 mod columns;
@@ -13,6 +14,7 @@ mod fonts;
 mod grid;
 mod inline;
 mod table;
+mod turn;
 pub mod woff;
 
 pub use boxes::{BoxId, BoxKind, BoxNode, BoxTree, Replaced, Shape};
@@ -21,6 +23,7 @@ pub use fonts::{face_distance, ColorLayer, FaceId, FontContext, FontMetrics, Gly
 pub use rustybuzz::ttf_parser::OutlineBuilder;
 
 use boxes::ControlSize;
+use rustium_css::flow::Turn;
 use rustium_css::style::*;
 use rustium_css::{Basis, Color, ComputedStyle, Lp, Size, StyleTree};
 use rustium_dom::{Document, NodeId, QuirksMode};
@@ -36,6 +39,8 @@ pub struct Decoration {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextRun {
     pub glyphs: Vec<Glyph>,
+    /// Whether it runs to the left.
+    pub rtl: bool,
     pub font_size: f32,
     /// Distance from the top of the fragment to the baseline.
     pub baseline: f32,
@@ -75,10 +80,9 @@ pub struct Fragment {
     pub margin: [f32; 4],
     /// Space taken by scroll bars, on the right and at the bottom.
     pub bars: [f32; 2],
-    /// Where the box's own border and background start; table captions sit
-    /// above them.
-    pub box_top: f32,
-    pub box_bottom: f32,
+    /// What there is around the box's own border and background on each side:
+    /// table captions, for one.
+    pub outside: [f32; 4],
     first_baseline: Option<f32>,
     last_baseline: Option<f32>,
     /// The columns and rows of a grid.
@@ -103,14 +107,22 @@ struct Pending {
     spot: Option<[align::Spot; 2]>,
 }
 
+impl Pending {
+    /// Where a block would have started.
+    fn at_start(id: BoxId, cw: f32, y: f32, rtl: bool) -> Pending {
+        let spot = rtl.then(|| [align::Spot::default().mirrored(true), align::Spot::default()]);
+        Pending { id, x: if rtl { cw } else { 0.0 }, y, area: None, spot }
+    }
+}
+
 /// Border and padding plus margins, with `auto` margins as zero.
 #[derive(Clone, Copy, Debug, Default)]
 struct Edges {
     margin: [f32; 4],
     border: [f32; 4],
     padding: [f32; 4],
-    /// Scroll bars on the right and at the bottom.
-    bars: [f32; 2],
+    /// Scroll bars.
+    bars: [f32; 4],
     /// Vertical margins that take nothing from what the box can fill,
     /// because they are part of those of its parent.
     shared: f32,
@@ -129,19 +141,14 @@ pub struct Scrollbars {
 impl Edges {
     /// What surrounds the content on one side.
     fn bp(&self, side: usize) -> f32 {
-        let bar = match side {
-            RIGHT => self.bars[0],
-            BOTTOM => self.bars[1],
-            _ => 0.0,
-        };
-        self.border[side] + self.padding[side] + bar
+        self.border[side] + self.padding[side] + self.bars[side]
     }
     /// Border and padding alone, which `box-sizing` is about.
     fn box_h(&self) -> f32 {
-        self.bp_h() - self.bars[0]
+        self.bp_h() - self.bars[LEFT] - self.bars[RIGHT]
     }
     fn box_v(&self) -> f32 {
-        self.bp_v() - self.bars[1]
+        self.bp_v() - self.bars[TOP] - self.bars[BOTTOM]
     }
     fn bp_h(&self) -> f32 {
         self.bp(LEFT) + self.bp(RIGHT)
@@ -178,11 +185,13 @@ struct Constraint {
     height: Option<f32>,
     /// Ignore the `height` property, to find the height of the content.
     auto_height: bool,
+    /// The same for the `width` property.
+    auto_width: bool,
 }
 
 impl Constraint {
     fn new(cbw: f32, cbh: Option<f32>, width: Width) -> Self {
-        Constraint { cbw, cbh, width, height: None, auto_height: false }
+        Constraint { cbw, cbh, width, height: None, auto_height: false, auto_width: false }
     }
 
     fn key(&self) -> [u32; 6] {
@@ -193,13 +202,14 @@ impl Constraint {
             Width::Shrink(w) => (1, w),
             Width::Exact(w) => (2, w),
         };
-        [self.cbw.to_bits(), opt(self.cbh), kind, w.to_bits(), opt(self.height), self.auto_height as u32]
+        [self.cbw.to_bits(), opt(self.cbh), kind, w.to_bits(), opt(self.height), self.auto_height as u32 | (self.auto_width as u32) << 1]
     }
 }
 
 /// The outcome of a trial layout.
 #[derive(Clone, Copy, Debug)]
 struct Measured {
+    w: f32,
     h: f32,
     first_baseline: Option<f32>,
     last_baseline: Option<f32>,
@@ -235,6 +245,12 @@ struct Layouter<'a> {
     /// Boxes with `column-span: all` leave the columns: nothing between here
     /// and the columns starts a formatting context.
     spans: bool,
+    /// The size of the screen, and what percentages of margins and padding
+    /// refer to in boxes with another writing mode than what they are in.
+    view: (f32, f32),
+    bases: HashMap<BoxId, f32>,
+    /// How long lines can be in boxes where they go down, if that is known.
+    rooms: HashMap<BoxId, f32>,
 }
 
 /// Lays out a styled document. The result's size covers the whole page.
@@ -252,6 +268,13 @@ pub fn layout_document(
     if quirks {
         fill_viewport(doc, &mut tree, root, width, height);
     }
+    let (styles, turn, course) = tree.orient(doc, root);
+    for t in std::mem::take(&mut tree.collapsing) {
+        let t = if let BoxKind::Turned(inner) = tree.get(t).kind { inner } else { t };
+        tree.collapse_borders(t);
+    }
+    let view = (width, height);
+    let (width, height) = turn.inverse().size(view);
     let mut l = Layouter {
         tree: &tree,
         quirks,
@@ -267,12 +290,18 @@ pub fn layout_document(
         in_columns: false,
         sliced: false,
         spans: false,
+        view,
+        bases: HashMap::new(),
+            rooms: HashMap::new(),
     };
     let c = Constraint::new(width, Some(height), Width::Fill);
-    let mut page = Fragment::new(Rc::default(), None, width, height);
+    let mut style = ComputedStyle::default();
+    let text = Rc::make_mut(&mut style.text);
+    (text.writing_mode, text.rtl) = (course.mode, course.rtl);
+    let mut page = Fragment::new(Rc::new(style), None, width, height);
     let mut frag = l.layout(root, c);
     let e = l.edges(root, width);
-    frag.x = e.margin[LEFT];
+    frag.x = if course.rtl { width - frag.w - e.margin[RIGHT] } else { e.margin[LEFT] };
     frag.y = e.margin[TOP];
     let bottom = frag.y + frag.h + e.margin[BOTTOM];
     let mut pending = page.adopt(frag);
@@ -281,10 +310,12 @@ pub fn layout_document(
     // These boxes may in turn contain fixed ones.
     pending.reverse();
     while let Some(p) = pending.pop() {
-        let mut f = l.layout_absolute(p, width, height, false);
+        let mut f = l.layout_absolute(p, width, height, course.rtl);
         f.fixed = f.style.position == Position::Fixed;
         pending.extend(page.adopt(f));
     }
+    turn::turn_page(&mut page, turn, view);
+    styles.restore(&mut page);
     Some(page)
 }
 
@@ -331,8 +362,7 @@ impl Fragment {
             padding: [0.0; 4],
             margin: [0.0; 4],
             bars: [0.0; 2],
-            box_top: 0.0,
-            box_bottom: 0.0,
+            outside: [0.0; 4],
             first_baseline: None,
             last_baseline: None,
             tracks: None,
@@ -453,6 +483,7 @@ impl<'a> Layouter<'a> {
 
     fn edges(&self, id: BoxId, cbw: f32) -> Edges {
         let s = self.style(id);
+        let cbw = if self.bases.is_empty() { cbw } else { self.bases.get(&id).copied().unwrap_or(cbw) };
         let mut e = Edges::default();
         for i in 0..4 {
             // Percentages of margins and padding refer to the width on all sides.
@@ -476,7 +507,8 @@ impl<'a> Layouter<'a> {
         }
         if s.is_scroll_container() && self.bars.size > 0.0 {
             if let Some(&on) = self.tree.get(id).node.and_then(|n| self.bars.elements.get(&n)) {
-                e.bars = on.map(|on| if on { s.bar_width(self.bars.size) } else { 0.0 });
+                let [right, bottom] = on.map(|on| if on { s.bar_width(self.bars.size) } else { 0.0 });
+                e.bars = s.turn.inverse().sides(&[0.0, right, bottom, 0.0]);
             }
         }
         e
@@ -555,6 +587,9 @@ impl<'a> Layouter<'a> {
             Width::Fill => (c.cbw - e.margin_h(), false),
             Width::Shrink(a) => (a - e.margin_h(), true),
         };
+        if self.is_orthogonal(id) {
+            return self.measure(id, *c).w;
+        }
         let mut auto = |this: &mut Self| {
             let from_ratio = s.aspect_ratio.and_then(|r| {
                 let h = c.height.or_else(|| height_of(s, &s.height, c.cbh, e, None))?;
@@ -570,7 +605,8 @@ impl<'a> Layouter<'a> {
                 None => avail,
             }
         };
-        let w = match self.width_of(id, &s.width, c.cbw, avail, e, &mut auto) {
+        let own = if c.auto_width { &Size::Auto } else { &s.width };
+        let w = match self.width_of(id, own, c.cbw, avail, e, &mut auto) {
             Some(w) => w,
             None => auto(self),
         };
@@ -616,6 +652,9 @@ impl<'a> Layouter<'a> {
 
     /// Lays out a box that establishes its own formatting context.
     fn layout(&mut self, id: BoxId, c: Constraint) -> Fragment {
+        if let Some(change) = self.change(id) {
+            return self.layout_turned(id, change, c);
+        }
         let b = self.tree.get(id);
         // Decorations do not propagate into atomic inlines, floats or
         // absolutely positioned boxes.
@@ -628,6 +667,7 @@ impl<'a> Layouter<'a> {
         let mut f = match &b.kind {
             BoxKind::Replaced(r) => self.layout_replaced(id, r, &c, &e),
             _ => {
+                self.note_height(id, &c, &e);
                 let w = self.used_width(id, &c, &e);
                 let h = self.definite_height(id, &c, &e, w);
                 let cw = (w - e.bp_h()).max(0.0);
@@ -663,7 +703,7 @@ impl<'a> Layouter<'a> {
         }
         f.padding = e.padding;
         f.margin = e.margin;
-        f.bars = e.bars;
+        f.bars = bars_of(&b.style, &e);
         f
     }
 
@@ -684,7 +724,7 @@ impl<'a> Layouter<'a> {
         f.first_baseline = f.first_baseline.map(|b| b + shift);
         f.last_baseline = f.last_baseline.map(|b| b + shift);
         f.h += shift;
-        f.box_top = shift / 2.0;
+        f.outside[TOP] = shift / 2.0;
         let free = cw - l.w - le.margin_h();
         l.x = e.bp(LEFT)
             + le.margin[LEFT]
@@ -739,7 +779,7 @@ impl<'a> Layouter<'a> {
             return *m;
         }
         let f = self.layout(id, c);
-        let m = Measured { h: f.h, first_baseline: f.first_baseline, last_baseline: f.last_baseline };
+        let m = Measured { w: f.w, h: f.h, first_baseline: f.first_baseline, last_baseline: f.last_baseline };
         self.measured.insert(key, m);
         m
     }
@@ -796,7 +836,7 @@ impl<'a> Layouter<'a> {
             }
         };
         if b.marker.is_some() {
-            self.add_marker(id, &mut c);
+            self.add_marker(id, &mut c, w - e.bp_h());
         }
         let mut dy = e.bp(TOP);
         if b.center_content {
@@ -816,7 +856,7 @@ impl<'a> Layouter<'a> {
             l
         });
         f.padding = e.padding;
-        f.bars = e.bars;
+        f.bars = bars_of(&b.style, e);
         f.tracks = c.tracks;
         let area = |a: [f32; 4]| [a[0] + dx, a[1] + dy, a[2] + dx, a[3] + dy];
         f.pending = c.pending.into_iter().map(|p| Pending { x: p.x + dx, y: p.y + dy, area: p.area.map(area), ..p }).collect();
@@ -833,8 +873,8 @@ impl<'a> Layouter<'a> {
             .into_iter()
             .partition(|p| self.style(p.id).position == Position::Fixed && !transformed);
         f.pending = keep;
-        let (bl, bt) = (e.border[LEFT], e.border[TOP]);
-        let (cbw, cbh) = (f.w - bl - e.border[RIGHT] - e.bars[0], f.h - bt - e.border[BOTTOM] - e.bars[1]);
+        let (bl, bt) = (e.border[LEFT] + e.bars[LEFT], e.border[TOP] + e.bars[TOP]);
+        let (cbw, cbh) = (f.w - bl - e.border[RIGHT] - e.bars[RIGHT], f.h - bt - e.border[BOTTOM] - e.bars[BOTTOM]);
         let rtl = f.style.text.rtl;
         for p in mine {
             let edges = [bl, bt, bl + cbw, bt + cbh];
@@ -951,8 +991,9 @@ impl<'a> Layouter<'a> {
     // ---- replaced elements --------------------------------------------
 
     /// Natural size and aspect ratio of replaced content.
-    fn natural_size(&self, r: &Replaced) -> (Option<(f32, f32)>, bool) {
-        match r {
+    fn natural_size(&self, id: BoxId, r: &Replaced) -> (Option<(f32, f32)>, bool) {
+        let turn = self.tree.get(id).frame;
+        let (size, loaded) = match r {
             Replaced::Image { url, .. } => match (self.images)(url) {
                 Some(s) => (Some(s), true),
                 None => (None, false),
@@ -965,13 +1006,14 @@ impl<'a> Layouter<'a> {
                 let size = (self.images)(key).or_else(|| (self.images)(poster).filter(|_| !poster.is_empty()));
                 (Some(size.unwrap_or((300.0, 150.0))), true)
             }
-        }
+        };
+        (size.map(|s| turn.size(s)), loaded)
     }
 
     fn layout_replaced(&mut self, id: BoxId, r: &Replaced, c: &Constraint, e: &Edges) -> Fragment {
         let b = self.tree.get(id);
         let s: &ComputedStyle = &b.style;
-        let (natural, loaded) = self.natural_size(r);
+        let (natural, loaded) = self.natural_size(id, r);
         // A missing image with alternative text renders as that text.
         if let (Replaced::Image { alt, .. }, false) = (r, loaded) {
             if !alt.is_empty() && s.width == Size::Auto && s.height == Size::Auto {
@@ -979,7 +1021,7 @@ impl<'a> Layouter<'a> {
             }
         }
         let svg_ratio = match r {
-            Replaced::Svg { view } => view.map(|v| v.0 / v.1),
+            Replaced::Svg { view } => view.map(|v| b.frame.size(v)).map(|v| v.0 / v.1),
             _ => None,
         };
         let is_image = matches!(r, Replaced::Image { .. } | Replaced::Canvas { .. } | Replaced::Video { .. });
@@ -1042,7 +1084,8 @@ impl<'a> Layouter<'a> {
         f.kind = FragmentKind::Replaced(r.clone());
         if let Replaced::Svg { view } = r {
             let kids = b.children.clone();
-            f.foreign = kids.into_iter().map(|k| self.layout_foreign(k, view.unwrap_or((w, h)))).collect();
+            let own = b.frame.size((w, h));
+            f.foreign = kids.into_iter().map(|k| self.layout_foreign(k, view.unwrap_or(own))).collect();
         }
         f
     }
@@ -1068,7 +1111,7 @@ impl<'a> Layouter<'a> {
     fn layout_alt_text(&mut self, id: BoxId, alt: &str, c: &Constraint, e: &Edges) -> Fragment {
         let b = self.tree.get(id);
         let m = self.fonts.metrics(&b.style.text);
-        let shaped = self.fonts.shape(alt, &b.style.text);
+        let shaped = self.fonts.shape_line(alt, &b.style.text);
         let avail = match c.width {
             Width::Exact(w) => w - e.bp_h(),
             Width::Shrink(a) => a,
@@ -1079,6 +1122,7 @@ impl<'a> Layouter<'a> {
         let mut t = Fragment::new(b.style.clone(), b.node, shaped.width, h);
         (t.x, t.y) = (e.bp(LEFT), e.bp(TOP));
         t.kind = FragmentKind::Text(TextRun {
+            rtl: b.style.text.rtl,
             glyphs: shaped.glyphs,
             font_size: b.style.text.font_size,
             baseline: m.ascent,
@@ -1180,6 +1224,10 @@ impl<'a> Layouter<'a> {
             BoxKind::Flex => self.flex_intrinsic(id),
             BoxKind::Grid => self.grid_intrinsic(id),
             BoxKind::Table => self.table_intrinsic(id),
+            BoxKind::Turned(_) => {
+                let change = self.change(id).expect("it was just seen");
+                return self.turned_intrinsic(change);
+            }
             _ => self.inline_intrinsic(id),
         };
         if let Some(want) = columns::wanted(b).filter(|_| !b.style.containment().width) {
@@ -1200,7 +1248,7 @@ impl<'a> Layouter<'a> {
 
     fn replaced_natural_width(&mut self, id: BoxId, r: &Replaced, e: &Edges) -> f32 {
         let s = self.style(id);
-        let (natural, loaded) = self.natural_size(r);
+        let (natural, loaded) = self.natural_size(id, r);
         if let (Replaced::Image { alt, .. }, false) = (r, loaded) {
             if !alt.is_empty() && s.width == Size::Auto && s.height == Size::Auto {
                 let c = Constraint::new(0.0, None, Width::Shrink(f32::MAX));
@@ -1208,7 +1256,7 @@ impl<'a> Layouter<'a> {
             }
         }
         let ratio = match r {
-            Replaced::Svg { view } => view.map(|v| v.0 / v.1),
+            Replaced::Svg { view } => view.map(|v| self.tree.get(id).frame.size(v)).map(|v| v.0 / v.1),
             _ => natural.filter(|n| n.1 > 0.0).map(|n| n.0 / n.1),
         };
         match (definite(&s.height, None), if s.aspect_auto { ratio.or(s.aspect_ratio) } else { s.aspect_ratio.or(ratio) }) {
@@ -1223,6 +1271,12 @@ impl<'a> Layouter<'a> {
         let (lo, hi) = self.intrinsic(id);
         (lo + m, hi + m)
     }
+}
+
+/// The scroll bars on the right and at the bottom of the page's own frame.
+fn bars_of(s: &ComputedStyle, e: &Edges) -> [f32; 2] {
+    let b = s.turn.sides(&e.bars);
+    [b[RIGHT], b[BOTTOM]]
 }
 
 /// Resolves a gap, treating percentages of an unknown size as zero.

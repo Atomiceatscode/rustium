@@ -5,15 +5,15 @@ use crate::mutate::{LiveIterator, LiveRange, Observer};
 use crate::policy::{self, Asker, Csp, Inline, Rules, Use, Violation, Violations};
 use crate::sheets::Slot;
 use crate::{forms, images, webfonts::PageFonts};
-use rustium_css::style::{ContentItem, Image, Overflow, BOTTOM, LEFT, RIGHT, TOP};
+use rustium_css::style::{ContentItem, Image, Overflow, BOTTOM, LEFT, RIGHT, TOP, WritingMode};
 use rustium_css::selector::state::VALIDITY;
 use rustium_css::{Feature, MatchContext, PseudoElement, StyleTree, Stylesheet, Stylist, Viewport};
 use rustium_dom::{Document, NodeData, NodeId};
 use rustium_html::{Options, Step, TreeBuilder};
-use rustium_layout::{Glyph, layout_document, Scrollbars, FontContext, Fragment, FragmentKind, PageUnits};
+use rustium_layout::{TextRun, layout_document, Scrollbars, FontContext, Fragment, FragmentKind, PageUnits};
 use rustium_net::{decode_sheet, mime_essence, Guard, ReferrerPolicy, Request, Response};
-use rustium_paint::{part_of, place_in,
-    content_extent, hit_test, space_below, transform_space, Bar, Space, paint, Bitmap, Canvas, Hit, Rect, Resources, Scene, Scroll,
+use rustium_paint::{along_run, part_of, run_length, run_piece, place_in,
+    content_area, hit_test, space_below, transform_space, Bar, Space, paint, Bitmap, Canvas, Hit, Rect, Resources, Scene, Scroll,
 };
 use rustium_url::Url;
 use std::cell::{Cell, RefCell};
@@ -1567,7 +1567,7 @@ impl Core {
             if let Some(n) = f.node.filter(|_| s.is_scroll_container() && matches!(f.kind, FragmentKind::Box)) {
                 let max = rustium_paint::scroll_range(f);
                 let on = |o, max: f32| o == Overflow::Scroll || (o == Overflow::Auto && max > 0.5);
-                let on = [on(s.overflow_y, max.1), on(s.overflow_x, max.0)];
+                let on = [on(s.overflow_y, max.h()), on(s.overflow_x, max.w())];
                 if on != [false; 2] {
                     out.insert(n, on);
                 }
@@ -1578,7 +1578,7 @@ impl Core {
         let Some(l) = &self.layout else { return ([0.0; 2], out) };
         visit(l, &mut out);
         let (x, y) = self.styles.overflow;
-        let (w, h) = content_extent(l);
+        let all = self.page_area(l);
         let root = self.doc.document_element().and_then(|r| self.styles.get(r));
         let wide = root.map_or(self.bars.size, |r| r.bar_width(self.bars.size));
         let on = |o, more: bool| match o {
@@ -1586,8 +1586,8 @@ impl Core {
             Overflow::Hidden | Overflow::Clip => 0.0,
             _ => if more { wide } else { 0.0 },
         };
-        let v = on(y, h > self.viewport.height - self.page_bars[1] + 0.5);
-        ([v, on(x, w > self.viewport.width - self.page_bars[0] + 0.5)], out)
+        let v = on(y, all.h() > self.viewport.height - self.page_bars[1] + 0.5);
+        ([v, on(x, all.w() > self.viewport.width - self.page_bars[0] + 0.5)], out)
     }
     /// The size of the viewport without scroll bars.
     pub fn port(&self) -> (f32, f32) {
@@ -1595,14 +1595,14 @@ impl Core {
     }
     /// The bars that scroll the page.
     pub fn page_scrollbars(&self) -> Vec<Bar> {
-        let ((w, h), max) = (self.port(), self.max_scroll());
+        let ((w, h), range) = (self.port(), self.scroll_range());
         let [v, b] = self.page_bars;
         let mut out = Vec::new();
         if v > 0.0 {
-            out.push(Bar::new(None, true, Rect::new(w, 0.0, v, h), self.scroll.page.1, max.1));
+            out.push(Bar::new(None, true, Rect::new(w, 0.0, v, h), self.scroll.page.1, (range.y0, range.y1)));
         }
         if b > 0.0 {
-            out.push(Bar::new(None, false, Rect::new(0.0, h, w, b), self.scroll.page.0, max.0));
+            out.push(Bar::new(None, false, Rect::new(0.0, h, w, b), self.scroll.page.0, (range.x0, range.x1)));
         }
         out
     }
@@ -1626,16 +1626,35 @@ impl Core {
     /// How much room the content takes, however small the viewport.
     pub(crate) fn content(&self) -> (f32, f32) {
         self.layout.as_ref().and_then(|l| l.children.first()).map_or((0.0, 0.0), |r| {
-            let (w, _) = content_extent(r);
-            (w.max(r.w), r.h)
+            (content_area(r).x1.max(r.w), r.h)
         })
     }
 
     /// The size of the whole scrollable page in CSS pixels.
     pub fn size(&self) -> (f32, f32) {
-        let (w, h) = self.layout.as_ref().map_or((0.0, 0.0), content_extent);
-        let port = self.port();
-        (w.max(port.0), h.max(port.1))
+        let (w, h) = self.port();
+        self.layout.as_ref().map_or((w, h), |l| {
+            let all = self.page_area(l);
+            (all.w().max(w), all.h().max(h))
+        })
+    }
+    /// What there is to see of the page, relative to where it starts out.
+    fn page_area(&self, l: &Fragment) -> Rect {
+        let ((w, h), all) = (self.port(), content_area(l));
+        let (left, up) = l.style.text.course().backwards();
+        Rect {
+            x0: if left { all.x0 } else { 0.0 },
+            y0: if up { all.y0 } else { 0.0 },
+            x1: if left { w } else { all.x1 },
+            y1: if up { h } else { all.y1 },
+        }
+    }
+    /// How far the page can scroll in each direction.
+    pub fn scroll_range(&self) -> Rect {
+        let fixed = |o| matches!(o, Overflow::Hidden | Overflow::Clip);
+        let Some(l) = self.layout.as_ref().filter(|_| !fixed(self.styles.overflow.1)) else { return Rect::new(0.0, 0.0, 0.0, 0.0) };
+        let ((w, h), all) = (self.port(), self.page_area(l));
+        Rect { x0: all.x0, y0: all.y0, x1: (all.x1 - w).max(0.0), y1: (all.y1 - h).max(0.0) }
     }
 
     fn scene<'a>(&'a self, layout: &'a Fragment) -> Scene<'a> {
@@ -1704,7 +1723,7 @@ impl Core {
             // The caret in an element that is being edited.
             let (n, at) = r.start.get();
             if self.focused.is_some() && self.in_page(n) && crate::interact::is_editable(self, n) {
-                caret.extend(self.text_rects(n, at, at).first().map(|r| Rect { x1: r.x0 + 1.0, ..*r }));
+                caret.extend(self.text_rects(n, at, at).first().map(|r| Rect { x1: r.x1.max(r.x0 + 1.0), y1: r.y1.max(r.y0 + 1.0), ..*r }));
             }
         }
         let one = caret.len() == 1 && caret[0].w() <= 1.0;
@@ -1751,13 +1770,13 @@ impl Core {
     }
 
     /// Every piece of text on the page, in viewport coordinates.
-    fn text_runs<'a>(&'a self, visit: &mut dyn FnMut(NodeId, Rect, &'a Fragment, &'a [Glyph])) {
-        fn walk<'a>(f: &'a Fragment, x: f32, y: f32, scroll: &Scroll, visit: &mut dyn FnMut(NodeId, Rect, &'a Fragment, &'a [Glyph])) {
+    fn text_runs<'a>(&'a self, visit: &mut dyn FnMut(NodeId, Rect, &'a Fragment, &'a TextRun)) {
+        fn walk<'a>(f: &'a Fragment, x: f32, y: f32, scroll: &Scroll, visit: &mut dyn FnMut(NodeId, Rect, &'a Fragment, &'a TextRun)) {
             let (sx, sy) = f.node.and_then(|n| scroll.elements.get(&n).copied()).unwrap_or_default();
             for c in &f.children {
                 let (x, y) = if c.fixed { (c.x, c.y) } else { (x + c.x - sx, y + c.y - sy) };
                 match (&c.kind, c.node) {
-                    (FragmentKind::Text(run), Some(n)) => visit(n, Rect::new(x, y, c.w, c.h), c, &run.glyphs),
+                    (FragmentKind::Text(run), Some(n)) => visit(n, Rect::new(x, y, c.w, c.h), c, run),
                     _ => walk(c, x, y, scroll, visit),
                 }
             }
@@ -1770,18 +1789,22 @@ impl Core {
     /// The boxes of a part of a text node, in viewport coordinates.
     pub(crate) fn text_rects(&self, n: NodeId, from: u32, to: u32) -> Vec<Rect> {
         let mut runs = Vec::new();
-        self.text_runs(&mut |m, r, _, glyphs| {
+        self.text_runs(&mut |m, r, f, run| {
             if m == n {
-                runs.push((r, glyphs));
+                runs.push((r, run, f.style.text.writing_mode));
             }
         });
         if from == to {
             // Where a caret would be.
-            let after = |r: &&(Rect, &[Glyph])| r.1.first().is_some_and(|g| g.at <= from);
+            let after = |r: &&(Rect, &TextRun, WritingMode)| r.1.glyphs.iter().any(|g| g.at <= from);
             let at = runs.iter().rev().find(after).or(runs.first());
-            return at.map(|(r, g)| Rect::new(r.x0 + place_in(g, r.w(), from), r.y0, 0.0, r.h())).into_iter().collect();
+            let caret = |(r, g, mode): &(Rect, &TextRun, WritingMode)| {
+                let at = place_in(g, run_length(r, *mode), from);
+                run_piece(r, *mode, at, at)
+            };
+            return at.map(caret).into_iter().collect();
         }
-        runs.iter().filter_map(|(r, g)| part_of(r, g, from, to)).collect()
+        runs.iter().filter_map(|(r, g, mode)| part_of(r, *mode, g, from, to)).collect()
     }
 
     /// The boxes of the selected text, in viewport coordinates.
@@ -1790,7 +1813,7 @@ impl Core {
         let mut out = Vec::new();
         self.text_runs(&mut |n, r, f, g| {
             if let Some(&(from, to)) = parts.get(&n).filter(|_| !f.style.text.no_select && !f.style.is_inert() && (styled || !self.has_selection_style(n))) {
-                out.extend(part_of(&r, g, from, to));
+                out.extend(part_of(&r, f.style.text.writing_mode, g, from, to));
             }
         });
         out
@@ -1837,24 +1860,27 @@ impl Core {
     pub(crate) fn text_at(&self, x: f32, y: f32) -> Option<(NodeId, u32)> {
         let mut best = (f32::INFINITY, None);
         self.text_runs(&mut |n, r, f, g| {
-            if f.style.text.no_select || f.style.is_inert() || !f.style.text.visible || g.is_empty() {
+            if f.style.text.no_select || f.style.is_inert() || !f.style.text.visible || g.glyphs.is_empty() {
                 return;
             }
             let dy = (r.y0 - y).max(y - r.y1).max(0.0);
             let dx = (r.x0 - x).max(x - r.x1).max(0.0);
-            let d = dy * 100.0 + dx;
+            let mode = f.style.text.writing_mode;
+            let d = if mode.is_vertical() { dx * 100.0 + dy } else { dy * 100.0 + dx };
             if d < best.0 {
-                best = (d, Some((n, r, g)));
+                best = (d, Some((n, run_length(&r, mode), along_run(&r, mode, x, y), g)));
             }
         });
-        let (n, r, g) = best.1?;
+        let (n, long, at, run) = best.1?;
+        let g = &run.glyphs;
         let len = self.doc.text_content(n).encode_utf16().count() as u32;
         // Between which two characters the point is.
-        let end = |i: usize| g.get(i + 1).map_or(r.w(), |g| g.x);
-        let i = (0..g.len()).find(|&i| x - r.x0 < end(i)).unwrap_or(g.len() - 1);
-        let next = g.get(i + 1).map_or(g[i].at + 1, |g| g.at.max(1));
+        let end = |i: usize| g.get(i + 1).map_or(long, |g| g.x);
+        let i = (0..g.len()).find(|&i| at < end(i)).unwrap_or(g.len() - 1);
+        let next = if run.rtl { i.checked_sub(1) } else { Some(i + 1) }.and_then(|i| g.get(i));
+        let next = next.map_or(g[i].at + 1, |g| g.at.max(1));
         let middle = (g[i].x + end(i)) / 2.0;
-        Some((n, if x - r.x0 < middle { g[i].at } else { next }.min(len)))
+        Some((n, if (at < middle) != run.rtl { g[i].at } else { next }.min(len)))
     }
 
     /// The bounding box of every element that has one, in page coordinates and

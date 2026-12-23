@@ -82,7 +82,7 @@ Browsers share public test suites, so progress can be counted instead of claimed
 - test262 is counted by file, and nothing is left out: proposals the engine does not attempt yet, such as Temporal, count as failures.
 - Rows were measured with different builds. Some areas may have improved since.
 - Tests that compare pictures (reftests) are run by a newer version of the runner, and each counts as one check. Rows measured before it, such as DOM and HTML semantics, don't have them.
-- CSS modules that are not listed, such as writing modes, have not been measured in full. Most of them would score low.
+- CSS modules that are not listed have not been measured in full. Most of them would score low.
 
 ## Measuring again
 

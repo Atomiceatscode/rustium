@@ -129,7 +129,7 @@ fn longhands(name: &str) -> Option<&'static [&'static str]> {
 }
 
 /// Maps logical and legacy property names to the physical ones used here.
-/// Only horizontal left-to-right writing is supported.
+/// Those are the ones for horizontal text from left to right.
 fn canonical_name(name: &str) -> &str {
     match name {
         "margin-inline-start" => "margin-left",
@@ -176,6 +176,7 @@ fn canonical_name(name: &str) -> &str {
         "-webkit-box-sizing" | "-moz-box-sizing" => "box-sizing",
         "-webkit-transform" => "transform",
         "-webkit-border-radius" | "-moz-border-radius" => "border-radius",
+        "-webkit-writing-mode" => "writing-mode",
         "-webkit-flex" => "flex",
         "-webkit-mask" => "mask",
         "-webkit-mask-image" => "mask-image",
@@ -232,7 +233,8 @@ pub(crate) fn longhands_of(name: &str) -> Option<&'static [&'static str]> {
     longhands(name)
 }
 pub(crate) fn wide(s: &mut ComputedStyle, name: &str, kw: &str, ctx: &ApplyContext) -> Option<()> {
-    apply_wide_keyword(s, name, kw, ctx)
+    let real = real_name(s, name);
+    apply_wide_keyword(s, canonical_name(real.as_deref().unwrap_or(name)), kw, ctx)
 }
 
 macro_rules! fields {
@@ -262,7 +264,7 @@ fields! {
         "font-style" => italic, "line-height" => line_height, "text-align" => text_align,
         "text-indent" => text_indent, "text-transform" => text_transform, "white-space" => white_space,
         "overflow-wrap" => overflow_wrap, "word-break" => word_break, "hyphens" => hyphens,
-        "text-wrap" => balance, "tab-size" => tab_size, "direction" => rtl, "letter-spacing" => letter_spacing, "word-spacing" => word_spacing,
+        "text-wrap" => balance, "tab-size" => tab_size, "direction" => rtl, "writing-mode" => writing_mode, "text-orientation" => text_orientation, "letter-spacing" => letter_spacing, "word-spacing" => word_spacing,
         "list-style-type" => list_style_type, "list-style-position" => list_style_inside,
         "visibility" => visible, "cursor" => cursor, "pointer-events" => pointer_events,
         "border-collapse" => border_collapse, "border-spacing" => border_spacing,
@@ -350,9 +352,19 @@ fn apply_wide_keyword(s: &mut ComputedStyle, name: &str, kw: &str, ctx: &ApplyCo
     Some(())
 }
 
+/// The name of a flow-relative property as it is for the element, if
+/// `canonical_name` does not know it.
+fn real_name(s: &ComputedStyle, name: &str) -> Option<String> {
+    let course = s.text.course();
+    let kept = !course.is_usual() || ["contain-intrinsic-", "over", "scroll-"].iter().any(|p| name.starts_with(p));
+    if kept { course.physical(name) } else { None }
+}
+
 /// Applies one declaration. Returns `None`, leaving the style unchanged, if the
 /// property is unknown or the value is invalid.
 pub fn apply(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyContext) -> Option<()> {
+    let real = real_name(s, name);
+    let name = real.as_deref().unwrap_or(name);
     let done = apply_known(s, name, value, ctx);
     let mut plain = done.is_some() && matches!(value, [Token::Ident(k)] if k.eq_ignore_ascii_case("inherit"));
     plain = plain || is_known(name);
@@ -396,6 +408,8 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
     let mut c = Cur::new(value, units);
     let c = &mut c;
 
+    let course = s.text.course();
+    let ([start, end], [before, after]) = (course.inline_sides(), course.block_sides());
     macro_rules! set {
         ($field:expr, $v:expr) => {{
             let v = $v;
@@ -411,22 +425,22 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
     match name {
         // ---- box model ---------------------------------------------------
         "margin" => set!(s.margin, sides(c, margin)?),
-        "margin-inline" => pair(c, margin).map(|(a, b)| (s.margin[LEFT], s.margin[RIGHT]) = (a, b)),
-        "margin-block" => pair(c, margin).map(|(a, b)| (s.margin[TOP], s.margin[BOTTOM]) = (a, b)),
+        "margin-inline" => pair(c, margin).map(|(a, b)| (s.margin[start], s.margin[end]) = (a, b)),
+        "margin-block" => pair(c, margin).map(|(a, b)| (s.margin[before], s.margin[after]) = (a, b)),
         "margin-top" => set!(s.margin[TOP], margin(c)?),
         "margin-right" => set!(s.margin[RIGHT], margin(c)?),
         "margin-bottom" => set!(s.margin[BOTTOM], margin(c)?),
         "margin-left" => set!(s.margin[LEFT], margin(c)?),
         "padding" => set!(s.padding, sides(c, Cur::lp)?),
-        "padding-inline" => pair(c, Cur::lp).map(|(a, b)| (s.padding[LEFT], s.padding[RIGHT]) = (a, b)),
-        "padding-block" => pair(c, Cur::lp).map(|(a, b)| (s.padding[TOP], s.padding[BOTTOM]) = (a, b)),
+        "padding-inline" => pair(c, Cur::lp).map(|(a, b)| (s.padding[start], s.padding[end]) = (a, b)),
+        "padding-block" => pair(c, Cur::lp).map(|(a, b)| (s.padding[before], s.padding[after]) = (a, b)),
         "padding-top" => set!(s.padding[TOP], c.lp()?),
         "padding-right" => set!(s.padding[RIGHT], c.lp()?),
         "padding-bottom" => set!(s.padding[BOTTOM], c.lp()?),
         "padding-left" => set!(s.padding[LEFT], c.lp()?),
         "inset" => set!(s.inset, sides(c, margin)?),
-        "inset-inline" => pair(c, margin).map(|(a, b)| (s.inset[LEFT], s.inset[RIGHT]) = (a, b)),
-        "inset-block" => pair(c, margin).map(|(a, b)| (s.inset[TOP], s.inset[BOTTOM]) = (a, b)),
+        "inset-inline" => pair(c, margin).map(|(a, b)| (s.inset[start], s.inset[end]) = (a, b)),
+        "inset-block" => pair(c, margin).map(|(a, b)| (s.inset[before], s.inset[after]) = (a, b)),
         "top" => set!(s.inset[TOP], margin(c)?),
         "right" => set!(s.inset[RIGHT], margin(c)?),
         "bottom" => set!(s.inset[BOTTOM], margin(c)?),
@@ -481,27 +495,27 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
         }
         "border-inline" | "border-block" => {
             let (w, st, col) = border(c)?;
-            for i in if name == "border-inline" { [LEFT, RIGHT] } else { [TOP, BOTTOM] } {
+            for i in if name == "border-inline" { [start, end] } else { [before, after] } {
                 (s.border_width[i], s.border_style[i], s.border_color[i]) = (w, st, col);
             }
             Some(())
         }
         "border-block-width" | "border-inline-width" => {
-            let (start, end) = pair(c, line_width)?;
-            let (a, b) = if name == "border-block-width" { (TOP, BOTTOM) } else { (LEFT, RIGHT) };
-            (s.border_width[a], s.border_width[b]) = (start, end);
+            let pair = pair(c, line_width)?;
+            let (a, b) = if name == "border-block-width" { (before, after) } else { (start, end) };
+            (s.border_width[a], s.border_width[b]) = pair;
             Some(())
         }
         "border-block-style" | "border-inline-style" => {
-            let (start, end) = pair(c, border_style)?;
-            let (a, b) = if name == "border-block-style" { (TOP, BOTTOM) } else { (LEFT, RIGHT) };
-            (s.border_style[a], s.border_style[b]) = (start, end);
+            let pair = pair(c, border_style)?;
+            let (a, b) = if name == "border-block-style" { (before, after) } else { (start, end) };
+            (s.border_style[a], s.border_style[b]) = pair;
             Some(())
         }
         "border-block-color" | "border-inline-color" => {
-            let (start, end) = pair(c, Cur::color)?;
-            let (a, b) = if name == "border-block-color" { (TOP, BOTTOM) } else { (LEFT, RIGHT) };
-            (s.border_color[a], s.border_color[b]) = (start, end);
+            let pair = pair(c, Cur::color)?;
+            let (a, b) = if name == "border-block-color" { (before, after) } else { (start, end) };
+            (s.border_color[a], s.border_color[b]) = pair;
             Some(())
         }
         "border-width" => set!(s.border_width, sides(c, line_width)?),
@@ -875,10 +889,22 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
             let v = line_height(c)?;
             set!(s.text_mut().line_height, v)
         }
+        "writing-mode" => {
+            let v = WritingMode::from_keyword(&c.ident()?)?;
+            set!(s.text_mut().writing_mode, v)
+        }
+        "text-orientation" => {
+            let v = TextOrientation::from_keyword(&c.ident()?)?;
+            set!(s.text_mut().text_orientation, v)
+        }
         "text-align" => {
             let kw = c.ident()?;
             let v = match kw.as_str() {
-                "match-parent" => ctx.parent.text.text_align,
+                "match-parent" => match (ctx.parent.text.text_align, ctx.parent.text.rtl) {
+                    (TextAlign::Start, false) | (TextAlign::End, true) => TextAlign::Left,
+                    (TextAlign::Start, true) | (TextAlign::End, false) => TextAlign::Right,
+                    (a, _) => a,
+                },
                 k => TextAlign::from_keyword(k)?,
             };
             set!(s.text_mut().text_align, v)

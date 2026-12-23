@@ -528,7 +528,7 @@ pub fn targets(name: &str, s: &ComputedStyle) -> Vec<Rc<str>> {
             out.push(name.into());
             return;
         }
-        let name = cssom::physical(cssom::canonical(name), s.text.rtl);
+        let name = cssom::physical(cssom::canonical(name), s.text.course());
         if name == "all" {
             out.extend(NAMES.iter().map(|&n| Rc::from(n)));
             let raw = s.raw.iter().chain(s.text.raw.iter()).map(|r| r.0);

@@ -22,12 +22,12 @@ const INHERITED: &[&str] = &[
     "orphans", "paint-order", "print-color-adjust", "ruby-align", "ruby-overhang", "ruby-position", "shape-rendering",
     "speak", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-miterlimit", "text-align-last",
     "text-anchor", "text-autospace", "text-combine-upright", "text-decoration-skip-ink", "text-emphasis-color",
-    "text-emphasis-position", "text-emphasis-style", "text-justify", "text-orientation", "text-rendering",
+    "text-emphasis-position", "text-emphasis-style", "text-justify", "text-rendering",
     "text-size-adjust", "text-spacing-trim", "text-underline-offset", "text-underline-position", "widows",
-    "writing-mode", "-webkit-border-horizontal-spacing", "-webkit-border-vertical-spacing", "-webkit-font-smoothing",
+    "-webkit-border-horizontal-spacing", "-webkit-border-vertical-spacing", "-webkit-font-smoothing",
     "-webkit-line-break", "-webkit-locale", "-webkit-rtl-ordering", "-webkit-tap-highlight-color",
     "-webkit-text-fill-color", "-webkit-text-security", "-webkit-text-stroke-color", "-webkit-text-stroke-width",
-    "-webkit-user-modify", "-webkit-writing-mode",
+    "-webkit-user-modify",
 ];
 
 fn find<'a>(raw: &'a Raw, name: &str) -> Option<&'a Rc<[Token]>> {

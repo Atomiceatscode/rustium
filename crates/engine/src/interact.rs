@@ -1,7 +1,6 @@
 //! What pointer and keyboard do to a page.
 
 use crate::policy::{Asker, Use};
-use rustium_css::style::Overflow;
 use rustium_paint::Bar;
 use crate::core::{Action, Core, Dirty, Task};
 use crate::forms;
@@ -61,12 +60,8 @@ impl Core {
     // ---- interaction --------------------------------------------------
 
     pub fn max_scroll(&self) -> (f32, f32) {
-        let fixed = |o| matches!(o, Overflow::Hidden | Overflow::Clip);
-        if fixed(self.styles.overflow.1) {
-            return (0.0, 0.0);
-        }
-        let ((w, h), port) = (self.size(), self.port());
-        ((w - port.0).max(0.0), (h - port.1).max(0.0))
+        let range = self.scroll_range();
+        (range.x1, range.y1)
     }
 
     pub(crate) fn clamp_scroll(&mut self) {
@@ -75,8 +70,8 @@ impl Core {
     }
 
     pub fn scroll_to(&mut self, x: f32, y: f32) {
-        let (mx, my) = self.max_scroll();
-        let new = (x.clamp(0.0, mx), y.clamp(0.0, my));
+        let r = self.scroll_range();
+        let new = (x.clamp(r.x0, r.x1), y.clamp(r.y0, r.y1));
         if new != self.scroll.page {
             self.scroll.page = new;
             self.scrolled(None);
@@ -85,9 +80,9 @@ impl Core {
 
     /// Scrolls what is under the pointer, or the page if that cannot move.
     pub fn scroll_by(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
-        for (n, mx, my) in self.hit(x, y).scrollers.into_iter().rev() {
+        for (n, r) in self.hit(x, y).scrollers.into_iter().rev() {
             let s = self.scroll.elements.entry(n).or_default();
-            let next = ((s.0 + dx).clamp(0.0, mx), (s.1 + dy).clamp(0.0, my));
+            let next = ((s.0 + dx).clamp(r.x0, r.x1), (s.1 + dy).clamp(r.y0, r.y1));
             if next != *s {
                 *s = next;
                 self.scrolled(Some(n));
@@ -119,14 +114,14 @@ impl Core {
             let step = if b.at < button || b.at > len - button { 40.0 } else { len * 0.875 };
             self.move_bar(&b, if b.at < from { old - step } else { old + step });
             // The thumb is not held.
-            self.grabbed = Some((Bar { max: 0.0, ..b }, (x, y), pos(self)));
+            self.grabbed = Some((Bar { max: 0.0, min: 0.0, ..b }, (x, y), pos(self)));
         } else {
             self.grabbed = Some((b, (x, y), old));
         }
         true
     }
     fn move_bar(&mut self, b: &Bar, to: f32) {
-        let to = to.clamp(0.0, b.max);
+        let to = to.clamp(b.min, b.max);
         match b.node {
             None => {
                 let (x, y) = self.scroll.page;
@@ -145,7 +140,7 @@ impl Core {
     /// Moves the scroll bar that is held. Returns false if there is none.
     pub(crate) fn drag_bar(&mut self, x: f32, y: f32) -> bool {
         let Some((b, start, pos)) = self.grabbed else { return false };
-        if b.max > 0.0 {
+        if b.max > b.min {
             let by = if b.vertical { y - start.1 } else { x - start.0 };
             self.move_bar(&b, pos + by * b.ratio());
         }

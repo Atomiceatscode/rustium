@@ -4,7 +4,7 @@
 //! `rustybuzz`. Text is shaped one word at a time and cached.
 
 use crate::fallback;
-use rustium_css::style::{FontOptions, Locale, SmallCaps, TextStyle};
+use rustium_css::style::{FontOptions, Locale, SmallCaps, TextOrientation, TextStyle};
 use rustium_css::{FontSizes, FontUnits, QuickMap};
 use rustium_css::Color;
 use rustybuzz::ttf_parser::OutlineBuilder;
@@ -31,12 +31,38 @@ pub struct Glyph {
     pub at: u32,
     /// Font size in pixels, which small capitals reduce.
     pub size: f32,
+    /// Stands upright in a vertical line: how far its origin is from the
+    /// middle of the line, and from the start of its place there.
+    pub upright: Option<(f32, f32)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ShapedText {
     pub glyphs: Vec<Glyph>,
     pub width: f32,
+}
+
+/// Whether a character only controls in which direction text goes.
+pub(crate) fn is_control(c: char) -> bool {
+    matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Whether a character stands upright in vertical lines among others that
+/// lie on their side (UAX 50, with what turns only a little counted as such).
+pub(crate) fn is_upright(c: char) -> bool {
+    matches!(c as u32,
+        0xa7 | 0xa9 | 0xae | 0xb1 | 0xbc..=0xbe | 0xd7 | 0xf7 | 0x2ea..=0x2eb | 0x1100..=0x11ff | 0x1401..=0x167f | 0x18b0..=0x18ff
+        | 0x2016 | 0x2020..=0x2021 | 0x2030..=0x2031 | 0x203b..=0x203c | 0x2042 | 0x2047..=0x2049 | 0x2051 | 0x2065 | 0x20dd..=0x20e0
+        | 0x20e2..=0x20e4 | 0x2100..=0x2101 | 0x2103..=0x2109 | 0x210f | 0x2113..=0x2114 | 0x2116..=0x2117 | 0x211e..=0x2123 | 0x2125
+        | 0x2127 | 0x2129 | 0x212e | 0x2135..=0x213f | 0x2145..=0x214a | 0x214c..=0x214d | 0x214f..=0x2189 | 0x218c..=0x218f | 0x221e
+        | 0x2234..=0x2235 | 0x2300..=0x2307 | 0x230c..=0x231f | 0x2324..=0x2328 | 0x232b | 0x237d..=0x239a | 0x23be..=0x23cd | 0x23cf
+        | 0x23d1..=0x23db | 0x23e2..=0x2422 | 0x2424..=0x24ff | 0x25a0..=0x2619 | 0x2620..=0x2767 | 0x2776..=0x2793 | 0x2b12..=0x2b2f
+        | 0x2b50..=0x2b59 | 0x2b97 | 0x2bb8..=0x2bd1 | 0x2bd3..=0x2beb | 0x2bf0..=0x2bff | 0x2e50..=0x2e51 | 0x2e80..=0x3007
+        | 0x3012..=0x3013 | 0x3020..=0x302f | 0x3031..=0x309f | 0x30a1..=0x30fb | 0x30fd..=0xa4cf | 0xa960..=0xa97f | 0xac00..=0xd7ff
+        | 0xe000..=0xfaff | 0xfe10..=0xfe1f | 0xfe30..=0xfe48 | 0xfe50..=0xfe57 | 0xfe5f..=0xfe62 | 0xfe67..=0xfe6f | 0xff01..=0xff07
+        | 0xff0a..=0xff0c | 0xff0e..=0xff19 | 0xff1f..=0xff3a | 0xff3c | 0xff3e | 0xff40..=0xff5a | 0xffe0..=0xffe2 | 0xffe4..=0xffe7
+        | 0xfff0..=0xfff8 | 0xfffc..=0xfffd | 0x13000..=0x1343f | 0x14400..=0x1467f | 0x16fe0..=0x18aff | 0x1b000..=0x1b2ff
+        | 0x1d000..=0x1d1ff | 0x1d2e0..=0x1d37f | 0x1f000..=0x1f7ff | 0x1f900..=0x1faff | 0x20000..=0x3fffd)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -175,6 +201,8 @@ pub struct FontContext {
     faces: Vec<LoadedFace>,
     by_db_id: HashMap<(fontdb::ID, Instance), FaceId>,
     by_url: HashMap<(Rc<str>, Instance), Option<FaceId>>,
+    /// Whether text that is being shaped goes to the left, if that is known.
+    to: Option<bool>,
     web_data: HashMap<Rc<str>, &'static [u8]>,
     web: Vec<Rc<WebFont>>,
     web_version: u64,
@@ -295,6 +323,7 @@ impl FontContext {
             faces: Vec::new(),
             by_db_id: HashMap::new(),
             by_url: HashMap::new(),
+            to: None,
             web_data: HashMap::new(),
             web: Vec::new(),
             web_version: 0,
@@ -576,8 +605,17 @@ impl FontContext {
         let advance = |c| Some(l.face.glyph_hor_advance(l.face.glyph_index(c)?)? as f32 * k);
         out.ch = advance('0').unwrap_or(out.ch);
         out.ic = advance('\u{6c34}').unwrap_or(out.ic);
+        let upright = s.is_upright();
+        let known = [l.face.glyph_index('0'), l.face.glyph_index('\u{6c34}')].map(|g| g.is_some());
         if let Some(h) = l.face.capital_height().filter(|h| *h > 0) {
             out.cap = h as f32 * k;
+        }
+        // Characters that stand on top of each other advance by their height.
+        if known[0] && upright {
+            out.ch = self.shape_word("0", f, (s.font_size, true), true, &s.font_options).width;
+        }
+        if known[1] && s.is_central() {
+            out.ic = self.shape_word("\u{6c34}", f, (s.font_size, true), true, &s.font_options).width;
         }
         out
     }
@@ -600,6 +638,14 @@ impl FontContext {
     }
 
     /// Shapes text that contains no line breaks.
+    /// Shapes text in one direction, or in that which the text suggests.
+    pub fn shape_run_to(&mut self, text: &str, s: &TextStyle, rtl: Option<bool>) -> ShapedText {
+        self.to = rtl;
+        let out = self.shape(text, s);
+        self.to = None;
+        out
+    }
+
     pub fn shape(&mut self, text: &str, s: &TextStyle) -> ShapedText {
         let mut out = ShapedText::default();
         let caps = s.font_options.small_caps;
@@ -644,6 +690,31 @@ impl FontContext {
     }
 
     fn shape_sized(&mut self, text: &str, s: &TextStyle, size: f32, out: &mut ShapedText) {
+        if s.is_central() {
+            // Runs of characters that stand upright, and those that lie.
+            let all = s.text_orientation == TextOrientation::Upright;
+            let mut from = 0;
+            let mut last = None;
+            for (at, c) in text.char_indices() {
+                let sticky = matches!(c, '\u{300}'..='\u{36f}' | '\u{200c}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}');
+                // Mongolian is written from the top down as it is.
+                let now = last.filter(|_| sticky).unwrap_or(all && !matches!(c, '\u{1800}'..='\u{18af}') || is_upright(c));
+                if let Some(l) = last.filter(|&l| l != now) {
+                    self.shape_part(&text[from..at], s, size, l, from, out);
+                    from = at;
+                }
+                last = Some(now);
+            }
+            if let Some(l) = last {
+                self.shape_part(&text[from..], s, size, l, from, out);
+            }
+            return;
+        }
+        self.shape_part(text, s, size, false, 0, out);
+    }
+
+    /// Shapes text of one orientation that starts at `offset`.
+    fn shape_part(&mut self, text: &str, s: &TextStyle, size: f32, upright: bool, offset: usize, out: &mut ShapedText) {
         let faces = self.faces_for(s);
         let bold = s.font_weight >= 600;
         let mut run = String::new();
@@ -652,7 +723,7 @@ impl FontContext {
         let mut joined = false;
         for (at, c) in text.char_indices() {
             // Joiners, variation selectors and spaces stay with the current run.
-            let sticky = matches!(c, ' ' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{ad}' | '\u{fe00}'..='\u{fe0f}');
+            let sticky = matches!(c, ' ' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{ad}' | '\u{fe00}'..='\u{fe0f}') || is_control(c);
             let face = match run_face {
                 Some(f) if sticky => Some(f),
                 // Parts of one emoji.
@@ -664,7 +735,7 @@ impl FontContext {
                 _ => self.face_for_char(&faces, c, bold, s.locale).or(faces.first().copied()),
             };
             if face != run_face && !run.is_empty() {
-                self.shape_run(&run, run_face, s, size, out, start);
+                self.shape_run(&run, run_face, s, (size, upright), out, offset + start);
                 run.clear();
                 start = at;
             }
@@ -673,7 +744,7 @@ impl FontContext {
             run.push(c);
         }
         if !run.is_empty() {
-            self.shape_run(&run, run_face, s, size, out, start);
+            self.shape_run(&run, run_face, s, (size, upright), out, offset + start);
         }
     }
 
@@ -682,14 +753,25 @@ impl FontContext {
         text: &str,
         face: Option<FaceId>,
         s: &TextStyle,
-        size: f32,
+        (size, upright): (f32, bool),
         out: &mut ShapedText,
         start: usize,
     ) {
         let Some(face) = face else { return };
         let spaced = s.letter_spacing != 0.0;
-        let shaped = self.shape_word(text, face, size, !spaced, &s.font_options);
+        let shaped = self.shape_word(text, face, (size, upright), !spaced, &s.font_options);
         let base = out.width;
+        if self.to == Some(true) && !out.glyphs.is_empty() {
+            // Text that goes to the left continues there.
+            let mut run = ShapedText::default();
+            let old = std::mem::take(out);
+            self.shape_run(text, Some(face), s, (size, upright), &mut run, start);
+            let by = run.width;
+            run.glyphs.extend(old.glyphs.into_iter().map(|g| Glyph { x: g.x + by, ..g }));
+            run.width += old.width;
+            *out = run;
+            return;
+        }
         if !spaced && s.word_spacing == 0.0 {
             out.glyphs.extend(shaped.glyphs.iter().map(|g| Glyph { x: g.x + base, at: g.at + start as u32, ..*g }));
             out.width += shaped.width;
@@ -712,17 +794,17 @@ impl FontContext {
     }
 
     /// How much closer two characters are than their widths suggest.
-    pub fn kerning(&mut self, a: char, b: char, s: &TextStyle) -> f32 {
+    pub fn kerning(&mut self, a: char, b: char, s: &TextStyle, rtl: Option<bool>) -> f32 {
         let mut buf = [0; 4];
-        let alone = self.shape(a.encode_utf8(&mut buf), s).width + self.shape(b.encode_utf8(&mut buf), s).width;
-        self.shape(&String::from_iter([a, b]), s).width - alone
+        let alone = self.shape_run_to(a.encode_utf8(&mut buf), s, rtl).width + self.shape_run_to(b.encode_utf8(&mut buf), s, rtl).width;
+        self.shape_run_to(&String::from_iter([a, b]), s, rtl).width - alone
     }
 
     fn shape_word(
         &mut self,
         text: &str,
         face: FaceId,
-        size: f32,
+        (size, upright): (f32, bool),
         ligatures: bool,
         options: &FontOptions,
     ) -> Rc<ShapedText> {
@@ -730,6 +812,7 @@ impl FontContext {
         let features = features(options, ligatures);
         let mut hash = DefaultHasher::new();
         features.iter().for_each(|f| (f.tag.0, f.value).hash(&mut hash));
+        (upright, self.to).hash(&mut hash);
         let key = (face, size.to_bits(), hash.finish(), text.to_string());
         if let Some(s) = self.shaped.get(&key) {
             return s.clone();
@@ -739,6 +822,12 @@ impl FontContext {
         let mut buf = UnicodeBuffer::new();
         buf.push_str(text);
         buf.guess_segment_properties();
+        if let Some(rtl) = self.to {
+            buf.set_direction(if rtl { rustybuzz::Direction::RightToLeft } else { rustybuzz::Direction::LeftToRight });
+        }
+        if upright {
+            buf.set_direction(rustybuzz::Direction::TopToBottom);
+        }
         let shaped = rustybuzz::shape(&l.face, &features, buf);
         let mut out = ShapedText::default();
         let mut x = 0;
@@ -746,12 +835,13 @@ impl FontContext {
             out.glyphs.push(Glyph {
                 face,
                 id: i.glyph_id as u16,
-                x: (x + p.x_offset) as f32 * k,
-                y: -p.y_offset as f32 * k,
+                x: if upright { x } else { x + p.x_offset } as f32 * k,
+                y: if upright { 0.0 } else { -p.y_offset as f32 * k },
                 at: i.cluster,
                 size,
+                upright: upright.then(|| (p.x_offset as f32 * k, -p.y_offset as f32 * k)),
             });
-            x += p.x_advance;
+            x += if upright { -p.y_advance } else { p.x_advance };
         }
         out.width = x as f32 * k;
         // A simple bound; word shapes are cheap to recompute.

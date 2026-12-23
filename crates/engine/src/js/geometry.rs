@@ -6,7 +6,7 @@ use crate::core::find_fragment;
 use rustium_css::style::{Display, Overflow, Position};
 use rustium_js::object::Prop;
 use rustium_layout::{Fragment, FragmentKind};
-use rustium_paint::{scroll_extent, scroll_range, Rect};
+use rustium_paint::{scroll_area, scroll_range, Rect};
 use std::cell::Cell;
 
 struct RectData([Cell<f64>; 4]);
@@ -105,8 +105,8 @@ fn scroll_size(core: &mut Core, n: NodeId) -> (f32, f32) {
         return (s.0.max(client.0), s.1.max(client.1));
     }
     let Some((f, ..)) = fragment(core, n).filter(|f| !is_inline(f.0)) else { return client };
-    let extent = scroll_extent(f);
-    (client.0.max(extent.0 - f.style.border(3)), client.1.max(extent.1 - f.style.border(0)))
+    let all = scroll_area(f);
+    (client.0.max(all.w()), client.1.max(all.h()))
 }
 
 fn scroll_position(core: &mut Core, n: NodeId) -> (f32, f32) {
@@ -131,7 +131,7 @@ pub(crate) fn scroll_element(core: &mut Core, n: NodeId, x: Option<f32>, y: Opti
     }
     let max = scroll_range(f);
     let old = core.scroll.elements.get(&n).copied().unwrap_or_default();
-    let new = (x.unwrap_or(old.0).clamp(0.0, max.0), y.unwrap_or(old.1).clamp(0.0, max.1));
+    let new = (x.unwrap_or(old.0).clamp(max.x0, max.x1), y.unwrap_or(old.1).clamp(max.y0, max.y1));
     if new != old {
         core.scroll.elements.insert(n, new);
         core.scrolled(Some(n));

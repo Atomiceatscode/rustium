@@ -20,6 +20,10 @@ pub(crate) struct Segment {
     breakable: bool,
     /// Width of the hyphen shown if a line ends here.
     hyphen: f32,
+    /// How deep it is embedded: at odd levels it goes to the left.
+    level: u8,
+    /// The level of the paragraph it is in.
+    base: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -55,6 +59,12 @@ struct Flattener {
     /// Where each byte comes from in its node, in UTF-16 units.
     origin: Vec<u32>,
     items: Vec<Flat>,
+    /// Where in the text each item is.
+    places: Vec<usize>,
+    /// Where spaces stand for tabs.
+    tabs: Vec<std::ops::Range<usize>>,
+    /// What starts the directions of text that are in effect, by element.
+    within: Vec<&'static str>,
     after_space: bool,
     column: usize,
 }
@@ -63,7 +73,26 @@ fn wraps(s: &ComputedStyle) -> bool {
     !matches!(s.text.white_space, WhiteSpace::Pre | WhiteSpace::Nowrap)
 }
 
+/// The characters that set the direction of text in an element, and those that
+/// end it (CSS Writing Modes 4 §2.4.1).
+fn controls(s: &ComputedStyle) -> (&'static str, &'static str) {
+    let by = |rtl, ltr| if s.text.rtl { rtl } else { ltr };
+    match s.unicode_bidi {
+        UnicodeBidi::Normal => ("", ""),
+        UnicodeBidi::Embed => (by("\u{202b}", "\u{202a}"), "\u{202c}"),
+        UnicodeBidi::Isolate => (by("\u{2067}", "\u{2066}"), "\u{2069}"),
+        UnicodeBidi::Override => (by("\u{202e}", "\u{202d}"), "\u{202c}"),
+        UnicodeBidi::IsolateOverride => (by("\u{2068}\u{202e}", "\u{2068}\u{202d}"), "\u{202c}\u{2069}"),
+        UnicodeBidi::Plaintext => ("\u{2068}", "\u{2069}"),
+    }
+}
+
 impl Flattener {
+    fn item(&mut self, i: Flat) {
+        self.places.push(self.text.len());
+        self.items.push(i);
+    }
+
     fn add_children(&mut self, tree: &BoxTree, id: BoxId) {
         let parent = tree.get(id);
         for &c in &parent.children {
@@ -71,25 +100,20 @@ impl Flattener {
             match &b.kind {
                 BoxKind::Text(t) => self.add_text(c, t, &b.style, b.start),
                 BoxKind::LineBreak => self.add_break(),
-                _ if b.style.is_out_of_flow() => self.items.push(Flat::Abs(c)),
-                _ if b.style.is_floating() => self.items.push(Flat::Float(c)),
+                _ if b.style.is_out_of_flow() => self.item(Flat::Abs(c)),
+                _ if b.style.is_floating() => self.item(Flat::Float(c)),
                 BoxKind::Inline => {
-                    self.items.push(Flat::Open(c));
-                    let isolate = match b.style.unicode_bidi {
-                        UnicodeBidi::Normal | UnicodeBidi::Embed | UnicodeBidi::Override => "",
-                        UnicodeBidi::Plaintext => "\u{2068}",
-                        _ if b.style.text.rtl => "\u{2067}",
-                        _ => "\u{2066}",
-                    };
-                    self.text.push_str(isolate);
+                    self.item(Flat::Open(c));
+                    let (start, end) = controls(&b.style);
+                    self.text.push_str(start);
+                    self.within.push(start);
                     self.add_children(tree, c);
-                    if !isolate.is_empty() {
-                        self.text.push('\u{2069}');
-                    }
-                    self.items.push(Flat::Close(c));
+                    self.within.pop();
+                    self.text.push_str(end);
+                    self.item(Flat::Close(c));
                 }
                 _ => {
-                    self.items.push(Flat::Atomic(c));
+                    self.item(Flat::Atomic(c));
                     self.text.push('\u{fffc}');
                     self.after_space = false;
                     self.column += 1;
@@ -100,7 +124,9 @@ impl Flattener {
 
     fn add_break(&mut self) {
         self.text.push('\n');
-        self.items.push(Flat::Break);
+        self.item(Flat::Break);
+        // Directions end with a paragraph, and start again in the next.
+        self.text.extend(self.within.iter().copied());
         self.after_space = true;
         self.column = 0;
     }
@@ -118,7 +144,7 @@ impl Flattener {
             match c {
                 '\n' if keep_newlines => {
                     if self.text.len() > start {
-                        self.items.push(Flat::Text(id, start, self.text.len()));
+                        self.item(Flat::Text(id, start, self.text.len()));
                     }
                     self.add_break();
                     start = self.text.len();
@@ -134,6 +160,9 @@ impl Flattener {
                             _ => 1,
                         };
                         self.text.extend(std::iter::repeat_n(' ', n));
+                        if c == '\t' {
+                            self.tabs.push(self.text.len() - n..self.text.len());
+                        }
                         self.column += n;
                         self.after_space = false;
                     } else if !self.after_space {
@@ -146,10 +175,12 @@ impl Flattener {
                     continue;
                 }
                 '\u{ad}' if !s.text.hyphens => continue,
-                // Directional controls have no visible effect.
-                '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}' => {
-                    continue
+                c if crate::fonts::is_control(c) => {
+                    self.text.push(c);
+                    self.origin.resize(self.text.len(), here);
+                    continue;
                 }
+                '\u{2060}'..='\u{2065}' | '\u{feff}' => continue,
                 _ => {}
             }
             match s.text.text_transform {
@@ -164,9 +195,18 @@ impl Flattener {
             self.column += 1;
         }
         if self.text.len() > start {
-            self.items.push(Flat::Text(id, start, self.text.len()));
+            self.item(Flat::Text(id, start, self.text.len()));
         }
     }
+}
+
+/// What is on a line, from left to right. Boxes know whether they have the
+/// edge that they start or end with.
+#[derive(Clone, Copy)]
+enum Step {
+    Open(BoxId, bool),
+    Close(bool),
+    Item(usize),
 }
 
 /// An inline box being laid out on the current line.
@@ -190,6 +230,10 @@ struct Level {
     descent: f32,
     x_height: f32,
     font_size: f32,
+    /// Boxes without a baseline line up by their middle.
+    central: bool,
+    /// The side of boxes that the top of the text is on.
+    over: usize,
 }
 
 /// Boxes aligned to each other by their baselines. The first group is the
@@ -211,6 +255,16 @@ impl Group {
 }
 
 impl Layouter<'_> {
+    /// The metrics that text is aligned by.
+    pub(crate) fn line_metrics(&mut self, s: &TextStyle) -> FontMetrics {
+        let m = self.fonts.metrics(s);
+        if !s.is_central() {
+            return m;
+        }
+        let half = (m.ascent + m.descent) / 2.0;
+        FontMetrics { ascent: half, descent: half, ..m }
+    }
+
     pub(crate) fn line_height(&mut self, s: &ComputedStyle) -> f32 {
         match s.text.line_height {
             LineHeight::Normal => self.fonts.metrics(&s.text).normal_line_height(),
@@ -227,17 +281,42 @@ impl Layouter<'_> {
         }
         let tree = self.tree;
         let b = tree.get(id);
-        let mut f = Flattener { text: String::new(), origin: Vec::new(), items: Vec::new(), after_space: true, column: 0 };
+        let mut f = Flattener {
+            text: String::new(),
+            origin: Vec::new(),
+            items: Vec::new(),
+            places: Vec::new(),
+            tabs: Vec::new(),
+            within: Vec::new(),
+            after_space: true,
+            column: 0,
+        };
+        if matches!(b.style.unicode_bidi, UnicodeBidi::Override | UnicodeBidi::IsolateOverride) {
+            let start = if b.style.text.rtl { "\u{202e}" } else { "\u{202d}" };
+            f.within.push(start);
+            f.text.push_str(start);
+        }
         if let Some(m) = b.marker.as_ref().filter(|_| b.style.text.list_style_inside) {
             match &m.content {
                 MarkerContent::Text(t) => {
+                    let start = f.text.len();
                     f.text.push_str(t);
-                    f.items.push(Flat::Text(id, 0, f.text.len()));
+                    f.item(Flat::Text(id, start, f.text.len()));
                 }
-                MarkerContent::Shape(s) => f.items.push(Flat::Marker(m.clone(), *s)),
+                MarkerContent::Shape(s) => f.item(Flat::Marker(m.clone(), *s)),
             }
         }
         f.add_children(tree, id);
+        let rtl = (b.style.unicode_bidi != UnicodeBidi::Plaintext).then_some(b.style.text.rtl);
+        let levels = if b.style.text.is_upright() {
+            None
+        } else if f.tabs.is_empty() {
+            bidi::levels(&f.text, rtl)
+        } else {
+            let mut text = f.text.clone();
+            f.tabs.iter().for_each(|t| text.replace_range(t.clone(), &"\t".repeat(t.len())));
+            bidi::levels(&text, rtl)
+        };
 
         let mut allowed = vec![false; f.text.len() + 1];
         break_opportunities(&f.text, &mut allowed);
@@ -251,7 +330,7 @@ impl Layouter<'_> {
         // The last piece of text and its final character, while the next one
         // can still be kerned against it.
         let mut previous: Option<(usize, BoxId, char)> = None;
-        let plain = |kind| Segment { kind, width: 0.0, space: 0.0, spaces: 0, breakable: false, hyphen: 0.0 };
+        let plain = |kind| Segment { kind, width: 0.0, space: 0.0, spaces: 0, breakable: false, hyphen: 0.0, level: 0, base: 0 };
         // The inline boxes around the current item.
         let mut around = vec![id];
         for (index, item) in f.items.iter().enumerate() {
@@ -272,6 +351,16 @@ impl Layouter<'_> {
             if !joins {
                 previous = None;
             }
+            // Things that are not text are as deep as what is around them.
+            let place = f.places[index];
+            let base = levels.as_ref().map_or(0, |l| l.1[place]);
+            let level = levels.as_ref().map_or(0, |(all, bases)| match item {
+                Flat::Atomic(_) => all[place],
+                Flat::Marker(..) | Flat::Break => base,
+                _ if place == 0 || place >= all.len() || bases[place - 1] != base || f.text.as_bytes()[place - 1] == b'\n' => base,
+                _ => all[place - 1].min(all[place]),
+            });
+            let plain = |kind| Segment { level, base, ..plain(kind) };
             match item.clone() {
                 Flat::Open(c) => out.push(plain(Kind::Open(c))),
                 Flat::Close(c) => out.push(plain(Kind::Close(c))),
@@ -311,9 +400,12 @@ impl Layouter<'_> {
                     };
                     let mut from = start;
                     for at in start + 1..=end {
-                        if at != end && !allowed[at] {
+                        let turns = levels.as_ref().is_some_and(|(l, _)| at != end && l[at] != l[at - 1]);
+                        if at != end && !allowed[at] && !turns {
                             continue;
                         }
+                        let level = levels.as_ref().map_or(0, |(l, _)| l[from]);
+                        let to = levels.as_ref().map(|_| level % 2 == 1);
                         let piece = &f.text[from..at];
                         let origin = &f.origin[from.min(f.origin.len())..];
                         from = at;
@@ -326,13 +418,13 @@ impl Layouter<'_> {
                             0.0
                         };
                         let spaces = (piece.len() - word.len()) as u32;
-                        let (mut shaped, space) = self.shape_piece(piece, word.len(), &s.text);
+                        let (mut shaped, space) = self.shape_piece(piece, word.len(), &s.text, to);
                         for g in &mut shaped.glyphs {
                             g.at = origin.get(g.at as usize).copied().unwrap_or(0);
                         }
                         if let (Some((i, b, last)), Some(first)) = (previous, piece.chars().next()) {
-                            if same_font(&tree.get(b).style.text, &s.text) {
-                                out[i].space += self.fonts.kerning(last, first, &s.text);
+                            if out[i].level == level && same_font(&tree.get(b).style.text, &s.text) {
+                                out[i].space += self.fonts.kerning(last, first, &s.text, to);
                             }
                         }
                         previous = piece.chars().last().map(|l| (out.len(), c, l));
@@ -342,6 +434,8 @@ impl Layouter<'_> {
                             spaces,
                             breakable,
                             hyphen,
+                            level,
+                            base,
                             kind: Kind::Text(c, Rc::new(shaped)),
                         });
                     }
@@ -371,7 +465,8 @@ impl Layouter<'_> {
             seen = Some(g.face);
             let m = self.fonts.face_metrics(g.face, s.font_size);
             let lh = m.normal_line_height();
-            let above = m.ascent + ((lh - m.ascent - m.descent) / 2.0).floor();
+            let ascent = if at.central { (m.ascent + m.descent) / 2.0 } else { m.ascent };
+            let above = ascent + ((lh - m.ascent - m.descent) / 2.0).floor();
             groups[at.group].include(at.baseline - above, at.baseline - above + lh);
         }
     }
@@ -384,7 +479,12 @@ impl Layouter<'_> {
         if let Kind::Text(b, t) = &mut s.kind {
             let hyphen = self.fonts.shape("\u{2010}", &self.tree.get(*b).style.text);
             let t = Rc::make_mut(t);
-            t.glyphs.extend(hyphen.glyphs.iter().map(|g| Glyph { x: g.x + t.width, ..*g }));
+            if s.level % 2 == 1 {
+                t.glyphs.iter_mut().for_each(|g| g.x += hyphen.width);
+                t.glyphs.splice(0..0, hyphen.glyphs.iter().copied());
+            } else {
+                t.glyphs.extend(hyphen.glyphs.iter().map(|g| Glyph { x: g.x + t.width, ..*g }));
+            }
             t.width += hyphen.width;
             s.width = t.width;
             s.hyphen = 0.0;
@@ -393,15 +493,15 @@ impl Layouter<'_> {
 
     /// Shapes a word with the spaces after it. Returns the word and the
     /// width of the spaces.
-    fn shape_piece(&mut self, piece: &str, word: usize, s: &TextStyle) -> (ShapedText, f32) {
-        let mut t = self.fonts.shape(piece, s);
+    fn shape_piece(&mut self, piece: &str, word: usize, s: &TextStyle, rtl: Option<bool>) -> (ShapedText, f32) {
+        let mut t = self.fonts.shape_run_to(piece, s, rtl);
         if word == piece.len() {
             return (t, 0.0);
         }
         let n = t.glyphs.iter().take_while(|g| (g.at as usize) < word).count();
         if t.glyphs[n..].iter().any(|g| (g.at as usize) < word) || n == t.glyphs.len() {
             // Right-to-left text, where the spaces come first.
-            let alone = self.fonts.shape(&piece[..word], s);
+            let alone = self.fonts.shape_run_to(&piece[..word], s, rtl);
             let space = t.width - alone.width;
             return (alone, space);
         }
@@ -451,7 +551,7 @@ impl Layouter<'_> {
             let (lo, hi) = match s.kind {
                 Kind::Open(b) | Kind::Close(b) => {
                     let e = self.edges(b, 0.0);
-                    let side = if matches!(s.kind, Kind::Open(_)) { LEFT } else { RIGHT };
+                    let side = self.side(b, matches!(s.kind, Kind::Open(_)));
                     let w = e.margin[side] + e.bp(side);
                     (w, w)
                 }
@@ -517,12 +617,12 @@ impl Layouter<'_> {
                 let Some(s) = segs.get(i) else { break i };
                 match s.kind {
                     Kind::Open(b) => {
-                        let e = self.edges(b, cw);
-                        x += e.margin[LEFT] + e.bp(LEFT);
+                        let (e, side) = (self.edges(b, cw), self.side(b, true));
+                        x += e.margin[side] + e.bp(side);
                     }
                     Kind::Close(b) => {
-                        let e = self.edges(b, cw);
-                        x += e.margin[RIGHT] + e.bp(RIGHT);
+                        let (e, side) = (self.edges(b, cw), self.side(b, false));
+                        x += e.margin[side] + e.bp(side);
                         if last_break == Some(i) {
                             last_break = Some(i + 1);
                         }
@@ -538,7 +638,8 @@ impl Layouter<'_> {
                         if i >= placed_floats {
                             placed_floats = i + 1;
                             let w = self.intrinsic_float_width(b, cw);
-                            if content && x + w > band.1 - band.0 {
+                            let hanging = segs[pos..i].iter().rev().find(|s| matches!(s.kind, Kind::Text(..) | Kind::Atomic(_))).map_or(0.0, |s| s.space);
+                            if content && x - hanging + w > band.1 - band.0 {
                                 deferred.push(b);
                             } else {
                                 let f = self.layout_float(b, cw, ch, flow, y);
@@ -573,15 +674,21 @@ impl Layouter<'_> {
                                 }
                             }
                             if let Kind::Text(b, t) = &s.kind {
+                                let to_left = s.level % 2 == 1;
                                 let s = self.style(*b);
                                 if s.text.overflow_wrap != OverflowWrap::Normal && wraps(s) {
                                     // A glyph fits if the next one starts inside.
-                                    let mut n = t.glyphs.iter().skip(1).take_while(|g| x + g.x <= avail).count();
+                                    let mut n = if to_left {
+                                        t.glyphs.iter().rev().take_while(|g| x + t.width - g.x <= avail).count().min(t.glyphs.len() - 1)
+                                    } else {
+                                        t.glyphs.iter().skip(1).take_while(|g| x + g.x <= avail).count()
+                                    };
                                     if n == 0 && !content {
                                         n = 1;
                                     }
                                     // Combined characters stay in one piece.
-                                    let joined = |n: usize| t.glyphs.get(n).is_some_and(|g| g.at == t.glyphs[n - 1].at);
+                                    let nth = |n: usize| if to_left { t.glyphs.iter().nth_back(n) } else { t.glyphs.get(n) };
+                                    let joined = |n: usize| nth(n).is_some_and(|g| nth(n - 1).is_some_and(|h| g.at == h.at));
                                     while n > 0 && joined(n) {
                                         n += 1;
                                     }
@@ -714,7 +821,7 @@ impl Layouter<'_> {
     }
 
     fn level(&mut self, s: &ComputedStyle, group: usize, baseline: f32) -> (Level, f32, f32) {
-        let m = self.fonts.metrics(&s.text);
+        let m = self.line_metrics(&s.text);
         let lh = self.line_height(s);
         // Whole-pixel leading keeps baselines crisp.
         let above = m.ascent + ((lh - m.ascent - m.descent) / 2.0).floor();
@@ -727,6 +834,8 @@ impl Layouter<'_> {
             descent: m.descent,
             x_height: m.x_height,
             font_size: s.text.font_size,
+            central: s.text.is_central(),
+            over: if s.text.is_flipped() { BOTTOM } else { TOP },
         };
         (l, baseline - above, baseline - above + lh)
     }
@@ -735,14 +844,14 @@ impl Layouter<'_> {
     fn open_level(&mut self, id: BoxId, parent: Level, groups: &mut Vec<Group>) -> Level {
         let s = self.style(id);
         let (mut group, mut baseline) = (parent.group, parent.baseline);
-        let m = self.fonts.metrics(&s.text);
         match &s.vertical_align {
             VerticalAlign::Baseline => {}
             VerticalAlign::Sub => baseline += parent.font_size / 5.0 + 1.0,
             VerticalAlign::Super => baseline -= parent.font_size / 3.0 + 1.0,
             VerticalAlign::Length(l) => baseline -= l.resolve(self.line_height(s)),
-            VerticalAlign::TextTop => baseline += m.ascent - parent.ascent,
-            VerticalAlign::TextBottom => baseline += parent.descent - m.descent,
+            // The box is as tall as its line height.
+            VerticalAlign::TextTop => baseline += self.level(s, group, 0.0).0.above - parent.ascent,
+            VerticalAlign::TextBottom => baseline += parent.descent - self.level(s, group, 0.0).0.below,
             VerticalAlign::Middle => {
                 let (l, ..) = self.level(s, group, 0.0);
                 baseline += middle_shift(l.above, l.below, &parent);
@@ -768,23 +877,24 @@ impl Layouter<'_> {
         let s = &b.style;
         let e = self.edges(id, cw);
         let h = f.h + e.margin_v();
+        let from_over = |b: Option<f32>| if p.over == TOP { b } else { b.map(|b| f.h - b) };
         // Boxes without text, and those that clip, sit on the baseline.
         let ascent = match b.kind {
             BoxKind::Replaced(_) => None,
-            BoxKind::Flex | BoxKind::Grid | BoxKind::Table => f.first_baseline,
+            BoxKind::Flex | BoxKind::Grid | BoxKind::Table => from_over(f.first_baseline),
             _ if matches!(s.appearance, Appearance::Checkbox | Appearance::Radio) => {
                 // The bottom border edge, whatever the margin.
-                return self.place_at(p, s, h, f.h + e.margin[TOP], groups);
+                return self.place_at(p, s, h, f.h + e.margin[p.over], groups);
             }
             _ if s.is_scroll_container() && !b.center_content => None,
             _ if b.center_content && f.last_baseline.is_none() && s.text.white_space == WhiteSpace::Pre => {
                 // Empty text fields align as though they contained text.
-                let m = self.fonts.metrics(&s.text);
+                let m = self.line_metrics(&s.text);
                 Some((f.h - m.ascent - m.descent) / 2.0 + m.ascent)
             }
-            _ => f.last_baseline,
+            _ => from_over(f.last_baseline),
         }
-        .map_or(h, |a| a + e.margin[TOP]);
+        .map_or(if p.central { h / 2.0 } else { h }, |a| a + e.margin[p.over]);
         self.place_at(p, s, h, ascent, groups)
     }
 
@@ -820,6 +930,23 @@ impl Layouter<'_> {
         out: &mut Contents,
     ) -> f32 {
         let LineSpace { cw, ch, y, .. } = space;
+        // Preserved spaces at the end of a line go the way of the paragraph,
+        // so they may have to be apart from the word before them.
+        let apart = line.iter().rposition(|s| matches!(s.kind, Kind::Text(..) | Kind::Atomic(_))).filter(|&i| {
+            let s = &line[i];
+            s.space > 0.0 && s.width > 0.0 && s.level != s.base && matches!(s.kind, Kind::Text(b, _) if preserves_space(self.style(b)))
+        });
+        let split_line;
+        let line = if let Some(i) = apart {
+            let s = &line[i];
+            let Kind::Text(b, _) = s.kind else { unreachable!("it has text") };
+            let word = Segment { space: 0.0, spaces: 0, ..s.clone() };
+            let spaces = Segment { width: 0.0, level: s.base, kind: Kind::Text(b, Rc::default()), ..*s };
+            split_line = [&line[..i], &[word, spaces], &line[i + 1..]].concat();
+            &split_line[..]
+        } else {
+            line
+        };
         let style = &self.tree.get(id).style;
 
         // Pass 1: widths and vertical extents.
@@ -832,10 +959,18 @@ impl Layouter<'_> {
             let l = self.open_level(b, levels[levels.len() - 1], &mut groups);
             levels.push(l);
         }
-        let continuing = levels.clone();
         // Group and offset of each segment: a baseline, or an atomic's top.
         let mut at: Vec<(usize, f32)> = Vec::with_capacity(line.len());
-        let last = line.iter().rposition(|s| matches!(s.kind, Kind::Text(..) | Kind::Atomic(_)));
+        // What comes after it are only spaces that hang.
+        let last = line.iter().rposition(|s| match &s.kind {
+            Kind::Text(b, _) => s.width > 0.0 || s.spaces == 0 || preserves_space(self.style(*b)),
+            Kind::Atomic(_) => true,
+            _ => false,
+        });
+        let hangs = |i: usize| last.is_none_or(|l| i >= l);
+        let base = line.first().map_or(style.text.rtl as u8, |s| s.base);
+        let rtl = if style.unicode_bidi == UnicodeBidi::Plaintext { base % 2 == 1 } else { style.text.rtl };
+        let mut boxes: Vec<(BoxId, Level)> = open.iter().copied().zip(levels[1..].iter().copied()).collect();
         let mut empty = true;
         let mut used = space.indent;
         let mut gaps = 0;
@@ -847,31 +982,32 @@ impl Layouter<'_> {
             }
             match &s.kind {
                 Kind::Open(b) => {
-                    let e = self.edges(*b, cw);
-                    let w = e.margin[LEFT] + e.bp(LEFT);
+                    let (e, side) = (self.edges(*b, cw), self.side(*b, true));
+                    let w = e.margin[side] + e.bp(side);
                     used += w;
                     empty &= w == 0.0;
                     let l = self.open_level(*b, cur, &mut groups);
                     levels.push(l);
+                    boxes.push((*b, l));
                     here = (l.group, l.baseline);
                 }
                 Kind::Close(b) => {
-                    let e = self.edges(*b, cw);
-                    let w = e.margin[RIGHT] + e.bp(RIGHT);
+                    let (e, side) = (self.edges(*b, cw), self.side(*b, false));
+                    let w = e.margin[side] + e.bp(side);
                     used += w;
                     empty &= w == 0.0;
                     levels.pop();
                 }
                 Kind::Text(..) | Kind::Marker(..) => {
                     empty = false;
-                    if self.quirks && (s.width > 0.0 || Some(i) != last) {
+                    if self.quirks && (s.width > 0.0 || !hangs(i)) {
                         self.include_strut(cur, &mut groups);
                     }
                     if let Kind::Text(b, t) = &s.kind {
                         self.include_fallbacks(*b, t, cur, &mut groups);
                     }
                     used += s.width;
-                    if Some(i) != last {
+                    if !hangs(i) {
                         used += s.space;
                         gaps += s.spaces;
                     }
@@ -915,73 +1051,81 @@ impl Layouter<'_> {
             })
             .collect();
 
+        // Spaces that are preserved hang, too, if lines may wrap after them.
+        let mut hanging = 0.0;
+        for (i, s) in line.iter().enumerate().rev() {
+            match &s.kind {
+                Kind::Text(b, _) if self.style(*b).text.white_space == WhiteSpace::PreWrap => {
+                    hanging += s.space;
+                    used -= if hangs(i) { 0.0 } else { s.space };
+                    if s.width > 0.0 {
+                        break;
+                    }
+                }
+                Kind::Open(_) | Kind::Close(_) | Kind::Abs(_) | Kind::Float(_) => {}
+                _ => break,
+            }
+        }
+
         // Horizontal alignment.
         let free = space.width - unit_up(used);
-        let mut x = space.x + space.indent;
+        let mut x = space.x + if rtl { 0.0 } else { space.indent };
         let mut gap_extra = 0.0;
+        // What does not fit goes over the end.
+        let past = if rtl { free.min(0.0) } else { 0.0 };
+        x += past;
         match style.text.text_align {
             TextAlign::Center | TextAlign::BlockCenter => x += unit(free.max(0.0) / 2.0),
             TextAlign::Right | TextAlign::BlockRight => x += free.max(0.0),
             TextAlign::Justify if space.justify && gaps > 0 => gap_extra = free.max(0.0) / gaps as f32,
-            TextAlign::Start | TextAlign::Justify if style.text.rtl => x += free.max(0.0),
+            TextAlign::End if !rtl => x += free.max(0.0),
+            TextAlign::Start | TextAlign::Justify if rtl => x += free.max(0.0),
             _ => {}
         }
+        x -= if rtl { hanging } else { 0.0 };
         let overflows = style.text_overflow_ellipsis && style.clips() && free < -0.05;
         let ellipsis = (space.clamped || overflows).then(|| {
             let dots = self.fonts.shape("\u{2026}", &style.text);
-            (space.x + space.width - dots.width, dots)
+            (if rtl { space.x + dots.width } else { space.x + space.width - dots.width }, dots)
         });
-        let mut truncated = false;
+        let (mut truncated, mut dotted) = (false, false);
 
+        let placed = out.children.len();
         // Pass 2: fragments, nested like the inline boxes they come from.
         let mut stack: Vec<OpenBox> = Vec::new();
-        for (&b, l) in open.iter().zip(&continuing[1..]) {
-            let mut f = self.start_inline(b, *l, offsets[l.group], x, cw, false);
-            if empty {
-                f.fragment.h = 0.0;
-            }
-            stack.push(f);
-        }
-        for (i, s) in line.iter().enumerate() {
-            let (group, v) = at[i];
-            let v = v + offsets[group];
-            match &s.kind {
-                Kind::Open(b) => {
-                    let e = self.edges(*b, cw);
-                    let m = self.fonts.metrics(&self.style(*b).text);
-                    let l = Level {
-                        group,
-                        baseline: v - offsets[group],
-                        above: 0.0,
-                        below: 0.0,
-                        ascent: m.ascent,
-                        descent: m.descent,
-                        x_height: m.x_height,
-                        font_size: 0.0,
-                    };
-                    x += e.margin[LEFT];
-                    let mut f = self.start_inline(*b, l, offsets[group], x, cw, true);
+        for step in self.steps(line, open, base) {
+            let i = match step {
+                Step::Open(b, edge) => {
+                    let Some((_, l)) = boxes.iter().find(|x| x.0 == b) else { continue };
+                    let e = self.edges(b, cw);
+                    x += if edge { e.margin[LEFT] } else { 0.0 };
+                    let mut f = self.start_inline(b, *l, offsets[l.group], x, cw, edge);
                     if empty {
                         // Nothing on the line has any size.
                         f.fragment.h = 0.0;
                     }
-                    x += e.bp(LEFT);
+                    x += if edge { e.bp(LEFT) } else { 0.0 };
                     stack.push(f);
-                    open.push(*b);
+                    continue;
                 }
-                Kind::Close(_) => {
-                    open.pop();
+                Step::Close(edge) => {
                     if let Some(f) = stack.pop() {
-                        x += f.edges.bp(RIGHT);
-                        let after = x + f.edges.margin[RIGHT];
-                        self.end_inline(f, x, true, &mut stack, out, cw, ch);
+                        x += if edge { f.edges.bp(RIGHT) } else { 0.0 };
+                        let after = x + if edge { f.edges.margin[RIGHT] } else { 0.0 };
+                        self.end_inline(f, x, edge, &mut stack, out, cw, ch);
                         x = after;
                     }
+                    continue;
                 }
+                Step::Item(i) => i,
+            };
+            let s = &line[i];
+            let (group, v) = at[i];
+            let v = v + offsets[group];
+            match &s.kind {
                 Kind::Text(b, shaped) => {
                     // Preserved spaces at the end of a line hang.
-                    let hangs = Some(i) == last && !preserves_space(self.style(*b));
-                    let trailing = if hangs { 0.0 } else { s.space + gap_extra * s.spaces as f32 };
+                    let trailing = if hangs(i) && !preserves_space(self.style(*b)) { 0.0 } else { s.space + gap_extra * s.spaces as f32 };
                     let mut w = s.width + trailing;
                     if !matches!(line.get(i + 1), Some(Segment { kind: Kind::Text(next, _), .. }) if next == b) {
                         w = unit_up(x + w) - x;
@@ -989,8 +1133,25 @@ impl Layouter<'_> {
                     if !truncated {
                         let mut shaped = shaped.clone();
                         let mut width = w;
+                        let to_left = s.level % 2 == 1;
+                        if to_left && trailing != 0.0 {
+                            Rc::make_mut(&mut shaped).glyphs.iter_mut().for_each(|g| g.x += trailing);
+                        }
                         if let Some((limit, dots)) = &ellipsis {
-                            if x + s.width > *limit {
+                            if rtl {
+                                // The line goes on past the left side.
+                                if x + w <= *limit && !space.clamped {
+                                    x += w;
+                                    continue;
+                                }
+                                if !dotted {
+                                    dotted = true;
+                                    let t = Rc::make_mut(&mut shaped);
+                                    t.glyphs.retain(|g| x + g.x >= *limit);
+                                    let from = t.glyphs.first().map_or(w, |g| g.x) - dots.width;
+                                    t.glyphs.splice(0..0, dots.glyphs.iter().map(|g| Glyph { x: g.x + from, ..*g }));
+                                }
+                            } else if x + s.width > *limit {
                                 truncated = true;
                                 let t = Rc::make_mut(&mut shaped);
                                 let ends: Vec<f32> =
@@ -1006,7 +1167,7 @@ impl Layouter<'_> {
                                 width = s.width + dots.width;
                             }
                         }
-                        self.push_text(*b, &shaped, x, v, width, &mut stack, out);
+                        self.push_text(*b, &shaped, to_left, x, v, width, &mut stack, out);
                     }
                     x += w;
                 }
@@ -1022,7 +1183,7 @@ impl Layouter<'_> {
                     let e = self.edges(*b, cw);
                     if let Some(mut f) = atoms.remove(&(first_index + i)) {
                         f.x = x + e.margin[LEFT];
-                        f.y = v + e.margin[TOP];
+                        f.y = v + e.margin[root.over];
                         x += f.w + e.margin_h();
                         if !truncated {
                             attach(f, &mut stack, out, cw, ch);
@@ -1033,27 +1194,141 @@ impl Layouter<'_> {
                     let inline = self.style(*b).static_inline;
                     // Block-level boxes would have started below this line.
                     let p = if inline || height == 0.0 {
-                        Pending { id: *b, x, y, area: None, spot: None }
+                        Pending { x, ..Pending::at_start(*b, cw, y, rtl) }
                     } else {
-                        Pending { id: *b, x: 0.0, y: y + height, area: None, spot: None }
+                        Pending::at_start(*b, cw, y + height, rtl)
                     };
                     match stack.last_mut() {
                         Some(o) => o.fragment.pending.push(p),
                         None => out.pending.push(p),
                     }
                 }
-                Kind::Float(_) | Kind::Break => {}
+                _ => {}
             }
         }
-        while let Some(f) = stack.pop() {
-            self.end_inline(f, x, false, &mut stack, out, cw, ch);
+        for s in line {
+            match s.kind {
+                Kind::Open(b) => open.push(b),
+                Kind::Close(_) => drop(open.pop()),
+                _ => {}
+            }
+        }
+        let mut baseline = y - line_top;
+        if root.over == BOTTOM {
+            baseline = 2.0 * y + height - baseline;
+            mirror(&mut out.children[placed..], 2.0 * y + height, cw, ch);
         }
         if height > 0.0 {
-            let baseline = y - line_top;
             out.first_baseline.get_or_insert(baseline);
             out.last_baseline = Some(baseline);
         }
         height
+    }
+
+    /// The side of an inline box on which its text starts or ends.
+    fn side(&self, id: BoxId, start: bool) -> usize {
+        if self.style(id).text.rtl == start { RIGHT } else { LEFT }
+    }
+
+    /// What there is on a line from left to right, where the boxes in `open`
+    /// go on from the line before.
+    fn steps(&self, line: &[Segment], open: &[BoxId], base: u8) -> Vec<Step> {
+        let mut out = Vec::new();
+        let rtl = |b: &BoxId| self.style(*b).text.rtl;
+        let turns = |s: &Segment| s.level > 0 || matches!(&s.kind, Kind::Open(b) if rtl(b));
+        if !line.iter().any(turns) && !open.iter().any(rtl) {
+            out.extend(open.iter().map(|&b| Step::Open(b, false)));
+            let mut depth = open.len();
+            for (i, s) in line.iter().enumerate() {
+                out.push(match s.kind {
+                    Kind::Open(b) => Step::Open(b, true),
+                    Kind::Close(_) => Step::Close(true),
+                    _ => Step::Item(i),
+                });
+                depth = match s.kind {
+                    Kind::Open(_) => depth + 1,
+                    Kind::Close(_) => depth.saturating_sub(1),
+                    _ => depth,
+                };
+            }
+            out.extend((0..depth).map(|_| Step::Close(false)));
+            return out;
+        }
+
+        // Each piece with the boxes that it is in. Those without any contents
+        // are pieces of their own.
+        struct Piece {
+            item: Option<usize>,
+            level: u8,
+            path: Vec<BoxId>,
+        }
+        let mut pieces: Vec<Piece> = Vec::new();
+        let mut path = open.to_vec();
+        // For each box whether it starts and ends here.
+        let mut edges: Vec<(BoxId, bool, bool)> = open.iter().map(|&b| (b, false, false)).collect();
+        for (i, s) in line.iter().enumerate() {
+            match s.kind {
+                Kind::Open(b) => {
+                    path.push(b);
+                    edges.push((b, true, false));
+                }
+                Kind::Close(b) => {
+                    if !pieces.iter().any(|p| p.path.contains(&b)) {
+                        pieces.push(Piece { item: None, level: s.level, path: path.clone() });
+                    }
+                    path.pop();
+                    edges.iter_mut().filter(|e| e.0 == b).for_each(|e| e.2 = true);
+                }
+                Kind::Float(_) | Kind::Break => {}
+                _ => pieces.push(Piece { item: Some(i), level: s.level, path: path.clone() }),
+            }
+        }
+        if path.last().is_some_and(|b| !pieces.iter().any(|p| p.path.contains(b))) {
+            pieces.push(Piece { item: None, level: base, path });
+        }
+        // Spaces at the end of a line are as deep as the paragraph.
+        for p in pieces.iter_mut().rev() {
+            match p.item.map(|i| &line[i]) {
+                Some(Segment { kind: Kind::Text(..), width, spaces, .. }) if *spaces > 0 && *width == 0.0 => p.level = base,
+                None | Some(Segment { kind: Kind::Abs(_), .. }) => {}
+                _ => break,
+            }
+        }
+
+        let levels: Vec<u8> = pieces.iter().map(|p| p.level).collect();
+        let mut now: Vec<BoxId> = Vec::new();
+        for i in bidi::order(&levels) {
+            let p = &pieces[i];
+            let shared = now.iter().zip(&p.path).take_while(|(a, b)| a == b).count();
+            out.extend((shared..now.len()).map(|_| Step::Close(false)));
+            out.extend(p.path[shared..].iter().map(|&b| Step::Open(b, false)));
+            now.clone_from(&p.path);
+            out.extend(p.item.map(Step::Item));
+        }
+        out.extend(now.iter().map(|_| Step::Close(false)));
+        // The first piece of a box has its left edge, the last the right one.
+        let mut pairs: Vec<(BoxId, usize, usize)> = Vec::new();
+        let mut stack = Vec::new();
+        for (i, s) in out.iter().enumerate() {
+            match s {
+                Step::Open(b, _) => stack.push((*b, i)),
+                Step::Close(_) => {
+                    let Some((b, from)) = stack.pop() else { continue };
+                    match pairs.iter_mut().find(|p| p.0 == b) {
+                        Some(p) => (p.1, p.2) = (p.1.min(from), p.2.max(i)),
+                        None => pairs.push((b, from, i)),
+                    }
+                }
+                Step::Item(_) => {}
+            }
+        }
+        for (b, from, to) in pairs {
+            let (_, start, end) = edges.iter().find(|e| e.0 == b).copied().unwrap_or((b, true, true));
+            let (left, right) = if rtl(&b) { (end, start) } else { (start, end) };
+            out[from] = Step::Open(b, left);
+            out[to] = Step::Close(right);
+        }
+        out
     }
 
     fn start_inline(&mut self, id: BoxId, l: Level, offset: f32, x: f32, cw: f32, left: bool) -> OpenBox {
@@ -1061,7 +1336,7 @@ impl Layouter<'_> {
         let e = self.edges(id, cw);
         let mut f = Fragment::new(b.style.clone(), b.node, 0.0, l.ascent + l.descent + e.bp_v());
         f.x = x;
-        f.y = l.baseline + offset - l.ascent - e.bp(TOP);
+        f.y = l.baseline + offset - l.ascent - e.bp(l.over);
         f.kind = FragmentKind::Inline { left, right: false, beside: [0.0; 2] };
         OpenBox { id, fragment: f, edges: e }
     }
@@ -1105,6 +1380,7 @@ impl Layouter<'_> {
         &mut self,
         id: BoxId,
         shaped: &ShapedText,
+        rtl: bool,
         x: f32,
         baseline: f32,
         width: f32,
@@ -1124,12 +1400,16 @@ impl Layouter<'_> {
             Some(o) => &mut o.fragment.children,
             None => &mut out.children,
         };
-        let m = self.fonts.metrics(&b.style.text);
+        let m = self.line_metrics(&b.style.text);
         // Join text from the same source so that a line has few fragments.
         if let Some(prev) = siblings.last_mut() {
             let adjoins = Rc::ptr_eq(&prev.style, &b.style)
                 && (prev.x + prev.w - x).abs() < 0.01
-                && (prev.y + m.ascent - baseline).abs() < 0.01;
+                && (prev.y + m.ascent - baseline).abs() < 0.01
+                && matches!(&prev.kind, FragmentKind::Text(run) if {
+                    let (a, b) = (run.glyphs.last().map(|g| g.at), shaped.glyphs.first().map(|g| g.at));
+                    run.rtl == rtl && a.zip(b).is_none_or(|(a, b)| if rtl { b <= a } else { a <= b })
+                });
             if let (true, FragmentKind::Text(run)) = (adjoins, &mut prev.kind) {
                 let dx = x - prev.x;
                 run.glyphs.extend(shaped.glyphs.iter().map(|g| Glyph { x: g.x + dx, ..*g }));
@@ -1142,8 +1422,9 @@ impl Layouter<'_> {
         f.y = baseline - m.ascent;
         f.kind = FragmentKind::Text(TextRun {
             glyphs: shaped.glyphs.clone(),
+            rtl,
             font_size: b.style.text.font_size,
-            baseline: m.ascent,
+            baseline: self.fonts.metrics(&b.style.text).ascent,
             decorations,
         });
         siblings.push(f);
@@ -1177,6 +1458,22 @@ fn attach(mut f: Fragment, stack: &mut [OpenBox], out: &mut Contents, cw: f32, c
     };
     list.extend(pending);
     children.push(f);
+}
+
+/// Turns boxes on a line upside down, where the top of the text is on the side
+/// where blocks end. `ends` is the sum of the edges of what they are in.
+fn mirror(boxes: &mut [Fragment], ends: f32, cw: f32, ch: Option<f32>) {
+    for f in boxes {
+        f.y = ends - f.y - f.h;
+        if f.style.position == Position::Relative {
+            // The offset goes the same way as before.
+            f.y += 2.0 * relative_offset(&f.style, cw, ch).1;
+        }
+        if matches!(f.kind, FragmentKind::Inline { .. }) {
+            let h = f.h;
+            mirror(&mut f.children, h, cw, ch);
+        }
+    }
 }
 
 /// How far `vertical-align: middle` moves a box, given the parts of it above
@@ -1280,13 +1577,23 @@ fn split(segs: &mut Rc<Vec<Segment>>, i: usize, n: usize) {
     let s = segs[i].clone();
     let Kind::Text(id, t) = &s.kind else { return };
     let n = n.min(t.glyphs.len());
+    if s.level % 2 == 1 {
+        // The first ones are on the right.
+        let n = t.glyphs.len() - n;
+        let at = t.glyphs.get(n).map_or(t.width, |g| g.x);
+        let head = ShapedText { glyphs: t.glyphs[n..].iter().map(|g| Glyph { x: g.x - at, ..*g }).collect(), width: t.width - at };
+        let tail = ShapedText { glyphs: t.glyphs[..n].to_vec(), width: at };
+        segs[i] = Segment { width: head.width, space: 0.0, spaces: 0, breakable: true, hyphen: 0.0, kind: Kind::Text(*id, Rc::new(head)), ..s };
+        segs.insert(i + 1, Segment { width: at, kind: Kind::Text(*id, Rc::new(tail)), ..s });
+        return;
+    }
     let at = t.glyphs.get(n).map_or(t.width, |g| g.x);
     let head = ShapedText { glyphs: t.glyphs[..n].to_vec(), width: at };
     let tail = ShapedText {
         glyphs: t.glyphs[n..].iter().map(|g| Glyph { x: g.x - at, ..*g }).collect(),
         width: t.width - at,
     };
-    segs[i] = Segment { width: at, space: 0.0, spaces: 0, breakable: true, hyphen: 0.0, kind: Kind::Text(*id, Rc::new(head)) };
+    segs[i] = Segment { width: at, space: 0.0, spaces: 0, breakable: true, hyphen: 0.0, kind: Kind::Text(*id, Rc::new(head)), ..s };
     segs.insert(i + 1, Segment { width: tail.width, kind: Kind::Text(*id, Rc::new(tail)), ..s });
 }
 

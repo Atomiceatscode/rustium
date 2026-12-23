@@ -91,13 +91,16 @@ keywords! {
     Attachment { Scroll = "scroll", Fixed = "fixed", Local = "local" }
     Position { Static = "static", Relative = "relative", Absolute = "absolute", Fixed = "fixed",
                Sticky = "sticky" | "-webkit-sticky" }
-    Float { None = "none", Left = "left" | "inline-start", Right = "right" | "inline-end" }
+    Float { None = "none", Left = "left", Right = "right", Start = "inline-start", End = "inline-end" }
+    WritingMode { HorizontalTb = "horizontal-tb" | "lr" | "lr-tb" | "rl" | "rl-tb", VerticalRl = "vertical-rl" | "tb" | "tb-rl",
+                  VerticalLr = "vertical-lr" | "tb-lr", SidewaysRl = "sideways-rl", SidewaysLr = "sideways-lr" }
+    TextOrientation { Mixed = "mixed", Upright = "upright", Sideways = "sideways" | "sideways-right" }
     ScrollbarWidth { Auto = "auto", Thin = "thin", None = "none" }
-    Clear { None = "none", Left = "left" | "inline-start", Right = "right" | "inline-end", Both = "both" }
+    Clear { None = "none", Left = "left", Right = "right", Start = "inline-start", End = "inline-end", Both = "both" }
     Overflow { Visible = "visible", Hidden = "hidden", Clip = "clip", Scroll = "scroll", Auto = "auto" | "overlay" }
     BorderStyle { None = "none", Hidden = "hidden", Solid = "solid", Dashed = "dashed", Dotted = "dotted",
                   Double = "double", Groove = "groove", Ridge = "ridge", Inset = "inset", Outset = "outset" }
-    TextAlign { Start = "start", Left = "left", Right = "right" | "end", Center = "center", Justify = "justify",
+    TextAlign { Start = "start", Left = "left", Right = "right", End = "end", Center = "center", Justify = "justify",
                 BlockCenter = "-webkit-center" | "-moz-center", BlockRight = "-webkit-right" }
     TextTransform { None = "none", Uppercase = "uppercase", Lowercase = "lowercase", Capitalize = "capitalize" }
     WhiteSpace { Normal = "normal", Pre = "pre", Nowrap = "nowrap", PreWrap = "pre-wrap", PreLine = "pre-line",
@@ -421,6 +424,8 @@ pub struct TextStyle {
     pub balance: bool,
     pub tab_size: f32,
     pub rtl: bool,
+    pub writing_mode: WritingMode,
+    pub text_orientation: TextOrientation,
     pub letter_spacing: f32,
     pub word_spacing: f32,
     pub shadow: Rc<[Shadow]>,
@@ -715,6 +720,9 @@ pub struct ComputedStyle {
     pub grid_placement: [GridLine; 4],
     /// Properties that do not inherit and have no field here.
     pub raw: crate::raw::Raw,
+    /// How the frame that the sides, widths and heights are about sits on the
+    /// page. Only layout has other ones than the page itself.
+    pub turn: crate::flow::Turn,
 }
 
 impl Default for TextStyle {
@@ -739,6 +747,8 @@ impl Default for TextStyle {
             balance: false,
             tab_size: 8.0,
             rtl: false,
+            writing_mode: WritingMode::HorizontalTb,
+            text_orientation: TextOrientation::Mixed,
             letter_spacing: 0.0,
             word_spacing: 0.0,
             shadow: Rc::new([]),
@@ -859,6 +869,7 @@ impl Default for ComputedStyle {
             grid_areas: Rc::new([]),
             grid_placement: [LINE; 4],
             raw: Rc::default(),
+            turn: Default::default(),
         }
     }
 }

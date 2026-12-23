@@ -68,11 +68,6 @@ pub struct Containment {
 }
 
 impl ComputedStyle {
-    /// Whether the text runs from top to bottom.
-    fn is_vertical(&self) -> bool {
-        self.raw("writing-mode").is_some_and(|v| v.iter().any(|t| !t.is_ident("horizontal-tb")))
-    }
-
     /// The axes along which this is a container for queries of sizes.
     pub fn container_axes(&self) -> Axes {
         let Some(v) = self.raw("container-type") else { return Axes::default() };
@@ -106,6 +101,9 @@ impl ComputedStyle {
                 _ => {}
             }
         }
+        if self.turn.swap {
+            (c.width, c.height) = (c.height, c.width);
+        }
         // Tables always have the size of their contents.
         if self.display.is_table() || self.display.is_table_part() {
             (c.width, c.height) = (false, false);
@@ -115,12 +113,7 @@ impl ComputedStyle {
 
     /// The size that stands in for that of the contents.
     pub fn contained_size(&self, width: bool) -> f32 {
-        let names = if width {
-            ["contain-intrinsic-width", "contain-intrinsic-inline-size"]
-        } else {
-            ["contain-intrinsic-height", "contain-intrinsic-block-size"]
-        };
-        let v = names.iter().find_map(|n| self.raw(n));
+        let v = self.raw(if width { "contain-intrinsic-width" } else { "contain-intrinsic-height" });
         let px = |t: &Token| if let Token::Dimension(v, _) = t { Some(*v) } else { None };
         v.and_then(|v| v.iter().find_map(px)).unwrap_or(0.0)
     }

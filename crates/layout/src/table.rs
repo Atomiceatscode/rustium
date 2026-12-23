@@ -201,6 +201,15 @@ impl BoxTree {
             g.groups.push((k, start..g.rows.len()));
         }
         g.cols = g.cells.iter().map(|c| c.col + c.cols).max().unwrap_or(0).max(column);
+        if self.get(id).style.text.rtl {
+            // The first column is on the right.
+            for c in &mut g.cells {
+                c.col = g.cols - c.col - c.cols;
+            }
+            for c in &mut g.columns {
+                c.cols = g.cols - c.cols.end..g.cols - c.cols.start;
+            }
+        }
         g
     }
 
@@ -563,8 +572,26 @@ impl Layouter<'_> {
         for (c, mut f) in g.cells.iter().zip(frags) {
             let last = c.row + c.rows - 1;
             let h = ys[last] + heights[last] - ys[c.row];
+            let turned = self.change(c.id).filter(|t| t.1.swap);
+            if let Some((inner, t)) = turned {
+                // Now that its lines have a length, they are laid out for that,
+                // and what is left is beside them.
+                let across = span_width(c);
+                f = self.layout(c.id, Constraint { height: Some(h), cbh: Some(h), ..Constraint::new(across, None, Width::Exact(across)) });
+                let alone = Constraint { auto_height: true, ..Constraint::new(h, None, Width::Exact(h)) };
+                let free = (across - self.measure(inner, alone).h).max(0.0);
+                let shift = match self.style(c.id).vertical_align {
+                    VerticalAlign::Middle => free / 2.0,
+                    VerticalAlign::Bottom => free,
+                    _ => 0.0,
+                };
+                let shift = if t.flip_x { -shift } else { shift };
+                f.children.iter_mut().for_each(|k| k.x += shift);
+                f.pending.iter_mut().for_each(|p| p.x += shift);
+            }
             let free = (h - f.h).max(0.0);
             let shift = match &self.style(c.id).vertical_align {
+                _ if turned.is_some() => 0.0,
                 VerticalAlign::Middle => free / 2.0,
                 VerticalAlign::Bottom => free,
                 VerticalAlign::Baseline => ascents[c.row] - f.first_baseline.unwrap_or(ascents[c.row]),
@@ -587,7 +614,7 @@ impl Layouter<'_> {
                 let end = starts.last().zip(sizes.last()).map(|(a, b)| a + b);
                 starts.iter().copied().chain(end).collect::<Vec<f32>>()
             };
-            collapsed_fragments(t, &at(&xs, &widths), &at(&ys, &heights), &mut out.children);
+            collapsed_fragments(t, self.tree.get(id).frame, &at(&xs, &widths), &at(&ys, &heights), &mut out.children);
         }
 
         let h = h.map(|h| h.max(out.height + e.bp_v()));
@@ -613,7 +640,7 @@ impl Layouter<'_> {
             f.first_baseline = f.first_baseline.map(|b| b + top);
             f.last_baseline = f.last_baseline.map(|b| b + top);
             f.h += top;
-            f.box_top = top;
+            f.outside[TOP] = top;
             let end = f.h;
             for (below, mut k) in placed {
                 if below {
@@ -623,7 +650,7 @@ impl Layouter<'_> {
                 f.pending.extend(p);
             }
             f.h += bottom;
-            f.box_bottom = bottom;
+            f.outside[BOTTOM] = bottom;
         }
         f
     }
@@ -631,9 +658,9 @@ impl Layouter<'_> {
 
 /// Boxes that draw the winning borders of a collapsed table, centred on the
 /// grid lines at `xs` and `ys`. Equal neighbours are joined.
-fn collapsed_fragments(t: &Collapsed, xs: &[f32], ys: &[f32], out: &mut Vec<Fragment>) {
+fn collapsed_fragments(t: &Collapsed, turn: Turn, xs: &[f32], ys: &[f32], out: &mut Vec<Fragment>) {
     let mut line = |e: Edge, x: f32, y: f32, w: f32, h: f32, side: usize| {
-        let mut s = ComputedStyle { display: Display::Block, ..Default::default() };
+        let mut s = ComputedStyle { display: Display::Block, turn, ..Default::default() };
         s.border_style[side] = match e.style {
             BorderStyle::Inset => BorderStyle::Ridge,
             BorderStyle::Outset => BorderStyle::Groove,

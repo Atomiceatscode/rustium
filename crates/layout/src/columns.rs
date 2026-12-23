@@ -542,7 +542,7 @@ impl Layouter<'_> {
         }
         let color = s.raw("column-rule-color").and_then(|v| Cursor::new(v, Default::default()).color()).flatten();
         let mut line = ComputedStyle::inherit_from(s);
-        line.display = Display::Block;
+        (line.display, line.turn) = (Display::Block, s.turn);
         line.border_style[LEFT] = style;
         line.border_width[LEFT] = w;
         line.border_color[LEFT] = Some(color.unwrap_or(s.text.color));

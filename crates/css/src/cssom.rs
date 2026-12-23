@@ -1,5 +1,6 @@
 //! Declaration blocks and computed values as text (CSSOM §6.6 and §6.7).
 
+use crate::flow::Course;
 use crate::parser::{block_end, parse_declarations, trim};
 use crate::properties::{is_known, supports};
 use crate::style::*;
@@ -1560,35 +1561,9 @@ fn list<T>(l: &[T], empty: &str, f: impl Fn(&T) -> String) -> String {
     if l.is_empty() { empty.into() } else { l.iter().map(f).collect::<Vec<_>>().join(", ") }
 }
 
-/// The physical property behind a logical one, for horizontal text.
-pub(crate) fn physical(name: &str, rtl: bool) -> String {
-    let (start, end) = if rtl { ("right", "left") } else { ("left", "right") };
-    match name {
-        "inline-size" => return "width".into(),
-        "block-size" => return "height".into(),
-        "min-inline-size" => return "min-width".into(),
-        "min-block-size" => return "min-height".into(),
-        "max-inline-size" => return "max-width".into(),
-        "max-block-size" => return "max-height".into(),
-        "border-start-start-radius" => return format!("border-top-{start}-radius"),
-        "border-start-end-radius" => return format!("border-top-{end}-radius"),
-        "border-end-start-radius" => return format!("border-bottom-{start}-radius"),
-        "border-end-end-radius" => return format!("border-bottom-{end}-radius"),
-        _ => {}
-    }
-    for (logical, side) in [("inline-start", start), ("inline-end", end), ("block-start", "top"), ("block-end", "bottom")] {
-        if let Some(prefix) = name.strip_prefix("inset-") {
-            if prefix == logical {
-                return side.into();
-            }
-        }
-        if name.starts_with("margin-") || name.starts_with("padding-") || name.starts_with("border-") {
-            if name.contains(logical) {
-                return name.replace(logical, side);
-            }
-        }
-    }
-    name.into()
+/// The physical property behind a logical one.
+pub(crate) fn physical(name: &str, course: Course) -> String {
+    course.physical(name).unwrap_or_else(|| name.into())
 }
 
 /// The resolved value of a property. `matrix` gives that of `transform`.
@@ -1604,7 +1579,7 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
     let t = &s.text;
     let current = t.color;
     let side = |n: &str| ["top", "right", "bottom", "left"].iter().position(|x| n.contains(x)).unwrap_or(0);
-    let physical = physical(name, t.rtl);
+    let physical = physical(name, t.course());
     let fill = if name.contains("mask") { &s.mask } else { &s.background };
     let corner = |i: usize| {
         let (x, y) = &s.border_radius[i];
@@ -1617,7 +1592,7 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
         "float" => s.float.keyword().into(),
         "clear" => s.clear.keyword().into(),
         "overflow-x" | "overflow-y" => {
-            let (a, b) = if name.ends_with('x') { (s.overflow_x, s.overflow_y) } else { (s.overflow_y, s.overflow_x) };
+            let (a, b) = if physical.ends_with('x') { (s.overflow_x, s.overflow_y) } else { (s.overflow_y, s.overflow_x) };
             let scrolls = |o| !matches!(o, Overflow::Visible | Overflow::Clip);
             match a {
                 Overflow::Visible if scrolls(b) => "auto".into(),
@@ -1917,7 +1892,9 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
                 _ => compose(name, &i.longhands, &refs),
             };
         }
-        _ => match s.raw(i.name) {
+        "writing-mode" | "-webkit-writing-mode" => t.writing_mode.keyword().into(),
+        "text-orientation" => t.text_orientation.keyword().into(),
+        _ => match s.raw(&physical) {
             Some(v) if matches!(&v[..], [Token::Ident(k)] if k.eq_ignore_ascii_case("currentcolor")) => color(current),
             Some(v) => serialize(i.name, v),
             None if i.name.ends_with("-color") && i.initial == "rgb(0, 0, 0)" && !matches!(i.name, "flood-color" | "stop-color") => color(current),

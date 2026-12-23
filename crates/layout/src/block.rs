@@ -83,7 +83,7 @@ impl Floats {
                 Clear::None => false,
                 Clear::Left => b.left,
                 Clear::Right => !b.left,
-                Clear::Both => true,
+                _ => true,
             })
             .map(|b| b.y1)
             .fold(f32::NEG_INFINITY, f32::max)
@@ -158,7 +158,20 @@ impl Layouter<'_> {
             }
             let s = self.style(c);
             if s.is_out_of_flow() {
-                out.pending.push(Pending { id: c, x: 0.0, y: y + pending.value(), area: None, spot: None });
+                let mut p = Pending::at_start(c, cw, y + pending.value(), b.style.text.rtl);
+                if s.static_inline {
+                    // It would have been on a line of its own.
+                    let (from, to) = flow.floats.band(flow.y + p.y, 0.0, flow.x, flow.x + cw);
+                    let rtl = b.style.text.rtl;
+                    p.x = match b.style.text.text_align {
+                        TextAlign::Center | TextAlign::BlockCenter => (from + to) / 2.0,
+                        TextAlign::Right | TextAlign::BlockRight => to,
+                        TextAlign::Start | TextAlign::Justify if rtl => to,
+                        TextAlign::End if !rtl => to,
+                        _ => from,
+                    } - flow.x;
+                }
+                out.pending.push(p);
                 continue;
             }
             if s.is_floating() {
@@ -230,10 +243,13 @@ impl Layouter<'_> {
         let free = cw - w - e.margin_h();
         let auto = (s.margin[LEFT] == Size::Auto, s.margin[RIGHT] == Size::Auto);
         let shift = match (auto, parent.style.text.text_align) {
-            ((true, true), _) => free / 2.0,
-            ((true, false), _) => free,
+            ((true, true), _) if free >= 0.0 => free / 2.0,
+            ((true, false), _) if free >= 0.0 => free,
+            ((false, true), _) if free >= 0.0 => 0.0,
             ((false, false), TextAlign::BlockCenter) => free / 2.0,
             ((false, false), TextAlign::BlockRight) => free,
+            // The margin at the end gives way.
+            _ if parent.style.text.rtl => return cw - w - e.margin[RIGHT],
             _ => 0.0,
         };
         e.margin[LEFT] + shift.max(0.0)
@@ -373,7 +389,7 @@ impl Layouter<'_> {
                 Clear::None => false,
                 Clear::Left => left,
                 Clear::Right => right,
-                Clear::Both => left || right,
+                _ => left || right,
             };
             if inside || floats.clear_y(s.clear) > base + m.value() {
                 break;
@@ -469,7 +485,7 @@ impl Layouter<'_> {
     }
 
     /// Adds the marker of a list item.
-    pub(crate) fn add_marker(&mut self, id: BoxId, c: &mut Contents) {
+    pub(crate) fn add_marker(&mut self, id: BoxId, c: &mut Contents, cw: f32) {
         let b = self.tree.get(id);
         let Some(marker) = &b.marker else { return };
         if b.style.text.list_style_inside {
@@ -477,15 +493,15 @@ impl Layouter<'_> {
             return;
         }
         let ms = &marker.style;
-        let m = self.fonts.metrics(&ms.text);
+        let m = self.line_metrics(&ms.text);
         let baseline = c.first_baseline.unwrap_or_else(|| {
-            let m = self.fonts.metrics(&b.style.text);
+            let m = self.line_metrics(&b.style.text);
             let lh = self.line_height(&b.style);
             (lh - m.ascent - m.descent) / 2.0 + m.ascent
         });
         let image = marker.image.as_ref().map(|u| Replaced::Image { url: u.clone(), alt: "".into() });
-        let image = image.and_then(|r| self.natural_size(&r).0.map(|size| (r, size)));
-        let f = match &marker.content {
+        let image = image.and_then(|r| self.natural_size(id, &r).0.map(|size| (r, size)));
+        let mut f = match &marker.content {
             _ if image.is_some() => {
                 let (r, (w, h)) = image.expect("just looked");
                 let mut style = ComputedStyle::inherit_from(ms);
@@ -503,20 +519,24 @@ impl Layouter<'_> {
                 f
             }
             MarkerContent::Text(text) => {
-                let shaped = self.fonts.shape(text, &ms.text);
+                let shaped = self.fonts.shape_line(text, &ms.text);
                 let mut style = ComputedStyle::inherit_from(ms);
                 style.display = Display::Inline;
                 let mut f = Fragment::new(Rc::new(style), b.node, shaped.width, m.ascent + m.descent);
                 (f.x, f.y) = (-shaped.width, baseline - m.ascent);
                 f.kind = FragmentKind::Text(TextRun {
                     glyphs: shaped.glyphs,
+                    rtl: ms.text.rtl,
                     font_size: ms.text.font_size,
-                    baseline: m.ascent,
+                    baseline: self.fonts.metrics(&ms.text).ascent,
                     decorations: Vec::new(),
                 });
                 f
             }
         };
+        if b.style.text.rtl {
+            f.x = cw - f.x - f.w;
+        }
         if c.first_baseline.is_none() {
             c.height = c.height.max(self.line_height(&b.style));
             c.first_baseline = Some(baseline);
