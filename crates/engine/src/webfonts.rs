@@ -68,15 +68,8 @@ impl PageFonts {
                 }
                 continue;
             }
-            let pseudo = |p| styles.pseudo(n, p);
-            let all = [
-                styles.get(n),
-                pseudo(PseudoElement::Before),
-                pseudo(PseudoElement::After),
-                pseudo(PseudoElement::Marker),
-                pseudo(PseudoElement::Placeholder),
-            ];
-            for s in all.into_iter().flatten() {
+            let all = PseudoElement::STYLED.into_iter().filter_map(|p| styles.pseudo(n, p));
+            for s in styles.get(n).into_iter().chain(all) {
                 for item in s.content.iter().flat_map(|c| c.iter()) {
                     if let rustium_css::style::ContentItem::Text(t) = item {
                         add(&mut chars, t);

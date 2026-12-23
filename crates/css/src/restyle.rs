@@ -472,12 +472,7 @@ impl Stylist {
                 Some(s) if !whole && !must && own.is_none() => s,
                 old => {
                     seen.insert(n);
-                    for p in [
-                        PseudoElement::Before,
-                        PseudoElement::After,
-                        PseudoElement::Marker,
-                        PseudoElement::Placeholder,
-                    ] {
+                    for p in PseudoElement::STYLED {
                         tree.pseudo.remove(&(n, p));
                     }
                     let shown = self.visit(

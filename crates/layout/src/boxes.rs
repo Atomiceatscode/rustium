@@ -102,8 +102,23 @@ pub struct BoxNode {
     /// Vertically centres content (buttons and single-line inputs).
     pub center_content: bool,
     /// The borders of a table with `border-collapse: collapse`.
+    /// What the first line of an inline container is made of instead.
+    pub(crate) first_line: Option<Rc<FirstLine>>,
+    /// How many UTF-16 units of its text node come before a text.
+    pub(crate) start: u32,
+    /// A marker inside its list item.
+    pub(crate) is_marker: bool,
     pub(crate) collapsed: Option<Rc<Collapsed>>,
     pub(crate) intrinsic: Cell<Option<(f32, f32)>>,
+}
+
+/// Copies of what an inline container has in it with the style of its first
+/// line, all in one more inline box.
+#[derive(Debug)]
+pub(crate) struct FirstLine {
+    pub container: BoxId,
+    /// What the inline boxes are copies of.
+    pub of: HashMap<BoxId, BoxId>,
 }
 
 #[derive(Default)]
@@ -129,10 +144,15 @@ impl BoxTree {
     pub fn build(doc: &Document, styles: &StyleTree) -> Option<(BoxTree, BoxId)> {
         let root = doc.document_element()?;
         let mut b =
-            Builder { doc, styles, tree: BoxTree::default(), counters: HashMap::new(), quote_depth: 0 };
+            Builder { doc, styles, tree: BoxTree::default(), counters: HashMap::new(), quote_depth: 0, top: Vec::new(), on_top: false };
         let mut out = Vec::new();
         b.element(root, &mut out, 0);
         let root = *out.first()?;
+        // The top layer comes last, whatever its boxes are in.
+        let top = std::mem::take(&mut b.top);
+        if !matches!(b.tree.get(root).kind, BoxKind::Replaced(_)) {
+            b.tree.get_mut(root).children.extend(top);
+        }
         Some((b.tree, root))
     }
 }
@@ -143,6 +163,9 @@ struct Builder<'a> {
     tree: BoxTree,
     counters: HashMap<Rc<str>, Vec<Counter>>,
     quote_depth: usize,
+    top: Vec<BoxId>,
+    /// The next element has its place in the top layer already.
+    on_top: bool,
 }
 
 /// One nested instance of a counter (CSS Lists 3 §4).
@@ -163,6 +186,9 @@ fn node(kind: BoxKind, style: Rc<ComputedStyle>, node: Option<NodeId>, children:
         fits_content: false,
         legend: None,
         colspan: 1,
+        first_line: None,
+        start: 0,
+        is_marker: false,
         collapsed: None,
         rowspan: 1,
         center_content: false,
@@ -244,6 +270,16 @@ impl Builder<'_> {
         let Some(e) = self.doc.element(n) else { return };
         let Some(style) = self.styles.get(n).cloned() else { return };
         if style.display == Display::None || depth > MAX_DEPTH {
+            return;
+        }
+        if e.state.layer != 0 && style.is_out_of_flow() && !std::mem::take(&mut self.on_top) {
+            let mut own = Vec::new();
+            if let Some(s) = self.styles.pseudo(n, PseudoElement::Backdrop).cloned() {
+                self.finish(s, None, Vec::new(), None, &mut own);
+            }
+            self.on_top = true;
+            self.element(n, &mut own, depth);
+            self.top.extend(own);
             return;
         }
         self.count(&style, depth);
@@ -420,10 +456,119 @@ impl Builder<'_> {
         b.marker = marker;
         let collapse = b.kind == BoxKind::Table && b.style.text.border_collapse;
         let id = self.tree.push(b);
+        if let Some(s) = n.and_then(|n| self.styles.pseudo(n, PseudoElement::FirstLetter)).cloned() {
+            if matches!(self.tree.get(id).kind, BoxKind::BlockContainer | BoxKind::InlineContainer) {
+                self.first_letter(id, &s);
+            }
+        }
+        if let Some(s) = n.and_then(|n| self.styles.pseudo(n, PseudoElement::FirstLine)).cloned() {
+            let block = self.tree.get(id).style.clone();
+            self.first_line(id, &block, &s);
+        }
         if collapse {
             self.tree.collapse_borders(id);
         }
         out.push(id);
+    }
+
+    /// Gives the first letter in a box a box of its own, with the punctuation
+    /// around it (CSS Pseudo-Elements 4 §2.2). Returns whether the first line
+    /// has been found.
+    fn first_letter(&mut self, id: BoxId, style: &Rc<ComputedStyle>) -> bool {
+        for i in 0..self.tree.get(id).children.len() {
+            let kid = self.tree.get(id).children[i];
+            let b = self.tree.get(kid);
+            let BoxKind::Text(t) = &b.kind else {
+                let flow = !b.style.is_floating() && !b.style.is_out_of_flow();
+                let found = match b.kind {
+                    _ if b.is_marker || !flow => false,
+                    BoxKind::Inline => self.first_letter(kid, style),
+                    BoxKind::BlockContainer | BoxKind::InlineContainer
+                        if matches!(b.style.display, Display::Block | Display::ListItem | Display::FlowRoot) =>
+                    {
+                        self.first_letter(kid, style);
+                        true
+                    }
+                    _ => true,
+                };
+                if found {
+                    return true;
+                }
+                continue;
+            };
+            if b.is_marker {
+                continue;
+            }
+            let (t, text_style, n, start) = (t.clone(), b.style.clone(), b.node, b.start);
+            let up = |n: &NodeId| self.doc.flat_parent(*n);
+            let lang = std::iter::successors(n, up).find_map(|n| self.doc.attr(n, "lang"));
+            let dutch = lang.is_some_and(|l| l.split('-').next().is_some_and(|l| l.eq_ignore_ascii_case("nl")));
+            let Some((r, whole)) = letter_in(&t, dutch) else {
+                if t.chars().all(is_collapsible) && !preserves_space(&text_style) {
+                    continue;
+                }
+                return true;
+            };
+            let units = |s: &str| s.encode_utf16().count() as u32;
+            let mut inner = Vec::new();
+            self.text(&t[r.clone()], style, n, &mut inner);
+            self.tree.get_mut(inner[0]).start = start + units(&t[..r.start]);
+            let mut new = Vec::new();
+            self.finish(style.clone(), None, inner, None, &mut new);
+            if r.end < t.len() {
+                let mut rest = node(BoxKind::Text(t[r.end..].into()), text_style, n, Vec::new());
+                rest.start = start + units(&t[..r.end]);
+                new.push(self.tree.push(rest));
+            }
+            self.tree.get_mut(id).children.splice(i..=i, new);
+            if !whole {
+                continue;
+            }
+            return true;
+        }
+        false
+    }
+
+    fn first_line(&mut self, id: BoxId, block: &Rc<ComputedStyle>, line: &Rc<ComputedStyle>) {
+        let b = self.tree.get(id);
+        match b.kind {
+            BoxKind::BlockContainer if !matches!(b.style.display, Display::TableRow | Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup) => {
+                let flows = |k: &&BoxId| {
+                    let s = &self.tree.get(**k).style;
+                    !s.is_floating() && !s.is_out_of_flow()
+                };
+                if let Some(&k) = b.children.iter().find(flows) {
+                    if matches!(self.tree.get(k).style.display, Display::Block | Display::ListItem | Display::FlowRoot) {
+                        self.first_line(k, block, line);
+                    }
+                }
+            }
+            BoxKind::InlineContainer if b.first_line.is_none() => {
+                let mut b = b.clone();
+                let inner = b.style.clone();
+                let mut of = HashMap::new();
+                let kids = b.children.iter().map(|&k| self.on_first_line(k, [&inner, block, line], &mut of)).collect();
+                b.children = vec![self.tree.push(node(BoxKind::Inline, line.clone(), None, kids))];
+                b.style = Rc::new(b.style.on_first_line(&inner, block, line));
+                let container = self.tree.push(b);
+                self.tree.get_mut(id).first_line = Some(Rc::new(FirstLine { container, of }));
+            }
+            _ => {}
+        }
+    }
+
+    /// Copies a box and what is in it, except for what has lines of its own.
+    fn on_first_line(&mut self, id: BoxId, styles: [&Rc<ComputedStyle>; 3], of: &mut HashMap<BoxId, BoxId>) -> BoxId {
+        let b = self.tree.get(id);
+        if !matches!(b.kind, BoxKind::Text(_) | BoxKind::Inline | BoxKind::LineBreak) || b.style.is_floating() || b.style.is_out_of_flow() {
+            return id;
+        }
+        let mut b = b.clone();
+        b.style = Rc::new(b.style.on_first_line(styles[0], styles[1], styles[2]));
+        b.children = b.children.iter().map(|&k| self.on_first_line(k, styles, of)).collect();
+        let copy = self.tree.push(b);
+        of.insert(copy, id);
+        copy
     }
 
     fn is_column(&self, id: BoxId) -> bool {
@@ -670,6 +815,14 @@ impl Builder<'_> {
 
     /// Makes a marker the first thing in its list item. Shapes are left.
     fn inside_marker(&mut self, m: Rc<Marker>, kids: &mut Vec<BoxId>) -> Option<Rc<Marker>> {
+        let first = kids.len();
+        let rest = self.marker_boxes(m, kids);
+        for &k in &kids[first..] {
+            self.tree.get_mut(k).is_marker = true;
+        }
+        rest
+    }
+    fn marker_boxes(&mut self, m: Rc<Marker>, kids: &mut Vec<BoxId>) -> Option<Rc<Marker>> {
         let mut s = ComputedStyle::inherit_from(&m.style);
         s.display = Display::Inline;
         if let Some(u) = &m.image {
@@ -795,7 +948,7 @@ impl Builder<'_> {
                     "reset" => Some(label("Reset")),
                     "button" => Some(label("")),
                     "file" => {
-                        self.file_input(style, out);
+                        self.file_input(n, style, out);
                         return Some(None);
                     }
                     _ => None,
@@ -868,18 +1021,12 @@ impl Builder<'_> {
     }
 
     /// A file input: a button followed by the name of the chosen file.
-    fn file_input(&mut self, style: &Rc<ComputedStyle>, out: &mut Vec<BoxId>) {
-        let mut b = ComputedStyle::inherit_from(style);
-        b.display = Display::InlineBlock;
-        b.padding = [1.0, 6.0, 1.0, 6.0].map(rustium_css::Lp::px);
-        b.border_width = [2.0; 4];
-        b.border_style = [BorderStyle::Outset; 4];
-        b.margin[RIGHT] = rustium_css::Size::Lp(rustium_css::Lp::px(4.0));
-        b.appearance = Appearance::Button;
-        let b = Rc::new(b);
-        let mut label = Vec::new();
-        self.text("Choose File", &b, None, &mut label);
-        self.finish(b, None, label, None, out);
+    fn file_input(&mut self, n: NodeId, style: &Rc<ComputedStyle>, out: &mut Vec<BoxId>) {
+        if let Some(b) = self.styles.pseudo(n, PseudoElement::FileButton).cloned() {
+            let mut label = Vec::new();
+            self.text("Choose File", &b, None, &mut label);
+            self.finish(b, None, label, None, out);
+        }
         self.text("No file chosen", style, None, out);
     }
 }
@@ -921,6 +1068,42 @@ fn replaced(n: NodeId, e: &Element) -> Option<Replaced> {
         "embed" => Some(Replaced::Placeholder),
         _ => None,
     }
+}
+
+/// Where the first letter of a text is, with the punctuation around it, and
+/// whether there is a letter.
+fn letter_in(t: &str, dutch: bool) -> Option<(std::ops::Range<usize>, bool)> {
+    use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
+    let is_mark = |s: &str| s.chars().next().is_some_and(|c| c.general_category_group() == GeneralCategoryGroup::Punctuation);
+    use unicode_properties::GeneralCategory::{DashPunctuation, OpenPunctuation};
+    let opens = |s: &str| s.chars().next().is_some_and(|c| matches!(c.general_category(), DashPunctuation | OpenPunctuation));
+    let blank = |s: &str| s.chars().all(|c| c.is_whitespace());
+    let from = t.len() - t.trim_start_matches(is_collapsible).len();
+    let mut letters = unicode_segmentation::UnicodeSegmentation::grapheme_indices(&t[from..], true).peekable();
+    let mut end = 0;
+    let mut seen = false;
+    while let Some(&(i, g)) = letters.peek() {
+        if blank(g) {
+            // Only some kinds of space can come between the two.
+            if g.chars().any(|c| is_collapsible(c) || c == '\u{3000}' || (seen && c == '\u{a0}')) {
+                break;
+            }
+        } else if is_mark(g) && !(seen && opens(g)) {
+            end = i + g.len();
+        } else if seen {
+            break;
+        } else {
+            seen = true;
+            end = i + g.len();
+            if dutch && matches!(t[from + i..].get(..2), Some("IJ" | "ij")) {
+                letters.next();
+                end += 1;
+            }
+        }
+        letters.next();
+    }
+
+    (end > 0).then_some((from..from + end, seen || from + end < t.len()))
 }
 
 /// A quotation mark for the given nesting depth.

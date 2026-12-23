@@ -819,6 +819,27 @@ impl ComputedStyle {
         ComputedStyle { text: parent.text.clone(), ..Default::default() }
     }
 
+    /// This style on the first line of a block, where whatever comes from the
+    /// block comes from its `::first-line` instead. `inner` is the innermost
+    /// block around it.
+    pub fn on_first_line(&self, inner: &ComputedStyle, block: &ComputedStyle, line: &ComputedStyle) -> ComputedStyle {
+        let mut s = self.clone();
+        let (own, near, from, to) = (Rc::make_mut(&mut s.text), &*inner.text, &*block.text, &*line.text);
+        macro_rules! follow {
+            ($($f:ident)*) => { $(if own.$f == near.$f && from.$f != to.$f { own.$f = to.$f.clone(); })* };
+        }
+        follow!(
+            color font_family font_size size_origin font_weight italic
+            font_options locale line_height text_transform overflow_wrap word_break
+            hyphens balance tab_size letter_spacing word_spacing shadow
+            quotes list_style_type list_style_inside visible cursor pointer_events
+            no_select caption_bottom fill stroke stroke_width stroke_part
+            fill_opacity stroke_opacity fill_even_odd stroke_round_cap stroke_square_cap stroke_join
+            accent_color scrollbar_color
+        );
+        s
+    }
+
     pub fn text_mut(&mut self) -> &mut TextStyle {
         Rc::make_mut(&mut self.text)
     }

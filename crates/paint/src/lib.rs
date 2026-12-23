@@ -7,6 +7,7 @@ mod canvas;
 pub mod context2d;
 mod controls;
 mod effects;
+mod selection;
 mod space;
 mod svg;
 
@@ -14,6 +15,7 @@ pub use bitmap::Bitmap;
 pub use blend::Operator;
 pub use canvas::{Bounds, Canvas, Clip, Matrix, Path, Pixel, Rect};
 pub use effects::filter;
+pub use selection::{part_of, place_in};
 pub use space::{space_below, transform_space, Projection, Space};
 pub use svg::{foreign_spaces, href, path_lines, render_document as render_svg, render_document_with as render_svg_with, Stroke};
 
@@ -24,7 +26,7 @@ use effects::Lens;
 use rustium_css::effects::{Filter, RefBox};
 use rustium_css::gradient::{Gradient, Line};
 use rustium_css::style::*;
-use rustium_css::{Color, ComputedStyle, Size, StyleTree};
+use rustium_css::{Color, ComputedStyle, PseudoElement, Size, StyleTree};
 use rustium_dom::{Document, NodeId};
 use rustium_layout::{FaceId, FontContext, Fragment, FragmentKind, Replaced, Shape, TextRun};
 use std::collections::HashMap;
@@ -121,6 +123,8 @@ pub struct Scene<'a> {
     pub scroll: &'a Scroll,
     /// Device pixels per CSS pixel.
     pub scale: f32,
+    /// Selected parts of texts that have a style of their own for it.
+    pub selection: HashMap<NodeId, (u32, u32)>,
 }
 
 /// What lies under a point.
@@ -956,7 +960,12 @@ impl<'a> Painter<'a> {
                 }
             }
             if is_layer(s) {
-                let z = if s.is_positioned() { s.z_index.unwrap_or(0) } else { 0 };
+                let on_top = f.node.and_then(|n| self.scene.doc.element(n)).is_some_and(|e| e.state.layer != 0);
+                let z = match s.z_index {
+                    _ if on_top => i32::MAX,
+                    Some(z) if s.is_positioned() => z,
+                    _ => 0,
+                };
                 let mut own = own.clone();
                 // Boxes can be placed in a box that is not their parent.
                 let boxless = |n: &NodeId| self.scene.styles.get(*n).is_some_and(|s| s.display == Display::Contents);
@@ -965,7 +974,7 @@ impl<'a> Painter<'a> {
                 own.lens = own.lens.filter(|l| f.node.is_none() || f.node == l.owner || parent == Some(l.owner));
                 let spatial = own.lens.as_ref().is_some_and(|l| l.kept);
                 out.push(Layer { f, x: fx, y: fy, cx: own, z });
-                if spatial || is_stacking_context(s) {
+                if spatial || on_top || is_stacking_context(s) {
                     continue;
                 }
             }
@@ -1919,7 +1928,24 @@ impl<'a> Painter<'a> {
                 c.fill_mask(&mask, 0, 0, &premultiply(color), &cx.clip);
             }
         }
-        self.draw_text(f, t, x, y, None, cx);
+        let part = f.node.and_then(|n| self.scene.selection.get(&n)).filter(|_| !s.text.no_select);
+        let Some(&(from, to)) = part else { return self.draw_text(f, t, x, y, None, cx) };
+        let look = parent.and_then(|p| self.scene.styles.pseudo(p, PseudoElement::Selection));
+        if let (Some(look), Some(r)) = (look, part_of(&r, &t.glyphs, from, to)) {
+            self.fill_rect(&r, look.background_fill(), cx);
+            let edge = 1e6;
+            let pieces = [
+                (Rect { x0: -edge, x1: r.x0, y0: -edge, y1: edge }, None),
+                (Rect { x0: r.x1, x1: edge, y0: -edge, y1: edge }, None),
+                (Rect { y0: -edge, y1: edge, ..r }, Some(look.text.color)),
+            ];
+            for (area, color) in pieces {
+                let clip = cx.clip.intersect(&area, &[(0.0, 0.0); 4], &cx.m);
+                self.draw_text(f, t, x, y, color, &Context { clip, ..cx.clone() });
+            }
+        } else {
+            self.draw_text(f, t, x, y, None, cx);
+        }
     }
 
     /// Draws glyphs and decorations, all in one colour if one is given.

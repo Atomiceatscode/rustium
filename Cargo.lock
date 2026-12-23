@@ -1778,6 +1778,8 @@ dependencies = [
  "rustium-html",
  "rustybuzz",
  "unicode-linebreak",
+ "unicode-properties",
+ "unicode-segmentation",
 ]
 
 [[package]]

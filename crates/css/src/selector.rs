@@ -83,9 +83,29 @@ pub enum PseudoElement {
     After,
     Marker,
     Placeholder,
+    FirstLetter,
+    FirstLine,
+    Selection,
+    Backdrop,
+    FileButton,
     Scrollbar,
     ScrollbarThumb,
     ScrollbarTrack,
+}
+
+impl PseudoElement {
+    /// Those with a style in a [`crate::StyleTree`].
+    pub const STYLED: [PseudoElement; 9] = [
+        PseudoElement::Before,
+        PseudoElement::After,
+        PseudoElement::Marker,
+        PseudoElement::Placeholder,
+        PseudoElement::FirstLetter,
+        PseudoElement::FirstLine,
+        PseudoElement::Selection,
+        PseudoElement::Backdrop,
+        PseudoElement::FileButton,
+    ];
 }
 
 /// Compound selectors are stored right to left. Each entry carries the
@@ -367,6 +387,11 @@ impl<'a> Parser<'a> {
                     "placeholder" | "-webkit-input-placeholder" | "-moz-placeholder" if double => {
                         Some(PseudoElement::Placeholder)
                     }
+                    "first-letter" => Some(PseudoElement::FirstLetter),
+                    "first-line" => Some(PseudoElement::FirstLine),
+                    "selection" if double => Some(PseudoElement::Selection),
+                    "backdrop" if double => Some(PseudoElement::Backdrop),
+                    "file-selector-button" | "-webkit-file-upload-button" if double => Some(PseudoElement::FileButton),
                     "-webkit-scrollbar" if double => Some(PseudoElement::Scrollbar),
                     "-webkit-scrollbar-thumb" if double => Some(PseudoElement::ScrollbarThumb),
                     "-webkit-scrollbar-track" if double => Some(PseudoElement::ScrollbarTrack),
@@ -377,7 +402,7 @@ impl<'a> Parser<'a> {
                     *pseudo = Some(e);
                     return Some(());
                 }
-                if double || matches!(name.as_str(), "first-line" | "first-letter") {
+                if double {
                     // Known-but-unsupported pseudo-elements never match.
                     *spec += 1;
                     out.push(Simple::Never);

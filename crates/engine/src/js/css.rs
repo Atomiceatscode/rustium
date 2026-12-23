@@ -337,6 +337,11 @@ pub(super) fn get_computed_style(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
         "before" => Some(PseudoElement::Before),
         "after" => Some(PseudoElement::After),
         "marker" => Some(PseudoElement::Marker),
+        "first-letter" => Some(PseudoElement::FirstLetter),
+        "first-line" => Some(PseudoElement::FirstLine),
+        "selection" => Some(PseudoElement::Selection),
+        "backdrop" => Some(PseudoElement::Backdrop),
+        "file-selector-button" | "-webkit-file-upload-button" => Some(PseudoElement::FileButton),
         "placeholder" => Some(PseudoElement::Placeholder),
         _ => None,
     };

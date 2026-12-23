@@ -196,12 +196,7 @@ impl StyleTree {
                 self.styles[n.0 as usize] = None;
                 self.uses.remove(&n);
                 if !self.pseudo.is_empty() {
-                    for p in [
-                        PseudoElement::Before,
-                        PseudoElement::After,
-                        PseudoElement::Marker,
-                        PseudoElement::Placeholder,
-                    ] {
+                    for p in PseudoElement::STYLED {
                         self.pseudo.remove(&(n, p));
                     }
                 }
@@ -553,6 +548,14 @@ impl Entry {
     }
 }
 
+/// Whether a declaration keeps the usual colours of the selection away.
+fn colors(d: &Declaration) -> bool {
+    let plain = !matches!(&*d.value, [Token::Ident(v)] if v.starts_with("revert"));
+    plain && matches!(&*d.name, "color" | "background" | "background-color")
+}
+
+thread_local!(static NONE: Rc<ComputedStyle> = Rc::default());
+
 impl Stylist {
     /// All rules for an element, wherever they come from.
     fn collect(&self, doc: &Document, n: NodeId, pseudo: Option<PseudoElement>, ctx: &MatchContext, around: &Around) -> Vec<Matched> {
@@ -796,6 +799,59 @@ impl Stylist {
                 );
                 tree.pseudo.insert((n, PseudoElement::Marker), ps);
             }
+            let part = |p, anim| self.compute(doc, n, Some(p), &style, Some(&style), root_size, false, ctx, fonts, anim);
+            let given = |s: &Rc<ComputedStyle>| !NONE.with(|n| Rc::ptr_eq(s, n));
+            let block = !matches!(style.display, Display::Inline | Display::Contents | Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid);
+            let mut letter = if block { part(PseudoElement::FirstLetter, None) } else { NONE.with(Rc::clone) };
+            if given(&letter) {
+                let l = Rc::make_mut(&mut letter);
+                l.position = Position::Static;
+                if !l.is_floating() {
+                    l.display = Display::Inline;
+                }
+                tree.pseudo.insert((n, PseudoElement::FirstLetter), letter);
+            }
+            let line = if block { part(PseudoElement::FirstLine, None) } else { NONE.with(Rc::clone) };
+            if given(&line) {
+                // Not much else applies to it.
+                let line = ComputedStyle {
+                    display: Display::Inline,
+                    background: line.background.clone(),
+                    background_color: line.background_color,
+                    text_decoration: line.text_decoration,
+                    text_decoration_color: line.text_decoration_color,
+                    ..ComputedStyle::inherit_from(&line)
+                };
+                tree.pseudo.insert((n, PseudoElement::FirstLine), Rc::new(line));
+            }
+            // Highlights are inherited apart from everything else.
+            let selection = Some(part(PseudoElement::Selection, None)).filter(given);
+            let outer = || tree.pseudo(doc.flat_parent(n)?, PseudoElement::Selection).cloned();
+            let selection = match (selection, parent.as_ref().and_then(|_| outer())) {
+                (Some(mut s), Some(o)) if s.background_fill().a == 0 => {
+                    let own = Rc::make_mut(&mut s);
+                    own.background = o.background.clone();
+                    own.background_color = o.background_color;
+                    Some(s)
+                }
+                (None, Some(mut o)) => {
+                    // A colour that was not given is that of the text.
+                    if o.text.color == parent_style.text.color && o.text.color != style.text.color {
+                        Rc::make_mut(&mut Rc::make_mut(&mut o).text).color = style.text.color;
+                    }
+                    Some(o)
+                }
+                (s, _) => s,
+            };
+            if let Some(s) = selection {
+                tree.pseudo.insert((n, PseudoElement::Selection), s);
+            }
+            if doc.element(n).is_some_and(|e| e.state.layer != 0) {
+                tree.pseudo.insert((n, PseudoElement::Backdrop), part(PseudoElement::Backdrop, anim));
+            }
+            if doc.is_html(n, "input") && doc.attr(n, "type").is_some_and(|t| t.eq_ignore_ascii_case("file")) {
+                tree.pseudo.insert((n, PseudoElement::FileButton), part(PseudoElement::FileButton, None));
+            }
             if doc.is_html(n, "input") || doc.is_html(n, "textarea") {
                 let ps = self.compute(
                     doc,
@@ -831,7 +887,7 @@ impl Stylist {
         fonts: &dyn FontUnits,
         anim: &dyn Animator,
     ) -> Change {
-        const PARTS: [PseudoElement; 3] = [PseudoElement::Before, PseudoElement::After, PseudoElement::Marker];
+        const PARTS: [PseudoElement; 9] = PseudoElement::STYLED;
         let Some(root) = doc.document_element() else { return Change::All };
         if tree.styles.len() < doc.len() || elements.iter().any(|&n| tree.own.iter().any(|o| o.0 == n)) {
             return Change::All;
@@ -839,7 +895,8 @@ impl Stylist {
         let root_size = tree.get(root).map_or(16.0, |r| r.text.font_size);
         let bars = self.has_scrollbar_rules();
         let mut swaps = HashMap::new();
-        let mut layout = false;
+        // First lines have styles that are made from others.
+        let mut layout = tree.pseudo.keys().any(|k| k.1 == PseudoElement::FirstLine);
         let mut done: std::collections::HashSet<NodeId> = Default::default();
         let mut stack: Vec<NodeId> = elements.to_vec();
         self.begin();
@@ -947,10 +1004,10 @@ impl Stylist {
                 share = None;
                 matched.push(((ORIGIN_INLINE, 0, 0, 0), parse_declarations(css).into()));
             }
-        } else if matched.is_empty() {
-            thread_local!(static NONE: Rc<ComputedStyle> = Rc::default());
+        } else if matched.is_empty() || pseudo == Some(PseudoElement::Selection) && !matched.iter().any(|m| m.1.iter().any(colors)) {
             // Without content there is nothing to see.
-            if matches!(pseudo, Some(PseudoElement::Before | PseudoElement::After)) {
+            use PseudoElement::*;
+            if matches!(pseudo, Some(Before | After | FirstLetter | FirstLine | Selection)) {
                 return NONE.with(Rc::clone);
             }
             return Rc::new(self.inherit(parent));

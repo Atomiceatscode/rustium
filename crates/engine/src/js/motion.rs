@@ -19,6 +19,7 @@ fn pseudo_name(p: Option<PseudoElement>) -> &'static str {
         Some(PseudoElement::Before) => "::before",
         Some(PseudoElement::After) => "::after",
         Some(PseudoElement::Marker) => "::marker",
+        Some(PseudoElement::Backdrop) => "::backdrop",
         _ => "",
     }
 }
@@ -27,6 +28,7 @@ fn pseudo(s: &str) -> Option<PseudoElement> {
         "::before" | ":before" => Some(PseudoElement::Before),
         "::after" | ":after" => Some(PseudoElement::After),
         "::marker" => Some(PseudoElement::Marker),
+        "::backdrop" => Some(PseudoElement::Backdrop),
         _ => None,
     }
 }

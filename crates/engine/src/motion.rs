@@ -1063,7 +1063,7 @@ impl Animator for Driver<'_> {
         if m.bases.is_empty() && m.css.is_empty() {
             return;
         }
-        for p in [None, Some(PseudoElement::Before), Some(PseudoElement::After), Some(PseudoElement::Marker)] {
+        for p in std::iter::once(None).chain(PseudoElement::STYLED.map(Some)) {
             m.vanish((n, p));
         }
     }

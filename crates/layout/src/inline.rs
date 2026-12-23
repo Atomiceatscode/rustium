@@ -69,7 +69,7 @@ impl Flattener {
         for &c in &parent.children {
             let b = tree.get(c);
             match &b.kind {
-                BoxKind::Text(t) => self.add_text(c, t, &b.style),
+                BoxKind::Text(t) => self.add_text(c, t, &b.style, b.start),
                 BoxKind::LineBreak => self.add_break(),
                 _ if b.style.is_out_of_flow() => self.items.push(Flat::Abs(c)),
                 _ if b.style.is_floating() => self.items.push(Flat::Float(c)),
@@ -105,12 +105,12 @@ impl Flattener {
         self.column = 0;
     }
 
-    fn add_text(&mut self, id: BoxId, text: &str, s: &ComputedStyle) {
+    fn add_text(&mut self, id: BoxId, text: &str, s: &ComputedStyle, first: u32) {
         let preserve = preserves_space(s);
         let keep_newlines = preserve || s.text.white_space == WhiteSpace::PreLine;
         let mut start = self.text.len();
         let mut word_start = true;
-        let mut source = 0;
+        let mut source = first;
         for c in text.chars() {
             let here = source;
             source += c.len_utf16() as u32;
@@ -413,6 +413,12 @@ impl Layouter<'_> {
     }
 
     pub(crate) fn inline_intrinsic(&mut self, id: BoxId) -> (f32, f32) {
+        let first = self.tree.get(id).first_line.clone();
+        let (lo, hi) = self.lines_intrinsic(id);
+        let (a, b) = first.map_or((0.0, 0.0), |f| self.lines_intrinsic(f.container));
+        (lo.max(a), hi.max(b))
+    }
+    fn lines_intrinsic(&mut self, id: BoxId) -> (f32, f32) {
         let segs = self.segments(id);
         let indent = match &self.style(id).text.text_indent {
             l if l.has_pct() => 0.0,
@@ -484,14 +490,16 @@ impl Layouter<'_> {
 
     pub(crate) fn inline_contents(&mut self, id: BoxId, cw: f32, ch: Option<f32>, flow: &mut Flow) -> Contents {
         let mut segs = self.segments(id);
-        let style = &self.tree.get(id).style;
+        // The first line has its own boxes, all in one that the others lack.
+        let mut first = self.tree.get(id).first_line.clone().map(|f| (std::mem::replace(&mut segs, self.segments(f.container)), f));
+        let style = &self.tree.get(first.as_ref().map_or(id, |f| f.1.container)).style;
         let mut out = Contents::default();
         // Atomic boxes, laid out when first reached.
         let mut atoms: HashMap<usize, Fragment> = HashMap::new();
         // Inline boxes that continue from the previous line.
         let mut open: Vec<BoxId> = Vec::new();
         let mut placed_floats = 0;
-        let strut = self.line_height(style);
+        let mut strut = self.line_height(style);
         let mut indent = unit(style.text.text_indent.resolve(cw));
         let mut y = 0.0;
         let mut pos = 0;
@@ -582,6 +590,9 @@ impl Layouter<'_> {
                                     }
                                     if n < t.glyphs.len() {
                                         split(&mut segs, i, n);
+                                        if let Some((rest, _)) = &mut first {
+                                            split(rest, i - 1, n);
+                                        }
                                         // Everything after the split moves by one.
                                         atoms = atoms.drain().map(|(k, f)| (k + (k > i) as usize, f)).collect();
                                         placed_floats += (placed_floats > i) as usize;
@@ -600,14 +611,17 @@ impl Layouter<'_> {
                 i += 1;
             };
             // Always make progress, even if nothing fits.
-            let end = end.max(pos + 1);
+            let mut end = end.max(pos + 1);
+            if first.is_some() && end + 1 == segs.len() {
+                end += 1;
+            }
             let last = end == segs.len();
             let clamped = self.clamp == Some(1) && !last;
             if !last && !forced {
                 self.add_hyphen(&mut segs, pos, end);
             }
             let h = self.build_line(
-                id,
+                first.as_ref().map_or(id, |f| f.1.container),
                 &segs[pos..end],
                 pos,
                 LineSpace { x: band.0 - flow.x, y, width: band.1 - band.0, indent, cw, ch, justify: !(forced || last), clamped },
@@ -628,6 +642,16 @@ impl Layouter<'_> {
                 out.push(f, cw, ch);
             }
             pos = end;
+            if h > 0.0 {
+                if let Some((rest, f)) = first.take() {
+                    pos = if last { rest.len() } else { pos - 1 };
+                    segs = rest;
+                    open = open.iter().filter_map(|b| f.of.get(b).copied()).collect();
+                    atoms = atoms.drain().map(|(k, f)| (k.saturating_sub(1), f)).collect();
+                    placed_floats = placed_floats.saturating_sub(1);
+                    strut = self.line_height(&self.tree.get(id).style);
+                }
+            }
         }
         out.height = y;
         if std::mem::take(&mut self.sliced) {
@@ -1255,7 +1279,8 @@ fn split(segs: &mut Rc<Vec<Segment>>, i: usize, n: usize) {
     let segs = Rc::make_mut(segs);
     let s = segs[i].clone();
     let Kind::Text(id, t) = &s.kind else { return };
-    let at = t.glyphs[n].x;
+    let n = n.min(t.glyphs.len());
+    let at = t.glyphs.get(n).map_or(t.width, |g| g.x);
     let head = ShapedText { glyphs: t.glyphs[..n].to_vec(), width: at };
     let tail = ShapedText {
         glyphs: t.glyphs[n..].iter().map(|g| Glyph { x: g.x - at, ..*g }).collect(),

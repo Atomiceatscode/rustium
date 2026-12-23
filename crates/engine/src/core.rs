@@ -10,7 +10,7 @@ use rustium_dom::{Document, NodeData, NodeId};
 use rustium_html::{Options, Step, TreeBuilder};
 use rustium_layout::{Glyph, layout_document, Scrollbars, FontContext, Fragment, FragmentKind, PageUnits};
 use rustium_net::{decode_sheet, mime_essence, Request, Response};
-use rustium_paint::{
+use rustium_paint::{part_of, place_in,
     content_extent, hit_test, space_below, transform_space, Bar, Space, paint, Bitmap, Canvas, Hit, Rect, Resources, Scene, Scroll,
 };
 use rustium_url::Url;
@@ -662,8 +662,7 @@ impl Core {
                 urls.extend(url.filter(|u| !self.images.contains_key(*u)).map(Rc::from));
             }
             let pseudo = |p| self.styles.pseudo(n, p);
-            let all = [self.styles.get(n), pseudo(PseudoElement::Before), pseudo(PseudoElement::After)];
-            for s in all.into_iter().flatten() {
+            for s in self.styles.get(n).into_iter().chain(PseudoElement::STYLED.into_iter().filter_map(pseudo)) {
                 let layers = s.background.image.iter().chain(s.mask.image.iter()).filter_map(|i| match i {
                     Image::Url(u) => Some(u),
                     _ => None,
@@ -1196,7 +1195,7 @@ impl Core {
     }
 
     fn scene<'a>(&'a self, layout: &'a Fragment) -> Scene<'a> {
-        Scene { doc: &self.doc, page: layout, styles: &self.styles, scroll: &self.scroll, scale: self.viewport.scale }
+        Scene { doc: &self.doc, page: layout, styles: &self.styles, scroll: &self.scroll, scale: self.viewport.scale, selection: HashMap::new() }
     }
 
     /// Whether an image could not be loaded.
@@ -1238,7 +1237,12 @@ impl Core {
         }
         let mut res = std::mem::take(&mut self.res);
         if let Some(l) = &self.layout {
-            paint(&self.scene(l), canvas, &mut self.env.fonts.borrow_mut(), &mut res);
+            let mut scene = self.scene(l);
+            if self.selected.is_some() {
+                scene.selection = self.selected_parts();
+                scene.selection.retain(|&n, _| self.has_selection_style(n));
+            }
+            paint(&scene, canvas, &mut self.env.fonts.borrow_mut(), &mut res);
         }
         self.res = res;
         let bars = self.page_scrollbars();
@@ -1247,7 +1251,7 @@ impl Core {
             Bar::paint_page(&bars, &root, canvas, self.viewport.scale);
         }
         if self.selected.is_some() {
-            for r in self.selection_rects() {
+            for r in self.selection_rects(false) {
                 canvas.fill_box(&r, self.viewport.scale, [18, 51, 90, 90]);
             }
         }
@@ -1334,11 +1338,28 @@ impl Core {
     }
 
     /// The boxes of the selected text, in viewport coordinates.
-    pub(crate) fn selection_rects(&self) -> Vec<Rect> {
-        let Some(range) = &self.selected else { return Vec::new() };
+    pub(crate) fn selection_rects(&self, styled: bool) -> Vec<Rect> {
+        let parts = self.selected_parts();
+        let mut out = Vec::new();
+        self.text_runs(&mut |n, r, f, g| {
+            if let Some(&(from, to)) = parts.get(&n).filter(|_| !f.style.text.no_select && (styled || !self.has_selection_style(n))) {
+                out.extend(part_of(&r, g, from, to));
+            }
+        });
+        out
+    }
+
+    /// Whether the page says how a text looks when it is selected.
+    fn has_selection_style(&self, text: NodeId) -> bool {
+        self.doc.flat_parent(text).is_some_and(|p| self.styles.pseudo(p, PseudoElement::Selection).is_some())
+    }
+
+    /// The texts that are selected, and from where to where.
+    fn selected_parts(&self) -> HashMap<NodeId, (u32, u32)> {
+        let Some(range) = &self.selected else { return HashMap::new() };
         let (start, end) = (range.start.get(), range.end.get());
         if start == end || !self.in_page(start.0) {
-            return Vec::new();
+            return HashMap::new();
         }
         let doc = &self.doc;
         let is_text = |n: NodeId| matches!(doc.node(n).data, NodeData::Text(_));
@@ -1362,13 +1383,7 @@ impl Core {
                 break;
             }
         }
-        let mut out = Vec::new();
-        self.text_runs(&mut |n, r, f, g| {
-            if let Some(&(from, to)) = parts.get(&n).filter(|_| !f.style.text.no_select) {
-                out.extend(part_of(&r, g, from, to));
-            }
-        });
-        out
+        parts
     }
 
     /// The place in a text that is closest to a point of the viewport.
@@ -1637,42 +1652,6 @@ fn add_parse_error(doc: &mut Document, error: &str) {
             doc.append(Document::ROOT, root);
         }
     }
-}
-
-/// How far into a run a character starts. Characters without a glyph of their
-/// own lie between their neighbours.
-fn place_in(glyphs: &[Glyph], width: f32, at: u32) -> f32 {
-    let i = glyphs.iter().rposition(|g| g.at <= at);
-    let Some(i) = i else { return 0.0 };
-    let g = &glyphs[i];
-    if g.at == at {
-        return glyphs[..i].iter().rev().take_while(|h| h.at == at).last().unwrap_or(g).x;
-    }
-    let Some(next) = glyphs.get(i + 1).filter(|n| n.at > at) else { return width };
-    // White space has no glyph, and all of it but one character collapses.
-    if at > g.at + 1 {
-        return next.x;
-    }
-    (next.x - g.size * 0.25).max((g.x + next.x) / 2.0)
-}
-
-/// The box of the characters of a run that are in a range.
-fn part_of(r: &Rect, glyphs: &[Glyph], from: u32, to: u32) -> Option<Rect> {
-    let end = |i: usize| glyphs.get(i + 1).map_or(r.w(), |g| g.x);
-    let rtl = glyphs.len() > 1 && glyphs[0].at > glyphs[glyphs.len() - 1].at;
-    let (first, last) = (glyphs.iter().map(|g| g.at).min()?, glyphs.iter().map(|g| g.at).max()?);
-    if last < from || first >= to {
-        return None;
-    }
-    let (a, b) = if rtl {
-        let inside = |i: &usize| (from..to).contains(&glyphs[*i].at);
-        let all: Vec<usize> = (0..glyphs.len()).filter(inside).collect();
-        (glyphs[*all.first()?].x, end(*all.last()?))
-    } else {
-        let a = if from <= first { 0.0 } else { place_in(glyphs, r.w(), from) };
-        (a, if to > last { r.w() } else { place_in(glyphs, r.w(), to) })
-    };
-    (b > a).then(|| Rect { x0: r.x0 + a, x1: r.x0 + b, ..*r })
 }
 
 /// The base URL that a document asks for, or its own address.
