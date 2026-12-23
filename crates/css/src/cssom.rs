@@ -70,7 +70,7 @@ pub fn computed_names() -> &'static [&'static str] {
 /// Shorthands that stay as they are in a declaration block.
 const KEPT: &[&str] = &[
     "white-space", "border-spacing", "mask", "mask-position", "grid", "grid-template", "text-wrap",
-    "font-variant", "font-synthesis", "offset", "position-try", "text-box", "text-emphasis", "marker",
+    "font-synthesis", "offset", "position-try", "text-box", "text-emphasis", "marker",
     "animation-range", "scroll-timeline", "view-timeline", "timeline-trigger",
 ];
 
@@ -98,6 +98,12 @@ pub fn accepts(name: &str, value: &[Token]) -> bool {
     }
     if value.iter().any(|t| matches!(t, Token::Function(f) if matches!(&**f, "var" | "env"))) {
         return info(name).is_some();
+    }
+    if name == "background-position" && !is_wide(value) && !commas(value).into_iter().all(|t| {
+        let w = words(t);
+        position(w.iter().map(|t| serialize(name, t)).collect()).is_some()
+    }) {
+        return false;
     }
     supports(name, value) || (info(name).is_some() && !is_known(canonical(name)) && plausible(name, value))
 }
@@ -253,8 +259,82 @@ pub(crate) fn plausible(name: &str, value: &[Token]) -> bool {
     }
 }
 
+/// Whether a custom name cannot be written as an identifier.
+pub fn is_reserved(s: &str) -> bool {
+    ["none", "default"].iter().any(|w| s.eq_ignore_ascii_case(w)) || is_wide(&[Token::Ident(s.into())])
+}
+
 fn is_wide(value: &[Token]) -> bool {
     matches!(value, [Token::Ident(k)] if ["initial", "inherit", "unset", "revert", "revert-layer", "revert-rule"].iter().any(|w| k.eq_ignore_ascii_case(w)))
+}
+
+/// Whether `all` leaves a property alone.
+fn beyond_all(name: &str) -> bool {
+    name.starts_with("--") || matches!(name, "direction" | "unicode-bidi")
+}
+
+/// The canonical text of a keyframe's selector.
+pub fn keyframe_selector(t: &[Token]) -> Option<String> {
+    let one = |t: &[Token]| match trim(t) {
+        [Token::Percentage(p)] if (0.0..=100.0).contains(p) => Some(format!("{}%", num(*p))),
+        [t] if t.is_ident("from") => Some("0%".into()),
+        [t] if t.is_ident("to") => Some("100%".into()),
+        _ => None,
+    };
+    let l: Option<Vec<String>> = commas(t).into_iter().map(one).collect();
+    l.map(|l| l.join(", "))
+}
+
+/// The canonical text of what follows `@page`.
+pub fn page_selector(t: &[Token]) -> Option<String> {
+    let t = trim(t);
+    if t.is_empty() {
+        return Some(String::new());
+    }
+    let one = |t: &[Token]| {
+        let mut t = trim(t);
+        let mut out = String::new();
+        if let [Token::Ident(n), rest @ ..] = t {
+            if n.eq_ignore_ascii_case("auto") {
+                return None;
+            }
+            (out, t) = (escape(n), rest);
+        }
+        while let [Token::Colon, Token::Ident(n), rest @ ..] = t {
+            let n = n.to_ascii_lowercase();
+            if !matches!(n.as_str(), "left" | "right" | "first" | "blank") {
+                return None;
+            }
+            out += &format!(":{n}");
+            t = rest;
+        }
+        (t.is_empty() && !out.is_empty()).then_some(out)
+    };
+    let l: Option<Vec<String>> = commas(t).into_iter().map(one).collect();
+    l.map(|l| l.join(", "))
+}
+
+/// A descriptor that only `@page` has, as text.
+fn page_descriptor(name: &str, t: &[Token]) -> Option<String> {
+    let w = words(t);
+    let sizes = ["a5", "a4", "a3", "b5", "b4", "jis-b5", "jis-b4", "letter", "legal", "ledger"];
+    let is_way = |t: &[Token]| matches!(ident(t).as_str(), "portrait" | "landscape");
+    let is_length = |t: &&[Token]| matches!(t, [Token::Dimension(n, _)] if *n >= 0.0);
+    let ok = match name {
+        "page-orientation" => matches!(ident(t).as_str(), "upright" | "rotate-left" | "rotate-right"),
+        "size" => match w[..] {
+            [a] if ident(a) == "auto" || is_way(a) => true,
+            [a] if sizes.contains(&ident(a).as_str()) => true,
+            [a, b] if is_way(a) && sizes.contains(&ident(b).as_str()) => return Some(format!("{} {}", ident(b), ident(a))),
+            [a, b] if is_way(b) && sizes.contains(&ident(a).as_str()) => true,
+            _ => (1..=2).contains(&w.len()) && w.iter().all(is_length),
+        },
+        _ => return None,
+    };
+    ok.then(|| {
+        let l: Vec<String> = w.iter().map(|t| serialize("width", t).to_ascii_lowercase()).collect();
+        if l.len() == 2 && l[0] == l[1] { l[0].clone() } else { l.join(" ") }
+    })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -268,11 +348,16 @@ pub struct Decl {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Block {
     pub decls: Vec<Decl>,
+    /// It belongs to an `@page` rule.
+    pub page: bool,
 }
 
 impl Block {
     pub fn parse(text: &str) -> Block {
-        let mut b = Block::default();
+        Block::parse_for(text, false)
+    }
+    pub fn parse_for(text: &str, page: bool) -> Block {
+        let mut b = Block { page, ..Default::default() };
         for d in parse_declarations(text) {
             b.put(&d.name, &d.value, d.important, true);
         }
@@ -289,6 +374,12 @@ impl Block {
         if name.starts_with("--") {
             return self.store(name, custom_value(value), important, last_wins);
         }
+        if self.page && matches!(name, "size" | "page-orientation") {
+            return match page_descriptor(name, trim(value)) {
+                Some(v) => self.store(name, v, important, last_wins),
+                None => false,
+            };
+        }
         let name = canonical(name);
         if !accepts(name, value) {
             return false;
@@ -300,7 +391,31 @@ impl Block {
         changed
     }
 
+    /// What `all` gives a property that has no declaration of its own.
+    fn from_all(&self, name: &str) -> Option<&Decl> {
+        self.decls.iter().find(|d| d.name == "all" && name != "all" && !beyond_all(name))
+    }
+    fn find_or_all(&self, name: &str) -> Option<&Decl> {
+        self.find(name).or_else(|| self.from_all(name))
+    }
+
     fn store(&mut self, name: &str, value: String, important: bool, last_wins: bool) -> bool {
+        if name == "all" {
+            if last_wins && !important && self.find("all").is_some_and(|d| d.important) {
+                return false;
+            }
+            self.decls.retain(|d| beyond_all(&d.name) || last_wins && d.important && !important);
+        } else if let Some(all) = self.from_all(name) {
+            if last_wins && all.important && !important {
+                return false;
+            }
+            // It says so already.
+            if all.important == important && all.value == value {
+                let had = self.decls.len();
+                self.decls.retain(|d| d.name != name);
+                return self.decls.len() != had;
+            }
+        }
         // What a longhand set before does not matter after its shorthand.
         if KEPT.contains(&name) {
             if let Some(i) = info(name) {
@@ -335,11 +450,21 @@ impl Block {
 
     pub fn get(&self, name: &str) -> String {
         let name = canonical(name);
+        if name == "all" && self.decls.iter().any(|d| !beyond_all(&d.name) && d.name != "all") {
+            return String::new();
+        }
         if let Some(d) = self.find(name) {
             return d.value.clone();
         }
-        let Some(i) = info(name).filter(|i| i.longhands.len() > 1) else { return String::new() };
-        let parts: Option<Vec<&Decl>> = i.longhands.iter().map(|l| self.find(l)).collect();
+        let Some(i) = info(name).filter(|i| i.longhands.len() > 1) else {
+            return self.from_all(name).map_or(String::new(), |d| d.value.clone());
+        };
+        self.whole(name, i, &|l| self.find_or_all(l))
+    }
+
+    /// A shorthand put together from its longhands.
+    fn whole<'a>(&'a self, name: &str, i: &Info, find: &dyn Fn(&str) -> Option<&'a Decl>) -> String {
+        let parts: Option<Vec<&Decl>> = i.longhands.iter().map(|l| find(l)).collect();
         match parts {
             Some(p) if p.iter().all(|d| d.important == p[0].important) => {
                 let values: Vec<&str> = p.iter().map(|d| d.value.as_str()).collect();
@@ -351,7 +476,7 @@ impl Block {
 
     pub fn important(&self, name: &str) -> bool {
         let name = canonical(name);
-        if let Some(d) = self.find(name) {
+        if let Some(d) = self.find_or_all(name) {
             return d.important;
         }
         let longhands = info(name).map_or(&[][..], |i| &i.longhands[..]);
@@ -363,6 +488,9 @@ impl Block {
         let name = canonical(name);
         let longhands = info(name).map_or(&[][..], |i| &i.longhands[..]);
         let before = self.decls.len();
+        if name == "all" {
+            self.decls.retain(|d| beyond_all(&d.name));
+        }
         self.decls.retain(|d| d.name != name && !longhands.contains(&d.name.as_str()));
         self.decls.len() != before
     }
@@ -382,7 +510,7 @@ impl std::fmt::Display for Block {
                 if longhands.iter().any(|l| done.contains(l)) || self.find(p).is_some() {
                     continue;
                 }
-                let v = self.get(p);
+                let v = self.whole(p, &table().infos[p], &|l| self.find(l));
                 if !v.is_empty() {
                     done.extend(longhands);
                     out = (p, v);
@@ -520,8 +648,42 @@ pub fn expand(name: &str, value: &[Token]) -> Vec<(&'static str, String)> {
             let auto = grow.is_none();
             flex(i, &or(grow, "1"), &or(shrink, "1"), &or(basis, if auto { "auto" } else { "0%" }))
         }
+        "background-position" | "mask-position" => {
+            let lists: Option<Vec<(String, String)>> = commas(value).into_iter().map(|t| {
+                position(words(t).into_iter().map(|t| serialize("background-position", t)).collect())
+            }).collect();
+            let Some(l) = lists else { return whole() };
+            let (a, b): (Vec<String>, Vec<String>) = l.into_iter().unzip();
+            vec![(i.longhands[0], a.join(", ")), (i.longhands[1], b.join(", "))]
+        }
         "background" => expand_background(value),
         "font" => expand_font(i, value, &w),
+        "font-variant" => {
+            let mut out = all("normal");
+            if ident(value) == "none" {
+                out[0].1 = "none".into();
+            }
+            for t in w.iter().filter(|t| !matches!(ident(t).as_str(), "normal" | "none")) {
+                let id = match t {
+                    [Token::Function(f), ..] => f.to_ascii_lowercase(),
+                    t => ident(t),
+                };
+                let of = match id.as_str() {
+                    k if k.ends_with("-ligatures") || k.ends_with("contextual") => "ligatures",
+                    k if k.ends_with("caps") || k == "unicase" => "caps",
+                    k if k.ends_with("-nums") || k.ends_with("-fractions") || matches!(k, "ordinal" | "slashed-zero") => "numeric",
+                    k if k.starts_with("jis") || matches!(k, "simplified" | "traditional" | "full-width" | "proportional-width" | "ruby") => "east-asian",
+                    "sub" | "super" => "position",
+                    "text" | "emoji" | "unicode" => "emoji",
+                    _ => "alternates",
+                };
+                if let Some(o) = out.iter_mut().find(|o| o.0.ends_with(of)) {
+                    let v = serialize(o.0, t);
+                    o.1 = if o.1 == "normal" { v } else { format!("{} {v}", o.1) };
+                }
+            }
+            out
+        }
         "transition" => layers(i, value, |w| {
             let (mut property, mut times, mut easing, mut behavior) = (None, Vec::new(), None, None);
             for t in w {
@@ -699,13 +861,58 @@ fn layers(
         .collect()
 }
 
+/// The two parts of a position, or nothing if it is invalid.
+fn position(mut w: Vec<String>) -> Option<(String, String)> {
+    let across = |s: &String| matches!(s.as_str(), "left" | "right");
+    let down = |s: &String| matches!(s.as_str(), "top" | "bottom");
+    let word = |s: &String| across(s) || down(s) || s == "center";
+    match w.len() {
+        1 if down(&w[0]) => w.insert(0, "center".into()),
+        1 => w.push("center".into()),
+        2 => {
+            if down(&w[0]) || across(&w[1]) {
+                w.swap(0, 1);
+                if !word(&w[0]) || !word(&w[1]) {
+                    return None;
+                }
+            }
+            if down(&w[0]) || across(&w[1]) {
+                return None;
+            }
+        }
+        3 | 4 => {
+            // Each side can have a distance from it.
+            let mut parts: Vec<(String, bool)> = Vec::new();
+            for t in w {
+                match parts.last_mut() {
+                    _ if word(&t) => parts.push((t, false)),
+                    Some((side, far)) if !*far && side != "center" => {
+                        *side += &format!(" {t}");
+                        *far = true;
+                    }
+                    _ => return None,
+                }
+            }
+            let [(a, _), (b, _)] = &parts[..] else { return None };
+            let (a, b) = if down(&a.split(' ').next()?.into()) || across(&b.split(' ').next()?.into()) { (b, a) } else { (a, b) };
+            if down(&a.split(' ').next()?.into()) || across(&b.split(' ').next()?.into()) {
+                return None;
+            }
+            return Some((a.clone(), b.clone()));
+        }
+        _ => return None,
+    }
+    let b = w.pop()?;
+    Some((w.pop()?, b))
+}
+
 fn expand_background(value: &[Token]) -> Vec<(&'static str, String)> {
     let i = info("background").expect("a known property");
     let mut color = "initial".to_string();
     let mut out = layers(i, value, |w| {
         // image, position x, position y, size, repeat, attachment, origin, clip, color
         let mut out: Vec<Option<String>> = vec![None; 9];
-        let (mut position, mut size, mut after_slash) = (Vec::new(), Vec::new(), false);
+        let (mut places, mut size, mut after_slash) = (Vec::new(), Vec::new(), false);
         for t in w {
             let id = ident(t);
             match id.as_str() {
@@ -726,21 +933,12 @@ fn expand_background(value: &[Token]) -> Vec<(&'static str, String)> {
                     out[0] = Some(serialize("background-image", t))
                 }
                 _ if after_slash => size.push(serialize("background-size", t)),
-                _ => position.push(serialize("background-position", t)),
+                _ => places.push(serialize("background-position", t)),
             }
         }
-        if !position.is_empty() {
-            let vertical = |s: &str| matches!(s, "top" | "bottom");
-            let horizontal = |s: &str| matches!(s, "left" | "right");
-            match position.len() {
-                1 if vertical(&position[0]) => position.insert(0, "center".into()),
-                1 => position.push("center".into()),
-                2 if vertical(&position[0]) || horizontal(&position[1]) => position.swap(0, 1),
-                _ => {}
-            }
-            let half = position.len() / 2;
-            out[1] = Some(position[..half].join(" "));
-            out[2] = Some(position[half..].join(" "));
+        if let Some((x, y)) = position(places) {
+            out[1] = Some(x);
+            out[2] = Some(y);
         }
         if !size.is_empty() {
             out[3] = Some(size.join(" "));
@@ -893,7 +1091,23 @@ pub fn compose(name: &str, longhands: &[&str], v: &[&str]) -> String {
             }
             v[..n].join(" / ")
         }
+        "background-position" => {
+            let (a, b) = (split_top(v[0]), split_top(v[1]));
+            if a.len() != b.len() {
+                return String::new();
+            }
+            let of = |s: &str| if s == "initial" { "0%".to_string() } else { s.to_string() };
+            a.iter().zip(&b).map(|(a, b)| format!("{} {}", of(a), of(b))).collect::<Vec<_>>().join(", ")
+        }
         "flex" => v.join(" "),
+        "font-variant" => {
+            let own: Vec<&str> = v.iter().copied().filter(|x| !matches!(*x, "normal" | "initial")).collect();
+            match own[..] {
+                [] => "normal".into(),
+                [_, _, ..] if v[0] == "none" => String::new(),
+                _ => own.join(" "),
+            }
+        }
         "border-image" => {
             let usual = ["none", "100%", "1", "0", "stretch"];
             let own = |k: usize| v[k] != usual[k] && v[k] != "initial";
@@ -1000,7 +1214,7 @@ pub fn color(c: Color) -> String {
     format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, num(a))
 }
 
-pub(crate) fn quoted(s: &str) -> String {
+pub fn quoted(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {
         match c {

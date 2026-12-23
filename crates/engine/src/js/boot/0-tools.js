@@ -121,7 +121,8 @@ function indexed(cls, list, named) {
     for (const part of ['value', 'get', 'set']) {
       const f = d[part];
       if (!callable(f)) continue;
-      const o = { [f.name]: function (...a) { return Reflect.apply(f, real.get(this) ?? this, a); } };
+      const o = { [f.name]: function (...a) { if (a.length < f.length) throw new TypeError(`Failed to execute '${String(k)}' on '${cls.name}': ${f.length} argument${f.length > 1 ? 's' : ''} required, but only ${a.length} present.`); return Reflect.apply(f, real.get(this) ?? this, a); } };
+      Object.defineProperty(o[f.name], 'length', { value: f.length, configurable: true });
       d[part] = o[f.name];
     }
     Object.defineProperty(cls.prototype, k, d);

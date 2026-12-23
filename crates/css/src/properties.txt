@@ -29,9 +29,10 @@ background-attachment=scroll
 background-blend-mode=normal
 background-clip=border-box
 background-color=rgba(0, 0, 0, 0)
+background-position-x=0%
+background-position-y=0%
 background-image=none
 background-origin=padding-box
-background-position=0% 0%
 background-repeat=repeat
 background-size=auto
 baseline-shift=0px
@@ -169,7 +170,6 @@ font-style=normal
 font-synthesis-small-caps=auto
 font-synthesis-style=auto
 font-synthesis-weight=auto
-font-variant=normal
 font-variant-alternates=normal
 font-variant-caps=normal
 font-variant-east-asian=normal
@@ -482,8 +482,7 @@ all~
 animation>animation-duration,animation-timing-function,animation-delay,animation-iteration-count,animation-direction,animation-fill-mode,animation-play-state,animation-name,animation-timeline,animation-range-start,animation-range-end
 animation-range>animation-range-start,animation-range-end
 background>background-image,background-position-x,background-position-y,background-size,background-repeat,background-attachment,background-origin,background-clip,background-color
-background-position-x~0%
-background-position-y~0%
+background-position>background-position-x,background-position-y
 border>border-top-color,border-top-style,border-top-width,border-right-color,border-right-style,border-right-width,border-bottom-color,border-bottom-style,border-bottom-width,border-left-color,border-left-style,border-left-width,border-image-source,border-image-slice,border-image-width,border-image-outset,border-image-repeat
 border-block>border-block-start-color,border-block-start-style,border-block-start-width,border-block-end-color,border-block-end-style,border-block-end-width
 border-block-color>border-block-start-color,border-block-end-color
@@ -527,6 +526,7 @@ corner-shape>corner-top-left-shape,corner-top-right-shape,corner-bottom-right-sh
 corner-top-shape>corner-top-left-shape,corner-top-right-shape
 flex>flex-grow,flex-shrink,flex-basis
 flex-flow>flex-direction,flex-wrap
+font-variant>font-variant-ligatures,font-variant-caps,font-variant-alternates,font-variant-numeric,font-variant-east-asian,font-variant-position,font-variant-emoji
 font>font-style,font-variant-ligatures,font-variant-caps,font-variant-numeric,font-variant-east-asian,font-variant-alternates,font-variant-position,font-variant-emoji,font-weight,font-stretch,font-size,line-height,font-family,font-optical-sizing,font-size-adjust,font-kerning,font-feature-settings,font-variation-settings,font-language-override
 font-synthesis>font-synthesis-weight,font-synthesis-style,font-synthesis-small-caps
 gap>row-gap,column-gap

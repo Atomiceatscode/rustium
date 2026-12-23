@@ -532,6 +532,8 @@ pub fn targets(name: &str, s: &ComputedStyle) -> Vec<Rc<str>> {
             out.extend(NAMES.iter().map(|&n| Rc::from(n)));
             let raw = s.raw.iter().chain(s.text.raw.iter()).map(|r| r.0);
             out.extend(raw.filter(|r| !is_unanimated(r)).map(Rc::from));
+        } else if name.starts_with("background-position-") {
+            out.push("background-position".into());
         } else if let Some(l) = longhands_of(&name) {
             l.iter().for_each(|l| add(l, s, out));
         } else if NAMES.contains(&name.as_str()) || name.starts_with("font-") {

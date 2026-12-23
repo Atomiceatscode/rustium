@@ -29,6 +29,49 @@ pub struct StyleRule {
     pub layer: Option<Rc<str>>,
 }
 
+/// What follows `@import`.
+pub struct ImportParts<'a> {
+    pub url: &'a Rc<str>,
+    /// Empty for a layer without a name.
+    pub layer: Option<Rc<str>>,
+    pub supports: Option<&'a [Token]>,
+    pub media: &'a [Token],
+}
+
+pub fn import_prelude(t: &[Token]) -> Option<ImportParts<'_>> {
+    let (url, n) = match t {
+        [Token::Url(u) | Token::String(u), ..] => (u, 1),
+        [Token::Function(f), Token::String(u), Token::CloseParen, ..] if &**f == "url" => (u, 3),
+        _ => return None,
+    };
+    let mut rest = trim(t.get(n..).unwrap_or(&[]));
+    let (mut layer, mut supports) = (None, None);
+    let after = |t: &'_ [Token], end: usize| (end + 1).min(t.len());
+    match rest.first() {
+        Some(t) if t.is_ident("layer") => {
+            layer = Some("".into());
+            rest = trim(&rest[1..]);
+        }
+        Some(Token::Function(f)) if &**f == "layer" => {
+            let end = block_end(rest, 0);
+            // Anything else in there makes it a media query that never holds.
+            let mut names = trim(&rest[1..end]).to_vec();
+            let fits = names.iter().enumerate().all(|(i, t)| if i % 2 == 0 { matches!(t, Token::Ident(_)) } else { *t == Token::Delim('.') });
+            if fits && names.len() % 2 == 1 {
+                layer = layer_names(&std::mem::take(&mut names)).into_iter().next().map(|n| n.as_str().into());
+                rest = trim(&rest[after(rest, end)..]);
+            }
+        }
+        _ => {}
+    }
+    if matches!(rest.first(), Some(Token::Function(f)) if &**f == "supports") {
+        let end = block_end(rest, 0);
+        supports = Some(&rest[1..end]);
+        rest = trim(&rest[after(rest, end)..]);
+    }
+    Some(ImportParts { url, layer, supports, media: rest })
+}
+
 /// The part of the tree that an `@scope` rule is about.
 #[derive(Debug)]
 pub struct Scope {
@@ -266,32 +309,15 @@ impl Stylesheet {
                 }
             }
             "import" if !has_block && early && self.namespaces == Default::default() => {
-                let url = match prelude {
-                    [Token::Url(u) | Token::String(u), ..] => Some((u, 1)),
-                    [Token::Function(f), Token::String(u), ..] if &**f == "url" => Some((u, 3)),
-                    _ => None,
-                };
-                if let Some((url, n)) = url {
-                    let mut rest = trim(prelude.get(n..).unwrap_or(&[]));
-                    let mut layer = None;
-                    if rest.first().is_some_and(|t| t.is_ident("layer")) {
-                        layer = Some(anonymous());
-                        rest = trim(&rest[1..]);
-                    } else if matches!(rest.first(), Some(Token::Function(f)) if &**f == "layer") {
-                        let end = block_end(rest, 0);
-                        layer = layer_names(&rest[1..end]).into_iter().next();
-                        rest = trim(rest.get(end + 1..).unwrap_or(&[]));
-                    }
-                    if matches!(rest.first(), Some(Token::Function(f)) if &**f == "supports") {
-                        let end = block_end(rest, 0);
-                        let bare = [&[Token::OpenParen], &rest[1..end], &[Token::CloseParen]].concat();
-                        if !media::supports(&rest[1..end]) && !media::supports(&bare) {
+                if let Some(i) = import_prelude(prelude) {
+                    if let Some(t) = i.supports {
+                        let bare = [&[Token::OpenParen], t, &[Token::CloseParen]].concat();
+                        if !media::supports(t) && !media::supports(&bare) {
                             return end + 1;
                         }
-                        rest = trim(rest.get(end + 1..).unwrap_or(&[]));
                     }
-                    let layer = layer.map(|l| l.into());
-                    self.imports.push(Import { url: url.clone(), media: rest.into(), layer, before: self.layers.clone() });
+                    let layer = i.layer.map(|l| if l.is_empty() { anonymous().into() } else { l });
+                    self.imports.push(Import { url: i.url.clone(), media: i.media.into(), layer, before: self.layers.clone() });
                 }
             }
             "namespace" if !has_block && early => {

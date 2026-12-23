@@ -333,6 +333,17 @@ fn parse_all(t: &[Token], around: Around, show: bool) -> Option<(Vec<Selector>, 
     Some((all, text, dropped))
 }
 
+/// The pseudo-element that a text names, for `getComputedStyle()`: nothing if
+/// it is invalid, and nothing inside for one that no page can see.
+pub fn pseudo_element(t: &[Token]) -> Option<Option<PseudoElement>> {
+    let spaces = Namespaces::default();
+    let mut l = parse_in(t, Around { parent: None, namespaces: &spaces })?;
+    let s = l.pop().filter(|_| l.is_empty() && !t.contains(&Token::Whitespace))?;
+    let alone = |l: &[Simple]| matches!(l, [] | [Simple::Never]);
+    let part = s.subject().is_empty() || matches!(t, [Token::Colon, Token::Colon, ..]);
+    (part && matches!(&s.compounds[..], [(l, _)] if alone(l))).then_some(s.pseudo)
+}
+
 fn combinator_text(c: Combinator) -> &'static str {
     match c {
         Combinator::Child => " > ",

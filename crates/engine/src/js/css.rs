@@ -16,6 +16,8 @@ enum Of {
     Computed(NodeId, Option<PseudoElement>),
     /// A rule, with a function to call after changes.
     Rule(RefCell<Rc<Block>>, Value),
+    /// The computed style of a pseudo-element that does not exist.
+    Nothing,
 }
 struct Style(Of);
 impl HostData for Style {
@@ -55,6 +57,7 @@ fn block(vm: &mut Vm, s: &Style) -> Option<Rc<Block>> {
         }
         Of::Rule(b, _) => Some(b.borrow().clone()),
         Of::Computed(..) => None,
+        Of::Nothing => Some(Rc::default()),
     }
 }
 
@@ -71,7 +74,7 @@ fn store(vm: &mut Vm, s: &Style, b: Block) -> Res<()> {
             *old.borrow_mut() = Rc::new(b);
             vm.call(*f, Value::Undefined, &[text])?;
         }
-        Of::Computed(..) => {}
+        Of::Computed(..) | Of::Nothing => {}
     }
     Ok(())
 }
@@ -340,19 +343,14 @@ pub(super) fn get_computed_style(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
         let args = args.to_vec();
         return frames::within(vm, r, |vm| get_computed_style(vm, Value::Undefined, &args));
     }
-    let pseudo = nullable_text(vm, args, 1)?.unwrap_or_default().to_ascii_lowercase();
-    let pseudo = match pseudo.trim_start_matches(':') {
-        "before" => Some(PseudoElement::Before),
-        "after" => Some(PseudoElement::After),
-        "marker" => Some(PseudoElement::Marker),
-        "first-letter" => Some(PseudoElement::FirstLetter),
-        "first-line" => Some(PseudoElement::FirstLine),
-        "selection" => Some(PseudoElement::Selection),
-        "backdrop" => Some(PseudoElement::Backdrop),
-        "file-selector-button" | "-webkit-file-upload-button" => Some(PseudoElement::FileButton),
-        "placeholder" => Some(PseudoElement::Placeholder),
-        _ => None,
-    };
+    let pseudo = nullable_text(vm, args, 1)?.unwrap_or_default();
+    // Without a colon it means the element.
+    let pseudo = if pseudo.starts_with(':') { Some(rustium_css::selector::pseudo_element(&rustium_css::tokenizer::tokenize(&pseudo))) } else { None };
+    if let Some(None) = pseudo {
+        return Ok(Value::Obj(new_exotic(vm, c::CSS_STYLE_DECLARATION, 0, Some(Rc::new(Style(Of::Nothing))))));
+    }
+    // Those that no page can see look like what they are in.
+    let pseudo = pseudo.flatten().flatten();
     let s = Style(Of::Computed(n, pseudo));
     Ok(Value::Obj(new_exotic(vm, c::CSS_STYLE_DECLARATION, 0, Some(Rc::new(s)))))
 }
@@ -396,7 +394,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             string(vm, cssom::escape(&s))
         }),
         M::Fn("newStyle", 2, |vm, _, args| {
-            let b = Block::parse(&text(vm, args, 0)?);
+            let b = Block::parse_for(&text(vm, args, 0)?, vm.truthy(arg(args, 2)));
             let s = Style(Of::Rule(RefCell::new(Rc::new(b)), arg(args, 1)));
             Ok(Value::Obj(new_exotic(vm, c::CSS_STYLE_DECLARATION, 0, Some(Rc::new(s)))))
         }),
@@ -473,6 +471,51 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let around = Around { parent: parent.as_ref(), namespaces: &spaces };
             nullable_string(vm, selector::text(rustium_css::parser::trim(&t), around).map(|t| t.0))
         }),
+        // What new style objects inherit from.
+        M::Fn("setStyleProto", 1, |vm, _, args| {
+            if let Value::Obj(o) = arg(args, 0) {
+                js(vm).protos[c::CSS_STYLE_DECLARATION as usize] = o;
+            }
+            Ok(Value::Undefined)
+        }),
+        // The name of `@keyframes`, or nothing if it is invalid.
+        M::Fn("keyframesName", 1, |vm, _, args| {
+            use rustium_css::tokenizer::Token;
+            let t = rustium_css::tokenizer::tokenize(&text(vm, args, 0)?);
+            let name = match rustium_css::parser::trim(&t) {
+                [Token::String(s)] => Some(s.to_string()),
+                [Token::Ident(s)] if !cssom::is_reserved(s) => Some(s.to_string()),
+                _ => None,
+            };
+            nullable_string(vm, name)
+        }),
+        // A name as an identifier, or as a string if it would mean something
+        // else.
+        M::Fn("nameText", 1, |vm, _, args| {
+            let s = text(vm, args, 0)?;
+            string(vm, if cssom::is_reserved(&s) || s.is_empty() { cssom::quoted(&s) } else { cssom::escape(&s) })
+        }),
+        // The address of an `@import`, its layer, condition and media.
+        M::Fn("importRule", 1, |vm, _, args| {
+            let t = rustium_css::tokenizer::tokenize(&text(vm, args, 0)?);
+            let Some(i) = rustium_css::parser::import_prelude(rustium_css::parser::trim(&t)) else { return Ok(Value::Null) };
+            let show = |t: &[rustium_css::tokenizer::Token]| cssom::serialize("", t);
+            let l = vec![
+                string(vm, i.url.to_string())?,
+                nullable_string(vm, i.layer.map(|l| l.to_string()))?,
+                nullable_string(vm, i.supports.map(show))?,
+                string(vm, show(i.media))?,
+            ];
+            Ok(Value::Obj(vm.new_array(l)))
+        }),
+        M::Fn("keyframeSelector", 1, |vm, _, args| {
+            let t = rustium_css::tokenizer::tokenize(&text(vm, args, 0)?);
+            nullable_string(vm, cssom::keyframe_selector(&t))
+        }),
+        M::Fn("pageSelector", 1, |vm, _, args| {
+            let t = rustium_css::tokenizer::tokenize(&text(vm, args, 0)?);
+            nullable_string(vm, cssom::page_selector(&t))
+        }),
         // The prefix and the address of an `@namespace` rule.
         M::Fn("namespaceRule", 1, |vm, _, args| {
             let t = rustium_css::tokenizer::tokenize(&text(vm, args, 0)?);
@@ -517,6 +560,10 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         M::Fn("counterName", 1, |vm, _, args| {
             let t = rustium_css::tokenizer::tokenize(&text(vm, args, 0)?);
             nullable_string(vm, rustium_css::counter_style::rule_name(&t).map(|n| n.to_string()))
+        }),
+        M::Fn("quoted", 1, |vm, _, args| {
+            let t = text(vm, args, 0)?;
+            Ok(vm.new_str(cssom::quoted(&t)))
         }),
         M::Fn("escapeCss", 1, |vm, _, args| {
             let t = text(vm, args, 0)?;
@@ -656,10 +703,11 @@ pub(super) const DEFS: &[Def] = &[Def {
             |vm, this, args| {
                 let s = data(vm, this)?;
                 let t = text(vm, args, 0)?;
-                if let Of::Computed(..) = s.0 {
+                if let Of::Computed(..) | Of::Nothing = s.0 {
                     return Err(read_only(vm, "cssText"));
                 }
-                store(vm, &s, Block::parse(&t))?;
+                let page = block(vm, &s).is_some_and(|b| b.page);
+                store(vm, &s, Block::parse_for(&t, page))?;
                 Ok(Value::Undefined)
             },
         ),
