@@ -63,6 +63,8 @@ pub enum MarkerContent {
 #[derive(Clone, Debug)]
 pub struct Marker {
     pub content: MarkerContent,
+    /// Shown instead once it is there.
+    pub image: Option<Rc<str>>,
     pub style: Rc<ComputedStyle>,
 }
 
@@ -245,6 +247,7 @@ impl Builder<'_> {
             return;
         }
         self.count(&style, depth);
+        self.count_items(n, &style, depth);
         if e.is_html("br") {
             out.push(self.tree.push(node(BoxKind::LineBreak, style, Some(n), Vec::new())));
             return;
@@ -265,6 +268,7 @@ impl Builder<'_> {
             return;
         }
         let mut kids = Vec::new();
+        let mut marker = None;
         let mut legend = None;
         let control = self.form_control(n, e, &style, &mut kids);
         let fits_content = e.ns == Namespace::Html
@@ -274,6 +278,12 @@ impl Builder<'_> {
             Rc::make_mut(&mut style).display = Display::InlineBlock;
         }
         if control.is_none() {
+            if style.display == Display::ListItem {
+                marker = self.marker(Some(n), &style);
+                if style.text.list_style_inside {
+                    marker = marker.and_then(|m| self.inside_marker(m, &mut kids));
+                }
+            }
             self.pseudo(n, PseudoElement::Before, &mut kids, depth + 1);
             // A closed <details> shows only its first summary.
             let closed = e.is_html("details") && e.attr("open").is_none();
@@ -300,7 +310,6 @@ impl Builder<'_> {
             };
             legend = kids.iter().position(is_legend).map(|i| kids.remove(i));
         }
-        let marker = (style.display == Display::ListItem).then(|| self.marker(n, &style)).flatten();
         self.leave(depth);
         let is_box = !matches!(style.display, Display::Inline | Display::Contents);
         self.finish(style, Some(n), kids, marker, out);
@@ -585,22 +594,11 @@ impl Builder<'_> {
             return;
         }
         for (name, v) in s.counter_reset.iter() {
-            let c = self.counters.entry(name.clone()).or_default();
-            // Replaces a counter created by an earlier sibling.
-            while c.last().is_some_and(|c| c.depth >= depth) {
-                c.pop();
-            }
-            c.push(Counter { depth, value: *v });
+            self.reset_counter(name.clone(), *v, depth);
         }
         for (list, add) in [(&s.counter_increment, true), (&s.counter_set, false)] {
             for (name, v) in list.iter() {
-                let c = self.counters.entry(name.clone()).or_default();
-                if c.is_empty() {
-                    c.push(Counter { depth, value: 0 });
-                }
-                if let Some(c) = c.last_mut() {
-                    c.value = if add { c.value.saturating_add(*v) } else { *v };
-                }
+                self.change_counter(name.clone(), *v, add, depth);
             }
         }
     }
@@ -618,6 +616,16 @@ impl Builder<'_> {
         let Some(style) = self.styles.pseudo(n, which).cloned() else { return };
         self.count(&style, depth);
         let mut kids = Vec::new();
+        let mut marker = None;
+        if style.display == Display::ListItem {
+            if !style.counter_increment.iter().any(|c| &*c.0 == "list-item") {
+                self.change_counter("list-item".into(), 1, true, depth);
+            }
+            marker = self.marker(None, &style);
+            if style.text.list_style_inside {
+                marker = marker.and_then(|m| self.inside_marker(m, &mut kids));
+            }
+        }
         let mut text = String::new();
         for item in style.content.clone().iter().flat_map(|c| c.iter()) {
             if let ContentItem::Url(u) = item {
@@ -630,7 +638,7 @@ impl Builder<'_> {
             }
         }
         self.text(&text, &style, None, &mut kids);
-        self.finish(style, None, kids, None, out);
+        self.finish(style, None, kids, marker, out);
     }
 
     /// Appends the text of one item of a `content` property.
@@ -640,13 +648,7 @@ impl Builder<'_> {
             ContentItem::Attr(a) => out.push_str(n.and_then(|n| self.doc.attr(n, a)).unwrap_or("")),
             ContentItem::Counter { name, join, style } => {
                 let values: Vec<i32> = self.counters.get(name).map_or(vec![0], |c| c.iter().map(|c| c.value).collect());
-                let text = |v: &i32| match style {
-                    ListStyle::None => String::new(),
-                    ListStyle::Disc => "\u{2022}".into(),
-                    ListStyle::Circle => "\u{25e6}".into(),
-                    ListStyle::Square => "\u{25aa}".into(),
-                    ty => counter_text(*v, *ty),
-                };
+                let text = |v: &i32| self.styles.counters.counter(style, *v);
                 match join {
                     Some(j) => out.push_str(&values.iter().map(text).collect::<Vec<_>>().join(j)),
                     None => out.push_str(&values.last().map(text).unwrap_or_else(|| text(&0))),
@@ -666,44 +668,106 @@ impl Builder<'_> {
         }
     }
 
-    fn marker(&mut self, n: NodeId, style: &Rc<ComputedStyle>) -> Option<Rc<Marker>> {
-        let style = self.styles.pseudo(n, PseudoElement::Marker).unwrap_or(style).clone();
+    /// Makes a marker the first thing in its list item. Shapes are left.
+    fn inside_marker(&mut self, m: Rc<Marker>, kids: &mut Vec<BoxId>) -> Option<Rc<Marker>> {
+        let mut s = ComputedStyle::inherit_from(&m.style);
+        s.display = Display::Inline;
+        if let Some(u) = &m.image {
+            s.margin[1] = rustium_css::Size::Lp(rustium_css::Lp::px(7.0));
+            let image = Replaced::Image { url: u.clone(), alt: "".into() };
+            kids.push(self.tree.push(node(BoxKind::Replaced(image), Rc::new(s), None, Vec::new())));
+            return None;
+        }
+        let MarkerContent::Text(t) = &m.content else { return Some(m) };
+        s.text_mut().white_space = WhiteSpace::Pre;
+        let s = Rc::new(s);
+        let mut text = Vec::new();
+        self.text(t, &s, None, &mut text);
+        kids.push(self.tree.push(node(BoxKind::Inline, s, None, text)));
+        None
+    }
+
+    fn marker(&mut self, n: Option<NodeId>, style: &Rc<ComputedStyle>) -> Option<Rc<Marker>> {
+        let style = n.and_then(|n| self.styles.pseudo(n, PseudoElement::Marker)).unwrap_or(style).clone();
         let own_text = style.content.clone().map(|c| {
             let mut t = String::new();
-            c.iter().for_each(|i| self.content_text(i, Some(n), &style, &mut t));
+            c.iter().for_each(|i| self.content_text(i, n, &style, &mut t));
             t
         });
+        let image = style.list_image().filter(|_| own_text.is_none());
         let shape = |s| MarkerContent::Shape(s);
-        let content = match (own_text, style.text.list_style_type) {
+        let content = match (own_text, &style.text.list_style_type) {
             (Some(t), _) => MarkerContent::Text(t.into()),
-            (_, ListStyle::None) => return None,
+            (_, ListStyle::None) if image.is_none() => return None,
             (_, ListStyle::Disc) => shape(Shape::Disc),
             (_, ListStyle::Circle) => shape(Shape::Circle),
             (_, ListStyle::Square) => shape(Shape::Square),
             (_, ListStyle::DisclosureOpen) => shape(Shape::Open),
             (_, ListStyle::DisclosureClosed) => shape(Shape::Closed),
-            (_, ty) => MarkerContent::Text(format!("{}. ", counter_text(self.ordinal(n), ty)).into()),
+            (_, ty) => {
+                let value = self.counters.get("list-item").and_then(|c| c.last()).map_or(1, |c| c.value);
+                MarkerContent::Text(self.styles.counters.marker(ty, value).into())
+            }
         };
-        Some(Rc::new(Marker { content, style }))
+        Some(Rc::new(Marker { content, image, style }))
     }
 
-    /// The ordinal value of a list item (HTML Standard §4.4.8).
-    fn ordinal(&self, n: NodeId) -> i32 {
-        let Some(parent) = self.doc.parent(n) else { return 1 };
-        let items: Vec<NodeId> =
-            self.doc.children(parent).iter().copied().filter(|&c| self.doc.is_html(c, "li")).collect();
-        let reversed = self.doc.attr(parent, "reversed").is_some();
+    /// What a list and its items do to the `list-item` counter by
+    /// themselves (HTML Standard §4.4.8).
+    fn count_items(&mut self, n: NodeId, s: &ComputedStyle, depth: usize) {
+        let html = |n: NodeId, names: &[&str]| names.iter().any(|t| self.doc.is_html(n, t));
         let int = |n, a| self.doc.attr(n, a).and_then(|v: &str| v.trim().parse::<i32>().ok());
-        let step = if reversed { -1 } else { 1 };
-        let mut v = int(parent, "start").unwrap_or(if reversed { items.len() as i32 } else { 1 });
-        for &i in &items {
-            v = int(i, "value").unwrap_or(v);
-            if i == n {
-                return v;
-            }
-            v = v.saturating_add(step);
+        let backwards = |l: NodeId| self.doc.is_html(l, "ol") && self.doc.attr(l, "reversed").is_some();
+        let has = |l: &[(Rc<str>, i32)]| l.iter().any(|c| &*c.0 == "list-item");
+        let first = html(n, &["ol", "ul", "menu", "dir"]).then(|| {
+            let ordered = self.doc.is_html(n, "ol");
+            let step = if backwards(n) { -1 } else { 1 };
+            // So that the last item is one, or the first with a value fits.
+            let items = || {
+                let mut before = 0;
+                for &c in self.doc.children(n).iter().filter(|&&c| self.doc.is_html(c, "li")) {
+                    if let Some(v) = int(c, "value") {
+                        return v.saturating_add(before);
+                    }
+                    before += 1;
+                }
+                before
+            };
+            let start = int(n, "start").filter(|_| ordered).unwrap_or_else(|| if step < 0 { items() } else { 1 });
+            start.saturating_sub(step)
+        });
+        let item = s.display == Display::ListItem;
+        let parent = self.doc.parent(n).filter(|_| item);
+        let step = if parent.is_some_and(backwards) { -1 } else { 1 };
+        let value = int(n, "value").filter(|_| self.doc.is_html(n, "li"));
+        let name = || Rc::from("list-item");
+        if let Some(v) = first.filter(|_| !has(&s.counter_reset)) {
+            self.reset_counter(name(), v, depth);
         }
-        1
+        if item && !has(&s.counter_increment) {
+            self.change_counter(name(), step, true, depth);
+        }
+        if let Some(v) = value.filter(|_| !has(&s.counter_set)) {
+            self.change_counter(name(), v, false, depth);
+        }
+    }
+
+    fn reset_counter(&mut self, name: Rc<str>, v: i32, depth: usize) {
+        let c = self.counters.entry(name).or_default();
+        // Replaces a counter created by an earlier sibling.
+        while c.last().is_some_and(|c| c.depth >= depth) {
+            c.pop();
+        }
+        c.push(Counter { depth, value: v });
+    }
+    fn change_counter(&mut self, name: Rc<str>, v: i32, add: bool, depth: usize) {
+        let c = self.counters.entry(name).or_default();
+        if c.is_empty() {
+            c.push(Counter { depth, value: 0 });
+        }
+        if let Some(c) = c.last_mut() {
+            c.value = if add { c.value.saturating_add(v) } else { v };
+        }
     }
 
     /// Generates the content of form controls and says how they are sized.
@@ -870,42 +934,6 @@ fn quote(s: &ComputedStyle, depth: usize, close: bool) -> Rc<str> {
     }
 }
 
-/// Formats a list counter (CSS Counter Styles Level 3, predefined styles).
-pub fn counter_text(v: i32, ty: ListStyle) -> String {
-    let alpha = |v: i32, first: u8| {
-        let mut v = v;
-        let mut s = Vec::new();
-        while v > 0 {
-            v -= 1;
-            s.push((first + (v % 26) as u8) as char);
-            v /= 26;
-        }
-        s.iter().rev().collect::<String>()
-    };
-    let roman = |mut v: i32| {
-        const T: [(i32, &str); 13] = [
-            (1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"),
-            (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i"),
-        ];
-        let mut s = String::new();
-        for (n, r) in T {
-            while v >= n {
-                s.push_str(r);
-                v -= n;
-            }
-        }
-        s
-    };
-    match ty {
-        ListStyle::LowerAlpha if v > 0 => alpha(v, b'a'),
-        ListStyle::UpperAlpha if v > 0 => alpha(v, b'A'),
-        ListStyle::LowerRoman if (1..4000).contains(&v) => roman(v),
-        ListStyle::UpperRoman if (1..4000).contains(&v) => roman(v).to_ascii_uppercase(),
-        ListStyle::DecimalLeadingZero => format!("{v:02}"),
-        _ => v.to_string(),
-    }
-}
-
 pub fn is_collapsible(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c')
 }
@@ -918,12 +946,4 @@ pub fn preserves_space(s: &ComputedStyle) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn counters() {
-        assert_eq!(counter_text(28, ListStyle::LowerAlpha), "ab");
-        assert_eq!(counter_text(26, ListStyle::UpperAlpha), "Z");
-        assert_eq!(counter_text(1994, ListStyle::UpperRoman), "MCMXCIV");
-        assert_eq!(counter_text(0, ListStyle::LowerRoman), "0");
-        assert_eq!(counter_text(3, ListStyle::DecimalLeadingZero), "03");
-    }
 }

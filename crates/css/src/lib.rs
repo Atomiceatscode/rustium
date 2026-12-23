@@ -5,6 +5,7 @@ pub mod border_image;
 pub mod cascade;
 pub mod container;
 pub mod effects;
+pub mod counter_style;
 mod fast;
 pub mod gradient;
 mod hints;

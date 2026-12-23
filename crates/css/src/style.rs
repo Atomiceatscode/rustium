@@ -120,7 +120,7 @@ keywords! {
              NotAllowed = "not-allowed", Wait = "wait", Crosshair = "crosshair", Grab = "grab" | "grabbing" }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ListStyle {
     None,
     Disc,
@@ -128,12 +128,26 @@ pub enum ListStyle {
     Square,
     DisclosureOpen,
     DisclosureClosed,
-    Decimal,
-    DecimalLeadingZero,
-    LowerAlpha,
-    UpperAlpha,
-    LowerRoman,
-    UpperRoman,
+    /// A counter style, whether it is known or not.
+    Named(Rc<str>),
+    Symbols(Rc<crate::counter_style::CounterStyle>),
+    /// Always the same marker.
+    Text(Rc<str>),
+}
+
+impl ListStyle {
+    pub fn name(&self) -> &str {
+        match self {
+            ListStyle::None => "none",
+            ListStyle::Disc => "disc",
+            ListStyle::Circle => "circle",
+            ListStyle::Square => "square",
+            ListStyle::DisclosureOpen => "disclosure-open",
+            ListStyle::DisclosureClosed => "disclosure-closed",
+            ListStyle::Named(n) => n,
+            _ => "",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

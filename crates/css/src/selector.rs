@@ -158,7 +158,7 @@ pub fn parse_list(t: &[Token], parent: Option<&Rc<[Selector]>>) -> Option<Vec<Se
             if p.p != part.len() {
                 return None;
             }
-            let in_scope = parent.is_some_and(|p| matches!(&p[..], [s] if matches!(&s.compounds[..], [(l, _)] if matches!(l[..], [Simple::Scope]))));
+            let in_scope = parent.is_some_and(|p| is_scope_itself(p));
             let named = |w: &[Token]| matches!(w, [Token::Colon, Token::Ident(n)] if n.eq_ignore_ascii_case("scope"));
             let nests = part.contains(&Token::Delim('&')) || in_scope && part.windows(2).any(named);
             match parent {
@@ -174,6 +174,10 @@ pub fn parse_list(t: &[Token], parent: Option<&Rc<[Selector]>>) -> Option<Vec<Se
             Some(sel)
         })
         .collect()
+}
+
+pub(crate) fn is_scope_itself(p: &[Selector]) -> bool {
+    matches!(p, [s] if s.specificity == 0 && matches!(&s.compounds[..], [(l, _)] if matches!(l[..], [Simple::Scope])))
 }
 
 /// What rules directly inside of `@scope` are relative to.
@@ -295,7 +299,7 @@ impl<'a> Parser<'a> {
                             *spec += max_specificity(p);
                             out.push(Simple::Is(p.clone()));
                         }
-                        None => out.push(Simple::Root),
+                        None => out.push(Simple::Scope),
                     }
                 }
                 Token::Hash(n, true) => {

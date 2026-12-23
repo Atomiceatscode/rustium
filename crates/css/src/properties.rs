@@ -106,7 +106,7 @@ fn longhands(name: &str) -> Option<&'static [&'static str]> {
             "font-feature-settings",
             "font-variation-settings",
         ],
-        "list-style" => &["list-style-type", "list-style-position"],
+        "list-style" => &["list-style-type", "list-style-position", "list-style-image"],
         "text-decoration" => &["text-decoration-line", "text-decoration-color"],
         "overflow" => &["overflow-x", "overflow-y"],
         "flex" => &["flex-grow", "flex-shrink", "flex-basis"],
@@ -969,27 +969,35 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
             set!(s.text_mut().list_style_type, v)
         }
         "list-style-position" => {
-            let v = c.ident()? == "inside";
+            let v = match c.ident()?.as_str() {
+                "inside" => true,
+                "outside" => false,
+                _ => return None,
+            };
             set!(s.text_mut().list_style_inside, v)
         }
         "list-style" => {
-            let (mut ty, mut inside) = (ListStyle::Disc, false);
-            while !c.done() {
-                if let Some(t) = list_style(c) {
-                    ty = t;
-                } else if let Some(Token::Url(_) | Token::Function(_)) = c.peek() {
-                    // List images are not drawn; the marker type is kept.
-                    if c.enter().is_none() {
-                        c.bump();
-                    }
+            let (mut ty, mut place) = (None, None);
+            let mut picture = vec![Token::Ident("none".into())];
+            while let Some(t) = c.peek() {
+                if place.is_none() && (t.is_ident("inside") || t.is_ident("outside")) {
+                    place = Some(t.is_ident("inside"));
+                    c.bump();
+                } else if let Some((v, i)) = c.attempt(|c| {
+                    let from = c.rest();
+                    let i = image(c).filter(|i| *i != Image::None)?;
+                    Some((from[..from.len() - c.rest().len()].to_vec(), i))
+                }) {
+                    let _ = i;
+                    picture = v;
+                } else if ty.is_none() || ty == Some(ListStyle::None) {
+                    ty = Some(list_style(c)?);
                 } else {
-                    inside = match c.ident()?.as_str() {
-                        "inside" => true,
-                        "outside" => false,
-                        _ => return None,
-                    };
+                    return None;
                 }
             }
+            let (ty, inside) = (ty.unwrap_or(ListStyle::Disc), place.unwrap_or(false));
+            crate::raw::store(s, "list-style-image", &picture, ctx);
             s.text_mut().list_style_type = ty;
             s.text_mut().list_style_inside = inside;
             Some(())
@@ -1018,7 +1026,7 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
                                     let Token::String(j) = a.bump()? else { return None };
                                     join = Some(j.clone());
                                 }
-                                let style = if a.eat(&Token::Comma) { list_style(&mut a)? } else { ListStyle::Decimal };
+                                let style = if a.eat(&Token::Comma) { list_style(&mut a)? } else { ListStyle::Named("decimal".into()) };
                                 out.push(ContentItem::Counter { name, join, style });
                             }
                             ("url", Some(Token::String(u))) => out.push(ContentItem::Url(u.clone())),
@@ -1674,20 +1682,31 @@ fn font(s: &mut ComputedStyle, c: &mut Cur, ctx: &ApplyContext) -> Option<()> {
 
 fn list_style(c: &mut Cur) -> Option<ListStyle> {
     c.attempt(|c| {
-        Some(match c.ident()?.as_str() {
-            "none" => ListStyle::None,
+        if let Some(mut a) = c.function("symbols") {
+            let kind = a.ident().unwrap_or_else(|| "symbolic".into());
+            let mut list = Vec::new();
+            while let Some(t) = a.bump() {
+                let Token::String(s) = t else { return None };
+                list.push(s.clone());
+            }
+            return crate::counter_style::CounterStyle::from_symbols(&kind, list).map(|s| ListStyle::Symbols(Rc::new(s)));
+        }
+        let name = match c.bump()? {
+            Token::String(s) => return Some(ListStyle::Text(s.clone())),
+            Token::Ident(n) => n,
+            _ => return None,
+        };
+        if name.eq_ignore_ascii_case("none") {
+            return Some(ListStyle::None);
+        }
+        let name = crate::counter_style::style_name(name)?;
+        Some(match &*name {
             "disc" => ListStyle::Disc,
             "circle" => ListStyle::Circle,
             "square" => ListStyle::Square,
             "disclosure-open" => ListStyle::DisclosureOpen,
             "disclosure-closed" => ListStyle::DisclosureClosed,
-            "decimal" => ListStyle::Decimal,
-            "decimal-leading-zero" => ListStyle::DecimalLeadingZero,
-            "lower-alpha" | "lower-latin" => ListStyle::LowerAlpha,
-            "upper-alpha" | "upper-latin" => ListStyle::UpperAlpha,
-            "lower-roman" => ListStyle::LowerRoman,
-            "upper-roman" => ListStyle::UpperRoman,
-            _ => return None,
+            _ => ListStyle::Named(name),
         })
     })
 }

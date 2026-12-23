@@ -124,6 +124,7 @@ pub struct Stylesheet {
     pub fonts: Vec<FontFace>,
     pub keyframes: Vec<Keyframes>,
     pub properties: Vec<crate::register::PropertyRule>,
+    pub counter_styles: Vec<crate::counter_style::CounterRule>,
     /// What `@scope` without a start is about, if not a whole tree.
     pub owner: Option<rustium_dom::NodeId>,
 }
@@ -172,6 +173,7 @@ impl Stylesheet {
             s.fonts.iter_mut().for_each(|f| f.media.insert(0, media.clone()));
             s.keyframes.iter_mut().for_each(|k| k.media.insert(0, media.clone()));
             s.properties.iter_mut().for_each(|p| p.media.insert(0, media.clone()));
+            s.counter_styles.iter_mut().for_each(|c| c.media.insert(0, media.clone()));
             s.layers.iter_mut().for_each(|l| l.media.insert(0, media.clone()));
         }
         if let Some(outer) = layer {
@@ -181,6 +183,7 @@ impl Stylesheet {
             s.fonts.iter_mut().for_each(|f| put(&mut f.layer));
             s.keyframes.iter_mut().for_each(|k| put(&mut k.layer));
             s.properties.iter_mut().for_each(|p| put(&mut p.layer));
+            s.counter_styles.iter_mut().for_each(|c| put(&mut c.layer));
             s.layers.iter_mut().for_each(|l| l.name = inside(&l.name));
             let media = if media.is_empty() { Vec::new() } else { vec![media.clone()] };
             s.layers.insert(0, LayerName { name: outer.clone(), media });
@@ -214,6 +217,11 @@ impl Stylesheet {
         let end = if has_block { block_end(t, stop) } else { stop };
         let body = if has_block { &t[stop + 1..end] } else { &[][..] };
         let after = end + 1;
+        // Only what holds style rules can stand inside of them.
+        let nested = ctx.parent.as_ref().is_some_and(|p| !selector::is_scope_itself(p));
+        if nested && !(has_block && matches!(name, "media" | "supports" | "layer" | "container" | "scope" | "starting-style")) {
+            return after;
+        }
         match name {
             "media" if has_block => {
                 let mut c = ctx.clone();
@@ -269,6 +277,10 @@ impl Stylesheet {
                 if let [Token::Ident(n) | Token::String(n)] = prelude {
                     self.keyframes.push(Keyframes { name: n.clone(), frames: keyframes(body).into(), media: ctx.media.clone(), layer: ctx.layer.clone() });
                 }
+            }
+            "counter-style" if has_block => {
+                let list = declaration_list(body);
+                self.counter_styles.extend(crate::counter_style::CounterRule::new(prelude, &list, &ctx.media, &ctx.layer));
             }
             "property" if has_block => {
                 self.properties.extend(crate::register::PropertyRule::new(prelude, &declaration_list(body), &ctx.media, &ctx.layer));

@@ -1000,7 +1000,7 @@ pub fn color(c: Color) -> String {
     format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, num(a))
 }
 
-fn quoted(s: &str) -> String {
+pub(crate) fn quoted(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {
         match c {
@@ -1050,7 +1050,7 @@ fn has_names(name: &str) -> bool {
         name,
         "font-family" | "font" | "animation-name" | "animation" | "grid-area" | "grid-row" | "grid-column"
             | "grid-template-areas" | "grid-template-columns" | "grid-template-rows" | "grid-template" | "grid"
-            | "counter-reset" | "counter-increment" | "counter-set" | "view-transition-name" | "container-name"
+            | "list-style-type" | "counter-reset" | "counter-increment" | "counter-set" | "view-transition-name" | "container-name"
             | "container" | "will-change" | "content" | "quotes" | "anchor-name" | "position-anchor"
     ) || name.starts_with("grid-")
 }
@@ -1225,20 +1225,11 @@ fn display(d: Display) -> &'static str {
         Display::TableColumnGroup => "table-column-group",
     }
 }
-fn list_style(l: ListStyle) -> &'static str {
+fn list_style(l: &ListStyle) -> String {
     match l {
-        ListStyle::None => "none",
-        ListStyle::Disc => "disc",
-        ListStyle::Circle => "circle",
-        ListStyle::Square => "square",
-        ListStyle::DisclosureOpen => "disclosure-open",
-        ListStyle::DisclosureClosed => "disclosure-closed",
-        ListStyle::Decimal => "decimal",
-        ListStyle::DecimalLeadingZero => "decimal-leading-zero",
-        ListStyle::LowerAlpha => "lower-alpha",
-        ListStyle::UpperAlpha => "upper-alpha",
-        ListStyle::LowerRoman => "lower-roman",
-        ListStyle::UpperRoman => "upper-roman",
+        ListStyle::Text(t) => quoted(t),
+        ListStyle::Symbols(s) => s.text(),
+        l => escape(l.name()),
     }
 }
 fn shadows(l: &[Shadow], current: Color, boxes: bool) -> String {
@@ -1527,7 +1518,16 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
                 .map(|i| match i {
                     ContentItem::Text(t) => quoted(t),
                     ContentItem::Attr(a) => format!("attr({a})"),
-                    ContentItem::Counter { name, .. } => format!("counter({name})"),
+                    ContentItem::Counter { name, join, style } => {
+                        let mut s = match join {
+                            Some(j) => format!("counters({}, {}", escape(name), quoted(j)),
+                            None => format!("counter({}", escape(name)),
+                        };
+                        if style.name() != "decimal" {
+                            s += &format!(", {}", list_style(style));
+                        }
+                        s + ")"
+                    }
                     ContentItem::OpenQuote => "open-quote".into(),
                     ContentItem::CloseQuote => "close-quote".into(),
                     ContentItem::NoOpenQuote => "no-open-quote".into(),
@@ -1635,7 +1635,7 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
         "letter-spacing" => if t.letter_spacing == 0.0 { "normal".into() } else { px(t.letter_spacing) },
         "word-spacing" => px(t.word_spacing),
         "color-scheme" => if t.dark { "dark" } else { "normal" }.into(),
-        "list-style-type" => list_style(t.list_style_type).into(),
+        "list-style-type" => list_style(&t.list_style_type),
         "list-style-position" => if t.list_style_inside { "inside" } else { "outside" }.into(),
         "cursor" => t.cursor.keyword().into(),
         "pointer-events" => t.pointer_events.keyword().into(),

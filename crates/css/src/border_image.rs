@@ -55,6 +55,16 @@ fn extents(t: &[Token], usual: Extent) -> [Extent; 4] {
     [top.clone(), right.clone(), get(2).unwrap_or(top), get(3).unwrap_or(right)]
 }
 
+impl ComputedStyle {
+    /// The address of the picture used as the marker of a list item.
+    pub fn list_image(&self) -> Option<std::rc::Rc<str>> {
+        match crate::properties::image(&mut Cursor::new(self.raw("list-style-image")?, Units::default()))? {
+            Image::Url(u) => Some(u),
+            _ => None,
+        }
+    }
+}
+
 impl BorderImage {
     pub fn of(s: &ComputedStyle) -> Option<BorderImage> {
         if s.raw.is_empty() {

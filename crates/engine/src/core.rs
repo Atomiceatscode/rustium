@@ -676,6 +676,8 @@ impl Core {
                     Some(Image::Url(u)) => Some(u),
                     _ => None,
                 };
+                let marker = Some(s).filter(|s| s.display == rustium_css::style::Display::ListItem).and_then(|s| s.list_image());
+                urls.extend(marker.filter(|u| !self.images.contains_key(&**u)));
                 urls.extend(border.filter(|u| !self.images.contains_key(&**u)));
                 urls.extend(layers.chain(content).filter(|u| !self.images.contains_key(&***u)).cloned());
             }

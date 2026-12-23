@@ -296,6 +296,10 @@ impl<'a> Cursor<'a> {
         self.ws();
         Some(t)
     }
+    /// What has not been read yet.
+    pub fn rest(&self) -> &'a [Token] {
+        &self.t[self.i.min(self.t.len())..]
+    }
     pub fn done(&self) -> bool {
         self.i >= self.t.len()
     }

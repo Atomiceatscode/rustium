@@ -5,6 +5,7 @@ use crate::container::{Around, Containers, Queries};
 use crate::fast::{above, subject_keys, Ancestors, Names, QuickMap, Vars};
 use crate::hints;
 use crate::media::{self, Viewport};
+use crate::counter_style::{CounterRule, CounterStyles};
 use crate::parser::{block_end, parse_declarations, trim, Declaration, Scope, Stylesheet};
 use crate::properties::{apply, units_for, ApplyContext, KEYWORD_SIZES};
 use crate::register::{is_relative, Registry};
@@ -130,6 +131,8 @@ pub struct Stylist {
     shadows: HashMap<NodeId, Rc<Rules>>,
     viewport: Viewport,
     pub keyframes: HashMap<Rc<str>, KeyframeList>,
+    counters: Rc<CounterStyles>,
+    counter_rules: Vec<CounterRule>,
     pub containers: Containers,
     /// What the selectors ask for, once somebody wants to know.
     features: OnceCell<Features>,
@@ -157,6 +160,7 @@ pub struct StyleTree {
     pub overflow: (Overflow, Overflow),
     /// Styles of the root and body before the viewport took parts of them.
     own: Vec<(NodeId, Rc<ComputedStyle>)>,
+    pub counters: Rc<CounterStyles>,
     /// What each SVG `use` element shows.
     pub(crate) uses: HashMap<NodeId, crate::Instance>,
 }
@@ -169,6 +173,7 @@ impl StyleTree {
             pseudo: self.pseudo.clone(),
             overflow: self.overflow,
             own: self.own.clone(),
+            counters: self.counters.clone(),
             uses: HashMap::new(),
         }
     }
@@ -280,6 +285,8 @@ impl Stylist {
             shadows: HashMap::new(),
             viewport,
             keyframes: HashMap::new(),
+            counters: Rc::default(),
+            counter_rules: Vec::new(),
             containers: Containers::default(),
             features: OnceCell::new(),
             log: Rc::default(),
@@ -289,6 +296,7 @@ impl Stylist {
             passed: RefCell::default(),
         };
         s.add_keyframes(author);
+        s.add_counters(author);
         let registry = Registry::new(by_layer(author, &s.viewport, |s| &s.properties, |p| &p.layer).into_iter(), &s.viewport);
         if !registry.is_empty() {
             let t = s.initial.text_mut();
@@ -307,10 +315,23 @@ impl Stylist {
         }
     }
 
+    fn add_counters(&mut self, sheets: &[Rc<Stylesheet>]) {
+        let rules = by_layer(sheets, &self.viewport, |s| &s.counter_styles, |c| &c.layer);
+        let active = rules.into_iter().filter(|c| c.media.iter().all(|m| media::matches(m, &self.viewport)));
+        // Those of the page itself go before those of its components.
+        let mut all: Vec<CounterRule> = active.cloned().collect();
+        if !all.is_empty() {
+            all.append(&mut self.counter_rules);
+            self.counter_rules = all;
+            self.counters = Rc::new(CounterStyles::new(self.counter_rules.iter()));
+        }
+    }
+
     /// Gives a set of shadow trees with the same sheets their rules.
     pub fn set_shadow_sheets(&mut self, roots: &[NodeId], sheets: &[Rc<Stylesheet>]) {
         let rules = Rc::new(Rules::author(sheets, &self.viewport));
         self.add_keyframes(sheets);
+        self.add_counters(sheets);
         self.shadows
             .extend(roots.iter().map(|&r| (r, rules.clone())));
         self.features = OnceCell::new();
@@ -626,6 +647,7 @@ impl Stylist {
         self.begin();
         let mut tree = StyleTree {
             styles: vec![None; doc.len()],
+            counters: self.counters.clone(),
             ..Default::default()
         };
         let Some(root) = doc.document_element() else {

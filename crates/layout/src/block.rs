@@ -477,7 +477,18 @@ impl Layouter<'_> {
             let lh = self.line_height(&b.style);
             (lh - m.ascent - m.descent) / 2.0 + m.ascent
         });
+        let image = marker.image.as_ref().map(|u| Replaced::Image { url: u.clone(), alt: "".into() });
+        let image = image.and_then(|r| self.natural_size(&r).0.map(|size| (r, size)));
         let f = match &marker.content {
+            _ if image.is_some() => {
+                let (r, (w, h)) = image.expect("just looked");
+                let mut style = ComputedStyle::inherit_from(ms);
+                style.display = Display::Inline;
+                let mut f = Fragment::new(Rc::new(style), b.node, w, h);
+                (f.x, f.y) = (-w - 7.0, baseline - h);
+                f.kind = FragmentKind::Replaced(r);
+                f
+            }
             MarkerContent::Shape(shape) => {
                 let g = self.shape_metrics(*shape, ms);
                 let mut f = Fragment::new(ms.clone(), b.node, g.w, g.h);

@@ -450,6 +450,23 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let parent = nested.then(rustium_css::selector::scope_itself);
             Ok(Value::Bool(rustium_css::selector::parse_list(rustium_css::parser::trim(&t), parent.as_ref()).is_some()))
         }),
+        M::Fn("counterDescriptor", 2, |vm, _, args| {
+            let name = text(vm, args, 0)?;
+            let t = rustium_css::tokenizer::tokenize(&text(vm, args, 1)?);
+            nullable_string(vm, rustium_css::counter_style::descriptor(&name, &t))
+        }),
+        M::Fn("counterName", 1, |vm, _, args| {
+            let t = rustium_css::tokenizer::tokenize(&text(vm, args, 0)?);
+            nullable_string(vm, rustium_css::counter_style::rule_name(&t).map(|n| n.to_string()))
+        }),
+        M::Fn("escapeCss", 1, |vm, _, args| {
+            let t = text(vm, args, 0)?;
+            Ok(vm.new_str(cssom::escape(&t)))
+        }),
+        M::Fn("cssItems", 1, |vm, _, args| {
+            let t = rustium_css::tokenizer::tokenize(&text(vm, args, 0)?);
+            Ok(Value::Num(t.iter().filter(|t| **t != rustium_css::tokenizer::Token::Whitespace).count() as f64))
+        }),
         M::Fn("validScope", 1, |vm, _, args| {
             let t = rustium_css::tokenizer::tokenize(&text(vm, args, 0)?);
             Ok(Value::Bool(rustium_css::parser::scope(&t, None).is_some()))
