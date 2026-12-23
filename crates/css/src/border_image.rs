@@ -45,7 +45,7 @@ fn extents(t: &[Token], usual: Extent) -> [Extent; 4] {
             match c.calc_value() {
                 Some(Calc::Num(n)) => found.push(Extent::Times(n.max(0.0))),
                 Some(Calc::Len(l)) => found.push(Extent::Length(l)),
-                None => break,
+                _ => break,
             }
         }
     }
@@ -115,7 +115,7 @@ pub(crate) fn take_apart(words: &[&[Token]]) -> Option<[String; 5]> {
             [t] if t.is_ident("fill") => add(&mut out[1], &text),
             [Token::Number(_) | Token::Percentage(_) | Token::Dimension(..)] => add(&mut out[part], &text),
             [t] if t.is_ident("auto") => add(&mut out[2], &text),
-            [Token::Function(f), ..] if matches!(&*f.to_ascii_lowercase(), "calc" | "min" | "max" | "clamp") => {
+            [Token::Function(f), ..] if crate::math::is_math(f) => {
                 add(&mut out[part], &text)
             }
             _ if out[0].is_empty() => out[0] = text,

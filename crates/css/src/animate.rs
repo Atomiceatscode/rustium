@@ -74,7 +74,8 @@ impl Easing {
                 ((0.0..=1.0).contains(&v[0]) && (0.0..=1.0).contains(&v[2])).then_some(Easing::Bezier(v))
             }
             "steps" => {
-                let n = one(parts.first()?)?;
+                let mut count = Cur::new(parts.first()?, Units::default());
+                let n = count.integer().filter(|_| count.done())? as f64;
                 let jump = match parts.get(1) {
                     None => Jump::End,
                     Some(p) => {
@@ -93,7 +94,7 @@ impl Easing {
                     }
                 };
                 let least = if jump == Jump::None { 2.0 } else { 1.0 };
-                (parts.len() < 3 && n.fract() == 0.0 && n >= least).then_some(Easing::Steps(n as i32, jump))
+                (parts.len() < 3 && n >= least).then_some(Easing::Steps(n as i32, jump))
             }
             "linear" => {
                 let mut points: Vec<(Option<f64>, f64)> = Vec::new();

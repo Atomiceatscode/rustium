@@ -123,8 +123,23 @@ pub fn store(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCont
 
 /// Makes lengths absolute, and colours plain.
 fn settle(s: &ComputedStyle, name: &str, value: &[Token], ctx: &ApplyContext) -> Rc<[Token]> {
+    let has_math = value.iter().any(|t| matches!(t, Token::Function(f) if crate::math::is_math(f)));
+    let settled;
+    let mut value = value;
+    if has_math {
+        settled = crate::math::settle(value, &units_for(s, name, value, ctx));
+        value = &settled;
+        // Whole numbers are rounded.
+        if let ([Token::Number(n)], "orphans" | "widows" | "column-count" | "math-depth") = (value, name) {
+            return [Token::Number((n + 0.5).floor().max(if name == "math-depth" { f32::MIN } else { 1.0 }))].into();
+        }
+    }
     if name.starts_with("animation") || name.starts_with("transition") {
-        return value.into();
+        let times = value.iter().map(|t| match t {
+            Token::Dimension(v, u) if u.eq_ignore_ascii_case("ms") => Token::Dimension((*v as f64 / 1000.0) as f32, "s".into()),
+            t => t.clone(),
+        });
+        return times.collect();
     }
     if name == "column-rule-width" {
         let px = |v| [Token::Dimension(v, "px".into())].into();
@@ -148,7 +163,7 @@ fn settle(s: &ComputedStyle, name: &str, value: &[Token], ctx: &ApplyContext) ->
         }
         return value.into();
     }
-    if matches!(value.first(), Some(Token::Function(f)) if matches!(&**f, "calc" | "min" | "max" | "clamp")) {
+    if matches!(value.first(), Some(Token::Function(f)) if crate::math::is_math(f)) {
         let mut c = Cur::new(value, units);
         if let Some(v) = c.lp().filter(|_| c.done()) {
             return tokenize(&cssom::lp(&v)).into();

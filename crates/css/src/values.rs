@@ -56,6 +56,8 @@ pub enum LpExpr {
     Max(Vec<Lp>),
     Add(Lp, Lp),
     Scale(Lp, f32),
+    /// Any other calculation, with its lengths in pixels.
+    Math(crate::math::Node),
 }
 
 impl Lp {
@@ -81,6 +83,7 @@ impl Lp {
                 LpExpr::Max(l) => l.iter().map(|x| x.resolve(basis)).fold(f32::NEG_INFINITY, f32::max),
                 LpExpr::Add(a, b) => a.resolve(basis) + b.resolve(basis),
                 LpExpr::Scale(a, f) => a.resolve(basis) * f,
+                LpExpr::Math(n) => crate::math::length(n, basis),
             },
         }
     }
@@ -91,6 +94,7 @@ impl Lp {
                 LpExpr::Min(l) | LpExpr::Max(l) => l.iter().any(Lp::has_pct),
                 LpExpr::Add(a, b) => a.has_pct() || b.has_pct(),
                 LpExpr::Scale(a, _) => a.has_pct(),
+                LpExpr::Math(n) => n.has_percent(),
             },
         }
     }
@@ -105,13 +109,6 @@ impl Lp {
             Lp::Linear { px, pct } => Lp::Linear { px: px * f, pct: pct * f },
             e => Lp::Expr(Rc::new(LpExpr::Scale(e, f))),
         }
-    }
-    fn extreme(l: Vec<Lp>, max: bool) -> Lp {
-        if l.iter().any(Lp::has_pct) {
-            return Lp::Expr(Rc::new(if max { LpExpr::Max(l) } else { LpExpr::Min(l) }));
-        }
-        let it = l.iter().map(|x| x.resolve(0.0));
-        Lp::px(if max { it.fold(f32::NEG_INFINITY, f32::max) } else { it.fold(f32::INFINITY, f32::min) })
     }
 }
 
@@ -181,13 +178,15 @@ pub struct Units {
     pub rem: f32,
     pub line_height: f32,
     pub viewport: Viewport,
+    /// The place of the element among its siblings, and how many they are.
+    pub sibling: (u32, u32),
     /// What `currentcolor` is inside of colour functions.
     pub current: Color,
 }
 
 impl Default for Units {
     fn default() -> Self {
-        Units { em: 16.0, font: FontSizes::fallback(16.0), rem: 16.0, line_height: 19.2, viewport: Viewport::default(), current: Color::BLACK }
+        Units { em: 16.0, font: FontSizes::fallback(16.0), rem: 16.0, line_height: 19.2, viewport: Viewport::default(), sibling: (1, 1), current: Color::BLACK }
     }
 }
 
@@ -232,38 +231,36 @@ impl Units {
     }
 }
 
-/// Result of a math function: a plain number (angles and times are normalised
-/// to degrees and seconds) or a length-percentage.
+/// What a number, a dimension or a math function comes to.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Calc {
     Num(f32),
     Len(Lp),
+    /// In degrees.
+    Angle(f32),
+    /// In seconds.
+    Time(f32),
+    /// In hertz.
+    Frequency(f32),
+    /// In dots per pixel.
+    Resolution(f32),
+    Flex(f32),
 }
 
-impl Calc {
-    fn add(self, o: Calc, sign: f32) -> Option<Calc> {
-        Some(match (self, o) {
-            (Calc::Num(a), Calc::Num(b)) => Calc::Num(a + b * sign),
-            (Calc::Len(a), Calc::Len(b)) => Calc::Len(a.add(b.scale(sign))),
-            _ => return None,
-        })
-    }
-    fn mul(self, o: Calc) -> Option<Calc> {
-        Some(match (self, o) {
-            (Calc::Num(a), Calc::Num(b)) => Calc::Num(a * b),
-            (Calc::Len(l), Calc::Num(n)) | (Calc::Num(n), Calc::Len(l)) => Calc::Len(l.scale(n)),
-            _ => return None,
-        })
-    }
-}
-
-fn angle_or_time(v: f32, unit: &str) -> Option<f32> {
+fn other_unit(v: f32, unit: &str) -> Option<Calc> {
     Some(match unit {
-        "deg" | "s" => v,
-        "grad" => v * 0.9,
-        "rad" => v.to_degrees(),
-        "turn" => v * 360.0,
-        "ms" => v / 1000.0,
+        "deg" => Calc::Angle(v),
+        "grad" => Calc::Angle(v * 0.9),
+        "rad" => Calc::Angle(v.to_degrees()),
+        "turn" => Calc::Angle(v * 360.0),
+        "s" => Calc::Time(v),
+        "ms" => Calc::Time(v / 1000.0),
+        "hz" => Calc::Frequency(v),
+        "khz" => Calc::Frequency(v * 1000.0),
+        "dppx" | "x" => Calc::Resolution(v),
+        "dpi" => Calc::Resolution(v / 96.0),
+        "dpcm" => Calc::Resolution(v * 2.54 / 96.0),
+        "fr" => Calc::Flex(v),
         _ => return None,
     })
 }
@@ -362,109 +359,21 @@ impl<'a> Cursor<'a> {
             }
             Token::Dimension(v, u) => {
                 let r = match self.units.to_px(*v, u) {
-                    Some(px) => Calc::Len(Lp::px(px)),
-                    None => Calc::Num(angle_or_time(*v, u)?),
+                    Some(px) => Calc::Len(Lp::px(px.clamp(-crate::math::LARGEST as f32, crate::math::LARGEST as f32))),
+                    None => other_unit(*v, u)?,
                 };
                 self.bump();
                 Some(r)
             }
-            Token::OpenParen => {
+            Token::Function(f) if &**f == "env" => {
+                // Safe-area insets are all zero in a desktop window.
                 let mut c = self.enter()?;
-                c.full_sum()
+                c.ident()?;
+                if c.eat(&Token::Comma) { c.calc_value().filter(|_| c.done()) } else { Some(Calc::Len(Lp::ZERO)) }
             }
-            Token::Ident(i) => {
-                let v = match &*i.to_ascii_lowercase() {
-                    "pi" => std::f32::consts::PI,
-                    "e" => std::f32::consts::E,
-                    "infinity" => 1e9,
-                    _ => return None,
-                };
-                self.bump();
-                Some(Calc::Num(v))
-            }
-            Token::Function(f) => {
-                let f = f.clone();
-                let mut c = self.enter()?;
-                match &*f {
-                    "calc" | "-webkit-calc" => c.full_sum(),
-                    "min" | "max" => c.extreme(&*f == "max"),
-                    "clamp" => {
-                        let mut args = c.sum_list()?;
-                        let (hi, mid, lo) = (args.pop()?, args.pop()?, args.pop()?);
-                        let inner = fold_extreme(vec![mid, hi], false)?;
-                        fold_extreme(vec![lo, inner], true)
-                    }
-                    "abs" => match c.full_sum()? {
-                        Calc::Num(n) => Some(Calc::Num(n.abs())),
-                        Calc::Len(l) => Some(Calc::Len(Lp::extreme(vec![l.clone(), l.scale(-1.0)], true))),
-                    },
-                    "sign" => match c.full_sum()? {
-                        Calc::Num(n) => Some(Calc::Num(if n == 0.0 { 0.0 } else { n.signum() })),
-                        _ => None,
-                    },
-                    "env" => {
-                        // Safe-area insets are all zero in a desktop window.
-                        c.ident()?;
-                        if c.eat(&Token::Comma) {
-                            c.full_sum()
-                        } else {
-                            Some(Calc::Len(Lp::ZERO))
-                        }
-                    }
-                    _ => None,
-                }
-            }
+            Token::Function(_) => crate::math::calculate(self),
             _ => None,
         }
-    }
-
-    fn full_sum(&mut self) -> Option<Calc> {
-        let v = self.sum()?;
-        self.done().then_some(v)
-    }
-
-    fn sum(&mut self) -> Option<Calc> {
-        let mut acc = self.product()?;
-        loop {
-            match self.peek() {
-                Some(Token::Delim(c @ ('+' | '-'))) => {
-                    let sign = if *c == '+' { 1.0 } else { -1.0 };
-                    self.bump();
-                    acc = acc.add(self.product()?, sign)?;
-                }
-                _ => return Some(acc),
-            }
-        }
-    }
-
-    fn product(&mut self) -> Option<Calc> {
-        let mut acc = self.calc_value()?;
-        loop {
-            match self.peek() {
-                Some(Token::Delim('*')) => {
-                    self.bump();
-                    acc = acc.mul(self.calc_value()?)?;
-                }
-                Some(Token::Delim('/')) => {
-                    self.bump();
-                    let Calc::Num(d) = self.calc_value()? else { return None };
-                    acc = acc.mul(Calc::Num(if d == 0.0 { 0.0 } else { 1.0 / d }))?;
-                }
-                _ => return Some(acc),
-            }
-        }
-    }
-
-    fn sum_list(&mut self) -> Option<Vec<Calc>> {
-        let mut out = vec![self.sum()?];
-        while self.eat(&Token::Comma) {
-            out.push(self.sum()?);
-        }
-        self.done().then_some(out)
-    }
-
-    fn extreme(&mut self, max: bool) -> Option<Calc> {
-        fold_extreme(self.sum_list()?, max)
     }
 
     pub fn number(&mut self) -> Option<f32> {
@@ -473,12 +382,34 @@ impl<'a> Cursor<'a> {
             _ => None,
         })
     }
+    /// A whole number. Calculated ones are rounded.
+    pub fn integer(&mut self) -> Option<i32> {
+        let given = matches!(self.peek(), Some(Token::Number(_)));
+        self.attempt(|c| c.number().filter(|n| !given || n.fract() == 0.0)).map(|n| (n as f64 + 0.5).floor() as i32)
+    }
+    /// An angle in degrees. A plain zero is accepted.
+    pub fn angle(&mut self) -> Option<f32> {
+        let zero = matches!(self.peek(), Some(Token::Number(0.0)));
+        self.attempt(|c| match c.calc_value()? {
+            Calc::Angle(a) => Some(a),
+            Calc::Num(_) if zero => Some(0.0),
+            _ => None,
+        })
+    }
+    /// A time in seconds.
+    pub fn time(&mut self) -> Option<f32> {
+        self.attempt(|c| match c.calc_value()? {
+            Calc::Time(t) => Some(t),
+            _ => None,
+        })
+    }
 
     /// A `<length-percentage>`. Unitless zero is accepted.
     pub fn lp(&mut self) -> Option<Lp> {
+        let zero = matches!(self.peek(), Some(Token::Number(0.0)));
         self.attempt(|c| match c.calc_value()? {
             Calc::Len(l) => Some(l),
-            Calc::Num(0.0) => Some(Lp::ZERO),
+            Calc::Num(_) if zero => Some(Lp::ZERO),
             _ => None,
         })
     }
@@ -534,22 +465,6 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn fold_extreme(l: Vec<Calc>, max: bool) -> Option<Calc> {
-    if l.iter().all(|c| matches!(c, Calc::Num(_))) {
-        let it = l.iter().map(|c| if let Calc::Num(n) = c { *n } else { 0.0 });
-        return Some(Calc::Num(if max { it.fold(f32::MIN, f32::max) } else { it.fold(f32::MAX, f32::min) }));
-    }
-    let l = l
-        .into_iter()
-        .map(|c| match c {
-            Calc::Len(l) => Some(l),
-            Calc::Num(0.0) => Some(Lp::ZERO),
-            _ => None,
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some(Calc::Len(Lp::extreme(l, max)))
-}
-
 /// What a colour field makes of a text (HTML Standard §4.10.5.1.13).
 pub fn input_color(s: &str, wide: bool, alpha: bool) -> String {
     let tokens = crate::tokenizer::tokenize(s);
@@ -597,6 +512,8 @@ fn channel(c: &mut Cursor) -> Option<(f32, bool)> {
     match c.calc_value()? {
         Calc::Num(n) => Some((n, false)),
         Calc::Len(l) => Some((l.resolve(1.0), true)),
+        Calc::Angle(a) => Some((a, false)),
+        _ => None,
     }
 }
 
@@ -873,6 +790,7 @@ mod tests {
 
     fn units() -> Units {
         Units {
+            sibling: (1, 1),
             em: 10.0,
             font: FontSizes::fallback(10.0),
             rem: 16.0,

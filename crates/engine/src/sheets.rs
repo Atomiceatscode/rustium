@@ -120,14 +120,13 @@ impl Core {
             self.slots[child].before = i.before.clone();
             self.slots[child].charset = self.slots[slot].charset;
             self.slots[slot].imports.push(child);
-            if media::matches(&i.media, &self.viewport) {
-                self.slots[child].owner = self.slots[slot].owner;
-                let sent = self.request_sheet(child, url);
-                self.slots[child].owner = None;
-                if sent {
-                    self.slots[child].importer = Some(slot);
-                    self.slots[slot].waiting += 1;
-                }
+            self.slots[child].owner = self.slots[slot].owner;
+            let sent = self.request_sheet(child, url);
+            self.slots[child].owner = None;
+            // Its media may come to match later, but nobody waits for that.
+            if sent && media::matches(&i.media, &self.viewport) {
+                self.slots[child].importer = Some(slot);
+                self.slots[slot].waiting += 1;
             }
         }
         let s = &mut self.slots[slot];

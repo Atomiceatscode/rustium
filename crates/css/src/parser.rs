@@ -446,6 +446,14 @@ fn keyframes(body: &[Token]) -> Vec<(f32, Rc<[Declaration]>)> {
                 [Token::Percentage(p)] if (0.0..=100.0).contains(p) => p / 100.0,
                 [t] if t.is_ident("from") => 0.0,
                 [t] if t.is_ident("to") => 1.0,
+                // Without the element, a calculation is as good as can be.
+                t if crate::math::gives(t, "%") => {
+                    let at = crate::values::Cursor::new(t, Default::default()).lp().map_or(-1.0, |l| l.resolve(1.0));
+                    if !(0.0..=1.0).contains(&at) {
+                        continue;
+                    }
+                    at
+                }
                 _ => continue,
             };
             frames.push((at, d.clone()));

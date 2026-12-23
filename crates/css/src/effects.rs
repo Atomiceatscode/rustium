@@ -79,7 +79,7 @@ pub fn filters(value: &[Token], units: Units) -> Option<Vec<Filter>> {
             "sepia" => Filter::Sepia(amount(&mut a, 1.0)?),
             "hue-rotate" => {
                 let plain = matches!(a.peek(), Some(Token::Number(n)) if *n != 0.0);
-                Filter::HueRotate(if a.done() { 0.0 } else { a.number().filter(|_| !plain)? })
+                Filter::HueRotate(if a.done() { 0.0 } else { a.angle().filter(|_| !plain)? })
             }
             "drop-shadow" => {
                 let mut color = a.color();
@@ -435,7 +435,7 @@ fn shape_steps(c: &mut Cur) -> Option<BasicShape> {
                         "ccw" => step.arc.0 = false,
                         "large" => step.arc.1 = true,
                         "small" => step.arc.1 = false,
-                        "rotate" => step.arc.2 = c.number()?,
+                        "rotate" => step.arc.2 = c.angle()?,
                         _ => return None,
                     }
                 }

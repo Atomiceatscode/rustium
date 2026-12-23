@@ -147,7 +147,7 @@ pub fn parse(name: &str, c: &mut Cur) -> Option<Gradient> {
                 Line::Linear { corner, angle } => {
                     let to = c.eat_ident("to");
                     let bare = matches!(c.peek(), Some(Token::Number(n)) if *n != 0.0);
-                    if let Some(a) = c.number() {
+                    if let Some(a) = c.angle() {
                         if to || bare {
                             return None;
                         }
@@ -213,7 +213,7 @@ pub fn parse(name: &str, c: &mut Cur) -> Option<Gradient> {
                 }
                 Line::Conic { from, center } => {
                     if c.eat_ident("from") {
-                        *from = c.number()?;
+                        *from = c.angle()?;
                     } else if c.eat_ident("at") {
                         *center = position(c)?;
                     } else {
@@ -247,7 +247,7 @@ fn extent_word(c: &mut Cur) -> Option<Extent> {
 fn stops(c: &mut Cur, conic: bool) -> Option<Vec<Stop>> {
     let place = |c: &mut Cur| -> Option<At> {
         if conic {
-            if let Some(a) = c.number() {
+            if let Some(a) = c.angle() {
                 return Some((0.0, a / 360.0));
             }
         }

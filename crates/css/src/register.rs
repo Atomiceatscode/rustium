@@ -134,7 +134,7 @@ impl Kind {
                 let v = match c.calc_value()? {
                     Calc::Len(l) => l,
                     Calc::Num(n) if n == 0.0 && !is_calc && *self != Kind::Percentage && units(c, &[]) => crate::Lp::ZERO,
-                    Calc::Num(_) => return None,
+                    _ => return None,
                 };
                 let part = c.t[from..c.i].iter().any(|t| matches!(t, Token::Percentage(_)));
                 let whole = c.t[from..c.i].iter().any(|t| matches!(t, Token::Dimension(..) | Token::Number(_)));
@@ -147,31 +147,15 @@ impl Kind {
                     _ => in_pixels(trim(&c.t[from..c.i]), &c.units),
                 }
             }
-            Kind::Number | Kind::Integer => {
-                let n = c.number()?;
-                if !units(c, &[]) || *self == Kind::Integer && !is_calc && n.fract() != 0.0 {
-                    return None;
-                }
-                vec![Token::Number(if *self == Kind::Integer { (n + 0.5).floor() } else { n })]
-            }
-            Kind::Angle => {
-                let n = c.number()?;
-                units(c, &["deg", "grad", "rad", "turn"]).then(|| vec![Token::Dimension(n, "deg".into())])?
-            }
-            Kind::Time => {
-                let n = c.number()?;
-                units(c, &["s", "ms"]).then(|| vec![Token::Dimension(n, "s".into())])?
-            }
-            Kind::Resolution => {
-                let Some(Token::Dimension(v, u)) = c.bump() else { return None };
-                let by = match &*u.to_ascii_lowercase() {
-                    "dppx" | "x" => 1.0,
-                    "dpi" => 1.0 / 96.0,
-                    "dpcm" => 2.54 / 96.0,
-                    _ => return None,
-                };
-                vec![Token::Dimension(v * by, "dppx".into())]
-            }
+            Kind::Integer => vec![Token::Number(c.integer()? as f32)],
+            Kind::Number => vec![Token::Number(c.number()?)],
+            Kind::Angle if matches!(c.peek(), Some(Token::Number(_))) => return None,
+            Kind::Angle => vec![Token::Dimension(c.angle()?, "deg".into())],
+            Kind::Time => vec![Token::Dimension(c.time()?, "s".into())],
+            Kind::Resolution => match c.calc_value()? {
+                Calc::Resolution(v) => vec![Token::Dimension(v, "dppx".into())],
+                _ => return None,
+            },
             Kind::Color => match c.color()? {
                 Some(color) => tokenize(&cssom::color(color)),
                 None => vec![Token::Ident("currentcolor".into())],

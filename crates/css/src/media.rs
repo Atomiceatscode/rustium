@@ -3,6 +3,7 @@
 use crate::parser::{block_end, trim};
 use crate::selector;
 use crate::tokenizer::Token;
+use crate::values::{Calc, Cursor, Units};
 
 /// The environment media queries are evaluated against.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -154,25 +155,16 @@ fn feature_value(name: &str, vp: &Viewport) -> Option<f32> {
 }
 
 fn numeric(t: &[Token], vp: &Viewport) -> Option<f32> {
-    match trim(t) {
-        [Token::Number(n)] => Some(*n),
-        [Token::Dimension(n, u)] => Some(match &**u {
-            "px" | "dppx" | "x" => *n,
-            // Relative units use the initial font size, not the page's.
-            "em" | "rem" => n * 16.0,
-            "ex" | "ch" => n * 8.0,
-            "vw" | "vi" | "svw" | "lvw" | "dvw" | "cqw" | "cqi" => n * vp.width / 100.0,
-            "vh" | "vb" | "svh" | "lvh" | "dvh" | "cqh" | "cqb" => n * vp.height / 100.0,
-            "vmin" | "cqmin" => n * vp.width.min(vp.height) / 100.0,
-            "vmax" | "cqmax" => n * vp.width.max(vp.height) / 100.0,
-            "dpi" => n / 96.0,
-            "dpcm" => n * 2.54 / 96.0,
-            "pt" => n * 4.0 / 3.0,
-            "in" => n * 96.0,
-            "cm" => n * 96.0 / 2.54,
-            "mm" => n * 96.0 / 25.4,
-            _ => return None,
-        }),
+    let t = trim(t);
+    // Relative units use the initial font size, not the page's.
+    let mut c = Cursor::new(t, Units { viewport: *vp, ..Units::default() });
+    let one = c.calc_value().filter(|_| c.done());
+    match t {
+        _ if one.is_some() => match one? {
+            Calc::Num(n) | Calc::Resolution(n) => Some(n),
+            Calc::Len(l) if !l.has_pct() => Some(l.resolve(0.0)),
+            _ => None,
+        },
         // A ratio such as `16 / 9`.
         t => {
             let i = t.iter().position(|t| *t == Token::Delim('/'))?;

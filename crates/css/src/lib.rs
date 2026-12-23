@@ -11,6 +11,7 @@ pub mod gradient;
 mod hints;
 mod instances;
 pub mod cssom;
+pub mod math;
 pub mod media;
 pub mod parser;
 pub mod path;

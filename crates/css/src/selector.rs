@@ -1594,6 +1594,13 @@ pub fn is_disabled(doc: &Document, n: NodeId) -> bool {
     false
 }
 
+/// The place of an element among its siblings, and how many they are.
+pub(crate) fn place_among(doc: &Document, n: NodeId) -> (u32, u32) {
+    let Some(p) = doc.parent(n) else { return (1, 1) };
+    let kids = || doc.children(p).iter().filter(|&&k| doc.element(k).is_some());
+    (kids().position(|&k| k == n).map_or(1, |i| i as u32 + 1), kids().count() as u32)
+}
+
 /// 1-based position among element siblings.
 fn sibling_index(doc: &Document, n: NodeId, e: &Element, from_end: bool, of_type: bool) -> i32 {
     let Some(p) = doc.parent(n) else { return 1 };

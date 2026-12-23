@@ -13,6 +13,8 @@ pub struct ApplyContext<'a> {
     pub root_font_size: f32,
     pub viewport: Viewport,
     pub fonts: &'a dyn FontUnits,
+    /// The place among the siblings, and how many they are.
+    pub sibling: (u32, u32),
 }
 
 /// Whether the engine understands `name: value` (for `@supports`).
@@ -21,7 +23,7 @@ pub fn supports(name: &str, value: &[Token]) -> bool {
         return true;
     }
     let parent = ComputedStyle::default();
-    let ctx = ApplyContext { parent: &parent, root_font_size: 16.0, viewport: Viewport::default(), fonts: &NoFonts };
+    let ctx = ApplyContext { parent: &parent, root_font_size: 16.0, viewport: Viewport::default(), fonts: &NoFonts, sibling: (1, 1) };
     let mut s = parent.clone();
     let name = name.to_ascii_lowercase();
     if value.iter().any(|t| matches!(t, Token::Function(f) if &**f == "var")) {
@@ -374,6 +376,7 @@ pub(crate) fn units_for(s: &ComputedStyle, name: &str, value: &[Token], ctx: &Ap
         },
         // `light-dark()` follows the element's own colour scheme.
         viewport: Viewport { dark: s.text.dark, ..ctx.viewport },
+        sibling: ctx.sibling,
         current: if name == "color" { ctx.parent.text.color } else { s.text.color },
     }
 }
@@ -587,11 +590,12 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
         }
         "overflow-x" => keyword!(s.overflow_x, Overflow),
         "overflow-y" => keyword!(s.overflow_y, Overflow),
-        "z-index" => set!(s.z_index, if c.eat_ident("auto") { None } else { Some(c.number()? as i32) }),
+        "z-index" => set!(s.z_index, if c.eat_ident("auto") { None } else { Some(c.integer()?) }),
         "opacity" => {
             let v = match c.calc_value()? {
                 Calc::Num(n) => n,
                 Calc::Len(l) => l.resolve(1.0),
+                _ => return None,
             };
             set!(s.opacity, v.clamp(0.0, 1.0))
         }
@@ -614,6 +618,7 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
             let v = match c.calc_value()? {
                 Calc::Num(n) => n,
                 Calc::Len(l) => l.resolve(1.0),
+                _ => return None,
             };
             let t = s.text_mut();
             *(if name == "fill-opacity" { &mut t.fill_opacity } else { &mut t.stroke_opacity }) = v.clamp(0.0, 1.0);
@@ -739,7 +744,7 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
                 if bare(c) {
                     return None;
                 }
-                let angle = c.number()?;
+                let angle = c.angle()?;
                 let [x, y, z] = before.or_else(|| axis(c)).unwrap_or([0.0, 0.0, 1.0]);
                 Some([x, y, z, angle])
             };
@@ -1208,7 +1213,7 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
             }
             c.done().then(|| (s.flex_grow, s.flex_shrink, s.flex_basis) = (g, sh, b))
         }
-        "order" => set!(s.order, c.number()? as i32),
+        "order" => set!(s.order, c.integer()?),
         "justify-content" => set!(s.justify_content, align(c)?),
         "align-items" => set!(s.align_items, align(c)?),
         "align-content" => set!(s.align_content, align(c)?),
@@ -1752,6 +1757,11 @@ fn transform(c: &mut Cur, out: &mut Vec<Transform>) -> Option<()> {
         a.eat(&Token::Comma);
         v
     };
+    let turn = |a: &mut Cur| {
+        let v = a.angle();
+        a.eat(&Token::Comma);
+        v
+    };
     let len = |a: &mut Cur| {
         let v = a.lp();
         a.eat(&Token::Comma);
@@ -1770,7 +1780,7 @@ fn transform(c: &mut Cur, out: &mut Vec<Transform>) -> Option<()> {
         }
         "scalex" => Transform::Scale(num(&mut a)?, 1.0),
         "scaley" => Transform::Scale(1.0, num(&mut a)?),
-        "rotate" | "rotatez" => Transform::Rotate(num(&mut a)?),
+        "rotate" | "rotatez" => Transform::Rotate(turn(&mut a)?),
         "matrix" => {
             let mut m = [0.0; 6];
             for v in &mut m {
@@ -1780,9 +1790,9 @@ fn transform(c: &mut Cur, out: &mut Vec<Transform>) -> Option<()> {
         }
         "translatez" => Transform::Translate3(Lp::ZERO, Lp::ZERO, a.length()?),
         "scalez" => Transform::Scale3([1.0, 1.0, num(&mut a)?]),
-        "rotatex" => Transform::Rotate3([1.0, 0.0, 0.0, num(&mut a)?]),
-        "rotatey" => Transform::Rotate3([0.0, 1.0, 0.0, num(&mut a)?]),
-        "rotate3d" => Transform::Rotate3([num(&mut a)?, num(&mut a)?, num(&mut a)?, num(&mut a)?]),
+        "rotatex" => Transform::Rotate3([1.0, 0.0, 0.0, turn(&mut a)?]),
+        "rotatey" => Transform::Rotate3([0.0, 1.0, 0.0, turn(&mut a)?]),
+        "rotate3d" => Transform::Rotate3([num(&mut a)?, num(&mut a)?, num(&mut a)?, turn(&mut a)?]),
         "translate3d" => Transform::Translate3(len(&mut a)?, len(&mut a)?, a.length()?),
         "scale3d" => Transform::Scale3([num(&mut a)?, num(&mut a)?, num(&mut a)?]),
         "matrix3d" => {
@@ -1797,12 +1807,12 @@ fn transform(c: &mut Cur, out: &mut Vec<Transform>) -> Option<()> {
             Transform::Perspective(if a.eat_ident("none") { None } else { Some(a.length().filter(|_| !negative)?) })
         }
         "skew" => {
-            let x = num(&mut a)?.to_radians().tan();
-            let y = num(&mut a).unwrap_or(0.0).to_radians().tan();
+            let x = turn(&mut a)?.to_radians().tan();
+            let y = turn(&mut a).unwrap_or(0.0).to_radians().tan();
             Transform::Matrix([1.0, y, x, 1.0, 0.0, 0.0])
         }
-        "skewx" => Transform::Matrix([1.0, 0.0, num(&mut a)?.to_radians().tan(), 1.0, 0.0, 0.0]),
-        "skewy" => Transform::Matrix([1.0, num(&mut a)?.to_radians().tan(), 0.0, 1.0, 0.0, 0.0]),
+        "skewx" => Transform::Matrix([1.0, 0.0, turn(&mut a)?.to_radians().tan(), 1.0, 0.0, 0.0]),
+        "skewy" => Transform::Matrix([1.0, turn(&mut a)?.to_radians().tan(), 0.0, 1.0, 0.0, 0.0]),
         _ => return None,
     });
     Some(())
@@ -2220,7 +2230,7 @@ mod tests {
     fn styled(css: &str) -> ComputedStyle {
         let mut parent = ComputedStyle::default();
         parent.text_mut().font_size = 20.0;
-        let ctx = ApplyContext { parent: &parent, root_font_size: 16.0, viewport: Viewport::default(), fonts: &NoFonts };
+        let ctx = ApplyContext { parent: &parent, root_font_size: 16.0, viewport: Viewport::default(), fonts: &NoFonts, sibling: (1, 1) };
         let mut s = ComputedStyle::inherit_from(&parent);
         for d in crate::parser::parse_declarations(css) {
             apply(&mut s, &d.name, &d.value, &ctx);

@@ -4,7 +4,8 @@ use crate::parser::{block_end, parse_declarations, trim};
 use crate::properties::{is_known, supports};
 use crate::style::*;
 use crate::tokenizer::{tokenize, Token};
-use crate::values::{Color, Cursor as Cur, Lp, LpExpr, Size, Units};
+use crate::math::gives;
+use crate::values::{Color, Cursor as Cur, Lp, Size, Units};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -116,17 +117,16 @@ pub(crate) fn plausible(name: &str, value: &[Token]) -> bool {
     let first = Cur::new(value, Units::default());
     // One of some keywords, for each entry of the list.
     let words = |l: &[&str]| commas(value).into_iter().all(|t| l.contains(&ident(trim(t)).as_str()));
-    let computed = |t: &[Token]| matches!(t.first(), Some(Token::Function(f)) if MATH.contains(&f.to_ascii_lowercase().as_str()));
     match name {
         "transition-duration" | "transition-delay" | "animation-duration" | "animation-delay" => commas(value).into_iter().all(|t| {
             let t = trim(t);
             let negative = matches!(t, [Token::Dimension(v, _)] if *v < 0.0);
-            computed(t)
+            gives(t, "s")
                 || (is_time(t) && !(negative && name.ends_with("duration")))
                 || (name == "animation-duration" && ident(t) == "auto")
         }),
         "transition-timing-function" | "animation-timing-function" => {
-            commas(value).into_iter().all(|t| crate::animate::Easing::parse(trim(t)).is_some() || t.iter().any(|x| computed(std::slice::from_ref(x))))
+            commas(value).into_iter().all(|t| crate::animate::Easing::parse(trim(t)).is_some())
         }
         "transition-property" => {
             let l = commas(value);
@@ -142,7 +142,7 @@ pub(crate) fn plausible(name: &str, value: &[Token]) -> bool {
         }),
         "animation-iteration-count" => commas(value).into_iter().all(|t| {
             let t = trim(t);
-            matches!(t, [Token::Number(n)] if *n >= 0.0) || computed(t) || ident(t) == "infinite"
+            matches!(t, [Token::Number(n)] if *n >= 0.0) || gives(t, "") || ident(t) == "infinite"
         }),
         "animation-direction" => words(&["normal", "reverse", "alternate", "alternate-reverse"]),
         "animation-fill-mode" => words(&["none", "forwards", "backwards", "both"]),
@@ -152,7 +152,7 @@ pub(crate) fn plausible(name: &str, value: &[Token]) -> bool {
         "animation-range-start" | "animation-range-end" => commas(value).into_iter().all(|t| {
             const NAMES: [&str; 8] = ["cover", "contain", "entry", "exit", "entry-crossing", "exit-crossing", "scroll", "normal"];
             let w = words_of(trim(t));
-            let place = |t: &[Token]| computed(t) || matches!(t, [Token::Percentage(_)]) || Cur::new(t, Units::default()).length().is_some();
+            let place = |t: &[Token]| gives(t, "%") || matches!(t, [Token::Percentage(_)]) || Cur::new(t, Units::default()).length().is_some();
             match &w[..] {
                 [a] => place(a) || NAMES.contains(&ident(a).as_str()),
                 [a, b] => ident(a) != "normal" && NAMES.contains(&ident(a).as_str()) && place(b),
@@ -168,7 +168,7 @@ pub(crate) fn plausible(name: &str, value: &[Token]) -> bool {
             })
         }
         "column-count" | "column-width" | "column-height" => match value {
-            [t @ Token::Function(_), ..] => computed(std::slice::from_ref(t)),
+            [Token::Function(_), ..] => gives(value, if name == "column-count" { "" } else { "px" }),
             [Token::Number(n)] if name == "column-count" => *n >= 1.0 && n.fract() == 0.0,
             [_] if ident(value) == "auto" => true,
             [_] => name != "column-count" && Cur::new(value, Units::default()).length().is_some_and(|l| l >= 0.0),
@@ -187,7 +187,7 @@ pub(crate) fn plausible(name: &str, value: &[Token]) -> bool {
             (1..=2).contains(&front.len()) && sound && back
         }
         "column-rule-width" => match value {
-            [t @ Token::Function(_), ..] => computed(std::slice::from_ref(t)),
+            [Token::Function(_), ..] => gives(value, "px"),
             [_] => matches!(ident(value).as_str(), "thin" | "medium" | "thick") || Cur::new(value, Units::default()).length().is_some_and(|l| l >= 0.0),
             _ => false,
         },
@@ -275,7 +275,13 @@ fn beyond_all(name: &str) -> bool {
 
 /// The canonical text of a keyframe's selector.
 pub fn keyframe_selector(t: &[Token]) -> Option<String> {
+    const RANGES: [&str; 6] = ["cover", "contain", "entry", "exit", "entry-crossing", "exit-crossing"];
     let one = |t: &[Token]| match trim(t) {
+        t if gives(t, "%") => Some(serialize("width", t)),
+        [Token::Ident(k), Token::Whitespace, at @ ..] if RANGES.iter().any(|r| k.eq_ignore_ascii_case(r)) => {
+            let at = trim(at);
+            (gives(at, "%") || matches!(at, [Token::Percentage(_)])).then(|| format!("{} {}", k.to_ascii_lowercase(), serialize("width", at)))
+        }
         [Token::Percentage(p)] if (0.0..=100.0).contains(p) => Some(format!("{}%", num(*p))),
         [t] if t.is_ident("from") => Some("0%".into()),
         [t] if t.is_ident("to") => Some("100%".into()),
@@ -529,8 +535,6 @@ impl std::fmt::Display for Block {
 }
 
 // ---- shorthands -------------------------------------------------------
-
-const MATH: &[&str] = &["calc", "min", "max", "clamp", "round", "mod", "rem", "sin", "cos", "tan", "abs", "sign", "pow", "sqrt", "hypot", "log", "exp"];
 
 fn words_of(t: &[Token]) -> Vec<&[Token]> {
     words(t)
@@ -929,7 +933,7 @@ fn expand_background(value: &[Token]) -> Vec<(&'static str, String)> {
                 "none" => out[0] = Some(id),
                 _ if matches!(t, [Token::Delim('/')]) => after_slash = true,
                 _ if is_color(t) => out[8] = Some(serialize("color", t)),
-                _ if matches!(t, [Token::Url(_)]) || matches!(t, [Token::Function(f), ..] if !matches!(&**f, "calc" | "min" | "max" | "clamp")) => {
+                _ if matches!(t, [Token::Url(_)]) || matches!(t, [Token::Function(f), ..] if !crate::math::is_math(f)) => {
                     out[0] = Some(serialize("background-image", t))
                 }
                 _ if after_slash => size.push(serialize("background-size", t)),
@@ -1299,6 +1303,14 @@ fn text(t: &[Token], lengths: bool, lower: bool, raw: bool) -> String {
                         continue;
                     }
                 }
+                if !raw && crate::math::is_math(f) {
+                    let end = block_end(t, i).min(t.len() - 1);
+                    if let Some(v) = crate::math::specified(&t[i..=end]) {
+                        out += &v;
+                        i = end + 1;
+                        continue;
+                    }
+                }
                 out += f;
                 out.push('(');
                 depth.push(f.to_ascii_lowercase());
@@ -1385,26 +1397,7 @@ pub struct Used {
 }
 
 pub fn lp(v: &Lp) -> String {
-    fn inner(v: &Lp) -> String {
-        match v {
-            Lp::Linear { px: p, pct } if *pct == 0.0 => px(*p),
-            Lp::Linear { px: p, pct } if *p == 0.0 => num(pct * 100.0) + "%",
-            Lp::Linear { px: p, pct } => {
-                format!("{}% {} {}", num(pct * 100.0), if *p < 0.0 { "-" } else { "+" }, px(p.abs()))
-            }
-            Lp::Expr(e) => match &**e {
-                LpExpr::Min(l) => format!("min({})", l.iter().map(inner).collect::<Vec<_>>().join(", ")),
-                LpExpr::Max(l) => format!("max({})", l.iter().map(inner).collect::<Vec<_>>().join(", ")),
-                LpExpr::Add(a, b) => format!("{} + {}", inner(a), inner(b)),
-                LpExpr::Scale(a, f) => format!("({}) * {}", inner(a), num(*f)),
-            },
-        }
-    }
-    let s = inner(v);
-    if s.contains(' ') && !((s.starts_with("min(") || s.starts_with("max(")) && matches!(v, Lp::Expr(e) if matches!(**e, LpExpr::Min(_) | LpExpr::Max(_)))) {
-        return format!("calc({s})");
-    }
-    s
+    crate::math::Node::from(v).simplify(None).text(true)
 }
 fn size(s: &Size, auto: &str) -> String {
     match s {

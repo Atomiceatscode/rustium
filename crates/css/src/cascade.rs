@@ -140,6 +140,8 @@ pub struct Stylist {
     pub log: Rc<Log>,
     ancestors: RefCell<Ancestors>,
     shared: RefCell<Shared>,
+    /// Whether any rule has `sibling-index()` or `sibling-count()`.
+    counts_siblings: std::cell::Cell<bool>,
     /// What the root inherits: the initial values of registered properties.
     initial: ComputedStyle,
     /// For custom properties of a parent, what children get of them.
@@ -291,6 +293,7 @@ impl Stylist {
             log: Rc::default(),
             ancestors: RefCell::default(),
             shared: RefCell::default(),
+            counts_siblings: Default::default(),
             initial: ComputedStyle::default(),
             passed: RefCell::default(),
         };
@@ -341,16 +344,22 @@ impl Stylist {
     fn look_for_containers(&mut self) {
         let all = [&self.author].into_iter().chain(self.shadows.values().map(|r| &**r));
         let unit = |t: &Token| matches!(t, Token::Dimension(_, u) if u.starts_with("cq"));
-        let (mut sized, mut styled) = (false, false);
+        let count = |t: &Token| matches!(t, Token::Function(f) if f.len() > 8 && f.as_bytes()[..8].eq_ignore_ascii_case(b"sibling-"));
+        let (mut sized, mut styled, mut counts) = (false, false, false);
         for e in all.flat_map(|r| &r.entries) {
             sized |= !e.containers.is_empty() || e.declarations.iter().any(|d| d.value.iter().any(unit));
+            counts |= e.declarations.iter().any(|d| d.value.iter().any(count));
             styled |= e.containers.iter().flat_map(|q| q.iter()).any(|q| {
                 q.condition.is_empty() || q.condition.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("style")))
             });
         }
         let mut frames = self.keyframes.values().flat_map(|k| k.iter()).flat_map(|f| f.1.iter());
-        sized |= frames.any(|d| d.value.iter().any(unit));
+        for d in frames.by_ref() {
+            sized |= d.value.iter().any(unit);
+            counts |= d.value.iter().any(count);
+        }
         self.containers.sized.set(sized);
+        self.counts_siblings.set(counts);
         self.containers.styled = styled;
     }
 
@@ -1040,10 +1049,19 @@ impl Stylist {
         if self.containers.sized.get() {
             viewport.container = self.containers.unit_sizes(doc, n, pseudo.is_some());
         }
+        let counts = self.counts_siblings.get() || inline.is_some_and(|s| s.contains("sibling-"));
+        let sibling = if counts {
+            if let Some(log) = &ctx.log {
+                log.order(doc.parent(n));
+            }
+            crate::selector::place_among(doc, n)
+        } else {
+            (1, 1)
+        };
         let around = Around {
             doc,
             all: &self.containers,
-            cx: ApplyContext { parent, root_font_size: root_size, viewport, fonts },
+            cx: ApplyContext { parent, root_font_size: root_size, viewport, fonts, sibling },
         };
         let mut matched = self.collect(doc, n, pseudo, ctx, &around);
         let mut starting: Vec<Matched> = Vec::new();
@@ -1051,7 +1069,7 @@ impl Stylist {
             (starting, matched) = matched.into_iter().partition(|m| m.0 .0 >= STARTING);
             starting.iter_mut().for_each(|m| m.0 .0 -= STARTING);
         }
-        let mut share = share.filter(|_| starting.is_empty() && e.attr("lang").or_else(|| e.attr("xml:lang")).is_none());
+        let mut share = share.filter(|_| !counts && starting.is_empty() && e.attr("lang").or_else(|| e.attr("xml:lang")).is_none());
         if pseudo.is_none() {
             let h = match e.ns {
                 Namespace::Html => hints::presentational_hints(doc, n, e),
@@ -1124,6 +1142,7 @@ impl Stylist {
             root_font_size: root_size,
             viewport,
             fonts,
+            sibling,
         };
         let mut s = self.inherit(parent);
         if let Some(lang) = e.attr("lang").or_else(|| e.attr("xml:lang")).filter(|_| pseudo.is_none()) {
