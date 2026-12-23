@@ -106,6 +106,7 @@ impl Core {
                 self.refresh_image(n)
             }
             "image" if e.ns == Namespace::Svg => self.refresh_image(n),
+            "object" | "embed" if e.ns == Namespace::Html => self.refresh_image(n),
             "base" => self.rebase(),
             "script" if self.scripting => self.after.push_back(After::Script(n)),
             "iframe" | "frame" => self.after.push_back(After::Frame(n)),
@@ -305,6 +306,7 @@ impl Core {
         match (element.as_str(), name.as_str()) {
             ("style" | "link", "media" | "type" | "rel" | "href" | "disabled") => self.refresh_sheet(n),
             ("img", "src" | "srcset" | "sizes") => self.refresh_image(n),
+            ("object", "data" | "type") | ("embed", "src" | "type") => self.refresh_image(n),
             ("input", "src" | "type") | ("image", "href") => self.refresh_image(n),
             ("source", "src" | "srcset" | "media" | "type" | "sizes") => {
                 let img = self.doc.parent(n).and_then(|p| {

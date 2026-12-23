@@ -836,6 +836,9 @@ fn replaced(n: NodeId, e: &Element) -> Option<Replaced> {
             url: e.current_src.as_deref().or(e.attr("src")).unwrap_or("").into(),
             alt: e.attr("alt").unwrap_or("").into(),
         }),
+        "object" | "embed" if e.current_src.is_some() => {
+            Some(Replaced::Image { url: e.current_src.as_deref().unwrap_or("").into(), alt: "".into() })
+        }
         "input" if e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("image")) => Some(Replaced::Image {
             url: e.attr("src").unwrap_or("").into(),
             alt: e.attr("alt").unwrap_or("").into(),

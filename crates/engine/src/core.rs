@@ -593,6 +593,13 @@ impl Core {
         }
     }
     pub(crate) fn image_event(&mut self, n: NodeId, ok: bool) {
+        // An object shows its contents instead.
+        if !ok && (self.doc.is_html(n, "object") || self.doc.is_html(n, "embed")) {
+            if let Some(e) = self.doc.element_mut(n) {
+                e.current_src = None;
+            }
+            self.mark(Dirty::Layout);
+        }
         self.tasks.push_back(Task::Event { target: Some(n), kind: if ok { "load" } else { "error" }, bubbles: false });
     }
 
@@ -616,7 +623,15 @@ impl Core {
         };
         let svg = e.ns == rustium_dom::Namespace::Svg;
         let differs = source.as_ref().filter(|_| !svg).filter(|s| e.attr("src") != Some(&s.url)).map(|s| s.url.clone());
-        let is_img = e.is_html("img");
+        // Other elements show an image if theirs seems to be one.
+        let holder = e.is_html("object") || e.is_html("embed");
+        let source = if holder { held_image(e) } else { source };
+        let differs = if holder { source.as_ref().map(|s| s.url.clone()) } else { differs };
+        if holder && e.current_src != differs {
+            self.mark(Dirty::Layout);
+        }
+        let Some(e) = self.doc.element(n) else { return };
+        let is_img = e.is_html("img") || holder;
         if e.current_src != differs {
             if let Some(e) = self.doc.element_mut(n) {
                 e.current_src = differs;
@@ -1667,4 +1682,17 @@ pub(crate) fn base_url(doc: &Document, url: &Url, own: &Url) -> Url {
         .find(|&n| doc.is_html(n, "base") && doc.attr(n, "href").is_some())
         .and_then(|n| url.join(doc.attr(n, "href")?).ok())
         .unwrap_or_else(|| if own.scheme == "about" { url.clone() } else { own.clone() })
+}
+
+/// The image that an `<object>` or `<embed>` element refers to, if its type or
+/// name says that it is one.
+fn held_image(e: &rustium_dom::Element) -> Option<images::Source> {
+    let url = e.attr(if e.name == "object" { "data" } else { "src" })?.trim();
+    let kind = e.attr("type").map(|t| t.trim().to_ascii_lowercase()).unwrap_or_default();
+    let named = || {
+        let path = url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+        url.starts_with("data:image/") || [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".avif", ".bmp"].iter().any(|x| path.ends_with(x))
+    };
+    let is = if kind.is_empty() { named() } else { kind.starts_with("image/") };
+    (is && !url.is_empty()).then(|| images::Source { url: url.to_string(), density: 1.0 })
 }

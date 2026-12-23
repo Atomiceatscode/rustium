@@ -1800,15 +1800,64 @@ pub(crate) fn image(c: &mut Cur) -> Option<Image> {
                     Token::String(u) => Some(Image::Url(u.clone())),
                     _ => None,
                 },
-                "image-set" => image(&mut a).or_else(|| match a.peek()? {
-                    Token::String(u) => Some(Image::Url(u.clone())),
-                    _ => None,
-                }),
+                "image-set" => image_set(&mut a),
                 _ => None,
             }
         }
         _ => None,
     }
+}
+
+/// The image for this screen: the first with enough pixels, or else the one
+/// with the most.
+fn image_set(c: &mut Cur) -> Option<Image> {
+    let scale = c.units.viewport.scale;
+    let mut best: Option<(f32, Image)> = None;
+    loop {
+        let one = match c.peek()? {
+            Token::String(u) => {
+                c.bump();
+                Image::Url(u.clone())
+            }
+            _ => image(c)?,
+        };
+        let (mut density, mut known) = (1.0, true);
+        while let Some(t) = c.peek().filter(|t| **t != Token::Comma) {
+            if let Token::Dimension(v, u) = t {
+                density = match &*u.to_ascii_lowercase() {
+                    "x" | "dppx" => *v,
+                    "dpi" => v / 96.0,
+                    "dpcm" => v * 2.54 / 96.0,
+                    _ => return None,
+                };
+                c.bump();
+            } else if matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("type")) {
+                let inner = c.enter()?;
+                let Some(Token::String(kind)) = inner.peek() else { return None };
+                let list = ["png", "jpeg", "gif", "webp", "avif", "svg+xml", "bmp", "x-icon", "apng"];
+                known = kind.to_ascii_lowercase().strip_prefix("image/").is_some_and(|k| list.contains(&k));
+            } else {
+                return None;
+            }
+        }
+        if known && density > 0.0 {
+            let better = best.as_ref().is_none_or(|b| {
+                if b.0 >= scale - 0.01 { density >= scale - 0.01 && density < b.0 } else { density > b.0 }
+            });
+            if better {
+                best = Some((density, one));
+            }
+        }
+        if !c.eat(&Token::Comma) {
+            return c.done().then(|| best.map_or(Image::None, |b| b.1));
+        }
+    }
+}
+
+/// Where replaced content is inside of its box.
+pub fn object_position(s: &ComputedStyle) -> (Lp, Lp) {
+    let own = s.raw("object-position").and_then(|v| position(&mut Cur::new(v, Units::default())));
+    own.unwrap_or((Lp::pct(0.5), Lp::pct(0.5)))
 }
 
 pub(crate) fn position(c: &mut Cur) -> Option<(Lp, Lp)> {

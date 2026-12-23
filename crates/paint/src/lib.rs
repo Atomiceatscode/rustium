@@ -1318,7 +1318,7 @@ impl<'a> Painter<'a> {
         };
         let gaps = (spread(repeat.0, origin.w(), w, &mut px), spread(repeat.1, origin.h(), h, &mut py));
         let tile = Rect::new(origin.x0 + px, origin.y0 + py, w, h);
-        self.paint_tiles(image, bitmap, &tile, gaps, &area, s.text.color, &cx);
+        self.paint_tiles(image, bitmap, &tile, gaps, &area, s, &cx);
     }
 
     /// The viewport in the local coordinates of a context.
@@ -1360,9 +1360,10 @@ impl<'a> Painter<'a> {
         tile: &Rect,
         gaps: (Option<f32>, Option<f32>),
         area: &Rect,
-        current: Color,
+        s: &ComputedStyle,
         cx: &Context,
     ) {
+        let (current, crisp) = (s.text.color, is_crisp(s));
         let mut dest = *area;
         if gaps.0.is_none() {
             (dest.x0, dest.x1) = (dest.x0.max(tile.x0), dest.x1.min(tile.x1));
@@ -1375,7 +1376,7 @@ impl<'a> Painter<'a> {
         }
         let apart = gaps.0.unwrap_or(0.0) > 0.0 || gaps.1.unwrap_or(0.0) > 0.0;
         if let (Some(b), false) = (&bitmap, apart) {
-            let paint = self.image_paint(b, tile, (gaps.0.is_some(), gaps.1.is_some()), cx);
+            let paint = self.image_paint(b, tile, (gaps.0.is_some(), gaps.1.is_some()), crisp, cx);
             if let (Some(p), Target::Canvas(c)) = (paint, &mut self.target) {
                 c.fill_rect(&snap(&dest, &cx.m), &cx.m, &p, &cx.clip);
             }
@@ -1395,7 +1396,7 @@ impl<'a> Painter<'a> {
                 let part = t.intersect(&dest);
                 if !part.is_empty() && self.visible(&part, cx) {
                     let paint: Option<Box<dyn Paint>> = match (&bitmap, image) {
-                        (Some(b), _) => self.image_paint(b, &t, (false, false), cx).map(|p| Box::new(p) as _),
+                        (Some(b), _) => self.image_paint(b, &t, (false, false), crisp, cx).map(|p| Box::new(p) as _),
                         (_, Image::Gradient(g)) => gradient_paint(g, &t, current, &cx.m).map(|p| Box::new(p) as _),
                         _ => None,
                     };
@@ -1417,7 +1418,7 @@ impl<'a> Painter<'a> {
     }
 
     /// Prepares a bitmap for drawing so that one copy exactly fills `tile`.
-    fn image_paint(&mut self, b: &Rc<Bitmap>, tile: &Rect, repeat: (bool, bool), cx: &Context) -> Option<ImagePaint> {
+    fn image_paint(&mut self, b: &Rc<Bitmap>, tile: &Rect, repeat: (bool, bool), crisp: bool, cx: &Context) -> Option<ImagePaint> {
         if b.width == 0 || b.height == 0 {
             return None;
         }
@@ -1429,9 +1430,10 @@ impl<'a> Painter<'a> {
         let (w, h) = (px(tile.w()), px(tile.h()));
         // Very large magnifications sample the original directly.
         let huge = w as u64 * h as u64 > 16_000_000;
-        let bitmap = if huge { b.clone() } else { self.res.sized(b, given, w, h) };
+        let crisp = crisp && b.vector.is_none();
+        let bitmap = if huge || crisp { b.clone() } else { self.res.sized(b, given, w, h) };
         let to_device = cx.m.then(Matrix::translate(tile.x0, tile.y0)).then(Matrix::scale(tile.w(), tile.h()));
-        Some(ImagePaint { bitmap, inverse: to_device.invert()?, repeat, smooth: huge || !aligned })
+        Some(ImagePaint { bitmap, inverse: to_device.invert()?, repeat, smooth: !crisp && (huge || !aligned) })
     }
 
     fn paint_shadow(&mut self, b: &Shadow, s: &ComputedStyle, r: &Rect, corners: &Corners, cx: &Context) {
@@ -1611,7 +1613,7 @@ impl<'a> Painter<'a> {
                         let whole = Rect::new(x - sx[col] * kx, y - sy[row] * ky, iw * kx, ih * ky);
                         let piece = Rect::new(x, y, w, h).intersect(&part);
                         if !piece.is_empty() {
-                            self.paint_tiles(&b.source, bitmap.clone(), &whole, (None, None), &piece, s.text.color, cx);
+                            self.paint_tiles(&b.source, bitmap.clone(), &whole, (None, None), &piece, s, cx);
                         }
                     }
                 }
@@ -1797,8 +1799,8 @@ impl<'a> Painter<'a> {
         match kind {
             Replaced::Image { url, .. } => {
                 let Some(b) = self.res.images.get(&**url).cloned() else { return };
-                let dest = object_rect(s.object_fit, &content, b.size);
-                let paint = self.image_paint(&b, &dest, (false, false), &cx);
+                let dest = object_rect(s, &content, b.natural());
+                let paint = self.image_paint(&b, &dest, (false, false), is_crisp(s), &cx);
                 let area = dest.intersect(&content);
                 if let (Some(p), Target::Canvas(c)) = (paint, &mut self.target) {
                     c.fill_rect(&snap(&area, &cx.m), &cx.m, &p, &cx.clip);
@@ -1820,13 +1822,13 @@ impl<'a> Painter<'a> {
                 }
                 let bar = self.res.controls.get(&**key).copied();
                 let Some(b) = found.cloned() else { return self.paint_controls(bar, &content, &cx) };
-                let dest = object_rect(s.object_fit, &content, b.size);
+                let dest = object_rect(s, &content, b.natural());
                 let k = cx.m.then(Matrix::translate(dest.x0, dest.y0)).then(Matrix::scale(dest.w(), dest.h()));
                 let area = dest.intersect(&content);
                 // The contents change all the time, so nothing is cached.
                 let same = (dest.w() * cx.m.mean_scale() - b.width as f32).abs() < 0.01;
                 if let (Some(inverse), Target::Canvas(c)) = (k.invert(), &mut self.target) {
-                    let smooth = !same || !cx.m.is_axis_aligned();
+                    let smooth = (!same || !cx.m.is_axis_aligned()) && !is_crisp(s);
                     let p = ImagePaint { bitmap: b, inverse, repeat: (false, false), smooth };
                     c.fill_rect(&snap(&area, &cx.m), &cx.m, &p, &cx.clip);
                 }
@@ -2125,21 +2127,30 @@ fn background_size(size: Option<&BgSize>, natural: (Option<f32>, Option<f32>, Op
     }
 }
 
-/// Position of replaced content inside its box (`object-fit`, centred).
-fn object_rect(fit: ObjectFit, r: &Rect, (nw, nh): (f32, f32)) -> Rect {
-    if nw <= 0.0 || nh <= 0.0 {
+/// Whether images keep hard edges when they are enlarged.
+fn is_crisp(s: &ComputedStyle) -> bool {
+    s.raw("image-rendering").is_some_and(|v| v.iter().any(|t| t.is_ident("pixelated") || t.is_ident("crisp-edges") || t.is_ident("-webkit-crisp-edges")))
+}
+
+/// Position of replaced content inside its box (`object-fit` and
+/// `object-position`).
+fn object_rect(s: &ComputedStyle, r: &Rect, natural: (Option<f32>, Option<f32>, Option<f32>)) -> Rect {
+    if natural.0.is_some_and(|w| w <= 0.0) || natural.1.is_some_and(|h| h <= 0.0) {
         return *r;
     }
-    let contain = (r.w() / nw).min(r.h() / nh);
-    let k = match fit {
+    let sized = |size: Option<&BgSize>| background_size(size, natural, r);
+    let (w, h) = match s.object_fit {
         ObjectFit::Fill => return *r,
-        ObjectFit::Contain => contain,
-        ObjectFit::Cover => (r.w() / nw).max(r.h() / nh),
-        ObjectFit::None => 1.0,
-        ObjectFit::ScaleDown => contain.min(1.0),
+        ObjectFit::Contain => sized(Some(&BgSize::Contain)),
+        ObjectFit::Cover => sized(Some(&BgSize::Cover)),
+        ObjectFit::None => sized(None),
+        ObjectFit::ScaleDown => {
+            let (a, b) = (sized(None), sized(Some(&BgSize::Contain)));
+            if a.0 < b.0 || a.1 < b.1 { a } else { b }
+        }
     };
-    let (w, h) = (nw * k, nh * k);
-    Rect::new(r.x0 + (r.w() - w) / 2.0, r.y0 + (r.h() - h) / 2.0, w, h)
+    let (x, y) = rustium_css::properties::object_position(s);
+    Rect::new(r.x0 + x.resolve(r.w() - w), r.y0 + y.resolve(r.h() - h), w, h)
 }
 
 fn gradient_paint(g: &Gradient, r: &Rect, current: Color, m: &Matrix) -> Option<GradientPaint> {

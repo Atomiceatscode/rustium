@@ -283,7 +283,7 @@ fn stops(c: &mut Cur, conic: bool) -> Option<Vec<Stop>> {
         }
     }
     let ends = matches!(out.last(), Some(Stop::Color(..)));
-    (c.done() && ends && (colors > 1 || out.len() > 1)).then_some(out)
+    (c.done() && ends && colors > 0).then_some(out)
 }
 
 /// `-webkit-gradient(linear, left top, left bottom, from(red), to(blue))`,
