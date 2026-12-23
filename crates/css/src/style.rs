@@ -109,15 +109,40 @@ keywords! {
     FlexDirection { Row = "row", RowReverse = "row-reverse", Column = "column", ColumnReverse = "column-reverse" }
     FlexWrap { Nowrap = "nowrap", Wrap = "wrap", WrapReverse = "wrap-reverse" }
     /// Shared by the `justify-*` and `align-*` properties.
-    Align { Auto = "auto", Normal = "normal", Start = "start" | "flex-start" | "self-start" | "left",
-            End = "end" | "flex-end" | "self-end" | "right", Center = "center", Stretch = "stretch",
-            Baseline = "baseline", SpaceBetween = "space-between", SpaceAround = "space-around",
-            SpaceEvenly = "space-evenly" }
+    Align { Auto = "auto", Normal = "normal", Start = "start", End = "end", FlexStart = "flex-start", FlexEnd = "flex-end",
+            SelfStart = "self-start", SelfEnd = "self-end", Left = "left", Right = "right", Center = "center",
+            Stretch = "stretch", Baseline = "baseline", LastBaseline = "last baseline", SpaceBetween = "space-between",
+            SpaceAround = "space-around", SpaceEvenly = "space-evenly", AnchorCenter = "anchor-center" }
     ObjectFit { Fill = "fill", Contain = "contain", Cover = "cover", None = "none", ScaleDown = "scale-down" }
     /// How an image fills its area along one axis.
     Repeat { Repeat = "repeat", No = "no-repeat", Space = "space", Round = "round" }
     Cursor { Auto = "auto", Default = "default", Pointer = "pointer", Text = "text", Move = "move",
              NotAllowed = "not-allowed", Wait = "wait", Crosshair = "crosshair", Grab = "grab" | "grabbing" }
+}
+
+/// The value of an alignment property.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Alignment {
+    pub to: Align,
+    /// `safe` or `unsafe`.
+    pub safe: Option<bool>,
+    pub legacy: bool,
+}
+
+impl Alignment {
+    pub const fn new(to: Align) -> Self {
+        Alignment { to, safe: None, legacy: false }
+    }
+    pub fn text(self) -> String {
+        let front = match self.safe {
+            _ if self.legacy && self.to == Align::Normal => return "legacy".into(),
+            _ if self.legacy => "legacy ",
+            Some(true) => "safe ",
+            Some(false) => "unsafe ",
+            None => "",
+        };
+        format!("{front}{}", self.to.keyword())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -515,21 +540,34 @@ pub enum Track {
     Size(Size),
     Fr(f32),
     MinMax(Size, Box<Track>),
+    /// `fit-content()`.
+    Fit(Lp),
+}
+
+/// How often `repeat()` repeats.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Times {
+    Count(u32),
+    Fill,
+    Fit,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TrackItem {
     Track(Track),
-    /// `repeat(auto-fill | auto-fit, ...)`.
-    AutoRepeat { tracks: Vec<Track>, fit: bool },
-    LineName(Rc<str>),
+    Repeat(Times, Rc<[TrackItem]>),
+    /// The names of the line between two tracks.
+    Names(Rc<[Rc<str>]>),
+    /// Comes first in the list, with only names after it.
+    Subgrid,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum GridLine {
     Auto,
-    Line(i32),
-    Span(u32),
+    /// A line by number, among all or those with the name.
+    Line(i32, Option<Rc<str>>),
+    Span(u32, Option<Rc<str>>),
     Name(Rc<str>),
 }
 
@@ -657,20 +695,21 @@ pub struct ComputedStyle {
     pub flex_shrink: f32,
     pub flex_basis: Size,
     pub order: i32,
-    pub justify_content: Align,
-    pub align_items: Align,
-    pub align_content: Align,
-    pub align_self: Align,
-    pub justify_items: Align,
-    pub justify_self: Align,
+    pub justify_content: Alignment,
+    pub align_items: Alignment,
+    pub align_content: Alignment,
+    pub align_self: Alignment,
+    pub justify_items: Alignment,
+    pub justify_self: Alignment,
     pub row_gap: Lp,
     pub column_gap: Lp,
 
     pub grid_columns: Rc<[TrackItem]>,
     pub grid_rows: Rc<[TrackItem]>,
-    pub grid_auto_columns: Track,
-    pub grid_auto_rows: Track,
-    pub grid_auto_flow_column: bool,
+    pub grid_auto_columns: Rc<[Track]>,
+    pub grid_auto_rows: Rc<[Track]>,
+    /// By column, and dense.
+    pub grid_auto_flow: (bool, bool),
     pub grid_areas: Rc<[Vec<Rc<str>>]>,
     /// Row start, column start, row end, column end.
     pub grid_placement: [GridLine; 4],
@@ -804,19 +843,19 @@ impl Default for ComputedStyle {
             flex_shrink: 1.0,
             flex_basis: AUTO,
             order: 0,
-            justify_content: Align::Normal,
-            align_items: Align::Normal,
-            align_content: Align::Normal,
-            align_self: Align::Auto,
-            justify_items: Align::Normal,
-            justify_self: Align::Auto,
+            justify_content: Alignment::new(Align::Normal),
+            align_items: Alignment::new(Align::Normal),
+            align_content: Alignment::new(Align::Normal),
+            align_self: Alignment::new(Align::Auto),
+            justify_items: Alignment::new(Align::Normal),
+            justify_self: Alignment::new(Align::Auto),
             row_gap: ZERO,
             column_gap: ZERO,
             grid_columns: Rc::new([]),
             grid_rows: Rc::new([]),
-            grid_auto_columns: Track::Size(AUTO),
-            grid_auto_rows: Track::Size(AUTO),
-            grid_auto_flow_column: false,
+            grid_auto_columns: Rc::new([Track::Size(AUTO)]),
+            grid_auto_rows: Rc::new([Track::Size(AUTO)]),
+            grid_auto_flow: (false, false),
             grid_areas: Rc::new([]),
             grid_placement: [LINE; 4],
             raw: Rc::default(),

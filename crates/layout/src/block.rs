@@ -158,7 +158,7 @@ impl Layouter<'_> {
             }
             let s = self.style(c);
             if s.is_out_of_flow() {
-                out.pending.push(Pending { id: c, x: 0.0, y: y + pending.value() });
+                out.pending.push(Pending { id: c, x: 0.0, y: y + pending.value(), area: None, spot: None });
                 continue;
             }
             if s.is_floating() {
@@ -277,7 +277,7 @@ impl Layouter<'_> {
             contents.height += last.value();
         }
         let mut f = self.finish(id, w, h, contents, &c, &e);
-        (f.x, f.y) = (x, y);
+        (f.x, f.y, f.margin) = (x, y, e.margin);
         self.decorations.truncate(depth);
         let through = empty && f.h == 0.0 && e.bp_v() == 0.0;
         BlockResult { fragment: f, bottom, through }

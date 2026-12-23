@@ -1086,10 +1086,13 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
             }
         };
     }
+    macro_rules! list {
+        ($f:ident) => { crate::grid::combine(&a.$f, &b.$f, (x, y), &|p, q| p.blend(q, x, y)).map(|v| out.$f = v).is_some() };
+    }
     /// Lengths that cannot be negative.
     fn positive(l: Lp) -> Lp {
         match l {
-            Lp::Linear { px, pct } if pct == 0.0 => Lp::px(px.max(0.0)),
+            Lp::Linear { px, pct } if pct.to_bits() == 0 => Lp::px(px.max(0.0)),
             Lp::Linear { px, pct } if px == 0.0 => Lp::pct(pct.max(0.0)),
             l => l,
         }
@@ -1218,6 +1221,8 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
         "flex-grow" => least!(0.0, flex_grow),
         "flex-shrink" => least!(0.0, flex_shrink),
         "order" => set!(order),
+        "grid-template-columns" => list!(grid_columns),
+        "grid-template-rows" => list!(grid_rows),
         "row-gap" => length!(row_gap),
         "column-gap" => length!(column_gap),
         "z-index" => match (a.z_index, b.z_index) {

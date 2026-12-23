@@ -9,6 +9,7 @@ pub mod color;
 pub mod counter_style;
 mod fast;
 pub mod gradient;
+pub mod grid;
 mod hints;
 mod instances;
 pub mod cssom;

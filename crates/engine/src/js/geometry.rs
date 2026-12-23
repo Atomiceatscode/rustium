@@ -188,14 +188,16 @@ pub(crate) fn scroll_into_view(core: &mut Core, n: NodeId, block: Align, inline:
 
 fn offset_parent(core: &Core, n: NodeId) -> Option<NodeId> {
     let s = core.styles.get(n)?;
-    if s.position == Position::Fixed || core.doc.is_html(n, "body") || core.doc.document_element() == Some(n) {
+    // Fixed boxes can belong to transformed elements and such.
+    let held = || std::iter::successors(core.doc.flat_parent(n), |&p| core.doc.flat_parent(p)).any(|p| core.styles.get(p).is_some_and(|s| s.holds_fixed()));
+    if s.position == Position::Fixed && !held() || core.doc.is_html(n, "body") || core.doc.document_element() == Some(n) {
         return None;
     }
     fragment(core, n)?;
     let still = s.position == Position::Static;
     let mut up = core.doc.flat_parent(n);
     while let Some(p) = up {
-        let positioned = core.styles.get(p).is_some_and(|s| s.position != Position::Static || s.is_transformed());
+        let positioned = core.styles.get(p).is_some_and(|s| s.position != Position::Static || s.is_transformed() || s.holds_fixed());
         let table = still && ["td", "th", "table"].iter().any(|t| core.doc.is_html(p, t));
         if positioned || table || core.doc.is_html(p, "body") {
             return Some(p);

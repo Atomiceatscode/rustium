@@ -1,5 +1,6 @@
 //! Property parsing: turns a declaration's tokens into computed values.
 
+use crate::grid;
 use crate::media::Viewport;
 use crate::selector::split_commas;
 use crate::style::*;
@@ -313,7 +314,7 @@ fields! {
         "column-gap" => { column_gap }, "grid-template-columns" => { grid_columns },
         "grid-template-rows" => { grid_rows }, "grid-template-areas" => { grid_areas },
         "grid-auto-columns" => { grid_auto_columns }, "grid-auto-rows" => { grid_auto_rows },
-        "grid-auto-flow" => { grid_auto_flow_column }, "grid-row-start" => { grid_placement[0] },
+        "grid-auto-flow" => { grid_auto_flow }, "grid-row-start" => { grid_placement[0] },
         "grid-column-start" => { grid_placement[1] }, "grid-row-end" => { grid_placement[2] },
         "grid-column-end" => { grid_placement[3] },
     }
@@ -1216,67 +1217,66 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
             c.done().then(|| (s.flex_grow, s.flex_shrink, s.flex_basis) = (g, sh, b))
         }
         "order" => set!(s.order, c.integer()?),
-        "justify-content" => set!(s.justify_content, align(c)?),
-        "align-items" => set!(s.align_items, align(c)?),
-        "align-content" => set!(s.align_content, align(c)?),
-        "align-self" => set!(s.align_self, align(c)?),
-        "justify-items" => set!(s.justify_items, align(c)?),
-        "justify-self" => set!(s.justify_self, align(c)?),
-        "place-items" => pair(c, align).map(|(a, b)| (s.align_items, s.justify_items) = (a, b)),
-        "place-content" => pair(c, align).map(|(a, b)| (s.align_content, s.justify_content) = (a, b)),
-        "place-self" => pair(c, align).map(|(a, b)| (s.align_self, s.justify_self) = (a, b)),
+        "justify-content" | "align-content" | "align-items" | "align-self" | "justify-items" | "justify-self" => {
+            let a = align(name, c)?;
+            c.done().then_some(())?;
+            *match name {
+                "justify-content" => &mut s.justify_content,
+                "align-content" => &mut s.align_content,
+                "align-items" => &mut s.align_items,
+                "align-self" => &mut s.align_self,
+                "justify-items" => &mut s.justify_items,
+                _ => &mut s.justify_self,
+            } = if name == "justify-items" && a.legacy && a.to == Align::Normal && ctx.parent.justify_items.legacy { ctx.parent.justify_items } else { a };
+            Some(())
+        }
+        "place-items" | "place-content" | "place-self" => {
+            let (a, b) = place(name, c)?;
+            match name {
+                "place-items" => (s.align_items, s.justify_items) = (a, b),
+                "place-content" => (s.align_content, s.justify_content) = (a, b),
+                _ => (s.align_self, s.justify_self) = (a, b),
+            }
+            Some(())
+        }
         "gap" | "grid-gap" => pair(c, gap).map(|(a, b)| (s.row_gap, s.column_gap) = (a, b)),
         "row-gap" => set!(s.row_gap, gap(c)?),
         "column-gap" => set!(s.column_gap, gap(c)?),
 
         // ---- grid --------------------------------------------------------
-        "grid-template-columns" => set!(s.grid_columns, track_list(c)?),
-        "grid-template-rows" => set!(s.grid_rows, track_list(c)?),
-        "grid-auto-columns" => set!(s.grid_auto_columns, track(c)?),
-        "grid-auto-rows" => set!(s.grid_auto_rows, track(c)?),
-        "grid-auto-flow" => {
-            s.grid_auto_flow_column = value.iter().any(|t| t.is_ident("column"));
+        "grid-template-columns" => set!(s.grid_columns, grid::track_list(c)?),
+        "grid-template-rows" => set!(s.grid_rows, grid::track_list(c)?),
+        "grid-auto-columns" => set!(s.grid_auto_columns, grid::auto_tracks(c)?),
+        "grid-auto-rows" => set!(s.grid_auto_rows, grid::auto_tracks(c)?),
+        "grid-auto-flow" => set!(s.grid_auto_flow, grid::auto_flow(c)?),
+        "grid-template-areas" => set!(s.grid_areas, grid::template_areas(c)?),
+        "grid-template" | "grid" => {
+            let units = c.units;
+            let parts = grid::longhands(name, value)?;
+            let of = |i: usize| Cur::new(&parts[i], units);
+            let (rows, columns) = (grid::track_list(&mut of(0))?, grid::track_list(&mut of(1))?);
+            (s.grid_rows, s.grid_columns, s.grid_areas) = (rows, columns, grid::template_areas(&mut of(2))?);
+            if name == "grid" {
+                s.grid_auto_flow = grid::auto_flow(&mut of(3))?;
+                (s.grid_auto_rows, s.grid_auto_columns) = (grid::auto_tracks(&mut of(4))?, grid::auto_tracks(&mut of(5))?);
+            }
             Some(())
         }
-        "grid-template-areas" => {
-            if c.eat_ident("none") {
-                return set!(s.grid_areas, Rc::new([]));
-            }
-            let mut rows = Vec::new();
-            while let Some(Token::String(r)) = c.peek() {
-                rows.push(r.split_ascii_whitespace().map(Rc::from).collect::<Vec<Rc<str>>>());
-                c.bump();
-            }
-            set!(s.grid_areas, rows.into())
-        }
-        "grid-template" | "grid" => {
-            if c.eat_ident("none") {
-                s.grid_columns = Rc::new([]);
-                s.grid_rows = Rc::new([]);
-                return Some(());
-            }
-            let rows = track_list(c)?;
-            if !c.eat(&Token::Delim('/')) {
-                return None;
-            }
-            let cols = track_list(c)?;
-            c.done().then(|| (s.grid_rows, s.grid_columns) = (rows, cols))
-        }
-        "grid-row-start" => set!(s.grid_placement[0], grid_line(c)?),
-        "grid-column-start" => set!(s.grid_placement[1], grid_line(c)?),
-        "grid-row-end" => set!(s.grid_placement[2], grid_line(c)?),
-        "grid-column-end" => set!(s.grid_placement[3], grid_line(c)?),
+        "grid-row-start" => set!(s.grid_placement[0], grid::line(c)?),
+        "grid-column-start" => set!(s.grid_placement[1], grid::line(c)?),
+        "grid-row-end" => set!(s.grid_placement[2], grid::line(c)?),
+        "grid-column-end" => set!(s.grid_placement[3], grid::line(c)?),
         "grid-row" | "grid-column" => {
-            let start = grid_line(c)?;
-            let end = grid_end(c, &start)?;
+            let start = grid::line(c)?;
+            let end = grid::line_end(c, &start)?;
             let i = (name == "grid-column") as usize;
             c.done().then(|| (s.grid_placement[i], s.grid_placement[i + 2]) = (start, end))
         }
         "grid-area" => {
-            let rs = grid_line(c)?;
-            let cs = grid_end(c, &rs)?;
-            let re = grid_end(c, &rs)?;
-            let ce = grid_end(c, &cs)?;
+            let rs = grid::line(c)?;
+            let cs = grid::line_end(c, &rs)?;
+            let re = grid::line_end(c, &rs)?;
+            let ce = grid::line_end(c, &cs)?;
             set!(s.grid_placement, [rs, cs, re, ce])
         }
         _ => None,
@@ -1757,12 +1757,63 @@ fn list_style(c: &mut Cur) -> Option<ListStyle> {
     })
 }
 
-fn align(c: &mut Cur) -> Option<Align> {
-    let mut k = c.ident()?;
-    if matches!(k.as_str(), "safe" | "unsafe" | "first" | "last" | "legacy") && !c.done() {
-        k = c.ident()?;
+/// The value of an alignment property.
+fn align(name: &str, c: &mut Cur) -> Option<Alignment> {
+    let content = name.ends_with("content");
+    let across = name.starts_with("justify");
+    let first = c.ident()?;
+    let plain = |to| Some(Alignment::new(to));
+    match first.as_str() {
+        "auto" if name.ends_with("self") => return plain(Align::Auto),
+        "normal" => return plain(Align::Normal),
+        "stretch" => return plain(Align::Stretch),
+        "space-between" | "space-around" | "space-evenly" if content => return plain(Align::from_keyword(&first)?),
+        "baseline" if name != "justify-content" => {
+            return plain(if c.eat_ident("last") { Align::LastBaseline } else { c.eat_ident("first"); Align::Baseline })
+        }
+        "first" | "last" if name != "justify-content" => {
+            return c.eat_ident("baseline").then(|| Alignment::new(if first == "last" { Align::LastBaseline } else { Align::Baseline }));
+        }
+        "legacy" if name == "justify-items" => {
+            let side = c.attempt(|c| c.ident().filter(|k| matches!(k.as_str(), "left" | "right" | "center")));
+            return Some(Alignment { legacy: true, ..Alignment::new(side.map_or(Align::Normal, |k| Align::from_keyword(&k).unwrap_or(Align::Normal))) });
+        }
+        _ => {}
     }
-    Align::from_keyword(&k)
+    let (safe, word) = match first.as_str() {
+        "safe" => (Some(true), c.ident()?),
+        "unsafe" => (Some(false), c.ident()?),
+        _ => (None, first),
+    };
+    let to = Align::from_keyword(&word)?;
+    let fits = match to {
+        Align::Center | Align::Start | Align::End | Align::FlexStart | Align::FlexEnd => true,
+        Align::Left | Align::Right => across,
+        Align::SelfStart | Align::SelfEnd => !content,
+        Align::AnchorCenter => !content,
+        _ => false,
+    };
+    let legacy = safe.is_none() && name == "justify-items" && matches!(to, Align::Left | Align::Right | Align::Center) && c.eat_ident("legacy");
+    fits.then_some(Alignment { to, safe, legacy })
+}
+
+/// The values of both axes in a `place-*` shorthand.
+fn place(name: &str, c: &mut Cur) -> Option<(Alignment, Alignment)> {
+    let of = |axis: &str| format!("{axis}{}", &name[5..]);
+    let a = align(&of("align"), c)?;
+    let b = if !c.done() {
+        align(&of("justify"), c)?
+    } else if name == "place-content" && matches!(a.to, Align::Baseline | Align::LastBaseline) {
+        Alignment::new(Align::Start)
+    } else {
+        a
+    };
+    c.done().then_some((a, b))
+}
+
+/// The same for the declarations of a script.
+pub(crate) fn placed(name: &str, value: &[Token]) -> Option<(String, String)> {
+    place(name, &mut Cur::new(value, Units::default())).map(|(a, b)| (a.text(), b.text()))
 }
 
 fn transform(c: &mut Cur, out: &mut Vec<Transform>) -> Option<()> {
@@ -2153,98 +2204,6 @@ fn counters(c: &mut Cur, default: i32) -> Option<Rc<[(Rc<str>, i32)]>> {
     Some(out.into())
 }
 
-// ---- grid -------------------------------------------------------------
-
-fn track(c: &mut Cur) -> Option<Track> {
-    match c.peek()? {
-        Token::Dimension(v, u) if &**u == "fr" => {
-            c.bump();
-            Some(Track::Fr(*v))
-        }
-        Token::Function(f) if &**f == "minmax" => {
-            let mut a = c.enter()?;
-            let min = a.size()?;
-            a.eat(&Token::Comma);
-            Some(Track::MinMax(min, Box::new(track(&mut a)?)))
-        }
-        _ => c.size().map(Track::Size),
-    }
-}
-
-fn track_list(c: &mut Cur) -> Option<Rc<[TrackItem]>> {
-    if c.eat_ident("none") {
-        return Some(Rc::new([]));
-    }
-    let mut out = Vec::new();
-    track_items(c, &mut out)?;
-    (!out.is_empty()).then(|| out.into())
-}
-
-fn track_items(c: &mut Cur, out: &mut Vec<TrackItem>) -> Option<()> {
-    while let Some(t) = c.peek() {
-        match t {
-            Token::Delim('/') => break,
-            Token::OpenSquare => {
-                let mut names = c.enter()?;
-                while let Some(Token::Ident(n)) = names.bump() {
-                    out.push(TrackItem::LineName(n.clone()));
-                }
-            }
-            Token::Function(f) if &**f == "repeat" => {
-                let mut a = c.enter()?;
-                let count = a.number();
-                let auto = if count.is_none() { a.ident() } else { None };
-                a.eat(&Token::Comma).then_some(())?;
-                let mut inner = Vec::new();
-                track_items(&mut a, &mut inner)?;
-                match (count, auto.as_deref()) {
-                    // The cap keeps hostile stylesheets from exhausting memory.
-                    (Some(n), _) if n >= 1.0 => {
-                        (0..(n as usize).min(1000)).for_each(|_| out.extend(inner.iter().cloned()))
-                    }
-                    (None, Some(k @ ("auto-fill" | "auto-fit"))) => out.push(TrackItem::AutoRepeat {
-                        tracks: inner
-                            .into_iter()
-                            .filter_map(|i| if let TrackItem::Track(t) = i { Some(t) } else { None })
-                            .collect(),
-                        fit: k == "auto-fit",
-                    }),
-                    _ => return None,
-                }
-            }
-            _ => out.push(TrackItem::Track(track(c)?)),
-        }
-    }
-    Some(())
-}
-
-fn grid_line(c: &mut Cur) -> Option<GridLine> {
-    if c.eat_ident("auto") {
-        return Some(GridLine::Auto);
-    }
-    if c.eat_ident("span") {
-        return Some(GridLine::Span(c.number().map_or(1, |n| n.max(1.0) as u32)));
-    }
-    if let Some(n) = c.number() {
-        return (n != 0.0).then_some(GridLine::Line(n as i32));
-    }
-    match c.bump()? {
-        Token::Ident(n) => Some(GridLine::Name(n.clone())),
-        _ => None,
-    }
-}
-
-/// The optional `/ <grid-line>` part; an omitted end repeats a named start.
-fn grid_end(c: &mut Cur, start: &GridLine) -> Option<GridLine> {
-    if c.eat(&Token::Delim('/')) {
-        return grid_line(c);
-    }
-    Some(match start {
-        GridLine::Name(n) => GridLine::Name(n.clone()),
-        _ => GridLine::Auto,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2297,7 +2256,7 @@ mod tests {
     #[test]
     fn grid_and_wide_keywords() {
         let s = styled("grid-template-columns: repeat(2, 1fr) minmax(10px, 2fr) [end]; grid-area: main; width: 3px; width: initial; color: inherit");
-        assert_eq!(s.grid_columns.len(), 4);
+        assert_eq!(s.grid_columns.len(), 3);
         assert_eq!(s.grid_placement[3], GridLine::Name("main".into()));
         assert_eq!(s.width, Size::Auto);
         assert!(supports("display", &tokenize("grid")));

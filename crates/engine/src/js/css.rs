@@ -249,7 +249,8 @@ fn used(core: &Core, n: NodeId, s: &ComputedStyle) -> Option<Used> {
         }
     });
     let margin = std::array::from_fn(|i| match &s.margin[i] {
-        Size::Lp(l) => l.resolve(basis),
+        // Grid areas are what the percentages of items are about.
+        Size::Lp(l) => if l.has_pct() && size.is_some() { f.margin[i] } else { l.resolve(basis) },
         _ if s.is_out_of_flow() => 0.0,
         _ => match i {
             1 => (right - x - f.w).max(0.0),
@@ -323,12 +324,23 @@ pub(crate) fn computed(core: &mut Core, n: NodeId, pseudo: Option<PseudoElement>
             return t;
         }
     }
+    if matches!(name, "min-width" | "min-height" | "min-inline-size" | "min-block-size") && pseudo.is_none() {
+        // The automatic minimum size means something for flex and grid items.
+        let size = if matches!(name, "min-width" | "min-inline-size") { &s.min_width } else { &s.min_height };
+        let above = std::iter::successors(core.doc.flat_parent(n), |&p| core.doc.flat_parent(p));
+        let above = above.filter_map(|p| core.styles.get(p)).find(|p| p.display != Display::Contents);
+        let item = above.is_some_and(|p| matches!(p.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid));
+        if *size == Size::Auto && item {
+            return "auto".into();
+        }
+    }
     cssom::computed(&s, name, sizes.as_ref(), &matrix)
 }
 
-/// The tracks of a grid as laid out, read off its items.
-fn track_sizes(_core: &Core, _n: NodeId, _columns: bool) -> Option<String> {
-    None
+/// The tracks of a grid as laid out.
+fn track_sizes(core: &Core, n: NodeId, columns: bool) -> Option<String> {
+    let (f, ..) = crate::core::find_fragment(core.layout.as_ref()?, n, 0.0, 0.0)?;
+    Some(f.tracks.as_ref()?[!columns as usize].text())
 }
 
 /// `getComputedStyle()`.

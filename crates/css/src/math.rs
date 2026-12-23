@@ -971,7 +971,7 @@ impl From<&Lp> for Node {
     fn from(l: &Lp) -> Node {
         let percent = |pct: f32| Node::Value(exact(pct * 100.0), Unit::Percent);
         match l {
-            Lp::Linear { px, pct } if *pct == 0.0 => Node::px(exact(*px)),
+            Lp::Linear { px, .. } if !l.has_pct() => Node::px(exact(*px)),
             Lp::Linear { px, pct } if *px == 0.0 => percent(*pct),
             Lp::Linear { px, pct } => Node::Sum(vec![percent(*pct), Node::px(exact(*px))]),
             Lp::Expr(e) => match &**e {
@@ -1006,6 +1006,7 @@ pub(crate) fn to_lp(n: Node) -> Lp {
         n => term(n),
     };
     match linear {
+        Some((px, pct)) if pct == 0.0 && n.has_percent() => Lp::Linear { px, pct: -0.0 },
         Some((px, pct)) => Lp::Linear { px, pct },
         None => Lp::Expr(Rc::new(LpExpr::Math(n))),
     }

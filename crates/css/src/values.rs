@@ -63,9 +63,10 @@ impl Lp {
     pub fn px(px: f32) -> Lp {
         Lp::Linear { px, pct: 0.0 }
     }
-    /// `pct` is a fraction: 1.0 is 100%.
+    /// `pct` is a fraction: 1.0 is 100%. Nothing percent is a negative zero,
+    /// which is still a percentage.
     pub fn pct(pct: f32) -> Lp {
-        Lp::Linear { px: 0.0, pct }
+        Lp::Linear { px: 0.0, pct: if pct == 0.0 { -0.0 } else { pct } }
     }
     pub fn resolve(&self, basis: f32) -> f32 {
         match self {
@@ -81,7 +82,7 @@ impl Lp {
     }
     pub fn has_pct(&self) -> bool {
         match self {
-            Lp::Linear { pct, .. } => *pct != 0.0,
+            Lp::Linear { pct, .. } => pct.to_bits() != 0,
             Lp::Expr(e) => match &**e {
                 LpExpr::Min(l) | LpExpr::Max(l) => l.iter().any(Lp::has_pct),
                 LpExpr::Add(a, b) => a.has_pct() || b.has_pct(),
@@ -92,13 +93,16 @@ impl Lp {
     }
     pub(crate) fn add(self, o: Lp) -> Lp {
         match (&self, &o) {
-            (Lp::Linear { px: a, pct: b }, Lp::Linear { px: c, pct: d }) => Lp::Linear { px: a + c, pct: b + d },
+            (Lp::Linear { px: a, pct: b }, Lp::Linear { px: c, pct: d }) => {
+                let some = self.has_pct() || o.has_pct();
+                Lp::Linear { px: a + c, pct: if some && b + d == 0.0 { -0.0 } else { b + d } }
+            }
             _ => Lp::Expr(Rc::new(LpExpr::Add(self, o))),
         }
     }
     pub(crate) fn scale(self, f: f32) -> Lp {
         match self {
-            Lp::Linear { px, pct } => Lp::Linear { px: px * f, pct: pct * f },
+            Lp::Linear { px, pct } => Lp::Linear { px: px * f, pct: if pct.to_bits() == 0 { 0.0 } else if pct * f == 0.0 { -0.0 } else { pct * f } },
             e => Lp::Expr(Rc::new(LpExpr::Scale(e, f))),
         }
     }

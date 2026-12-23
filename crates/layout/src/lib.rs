@@ -3,6 +3,7 @@
 //! [`layout_document`] produces a tree of positioned [`Fragment`]s. Every
 //! fragment's position is relative to the border box of its parent.
 
+mod align;
 mod block;
 mod boxes;
 mod columns;
@@ -15,6 +16,7 @@ mod table;
 pub mod woff;
 
 pub use boxes::{BoxId, BoxKind, BoxNode, BoxTree, Replaced, Shape};
+pub use grid::UsedTracks;
 pub use fonts::{face_distance, ColorLayer, FaceId, FontContext, FontMetrics, Glyph, PageUnits, ShapedText, WebFont, WebFontSource};
 pub use rustybuzz::ttf_parser::OutlineBuilder;
 
@@ -70,6 +72,7 @@ pub struct Fragment {
     pub fixed: bool,
     /// Padding resolved to pixels, for painting replaced content.
     pub padding: [f32; 4],
+    pub margin: [f32; 4],
     /// Space taken by scroll bars, on the right and at the bottom.
     pub bars: [f32; 2],
     /// Where the box's own border and background start; table captions sit
@@ -78,6 +81,8 @@ pub struct Fragment {
     pub box_bottom: f32,
     first_baseline: Option<f32>,
     last_baseline: Option<f32>,
+    /// The columns and rows of a grid.
+    pub tracks: Option<Rc<[UsedTracks; 2]>>,
     /// Absolutely positioned boxes still waiting for their containing block,
     /// with their static position relative to this fragment.
     pending: Vec<Pending>,
@@ -92,6 +97,10 @@ struct Pending {
     id: BoxId,
     x: f32,
     y: f32,
+    /// The edges of its grid area, infinite where that is the padding edge.
+    area: Option<[f32; 4]>,
+    /// Its alignment there, on both axes.
+    spot: Option<[align::Spot; 2]>,
 }
 
 /// Border and padding plus margins, with `auto` margins as zero.
@@ -193,6 +202,7 @@ impl Constraint {
 struct Measured {
     h: f32,
     first_baseline: Option<f32>,
+    last_baseline: Option<f32>,
 }
 
 /// Looks up the natural size of a loaded image.
@@ -210,7 +220,9 @@ struct Layouter<'a> {
     segments: HashMap<BoxId, Rc<Vec<inline::Segment>>>,
     /// Trial layouts. Flex, grid and table containers measure their items
     /// before placing them; without this, nesting would cost exponential time.
-    measured: HashMap<(BoxId, [u32; 6]), Measured>,
+    measured: HashMap<(BoxId, [u32; 6], u64), Measured>,
+    /// The tracks that subgrids take from their containers.
+    subgrids: grid::Subgrids,
     /// Lines left before `-webkit-line-clamp` cuts the text off.
     clamp: Option<u32>,
     /// The last box with vertical margins that can be part of those of its
@@ -249,6 +261,7 @@ pub fn layout_document(
         decorations: Vec::new(),
         segments: HashMap::new(),
         measured: HashMap::new(),
+        subgrids: HashMap::new(),
         clamp: None,
         joined: None,
         in_columns: false,
@@ -268,7 +281,7 @@ pub fn layout_document(
     // These boxes may in turn contain fixed ones.
     pending.reverse();
     while let Some(p) = pending.pop() {
-        let mut f = l.layout_absolute(p, width, height);
+        let mut f = l.layout_absolute(p, width, height, false);
         f.fixed = f.style.position == Position::Fixed;
         pending.extend(page.adopt(f));
     }
@@ -316,11 +329,13 @@ impl Fragment {
             foreign: Vec::new(),
             fixed: false,
             padding: [0.0; 4],
+            margin: [0.0; 4],
             bars: [0.0; 2],
             box_top: 0.0,
             box_bottom: 0.0,
             first_baseline: None,
             last_baseline: None,
+            tracks: None,
             pending: Vec::new(),
             lines: None,
             spanner: None,
@@ -337,7 +352,7 @@ impl Fragment {
 
     fn take_pending(&mut self) -> Vec<Pending> {
         let (x, y) = (self.x, self.y);
-        std::mem::take(&mut self.pending).into_iter().map(|p| Pending { x: p.x + x, y: p.y + y, ..p }).collect()
+        std::mem::take(&mut self.pending).into_iter().map(|p| Pending { x: p.x + x, y: p.y + y, area: None, ..p }).collect()
     }
 }
 
@@ -350,6 +365,7 @@ struct Contents {
     first_baseline: Option<f32>,
     last_baseline: Option<f32>,
     lines: Option<Box<[f32]>>,
+    tracks: Option<Rc<[UsedTracks; 2]>>,
 }
 
 impl Contents {
@@ -646,6 +662,7 @@ impl<'a> Layouter<'a> {
             self.decorations = s;
         }
         f.padding = e.padding;
+        f.margin = e.margin;
         f.bars = e.bars;
         f
     }
@@ -717,12 +734,12 @@ impl<'a> Layouter<'a> {
 
     /// Finds the size a box would have, without keeping its layout.
     fn measure(&mut self, id: BoxId, c: Constraint) -> Measured {
-        let key = (id, c.key());
+        let key = (id, c.key(), self.subgrid_key(id));
         if let Some(m) = self.measured.get(&key) {
             return *m;
         }
         let f = self.layout(id, c);
-        let m = Measured { h: f.h, first_baseline: f.first_baseline };
+        let m = Measured { h: f.h, first_baseline: f.first_baseline, last_baseline: f.last_baseline };
         self.measured.insert(key, m);
         m
     }
@@ -800,7 +817,9 @@ impl<'a> Layouter<'a> {
         });
         f.padding = e.padding;
         f.bars = e.bars;
-        f.pending = c.pending.into_iter().map(|p| Pending { x: p.x + dx, y: p.y + dy, ..p }).collect();
+        f.tracks = c.tracks;
+        let area = |a: [f32; 4]| [a[0] + dx, a[1] + dy, a[2] + dx, a[3] + dy];
+        f.pending = c.pending.into_iter().map(|p| Pending { x: p.x + dx, y: p.y + dy, area: p.area.map(area), ..p }).collect();
         if b.style.is_positioned() || b.style.holds_fixed() {
             self.resolve_pending(&mut f, e);
         }
@@ -816,17 +835,22 @@ impl<'a> Layouter<'a> {
         f.pending = keep;
         let (bl, bt) = (e.border[LEFT], e.border[TOP]);
         let (cbw, cbh) = (f.w - bl - e.border[RIGHT] - e.bars[0], f.h - bt - e.border[BOTTOM] - e.bars[1]);
+        let rtl = f.style.text.rtl;
         for p in mine {
-            let mut a = self.layout_absolute(Pending { x: p.x - bl, y: p.y - bt, ..p }, cbw, cbh);
-            a.x += bl;
-            a.y += bt;
+            let edges = [bl, bt, bl + cbw, bt + cbh];
+            let area = p.area.unwrap_or(edges);
+            let [l, t, r, b]: [f32; 4] = std::array::from_fn(|i| if area[i].is_finite() { area[i] } else { edges[i] });
+            let mut a = self.layout_absolute(Pending { x: p.x - l, y: p.y - t, ..p }, (r - l).max(0.0), (b - t).max(0.0), rtl);
+            a.x += l;
+            a.y += t;
             let inner = f.adopt(a);
             f.pending.extend(inner);
         }
     }
 
     /// Lays out an absolutely positioned box (CSS 2 §10.3.7, §10.6.4).
-    fn layout_absolute(&mut self, p: Pending, cbw: f32, cbh: f32) -> Fragment {
+    /// `rtl` is about the text of the containing block.
+    fn layout_absolute(&mut self, p: Pending, cbw: f32, cbh: f32, rtl: bool) -> Fragment {
         let s = self.style(p.id);
         let e = self.edges(p.id, cbw);
         let side = |i: usize, basis: f32| definite(&s.inset[i], Some(basis));
@@ -840,8 +864,10 @@ impl<'a> Layouter<'a> {
         }
 
         let mut c = Constraint::new(cbw, Some(cbh), Width::Shrink(cbw));
+        let fills = |a: Alignment| align::fills(a) && (a.to == Align::Stretch || s.aspect_ratio.is_none());
         match (l, r) {
-            (Some(l), Some(r)) if s.width == Size::Auto && !replaced && s.aspect_ratio.is_none() => {
+            (Some(l), Some(r)) if s.width == Size::Auto && !replaced && !fills(s.justify_self) => c.width = Width::Shrink((cbw - l - r).max(0.0)),
+            (Some(l), Some(r)) if s.width == Size::Auto && !replaced => {
                 let avail = cbw - l - r;
                 let w = self.clamp_width(p.id, avail - e.margin_h(), cbw, avail, &e);
                 c.width = Width::Exact(w);
@@ -868,12 +894,12 @@ impl<'a> Layouter<'a> {
                 c.height = h.map(|h| self.clamp_height(p.id, h, Some(cbh), &e));
             }
         }
-        if let (Some(t), Some(b), Size::Auto, false) = (t, b, &s.height, replaced) {
+        if let (Some(t), Some(b), Size::Auto, false, true) = (t, b, &s.height, replaced, align::fills(s.align_self)) {
             c.height = Some(self.clamp_height(p.id, cbh - t - b - e.margin_v(), Some(cbh), &e));
         }
         let mut f = self.layout(p.id, c);
 
-        let place = |start: Option<f32>, end: Option<f32>, cb: f32, len: f32, m: [usize; 2], stat: f32| {
+        let place = |start: Option<f32>, end: Option<f32>, cb: f32, len: f32, m: [usize; 2], stat: f32, to: Alignment, course: align::Course, spot: Option<align::Spot>| {
             let auto = [s.margin[m[0]] == Size::Auto, s.margin[m[1]] == Size::Auto];
             match (start, end) {
                 (Some(a), Some(z)) => {
@@ -882,16 +908,19 @@ impl<'a> Layouter<'a> {
                         + match auto {
                             [true, true] => (free / 2.0).max(0.0),
                             [true, false] => free,
-                            _ => 0.0,
+                            [false, true] => 0.0,
+                            // Text from right to left starts at the right.
+                            _ if course.is_flipped() => free - course.offset(to, s.text.rtl, free),
+                            _ => course.offset(to, s.text.rtl, free),
                         }
                 }
                 (Some(a), None) => a + e.margin[m[0]],
                 (None, Some(z)) => cb - z - e.margin[m[1]] - len,
-                (None, None) => stat + e.margin[m[0]],
+                (None, None) => stat + e.margin[m[0]] + spot.map_or(0.0, |z| z.offset(len + e.margin[m[0]] + e.margin[m[1]], s.text.rtl)),
             }
         };
-        f.x = place(l, r, cbw, f.w, [LEFT, RIGHT], p.x);
-        f.y = place(t, b, cbh, f.h, [TOP, BOTTOM], p.y);
+        f.x = place(l, r, cbw, f.w, [LEFT, RIGHT], p.x, s.justify_self, align::Course { reversed: false, across: Some(rtl) }, p.spot.map(|z| z[0]));
+        f.y = place(t, b, cbh, f.h, [TOP, BOTTOM], p.y, s.align_self, align::Course::default(), p.spot.map(|z| z[1]));
         f
     }
 

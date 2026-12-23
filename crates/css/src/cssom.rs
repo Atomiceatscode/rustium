@@ -70,7 +70,7 @@ pub fn computed_names() -> &'static [&'static str] {
 
 /// Shorthands that stay as they are in a declaration block.
 const KEPT: &[&str] = &[
-    "white-space", "border-spacing", "mask", "mask-position", "grid", "grid-template", "text-wrap",
+    "white-space", "border-spacing", "mask", "mask-position", "text-wrap",
     "font-synthesis", "offset", "position-try", "text-box", "text-emphasis", "marker",
     "animation-range", "scroll-timeline", "view-timeline", "timeline-trigger",
 ];
@@ -832,27 +832,26 @@ pub fn expand(name: &str, value: &[Token]) -> Vec<(&'static str, String)> {
             }
             out
         }
+        "grid" | "grid-template" => match crate::grid::longhands(name, value) {
+            Some(parts) => i.longhands.iter().zip(parts).map(|(l, t)| (*l, serialize(l, &t))).collect(),
+            None => whole(),
+        },
+        "place-items" | "place-content" | "place-self" => match crate::properties::placed(name, value) {
+            Some((a, b)) => vec![(i.longhands[0], a), (i.longhands[1], b)],
+            None => whole(),
+        },
         "grid-area" | "grid-row" | "grid-column" => {
-            let parts: Vec<String> =
-                value.split(|t| *t == Token::Delim('/')).map(|t| serialize(name, trim(t))).collect();
-            let auto_of = |k: usize| {
-                let source = parts.get(k).cloned();
-                let named = source.filter(|s| s.starts_with(|c: char| c.is_alphabetic()) && !s.starts_with("span") && s != "auto");
-                named.unwrap_or("auto".into())
-            };
-            let count = i.longhands.len();
-            i.longhands
-                .iter()
-                .enumerate()
-                .map(|(k, l)| {
-                    let from = if count == 2 || k < 2 { 0 } else { k - 2 };
-                    let v = parts.get(k).cloned().unwrap_or_else(|| {
-                        // A missing column start repeats the row start.
-                        if k == 3 && parts.len() < 2 { auto_of(0) } else { auto_of(from) }
-                    });
-                    (*l, v)
+            let parts: Vec<String> = value.split(|t| *t == Token::Delim('/')).map(|t| serialize("grid-row-start", trim(t))).collect();
+            let of = |k: usize| {
+                // What is left out repeats a name, and is `auto` otherwise.
+                let from = |k: usize| parts.get(k).filter(|s| is_line_name(s)).cloned().unwrap_or("auto".into());
+                parts.get(k).cloned().unwrap_or_else(|| match k {
+                    1 => from(0),
+                    2 => from(0),
+                    _ => from(if parts.len() < 2 { 0 } else { 1 }),
                 })
-                .collect()
+            };
+            i.longhands.iter().enumerate().map(|(k, l)| (*l, of(k))).collect()
         }
         _ if i.longhands.iter().any(|l| l.ends_with("-width")) && i.longhands.iter().any(|l| l.ends_with("-style")) => {
             let (mut width, mut style, mut color) = ("initial".to_string(), "initial".to_string(), "initial".to_string());
@@ -1131,9 +1130,11 @@ pub fn compose(name: &str, longhands: &[&str], v: &[&str]) -> String {
             });
             rows.collect::<Vec<_>>().join(", ")
         }
+        "grid" | "grid-template" => crate::grid::compose(name, v),
         "grid-area" | "grid-row" | "grid-column" => {
+            let v: Vec<&str> = v.iter().map(|x| if *x == "initial" { "auto" } else { x }).collect();
             let mut n = v.len();
-            let implied = |a: &str, b: &str| b == "auto" && !a.starts_with(|c: char| c.is_alphabetic() && !a.starts_with("span")) || a == b && a.starts_with(|c: char| c.is_alphabetic());
+            let implied = |a: &str, b: &str| if is_line_name(a) { a == b } else { b == "auto" };
             while n > 1 && implied(v[if n > 2 { n - 3 } else { 0 }], v[n - 1]) {
                 n -= 1;
             }
@@ -1201,6 +1202,14 @@ pub fn compose(name: &str, longhands: &[&str], v: &[&str]) -> String {
             let r: Vec<&str> = v.iter().copied().filter(|x| *x != "initial").collect();
             r.join(" ")
         }
+    }
+}
+
+/// Whether the text of a grid line is just a name.
+fn is_line_name(s: &str) -> bool {
+    s != "auto" && !s.starts_with("span ") && !s.starts_with(|c: char| c.is_ascii_digit()) && !s.contains('(') && {
+        let t = crate::tokenizer::tokenize(s);
+        matches!(t[..], [Token::Ident(_)])
     }
 }
 
@@ -1315,6 +1324,11 @@ fn custom_value(value: &[Token]) -> String {
 }
 /// The text of a value in its canonical form.
 pub fn serialize(name: &str, value: &[Token]) -> String {
+    if name.starts_with("grid-") && !is_wide(value) && !crate::substitute::is_pending(value) {
+        if let Some(v) = crate::grid::specified(name, trim(value)) {
+            return v;
+        }
+    }
     if name == "opacity" || name.ends_with("-opacity") || name == "shape-image-threshold" {
         if let Some(v) = crate::color::alpha_text(trim(value)) {
             return v;
@@ -1441,7 +1455,7 @@ pub struct Used {
 pub fn lp(v: &Lp) -> String {
     crate::math::Node::from(v).simplify(None).text(true)
 }
-fn size(s: &Size, auto: &str) -> String {
+pub(crate) fn size(s: &Size, auto: &str) -> String {
     match s {
         Size::Auto => auto.into(),
         Size::Lp(l) => lp(l),
@@ -1515,36 +1529,6 @@ fn image(i: &Image, current: Color) -> String {
         Image::Gradient(g) => g.text(current),
     }
 }
-fn track(t: &Track) -> String {
-    match t {
-        Track::Size(s) => size(s, "auto"),
-        Track::Fr(f) => num(*f) + "fr",
-        Track::MinMax(a, b) => format!("minmax({}, {})", size(a, "auto"), track(b)),
-    }
-}
-fn tracks(l: &[TrackItem]) -> String {
-    if l.is_empty() {
-        return "none".into();
-    }
-    let one = |t: &TrackItem| match t {
-        TrackItem::Track(t) => track(t),
-        TrackItem::AutoRepeat { tracks, fit } => format!(
-            "repeat({}, {})",
-            if *fit { "auto-fit" } else { "auto-fill" },
-            tracks.iter().map(track).collect::<Vec<_>>().join(" ")
-        ),
-        TrackItem::LineName(n) => format!("[{n}]"),
-    };
-    l.iter().map(one).collect::<Vec<_>>().join(" ")
-}
-fn grid_line(l: &GridLine) -> String {
-    match l {
-        GridLine::Auto => "auto".into(),
-        GridLine::Line(n) => n.to_string(),
-        GridLine::Span(n) => format!("span {n}"),
-        GridLine::Name(n) => n.to_string(),
-    }
-}
 fn counters(l: &[(std::rc::Rc<str>, i32)]) -> String {
     if l.is_empty() {
         return "none".into();
@@ -1613,6 +1597,9 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
         return s.text.vars.get(name).map(|v| token_text(v)).unwrap_or_default();
     }
     let name = canonical(name);
+    if let Some(v) = crate::grid::computed(s, name) {
+        return v;
+    }
     let Some(i) = info(name) else { return String::new() };
     let t = &s.text;
     let current = t.color;
@@ -1818,30 +1805,14 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
         "flex-shrink" => num(s.flex_shrink),
         "flex-basis" => size(&s.flex_basis, "auto"),
         "order" => s.order.to_string(),
-        "justify-content" => s.justify_content.keyword().into(),
-        "align-items" => s.align_items.keyword().into(),
-        "align-content" => s.align_content.keyword().into(),
-        "align-self" => s.align_self.keyword().into(),
-        "justify-items" => s.justify_items.keyword().into(),
-        "justify-self" => s.justify_self.keyword().into(),
+        "justify-content" => s.justify_content.text(),
+        "align-items" => s.align_items.text(),
+        "align-content" => s.align_content.text(),
+        "align-self" => s.align_self.text(),
+        "justify-items" => s.justify_items.text(),
+        "justify-self" => s.justify_self.text(),
         "row-gap" => if s.row_gap.is_normal_gap() { "normal".into() } else { lp(&s.row_gap) },
         "column-gap" => if s.column_gap.is_normal_gap() { "normal".into() } else { lp(&s.column_gap) },
-        "grid-template-columns" => tracks(&s.grid_columns),
-        "grid-template-rows" => tracks(&s.grid_rows),
-        "grid-template-areas" => {
-            if s.grid_areas.is_empty() {
-                "none".into()
-            } else {
-                s.grid_areas.iter().map(|r| quoted(&r.join(" "))).collect::<Vec<_>>().join(" ")
-            }
-        }
-        "grid-auto-columns" => track(&s.grid_auto_columns),
-        "grid-auto-rows" => track(&s.grid_auto_rows),
-        "grid-auto-flow" => if s.grid_auto_flow_column { "column" } else { "row" }.into(),
-        "grid-row-start" => grid_line(&s.grid_placement[0]),
-        "grid-column-start" => grid_line(&s.grid_placement[1]),
-        "grid-row-end" => grid_line(&s.grid_placement[2]),
-        "grid-column-end" => grid_line(&s.grid_placement[3]),
         "font-family" => {
             let one = |f: &std::rc::Rc<str>| {
                 let generic = ["serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "math", "emoji"];

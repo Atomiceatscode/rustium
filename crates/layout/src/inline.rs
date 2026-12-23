@@ -1033,9 +1033,9 @@ impl Layouter<'_> {
                     let inline = self.style(*b).static_inline;
                     // Block-level boxes would have started below this line.
                     let p = if inline || height == 0.0 {
-                        Pending { id: *b, x, y }
+                        Pending { id: *b, x, y, area: None, spot: None }
                     } else {
-                        Pending { id: *b, x: 0.0, y: y + height }
+                        Pending { id: *b, x: 0.0, y: y + height, area: None, spot: None }
                     };
                     match stack.last_mut() {
                         Some(o) => o.fragment.pending.push(p),

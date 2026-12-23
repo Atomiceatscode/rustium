@@ -1,5 +1,6 @@
 //! Flexible boxes (CSS Flexbox 1 §9).
 
+use crate::align::{fills, own, Course};
 use crate::boxes::*;
 use crate::*;
 
@@ -8,7 +9,7 @@ struct Item {
     e: Edges,
     /// `auto` margins, in physical order.
     auto: [bool; 4],
-    align: Align,
+    align: Alignment,
     grow: f32,
     shrink: f32,
     /// Sizes are border-box sizes along the main and cross axes.
@@ -28,30 +29,27 @@ struct Item {
 #[derive(Clone, Copy)]
 struct Axes {
     row: bool,
+    over: Course,
+    /// The sides at the start and end of each axis.
     main: [usize; 2],
     cross: [usize; 2],
 }
 
 impl Item {
+    /// Whether it takes part in the alignment of baselines, and of which.
+    fn baseline(&self, ax: Axes) -> Option<bool> {
+        let last = match self.align.to {
+            Align::Baseline => false,
+            Align::LastBaseline => true,
+            _ => return None,
+        };
+        (ax.row && !self.auto[TOP] && !self.auto[BOTTOM]).then_some(last)
+    }
     fn margin(&self, sides: [usize; 2]) -> f32 {
         self.e.margin[sides[0]] + self.e.margin[sides[1]]
     }
     fn border_padding(&self, sides: [usize; 2]) -> f32 {
         self.e.bp(sides[0]) + self.e.bp(sides[1])
-    }
-}
-
-/// Offsets for distributing `free` space among `n` items: before the first
-/// item and between neighbours.
-pub(crate) fn distribute(align: Align, free: f32, n: usize) -> (f32, f32) {
-    let n = n as f32;
-    match align {
-        Align::Center => (free / 2.0, 0.0),
-        Align::End => (free, 0.0),
-        Align::SpaceBetween if free > 0.0 && n > 1.0 => (0.0, free / (n - 1.0)),
-        Align::SpaceAround if free > 0.0 => (free / n / 2.0, free / n),
-        Align::SpaceEvenly if free > 0.0 => (free / (n + 1.0), free / (n + 1.0)),
-        _ => (0.0, 0.0),
     }
 }
 
@@ -61,7 +59,7 @@ impl Layouter<'_> {
         let mut items = Vec::new();
         for &c in &self.tree.get(id).children {
             if self.style(c).is_out_of_flow() {
-                out.pending.push(Pending { id: c, x: 0.0, y: 0.0 });
+                out.pending.push(Pending { id: c, x: 0.0, y: 0.0, area: None, spot: None });
             } else {
                 items.push(c);
             }
@@ -85,10 +83,7 @@ impl Layouter<'_> {
     fn flex_item(&mut self, id: BoxId, ax: Axes, cw: f32, ch: Option<f32>, container: &ComputedStyle) -> Item {
         let s = self.style(id);
         let e = self.edges(id, cw);
-        let align = match s.align_self {
-            Align::Auto => container.align_items,
-            a => a,
-        };
+        let align = own(s.align_self, container.align_items);
         let auto = [0, 1, 2, 3].map(|i| s.margin[i] == Size::Auto);
         let mut item = Item {
             id,
@@ -185,16 +180,16 @@ impl Layouter<'_> {
     fn stretches(&self, item: &Item, ax: Axes) -> bool {
         let s = self.style(item.id);
         let size = if ax.row { &s.height } else { &s.width };
-        matches!(item.align, Align::Normal | Align::Stretch | Align::Auto)
+        fills(item.align)
             && *size == Size::Auto
             && !item.auto[ax.cross[0]]
             && !item.auto[ax.cross[1]]
-            && !(s.aspect_ratio.is_some() && item.align != Align::Stretch)
+            && !(s.aspect_ratio.is_some() && item.align.to != Align::Stretch)
     }
 
     /// Width of an item in a column container.
     fn cross_width(&mut self, item: &Item, cw: f32, ch: Option<f32>) -> f32 {
-        let ax = Axes { row: false, main: [TOP, BOTTOM], cross: [LEFT, RIGHT] };
+        let ax = Axes { row: false, over: Course::default(), main: [TOP, BOTTOM], cross: [LEFT, RIGHT] };
         let avail = cw - item.e.margin_h();
         if self.stretches(item, ax) {
             return self.clamp_width(item.id, avail, cw, avail, &item.e);
@@ -221,10 +216,20 @@ impl Layouter<'_> {
             FlexDirection::Column => (false, false),
             FlexDirection::ColumnReverse => (false, true),
         };
+        let wrap_reverse = s.flex_wrap == FlexWrap::WrapReverse;
+        let rtl = Some(s.text.rtl);
+        let along = Course { reversed: main_reverse, across: rtl.filter(|_| row) };
+        let over = Course { reversed: wrap_reverse, across: rtl.filter(|_| !row) };
+        let sides = |mut s: [usize; 2], c: Course| {
+            if c.is_flipped() {
+                s.reverse();
+            }
+            s
+        };
         let ax = if row {
-            Axes { row, main: [LEFT, RIGHT], cross: [TOP, BOTTOM] }
+            Axes { row, over, main: sides([LEFT, RIGHT], along), cross: sides([TOP, BOTTOM], over) }
         } else {
-            Axes { row, main: [TOP, BOTTOM], cross: [LEFT, RIGHT] }
+            Axes { row, over, main: sides([TOP, BOTTOM], along), cross: sides([LEFT, RIGHT], over) }
         };
         let (main_gap, cross_gap) = if row {
             (resolve_gap(&s.column_gap, Some(cw)), resolve_gap(&s.row_gap, ch))
@@ -271,34 +276,38 @@ impl Layouter<'_> {
         let mut line_cross = Vec::new();
         for l in &lines {
             let mut size = 0.0f32;
-            let (mut above, mut below) = (0.0f32, 0.0f32);
+            // The items that share the first and the last baseline.
+            let mut shared = [[0.0f32; 2]; 2];
             let single = !wrap && cross_limit.is_some();
             for it in &mut items[l.clone()] {
                 if row {
-                    if !(single && self.stretches(it, ax)) || it.align == Align::Baseline {
+                    if !(single && self.stretches(it, ax)) || it.baseline(ax).is_some() {
                         let m = self.measure(it.id, Constraint::new(cw, ch, Width::Exact(it.main)));
                         it.cross = m.h;
-                        it.ascent = m.first_baseline.unwrap_or(m.h) + it.e.margin[TOP];
+                        let line = if it.baseline(ax) == Some(true) { m.last_baseline } else { m.first_baseline }.unwrap_or(m.h);
+                        // Counted from where the axis starts.
+                        it.ascent = if wrap_reverse { m.h - line + it.e.margin[BOTTOM] } else { line + it.e.margin[TOP] };
                     }
                 } else {
                     it.cross = self.cross_width(it, cw, ch);
                 }
                 let outer = it.cross + it.margin(ax.cross);
-                if row && it.align == Align::Baseline && !it.auto[TOP] && !it.auto[BOTTOM] {
-                    above = above.max(it.ascent);
-                    below = below.max(outer - it.ascent);
+                if let Some(last) = it.baseline(ax) {
+                    let [above, below] = &mut shared[last as usize];
+                    *above = above.max(it.ascent);
+                    *below = below.max(outer - it.ascent);
                 } else {
                     size = size.max(outer);
                 }
             }
-            size = size.max(above + below);
+            size = size.max(shared[0][0] + shared[0][1]).max(shared[1][0] + shared[1][1]);
             if !wrap {
                 size = match cross_limit {
                     Some(l) => l,
                     None => self.clamped_content_height(id, size, c, e),
                 };
             }
-            line_cross.push((size, above));
+            line_cross.push((size, shared));
         }
 
         // Line positions (§9.6).
@@ -308,18 +317,18 @@ impl Layouter<'_> {
         let free = cross_size - total;
         let (mut cross_pos, mut between) = (0.0, cross_gap);
         if wrap && !lines.is_empty() {
-            if matches!(s.align_content, Align::Normal | Align::Stretch) {
+            if fills(s.align_content) {
                 let extra = free.max(0.0) / lines.len() as f32;
                 line_cross.iter_mut().for_each(|l| l.0 += extra);
             } else {
-                let (first, gap) = distribute(s.align_content, free, lines.len());
+                let (first, gap) = over.distribute(s.align_content, free, lines.len());
                 cross_pos = first;
                 between += gap;
             }
         }
 
         // Alignment (§9.5, §9.6) and final layout.
-        for (l, &(line_size, above)) in lines.iter().zip(&line_cross) {
+        for (l, &(line_size, shared)) in lines.iter().zip(&line_cross) {
             let line = &mut items[l.clone()];
             let used: f32 = line.iter().map(|i| i.main + i.margin(ax.main)).sum::<f32>()
                 + main_gap * (line.len() - 1) as f32;
@@ -328,7 +337,7 @@ impl Layouter<'_> {
             let (mut pos, mut gap) = (0.0, main_gap);
             let share = if autos > 0 { free.max(0.0) / autos as f32 } else { 0.0 };
             if autos == 0 {
-                let (first, extra) = distribute(s.justify_content, free, line.len());
+                let (first, extra) = along.distribute(s.justify_content, free, line.len());
                 pos = first;
                 gap += extra;
             }
@@ -348,11 +357,13 @@ impl Layouter<'_> {
                     (true, true) => free.max(0.0) / 2.0,
                     (true, false) => free.max(0.0),
                     (false, true) => 0.0,
-                    _ => match it.align {
-                        Align::Center => free / 2.0,
-                        Align::End => free,
-                        Align::Baseline if row => above - it.ascent,
-                        _ => 0.0,
+                    _ => match it.baseline(ax) {
+                        Some(false) if wrap_reverse => line_size - shared[0][1] - it.ascent,
+                        Some(false) => shared[0][0] - it.ascent,
+                        Some(true) if wrap_reverse => shared[1][0] - it.ascent,
+                        Some(true) => line_size - shared[1][1] - it.ascent,
+                        None if it.align.to == Align::LastBaseline => ax.over.offset(Alignment::new(Align::End), false, free),
+                        None => ax.over.offset(it.align, self.style(it.id).text.rtl, free),
                     },
                 };
                 it.cross_pos = cross_pos + it.e.margin[top] + offset;
@@ -360,8 +371,12 @@ impl Layouter<'_> {
             cross_pos += line_size + between;
         }
 
-        let mut baseline = None;
-        let first_line = lines.first().cloned().unwrap_or(0..0);
+        // Items that share a baseline count before the first or last one.
+        let (mut baseline, mut last) = (None, None);
+        let mut ends = [lines.first(), lines.last()].map(|l| l.cloned().unwrap_or(0..0));
+        if wrap_reverse {
+            ends.reverse();
+        }
         for (i, it) in items.iter().enumerate() {
             let c = if row {
                 let height = self.stretches(it, ax).then_some(it.cross);
@@ -370,56 +385,42 @@ impl Layouter<'_> {
                 Constraint { height: Some(it.main), ..Constraint::new(cw, ch, Width::Exact(it.cross)) }
             };
             let mut f = self.layout(it.id, c);
-            let main = if main_reverse { main_size - it.main_pos - it.main } else { it.main_pos };
-            let cross = if s.flex_wrap == FlexWrap::WrapReverse {
+            let main = if along.is_flipped() { main_size - it.main_pos - it.main } else { it.main_pos };
+            let cross = if over.is_flipped() {
                 cross_size - it.cross_pos - it.cross
             } else {
                 it.cross_pos
             };
             (f.x, f.y) = if row { (main, cross) } else { (cross, main) };
-            if first_line.contains(&i) && (baseline.is_none() || (row && it.align == Align::Baseline)) {
-                baseline = Some(f.y + f.first_baseline.unwrap_or(f.h));
+            let shares = |b: Option<bool>| b.is_some_and(|b| it.baseline(ax) == Some(b)) as u8;
+            if ends[0].contains(&i) || !row && i == 0 {
+                let rank = shares(Some(false));
+                if baseline.is_none_or(|b: (u8, f32)| rank > b.0) {
+                    baseline = Some((rank, f.y + f.first_baseline.unwrap_or(f.h)));
+                }
+            }
+            if ends[1].contains(&i) || !row && i + 1 == items.len() {
+                let rank = shares(Some(true));
+                if last.is_none_or(|b: (u8, f32)| rank >= b.0) {
+                    last = Some((rank, f.y + f.last_baseline.unwrap_or(f.h)));
+                }
             }
             out.push(f, cw, ch);
         }
-        out.first_baseline = baseline;
-        out.last_baseline = baseline;
+        out.first_baseline = baseline.map(|b| b.1);
+        out.last_baseline = last.map(|b| b.1);
         out.height = if row { cross_size } else { main_size };
-        self.place_static(id, &mut out, cw, (s.justify_content, s.align_items), row);
+        let main = Alignment { to: match s.justify_content.to {
+            Align::SpaceBetween | Align::Normal | Align::Stretch => Align::FlexStart,
+            Align::SpaceAround | Align::SpaceEvenly => Align::Center,
+            a => a,
+        }, ..s.justify_content };
+        let axes = if row { [along, over] } else { [over, along] };
+        self.place_static(id, &mut out, (cw, e), axes, &|p| {
+            let cross = own(p.align_self, s.align_items);
+            if row { [main, cross] } else { [cross, main] }
+        });
         out
-    }
-
-    /// Static positions of absolute children, which align as if each were the
-    /// only item in the container.
-    pub(crate) fn place_static(
-        &mut self,
-        id: BoxId,
-        out: &mut Contents,
-        cw: f32,
-        (main, cross): (Align, Align),
-        row: bool,
-    ) {
-        let own: Vec<BoxId> = self.tree.get(id).children.clone();
-        let height = out.height;
-        for p in out.pending.iter_mut().filter(|p| own.contains(&p.id)) {
-            let s = self.style(p.id);
-            let cross = if s.align_self == Align::Auto { cross } else { s.align_self };
-            let (h, v) = if row { (main, cross) } else { (cross, main) };
-            let insets = |a: usize, b: usize| s.inset[a] != Size::Auto || s.inset[b] != Size::Auto;
-            let shift = |a: Align, free: f32| match a {
-                Align::Center | Align::SpaceAround | Align::SpaceEvenly => free / 2.0,
-                Align::End => free,
-                _ => 0.0,
-            };
-            let centred = |a| shift(a, 1.0) != 0.0;
-            if (!centred(h) || insets(LEFT, RIGHT)) && (!centred(v) || insets(TOP, BOTTOM)) {
-                continue;
-            }
-            let f = self.layout(p.id, Constraint::new(cw, Some(height), Width::Shrink(cw)));
-            let e = self.edges(p.id, cw);
-            p.x = shift(h, cw - f.w - e.margin_h());
-            p.y = shift(v, height - f.h - e.margin_v());
-        }
     }
 
     pub(crate) fn flex_intrinsic(&mut self, id: BoxId) -> (f32, f32) {
