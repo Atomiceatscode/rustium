@@ -108,6 +108,41 @@ impl PageFonts {
         }
     }
 
+    /// The state of every rule and its text, as scripts see them: 0 is not
+    /// loaded, 1 loading, 2 loaded and 3 failed.
+    pub fn list(&self, installed: &FontContext) -> Vec<(u8, Rc<str>)> {
+        let state = |r: &Rule| match self.choose(&r.face, installed) {
+            Choice::Request(_) => r.needed as u8,
+            Choice::Wait => 1,
+            Choice::Local(_) => 2 * r.needed as u8,
+            Choice::File(..) => 2,
+            Choice::Nothing => 3,
+        };
+        self.rules.iter().map(|r| (state(r), r.face.text.clone())).collect()
+    }
+    /// Asks for a face whether text needs it or not.
+    pub fn want(&mut self, i: usize) {
+        if let Some(r) = self.rules.get_mut(i) {
+            r.needed = true;
+            self.stale = true;
+        }
+    }
+    /// The faces that would draw some text: of every family the closest ones.
+    pub fn matching(&self, families: &str, weight: u16, italic: bool, text: &str) -> Vec<usize> {
+        let mut out = Vec::new();
+        for family in families.split('\n').map(str::to_ascii_lowercase) {
+            let of_family = || self.rules.iter().enumerate().filter(|(_, r)| *r.face.family == *family);
+            let score = |r: &Rule| face_distance((weight, italic), (r.face.weight, r.face.italic));
+            let Some(best) = of_family().map(|(_, r)| score(r)).min() else { continue };
+            let covers = |r: &Rule| {
+                let within = |c: char| r.face.ranges.iter().any(|&(a, b)| (a..=b).contains(&(c as u32)));
+                r.face.ranges.is_empty() || text.chars().any(within)
+            };
+            out.extend(of_family().filter(|(_, r)| score(r) == best && covers(r)).map(|(i, _)| i));
+        }
+        out
+    }
+
     /// Files to request, after skipping sources that turned out unusable.
     pub fn missing(&mut self, installed: &FontContext) -> Vec<String> {
         if !self.stale {

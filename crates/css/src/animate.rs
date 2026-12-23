@@ -882,6 +882,13 @@ fn transforms(x: &Rc<[Transform]>, y: &Rc<[Transform]>, p: f32) -> Rc<[Transform
 /// Sets a property to the value between two others. Returns false if there
 /// are none between them, and leaves the style alone.
 pub fn interpolate(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedStyle, p: f32) -> bool {
+    if name.starts_with("--") {
+        let (Some(x), Some(y)) = (a.text.vars.get(name), b.text.vars.get(name)) else { return false };
+        let Some(v) = b.text.registry.blend(name, x, y, p) else { return false };
+        let vars = crate::fast::Vars::with(&out.text.vars, [(name.into(), Some(v))]);
+        out.text_mut().vars = vars;
+        return true;
+    }
     if let (Some(x), Some(y)) = (transform_of(a, name), transform_of(b, name)) {
         out.transform = transforms(x, y, p);
         return true;

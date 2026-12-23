@@ -178,7 +178,7 @@ fn image_source(vm: &mut Vm, v: Value) -> Res<Option<(Rc<Bitmap>, bool)>> {
             return Ok(Some((b, clean)));
         }
         if e.is_some_and(|e| e.is_html("video")) {
-            return Ok(None);
+            return Ok(core_.video_picture(n));
         }
     } else if let Ok(s) = host_data::<Surface>(vm, v) {
         let c = s.context.borrow();

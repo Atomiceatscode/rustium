@@ -390,6 +390,7 @@ expose('MediaQueryList', MediaQueryList);
 register('layoutChanged', (time) => {
   const all = [...layoutWatchers];
   for (const o of all) if (o instanceof MediaQueryList) checkMedia(o);
+  if (all.includes(pageFonts)) checkFonts(pageFonts);
   for (const o of all) if (o instanceof ResizeObserver) checkSizes(o);
   for (const o of all) if (o instanceof IntersectionObserver) checkIntersections(o, time);
 });
@@ -900,42 +901,173 @@ const extraSheets = [], faces = new Set();
 let faceSheet = null;
 const fontSheets = () => faceSheet === null ? extraSheets : [faceSheet, ...extraSheets];
 function applyFonts() { document.adoptedStyleSheets; applyAdopted.get(document)(); }
+const FACE = { style: 'font-style', weight: 'font-weight', stretch: 'font-stretch', unicodeRange: 'unicode-range', featureSettings: 'font-feature-settings', variationSettings: 'font-variation-settings',
+  display: 'font-display', ascentOverride: 'ascent-override', descentOverride: 'descent-override', lineGapOverride: 'line-gap-override', sizeAdjust: 'size-adjust' };
+const FACE_DEFAULTS = { style: 'normal', weight: 'normal', stretch: 'normal', unicodeRange: 'U+0-10FFFF', featureSettings: 'normal', variationSettings: 'normal', display: 'auto', ascentOverride: 'normal', descentOverride: 'normal', lineGapOverride: 'normal', sizeAdjust: '100%' };
+const STATUS_OF = ['unloaded', 'loading', 'loaded', 'error'];
+/** What is known of each FontFace. `id` marks those that a script made. */
+const faceStates = new WeakMap(), faceById = new Map(), ruleFaces = new Map();
+let faceId = 0, inUse = new Set(), pageFonts = null;
+const newFace = (o, s) => {
+  const loaded = Promise.withResolvers();
+  loaded.promise.catch(() => {});
+  faceStates.set(o, { status: 0, loaded, index: -1, ...s });
+};
 class FontFace {
-  #d; #loaded = Promise.withResolvers(); #status = 'unloaded'; #source;
-  constructor(family, source, d = {}) {
-    this.#d = { family: `${family}`, style: 'normal', weight: 'normal', stretch: 'normal', unicodeRange: 'U+0-10FFFF', featureSettings: 'normal', display: 'auto', ...d };
-    if (typeof source === 'string') this.#source = source;
-    else { this.#source = `url(data:font/ttf;base64,${N.base64(viewBytes(source))})`; this.#status = 'loaded'; this.#loaded.resolve(this); }
+  constructor(family, source, d) {
+    if (family === SECRET) { newFace(this, { id: 0, d: source }); return; }
+    need(arguments, 2, 'constructor', 'FontFace');
+    const s = { id: ++faceId, d: { family: `${family}`, ...FACE_DEFAULTS } };
+    for (const k in FACE) if (d?.[k] !== undefined) s.d[k] = `${d[k]}`;
+    if (d?.width !== undefined) s.d.stretch = `${d.width}`;
+    const data = source instanceof ArrayBuffer || ArrayBuffer.isView(source);
+    s.source = data ? `url(data:font/ttf;base64,${N.base64(viewBytes(source))})` : `${source}`;
+    newFace(this, s);
+    if (data) setFace(this, 2);
+    else if (!/\b(url|local)\(/i.test(s.source)) setFace(this, 3, error('SyntaxError', `Failed to construct 'FontFace': The source provided ('${source}') could not be parsed as a value list.`));
   }
-  static text(f) { const d = f.#d; return `@font-face { font-family: "${d.family.replace(/^["']|["']$/g, '')}"; src: ${f.#source}; font-style: ${d.style}; font-weight: ${d.weight}; unicode-range: ${d.unicodeRange}; font-display: ${d.display}; }`; }
-  get family() { return this.#d.family; } get style() { return this.#d.style; } get weight() { return this.#d.weight; } get stretch() { return this.#d.stretch; }
-  get unicodeRange() { return this.#d.unicodeRange; } get featureSettings() { return this.#d.featureSettings; } get display() { return this.#d.display; }
-  set family(v) { this.#d.family = `${v}`; } set style(v) { this.#d.style = `${v}`; } set weight(v) { this.#d.weight = `${v}`; }
-  get status() { return this.#status; }
-  get loaded() { return this.#loaded.promise; }
-  load() { if (this.#status !== 'loaded') { this.#status = 'loaded'; this.#loaded.resolve(this); } return this.#loaded.promise; }
+  get status() { return STATUS_OF[faceStates.get(this).status]; }
+  get loaded() { return faceStates.get(this).loaded.promise; }
+  get family() { return faceStates.get(this).d.family; }
+  set family(v) { faceStates.get(this).d.family = `${v}`; if (faces.has(this)) applyFaces(); }
+  get width() { return this.stretch; } set width(v) { this.stretch = v; }
+  load() {
+    const s = faceStates.get(this);
+    if (s.status !== 0) return s.loaded.promise;
+    readFaces();
+    if (s.status !== 0) return s.loaded.promise;
+    setFace(this, 1);
+    if (s.index >= 0) { N.loadFace(s.index); checkFonts(pageFonts); } else fetchFace(this, s);
+    return s.loaded.promise;
+  }
 }
-const faceText = FontFace.text;
-delete FontFace.text;
+for (const k in FACE) {
+  extend(FontFace.prototype, { get [k]() { return faceStates.get(this).d[k]; }, set [k](v) { faceStates.get(this).d[k] = `${v}`; if (faces.has(this)) applyFaces(); } });
+}
 expose('FontFace', FontFace);
-class FontFaceSet extends EventTarget {
-  #ready = Promise.withResolvers();
-  constructor(key) { secret(key); super(); global.addEventListener('load', () => this.#ready.resolve(this), { once: true }); }
-  #apply() {
-    faceSheet ??= N.newSheet('');
-    N.setSheetText(faceSheet, [...faces].map(faceText).join('\n'));
-    applyFonts();
+/** Loads a face that is not part of the page yet; its file then is in the cache. */
+async function fetchFace(f, s) {
+  for (const m of s.source.matchAll(/\b(url|local)\(\s*("[^"]*"|'[^']*'|[^)]*?)\s*\)/gi)) {
+    if (m[1].toLowerCase() === 'local') { if (N.hasLocalFont(m[2].replace(/^["']|["']$/g, ''))) return setFace(f, 2); continue; }
+    try {
+      const r = await fetch(m[2].replace(/^["']|["']$/g, ''));
+      if (!r.ok) continue;
+      if (N.isFont(await r.arrayBuffer())) return setFace(f, 2);
+    } catch {}
   }
-  get size() { return faces.size; } get status() { return 'loaded'; } get ready() { return this.#ready.promise; }
-  add(f) { faces.add(f); this.#apply(); return this; }
-  delete(f) { const r = faces.delete(f); if (r) this.#apply(); return r; }
-  clear() { faces.clear(); this.#apply(); }
-  has(f) { return faces.has(f); }
-  check() { return true; }
-  async load() { return []; }
-  forEach(f, self) { faces.forEach((x) => Reflect.apply(f, self, [x, x, this])); }
-  values() { return faces.values(); } keys() { return faces.values(); } entries() { return faces.entries(); }
+  setFace(f, 3);
 }
+function setFace(f, status, reason) {
+  const s = faceStates.get(f);
+  if (status <= s.status) return;
+  s.status = status;
+  if (status === 2) s.loaded.resolve(f);
+  if (status === 3) s.loaded.reject(reason ?? error('NetworkError', 'A network error occurred.'));
+  if (pageFonts !== null) noteFont(pageFonts, f, status);
+}
+const faceText = ({ id, d, source }) => `@font-face { font-family: "${d.family.trim().replace(/^["']|["']$/g, '')}"; src: ${source}; -rustium-face: ${id}; ${Object.entries(FACE).filter(([k]) => d[k] !== FACE_DEFAULTS[k]).map(([k, n]) => `${n}: ${d[k]};`).join(' ')} }`;
+function applyFaces() {
+  faceSheet ??= N.newSheet('');
+  N.setSheetText(faceSheet, [...faces].map((f) => faceStates.get(f)).map(faceText).join('\n'));
+  applyFonts();
+}
+/** Brings what is known up to date with the page. Returns the faces of its rules, in order. */
+function readFaces() {
+  const list = N.fontFaces(), all = [];
+  for (const f of inUse) faceStates.get(f).index = -1;
+  inUse = new Set();
+  for (let i = 0; i < list.length; i += 2) {
+    const text = list[i + 1], id = /^-rustium-face:\s*(\d+)$/m.exec(text)?.[1];
+    let f = id === undefined ? ruleFaces.get(text) : faceById.get(+id);
+    if (f === undefined) {
+      if (id !== undefined) continue;
+      const has = Object.fromEntries(text.split('\n').map((l) => [l.slice(0, l.indexOf(':')), l.slice(l.indexOf(':') + 1)]));
+      const d = { family: has['font-family'].replace(/^["']|["']$/g, '') };
+      for (const k in FACE) d[k] = has[FACE[k]] ?? FACE_DEFAULTS[k];
+      d.stretch = has['font-width'] ?? d.stretch;
+      ruleFaces.set(text, f = new FontFace(SECRET, d));
+    }
+    faceStates.get(f).index = i / 2;
+    inUse.add(f);
+    all.push(f);
+    setFace(f, list[i]);
+  }
+  return all;
+}
+const ruleFacesNow = () => readFaces().filter((f) => faceStates.get(f).id === 0);
+
+class FontFaceSetLoadEvent extends Event {
+  #faces;
+  constructor(type, d) { need(arguments, 1, 'constructor', 'FontFaceSetLoadEvent'); super(type, d); this.#faces = Object.freeze(d?.fontfaces === undefined ? [] : sequence(d.fontfaces)); }
+  get fontfaces() { return this.#faces; }
+}
+expose('FontFaceSetLoadEvent', FontFaceSetLoadEvent);
+class FontFaceSet extends EventTarget {
+  #ready = Promise.withResolvers(); #busy = true; #watched = false;
+  /** What is loading, and what has ended since loading began. */
+  #loading = new Set(); #done = []; #failed = [];
+  constructor(key) { secret(key); super(); global.addEventListener('load', () => checkFonts(this), { once: true }); }
+  /** Looks whether loading has begun or ended. */
+  changed() {
+    if (this.#watched) readFaces();
+    const busy = N.readyState() !== 'complete' || this.#loading.size > 0;
+    if (busy === this.#busy) return;
+    this.#busy = busy;
+    if (busy) { this.#ready = Promise.withResolvers(); return; }
+    const done = this.#done, failed = this.#failed;
+    this.#done = []; this.#failed = [];
+    this.#ready.resolve(this);
+    if (!done.length && !failed.length) return;
+    setTimeout(() => {
+      N.fire(this, new FontFaceSetLoadEvent('loadingdone', { fontfaces: done }));
+      if (failed.length) N.fire(this, new FontFaceSetLoadEvent('loadingerror', { fontfaces: failed }));
+    });
+  }
+  /** Learns about a new status of a face. */
+  note(f, status) {
+    if (status === 1) {
+      if (!this.#loading.size) setTimeout(() => N.fire(this, new FontFaceSetLoadEvent('loading')));
+      this.#loading.add(f);
+    } else if (this.#loading.delete(f)) (status === 2 ? this.#done : this.#failed).push(f);
+    if (!this.#loading.size === this.#busy) queueMicrotask(() => checkFonts(this));
+  }
+  #watch() { if (!this.#watched) { this.#watched = true; watchLayout(this); } checkFonts(this); }
+  addEventListener(...a) { super.addEventListener(...a); this.#watch(); }
+  get size() { return this.#all().length; }
+  get status() { this.#watch(); return this.#loading.size ? 'loading' : 'loaded'; }
+  get ready() { this.#watch(); return this.#ready.promise; }
+  #all() { return [...ruleFacesNow(), ...faces]; }
+  add(f) {
+    const s = faceStates.get(f);
+    if (!s) throw new TypeError("Failed to execute 'add' on 'FontFaceSet': parameter 1 is not of type 'FontFace'.");
+    if (s.id === 0) throw error('InvalidModificationError', "Failed to execute 'add' on 'FontFaceSet': Cannot add a CSS-connected FontFace.");
+    if (!faces.has(f)) { faces.add(f); faceById.set(s.id, f); applyFaces(); this.#watch(); }
+    return this;
+  }
+  delete(f) {
+    const r = faces.delete(f);
+    if (r) { faceById.delete(faceStates.get(f).id); applyFaces(); }
+    return r;
+  }
+  clear() { if (faces.size) { faces.clear(); faceById.clear(); applyFaces(); } }
+  has(f) { return faces.has(f) || faceStates.get(f)?.id === 0 && ruleFacesNow().includes(f); }
+  #find(name, font, text = ' ') {
+    const s = N.newStyle(`font: ${font}`, () => {});
+    const families = s.fontFamily;
+    if (!families || /^(inherit|initial|unset|revert|revert-layer)$/i.test(`${font}`.trim()) || /\bvar\(/i.test(font)) throw error('SyntaxError', `Failed to execute '${name}' on 'FontFaceSet': Could not resolve '${font}' as a font.`);
+    const weight = { bold: 700, bolder: 700, normal: 400, lighter: 100, '': 400 }[s.fontWeight] ?? Number(s.fontWeight);
+    const list = [...families.matchAll(/"([^"]*)"|'([^']*)'|([^,\s][^,]*)/g)].map((m) => (m[1] ?? m[2] ?? m[3]).trim()).join('\n');
+    const all = readFaces(), found = N.facesFor(list, weight, /italic|oblique/.test(s.fontStyle), `${text}`);
+    return all.length ? found.map((i) => [...inUse].find((f) => faceStates.get(f).index === i)).filter((f) => f !== undefined) : [];
+  }
+  check(font, text) { need(arguments, 1, 'check', 'FontFaceSet'); return this.#find('check', font, text).every((f) => faceStates.get(f).status === 2); }
+  async load(font, text) { need(arguments, 1, 'load', 'FontFaceSet'); return Promise.all(this.#find('load', font, text).map((f) => f.load())); }
+  forEach(f, self) { this.#all().forEach((x) => Reflect.apply(f, self, [x, x, this])); }
+  values() { return this.#all().values(); } keys() { return this.values(); } entries() { return new Set(this.#all()).entries(); }
+}
+const checkFonts = Function.prototype.call.bind(FontFaceSet.prototype.changed);
+const noteFont = Function.prototype.call.bind(FontFaceSet.prototype.note);
+delete FontFaceSet.prototype.changed; delete FontFaceSet.prototype.note;
 hide(FontFaceSet.prototype, Symbol.iterator, FontFaceSet.prototype.values);
 N.handlers(FontFaceSet.prototype, ['loading', 'loadingdone', 'loadingerror']);
 expose('FontFaceSet', FontFaceSet);

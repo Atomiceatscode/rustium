@@ -239,6 +239,8 @@ pub(crate) enum After {
     /// An `<iframe>` that is new or has a new address, or that is gone.
     Frame(NodeId),
     FrameGone(NodeId),
+    /// Something about a `<video>` or `<audio>` has changed.
+    Media(NodeId, &'static str),
 }
 
 pub struct Core {
@@ -268,6 +270,8 @@ pub struct Core {
     pub(crate) externals: HashSet<String>,
     /// What scripts have drawn, by canvas element.
     pub(crate) canvases: HashMap<NodeId, Rc<crate::js::Surface>>,
+    /// Players of sound and video, by number.
+    pub(crate) media: HashMap<u32, crate::js::Media>,
     /// Some canvas was drawn on since the last frame.
     pub(crate) canvas_changed: bool,
     pub(crate) preloads: HashMap<String, Preload>,
@@ -368,6 +372,7 @@ impl Core {
             images: HashMap::new(),
             externals: Default::default(),
             canvases: HashMap::new(),
+            media: HashMap::new(),
             canvas_changed: false,
             preloads: HashMap::new(),
             pending_sheets: 0,
@@ -592,6 +597,12 @@ impl Core {
     }
 
     /// Chooses and requests the image of an element whose attributes changed.
+    pub(crate) fn request_poster(&mut self, n: NodeId) {
+        let poster = self.doc.element(n).filter(|e| e.is_html("video")).and_then(|e| e.attr("poster"));
+        if let Some(p) = poster.filter(|p| !p.trim().is_empty()).map(str::to_string) {
+            self.request_image(&p, 1.0);
+        }
+    }
     pub(crate) fn refresh_image(&mut self, n: NodeId) {
         let Some(e) = self.doc.element(n) else { return };
         let source = if e.is_html("img") {
@@ -783,7 +794,7 @@ impl Core {
     }
 
     /// Requests the web fonts the page's text needs.
-    fn collect_fonts(&mut self, restyled: bool) {
+    pub(crate) fn collect_fonts(&mut self, restyled: bool) {
         if restyled {
             self.web_fonts.find_needed(&self.doc, &self.styles);
         }
@@ -838,6 +849,7 @@ impl Core {
         self.js.scripts.finish();
         self.js.fetches.clear();
         self.js.sockets.clear();
+        self.media.clear();
         self.js.workers.clear();
         self.js.ports = Default::default();
         self.js.blobs = Default::default();

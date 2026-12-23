@@ -36,7 +36,9 @@ pub enum Replaced {
     Svg { view: Option<(f32, f32)> },
     /// The name of the pixels, and their size.
     Canvas { key: Rc<str>, size: (f32, f32) },
-    /// Content this engine cannot render: video, frames, plug-ins.
+    /// The name of the picture, once there is one, and what to show before.
+    Video { key: Rc<str>, poster: Rc<str> },
+    /// Content this engine cannot render: plug-ins.
     Placeholder,
 }
 
@@ -847,7 +849,9 @@ fn replaced(n: NodeId, e: &Element) -> Option<Replaced> {
             Some(Replaced::Canvas { key: format!("canvas:{}", n.0).into(), size: (side("width", 300.0), side("height", 150.0)) })
         }
         "iframe" => Some(Replaced::Canvas { key: format!("canvas:{}", n.0).into(), size: (300.0, 150.0) }),
-        "video" | "embed" => Some(Replaced::Placeholder),
+        "video" => Some(Replaced::Video { key: format!("video:{}", n.0).into(), poster: e.attr("poster").unwrap_or("").into() }),
+        "audio" if e.attr("controls").is_some() => Some(Replaced::Video { key: format!("video:{}", n.0).into(), poster: "".into() }),
+        "embed" => Some(Replaced::Placeholder),
         _ => None,
     }
 }

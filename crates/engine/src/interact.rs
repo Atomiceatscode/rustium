@@ -544,6 +544,7 @@ fn has_activation(core: &Core, n: NodeId) -> bool {
     match e.name.as_str() {
         "a" | "area" => e.attr("href").is_some(),
         "button" | "input" | "label" => true,
+        "video" | "audio" => e.attr("controls").is_some(),
         "summary" => core.doc.parent(n).is_some_and(|d| {
             core.doc.is_html(d, "details")
                 && core.doc.children(d).iter().find(|&&k| core.doc.is_html(k, "summary")) == Some(&n)
@@ -617,6 +618,10 @@ fn activate(vm: &mut Vm, n: NodeId, clicked: NodeId, new_tab: bool, links_only: 
     let Some(e) = doc.element(n) else { return };
     let attr = |a: &str| e.attr(a).map(str::to_string);
     match e.name.as_str() {
+        "video" | "audio" => {
+            let (x, y) = (core_.pointer.x, core_.pointer.y);
+            js::media_click(vm, n, x, y);
+        }
         "a" | "area" => {
             let Some(url) = attr("href").and_then(|h| core_.resolve(h.trim()).ok()) else { return };
             let base = || doc.descendants(doc.page).find(|&n| doc.is_html(n, "base") && doc.attr(n, "target").is_some());

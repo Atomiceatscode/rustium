@@ -78,7 +78,7 @@ fill(Document, {
   createNSResolver(n) { return n; },
   clear() {}, captureEvents() {}, releaseEvents() {},
 });
-const fonts = new FontFaceSet(SECRET);
+const fonts = pageFonts = new FontFaceSet(SECRET);
 Object.defineProperty(document, 'location', { get: { location() { return location; } }.location, set: { location(v) { location.href = v; } }.location, enumerable: true, configurable: false });
 delete Document.prototype.location;
 fill(ShadowRoot, {
@@ -500,36 +500,8 @@ for (const n of ['role', ...ariaNames]) { const m = new WeakMap(); Object.define
 expose('ElementInternals', ElementInternals);
 const formValues = new WeakMap();
 
-// ---- media, images and canvases ------------------------------------------
+// ---- images and canvases -------------------------------------------------
 
-class MediaError { #c; constructor(key, c) { secret(key); this.#c = c; } get code() { return this.#c; } get message() { return ''; } }
-constants(MediaError, { MEDIA_ERR_ABORTED: 1, MEDIA_ERR_NETWORK: 2, MEDIA_ERR_DECODE: 3, MEDIA_ERR_SRC_NOT_SUPPORTED: 4 });
-expose('MediaError', MediaError);
-class TimeRanges { constructor(key) { secret(key); } get length() { return 0; } start() { throw error('IndexSizeError', 'The index provided (0) is greater than or equal to the maximum bound (0).'); } end() { return this.start(); } }
-expose('TimeRanges', TimeRanges);
-const mediaState = new WeakMap();
-const media = (e) => { let s = mediaState.get(e); if (!s) mediaState.set(e, s = { volume: 1, muted: null, rate: 1 }); return s; };
-constants(cls('HTMLMediaElement'), { NETWORK_EMPTY: 0, NETWORK_IDLE: 1, NETWORK_LOADING: 2, NETWORK_NO_SOURCE: 3, HAVE_NOTHING: 0, HAVE_METADATA: 1, HAVE_CURRENT_DATA: 2, HAVE_FUTURE_DATA: 3, HAVE_ENOUGH_DATA: 4 });
-// Sound and video are not played yet; pages see files that never load.
-fill(cls('HTMLMediaElement'), {
-  play() { return Promise.reject(error('NotSupportedError', 'The element has no supported sources.')); },
-  pause() {}, load() {}, canPlayType() { return ''; }, fastSeek() {},
-  get paused() { return true; }, get ended() { return false; }, get seeking() { return false; }, get duration() { return NaN; },
-  get currentTime() { return 0; }, set currentTime(v) {}, get readyState() { return 0; }, get networkState() { return this.currentSrc || this.src ? 3 : 0; },
-  get currentSrc() { return ''; }, get error() { return null; }, get buffered() { return new TimeRanges(SECRET); }, get seekable() { return new TimeRanges(SECRET); }, get played() { return new TimeRanges(SECRET); },
-  get volume() { return media(this).volume; }, set volume(v) { v = Number(v); if (!(v >= 0 && v <= 1)) throw error('IndexSizeError', `Failed to set the 'volume' property on 'HTMLMediaElement': The volume provided (${v}) is outside the range [0, 1].`); media(this).volume = v; toVolume(this); },
-  get muted() { return media(this).muted ?? this.defaultMuted ?? false; }, set muted(v) { media(this).muted = !!v; toVolume(this); },
-  get playbackRate() { return media(this).rate; }, set playbackRate(v) { media(this).rate = Number(v); },
-  get defaultPlaybackRate() { return 1; }, set defaultPlaybackRate(v) {}, get preservesPitch() { return true; }, set preservesPitch(v) {},
-  get srcObject() { return null; }, set srcObject(v) {}, get mediaKeys() { return null; },
-  get textTracks() { return []; }, addTextTrack() { return { cues: [], addCue() {}, removeCue() {}, mode: 'disabled' }; }, captureStream() { throw error('NotSupportedError', 'Not supported.'); },
-  setSinkId() { return Promise.resolve(); }, get sinkId() { return ''; },
-});
-const toVolume = (e) => setTimeout(() => N.fire(e, 'volumechange'));
-fill(cls('HTMLVideoElement'), {
-  get videoWidth() { return 0; }, get videoHeight() { return 0; }, get webkitDecodedFrameCount() { return 0; }, getVideoPlaybackQuality() { return { creationTime: N.now(), droppedVideoFrames: 0, totalVideoFrames: 0 }; },
-  requestVideoFrameCallback() { return 1; }, cancelVideoFrameCallback() {}, requestPictureInPicture() { return Promise.reject(error('NotSupportedError', 'Not supported.')); },
-});
 fill(cls('HTMLImageElement'), {
   decode() {
     return new Promise((ok, no) => {

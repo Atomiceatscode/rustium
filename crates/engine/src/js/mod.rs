@@ -10,6 +10,8 @@ mod event;
 pub(crate) mod frames;
 mod geometry;
 mod html;
+mod idb;
+mod media;
 pub(crate) mod motion;
 mod node;
 mod streams;
@@ -35,6 +37,8 @@ pub(crate) use html::{is_focusable, labeled_control, select_index, selected_inde
 pub(crate) use geometry::{scroll_into_view, Align};
 pub(crate) use node::{byte_at, units};
 pub(crate) use window::{enter, fetched, go_to, is_busy, next_wake, restore, socket_event, tick, Timers};
+pub(crate) use idb::idb_news;
+pub(crate) use media::{media_click, media_news, Media};
 pub(crate) use worker::{mail, worker_event};
 
 /// How a property reflects a content attribute.
@@ -100,6 +104,12 @@ pub(crate) struct Js {
     pub workers: HashMap<u32, crate::worker::Handle>,
     pub ports: crate::post::Ports,
     pub blobs: crate::post::BlobUrls,
+    /// What the page does with databases, and whether it has just made a
+    /// transaction.
+    pub idb: crate::idb::Client,
+    pub idb_fresh: bool,
+    /// How many callbacks have thrown something.
+    pub thrown: u32,
     /// Some offscreen canvas belongs to an element, and one was drawn on.
     pub showing: bool,
     pub drawn: bool,
@@ -409,6 +419,12 @@ pub(crate) fn settle(vm: &mut Vm) {
                 After::Disconnected(n) => custom::disconnected(vm, n),
                 After::Attribute { node, name, ns, old, new } => custom::attribute(vm, node, &name, ns, old, new),
                 After::Observers => queue_observers(vm),
+                After::Media(n, why) => {
+                    let args = [wrap(vm, n), vm.new_str(why)];
+                    if let Err(e) = hosted(vm, "mediaChanged", &args) {
+                        report(vm, e);
+                    }
+                }
                 After::Frame(n) => frames::arrived(vm, n),
                 After::FrameGone(n) => frames::departed(vm, n),
             }
@@ -446,6 +462,7 @@ pub(crate) fn callback(vm: &mut Vm, f: Value, this: Value, args: &[Value]) -> Op
     let r = match vm.call(f, this, args) {
         Ok(v) => Some(v),
         Err(e) => {
+            js(vm).thrown += 1;
             report(vm, e);
             None
         }
@@ -463,6 +480,12 @@ pub(crate) fn checkpoint(vm: &mut Vm) {
     settle(vm);
     vm.run_jobs();
     js(vm).depth -= 1;
+    // Transactions can be used until the task that made them is over.
+    if std::mem::take(&mut js(vm).idb_fresh) {
+        if let Err(e) = hosted(vm, "idbSettle", &[]) {
+            report(vm, e);
+        }
+    }
     for e in std::mem::take(&mut vm.uncaught) {
         report(vm, e);
     }
@@ -606,8 +629,10 @@ const BOOT: &str = concat!(
     include_str!("boot/2-crypto.js"),
     include_str!("boot/2-canvas.js"),
     include_str!("boot/3-dom.js"),
+    include_str!("boot/3-media.js"),
     include_str!("boot/4-svg.js"),
     include_str!("boot/5-animation.js"),
+    include_str!("boot/5-idb.js"),
     include_str!("boot/6-worker.js"),
 );
 
@@ -686,6 +711,8 @@ pub(crate) fn install(vm: &mut Vm) {
     motion::natives(vm, natives);
     worker::natives(vm, natives);
     streams::natives(vm, natives);
+    media::natives(vm, natives);
+    idb::natives(vm, natives);
     crypto::natives(vm, natives);
     match vm.run_internal(BOOT, "internal:boot.js") {
         Ok(boot) => {

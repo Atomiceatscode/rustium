@@ -1,16 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 720" width="800" height="720" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="Share of conformance tests passed, by area">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 746" width="800" height="746" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="Share of conformance tests passed, by area">
 <text x="0" y="18" font-size="16" font-weight="600" fill="#1f2328">Conformance tests passed</text>
 <text x="0" y="38" font-size="12.5" fill="#59636e">Share of checks passed, by area. December 2026</text>
-<path d="M232.5 58V686" stroke="#d1d9e0"/>
-<text x="232.5" y="704" font-size="11.5" text-anchor="middle" fill="#59636e">0%</text>
-<path d="M357.5 58V686" stroke="#d1d9e0"/>
-<text x="357.5" y="704" font-size="11.5" text-anchor="middle" fill="#59636e">25%</text>
-<path d="M482.5 58V686" stroke="#d1d9e0"/>
-<text x="482.5" y="704" font-size="11.5" text-anchor="middle" fill="#59636e">50%</text>
-<path d="M607.5 58V686" stroke="#d1d9e0"/>
-<text x="607.5" y="704" font-size="11.5" text-anchor="middle" fill="#59636e">75%</text>
-<path d="M732.5 58V686" stroke="#d1d9e0"/>
-<text x="732.5" y="704" font-size="11.5" text-anchor="middle" fill="#59636e">100%</text>
+<path d="M232.5 58V712" stroke="#d1d9e0"/>
+<text x="232.5" y="730" font-size="11.5" text-anchor="middle" fill="#59636e">0%</text>
+<path d="M357.5 58V712" stroke="#d1d9e0"/>
+<text x="357.5" y="730" font-size="11.5" text-anchor="middle" fill="#59636e">25%</text>
+<path d="M482.5 58V712" stroke="#d1d9e0"/>
+<text x="482.5" y="730" font-size="11.5" text-anchor="middle" fill="#59636e">50%</text>
+<path d="M607.5 58V712" stroke="#d1d9e0"/>
+<text x="607.5" y="730" font-size="11.5" text-anchor="middle" fill="#59636e">75%</text>
+<path d="M732.5 58V712" stroke="#d1d9e0"/>
+<text x="732.5" y="730" font-size="11.5" text-anchor="middle" fill="#59636e">100%</text>
 <text x="220" y="77" font-size="13" text-anchor="end" fill="#1f2328">URL parsing (urltestdata)</text>
 <path d="M232 66h496.0a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-496.0z" fill="#d9480f"/>
 <text x="740.0" y="77" font-size="12.5" fill="#1f2328">100%</text>
@@ -29,58 +29,61 @@
 <text x="220" y="207" font-size="13" text-anchor="end" fill="#1f2328">JavaScript: language</text>
 <path d="M232 196h493.9a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-493.9z" fill="#d9480f"/>
 <text x="737.9" y="207" font-size="12.5" fill="#1f2328">99.5%</text>
-<text x="220" y="233" font-size="13" text-anchor="end" fill="#1f2328">HTML elements in the DOM</text>
-<path d="M232 222h458.0a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-458.0z" fill="#d9480f"/>
-<text x="702.0" y="233" font-size="12.5" fill="#1f2328">92.4%</text>
-<text x="220" y="259" font-size="13" text-anchor="end" fill="#1f2328">DOM</text>
-<path d="M232 248h455.8a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-455.8z" fill="#d9480f"/>
-<text x="699.8" y="259" font-size="12.5" fill="#1f2328">91.9%</text>
-<text x="220" y="285" font-size="13" text-anchor="end" fill="#1f2328">Web workers</text>
-<path d="M232 274h444.2a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-444.2z" fill="#d9480f"/>
-<text x="688.2" y="285" font-size="12.5" fill="#1f2328">89.6%</text>
-<text x="220" y="311" font-size="13" text-anchor="end" fill="#1f2328">SVG</text>
-<path d="M232 300h436.2a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-436.2z" fill="#d9480f"/>
-<text x="680.2" y="311" font-size="12.5" fill="#1f2328">88.0%</text>
-<text x="220" y="337" font-size="13" text-anchor="end" fill="#1f2328">Fetch</text>
-<path d="M232 326h419.5a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-419.5z" fill="#d9480f"/>
-<text x="663.5" y="337" font-size="12.5" fill="#1f2328">84.7%</text>
-<text x="220" y="363" font-size="13" text-anchor="end" fill="#1f2328">Web Animations</text>
-<path d="M232 352h414.4a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-414.4z" fill="#d9480f"/>
-<text x="658.4" y="363" font-size="12.5" fill="#1f2328">83.6%</text>
-<text x="220" y="389" font-size="13" text-anchor="end" fill="#1f2328">WebSocket</text>
-<path d="M232 378h411.9a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-411.9z" fill="#d9480f"/>
-<text x="655.9" y="389" font-size="12.5" fill="#1f2328">83.1%</text>
-<text x="220" y="415" font-size="13" text-anchor="end" fill="#1f2328">CSS transforms</text>
-<path d="M232 404h405.7a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-405.7z" fill="#d9480f"/>
-<text x="649.7" y="415" font-size="12.5" fill="#1f2328">81.9%</text>
-<text x="220" y="441" font-size="13" text-anchor="end" fill="#1f2328">CSS selectors</text>
-<path d="M232 430h394.0a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-394.0z" fill="#d9480f"/>
-<text x="638.0" y="441" font-size="12.5" fill="#1f2328">79.6%</text>
-<text x="220" y="467" font-size="13" text-anchor="end" fill="#1f2328">JavaScript: built-ins</text>
-<path d="M232 456h392.5a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-392.5z" fill="#d9480f"/>
-<text x="636.5" y="467" font-size="12.5" fill="#1f2328">79.2%</text>
-<text x="220" y="493" font-size="13" text-anchor="end" fill="#1f2328">HTML semantics and forms</text>
-<path d="M232 482h328.5a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-328.5z" fill="#d9480f"/>
-<text x="572.5" y="493" font-size="12.5" fill="#1f2328">66.4%</text>
-<text x="220" y="519" font-size="13" text-anchor="end" fill="#1f2328">Canvas 2D</text>
-<path d="M232 508h324.0a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-324.0z" fill="#d9480f"/>
-<text x="568.0" y="519" font-size="12.5" fill="#1f2328">65.5%</text>
-<text x="220" y="545" font-size="13" text-anchor="end" fill="#1f2328">Custom elements</text>
-<path d="M232 534h306.4a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-306.4z" fill="#d9480f"/>
-<text x="550.4" y="545" font-size="12.5" fill="#1f2328">62.0%</text>
-<text x="220" y="571" font-size="13" text-anchor="end" fill="#1f2328">CSS flexbox</text>
-<path d="M232 560h260.0a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-260.0z" fill="#d9480f"/>
-<text x="504.0" y="571" font-size="12.5" fill="#1f2328">52.8%</text>
-<text x="220" y="597" font-size="13" text-anchor="end" fill="#1f2328">CSS color</text>
-<path d="M232 586h226.2a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-226.2z" fill="#d9480f"/>
-<text x="470.2" y="597" font-size="12.5" fill="#1f2328">46.0%</text>
-<text x="220" y="623" font-size="13" text-anchor="end" fill="#1f2328">CSS grid</text>
-<path d="M232 612h185.9a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-185.9z" fill="#d9480f"/>
-<text x="429.9" y="623" font-size="12.5" fill="#1f2328">37.9%</text>
-<text x="220" y="649" font-size="13" text-anchor="end" fill="#1f2328">Navigation and windows</text>
-<path d="M232 638h180.8a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-180.8z" fill="#d9480f"/>
-<text x="424.8" y="649" font-size="12.5" fill="#1f2328">36.9%</text>
-<text x="220" y="675" font-size="13" text-anchor="end" fill="#1f2328">Shadow DOM</text>
-<path d="M232 664h125.0a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-125.0z" fill="#d9480f"/>
-<text x="369.0" y="675" font-size="12.5" fill="#1f2328">25.7%</text>
+<text x="220" y="233" font-size="13" text-anchor="end" fill="#1f2328">IndexedDB</text>
+<path d="M232 222h489.1a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-489.1z" fill="#d9480f"/>
+<text x="733.1" y="233" font-size="12.5" fill="#1f2328">98.6%</text>
+<text x="220" y="259" font-size="13" text-anchor="end" fill="#1f2328">HTML elements in the DOM</text>
+<path d="M232 248h458.0a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-458.0z" fill="#d9480f"/>
+<text x="702.0" y="259" font-size="12.5" fill="#1f2328">92.4%</text>
+<text x="220" y="285" font-size="13" text-anchor="end" fill="#1f2328">DOM</text>
+<path d="M232 274h455.8a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-455.8z" fill="#d9480f"/>
+<text x="699.8" y="285" font-size="12.5" fill="#1f2328">91.9%</text>
+<text x="220" y="311" font-size="13" text-anchor="end" fill="#1f2328">Web workers</text>
+<path d="M232 300h444.2a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-444.2z" fill="#d9480f"/>
+<text x="688.2" y="311" font-size="12.5" fill="#1f2328">89.6%</text>
+<text x="220" y="337" font-size="13" text-anchor="end" fill="#1f2328">SVG</text>
+<path d="M232 326h436.2a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-436.2z" fill="#d9480f"/>
+<text x="680.2" y="337" font-size="12.5" fill="#1f2328">88.0%</text>
+<text x="220" y="363" font-size="13" text-anchor="end" fill="#1f2328">Fetch</text>
+<path d="M232 352h419.5a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-419.5z" fill="#d9480f"/>
+<text x="663.5" y="363" font-size="12.5" fill="#1f2328">84.7%</text>
+<text x="220" y="389" font-size="13" text-anchor="end" fill="#1f2328">Web Animations</text>
+<path d="M232 378h414.4a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-414.4z" fill="#d9480f"/>
+<text x="658.4" y="389" font-size="12.5" fill="#1f2328">83.6%</text>
+<text x="220" y="415" font-size="13" text-anchor="end" fill="#1f2328">WebSocket</text>
+<path d="M232 404h411.9a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-411.9z" fill="#d9480f"/>
+<text x="655.9" y="415" font-size="12.5" fill="#1f2328">83.1%</text>
+<text x="220" y="441" font-size="13" text-anchor="end" fill="#1f2328">CSS transforms</text>
+<path d="M232 430h405.7a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-405.7z" fill="#d9480f"/>
+<text x="649.7" y="441" font-size="12.5" fill="#1f2328">81.9%</text>
+<text x="220" y="467" font-size="13" text-anchor="end" fill="#1f2328">CSS selectors</text>
+<path d="M232 456h394.0a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-394.0z" fill="#d9480f"/>
+<text x="638.0" y="467" font-size="12.5" fill="#1f2328">79.6%</text>
+<text x="220" y="493" font-size="13" text-anchor="end" fill="#1f2328">JavaScript: built-ins</text>
+<path d="M232 482h392.5a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-392.5z" fill="#d9480f"/>
+<text x="636.5" y="493" font-size="12.5" fill="#1f2328">79.2%</text>
+<text x="220" y="519" font-size="13" text-anchor="end" fill="#1f2328">HTML semantics and forms</text>
+<path d="M232 508h328.5a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-328.5z" fill="#d9480f"/>
+<text x="572.5" y="519" font-size="12.5" fill="#1f2328">66.4%</text>
+<text x="220" y="545" font-size="13" text-anchor="end" fill="#1f2328">Canvas 2D</text>
+<path d="M232 534h324.0a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-324.0z" fill="#d9480f"/>
+<text x="568.0" y="545" font-size="12.5" fill="#1f2328">65.5%</text>
+<text x="220" y="571" font-size="13" text-anchor="end" fill="#1f2328">Custom elements</text>
+<path d="M232 560h306.4a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-306.4z" fill="#d9480f"/>
+<text x="550.4" y="571" font-size="12.5" fill="#1f2328">62.0%</text>
+<text x="220" y="597" font-size="13" text-anchor="end" fill="#1f2328">CSS flexbox</text>
+<path d="M232 586h260.0a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-260.0z" fill="#d9480f"/>
+<text x="504.0" y="597" font-size="12.5" fill="#1f2328">52.8%</text>
+<text x="220" y="623" font-size="13" text-anchor="end" fill="#1f2328">CSS color</text>
+<path d="M232 612h226.2a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-226.2z" fill="#d9480f"/>
+<text x="470.2" y="623" font-size="12.5" fill="#1f2328">46.0%</text>
+<text x="220" y="649" font-size="13" text-anchor="end" fill="#1f2328">CSS grid</text>
+<path d="M232 638h185.9a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-185.9z" fill="#d9480f"/>
+<text x="429.9" y="649" font-size="12.5" fill="#1f2328">37.9%</text>
+<text x="220" y="675" font-size="13" text-anchor="end" fill="#1f2328">Navigation and windows</text>
+<path d="M232 664h180.8a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-180.8z" fill="#d9480f"/>
+<text x="424.8" y="675" font-size="12.5" fill="#1f2328">36.9%</text>
+<text x="220" y="701" font-size="13" text-anchor="end" fill="#1f2328">Shadow DOM</text>
+<path d="M232 690h125.0a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-125.0z" fill="#d9480f"/>
+<text x="369.0" y="701" font-size="12.5" fill="#1f2328">25.7%</text>
 </svg>

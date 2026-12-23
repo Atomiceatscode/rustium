@@ -36,6 +36,10 @@ pub enum Kind {
     Worker(u32),
     /// A new connection to a shared worker, by its port.
     Connect(u64),
+    /// News of a player of sound or video, by its number.
+    Media(u32),
+    /// News of the databases that a page uses.
+    Idb,
     /// Nothing but a reason to look around.
     Wake,
 }
@@ -56,6 +60,8 @@ pub enum Payload {
     Font(Vec<u8>),
     Socket(SocketEvent),
     Worker(crate::worker::WorkerEvent),
+    /// News in a form that the boot code reads.
+    News(Vec<crate::post::Item>),
     Nothing,
 }
 
@@ -140,7 +146,7 @@ fn run(client: &Client, job: &Job, ready: Option<Result<Response, String>>) -> R
         None => client.fetch(&job.url, &job.request).map_err(|e| e.to_string())?,
     };
     match job.kind {
-        Kind::Document | Kind::Fetch(_) | Kind::Socket(_) | Kind::Mail(_) | Kind::Worker(_) | Kind::Connect(_) | Kind::Wake => Ok(Payload::Response(r)),
+        Kind::Document | Kind::Fetch(_) | Kind::Socket(_) | Kind::Mail(_) | Kind::Worker(_) | Kind::Connect(_) | Kind::Media(_) | Kind::Idb | Kind::Wake => Ok(Payload::Response(r)),
         _ if r.status >= 400 => Err(format!("HTTP status {}", r.status)),
         Kind::Sheet(_) | Kind::Script(_) | Kind::Preload(_) | Kind::External(_) => Ok(Payload::Response(r)),
         Kind::Font(_) => {

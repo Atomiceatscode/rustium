@@ -185,7 +185,7 @@ impl Default for Units {
 }
 
 impl Units {
-    fn to_px(self, v: f32, unit: &str) -> Option<f32> {
+    pub(crate) fn to_px(self, v: f32, unit: &str) -> Option<f32> {
         let vp = self.viewport;
         if unit.starts_with("cq") {
             let (w, h) = (vp.container.0.unwrap_or(vp.width), vp.container.1.unwrap_or(vp.height));

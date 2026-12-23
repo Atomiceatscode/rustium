@@ -333,7 +333,7 @@ const CACHE_MODES = ['default', 'no-store', 'reload', 'no-cache', 'force-cache',
 /** One request with the rules that keep the data of other sites private.
  * Calls back with an error, or type, status, url, headers, and bytes. With
  * `live` there can be a stream in place of the bytes. */
-function load({ sync = false, parts, method, headers, body, mode = 'cors', credentials = 'same-origin', redirect = 'follow', cache = 'default', background = true, live = false }, done) {
+function load({ sync = false, parts, method, headers, body, mode = 'cors', credentials = 'same-origin', redirect = 'follow', cache = 'default', background = true, live = false, media = false }, done) {
   let id = 0, stopped = false, feed = null;
   const fail = (why) => { if (!stopped) done(why ?? 'Failed to fetch'); };
   const self = origin(), later = sync ? (f) => f() : queueMicrotask;
@@ -353,7 +353,7 @@ function load({ sync = false, parts, method, headers, body, mode = 'cors', crede
     extra.push(['sec-fetch-dest', 'empty'], ['sec-fetch-mode', mode], ['sec-fetch-site', cross ? 'cross-site' : 'same-origin']);
     const allowed = (h) => { const o = h.get('access-control-allow-origin'); return o === self || o === '*' && !cookies ? !cookies || h.get('access-control-allow-credentials') === 'true' : false; };
     const go = () => {
-      id = request(parts[HREF], method, [...list, ...extra].flat(), body, (cookies ? 0 : 1) | 2 | (live && mode !== 'no-cors' ? 8 : 0) | CACHE_MODES.indexOf(cache) << 4, (err, status, url, pairs, buffer, more) => {
+      id = request(parts[HREF], method, [...list, ...extra].flat(), body, (cookies ? 0 : 1) | 2 | (live && (media || mode !== 'no-cors') ? 8 : 0) | CACHE_MODES.indexOf(cache) << 4, (err, status, url, pairs, buffer, more) => {
         if (stopped) return;
         if (feed) return feed(err, status);
         if (err) return fail(err);
@@ -376,6 +376,8 @@ function load({ sync = false, parts, method, headers, body, mode = 'cors', crede
           return step(next, get ? 'GET' : method, get ? null : body, hops + 1, cross && next[ORIGIN] !== parts[ORIGIN]);
         }
         const bytes = more ? null : new Uint8Array(buffer);
+        // Pages do not get to see this, whatever site it is from.
+        if (media) return done(null, { status, bytes, feed: more ? (f) => { feed = f; } : null });
         const stream = more ? streams.createBytes({ cancel() { stopped = true; N.abort(id); return streams.nothing(); } }) : null;
         if (stream) feed = (err, buffer) => {
           const c = stream.controller;

@@ -3,6 +3,7 @@
 
 use super::classes as c;
 use super::*;
+use crate::core::Dirty;
 use rustium_css::cssom::{self, Block, Used};
 use rustium_css::style::{Display, Position};
 use rustium_css::{ComputedStyle, PseudoElement, Size};
@@ -395,6 +396,42 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let t = rustium_css::tokenizer::tokenize(&text(vm, args, 0)?);
             let vp = core(vm).viewport;
             Ok(Value::Bool(rustium_css::media::matches(&t, &vp)))
+        }),
+        // The state and the text of every `@font-face` rule in use.
+        M::Fn("fontFaces", 0, |vm, _, _| {
+            let core = core(vm);
+            core.restyle();
+            let list = core.web_fonts.list(&core.env.fonts.borrow());
+            let mut out = Vec::new();
+            for (state, t) in list {
+                out.push(Value::Num(state as f64));
+                out.push(string(vm, &*t)?);
+            }
+            Ok(Value::Obj(vm.new_array(out)))
+        }),
+        M::Fn("hasLocalFont", 1, |vm, _, args| {
+            let name = text(vm, args, 0)?;
+            Ok(Value::Bool(core(vm).env.fonts.borrow().has_local(&name)))
+        }),
+        M::Fn("isFont", 1, |vm, _, args| {
+            let bytes = vm.view_bytes(arg(args, 0)).unwrap_or_default();
+            Ok(Value::Bool(rustium_layout::woff::unpack(&bytes).is_some()))
+        }),
+        M::Fn("loadFace", 1, |vm, _, args| {
+            let i = number(vm, args, 0)? as usize;
+            let core = core(vm);
+            core.web_fonts.want(i);
+            core.collect_fonts(false);
+            core.mark(Dirty::Layout);
+            Ok(Value::Undefined)
+        }),
+        M::Fn("facesFor", 4, |vm, _, args| {
+            let (families, weight) = (text(vm, args, 0)?, number(vm, args, 1)? as u16);
+            let (italic, t) = (vm.truthy(arg(args, 2)), text(vm, args, 3)?);
+            let core = core(vm);
+            core.restyle();
+            let list = core.web_fonts.matching(&families, weight, italic, &t);
+            Ok(Value::Obj(vm.new_array(list.into_iter().map(|i| Value::Num(i as f64)).collect())))
         }),
         M::Fn("containerConditions", 1, |vm, _, args| {
             let prelude = text(vm, args, 0)?;

@@ -1,0 +1,493 @@
+//! Playing: the clock, and the threads that decode ahead of it.
+
+use crate::buffer::{Buffer, Ranges};
+use crate::system::{self, Decoder, Speaker};
+use crate::{Packet, Track};
+use rustium_paint::Bitmap;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Something decoded.
+pub enum Decoded {
+    Video { pts: f64, duration: f64, bitmap: Bitmap },
+    /// Samples of all channels in turn.
+    Audio { pts: f64, rate: u32, channels: u16, samples: Vec<f32> },
+}
+
+/// A picture to be shown, with its number.
+#[derive(Clone)]
+pub struct Frame {
+    pub number: u64,
+    pub pts: f64,
+    pub bitmap: Arc<Bitmap>,
+}
+
+/// Plays what is put into its buffers. Its threads end when it is dropped.
+pub struct Player {
+    shared: Arc<Shared>,
+}
+struct Shared {
+    state: Mutex<State>,
+    changed: Condvar,
+    /// Called on another thread when there is a new picture.
+    tell: Box<dyn Fn() + Send + Sync>,
+    told: AtomicBool,
+}
+#[derive(Default)]
+struct State {
+    /// Sound and pictures.
+    audio: Buffer,
+    video: Buffer,
+    /// Whether everything is there that will come.
+    complete: bool,
+    quit: bool,
+    playing: bool,
+    rate: f64,
+    volume: f32,
+    /// The clock: where it was, and since when it runs.
+    base: f64,
+    since: Option<Instant>,
+    /// Up to where the clock may run without missing something.
+    limit: f64,
+    /// Counts the jumps, after which decoders start anew.
+    jumps: u64,
+    frame: Option<Frame>,
+    frames: u64,
+    dropped: u64,
+    /// Which threads have been started.
+    has: [bool; 2],
+    failed: bool,
+}
+
+impl State {
+    fn now(&mut self) -> f64 {
+        let Some(s) = self.since else { return self.base };
+        let t = self.base + s.elapsed().as_secs_f64() * self.rate;
+        if t >= self.limit {
+            // Waits for more, or has come to the end.
+            (self.base, self.since) = (self.limit, None);
+            return self.base;
+        }
+        t
+    }
+    fn set_clock(&mut self, t: f64) {
+        self.base = t;
+        if self.since.is_some() {
+            self.since = Some(Instant::now());
+        }
+    }
+    /// Starts or stops the clock after something has changed.
+    fn adjust(&mut self) {
+        let t = self.now();
+        self.base = t;
+        let ends = [&self.audio, &self.video].into_iter().filter(|b| !b.is_empty()).map(|b| match b.end_after(t) {
+            Some(e) => e,
+            None => t,
+        });
+        let (mut low, mut high) = (f64::INFINITY, t);
+        for e in ends {
+            (low, high) = (low.min(e), high.max(e));
+        }
+        // At the end one stream may be shorter than the other.
+        self.limit = if self.complete { high.max(self.last()) } else if low.is_finite() { low } else { t };
+        self.since = (self.playing && self.rate > 0.0 && self.limit > t).then(Instant::now);
+    }
+    /// The end of the last thing there.
+    fn last(&self) -> f64 {
+        let end = |b: &Buffer| b.ranges().last().map_or(0.0, |r| r.1);
+        end(&self.audio).max(end(&self.video))
+    }
+    fn buffer(&mut self, video: bool) -> &mut Buffer {
+        if video { &mut self.video } else { &mut self.audio }
+    }
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn wait<'a>(&self, g: MutexGuard<'a, State>, most: f64) -> MutexGuard<'a, State> {
+        let most = Duration::from_secs_f64(most.clamp(0.001, 0.5));
+        self.changed.wait_timeout(g, most).unwrap_or_else(|e| e.into_inner()).0
+    }
+}
+
+impl Player {
+    pub fn new(tell: impl Fn() + Send + Sync + 'static) -> Player {
+        let state = State { rate: 1.0, volume: 1.0, ..State::default() };
+        let shared = Shared { state: Mutex::new(state), changed: Condvar::new(), tell: Box::new(tell), told: AtomicBool::new(false) };
+        Player { shared: Arc::new(shared) }
+    }
+
+    fn change<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
+        let mut s = self.shared.lock();
+        let r = f(&mut s);
+        s.adjust();
+        drop(s);
+        self.shared.changed.notify_all();
+        r
+    }
+
+    /// Adds packets; `fresh` if they do not continue the last ones.
+    pub fn add(&self, packets: Vec<Packet>, fresh: bool) {
+        let mut wanted = [false; 2];
+        self.change(|s| {
+            if fresh {
+                s.audio.begin_group();
+                s.video.begin_group();
+            }
+            for p in packets {
+                let video = p.track.is_video();
+                wanted[video as usize] |= !std::mem::replace(&mut s.has[video as usize], true);
+                s.buffer(video).insert(p);
+            }
+        });
+        for video in [false, true] {
+            if wanted[video as usize] {
+                let shared = self.shared.clone();
+                let work = move || if video { show(&shared) } else { sound(&shared) };
+                let name = if video { "video" } else { "audio" };
+                if thread::Builder::new().name(name.into()).spawn(work).is_err() {
+                    self.shared.lock().failed = true;
+                }
+            }
+        }
+    }
+    pub fn remove(&self, video: bool, from: f64, to: f64) {
+        self.change(|s| s.buffer(video).remove(from, to));
+    }
+    /// Says whether all has come that will.
+    pub fn complete(&self, yes: bool) {
+        self.change(|s| s.complete = yes);
+    }
+    pub fn play(&self, yes: bool) {
+        self.change(|s| s.playing = yes);
+    }
+    pub fn seek(&self, t: f64) {
+        self.change(|s| {
+            (s.base, s.since) = (t, None);
+            s.jumps += 1;
+        });
+    }
+    pub fn set_rate(&self, rate: f64) {
+        self.change(|s| {
+            // What has passed counts at the old rate.
+            let t = s.now();
+            s.set_clock(t);
+            s.rate = rate;
+        });
+    }
+    pub fn set_volume(&self, v: f32) {
+        self.shared.lock().volume = v;
+    }
+
+    pub fn time(&self) -> f64 {
+        self.shared.lock().now()
+    }
+    /// Whether time passes.
+    pub fn is_running(&self) -> bool {
+        let mut s = self.shared.lock();
+        s.now();
+        s.since.is_some()
+    }
+    pub fn failed(&self) -> bool {
+        self.shared.lock().failed
+    }
+    pub fn ranges(&self, video: bool) -> Ranges {
+        self.shared.lock().buffer(video).ranges()
+    }
+    /// When the last frame that is there is shown.
+    pub fn last(&self, video: bool) -> Option<f64> {
+        self.shared.lock().buffer(video).last()
+    }
+    pub fn bytes(&self, video: bool) -> usize {
+        self.shared.lock().buffer(video).bytes
+    }
+    /// The picture for now, if it is another one than number `seen`.
+    pub fn frame(&self, seen: u64) -> Option<Frame> {
+        self.shared.told.store(false, Ordering::Relaxed);
+        self.shared.lock().frame.clone().filter(|f| f.number != seen)
+    }
+    /// How many pictures were shown, and how many came too late.
+    pub fn counts(&self) -> (u64, u64) {
+        let s = self.shared.lock();
+        (s.frames, s.dropped)
+    }
+}
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.shared.lock().quit = true;
+        self.shared.changed.notify_all();
+    }
+}
+
+/// Decodes one stream from where the clock is.
+struct Stream {
+    video: bool,
+    decoder: Option<(Arc<Track>, Decoder)>,
+    /// The next packet, by its decoding time.
+    at: i64,
+    jump: u64,
+    /// Whether the decoder has given everything back at the end.
+    drained: bool,
+    /// Where the stream was entered.
+    target: f64,
+}
+
+enum Step {
+    Got(Vec<Decoded>),
+    /// Nothing there to decode.
+    Empty,
+    Broken,
+}
+
+impl Stream {
+    fn new(video: bool) -> Stream {
+        Stream { video, decoder: None, at: i64::MIN, jump: u64::MAX, drained: false, target: 0.0 }
+    }
+
+    /// Follows a jump of the clock. Whether there was one.
+    fn follow(&mut self, s: &mut State) -> bool {
+        if self.jump == s.jumps {
+            return false;
+        }
+        let t = s.base;
+        let Some(at) = s.buffer(self.video).start_for(t).filter(|_| s.buffer(self.video).end_after(t).is_some()) else {
+            // Not there yet; it is looked for again.
+            return false;
+        };
+        (self.jump, self.at, self.target, self.drained) = (s.jumps, at, t, false);
+        if let Some((_, d)) = &mut self.decoder {
+            d.flush();
+        }
+        true
+    }
+
+    fn next(&mut self, s: &mut State) -> Option<Packet> {
+        if self.jump != s.jumps {
+            return None;
+        }
+        let (t, p) = s.buffer(self.video).from(self.at)?;
+        self.at = t + 1;
+        Some(p.clone())
+    }
+
+    /// Decodes one packet, without holding up the others.
+    fn step(&mut self, p: Option<Packet>, complete: bool) -> Step {
+        let Some(p) = p else {
+            if !complete || self.drained {
+                return Step::Empty;
+            }
+            self.drained = true;
+            return match &mut self.decoder {
+                Some((_, d)) => Step::Got(d.drain()),
+                None => Step::Empty,
+            };
+        };
+        self.drained = false;
+        let mut out = Vec::new();
+        if self.decoder.as_ref().is_none_or(|(t, _)| !Arc::ptr_eq(t, &p.track)) {
+            if let Some((_, mut old)) = self.decoder.take() {
+                out = old.drain();
+            }
+            match Decoder::new(&p.track) {
+                Some(d) => self.decoder = Some((p.track.clone(), d)),
+                None => return Step::Broken,
+            }
+        }
+        if let Some((_, d)) = &mut self.decoder {
+            d.push(&p, &mut out);
+        }
+        Step::Got(out)
+    }
+}
+
+/// How many pictures are kept ready.
+const AHEAD: usize = 4;
+
+/// The thread for pictures.
+fn show(shared: &Shared) {
+    let _system = system::enter();
+    let mut stream = Stream::new(true);
+    let mut ready: VecDeque<(f64, f64, Arc<Bitmap>)> = VecDeque::new();
+    // After a jump, the first picture is shown at once.
+    let mut first = true;
+    let mut s = shared.lock();
+    loop {
+        if s.quit {
+            return;
+        }
+        if stream.follow(&mut s) {
+            ready.clear();
+            first = true;
+        }
+        let now = s.now();
+        // Pictures whose time is over are never seen.
+        while ready.get(1).is_some_and(|f| f.0 <= now) {
+            ready.pop_front();
+            s.dropped += 1;
+        }
+        let due = ready.front().is_some_and(|f| f.0 <= now + 0.002) || first && !ready.is_empty();
+        if due {
+            if let Some((pts, _, bitmap)) = ready.pop_front() {
+                first = false;
+                s.frames += 1;
+                s.frame = Some(Frame { number: s.frames, pts, bitmap });
+                drop(s);
+                // Once is enough until somebody has looked.
+                if !shared.told.swap(true, Ordering::Relaxed) {
+                    (shared.tell)();
+                }
+                s = shared.lock();
+            }
+            continue;
+        }
+        let wait = match ready.front() {
+            Some(f) if s.since.is_some() => (f.0 - now) / s.rate.max(0.01),
+            _ => 0.5,
+        };
+        if ready.len() >= AHEAD {
+            s = shared.wait(s, wait);
+            continue;
+        }
+        let (packet, complete) = (stream.next(&mut s), s.complete);
+        drop(s);
+        match stream.step(packet, complete) {
+            Step::Got(list) => {
+                for d in list {
+                    if let Decoded::Video { pts, duration, bitmap } = d {
+                        if pts + duration > stream.target + 0.0005 {
+                            let at = ready.iter().position(|f| f.0 > pts).unwrap_or(ready.len());
+                            ready.insert(at, (pts, duration, Arc::new(bitmap)));
+                        }
+                    }
+                }
+                s = shared.lock();
+            }
+            Step::Empty => {
+                s = shared.lock();
+                if !s.quit && stream.jump == s.jumps || s.video.end_after(s.base).is_none() {
+                    s = shared.wait(s, wait);
+                }
+            }
+            Step::Broken => {
+                shared.lock().failed = true;
+                (shared.tell)();
+                return;
+            }
+        }
+    }
+}
+
+/// The thread for sound, which also keeps the clock right.
+fn sound(shared: &Shared) {
+    let _system = system::enter();
+    let mut stream = Stream::new(false);
+    let mut speaker: Option<Speaker> = None;
+    // Decoded samples, and the time of the first of them.
+    let mut ready: VecDeque<f32> = VecDeque::new();
+    let (mut from, mut rate, mut channels) = (0.0, 48000, 2u16);
+    // Without a device, pictures go on by the clock of the system.
+    let mut mute = false;
+    let mut s = shared.lock();
+    loop {
+        if s.quit {
+            return;
+        }
+        if stream.follow(&mut s) {
+            ready.clear();
+            from = stream.target;
+            if let Some(p) = &mut speaker {
+                p.stop(true);
+            }
+        }
+        let now = s.now();
+        let (speed, volume) = (s.rate, s.volume);
+        let running = s.since.is_some();
+        let held = ready.len() as f64 / (rate as f64 * channels as f64);
+        // A second is enough ahead.
+        if held < 1.0 && !mute {
+            let (packet, complete) = (stream.next(&mut s), s.complete);
+            drop(s);
+            match stream.step(packet, complete) {
+                Step::Got(list) => {
+                    for d in list {
+                        let Decoded::Audio { pts, rate: r, channels: c, samples } = d else { continue };
+                        if (r, c) != (rate, channels) || speaker.is_none() {
+                            ready.clear();
+                            (rate, channels) = (r, c);
+                            speaker = if crate::is_silent() { None } else { Speaker::open(rate, channels) };
+                            mute = speaker.is_none();
+                        }
+                        let per = channels as usize;
+                        let step = rate as f64 * per as f64;
+                        let mut skip = 0;
+                        if ready.is_empty() {
+                            // Begins exactly where it was asked to.
+                            let late = ((from.max(stream.target) - pts) * rate as f64).round();
+                            skip = (late.max(0.0) as usize * per).min(samples.len());
+                            from = pts + skip as f64 / step;
+                        } else {
+                            // Gaps in the stream are silent.
+                            let gap = pts - (from + ready.len() as f64 / step);
+                            if gap > 0.02 {
+                                let n = (gap.min(2.0) * rate as f64) as usize * per;
+                                ready.extend(std::iter::repeat_n(0.0, n));
+                            }
+                        }
+                        ready.extend(&samples[skip..]);
+                    }
+                    s = shared.lock();
+                    if held < 0.2 {
+                        continue;
+                    }
+                }
+                Step::Empty => s = shared.lock(),
+                Step::Broken => {
+                    shared.lock().failed = true;
+                    (shared.tell)();
+                    return;
+                }
+            }
+            if s.quit || stream.jump != s.jumps {
+                if !s.quit && s.audio.end_after(s.base).is_none() {
+                    s = shared.wait(s, 0.1);
+                }
+                continue;
+            }
+        }
+        let Some(p) = &mut speaker else {
+            s = shared.wait(s, 0.1);
+            continue;
+        };
+        if !running {
+            p.stop(false);
+            s = shared.wait(s, 0.2);
+            continue;
+        }
+        drop(s);
+        // What is in the device already is heard first.
+        let heard = from - p.queued() * speed;
+        let off = heard - now;
+        let per = channels as usize;
+        if off < -0.08 {
+            // Too late: leaves something out.
+            let n = ((-off * rate as f64) as usize * per).min(ready.len());
+            ready.drain(..n);
+            from += n as f64 / (rate as f64 * per as f64);
+        }
+        let used = p.play(&mut ready, volume, speed, off.max(0.0));
+        from += used as f64 / (rate as f64 * per as f64);
+        s = shared.lock();
+        // Small differences between the two clocks add up.
+        let now = s.now();
+        let heard = from - p.queued() * speed;
+        if s.since.is_some() && stream.jump == s.jumps && (0.02..0.08).contains(&(heard - now).abs()) {
+            s.set_clock(heard.max(0.0));
+        }
+        s = shared.wait(s, 0.01);
+    }
+}

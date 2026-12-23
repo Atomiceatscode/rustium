@@ -409,6 +409,8 @@ pub struct TextStyle {
     /// Thumb and track.
     pub scrollbar_color: Option<(Color, Color)>,
     pub vars: Rc<crate::fast::Vars>,
+    /// The types of custom properties, the same for a whole document.
+    pub registry: Rc<crate::register::Registry>,
     /// Properties that inherit and have no field here.
     pub raw: crate::raw::Raw,
 }
@@ -703,6 +705,7 @@ impl Default for TextStyle {
             accent_color: None,
             scrollbar_color: None,
             vars: Rc::default(),
+            registry: Rc::default(),
             raw: Rc::default(),
         }
     }

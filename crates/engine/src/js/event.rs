@@ -65,6 +65,8 @@ pub(crate) struct EventData {
     dispatching: Cell<bool>,
     time: Cell<f64>,
     path: RefCell<Vec<Step>>,
+    /// Where the event goes, for targets that are not in the document.
+    route: RefCell<Vec<ObjId>>,
     /// Values of the members that subclasses add, in the order of their
     /// tables.
     pub fields: RefCell<Vec<Value>>,
@@ -84,6 +86,7 @@ impl HostData for EventData {
         f(self.target.get());
         f(self.current.get());
         self.fields.borrow().iter().for_each(|&v| f(v));
+        self.route.borrow().iter().for_each(|&o| f(Value::Obj(o)));
         for s in self.path.borrow().iter() {
             for t in [Some(s.at), s.target].into_iter().flatten() {
                 if let Target::Object(o) = t {
@@ -114,6 +117,7 @@ impl EventData {
             dispatching: Cell::new(false),
             time: Cell::new(window::now(vm)),
             path: RefCell::default(),
+            route: RefCell::default(),
             fields: RefCell::default(),
         }
     }
@@ -481,6 +485,17 @@ pub(crate) fn fire_simple(vm: &mut Vm, t: Target, kind: &str, bubbles: bool, can
     r
 }
 
+/// Dispatches an event of the browser to the first of some objects, of which
+/// each is the parent of the one before.
+pub(crate) fn fire_along(vm: &mut Vm, e: ObjId, route: &[ObjId]) -> bool {
+    let (Ok(d), Some(&first)) = (data(vm, Value::Obj(e)), route.first()) else { return true };
+    d.trusted.set(true);
+    *d.route.borrow_mut() = route.to_vec();
+    let r = fire(vm, Target::Object(first), e);
+    d.route.borrow_mut().clear();
+    r
+}
+
 /// Dispatches an event. Returns false if it was cancelled.
 pub(crate) fn fire(vm: &mut Vm, t: Target, e: ObjId) -> bool {
     vm.keep(Value::Obj(e));
@@ -535,6 +550,11 @@ pub(crate) fn retarget(core: &Core, mut n: NodeId, from: Option<NodeId>) -> Node
 
 fn path(vm: &mut Vm, t: Target, d: &EventData, kind: &Str) -> Vec<Step> {
     let related = d.related.get();
+    let route = d.route.borrow();
+    if !route.is_empty() {
+        let step = |(i, &o): (usize, &ObjId)| Step { at: Target::Object(o), target: (i == 0).then_some(t), related };
+        return route.iter().enumerate().map(step).collect();
+    }
     let Target::Node(start) = t else { return vec![Step { at: t, target: Some(t), related }] };
     let core = core(vm);
     let mut out = vec![Step { at: t, target: Some(t), related: related.map(|r| retarget(core, r, Some(start))) }];
@@ -625,9 +645,13 @@ fn run_listener(vm: &mut Vm, f: Value, this: Value, e: ObjId) {
             Ok(h) if vm.is_callable(h) => drop(callback(vm, h, f, &[Value::Obj(e)])),
             Ok(_) => {
                 let e = vm.type_error("Failed to execute 'handleEvent' on 'EventListener': The provided callback is not callable.");
+                js(vm).thrown += 1;
                 report(vm, e);
             }
-            Err(e) => report(vm, e),
+            Err(e) => {
+                js(vm).thrown += 1;
+                report(vm, e);
+            }
         }
     }
     vm.release(mark);

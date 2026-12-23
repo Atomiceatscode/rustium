@@ -4,15 +4,13 @@ The goal is to do everything Chromium does. That is a very large goal, so the or
 
 ## Next
 
-- [ ] Audio and video
-- [ ] IndexedDB
 - [ ] Less memory and faster layout on large pages
 - [ ] Popup windows and complete session history
 - [ ] Multi-column layout
 
 ## Then
 
-- [ ] `@starting-style`, `@scope`, `@property`
+- [ ] `@starting-style`, `@scope`
 - [ ] Right-to-left text
 - [ ] SMIL animations
 - [ ] Colour emoji
@@ -47,5 +45,8 @@ The goal is to do everything Chromium does. That is a very large goal, so the or
 - [x] Every encoding of the Encoding standard
 - [x] HTTP/2 and a cache in memory
 - [x] A runner for reftests
+- [x] Audio and video, with media source extensions
+- [x] IndexedDB, in memory
+- [x] CSS font loading and `@property`
 - [x] Fetch, XMLHttpRequest, WebSocket, CORS
 - [x] Web workers, shared workers, transferable objects

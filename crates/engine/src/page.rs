@@ -1,7 +1,7 @@
 //! Pages as the browser sees them.
 
 use crate::core::{is_xml, Core, Env, Markup, Task};
-use crate::fetcher::{Kind, LoadId, Reply};
+use crate::fetcher::{Kind, LoadId, Payload, Reply};
 use crate::interact::{self, Key, Modifiers};
 use crate::{js, script};
 use rustium_css::style::Cursor;
@@ -363,6 +363,12 @@ pub(crate) fn deliver(vm: &mut Vm, reply: Reply) {
         Kind::Socket(id) => js::socket_event(vm, id, reply.result),
         Kind::Mail(id) => js::mail(vm, id),
         Kind::Worker(id) => js::worker_event(vm, id, reply.result),
+        Kind::Media(id) => js::media_news(vm, id),
+        Kind::Idb => {
+            if let Ok(Payload::News(items)) = reply.result {
+                js::idb_news(vm, items);
+            }
+        }
         Kind::Script(id) => script::received(vm, id, reply.result),
         _ => js::core(vm).receive(reply),
     }

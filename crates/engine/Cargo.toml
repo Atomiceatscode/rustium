@@ -15,6 +15,7 @@ rustium-js.workspace = true
 rustium-layout.workspace = true
 rustium-paint.workspace = true
 rustium-net.workspace = true
+rustium-media.workspace = true
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 aws-lc-sys = "0.48"
 encoding_rs = "0.8"

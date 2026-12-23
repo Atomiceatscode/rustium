@@ -53,7 +53,11 @@
     {"area": "CSSOM", "passed": 2664, "total": 4442, "source": "css/cssom"},
     {"area": "CSSOM View", "passed": 1406, "total": 2662, "source": "css/cssom-view"},
     {"area": "CSS pseudo-elements", "passed": 286, "total": 808, "source": "css/css-pseudo"},
-    {"area": "CSS custom properties", "passed": 377, "total": 594, "source": "css/css-variables"},
+    {"area": "CSS custom properties", "passed": 390, "total": 594, "source": "css/css-variables"},
+    {"area": "CSS font loading", "passed": 117, "total": 190, "source": "css/css-font-loading"},
+    {"area": "CSS properties and values", "passed": 603, "total": 1034, "source": "css/css-properties-values-api"},
+    {"area": "IndexedDB", "passed": 1577, "total": 1599, "chart": true, "source": "IndexedDB"},
+    {"area": "Media source extensions", "passed": 346, "total": 578, "source": "media-source"},
     {"area": "CSS containment", "passed": 337, "total": 527, "source": "css/css-contain"}
   ]
 }

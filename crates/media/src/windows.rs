@@ -1,0 +1,607 @@
+//! Decoders and sound output of Windows: Media Foundation transforms and
+//! WASAPI. All calls into the system are in this file.
+
+use crate::player::Decoded;
+use crate::{Codec, Packet, Shape, Track};
+use rustium_paint::Bitmap;
+use std::collections::{HashMap, VecDeque};
+use std::mem::ManuallyDrop;
+use std::sync::Mutex;
+use windows::core::{Result, GUID};
+use windows::Win32::Media::Audio::*;
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED};
+
+/// What a thread needs while it uses the system.
+pub struct Entered {
+    com: bool,
+    media: bool,
+}
+pub fn enter() -> Entered {
+    // SAFETY: each successful call is paired with its opposite in `drop`.
+    unsafe {
+        let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        Entered { com, media: MFStartup(MF_VERSION, MFSTARTUP_LITE).is_ok() }
+    }
+}
+impl Drop for Entered {
+    fn drop(&mut self) {
+        // SAFETY: see `enter`.
+        unsafe {
+            if self.media {
+                let _ = MFShutdown();
+            }
+            if self.com {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+fn subtype(c: Codec) -> Option<GUID> {
+    Some(match c {
+        Codec::H264 => MFVideoFormat_H264,
+        Codec::H265 => MFVideoFormat_HEVC,
+        Codec::Vp8 => MFVideoFormat_VP80,
+        Codec::Vp9 => MFVideoFormat_VP90,
+        Codec::Av1 => MFVideoFormat_AV1,
+        Codec::Aac => MFAudioFormat_AAC,
+        Codec::Mp3 => MFAudioFormat_MP3,
+        Codec::Opus => MFAudioFormat_Opus,
+        Codec::Flac => MFAudioFormat_FLAC,
+        Codec::Vorbis | Codec::Pcm(..) => return None,
+    })
+}
+fn is_video(c: Codec) -> bool {
+    matches!(c, Codec::H264 | Codec::H265 | Codec::Vp8 | Codec::Vp9 | Codec::Av1)
+}
+
+/// The decoders for a codec, best first.
+#[allow(non_snake_case)]
+fn find(c: Codec) -> Vec<IMFActivate> {
+    let Some(guidSubtype) = subtype(c) else { return Vec::new() };
+    let (category, guidMajorType) = match is_video(c) {
+        true => (MFT_CATEGORY_VIDEO_DECODER, MFMediaType_Video),
+        false => (MFT_CATEGORY_AUDIO_DECODER, MFMediaType_Audio),
+    };
+    let info = MFT_REGISTER_TYPE_INFO { guidMajorType, guidSubtype };
+    let flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER;
+    let (mut list, mut n) = (std::ptr::null_mut(), 0);
+    let mut out = Vec::new();
+    // SAFETY: the system hands over an array of `n` pointers, each of which
+    // is taken once, and which is freed afterwards.
+    unsafe {
+        if MFTEnumEx(category, flags, Some(&info), None, &mut list, &mut n).is_ok() && !list.is_null() {
+            out.extend((0..n as usize).filter_map(|i| list.add(i).read()));
+            CoTaskMemFree(Some(list as *const _));
+        }
+    }
+    out
+}
+
+/// Whether there is a decoder. Looking takes a while, so it is remembered.
+pub fn decodes(c: Codec) -> bool {
+    static KNOWN: Mutex<Option<HashMap<Codec, bool>>> = Mutex::new(None);
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let known = known.get_or_insert_default();
+    *known.entry(c).or_insert_with(|| {
+        let look = move || {
+            let _system = enter();
+            !find(c).is_empty()
+        };
+        // The thread of the page may have joined COM in another way.
+        matches!(c, Codec::Pcm(..)) || std::thread::spawn(look).join().unwrap_or(false)
+    })
+}
+
+pub struct Decoder(Inner);
+enum Inner {
+    Samples(Track),
+    Transform(Transform),
+}
+impl Decoder {
+    pub fn new(t: &Track) -> Option<Decoder> {
+        if let Codec::Pcm(..) = t.codec {
+            return Some(Decoder(Inner::Samples(t.clone())));
+        }
+        let made = find(t.codec).iter().find_map(|a| Transform::new(a, t).ok());
+        made.map(|t| Decoder(Inner::Transform(t)))
+    }
+    pub fn push(&mut self, p: &Packet, out: &mut Vec<Decoded>) {
+        match &mut self.0 {
+            Inner::Samples(t) => out.extend(crate::plain::decode(t, p)),
+            // A bad packet is left out; the next key frame helps.
+            Inner::Transform(t) => drop(t.push(p, out)),
+        }
+    }
+    pub fn drain(&mut self) -> Vec<Decoded> {
+        let mut out = Vec::new();
+        if let Inner::Transform(t) = &mut self.0 {
+            // SAFETY: a message without a parameter.
+            let _ = unsafe { t.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) };
+            let _ = t.pull(&mut out);
+        }
+        out
+    }
+    pub fn flush(&mut self) {
+        if let Inner::Transform(t) = &mut self.0 {
+            // SAFETY: a message without a parameter.
+            let _ = unsafe { t.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) };
+        }
+    }
+}
+
+struct Transform {
+    mft: IMFTransform,
+    video: bool,
+    /// For H.264 and H.265: how many bytes tell the length of a unit, and
+    /// the parameter sets that go before key frames.
+    units: Option<(usize, Vec<u8>)>,
+    output: Output,
+}
+#[derive(Clone, Copy, Default)]
+struct Output {
+    /// The size of the picture in memory, and the part to show.
+    width: usize,
+    height: usize,
+    stride: usize,
+    crop: (usize, usize, usize, usize),
+    matrix: Matrix,
+    rate: u32,
+    channels: u16,
+    float: bool,
+}
+
+impl Transform {
+    fn new(a: &IMFActivate, t: &Track) -> Result<Transform> {
+        // SAFETY: plain calls on objects that live long enough.
+        unsafe {
+            let mft: IMFTransform = a.ActivateObject()?;
+            let video = is_video(t.codec);
+            let input = MFCreateMediaType()?;
+            input.SetGUID(&MF_MT_MAJOR_TYPE, if video { &MFMediaType_Video } else { &MFMediaType_Audio })?;
+            input.SetGUID(&MF_MT_SUBTYPE, &subtype(t.codec).unwrap_or_default())?;
+            match t.shape {
+                Shape::Video { width, height } => {
+                    input.SetUINT64(&MF_MT_FRAME_SIZE, (width as u64) << 32 | height as u64)?;
+                    input.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_MixedInterlaceOrProgressive.0 as u32)?;
+                }
+                Shape::Audio { rate, channels } => {
+                    input.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate)?;
+                    input.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels as u32)?;
+                }
+            }
+            match t.codec {
+                Codec::Aac => {
+                    // HEAACWAVEINFO: raw frames, any profile, then the configuration.
+                    let mut data = vec![0u8, 0, 0xfe, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                    data.extend_from_slice(&t.config);
+                    input.SetBlob(&MF_MT_USER_DATA, &data)?;
+                    input.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?;
+                    input.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+                }
+                Codec::Opus => input.SetBlob(&MF_MT_USER_DATA, &opus_head(&t.config))?,
+                Codec::Flac if !t.config.is_empty() => input.SetBlob(&MF_MT_USER_DATA, &t.config)?,
+                _ => {}
+            }
+            mft.SetInputType(0, &input, 0)?;
+            let units = match t.codec {
+                Codec::H264 => avc_units(&t.config),
+                Codec::H265 => hevc_units(&t.config),
+                _ => None,
+            };
+            let mut out = Transform { mft, video, units, output: Output::default() };
+            out.choose_output()?;
+            let _ = out.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+            let _ = out.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+            Ok(out)
+        }
+    }
+
+    fn choose_output(&mut self) -> Result<()> {
+        // SAFETY: plain calls on objects that live long enough.
+        unsafe {
+            let mut found: Option<(IMFMediaType, GUID)> = None;
+            for i in 0.. {
+                let Ok(t) = self.mft.GetOutputAvailableType(0, i) else { break };
+                let kind = t.GetGUID(&MF_MT_SUBTYPE)?;
+                if kind == if self.video { MFVideoFormat_NV12 } else { MFAudioFormat_Float } {
+                    found = Some((t, kind));
+                    break;
+                }
+                let plain = !self.video && kind == MFAudioFormat_PCM && t.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE).unwrap_or(16) == 16;
+                if plain && found.is_none() {
+                    found = Some((t, kind));
+                }
+            }
+            let (t, kind) = found.ok_or(windows::core::Error::from(MF_E_NO_MORE_TYPES))?;
+            self.mft.SetOutputType(0, &t, 0)?;
+            let o = &mut self.output;
+            if !self.video {
+                (o.rate, o.channels) = (t.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?, t.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)? as u16);
+                o.float = kind == MFAudioFormat_Float;
+                return Ok(());
+            }
+            let size = t.GetUINT64(&MF_MT_FRAME_SIZE)?;
+            (o.width, o.height) = ((size >> 32) as usize, size as u32 as usize);
+            o.stride = t.GetUINT32(&MF_MT_DEFAULT_STRIDE).map_or(o.width, |s| (s as i32).unsigned_abs() as usize).max(o.width);
+            o.crop = (0, 0, o.width, o.height);
+            // MFVideoArea: two fixed-point offsets, then the size.
+            let mut area = [0u8; 16];
+            if t.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut area, None).is_ok() {
+                let short = |i: usize| i16::from_le_bytes([area[i], area[i + 1]]).max(0) as usize;
+                let long = |i: usize| i32::from_le_bytes([area[i], area[i + 1], area[i + 2], area[i + 3]]).max(0) as usize;
+                let (x, y, w, h) = (short(2), short(6), long(8), long(12));
+                if w > 0 && h > 0 && x + w <= o.width && y + h <= o.height {
+                    o.crop = (x, y, w, h);
+                }
+            }
+            let hd = match t.GetUINT32(&MF_MT_YUV_MATRIX).map(|m| MFVideoTransferMatrix(m as i32)) {
+                Ok(m) if m == MFVideoTransferMatrix_BT709 => true,
+                Ok(m) if m == MFVideoTransferMatrix_BT601 => false,
+                _ => o.crop.3 >= 720,
+            };
+            let full = t.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).is_ok_and(|r| r == MFNominalRange_0_255.0 as u32);
+            o.matrix = Matrix::new(hd, full);
+            Ok(())
+        }
+    }
+
+    fn push(&mut self, p: &Packet, out: &mut Vec<Decoded>) -> Result<()> {
+        let sample = match &self.units {
+            Some((n, sets)) => sample(&start_codes(&p.data, *n, if p.key { sets } else { &[] }), p)?,
+            None => sample(&p.data, p)?,
+        };
+        for _ in 0..3 {
+            // SAFETY: the sample was just made and has one buffer.
+            match unsafe { self.mft.ProcessInput(0, &sample, 0) } {
+                Err(e) if e.code() == MF_E_NOTACCEPTING => self.pull(out)?,
+                r => {
+                    r?;
+                    break;
+                }
+            }
+        }
+        self.pull(out)
+    }
+
+    /// Takes everything that is ready.
+    fn pull(&mut self, out: &mut Vec<Decoded>) -> Result<()> {
+        loop {
+            // SAFETY: the output has a sample with room for what was asked,
+            // unless the decoder makes its own; both are released once.
+            let sample = unsafe {
+                let info = self.mft.GetOutputStreamInfo(0)?;
+                let own = info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
+                let sample = if own { None } else { Some(empty(info.cbSize)?) };
+                let mut data = [MFT_OUTPUT_DATA_BUFFER { pSample: ManuallyDrop::new(sample), ..Default::default() }];
+                let mut status = 0;
+                let r = self.mft.ProcessOutput(0, &mut data, &mut status);
+                let sample = ManuallyDrop::take(&mut data[0].pSample);
+                drop(ManuallyDrop::take(&mut data[0].pEvents));
+                match r {
+                    Ok(()) => sample,
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
+                    Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                        self.choose_output()?;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            out.extend(sample.and_then(|s| self.unpack(&s).ok()).flatten());
+        }
+    }
+
+    fn unpack(&self, s: &IMFSample) -> Result<Option<Decoded>> {
+        // SAFETY: the bytes are only used while the buffer is locked.
+        unsafe {
+            let pts = s.GetSampleTime()? as f64 / 1e7;
+            let duration = s.GetSampleDuration().unwrap_or(0) as f64 / 1e7;
+            let buffer = s.ConvertToContiguousBuffer()?;
+            let (mut p, mut n) = (std::ptr::null_mut(), 0);
+            buffer.Lock(&mut p, None, Some(&mut n))?;
+            let bytes = if p.is_null() { &[][..] } else { std::slice::from_raw_parts(p, n as usize) };
+            let o = &self.output;
+            let r = if self.video {
+                picture(bytes, o).map(|bitmap| Decoded::Video { pts, duration, bitmap })
+            } else {
+                let samples: Vec<f32> = match o.float {
+                    true => bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect(),
+                    false => bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect(),
+                };
+                (!samples.is_empty()).then_some(Decoded::Audio { pts, rate: o.rate, channels: o.channels, samples })
+            };
+            let _ = buffer.Unlock();
+            Ok(r)
+        }
+    }
+}
+
+fn empty(size: u32) -> Result<IMFSample> {
+    // SAFETY: plain calls on objects that live long enough.
+    unsafe {
+        let sample = MFCreateSample()?;
+        sample.AddBuffer(&MFCreateMemoryBuffer(size.max(1))?)?;
+        Ok(sample)
+    }
+}
+fn sample(data: &[u8], p: &Packet) -> Result<IMFSample> {
+    // SAFETY: the buffer has room for `data`, and is unlocked before use.
+    unsafe {
+        let sample = empty(data.len() as u32)?;
+        let buffer = sample.GetBufferByIndex(0)?;
+        let mut to = std::ptr::null_mut();
+        buffer.Lock(&mut to, None, None)?;
+        std::ptr::copy_nonoverlapping(data.as_ptr(), to, data.len());
+        buffer.Unlock()?;
+        buffer.SetCurrentLength(data.len() as u32)?;
+        sample.SetSampleTime((p.pts * 1e7).round() as i64)?;
+        sample.SetSampleDuration((p.duration * 1e7).round() as i64)?;
+        if p.key {
+            sample.SetUINT32(&MFSampleExtension_CleanPoint, 1)?;
+        }
+        Ok(sample)
+    }
+}
+
+/// Turns the contents of a `dOps` box into an `OpusHead` (RFC 7845 §5.1),
+/// whose numbers are the other way around.
+fn opus_head(c: &[u8]) -> Vec<u8> {
+    let mut out = b"OpusHead\x01".to_vec();
+    if let [_, channels, a, b, c, d, e, f, g, h, rest @ ..] = c {
+        out.extend([channels, b, a, f, e, d, c, h, g]);
+        out.extend_from_slice(rest);
+    }
+    out
+}
+
+/// Reads the parameter sets out of an `avcC` box (ISO/IEC 14496-15 §5.3.3).
+fn avc_units(c: &[u8]) -> Option<(usize, Vec<u8>)> {
+    let size = (*c.get(4)? & 3) as usize + 1;
+    let mut out = Vec::new();
+    let mut at = 5;
+    for mask in [0x1f, 0xff] {
+        let n = *c.get(at)? & mask;
+        at += 1;
+        for _ in 0..n {
+            at = unit(c, at, &mut out)?;
+        }
+    }
+    Some((size, out))
+}
+/// The same for an `hvcC` box (§8.3.3).
+fn hevc_units(c: &[u8]) -> Option<(usize, Vec<u8>)> {
+    let size = (*c.get(21)? & 3) as usize + 1;
+    let mut out = Vec::new();
+    let mut at = 23;
+    for _ in 0..*c.get(22)? {
+        let n = u16::from_be_bytes([*c.get(at + 1)?, *c.get(at + 2)?]);
+        at += 3;
+        for _ in 0..n {
+            at = unit(c, at, &mut out)?;
+        }
+    }
+    Some((size, out))
+}
+/// Copies one unit behind its length, with a start code. Returns its end.
+fn unit(c: &[u8], at: usize, out: &mut Vec<u8>) -> Option<usize> {
+    let end = at + 2 + u16::from_be_bytes([*c.get(at)?, *c.get(at + 1)?]) as usize;
+    out.extend([0, 0, 0, 1]);
+    out.extend(c.get(at + 2..end)?);
+    Some(end)
+}
+/// Replaces the lengths in front of units by start codes.
+fn start_codes(mut b: &[u8], n: usize, sets: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(b.len() + sets.len() + 16);
+    out.extend_from_slice(sets);
+    while b.len() > n {
+        let len = b[..n].iter().fold(0usize, |a, &v| a << 8 | v as usize);
+        let end = n.saturating_add(len).min(b.len());
+        out.extend([0, 0, 0, 1]);
+        out.extend_from_slice(&b[n..end]);
+        b = &b[end..];
+    }
+    out
+}
+
+/// From YUV to RGB, in 1/8192.
+#[derive(Clone, Copy, Default)]
+struct Matrix {
+    black: i32,
+    y: i32,
+    rv: i32,
+    gu: i32,
+    gv: i32,
+    bu: i32,
+}
+impl Matrix {
+    fn new(hd: bool, full: bool) -> Matrix {
+        let (kr, kb): (f64, f64) = if hd { (0.2126, 0.0722) } else { (0.299, 0.114) };
+        let kg = 1.0 - kr - kb;
+        let (y, c) = if full { (1.0, 1.0) } else { (255.0 / 219.0, 255.0 / 224.0) };
+        let fix = |v: f64| (v * 8192.0).round() as i32;
+        Matrix {
+            black: if full { 0 } else { 16 },
+            y: fix(y),
+            rv: fix(2.0 * (1.0 - kr) * c),
+            gu: fix(2.0 * (1.0 - kb) * kb / kg * c),
+            gv: fix(2.0 * (1.0 - kr) * kr / kg * c),
+            bu: fix(2.0 * (1.0 - kb) * c),
+        }
+    }
+}
+
+/// Turns a picture in NV12 into one that can be drawn.
+fn picture(b: &[u8], o: &Output) -> Option<Bitmap> {
+    let (x0, y0, w, h) = o.crop;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    // The rows of colour follow all rows of brightness, padded ones too.
+    let rows = (b.len() * 2 / 3 / o.stride).max(o.height);
+    let (luma, chroma) = b.split_at_checked(o.stride * rows).or_else(|| b.split_at_checked(o.stride * o.height))?;
+    if luma.len() < o.stride * (y0 + h) || chroma.len() < o.stride * ((y0 + h).div_ceil(2) - 1) + o.width {
+        return None;
+    }
+    let m = o.matrix;
+    let mut pixels = vec![[0u8; 4]; w * h];
+    let convert = |first: usize, part: &mut [[u8; 4]]| {
+        for (i, row) in part.chunks_exact_mut(w).enumerate() {
+            let y = y0 + first + i;
+            let bright = &luma[y * o.stride + x0..][..w];
+            let colour = &chroma[y / 2 * o.stride + (x0 & !1)..];
+            for (px, (ys, uv)) in row.chunks_mut(2).zip(bright.chunks(2).zip(colour.chunks_exact(2))) {
+                let (u, v) = (uv[0] as i32 - 128, uv[1] as i32 - 128);
+                let (r, g, b) = (m.rv * v + 4096, 4096 - m.gu * u - m.gv * v, m.bu * u + 4096);
+                for (p, y) in px.iter_mut().zip(ys) {
+                    let l = (*y as i32 - m.black) * m.y;
+                    let c = |v: i32| ((l + v) >> 13).clamp(0, 255) as u8;
+                    *p = [c(r), c(g), c(b), 255];
+                }
+            }
+        }
+    };
+    // Large pictures are shared out between a few threads.
+    let parts = if w * h > 600_000 { 4 } else { 1 };
+    let each = h.div_ceil(parts).next_multiple_of(2);
+    std::thread::scope(|s| {
+        let mut rest = pixels.chunks_mut(each * w).enumerate();
+        let own = rest.next();
+        for (i, part) in rest {
+            let convert = &convert;
+            s.spawn(move || convert(i * each, part));
+        }
+        if let Some((_, part)) = own {
+            convert(0, part);
+        }
+    });
+    Some(Bitmap { width: w as u32, height: h as u32, size: (w as f32, h as f32), pixels })
+}
+
+/// The default device for sound.
+pub struct Speaker {
+    client: IAudioClient,
+    render: IAudioRenderClient,
+    /// How many frames the device holds at most.
+    room: u32,
+    rate: u32,
+    /// Of what is played; the device gets two.
+    channels: usize,
+    running: bool,
+    /// How far between two frames the next one is, if the speed is changed.
+    phase: f64,
+}
+
+/// How much is queued in the device, in seconds.
+const QUEUE: f64 = 0.08;
+
+impl Speaker {
+    pub fn open(rate: u32, channels: u16) -> Option<Speaker> {
+        Speaker::try_open(rate, channels as usize).ok()
+    }
+    fn try_open(rate: u32, channels: usize) -> Result<Speaker> {
+        // SAFETY: plain calls on objects that live long enough.
+        unsafe {
+            let all: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let client: IAudioClient = all.GetDefaultAudioEndpoint(eRender, eConsole)?.Activate(CLSCTX_ALL, None)?;
+            // Two channels of floating point.
+            let format = WAVEFORMATEX {
+                wFormatTag: 3,
+                nChannels: 2,
+                nSamplesPerSec: rate,
+                nAvgBytesPerSec: rate * 8,
+                nBlockAlign: 8,
+                wBitsPerSample: 32,
+                cbSize: 0,
+            };
+            let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &format, None)?;
+            let render = client.GetService()?;
+            let room = client.GetBufferSize()?;
+            Ok(Speaker { client, render, room, rate, channels: channels.max(1), running: false, phase: 0.0 })
+        }
+    }
+
+    /// Falls silent; `forget` also drops what was queued.
+    pub fn stop(&mut self, forget: bool) {
+        // SAFETY: plain calls.
+        unsafe {
+            if self.running {
+                let _ = self.client.Stop();
+                self.running = false;
+            }
+            if forget {
+                let _ = self.client.Reset();
+            }
+        }
+    }
+
+    /// Seconds that are still to be heard.
+    pub fn queued(&self) -> f64 {
+        // SAFETY: a plain call.
+        unsafe { self.client.GetCurrentPadding() }.unwrap_or(0) as f64 / self.rate as f64
+    }
+
+    /// Queues samples from the front of `from`, after some silence. Returns
+    /// how many it has taken.
+    pub fn play(&mut self, from: &mut VecDeque<f32>, volume: f32, speed: f64, silence: f64) -> usize {
+        self.try_play(from, volume, speed, silence).unwrap_or(0)
+    }
+    fn try_play(&mut self, from: &mut VecDeque<f32>, volume: f32, speed: f64, silence: f64) -> Result<usize> {
+        let per = self.channels;
+        // SAFETY: the device gives room for `n` frames of two samples each,
+        // which are all written before they are handed back.
+        unsafe {
+            let queued = self.client.GetCurrentPadding()?;
+            let want = ((QUEUE * self.rate as f64) as u32).min(self.room).saturating_sub(queued) as usize;
+            let quiet = if silence > 0.01 { ((silence * self.rate as f64) as usize).min(want) } else { 0 };
+            let there = ((from.len() / per) as f64 / speed) as usize;
+            let n = (quiet + there).min(want);
+            if n > 0 {
+                let to = self.render.GetBuffer(n as u32)? as *mut f32;
+                std::ptr::write_bytes(to, 0, n * 2);
+                let to = std::slice::from_raw_parts_mut(to, n * 2);
+                let mut at = 0;
+                for pair in to.chunks_exact_mut(2).skip(quiet) {
+                    let (l, r) = mix(from, at * per, per);
+                    (pair[0], pair[1]) = (l * volume, r * volume);
+                    self.phase += speed;
+                    at += self.phase as usize;
+                    self.phase = self.phase.fract();
+                }
+                self.render.ReleaseBuffer(n as u32, 0)?;
+                let used = (at * per).min(from.len());
+                from.drain(..used);
+                self.start()?;
+                return Ok(used);
+            }
+            self.start()?;
+            Ok(0)
+        }
+    }
+    fn start(&mut self) -> Result<()> {
+        if !self.running {
+            // SAFETY: a plain call.
+            unsafe { self.client.Start()? };
+            self.running = true;
+        }
+        Ok(())
+    }
+}
+
+/// One frame of any number of channels as two.
+fn mix(from: &VecDeque<f32>, at: usize, channels: usize) -> (f32, f32) {
+    let s = |i: usize| from.get(at + i).copied().unwrap_or(0.0);
+    match channels {
+        1 => (s(0), s(0)),
+        2 => (s(0), s(1)),
+        // Left, right, centre, then the ones behind.
+        3 => ((s(0) + 0.7 * s(2)) * 0.6, (s(1) + 0.7 * s(2)) * 0.6),
+        4 => ((s(0) + 0.7 * s(2)) * 0.6, (s(1) + 0.7 * s(3)) * 0.6),
+        _ => {
+            let back = if channels >= 6 { 4 } else { 3 };
+            ((s(0) + 0.7 * (s(2) + s(back))) * 0.42, (s(1) + 0.7 * (s(2) + s(back + 1))) * 0.42)
+        }
+    }
+}

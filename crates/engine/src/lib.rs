@@ -12,6 +12,7 @@ mod motion;
 mod mutate;
 mod popup;
 mod page;
+mod idb;
 mod post;
 mod script;
 mod sheets;
@@ -20,4 +21,5 @@ mod worker;
 
 pub use crate::core::{Action, Core, Env, Shared};
 pub use interact::{Key, Modifiers};
+pub use rustium_media::silence;
 pub use page::{error_page, message_page, Page};

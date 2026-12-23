@@ -10,7 +10,7 @@ use std::sync::{LazyLock, Mutex, MutexGuard};
 /// A piece of a value that was taken apart for another world. The boot code
 /// knows what they mean (`pack` and `unpack`).
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Item {
+pub enum Item {
     Undefined,
     Null,
     Bool(bool),

@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 const PATIENCE: Duration = Duration::from_secs(5);
 
 pub fn run(o: &Options) -> Result<(), String> {
+    rustium_engine::silence();
     let (tx, rx) = channel::<Reply>();
     let fetcher = Fetcher::new(move |r| drop(tx.send(r)));
     let env = Shared::new(fetcher);
@@ -137,7 +138,8 @@ fn settle(page: &mut Page, rx: &Receiver<Reply>, mut deadline: Instant, o: &Opti
             page.receive(r);
             heard = Instant::now();
             // Whatever else has arrived is dealt with at once.
-            while let Ok(r) = rx.try_recv() {
+            while heard.elapsed() < Duration::from_millis(10) {
+                let Ok(r) = rx.try_recv() else { break };
                 page.receive(r);
             }
         }

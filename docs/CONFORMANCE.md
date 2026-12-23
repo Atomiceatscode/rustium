@@ -64,7 +64,11 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | CSSOM | `css/cssom` | 2,664 | 4,442 | 59.9% |
 | CSSOM View | `css/cssom-view` | 1,406 | 2,662 | 52.8% |
 | CSS pseudo-elements | `css/css-pseudo` | 286 | 808 | 35.3% |
-| CSS custom properties | `css/css-variables` | 377 | 594 | 63.4% |
+| CSS custom properties | `css/css-variables` | 390 | 594 | 65.6% |
+| CSS font loading | `css/css-font-loading` | 117 | 190 | 61.5% |
+| CSS properties and values | `css/css-properties-values-api` | 603 | 1,034 | 58.3% |
+| IndexedDB | `IndexedDB` | 1,577 | 1,599 | 98.6% |
+| Media source extensions | `media-source` | 346 | 578 | 59.8% |
 | CSS containment | `css/css-contain` | 337 | 527 | 63.9% |
 <!-- table: end -->
 

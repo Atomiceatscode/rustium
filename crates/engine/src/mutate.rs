@@ -109,6 +109,16 @@ impl Core {
             "base" => self.rebase(),
             "script" if self.scripting => self.after.push_back(After::Script(n)),
             "iframe" | "frame" => self.after.push_back(After::Frame(n)),
+            "video" | "audio" if e.ns == Namespace::Html => {
+                self.request_poster(n);
+                if self.scripting {
+                    self.after.push_back(After::Media(n, "new"));
+                }
+            }
+            "source" if self.scripting => {
+                let parent = self.doc.parent(n).filter(|&p| self.doc.is_html(p, "video") || self.doc.is_html(p, "audio"));
+                self.after.extend(parent.map(|p| After::Media(p, "source")));
+            }
             _ => {}
         }
     }
@@ -119,6 +129,7 @@ impl Core {
             "style" | "link" => self.refresh_sheet(n),
             "base" => self.rebase(),
             "iframe" | "frame" => self.after.push_back(After::FrameGone(n)),
+            "video" | "audio" if self.scripting => self.after.push_back(After::Media(n, "gone")),
             name if self.scripting && (name.contains('-') || e.attr("is").is_some()) => {
                 self.after.push_back(After::Disconnected(n))
             }
@@ -301,6 +312,10 @@ impl Core {
                 });
                 img.into_iter().for_each(|i| self.refresh_image(i));
             }
+            ("video" | "audio", "src" | "autoplay" | "controls") if self.scripting => {
+                self.after.push_back(After::Media(n, match name.as_str() { "src" => "src", "controls" => "controls", _ => "autoplay" }));
+            }
+            ("video", "poster") => self.request_poster(n),
             ("canvas", "width" | "height") => {
                 if let Some(s) = self.canvases.get(&n) {
                     s.resize(crate::js::canvas_size(self, n));

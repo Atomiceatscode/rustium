@@ -288,6 +288,8 @@ fn run(s: Start, kill: Arc<AtomicBool>, ready: Option<Result<Response, String>>,
                 Err(_) => break,
             },
         };
+        // Timers must get their turn too.
+        let since = Instant::now();
         while let Some(r) = next {
             if is_over(vm) {
                 break;
@@ -298,7 +300,7 @@ fn run(s: Start, kill: Arc<AtomicBool>, ready: Option<Result<Response, String>>,
                 Kind::Connect(p) => waiting.push(p),
                 _ => crate::page::deliver(vm, r),
             }
-            next = rx.try_recv().ok();
+            next = if since.elapsed().as_millis() < 10 { rx.try_recv().ok() } else { None };
         }
     }
     forget(&s);

@@ -22,7 +22,7 @@ function expose(name, cls, { hidden = false, alias = [] } = {}) {
   platform.add(proto);
   for (const [o, skip] of [[proto, 'constructor'], [cls, 'prototype']]) {
     for (const k of Object.getOwnPropertyNames(o)) {
-      if (k === skip || k === 'name' || k === 'length') continue;
+      if (k === skip || o === cls && (k === 'name' || k === 'length')) continue;
       const d = Object.getOwnPropertyDescriptor(o, k);
       if (d.configurable && !d.enumerable) Object.defineProperty(o, k, { enumerable: true });
     }

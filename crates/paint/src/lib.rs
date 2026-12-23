@@ -33,11 +33,26 @@ use std::rc::Rc;
 /// Identifies a shadow: size, blur and radii as bits.
 type ShadowKey = [u32; 11];
 
+/// How high the controls of a video are.
+pub const CONTROLS: f32 = 36.0;
+
+/// What the controls of a video or sound show.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Controls {
+    pub playing: bool,
+    pub muted: bool,
+    /// Parts of the whole length from 0 to 1.
+    pub done: f32,
+    pub loaded: f32,
+}
+
 /// Images and rendering caches, kept between frames.
 #[derive(Default)]
 pub struct Resources {
     /// Decoded images by the URL used in the page.
     pub images: HashMap<String, Rc<Bitmap>>,
+    /// The controls of videos, by the name of their pictures.
+    pub controls: HashMap<String, Controls>,
     scaled: HashMap<(usize, u32, u32), Rc<Bitmap>>,
     glyphs: HashMap<(FaceId, u16, u32, u8), Rc<Mask>>,
     shadows: HashMap<ShadowKey, Rc<Mask>>,
@@ -57,6 +72,7 @@ impl Resources {
     /// Forgets everything that belongs to a page, keeping glyphs.
     pub fn clear_page(&mut self) {
         self.images.clear();
+        self.controls.clear();
         self.scaled.clear();
         self.shadows.clear();
     }
@@ -1628,8 +1644,13 @@ impl<'a> Painter<'a> {
                     svg::draw(self.scene.doc, self.scene.styles, node, Some((self.scene, &f.foreign)), &content, &cx.m, &cx.clip, c, Some(self.fonts), Some(self.res));
                 }
             }
-            Replaced::Canvas { key, .. } => {
-                let Some(b) = self.res.images.get(&**key).cloned() else { return };
+            Replaced::Canvas { key, .. } | Replaced::Video { key, .. } => {
+                let mut found = self.res.images.get(&**key);
+                if let (None, Replaced::Video { poster, .. }) = (found, kind) {
+                    found = self.res.images.get(&**poster);
+                }
+                let bar = self.res.controls.get(&**key).copied();
+                let Some(b) = found.cloned() else { return self.paint_controls(bar, &content, &cx) };
                 let dest = object_rect(s.object_fit, &content, b.size);
                 let k = cx.m.then(Matrix::translate(dest.x0, dest.y0)).then(Matrix::scale(dest.w(), dest.h()));
                 let area = dest.intersect(&content);
@@ -1640,8 +1661,40 @@ impl<'a> Painter<'a> {
                     let p = ImagePaint { bitmap: b, inverse, repeat: (false, false), smooth };
                     c.fill_rect(&snap(&area, &cx.m), &cx.m, &p, &cx.clip);
                 }
+                self.paint_controls(bar, &content, &cx);
             }
             Replaced::Placeholder => {}
+        }
+    }
+
+    /// The controls at the lower edge: a button, the time line and the sound.
+    fn paint_controls(&mut self, k: Option<Controls>, r: &Rect, cx: &Context) {
+        let (Some(k), Target::Canvas(c)) = (k, &mut self.target) else { return };
+        let h = r.h().min(CONTROLS);
+        let bar = Rect::new(r.x0, r.y1 - h, r.w(), h);
+        let mut fill = |p: Path, color: Pixel| c.fill_path(&p, &cx.m, &color, &cx.clip);
+        fill(Path::rect(&bar), [18, 18, 18, 190]);
+        let white: Pixel = [255; 4];
+        let (x, y) = (bar.x0 + h / 2.0, bar.y0 + h / 2.0);
+        if k.playing {
+            fill(Path::rect(&Rect::new(x - 5.0, y - 6.0, 3.5, 12.0)), white);
+            fill(Path::rect(&Rect::new(x + 1.5, y - 6.0, 3.5, 12.0)), white);
+        } else {
+            fill(Path::polygon(vec![(x - 4.0, y - 7.0), (x + 7.0, y), (x - 4.0, y + 7.0)]), white);
+        }
+        let w = bar.w() - 2.0 * h;
+        if w > 0.0 {
+            for (part, color) in [(1.0, [70, 70, 70, 120]), (k.loaded, [130, 130, 130, 180]), (k.done, white)] {
+                fill(Path::rect(&Rect::new(bar.x0 + h, y - 2.0, w * part.clamp(0.0, 1.0), 4.0)), color);
+            }
+        }
+        let x = bar.x1 - h / 2.0;
+        let horn = [(-7.0, -3.0), (-3.0, -3.0), (1.0, -7.0), (1.0, 7.0), (-3.0, 3.0), (-7.0, 3.0)];
+        fill(Path::polygon(horn.iter().map(|p| (x + p.0, y + p.1)).collect()), white);
+        if k.muted {
+            fill(Path::polygon(vec![(x + 3.0, y - 4.0), (x + 4.5, y - 5.0), (x + 10.0, y + 4.0), (x + 8.5, y + 5.0)]), white);
+        } else {
+            fill(Path::rect(&Rect::new(x + 4.0, y - 4.0, 1.5, 8.0)), white);
         }
     }
 

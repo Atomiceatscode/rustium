@@ -97,21 +97,23 @@ cargo run --release -p rustium-js -- -e "[1, 2, 3].map(x => x ** 2).join()"
 | **Layout** | Block, inline, floats, positioning, tables, flexbox, grid |
 | **Painting** | Anti-aliased software renderer: gradients, shadows, rounded corners, 2D and 3D transforms, filters, blending, masks, clip paths, SVG |
 | **JavaScript** | Classes, modules, async, generators, proxies, BigInt, typed arrays, `using`, on a bytecode interpreter |
-| **Web APIs** | DOM, fetch, XHR, WebSocket, canvas 2D, web and shared workers, messaging, blobs, storage, observers, streams, compression, `crypto.subtle` |
+| **Web APIs** | DOM, fetch, XHR, WebSocket, canvas 2D, web and shared workers, messaging, blobs, storage, IndexedDB, observers, streams, compression, `crypto.subtle` |
+| **Audio and video** | MP4, WebM, MP3, AAC and WAV files, media source extensions as streaming sites use them, controls; decoded by Media Foundation |
 | **Text** | Shaping, ligatures, font fallback across scripts, WOFF and WOFF2, every legacy encoding |
 | **Network** | HTTP/1.1 and HTTP/2, TLS 1.2 and 1.3, brotli and gzip, a cache in memory, cookies, CORS |
 | **Browser** | Tabs, history, zoom, an address bar that also searches, a dark interface, headless mode |
 
 ### What doesn't work yet
 
-- Audio, video, WebGL, WebGPU, WebRTC and WebAssembly
-- IndexedDB, service workers
+- WebGL, WebGPU, WebRTC, Web Audio and WebAssembly
+- Vorbis sound, text tracks, protected video
+- Service workers
 - HTTP/3, a cache on disk
 - Multi-column layout, right-to-left text, colour emoji, SMIL animations
 - `Temporal`
 - `Intl` in languages other than English
 - Extensions, developer tools, downloads, find in page
-- Profiles: cookies and storage last until the program ends
+- Profiles: cookies, storage and databases last until the program ends
 - Scripts run on the window's thread, so a long one freezes the window
 - Only Windows has been tried
 

@@ -50,6 +50,8 @@ pub struct FontFace {
     pub italic: bool,
     /// Code points covered; empty means all of them.
     pub ranges: Vec<(u32, u32)>,
+    /// Names and values as scripts see them, a line each.
+    pub text: Rc<str>,
     pub media: Vec<Rc<[Token]>>,
 }
 
@@ -69,6 +71,7 @@ pub struct Stylesheet {
     pub layers: Vec<Rc<str>>,
     pub fonts: Vec<FontFace>,
     pub keyframes: Vec<Keyframes>,
+    pub properties: Vec<crate::register::PropertyRule>,
 }
 
 #[derive(Clone, Default)]
@@ -112,6 +115,7 @@ impl Stylesheet {
             s.rules.iter_mut().for_each(|r| r.media.insert(0, media.clone()));
             s.fonts.iter_mut().for_each(|f| f.media.insert(0, media.clone()));
             s.keyframes.iter_mut().for_each(|k| k.media.insert(0, media.clone()));
+            s.properties.iter_mut().for_each(|p| p.media.insert(0, media.clone()));
         }
         if let Some(outer) = layer {
             let inside = |l: &Rc<str>| Rc::from(format!("{outer}.{l}"));
@@ -200,6 +204,9 @@ impl Stylesheet {
                 if let [Token::Ident(n) | Token::String(n)] = prelude {
                     self.keyframes.push(Keyframes { name: n.clone(), frames: keyframes(body).into(), media: ctx.media.clone() });
                 }
+            }
+            "property" if has_block => {
+                self.properties.extend(crate::register::PropertyRule::new(prelude, &declaration_list(body), &ctx.media));
             }
             "container" if has_block => {
                 if let Some(q) = crate::container::parse(prelude) {
@@ -314,9 +321,13 @@ fn font_face(body: &[Token], ctx: &Context) -> Option<FontFace> {
         weight: (400, 400),
         italic: false,
         ranges: Vec::new(),
+        text: "".into(),
         media: ctx.media.clone(),
     };
+    let mut text = String::new();
     for d in declaration_list(body) {
+        let value = crate::cssom::serialize("", trim(&d.value)).replace('\n', " ");
+        text.extend([&*d.name, ":", &value, "\n"]);
         let v: Vec<&Token> = d.value.iter().filter(|t| **t != Token::Whitespace).collect();
         match &*d.name {
             "font-family" => {
@@ -351,6 +362,7 @@ fn font_face(body: &[Token], ctx: &Context) -> Option<FontFace> {
             _ => {}
         }
     }
+    f.text = text.into();
     (!f.family.is_empty() && !f.sources.is_empty()).then_some(f)
 }
 

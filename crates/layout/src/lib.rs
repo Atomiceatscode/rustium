@@ -772,6 +772,10 @@ impl<'a> Layouter<'a> {
             Replaced::Svg { view: None } | Replaced::Placeholder => (Some((300.0, 150.0)), true),
             Replaced::Svg { .. } => (None, true),
             Replaced::Canvas { size, .. } => (Some(*size), true),
+            Replaced::Video { key, poster } => {
+                let size = (self.images)(key).or_else(|| (self.images)(poster).filter(|_| !poster.is_empty()));
+                (Some(size.unwrap_or((300.0, 150.0))), true)
+            }
         }
     }
 
@@ -789,7 +793,7 @@ impl<'a> Layouter<'a> {
             Replaced::Svg { view } => view.map(|v| v.0 / v.1),
             _ => None,
         };
-        let is_image = matches!(r, Replaced::Image { .. } | Replaced::Canvas { .. });
+        let is_image = matches!(r, Replaced::Image { .. } | Replaced::Canvas { .. } | Replaced::Video { .. });
         let own = svg_ratio.or_else(|| natural.filter(|n| is_image && n.0 > 0.0 && n.1 > 0.0).map(|n| n.0 / n.1));
         let ratio = if s.aspect_auto { own.or(s.aspect_ratio) } else { s.aspect_ratio.or(own) };
         let avail = match c.width {

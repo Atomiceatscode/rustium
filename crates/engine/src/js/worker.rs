@@ -9,7 +9,7 @@ use crate::worker::{self, WorkerEvent};
 use event::report_as;
 use rustium_url::Url;
 
-fn address(vm: &mut Vm) -> Address {
+pub(super) fn address(vm: &mut Vm) -> Address {
     let core = core(vm);
     Address { deliver: core.env.fetcher.deliver(), load: core.load }
 }

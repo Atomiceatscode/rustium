@@ -6,12 +6,13 @@ use crate::fast::{above, subject_keys, Ancestors, Names, QuickMap, Vars};
 use crate::hints;
 use crate::media::{self, Viewport};
 use crate::parser::{block_end, parse_declarations, trim, Declaration, Stylesheet};
-use crate::properties::{apply, ApplyContext, KEYWORD_SIZES};
+use crate::properties::{apply, units_for, ApplyContext, KEYWORD_SIZES};
+use crate::register::{is_relative, Registry};
 use crate::restyle::{Features, Log};
 use crate::selector::{MatchContext, PseudoElement, Selector, Simple};
 use crate::style::*;
 use crate::tokenizer::Token;
-use crate::values::FontUnits;
+use crate::values::{FontUnits, Units};
 use crate::Color;
 use rustium_dom::{Document, Namespace, NodeId};
 use std::cell::{OnceCell, RefCell};
@@ -117,6 +118,10 @@ pub struct Stylist {
     pub log: Rc<Log>,
     ancestors: RefCell<Ancestors>,
     shared: RefCell<Shared>,
+    /// What the root inherits: the initial values of registered properties.
+    initial: ComputedStyle,
+    /// For custom properties of a parent, what children get of them.
+    passed: RefCell<QuickMap<usize, (Rc<Vars>, Rc<Vars>)>>,
 }
 
 /// Styles for elements with the same rules in the same surroundings: by the
@@ -258,8 +263,16 @@ impl Stylist {
             log: Rc::default(),
             ancestors: RefCell::default(),
             shared: RefCell::default(),
+            initial: ComputedStyle::default(),
+            passed: RefCell::default(),
         };
         s.add_keyframes(author);
+        let registry = Registry::new(author.iter().flat_map(|s| &s.properties), &s.viewport);
+        if !registry.is_empty() {
+            let t = s.initial.text_mut();
+            t.vars = Vars::with(&Rc::default(), registry.initials(true));
+            t.registry = Rc::new(registry);
+        }
         s.look_for_containers();
         s
     }
@@ -301,6 +314,7 @@ impl Stylist {
     pub(crate) fn begin(&self) {
         self.ancestors.borrow_mut().clear();
         self.shared.borrow_mut().clear();
+        self.passed.borrow_mut().clear();
     }
 
     pub(crate) fn features(&self) -> &Features {
@@ -563,8 +577,7 @@ impl Stylist {
         tree: &mut StyleTree,
     ) -> Option<Rc<ComputedStyle>> {
         {
-            let initial = ComputedStyle::default();
-            let parent_style = parent.as_deref().unwrap_or(&initial);
+            let parent_style = parent.as_deref().unwrap_or(&self.initial);
             self.ancestors.borrow_mut().enter(doc, n);
             let mut style = self.compute(
                 doc,
@@ -813,7 +826,7 @@ impl Stylist {
             if matches!(pseudo, Some(PseudoElement::Before | PseudoElement::After)) {
                 return NONE.with(Rc::clone);
             }
-            return Rc::new(ComputedStyle::inherit_from(parent));
+            return Rc::new(self.inherit(parent));
         }
         // The same rule can match through several selectors; the stable sort
         // leaves its most specific occurrence last.
@@ -860,7 +873,7 @@ impl Stylist {
             viewport,
             fonts,
         };
-        let mut s = ComputedStyle::inherit_from(parent);
+        let mut s = self.inherit(parent);
         if let Some(lang) = e.attr("lang").or_else(|| e.attr("xml:lang")).filter(|_| pseudo.is_none()) {
             let locale = Locale::from_tag(lang);
             if locale != s.text.locale {
@@ -898,22 +911,36 @@ impl Stylist {
         Rc::new(s)
     }
 
+    /// A style with what is inherited. Not all custom properties are.
+    fn inherit(&self, parent: &ComputedStyle) -> ComputedStyle {
+        let mut s = ComputedStyle::inherit_from(parent);
+        let registry = &self.initial.text.registry;
+        if registry.is_empty() || Rc::ptr_eq(&parent.text.vars, &self.initial.text.vars) {
+            return s;
+        }
+        let from = &parent.text.vars;
+        let mut passed = self.passed.borrow_mut();
+        let (_, vars) = passed
+            .entry(Rc::as_ptr(from) as usize)
+            .or_insert_with(|| (from.clone(), Vars::with(from, registry.initials(false))));
+        if !Rc::ptr_eq(vars, from) {
+            s.text_mut().vars = vars.clone();
+        }
+        s
+    }
+
     fn apply_all(&self, s: &mut ComputedStyle, decls: &[&Declaration], ctx: &ApplyContext) {
-        let custom: Vec<_> = decls.iter().filter(|d| d.name.starts_with("--")).collect();
-        if !custom.is_empty() {
-            let own: HashMap<&str, &[Token]> =
-                custom.iter().map(|d| (&*d.name, &*d.value)).collect();
-            let around = &ctx.parent.text.vars;
-            let vars = Vars::with(
-                around,
-                own.keys().map(|n| {
-                    (
-                        Rc::from(*n),
-                        resolve_custom(n, &own, around, &mut Vec::new()).map(Rc::from),
-                    )
-                }),
-            );
+        let custom: HashMap<&str, &[Token]> =
+            decls.iter().filter(|d| d.name.starts_with("--")).map(|d| (&*d.name, &*d.value)).collect();
+        let around = s.text.vars.clone();
+        let set_custom = |s: &mut ComputedStyle| {
+            let units = |t: &[Token]| units_for(s, "width", t, ctx);
+            let c = Customs { own: &custom, around: &around, parent: &ctx.parent.text.vars, registry: &s.text.registry, units: &units };
+            let vars = Vars::with(&around, custom.keys().map(|n| (Rc::from(*n), c.resolve(n, &mut Vec::new()).map(Rc::from))));
             s.text_mut().vars = vars;
+        };
+        if !custom.is_empty() {
+            set_custom(s);
         }
 
         let run = |s: &mut ComputedStyle, d: &Declaration| {
@@ -954,6 +981,11 @@ impl Stylist {
             SizeOrigin::Relative if mono && !ctx.parent.text.is_monospace() => s.text_mut().font_size *= 13.0 / 16.0,
             SizeOrigin::Relative if !mono && ctx.parent.text.is_monospace() => s.text_mut().font_size *= 16.0 / 13.0,
             _ => {}
+        }
+        // Lengths of custom properties can be relative to the font.
+        let relative = |t: &Token| matches!(t, Token::Dimension(_, u) if is_relative(u));
+        if custom.iter().any(|(n, v)| s.text.registry.has(n) && v.iter().any(relative)) {
+            set_custom(s);
         }
         // `font` and `all` run again here so that they reset the longhands
         // declared before them, but not the values settled above.
@@ -1005,38 +1037,43 @@ fn layer_ranks(sheets: &[Rc<Stylesheet>]) -> HashMap<Rc<str>, u32> {
     keyed.into_iter().enumerate().map(|(i, (_, n))| (n, i as u32 + 1)).collect()
 }
 
-/// Computes a custom property declared on this element. `None` means the
-/// guaranteed-invalid value (missing reference or a cycle).
-fn resolve_custom<'a>(
-    name: &'a str,
-    own: &HashMap<&'a str, &'a [Token]>,
-    inherited: &Vars,
-    active: &mut Vec<String>,
-) -> Option<Vec<Token>> {
-    let value = match own.get(name) {
-        None => return inherited.get(name).map(|v| v.to_vec()),
-        Some(v) => *v,
-    };
-    if let [Token::Ident(k)] = value {
-        match &**k {
-            "initial" => return None,
-            "inherit" | "unset" => return inherited.get(name).map(|v| v.to_vec()),
-            _ => {}
+/// What the custom properties of an element are computed from.
+struct Customs<'a> {
+    own: &'a HashMap<&'a str, &'a [Token]>,
+    /// The values of those that it does not declare.
+    around: &'a Vars,
+    parent: &'a Vars,
+    registry: &'a Registry,
+    units: &'a dyn Fn(&[Token]) -> Units,
+}
+
+impl Customs<'_> {
+    /// Computes a custom property. `None` means the guaranteed-invalid value
+    /// (missing reference or a cycle).
+    fn resolve(&self, name: &str, active: &mut Vec<String>) -> Option<Vec<Token>> {
+        let Some(value) = self.own.get(name) else { return self.around.get(name).map(|v| v.to_vec()) };
+        let initial = || self.registry.initial(name).map(|v| v.to_vec());
+        let unset = || if self.registry.inherits(name) { self.parent.get(name).map(|v| v.to_vec()) } else { initial() };
+        if let [Token::Ident(k)] = value {
+            match &*k.to_ascii_lowercase() {
+                "initial" => return initial(),
+                "inherit" => return self.parent.get(name).map(|v| v.to_vec()),
+                "unset" | "revert" | "revert-layer" => return unset(),
+                _ => {}
+            }
         }
-    }
-    if active.iter().any(|a| a == name) || active.len() > 64 {
-        return None;
-    }
-    active.push(name.to_string());
-    let r = substitute(value, &mut |n| {
-        // Re-borrow the key from the map so lifetimes line up.
-        match own.get_key_value(n) {
-            Some((k, _)) => resolve_custom(k, own, inherited, active),
-            None => inherited.get(n).map(|v| v.to_vec()),
+        if active.iter().any(|a| a == name) || active.len() > 64 {
+            return None;
         }
-    });
-    active.pop();
-    r
+        active.push(name.to_string());
+        let r = substitute(value, &mut |n| self.resolve(n, active));
+        active.pop();
+        if !self.registry.has(name) {
+            return r;
+        }
+        // What does not fit the type counts as if nothing was declared.
+        r.and_then(|v| self.registry.compute(name, &v, (self.units)(&v))).map(|v| v.to_vec()).or_else(unset)
+    }
 }
 
 /// Replaces `var()` references. Returns `None` if one cannot be resolved.
@@ -1140,6 +1177,20 @@ mod tests {
         assert_eq!(style(h, "@layer a,b; @layer b{p{color:blue}} @layer a{#x{color:red}}", "x").text.color, BLUE);
         assert_eq!(style(h, "@layer a{p{color:red!important}} p{color:blue!important}", "x").text.color, RED);
         assert_eq!(style(h, "@layer a{p{color:red} @layer b{#x{color:blue}}}", "x").text.color, RED);
+    }
+
+    #[test]
+    fn registered_properties() {
+        let s = style(
+            "<p id=a><b id=b>x</b></p>",
+            "@property --w { syntax: '<length>'; inherits: false; initial-value: 7px }
+             @property --h { syntax: '<length>'; inherits: true; initial-value: 3px }
+             p { font-size: 20px; --w: 2em; --h: 1em; width: var(--w) }
+             b { display: block; width: var(--w); height: var(--h); --h: nonsense }",
+            "b",
+        );
+        assert_eq!(s.width, Size::Lp(crate::Lp::px(7.0)));
+        assert_eq!(s.height, Size::Lp(crate::Lp::px(20.0)));
     }
 
     #[test]
