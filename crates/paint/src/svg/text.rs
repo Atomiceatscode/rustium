@@ -1,16 +1,17 @@
 //! Text in SVG (SVG 2 §11): `text`, `tspan` and `textPath`. Runs of
 //! characters are shaped as usual and then placed one by one.
 
-use super::{length, numbers, Line, Outline, Renderer, MAX_DEPTH};
+use super::{href, keyword, length, numbers, Line, Outline, Renderer, MAX_DEPTH};
+use super::refs::Mode;
 use crate::canvas::{Matrix, Rect};
-use rustium_css::style::{ComputedStyle, DecorationLines, Display, WhiteSpace};
-use rustium_css::tokenizer::Token;
+use rustium_css::style::{ComputedStyle, SvgPaint, DecorationLines, Display, WhiteSpace};
 use rustium_dom::{Element, NodeData, NodeId};
 use rustium_layout::ShapedText;
 use std::rc::Rc;
 
 /// An element with text directly inside it.
 struct Owner {
+    node: NodeId,
     style: Rc<ComputedStyle>,
     lines: DecorationLines,
     /// Which of the paths the text follows.
@@ -53,13 +54,6 @@ struct Run {
     size: f32,
 }
 
-fn keyword<'a>(s: &'a ComputedStyle, name: &str) -> &'a str {
-    match s.raw(name).and_then(|t| t.first()) {
-        Some(Token::Ident(k)) => k,
-        _ => "",
-    }
-}
-
 impl Renderer<'_> {
     pub(super) fn text(&mut self, n: NodeId, m: &Matrix) {
         let Some(e) = self.doc.element(n) else { return };
@@ -90,7 +84,7 @@ impl Renderer<'_> {
         }
         place(&mut runs, &all, squeeze);
         let mut bounds: Option<Rect> = None;
-        let drawn: Vec<_> = runs.iter().map(|r| self.outline(r, &all, squeeze, zoom)).collect();
+        let drawn: Vec<_> = runs.iter().map(|r| self.letters(r, &all, squeeze, zoom)).collect();
         for (r, _) in runs.iter().zip(&drawn) {
             let w = r.shaped.width * squeeze;
             let b = Rect { x0: r.x, y0: r.y - r.ascent, x1: r.x + w, y1: r.y + r.descent };
@@ -101,11 +95,26 @@ impl Renderer<'_> {
                 y1: a.y1.max(b.y1),
             }));
         }
-        let (bounds, opacity) = (bounds.unwrap_or_default(), self.styles.get(n).map_or(1.0, |s| s.opacity));
+        let bounds = bounds.unwrap_or_default();
         for (r, shape) in runs.iter().zip(&drawn) {
-            let style = all.owners[r.owner].style.clone();
-            if style.text.visible && !shape.lines.is_empty() {
-                self.fill_and_stroke(shape, &bounds, &style, opacity, m, true);
+            let owner = &all.owners[r.owner];
+            let style = owner.style.clone();
+            self.current = owner.node;
+            let t = &style.text;
+            let empty = t.fill == SvgPaint::None && t.stroke == SvgPaint::None;
+            if empty && t.pointer_events.is_painted() && matches!(self.mode, Mode::Probe(..)) {
+                continue;
+            }
+            if self.reachable(&style) && owner.path.is_none() {
+                // The pointer finds the cells of characters, not their shapes.
+                let Mode::Probe(x, y, _) = self.mode else { continue };
+                let turn = Matrix::translate(r.x, r.y).then(Matrix::rotate(r.rotate.to_radians()));
+                let cell = Rect::new(0.0, -r.ascent, r.shaped.width * squeeze, r.ascent + r.descent);
+                if m.then(turn).invert().map(|i| i.apply(x, y)).is_some_and(|(x, y)| cell.contains(x, y)) {
+                    self.found();
+                }
+            } else if !shape.lines.is_empty() {
+                self.fill_and_stroke(shape, &bounds, &style, 1.0, m, true);
             }
         }
     }
@@ -113,7 +122,7 @@ impl Renderer<'_> {
     /// Gathers the characters below an element, with white space collapsed
     /// and the lists of positions handed out. Inner elements win.
     fn collect(&self, n: NodeId, e: &Element, lines: DecorationLines, path: Option<usize>, all: &mut Characters, depth: usize) {
-        let Some(style) = self.styles.get(n).cloned() else { return };
+        let Some(style) = self.style(n) else { return };
         if style.display == Display::None || depth > MAX_DEPTH {
             return;
         }
@@ -132,7 +141,7 @@ impl Renderer<'_> {
         let (owner, from) = (all.owners.len(), all.list.len());
         let size = style.text.font_size;
         let collapse = collapses(&style);
-        all.owners.push(Owner { style, lines, path });
+        all.owners.push(Owner { node: n, style, lines, path });
         for &c in self.doc.children(n) {
             match &self.doc.node(c).data {
                 NodeData::Text(t) => {
@@ -170,24 +179,40 @@ impl Renderer<'_> {
     }
 
     fn text_path(&self, e: &Element) -> Option<TextPath> {
-        let href = e.attrs.iter().find(|a| a.name == "href" || a.name == "xlink:href")?;
-        let target = self.doc.element(self.by_id(href.value.strip_prefix('#')?)?)?;
-        let mut o = Outline { lines: Vec::new(), tolerance: 0.05 };
-        o.path_data(target.attr("d")?);
-        let line = o.lines.into_iter().next()?;
-        let mut points = line.points;
-        if line.closed {
-            points.push(*points.first()?);
+        let mut o = Outline::new(0.05);
+        let mut wanted = None;
+        // Its own path comes before that of another element.
+        if let Some(d) = e.attr("path") {
+            o.path_data(d);
         }
-        if let Some(t) = target.attr("transform") {
-            let m = super::transform(t);
-            points.iter_mut().for_each(|p| *p = m.apply(p.0, p.1));
+        if o.lines.is_empty() {
+            let n = self.find(href(e)?)?;
+            let target = self.doc.element(n)?;
+            wanted = target.attr("pathLength").and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| *v > 0.0);
+            let style = self.styles.get(n).filter(|s| s.is_transformed());
+            let m = match style {
+                Some(s) => crate::transform_matrix(s, Rect::new(0.0, 0.0, self.viewport.0, self.viewport.1)),
+                None => super::transform(target.attr("transform").unwrap_or("")),
+            };
+            o = self.shape_of(n, target)?;
+            o.lines.iter_mut().flat_map(|l| &mut l.points).for_each(|p| *p = m.apply(p.0, p.1));
+        }
+        let mut points: Vec<_> = Vec::new();
+        for l in o.lines {
+            points.extend(l.points.iter().copied());
+            points.extend(l.points.first().filter(|_| l.closed));
+        }
+        if e.attr("side") == Some("right") {
+            points.reverse();
+        }
+        if points.len() < 2 {
+            return None;
         }
         let total: f32 = points.windows(2).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum();
         let offset = e.attr("startOffset").unwrap_or("0").trim();
         let offset = match offset.strip_suffix('%') {
             Some(p) => p.parse::<f32>().unwrap_or(0.0) / 100.0 * total,
-            None => length(offset).unwrap_or(0.0),
+            None => length(offset).unwrap_or(0.0) * wanted.map_or(1.0, |w| total / w),
         };
         Some(TextPath { points, offset })
     }
@@ -247,8 +272,8 @@ impl Renderer<'_> {
     }
 
     /// The outlines of a run's glyphs and the lines that decorate it.
-    fn outline(&self, r: &Run, all: &Characters, squeeze: f32, zoom: f32) -> Outline {
-        let mut out = Outline { lines: Vec::new(), tolerance: 1.0 / zoom };
+    fn letters(&self, r: &Run, all: &Characters, squeeze: f32, zoom: f32) -> Outline {
+        let mut out = Outline::new(1.0 / zoom);
         let Some(fonts) = self.fonts.as_deref() else { return out };
         let owner = &all.owners[r.owner];
         let path = owner.path.map(|i| &all.paths[i]);

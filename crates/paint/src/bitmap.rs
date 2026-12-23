@@ -148,19 +148,40 @@ pub struct GradientPaint {
     table: Vec<Option<[[f32; 4]; 2]>>,
     range: (f32, f32),
     repeating: bool,
+    /// Every other repetition runs backwards.
+    pub reflect: bool,
+    /// The colours are not premultiplied yet.
+    straight: bool,
+    linear: bool,
 }
 
 const PARTS: usize = 256;
 
 impl GradientPaint {
-    /// `inverse` maps device pixels to a space where the gradient runs from
-    /// 0 to 1; `length` is its size in CSS pixels.
-    pub fn new(shape: GradientShape, inverse: Matrix, stops: &[ColorStop], length: f32, repeating: bool) -> Self {
-        let ramp = resolve_stops(stops, length).into_iter().map(|(t, c)| (t, rustium_css::gradient::tint(c)));
-        GradientPaint::from_ramp(shape, inverse, ramp.collect(), repeating)
+    /// A gradient whose colours mix without regard to their alpha, as in SVG
+    /// and on canvases. All stops have a position.
+    pub fn straight(shape: GradientShape, inverse: Matrix, stops: &[ColorStop], repeating: bool) -> Self {
+        let plain = |c: Color| [c.r, c.g, c.b, c.a].map(|v| v as f32 / 255.0);
+        let ramp = resolve_stops(stops, 1.0).into_iter().map(|(t, c)| (t, plain(c)));
+        GradientPaint { straight: true, ..GradientPaint::from_ramp(shape, inverse, ramp.collect(), repeating) }
     }
 
-    /// The colours are premultiplied, from 0 to 1.
+    /// Mixes the colours by their light.
+    pub fn in_linear_light(mut self) -> Self {
+        let to = |v: f32| {
+            let v = v / 255.0;
+            255.0 * if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        let all = |c: &mut [f32; 4]| c[..3].iter_mut().for_each(|v| *v = to(*v));
+        self.linear = true;
+        self.ramp.iter_mut().for_each(|s| all(&mut s.1));
+        // The parts of the table are mixed anew.
+        self.table.iter_mut().for_each(|t| *t = None);
+        self
+    }
+
+    /// `inverse` maps device pixels to a space where the gradient runs from
+    /// 0 to 1. The colours are premultiplied, from 0 to 1.
     pub fn from_ramp(shape: GradientShape, inverse: Matrix, ramp: Vec<(f32, [f32; 4])>, repeating: bool) -> Self {
         let ramp: Vec<_> = ramp.into_iter().map(|(t, c)| (t, c.map(|v| v * 255.0))).collect();
         let range = (ramp[0].0, ramp[ramp.len() - 1].0);
@@ -174,7 +195,7 @@ impl GradientPaint {
                 clear.then(|| [color_at(&ramp, a + e), color_at(&ramp, b - e)])
             })
             .collect();
-        GradientPaint { shape, inverse, ramp, table, range, repeating }
+        GradientPaint { shape, inverse, ramp, table, range, repeating, reflect: false, straight: false, linear: false }
     }
 }
 
@@ -256,7 +277,11 @@ impl Paint for GradientPaint {
         let (a, b) = self.range;
         let f = if b > a {
             let f = (t - a) / (b - a);
-            if self.repeating { f.rem_euclid(1.0) } else { f.clamp(0.0, 1.0) }
+            match (self.reflect, self.repeating) {
+                (true, _) => 1.0 - (f.rem_euclid(2.0) - 1.0).abs(),
+                (_, true) => f.rem_euclid(1.0),
+                _ => f.clamp(0.0, 1.0),
+            }
         } else if t < a {
             0.0
         } else {
@@ -272,6 +297,15 @@ impl Paint for GradientPaint {
             _ if b > a => color_at(&self.ramp, a + (b - a) * f),
             _ => self.ramp[if f < 1.0 { 0 } else { self.ramp.len() - 1 }].1,
         };
+        if self.straight {
+            let a = c[3] / 255.0;
+            let from = |v: f32| {
+                let v = v / 255.0;
+                255.0 * if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
+            };
+            let c = if self.linear { [from(c[0]), from(c[1]), from(c[2]), c[3]] } else { c };
+            return [c[0] * a, c[1] * a, c[2] * a, c[3]].map(|v| (v + 0.5) as u8);
+        }
         c.map(|v| (v + 0.5) as u8)
     }
 }

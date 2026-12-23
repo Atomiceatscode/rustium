@@ -1239,7 +1239,7 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
                     true
                 });
             }
-            if matches!(n, "filter" | "backdrop-filter" | "clip-path") {
+            if matches!(n, "filter" | "backdrop-filter" | "clip-path" | "d") {
                 let mix = |c: Color, d: Color| c.blend(&d, x, y).unwrap_or(c);
                 let v = crate::effects::blend(i.name, p, q, x, y, &mix);
                 let some = v.is_some();

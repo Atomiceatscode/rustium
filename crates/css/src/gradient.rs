@@ -346,6 +346,19 @@ fn ancient(c: &mut Cur) -> Option<Gradient> {
 /// to 1, premultiplied.
 pub type Tint = [f32; 4];
 
+const P3_TO_XYZ: [[f32; 3]; 3] =
+    [[0.486_570_95, 0.265_667_7, 0.198_217_29], [0.228_974_56, 0.691_738_5, 0.079_286_91], [0.0, 0.045_113_38, 1.043_944_4]];
+const A98_TO_XYZ: [[f32; 3]; 3] =
+    [[0.576_669, 0.185_558_24, 0.188_228_65], [0.297_344_98, 0.627_363_57, 0.075_291_46], [0.027_031_36, 0.070_688_85, 0.991_337_54]];
+const REC2020_TO_XYZ: [[f32; 3]; 3] =
+    [[0.636_958_05, 0.144_616_9, 0.168_880_98], [0.262_700_2, 0.677_998_07, 0.059_301_716], [0.0, 0.028_072_693, 1.060_985_1]];
+const PROPHOTO_TO_XYZ: [[f32; 3]; 3] =
+    [[0.797_766_64, 0.135_181_3, 0.031_347_733], [0.288_074_83, 0.711_835_2, 0.000_089_936_94], [0.0, 0.0, 0.825_104_6]];
+const D50_TO_D65: [[f32; 3]; 3] =
+    [[0.955_473_4, -0.023_098_455, 0.063_259_24], [-0.028_369_71, 1.009_995_4, 0.021_041_44], [0.012_314_015, -0.020_507_65, 1.330_365_9]];
+const XYZ_TO_SRGB: [[f32; 3]; 3] =
+    [[3.240_97, -1.537_383_2, -0.498_610_76], [-0.969_243_65, 1.875_967_5, 0.041_555_06], [0.055_630_08, -0.203_976_96, 1.056_971_5]];
+
 fn linear(v: f32) -> f32 {
     if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
 }
@@ -444,6 +457,29 @@ impl Space {
             // The other RGB spaces are close enough to this one.
             _ => v,
         }
+    }
+    /// The spaces that `color()` knows.
+    pub(crate) fn named(name: &str) -> Option<Space> {
+        let polar = |s| matches!(s, Space::Lab | Space::Oklab | Space::Hsl | Space::Hwb | Space::Lch | Space::Oklch);
+        SPACES.iter().find(|s| s.0.eq_ignore_ascii_case(name)).map(|s| s.1).filter(|&s| !polar(s))
+    }
+    /// Converts a colour of one of those spaces (CSS Color 4 §10).
+    pub(crate) fn to_srgb(self, v: [f32; 3]) -> [f32; 3] {
+        let power = |v: f32, e: f32| v.signum() * v.abs().powf(e);
+        let xyz = match self {
+            Space::SrgbLinear => return v.map(gamma),
+            Space::XyzD65 => v,
+            Space::XyzD50 => times(&D50_TO_D65, v),
+            Space::DisplayP3 => times(&P3_TO_XYZ, v.map(linear)),
+            Space::A98 => times(&A98_TO_XYZ, v.map(|v| power(v, 563.0 / 256.0))),
+            Space::Rec2020 => times(&REC2020_TO_XYZ, v.map(|v| power(v, 2.4))),
+            Space::ProPhoto => {
+                let f = |v: f32| if v.abs() <= 16.0 / 512.0 { v / 16.0 } else { power(v, 1.8) };
+                times(&D50_TO_D65, times(&PROPHOTO_TO_XYZ, v.map(f)))
+            }
+            _ => return v,
+        };
+        times(&XYZ_TO_SRGB, xyz).map(gamma)
     }
     fn decode(self, v: [f32; 3]) -> [f32; 3] {
         match self {

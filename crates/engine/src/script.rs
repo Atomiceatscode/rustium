@@ -188,7 +188,7 @@ fn examine(core: &mut Core, n: NodeId) -> Prepared {
     }
     let Some(ty) = type_of(core, n) else { return Prepared::No };
     let Some(e) = core.doc.element(n) else { return Prepared::No };
-    let src = e.attr("src").map(str::to_string);
+    let src = core.doc.script_address(n).map(str::to_string);
     let old = e.attr("for").zip(e.attr("event"));
     let skip = ty == Type::Classic
         && (e.attr("nomodule").is_some()
@@ -373,7 +373,7 @@ fn run(vm: &mut Vm, i: usize) {
     };
     js(vm).scripts.external -= guarded as u32;
     if external || !ok {
-        let url = core(vm).doc.attr(n, "src").unwrap_or("").to_string();
+        let url = core(vm).doc.script_address(n).unwrap_or("").to_string();
         if !ok {
             core(vm).log("error", &format!("Failed to load script: {url}"));
         }

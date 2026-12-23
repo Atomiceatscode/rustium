@@ -556,6 +556,7 @@ fn channel(c: &mut Cursor) -> Option<(f32, bool)> {
 }
 
 fn color_function(name: &str, c: &mut Cursor) -> Option<Color> {
+    let mut space = crate::gradient::Space::Srgb;
     match name {
         "light-dark" => {
             let light = c.color()??;
@@ -600,7 +601,8 @@ fn color_function(name: &str, c: &mut Cursor) -> Option<Color> {
             return Some(Color { r, g, b, a: (m[3] * part * 255.0).round() as u8 });
         }
         "color" => {
-            c.ident()?;
+            let name = c.ident()?;
+            space = crate::gradient::Space::named(&name)?;
         }
         _ => {}
     }
@@ -623,7 +625,7 @@ fn color_function(name: &str, c: &mut Cursor) -> Option<Color> {
             let f = |v: f32, p: bool| if p { v } else { v / 255.0 };
             (f(x, xp), f(y, yp), f(z, zp))
         }
-        "color" => (x, y, z),
+        "color" => space.to_srgb([x, y, z]).into(),
         "hsl" | "hsla" => hsl(x, unit(y, yp), unit(z, zp)),
         "hwb" => {
             let (w, bl) = (unit(y, yp), unit(z, zp));
@@ -779,6 +781,10 @@ mod tests {
         assert_eq!(color("oklch(1 0 0)"), Some(Color::WHITE));
         assert_eq!(color("oklch(62.796% 0.25768 29.234)"), Some(Color::rgb(255, 0, 0)));
         assert_eq!(color("color-mix(in srgb, white 25%, black)"), Some(Color::rgb(64, 64, 64)));
+        assert_eq!(color("color(srgb-linear 0 0.2159 1)"), Some(Color::rgb(0, 128, 255)));
+        assert_eq!(color("color(xyz 0.1515153 0.2298175 0.2108785)"), Some(Color::rgb(0x33, 0x93, 0x77)));
+        assert_eq!(color("color(display-p3 1 1 1)"), Some(Color::WHITE));
+        assert_eq!(color("color(hsl 1 1 1)"), None);
         assert_eq!(color("#12"), None);
         assert_eq!(color("notacolor"), None);
     }

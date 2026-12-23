@@ -171,6 +171,7 @@ object, embed { width: auto; height: auto; }
 video { object-fit: contain; background: black; }
 audio:not([controls]) { display: none; }
 img, svg, video, canvas, iframe { overflow: hidden; }
+symbol, marker, pattern, foreignObject { overflow: hidden; }
 
 details > summary:first-of-type { display: list-item; list-style: disclosure-closed inside; cursor: default; }
 details[open] > summary:first-of-type { list-style-type: disclosure-open; }

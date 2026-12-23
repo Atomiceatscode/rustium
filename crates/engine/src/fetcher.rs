@@ -25,6 +25,8 @@ pub enum Kind {
     Sheet(usize),
     /// An image, by the URL the page uses for it.
     Image(String),
+    /// Another document that elements refer to, by the address they use.
+    External(String),
     /// A web font, by its absolute URL.
     Font(String),
     Icon,
@@ -138,14 +140,14 @@ fn run(client: &Client, job: &Job, ready: Option<Result<Response, String>>) -> R
     match job.kind {
         Kind::Document | Kind::Fetch(_) | Kind::Socket(_) | Kind::Mail(_) | Kind::Worker(_) | Kind::Connect(_) | Kind::Wake => Ok(Payload::Response(r)),
         _ if r.status >= 400 => Err(format!("HTTP status {}", r.status)),
-        Kind::Sheet(_) | Kind::Script(_) | Kind::Preload(_) => Ok(Payload::Response(r)),
+        Kind::Sheet(_) | Kind::Script(_) | Kind::Preload(_) | Kind::External(_) => Ok(Payload::Response(r)),
         Kind::Font(_) => {
             let font = std::panic::catch_unwind(|| rustium_layout::woff::unpack(&r.body));
             font.unwrap_or(None).map(Payload::Font).ok_or_else(|| "unsupported font".to_string())
         }
         Kind::Image(_) | Kind::Icon => {
             // A malformed image must not take the worker down with it.
-            let decoded = std::panic::catch_unwind(|| decode_image(&r.body, r.content_type()));
+            let decoded = std::panic::catch_unwind(|| decode_part(&r.body, r.content_type(), job.url.fragment.as_deref().unwrap_or("")));
             decoded.unwrap_or(None).map(Payload::Image).ok_or_else(|| "unsupported image".to_string())
         }
     }
@@ -153,9 +155,18 @@ fn run(client: &Client, job: &Job, ready: Option<Result<Response, String>>) -> R
 
 /// Decodes an image, trusting its content over the declared type.
 pub fn decode_image(bytes: &[u8], content_type: &str) -> Option<Bitmap> {
+    decode_part(bytes, content_type, "")
+}
+
+fn decode_part(bytes: &[u8], content_type: &str, fragment: &str) -> Option<Bitmap> {
     let start = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]);
     if mime_essence(content_type) == "image/svg+xml" || start.contains("<svg") {
-        return rustium_paint::render_svg(&rustium_net::decode_xml(bytes, content_type).0, 512.0);
+        // They may contain further images, but cannot load any.
+        let inner = |url: &str| {
+            let (mime, body) = rustium_net::data::parse(&rustium_url::Url::parse(url).ok()?)?;
+            decode_image(&body, &mime)
+        };
+        return rustium_paint::render_svg_with(&rustium_net::decode_xml(bytes, content_type).0, 512.0, fragment, &inner);
     }
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();

@@ -580,7 +580,7 @@ fn blend_clip(a: &ClipPath, b: &ClipPath, x: f32, y: f32) -> Option<ClipPath> {
         }
         (BasicShape::Path { even_odd, data: p }, BasicShape::Path { even_odd: o, data: q }) => {
             (even_odd == o).then_some(())?;
-            BasicShape::Path { even_odd: *o, data: blend_path(p, q, x, y)?.into() }
+            BasicShape::Path { even_odd: *o, data: crate::path::blend(p, q, x, y)?.into() }
         }
         (BasicShape::Shape { even_odd, from, steps }, BasicShape::Shape { even_odd: o, from: g, steps: t }) => {
             (even_odd == o && steps.len() == t.len()).then_some(())?;
@@ -597,45 +597,6 @@ fn blend_clip(a: &ClipPath, b: &ClipPath, x: f32, y: f32) -> Option<ClipPath> {
         _ => return None,
     };
     Some(ClipPath { shape: Some(shape), area: a.area })
-}
-
-/// Mixes path data that has the same commands in the same order.
-fn blend_path(a: &str, b: &str, x: f32, y: f32) -> Option<String> {
-    fn parts(s: &str) -> Vec<Result<f32, char>> {
-        let mut out = Vec::new();
-        let b = s.as_bytes();
-        let mut i = 0;
-        while i < b.len() {
-            let start = i;
-            if matches!(b[i], b'+' | b'-') {
-                i += 1;
-            }
-            let mut dot = false;
-            while i < b.len() && (b[i].is_ascii_digit() || (b[i] == b'.' && !dot)) {
-                dot |= b[i] == b'.';
-                i += 1;
-            }
-            if let Some(v) = s.get(start..i).and_then(|n| n.parse().ok()) {
-                out.push(Ok(v));
-                continue;
-            }
-            i = start + 1;
-            if b[start].is_ascii_alphabetic() {
-                out.push(Err(b[start] as char));
-            }
-        }
-        out
-    }
-    let (a, b) = (parts(a), parts(b));
-    if a.len() != b.len() {
-        return None;
-    }
-    let one = |(p, q): (&Result<f32, char>, &Result<f32, char>)| match (p, q) {
-        (Ok(p), Ok(q)) => Some(num(p * x + q * y)),
-        (Err(p), Err(q)) if p == q => Some(p.to_string()),
-        _ => None,
-    };
-    Some(a.iter().zip(&b).map(one).collect::<Option<Vec<_>>>()?.join(" "))
 }
 
 const BLENDS: [&str; 17] = [
@@ -705,6 +666,13 @@ pub fn blend(name: &str, a: &[Token], b: &[Token], x: f32, y: f32, mix: &dyn Fn(
     let units = Units::default();
     let s = match name {
         "filter" | "backdrop-filter" => filter_text(&blend_filters(&filters(a, units)?, &filters(b, units)?, x, y, mix)?, None),
+        "d" => {
+            let data = |t: &[Token]| match t {
+                [Token::Function(f), Token::String(d), ..] if f.eq_ignore_ascii_case("path") => Some(d.to_string()),
+                _ => None,
+            };
+            format!("path(\"{}\")", crate::path::blend(&data(a)?, &data(b)?, x, y)?)
+        }
         "clip-path" => clip_path_text(&blend_clip(&clip_path(a, units)?, &clip_path(b, units)?, x, y)?),
         _ => return None,
     };

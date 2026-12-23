@@ -105,6 +105,7 @@ impl Core {
             "img" | "input" if e.ns == Namespace::Html && self.doc.element(n).is_some_and(|e| e.current_src.is_none()) => {
                 self.refresh_image(n)
             }
+            "image" if e.ns == Namespace::Svg => self.refresh_image(n),
             "base" => self.rebase(),
             "script" if self.scripting => self.after.push_back(After::Script(n)),
             "iframe" | "frame" => self.after.push_back(After::Frame(n)),
@@ -281,7 +282,7 @@ impl Core {
         match (element.as_str(), name.as_str()) {
             ("style" | "link", "media" | "type" | "rel" | "href" | "disabled") => self.refresh_sheet(n),
             ("img", "src" | "srcset" | "sizes") => self.refresh_image(n),
-            ("input", "src" | "type") => self.refresh_image(n),
+            ("input", "src" | "type") | ("image", "href") => self.refresh_image(n),
             ("source", "src" | "srcset" | "media" | "type" | "sizes") => {
                 let img = self.doc.parent(n).and_then(|p| {
                     self.doc.children(p).iter().copied().find(|&c| self.doc.is_html(c, "img"))
@@ -305,7 +306,7 @@ impl Core {
                 self.frames.rename(n, name);
             }
             ("base", "href") => self.rebase(),
-            ("script", "src") if self.scripting => self.after.push_back(After::Script(n)),
+            ("script", "src" | "href") if self.scripting => self.after.push_back(After::Script(n)),
             _ => {}
         }
         if !same && self.in_page(n) {

@@ -161,6 +161,12 @@ pub(crate) fn plausible(name: &str, value: &[Token]) -> bool {
                 n.contains("range") || n.contains("timeline") || *n == name || plausible(n, &t)
             })
         }
+        "fill-rule" | "clip-rule" => matches!(ident(value).as_str(), "nonzero" | "evenodd"),
+        "x" | "y" | "cx" | "cy" => first.clone().lp().is_some(),
+        "r" | "rx" | "ry" => {
+            let auto = name != "r" && ident(value) == "auto";
+            auto || first.clone().lp().is_some_and(|l| l.has_pct() || l.resolve(0.0) >= 0.0)
+        }
         n if n.ends_with("-color") => first.clone().color().is_some(),
         n => crate::effects::settle(n, value, Units::default(), None).is_none_or(|v| v.is_some()),
     }
@@ -1154,7 +1160,9 @@ fn svg_paint(p: &SvgPaint, current: Color) -> String {
     match p {
         SvgPaint::None => "none".into(),
         SvgPaint::Color(c) => color(c.unwrap_or(current)),
-        SvgPaint::Url(u) => format!("url({})", quoted(u)),
+        SvgPaint::Url(u, None) => format!("url({})", quoted(u)),
+        SvgPaint::Url(u, Some(p)) => format!("url({}) {}", quoted(u), svg_paint(p, current)),
+        SvgPaint::Context(stroke) => if *stroke { "context-stroke" } else { "context-fill" }.into(),
     }
 }
 fn area(b: BoxArea) -> &'static str {
@@ -1486,13 +1494,24 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
         "list-style-type" => list_style(t.list_style_type).into(),
         "list-style-position" => if t.list_style_inside { "inside" } else { "outside" }.into(),
         "cursor" => t.cursor.keyword().into(),
-        "pointer-events" => if t.pointer_events { "auto" } else { "none" }.into(),
+        "pointer-events" => t.pointer_events.keyword().into(),
         "border-collapse" => if t.border_collapse { "collapse" } else { "separate" }.into(),
         "border-spacing" => format!("{} {}", px(t.border_spacing.0), px(t.border_spacing.1)),
         "caption-side" => if t.caption_bottom { "bottom" } else { "top" }.into(),
         "fill" => svg_paint(&t.fill, current),
         "stroke" => svg_paint(&t.stroke, current),
-        "stroke-width" => px(t.stroke_width),
+        "stroke-width" => lp(&Lp::Linear { px: t.stroke_width, pct: t.stroke_part }),
+        "fill-rule" => if t.fill_even_odd { "evenodd" } else { "nonzero" }.into(),
+        "stroke-linejoin" => match t.stroke_join {
+            LineJoin::Miter => "miter",
+            LineJoin::Round => "round",
+            LineJoin::Bevel => "bevel",
+        }.into(),
+        "stroke-linecap" => match (t.stroke_round_cap, t.stroke_square_cap) {
+            (true, _) => "round",
+            (_, true) => "square",
+            _ => "butt",
+        }.into(),
         "fill-opacity" => num(t.fill_opacity),
         "stroke-opacity" => num(t.stroke_opacity),
         "user-select" => if t.no_select { "none" } else { "auto" }.into(),

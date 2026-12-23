@@ -262,6 +262,8 @@ pub struct Core {
     /// Constructed sheets that a document or shadow root uses.
     pub(crate) adopted: HashMap<NodeId, Vec<usize>>,
     pub(crate) images: HashMap<String, ImageState>,
+    /// The addresses of other documents that have been asked for.
+    pub(crate) externals: HashSet<String>,
     /// What scripts have drawn, by canvas element.
     pub(crate) canvases: HashMap<NodeId, Rc<crate::js::Surface>>,
     /// Some canvas was drawn on since the last frame.
@@ -358,6 +360,7 @@ impl Core {
             sheet_of: HashMap::new(),
             adopted: HashMap::new(),
             images: HashMap::new(),
+            externals: Default::default(),
             canvases: HashMap::new(),
             canvas_changed: false,
             preloads: HashMap::new(),
@@ -451,7 +454,7 @@ impl Core {
             let Some(e) = doc.element(n) else { continue };
             let rel = || e.attr("rel").unwrap_or("").to_ascii_lowercase();
             let link = match e.name.as_str() {
-                "script" if e.attr("nomodule").is_none() => e.attr("src"),
+                "script" if e.attr("nomodule").is_none() => doc.script_address(n),
                 "link" if rel() == "stylesheet" || rel() == "modulepreload" => e.attr("href"),
                 "link" if rel() == "preload" && matches!(e.attr("as"), Some("script" | "style")) => e.attr("href"),
                 _ => None,
@@ -573,11 +576,15 @@ impl Core {
         let Some(e) = self.doc.element(n) else { return };
         let source = if e.is_html("img") {
             images::select(&self.doc, n, &self.viewport)
+        } else if e.ns == rustium_dom::Namespace::Svg {
+            let url = rustium_paint::href(e).filter(|u| !u.is_empty());
+            url.map(|u| images::Source { url: u.to_string(), density: 1.0 })
         } else {
             let is_image = e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("image"));
             e.attr("src").filter(|_| is_image).map(|s| images::Source { url: s.to_string(), density: 1.0 })
         };
-        let differs = source.as_ref().filter(|s| e.attr("src") != Some(&s.url)).map(|s| s.url.clone());
+        let svg = e.ns == rustium_dom::Namespace::Svg;
+        let differs = source.as_ref().filter(|_| !svg).filter(|s| e.attr("src") != Some(&s.url)).map(|s| s.url.clone());
         let is_img = e.is_html("img");
         if e.current_src != differs {
             if let Some(e) = self.doc.element_mut(n) {
@@ -586,7 +593,7 @@ impl Core {
         }
         let Some(s) = source else { return };
         self.request_image(&s.url, s.density);
-        if !is_img {
+        if !is_img && !svg {
             return;
         }
         match self.images.get_mut(&s.url) {
@@ -604,6 +611,10 @@ impl Core {
     fn collect_backgrounds(&mut self) {
         let mut urls: Vec<Rc<str>> = Vec::new();
         for n in self.doc.flat_descendants(self.doc.page) {
+            if let Some(e) = self.doc.element(n).filter(|e| e.ns == rustium_dom::Namespace::Svg && matches!(e.name.as_str(), "image" | "feImage")) {
+                let url = rustium_paint::href(e).filter(|u| !u.is_empty() && !u.starts_with('#'));
+                urls.extend(url.filter(|u| !self.images.contains_key(*u)).map(Rc::from));
+            }
             let pseudo = |p| self.styles.pseudo(n, p);
             let all = [self.styles.get(n), pseudo(PseudoElement::Before), pseudo(PseudoElement::After)];
             for s in all.into_iter().flatten() {
@@ -621,6 +632,75 @@ impl Core {
         for u in urls {
             self.request_image(&u, 1.0);
         }
+    }
+
+    /// Requests other documents that SVG elements refer to parts of.
+    fn collect_externals(&mut self) {
+        use rustium_css::style::SvgPaint;
+        let mut found: Vec<String> = Vec::new();
+        let outside: Vec<NodeId> = self.doc.externals.values().copied().filter(|&n| n != self.doc.page).collect();
+        let outside: Vec<NodeId> = outside.into_iter().flat_map(|r| self.doc.descendants(r)).collect();
+        for n in self.doc.flat_descendants(self.doc.page).into_iter().chain(outside) {
+            let Some(e) = self.doc.element(n).filter(|e| e.ns == rustium_dom::Namespace::Svg) else { continue };
+            let mut add = |url: &str| {
+                let base = url.trim().split_once('#').map_or("", |u| u.0);
+                if !base.is_empty() && !self.externals.contains(base) && !found.iter().any(|f| f == base) {
+                    found.push(base.to_string());
+                }
+            };
+            if matches!(e.name.as_str(), "use" | "textPath" | "linearGradient" | "radialGradient" | "pattern") {
+                rustium_paint::href(e).into_iter().for_each(&mut add);
+            }
+            let Some(s) = self.styles.get(n) else { continue };
+            for p in [&s.text.fill, &s.text.stroke] {
+                if let SvgPaint::Url(u, _) = p {
+                    add(u);
+                }
+            }
+            for name in ["clip-path", "filter", "marker-start", "marker-mid", "marker-end"] {
+                use rustium_css::tokenizer::Token;
+                match s.raw(name).map(|t| &**t) {
+                    Some([Token::Url(u), ..] | [Token::Function(_), Token::String(u), ..]) => add(u),
+                    _ => {}
+                }
+            }
+        }
+        for key in found {
+            self.externals.insert(key.clone());
+            let Ok(url) = self.resolve(&key) else { continue };
+            if url.without_fragment().to_string() == self.url.without_fragment().to_string() {
+                self.doc.externals.insert(key, self.doc.page);
+                self.mark(Dirty::Style);
+            } else if url.origin() == self.origin {
+                self.request(Kind::External(key), url, "image/svg+xml,*/*;q=0.8");
+            }
+        }
+    }
+
+    /// Keeps the tree of another document for those that refer to it.
+    fn add_external(&mut self, key: String, r: rustium_net::Response) {
+        let mime = mime_essence(r.content_type());
+        let (text, _) = rustium_net::decode_xml(&r.body, r.content_type());
+        let mut doc = if mime.ends_with("html") && mime != "application/xhtml+xml" {
+            rustium_html::parse(&text, false)
+        } else {
+            rustium_html::xml::parse_partially(&text).0
+        };
+        let Some(root) = doc.document_element() else { return };
+        // Its addresses are relative to its own.
+        for n in doc.descendants(root).collect::<Vec<_>>() {
+            let Some(e) = doc.element_mut(n) else { continue };
+            for a in e.attrs.iter_mut().filter(|a| matches!(a.name.as_str(), "href" | "xlink:href")) {
+                if !a.value.trim().starts_with('#') {
+                    if let Ok(url) = r.url.join(&a.value) {
+                        a.value = url.to_string();
+                    }
+                }
+            }
+        }
+        let root = self.doc.import(&doc, root);
+        self.doc.externals.insert(key, root);
+        self.mark(Dirty::Style);
     }
 
     /// Handles a finished request made by this page.
@@ -669,6 +749,7 @@ impl Core {
                 self.image_done(&key, true);
             }
             (Kind::Image(key), _) => self.image_done(&key, false),
+            (Kind::External(key), Ok(Payload::Response(r))) => self.add_external(key, r),
             (Kind::Font(url), result) => {
                 let data = match result {
                     Ok(Payload::Font(d)) => Some(d),
@@ -787,6 +868,7 @@ impl Core {
         drop(units);
         drop(fonts);
         self.collect_backgrounds();
+        self.collect_externals();
         self.collect_fonts(true);
         self.dirty = Dirty::Layout;
     }
@@ -806,6 +888,7 @@ impl Core {
             self.restyle();
         } else if self.dirty == Dirty::Layout {
             self.collect_backgrounds();
+            self.collect_externals();
         }
     }
 
@@ -1159,15 +1242,17 @@ impl Core {
             content: (f32, f32),
         }
         type Boxes = HashMap<NodeId, Found>;
+        type Page<'a> = (&'a Document, &'a rustium_css::StyleTree);
         fn visit(
-            f: &Fragment,
+            page: Page,
+            children: &[Fragment],
             (x, y): (f32, f32),
             m: &Space,
             fixed: (f32, f32),
             scroll: &HashMap<NodeId, (f32, f32)>,
             out: &mut Boxes,
         ) {
-            for c in &f.children {
+            for c in children {
                 let (x, y) = if c.fixed { (fixed.0 + c.x, fixed.1 + c.y) } else { (x + c.x, y + c.y) };
                 let is_box = !matches!(c.kind, FragmentKind::Text(_) | FragmentKind::Shape(_));
                 let r = Rect::new(x, y, c.w, c.h);
@@ -1185,12 +1270,23 @@ impl Core {
                 }
                 let scrolled = c.node.filter(|_| is_box).and_then(|n| scroll.get(&n)).copied().unwrap_or_default();
                 let below = if is_box && inner != Space::IDENTITY || !c.style.raw.is_empty() { space_below(&c.style, &r, inner) } else { inner };
-                visit(c, (x - scrolled.0, y - scrolled.1), &below, fixed, scroll, out);
+                visit(page, &c.children, (x - scrolled.0, y - scrolled.1), &below, fixed, scroll, out);
+                if let (false, Some(n)) = (c.foreign.is_empty(), c.node) {
+                    let edge = |i: usize| c.style.border(i) + c.padding[i];
+                    let content = Rect { x0: x + edge(3), y0: y + edge(0), x1: x + c.w - edge(1), y1: y + c.h - edge(2) };
+                    let spaces: HashMap<_, _> = rustium_paint::foreign_spaces(page.0, page.1, n, &content).into_iter().collect();
+                    for k in &c.foreign {
+                        if let Some(m) = k.node.and_then(|n| spaces.get(&n)) {
+                            let m = below.then(Space::from(*m));
+                            visit(page, std::slice::from_ref(k), (0.0, 0.0), &m, fixed, scroll, out);
+                        }
+                    }
+                }
             }
         }
         let mut found = HashMap::new();
         if let Some(l) = &self.layout {
-            visit(l, (0.0, 0.0), &Space::IDENTITY, self.scroll.page, &self.scroll.elements, &mut found);
+            visit((&self.doc, &self.styles), &l.children, (0.0, 0.0), &Space::IDENTITY, self.scroll.page, &self.scroll.elements, &mut found);
         }
         // Blocks inside an inline element belong to its area, along with the
         // rest of the line they interrupt.

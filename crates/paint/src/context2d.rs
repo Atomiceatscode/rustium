@@ -234,7 +234,7 @@ impl Path2d {
     }
     /// Adds SVG path data.
     pub fn append_data(&mut self, d: &str) {
-        let mut o = Outline { lines: Vec::new(), tolerance: 0.25 };
+        let mut o = Outline::new(0.25);
         o.path_data(d);
         self.lines.append(&mut o.lines);
     }
@@ -339,7 +339,7 @@ impl Context2d {
                         (GradientShape::Conic, Matrix::translate(x, y).then(Matrix::rotate(angle)))
                     }
                 };
-                Box::new(GradientPaint::new(shape, m.then(local).invert()?, &stops, 1.0, false))
+                Box::new(GradientPaint::straight(shape, m.then(local).invert()?, &stops, false))
             }
             Fill::Pattern(p) => {
                 let b = &p.bitmap;
@@ -410,7 +410,7 @@ impl Context2d {
     fn outline(&self, path: &Path2d) -> Option<Path> {
         let s = &self.state;
         let back = s.m.invert()?;
-        let mut o = Outline { lines: Vec::new(), tolerance: 1.0 / s.m.mean_scale().max(1e-6) };
+        let mut o = Outline::new(1.0 / s.m.mean_scale().max(1e-6));
         let back = |l: &Line| Line { points: l.points.iter().map(|p| back.apply(p.0, p.1)).collect(), closed: l.closed };
         o.lines = path.lines.iter().map(back).filter(|l| l.points.len() > 1).collect();
         if !s.dash.is_empty() {

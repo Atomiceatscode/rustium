@@ -112,6 +112,8 @@ pub struct StyleTree {
     pub overflow: (Overflow, Overflow),
     /// Styles of the root and body before the viewport took parts of them.
     own: Vec<(NodeId, Rc<ComputedStyle>)>,
+    /// What each SVG `use` element shows.
+    pub(crate) uses: HashMap<NodeId, crate::Instance>,
 }
 
 impl StyleTree {
@@ -377,7 +379,11 @@ impl Stylist {
         let bars = self.has_scrollbar_rules();
         // Depth-first without recursion, so deep documents cannot overflow the stack.
         let mut stack = vec![(root, None::<Rc<ComputedStyle>>)];
-        while let Some((n, parent)) = stack.pop() {
+        // Trees of other documents only matter to those that refer to them.
+        let outside = doc.externals.values().filter(|&&n| doc.element(n).is_some());
+        let around = Rc::new(ComputedStyle::default());
+        let mut outside: Vec<_> = outside.map(|&n| (n, Some(around.clone()))).collect();
+        while let Some((n, parent)) = stack.pop().or_else(|| outside.pop()) {
             let is_root = parent.is_none();
             let Some(style) = self.visit(doc, n, parent, root_size, bars, ctx, fonts, anim, &mut tree) else { continue };
             if is_root {
@@ -389,6 +395,7 @@ impl Stylist {
                 }
             }
         }
+        self.instantiate(&mut tree, doc, root_size, ctx, fonts);
         tree.propagate_to_viewport(doc, root);
         tree
     }
@@ -452,6 +459,9 @@ impl Stylist {
                 tree.pseudo.insert((n, PseudoElement::Placeholder), Rc::new(ps));
             }
             tree.styles[n.0 as usize] = Some(style.clone());
+            if crate::instances::is_use(doc, n) {
+                tree.uses.insert(n, crate::Instance::default());
+            }
             Some(style)
         }
     }
@@ -513,6 +523,9 @@ impl Stylist {
                 stack.extend(doc.flat_children(n).iter().copied().filter(|&c| doc.element(c).is_some()));
             }
         }
+        if layout || !swaps.is_empty() {
+            self.instantiate(tree, doc, root_size, ctx, fonts);
+        }
         if layout { Change::Layout } else { Change::Paint(swaps) }
     }
 
@@ -534,7 +547,7 @@ impl Stylist {
         if pseudo.is_none() {
             let h = match e.ns {
                 Namespace::Html => hints::presentational_hints(doc, n, e),
-                Namespace::Svg => hints::svg_presentation_attributes(e),
+                Namespace::Svg => hints::svg_presentation_attributes(e, doc.parent(n).and_then(|p| doc.element(p)).is_none_or(|p| p.ns != Namespace::Svg)),
                 _ => Vec::new(),
             };
             if !h.is_empty() {

@@ -390,11 +390,30 @@ pub fn perspective(s: &ComputedStyle, r: &Rect) -> Option<Space> {
 }
 
 /// Whether anything that blends belongs to the group of this box.
-pub fn blends_within(f: &Fragment) -> bool {
+pub fn blends_within(f: &Fragment, scene: &crate::Scene) -> bool {
+    picture_blends(f, scene)
+        || f.children.iter().any(|c| {
+            !c.style.raw.is_empty() && c.style.blend_mode().is_some()
+                || (!crate::is_stacking_context(&c.style) && blends_within(c, scene))
+        })
+}
+
+/// Whether anything blends inside of a box, however deep.
+pub fn blends_anywhere(f: &Fragment, scene: &crate::Scene) -> bool {
     f.children.iter().any(|c| {
-        !c.style.raw.is_empty() && c.style.blend_mode().is_some()
-            || (!crate::is_stacking_context(&c.style) && blends_within(c))
+        !c.style.raw.is_empty() && c.style.blend_mode().is_some() || picture_blends(c, scene) || blends_anywhere(c, scene)
     })
+}
+
+/// Whether a part of an SVG image in the page blends.
+fn picture_blends(f: &Fragment, scene: &crate::Scene) -> bool {
+    let svg = matches!(f.kind, rustium_layout::FragmentKind::Replaced(rustium_layout::Replaced::Svg { .. }));
+    let Some(n) = f.node.filter(|_| svg) else { return false };
+    svg_blends(n, scene.doc, scene.styles)
+}
+
+pub fn svg_blends(n: rustium_dom::NodeId, doc: &rustium_dom::Document, styles: &rustium_css::StyleTree) -> bool {
+    doc.descendants(n).any(|c| styles.get(c).is_some_and(|s| !s.raw.is_empty() && s.blend_mode().is_some()))
 }
 
 /// Whether something is true of the style of anything inside.

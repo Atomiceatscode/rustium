@@ -1,6 +1,6 @@
 //! What SVG elements refer to: clip paths, masks and patterns.
 
-use super::{length, numbers, transform, Renderer, MAX_DEPTH};
+use super::{fit, href, length, transform, transform_of, view_box, Renderer, MAX_DEPTH};
 use crate::bitmap::{Bitmap, ImagePaint};
 use crate::blend::Operator;
 use crate::canvas::{Bounds, Canvas, Clip, Mask, Matrix, Rect};
@@ -18,11 +18,15 @@ pub(super) enum Mode {
     Measure(Option<Rect>),
     /// Collects their outlines for clipping.
     Stencil(Vec<Mask>),
+    /// Nothing is drawn; the topmost element at this device position is found.
+    Probe(f32, f32, Option<NodeId>),
+    /// Finds the space around each `foreignObject`.
+    Locate(Vec<(NodeId, Matrix)>),
 }
 
-/// The identifier in a reference to an element of the same document.
+/// An address with an identifier.
 pub fn fragment(url: &str) -> Option<&str> {
-    url.split_once('#').map(|u| u.1).filter(|id| !id.is_empty())
+    url.split_once('#').filter(|u| !u.1.is_empty()).map(|_| url)
 }
 
 /// The element that `clip-path` refers to.
@@ -63,8 +67,18 @@ pub(super) fn unit_box(r: &Rect) -> Matrix {
 
 impl Renderer<'_> {
     /// The same renderer for another canvas.
-    pub(super) fn onto<'b>(&'b mut self, canvas: &'b mut Canvas, clip: &'b Clip, mode: Mode) -> Renderer<'b> {
+    pub(super) fn onto<'b>(&'b mut self, canvas: &'b mut Canvas, clip: Clip, mode: Mode) -> Renderer<'b> {
         Renderer {
+            res: self.res.as_deref_mut(),
+            base: self.base,
+            scene: self.scene,
+            foreign: self.foreign,
+            current: self.current,
+            instance: self.instance,
+            used: self.used,
+            sized: self.sized,
+            around: self.around.clone(),
+            left: self.left.clone(),
             doc: self.doc,
             styles: self.styles,
             root: self.root,
@@ -77,15 +91,23 @@ impl Renderer<'_> {
         }
     }
 
-    fn named(&self, id: &str, name: &str) -> Option<(NodeId, &Element)> {
-        let n = self.by_id(id)?;
+    /// The same for something that the element refers to, which has nothing to
+    /// do with the copy that the element is in.
+    pub(super) fn apart<'b>(&'b mut self, canvas: &'b mut Canvas, clip: Clip, mode: Mode) -> Renderer<'b> {
+        let mut r = self.onto(canvas, clip, mode);
+        (r.instance, r.used, r.sized, r.around) = (None, None, None, None);
+        r
+    }
+
+    pub(super) fn named(&self, id: &str, name: &str) -> Option<(NodeId, &Element)> {
+        let n = self.find(id).filter(|&n| self.styles.get(n).is_some())?;
         self.doc.element(n).filter(|e| e.name.eq_ignore_ascii_case(name)).map(|e| (n, e))
     }
 
     /// The area that shapes cover in the space of the element.
     pub(super) fn bounding_box(&mut self, n: NodeId, s: &ComputedStyle, depth: usize) -> Option<Rect> {
         let (mut canvas, clip) = (Canvas::new(1, 1), self.clip.clone());
-        let mut r = self.onto(&mut canvas, &clip, Mode::Measure(None));
+        let mut r = self.onto(&mut canvas, clip, Mode::Measure(None));
         r.body(n, s, &Matrix::IDENTITY, depth, 1.0);
         match r.mode {
             Mode::Measure(b) => b,
@@ -94,7 +116,7 @@ impl Renderer<'_> {
     }
 
     pub(super) fn has_effects(&self, s: &ComputedStyle) -> bool {
-        s.mask.has_image() || ["clip-path", "filter", "mix-blend-mode"].iter().any(|p| s.raw(p).is_some())
+        s.mask.has_image() || ["clip-path", "filter", "mix-blend-mode", "isolation", "will-change"].iter().any(|p| s.raw(p).is_some())
     }
 
     /// Draws an element that is clipped, masked, filtered or blended.
@@ -106,24 +128,15 @@ impl Renderer<'_> {
         let empty = Rect::new(0.0, 0.0, 0.0, 0.0);
         let container = self.doc.element(n).is_some_and(|e| matches!(e.name.as_str(), "g" | "a" | "svg" | "use" | "switch"));
         let Some(bounds) = self.bounding_box(n, s, depth).or(container.then_some(empty)) else { return };
-        let mut clip = self.clip.clone();
-        if let Some(id) = clip_reference(s).map(str::to_string) {
-            if let Some(mask) = self.clip_mask(&id, &bounds, m, &area, depth) {
-                clip = clip.intersect_mask(mask);
-            }
-        } else if let Some(c) = s.clip_path() {
-            let r = if c.area == RefBox::View { Rect::new(0.0, 0.0, self.viewport.0, self.viewport.1) } else { bounds };
-            let path = c.shape.as_ref().map_or_else(|| crate::Path::rect(&r), |shape| effects::shape_path(shape, &r));
-            clip = clip.intersect_path(&path, m);
-        }
+        let clip = self.clipped(s, &bounds, m, &area, depth);
         let filters = s.filters();
         let mask = mask_reference(s).map(str::to_string);
         let mode = s.blend_mode();
-        if mask.is_none() && filters.is_empty() && mode.is_none() {
-            let saved = std::mem::replace(self.canvas, Canvas::new(1, 1));
-            let mut canvas = saved;
-            self.onto(&mut canvas, &clip, Mode::Draw).body(n, s, m, depth, s.opacity);
-            *self.canvas = canvas;
+        let isolated = s.is_effect() && effects::svg_blends(n, self.doc, self.styles);
+        if mask.is_none() && filters.is_empty() && mode.is_none() && !isolated {
+            let saved = std::mem::replace(&mut self.clip, clip);
+            self.body(n, s, m, depth, s.opacity);
+            self.clip = saved;
             return;
         }
         let mut wide = area;
@@ -132,13 +145,28 @@ impl Renderer<'_> {
             wide = Bounds { x0: area.x0 - pad, y0: area.y0 - pad, x1: area.x1 + pad, y1: area.y1 + pad };
         }
         let mut layer = Canvas::layer(&wide);
-        self.onto(&mut layer, &Clip::new(wide), Mode::Draw).body(n, s, m, depth, 1.0);
+        self.onto(&mut layer, Clip::new(wide), Mode::Draw).body(n, s, m, depth, 1.0);
+        self.sized = None;
         self.run_filters(&mut layer, &filters, &bounds, m, s);
         if let Some(mask) = mask.and_then(|id| self.mask(&id, &bounds, m, &wide, depth)) {
             layer.multiply_alpha(&mask);
         }
         let op = mode.and_then(|m| Operator::from_name(&m)).unwrap_or(Operator::SourceOver);
         effects::place(self.canvas, &layer, s.opacity, op, &clip);
+    }
+
+    /// The clip inside an element with a `clip-path`.
+    pub(super) fn clipped(&mut self, s: &ComputedStyle, bounds: &Rect, m: &Matrix, area: &Bounds, depth: usize) -> Clip {
+        if let Some(id) = clip_reference(s) {
+            return match self.clip_mask(id, bounds, m, area, depth) {
+                Some(mask) => self.clip.intersect_mask(mask),
+                None => self.clip.clone(),
+            };
+        }
+        let Some(c) = s.clip_path() else { return self.clip.clone() };
+        let r = if c.area == RefBox::View { Rect::new(0.0, 0.0, self.viewport.0, self.viewport.1) } else { *bounds };
+        let path = c.shape.as_ref().map_or_else(|| crate::Path::rect(&r), |shape| effects::shape_path(shape, &r));
+        self.clip.intersect_path(&path, m)
     }
 
     pub(super) fn run_filters(&mut self, layer: &mut Canvas, filters: &[Filter], bounds: &Rect, m: &Matrix, s: &ComputedStyle) {
@@ -176,7 +204,7 @@ impl Renderer<'_> {
             if self.doc.element(c).is_none_or(|e| matches!(e.name.as_str(), "g" | "svg" | "switch" | "a")) {
                 continue;
             }
-            let mut r = self.onto(&mut canvas, &clip, Mode::Stencil(Vec::new()));
+            let mut r = self.apart(&mut canvas, clip.clone(), Mode::Stencil(Vec::new()));
             r.element(c, &m, depth + 1);
             if let Mode::Stencil(found) = r.mode {
                 found.iter().for_each(|f| all.unite(f));
@@ -228,7 +256,7 @@ impl Renderer<'_> {
         let clip = Clip::new(*area).intersect(&r, &[(0.0, 0.0); 4], m);
         let inner = if in_box { m.then(unit_box(bounds)) } else { *m };
         if !clip.is_empty() {
-            self.onto(&mut layer, &clip, Mode::Draw).children(n, &inner, depth + 1);
+            self.apart(&mut layer, clip, Mode::Draw).children(n, &inner, depth + 1);
         }
         if !alpha {
             effects::luminance(&mut layer);
@@ -245,8 +273,7 @@ impl Renderer<'_> {
         let mut chain = vec![(n, e)];
         while chain.len() < 8 {
             let last = chain[chain.len() - 1].1;
-            let href = last.attrs.iter().find(|a| a.name == "href" || a.name == "xlink:href");
-            let Some(next) = href.and_then(|a| self.named(a.value.trim_start_matches('#'), "pattern")) else { break };
+            let Some(next) = href(last).and_then(|a| self.named(a, "pattern")) else { break };
             chain.push(next);
         }
         let attr = |name: &str| chain.iter().find_map(|(_, e)| e.attr(name));
@@ -264,10 +291,13 @@ impl Renderer<'_> {
         if tile.is_empty() {
             return None;
         }
-        let view = attr("viewBox").map(numbers).filter(|v| v.len() == 4 && v[2] > 0.0 && v[3] > 0.0);
-        let aspect = attr("preserveAspectRatio").unwrap_or("xMidYMid").to_string();
+        let view = view_box(attr("viewBox"));
+        let aspect = attr("preserveAspectRatio").unwrap_or("").to_string();
         let scaled = attr("patternContentUnits") == Some("objectBoundingBox");
-        let to_user = attr("patternTransform").map_or(Matrix::IDENTITY, transform);
+        let to_user = match self.styles.get(n).filter(|s| s.is_transformed()) {
+            Some(s) => crate::transform_matrix(s, *bounds),
+            None => chain.iter().find_map(|c| transform_of(c.1.attr("patternTransform")?)).unwrap_or(Matrix::IDENTITY),
+        };
         let place = m.then(to_user);
         let k = place.mean_scale();
         let size = |v: f32| (v * k).round().clamp(1.0, 2048.0);
@@ -276,12 +306,7 @@ impl Renderer<'_> {
         let clip = Clip::new(canvas.bounds());
         let mut inner = Matrix::scale(pw / tile.w(), ph / tile.h());
         if let Some(v) = view {
-            let (sx, sy) = (tile.w() / v[2], tile.h() / v[3]);
-            let (sx, sy) = if aspect.starts_with("none") { (sx, sy) } else { (sx.min(sy), sx.min(sy)) };
-            inner = inner
-                .then(Matrix::translate((tile.w() - v[2] * sx) / 2.0, (tile.h() - v[3] * sy) / 2.0))
-                .then(Matrix::scale(sx, sy))
-                .then(Matrix::translate(-v[0], -v[1]));
+            inner = inner.then(fit(&v, &aspect, tile.w(), tile.h()));
         } else {
             inner = inner.then(Matrix::translate(-tile.x0, -tile.y0));
             if scaled {
@@ -291,7 +316,7 @@ impl Renderer<'_> {
         // A pattern that is filled with itself would never end.
         self.nesting += 1;
         if self.nesting < 6 {
-            self.onto(&mut canvas, &clip, Mode::Draw).children(content, &inner, 0);
+            self.apart(&mut canvas, clip, Mode::Draw).children(content, &inner, 0);
         }
         self.nesting -= 1;
         for p in &mut canvas.pixels {
@@ -312,11 +337,11 @@ impl<'a> Outside<'a> {
         styles: &'a rustium_css::StyleTree,
         size: (f32, f32),
         fonts: &'a mut rustium_layout::FontContext,
+        res: &'a mut crate::Resources,
         canvas: &'a mut Canvas,
-        clip: &'a Clip,
+        clip: &Clip,
     ) -> Self {
-        let root = doc.page;
-        Outside(Renderer { doc, styles, root, clip, canvas, viewport: size, fonts: Some(fonts), mode: Mode::Draw, nesting: 0 })
+        Outside(Renderer::new(doc, styles, doc.page, clip.clone(), canvas, size, Some(fonts), Some(res)))
     }
     pub fn clip(&mut self, id: &str, r: &Rect, m: &Matrix, area: &Bounds) -> Option<Mask> {
         self.0.clip_mask(id, &Rect::new(0.0, 0.0, r.w(), r.h()), &m.then(Matrix::translate(r.x0, r.y0)), area, 0)

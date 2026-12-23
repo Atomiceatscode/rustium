@@ -432,6 +432,87 @@ extend(cls('SVGGraphicsElement').prototype, {
   getCTM() { return matrixTo(this, false); }, getScreenCTM() { return matrixTo(this, true); },
   get nearestViewportElement() { return ownerSvg(this); }, get farthestViewportElement() { let e = null; for (let p = ownerSvg(this); p; p = ownerSvg(p)) e = p; return e; },
 });
+const ARGUMENTS = { M: 2, L: 2, T: 2, H: 1, V: 1, C: 6, S: 4, Q: 4, A: 7, Z: 0 };
+/** Path data as segments, up to the first error. */
+function segments(d) {
+  const out = []; let i = 0;
+  const space = () => { while (/[\s,]/.test(d[i] ?? '')) i++; };
+  const number = (flag) => { space(); const r = flag ? /[01]/y : /[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?/iy; r.lastIndex = i; const m = r.exec(d); if (!m) return NaN; i = r.lastIndex; return Math.fround(m[0]); };
+  for (let type = ''; ;) {
+    space(); if (i >= d.length) return out;
+    if (/[a-z]/i.test(d[i])) type = d[i++]; else if (type === 'M') type = 'L'; else if (type === 'm') type = 'l'; else if (!type || /z/i.test(type)) return out;
+    const n = ARGUMENTS[type.toUpperCase()]; if (n === undefined || !out.length && !/m/i.test(type)) return out;
+    const values = [];
+    for (let k = 0; k < n; k++) { const v = number(n === 7 && (k === 3 || k === 4)); if (v !== v) return out; values.push(v); }
+    out.push({ type: /z/i.test(type) ? 'Z' : type, values });
+  }
+}
+/** The same path with absolute moves, lines and cubic curves only. */
+function normalized(list) {
+  const out = []; let [x, y, sx, sy, cx, cy, last] = [0, 0, 0, 0, 0, 0, ''];
+  const add = (type, ...values) => { out.push({ type, values: values.map(Math.fround) }); };
+  for (const { type, values: v } of list) {
+    const t = type.toUpperCase(), rel = type !== t && t !== 'Z', p = (i) => [v[i] + (rel ? x : 0), v[i + 1] + (rel ? y : 0)];
+    const mirrored = /[CS]/.test(last) && t === 'S' || /[QT]/.test(last) && t === 'T' ? [2 * x - cx, 2 * y - cy] : [x, y];
+    let end = [x, y];
+    if (t === 'M') { end = p(0); add('M', ...end); [sx, sy] = end; }
+    else if (t === 'L') { end = p(0); add('L', ...end); }
+    else if (t === 'H') { end = [v[0] + (rel ? x : 0), y]; add('L', ...end); }
+    else if (t === 'V') { end = [x, v[0] + (rel ? y : 0)]; add('L', ...end); }
+    else if (t === 'Z') { end = [sx, sy]; add('Z'); }
+    else if (t === 'C' || t === 'S') { const a = t === 'C' ? p(0) : mirrored, k = t === 'C' ? 2 : 0; [cx, cy] = p(k); end = p(k + 2); add('C', ...a, cx, cy, ...end); }
+    else if (t === 'Q' || t === 'T') {
+      [cx, cy] = t === 'Q' ? p(0) : mirrored; end = t === 'Q' ? p(2) : p(0);
+      add('C', x + (cx - x) * 2 / 3, y + (cy - y) * 2 / 3, end[0] + (cx - end[0]) * 2 / 3, end[1] + (cy - end[1]) * 2 / 3, ...end);
+    } else { end = p(5); arcs(x, y, v, end, add); }
+    [x, y] = end; last = t;
+  }
+  return out;
+}
+/** An arc as cubic curves of at most a quarter turn. */
+function arcs(x, y, [rx, ry, angle, large, sweep], [ex, ey], add) {
+  rx = Math.abs(rx); ry = Math.abs(ry); if (!rx || !ry) return void add('L', ex, ey);
+  if (x === ex && y === ey) return;
+  const f = angle * Math.PI / 180, s = Math.sin(f), c = Math.cos(f), dx = (x - ex) / 2, dy = (y - ey) / 2;
+  const a = c * dx + s * dy, b = -s * dx + c * dy, l = (a / rx) ** 2 + (b / ry) ** 2;
+  if (l > 1) { rx *= Math.sqrt(l); ry *= Math.sqrt(l); }
+  const d = (rx * b) ** 2 + (ry * a) ** 2, k = Math.sqrt(Math.max(0, ((rx * ry) ** 2 - d) / d)) * (large === sweep ? -1 : 1);
+  const u = k * rx * b / ry, w = -k * ry * a / rx, ox = c * u - s * w + (x + ex) / 2, oy = s * u + c * w + (y + ey) / 2;
+  const from = Math.atan2((b - w) / ry, (a - u) / rx); let turn = Math.atan2((-b - w) / ry, (-a - u) / rx) - from;
+  if (sweep && turn < 0) turn += 2 * Math.PI; else if (!sweep && turn > 0) turn -= 2 * Math.PI;
+  const n = Math.ceil(Math.abs(turn) / (Math.PI / 2) - 1e-6), step = turn / n, h = 4 / 3 * Math.tan(step / 4);
+  const at = (p, q) => [c * rx * p - s * ry * q + ox, s * rx * p + c * ry * q + oy];
+  for (let i = 0; i < n; i++) {
+    const p = from + i * step, q = p + step, [cp, sp, cq, sq] = [Math.cos(p), Math.sin(p), Math.cos(q), Math.sin(q)];
+    add('C', ...at(cp - h * sp, sp + h * cp), ...at(cq + h * sq, sq - h * cq), ...(i === n - 1 ? [ex, ey] : at(cq, sq)));
+  }
+}
+extend(cls('SVGPathElement').prototype, {
+  getPathData(o) { const l = segments(attr(this, 'd') ?? ''); return o?.normalize ? normalized(l) : l; },
+  setPathData(list) {
+    need(arguments, 1, 'setPathData', 'SVGPathElement');
+    if (typeof list?.[Symbol.iterator] !== 'function') throw new TypeError("Failed to execute 'setPathData' on 'SVGPathElement': The provided value cannot be converted to a sequence.");
+    const all = [...list].map((s) => {
+      if (s === null || typeof s !== 'object' && typeof s !== 'function' || s.type === undefined || typeof s.values?.[Symbol.iterator] !== 'function') throw new TypeError("Failed to execute 'setPathData' on 'SVGPathElement': The provided value is not of type 'SVGPathSegment'.");
+      return { type: `${s.type}`, values: [...s.values].map((v) => Math.fround(Number(v))) };
+    });
+    const good = ({ type, values: v }, i) => type.length === 1 && v.length === ARGUMENTS[type.toUpperCase()] && v.every(Number.isFinite) && (i || /m/i.test(type)) && (v.length !== 7 || v.slice(3, 5).every((f) => f === 0 || f === 1));
+    const n = all.findIndex((s, i) => !good(s, i));
+    put(this, 'd', (n < 0 ? all : all.slice(0, n)).map((s) => [s.type, ...s.values.map((v) => Number(v.toPrecision(6)))].join(' ')).join(' '));
+  },
+  getPathSegmentAtLength(d) {
+    need(arguments, 1, 'getPathSegmentAtLength', 'SVGPathElement'); d = num(d);
+    const list = segments(attr(this, 'd') ?? ''); if (!list.length) return null;
+    let last = list[0], l = 0;
+    if (d <= 0) return last;
+    for (let i = 1; i < list.length; i++) {
+      last = list[i];
+      l = lengthOf(N.pathLines(list.slice(0, i + 1).map((s) => s.type + s.values.join(' ')).join(' ')));
+      if (d <= l + 1e-4 * l) break;
+    }
+    return last;
+  },
+});
 extend(cls('SVGGeometryElement').prototype, {
   getTotalLength() { return Math.fround(lengthOf(linesOf(this))); },
   getPointAtLength(d) {

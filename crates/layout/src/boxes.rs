@@ -31,8 +31,9 @@ pub enum BoxKind {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Replaced {
     Image { url: Rc<str>, alt: Rc<str> },
-    /// An `<svg>` element and the aspect ratio from its `viewBox`.
-    Svg { ratio: Option<f32> },
+    /// An `<svg>` element and the size of its `viewBox`. The children of the
+    /// box are what its `foreignObject` elements contain.
+    Svg { view: Option<(f32, f32)> },
     /// The name of the pixels, and their size.
     Canvas { key: Rc<str>, size: (f32, f32) },
     /// Content this engine cannot render: video, frames, plug-ins.
@@ -197,6 +198,44 @@ impl Builder<'_> {
         out.push(self.tree.push(node(BoxKind::Text(text.into()), Rc::new(s), n, Vec::new())));
     }
 
+    /// Makes boxes for the `foreignObject` elements inside an SVG element. The
+    /// place that they have there is up to who paints them.
+    fn foreign_objects(&mut self, n: NodeId, out: &mut Vec<BoxId>, depth: usize) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        for &c in self.doc.children(n) {
+            let Some(e) = self.doc.element(c).filter(|e| e.ns == Namespace::Svg) else { continue };
+            match e.name.as_str() {
+                "g" | "a" | "svg" | "switch" => self.foreign_objects(c, out, depth + 1),
+                "foreignObject" => {
+                    let Some(style) = self.styles.get(c).filter(|s| s.display != Display::None) else { continue };
+                    let mut s = (**style).clone();
+                    s.display = Display::Block;
+                    s.position = Position::Relative;
+                    s.opacity = 1.0;
+                    s.margin = ComputedStyle::default().margin;
+                    s.inset = ComputedStyle::default().inset;
+                    s.transform = ComputedStyle::default().transform;
+                    (s.translate, s.rotate, s.scale) = (None, None, None);
+                    let s = Rc::new(s);
+                    let mut kids = Vec::new();
+                    self.count(&s, depth);
+                    for &k in self.doc.flat_children(c).iter() {
+                        match &self.doc.node(k).data {
+                            NodeData::Text(t) => self.text(t, &s, Some(k), &mut kids),
+                            NodeData::Element(_) => self.element(k, &mut kids, depth + 1),
+                            _ => {}
+                        }
+                    }
+                    self.leave(depth);
+                    self.finish(s, Some(c), kids, None, out);
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn element(&mut self, n: NodeId, out: &mut Vec<BoxId>, depth: usize) {
         let Some(e) = self.doc.element(n) else { return };
         let Some(style) = self.styles.get(n).cloned() else { return };
@@ -213,6 +252,13 @@ impl Builder<'_> {
             return;
         }
         if let Some(r) = replaced(n, e) {
+            if matches!(r, Replaced::Svg { .. }) {
+                let mut kids = Vec::new();
+                self.foreign_objects(n, &mut kids, depth + 1);
+                out.push(self.tree.push(node(BoxKind::Replaced(r), style, Some(n), kids)));
+                self.leave(depth);
+                return;
+            }
             out.push(self.tree.push(node(BoxKind::Replaced(r), style, Some(n), Vec::new())));
             return;
         }
@@ -777,8 +823,8 @@ fn replaced(n: NodeId, e: &Element) -> Option<Replaced> {
         let numbers = |v: &str| -> Vec<f32> {
             v.split([' ', ',', '\t', '\n']).filter(|p| !p.is_empty()).filter_map(|p| p.parse().ok()).collect()
         };
-        let ratio = e.attr("viewBox").map(numbers).filter(|v| v.len() == 4 && v[2] > 0.0 && v[3] > 0.0);
-        return Some(Replaced::Svg { ratio: ratio.map(|v| v[2] / v[3]) });
+        let view = e.attr("viewBox").map(numbers).filter(|v| v.len() == 4 && v[2] > 0.0 && v[3] > 0.0);
+        return Some(Replaced::Svg { view: view.map(|v| (v[2], v[3])) });
     }
     if e.ns != Namespace::Html {
         return None;

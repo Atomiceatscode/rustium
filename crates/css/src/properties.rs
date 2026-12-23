@@ -264,7 +264,7 @@ fields! {
         "border-collapse" => border_collapse, "border-spacing" => border_spacing,
         "caption-side" => caption_bottom,
         "fill" => fill, "stroke" => stroke, "stroke-width" => stroke_width, "fill-opacity" => fill_opacity,
-        "stroke-opacity" => stroke_opacity, "fill-rule" => fill_even_odd, "stroke-linejoin" => stroke_round_join,
+        "stroke-opacity" => stroke_opacity, "fill-rule" => fill_even_odd, "stroke-linejoin" => stroke_join,
         "accent-color" => accent_color, "user-select" => no_select, "scrollbar-color" => scrollbar_color, "text-shadow" => shadow, "quotes" => quotes, "color-scheme" => dark,
     }
     own {
@@ -584,18 +584,41 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
         }
         "fill" => set!(s.text_mut().fill, svg_paint(c)?),
         "stroke" => set!(s.text_mut().stroke, svg_paint(c)?),
-        "stroke-width" => set!(s.text_mut().stroke_width, c.length().or_else(|| c.number())?),
-        "fill-opacity" => set!(s.text_mut().fill_opacity, c.number()?.clamp(0.0, 1.0)),
-        "stroke-opacity" => set!(s.text_mut().stroke_opacity, c.number()?.clamp(0.0, 1.0)),
+        "stroke-width" => {
+            let v = c.attempt(|c| c.lp()).or_else(|| c.number().map(crate::values::Lp::px))?;
+            let t = s.text_mut();
+            (t.stroke_width, t.stroke_part) = (v.resolve(0.0), v.resolve(1.0) - v.resolve(0.0));
+            Some(())
+        }
+        "fill-opacity" | "stroke-opacity" => {
+            let v = match c.calc_value()? {
+                Calc::Num(n) => n,
+                Calc::Len(l) => l.resolve(1.0),
+            };
+            let t = s.text_mut();
+            *(if name == "fill-opacity" { &mut t.fill_opacity } else { &mut t.stroke_opacity }) = v.clamp(0.0, 1.0);
+            Some(())
+        }
         "fill-rule" => set!(s.text_mut().fill_even_odd, c.ident()? == "evenodd"),
-        "stroke-linejoin" => set!(s.text_mut().stroke_round_join, c.ident()? == "round"),
+        "stroke-linejoin" => {
+            let join = match c.ident()?.as_str() {
+                "round" => LineJoin::Round,
+                "bevel" => LineJoin::Bevel,
+                "miter" => LineJoin::Miter,
+                _ => return None,
+            };
+            set!(s.text_mut().stroke_join, join)
+        },
         "stroke-linecap" => {
             let kw = c.ident()?;
             s.text_mut().stroke_round_cap = kw == "round";
             s.text_mut().stroke_square_cap = kw == "square";
             Some(())
         }
-        "pointer-events" => set!(s.text_mut().pointer_events, c.ident()? != "none"),
+        "pointer-events" => {
+            let kw = c.ident()?.to_ascii_lowercase();
+            set!(s.text_mut().pointer_events, PointerEvents::ALL.iter().find(|p| p.0 == kw)?.1)
+        },
         "vertical-align" => {
             let v = match c.lp() {
                 Some(l) => VerticalAlign::Length(l),
@@ -1737,8 +1760,14 @@ fn svg_paint(c: &mut Cur) -> Option<SvgPaint> {
     if c.eat_ident("none") {
         return Some(SvgPaint::None);
     }
+    for (kw, stroke) in [("context-fill", false), ("context-stroke", true)] {
+        if c.eat_ident(kw) {
+            return Some(SvgPaint::Context(stroke));
+        }
+    }
     if let Some(Image::Url(u)) = c.attempt(image) {
-        return Some(SvgPaint::Url(u.trim_start_matches('#').into()));
+        let instead = if c.eat_ident("none") { Some(SvgPaint::None) } else { c.color().map(SvgPaint::Color) };
+        return Some(SvgPaint::Url(u, instead.map(Box::new)));
     }
     c.color().map(SvgPaint::Color)
 }

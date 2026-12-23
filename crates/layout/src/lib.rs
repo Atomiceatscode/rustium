@@ -62,6 +62,8 @@ pub struct Fragment {
     pub node: Option<NodeId>,
     pub kind: FragmentKind,
     pub children: Vec<Fragment>,
+    /// The `foreignObject` elements inside an SVG element.
+    pub foreign: Vec<Fragment>,
     /// Positioned relative to the viewport rather than the page.
     pub fixed: bool,
     /// Padding resolved to pixels, for painting replaced content.
@@ -286,6 +288,7 @@ impl Fragment {
             node,
             kind: FragmentKind::Box,
             children: Vec::new(),
+            foreign: Vec::new(),
             fixed: false,
             padding: [0.0; 4],
             bars: [0.0; 2],
@@ -754,7 +757,7 @@ impl<'a> Layouter<'a> {
                 None => (None, false),
             },
             // The default object size, for content without a natural one.
-            Replaced::Svg { ratio: None } | Replaced::Placeholder => (Some((300.0, 150.0)), true),
+            Replaced::Svg { view: None } | Replaced::Placeholder => (Some((300.0, 150.0)), true),
             Replaced::Svg { .. } => (None, true),
             Replaced::Canvas { size, .. } => (Some(*size), true),
         }
@@ -771,7 +774,7 @@ impl<'a> Layouter<'a> {
             }
         }
         let svg_ratio = match r {
-            Replaced::Svg { ratio } => *ratio,
+            Replaced::Svg { view } => view.map(|v| v.0 / v.1),
             _ => None,
         };
         let is_image = matches!(r, Replaced::Image { .. } | Replaced::Canvas { .. });
@@ -828,6 +831,28 @@ impl<'a> Layouter<'a> {
         }
         let mut f = Fragment::new(b.style.clone(), b.node, w + e.bp_h(), h + e.bp_v());
         f.kind = FragmentKind::Replaced(r.clone());
+        if let Replaced::Svg { view } = r {
+            let kids = b.children.clone();
+            f.foreign = kids.into_iter().map(|k| self.layout_foreign(k, view.unwrap_or((w, h)))).collect();
+        }
+        f
+    }
+
+    /// Lays out the contents of a `foreignObject` element. Its place is
+    /// relative to the units around it.
+    fn layout_foreign(&mut self, id: BoxId, view: (f32, f32)) -> Fragment {
+        let s = &self.tree.get(id).style;
+        let at = |name: &str, basis: f32| {
+            let v = s.raw(name).and_then(|v| rustium_css::values::Cursor::new(v, Default::default()).lp());
+            v.map_or(0.0, |l| l.resolve(basis))
+        };
+        let (x, y) = (at("x", view.0), at("y", view.1));
+        let side = |v: &Size, basis: f32| if let Size::Lp(l) = v { l.resolve(basis).max(0.0) } else { 0.0 };
+        let (w, h) = (side(&s.width, view.0), side(&s.height, view.1));
+        let mut c = Constraint::new(w, Some(h), Width::Exact(w));
+        c.height = Some(h);
+        let mut f = self.layout(id, c);
+        (f.x, f.y) = (x, y);
         f
     }
 
@@ -931,7 +956,7 @@ impl<'a> Layouter<'a> {
             }
         }
         let ratio = match r {
-            Replaced::Svg { ratio } => *ratio,
+            Replaced::Svg { view } => view.map(|v| v.0 / v.1),
             _ => natural.filter(|n| n.1 > 0.0).map(|n| n.0 / n.1),
         };
         match (definite(&s.height, None), if s.aspect_auto { ratio.or(s.aspect_ratio) } else { s.aspect_ratio.or(ratio) }) {

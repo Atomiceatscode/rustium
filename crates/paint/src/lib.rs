@@ -15,7 +15,7 @@ pub use blend::Operator;
 pub use canvas::{Bounds, Canvas, Clip, Matrix, Path, Pixel, Rect};
 pub use effects::filter;
 pub use space::{space_below, transform_space, Projection, Space};
-pub use svg::{path_lines, render_document as render_svg, Stroke};
+pub use svg::{foreign_spaces, href, path_lines, render_document as render_svg, render_document_with as render_svg_with, Stroke};
 
 use bitmap::{GradientPaint, GradientShape, ImagePaint};
 use blend::composite;
@@ -319,6 +319,35 @@ pub fn hit_test(scene: &Scene, x: f32, y: f32, fonts: &mut FontContext, res: &mu
     }
 }
 
+/// Paints the contents of a `foreignObject` element, or finds what is at a
+/// device position.
+#[allow(clippy::too_many_arguments)]
+fn paint_foreign(
+    scene: &Scene,
+    f: &Fragment,
+    m: &Matrix,
+    clip: &Clip,
+    probe: Option<(f32, f32)>,
+    canvas: &mut Canvas,
+    fonts: &mut FontContext,
+    res: &mut Resources,
+) -> Option<NodeId> {
+    let cx = Context { m: *m, clip: clip.clone(), port_top: 0.0, lens: None, plane: None };
+    let target = match probe {
+        Some((x, y)) => Target::Probe(x, y, Hit::default()),
+        None => Target::Canvas(canvas),
+    };
+    let root_context = cx.clone();
+    let blends = effects::blends_within(f, scene);
+    let mut p =
+        Painter { scene, target, fonts, res, root_context, stencil: false, blends, backdrops: false, root_waits: false };
+    p.paint_unit(f, f.x, f.y, &cx, true);
+    match p.target {
+        Target::Probe(_, _, h) => h.node,
+        Target::Canvas(_) => None,
+    }
+}
+
 fn is_layer(s: &ComputedStyle) -> bool {
     s.is_positioned() || s.opacity < 1.0 || s.is_transformed() || s.mask.has_image() || s.is_effect()
 }
@@ -452,7 +481,7 @@ impl<'a> Painter<'a> {
         bounds: Bounds,
     ) -> Self {
         let root = Context { m: Matrix::scale(scene.scale, scene.scale), clip: Clip::new(bounds), port_top: 0.0, lens: None, plane: None };
-        let blends = effects::any(scene.page, &|s| s.blend_mode().is_some());
+        let blends = effects::blends_anywhere(scene.page, scene);
         let backdrops = effects::any(scene.page, &|s| !s.backdrop_filters().is_empty());
         Painter { scene, target, fonts, res, root_context: root, stencil: false, blends, backdrops, root_waits: false }
     }
@@ -500,7 +529,7 @@ impl<'a> Painter<'a> {
     /// Records a hit if the probed point is inside.
     fn probe(&mut self, node: Option<NodeId>, s: &ComputedStyle, r: &Rect, cx: &Context) {
         let Target::Probe(px, py, hit) = &mut self.target else { return };
-        if !s.text.pointer_events || !s.text.visible || !cx.clip.contains(*px, *py) {
+        if s.text.pointer_events == PointerEvents::None || !s.text.visible || !cx.clip.contains(*px, *py) {
             return;
         }
         let Some((x, y)) = cx.m.invert().map(|i| i.apply(*px, *py)) else { return };
@@ -626,12 +655,17 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// Whether a box is the contents of a `foreignObject`.
+    fn is_foreign(&self, f: &Fragment) -> bool {
+        f.node.and_then(|n| self.scene.doc.element(n)).is_some_and(|e| e.name == "foreignObject")
+    }
+
     /// Paints a box with the effects that apply to it as a whole.
     fn paint_group(&mut self, f: &Fragment, x: f32, y: f32, cx: &Context, own_layers: bool) {
         let s = &f.style;
         let masked = s.mask.has_image();
-        let isolated = is_stacking_context(s)
-            && (self.blends && effects::blends_within(f)
+        let isolated = (is_stacking_context(s) || self.is_foreign(f))
+            && (self.blends && effects::blends_within(f, self.scene)
                 || self.backdrops && s.is_backdrop_root() && effects::any(f, &|s| !s.backdrop_filters().is_empty()));
         if s.raw.is_empty() && s.opacity >= 1.0 && !masked && !isolated {
             return self.paint_self(f, x, y, cx, own_layers);
@@ -748,7 +782,7 @@ impl<'a> Painter<'a> {
         let k = self.scene.scale;
         let size = ((b.x1 - b.x0) as f32 / k, (b.y1 - b.y0) as f32 / k);
         let (mut canvas, clip) = (Canvas::new(1, 1), Clip::new(*area));
-        f(&mut svg::Outside::new(self.scene.doc, self.scene.styles, size, self.fonts, &mut canvas, &clip))
+        f(&mut svg::Outside::new(self.scene.doc, self.scene.styles, size, self.fonts, self.res, &mut canvas, &clip))
     }
 
     /// The layers of a mask put together, as alpha.
@@ -761,7 +795,7 @@ impl<'a> Painter<'a> {
             let mut layer = Canvas::layer(area);
             match &s.mask.image[i] {
                 Image::Url(u) if u.contains('#') && !self.res.images.contains_key(&**u) => {
-                    let id = u.split_once('#').map_or("", |u| u.1);
+                    let id = u;
                     if let Some(l) = self.outside(area, |o| o.mask(id, &boxes.border, &cx.m, area)) {
                         layer = l;
                     }
@@ -1531,7 +1565,22 @@ impl<'a> Painter<'a> {
     fn paint_replaced(&mut self, f: &Fragment, x: f32, y: f32, cx: &Context) {
         let FragmentKind::Replaced(kind) = &f.kind else { return };
         let s = &f.style;
-        if !self.drawing() || self.stencil || !s.text.visible {
+        let svg = matches!(kind, Replaced::Svg { .. });
+        if let (Target::Probe(px, py, hit), true, Some(node)) = (&mut self.target, svg, f.node) {
+            // The shapes inside have boxes of their own.
+            if cx.clip.contains(*px, *py) {
+                let p = &f.padding;
+                let content = padding_box(f, x, y).inset(p[TOP], p[RIGHT], p[BOTTOM], p[LEFT]);
+                let inside = cx.m.invert().map(|i| i.apply(*px, *py)).is_some_and(|(x, y)| content.contains(x, y));
+                if inside || !s.clips() {
+                    let (scene, at) = (self.scene, (*px, *py));
+                    let found = svg::hit(scene, node, &f.foreign, &content, &cx.m, at, self.fonts, self.res);
+                    hit.node = found.or(hit.node);
+                }
+            }
+            return;
+        }
+        if !self.drawing() || self.stencil || !s.text.visible && !svg {
             return;
         }
         let p = &f.padding;
@@ -1560,7 +1609,7 @@ impl<'a> Painter<'a> {
                     cx.clip = cx.clip.intersect(&content, &[(0.0, 0.0); 4], &cx.m);
                 }
                 if let Target::Canvas(c) = &mut self.target {
-                    svg::draw(self.scene.doc, self.scene.styles, node, &content, &cx.m, &cx.clip, c, Some(self.fonts));
+                    svg::draw(self.scene.doc, self.scene.styles, node, Some((self.scene, &f.foreign)), &content, &cx.m, &cx.clip, c, Some(self.fonts), Some(self.res));
                 }
             }
             Replaced::Canvas { key, .. } => {

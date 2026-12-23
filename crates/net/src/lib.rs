@@ -8,7 +8,7 @@
 pub mod blobs;
 mod cache;
 mod cookies;
-mod data;
+pub mod data;
 mod h2;
 mod hpack;
 mod hsts;

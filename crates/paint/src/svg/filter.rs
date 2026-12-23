@@ -2,8 +2,9 @@
 //! a picture from others.
 
 use super::noise::Noise;
-use super::{length, numbers, Renderer};
-use crate::canvas::{premultiply, Bounds, Canvas, Matrix, Rect};
+use super::refs::Mode;
+use super::{href, length, numbers, Renderer};
+use crate::canvas::{premultiply, Bounds, Canvas, Clip, Matrix, Rect};
 use crate::{blend, effects, Operator};
 use rustium_css::effects::Filter;
 use rustium_css::values::{Cursor, Units};
@@ -390,9 +391,25 @@ impl Renderer<'_> {
         premultiply(color.map_or(usual, |c| c.unwrap_or(own))).map(|v| v as f32 / 255.0 * a)
     }
 
+    /// Draws what an `feImage` element refers to.
+    fn filter_image(&mut self, e: &Element, layer: &mut Canvas, area: &Rect, m: &Matrix) {
+        let Some(link) = href(e) else { return };
+        let clip = Clip::new(layer.bounds());
+        self.nesting += 1;
+        if self.nesting < 6 {
+            let own = link.starts_with('#').then(|| self.find(link)).flatten();
+            let mut r = self.apart(layer, clip, Mode::Draw);
+            match own {
+                Some(n) => r.element(n, m, 1),
+                None => r.picture(link, area, e.attr("preserveAspectRatio").unwrap_or(""), m),
+            }
+        }
+        self.nesting -= 1;
+    }
+
     /// Runs the steps of a `filter` element on a layer.
     pub(super) fn filter_element(&mut self, id: &str, layer: &mut Canvas, bounds: &Rect, m: &Matrix, current: Color) {
-        let Some(n) = self.by_id(id) else { return };
+        let Some(n) = self.find(id) else { return };
         let Some(e) = self.doc.element(n).filter(|e| e.name == "filter") else { return };
         let region = self.region(e, "filterUnits", bounds);
         let in_box = e.attr("primitiveUnits") == Some("objectBoundingBox");
@@ -447,9 +464,33 @@ impl Renderer<'_> {
                 let c = Picture::filled(1, self.step_color(c, name, current), false);
                 c.converted(linear).pixels[0]
             };
+            // The part of the filter's area that the step fills.
+            let side = |name: &str, own: f32, from: f32| {
+                let v = e.attr(name)?.trim();
+                let basis = match name {
+                    _ if in_box => own,
+                    "x" | "width" => self.viewport.0,
+                    _ => self.viewport.1,
+                };
+                match v.strip_suffix('%') {
+                    Some(p) => Some(p.parse::<f32>().ok()? / 100.0 * basis + from),
+                    None => Some(length(v)? * if in_box { own } else { 1.0 } + from),
+                }
+            };
+            let start = if in_box { (bounds.x0, bounds.y0) } else { (0.0, 0.0) };
+            let mut area = region;
+            area.x0 = side("x", size.0, start.0).unwrap_or(area.x0);
+            area.y0 = side("y", size.1, start.1).unwrap_or(area.y0);
+            area.x1 = side("width", size.0, area.x0).unwrap_or(area.x1);
+            area.y1 = side("height", size.1, area.y0).unwrap_or(area.y1);
             let step = Step { e, w: w as i64, h: h as i64, origin: (b.x0, b.y0), scale, m: *m };
             let elements = || self.doc.children(c).iter().filter_map(|&c| self.doc.element(c));
             let mut out = match e.name.as_str() {
+                "feImage" => {
+                    let mut layer = Canvas::layer(&b);
+                    self.filter_image(e, &mut layer, &area, m);
+                    Picture::of(&layer).converted(linear)
+                }
                 "feFlood" => Picture::filled(count, color("flood-color"), linear),
                 "feOffset" => step.offset(&get("in"), step.num("dx", 0.0), step.num("dy", 0.0)),
                 "feGaussianBlur" => step.blur(&get("in"), step.pair("stdDeviation", 0.0)),
@@ -506,25 +547,6 @@ impl Renderer<'_> {
                 }
                 _ => Picture::filled(count, [0.0; 4], linear),
             };
-            // The part of the filter's area that the step fills.
-            let side = |name: &str, own: f32, from: f32| {
-                let v = e.attr(name)?.trim();
-                let basis = match name {
-                    _ if in_box => own,
-                    "x" | "width" => self.viewport.0,
-                    _ => self.viewport.1,
-                };
-                match v.strip_suffix('%') {
-                    Some(p) => Some(p.parse::<f32>().ok()? / 100.0 * basis + from),
-                    None => Some(length(v)? * if in_box { own } else { 1.0 } + from),
-                }
-            };
-            let start = if in_box { (bounds.x0, bounds.y0) } else { (0.0, 0.0) };
-            let mut area = region;
-            area.x0 = side("x", size.0, start.0).unwrap_or(area.x0);
-            area.y0 = side("y", size.1, start.1).unwrap_or(area.y0);
-            area.x1 = side("width", size.0, area.x0).unwrap_or(area.x1);
-            area.y1 = side("height", size.1, area.y0).unwrap_or(area.y1);
             let area = device(&area.intersect(&region));
             cut(&mut out, &area);
             let own = ["flood-color", "lighting-color"].iter().any(|p| {
@@ -533,7 +555,7 @@ impl Renderer<'_> {
             });
             let nodes = elements().filter(|e| e.name == "feMergeNode");
             let secret = match e.name.as_str() {
-                "feFlood" | "feTurbulence" => own,
+                "feFlood" | "feTurbulence" | "feImage" => own,
                 "feMerge" => nodes.into_iter().any(|e| input(e, "in").2),
                 "feBlend" | "feComposite" | "feDisplacementMap" => input(e, "in").2 || input(e, "in2").2,
                 _ => own || input(e, "in").2,

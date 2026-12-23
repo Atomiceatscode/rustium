@@ -154,14 +154,64 @@ impl DecorationLines {
     }
 }
 
+/// How the lines of a stroke meet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LineJoin {
+    Miter,
+    Round,
+    Bevel,
+}
+
+/// Which parts of an element the pointer finds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PointerEvents {
+    Auto,
+    None,
+    VisiblePainted,
+    VisibleFill,
+    VisibleStroke,
+    Visible,
+    Painted,
+    Fill,
+    Stroke,
+    All,
+    BoundingBox,
+}
+
+impl PointerEvents {
+    pub const ALL: [(&'static str, PointerEvents); 11] = [
+        ("auto", PointerEvents::Auto),
+        ("none", PointerEvents::None),
+        ("visiblepainted", PointerEvents::VisiblePainted),
+        ("visiblefill", PointerEvents::VisibleFill),
+        ("visiblestroke", PointerEvents::VisibleStroke),
+        ("visible", PointerEvents::Visible),
+        ("painted", PointerEvents::Painted),
+        ("fill", PointerEvents::Fill),
+        ("stroke", PointerEvents::Stroke),
+        ("all", PointerEvents::All),
+        ("bounding-box", PointerEvents::BoundingBox),
+    ];
+    /// Whether only what is painted counts.
+    pub fn is_painted(self) -> bool {
+        matches!(self, PointerEvents::Auto | PointerEvents::VisiblePainted | PointerEvents::Painted)
+    }
+    pub fn keyword(self) -> &'static str {
+        Self::ALL.iter().find(|p| p.1 == self).map_or("auto", |p| p.0)
+    }
+}
+
 /// The `fill` or `stroke` of an SVG shape.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SvgPaint {
     None,
     /// `None` is `currentcolor`.
     Color(Option<Color>),
-    /// A paint server such as a gradient, by element id.
-    Url(Rc<str>),
+    /// A paint server such as a gradient, by address, and what to use if
+    /// there is none.
+    Url(Rc<str>, Option<Box<SvgPaint>>),
+    /// The fill, or the stroke if set, of what a marker or `use` stands for.
+    Context(bool),
 }
 
 /// Which built-in control an element looks like (`appearance`).
@@ -321,7 +371,7 @@ pub struct TextStyle {
     pub list_style_inside: bool,
     pub visible: bool,
     pub cursor: Cursor,
-    pub pointer_events: bool,
+    pub pointer_events: PointerEvents,
     /// `user-select: none`.
     pub no_select: bool,
     pub border_collapse: bool,
@@ -330,12 +380,14 @@ pub struct TextStyle {
     pub fill: SvgPaint,
     pub stroke: SvgPaint,
     pub stroke_width: f32,
+    /// The part of the width that is relative to the viewport.
+    pub stroke_part: f32,
     pub fill_opacity: f32,
     pub stroke_opacity: f32,
     pub fill_even_odd: bool,
     pub stroke_round_cap: bool,
     pub stroke_square_cap: bool,
-    pub stroke_round_join: bool,
+    pub stroke_join: LineJoin,
     pub accent_color: Option<Color>,
     /// Thumb and track.
     pub scrollbar_color: Option<(Color, Color)>,
@@ -615,7 +667,7 @@ impl Default for TextStyle {
             list_style_inside: false,
             visible: true,
             cursor: Cursor::Auto,
-            pointer_events: true,
+            pointer_events: PointerEvents::Auto,
             no_select: false,
             border_collapse: false,
             border_spacing: (0.0, 0.0),
@@ -623,12 +675,13 @@ impl Default for TextStyle {
             fill: SvgPaint::Color(Some(Color::BLACK)),
             stroke: SvgPaint::None,
             stroke_width: 1.0,
+            stroke_part: 0.0,
             fill_opacity: 1.0,
             stroke_opacity: 1.0,
             fill_even_odd: false,
             stroke_round_cap: false,
             stroke_square_cap: false,
-            stroke_round_join: false,
+            stroke_join: LineJoin::Miter,
             accent_color: None,
             scrollbar_color: None,
             vars: Rc::default(),

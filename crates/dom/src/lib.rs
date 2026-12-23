@@ -179,6 +179,8 @@ pub struct Document {
     slots: RefCell<Slots>,
     /// What scripts assigned to slots of `slotAssignment: "manual"` roots.
     pub manual_slots: HashMap<NodeId, Vec<NodeId>>,
+    /// Trees of other documents that elements refer to, by address.
+    pub externals: HashMap<String, NodeId>,
 }
 
 impl Default for Document {
@@ -202,6 +204,7 @@ impl Document {
             has_shadow: false,
             slots: RefCell::default(),
             manual_slots: HashMap::new(),
+            externals: HashMap::new(),
         }
     }
 
@@ -259,6 +262,11 @@ impl Document {
     }
 
     /// Sets an attribute without a namespace.
+    /// The address of the script that a `script` element refers to.
+    pub fn script_address(&self, id: NodeId) -> Option<&str> {
+        let e = self.element(id)?;
+        if e.ns == Namespace::Svg { e.attr("href").or_else(|| e.attr("xlink:href")) } else { e.attr("src") }
+    }
     pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
         self.version += 1;
         if name == "id" {
@@ -291,6 +299,12 @@ impl Document {
         Some(old)
     }
 
+    /// The element that an address refers to, seen from one in the same tree.
+    pub fn referred(&self, from: NodeId, url: &str) -> Option<NodeId> {
+        let (url, id) = url.trim().split_once('#')?;
+        let root = if url.is_empty() { self.root(from) } else { *self.externals.get(url)? };
+        self.by_id(root, id)
+    }
     /// The first element in the tree of `root` that has an id.
     pub fn by_id(&self, root: NodeId, id: &str) -> Option<NodeId> {
         let mut list = self.ids.get(id)?.iter().copied().filter(|&n| self.attr(n, "id") == Some(id) && self.root(n) == root);

@@ -7,7 +7,7 @@ use rustium_dom::{Document, Element, NodeId};
 use std::fmt::Write;
 
 /// SVG presentation attributes (SVG 2 §6.6).
-pub fn svg_presentation_attributes(e: &Element) -> Vec<Declaration> {
+pub fn svg_presentation_attributes(e: &Element, outer: bool) -> Vec<Declaration> {
     const PROPERTIES: &[&str] = &[
         "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "fill-rule", "fill-opacity",
         "stroke-opacity", "opacity", "color", "display", "visibility", "clip-path", "clip-rule", "color-interpolation",
@@ -21,25 +21,72 @@ pub fn svg_presentation_attributes(e: &Element) -> Vec<Declaration> {
     ];
     /// Those that need a unit in style sheets but not here.
     const LENGTHS: &[&str] = &["font-size", "letter-spacing", "word-spacing", "stroke-dashoffset"];
+    let geometry: &[&str] = match e.name.as_str() {
+        "rect" => &["x", "y", "width", "height", "rx", "ry"],
+        "circle" => &["cx", "cy", "r"],
+        "ellipse" => &["cx", "cy", "rx", "ry"],
+        "image" | "foreignObject" | "use" => &["x", "y", "width", "height"],
+        "svg" => &["x", "y"],
+        "symbol" => &["x", "y", "width", "height"],
+        _ => &[],
+    };
     let mut css = String::new();
     for a in &e.attrs {
         let name = a.name.as_str();
-        if PROPERTIES.contains(&name) && !a.value.contains([';', '{', '}']) {
+        if geometry.contains(&name) && !a.value.contains([';', '{', '}']) {
+            let v = a.value.trim();
+            let _ = write!(css, "{name}:{v}{};", if v.parse::<f32>().is_ok() { "px" } else { "" });
+        } else if PROPERTIES.contains(&name) && !a.value.contains([';', '{', '}']) {
             let unit = if LENGTHS.contains(&name) && a.value.trim().parse::<f32>().is_ok() { "px" } else { "" };
             let _ = write!(css, "{name}:{}{unit};", a.value.trim());
         } else if a.name == "space" && a.value == "preserve" {
             css.push_str("white-space:pre;");
+        } else if e.name == "svg" && outer && name == "transform" {
+            if let Some(t) = transform(&a.value) {
+                let _ = write!(css, "transform:{t};");
+            }
         } else if e.name == "svg" && matches!(name, "width" | "height") {
             if let Some(d) = parse_dimension(&a.value) {
                 let _ = write!(css, "{name}:{d};");
             }
         }
     }
-    if e.name != "svg" {
+    if e.name != "svg" || !outer {
         // Elements without a CSS box turn around the corner of the viewport.
         css.insert_str(0, "transform-origin:0 0;");
     }
     parse_declarations(&css)
+}
+
+/// The value of a `transform` attribute as one of the property, which wants
+/// units.
+fn transform(v: &str) -> Option<String> {
+    let mut out = String::new();
+    let separator = |c: char| c.is_ascii_whitespace() || c == ',';
+    for part in v.split(')') {
+        let part = part.trim_matches(separator);
+        if part.is_empty() {
+            continue;
+        }
+        let (name, args) = part.split_once('(')?;
+        // Path data has the same notation for numbers.
+        let a: Vec<f32> = args.split(separator).filter(|s| !s.is_empty()).map(|s| s.parse().ok()).collect::<Option<_>>()?;
+        let _ = match (name.trim(), &a[..]) {
+            ("matrix", [a, b, c, d, e, f]) => write!(out, "matrix({a},{b},{c},{d},{e},{f})"),
+            ("translate", [x]) => write!(out, "translate({x}px)"),
+            ("translate", [x, y]) => write!(out, "translate({x}px,{y}px)"),
+            ("scale", [x]) => write!(out, "scale({x})"),
+            ("scale", [x, y]) => write!(out, "scale({x},{y})"),
+            ("rotate", [a]) => write!(out, "rotate({a}deg)"),
+            ("rotate", [a, x, y]) => {
+                write!(out, "translate({x}px,{y}px) rotate({a}deg) translate({}px,{}px)", -x, -y)
+            }
+            ("skewX" | "skewY", [a]) => write!(out, "{}({a}deg)", name.trim()),
+            _ => return None,
+        };
+        out.push(' ');
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 pub fn presentational_hints(doc: &Document, n: NodeId, e: &Element) -> Vec<Declaration> {

@@ -88,8 +88,9 @@ impl Stylesheet {
         let mut in_url = false;
         for t in &mut tokens {
             match t {
-                Token::Url(u) => *u = resolve(u).into(),
-                Token::String(u) if in_url => *u = resolve(u).into(),
+                // A mere fragment always means the document of the element.
+                Token::Url(u) if !u.starts_with('#') => *u = resolve(u).into(),
+                Token::String(u) if in_url && !u.starts_with('#') => *u = resolve(u).into(),
                 Token::Whitespace => continue,
                 _ => {}
             }
