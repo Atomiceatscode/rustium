@@ -97,7 +97,13 @@ pub struct ControlState {
     /// Start and end of the selected text in UTF-16 units, and whether the
     /// caret is at its start (1) or end (2).
     pub selection: (u32, u32, u8),
+    /// `SOFT_CHECK` and `BLANK`.
+    pub soft: u8,
 }
+/// `checked` follows from other controls: an attribute may still change it.
+pub const SOFT_CHECK: u8 = 1;
+/// A drop-down `<select>` that shows no option at all.
+pub const BLANK: u8 = 4;
 
 impl Element {
     /// Checkedness of an input, or selectedness of an option.
@@ -191,6 +197,8 @@ pub struct Document {
     pub externals: HashMap<String, NodeId>,
     /// Modal dialogs and open popovers, the topmost last.
     pub top_layer: Vec<NodeId>,
+    /// Controls outside of the form that the parser gave them, with that form.
+    pub loose: Vec<(NodeId, NodeId)>,
 }
 
 impl Default for Document {
@@ -218,6 +226,7 @@ impl Document {
             manual_slots: HashMap::new(),
             externals: HashMap::new(),
             top_layer: Vec::new(),
+            loose: Vec::new(),
         }
     }
 
@@ -372,9 +381,12 @@ impl Document {
     /// The form that a control belongs to.
     pub fn form_of(&self, n: NodeId) -> Option<NodeId> {
         if let Some(id) = self.attr(n, "form") {
-            return self.descendants(self.root(n)).find(|&f| self.attr(f, "id") == Some(id)).filter(|&f| self.is_html(f, "form"));
+            if self.is_connected(n) {
+                return self.by_id(self.root(n), id).filter(|&f| !id.is_empty() && self.is_html(f, "form"));
+            }
         }
-        std::iter::successors(self.parent(n), |&p| self.parent(p)).find(|&p| self.is_html(p, "form"))
+        let given = self.loose.iter().find(|l| l.0 == n).map(|l| l.1);
+        given.or_else(|| std::iter::successors(self.parent(n), |&p| self.parent(p)).find(|&p| self.is_html(p, "form")))
     }
 
     /// The level of a heading, with the offsets of what it is in.
@@ -461,7 +473,77 @@ impl Document {
 
     /// The options of a `<select>`, in order.
     pub fn options(&self, select: NodeId) -> Vec<NodeId> {
-        self.descendants(select).filter(|&o| self.is_html(o, "option")).collect()
+        fn walk(doc: &Document, n: NodeId, grouped: bool, out: &mut Vec<NodeId>) {
+            for &c in doc.children(n) {
+                let Some(e) = doc.element(c) else { continue };
+                let html = e.ns == Namespace::Html;
+                match e.name.as_str() {
+                    "option" if html => out.push(c),
+                    "select" | "hr" | "datalist" if html => {}
+                    "optgroup" if html => {
+                        if !grouped {
+                            walk(doc, c, true, out);
+                        }
+                    }
+                    _ => walk(doc, c, grouped, out),
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(self, select, false, &mut out);
+        out
+    }
+    /// The `<select>` that an option belongs to, or that a new option inside
+    /// of `n` would belong to.
+    pub fn select_around(&self, n: NodeId) -> Option<NodeId> {
+        let mut grouped = false;
+        for p in std::iter::successors(Some(n), |&p| self.parent(p)) {
+            let Some(e) = self.element(p).filter(|e| e.ns == Namespace::Html) else { continue };
+            match e.name.as_str() {
+                "select" => return Some(p),
+                "option" | "hr" | "datalist" => return None,
+                "optgroup" if std::mem::replace(&mut grouped, true) => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+    /// Whether an option cannot be chosen, itself or with its group.
+    pub fn option_disabled(&self, o: NodeId) -> bool {
+        self.attr(o, "disabled").is_some()
+            || std::iter::successors(self.parent(o), |&p| self.parent(p))
+                .take_while(|&p| !self.is_html(p, "select"))
+                .find(|&p| self.is_html(p, "optgroup"))
+                .is_some_and(|g| self.attr(g, "disabled").is_some())
+    }
+    /// The options of a `<select>` that are chosen.
+    pub fn chosen_options(&self, select: NodeId) -> Vec<NodeId> {
+        if self.is_list_box(select) {
+            if self.attr(select, "multiple").is_none() {
+                return self.options(select).into_iter().rev().find(|&o| self.is_checked(o)).into_iter().collect();
+            }
+            self.options(select).into_iter().filter(|&o| self.is_checked(o)).collect()
+        } else {
+            self.selected_option(select).into_iter().collect()
+        }
+    }
+    /// The text of an option, without that of scripts in it.
+    pub fn option_text(&self, o: NodeId) -> String {
+        fn walk(doc: &Document, n: NodeId, out: &mut String) {
+            for &c in doc.children(n) {
+                match &doc.node(c).data {
+                    NodeData::Text(t) => out.push_str(t),
+                    NodeData::Element(e) if matches!((e.ns, e.name.as_str()), (Namespace::Html, "script" | "img") | (Namespace::Svg, "script")) => {}
+                    _ => walk(doc, c, out),
+                }
+            }
+        }
+        let mut s = String::new();
+        walk(self, o, &mut s);
+        s.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
+    }
+    pub fn option_value(&self, o: NodeId) -> String {
+        self.attr(o, "value").map_or_else(|| self.option_text(o), str::to_string)
     }
 
     /// Whether a `<select>` shows its options as a list instead of a menu.
@@ -474,7 +556,10 @@ impl Document {
     pub fn selected_option(&self, select: NodeId) -> Option<NodeId> {
         let options = self.options(select);
         let chosen = options.iter().rev().copied().find(|&o| self.is_checked(o));
-        chosen.or_else(|| options.iter().copied().find(|&o| self.attr(o, "disabled").is_none()))
+        if chosen.is_none() && self.element(select).is_some_and(|e| e.state.soft & BLANK != 0) {
+            return None;
+        }
+        chosen.or_else(|| options.iter().copied().find(|&o| !self.option_disabled(o)))
     }
 
     pub fn is_html(&self, id: NodeId, name: &str) -> bool {
@@ -504,6 +589,11 @@ impl Document {
         let i = self.index(id);
         self.nodes[id.0 as usize].parent = None;
         self.node_mut(p).children.remove(i);
+        if !self.loose.is_empty() {
+            let mut loose = std::mem::take(&mut self.loose);
+            loose.retain(|&(c, f)| self.root(c) == self.root(f));
+            self.loose = loose;
+        }
     }
 
     /// The position of a node among its siblings.
@@ -730,6 +820,8 @@ impl Document {
         let mut data = self.node(id).data.clone();
         if let NodeData::Element(e) = &mut data {
             e.template = e.template.map(|t| self.clone_subtree(t));
+            e.state.selection = (0, 0, 0);
+            e.state.layer = 0;
             e.shadow = None;
         }
         self.create(data)

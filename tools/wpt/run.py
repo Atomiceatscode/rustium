@@ -73,7 +73,7 @@ def pages():
             variants = meta(text, "variant")
         elif name.endswith(".worker.js"):
             file, variants = file[:-3] + ".html", meta(text, "variant")
-        elif name.endswith(".js") or args.workers or "testharness.js" not in text or "testdriver-actions" in text:
+        elif name.endswith(".js") or args.workers or "testharness.js" not in text:
             continue
         else:
             variants = re.findall(r"""<meta\s+name=["']?variant["']?\s+content=["']?([^"'>]*)""", text)
@@ -85,7 +85,7 @@ def run(page):
     """Returns the page, what the harness reported, and why there is no report."""
     origin = args.https if ".https." in page else args.http
     command = [args.exe, "--headless", "--enable-logging", "--window-size=800,600",
-               f"--timeout={args.timeout}", "--until-console=WPT:", origin + page]
+               f"--timeout={args.timeout}", "--input-from-console", "--until-console=WPT:", origin + page]
     try:
         done = subprocess.run(command, capture_output=True, timeout=args.timeout / 1000 + 28)
     except subprocess.TimeoutExpired:

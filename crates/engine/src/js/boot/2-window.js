@@ -1341,7 +1341,13 @@ class Navigator {
   registerProtocolHandler() {}
 }
 const LANGUAGES = Object.freeze(['en-US', 'en']);
-const ACTIVATION = Object.freeze({ hasBeenActive: true, isActive: true });
+class UserActivation {
+  constructor(key) { secret(key); }
+  get hasBeenActive() { return N.activation() > 0; }
+  get isActive() { return N.activation() === 2; }
+}
+expose('UserActivation', UserActivation);
+const ACTIVATION = new UserActivation(SECRET);
 class Clipboard extends EventTarget {
   constructor(key) { secret(key); super(); }
   async writeText(s) { N.copy(`${s}`); }

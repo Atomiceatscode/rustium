@@ -274,6 +274,14 @@ pub struct Core {
     pub(crate) images: HashMap<String, ImageState>,
     /// Elements that ask for the focus, in the order that they came.
     pub(crate) autofocus: Vec<NodeId>,
+    /// Forms that are asking whether they may be sent, or reset.
+    pub(crate) submitting: Vec<NodeId>,
+    /// Where Tab goes on from if nothing has the focus.
+    pub(crate) start_at: Option<NodeId>,
+    pub(crate) activation: Option<crate::js::frames::Activation>,
+    pub(crate) resetting: Vec<NodeId>,
+    /// Names that the controls of forms have been found by.
+    pub(crate) past_names: HashMap<(NodeId, String), NodeId>,
     /// A script has moved the focus in a way that settles where it goes.
     pub(crate) no_autofocus: bool,
     /// The addresses of other documents that have been asked for.
@@ -384,6 +392,11 @@ impl Core {
             adopted: HashMap::new(),
             images: HashMap::new(),
             autofocus: Vec::new(),
+            submitting: Vec::new(),
+            start_at: None,
+            activation: None,
+            resetting: Vec::new(),
+            past_names: HashMap::new(),
             no_autofocus: false,
             externals: Default::default(),
             canvases: HashMap::new(),

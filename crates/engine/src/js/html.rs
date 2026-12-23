@@ -7,7 +7,7 @@ use super::*;
 use crate::forms;
 use crate::interact;
 use rustium_css::style::{Display, WhiteSpace};
-use rustium_dom::Element;
+use rustium_dom::{Element, BLANK, SOFT_CHECK};
 use rustium_url::Part;
 use Reflect::*;
 
@@ -83,33 +83,118 @@ pub(crate) fn set_checked(core: &mut Core, n: NodeId, on: bool) {
 }
 
 fn select_of(core: &Core, option: NodeId) -> Option<NodeId> {
-    std::iter::successors(core.doc.parent(option), |&p| core.doc.parent(p)).find(|&p| is(core, p, "select"))
+    core.doc.select_around(core.doc.parent(option)?)
 }
 pub(crate) fn selected_index(core: &Core, select: NodeId) -> i32 {
     let options = core.doc.options(select);
-    let on = if core.doc.is_list_box(select) {
-        options.iter().position(|&o| core.doc.is_checked(o))
-    } else {
-        core.doc.selected_option(select).and_then(|s| options.iter().position(|&o| o == s))
-    };
-    on.map_or(-1, |i| i as i32)
+    let first = core.doc.chosen_options(select).first().copied();
+    first.and_then(|s| options.iter().position(|&o| o == s)).map_or(-1, |i| i as i32)
 }
 fn put_selected(core: &mut Core, option: NodeId, on: bool) {
     if let Some(e) = core.doc.element_mut(option) {
         e.state.checked = Some(on);
+        e.state.soft &= !SOFT_CHECK;
     }
 }
 pub(crate) fn select_index(core: &mut Core, select: NodeId, i: i32) {
-    for (k, o) in core.doc.options(select).into_iter().enumerate() {
+    let options = core.doc.options(select);
+    let blank = !(0..options.len() as i32).contains(&i);
+    for (k, o) in options.into_iter().enumerate() {
         put_selected(core, o, k as i32 == i);
+    }
+    if let Some(e) = core.doc.element_mut(select) {
+        e.state.soft = e.state.soft & !BLANK | if blank { BLANK } else { 0 };
     }
     core.mark(crate::core::Dirty::Style);
 }
 fn option_value(core: &Core, o: NodeId) -> String {
-    core.doc.attr(o, "value").map_or_else(|| option_text(core, o), str::to_string)
+    core.doc.option_value(o)
 }
 fn option_text(core: &Core, o: NodeId) -> String {
-    core.doc.text_content(o).split_ascii_whitespace().collect::<Vec<_>>().join(" ")
+    core.doc.option_text(o)
+}
+
+/// What an attribute of an input, option or select changes about its state.
+pub(crate) fn control_changed(core: &mut Core, n: NodeId, name: &str, old: Option<&str>, new: Option<&str>) {
+    let doc = &mut core.doc;
+    let Some(e) = doc.element(n).filter(|e| e.ns == Namespace::Html) else { return };
+    let (soft, had, has) = (e.state.soft, old.is_some(), new.is_some());
+    let undecided = e.state.checked.is_none() || soft & SOFT_CHECK != 0;
+    match (e.name.as_str(), name) {
+        ("option", "selected") if had != has && undecided => {
+            let select = doc.parent(n).and_then(|p| doc.select_around(p));
+            if let Some(e) = doc.element_mut(n) {
+                e.state.checked = Some(has);
+                e.state.soft |= SOFT_CHECK;
+            }
+            if let Some(s) = select {
+                if has {
+                    forms::single_option(doc, s, Some(n));
+                } else {
+                    forms::unblank(doc, s);
+                }
+            }
+        }
+        ("select", "multiple" | "size") if name == "size" || had != has => {
+            let small = doc.attr(n, "size").and_then(parse_int).unwrap_or(1) <= 1;
+            if name == "multiple" && has && small && soft & BLANK == 0 {
+                // What the drop-down showed by itself stays chosen.
+                let options = doc.options(n);
+                if !options.iter().any(|&o| doc.is_checked(o)) {
+                    let first = options.into_iter().find(|&o| !doc.option_disabled(o));
+                    if let Some(e) = first.and_then(|o| doc.element_mut(o)) {
+                        e.state.checked = Some(true);
+                        e.state.soft |= SOFT_CHECK;
+                    }
+                }
+            }
+            forms::single_option(doc, n, None);
+        }
+        ("input", "checked") if had != has && undecided => {
+            if let Some(e) = doc.element_mut(n) {
+                e.state.checked = None;
+                e.state.soft &= !SOFT_CHECK;
+            }
+            if has {
+                forms::regroup(doc, n);
+            }
+        }
+        ("input", "name" | "form") if doc.is_checked(n) => forms::regroup(doc, n),
+        ("input", "type") => type_changed(core, n, old),
+        _ => {}
+    }
+}
+/// An input became one of another type (§4.10.5).
+fn type_changed(core: &mut Core, n: NodeId, old: Option<&str>) {
+    let known = |t: String| if KNOWN_TYPES.contains(&t.as_str()) { t } else { "text".to_string() };
+    let was = known(old.unwrap_or("text").to_ascii_lowercase());
+    let is = known(forms::input_type(&core.doc, n));
+    if was == is {
+        return;
+    }
+    let raw = core.doc.control_value(n);
+    let (from, to) = (value_mode(&was), value_mode(&is));
+    let Some(e) = core.doc.element(n) else { return };
+    let shown = if from == Mode::Value { sanitize(e, &was, &raw) } else { String::new() };
+    if from == Mode::Value && !shown.is_empty() && matches!(to, Mode::Default | Mode::On) {
+        core.set_attribute(n, "value", &shown);
+    }
+    let Some(e) = core.doc.element_mut(n) else { return };
+    // A value that nobody has set follows the attribute.
+    let keep = e.state.value.is_some() && from == Mode::Value && to == Mode::Value;
+    let value = keep.then(|| sanitize(e, &is, &shown));
+    let end = node::units(&sanitize(e, &is, value.as_deref().unwrap_or(&raw)));
+    e.state.value = value;
+    let s = e.state.selection;
+    e.state.selection = if selects(&was) { (s.0.min(end), s.1.min(end), s.2) } else { (0, 0, 0) };
+    if is == "radio" && core.doc.is_checked(n) {
+        forms::regroup(&mut core.doc, n);
+    }
+    core.mark(crate::core::Dirty::Style);
+}
+/// Whether text in an input of a type can be selected by scripts.
+fn selects(ty: &str) -> bool {
+    matches!(ty, "text" | "search" | "url" | "tel" | "password") || !KNOWN_TYPES.contains(&ty)
 }
 
 pub(crate) fn set_option(vm: &mut Vm, select: NodeId, i: usize, v: Value) -> Res<()> {
@@ -140,13 +225,18 @@ pub(crate) fn set_option(vm: &mut Vm, select: NodeId, i: usize, v: Value) -> Res
 pub(crate) fn set_option_count(vm: &mut Vm, select: NodeId, n: usize) {
     let core = core(vm);
     let options = core.doc.options(select);
-    for &o in options.iter().skip(n) {
+    for &o in options.iter().skip(n).rev() {
         core.remove(o);
     }
-    for _ in options.len()..n.min(100_000) {
-        let o = core.doc.create_element(Namespace::Html, "option", Vec::new());
-        core.insert(select, o, None);
+    if n > 100_000 || n <= options.len() {
+        return settle(vm);
     }
+    let all = core.doc.create(NodeData::Fragment);
+    for _ in options.len()..n {
+        let o = core.doc.create_element(Namespace::Html, "option", Vec::new());
+        core.doc.append(all, o);
+    }
+    core.insert(select, all, None);
     settle(vm);
 }
 pub(crate) fn add_option(vm: &mut Vm, select: NodeId, args: &[Value]) -> Res {
@@ -190,6 +280,24 @@ fn value_mode(ty: &str) -> Mode {
         _ => Mode::Value,
     }
 }
+/// Whether a text is a valid floating-point number (§2.3.4.3).
+fn is_number(v: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let (m, e) = v.split_once(['e', 'E']).map_or((v, None), |(m, e)| (m, Some(e)));
+    let m = m.strip_prefix('-').unwrap_or(m);
+    let whole = m.split_once('.').map_or(digits(m), |(a, b)| (a.is_empty() || digits(a)) && digits(b));
+    whole && e.is_none_or(|e| digits(e.strip_prefix(['-', '+']).unwrap_or(e))) && v.parse::<f64>().is_ok_and(f64::is_finite)
+}
+/// An e-mail address with its host in ASCII.
+fn ascii_host(v: &str) -> String {
+    match v.split_once('@').filter(|(_, h)| !h.is_ascii()) {
+        Some((name, host)) => match rustium_url::Host::parse(host, false) {
+            Ok(rustium_url::Host::Domain(h)) => format!("{name}@{h}"),
+            _ => v.to_string(),
+        },
+        None => v.to_string(),
+    }
+}
 /// The value sanitization algorithms (§4.10.5.1).
 fn sanitize(e: &Element, ty: &str, v: &str) -> String {
     let line = || v.replace(['\r', '\n'], "");
@@ -198,22 +306,22 @@ fn sanitize(e: &Element, ty: &str, v: &str) -> String {
         "url" => trimmed(line()),
         "email" => {
             if e.attr("multiple").is_some() {
-                return v.split(',').map(|p| p.trim()).collect::<Vec<_>>().join(",");
+                return v.split(',').map(|p| ascii_host(p.trim())).collect::<Vec<_>>().join(",");
             }
-            trimmed(line())
+            ascii_host(&trimmed(line()))
         }
         "number" => {
-            let ok = parse_float(v).is_some_and(|n| n.is_finite())
-                && v.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'.' | b'e' | b'E' | b'+'))
-                && !v.starts_with('+');
-            if ok { v.to_string() } else { String::new() }
+            // The user may type what is not quite right.
+            let typed = e.state.flags & crate::validity::EDITED != 0;
+            let v = if typed { v.trim_start_matches('+').trim_end_matches('.') } else { v };
+            if is_number(v) { v.to_string() } else { String::new() }
         }
         "range" => {
             let get = |name: &str| e.attr(name).and_then(parse_float);
             let min = get("min").unwrap_or(0.0);
             let max = get("max").unwrap_or(100.0);
             let middle = if max < min { min } else { min + (max - min) / 2.0 };
-            let n = parse_float(v).unwrap_or(middle).min(max.max(min)).max(min);
+            let n = parse_float(v).filter(|_| is_number(v)).unwrap_or(middle).min(max.max(min)).max(min);
             let n = match e.attr("step") {
                 Some(s) if s.eq_ignore_ascii_case("any") => n,
                 s => {
@@ -225,8 +333,19 @@ fn sanitize(e: &Element, ty: &str, v: &str) -> String {
             rustium_js::number::to_string(n)
         }
         "color" => {
-            let ok = v.len() == 7 && v.starts_with('#') && v[1..].bytes().all(|b| b.is_ascii_hexdigit());
-            if ok { v.to_ascii_lowercase() } else { "#000000".into() }
+            let wide = e.attr("colorspace").is_some_and(|s| s.eq_ignore_ascii_case("display-p3"));
+            rustium_css::values::input_color(v, wide, e.attr("alpha").is_some())
+        }
+        "datetime-local" if valid_date(ty, v) => {
+            // The shortest text for the same time.
+            let v = v.replace(' ', "T");
+            match v.rsplit_once(':').filter(|_| v.matches(':').count() == 2) {
+                Some((start, s)) => {
+                    let s = if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.') } else { s };
+                    if s == "00" { start.to_string() } else { format!("{start}:{s}") }
+                }
+                None => v,
+            }
         }
         "date" | "month" | "week" | "time" | "datetime-local" => {
             if valid_date(ty, v) { v.to_string() } else { String::new() }
@@ -322,7 +441,9 @@ fn put_value(vm: &mut Vm, n: NodeId, v: String) -> Res<()> {
     Ok(())
 }
 fn change_value(core: &mut Core, n: NodeId, v: &str) {
-    if core.doc.control_value(n) != v {
+    core.set_flags(n, crate::validity::EDITED, 0);
+    let old = core.doc.control_value(n);
+    if old != v && old.replace("\r\n", "\n") != v {
         let end = node::units(v);
         if let Some(e) = core.doc.element_mut(n) {
             e.state.selection = (end, end, 0);
@@ -357,6 +478,18 @@ fn is_labelable(e: &Element) -> bool {
         _ => false,
     }
 }
+/// Whether an element does something with a click itself (§3.2.5.2.7).
+pub(crate) fn is_interactive(e: &Element) -> bool {
+    e.ns == Namespace::Html
+        && match e.name.as_str() {
+            "a" => e.attr("href").is_some(),
+            "audio" | "video" => e.attr("controls").is_some(),
+            "img" => e.attr("usemap").is_some(),
+            "input" => !e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("hidden")),
+            "button" | "details" | "embed" | "iframe" | "label" | "select" | "textarea" => true,
+            _ => false,
+        }
+}
 /// The control that a label is for.
 pub(crate) fn labeled_control(core: &Core, label: NodeId) -> Option<NodeId> {
     let ok = |n: NodeId| core.doc.element(n).is_some_and(is_labelable);
@@ -381,8 +514,7 @@ const LABELS: M = M::Get("labels", |vm, this, _| {
 /// Whether a control has text that can be selected.
 fn has_selection(core: &Core, n: NodeId) -> bool {
     is(core, n, "textarea")
-        || matches!(forms::input_type(&core.doc, n).as_str(), "text" | "search" | "url" | "tel" | "password")
-        || !KNOWN_TYPES.contains(&forms::input_type(&core.doc, n).as_str())
+        || selects(&forms::input_type(&core.doc, n))
 }
 fn selection(vm: &mut Vm, this: Value) -> Res<Option<(NodeId, (u32, u32, u8))>> {
     let n = html(vm, this, &["input", "textarea"])?;
@@ -404,7 +536,10 @@ fn put_selection(vm: &mut Vm, n: NodeId, start: u32, end: u32, direction: u8) {
     if let Some(e) = core.doc.element_mut(n) {
         e.state.selection = new;
     }
-    core.tasks.push_back(Task::Event { target: Some(n), kind: "select", bubbles: true });
+    let pending = |t: &Task| matches!(t, Task::Event { target: Some(t), kind: "select", .. } if *t == n);
+    if !core.tasks.iter().any(pending) {
+        core.tasks.push_back(Task::Event { target: Some(n), kind: "select", bubbles: true });
+    }
 }
 fn no_selection(vm: &mut Vm, n: NodeId) -> Value {
     let ty = forms::input_type(&core(vm).doc, n);
@@ -580,6 +715,8 @@ const INPUT: &[M] = &[
         let l = core_.doc.by_id(core_.doc.root(n), &id).filter(|&l| is(core_, l, "datalist"));
         Ok(wrap_opt(vm, l))
     }),
+    M::Attr("alpha", "alpha", Flag),
+    M::Attr("colorSpace", "colorspace", Keyword(&["limited-srgb", "display-p3"], "limited-srgb", "limited-srgb")),
     M::Attr("max", "max", Text),
     M::Attr("maxLength", "maxlength", Count(-1)),
     M::Attr("min", "min", Text),
@@ -593,6 +730,7 @@ const INPUT: &[M] = &[
     M::Attr("size", "size", Count(20)),
     M::Attr("src", "src", Url),
     M::Attr("step", "step", Text),
+    M::Attr("switch", "switch", Flag),
     M::Attr("type", "type", Keyword(KNOWN_TYPES, "text", "text")),
     M::Attr("defaultValue", "value", Text),
     M::Attr("useMap", "usemap", Text),
@@ -646,7 +784,21 @@ const BUTTON: &[M] = &[
     M::Attr("formNoValidate", "formnovalidate", Flag),
     M::Attr("formTarget", "formtarget", Text),
     M::Attr("name", "name", Text),
-    M::Attr("type", "type", Keyword(&["submit", "reset", "button"], "submit", "submit")),
+    M::GetSet(
+        "type",
+        |vm, this, _| {
+            let n = html(vm, this, &["button"])?;
+            let t = forms::button_type(&core(vm).doc, n);
+            string(vm, t)
+        },
+        |vm, this, args| {
+            let n = html(vm, this, &["button"])?;
+            let v = text(vm, args, 0)?;
+            core(vm).set_attribute(n, "type", &v);
+            settle(vm);
+            Ok(Value::Undefined)
+        },
+    ),
     M::Attr("value", "value", Text),
     FORM_OWNER,
     LABELS,
@@ -670,14 +822,7 @@ const SELECT: &[M] = &[
     }),
     M::Get("selectedOptions", |vm, this, _| {
         let n = html(vm, this, &["select"])?;
-        // Selectedness is no change of the tree, so this is not kept.
-        let core_ = core(vm);
-        let list = if core_.doc.is_list_box(n) {
-            core_.doc.options(n).into_iter().filter(|&o| core_.doc.is_checked(o)).collect()
-        } else {
-            core_.doc.selected_option(n).into_iter().collect()
-        };
-        Ok(Value::Obj(new_collection(vm, c::HTML_COLLECTION, Items::Fixed(list))))
+        Ok(same(vm, n, 25, |vm| new_collection(vm, c::HTML_COLLECTION, Items::Listed(n, |c, n| c.doc.chosen_options(n)))))
     }),
     M::GetSet(
         "length",
@@ -772,12 +917,15 @@ const OPTION: &[M] = &[
             let n = html(vm, this, &["option"])?;
             let on = vm.truthy(arg(args, 0));
             let core = core(vm);
-            if let Some(s) = select_of(core, n).filter(|&s| on && core.doc.attr(s, "multiple").is_none()) {
-                for o in core.doc.options(s) {
-                    put_selected(core, o, false);
+            let select = select_of(core, n);
+            put_selected(core, n, on);
+            if let Some(s) = select {
+                if on {
+                    forms::single_option(&mut core.doc, s, Some(n));
+                } else {
+                    forms::unblank(&mut core.doc, s);
                 }
             }
-            put_selected(core, n, on);
             core.mark(crate::core::Dirty::Style);
             Ok(Value::Undefined)
         },
@@ -805,6 +953,12 @@ const OPTION: &[M] = &[
         Ok(wrap_opt(vm, f))
     }),
 ];
+
+/// What an `<output>` shows after a reset.
+pub(crate) fn output_default(core: &Core, n: NodeId) -> String {
+    let set = core.doc.element(n).and_then(|e| e.state.value.clone());
+    set.unwrap_or_else(|| core.doc.text_content(n))
+}
 
 /// `text` of scripts, options, titles and links.
 fn get_text_member(vm: &mut Vm, this: Value, _: &[Value]) -> Res {
@@ -1560,8 +1714,33 @@ pub(super) const DEFS: &[Def] = &[
         &[
             M::Attr("name", "name", Text),
             M::Get("type", |vm, _, _| string(vm, "output")),
-            M::GetSet("value", get_value, set_text_member),
-            M::GetSet("defaultValue", get_value, set_text_member),
+            M::GetSet("value", get_value, |vm, this, args| {
+                let n = html(vm, this, &["output"])?;
+                let old = output_default(core(vm), n);
+                if let Some(e) = core(vm).doc.element_mut(n) {
+                    e.state.value = Some(old);
+                }
+                set_text_member(vm, this, args)
+            }),
+            M::GetSet(
+                "defaultValue",
+                |vm, this, _| {
+                    let n = html(vm, this, &["output"])?;
+                    let v = output_default(core(vm), n);
+                    string(vm, v)
+                },
+                |vm, this, args| {
+                    let n = html(vm, this, &["output"])?;
+                    if core(vm).doc.element(n).is_some_and(|e| e.state.value.is_none()) {
+                        return set_text_member(vm, this, args);
+                    }
+                    let v = text(vm, args, 0)?;
+                    if let Some(e) = core(vm).doc.element_mut(n) {
+                        e.state.value = Some(v);
+                    }
+                    Ok(Value::Undefined)
+                },
+            ),
             M::Get("htmlFor", |vm, this, _| {
                 let n = html(vm, this, &["output"])?;
                 Ok(token_list(vm, n, "for", 24))

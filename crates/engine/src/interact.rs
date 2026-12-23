@@ -13,6 +13,7 @@ use rustium_js::heap::{ObjId, Value};
 use rustium_js::vm::Vm;
 use rustium_url::Url;
 use std::time::{Duration, Instant};
+use std::collections::HashMap;
 
 /// Keys that are held down.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -366,6 +367,7 @@ pub(crate) fn mouse_down(vm: &mut Vm, x: f32, y: f32, button: i32, keys: Modifie
     if let Some(f) = core_.focused {
         core_.focus_visible = forms::is_text_field(&core_.doc, f);
         core_.pointed = true;
+        core_.start_at = Some(n);
         core_.place_caret(f, x, y, count);
     }
     if to.is_none() || !is_editable(core(vm), n) {
@@ -544,7 +546,8 @@ fn has_activation(core: &Core, n: NodeId) -> bool {
     let Some(e) = core.doc.element(n) else { return false };
     match e.name.as_str() {
         "a" | "area" => e.attr("href").is_some(),
-        "button" | "input" | "label" => true,
+        "input" => forms::input_type(&core.doc, n) != "hidden",
+        "button" | "label" => true,
         "video" | "audio" => e.attr("controls").is_some(),
         "summary" => core.doc.parent(n).is_some_and(|d| {
             core.doc.is_html(d, "details")
@@ -557,14 +560,16 @@ fn has_activation(core: &Core, n: NodeId) -> bool {
 /// Dispatches a click and does what it stands for, unless that is cancelled.
 /// Returns whether it was not.
 pub(crate) fn click_with(vm: &mut Vm, n: NodeId, e: ObjId) -> bool {
+    let bubbles = js::host_object(vm, Value::Obj(e)).and_then(|h| h.get::<js::EventData>()).is_none_or(|d| d.bubbles.get());
     let core_ = core(vm);
-    let target = core_.ancestors(Some(n)).into_iter().find(|&a| has_activation(core_, a));
+    let mut target = core_.ancestors(Some(n)).into_iter().take(if bubbles { usize::MAX } else { 1 }).find(|&a| has_activation(core_, a));
     let doc = &core_.doc;
     if let Some(d) = target.filter(|&t| is_control(core_, t) && is_disabled(doc, t)) {
         // Only what is around a disabled control notices.
         if d == n {
             return false;
         }
+        target = None;
     }
     let kind = target.filter(|&t| doc.is_html(t, "input")).map(|t| forms::input_type(doc, t));
     // Check boxes change before anyone hears of the click.
@@ -577,6 +582,9 @@ pub(crate) fn click_with(vm: &mut Vm, n: NodeId, e: ObjId) -> bool {
         before = group.filter_map(|o| doc.element(o).map(|e| (o, e.state.checked, e.state.indeterminate))).collect();
         let on = k == "radio" || !doc.is_checked(t);
         js::set_checked(core_, t, on);
+        if let Some(e) = core_.doc.element_mut(t) {
+            e.state.indeterminate = false;
+        }
     }
     let was_on = |s: &[(NodeId, Option<bool>, bool)], core: &Core, t: NodeId| {
         s.iter().find(|b| b.0 == t).is_some_and(|b| b.1.unwrap_or(core.doc.attr(t, "checked").is_some()))
@@ -597,7 +605,7 @@ pub(crate) fn click_with(vm: &mut Vm, n: NodeId, e: ObjId) -> bool {
     if !before.is_empty() {
         let changed = kind.as_deref() == Some("checkbox") || !was_on(&before, core(vm), t);
         if changed && core(vm).in_page(t) {
-            fire_simple(vm, Target::Node(t), "input", true, false);
+            fire_input(vm, t);
             fire_simple(vm, Target::Node(t), "change", true, false);
             checkpoint(vm);
         }
@@ -647,6 +655,10 @@ fn activate(vm: &mut Vm, n: NodeId, clicked: NodeId, new_tab: bool, links_only: 
         }
         "label" => {
             // Not if the click was on something inside that handles it.
+            let inside = core_.ancestors(Some(clicked)).into_iter().take_while(|&a| a != n);
+            if inside.into_iter().any(|a| core_.doc.element(a).is_some_and(js::html::is_interactive)) {
+                return;
+            }
             let Some(control) = js::labeled_control(core_, n).filter(|&k| !core_.doc.contains(k, clicked)) else { return };
             if js::is_focusable(core_, control) {
                 focus_element(vm, control, false);
@@ -654,9 +666,12 @@ fn activate(vm: &mut Vm, n: NodeId, clicked: NodeId, new_tab: bool, links_only: 
             click(vm, control);
         }
         name => {
-            let ty = if name == "button" { attr("type").unwrap_or("submit".into()).to_ascii_lowercase() } else { forms::input_type(doc, n) };
+            let ty = if name == "button" { forms::button_type(doc, n).to_string() } else { forms::input_type(doc, n) };
             let (form, popover) = (forms::form_of(doc, n), attr("popovertarget").is_some() || attr("commandfor").is_some());
-            let is_submit = matches!(ty.as_str(), "submit" | "image") || (name == "button" && !matches!(ty.as_str(), "button" | "reset"));
+            let is_submit = matches!(ty.as_str(), "submit" | "image");
+            if name == "input" && matches!(ty.as_str(), "color" | "file" | "date" | "month" | "week" | "time" | "datetime-local") {
+                js::frames::use_activation(vm);
+            }
             match form {
                 Some(f) if is_submit => submit_form(vm, f, Some(n)),
                 Some(f) if ty == "reset" => reset_form(vm, f),
@@ -677,22 +692,26 @@ fn activate(vm: &mut Vm, n: NodeId, clicked: NodeId, new_tab: bool, links_only: 
 /// Submits a form as a user does, with validation and a `submit` event.
 pub(crate) fn submit_form(vm: &mut Vm, form: NodeId, submitter: Option<NodeId>) {
     let core_ = core(vm);
-    if !core_.in_page(form) {
+    if !core_.in_page(form) || core_.submitting.contains(&form) {
         return;
     }
     let doc = &core_.doc;
     let unchecked = doc.attr(form, "novalidate").is_some() || submitter.is_some_and(|s| doc.attr(s, "formnovalidate").is_some());
     let mark = vm.mark();
+    core(vm).submitting.push(form);
     let (f, s) = (wrap(vm, form), wrap_opt(vm, submitter));
+    let mut ok = true;
     if !unchecked {
         match js::hosted(vm, "validateForm", &[f]) {
-            Ok(Value::Bool(false)) => return vm.release(mark),
-            Ok(_) => {}
+            Ok(v) => ok = !matches!(v, Value::Bool(false)),
             Err(e) => js::report(vm, e),
         }
     }
-    let e = new_event(vm, c::SUBMIT_EVENT, "submit", true, true, &[("submitter", s)]);
-    let ok = fire(vm, Target::Node(form), e);
+    if ok {
+        let e = new_event(vm, c::SUBMIT_EVENT, "submit", true, true, &[("submitter", s)]);
+        ok = fire(vm, Target::Node(form), e);
+    }
+    core(vm).submitting.retain(|&f| f != form);
     checkpoint(vm);
     vm.release(mark);
     if ok {
@@ -716,26 +735,79 @@ pub(crate) fn send_form(vm: &mut Vm, form: NodeId, submitter: Option<NodeId>) {
         return;
     }
     let target = attr("formtarget", "target").unwrap_or("").to_string();
-    let Some((url, mut request)) = forms::submit(doc, form, submitter, &|u| core_.resolve(u).ok(), &core_.url, core_.charset()) else { return };
+    let charset = forms::encoding_of(doc, form, core_.charset()).name();
+    let entries = {
+        let mark = vm.mark();
+        let (f, s) = (wrap(vm, form), wrap_opt(vm, submitter));
+        let charset = vm.new_str(charset);
+        let list = js::hosted(vm, "formEntries", &[f, s, charset]);
+        let list = list.and_then(|l| read_entries(vm, l));
+        vm.release(mark);
+        match list {
+            Ok(Some(l)) => l,
+            Ok(None) => return,
+            Err(e) => return js::report(vm, e),
+        }
+    };
+    let core_ = core(vm);
+    let doc = &core_.doc;
+    if !core_.in_page(form) {
+        return;
+    }
+    let Some((url, mut request)) = forms::submit(doc, form, submitter, entries, &|u| core_.resolve(u).ok(), &core_.url, core_.charset()) else { return };
     request.referrer = Some(core_.url.clone());
     js::frames::follow(vm, &target, url, request);
 }
 
+/// The list that `formEntries` makes; nothing while another is being made.
+fn read_entries(vm: &mut Vm, list: Value) -> Result<Option<Vec<(String, forms::Entry)>>, Value> {
+    if list.is_nullish() {
+        return Ok(None);
+    }
+    vm.keep(list);
+    let mut out = Vec::new();
+    for e in vm.array_like(list)? {
+        let e = vm.array_like(e)?;
+        let name = vm.to_text(e[0])?;
+        out.push((name, match e[..] {
+            [_, file, kind, bytes] => forms::Entry::File {
+                name: vm.to_text(file)?,
+                kind: vm.to_text(kind)?,
+                bytes: vm.view_bytes(bytes).unwrap_or_default(),
+            },
+            _ => forms::Entry::Text(vm.to_text(e[1])?),
+        }));
+    }
+    Ok(Some(out))
+}
+
 pub(crate) fn reset_form(vm: &mut Vm, form: NodeId) {
-    if !fire_simple(vm, Target::Node(form), "reset", true, true) {
+    if core(vm).resetting.contains(&form) {
+        return;
+    }
+    core(vm).resetting.push(form);
+    let ok = fire_simple(vm, Target::Node(form), "reset", true, true);
+    core(vm).resetting.retain(|&f| f != form);
+    if !ok {
         return;
     }
     let core_ = core(vm);
     let doc = &core_.doc;
     let controls: Vec<NodeId> = doc.descendants(doc.root(form)).filter(|&n| doc.element(n).is_some() && forms::form_of(doc, n) == Some(form)).collect();
     for n in controls {
+        if core_.doc.is_html(n, "output") {
+            let v = js::html::output_default(core_, n);
+            js::node::set_text(core_, n, &v);
+        }
         let mut all = vec![n];
         if core_.doc.is_html(n, "select") {
-            all = core_.doc.options(n);
+            all.extend(core_.doc.options(n));
         }
         for n in all {
             if let Some(e) = core_.doc.element_mut(n) {
+                let selection = e.state.selection;
                 e.state = Default::default();
+                e.state.selection = selection;
             }
             if core_.doc.is_html(n, "input") {
                 core_.refresh_image(n);
@@ -744,6 +816,22 @@ pub(crate) fn reset_form(vm: &mut Vm, form: NodeId) {
     }
     core_.mark(Dirty::Style);
     checkpoint(vm);
+}
+
+/// `input` events leave shadow trees.
+pub(crate) fn fire_input(vm: &mut Vm, n: NodeId) {
+    if !js::is_listened(vm, "input") {
+        return;
+    }
+    let mark = vm.mark();
+    let e = new_event(vm, c::EVENT, "input", true, false, &[]);
+    if let Some(h) = js::host_object(vm, Value::Obj(e)) {
+        if let Some(d) = h.get::<js::EventData>() {
+            d.composed.set(true);
+        }
+    }
+    fire(vm, Target::Node(n), e);
+    vm.release(mark);
 }
 
 fn next_option(vm: &mut Vm, select: NodeId, step: i32) {
@@ -762,7 +850,7 @@ fn next_option(vm: &mut Vm, select: NodeId, step: i32) {
         }
     }
     js::select_index(core_, select, i);
-    fire_simple(vm, Target::Node(select), "input", true, false);
+    fire_input(vm, select);
     fire_simple(vm, Target::Node(select), "change", true, false);
     checkpoint(vm);
 }
@@ -862,6 +950,7 @@ pub(crate) fn focus_element(vm: &mut Vm, n: NodeId, scroll: bool) {
         return;
     }
     core(vm).pointed = false;
+    core(vm).start_at = Some(target);
     set_focus(vm, Some(target));
     if scroll {
         js::scroll_into_view(core(vm), target, js::Align::Nearest, js::Align::Nearest);
@@ -899,27 +988,98 @@ pub(crate) fn settle_focus(vm: &mut Vm) {
 }
 
 /// Moves the focus to the next or previous element in order.
+/// The elements that Tab goes through, in their order: within each scope (a
+/// document, a shadow tree, what is in a slot) those with a positive
+/// `tabindex` come first (HTML §6.6.4).
+fn tab_stops(core: &Core) -> Vec<NodeId> {
+    enum Stop {
+        One(NodeId),
+        /// Perhaps the owner of a scope itself, and what is in it.
+        Scope(Option<NodeId>, Vec<NodeId>),
+    }
+    fn collect(core: &Core, nodes: &[NodeId], out: &mut Vec<(i32, Stop)>) {
+        let doc = &core.doc;
+        for &n in nodes {
+            let Some(e) = doc.element(n) else { continue };
+            let given = e.attr("tabindex").and_then(|t| t.trim().parse::<i32>().ok());
+            let slot = e.is_html("slot") && doc.has_shadow && doc.shadow(doc.root(n)).is_some();
+            let host = e.shadow.is_some();
+            let key = |i: i32| if i == 0 { i32::MAX } else { i };
+            let index = given.unwrap_or(0);
+            let shown = core.styles.get(n).is_some_and(|s| s.text.visible);
+            let gives = e.shadow.and_then(|s| doc.shadow(s)).is_some_and(|s| s.delegates_focus);
+            let stop = shown && !slot && !gives && js::is_focusable(core, n) && radio_stop(core, n);
+            if host || slot {
+                if index >= 0 {
+                    let inside = doc.flat_children(n).to_vec();
+                    out.push((key(index), Stop::Scope(Some(n).filter(|_| stop), inside)));
+                }
+                continue;
+            }
+            if stop && index >= 0 {
+                out.push((key(index), Stop::One(n)));
+            }
+            collect(core, &doc.flat_children(n), out);
+        }
+    }
+    fn walk(core: &Core, nodes: &[NodeId], out: &mut Vec<NodeId>) {
+        let mut stops = Vec::new();
+        collect(core, nodes, &mut stops);
+        stops.sort_by_key(|s| s.0);
+        for (_, s) in stops {
+            match s {
+                Stop::One(n) => out.push(n),
+                Stop::Scope(owner, inside) => {
+                    out.extend(owner);
+                    walk(core, &inside, out);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(core, core.doc.children(core.doc.page), &mut out);
+    out
+}
+/// Tab goes to one radio button of a group: the one with the focus, the one
+/// that is checked, or the first.
+fn radio_stop(core: &Core, n: NodeId) -> bool {
+    let doc = &core.doc;
+    if !doc.is_html(n, "input") || forms::input_type(doc, n) != "radio" || core.focused == Some(n) {
+        return true;
+    }
+    let group: Vec<NodeId> = crate::validity::radio_group(doc, n).into_iter().filter(|&r| js::is_focusable(core, r) && core.styles.get(r).is_some_and(|s| s.text.visible)).collect();
+    if core.focused.is_some_and(|f| group.contains(&f)) {
+        return false;
+    }
+    match group.iter().find(|&&r| doc.is_checked(r)) {
+        Some(&on) => on == n,
+        None => group.first() == Some(&n),
+    }
+}
+
 fn focus_next(vm: &mut Vm, back: bool) {
     let core_ = core(vm);
     core_.update();
-    let mut order: Vec<(i32, NodeId)> = Vec::new();
-    for n in core_.doc.flat_descendants(core_.doc.page) {
-        let index = core_.doc.attr(n, "tabindex").and_then(|t| t.trim().parse::<i32>().ok()).unwrap_or(0);
-        let shown = core_.styles.get(n).is_some_and(|s| s.text.visible);
-        if index >= 0 && shown && js::is_focusable(core_, n) {
-            order.push((if index == 0 { i32::MAX } else { index }, n));
-        }
-    }
-    order.sort_by_key(|o| o.0);
-    let now = core_.focused.and_then(|f| order.iter().position(|o| o.1 == f));
+    let order = tab_stops(core_);
+    let now = core_.focused.and_then(|f| order.iter().position(|&o| o == f));
+    // From elsewhere, it goes on from there.
+    let from = core_.focused.or(core_.start_at).filter(|&f| now.is_none() && core_.in_page(f));
     let next = match (now, back) {
-        (None, false) => Some(0),
-        (None, true) => order.len().checked_sub(1),
         (Some(i), false) => Some(i + 1),
         (Some(i), true) => i.checked_sub(1),
+        (None, back) => {
+            let place = from.map(|f| {
+                let all = core_.doc.flat_descendants(core_.doc.page);
+                let places: HashMap<NodeId, usize> = all.into_iter().enumerate().map(|(i, n)| (n, i)).collect();
+                let at = places.get(&f).copied().unwrap_or(0);
+                let after = order.iter().position(|o| places.get(o).is_some_and(|&p| p > at)).unwrap_or(order.len());
+                if back { order[..after].iter().rposition(|&o| o != f) } else { Some(after) }
+            });
+            place.unwrap_or(if back { order.len().checked_sub(1) } else { Some(0) })
+        }
     };
-    match next.and_then(|i| order.get(i)) {
-        Some(&(_, n)) => {
+    match next.and_then(|i| order.get(i).copied()) {
+        Some(n) => {
             focus_element(vm, n, true);
             let core_ = core(vm);
             let end = units(&core_.doc.control_value(n));
@@ -928,9 +1088,24 @@ fn focus_next(vm: &mut Vm, back: bool) {
                     e.state.selection = (0, end, 0);
                 }
             }
+            js::frames::tab_into(vm, n, back);
         }
-        None => set_focus(vm, None),
+        None if js::frames::tab_out(vm, back) => {}
+        None => {
+            set_focus(vm, None);
+            core(vm).start_at = None;
+        }
     }
+}
+/// Goes on in the document of a frame that Tab has reached.
+pub(crate) fn enter_frame(vm: &mut Vm, back: bool) {
+    let core_ = core(vm);
+    core_.focused = None;
+    core_.start_at = None;
+    focus_next(vm, back);
+}
+pub(crate) fn leave_frame(vm: &mut Vm, back: bool) {
+    focus_next(vm, back);
 }
 
 // ---- keys --------------------------------------------------------------
@@ -1111,13 +1286,23 @@ fn implicit_submit(vm: &mut Vm, n: NodeId) {
     let submits = |b: NodeId| {
         let ty = forms::input_type(doc, b);
         (doc.is_html(b, "input") && matches!(ty.as_str(), "submit" | "image"))
-            || (doc.is_html(b, "button") && !matches!(ty.as_str(), "button" | "reset"))
+            || (doc.is_html(b, "button") && forms::button_type(doc, b) == "submit")
     };
     let button = doc.descendants(doc.root(form)).find(|&b| submits(b) && forms::form_of(doc, b) == Some(form));
     match button {
         Some(b) if is_disabled(doc, b) => {}
         Some(b) => click(vm, b),
-        None => submit_form(vm, form, None),
+        None => {
+            // Several fields need a button.
+            let fields = js::html::form_elements(core(vm), form).into_iter().filter(|&f| {
+                let doc = &core(vm).doc;
+                doc.is_html(f, "input")
+                    && !matches!(forms::input_type(doc, f).as_str(), "hidden" | "range" | "color" | "checkbox" | "radio" | "file" | "submit" | "image" | "reset" | "button")
+            });
+            if fields.count() <= 1 {
+                submit_form(vm, form, None);
+            }
+        }
     }
 }
 
@@ -1233,6 +1418,14 @@ pub(crate) fn type_text(vm: &mut Vm, text: &str, what: &str) {
     edit(vm, n, s, e, &text, what);
 }
 
+/// Whether a text can go on to be a number.
+fn starts_number(s: &str) -> bool {
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    let (m, e) = s.split_once(['e', 'E']).map_or((s, ""), |(m, e)| (m, e));
+    let m = m.strip_prefix(['-', '+']).unwrap_or(m);
+    let (whole, part) = m.split_once('.').unwrap_or((m, ""));
+    digits(whole) && digits(part) && digits(e.strip_prefix(['-', '+']).unwrap_or(e))
+}
 /// Replaces a part of what a field holds, on behalf of the user.
 fn edit(vm: &mut Vm, n: NodeId, from: u32, to: u32, text: &str, what: &str) {
     let input = |vm: &mut Vm, kind: &str, cancelable: bool| {
@@ -1259,7 +1452,20 @@ fn edit(vm: &mut Vm, n: NodeId, from: u32, to: u32, text: &str, what: &str) {
     let (from, to) = (from.min(len), to.min(len));
     let max = core_.doc.attr(n, "maxlength").and_then(|m| m.trim().parse::<u32>().ok());
     let room = max.map_or(u32::MAX, |m| m.saturating_sub(len - (to - from)));
-    let text = &text[..js::byte_at(text, room)];
+    let mut text = &text[..js::byte_at(text, room)];
+    let kept;
+    if forms::input_type(&core_.doc, n) == "number" && core_.doc.is_html(n, "input") {
+        // Only what may become a number can be typed.
+        let (before, after) = (&v[..js::byte_at(&v, from)], &v[js::byte_at(&v, to)..]);
+        kept = text.chars().fold(String::new(), |s, c| {
+            let new = format!("{s}{c}");
+            if starts_number(&format!("{before}{new}{after}")) { new } else { s }
+        });
+        if kept.is_empty() && !text.is_empty() {
+            return;
+        }
+        text = &kept;
+    }
     let new = format!("{}{text}{}", &v[..js::byte_at(&v, from)], &v[js::byte_at(&v, to)..]);
     forms::set_value(&mut core_.doc, n, &new);
     let caret = from + units(text);

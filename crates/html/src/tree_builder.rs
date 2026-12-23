@@ -442,7 +442,14 @@ impl TreeBuilder {
         id
     }
     fn insert_html(&mut self, tag: &Tag) -> NodeId {
-        self.insert_foreign(tag, Html)
+        let id = self.insert_foreign(tag, Html);
+        let control = matches!(tag.name.as_str(), "button" | "fieldset" | "input" | "object" | "output" | "select" | "textarea" | "img");
+        if let Some(form) = self.form.filter(|_| control && !self.in_template_contents()) {
+            if self.doc.form_of(id).is_none() && self.doc.attr(id, "form").is_none() && self.doc.root(id) == self.doc.root(form) {
+                self.doc.loose.push((id, form));
+            }
+        }
+        id
     }
     fn insert_named(&mut self, name: &str) -> NodeId {
         self.insert_html(&Tag { name: name.into(), ..Default::default() })

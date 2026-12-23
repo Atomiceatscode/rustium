@@ -365,6 +365,15 @@ fn linear(v: f32) -> f32 {
 fn gamma(v: f32) -> f32 {
     if v <= 0.0031308 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
 }
+fn inverse(m: &[[f32; 3]; 3]) -> [[f32; 3]; 3] {
+    let m = m.map(|r| r.map(f64::from));
+    let minor = |r: usize, c: usize| {
+        let (a, b, x, y) = ((r + 1) % 3, (r + 2) % 3, (c + 1) % 3, (c + 2) % 3);
+        m[a][x] * m[b][y] - m[a][y] * m[b][x]
+    };
+    let det = (0..3).map(|c| m[0][c] * minor(0, c)).sum::<f64>();
+    [0, 1, 2].map(|r| [0, 1, 2].map(|c| (minor(c, r) / det) as f32))
+}
 fn times(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
     m.map(|r| r[0] * v[0] + r[1] * v[1] + r[2] * v[2])
 }
@@ -465,13 +474,21 @@ impl Space {
         let polar = |s| matches!(s, Space::Lab | Space::Oklab | Space::Hsl | Space::Hwb | Space::Lch | Space::Oklch);
         SPACES.iter().find(|s| s.0.eq_ignore_ascii_case(name)).map(|s| s.1).filter(|&s| !polar(s))
     }
-    /// The other way round. The RGB spaces with other primaries are taken for
-    /// sRGB, which is only right for grays.
+    /// The other way round.
     pub(crate) fn from_srgb(self, v: [f32; 3]) -> [f32; 3] {
+        let power = |v: f32, e: f32| v.signum() * v.abs().powf(e);
+        let xyz = || times(&TO_D65, v.map(linear));
         match self {
             Space::SrgbLinear => v.map(linear),
             Space::XyzD50 => times(&TO_D50, v.map(linear)),
-            Space::XyzD65 => times(&TO_D65, v.map(linear)),
+            Space::XyzD65 => xyz(),
+            Space::DisplayP3 => times(&inverse(&P3_TO_XYZ), xyz()).map(gamma),
+            Space::A98 => times(&inverse(&A98_TO_XYZ), xyz()).map(|v| power(v, 256.0 / 563.0)),
+            Space::Rec2020 => times(&inverse(&REC2020_TO_XYZ), xyz()).map(|v| power(v, 1.0 / 2.4)),
+            Space::ProPhoto => {
+                let f = |v: f32| if v.abs() < 1.0 / 512.0 { v * 16.0 } else { power(v, 1.0 / 1.8) };
+                times(&inverse(&PROPHOTO_TO_XYZ), times(&TO_D50, v.map(linear))).map(f)
+            }
             _ => v,
         }
     }

@@ -17,27 +17,92 @@ fn disabled(doc: &Document, n: NodeId) -> bool {
 fn set_checked(doc: &mut Document, n: NodeId, on: bool) {
     if let Some(e) = doc.element_mut(n) {
         e.state.checked = Some(on);
-        e.state.indeterminate = false;
+        e.state.soft &= !rustium_dom::SOFT_CHECK;
     }
 }
 
 /// Sets whether a checkbox or radio button is on, which turns off the others
 /// of its group.
 pub fn check(doc: &mut Document, n: NodeId, on: bool) {
-    if on && input_type(doc, n) == "radio" {
+    if on {
+        regroup(doc, n);
+    }
+    set_checked(doc, n, on);
+}
+
+/// What a `<button>` does: one without a known type submits, unless something
+/// else says what it is for.
+pub fn button_type(doc: &Document, n: NodeId) -> &'static str {
+    match doc.attr(n, "type").unwrap_or("").to_ascii_lowercase().as_str() {
+        "submit" => "submit",
+        "reset" => "reset",
+        "button" => "button",
+        _ if doc.attr(n, "command").is_some() || doc.attr(n, "commandfor").is_some() => "button",
+        _ if doc.parent(n).is_some_and(|p| doc.is_html(p, "select")) => "button",
+        _ => "submit",
+    }
+}
+
+/// Turns off the other radio buttons of the group that one is in.
+pub fn regroup(doc: &mut Document, n: NodeId) {
+    if doc.is_html(n, "input") && input_type(doc, n) == "radio" {
         let (name, form) = (doc.attr(n, "name").map(str::to_string), form_of(doc, n));
         let root = doc.root(n);
         let others: Vec<NodeId> = doc
             .descendants(root)
             .filter(|&o| o != n && doc.is_html(o, "input") && input_type(doc, o) == "radio")
-            .filter(|&o| name.is_some() && doc.attr(o, "name") == name.as_deref() && form_of(doc, o) == form)
+            .filter(|&o| name.as_deref().is_some_and(|n| !n.is_empty()) && doc.attr(o, "name") == name.as_deref() && form_of(doc, o) == form)
             .filter(|&o| doc.is_checked(o))
             .collect();
         for o in others {
-            set_checked(doc, o, false);
+            uncheck(doc, o);
         }
     }
-    set_checked(doc, n, on);
+}
+fn uncheck(doc: &mut Document, n: NodeId) {
+    if let Some(e) = doc.element_mut(n) {
+        if e.state.checked.is_none() {
+            e.state.soft |= rustium_dom::SOFT_CHECK;
+        }
+        e.state.checked = Some(false);
+    }
+}
+
+// ---- options -------------------------------------------------------------
+
+/// Notes which option a drop-down `<select>` shows by itself, before the
+/// options change.
+pub fn keep_option(doc: &mut Document, select: NodeId) {
+    if doc.is_list_box(select) {
+        return;
+    }
+    let Some(o) = doc.selected_option(select).filter(|&o| !doc.is_checked(o)) else { return };
+    if let Some(e) = doc.element_mut(o) {
+        e.state.checked = Some(true);
+        e.state.soft |= rustium_dom::SOFT_CHECK;
+    }
+}
+/// Leaves one option chosen where there may only be one: the given one, or
+/// the last.
+pub fn single_option(doc: &mut Document, select: NodeId, option: Option<NodeId>) {
+    if doc.attr(select, "multiple").is_some() {
+        return;
+    }
+    let on: Vec<NodeId> = doc.options(select).into_iter().filter(|&o| doc.is_checked(o)).collect();
+    let keep = option.or(on.last().copied());
+    for o in on {
+        if Some(o) != keep {
+            uncheck(doc, o);
+        }
+    }
+    unblank(doc, select);
+}
+pub fn unblank(doc: &mut Document, select: NodeId) {
+    if doc.element(select).is_some_and(|e| e.state.soft & rustium_dom::BLANK != 0) {
+        if let Some(e) = doc.element_mut(select) {
+            e.state.soft &= !rustium_dom::BLANK;
+        }
+    }
 }
 
 /// Whether typing into the element changes its value.
@@ -67,48 +132,11 @@ pub fn form_of(doc: &Document, n: NodeId) -> Option<NodeId> {
     doc.form_of(n)
 }
 
-/// The name-value pairs a form submits.
-fn entries(doc: &Document, form: NodeId, submitter: Option<NodeId>) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for n in doc.descendants(doc.page) {
-        let Some(e) = doc.element(n) else { continue };
-        if !["input", "button", "select", "textarea"].iter().any(|t| e.is_html(t)) {
-            continue;
-        }
-        if disabled(doc, n) || form_of(doc, n) != Some(form) {
-            continue;
-        }
-        let Some(name) = e.attr("name").filter(|s| !s.is_empty()) else { continue };
-        let mut push = |v: String| out.push((name.to_string(), v));
-        match e.name.as_str() {
-            "select" => {
-                let chosen: Vec<NodeId> = if e.attr("multiple").is_some() {
-                    doc.options(n).into_iter().filter(|&o| doc.is_checked(o)).collect()
-                } else {
-                    doc.selected_option(n).into_iter().collect()
-                };
-                for o in chosen {
-                    let text = || doc.text_content(o).split_ascii_whitespace().collect::<Vec<_>>().join(" ");
-                    push(doc.attr(o, "value").map_or_else(text, str::to_string));
-                }
-            }
-            "textarea" => push(value(doc, n).replace("\r\n", "\n").replace('\n', "\r\n")),
-            "button" if submitter == Some(n) => push(value(doc, n)),
-            "button" => {}
-            _ => match input_type(doc, n).as_str() {
-                "checkbox" | "radio" => {
-                    if e.is_checked() {
-                        push(e.attr("value").unwrap_or("on").to_string());
-                    }
-                }
-                "submit" if submitter == Some(n) => push(e.attr("value").unwrap_or("Submit").to_string()),
-                "submit" | "reset" | "button" | "image" => {}
-                "file" => push(String::new()),
-                _ => push(value(doc, n)),
-            },
-        }
-    }
-    out
+/// What a form sends for a name: text, or a file with its name and type.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Entry {
+    Text(String),
+    File { name: String, kind: String, bytes: Vec<u8> },
 }
 
 /// `application/x-www-form-urlencoded` serialisation (URL Standard §5.2).
@@ -130,7 +158,7 @@ fn urlencoded(entries: &[(String, String)], charset: &'static Encoding) -> Strin
 
 /// The encoding for what a form sends: the first that it accepts, or that of
 /// the document.
-fn encoding_of(doc: &Document, form: NodeId, charset: &str) -> &'static Encoding {
+pub fn encoding_of(doc: &Document, form: NodeId, charset: &str) -> &'static Encoding {
     let e = match doc.attr(form, "accept-charset") {
         Some(l) => l.split_ascii_whitespace().find_map(|l| Encoding::for_label(l.as_bytes())).unwrap_or(encoding_rs::UTF_8),
         None => named(charset),
@@ -145,7 +173,7 @@ fn normalize(s: &str) -> String {
 
 /// Builds the navigation for submitting a form.
 pub fn submit(
-    doc: &Document, form: NodeId, submitter: Option<NodeId>, resolve: &dyn Fn(&str) -> Option<Url>, page: &Url, charset: &str,
+    doc: &Document, form: NodeId, submitter: Option<NodeId>, entries: Vec<(String, Entry)>, resolve: &dyn Fn(&str) -> Option<Url>, page: &Url, charset: &str,
 ) -> Option<(Url, Request)> {
     let attr = |on_button: &str, on_form: &str| {
         submitter.and_then(|s| doc.attr(s, on_button)).or_else(|| doc.attr(form, on_form)).map(str::to_string)
@@ -156,37 +184,45 @@ pub fn submit(
         None => page.without_fragment(),
     };
     let charset = encoding_of(doc, form, charset);
-    let mut entries = entries(doc, form, submitter);
-    for (k, v) in &mut entries {
-        // A field with this name tells the server what the encoding is.
-        if k.eq_ignore_ascii_case("_charset_") && v.is_empty() {
-            *v = charset.name().into();
-        }
-        (*k, *v) = (normalize(k), normalize(v));
+    // Only `multipart/form-data` has files; elsewhere they are their names.
+    let mut texts = Vec::new();
+    for (k, v) in &entries {
+        texts.push((normalize(k), normalize(match v {
+            Entry::Text(t) => t,
+            Entry::File { name, .. } => name,
+        })));
     }
     if !attr("formmethod", "method").is_some_and(|m| m.eq_ignore_ascii_case("post")) {
-        url.query = Some(urlencoded(&entries, charset));
+        url.query = Some(urlencoded(&texts, charset));
         return Some((url, Request::default()));
     }
     let kind = attr("formenctype", "enctype").unwrap_or_default().to_ascii_lowercase();
     let mut body = Vec::new();
-    let mut put = |s: &str| encode(charset, s, |b, _| body.push(b));
+    let put = |body: &mut Vec<u8>, s: &str| encode(charset, s, |b, _| body.push(b));
     let content_type = match kind.as_str() {
         "multipart/form-data" => {
             let boundary = "----RustiumFormBoundary7sTq9mZk2vXcLw4d";
+            let quoted = |s: &str| s.replace('\n', "%0A").replace('\r', "%0D").replace('"', "%22");
             for (k, v) in &entries {
-                let k = k.replace('\n', "%0A").replace('\r', "%0D").replace('"', "%22");
-                put(&format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n"));
+                let head = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"", quoted(&normalize(k)));
+                match v {
+                    Entry::Text(t) => put(&mut body, &format!("{head}\r\n\r\n{}\r\n", normalize(t))),
+                    Entry::File { name, kind, bytes } => {
+                        put(&mut body, &format!("{head}; filename=\"{}\"\r\nContent-Type: {kind}\r\n\r\n", quoted(name)));
+                        body.extend_from_slice(bytes);
+                        body.extend_from_slice(b"\r\n");
+                    }
+                }
             }
-            put(&format!("--{boundary}--\r\n"));
+            put(&mut body, &format!("--{boundary}--\r\n"));
             format!("multipart/form-data; boundary={boundary}")
         }
         "text/plain" => {
-            entries.iter().for_each(|(k, v)| put(&format!("{k}={v}\r\n")));
+            texts.iter().for_each(|(k, v)| put(&mut body, &format!("{k}={v}\r\n")));
             kind
         }
         _ => {
-            put(&urlencoded(&entries, charset));
+            put(&mut body, &urlencoded(&texts, charset));
             "application/x-www-form-urlencoded".to_string()
         }
     };
@@ -198,49 +234,33 @@ pub fn submit(
 mod tests {
     use super::*;
 
-    const PAGE: &str = "<form action='/s?old=1'><input name=q value='a b&c'><input name=e value=\u{e9}>\
-        <input type=checkbox name=on checked><input type=checkbox name=off>\
-        <input type=radio name=r value=1 checked><input type=radio name=r value=2 id=r2>\
-        <select name=s><option>One <option value=2>Two</select><textarea name=t>x\ny</textarea>\
-        <input name=no disabled value=1><button name=b value=go id=b>Go</button><button name=b2>No</button></form>";
-
-    fn by_id(d: &Document, id: &str) -> NodeId {
-        d.descendants(Document::ROOT).find(|&n| d.attr(n, "id") == Some(id)).unwrap()
+    fn send(html: &str, charset: &str, entries: &[(&str, Entry)]) -> (String, Request) {
+        let d = rustium_html::parse(html, false);
+        let base = Url::parse("http://h/dir/page?q#f").unwrap();
+        let entries = entries.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+        let (url, r) = submit(&d, d.find_html("form").unwrap(), None, entries, &|u| base.join(u).ok(), &base, charset).unwrap();
+        (url.to_string(), r)
+    }
+    fn text(s: &str) -> Entry {
+        Entry::Text(s.into())
     }
 
     #[test]
     fn get_submission() {
-        let mut d = rustium_html::parse(PAGE, false);
-        let base = Url::parse("http://h/dir/page").unwrap();
-        let form = d.find_html("form").unwrap();
-        let b = by_id(&d, "b");
-        let url = |d: &Document| submit(d, form, Some(b), &|u| base.join(u).ok(), &base, "UTF-8").unwrap().0.to_string();
-        assert_eq!(url(&d), "http://h/s?q=a+b%26c&e=%C3%A9&on=on&r=1&s=One&t=x%0D%0Ay&b=go");
-        let r2 = by_id(&d, "r2");
-        check(&mut d, r2, true);
-        let select = d.find_html("select").unwrap();
-        let second = d.options(select)[1];
-        check(&mut d, second, true);
-        assert_eq!(url(&d), "http://h/s?q=a+b%26c&e=%C3%A9&on=on&r=2&s=2&t=x%0D%0Ay&b=go");
-    }
-
-    #[test]
-    fn encodings() {
-        let send = |html: &str, charset: &str| {
-            let d = rustium_html::parse(html, false);
-            let base = Url::parse("http://h/p").unwrap();
-            submit(&d, d.find_html("form").unwrap(), None, &|u| base.join(u).ok(), &base, charset).unwrap().0.to_string()
-        };
-        let field = "<input type=hidden name=_charset_><input name=a value='\u{e9} \u{3042}'></form>";
-        assert_eq!(send(&format!("<form>{field}"), "windows-1252"), "http://h/p?_charset_=windows-1252&a=%E9+%26%2312354%3B");
-        assert_eq!(send(&format!("<form accept-charset='x Shift_JIS'>{field}"), "UTF-8"), "http://h/p?_charset_=Shift_JIS&a=%26%23233%3B+%82%A0");
+        let list = [("q", text("a b&c")), ("e", text("\u{e9}")), ("t", text("x\ny"))];
+        assert_eq!(send("<form action='/s?old=1'>", "UTF-8", &list).0, "http://h/s?q=a+b%26c&e=%C3%A9&t=x%0D%0Ay");
+        let list = [("a", text("\u{e9} \u{3042}"))];
+        assert_eq!(send("<form action=/p>", "windows-1252", &list).0, "http://h/p?a=%E9+%26%2312354%3B");
+        assert_eq!(send("<form action=/p accept-charset='x Shift_JIS'>", "UTF-8", &list).0, "http://h/p?a=%26%23233%3B+%82%A0");
     }
 
     #[test]
     fn post_submission() {
-        let d = rustium_html::parse("<form method=post><input name=a value=1></form>", false);
-        let base = Url::parse("http://h/p#f").unwrap();
-        let (url, r) = submit(&d, d.find_html("form").unwrap(), None, &|u| base.join(u).ok(), &base, "UTF-8").unwrap();
-        assert_eq!((url.to_string().as_str(), r.method.as_str(), &r.body[..]), ("http://h/p", "POST", &b"a=1"[..]));
+        let (url, r) = send("<form method=post>", "UTF-8", &[("a", text("1"))]);
+        assert_eq!((url.as_str(), r.method.as_str(), &r.body[..]), ("http://h/dir/page?q", "POST", &b"a=1"[..]));
+        let file = Entry::File { name: "f\".txt".into(), kind: "text/plain".into(), bytes: vec![1, 2] };
+        let (_, r) = send("<form method=post enctype=multipart/form-data>", "UTF-8", &[("a", file)]);
+        let body = String::from_utf8(r.body).unwrap();
+        assert!(body.contains("name=\"a\"; filename=\"f%22.txt\"\r\nContent-Type: text/plain\r\n\r\n\x01\x02\r\n--"));
     }
 }

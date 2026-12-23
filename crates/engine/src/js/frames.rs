@@ -753,6 +753,77 @@ pub(crate) fn press(vm: &mut Vm, ctx: u32) {
         }
     }
 }
+/// Tab has reached an element: if it is a frame, the focus goes to what is in
+/// there.
+pub(crate) fn tab_into(vm: &mut Vm, n: NodeId, back: bool) {
+    if core(vm).frames.is_empty() {
+        return;
+    }
+    let me = here(vm);
+    let inner = frames(vm).contexts.iter().position(|c| c.open && c.element == Some(n) && c.parent == me);
+    let Some(ctx) = inner.map(|i| i as u32).filter(|&c| c != 0) else { return };
+    frames(vm).focus = ctx;
+    enter_context(vm, ctx, |vm| crate::interact::enter_frame(vm, back));
+}
+/// Tab has left the last element of a document. Returns whether there is a
+/// document around it that goes on.
+pub(crate) fn tab_out(vm: &mut Vm, back: bool) -> bool {
+    if core(vm).frames.is_empty() {
+        return false;
+    }
+    let me = here(vm);
+    if me == 0 {
+        return false;
+    }
+    let parent = frames(vm).contexts[me as usize].parent;
+    crate::interact::set_focus(vm, None);
+    frames(vm).focus = parent;
+    enter_context(vm, parent, |vm| crate::interact::leave_frame(vm, back));
+    true
+}
+/// How long what the user did counts.
+const ACTIVE: std::time::Duration = std::time::Duration::from_secs(5);
+/// That the user has done something in a page, and until when that counts.
+pub(crate) struct Activation {
+    pub until: Option<std::time::Instant>,
+}
+/// The user did something in a context: scripts there, in what is around it
+/// and in the frames of the same origin may now do more (HTML §6.4.1).
+pub(crate) fn activate(vm: &mut Vm, ctx: u32) {
+    let now = std::time::Instant::now();
+    if core(vm).frames.is_empty() {
+        core(vm).activation = Some(Activation { until: Some(now + ACTIVE) });
+        return;
+    }
+    let origin = enter_context(vm, ctx, |vm| core(vm).origin.clone());
+    let mut around = vec![ctx];
+    while let Some(&c) = around.last().filter(|&&c| c != 0) {
+        around.push(frames(vm).contexts[c as usize].parent);
+    }
+    for c in 0..frames(vm).contexts.len() as u32 {
+        if !frames(vm).contexts[c as usize].open {
+            continue;
+        }
+        enter_context(vm, c, |vm| {
+            let core = core(vm);
+            if around.contains(&c) || core.origin == origin {
+                core.activation = Some(Activation { until: Some(now + ACTIVE) });
+            }
+        });
+    }
+}
+/// Uses up what the user allowed, for all frames.
+pub(crate) fn use_activation(vm: &mut Vm) {
+    let mut end = |vm: &mut Vm| {
+        if let Some(a) = &mut core(vm).activation {
+            a.until = None;
+        }
+    };
+    end(vm);
+    each(vm, &mut end);
+    enter_context(vm, 0, end);
+}
+
 /// The context that gets what is typed.
 pub(crate) fn focused(vm: &mut Vm) -> u32 {
     let f = frames(vm);

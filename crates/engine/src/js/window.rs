@@ -1073,6 +1073,40 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let n = node_arg(vm, args, 0)?;
             Ok(Value::Bool(rustium_css::selector::is_disabled(&core(vm).doc, n)))
         }),
+        // 0 as long as the user has done nothing, then 1, and 2 for a while.
+        M::Fn("activation", 0, |vm, _, _| {
+            let a = core(vm).activation.as_ref();
+            Ok(Value::Num(a.map_or(0.0, |a| if a.until.is_some_and(|t| t > std::time::Instant::now()) { 2.0 } else { 1.0 })))
+        }),
+        M::Fn("useActivation", 0, |vm, _, _| {
+            super::frames::use_activation(vm);
+            Ok(Value::Undefined)
+        }),
+        M::Fn("isShown", 1, |vm, _, args| {
+            let n = node_arg(vm, args, 0)?;
+            let core = core(vm);
+            core.update();
+            Ok(Value::Bool(core.in_page(n) && core.element_rect(n).is_some()))
+        }),
+        M::Fn("openSelect", 1, |vm, _, args| {
+            let n = node_arg(vm, args, 0)?;
+            crate::popup::open(vm, n);
+            Ok(Value::Undefined)
+        }),
+        M::Fn("chooseSoftly", 2, |vm, _, args| {
+            let n = node_arg(vm, args, 0)?;
+            let on = vm.truthy(arg(args, 1));
+            if let Some(e) = core(vm).doc.element_mut(n) {
+                e.state.checked = Some(on);
+                e.state.soft |= rustium_dom::SOFT_CHECK;
+            }
+            Ok(Value::Undefined)
+        }),
+        M::Fn("formOwner", 1, |vm, _, args| {
+            let n = node_arg(vm, args, 0)?;
+            let f = core(vm).doc.form_of(n);
+            Ok(wrap_opt(vm, f))
+        }),
         M::Fn("setFocus", 1, |vm, _, args| {
             let n = optional_node(vm, args, 0)?;
             crate::interact::set_focus(vm, n);

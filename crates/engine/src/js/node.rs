@@ -65,7 +65,7 @@ fn text_content(core: &Core, n: NodeId) -> Option<String> {
 }
 
 /// Replaces all children with one text node.
-pub(super) fn set_text(core: &mut Core, n: NodeId, text: &str) {
+pub(crate) fn set_text(core: &mut Core, n: NodeId, text: &str) {
     core.remove_children(n);
     if !text.is_empty() {
         let t = core.doc.create(NodeData::Text(text.to_string()));

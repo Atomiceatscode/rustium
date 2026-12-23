@@ -2,6 +2,7 @@
 
 use crate::core::{After, Core, Dirty};
 use rustium_dom::{Attribute, Document, Namespace, NodeData, NodeId};
+use crate::forms;
 use std::cell::Cell;
 use std::rc::Weak;
 
@@ -149,6 +150,11 @@ impl Core {
     fn children_changed(&mut self, parent: NodeId) {
         let Some(e) = self.doc.element(parent) else { return };
         match e.name.as_str() {
+            "textarea" if e.state.value.is_none() && e.state.selection != (0, 0, 0) => {
+                if let Some(e) = self.doc.element_mut(parent) {
+                    e.state.selection = (0, 0, 0);
+                }
+            }
             "style" => self.refresh_sheet(parent),
             "script" if self.scripting => self.after.push_back(After::Script(parent)),
             _ => {}
@@ -167,7 +173,7 @@ impl Core {
             before = self.doc.next_sibling(node);
         }
         if fragment {
-            for &n in &nodes {
+            for &n in nodes.iter().rev() {
                 self.doc.detach(n);
             }
             self.record(Record { removed: nodes.clone(), ..Record::of(Change::Children, node) });
@@ -182,8 +188,33 @@ impl Core {
             let at = self.doc.index(b) as u32;
             self.move_places(|(n, i)| if n == parent && i > at { (n, i + nodes.len() as u32) } else { (n, i) });
         }
+        let select = self.doc.select_around(parent);
+        if let Some(s) = select {
+            forms::keep_option(&mut self.doc, s);
+        }
         for &n in &nodes {
             self.doc.insert(parent, n, before);
+        }
+        let mut chosen = None;
+        for &n in &nodes {
+            let on = |d: &NodeId| self.doc.element(*d).is_some_and(|e| matches!(e.name.as_str(), "input" | "option") && e.is_checked());
+            let checked: Vec<NodeId> = self.doc.descendants(n).filter(on).collect();
+            for d in checked {
+                if self.doc.is_connected(d) || self.doc.form_of(d).is_some() {
+                    forms::regroup(&mut self.doc, d);
+                }
+                let around = self.doc.parent(d).and_then(|p| self.doc.select_around(p));
+                if self.doc.is_html(d, "option") && select.is_some() && around == select {
+                    chosen = Some(d);
+                }
+            }
+        }
+        if let Some(s) = select {
+            if chosen.is_some() {
+                forms::single_option(&mut self.doc, s, chosen);
+            } else {
+                forms::unblank(&mut self.doc, s);
+            }
         }
         self.record(Record { added: nodes.clone(), prev, next: before, ..Record::of(Change::Children, parent) });
         if self.in_page(parent) {
@@ -216,6 +247,10 @@ impl Core {
         self.record(Record { removed: vec![node], prev, next, ..Record::of(Change::Children, parent) });
         let document = self.doc.root(node);
         let above = self.doc.top_layer.clone();
+        if let Some(s) = self.doc.select_around(parent) {
+            forms::keep_option(&mut self.doc, s);
+            forms::unblank(&mut self.doc, s);
+        }
         self.doc.detach(node);
         if self.scripting {
             let gone = above.into_iter().filter(|n| !self.doc.top_layer.contains(n));
@@ -231,6 +266,7 @@ impl Core {
                 self.departed(d);
             }
             if self.focused != focused {
+                self.start_at = prev.or(Some(parent));
                 for a in self.ancestors(Some(parent)) {
                     self.touch_feature(a, rustium_css::Feature::Focus);
                 }
@@ -311,10 +347,13 @@ impl Core {
             self.after.push_back(After::Layer(n, false));
         }
         if custom && self.scripting {
-            self.after.push_back(After::Attribute { node: n, name: name.clone(), ns: uri, old, new });
+            self.after.push_back(After::Attribute { node: n, name: name.clone(), ns: uri, old: old.clone(), new: new.clone() });
         }
         if ns != Namespace::Null {
             return self.touch(|_, t, _| t.mark(n, true));
+        }
+        if matches!(element.as_str(), "input" | "option" | "select") {
+            crate::js::html::control_changed(self, n, &name, old.as_deref(), new.as_deref());
         }
         match (element.as_str(), name.as_str()) {
             ("style" | "link", "media" | "type" | "rel" | "href" | "disabled") => self.refresh_sheet(n),

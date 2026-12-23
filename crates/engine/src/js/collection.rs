@@ -427,12 +427,27 @@ pub(super) fn window_named(vm: &mut Vm, name: &str) -> Option<Value> {
     })
 }
 
-fn form_named(vm: &mut Vm, form: NodeId, name: &str) -> Option<Value> {
+/// The controls of a form with a name, and as properties of the form itself
+/// also its images.
+fn form_named(vm: &mut Vm, form: NodeId, name: &str, images: bool) -> Option<Value> {
     let list = html::form_elements(core(vm), form);
-    let found: Vec<NodeId> = list
-        .into_iter()
-        .filter(|&n| !name.is_empty() && (core(vm).doc.attr(n, "id") == Some(name) || core(vm).doc.attr(n, "name") == Some(name)))
-        .collect();
+    if name.is_empty() {
+        return None;
+    }
+    let doc = &core(vm).doc;
+    let called = |n: &NodeId| doc.attr(*n, "id") == Some(name) || doc.attr(*n, "name") == Some(name);
+    let mut found: Vec<NodeId> = list.into_iter().filter(called).collect();
+    if found.is_empty() && images {
+        found = doc.descendants(doc.root(form)).filter(|&n| doc.is_html(n, "img") && called(&n) && doc.form_of(n) == Some(form)).collect();
+        // A form goes on knowing a control by the names it had.
+        let past = core(vm).past_names.get(&(form, name.to_string())).copied();
+        if let Some(n) = past.filter(|&n| found.is_empty() && core(vm).doc.form_of(n) == Some(form)) {
+            return Some(wrap(vm, n));
+        }
+    }
+    if let ([n], true) = (&found[..], images) {
+        core(vm).past_names.insert((form, name.to_string()), *n);
+    }
     match &found[..] {
         [] => None,
         [n] => Some(wrap(vm, *n)),
@@ -555,7 +570,7 @@ pub(super) fn get_own(vm: &mut Vm, o: ObjId, key: PropKey) -> Res<Option<Prop>> 
                 };
             }
             let Some(name) = key_name(vm, key) else { return Ok(None) };
-            match form_named(vm, n, &name) {
+            match form_named(vm, n, &name, true) {
                 Some(v) => prop(v, C),
                 None => Ok(None),
             }
@@ -863,7 +878,7 @@ pub(super) const DEFS: &[Def] = &[
             let name = text(vm, args, 0)?;
             let d: Rc<Collection> = host_data(vm, this)?;
             Ok(match &d.items {
-                Items::Listed(form, _) => form_named(vm, *form, &name).unwrap_or(Value::Null),
+                Items::Listed(form, _) => form_named(vm, *form, &name, false).unwrap_or(Value::Null),
                 _ => Value::Null,
             })
         })],

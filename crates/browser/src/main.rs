@@ -28,6 +28,7 @@ Options:
   --enable-logging              Print the page's console messages
   --disable-javascript          Do not run scripts
   --evaluate=CODE               Run a script in the loaded page, print the result
+  --input-from-console          Let the page play a user: see `Script` in headless.rs
   --until-console=TEXT          Stop once the page logs a message starting so
   --reftest                     Wait while the root element has the class reftest-wait
   --full-page                   Make the screenshot as tall as the page
@@ -52,6 +53,7 @@ pub struct Options {
     pub scripting: bool,
     pub evaluate: Vec<String>,
     pub until_console: Option<String>,
+    pub input_from_console: bool,
     pub urls: Vec<Url>,
 }
 
@@ -77,6 +79,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
         scripting: true,
         evaluate: Vec::new(),
         until_console: None,
+        input_from_console: false,
         urls: Vec::new(),
     };
     for a in args {
@@ -111,6 +114,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
             "enable-logging" => o.logging = true,
             "disable-javascript" => o.scripting = false,
             "evaluate" => o.evaluate.push(value.ok_or_else(bad)?.to_string()),
+            "input-from-console" => o.input_from_console = true,
             "until-console" => o.until_console = Some(value.ok_or_else(bad)?.to_string()),
             "version" => return Ok(Command::Print(format!("Rustium {}\n", env!("CARGO_PKG_VERSION")))),
             "help" => return Ok(Command::Print(HELP.into())),

@@ -13,7 +13,7 @@ pub(crate) mod html;
 mod idb;
 mod media;
 pub(crate) mod motion;
-mod node;
+pub(crate) mod node;
 mod streams;
 pub(crate) mod range;
 mod window;

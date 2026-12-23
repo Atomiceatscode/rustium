@@ -256,6 +256,7 @@ impl Page {
             if !js::core(vm).frames.is_empty() {
                 js::frames::press(vm, ctx);
             }
+            js::frames::activate(vm, ctx);
             js::frames::enter_context(vm, ctx, |vm| {
                 if button != 0 || !js::core(vm).grab_bar(x, y) {
                     interact::mouse_down(vm, x, y, button, keys);
@@ -305,6 +306,12 @@ impl Page {
     }
     /// Presses a key. Returns true if the page made use of it.
     pub fn key_down(&mut self, k: &Key, keys: Modifiers) -> bool {
+        if !matches!(k.key.as_str(), "Escape" | "Shift" | "Control" | "Alt" | "Meta" | "CapsLock") {
+            if let Some(vm) = self.vm() {
+                let ctx = js::frames::focused(vm);
+                js::frames::activate(vm, ctx);
+            }
+        }
         self.at_focus(|vm| interact::key_down(vm, k, keys)).unwrap_or(false)
     }
     pub fn key_up(&mut self, k: &Key, keys: Modifiers) {
@@ -398,7 +405,7 @@ pub(crate) fn to_markup(r: &Response, around: Option<&'static str>) -> Markup {
         m if m.starts_with("text/") || m.is_empty() || m.contains("json") || m.contains("javascript") || m.contains("xml") => {
             let (text, charset) = decode_html(&r.body, r.content_type());
             let text = escape(&text);
-            let text = format!("<!doctype html><title>{url}</title><pre style=\"white-space:pre-wrap;overflow-wrap:anywhere\">\n{text}</pre>");
+            let text = format!("<!doctype html><pre style=\"white-space:pre-wrap;overflow-wrap:anywhere\">\n{text}</pre>");
             return Markup { text, mime: if m.is_empty() { "text/plain".into() } else { mime.clone() }, charset };
         }
         m => message_page("This file can't be displayed", &format!("Files of type {} are not supported yet.", escape(m))),

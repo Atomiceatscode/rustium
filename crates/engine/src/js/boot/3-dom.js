@@ -119,7 +119,7 @@ const limits = (e, f) => {
 const near = (x, step) => { const r = Math.abs(x / step - Math.round(x / step)); return r < 1e-9 * Math.max(1, Math.abs(x / step)) || r * step < 1e-10; };
 const REASONS = ['valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort', 'rangeUnderflow', 'rangeOverflow', 'stepMismatch', 'badInput', 'customError'];
 // Flags of elements, as in `validity.rs`.
-const EDITED = 1 << 16, USED = 1 << 17, MESSAGE = 1 << 18, ASSOCIATED = 1 << 19, REASON = 20;
+const EDITED = 1 << 16, USED = 1 << 17, MESSAGE = 1 << 18, ASSOCIATED = 1 << 19, REASON = 20, CHOSEN = 1 << 30;
 const setFlag = (e, flag, on = true) => N.setFlags(e, flag, on ? flag : 0);
 /** The reasons why the value of a control is not acceptable. */
 const problems = (e) => { const p = N.problems(e); return Object.fromEntries(REASONS.map((k, i) => [k, !!(p >> i & 1)])); };
@@ -195,8 +195,9 @@ fill(cls('HTMLInputElement'), {
   get valueAsNumber() { return format(this)?.read(this.value) ?? NaN; },
   set valueAsNumber(n) {
     n = Number(n); const f = format(this);
+    if (n === Infinity || n === -Infinity) throw new TypeError("Failed to set the 'valueAsNumber' property on 'HTMLInputElement': The value provided is infinite.");
     if (!f) throw error('InvalidStateError', "Failed to set the 'valueAsNumber' property on 'HTMLInputElement': This input element does not support Number values.");
-    this.value = isFinite(n) ? f.write(n) : '';
+    this.value = Math.abs(n) <= (f.scale === 1 && this.type !== 'month' ? Infinity : 8.64e15) ? f.write(n) : '';
   },
   get valueAsDate() {
     if (!['date', 'month', 'week', 'time'].includes(this.type)) return null;
@@ -204,15 +205,145 @@ fill(cls('HTMLInputElement'), {
     return n !== n ? null : new Date(this.type === 'month' ? Date.UTC(1970, n, 1) : n);
   },
   set valueAsDate(d) {
+    if (d === undefined) d = null;
+    if (d !== null && Object.prototype.toString.call(d) !== '[object Date]') throw new TypeError("Failed to set the 'valueAsDate' property on 'HTMLInputElement': The provided value is not a Date.");
     if (!['date', 'month', 'week', 'time'].includes(this.type)) throw error('InvalidStateError', "Failed to set the 'valueAsDate' property on 'HTMLInputElement': This input element does not support Date values.");
     if (d === null || +d !== +d) { this.value = ''; return; }
     this.value = FORMATS[this.type].write(this.type === 'month' ? (d.getUTCFullYear() - 1970) * 12 + d.getUTCMonth() : +d);
   },
   stepUp(n = 1) { stepBy(this, n | 0, 'stepUp'); }, stepDown(n = 1) { stepBy(this, -(n | 0), 'stepDown'); },
-  showPicker() {},
-  get files() { return this.type === 'file' ? chosen(this) : null; }, set files(v) { if (v instanceof FileList) picked.set(this, v); },
+  showPicker() {
+    const type = this.type;
+    if (N.isDisabled(this) || this.readOnly && /^(date|month|week|time|datetime-local|text|search|url|tel|email|password|number)$/.test(type)) throw error('InvalidStateError', "Failed to execute 'showPicker' on 'HTMLInputElement': showPicker() cannot be used on immutable controls.");
+    allowPicker(this, type !== 'file' && type !== 'color');
+  },
+  get files() { return this.type === 'file' ? chosen(this) : null; }, set files(v) { if (this.type === 'file' && v instanceof FileList) { picked.set(this, v); setFlag(this, CHOSEN, v.length > 0); } },
 });
-fill(cls('HTMLSelectElement'), { showPicker() {} });
+function allowPicker(e, sameOnly) {
+  const name = e.constructor.name;
+  if (sameOnly && N.isForeign?.()) throw error('SecurityError', `Failed to execute 'showPicker' on '${name}': showPicker() called from cross-origin iframe.`);
+  if (N.activation() !== 2) throw error('NotAllowedError', `Failed to execute 'showPicker' on '${name}': showPicker() requires a user gesture.`);
+  N.useActivation();
+}
+fill(cls('HTMLSelectElement'), {
+  showPicker() {
+    if (N.isDisabled(this)) throw error('InvalidStateError', "Failed to execute 'showPicker' on 'HTMLSelectElement': showPicker() cannot be used on immutable controls.");
+    allowPicker(this, true);
+    if (this.multiple || this.size > 1 || !N.isShown(this)) throw error('NotSupportedError', "Failed to execute 'showPicker' on 'HTMLSelectElement': showPicker() requires the select is rendered as a drop-down box.");
+    N.openSelect(this);
+  },
+});
+
+/** What `autocomplete` says, with its words checked (§4.10.18.7.2). */
+const CONTACT = new Set('tel tel-country-code tel-national tel-area-code tel-local tel-local-prefix tel-local-suffix tel-extension email impp'.split(' '));
+const FIELDS = new Set('name honorific-prefix given-name additional-name family-name honorific-suffix nickname username new-password current-password one-time-code organization-title organization street-address address-line1 address-line2 address-line3 address-level4 address-level3 address-level2 address-level1 country country-name postal-code cc-name cc-given-name cc-additional-name cc-family-name cc-number cc-exp cc-exp-month cc-exp-year cc-csc cc-type transaction-currency transaction-amount language bday bday-day bday-month bday-year sex url photo'.split(' '));
+function autofill(e) {
+  const l = (e.getAttribute('autocomplete') ?? '').toLowerCase().split(/[ \t\n\f\r]+/).filter(Boolean);
+  if (!l.length) return '';
+  const said = l.join(' ');
+  if (l[0] === 'on' || l[0] === 'off') return l.length === 1 && !(isInput(e) && e.type === 'hidden') ? l[0] : '';
+  let last = l.pop();
+  if (last === 'webauthn') { if (!l.length) return said; last = l.pop(); }
+  if (CONTACT.has(last)) { if (/^(home|work|mobile|fax|pager)$/.test(l.at(-1))) l.pop(); } else if (!FIELDS.has(last)) return '';
+  if (/^(shipping|billing)$/.test(l.at(-1))) l.pop();
+  if (l.at(-1)?.startsWith('section-')) l.pop();
+  return l.length ? '' : said;
+}
+for (const n of ['Input', 'Select', 'TextArea']) extend(cls(`HTML${n}Element`).prototype, { get autocomplete() { return autofill(this); }, set autocomplete(v) { this.setAttribute('autocomplete', v); } });
+{
+  const read = (e, k, other) => { const m = /^[ \t\n\f\r]*([-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[-+]?\d+)?)/i.exec(e.getAttribute(k) ?? ''); return m ? Number(m[1]) : other; };
+  const within = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
+  const proto = cls('HTMLMeterElement').prototype;
+  const parts = {
+    min: (e) => read(e, 'min', 0), max: (e) => Math.max(read(e, 'max', 1), e.min), value: (e) => within(read(e, 'value', 0), e.min, e.max),
+    low: (e) => within(read(e, 'low', e.min), e.min, e.max), high: (e) => within(read(e, 'high', e.max), e.low, e.max), optimum: (e) => within(read(e, 'optimum', (e.min + e.max) / 2), e.min, e.max),
+  };
+  for (const [k, f] of Object.entries(parts)) { const d = Object.getOwnPropertyDescriptor(proto, k); d.get = { get [k]() { return f(this); } }.__lookupGetter__(k); Object.defineProperty(proto, k, d); }
+  const bar = cls('HTMLProgressElement').prototype, most = Object.getOwnPropertyDescriptor(bar, 'max').set;
+  extend(bar, {
+    get max() { const m = read(this, 'max', 1); return m > 0 ? m : 1; }, set max(v) { v = Number(v); if (v > 0 || v !== v) most.call(this, v); },
+    get value() { return within(read(this, 'value', 0), 0, this.max); },
+    set value(v) { v = Number(v); if (!isFinite(v)) throw new TypeError("Failed to set the 'value' property on 'HTMLProgressElement': The provided double value is non-finite."); this.setAttribute('value', `${v}`); },
+  });
+}
+
+// ---- drag and drop -------------------------------------------------------
+
+const draggedItem = new WeakMap(), draggedList = new WeakMap(), dragged = new WeakMap();
+class DataTransferItem {
+  constructor(key, item) { secret(key); draggedItem.set(this, item); }
+  get kind() { return draggedItem.get(this).gone ? '' : draggedItem.get(this).file ? 'file' : 'string'; }
+  get type() { return draggedItem.get(this).gone ? '' : draggedItem.get(this).type; }
+  getAsString(f) { const i = draggedItem.get(this); if (callable(f) && !i.file && !i.gone) global.setTimeout(() => f(i.text), 0); }
+  getAsFile() { const i = draggedItem.get(this); return i.gone ? null : i.file ?? null; }
+  webkitGetAsEntry() { return null; }
+}
+expose('DataTransferItem', DataTransferItem);
+const itemOf = (i) => i.shown ??= new DataTransferItem(SECRET, i);
+class DataTransferItemList {
+  constructor(key, list) { secret(key); draggedList.set(this, list); }
+  get length() { return draggedList.get(this).length; }
+  add(data, type = undefined) {
+    need(arguments, 1, 'add', 'DataTransferItemList');
+    const l = draggedList.get(this);
+    if (data instanceof File) l.push({ file: data, type: data.type });
+    else {
+      if (type === undefined) throw new TypeError("Failed to execute 'add' on 'DataTransferItemList': parameter 1 is not of type 'File'.");
+      type = `${type}`.toLowerCase();
+      if (l.some((i) => !i.file && i.type === type)) throw error('NotSupportedError', `Failed to execute 'add' on 'DataTransferItemList': An item already exists for type '${type}'.`);
+      l.push({ text: `${data}`, type });
+    }
+    return itemOf(l.at(-1));
+  }
+  remove(i) { for (const x of draggedList.get(this).splice(i >>> 0, 1)) x.gone = true; }
+  clear() { for (const x of draggedList.get(this).splice(0)) x.gone = true; }
+}
+const wrapItems = indexed(DataTransferItemList, (l) => draggedList.get(l).map(itemOf));
+expose('DataTransferItemList', DataTransferItemList);
+const dataType = (t) => { t = `${t}`.toLowerCase(); return t === 'text' ? 'text/plain' : t === 'url' ? 'text/uri-list' : t; };
+class DataTransfer {
+  #effect = 'none'; #allowed = 'none';
+  constructor() { const list = []; dragged.set(this, { list, items: wrapItems(new DataTransferItemList(SECRET, list)), files: null }); }
+  get dropEffect() { return this.#effect; } set dropEffect(v) { v = `${v}`; if (/^(none|copy|link|move)$/.test(v)) this.#effect = v; }
+  get effectAllowed() { return this.#allowed; } set effectAllowed(v) { v = `${v}`; if (/^(none|copy|copyLink|copyMove|link|linkMove|move|all|uninitialized)$/.test(v)) this.#allowed = v; }
+  get items() { return dragged.get(this).items; }
+  get types() { const l = dragged.get(this).list, t = l.filter((i) => !i.file).map((i) => i.type); if (l.some((i) => i.file)) t.push('Files'); return Object.freeze(t); }
+  get files() {
+    const d = dragged.get(this), now = d.list.filter((i) => i.file).map((i) => i.file);
+    if (!d.files || d.files.length !== now.length || now.some((f, i) => d.files[i] !== f)) d.files = newFileList(now);
+    return d.files;
+  }
+  setDragImage(image, x, y) { need(arguments, 3, 'setDragImage', 'DataTransfer'); }
+  getData(type) {
+    need(arguments, 1, 'getData', 'DataTransfer');
+    const t = dataType(type), v = dragged.get(this).list.find((i) => !i.file && i.type === t)?.text ?? '';
+    return `${type}`.toLowerCase() === 'url' ? v.split(/\r?\n/).find((l) => l && !l.startsWith('#')) ?? '' : v;
+  }
+  setData(type, data) {
+    need(arguments, 2, 'setData', 'DataTransfer');
+    const t = dataType(type), l = dragged.get(this).list, i = l.findIndex((x) => !x.file && x.type === t);
+    if (i >= 0) l.splice(i, 1);
+    l.push({ text: `${data}`, type: t });
+  }
+  clearData(type = undefined) {
+    const l = dragged.get(this).list;
+    for (let i = l.length; i--;) if (!l[i].file && (type === undefined || l[i].type === dataType(type))) l.splice(i, 1);
+  }
+}
+expose('DataTransfer', DataTransfer);
+const givenData = (init, k) => { const d = init?.[k] ?? null; if (d !== null && !(d instanceof DataTransfer)) throw new TypeError(`Failed to read the '${k}' property: Failed to convert value to 'DataTransfer'.`); return d; };
+class ClipboardEvent extends Event {
+  #d;
+  constructor(type, init = {}) { super(type, init); this.#d = givenData(init, 'clipboardData'); }
+  get clipboardData() { return this.#d; }
+}
+expose('ClipboardEvent', ClipboardEvent);
+class DragEvent extends global.MouseEvent {
+  #d;
+  constructor(type, init = {}) { super(type, init); this.#d = givenData(init, 'dataTransfer'); }
+  get dataTransfer() { return this.#d; }
+}
+expose('DragEvent', DragEvent);
 const picked = new WeakMap();
 function chosen(e) { let l = picked.get(e); if (!l) picked.set(e, l = newFileList([])); return l; }
 
@@ -314,7 +445,7 @@ class ElementInternals {
   #e; #states; #anchor;
   constructor(key, e) { secret(key); this.#e = e; this.#states = new CustomStateSet(SECRET, e); if (e.constructor.formAssociated) setFlag(e, ASSOCIATED); }
   get shadowRoot() { return N.shadowOf(this.#e); }
-  get form() { const id = this.#e.getAttribute('form'); return id ? document.getElementById(id) : this.#e.closest('form'); }
+  get form() { return N.formOwner(this.#e); }
   get labels() { return this.#e.id ? document.querySelectorAll(`label[for="${CSS.escape(this.#e.id)}"]`) : document.createDocumentFragment().childNodes; }
   get states() { return this.#states; }
   get willValidate() { return true; }
@@ -333,6 +464,8 @@ const ariaNames = Object.getOwnPropertyNames(Element.prototype).filter((n) => n.
 for (const n of ['role', ...ariaNames]) { const m = new WeakMap(); Object.defineProperty(ElementInternals.prototype, n, { get() { return m.get(this) ?? null; }, set(v) { m.set(this, v); }, enumerable: true, configurable: true }); }
 expose('ElementInternals', ElementInternals);
 const formValues = new WeakMap();
+const isAssociated = (e) => !!e.constructor.formAssociated;
+const formValueOf = (e) => formValues.get(e);
 
 // ---- images and canvases -------------------------------------------------
 
@@ -363,7 +496,7 @@ fill(cls('HTMLScriptElement'), {});
 extend(cls('HTMLScriptElement'), { supports(type) { return ['classic', 'module', 'importmap'].includes(`${type}`); } });
 for (const [n, tag, set] of [['Image', 'img', (e, [w, h]) => { if (w !== undefined) e.width = w; if (h !== undefined) e.height = h; }],
   ['Audio', 'audio', (e, [src]) => { e.preload = 'auto'; if (src !== undefined) e.src = src; }],
-  ['Option', 'option', (e, [text, value, selectedNow, now]) => { if (text !== undefined && text !== '') e.textContent = text; if (value !== undefined) e.value = value; if (selectedNow) e.defaultSelected = true; if (now !== undefined) e.selected = !!now; }]]) {
+  ['Option', 'option', (e, [text, value, selectedNow, now]) => { if (text !== undefined && text !== '') e.textContent = text; if (value !== undefined) e.value = value; if (selectedNow) e.defaultSelected = true; N.chooseSoftly(e, !!now); }]]) {
   const f = { [n]: function (...a) {
     if (new.target === undefined) throw new TypeError(`Failed to construct '${n}': Please use the 'new' operator, this DOM object constructor cannot be called as a function.`);
     const e = document.createElement(tag); set(e, a); return e;

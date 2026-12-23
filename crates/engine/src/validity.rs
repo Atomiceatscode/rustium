@@ -21,6 +21,7 @@ pub const TOO_SHORT: u32 = 1 << 4;
 pub const UNDERFLOW: u32 = 1 << 5;
 pub const OVERFLOW: u32 = 1 << 6;
 pub const STEP_MISMATCH: u32 = 1 << 7;
+const BAD_INPUT: u32 = 1 << 8;
 const CUSTOM_ERROR: u32 = 1 << 9;
 
 // What scripts note in an element's flags, above the states of selectors.
@@ -32,6 +33,8 @@ pub const USED: u32 = 1 << 17;
 pub const MESSAGE: u32 = 1 << 18;
 /// A custom element that is a form control.
 pub const ASSOCIATED: u32 = 1 << 19;
+/// A file field that has files.
+pub const CHOSEN: u32 = 1 << 30;
 /// Where the reasons given by `ElementInternals.setValidity()` begin.
 pub const REASONS: u32 = 20;
 
@@ -165,19 +168,21 @@ fn find_problems(core: &Core, n: NodeId, patterns: &mut Patterns) -> u32 {
     let v = control_value(core, n);
     let ty = if e.name == "input" { input_type(doc, n) } else { e.name.clone() };
     let ty = ty.as_str();
-    if e.attr("required").is_some() {
+    // Nobody can fill in a field that cannot be changed.
+    let text = matches!(ty, "textarea" | "text" | "search" | "url" | "tel" | "email" | "password" | "number") || step(ty).is_some() && ty != "range";
+    let fixed = text && (rustium_css::selector::is_disabled(doc, n) || e.attr("readonly").is_some());
+    if ty == "radio" {
+        let group = radio_group(doc, n);
+        let named = doc.attr(n, "name").is_some_and(|s| !s.is_empty());
+        let missing = named && group.iter().any(|&r| doc.attr(r, "required").is_some()) && !group.iter().any(|&r| doc.is_checked(r));
+        p |= VALUE_MISSING * missing as u32;
+    } else if e.attr("required").is_some() && !fixed {
         let missing = match ty {
             "checkbox" => !e.is_checked(),
-            "radio" => !radio_group(doc, n).iter().any(|&r| doc.is_checked(r)),
-            // Files cannot be chosen yet.
-            "file" => true,
+            "file" => e.state.flags & CHOSEN == 0,
             "select" => {
                 let options = doc.options(n);
-                let chosen: Vec<NodeId> = if doc.is_list_box(n) {
-                    options.iter().copied().filter(|&o| doc.is_checked(o)).collect()
-                } else {
-                    doc.selected_option(n).into_iter().collect()
-                };
+                let chosen = doc.chosen_options(n);
                 let placeholder = !doc.is_list_box(n) && chosen == options[..options.len().min(1)] && v.is_empty();
                 chosen.is_empty() || placeholder
             }
@@ -187,7 +192,8 @@ fn find_problems(core: &Core, n: NodeId, patterns: &mut Patterns) -> u32 {
         p |= VALUE_MISSING * missing as u32;
     }
     if v.is_empty() {
-        return p;
+        let typed = e.state.value.as_deref().is_some_and(|s| !s.is_empty());
+        return p | BAD_INPUT * (ty == "number" && typed && e.state.flags & EDITED != 0) as u32;
     }
     if matches!(ty, "textarea" | "text" | "search" | "url" | "tel" | "email" | "password") {
         if e.state.flags & EDITED != 0 {
@@ -237,7 +243,7 @@ fn range(doc: &Document, n: NodeId, ty: &str) -> (Option<f64>, Option<f64>) {
     (has(limit("min"), 0.0), has(limit("max"), 100.0))
 }
 
-fn radio_group(doc: &Document, n: NodeId) -> Vec<NodeId> {
+pub(crate) fn radio_group(doc: &Document, n: NodeId) -> Vec<NodeId> {
     let Some(name) = doc.attr(n, "name").filter(|s| !s.is_empty()) else { return vec![n] };
     let form = form_of(doc, n);
     doc.descendants(doc.root(n))

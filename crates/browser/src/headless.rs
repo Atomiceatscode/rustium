@@ -1,12 +1,13 @@
 //! Loading a page without a window, for screenshots and DOM dumps.
 
 use rustium_engine::fetcher::{Fetcher, Job, Kind, LoadId, Payload, Reply};
-use rustium_engine::{Action, Page, Shared};
+use rustium_engine::{Action, Key, Modifiers, Page, Shared};
 use crate::Options;
 use rustium_css::Viewport;
 use rustium_net::{CacheMode, Request};
 use rustium_paint::Canvas;
 use rustium_url::Url;
+use std::collections::VecDeque;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
@@ -88,17 +89,80 @@ pub fn run(o: &Options) -> Result<(), String> {
     Ok(())
 }
 
+/// Input that a test page asks for with console messages: `INPUT:` and a name,
+/// then the steps. The page hears from `__inputDone(name)` when they are done.
+/// Steps are set apart by tabs, and their parts by U+001F.
+#[derive(Default)]
+struct Script {
+    steps: VecDeque<Step>,
+    pause: Option<Instant>,
+}
+enum Step {
+    Input(Vec<String>),
+    Done(String),
+}
+
+impl Script {
+    fn read(&mut self, text: &str) {
+        let mut parts = text.split('\t');
+        let Some(id) = parts.next() else { return };
+        self.steps.extend(parts.map(|p| Step::Input(p.split('\u{1f}').map(str::to_string).collect())));
+        self.steps.push_back(Step::Done(id.to_string()));
+    }
+
+    /// Does the next step if it is time. Returns whether it did something.
+    fn play(&mut self, page: &mut Page) -> bool {
+        if self.pause.is_some_and(|p| Instant::now() < p) {
+            return false;
+        }
+        self.pause = None;
+        let step = match self.steps.pop_front() {
+            None => return false,
+            Some(Step::Done(id)) => {
+                let id: String = id.chars().filter(char::is_ascii_digit).collect();
+                let tell = format!("(function f(w) {{ try {{ w.__inputDone?.({id}) }} catch {{}} for (let i = 0; i < w.length; i++) f(w[i]) }})(window)");
+                drop(page.evaluate(&tell));
+                return true;
+            }
+            Some(Step::Input(s)) => s,
+        };
+        let text = |i: usize| step.get(i).map_or("", String::as_str);
+        let num = |i: usize| text(i).parse::<f32>().unwrap_or(0.0);
+        let keys = |i: usize| {
+            let has = |c| text(i).contains(c);
+            Modifiers { ctrl: has('c'), shift: has('s'), alt: has('a'), meta: has('m') }
+        };
+        let key = || Key { key: text(1).into(), code: text(2).into(), text: Some(text(3).to_string()).filter(|t| !t.is_empty()), repeat: false };
+        match text(0) {
+            "wait" => self.pause = Some(Instant::now() + Duration::from_millis(num(1) as u64)),
+            "move" => drop(page.mouse_move(num(1), num(2), keys(3))),
+            "down" => page.mouse_down(num(1), num(2), num(3) as i32, keys(4)),
+            "up" => page.mouse_up(num(1), num(2), num(3) as i32, keys(4)),
+            "wheel" => page.wheel(num(1), num(2), num(3), num(4), keys(5)),
+            "keydown" => drop(page.key_down(&key(), keys(4))),
+            "keyup" => page.key_up(&key(), keys(4)),
+            _ => {}
+        }
+        true
+    }
+}
+
 /// Lets a page load and run until nothing more happens, or it goes elsewhere.
 fn settle(page: &mut Page, rx: &Receiver<Reply>, mut deadline: Instant, o: &Options) -> Option<Action> {
     let mut loaded = false;
     let mut heard = Instant::now();
     let mut told = false;
+    let mut input = Script::default();
     loop {
         page.tick();
         page.update();
         let mut done = false;
         for (level, text) in page.console.drain(..) {
             done |= o.until_console.as_ref().is_some_and(|t| text.starts_with(t));
+            if let Some(t) = text.strip_prefix("INPUT:").filter(|_| o.input_from_console) {
+                input.read(t);
+                continue;
+            }
             if o.logging {
                 eprintln!("[{level}] {text}");
             }
@@ -111,6 +175,9 @@ fn settle(page: &mut Page, rx: &Receiver<Reply>, mut deadline: Instant, o: &Opti
             return next;
         }
         let now = Instant::now();
+        if input.play(page) && now < deadline {
+            continue;
+        }
         if page.is_loaded() && !loaded {
             loaded = true;
             if o.until_console.is_none() && !o.reftest {
@@ -129,10 +196,11 @@ fn settle(page: &mut Page, rx: &Receiver<Reply>, mut deadline: Instant, o: &Opti
             drop(page.evaluate("document.documentElement.dispatchEvent(new Event('TestRendered', { bubbles: true })), 0"));
             continue;
         }
-        if settled && !held || now >= deadline {
+        if settled && !held && input.steps.is_empty() || now >= deadline {
             return None;
         }
         let until = page.next_wake().map_or(deadline, |w| w.min(deadline));
+        let until = input.pause.map_or(until, |p| p.min(until));
         let until = if listening { until.min(quiet) } else { until };
         if let Some(r) = wait(rx, until) {
             page.receive(r);

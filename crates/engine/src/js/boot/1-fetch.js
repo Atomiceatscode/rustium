@@ -63,9 +63,12 @@ class FormData {
   constructor(form = undefined, submitter = null) {
     if (form === undefined) return;
     if (!(form instanceof global.HTMLFormElement)) throw new TypeError("Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'.");
-    this.#list = formEntries(form, submitter);
-    const e = new global.FormDataEvent('formdata', { bubbles: true, formData: this });
-    N.fire(form, e);
+    if (submitter !== null && submitter !== undefined) {
+      if (!(submitter instanceof global.HTMLElement)) throw new TypeError("Failed to construct 'FormData': parameter 2 is not of type 'HTMLElement'.");
+      if (!(submitter.localName === 'button' && submitter.type === 'submit' || submitter.localName === 'input' && /^(submit|image)$/.test(submitter.type))) throw new TypeError("Failed to construct 'FormData': The specified element is not a submit button.");
+      if (N.formOwner(submitter) !== form) throw error('NotFoundError', "Failed to construct 'FormData': The specified element is not owned by this form element.");
+    }
+    if (!makeEntries(form, submitter ?? null, 'UTF-8', this)) throw error('InvalidStateError', "Failed to construct 'FormData': The form is constructing entry list.");
   }
   #entry(name, value, filename) {
     if (value instanceof Blob) {
@@ -87,20 +90,80 @@ class FormData {
 }
 pairs(FormData, 'FormData', (f) => formData(f));
 expose('FormData', FormData);
-function formEntries(form, submitter) {
-  const out = [];
-  for (const e of [...form.elements, ...(submitter ? [submitter] : [])]) {
-    if (!e.name || N.isDisabled(e) || e.closest('datalist')) continue;
-    const kind = e.localName, type = e.type;
-    if (kind === 'button' || kind === 'input' && /^(submit|reset|button|image)$/.test(type)) { if (e === submitter && type !== 'image' && !out.some((o) => o[2] === e)) out.push([e.name, e.value, e]); continue; }
-    if (kind === 'fieldset' || kind === 'output' || kind === 'object') continue;
-    if (kind === 'select') { for (const o of e.options) if (o.selected && !o.disabled) out.push([e.name, o.value]); continue; }
-    if (type === 'checkbox' || type === 'radio') { if (e.checked) out.push([e.name, e.value]); continue; }
-    if (type === 'file') { out.push([e.name, new File([], '', { type: 'application/octet-stream' })]); continue; }
-    out.push([e.name, kind === 'textarea' ? e.value.replace(/\r?\n/g, '\r\n') : e.value]);
+/** Forms whose list is being made: that cannot start again meanwhile. */
+const listing = new WeakSet();
+const pressedAt = new WeakMap();
+global.addEventListener?.('click', (e) => {
+  const t = e.composedPath()[0];
+  if (t?.localName !== 'input' || t.type !== 'image') return;
+  const r = e.isTrusted && (e.clientX || e.clientY) ? t.getBoundingClientRect() : null;
+  pressedAt.set(t, r ? [Math.max(0, Math.trunc(e.clientX - r.x)), Math.max(0, Math.trunc(e.clientY - r.y))] : [0, 0]);
+}, true);
+/** The text of a `<textarea wrap=hard>`: no line is longer than its columns. */
+function wrapped(e) {
+  const v = e.value;
+  if (e.getAttribute('wrap')?.toLowerCase() !== 'hard') return v;
+  const n = e.cols, out = [];
+  for (let line of v.split('\n')) {
+    while (line.length > n) {
+      const at = line.lastIndexOf(' ', n - 1), cut = at > 0 ? at + 1 : n;
+      out.push(line.slice(0, cut)); line = line.slice(cut);
+    }
+    out.push(line);
   }
-  return out.map((e) => [e[0], e[1]]);
+  return out.join('\n');
 }
+const DIRNAME = /^(hidden|text|search|tel|url|email|password|submit|reset|button)$/;
+/** The names and values of the controls of a form (HTML Standard §4.10.22.4). */
+function formEntries(form, submitter, charset) {
+  const out = [], put = (k, v) => out.push([usv(k), typeof v === 'string' ? usv(v) : v]);
+  const list = [...form.getRootNode().querySelectorAll('*')].filter((e) => (/^(button|input|select|textarea)$/.test(e.localName) || e.localName.includes('-') && isAssociated(e)) && N.formOwner(e) === form);
+  for (const e of list) {
+    if (N.isDisabled(e) || e.closest('datalist')) continue;
+    const kind = e.localName, type = e.type, name = e.getAttribute('name') ?? '';
+    if (kind.includes('-')) {
+      const v = formValueOf(e);
+      if (v instanceof FormData) for (const [k, x] of formData(v)) out.push([k, x]);
+      else if (v !== null && v !== undefined && name) put(name, v);
+      continue;
+    }
+    if (kind === 'input' && type === 'image') {
+      if (e !== submitter) continue;
+      const [x, y] = pressedAt.get(e) ?? [0, 0], p = name ? `${name}.` : '';
+      put(`${p}x`, `${x}`); put(`${p}y`, `${y}`);
+      continue;
+    }
+    if ((kind === 'button' || kind === 'input' && /^(submit|reset|button)$/.test(type)) && e !== submitter) continue;
+    if (!name) continue;
+    if (kind === 'select') { for (const o of e.selectedOptions) if (!o.matches(':disabled')) put(name, o.value); continue; }
+    if (kind === 'input' && (type === 'checkbox' || type === 'radio')) { if (e.checked) put(name, e.value); continue; }
+    if (kind === 'input' && type === 'file') {
+      if (e.files.length) for (const f of e.files) put(name, f);
+      else put(name, new File([], '', { type: 'application/octet-stream' }));
+      continue;
+    }
+    if (kind === 'input' && type === 'hidden' && name.toLowerCase() === '_charset_') put(name, charset ?? 'UTF-8');
+    else if (kind === 'textarea') put(name, wrapped(e));
+    else put(name, kind === 'input' && type === 'submit' && !e.hasAttribute('value') ? 'Submit' : e.value);
+    const dir = e.getAttribute('dirname');
+    if (dir && (kind === 'textarea' || kind === 'input' && DIRNAME.test(type))) put(dir, e.matches(':dir(rtl)') ? 'rtl' : 'ltr');
+  }
+  return out;
+}
+/** Makes the list for a form and lets the page change it, or gives null. */
+function makeEntries(form, submitter, charset, data = new FormData()) {
+  if (listing.has(form)) return null;
+  listing.add(form);
+  try {
+    formData(data).push(...formEntries(form, submitter, charset));
+    N.fire(form, new global.FormDataEvent('formdata', { bubbles: true, formData: data }));
+  } finally { listing.delete(form); }
+  return data;
+}
+register('formEntries', (form, submitter, charset) => {
+  const d = makeEntries(form, submitter, charset);
+  return d && formData(d).map(([k, v]) => typeof v === 'string' ? [k, v] : [k, v.name, v.type || 'application/octet-stream', blobBytes(v)]);
+});
 
 /** Bytes, type and source of a request or response body. */
 function toBody(v) {

@@ -273,6 +273,7 @@ pub(crate) fn pick_in_list(vm: &mut Vm, select: NodeId, option: NodeId, toggle: 
         }
         core_.mark(crate::core::Dirty::Style);
     } else if js::selected_index(core_, select) == i as i32 && options.iter().filter(|&&o| core_.doc.is_checked(o)).count() == 1 {
+        js::select_index(core_, select, i as i32);
         return;
     } else {
         js::select_index(core_, select, i as i32);

@@ -550,6 +550,29 @@ fn fold_extreme(l: Vec<Calc>, max: bool) -> Option<Calc> {
     Some(Calc::Len(Lp::extreme(l, max)))
 }
 
+/// What a colour field makes of a text (HTML Standard §4.10.5.1.13).
+pub fn input_color(s: &str, wide: bool, alpha: bool) -> String {
+    let tokens = crate::tokenizer::tokenize(s);
+    let units = Units::default();
+    let mut c = Cursor::new(&tokens, units);
+    let found = c.color().flatten().filter(|_| {
+        c.ws();
+        c.peek().is_none()
+    });
+    let c = found.unwrap_or(Color::BLACK);
+    if !wide && !alpha {
+        return format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b);
+    }
+    let mut v = [c.r, c.g, c.b].map(|v| v as f32 / 255.0);
+    if wide {
+        v = crate::gradient::Space::DisplayP3.from_srgb(v);
+    }
+    let round = |v: f32| (v as f64 * 1e6).round() / 1e6 + 0.0;
+    let v = v.map(|v| round(v).to_string());
+    let a = if alpha && c.a != 255 { format!(" / {}", round(c.a as f32 / 255.0)) } else { String::new() };
+    format!("color({} {} {} {}{a})", if wide { "display-p3" } else { "srgb" }, v[0], v[1], v[2])
+}
+
 pub fn hex_color(h: &str) -> Option<Color> {
     let d: Vec<u8> = h.chars().map(|c| c.to_digit(16).map(|d| d as u8)).collect::<Option<_>>()?;
     let two = |i: usize| d[i] * 16 + d[i + 1];
