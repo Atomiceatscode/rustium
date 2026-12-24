@@ -6,7 +6,7 @@ mod collection;
 mod crypto;
 pub(crate) use crypto::plain as digest;
 pub(crate) mod css;
-mod custom;
+pub(crate) mod custom;
 mod event;
 pub(crate) mod frames;
 mod geometry;
@@ -422,9 +422,7 @@ pub(crate) fn settle(vm: &mut Vm) {
                 After::Script(n) => script::prepare(vm, n),
                 After::Ahead(n, fresh) => crate::ahead::element(vm, n, fresh),
                 After::Handler(n, name) => event::attribute_handler(vm, n, &name),
-                After::Connected(n) => custom::connected(vm, n),
-                After::Disconnected(n) => custom::disconnected(vm, n),
-                After::Attribute { node, name, ns, old, new } => custom::attribute(vm, node, &name, ns, old, new),
+                After::React(n) => custom::react(vm, n),
                 After::Observers => queue_observers(vm),
                 After::Media(n, why) => {
                     let args = [wrap(vm, n), vm.new_str(why)];
@@ -833,6 +831,7 @@ pub(crate) fn install(vm: &mut Vm) {
     media::natives(vm, natives);
     idb::natives(vm, natives);
     crypto::natives(vm, natives);
+    custom::natives(vm, natives);
     match vm.run_internal(BOOT, "internal:boot.js") {
         Ok(boot) => {
             let g = Value::Obj(vm.global);

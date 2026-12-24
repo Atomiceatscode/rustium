@@ -60,6 +60,7 @@ impl Core {
                 clonable: false,
                 serializable: false,
                 declared: false,
+                no_registry: false,
             });
             let mut add = |parent, name: &str, attrs: &[(&str, &str)]| {
                 let attrs = attrs.iter().map(|a| Attribute::new(a.0, a.1)).collect();
@@ -577,13 +578,15 @@ pub(crate) fn show_selected(vm: &mut Vm, select: NodeId) {
         let omit = |doc: &Document, n| doc.element(n).is_some_and(rustium_dom::is_omitted);
         for n in what {
             if !omit(&core(vm).doc, n) {
-                let c = js::node::clone_with(vm, n, true, page, omit);
+                let c = js::node::clone_with(vm, n, true, page, None, omit);
                 core(vm).doc.append(copies, c);
             }
         }
         core(vm).replace_all(target, copies);
         // What is new hears of it before what is gone.
-        core(vm).after.make_contiguous().sort_by_key(|a| matches!(a, After::Disconnected(_)));
+        let core = core(vm);
+        let custom = &core.js.custom;
+        core.after.make_contiguous().sort_by_key(|a| matches!(a, After::React(n) if custom.is_leaving(*n)));
     }
     js::settle(vm);
 }

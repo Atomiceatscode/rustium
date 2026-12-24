@@ -165,7 +165,7 @@ const DIRNAME = /^(hidden|text|search|tel|url|email|password|submit|reset|button
 /** The names and values of the controls of a form (HTML Standard §4.10.22.4). */
 function formEntries(form, submitter, charset) {
   const out = [], put = (k, v) => out.push([usv(k), typeof v === 'string' ? usv(v) : v]);
-  const list = [...form.getRootNode().querySelectorAll('*')].filter((e) => (/^(button|input|select|textarea)$/.test(e.localName) || e.localName.includes('-') && isAssociated(e)) && N.formOwner(e) === form);
+  const list = [...form.getRootNode().querySelectorAll('*')].filter((e) => (/^(button|input|select|textarea)$/.test(e.localName) || N.isFace(e)) && N.formOwner(e) === form);
   for (const e of list) {
     if (N.isDisabled(e) || e.closest('datalist')) continue;
     const kind = e.localName, type = e.type, name = e.getAttribute('name') ?? '';

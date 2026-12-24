@@ -4,7 +4,7 @@
 //! so ids stay valid after a node has been detached.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::rc::Rc;
 
@@ -70,6 +70,8 @@ pub struct Element {
     pub prefix: Option<Rc<str>>,
     pub name: String,
     pub attrs: Vec<Attribute>,
+    /// The name of the customized built-in element that it was made as.
+    pub is: Option<Rc<str>>,
     /// The shadow root, for elements that host one.
     pub shadow: Option<NodeId>,
     /// The template contents fragment, for HTML `template` elements.
@@ -88,6 +90,9 @@ pub const BASE_SELECT: u8 = 1;
 pub const BASE_PICKER: u8 = 2;
 /// The options of a drop-down are on the screen.
 pub const PICKING: u8 = 4;
+
+/// The flag of custom elements that are form controls.
+pub const ASSOCIATED: u32 = 1 << 19;
 
 /// The state of a form control where it differs from its attributes.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -161,6 +166,9 @@ pub struct Shadow {
     pub serializable: bool,
     /// It came with the markup, and no script has taken it over.
     pub declared: bool,
+    /// The markup says that a script will give it a registry of custom
+    /// elements.
+    pub no_registry: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -224,6 +232,13 @@ pub struct Document {
     pub top_layer: Vec<NodeId>,
     /// Controls outside of the form that the parser gave them, with that form.
     pub loose: Vec<(NodeId, NodeId)>,
+    /// The fragments with the contents of templates.
+    pub inert: HashSet<NodeId>,
+    /// Shadow roots whose markup says that they have another registry of
+    /// custom elements than their document.
+    pub marked: HashSet<NodeId>,
+    /// The document that these are in.
+    pub inert_document: Option<NodeId>,
 }
 
 impl Default for Document {
@@ -253,6 +268,9 @@ impl Document {
             externals: HashMap::new(),
             top_layer: Vec::new(),
             loose: Vec::new(),
+            inert: HashSet::new(),
+            inert_document: None,
+            marked: HashSet::new(),
         }
     }
 
@@ -295,12 +313,20 @@ impl Document {
         }
     }
 
+    fn keep_inert(&mut self, contents: Option<NodeId>) {
+        if contents.is_some() && self.inert_document.is_none() {
+            self.inert_document = Some(self.create(NodeData::Document));
+        }
+        self.inert.extend(contents);
+    }
     pub fn create_element(&mut self, ns: Namespace, name: &str, attrs: Vec<Attribute>) -> NodeId {
         let template = (ns == Namespace::Html && name == "template").then(|| self.create(NodeData::Fragment));
+        self.keep_inert(template);
         self.create(NodeData::Element(Element {
             ns,
             prefix: None,
             name: name.to_string(),
+            is: attrs.iter().find(|a| a.name == "is" && a.ns == Namespace::Null && ns == Namespace::Html).map(|a| a.value.as_str().into()),
             look: Cell::new(0),
             attrs,
             shadow: None,
@@ -921,6 +947,7 @@ impl Document {
         let mut data = self.node(id).data.clone();
         if let NodeData::Element(e) = &mut data {
             e.template = e.template.map(|t| self.clone_subtree(t));
+            self.keep_inert(e.template);
             e.state.selection = (0, 0, 0);
             e.state.layer = 0;
             e.shadow = None;
@@ -962,6 +989,7 @@ impl Document {
         }
         if let NodeData::Element(e) = &mut data {
             e.template = e.template.map(|t| self.import(from, t));
+            self.keep_inert(e.template);
             e.shadow = None;
             e.look = Cell::new(0);
         }
@@ -1125,6 +1153,7 @@ impl Document {
                     (s.serializable, "shadowrootserializable=\"\""),
                     (s.manual_slots, "shadowrootslotassignment=\"manual\""),
                     (s.clonable, "shadowrootclonable=\"\""),
+                    (self.marked.contains(&root), "shadowrootcustomelementregistry=\"\""),
                 ];
                 for (_, name) in flags.iter().filter(|f| f.0) {
                     let _ = write!(out, " {name}");
@@ -1174,6 +1203,11 @@ impl Document {
                     let _ = write!(out, "{p}:");
                 }
                 out.push_str(&e.name);
+                if let Some(is) = e.is.as_ref().filter(|_| e.attr("is").is_none()) {
+                    out.push_str(" is=\"");
+                    escape(is, true, out);
+                    out.push('"');
+                }
                 for a in &e.attrs {
                     out.push(' ');
                     if let Some(p) = &a.prefix {

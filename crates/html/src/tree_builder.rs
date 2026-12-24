@@ -6,6 +6,8 @@
 
 use crate::quirks;
 use crate::tokenizer::{State, Tag, Token, Tokenizer};
+use std::collections::HashSet;
+use std::rc::Rc;
 use rustium_dom::{can_host_shadow, Attribute, Document, Namespace, NodeData, NodeId, QuirksMode, Shadow};
 use Namespace::{Html, MathMl, Svg};
 
@@ -84,6 +86,10 @@ pub struct TreeBuilder {
     done: bool,
     /// A script whose end tag was just seen.
     script: Option<NodeId>,
+    /// The names of custom elements that scripts have defined.
+    pub custom: Rc<HashSet<String>>,
+    /// Elements with such a name that have just been made.
+    made: Vec<NodeId>,
 }
 
 /// Why the parser stopped.
@@ -91,6 +97,8 @@ pub struct TreeBuilder {
 pub enum Step {
     /// A script is complete and has to run before parsing goes on.
     Script(NodeId),
+    /// A custom element whose constructor has to run.
+    Custom(NodeId),
     /// The rest of the input has to wait.
     Paused,
     Done,
@@ -146,6 +154,8 @@ impl TreeBuilder {
             shadow_roots: opts.shadow_roots,
             done: false,
             script: None,
+            custom: Rc::default(),
+            made: Vec::new(),
         }
     }
 
@@ -163,6 +173,12 @@ impl TreeBuilder {
     /// Whether more may still come into an element.
     pub fn is_open(&self, n: NodeId) -> bool {
         self.stack.contains(&n)
+    }
+    /// Goes on with another element in the place of an open one.
+    pub fn replace(&mut self, old: NodeId, new: NodeId) {
+        for n in self.stack.iter_mut().filter(|n| **n == old) {
+            *n = new;
+        }
     }
     /// Input, with the insertion point of `document.write`.
     pub fn input(&mut self) -> &mut Tokenizer {
@@ -211,6 +227,9 @@ impl TreeBuilder {
 
     fn advance(&mut self) -> Step {
         while !self.done {
+            if !self.made.is_empty() {
+                return Step::Custom(self.made.remove(0));
+            }
             if let Some(s) = self.script.take() {
                 return Step::Script(s);
             }
@@ -443,6 +462,9 @@ impl TreeBuilder {
         let id = self.doc.create_element(ns, &tag.name, tag.attrs.clone());
         self.doc.insert(parent, id, before);
         self.stack.push(id);
+        if !self.custom.is_empty() && ns == Html && (self.custom.contains(&tag.name) || tag.attr("is").is_some_and(|i| self.custom.contains(i))) {
+            self.made.push(id);
+        }
         id
     }
     fn insert_html(&mut self, tag: &Tag) -> NodeId {
@@ -642,9 +664,11 @@ impl TreeBuilder {
             Token::End(t) if !matches!(t.name.as_str(), "head" | "body" | "html" | "br") => return Done,
             t => (Tag { name: "html".into(), ..Default::default() }, Some(t)),
         };
+        let custom = !self.custom.is_empty() && tag.attr("is").is_some_and(|i| self.custom.contains(i));
         let id = self.doc.create_element(Html, "html", tag.attrs);
         self.doc.append(self.doc.page, id);
         self.stack.push(id);
+        self.made.extend(custom.then_some(id));
         self.mode = Mode::BeforeHead;
         rest.map_or(Done, Reprocess)
     }
@@ -749,6 +773,7 @@ impl TreeBuilder {
             clonable: tag.attr("shadowrootclonable").is_some(),
             serializable: tag.attr("shadowrootserializable").is_some(),
             declared: true,
+            no_registry: tag.attr("shadowrootcustomelementregistry").is_some(),
         });
         self.doc.detach(template);
         if let Some(e) = self.doc.element_mut(template) {

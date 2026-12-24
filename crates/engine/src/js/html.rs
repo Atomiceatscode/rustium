@@ -70,7 +70,7 @@ pub(crate) fn form_elements(core: &Core, form: NodeId) -> Vec<NodeId> {
     doc.descendants(root)
         .filter(|&n| {
             doc.element(n).is_some_and(|e| {
-                names.iter().any(|x| e.is_html(x))
+                (is_face(e) || names.iter().any(|x| e.is_html(x)))
                     && !(e.name == "input" && e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("image")))
             }) && forms::form_of(doc, n) == Some(form)
         })
@@ -475,11 +475,15 @@ const FORM_OWNER: M = M::Get("form", |vm, this, _| {
     Ok(wrap_opt(vm, f))
 });
 
+/// Whether this is a custom element that takes part in forms.
+pub(crate) fn is_face(e: &Element) -> bool {
+    e.state.flags & rustium_dom::ASSOCIATED != 0
+}
 fn is_labelable(e: &Element) -> bool {
     match e.name.as_str() {
         "input" => !e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("hidden")),
         "button" | "meter" | "output" | "progress" | "select" | "textarea" => e.ns == Namespace::Html,
-        _ => false,
+        _ => is_face(e),
     }
 }
 /// Whether an element does something with a click itself (§3.2.5.2.7).
@@ -504,6 +508,10 @@ pub(crate) fn labeled_control(core: &Core, label: NodeId) -> Option<NodeId> {
 }
 const LABELS: M = M::Get("labels", |vm, this, _| {
     let n = element(vm, this)?;
+    labels(vm, n)
+});
+/// The labels of a control.
+pub(super) fn labels(vm: &mut Vm, n: NodeId) -> Res {
     if !core(vm).doc.element(n).is_some_and(is_labelable) {
         return Ok(Value::Null);
     }
@@ -513,7 +521,7 @@ const LABELS: M = M::Get("labels", |vm, this, _| {
             doc.descendants(doc.root(n)).filter(|&l| is(core, l, "label") && labeled_control(core, l) == Some(n)).collect()
         }))
     }))
-});
+}
 
 /// Whether a control has text that can be selected.
 fn has_selection(core: &Core, n: NodeId) -> bool {
@@ -1420,6 +1428,9 @@ pub(crate) fn is_focusable(core: &Core, n: NodeId) -> bool {
     if is_blocked(core, n) || core.is_locked_away(n) {
         return false;
     }
+    if is_face(e) && rustium_css::selector::is_disabled(&core.doc, n) {
+        return false;
+    }
     if e.attr("tabindex").and_then(parse_int).is_some() {
         return true;
     }
@@ -1773,6 +1784,7 @@ pub(super) const DEFS: &[Def] = &[
                 Ok(same(vm, n, 22, |vm| {
                     new_collection(vm, c::HTML_COLLECTION, Items::Where(n, |core, n| {
                         ["button", "fieldset", "input", "object", "output", "select", "textarea"].iter().any(|x| is(core, n, x))
+                            || core.doc.element(n).is_some_and(is_face)
                     }))
                 }))
             }),
@@ -1943,6 +1955,7 @@ pub(super) const DEFS: &[Def] = &[
         M::Attr("shadowRootMode", "shadowrootmode", Keyword(&["open", "closed"], "", "")),
         M::Attr("shadowRootDelegatesFocus", "shadowrootdelegatesfocus", Flag),
         M::Attr("shadowRootSlotAssignment", "shadowrootslotassignment", Keyword(&["named", "manual"], "named", "named")),
+        M::Attr("shadowRootCustomElementRegistry", "shadowrootcustomelementregistry", Text),
         M::Attr("shadowRootClonable", "shadowrootclonable", Flag),
         M::Attr("shadowRootSerializable", "shadowrootserializable", Flag),
     ]),

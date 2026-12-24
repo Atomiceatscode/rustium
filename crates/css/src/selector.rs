@@ -1476,7 +1476,7 @@ fn matches_simple(s: &Simple, doc: &Document, n: NodeId, e: &Element, ctx: &Matc
             names.iter().all(|p| own.split_ascii_whitespace().any(|o| o == &**p))
         }
         Simple::Defined => {
-            e.ns != Namespace::Html || !(e.name.contains('-') || e.attr("is").is_some()) || ctx.upgraded.contains(&n)
+            e.ns != Namespace::Html || !(e.name.contains('-') && !is_reserved(&e.name) || e.is.is_some()) || ctx.upgraded.contains(&n)
         }
         Simple::Host(_) | Simple::HostContext(_) | Simple::Never => false,
     }
@@ -1568,10 +1568,15 @@ pub fn is_link(e: &Element) -> bool {
 
 fn is_form_control(e: &Element) -> bool {
     e.ns == Namespace::Html
-        && matches!(
-            e.name.as_str(),
-            "button" | "input" | "select" | "textarea" | "optgroup" | "option" | "fieldset"
-        )
+        && (e.state.flags & rustium_dom::ASSOCIATED != 0
+            || matches!(e.name.as_str(), "button" | "input" | "select" | "textarea" | "optgroup" | "option" | "fieldset"))
+}
+/// Whether a name with a hyphen is not one for custom elements.
+fn is_reserved(name: &str) -> bool {
+    matches!(
+        name,
+        "annotation-xml" | "color-profile" | "font-face" | "font-face-src" | "font-face-uri" | "font-face-format" | "font-face-name" | "missing-glyph"
+    )
 }
 
 fn input_type(e: &Element) -> String {

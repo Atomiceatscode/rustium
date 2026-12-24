@@ -32,7 +32,7 @@ pub const USED: u32 = 1 << 17;
 /// `setCustomValidity()` has given a message.
 pub const MESSAGE: u32 = 1 << 18;
 /// A custom element that is a form control.
-pub const ASSOCIATED: u32 = 1 << 19;
+pub use rustium_dom::ASSOCIATED;
 /// A file field that has files.
 pub const CHOSEN: u32 = 1 << 30;
 /// Where the reasons given by `ElementInternals.setValidity()` begin.

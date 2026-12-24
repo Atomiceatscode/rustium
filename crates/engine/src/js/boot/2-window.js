@@ -1754,51 +1754,71 @@ Object.defineProperty(global, Symbol.toStringTag, { value: 'Window', configurabl
 
 // ---- custom elements -----------------------------------------------------
 
-const withoutInternals = new Set();
-const definitions = new Map(), constructors = new Map(), waiting = new Map();
 const RESERVED = new Set(['annotation-xml', 'color-profile', 'font-face', 'font-face-src', 'font-face-uri', 'font-face-format', 'font-face-name', 'missing-glyph']);
 const validName = (n) => /^[a-z][^A-Z\0\t\n\f\r />]*$/.test(n) && n.includes('-') && !RESERVED.has(n);
+const isConstructor = (f) => { try { Reflect.construct(new Proxy(f, { construct() { return {}; } }), []); return true; } catch { return false; } };
+const REACTIONS = ['connectedCallback', 'disconnectedCallback', 'connectedMoveCallback', 'adoptedCallback', 'attributeChangedCallback'];
+const FORM_REACTIONS = ['formAssociatedCallback', 'formResetCallback', 'formDisabledCallback', 'formStateRestoreCallback'];
 class CustomElementRegistry {
-  constructor(key) { secret(key); }
+  #id; #names = new Map(); #constructors = new Map(); #waiting = new Map(); #running = false;
+  constructor(key) { this.#id = N.newRegistry(this, key === SECRET); }
   define(name, ctor, options = {}) {
     need(arguments, 2, 'define', 'CustomElementRegistry');
-    const fail = (kind, m) => { throw error(kind, `Failed to execute 'define' on 'CustomElementRegistry': ${m}`); };
+    const say = (m) => `Failed to execute 'define' on 'CustomElementRegistry': ${m}`;
+    const fail = (kind, m) => { throw error(kind, say(m)); };
     name = `${name}`;
-    if (!callable(ctor)) throw new TypeError("Failed to execute 'define' on 'CustomElementRegistry': parameter 2 is not of type 'Function'.");
-    try { Reflect.construct(Object, [], ctor); } catch { throw new TypeError("Failed to execute 'define' on 'CustomElementRegistry': The provided value is not a constructor."); }
+    if (!callable(ctor)) throw new TypeError(say("parameter 2 is not of type 'Function'."));
+    if (options !== null && typeof options !== 'object' && !callable(options)) throw new TypeError(say("The provided value is not of type 'ElementDefinitionOptions'."));
+    let base = options?.extends;
+    if (base !== undefined) base = `${base}`;
+    if (!isConstructor(ctor)) throw new TypeError(say('The provided value is not a constructor.'));
     if (!validName(name)) fail('SyntaxError', `"${name}" is not a valid custom element name`);
-    if (definitions.has(name)) fail('NotSupportedError', `the name "${name}" has already been used with this registry`);
-    if (constructors.has(ctor)) fail('NotSupportedError', 'this constructor has already been used with this registry');
+    if (this.#names.has(name)) fail('NotSupportedError', `the name "${name}" has already been used with this registry`);
+    if (this.#constructors.has(ctor)) fail('NotSupportedError', 'this constructor has already been used with this registry');
     let local = name;
-    if (options?.extends !== undefined) {
-      local = `${options.extends}`;
+    if (base !== undefined) {
+      if (this !== customElements) fail('NotSupportedError', 'customized built-in elements cannot be defined in a scoped registry');
+      local = base;
       if (validName(local)) fail('NotSupportedError', `"${local}" is a valid custom element name`);
-      if (document.createElement(local) instanceof global.HTMLUnknownElement) fail('NotSupportedError', `"${local}" is an HTMLUnknownElement`);
+      if (N.isUnknown(local)) fail('NotSupportedError', `"${local}" is an HTMLUnknownElement`);
     }
-    const proto = ctor.prototype;
-    if (proto === null || typeof proto !== 'object') throw new TypeError("Failed to execute 'define' on 'CustomElementRegistry': constructor prototype is not an object");
-    const get = (k) => { const f = proto[k]; if (f !== undefined && !callable(f)) throw new TypeError(`Failed to execute 'define' on 'CustomElementRegistry': "${k}" is not a callable object`); return f; };
-    const connected = get('connectedCallback'), disconnected = get('disconnectedCallback'), adoptedCallback = get('adoptedCallback'), changed = get('attributeChangedCallback');
-    void adoptedCallback;
-    let observed = [];
-    if (changed) { const o = ctor.observedAttributes; if (o !== undefined) observed = sequence(o).map(String); }
-    let disabled = ctor.disabledFeatures; disabled = disabled === undefined ? [] : sequence(disabled).map(String);
-    if (disabled.includes('internals')) withoutInternals.add(name);
-    definitions.set(name, ctor); constructors.set(ctor, name);
-    N.defineElement(name, local, ctor, observed, connected, disconnected, changed, disabled.includes('shadow'));
-    waiting.get(name)?.resolve(ctor); waiting.delete(name);
+    if (this.#running) fail('NotSupportedError', 'an element is already being defined');
+    this.#running = true;
+    let observed = [], disabled = [], associated = false;
+    const calls = {};
+    try {
+      const proto = ctor.prototype;
+      if (proto === null || (typeof proto !== 'object' && !callable(proto))) throw new TypeError(say('constructor prototype is not an object'));
+      const get = (k) => { const f = proto[k]; if (f !== undefined && !callable(f)) throw new TypeError(say(`"${k}" is not a callable object`)); calls[k] = f; };
+      REACTIONS.forEach(get);
+      if (calls.attributeChangedCallback) { const o = ctor.observedAttributes; if (o !== undefined) observed = sequence(o).map(String); }
+      const d = ctor.disabledFeatures; if (d !== undefined) disabled = sequence(d).map(String);
+      associated = !!ctor.formAssociated;
+      if (associated) FORM_REACTIONS.forEach(get);
+    } finally { this.#running = false; }
+    this.#names.set(name, ctor); this.#constructors.set(ctor, name);
+    const list = ['connectedCallback', 'disconnectedCallback', 'adoptedCallback', 'attributeChangedCallback', 'connectedMoveCallback', 'formAssociatedCallback', 'formResetCallback', 'formDisabledCallback'].map((k) => calls[k]);
+    const waits = this.#waiting.get(name);
+    this.#waiting.delete(name);
+    N.defineElement(this.#id, name, local, ctor, observed, list, disabled.includes('shadow'), disabled.includes('internals'), associated);
+    waits?.resolve(ctor);
   }
-  get(name) { return definitions.get(`${name}`); }
-  getName(ctor) { return constructors.get(ctor) ?? null; }
+  get(name) { return this.#names.get(`${name}`); }
+  getName(ctor) {
+    if (!callable(ctor)) throw new TypeError("Failed to execute 'getName' on 'CustomElementRegistry': parameter 1 is not of type 'Function'.");
+    return this.#constructors.get(ctor) ?? null;
+  }
   whenDefined(name) {
     name = `${name}`;
     if (!validName(name)) return Promise.reject(error('SyntaxError', `Failed to execute 'whenDefined' on 'CustomElementRegistry': Invalid element name: "${name}"`));
-    if (definitions.has(name)) return Promise.resolve(definitions.get(name));
-    if (!waiting.has(name)) waiting.set(name, Promise.withResolvers());
-    return waiting.get(name).promise;
+    if (this.#names.has(name)) return Promise.resolve(this.#names.get(name));
+    if (!this.#waiting.has(name)) this.#waiting.set(name, Promise.withResolvers());
+    return this.#waiting.get(name).promise;
   }
   upgrade(root) { N.upgradeTree(root); }
+  initialize(root) { N.registryInitialize(this.#id, root); }
 }
+Object.defineProperty(CustomElementRegistry, 'length', { value: 0, configurable: true });
 expose('CustomElementRegistry', CustomElementRegistry);
 const customElements = new CustomElementRegistry(SECRET);
 

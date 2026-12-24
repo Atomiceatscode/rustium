@@ -497,6 +497,14 @@ pub(super) fn get_own(vm: &mut Vm, o: ObjId, key: PropKey) -> Res<Option<Prop>> 
             if matches!(name.as_str(), "length" | "item" | "namedItem") {
                 return Ok(None);
             }
+            if class == c::HTML_FORM_CONTROLS {
+                let d: Rc<Collection> = host_data(vm, this)?;
+                let Items::Listed(form, _) = &d.items else { return Ok(None) };
+                return match form_named(vm, *form, &name, false) {
+                    Some(v) => prop(v, C),
+                    None => Ok(None),
+                };
+            }
             let list = listed(vm, this)?;
             match named(core(vm), &list, &name) {
                 Some(n) => {
@@ -1029,6 +1037,24 @@ pub(super) const DEFS: &[Def] = &[
             M::Fn("setNamedItemNS", 1, |vm, this, args| {
                 let n = of(vm, this)?;
                 attach_attr(vm, n, arg(args, 0))
+            }),
+            M::Fn("removeNamedItemNS", 2, |vm, this, args| {
+                let (uri, name) = (nullable_text(vm, args, 0)?, text(vm, args, 1)?);
+                let n = of(vm, this)?;
+                let core_ = core(vm);
+                let same = |a: &rustium_dom::Attribute| a.name == name && core_.doc.namespace_uri(a.ns).unwrap_or("") == uri.as_deref().unwrap_or("");
+                match core_.doc.element(n).and_then(|e| e.attrs.iter().find(|a| same(a)).cloned()) {
+                    Some(a) => {
+                        core(vm).remove_attribute(n, a.ns, &a.name);
+                        let v = detach_attr(vm, n, a);
+                        settle(vm);
+                        Ok(v)
+                    }
+                    None => {
+                        let m = format!("No item with name '{name}' was found.");
+                        Err(failed(vm, "NotFoundError", &m))
+                    }
+                }
             }),
             M::Fn("removeNamedItem", 1, |vm, this, args| {
                 let name = text(vm, args, 0)?;

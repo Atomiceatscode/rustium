@@ -1410,8 +1410,6 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             (t.watching, t.seen) = (true, u64::MAX);
             Ok(Value::Undefined)
         }),
-        M::Fn("defineElement", 7, custom::define_element),
-        M::Fn("upgradeTree", 1, custom::upgrade_tree),
         M::Fn("parseHTML", 1, |vm, _, args| {
             let s = text(vm, args, 0)?;
             let roots = vm.truthy(arg(args, 1));

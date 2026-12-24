@@ -274,9 +274,8 @@ pub(crate) enum After {
     Script(NodeId),
     /// The element has an attribute with the code of an event handler.
     Handler(NodeId, String),
-    Connected(NodeId),
-    Disconnected(NodeId),
-    Attribute { node: NodeId, name: String, ns: Option<String>, old: Option<String>, new: Option<String> },
+    /// A custom element has something to react to.
+    React(NodeId),
     /// The records of mutation observers are waiting.
     Observers,
     /// An `<iframe>` that is new or has a new address, or that is gone.
@@ -462,6 +461,8 @@ pub struct Core {
     /// Scripts that have run or must never run.
     pub(crate) started: HashSet<NodeId>,
     pub(crate) slot_watch: crate::slots::SlotWatch,
+    /// The elements that scripts gave the ARIA attributes of others.
+    pub(crate) references: HashMap<(NodeId, String), Vec<NodeId>>,
     pub(crate) js: crate::js::Js,
     pub(crate) patterns: crate::validity::Patterns,
     /// Messages for the console: level and text.
@@ -596,6 +597,7 @@ impl Core {
             info: DocInfo { mime: markup.mime.clone(), charset: markup.charset, url: None, quirks: false },
             started: HashSet::new(),
             slot_watch: Default::default(),
+            references: HashMap::new(),
             js: Default::default(),
             console: Vec::new(),
             rects: RefCell::new(None),
@@ -622,6 +624,11 @@ impl Core {
             self.documents.insert(self.doc.page, self.info.clone());
         }
         (self.doc.watched, self.doc.disturbed) = (first as u32, false);
+        let custom = self.js.custom.parsed_names(self.doc.page);
+        match &mut p {
+            Parser::Html(p) => p.custom = custom,
+            Parser::Xml(p) => p.custom = custom,
+        }
         let step = match &mut p {
             Parser::Html(p) => p.resume(&mut self.doc),
             Parser::Xml(p) => p.resume(&mut self.doc),
@@ -632,6 +639,13 @@ impl Core {
         self.parser = Some(p);
         for i in first..self.doc.len() {
             let n = NodeId(i as u32);
+            self.home_parsed(n);
+            if step != Step::Custom(n) {
+                self.record_parsed(n);
+            }
+            if let Some(p) = self.doc.parent(n).filter(|&p| self.doc.has_shadow && self.doc.element(p).is_some_and(|e| e.shadow.is_some())) {
+                self.slots_after_insert(p, &[n]);
+            }
             if self.doc.element(n).is_some() && self.in_page(n) {
                 self.arrived(n);
             }
@@ -654,6 +668,15 @@ impl Core {
             self.parser = None;
         }
         Some(step)
+    }
+
+    /// Lets the parser go on with another element in the place of one.
+    pub(crate) fn replace_parsed(&mut self, old: NodeId, new: NodeId) {
+        match &mut self.parser {
+            Some(Parser::Html(p)) => p.replace(old, new),
+            Some(Parser::Xml(p)) => p.replace(old, new),
+            None => {}
+        }
     }
 
     /// Finds the scripts and style sheets of a page and requests them, so

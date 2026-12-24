@@ -576,7 +576,7 @@ pub(crate) fn click(vm: &mut Vm, n: NodeId) {
 }
 
 fn is_control(core: &Core, n: NodeId) -> bool {
-    ["button", "input", "select", "textarea"].iter().any(|t| core.doc.is_html(n, t))
+    ["button", "input", "select", "textarea"].iter().any(|t| core.doc.is_html(n, t)) || core.doc.element(n).is_some_and(js::html::is_face)
 }
 
 /// Whether clicking an element does something by itself.
@@ -866,6 +866,9 @@ pub(crate) fn reset_form(vm: &mut Vm, form: NodeId) {
             selects.push(n);
         }
         for n in all {
+            if core_.reset_face(n) {
+                continue;
+            }
             if let Some(e) = core_.doc.element_mut(n) {
                 let selection = e.state.selection;
                 e.state = Default::default();
@@ -877,6 +880,7 @@ pub(crate) fn reset_form(vm: &mut Vm, form: NodeId) {
         }
     }
     core_.mark(Dirty::Style);
+    js::settle(vm);
     for s in selects {
         crate::picker::show_selected(vm, s);
     }

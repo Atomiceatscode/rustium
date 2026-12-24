@@ -243,6 +243,8 @@ pub(super) fn switched(vm: &mut Vm, from: u32) {
         swap(&mut old.started, &mut new.started);
         swap(&mut old.slot_watch, &mut new.slot_watch);
         swap(&mut old.console, &mut new.console);
+        swap(&mut old.references, &mut new.references);
+        swap(&mut old.js.custom, &mut new.js.custom);
         swap(&mut old.js.wrappers, &mut new.js.wrappers);
         swap(&mut old.js.same, &mut new.js.same);
         swap(&mut old.js.attributes, &mut new.js.attributes);

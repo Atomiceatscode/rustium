@@ -432,9 +432,9 @@ fill(cls('HTMLTableCellElement'), { get cellIndex() { return isTag(this.parentNo
 
 fill(HTMLElement, {
   attachInternals() {
-    const name = this.localName;
-    if (!name.includes('-') || !definitions.has(name)) throw error('NotSupportedError', "Failed to execute 'attachInternals' on 'HTMLElement': Unable to attach ElementInternals to non-custom elements.");
-    if (withoutInternals.has(name)) throw error('NotSupportedError', "Failed to execute 'attachInternals' on 'HTMLElement': ElementInternals is disabled by disabledFeature static field.");
+    const kind = N.internalsOf(this);
+    if (!kind) throw error('NotSupportedError', "Failed to execute 'attachInternals' on 'HTMLElement': Unable to attach ElementInternals to non-custom elements.");
+    if (kind === 1) throw error('NotSupportedError', "Failed to execute 'attachInternals' on 'HTMLElement': ElementInternals is disabled by disabledFeature static field.");
     if (internals.has(this)) throw error('NotSupportedError', "Failed to execute 'attachInternals' on 'HTMLElement': ElementInternals for the specified element was already attached.");
     const i = new ElementInternals(SECRET, this);
     internals.set(this, i);
@@ -456,29 +456,69 @@ class CustomStateSet {
 }
 expose('CustomStateSet', CustomStateSet);
 class ElementInternals {
-  #e; #states; #anchor;
-  constructor(key, e) { secret(key); this.#e = e; this.#states = new CustomStateSet(SECRET, e); if (e.constructor.formAssociated) setFlag(e, ASSOCIATED); }
-  get shadowRoot() { return N.shadowOf(this.#e); }
-  get form() { return N.formOwner(this.#e); }
-  get labels() { return this.#e.id ? document.querySelectorAll(`label[for="${CSS.escape(this.#e.id)}"]`) : document.createDocumentFragment().childNodes; }
-  get states() { return this.#states; }
-  get willValidate() { return true; }
-  get validity() { return new ValidityState(SECRET, this.#e); }
-  get validationMessage() { return custom.get(this.#e)?.message ?? ''; }
-  setFormValue(v) { formValues.set(this.#e, v); }
-  setValidity(flags = {}, message = '', anchor = undefined) {
-    if (Object.values(flags).some(Boolean) && !message) throw new TypeError("Failed to execute 'setValidity' on 'ElementInternals': The second argument should not be empty if one or more flags in the first argument are true.");
-    custom.set(this.#e, { message: `${message}` }); this.#anchor = anchor;
-    N.setFlags(this.#e, 1023 << REASON, REASONS.reduce((b, k, i) => flags[k] ? b | 1 << i : b, 0) << REASON);
+  #e; #states;
+  constructor(key, e) { secret(key); this.#e = e; this.#states = new CustomStateSet(SECRET, e); hosts.set(this, e); }
+  #face(what, set) {
+    if (!N.isFace(this.#e)) throw error('NotSupportedError', `Failed to ${set ?? `read the '${what}' property from`} 'ElementInternals': The target element is not a form-associated custom element.`);
+    return this.#e;
   }
-  checkValidity() { return this.validity.valid || (N.fire(this.#e, 'invalid', false, true), false); }
-  reportValidity() { return this.checkValidity(); }
+  get shadowRoot() { return N.internalShadow(this.#e); }
+  get form() { return N.formOwner(this.#face('form')); }
+  get labels() { return N.labelsOf(this.#face('labels')); }
+  get states() { return this.#states; }
+  get willValidate() { return !barred(this.#face('willValidate')); }
+  get validity() { const e = this.#face('validity'); let v = validities.get(e); if (!v) validities.set(e, v = new ValidityState(SECRET, e)); return v; }
+  get validationMessage() { const e = this.#face('validationMessage'); return N.problems(e) ? custom.get(e)?.message ?? '' : ''; }
+  setFormValue(v) { need(arguments, 1, 'setFormValue', 'ElementInternals'); formValues.set(this.#face('', "execute 'setFormValue' on"), v === null || v === undefined ? null : typeof v === 'object' && (v instanceof FormData || v instanceof File) ? v : `${v}`); }
+  setValidity(flags = {}, message = '', anchor = undefined) {
+    const e = this.#face('', "execute 'setValidity' on"), any = REASONS.some((k) => flags?.[k]);
+    message = `${message}`.replace(/\r\n?/g, '\n');
+    if (any && !message) throw new TypeError("Failed to execute 'setValidity' on 'ElementInternals': The second argument should not be empty if one or more flags in the first argument are true.");
+    if (anchor !== undefined) {
+      if (!(anchor instanceof HTMLElement)) throw new TypeError("Failed to execute 'setValidity' on 'ElementInternals': parameter 3 is not of type 'HTMLElement'.");
+      let up = anchor; while (up && up !== e) up = up.parentNode ?? up.host;
+      if (!up) throw error('NotFoundError', "Failed to execute 'setValidity' on 'ElementInternals': The third argument should be a shadow-including descendant of the target element.");
+    }
+    custom.set(e, { message: any ? message : '' });
+    N.setFlags(e, 1023 << REASON, REASONS.reduce((b, k, i) => flags?.[k] ? b | 1 << i : b, 0) << REASON);
+  }
+  checkValidity() { const e = this.#face('', "execute 'checkValidity' on"); return isValid(e) || (N.fire(e, 'invalid', false, true), false); }
+  reportValidity() { const e = this.#face('', "execute 'reportValidity' on"); if (isValid(e)) return true; if (N.fire(e, 'invalid', false, true)) complain(e); return false; }
 }
+/** The elements of `ElementInternals` objects. */
+const hosts = new WeakMap();
 const ariaNames = Object.getOwnPropertyNames(Element.prototype).filter((n) => n.startsWith('aria'));
-for (const n of ['role', ...ariaNames]) { const m = new WeakMap(); Object.defineProperty(ElementInternals.prototype, n, { get() { return m.get(this) ?? null; }, set(v) { m.set(this, v); }, enumerable: true, configurable: true }); }
+for (const n of ['role', ...ariaNames]) {
+  const m = new WeakMap();
+  Object.defineProperty(ElementInternals.prototype, n, { ...Object.getOwnPropertyDescriptor({ get [n]() { return m.get(this) ?? null; }, set [n](v) { m.set(this, v === null || v === undefined ? null : `${v}`); } }, n), enumerable: true, configurable: true });
+}
+// Properties for the elements that ARIA attributes refer to.
+const frozenLists = new WeakMap();
+const frozenList = (o, n, list) => {
+  if (!list) return null;
+  let m = frozenLists.get(o); if (!m) frozenLists.set(o, m = new Map());
+  const old = m.get(n);
+  if (old && old.length === list.length && old.every((e, i) => e === list[i])) return old;
+  const l = Object.freeze([...list]); m.set(n, l); return l;
+};
+for (const [n, attr, many] of [['ariaActiveDescendantElement', 'aria-activedescendant'], ['ariaControlsElements', 'aria-controls', 1], ['ariaDescribedByElements', 'aria-describedby', 1], ['ariaDetailsElements', 'aria-details', 1],
+  ['ariaErrorMessageElements', 'aria-errormessage', 1], ['ariaFlowToElements', 'aria-flowto', 1], ['ariaLabelledByElements', 'aria-labelledby', 1], ['ariaOwnsElements', 'aria-owns', 1]]) {
+  const take = (o, v) => {
+    if (v === null || v === undefined) return null;
+    const bad = () => { throw new TypeError(`Failed to set the '${n}' property on '${o}': ${many ? "Failed to convert value to 'Element'." : "Failed to convert value to 'Element'."}`); };
+    if (!many) return v instanceof Element ? [v] : bad();
+    if (typeof v !== 'object' && !callable(v)) bad();
+    const l = sequence(v); for (const e of l) if (!(e instanceof Element)) bad();
+    return l;
+  };
+  const show = (o, l) => many ? frozenList(o, n, l) : l?.[0] ?? null;
+  const put = (proto, d) => Object.defineProperty(proto, n, { ...Object.getOwnPropertyDescriptor(d, n), enumerable: true, configurable: true });
+  put(Element.prototype, { get [n]() { return show(this, N.ariaElements(this, attr, !many)); }, set [n](v) { N.setAriaElements(this, attr, take('Element', v)); } });
+  const own = new WeakMap();
+  put(ElementInternals.prototype, { get [n]() { const e = hosts.get(this); return show(this, own.get(this)?.filter((x) => N.ariaScope(e, x)) ?? null); }, set [n](v) { own.set(this, take('ElementInternals', v)); } });
+}
 expose('ElementInternals', ElementInternals);
 const formValues = new WeakMap();
-const isAssociated = (e) => !!e.constructor.formAssociated;
 const formValueOf = (e) => formValues.get(e);
 
 // ---- images and canvases -------------------------------------------------

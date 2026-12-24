@@ -939,10 +939,16 @@ fn step(vm: &mut Vm) -> bool {
         Phase::Loading => match core(vm).parse() {
             Some(Step::Script(n)) => {
                 settle_parsed(vm);
+                checkpoint(vm);
                 if core(vm).scripting {
                     from_parser(vm, n);
                 }
                 checkpoint(vm);
+                true
+            }
+            Some(Step::Custom(n)) => {
+                settle_parsed(vm);
+                js::custom::parsed(vm, n);
                 true
             }
             Some(Step::Paused) => {
@@ -1044,6 +1050,10 @@ fn parse_written(vm: &mut Vm) {
                     from_parser(vm, n);
                 }
             }
+            Some(Step::Custom(n)) => {
+                settle_parsed(vm);
+                js::custom::parsed(vm, n);
+            }
             _ => break,
         }
     }
@@ -1074,7 +1084,7 @@ fn parse_loose(vm: &mut Vm, d: NodeId) {
     core_.doc.page = d;
     let step = loop {
         match p.resume(&mut core_.doc) {
-            Step::Script(_) => {}
+            Step::Script(_) | Step::Custom(_) => {}
             s => break s,
         }
     };

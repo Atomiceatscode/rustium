@@ -12,7 +12,10 @@ pub(crate) fn doc_of(core: &Core, n: NodeId) -> NodeId {
     let root = core.doc.composed_root(n);
     match core.doc.node(root).data {
         NodeData::Document => root,
-        _ => core.owners.get(&root).copied().unwrap_or(Document::ROOT),
+        _ => {
+            let inert = core.doc.inert_document.filter(|_| core.doc.inert.contains(&root));
+            inert.or_else(|| core.owners.get(&root).copied()).unwrap_or(Document::ROOT)
+        }
     }
 }
 
@@ -293,6 +296,7 @@ fn beside(vm: &mut Vm, this: Value, args: Args, after: bool, replace: bool) -> R
 /// Parses HTML for a context element. The nodes are not in any tree yet.
 pub(crate) fn parse_html(vm: &mut Vm, context: NodeId, html: &str, scripts_run: bool, shadow_roots: bool) -> Vec<NodeId> {
     let core = core(vm);
+    let place = core.doc.element(context).and_then(|e| e.template).unwrap_or(context);
     // Shadow roots are parsed as their hosts.
     let context = core.doc.shadow(context).map_or(context, |s| s.host);
     let (ns, name, attrs) = match core.doc.element(context) {
@@ -303,6 +307,10 @@ pub(crate) fn parse_html(vm: &mut Vm, context: NodeId, html: &str, scripts_run: 
     let (parsed, root) = rustium_html::parse_fragment(html, core.scripting, ns, &name, attrs, shadow_roots);
     core.doc.quirks = quirks;
     let nodes: Vec<NodeId> = parsed.children(root).iter().map(|&n| core.doc.import(&parsed, n)).collect();
+    let owner = doc_of(core, place);
+    nodes.iter().for_each(|&n| own(core, n, owner));
+    core.home_fragment(place, &nodes, html);
+    custom::upgrade_new(core, &nodes);
     if !scripts_run {
         nodes.iter().for_each(|&n| keep_from_running(core, n));
     }
@@ -316,6 +324,8 @@ pub(super) fn parse_to_fragment(vm: &mut Vm, context: NodeId, html: &str, script
     for n in nodes {
         doc.append(f, n);
     }
+    let owner = doc_of(core(vm), context);
+    own(core(vm), f, owner);
     if crate::policy::trusted_state(&core(vm).rules.csp) > 0 {
         let doc = &core(vm).doc;
         let scripts: Vec<_> = doc.descendants(f).filter(|&n| doc.element(n).is_some_and(|e| e.name == "script")).collect();
@@ -343,6 +353,7 @@ fn get_html(vm: &mut Vm, this: Value, args: Args) -> Res {
         }
     }
     let core = core(vm);
+    custom::mark_homes(core);
     let s = if is_html_doc(core, n) {
         core.doc.html_with_shadows(n, &|n, s| all && s.serializable || roots.contains(&n))
     } else {
@@ -455,13 +466,13 @@ fn insert_adjacent_text(vm: &mut Vm, this: Value, args: Args) -> Res {
 
 /// Copies a node into the document `owner`.
 pub(super) fn clone(vm: &mut Vm, n: NodeId, deep: bool, owner: NodeId) -> NodeId {
-    clone_with(vm, n, deep, owner, |_, _| false)
+    clone_with(vm, n, deep, owner, None, |_, _| false)
 }
 /// The same, without the descendants that `omit` tells of.
-pub(crate) fn clone_with(vm: &mut Vm, n: NodeId, deep: bool, owner: NodeId, omit: fn(&Document, NodeId) -> bool) -> NodeId {
-    fn copy(core: &mut Core, n: NodeId, deep: bool, made: &mut Vec<NodeId>, omit: fn(&Document, NodeId) -> bool) -> NodeId {
+pub(crate) fn clone_with(vm: &mut Vm, n: NodeId, deep: bool, owner: NodeId, home: Option<custom::Home>, omit: fn(&Document, NodeId) -> bool) -> NodeId {
+    fn copy(core: &mut Core, n: NodeId, deep: bool, made: &mut Vec<(NodeId, NodeId)>, omit: fn(&Document, NodeId) -> bool) -> NodeId {
         let c = core.doc.clone_node(n);
-        made.push(c);
+        made.push((n, c));
         if core.started.contains(&n) {
             core.started.insert(c);
         }
@@ -478,6 +489,7 @@ pub(crate) fn clone_with(vm: &mut Vm, n: NodeId, deep: bool, owner: NodeId, omit
         let shadow = core.doc.element(n).and_then(|e| e.shadow).and_then(|s| core.doc.shadow(s).cloned().map(|x| (s, x)));
         if let Some((s, info)) = shadow.filter(|(_, i)| i.clonable) {
             let root = core.doc.attach_shadow(Shadow { host: c, ..info });
+            made.push((s, root));
             for k in core.doc.children(s).to_vec() {
                 if omit(&core.doc, k) {
                     continue;
@@ -493,8 +505,21 @@ pub(crate) fn clone_with(vm: &mut Vm, n: NodeId, deep: bool, owner: NodeId, omit
     if owner != Document::ROOT {
         core(vm).owners.insert(c, owner);
     }
+    if core(vm).js.custom.is_used() {
+        for &(from, to) in &made {
+            let core = core(vm);
+            // What is in shadow trees keeps having none.
+            let outside = core.doc.root(from) == core.doc.root(n);
+            custom::copy_home(core, from, to, home.filter(|_| outside));
+        }
+        let core = core(vm);
+        if !core.doc.inert.contains(&core.doc.root(n)) || owner != doc_of(core, n) || home.is_some() {
+            let new: Vec<NodeId> = made.iter().map(|m| m.1).collect();
+            custom::upgrade_new(core, &new);
+        }
+    }
     if owner == page(vm) {
-        for m in made {
+        for (_, m) in made {
             prepare_element(vm, m);
         }
         settle(vm);
@@ -507,7 +532,7 @@ pub(crate) fn clone_with(vm: &mut Vm, n: NodeId, deep: bool, owner: NodeId, omit
 pub(super) fn prepare_element(vm: &mut Vm, n: NodeId) {
     let core = core(vm);
     let Some(e) = core.doc.element(n) else { return };
-    let (is_img, custom) = (e.is_html("img"), e.name.contains('-'));
+    let is_img = e.is_html("img");
     let handlers: Vec<String> =
         e.attrs.iter().filter(|a| a.ns == Namespace::Null && a.name.starts_with("on")).map(|a| a.name.clone()).collect();
     for h in handlers {
@@ -515,9 +540,6 @@ pub(super) fn prepare_element(vm: &mut Vm, n: NodeId) {
     }
     if is_img {
         core.refresh_image(n);
-    }
-    if custom {
-        custom::upgrade(vm, n);
     }
 }
 
@@ -1138,8 +1160,11 @@ fn attach_shadow(vm: &mut Vm, this: Value, args: Args) -> Res {
         clonable: flag(vm, o, "clonable")?,
         serializable: flag(vm, o, "serializable")?,
         declared: false,
+        no_registry: false,
     };
-    if super::custom::lacks_shadow(vm, host) {
+    let document = doc_of(core(vm), host);
+    let home = custom::registry_option(vm, o, document)?;
+    if custom::lacks_shadow(vm, host) {
         return Err(failed(vm, "NotSupportedError", "attachShadow() is disabled for this element."));
     }
     let core = core(vm);
@@ -1160,6 +1185,9 @@ fn attach_shadow(vm: &mut Vm, this: Value, args: Args) -> Res {
         return Err(failed(vm, "NotSupportedError", "Shadow root cannot be created on a host which already hosts a shadow tree."));
     }
     let root = core.doc.attach_shadow(shadow);
+    let document = doc_of(core, host);
+    custom::set_home(core, root, document, home);
+    custom::attached_shadow(core, host, root);
     core.touch(|_, t, _| t.mark(host, true));
     Ok(wrap(vm, root))
 }
@@ -1197,6 +1225,7 @@ fn matches(vm: &mut Vm, this: Value, args: Args) -> Res {
 }
 
 const ELEMENT: &[M] = &[
+    M::Get("customElementRegistry", custom::custom_element_registry),
     M::Get("namespaceURI", |vm, this, _| {
         let n = element(vm, this)?;
         let doc = &core(vm).doc;
@@ -1389,6 +1418,8 @@ const ELEMENT: &[M] = &[
     M::Attr("ariaMultiLine", "aria-multiline", Reflect::Nullable),
     M::Attr("ariaMultiSelectable", "aria-multiselectable", Reflect::Nullable),
     M::Attr("ariaOrientation", "aria-orientation", Reflect::Nullable),
+    M::Attr("ariaBrailleLabel", "aria-braillelabel", Reflect::Nullable),
+    M::Attr("ariaBrailleRoleDescription", "aria-brailleroledescription", Reflect::Nullable),
     M::Attr("ariaPlaceholder", "aria-placeholder", Reflect::Nullable),
     M::Attr("ariaPosInSet", "aria-posinset", Reflect::Nullable),
     M::Attr("ariaPressed", "aria-pressed", Reflect::Nullable),
@@ -1426,14 +1457,30 @@ fn create_element(vm: &mut Vm, this: Value, args: Args) -> Res {
     }
     let html = !core(vm).is_xml(d);
     let name = if html { name.to_ascii_lowercase() } else { name };
-    let is = match arg(args, 1) {
-        o @ Value::Obj(_) => {
-            let is = member(vm, o, "is")?;
-            if is.is_undefined() { None } else { Some(vm.to_text(is)?) }
-        }
-        _ => None,
+    let (is, home) = match arg(args, 1) {
+        o @ Value::Obj(_) => element_options(vm, d, o)?,
+        _ => (None, None),
     };
-    custom::create(vm, d, &name, is)
+    let xhtml = html || core(vm).documents.get(&d).is_some_and(|i| i.mime == "application/xhtml+xml");
+    if !xhtml {
+        let core = core(vm);
+        let n = core.doc.create_element(Namespace::Null, &name, Vec::new());
+        own(core, n, d);
+        custom::set_home(core, n, d, home);
+        return Ok(wrap(vm, n));
+    }
+    custom::create(vm, d, &name, None, is, home)
+}
+fn element_options(vm: &mut Vm, d: NodeId, o: Value) -> Res<(Option<String>, Option<custom::Home>)> {
+    let home = custom::registry_option(vm, o, d)?;
+    let is = match member(vm, o, "is")? {
+        Value::Undefined => None,
+        is => Some(vm.to_text(is)?),
+    };
+    if is.is_some() && home.is_some() {
+        return Err(failed(vm, "NotSupportedError", "The options 'is' and 'customElementRegistry' cannot be used together."));
+    }
+    Ok((is, home))
 }
 
 fn create_element_ns(vm: &mut Vm, this: Value, args: Args) -> Res {
@@ -1441,8 +1488,12 @@ fn create_element_ns(vm: &mut Vm, this: Value, args: Args) -> Res {
     let ns = nullable_text(vm, args, 0)?;
     let name = text(vm, args, 1)?;
     let (ns, prefix, name) = split_name(vm, ns, &name, true)?;
-    if ns == Namespace::Html && prefix.is_none() {
-        return custom::create(vm, d, &name, None);
+    let (is, home) = match arg(args, 2) {
+        o @ Value::Obj(_) => element_options(vm, d, o)?,
+        _ => (None, None),
+    };
+    if ns == Namespace::Html {
+        return custom::create(vm, d, &name, prefix, is, home);
     }
     let core = core(vm);
     let n = core.doc.create_element(ns, &name, Vec::new());
@@ -1450,6 +1501,7 @@ fn create_element_ns(vm: &mut Vm, this: Value, args: Args) -> Res {
         e.prefix = prefix;
     }
     own(core, n, d);
+    custom::set_home(core, n, d, home);
     Ok(wrap(vm, n))
 }
 
@@ -1469,9 +1521,14 @@ fn adopt(vm: &mut Vm, this: Value, args: Args) -> Res {
     if core(vm).doc.shadow(n).is_some() {
         return Err(failed(vm, "HierarchyRequestError", "The node provided is a shadow root, which may not be adopted."));
     }
-    core(vm).remove(n);
-    core(vm).owners.remove(&n);
-    own(core(vm), n, d);
+    let core_ = core(vm);
+    let from = doc_of(core_, n);
+    core_.remove(n);
+    core_.owners.remove(&n);
+    own(core_, n, d);
+    if from != d {
+        core_.custom_adopted(n, from, d);
+    }
     settle(vm);
     Ok(args[0])
 }
@@ -1645,9 +1702,12 @@ const DOCUMENT: &[M] = &[
             o @ Value::Obj(_) => !flag(vm, o, "selfOnly")?,
             v => vm.truthy(v),
         };
-        let copy = clone(vm, n, deep, d);
+        let home = custom::registry_option(vm, arg(args, 1), d)?.unwrap_or_else(|| custom::home_of(core(vm), d));
+        let home = Some(home);
+        let copy = clone_with(vm, n, deep, d, home, |_, _| false);
         Ok(wrap(vm, copy))
     }),
+    M::Get("customElementRegistry", custom::custom_element_registry),
     M::Fn("adoptNode", 1, adopt),
     M::GetSet(
         "title",
@@ -1706,6 +1766,7 @@ const BY_ID: &[M] = &[M::Fn("getElementById", 1, |vm, this, args| {
 })];
 
 const SHADOW_ROOT: &[M] = &[
+    M::Get("customElementRegistry", custom::custom_element_registry),
     M::Get("host", relative!(|c, n| c.doc.shadow(n).map(|s| s.host))),
     M::Get("mode", |vm, this, _| {
         let n = node(vm, this)?;

@@ -2,7 +2,7 @@
 //! use it.
 
 use rustium_dom::{Attribute, Document, Namespace, NodeData, NodeId};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// Parses a complete document. The error names the place and the problem.
@@ -44,11 +44,19 @@ pub struct Feed {
     from: Document,
     /// Open nodes with their copies and the number of children copied.
     open: Vec<(NodeId, NodeId, usize)>,
+    /// The names of custom elements that scripts have defined.
+    pub custom: Rc<HashSet<String>>,
 }
 
 impl Feed {
     pub fn new(from: Document) -> Feed {
-        Feed { from, open: Vec::new() }
+        Feed { from, open: Vec::new(), custom: Rc::default() }
+    }
+    /// Goes on with another element in the place of an open one.
+    pub fn replace(&mut self, old: NodeId, new: NodeId) {
+        for o in self.open.iter_mut().filter(|o| o.1 == old) {
+            o.1 = new;
+        }
     }
     pub fn resume(&mut self, doc: &mut Document) -> crate::Step {
         if self.open.is_empty() {
@@ -67,6 +75,12 @@ impl Feed {
             let n = doc.import_one(&self.from, c);
             doc.append(to, n);
             self.open.push((c, n, 0));
+            if !self.custom.is_empty() {
+                let named = |e: &&rustium_dom::Element| self.custom.contains(&e.name) || e.is.as_ref().is_some_and(|i| self.custom.contains(&**i));
+                if doc.element(n).filter(|e| e.ns == Namespace::Html).filter(named).is_some() {
+                    return crate::Step::Custom(n);
+                }
+            }
         }
         crate::Step::Done
     }

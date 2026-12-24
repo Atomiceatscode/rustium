@@ -108,9 +108,6 @@ impl Core {
                     self.after.push_back(After::Handler(n, a.name.clone()));
                 }
             }
-            if e.name.contains('-') || e.attr("is").is_some() {
-                self.after.push_back(After::Connected(n));
-            }
         }
         match e.name.as_str() {
             "style" | "link" => {
@@ -150,9 +147,6 @@ impl Core {
             "base" => self.rebase(),
             "iframe" | "frame" => self.after.push_back(After::FrameGone(n)),
             "video" | "audio" if self.scripting => self.after.push_back(After::Media(n, "gone")),
-            name if self.scripting && (name.contains('-') || e.attr("is").is_some()) => {
-                self.after.push_back(After::Disconnected(n))
-            }
             _ => {}
         }
         if self.focused == Some(n) {
@@ -186,6 +180,7 @@ impl Core {
         if before == Some(node) {
             before = self.doc.next_sibling(node);
         }
+        let from = self.js.custom.is_used().then(|| self.document_of(node)).flatten();
         if fragment {
             for &n in nodes.iter().rev() {
                 self.doc.detach(n);
@@ -194,6 +189,7 @@ impl Core {
         } else {
             self.remove(node);
         }
+        let moved = from.map(|f| (f, crate::js::node::doc_of(self, parent))).filter(|(a, b)| a != b);
         let prev = match before {
             Some(b) => self.doc.prev_sibling(b),
             None => self.doc.children(parent).last().copied(),
@@ -233,6 +229,7 @@ impl Core {
         self.record(Record { added: nodes.clone(), prev, next: before, ..Record::of(Change::Children, parent) });
         self.slots_after_insert(parent, &nodes);
         self.options_inserted(parent, &nodes);
+        self.custom_inserted(parent, &nodes, moved);
         if self.in_page(parent) {
             self.touch_children(parent, &nodes, false);
             for &n in &nodes {
@@ -249,6 +246,7 @@ impl Core {
     pub(crate) fn remove(&mut self, node: NodeId) {
         let Some(parent) = self.doc.parent(node) else { return };
         let shown = self.in_page(node);
+        let connected = self.js.custom.is_used() && self.doc.is_connected(node);
         let (prev, next) = (self.doc.prev_sibling(node), self.doc.next_sibling(node));
         if !self.ranges.is_empty() {
             let at = self.doc.index(node) as u32;
@@ -283,6 +281,8 @@ impl Core {
         }
         if document != Document::ROOT && matches!(self.doc.node(document).data, NodeData::Document) {
             self.owners.insert(node, document);
+        } else if let Some(d) = self.doc.inert_document.filter(|_| self.doc.inert.contains(&document)) {
+            self.owners.insert(node, d);
         }
         if shown {
             self.touch_children(parent, &[node], true);
@@ -298,6 +298,7 @@ impl Core {
             }
             self.hovered.retain(|&h| self.doc.composed_root(h) == self.doc.page);
         }
+        self.custom_removed(node, connected);
         self.children_changed(parent);
     }
 
@@ -380,7 +381,6 @@ impl Core {
         }
         let Some(e) = self.doc.element(n) else { return };
         let (was, has) = (old.is_some(), new.is_some());
-        let custom = e.name.contains('-') || e.attr("is").is_some();
         let element = e.name.clone();
         if self.scripting && ns == Namespace::Null && name.starts_with("on") {
             self.after.push_back(After::Handler(n, name.clone()));
@@ -388,9 +388,10 @@ impl Core {
         if name == "popover" && self.scripting && e.state.layer != 0 {
             self.after.push_back(After::Layer(n, false));
         }
-        if custom && self.scripting {
-            self.after.push_back(After::Attribute { node: n, name: name.clone(), ns: uri, old: old.clone(), new: new.clone() });
+        if name.starts_with("aria-") && !self.references.is_empty() {
+            self.references.remove(&(n, name.clone()));
         }
+        self.custom_attribute(n, &name, uri, old.as_deref(), new.as_deref());
         if ns != Namespace::Null {
             return self.touch(|_, t, _| t.mark(n, true));
         }
@@ -460,6 +461,11 @@ impl Core {
 
     // ---- mutation observers -------------------------------------------
 
+    /// Tells observers of a node that the parser has put into the tree.
+    pub(crate) fn record_parsed(&mut self, n: NodeId) {
+        let Some(p) = self.doc.parent(n).filter(|_| !self.observers.is_empty()) else { return };
+        self.record(Record { added: vec![n], prev: self.doc.prev_sibling(n), next: None, ..Record::of(Change::Children, p) });
+    }
     fn record(&mut self, r: Record) {
         if self.unrecorded {
             return;
