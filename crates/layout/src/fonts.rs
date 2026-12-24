@@ -203,6 +203,8 @@ pub struct FontContext {
     by_url: HashMap<(Rc<str>, Instance), Option<FaceId>>,
     /// Whether text that is being shaped goes to the left, if that is known.
     to: Option<bool>,
+    /// What the text being shaped joins to, before and after it.
+    around: [Option<char>; 2],
     web_data: HashMap<Rc<str>, &'static [u8]>,
     web: Vec<Rc<WebFont>>,
     web_version: u64,
@@ -326,6 +328,7 @@ impl FontContext {
             by_db_id: HashMap::new(),
             by_url: HashMap::new(),
             to: None,
+            around: [None; 2],
             web_data: HashMap::new(),
             web: Vec::new(),
             web_version: 0,
@@ -536,7 +539,7 @@ impl FontContext {
         out
     }
 
-    fn covers(&self, f: FaceId, c: char) -> bool {
+    pub fn covers(&self, f: FaceId, c: char) -> bool {
         let l = &self.faces[f.0 as usize];
         let c32 = c as u32;
         (l.ranges.is_empty() || l.ranges.iter().any(|r| (r.0..=r.1).contains(&c32))) && l.face.glyph_index(c).is_some()
@@ -655,6 +658,14 @@ impl FontContext {
         self.to = rtl;
         let out = self.shape(text, s);
         self.to = None;
+        out
+    }
+
+    /// Shapes a part of a word, whose letters have the forms they have in it.
+    pub fn shape_within(&mut self, text: &str, around: [Option<char>; 2], s: &TextStyle, rtl: Option<bool>) -> ShapedText {
+        self.around = around;
+        let out = self.shape_run_to(text, s, rtl);
+        self.around = [None; 2];
         out
     }
 
@@ -799,16 +810,24 @@ impl FontContext {
         }
         // Every cluster is followed by a gap.
         let mut extra = 0.0;
+        let gap = |p: u32| match text[p as usize..].chars().next() {
+            Some(' ' | '\u{a0}') => letters + words,
+            // Letters that are joined stay so.
+            Some(c) if is_joining(c) => 0.0,
+            _ => letters,
+        };
         let mut previous = None;
-        for g in &shaped.glyphs {
+        // Characters that cannot be seen get none.
+        let unseen = |at: u32| text[at as usize..].starts_with(|c| matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2060}'..='\u{2064}' | '\u{feff}'));
+        for g in shaped.glyphs.iter().filter(|g| !unseen(g.at)) {
             if let Some(p) = previous.filter(|&p| p != g.at) {
-                extra += letters + if text[p as usize..].starts_with([' ', '\u{a0}']) { words } else { 0.0 };
+                extra += gap(p);
             }
             previous = Some(g.at);
             out.glyphs.push(Glyph { x: g.x + base + extra, at: g.at + start as u32, ..*g });
         }
         if let Some(p) = previous {
-            extra += letters + if text[p as usize..].starts_with([' ', '\u{a0}']) { words } else { 0.0 };
+            extra += gap(p);
         }
         out.width += shaped.width + extra;
     }
@@ -832,7 +851,7 @@ impl FontContext {
         let features = features(options, ligatures);
         let mut hash = DefaultHasher::new();
         features.iter().for_each(|f| (f.tag.0, f.value).hash(&mut hash));
-        (upright, self.to).hash(&mut hash);
+        (upright, self.to, self.around).hash(&mut hash);
         let key = (face, size.to_bits(), hash.finish(), text.to_string());
         if let Some(s) = self.shaped.get(&key) {
             return s.clone();
@@ -841,6 +860,13 @@ impl FontContext {
         let k = size / l.upem;
         let mut buf = UnicodeBuffer::new();
         buf.push_str(text);
+        for (i, c) in self.around.iter().enumerate() {
+            let mut bytes = [0; 4];
+            if let Some(c) = c {
+                let c = c.encode_utf8(&mut bytes);
+                if i == 0 { buf.set_pre_context(c) } else { buf.set_post_context(c) }
+            }
+        }
         buf.guess_segment_properties();
         if let Some(rtl) = self.to {
             buf.set_direction(if rtl { rustybuzz::Direction::RightToLeft } else { rustybuzz::Direction::LeftToRight });
@@ -1172,4 +1198,9 @@ mod tests {
         assert_eq!(best(300, &[100, 400]), 100);
         assert_eq!(weight_distance(650, (100, 900)), 0);
     }
+}
+
+/// Whether a letter has other forms next to others, as in Arabic.
+pub(crate) fn is_joining(c: char) -> bool {
+    matches!(c, '\u{600}'..='\u{8ff}' | '\u{1800}'..='\u{18af}' | '\u{200d}' | '\u{a840}'..='\u{a87f}' | '\u{fb50}'..='\u{fdff}' | '\u{fe70}'..='\u{fefc}' | '\u{10ac0}'..='\u{10aff}' | '\u{1e900}'..='\u{1e95f}')
 }

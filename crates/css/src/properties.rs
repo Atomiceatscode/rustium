@@ -1041,7 +1041,7 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
             set!(s.text_mut().line_break, v)
         }
         "hyphens" => {
-            let v = c.ident()? != "none";
+            let v = Hyphens::from_keyword(&c.ident()?)?;
             set!(s.text_mut().hyphens, v)
         }
         "text-wrap" | "text-wrap-mode" | "text-wrap-style" => {

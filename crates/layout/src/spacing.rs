@@ -81,6 +81,10 @@ fn spaced(s: &TextStyle) -> (bool, bool) {
     (all || has("ideograph-alpha"), all || has("ideograph-numeric"))
 }
 
+pub(crate) fn is_mark(c: char) -> bool {
+    !c.is_ascii() && c.general_category_group() == GeneralCategoryGroup::Mark
+}
+
 /// Finds where the space in a text has to change. `styles` says where each
 /// style begins.
 pub(crate) fn find<'a>(text: &str, styles: impl Iterator<Item = (usize, &'a TextStyle)>) -> Vec<Spacing> {
@@ -99,7 +103,7 @@ pub(crate) fn find<'a>(text: &str, styles: impl Iterator<Item = (usize, &'a Text
             style = s;
             rule = rules(style);
         }
-        if c.general_category_group() == GeneralCategoryGroup::Mark || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+        if is_mark(c) || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
             continue;
         }
         let ((letters, digits), trims) = rule;

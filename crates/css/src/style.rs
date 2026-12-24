@@ -130,6 +130,7 @@ keywords! {
     WrapStyle { Auto = "auto", Balance = "balance", Stable = "stable", Pretty = "pretty" }
     OverflowWrap { Normal = "normal", BreakWord = "break-word", Anywhere = "anywhere" }
     LineBreak { Auto = "auto", Loose = "loose", Normal = "normal", Strict = "strict", Anywhere = "anywhere" }
+    Hyphens { None = "none", Manual = "manual", Auto = "auto" }
     WordBreak { Normal = "normal", BreakAll = "break-all", KeepAll = "keep-all" }
     UnicodeBidi { Normal = "normal", Embed = "embed", Isolate = "isolate" | "-webkit-isolate",
                   Override = "bidi-override", IsolateOverride = "isolate-override", Plaintext = "plaintext" }
@@ -532,6 +533,8 @@ pub struct TextStyle {
     pub font_options: Rc<FontOptions>,
     pub locale: Locale,
     pub casing: Casing,
+    /// The code of the language, from `lang`.
+    pub language: [u8; 2],
     pub line_height: LineHeight,
     pub text_align: TextAlign,
     pub text_indent: Lp,
@@ -540,8 +543,7 @@ pub struct TextStyle {
     pub overflow_wrap: OverflowWrap,
     pub word_break: WordBreak,
     pub line_break: LineBreak,
-    /// Soft hyphens allow breaks.
-    pub hyphens: bool,
+    pub hyphens: Hyphens,
     /// `text-wrap-style`.
     pub wrap_style: WrapStyle,
     /// As a number of spaces, or a length if the second part is set.
@@ -869,6 +871,7 @@ impl Default for TextStyle {
             font_options: Rc::default(),
             locale: Locale::Other,
             casing: Casing::Other,
+            language: *b"  ",
             line_height: LineHeight::Normal,
             text_align: TextAlign::Start,
             text_indent: Lp::ZERO,
@@ -877,7 +880,7 @@ impl Default for TextStyle {
             overflow_wrap: OverflowWrap::Normal,
             word_break: WordBreak::Normal,
             line_break: LineBreak::Auto,
-            hyphens: true,
+            hyphens: Hyphens::Manual,
             wrap_style: WrapStyle::Auto,
             tab_size: (8.0, false),
             rtl: false,
@@ -1027,7 +1030,7 @@ impl ComputedStyle {
         }
         follow!(
             color font_family font_size size_origin font_weight italic
-            font_options locale casing line_height text_transform overflow_wrap word_break line_break
+            font_options locale casing language line_height text_transform overflow_wrap word_break line_break
             hyphens wrap_style tab_size letter_spacing word_spacing shadow
             quotes list_style_type list_style_inside visible cursor pointer_events
             no_select caption_bottom fill stroke stroke_width stroke_part

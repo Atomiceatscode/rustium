@@ -1173,7 +1173,10 @@ impl Stylist {
         if let Some(lang) = e.attr("lang").or_else(|| e.attr("xml:lang")).filter(|_| pseudo.is_none()) {
             let locale = Locale::from_tag(lang);
             let casing = Casing::from_tag(lang);
-            if locale != s.text.locale || casing != s.text.casing {
+            let code = lang.trim().split(['-', '_']).next().unwrap_or("").to_ascii_lowercase();
+            let language = <[u8; 2]>::try_from(code.as_bytes()).unwrap_or(*b"  ");
+            if locale != s.text.locale || casing != s.text.casing || language != s.text.language {
+                s.text_mut().language = language;
                 s.text_mut().locale = locale;
                 s.text_mut().casing = casing;
             }

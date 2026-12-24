@@ -2202,7 +2202,7 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
         "text-wrap-style" => t.wrap_style.keyword().into(),
         "overflow-wrap" => t.overflow_wrap.keyword().into(),
         "word-break" => t.word_break.keyword().into(),
-        "hyphens" => if t.hyphens { "manual" } else { "none" }.into(),
+        "hyphens" => t.hyphens.keyword().into(),
         "tab-size" => if t.tab_size.1 { px(t.tab_size.0) } else { num(t.tab_size.0) },
         "direction" => if t.rtl { "rtl" } else { "ltr" }.into(),
         "letter-spacing" => if t.letter_spacing == Lp::ZERO { "normal".into() } else { lp(&t.letter_spacing) },

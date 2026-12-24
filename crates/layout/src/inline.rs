@@ -3,7 +3,9 @@
 
 use crate::block::Flow;
 use crate::boxes::*;
+use crate::fonts::is_joining;
 use crate::*;
+use rustium_css::tokenizer::Token;
 use std::borrow::Cow;
 use unicode_linebreak::linebreaks;
 use unicode_segmentation::UnicodeSegmentation;
@@ -219,7 +221,7 @@ impl Flattener {
                     in_word = false;
                     continue;
                 }
-                '\u{ad}' if !s.text.hyphens => continue,
+                '\u{ad}' if s.text.hyphens == Hyphens::None => continue,
                 c if crate::fonts::is_control(c) => {
                     self.text.push(c);
                     self.origin.resize(self.text.len(), here);
@@ -387,7 +389,8 @@ impl Layouter<'_> {
             // Lines end after tabs as they do after spaces.
             sample = Cow::Owned(f.text.replace('\t', " "));
         }
-        let (sample, places) = if sample.is_ascii() { (sample, None) } else { stand_ins(&sample, texts()) };
+        let within = texts().any(|(s, ..)| s.text.word_break == WordBreak::BreakAll);
+        let (sample, places) = if sample.is_ascii() && !within { (sample, None) } else { stand_ins(&sample, texts()) };
         break_opportunities(&sample, places.as_deref(), &mut allowed);
         // Spaces go together at the end of a line.
         for (i, c) in f.text.char_indices().filter(|(_, c)| is_other_space(*c)) {
@@ -401,6 +404,11 @@ impl Layouter<'_> {
         for (s, start, end) in texts() {
             word_break(&f.text, start, end, &s.text, &mut allowed);
         }
+        let mut hyphenated = Vec::new();
+        if texts().any(|(s, ..)| s.text.hyphens == Hyphens::Auto && wraps(s)) {
+            hyphenate(&f.text, &texts().collect::<Vec<_>>(), &mut hyphenated);
+        }
+        hyphenated.iter().for_each(|&i| allowed[i] = true);
         allowed[f.text.len()] = false;
         let mut out: Vec<Segment> = Vec::new();
         // The last piece of text and its final character, while the next one
@@ -409,6 +417,17 @@ impl Layouter<'_> {
         let plain = |kind| Segment { kind, width: 0.0, space: 0.0, spaces: 0, breakable: false, hyphen: 0.0, level: 0, base: 0, tab: false, visible: false };
         // The inline boxes around the current item.
         let mut around = vec![id];
+        // Where the edges of boxes keep letters apart.
+        let mut walls = Vec::new();
+        for (item, at) in f.items.iter().zip(&f.places) {
+            if let Flat::Open(b) | Flat::Close(b) = item {
+                let e = self.edges(*b, 0.0);
+                let side = self.side(*b, matches!(item, Flat::Open(_)));
+                if e.margin[side] + e.bp(side) != 0.0 {
+                    walls.push(*at);
+                }
+            }
+        }
         let spacing = crate::spacing::find(&f.text, texts().map(|(s, start, _)| (start, &*s.text)));
         for (index, item) in f.items.iter().enumerate() {
             match item {
@@ -505,21 +524,28 @@ impl Layouter<'_> {
                         let from_at = from;
                         let origin = &f.origin[from.min(f.origin.len())..];
                         from = at;
+                        let beside = |c: Option<char>, at: usize| c.filter(|c| is_joining(*c) && walls.binary_search(&at).is_err());
+                        let around = if piece.is_ascii() {
+                            [None; 2]
+                        } else {
+                            let seen = |c: &char| !matches!(c, '\u{202a}'..='\u{202e}');
+                            [beside(f.text[..from_at].chars().rev().find(seen), from_at), beside(f.text[at..].chars().find(seen), at)]
+                        };
                         // Spaces that stay have their place in lines that never wrap.
                         // So do those that lines can end between.
                         let stays = preserves_space(s) && (!wrap || s.text.white_space == WhiteSpace::BreakSpaces);
                         let word = if stays { piece } else { piece.trim_end_matches(|c| c == ' ' || is_other_space(c)) };
                         // `<wbr>` works even where wrapping is off.
                         let breakable = if at != end { wrap && allowed[at] } else { end_wraps || piece == "\u{200b}" };
-                        let hyphen = if breakable && piece.ends_with('\u{ad}') {
-                            self.fonts.shape("\u{2010}", &s.text).width
+                        let hyphen = if breakable && (piece.ends_with('\u{ad}') || hyphenated.binary_search(&at).is_ok()) {
+                            self.shape_hyphen(s).width.max(f32::MIN_POSITIVE)
                         } else {
                             0.0
                         };
                         let spaces = piece.bytes().rev().take_while(|b| *b == b' ').count() as u32;
                         let visible = piece.len() - word.len() > spaces as usize;
                         let tab = piece == "\t";
-                        let (mut shaped, mut space) = if tab { (self.fonts.shape(" ", &s.text), 0.0) } else { self.shape_piece(piece, word.len(), &s.text, to) };
+                        let (mut shaped, mut space) = if tab { (self.fonts.shape(" ", &s.text), 0.0) } else { self.shape_piece(piece, word.len(), around, &s.text, to) };
                         if tab {
                             // It gets its size when the line does.
                             shaped.width = self.tab_stop(s);
@@ -538,7 +564,7 @@ impl Layouter<'_> {
                             g.at = origin.get(g.at as usize).copied().unwrap_or(0);
                         }
                         if let (Some((i, b, last)), Some(first)) = (previous, piece.chars().next()) {
-                            if out[i].level == level && same_font(&tree.get(b).style.text, &s.text) {
+                            if out[i].level == level && !(is_joining(last) && is_joining(first)) && same_font(&tree.get(b).style.text, &s.text) {
                                 out[i].space += self.fonts.kerning(last, first, &s.text, to);
                             }
                         }
@@ -616,13 +642,22 @@ impl Layouter<'_> {
         }
     }
 
+    /// What is shown where a word is broken.
+    fn shape_hyphen(&mut self, s: &ComputedStyle) -> ShapedText {
+        if let Some(Token::String(c)) = s.raw("hyphenate-character").and_then(|v| v.first()) {
+            return self.fonts.shape(c, &s.text);
+        }
+        let has = self.fonts.primary_face(&s.text).is_some_and(|f| self.fonts.covers(f, '\u{2010}'));
+        self.fonts.shape(if has { "\u{2010}" } else { "-" }, &s.text)
+    }
+
     /// Shows the hyphen of a line that ends at a soft one.
     fn add_hyphen(&mut self, segs: &mut Rc<Vec<Segment>>, start: usize, end: usize) {
         let is_text = |s: &Segment| matches!(s.kind, Kind::Text(..) | Kind::Atomic(_));
         let Some(i) = (start..end).rev().find(|&i| is_text(&segs[i])).filter(|&i| segs[i].hyphen > 0.0) else { return };
         let s = &mut Rc::make_mut(segs)[i];
         if let Kind::Text(b, t) = &mut s.kind {
-            let hyphen = self.fonts.shape("\u{2010}", &self.tree.get(*b).style.text);
+            let hyphen = self.shape_hyphen(&self.tree.get(*b).style);
             let t = Rc::make_mut(t);
             if s.level % 2 == 1 {
                 t.glyphs.iter_mut().for_each(|g| g.x += hyphen.width);
@@ -638,15 +673,15 @@ impl Layouter<'_> {
 
     /// Shapes a word with the spaces after it. Returns the word and the
     /// width of the spaces.
-    fn shape_piece(&mut self, piece: &str, word: usize, s: &TextStyle, rtl: Option<bool>) -> (ShapedText, f32) {
-        let mut t = self.fonts.shape_run_to(piece, s, rtl);
+    fn shape_piece(&mut self, piece: &str, word: usize, around: [Option<char>; 2], s: &TextStyle, rtl: Option<bool>) -> (ShapedText, f32) {
+        let mut t = self.fonts.shape_within(piece, around, s, rtl);
         if word == piece.len() {
             return (t, 0.0);
         }
         let n = t.glyphs.iter().take_while(|g| (g.at as usize) < word).count();
         if t.glyphs[n..].iter().any(|g| (g.at as usize) < word) || n == t.glyphs.len() {
             // Right-to-left text, where the spaces come first.
-            let alone = self.fonts.shape_run_to(&piece[..word], s, rtl);
+            let alone = self.fonts.shape_within(&piece[..word], [around[0], None], s, rtl);
             let space = t.width - alone.width;
             return (alone, space);
         }
@@ -855,6 +890,8 @@ impl Layouter<'_> {
                             None => *inset.insert(self.balanced_inset(&segs[i..], indent, strut, (cw, y), flow)),
                         };
                         let avail = band.1 - band.0 - inset;
+                        // Beside a float there has to be room for a hyphen, too.
+                        let w = if s.breakable && !content && band.1 - band.0 < cw { w + s.hyphen } else { w };
                         // More tabs hang along with what already does.
                         if x + w + room > avail + 0.01 && !(s.tab && w == 0.0 && content) {
                             if let Some(b) = last_break {
@@ -940,10 +977,15 @@ impl Layouter<'_> {
                                 }
                             }
                         }
-                        x += w + s.space;
+                        x += if matches!(s.kind, Kind::Text(..)) { s.width } else { w } + s.space;
                         content = true;
                         if s.breakable && (s.hyphen == 0.0 || x + s.hyphen <= band.1 - band.0 || last_break.is_none()) {
                             last_break = Some(i + 1);
+                            let anywhere = matches!(s.kind, Kind::Text(b, _) if self.style(b).text.overflow_wrap != OverflowWrap::Normal);
+                            if s.hyphen > 0.0 && anywhere && x + s.hyphen > band.1 - band.0 {
+                                // Words that can end anywhere do so without one.
+                                Rc::make_mut(&mut segs)[i].hyphen = 0.0;
+                            }
                         }
                     }
                 }
@@ -2206,7 +2248,11 @@ fn stand_ins<'a, 't>(text: &str, items: impl Iterator<Item = (&'a Rc<ComputedSty
         }
         let next = chars.peek().map_or(' ', |c| c.1);
         let mut new = c;
-        if let Some((_, s)) = rules.get(rule).filter(|_| !c.is_ascii()) {
+        // Lines can end in any word as they do between ideographs.
+        let rule_at = rules.get(rule);
+        if rule_at.is_some_and(|r| r.1.text.word_break == WordBreak::BreakAll) && c.is_alphanumeric() && !crate::spacing::is_mark(c) && !matches!(c, '\u{1100}'..='\u{11ff}' | '\u{ac00}'..='\u{d7ff}') {
+            new = '文';
+        } else if let Some((_, s)) = rule_at.filter(|_| !c.is_ascii()) {
             let level = s.text.line_break;
             let chinese = matches!(s.text.locale, Locale::SimplifiedChinese | Locale::TraditionalChinese);
             let native = chinese || s.text.locale == Locale::Japanese;
@@ -2221,6 +2267,7 @@ fn stand_ins<'a, 't>(text: &str, items: impl Iterator<Item = (&'a Rc<ComputedSty
                     _ => native,
                 },
                 '々' | '〻' | 'ゝ' | 'ゞ' | 'ヽ' | 'ヾ' | '‥' | '…' => level == LineBreak::Loose,
+                '‐' | '–' if s.text.word_break == WordBreak::BreakAll => level == LineBreak::Loose,
                 '‐' | '–' | '・' | '：' | '；' | '･' | '‼' | '⁇' | '⁈' | '⁉' | '！' | '？' | '°' | '‰' | '′' | '″' | '℃' | '％' | '￠' | '¢'
                 | '№' | '￡' | '￥' | '＄' | '€' | '£' | '¥' => level == LineBreak::Loose && native,
                 _ => false,
@@ -2244,6 +2291,49 @@ fn stand_ins<'a, 't>(text: &str, items: impl Iterator<Item = (&'a Rc<ComputedSty
     (Cow::Owned(out), Some(from))
 }
 
+/// Finds where words can be broken with a hyphen (CSS Text 4 §6.1).
+fn hyphenate(text: &str, styles: &[(&Rc<ComputedStyle>, usize, usize)], out: &mut Vec<usize>) {
+    let auto = |s: &ComputedStyle| s.text.hyphens == Hyphens::Auto && wraps(s);
+    let mut own = styles.iter().peekable();
+    let mut at = 0;
+    // Words go on where elements begin and end.
+    for word in text.split(|c: char| !c.is_alphabetic()) {
+        let from = at;
+        at += word.len() + text[at + word.len()..].chars().next().map_or(0, char::len_utf8);
+        while own.next_if(|s| s.2 <= from).is_some() {}
+        let Some((s, ..)) = own.peek().filter(|s| auto(s.0)) else { continue };
+        let mut found = Vec::new();
+        hyphenate_word(text, from, word, s, &mut found);
+        let within = |at: usize| styles[styles.partition_point(|s| s.2 < at)..].first().is_some_and(|s| auto(s.0));
+        out.extend(found.into_iter().filter(|&at| within(at)));
+    }
+}
+
+fn hyphenate_word(text: &str, from: usize, word: &str, s: &ComputedStyle, out: &mut Vec<usize>) {
+    let limits: Vec<Option<usize>> = match s.raw("hyphenate-limit-chars") {
+        Some(v) => v.iter().filter(|t| !matches!(t, Token::Whitespace)).map(|t| if let Token::Number(n) = t { Some(*n as usize) } else { None }).collect(),
+        None => Vec::new(),
+    };
+    let limit = |i: usize| limits.get(i).copied().flatten();
+    let shortest = limit(0).unwrap_or(5);
+    let head = limit(1).unwrap_or(2).max(1);
+    let tail = limit(2).or(limit(1).filter(|_| limits.len() == 2)).unwrap_or(2).max(1);
+    let n = word.chars().count();
+    // Words with soft hyphens say themselves where they can be broken.
+    if n < shortest || n < head + tail || text[..from].ends_with('\u{ad}') || text[from + word.len()..].starts_with('\u{ad}') {
+        return;
+    }
+    let Some(lang) = hypher::Lang::from_iso(s.text.language) else { return };
+    let (mut offset, mut count) = (0, 0);
+    for part in hypher::hyphenate(word, lang) {
+        if count >= head && n - count >= tail {
+            out.push(from + offset);
+        }
+        offset += part.len();
+        count += part.chars().count();
+    }
+}
+
 /// Applies `word-break`, `line-break: anywhere` and `break-spaces` to the
 /// places inside a piece of text.
 fn word_break(text: &str, start: usize, end: usize, s: &TextStyle, allowed: &mut [bool]) {
@@ -2252,18 +2342,22 @@ fn word_break(text: &str, start: usize, end: usize, s: &TextStyle, allowed: &mut
     let anywhere = s.line_break == LineBreak::Anywhere;
     if rule != WordBreak::Normal || anywhere {
         let mut previous = text[..start].chars().next_back().filter(|_| anywhere);
+        let bracket = |c: char| matches!(c, '「'..='】' | '〔'..='〟' | '（' | '）' | '［' | '］' | '｛' | '｝' | '｟' | '｠');
         for (i, g) in text[start..end].grapheme_indices(true) {
             let c = g.chars().next().unwrap_or(' ');
             if let Some(p) = previous {
                 if anywhere {
                     allowed[start + i] = p != '\n' && (spaces || !is_collapsible(c) && !is_other_space(c));
-                } else if rule == WordBreak::BreakAll && p.is_alphanumeric() && c.is_alphanumeric() {
-                    allowed[start + i] = true;
-                } else if rule == WordBreak::KeepAll && p.is_alphanumeric() && c.is_alphanumeric() {
+                } else if rule == WordBreak::KeepAll && (p.is_alphanumeric() && (c.is_alphanumeric() || bracket(c)) || bracket(p) && c.is_alphanumeric()) {
                     allowed[start + i] = false;
                 }
             }
             previous = g.chars().next();
+        }
+    }
+    if rule == WordBreak::BreakAll && !text[start..end].is_ascii() {
+        for (i, g) in text[start..end].grapheme_indices(true) {
+            allowed[start + i + 1..start + i + g.len()].fill(false);
         }
     }
     if spaces {
