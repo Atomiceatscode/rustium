@@ -2045,7 +2045,9 @@ fn fit(vm: &mut Vm, ctx: u32) {
         core.update();
         let own = core.styles.get(n).filter(|s| s.text.dark || s.raw("color-scheme").is_some_and(|t| !t.iter().any(|t| t.is_ident("normal"))));
         let dark = own.map_or(core.viewport().dark, |s| s.text.dark);
-        core.content_size(n).map(|s| (s, dark))
+        // Frames that are left out have no room at all.
+        let gone = |core: &Core| core.ancestors(Some(n)).into_iter().any(|a| core.styles.get(a).is_some_and(|s| s.display == rustium_css::style::Display::None));
+        core.content_size(n).or_else(|| gone(core).then_some((0.0, 0.0))).map(|s| (s, dark))
     });
     let Some(((w, h), dark)) = size else { return };
     within(vm, realm, |vm| {

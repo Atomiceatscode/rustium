@@ -507,8 +507,8 @@ class MediaQueryList extends EventTarget {
   constructor(key = 0, query) { secret(key); super(); this.#query = query; this.#last = N.matchMedia(query); }
   get media() { return N.mediaText(this.#query); }
   get matches() { return N.matchMedia(this.#query); }
-  addListener(f) { if (f) this.addEventListener('change', f); }
-  removeListener(f) { if (f) this.removeEventListener('change', f); }
+  addListener(f) { this.#query; need(arguments, 1, 'addListener', 'MediaQueryList'); if (f) this.addEventListener('change', f); }
+  removeListener(f) { this.#query; need(arguments, 1, 'removeListener', 'MediaQueryList'); if (f) this.removeEventListener('change', f); }
   addEventListener(...a) { watchLayout(this); return super.addEventListener(...a); }
   static order(a, b) { return a.#id - b.#id; }
   static check(o) {
@@ -1696,18 +1696,27 @@ const PERMISSIONS = new Permissions(SECRET);
 expose('Navigator', Navigator);
 const navigator = new Navigator(SECRET);
 
+/** Lets the attributes of a class work with its only object alone. */
+function single(cls, one) {
+  for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(cls.prototype))) {
+    if (!d.get || d.set) continue;
+    const { get } = d;
+    Object.defineProperty(cls.prototype, k, { ...d, get: Object.getOwnPropertyDescriptor({ get [k]() { if (this !== one) throw new TypeError('Illegal invocation'); return get.call(this); } }, k).get });
+  }
+  return one;
+}
 class ScreenOrientation extends EventTarget { constructor(key = 0) { secret(key); super(); } get angle() { return 0; } get type() { return 'landscape-primary'; } async lock() { throw error('NotSupportedError', 'screen.orientation.lock() is not available on this device.'); } unlock() {} }
 N.handlers(ScreenOrientation.prototype, ['change']);
 expose('ScreenOrientation', ScreenOrientation);
-const orientation = new ScreenOrientation(SECRET);
+const orientation = single(ScreenOrientation, new ScreenOrientation(SECRET));
 class Screen extends EventTarget {
   constructor(key = 0) { secret(key); super(); }
-  get width() { return Math.round(N.viewport()[6]); } get height() { return Math.round(N.viewport()[7]); }
+  get width() { return N.window('closed') ? 0 : Math.round(N.viewport()[6]); } get height() { return N.window('closed') ? 0 : Math.round(N.viewport()[7]); }
   get availWidth() { return this.width; } get availHeight() { return this.height; } get availLeft() { return 0; } get availTop() { return 0; }
   get colorDepth() { return 24; } get pixelDepth() { return 24; } get orientation() { return orientation; } get isExtended() { return false; }
 }
 expose('Screen', Screen);
-const screen = new Screen(SECRET);
+const screen = single(Screen, new Screen(SECRET));
 class BarProp { constructor(key = 0) { secret(key); } get visible() { return !N.window('popup'); } }
 expose('BarProp', BarProp);
 const BARS = Array.from({ length: 6 }, () => new BarProp(SECRET));
@@ -1718,7 +1727,7 @@ class VisualViewport extends EventTarget {
 }
 N.handlers(VisualViewport.prototype, ['resize', 'scroll', 'scrollend']);
 expose('VisualViewport', VisualViewport);
-const visualViewport = new VisualViewport(SECRET);
+const visualViewport = single(VisualViewport, new VisualViewport(SECRET));
 
 // ---- the console ---------------------------------------------------------
 
@@ -1770,11 +1779,20 @@ const visualViewport = new VisualViewport(SECRET);
 let status = '';
 /** This window as pages know it, which for frames is not the global object. */
 const win = N.window('self');
+const named = (how, name, f) => Object.defineProperty(how === 'set' ? ({ f(v) { return f.call(this, v); } }).f : ({ f() { return f.call(this); } }).f, 'name', { value: `${how} ${name}`, configurable: true });
+/** Members of windows work with nothing else. */
+function windowOnly(t) {
+  if (t === null || t === win || typeof t === 'object' && t.window === t) return;
+  throw new TypeError('Illegal invocation');
+}
+const scrolling = (how) => function (...a) { try { windowOnly(this ?? win); } catch (e) { return Promise.reject(e); } return how(...a); };
 /** Attributes that pages may replace by assigning to them. */
 function replaceable(name, get) {
+  const own = get;
+  get = (t) => { if (t !== undefined && t !== global) windowOnly(t); return own(); };
   Object.defineProperty(global, name, {
-    get: { [name]() { return get(); } }[name], enumerable: true, configurable: true,
-    set: { [name](v) { Object.defineProperty(global, name, { value: v, writable: true, enumerable: true, configurable: true }); } }[name],
+    get: named('get', name, function () { return get(this); }), enumerable: true, configurable: true,
+    set: named('set', name, function (v) { windowOnly(this ?? win); Object.defineProperty(global, name, { value: v, writable: true, enumerable: true, configurable: true }); }),
   });
 }
 const view = (i) => () => N.viewport()[i];
@@ -1788,12 +1806,15 @@ for (const [name, get] of Object.entries({
   origin: () => origin(), locationbar: () => BARS[0], menubar: () => BARS[1], personalbar: () => BARS[2], scrollbars: () => BARS[3], statusbar: () => BARS[4], toolbar: () => BARS[5],
   external: () => external, clientInformation: () => navigator,
 })) replaceable(name, get);
+const scrollPage = scrolling((...a) => N.scrollTo(...a)), scrollPageBy = scrolling((...a) => N.scrollBy(...a));
 const external = Object.freeze({ AddSearchProvider() {}, IsSearchProviderInstalled() {} });
 const fixed = (name, get, set) => Object.defineProperty(global, name, { get, set, enumerable: true, configurable: false });
-fixed('window', { window() { return win; } }.window);
-fixed('document', { document() { return document; } }.document);
-fixed('top', { top() { return N.window('top'); } }.top);
-fixed('location', { location() { return location; } }.location, { location(v) { location.href = v; } }.location);
+{
+  const { get: window } = Object.getOwnPropertyDescriptor({ get window() { return win; } }, 'window');
+  const d = Object.getOwnPropertyDescriptors({ get document() { return document; }, get top() { return N.window('top'); }, get location() { return location; }, set location(v) { location.href = v; } });
+  fixed('window', window);
+  for (const [k, { get, set }] of Object.entries(d)) fixed(k, get, set);
+}
 const windowFeatures = (s) => {
   const out = new Map();
   for (const [, name, value = ''] of s.toLowerCase().matchAll(/([^\t\n\f\r =,]+)(?:[\t\n\f\r ]*=[\t\n\f\r =]*([^\t\n\f\r =,]*))?/g))
@@ -1839,9 +1860,9 @@ extend(global, {
     need(arguments, 1, 'postMessage', 'Window');
     N.post(message, target, transfer);
   },
-  matchMedia(query) { need(arguments, 1, 'matchMedia', 'Window'); return new MediaQueryList(SECRET, `${query}`); },
-  scroll(...a) { return N.scrollTo(...a); }, scrollTo(...a) { return N.scrollTo(...a); }, scrollBy(...a) { return N.scrollBy(...a); },
-  moveTo() {}, moveBy() {}, resizeTo() {}, resizeBy() {}, captureEvents() {}, releaseEvents() {},
+  matchMedia(query) { windowOnly(this ?? win); need(arguments, 1, 'matchMedia', 'Window'); return new MediaQueryList(SECRET, `${query}`); },
+  scroll(...a) { return scrollPage.call(this, ...a); }, scrollTo(...a) { return scrollPage.call(this, ...a); }, scrollBy(...a) { return scrollPageBy.call(this, ...a); },
+  moveTo(x, y) { windowOnly(this ?? win); need(arguments, 2, 'moveTo', 'Window'); }, moveBy(x, y) { windowOnly(this ?? win); need(arguments, 2, 'moveBy', 'Window'); }, resizeTo(width, height) { windowOnly(this ?? win); need(arguments, 2, 'resizeTo', 'Window'); }, resizeBy(x, y) { windowOnly(this ?? win); need(arguments, 2, 'resizeBy', 'Window'); }, captureEvents() {}, releaseEvents() {},
   find() { return false; },
   getMatchedCSSRules() { return null; },
 });

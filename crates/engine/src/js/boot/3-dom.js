@@ -3,12 +3,49 @@
 /** Like `extend`, but keeps what is already there. */
 function fill(cls, members) {
   const o = {};
+  const documents = cls === global.Document;
+  for (const k of Reflect.ownKeys(members)) {
+    const d = documents && Object.getOwnPropertyDescriptor(members, k);
+    // Attributes of documents work with nothing else.
+    for (const w of d && typeof k === 'string' ? ['get', 'set'] : []) {
+      const f = d[w];
+      const check = (o) => { if (N.nodeKind(o) !== 9) throw new TypeError('Illegal invocation'); };
+      const g = w === 'get' ? { f() { check(this); return f.call(this); } } : { f(v) { check(this); f.call(this, v); } };
+      if (f) d[w] = Object.defineProperty(g.f, 'name', { value: `${w} ${k}`, configurable: true });
+    }
+    if (d) Object.defineProperty(members, k, d);
+  }
   for (const k of Reflect.ownKeys(members)) if (!has(cls.prototype, k)) Object.defineProperty(o, k, Object.getOwnPropertyDescriptor(members, k));
   return extend(cls.prototype, o);
 }
 const isPage = (d) => d === document;
 const cls = (name) => global[name];
 
+const caretPlaces = new WeakMap();
+const caretOf = (o) => { const p = caretPlaces.get(o); if (!p) throw new TypeError('Illegal invocation'); return p; };
+/** A place in a text that text can be put in, from a point. */
+class CaretPosition {
+  constructor(key = 0) { secret(key); }
+  get offsetNode() { return caretOf(this)[0]; }
+  get offset() { return caretOf(this)[1]; }
+  getClientRect() {
+    const [n, at] = caretOf(this);
+    const r = document.createRange();
+    if (N.nodeKind(n) !== 3) return n.getBoundingClientRect();
+    r.setStart(n, Math.min(at, n.length));
+    return r.getClientRects()[0] ?? null;
+  }
+}
+expose('CaretPosition', CaretPosition);
+function caretAt(doc, x, y, shadows) {
+  if (!isPage(doc)) return null;
+  let p = N.caretAt(x, y);
+  for (;;) {
+    const root = p?.[0].getRootNode();
+    if (!root?.host || shadows.includes(root)) return p;
+    p = [root.host.parentNode, [...root.host.parentNode.childNodes].indexOf(root.host)];
+  }
+}
 fill(Document, {
   get location() { return isPage(this) ? location : null; },
   set location(v) { if (isPage(this)) location.href = v; },
@@ -44,11 +81,27 @@ fill(Document, {
   },
   close() { N.closeDocument(this); },
   get fonts() { return isPage(this) ? fonts : null; },
+  caretPositionFromPoint(x, y, options = undefined) {
+    if (!(this instanceof global.Document)) throw new TypeError('Illegal invocation');
+    need(arguments, 2, 'caretPositionFromPoint', 'Document');
+    const p = caretAt(this, x, y, sequence(options?.shadowRoots ?? []));
+    if (!p) return null;
+    const o = new CaretPosition(SECRET);
+    caretPlaces.set(o, p);
+    return o;
+  },
+  caretRangeFromPoint(x = 0, y = 0) {
+    const p = caretAt(this, x, y, []);
+    if (!p) return null;
+    const r = this.createRange();
+    r.setStart(p[0], Math.min(p[1], N.nodeKind(p[0]) === 3 ? p[0].length : p[0].childNodes.length));
+    return r;
+  },
   get scrollingElement() {
     if (this.compatMode !== 'BackCompat') return this.documentElement;
     // A body that scrolls by itself does not stand for the page.
-    const b = this.body, clips = (n) => { const s = this.defaultView?.getComputedStyle(n); return s && s.overflowX !== 'visible' && s.overflowY !== 'visible' && s.display !== 'none'; };
-    return b && this.defaultView && clips(b) && clips(this.documentElement) ? null : b;
+    const b = this.body, clips = (n, still) => { const s = this.defaultView?.getComputedStyle(n); return s && !still.includes(s.overflowX) && !still.includes(s.overflowY) && s.display !== 'none'; };
+    return b && this.defaultView && clips(b, ['visible', 'clip']) && clips(this.documentElement, ['visible']) ? null : b;
   },
   get designMode() { return 'off'; }, set designMode(v) {},
   get dir() { return this.documentElement?.dir ?? ''; }, set dir(v) { if (this.documentElement) this.documentElement.dir = v; },

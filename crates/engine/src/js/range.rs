@@ -272,12 +272,23 @@ fn range_rects(core: &mut Core, start: Place, end: Place) -> Vec<Rect> {
                 && compare(&core.doc, (p, i + 1), end).is_some_and(|o| o != Ordering::Greater)
         })
     };
+    // What an element without a box is in.
+    let around = |core: &Core, n: NodeId| {
+        let boxless = |p: &NodeId| core.styles.get(*p).is_some_and(|s| s.display == rustium_css::style::Display::Contents);
+        std::iter::successors(core.doc.parent(n), |&p| core.doc.parent(p)).find(|p| !boxless(p) || !inside(core, *p))
+    };
     for n in all {
         let is_text = matches!(core.doc.node(n).data, NodeData::Text(_));
         if is_text {
             let len = length(core, n);
-            let from = if n == start.0 { start.1 } else { 0 };
-            let to = if n == end.0 { end.1 } else { len };
+            let (mut from, mut to) = (if n == start.0 { start.1 } else { 0 }, if n == end.0 { end.1 } else { len });
+            // Nothing starts or ends within a character.
+            if (from > 0 || to < len) && from < to {
+                let text: Vec<u16> = core.doc.text_content(n).encode_utf16().collect();
+                let within = |i: u32| text.get(i as usize).is_some_and(|c| (0xdc00..0xe000).contains(c));
+                from -= (from > 0 && within(from)) as u32;
+                to += within(to) as u32;
+            }
             if (n == start.0 || n == end.0 || inside(core, n)) && (to > from || start == end) {
                 let up = core.doc.parent(n).filter(|&p| core.doc.element(p).is_some_and(|e| e.ns == rustium_dom::Namespace::Svg));
                 match up.and_then(|p| core.shape_rect(p)) {
@@ -290,7 +301,7 @@ fn range_rects(core: &mut Core, start: Place, end: Place) -> Vec<Rect> {
                     None => out.extend(core.text_rects(n, from, to)),
                 }
             }
-        } else if inside(core, n) && core.doc.parent(n).is_some_and(|p| !inside(core, p)) {
+        } else if inside(core, n) && around(core, n).is_some_and(|p| !inside(core, p)) {
             out.extend(geometry::client_rects(core, n));
         }
     }

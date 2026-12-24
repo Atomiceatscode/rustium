@@ -24,6 +24,8 @@ pub(crate) struct Segment {
     breakable: bool,
     /// Width of the hyphen shown if a line ends here.
     hyphen: f32,
+    /// The character that this hyphen comes after, or stands for.
+    hyphen_at: u32,
     /// How deep it is embedded: at odd levels it goes to the left.
     level: u8,
     /// The level of the paragraph it is in.
@@ -414,7 +416,7 @@ impl Layouter<'_> {
         // The last piece of text and its final character, while the next one
         // can still be kerned against it.
         let mut previous: Option<(usize, BoxId, char)> = None;
-        let plain = |kind| Segment { kind, width: 0.0, space: 0.0, spaces: 0, breakable: false, hyphen: 0.0, level: 0, base: 0, tab: false, visible: false };
+        let plain = |kind| Segment { kind, width: 0.0, space: 0.0, spaces: 0, breakable: false, hyphen: 0.0, hyphen_at: 0, level: 0, base: 0, tab: false, visible: false };
         // The inline boxes around the current item.
         let mut around = vec![id];
         // Where the edges of boxes keep letters apart.
@@ -569,7 +571,9 @@ impl Layouter<'_> {
                             }
                         }
                         previous = piece.chars().last().map(|l| (out.len(), c, l));
+                        let last = piece.char_indices().last().map_or(0, |c| c.0);
                         out.push(Segment {
+                            hyphen_at: origin.get(last).copied().unwrap_or(0),
                             width: shaped.width,
                             space,
                             spaces,
@@ -657,7 +661,8 @@ impl Layouter<'_> {
         let Some(i) = (start..end).rev().find(|&i| is_text(&segs[i])).filter(|&i| segs[i].hyphen > 0.0) else { return };
         let s = &mut Rc::make_mut(segs)[i];
         if let Kind::Text(b, t) = &mut s.kind {
-            let hyphen = self.shape_hyphen(&self.tree.get(*b).style);
+            let mut hyphen = self.shape_hyphen(&self.tree.get(*b).style);
+            hyphen.glyphs.iter_mut().for_each(|g| g.at = s.hyphen_at);
             let t = Rc::make_mut(t);
             if s.level % 2 == 1 {
                 t.glyphs.iter_mut().for_each(|g| g.x += hyphen.width);

@@ -179,6 +179,8 @@ pub struct Hit {
     pub node: Option<NodeId>,
     /// Everything there, the topmost last.
     pub all: Vec<NodeId>,
+    /// The boxes among it, with the pseudo-elements that some belong to.
+    pub boxes: Vec<(NodeId, Option<rustium_css::selector::PseudoElement>)>,
     /// Scrollable boxes under the point, innermost last, with how far each
     /// can scroll.
     pub scrollers: Vec<(NodeId, Rect)>,
@@ -752,7 +754,9 @@ pub fn content_area(f: &Fragment) -> Rect {
             }
             // What cannot be scrolled to does not make more room elsewhere.
             let beyond = scrolls && (if left { r.x0 >= edges.x1 } else { r.x1 <= edges.x0 } || if up { r.y0 >= edges.y1 } else { r.y1 <= edges.y0 });
-            if !beyond && r.w() > 0.0 && r.h() > 0.0 {
+            // Boxes without a width still are as high as they are.
+            let thin = !scrolls && is_box && std::ptr::eq(f, whole) && !c.style.is_out_of_flow() && (r.w() > 0.0 || r.h() > 0.0);
+            if !beyond && (thin || r.w() > 0.0 && r.h() > 0.0) {
                 all.x0 = all.x0.min(r.x0);
                 all.y0 = all.y0.min(r.y0);
                 all.x1 = all.x1.max(r.x1);
@@ -830,6 +834,16 @@ pub fn scroll_range(f: &Fragment) -> Rect {
     let (p, all) = (padding_box(f, 0.0, 0.0), scroll_area(f));
     let mut r = Rect { x0: all.x0 - p.x0, y0: all.y0 - p.y0, x1: all.x1 - p.x1, y1: all.y1 - p.y1 };
     let field = is_scrolled(&f.style) && !f.style.is_scroll_container();
+    if field {
+        // The text of a field ends at its padding.
+        let (c, [a, b]) = (content_area(f), f.style.text.course().inline_sides());
+        let pad = |i: usize| if i == a || i == b { f.padding[i] } else { 0.0 };
+        if a % 2 == 1 {
+            (r.x0, r.x1) = (if c.x0 < 0.0 { c.x0 - p.x0 - pad(LEFT) } else { 0.0 }, (c.x1 - p.x1 + pad(RIGHT)).max(0.0));
+        } else {
+            (r.y0, r.y1) = (if c.y0 < 0.0 { c.y0 - p.y0 - pad(TOP) } else { 0.0 }, (c.y1 - p.y1 + pad(BOTTOM)).max(0.0));
+        }
+    }
     let still = |o| o == Overflow::Visible || o == Overflow::Clip && !field;
     if still(f.style.overflow_x) {
         (r.x0, r.x1) = (0.0, 0.0);
@@ -893,19 +907,31 @@ impl<'a> Painter<'a> {
         self.paint_background(root, &boxes, &Corners::default(), (x, y), cx);
     }
 
-    /// Records a hit if the probed point is inside.
-    fn probe(&mut self, node: Option<NodeId>, s: &ComputedStyle, r: &Rect, cx: &Context) {
-        let Target::Probe(px, py, hit) = &mut self.target else { return };
-        if s.text.pointer_events == PointerEvents::None || s.is_inert() || !s.text.visible || !cx.clip.contains(*px, *py) {
-            return;
+    /// Records a hit on the box of a fragment if the probed point is inside.
+    fn probe_box(&mut self, f: &Fragment, r: &Rect, cx: &Context) {
+        // Blocks inside of an inline element take all of the line.
+        let node = f.node.or(f.split);
+        if self.probe(node.or(f.of.map(|o| o.0)), &f.style, r, cx) {
+            if let Target::Probe(_, _, hit) = &mut self.target {
+                hit.boxes.extend(hit.node.map(|n| (n, f.of.filter(|_| node.is_none()).map(|o| o.1))));
+            }
         }
-        let Some((x, y)) = cx.m.invert().map(|i| i.apply(*px, *py)) else { return };
+    }
+    /// Records a hit if the probed point is inside.
+    fn probe(&mut self, node: Option<NodeId>, s: &ComputedStyle, r: &Rect, cx: &Context) -> bool {
+        let Target::Probe(px, py, hit) = &mut self.target else { return false };
+        if s.text.pointer_events == PointerEvents::None || s.is_inert() || !s.text.visible || !cx.clip.contains(*px, *py) {
+            return false;
+        }
+        let Some((x, y)) = cx.m.invert().map(|i| i.apply(*px, *py)) else { return false };
         // Text right in a shadow tree belongs to the host.
         let node = node.map(|n| self.scene.doc.shadow(n).map_or(n, |s| s.host));
         if r.contains(x, y) && node.is_some() {
             hit.node = node;
             hit.all.extend(node);
+            return true;
         }
+        false
     }
 
     /// Whether the probed point is not cut off by round corners.
@@ -1346,6 +1372,7 @@ impl<'a> Painter<'a> {
                 continue;
             }
             if let FragmentKind::Shape(s) = &f.kind {
+                self.probe_box(f, &Rect::new(fx, fy, f.w, f.h), cx);
                 self.paint_shape(f, *s, fx, fy, cx);
                 continue;
             }
@@ -1397,11 +1424,10 @@ impl<'a> Painter<'a> {
         let rim = rim::Rim::new(f, x, y);
         if let (Some(rim), Target::Probe(px, py, _)) = (&rim, &self.target) {
             if cx.m.invert().map(|i| i.apply(*px, *py)).is_some_and(|p| rim.contains(p.0, p.1)) {
-                self.probe(f.node, s, &rim.around().inset(-1.0, -1.0, -1.0, -1.0), cx);
+                self.probe_box(f, &rim.around().inset(-1.0, -1.0, -1.0, -1.0), cx);
             }
         } else if self.drawing() || self.in_corners(s, &r, cx) {
-            // Blocks inside of an inline element take all of the line.
-            self.probe(f.node.or(f.split), s, &r, cx);
+            self.probe_box(f, &r, cx);
         }
         self.probe_bars(f, x, y, cx);
         if !self.drawing() || !s.text.visible || self.stencil {
@@ -2195,6 +2221,7 @@ impl<'a> Painter<'a> {
                     let (scene, at) = (self.scene, (*px, *py));
                     let found = svg::hit(scene, node, &f.foreign, &content, &cx.m, at, self.fonts, self.res);
                     hit.node = found.last().copied().or(hit.node);
+                    hit.boxes.extend(found.iter().map(|n| (*n, None)));
                     hit.all.extend(found);
                 }
             }
@@ -2305,7 +2332,13 @@ impl<'a> Painter<'a> {
             Some(_) => Some(n),
             None => self.scene.doc.parent(n),
         });
-        self.probe(parent, s, &r, cx);
+        if self.probe(parent, s, &r, cx) {
+            // A slot has no box, but still counts.
+            let slot = |n: &NodeId| self.scene.doc.element(*n).is_some_and(|e| e.is_html("slot"));
+            if let Target::Probe(_, _, hit) = &mut self.target {
+                hit.boxes.extend(hit.node.filter(slot).map(|n| (n, None)));
+            }
+        }
         if !self.drawing() || !s.text.visible {
             return;
         }

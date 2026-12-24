@@ -5,7 +5,7 @@ use crate::mutate::{LiveIterator, LiveRange, Observer};
 use crate::policy::{self, Asker, Csp, Inline, Rules, Use, Violation, Violations};
 use crate::sheets::Slot;
 use crate::{forms, images, webfonts::PageFonts};
-use rustium_css::style::{ContentItem, Image, Overflow, BOTTOM, LEFT, RIGHT, TOP, WritingMode};
+use rustium_css::style::{ContentItem, Display, Image, Overflow, BOTTOM, LEFT, RIGHT, TOP, WritingMode};
 use rustium_css::selector::state::VALIDITY;
 use rustium_css::{Feature, MatchContext, PseudoElement, StyleTree, Stylesheet, Stylist, Viewport};
 use rustium_dom::{Document, NodeId};
@@ -2248,27 +2248,34 @@ impl Core {
         // Blocks inside an inline element belong to its area, along with the
         // rest of the line they interrupt.
         let is_inline = |n: NodeId| {
-            self.styles.get(n).is_some_and(|s| s.display.is_inline_box())
+            self.styles.get(n).is_some_and(|s| s.display.is_inline_box() || s.display == Display::Contents)
         };
-        let order: Vec<NodeId> = self.doc.descendants(self.doc.page).collect();
+        let boxless = |n: NodeId| self.styles.get(n).is_some_and(|s| s.display == Display::Contents);
+        let order = self.doc.flat_descendants(self.doc.page);
+        // What is in elements without a box, for what is around them.
+        let mut through: HashMap<NodeId, Rect> = HashMap::new();
         let mut wide = std::collections::HashSet::new();
         for &n in order.iter().rev().filter(|&&n| is_inline(n)) {
             let mut area = found.get(&n).map(|f| f.rect);
             let mut blocks = false;
-            for &k in self.doc.children(n) {
+            for &k in self.doc.flat_children(n).iter() {
                 let Some(s) = self.styles.get(k) else { continue };
-                let block = !s.display.is_inline_level() && !s.is_floating() && !s.is_out_of_flow();
+                let block = !boxless(k) && !s.display.is_inline_level() && !s.is_floating() && !s.is_out_of_flow();
                 if !block && !wide.contains(&k) {
                     continue;
                 }
-                if let Some(r) = found.get(&k).map(|f| f.rect) {
+                if let Some(r) = through.get(&k).copied().or_else(|| found.get(&k).map(|f| f.rect)) {
                     blocks = true;
                     area = Some(area.map_or(r, |a| union(a, r)));
                 }
             }
             let Some(mut rect) = area.filter(|_| blocks) else { continue };
             wide.insert(n);
-            let container = self.ancestors(self.doc.parent(n)).into_iter().find(|&a| !is_inline(a));
+            if boxless(n) {
+                through.insert(n, rect);
+                continue;
+            }
+            let container = self.ancestors(self.doc.flat_parent(n)).into_iter().find(|&a| !is_inline(a));
             if let Some(c) = container.and_then(|c| found.get(&c)) {
                 (rect.x0, rect.x1) = c.content;
             }

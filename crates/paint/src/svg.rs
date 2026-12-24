@@ -991,6 +991,16 @@ impl<'a> Renderer<'a> {
             }
             _ => {}
         }
+        // Containers do not have an area of their own otherwise.
+        if style.text.pointer_events == PointerEvents::BoundingBox && matches!(e.name.as_str(), "g" | "a" | "svg" | "switch") {
+            if let Mode::Probe(x, y, _) = self.mode {
+                let r = self.bounding_box(n, &style, depth);
+                let inside = |r: Rect| m.invert().map(|i| i.apply(x, y)).is_some_and(|p| r.contains(p.0, p.1));
+                if r.is_some_and(inside) && self.reachable(&style) {
+                    self.found();
+                }
+            }
+        }
         let first = if let Mode::Stencil(l) = &self.mode { l.len() } else { 0 };
         self.body(n, &style, &m, depth, style.opacity);
         // Shapes that clip can be clipped themselves.

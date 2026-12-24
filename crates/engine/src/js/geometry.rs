@@ -4,7 +4,7 @@ use super::classes as c;
 use super::*;
 use crate::core::find_fragment;
 use crate::glide::Pace;
-use rustium_css::style::{ComputedStyle, Display, Overflow, Position};
+use rustium_css::style::{Appearance, ComputedStyle, Display, Overflow, Position};
 use rustium_css::values::Cursor;
 use rustium_js::object::Prop;
 use rustium_layout::{Fragment, FragmentKind};
@@ -75,9 +75,14 @@ pub(crate) fn client_rects(core: &mut Core, n: NodeId) -> Vec<Rect> {
 /// Whether scrolling an element means scrolling the page.
 fn is_viewport(core: &Core, n: NodeId) -> bool {
     if core.quirks() {
-        return core.doc.is_html(n, "body") && core.in_page(n);
+        return core.doc.is_html(n, "body") && core.in_page(n) && !scrolls_apart(core, n);
     }
     core.doc.document_element() == Some(n)
+}
+/// Whether the body scrolls by itself, beside the page.
+fn scrolls_apart(core: &Core, body: NodeId) -> bool {
+    let root = core.doc.document_element().and_then(|r| core.styles.get(r));
+    core.styles.get(body).is_some_and(|s| s.is_scroll_container()) && root.is_some_and(|s| s.overflow_x != Overflow::Visible && s.overflow_y != Overflow::Visible)
 }
 
 fn fragment(core: &Core, n: NodeId) -> Option<(&Fragment, f32, f32)> {
@@ -90,16 +95,31 @@ fn is_inline(f: &Fragment) -> bool {
 /// The size of the padding box.
 fn client_size(core: &mut Core, n: NodeId) -> (f32, f32) {
     core.update_for(n);
-    if is_viewport(core, n) || core.doc.document_element() == Some(n) {
+    if is_viewport(core, n) || core.doc.document_element() == Some(n) && !core.quirks() {
         return core.port();
     }
     match fragment(core, n) {
         Some((f, ..)) if !is_inline(f) => {
-            let b = |i| f.style.border(i);
+            // Tables have their borders inside.
+            if matches!(f.style.display, Display::Table | Display::InlineTable) {
+                return (f.w, f.h);
+            }
+            let pad = field_padding(core, n, f);
+            let b = |i: usize| f.style.border(i) + pad[i];
             ((f.w - b(1) - b(3) - f.bars[1] - f.bars[3]).max(0.0), (f.h - b(0) - b(2) - f.bars[0] - f.bars[2]).max(0.0))
         }
         _ => (0.0, 0.0),
     }
+}
+/// What a text field has around its text besides its border, which does not
+/// scroll along.
+fn field_padding(core: &Core, n: NodeId, f: &Fragment) -> [f32; 4] {
+    let mut out = [0.0; 4];
+    let dates = |e: &rustium_dom::Element| ["date", "time", "datetime-local", "month", "week"].iter().any(|t| e.attr("type").is_some_and(|v| v.eq_ignore_ascii_case(t)));
+    if core.doc.is_html(n, "input") && f.style.own_look == Appearance::TextField && !core.doc.element(n).is_some_and(dates) {
+        f.style.text.course().inline_sides().into_iter().for_each(|i| out[i] = f.padding[i]);
+    }
+    out
 }
 fn scroll_size(core: &mut Core, n: NodeId) -> (f32, f32) {
     core.update_within(n);
@@ -110,6 +130,11 @@ fn scroll_size(core: &mut Core, n: NodeId) -> (f32, f32) {
     }
     let Some((f, ..)) = fragment(core, n).filter(|f| !is_inline(f.0)) else { return client };
     let all = scroll_area(f);
+    if core.doc.is_html(n, "input") && f.style.own_look == Appearance::TextField {
+        // Only its line of text can be longer than the field.
+        let far = scroll_range(f);
+        return if f.style.text.course().mode.is_vertical() { (client.0, client.1 + far.h()) } else { (client.0 + far.w(), client.1) };
+    }
     (client.0.max(all.w()), client.1.max(all.h()))
 }
 
@@ -201,15 +226,21 @@ fn bring_into_view(core: &mut Core, n: NodeId, r: Rect, block: Align, inline: Al
     };
     let (block, inline) = (physical(block, course.block_sides()[0]), physical(inline, course.inline_sides()[0]));
     let (across, down) = if course.inline_sides()[0] % 2 == 1 { (inline, block) } else { (block, inline) };
-    let mut fixed = s.position == Position::Fixed;
+    let mut position = s.position;
     let mut up = core.doc.flat_parent(n);
     while let Some(p) = up {
         up = core.doc.flat_parent(p);
         let Some(s) = core.styles.get(p).cloned() else { continue };
-        if fixed && !s.holds_fixed() {
+        // Only what the element is placed in moves it.
+        let holds = match position {
+            Position::Fixed => s.holds_fixed(),
+            Position::Absolute => s.is_positioned() || s.holds_fixed(),
+            _ => true,
+        };
+        if !holds {
             continue;
         }
-        fixed = s.position == Position::Fixed;
+        position = s.position;
         if !s.is_scroll_container() || is_viewport(core, p) {
             continue;
         }
@@ -239,7 +270,7 @@ fn bring_into_view(core: &mut Core, n: NodeId, r: Rect, block: Align, inline: Al
             return out;
         }
     }
-    if fixed {
+    if position == Position::Fixed {
         return out;
     }
     let (w, h) = core.port();
@@ -292,14 +323,14 @@ fn offset_parent(core: &Core, n: NodeId) -> Option<NodeId> {
         return None;
     }
     fragment(core, n)?;
-    let still = s.position == Position::Static;
+    let (still, zoom) = (s.position == Position::Static, core.zoom_of(n));
     // What is above the page is not in anything else.
     if core.doc.element(n).is_some_and(|e| e.state.layer != 0) {
         return core.doc.descendants(core.doc.page).find(|&n| core.doc.is_html(n, "body"));
     }
     let mut up = core.doc.flat_parent(n);
     while let Some(p) = up {
-        let positioned = core.styles.get(p).is_some_and(|s| s.position != Position::Static || s.is_transformed() || s.holds_fixed());
+        let positioned = core.styles.get(p).is_some_and(|s| s.position != Position::Static || s.is_transformed() || s.holds_fixed() || core.zoom_of(p) != zoom);
         let table = still && ["td", "th", "table"].iter().any(|t| core.doc.is_html(p, t));
         if positioned || table || core.doc.is_html(p, "body") {
             // Not those in shadow trees that the element is not in.
@@ -322,6 +353,7 @@ fn offset_position(core: &mut Core, n: NodeId) -> (f32, f32) {
         return (x, y);
     }
     match fragment(core, p) {
+        Some((f, px, py)) if is_inline(f) => (x - px, y - py),
         Some((f, px, py)) => (x - px - f.style.border(3), y - py - f.style.border(0)),
         None => (x, y),
     }
@@ -409,13 +441,14 @@ fn try_scroll(vm: &mut Vm, n: Option<NodeId>, args: &[Value], by: bool) -> Res {
     super::window::when_scrolled(vm, id.into_iter().collect())
 }
 fn scroll_to(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
-    let n = element(vm, this)?;
-    scroll(vm, Some(n), args, false)
+    match element(vm, this) {
+        Ok(n) => scroll(vm, Some(n), args, false),
+        e => promised(vm, e.map(|_| Value::Undefined)),
+    }
 }
 
 fn into_view(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
-    let n = element(vm, this)?;
-    let r = try_into_view(vm, n, args);
+    let r = element(vm, this).and_then(|n| try_into_view(vm, n, args));
     promised(vm, r)
 }
 fn try_into_view(vm: &mut Vm, n: NodeId, args: &[Value]) -> Res {
@@ -437,7 +470,7 @@ fn try_into_view(vm: &mut Vm, n: NodeId, args: &[Value]) -> Res {
         }
         let v = member(vm, o, "container")?;
         nearest = !v.is_undefined() && vm.to_text(v)?.as_str() == "nearest";
-    } else if !o.is_undefined() && !vm.truthy(o) {
+    } else if !matches!(o, Value::Undefined | Value::Null) && !vm.truthy(o) {
         block = Align::End;
     }
     let ids = scroll_into_view(super::frames::fitted(vm), n, block, inline, pace, nearest);
@@ -450,6 +483,9 @@ fn try_into_view(vm: &mut Vm, n: NodeId, args: &[Value]) -> Res {
 /// Elements under a point, topmost first.
 fn at_point(vm: &mut Vm, this: Value, args: &[Value], all: bool) -> Res<Vec<NodeId>> {
     let from = as_node(vm, this);
+    if from.is_none() {
+        return Err(vm.type_error("Illegal invocation"));
+    }
     if args.len() < 2 {
         let n = args.len();
         return Err(vm.type_error(format!("2 arguments required, but only {n} present.")));
@@ -460,14 +496,23 @@ fn at_point(vm: &mut Vm, this: Value, args: &[Value], all: bool) -> Res<Vec<Node
     }
     super::frames::refit(vm);
     let core = core(vm);
+    // Documents that are not shown have no points.
+    if from.is_some_and(|d| matches!(core.doc.node(d).data, rustium_dom::NodeData::Document) && core.doc.shadow(d).is_none() && d != core.doc.page) {
+        return Ok(Vec::new());
+    }
     core.update();
     if !(0.0..=core.viewport.width).contains(&x) || !(0.0..=core.viewport.height).contains(&y) {
         return Ok(Vec::new());
     }
     let hit = core.hit(x, y);
     let root = core.doc.document_element();
-    let mut found = if all { hit.all } else { hit.node.into_iter().collect() };
-    found.reverse();
+    let mut found: Vec<NodeId> = hit.node.into_iter().collect();
+    if all {
+        // A box counts once, but the element of one with others in between
+        // can be there again.
+        let mut seen = std::collections::HashSet::new();
+        found = hit.boxes.into_iter().rev().filter(|b| seen.insert(*b)).map(|b| b.0).collect();
+    }
     if all || found.is_empty() {
         found.retain(|n| Some(*n) != root);
         found.extend(root);
@@ -482,7 +527,7 @@ fn at_point(vm: &mut Vm, this: Value, args: &[Value], all: bool) -> Res<Vec<Node
         let row = |s: &ComputedStyle| s.display.is_table_part() && !matches!(s.display, Display::TableCell | Display::TableCaption);
         let Some(n) = n.filter(|&n| !all || !core.styles.get(n).is_some_and(|s| row(s))) else { continue };
         let n = event::retarget(core, n, from.or(Some(core.doc.page)));
-        if !out.contains(&n) {
+        if out.last() != Some(&n) {
             out.push(n);
         }
     }
@@ -751,6 +796,18 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             v.extend([Value::Num(zoom as f64), Value::Bool(vertical)]);
             Ok(Value::Obj(vm.new_array(v)))
         }),
+        // The text at a point, or else the element there, and how far into it.
+        M::Fn("caretAt", 2, |vm, _, args| {
+            let (x, y) = (number(vm, args, 0)? as f32, number(vm, args, 1)? as f32);
+            super::frames::refit(vm);
+            let core = core(vm);
+            core.update();
+            let inside = (0.0..=core.viewport.width).contains(&x) && (0.0..=core.viewport.height).contains(&y);
+            let Some(n) = core.hit(x, y).node.filter(|_| inside) else { return Ok(Value::Null) };
+            let (n, at) = core.text_at(x, y).filter(|(t, _)| core.ancestors(Some(*t)).contains(&n)).unwrap_or((n, 0));
+            let l = vec![wrap(vm, n), Value::Num(at as f64)];
+            Ok(Value::Obj(vm.new_array(l)))
+        }),
         M::Fn("scrollTo", 0, |vm, _, args| scroll(vm, None, args, false)),
         M::Fn("scrollBy", 0, |vm, _, args| scroll(vm, None, args, true)),
         // The lines that path data stands for.
@@ -791,6 +848,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         }),
         // Width, height, scale, whether dark, scroll position.
         M::Fn("viewport", 0, |vm, _, _| {
+            super::frames::refit(vm);
             let core = core(vm);
             if core.needs_update() && core.scroll.page != (0.0, 0.0) {
                 core.update();
@@ -873,7 +931,7 @@ macro_rules! border {
             super::frames::refit(vm);
             let core = core(vm);
             core.update_for(n);
-            round(fragment(core, n).filter(|f| !is_inline(f.0)).map_or(0.0, |(f, ..)| (f.style.border($side) + f.bars[$side]) / f.style.zoom))
+            round(fragment(core, n).filter(|f| !is_inline(f.0)).map_or(0.0, |(f, ..)| (f.style.border($side) + f.bars[$side] + field_padding(core, n, f)[$side]) / f.style.zoom))
         })
     };
 }
@@ -993,9 +1051,9 @@ pub(super) const DEFS: &[Def] = &[
             ),
             M::Fn("scroll", 0, scroll_to),
             M::Fn("scrollTo", 0, scroll_to),
-            M::Fn("scrollBy", 0, |vm, this, args| {
-                let n = element(vm, this)?;
-                scroll(vm, Some(n), args, true)
+            M::Fn("scrollBy", 0, |vm, this, args| match element(vm, this) {
+                Ok(n) => scroll(vm, Some(n), args, true),
+                e => promised(vm, e.map(|_| Value::Undefined)),
             }),
             M::Fn("scrollParent", 0, |vm, this, _| {
                 let n = element(vm, this)?;
@@ -1016,7 +1074,8 @@ pub(super) const DEFS: &[Def] = &[
                 super::frames::refit(vm);
                 let core = core(vm);
                 core.settle_styles();
-                Ok(Value::Num(if core.styles.get(n).is_some() { core.styles.zoom_of(&core.doc, n) } else { 1.0 } as f64))
+                let shown = core.ancestors(Some(n)).into_iter().all(|a| core.styles.get(a).is_none_or(|s| s.display != Display::None));
+                Ok(Value::Num(if shown && core.styles.get(n).is_some() { core.styles.zoom_of(&core.doc, n) } else { 1.0 } as f64))
             }),
             M::Fn("checkVisibility", 0, |vm, this, args| {
                 let n = element(vm, this)?;
@@ -1025,7 +1084,7 @@ pub(super) const DEFS: &[Def] = &[
                 let auto = flag(vm, o, "contentVisibilityAuto")?;
                 let hidden = flag(vm, o, "checkVisibilityCSS")? || flag(vm, o, "visibilityProperty")?;
                 let core = core(vm);
-                if !is_rendered(core, n) && !core.styles.get(n).is_some_and(|s| s.display == Display::Contents) {
+                if !is_rendered(core, n) || core.styles.get(n).is_some_and(|s| s.display == Display::None) {
                     return Ok(Value::Bool(false));
                 }
                 if core.is_locked_away(n) || auto && !core.skipped_by(n).is_empty() {

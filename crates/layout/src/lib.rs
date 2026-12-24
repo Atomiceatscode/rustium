@@ -39,6 +39,7 @@ pub use rustybuzz::ttf_parser::OutlineBuilder;
 use boxes::ControlSize;
 pub use decor::{decoration, Decoration, LineLook, Marks, UnderlinePlace};
 use rustium_css::flow::Turn;
+use rustium_css::selector::PseudoElement;
 use rustium_css::style::*;
 use rustium_css::{Basis, Color, ComputedStyle, Lp, Size, StyleTree};
 use rustium_dom::{Document, NodeId, QuirksMode};
@@ -83,6 +84,8 @@ pub struct Fragment {
     pub node: Option<NodeId>,
     /// The inline element that this holds blocks of, or is a piece around some.
     pub split: Option<NodeId>,
+    /// The pseudo-element that this is the box of.
+    pub of: Option<(NodeId, PseudoElement)>,
     pub kind: FragmentKind,
     pub children: Vec<Fragment>,
     /// The `foreignObject` elements inside an SVG element.
@@ -549,7 +552,7 @@ impl Fragment {
 
     /// The fragment of a box.
     fn of(b: &BoxNode, w: f32, h: f32) -> Self {
-        Fragment { order: b.order, split: b.split, ..Fragment::new(b.style.clone(), b.node, w, h) }
+        Fragment { order: b.order, split: b.split, of: b.of, ..Fragment::new(b.style.clone(), b.node, w, h) }
     }
 
     fn new(style: Rc<ComputedStyle>, node: Option<NodeId>, w: f32, h: f32) -> Self {
@@ -561,6 +564,7 @@ impl Fragment {
             style,
             node,
             split: None,
+            of: None,
             kind: FragmentKind::Box,
             children: Vec::new(),
             foreign: Vec::new(),
@@ -1198,6 +1202,10 @@ impl<'a> Layouter<'a> {
         let natural = c.height;
         if let Some(control) = &b.control {
             c.height = self.control_height(&b.style, control, c.height);
+        }
+        if b.marker.is_some() && !b.style.text.list_style_inside && c.first_baseline.is_none() {
+            // The marker needs a line where there is none.
+            c.height = c.height.max(self.line_height(&b.style));
         }
         if !b.style.raw.is_empty() {
             let contained = b.style.containment();

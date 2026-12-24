@@ -819,7 +819,8 @@ impl Layouter<'_> {
                 let (r, (w, h)) = image.expect("just looked");
                 let mut style = ComputedStyle::inherit_from(ms);
                 style.display = Display::Inline;
-                let mut f = Fragment::new(Rc::new(style), b.node, w, h);
+                let mut f = Fragment::new(Rc::new(style), None, w, h);
+                f.of = b.node.map(|n| (n, rustium_css::selector::PseudoElement::Marker));
                 (f.x, f.y) = (-w - 7.0, baseline - h);
                 f.kind = FragmentKind::Replaced(r);
                 f

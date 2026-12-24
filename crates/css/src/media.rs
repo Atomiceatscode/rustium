@@ -54,6 +54,11 @@ pub fn text(query: &[Token]) -> String {
 fn query_text(q: &[Token]) -> String {
     // Stands for slashes that are no division.
     const SLASH: &str = "\u{2}";
+    // `all` goes without saying.
+    let q = match q {
+        [t, Token::Whitespace, and, rest @ ..] if t.is_ident("all") && and.is_ident("and") => trim(rest),
+        q => q,
+    };
     let mut out: Vec<Token> = Vec::with_capacity(q.len() + 4);
     let mut open: Vec<Token> = Vec::new();
     let mut i = 0;
