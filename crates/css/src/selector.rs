@@ -126,6 +126,8 @@ pub enum PseudoElement {
     ScrollbarTrack,
     Checkmark,
     PickerIcon,
+    /// The text that the address points at.
+    TargetText,
     /// `::highlight()` with the number of its name, or zero for `*`.
     Highlight(u32),
 }
@@ -399,7 +401,7 @@ pub const PICKER: &str = "-rustium-picker";
 
 /// Pseudo-elements that exist but that no page can see here.
 const UNSEEN: &[&str] = &[
-    "cue", "target-text", "spelling-error", "grammar-error", "details-content", "view-transition",
+    "cue", "spelling-error", "grammar-error", "details-content", "view-transition",
     "scroll-marker", "scroll-marker-group", "column", "search-text",
 ];
 
@@ -773,6 +775,7 @@ impl<'a> Parser<'a> {
             "first-letter" => Some(PseudoElement::FirstLetter),
             "first-line" => Some(PseudoElement::FirstLine),
             "selection" => Some(PseudoElement::Selection),
+            "target-text" => Some(PseudoElement::TargetText),
             "backdrop" => Some(PseudoElement::Backdrop),
             "file-selector-button" | "-webkit-file-upload-button" => Some(PseudoElement::FileButton),
             "checkmark" => Some(PseudoElement::Checkmark),

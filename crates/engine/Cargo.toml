@@ -19,4 +19,6 @@ rustium-media.workspace = true
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 aws-lc-sys = "0.48"
 encoding_rs = "0.8"
+unicode-normalization = "0.1"
+unicode-segmentation = "1"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }

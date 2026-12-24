@@ -1,4 +1,9 @@
 
+class FragmentDirective { constructor(key = 0) { secret(key); } }
+expose('FragmentDirective', FragmentDirective);
+const fragmentDirectives = new WeakMap();
+extend(Document.prototype, { get fragmentDirective() { if (this.nodeType !== 9) throw new TypeError('Illegal invocation'); let d = fragmentDirectives.get(this); if (!d) fragmentDirectives.set(this, d = new FragmentDirective(SECRET)); return d; } });
+
 // ---- highlights that pages make ------------------------------------------
 
 // Other windows of the same origin can use what is made here.

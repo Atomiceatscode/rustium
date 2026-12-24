@@ -1538,7 +1538,28 @@ const HTML_ELEMENT: &[M] = &[
     M::Attr("inputMode", "inputmode", Keyword(&["none", "text", "tel", "url", "email", "numeric", "decimal", "search"], "", "")),
     M::Attr("autocapitalize", "autocapitalize", Text),
     M::Attr("popover", "popover", Nullable),
-    M::Attr("hidden", "hidden", Flag),
+    M::GetSet(
+        "hidden",
+        |vm, this, _| {
+            let n = element(vm, this)?;
+            Ok(match core(vm).doc.attr(n, "hidden").map(|v| v.eq_ignore_ascii_case("until-found")) {
+                Some(true) => string(vm, "until-found")?,
+                v => Value::Bool(v.is_some()),
+            })
+        },
+        |vm, this, args| {
+            let n = element(vm, this)?;
+            let v = arg(args, 0);
+            let later = matches!(v, Value::Str(_)) && vm.to_text(v)?.as_str().eq_ignore_ascii_case("until-found");
+            if later || vm.truthy(v) {
+                core(vm).set_attribute(n, "hidden", if later { "until-found" } else { "" });
+            } else {
+                core(vm).remove_attribute(n, rustium_dom::Namespace::Null, "hidden");
+            }
+            settle(vm);
+            Ok(Value::Undefined)
+        },
+    ),
     M::Attr("inert", "inert", Flag),
     M::GetSet(
         "translate",

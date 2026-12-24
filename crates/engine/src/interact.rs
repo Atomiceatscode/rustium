@@ -163,7 +163,24 @@ impl Core {
         true
     }
 
+    /// Makes an element the target of the address.
+    pub(crate) fn aim(&mut self, target: Option<NodeId>) {
+        if self.target != target {
+            self.target = target;
+            if self.uses(|s| matches!(s, Simple::Target)) {
+                self.mark(Dirty::Style);
+            }
+        }
+    }
     pub(crate) fn scroll_to_fragment(&mut self) {
+        if !self.is_all_found() {
+            self.update();
+            if self.seek_text(self.js.scripts.is_complete() || !self.scripting) {
+                return;
+            }
+        } else if self.unveiling && self.show_text() {
+            return;
+        }
         let Some(f) = &self.url.fragment.clone() else {
             if self.target.take().is_some() && self.uses(|s| matches!(s, Simple::Target)) {
                 self.mark(Dirty::Style);
@@ -178,13 +195,11 @@ impl Core {
                 .find(|&n| doc.attr(n, "id") == Some(id) || (doc.is_html(n, "a") && doc.attr(n, "name") == Some(id)))
         };
         let target = find(f).or_else(|| find(&decoded));
-        if self.target != target {
-            self.target = target;
-            if self.uses(|s| matches!(s, Simple::Target)) {
-                self.mark(Dirty::Style);
-            }
-        }
+        self.aim(target);
         if let Some(n) = target {
+            if !self.reveal(n) {
+                return;
+            }
             self.show_for(n);
         }
         if let Some(n) = target.filter(|&n| !self.is_locked_away(n) && self.element_rect(n).is_some()) {
@@ -197,11 +212,17 @@ impl Core {
 
     /// Follows a link that only changes the fragment. Returns false if the
     /// URL is a different document.
-    pub fn navigate_within(&mut self, url: &Url) -> bool {
+    /// `known` says whether someone of the same origin asked for it, who may
+    /// also scroll to a text.
+    pub fn navigate_within(&mut self, url: &Url, known: bool) -> bool {
         if url.fragment.is_none() || url.without_fragment() != self.url.without_fragment() {
             return false;
         }
-        self.url = url.clone();
+        let mut url = url.clone();
+        let directive = crate::pointed::take_directive(&mut url);
+        self.url = url;
+        self.seek_fragment = directive.is_some() && !self.js.scripts.is_complete();
+        self.point_at(directive, known);
         self.scroll_to_fragment();
         true
     }

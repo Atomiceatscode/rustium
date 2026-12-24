@@ -3,7 +3,7 @@
 
 use crate::core::Core;
 use crate::mutate::{LiveRange, Place};
-use rustium_css::highlight::HighlightLook;
+use rustium_css::highlight::{HighlightLook, Ink};
 use rustium_css::PseudoElement;
 use rustium_dom::{NodeData, NodeId};
 use rustium_paint::{part_of, Highlighted};
@@ -99,6 +99,11 @@ impl Core {
             }
             looks.insert((e, kind), outer.clone());
         }
+        if kind == PseudoElement::TargetText && outer.as_ref().is_none_or(|l| l.color.is_none() && l.background.is_none() && !l.plain) {
+            let (color, back) = crate::pointed::COLORS;
+            let l = outer.map(|l| (*l).clone()).unwrap_or_default();
+            return Some(Rc::new(HighlightLook { color: Some(color), background: Some(Ink::Given(back)), ..l }));
+        }
         outer
     }
 
@@ -128,6 +133,11 @@ impl Core {
                         at = to;
                     }
                 }
+            }
+        }
+        for r in &self.pointed_at.found {
+            for (n, p) in self.parts_between(r.start.get(), r.end.get()) {
+                add(PseudoElement::TargetText, (n, p));
             }
         }
         if let Some(r) = &self.selected {

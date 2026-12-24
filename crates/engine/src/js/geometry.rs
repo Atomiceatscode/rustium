@@ -175,10 +175,18 @@ fn sides_of(s: &ComputedStyle, name: &str, size: (f32, f32)) -> [f32; 4] {
 /// next thing around it that can scroll.
 pub(crate) fn scroll_into_view(core: &mut Core, n: NodeId, block: Align, inline: Align, pace: Pace, nearest: bool) -> Vec<u32> {
     core.show_for(n);
+    let Some(r) = client_rect(core, n) else { return Vec::new() };
+    bring_into_view(core, n, r, block, inline, pace, nearest)
+}
+/// Does so with a part of an element.
+pub(crate) fn scroll_rect_into_view(core: &mut Core, n: NodeId, r: Rect, block: Align, inline: Align, pace: Pace) {
+    bring_into_view(core, n, r, block, inline, pace, false);
+}
+fn bring_into_view(core: &mut Core, n: NodeId, r: Rect, block: Align, inline: Align, pace: Pace, nearest: bool) -> Vec<u32> {
     let mut out = Vec::new();
-    let (Some(mut r), Some(s)) = (client_rect(core, n), core.styles.get(n).cloned()) else { return out };
+    let Some(s) = core.styles.get(n).cloned() else { return out };
     let m = sides_of(&s, "scroll-margin", (0.0, 0.0));
-    r = Rect { x0: r.x0 - m[3], y0: r.y0 - m[0], x1: r.x1 + m[1], y1: r.y1 + m[2] };
+    let mut r = Rect { x0: r.x0 - m[3], y0: r.y0 - m[0], x1: r.x1 + m[1], y1: r.y1 + m[2] };
     // Which side things start at depends on how the text runs.
     let course = s.text.course();
     let physical = |at: Align, start: usize| match at {
@@ -420,6 +428,9 @@ fn try_into_view(vm: &mut Vm, n: NodeId, args: &[Value]) -> Res {
         block = Align::End;
     }
     let ids = scroll_into_view(super::frames::fitted(vm), n, block, inline, pace, nearest);
+    if !nearest {
+        super::frames::bubble(vm, n, block, inline);
+    }
     super::window::when_scrolled(vm, ids)
 }
 

@@ -36,7 +36,7 @@ pub(crate) use frames::Frames;
 pub(crate) use node::{keep_from_running, own};
 pub(crate) use event::{field, forget_listeners, fire, fire_simple, is_listened, new_event, report, EventData, Target};
 pub(crate) use html::{is_blocked, is_focusable, labeled_control, select_index, selected_index, set_checked};
-pub(crate) use geometry::{scroll_into_view, Align};
+pub(crate) use geometry::{scroll_into_view, scroll_rect_into_view, Align};
 pub(crate) use node::{byte_at, units};
 pub(crate) use geometry::client_rect;
 pub(crate) use window::{enter, fetched, go_to, is_busy, later, next_wake, socket_event, tick, Timers};
@@ -962,6 +962,7 @@ pub(crate) fn run_task(vm: &mut Vm, t: Task) {
             let target = target.map_or(Target::Window, Target::Node);
             fire_simple(vm, target, kind, bubbles, false);
         }
+        Task::Reveal => crate::pointed::reveal(vm),
         Task::Violation(v, at) => window::violated(vm, *v, at),
         Task::Submit(s) => {
             let entries = if s.reason.form { frames::told(vm, "lastEntries", &[]) } else { Value::Undefined };

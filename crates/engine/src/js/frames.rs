@@ -14,11 +14,32 @@ use rustium_css::Viewport;
 use rustium_dom::QuirksMode;
 use rustium_js::object::{Desc, Prop};
 use rustium_net::{CacheMode, Request};
-use rustium_paint::{Bitmap, Canvas};
+use rustium_paint::{Bitmap, Canvas, Rect};
 use rustium_url::Url;
 use crate::post::Item;
 use std::cell::RefCell;
 use std::collections::HashSet;
+
+/// Scrolls the documents around this one so that an element in it can be seen,
+/// as far as they have the same origin.
+pub(super) fn bubble(vm: &mut Vm, n: NodeId, block: Align, inline: Align) {
+    let ctx = here(vm);
+    let Some(c) = frames(vm).contexts.get(ctx as usize) else { return };
+    let (Some(frame), parent) = (c.element, c.parent) else { return };
+    let origin = core(vm).origin.clone();
+    let Some(r) = client_rect(fitted(vm), n) else { return };
+    enter_context(vm, parent, |vm| {
+        let core_ = fitted(vm);
+        if core_.origin != origin {
+            return;
+        }
+        let (Some(at), Some(s)) = (client_rect(core_, frame), core_.styles.get(frame).cloned()) else { return };
+        let (x, y) = (at.x0 + s.border(3) + s.padding[3].resolve(at.w()), at.y0 + s.border(0) + s.padding[0].resolve(at.w()));
+        let r = Rect { x0: r.x0 + x, y0: r.y0 + y, x1: r.x1 + x, y1: r.y1 + y };
+        scroll_rect_into_view(core_, frame, r, block, inline, crate::glide::Pace::Instant);
+        bubble(vm, frame, block, inline);
+    });
+}
 
 /// How a document that comes changes the history.
 #[derive(Clone, Copy, PartialEq)]
@@ -79,6 +100,8 @@ struct Context {
     note: Option<Vec<Item>>,
     /// The document knows that it is about to go.
     asked: bool,
+    /// A user has asked for this window, so that it may go to a text.
+    free: bool,
     /// Where to scroll to when it is there.
     back_to: Option<(f32, f32)>,
 }
@@ -446,7 +469,7 @@ impl Context {
         Context {
             timed: None,
             element: None, parent: 0, opener: None, group: 0, sandbox: None, source: None, heir: None, how: How::Replace, policy: None, fresh: true, closing: false, place: [0.0; 2], popup: false,
-            realm, proxy, name, open: true, loading: None, loaded: true, fitted: true, came: None, before: None, note: None, asked: false, back_to: None,
+            realm, proxy, name, open: true, loading: None, loaded: true, fitted: true, came: None, before: None, note: None, asked: false, free: true, back_to: None,
         }
     }
 }
@@ -569,10 +592,11 @@ fn open(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
         return Ok(Value::Null);
     }
     let name = if name == "_blank" { String::new() } else { name };
+    let free = core(vm).activation.is_some();
     let Some(ctx) = open_window(vm, !alone, name, size, sandbox) else { return Ok(Value::Null) };
     let place = [arg(args, 5), arg(args, 6)].map(|v| if let Value::Num(n) = v { n } else { 0.0 });
     let c = &mut frames(vm).contexts[ctx as usize];
-    (c.place, c.popup) = (place, flags & 4 != 0);
+    (c.free, c.place, c.popup) = (free, place, flags & 4 != 0);
     if let Some(url) = url {
         let core_ = core(vm);
         let policy = if flags & 2 == 0 { core_.referral() } else { ReferrerPolicy::NoReferrer };
@@ -710,7 +734,8 @@ pub(super) fn begin_navigation(vm: &mut Vm, url: Url, mut request: Request, repl
     let ctx = here(vm);
     let fresh = frames(vm).contexts.get(ctx as usize).is_some_and(|c| c.fresh && ctx != 0);
     let core_ = core(vm);
-    let early = request.method != "POST" && core_.url.to_string() == url.to_string();
+    let near = core_.frames.sender.as_ref().is_none_or(|s| s.origin == core_.origin);
+    let early = request.method != "POST" && core_.url.to_string() == url.to_string() && near;
     let replace = fresh || std::mem::take(&mut core_.frames.reason.early) || replace.unwrap_or(early);
     let within_page = request.body.is_empty() && url.fragment.is_some() && core_.url.without_fragment() == url.without_fragment();
     if !within_page && !core_.may_load(&url) {
@@ -741,7 +766,14 @@ pub(super) fn begin_navigation(vm: &mut Vm, url: Url, mut request: Request, repl
     if within_page {
         keep_scroll(vm);
         let old = core(vm).url.clone();
-        core(vm).navigate_within(&url);
+        let known = core_ref(vm).frames.sender.as_ref().is_none_or(|s| s.origin == core_ref(vm).origin);
+        core(vm).navigate_within(&url, known);
+        crate::pointed::reveal(vm);
+        if let Some(n) = core(vm).target {
+            let block = if core(vm).pointed_at.found.is_empty() { Align::Start } else { Align::Center };
+            bubble(vm, n, block, Align::Nearest);
+        }
+        let url = core(vm).url.clone();
         moved(vm, old.clone(), replace, 0, None);
         told(vm, "navigated", &[]);
         if old.to_string() != url.to_string() {
@@ -1209,6 +1241,10 @@ fn show(vm: &mut Vm, ctx: u32, load: Option<LoadId>, url: &Url, html: &Markup, i
     }
     let load = load.unwrap_or_else(|| outer.env.new_load());
     let mut new = Core::new(load, url, html, scripting, viewport, &outer.env.clone());
+    let c = &core_ref(vm).frames.contexts[ctx as usize];
+    let source = c.source.and_then(|s| core_of(vm, s));
+    let near = c.opener.is_none() || source.is_some_and(|s| s.origin == new.origin);
+    new.pointed_at.scrolls = c.free && c.element.is_none() && near;
     new.view = (document, QuirksMode::NoQuirks);
     new.no_bars = matches!(bars.as_deref(), Some("no" | "off" | "noscroll"));
     if inherits {
@@ -1412,7 +1448,8 @@ fn count_children(vm: &mut Vm) {
 /// Whether going to an address makes an entry in the history.
 fn manner(vm: &Vm, ctx: u32, url: &Url, replace: bool) -> How {
     let c = &core_ref(vm).frames.contexts[ctx as usize];
-    let early = core_of(vm, c.realm).is_none_or(|c| !c.js.scripts.is_complete() || c.url.to_string() == url.to_string());
+    let me = &core_ref(vm).origin;
+    let early = core_of(vm, c.realm).is_none_or(|c| !c.js.scripts.is_complete() || c.url.to_string() == url.to_string() && c.origin == *me);
     if replace || c.fresh || early { How::Replace } else { How::Push }
 }
 /// Requests a document for a context.

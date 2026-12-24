@@ -18,6 +18,7 @@ mod picker;
 mod popup;
 mod page;
 mod idb;
+mod pointed;
 mod post;
 mod script;
 mod skipping;

@@ -1749,6 +1749,8 @@ dependencies = [
  "rustium-net",
  "rustium-paint",
  "rustium-url",
+ "unicode-normalization",
+ "unicode-segmentation",
 ]
 
 [[package]]

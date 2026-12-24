@@ -52,6 +52,8 @@ pub struct HighlightLook {
     /// The style with the lines to add.
     pub lines: Option<Rc<ComputedStyle>>,
     pub shadow: Vec<Shadow>,
+    /// The page has said something about colours, which may be that there are none.
+    pub plain: bool,
 }
 
 impl Stylist {
@@ -85,6 +87,7 @@ impl Stylist {
         let mut look = outer.map(|o| (**o).clone()).unwrap_or_default();
         let has = |names: &[&str]| given.iter().any(|g| names.contains(&&*g.0));
         let current = given.iter().any(|g| &*g.0 == "color" && matches!(&g.1[..], [Token::Ident(i)] if ["currentcolor", "inherit", "unset"].iter().any(|w| i.eq_ignore_ascii_case(w))));
+        look.plain |= has(&["color", "background", "background-color", "all"]);
         if has(&["color", "all"]) && !(current && s.text.color == around && outer.is_none_or(|o| o.color.is_none())) {
             look.color = Some(s.text.color);
         }

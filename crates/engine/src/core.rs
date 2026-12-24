@@ -253,6 +253,8 @@ pub(crate) enum Preload {
 pub(crate) enum Task {
     /// Fires a simple event at a node, or at the window.
     Event { target: Option<NodeId>, kind: &'static str, bubbles: bool },
+    /// Opens what hides the element that the address points at.
+    Reveal,
     /// Tells that something was against a policy.
     Violation(Box<Violation>, Option<(String, u32, u32)>),
     /// Goes where a form wants to, whose element this is.
@@ -454,6 +456,11 @@ pub struct Core {
     pub(crate) selected: Option<Rc<LiveRange>>,
     /// The highlights of the page, the topmost last.
     pub(crate) highlights: Vec<crate::highlight::Highlight>,
+    /// The text that the address points at.
+    pub(crate) pointed_at: crate::pointed::Pointed,
+    /// An element that was looked for but that is hidden until then.
+    pub(crate) veiled: Option<NodeId>,
+    pub(crate) unveiling: bool,
     pub(crate) iterators: Vec<Weak<LiveIterator>>,
     /// The documents of nodes outside any tree, where that is not the page's.
     pub(crate) owners: HashMap<NodeId, NodeId>,
@@ -484,6 +491,9 @@ pub struct Core {
 
 impl Core {
     pub(crate) fn new(load: LoadId, url: &Url, markup: &Markup, scripting: bool, viewport: Viewport, env: &Env) -> Core {
+        let mut url = url.clone();
+        let directive = crate::pointed::take_directive(&mut url);
+        let url = &url;
         let scripting = scripting && markup.rules.permits("allow-scripts");
         let parser = if markup.is_xml() {
             let (mut doc, error) = rustium_html::xml::parse_partially(&markup.text);
@@ -594,6 +604,9 @@ impl Core {
             unrecorded: false,
             selected: None,
             highlights: Vec::new(),
+            pointed_at: Default::default(),
+            veiled: None,
+            unveiling: false,
             iterators: Vec::new(),
             owners: HashMap::new(),
             documents: HashMap::new(),
@@ -614,6 +627,9 @@ impl Core {
             c.preload(&markup.text);
         }
         c.set_clock();
+        if matches!(&*markup.mime, "" | "text/html" | "text/plain") {
+            c.point_at(directive, true);
+        }
         c
     }
 
@@ -1567,10 +1583,13 @@ impl Core {
         self.generation += 1;
         self.rects.replace(None);
         if self.seek_fragment && self.is_ready() {
-            self.seek_fragment = self.parser.is_some();
+            self.seek_fragment = self.parser.is_some() || !self.is_all_found();
             match self.back_to.take() {
                 Some((x, y)) => self.scroll_to(x, y),
                 None => self.scroll_to_fragment(),
+            }
+            if self.veiled.is_some() {
+                self.tasks.push_back(Task::Reveal);
             }
         }
         self.weigh_anchors(anchors);
@@ -1872,7 +1891,7 @@ impl Core {
         let mut res = std::mem::take(&mut self.res);
         if let Some(l) = &self.layout {
             let mut scene = self.scene(l);
-            if self.selected.is_some() || !self.highlights.is_empty() {
+            if self.selected.is_some() || !self.highlights.is_empty() || !self.pointed_at.found.is_empty() {
                 scene.highlights = self.highlighted();
             }
             paint(&scene, canvas, &mut self.env.fonts.borrow_mut(), &mut res);
