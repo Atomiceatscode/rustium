@@ -55,7 +55,7 @@
 <old-space>: [ in srgb ]^ | <space>
 <old-stops>: <old-color> <lp>{0,2} [ , [ <lp> , ]? <old-color> <lp>{0,2} ]*
 <old-turns>: <old-color> <turn-share>{0,2} [ , [ <turn-share> , ]? <old-color> <turn-share>{0,2} ]*
-<palette>: normal | light | dark | <dashed> | palette-mix( [ [ in oklab , ]^ | <space> , ]? <palette> && <percentage+>? , <palette> && <percentage+>? )
+<palette>: normal | light | dark | <dashed> | palette-mix( [ [ in oklab , ]^ | <space> , ]? [ <palette> && <percentage+>? ]# )
 <plain-shape>: <inset-shape> | <xywh> | <rect> | circle( [ closest-side^ | <lp+> | <side> ]? <at>? ) | ellipse( [ closest-side{1,2}^ | [ <lp+> | <side> ]{2} | <side> ]? <at>? ) | <polygon> | shape( [ nonzero^ | evenodd ]? from <position> , <shape-command># )
 <polygon>: polygon( [ [ [ nonzero round <zero> | nonzero | round <zero> ] , ]^ | [ [ nonzero^ | evenodd ] [ [ round <zero> ]^ | round <length+> ]? | round <length+> ] , ]? [ <lp> <lp> ]# )
 <position>: [ left | center | right | <lp> ] "center" | "center" [ top | bottom ] | [ left | center | right ] && [ top | center | bottom ] | [ left | center | right | <lp> ] [ top | center | bottom | <lp> ] | [ [ left | right ] <lp> ] && [ [ top | bottom ] <lp> ]
@@ -143,7 +143,21 @@ flex-flow: [ row | row-reverse | column | column-reverse ] || [ nowrap | wrap | 
 flex: none | auto | <number+> <number+> <zero> | <number+> <number+>? || [ auto | content | <unit-size> ]
 flood-color lighting-color stop-color: <color>
 flood-opacity stop-opacity: <np>
-font-language-override: normal | <string>
+font-feature-settings @font-feature-settings: normal | <feature>#
+<feature>: <string> [ <1>^ | on^ | off | <integer+> ]?
+font-kerning: auto | normal | none
+font-language-override @font-language-override: normal | <string>
+font-style: normal | italic | oblique <angle>?
+@font-style: auto | normal | italic | oblique <angle>{0,2}==
+font-variation-settings @font-variation-settings: normal | [ <string> <number> ]#
+font-weight: normal | bold | bolder | lighter | <number>
+@font-weight: auto | [ normal | bold | <number> ]{1,2}==
+<width>: normal | ultra-condensed | extra-condensed | condensed | semi-condensed | semi-expanded | expanded | extra-expanded | ultra-expanded | <percentage+>
+font-width: <width>
+@font-width: auto | <width>{1,2}==
+@font-display: auto | block | swap | fallback | optional
+@ascent-override @descent-override @line-gap-override: normal | <percentage+>
+@size-adjust: <percentage+>
 font-optical-sizing: auto | none
 font-palette: <palette>
 font-size-adjust: none | ex-height^ [ from-font | <number+> ] | [ cap-height | ch-width | ic-width | ic-height ]? [ from-font | <number+> ]

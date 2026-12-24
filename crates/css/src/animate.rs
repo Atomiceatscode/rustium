@@ -531,7 +531,10 @@ pub fn targets(name: &str, s: &ComputedStyle) -> Vec<Rc<str>> {
         let name = cssom::physical(cssom::canonical(name), s.text.course());
         if name == "all" {
             out.extend(NAMES.iter().map(|&n| Rc::from(n)));
-            let raw = s.raw.iter().chain(s.text.raw.iter()).map(|r| r.0);
+            let options = ["font-width", "font-kerning", "font-variant-caps", "font-feature-settings", "font-variation-settings"];
+            out.extend(options.map(Rc::from));
+            out.push("font-palette".into());
+            let raw = s.raw.iter().chain(s.text.raw.iter()).map(|r| r.0).filter(|r| *r != "font-palette");
             out.extend(raw.filter(|r| !is_unanimated(r)).map(Rc::from));
         } else if name.starts_with("background-position-") {
             out.push("background-position".into());
@@ -733,11 +736,6 @@ impl Blend for f32 {
 impl Blend for i32 {
     fn blend(&self, o: &i32, a: f32, b: f32) -> Option<i32> {
         Some((*self as f64 * a as f64 + *o as f64 * b as f64 + 0.5).floor() as i32)
-    }
-}
-impl Blend for u16 {
-    fn blend(&self, o: &u16, a: f32, b: f32) -> Option<u16> {
-        Some((*self as f32 * a + *o as f32 * b).round().clamp(1.0, 1000.0) as u16)
     }
 }
 impl Blend for Lp {
@@ -1125,7 +1123,10 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
             (t.font_size, t.size_origin) = (v.max(0.0), SizeOrigin::Absolute);
             true
         }
-        "font-weight" => text!(font_weight),
+        "font-weight" => {
+            out.text_mut().font_weight = (a.text.font_weight * x + b.text.font_weight * y).clamp(1.0, 1000.0);
+            true
+        }
         "font-style" => {
             let turn = |s: &ComputedStyle| match s.raw("font-style").map(|v| &v[..]) {
                 None if s.text.italic => None,
@@ -1138,7 +1139,7 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
             out.set_raw("font-style", (v != 0.0).then(|| crate::tokenizer::tokenize(&format!("oblique {}deg", cssom::num(v))).into()));
             true
         }
-        "font-stretch" => {
+        "font-width" => {
             let v = a.text.font_options.stretch * x + b.text.font_options.stretch * y;
             let mut o = (*out.text.font_options).clone();
             o.stretch = v.max(0.0);
@@ -1275,6 +1276,16 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
             }
             _ => false,
         },
+        "font-variation-settings" => {
+            let (p, q) = (&a.text.font_options.variations, &b.text.font_options.variations);
+            if p.is_empty() || p.len() != q.len() || p.iter().zip(q).any(|(p, q)| p.0 != q.0) {
+                return false;
+            }
+            let variations = p.iter().zip(q).map(|(p, q)| (p.0, ((p.1 * x + q.1 * y) * 1e4).round() / 1e4)).collect();
+            out.text_mut().font_options = Rc::new(crate::style::FontOptions { variations, ..(*out.text.font_options).clone() });
+            true
+        }
+        "font-kerning" | "font-variant" | "font-variant-caps" | "font-feature-settings" => false,
         n if NAMES.contains(&n) || n.starts_with("--") => false,
         // Values that are only known as tokens.
         n => {
@@ -1287,6 +1298,27 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
             let own_color = n.ends_with("-color") && i.initial == "rgb(0, 0, 0)" && !matches!(n, "flood-color" | "stop-color");
             initial = crate::tokenizer::tokenize(if own_color { "currentcolor" } else { i.initial }).into();
             let (p, q) = (p.unwrap_or(&initial), q.unwrap_or(&initial));
+            if n == "font-size-adjust" {
+                let of = |t: &[Token]| match t {
+                    [Token::Number(v)] => Some((None, *v)),
+                    [Token::Ident(k), .., Token::Number(v)] => Some((Some(k.clone()).filter(|k| !k.eq_ignore_ascii_case("ex-height")), *v)),
+                    _ => None,
+                };
+                let (Some(p), Some(q)) = (of(p), of(q)) else { return false };
+                if p.0 != q.0 {
+                    return false;
+                }
+                let v = Token::Number((p.1 * x + q.1 * y).max(0.0));
+                let v = p.0.map_or(vec![v.clone()], |k| vec![Token::Ident(k), Token::Whitespace, v]);
+                out.set_raw(i.name, Some(v.into()));
+                return true;
+            }
+            if n == "font-palette" && (x + y - 1.0).abs() < 1e-3 && p != q && y > 0.0 && y < 1.0 {
+                let text = format!("palette-mix({} {}%, {} {}%)", cssom::token_text(p), cssom::num(x * 100.0), cssom::token_text(q), cssom::num(y * 100.0));
+                let v = crate::grammar::arrange(n, &crate::tokenizer::tokenize(&text)).map(|v| v.into_owned());
+                out.set_raw(i.name, v.map(Into::into));
+                return true;
+            }
             if n.contains("-rule-") && (n.ends_with("-width") || n.ends_with("-color")) {
                 let v = blend_rules(p, q, |p, q| {
                     if n.ends_with("-width") {

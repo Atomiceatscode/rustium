@@ -4,7 +4,11 @@
 //! `rustybuzz`. Text is shaped one word at a time and cached.
 
 use crate::fallback;
-use rustium_css::style::{FontOptions, Locale, SmallCaps, TextOrientation, TextStyle};
+use crate::matching::{face_distance, Offer, Wish};
+use crate::palette::{self, FontNames};
+use rustium_css::fonts::{is_generic, FaceLook, Slant};
+use rustium_css::style::{FontOptions, Kerning, Locale, SmallCaps, TextOrientation, TextStyle};
+use rustium_css::tokenizer::Token;
 use rustium_css::{FontSizes, FontUnits, QuickMap};
 use rustium_css::Color;
 use rustybuzz::ttf_parser::OutlineBuilder;
@@ -86,9 +90,11 @@ struct LoadedFace {
     vertical: (f32, f32, f32),
     /// Code points the face may be used for; empty means all.
     ranges: Rc<[(u32, u32)]>,
-    /// The family lacks a bold or italic face, so this one is altered.
-    bold: bool,
-    oblique: bool,
+    /// How large text is drawn, as a part of the font size.
+    scale: f32,
+    /// The same font with numbers for colours, if it has a palette.
+    numbered: Option<rustybuzz::Face<'static>>,
+    of: Instance,
 }
 
 /// A font a page brings with it, from an `@font-face` rule.
@@ -96,8 +102,8 @@ struct LoadedFace {
 pub struct WebFont {
     /// Lowercased.
     pub family: Rc<str>,
-    pub weight: (u16, u16),
-    pub italic: bool,
+    pub offer: Offer,
+    pub look: Rc<FaceLook>,
     pub ranges: Rc<[(u32, u32)]>,
     pub source: WebFontSource,
 }
@@ -114,78 +120,106 @@ pub enum WebFontSource {
 struct Instance {
     /// Positions on the font's variation axes, as the bits of an `f32`.
     axes: Vec<([u8; 4], u32)>,
+    /// The family lacks a bold or italic face, so this one is altered.
     bold: bool,
     oblique: bool,
+    /// Features that `@font-face` sets, and those with names.
+    features: Vec<([u8; 4], u32)>,
+    named: Vec<([u8; 4], u32)>,
+    /// What replaces ascent, descent and line gap, and `size-adjust`.
+    metrics: [Option<u32>; 3],
+    scale: Option<u32>,
+    /// What `font-size-adjust` makes equal, and to what part of the font size.
+    adjust: Option<(Metric, u32)>,
+    palette: Option<Rc<[[u8; 4]]>>,
+}
+
+/// A size that `font-size-adjust` can refer to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Metric {
+    Ex,
+    Cap,
+    Ch,
+    IcWidth,
+    IcHeight,
 }
 
 /// The kind of face a style asks for.
 struct Want<'a> {
-    weight: u16,
-    italic: bool,
+    wish: Wish,
     size: f32,
     options: &'a FontOptions,
+    /// Where the rest is, if there is anything special.
+    style: Option<&'a TextStyle>,
+    adjust: Option<(Metric, u32)>,
 }
 
 /// A variation axis: its tag and the ends of its range.
 type Axis = ([u8; 4], f32, f32);
 
 impl Want<'_> {
-    fn plain(weight: u16) -> Want<'static> {
+    fn is_slanted(&self) -> bool {
+        !matches!(self.wish.slant, Slant::Oblique(0.0, _))
+    }
+    fn plain(weight: f32, adjust: Option<(Metric, u32)>) -> Want<'static> {
         thread_local! {
             static DEFAULT: &'static FontOptions = Box::leak(Box::default());
         }
-        Want { weight, italic: false, size: 16.0, options: DEFAULT.with(|d| *d) }
+        let wish = Wish { weight, stretch: 100.0, slant: Slant::Oblique(0.0, 0.0) };
+        Want { wish, size: 16.0, options: DEFAULT.with(|d| *d), style: None, adjust }
     }
 
-    /// Settings for the axes a font has, with the weight kept in `range`.
-    fn settings(&self, axes: &[Axis], range: (u16, u16)) -> Vec<([u8; 4], u32)> {
+    /// Settings for the axes a font has, within what its rule offers.
+    fn settings(&self, axes: &[Axis], offer: &Offer, look: &FaceLook) -> Vec<([u8; 4], u32)> {
+        let within = |v: f32, r: Option<(f32, f32)>| r.map_or(v, |(lo, hi)| v.clamp(lo, hi));
+        let sized = !self.style.is_some_and(|s| s.raw_is("font-optical-sizing", "none"));
+        let slants = axes.iter().any(|a| a.0 == *b"slnt");
         let mut out = Vec::new();
         for &(tag, lo, hi) in axes {
-            let chosen = self.options.variations.iter().rev().find(|v| v.0 == tag).map(|v| v.1);
+            let chosen = self.options.variations.iter().chain(&look.variations).find(|v| v.0 == tag).map(|v| v.1);
             let v = chosen.or(match &tag {
-                b"wght" => Some(self.weight.clamp(range.0, range.1.max(range.0)) as f32),
-                b"wdth" => Some(self.options.stretch),
-                b"opsz" => Some(self.size),
+                b"wght" => Some(within(self.wish.weight, offer.weight)),
+                b"wdth" => Some(within(self.wish.stretch, offer.stretch)),
+                b"opsz" if sized => Some(self.size),
+                b"slnt" => match (self.wish.slant, offer.slant) {
+                    // Angles go the other way there.
+                    (_, Some(Slant::Italic)) => None,
+                    (Slant::Oblique(a, _), Some(Slant::Oblique(lo, hi))) => Some(-a.clamp(lo, hi)),
+                    (Slant::Oblique(a, _), None) => Some(-a),
+                    (Slant::Italic, Some(Slant::Oblique(lo, hi))) => Some(-(14f32.clamp(lo, hi))),
+                    (Slant::Italic, None) => Some(-14.0),
+                },
+                b"ital" if !slants => Some((self.wish.slant == Slant::Italic && !matches!(offer.slant, Some(Slant::Oblique(..)))) as u8 as f32),
                 _ => None,
             });
             out.extend(v.map(|v| (tag, v.clamp(lo, hi.max(lo)).to_bits())));
         }
         out
     }
-}
 
-/// Orders the faces of a family by how well they fit a weight and style.
-pub fn face_distance((weight, italic): (u16, bool), (range, is_italic): ((u16, u16), bool)) -> (bool, u32) {
-    (italic != is_italic, weight_distance(weight, range))
-}
-
-/// How far a weight is from the wanted one, following the search order of
-/// CSS Fonts 4 §5.2.
-fn weight_distance(want: u16, (lo, hi): (u16, u16)) -> u32 {
-    let (w, lo, hi) = (want as u32, lo as u32, hi as u32);
-    if (lo..=hi).contains(&w) {
-        return 0;
-    }
-    let below = if hi < w { Some(w - hi) } else { None };
-    let above = lo.saturating_sub(w);
-    match (want, below) {
-        (400..=500, Some(d)) => 1000 + d,
-        (400..=500, None) if lo <= 500 => above,
-        (400..=500, None) => 2000 + above,
-        (0..=399, Some(d)) => d,
-        (0..=399, None) => 1000 + above,
-        (_, None) => above,
-        (_, Some(d)) => 1000 + d,
+    /// Whether a face has to be made bold, or slanted, as it is not.
+    fn synthesis(&self, axes: &[Axis], heaviest: f32, is_slanted: bool, offered: Option<Slant>) -> (bool, bool) {
+        let is = |name, word| self.style.is_some_and(|s| s.raw_is(name, word));
+        // An axis is of no use if the rule says that the face is upright.
+        let upright = offered == Some(Slant::Oblique(0.0, 0.0));
+        let has = |tag: &[u8; 4]| !upright && axes.iter().any(|a| a.0 == *tag);
+        let slant = match self.wish.slant {
+            Slant::Italic => !has(b"ital") && !is("font-synthesis-style", "oblique-only"),
+            Slant::Oblique(a, _) => a != 0.0,
+        };
+        let bold = self.wish.weight >= 600.0 && heaviest < 600.0 && !is("font-synthesis-weight", "none");
+        (bold, slant && !is_slanted && !has(b"slnt") && !is("font-synthesis-style", "none"))
     }
 }
 
-type KnownKey = (usize, (u32, u32), u16, bool, Locale);
+type KnownKey = (usize, (u32, u32), (u32, bool), u64, Locale);
 
 #[derive(PartialEq, Eq, Hash)]
 struct FamilyKey {
     families: Rc<[Rc<str>]>,
-    weight: u16,
+    weight: u32,
     italic: bool,
+    extras: u64,
     size: u32,
     stretch: u32,
     variations: Vec<([u8; 4], u32)>,
@@ -208,10 +242,14 @@ pub struct FontContext {
     web_data: HashMap<Rc<str>, &'static [u8]>,
     web: Vec<Rc<WebFont>>,
     web_version: u64,
+    names: Rc<FontNames>,
+    /// The data of installed fonts that are in use, and fonts with numbers for colours.
+    installed_data: HashMap<fontdb::ID, (&'static [u8], u32)>,
+    numbered: HashMap<*const u8, Option<&'static [u8]>>,
     families: HashMap<FamilyKey, Rc<[FaceId]>>,
     /// The same by the address of the list of families, which is kept here.
     known: QuickMap<KnownKey, (Rc<[Rc<str>]>, Rc<[FaceId]>)>,
-    fallback: HashMap<(char, bool, Locale), Option<FaceId>>,
+    fallback: HashMap<(char, bool, Locale, Option<(Metric, u32)>), Option<FaceId>>,
     shaped: HashMap<(FaceId, u32, u64, String), Rc<ShapedText>>,
     /// Glyphs that ideographs and syllables of the same shape were drawn with.
     square: HashSet<(FaceId, u16)>,
@@ -332,6 +370,9 @@ impl FontContext {
             web_data: HashMap::new(),
             web: Vec::new(),
             web_version: 0,
+            names: Rc::default(),
+            installed_data: HashMap::new(),
+            numbered: HashMap::new(),
             families: HashMap::new(),
             known: QuickMap::default(),
             fallback: HashMap::new(),
@@ -342,15 +383,16 @@ impl FontContext {
 
     /// Sets the fonts of the page about to be laid out. `version` changes
     /// whenever the list does.
-    pub fn set_web_fonts(&mut self, version: u64, fonts: &[Rc<WebFont>]) {
+    pub fn set_web_fonts(&mut self, version: u64, fonts: &[Rc<WebFont>], names: &Rc<FontNames>) {
         if self.web_version != version {
             self.web_version = version;
             // Most pages have no fonts of their own and share these caches.
-            if !(self.web.is_empty() && fonts.is_empty()) {
+            if !(self.web.is_empty() && fonts.is_empty() && self.names.is_empty() && names.is_empty()) {
                 self.families.clear();
                 self.known.clear();
             }
             self.web = fonts.to_vec();
+            self.names = names.clone();
         }
     }
 
@@ -378,9 +420,24 @@ impl FontContext {
             face.set_variations(&instance.axes.iter().map(set).collect::<Vec<_>>());
         }
         let upem = face.units_per_em() as f32;
-        let vertical = vertical_metrics(&face, installed);
+        let (mut a, mut d, mut g) = vertical_metrics(&face, installed);
+        let size_adjust = instance.scale.map_or(1.0, f32::from_bits);
+        for (to, m) in [&mut a, &mut d, &mut g].into_iter().zip(instance.metrics) {
+            *to = m.map_or(*to, |m| f32::from_bits(m) * upem);
+        }
+        let scale = match instance.adjust {
+            Some((metric, to)) => match measure(&face, metric) {
+                m if m > 0.0 => f32::from_bits(to) / m,
+                _ => size_adjust,
+            },
+            None => size_adjust,
+        };
+        let numbered = instance.palette.as_ref().and_then(|_| {
+            let data = *self.numbered.entry(data.as_ptr()).or_insert_with(|| Some(&*Box::leak(palette::numbered_colors(data)?.into_boxed_slice())));
+            rustybuzz::Face::from_slice(data?, index)
+        });
         let f = FaceId(u16::try_from(self.faces.len()).ok()?);
-        self.faces.push(LoadedFace { face, upem, vertical, ranges, bold: instance.bold, oblique: instance.oblique });
+        self.faces.push(LoadedFace { face, upem, vertical: (a, d, g), ranges, scale, numbered, of: instance });
         Some(f)
     }
 
@@ -403,13 +460,14 @@ impl FontContext {
             let list = old.or_else(|| self.installed.get(base_family(&name)?).cloned());
             self.installed.insert(name.clone(), list.unwrap_or_default());
         }
-        let stretch = stretch_class(want.options.stretch).to_number() as i32;
+        let stretch = stretch_class(want.wish.stretch).to_number() as i32;
+        let (weight, italic) = (want.wish.weight as i32, want.is_slanted());
         let score = |&id: &fontdb::ID| {
             let f = self.db.face(id)?;
             // The nearest weight, or the heavier of two equally near ones. A
             // face with the right slant may be somewhat further away.
-            let distance = 2 * (f.weight.0 as i32 - want.weight as i32).abs() - (f.weight.0 > want.weight) as i32;
-            let slant = if want.italic == (f.style != fontdb::Style::Normal) { 0 } else { 300 };
+            let distance = 2 * (f.weight.0 as i32 - weight).abs() - (f.weight.0 as i32 > weight) as i32;
+            let slant = if italic == (f.style != fontdb::Style::Normal) { 0 } else { 300 };
             Some(((f.stretch.to_number() as i32 - stretch).abs(), distance + slant))
         };
         self.installed[&name].iter().min_by_key(|id| score(id)).copied()
@@ -417,47 +475,80 @@ impl FontContext {
 
     fn query(&mut self, family: &str, want: &Want) -> Option<FaceId> {
         let id = self.best_face(family, want)?;
-        self.installed_face(id, want)
+        self.installed_face(id, want, &Offer::default(), &FaceLook::default(), family)
     }
 
-    fn installed_face(&mut self, id: fontdb::ID, want: &Want) -> Option<FaceId> {
-        let Want { weight, italic, .. } = *want;
+    fn installed_face(&mut self, id: fontdb::ID, want: &Want, offer: &Offer, look: &FaceLook, family: &str) -> Option<FaceId> {
         let (found_weight, found_style) = self.db.face(id).map(|f| (f.weight.0, f.style))?;
         let mut axes = self.db.with_face_data(id, variation_axes).unwrap_or_default();
         // Windows lists the widths of installed fonts as families of their own.
         axes.retain(|a| a.0 != *b"wdth");
-        let heaviest = axes.iter().find(|a| a.0 == *b"wght").map_or(found_weight, |a| a.2 as u16);
-        let instance = Instance {
-            axes: want.settings(&axes, (1, 1000)),
-            bold: weight >= 600 && heaviest < 600,
-            oblique: italic && found_style == fontdb::Style::Normal,
-        };
+        let heaviest = axes.iter().find(|a| a.0 == *b"wght").map_or(found_weight as f32, |a| a.2);
+        let (bold, oblique) = want.synthesis(&axes, heaviest, found_style != fontdb::Style::Normal, None);
+        let mut instance = Instance { axes: want.settings(&axes, offer, look), bold, oblique, ..Default::default() };
+        if want.style.is_some() || *look != FaceLook::default() || want.adjust.is_some() {
+            let data = self.data_of(id)?.0;
+            self.special(&mut instance, want, look, family, data);
+        }
         if let Some(&f) = self.by_db_id.get(&(id, instance.clone())) {
             return Some(f);
         }
-        let (data, index) = self.db.with_face_data(id, |d, i| (d.to_vec(), i))?;
-        let f = self.add_face(Box::leak(data.into_boxed_slice()), index, instance.clone(), Rc::new([]), true)?;
+        let (data, index) = self.data_of(id)?;
+        let f = self.add_face(data, index, instance.clone(), Rc::new([]), true)?;
         self.by_db_id.insert((id, instance), f);
         Some(f)
+    }
+
+    fn data_of(&mut self, id: fontdb::ID) -> Option<(&'static [u8], u32)> {
+        if let Some(d) = self.installed_data.get(&id) {
+            return Some(*d);
+        }
+        let (data, index) = self.db.with_face_data(id, |d, i| (d.to_vec(), i))?;
+        let data: (&'static [u8], u32) = (Box::leak(data.into_boxed_slice()), index);
+        self.installed_data.insert(id, data);
+        Some(data)
+    }
+
+    /// Fills in what few faces need.
+    fn special(&self, to: &mut Instance, want: &Want, look: &FaceLook, family: &str, data: &[u8]) {
+        to.features = look.features.clone();
+        to.metrics = look.metrics.map(|m| m.map(f32::to_bits));
+        to.scale = look.scale.map(f32::to_bits);
+        to.adjust = want.adjust;
+        let Some(s) = want.style else { return };
+        let family = rustium_css::fonts::bare(family).to_ascii_lowercase();
+        if let Some(v) = s.raw_value("font-variant-alternates") {
+            to.named = self.names.features(&family, v);
+        }
+        if let Some(v) = s.raw_value("font-palette") {
+            to.palette = self.names.colors(&family, v, data);
+        }
     }
 
     /// The page's own faces for a family that fit best, one for each set of
     /// characters.
     fn web_faces(&mut self, family: &str, want: &Want) -> Vec<FaceId> {
-        let Want { weight, italic, .. } = *want;
-        let family = family.to_ascii_lowercase();
-        let score = |f: &WebFont| face_distance((weight, italic), (f.weight, f.italic));
+        if is_generic(family) || self.web.is_empty() {
+            return Vec::new();
+        }
+        let family = rustium_css::fonts::bare(family).to_ascii_lowercase();
+        let score = |f: &WebFont| face_distance(&want.wish, &f.offer);
         let candidates: Vec<Rc<WebFont>> = self.web.iter().filter(|f| *f.family == *family).cloned().collect();
         let Some(best) = candidates.iter().map(|f| score(f)).min() else { return Vec::new() };
         let mut out = Vec::new();
         // Later rules win where several cover the same characters.
         for f in candidates.iter().rev().filter(|f| score(f) == best) {
-            let bold = weight >= 600 && f.weight.1 < 600;
-            let oblique = italic && !f.italic;
             match &f.source {
-                WebFontSource::Local(name) => out.extend(self.local_face(name).and_then(|id| self.installed_face(id, want))),
+                WebFontSource::Local(name) => {
+                    out.extend(self.local_face(name).and_then(|id| self.installed_face(id, want, &f.offer, &f.look, &family)))
+                }
                 WebFontSource::Data(url, data) => {
-                    let instance = Instance { axes: want.settings(&variation_axes(data, 0), f.weight), bold, oblique };
+                    let axes = variation_axes(data, 0);
+                    let heaviest = f.offer.weight.map(|w| w.1).or(axes.iter().find(|a| a.0 == *b"wght").map(|a| a.2)).unwrap_or(400.0);
+                    let slanted = !matches!(f.offer.slant, None | Some(Slant::Oblique(0.0, 0.0)));
+                    let (bold, oblique) = want.synthesis(&axes, heaviest, slanted, f.offer.slant);
+                    let mut instance = Instance { axes: want.settings(&axes, &f.offer, &f.look), bold, oblique, ..Default::default() };
+                    self.special(&mut instance, want, &f.look, &family, data);
                     let key = (url.clone(), instance);
                     let face = match self.by_url.get(&key) {
                         Some(f) => *f,
@@ -486,7 +577,8 @@ impl FontContext {
             return self.find_faces(s);
         }
         let sizes = (s.font_size.to_bits(), options.stretch.to_bits());
-        let key = (Rc::as_ptr(&s.font_family) as *const u8 as usize, sizes, s.font_weight, s.italic, s.locale);
+        let kind = (s.font_weight.to_bits(), s.italic);
+        let key = (Rc::as_ptr(&s.font_family) as *const u8 as usize, sizes, kind, s.font_extras(), s.locale);
         if let Some(f) = self.known.get(&key) {
             return f.1.clone();
         }
@@ -502,30 +594,25 @@ impl FontContext {
         let options = &s.font_options;
         let key = FamilyKey {
             families: s.font_family.clone(),
-            weight: s.font_weight,
+            weight: s.font_weight.to_bits(),
             italic: s.italic,
+            extras: s.font_extras(),
             size: s.font_size.to_bits(),
             stretch: options.stretch.to_bits(),
             variations: options.variations.iter().map(|v| (v.0, v.1.to_bits())).collect(),
             locale: s.locale,
         };
-        let want = &Want { weight: s.font_weight, italic: s.italic, size: s.font_size, options };
         if let Some(f) = self.families.get(&key) {
             return f.clone();
         }
-        let mut out = Vec::new();
-        for name in s.font_family.iter() {
-            let web = self.web_faces(name, want);
-            if !web.is_empty() {
-                out.extend(web);
-                continue;
-            }
-            match generic_families(name, s.locale) {
-                Some(g) => out.extend(g.iter().find_map(|n| self.query(n, want))),
-                None => out.extend(self.query(name, want)),
-            }
-        }
-        if out.is_empty() {
+        let wish = Wish { weight: s.font_weight, stretch: options.stretch, slant: s.slant() };
+        let mut want = Want { wish, size: s.font_size, options, style: (key.extras != 0).then_some(s), adjust: None };
+        let adjust = self.size_adjust(s, &want);
+        want.adjust = adjust;
+        let want = &want;
+        let mut out = self.listed_faces(s, want);
+        // The first font that has a space gives the sizes.
+        if !out.iter().any(|&f| self.is_meant_for(f, ' ')) {
             let last_resort = ["Times New Roman", "Arial", "Liberation Serif", "Noto Sans", "DejaVu Sans"];
             out.extend(last_resort.iter().find_map(|n| self.query(n, want)));
         }
@@ -539,24 +626,77 @@ impl FontContext {
         out
     }
 
+    /// The value of `font-size-adjust`.
+    fn size_adjust(&mut self, s: &TextStyle, want: &Want) -> Option<(Metric, u32)> {
+        let v = s.raw_value("font-size-adjust")?;
+        let word = |w: &str| v.iter().any(|t| t.is_ident(w));
+        let metric = match () {
+            _ if word("none") => return None,
+            _ if word("cap-height") => Metric::Cap,
+            _ if word("ch-width") => Metric::Ch,
+            _ if word("ic-width") => Metric::IcWidth,
+            _ if word("ic-height") => Metric::IcHeight,
+            _ => Metric::Ex,
+        };
+        let to = match v.last() {
+            Some(Token::Number(n)) => *n,
+            _ => {
+                let faces = self.listed_faces(s, want);
+                let f = *faces.iter().find(|&&f| self.is_meant_for(f, ' '))?;
+                let l = &self.faces[f.0 as usize];
+                measure(&l.face, metric) * l.scale
+            }
+        };
+        Some((metric, to.to_bits()))
+    }
+
+    /// The faces that the style names.
+    fn listed_faces(&mut self, s: &TextStyle, want: &Want) -> Vec<FaceId> {
+        let mut out = Vec::new();
+        for name in s.font_family.iter() {
+            let web = self.web_faces(name, want);
+            if !web.is_empty() {
+                out.extend(web);
+                continue;
+            }
+            // A name in quotes is never a generic one.
+            let bare = rustium_css::fonts::bare(name);
+            match generic_families(name, s.locale) {
+                _ if bare.len() < name.len() => out.extend(self.query(bare, want)),
+                Some(g) => out.extend(g.iter().find_map(|n| self.query(n, want))),
+                None => out.extend(self.query(name, want)),
+            }
+        }
+        out
+    }
+
+    /// Whether a face may be used for a character, which it may still lack.
+    fn is_meant_for(&self, f: FaceId, c: char) -> bool {
+        let ranges = &self.faces[f.0 as usize].ranges;
+        ranges.is_empty() || ranges.iter().any(|r| (r.0..=r.1).contains(&(c as u32)))
+    }
+    fn is_color(&self, f: FaceId) -> bool {
+        let t = self.faces[f.0 as usize].face.tables();
+        t.colr.is_some() || t.cbdt.is_some() || t.sbix.is_some() || t.svg.is_some()
+    }
+
     pub fn covers(&self, f: FaceId, c: char) -> bool {
-        let l = &self.faces[f.0 as usize];
-        let c32 = c as u32;
-        (l.ranges.is_empty() || l.ranges.iter().any(|r| (r.0..=r.1).contains(&c32))) && l.face.glyph_index(c).is_some()
+        self.is_meant_for(f, c) && self.faces[f.0 as usize].face.glyph_index(c).is_some()
     }
 
     fn face_for_char(&mut self, faces: &[FaceId], c: char, bold: bool, locale: Locale) -> Option<FaceId> {
         if let Some(&f) = faces.iter().find(|&&f| self.covers(f, c)) {
             return Some(f);
         }
-        if let Some(&f) = self.fallback.get(&(c, bold, locale)) {
+        let adjust = faces.first().and_then(|f| self.faces[f.0 as usize].of.adjust);
+        if let Some(&f) = self.fallback.get(&(c, bold, locale, adjust)) {
             return f;
         }
         // Private characters mean nothing in another font.
         if matches!(c as u32, 0xe000..=0xf8ff) {
             return None;
         }
-        let want = Want::plain(if bold { 700 } else { 400 });
+        let want = Want::plain(if bold { 700.0 } else { 400.0 }, adjust);
         let mut found = None;
         for name in fallback_families(c, locale).iter().chain(FALLBACK_FAMILIES) {
             if let Some(f) = self.query(name, &want).filter(|&f| self.covers(f, c)) {
@@ -564,12 +704,13 @@ impl FontContext {
                 break;
             }
         }
-        self.fallback.insert((c, bold, locale), found);
+        self.fallback.insert((c, bold, locale, adjust), found);
         found
     }
 
     pub fn primary_face(&mut self, s: &TextStyle) -> Option<FaceId> {
-        self.faces_for(s).first().copied()
+        let faces = self.faces_for(s);
+        faces.iter().find(|&&f| self.is_meant_for(f, ' ')).or(faces.first()).copied()
     }
 
     pub fn metrics(&mut self, s: &TextStyle) -> FontMetrics {
@@ -582,7 +723,7 @@ impl FontContext {
 
     pub fn face_metrics(&self, f: FaceId, size: f32) -> FontMetrics {
         let l = &self.faces[f.0 as usize];
-        let size = font_unit(size);
+        let size = font_unit(size) * l.scale;
         let k = size / l.upem;
         // Rounding keeps line boxes on whole pixels.
         let (ascent, descent, gap) = l.vertical;
@@ -604,7 +745,7 @@ impl FontContext {
         let f = self.primary_face(s)?;
         let l = &self.faces[f.0 as usize];
         let m = l.face.underline_metrics()?;
-        let k = s.font_size / l.upem;
+        let k = s.font_size * l.scale / l.upem;
         Some((-m.position as f32 * k, m.thickness as f32 * k))
     }
 
@@ -616,7 +757,7 @@ impl FontContext {
         (out.ex, out.line) = (m.x_height, m.normal_line_height());
         out.cap = m.ascent;
         let l = &self.faces[f.0 as usize];
-        let k = s.font_size / l.upem;
+        let k = s.font_size * l.scale / l.upem;
         let advance = |c| Some(l.face.glyph_hor_advance(l.face.glyph_index(c)?)? as f32 * k);
         out.ch = advance('0').unwrap_or(out.ch);
         out.ic = advance('\u{6c34}').unwrap_or(out.ic);
@@ -627,26 +768,26 @@ impl FontContext {
         }
         // Characters that stand on top of each other advance by their height.
         if known[0] && upright {
-            out.ch = self.shape_word("0", f, (s.font_size, true), true, &s.font_options).width;
+            out.ch = self.shape_word("0", f, (s.font_size, true), true, s).width;
         }
         if known[1] && s.is_central() {
-            out.ic = self.shape_word("\u{6c34}", f, (s.font_size, true), true, &s.font_options).width;
+            out.ic = self.shape_word("\u{6c34}", f, (s.font_size, true), true, s).width;
         }
         out
     }
 
     /// The ascent before rounding.
     pub fn exact_ascent(&mut self, s: &TextStyle) -> f32 {
-        let Some(&f) = self.faces_for(s).first() else { return s.font_size * 0.8 };
+        let Some(f) = self.primary_face(s) else { return s.font_size * 0.8 };
         let l = &self.faces[f.0 as usize];
-        l.vertical.0 * s.font_size / l.upem
+        l.vertical.0 * s.font_size * l.scale / l.upem
     }
 
     /// Average and maximum character widths, which size text fields.
     pub fn char_widths(&mut self, s: &TextStyle) -> (f32, f32) {
-        let Some(&f) = self.faces_for(s).first() else { return (s.font_size * 0.5, s.font_size) };
+        let Some(f) = self.primary_face(s) else { return (s.font_size * 0.5, s.font_size) };
         let l = &self.faces[f.0 as usize];
-        let k = s.font_size / l.upem;
+        let k = s.font_size * l.scale / l.upem;
         let x = l.face.glyph_index('x').and_then(|g| l.face.glyph_hor_advance(g)).unwrap_or(0) as f32 * k;
         let bbox = l.face.global_bounding_box();
         (x, (bbox.width() as f32 * k).round())
@@ -676,14 +817,17 @@ impl FontContext {
             self.shape_sized(text, s, s.font_size, &mut out);
             return out;
         }
-        let tag: &[u8; 4] = if caps == SmallCaps::All { b"c2sc" } else { b"smcp" };
-        if self.primary_face(s).is_some_and(|f| self.has_feature(f, tag)) {
+        let face = self.primary_face(s);
+        let has = caps.features().last().is_some_and(|tag| face.is_some_and(|f| self.has_feature(f, tag)));
+        let plain = caps == SmallCaps::Titling || s.raw_is("font-synthesis-small-caps", "none");
+        if plain || has {
             // The font has small capitals of its own.
             self.shape_sized(text, s, s.font_size, &mut out);
             return out;
         }
         // Runs of letters that become small capitals, and everything else.
-        let is_small = |c: char| c.is_lowercase() || (caps == SmallCaps::All && c.is_uppercase());
+        let (lower, upper) = (caps != SmallCaps::Unicase, !matches!(caps, SmallCaps::Lower | SmallCaps::Petite));
+        let is_small = |c: char| lower && c.is_lowercase() || upper && c.is_uppercase();
         let mut from = 0;
         while from < text.len() {
             let small = text[from..].starts_with(is_small);
@@ -745,7 +889,7 @@ impl FontContext {
     /// Shapes text of one orientation that starts at `offset`.
     fn shape_part(&mut self, text: &str, s: &TextStyle, size: f32, upright: bool, offset: usize, out: &mut ShapedText) {
         let faces = self.faces_for(s);
-        let bold = s.font_weight >= 600;
+        let bold = s.font_weight >= 600.0;
         let mut run = String::new();
         let mut run_face: Option<FaceId> = None;
         let mut start = 0;
@@ -758,10 +902,13 @@ impl FontContext {
                 Some(f) if c == ' ' => faces.iter().copied().find(|&f| self.covers(f, c)).or(Some(f)),
                 // Parts of one emoji.
                 Some(f) if (joined || matches!(c, '\u{1f3fb}'..='\u{1f3ff}' | '\u{20e3}')) && self.covers(f, c) => Some(f),
-                _ if !c.is_ascii_alphabetic() && text[at + c.len_utf8()..].starts_with('\u{fe0f}') => self
-                    .query("Segoe UI Emoji", &Want::plain(400))
-                    .filter(|&f| self.covers(f, c))
-                    .or_else(|| self.face_for_char(&faces, c, bold, s.locale)),
+                _ if !c.is_ascii_alphabetic() && let Some(color) = presentation(c, &text[at + c.len_utf8()..], s) => {
+                    let listed = faces.iter().copied().find(|&f| self.covers(f, c) && self.is_color(f) == color);
+                    let other = if color { "Segoe UI Emoji" } else { "Segoe UI Symbol" };
+                    listed
+                        .or_else(|| self.query(other, &Want::plain(400.0, None)).filter(|&f| self.covers(f, c)))
+                        .or_else(|| self.face_for_char(&faces, c, bold, s.locale))
+                }
                 _ => self.face_for_char(&faces, c, bold, s.locale).or(faces.first().copied()),
             };
             if face != run_face && !run.is_empty() {
@@ -790,7 +937,7 @@ impl FontContext {
         let Some(face) = face else { return };
         let (letters, words) = (s.letter_spacing.resolve(s.font_size), s.word_spacing.resolve(s.font_size));
         let spaced = letters != 0.0;
-        let shaped = self.shape_word(text, face, (size, upright), !spaced, &s.font_options);
+        let shaped = self.shape_word(text, face, (size, upright), !spaced, s);
         let base = out.width;
         if self.to == Some(true) && !out.glyphs.is_empty() {
             // Text that goes to the left continues there.
@@ -845,13 +992,14 @@ impl FontContext {
         face: FaceId,
         (size, upright): (f32, bool),
         ligatures: bool,
-        options: &FontOptions,
+        s: &TextStyle,
     ) -> Rc<ShapedText> {
-        let size = font_unit(size);
-        let features = features(options, ligatures);
+        let size = font_unit(size) * self.faces[face.0 as usize].scale;
+        let features = features(&s.font_options, &self.faces[face.0 as usize].of, ligatures, upright);
+        let language = language(s);
         let mut hash = DefaultHasher::new();
         features.iter().for_each(|f| (f.tag.0, f.value).hash(&mut hash));
-        (upright, self.to, self.around).hash(&mut hash);
+        (upright, self.to, self.around, &language).hash(&mut hash);
         let key = (face, size.to_bits(), hash.finish(), text.to_string());
         if let Some(s) = self.shaped.get(&key) {
             return s.clone();
@@ -873,6 +1021,9 @@ impl FontContext {
         }
         if upright {
             buf.set_direction(rustybuzz::Direction::TopToBottom);
+        }
+        if let Some(l) = language.and_then(|l| l.parse().ok()) {
+            buf.set_language(l);
         }
         let shaped = rustybuzz::shape(&l.face, &features, buf);
         let mut out = ShapedText::default();
@@ -921,9 +1072,12 @@ impl FontContext {
         if !l.face.is_color_glyph(id) {
             return None;
         }
-        let text = ttf_parser::RgbaColor::new(text.r, text.g, text.b, text.a);
-        let mut p = Layers { glyph: None, spaces: vec![[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]], out: Vec::new() };
-        l.face.paint_color_glyph(id, 0, text, &mut p)?;
+        let own = text;
+        let [r, g, b, a] = if l.numbered.is_some() { palette::TEXT } else { [text.r, text.g, text.b, text.a] };
+        let text = ttf_parser::RgbaColor::new(r, g, b, a);
+        let colors = l.numbered.as_ref().and(l.of.palette.as_ref()).map(|p| (&p[..], own));
+        let mut p = Layers { colors, glyph: None, spaces: vec![[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]], out: Vec::new() };
+        l.numbered.as_ref().unwrap_or(&l.face).paint_color_glyph(id, 0, text, &mut p)?;
         Some(p.out)
     }
 
@@ -932,15 +1086,15 @@ impl FontContext {
     pub fn outline(&self, face: FaceId, glyph: u16, size: f32, builder: &mut dyn OutlineBuilder) -> f32 {
         let l = &self.faces[face.0 as usize];
         let id = ttf_parser::GlyphId(glyph);
-        if !l.bold && !l.oblique {
+        if !l.of.bold && !l.of.oblique {
             l.face.outline_glyph(id, builder);
             return size / l.upem;
         }
         // Slanted by 20 degrees; thickened by drawing the outline twice.
-        let slant = if l.oblique { 0.36 } else { 0.0 };
-        let half = if l.bold { l.upem / 60.0 } else { 0.0 };
+        let slant = if l.of.oblique { 0.36 } else { 0.0 };
+        let half = if l.of.bold { l.upem / 60.0 } else { 0.0 };
         l.face.outline_glyph(id, &mut Altered { inner: builder, slant, dx: -half });
-        if l.bold {
+        if l.of.bold {
             l.face.outline_glyph(id, &mut Altered { inner: builder, slant, dx: half });
         }
         size / l.upem
@@ -955,30 +1109,35 @@ pub struct ColorLayer {
     pub transform: [f32; 6],
 }
 
-struct Layers {
+struct Layers<'a> {
+    /// The palette, if colours are numbers, and the colour of the text.
+    colors: Option<(&'a [[u8; 4]], Color)>,
     glyph: Option<(u16, [f32; 6])>,
     spaces: Vec<[f32; 6]>,
     out: Vec<ColorLayer>,
 }
 
-impl ttf_parser::colr::Painter<'_> for Layers {
+impl ttf_parser::colr::Painter<'_> for Layers<'_> {
     fn outline_glyph(&mut self, id: ttf_parser::GlyphId) {
         self.glyph = self.spaces.last().map(|&s| (id.0, s));
     }
     fn paint(&mut self, paint: ttf_parser::colr::Paint) {
         use ttf_parser::colr::Paint;
+        let real = |c: ttf_parser::RgbaColor| {
+            let c = [c.red, c.green, c.blue, c.alpha];
+            self.colors.map_or(c, |(p, text)| palette::real_color(c, p, text))
+        };
         let mean = |stops: &mut dyn Iterator<Item = ttf_parser::colr::ColorStop>| {
             let (mut sum, mut n) = ([0u32; 4], 0);
             for s in stops {
-                let c = s.color;
-                [c.red, c.green, c.blue, c.alpha].iter().zip(&mut sum).for_each(|(&v, t)| *t += v as u32);
+                real(s.color).iter().zip(&mut sum).for_each(|(&v, t)| *t += v as u32);
                 n += 1;
             }
             sum.map(|v| (v / n.max(1)) as u8)
         };
         // Gradients become their average.
         let [r, g, b, a] = match &paint {
-            Paint::Solid(c) => [c.red, c.green, c.blue, c.alpha],
+            Paint::Solid(c) => real(*c),
             Paint::LinearGradient(l) => mean(&mut l.stops(0, &[])),
             Paint::RadialGradient(l) => mean(&mut l.stops(0, &[])),
             Paint::SweepGradient(l) => mean(&mut l.stops(0, &[])),
@@ -1092,27 +1251,68 @@ fn variation_axes(data: &[u8], index: u32) -> Vec<Axis> {
     face.variation_axes().into_iter().map(|a| (a.tag.to_bytes(), a.min_value, a.max_value)).collect()
 }
 
-/// The OpenType features that differ from what shaping does by itself.
-fn features(o: &FontOptions, ligatures: bool) -> Vec<rustybuzz::Feature> {
+/// A size of a font as a part of the font size.
+fn measure(face: &ttf_parser::Face, metric: Metric) -> f32 {
+    let height = |c| Some(face.glyph_bounding_box(face.glyph_index(c)?)?.y_max);
+    let v = match metric {
+        Metric::Ex => face.x_height().filter(|h| *h > 0).or_else(|| height('x')).map(|h| h as f32),
+        Metric::Cap => face.capital_height().filter(|h| *h > 0).or_else(|| height('H')).map(|h| h as f32),
+        Metric::Ch => face.glyph_index('0').and_then(|g| face.glyph_hor_advance(g)).map(|h| h as f32),
+        Metric::IcWidth => face.glyph_index('\u{6c34}').and_then(|g| face.glyph_hor_advance(g)).map(|h| h as f32),
+        Metric::IcHeight => face.glyph_index('\u{6c34}').map(|g| face.glyph_ver_advance(g).map_or(face.units_per_em() as f32, |h| h as f32)),
+    };
+    v.unwrap_or(0.0) / face.units_per_em() as f32
+}
+
+/// Whether a character is to be a colourful picture (or not), if that is said
+/// somewhere. `after` is what follows it.
+fn presentation(c: char, after: &str, s: &TextStyle) -> Option<bool> {
+    use unicode_properties::{EmojiStatus, UnicodeEmoji};
+    match after.chars().next() {
+        Some('\u{fe0f}') => return Some(true),
+        Some('\u{fe0e}') => return Some(false),
+        _ => {}
+    }
+    let v = s.raw_value("font-variant-emoji")?;
+    if !c.is_emoji_char() || c.is_ascii() {
+        return None;
+    }
+    match &v[..] {
+        [t] if t.is_ident("emoji") => Some(true),
+        [t] if t.is_ident("text") => Some(false),
+        _ => Some(matches!(
+            c.emoji_status(),
+            EmojiStatus::EmojiPresentation | EmojiStatus::EmojiPresentationAndModifierBase | EmojiStatus::EmojiPresentationAndEmojiComponent
+                | EmojiStatus::EmojiPresentationAndModifierAndEmojiComponent
+        )),
+    }
+}
+
+/// The language that fonts may have special forms for.
+fn language(s: &TextStyle) -> Option<String> {
+    if let Some(Token::String(tag)) = s.raw_value("font-language-override").and_then(|v| v.first()) {
+        // Capitals matter, but the shaper would not mind.
+        let known = !tag.contains(|c: char| c.is_ascii_lowercase());
+        return Some(if known { format!("x-hbot{tag}") } else { "und".into() });
+    }
+    if s.language[0] == 0 { None } else { String::from_utf8(s.language.to_vec()).ok() }
+}
+
+/// The OpenType features that differ from what shaping does by itself. Later
+/// ones win over the same before.
+fn features(o: &FontOptions, of: &Instance, ligatures: bool, upright: bool) -> Vec<rustybuzz::Feature> {
     let feature = |tag: &[u8; 4], v| rustybuzz::Feature::new(ttf_parser::Tag::from_bytes(tag), v, ..);
-    let mut out = Vec::new();
-    if !ligatures || o.no_ligatures {
-        out.extend([feature(b"liga", 0), feature(b"clig", 0)]);
-    }
-    if o.no_ligatures {
-        out.push(feature(b"calt", 0));
-    }
-    if o.no_kerning {
-        out.push(feature(b"kern", 0));
+    let mut out: Vec<_> = of.features.iter().map(|(t, v)| feature(t, *v)).collect();
+    match o.kerning {
+        Kerning::Auto => {}
+        k => out.push(feature(if upright { b"vkrn" } else { b"kern" }, (k == Kerning::Normal) as u32)),
     }
     // Fonts without these features ignore them.
-    if o.small_caps != SmallCaps::None {
-        out.push(feature(b"smcp", 1));
+    out.extend(o.small_caps.features().iter().map(|t| feature(t, 1)));
+    out.extend(o.variants.iter().chain(&of.named).map(|(t, v)| feature(t, *v)));
+    if !ligatures {
+        out.extend([feature(b"liga", 0), feature(b"clig", 0)]);
     }
-    if o.small_caps == SmallCaps::All {
-        out.push(feature(b"c2sc", 1));
-    }
-    out.extend(o.variants.iter().map(|t| feature(t, 1)));
     out.extend(o.features.iter().map(|(t, v)| feature(t, *v)));
     out
 }
@@ -1180,23 +1380,6 @@ impl FontUnits for PageUnits<'_> {
     fn sizes(&self, s: &TextStyle) -> FontSizes {
         self.used.set(true);
         self.fonts.borrow_mut().unit_sizes(s)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::weight_distance;
-
-    #[test]
-    fn weight_matching() {
-        let best = |want, have: &[u16]| *have.iter().min_by_key(|w| weight_distance(want, (**w, **w))).unwrap();
-        assert_eq!(best(400, &[300, 500, 700]), 500);
-        assert_eq!(best(400, &[300, 700]), 300);
-        assert_eq!(best(500, &[400, 600]), 400);
-        assert_eq!(best(700, &[400, 600]), 600);
-        assert_eq!(best(600, &[400, 900]), 900);
-        assert_eq!(best(300, &[100, 400]), 100);
-        assert_eq!(weight_distance(650, (100, 900)), 0);
     }
 }
 

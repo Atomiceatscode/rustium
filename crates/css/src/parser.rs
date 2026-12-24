@@ -113,28 +113,7 @@ pub struct Import {
     pub before: Vec<LayerName>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum FontSource {
-    Url(Rc<str>),
-    /// The name of an installed font.
-    Local(Rc<str>),
-}
-
-/// An `@font-face` rule.
-#[derive(Clone, Debug, PartialEq)]
-pub struct FontFace {
-    /// Lowercased, for matching.
-    pub family: Rc<str>,
-    pub sources: Vec<FontSource>,
-    pub weight: (u16, u16),
-    pub italic: bool,
-    /// Code points covered; empty means all of them.
-    pub ranges: Vec<(u32, u32)>,
-    pub layer: Option<Rc<str>>,
-    /// Names and values as scripts see them, a line each.
-    pub text: Rc<str>,
-    pub media: Vec<Rc<[Token]>>,
-}
+pub use crate::fonts::{FontFace, FontSource};
 
 /// A `@keyframes` rule: declarations by position from 0 to 1.
 #[derive(Clone, Debug)]
@@ -165,6 +144,8 @@ pub struct Stylesheet {
     /// Layer names in order of first appearance.
     pub layers: Vec<LayerName>,
     pub fonts: Vec<FontFace>,
+    pub palettes: Vec<crate::fonts::PaletteRule>,
+    pub features: Vec<crate::fonts::FeatureRule>,
     pub keyframes: Vec<Keyframes>,
     pub properties: Vec<crate::register::PropertyRule>,
     pub counter_styles: Vec<crate::counter_style::CounterRule>,
@@ -177,10 +158,10 @@ pub struct Stylesheet {
 }
 
 #[derive(Clone, Default)]
-struct Context {
-    media: Vec<Rc<[Token]>>,
+pub(crate) struct Context {
+    pub(crate) media: Vec<Rc<[Token]>>,
     containers: Vec<crate::container::Queries>,
-    layer: Option<Rc<str>>,
+    pub(crate) layer: Option<Rc<str>>,
     parent: Option<Rc<[Selector]>>,
     scopes: Vec<Rc<Scope>>,
     starting: bool,
@@ -234,6 +215,8 @@ impl Stylesheet {
         if !media.is_empty() {
             s.rules.iter_mut().for_each(|r| r.media.insert(0, media.clone()));
             s.fonts.iter_mut().for_each(|f| f.media.insert(0, media.clone()));
+            s.palettes.iter_mut().for_each(|p| p.media.insert(0, media.clone()));
+            s.features.iter_mut().for_each(|f| f.media.insert(0, media.clone()));
             s.keyframes.iter_mut().for_each(|k| k.media.insert(0, media.clone()));
             s.properties.iter_mut().for_each(|p| p.media.insert(0, media.clone()));
             s.counter_styles.iter_mut().for_each(|c| c.media.insert(0, media.clone()));
@@ -245,6 +228,8 @@ impl Stylesheet {
             s.rules.iter_mut().for_each(|r| r.layer = Some(r.layer.as_ref().map_or(outer.clone(), inside)));
             let put = |l: &mut Option<Rc<str>>| *l = Some(l.as_ref().map_or(outer.clone(), inside));
             s.fonts.iter_mut().for_each(|f| put(&mut f.layer));
+            s.palettes.iter_mut().for_each(|p| put(&mut p.layer));
+            s.features.iter_mut().for_each(|f| put(&mut f.layer));
             s.keyframes.iter_mut().for_each(|k| put(&mut k.layer));
             s.properties.iter_mut().for_each(|p| put(&mut p.layer));
             s.counter_styles.iter_mut().for_each(|c| put(&mut c.layer));
@@ -326,7 +311,9 @@ impl Stylesheet {
             "namespace" if !has_block && early => {
                 self.namespaces.add(prelude);
             }
-            "font-face" if has_block => self.fonts.extend(font_face(body, ctx)),
+            "font-face" if has_block => self.fonts.extend(crate::fonts::font_face(body, ctx)),
+            "font-palette-values" if has_block => self.palettes.extend(crate::fonts::palette_rule(prelude, body, ctx)),
+            "font-feature-values" if has_block => self.features.extend(crate::fonts::feature_rule(prelude, body, ctx)),
             "keyframes" | "-webkit-keyframes" if has_block => {
                 if let [Token::Ident(n) | Token::String(n)] = prelude {
                     self.keyframes.push(Keyframes { name: n.clone(), frames: keyframes(body).into(), media: ctx.media.clone(), layer: ctx.layer.clone() });
@@ -478,124 +465,12 @@ fn keyframes(body: &[Token]) -> Vec<(f32, Rc<[Declaration]>)> {
     frames
 }
 
-fn font_face(body: &[Token], ctx: &Context) -> Option<FontFace> {
-    let mut f = FontFace {
-        family: "".into(),
-        sources: Vec::new(),
-        weight: (400, 400),
-        italic: false,
-        ranges: Vec::new(),
-        layer: ctx.layer.clone(),
-        text: "".into(),
-        media: ctx.media.clone(),
-    };
-    let mut text = String::new();
-    for d in declaration_list(body) {
-        let value = crate::cssom::serialize("", trim(&d.value)).replace('\n', " ");
-        text.extend([&*d.name, ":", &value, "\n"]);
-        let v: Vec<&Token> = d.value.iter().filter(|t| **t != Token::Whitespace).collect();
-        match &*d.name {
-            "font-family" => {
-                let words = v.iter().filter_map(|t| match t {
-                    Token::Ident(s) | Token::String(s) => Some(s.to_ascii_lowercase()),
-                    _ => None,
-                });
-                f.family = words.collect::<Vec<_>>().join(" ").into();
-            }
-            "font-weight" => {
-                let mut w = v.iter().filter_map(|t| match t {
-                    Token::Number(n) => Some(*n as u16),
-                    t if t.is_ident("bold") => Some(700),
-                    t if t.is_ident("normal") => Some(400),
-                    _ => None,
-                });
-                if let Some(a) = w.next() {
-                    let b = w.next().unwrap_or(a);
-                    f.weight = (a.min(b), a.max(b));
-                }
-            }
-            "font-style" => f.italic = v.first().is_some_and(|t| t.is_ident("italic") || t.is_ident("oblique")),
-            "unicode-range" => f.ranges = unicode_ranges(&d.value),
-            "src" => {
-                // A later `src` replaces an earlier one, unless nothing in it is usable.
-                let sources: Vec<FontSource> =
-                    selector::split_commas(&d.value).into_iter().filter_map(|p| font_source(trim(p))).collect();
-                if !sources.is_empty() {
-                    f.sources = sources;
-                }
-            }
-            _ => {}
-        }
-    }
-    f.text = text.into();
-    (!f.family.is_empty() && !f.sources.is_empty()).then_some(f)
-}
-
-fn font_source(t: &[Token]) -> Option<FontSource> {
-    let (source, used) = match t {
-        [Token::Url(u), ..] => (FontSource::Url(u.clone()), 1),
-        [Token::Function(f), ..] => {
-            let end = block_end(t, 0);
-            let words: Vec<String> = t[1..end.min(t.len())]
-                .iter()
-                .filter_map(|t| match t {
-                    Token::String(s) | Token::Ident(s) => Some(s.to_string()),
-                    _ => None,
-                })
-                .collect();
-            let v: Rc<str> = words.join(" ").into();
-            match &*f.to_ascii_lowercase() {
-                "url" => (FontSource::Url(v), end + 1),
-                "local" => (FontSource::Local(v), end + 1),
-                _ => return None,
-            }
-        }
-        _ => return None,
-    };
-    // Skip formats that cannot be decoded.
-    let mut rest = t.get(used..).unwrap_or(&[]).iter();
-    let known = |s: &str| {
-        let s = s.to_ascii_lowercase();
-        ["woff", "truetype", "opentype"].iter().any(|k| s.starts_with(k))
-    };
-    while let Some(t) = rest.next() {
-        if matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("format")) {
-            let format = rest.find_map(|t| match t {
-                Token::String(s) | Token::Ident(s) => Some(s),
-                _ => None,
-            })?;
-            return known(format).then_some(source);
-        }
-    }
-    let path = match &source {
-        FontSource::Url(u) => u.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase(),
-        FontSource::Local(_) => return Some(source),
-    };
-    (!path.ends_with(".eot") && !path.ends_with(".svg")).then_some(source)
-}
-
-/// Parses `unicode-range`, which the tokenizer leaves as raw identifiers.
-fn unicode_ranges(t: &[Token]) -> Vec<(u32, u32)> {
-    let hex = |s: &str| u32::from_str_radix(s.trim(), 16).ok();
-    t.iter()
-        .filter_map(|t| {
-            let Token::Ident(r) = t else { return None };
-            let r = r.strip_prefix(['u', 'U'])?.strip_prefix('+')?;
-            if r.contains('?') {
-                return Some((hex(&r.replace('?', "0"))?, hex(&r.replace('?', "f"))?));
-            }
-            let (a, b) = r.split_once('-').unwrap_or((r, r));
-            Some((hex(a)?, hex(b)?))
-        })
-        .collect()
-}
-
 /// Parses the contents of a `style` attribute.
 pub fn parse_declarations(css: &str) -> Vec<Declaration> {
     declaration_list(&tokenize(css))
 }
 
-fn declaration_list(t: &[Token]) -> Vec<Declaration> {
+pub(crate) fn declaration_list(t: &[Token]) -> Vec<Declaration> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < t.len() {
@@ -606,7 +481,24 @@ fn declaration_list(t: &[Token]) -> Vec<Declaration> {
     out
 }
 
+/// Declarations of descriptors, whose names can be those of properties with
+/// other values.
+pub(crate) fn descriptor_list(t: &[Token]) -> Vec<Declaration> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < t.len() {
+        let stop = find_top_level(t, i, |t| *t == Token::Semicolon);
+        out.extend(any_declaration(&t[i..stop]));
+        i = stop + 1;
+    }
+    out
+}
+
 fn declaration(t: &[Token]) -> Option<Declaration> {
+    any_declaration(t).filter(|d| !d.value.iter().any(|t| matches!(t, Token::BadUrl)))
+}
+
+fn any_declaration(t: &[Token]) -> Option<Declaration> {
     let t = trim(t);
     let Token::Ident(name) = t.first()? else { return None };
     let rest = trim(&t[1..]);
@@ -625,7 +517,7 @@ fn declaration(t: &[Token]) -> Option<Declaration> {
         }
     }
     let custom = name.starts_with("--");
-    if (value.is_empty() && !custom) || value.iter().any(|t| matches!(t, Token::BadString | Token::BadUrl)) {
+    if (value.is_empty() && !custom) || value.contains(&Token::BadString) {
         return None;
     }
     if !crate::substitute::is_sound(value) {
@@ -662,7 +554,7 @@ pub fn trim(mut t: &[Token]) -> &[Token] {
 }
 
 /// First index at or after `i` where `pred` holds outside any nested block.
-fn find_top_level(t: &[Token], i: usize, pred: impl Fn(&Token) -> bool) -> usize {
+pub(crate) fn find_top_level(t: &[Token], i: usize, pred: impl Fn(&Token) -> bool) -> usize {
     let mut j = i;
     while j < t.len() {
         if pred(&t[j]) {
@@ -715,7 +607,7 @@ mod tests {
              @keyframes spin{from{top:0}50%,60%{top:1px}to{top:2px}} u+a{x:y}",
         );
         let f = &s.fonts[0];
-        assert_eq!((&*f.family, f.weight), ("my font", (100, 900)));
+        assert_eq!((&*f.family, f.weight), ("my font", Some((100.0, 900.0))));
         assert_eq!(f.sources, [FontSource::Url("a.woff2".into()), FontSource::Local("Arial".into())]);
         assert_eq!(f.ranges, [(0, 0xff), (0x2e80, 0x2eff), (0x400, 0x4ff)]);
         assert_eq!(s.keyframes[0].frames.iter().map(|f| f.0).collect::<Vec<_>>(), [0.0, 0.5, 0.6, 1.0]);

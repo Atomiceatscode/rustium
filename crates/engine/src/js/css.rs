@@ -462,6 +462,8 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let b = Block::parse_for(&text(vm, args, 0)?, match arg(args, 2) {
                 Value::Num(1.0) => BlockOf::Page,
                 Value::Num(2.0) => BlockOf::PositionTry,
+                Value::Num(3.0) => BlockOf::FontFace,
+                Value::Num(4.0) => BlockOf::Palette,
                 _ => BlockOf::Style,
             });
             let s = Style(Of::Rule(RefCell::new(Rc::new(b)), arg(args, 1)));
@@ -512,12 +514,62 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             core.mark(Dirty::Layout);
             Ok(Value::Undefined)
         }),
-        M::Fn("facesFor", 4, |vm, _, args| {
-            let (families, weight) = (text(vm, args, 0)?, number(vm, args, 1)? as u16);
-            let (italic, t) = (vm.truthy(arg(args, 2)), text(vm, args, 3)?);
+        // The canonical text of a descriptor of `@font-face`, or nothing.
+        M::Fn("faceDescriptor", 2, |vm, _, args| {
+            let name = text(vm, args, 0)?;
+            let t = rustium_css::fonts::descriptor_tokens(&name, &text(vm, args, 1)?);
+            nullable_string(vm, rustium_css::fonts::face_descriptor(&name, &t).map(|d| d.1))
+        }),
+        // Whether each source of a face is an installed font, its address or name, and its hash.
+        M::Fn("fontSources", 1, |vm, _, args| {
+            let t = rustium_css::tokenizer::tokenize(&text(vm, args, 0)?);
+            let mut out = Vec::new();
+            for s in rustium_css::fonts::sources(&t) {
+                let (local, name) = match s {
+                    rustium_css::fonts::FontSource::Local(n) => (true, n),
+                    rustium_css::fonts::FontSource::Url(u) => (false, u),
+                    rustium_css::fonts::FontSource::Checked(u, c) => {
+                        out.extend([Value::Bool(false), string(vm, &*u)?, string(vm, &*c)?]);
+                        continue;
+                    }
+                };
+                out.extend([Value::Bool(local), string(vm, &*name)?, string(vm, "")?]);
+            }
+            Ok(Value::Obj(vm.new_array(out)))
+        }),
+        // The name of `@font-palette-values`.
+        M::Fn("paletteName", 1, |vm, _, args| {
+            let t = rustium_css::tokenizer::tokenize(&text(vm, args, 0)?);
+            nullable_string(vm, rustium_css::fonts::palette_name(&t).map(|n| n.to_string()))
+        }),
+        // The families of `@font-feature-values`.
+        M::Fn("featureFamilies", 1, |vm, _, args| {
+            let t = rustium_css::tokenizer::tokenize(&text(vm, args, 0)?);
+            nullable_string(vm, rustium_css::fonts::feature_families(&t))
+        }),
+        M::Fn("featureName", 1, |vm, _, args| {
+            let t = rustium_css::fonts::feature_name(&text(vm, args, 0)?);
+            string(vm, t)
+        }),
+        // `font-display`, then a kind, a name and numbers for every value.
+        M::Fn("featureValues", 1, |vm, _, args| {
+            let t = rustium_css::tokenizer::tokenize(&text(vm, args, 0)?);
+            let (display, values) = rustium_css::fonts::feature_values(&t);
+            let mut out = vec![string(vm, display)?];
+            for (kind, name, numbers) in values {
+                out.push(Value::Num(kind as f64));
+                out.push(string(vm, &*name)?);
+                out.push(Value::Obj(vm.new_array(numbers.into_iter().map(|n| Value::Num(n as f64)).collect())));
+            }
+            Ok(Value::Obj(vm.new_array(out)))
+        }),
+        M::Fn("facesFor", 3, |vm, _, args| {
+            let (families, style, t) = (text(vm, args, 0)?, text(vm, args, 1)?, text(vm, args, 2)?);
             let core = core(vm);
             core.restyle();
-            let list = core.web_fonts.matching(&families, weight, italic, &t);
+            let s = rustium_css::fonts::styled(&style);
+            let wish = rustium_layout::Wish { weight: s.font_weight, stretch: s.font_options.stretch, slant: s.slant() };
+            let list = core.web_fonts.matching(&families, &wish, &t);
             Ok(Value::Obj(vm.new_array(list.into_iter().map(|i| Value::Num(i as f64)).collect())))
         }),
         M::Fn("containerConditions", 1, |vm, _, args| {

@@ -6,14 +6,17 @@ use crate::parser::Declaration;
 use crate::properties::{apply, units_for, ApplyContext};
 use crate::style::{ComputedStyle, TextStyle};
 use crate::tokenizer::{tokenize, Token};
+use crate::fonts::Slant;
 use crate::values::{Color, Cursor, Cursor as Cur};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 /// Values by property. Few elements have more than a handful.
 pub type Raw = Rc<Vec<(&'static str, Rc<[Token]>)>>;
 
 const INHERITED: &[&str] = &[
-    "font-feature-settings", "font-style", "font-variant-alternates", "font-variant-east-asian",
+    "font-style", "font-variant-alternates", "font-variant-east-asian",
     "font-variant-ligatures", "font-variant-numeric", "font-variant-position",
     "caret-animation", "caret-color", "caret-shape", "clip-rule", "color-interpolation", "color-interpolation-filters",
     "color-rendering", "cursor", "dominant-baseline", "dynamic-range-limit", "empty-cells", "font-language-override",
@@ -51,6 +54,37 @@ impl TextStyle {
     /// initial one.
     pub fn raw_value(&self, name: &str) -> Option<&Rc<[Token]>> {
         find(&self.raw, name)
+    }
+}
+
+impl TextStyle {
+    /// A number for what is said about fonts without a field for it, 0 for nothing.
+    pub fn font_extras(&self) -> u64 {
+        const NAMES: [&str; 8] = [
+            "font-style", "font-size-adjust", "font-palette", "font-variant-alternates", "font-variant-emoji", "font-optical-sizing",
+            "font-synthesis-style", "font-synthesis-weight",
+        ];
+        let mut all = 0;
+        for (n, v) in self.raw.iter().filter(|r| NAMES.contains(&r.0)) {
+            let mut h = DefaultHasher::new();
+            (n, cssom::token_text(v)).hash(&mut h);
+            // The order in which they were set does not matter.
+            all ^= h.finish();
+        }
+        all
+    }
+    /// How the font should slant.
+    pub fn slant(&self) -> Slant {
+        if !self.italic {
+            return Slant::Oblique(0.0, 0.0);
+        }
+        let Some(v) = self.raw_value("font-style") else { return Slant::Italic };
+        let angle = v.iter().find_map(|t| if let Token::Dimension(d, _) = t { Some(*d) } else { None }).unwrap_or(14.0);
+        Slant::Oblique(angle, angle)
+    }
+    /// Whether a property without a field is a certain keyword.
+    pub fn raw_is(&self, name: &str, word: &str) -> bool {
+        self.raw_value(name).is_some_and(|v| matches!(&v[..], [t] if t.is_ident(word)))
     }
 }
 
@@ -144,7 +178,18 @@ pub fn store(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCont
         s.set_raw(i.name, if usual { None } else { Some(tokenize(&v).into()) });
         return Some(());
     }
-    let value = settle(s, i.name, value, ctx);
+    let mut value = settle(s, i.name, value, ctx);
+    if i.name == "font-size-adjust" && matches!(value.first(), Some(Token::Ident(k)) if k.eq_ignore_ascii_case("ex-height")) {
+        value = crate::parser::trim(&value[1..]).into();
+    }
+    if i.name == "font-palette" && value.len() > 1 {
+        let share = |t: &[Token]| {
+            let is_math = matches!(t, [Token::Function(f), ..] if crate::math::is_math(f));
+            is_math.then(|| Cur::new(t, Default::default()).lp()).flatten().map(|p| vec![Token::Percentage(p.resolve(100.0).clamp(0.0, 100.0))])
+        };
+        let all = shares(&value, &share);
+        value = crate::grammar::arrange("font-palette", &all)?.into_owned().into();
+    }
     let place = matches!(i.name, "object-position").then(|| {
         let mut c = Cur::new(&value, units_for(s, name, &value, ctx));
         crate::properties::position(&mut c).filter(|_| c.done())
@@ -156,6 +201,25 @@ pub fn store(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCont
     let initial = cssom::token_text(&value) == i.initial;
     s.set_raw(i.name, Some(value).filter(|_| !initial));
     Some(())
+}
+
+/// Replaces parts anywhere in a value.
+fn shares(value: &[Token], with: &dyn Fn(&[Token]) -> Option<Vec<Token>>) -> Vec<Token> {
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i < value.len() {
+        let end = if value[i].closer().is_some() { crate::parser::block_end(value, i) + 1 } else { i + 1 }.min(value.len());
+        match with(&value[i..end]) {
+            Some(t) => {
+                out.extend(t);
+                i = end;
+            }
+            None => {
+                out.push(value[i].clone());
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 /// Replaces the parts of a list, which can have `repeat()`.

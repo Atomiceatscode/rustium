@@ -311,13 +311,11 @@ fn set_font(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
         name.push_str("italic ");
     }
     match t.font_weight {
-        400 => {}
-        700 => name.push_str("bold "),
-        w => name.push_str(&format!("{w} ")),
+        400.0 => {}
+        700.0 => name.push_str("bold "),
+        w => name.push_str(&format!("{} ", cssom::num(w))),
     }
-    let quoted = |f: &Rc<str>| if f.contains(|c: char| !c.is_alphanumeric() && c != '-' && c != '_') { format!("\"{f}\"") } else { f.to_string() };
-    let families: Vec<String> = t.font_family.iter().map(quoted).collect();
-    name.push_str(&format!("{}px {}", cssom::num(t.font_size), families.join(", ")));
+    name.push_str(&format!("{}px {}", cssom::num(t.font_size), rustium_css::fonts::families_text(&t.font_family)));
     if let Some(f) = s.font.borrow_mut().last_mut() {
         *f = name.into();
     }

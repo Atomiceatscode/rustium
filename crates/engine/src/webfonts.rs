@@ -3,7 +3,7 @@
 use rustium_css::parser::{FontFace, FontSource};
 use rustium_css::{media, PseudoElement, QuickMap, StyleTree, Stylesheet, Viewport};
 use rustium_dom::{Document, NodeData, NodeId};
-use rustium_layout::{face_distance, FontContext, WebFont, WebFontSource};
+use rustium_layout::{face_distance, FontContext, FontNames, Offer, WebFont, WebFontSource, Wish};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,6 +20,7 @@ pub struct PageFonts {
     files: HashMap<String, State>,
     /// What layout uses, and a number that changes along with it.
     active: Vec<Rc<WebFont>>,
+    names: Rc<FontNames>,
     version: u64,
     stale: bool,
 }
@@ -27,6 +28,10 @@ pub struct PageFonts {
 struct Rule {
     face: FontFace,
     needed: bool,
+}
+
+fn offer(f: &FontFace) -> Offer {
+    Offer { weight: f.weight, stretch: f.stretch, slant: f.slant }
 }
 
 /// What a rule can be drawn with right now.
@@ -44,6 +49,13 @@ impl PageFonts {
             .into_iter()
             .filter(|f| f.media.iter().all(|m| media::matches(m, viewport)));
         self.rules = active.map(|f| Rule { face: f.clone(), needed: false }).collect();
+        let holds = |m: &[Rc<[rustium_css::tokenizer::Token]>]| m.iter().all(|m| media::matches(m, viewport));
+        let palettes = rustium_css::cascade::by_layer(sheets, viewport, |s| &s.palettes, |p| &p.layer);
+        let features = rustium_css::cascade::by_layer(sheets, viewport, |s| &s.features, |f| &f.layer);
+        self.names = Rc::new(FontNames {
+            palettes: palettes.into_iter().filter(|p| holds(&p.media)).cloned().collect(),
+            features: features.into_iter().filter(|f| holds(&f.media)).cloned().collect(),
+        });
         self.stale = true;
     }
 
@@ -54,7 +66,7 @@ impl PageFonts {
             return;
         }
         let families: HashSet<Rc<str>> = self.rules.iter().map(|r| r.face.family.clone()).collect();
-        let mut uses: HashSet<(Rc<str>, u16, bool)> = HashSet::new();
+        let mut uses: Vec<(Rc<str>, Wish)> = Vec::new();
         let mut seen: HashSet<*const rustium_css::style::TextStyle> = HashSet::new();
         let mut chars: QuickMap<u32, ()> = (0x20..0x7f).map(|c| (c, ())).collect();
         let add = |chars: &mut QuickMap<u32, ()>, t: &str| {
@@ -76,17 +88,18 @@ impl PageFonts {
                     }
                 }
                 if seen.insert(Rc::as_ptr(&s.text)) {
-                    for f in s.text.font_family.iter() {
-                        let f: Rc<str> = f.to_ascii_lowercase().into();
-                        if families.contains(&f) {
-                            uses.insert((f, s.text.font_weight, s.text.italic));
+                    let wish = Wish { weight: s.text.font_weight, stretch: s.text.font_options.stretch, slant: s.text.slant() };
+                    for f in s.text.font_family.iter().filter(|f| !rustium_css::fonts::is_generic(f)) {
+                        let f: Rc<str> = rustium_css::fonts::bare(f).to_ascii_lowercase().into();
+                        if families.contains(&f) && !uses.iter().any(|u| u.0 == f && u.1 == wish) {
+                            uses.push((f, wish));
                         }
                     }
                 }
             }
         }
-        for (family, weight, italic) in uses {
-            let score = |r: &Rule| face_distance((weight, italic), (r.face.weight, r.face.italic));
+        for (family, wish) in uses {
+            let score = |r: &Rule| face_distance(&wish, &offer(&r.face));
             let of_family = |r: &&mut Rule| r.face.family == family;
             let Some(best) = self.rules.iter().filter(|r| r.face.family == family).map(score).min() else { continue };
             for r in self.rules.iter_mut().filter(of_family).filter(|r| score(r) == best) {
@@ -120,11 +133,11 @@ impl PageFonts {
         }
     }
     /// The faces that would draw some text: of every family the closest ones.
-    pub fn matching(&self, families: &str, weight: u16, italic: bool, text: &str) -> Vec<usize> {
+    pub fn matching(&self, families: &str, wish: &Wish, text: &str) -> Vec<usize> {
         let mut out = Vec::new();
         for family in families.split('\n').map(str::to_ascii_lowercase) {
             let of_family = || self.rules.iter().enumerate().filter(|(_, r)| *r.face.family == *family);
-            let score = |r: &Rule| face_distance((weight, italic), (r.face.weight, r.face.italic));
+            let score = |r: &Rule| face_distance(wish, &offer(&r.face));
             let Some(best) = of_family().map(|(_, r)| score(r)).min() else { continue };
             let covers = |r: &Rule| {
                 let within = |c: char| r.face.ranges.iter().any(|&(a, b)| (a..=b).contains(&(c as u32)));
@@ -159,9 +172,10 @@ impl PageFonts {
             match s {
                 FontSource::Local(name) if installed.has_local(name) => return Choice::Local(name),
                 FontSource::Local(_) => {}
-                FontSource::Url(u) => match self.files.get(&**u) {
+                FontSource::Url(u) | FontSource::Checked(u, _) => match self.files.get(&**u) {
                     None => return Choice::Request(u),
                     Some(State::Loading) => return Choice::Wait,
+                    Some(State::Loaded(d)) if matches!(s, FontSource::Checked(_, c) if !crate::policy::is_intact(c, d)) => {}
                     Some(State::Loaded(d)) => return Choice::File(u, d),
                     Some(State::Failed) => {}
                 },
@@ -192,17 +206,17 @@ impl PageFonts {
                 };
                 active.push(Rc::new(WebFont {
                     family: face.family.clone(),
-                    weight: face.weight,
-                    italic: face.italic,
+                    offer: offer(face),
+                    look: face.look.clone(),
                     ranges: face.ranges.clone().into(),
                     source,
                 }));
             }
-            if !(active.is_empty() && self.active.is_empty()) {
+            if !(active.is_empty() && self.active.is_empty() && self.names.is_empty()) || self.version > 0 {
                 self.version = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             self.active = active;
         }
-        fonts.set_web_fonts(self.version, &self.active);
+        fonts.set_web_fonts(self.version, &self.active, &self.names);
     }
 }

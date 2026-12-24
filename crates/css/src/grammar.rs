@@ -514,7 +514,7 @@ fn arranged(n: &Node, t: &[Token], inside: bool) -> Option<Vec<Token>> {
     Some(out)
 }
 
-/// Gives both parts of `palette-mix()` a percentage unless they are halves.
+/// Gives every part of `palette-mix()` a percentage unless all are the same.
 /// `None` if they have wrong ones.
 fn tidy_palettes(t: &mut Vec<Token>) -> Option<()> {
     let mut i = 0;
@@ -522,28 +522,91 @@ fn tidy_palettes(t: &mut Vec<Token>) -> Option<()> {
         i = k + 1;
         let end = block_end(t, k);
         let mut parts = crate::selector::split_commas(&t[i..end]);
-        let space = (parts.len() == 3).then(|| [parts.remove(0), &[Token::Comma, Token::Whitespace]].concat());
+        let space = parts[0].first().is_some_and(|t| t.is_ident("in")).then(|| [parts.remove(0), &[Token::Comma, Token::Whitespace]].concat());
         let share = |t: &[Token]| if let Some(Token::Percentage(p)) = trim(t).last() { Some(*p) } else { None };
-        let given = [share(parts[0]), share(parts[1])];
-        if given.iter().flatten().any(|p| *p > 100.0) || given == [Some(0.0); 2] {
+        let given: Vec<Option<f32>> = parts.iter().map(|p| share(p)).collect();
+        if given.iter().flatten().any(|p| *p > 100.0) {
             return None;
         }
-        let a = given[0].unwrap_or_else(|| given[1].map_or(50.0, |b| 100.0 - b));
-        let b = given[1].unwrap_or(100.0 - a);
-        let one = |t: &[Token], p: f32| {
-            let mut t = trim(t).to_vec();
-            if let Some(Token::Percentage(_)) = t.last() {
-                t.truncate(t.len() - 2);
+        // It is not known yet what others come to.
+        let is_known = |p: &&[Token]| trim(p).last() != Some(&Token::CloseParen) || matches!(trim(p).first(), Some(Token::Function(_))) && block_end(trim(p), 0) + 1 == trim(p).len();
+        if !parts.iter().all(is_known) {
+            continue;
+        }
+        let sum: f32 = given.iter().flatten().sum();
+        let missing = given.iter().filter(|p| p.is_none()).count();
+        let each = (100.0 - sum).max(0.0) / missing.max(1) as f32;
+        let all: Vec<f32> = given.iter().map(|p| p.unwrap_or(each)).collect();
+        let same = all.iter().all(|p| (p - 100.0 / all.len() as f32).abs() < 1e-3);
+        let mut new = space.unwrap_or_default();
+        for (n, (p, share)) in parts.iter().zip(all).enumerate() {
+            let mut p = trim(p).to_vec();
+            if given[n].is_some() {
+                p.truncate(p.len() - 2);
             }
-            if (a, b) != (50.0, 50.0) {
-                t.extend([Token::Whitespace, Token::Percentage(p)]);
+            if n > 0 {
+                new.extend([Token::Comma, Token::Whitespace]);
             }
-            t
-        };
-        let new = [space.unwrap_or_default(), one(parts[0], a), vec![Token::Comma, Token::Whitespace], one(parts[1], b)].concat();
+            new.extend(p);
+            if !same {
+                new.extend([Token::Whitespace, Token::Percentage(share)]);
+            }
+        }
         t.splice(i..end, new);
     }
     Some(())
+}
+
+/// The tokens that are not inside functions.
+fn plain_ones(t: &[Token]) -> impl Iterator<Item = &Token> {
+    let mut depth = 0;
+    t.iter().filter(move |t| {
+        if t.closer().is_some() {
+            depth += 1;
+        } else if matches!(t, Token::CloseParen) {
+            depth -= 1;
+        }
+        depth == 0
+    })
+}
+
+/// The rest of the rules for properties and descriptors of fonts.
+fn tidy_font(name: &str, mut t: Vec<Token>) -> Option<Vec<Token>> {
+    match name {
+        // What calculations give is brought into the range later.
+        "font-weight" if plain_ones(&t).any(|t| matches!(t, Token::Number(n) if !(1.0..=1000.0).contains(n))) => return None,
+        "font-style" => {
+            for k in plain_ones(&t) {
+                if let Token::Dimension(..) = k {
+                    let angle = Cur::new(std::slice::from_ref(k), Units::default()).angle()?;
+                    if !(-90.0..=90.0).contains(&angle) {
+                        return None;
+                    }
+                    if angle == 0.0 && t.len() == 3 {
+                        return Some(vec![Token::Ident("normal".into())]);
+                    }
+                }
+            }
+        }
+        "font-feature-settings" | "font-variation-settings" => {
+            let sound = |s: &str| s.len() == 4 && s.bytes().all(|b| (0x20..0x7f).contains(&b));
+            if t.iter().any(|t| matches!(t, Token::String(s) if !sound(s))) {
+                return None;
+            }
+            t.iter_mut().filter(|t| t.is_ident("off")).for_each(|t| *t = Token::Number(0.0));
+        }
+        "font-language-override" => {
+            if let [Token::String(s)] = &mut t[..] {
+                if s.trim_end().is_empty() || s.len() > 4 || !s.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+                    return None;
+                }
+                *s = s.trim_end().into();
+            }
+        }
+        "font-palette" => tidy_palettes(&mut t)?,
+        _ => {}
+    }
+    Some(t)
 }
 
 /// What the notation cannot say.
@@ -589,18 +652,27 @@ pub fn arrange<'a>(name: &str, value: &'a [Token]) -> Option<Cow<'a, [Token]>> {
     if matches!(name, "mask" | "-webkit-mask") {
         return crate::cssom::mask(value).map(|v| crate::tokenizer::tokenize(&v).into());
     }
-    match table().get(name).or_else(|| table().get(crate::cssom::canonical(name))) {
+    let name = if table().contains_key(name) { name } else { crate::cssom::canonical(name) };
+    if name == "font-family" && crate::fonts::families(value).is_none() {
+        return None;
+    }
+    match table().get(name) {
         Some(n) => arranged(n, value, false).and_then(|mut v| {
             if name.contains("rule") && crate::cssom::commas(value).into_iter().filter(|t| matches!(crate::parser::trim(t), [Token::Function(_), Token::Ident(k), ..] if k.eq_ignore_ascii_case("auto"))).count() > 1 {
                 return None;
             }
-            if name == "font-palette" {
-                tidy_palettes(&mut v)?;
+            if name.starts_with("font-") {
+                v = tidy_font(name, v)?;
             }
             Some(tidy(name, v).into())
         }),
         None => Some(value.into()),
     }
+}
+
+/// The same for a value of a descriptor, whose entry in the table is `key`.
+pub fn arrange_as(name: &str, key: &str, value: &[Token]) -> Option<Vec<Token>> {
+    tidy_font(name, arranged(table().get(key)?, value, false)?)
 }
 
 #[cfg(test)]

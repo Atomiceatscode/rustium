@@ -363,6 +363,9 @@ pub enum BlockOf {
     Style,
     Page,
     PositionTry,
+    FontFace,
+    /// `@font-palette-values`.
+    Palette,
 }
 
 /// A CSS declaration block.
@@ -378,7 +381,9 @@ impl Block {
     }
     pub fn parse_for(text: &str, of: BlockOf) -> Block {
         let mut b = Block { of, ..Default::default() };
-        for d in parse_declarations(text) {
+        let descriptors = matches!(of, BlockOf::FontFace | BlockOf::Palette);
+        let all = if descriptors { crate::parser::descriptor_list(&tokenize(text)) } else { parse_declarations(text) };
+        for d in all {
             b.put(&d.name, &d.value, d.important, true);
         }
         b
@@ -386,6 +391,9 @@ impl Block {
 
     /// Sets a property from text. Returns false if that changes nothing.
     pub fn set(&mut self, name: &str, value: &str, important: bool) -> bool {
+        if matches!(self.of, BlockOf::FontFace | BlockOf::Palette) {
+            return !important && self.put(name, &crate::fonts::descriptor_tokens(name, value), false, false);
+        }
         let tokens = tokenize(value);
         let tokens = trim(&tokens);
         if self.of == BlockOf::PositionTry && !crate::tries::allows(name) {
@@ -401,6 +409,10 @@ impl Block {
     }
 
     fn put(&mut self, name: &str, value: &[Token], important: bool, last_wins: bool) -> bool {
+        if matches!(self.of, BlockOf::FontFace | BlockOf::Palette) {
+            let of = if self.of == BlockOf::FontFace { crate::fonts::face_descriptor } else { crate::fonts::palette_descriptor };
+            return !important && of(name, value).is_some_and(|(n, v)| self.store(n, v, false, last_wins));
+        }
         if self.of == BlockOf::PositionTry && (important || !crate::tries::allows(name)) {
             return false;
         }
@@ -1227,8 +1239,41 @@ pub(crate) fn mask(value: &[Token]) -> Option<String> {
     commas(value).into_iter().map(|t| Some(mask_text(&mask_layer(t)?))).collect::<Option<Vec<_>>>().map(|l| l.join(", "))
 }
 
+/// The value that `font` gives a longhand it does not mention.
+fn plain_font(longhand: &str) -> &'static str {
+    match longhand {
+        "font-weight" | "font-width" | "line-height" => "normal",
+        l => info(l).map_or("initial", |i| &i.initial),
+    }
+}
+/// The keyword for a width, or nothing if it has none.
+fn width_word(v: &str) -> Option<&'static str> {
+    let t = tokenize(v);
+    let mut c = Cur::new(&t, Units::default());
+    let n = c.lp().map(|l| l.resolve(100.0));
+    crate::fonts::WIDTHS.iter().find(|w| w.0 == v || Some(w.1) == n).map(|w| w.0)
+}
+/// Puts `font` together, unless something is not as it would make it.
+fn whole_font(value: &dyn Fn(&str) -> String, longhands: &[&str]) -> Option<String> {
+    let said = ["font-style", "font-variant-caps", "font-weight", "font-width", "font-size", "line-height", "font-family"];
+    if longhands.iter().any(|l| if said.contains(l) { value(l) == "initial" } else { value(l) != plain_font(l) }) {
+        return None;
+    }
+    let caps = value("font-variant-caps");
+    let width = value("font-width");
+    if !matches!(&*caps, "normal" | "small-caps") {
+        return None;
+    }
+    let mut out = [value("font-style"), caps, value("font-weight"), width_word(&width)?.to_string()].to_vec();
+    out.retain(|v| v != "normal");
+    let line = value("line-height");
+    out.push(value("font-size") + &if line == "normal" { String::new() } else { format!(" / {line}") });
+    out.push(value("font-family"));
+    Some(out.join(" "))
+}
+
 fn expand_font(i: &'static Info, value: &[Token], w: &[&[Token]]) -> Vec<(&'static str, String)> {
-    let mut out: Vec<(&'static str, String)> = i.longhands.iter().map(|l| (*l, "initial".to_string())).collect();
+    let mut out: Vec<(&'static str, String)> = i.longhands.iter().map(|l| (*l, plain_font(l).to_string())).collect();
     let mut set = |name: &str, v: String| {
         if let Some(o) = out.iter_mut().find(|o| o.0 == name) {
             o.1 = v;
@@ -1239,11 +1284,16 @@ fn expand_font(i: &'static Info, value: &[Token], w: &[&[Token]]) -> Vec<(&'stat
         let id = ident(w[k]);
         match id.as_str() {
             "normal" => {}
+            "oblique" if matches!(w.get(k + 1), Some([Token::Dimension(_, u), ..]) if ["deg", "grad", "rad", "turn"].iter().any(|a| u.eq_ignore_ascii_case(a))) => {
+                k += 1;
+                let whole = [&[Token::Ident("oblique".into()), Token::Whitespace], w[k]].concat();
+                set("font-style", serialize("", &crate::grammar::arrange("font-style", &whole).unwrap_or(whole[..].into())));
+            }
             "italic" | "oblique" => set("font-style", id),
             "small-caps" => set("font-variant-caps", id),
             "bold" | "bolder" | "lighter" => set("font-weight", id),
-            _ if id.contains("condensed") || id.contains("expanded") => set("font-stretch", id),
-            _ if matches!(w[k], [Token::Number(_)]) => set("font-weight", serialize("font-weight", w[k])),
+            _ if id.contains("condensed") || id.contains("expanded") => set("font-width", id),
+            _ if matches!(w[k], [Token::Number(_)]) || crate::math::gives(w[k], "") => set("font-weight", serialize("font-weight", w[k])),
             _ => break,
         }
         k += 1;
@@ -1281,9 +1331,6 @@ pub fn compose(name: &str, longhands: &[&str], v: &[&str]) -> String {
         return "initial".into();
     }
     let value = |l: &str| longhands.iter().position(|x| *x == l).map_or("", |i| v[i]);
-    let parts = |names: &[&str]| -> String {
-        names.iter().map(|n| value(n)).filter(|s| !s.is_empty() && *s != "initial").collect::<Vec<_>>().join(" ")
-    };
     match name {
         "margin" | "padding" | "inset" | "border-width" | "border-style" | "border-color" | "scroll-margin"
         | "scroll-padding" => four(v),
@@ -1352,12 +1399,7 @@ pub fn compose(name: &str, longhands: &[&str], v: &[&str]) -> String {
             out.join(", ")
         }
         "font" => {
-            let mut s = parts(&["font-style", "font-variant-caps", "font-weight", "font-stretch", "font-size"]);
-            let lh = value("line-height");
-            if !matches!(lh, "initial" | "normal") {
-                s += &format!(" / {lh}");
-            }
-            format!("{s} {}", value("font-family"))
+            whole_font(&|l| value(l).to_string(), longhands).unwrap_or_default()
         }
         "transition" | "animation" => {
             let columns: Vec<Vec<&str>> = v.iter().map(|x| split_top(x)).collect();
@@ -1677,6 +1719,11 @@ pub fn serialize(name: &str, value: &[Token]) -> String {
             return v;
         }
     }
+    if name == "font-family" && !is_wide(value) {
+        if let Some(l) = crate::fonts::families(value) {
+            return crate::fonts::families_text(&l);
+        }
+    }
     if name == "opacity" || name.ends_with("-opacity") || name == "shape-image-threshold" {
         if let Some(v) = crate::color::alpha_text(trim(value)) {
             return v;
@@ -1714,7 +1761,7 @@ fn text(t: &[Token], lengths: bool, lower: bool, raw: bool) -> String {
     let mut out = String::new();
     let mut depth: Vec<String> = Vec::new();
     let mut i = 0;
-    let case = |s: &str| if lower { s.to_ascii_lowercase() } else { s.to_string() };
+    let case = |s: &str| if lower && !s.starts_with("--") { s.to_ascii_lowercase() } else { s.to_string() };
     while i < t.len() {
         let in_math = depth.last().is_some_and(|f| matches!(f.as_str(), "calc" | "min" | "max" | "clamp" | "" ));
         match &t[i] {
@@ -1908,6 +1955,10 @@ fn counters(l: &[(std::rc::Rc<str>, i32)]) -> String {
         return "none".into();
     }
     l.iter().map(|(n, v)| format!("{n} {v}")).collect::<Vec<_>>().join(" ")
+}
+/// The settings of a font by tag.
+fn settings<T>(l: &[([u8; 4], T)], value: impl Fn(&T) -> String) -> String {
+    list(l, "normal", |(tag, v)| quoted(&String::from_utf8_lossy(tag)) + &value(v))
 }
 fn svg_paint(p: &SvgPaint, current: Color) -> String {
     match p {
@@ -2166,28 +2217,17 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
         "row-gap" => if s.row_gap.is_normal_gap() { "normal".into() } else { lp(&s.row_gap) },
         "column-gap" => if s.column_gap.is_normal_gap() { "normal".into() } else { lp(&s.column_gap) },
         "font-family" => {
-            let one = |f: &std::rc::Rc<str>| {
-                let generic = ["serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "math", "emoji"];
-                let plain = generic.contains(&&**f)
-                    || f.starts_with("ui-")
-                    || f.starts_with('-')
-                    || (!f.is_empty() && f.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') && !f.starts_with(|c: char| c.is_ascii_digit()));
-                if plain { f.to_string() } else { quoted(f) }
-            };
-            t.font_family.iter().map(one).collect::<Vec<_>>().join(", ")
+            crate::fonts::families_text(&t.font_family)
         }
         "font-size" => px(t.font_size),
-        "font-weight" => t.font_weight.to_string(),
+        "font-weight" => num(t.font_weight),
         "font-style" if s.raw("font-style").is_some() => s.raw("font-style").map(|v| token_text(v)).unwrap_or_default(),
         "font-style" => if t.italic { "italic" } else { "normal" }.into(),
-        "font-stretch" => num(t.font_options.stretch) + "%",
-        "font-variant-caps" => match t.font_options.small_caps {
-            SmallCaps::None => "normal",
-            SmallCaps::Lower => "small-caps",
-            SmallCaps::All => "all-small-caps",
-        }
-        .into(),
-        "font-kerning" => if t.font_options.no_kerning { "none" } else { "auto" }.into(),
+        "font-width" => num(t.font_options.stretch) + "%",
+        "font-variant-caps" => t.font_options.small_caps.keyword().into(),
+        "font-feature-settings" => settings(&t.font_options.features, |v| if *v == 1 { String::new() } else { format!(" {v}") }),
+        "font-variation-settings" => settings(&t.font_options.variations, |v| format!(" {}", num(*v))),
+        "font-kerning" => t.font_options.kerning.keyword().into(),
         "line-height" => match t.line_height {
             LineHeight::Normal => "normal".into(),
             LineHeight::Number(n) => px(n * t.font_size),
@@ -2201,6 +2241,7 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
         "text-wrap-mode" => if t.white_space.parts().1 { "nowrap" } else { "wrap" }.into(),
         "text-wrap-style" => t.wrap_style.keyword().into(),
         "overflow-wrap" => t.overflow_wrap.keyword().into(),
+        "line-break" => t.line_break.keyword().into(),
         "word-break" => t.word_break.keyword().into(),
         "hyphens" => t.hyphens.keyword().into(),
         "tab-size" => if t.tab_size.1 { px(t.tab_size.0) } else { num(t.tab_size.0) },
@@ -2248,17 +2289,8 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
                 "outline" | "border" => compose(name, &i.longhands, &refs),
                 "font" => {
                     let get = |l: &str| i.longhands.iter().position(|x| *x == l).map_or("", |k| refs[k]);
-                    let mut o: Vec<String> = Vec::new();
-                    for l in ["font-style", "font-variant-caps"] {
-                        o.extend((get(l) != "normal").then(|| get(l).to_string()));
-                    }
-                    o.extend((get("font-weight") != "400").then(|| get("font-weight").to_string()));
-                    let lh = get("line-height");
-                    let widths = [("50%", "ultra-condensed"), ("62.5%", "extra-condensed"), ("75%", "condensed"), ("87.5%", "semi-condensed"), ("112.5%", "semi-expanded"), ("125%", "expanded"), ("150%", "extra-expanded"), ("200%", "ultra-expanded")];
-                    o.extend(widths.iter().find(|w| w.0 == get("font-stretch")).map(|w| w.1.to_string()));
-                    o.push(get("font-size").to_string() + &if lh == "normal" { String::new() } else { format!(" / {lh}") });
-                    o.push(get("font-family").to_string());
-                    o.join(" ")
+                    let get = |l: &str| if l == "font-weight" && get(l) == "400" { "normal".into() } else { get(l).to_string() };
+                    whole_font(&get, &i.longhands).unwrap_or_default()
                 }
                 _ => compose(name, &i.longhands, &refs),
             };

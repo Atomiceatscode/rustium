@@ -9,6 +9,7 @@ pub mod color;
 pub mod counter_style;
 mod fast;
 pub mod flow;
+pub mod fonts;
 pub mod gradient;
 mod grammar;
 pub mod grid;

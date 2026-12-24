@@ -716,15 +716,82 @@ class CSSImportRule extends CSSRule {
   get cssText() { const m = this.#media.mediaText; return `@import url(${N.quoted(this.#href)})${this.#layer === null ? '' : this.#layer ? ` layer(${this.#layer})` : ' layer'}${this.#supports === null ? '' : ` supports(${this.#supports})`}${m ? ` ${m}` : ''};`; }
 }
 expose('CSSImportRule', CSSImportRule);
+const block = (d) => `{ ${d}${d ? ' ' : ''}}`;
+class CSSFontFaceDescriptors extends CSSStyleDeclaration { constructor(key) { if (key !== SECRET) throw new TypeError('Illegal constructor'); } }
+for (const name of ['src', 'font-family', 'font-style', 'font-weight', 'font-stretch', 'font-width', 'size-adjust', 'unicode-range', 'font-feature-settings', 'font-variation-settings', 'font-display', 'font-language-override', 'ascent-override', 'descent-override', 'line-gap-override']) {
+  for (const k of new Set([name, name.replace(/-(.)/g, (m, c) => c.toUpperCase())])) {
+    extend(CSSFontFaceDescriptors.prototype, { get [k]() { return this.getPropertyValue(name); }, set [k](v) { this.setProperty(name, v); } });
+  }
+}
+expose('CSSFontFaceDescriptors', CSSFontFaceDescriptors);
 class CSSFontFaceRule extends CSSRule {
-  #body; #style;
-  constructor(key, sheet, parent, body) { super(key, sheet, parent); this.#body = strip(body); this.#style = N.newStyle(body, () => {}); }
-  get type() { return 5; }
-  get style() { return this.#style; }
-  get cssText() { return `@font-face { ${this.#body} }`; }
+  #style;
+  constructor(key, sheet, parent, body) {
+    super(key, sheet, parent);
+    this.#style = Object.setPrototypeOf(N.newStyle(body, () => touch(this), 3), CSSFontFaceDescriptors.prototype);
+  }
+  get type() { this.#style; return 5; }
+  get style() { return this.#style; } set style(v) { this.#style.cssText = v; }
+  get cssText() { return `@font-face ${block(this.#style.cssText)}`; }
 }
 expose('CSSFontFaceRule', CSSFontFaceRule);
-const block = (d) => `{ ${d}${d ? ' ' : ''}}`;
+class CSSFontPaletteValuesRule extends CSSRule {
+  #name; #style;
+  constructor(key, sheet, parent, name, body) { super(key, sheet, parent); this.#name = name; this.#style = N.newStyle(body, () => {}, 4); }
+  get name() { return this.#name; }
+  get fontFamily() { return this.#style.getPropertyValue('font-family'); }
+  get basePalette() { return this.#style.getPropertyValue('base-palette'); }
+  get overrideColors() { return this.#style.getPropertyValue('override-colors'); }
+  get cssText() { return `@font-palette-values ${N.escapeCss(this.#name)} ${block(this.#style.cssText)}`; }
+}
+expose('CSSFontPaletteValuesRule', CSSFontPaletteValuesRule);
+let featureMap;
+class CSSFontFeatureValuesMap {
+  #values = new Map(); #most; #changed;
+  static { featureMap = (most, changed) => { const m = new CSSFontFeatureValuesMap(SECRET); m.#most = most; m.#changed = changed; return m; }; }
+  constructor(key) { if (key !== SECRET) throw new TypeError('Illegal constructor'); }
+  get size() { return this.#values.size; }
+  get(name) { need(arguments, 1, 'get', 'CSSFontFeatureValuesMap'); return this.#values.get(`${name}`)?.slice(); }
+  has(name) { need(arguments, 1, 'has', 'CSSFontFeatureValuesMap'); return this.#values.has(`${name}`); }
+  set(name, values) {
+    need(arguments, 2, 'set', 'CSSFontFeatureValuesMap');
+    const l = values !== null && typeof values === 'object' ? sequence(values).map((v) => v >>> 0) : [values >>> 0];
+    if (!l.length || l.length > this.#most) throw error('InvalidAccessError', `Failed to execute 'set' on 'CSSFontFeatureValuesMap': ${l.length} values were provided.`);
+    this.#values.set(`${name}`, l); this.#changed();
+    return this;
+  }
+  delete(name) { need(arguments, 1, 'delete', 'CSSFontFeatureValuesMap'); const r = this.#values.delete(`${name}`); if (r) this.#changed(); return r; }
+  clear() { if (this.#values.size) { this.#values.clear(); this.#changed(); } }
+  forEach(f, self) { for (const [k, v] of this.#values) Reflect.apply(f, self, [v.slice(), k, this]); }
+  keys() { return this.#values.keys(); } values() { return this.#values.values(); } entries() { return this.#values.entries(); }
+}
+hide(CSSFontFeatureValuesMap.prototype, Symbol.iterator, CSSFontFeatureValuesMap.prototype.entries);
+expose('CSSFontFeatureValuesMap', CSSFontFeatureValuesMap);
+const FEATURE_KINDS = [['swash', 1], ['stylistic', 1], ['ornaments', 1], ['annotation', 1], ['character-variant', 2], ['styleset', Infinity], ['historical-forms', 1]];
+class CSSFontFeatureValuesRule extends CSSRule {
+  #families; #display; #maps;
+  constructor(key, sheet, parent, families, body) {
+    super(key, sheet, parent);
+    const [display, ...values] = N.featureValues(body);
+    let ready = false;
+    this.#families = families; this.#display = display;
+    this.#maps = FEATURE_KINDS.map(([, most]) => featureMap(most, () => { if (ready) touch(this); }));
+    for (let i = 0; i < values.length; i += 3) this.#maps[values[i]].set(values[i + 1], values[i + 2]);
+    ready = true;
+  }
+  get type() { this.#maps; return 14; }
+  get fontFamily() { return this.#families; }
+  set fontFamily(v) { const f = N.featureFamilies(`${v}`); if (f !== null) { this.#families = f; touch(this); } }
+  get annotation() { return this.#maps[3]; } get ornaments() { return this.#maps[2]; } get stylistic() { return this.#maps[1]; }
+  get swash() { return this.#maps[0]; } get characterVariant() { return this.#maps[4]; } get styleset() { return this.#maps[5]; }
+  get historicalForms() { return this.#maps[6]; }
+  get cssText() {
+    const parts = this.#display ? [`font-display: ${this.#display};`] : [];
+    this.#maps.forEach((m, i) => { if (m.size) parts.push(`@${FEATURE_KINDS[i][0]} ${block([...m].map(([k, v]) => `${N.featureName(k)}: ${v.join(' ')};`).join(' '))}`); });
+    return `@font-feature-values ${this.#families} ${block(parts.join(' '))}`;
+  }
+}
+expose('CSSFontFeatureValuesRule', CSSFontFeatureValuesRule);
 class CSSStyleProperties extends CSSStyleDeclaration {
   constructor(key) { if (key !== SECRET) throw new TypeError('Illegal constructor'); }
   get cssFloat() { return this.getPropertyValue('float'); } set cssFloat(v) { this.setProperty('float', v); }
@@ -941,6 +1008,8 @@ function makeRules(css, sheet, parent, imports = []) {
       case 'scope': if (body !== null && N.validScope(rest)) out.push(new CSSScopeRule(...args, rest, body)); break;
       case 'starting-style': if (body !== null) out.push(new CSSStartingStyleRule(...args, body)); break;
       case 'font-face': if (body !== null) out.push(new CSSFontFaceRule(...args, body)); break;
+      case 'font-palette-values': { const n = body === null ? null : N.paletteName(rest); if (n !== null) out.push(new CSSFontPaletteValuesRule(...args, n, body)); break; }
+      case 'font-feature-values': { const f = body === null ? null : N.featureFamilies(rest); if (f !== null) out.push(new CSSFontFeatureValuesRule(...args, f, body)); break; }
       case 'page': { const p = body === null ? null : N.pageSelector(rest); if (p !== null) out.push(new CSSPageRule(...args, p, body)); break; }
       case 'position-try': { const n = body === null ? null : N.tryName(rest); if (n !== null) out.push(new CSSPositionTryRule(...args, n, body)); break; }
       case 'keyframes': { const n = body === null ? null : N.keyframesName(rest); if (n !== null) { const r = new CSSKeyframesRule(...args, n, body), p = makeFrames(r); shownAs.set(r, p); out.push(p); } break; }
@@ -952,7 +1021,7 @@ function makeRules(css, sheet, parent, imports = []) {
   return out;
 }
 
-for (const C of [CSSStyleRule, CSSImportRule, CSSNamespaceRule, CSSPageRule, CSSPositionTryRule, CSSPositionTryDescriptors, CSSMarginRule, CSSStyleProperties, CSSPageDescriptors, CSSKeyframeRule, CSSKeyframesRule, CSSFontFaceRule, CSSConditionRule, CSSMediaRule, CSSSupportsRule, CSSContainerRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSScopeRule, CSSStartingStyleRule, CSSPropertyRule, CSSCounterStyleRule, CSSNestedDeclarations, MediaList])
+for (const C of [CSSStyleRule, CSSImportRule, CSSNamespaceRule, CSSPageRule, CSSPositionTryRule, CSSPositionTryDescriptors, CSSMarginRule, CSSStyleProperties, CSSPageDescriptors, CSSKeyframeRule, CSSKeyframesRule, CSSFontFaceRule, CSSFontFaceDescriptors, CSSFontPaletteValuesRule, CSSFontFeatureValuesRule, CSSFontFeatureValuesMap, CSSConditionRule, CSSMediaRule, CSSSupportsRule, CSSContainerRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSScopeRule, CSSStartingStyleRule, CSSPropertyRule, CSSCounterStyleRule, CSSNestedDeclarations, MediaList])
   Object.defineProperty(C, 'length', { value: 0, configurable: true });
 
 class StyleSheet {
@@ -1133,9 +1202,10 @@ const extraSheets = [], faces = new Set();
 let faceSheet = null;
 const fontSheets = () => faceSheet === null ? extraSheets : [faceSheet, ...extraSheets];
 function applyFonts() { document.adoptedStyleSheets; applyAdopted.get(document)(); }
-const FACE = { style: 'font-style', weight: 'font-weight', stretch: 'font-stretch', unicodeRange: 'unicode-range', featureSettings: 'font-feature-settings', variationSettings: 'font-variation-settings',
+const FACE = { style: 'font-style', weight: 'font-weight', stretch: 'font-width', unicodeRange: 'unicode-range', featureSettings: 'font-feature-settings', variationSettings: 'font-variation-settings',
   display: 'font-display', ascentOverride: 'ascent-override', descentOverride: 'descent-override', lineGapOverride: 'line-gap-override', sizeAdjust: 'size-adjust' };
 const FACE_DEFAULTS = { style: 'normal', weight: 'normal', stretch: 'normal', unicodeRange: 'U+0-10FFFF', featureSettings: 'normal', variationSettings: 'normal', display: 'auto', ascentOverride: 'normal', descentOverride: 'normal', lineGapOverride: 'normal', sizeAdjust: '100%' };
+const faceValue = (k, v) => k === 'unicodeRange' && /^u\+0-10ffff$/i.test(v) ? FACE_DEFAULTS[k] : N.faceDescriptor(FACE[k], v);
 const STATUS_OF = ['unloaded', 'loading', 'loaded', 'error'];
 /** What is known of each FontFace. `id` marks those that a script made. */
 const faceStates = new WeakMap(), faceById = new Map(), ruleFaces = new Map();
@@ -1145,44 +1215,56 @@ const newFace = (o, s) => {
   loaded.promise.catch(() => {});
   faceStates.set(o, { status: 0, loaded, index: -1, ...s });
 };
+/** The promise for a face, which the page can be loading by itself. */
+const loadedOf = (s) => { if (s.status < 2 && s.id === 0) watchFonts(pageFonts); return s.loaded.promise; };
 class FontFace {
   constructor(family, source, d) {
     if (family === SECRET) { newFace(this, { id: 0, d: source }); return; }
     need(arguments, 2, 'constructor', 'FontFace');
     const s = { id: ++faceId, d: { family: `${family}`, ...FACE_DEFAULTS } };
-    for (const k in FACE) if (d?.[k] !== undefined) s.d[k] = `${d[k]}`;
-    if (d?.width !== undefined) s.d.stretch = `${d.width}`;
+    let bad = null;
+    for (const k in FACE) {
+      const given = k === 'stretch' && d?.width !== undefined ? d.width : d?.[k];
+      if (given === undefined) continue;
+      const v = faceValue(k, `${given}`);
+      if (v === null) bad ??= error('SyntaxError', `Failed to construct 'FontFace': Failed to set '${given}' as a property value.`); else s.d[k] = v;
+    }
     const data = source instanceof ArrayBuffer || ArrayBuffer.isView(source);
     s.source = data ? `url(data:font/ttf;base64,${N.base64(viewBytes(source))})` : `${source}`;
     newFace(this, s);
-    if (data) setFace(this, 2);
-    else if (!/\b(url|local)\(/i.test(s.source)) setFace(this, 3, error('SyntaxError', `Failed to construct 'FontFace': The source provided ('${source}') could not be parsed as a value list.`));
+    if (bad) { for (const k in s.d) s.d[k] = ''; setFace(this, 3, bad); return; }
+    if (data) setFace(this, N.isFont(viewBytes(source)) ? 2 : 3, error('SyntaxError', "Failed to construct 'FontFace': The font data could not be read."));
+    else if (!N.fontSources(s.source).length) setFace(this, 3, error('SyntaxError', `Failed to construct 'FontFace': The source provided ('${source}') could not be parsed as a value list.`));
   }
   get status() { return STATUS_OF[faceStates.get(this).status]; }
-  get loaded() { return faceStates.get(this).loaded.promise; }
+  get loaded() { return loadedOf(faceStates.get(this)); }
   get family() { return faceStates.get(this).d.family; }
   set family(v) { faceStates.get(this).d.family = `${v}`; if (faces.has(this)) applyFaces(); }
   get width() { return this.stretch; } set width(v) { this.stretch = v; }
   load() {
     const s = faceStates.get(this);
-    if (s.status !== 0) return s.loaded.promise;
+    if (s.status !== 0) return loadedOf(s);
     readFaces();
-    if (s.status !== 0) return s.loaded.promise;
+    if (s.status !== 0) return loadedOf(s);
     setFace(this, 1);
-    if (s.index >= 0) { N.loadFace(s.index); checkFonts(pageFonts); } else fetchFace(this, s);
+    if (s.index >= 0) { N.loadFace(s.index); watchFonts(pageFonts); } else fetchFace(this, s);
     return s.loaded.promise;
   }
 }
 for (const k in FACE) {
-  extend(FontFace.prototype, { get [k]() { return faceStates.get(this).d[k]; }, set [k](v) { faceStates.get(this).d[k] = `${v}`; if (faces.has(this)) applyFaces(); } });
+  extend(FontFace.prototype, { get [k]() { return faceStates.get(this).d[k]; }, set [k](v) {
+    const t = faceValue(k, `${v}`);
+    if (t === null) throw error('SyntaxError', `Failed to set the '${k}' property on 'FontFace': Failed to set '${v}' as a property value.`);
+    faceStates.get(this).d[k] = t; if (faces.has(this)) applyFaces(); } });
 }
 expose('FontFace', FontFace);
 /** Loads a face that is not part of the page yet; its file then is in the cache. */
 async function fetchFace(f, s) {
-  for (const m of s.source.matchAll(/\b(url|local)\(\s*("[^"]*"|'[^']*'|[^)]*?)\s*\)/gi)) {
-    if (m[1].toLowerCase() === 'local') { if (N.hasLocalFont(m[2].replace(/^["']|["']$/g, ''))) return setFace(f, 2); continue; }
+  const l = N.fontSources(s.source);
+  for (let i = 0; i < l.length; i += 3) {
+    if (l[i]) { if (N.hasLocalFont(l[i + 1])) return setFace(f, 2); continue; }
     try {
-      const r = await fetch(m[2].replace(/^["']|["']$/g, ''));
+      const r = await fetch(l[i + 1], { integrity: l[i + 2] });
       if (!r.ok) continue;
       if (N.isFont(await r.arrayBuffer())) return setFace(f, 2);
     } catch {}
@@ -1197,7 +1279,7 @@ function setFace(f, status, reason) {
   if (status === 3) s.loaded.reject(reason ?? error('NetworkError', 'A network error occurred.'));
   if (pageFonts !== null) noteFont(pageFonts, f, status);
 }
-const faceText = ({ id, d, source }) => `@font-face { font-family: "${d.family.trim().replace(/^["']|["']$/g, '')}"; src: ${source}; -rustium-face: ${id}; ${Object.entries(FACE).filter(([k]) => d[k] !== FACE_DEFAULTS[k]).map(([k, n]) => `${n}: ${d[k]};`).join(' ')} }`;
+const faceText = ({ id, d, source }) => `@font-face { font-family: "${d.family.trim().replace(/^["']|["']$/g, '')}"; src: ${source}; -rustium-face: ${id}; ${Object.entries(FACE).filter(([k]) => d[k] && d[k] !== FACE_DEFAULTS[k]).map(([k, n]) => `${n}: ${d[k]};`).join(' ')} }`;
 function applyFaces() {
   faceSheet ??= N.newSheet('');
   N.setSheetText(faceSheet, [...faces].map((f) => faceStates.get(f)).map(faceText).join('\n'));
@@ -1216,7 +1298,6 @@ function readFaces() {
       const has = Object.fromEntries(text.split('\n').map((l) => [l.slice(0, l.indexOf(':')), l.slice(l.indexOf(':') + 1)]));
       const d = { family: has['font-family'].replace(/^["']|["']$/g, '') };
       for (const k in FACE) d[k] = has[FACE[k]] ?? FACE_DEFAULTS[k];
-      d.stretch = has['font-width'] ?? d.stretch;
       ruleFaces.set(text, f = new FontFace(SECRET, d));
     }
     faceStates.get(f).index = i / 2;
@@ -1263,6 +1344,7 @@ class FontFaceSet extends EventTarget {
     } else if (this.#loading.delete(f)) (status === 2 ? this.#done : this.#failed).push(f);
     if (!this.#loading.size === this.#busy) queueMicrotask(() => checkFonts(this));
   }
+  watch() { this.#watch(); }
   #watch() { if (!this.#watched) { this.#watched = true; watchLayout(this); } checkFonts(this); }
   addEventListener(...a) { super.addEventListener(...a); this.#watch(); }
   get size() { return this.#all().length; }
@@ -1287,9 +1369,8 @@ class FontFaceSet extends EventTarget {
     const s = N.newStyle(`font: ${font}`, () => {});
     const families = s.fontFamily;
     if (!families || /^(inherit|initial|unset|revert|revert-layer)$/i.test(`${font}`.trim()) || /\bvar\(/i.test(font)) throw error('SyntaxError', `Failed to execute '${name}' on 'FontFaceSet': Could not resolve '${font}' as a font.`);
-    const weight = { bold: 700, bolder: 700, normal: 400, lighter: 100, '': 400 }[s.fontWeight] ?? Number(s.fontWeight);
     const list = [...families.matchAll(/"([^"]*)"|'([^']*)'|([^,\s][^,]*)/g)].map((m) => (m[1] ?? m[2] ?? m[3]).trim()).join('\n');
-    const all = readFaces(), found = N.facesFor(list, weight, /italic|oblique/.test(s.fontStyle), `${text}`);
+    const all = readFaces(), found = N.facesFor(list, `${font}`, `${text}`);
     return all.length ? found.map((i) => [...inUse].find((f) => faceStates.get(f).index === i)).filter((f) => f !== undefined) : [];
   }
   check(font, text) { need(arguments, 1, 'check', 'FontFaceSet'); return this.#find('check', font, text).every((f) => faceStates.get(f).status === 2); }
@@ -1299,7 +1380,8 @@ class FontFaceSet extends EventTarget {
 }
 const checkFonts = Function.prototype.call.bind(FontFaceSet.prototype.changed);
 const noteFont = Function.prototype.call.bind(FontFaceSet.prototype.note);
-delete FontFaceSet.prototype.changed; delete FontFaceSet.prototype.note;
+const watchFonts = Function.prototype.call.bind(FontFaceSet.prototype.watch);
+delete FontFaceSet.prototype.watch; delete FontFaceSet.prototype.changed; delete FontFaceSet.prototype.note;
 hide(FontFaceSet.prototype, Symbol.iterator, FontFaceSet.prototype.values);
 N.handlers(FontFaceSet.prototype, ['loading', 'loadingdone', 'loadingerror']);
 expose('FontFaceSet', FontFaceSet);

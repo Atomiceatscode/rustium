@@ -108,6 +108,9 @@ macro_rules! keywords {
 }
 
 keywords! {
+    Kerning { Auto = "auto", Normal = "normal", None = "none" }
+    SmallCaps { None = "normal", Lower = "small-caps", All = "all-small-caps", Petite = "petite-caps", AllPetite = "all-petite-caps",
+                Unicase = "unicase", Titling = "titling-caps" }
     Attachment { Scroll = "scroll", Fixed = "fixed", Local = "local" }
     Position { Static = "static", Relative = "relative", Absolute = "absolute", Fixed = "fixed",
                Sticky = "sticky" | "-webkit-sticky" }
@@ -371,15 +374,19 @@ pub enum SizeOrigin {
     Absolute,
 }
 
-/// `font-variant-caps`, as far as it is supported.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum SmallCaps {
-    #[default]
-    None,
-    /// Lowercase letters become small capitals.
-    Lower,
-    /// Capitals become small ones too.
-    All,
+impl SmallCaps {
+    /// The features of fonts that are for it.
+    pub fn features(self) -> &'static [&'static [u8; 4]] {
+        match self {
+            SmallCaps::None => &[],
+            SmallCaps::Lower => &[b"smcp"],
+            SmallCaps::All => &[b"smcp", b"c2sc"],
+            SmallCaps::Petite => &[b"pcap"],
+            SmallCaps::AllPetite => &[b"pcap", b"c2pc"],
+            SmallCaps::Unicase => &[b"unic"],
+            SmallCaps::Titling => &[b"titl"],
+        }
+    }
 }
 
 /// `text-transform`.
@@ -490,14 +497,11 @@ impl Locale {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FontOptions {
     pub small_caps: SmallCaps,
-    /// `font-stretch`, as a percentage.
+    /// `font-width`, as a percentage.
     pub stretch: f32,
-    /// `font-kerning: none`.
-    pub no_kerning: bool,
-    /// `font-variant-ligatures: none`.
-    pub no_ligatures: bool,
-    /// OpenType features turned on by the other `font-variant` properties.
-    pub variants: Vec<[u8; 4]>,
+    pub kerning: Kerning,
+    /// OpenType features that the other `font-variant` properties set.
+    pub variants: Vec<([u8; 4], u32)>,
     /// `font-feature-settings`.
     pub features: Vec<([u8; 4], u32)>,
     /// `font-variation-settings`.
@@ -509,8 +513,7 @@ impl Default for FontOptions {
         FontOptions {
             small_caps: SmallCaps::None,
             stretch: 100.0,
-            no_kerning: false,
-            no_ligatures: false,
+            kerning: Kerning::Auto,
             variants: Vec::new(),
             features: Vec::new(),
             variations: Vec::new(),
@@ -528,7 +531,7 @@ pub struct TextStyle {
     pub font_family: Rc<[Rc<str>]>,
     pub font_size: f32,
     pub size_origin: SizeOrigin,
-    pub font_weight: u16,
+    pub font_weight: f32,
     pub italic: bool,
     pub font_options: Rc<FontOptions>,
     pub locale: Locale,
@@ -866,7 +869,7 @@ impl Default for TextStyle {
             font_family: [Rc::from("serif")].into(),
             font_size: 16.0,
             size_origin: SizeOrigin::Keyword(3),
-            font_weight: 400,
+            font_weight: 400.0,
             italic: false,
             font_options: Rc::default(),
             locale: Locale::Other,

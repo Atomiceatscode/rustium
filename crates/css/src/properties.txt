@@ -165,7 +165,7 @@ font-optical-sizing=auto
 font-palette=normal
 font-size=16px
 font-size-adjust=none
-font-stretch=100%
+font-width=100%
 font-style=normal
 font-synthesis-position=auto
 font-synthesis-small-caps=auto
@@ -528,7 +528,7 @@ corner-top-shape>corner-top-left-shape,corner-top-right-shape
 flex>flex-grow,flex-shrink,flex-basis
 flex-flow>flex-direction,flex-wrap
 font-variant>font-variant-ligatures,font-variant-caps,font-variant-alternates,font-variant-numeric,font-variant-east-asian,font-variant-position,font-variant-emoji
-font>font-style,font-variant-ligatures,font-variant-caps,font-variant-numeric,font-variant-east-asian,font-variant-alternates,font-variant-position,font-variant-emoji,font-weight,font-stretch,font-size,line-height,font-family,font-optical-sizing,font-size-adjust,font-kerning,font-feature-settings,font-variation-settings,font-language-override
+font>font-style,font-variant-ligatures,font-variant-caps,font-variant-numeric,font-variant-east-asian,font-variant-alternates,font-variant-position,font-variant-emoji,font-weight,font-width,font-size,line-height,font-family,font-optical-sizing,font-size-adjust,font-kerning,font-feature-settings,font-variation-settings,font-language-override
 font-synthesis>font-synthesis-weight,font-synthesis-style,font-synthesis-small-caps,font-synthesis-position
 gap>row-gap,column-gap
 grid>grid-template-rows,grid-template-columns,grid-template-areas,grid-auto-flow,grid-auto-rows,grid-auto-columns
@@ -718,3 +718,4 @@ view-timeline>view-timeline-name,view-timeline-axis,view-timeline-inset
 -webkit-user-select>user-select
 white-space>white-space-collapse,text-wrap-mode
 word-wrap>overflow-wrap
+font-stretch>font-width
