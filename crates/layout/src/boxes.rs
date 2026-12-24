@@ -197,6 +197,16 @@ pub(crate) fn is_tick(doc: &Document, n: NodeId) -> bool {
 }
 
 impl BoxTree {
+    /// Turns off the dots of an element, as nothing is hidden from who edits it.
+    fn show_all(&mut self, n: NodeId) {
+        let own: Vec<usize> = (0..self.nodes.len()).filter(|&i| self.nodes[i].node == Some(n) && self.nodes[i].of.is_none()).collect();
+        let kids = own.iter().flat_map(|&i| self.nodes[i].children.iter().map(|k| k.0 as usize)).filter(|&i| self.nodes.get(i).is_some_and(|b| b.node.is_none()));
+        for i in kids.chain(own.iter().copied()).collect::<Vec<_>>() {
+            if self.nodes[i].style.text_overflow != TextOverflow::Clip {
+                Rc::make_mut(&mut self.nodes[i].style).text_overflow = TextOverflow::Clip;
+            }
+        }
+    }
     pub fn get(&self, id: BoxId) -> &BoxNode {
         let i = id.0 as usize;
         self.nodes.get(i).unwrap_or_else(|| self.extra.get(i - self.nodes.len()))
@@ -276,6 +286,9 @@ impl BoxTree {
             b.tree.get_mut(root).children.extend(top);
         }
         b.tree.number(root);
+        if let Some(n) = bars.editing {
+            b.tree.show_all(n);
+        }
         Some((b.tree, root))
     }
 }

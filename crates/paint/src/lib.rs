@@ -662,7 +662,7 @@ fn clip_area(f: &Fragment, x: f32, y: f32) -> Option<(Rect, Corners)> {
     if is_scrolled(s) && !replaced {
         return Some((padding_box(f, x, y), inner_radii(radii(s, &outer), s)));
     }
-    let contained = s.contains_paint();
+    let contained = if replaced { s.contains_paint_if_replaced() } else { s.contains_paint() };
     if !s.clips() && !contained {
         return None;
     }

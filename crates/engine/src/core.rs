@@ -1663,6 +1663,7 @@ impl Core {
         self.bars.size = size;
         self.bars.scrolls.clone_from(&self.scroll.elements);
         self.bars.page_scroll = self.scroll.page;
+        self.bars.editing = self.focused.filter(|&n| crate::forms::is_text_field(&self.doc, n) || self.doc.is_html(n, "textarea") || crate::interact::is_editable(self, n));
         let anchors = self.drop_anchors();
         // Styles can depend on the sizes of containers, and those on styles.
         for _ in 0..12 {

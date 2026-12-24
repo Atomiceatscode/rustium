@@ -74,7 +74,7 @@ impl Layouter<'_> {
     /// The automatic minimum width of a flex or grid item.
     pub(crate) fn auto_min_width(&mut self, id: BoxId, cw: f32, e: &Edges) -> f32 {
         let s = self.style(id);
-        if s.is_scroll_container() && !matches!(self.tree.get(id).kind, BoxKind::Replaced(_)) {
+        if s.is_scroll_container() && !matches!(&self.tree.get(id).kind, BoxKind::Replaced(r) if !matches!(r, Replaced::Svg { .. })) {
             return e.bp_h();
         }
         let without = self.edges(id, 0.0);

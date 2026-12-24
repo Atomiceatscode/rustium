@@ -192,6 +192,8 @@ pub struct Scrollbars {
     /// How far elements and the page are scrolled, if that matters.
     pub scrolls: HashMap<NodeId, (f32, f32)>,
     pub page_scroll: (f32, f32),
+    /// The element whose text the user edits, which shows all of it.
+    pub editing: Option<NodeId>,
     /// The elements with `content-visibility: auto` that show their contents.
     pub shown: HashSet<NodeId>,
     /// Those that do not, but whose contents have to have places.
@@ -358,6 +360,8 @@ struct Layouter<'a> {
     subgrids: grid::Subgrids,
     /// The line that is placed will be cut off.
     cutting: bool,
+    /// The block whose line comes next.
+    dots_of: Option<BoxId>,
     /// Lines left before `-webkit-line-clamp` cuts the text off.
     clamp: Option<u32>,
     /// Whether the last line that is left loses what is below its text.
@@ -446,6 +450,7 @@ pub fn layout_document(
         measured: HashMap::new(),
         subgrids: HashMap::new(),
         cutting: false,
+        dots_of: None,
         clamp: None,
         clamp_trim: false,
         trim: None,
@@ -1149,7 +1154,8 @@ impl<'a> Layouter<'a> {
         let s = self.style(id);
         // Room for a scroll bar is kept, unless there is one already.
         let has = self.bars.size > 0.0 && self.tree.get(id).node.is_some_and(|n| self.bars.elements.get(&n).is_some_and(|b| b[0]));
-        let bar = if s.is_scroll_container() && s.overflow_y != Overflow::Hidden && !has { 15.0 } else { 0.0 };
+        let list = matches!(control, ControlSize::List { .. });
+        let bar = if s.is_scroll_container() && (list || s.overflow_y != Overflow::Hidden) && !has { 15.0 } else { 0.0 };
         let (average, max) = self.fonts.char_widths(&s.text);
         match control {
             ControlSize::Button => self.inline_intrinsic(id).1,
@@ -1258,7 +1264,8 @@ impl<'a> Layouter<'a> {
         if let Some(shift) = align::content_shift(s.align_content, free).filter(|_| blocks && s.display != Display::TableCell) {
             dy += shift;
         } else if b.center_content || matches!(b.of, Some((_, PseudoElement::ScrollButton(_)))) {
-            dy += (free / 2.0).max(0.0);
+            // What is too tall for a text field sticks out on both sides.
+            dy += if matches!(b.control.as_deref(), Some(ControlSize::Field { .. })) { free / 2.0 } else { (free / 2.0).max(0.0) };
         }
         let dx = e.bp(LEFT);
         for k in &mut c.children {

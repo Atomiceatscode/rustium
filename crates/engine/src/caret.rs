@@ -2,7 +2,7 @@
 use crate::core::Core;
 use rustium_css::highlight::{HighlightLook, Ink};
 use rustium_css::parser::trim;
-use rustium_css::style::LineHeight;
+use rustium_css::style::{LineHeight, TextAlign};
 use rustium_css::values::Cursor;
 use rustium_css::{Color, ComputedStyle};
 use rustium_dom::{NodeData, NodeId};
@@ -124,7 +124,16 @@ impl Core {
                 LineHeight::Number(n) => n * s.text.font_size,
                 LineHeight::Px(p) => p,
             };
-            let x = if s.text.rtl { r.x1 - e(1) } else { r.x0 + e(3) };
+            let (left, right) = (r.x0 + e(3), r.x1 - e(1));
+            let (indent, rtl) = (s.text.text_indent.resolve(right - left), s.text.rtl);
+            let x = match s.text.text_align {
+                TextAlign::Center | TextAlign::BlockCenter => (left + right + if rtl { -indent } else { indent }) / 2.0,
+                TextAlign::Right | TextAlign::BlockRight if !rtl => right,
+                TextAlign::End if !rtl => right,
+                TextAlign::Left | TextAlign::End if rtl => left,
+                _ if rtl => right - indent,
+                _ => left + indent,
+            };
             Some(if s.is_vertical() { Rect { x0: r.x0 + e(3), y0: r.y0 + e(0), x1: r.x0 + e(3) + line, y1: r.y0 + e(0) } } else { Rect { x0: x, y0: r.y0 + e(0), x1: x, y1: r.y0 + e(0) + line } })
         })
     }

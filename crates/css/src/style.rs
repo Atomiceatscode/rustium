@@ -1181,9 +1181,12 @@ impl ComputedStyle {
     }
     /// Whether `contain` keeps everything drawn within the box.
     pub fn contains_paint(&self) -> bool {
+        !self.display.is_inline_box() && self.contains_paint_if_replaced()
+    }
+    /// The same for what is a box of its own even if its display is inline.
+    pub fn contains_paint_if_replaced(&self) -> bool {
         let keeps = |t: &Token| ["paint", "strict", "content"].iter().any(|k| t.is_ident(k));
         !self.raw.is_empty()
-            && !self.display.is_inline_box()
             && self.can_contain()
             && (self.raw("contain").is_some_and(|v| v.iter().any(keeps)) || self.content_visibility() != Skipping::Never)
     }

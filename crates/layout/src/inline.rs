@@ -800,6 +800,7 @@ impl Layouter<'_> {
         // The first line has its own boxes, all in one that the others lack.
         let mut first = self.tree.get(id).first_line.clone().map(|f| (std::mem::replace(&mut segs, self.segments(f.container)), f));
         let style = &self.tree.get(first.as_ref().map_or(id, |f| f.1.container)).style;
+        let wraps_here = wraps(style);
         let mut out = Contents::default();
         let around = self.decorations.clone();
         self.fit_decorations(style);
@@ -934,7 +935,7 @@ impl Layouter<'_> {
                                 Kind::Text(b, _) if s.spaces > 0 && s.width > 0.0 && s.space == 0.0 => s.spaces as f32 * self.fonts.shape(" ", &self.tree.get(*b).style.text).width,
                                 _ => 0.0,
                             };
-                            if band.1 - band.0 < cw && x + w - ends + room > avail + 0.01 {
+                            if wraps_here && band.1 - band.0 < cw && x + w - ends + room > avail + 0.01 {
                                 // Move down past the floats that narrow the line.
                                 if let Some(n) = flow.floats.next_line(flow.y + y) {
                                     y = n - flow.y;
@@ -1035,6 +1036,7 @@ impl Layouter<'_> {
             }
             starts.push(out.children.len());
             self.trims_start = trims_start;
+            self.dots_of = Some(id);
             let (h, now) = self.build_line(
                 first.as_ref().map_or(id, |f| f.1.container),
                 &segs[pos..end],
@@ -1271,6 +1273,7 @@ impl Layouter<'_> {
         out: &mut Contents,
     ) -> (f32, (f32, f32)) {
         let LineSpace { cw, ch, mut y, .. } = space;
+        let dots_of = self.dots_of.take();
         // Preserved spaces at the end of a line go the way of the paragraph,
         // so they may have to be apart from the word before them.
         let apart = line.iter().rposition(|s| matches!(s.kind, Kind::Text(..) | Kind::Atomic(_))).filter(|&i| {
@@ -1544,7 +1547,8 @@ impl Layouter<'_> {
             _ => {}
         }
         x -= if rtl { hanging } else { 0.0 };
-        let marked = style.text_overflow != TextOverflow::Clip && (style.clips() || self.tree.get(id).node.is_none());
+        let anonymous = self.tree.get(id).node.is_none() && self.tree.get(id).of.is_none();
+        let marked = style.text_overflow != TextOverflow::Clip && (style.clips() || anonymous);
         let cut = space.clamped || marked && free < -0.05;
         self.cutting = cut;
         // Where the text of annotations begins.
@@ -1686,7 +1690,8 @@ impl Layouter<'_> {
         }
         self.cutting = false;
         if cut {
-            self.mark_cut(id, &mut out.children, placed, (space.x, space.x + space.width), space.clamped);
+            // The dots look like the block, even on a first line with a style.
+            self.mark_cut(dots_of.unwrap_or(id), &mut out.children, placed, (space.x, space.x + space.width), space.clamped);
         }
         let mut baseline = y - line_top;
         if root.over == BOTTOM {
