@@ -1776,11 +1776,16 @@ register('postMessage', (source, from, target, list) => {
   if (target !== '*' && target !== (target === '/' ? '/' : N.origin()) || target === '/' && from !== N.originKey()) return;
   setTimeout(() => arrived(global, list, from, source));
 });
-for (const k of [global.HTMLIFrameElement, global.HTMLFrameElement]) extend(k.prototype, {
-  get contentWindow() { return N.contentWindow(this); },
-  get contentDocument() { return N.contentDocument(this); },
-  getSVGDocument() { return null; },
-});
+for (const k of ['HTMLIFrameElement', 'HTMLFrameElement', 'HTMLObjectElement', 'HTMLEmbedElement']) {
+  const own = {
+    get contentWindow() { return N.contentWindow(this); },
+    get contentDocument() { return N.contentDocument(this); },
+    getSVGDocument() { const d = N.contentDocument(this); return d?.contentType === 'image/svg+xml' ? d : null; },
+  };
+  if (k === 'HTMLFrameElement') delete own.getSVGDocument;
+  if (k === 'HTMLEmbedElement') { delete own.contentWindow; delete own.contentDocument; }
+  extend(global[k].prototype, own);
+}
 Object.defineProperty(global, Symbol.toStringTag, { value: 'Window', configurable: true });
 
 // ---- custom elements -----------------------------------------------------

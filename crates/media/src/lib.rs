@@ -1,12 +1,15 @@
 //! Sound and video: taking files apart, keeping what is buffered, and playing.
 //!
-//! The containers (MP4, WebM, WAV, MP3, ADTS) are read here. The compressed
-//! streams in them are decoded by the operating system, as are the fonts and
-//! the sound output; see `system`.
+//! The containers (MP4, WebM, Ogg, WAV, MP3, ADTS, FLAC) are read here. The
+//! compressed streams in them are decoded by the operating system, except for
+//! Vorbis, which it does not know. It is the output for the sound as well;
+//! see `system`.
 
 mod bits;
 mod buffer;
+mod flac;
 mod mp4;
+mod ogg;
 mod player;
 mod plain;
 #[cfg(windows)]
@@ -18,6 +21,8 @@ mod system;
 #[cfg(test)]
 mod tests;
 mod types;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod vorbis;
 mod webm;
 
 pub use buffer::{Buffer, Ranges};
@@ -102,6 +107,8 @@ pub struct Demuxer {
 enum Kind {
     Mp4(mp4::Mp4),
     Webm(webm::Webm),
+    Ogg(ogg::Ogg),
+    Flac(flac::Flac),
     Plain(plain::Plain),
 }
 
@@ -134,6 +141,8 @@ impl Demuxer {
         match self.kind.as_mut() {
             Some(Kind::Mp4(d)) => d.push(bytes, out),
             Some(Kind::Webm(d)) => d.push(bytes, out),
+            Some(Kind::Ogg(d)) => d.push(bytes, out),
+            Some(Kind::Flac(d)) => d.push(bytes, out),
             Some(Kind::Plain(d)) => d.push(bytes, out),
             None => Ok(()),
         }
@@ -145,6 +154,8 @@ impl Demuxer {
         match self.kind.as_mut() {
             Some(Kind::Mp4(d)) => d.reset(),
             Some(Kind::Webm(d)) => d.reset(),
+            Some(Kind::Ogg(d)) => d.reset(),
+            Some(Kind::Flac(d)) => d.reset(),
             Some(Kind::Plain(d)) => d.reset(),
             None => {}
         }
@@ -154,6 +165,12 @@ impl Demuxer {
 fn sniff(b: &[u8]) -> Option<Kind> {
     if b.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
         return Some(Kind::Webm(webm::Webm::new()));
+    }
+    if b.starts_with(b"OggS") {
+        return Some(Kind::Ogg(ogg::Ogg::default()));
+    }
+    if b.starts_with(b"fLaC") {
+        return Some(Kind::Flac(flac::Flac::default()));
     }
     let boxes: [&[u8]; 9] = [b"ftyp", b"styp", b"moov", b"moof", b"sidx", b"free", b"skip", b"mdat", b"emsg"];
     if b.get(4..8).is_some_and(|t| boxes.contains(&t)) {

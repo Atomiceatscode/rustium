@@ -87,19 +87,22 @@ impl Page {
 
     pub fn receive(&mut self, reply: Reply) {
         let Some(vm) = self.vm() else { return self.deref_mut().receive(reply) };
+        let mark = vm.mark();
         if js::core(vm).frames.is_empty() {
-            return deliver(vm, reply);
-        }
-        if let Some(r) = js::frames::receive(vm, reply) {
+            deliver(vm, reply);
+        } else if let Some(r) = js::frames::receive(vm, reply) {
             deliver(vm, r);
         }
+        vm.release(mark);
     }
 
     /// Does what is due: parsing, scripts, events, timers and animation.
     pub fn tick(&mut self) {
         if let Some(vm) = self.vm() {
+            let mark = vm.mark();
             js::tick(vm);
             js::frames::tick(vm);
+            vm.release(mark);
             return;
         }
         let now = self.js.timers.now();
@@ -478,18 +481,23 @@ fn read_markup(r: &Response, around: Option<&'static str>) -> Markup {
     let looks_like_html = || String::from_utf8_lossy(start).trim_start_matches(['\u{feff}', ' ', '\n', '\r', '\t']).starts_with('<');
     let url = escape(&r.url.to_string());
     let decoded = |(text, charset)| Markup { text, mime: mime.clone(), charset, rules: Rules::default() };
+    let of_kind = |text| Markup { mime: mime.clone(), ..Markup::html(text) };
     let html = match mime.as_str() {
         m if is_xml(m) => return decoded(decode_xml(&r.body, r.content_type())),
         "text/html" => return decoded(decode_html(&r.body, r.content_type())),
         "" if looks_like_html() => return Markup { mime: "text/html".into(), ..decoded(decode_html(&r.body, "")) },
-        m if m.starts_with("image/") => format!(
+        m if plays(m) => return of_kind(format!(
+            "<!doctype html><title>{url}</title><body style=\"margin:0;min-height:100vh;display:grid;place-items:center;background:#0e0e0e\">\
+             <video controls autoplay name=media style=\"max-width:100%;max-height:100vh\"><source src=\"{url}\" type=\"{m}\"></video>"
+        )),
+        m if m.starts_with("image/") => return of_kind(format!(
             "<!doctype html><title>{url}</title><body style=\"margin:0;min-height:100vh;display:grid;place-items:center;background:#0e0e0e\">\
              <img src=\"{url}\" style=\"max-width:100%;max-height:100vh\">"
-        ),
+        )),
         m if m.starts_with("text/") || m.is_empty() || m.contains("json") || m.contains("javascript") || m.contains("xml") => {
             let (text, charset) = decode_html(&r.body, r.content_type());
             let text = escape(&text);
-            let text = format!("<!doctype html><pre style=\"white-space:pre-wrap;overflow-wrap:anywhere\">\n{text}</pre>");
+            let text = format!("<pre style=\"white-space:pre-wrap;overflow-wrap:anywhere\">\n{text}</pre>");
             return Markup { text, mime: if m.is_empty() { "text/plain".into() } else { mime.clone() }, charset, rules: Rules::default() };
         }
         m => message_page("This file can't be displayed", &format!("Files of type {} are not supported yet.", escape(m))),
@@ -497,13 +505,17 @@ fn read_markup(r: &Response, around: Option<&'static str>) -> Markup {
     Markup::html(html)
 }
 
+/// Whether a kind of file is shown as a player.
+fn plays(mime: &str) -> bool {
+    mime != "audio/x-mpegurl" && (mime.starts_with("video/") || mime.starts_with("audio/")) && rustium_media::can_play(mime, false) as u8 > 0
+}
 /// The name of a response that is a file for the user rather than something to
 /// look at.
 pub fn attachment(r: &Response) -> Option<String> {
     let d = r.headers.get("content-disposition").unwrap_or("");
     let forced = d.split(';').next().is_some_and(|k| k.trim().eq_ignore_ascii_case("attachment"));
     let mime = mime_essence(r.content_type());
-    let shown = mime.is_empty() || is_xml(&mime) || ["text/", "image/"].iter().any(|p| mime.starts_with(p)) || mime.contains("json") || mime.contains("javascript") || mime.contains("xml");
+    let shown = mime.is_empty() || plays(&mime) || is_xml(&mime) || ["text/", "image/"].iter().any(|p| mime.starts_with(p)) || mime.contains("json") || mime.contains("javascript") || mime.contains("xml");
     (forced || !shown && r.status < 400).then(|| file_name(d, &r.url))
 }
 /// A name for a file from a header and the address.

@@ -90,13 +90,14 @@ pub fn decodes(c: Codec) -> bool {
             !find(c).is_empty()
         };
         // The thread of the page may have joined COM in another way.
-        matches!(c, Codec::Pcm(..)) || std::thread::spawn(look).join().unwrap_or(false)
+        matches!(c, Codec::Pcm(..) | Codec::Vorbis) || std::thread::spawn(look).join().unwrap_or(false)
     })
 }
 
 pub struct Decoder(Inner);
 enum Inner {
     Samples(Track),
+    Vorbis(Box<crate::vorbis::Decoder>),
     Transform(Transform),
 }
 impl Decoder {
@@ -104,12 +105,16 @@ impl Decoder {
         if let Codec::Pcm(..) = t.codec {
             return Some(Decoder(Inner::Samples(t.clone())));
         }
+        if t.codec == Codec::Vorbis {
+            return crate::vorbis::Decoder::new(t).map(|d| Decoder(Inner::Vorbis(Box::new(d))));
+        }
         let made = find(t.codec).iter().find_map(|a| Transform::new(a, t).ok());
         made.map(|t| Decoder(Inner::Transform(t)))
     }
     pub fn push(&mut self, p: &Packet, out: &mut Vec<Decoded>) {
         match &mut self.0 {
             Inner::Samples(t) => out.extend(crate::plain::decode(t, p)),
+            Inner::Vorbis(d) => out.extend(d.push(p)),
             // A bad packet is left out; the next key frame helps.
             Inner::Transform(t) => drop(t.push(p, out)),
         }
@@ -124,6 +129,9 @@ impl Decoder {
         out
     }
     pub fn flush(&mut self) {
+        if let Inner::Vorbis(d) = &mut self.0 {
+            d.flush();
+        }
         if let Inner::Transform(t) = &mut self.0 {
             // SAFETY: a message without a parameter.
             let _ = unsafe { t.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) };

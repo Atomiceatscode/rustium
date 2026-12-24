@@ -1482,15 +1482,21 @@ impl<'a> Layouter<'a> {
 
     /// The ratio of an image, if it has one but no size.
     fn filling(&self, id: BoxId, r: &Replaced) -> Option<f32> {
-        let Replaced::Image { url, .. } = r else { return None };
         let b = self.tree.get(id);
         let contained = if b.style.raw.is_empty() { Default::default() } else { b.style.containment() };
-        let o = (self.images)(url).filter(|o| o.fills && !contained.width)?;
+        let o = self.outline(r).filter(|o| o.fills && !contained.width)?;
         Some(b.frame.size((o.ratio?, 1.0))).map(|z| z.0 / z.1)
+    }
+    fn outline(&self, r: &Replaced) -> Option<Outline> {
+        match r {
+            Replaced::Image { url, .. } => (self.images)(url),
+            Replaced::Frame { key } => (self.images)(&key.replace("canvas:", "frame:")),
+            _ => None,
+        }
     }
     /// Whether an image has a size without a ratio.
     fn is_loose(&self, r: &Replaced) -> bool {
-        matches!(r, Replaced::Image { url, .. } if (self.images)(url).is_some_and(|o| o.ratio.is_none()))
+        matches!(r, Replaced::Image { .. } | Replaced::Frame { .. }) && self.outline(r).is_none_or(|o| o.ratio.is_none())
     }
     /// Natural size and aspect ratio of replaced content.
     fn natural_size(&self, id: BoxId, r: &Replaced) -> (Option<(f32, f32)>, bool) {
@@ -1507,7 +1513,8 @@ impl<'a> Layouter<'a> {
                 None => (None, false),
             },
             // The default object size, for content without a natural one.
-            Replaced::Svg { view: None } | Replaced::Placeholder | Replaced::Frame { .. } => (Some((300.0, 150.0)), true),
+            Replaced::Frame { .. } => (Some(self.outline(r).map_or((300.0, 150.0), |o| o.size)), true),
+            Replaced::Svg { view: None } => (Some((300.0, 150.0)), true),
             Replaced::Svg { .. } => (None, true),
             Replaced::Canvas { size, .. } => (Some(*size), true),
             Replaced::Video { key, poster } => {
@@ -1539,7 +1546,7 @@ impl<'a> Layouter<'a> {
             Replaced::Svg { view } => view.map(|v| b.frame.size(v)).map(|v| v.0 / v.1),
             _ => self.filling(id, r),
         };
-        let is_image = matches!(r, Replaced::Image { .. } | Replaced::Canvas { .. } | Replaced::Video { .. }) && !self.is_loose(r);
+        let is_image = matches!(r, Replaced::Image { .. } | Replaced::Canvas { .. } | Replaced::Video { .. } | Replaced::Frame { .. }) && !self.is_loose(r);
         let own = svg_ratio.or_else(|| natural.filter(|n| is_image && loaded && n.0 > 0.0 && n.1 > 0.0).map(|n| n.0 / n.1));
         // The attributes of a canvas say what its ratio is, whatever is in it.
         let kept = |s: &ComputedStyle| s.raw.is_empty() || !s.containment().width;
@@ -1862,7 +1869,6 @@ impl<'a> Layouter<'a> {
         }
         let ratio = match r {
             Replaced::Svg { view } => view.map(|v| self.tree.get(id).frame.size(v)).map(|v| v.0 / v.1),
-            Replaced::Frame { .. } => None,
             _ if self.is_loose(r) => None,
             _ => natural.filter(|n| loaded && n.1 > 0.0).map(|n| n.0 / n.1),
         };

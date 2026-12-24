@@ -143,6 +143,8 @@ pub struct ControlState {
     pub chosen: bool,
     /// What the element shows is not loaded before it comes near the viewport.
     pub deferred: bool,
+    /// An `<object>` or `<embed>` has a document in it.
+    pub framed: bool,
     /// What the `nonce` attribute was before it was hidden.
     pub nonce: Option<String>,
 }

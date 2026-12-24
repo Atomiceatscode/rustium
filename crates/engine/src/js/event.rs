@@ -498,6 +498,17 @@ pub(crate) fn is_listened(vm: &mut Vm, kind: &str) -> bool {
     js(vm).listened.contains(&Str::from(kind)) || core(vm).animations_hear(kind)
 }
 
+/// Fires an event of a class. Returns false if it was cancelled.
+pub(crate) fn fire_of(vm: &mut Vm, t: Target, class: u32, kind: &str, fields: &[(&str, Value)]) -> bool {
+    if !is_listened(vm, kind) {
+        return true;
+    }
+    let mark = vm.mark();
+    let e = new_event(vm, class, kind, class == c::PAGE_TRANSITION_EVENT, class != c::POP_STATE_EVENT, fields);
+    let r = fire(vm, t, e);
+    vm.release(mark);
+    r
+}
 /// Fires an event without details. Returns false if it was cancelled.
 pub(crate) fn fire_simple(vm: &mut Vm, t: Target, kind: &str, bubbles: bool, cancelable: bool) -> bool {
     if !is_listened(vm, kind) {
@@ -722,8 +733,18 @@ fn run_handler(vm: &mut Vm, at: Target, all: &Rc<Listeners>, kind: &Str, this: V
     let mark = vm.mark();
     if let Some(r) = callback(vm, f, this, &args) {
         if kind.is("beforeunload") {
-            if !r.is_nullish() {
-                d.canceled.set(true);
+            // Only the real event asks, and with a text.
+            let ask = !r.is_nullish() && host_object(vm, Value::Obj(e)).is_some_and(|h| h.class == c::BEFORE_UNLOAD_EVENT);
+            if let Some(Ok(s)) = ask.then(|| vm.to_string(r)) {
+                if d.cancelable.get() {
+                    d.canceled.set(true);
+                }
+                let known = d.fields.borrow().first().copied();
+                if known.is_none_or(|v| !vm.truthy(v)) {
+                    if let Some(f) = d.fields.borrow_mut().first_mut() {
+                        *f = Value::Str(s);
+                    }
+                }
             }
         } else if matches!(r, Value::Bool(b) if b == is_error) && d.cancelable.get() {
             d.canceled.set(true);
@@ -797,7 +818,7 @@ fn put_handler(vm: &mut Vm, t: Target, kind: Str, h: Option<Handler>) {
 /// Handlers that `<body>` sets on the window.
 const WINDOW_HANDLERS: &[&str] = &[
     "blur", "error", "focus", "load", "resize", "scroll", "afterprint", "beforeprint", "beforeunload", "hashchange",
-    "languagechange", "message", "messageerror", "offline", "online", "pagehide", "pageshow", "popstate",
+    "languagechange", "message", "messageerror", "offline", "online", "pagehide", "pagereveal", "pageshow", "pageswap", "popstate",
     "rejectionhandled", "storage", "unhandledrejection", "unload",
 ];
 const HANDLERS: &[&str] = &[
@@ -1364,7 +1385,6 @@ pub(super) const DEFS: &[Def] = &[
             |vm, this, args| {
                 let d = data(vm, this)?;
                 let v = vm.to_string(arg(args, 0))?;
-                d.canceled.set(true);
                 d.fields.borrow_mut()[0] = Value::Str(v);
                 Ok(Value::Undefined)
             },

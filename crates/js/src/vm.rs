@@ -470,6 +470,11 @@ impl Vm {
         let f = self.frames.iter().rev().find(|f| !f.code.unit.source.is_internal())?;
         Some(self.realm_of_function(f.func))
     }
+    /// The realm of the script that everything that runs began with.
+    pub fn entry_realm(&self) -> u32 {
+        let f = self.frames.iter().find(|f| !f.code.unit.source.is_internal());
+        f.map_or(self.realm, |f| self.realm_of_function(f.func))
+    }
     /// GetFunctionRealm (§7.3.24).
     pub fn realm_of_function(&self, mut f: ObjId) -> u32 {
         loop {

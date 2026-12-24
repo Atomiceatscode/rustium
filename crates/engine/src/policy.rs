@@ -15,7 +15,7 @@ pub(crate) struct Rules {
     /// What a sandbox around the document still allows, if there is one.
     pub sandbox: Option<String>,
     /// `document.domain` may widen the origin.
-    pub loose: bool,
+    pub keyed: bool,
     /// The `Reporting-Endpoints` header, `Integrity-Policy` with whether it
     /// only reports, and `Link`.
     pub endpoints: String,
@@ -34,7 +34,7 @@ impl Rules {
         if let Some(p) = r.headers.all("referrer-policy").and_then(|p| ReferrerPolicy::from_header(&p)) {
             rules.referrer = p;
         }
-        rules.loose = r.headers.get("origin-agent-cluster").is_some_and(|v| v.trim() == "?0");
+        rules.keyed = r.headers.get("origin-agent-cluster").and_then(|v| v.trim().strip_prefix("?1")).is_some_and(|v| v.is_empty() || v.starts_with(';'));
         rules.endpoints = r.headers.all("reporting-endpoints").unwrap_or_default();
         rules.links = r.headers.all("link").unwrap_or_default();
         for (name, report_only) in [("integrity-policy", false), ("integrity-policy-report-only", true)] {

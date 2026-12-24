@@ -565,7 +565,6 @@ fill(Element, {
   setPointerCapture() {}, releasePointerCapture() {}, hasPointerCapture() { return false; },
   computedStyleMap() { return computedMap(this); },
 });
-for (const n of ['HTMLObjectElement']) if (cls(n)) fill(cls(n), { get contentDocument() { return null; }, get contentWindow() { return null; }, getSVGDocument() { return null; } });
 for (const n of ['HTMLElement', 'SVGElement', 'MathMLElement']) if (cls(n)) fill(cls(n), { get attributeStyleMap() { return declaredMap(this); } });
 fill(cls('HTMLScriptElement'), {});
 extend(cls('HTMLScriptElement'), { supports(type) { return ['classic', 'module', 'importmap'].includes(`${type}`); } });

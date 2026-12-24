@@ -93,6 +93,10 @@ pub fn can_play(t: &str, source: bool) -> Support {
         "video/webm" | "audio/webm" => &[Vp8, Vp9, Av1, Opus, Vorbis],
         "audio/mpeg" | "audio/mp3" => &[Mp3],
         "audio/aac" => &[Aac],
+        "audio/ogg" | "application/ogg" if !source => &[Vorbis, Opus, Flac],
+        "video/ogg" if !source => &[Vorbis, Opus, Flac, Vp8],
+        // It takes no list of codecs, not even the right one.
+        "audio/flac" if !source => &[],
         "audio/wav" | "audio/x-wav" | "audio/wave" if !source => &[Pcm(16, false)],
         _ => return Support::No,
     };
@@ -101,7 +105,7 @@ pub fn can_play(t: &str, source: bool) -> Support {
     }
     let Some(codecs) = codecs else {
         // These have only one thing in them.
-        let plain = matches!(essence.as_str(), "audio/mpeg" | "audio/mp3" | "audio/aac");
+        let plain = matches!(essence.as_str(), "audio/mpeg" | "audio/mp3" | "audio/aac" | "audio/flac");
         return if plain { Support::Probably } else { Support::Maybe };
     };
     let audio = essence.starts_with("audio/");

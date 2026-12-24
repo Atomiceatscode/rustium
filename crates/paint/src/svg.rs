@@ -209,6 +209,11 @@ pub fn render_document_with(source: &str, min_pixels: f32, fragment: &str, load:
     Some(b)
 }
 
+/// The size that an `<svg>` element wants to have in another page.
+pub fn outline(e: &Element) -> rustium_layout::Outline {
+    let (w, h, ratio) = own_size(e);
+    rustium_layout::Outline { size: crate::bitmap::default_size(w, h, ratio), ratio, fills: w.is_none() && h.is_none() && ratio.is_some(), swapped: false }
+}
 /// Width, height and ratio that an `<svg>` element gives itself.
 fn own_size(e: &Element) -> (Option<f32>, Option<f32>, Option<f32>) {
     let view = e.seen("viewBox").map(numbers).filter(|v| v.len() == 4 && v[2] > 0.0 && v[3] > 0.0);

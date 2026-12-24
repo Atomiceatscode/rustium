@@ -10,6 +10,7 @@ pub(crate) mod custom;
 mod event;
 pub(crate) mod frames;
 mod geometry;
+pub(crate) mod holders;
 pub(crate) mod html;
 pub(crate) mod markup;
 mod idb;
@@ -34,7 +35,7 @@ use std::rc::Rc;
 pub(crate) use canvas::{canvas_size, Surface};
 pub(crate) use frames::Frames;
 pub(crate) use node::{keep_from_running, own};
-pub(crate) use event::{field, forget_listeners, fire, fire_simple, is_listened, new_event, report, EventData, Target};
+pub(crate) use event::{field, fire_of, forget_listeners, fire, fire_simple, is_listened, new_event, report, EventData, Target};
 pub(crate) use html::{is_blocked, is_focusable, labeled_control, select_index, selected_index, set_checked};
 pub(crate) use geometry::{scroll_into_view, scroll_rect_into_view, Align};
 pub(crate) use node::{byte_at, units};
@@ -911,6 +912,9 @@ fn trace(vm: &Vm, realm: u32, out: &mut Vec<Value>) {
         trace_core(core, out);
     }
     let Some(shared) = shared else { return };
+    // Realms that are about to go keep what they have to themselves.
+    let faded = &shared.js.faded;
+    shared.js.custom.trace(|r| if realm == vm.realm { !faded.contains_key(&r) } else { r == realm && faded.contains_key(&r) }, out);
     shared.frames.trace_foreign(realm, out);
     if realm != vm.realm {
         if let Some(nodes) = shared.js.faded.get(&realm) {
@@ -950,6 +954,7 @@ fn swept(vm: &mut Vm, gone: &[u32]) {
     }
     frames::swept(vm, gone);
     for r in gone {
+        js(vm).custom.forget(*r);
         let nodes = js(vm).faded.remove(r).unwrap_or_default();
         let dead: std::collections::HashSet<u32> = nodes
             .into_iter()
@@ -979,7 +984,6 @@ fn trace_core(core: &Core, out: &mut Vec<Value>) {
     out.extend(js.hosted.values().chain(js.fetches.values()).copied());
     out.push(js.event);
     out.extend(js.selection.into_iter().chain(js.shared).map(Value::Obj));
-    js.custom.trace(out);
     js.scripts.trace(out);
     js.timers.trace(out);
 }
@@ -991,6 +995,9 @@ pub(crate) fn run_task(vm: &mut Vm, t: Task) {
             let target = target.map_or(Target::Window, Target::Node);
             fire_simple(vm, target, kind, bubbles, false);
         }
+        Task::Run(n, url, first) => frames::run_address(vm, n, &url, first),
+        Task::Code(url) => drop(window::run_url(vm, &url)),
+        Task::Hold(n) => holders::update(vm, n),
         Task::Reveal => crate::pointed::reveal(vm),
         Task::Violation(v, at) => window::violated(vm, *v, at),
         Task::Submit(s) => {

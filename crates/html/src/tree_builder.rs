@@ -102,6 +102,8 @@ pub struct TreeBuilder {
     pub unclosed: Option<NodeId>,
     /// The fragment is parsed right into a tree.
     pub streams: bool,
+    /// A missing DOCTYPE does not make it an old page.
+    pub modern: bool,
     /// Whether the fragment goes into a form.
     pub in_form: bool,
     /// The context is in a document in quirks mode.
@@ -178,6 +180,7 @@ impl TreeBuilder {
             unclosed: None,
             in_form: false,
             streams: false,
+            modern: false,
             quirks: QuirksMode::NoQuirks,
         }
     }
@@ -760,7 +763,7 @@ impl TreeBuilder {
                 Done
             }
             t => {
-                self.doc.quirks = QuirksMode::Quirks;
+                self.doc.quirks = if self.modern { QuirksMode::NoQuirks } else { QuirksMode::Quirks };
                 self.mode = Mode::BeforeHtml;
                 Reprocess(t)
             }

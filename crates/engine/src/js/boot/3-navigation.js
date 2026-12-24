@@ -144,6 +144,37 @@ expose('NavigationActivation', NavigationActivation);
 const navigationTypes = ['push', 'replace', 'reload', 'traverse'];
 const oneOf = (v, list, what) => { v = `${v}`; if (!list.includes(v)) throw new TypeError(`${what}: The provided value '${v}' is not a valid enum value.`); return v; };
 const dictionary = (v, what) => { if (v === undefined || v === null) return {}; if (typeof v !== 'object' && !callable(v)) throw new TypeError(`${what}: The provided value is not of type 'object'.`); return v; };
+const viewTransitionOf = (d, what) => { const v = d.viewTransition ?? null; if (v !== null && !(callable(global.ViewTransition) && v instanceof global.ViewTransition)) throw new TypeError(`${what}: Failed to read the 'viewTransition' property: Failed to convert value to 'ViewTransition'.`); return v; };
+class PageRevealEvent extends Event {
+  #transition;
+  constructor(type, init) {
+    const what = "Failed to construct 'PageRevealEvent'";
+    if (!arguments.length) throw new TypeError(`${what}: 1 argument required, but only 0 present.`);
+    super(type, init);
+    this.#transition = viewTransitionOf(dictionary(init, what), what);
+  }
+  get viewTransition() { return this.#transition; }
+}
+expose('PageRevealEvent', PageRevealEvent);
+class PageSwapEvent extends Event {
+  #transition; #activation;
+  constructor(type, init) {
+    const what = "Failed to construct 'PageSwapEvent'";
+    if (!arguments.length) throw new TypeError(`${what}: 1 argument required, but only 0 present.`);
+    super(type, init);
+    const d = dictionary(init, what), a = d.activation ?? null;
+    if (a !== null && !(a instanceof NavigationActivation)) throw new TypeError(`${what}: Failed to read the 'activation' property: Failed to convert value to 'NavigationActivation'.`);
+    this.#activation = a; this.#transition = viewTransitionOf(d, what);
+  }
+  get activation() { return this.#activation; }
+  get viewTransition() { return this.#transition; }
+}
+expose('PageSwapEvent', PageSwapEvent);
+register('revealed', () => { N.fire(global, new PageRevealEvent('pagereveal')); });
+register('swapping', (type, list) => {
+  const activation = list && new NavigationActivation(SECRET, { from: currentOne(), entry: entryObject(list), type });
+  N.fire(global, new PageSwapEvent('pageswap', { activation }));
+});
 class NavigationCurrentEntryChangeEvent extends Event {
   #type = null; #from;
   constructor(type, init) {
@@ -423,10 +454,13 @@ register('travelEnded', (id) => {
 });
 register('navigated', () => {
   state = null;
-  if (!navigationObject) return;
+  if (!navigationObject) return false;
   const s = navs.event && interception(navs.event);
   if (s?.note !== undefined) N.navState(dataOf(currentOne()).id, s.note);
+  // Whether a handler takes care of the rest.
+  const taken = !!s && s.phase !== 'none';
   entriesChanged(s ? s.type : 'push');
+  return taken;
 });
 register('stopped', (gone) => {
   if (!navigationObject) return;
@@ -542,7 +576,7 @@ function traverseBy(which, info, what) {
     const e = l.find((e) => e.key === key);
     if (!e) return refused(error('InvalidStateError', `Failed to execute '${what}' on 'Navigation': Invalid key`));
     navs.traversals.set(key, t = newTracker(info, undefined));
-    N.navGo(e.id);
+    try { N.navGo(e.id); } catch (e) { navs.traversals.delete(key); return refused(e); }
   }
   return { committed: t.committed.promise, finished: t.finished.promise };
 }

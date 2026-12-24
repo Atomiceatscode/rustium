@@ -154,3 +154,24 @@ fn junk() {
         }
     }
 }
+
+#[test]
+fn ogg_pages() {
+    let page = |flags: u8, end: u64, sizes: &[u8], body: &[u8]| {
+        [&b"OggS\0"[..], &[flags], &end.to_le_bytes(), &7u32.to_le_bytes(), &[0; 8], &[sizes.len() as u8], sizes, body].concat()
+    };
+    let head = [&b"OpusHead\x01\x02"[..], &[0x38, 1, 0x80, 0xbb, 0, 0, 0, 0, 0]].concat();
+    // A packet of 20 ms that goes on in a second page, and one that is cut.
+    let long = [&[0x98u8][..], &[1; 299]].concat();
+    let file = [
+        page(2, 0, &[19], &head),
+        page(0, 0, &[8], b"OpusTags"),
+        page(0, u64::MAX, &[255], &long[..255]),
+        page(5, 1440, &[45, 2], &[&long[255..], &[0x98, 1]].concat()),
+    ];
+    let (mut d, mut out) = (Demuxer::new(), Vec::new());
+    file.concat().chunks(50).for_each(|c| d.push(c, &mut out).unwrap());
+    assert!(matches!(&out[0], Item::Start { tracks, .. } if tracks[0].shape == Shape::Audio { rate: 48000, channels: 2 }));
+    let got: Vec<_> = packets(&out).map(|p| (p.pts, (p.duration * 1000.0).round(), p.data.len())).collect();
+    assert_eq!(got, [(0.0, 20.0, 300), (0.02, 10.0, 2)]);
+}

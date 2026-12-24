@@ -86,6 +86,8 @@ struct Context {
     open: bool,
     /// What its element has asked for, why, and when.
     timed: Option<(Url, &'static str, std::time::Instant)>,
+    /// It is its element that has asked for it, and may show something else.
+    held: bool,
     /// The document that has been asked for.
     loading: Option<LoadId>,
     /// Its `load` event is over, so that the parent's can come.
@@ -113,7 +115,7 @@ struct Context {
 /// What an empty document takes over from the document that asked for it.
 struct Heir {
     origin: String,
-    domain: Option<String>,
+    domain: Rc<RefCell<Option<String>>>,
     base: Url,
     address: Url,
     rules: crate::policy::Rules,
@@ -149,6 +151,13 @@ pub(crate) struct Frames {
     top: u32,
     /// How many documents are being told that they are about to go.
     leaving: u32,
+    /// Which origins the windows of a group have on their own. The first
+    /// document decides.
+    keyed: HashMap<(u32, String), bool>,
+    /// Whether a document was just sent somewhere by one that may not do so.
+    refused: bool,
+    /// The contexts whose documents are being asked whether they may go.
+    asked: Vec<u32>,
     /// Who sends a context somewhere, if not its own document.
     sender: Option<Rc<Heir>>,
     /// The histories of windows.
@@ -174,16 +183,21 @@ struct Entry {
     note: Option<Vec<Item>>,
     scroll: Option<(f32, f32)>,
     heir: Option<Rc<Heir>>,
+    /// Its document does not want others to know its address.
+    quiet: bool,
 }
 impl Entry {
     fn new(url: Url, realm: u32, origin: String) -> Entry {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        Entry { url, realm, state: 0, data: None, origin, key: id, id, note: None, scroll: None, heir: None }
+        Entry { url, realm, state: 0, data: None, origin, key: id, id, note: None, scroll: None, heir: None, quiet: false }
     }
 }
 impl Entry {
+    fn ids(&self) -> (u64, u64) {
+        (self.key, self.id)
+    }
     fn names(&self) -> (u64, u64, String, String) {
         (self.key, self.id, self.url.to_string(), self.origin.clone())
     }
@@ -240,11 +254,6 @@ impl Frames {
     pub fn stray(&self, document: NodeId) {
         if let Some(&r) = self.of_document.get(&document) {
             self.strays.borrow_mut().insert(r);
-        }
-    }
-    pub fn rename(&mut self, element: NodeId, name: String) {
-        if let Some(&c) = self.of_element.get(&element) {
-            self.contexts[c as usize].name = name;
         }
     }
     pub fn is_frame(&self, element: NodeId) -> bool {
@@ -367,9 +376,23 @@ pub(super) fn home(vm: &Vm, o: ObjId) -> Option<u32> {
 
 // ---- coming and going --------------------------------------------------
 
+fn element_name(core: &Core, n: NodeId) -> &'static str {
+    ["frame", "object", "embed"].into_iter().find(|t| core.doc.is_html(n, t)).unwrap_or("iframe")
+}
+/// The realm of the document around a frame.
+fn c_parent(vm: &Vm, ctx: u32) -> u32 {
+    realm_of_context(vm, core_ref(vm).frames.contexts[ctx as usize].parent)
+}
+/// Takes away the document that an element has.
+pub(super) fn shut(vm: &mut Vm, n: NodeId) {
+    if let Some(&ctx) = frames(vm).of_element.get(&n) {
+        close(vm, ctx);
+        count_children(vm);
+    }
+}
 /// Whether an element has a document of its own in it.
 pub(crate) fn is_container(core: &Core, n: NodeId) -> bool {
-    core.doc.is_html(n, "iframe") || core.doc.is_html(n, "frame")
+    core.doc.is_html(n, "iframe") || core.doc.is_html(n, "frame") || core.is_holder(n) && core.doc.element(n).is_some_and(|e| e.state.framed)
 }
 
 /// An `<iframe>` was inserted, or its address has changed.
@@ -388,8 +411,8 @@ pub(super) fn arrived(vm: &mut Vm, n: NodeId) {
     };
     let core_ = core(vm);
     let e = core_.doc.element(n);
-    let srcdoc = e.and_then(|e| e.attr("srcdoc")).map(str::to_string);
-    let src = e.and_then(|e| e.attr("src")).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let srcdoc = e.filter(|e| e.name == "iframe").and_then(|e| e.attr("srcdoc")).map(str::to_string);
+    let src = e.and_then(|e| e.attr(if e.name == "object" { "data" } else { "src" })).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let url = src.and_then(|s| core_.resolve(&s).ok());
     let policy = core_.policy_of(n).unwrap_or(core_.referral());
     let lazy = core_.is_lazy(n);
@@ -437,9 +460,11 @@ pub(super) fn arrived(vm: &mut Vm, n: NodeId) {
                 if frames(vm).of_element.get(&n) != Some(&ctx) {
                     return;
                 }
-                let r = realm_of_context(vm, ctx);
-                within(vm, r, |vm| window::run_url(vm, &u));
-                fire_load(vm, n);
+                // Not before the current script is over.
+                core(vm).tasks.push_back(Task::Run(n, u, known.is_none()));
+                return;
+            }
+            if known.is_some() && move_within(vm, ctx, &u) {
                 return;
             }
             if known.is_some() && !hears(vm, ctx, &u) {
@@ -448,13 +473,17 @@ pub(super) fn arrived(vm: &mut Vm, n: NodeId) {
             let core_ = core(vm);
             let (referrer, initiator) = (Some(core_.source_url()), core_.initiator());
             let how = manner(vm, ctx, &u, false);
-            let name = if core(vm).doc.is_html(n, "frame") { "frame" } else { "iframe" };
+            let name = element_name(core(vm), n);
             frames(vm).contexts[ctx as usize].heir = None;
+            frames(vm).contexts[ctx as usize].held = true;
             frames(vm).contexts[ctx as usize].timed = matches!(u.scheme.as_str(), "http" | "https").then(|| (u.clone(), name, std::time::Instant::now()));
             load(vm, ctx, u, Request { referrer, initiator, policy, ..Default::default() }, how);
         }
         _ if known.is_some() => {
             if let Some(u) = url.or(Url::parse("about:blank").ok()) {
+                if move_within(vm, ctx, &u) {
+                    return;
+                }
                 let how = manner(vm, ctx, &u, false);
                 frames(vm).contexts[ctx as usize].heir = None;
                 load(vm, ctx, u, Request::default(), how);
@@ -487,6 +516,28 @@ pub(super) fn wake(vm: &mut Vm, n: NodeId) -> bool {
     });
     true
 }
+/// Follows a new address of a frame that only differs in the fragment.
+fn move_within(vm: &mut Vm, ctx: u32, url: &Url) -> bool {
+    let realm = realm_of_context(vm, ctx);
+    let near = |c: &Core| c.url.without_fragment() == url.without_fragment();
+    if url.fragment.is_none() || frames(vm).contexts[ctx as usize].loading.is_some() || !core_of(vm, realm).is_some_and(near) {
+        return false;
+    }
+    let heir = Heir::of(core(vm));
+    frames(vm).reason = Reason::default();
+    enter_context(vm, ctx, |vm| {
+        frames(vm).sender = Some(heir);
+        begin_navigation(vm, url.clone(), Request::default(), None);
+        frames(vm).sender = None;
+    });
+    // Others must not learn that it was the same page.
+    let c = &frames(vm).contexts[ctx as usize];
+    let (realm, element) = (c.realm, c.element);
+    if !is_same_origin(vm, realm) {
+        core(vm).tasks.push_back(Task::Event { target: element, kind: "load", bubbles: false });
+    }
+    true
+}
 /// Tells the document in a frame that its element brings another one.
 fn hears(vm: &mut Vm, ctx: u32, url: &Url) -> bool {
     if frames(vm).contexts[ctx as usize].fresh {
@@ -496,6 +547,19 @@ fn hears(vm: &mut Vm, ctx: u32, url: &Url) -> bool {
     frames(vm).reason = Reason::default();
     enter_context(vm, ctx, |vm| announce(vm, kind, url, false)) && frames(vm).contexts[ctx as usize].open
 }
+/// Runs the code in the address of a frame. `first` is for the first address
+/// that it has, where a `load` event comes even without a new document.
+pub(super) fn run_address(vm: &mut Vm, n: NodeId, url: &Url, first: bool) {
+    let Some(&ctx) = frames(vm).of_element.get(&n) else { return };
+    let r = realm_of_context(vm, ctx);
+    if !is_same_origin(vm, r) {
+        return core(vm).log("error", "Blocked a frame from running code in a cross-origin frame.");
+    }
+    let shown = within(vm, r, |vm| window::run_url(vm, url));
+    if first && !shown && frames(vm).of_element.get(&n) == Some(&ctx) {
+        fire_load(vm, n);
+    }
+}
 fn fire_load(vm: &mut Vm, n: NodeId) {
     fire_simple(vm, Target::Node(n), "load", false, false);
 }
@@ -503,7 +567,7 @@ fn fire_load(vm: &mut Vm, n: NodeId) {
 impl Context {
     fn new(realm: u32, proxy: Option<ObjId>, name: String) -> Context {
         Context {
-            timed: None,
+            timed: None, held: false,
             element: None, parent: 0, opener: None, group: 0, sandbox: None, source: None, heir: None, how: How::Replace, policy: None, fresh: true, closing: false, place: [0.0; 2], popup: false,
             realm, proxy, name, open: true, loading: None, loaded: true, aside: false, put_off: None, fitted: true, came: None, before: None, note: None, asked: false, free: true, back_to: None,
         }
@@ -517,6 +581,7 @@ fn begin(vm: &mut Vm) {
         core.frames.contexts.push(Context { loaded: false, fresh: false, ..Context::new(0, None, core.name.clone()) });
         core.frames.of_realm.push(0);
         core.frames.of_document.insert(page, 0);
+        core.frames.keyed.insert((0, core.origin.clone()), core.rules.keyed);
     }
 }
 /// The context around another one.
@@ -754,6 +819,7 @@ pub(super) fn moved(vm: &mut Vm, old: Url, replace: bool, state: u32, data: Opti
     }
     let ctx = here(vm);
     let (realm, url, origin) = (vm.realm, core(vm).url.clone(), core(vm).origin.clone());
+    let replace = replace || ctx != 0 && frames(vm).contexts[ctx as usize].fresh;
     let new = Entry { state, data, ..Entry::new(url, realm, origin.clone()) };
     record(vm, ctx, Entry::new(old, realm, origin), new, replace);
 }
@@ -781,6 +847,11 @@ pub(super) fn known_scroll(vm: &mut Vm) -> Option<(f32, f32)> {
 /// circumstances.
 pub(super) fn begin_navigation(vm: &mut Vm, url: Url, mut request: Request, replace: Option<bool>) {
     let ctx = here(vm);
+    // It cannot choose another way while it is asked whether it may go.
+    if frames(vm).asked.contains(&ctx) {
+        frames(vm).reason = Reason::default();
+        return;
+    }
     let fresh = frames(vm).contexts.get(ctx as usize).is_some_and(|c| c.fresh && ctx != 0);
     let core_ = core(vm);
     let near = core_.frames.sender.as_ref().is_none_or(|s| s.origin == core_.origin);
@@ -803,7 +874,9 @@ pub(super) fn begin_navigation(vm: &mut Vm, url: Url, mut request: Request, repl
         told(vm, "stopped", &[]);
         return core(vm).actions.push(Action::Download { url, name });
     }
-    if !within_page && !fresh {
+    if !within_page {
+        core(vm).tasks.retain(|t| !matches!(t, Task::Code(_)));
+        unplan(vm, ctx);
         about_to_leave(vm, ctx);
         if !is_shown(vm) {
             return;
@@ -821,18 +894,29 @@ pub(super) fn begin_navigation(vm: &mut Vm, url: Url, mut request: Request, repl
         if let Some(n) = core(vm).target {
             let block = if core(vm).pointed_at.found.is_empty() { Align::Start } else { Align::Center };
             bubble(vm, n, block, Align::Nearest);
+            // The focus goes there as well.
+            let to = Some(n).filter(|&n| super::html::is_focusable(core_ref(vm), n));
+            crate::interact::set_focus(vm, to);
+            if !is_shown(vm) {
+                return;
+            }
         }
         let url = core(vm).url.clone();
         moved(vm, old.clone(), replace, 0, None);
-        told(vm, "navigated", &[]);
+        if !matches!(told(vm, "navigated", &[]), Value::Bool(true)) {
+            super::event::fire_of(vm, Target::Window, c::POP_STATE_EVENT, "popstate", &[("state", Value::Null)]);
+        }
         if old.to_string() != url.to_string() {
             window::hash_changed(vm, &old, &url);
         }
         return;
     }
     if request.referrer.is_none() {
-        let core = core(vm);
-        (request.referrer, request.initiator, request.policy) = (Some(core.source_url()), core.initiator(), core.referral());
+        let by = vm.calling_realm().unwrap_or(vm.realm);
+        within(vm, by, |vm| {
+            let core = core(vm);
+            (request.referrer, request.initiator, request.policy) = (Some(core.source_url()), core.initiator(), core.referral());
+        });
     }
     // A script may set the `location` of another window.
     let by = vm.calling_realm().unwrap_or(vm.realm);
@@ -844,6 +928,24 @@ pub(super) fn begin_navigation(vm: &mut Vm, url: Url, mut request: Request, repl
     // The latest one wins.
     actions.retain(|a| !matches!(a, Action::Navigate { .. } | Action::Reload));
     actions.push(Action::Navigate { url, request, replace });
+}
+/// Forgets the forms that were to go to a context a moment later, as it goes
+/// somewhere else.
+fn unplan(vm: &mut Vm, ctx: u32) {
+    // A form does not keep others from going.
+    if core(vm).frames.reason.entries.is_some() {
+        return;
+    }
+    let tasks = std::mem::take(&mut core(vm).tasks);
+    let stay = |t: &Task| !matches!(t, Task::Submit(s) if find(vm, &s.target) == Some(ctx));
+    let left = tasks.into_iter().filter(stay).collect();
+    core(vm).tasks = left;
+}
+/// Whether the document is about to be replaced, so that it has no `load`.
+pub(crate) fn departing(vm: &Vm) -> bool {
+    let core = core_ref(vm);
+    let c = core.frames.contexts.get(here(vm) as usize).filter(|c| c.element.is_some());
+    c.is_some_and(|c| c.loading.is_some() || core.actions.iter().any(|a| matches!(a, Action::Navigate { .. })))
 }
 /// Loads the document again.
 pub(super) fn reload(vm: &mut Vm) {
@@ -866,6 +968,17 @@ fn stop(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     }
     if vm.truthy(arg(args, 0)) {
         return Ok(Value::Undefined);
+    }
+    core(vm).tasks.retain(|t| !matches!(t, Task::Code(_)));
+    unplan(vm, ctx);
+    if !js(vm).scripts.is_complete() {
+        core(vm).parser = None;
+        js(vm).scripts.finish();
+        if let Some(c) = frames(vm).contexts.get_mut(ctx as usize) {
+            c.loaded = true;
+        }
+        let page = core(vm).doc.page;
+        fire_simple(vm, Target::Node(page), "readystatechange", false, false);
     }
     for c in children(vm, ctx) {
         let r = realm_of_context(vm, c);
@@ -915,11 +1028,11 @@ fn own_entries(vm: &mut Vm) -> (Vec<(usize, usize)>, usize) {
     let start = list[..at].iter().rposition(other).map_or(0, |i| i + 1);
     (list[start..end].to_vec(), at - start)
 }
-fn entry_list(vm: &mut Vm, key: u64, id: u64, url: &str, same: bool) -> Value {
+fn entry_list(vm: &mut Vm, key: u64, id: u64, url: Option<&str>, same: bool) -> Value {
     let mark = vm.mark();
     let mut l = Vec::new();
-    for s in [uuid_of(key), uuid_of(id), url.to_string()] {
-        let s = vm.new_str(s);
+    for s in [Some(uuid_of(key)), Some(uuid_of(id)), url.map(str::to_string)] {
+        let s = s.map_or(Value::Null, |s| vm.new_str(s));
         vm.keep(s);
         l.push(s);
     }
@@ -937,10 +1050,10 @@ fn nav_entries(vm: &mut Vm, _: Value, _: &[Value]) -> Res {
     let (list, at) = own_entries(vm);
     let realm = vm.realm;
     let (_, s) = session(vm);
-    let list: Vec<_> = list.iter().map(|l| &s.entries[l.1]).map(|e| (e.key, e.id, e.url.to_string(), e.realm == realm)).collect();
+    let list: Vec<_> = list.iter().map(|l| &s.entries[l.1]).map(|e| (e.key, e.id, Some(e.url.to_string()).filter(|_| !e.quiet || e.realm == realm), e.realm == realm)).collect();
     let mut out = vec![Value::Num(at as f64)];
     for (key, id, url, same) in list {
-        let v = entry_list(vm, key, id, &url, same);
+        let v = entry_list(vm, key, id, url.as_deref(), same);
         vm.keep(v);
         out.push(v);
     }
@@ -973,6 +1086,10 @@ fn nav_go(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     // The last step of an earlier entry is the nearest.
     let step = if i < at { list[i + 1].0 - 1 } else { list[i].0 };
     let n = step as i32 - s.at as i32;
+    if n != 0 && !may_travel(vm, n) {
+        let m = "The current window does not have permission to go to this entry.";
+        return Err(dom_error(vm, "SecurityError", m));
+    }
     if n != 0 {
         core(vm).actions.push(Action::Go(n));
     }
@@ -994,7 +1111,7 @@ fn nav_came(vm: &mut Vm, _: Value, _: &[Value]) -> Res {
     let Some((kind, (key, id, url, from))) = frames(vm).contexts.get(ctx as usize).and_then(|c| c.came.clone()) else { return Ok(Value::Null) };
     let kind = vm.new_str(kind);
     vm.keep(kind);
-    let from = if from == origin { entry_list(vm, key, id, &url, false) } else { Value::Null };
+    let from = if from == origin { entry_list(vm, key, id, Some(&url), false) } else { Value::Null };
     vm.keep(from);
     Ok(Value::Obj(vm.new_array(vec![kind, from])))
 }
@@ -1050,6 +1167,18 @@ pub(crate) fn travel_by(vm: &mut Vm, delta: i32) {
     if let Some(to) = at.checked_add_signed(delta as isize) {
         travel(vm, to);
     }
+}
+/// Whether the current document may do that. In a sandbox, it cannot change
+/// what is around it.
+pub(crate) fn may_travel(vm: &mut Vm, delta: i32) -> bool {
+    let r = &core(vm).rules;
+    if r.sandbox.is_none() || r.permits("allow-top-navigation") || core(vm).frames.is_empty() {
+        return true;
+    }
+    let (me, (_, s)) = (here(vm), session(vm));
+    let Some(to) = s.at.checked_add_signed(delta as isize).and_then(|to| s.steps.get(to)) else { return true };
+    let moved: Vec<u32> = to.iter().filter(|e| s.steps[s.at].iter().any(|o| o.0 == e.0 && o.1 != e.1)).map(|e| e.0).collect();
+    moved.into_iter().all(|c| std::iter::successors(Some(c), |&c| outside(vm, c)).any(|c| c == me))
 }
 /// Goes to a step in the history of the window of the current document.
 pub(crate) fn travel(vm: &mut Vm, to: usize) {
@@ -1146,7 +1275,9 @@ fn arrived_at(vm: &mut Vm, ctx: u32, old: (Url, u32), was_fresh: bool) {
     let Some(url) = core_of(vm, realm).map(|c| c.url.clone()) else { return };
     let c = &mut frames(vm).contexts[ctx as usize];
     let how = std::mem::replace(&mut c.how, How::Replace);
+    let quiet = core_of(vm, old.1).is_some_and(|c| matches!(c.referral(), ReferrerPolicy::NoReferrer | ReferrerPolicy::Origin));
     within(vm, realm, |vm| {
+        session(vm).1.entries.iter_mut().filter(|e| e.realm == old.1).for_each(|e| e.quiet = quiet);
         if frames(vm).contexts[ctx as usize].opener.is_none() && outside(vm, ctx).is_none() && core_of(vm, old.1).is_some_and(|o| o.origin != core_ref(vm).origin && !o.origin.starts_with("null")) {
             frames(vm).contexts[ctx as usize].name.clear();
         }
@@ -1237,6 +1368,37 @@ fn finish(vm: &mut Vm, ctx: u32) {
 
 /// Puts a new document into a context.
 fn show(vm: &mut Vm, ctx: u32, load: Option<LoadId>, url: &Url, html: &Markup, inherits: bool) {
+    let mark = vm.mark();
+    show_new(vm, ctx, load, url, html, inherits);
+    // What was made for a window may go with it.
+    vm.release(mark);
+}
+/// Fires `pageswap` before another document takes the place of one.
+fn tell_swap(vm: &mut Vm, ctx: u32, url: &Url, known: bool) {
+    let old = realm_of_context(vm, ctx);
+    let c = &frames(vm).contexts[ctx as usize];
+    let kind = match &c.before {
+        Some(b) => b.0,
+        None if c.how == How::Replace => "replace",
+        None if c.how == How::Travel => "traverse",
+        None => "push",
+    };
+    within(vm, old, |vm| {
+        if !super::is_listened(vm, "pageswap") {
+            return;
+        }
+        let (_, s) = session(vm);
+        let there = s.steps[s.at].iter().find(|e| e.0 == ctx).map(|e| &s.entries[e.1]).filter(|_| kind == "traverse");
+        let (key, id) = there.map_or_else(|| Entry::new(url.clone(), 0, String::new()), |e| Entry { key: e.key, id: e.id, ..Entry::new(url.clone(), 0, String::new()) }).ids();
+        let kind = vm.new_str(kind);
+        vm.keep(kind);
+        let entry = if known { entry_list(vm, key, id, Some(&url.to_string()), false) } else { Value::Null };
+        vm.keep(entry);
+        told(vm, "swapping", &[kind, entry]);
+        checkpoint(vm);
+    });
+}
+fn show_new(vm: &mut Vm, ctx: u32, load: Option<LoadId>, url: &Url, html: &Markup, inherits: bool) {
     let c = &core_ref(vm).frames.contexts[ctx as usize];
     let (element, old, proxy) = (c.element, c.realm, c.proxy);
     let first = core_ref(vm).frames.of_realm.get(old as usize) != Some(&ctx);
@@ -1274,6 +1436,7 @@ fn show(vm: &mut Vm, ctx: u32, load: Option<LoadId>, url: &Url, html: &Markup, i
     if goes_on {
         leave(vm, ctx, true);
     } else if !first {
+        tell_swap(vm, ctx, url, same);
         leave(vm, ctx, false);
     }
     let document = core(vm).doc.create(NodeData::Document);
@@ -1305,6 +1468,7 @@ fn show(vm: &mut Vm, ctx: u32, load: Option<LoadId>, url: &Url, html: &Markup, i
         new.creator = Some(heir.address.clone());
         new.domain = heir.domain.clone();
         rules.referrer = heir.rules.referrer;
+        rules.keyed = heir.rules.keyed;
         rules.csp.splice(0..0, heir.rules.csp.iter().cloned());
     } else if matches!(url.scheme.as_str(), "blob" | "data") {
         rules.csp.splice(0..0, outer.rules.csp.iter().cloned());
@@ -1336,6 +1500,11 @@ fn show(vm: &mut Vm, ctx: u32, load: Option<LoadId>, url: &Url, html: &Markup, i
     let source = c_source(vm, ctx).and_then(|s| core_of(vm, s)).is_none_or(|s| s.origin == new.origin);
     if before.is_some() && source {
         new.activation = Some(Activation { until: None });
+    }
+    if !inherits {
+        let group = core_ref(vm).frames.contexts[ctx as usize].group;
+        let wants = new.rules.keyed && Url::parse(&new.origin).is_ok_and(|u| rustium_net::is_trustworthy(&u));
+        new.rules.keyed = *frames(vm).keyed.entry((group, new.origin.clone())).or_insert(wants);
     }
     let realm = vm.new_realm(Some(Box::new(new)));
     let f = frames(vm);
@@ -1382,7 +1551,9 @@ fn c_source(vm: &Vm, ctx: u32) -> Option<u32> {
 fn about_to_leave(vm: &mut Vm, ctx: u32) {
     let realm = realm_of_context(vm, ctx);
     frames(vm).leaving += 1;
-    within(vm, realm, |vm| fire_simple(vm, Target::Window, "beforeunload", false, true));
+    frames(vm).asked.push(ctx);
+    within(vm, realm, |vm| super::event::fire_of(vm, Target::Window, c::BEFORE_UNLOAD_EVENT, "beforeunload", &[]));
+    frames(vm).asked.pop();
     frames(vm).leaving -= 1;
     for c in children(vm, ctx) {
         about_to_leave(vm, c);
@@ -1408,7 +1579,7 @@ fn say_goodbye(vm: &mut Vm, ctx: u32, quietly: bool) {
     }
     within(vm, realm, |vm| {
         if !quietly {
-            fire_simple(vm, Target::Window, "pagehide", false, false);
+            super::event::fire_of(vm, Target::Window, c::PAGE_TRANSITION_EVENT, "pagehide", &[]);
             let page = core(vm).doc.page;
             fire_simple(vm, Target::Node(page), "visibilitychange", true, false);
             let began = std::time::Instant::now();
@@ -1498,7 +1669,7 @@ fn count_children(vm: &mut Vm) {
 fn manner(vm: &Vm, ctx: u32, url: &Url, replace: bool) -> How {
     let c = &core_ref(vm).frames.contexts[ctx as usize];
     let me = &core_ref(vm).origin;
-    let early = core_of(vm, c.realm).is_none_or(|c| !c.js.scripts.is_complete() || c.url.to_string() == url.to_string() && c.origin == *me);
+    let early = core_of(vm, c.realm).is_none_or(|c| !c.js.scripts.load_over || c.url.to_string() == url.to_string() && c.origin == *me);
     if replace || c.fresh || early { How::Replace } else { How::Push }
 }
 /// Requests a document for a context.
@@ -1516,17 +1687,18 @@ fn load(vm: &mut Vm, ctx: u32, mut url: Url, mut request: Request, how: How) {
         let parent = realm_of_context(vm, parent);
         within(vm, parent, |vm| {
             let core = core(vm);
+            let using = if core.is_holder(n) { Use::Object } else { Use::Frame };
             if url.scheme == "http" && crate::policy::upgrades(&core.rules.csp) {
                 url.scheme = "https".into();
             }
-            permitted = url.scheme == "about" || core.may_use(Use::Frame, &url, &url, &Asker::default());
+            permitted = url.scheme == "about" || core.may_use(using, &url, &url, &Asker::default());
             if request.guard.is_none() {
-                request.guard = core.guard(Use::Frame, &url, &Asker::default());
+                request.guard = core.guard(using, &url, &Asker::default());
             }
         });
     }
     let c = &mut frames(vm).contexts[ctx as usize];
-    if !std::mem::take(&mut c.asked) && !c.fresh {
+    if !std::mem::take(&mut c.asked) {
         about_to_leave(vm, ctx);
         if !frames(vm).contexts[ctx as usize].open {
             return;
@@ -1541,13 +1713,8 @@ fn load(vm: &mut Vm, ctx: u32, mut url: Url, mut request: Request, how: How) {
     (c.loading, c.loaded, c.how) = (Some(id), false, how);
     let kind = Load::Document;
     if allowed {
-        if let Some(n) = core_.frames.contexts[ctx as usize].element.and_then(|n| core_ref(vm).doc.element(n)) {
-            let dest = match n.name.as_str() {
-                "frame" => "frame",
-                "object" => "object",
-                "embed" => "embed",
-                _ => "iframe",
-            };
+        if let Some(n) = core_.frames.contexts[ctx as usize].element {
+            let dest = element_name(core_ref(vm), n);
             for (k, v) in [("Sec-Fetch-Dest", dest), ("Sec-Fetch-Mode", "navigate"), ("Upgrade-Insecure-Requests", "1")] {
                 request.headers.push((k.into(), v.into()));
             }
@@ -1622,6 +1789,13 @@ fn document_came(vm: &mut Vm, ctx: u32, load: LoadId, result: Result<Payload, St
         let parent = frames(vm).contexts[ctx as usize].parent;
         core_of(vm, realm_of_context(vm, parent)).filter(|_| framed).map_or((String::new(), "UTF-8"), |c| (c.origin.clone(), c.charset()))
     };
+    let c = &mut frames(vm).contexts[ctx as usize];
+    let holder = c.element.filter(|_| std::mem::take(&mut c.held));
+    let outer = c_parent(vm, ctx);
+    let holder = holder.filter(|&n| core_ref(vm).is_holder(n));
+    if holder.is_some_and(|n| within(vm, outer, |vm| super::holders::came(vm, n, &result))) {
+        return;
+    }
     match result {
         Ok(Payload::Response(r)) => {
             let file = crate::page::attachment(&r);
@@ -1648,6 +1822,10 @@ fn document_came(vm: &mut Vm, ctx: u32, load: LoadId, result: Result<Payload, St
             }
             let welcome = crate::policy::allows_ancestors(&rules.csp, &Default::default(), &r.url, &above);
             let denied = if crate::policy::names_ancestors(&rules.csp) { !welcome } else { denied };
+            if let Some(n) = holder.filter(|&n| denied && core_ref(vm).doc.is_html(n, "object")) {
+                within(vm, outer, |vm| super::holders::fail(vm, n));
+                return;
+            }
             if denied && framed {
                 let html = crate::page::message_page("This content is blocked", &format!("{} refused to connect.", r.url.host_str()));
                 let mut html = Markup::html(html);
@@ -1665,7 +1843,14 @@ fn document_came(vm: &mut Vm, ctx: u32, load: LoadId, result: Result<Payload, St
                 finish(vm, ctx);
                 frames(vm).contexts[ctx as usize].loaded = false;
                 let r = realm_of_context(vm, ctx);
-                within(vm, r, |vm| completed(vm, false));
+                within(vm, r, |vm| {
+                    let core = core(vm);
+                    // The empty page is never of the same origin as an address.
+                    if let Some(c) = core.creator.as_ref().filter(|c| matches!(c.scheme.as_str(), "http" | "https")) {
+                        core.referrer = if matches!(core.referral(), ReferrerPolicy::NoReferrer) { String::new() } else { format!("{}/", c.origin()) };
+                    }
+                    completed(vm, false)
+                });
             }
         }
         other => {
@@ -1690,6 +1875,17 @@ pub(crate) fn completed(vm: &mut Vm, at_once: bool) {
     }
     let (n, parent) = (c.element, c.parent);
     let parent = realm_of_context(vm, parent);
+    if let Some(n) = n.filter(|&n| core_ref(vm).is_holder(n)) {
+        let size = super::holders::drawn_size(core(vm));
+        within(vm, parent, |vm| {
+            let core = core(vm);
+            match size {
+                Some(s) => core.framed.insert(n, s),
+                None => core.framed.remove(&n),
+            };
+            core.mark(crate::core::Dirty::Layout);
+        });
+    }
     within(vm, parent, |vm| match n {
         Some(n) if at_once => {
             fire_simple(vm, Target::Node(n), "load", false, false);
@@ -1716,7 +1912,10 @@ pub(crate) fn reopened(vm: &mut Vm) {
 /// Whether the `load` event has to wait for frames.
 pub(crate) fn waiting(vm: &Vm) -> bool {
     let me = here(vm);
-    core_ref(vm).frames.contexts.iter().skip(1).any(|c| c.open && c.parent == me && c.element.is_some() && !c.loaded && !c.aside)
+    core_ref(vm).frames.contexts.iter().skip(1).any(|c| {
+        let busy = || core_of(vm, c.realm).is_some_and(|c| c.tasks.iter().any(|t| matches!(t, Task::Code(_) | Task::Run(..))));
+        c.open && c.parent == me && c.element.is_some() && !c.aside && (!c.loaded || busy())
+    })
 }
 
 /// Makes a window the one that the browser deals with, and its realm the
@@ -2079,7 +2278,7 @@ const PLACE: u32 = 1 << 31;
 pub(super) const NAMES: u64 = 1 << 41;
 
 pub(super) fn is_same_origin(vm: &Vm, realm: u32) -> bool {
-    let same = |a: &Core, b: &Core| match (&a.domain, &b.domain) {
+    let same = |a: &Core, b: &Core| match (&*a.domain.borrow(), &*b.domain.borrow()) {
         (None, None) => a.origin == b.origin,
         // Both have agreed on a part of their names.
         (Some(x), Some(y)) => x == y && a.origin.split(':').next() == b.origin.split(':').next(),
@@ -2225,11 +2424,13 @@ fn window_name(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
 pub(crate) fn find(vm: &mut Vm, name: &str) -> Option<u32> {
     let me = here(vm);
     let (parent, top) = (outside(vm, me).unwrap_or(me), top_of(vm, me));
+    let alone = core(vm).frames.is_empty() && core(vm).name == name;
     match name.to_ascii_lowercase().as_str() {
         "" | "_self" => Some(me),
         "_parent" => Some(parent),
         "_top" => Some(top),
         "_blank" => None,
+        _ if alone => Some(me),
         _ => {
             // A name stays with its element until a script changes it.
             let f = &core_ref(vm).frames;
@@ -2263,11 +2464,13 @@ fn may_steer(vm: &mut Vm, ctx: u32) -> bool {
     let core = core_ref(vm);
     let now = std::time::Instant::now();
     let active = core.activation.as_ref().and_then(|a| a.until).is_some_and(|t| t > now);
+    let known = core.rules.sandbox.is_none() && std::iter::successors(Some(ctx), |&c| outside(vm, c)).any(|c| is_same_origin(vm, realm_of_context(vm, c)));
     if core.rules.sandbox.is_some() {
         let r = &core.rules;
         return if above { r.permits("allow-top-navigation") || r.permits("allow-top-navigation-by-user-activation") && active } else { opened };
     }
-    !above || same || core.activation.is_some()
+    // Frames of others belong to what is around them.
+    known || same || if above { core.activation.is_some() } else { outside(vm, ctx).is_none() }
 }
 /// Navigates another context on behalf of the current document.
 pub(crate) fn navigate(vm: &mut Vm, ctx: u32, url: Url, mut request: Request) {
@@ -2279,6 +2482,7 @@ pub(crate) fn navigate(vm: &mut Vm, ctx: u32, url: Url, mut request: Request) {
         (request.referrer, request.initiator, request.policy) = (Some(core.source_url()), core.initiator(), core.referral());
     }
     if !may_steer(vm, ctx) {
+        frames(vm).refused = true;
         return core(vm).log("error", &format!("Unsafe attempt to initiate navigation to '{url}'. The frame attempting it is not allowed to."));
     }
     let url = if url.scheme == "javascript" {
@@ -2288,12 +2492,17 @@ pub(crate) fn navigate(vm: &mut Vm, ctx: u32, url: Url, mut request: Request) {
         url
     };
     let me = core(vm).origin.clone();
+    let realm = realm_of_context(vm, ctx);
+    let near = |c: &Core| url.fragment.is_some() && c.url.without_fragment() == url.without_fragment();
+    if url.scheme != "javascript" && !core_of(vm, realm).is_some_and(near) {
+        unplan(vm, ctx);
+    }
     frames(vm).contexts[ctx as usize].source = Some(vm.realm);
     let heir = Heir::of(core(vm));
     enter_context(vm, ctx, |vm| {
         if url.scheme == "javascript" {
             if core(vm).origin == me {
-                window::run_url(vm, &url);
+                core(vm).tasks.push_back(Task::Code(url));
             }
         } else {
             frames(vm).sender = Some(heir);
@@ -2520,7 +2729,14 @@ fn go(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     let to = text(vm, args, 0)?;
     frames(vm).reason = Reason { early: matches!(vm.captured(1), Value::Bool(true)), ..Default::default() };
     match core(vm).resolve(&to) {
-        Ok(url) => navigate(vm, ctx as u32, url, Request::default()),
+        Ok(url) => {
+            frames(vm).refused = false;
+            navigate(vm, ctx as u32, url, Request::default());
+            if std::mem::take(&mut frames(vm).refused) {
+                let m = "The current window does not have permission to navigate the target frame.";
+                return Err(dom_error(vm, "SecurityError", m));
+            }
+        }
         Err(_) => return Err(dom_error(vm, "SyntaxError", format!("'{to}' is not a valid URL."))),
     }
     Ok(Value::Undefined)
@@ -2653,7 +2869,7 @@ pub(super) const NATIVES: &[M] = &[
     M::Fn("domain", 0, |vm, _, _| {
         let core = core(vm);
         let host = Url::parse(&core.origin).map(|u| u.host_str()).unwrap_or_default();
-        let d = core.domain.clone().unwrap_or(host);
+        let d = core.domain.borrow().clone().unwrap_or(host);
         Ok(vm.new_str(d))
     }),
     M::Fn("setDomain", 1, |vm, _, args| {
@@ -2661,13 +2877,13 @@ pub(super) const NATIVES: &[M] = &[
         let shown = is_shown(vm) || core(vm).frames.is_empty();
         let core_ = core(vm);
         let host = Url::parse(&core_.origin).map(|u| u.host_str()).unwrap_or_default();
-        let now = core_.domain.clone().unwrap_or(host);
+        let now = core_.domain.borrow().clone().unwrap_or(host);
         let boxed = core_.rules.sandbox.is_some();
         if !shown || boxed || now.is_empty() || !rustium_net::may_relax(&now, &to) {
             return Err(dom_error(vm, "SecurityError", format!("Failed to set the 'domain' property on 'Document': '{to}' is not a suffix of '{now}'.")));
         }
-        if core_.rules.loose {
-            core_.domain = Some(to);
+        if !core_.rules.keyed {
+            *core_.domain.borrow_mut() = Some(to);
         } else {
             core_.log("warning", "document.domain mutation is ignored because the surrounding agent cluster is origin-keyed.");
         }
@@ -2772,7 +2988,7 @@ pub(super) const NATIVES: &[M] = &[
         string(vm, o)
     }),
     // Whether no document of another origin can come near this one.
-    M::Fn("isKeyed", 0, |vm, _, _| Ok(Value::Bool(!core(vm).rules.loose))),
+    M::Fn("isKeyed", 0, |vm, _, _| Ok(Value::Bool(core(vm).rules.keyed))),
     M::Fn("newOrigin", 0, |vm, _, _| {
         let o = core(vm).env.opaque_origin();
         string(vm, o)

@@ -39,6 +39,8 @@ struct Definition {
 /// A registry of definitions.
 struct Scope {
     object: Value,
+    /// The realm that it goes with.
+    realm: u32,
     /// It belongs to a window.
     global: bool,
     names: HashMap<String, usize>,
@@ -90,11 +92,22 @@ pub(crate) struct Registry {
 }
 
 impl Registry {
-    pub fn trace(&self, out: &mut Vec<Value>) {
-        out.extend(self.scopes.iter().map(|s| s.object));
-        for d in &self.defs {
+    /// What there is for the realms that `with` accepts.
+    pub fn trace(&self, with: impl Fn(u32) -> bool, out: &mut Vec<Value>) {
+        out.extend(self.scopes.iter().filter(|s| with(s.realm)).map(|s| s.object));
+        for d in self.defs.iter().filter(|d| d.ctor.0 != u32::MAX && with(self.scopes[d.scope as usize].realm)) {
             out.push(Value::Obj(d.ctor));
             out.extend(d.calls);
+        }
+    }
+    /// Forgets what went with a realm.
+    pub fn forget(&mut self, realm: u32) {
+        for d in self.defs.iter_mut().filter(|d| self.scopes[d.scope as usize].realm == realm) {
+            self.active.remove(&d.ctor);
+            (d.ctor, d.calls) = (ObjId(u32::MAX), [Value::Undefined; CALLS]);
+        }
+        for s in self.scopes.iter_mut().filter(|s| s.realm == realm) {
+            *s = Scope { object: Value::Undefined, realm: u32::MAX, global: s.global, names: HashMap::new(), ctors: HashMap::new() };
         }
     }
     /// Whether anything is defined at all.
@@ -364,10 +377,10 @@ pub(super) fn lacks_shadow(vm: &mut Vm, n: NodeId) -> bool {
 /// `newRegistry(object, global)`: its number.
 fn new_registry(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     let global = matches!(arg(args, 1), Value::Bool(true));
-    let page = page(vm);
+    let (page, realm) = (page(vm), vm.realm);
     let r = &mut js(vm).custom;
     let i = r.scopes.len() as u32;
-    r.scopes.push(Scope { object: arg(args, 0), global, names: HashMap::new(), ctors: HashMap::new() });
+    r.scopes.push(Scope { object: arg(args, 0), realm, global, names: HashMap::new(), ctors: HashMap::new() });
     if global {
         r.globals.insert(page, i);
     }

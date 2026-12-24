@@ -107,7 +107,8 @@ pub(crate) fn next_wake(core: &Core) -> Option<Instant> {
     if !core.tasks.is_empty() || !core.actions.is_empty() || !t.idle.is_empty() || core.js.scripts.hurry || core.has_storage_news() {
         return Some(Instant::now());
     }
-    let frame = (!t.frames.is_empty() || (t.watching && t.seen != core.generation)).then_some(t.last_frame + FRAME);
+    let refits = core.refitted && !core.choosing.is_empty();
+    let frame = (refits || !t.frames.is_empty() || (t.watching && t.seen != core.generation)).then_some(t.last_frame + FRAME);
     let glide = (!core.glides.is_empty()).then_some(core.motion.now + FRAME);
     let frame = [frame, glide, super::motion::wake(core)].into_iter().flatten().reduce(f64::min);
     let timer = t.list.iter().map(|t| t.due).reduce(f64::min);
@@ -315,9 +316,10 @@ pub(crate) fn later(vm: &mut Vm, n: NodeId, skipped: bool) {
 
 /// Animation frame callbacks, then observers of the layout.
 fn frame(vm: &mut Vm, time: f64) {
+    let reveals = !core(vm).revealed;
     let t = &mut js(vm).timers;
-    let is_idle = t.frames.is_empty() && !t.watching;
-    if is_idle && core(vm).placed.is_empty() && !core(vm).has_skipping() && !core(vm).refitted && core(vm).choosing.is_empty() {
+    let is_idle = t.frames.is_empty() && !t.watching && !reveals;
+    if is_idle && core(vm).placed.is_empty() && !core(vm).has_skipping() && !core(vm).refitted && core(vm).choosing.is_empty() && core(vm).holders.is_empty() {
         return;
     }
     let t = &mut js(vm).timers;
@@ -330,6 +332,13 @@ fn frame(vm: &mut Vm, time: f64) {
     for (_, f) in early {
         enter(vm);
         callback(vm, f, Value::Undefined, &[]);
+    }
+    if reveals && core(vm).pending_sheets == 0 {
+        core(vm).revealed = true;
+        if super::is_listened(vm, "pagereveal") {
+            super::frames::told(vm, "revealed", &[]);
+            checkpoint(vm);
+        }
     }
     let frames = std::mem::take(&mut js(vm).timers.frames);
     frames.iter().for_each(|f| vm.keep(f.1));
@@ -363,6 +372,7 @@ fn frame(vm: &mut Vm, time: f64) {
         }
     }
     core(vm).auto_sizes_react();
+    super::holders::step(vm);
     settle(vm);
 }
 
@@ -462,7 +472,7 @@ fn navigate(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     if url.scheme == "javascript" && vm.caller != vm.realm && !core(vm).frames.is_empty() {
         let from = vm.caller;
         if let Some(u) = frames::within(vm, from, |vm| vet(vm, url, None)) {
-            run_url(vm, &u);
+            core(vm).tasks.push_back(Task::Code(u));
         }
         return Ok(Value::Undefined);
     }
@@ -476,8 +486,9 @@ pub(crate) fn go_to(vm: &mut Vm, url: Url, replace: bool) {
 }
 pub(super) fn go_with(vm: &mut Vm, url: Url, replace: Option<bool>) {
     if url.scheme == "javascript" {
+        // Not before the current script is over.
         if let Some(u) = vet(vm, url, None) {
-            run_url(vm, &u);
+            core(vm).tasks.push_back(Task::Code(u));
         }
         return;
     }
@@ -501,7 +512,9 @@ pub(super) fn vet(vm: &mut Vm, url: Url, node: Option<NodeId>) -> Option<Url> {
     }
 }
 /// Runs a `javascript:` URL.
-pub(super) fn run_url(vm: &mut Vm, url: &Url) {
+/// Tells whether that made a new document.
+pub(super) fn run_url(vm: &mut Vm, url: &Url) -> bool {
+    let mut shown = false;
     if core(vm).scripting {
         let code = url.to_string();
         let code = rustium_url::percent_decode(&code.as_bytes()["javascript:".len()..]);
@@ -512,12 +525,14 @@ pub(super) fn run_url(vm: &mut Vm, url: &Url) {
                 let html = vm.text(v).to_string();
                 frames::settled(vm);
                 script::replace_document(vm, &html);
+                shown = true;
             }
             Ok(_) => {}
             Err(e) => report(vm, e),
         }
         checkpoint(vm);
     }
+    shown
 }
 pub(super) fn hash_changed(vm: &mut Vm, old: &Url, new: &Url) {
     let args = [vm.new_str(old.to_string()), vm.new_str(new.to_string())];
@@ -1149,7 +1164,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         // argument, in the page whose script called.
         M::Fn("resolve", 1, |vm, _, args| {
             let s = text(vm, args, 0)?;
-            let from = if vm.truthy(arg(args, 1)) && !core(vm).frames.is_empty() { vm.caller } else { vm.realm };
+            let from = if vm.truthy(arg(args, 1)) && !core(vm).frames.is_empty() { vm.entry_realm() } else { vm.realm };
             let u = super::frames::within(vm, from, |vm| core(vm).resolve(&s));
             Ok(u.map_or(Value::Null, |u| url_parts(vm, &u)))
         }),
@@ -1158,7 +1173,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let n = vm.to_int32(arg(args, 0))?;
             if n == 0 {
                 frames::reload(vm);
-            } else {
+            } else if frames::may_travel(vm, n) {
                 core(vm).actions.push(Action::Go(n));
             }
             Ok(Value::Undefined)
@@ -1177,12 +1192,20 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             Ok(Value::Undefined)
         }),
         M::Fn("cookie", 0, |vm, _, _| {
+            if core(vm).origin.starts_with("null") && core(vm).rules.sandbox.is_some() {
+                let m = "Failed to read the 'cookie' property from 'Document': The document is sandboxed and lacks the 'allow-same-origin' flag.";
+                return Err(dom_error(vm, "SecurityError", m));
+            }
             let core = core(vm);
             let s = core.env.fetcher.client.script_cookies(&core.url);
             string(vm, s)
         }),
         M::Fn("setCookie", 1, |vm, _, args| {
             let s = text(vm, args, 0)?;
+            if core(vm).origin.starts_with("null") && core(vm).rules.sandbox.is_some() {
+                let m = "Failed to set the 'cookie' property on 'Document': The document is sandboxed and lacks the 'allow-same-origin' flag.";
+                return Err(dom_error(vm, "SecurityError", m));
+            }
             let core = core(vm);
             core.env.fetcher.client.set_script_cookie(&core.url, &s);
             Ok(Value::Undefined)
@@ -1467,6 +1490,10 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         }),
         M::Fn("storage", 1, |vm, _, args| {
             let local = vm.truthy(arg(args, 0));
+            if core(vm).origin.starts_with("null") {
+                let name = if local { "localStorage" } else { "sessionStorage" };
+                return Err(dom_error(vm, "SecurityError", format!("Failed to read the '{name}' property from 'Window': Access is denied for this document.")));
+            }
             Ok(same(vm, page(vm), 40 + local as u8, |vm| {
                 new_exotic(vm, c::STORAGE, 0, Some(Rc::new(collection::Area { local })))
             }))

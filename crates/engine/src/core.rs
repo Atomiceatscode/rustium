@@ -257,6 +257,12 @@ pub(crate) enum Task {
     Violation(Box<Violation>, Option<(String, u32, u32)>),
     /// Goes where a form wants to, whose element this is.
     Submit(Box<Submission>),
+    /// Decides what an `<object>` or `<embed>` shows.
+    Hold(NodeId),
+    /// Runs a `javascript:` address in a frame. The flag is for its first one.
+    Run(NodeId, Url, bool),
+    /// Runs such an address in the document itself.
+    Code(Url),
 }
 pub(crate) struct Submission {
     pub form: NodeId,
@@ -341,6 +347,10 @@ pub struct Core {
     pub(crate) choosing: Vec<NodeId>,
     /// The viewport is not what it was when they were chosen.
     pub(crate) refitted: bool,
+    /// Elements that show something else once they are displayed.
+    pub(crate) holders: Vec<NodeId>,
+    /// The sizes that drawings in frames have by themselves.
+    pub(crate) framed: HashMap<NodeId, rustium_layout::Outline>,
     /// The element with `loading=lazy` that has come near the viewport.
     pub(crate) waking: Option<NodeId>,
     /// What the next requests are because of, if not of what they are for.
@@ -496,8 +506,11 @@ pub struct Core {
     pub(crate) generation: u64,
     /// The address that `document.referrer` shows.
     pub(crate) referrer: String,
-    /// What `document.domain` was set to.
-    pub(crate) domain: Option<String>,
+    /// What `document.domain` was set to, also by documents that got their
+    /// origin from the same one.
+    pub(crate) domain: std::rc::Rc<RefCell<Option<String>>>,
+    /// It had its first frame.
+    pub(crate) revealed: bool,
     pub(crate) pointer: crate::interact::Pointer,
     /// Set for the world of a worker.
     pub(crate) worker: Option<Box<crate::worker::Side>>,
@@ -516,7 +529,9 @@ impl Core {
             }
             Parser::Xml(Box::new(rustium_html::xml::Feed::new(doc)))
         } else {
-            Parser::Html(Box::new(TreeBuilder::new(&markup.text, &Options { scripting, shadow_roots: true })))
+            let mut p = TreeBuilder::new(&markup.text, &Options { scripting, shadow_roots: true });
+            p.modern = url.to_string().starts_with("about:srcdoc") || !matches!(&*markup.mime, "" | "text/html");
+            Parser::Html(Box::new(p))
         };
         let mut c = Core {
             env: env.clone(),
@@ -540,6 +555,8 @@ impl Core {
             waking: None,
             choosing: Vec::new(),
             refitted: false,
+            holders: Vec::new(),
+            framed: HashMap::new(),
             aside: Vec::new(),
             because: None,
             lazy: false,
@@ -637,7 +654,8 @@ impl Core {
             rects: RefCell::new(None),
             generation: 0,
             referrer: String::new(),
-            domain: None,
+            domain: Default::default(),
+            revealed: false,
             pointer: Default::default(),
             worker: None,
         };
@@ -1073,6 +1091,9 @@ impl Core {
                 e.current_src = None;
             }
             self.mark(Dirty::Layout);
+            if self.scripting {
+                self.hold_inner(n);
+            }
         }
         self.tasks.push_back(Task::Event { target: Some(n), kind: if ok { "load" } else { "error" }, bubbles: false });
     }
@@ -1117,14 +1138,17 @@ impl Core {
         let svg = e.ns == rustium_dom::Namespace::Svg;
         let differs = source.as_ref().filter(|_| !svg).filter(|s| e.attr("src") != Some(&s.url)).map(|s| s.url.clone());
         // Other elements show an image if theirs seems to be one.
-        let holder = e.is_html("object") || e.is_html("embed");
-        let source = if holder { held_image(e) } else { source };
-        let differs = if holder { source.as_ref().map(|s| s.url.clone()) } else { differs };
-        if holder && e.current_src != differs {
-            self.mark(Dirty::Layout);
+        if self.is_holder(n) {
+            match held_image(e, !self.scripting) {
+                Some(s) => self.show_held_image(n, s),
+                None if e.current_src.is_some() => {
+                    self.doc.element_mut(n).unwrap().current_src = None;
+                    self.mark(Dirty::Layout);
+                }
+                None => {}
+            }
+            return;
         }
-        let Some(e) = self.doc.element(n) else { return };
-        let is_img = holder;
         if e.current_src != differs {
             if let Some(e) = self.doc.element_mut(n) {
                 e.current_src = differs;
@@ -1133,10 +1157,22 @@ impl Core {
         let Some(s) = source else { return };
         let policy = self.policy_of(n);
         self.ask_for_image(n, policy, &s.url);
-        if !is_img && !svg {
-            return;
+        if svg {
+            self.await_image(n, &s.url);
         }
-        match self.images.get_mut(&s.url) {
+    }
+    /// Shows an image in an `<object>` or `<embed>`.
+    pub(crate) fn show_held_image(&mut self, n: NodeId, s: images::Source) {
+        self.mark(Dirty::Layout);
+        if let Some(e) = self.doc.element_mut(n) {
+            e.current_src = Some(s.url.clone());
+        }
+        let policy = self.policy_of(n);
+        self.ask_for_image(n, policy, &s.url);
+        self.await_image(n, &s.url);
+    }
+    fn await_image(&mut self, n: NodeId, key: &str) {
+        match self.images.get_mut(key) {
             Some(ImageState { loaded: Some(ok), .. }) => {
                 let ok = *ok;
                 self.image_event(n, ok);
@@ -1766,7 +1802,10 @@ impl Core {
     fn lay_out(&mut self, fonts: &mut FontContext, size: f32, w: f32, h: f32) {
         self.zoomed = self.styles.zoomed(&self.doc);
         for pass in 0..5 {
-            let images = |u: &str| self.res.images.get(u).map(|b| b.outline());
+            let images = |u: &str| match u.strip_prefix("frame:") {
+                Some(n) => self.framed.get(&NodeId(n.parse().ok()?)).copied(),
+                None => self.res.images.get(u).map(|b| b.outline()),
+            };
             let shapes = |f: &rustium_layout::Fragment| {
                 // Images of other sites must not be measured.
                 match f.style.shape_image() {
@@ -2399,7 +2438,7 @@ pub(crate) fn base_url(doc: &Document, url: &Url, own: &Url) -> Url {
 
 /// The image that an `<object>` or `<embed>` element refers to, if its type or
 /// name says that it is one.
-fn held_image(e: &rustium_dom::Element) -> Option<images::Source> {
+pub(crate) fn held_image(e: &rustium_dom::Element, vectors: bool) -> Option<images::Source> {
     let url = e.attr(if e.name == "object" { "data" } else { "src" })?.trim();
     let kind = e.attr("type").map(|t| t.trim().to_ascii_lowercase()).unwrap_or_default();
     let named = || {
@@ -2407,5 +2446,6 @@ fn held_image(e: &rustium_dom::Element) -> Option<images::Source> {
         url.starts_with("data:image/") || [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".avif", ".bmp"].iter().any(|x| path.ends_with(x))
     };
     let is = if kind.is_empty() { named() } else { kind.starts_with("image/") };
-    (is && !url.is_empty()).then(|| images::Source { url: url.to_string(), density: 1.0 })
+    let vector = kind == "image/svg+xml" || kind.is_empty() && (url.starts_with("data:image/svg") || url.split(['?', '#']).next().is_some_and(|u| u.to_ascii_lowercase().ends_with(".svg")));
+    (is && !url.is_empty() && (vectors || !vector)).then(|| images::Source { url: url.to_string(), density: 1.0 })
 }

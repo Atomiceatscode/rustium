@@ -119,7 +119,7 @@ impl Core {
             "img" if e.ns == Namespace::Html => self.image_arrived(n),
             "input" if e.ns == Namespace::Html => self.refresh_image(n),
             "image" if e.ns == Namespace::Svg => self.refresh_image(n),
-            "object" | "embed" if e.ns == Namespace::Html => self.refresh_image(n),
+            "object" | "embed" if e.ns == Namespace::Html => if self.scripting { self.hold(n) } else { self.refresh_image(n) },
             "base" => self.rebase(),
             "meta" => self.read_meta(n),
             _ if crate::smil::is_animation(e) => self.animation_arrived(n),
@@ -148,6 +148,7 @@ impl Core {
             "style" | "link" => self.refresh_sheet(n),
             "base" => self.rebase(),
             "iframe" | "frame" => self.after.push_back(After::FrameGone(n)),
+            "object" | "embed" if e.state.framed => self.after.push_back(After::FrameGone(n)),
             "video" | "audio" if self.scripting => self.after.push_back(After::Media(n, "gone")),
             _ => {}
         }
@@ -471,7 +472,7 @@ impl Core {
                 }
             }
             ("img", "loading") if self.is_lazy(n) && self.scripting => self.delay_image(n),
-            ("object", "data" | "type") | ("embed", "src" | "type") => self.refresh_image(n),
+            ("object", "data" | "type") | ("embed", "src" | "type") => if self.scripting { self.hold(n) } else { self.refresh_image(n) },
             ("input", "src" | "type") | ("image", "href") => self.refresh_image(n),
             ("video" | "audio", "src" | "autoplay" | "controls") if self.scripting => {
                 self.after.push_back(After::Media(n, match name.as_str() { "src" => "src", "controls" => "controls", _ => "autoplay" }));
@@ -490,10 +491,6 @@ impl Core {
                 if !hidden && self.frames.is_frame(n) {
                     self.after.push_back(After::Frame(n));
                 }
-            }
-            ("iframe" | "frame", "name") => {
-                let name = self.doc.attr(n, "name").unwrap_or("").to_string();
-                self.frames.rename(n, name);
             }
             ("base", "href") => self.rebase(),
             ("script", "src" | "href") if self.scripting => self.after.push_back(After::Script(n)),

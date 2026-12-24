@@ -46,8 +46,6 @@ pub enum Replaced {
     Frame { key: Rc<str> },
     /// The name of the picture, once there is one, and what to show before.
     Video { key: Rc<str>, poster: Rc<str> },
-    /// Content this engine cannot render: plug-ins.
-    Placeholder,
 }
 
 /// Simple shapes the engine draws itself.
@@ -470,6 +468,11 @@ impl Builder<'_> {
         }
         if e.is_html("wbr") {
             self.text("\u{200b}", &style, Some(n), out);
+            return;
+        }
+        // It represents nothing at all.
+        if e.is_html("embed") && !e.state.framed && e.current_src.is_none() {
+            self.leave(depth);
             return;
         }
         if let Some(r) = replaced(n, e) {
@@ -1406,9 +1409,9 @@ fn replaced(n: NodeId, e: &Element) -> Option<Replaced> {
             Some(Replaced::Canvas { key: format!("canvas:{}", n.0).into(), size: (side("width", 300.0), side("height", 150.0)) })
         }
         "iframe" => Some(Replaced::Frame { key: format!("canvas:{}", n.0).into() }),
+        "object" | "embed" if e.state.framed => Some(Replaced::Frame { key: format!("canvas:{}", n.0).into() }),
         "video" => Some(Replaced::Video { key: format!("video:{}", n.0).into(), poster: e.attr("poster").unwrap_or("").into() }),
         "audio" if e.attr("controls").is_some() => Some(Replaced::Video { key: format!("video:{}", n.0).into(), poster: "".into() }),
-        "embed" => Some(Replaced::Placeholder),
         _ => None,
     }
 }

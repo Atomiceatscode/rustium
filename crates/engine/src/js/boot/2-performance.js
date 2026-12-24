@@ -224,7 +224,7 @@ if (N.navTiming()) {
   resources.set(e, describeNavigation);
   entries.navigation.push(e);
 }
-register('navigated', () => { for (const o of perfObservers) perfQueue(o, entries.navigation[0]); });
+register('pageLoaded', () => { for (const o of perfObservers) perfQueue(o, entries.navigation[0]); });
 
 // ---- observers
 

@@ -1477,6 +1477,7 @@ pub(crate) fn is_focusable(core: &Core, n: NodeId) -> bool {
         "button" if core.doc.parent(n).is_some_and(|s| core.doc.is_html(s, "select") && core.doc.picker_button(s) == Some(n)) => false,
         "button" | "select" | "textarea" => !rustium_css::selector::is_disabled(&core.doc, n),
         "iframe" => true,
+        "object" | "embed" => e.state.framed,
         "summary" => is_summary(core, n),
         "option" => {
             let select = core.doc.parent(n).and_then(|p| core.doc.select_around(p));
@@ -2095,6 +2096,8 @@ pub(super) const DEFS: &[Def] = &[
         }),
     ]),
     def(c::HTML_EMBED, &[
+        M::Attr("name", "name", Text),
+        M::Attr("align", "align", Text),
         M::Attr("src", "src", Url),
         M::Attr("type", "type", Text),
         M::Attr("width", "width", Text),

@@ -1035,7 +1035,7 @@ fn step(vm: &mut Vm) -> bool {
                 core_.restyle();
                 return true;
             }
-            if core_.pending > 0 || s.holds > 0 || !core_.tasks.is_empty() || !s.eager.is_empty() || !s.ordered.is_empty() || js::frames::waiting(vm) {
+            if core_.pending > 0 || s.holds > 0 || !core_.tasks.is_empty() || !s.eager.is_empty() || !s.ordered.is_empty() || js::frames::waiting(vm) || js::frames::departing(vm) {
                 return false;
             }
             js(vm).scripts.phase = Phase::Complete;
@@ -1057,20 +1057,17 @@ fn step(vm: &mut Vm) -> bool {
                 vm.release(mark);
             }
             checkpoint(vm);
-            js(vm).scripts.load_over = true;
             js(vm).timers.reach(5);
-            js::frames::told(vm, "navigated", &[]);
-            js::frames::completed(vm, true);
+            js::frames::told(vm, "pageLoaded", &[]);
+            if !js::frames::departing(vm) {
+                js::frames::completed(vm, true);
+            }
             if !js::frames::is_shown(vm) {
                 return true;
             }
-            if js::is_listened(vm, "pageshow") {
-                let mark = vm.mark();
-                let e = js::new_event(vm, js::classes::PAGE_TRANSITION_EVENT, "pageshow", false, false, &[]);
-                fire(vm, Target::Window, e);
-                vm.release(mark);
-            }
+            js::fire_of(vm, Target::Window, js::classes::PAGE_TRANSITION_EVENT, "pageshow", &[]);
             checkpoint(vm);
+            js(vm).scripts.load_over = true;
             let core_ = core(vm);
             let doc = &core_.doc;
             let refresh = |&n: &NodeId| doc.is_html(n, "meta") && doc.attr(n, "http-equiv").is_some_and(|h| h.eq_ignore_ascii_case("refresh"));
