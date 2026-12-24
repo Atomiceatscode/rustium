@@ -269,6 +269,14 @@ impl Constraint {
     }
 }
 
+/// The widths that content asks for, and the heights that they are for if
+/// those make a difference: see `Layouter::basis` and `Layouter::forced`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Intrinsic {
+    widths: (f32, f32),
+    heights: Option<(Option<f32>, Option<f32>)>,
+}
+
 /// The outcome of a trial layout.
 #[derive(Clone, Copy, Debug)]
 struct Measured {
@@ -323,6 +331,12 @@ struct Layouter<'a> {
     bases: HashMap<BoxId, f32>,
     /// How long lines can be in boxes where they go down, if that is known.
     rooms: HashMap<BoxId, f32>,
+    /// For the widths of content: the height of what the box is in, if that is
+    /// known, and the height that the box itself has been given.
+    basis: Option<f32>,
+    forced: Option<f32>,
+    /// Whether somebody has looked at these.
+    asked: bool,
 }
 
 /// Lays out a styled document. The result's size covers the whole page.
@@ -377,6 +391,9 @@ pub fn layout_document(
         view,
         bases: HashMap::new(),
             rooms: HashMap::new(),
+            basis: None,
+            forced: None,
+            asked: false,
     };
     let c = Constraint::new(width, Some(height), Width::Fill);
     let mut style = ComputedStyle::default();
@@ -715,8 +732,19 @@ impl<'a> Layouter<'a> {
         w.max(e.bp_h())
     }
 
+    /// Runs something that asks for widths of content, given the heights.
+    fn given<T>(&mut self, basis: Option<f32>, forced: Option<f32>, f: impl FnOnce(&mut Self) -> T) -> T {
+        let old = (std::mem::replace(&mut self.basis, basis), std::mem::replace(&mut self.forced, forced));
+        let out = f(self);
+        (self.basis, self.forced) = old;
+        out
+    }
+
     /// Used border-box width of a box under `c`.
     fn used_width(&mut self, id: BoxId, c: &Constraint, e: &Edges) -> f32 {
+        self.given(c.cbh, c.height, |this| this.width_under(id, c, e))
+    }
+    fn width_under(&mut self, id: BoxId, c: &Constraint, e: &Edges) -> f32 {
         let s = self.style(id);
         let (avail, shrink) = match c.width {
             Width::Exact(w) => return w,
@@ -728,10 +756,14 @@ impl<'a> Layouter<'a> {
         }
         let mut auto = |this: &mut Self| {
             let from_ratio = s.aspect_ratio.and_then(|r| {
-                let h = c.height.or_else(|| height_of(s, &s.height, c.cbh, e, None))?;
-                Some(unit((h - e.bp_v()).max(0.0) * r) + e.bp_h())
+                let h = match c.height {
+                    Some(h) => h,
+                    None => this.clamp_height(id, height_of(s, &s.height, c.cbh, e, None)?, c.cbh, e),
+                };
+                Some(width_by_ratio(s, h, r, e))
             });
-            match from_ratio {
+            let auto = match from_ratio {
+                Some(w) if s.min_width == Size::Auto && !s.clips() => w.max(this.content_intrinsic(id).0),
                 Some(w) => w,
                 // Tables and form controls do not stretch.
                 None if shrink || this.tree.get(id).kind == BoxKind::Table || this.tree.get(id).fits_content => {
@@ -739,6 +771,11 @@ impl<'a> Layouter<'a> {
                     max.min(avail.max(min))
                 }
                 None => avail,
+            };
+            // Limits of the height are limits of the width too.
+            match s.aspect_ratio.filter(|_| from_ratio.is_none()) {
+                Some(r) => this.limit_by_ratio(s, auto, r, c.cbh, e),
+                None => auto,
             }
         };
         let own = if c.auto_width { &Size::Auto } else { &s.width };
@@ -754,6 +791,24 @@ impl<'a> Layouter<'a> {
         w
     }
 
+    fn limit_by_ratio(&self, s: &ComputedStyle, mut w: f32, r: f32, cbh: Option<f32>, e: &Edges) -> f32 {
+        if let Some(h) = height_of(s, &s.max_height, cbh, e, None) {
+            w = w.min(width_by_ratio(s, h, r, e));
+        }
+        if let Some(h) = height_of(s, &s.min_height, cbh, e, None) {
+            w = w.max(width_by_ratio(s, h, r, e));
+        }
+        w
+    }
+
+    /// Whether the height comes from the width by the aspect ratio.
+    fn has_ratio_height(&self, id: BoxId, c: &Constraint, e: &Edges) -> bool {
+        let s = self.style(id);
+        c.height.is_none()
+            && s.aspect_ratio.is_some()
+            && (c.auto_height || !matches!(s.height, Size::Calc(_)) && height_of(s, &s.height, c.cbh, e, None).is_none())
+    }
+
     /// The border-box height, if it does not depend on content.
     fn definite_height(&self, id: BoxId, c: &Constraint, e: &Edges, w: f32) -> Option<f32> {
         if c.height.is_some() {
@@ -764,7 +819,7 @@ impl<'a> Layouter<'a> {
         let h = match specified {
             Some(h) => h,
             None if matches!(s.height, Size::Calc(_)) && !c.auto_height => return None,
-            None => unit((w - e.bp_h()).max(0.0) / s.aspect_ratio?) + e.bp_v(),
+            None => height_by_ratio(s, w, s.aspect_ratio?, e),
         };
         Some(self.clamp_height(id, h, c.cbh, e))
     }
@@ -788,6 +843,9 @@ impl<'a> Layouter<'a> {
 
     /// Lays out a box that establishes its own formatting context.
     fn layout(&mut self, id: BoxId, c: Constraint) -> Fragment {
+        self.given(None, None, |this| this.layout_here(id, c))
+    }
+    fn layout_here(&mut self, id: BoxId, c: Constraint) -> Fragment {
         if let Some(change) = self.change(id) {
             return self.layout_turned(id, change, c);
         }
@@ -964,7 +1022,10 @@ impl<'a> Layouter<'a> {
         }
         let s: &ComputedStyle = &b.style;
         let content = c.height + e.bp_v();
+        let grows = definite_h.is_some() && s.min_height == Size::Auto && !s.clips() && self.has_ratio_height(id, cx, e);
         let h = match definite_h {
+            // The ratio does not make it smaller than its content.
+            Some(h) if grows && content > h => self.limit_height(id, content, cx.cbh, e, Some(content)),
             Some(h) if cx.height.is_some() || !s.max_height.is_content() && !s.min_height.is_content() => h,
             Some(h) => self.limit_height(id, h, cx.cbh, e, Some(content)),
             None => {
@@ -1220,6 +1281,9 @@ impl<'a> Layouter<'a> {
     }
 
     fn layout_replaced(&mut self, id: BoxId, r: &Replaced, c: &Constraint, e: &Edges) -> Fragment {
+        self.given(c.cbh, c.height, |this| this.layout_replaced_here(id, r, c, e))
+    }
+    fn layout_replaced_here(&mut self, id: BoxId, r: &Replaced, c: &Constraint, e: &Edges) -> Fragment {
         let b = self.tree.get(id);
         let s: &ComputedStyle = &b.style;
         let (natural, loaded) = self.natural_size(id, r);
@@ -1236,6 +1300,8 @@ impl<'a> Layouter<'a> {
         let is_image = matches!(r, Replaced::Image { .. } | Replaced::Canvas { .. } | Replaced::Video { .. });
         let own = svg_ratio.or_else(|| natural.filter(|n| is_image && n.0 > 0.0 && n.1 > 0.0).map(|n| n.0 / n.1));
         let ratio = if s.aspect_auto { own.or(s.aspect_ratio) } else { s.aspect_ratio.or(own) };
+        let to_h = |w: f32, r: f32| height_by_ratio(s, w + e.bp_h(), r, e) - e.bp_v();
+        let to_w = |h: f32, r: f32| width_by_ratio(s, h + e.bp_v(), r, e) - e.bp_h();
         let avail = match c.width {
             Width::Shrink(a) => a,
             _ => c.cbw,
@@ -1252,21 +1318,21 @@ impl<'a> Layouter<'a> {
         .map(|w| w - e.bp_h());
         let (nw, nh) = natural.unwrap_or((0.0, 0.0));
         let own_h = match (css_w, ratio) {
-            (Some(w), Some(r)) => unit(w / r),
+            (Some(w), Some(r)) => to_h(w, r),
             _ => nh,
         };
         let content = matches!(s.height, Size::Calc(_)).then(|| own_h + e.bp_v());
         let css_h = c.height.or_else(|| height_of(s, &s.height, c.cbh, e, content)).map(|h| h - e.bp_v());
         let (mut w, mut h) = match (css_w, css_h, ratio) {
             (Some(w), Some(h), _) => (w, h),
-            (Some(w), None, Some(r)) => (w, unit(w / r)),
+            (Some(w), None, Some(r)) => (w, to_h(w, r)),
             (Some(w), None, None) => (w, nh),
-            (None, Some(h), Some(r)) => (unit(h * r), h),
+            (None, Some(h), Some(r)) => (to_w(h, r), h),
             (None, Some(h), None) => (nw, h),
             // A ratio without a size fills the available width.
             (None, None, Some(r)) if svg_ratio.is_some() => {
                 let w = if avail < 1e6 { (avail - e.bp_h()).max(0.0) } else { 300.0 };
-                (w, unit(w / r))
+                (w, to_h(w, r))
             }
             (None, None, _) => (nw, nh),
         };
@@ -1275,7 +1341,7 @@ impl<'a> Layouter<'a> {
             let clamped = self.clamp_width(id, w + e.bp_h(), c.cbw, avail, e) - e.bp_h();
             if clamped != w && css_h.is_none() {
                 if let Some(r) = ratio {
-                    h = unit(clamped / r);
+                    h = to_h(clamped, r);
                 }
             }
             w = clamped;
@@ -1284,7 +1350,7 @@ impl<'a> Layouter<'a> {
             let clamped = self.clamp_height(id, h + e.bp_v(), c.cbh, e) - e.bp_v();
             if clamped != h && css_w.is_none() && !forced_w {
                 if let Some(r) = ratio {
-                    w = unit(clamped * r);
+                    w = to_w(clamped, r);
                 }
             }
             h = clamped;
@@ -1348,9 +1414,39 @@ impl<'a> Layouter<'a> {
     /// Minimum and maximum content widths, as border-box sizes.
     fn intrinsic(&mut self, id: BoxId) -> (f32, f32) {
         let b = self.tree.get(id);
-        if let Some(i) = b.intrinsic.get() {
-            return i;
+        let heights = Some((self.basis, self.forced));
+        if let Some(i) = b.intrinsic.get().filter(|i| i.heights.is_none() || i.heights == heights) {
+            self.asked |= i.heights.is_some();
+            return i.widths;
         }
+        let before = std::mem::replace(&mut self.asked, false);
+        let widths = self.find_intrinsic(id);
+        b.intrinsic.set(Some(Intrinsic { widths, heights: heights.filter(|_| self.asked) }));
+        self.asked |= before;
+        widths
+    }
+
+    /// The border-box height that the box has whatever its content.
+    fn own_height(&mut self, id: BoxId, e: &Edges) -> Option<f32> {
+        let s = self.style(id);
+        if self.forced.is_some() {
+            self.asked = true;
+            return self.forced;
+        }
+        if s.display == Display::TableCell {
+            return None;
+        }
+        let relative = |z: &Size| match z {
+            Size::Lp(l) => l.has_pct(),
+            Size::Stretch | Size::Calc(_) => true,
+            _ => false,
+        };
+        self.asked |= [&s.height, &s.min_height, &s.max_height].into_iter().any(relative);
+        height_of(s, &s.height, self.basis, e, None).map(|h| self.clamp_height(id, h, self.basis, e))
+    }
+
+    fn find_intrinsic(&mut self, id: BoxId) -> (f32, f32) {
+        let b = self.tree.get(id);
         // Percentages have no basis here, so they contribute nothing.
         let e = self.edges(id, 0.0);
         let s: &ComputedStyle = &b.style;
@@ -1391,7 +1487,18 @@ impl<'a> Layouter<'a> {
             None if words(&s.width) => made(s, &s.width, &e, content, content).unwrap_or(content),
             w => {
                 let (lo, hi) = self.content_intrinsic(id);
-                (lo.max(w.unwrap_or(0.0)), hi.max(lo).max(w.unwrap_or(0.0)))
+                let ratio = s.aspect_ratio.filter(|_| s.width == Size::Auto && !matches!(b.kind, BoxKind::Replaced(_) | BoxKind::Table));
+                match ratio.map(|r| (r, self.own_height(id, &e))) {
+                    Some((r, Some(h))) => {
+                        let w = width_by_ratio(s, h, r, &e);
+                        let w = if s.min_width == Size::Auto && !s.clips() { w.max(lo) } else { w };
+                        (w, w)
+                    }
+                    Some((r, None)) => {
+                        (self.limit_by_ratio(s, lo, r, self.basis, &e), self.limit_by_ratio(s, hi.max(lo), r, self.basis, &e))
+                    }
+                    None => (lo.max(w.unwrap_or(0.0)), hi.max(lo).max(w.unwrap_or(0.0))),
+                }
             }
         };
         if let Some(m) = made(s, &s.max_width, &e, content, content).filter(|_| s.max_width != Size::Stretch) {
@@ -1408,12 +1515,32 @@ impl<'a> Layouter<'a> {
         if let Some(m) = made(s, &s.min_width, &e, content, (e.bp_h(), e.bp_h())).filter(|_| s.min_width != Size::Stretch) {
             (min, max) = (min.max(m.0), max.max(m.1));
         }
-        b.intrinsic.set(Some((min, max)));
         (min, max)
     }
 
     /// Border-box widths from content alone, ignoring the width properties.
     fn content_intrinsic(&mut self, id: BoxId) -> (f32, f32) {
+        let b = self.tree.get(id);
+        if matches!(b.kind, BoxKind::Replaced(_) | BoxKind::Turned(_)) {
+            return self.widths_inside(id);
+        }
+        let e = self.edges(id, 0.0);
+        let before = std::mem::replace(&mut self.asked, false);
+        // Boxes without an element are as if they were not there.
+        let through = b.node.is_none() && b.of.is_none() && b.style.height == Size::Auto && self.forced.is_none()
+            && matches!(b.kind, BoxKind::BlockContainer | BoxKind::InlineContainer);
+        let basis = match b.kind {
+            _ if through => self.basis,
+            BoxKind::Table | BoxKind::Grid => None,
+            _ => self.own_height(id, &e).map(|h| (h - e.bp_v()).max(0.0)),
+        };
+        let own = std::mem::replace(&mut self.asked, false);
+        let out = self.given(basis, None, |this| this.widths_inside(id));
+        self.asked = before || own || through && self.asked;
+        out
+    }
+
+    fn widths_inside(&mut self, id: BoxId) -> (f32, f32) {
         let b = self.tree.get(id);
         let e = self.edges(id, 0.0);
         if let Some(control) = &b.control {
@@ -1470,8 +1597,13 @@ impl<'a> Layouter<'a> {
             Replaced::Frame { .. } => None,
             _ => natural.filter(|n| n.1 > 0.0).map(|n| n.0 / n.1),
         };
-        match (definite(&s.height, None), if s.aspect_auto { ratio.or(s.aspect_ratio) } else { s.aspect_ratio.or(ratio) }) {
-            (Some(h), Some(r)) => (Self::to_border_box(s, h, e.box_v()) - e.bp_v()) * r,
+        let used = if s.aspect_auto { ratio.or(s.aspect_ratio) } else { s.aspect_ratio.or(ratio) };
+        match (self.own_height(id, e), used) {
+            (Some(h), Some(r)) => width_by_ratio(s, h, r, e) - e.bp_h(),
+            (None, Some(r)) => {
+                let w = natural.map_or(300.0, |n| n.0) + e.bp_h();
+                self.limit_by_ratio(s, w, r, self.basis, e) - e.bp_h()
+            }
             _ => natural.map_or(if ratio.is_some() { 300.0 } else { 0.0 }, |n| n.0),
         }
     }
@@ -1482,6 +1614,18 @@ impl<'a> Layouter<'a> {
         let (lo, hi) = self.intrinsic(id);
         (lo + m, hi + m)
     }
+}
+
+/// Whether an aspect ratio is that of the border box.
+fn is_ratio_of_border(s: &ComputedStyle) -> bool {
+    s.border_box && !s.aspect_auto && s.aspect_ratio.is_some()
+}
+/// The border-box width that goes with a height, and the other way round.
+fn width_by_ratio(s: &ComputedStyle, h: f32, r: f32, e: &Edges) -> f32 {
+    if is_ratio_of_border(s) { unit(h * r).max(e.bp_h()) } else { unit((h - e.bp_v()).max(0.0) * r) + e.bp_h() }
+}
+fn height_by_ratio(s: &ComputedStyle, w: f32, r: f32, e: &Edges) -> f32 {
+    if is_ratio_of_border(s) { unit(w / r).max(e.bp_v()) } else { unit((w - e.bp_h()).max(0.0) / r) + e.bp_v() }
 }
 
 /// The scroll bars on the right and at the bottom of the page's own frame.

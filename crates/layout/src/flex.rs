@@ -81,6 +81,24 @@ impl Layouter<'_> {
     }
 
     fn flex_item(&mut self, id: BoxId, ax: Axes, cw: f32, ch: Option<f32>, container: &ComputedStyle) -> Item {
+        let forced = ch.filter(|_| ax.row && container.flex_wrap == FlexWrap::Nowrap && self.fills_line(id, container));
+        let e = self.edges(id, cw);
+        let forced = forced.map(|h| self.clamp_height(id, h - e.margin_v(), ch, &e));
+        self.given(ch, forced, |this| this.make_item(id, ax, cw, ch, container))
+    }
+
+    /// Whether an item of a row is as high as its line.
+    fn fills_line(&self, id: BoxId, container: &ComputedStyle) -> bool {
+        let s = self.style(id);
+        let to = own(s.align_self, container.align_items);
+        fills(to)
+            && s.height == Size::Auto
+            && s.margin[TOP] != Size::Auto
+            && s.margin[BOTTOM] != Size::Auto
+            && !(s.aspect_ratio.is_some() && to.to != Align::Stretch)
+    }
+
+    fn make_item(&mut self, id: BoxId, ax: Axes, cw: f32, ch: Option<f32>, container: &ComputedStyle) -> Item {
         let s = self.style(id);
         let e = self.edges(id, cw);
         let align = own(s.align_self, container.align_items);
@@ -119,9 +137,7 @@ impl Layouter<'_> {
                 None => {
                     let c = Constraint::new(cw, ch, Width::Shrink(f32::MAX));
                     match s.aspect_ratio.and_then(|_| self.definite_height(id, &c, &e, bp)) {
-                        Some(h) if height_of(s, &s.height, ch, &e, None).is_some() => {
-                            (h - e.bp_v()) * s.aspect_ratio.unwrap_or(1.0) + bp
-                        }
+                        Some(h) if height_of(s, &s.height, ch, &e, None).is_some() => width_by_ratio(s, h, s.aspect_ratio.unwrap_or(1.0), &e),
                         _ => self.intrinsic(id).1,
                     }
                 }
@@ -432,7 +448,10 @@ impl Layouter<'_> {
             if self.style(c).is_out_of_flow() {
                 continue;
             }
-            let (lo, hi) = self.outer_intrinsic(c);
+            let forced = self.basis.filter(|_| row && s.flex_wrap == FlexWrap::Nowrap && self.fills_line(c, s));
+            let e = self.edges(c, 0.0);
+            let forced = forced.map(|h| self.clamp_height(c, h - e.margin_v(), self.basis, &e));
+            let (lo, hi) = self.given(self.basis, forced, |this| this.outer_intrinsic(c));
             if !row {
                 (min, max) = (min.max(lo), max.max(hi));
                 continue;

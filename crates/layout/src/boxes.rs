@@ -118,7 +118,7 @@ pub struct BoxNode {
     /// A marker inside its list item.
     pub(crate) is_marker: bool,
     pub(crate) collapsed: Option<Rc<Collapsed>>,
-    pub(crate) intrinsic: Cell<Option<(f32, f32)>>,
+    pub(crate) intrinsic: Cell<Option<crate::Intrinsic>>,
     /// The frame that the style is about, once that is settled.
     pub(crate) frame: Turn,
     pub(crate) settled: bool,
