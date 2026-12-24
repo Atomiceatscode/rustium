@@ -19,9 +19,9 @@ enum What {
     Wav,
     /// Its samples, which end somewhere.
     Samples { end: u64 },
-    /// Frames that each begin with a header.
-    Mp3,
-    Adts,
+    /// Frames that each begin with a header: MP3 if so, ADTS if not. The
+    /// first of them tells which.
+    Frames(Option<bool>),
 }
 
 /// One frame of MP3 or ADTS.
@@ -39,10 +39,8 @@ impl Plain {
     pub fn sniff(b: &[u8]) -> Option<Plain> {
         let what = if b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WAVE") {
             What::Wav
-        } else if b.starts_with(b"ID3") || mp3(b).is_some() {
-            What::Mp3
-        } else if adts(b).is_some() {
-            What::Adts
+        } else if b.starts_with(b"ID3") || b.starts_with(b"ICY ") || mp3(b).is_some() || adts(b).is_some() {
+            What::Frames(None)
         } else {
             return None;
         };
@@ -54,6 +52,11 @@ impl Plain {
         self.at = 0;
     }
 
+    /// Whether a frame has begun that is not complete.
+    pub fn is_within(&self) -> bool {
+        matches!(self.what, What::Frames(_)) && self.file.from(self.at).first() == Some(&0xff)
+    }
+
     pub fn push(&mut self, bytes: &[u8], out: &mut Vec<Item>) -> Read<()> {
         self.file.push(bytes);
         if self.what == What::Wav && !self.header(out)? {
@@ -62,7 +65,7 @@ impl Plain {
         match self.what {
             What::Wav => {}
             What::Samples { end } => self.samples(end, out),
-            What::Mp3 | What::Adts => self.frames(out)?,
+            What::Frames(_) => self.frames(out)?,
         }
         self.file.drop_before(self.at);
         Ok(())
@@ -131,7 +134,6 @@ impl Plain {
     }
 
     fn frames(&mut self, out: &mut Vec<Item>) -> Read<()> {
-        let is_mp3 = self.what == What::Mp3;
         let mut lost = 0;
         loop {
             let b = self.file.from(self.at);
@@ -147,7 +149,15 @@ impl Plain {
                 self.at += 128;
                 continue;
             }
-            let Some(f) = (if is_mp3 { mp3(b) } else { adts(b) }) else {
+            if b.starts_with(b"ICY ") {
+                let Some(end) = b.windows(4).position(|w| w == b"\r\n\r\n") else { return Ok(()) };
+                self.at += end as u64 + 4;
+                continue;
+            }
+            let known = if let What::Frames(k) = self.what { k } else { None };
+            let found = mp3(b).filter(|_| known != Some(false)).map(|f| (f, true));
+            let found = found.or_else(|| adts(b).filter(|_| known != Some(true)).map(|f| (f, false)));
+            let Some((f, is_mp3)) = found else {
                 self.at += 1;
                 lost += 1;
                 if lost > 1 << 16 {
@@ -157,6 +167,7 @@ impl Plain {
             };
             let Some(data) = b.get(f.head..f.len) else { return Ok(()) };
             if self.track.is_none() {
+                self.what = What::Frames(Some(is_mp3));
                 let (codec, config) = if is_mp3 { (Codec::Mp3, Vec::new()) } else { (Codec::Aac, f.config) };
                 let track = Track { id: 1, codec, shape: Shape::Audio { rate: f.rate, channels: f.channels }, config };
                 let track = Arc::new(track);

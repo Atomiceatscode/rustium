@@ -13,7 +13,13 @@ pub struct Webm {
     duration: Option<f64>,
     /// The time of the current cluster.
     cluster: i64,
+    /// Where it ends.
+    cluster_end: u64,
     started: bool,
+    /// Whether blocks of unknown streams are an error.
+    pub strict: bool,
+    /// Streams that cannot be played.
+    others: Vec<u32>,
 }
 
 struct Stream {
@@ -70,11 +76,25 @@ fn float(b: Bytes) -> f64 {
 
 impl Webm {
     pub fn new() -> Webm {
-        Webm { file: Tail::default(), at: 0, streams: Vec::new(), unit: 1e-3, duration: None, cluster: 0, started: false }
+        Webm {
+            file: Tail::default(),
+            at: 0,
+            streams: Vec::new(),
+            unit: 1e-3,
+            duration: None,
+            cluster: 0,
+            cluster_end: 0,
+            started: false,
+            strict: false,
+            others: Vec::new(),
+        }
     }
     pub fn reset(&mut self) {
         self.file.clear();
-        self.at = 0;
+        (self.at, self.cluster_end) = (0, 0);
+    }
+    pub fn is_within(&self) -> bool {
+        self.at < self.cluster_end
     }
 
     pub fn push(&mut self, bytes: &[u8], out: &mut Vec<Item>) -> Read<()> {
@@ -96,7 +116,10 @@ impl Webm {
             let begin = self.at + (have - b.len()) as u64;
             match (id, len) {
                 // What is in these is read like what is beside them.
-                (SEGMENT | CLUSTER, _) => self.at = begin,
+                (SEGMENT | CLUSTER, _) => {
+                    self.at = begin;
+                    self.cluster_end = if id == CLUSTER { len.map_or(u64::MAX, |n| begin.saturating_add(n)) } else { 0 };
+                }
                 // The time of a cluster, blocks, and what is always short.
                 (EBML | INFO | TRACKS | 0xe7 | 0xa3 | 0xa0, Some(n)) => {
                     if n > MAX_ELEMENT {
@@ -132,7 +155,10 @@ impl Webm {
                 let old = std::mem::take(&mut self.streams);
                 elements(b, |id, b| {
                     if id == 0xae {
-                        self.streams.extend(stream(b)?);
+                        match stream(b)? {
+                            Ok(s) => self.streams.push(s),
+                            Err(id) => self.others.push(id),
+                        }
                     }
                     Ok(())
                 })?;
@@ -177,7 +203,10 @@ impl Webm {
         let id = vint(&mut b, false)? as u32;
         let time = self.cluster + b.u16()? as i16 as i64;
         let flags = b.u8()?;
-        let Some(s) = self.streams.iter_mut().find(|s| s.track.id == id) else { return Ok(()) };
+        let Some(s) = self.streams.iter_mut().find(|s| s.track.id == id) else {
+            let known = !self.strict || self.others.contains(&id);
+            return if known { Ok(()) } else { Err(Broken("a block of no stream")) };
+        };
         let key = key.unwrap_or(flags & 0x80 != 0);
         let frames = unlace(b, flags >> 1 & 3)?;
         let mut pts = time as f64 * self.unit;
@@ -256,7 +285,8 @@ pub(crate) fn opus_length(b: &[u8]) -> Option<f64> {
     Some(ms * frames as f64 / 1000.0)
 }
 
-fn stream(b: Bytes) -> Read<Option<Stream>> {
+/// What a track is, or its number if it cannot be played.
+fn stream(b: Bytes) -> Read<Result<Stream, u32>> {
     let (mut id, mut name, mut config, mut every) = (0, String::new(), Vec::new(), None);
     let (mut width, mut height, mut rate, mut channels, mut bits, mut locked) = (0, 0, 8000.0, 1, 16, false);
     elements(b, |tag, b| {
@@ -289,7 +319,7 @@ fn stream(b: Bytes) -> Read<Option<Stream>> {
         Ok(())
     })?;
     let codec = match name.as_str() {
-        _ if locked => return Ok(None),
+        _ if locked => return Ok(Err(id)),
         "V_VP8" => Codec::Vp8,
         "V_VP9" => Codec::Vp9,
         "V_AV1" => Codec::Av1,
@@ -309,13 +339,13 @@ fn stream(b: Bytes) -> Read<Option<Stream>> {
         "A_PCM/INT/LIT" => Codec::Pcm(bits, false),
         "A_PCM/FLOAT/IEEE" => Codec::Pcm(bits, true),
         n if n.starts_with("A_AAC") => Codec::Aac,
-        _ => return Ok(None),
+        _ => return Ok(Err(id)),
     };
     let shape = match name.starts_with('V') {
         true => Shape::Video { width, height },
         false => Shape::Audio { rate: rate as u32, channels },
     };
-    Ok(Some(Stream { track: Arc::new(Track { id, codec, shape, config }), every, last: None, step: f64::INFINITY }))
+    Ok(Ok(Stream { track: Arc::new(Track { id, codec, shape, config }), every, last: None, step: f64::INFINITY }))
 }
 
 /// Turns an `OpusHead` (RFC 7845 §5.1) into the contents of a `dOps` box.

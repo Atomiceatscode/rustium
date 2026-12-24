@@ -98,6 +98,8 @@ function chooseMedia(e) {
   s.watch?.disconnect(); s.watch = null;
   s.wake = null;
   s.lazy = N.attribute(e, 'loading')?.toLowerCase() === 'lazy';
+  // The address may be revoked right after this.
+  const held = N.attribute(e, 'src'), named = held ? sourceUrls.get(N.resolve(held)?.[HREF])?.deref() : undefined;
   holdLoad(s, true);
   const go = () => {
     if (s.turn !== turn) return;
@@ -124,7 +126,7 @@ function chooseMedia(e) {
       const p = src === '' ? null : N.resolve(src);
       if (!p) { none('MEDIA_ELEMENT_ERROR: Empty src attribute'); return; }
       s.src = p[HREF];
-      startMedia(e, s.src, null, none);
+      startMedia(e, s.src, src === held && named || null, none);
       return;
     }
     // The place among the children, which stays where it is as they come and go.
@@ -233,7 +235,7 @@ function startMedia(e, url, object, fail) {
       end();
     });
   };
-  if (e.preload === 'none' && !e.autoplay && s.paused) { s.network = IDLE; s.begin = begin; tell(e, 'suspend'); setTimeout(() => { if (s.turn === turn) holdLoad(s, false); }); } else begin();
+  if (e.preload === 'none' && !e.autoplay && s.paused && !/^blob:/i.test(url)) { s.network = IDLE; s.begin = begin; tell(e, 'suspend'); setTimeout(() => { if (s.turn === turn) holdLoad(s, false); }); } else begin();
 }
 /** Something went wrong in the middle. */
 function breakMedia(e, code, why) {
@@ -256,8 +258,9 @@ function feedMedia(e, source, bytes, offset, from, to, sequence) {
   if (!playable) return [false, moved];
   s.sound ||= sound; s.picture ||= picture;
   const use = () => {
-    const resized = picture && (width !== s.width || height !== s.height);
-    if (picture) { s.width = width; s.height = height; }
+    // Later on, the pictures tell when they have another size.
+    const resized = picture && s.ready === 0;
+    if (resized) { s.width = width; s.height = height; }
     if (s.duration !== s.duration) setDuration(e, duration === duration ? duration : Infinity);
     if (s.ready === 0) {
       s.ready = 1;
@@ -266,7 +269,7 @@ function feedMedia(e, source, bytes, offset, from, to, sequence) {
       const [from, until] = fragmentTimes(s.src);
       s.until = until;
       if (s.start > 0 || from > 0) { const t = s.start > 0 ? s.start : from; s.start = 0; seekMedia(e, t); }
-    } else if (resized) tell(e, 'resize');
+    }
   };
   // For files, what they say of themselves counts at once.
   if (source === 0) use();
@@ -352,7 +355,7 @@ function updateMedia(e) {
     tell(e, 'canplaythrough');
     if (s.autoplaying && s.paused && e.autoplay && e.isConnected) { s.paused = false; tell(e, 'play'); tellPlaying(e); }
   }
-  if (old >= 3 && ready < 3 && !s.paused && !s.seeking && !over) { tell(e, 'timeupdate'); tell(e, 'waiting'); }
+  if (old >= 3 && ready < 3 && !s.paused && !over && (!s.seeking || end < 0)) { if (!s.seeking) tell(e, 'timeupdate'); tell(e, 'waiting'); }
   if (!s.paused && !s.seeking && time >= s.until) { s.until = Infinity; e.pause(); }
   const go = !s.paused && !s.seeking && !(over && time >= last);
   if (go && s.shown !== s.id) { showMedia(e); marchOn(e, false); }
@@ -405,7 +408,8 @@ function seekMedia(e, t) {
 register('mediaNews', (id) => {
   const e = playing.get(id);
   if (!e) return;
-  const s = media(e);
+  const s = media(e), [, , , , , width, height] = N.mediaState(id);
+  if (s.ready > 0 && width > 0 && (width !== s.width || height !== s.height)) { s.width = width; s.height = height; tell(e, 'resize'); }
   if (s.seeking || s.ready < 2 || N.mediaState(id)[2]) updateMedia(e);
   if (s.frames.length) {
     const time = N.now(), [t, , , shown] = N.mediaState(id);
@@ -475,9 +479,10 @@ fill(cls('HTMLMediaElement'), {
   get buffered() { const s = media(this); return new TimeRanges(SECRET, s.id ? N.mediaBuffered(s.id) : []); },
   get seekable() {
     const s = media(this);
-    if (s.ready === 0) return new TimeRanges(SECRET);
+    if (s.ready === 0 && s.duration !== Infinity) return new TimeRanges(SECRET);
     if (s.duration !== Infinity) return new TimeRanges(SECRET, s.duration > 0 ? [0, s.duration] : []);
-    const l = N.mediaBuffered(s.id);
+    const l = N.mediaBuffered(s.id), live = s.source && sourceState(s.source).live;
+    if (live) return new TimeRanges(SECRET, l.length ? [Math.min(live[0], l[0]), Math.max(live[1], l[l.length - 1])] : [...live]);
     return new TimeRanges(SECRET, l.length ? [0, l[l.length - 1]] : []);
   },
   get played() { return new TimeRanges(SECRET, media(this).played); },
@@ -528,18 +533,14 @@ fill(cls('HTMLVideoElement'), {
 const sourceUrls = new Map(), sourceStates = new WeakMap();
 const sourceState = (m) => sourceStates.get(m);
 let sourceId = 0;
-/** The lists of buffers behind their proxies, by their arrays. */
-const behind = new WeakMap();
 class SourceBufferList extends EventTarget {
   #l;
-  constructor(key = 0, list) { secret(key); super(); this.#l = list; behind.set(list, this); return new Proxy(this, {
-    get: (t, k) => { if (typeof k === 'string' && /^\d+$/.test(k)) return list[k]; const v = Reflect.get(t, k, t); return callable(v) && k !== 'constructor' ? v.bind(t) : v; },
-    set: (t, k, v) => Reflect.set(t, k, v, t),
-    has: (t, k) => typeof k === 'string' && /^\d+$/.test(k) ? k in list : Reflect.has(t, k),
-  }); }
+  constructor(key = 0, list) { secret(key); super(); this.#l = list; showItems(this, list); }
   get length() { return this.#l.length; }
-  [Symbol.iterator]() { return this.#l.values(); }
 }
+hide(SourceBufferList.prototype, Symbol.iterator, Array.prototype[Symbol.iterator]);
+/** Tells a list that something came or went. */
+const listChanged = (o, list, type) => { showItems(o, list); later(o, type); };
 N.handlers(SourceBufferList.prototype, ['addsourcebuffer', 'removesourcebuffer']);
 expose('SourceBufferList', SourceBufferList);
 const later = (o, type) => setTimeout(() => N.fire(o, type));
@@ -571,37 +572,42 @@ class MediaSource extends EventTarget {
   }
   addSourceBuffer(type) {
     need(arguments, 1, 'addSourceBuffer', 'MediaSource');
+    if (!sourceState(this)) throw new TypeError('Illegal invocation');
     type = `${type}`;
     if (type === '') throw new TypeError("Failed to execute 'addSourceBuffer' on 'MediaSource': The type provided is empty.");
     if (!N.canPlay(type, true)) throw error('NotSupportedError', `Failed to execute 'addSourceBuffer' on 'MediaSource': The type provided ('${type}') is unsupported.`);
     const s = openedSource(this, 'addSourceBuffer');
     const b = new SourceBuffer(SECRET, this, type);
     s.all.push(b);
-    later(behind.get(s.all), 'addsourcebuffer');
+    listChanged(s.list, s.all, 'addsourcebuffer');
     return b;
   }
   removeSourceBuffer(b) {
+    need(arguments, 1, 'removeSourceBuffer', 'MediaSource');
+    if (!sourceState(this)) throw new TypeError('Illegal invocation');
+    if (!(b instanceof SourceBuffer)) throw new TypeError("Failed to execute 'removeSourceBuffer' on 'MediaSource': parameter 1 is not of type 'SourceBuffer'.");
     const s = sourceState(this), i = s.all.indexOf(b);
     if (i < 0) throw error('NotFoundError', "Failed to execute 'removeSourceBuffer' on 'MediaSource': The SourceBuffer provided is not contained in this MediaSource.");
     stopAppend(b);
     s.all.splice(i, 1);
     const k = s.active.indexOf(b);
-    if (k >= 0) { s.active.splice(k, 1); later(behind.get(s.active), 'removesourcebuffer'); }
+    if (k >= 0) { s.active.splice(k, 1); listChanged(s.activeList, s.active, 'removesourcebuffer'); }
     bufferState(b).source = null;
     if (s.element) N.mediaRemove(media(s.element).id, bufferState(b).id, 0, NaN);
-    later(behind.get(s.all), 'removesourcebuffer');
+    listChanged(s.list, s.all, 'removesourcebuffer');
   }
-  endOfStream(why) {
+  endOfStream(why = undefined) {
     const s = openedSource(this, 'endOfStream');
     if (why !== undefined && why !== 'network' && why !== 'decode') throw new TypeError(`Failed to execute 'endOfStream' on 'MediaSource': The provided value '${why}' is not a valid enum value of type EndOfStreamError.`);
     if (s.all.some((b) => b.updating)) throw error('InvalidStateError', "Failed to execute 'endOfStream' on 'MediaSource': The 'updating' attribute is true on one or more of this MediaSource's SourceBuffers.");
     endSource(this, why);
   }
-  setLiveSeekableRange(a, b) { a = Number(a); b = Number(b); const s = openedSource(this, 'setLiveSeekableRange'); if (a < 0 || a > b) throw new TypeError('The range is not valid.'); s.live = [a, b]; }
+  setLiveSeekableRange(a, b) { need(arguments, 2, 'setLiveSeekableRange', 'MediaSource'); a = Number(a); b = Number(b); const s = openedSource(this, 'setLiveSeekableRange'); if (a < 0 || a > b) throw new TypeError('The range is not valid.'); s.live = [a, b]; }
   clearLiveSeekableRange() { openedSource(this, 'clearLiveSeekableRange').live = null; }
 }
 function openedSource(m, name) {
   const s = sourceState(m);
+  if (!s) throw new TypeError('Illegal invocation');
   if (s.state !== 'open') throw error('InvalidStateError', `Failed to execute '${name}' on 'MediaSource': The MediaSource's readyState is not 'open'.`);
   return s;
 }
@@ -615,8 +621,8 @@ function openSource(m, e) {
 function closeSource(m) {
   const s = sourceState(m);
   for (const b of s.all) { stopAppend(b); bufferState(b).source = null; }
-  s.all.length = s.active.length = 0;
   Object.assign(s, { state: 'closed', element: null, duration: NaN });
+  for (const [o, l] of [[s.activeList, s.active], [s.list, s.all]]) if (l.length) { l.length = 0; listChanged(o, l, 'removesourcebuffer'); }
   later(m, 'sourceclose');
 }
 function endSource(m, why) {
@@ -624,13 +630,13 @@ function endSource(m, why) {
   s.state = 'ended';
   later(m, 'sourceended');
   if (why === undefined) {
-    const l = s.all.map((b) => N.mediaBuffered(state.id, bufferState(b).id)).filter((l) => l.length);
-    const end = Math.max(0, ...l.map((l) => l[l.length - 1]));
+    const end = Math.max(0, ...s.all.map((b) => N.mediaEnd(state.id, bufferState(b).id)));
     s.duration = end;
     N.mediaControl(state.id, 'complete', 1);
     setDuration(e, end);
     updateMedia(e);
   } else if (state.ready === 0) {
+    closeSource(m); dropPlayer(state);
     state.error = new MediaError(SECRET, 4); state.network = NO_SOURCE; tell(e, 'error');
     settlePlay(state, error('NotSupportedError', 'Failed to load because no supported source was found.'));
   } else breakMedia(e, why === 'network' ? 2 : 3, 'The media source has ended with an error.');
@@ -645,7 +651,7 @@ class SourceBuffer extends EventTarget {
     bufferStates.set(this, { id: ++sourceId, source, type, mode: /^audio\/(mpeg|aac)/i.test(type) ? 'sequence' : 'segments', updating: 0, offset: 0, from: 0, to: Infinity, timer: 0, started: false });
   }
   get mode() { return bufferState(this).mode; }
-  set mode(v) { if (v !== 'segments' && v !== 'sequence') return; const s = needIdle(this, 'mode'); reopen(this); if (v === 'segments' && /^audio\/(mpeg|aac)/i.test(s.type)) throw new TypeError('The mode of this buffer cannot be changed.'); s.mode = v; }
+  set mode(v) { if (v !== 'segments' && v !== 'sequence') return; const s = needIdle(this, 'mode'); if (v === 'segments' && /^audio\/(mpeg|aac)/i.test(s.type)) throw new TypeError('The mode of this buffer cannot be changed.'); reopen(this); needWhole(this, 'mode'); s.mode = v; if (v === 'sequence') N.mediaPlace(playerOf(this), s.id); }
   get updating() { return bufferState(this).updating !== 0; }
   get buffered() {
     const s = bufferState(this);
@@ -653,19 +659,19 @@ class SourceBuffer extends EventTarget {
     return new TimeRanges(SECRET, N.mediaBuffered(media(sourceState(s.source).element).id, s.id));
   }
   get timestampOffset() { return bufferState(this).offset; }
-  set timestampOffset(v) { v = finiteNumber(v, 'timestampOffset'); const s = needIdle(this, 'timestampOffset'); reopen(this); s.offset = v; }
+  set timestampOffset(v) { v = finiteNumber(v, 'timestampOffset'); const s = needIdle(this, 'timestampOffset'); reopen(this); needWhole(this, 'timestampOffset'); s.offset = v; if (s.mode === 'sequence') N.mediaPlace(playerOf(this), s.id, v); }
   get appendWindowStart() { return bufferState(this).from; }
   set appendWindowStart(v) { v = finiteNumber(v, 'appendWindowStart'); const s = needIdle(this, 'appendWindowStart'); if (v < 0 || v >= s.to) throw new TypeError("Failed to set the 'appendWindowStart' property on 'SourceBuffer': The value is out of range."); s.from = v; }
   get appendWindowEnd() { return bufferState(this).to; }
   set appendWindowEnd(v) { v = Number(v); const s = needIdle(this, 'appendWindowEnd'); if (!(v > s.from)) throw new TypeError("Failed to set the 'appendWindowEnd' property on 'SourceBuffer': The value is out of range."); s.to = v; }
   appendBuffer(data) {
     need(arguments, 1, 'appendBuffer', 'SourceBuffer');
-    if (!(data instanceof ArrayBuffer) && !ArrayBuffer.isView(data)) throw new TypeError("Failed to execute 'appendBuffer' on 'SourceBuffer': The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.");
+    if (!(data instanceof ArrayBuffer) && !ArrayBuffer.isView(data) || Object.prototype.toString.call(data.buffer) === '[object SharedArrayBuffer]') throw new TypeError("Failed to execute 'appendBuffer' on 'SourceBuffer': The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.");
     const s = needIdle(this, 'appendBuffer');
     const e = sourceState(s.source).element, id = media(e).id;
     if (media(e).error) throw error('InvalidStateError', "Failed to execute 'appendBuffer' on 'SourceBuffer': The HTMLMediaElement.error attribute is not null.");
     reopen(this);
-    const bytes = new Uint8Array(viewBytes(data));
+    const bytes = data.byteLength ? new Uint8Array(viewBytes(data)) : new Uint8Array(0);
     const room = /^audio/i.test(s.type) ? ROOM.audio : ROOM.video;
     if (N.mediaBytes(id, s.id) + bytes.length > room) {
       N.mediaRemove(id, s.id, 0, Math.max(0, now(media(e)) - 10));
@@ -680,15 +686,15 @@ class SourceBuffer extends EventTarget {
         if (!all.active.includes(this)) {
           all.active.push(this);
           all.active.sort((a, b) => all.all.indexOf(a) - all.all.indexOf(b));
-          later(behind.get(all.active), 'addsourcebuffer');
+          listChanged(all.activeList, all.active, 'addsourcebuffer');
         }
         if (all.duration !== all.duration) { all.duration = info.duration === info.duration ? info.duration : Infinity; setDuration(e, all.duration); }
         // The element has metadata once every buffer has it.
         s.use = use;
         if (all.all.every((b) => bufferState(b).started)) for (const b of all.all) { const u = bufferState(b).use; bufferState(b).use = null; u?.(); }
       }
-      const l = N.mediaBuffered(id, s.id), all = sourceState(s.source);
-      if (l.length && l[l.length - 1] > all.duration) { all.duration = l[l.length - 1]; setDuration(e, all.duration); }
+      const until = N.mediaEnd(id, s.id), all = sourceState(s.source);
+      if (until > all.duration) { all.duration = until; setDuration(e, all.duration); }
       if (ok) updateMedia(e);
       return ok;
     });
@@ -720,6 +726,7 @@ class SourceBuffer extends EventTarget {
     if (!N.canPlay(type, true)) throw error('NotSupportedError', `Failed to execute 'changeType' on 'SourceBuffer': The type provided ('${type}') is unsupported.`);
     reopen(this);
     s.type = type;
+    if (/^audio\/(mpeg|aac)/i.test(type)) s.mode = 'sequence';
     N.mediaReset(media(sourceState(s.source).element).id, s.id, true);
   }
 }
@@ -730,6 +737,11 @@ function needIdle(b, name) {
   if (!s.source) throw error('InvalidStateError', `Failed to execute '${name}' on 'SourceBuffer': This SourceBuffer has been removed from the parent media source.`);
   if (s.updating) throw error('InvalidStateError', `Failed to execute '${name}' on 'SourceBuffer': This SourceBuffer is still processing an 'appendBuffer' or 'remove' operation.`);
   return s;
+}
+const playerOf = (b) => media(sourceState(bufferState(b).source).element).id;
+/** Times cannot be moved in the middle of a piece. */
+function needWhole(b, name) {
+  if (N.mediaWithin(playerOf(b), bufferState(b).id)) throw error('InvalidStateError', `Failed to set the '${name}' property on 'SourceBuffer': The media segment is not complete yet.`);
 }
 /** Adding something to a source that had ended opens it again. */
 function reopen(b) {
@@ -743,13 +755,13 @@ function reopen(b) {
 function run(b, f, kind = 1) {
   const s = bufferState(b);
   s.updating = kind;
+  later(b, 'updatestart');
   s.timer = setTimeout(() => {
-    N.fire(b, 'updatestart');
-    if (!s.updating) return;
+    const ok = f();
+    // What the element has to say about it comes first.
     s.timer = setTimeout(() => {
-      const ok = f();
       s.updating = 0;
-      if (!ok) N.mediaReset(media(sourceState(s.source).element).id, s.id);
+      if (!ok) N.mediaReset(playerOf(b), s.id);
       N.fire(b, ok ? 'update' : 'error');
       N.fire(b, 'updateend');
       if (!ok && s.source && sourceState(s.source).state === 'open') endSource(s.source, 'decode');

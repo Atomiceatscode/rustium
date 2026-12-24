@@ -27,6 +27,10 @@ fn micros(t: f64) -> i64 {
 }
 /// How far times can be off from rounding.
 const SLACK: f64 = 0.0005;
+/// The same for one frame, which may be shorter than that.
+fn slack(p: &Packet) -> f64 {
+    if p.duration > 0.0 { SLACK.min(p.duration / 4.0) } else { SLACK }
+}
 /// Frames are shown at most this long after they are decoded.
 const REORDER: f64 = 2.0;
 
@@ -38,10 +42,11 @@ impl Buffer {
 
     /// Adds a packet, which replaces what was there at its time.
     pub fn insert(&mut self, p: Packet) {
-        let end = p.pts + p.duration.max(0.001) - SLACK;
+        let slack = slack(&p);
+        let end = p.pts + if p.duration > 0.0 { p.duration } else { 0.001 } - slack;
         let near = micros(p.pts - REORDER)..=micros(end);
         let old = self.packets.range(near).filter(|(_, k)| {
-            k.group != self.group && k.packet.pts > p.pts - SLACK && k.packet.pts < end
+            k.group != self.group && k.packet.pts > p.pts - slack && k.packet.pts < end
         });
         let old: Vec<i64> = old.map(|(t, _)| *t).collect();
         for t in old {
@@ -49,8 +54,12 @@ impl Buffer {
             self.take_dependents(t, Some(self.group));
         }
         self.bytes += p.data.len();
-        let kept = Kept { group: self.group, packet: p };
-        if let Some(k) = self.packets.insert(micros(kept.packet.dts), kept) {
+        // Some files have several frames that are decoded at the same time.
+        let mut at = micros(p.dts);
+        while self.packets.get(&at).is_some_and(|k| k.group == self.group && (k.packet.pts - p.pts).abs() > slack) {
+            at += 1;
+        }
+        if let Some(k) = self.packets.insert(at, Kept { group: self.group, packet: p }) {
             self.bytes -= k.packet.data.len();
         }
         self.ranges.replace(None);
@@ -71,12 +80,12 @@ impl Buffer {
 
     /// Removes what is shown within a time.
     pub fn remove(&mut self, from: f64, to: f64) {
-        let inside = |k: &Kept| k.packet.pts >= from - SLACK && k.packet.pts < to - SLACK;
+        let inside = |k: &Kept| k.packet.pts >= from - slack(&k.packet) && k.packet.pts < to - slack(&k.packet);
         let gone: Vec<i64> = self.packets.iter().filter(|(_, k)| inside(k)).map(|(t, _)| *t).collect();
         for &t in &gone {
             self.take(t);
         }
-        if let Some(&t) = gone.last() {
+        for t in gone {
             self.take_dependents(t, None);
         }
     }
@@ -103,7 +112,7 @@ impl Buffer {
                 _ => out.push((a.max(0.0), b)),
             }
         }
-        out.retain(|r| r.1 > r.0 + 0.001);
+        out.retain(|r| r.1 > r.0 + 1e-5);
         out
     }
     /// When the last frame is shown.

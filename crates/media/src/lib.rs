@@ -103,6 +103,7 @@ pub struct Demuxer {
     kind: Option<Kind>,
     /// The first bytes, until they tell what the file is.
     head: Vec<u8>,
+    strict: bool,
 }
 enum Kind {
     Mp4(mp4::Mp4),
@@ -120,7 +121,11 @@ impl Default for Demuxer {
 
 impl Demuxer {
     pub fn new() -> Demuxer {
-        Demuxer { kind: None, head: Vec::new() }
+        Demuxer { kind: None, head: Vec::new(), strict: false }
+    }
+    /// For media sources, where anything odd is an error.
+    pub fn strict() -> Demuxer {
+        Demuxer { strict: true, ..Demuxer::new() }
     }
 
     /// Reads on. All of `out` is good even if there is an error.
@@ -132,6 +137,11 @@ impl Demuxer {
                 None if self.head.len() < 64 => return Ok(()),
                 None => return Err(Broken("unknown kind of file")),
             });
+            match self.kind.as_mut() {
+                Some(Kind::Mp4(d)) => d.strict = self.strict,
+                Some(Kind::Webm(d)) => d.strict = self.strict,
+                _ => {}
+            }
             let head = std::mem::take(&mut self.head);
             return self.feed(&head, out);
         }
@@ -145,6 +155,16 @@ impl Demuxer {
             Some(Kind::Flac(d)) => d.push(bytes, out),
             Some(Kind::Plain(d)) => d.push(bytes, out),
             None => Ok(()),
+        }
+    }
+
+    /// Whether it is in the middle of a piece with packets.
+    pub fn is_within(&self) -> bool {
+        match &self.kind {
+            Some(Kind::Mp4(d)) => d.is_within(),
+            Some(Kind::Webm(d)) => d.is_within(),
+            Some(Kind::Plain(d)) => d.is_within(),
+            _ => false,
         }
     }
 

@@ -13,7 +13,14 @@ pub struct Mp4 {
     /// Samples whose bytes are still to come, by their place in the file.
     waiting: VecDeque<Sample>,
     started: bool,
+    /// Whether boxes that nobody knows are an error.
+    pub strict: bool,
 }
+/// All that can be outside of others.
+const KNOWN: [&[u8; 4]; 18] = [
+    b"ftyp", b"styp", b"moov", b"moof", b"mdat", b"sidx", b"ssix", b"free", b"skip", b"wide", b"uuid", b"udta", b"meta", b"mfra", b"pdin",
+    b"prft", b"emsg", b"bloc",
+];
 
 struct Stream {
     track: Arc<Track>,
@@ -83,7 +90,7 @@ fn version(b: &mut Bytes) -> Read<(u8, u32)> {
 
 impl Mp4 {
     pub fn new() -> Mp4 {
-        Mp4 { file: Tail::default(), at: 0, streams: Vec::new(), waiting: VecDeque::new(), started: false }
+        Mp4 { file: Tail::default(), at: 0, streams: Vec::new(), waiting: VecDeque::new(), started: false, strict: false }
     }
 
     pub fn reset(&mut self) {
@@ -99,6 +106,11 @@ impl Mp4 {
         r
     }
 
+    /// Whether a fragment has begun, but not all of its samples are there.
+    pub fn is_within(&self) -> bool {
+        !self.waiting.is_empty() || self.at > self.file.end() || self.file.from(self.at).get(4..8) == Some(b"moof")
+    }
+
     fn read_boxes(&mut self, out: &mut Vec<Item>) -> Read<()> {
         loop {
             let mut head = Bytes(self.file.from(self.at));
@@ -107,6 +119,9 @@ impl Mp4 {
             }
             let mut size = head.u32()? as u64;
             let kind: [u8; 4] = head.take(4)?.try_into().unwrap_or_default();
+            if self.strict && !KNOWN.contains(&&kind) {
+                return Err(Broken("unknown box"));
+            }
             let mut skip = 8;
             if size == 1 {
                 if head.len() < 8 {

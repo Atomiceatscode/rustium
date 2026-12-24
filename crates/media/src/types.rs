@@ -34,7 +34,8 @@ pub fn split_type(t: &str) -> (String, Option<Vec<String>>) {
     (essence, codecs.filter(|c| c.iter().any(|c| !c.is_empty())))
 }
 
-fn codec(name: &str) -> Option<Codec> {
+/// Media sources (`source`) want to know exactly.
+fn codec(name: &str, source: bool) -> Option<Codec> {
     let mut parts = name.split('.');
     Some(match parts.next()? {
         "avc1" | "avc3" => {
@@ -47,6 +48,8 @@ fn codec(name: &str) -> Option<Codec> {
                 if !matches!(&p[..2].to_ascii_lowercase()[..], "42" | "4d" | "58" | "64") {
                     return None;
                 }
+            } else if source {
+                return None;
             }
             Codec::H264
         }
@@ -62,14 +65,15 @@ fn codec(name: &str) -> Option<Codec> {
         }
         "mp4a" => match parts.next()?.to_ascii_lowercase().as_str() {
             "40" => match parts.next() {
+                None if source => return None,
                 None | Some("2" | "02" | "5" | "05" | "29") => Codec::Aac,
                 _ => return None,
             },
-            "66" | "67" | "68" => Codec::Aac,
+            "66" | "67" | "68" if !source || parts.next().is_none() => Codec::Aac,
             "69" | "6b" => Codec::Mp3,
             _ => return None,
         },
-        "mp3" => Codec::Mp3,
+        "mp3" if !source => Codec::Mp3,
         "opus" | "Opus" => Codec::Opus,
         "flac" | "fLaC" => Codec::Flac,
         "vorbis" => Codec::Vorbis,
@@ -100,7 +104,9 @@ pub fn can_play(t: &str, source: bool) -> Support {
         "audio/wav" | "audio/x-wav" | "audio/wave" if !source => &[Pcm(16, false)],
         _ => return Support::No,
     };
-    if source && codecs.is_none() && names_codecs(t) {
+    // Media sources want to know them, except where there is only one.
+    let bare = source && codecs.is_none() && names_codecs(t);
+    if bare || source && matches!(essence.as_str(), "audio/mpeg" | "audio/mp3" | "audio/aac") == (codecs.is_some() || names_codecs(t)) {
         return Support::No;
     }
     let Some(codecs) = codecs else {
@@ -110,7 +116,7 @@ pub fn can_play(t: &str, source: bool) -> Support {
     };
     let audio = essence.starts_with("audio/");
     let good = codecs.iter().all(|c| {
-        codec(c).is_some_and(|c| {
+        codec(c, source).is_some_and(|c| {
             let video = matches!(c, H264 | H265 | Vp8 | Vp9 | Av1);
             known.contains(&c) && !(audio && video) && (matches!(c, Pcm(..)) || system::decodes(c))
         })

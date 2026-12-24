@@ -2,7 +2,7 @@
 
 use crate::buffer::{Buffer, Ranges};
 use crate::system::{self, Decoder, Speaker};
-use crate::{Packet, Track};
+use crate::{Shape, Packet, Track};
 use rustium_paint::Bitmap;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -235,6 +235,12 @@ struct Stream {
     drained: bool,
     /// Where the stream was entered.
     target: f64,
+    /// The end of the last picture that came out.
+    end: f64,
+    /// Whether the decoder may be holding something back.
+    fed: bool,
+    /// Whether it had to give that away early, and so needs a key frame.
+    redo: bool,
 }
 
 enum Step {
@@ -246,7 +252,7 @@ enum Step {
 
 impl Stream {
     fn new(video: bool) -> Stream {
-        Stream { video, decoder: None, at: i64::MIN, jump: u64::MAX, drained: false, target: 0.0 }
+        Stream { video, decoder: None, at: i64::MIN, jump: u64::MAX, drained: false, target: 0.0, end: 0.0, fed: false, redo: false }
     }
 
     /// Follows a jump of the clock. Whether there was one.
@@ -260,6 +266,7 @@ impl Stream {
             return false;
         };
         (self.jump, self.at, self.target, self.drained) = (s.jumps, at, t, false);
+        (self.end, self.fed, self.redo) = (t, false, false);
         if let Some((_, d)) = &mut self.decoder {
             d.flush();
         }
@@ -270,9 +277,32 @@ impl Stream {
         if self.jump != s.jumps {
             return None;
         }
-        let (t, p) = s.buffer(self.video).from(self.at)?;
+        let b = s.buffer(self.video);
+        let (mut t, mut p) = b.from(self.at)?;
+        if std::mem::take(&mut self.redo) && !p.key {
+            // Decodes again what this one refers to, but shows only what is
+            // new.
+            self.target = self.target.max(self.end - 0.001);
+            if let Some((_, d)) = &mut self.decoder {
+                d.flush();
+            }
+            (t, p) = b.from(b.start_for(p.pts)?)?;
+        }
         self.at = t + 1;
         Some(p.clone())
+    }
+
+    /// Makes the decoder give away what it holds back for the right order,
+    /// since nothing more comes for now.
+    fn squeeze(&mut self) -> Vec<Decoded> {
+        (self.fed, self.redo) = (false, true);
+        self.drain()
+    }
+    fn drain(&mut self) -> Vec<Decoded> {
+        let Some((t, d)) = &mut self.decoder else { return Vec::new() };
+        let mut out = d.drain();
+        fit(&mut out, t);
+        out
     }
 
     /// Decodes one packet, without holding up the others.
@@ -282,26 +312,35 @@ impl Stream {
                 return Step::Empty;
             }
             self.drained = true;
-            return match &mut self.decoder {
-                Some((_, d)) => Step::Got(d.drain()),
-                None => Step::Empty,
-            };
+            return if self.decoder.is_some() { Step::Got(self.drain()) } else { Step::Empty };
         };
-        self.drained = false;
+        (self.drained, self.fed) = (false, true);
         let mut out = Vec::new();
         if self.decoder.as_ref().is_none_or(|(t, _)| !Arc::ptr_eq(t, &p.track)) {
-            if let Some((_, mut old)) = self.decoder.take() {
+            if let Some((t, mut old)) = self.decoder.take() {
                 out = old.drain();
+                fit(&mut out, &t);
             }
             match Decoder::new(&p.track) {
                 Some(d) => self.decoder = Some((p.track.clone(), d)),
                 None => return Step::Broken,
             }
         }
-        if let Some((_, d)) = &mut self.decoder {
+        if let Some((t, d)) = &mut self.decoder {
+            let old = out.len();
             d.push(&p, &mut out);
+            fit(&mut out[old..], t);
         }
         Step::Got(out)
+    }
+}
+/// Pixels are not always square, so the file has the last word on the size.
+fn fit(list: &mut [Decoded], t: &Track) {
+    let Shape::Video { width, height } = t.shape else { return };
+    for d in list {
+        if let Decoded::Video { bitmap, .. } = d {
+            bitmap.size = (width as f32, height as f32);
+        }
     }
 }
 
@@ -354,11 +393,14 @@ fn show(shared: &Shared) {
             continue;
         }
         let (packet, complete) = (stream.next(&mut s), s.complete);
+        let starved = packet.is_none() && !complete && stream.fed && ready.is_empty() && stream.jump == s.jumps;
+        let starved = starved && (first || s.playing && s.since.is_none());
         drop(s);
-        match stream.step(packet, complete) {
+        match if starved { Step::Got(stream.squeeze()) } else { stream.step(packet, complete) } {
             Step::Got(list) => {
                 for d in list {
                     if let Decoded::Video { pts, duration, bitmap } = d {
+                        stream.end = stream.end.max(pts + duration);
                         if pts + duration > stream.target + 0.0005 {
                             let at = ready.iter().position(|f| f.0 > pts).unwrap_or(ready.len());
                             ready.insert(at, (pts, duration, Arc::new(bitmap)));

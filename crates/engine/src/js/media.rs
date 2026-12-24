@@ -13,13 +13,14 @@ pub(crate) struct Media {
     sources: HashMap<u32, Source>,
     /// The number of the last picture taken from the player.
     seen: u64,
-    /// The size that the file says.
-    size: Option<(u32, u32)>,
     /// Whether a poster is shown instead.
     hidden: bool,
     /// The last picture, and whether scripts may look at it.
     pub picture: Option<Rc<Bitmap>>,
     pub clean: bool,
+    /// Whether a media source has ended, so that all streams last as long as
+    /// the longest.
+    ended: bool,
 }
 
 /// Where data comes from: the file of the element, or a source buffer.
@@ -47,16 +48,22 @@ struct Window {
 }
 
 impl Media {
-    /// Reads bytes into the player. Returns what the file said of itself.
-    fn push(&mut self, source: u32, bytes: &[u8], w: &mut Window) -> Result<Option<Item>, Broken> {
-        let s = self.sources.entry(source).or_insert_with(|| Source {
-            demuxer: Demuxer::new(),
+    /// The source with a number, which may be new. The file is 0.
+    fn source(&mut self, n: u32) -> &mut Source {
+        self.sources.entry(n).or_insert_with(|| Source {
+            demuxer: if n == 0 { Demuxer::new() } else { Demuxer::strict() },
             last: [None; 2],
             need_key: [true; 2],
             has: [false; 2],
             fresh: true,
             end: 0.0,
-        });
+        })
+    }
+
+    /// Reads bytes into the player. Returns what the file said of itself.
+    fn push(&mut self, source: u32, bytes: &[u8], w: &mut Window) -> Result<Option<Item>, Broken> {
+        self.source(source);
+        let Some(s) = self.sources.get_mut(&source) else { return Ok(None) };
         let mut items = Vec::new();
         let result = s.demuxer.push(bytes, &mut items);
         let mut start = None;
@@ -67,14 +74,16 @@ impl Media {
                 i => {
                     if let Item::Start { tracks, .. } = &i {
                         s.need_key = [true; 2];
+                        let has = [false, true].map(|v| tracks.iter().any(|t| t.is_video() == v));
+                        if source != 0 && s.has != [false; 2] && s.has != has {
+                            return Err(Broken("other streams than before"));
+                        }
                         for t in tracks {
                             s.has[t.is_video() as usize] = true;
-                            if let Shape::Video { width, height } = t.shape {
-                                self.size = Some((width, height));
-                            }
                         }
                     }
-                    start = Some(i);
+                    // The first counts, as it is what is shown first.
+                    start.get_or_insert(i);
                     continue;
                 }
             };
@@ -115,13 +124,19 @@ impl Media {
     }
 
     fn ranges(&self, source: Option<u32>) -> Vec<(f64, f64)> {
-        let has = match source {
+        let has = self.has(source);
+        let mut all: Vec<_> = [false, true].into_iter().filter(|&v| has[v as usize]).map(|v| self.player.ranges(v)).collect();
+        if self.ended {
+            let end = all.iter().filter_map(|l| l.last()).map(|r| r.1).fold(0.0, f64::max);
+            all.iter_mut().filter_map(|l| l.last_mut()).for_each(|r| r.1 = end);
+        }
+        all.into_iter().reduce(|a, b| common(&a, &b)).unwrap_or_default()
+    }
+    /// Whether there is sound and whether there are pictures.
+    fn has(&self, source: Option<u32>) -> [bool; 2] {
+        match source {
             Some(s) => self.sources.get(&s).map_or([false; 2], |s| s.has),
             None => self.sources.values().fold([false; 2], |a, s| [a[0] | s.has[0], a[1] | s.has[1]]),
-        };
-        match has {
-            [true, true] => common(&self.player.ranges(false), &self.player.ranges(true)),
-            [a, b] => if a || b { self.player.ranges(b) } else { Vec::new() },
         }
     }
 }
@@ -146,12 +161,7 @@ impl Core {
         let Some(m) = self.media.get_mut(&id) else { return };
         let Some(f) = m.player.frame(m.seen) else { return };
         m.seen = f.number;
-        let mut b = (*f.bitmap).clone();
-        // Pixels are not always square, so the file has the last word.
-        if let Some((w, h)) = m.size {
-            b.size = (w as f32, h as f32);
-        }
-        let b = Rc::new(b);
+        let b = Rc::new((*f.bitmap).clone());
         m.picture = Some(b.clone());
         if !m.hidden {
             let n = m.node;
@@ -226,7 +236,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let core = core(vm);
             let (deliver, load) = (core.env.fetcher.deliver(), core.load);
             let player = Player::new(move || deliver(Reply { load, kind: Load::Media(id), result: Ok(Payload::Nothing) }));
-            let m = Media { player, node, sources: HashMap::new(), seen: 0, size: None, hidden: false, picture: None, clean: true };
+            let m = Media { player, node, sources: HashMap::new(), seen: 0, hidden: false, picture: None, clean: true, ended: false };
             core.media.insert(id, m);
             Ok(Value::Num(id as f64))
         }),
@@ -268,11 +278,13 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             }
             Ok(Value::Obj(vm.new_array(out)))
         }),
-        // Forgets a piece that is not complete.
+        // Forgets a piece that is not complete, and the kind of file if the
+        // last argument is true.
         M::Fn("mediaReset", 2, |vm, _, args| {
             let source = vm.to_uint32(arg(args, 1))?;
+            let other = vm.truthy(arg(args, 2));
             if let Some(s) = media(vm, args)?.sources.get_mut(&source) {
-                s.demuxer.reset();
+                if other { s.demuxer = Demuxer::strict() } else { s.demuxer.reset() }
                 (s.last, s.need_key, s.fresh) = ([None; 2], [true; 2], true);
             }
             Ok(Value::Undefined)
@@ -306,6 +318,29 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let all = [false, true].iter().filter(|&&v| has[v as usize]).filter_map(|&v| m.player.last(v));
             Ok(Value::Num(all.fold(0.0, f64::max)))
         }),
+        // When the longest stream of a source ends.
+        M::Fn("mediaEnd", 2, |vm, _, args| {
+            let source = vm.to_uint32(arg(args, 1))?;
+            let m = media(vm, args)?;
+            let has = m.has(Some(source));
+            let ends = [false, true].into_iter().filter(|&v| has[v as usize]).filter_map(|v| m.player.ranges(v).last().map(|r| r.1));
+            Ok(Value::Num(ends.fold(0.0, f64::max)))
+        }),
+        // Whether only a part of a piece with packets has come.
+        M::Fn("mediaWithin", 2, |vm, _, args| {
+            let source = vm.to_uint32(arg(args, 1))?;
+            Ok(Value::Bool(media(vm, args)?.source(source).demuxer.is_within()))
+        }),
+        // Where the next piece goes if they follow each other. Without a
+        // time, it goes where the last one ended.
+        M::Fn("mediaPlace", 2, |vm, _, args| {
+            let source = vm.to_uint32(arg(args, 1))?;
+            let to = if arg(args, 2).is_undefined() { None } else { Some(number(vm, args, 2)?) };
+            let s = media(vm, args)?.source(source);
+            s.end = to.unwrap_or(s.end);
+            (s.last, s.need_key, s.fresh) = ([None; 2], [true; 2], true);
+            Ok(Value::Undefined)
+        }),
         M::Fn("mediaBytes", 2, |vm, _, args| {
             let source = vm.to_uint32(arg(args, 1))?;
             let m = media(vm, args)?;
@@ -321,7 +356,10 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 "seek" => m.player.seek(v),
                 "rate" => m.player.set_rate(v),
                 "volume" => m.player.set_volume(v as f32),
-                "complete" => m.player.complete(v != 0.0),
+                "complete" => {
+                    m.player.complete(v != 0.0);
+                    m.ended = v != 0.0 && !m.sources.contains_key(&0);
+                }
                 "clean" => m.clean = v != 0.0,
                 "hidden" => {
                     m.hidden = v != 0.0;
@@ -335,12 +373,14 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             }
             Ok(Value::Undefined)
         }),
-        // The time, whether it passes, whether playing has failed, and the
-        // numbers of pictures shown and left out.
+        // The time, whether it passes, whether playing has failed, the numbers
+        // of pictures shown and left out, and the size of the last one.
         M::Fn("mediaState", 1, |vm, _, args| {
-            let p = &media(vm, args)?.player;
+            let m = media(vm, args)?;
+            let size = m.picture.as_ref().map_or((0.0, 0.0), |b| b.size);
+            let p = &m.player;
             let (shown, late) = p.counts();
-            let r = [p.time(), p.is_running() as u8 as f64, p.failed() as u8 as f64, shown as f64, late as f64];
+            let r = [p.time(), p.is_running() as u8 as f64, p.failed() as u8 as f64, shown as f64, late as f64, size.0 as f64, size.1 as f64];
             list(vm, r)
         }),
         // `mediaControls(element, shown, playing, muted, done, loaded)`.
