@@ -155,7 +155,7 @@ impl Core {
     }
 
     /// Something about the children of an element has changed.
-    fn children_changed(&mut self, parent: NodeId) {
+    pub(crate) fn children_changed(&mut self, parent: NodeId) {
         let Some(e) = self.doc.element(parent) else { return };
         match e.name.as_str() {
             "textarea" if e.state.value.is_none() && e.state.selection != (0, 0, 0) => {
@@ -339,6 +339,16 @@ impl Core {
         if let Some(p) = self.doc.parent(node) {
             self.children_changed(p);
         }
+    }
+
+    /// The parser has added to a text node.
+    pub(crate) fn text_grown(&mut self, node: NodeId, old: String) {
+        self.record(Record { old: Some(old), ..Record::of(Change::Text, node) });
+        let Some(p) = self.doc.parent(node) else { return };
+        if self.in_page(node) {
+            self.touch(|s, t, doc| s.touch_text(t, doc, p));
+        }
+        self.children_changed(p);
     }
 
     pub(crate) fn set_attribute(&mut self, node: NodeId, name: &str, value: &str) {

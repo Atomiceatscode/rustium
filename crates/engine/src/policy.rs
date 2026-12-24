@@ -546,13 +546,17 @@ pub(crate) fn untrusted(csp: &[Arc<Csp>], out: &Violations, sink: &str, text: &s
     }
     no
 }
+/// Whether a list can name a policy of trusted types.
+fn is_policy_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "-#=_/@.%".contains(c))
+}
 /// Whether there may be a policy for trusted types with this name.
 pub(crate) fn allows_policy(csp: &[Arc<Csp>], out: &Violations, name: &str, exists: bool) -> bool {
     let mut ok = true;
     for c in csp {
         let Some(list) = c.get("trusted-types") else { continue };
         let word = |w: &str| list.iter().any(|s| s.eq_ignore_ascii_case(w));
-        let fine = !(list.len() == 1 && word("'none'")) && (!exists || word("'allow-duplicates'")) && (word("*") || list.iter().any(|s| s == name));
+        let fine = !(list.len() == 1 && word("'none'")) && (!exists || word("'allow-duplicates'")) && (word("*") || is_policy_name(name) && list.iter().any(|s| s == name));
         if !fine {
             ok &= c.report_only;
             let mut v = c.violation("trusted-types", "trusted-types-policy".into(), list, "", None);

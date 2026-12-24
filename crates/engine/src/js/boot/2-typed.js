@@ -377,7 +377,7 @@ const asNumeric = (v, what, ...kinds) => {
 };
 const asNumber = (v, what) => asNumeric(rectify(v), what, 'number');
 class CSSTransformComponent {
-  constructor(key) { secret(key); }
+  constructor(key = 0) { secret(key); }
   get is2D() { return typedOf(this).is2D; } set is2D(v) { const s = typedOf(this); if (!s.fixed) s.is2D = !!v; }
   toMatrix() { return componentMatrix(this); }
   toString() { return componentText(this); }
@@ -695,7 +695,7 @@ function parseStyleValues(property, text, what) {
 const mapSources = new WeakMap();
 const typed_sourceOf = (o) => { const s = mapSources.get(o); if (!s) throw new TypeError('Illegal invocation'); return s; };
 class StylePropertyMapReadOnly {
-  constructor(key, source) { secret(key); mapSources.set(this, source); }
+  constructor(key = 0, source) { secret(key); mapSources.set(this, source); }
   get(property) { need(arguments, 1, 'get', 'StylePropertyMapReadOnly'); return this.getAll(property)[0]; }
   getAll(property) {
     need(arguments, 1, 'getAll', 'StylePropertyMapReadOnly');

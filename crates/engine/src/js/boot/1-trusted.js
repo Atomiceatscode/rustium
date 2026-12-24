@@ -139,24 +139,26 @@ const policyValue = (p, kind, value, args, must) => {
   return Reflect.apply(f, undefined, [value, ...args]);
 };
 const asText = (kind, v) => { const s = v === null || v === undefined ? '' : `${v}`; return kind === 'TrustedScriptURL' ? usv(s) : s; };
+let policyOf;
 class TrustedTypePolicy {
   #p;
-  constructor(key, p) { secret(key); this.#p = p; }
+  constructor(key = 0, p) { secret(key); this.#p = p; }
+  static { policyOf = (x) => x.#p; }
   get name() { return this.#p.name; }
   createHTML(input, ...args) { need(arguments, 1, 'createHTML', 'TrustedTypePolicy'); return trust('TrustedHTML', asText('TrustedHTML', policyValue(this.#p, 'TrustedHTML', `${input}`, args, true))); }
   createScript(input, ...args) { need(arguments, 1, 'createScript', 'TrustedTypePolicy'); return trust('TrustedScript', asText('TrustedScript', policyValue(this.#p, 'TrustedScript', `${input}`, args, true))); }
   createScriptURL(input, ...args) { need(arguments, 1, 'createScriptURL', 'TrustedTypePolicy'); return trust('TrustedScriptURL', asText('TrustedScriptURL', policyValue(this.#p, 'TrustedScriptURL', `${input}`, args, true))); }
 }
 expose('TrustedTypePolicy', TrustedTypePolicy);
-class TrustedTypePolicyFactory extends EventTarget {
+class TrustedTypePolicyFactory {
   #emptyHTML = trust('TrustedHTML', ''); #emptyScript = trust('TrustedScript', '');
-  constructor(key) { secret(key); super(); }
+  constructor(key = 0) { secret(key); }
   createPolicy(name, options = {}) {
     need(arguments, 1, 'createPolicy', 'TrustedTypePolicyFactory');
     name = `${name}`;
     if (options !== undefined && options !== null && typeof options !== 'object' && !callable(options)) throw new TypeError("Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': The provided value is not of type 'TrustedTypePolicyOptions'.");
     const own = {};
-    for (const k of ['createHTML', 'createScript', 'createScriptURL']) {
+    for (const k of ['createHTML', 'createParserOptions', 'createScript', 'createScriptURL']) {
       const f = options?.[k];
       if (f === undefined) continue;
       if (!callable(f)) throw new TypeError(`Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': Failed to read the '${k}' property from 'TrustedTypePolicyOptions': The given value is not a function.`);

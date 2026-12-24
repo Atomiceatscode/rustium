@@ -1559,10 +1559,17 @@ fn attr_matches(op: AttrOp, v: &str, want: &str, ignore_case: bool) -> bool {
 }
 
 pub fn is_link(e: &Element) -> bool {
+    link_address(e).is_some()
+}
+/// Where a link goes.
+pub fn link_address(e: &Element) -> Option<&str> {
     match e.ns {
-        Namespace::Html => matches!(e.name.as_str(), "a" | "area") && e.attr("href").is_some(),
-        Namespace::Svg => e.name == "a" && e.attrs.iter().any(|a| a.name == "href" && matches!(a.ns, Namespace::Null | Namespace::XLink)),
-        _ => false,
+        Namespace::Html if matches!(e.name.as_str(), "a" | "area") => e.attr("href"),
+        Namespace::Svg if e.name == "a" => {
+            let old = || e.attrs.iter().find(|a| a.name == "href" && a.ns == Namespace::XLink).map(|a| a.value.as_str());
+            e.attr("href").or_else(old)
+        }
+        _ => None,
     }
 }
 

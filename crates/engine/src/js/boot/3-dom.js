@@ -20,7 +20,7 @@ fill(Document, {
   get referrer() { return isPage(this) ? N.referrer() : ''; },
   get URL() { return isPage(this) ? N.pageUrl() : N.documentUrl(this) ?? 'about:blank'; },
   get documentURI() { return this.URL; },
-  get domain() { return isPage(this) ? N.domain() : ''; },
+  get domain() { return N.domain(); },
   set domain(v) { v = `${v}`; if (!isPage(this)) throw error('SecurityError', "Failed to set the 'domain' property on 'Document': Assignment is forbidden for documents without a browsing context."); N.setDomain(v); },
   get lastModified() {
     const d = new Date(), two = (n) => `${n}`.padStart(2, '0');
@@ -92,6 +92,8 @@ const fonts = pageFonts = new FontFaceSet(SECRET);
   // Every document has its own, but with the same functions.
   const at = { ...Object.getOwnPropertyDescriptor(Document.prototype, 'location'), enumerable: true, configurable: false };
   delete Document.prototype.location;
+  // Those without a window have none.
+  Object.defineProperty(Document.prototype, 'location', { get() { return null; }, set(v) {}, enumerable: true, configurable: true });
   Object.defineProperty(document, 'location', at);
 }
 fill(ShadowRoot, {
@@ -138,7 +140,7 @@ const setFlag = (e, flag, on = true) => N.setFlags(e, flag, on ? flag : 0);
 const problems = (e) => { const p = N.problems(e); return Object.fromEntries(REASONS.map((k, i) => [k, !!(p >> i & 1)])); };
 const validityOf = new WeakMap();
 class ValidityState {
-  constructor(key, e) { secret(key); validityOf.set(this, e); }
+  constructor(key = 0, e) { secret(key); validityOf.set(this, e); }
   get valid() { return !N.problems(validityOf.get(this)); }
 }
 for (const k of REASONS)
@@ -284,7 +286,7 @@ for (const n of ['Input', 'Select', 'TextArea']) extend(cls(`HTML${n}Element`).p
 
 const draggedItem = new WeakMap(), draggedList = new WeakMap(), dragged = new WeakMap();
 class DataTransferItem {
-  constructor(key, item) { secret(key); draggedItem.set(this, item); }
+  constructor(key = 0, item) { secret(key); draggedItem.set(this, item); }
   get kind() { return draggedItem.get(this).gone ? '' : draggedItem.get(this).file ? 'file' : 'string'; }
   get type() { return draggedItem.get(this).gone ? '' : draggedItem.get(this).type; }
   getAsString(f) { const i = draggedItem.get(this); if (callable(f) && !i.file && !i.gone) global.setTimeout(() => f(i.text), 0); }
@@ -294,7 +296,7 @@ class DataTransferItem {
 expose('DataTransferItem', DataTransferItem);
 const itemOf = (i) => i.shown ??= new DataTransferItem(SECRET, i);
 class DataTransferItemList {
-  constructor(key, list) { secret(key); draggedList.set(this, list); }
+  constructor(key = 0, list) { secret(key); draggedList.set(this, list); }
   get length() { return draggedList.get(this).length; }
   add(data, type = undefined) {
     need(arguments, 1, 'add', 'DataTransferItemList');
@@ -447,7 +449,7 @@ fill(HTMLElement, {
 const internals = new WeakMap();
 class CustomStateSet {
   #s = new Set(); #e;
-  constructor(key, e) { secret(key); this.#e = e; }
+  constructor(key = 0, e) { secret(key); this.#e = e; }
   #tell() { N.customStates(this.#e, [...this.#s]); }
   get size() { return this.#s.size; }
   add(v) { this.#s.add(`${v}`); this.#tell(); return this; } delete(v) { const had = this.#s.delete(`${v}`); if (had) this.#tell(); return had; } has(v) { return this.#s.has(`${v}`); } clear() { this.#s.clear(); this.#tell(); }
@@ -457,7 +459,7 @@ class CustomStateSet {
 expose('CustomStateSet', CustomStateSet);
 class ElementInternals {
   #e; #states;
-  constructor(key, e) { secret(key); this.#e = e; this.#states = new CustomStateSet(SECRET, e); hosts.set(this, e); }
+  constructor(key = 0, e) { secret(key); this.#e = e; this.#states = new CustomStateSet(SECRET, e); hosts.set(this, e); }
   #face(what, set) {
     if (!N.isFace(this.#e)) throw error('NotSupportedError', `Failed to ${set ?? `read the '${what}' property from`} 'ElementInternals': The target element is not a form-associated custom element.`);
     return this.#e;

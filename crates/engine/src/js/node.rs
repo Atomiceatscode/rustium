@@ -3,6 +3,7 @@
 use super::classes as c;
 use super::collection::*;
 use super::*;
+use rustium_html::sieve::Sieve;
 use rustium_url::Url;
 use rustium_dom::{can_host_shadow, Attribute, Shadow};
 
@@ -26,6 +27,7 @@ fn is_html_doc(core: &Core, n: NodeId) -> bool {
 fn node_type(core: &Core, n: NodeId) -> u8 {
     match core.doc.node(n).data {
         NodeData::Element(_) => 1,
+        NodeData::Text(_) if core.doc.cdata.contains(&n) => 4,
         NodeData::Text(_) => 3,
         NodeData::ProcessingInstruction { .. } => 7,
         NodeData::Comment(_) => 8,
@@ -38,6 +40,7 @@ fn node_type(core: &Core, n: NodeId) -> u8 {
 fn node_name(core: &Core, n: NodeId) -> String {
     match &core.doc.node(n).data {
         NodeData::Element(e) => tag_name(core, n, e),
+        NodeData::Text(_) if core.doc.cdata.contains(&n) => "#cdata-section".into(),
         NodeData::Text(_) => "#text".into(),
         NodeData::ProcessingInstruction { target, .. } => target.clone(),
         NodeData::Comment(_) => "#comment".into(),
@@ -294,31 +297,49 @@ fn beside(vm: &mut Vm, this: Value, args: Args, after: bool, replace: bool) -> R
 // ---- parsing -----------------------------------------------------------
 
 /// Parses HTML for a context element. The nodes are not in any tree yet.
-pub(crate) fn parse_html(vm: &mut Vm, context: NodeId, html: &str, scripts_run: bool, shadow_roots: bool) -> Vec<NodeId> {
+fn parse_nodes(vm: &mut Vm, context: NodeId, html: &str, scripts_run: bool, shadow_roots: bool, sieve: Option<&Rc<Sieve>>) -> Vec<NodeId> {
     let core = core(vm);
     let place = core.doc.element(context).and_then(|e| e.template).unwrap_or(context);
-    // Shadow roots are parsed as their hosts.
-    let context = core.doc.shadow(context).map_or(context, |s| s.host);
+    // Shadow roots are parsed as their hosts, and the contents of templates as
+    // those.
+    let context = super::markup::context_of(core, context).unwrap_or(context);
+    let in_form = std::iter::successors(Some(context), |&n| core.doc.parent(n)).any(|n| core.doc.is_html(n, "form"));
     let (ns, name, attrs) = match core.doc.element(context) {
         Some(e) => (e.ns, e.name.clone(), e.attrs.clone()),
         _ => (Namespace::Html, "body".to_string(), Vec::new()),
     };
     let quirks = core.doc.quirks;
-    let (parsed, root) = rustium_html::parse_fragment(html, core.scripting, ns, &name, attrs, shadow_roots);
+    let owner = doc_of(core, place);
+    let in_quirks = if owner == core.doc.page { core.quirks() } else { core.documents.get(&owner).is_some_and(|i| i.quirks) };
+    let mut p = rustium_html::TreeBuilder::new(html, &rustium_html::Options { scripting: core.scripting && owner == core.doc.page, shadow_roots });
+    p.sieve = sieve.cloned();
+    p.in_form = in_form;
+    if in_quirks {
+        p.quirks = rustium_dom::QuirksMode::Quirks;
+    }
+    let (parsed, root) = p.parse_fragment(ns, &name, attrs);
     core.doc.quirks = quirks;
     let nodes: Vec<NodeId> = parsed.children(root).iter().map(|&n| core.doc.import(&parsed, n)).collect();
-    let owner = doc_of(core, place);
     nodes.iter().for_each(|&n| own(core, n, owner));
     core.home_fragment(place, &nodes, html);
     custom::upgrade_new(core, &nodes);
+    if parsed.unclosed.is_some() {
+        // It never runs.
+        let last = nodes.last().and_then(|&n| core.doc.descendants(n).filter(|&n| core.doc.element(n).is_some_and(|e| e.name == "script")).last());
+        core.started.extend(last);
+    }
     if !scripts_run {
         nodes.iter().for_each(|&n| keep_from_running(core, n));
     }
     nodes
 }
 /// The same, in a fragment.
-pub(super) fn parse_to_fragment(vm: &mut Vm, context: NodeId, html: &str, scripts_run: bool, shadow_roots: bool) -> NodeId {
-    let nodes = parse_html(vm, context, html, scripts_run, shadow_roots);
+pub(super) fn parse_sieved(vm: &mut Vm, context: NodeId, html: &str, scripts_run: bool, shadow_roots: bool, sieve: Option<&Rc<Sieve>>) -> NodeId {
+    let nodes = parse_nodes(vm, context, html, scripts_run, shadow_roots, sieve);
+    gather(vm, context, nodes)
+}
+/// Puts nodes that have been parsed for a place into a fragment.
+fn gather(vm: &mut Vm, context: NodeId, nodes: Vec<NodeId>) -> NodeId {
     let doc = &mut core(vm).doc;
     let f = doc.create(NodeData::Fragment);
     for n in nodes {
@@ -332,6 +353,64 @@ pub(super) fn parse_to_fragment(vm: &mut Vm, context: NodeId, html: &str, script
         scripts.into_iter().for_each(|n| core(vm).trust_text(n));
     }
     f
+}
+
+/// Leaves only the children of `html`, `head` and `body` in a fragment.
+pub(super) fn strip_outer(core: &mut Core, f: NodeId) {
+    let is_outer = |core: &Core, n: NodeId| ["html", "head", "body"].iter().any(|t| core.doc.is_html(n, t));
+    while let Some(n) = core.doc.children(f).iter().copied().find(|&n| is_outer(core, n)) {
+        for c in core.doc.children(n).to_vec() {
+            core.doc.detach(c);
+            core.doc.insert(f, c, Some(n));
+        }
+        core.doc.detach(n);
+    }
+}
+/// What a page gives to be parsed.
+pub(super) enum Markup {
+    Html(String, Option<Rc<Sieve>>, bool),
+    /// Whether scripts in it run comes last in both.
+    Xml(String, bool),
+}
+/// Reads markup for a place in the document of a node.
+pub(super) fn markup_arg(vm: &mut Vm, near: NodeId, v: Value, sink: &str, runs: bool) -> Res<Markup> {
+    if is_html_doc(core(vm), near) {
+        let (html, sieve, runs) = trusted_markup(vm, v, sink, runs)?;
+        return Ok(Markup::Html(html, sieve, runs));
+    }
+    Ok(Markup::Xml(trusted(vm, v, "TrustedHTML", sink)?, runs))
+}
+/// Parses markup for a parent, the way older methods do.
+pub(super) fn legacy_fragment(vm: &mut Vm, context: NodeId, m: &Markup) -> Res<NodeId> {
+    let (xml, runs) = match m {
+        Markup::Html(html, sieve, runs) => return Ok(parse_sieved(vm, context, html, *runs, false, sieve.as_ref())),
+        Markup::Xml(xml, runs) => (xml, *runs),
+    };
+    let core_ = core(vm);
+    let element = super::markup::context_of(core_, context).unwrap_or(context);
+    let doc = &core_.doc;
+    let mut scope = HashMap::new();
+    for e in std::iter::successors(Some(element), |&n| doc.parent(n)).filter_map(|n| doc.element(n)) {
+        // The namespace of an element without one gives way to a declaration.
+        let own = (e.prefix.as_deref().unwrap_or("").to_string(), doc.namespace_uri(e.ns).unwrap_or("").to_string());
+        let declared = e.attrs.iter().filter(|a| a.ns == Namespace::Xmlns).map(|a| (if a.prefix.is_some() { a.name.clone() } else { String::new() }, a.value.clone()));
+        let (first, last) = if own.1.is_empty() { (None, Some(own)) } else { (Some(own), None) };
+        first.into_iter().chain(declared).chain(last).for_each(|(p, u)| {
+            scope.entry(p).or_insert(u);
+        });
+    }
+    let (parsed, root) = match rustium_html::xml::parse_fragment(xml, scope) {
+        Ok(r) => r,
+        Err(e) => return Err(failed(vm, "SyntaxError", &format!("The provided markup is invalid XML, and therefore cannot be inserted into an XML document: {e}"))),
+    };
+    let nodes: Vec<NodeId> = parsed.children(root).iter().map(|&n| core_.doc.import(&parsed, n)).collect();
+    let owner = doc_of(core_, context);
+    nodes.iter().for_each(|&n| own(core_, n, owner));
+    custom::upgrade_new(core_, &nodes);
+    if !runs {
+        nodes.iter().for_each(|&n| keep_from_running(core_, n));
+    }
+    Ok(gather(vm, context, nodes))
 }
 
 fn get_inner(vm: &mut Vm, this: Value, _: Args) -> Res {
@@ -368,25 +447,20 @@ fn set_inner(vm: &mut Vm, this: Value, args: Args) -> Res {
     let n = node(vm, this)?;
     let v = if matches!(arg(args, 0), Value::Null) { vm.new_str("") } else { arg(args, 0) };
     let on = if core(vm).doc.element(n).is_some() { "Element innerHTML" } else { "ShadowRoot innerHTML" };
-    let html = trusted(vm, v, "TrustedHTML", on)?;
-    set_html(vm, n, &html, false)
+    let m = markup_arg(vm, n, v, on, false)?;
+    set_html(vm, n, m)
 }
-/// Like `innerHTML`, with shadow roots.
-fn set_html_unsafe(vm: &mut Vm, this: Value, args: Args) -> Res {
-    let n = node(vm, this)?;
-    let on = if core(vm).doc.element(n).is_some() { "Element setHTMLUnsafe" } else { "ShadowRoot setHTMLUnsafe" };
-    let html = trusted(vm, arg(args, 0), "TrustedHTML", on)?;
-    set_html(vm, n, &html, true)
-}
-fn set_html(vm: &mut Vm, n: NodeId, html: &str, shadow_roots: bool) -> Res {
+fn set_html(vm: &mut Vm, n: NodeId, m: Markup) -> Res {
     // Without markup there is nothing to parse.
     let target = core(vm).doc.element(n).and_then(|e| e.template).unwrap_or(n);
-    if !html.contains(['<', '&', '\r', '\0']) && core(vm).doc.element(n).is_some_and(|e| plain_context(&e.name)) {
-        set_text(core(vm), target, html);
-        settle(vm);
-        return Ok(Value::Undefined);
+    if let Markup::Html(html, None, _) = &m {
+        if !html.contains(['<', '&', '\r', '\0']) && core(vm).doc.element(n).is_some_and(|e| plain_context(&e.name)) {
+            set_text(core(vm), target, html);
+            settle(vm);
+            return Ok(Value::Undefined);
+        }
     }
-    let f = parse_to_fragment(vm, n, html, false, shadow_roots);
+    let f = legacy_fragment(vm, target, &m)?;
     core(vm).remove_children(target);
     core(vm).insert(target, f, None);
     settle(vm);
@@ -399,12 +473,12 @@ fn plain_context(name: &str) -> bool {
 fn set_outer(vm: &mut Vm, this: Value, args: Args) -> Res {
     let n = element(vm, this)?;
     let v = if matches!(arg(args, 0), Value::Null) { vm.new_str("") } else { arg(args, 0) };
-    let html = trusted(vm, v, "TrustedHTML", "Element outerHTML")?;
+    let m = markup_arg(vm, n, v, "Element outerHTML", false)?;
     let Some(parent) = core(vm).doc.parent(n) else { return Ok(Value::Undefined) };
     if matches!(core(vm).doc.node(parent).data, NodeData::Document) {
         return Err(failed(vm, "NoModificationAllowedError", "This element's parent is of type '#document', which is not an element node."));
     }
-    let f = parse_to_fragment(vm, parent, &html, false, false);
+    let f = legacy_fragment(vm, parent, &m)?;
     let next = core(vm).doc.next_sibling(n);
     core(vm).remove(n);
     core(vm).insert(parent, f, next);
@@ -429,14 +503,22 @@ fn adjacent(vm: &mut Vm, n: NodeId, place: &str) -> Res<Option<(NodeId, Option<N
 fn insert_adjacent_html(vm: &mut Vm, this: Value, args: Args) -> Res {
     let n = element(vm, this)?;
     let place = text(vm, args, 0)?;
-    let html = trusted(vm, arg(args, 1), "TrustedHTML", "Element insertAdjacentHTML")?;
+    let m = markup_arg(vm, n, arg(args, 1), "Element insertAdjacentHTML", false)?;
     let Some((parent, before)) = adjacent(vm, n, &place)? else {
         return Err(failed(vm, "NoModificationAllowedError", "The element has no parent."));
     };
     if core(vm).doc.element(parent).is_none() && matches!(core(vm).doc.node(parent).data, NodeData::Document) {
         return Err(failed(vm, "NoModificationAllowedError", "The element has no parent."));
     }
-    let f = parse_to_fragment(vm, parent, &html, false, false);
+    // Next to `head` or `body`, it is as if in `body`.
+    let f = if core(vm).doc.is_html(parent, "html") {
+        let body = core(vm).doc.create_element(Namespace::Html, "body", Vec::new());
+        let owner = doc_of(core(vm), parent);
+        own(core(vm), body, owner);
+        legacy_fragment(vm, body, &m)?
+    } else {
+        legacy_fragment(vm, parent, &m)?
+    };
     core(vm).insert(parent, f, before);
     settle(vm);
     Ok(Value::Undefined)
@@ -1377,7 +1459,6 @@ const ELEMENT: &[M] = &[
     M::Fn("matches", 1, matches),
     M::Fn("webkitMatchesSelector", 1, matches),
     M::GetSet("innerHTML", get_inner, set_inner),
-    M::Fn("setHTMLUnsafe", 1, set_html_unsafe),
     M::Fn("getHTML", 0, get_html),
     M::GetSet(
         "outerHTML",
@@ -1603,9 +1684,11 @@ pub(crate) fn new_document(core: &mut Core, mime: &str) -> NodeId {
     d
 }
 /// Parses a complete HTML document without running its scripts.
-pub(crate) fn parse_document(core: &mut Core, html: &str, shadow_roots: bool) -> NodeId {
+pub(crate) fn parse_document(core: &mut Core, html: &str, shadow_roots: bool, sieve: Option<Rc<Sieve>>) -> NodeId {
     let options = rustium_html::Options { scripting: false, shadow_roots };
-    let parsed = rustium_html::TreeBuilder::new(html, &options).parse_document();
+    let mut p = rustium_html::TreeBuilder::new(html, &options);
+    p.sieve = sieve;
+    let parsed = p.parse_document();
     let d = new_document(core, "text/html");
     if let Some(i) = core.documents.get_mut(&d) {
         i.quirks = parsed.quirks == rustium_dom::QuirksMode::Quirks;
@@ -1649,6 +1732,7 @@ const DOCUMENT: &[M] = &[
         string(vm, mime)
     }),
     M::Get("doctype", relative!(|c, d| c.doc.children(d).iter().copied().find(|&n| matches!(c.doc.node(n).data, NodeData::Doctype { .. })))),
+    M::Get("rootElement", relative!(|c, d| c.doc.children(d).iter().copied().find(|&n| c.doc.element(n).is_some()).filter(|&n| c.doc.element(n).is_some_and(|e| e.ns == Namespace::Svg && e.name == "svg")))),
     M::Get("documentElement", relative!(|c, d| c.doc.children(d).iter().copied().find(|&n| c.doc.element(n).is_some()))),
     M::Fn("createElement", 1, create_element),
     M::Fn("createElementNS", 2, create_element_ns),
@@ -1663,7 +1747,13 @@ const DOCUMENT: &[M] = &[
             return Err(failed(vm, "NotSupportedError", "This operation is not supported for HTML documents."));
         }
         let s = text(vm, args, 0)?;
-        create_node(vm, this, NodeData::Text(s))
+        if s.contains("]]>") {
+            return Err(failed(vm, "InvalidCharacterError", "The data provided contains ']]>'."));
+        }
+        let n = core(vm).doc.create(NodeData::Text(s));
+        core(vm).doc.cdata.insert(n);
+        own(core(vm), n, d);
+        Ok(wrap(vm, n))
     }),
     M::Fn("createComment", 1, |vm, this, args| {
         let s = text(vm, args, 0)?;
@@ -1791,7 +1881,6 @@ const SHADOW_ROOT: &[M] = &[
         string(vm, if manual { "manual" } else { "named" })
     }),
     M::GetSet("innerHTML", get_inner, set_inner),
-    M::Fn("setHTMLUnsafe", 1, set_html_unsafe),
     M::Fn("getHTML", 0, get_html),
 ];
 
@@ -1847,7 +1936,7 @@ const IMPLEMENTATION: &[M] = &[
     M::Fn("createHTMLDocument", 0, |vm, _, args| {
         let title = if arg(args, 0).is_undefined() { None } else { Some(text(vm, args, 0)?) };
         let core = core(vm);
-        let d = parse_document(core, "<!DOCTYPE html><html><head></head><body></body></html>", false);
+        let d = parse_document(core, "<!DOCTYPE html><html><head></head><body></body></html>", false, None);
         if let (Some(t), Some(head)) = (title, html_child(core, d, &["head"])) {
             let e = core.doc.create_element(Namespace::Html, "title", Vec::new());
             let s = core.doc.create(NodeData::Text(t));

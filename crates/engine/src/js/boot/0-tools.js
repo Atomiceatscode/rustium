@@ -305,7 +305,7 @@ let abortSignal, signalState;
 class AbortSignal extends EventTarget {
   #s = { aborted: false, reason: undefined, steps: [], sources: null };
   static { signalState = (s) => s.#s; }
-  constructor(key) { secret(key); super(); }
+  constructor(key = 0) { secret(key); super(); }
   static abort(reason = error('AbortError', 'signal is aborted without reason')) {
     const s = new AbortSignal(SECRET);
     s.#s.aborted = true; s.#s.reason = reason;
@@ -443,7 +443,7 @@ class File extends Blob {
 expose('File', File);
 const filesOf = new WeakMap();
 class FileList {
-  constructor(key, files) { secret(key); filesOf.set(this, files); }
+  constructor(key = 0, files) { secret(key); filesOf.set(this, files); }
   get length() { return filesOf.get(this).length; }
   item(i) { return filesOf.get(this)[i >>> 0] ?? null; }
 }

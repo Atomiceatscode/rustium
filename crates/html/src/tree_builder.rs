@@ -1,12 +1,12 @@
 //! HTML tree construction (HTML Standard §13.2.6).
 //!
 //! Method and comment names follow the insertion modes and algorithms in the
-//! specification. Not implemented: declarative shadow roots, `template for`
-//! content patching, the sanitizer hooks, and script execution.
+//! specification. Not implemented: `template for` content patching.
 
 use crate::quirks;
+use crate::sieve::{Action, Sieve};
 use crate::tokenizer::{State, Tag, Token, Tokenizer};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use rustium_dom::{can_host_shadow, Attribute, Document, Namespace, NodeData, NodeId, QuirksMode, Shadow};
 use Namespace::{Html, MathMl, Svg};
@@ -90,6 +90,22 @@ pub struct TreeBuilder {
     pub custom: Rc<HashSet<String>>,
     /// Elements with such a name that have just been made.
     made: Vec<NodeId>,
+    /// What markup has to pass, if it is sanitized.
+    pub sieve: Option<Rc<Sieve>>,
+    /// Where the children of some elements go instead: those of the root of
+    /// a fragment that is parsed right into a tree, and those of elements that
+    /// are not kept.
+    moved: HashMap<NodeId, Place>,
+    /// The node that things are inserted before is no longer where it was.
+    pub lost: bool,
+    /// Whether the input ended within a script.
+    pub unclosed: Option<NodeId>,
+    /// The fragment is parsed right into a tree.
+    pub streams: bool,
+    /// Whether the fragment goes into a form.
+    pub in_form: bool,
+    /// The context is in a document in quirks mode.
+    pub quirks: QuirksMode,
 }
 
 /// Why the parser stopped.
@@ -156,7 +172,28 @@ impl TreeBuilder {
             script: None,
             custom: Rc::default(),
             made: Vec::new(),
+            sieve: None,
+            moved: HashMap::new(),
+            lost: false,
+            unclosed: None,
+            in_form: false,
+            streams: false,
+            quirks: QuirksMode::NoQuirks,
         }
+    }
+
+    /// Prepares for parsing a fragment right into a tree, with `resume`. The
+    /// context has to be an element of that document.
+    pub fn stream(&mut self, doc: &mut Document, context: NodeId, place: (NodeId, Option<NodeId>)) {
+        std::mem::swap(&mut self.doc, doc);
+        let e = self.doc.element(context).expect("the context is an element");
+        let (ns, name, attrs) = (e.ns, e.name.clone(), e.attrs.clone());
+        let form = std::iter::successors(Some(context), |&n| self.doc.parent(n)).find(|&n| self.is(n, "form"));
+        self.in_form = form.is_some();
+        let root = self.begin_fragment(ns, &name, attrs, None);
+        self.moved.insert(root, place);
+        self.streams = true;
+        std::mem::swap(&mut self.doc, doc);
     }
 
     /// Parses into `doc` until a script has to run. The document must be the
@@ -169,6 +206,13 @@ impl TreeBuilder {
         }
         std::mem::swap(&mut self.doc, doc);
         step
+    }
+    pub fn open_elements(&self) -> &[NodeId] {
+        &self.stack
+    }
+    /// Whether the node that a stream goes before is no longer there.
+    pub fn is_displaced(&self, doc: &Document) -> bool {
+        self.stack.first().and_then(|r| self.moved.get(r)).is_some_and(|&(p, b)| b.is_some_and(|b| doc.parent(b) != Some(p)))
     }
     /// Whether more may still come into an element.
     pub fn is_open(&self, n: NodeId) -> bool {
@@ -194,6 +238,15 @@ impl TreeBuilder {
     /// HTML fragment parsing algorithm. The parsed nodes become the children
     /// of the returned node.
     pub fn parse_fragment(mut self, ns: Namespace, name: &str, attrs: Vec<Attribute>) -> (Document, NodeId) {
+        let page = self.doc.page;
+        self.doc.quirks = self.quirks;
+        let root = self.begin_fragment(ns, name, attrs, Some(page));
+        self.run();
+        crate::select::update_selectedcontent(&mut self.doc);
+        self.doc.unclosed = self.unclosed;
+        (self.doc, root)
+    }
+    fn begin_fragment(&mut self, ns: Namespace, name: &str, attrs: Vec<Attribute>, page: Option<NodeId>) -> NodeId {
         let ctx = self.doc.create_element(ns, name, attrs);
         self.context = Some(ctx);
         if ns == Html {
@@ -208,17 +261,17 @@ impl TreeBuilder {
             if name == "template" {
                 self.template_modes.push(Mode::InTemplate);
             }
-            if name == "form" {
-                self.form = Some(ctx);
-            }
+        }
+        if self.in_form || ns == Html && name == "form" {
+            self.form = Some(ctx);
         }
         let root = self.doc.create_element(Html, "html", vec![]);
-        self.doc.append(self.doc.page, root);
+        if let Some(p) = page {
+            self.doc.append(p, root);
+        }
         self.stack.push(root);
         self.reset_insertion_mode();
-        self.run();
-        crate::select::update_selectedcontent(&mut self.doc);
-        (self.doc, root)
+        root
     }
 
     fn run(&mut self) {
@@ -457,12 +510,55 @@ impl TreeBuilder {
         self.doc.insert(parent, n, before);
     }
 
-    fn insert_foreign(&mut self, tag: &Tag, ns: Namespace) -> NodeId {
-        let (parent, before) = self.appropriate_place(None);
-        let id = self.doc.create_element(ns, &tag.name, tag.attrs.clone());
+    /// Where a node really goes. There may be no such place any more.
+    fn land(&mut self, place: Place) -> Option<Place> {
+        let Some(&(parent, before)) = self.moved.get(&place.0) else { return Some(place) };
+        if before.is_some_and(|b| self.doc.parent(b) != Some(parent)) {
+            // Only the root is where the caller wants everything.
+            self.lost |= self.moved.get(&self.stack[0]) == Some(&(parent, before));
+            return None;
+        }
+        Some((parent, before))
+    }
+    fn action(&self, n: NodeId) -> Action {
+        match (&self.sieve, self.doc.element(n)) {
+            (Some(s), Some(e)) => s.action(e.ns, &e.name),
+            _ => Action::Keep,
+        }
+    }
+    /// Makes an element with the attributes that it may have.
+    fn make(&mut self, ns: Namespace, tag: &Tag) -> NodeId {
+        let mut attrs = tag.attrs.clone();
+        if let Some(s) = &self.sieve {
+            attrs.retain(|a| s.allows(ns, &tag.name, a));
+        }
+        self.doc.create_element(ns, &tag.name, attrs)
+    }
+    /// Puts a new element where it belongs, unless it is not kept. Says
+    /// whether it is there.
+    fn put(&mut self, id: NodeId, place: Place) -> bool {
+        let place = self.land(place);
+        match self.action(id) {
+            Action::Keep => {}
+            Action::Remove => return false,
+            Action::Unwrap => {
+                if let Some(p) = place {
+                    self.moved.insert(id, p);
+                }
+                return false;
+            }
+        }
+        let Some((parent, before)) = place else { return false };
         self.doc.insert(parent, id, before);
+        true
+    }
+
+    fn insert_foreign(&mut self, tag: &Tag, ns: Namespace) -> NodeId {
+        let place = self.appropriate_place(None);
+        let id = self.make(ns, tag);
+        let there = self.put(id, place);
         self.stack.push(id);
-        if !self.custom.is_empty() && ns == Html && (self.custom.contains(&tag.name) || tag.attr("is").is_some_and(|i| self.custom.contains(i))) {
+        if there && !self.custom.is_empty() && ns == Html && (self.custom.contains(&tag.name) || self.doc.attr(id, "is").is_some_and(|i| self.custom.contains(i))) {
             self.made.push(id);
         }
         id
@@ -486,7 +582,8 @@ impl TreeBuilder {
     }
 
     fn insert_char(&mut self, c: char) {
-        let (parent, before) = self.appropriate_place(None);
+        let place = self.appropriate_place(None);
+        let Some((parent, before)) = self.land(place) else { return };
         if parent != self.doc.page {
             self.doc.insert_text(parent, c.encode_utf8(&mut [0; 4]), before);
         }
@@ -494,12 +591,22 @@ impl TreeBuilder {
 
     /// Inserts a comment or processing instruction token.
     fn insert_misc(&mut self, token: Token, place: Option<Place>) -> Next {
+        let kept = match (&token, &self.sieve) {
+            (_, None) => true,
+            (Token::Comment(_), Some(s)) => s.comments(),
+            (Token::ProcessingInstruction { target, .. }, Some(s)) => s.target(target),
+            _ => true,
+        };
+        if !kept {
+            return Done;
+        }
         let data = match token {
             Token::Comment(c) => NodeData::Comment(c),
             Token::ProcessingInstruction { target, data } => NodeData::ProcessingInstruction { target, data },
             _ => unreachable!(),
         };
-        let (parent, before) = place.unwrap_or_else(|| self.appropriate_place(None));
+        let place = place.unwrap_or_else(|| self.appropriate_place(None));
+        let Some((parent, before)) = self.land(place) else { return Done };
         let id = self.doc.create(data);
         self.doc.insert(parent, id, before);
         Done
@@ -514,7 +621,14 @@ impl TreeBuilder {
     }
 
     fn merge_attrs(&mut self, id: NodeId, tag: Tag) {
+        let sieve = self.sieve.clone();
         for a in tag.attrs {
+            let of = self.doc.element(id).map(|e| (e.ns, e.name.as_str()));
+            if let (Some(s), Some((ns, name))) = (&sieve, of) {
+                if !s.allows(ns, name, &a) {
+                    continue;
+                }
+            }
             if self.doc.attr(id, &a.name).is_none() {
                 self.doc.set_attr(id, &a.name, &a.value);
             }
@@ -665,8 +779,10 @@ impl TreeBuilder {
             t => (Tag { name: "html".into(), ..Default::default() }, Some(t)),
         };
         let custom = !self.custom.is_empty() && tag.attr("is").is_some_and(|i| self.custom.contains(i));
-        let id = self.doc.create_element(Html, "html", tag.attrs);
-        self.doc.append(self.doc.page, id);
+        let id = self.make(Html, &tag);
+        if self.action(id) == Action::Keep {
+            self.doc.append(self.doc.page, id);
+        }
         self.stack.push(id);
         self.made.extend(custom.then_some(id));
         self.mode = Mode::BeforeHead;
@@ -718,7 +834,7 @@ impl TreeBuilder {
                 "template" => {
                     let id = self.insert_html(t);
                     if self.shadow_roots {
-                        self.declare_shadow(id, t);
+                        self.declare_shadow(id);
                     }
                     self.active.push(Formatting::Marker);
                     self.frameset_ok = false;
@@ -753,8 +869,10 @@ impl TreeBuilder {
     }
 
     /// Turns a template with `shadowrootmode` into its parent's shadow root.
-    fn declare_shadow(&mut self, template: NodeId, tag: &Tag) {
-        let mode = tag.attr("shadowrootmode").map(str::to_ascii_lowercase);
+    fn declare_shadow(&mut self, template: NodeId) {
+        let e = self.doc.element(template).cloned();
+        let attr = |name: &str| e.as_ref().and_then(|e| e.attr(name));
+        let mode = attr("shadowrootmode").map(str::to_ascii_lowercase);
         let open = match mode.as_deref() {
             Some("open") => true,
             Some("closed") => false,
@@ -762,18 +880,21 @@ impl TreeBuilder {
         };
         let n = self.stack.len();
         let Some(&host) = n.checked_sub(2).and_then(|i| self.stack.get(i)).filter(|_| n > 2) else { return };
+        if self.moved.contains_key(&host) || self.action(template) != Action::Keep {
+            return;
+        }
         if !self.doc.element(host).is_some_and(|e| e.shadow.is_none() && can_host_shadow(e)) {
             return;
         }
         let root = self.doc.attach_shadow(Shadow {
             host,
             open,
-            delegates_focus: tag.attr("shadowrootdelegatesfocus").is_some(),
-            manual_slots: tag.attr("shadowrootslotassignment").is_some_and(|v| v.eq_ignore_ascii_case("manual")),
-            clonable: tag.attr("shadowrootclonable").is_some(),
-            serializable: tag.attr("shadowrootserializable").is_some(),
+            delegates_focus: attr("shadowrootdelegatesfocus").is_some(),
+            manual_slots: attr("shadowrootslotassignment").is_some_and(|v| v.eq_ignore_ascii_case("manual")),
+            clonable: attr("shadowrootclonable").is_some(),
+            serializable: attr("shadowrootserializable").is_some(),
             declared: true,
-            no_registry: tag.attr("shadowrootcustomelementregistry").is_some(),
+            no_registry: attr("shadowrootcustomelementregistry").is_some(),
         });
         self.doc.detach(template);
         if let Some(e) = self.doc.element_mut(template) {
@@ -1207,6 +1328,18 @@ impl TreeBuilder {
             let ancestor = self.stack[fe_stack - 1];
             let mut bookmark = fe_active;
             let mut last = furthest;
+            // What is sanitized away leaves its children where they are, or
+            // takes them along.
+            let mut held = Some(furthest);
+            let mut pending = Vec::new();
+            match self.action(furthest) {
+                Action::Keep => {}
+                Action::Remove => held = None,
+                Action::Unwrap => {
+                    held = None;
+                    pending.push(furthest);
+                }
+            }
             let mut i = fb_stack;
             let mut inner = 0;
             loop {
@@ -1229,26 +1362,64 @@ impl TreeBuilder {
                     continue;
                 };
                 let Formatting::Element(slot, tag) = &mut self.active[a] else { unreachable!() };
-                let clone = self.doc.create_element(Html, &tag.name, tag.attrs.clone());
+                let mut attrs = tag.attrs.clone();
+                if let Some(s) = &self.sieve {
+                    attrs.retain(|a| s.allows(Html, &tag.name, a));
+                }
+                let clone = self.doc.create_element(Html, &tag.name, attrs);
                 *slot = clone;
                 self.stack[i] = clone;
                 if last == furthest {
                     bookmark = a + 1;
                 }
-                self.move_to(last, clone, None);
                 last = clone;
+                let action = self.action(clone);
+                if action == Action::Unwrap {
+                    pending.push(clone);
+                    continue;
+                }
+                for n in pending.drain(..) {
+                    self.moved.insert(n, (clone, None));
+                }
+                if action == Action::Remove {
+                    if let Some(h) = held.take() {
+                        self.doc.detach(h);
+                    }
+                    continue;
+                }
+                if let Some(h) = held.replace(clone) {
+                    self.move_to(h, clone, None);
+                }
             }
-            let (parent, before) = self.appropriate_place(Some(ancestor));
-            self.move_to(last, parent, before);
+            let place = self.appropriate_place(Some(ancestor));
+            if let Some((parent, before)) = self.land(place) {
+                for n in pending {
+                    self.moved.insert(n, (parent, before));
+                }
+                if let Some(h) = held {
+                    self.move_to(h, parent, before);
+                }
+            }
 
             let fe_active = self.active_index(fe).expect("formatting element is still listed");
             let Formatting::Element(_, tag) = self.active.remove(fe_active) else { unreachable!() };
             if fe_active < bookmark {
                 bookmark -= 1;
             }
-            let new = self.doc.create_element(Html, &tag.name, tag.attrs.clone());
-            self.doc.reparent_children(furthest, new);
-            self.move_to(new, furthest, None);
+            let new = self.make(Html, &tag);
+            match self.action(new) {
+                Action::Unwrap => {
+                    let place = self.moved.get(&furthest).copied().unwrap_or((furthest, None));
+                    self.moved.insert(new, place);
+                }
+                Action::Remove => self.doc.reparent_children(furthest, new),
+                Action::Keep => {
+                    self.doc.reparent_children(furthest, new);
+                    if let Some((parent, before)) = self.land((furthest, None)) {
+                        self.move_to(new, parent, before);
+                    }
+                }
+            }
             self.active.insert(bookmark, Formatting::Element(new, tag));
             self.stack.retain(|&n| n != fe);
             let fb = self.stack.iter().rposition(|&n| n == furthest).unwrap();
@@ -1263,7 +1434,7 @@ impl TreeBuilder {
                 Done
             }
             Token::Eof => {
-                self.stack.pop();
+                self.unclosed = self.stack.pop().filter(|&n| self.doc.element(n).is_some_and(|e| e.name == "script"));
                 self.mode = self.original_mode;
                 Reprocess(Token::Eof)
             }
@@ -1754,6 +1925,9 @@ impl TreeBuilder {
                         break;
                     }
                     if e.name.eq_ignore_ascii_case(&tag.name) {
+                        if e.ns == Svg && e.name == "script" {
+                            self.script = Some(self.stack[i]);
+                        }
                         self.stack.truncate(i);
                         break;
                     }

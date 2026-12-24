@@ -823,6 +823,10 @@ fn handler_target(vm: &mut Vm, t: Target, kind: &Str) -> Target {
     }
 }
 
+/// The names of all attributes that can have code for events.
+pub(super) fn handler_names() -> impl Iterator<Item = &'static str> {
+    HANDLERS.iter().chain(WINDOW_HANDLERS.iter().filter(|w| !HANDLERS.contains(w))).copied()
+}
 /// Whether there are events of a type that attributes can have code for.
 pub(super) fn is_handler(kind: &str) -> bool {
     HANDLERS.contains(&kind) || WINDOW_HANDLERS.contains(&kind)

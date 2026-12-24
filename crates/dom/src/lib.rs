@@ -3,6 +3,8 @@
 //! Nodes are addressed by [`NodeId`] and never freed while the document lives,
 //! so ids stay valid after a node has been detached.
 
+mod xml;
+
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -239,6 +241,12 @@ pub struct Document {
     pub marked: HashSet<NodeId>,
     /// The document that these are in.
     pub inert_document: Option<NodeId>,
+    /// The text nodes that are CDATA sections.
+    pub cdata: HashSet<NodeId>,
+    /// Text nodes that the parser has added to, with their text before.
+    pub grown: Vec<(NodeId, String)>,
+    /// The script that the input of a fragment ended in.
+    pub unclosed: Option<NodeId>,
 }
 
 impl Default for Document {
@@ -270,6 +278,9 @@ impl Document {
             loose: Vec::new(),
             inert: HashSet::new(),
             inert_document: None,
+            cdata: HashSet::new(),
+            grown: Vec::new(),
+            unclosed: None,
             marked: HashSet::new(),
         }
     }
@@ -953,7 +964,11 @@ impl Document {
             e.shadow = None;
             e.look = Cell::new(0);
         }
-        self.create(data)
+        let n = self.create(data);
+        if self.cdata.contains(&id) {
+            self.cdata.insert(n);
+        }
+        n
     }
 
     /// Copies a node of another document, with all its descendants.
@@ -993,7 +1008,11 @@ impl Document {
             e.shadow = None;
             e.look = Cell::new(0);
         }
-        self.create(data)
+        let n = self.create(data);
+        if from.cdata.contains(&id) {
+            self.cdata.insert(n);
+        }
+        n
     }
 
     /// Inserts text, merging with an adjacent preceding text node.
@@ -1001,11 +1020,20 @@ impl Document {
         let at = self.insertion_index(parent, before);
         if at > 0 {
             let prev = self.children(parent)[at - 1];
+            if self.cdata.contains(&prev) {
+                return self.new_text(parent, text, before);
+            }
+            let old = prev.0 < self.watched && self.grown.last().is_none_or(|g| g.0 != prev);
             if let NodeData::Text(t) = &mut self.node_mut(prev).data {
+                let before = if old { Some(t.clone()) } else { None };
                 t.push_str(text);
+                self.grown.extend(before.map(|b| (prev, b)));
                 return;
             }
         }
+        self.new_text(parent, text, before);
+    }
+    fn new_text(&mut self, parent: NodeId, text: &str, before: Option<NodeId>) {
         let t = self.create(NodeData::Text(text.to_string()));
         self.insert(parent, t, before);
     }
@@ -1067,71 +1095,6 @@ impl Document {
         let mut out = String::new();
         self.serialize_children(id, &mut out);
         out
-    }
-
-    /// Serialises a node as XML.
-    pub fn outer_xml(&self, id: NodeId) -> String {
-        let mut out = String::new();
-        self.serialize_xml(id, "", &mut out);
-        out
-    }
-
-    fn serialize_xml(&self, id: NodeId, default_ns: &str, out: &mut String) {
-        let e = match &self.node(id).data {
-            NodeData::Element(e) => e,
-            NodeData::Document | NodeData::Fragment | NodeData::Shadow(_) => {
-                return self.children(id).iter().for_each(|&c| self.serialize_xml(c, default_ns, out));
-            }
-            NodeData::Doctype { name, public_id, system_id } => {
-                let _ = write!(out, "<!DOCTYPE {name}");
-                match (public_id.is_empty(), system_id.is_empty()) {
-                    (true, true) => {}
-                    (true, false) => drop(write!(out, " SYSTEM \"{system_id}\"")),
-                    (false, true) => drop(write!(out, " PUBLIC \"{public_id}\"")),
-                    (false, false) => drop(write!(out, " PUBLIC \"{public_id}\" \"{system_id}\"")),
-                }
-                return out.push('>');
-            }
-            NodeData::Text(t) => return out.push_str(&t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")),
-            _ => return self.serialize_node(id, out),
-        };
-        let name = e.qualified();
-        let _ = write!(out, "<{name}");
-        let uri = self.namespace_uri(e.ns).unwrap_or("");
-        let mut inner = default_ns;
-        let declares = |name: &str| e.attrs.iter().any(|a| a.qualified() == name);
-        match &e.prefix {
-            None if uri != default_ns => {
-                inner = uri;
-                if !declares("xmlns") {
-                    let _ = write!(out, " xmlns=\"{uri}\"");
-                }
-            }
-            Some(p) if !declares(&format!("xmlns:{p}")) && &**p != "xml" => drop(write!(out, " xmlns:{p}=\"{uri}\"")),
-            _ => {}
-        }
-        for a in &e.attrs {
-            let v = a.value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
-            let v = v.replace('\t', "&#9;").replace('\n', "&#10;").replace('\r', "&#13;");
-            let _ = write!(out, " {}=\"{v}\"", a.qualified());
-        }
-        let content = e.template.unwrap_or(id);
-        if self.children(content).is_empty() {
-            let is_html = e.ns == Namespace::Html;
-            let void = matches!(
-                e.name.as_str(),
-                "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "source" | "track" | "wbr"
-            );
-            match (is_html, void) {
-                (true, true) => out.push_str(" />"),
-                (true, false) => drop(write!(out, "></{name}>")),
-                _ => out.push_str("/>"),
-            }
-            return;
-        }
-        out.push('>');
-        self.children(content).iter().for_each(|&c| self.serialize_xml(c, inner, out));
-        let _ = write!(out, "</{name}>");
     }
 
     fn serialize_children(&self, id: NodeId, out: &mut String) {

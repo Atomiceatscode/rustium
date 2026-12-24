@@ -261,10 +261,12 @@ fn attr_value(vm: &mut Vm, d: &AttrData) -> String {
 }
 fn set_attr_value(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     let d: Rc<AttrData> = host_data(vm, this)?;
-    let v = match d.owner.get() {
-        Some(n) => super::trusted_value(vm, n, d.name.ns, &d.name.name, arg(args, 0))?,
-        None => text(vm, args, 0)?,
-    };
+    // Trusted values count for nothing here.
+    let mut v = text(vm, args, 0)?;
+    if let Some(n) = d.owner.get() {
+        let s = vm.new_str(v.as_str());
+        v = super::trusted_value(vm, n, d.name.ns, &d.name.name, s)?;
+    }
     *d.value.borrow_mut() = v.clone();
     if let Some(n) = d.owner.get() {
         core(vm).put_attribute(n, Attribute { value: v, ..d.name.clone() });

@@ -3,6 +3,7 @@
 mod entities;
 mod foreign;
 mod quirks;
+pub mod sieve;
 pub mod select;
 pub mod tokenizer;
 mod tree_builder;

@@ -11,6 +11,7 @@ mod event;
 pub(crate) mod frames;
 mod geometry;
 pub(crate) mod html;
+pub(crate) mod markup;
 mod idb;
 mod media;
 pub(crate) mod motion;
@@ -90,6 +91,7 @@ pub(crate) struct Js {
     pub faded: HashMap<u32, std::collections::HashSet<NodeId>>,
     pub reflected: Vec<(&'static str, Reflect)>,
     pub custom: custom::Registry,
+    pub streams: markup::Streams,
     pub timers: Timers,
     pub scripts: script::Scripts,
     /// Event types that anyone has ever listened for.
@@ -361,6 +363,7 @@ fn class_of(core: &Core, n: NodeId) -> u32 {
         NodeData::Fragment => c::DOCUMENT_FRAGMENT,
         NodeData::Shadow(_) => c::SHADOW_ROOT,
         NodeData::Doctype { .. } => c::DOCUMENT_TYPE,
+        NodeData::Text(_) if core.doc.cdata.contains(&n) => c::CDATA_SECTION,
         NodeData::Text(_) => c::TEXT,
         NodeData::Comment(_) => c::COMMENT,
         NodeData::ProcessingInstruction { .. } => c::PROCESSING_INSTRUCTION,
@@ -577,6 +580,25 @@ pub(crate) fn trusted(vm: &mut Vm, v: Value, kind: &str, sink: &str) -> Res<Stri
     vm.release(mark);
     Ok(vm.text(r?).to_string())
 }
+/// The same for markup, for which a policy can have a sanitizer as well.
+/// Gives the text, the sanitizer and whether scripts in it run.
+pub(crate) fn trusted_markup(vm: &mut Vm, v: Value, sink: &str, runs: bool) -> Res<(String, Option<Rc<rustium_html::sieve::Sieve>>, bool)> {
+    if crate::policy::trusted_state(&core(vm).rules.csp) == 0 {
+        return Ok((vm.to_text(v)?, None, runs));
+    }
+    let mark = vm.mark();
+    vm.keep(v);
+    let s = vm.new_str(sink);
+    vm.keep(s);
+    let r = hosted(vm, "trustMarkup", &[v, s, Value::Bool(runs)]);
+    vm.release(mark);
+    let l = vm.array_like(r?)?;
+    let html = vm.text(l[0]).to_string();
+    let sieve = if l[1].is_nullish() { None } else { Some(vm.text(l[1]).to_string()) };
+    let sieve = sieve.map(|k| markup::sieve(core(vm), &k));
+    let runs = vm.truthy(l[2]);
+    Ok((html, sieve, runs))
+}
 /// The kind of value that an attribute needs, with the name of the place.
 pub(crate) fn trusted_attribute(of: Namespace, element: &str, ns: Namespace, name: &str) -> Option<(&'static str, String)> {
     let (html, svg) = (of == Namespace::Html, of == Namespace::Svg);
@@ -694,6 +716,7 @@ const BOOT: &str = concat!(
     include_str!("boot/2-crypto.js"),
     include_str!("boot/2-canvas.js"),
     include_str!("boot/3-dom.js"),
+    include_str!("boot/3-markup.js"),
     include_str!("boot/3-popover.js"),
     include_str!("boot/3-navigation.js"),
     include_str!("boot/3-media.js"),
@@ -826,6 +849,7 @@ pub(crate) fn install(vm: &mut Vm) {
     geometry::natives(vm, natives);
     canvas::natives(vm, natives);
     motion::natives(vm, natives);
+    markup::natives(vm, natives);
     worker::natives(vm, natives);
     streams::natives(vm, natives);
     media::natives(vm, natives);

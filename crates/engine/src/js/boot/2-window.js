@@ -277,7 +277,7 @@ expose('BroadcastChannel', BroadcastChannel);
 
 const recordData = new WeakMap();
 class MutationRecord {
-  constructor(key, row) { secret(key); recordData.set(this, row); }
+  constructor(key = 0, row) { secret(key); recordData.set(this, row); }
   get type() { return recordData.get(this)[0]; } get target() { return recordData.get(this)[1]; }
   get addedNodes() { return recordData.get(this)[2]; } get removedNodes() { return recordData.get(this)[3]; }
   get previousSibling() { return recordData.get(this)[4]; } get nextSibling() { return recordData.get(this)[5]; }
@@ -374,10 +374,10 @@ const checkIntersections = IntersectionObserver.check;
 delete IntersectionObserver.check;
 expose('IntersectionObserver', IntersectionObserver);
 
-class ResizeObserverSize { constructor(key) { secret(key); } }
+class ResizeObserverSize { constructor(key = 0) { secret(key); } }
 const sizeFields = fields(ResizeObserverSize, ['inlineSize', 'blockSize']);
 expose('ResizeObserverSize', ResizeObserverSize);
-class ResizeObserverEntry { constructor(key) { secret(key); } }
+class ResizeObserverEntry { constructor(key = 0) { secret(key); } }
 const resizeFields = fields(ResizeObserverEntry, ['target', 'contentRect', 'borderBoxSize', 'contentBoxSize', 'devicePixelContentBoxSize']);
 expose('ResizeObserverEntry', ResizeObserverEntry);
 class ResizeObserver {
@@ -421,7 +421,7 @@ expose('ResizeObserver', ResizeObserver);
 class MediaQueryList extends EventTarget {
   #query; #last; #id = MediaQueryList.#count++;
   static #count = 0;
-  constructor(key, query) { secret(key); super(); this.#query = query; this.#last = N.matchMedia(query); }
+  constructor(key = 0, query) { secret(key); super(); this.#query = query; this.#last = N.matchMedia(query); }
   get media() { return N.mediaText(this.#query); }
   get matches() { return N.matchMedia(this.#query); }
   addListener(f) { if (f) this.addEventListener('change', f); }
@@ -459,7 +459,7 @@ register('layoutChanged', (time) => {
 
 class IdleDeadline {
   #end;
-  constructor(key) { secret(key); this.#end = N.now() + 40; }
+  constructor(key = 0) { secret(key); this.#end = N.now() + 40; }
   get didTimeout() { return false; }
   timeRemaining() { return Math.max(0, this.#end - N.now()); }
 }
@@ -551,7 +551,7 @@ const shownAs = new WeakMap();
 const RULES = {};
 class CSSRule {
   #sheet; #parent;
-  constructor(key, sheet, parent) { secret(key); this.#sheet = sheet; this.#parent = parent; }
+  constructor(key = 0, sheet, parent) { secret(key); this.#sheet = sheet; this.#parent = parent; }
   get type() { this.#sheet; return 0; }
   get cssText() { this.#sheet; return ''; }
   set cssText(_) { this.#sheet; }
@@ -568,7 +568,7 @@ function touch(rule) {
 }
 const listOf = new WeakMap();
 class CSSRuleList {
-  constructor(key, rules) { secret(key); listOf.set(this, rules); }
+  constructor(key = 0, rules) { secret(key); listOf.set(this, rules); }
   get length() { return listOf.get(this)().length; }
   item(i) { return listOf.get(this)()[i >>> 0] ?? null; }
 }
@@ -640,7 +640,7 @@ class CSSConditionRule extends CSSGroupingRule {
 expose('CSSConditionRule', CSSConditionRule);
 const mediaOf = new WeakMap();
 class MediaList {
-  constructor(key, get, set) { secret(key); mediaOf.set(this, { get, set }); }
+  constructor(key = 0, get, set) { secret(key); mediaOf.set(this, { get, set }); }
   #all() { return mediaList(this); }
   get length() { return this.#all().length; }
   get mediaText() { return this.#all().join(', '); }
@@ -1168,7 +1168,7 @@ class CSSStyleSheet extends StyleSheet {
 }
 expose('CSSStyleSheet', CSSStyleSheet);
 class StyleSheetList {
-  constructor(key, root) { secret(key); listOf.set(this, () => N.sheetsOf(root).map((s) => sheetFor(s))); }
+  constructor(key = 0, root) { secret(key); listOf.set(this, () => N.sheetsOf(root).map((s) => sheetFor(s))); }
   get length() { return listOf.get(this)().length; }
   item(i) { return listOf.get(this)()[i >>> 0] ?? null; }
 }
@@ -1379,7 +1379,7 @@ class FontFaceSet extends EventTarget {
   #ready = Promise.withResolvers(); #busy = true; #watched = false;
   /** What is loading, and what has ended since loading began. */
   #loading = new Set(); #done = []; #failed = [];
-  constructor(key) { secret(key); super(); global.addEventListener('load', () => checkFonts(this), { once: true }); }
+  constructor(key = 0) { secret(key); super(); global.addEventListener('load', () => checkFonts(this), { once: true }); }
   /** Looks whether loading has begun or ended. */
   changed() {
     if (this.#watched) readFaces();
@@ -1450,7 +1450,7 @@ expose('FontFaceSet', FontFaceSet);
 
 const part = (i) => pageParts()[i];
 class Location {
-  constructor(key) { secret(key); }
+  constructor(key = 0) { secret(key); }
 }
 const location = new Location(SECRET);
 {
@@ -1497,7 +1497,7 @@ expose('Location', Location);
 const states = new Map();
 let stateId = 0, state = null;
 class History {
-  constructor(key) { secret(key); }
+  constructor(key = 0) { secret(key); }
   get length() { return N.historyLength(); }
   get state() { return state; }
   get scrollRestoration() { return this === history ? restoration : 'auto'; }
@@ -1533,7 +1533,7 @@ register('hashChanged', (oldURL, newURL) => {
 
 const mimeTypes = Object.freeze([]);
 class Navigator {
-  constructor(key) { secret(key); }
+  constructor(key = 0) { secret(key); }
   get userAgent() { return N.userAgent(); }
   get appVersion() { return N.userAgent().replace(/^Mozilla\//, ''); }
   get appName() { return 'Netscape'; } get appCodeName() { return 'Mozilla'; } get product() { return 'Gecko'; } get productSub() { return '20030107'; }
@@ -1556,14 +1556,14 @@ class Navigator {
 }
 const LANGUAGES = Object.freeze(['en-US', 'en']);
 class UserActivation {
-  constructor(key) { secret(key); }
+  constructor(key = 0) { secret(key); }
   get hasBeenActive() { return N.activation() > 0; }
   get isActive() { return N.activation() === 2; }
 }
 expose('UserActivation', UserActivation);
 const ACTIVATION = new UserActivation(SECRET);
 class Clipboard extends EventTarget {
-  constructor(key) { secret(key); super(); }
+  constructor(key = 0) { secret(key); super(); }
   async writeText(s) { N.copy(`${s}`); }
   async readText() { throw error('NotAllowedError', "Failed to execute 'readText' on 'Clipboard': Read permission denied."); }
   async write() { throw error('NotAllowedError', "Failed to execute 'write' on 'Clipboard': Write permission denied."); }
@@ -1571,32 +1571,32 @@ class Clipboard extends EventTarget {
 }
 expose('Clipboard', Clipboard);
 const CLIPBOARD = new Clipboard(SECRET);
-class PermissionStatus extends EventTarget { #n; constructor(key, n) { secret(key); super(); this.#n = n; } get name() { return this.#n; } get state() { return 'denied'; } }
+class PermissionStatus extends EventTarget { #n; constructor(key = 0, n) { secret(key); super(); this.#n = n; } get name() { return this.#n; } get state() { return 'denied'; } }
 N.handlers(PermissionStatus.prototype, ['change']);
 expose('PermissionStatus', PermissionStatus);
-class Permissions { constructor(key) { secret(key); } async query({ name }) { return new PermissionStatus(SECRET, `${name}`); } }
+class Permissions { constructor(key = 0) { secret(key); } async query({ name }) { return new PermissionStatus(SECRET, `${name}`); } }
 expose('Permissions', Permissions);
 const PERMISSIONS = new Permissions(SECRET);
 expose('Navigator', Navigator);
 const navigator = new Navigator(SECRET);
 
-class ScreenOrientation extends EventTarget { constructor(key) { secret(key); super(); } get angle() { return 0; } get type() { return 'landscape-primary'; } async lock() { throw error('NotSupportedError', 'screen.orientation.lock() is not available on this device.'); } unlock() {} }
+class ScreenOrientation extends EventTarget { constructor(key = 0) { secret(key); super(); } get angle() { return 0; } get type() { return 'landscape-primary'; } async lock() { throw error('NotSupportedError', 'screen.orientation.lock() is not available on this device.'); } unlock() {} }
 N.handlers(ScreenOrientation.prototype, ['change']);
 expose('ScreenOrientation', ScreenOrientation);
 const orientation = new ScreenOrientation(SECRET);
 class Screen extends EventTarget {
-  constructor(key) { secret(key); super(); }
+  constructor(key = 0) { secret(key); super(); }
   get width() { return Math.round(N.viewport()[0]); } get height() { return Math.round(N.viewport()[1]); }
   get availWidth() { return this.width; } get availHeight() { return this.height; } get availLeft() { return 0; } get availTop() { return 0; }
   get colorDepth() { return 24; } get pixelDepth() { return 24; } get orientation() { return orientation; } get isExtended() { return false; }
 }
 expose('Screen', Screen);
 const screen = new Screen(SECRET);
-class BarProp { constructor(key) { secret(key); } get visible() { return !N.window('popup'); } }
+class BarProp { constructor(key = 0) { secret(key); } get visible() { return !N.window('popup'); } }
 expose('BarProp', BarProp);
 const BARS = Array.from({ length: 6 }, () => new BarProp(SECRET));
 class VisualViewport extends EventTarget {
-  constructor(key) { secret(key); super(); }
+  constructor(key = 0) { secret(key); super(); }
   get width() { return N.viewport()[0]; } get height() { return N.viewport()[1]; } get scale() { return 1; } get offsetLeft() { return 0; } get offsetTop() { return 0; }
   get pageLeft() { return N.viewport()[4]; } get pageTop() { return N.viewport()[5]; }
 }
@@ -1824,13 +1824,23 @@ const customElements = new CustomElementRegistry(SECRET);
 
 // ---- parsing and serialising ---------------------------------------------
 
+const parserHomes = (N.shared().parsers ??= new WeakMap());
 class DOMParser {
+  constructor() { parserHomes.set(this, N.pageUrl); }
   parseFromString(text, type) {
     need(arguments, 2, 'parseFromString', 'DOMParser');
-    text = trustedText('TrustedHTML', text, 'DOMParser parseFromString');
+    if (!isTrusted('TrustedHTML', text)) text = `${text}`;
     type = `${type}`;
-    const done = (d) => { N.documentUrl(d, N.pageUrl()); return d; };
-    if (type === 'text/html') return done(N.parseHTML(text));
+    let key = null;
+    if (type === 'text/html') {
+      const [t, o] = compliantMarkup(text, {}, 'DOMParser parseFromString', false);
+      text = t; key = settleOptions(o, false).key;
+    }
+    else text = trustedText('TrustedHTML', text, 'DOMParser parseFromString');
+    const home = parserHomes.get(this);
+    if (!home) throw new TypeError('Illegal invocation');
+    const done = (d) => { N.documentUrl(d, home()); return d; };
+    if (type === 'text/html') return done(N.parseHTML(text, false, key));
     if (!['text/xml', 'application/xml', 'application/xhtml+xml', 'image/svg+xml'].includes(type))
       throw new TypeError(`Failed to execute 'parseFromString' on 'DOMParser': The provided value '${type}' is not a valid enum value of type SupportedType.`);
     const d = N.parseXML(text, type);
@@ -1841,8 +1851,7 @@ class DOMParser {
   }
 }
 expose('DOMParser', DOMParser);
-extend(Document, { parseHTMLUnsafe(html) { need(arguments, 1, 'parseHTMLUnsafe', 'Document'); return N.parseHTML(trustedText('TrustedHTML', html, 'Document parseHTMLUnsafe'), true); } });
-class XMLSerializer { serializeToString(n) { if (!(n instanceof Node)) throw new TypeError("Failed to execute 'serializeToString' on 'XMLSerializer': parameter 1 is not of type 'Node'."); return N.serializeXML(n); } }
+class XMLSerializer { serializeToString(n) { if (!(n instanceof Node)) throw new TypeError("Failed to execute 'serializeToString' on 'XMLSerializer': parameter 1 is not of type 'Node'."); return n instanceof Attr ? '' : N.serializeXML(n); } }
 expose('XMLSerializer', XMLSerializer);
 register('parseJSON', (s) => JSON.parse(s));
 register('keepText', (s) => s);
@@ -1856,7 +1865,7 @@ register('importMap', (s) => {
   return out;
 });
 
-class NodeFilter { constructor(key) { secret(key); } }
+class NodeFilter { constructor(key = 0) { secret(key); } }
 constants(NodeFilter, { FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3, SHOW_ALL: 0xFFFFFFFF, SHOW_ELEMENT: 1, SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4, SHOW_CDATA_SECTION: 8, SHOW_ENTITY_REFERENCE: 16, SHOW_ENTITY: 32, SHOW_PROCESSING_INSTRUCTION: 64, SHOW_COMMENT: 128, SHOW_DOCUMENT: 256, SHOW_DOCUMENT_TYPE: 512, SHOW_DOCUMENT_FRAGMENT: 1024, SHOW_NOTATION: 2048 });
 expose('NodeFilter', NodeFilter);
 

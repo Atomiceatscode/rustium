@@ -619,27 +619,43 @@ impl Core {
     /// Parses up to the next script. Returns it, or nothing at the end.
     pub(crate) fn parse(&mut self) -> Option<Step> {
         let mut p = self.parser.take()?;
-        let first = self.doc.len();
         if self.doc.children(self.doc.page).is_empty() {
             self.documents.insert(self.doc.page, self.info.clone());
         }
+        let step = self.parse_with(&mut p);
+        if step != Step::Done {
+            self.parser = Some(p);
+        }
+        Some(step)
+    }
+    /// Lets a parser go on until it has to stop, and notes what is new.
+    pub(crate) fn parse_with(&mut self, p: &mut Parser) -> Step {
+        let first = self.doc.len();
         (self.doc.watched, self.doc.disturbed) = (first as u32, false);
-        let custom = self.js.custom.parsed_names(self.doc.page);
-        match &mut p {
+        let streams = matches!(p, Parser::Html(p) if p.streams);
+        let custom = if streams { self.js.custom.all_names() } else { self.js.custom.parsed_names(self.doc.page) };
+        match p {
             Parser::Html(p) => p.custom = custom,
             Parser::Xml(p) => p.custom = custom,
         }
-        let step = match &mut p {
+        let step = match p {
             Parser::Html(p) => p.resume(&mut self.doc),
             Parser::Xml(p) => p.resume(&mut self.doc),
         };
         if self.scripting {
-            self.options_parsed(first, |n| step != Step::Done && matches!(&p, Parser::Html(p) if p.is_open(n)));
+            let p = &*p;
+            self.options_parsed(first, |n| step != Step::Done && matches!(p, Parser::Html(p) if p.is_open(n)));
         }
-        self.parser = Some(p);
+        for (n, old) in std::mem::take(&mut self.doc.grown) {
+            self.text_grown(n, old);
+        }
+        let mut changed = Vec::new();
         for i in first..self.doc.len() {
             let n = NodeId(i as u32);
             self.home_parsed(n);
+            if let Some(p) = self.doc.parent(n).filter(|p| streams && (p.0 as usize) < first && !changed.contains(p)) {
+                changed.push(p);
+            }
             if step != Step::Custom(n) {
                 self.record_parsed(n);
             }
@@ -650,6 +666,7 @@ impl Core {
                 self.arrived(n);
             }
         }
+        changed.into_iter().for_each(|p| self.children_changed(p));
         // The parser decides when its own scripts run.
         self.after.retain(|a| !matches!(a, After::Script(n) if n.0 as usize >= first));
         self.doc.watched = 0;
@@ -664,10 +681,7 @@ impl Core {
             }
             self.mark(Dirty::Layout);
         }
-        if step == Step::Done {
-            self.parser = None;
-        }
-        Some(step)
+        step
     }
 
     /// Lets the parser go on with another element in the place of one.

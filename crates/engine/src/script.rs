@@ -336,6 +336,51 @@ fn parsed(vm: &mut Vm, n: NodeId) {
     }
 }
 
+/// What a stream has to do with a script that it has come to.
+pub(crate) enum Later {
+    Nothing,
+    /// The parser waits for it.
+    Blocks(usize),
+    /// It runs when everything is parsed.
+    Deferred(usize),
+}
+/// A script that a stream has put into the page.
+pub(crate) fn streamed(vm: &mut Vm, n: NodeId) -> Later {
+    if !core(vm).in_page(n) {
+        return Later::Nothing;
+    }
+    core(vm).trust_text(n);
+    let has = |vm: &mut Vm, a: &str| core(vm).doc.attr(n, a).is_some();
+    let is_async = has(vm, "async");
+    match examine(core(vm), n) {
+        Prepared::No => {}
+        Prepared::External(ty, url) => {
+            let module = ty == Type::Module;
+            let defer = module || has(vm, "defer");
+            let Some(i) = load(vm, n, ty, url, true) else { return Later::Nothing };
+            if is_async {
+                js(vm).scripts.eager.push(i);
+            } else {
+                return if defer { Later::Deferred(i) } else { Later::Blocks(i) };
+            }
+        }
+        Prepared::Inline(Type::Classic, text) => {
+            let source = inline_source(core(vm), &text);
+            let i = add(vm, Script { node: n, external: false, detached: true, state: State::Ready(source) });
+            run(vm, i);
+        }
+        Prepared::Inline(Type::Module, text) => {
+            let i = inline_module(vm, n, &text);
+            if !is_async {
+                return Later::Deferred(i);
+            }
+            js(vm).scripts.eager.push(i);
+        }
+        Prepared::Inline(Type::ImportMap, text) => import_map(vm, &text),
+    }
+    Later::Nothing
+}
+
 /// Handles a script element that a script inserted or changed.
 pub(crate) fn prepare(vm: &mut Vm, n: NodeId) {
     let before = std::mem::replace(&mut js(vm).scripts.by_parser, false);
@@ -386,7 +431,7 @@ fn prepare_now(vm: &mut Vm, n: NodeId) {
 }
 
 /// Runs a script or reports that it could not be loaded.
-fn run(vm: &mut Vm, i: usize) {
+pub(crate) fn run(vm: &mut Vm, i: usize) {
     js::enter(vm);
     let mark = vm.mark();
     let s = &mut js(vm).scripts.list[i];
@@ -877,7 +922,7 @@ fn ready(vm: &mut Vm, i: usize) -> Readiness {
         _ => Readiness::Yes,
     }
 }
-fn is_ready(vm: &mut Vm, i: usize) -> bool {
+pub(crate) fn is_ready(vm: &mut Vm, i: usize) -> bool {
     matches!(ready(vm, i), Readiness::Yes)
 }
 
@@ -924,7 +969,7 @@ fn step(vm: &mut Vm) -> bool {
     if !core(vm).rules.links.is_empty() {
         crate::ahead::header(vm);
     }
-    if run_eager(vm) {
+    if run_eager(vm) || js::markup::resume(vm) {
         return true;
     }
     if let Some(i) = js(vm).scripts.blocking {

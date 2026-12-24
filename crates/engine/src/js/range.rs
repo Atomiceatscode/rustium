@@ -816,11 +816,24 @@ pub(super) const DEFS: &[Def] = &[
             }),
             M::Fn("createContextualFragment", 1, |vm, this, args| {
                 let (s, _) = ends(vm, this)?;
-                let html = super::trusted(vm, arg(args, 0), "TrustedHTML", "Range createContextualFragment")?;
+                let m = node::markup_arg(vm, s.0, arg(args, 0), "Range createContextualFragment", true)?;
                 let doc = &core(vm).doc;
                 let at = std::iter::successors(Some(s.0), |&n| doc.parent(n)).find(|&n| doc.element(n).is_some());
-                let at = at.or(doc.document_element()).unwrap_or(doc.page);
-                let f = node::parse_to_fragment(vm, at, &html, true, false);
+                // Without an element, or in the outermost one, it is as in a body.
+                let xml = matches!(m, node::Markup::Xml(..));
+                let at = match at.filter(|&n| xml || !doc.is_html(n, "html")) {
+                    Some(n) => n,
+                    None => {
+                        let owner = node::doc_of(core(vm), s.0);
+                        let b = core(vm).doc.create_element(Namespace::Html, "body", Vec::new());
+                        node::own(core(vm), b, owner);
+                        b
+                    }
+                };
+                let f = node::legacy_fragment(vm, at, &m)?;
+                if xml {
+                    node::strip_outer(core(vm), f);
+                }
                 Ok(wrap(vm, f))
             }),
             M::Fn("getClientRects", 0, |vm, this, _| {

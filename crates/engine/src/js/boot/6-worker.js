@@ -87,18 +87,18 @@ XMLHttpRequestEventTarget XMLHttpRequestUpload console decodeURI decodeURICompon
 parseFloat parseInt undefined unescape`.split(/\s+/);
 
 register('workerScope', (shared, module, name) => {
-  class WorkerGlobalScope extends EventTarget { constructor(key) { secret(key); super(); } }
+  class WorkerGlobalScope extends EventTarget { constructor(key = 0) { secret(key); super(); } }
   class DedicatedWorkerGlobalScope extends WorkerGlobalScope {}
   class SharedWorkerGlobalScope extends WorkerGlobalScope {}
   const cls = shared ? SharedWorkerGlobalScope : DedicatedWorkerGlobalScope, className = shared ? 'SharedWorkerGlobalScope' : 'DedicatedWorkerGlobalScope';
 
-  class WorkerLocation { constructor(key) { secret(key); } toString() { return this.href; } }
+  class WorkerLocation { constructor(key = 0) { secret(key); } toString() { return this.href; } }
   ['href', 'origin', 'protocol', null, null, 'host', 'hostname', 'port', 'pathname', 'search', 'hash'].forEach((n, i) => {
     if (n) extend(WorkerLocation.prototype, Object.defineProperty({}, n, { get: { [`get ${n}`]() { if (!(this instanceof WorkerLocation)) throw new TypeError('Illegal invocation'); return pageParts()[i]; } }[`get ${n}`], enumerable: true, configurable: true }));
   });
   const location = new WorkerLocation(SECRET);
 
-  class WorkerNavigator { constructor(key) { secret(key); } }
+  class WorkerNavigator { constructor(key = 0) { secret(key); } }
   for (const n of ['permissions', 'hardwareConcurrency', 'appCodeName', 'appName', 'appVersion', 'platform', 'product', 'userAgent', 'language', 'languages', 'onLine', 'connection', 'deviceMemory', 'userAgentData', 'locks', 'storage'])
     if (n in navigator) Object.defineProperty(WorkerNavigator.prototype, n, { get: { [`get ${n}`]() { return navigator[n]; } }[`get ${n}`], enumerable: true, configurable: true });
   const own = new WorkerNavigator(SECRET);

@@ -411,7 +411,7 @@ pub(super) fn unhandled_rejection(vm: &mut Vm, p: ObjId, reason: Value) {
 
 // ---- natives for the self-hosted part ----------------------------------
 
-fn strings(vm: &mut Vm, l: Vec<String>) -> Value {
+pub(super) fn strings(vm: &mut Vm, l: Vec<String>) -> Value {
     let l = l.into_iter().map(|s| vm.new_str(s)).collect();
     Value::Obj(vm.new_array(l))
 }
@@ -1413,7 +1413,10 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         M::Fn("parseHTML", 1, |vm, _, args| {
             let s = text(vm, args, 0)?;
             let roots = vm.truthy(arg(args, 1));
-            let d = node::parse_document(core(vm), &s, roots);
+            let key = arg(args, 2);
+            let sieve = if key.is_nullish() { None } else { Some(vm.to_text(key)?) };
+            let sieve = sieve.map(|k| super::markup::sieve(core(vm), &k));
+            let d = node::parse_document(core(vm), &s, roots, sieve);
             Ok(wrap(vm, d))
         }),
         // A document, or the text of an error.

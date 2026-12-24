@@ -132,6 +132,10 @@ impl Registry {
         }
         self.known.2.clone()
     }
+    /// The names of all elements that have been defined.
+    pub fn all_names(&self) -> Rc<HashSet<String>> {
+        Rc::new(self.scopes.iter().flat_map(|s| s.names.keys().cloned()).collect())
+    }
     /// Whether the next that an element hears is that it is gone.
     pub fn is_leaving(&self, n: NodeId) -> bool {
         matches!(self.queues.get(&n).and_then(|q| q.front()), Some(Reaction::Disconnected))
@@ -178,7 +182,7 @@ impl Core {
         }
     }
     /// Has an element upgraded if there is a definition for it.
-    fn try_upgrade(&mut self, n: NodeId) {
+    pub(crate) fn try_upgrade(&mut self, n: NodeId) {
         if let Some(i) = self.definition(n) {
             let waits = self.js.custom.queues.get(&n).is_some_and(|q| q.iter().any(|r| matches!(r, Reaction::Upgrade(_))));
             if !waits {

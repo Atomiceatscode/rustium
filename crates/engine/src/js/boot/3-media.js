@@ -1,11 +1,11 @@
 // ---- sound and video -----------------------------------------------------
 
-class MediaError { #c; #m; constructor(key, c, m = '') { secret(key); this.#c = c; this.#m = m; } get code() { return this.#c; } get message() { return this.#m; } }
+class MediaError { #c; #m; constructor(key = 0, c, m = '') { secret(key); this.#c = c; this.#m = m; } get code() { return this.#c; } get message() { return this.#m; } }
 constants(MediaError, { MEDIA_ERR_ABORTED: 1, MEDIA_ERR_NETWORK: 2, MEDIA_ERR_DECODE: 3, MEDIA_ERR_SRC_NOT_SUPPORTED: 4 });
 expose('MediaError', MediaError);
 class TimeRanges {
   #l;
-  constructor(key, list = []) { secret(key); this.#l = list; }
+  constructor(key = 0, list = []) { secret(key); this.#l = list; }
   get length() { return this.#l.length / 2; }
   #at(name, i, args) {
     need(args, 1, name, 'TimeRanges');
@@ -458,7 +458,7 @@ let sourceId = 0;
 const behind = new WeakMap();
 class SourceBufferList extends EventTarget {
   #l;
-  constructor(key, list) { secret(key); super(); this.#l = list; behind.set(list, this); return new Proxy(this, {
+  constructor(key = 0, list) { secret(key); super(); this.#l = list; behind.set(list, this); return new Proxy(this, {
     get: (t, k) => { if (typeof k === 'string' && /^\d+$/.test(k)) return list[k]; const v = Reflect.get(t, k, t); return callable(v) && k !== 'constructor' ? v.bind(t) : v; },
     set: (t, k, v) => Reflect.set(t, k, v, t),
     has: (t, k) => typeof k === 'string' && /^\d+$/.test(k) ? k in list : Reflect.has(t, k),

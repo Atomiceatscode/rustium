@@ -35,7 +35,7 @@ const entryData = new WeakMap();
 const dataOf = (e) => { const d = entryData.get(e); if (!d) throw new TypeError('Illegal invocation'); return d; };
 const stateOfEntry = (d) => { const l = N.navState(d.id) ?? d.state; return l === undefined ? undefined : unpack(l)[0]; };
 class NavigationHistoryEntry extends EventTarget {
-  constructor(key, data) { secret(key); super(); entryData.set(this, data); }
+  constructor(key = 0, data) { secret(key); super(); entryData.set(this, data); }
   get url() { const d = dataOf(this); return isCurrentPage() ? d.url : ''; }
   get key() { const d = dataOf(this); return isCurrentPage() ? d.key : ''; }
   get id() { const d = dataOf(this); return isCurrentPage() ? d.id : ''; }
@@ -113,7 +113,7 @@ function changeUrl(href, replace, value, packed, note) {
 const transitions = new WeakMap();
 const fieldOf = (map, o, k) => { const d = map.get(o); if (!d) throw new TypeError('Illegal invocation'); return d[k]; };
 class NavigationTransition {
-  constructor(key, d) { secret(key); transitions.set(this, d); }
+  constructor(key = 0, d) { secret(key); transitions.set(this, d); }
   get navigationType() { return fieldOf(transitions, this, 'type'); }
   get from() { return fieldOf(transitions, this, 'from'); }
   get to() { return fieldOf(transitions, this, 'to'); }
@@ -123,7 +123,7 @@ class NavigationTransition {
 expose('NavigationTransition', NavigationTransition);
 const destinations = new WeakMap();
 class NavigationDestination {
-  constructor(key, d) { secret(key); destinations.set(this, d); }
+  constructor(key = 0, d) { secret(key); destinations.set(this, d); }
   get url() { return fieldOf(destinations, this, 'url'); }
   get key() { const k = fieldOf(destinations, this, 'key'); return isCurrentPage() ? k : ''; }
   get id() { const id = fieldOf(destinations, this, 'id'); return isCurrentPage() ? id : ''; }
@@ -134,7 +134,7 @@ class NavigationDestination {
 expose('NavigationDestination', NavigationDestination);
 class NavigationActivation {
   #d;
-  constructor(key, d) { secret(key); this.#d = d; }
+  constructor(key = 0, d) { secret(key); this.#d = d; }
   get from() { return this.#d.from; }
   get entry() { return this.#d.entry; }
   get navigationType() { return this.#d.type; }
@@ -228,7 +228,7 @@ expose('NavigateEvent', NavigateEvent);
 
 const controllers = new WeakMap();
 class NavigationPrecommitController {
-  constructor(key, event) { secret(key); controllers.set(this, event); }
+  constructor(key = 0, event) { secret(key); controllers.set(this, event); }
   #event(what) {
     const e = controllers.get(this), s = interception(e);
     if (!isCurrentPage() || s.phase !== 'intercepted' || e.signal.aborted) throw error('InvalidStateError', `Failed to execute '${what}' on 'NavigationPrecommitController': The navigation has already been committed or is over.`);
@@ -458,7 +458,7 @@ register('refresh', (content) => {
 });
 
 class Navigation extends EventTarget {
-  constructor(key) { secret(key); super(); }
+  constructor(key = 0) { secret(key); super(); }
   entries() { return pageEntries(); }
   get currentEntry() { return currentOne(); }
   get transition() { return navs.transition; }

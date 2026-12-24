@@ -13,20 +13,31 @@ pub fn parse(input: &str) -> Result<Document, String> {
     }
 }
 
+/// Parses what is to go into an element. The namespaces are those that are in
+/// scope there, by prefix. The nodes are the children of the returned node.
+pub fn parse_fragment(input: &str, scope: HashMap<String, String>) -> Result<(Document, NodeId), String> {
+    let text = input.replace("\r\n", "\n").replace('\r', "\n");
+    let mut p = Parser::new(&text);
+    let root = p.doc.create(NodeData::Fragment);
+    p.scopes.push(scope);
+    p.open.push((root, String::new()));
+    while !p.rest().is_empty() {
+        p.item()?;
+        if p.open.is_empty() {
+            return Err("Extra content at the end of the document".into());
+        }
+    }
+    match p.open.len() {
+        1 => Ok((p.doc, root)),
+        _ => Err("Premature end of data".into()),
+    }
+}
+
 /// Parses up to the first error, which it returns too.
 pub fn parse_partially(input: &str) -> (Document, Option<String>) {
     let text = input.replace("\r\n", "\n").replace('\r', "\n");
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let mut p = Parser {
-        text,
-        pos: 0,
-        doc: Document::new(),
-        open: Vec::new(),
-        scopes: vec![HashMap::from([(String::new(), String::new())])],
-        entities: HashMap::new(),
-        html_entities: false,
-        expanded: 0,
-    };
+    let mut p = Parser::new(text);
     match p.run() {
         Ok(()) => (p.doc, None),
         Err(m) => {
@@ -117,6 +128,18 @@ fn is_name(c: char) -> bool {
 }
 
 impl<'a> Parser<'a> {
+    fn new(text: &'a str) -> Self {
+        Parser {
+            text,
+            pos: 0,
+            doc: Document::new(),
+            open: Vec::new(),
+            scopes: vec![HashMap::from([(String::new(), String::new())])],
+            entities: HashMap::new(),
+            html_entities: false,
+            expanded: 0,
+        }
+    }
     fn rest(&self) -> &'a str {
         &self.text[self.pos..]
     }
@@ -187,7 +210,9 @@ impl<'a> Parser<'a> {
                 return Err("Start tag expected, '<' not found".into());
             }
             let text = self.until("]]>", "CData section")?;
-            self.add_text(text);
+            let n = self.doc.create(NodeData::Text(text.into()));
+            self.doc.cdata.insert(n);
+            self.doc.append(self.parent(), n);
         } else if self.eat("<?") {
             let target = self.name()?.to_string();
             if target.eq_ignore_ascii_case("xml") {
@@ -272,6 +297,9 @@ impl<'a> Parser<'a> {
             if k == "xmlns" {
                 scope.insert(String::new(), v.clone());
             } else if let Some(p) = k.strip_prefix("xmlns:") {
+                if v.is_empty() {
+                    return Err(format!("xmlns:{p}: Empty XML namespace is not allowed"));
+                }
                 scope.insert(p.to_string(), v.clone());
             }
         }
@@ -312,7 +340,7 @@ impl<'a> Parser<'a> {
                 None => return Err(format!("Namespace prefix {prefix} on {local} is not defined")),
             },
         };
-        if local.is_empty() || local.contains(':') {
+        if prefix.is_empty() || !local.starts_with(is_name_start) || local.contains(':') {
             return Err(format!("Failed to parse QName '{name}'"));
         }
         Ok((ns, Some(prefix.into()), local.into()))

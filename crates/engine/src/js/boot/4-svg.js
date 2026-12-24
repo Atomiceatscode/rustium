@@ -224,7 +224,7 @@ const parseAspect = (t) => { const m = /^\s*(none|x(?:Min|Mid|Max)Y(?:Min|Mid|Ma
 const animated = {};
 for (const n of ['Length', 'LengthList', 'Number', 'NumberList', 'Integer', 'Boolean', 'Enumeration', 'String', 'Rect', 'Angle', 'PreserveAspectRatio', 'TransformList'])
   animated[n] = plain(`SVGAnimated${n}`, { get baseVal() { return of(this).base(); }, get animVal() { return of(this).anim(); } });
-for (const [n, to] of [['Number', num], ['Integer', (v) => Number(v) | 0], ['Boolean', (v) => !!v], ['Enumeration', (v) => Number(v)], ['String', (v) => `${v}`]])
+for (const [n, to] of [['Number', num], ['Integer', (v) => Number(v) | 0], ['Boolean', (v) => !!v], ['Enumeration', (v) => Number(v)], ['String', (v) => (isTrusted('TrustedScriptURL', v) ? v : `${v}`)]])
   extend(animated[n].prototype, { get baseVal() { return of(this).base(); }, set baseVal(v) { of(this).put(to(v)); } });
 const cache = new WeakMap();
 const same = (e, name, f) => { let m = cache.get(e); if (!m) cache.set(e, m = {}); return m[name] ??= f(); };
@@ -242,7 +242,7 @@ const M = {
   integer: (e, n, first = 0, which = 0) => { const get = () => Math.trunc(numbers(attr(e, n))[which] ?? numbers(attr(e, n))[0] ?? first); return { cls: 'Integer', base: get, anim: get, put: (v) => put(e, n, which ? `${numbers(attr(e, n))[0] ?? first} ${v}` : `${v}`) }; },
   boolean: (e, n) => { const get = () => attr(e, n)?.trim() === 'true'; return { cls: 'Boolean', base: get, anim: get, put: (v) => put(e, n, `${v}`) }; },
   string: (e, n) => { const get = () => attr(e, n) ?? ''; return { cls: 'String', base: get, anim: get, put: (v) => put(e, n, v) }; },
-  href: (e) => { const get = () => attr(e, 'href') ?? getAttributeNS.call(e, XLINK, 'href') ?? ''; return { cls: 'String', base: get, anim: get, put: (v) => { if (!hasAttribute.call(e, 'href') && getAttributeNS.call(e, XLINK, 'href') !== null) setAttributeNS.call(e, XLINK, 'xlink:href', v); else put(e, 'href', v); } }; },
+  href: (e) => { const get = () => attr(e, 'href') ?? getAttributeNS.call(e, XLINK, 'href') ?? ''; return { cls: 'String', base: get, anim: get, put: (v) => { if (e.localName === 'script') v = trustedText('TrustedScriptURL', v, 'SVGScriptElement href'); if (!hasAttribute.call(e, 'href') && getAttributeNS.call(e, XLINK, 'href') !== null) setAttributeNS.call(e, XLINK, 'xlink:href', v); else put(e, 'href', v); } }; },
   enum: (e, n, names, first) => {
     const get = () => { const i = names.indexOf(attr(e, n)?.trim()); return i >= 0 ? i + 1 : first; };
     return { cls: 'Enumeration', base: get, anim: get, put: (v) => { if (!(v >= 1 && v <= names.length)) throw new TypeError(v === 0 ? 'The enumeration value provided is 0, which is not settable.' : `The enumeration value provided (${v}) is larger than the largest allowed value (${names.length}).`); put(e, n, names[v - 1]); } };

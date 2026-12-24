@@ -221,6 +221,30 @@ impl Tokenizer {
         self.input.splice(at..at, new);
     }
 
+    /// Whether what comes next ends too early to tell what it is.
+    fn is_cut(&self, end: usize) -> bool {
+        let left = &self.input[self.pos..end];
+        if left.len() > 40 {
+            return false;
+        }
+        let begins = |s: &str| left.len() < s.len() && left.iter().zip(s.chars()).all(|(a, b)| a.eq_ignore_ascii_case(&b));
+        match self.state {
+            State::NamedCharRef => {
+                let name: String = left.iter().collect();
+                let i = ENTITIES.partition_point(|(k, _)| *k <= name.as_str());
+                let is_whole = i > 0 && ENTITIES[i - 1].0 == name;
+                !name.ends_with(';') && (is_whole || ENTITIES.get(i).is_some_and(|e| e.0.starts_with(&name)))
+            }
+            State::MarkupDeclarationOpen => begins("--") || begins("DOCTYPE") || begins("[CDATA["),
+            State::AfterDoctypeName => begins("PUBLIC") || begins("SYSTEM"),
+            _ => false,
+        }
+    }
+    /// Adds input at the end.
+    pub fn append(&mut self, text: &str) {
+        self.input.extend(preprocess(text));
+    }
+
     /// The next token, or `None` if it takes input that has to wait.
     pub fn poll_token(&mut self) -> Option<Token> {
         loop {
@@ -232,7 +256,7 @@ impl Tokenizer {
                 None if self.open_ended => self.input.len(),
                 None => usize::MAX,
             };
-            if self.pos >= end {
+            if self.pos >= end || end != usize::MAX && self.is_cut(end) {
                 return None;
             }
             self.step();

@@ -2,7 +2,7 @@
 
 const namesOf = new WeakMap();
 class DOMStringList {
-  constructor(key, names) { secret(key); namesOf.set(this, names); }
+  constructor(key = 0, names) { secret(key); namesOf.set(this, names); }
   get length() { return namesOf.get(this).length; }
   item(i) { need(arguments, 1, 'item', 'DOMStringList'); return namesOf.get(this)[i >>> 0] ?? null; }
   contains(name) { need(arguments, 1, 'contains', 'DOMStringList'); return namesOf.get(this).includes(`${name}`); }
@@ -217,7 +217,7 @@ hide(DOMStringList.prototype, Symbol.iterator, Array.prototype.values);
 
   // -- ranges --
   class IDBKeyRange {
-    constructor(key, s) { secret(key); inner.set(this, { cls: IDBKeyRange, ...s }); }
+    constructor(key = 0, s) { secret(key); inner.set(this, { cls: IDBKeyRange, ...s }); }
     get lower() { const s = my(this, IDBKeyRange); return s.lower ??= s.low === null ? undefined : fromKey(s.low); }
     get upper() { const s = my(this, IDBKeyRange); return s.upper ??= s.high === null ? undefined : fromKey(s.high); }
     get lowerOpen() { return my(this, IDBKeyRange).lowOpen; }
@@ -265,7 +265,7 @@ hide(DOMStringList.prototype, Symbol.iterator, Array.prototype.values);
   };
 
   class IDBRecord {
-    constructor(key, s) { secret(key); inner.set(this, { cls: IDBRecord, ...s }); }
+    constructor(key = 0, s) { secret(key); inner.set(this, { cls: IDBRecord, ...s }); }
     get key() { return my(this, IDBRecord).key; }
     get primaryKey() { return my(this, IDBRecord).primaryKey; }
     get value() { return my(this, IDBRecord).value; }
@@ -274,7 +274,7 @@ hide(DOMStringList.prototype, Symbol.iterator, Array.prototype.values);
 
   // -- requests --
   class IDBRequest extends EventTarget {
-    constructor(key, s) { secret(key); super(); inner.set(this, { cls: IDBRequest, done: false, result: undefined, error: null, source: null, tx: null, ...s, self: this }); }
+    constructor(key = 0, s) { secret(key); super(); inner.set(this, { cls: IDBRequest, done: false, result: undefined, error: null, source: null, tx: null, ...s, self: this }); }
     get result() {
       const s = my(this, IDBRequest);
       if (!s.done) throw error('InvalidStateError', "Failed to read the 'result' property from 'IDBRequest': The request has not finished.");
@@ -404,7 +404,7 @@ hide(DOMStringList.prototype, Symbol.iterator, Array.prototype.values);
   };
 
   class IDBTransaction extends EventTarget {
-    constructor(key, s) { secret(key); super(); inner.set(this, s); }
+    constructor(key = 0, s) { secret(key); super(); inner.set(this, s); }
     get objectStoreNames() { const t = my(this, IDBTransaction); return newNames(t.open ? t.db.stores.keys() : t.scope.keys()); }
     get mode() { return my(this, IDBTransaction).mode; }
     get durability() { return my(this, IDBTransaction).durability; }
@@ -469,7 +469,7 @@ hide(DOMStringList.prototype, Symbol.iterator, Array.prototype.values);
   };
 
   class IDBDatabase extends EventTarget {
-    constructor(key, s) { secret(key); super(); inner.set(this, s); }
+    constructor(key = 0, s) { secret(key); super(); inner.set(this, s); }
     get name() { return my(this, IDBDatabase).name; }
     get version() { return my(this, IDBDatabase).version; }
     get objectStoreNames() { return newNames(my(this, IDBDatabase).stores.keys()); }
@@ -672,7 +672,7 @@ hide(DOMStringList.prototype, Symbol.iterator, Array.prototype.values);
   };
 
   class IDBObjectStore {
-    constructor(key, s) { secret(key); inner.set(this, s); }
+    constructor(key = 0, s) { secret(key); inner.set(this, s); }
     get name() { return my(this, IDBObjectStore).info.name; }
     set name(v) { const h = my(this, IDBObjectStore); rename(h, () => h.t.db.stores, v, 'IDBObjectStore'); }
     get keyPath() { return my(this, IDBObjectStore).path; }
@@ -758,7 +758,7 @@ hide(DOMStringList.prototype, Symbol.iterator, Array.prototype.values);
   expose('IDBObjectStore', IDBObjectStore);
 
   class IDBIndex {
-    constructor(key, s) { secret(key); inner.set(this, s); }
+    constructor(key = 0, s) { secret(key); inner.set(this, s); }
     get name() { return my(this, IDBIndex).info.name; }
     set name(v) { const h = my(this, IDBIndex); rename(h, () => h.store.info.indexes, v, 'IDBIndex'); }
     get objectStore() { return my(this, IDBIndex).store.self; }
@@ -784,7 +784,7 @@ hide(DOMStringList.prototype, Symbol.iterator, Array.prototype.values);
   };
   const ready = (c, how) => { if (!c.got) throw refuse('InvalidStateError', how, 'The cursor is being iterated or has iterated past its end.'); };
   class IDBCursor {
-    constructor(key, s) { secret(key); inner.set(this, s); }
+    constructor(key = 0, s) { secret(key); inner.set(this, s); }
     get source() { return my(this, IDBCursor).h.self; }
     get direction() { return my(this, IDBCursor).direction; }
     get key() { const c = my(this, IDBCursor); return c.k === null ? undefined : c.key ??= fromKey(c.k); }
@@ -862,7 +862,7 @@ hide(DOMStringList.prototype, Symbol.iterator, Array.prototype.values);
     return self;
   };
   class IDBFactory {
-    constructor(key) { secret(key); inner.set(this, { cls: IDBFactory }); }
+    constructor(key = 0) { secret(key); inner.set(this, { cls: IDBFactory }); }
     open(name, version = undefined) {
       my(this, IDBFactory);
       const how = "'open' on 'IDBFactory'";

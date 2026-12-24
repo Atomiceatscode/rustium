@@ -197,7 +197,7 @@ class ImageData {
 extend(ImageData.prototype, { get data() { return imageBytes(this)[0]; } });
 expose('ImageData', ImageData);
 const measured = new WeakMap();
-class TextMetrics { constructor(key) { secret(key); } }
+class TextMetrics { constructor(key = 0) { secret(key); } }
 {
   const o = {};
   ['width', 'actualBoundingBoxLeft', 'actualBoundingBoxRight', 'actualBoundingBoxAscent', 'actualBoundingBoxDescent', 'fontBoundingBoxAscent', 'fontBoundingBoxDescent',
@@ -260,7 +260,7 @@ for (const c of ['CanvasRenderingContext2D', 'OffscreenCanvasRenderingContext2D'
 
 class ImageBitmapRenderingContext {
   #c;
-  constructor(key, c) { secret(key); this.#c = c; }
+  constructor(key = 0, c) { secret(key); this.#c = c; }
   get canvas() { return canvasOf.get(this); }
   transferFromImageBitmap(b) {
     const x = this.#c;

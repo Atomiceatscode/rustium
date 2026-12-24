@@ -228,7 +228,7 @@ impl Core {
 
     pub(crate) fn link_at(&self, chain: &[NodeId]) -> Option<Url> {
         let n = chain.iter().find(|&&n| {
-            self.doc.element(n).is_some_and(|e| matches!(e.name.as_str(), "a" | "area") && e.attr("href").is_some())
+            self.doc.element(n).is_some_and(rustium_css::selector::is_link)
         })?;
         self.resolve(self.doc.attr(*n, "href")?).ok()
     }
@@ -583,7 +583,7 @@ fn is_control(core: &Core, n: NodeId) -> bool {
 fn has_activation(core: &Core, n: NodeId) -> bool {
     let Some(e) = core.doc.element(n) else { return false };
     match e.name.as_str() {
-        "a" | "area" => e.attr("href").is_some(),
+        "a" | "area" => rustium_css::selector::is_link(e),
         "input" => forms::input_type(&core.doc, n) != "hidden",
         "button" | "label" => true,
         "video" | "audio" => e.attr("controls").is_some(),
@@ -673,7 +673,7 @@ fn activate(vm: &mut Vm, n: NodeId, clicked: NodeId, new_tab: bool, links_only: 
             js::media_click(vm, n, x, y);
         }
         "a" | "area" => {
-            let Some(url) = attr("href").and_then(|h| core_.resolve(h.trim()).ok()) else { return };
+            let Some(url) = rustium_css::selector::link_address(e).and_then(|h| core_.resolve(h.trim()).ok()) else { return };
             let base = || doc.descendants(doc.page).find(|&n| doc.is_html(n, "base") && doc.attr(n, "target").is_some());
             let target = attr("target").or_else(|| doc.attr(base()?, "target").map(str::to_string)).unwrap_or_default();
             if new_tab && url.scheme != "javascript" {
