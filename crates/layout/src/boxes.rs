@@ -480,7 +480,13 @@ impl Builder<'_> {
                 self.leave(depth);
                 return;
             }
-            out.push(self.tree.push(node(BoxKind::Replaced(r), style, Some(n), Vec::new())));
+            let mut kids = Vec::new();
+            // The cues of a video lie above it.
+            if let (Replaced::Video { .. }, Some(s)) = (&r, e.shadow) {
+                self.doc.children(s).iter().for_each(|&c| self.element(c, &mut kids, depth + 1));
+            }
+            out.push(self.tree.push(node(BoxKind::Replaced(r), style, Some(n), kids)));
+            self.leave(depth);
             return;
         }
         // Counters and quotes stay inside.

@@ -1478,6 +1478,14 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         }),
         // Gives an object the attributes for event handlers.
         M::Fn("isPage", 0, |vm, _, _| Ok(Value::Bool(core(vm).worker.is_none()))),
+        // Text with its character references replaced.
+        M::Fn("references", 1, |vm, _, args| {
+            let s = text(vm, args, 0)?;
+            if !s.contains('&') {
+                return Ok(arg(args, 0));
+            }
+            super::string(vm, &*rustium_html::decode_references(&s))
+        }),
         // Whether anyone listens to a target.
         M::Fn("isHeard", 1, |vm, _, args| {
             let Some(o) = arg(args, 0).as_obj() else { return Ok(Value::Bool(false)) };

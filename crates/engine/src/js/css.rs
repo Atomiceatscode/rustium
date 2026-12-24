@@ -743,6 +743,27 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let n = node_arg(vm, args, 0)?;
             Ok(Value::Bool(crate::validity::is_barred(&core(vm).doc, n)))
         }),
+        // The shadow root for what the browser itself puts into an element.
+        M::Fn("inside", 1, |vm, _, args| {
+            let host = node_arg(vm, args, 0)?;
+            if let Some(s) = core(vm).doc.element(host).and_then(|e| e.shadow) {
+                return Ok(wrap(vm, s));
+            }
+            let shadow = rustium_dom::Shadow {
+                host,
+                open: false,
+                delegates_focus: false,
+                manual_slots: false,
+                clonable: false,
+                serializable: false,
+                declared: false,
+                no_registry: false,
+            };
+            let core = core(vm);
+            let root = core.doc.attach_shadow(shadow);
+            core.touch(|_, t, _| t.mark(host, true));
+            Ok(wrap(vm, root))
+        }),
         // Sets the flags in a mask.
         M::Fn("setFlags", 3, |vm, _, args| {
             let n = node_arg(vm, args, 0)?;

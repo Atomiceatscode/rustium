@@ -360,6 +360,10 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             Ok(Value::Undefined)
         }),
         // Whether a type can be played: 0 no, 1 maybe, 2 probably.
+        M::Fn("holdLoad", 1, |vm, _, args| {
+            js(vm).scripts.holds += vm.to_int32(arg(args, 0))?;
+            Ok(Value::Undefined)
+        }),
         M::Fn("canPlay", 2, |vm, _, args| {
             let t = text(vm, args, 0)?;
             let source = vm.truthy(arg(args, 1));

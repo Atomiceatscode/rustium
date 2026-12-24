@@ -102,6 +102,8 @@ pub enum Simple {
     /// The argument of `::slotted()`.
     Slotted(Rc<[Selector]>),
     Part(Rc<[Rc<str>]>),
+    /// A cue of a video, or something inside of one ([`CUE`]).
+    Cue(Option<Rc<[Selector]>>),
     /// What a `<select>` looks like: bits of [`rustium_dom::Element::look`].
     Look(u8),
     /// Not a custom element without a definition.
@@ -382,6 +384,19 @@ pub(crate) fn parse_related(t: &[Token], around: Around) -> Option<Rc<[Selector]
     split_commas(t).into_iter().map(|t| Parser::new(t, env).whole()).collect()
 }
 
+/// A selector for what is in a cue, where `:root` is all of the cue.
+fn in_cue(s: &Selector) -> Selector {
+    let list = |l: &Rc<[Selector]>| l.iter().map(in_cue).collect();
+    let simple = |s: &Simple| match s {
+        Simple::Root => Simple::Cue(None),
+        Simple::Is(l) => Simple::Is(list(l)),
+        Simple::Where(l) => Simple::Where(list(l)),
+        Simple::Not(l) => Simple::Not(list(l)),
+        s => s.clone(),
+    };
+    Selector { compounds: s.compounds.iter().map(|(l, c)| (l.iter().map(simple).collect(), *c)).collect(), ..s.clone() }
+}
+
 /// Whether nothing but `:scope` is asked for.
 fn is_scope(l: &[Simple]) -> bool {
     !l.is_empty()
@@ -396,12 +411,17 @@ fn max_specificity(l: &[Selector]) -> u32 {
     l.iter().map(|s| s.specificity).max().unwrap_or(0)
 }
 
+/// The `part` of everything that is made for the cues of a video, and the
+/// name of the element around one.
+pub const CUE: &str = "-rustium-cue";
+pub const CUE_ROOT: &str = "x-rustium-cue";
+
 /// The `part` of what `::picker(select)` stands for.
 pub const PICKER: &str = "-rustium-picker";
 
 /// Pseudo-elements that exist but that no page can see here.
 const UNSEEN: &[&str] = &[
-    "cue", "spelling-error", "grammar-error", "details-content", "view-transition",
+    "spelling-error", "grammar-error", "details-content", "view-transition",
     "scroll-marker", "scroll-marker-group", "column", "search-text",
 ];
 
@@ -422,6 +442,9 @@ pub mod state {
     pub const STALLED: u32 = 1 << 10;
     pub const BUFFERING: u32 = 1 << 11;
     pub const FULLSCREEN: u32 = 1 << 12;
+    /// What a cue says before and after the present time.
+    pub const PAST: u32 = 1 << 13;
+    pub const FUTURE: u32 = 1 << 14;
 }
 
 impl<'a> Parser<'a> {
@@ -494,11 +517,11 @@ impl<'a> Parser<'a> {
             let mut simples = self.compound(&mut pseudo, &mut spec)?;
             // What a pseudo-element selects is related to the rest like
             // another element.
-            let special = simples.iter().position(|s| matches!(s, Simple::Slotted(_) | Simple::Part(_)));
+            let special = simples.iter().position(|s| matches!(s, Simple::Slotted(_) | Simple::Part(_) | Simple::Cue(_)));
             if let Some(i) = special {
                 let after = simples.split_off(i);
                 compounds.push((simples, comb));
-                let link = if matches!(after[0], Simple::Part(_)) { Combinator::Part } else { Combinator::Slot };
+                let link = if matches!(after[0], Simple::Part(_) | Simple::Cue(_)) { Combinator::Part } else { Combinator::Slot };
                 compounds.push((after, link));
             } else {
                 compounds.push((simples, comb));
@@ -767,6 +790,16 @@ impl<'a> Parser<'a> {
 
     fn pseudo_element(&mut self, name: &str, out: &mut Vec<Simple>, pseudo: &mut Option<PseudoElement>, spec: &mut u32) -> Option<()> {
         let was = self.env.stage;
+        if name == "cue" {
+            if was != Stage::Element {
+                return None;
+            }
+            self.env.stage = Stage::Pseudo;
+            *spec += 1;
+            out.push(Simple::Cue(None));
+            self.put_name("::", name);
+            return Some(());
+        }
         let element = match name {
             "before" => Some(PseudoElement::Before),
             "after" => Some(PseudoElement::After),
@@ -909,6 +942,8 @@ impl<'a> Parser<'a> {
             "seeking" => Simple::State(SEEKING),
             "stalled" => Simple::State(STALLED),
             "buffering" => Simple::State(BUFFERING),
+            "past" => Simple::State(PAST),
+            "future" => Simple::State(FUTURE),
             "fullscreen" | "-webkit-full-screen" => Simple::Layer(3),
             "visited" | "autofill" | "-webkit-autofill" | "picture-in-picture" | "active-view-transition"
             | "volume-locked" | "target-current" => Simple::Never,
@@ -980,7 +1015,13 @@ impl<'a> Parser<'a> {
                 self.env.stage = Stage::TransitionPart;
                 out.push(Simple::Never);
             }
-            "picker" | "scroll-button" | "cue"
+            "cue" => {
+                let l = self.one(args)?;
+                *spec += max_specificity(&l);
+                self.env.stage = Stage::Pseudo;
+                out.push(Simple::Cue(Some(l.iter().map(in_cue).collect())));
+            }
+            "picker" | "scroll-button"
                 if !args.is_empty() =>
             {
                 self.env.stage = Stage::Pseudo;
@@ -1286,7 +1327,11 @@ fn matches_from(c: &[(Vec<Simple>, Combinator)], doc: &Document, n: NodeId, ctx:
     let step: fn(&Document, NodeId) -> Option<NodeId> = match comb {
         Combinator::Slot => return doc.assigned_slot(n).is_some_and(|s| matches_from(rest, doc, s, ctx, false)),
         Combinator::Part => {
-            let host = doc.shadow(doc.root(n)).map(|s| s.host);
+            let up = |n: NodeId| doc.shadow(doc.root(n)).map(|s| s.host);
+            // Cues are deeper inside of a video.
+            let video = |&n: &NodeId| doc.is_html(n, "video") || doc.is_html(n, "audio");
+            let cue = simples.iter().any(|s| matches!(s, Simple::Cue(_)));
+            let host = if cue { std::iter::successors(up(n), |&n| up(n)).find(video) } else { up(n) };
             return host.is_some_and(|h| matches_from(rest, doc, h, ctx, false));
         }
         Combinator::Descendant | Combinator::Child => parent_element,
@@ -1492,6 +1537,8 @@ fn matches_simple(s: &Simple, doc: &Document, n: NodeId, e: &Element, ctx: &Matc
             _ => doc.document_element() == Some(n),
         },
         Simple::Slotted(l) => l.iter().any(|s| s.matches(doc, n, ctx)),
+        Simple::Cue(None) => &*e.name == CUE_ROOT,
+        Simple::Cue(Some(l)) => l.iter().any(|s| s.matches(doc, n, ctx)),
         Simple::Part(names) => {
             let own = e.attr("part").unwrap_or("");
             names.iter().all(|p| own.split_ascii_whitespace().any(|o| o == &**p))

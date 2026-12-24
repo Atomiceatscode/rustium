@@ -26,12 +26,12 @@ pub fn split_type(t: &str) -> (String, Option<Vec<String>>) {
     }
     parts.push(&t[from..]);
     let essence = parts[0].trim().to_ascii_lowercase();
-    let codecs = parts[1..].iter().find_map(|p| {
+    let codecs: Option<Vec<String>> = parts[1..].iter().find_map(|p| {
         let (name, value) = p.split_once('=')?;
         let value = value.trim().trim_matches('"');
         name.trim().eq_ignore_ascii_case("codecs").then(|| value.split(',').map(|c| c.trim().to_string()).collect())
     });
-    (essence, codecs)
+    (essence, codecs.filter(|c| c.iter().any(|c| !c.is_empty())))
 }
 
 fn codec(name: &str) -> Option<Codec> {
@@ -78,6 +78,11 @@ fn codec(name: &str) -> Option<Codec> {
     })
 }
 
+/// Whether there is a list of codecs, even an empty one.
+fn names_codecs(t: &str) -> bool {
+    t.split(';').skip(1).any(|p| p.split('=').next().is_some_and(|n| n.trim().eq_ignore_ascii_case("codecs")))
+}
+
 /// What `canPlayType` and `isTypeSupported` answer. Media sources take fewer
 /// kinds of files.
 pub fn can_play(t: &str, source: bool) -> Support {
@@ -91,6 +96,9 @@ pub fn can_play(t: &str, source: bool) -> Support {
         "audio/wav" | "audio/x-wav" | "audio/wave" if !source => &[Pcm(16, false)],
         _ => return Support::No,
     };
+    if source && codecs.is_none() && names_codecs(t) {
+        return Support::No;
+    }
     let Some(codecs) = codecs else {
         // These have only one thing in them.
         let plain = matches!(essence.as_str(), "audio/mpeg" | "audio/mp3" | "audio/aac");

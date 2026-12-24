@@ -136,7 +136,7 @@ impl Features {
             Simple::Class(c) => Feature::Class(lower(c)),
             Simple::Id(i) => Feature::Id(lower(i)),
             Simple::Attr { name, .. } => Feature::Attribute(lower(name)),
-            Simple::Part(_) => Feature::Attribute("part".into()),
+            Simple::Part(_) | Simple::Cue(None) => Feature::Attribute("part".into()),
             Simple::Hover => Feature::Hover,
             Simple::Active => Feature::Active,
             Simple::Focus | Simple::FocusVisible | Simple::FocusWithin => Feature::Focus,
@@ -153,7 +153,7 @@ impl Features {
                 }
                 return;
             }
-            Simple::Not(l) | Simple::Is(l) | Simple::Where(l) | Simple::Slotted(l) => {
+            Simple::Not(l) | Simple::Is(l) | Simple::Where(l) | Simple::Slotted(l) | Simple::Cue(Some(l)) => {
                 // `:not()` is true for what lacks a feature.
                 self.has_any |= bits & HAS != 0 && matches!(s, Simple::Not(_));
                 return l.iter().for_each(|s| self.selector(s, bits));

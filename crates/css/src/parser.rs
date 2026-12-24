@@ -88,7 +88,7 @@ pub fn scope(prelude: &[Token], around: selector::Around) -> Option<Scope> {
         let end = block_end(t, 0);
         (t.first() == Some(&Token::OpenParen) && end < t.len()).then(|| (end, t[1..end].to_vec()))
     };
-    let valid = |l: &[Selector]| l.iter().all(|s| s.pseudo.is_none() && !s.any(&|s| matches!(s, crate::selector::Simple::Slotted(_) | crate::selector::Simple::Part(_))));
+    let valid = |l: &[Selector]| l.iter().all(|s| s.pseudo.is_none() && !s.any(&|s| matches!(s, crate::selector::Simple::Slotted(_) | crate::selector::Simple::Part(_) | crate::selector::Simple::Cue(_))));
     let mut rest = trim(prelude);
     let mut roots = None;
     if let Some((end, t)) = part(rest) {

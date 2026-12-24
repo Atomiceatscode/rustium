@@ -17,6 +17,19 @@ pub fn parse(input: &str, scripting: bool) -> Document {
     TreeBuilder::new(input, &Options { scripting, shadow_roots: true }).parse_document()
 }
 
+/// Text without tags, with its character references replaced.
+pub fn decode_references(s: &str) -> String {
+    let mut t = tokenizer::Tokenizer::new(s);
+    let mut out = String::new();
+    loop {
+        match t.next_token() {
+            tokenizer::Token::Eof => return out,
+            tokenizer::Token::Char(c) => out.push(c),
+            _ => {}
+        }
+    }
+}
+
 /// Parses a fragment as if it were the `innerHTML` of the given context element.
 /// The parsed nodes are the children of the returned node.
 pub fn parse_fragment(

@@ -50,6 +50,8 @@ pub(crate) enum Reflect {
     Text,
     /// `null` when the attribute is missing.
     Nullable,
+    /// `crossorigin`, whose unknown values mean `anonymous`.
+    Cors,
     Flag,
     Int(i32),
     /// A number that is not negative.
@@ -545,6 +547,10 @@ fn get_reflected(vm: &mut Vm, this: Value, _: &[Value]) -> Res {
             let v = v.map(str::to_string);
             return nullable_string(vm, v);
         }
+        Reflect::Cors => {
+            let k = v.map(|v| if v.eq_ignore_ascii_case("use-credentials") { "use-credentials" } else { "anonymous" }.to_string());
+            return nullable_string(vm, k);
+        }
         Reflect::Url => {
             let v = v.unwrap_or("");
             let url = if name == "action" || name == "formaction" {
@@ -637,7 +643,7 @@ fn set_reflected(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
             Some(if n > i32::MAX as u32 { d.to_string() } else { n.to_string() })
         }
         Reflect::Float(_) => Some(rustium_js::number::to_string(vm.to_number(v)?)),
-        Reflect::Nullable if v.is_nullish() => None,
+        Reflect::Nullable | Reflect::Cors if v.is_nullish() => None,
         _ => Some(trusted_value(vm, n, Namespace::Null, name, v)?),
     };
     match value {
@@ -720,6 +726,7 @@ const BOOT: &str = concat!(
     include_str!("boot/3-popover.js"),
     include_str!("boot/3-navigation.js"),
     include_str!("boot/3-media.js"),
+    include_str!("boot/3-tracks.js"),
     include_str!("boot/4-svg.js"),
     include_str!("boot/4-highlight.js"),
     include_str!("boot/5-animation.js"),

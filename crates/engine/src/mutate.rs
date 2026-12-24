@@ -133,10 +133,8 @@ impl Core {
                     self.after.push_back(After::Media(n, "new"));
                 }
             }
-            "source" if self.scripting => {
-                let parent = self.doc.parent(n).filter(|&p| self.doc.is_html(p, "video") || self.doc.is_html(p, "audio"));
-                self.after.extend(parent.map(|p| After::Media(p, "source")));
-            }
+            "track" if self.scripting => self.track_moved(n, self.doc.parent(n)),
+            "source" if self.scripting => self.track_moved(n, self.doc.parent(n)),
             _ => {}
         }
     }
@@ -235,6 +233,9 @@ impl Core {
         self.slots_after_insert(parent, &nodes);
         self.options_inserted(parent, &nodes);
         self.custom_inserted(parent, &nodes, moved);
+        if self.scripting {
+            nodes.iter().for_each(|&n| self.track_moved(n, Some(parent)));
+        }
         if self.in_page(parent) {
             self.touch_children(parent, &nodes, false);
             for &n in &nodes {
@@ -245,6 +246,13 @@ impl Core {
             }
         }
         self.children_changed(parent);
+    }
+
+    /// Subtitles have come to a video or have gone, or there is a new source for it.
+    fn track_moved(&mut self, n: NodeId, parent: Option<NodeId>) {
+        let why = if self.doc.is_html(n, "track") { "tracks" } else if self.doc.is_html(n, "source") && self.doc.parent(n) == parent { "source" } else { return };
+        let video = parent.filter(|&p| self.doc.is_html(p, "video") || self.doc.is_html(p, "audio"));
+        self.after.extend(video.map(|p| After::Media(p, why)));
     }
 
     /// Takes a node out of its parent.
@@ -302,6 +310,9 @@ impl Core {
                 }
             }
             self.hovered.retain(|&h| self.doc.composed_root(h) == self.doc.page);
+        }
+        if self.scripting {
+            self.track_moved(node, Some(parent));
         }
         self.custom_removed(node, connected);
         self.children_changed(parent);
@@ -457,6 +468,7 @@ impl Core {
             ("video" | "audio", "src" | "autoplay" | "controls") if self.scripting => {
                 self.after.push_back(After::Media(n, match name.as_str() { "src" => "src", "controls" => "controls", _ => "autoplay" }));
             }
+            ("track", "src" | "default" | "kind") if self.scripting => self.after.push_back(After::Media(n, if name == "src" { "src" } else { "default" })),
             ("details", "open") if self.scripting && was != has => self.after.push_back(After::Details(n, false)),
             ("video", "poster") => self.request_poster(n),
             ("canvas", "width" | "height") => {

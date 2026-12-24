@@ -482,7 +482,7 @@ impl Rules {
                 }
                 match subject.first() {
                     Some(Simple::Slotted(_)) => self.slotted.push(i),
-                    Some(Simple::Part(_)) => self.parts.push(i),
+                    Some(Simple::Part(_) | Simple::Cue(_)) => self.parts.push(i),
                     _ => match subject_keys(subject) {
                         Some(keys) => {
                             let map = self.named.entry(sel.pseudo).or_default();
@@ -548,6 +548,13 @@ impl Rules {
 /// The origin and layer of a rule, and which of the matched ones it is.
 type Level = (u8, u32, usize);
 type Matched = (Key, Rc<[Declaration]>);
+
+/// Whether a property applies to cues (WebVTT §8.2.1).
+fn fits_cue(name: &str) -> bool {
+    const GROUPS: [&str; 7] = ["background", "font", "outline", "text-decoration", "animation", "transition", "--"];
+    matches!(name, "color" | "opacity" | "visibility" | "text-shadow" | "line-height" | "white-space" | "white-space-collapse" | "text-wrap-mode" | "text-combine-upright" | "ruby-position")
+        || GROUPS.iter().any(|g| name.starts_with(g))
+}
 
 /// How many steps up the nearest scope begins in which `test` is true of an
 /// element (CSS Cascade 6 §2.5).
@@ -692,6 +699,23 @@ impl Stylist {
                         let place = if own { (r.layer, r.strength(near)) } else { (u32::MAX, u64::MAX) };
                         out.push(((r.origin, place.0, place.1, r.order), r.declarations.clone()));
                     }
+                }
+            }
+        }
+        // Rules for cues, from their own file and from the page of the video.
+        if pseudo.is_none() && doc.attr(n, "part") == Some(crate::selector::CUE) {
+            let up = |n: NodeId| doc.shadow(doc.root(n)).map(|s| s.host);
+            let video = std::iter::successors(up(n), |&n| up(n)).last();
+            // Those of their file count as if they came later.
+            for (tree, later) in [(Some(root), 1 << 31), (video.map(|v| doc.root(v)), 0)] {
+                let (Some(r), Some(video)) = (tree.and_then(of), video) else { continue };
+                for r in r.parts.iter().map(|&i| &r.entries[i as usize]) {
+                    let hit = || matches!(r.selector.subject().first(), Some(Simple::Cue(_))) && r.selector.matches(doc, n, ctx);
+                    let near = r.near(doc, (video, false), ctx, &hit).filter(|_| r.is_inside(around, n, pseudo));
+                    let Some(near) = near else { continue };
+                    let good = |d: &&Declaration| fits_cue(&d.name);
+                    let l = if r.declarations.iter().all(|d| good(&d)) { r.declarations.clone() } else { r.declarations.iter().filter(good).cloned().collect() };
+                    out.push(((r.origin, r.layer, r.strength(near), r.order | later), l));
                 }
             }
         }

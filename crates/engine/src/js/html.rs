@@ -691,7 +691,7 @@ macro_rules! state_flag {
 const METHODS: &[&str] = &["get", "post", "dialog"];
 const REFERRERS: &[&str] = &["no-referrer", "no-referrer-when-downgrade", "same-origin", "origin", "strict-origin", "origin-when-cross-origin", "strict-origin-when-cross-origin", "unsafe-url"];
 const ENCTYPES: &[&str] = &["application/x-www-form-urlencoded", "multipart/form-data", "text/plain"];
-const CORS: Reflect = Nullable;
+const CORS: Reflect = Reflect::Cors;
 
 const INPUT: &[M] = &[
     M::Attr("accept", "accept", Text),
@@ -2012,6 +2012,13 @@ pub(super) const DEFS: &[Def] = &[
         "width" "width", "bgColor" "bgcolor", "cellPadding" "cellpadding", "cellSpacing" "cellspacing"
     ),
     def(c::HTML_MEDIA, MEDIA_ATTRS),
+    def(c::HTML_TRACK, &[
+        M::Attr("kind", "kind", Keyword(&["subtitles", "captions", "descriptions", "chapters", "metadata"], "subtitles", "metadata")),
+        M::Attr("src", "src", Url),
+        M::Attr("srclang", "srclang", Text),
+        M::Attr("label", "label", Text),
+        M::Attr("default", "default", Flag),
+    ]),
     def(c::HTML_VIDEO, &[
         M::Attr("width", "width", Count(0)),
         M::Attr("height", "height", Count(0)),
@@ -2027,13 +2034,6 @@ pub(super) const DEFS: &[Def] = &[
         M::Attr("media", "media", Text),
         M::Attr("width", "width", Count(0)),
         M::Attr("height", "height", Count(0)),
-    ]),
-    def(c::HTML_TRACK, &[
-        M::Attr("kind", "kind", Text),
-        M::Attr("src", "src", Url),
-        M::Attr("srclang", "srclang", Text),
-        M::Attr("label", "label", Text),
-        M::Attr("default", "default", Flag),
     ]),
     def(c::HTML_IFRAME, &[
         M::Attr("src", "src", Url),

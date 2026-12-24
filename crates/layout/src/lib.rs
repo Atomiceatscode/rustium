@@ -1584,11 +1584,24 @@ impl<'a> Layouter<'a> {
         }
         let mut f = Fragment::of(b, w + e.bp_h(), h + e.bp_v());
         f.kind = FragmentKind::Replaced(r.clone());
+        if let Replaced::Video { .. } = r {
+            let kids = b.children.clone();
+            f.children = kids.into_iter().map(|k| self.layout_cues(k, (w, h), (e.bp(LEFT), e.bp(TOP)))).collect();
+        }
         if let Replaced::Svg { view } = r {
             let kids = b.children.clone();
             let own = b.frame.size((w, h));
             f.foreign = kids.into_iter().map(|k| self.layout_foreign(k, view.unwrap_or(own))).collect();
         }
+        f
+    }
+
+    /// Lays out what lies above a video, which is as large as its contents.
+    fn layout_cues(&mut self, id: BoxId, (w, h): (f32, f32), at: (f32, f32)) -> Fragment {
+        let mut c = Constraint::new(w, Some(h), Width::Exact(w));
+        c.height = Some(h);
+        let mut f = self.layout(id, c);
+        (f.x, f.y) = at;
         f
     }
 

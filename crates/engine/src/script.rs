@@ -82,6 +82,8 @@ pub(crate) struct Scripts {
     /// Elements whose `async` was turned off by a script.
     pub not_async: HashSet<NodeId>,
     phase: Phase,
+    /// Sounds and videos that keep the page from being loaded.
+    pub holds: i32,
     /// Its `load` event is over.
     pub load_over: bool,
     list: Vec<Script>,
@@ -1033,7 +1035,7 @@ fn step(vm: &mut Vm) -> bool {
                 core_.restyle();
                 return true;
             }
-            if core_.pending > 0 || !core_.tasks.is_empty() || !s.eager.is_empty() || !s.ordered.is_empty() || js::frames::waiting(vm) {
+            if core_.pending > 0 || s.holds > 0 || !core_.tasks.is_empty() || !s.eager.is_empty() || !s.ordered.is_empty() || js::frames::waiting(vm) {
                 return false;
             }
             js(vm).scripts.phase = Phase::Complete;
