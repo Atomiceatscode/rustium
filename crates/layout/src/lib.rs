@@ -412,6 +412,7 @@ pub fn layout_document(
     if quirks {
         fill_viewport(doc, &mut tree, root, width, height);
     }
+    fill_drawing(doc, &mut tree, root, width, height);
     let (styles, turn, course) = tree.orient(doc, root);
     for t in std::mem::take(&mut tree.collapsing) {
         let t = if let BoxKind::Turned(inner) = tree.get(t).kind { inner } else { t };
@@ -496,6 +497,26 @@ pub fn layout_document(
     turn::turn_page(&mut page, turn, view);
     styles.restore(&mut page);
     Some(page)
+}
+
+/// A drawing that is a document of its own is as tall as the viewport unless
+/// it says otherwise, and in an `<object>` or `<embed>` always fills it.
+fn fill_drawing(doc: &Document, tree: &mut BoxTree, root: BoxId, width: f32, height: f32) {
+    let is_drawing = |t: &BoxTree, id: BoxId| matches!(t.get(id).kind, BoxKind::Replaced(Replaced::Svg { .. }));
+    let all = std::iter::once(root).chain(tree.get(root).children.iter().copied());
+    let Some(id) = all.into_iter().find(|&id| is_drawing(tree, id)) else { return };
+    let Some(n) = tree.get(id).node.filter(|&n| doc.parent(n).is_none_or(|p| doc.element(p).is_none())) else { return };
+    let held = doc.element(n).is_some_and(|e| e.state.framed);
+    let s = &tree.get(id).style;
+    let tall = s.height == Size::Auto && !s.is_out_of_flow();
+    if !held && !tall {
+        return;
+    }
+    let s = Rc::make_mut(&mut tree.get_mut(id).style);
+    s.height = Size::Lp(Lp::px(height));
+    if held || s.width == Size::Auto {
+        s.width = Size::Lp(Lp::px(width));
+    }
 }
 
 /// In quirks mode the root and body elements are at least as tall as the

@@ -714,7 +714,8 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let core = core(vm);
             Ok(Value::Num(n.map_or(0.0, |n| if core.doc.element(n).is_some() { 1.0 } else if matches!(core.doc.node(n).data, rustium_dom::NodeData::Document) { 9.0 } else { 3.0 })))
         }),
-        // Left and top padding, then the sizes of the content and border boxes.
+        // Left and top padding, then the sizes of the content and border boxes,
+        // the zoom, and whether the lines run from top to bottom.
         M::Fn("boxes", 1, |vm, _, args| {
             let n = node_arg(vm, args, 0)?;
             super::frames::refit(vm);
@@ -724,14 +725,17 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             if !core.skipped_by(n).is_empty() {
                 return Ok(Value::Null);
             }
+            let vertical = core.styles.get(n).is_some_and(|s| s.is_vertical());
+            let zoom = core.styles.zoom_of(&core.doc, n);
             let v = match fragment(core, n) {
                 Some((f, ..)) if !is_inline(f) => {
-                    let e = |a: usize, b: usize| f.style.border(a) + f.style.border(b) + f.padding[a] + f.padding[b];
+                    let e = |a: usize, b: usize| f.style.border(a) + f.style.border(b) + f.padding[a] + f.padding[b] + f.bars[a] + f.bars[b];
                     [f.padding[3], f.padding[0], (f.w - e(1, 3)).max(0.0), (f.h - e(0, 2)).max(0.0), f.w, f.h]
                 }
                 _ => [0.0; 6],
             };
-            let v = v.map(|v| Value::Num(v as f64)).to_vec();
+            let mut v = v.map(|v| Value::Num(v as f64)).to_vec();
+            v.extend([Value::Num(zoom as f64), Value::Bool(vertical)]);
             Ok(Value::Obj(vm.new_array(v)))
         }),
         M::Fn("scrollTo", 0, |vm, _, args| scroll(vm, None, args, false)),

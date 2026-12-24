@@ -1877,6 +1877,7 @@ pub(crate) fn completed(vm: &mut Vm, at_once: bool) {
     let parent = realm_of_context(vm, parent);
     if let Some(n) = n.filter(|&n| core_ref(vm).is_holder(n)) {
         let size = super::holders::drawn_size(core(vm));
+        super::holders::fill(core(vm));
         within(vm, parent, |vm| {
             let core = core(vm);
             match size {

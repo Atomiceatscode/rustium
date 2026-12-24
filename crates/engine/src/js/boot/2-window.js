@@ -419,34 +419,86 @@ class ResizeObserver {
   }
   observe(target, options = {}) {
     if (!(target instanceof Element)) throw new TypeError("Failed to execute 'observe' on 'ResizeObserver': parameter 1 is not of type 'Element'.");
-    this.#targets.set(target, { box: options?.box ?? 'content-box', w: -1, h: -1 });
+    const box = options?.box === undefined ? 'content-box' : `${options.box}`;
+    if (!['border-box', 'content-box', 'device-pixel-content-box'].includes(box)) {
+      throw new TypeError(`Failed to execute 'observe' on 'ResizeObserver': Failed to read the 'box' property from 'ResizeObserverOptions': The provided value '${box}' is not a valid enum value of type ResizeObserverBoxOptions.`);
+    }
+    if (this.#targets.get(target)?.box === box) return;
+    this.#targets.delete(target);
+    this.#targets.set(target, { box, w: -1, h: -1 });
     watchLayout(this);
   }
-  unobserve(target) { this.#targets.delete(target); if (!this.#targets.size) layoutWatchers.delete(this); }
+  unobserve(target) {
+    if (!(target instanceof Element)) throw new TypeError("Failed to execute 'unobserve' on 'ResizeObserver': parameter 1 is not of type 'Element'.");
+    this.#targets.delete(target); if (!this.#targets.size) layoutWatchers.delete(this);
+  }
   disconnect() { this.#targets.clear(); layoutWatchers.delete(this); }
-  static check(o) {
-    const entries = [];
+  /** The targets below a depth whose size has changed, and the depth of the highest one. */
+  static gather(o, above) {
+    const active = [];
+    let top = Infinity, missed = false;
     for (const [target, last] of o.#targets) {
-      const now = N.boxes(target);
+      const now = sizesOf(target);
       if (!now) continue;
-      const [left, top, w, h, bw, bh] = now;
-      const [nw, nh] = last.box === 'border-box' ? [bw, bh] : [w, h];
+      const [nw, nh] = last.box === 'border-box' ? now.border : last.box === 'content-box' ? now.content : now.pixels;
       if (nw === last.w && nh === last.h) continue;
-      const first = last.w === -1;
-      last.w = nw; last.h = nh;
-      if (first && nw === 0 && nh === 0 && !target.isConnected) continue;
-      const k = N.viewport()[2];
-      const size = (inlineSize, blockSize) => Object.freeze([sizeFields(new ResizeObserverSize(SECRET), { inlineSize, blockSize })]);
-      entries.push(resizeFields(new ResizeObserverEntry(SECRET), {
-        target, contentRect: new global.DOMRectReadOnly(left, top, w, h),
-        borderBoxSize: size(bw, bh), contentBoxSize: size(w, h), devicePixelContentBoxSize: size(Math.round(w * k), Math.round(h * k)),
-      }));
+      if (last.w === -1 && nw === 0 && nh === 0 && !target.isConnected) { last.w = last.h = 0; continue; }
+      const depth = depthOf(target);
+      if (depth <= above) { missed = true; continue; }
+      top = Math.min(top, depth);
+      active.push([target, last, now, nw, nh]);
     }
-    if (entries.length) call(o.#f, o, entries, o);
+    return { o, active, top, missed };
+  }
+  static deliver({ o, active }) {
+    const size = ([inlineSize, blockSize]) => Object.freeze([sizeFields(new ResizeObserverSize(SECRET), { inlineSize, blockSize })]);
+    const entries = active.map(([target, last, now, w, h]) => {
+      last.w = w; last.h = h;
+      return resizeFields(new ResizeObserverEntry(SECRET), {
+        target, contentRect: new global.DOMRectReadOnly(...now.rect),
+        borderBoxSize: size(now.border), contentBoxSize: size(now.content), devicePixelContentBoxSize: size(now.pixels),
+      });
+    });
+    try { Reflect.apply(o.#f, o, [entries, o]); } catch (e) { N.reportFor(o.#f, e); }
   }
 }
-const checkSizes = ResizeObserver.check;
-delete ResizeObserver.check;
+/** The sizes of an element's boxes, along its own lines and across them. */
+function sizesOf(target) {
+  const boxes = N.boxes(target);
+  if (!boxes) return null;
+  let [left, top, w, h, bw, bh, zoom, upright] = boxes;
+  const k = N.viewport()[2] * zoom, drawn = global.SVGGraphicsElement;
+  if (drawn && target instanceof drawn && !(bw || bh) && target.isConnected && (target.localName !== 'svg' || target.ownerSVGElement)) {
+    const b = Reflect.apply(boundsOf, target, []);
+    [left, top, w, h, upright] = [0, 0, b.width, b.height, false];
+    [bw, bh] = [w, h];
+  } else {
+    [left, top, w, h, bw, bh] = [left, top, w, h, bw, bh].map((v) => v / zoom);
+  }
+  const turned = (a, b) => upright ? [b, a] : [a, b];
+  return { rect: [left, top, w, h], border: turned(bw, bh), content: turned(w, h), pixels: turned(Math.round(w * k), Math.round(h * k)) };
+}
+const boundsOf = function () { return this.getBBox(); };
+function depthOf(e) {
+  let depth = 0;
+  for (let p = e; p; p = p.assignedSlot ?? p.parentNode ?? p.host) depth++;
+  return depth;
+}
+const { gather: gatherSizes, deliver: deliverSizes } = ResizeObserver;
+delete ResizeObserver.gather; delete ResizeObserver.deliver;
+/** Tells of new sizes, each time only of what lies deeper than before. */
+function checkSizes() {
+  for (let above = -1; ;) {
+    const all = [...layoutWatchers].filter((o) => o instanceof ResizeObserver).map((o) => gatherSizes(o, above));
+    const active = all.filter((g) => g.active.length);
+    if (!active.length) {
+      if (all.some((g) => g.missed)) { N.reportAs('ResizeObserver loop completed with undelivered notifications.', global.location?.href ?? '', 0, 0); N.watchLayout(); }
+      return;
+    }
+    above = Math.min(...active.map((g) => g.top));
+    active.forEach(deliverSizes);
+  }
+}
 expose('ResizeObserver', ResizeObserver);
 
 class MediaQueryList extends EventTarget {
@@ -484,7 +536,7 @@ register('layoutChanged', (time) => {
   const all = [...layoutWatchers];
   for (const o of all.filter((o) => o instanceof MediaQueryList).sort(mediaOrder)) checkMedia(o);
   if (all.includes(pageFonts)) checkFonts(pageFonts);
-  for (const o of all) if (o instanceof ResizeObserver) checkSizes(o);
+  checkSizes();
   for (const o of all) if (o instanceof IntersectionObserver) checkIntersections(o, time);
 });
 

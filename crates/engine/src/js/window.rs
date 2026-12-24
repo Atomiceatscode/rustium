@@ -1099,6 +1099,13 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             report(vm, arg(args, 0));
             Ok(Value::Undefined)
         }),
+        // The same, where a function comes from.
+        M::Fn("reportFor", 2, |vm, _, args| {
+            let e = arg(args, 1);
+            let realm = if let Value::Obj(f) = arg(args, 0) { vm.realm_of_function(f) } else { return Ok(Value::Undefined) };
+            super::frames::within(vm, realm, |vm| report(vm, e));
+            Ok(Value::Undefined)
+        }),
         M::Fn("document", 0, |vm, _, _| {
             let d = page(vm);
             Ok(wrap(vm, d))

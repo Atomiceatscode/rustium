@@ -2200,7 +2200,8 @@ impl<'a> Painter<'a> {
                 }
                 let bar = self.res.controls.get(&**key).copied();
                 let Some(b) = found else { return self.paint_controls(bar, &content, &cx) };
-                let dest = object_rect(s, &content, b.natural());
+                // A document fills its frame.
+                let dest = if matches!(kind, Replaced::Frame { .. }) { content } else { object_rect(s, &content, b.natural()) };
                 let k = cx.m.then(Matrix::translate(dest.x0, dest.y0)).then(Matrix::scale(dest.w(), dest.h()));
                 let area = dest.intersect(&room);
                 // The contents change all the time, so nothing is cached.

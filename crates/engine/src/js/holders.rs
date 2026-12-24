@@ -153,6 +153,15 @@ pub(super) fn fail(vm: &mut Vm, n: NodeId) -> bool {
     true
 }
 
+/// A drawing in an `<object>` or `<embed>` fills it, whatever its own size.
+pub(super) fn fill(core: &mut Core) {
+    let root = core.doc.children(core.doc.page).iter().copied().find(|&c| core.doc.element(c).is_some());
+    if let Some(e) = root.and_then(|n| core.doc.element_mut(n)).filter(|e| e.ns == rustium_dom::Namespace::Svg && e.name == "svg") {
+        e.state.framed = true;
+        core.mark(Dirty::Layout);
+    }
+}
+
 /// How large the drawing in a frame wants to be, if there is one.
 pub(super) fn drawn_size(core: &Core) -> Option<rustium_layout::Outline> {
     let root = core.doc.element(core.doc.children(core.doc.page).iter().copied().find(|&c| core.doc.element(c).is_some())?)?;
