@@ -385,6 +385,12 @@ impl Stylesheet {
     }
 
     fn style_rule(&mut self, prelude: &[Token], body: &[Token], ctx: &Context) {
+        // Elsewhere this would be a property.
+        if let [Token::Ident(n), rest @ ..] = trim(prelude) {
+            if n.starts_with("--") && trim(rest).first() == Some(&Token::Colon) {
+                return;
+            }
+        }
         let Some(sel) = selector::parse_in(trim(prelude), selector::Around { parent: ctx.parent.as_ref(), namespaces: &self.namespaces }) else { return };
         self.late = true;
         self.style_block(body, sel.into(), ctx);
@@ -407,7 +413,11 @@ impl Stylesheet {
                 continue;
             }
             let stop = find_top_level(t, i, |t| matches!(t, Token::OpenCurly | Token::Semicolon));
-            let custom = matches!(&t[i], Token::Ident(n) if n.starts_with("--"));
+            let custom = matches!(&t[i], Token::Ident(n) if n.starts_with("--"))
+                // One block can be a whole value if there is something to replace in it.
+                || matches!((&t[i], trim(&t[i + 1..stop.max(i + 1)])), (Token::Ident(_), [Token::Colon]))
+                    && t.get(stop) == Some(&Token::OpenCurly)
+                    && crate::substitute::is_pending(&t[stop..block_end(t, stop)]);
             if t.get(stop) == Some(&Token::OpenCurly) && !custom {
                 let end = block_end(t, stop);
                 self.flush(&mut decls, &selectors, ctx);
@@ -484,11 +494,24 @@ pub fn parse_declarations(css: &str) -> Vec<Declaration> {
 }
 
 pub(crate) fn declaration_list(t: &[Token]) -> Vec<Declaration> {
+    declaration_ranges(t).into_iter().filter_map(|r| declaration(&t[r])).flat_map(crate::raw::take_apart).collect()
+}
+/// Where declarations could be in a block, without the rules between them.
+pub(crate) fn declaration_ranges(t: &[Token]) -> Vec<std::ops::Range<usize>> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < t.len() {
+        if t[i] == Token::Whitespace {
+            i += 1;
+            continue;
+        }
+        if matches!(t[i], Token::AtKeyword(_)) {
+            let stop = find_top_level(t, i, |t| matches!(t, Token::Semicolon | Token::OpenCurly));
+            i = if t.get(stop) == Some(&Token::OpenCurly) { block_end(t, stop) + 1 } else { stop + 1 };
+            continue;
+        }
         let stop = find_top_level(t, i, |t| *t == Token::Semicolon);
-        out.extend(declaration(&t[i..stop]).into_iter().flat_map(crate::raw::take_apart));
+        out.push(i..stop);
         i = stop + 1;
     }
     out
@@ -497,17 +520,10 @@ pub(crate) fn declaration_list(t: &[Token]) -> Vec<Declaration> {
 /// Declarations of descriptors, whose names can be those of properties with
 /// other values.
 pub(crate) fn descriptor_list(t: &[Token]) -> Vec<Declaration> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < t.len() {
-        let stop = find_top_level(t, i, |t| *t == Token::Semicolon);
-        out.extend(any_declaration(&t[i..stop]));
-        i = stop + 1;
-    }
-    out
+    declaration_ranges(t).into_iter().filter_map(|r| any_declaration(&t[r])).collect()
 }
 
-fn declaration(t: &[Token]) -> Option<Declaration> {
+pub(crate) fn declaration(t: &[Token]) -> Option<Declaration> {
     any_declaration(t).filter(|d| !d.value.iter().any(|t| matches!(t, Token::BadUrl)))
 }
 
@@ -533,11 +549,42 @@ fn any_declaration(t: &[Token]) -> Option<Declaration> {
     if (value.is_empty() && !custom) || value.contains(&Token::BadString) {
         return None;
     }
-    if !crate::substitute::is_sound(value) {
+    if !crate::substitute::is_sound(value) || &**name == "--" {
+        return None;
+    }
+    if custom && !is_balanced(value) {
+        return None;
+    }
+    if !custom && !name.eq_ignore_ascii_case("result") && !crate::substitute::braces_fit(value) {
         return None;
     }
     let name = if custom { name.clone() } else { name.to_ascii_lowercase().into() };
-    Some(Declaration { name, value: value.into(), important })
+    let mut open: Vec<Token> = Vec::new();
+    for t in value {
+        match t.closer() {
+            Some(c) => open.push(c),
+            None if open.last() == Some(t) => drop(open.pop()),
+            None => {}
+        }
+    }
+    // What the end of all text cut off is as good as closed.
+    let value = if custom || open.is_empty() { value.into() } else { value.iter().cloned().chain(open.into_iter().rev()).collect() };
+    Some(Declaration { name, value, important })
+}
+
+/// Whether every closing bracket has one that it closes.
+fn is_balanced(t: &[Token]) -> bool {
+    let mut open: Vec<Token> = Vec::new();
+    t.iter().all(|t| {
+        if let Some(c) = t.closer() {
+            open.push(c);
+        } else if open.last() == Some(t) {
+            open.pop();
+        } else {
+            return !matches!(t, Token::CloseCurly | Token::CloseParen | Token::CloseSquare);
+        }
+        true
+    })
 }
 
 fn layer_names(prelude: &[Token]) -> Vec<String> {

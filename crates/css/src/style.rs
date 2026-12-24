@@ -845,6 +845,8 @@ pub struct ComputedStyle {
     pub remembered: [Option<f32>; 2],
     /// `display: -webkit-box`, the first draft of flexbox.
     pub legacy_box: bool,
+    /// `list-item` together with `inline` or `flow-root`, which `display` says.
+    pub also_item: bool,
     pub legacy_box_vertical: bool,
     pub content: Option<Rc<[ContentItem]>>,
     pub counter_reset: Rc<[(Rc<str>, i32)]>,
@@ -1016,6 +1018,7 @@ impl Default for ComputedStyle {
             remembered: [None; 2],
             tries: None,
             legacy_box: false,
+            also_item: false,
             legacy_box_vertical: false,
             content: None,
             counter_reset: Rc::new([]),
@@ -1159,8 +1162,13 @@ impl ComputedStyle {
     pub fn is_transformed(&self) -> bool {
         !self.transform.is_empty() || self.translate.is_some() || self.rotate.is_some() || self.scale.is_some() || self.motion.is_some() || !self.raw.is_empty() && self.raw("offset-path").is_some()
     }
+    /// Whether the box has a marker.
+    pub fn is_list_item(&self) -> bool {
+        self.display == Display::ListItem || self.also_item
+    }
     pub fn is_floating(&self) -> bool {
-        self.float != Float::None
+        // Items of flex containers and grids do not float, whatever they say.
+        self.float != Float::None && !self.item
     }
     pub fn is_out_of_flow(&self) -> bool {
         matches!(self.position, Position::Absolute | Position::Fixed)

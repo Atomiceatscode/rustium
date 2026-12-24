@@ -587,11 +587,24 @@ function splitRules(css) {
 const strip = (s) => s.replace(/\/\*[^]*?(\*\/|$)/g, '').replace(/<!--|-->/g, '').trim().replace(/\s+/g, ' ');
 /// Splits a block into runs of declarations and `[RULE, text]`.
 const RULE = Symbol();
-function splitBlock(css) {
+const BLOCK_RULES = /^(media|supports|container|layer|scope|starting-style|(top|bottom)-(left|center|right)(-corner)?|(left|right)-(top|middle|bottom)|apply|mixin|contents)$/;
+function splitBlock(css, scoped = false) {
   const out = [];
   let run = '', i = 0, start = 0;
   const n = css.length;
-  const rule = () => { if (strip(run)) out.push(run); run = ''; out.push([RULE, css.slice(start, i)]); start = i; };
+  const rule = () => {
+    const text = css.slice(start, i), s = strip(text);
+    const at = /^@([-\w]*)/.exec(s)?.[1].toLowerCase();
+    if (at === undefined && /^[-\w]+\s*:/.test(s)) {
+      // The value of a property can be one block that is worked out later.
+      if (/^[-\w]+\s*:\s*\{[^]*\bvar\(/.test(s)) return;
+      // What is neither a declaration nor a rule does not divide those around it.
+      if (N.selectorText(s.slice(0, s.indexOf('{')), 2, '') === null) { start = i; return; }
+    }
+    if (at !== undefined && !BLOCK_RULES.test(at) && !(scoped && /^(position-try|(-webkit-)?keyframes|page|font-face|property|counter-style|font-feature-values|font-palette-values|function|view-transition)$/.test(at))) { start = i; return; }
+    if (strip(run)) out.push(run);
+    run = ''; out.push([RULE, text]); start = i;
+  };
   while (i < n) {
     const c = css[i];
     if (c === '"' || c === "'") { i++; while (i < n && css[i] !== c) i += css[i] === '\\' ? 2 : 1; i++; }
@@ -1053,6 +1066,7 @@ class CSSCounterStyleRule extends CSSRule {
   get cssText() { return `@counter-style ${this.name} { ${[...this.#d].map(([k, v]) => `${k}: ${v}; `).join('')}}`; }
   static part(r, k) { return r.#d.get(k) ?? ''; }
   static set(r, k, v) {
+    r.#d; v = `${v}`;
     v = N.counterDescriptor(k, v);
     if (v === null) return;
     const old = r.#d.get('system') ?? 'symbolic', kind = old.split(' ')[0];
@@ -1070,7 +1084,7 @@ class CSSCounterStyleRule extends CSSRule {
   for (const [name, k] of Object.entries(COUNTER_PARTS)) {
     Object.defineProperty(CSSCounterStyleRule.prototype, name, {
       get: { get [name]() { return part(this, k); } }.__lookupGetter__(name),
-      set: { set [name](v) { set(this, k, `${v}`); } }.__lookupSetter__(name),
+      set: { set [name](v) { set(this, k, v); } }.__lookupSetter__(name),
       enumerable: true, configurable: true,
     });
   }
@@ -1090,7 +1104,7 @@ function makeRules(css, sheet, parent, imports = []) {
   let list = css;
   if (nested || called || Array.isArray(css)) {
     list = [];
-    for (const s of Array.isArray(css) ? css : splitBlock(css)) {
+    for (const s of Array.isArray(css) ? css : splitBlock(css, isScoped(parent))) {
       if (Array.isArray(s)) list.push(...splitRules(s[1])); else list.push([null, s]);
     }
   } else list = splitRules(css);
@@ -1108,6 +1122,8 @@ function makeRules(css, sheet, parent, imports = []) {
       continue;
     }
     if (prelude[0] !== '@') {
+      // This would be a property where those can be.
+      if (!nested && /^--[-\w]*\s*:/.test(prelude)) continue;
       if (parent instanceof CSSPageRule) continue;
       const selector = body === null ? null : selectorIn(prelude, sheet, parent);
       if (selector !== null) { late = true; out.push(new CSSStyleRule(...args, selector, body)); }
@@ -1147,7 +1163,7 @@ function makeRules(css, sheet, parent, imports = []) {
       case 'keyframes': { const n = body === null ? null : N.keyframesName(rest); if (n !== null) { const r = new CSSKeyframesRule(...args, n, body), p = makeFrames(r); shownAs.set(r, p); out.push(p); } break; }
       case 'counter-style': { const n = N.counterName(rest); if (body !== null && n !== null) out.push(new CSSCounterStyleRule(...args, n, body)); break; }
       case 'property': { const p = body === null ? null : N.propertyRule(rest, body); if (p) out.push(new CSSPropertyRule(...args, p)); break; }
-      default: out.push(new OtherRule(...args, body === null ? `${prelude};` : `${prelude} { ${strip(body)} }`));
+      case 'view-transition': out.push(new OtherRule(...args, body === null ? `${prelude};` : `${prelude} { ${strip(body)} }`));
     }
   }
   return out;
@@ -1361,7 +1377,8 @@ const newFace = (o, s) => {
 /** The promise for a face, which the page can be loading by itself. */
 const loadedOf = (s) => { if (s.status < 2 && s.id === 0) watchFonts(pageFonts); return s.loaded.promise; };
 class FontFace {
-  constructor(family, source, d) {
+  constructor(family, source) {
+    const d = arguments[2];
     if (family === SECRET) { newFace(this, { id: 0, d: source }); return; }
     need(arguments, 2, 'constructor', 'FontFace');
     const s = { id: ++faceId, d: { family: `${family}`, ...FACE_DEFAULTS } };
@@ -1383,7 +1400,7 @@ class FontFace {
   get loaded() { return loadedOf(faceStates.get(this)); }
   get family() { return faceStates.get(this).d.family; }
   set family(v) { faceStates.get(this).d.family = `${v}`; if (faces.has(this)) applyFaces(); }
-  get width() { return this.stretch; } set width(v) { this.stretch = v; }
+  get width() { return faceStates.get(this).d.stretch; } set width(v) { this.stretch = v; }
   load() {
     const s = faceStates.get(this);
     if (s.status !== 0) return loadedOf(s);
@@ -1396,6 +1413,7 @@ class FontFace {
 }
 for (const k in FACE) {
   extend(FontFace.prototype, { get [k]() { return faceStates.get(this).d[k]; }, set [k](v) {
+    if (!faceStates.has(this)) throw new TypeError('Illegal invocation');
     const t = faceValue(k, `${v}`);
     if (t === null) throw error('SyntaxError', `Failed to set the '${k}' property on 'FontFace': Failed to set '${v}' as a property value.`);
     faceStates.get(this).d[k] = t; if (faces.has(this)) applyFaces(); } });
@@ -1458,6 +1476,21 @@ class FontFaceSetLoadEvent extends Event {
   get fontfaces() { return this.#faces; }
 }
 expose('FontFaceSetLoadEvent', FontFaceSetLoadEvent);
+class SnapEvent extends Event {
+  #block = null; #inline = null;
+  constructor(type, d) {
+    need(arguments, 1, 'constructor', 'SnapEvent'); super(type, d);
+    const node = (name) => {
+      const n = d?.[name] ?? null;
+      if (n !== null && !(n instanceof Node)) throw new TypeError(`Failed to construct 'SnapEvent': Failed to read the '${name}' property from 'SnapEventInit': Failed to convert value to 'Node'.`);
+      return n;
+    };
+    this.#block = node('snapTargetBlock'); this.#inline = node('snapTargetInline');
+  }
+  get snapTargetBlock() { return this.#block; } get snapTargetInline() { return this.#inline; }
+}
+expose('SnapEvent', SnapEvent);
+register('snapped', (kind, at, block, inline) => N.fire(at ?? document, new SnapEvent(kind, { bubbles: at === null, snapTargetBlock: block, snapTargetInline: inline })));
 class FontFaceSet extends EventTarget {
   #ready = Promise.withResolvers(); #busy = true; #watched = false;
   /** What is loading, and what has ended since loading began. */
@@ -1669,7 +1702,7 @@ expose('ScreenOrientation', ScreenOrientation);
 const orientation = new ScreenOrientation(SECRET);
 class Screen extends EventTarget {
   constructor(key = 0) { secret(key); super(); }
-  get width() { return Math.round(N.viewport()[0]); } get height() { return Math.round(N.viewport()[1]); }
+  get width() { return Math.round(N.viewport()[6]); } get height() { return Math.round(N.viewport()[7]); }
   get availWidth() { return this.width; } get availHeight() { return this.height; } get availLeft() { return 0; } get availTop() { return 0; }
   get colorDepth() { return 24; } get pixelDepth() { return 24; } get orientation() { return orientation; } get isExtended() { return false; }
 }

@@ -62,6 +62,10 @@ struct Tokenizer {
 }
 
 pub fn tokenize(input: &str) -> Vec<Token> {
+    tokenize_at(input).0
+}
+/// The tokens, where each of them starts and ends, and the text after preprocessing.
+pub(crate) fn tokenize_at(input: &str) -> (Vec<Token>, Vec<(u32, u32)>, Vec<char>) {
     let mut s = Vec::with_capacity(input.len());
     let mut it = input.chars().peekable();
     while let Some(c) = it.next() {
@@ -77,9 +81,14 @@ pub fn tokenize(input: &str) -> Vec<Token> {
     }
     let mut t = Tokenizer { s, p: 0 };
     let mut out = Vec::new();
-    while let Some(tok) = t.next() {
+    let mut places = Vec::new();
+    loop {
+        t.skip_comments();
+        let from = t.p as u32;
+        let Some(tok) = t.next() else { break };
         let ranges = tok.is_ident("unicode-range");
         out.push(tok);
+        places.push((from, t.p as u32));
         // Code point ranges do not follow the usual token syntax. They are
         // kept as one identifier per range.
         while ranges {
@@ -88,6 +97,7 @@ pub fn tokenize(input: &str) -> Vec<Token> {
             if !raw.is_empty() {
                 out.push(if out.last().is_some_and(|t| t.is_ident("unicode-range")) { Token::Colon } else { Token::Comma });
                 out.push(Token::Ident(raw.into()));
+                places.resize(out.len(), (from, t.p as u32));
             }
             if t.peek(0) != Some(',') {
                 break;
@@ -95,7 +105,7 @@ pub fn tokenize(input: &str) -> Vec<Token> {
             t.p += 1;
         }
     }
-    out
+    (out, places, t.s)
 }
 
 impl Tokenizer {
@@ -103,7 +113,7 @@ impl Tokenizer {
         self.s.get(self.p + n).copied()
     }
     fn valid_escape(&self, n: usize) -> bool {
-        self.peek(n) == Some('\\') && self.peek(n + 1).is_some_and(|c| c != '\n')
+        self.peek(n) == Some('\\') && self.peek(n + 1) != Some('\n')
     }
     fn starts_ident(&self, n: usize) -> bool {
         match self.peek(n) {
@@ -274,7 +284,7 @@ impl Tokenizer {
         self.s[start..self.p].iter().collect()
     }
 
-    fn next(&mut self) -> Option<Token> {
+    fn skip_comments(&mut self) {
         while self.peek(0) == Some('/') && self.peek(1) == Some('*') {
             self.p += 2;
             while self.p < self.s.len() && !(self.peek(0) == Some('*') && self.peek(1) == Some('/')) {
@@ -282,6 +292,10 @@ impl Tokenizer {
             }
             self.p = (self.p + 2).min(self.s.len());
         }
+    }
+
+    fn next(&mut self) -> Option<Token> {
+        self.skip_comments();
         let c = self.peek(0)?;
         if is_ws(c) {
             self.skip_ws();
@@ -316,6 +330,7 @@ impl Tokenizer {
                 if !matches!(self.peek(n), Some('"' | '\'')) {
                     return Some(self.url());
                 }
+                self.p += n;
             }
             return Some(Token::Function(name.to_ascii_lowercase().into()));
         }

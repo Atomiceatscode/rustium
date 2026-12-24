@@ -125,10 +125,10 @@ fn scroll_position(core: &mut Core, n: NodeId) -> (f32, f32) {
 }
 
 /// Scrolls an element, or the page for its root, as far as possible.
-pub(crate) fn scroll_element(core: &mut Core, n: NodeId, x: Option<f32>, y: Option<f32>, pace: Pace) -> Option<u32> {
+pub(crate) fn scroll_element(core: &mut Core, n: NodeId, x: Option<f32>, y: Option<f32>, pace: Pace, by: bool) -> Option<u32> {
     core.update_within(n);
     if is_viewport(core, n) {
-        return move_page(core, x, y, pace);
+        return move_page(core, x, y, pace, by);
     }
     let (f, ..) = fragment(core, n)?;
     if is_inline(f) || f.style.overflow_x == Overflow::Visible && f.style.overflow_y == Overflow::Visible {
@@ -136,11 +136,11 @@ pub(crate) fn scroll_element(core: &mut Core, n: NodeId, x: Option<f32>, y: Opti
     }
     let max = scroll_range(f);
     let old = core.scroll.elements.get(&n).copied().unwrap_or_default();
-    core.move_to(Some(n), (x.unwrap_or(old.0).clamp(max.x0, max.x1), y.unwrap_or(old.1).clamp(max.y0, max.y1)), pace)
+    core.move_to(Some(n), (x.unwrap_or(old.0).clamp(max.x0, max.x1), y.unwrap_or(old.1).clamp(max.y0, max.y1)), pace, by)
 }
-fn move_page(core: &mut Core, x: Option<f32>, y: Option<f32>, pace: Pace) -> Option<u32> {
+fn move_page(core: &mut Core, x: Option<f32>, y: Option<f32>, pace: Pace, by: bool) -> Option<u32> {
     let (r, (px, py)) = (core.scroll_range(), core.scroll.page);
-    core.move_to(None, (x.unwrap_or(px).clamp(r.x0, r.x1), y.unwrap_or(py).clamp(r.y0, r.y1)), pace)
+    core.move_to(None, (x.unwrap_or(px).clamp(r.x0, r.x1), y.unwrap_or(py).clamp(r.y0, r.y1)), pace, by)
 }
 
 /// Where the edge of a box goes in what scrolls it.
@@ -164,7 +164,7 @@ fn aligned(at: Align, (from, to): (f32, f32), size: f32) -> f32 {
 }
 
 /// The lengths on the four sides that a property like `scroll-margin` has.
-fn sides_of(s: &ComputedStyle, name: &str, size: (f32, f32)) -> [f32; 4] {
+pub(crate) fn sides_of(s: &ComputedStyle, name: &str, size: (f32, f32)) -> [f32; 4] {
     ["top", "right", "bottom", "left"].map(|side| {
         let v = s.raw(&format!("{name}-{side}")).and_then(|v| Cursor::new(v, Default::default()).lp());
         v.map_or(0.0, |l| l.resolve(if matches!(side, "top" | "bottom") { size.1 } else { size.0 }))
@@ -219,7 +219,7 @@ fn bring_into_view(core: &mut Core, n: NodeId, r: Rect, block: Align, inline: Al
         let max = scroll_range(f);
         let old = scroll_position(core, p);
         let to = ((old.0 + dx).clamp(max.x0, max.x1), (old.1 + dy).clamp(max.y0, max.y1));
-        out.extend(core.move_to(Some(p), to, pace));
+        out.extend(core.move_to(Some(p), to, pace, false));
         // This is where it will be.
         r = Rect { x0: r.x0 + old.0 - to.0, x1: r.x1 + old.0 - to.0, y0: r.y0 + old.1 - to.1, y1: r.y1 + old.1 - to.1 };
         if nearest {
@@ -235,7 +235,7 @@ fn bring_into_view(core: &mut Core, n: NodeId, r: Rect, block: Align, inline: Al
     let dx = aligned(across, (r.x0 - pad[3], r.x1 - pad[3]), w);
     let dy = aligned(down, (r.y0 - pad[0], r.y1 - pad[0]), h);
     let (x, y) = core.scroll.page;
-    out.extend(move_page(core, Some(x + dx), Some(y + dy), pace));
+    out.extend(move_page(core, Some(x + dx), Some(y + dy), pace, false));
     out
 }
 
@@ -390,8 +390,8 @@ fn try_scroll(vm: &mut Vm, n: Option<NodeId>, args: &[Value], by: bool) -> Res {
         (x, y) = (Some(old.0 + x.unwrap_or(0.0)), Some(old.1 + y.unwrap_or(0.0)));
     }
     let id = match n {
-        Some(n) => scroll_element(core, n, x, y, pace),
-        None => move_page(core, x, y, pace),
+        Some(n) => scroll_element(core, n, x, y, pace, by),
+        None => move_page(core, x, y, pace, by),
     };
     super::window::when_scrolled(vm, id.into_iter().collect())
 }
@@ -784,7 +784,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             }
             let v = core.viewport;
             let s = core.scroll.page;
-            let l = [v.width, v.height, v.scale, v.dark as u8 as f32, s.0, s.1].map(|v| Value::Num(v as f64)).to_vec();
+            let l = [v.width, v.height, v.scale, v.dark as u8 as f32, s.0, s.1, v.device().0, v.device().1].map(|v| Value::Num(v as f64)).to_vec();
             Ok(Value::Obj(vm.new_array(l)))
         }),
     ];
@@ -797,11 +797,12 @@ fn rect(vm: &mut Vm, this: Value) -> Res<Rc<RectData>> {
 fn rect_side(vm: &mut Vm, this: Value, side: usize) -> Res {
     let r = rect(vm, this)?;
     let [x, y, w, h] = [0, 1, 2, 3].map(|i| r.0[i].get());
+    // What is not a number is not left out, as `min` and `max` would.
+    let (a, b) = if side % 2 == 0 { (y, y + h) } else { (x, x + w) };
     Ok(Value::Num(match side {
-        0 => y.min(y + h),
-        1 => x.max(x + w),
-        2 => y.max(y + h),
-        _ => x.min(x + w),
+        _ if a.is_nan() || b.is_nan() => f64::NAN,
+        0 | 3 => a.min(b),
+        _ => a.max(b),
     }))
 }
 fn rect_ctor(vm: &mut Vm, class: u32, args: &[Value]) -> Res {
@@ -893,6 +894,7 @@ pub(super) const DEFS: &[Def] = &[
             M::Get("left", |vm, this, _| rect_side(vm, this, 3)),
             M::Static("fromRect", 0, |vm, _, args| from_rect(vm, c::DOM_RECT_READ_ONLY, args)),
             M::Fn("toJSON", 0, |vm, this, _| {
+                rect(vm, this)?;
                 let o = vm.new_object();
                 vm.keep(Value::Obj(o));
                 for name in ["x", "y", "width", "height", "top", "right", "bottom", "left"] {
@@ -957,7 +959,7 @@ pub(super) const DEFS: &[Def] = &[
                     let n = element(vm, this)?;
                     let v = number(vm, args, 0)? as f32;
                     let core = super::frames::fitted(vm);
-                    scroll_element(core, n, Some(if v.is_finite() { v * core.zoom_of(n) } else { 0.0 }), None, Pace::Auto);
+                    scroll_element(core, n, Some(if v.is_finite() { v * core.zoom_of(n) } else { 0.0 }), None, Pace::Auto, false);
                     Ok(Value::Undefined)
                 },
             ),
@@ -972,7 +974,7 @@ pub(super) const DEFS: &[Def] = &[
                     let n = element(vm, this)?;
                     let v = number(vm, args, 0)? as f32;
                     let core = super::frames::fitted(vm);
-                    scroll_element(core, n, None, Some(if v.is_finite() { v * core.zoom_of(n) } else { 0.0 }), Pace::Auto);
+                    scroll_element(core, n, None, Some(if v.is_finite() { v * core.zoom_of(n) } else { 0.0 }), Pace::Auto, false);
                     Ok(Value::Undefined)
                 },
             ),

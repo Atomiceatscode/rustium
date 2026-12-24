@@ -251,6 +251,8 @@ pub(crate) enum Preload {
 pub(crate) enum Task {
     /// Fires a simple event at a node, or at the window.
     Event { target: Option<NodeId>, kind: &'static str, bubbles: bool },
+    /// Tells what the page or a box in it rests at.
+    Snap { at: Option<NodeId>, kind: &'static str, block: Option<NodeId>, inline: Option<NodeId> },
     /// Opens what hides the element that the address points at.
     Reveal,
     /// Tells that something was against a policy.
@@ -445,6 +447,7 @@ pub struct Core {
     pub(crate) shapes: Option<(u64, HashMap<NodeId, HashMap<NodeId, Rect>>)>,
     /// What is scrolling bit by bit.
     pub(crate) glides: crate::glide::Glides,
+    pub(crate) snaps: crate::snap::Snaps,
     /// A frame that must not have scroll bars.
     pub(crate) no_bars: bool,
     /// Whether there are boxes that stay in sight.
@@ -618,6 +621,7 @@ impl Core {
             has_sticky: false,
             shapes: None,
             glides: Default::default(),
+            snaps: Default::default(),
             grabbed: None,
             viewport,
             hovered: Vec::new(),
@@ -1207,7 +1211,7 @@ impl Core {
                 };
                 let shape = s.shape_image().and_then(|i| if let Image::Url(u) = i { Some(u) } else { None });
                 urls.extend(shape.filter(|u| !self.images.contains_key(&**u)));
-                let marker = Some(s).filter(|s| s.display == rustium_css::style::Display::ListItem).and_then(|s| s.list_image());
+                let marker = Some(s).filter(|s| s.is_list_item()).and_then(|s| s.list_image());
                 urls.extend(marker.filter(|u| !self.images.contains_key(&**u)));
                 urls.extend(border.filter(|u| !self.images.contains_key(&**u)));
                 urls.extend(layers.chain(content).filter(|u| !self.images.contains_key(&***u)).cloned());
@@ -1684,6 +1688,7 @@ impl Core {
         self.clamp_scroll();
         self.clamp_elements();
         self.stick();
+        self.snap_again();
         self.note_skipping();
         self.show_new();
     }

@@ -75,6 +75,12 @@ fn fallback(t: &[Token]) -> Option<&[Token]> {
     pieces(t, &Token::OpenCurly).is_empty().then_some(t)
 }
 
+/// Whether braces are either around all of a value that is worked out later,
+/// or not there.
+pub(crate) fn braces_fit(value: &[Token]) -> bool {
+    !is_pending(value) || pieces(value, &Token::OpenCurly).is_empty() || value.first() == Some(&Token::OpenCurly) && trim(&value[block_end(value, 0).min(value.len() - 1) + 1..]).is_empty()
+}
+
 /// The first argument can be in braces too.
 pub(crate) fn braced(t: &[Token]) -> &[Token] {
     fallback(t).unwrap_or(t)
@@ -102,8 +108,7 @@ pub(crate) fn is_sound(value: &[Token]) -> bool {
                     fallback(a).is_some_and(|a| !a.is_empty() && !forbidden(a) && !a.iter().any(|t| matches!(t, Token::BadUrl | Token::BadString)))
                 })
             }
-            // This one was never checked in detail.
-            "var" => !first.is_empty() && fine,
+            "var" => fallback(first).is_some_and(|f| !f.is_empty()) && fine,
             "inherit" => custom(braced(first)) && fine,
             "env" => fine && (matches!(first.first(), Some(Token::Ident(_))) || is_pending(first)),
             "attr" => fine && !first.is_empty(),

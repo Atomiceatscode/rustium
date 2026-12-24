@@ -215,7 +215,10 @@ impl App {
 
     fn viewport(&self) -> Viewport {
         let (w, h) = self.window_size();
+        let monitor = self.window.as_ref().and_then(|w| w.current_monitor()).map(|m| m.size());
+        let scale = self.scale().max(0.1);
         Viewport {
+            screen: monitor.map_or((0.0, 0.0), |s| (s.width as f32 / scale, s.height as f32 / scale)),
             width: (w / self.zoom).max(1.0),
             height: ((h - self.bar()) / self.zoom).max(1.0),
             scale: self.scale() * self.zoom,

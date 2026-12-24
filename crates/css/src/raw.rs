@@ -4,7 +4,7 @@
 use crate::cssom::{self, info};
 use crate::parser::Declaration;
 use crate::properties::{apply, units_for, ApplyContext};
-use crate::style::{ComputedStyle, TextStyle};
+use crate::style::{ComputedStyle, Image, TextStyle};
 use crate::tokenizer::{tokenize, Token};
 use crate::fonts::Slant;
 use crate::values::{Color, Cursor, Cursor as Cur};
@@ -18,7 +18,7 @@ pub type Raw = Rc<Vec<(&'static str, Rc<[Token]>)>>;
 const INHERITED: &[&str] = &[
     "font-style", "font-variant-alternates", "font-variant-east-asian",
     "font-variant-ligatures", "font-variant-numeric", "font-variant-position",
-    "caret-animation", "caret-color", "caret-shape", "clip-rule", "color-interpolation", "color-interpolation-filters",
+    "color-scheme", "caret-animation", "caret-color", "caret-shape", "clip-rule", "color-interpolation", "color-interpolation-filters",
     "color-rendering", "cursor", "dominant-baseline", "dynamic-range-limit", "empty-cells", "font-language-override",
     "font-optical-sizing", "font-palette", "font-size-adjust", "font-synthesis-position", "font-synthesis-small-caps", "font-synthesis-style",
     "font-synthesis-weight", "font-variant-emoji", "forced-color-adjust", "hyphenate-character",
@@ -271,11 +271,15 @@ fn settle(s: &ComputedStyle, name: &str, value: &[Token], ctx: &ApplyContext) ->
     let settled;
     let mut value = value;
     if has_math {
-        settled = crate::math::settle(value, &units_for(s, name, value, ctx));
+        let mut done = crate::math::settle(value, &units_for(s, name, value, ctx));
+        if let ([Token::Dimension(v, _)], true) = (&mut done[..], name.starts_with("scroll-padding")) {
+            *v = v.max(0.0);
+        }
+        settled = done;
         value = &settled;
         // Whole numbers are rounded.
-        if let ([Token::Number(n)], "orphans" | "widows" | "column-count" | "math-depth") = (value, name) {
-            return [Token::Number((n + 0.5).floor().max(if name == "math-depth" { f32::MIN } else { 1.0 }))].into();
+        if let ([Token::Number(n)], "orphans" | "widows" | "column-count" | "math-depth" | "reading-order") = (value, name) {
+            return [Token::Number((n + 0.5).floor().max(if matches!(name, "math-depth" | "reading-order") { f32::MIN } else { 1.0 }))].into();
         }
     }
     if name.starts_with("animation") && !name.starts_with("animation-range") && name != "animation-timeline" || name.starts_with("transition") {
@@ -284,6 +288,12 @@ fn settle(s: &ComputedStyle, name: &str, value: &[Token], ctx: &ApplyContext) ->
             t => t.clone(),
         });
         return times.collect();
+    }
+    if name == "list-style-image" {
+        let mut c = Cur::new(value, units_for(s, name, value, ctx));
+        if let Some(i @ Image::Gradient(_)) = crate::properties::image(&mut c).filter(|_| c.done()) {
+            return tokenize(&cssom::image(&i, s.text.color)).into();
+        }
     }
     if matches!(name, "column-rule-width" | "row-rule-width") {
         let units = units_for(s, name, value, ctx);
@@ -345,6 +355,9 @@ pub fn take_apart(d: Declaration) -> Vec<Declaration> {
         Some(std::borrow::Cow::Owned(v)) if v[..] != d.value[..] => d.value = v.into(),
         Some(_) => {}
         None => return Vec::new(),
+    }
+    if d.name.starts_with("page-break-") || d.name.starts_with("-webkit-column-break-") {
+        d.name = cssom::canonical(&d.name).into();
     }
     let motion = matches!(&*d.name, "transition" | "animation" | "-webkit-transition" | "-webkit-animation");
     if !motion || crate::substitute::is_pending(&d.value) {

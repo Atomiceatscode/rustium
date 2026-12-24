@@ -87,6 +87,8 @@ XMLHttpRequestEventTarget XMLHttpRequestUpload console decodeURI decodeURICompon
 parseFloat parseInt undefined unescape`.split(/\s+/);
 
 register('workerScope', (shared, module, name) => {
+  // Matrices have nothing to do with CSS without a page.
+  delete DOMMatrixReadOnly.prototype.toString; delete DOMMatrix.prototype.setMatrixValue;
   class WorkerGlobalScope extends EventTarget { constructor(key = 0) { secret(key); super(); } }
   class DedicatedWorkerGlobalScope extends WorkerGlobalScope {}
   class SharedWorkerGlobalScope extends WorkerGlobalScope {}
@@ -108,6 +110,7 @@ register('workerScope', (shared, module, name) => {
     const d = Object.getOwnPropertyDescriptor(global, n);
     if (d) Object.defineProperty(scope, n, { ...d, configurable: true });
   }
+  extend(scope, { get fonts() { return pageFonts; } });
   const frames = {};
   for (const n of ['requestAnimationFrame', 'cancelAnimationFrame']) frames[n] = global[n];
   extend(scope, {

@@ -67,7 +67,8 @@ pub struct CounterStyles(HashMap<Rc<str>, Rc<CounterStyle>>);
 
 fn symbol(t: &Token) -> Option<Rc<str>> {
     match t {
-        Token::String(s) | Token::Ident(s) => Some(s.clone()),
+        Token::String(s) => Some(s.clone()),
+        Token::Ident(s) if !is_wide(s) => Some(s.clone()),
         _ => None,
     }
 }
@@ -80,12 +81,6 @@ pub(crate) fn style_name(n: &str) -> Option<Rc<str>> {
         return None;
     }
     let lower = n.to_ascii_lowercase();
-    // Older names of the same.
-    let lower = match lower.as_str() {
-        "japanese-informal" | "korean-hangul-formal" | "korean-hanja-informal" | "simp-chinese-informal"
-        | "trad-chinese-informal" => lower[..lower.rfind('-').unwrap_or(0)].to_string(),
-        _ => lower,
-    };
     Some(if known(&lower).is_some() { lower.into() } else { n.into() })
 }
 /// A name that rules may define.
@@ -529,16 +524,16 @@ const LISTS: [(&str, &str, &str, &str); 18] = [
 /// suffix, and what stands before negative numbers.
 type WithUnits = (&'static str, &'static str, &'static str, bool, &'static str, &'static str);
 const UNITS: [WithUnits; 5] = [
-    ("japanese", "〇一二三四五六七八九", "十百千", false, "、", "マイナス"),
+    ("japanese-informal", "〇一二三四五六七八九", "十百千", false, "、", "マイナス"),
     ("japanese-formal", "零壱弐参四伍六七八九", "拾百阡", true, "、", "マイナス"),
-    ("korean-hangul", "영일이삼사오육칠팔구", "십백천", true, ", ", "마이너스  "),
-    ("korean-hanja", "零一二三四五六七八九", "十百千", false, ", ", "마이너스  "),
+    ("korean-hangul-formal", "영일이삼사오육칠팔구", "십백천", true, ", ", "마이너스  "),
+    ("korean-hanja-informal", "零一二三四五六七八九", "十百千", false, ", ", "마이너스  "),
     ("korean-hanja-formal", "零壹貳參四五六七八九", "拾百仟", true, ", ", "마이너스  "),
 ];
 const CHINESE: [(&str, &str, &str, bool, &str); 5] = [
-    ("simp-chinese", "零一二三四五六七八九", "十百千", true, "负"),
+    ("simp-chinese-informal", "零一二三四五六七八九", "十百千", true, "负"),
     ("simp-chinese-formal", "零壹贰叁肆伍陆柒捌玖", "拾佰仟", false, "负"),
-    ("trad-chinese", "零一二三四五六七八九", "十百千", true, "負"),
+    ("trad-chinese-informal", "零一二三四五六七八九", "十百千", true, "負"),
     ("trad-chinese-formal", "零壹貳參肆伍陸柒捌玖", "拾佰仟", false, "負"),
     ("cjk-ideographic", "零一二三四五六七八九", "十百千", true, "負"),
 ];
@@ -741,10 +736,10 @@ mod tests {
         assert_eq!(c("armenian", 1), "\u{531}");
         assert_eq!(c("armenian", 9999), "\u{554}\u{54b}\u{542}\u{539}");
         assert_eq!(c("georgian", 10_001), "\u{10f5}\u{10d0}");
-        assert_eq!(c("trad-chinese", 11), "十一");
-        assert_eq!(c("simp-chinese", 1001), "一千零一");
-        assert_eq!(c("simp-chinese", 120), "一百二十");
-        assert_eq!(c("japanese", 1015), "千十五");
+        assert_eq!(c("trad-chinese-informal", 11), "十一");
+        assert_eq!(c("simp-chinese-informal", 1001), "一千零一");
+        assert_eq!(c("simp-chinese-informal", 120), "一百二十");
+        assert_eq!(c("japanese-informal", 1015), "千十五");
         assert_eq!(c("ethiopic-numeric", 100), "\u{137b}");
         assert_eq!(c("ethiopic-numeric", 78_010_092), "\u{1378}\u{1370}\u{137b}\u{1369}\u{137c}\u{137a}\u{136a}");
         assert_eq!(c("hebrew", 1015), "\u{5d0}\u{5f3}\u{5d8}\u{5d5}");

@@ -9,29 +9,30 @@ const numeric = (cls, data, names, writable) => {
   const members = {};
   names.forEach((n, i) => Object.defineProperty(members, n, {
     get() { const d = data.get(this); if (!d) throw new TypeError('Illegal invocation'); return d[i]; },
-    set: writable ? function (v) { data.get(this)[i] = Number(v); watched.get(this)?.(this); } : undefined, enumerable: true, configurable: true,
+    set: writable ? function (v) { const d = data.get(this); if (!d) throw new TypeError('Illegal invocation'); d[i] = Number(v); watched.get(this)?.(this); } : undefined, enumerable: true, configurable: true,
   }));
   extend(cls.prototype, members);
 };
+const pointFrom = (cls, p, what) => { p = dictionary(p, `Failed to execute '${what}' on '${cls.name}'`); return new cls(val(p.x), val(p.y), val(p.z), val(p.w, 1)); };
 class DOMPointReadOnly {
   constructor(x = 0, y = 0, z = 0, w = 1) { pointData.set(this, [Number(x), Number(y), Number(z), Number(w)]); }
-  static fromPoint(p = {}) { return new this(val(p.x), val(p.y), val(p.z), val(p.w, 1)); }
-  matrixTransform(m = {}) { return DOMMatrixReadOnly.fromMatrix(m).transformPoint(this); }
+  static fromPoint(p = {}) { return pointFrom(DOMPointReadOnly, p, 'fromPoint'); }
+  matrixTransform(m = {}) { if (!pointData.has(this)) throw new TypeError('Illegal invocation'); return DOMMatrixReadOnly.fromMatrix(m).transformPoint(this); }
   toJSON() { const [x, y, z, w] = pointData.get(this); return { x, y, z, w }; }
 }
 numeric(DOMPointReadOnly, pointData, ['x', 'y', 'z', 'w'], false);
 expose('DOMPointReadOnly', DOMPointReadOnly);
-class DOMPoint extends DOMPointReadOnly {}
+class DOMPoint extends DOMPointReadOnly { static fromPoint(p = {}) { return pointFrom(DOMPoint, p, 'fromPoint'); } }
 numeric(DOMPoint, pointData, ['x', 'y', 'z', 'w'], true);
 expose('DOMPoint', DOMPoint, { alias: ['SVGPoint'] });
 const quadData = new WeakMap();
 class DOMQuad {
-  constructor(...p) { quadData.set(this, [0, 1, 2, 3].map((i) => DOMPoint.fromPoint(p[i]))); }
+  constructor(p1 = {}, p2 = {}, p3 = {}, p4 = {}) { quadData.set(this, [p1, p2, p3, p4].map((p) => pointFrom(DOMPoint, p, 'constructor'))); }
   static fromRect({ x = 0, y = 0, width = 0, height = 0 } = {}) { return new DOMQuad({ x, y }, { x: x + width, y }, { x: x + width, y: y + height }, { x, y: y + height }); }
   static fromQuad({ p1, p2, p3, p4 } = {}) { return new DOMQuad(p1, p2, p3, p4); }
   get p1() { return quadData.get(this)[0]; } get p2() { return quadData.get(this)[1]; } get p3() { return quadData.get(this)[2]; } get p4() { return quadData.get(this)[3]; }
   getBounds() { const l = quadData.get(this), xs = l.map((p) => p.x), ys = l.map((p) => p.y), x = Math.min(...xs), y = Math.min(...ys); return new global.DOMRect(x, y, Math.max(...xs) - x, Math.max(...ys) - y); }
-  toJSON() { return { p1: this.p1, p2: this.p2, p3: this.p3, p4: this.p4 }; }
+  toJSON() { if (!quadData.has(this)) throw new TypeError('Illegal invocation'); return { p1: this.p1, p2: this.p2, p3: this.p3, p4: this.p4 }; }
 }
 expose('DOMQuad', DOMQuad);
 
@@ -48,10 +49,17 @@ function rotation(x, y, z, degrees) {
   const l = Math.hypot(x, y, z);
   if (!l) return IDENTITY;
   x /= l; y /= l; z /= l;
+  if (!x && !y) { const a = degrees * z * Math.PI / 180, s = Math.sin(a), c = Math.cos(a); return flat([c, s, -s, c, 0, 0]); }
   const a = degrees * Math.PI / 180, s = Math.sin(a), c = Math.cos(a), t = 1 - c;
   return [t * x * x + c, t * x * y + s * z, t * x * z - s * y, 0, t * x * y - s * z, t * y * y + c, t * y * z + s * x, 0, t * x * z + s * y, t * y * z - s * x, t * z * z + c, 0, 0, 0, 0, 1];
 }
 function inverse(m) {
+  // Those in the plane need no more than a division, which keeps them exact.
+  if (isFlat(m)) {
+    const [a, b, , , c, d] = m, e = m[12], f = m[13], k = a * d - b * c;
+    if (!k || !isFinite(k)) return null;
+    return flat([d / k, -b / k, -c / k, a / k, (c * f - d * e) / k, (b * e - a * f) / k].map((v) => v + 0));
+  }
   // Gauss-Jordan elimination with pivoting.
   const a = [0, 1, 2, 3].map((r) => [m[r], m[4 + r], m[8 + r], m[12 + r], ...[0, 1, 2, 3].map((c) => +(c === r))]);
   for (let c = 0; c < 4; c++) {
@@ -72,11 +80,12 @@ const NAMES16 = ['m11', 'm12', 'm13', 'm14', 'm21', 'm22', 'm23', 'm24', 'm31', 
 const FLAT = { a: 0, b: 1, c: 4, d: 5, e: 12, f: 13 };
 function matrixFrom(v) {
   if (v === undefined) return [IDENTITY.slice(), true];
-  if (typeof v === 'string' || typeof v === 'object' && v !== null && !v[Symbol.iterator] && has(v, 'toString')) {
-    if (`${v}`.trim() === '') return [IDENTITY.slice(), true];
+  if (v === null || typeof v !== 'object' && !callable(v) || !v[Symbol.iterator]) {
+    if (!isWindow()) throw new TypeError("Failed to construct 'DOMMatrix': String arguments are not supported in workers.");
+    if (`${v}` === '') return [IDENTITY.slice(), true];
     const l = N.parseTransform(`${v}`);
     if (!l) throw error('SyntaxError', `Failed to construct 'DOMMatrix': Failed to parse '${v}'.`);
-    return l.length === 6 ? [flat(l), true] : [l, false];
+    return l.length === 6 ? [flat(l), !/3d\(|(translate|scale)z\(|rotate[xy]\(|perspective\(/i.test(`${v}`)] : [l, false];
   }
   const l = [...v].map(Number);
   if (l.length === 6) return [flat(l), true];
@@ -90,19 +99,24 @@ function matrixLike(o = {}) {
   NAMES16.forEach((n, i) => { if (o[n] !== undefined) m[i] = Number(o[n]); });
   for (const k in FLAT) if (o[k] !== undefined) {
     const n = NAMES16[FLAT[k]];
-    if (o[n] !== undefined && Number(o[n]) !== Number(o[k])) throw new TypeError(`Failed to read the '${n}' property: The '${k}' property should equal the '${n}' property.`);
+    if (o[n] !== undefined && !Object.is(Number(o[n]) + 0, Number(o[k]) + 0)) throw new TypeError(`Failed to read the '${n}' property: The '${k}' property should equal the '${n}' property.`);
     m[FLAT[k]] = Number(o[k]);
   }
   const f = isFlat(m);
   if (o.is2D === true && !f) throw new TypeError("Failed to execute 'fromMatrix': The is2D member is set to true but the input matrix is a 3d matrix.");
-  return [m, o.is2D ?? f];
+  return [m, o.is2D === undefined ? f : !!o.is2D];
 }
 const newMatrix = (m, f) => { const o = new DOMMatrix(); matrixData.set(o, { m, flat: f }); return o; };
+const matrixOfClass = (cls, [m, f]) => { const r = new cls(); matrixData.set(r, { m, flat: f }); return r; };
+const matrixOfArray = (cls, kind, a) => {
+  if (!(a instanceof global[kind])) throw new TypeError(`Failed to execute 'from${kind}' on '${cls.name}': parameter 1 is not of type '${kind}'.`);
+  return new cls(a);
+};
 class DOMMatrixReadOnly {
   constructor(v = undefined) { const [m, f] = matrixFrom(v); matrixData.set(this, { m, flat: f }); }
-  static fromMatrix(o = {}) { const [m, f] = matrixLike(o), r = new this(); matrixData.set(r, { m, flat: f }); return r; }
-  static fromFloat32Array(a) { return new this(a); }
-  static fromFloat64Array(a) { return new this(a); }
+  static fromMatrix(o = {}) { return matrixOfClass(DOMMatrixReadOnly, matrixLike(o)); }
+  static fromFloat32Array(a) { return matrixOfArray(DOMMatrixReadOnly, 'Float32Array', a); }
+  static fromFloat64Array(a) { return matrixOfArray(DOMMatrixReadOnly, 'Float64Array', a); }
   get is2D() { return matrixData.get(this).flat; }
   get isIdentity() { return matrixData.get(this).m.every((v, i) => v === IDENTITY[i]); }
   #apply(m, f = true) { const d = matrixData.get(this); return newMatrix(product(d.m, m), d.flat && f); }
@@ -137,7 +151,7 @@ class DOMMatrixReadOnly {
     if (!m.every(isFinite)) throw error('InvalidStateError', "Failed to execute 'toString' on 'DOMMatrixReadOnly': DOMMatrix cannot be serialized with NaN or Infinity values.");
     return f ? `matrix(${Object.values(FLAT).map((i) => m[i]).join(', ')})` : `matrix3d(${m.join(', ')})`;
   }
-  toJSON() { const o = {}; for (const k of [...Object.keys(FLAT), ...NAMES16, 'is2D', 'isIdentity']) o[k] = this[k]; return o; }
+  toJSON() { if (!matrixData.has(this)) throw new TypeError('Illegal invocation'); const o = {}; for (const k of [...Object.keys(FLAT), ...NAMES16, 'is2D', 'isIdentity']) o[k] = this[k]; return o; }
 }
 const parts = (o) => { const d = matrixData.get(o); return [d.m, d.flat]; };
 {
@@ -145,7 +159,7 @@ const parts = (o) => { const d = matrixData.get(o); return [d.m, d.flat]; };
     const o = {};
     const add = (n, i) => Object.defineProperty(o, n, {
       get() { const d = matrixData.get(this); if (!d) throw new TypeError('Illegal invocation'); return d.m[i]; },
-      set: writable ? function (v) { const d = matrixData.get(this); d.m[i] = Number(v); if (!(n in FLAT) && ![0, 1, 4, 5, 12, 13].includes(i) && d.m[i] !== IDENTITY[i]) d.flat = false; watched.get(this)?.(this); } : undefined, enumerable: true, configurable: true,
+      set: writable ? function (v) { const d = matrixData.get(this); if (!d) throw new TypeError('Illegal invocation'); d.m[i] = Number(v); if (!(n in FLAT) && ![0, 1, 4, 5, 12, 13].includes(i) && d.m[i] !== IDENTITY[i]) d.flat = false; watched.get(this)?.(this); } : undefined, enumerable: true, configurable: true,
     });
     NAMES16.forEach(add);
     for (const k in FLAT) add(k, FLAT[k]);
@@ -160,8 +174,12 @@ const parts = (o) => { const d = matrixData.get(o); return [d.m, d.flat]; };
   }
   self.preMultiplySelf = function preMultiplySelf(o = {}) { const [a, f] = matrixLike(o), d = matrixData.get(this); d.m = product(a, d.m); d.flat &&= f; return this; };
   self.invertSelf = function invertSelf() { matrixData.set(this, matrixData.get(this.inverse())); return this; };
-  self.setMatrixValue = function setMatrixValue(s) { const [m, f] = matrixFrom(`${s}`); matrixData.set(this, { m, flat: f }); return this; };
-  const make = class DOMMatrix extends DOMMatrixReadOnly {};
+  self.setMatrixValue = function setMatrixValue(s) { if (!matrixData.has(this)) throw new TypeError('Illegal invocation'); need(arguments, 1, 'setMatrixValue', 'DOMMatrix'); const [m, f] = matrixFrom(`${s}`); matrixData.set(this, { m, flat: f }); return this; };
+  const make = class DOMMatrix extends DOMMatrixReadOnly {
+    static fromMatrix(o = {}) { return matrixOfClass(make, matrixLike(o)); }
+    static fromFloat32Array(a) { return matrixOfArray(make, 'Float32Array', a); }
+    static fromFloat64Array(a) { return matrixOfArray(make, 'Float64Array', a); }
+  };
   extend(make.prototype, self);
   var DOMMatrix = make;
 }
@@ -367,14 +385,16 @@ extend(global, {
 });
 
 copies('ImageData', (v) => v instanceof ImageData, (i, put) => { const [d, w, h] = imageBytes(i); put(d); put(w); put(h); }, (get) => { const d = get(), w = get(); get(); return new ImageData(d, w); });
+/** The getters of a class as they are before a page changes them. */
+const readers = (cls, keys) => keys.map((k) => Object.getOwnPropertyDescriptor(cls.prototype, k).get);
 for (const [n, keys] of [['DOMPoint', ['x', 'y', 'z', 'w']], ['DOMRect', ['x', 'y', 'width', 'height']]]) for (const name of [n, `${n}ReadOnly`]) {
-  const cls = global[name];
-  copies(name, (v) => v instanceof cls && Object.getPrototypeOf(v) === cls.prototype, (p, put) => { for (const k of keys) put(p[k]); }, (get) => new cls(...keys.map(get)));
+  const cls = global[name], read = readers(global[`${n}ReadOnly`], keys);
+  copies(name, (v) => v instanceof cls && Object.getPrototypeOf(v) === cls.prototype, (p, put) => { for (const f of read) put(Reflect.apply(f, p, [])); }, (get) => new cls(...keys.map(get)));
 }
-copies('DOMQuad', (v) => v instanceof DOMQuad, (q, put) => { for (const k of ['p1', 'p2', 'p3', 'p4']) put(q[k]); }, (get) => new DOMQuad(get(), get(), get(), get()));
+copies('DOMQuad', (v) => v instanceof DOMQuad, (q, put) => { for (const p of quadData.get(q)) put(p); }, (get) => new DOMQuad(get(), get(), get(), get()));
 for (const name of ['DOMMatrixReadOnly', 'DOMMatrix']) {
   const cls = global[name];
-  copies(name, (v) => v instanceof cls && Object.getPrototypeOf(v) === cls.prototype, (m, put) => { put(m.is2D); put(m.toFloat64Array()); },
+  copies(name, (v) => v instanceof cls && Object.getPrototypeOf(v) === cls.prototype, (o, put) => { const { m, flat: f } = matrixData.get(o); put(f); put(new global.Float64Array(m)); },
     (get) => { const flat = get(), m = [...get()]; return new cls(flat ? [m[0], m[1], m[4], m[5], m[12], m[13]] : m); });
 }
 {

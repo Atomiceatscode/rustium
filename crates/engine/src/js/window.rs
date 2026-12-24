@@ -109,7 +109,7 @@ pub(crate) fn next_wake(core: &Core) -> Option<Instant> {
     }
     let refits = core.refitted && !core.choosing.is_empty();
     let frame = (refits || !t.frames.is_empty() || (t.watching && t.seen != core.generation)).then_some(t.last_frame + FRAME);
-    let glide = (!core.glides.is_empty()).then_some(core.motion.now + FRAME);
+    let glide = core.is_moving().then_some(core.motion.now + FRAME);
     let frame = [frame, glide, super::motion::wake(core)].into_iter().flatten().reduce(f64::min);
     let timer = t.list.iter().map(|t| t.due).reduce(f64::min);
     let due = match (frame, timer) {
@@ -123,7 +123,7 @@ pub(crate) fn next_wake(core: &Core) -> Option<Instant> {
 pub(crate) fn is_busy(core: &Core, within: f64) -> bool {
     let t = &core.js.timers;
     let soon = t.now() + within;
-    !core.tasks.is_empty() || !core.glides.is_empty() || core.motion.is_busy(within) || t.list.iter().any(|t| t.every.is_none() && t.due <= soon)
+    !core.tasks.is_empty() || core.is_moving() || core.motion.is_busy(within) || t.list.iter().any(|t| t.every.is_none() && t.due <= soon)
 }
 
 /// Marks the start of code that the event loop runs.

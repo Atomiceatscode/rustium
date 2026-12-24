@@ -461,6 +461,10 @@ impl Gradient {
                 "linear"
             }
             Line::Radial { circle, extent, center } => {
+                let size = |l: &Lp| match l {
+                    Lp::Linear { px, pct } => lp(&Lp::Linear { px: if *pct == 0.0 { px.max(0.0) } else { *px }, pct: if *px == 0.0 { pct.max(0.0) } else { *pct } }),
+                    l => lp(l),
+                };
                 if *circle && !matches!(extent, Extent::Size(..)) {
                     head.push("circle".into());
                 }
@@ -469,8 +473,8 @@ impl Gradient {
                     Extent::ClosestCorner => head.push("closest-corner".into()),
                     Extent::FarthestSide => head.push("farthest-side".into()),
                     Extent::FarthestCorner => {}
-                    Extent::Size(x, _) if *circle => head.push(lp(x)),
-                    Extent::Size(x, y) => head.push(format!("{} {}", lp(x), lp(y))),
+                    Extent::Size(x, _) if *circle => head.push(size(x)),
+                    Extent::Size(x, y) => head.push(format!("{} {}", size(x), size(y))),
                 }
                 head.extend(at(center));
                 "radial"

@@ -39,6 +39,8 @@ function extend(target, members) {
   for (const k of Reflect.ownKeys(members)) {
     const d = Object.getOwnPropertyDescriptor(members, k);
     d.enumerable = typeof k === 'string';
+    // Accessors that were made for a computed name do not know it yet.
+    for (const w of ['get', 'set']) if ((d[w]?.name === w || d[w]?.name === '') && typeof k === 'string') Object.defineProperty(d[w], 'name', { value: `${w} ${k}`, configurable: true });
     d.configurable = true;
     Object.defineProperty(target, k, d);
   }

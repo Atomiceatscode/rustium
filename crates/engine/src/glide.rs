@@ -47,7 +47,7 @@ fn ease(t: f32) -> f32 {
 }
 
 impl Core {
-    fn scrolled_to(&self, at: Option<NodeId>) -> (f32, f32) {
+    pub(crate) fn scrolled_to(&self, at: Option<NodeId>) -> (f32, f32) {
         match at {
             Some(n) => self.scroll.elements.get(&n).copied().unwrap_or_default(),
             None => self.scroll.page,
@@ -73,9 +73,25 @@ impl Core {
         }
     }
 
-    /// Scrolls to a place that is known to exist. Returns what will be in
-    /// `Glides::done` once it is there, if that takes a while.
-    pub(crate) fn move_to(&mut self, at: Option<NodeId>, to: (f32, f32), pace: Pace) -> Option<u32> {
+    /// Whether anything is on its way or about to be.
+    pub(crate) fn is_moving(&self) -> bool {
+        !self.glides.is_empty() || !self.snaps.loose.is_empty()
+    }
+
+    /// Scrolls to a place that is known to exist, or to where something comes
+    /// to rest near it. `by` says that this is meant as a direction. Returns
+    /// what will be in `Glides::done` once it is there, if that takes a while.
+    pub(crate) fn move_to(&mut self, at: Option<NodeId>, to: (f32, f32), pace: Pace, by: bool) -> Option<u32> {
+        let to = self.rest_at(at, to, by);
+        self.snaps.loose.remove(&at);
+        self.snaps.moved.insert(at);
+        let id = self.put(at, to, pace);
+        if id.is_some() { self.foretell(at, to) } else { self.rested(at) }
+        id
+    }
+
+    /// Scrolls to exactly this place.
+    pub(crate) fn put(&mut self, at: Option<NodeId>, to: (f32, f32), pace: Pace) -> Option<u32> {
         let from = self.scrolled_to(at);
         let smooth = self.is_smooth(at, pace);
         if let Some(g) = self.glides.list.get(&at).filter(|g| smooth && g.to == to) {
@@ -109,6 +125,7 @@ impl Core {
 
     /// Goes on with what is on its way.
     pub(crate) fn step_glides(&mut self, now: f64) {
+        self.catch_loose(now);
         let mut all: Vec<_> = self.glides.list.keys().copied().collect();
         all.sort();
         for at in all {
@@ -119,6 +136,13 @@ impl Core {
             if t >= 1.0 {
                 self.glides.list.remove(&at);
                 self.glides.done.push((id, false));
+            }
+            if t >= 1.0 {
+                match at {
+                    Some(n) => drop(self.scroll.elements.insert(n, place)),
+                    None => self.scroll.page = place,
+                }
+                self.rested(at);
             }
             if t > 0.0 {
                 self.set_scroll(at, place, t >= 1.0);

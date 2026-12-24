@@ -471,7 +471,7 @@ impl Builder<'_> {
             return;
         }
         // It represents nothing at all.
-        if e.is_html("embed") && !e.state.framed && e.current_src.is_none() {
+        if e.is_html("embed") && !e.state.framed && e.current_src.is_none() && ["src", "type"].iter().all(|a| self.doc.attr(n, a).is_none()) {
             self.leave(depth);
             return;
         }
@@ -519,9 +519,9 @@ impl Builder<'_> {
             }
         }
         if control.is_none() && !skips {
-            if style.display == Display::ListItem {
+            if style.is_list_item() {
                 marker = self.marker(Some(n), &style);
-                if style.text.list_style_inside {
+                if style.text.list_style_inside || style.display == Display::Inline {
                     marker = marker.and_then(|m| self.inside_marker(m, &mut kids));
                 }
             }
@@ -1068,7 +1068,7 @@ impl Builder<'_> {
         self.count(&style, depth);
         let mut kids = Vec::new();
         let mut marker = None;
-        if style.display == Display::ListItem {
+        if style.is_list_item() {
             if !style.counter_increment.iter().any(|c| &*c.0 == "list-item") {
                 self.change_counter("list-item".into(), 1, true, depth);
             }
@@ -1198,7 +1198,7 @@ impl Builder<'_> {
             let start = int(n, "start").filter(|_| ordered).unwrap_or_else(|| if step < 0 { items() } else { 1 });
             start.saturating_sub(step)
         });
-        let item = s.display == Display::ListItem;
+        let item = s.is_list_item();
         let parent = self.doc.parent(n).filter(|_| item);
         let step = if parent.is_some_and(backwards) { -1 } else { 1 };
         let value = int(n, "value").filter(|_| self.doc.is_html(n, "li"));

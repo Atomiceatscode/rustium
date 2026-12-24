@@ -205,6 +205,10 @@ fn copy(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> Option<bool
     }
     if name == "display" {
         dst.legacy_box = src.legacy_box;
+        dst.also_item = src.also_item;
+    }
+    if name == "color-scheme" {
+        dst.set_raw("color-scheme", src.raw("color-scheme").cloned());
     }
     if matches!(name, "white-space-collapse" | "text-wrap-mode") {
         let (own, other) = (dst.text.white_space.parts(), src.text.white_space.parts());
@@ -377,6 +381,8 @@ fn apply_wide_keyword(s: &mut ComputedStyle, name: &str, kw: &str, ctx: &ApplyCo
     let Some(inherits) = copy(s, &initial, name) else { return crate::raw::apply_wide(s, name, kw, ctx) };
     if kw == "inherit" || (kw != "initial" && inherits) {
         copy(s, ctx.parent, name);
+    } else if name == "color" && s.text.dark {
+        s.text_mut().color = crate::values::Color::WHITE;
     }
     Some(())
 }
@@ -612,7 +618,27 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
         // ---- positioning and formatting -----------------------------------
         "display" => {
             let legacy = matches!(value, [Token::Ident(k)] if k.to_ascii_lowercase().contains("-box"));
-            set!(s.display, display(c)?)?;
+            // What is a list item besides something else is only known from the words.
+            let words: Vec<&Token> = value.iter().filter(|t| **t != Token::Whitespace).collect();
+            let is = |w: &str| words.iter().any(|t| t.is_ident(w));
+            let also = words.len() > 1 && is("list-item");
+            let of = if also {
+                let known = words.iter().all(|t| ["list-item", "block", "inline", "flow", "flow-root"].iter().any(|w| t.is_ident(w)));
+                if !known || is("block") && is("inline") || is("flow") && is("flow-root") || (1..words.len()).any(|i| words[..i].contains(&words[i])) {
+                    return None;
+                }
+                while c.bump().is_some() {}
+                match (is("inline"), is("flow-root")) {
+                    (true, true) => Display::InlineBlock,
+                    (true, false) => Display::Inline,
+                    (false, true) => Display::FlowRoot,
+                    _ => Display::ListItem,
+                }
+            } else {
+                display(c)?
+            };
+            set!(s.display, of)?;
+            s.also_item = also && of != Display::ListItem;
             s.legacy_box = legacy;
             Some(())
         }
@@ -1176,6 +1202,7 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
                 has.1 |= i == "dark";
             }
             s.text_mut().dark = has.1 && (ctx.viewport.dark || !has.0);
+            s.set_raw("color-scheme", Some(crate::grammar::arrange(name, value)?.into_owned().into()).filter(|_| !matches!(value, [t] if t.is_ident("normal"))));
             Some(())
         }
 
@@ -1520,7 +1547,8 @@ fn display(c: &mut Cur) -> Option<Display> {
     // Two-keyword syntax: `<outside> <inside>`.
     let key = match (first.as_str(), second.as_deref()) {
         (a, None) => a.to_string(),
-        ("block", Some("flow")) => "block".into(),
+        ("block", Some("flow" | "math")) | ("math", Some("block")) => "block".into(),
+        ("inline", Some("math")) | ("math", Some("inline")) => "inline".into(),
         ("block", Some("ruby")) | ("ruby", Some("block")) => return Some(Display::BlockRuby),
         ("inline", Some("ruby")) | ("ruby", Some("inline")) => return Some(Display::Ruby),
         ("block", Some(x)) | (x, Some("block")) => x.to_string(),

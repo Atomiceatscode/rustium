@@ -635,7 +635,7 @@ fn open_window(vm: &mut Vm, opened: bool, name: String, size: Option<(f32, f32)>
     within(vm, r, |vm| {
         let core = core(vm);
         let (width, height) = size.unwrap_or((viewport.width, viewport.height));
-        core.set_viewport(Viewport { width, height, ..viewport });
+        core.set_viewport(Viewport { width, height, screen: viewport.device(), ..viewport });
         if !opened {
             core.origin = core.env.opaque_origin();
         }
@@ -1449,6 +1449,7 @@ fn show_new(vm: &mut Vm, ctx: u32, load: Option<LoadId>, url: &Url, html: &Marku
     if let Some(b) = core_of(vm, old).filter(|_| !first) {
         viewport = b.viewport();
     } else {
+        viewport.screen = viewport.device();
         (viewport.width, viewport.height) = (300.0, 150.0);
     }
     let load = load.unwrap_or_else(|| outer.env.new_load());
@@ -2042,14 +2043,20 @@ fn fit(vm: &mut Vm, ctx: u32) {
     let size = within(vm, outer, |vm| {
         let core = core(vm);
         core.update();
-        core.content_size(n)
+        let own = core.styles.get(n).filter(|s| s.text.dark || s.raw("color-scheme").is_some_and(|t| !t.iter().any(|t| t.is_ident("normal"))));
+        let dark = own.map_or(core.viewport().dark, |s| s.text.dark);
+        core.content_size(n).map(|s| (s, dark))
     });
-    let Some((w, h)) = size else { return };
+    let Some(((w, h), dark)) = size else { return };
     within(vm, realm, |vm| {
         let core = core(vm);
         let v = core.viewport();
+        if v.dark != dark {
+            core.set_viewport(Viewport { dark, ..v });
+        }
+        let v = core.viewport();
         if (v.width, v.height) != (w, h) {
-            core.set_viewport(Viewport { width: w, height: h, ..v });
+            core.set_viewport(Viewport { width: w, height: h, screen: v.device(), ..v });
             if core.js.scripts.is_complete() {
                 core.tasks.push_back(Task::Event { target: None, kind: "resize", bubbles: false });
             }

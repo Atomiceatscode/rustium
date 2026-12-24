@@ -938,7 +938,7 @@ impl Stylist {
                     tree.pseudo.insert((n, p), ps);
                 }
             }
-            if style.display == Display::ListItem {
+            if style.is_list_item() {
                 let ps = self.compute(
                     doc,
                     n,
@@ -960,9 +960,7 @@ impl Stylist {
             if given(&letter) {
                 let l = Rc::make_mut(&mut letter);
                 l.position = Position::Static;
-                if !l.is_floating() {
-                    l.display = Display::Inline;
-                }
+                l.display = if l.is_floating() { Display::Block } else { Display::Inline };
                 tree.pseudo.insert((n, PseudoElement::FirstLetter), letter);
             }
             let line = if block { part(PseudoElement::FirstLine, None) } else { NONE.with(Rc::clone) };
@@ -1679,16 +1677,21 @@ fn adjust(s: &mut ComputedStyle, parent: &ComputedStyle, is_root: bool) {
     let in_flex_or_grid = matches!(
         parent.display,
         Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
-    );
+    ) || parent.display == Display::Contents && parent.item;
     if s.is_out_of_flow() {
         s.float = Float::None;
     }
-    if in_flex_or_grid && !is_root {
-        s.float = Float::None;
+    if is_root && s.display == Display::Contents {
+        s.display = Display::Block;
     }
     if is_root || s.is_floating() || s.is_out_of_flow() || in_flex_or_grid {
         s.static_inline = s.is_out_of_flow() && s.display.is_inline_level();
-        s.display = s.display.blockified();
+        s.display = match s.display {
+            Display::Inline if s.also_item => Display::ListItem,
+            Display::InlineBlock if s.also_item => Display::FlowRoot,
+            d => d.blockified(),
+        };
+        s.also_item &= s.display == Display::FlowRoot;
         s.item = in_flex_or_grid && !is_root && !s.is_out_of_flow();
     } else if matches!(parent.display, Display::Ruby | Display::BlockRuby | Display::RubyText) {
         s.display = s.display.inlinified();

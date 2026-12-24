@@ -524,7 +524,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let (name, body) = (text(vm, args, 0)?, text(vm, args, 1)?);
             let Some(p) = rustium_css::register::rule_of(&name, &body) else { return Ok(Value::Null) };
             let initial = match &p.initial {
-                Some(v) => string(vm, cssom::token_text(v))?,
+                Some(v) => string(vm, cssom::custom_value(v))?,
                 None => Value::Null,
             };
             let l = vec![string(vm, &*p.name)?, string(vm, &*p.syntax)?, Value::Bool(p.inherits()), initial];
@@ -664,7 +664,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         }),
         M::Fn("mediaText", 1, |vm, _, args| {
             let t = rustium_css::tokenizer::tokenize(&text(vm, args, 0)?);
-            string(vm, cssom::serialize("", &t))
+            string(vm, rustium_css::media::text(&t))
         }),
         // The text of a selector, nested in nothing (0), in `@scope` (1) or in
         // a style rule (2), below the given `@namespace` rules. Nothing if it

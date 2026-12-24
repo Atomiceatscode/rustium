@@ -14,11 +14,19 @@ pub struct Viewport {
     pub dark: bool,
     /// The sizes that `cqw` and `cqh` refer to instead.
     pub container: (Option<f32>, Option<f32>),
+    /// The size of the screen. Nothing means that of the viewport.
+    pub screen: (f32, f32),
+}
+
+impl Viewport {
+    pub fn device(&self) -> (f32, f32) {
+        if self.screen.0 > 0.0 { self.screen } else { (self.width, self.height) }
+    }
 }
 
 impl Default for Viewport {
     fn default() -> Self {
-        Self { width: 1280.0, height: 720.0, scale: 1.0, dark: false, container: (None, None) }
+        Self { width: 1280.0, height: 720.0, scale: 1.0, dark: false, container: (None, None), screen: (0.0, 0.0) }
     }
 }
 
@@ -26,6 +34,74 @@ impl Default for Viewport {
 pub fn matches(query: &[Token], vp: &Viewport) -> bool {
     let q = trim(query);
     q.is_empty() || selector::split_commas(q).into_iter().any(|q| media_query(trim(q), vp).unwrap_or(false))
+}
+
+/// The canonical text of a media query list.
+pub fn text(query: &[Token]) -> String {
+    let q = trim(query);
+    if q.is_empty() {
+        return String::new();
+    }
+    let one = |q: &[Token]| {
+        let q = trim(q);
+        if media_query(q, &Viewport::default()).is_none() {
+            return "not all".to_string();
+        }
+        query_text(q)
+    };
+    selector::split_commas(q).into_iter().map(one).collect::<Vec<_>>().join(", ")
+}
+fn query_text(q: &[Token]) -> String {
+    // Stands for slashes that are no division.
+    const SLASH: &str = "\u{2}";
+    let mut out: Vec<Token> = Vec::with_capacity(q.len() + 4);
+    let mut open: Vec<Token> = Vec::new();
+    let mut i = 0;
+    while i < q.len() {
+        let t = &q[i];
+        i += 1;
+        if let Some(c) = t.closer() {
+            open.push(c);
+            // Only plain parentheses have features in them.
+        } else if open.last() == Some(t) {
+            open.pop();
+            while out.last() == Some(&Token::Whitespace) {
+                out.pop();
+            }
+        }
+        let compares = |t: &Token| matches!(t, Token::Delim('<' | '>' | '='));
+        match t {
+            Token::Whitespace if matches!(out.last(), None | Some(Token::OpenParen | Token::Function(_) | Token::Whitespace)) => {}
+            Token::Colon => {
+                while out.last() == Some(&Token::Whitespace) {
+                    out.pop();
+                }
+                out.extend([Token::Colon, Token::Whitespace]);
+            }
+            Token::Delim('/') if out.iter().rev().find(|t| **t != Token::Whitespace).is_some_and(|t| matches!(t, Token::Ident(_))) => {
+                out.push(Token::Ident(SLASH.into()));
+            }
+            t if compares(t) => {
+                if out.last() != Some(&Token::Whitespace) {
+                    out.push(Token::Whitespace);
+                }
+                out.push(t.clone());
+                if q.get(i) == Some(&Token::Delim('=')) {
+                    out.push(Token::Delim('='));
+                    i += 1;
+                }
+                out.push(Token::Whitespace);
+            }
+            Token::Ident(n) => out.push(Token::Ident(crate::cssom::escape(n).into())),
+            t => out.push(t.clone()),
+        }
+    }
+    while out.last() == Some(&Token::Whitespace) {
+        out.pop();
+    }
+    open.reverse();
+    out.extend(open);
+    crate::cssom::serialize("", &out).replace(SLASH, "/")
 }
 
 /// `None` where the query is not valid at all.
@@ -175,7 +251,7 @@ fn feature_function(name: &str, t: &[Token]) -> bool {
             "media" | "supports" | "layer" | "import" | "container" | "font-face" | "keyframes" | "namespace" | "page"
         ),
         ("font-format", [Token::Ident(f)]) => ["woff", "woff2", "truetype", "opentype"].iter().any(|k| f.eq_ignore_ascii_case(k)),
-        ("named-feature", [Token::Ident(f)]) => f.eq_ignore_ascii_case("anchor-position-follows-transforms"),
+        ("named-feature", [Token::Ident(f)]) => ["anchor-position-follows-transforms", "single-axis-scroll-container"].iter().any(|k| f.eq_ignore_ascii_case(k)),
         ("font-tech", [Token::Ident(f)]) => ["features-opentype", "variations", "color-colrv0", "color-colrv1"].iter().any(|k| f.eq_ignore_ascii_case(k)),
         _ => false,
     }
@@ -210,9 +286,12 @@ pub fn supports(t: &[Token]) -> bool {
 
 fn feature_value(name: &str, vp: &Viewport) -> Option<f32> {
     Some(match name {
-        "width" | "device-width" => vp.width,
-        "height" | "device-height" => vp.height,
-        "aspect-ratio" | "device-aspect-ratio" => vp.width / vp.height,
+        "width" => vp.width,
+        "height" => vp.height,
+        "aspect-ratio" => vp.width / vp.height,
+        "device-width" => vp.device().0,
+        "device-height" => vp.device().1,
+        "device-aspect-ratio" => vp.device().0 / vp.device().1,
         "resolution" | "device-pixel-ratio" | "-webkit-device-pixel-ratio" => vp.scale,
         "color" => 8.0,
         "monochrome" | "grid" | "color-index" => 0.0,
@@ -234,6 +313,10 @@ fn numeric(t: &[Token], vp: &Viewport) -> Option<f32> {
         // A ratio such as `16 / 9`.
         t => {
             let i = t.iter().position(|t| *t == Token::Delim('/'))?;
+            let below_zero = |t: &[Token]| matches!(trim(t), [Token::Number(n)] if *n < 0.0);
+            if below_zero(&t[..i]) || below_zero(&t[i + 1..]) {
+                return None;
+            }
             Some(numeric(&t[..i], vp)? / numeric(&t[i + 1..], vp)?)
         }
     }
@@ -245,6 +328,16 @@ fn media_feature(t: &[Token], vp: &Viewport) -> Option<bool> {
         let [Token::Ident(name)] = trim(&t[..i]) else { return None };
         let name = name.to_ascii_lowercase();
         let value = trim(&t[i + 1..]);
+        let base = name.trim_start_matches("-webkit-").trim_start_matches("min-").trim_start_matches("max-");
+        let odd = match base {
+            "grid" => name != "grid" || !matches!(value, [Token::Number(n)] if *n == 0.0 || *n == 1.0),
+            "color" | "monochrome" | "color-index" => value.contains(&Token::Delim('/')),
+            "resolution" => matches!(value, [Token::Dimension(n, _)] if *n < 0.0),
+            _ => false,
+        };
+        if odd {
+            return None;
+        }
         if let Some(f) = name.strip_prefix("min-").or_else(|| name.strip_prefix("-webkit-min-")) {
             return Some(feature_value(f, vp)? >= numeric(value, vp)?);
         }
@@ -262,30 +355,38 @@ fn media_feature(t: &[Token], vp: &Viewport) -> Option<bool> {
         if let Some(v) = feature_value(&name, vp) {
             return Some(v != 0.0);
         }
-        let known = ["prefers-color-scheme", "prefers-reduced-motion", "prefers-reduced-transparency", "prefers-contrast", "prefers-reduced-data"];
-        let known = known.contains(&&*name) || matches!(&*name, "orientation" | "display-mode" | "update" | "forced-colors" | "inverted-colors" | "color-gamut" | "overflow-block" | "overflow-inline");
-        let yes = matches!(name.as_str(), "hover" | "any-hover" | "pointer" | "any-pointer" | "scripting");
-        return (yes || known).then_some(yes);
+        let (have, _) = keywords_of(&name, vp)?;
+        return Some(!matches!(have, "none" | "no-preference" | ""));
     }
     range_feature(t, vp)
 }
 
-fn keyword_feature(name: &str, v: &str, vp: &Viewport) -> Option<bool> {
+/// What a feature with keywords is, and all that it could be.
+fn keywords_of(name: &str, vp: &Viewport) -> Option<(&'static str, &'static [&'static str])> {
     Some(match name {
-        "orientation" => v == if vp.width > vp.height { "landscape" } else { "portrait" },
-        "prefers-color-scheme" => v == if vp.dark { "dark" } else { "light" },
-        "prefers-reduced-motion" | "prefers-reduced-transparency" | "prefers-contrast" | "prefers-reduced-data" => {
-            v == "no-preference"
-        }
-        "hover" | "any-hover" => v == "hover",
-        "pointer" | "any-pointer" => v == "fine",
-        "display-mode" => v == "browser",
-        "update" => v == "fast",
-        "scripting" | "forced-colors" | "inverted-colors" => v == "none",
-        "color-gamut" => v == "srgb",
-        "overflow-block" | "overflow-inline" => v == "scroll",
+        "orientation" => (if vp.width > vp.height { "landscape" } else { "portrait" }, &["landscape", "portrait"]),
+        "prefers-color-scheme" => (if vp.dark { "dark" } else { "light" }, &["light", "dark"]),
+        "prefers-reduced-motion" | "prefers-reduced-transparency" | "prefers-reduced-data" => ("no-preference", &["no-preference", "reduce"]),
+        "prefers-contrast" => ("no-preference", &["no-preference", "more", "less", "custom"]),
+        "hover" | "any-hover" => ("hover", &["none", "hover"]),
+        "pointer" | "any-pointer" => ("fine", &["none", "coarse", "fine"]),
+        "display-mode" => ("browser", &["browser", "fullscreen", "standalone", "minimal-ui", "picture-in-picture", "window-controls-overlay"]),
+        // Something that only televisions have.
+        "scan" => ("", &["interlace", "progressive"]),
+        "update" => ("fast", &["none", "slow", "fast"]),
+        "scripting" => ("enabled", &["none", "initial-only", "enabled"]),
+        "forced-colors" => ("none", &["none", "active"]),
+        "inverted-colors" => ("none", &["none", "inverted"]),
+        "color-gamut" => ("srgb", &["srgb", "p3", "rec2020"]),
+        "overflow-block" => ("scroll", &["none", "scroll", "paged"]),
+        "overflow-inline" => ("scroll", &["none", "scroll"]),
+        "dynamic-range" | "video-dynamic-range" => ("standard", &["standard", "high"]),
         _ => return None,
     })
+}
+fn keyword_feature(name: &str, v: &str, vp: &Viewport) -> Option<bool> {
+    let (have, all) = keywords_of(name, vp)?;
+    all.contains(&v).then_some(have == v)
 }
 
 /// Range syntax: `width >= 600px`, `400px <= width < 700px`.

@@ -365,6 +365,10 @@ fn unicode_ranges(t: &[Token]) -> Option<Vec<(u32, u32)>> {
     let one = |t: &[Token]| {
         let [Token::Ident(r)] = trim(t) else { return None };
         let r = r.strip_prefix(['u', 'U'])?.strip_prefix('+')?;
+        // Whatever comes after a question mark is one too.
+        if r.contains(char::is_whitespace) && !r.contains("/*") || r.trim_start_matches(|c| c != '?').contains(|c| c != '?') {
+            return None;
+        }
         let (a, b) = match r.split_once('-') {
             _ if r.contains('?') => (hex(&r.replace('?', "0"))?, hex(&r.replace('?', "f"))?),
             Some((a, b)) => (hex(a)?, hex(b)?),

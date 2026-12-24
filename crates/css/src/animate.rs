@@ -98,19 +98,29 @@ impl Easing {
                 let least = if jump == Jump::None { 2.0 } else { 1.0 };
                 (parts.len() < 3 && n >= least).then_some(Easing::Steps(n as i32, jump))
             }
+            "linear" if parts.len() < 2 => None,
             "linear" => {
                 let mut points: Vec<(Option<f64>, f64)> = Vec::new();
                 for p in parts {
                     let mut c = Cur::new(p, Units::default());
-                    let (mut out, mut at) = (None, Vec::new());
+                    let (mut out, mut at, mut after) = (None, Vec::new(), false);
                     while !c.done() {
+                        // The places stand next to each other.
+                        let room = at.is_empty() || out.is_none() || !after;
                         if let Some(Token::Percentage(v)) = c.peek() {
                             c.bump();
                             c.eat(&Token::Whitespace);
                             at.push(*v as f64 / 100.0);
-                        } else if out.is_none() {
-                            out = Some(c.number()? as f64);
+                        } else if let Some(v) = c.clone().number().filter(|_| out.is_none()) {
+                            c.number()?;
+                            after = !at.is_empty();
+                            out = Some(if v.is_nan() { 0.0 } else { v as f64 });
+                            continue;
                         } else {
+                            let v = c.lp().filter(|l| l.has_pct() && l.resolve(0.0) == 0.0)?;
+                            at.push(v.resolve(1.0) as f64);
+                        }
+                        if !room {
                             return None;
                         }
                     }
@@ -256,14 +266,30 @@ fn long(v: f64) -> String {
     num(v as f32)
 }
 
+impl Easing {
+    /// The canonical text of what was written, if that is not the same.
+    pub(crate) fn specified(t: &[Token]) -> Option<String> {
+        let t = crate::parser::trim(t);
+        match t.first()? {
+            Token::Function(f) if &**f == "linear" => match Easing::parse(t)? {
+                Easing::Linear(p) => Some(points_text(&p)),
+                _ => None,
+            },
+            Token::Function(f) if &**f == "steps" => Easing::parse(t).map(|e| e.to_string()),
+            _ => None,
+        }
+    }
+}
+fn points_text(p: &[(f64, f64)]) -> String {
+    let l: Vec<String> = p.iter().map(|(a, b)| format!("{} {}%", long(*b), long(a * 100.0))).collect();
+    format!("linear({})", l.join(", "))
+}
+
 impl std::fmt::Display for Easing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Easing::Linear(p) if p[..] == [(0.0, 0.0), (1.0, 1.0)] => f.write_str("linear"),
-            Easing::Linear(p) => {
-                let l: Vec<String> = p.iter().map(|(a, b)| format!("{} {}%", long(*b), long(a * 100.0))).collect();
-                write!(f, "linear({})", l.join(", "))
-            }
+            Easing::Linear(p) => f.write_str(&points_text(p)),
             Easing::Bezier(b) => match NAMED.iter().find(|n| n.1 == *b) {
                 Some(n) => f.write_str(n.0),
                 None => write!(f, "cubic-bezier({})", b.map(long).join(", ")),
@@ -679,6 +705,24 @@ pub fn apply_layers(s: &mut ComputedStyle, layers: &[Layer], skip: &dyn Fn(&str)
     put_layers(s, layers, skip, apply, false);
 }
 
+/// The value on the way between two that cannot be mixed. What is shown at one end is shown all the way.
+fn nearer<'a>(a: &'a ComputedStyle, b: &'a ComputedStyle, name: &str, p: f64) -> &'a ComputedStyle {
+    use crate::style::Display;
+    if p > 0.0 && p < 1.0 {
+        let hidden = |s: &ComputedStyle| match name {
+            "display" => s.display == Display::None,
+            "content-visibility" => s.raw("content-visibility").is_some_and(|t| t.iter().any(|t| t.is_ident("hidden"))),
+            _ => false,
+        };
+        match (hidden(a), hidden(b)) {
+            (true, false) => return b,
+            (false, true) => return a,
+            _ => {}
+        }
+    }
+    if p < 0.5 { a } else { b }
+}
+
 fn put_layers(s: &mut ComputedStyle, layers: &[Layer], skip: &dyn Fn(&str) -> bool, apply: Apply, custom: bool) {
     for layer in layers {
         let p = layer.progress;
@@ -688,7 +732,7 @@ fn put_layers(s: &mut ComputedStyle, layers: &[Layer], skip: &dyn Fn(&str) -> bo
                     continue;
                 }
                 if !interpolate(s, property, from, to, p as f32) {
-                    let end = if p < 0.5 { from } else { to };
+                    let end = nearer(from, to, property, p);
                     assign(s, end, property);
                 }
                 continue;
@@ -763,7 +807,7 @@ fn put_layers(s: &mut ComputedStyle, layers: &[Layer], skip: &dyn Fn(&str) -> bo
             }
             let (va, vb) = (value(a), value(b));
             if local == 0.0 && !sizes_of_content(&va, &vb, name) || !interpolate(s, name, &va, &vb, local as f32) {
-                assign(s, if local < 0.5 { &va } else { &vb }, name);
+                assign(s, nearer(&va, &vb, name, local), name);
             }
         }
     }
@@ -1443,6 +1487,16 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
                     out.set_raw(i.name, v);
                 }
                 return some;
+            }
+            // Whole numbers stay whole, and those of lines positive.
+            if matches!(n, "orphans" | "widows" | "reading-order") {
+                let ([Token::Number(p)], [Token::Number(q)]) = (&p[..], &q[..]) else { return false };
+                let v = (p * x + q * y + 0.5001).floor();
+                out.set_raw(i.name, Some([Token::Number(if n == "reading-order" { v } else { v.max(1.0) })].into()));
+                return true;
+            }
+            if n == "overflow-clip-margin" {
+                return false;
             }
             let ends = |t: &[Token]| t.iter().any(|t| matches!(t, Token::Number(_) | Token::Percentage(_) | Token::Dimension(..)));
             if p.len() != q.len() || !ends(p) || !ends(q) {

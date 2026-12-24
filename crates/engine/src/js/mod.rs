@@ -39,7 +39,7 @@ pub(crate) use event::{field, fire_of, forget_listeners, fire, fire_simple, is_l
 pub(crate) use html::{is_blocked, is_focusable, labeled_control, select_index, selected_index, set_checked};
 pub(crate) use geometry::{scroll_into_view, scroll_rect_into_view, Align};
 pub(crate) use node::{byte_at, units};
-pub(crate) use geometry::client_rect;
+pub(crate) use geometry::{client_rect, sides_of};
 pub(crate) use window::{enter, fetched, go_to, is_busy, later, next_wake, socket_event, tick, Timers};
 pub(crate) use idb::idb_news;
 pub(crate) use media::{media_click, media_news, Media};
@@ -994,6 +994,15 @@ pub(crate) fn run_task(vm: &mut Vm, t: Task) {
         Task::Event { target, kind, bubbles } => {
             let target = target.map_or(Target::Window, Target::Node);
             fire_simple(vm, target, kind, bubbles, false);
+        }
+        Task::Snap { at, kind, block, inline } => {
+            if !is_listened(vm, kind) {
+                return;
+            }
+            let args = [Some(at), Some(block), Some(inline)].map(|n| n.flatten().map_or(Value::Null, |n| wrap(vm, n)));
+            let kind = vm.new_str(kind);
+            vm.keep(kind);
+            let _ = hosted(vm, "snapped", &[kind, args[0], args[1], args[2]]);
         }
         Task::Run(n, url, first) => frames::run_address(vm, n, &url, first),
         Task::Code(url) => drop(window::run_url(vm, &url)),

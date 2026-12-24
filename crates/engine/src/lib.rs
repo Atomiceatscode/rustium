@@ -23,6 +23,7 @@ mod popup;
 mod page;
 mod idb;
 mod pointed;
+mod snap;
 mod smil;
 mod smil_values;
 mod post;

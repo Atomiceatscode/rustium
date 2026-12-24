@@ -83,10 +83,12 @@ impl Core {
     pub fn scroll_by(&mut self, x: f32, y: f32, mut dx: f32, mut dy: f32) {
         for (n, r) in self.hit(x, y).scrollers.into_iter().rev() {
             let s = self.scroll.elements.entry(n).or_default();
+            let old = *s;
             let next = ((s.0 + dx).clamp(r.x0, r.x1), (s.1 + dy).clamp(r.y0, r.y1));
             if next != *s {
                 *s = next;
                 self.stop_glide(Some(n));
+                self.let_loose(Some(n), old);
                 self.scrolled(Some(n));
                 return;
             }
@@ -107,6 +109,9 @@ impl Core {
         }
         let (sx, sy) = self.scroll.page;
         self.scroll_to(sx + dx, sy + dy);
+        if self.scroll.page != (sx, sy) {
+            self.let_loose(None, (sx, sy));
+        }
     }
 
     /// Whether the pointer is on a scroll bar, which it then holds.
@@ -142,12 +147,14 @@ impl Core {
             None => {
                 let (x, y) = self.scroll.page;
                 if b.vertical { self.scroll_to(x, to) } else { self.scroll_to(to, y) }
+                self.let_loose(None, (x, y));
             }
             Some(n) => {
                 let p = self.scroll.elements.entry(n).or_default();
                 let next = if b.vertical { (p.0, to) } else { (to, p.1) };
                 if *p != next {
-                    *p = next;
+                    let old = std::mem::replace(p, next);
+                    self.let_loose(Some(n), old);
                     self.scrolled(Some(n));
                 }
             }

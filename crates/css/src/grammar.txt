@@ -21,7 +21,7 @@
 <conic-gradient>: [ [ in srgb , ]^ | [ <around> || <old-space> ] , ]? <old-turns> | [ [ in oklab , ]^ | [ <around> || <new-space> ] , ]? <new-turns>
 <contextual>: contextual | no-contextual
 <coord-box>: content-box | padding-box | border-box | fill-box | stroke-box | view-box
-<counter-style>: symbols() | <ident!none>
+<counter-style>: symbols( [ cyclic | symbolic^ | fixed ]? <string>+ ) | symbols( [ numeric | alphabetic ] <string> <string>+ ) | decimal | decimal-leading-zero | arabic-indic | bengali | cambodian | khmer | devanagari | gujarati | gurmukhi | kannada | lao | malayalam | mongolian | myanmar | oriya | persian | tamil | telugu | thai | tibetan | lower-alpha | lower-latin | upper-alpha | upper-latin | lower-greek | lower-roman | upper-roman | lower-armenian | upper-armenian | armenian | georgian | hebrew | ethiopic-numeric | cjk-decimal | hiragana | hiragana-iroha | katakana | katakana-iroha | cjk-earthly-branch | cjk-heavenly-stem | disc | circle | square | disclosure-open | disclosure-closed | japanese-informal | japanese-formal | korean-hangul-formal | korean-hanja-informal | korean-hanja-formal | simp-chinese-informal | simp-chinese-formal | trad-chinese-informal | trad-chinese-formal | cjk-ideographic | <ident!none>
 <counter>: counter( <ident!none> [ [ , decimal ]^ | , <counter-style> ]? ) | counters( <ident!none> , <string> [ [ , decimal ]^ | , <counter-style> ]? )
 <cursor-word>: auto | default | none | context-menu | help | pointer | progress | wait | cell | crosshair | text | vertical-text | alias | copy | move | no-drop | not-allowed | grab | grabbing | e-resize | n-resize | ne-resize | nw-resize | s-resize | se-resize | sw-resize | w-resize | ew-resize | ns-resize | nesw-resize | nwse-resize | col-resize | row-resize | all-scroll | zoom-in | zoom-out | hand | -webkit-grab | -webkit-grabbing | -webkit-zoom-in | -webkit-zoom-out
 <decoration>: none | underline || overline || line-through || blink | spelling-error | grammar-error
@@ -146,7 +146,7 @@ counter-reset: none | [ <ident!none> [ <integer> | "0" ] | reversed( <ident!none
 counter-set: none | [ <ident!none> [ <integer> | "0" ] ]+
 cursor: [ [ <url> | image-set() | -webkit-image-set() | light-dark( [ <url> | image-set() | -webkit-image-set() | none ] , [ <url> | image-set() | -webkit-image-set() | none ] ) ] <number>{2}? , ]* <cursor-word>
 direction: ltr | rtl
-display: none | contents | block^ && flow^ "block" | flow^ "block" | inline && flow^ | [ inline && flow-root ]^ "inline-block" | [ inline && flex ]^ "inline-flex" | [ inline && grid ]^ "inline-grid" | [ inline && table ]^ "inline-table" | block^ && [ flow-root | flex | grid | table | list-item ] | block && ruby | [ inline && ruby ]^ "ruby" | block^ && flow^ && list-item | flow^ && list-item | <any>
+display: none | contents | block^ && flow^ "block" | flow^ "block" | inline && flow^ | [ inline && flow-root ]^ "inline-block" | [ inline && flex ]^ "inline-flex" | [ inline && grid ]^ "inline-grid" | [ inline && table ]^ "inline-table" | block^ && [ flow-root | flex | grid | table | list-item ] | block && ruby | [ inline && ruby ]^ "ruby" | block^ && flow^ && list-item | flow^ && list-item | block^ && flow-root && list-item | flow-root && list-item | inline && flow^ && list-item | inline && flow-root && list-item | inline && list-item | inline && math | block && math | <any>
 dominant-baseline: auto | text-bottom | alphabetic | ideographic | middle | central | mathematical | hanging | text-top | use-script | no-change | reset-size | text-after-edge | text-before-edge
 empty-cells: show | hide
 corner-shape: <corner>{1,4}=
@@ -216,6 +216,12 @@ offset-position: auto | normal | <position>
 offset-rotate: auto <zero-turn>^ | [ auto | reverse ] || <angle>
 offset: [ [ normal^ | auto | <position> ] [ [ none | <offset-path> ] [ <lp> || [ auto^ <zero-turn>^ | auto^ | [ auto | reverse ] || <angle> ] ]? ]? | [ none | <offset-path> ] [ <lp> || [ auto^ <zero-turn>^ | auto^ | [ auto | reverse ] || <angle> ] ]? ] [ [ / auto ]^ | / <position> ]?
 orphans widows flex-line-count: <integer1>
+reading-flow: normal | source-order | flex-visual | flex-flow | grid-rows | grid-columns | grid-order
+reading-order: <integer>
+color-scheme: normal | <ident!normal,only,default>+ | <ident!normal,only,default>+ && only
+page-break-before page-break-after: auto | avoid | left | right | always^ "page"
+page-break-inside -webkit-column-break-inside: auto | avoid
+-webkit-column-break-before -webkit-column-break-after: auto | avoid | always^ "column"
 align-items align-self align-content justify-self justify-content: auto | normal | stretch | [ first^ | last ]? baseline | space-between | space-around | space-evenly | [ safe | unsafe ]? <ident>
 justify-items: normal | stretch | [ first^ | last ]? baseline | [ legacy && [ left | right | center ] ] | legacy | [ safe | unsafe ]? <ident>
 flex-wrap: nowrap | wrap | wrap-reverse | [ [ wrap^ | wrap-reverse ]? && balance ]
@@ -258,7 +264,8 @@ scroll-padding-top scroll-padding-right scroll-padding-bottom scroll-padding-lef
 scroll-padding: [ auto | <lp+> ]{1,4}=
 scroll-snap-align: [ none | start | end | center ]{1,2}=
 scroll-snap-stop: normal | always
-scroll-snap-type: none | [ x | y | block | inline | both ] [ mandatory | proximity^ ]?
+scroll-initial-target: none | nearest
+scroll-snap-type: none | [ x | y | block | inline | both | pair ] [ mandatory | proximity^ ]?
 scroll-target-group: none | auto
 scrollbar-gutter: auto | stable && both-edges?
 shape-image-threshold: <np>

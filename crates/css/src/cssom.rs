@@ -4,7 +4,7 @@ use crate::flow::Course;
 use crate::parser::{block_end, parse_declarations, trim};
 use crate::properties::{is_known, supports};
 use crate::style::*;
-use crate::tokenizer::{tokenize, Token};
+use crate::tokenizer::{tokenize, tokenize_at, Token};
 use crate::math::gives;
 use crate::values::{Basis, Color, Cursor as Cur, Lp, Size, Units};
 use std::collections::HashMap;
@@ -79,6 +79,26 @@ const KEPT: &[&str] = &[
 ];
 
 /// The property that another name stands for.
+/// What `always` means for the old names of `break-before` and the like.
+fn old_break(name: &str) -> Option<&'static str> {
+    if name.starts_with("page-break-") {
+        Some("page")
+    } else if name.starts_with("-webkit-column-break-") {
+        Some("column")
+    } else {
+        None
+    }
+}
+/// The value for the old name, which does not know all that there are.
+fn old_break_value(always: &str, v: &str) -> String {
+    match v {
+        v if v == always => "always".into(),
+        "left" | "right" if always == "page" => v.into(),
+        "auto" | "avoid" => v.into(),
+        v if crate::substitute::is_pending(&tokenize(v)) || is_wide(&tokenize(v)) => v.into(),
+        _ => String::new(),
+    }
+}
 pub(crate) fn canonical(name: &str) -> &str {
     match info(name) {
         Some(i) if i.longhands.len() == 1 => i.longhands[0],
@@ -340,6 +360,8 @@ fn page_descriptor(name: &str, t: &[Token]) -> Option<String> {
         "size" => match w[..] {
             [a] if ident(a) == "auto" || is_way(a) => true,
             [a] if sizes.contains(&ident(a).as_str()) => true,
+            [a, b] if ident(a) == "portrait" && sizes.contains(&ident(b).as_str()) => return Some(ident(b)),
+            [a, b] if ident(b) == "portrait" && sizes.contains(&ident(a).as_str()) => return Some(ident(a)),
             [a, b] if is_way(a) && sizes.contains(&ident(b).as_str()) => return Some(format!("{} {}", ident(b), ident(a))),
             [a, b] if is_way(b) && sizes.contains(&ident(a).as_str()) => true,
             _ => (1..=2).contains(&w.len()) && w.iter().all(is_length),
@@ -386,6 +408,9 @@ impl Block {
     }
     pub fn parse_for(text: &str, of: BlockOf) -> Block {
         let mut b = Block { of, ..Default::default() };
+        if matches!(of, BlockOf::Style | BlockOf::PositionTry) {
+            return Block::style(text, of);
+        }
         let descriptors = matches!(of, BlockOf::FontFace | BlockOf::Palette);
         let all = if descriptors { crate::parser::descriptor_list(&tokenize(text)) } else { parse_declarations(text) };
         for d in all {
@@ -393,22 +418,51 @@ impl Block {
         }
         b
     }
+    /// Declarations of style, some of which keep the text that they have.
+    fn style(text: &str, of: BlockOf) -> Block {
+        let mut b = Block { of, ..Default::default() };
+        let (t, places, source) = tokenize_at(text);
+        for r in crate::parser::declaration_ranges(&t) {
+            let from = r.start;
+            let Some(d) = crate::parser::declaration(&t[r]) else { continue };
+            if d.name.starts_with("--") || crate::substitute::is_pending(&d.value) {
+                let colon = (from..t.len()).find(|&i| t[i] == Token::Colon).unwrap_or(from);
+                let first = (colon + 1..t.len()).find(|&i| t[i] != Token::Whitespace).unwrap_or(t.len());
+                b.put_text(&d.name, &d.value, source_of(&d.value, &places, first, &source), d.important, true);
+                continue;
+            }
+            for d in crate::raw::take_apart(d) {
+                b.put(&d.name, &d.value, d.important, true);
+            }
+        }
+        b
+    }
+    /// Sets something whose text stays as it is.
+    fn put_text(&mut self, name: &str, value: &[Token], text: String, important: bool, last_wins: bool) -> bool {
+        if self.of == BlockOf::PositionTry && (important || !crate::tries::allows(name)) {
+            return false;
+        }
+        if name.starts_with("--") {
+            return accepts(name, value) && self.store(name, text, important, last_wins);
+        }
+        let name = canonical(name);
+        let first = expand(name, value).into_iter().next();
+        accepts(name, value) && first.is_some_and(|f| self.store(f.0, text, important, last_wins))
+    }
 
     /// Sets a property from text. Returns false if that changes nothing.
     pub fn set(&mut self, name: &str, value: &str, important: bool) -> bool {
         if matches!(self.of, BlockOf::FontFace | BlockOf::Palette) {
             return !important && self.put(name, &crate::fonts::descriptor_tokens(name, value), false, false);
         }
-        let tokens = tokenize(value);
-        let tokens = trim(&tokens);
+        let (all, places, source) = tokenize_at(value);
+        let tokens = trim(&all);
         if self.of == BlockOf::PositionTry && !crate::tries::allows(name) {
             return false;
         }
-        if !name.starts_with("--") && self.of != BlockOf::Function && crate::substitute::is_pending(tokens) && !value.contains("/*") {
-            // The text stays as it is.
-            let name = canonical(name);
-            let first = expand(name, tokens).into_iter().next();
-            return accepts(name, tokens) && first.is_some_and(|f| self.store(f.0, value.trim().to_string() + &unclosed(tokens), important, false));
+        if self.of != BlockOf::Function && (name.starts_with("--") || crate::substitute::is_pending(tokens)) {
+            let first = all.iter().take_while(|t| **t == Token::Whitespace).count();
+            return self.put_text(name, tokens, source_of(tokens, &places, first, &source), important, false);
         }
         self.put(name, tokens, important, false)
     }
@@ -433,13 +487,23 @@ impl Block {
                 None => false,
             };
         }
+        let old = old_break(name).and_then(|_| crate::grammar::arrange(name, value));
+        if old.is_none() && old_break(name).is_some() {
+            return false;
+        }
+        let value = old.as_deref().unwrap_or(value);
         let name = canonical(name);
         let Some(value) = &crate::grammar::arrange(name, value) else { return false };
         if !accepts(name, value) {
             return false;
         }
         let mut changed = false;
-        for (n, v) in expand(name, value) {
+        let all = expand(name, value);
+        // What was not known of a shorthand does not matter any more.
+        if all.len() > 1 {
+            self.decls.retain(|d| d.name != name || last_wins && d.important && !important);
+        }
+        for (n, v) in all {
             changed |= self.store(n, v, important, last_wins);
         }
         changed
@@ -470,11 +534,13 @@ impl Block {
                 return self.decls.len() != had;
             }
         }
+        let hidden = |d: &Decl| d.important && info(&d.name).is_some_and(|i| i.longhands.len() > 1 && i.longhands.contains(&name)) && crate::substitute::is_pending(&tokenize(&d.value));
+        if last_wins && !important && name != "all" && self.decls.iter().any(hidden) {
+            return false;
+        }
         // What a longhand set before does not matter after its shorthand.
-        if KEPT.contains(&name) {
-            if let Some(i) = info(name) {
-                self.decls.retain(|d| !i.longhands.contains(&d.name.as_str()));
-            }
+        if let Some(i) = info(name).filter(|i| i.longhands.len() > 1 || KEPT.contains(&name)) {
+            self.decls.retain(|d| !i.longhands.contains(&d.name.as_str()) || last_wins && d.important && !important);
         }
         let new = Decl { name: name.to_string(), value, important };
         match self.decls.iter().position(|d| d.name == name) {
@@ -509,6 +575,9 @@ impl Block {
     }
 
     pub fn get(&self, name: &str) -> String {
+        if let Some(old) = old_break(name) {
+            return old_break_value(old, &self.get(canonical(name)));
+        }
         let name = canonical(name);
         if name == "all" && self.decls.iter().any(|d| !beyond_all(&d.name) && d.name != "all") {
             return String::new();
@@ -528,7 +597,10 @@ impl Block {
         let Some(i) = info(name).filter(|i| i.longhands.len() > 1) else {
             return self.from_all(name).map_or(String::new(), |d| d.value.clone());
         };
-        self.whole(name, i, &|l| self.find_or_all(l))
+        // The fonts of the system come with the usual looks.
+        let usual = self.find("font").filter(|d| name == "font-variant" && !crate::substitute::is_pending(&tokenize(&d.value)));
+        let normal = usual.map(|d| Decl { name: String::new(), value: "normal".into(), important: d.important });
+        self.whole(name, i, &|l| self.find_or_all(l).or(normal.as_ref()))
     }
 
     /// A shorthand put together from its longhands.
@@ -622,6 +694,19 @@ pub(crate) fn commas(t: &[Token]) -> Vec<&[Token]> {
     crate::selector::split_commas(t)
 }
 
+/// The text that tokens from `first` on come from.
+fn source_of(t: &[Token], places: &[(u32, u32)], first: usize, source: &[char]) -> String {
+    let Some(last) = t.len().checked_sub(1) else { return String::new() };
+    let (Some(a), Some(b)) = (places.get(first), places.get(first + last)) else { return token_text(t) };
+    let text: String = source[a.0 as usize..b.1 as usize].iter().collect();
+    // Something that the end of all text has cut off.
+    let cut = b.1 as usize == source.len() && match &t[last] {
+        Token::Url(_) => !text.ends_with(')') || text.ends_with("\\)"),
+        Token::String(_) => true,
+        _ => text.ends_with('\\'),
+    };
+    if cut { custom_value(t) + &unclosed(t) } else { text + &unclosed(t) }
+}
 /// What is missing at the end of a value that was cut off.
 fn unclosed(t: &[Token]) -> String {
     let mut open: Vec<Token> = Vec::new();
@@ -802,12 +887,12 @@ pub fn expand(name: &str, value: &[Token]) -> Vec<(&'static str, String)> {
             let mut out = all("initial");
             for t in &w {
                 let at = match ident(t).as_str() {
-                    "inside" | "outside" => 0,
+                    "inside" | "outside" => if out[0].1 == "initial" { 0 } else { 2 },
                     "none" => {
                         out[1].1 = "none".into();
                         if out[2].1 == "initial" { 2 } else { continue }
                     }
-                    _ if matches!(t, [Token::Url(_)] | [Token::Function(_), ..]) => 1,
+                    _ if matches!(t, [Token::Url(_)]) || matches!(t, [Token::Function(f), ..] if !f.eq_ignore_ascii_case("symbols")) => 1,
                     _ => 2,
                 };
                 out[at].1 = serialize(i.longhands[at], t);
@@ -1640,6 +1725,10 @@ pub fn compose(name: &str, longhands: &[&str], v: &[&str]) -> String {
         "list-style" | "text-decoration" | "outline" | "flex-flow" => {
             let skip = |l: &str, x: &str| x == "initial" || (name != "outline" && info(l).is_some_and(|i| i.initial == x));
             let r: Vec<&str> = longhands.iter().zip(v).filter(|(l, x)| !skip(l, x)).map(|x| *x.1).collect();
+            // `none` could be meant for the other one too.
+            if name == "list-style" && v[2] == "none" && v[1] != "initial" && v[1] != "none" {
+                return r.into_iter().filter(|x| *x != "none").chain(["none"]).collect::<Vec<_>>().join(" ");
+            }
             if r.is_empty() { v[0].to_string() } else { r.join(" ") }
         }
         n if n.starts_with("border-") && v.len() == 3 => {
@@ -1763,15 +1852,22 @@ fn takes_length(name: &str) -> bool {
 fn has_names(name: &str) -> bool {
     matches!(
         name,
-        "font-family" | "font" | "animation-name" | "animation" | "grid-area" | "grid-row" | "grid-column"
+        "font-family" | "font" | "page" | "animation-name" | "animation" | "grid-area" | "grid-row" | "grid-column"
             | "grid-template-areas" | "grid-template-columns" | "grid-template-rows" | "grid-template" | "grid"
             | "list-style-type" | "counter-reset" | "counter-increment" | "counter-set" | "view-transition-name" | "container-name"
             | "container" | "will-change" | "content" | "quotes" | "anchor-name" | "position-anchor"
     ) || name.starts_with("grid-")
 }
 
-fn custom_value(value: &[Token]) -> String {
-    text(value, false, false, true)
+pub fn custom_value(value: &[Token]) -> String {
+    KEEP_URLS.with(|k| k.set(true));
+    let v = text(value, false, false, true);
+    KEEP_URLS.with(|k| k.set(false));
+    v
+}
+thread_local! {
+    /// Whether addresses without quotes stay without them.
+    static KEEP_URLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 /// The text of a value in its canonical form.
 pub fn serialize(name: &str, value: &[Token]) -> String {
@@ -1790,7 +1886,26 @@ pub fn serialize(name: &str, value: &[Token]) -> String {
             return v;
         }
     }
+    if name.ends_with("-timing-function") && !is_wide(value) {
+        let one = |t: &[Token]| crate::animate::Easing::specified(t).unwrap_or_else(|| text(trim(t), false, true, false));
+        return commas(value).into_iter().map(one).collect::<Vec<_>>().join(", ");
+    }
     text(trim(value), takes_length(name), !has_names(name), false)
+}
+/// Whether two tokens would become others if nothing was between them.
+fn would_merge(a: &Token, b: &Token) -> bool {
+    use Token::*;
+    let word = matches!(b, Ident(_) | Function(_) | Url(_) | BadUrl | Number(_) | Percentage(_) | Dimension(..));
+    match a {
+        Ident(_) => word || matches!(b, Delim('-') | Cdc | OpenParen),
+        AtKeyword(_) | Hash(..) | Dimension(..) => word || matches!(b, Delim('-') | Cdc),
+        Delim('#' | '-') => word || *b == Delim('-'),
+        Number(_) => word || *b == Delim('%'),
+        Delim('@') => matches!(b, Ident(_) | Function(_) | Url(_) | BadUrl | Delim('-')),
+        Delim('.' | '+') => matches!(b, Number(_) | Percentage(_) | Dimension(..)),
+        Delim('/') => *b == Delim('*'),
+        _ => false,
+    }
 }
 /// Whether a property stands for others.
 pub fn is_shorthand(name: &str) -> bool {
@@ -1825,6 +1940,9 @@ fn text(t: &[Token], lengths: bool, lower: bool, raw: bool) -> String {
     let case = |s: &str| if lower && !s.starts_with("--") { s.to_ascii_lowercase() } else { s.to_string() };
     while i < t.len() {
         let in_math = depth.last().is_some_and(|f| matches!(f.as_str(), "calc" | "min" | "max" | "clamp" | "" ));
+        if raw && i > 0 && would_merge(&t[i - 1], &t[i]) {
+            out += "/**/";
+        }
         match &t[i] {
             Token::Ident(s) => out += &case(&if lower { s.to_string() } else { escape(s) }),
             Token::Function(f) => {
@@ -1856,6 +1974,17 @@ fn text(t: &[Token], lengths: bool, lower: bool, raw: bool) -> String {
                 None => out += &format!("#{h}"),
             },
             Token::String(s) => out += &quoted(s),
+            Token::Url(u) if raw && KEEP_URLS.with(|k| k.get()) => {
+                out += "url(";
+                for c in u.chars() {
+                    match c {
+                        '\n' => out += "\\a ",
+                        '\\' | '"' | '\'' | '(' | ')' | ' ' | '\t' => out.extend(['\\', c]),
+                        c => out.push(c),
+                    }
+                }
+                out.push(')');
+            }
             Token::Url(u) => out += &format!("url({})", quoted(u)),
             Token::Delim('/') if !raw => {
                 while out.ends_with(' ') {
@@ -2004,7 +2133,7 @@ fn shadows(l: &[Shadow], current: Color, boxes: bool) -> String {
     };
     l.iter().map(one).collect::<Vec<_>>().join(", ")
 }
-fn image(i: &Image, current: Color) -> String {
+pub(crate) fn image(i: &Image, current: Color) -> String {
     match i {
         Image::None => "none".into(),
         Image::Url(u) => format!("url({})", quoted(u)),
@@ -2054,7 +2183,10 @@ pub(crate) fn physical(name: &str, course: Course) -> String {
 /// The resolved value of a property. `matrix` gives that of `transform`.
 pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn Fn() -> String) -> String {
     if name.starts_with("--") {
-        return s.text.vars.get(name).map(|v| token_text(v)).unwrap_or_default();
+        return s.text.vars.get(name).map(|v| custom_value(v)).unwrap_or_default();
+    }
+    if let Some(old) = old_break(name) {
+        return old_break_value(old, &computed(s, canonical(name), used, matrix));
     }
     let name = canonical(name);
     if let Some(v) = crate::grid::computed(s, name) {
@@ -2072,7 +2204,14 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
     };
     let v: String = match physical.as_str() {
         "color" => color(current),
-        "display" => display(s.display).into(),
+        "display" => match s.display {
+            Display::Flex if s.legacy_box => "-webkit-box".into(),
+            Display::InlineFlex if s.legacy_box => "-webkit-inline-box".into(),
+            Display::Inline if s.also_item => "inline list-item".into(),
+            Display::InlineBlock if s.also_item => "inline flow-root list-item".into(),
+            Display::FlowRoot if s.also_item => "flow-root list-item".into(),
+            d => display(d).into(),
+        },
         "position" => s.position.keyword().into(),
         "float" => s.float.keyword().into(),
         "clear" => s.clear.keyword().into(),
@@ -2081,7 +2220,6 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
             let scrolls = |o| !matches!(o, Overflow::Visible | Overflow::Clip);
             match a {
                 Overflow::Visible if scrolls(b) => "auto".into(),
-                Overflow::Clip if scrolls(b) => "hidden".into(),
                 a => a.keyword().into(),
             }
         }
@@ -2313,7 +2451,7 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
         "direction" => if t.rtl { "rtl" } else { "ltr" }.into(),
         "letter-spacing" => if t.letter_spacing == Lp::ZERO { "normal".into() } else { lp(&t.letter_spacing) },
         "word-spacing" => lp(&t.word_spacing),
-        "color-scheme" => if t.dark { "dark" } else { "normal" }.into(),
+        "color-scheme" => s.raw("color-scheme").map_or("normal".into(), |v| token_text(v)),
         "list-style-type" => list_style(&t.list_style_type),
         "list-style-position" => if t.list_style_inside { "inside" } else { "outside" }.into(),
         "cursor" => s.raw("cursor").map_or_else(|| t.cursor.keyword().into(), |v| serialize("cursor", v)),

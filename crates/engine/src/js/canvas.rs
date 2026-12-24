@@ -5,7 +5,7 @@ use super::*;
 use rustium_css::cssom;
 use rustium_css::properties::{apply, ApplyContext};
 use rustium_css::style::TextStyle;
-use rustium_css::tokenizer::tokenize;
+use rustium_css::tokenizer::{tokenize, Token};
 use rustium_css::values::Cursor;
 use rustium_css::{Color, ComputedStyle};
 use rustium_layout::PageUnits;
@@ -961,7 +961,18 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let parent = ComputedStyle::default();
             let mut s = ComputedStyle::default();
             let cx = ApplyContext { parent: &parent, root_font_size: 16.0, viewport: core(vm).viewport, fonts: &rustium_css::NoFonts, sibling: (1, 1), element: None };
-            if t.contains('%') || apply(&mut s, "transform", &tokenize(&t), &cx).is_none() {
+            let l = tokenize(&t);
+            // There is no element that sizes could be relative to.
+            let known = |u: &str| matches!(u, "px" | "cm" | "mm" | "q" | "in" | "pt" | "pc" | "deg" | "grad" | "rad" | "turn");
+            let relative = l.iter().any(|t| match t {
+                Token::Dimension(_, u) => !known(&u.to_ascii_lowercase()),
+                Token::Percentage(_) => true,
+                Token::Function(f) => matches!(&**f, "sibling-index" | "sibling-count" | "var" | "env" | "attr" | "if" | "inherit"),
+                Token::Ident(k) => ["inherit", "initial", "unset", "revert", "revert-layer", "revert-rule"].iter().any(|w| k.eq_ignore_ascii_case(w)),
+                _ => false,
+            });
+            let blank = l.iter().all(|t| *t == Token::Whitespace);
+            if relative || blank || !rustium_css::cssom::accepts("transform", &l) || apply(&mut s, "transform", &l, &cx).is_none() {
                 return Ok(Value::Null);
             }
             let m = rustium_paint::transform_matrix(&s, rustium_paint::Rect::new(0.0, 0.0, 0.0, 0.0)).0;
