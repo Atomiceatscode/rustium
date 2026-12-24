@@ -828,6 +828,8 @@ impl<'a> Painter<'a> {
             return;
         }
         let Some((x, y)) = cx.m.invert().map(|i| i.apply(*px, *py)) else { return };
+        // Text right in a shadow tree belongs to the host.
+        let node = node.map(|n| self.scene.doc.shadow(n).map_or(n, |s| s.host));
         if r.contains(x, y) && node.is_some() {
             hit.node = node;
             hit.all.extend(node);

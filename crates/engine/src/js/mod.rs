@@ -459,6 +459,7 @@ fn queue_observers(vm: &mut Vm) {
     }
     fn deliver(vm: &mut Vm, _: Value, _: &[Value]) -> Res {
         js(vm).observers_queued = false;
+        let slots = std::mem::take(&mut core(vm).slot_watch.signals);
         let mut waiting = Vec::new();
         for (&id, o) in &mut core(vm).observers {
             o.targets.retain(|t| !t.2);
@@ -470,6 +471,9 @@ fn queue_observers(vm: &mut Vm) {
             if let Err(e) = hosted(vm, "deliverMutations", &[Value::Num(id as f64)]) {
                 report(vm, e);
             }
+        }
+        for s in slots {
+            event::fire_simple(vm, event::Target::Node(s), "slotchange", true, false);
         }
         Ok(Value::Undefined)
     }

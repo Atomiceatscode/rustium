@@ -24,6 +24,7 @@ pub fn parse_fragment(
     ns: Namespace,
     context: &str,
     attrs: Vec<Attribute>,
+    shadow_roots: bool,
 ) -> (Document, NodeId) {
-    TreeBuilder::new(input, &Options { scripting, shadow_roots: false }).parse_fragment(ns, context, attrs)
+    TreeBuilder::new(input, &Options { scripting, shadow_roots }).parse_fragment(ns, context, attrs)
 }

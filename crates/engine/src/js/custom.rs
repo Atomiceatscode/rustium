@@ -12,6 +12,8 @@ struct Definition {
     connected: Value,
     disconnected: Value,
     attribute: Value,
+    /// It must not host a shadow tree.
+    no_shadow: bool,
     /// Elements whose constructors are running, `None` once they have a
     /// `this`.
     making: Vec<Option<NodeId>>,
@@ -49,6 +51,15 @@ impl Registry {
     }
 }
 
+/// Whether the definition for an element forbids shadow trees.
+pub(super) fn lacks_shadow(vm: &mut Vm, n: NodeId) -> bool {
+    let Some(e) = core(vm).doc.element(n) else { return false };
+    let (local, is) = (e.name.clone(), e.attr("is").map(str::to_string));
+    let r = &js(vm).custom;
+    let i = r.elements.get(&n).copied().flatten().or_else(|| r.names.get(is.as_deref().unwrap_or(&local)).copied());
+    i.is_some_and(|i| r.defs[i].no_shadow && r.defs[i].local == local)
+}
+
 /// `defineElement(name, local, constructor, observed, connected, disconnected,
 /// attributeChanged)`.
 pub(super) fn define_element(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
@@ -65,6 +76,7 @@ pub(super) fn define_element(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
         connected: arg(args, 4),
         disconnected: arg(args, 5),
         attribute: arg(args, 6),
+        no_shadow: matches!(arg(args, 7), Value::Bool(true)),
         making: Vec::new(),
     };
     let r = &mut js(vm).custom;

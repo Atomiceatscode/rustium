@@ -20,6 +20,7 @@ mod idb;
 mod post;
 mod script;
 mod skipping;
+mod slots;
 mod sheets;
 mod timelines;
 mod validity;

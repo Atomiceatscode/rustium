@@ -971,6 +971,18 @@ pub(crate) fn set_focus(vm: &mut Vm, n: Option<NodeId>) {
     }
 }
 
+/// What gets the focus of the host of a shadow tree that passes it on.
+fn focus_delegate(core: &Core, root: NodeId) -> Option<NodeId> {
+    let gives = |n: NodeId| core.doc.element(n).and_then(|e| e.shadow).filter(|&s| core.doc.shadow(s).is_some_and(|s| s.delegates_focus));
+    let area = |n: NodeId| match gives(n) {
+        Some(s) => focus_delegate(core, s),
+        None => Some(n).filter(|&n| js::is_focusable(core, n) && core.styles.get(n).is_some_and(|s| s.display != rustium_css::style::Display::None)),
+    };
+    let all = || core.doc.descendants(root).skip(1).filter(|&n| core.doc.element(n).is_some());
+    let first = all().find(|&n| core.doc.attr(n, "autofocus").is_some()).and_then(area);
+    first.or_else(|| all().find_map(area))
+}
+
 /// `focus()`.
 pub(crate) fn focus_element(vm: &mut Vm, n: NodeId, scroll: bool) {
     let core_ = core(vm);
@@ -978,7 +990,12 @@ pub(crate) fn focus_element(vm: &mut Vm, n: NodeId, scroll: bool) {
     // Some shadow trees pass the focus on to what is inside.
     if let Some(s) = core_.doc.element(n).and_then(|e| e.shadow) {
         if core_.doc.shadow(s).is_some_and(|s| s.delegates_focus) {
-            match core_.doc.descendants(s).find(|&k| js::is_focusable(core_, k)) {
+            let within = core_.focused.is_some_and(|f| std::iter::successors(Some(f), |&p| core_.doc.composed_parent(p)).any(|p| p == n));
+            if within {
+                return;
+            }
+            core_.update();
+            match focus_delegate(core_, s) {
                 Some(k) => target = k,
                 None => return,
             }

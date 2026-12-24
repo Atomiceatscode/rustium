@@ -241,7 +241,7 @@ pub(super) fn switched(vm: &mut Vm, from: u32) {
         swap(&mut old.canvases, &mut new.canvases);
         swap(&mut old.documents, &mut new.documents);
         swap(&mut old.started, &mut new.started);
-        swap(&mut old.declared_shadows, &mut new.declared_shadows);
+        swap(&mut old.slot_watch, &mut new.slot_watch);
         swap(&mut old.console, &mut new.console);
         swap(&mut old.js.wrappers, &mut new.js.wrappers);
         swap(&mut old.js.same, &mut new.js.same);
@@ -1374,15 +1374,24 @@ fn children(vm: &Vm, ctx: u32) -> Vec<u32> {
     let list = f.contexts.iter().enumerate().skip(1).filter(|(_, c)| c.open && c.parent == ctx && c.element.is_some());
     list.map(|(i, _)| i as u32).collect()
 }
+/// Those that the window shows: the ones outside of shadow trees.
+fn known_children(vm: &Vm, ctx: u32) -> Vec<u32> {
+    let core = core_ref(vm);
+    let out = |c: &u32| {
+        let element = core.frames.contexts[*c as usize].element;
+        !core.doc.has_shadow || element.is_none_or(|n| core.doc.shadow(core.doc.root(n)).is_none())
+    };
+    children(vm, ctx).into_iter().filter(out).collect()
+}
 /// Gives the window a property for each frame: `window[0]` and so on.
 fn count_children(vm: &mut Vm) {
-    let n = children(vm, here(vm)).len() as u32;
+    let n = known_children(vm, here(vm)).len() as u32;
     let global = vm.global;
     for i in 0..n {
         if vm.heap[global].elem(i).is_none() {
             let g = vm.new_native_with("", 0, |vm, _, _| {
                 let Value::Num(i) = vm.captured(0) else { return Ok(Value::Undefined) };
-                let c = children(vm, here(vm)).get(i as usize).copied();
+                let c = known_children(vm, here(vm)).get(i as usize).copied();
                 Ok(c.map_or(Value::Undefined, |c| window_for(vm, c)))
             }, vec![Value::Num(i as f64)], false);
             let v = vm.accessor(Value::Obj(g), Value::Undefined);
@@ -2075,7 +2084,7 @@ fn relative(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
             frames(vm).contexts[me as usize].opener = None;
             Value::Null
         }
-        "length" => Value::Num(children(vm, me).len() as f64),
+        "length" => Value::Num(known_children(vm, me).len() as f64),
         "element" => {
             let realm = realm_of_context(vm, parent);
             if element.is_none() || !open || !is_same_origin(vm, realm) {
@@ -2317,7 +2326,7 @@ pub(super) fn get_own(vm: &mut Vm, o: ObjId, key: PropKey) -> Res<Option<Prop>> 
     let fixed = |value: Value| Ok(Some(Prop { value, attrs: C }));
     let name = match key {
         PropKey::Index(i) => {
-            return match children(vm, ctx).get(i as usize).copied().filter(|_| !place) {
+            return match known_children(vm, ctx).get(i as usize).copied().filter(|_| !place) {
                 Some(c) => {
                     let value = window_for(vm, c);
                     Ok(Some(Prop { value, attrs: C | E }))
@@ -2362,7 +2371,7 @@ pub(super) fn get_own(vm: &mut Vm, o: ObjId, key: PropKey) -> Res<Option<Prop>> 
         }),
         "length" => Some(|vm, _, _| {
             let c = target(vm);
-            Ok(Value::Num(children(vm, c).len() as f64))
+            Ok(Value::Num(known_children(vm, c).len() as f64))
         }),
         "location" => Some(|vm, _, _| {
             let c = target(vm);
@@ -2403,7 +2412,7 @@ pub(super) fn get_own(vm: &mut Vm, o: ObjId, key: PropKey) -> Res<Option<Prop>> 
         vm.put(o, key, Value::Obj(f), C);
         return Ok(vm.slot(o, key));
     }
-    let inner = children(vm, ctx).into_iter().filter(|_| !place).find(|&c| shows_name(vm, c, &name));
+    let inner = known_children(vm, ctx).into_iter().filter(|_| !place).find(|&c| shows_name(vm, c, &name));
     match inner {
         Some(c) => {
             let w = window_for(vm, c);
@@ -2460,7 +2469,7 @@ pub(super) fn own_keys(vm: &mut Vm, o: ObjId) -> Res<Vec<PropKey>> {
         return Ok(["href", "replace", "then"].map(|n| vm.heap.key(n)).into_iter().chain(symbols).collect());
     }
     let (ctx, _) = context_of(vm, o);
-    let mut keys: Vec<PropKey> = (0..children(vm, ctx).len() as u32).map(PropKey::Index).collect();
+    let mut keys: Vec<PropKey> = (0..known_children(vm, ctx).len() as u32).map(PropKey::Index).collect();
     let names = [
         "window", "self", "location", "close", "closed", "focus", "blur", "frames", "length", "top", "opener", "parent", "postMessage", "then",
     ];
@@ -2482,7 +2491,7 @@ fn child_named(vm: &mut Vm, name: &str) -> Option<Value> {
         return None;
     }
     let me = here(vm);
-    let c = children(vm, me).into_iter().find(|&c| shows_name(vm, c, name))?;
+    let c = known_children(vm, me).into_iter().find(|&c| shows_name(vm, c, name))?;
     Some(window_for(vm, c))
 }
 /// What a window has under a name besides its properties.

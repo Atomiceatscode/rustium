@@ -231,6 +231,7 @@ impl Core {
             }
         }
         self.record(Record { added: nodes.clone(), prev, next: before, ..Record::of(Change::Children, parent) });
+        self.slots_after_insert(parent, &nodes);
         self.options_inserted(parent, &nodes);
         if self.in_page(parent) {
             self.touch_children(parent, &nodes, false);
@@ -268,7 +269,11 @@ impl Core {
             forms::unblank(&mut self.doc, s);
         }
         let select = self.doc.select_around(parent);
+        let slots = self.slots_before_remove(parent, node);
         self.doc.detach(node);
+        if let Some(root) = slots {
+            self.slots_moved(root, &[]);
+        }
         if let Some(s) = select.filter(|_| self.scripting) {
             self.options_removed(s);
         }
@@ -366,6 +371,9 @@ impl Core {
         if !self.observers.is_empty() {
             let attribute = Some((name.clone(), uri.clone()));
             self.record(Record { attribute, old: old.clone(), ..Record::of(Change::Attribute, n) });
+        }
+        if ns == Namespace::Null && matches!(name.as_str(), "slot" | "name") {
+            self.slot_attribute(n, &name, old.as_deref(), new.as_deref());
         }
         if ns == Namespace::Null && !same && self.in_page(n) {
             self.touch(|s, t, doc| s.touch_attribute(t, doc, n, &name, old.as_deref(), new.as_deref()));

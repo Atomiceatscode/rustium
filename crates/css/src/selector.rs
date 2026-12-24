@@ -1358,7 +1358,12 @@ fn matches_simple(s: &Simple, doc: &Document, n: NodeId, e: &Element, ctx: &Matc
             _ => false,
         },
         Simple::Active => ctx.active.contains(&n),
-        Simple::Focus => ctx.focused == Some(n),
+        // Hosts have the focus of what is in their shadow trees.
+        Simple::Focus => {
+            ctx.focused == Some(n)
+                || ctx.focused.is_some()
+                    && doc.element(n).and_then(|e| e.shadow).is_some_and(|s| std::iter::successors(ctx.focused, |&p| doc.composed_parent(p)).any(|p| p == s))
+        }
         Simple::FocusVisible => ctx.focus_visible && ctx.focused == Some(n),
         Simple::FocusWithin => {
             // What is in the top layer is no part of what is below.

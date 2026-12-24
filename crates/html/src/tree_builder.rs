@@ -745,9 +745,10 @@ impl TreeBuilder {
             host,
             open,
             delegates_focus: tag.attr("shadowrootdelegatesfocus").is_some(),
-            manual_slots: false,
+            manual_slots: tag.attr("shadowrootslotassignment").is_some_and(|v| v.eq_ignore_ascii_case("manual")),
             clonable: tag.attr("shadowrootclonable").is_some(),
             serializable: tag.attr("shadowrootserializable").is_some(),
+            declared: true,
         });
         self.doc.detach(template);
         if let Some(e) = self.doc.element_mut(template) {

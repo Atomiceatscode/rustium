@@ -291,16 +291,16 @@ fn beside(vm: &mut Vm, this: Value, args: Args, after: bool, replace: bool) -> R
 // ---- parsing -----------------------------------------------------------
 
 /// Parses HTML for a context element. The nodes are not in any tree yet.
-pub(crate) fn parse_html(vm: &mut Vm, context: NodeId, html: &str, scripts_run: bool) -> Vec<NodeId> {
+pub(crate) fn parse_html(vm: &mut Vm, context: NodeId, html: &str, scripts_run: bool, shadow_roots: bool) -> Vec<NodeId> {
     let core = core(vm);
     // Shadow roots are parsed as their hosts.
     let context = core.doc.shadow(context).map_or(context, |s| s.host);
     let (ns, name, attrs) = match core.doc.element(context) {
-        Some(e) if !e.is_html("html") => (e.ns, e.name.clone(), e.attrs.clone()),
+        Some(e) => (e.ns, e.name.clone(), e.attrs.clone()),
         _ => (Namespace::Html, "body".to_string(), Vec::new()),
     };
     let quirks = core.doc.quirks;
-    let (parsed, root) = rustium_html::parse_fragment(html, core.scripting, ns, &name, attrs);
+    let (parsed, root) = rustium_html::parse_fragment(html, core.scripting, ns, &name, attrs, shadow_roots);
     core.doc.quirks = quirks;
     let nodes: Vec<NodeId> = parsed.children(root).iter().map(|&n| core.doc.import(&parsed, n)).collect();
     if !scripts_run {
@@ -309,8 +309,8 @@ pub(crate) fn parse_html(vm: &mut Vm, context: NodeId, html: &str, scripts_run: 
     nodes
 }
 /// The same, in a fragment.
-pub(super) fn parse_to_fragment(vm: &mut Vm, context: NodeId, html: &str, scripts_run: bool) -> NodeId {
-    let nodes = parse_html(vm, context, html, scripts_run);
+pub(super) fn parse_to_fragment(vm: &mut Vm, context: NodeId, html: &str, scripts_run: bool, shadow_roots: bool) -> NodeId {
+    let nodes = parse_html(vm, context, html, scripts_run, shadow_roots);
     let doc = &mut core(vm).doc;
     let f = doc.create(NodeData::Fragment);
     for n in nodes {
@@ -330,6 +330,26 @@ fn get_inner(vm: &mut Vm, this: Value, _: Args) -> Res {
     let s = if is_html_doc(core, n) { core.doc.inner_html(n) } else { inner_xml(core, n) };
     string(vm, s)
 }
+/// `getHTML()`, which can show shadow roots too.
+fn get_html(vm: &mut Vm, this: Value, args: Args) -> Res {
+    let n = node(vm, this)?;
+    let o = arg(args, 0);
+    let all = flag(vm, o, "serializableShadowRoots")?;
+    let list = member(vm, o, "shadowRoots")?;
+    let mut roots = Vec::new();
+    if !list.is_undefined() {
+        for v in vm.array_like(list)? {
+            roots.push(node(vm, v)?);
+        }
+    }
+    let core = core(vm);
+    let s = if is_html_doc(core, n) {
+        core.doc.html_with_shadows(n, &|n, s| all && s.serializable || roots.contains(&n))
+    } else {
+        inner_xml(core, n)
+    };
+    string(vm, s)
+}
 pub(super) fn inner_xml(core: &Core, n: NodeId) -> String {
     core.doc.children(n).iter().map(|&n| core.doc.outer_xml(n)).collect()
 }
@@ -338,16 +358,16 @@ fn set_inner(vm: &mut Vm, this: Value, args: Args) -> Res {
     let v = if matches!(arg(args, 0), Value::Null) { vm.new_str("") } else { arg(args, 0) };
     let on = if core(vm).doc.element(n).is_some() { "Element innerHTML" } else { "ShadowRoot innerHTML" };
     let html = trusted(vm, v, "TrustedHTML", on)?;
-    set_html(vm, n, &html)
+    set_html(vm, n, &html, false)
 }
 /// Like `innerHTML`, with shadow roots.
 fn set_html_unsafe(vm: &mut Vm, this: Value, args: Args) -> Res {
     let n = node(vm, this)?;
     let on = if core(vm).doc.element(n).is_some() { "Element setHTMLUnsafe" } else { "ShadowRoot setHTMLUnsafe" };
     let html = trusted(vm, arg(args, 0), "TrustedHTML", on)?;
-    set_html(vm, n, &html)
+    set_html(vm, n, &html, true)
 }
-fn set_html(vm: &mut Vm, n: NodeId, html: &str) -> Res {
+fn set_html(vm: &mut Vm, n: NodeId, html: &str, shadow_roots: bool) -> Res {
     // Without markup there is nothing to parse.
     let target = core(vm).doc.element(n).and_then(|e| e.template).unwrap_or(n);
     if !html.contains(['<', '&', '\r', '\0']) && core(vm).doc.element(n).is_some_and(|e| plain_context(&e.name)) {
@@ -355,7 +375,7 @@ fn set_html(vm: &mut Vm, n: NodeId, html: &str) -> Res {
         settle(vm);
         return Ok(Value::Undefined);
     }
-    let f = parse_to_fragment(vm, n, html, false);
+    let f = parse_to_fragment(vm, n, html, false, shadow_roots);
     core(vm).remove_children(target);
     core(vm).insert(target, f, None);
     settle(vm);
@@ -373,7 +393,7 @@ fn set_outer(vm: &mut Vm, this: Value, args: Args) -> Res {
     if matches!(core(vm).doc.node(parent).data, NodeData::Document) {
         return Err(failed(vm, "NoModificationAllowedError", "This element's parent is of type '#document', which is not an element node."));
     }
-    let f = parse_to_fragment(vm, parent, &html, false);
+    let f = parse_to_fragment(vm, parent, &html, false, false);
     let next = core(vm).doc.next_sibling(n);
     core(vm).remove(n);
     core(vm).insert(parent, f, next);
@@ -405,7 +425,7 @@ fn insert_adjacent_html(vm: &mut Vm, this: Value, args: Args) -> Res {
     if core(vm).doc.element(parent).is_none() && matches!(core(vm).doc.node(parent).data, NodeData::Document) {
         return Err(failed(vm, "NoModificationAllowedError", "The element has no parent."));
     }
-    let f = parse_to_fragment(vm, parent, &html, false);
+    let f = parse_to_fragment(vm, parent, &html, false, false);
     core(vm).insert(parent, f, before);
     settle(vm);
     Ok(Value::Undefined)
@@ -1104,7 +1124,12 @@ fn attach_shadow(vm: &mut Vm, this: Value, args: Args) -> Res {
         return Err(vm.type_error(format!("{what}: The provided value '{mode}' is not a valid enum value of type ShadowRootMode.")));
     }
     let slots = member(vm, o, "slotAssignment")?;
-    let manual_slots = !slots.is_undefined() && vm.to_text(slots)? == "manual";
+    let slots = if slots.is_undefined() { "named".to_string() } else { vm.to_text(slots)?.to_string() };
+    if !matches!(slots.as_str(), "named" | "manual") {
+        let what = call_context(vm);
+        return Err(vm.type_error(format!("{what}: The provided value '{slots}' is not a valid enum value of type SlotAssignmentMode.")));
+    }
+    let manual_slots = slots == "manual";
     let shadow = Shadow {
         host,
         open: mode == "open",
@@ -1112,7 +1137,11 @@ fn attach_shadow(vm: &mut Vm, this: Value, args: Args) -> Res {
         manual_slots,
         clonable: flag(vm, o, "clonable")?,
         serializable: flag(vm, o, "serializable")?,
+        declared: false,
     };
+    if super::custom::lacks_shadow(vm, host) {
+        return Err(failed(vm, "NotSupportedError", "attachShadow() is disabled for this element."));
+    }
     let core = core(vm);
     let Some(e) = core.doc.element(host) else { return Ok(Value::Null) };
     if !can_host_shadow(e) {
@@ -1120,7 +1149,10 @@ fn attach_shadow(vm: &mut Vm, this: Value, args: Args) -> Res {
     }
     if let Some(s) = e.shadow {
         // Scripts may take over a shadow root that came with the markup.
-        if core.declared_shadows.remove(&s) {
+        if core.doc.shadow(s).is_some_and(|s| s.declared && s.open == shadow.open) {
+            if let NodeData::Shadow(s) = &mut core.doc.node_mut(s).data {
+                s.declared = false;
+            }
             core.remove_children(s);
             settle(vm);
             return Ok(wrap(vm, s));
@@ -1317,7 +1349,7 @@ const ELEMENT: &[M] = &[
     M::Fn("webkitMatchesSelector", 1, matches),
     M::GetSet("innerHTML", get_inner, set_inner),
     M::Fn("setHTMLUnsafe", 1, set_html_unsafe),
-    M::Fn("getHTML", 0, get_inner),
+    M::Fn("getHTML", 0, get_html),
     M::GetSet(
         "outerHTML",
         |vm, this, _| {
@@ -1433,6 +1465,9 @@ fn adopt(vm: &mut Vm, this: Value, args: Args) -> Res {
     let n = node_arg(vm, args, 0)?;
     if matches!(core(vm).doc.node(n).data, NodeData::Document) {
         return Err(failed(vm, "NotSupportedError", "The node provided is of type '#document', which may not be adopted."));
+    }
+    if core(vm).doc.shadow(n).is_some() {
+        return Err(failed(vm, "HierarchyRequestError", "The node provided is a shadow root, which may not be adopted."));
     }
     core(vm).remove(n);
     core(vm).owners.remove(&n);
@@ -1696,7 +1731,7 @@ const SHADOW_ROOT: &[M] = &[
     }),
     M::GetSet("innerHTML", get_inner, set_inner),
     M::Fn("setHTMLUnsafe", 1, set_html_unsafe),
-    M::Fn("getHTML", 0, get_inner),
+    M::Fn("getHTML", 0, get_html),
 ];
 
 macro_rules! doctype {

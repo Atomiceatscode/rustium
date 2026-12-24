@@ -1942,6 +1942,7 @@ pub(super) const DEFS: &[Def] = &[
         }),
         M::Attr("shadowRootMode", "shadowrootmode", Keyword(&["open", "closed"], "", "")),
         M::Attr("shadowRootDelegatesFocus", "shadowrootdelegatesfocus", Flag),
+        M::Attr("shadowRootSlotAssignment", "shadowrootslotassignment", Keyword(&["named", "manual"], "named", "named")),
         M::Attr("shadowRootClonable", "shadowrootclonable", Flag),
         M::Attr("shadowRootSerializable", "shadowrootserializable", Flag),
     ]),
@@ -1951,12 +1952,20 @@ pub(super) const DEFS: &[Def] = &[
         M::Fn("assignedElements", 0, |vm, this, args| assigned(vm, this, args, true)),
         M::Fn("assign", 0, |vm, this, args| {
             let n = html(vm, this, &["slot"])?;
-            let nodes = (0..args.len()).map(|i| node_arg(vm, args, i)).collect::<Res<Vec<_>>>()?;
+            let mut nodes: Vec<NodeId> = Vec::new();
+            for i in 0..args.len() {
+                let n = node_arg(vm, args, i)?;
+                if !nodes.contains(&n) {
+                    nodes.push(n);
+                }
+            }
             let core = core(vm);
             core.doc.manual_slots.values_mut().for_each(|l| l.retain(|x| !nodes.contains(x)));
             core.doc.manual_slots.insert(n, nodes);
             core.doc.version += 1;
             core.mark(crate::core::Dirty::Style);
+            core.slots_given();
+            settle(vm);
             Ok(Value::Undefined)
         }),
     ]),

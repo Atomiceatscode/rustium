@@ -147,6 +147,8 @@ impl Element {
     }
 }
 
+type Shows<'a> = &'a dyn Fn(NodeId, &Shadow) -> bool;
+
 /// A shadow root's properties.
 #[derive(Clone, Debug)]
 pub struct Shadow {
@@ -157,6 +159,8 @@ pub struct Shadow {
     pub manual_slots: bool,
     pub clonable: bool,
     pub serializable: bool,
+    /// It came with the markup, and no script has taken it over.
+    pub declared: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -932,6 +936,15 @@ impl Document {
             let c = self.import(from, c);
             self.append(copy, c);
         }
+        if let Some(s) = from.element(id).and_then(|e| e.shadow) {
+            if let Some(info) = from.shadow(s) {
+                let root = self.attach_shadow(Shadow { host: copy, ..info.clone() });
+                for &c in from.children(s) {
+                    let c = self.import(from, c);
+                    self.append(root, c);
+                }
+            }
+        }
         copy
     }
     /// Copies a node of another document without its children.
@@ -1094,13 +1107,42 @@ impl Document {
     }
 
     fn serialize_children(&self, id: NodeId, out: &mut String) {
-        let id = self.element(id).and_then(|e| e.template).unwrap_or(id);
-        for &c in self.children(id) {
-            self.serialize_node(c, out);
-        }
+        self.serialize_inside(id, None, out);
     }
 
+    /// The markup in a node, with the shadow roots that `shows` picks.
+    pub fn html_with_shadows(&self, id: NodeId, shows: &dyn Fn(NodeId, &Shadow) -> bool) -> String {
+        let mut out = String::new();
+        self.serialize_inside(id, Some(shows), &mut out);
+        out
+    }
+    fn serialize_inside(&self, id: NodeId, shows: Option<Shows>, out: &mut String) {
+        if let (Some(shows), Some(root)) = (shows, self.element(id).and_then(|e| e.shadow)) {
+            if let Some(s) = self.shadow(root).filter(|s| shows(root, s)) {
+                let _ = write!(out, "<template shadowrootmode=\"{}\"", if s.open { "open" } else { "closed" });
+                let flags = [
+                    (s.delegates_focus, "shadowrootdelegatesfocus=\"\""),
+                    (s.serializable, "shadowrootserializable=\"\""),
+                    (s.manual_slots, "shadowrootslotassignment=\"manual\""),
+                    (s.clonable, "shadowrootclonable=\"\""),
+                ];
+                for (_, name) in flags.iter().filter(|f| f.0) {
+                    let _ = write!(out, " {name}");
+                }
+                out.push('>');
+                self.serialize_inside(root, Some(shows), out);
+                out.push_str("</template>");
+            }
+        }
+        let id = self.element(id).and_then(|e| e.template).unwrap_or(id);
+        for &c in self.children(id) {
+            self.serialize_part(c, shows, out);
+        }
+    }
     fn serialize_node(&self, id: NodeId, out: &mut String) {
+        self.serialize_part(id, None, out);
+    }
+    fn serialize_part(&self, id: NodeId, shows: Option<Shows>, out: &mut String) {
         match &self.node(id).data {
             NodeData::Document | NodeData::Fragment | NodeData::Shadow(_) => self.serialize_children(id, out),
             NodeData::Doctype { name, .. } => {
@@ -1147,7 +1189,7 @@ impl Document {
                 if e.ns == Namespace::Html && is_void(&e.name) {
                     return;
                 }
-                self.serialize_children(id, out);
+                self.serialize_inside(id, shows, out);
                 let _ = write!(out, "</{}>", e.qualified());
             }
         }

@@ -281,7 +281,13 @@ fn offset_parent(core: &Core, n: NodeId) -> Option<NodeId> {
         let positioned = core.styles.get(p).is_some_and(|s| s.position != Position::Static || s.is_transformed() || s.holds_fixed());
         let table = still && ["td", "th", "table"].iter().any(|t| core.doc.is_html(p, t));
         if positioned || table || core.doc.is_html(p, "body") {
-            return Some(p);
+            // Not those in shadow trees that the element is not in.
+            if event::retarget(core, p, Some(n)) == p {
+                return Some(p);
+            }
+            if core.styles.get(p).is_some_and(|s| s.position == Position::Fixed) {
+                return None;
+            }
         }
         up = core.doc.flat_parent(p);
     }
@@ -418,7 +424,8 @@ fn try_into_view(vm: &mut Vm, n: NodeId, args: &[Value]) -> Res {
 }
 
 /// Elements under a point, topmost first.
-fn at_point(vm: &mut Vm, args: &[Value], all: bool) -> Res<Vec<NodeId>> {
+fn at_point(vm: &mut Vm, this: Value, args: &[Value], all: bool) -> Res<Vec<NodeId>> {
+    let from = as_node(vm, this);
     if args.len() < 2 {
         let n = args.len();
         return Err(vm.type_error(format!("2 arguments required, but only {n} present.")));
@@ -450,7 +457,7 @@ fn at_point(vm: &mut Vm, args: &[Value], all: bool) -> Res<Vec<NodeId>> {
         // Parts of tables do not count on their own.
         let row = |s: &ComputedStyle| s.display.is_table_part() && !matches!(s.display, Display::TableCell | Display::TableCaption);
         let Some(n) = n.filter(|&n| !all || !core.styles.get(n).is_some_and(|s| row(s))) else { continue };
-        let n = event::retarget(core, n, Some(core.doc.page));
+        let n = event::retarget(core, n, from.or(Some(core.doc.page)));
         if !out.contains(&n) {
             out.push(n);
         }
@@ -654,12 +661,12 @@ macro_rules! border {
 }
 
 const POINTS: &[M] = &[
-    M::Fn("elementFromPoint", 2, |vm, _, args| {
-        let l = at_point(vm, args, false)?;
+    M::Fn("elementFromPoint", 2, |vm, this, args| {
+        let l = at_point(vm, this, args, false)?;
         Ok(wrap_opt(vm, l.first().copied()))
     }),
-    M::Fn("elementsFromPoint", 2, |vm, _, args| {
-        let l = at_point(vm, args, true)?;
+    M::Fn("elementsFromPoint", 2, |vm, this, args| {
+        let l = at_point(vm, this, args, true)?;
         let l = wrap_all(vm, &l);
         Ok(Value::Obj(vm.new_array(l)))
     }),

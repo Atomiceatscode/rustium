@@ -461,8 +461,7 @@ pub struct Core {
     info: DocInfo,
     /// Scripts that have run or must never run.
     pub(crate) started: HashSet<NodeId>,
-    /// Shadow roots that came with the markup.
-    pub(crate) declared_shadows: HashSet<NodeId>,
+    pub(crate) slot_watch: crate::slots::SlotWatch,
     pub(crate) js: crate::js::Js,
     pub(crate) patterns: crate::validity::Patterns,
     /// Messages for the console: level and text.
@@ -596,7 +595,7 @@ impl Core {
             documents: HashMap::new(),
             info: DocInfo { mime: markup.mime.clone(), charset: markup.charset, url: None, quirks: false },
             started: HashSet::new(),
-            declared_shadows: HashSet::new(),
+            slot_watch: Default::default(),
             js: Default::default(),
             console: Vec::new(),
             rects: RefCell::new(None),

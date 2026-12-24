@@ -79,6 +79,9 @@ struct Step {
     /// target".
     target: Option<Target>,
     related: Option<NodeId>,
+    /// The root of a closed shadow tree, or a slot in one that the step
+    /// before is shown in.
+    closed: [bool; 2],
 }
 
 impl HostData for EventData {
@@ -527,7 +530,14 @@ pub(crate) fn fire(vm: &mut Vm, t: Target, e: ObjId) -> bool {
     let path = path(vm, t, &d, &kind);
     *d.path.borrow_mut() = path.clone();
     let mark = vm.mark();
-    let last_target = path.iter().rev().find_map(|s| s.target).unwrap_or(t);
+    let last = path.iter().rev().find(|s| s.target.is_some()).copied();
+    let last_target = last.and_then(|s| s.target).unwrap_or(t);
+    // Scripts outside of a shadow tree must not learn what is inside.
+    let inside = |vm: &mut Vm, n: NodeId| {
+        let doc = &core(vm).doc;
+        doc.shadow(doc.root(n)).is_some()
+    };
+    let hides = matches!(last_target, Target::Node(n) if inside(vm, n)) || last.and_then(|s| s.related).is_some_and(|r| inside(vm, r));
     if js(vm).listened.contains(&kind) {
         for (i, s) in path.iter().enumerate().rev() {
             let phase = if s.target.is_some() { 2 } else { 1 };
@@ -541,8 +551,15 @@ pub(crate) fn fire(vm: &mut Vm, t: Target, e: ObjId) -> bool {
             }
         }
     }
-    let target = target_value(vm, last_target);
+    let target = if hides { Value::Null } else { target_value(vm, last_target) };
     d.target.set(target);
+    let end = if d.bubbles.get() { path.last().copied() } else { last };
+    if let Some(r) = end.and_then(|s| s.related).filter(|_| d.related.get().is_some()) {
+        let (r, class) = (if hides { Value::Null } else { wrap(vm, r) }, host_object(vm, Value::Obj(e)).map_or(0, |h| h.class));
+        if let Some(i) = field_index(class, "relatedTarget") {
+            d.fields.borrow_mut()[i] = r;
+        }
+    }
     vm.release(mark);
     d.phase.set(0);
     d.current.set(Value::Null);
@@ -574,12 +591,18 @@ fn path(vm: &mut Vm, t: Target, d: &EventData, kind: &Str) -> Vec<Step> {
     let related = d.related.get();
     let route = d.route.borrow();
     if !route.is_empty() {
-        let step = |(i, &o): (usize, &ObjId)| Step { at: Target::Object(o), target: (i == 0).then_some(t), related };
+        let step = |(i, &o): (usize, &ObjId)| Step { at: Target::Object(o), target: (i == 0).then_some(t), related, closed: [false; 2] };
         return route.iter().enumerate().map(step).collect();
     }
-    let Target::Node(start) = t else { return vec![Step { at: t, target: Some(t), related }] };
+    let Target::Node(start) = t else { return vec![Step { at: t, target: Some(t), related, closed: [false; 2] }] };
     let core = core(vm);
-    let mut out = vec![Step { at: t, target: Some(t), related: related.map(|r| retarget(core, r, Some(start))) }];
+    let is_closed = |n: NodeId| core.doc.shadow(n).is_some_and(|s| !s.open);
+    let first = related.map(|r| retarget(core, r, Some(start)));
+    // Nothing happens between a node and itself.
+    if first == Some(start) && related != Some(start) {
+        return Vec::new();
+    }
+    let mut out = vec![Step { at: t, target: Some(t), related: first, closed: [is_closed(start), false] }];
     let root = core.doc.root(start);
     let mut cur = start;
     let mut target = start;
@@ -589,6 +612,7 @@ fn path(vm: &mut Vm, t: Target, d: &EventData, kind: &Str) -> Vec<Step> {
             None => core.doc.assigned_slot(cur).or_else(|| core.doc.parent(cur)),
         };
         let Some(next) = next else { break };
+        let slotted = core.doc.parent(cur) != Some(next) && core.doc.shadow(cur).is_none();
         cur = next;
         let visible = retarget(core, start, Some(next));
         let related_here = related.map(|r| retarget(core, r, Some(next)));
@@ -600,11 +624,12 @@ fn path(vm: &mut Vm, t: Target, d: &EventData, kind: &Str) -> Vec<Step> {
                 break;
             }
         }
-        out.push(Step { at: Target::Node(next), target: at_target, related: related_here });
+        let closed = [is_closed(next), slotted && is_closed(core.doc.root(next))];
+        out.push(Step { at: Target::Node(next), target: at_target, related: related_here, closed });
     }
     if cur == core.doc.page && !kind.is("load") {
         let related = related.map(|r| retarget(core, r, None));
-        out.push(Step { at: Target::Window, target: None, related });
+        out.push(Step { at: Target::Window, target: None, related, closed: [false; 2] });
     }
     out
 }
@@ -966,18 +991,34 @@ fn composed_path(vm: &mut Vm, this: Value, _: &[Value]) -> Res {
     let d = data(vm, this)?;
     let path = d.path.borrow().clone();
     let current = d.current.get();
-    let current = as_node(vm, current);
-    let mut out = Vec::new();
-    for s in path {
-        // Closed shadow trees stay hidden from what is outside of them.
-        if let Target::Node(n) = s.at {
-            let core = core(vm);
-            let root = core.doc.root(n);
-            let closed = core.doc.shadow(root).is_some_and(|s| !s.open);
-            if closed && !current.is_some_and(|c| core.doc.root(c) == root) {
-                continue;
-            }
+    let same = |a: Value, b: Value| matches!((a.as_obj(), b.as_obj()), (Some(a), Some(b)) if a == b);
+    let at = path.iter().position(|s| same(target_value(vm, s.at), current)).unwrap_or(0);
+    // Closed shadow trees stay hidden from what is outside of them. How deep
+    // each step is in them, from the one that the event is at.
+    let mut shown = vec![false; path.len()];
+    if let Some(s) = shown.get_mut(at) {
+        *s = true;
+    }
+    let (mut level, mut limit) = (0, 0);
+    for i in (0..at).rev() {
+        level += path[i].closed[0] as i32;
+        shown[i] = level <= limit;
+        if path[i].closed[1] {
+            level -= 1;
+            limit = limit.min(level);
         }
+    }
+    let (mut level, mut limit) = (0, 0);
+    for i in at + 1..path.len() {
+        level += path[i].closed[1] as i32;
+        shown[i] = level <= limit;
+        if path[i].closed[0] {
+            level -= 1;
+            limit = limit.min(level);
+        }
+    }
+    let mut out = Vec::new();
+    for (s, _) in path.into_iter().zip(shown).filter(|s| s.1) {
         let v = target_value(vm, s.at);
         out.push(v);
     }

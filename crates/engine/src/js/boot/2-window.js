@@ -1754,6 +1754,7 @@ Object.defineProperty(global, Symbol.toStringTag, { value: 'Window', configurabl
 
 // ---- custom elements -----------------------------------------------------
 
+const withoutInternals = new Set();
 const definitions = new Map(), constructors = new Map(), waiting = new Map();
 const RESERVED = new Set(['annotation-xml', 'color-profile', 'font-face', 'font-face-src', 'font-face-uri', 'font-face-format', 'font-face-name', 'missing-glyph']);
 const validName = (n) => /^[a-z][^A-Z\0\t\n\f\r />]*$/.test(n) && n.includes('-') && !RESERVED.has(n);
@@ -1781,8 +1782,10 @@ class CustomElementRegistry {
     void adoptedCallback;
     let observed = [];
     if (changed) { const o = ctor.observedAttributes; if (o !== undefined) observed = sequence(o).map(String); }
+    let disabled = ctor.disabledFeatures; disabled = disabled === undefined ? [] : sequence(disabled).map(String);
+    if (disabled.includes('internals')) withoutInternals.add(name);
     definitions.set(name, ctor); constructors.set(ctor, name);
-    N.defineElement(name, local, ctor, observed, connected, disconnected, changed);
+    N.defineElement(name, local, ctor, observed, connected, disconnected, changed, disabled.includes('shadow'));
     waiting.get(name)?.resolve(ctor); waiting.delete(name);
   }
   get(name) { return definitions.get(`${name}`); }

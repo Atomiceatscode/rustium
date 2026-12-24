@@ -434,6 +434,7 @@ fill(HTMLElement, {
   attachInternals() {
     const name = this.localName;
     if (!name.includes('-') || !definitions.has(name)) throw error('NotSupportedError', "Failed to execute 'attachInternals' on 'HTMLElement': Unable to attach ElementInternals to non-custom elements.");
+    if (withoutInternals.has(name)) throw error('NotSupportedError', "Failed to execute 'attachInternals' on 'HTMLElement': ElementInternals is disabled by disabledFeature static field.");
     if (internals.has(this)) throw error('NotSupportedError', "Failed to execute 'attachInternals' on 'HTMLElement': ElementInternals for the specified element was already attached.");
     const i = new ElementInternals(SECRET, this);
     internals.set(this, i);

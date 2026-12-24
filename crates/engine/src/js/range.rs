@@ -820,7 +820,7 @@ pub(super) const DEFS: &[Def] = &[
                 let doc = &core(vm).doc;
                 let at = std::iter::successors(Some(s.0), |&n| doc.parent(n)).find(|&n| doc.element(n).is_some());
                 let at = at.or(doc.document_element()).unwrap_or(doc.page);
-                let f = node::parse_to_fragment(vm, at, &html, true);
+                let f = node::parse_to_fragment(vm, at, &html, true, false);
                 Ok(wrap(vm, f))
             }),
             M::Fn("getClientRects", 0, |vm, this, _| {

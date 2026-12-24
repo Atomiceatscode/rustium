@@ -105,7 +105,7 @@ fn run(case: &Case, scripting: bool) -> String {
                 Some(("math", n)) => (Namespace::MathMl, n),
                 _ => (Namespace::Html, ctx.as_str()),
             };
-            rustium_html::parse_fragment(&case.data, scripting, ns, name, vec![])
+            rustium_html::parse_fragment(&case.data, scripting, ns, name, vec![], false)
         }
     };
     let mut out = String::new();

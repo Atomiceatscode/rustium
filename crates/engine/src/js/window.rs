@@ -1261,7 +1261,8 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             string(vm, s)
         }),
         M::Fn("currentScript", 0, |vm, _, _| {
-            let n = core(vm).js.scripts.current;
+            let c = core(vm);
+            let n = c.js.scripts.current.filter(|&n| c.doc.shadow(c.doc.root(n)).is_none());
             Ok(wrap_opt(vm, n))
         }),
         M::Fn("write", 1, |vm, _, args| {
