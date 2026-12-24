@@ -1936,9 +1936,9 @@ impl Core {
     }
     /// How far the page can scroll in each direction.
     pub fn scroll_range(&self) -> Rect {
-        let fixed = |o| matches!(o, Overflow::Hidden | Overflow::Clip);
-        let Some(l) = self.layout.as_ref().filter(|_| !fixed(self.styles.overflow.1)) else { return Rect::new(0.0, 0.0, 0.0, 0.0) };
+        let Some(l) = self.layout.as_ref() else { return Rect::new(0.0, 0.0, 0.0, 0.0) };
         let ((w, h), all) = (self.port(), self.page_area(l));
+        // Scripts can move even what is hidden.
         Rect { x0: all.x0, y0: all.y0, x1: (all.x1 - w).max(0.0), y1: (all.y1 - h).max(0.0) }
     }
 

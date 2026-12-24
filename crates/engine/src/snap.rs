@@ -102,7 +102,11 @@ impl Snap {
     }
     fn is_seen(&self, a: &Area, i: usize, at: f32) -> bool {
         let (lo, hi) = (a.lo[i] - at, a.hi[i] - at);
-        if hi - lo < 0.01 { hi >= 0.0 && lo <= self.size[i] } else { hi > 0.01 && lo < self.size[i] - 0.01 }
+        hi >= 0.0 && lo <= self.size[i]
+    }
+    /// Whether some of a box is really in sight.
+    fn shows(&self, a: &Area, i: usize, at: f32) -> bool {
+        a.hi[i] > at + 0.01 && a.lo[i] < at + self.size[i] - 0.01
     }
     /// The places where a box fills all that can be seen.
     fn cover(&self, a: &Area, i: usize) -> Option<(f32, f32)> {
@@ -126,7 +130,7 @@ impl Snap {
             let Some((lo, hi)) = self.cover(a, i) else { continue };
             let at = to.clamp(lo, hi.max(lo));
             let mut free = true;
-            for (b, p) in seen.iter().filter(|(b, p)| self.cover(b, i).is_none() && self.is_seen(b, i, at) && (*p - at).abs() > 0.5) {
+            for (b, p) in seen.iter().filter(|(b, p)| self.cover(b, i).is_none() && self.shows(b, i, at) && (*p - at).abs() > 0.5) {
                 free = false;
                 let after = b.hi[i] - self.pad[i][0];
                 let before = b.lo[i] - (self.size[i] - self.pad[i][1]);
@@ -135,7 +139,8 @@ impl Snap {
                 if next - p > self.room(i) && (lo..=hi).contains(&after) {
                     all.push((after, a.node, false));
                 }
-                if p - last > self.room(i) && (lo..=hi).contains(&before) {
+                let end = seen.iter().filter(|s| s.1 < p - 0.5 && self.cover(s.0, i).is_none()).map(|s| s.0.hi[i] - self.pad[i][0]).fold(f32::NEG_INFINITY, f32::max);
+                if p - last > self.room(i) && before >= end && (lo..=hi).contains(&before) {
                     all.push((before, a.node, false));
                 }
             }
@@ -169,28 +174,23 @@ impl Snap {
             return self.settle_pair(to, from);
         }
         let start = |i: usize| from.map(|f| f[i]);
-        let one = |i: usize, cross: f32| self.find(i, to[i], start(i), cross).map(|f| f.0);
+        let one = |i: usize, cross: f32| self.find(i, to[i], start(i), cross);
         let (x, y) = (one(0, to[1]), one(1, to[0]));
         match (x, y) {
-            (Some(x), Some(y)) => {
+            (Some((x, a)), Some((y, b))) => {
                 // Both have to be seen in the end.
-                let fits = |i: usize, p: f32, cross: f32| {
-                    self.areas.iter().any(|a| {
-                        self.is_seen(a, 1 - i, cross)
-                            && (self.place(a, i).is_some_and(|q| (q - p).abs() < 0.5) || self.cover(a, i).is_some_and(|c| (c.0 - 0.5..=c.1 + 0.5).contains(&p)))
-                    })
-                };
-                if fits(0, x, y) && fits(1, y, x) {
+                let fits = |n: NodeId, i: usize, cross: f32| self.areas.iter().any(|a| a.node == n && self.is_seen(a, i, cross));
+                if fits(a, 1, y) && fits(b, 0, x) {
                     return [x, y];
                 }
                 let (dx, dy) = ((x - to[0]).abs(), (y - to[1]).abs());
-                if dx <= dy { [x, one(1, x).unwrap_or(to[1])] } else { [one(0, y).unwrap_or(to[0]), y] }
+                if dx <= dy { [x, one(1, x).map_or(to[1], |f| f.0)] } else { [one(0, y).map_or(to[0], |f| f.0), y] }
             }
             (x, y) => {
                 // What was not seen before may be so now.
-                let x = x.or_else(|| one(0, y?));
-                let y = y.or_else(|| one(1, x?));
-                [x.unwrap_or(to[0]), y.unwrap_or(to[1])]
+                let x = x.or_else(|| one(0, y?.0));
+                let y = y.or_else(|| one(1, x?.0));
+                [x.map_or(to[0], |f| f.0), y.map_or(to[1], |f| f.0)]
             }
         }
     }
@@ -242,10 +242,15 @@ impl Snap {
 impl Core {
     /// Which of the boxes at the right place is followed.
     fn chosen(&self, s: &Snap, level: &[Vec<NodeId>; 2]) -> [Option<NodeId>; 2] {
-        let depth = |n: NodeId| s.areas.iter().find(|a| a.node == n).map_or(0, |a| a.depth);
+        let depth = |n: NodeId, i: usize| {
+            if !level[i].iter().any(|&m| m != n && std::iter::successors(self.doc.flat_parent(n), |&p| self.doc.flat_parent(p)).any(|p| p == m)) {
+                return 0;
+            }
+            s.areas.iter().find(|a| a.node == n).map_or(0, |a| a.depth)
+        };
         [0, 1].map(|i| {
             let best = level[i].iter().enumerate().max_by_key(|(k, &n)| {
-                (self.asked_for(n), level[1 - i].contains(&n), depth(n), std::cmp::Reverse(*k))
+                (self.asked_for(n), depth(n, i), level[1 - i].contains(&n), std::cmp::Reverse(*k))
             });
             best.map(|b| *b.1)
         })
@@ -408,9 +413,9 @@ impl Core {
     }
 
     /// Takes note of what is rested at, now that scrolling has ended.
-    pub(crate) fn rested(&mut self, at: At) {
+    pub(crate) fn rested(&mut self, at: At, place: (f32, f32)) {
         let Some(s) = self.snaps.now.get(&at).cloned() else { return };
-        let level = s.level(both(self.scrolled_to(at)));
+        let level = s.level(both(place));
         let held = self.chosen(&s, &level);
         self.rest_with(at, &s, held, level);
     }
@@ -481,10 +486,21 @@ impl Core {
                         to[i] = s.place(a, i).unwrap_or(cur[i]);
                     }
                 }
-                for i in 0..2 {
-                    let hidden = |n: NodeId| s.areas.iter().any(|a| a.node == n && !s.is_seen(a, 1 - i, to[1 - i]));
-                    if held[i].is_some_and(hidden) && held[1 - i] != held[i] {
-                        held[i] = None;
+                if let ([Some(a), Some(b)], true) = (held, held[0] != held[1]) {
+                    let hidden = |n: NodeId, i: usize| s.areas.iter().any(|a| a.node == n && !s.is_seen(a, i, to[i]));
+                    if hidden(a, 1) || hidden(b, 0) {
+                        // One of them has to go, and rather not that of the block axis.
+                        let block = s.upright as usize;
+                        let (x, y) = (self.asked_for(a), self.asked_for(b));
+                        let keep = if x == y { block } else { (y > x) as usize };
+                        held[1 - keep] = None;
+                        to[1 - keep] = cur[1 - keep];
+                        // It may do for both.
+                        if let Some(a) = s.areas.iter().find(|a| Some(a.node) == held[keep]) {
+                            if let Some(p) = s.place(a, 1 - keep) {
+                                (held[1 - keep], to[1 - keep]) = (held[keep], p);
+                            }
+                        }
                     }
                 }
             }
@@ -500,7 +516,7 @@ impl Core {
             let level = s.level(to);
             let new = self.chosen(&s, &level);
             let held = [0, 1].map(|i| held[i].filter(|n| level[i].contains(n)).or(new[i]));
-            let changed = old.as_ref().is_some_and(|o| o.looks != looks);
+            let changed = old.as_ref().map_or(self.js.scripts.is_complete(), |o| o.looks != looks);
             self.rest_with(at, &s, held, level);
             if (to[0] - cur[0]).abs() > 0.01 || (to[1] - cur[1]).abs() > 0.01 {
                 self.put(at, (to[0], to[1]), if changed { Pace::Auto } else { Pace::Instant });
@@ -537,7 +553,7 @@ impl Core {
                 self.put(at, (to[0], to[1]), Pace::Smooth);
                 self.foretell(at, (to[0], to[1]));
             } else {
-                self.rested(at);
+                self.rested(at, (cur[0], cur[1]));
             }
         }
     }

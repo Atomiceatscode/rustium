@@ -85,9 +85,8 @@ impl Core {
         let to = self.rest_at(at, to, by);
         self.snaps.loose.remove(&at);
         self.snaps.moved.insert(at);
-        let id = self.put(at, to, pace);
-        if id.is_some() { self.foretell(at, to) } else { self.rested(at) }
-        id
+        if self.is_smooth(at, pace) && to != self.scrolled_to(at) { self.foretell(at, to) } else { self.rested(at, to) }
+        self.put(at, to, pace)
     }
 
     /// Scrolls to exactly this place.
@@ -138,11 +137,7 @@ impl Core {
                 self.glides.done.push((id, false));
             }
             if t >= 1.0 {
-                match at {
-                    Some(n) => drop(self.scroll.elements.insert(n, place)),
-                    None => self.scroll.page = place,
-                }
-                self.rested(at);
+                self.rested(at, place);
             }
             if t > 0.0 {
                 self.set_scroll(at, place, t >= 1.0);

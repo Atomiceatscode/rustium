@@ -118,9 +118,8 @@ fn scroll_position(core: &mut Core, n: NodeId) -> (f32, f32) {
         core.update();
         return core.scroll.page;
     }
-    if core.scroll.elements.contains_key(&n) {
-        core.update_within(n);
-    }
+    // Something may come to rest elsewhere.
+    core.update_within(n);
     core.scroll.elements.get(&n).copied().unwrap_or_default()
 }
 
@@ -150,12 +149,16 @@ pub(crate) enum Align {
     Center,
     End,
     Nearest,
+    /// As `Nearest`, but in the middle if nothing of it was to be seen.
+    Needed,
 }
 fn aligned(at: Align, (from, to): (f32, f32), size: f32) -> f32 {
     match at {
         Align::Start => from,
         Align::End => to - size,
         Align::Center => (from + to - size) / 2.0,
+        Align::Needed if to <= 0.0 || from >= size => aligned(Align::Center, (from, to), size),
+        Align::Needed => aligned(Align::Nearest, (from, to), size),
         Align::Nearest if from >= 0.0 && to <= size => 0.0,
         Align::Nearest if from <= 0.0 && to >= size => 0.0,
         Align::Nearest if (from < 0.0) == (to - from <= size) => from,
@@ -186,7 +189,9 @@ fn bring_into_view(core: &mut Core, n: NodeId, r: Rect, block: Align, inline: Al
     let mut out = Vec::new();
     let Some(s) = core.styles.get(n).cloned() else { return out };
     let m = sides_of(&s, "scroll-margin", (0.0, 0.0));
-    let mut r = Rect { x0: r.x0 - m[3], y0: r.y0 - m[0], x1: r.x1 + m[1], y1: r.y1 + m[2] };
+    let around = |r: &Rect| Rect { x0: r.x0 - m[3], y0: r.y0 - m[0], x1: r.x1 + m[1], y1: r.y1 + m[2] };
+    let mut own = r;
+    let mut r = around(&r);
     // Which side things start at depends on how the text runs.
     let course = s.text.course();
     let physical = |at: Align, start: usize| match at {
@@ -211,6 +216,7 @@ fn bring_into_view(core: &mut Core, n: NodeId, r: Rect, block: Align, inline: Al
         let Some(port) = client_rect(core, p) else { continue };
         let (w, h) = client_size(core, p);
         let Some((f, ..)) = fragment(core, p) else { continue };
+        let edge = Rect::new(port.x0 + s.border(3) + f.bars[3], port.y0 + s.border(0) + f.bars[0], w, h);
         let pad = sides_of(&s, "scroll-padding", (w, h));
         let (px, py) = (port.x0 + s.border(3) + f.bars[3] + pad[3], port.y0 + s.border(0) + f.bars[0] + pad[0]);
         let (w, h) = ((w - pad[1] - pad[3]).max(0.0), (h - pad[0] - pad[2]).max(0.0));
@@ -219,9 +225,16 @@ fn bring_into_view(core: &mut Core, n: NodeId, r: Rect, block: Align, inline: Al
         let max = scroll_range(f);
         let old = scroll_position(core, p);
         let to = ((old.0 + dx).clamp(max.x0, max.x1), (old.1 + dy).clamp(max.y0, max.y1));
+        let to = core.rest_at(Some(p), to, false);
         out.extend(core.move_to(Some(p), to, pace, false));
         // This is where it will be.
-        r = Rect { x0: r.x0 + old.0 - to.0, x1: r.x1 + old.0 - to.0, y0: r.y0 + old.1 - to.1, y1: r.y1 + old.1 - to.1 };
+        own = Rect { x0: own.x0 + old.0 - to.0, x1: own.x1 + old.0 - to.0, y0: own.y0 + old.1 - to.1, y1: own.y1 + old.1 - to.1 };
+        // Only what can be seen of it matters further out.
+        let seen = Rect { x0: own.x0.max(edge.x0), x1: own.x1.min(edge.x1), y0: own.y0.max(edge.y0), y1: own.y1.min(edge.y1) };
+        if seen.x0 < seen.x1 && seen.y0 < seen.y1 {
+            own = seen;
+        }
+        r = around(&own);
         if nearest {
             return out;
         }
@@ -994,12 +1007,8 @@ pub(super) const DEFS: &[Def] = &[
                 let n = element(vm, this)?;
                 let center = arg(args, 0).is_undefined() || vm.truthy(arg(args, 0));
                 let core = core(vm);
-                let hidden = client_rect(core, n)
-                    .is_some_and(|r| r.y0 < 0.0 || r.y1 > core.viewport.height || r.x0 < 0.0 || r.x1 > core.viewport.width);
-                if hidden {
-                    let a = if center { Align::Center } else { Align::Nearest };
-                    scroll_into_view(core, n, a, a, Pace::Instant, false);
-                }
+                let a = if center { Align::Needed } else { Align::Nearest };
+                scroll_into_view(core, n, a, a, Pace::Auto, false);
                 Ok(Value::Undefined)
             }),
             M::Get("currentCSSZoom", |vm, this, _| {

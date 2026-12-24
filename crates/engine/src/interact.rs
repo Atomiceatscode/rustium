@@ -108,7 +108,8 @@ impl Core {
             }
         }
         let (sx, sy) = self.scroll.page;
-        self.scroll_to(sx + dx, sy + dy);
+        let still = |o| matches!(o, rustium_css::style::Overflow::Hidden | rustium_css::style::Overflow::Clip);
+        self.scroll_to(if still(self.styles.overflow.0) { sx } else { sx + dx }, if still(self.styles.overflow.1) { sy } else { sy + dy });
         if self.scroll.page != (sx, sy) {
             self.let_loose(None, (sx, sy));
         }
@@ -1043,7 +1044,7 @@ pub(crate) fn focus_element(vm: &mut Vm, n: NodeId, scroll: bool) {
         return;
     }
     core_.update();
-    if !js::is_focusable(core_, target) {
+    if !js::is_focusable(core_, target) && !scrolls_itself(core_, target) {
         return;
     }
     if core_.styles.get(target).is_none() {
@@ -1054,7 +1055,7 @@ pub(crate) fn focus_element(vm: &mut Vm, n: NodeId, scroll: bool) {
     set_focus(vm, Some(target));
     core(vm).show_for(target);
     if scroll {
-        js::scroll_into_view(core(vm), target, js::Align::Nearest, js::Align::Nearest, crate::glide::Pace::Instant, false);
+        js::scroll_into_view(core(vm), target, js::Align::Needed, js::Align::Needed, crate::glide::Pace::Instant, false);
     }
 }
 
@@ -1084,11 +1085,23 @@ pub(crate) fn settle_focus(vm: &mut Vm) {
     let Some(n) = core_.focused else { return };
     core_.update();
     let shown = core_.styles.get(n).is_some_and(|s| s.text.visible && s.display != rustium_css::style::Display::None);
-    let able = js::is_focusable(core_, n) || (core_.doc.is_html(n, "dialog") && !js::is_blocked(core_, n));
+    let able = js::is_focusable(core_, n) || scrolls_itself(core_, n) || (core_.doc.is_html(n, "dialog") && !js::is_blocked(core_, n));
     // Areas are never shown themselves.
     if !(shown || core_.doc.is_html(n, "area")) || !able {
         set_focus(vm, None);
     }
+}
+
+/// Whether an element has more in it than it shows, and a way to see it.
+fn scrolls_itself(core: &Core, n: NodeId) -> bool {
+    use rustium_css::style::Overflow;
+    let moves = |o| matches!(o, Overflow::Auto | Overflow::Scroll);
+    if !core.styles.get(n).is_some_and(|s| moves(s.overflow_x) || moves(s.overflow_y)) || js::is_blocked(core, n) {
+        return false;
+    }
+    let Some((f, ..)) = core.layout.as_ref().and_then(|l| crate::core::find_fragment(l, n, 0.0, 0.0)) else { return false };
+    let r = rustium_paint::scroll_range(f);
+    moves(f.style.overflow_x) && r.w() > 0.5 || moves(f.style.overflow_y) && r.h() > 0.5
 }
 
 /// Moves the focus to the next or previous element in order.
@@ -1124,7 +1137,12 @@ fn tab_stops(core: &Core) -> Vec<NodeId> {
             if stop && index >= 0 {
                 out.push((key(index), Stop::One(n)));
             }
+            let had = out.len();
             collect(core, &doc.flat_children(n), out);
+            // What scrolls can do so with the keyboard, too.
+            if out.len() == had && !stop && shown && given.is_none() && scrolls_itself(core, n) {
+                out.push((key(0), Stop::One(n)));
+            }
         }
     }
     fn walk(core: &Core, nodes: &[NodeId], out: &mut Vec<NodeId>) {
