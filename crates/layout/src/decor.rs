@@ -1,7 +1,7 @@
 //! Lines that decorate text, and the marks that emphasise it.
 
 use crate::boxes::BoxId;
-use crate::fonts::{FontMetrics, Glyph, ShapedText};
+use crate::fonts::{FontContext, FontMetrics, Glyph, ShapedText};
 use crate::{Fragment, FragmentKind, Layouter};
 use rustium_css::style::*;
 use rustium_css::tokenizer::Token;
@@ -155,56 +155,62 @@ fn takes_mark(c: char) -> bool {
     )
 }
 
+/// The lines that a style asks for.
+pub fn decoration(fonts: &mut FontContext, s: &ComputedStyle) -> Option<Decoration> {
+    if !s.text_decoration.any() {
+        return None;
+    }
+    let size = s.text.font_size;
+    let m = fonts.metrics(&s.text);
+    let own = fonts.underline(&s.text);
+    let usual = usual_thickness(size);
+    let thickness = match own {
+        Some((_, t)) if is(s, "text-decoration-thickness", "from-font") => t.max(1.0),
+        _ => length(s, "text-decoration-thickness").map_or(usual, |t| t.floor().max(1.0)),
+    };
+    let look = [("double", LineLook::Double), ("dotted", LineLook::Dotted), ("dashed", LineLook::Dashed), ("wavy", LineLook::Wavy)]
+        .into_iter()
+        .find(|l| is(s, "text-decoration-style", l.0))
+        .map_or(LineLook::Solid, |l| l.1);
+    let upright = s.is_vertical() && s.text.text_orientation != TextOrientation::Sideways
+        && !matches!(s.text.writing_mode, WritingMode::SidewaysLr | WritingMode::SidewaysRl);
+    let on = |k| is(s, "text-underline-position", k);
+    let place = match own {
+        Some((p, _)) if on("from-font") => UnderlinePlace::At(p),
+        _ if on("under") || upright => UnderlinePlace::Under,
+        _ => UnderlinePlace::Auto,
+    };
+    Some(Decoration {
+        lines: s.text_decoration,
+        color: s.text_decoration_color.unwrap_or_else(|| s.text_stroke().filter(|t| t.1.a > 0).map_or_else(|| s.text_fill(), |t| t.1)),
+        look,
+        thickness,
+        gap: (usual / 2.0).ceil().max(1.0),
+        place,
+        offset: length(s, "text-underline-offset"),
+        swapped: upright && (on("right") || !on("left") && is_eastern(s)),
+        skips_all: is(s, "text-decoration-skip-ink", "all"),
+        skips_ink: !is(s, "text-decoration-skip-ink", "none"),
+        top: 0.0,
+        ascent: m.ascent,
+        descent: m.descent,
+        from: 0.0,
+        to: 0.0,
+        before: 0.0,
+        after: 0.0,
+        alone: s.repeats_edges(),
+        usual: s.raw("text-decoration-thickness").is_none(),
+        inset: inset_of(s),
+        baseline: 0.0,
+        above: m.ascent,
+    })
+}
+
 impl Layouter<'_> {
     /// The lines of an element, if it has any.
     pub(crate) fn decoration(&mut self, s: &ComputedStyle) -> Option<Decoration> {
-        if !s.text_decoration.any() {
-            return None;
-        }
-        let size = s.text.font_size;
-        let m = self.fonts.metrics(&s.text);
-        let own = self.fonts.underline(&s.text);
-        let usual = usual_thickness(size);
-        let thickness = match own {
-            Some((_, t)) if is(s, "text-decoration-thickness", "from-font") => t.max(1.0),
-            _ => length(s, "text-decoration-thickness").map_or(usual, |t| t.floor().max(1.0)),
-        };
-        let look = [("double", LineLook::Double), ("dotted", LineLook::Dotted), ("dashed", LineLook::Dashed), ("wavy", LineLook::Wavy)]
-            .into_iter()
-            .find(|l| is(s, "text-decoration-style", l.0))
-            .map_or(LineLook::Solid, |l| l.1);
-        let upright = s.is_vertical() && s.text.text_orientation != TextOrientation::Sideways
-            && !matches!(s.text.writing_mode, WritingMode::SidewaysLr | WritingMode::SidewaysRl);
-        let on = |k| is(s, "text-underline-position", k);
-        let place = match own {
-            Some((p, _)) if on("from-font") => UnderlinePlace::At(p),
-            _ if on("under") || upright => UnderlinePlace::Under,
-            _ => UnderlinePlace::Auto,
-        };
-        Some(Decoration {
-            lines: s.text_decoration,
-            color: s.text_decoration_color.unwrap_or_else(|| s.text_stroke().filter(|t| t.1.a > 0).map_or_else(|| s.text_fill(), |t| t.1)),
-            look,
-            thickness,
-            gap: (usual / 2.0).ceil().max(1.0),
-            place,
-            offset: length(s, "text-underline-offset"),
-            swapped: upright && (on("right") || !on("left") && is_eastern(s)),
-            skips_all: is(s, "text-decoration-skip-ink", "all"),
-            skips_ink: !is(s, "text-decoration-skip-ink", "none"),
-            top: 0.0,
-            ascent: m.ascent,
-            descent: m.descent,
-            from: 0.0,
-            to: 0.0,
-            before: 0.0,
-            after: 0.0,
-            alone: s.repeats_edges(),
-            usual: s.raw("text-decoration-thickness").is_none(),
-            inset: inset_of(s),
-            baseline: 0.0,
-            above: self.line_metrics(&s.text).ascent,
-        })
+        let above = self.line_metrics(&s.text).ascent;
+        decoration(self.fonts, s).map(|d| Decoration { above, ..d })
     }
 
     /// Fits lines from the blocks around some text to the text.

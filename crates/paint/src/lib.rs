@@ -28,8 +28,9 @@ use canvas::{premultiply, Mask, Paint, PathBuilder};
 use effects::Lens;
 use rustium_css::effects::{Filter, RefBox};
 use rustium_css::gradient::{Gradient, Line};
+use rustium_css::highlight::{HighlightLook, Ink};
 use rustium_css::style::*;
-use rustium_css::{Color, ComputedStyle, PseudoElement, Size, StyleTree};
+use rustium_css::{Color, ComputedStyle, Size, StyleTree};
 use rustium_dom::{Document, NodeId};
 use rustium_layout::{FaceId, FontContext, Fragment, FragmentKind, Replaced, Shape, TextRun};
 use std::collections::HashMap;
@@ -136,6 +137,15 @@ pub struct Scroll {
     pub elements: HashMap<NodeId, (f32, f32)>,
 }
 
+/// What highlights add to text.
+struct Added {
+    lines: Vec<(rustium_layout::Decoration, Color)>,
+    stroke: Option<(f32, Color)>,
+}
+
+/// A part of a text, or a whole image, that is highlighted.
+pub type Highlighted = (u32, u32, Rc<HighlightLook>);
+
 /// Everything needed to paint a page or to look something up in it.
 pub struct Scene<'a> {
     pub doc: &'a Document,
@@ -144,8 +154,8 @@ pub struct Scene<'a> {
     pub scroll: &'a Scroll,
     /// Device pixels per CSS pixel.
     pub scale: f32,
-    /// Selected parts of texts that have a style of their own for it.
-    pub selection: HashMap<NodeId, (u32, u32)>,
+    /// Highlighted parts of texts and what they look like, the topmost last.
+    pub highlights: HashMap<NodeId, Vec<Highlighted>>,
 }
 
 /// What lies under a point.
@@ -2075,6 +2085,22 @@ impl<'a> Painter<'a> {
     // ---- replaced elements --------------------------------------------
 
     fn paint_replaced(&mut self, f: &Fragment, x: f32, y: f32, cx: &Context) {
+        self.paint_picture(f, x, y, cx);
+        // Highlights lie on top of pictures.
+        let Some(l) = f.node.and_then(|n| self.scene.highlights.get(&n)) else { return };
+        if self.drawing() && !self.stencil && f.style.text.visible {
+            let p = &f.padding;
+            let content = padding_box(f, x, y).inset(p[TOP], p[RIGHT], p[BOTTOM], p[LEFT]);
+            let mut text = f.style.text.color;
+            for h in l {
+                text = h.2.color.unwrap_or(text);
+                if let Some(b) = h.2.background {
+                    self.fill_rect(&content, b.on(text), cx);
+                }
+            }
+        }
+    }
+    fn paint_picture(&mut self, f: &Fragment, x: f32, y: f32, cx: &Context) {
         let FragmentKind::Replaced(kind) = &f.kind else { return };
         let s = &f.style;
         let svg = matches!(kind, Replaced::Svg { .. });
@@ -2208,16 +2234,113 @@ impl<'a> Painter<'a> {
             return;
         }
         if self.stencil {
-            return self.draw_text(f, t, x, y, Some(Color::BLACK), cx);
+            return self.draw_text(f, t, x, y, Some(Color::BLACK), None, cx);
         }
-        for b in s.text.shadow.iter().rev() {
-            let color = b.color.unwrap_or(s.text.color);
+        self.draw_shadows(&s.text.shadow, s.text.color, f, t, (x, y), None, cx);
+        match f.node.and_then(|n| self.scene.highlights.get(&n)) {
+            Some(l) if l.iter().any(|h| part_of(&r, s.text.writing_mode, t, h.0, h.1).is_some()) => self.paint_highlighted(l, f, t, (x, y), cx),
+            _ => self.draw_text(f, t, x, y, None, None, cx),
+        }
+    }
+
+    /// Draws text of which parts are highlighted.
+    fn paint_highlighted(&mut self, l: &[Highlighted], f: &Fragment, t: &TextRun, (x, y): (f32, f32), cx: &Context) {
+        let (s, r) = (&f.style, border_box(f, x, y));
+        let mode = s.text.writing_mode;
+        let own = s.text.color;
+        // The pieces between all places where a highlight starts or ends.
+        let mut cuts: Vec<u32> = l.iter().flat_map(|h| [h.0, h.1]).collect();
+        cuts.sort_unstable();
+        cuts.dedup();
+        let along = |p: &Rect| match mode {
+            WritingMode::HorizontalTb => (p.x0, p.x1),
+            _ => (p.y0, p.y1),
+        };
+        let mut pieces: Vec<(Rect, Vec<&HighlightLook>)> = Vec::new();
+        for w in cuts.windows(2) {
+            let over: Vec<&HighlightLook> = l.iter().filter(|h| h.0 <= w[0] && w[1] <= h.1).map(|h| &*h.2).collect();
+            if let Some(p) = part_of(&r, mode, t, w[0], w[1]).filter(|_| !over.is_empty()) {
+                pieces.push((p, over));
+            }
+        }
+        // The colour of the text with the first highlights only.
+        let ink = |over: &[&HighlightLook]| over.iter().rev().find_map(|h| h.color);
+        for h in l {
+            match h.2.background {
+                Some(Ink::Given(c)) => {
+                    if let Some(p) = part_of(&r, mode, t, h.0, h.1) {
+                        self.fill_rect(&p, c, cx);
+                    }
+                }
+                Some(Ink::Current) => {
+                    for (p, over) in &pieces {
+                        if let Some(i) = over.iter().position(|o| std::ptr::eq(*o, &*h.2)) {
+                            self.fill_rect(p, ink(&over[..=i]).unwrap_or(own), cx);
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        pieces.sort_by(|a, b| along(&a.0).0.total_cmp(&along(&b.0).0));
+        // An endless strip across the line.
+        let edge = 1e6;
+        let strip = |a: f32, b: f32| match mode {
+            WritingMode::HorizontalTb => Rect { x0: a, x1: b, y0: -edge, y1: edge },
+            _ => Rect { y0: a, y1: b, x0: -edge, x1: edge },
+        };
+        for (p, over) in &pieces {
+            let (a, b) = along(p);
+            for (i, h) in over.iter().enumerate() {
+                self.draw_shadows(&h.shadow, ink(&over[..=i]).unwrap_or(own), f, t, (x, y), Some(strip(a, b)), cx);
+            }
+        }
+        let mut from = -edge;
+        for (p, over) in &pieces {
+            let (a, b) = along(p);
+            if a > from {
+                let clip = cx.clip.intersect(&strip(from, a), &[(0.0, 0.0); 4], &cx.m);
+                self.draw_text(f, t, x, y, None, None, &Context { clip, ..cx.clone() });
+            }
+            from = from.max(b);
+            let cx = &Context { clip: cx.clip.intersect(&strip(a, b), &[(0.0, 0.0); 4], &cx.m), ..cx.clone() };
+            let mut lines = Vec::new();
+            for (i, h) in over.iter().enumerate() {
+                let Some(s) = &h.lines else { continue };
+                let Some(mut d) = rustium_layout::decoration(self.fonts, s) else { continue };
+                let color = s.text_decoration_color.or(ink(&over[..=i])).unwrap_or(own);
+                d.top = t.baseline - d.ascent;
+                lines.push((d, color));
+            }
+            let fill = over.iter().rev().find_map(|h| h.fill);
+            let added = Added { lines, stroke: over.iter().rev().find_map(|h| h.stroke) };
+            self.draw_text(f, t, x, y, fill.or(ink(over)), Some(&added), cx);
+        }
+        if from < edge {
+            let clip = cx.clip.intersect(&strip(from, edge), &[(0.0, 0.0); 4], &cx.m);
+            self.draw_text(f, t, x, y, None, None, &Context { clip, ..cx.clone() });
+        }
+    }
+
+    /// Draws shadows of text, or of what is in an area of it.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_shadows(&mut self, l: &[rustium_css::style::Shadow], own: Color, f: &Fragment, t: &TextRun, (x, y): (f32, f32), area: Option<Rect>, cx: &Context) {
+        let r = border_box(f, x, y);
+        for b in l.iter().rev() {
+            let color = b.color.unwrap_or(own);
             let sigma = b.blur / 2.0 * cx.m.mean_scale();
             if color.a == 0 {
                 continue;
             }
+            let within = |cx: &Context| match &area {
+                Some(a) => {
+                    let a = Rect { x0: a.x0 + b.x, y0: a.y0 + b.y, x1: a.x1 + b.x, y1: a.y1 + b.y };
+                    Context { clip: cx.clip.intersect(&a, &[(0.0, 0.0); 4], &cx.m), ..cx.clone() }
+                }
+                None => cx.clone(),
+            };
             if sigma < 0.3 {
-                self.draw_text(f, t, x + b.x, y + b.y, Some(color), cx);
+                self.draw_text(f, t, x + b.x, y + b.y, Some(color), None, &within(cx));
                 continue;
             }
             // Blur a separate drawing of the text.
@@ -2230,37 +2353,18 @@ impl<'a> Painter<'a> {
                 continue;
             }
             let mut layer = Canvas::layer(&bounds);
-            let open = Context { clip: Clip::new(bounds), ..cx.clone() };
-            self.nested(&mut layer).draw_text(f, t, x + b.x, y + b.y, Some(Color::BLACK), &open);
+            let open = within(&Context { clip: Clip::new(bounds), ..cx.clone() });
+            self.nested(&mut layer).draw_text(f, t, x + b.x, y + b.y, Some(Color::BLACK), None, &open);
             let mask = layer.alpha_mask().blurred(sigma);
             if let Target::Canvas(c) = &mut self.target {
                 c.fill_mask(&mask, 0, 0, &premultiply(color), &cx.clip);
             }
         }
-        let part = f.node.and_then(|n| self.scene.selection.get(&n)).filter(|_| !s.text.no_select && !s.is_inert());
-        let Some(&(from, to)) = part else { return self.draw_text(f, t, x, y, None, cx) };
-        let look = parent.and_then(|p| self.scene.styles.pseudo(p, PseudoElement::Selection));
-        if let (Some(look), Some(r)) = (look, part_of(&r, s.text.writing_mode, t, from, to)) {
-            self.fill_rect(&r, look.background_fill(), cx);
-            let edge = 1e6;
-            let all = Rect { x0: -edge, y0: -edge, x1: edge, y1: edge };
-            let areas = if s.is_vertical() {
-                [Rect { y1: r.y0, ..all }, Rect { y0: r.y1, ..all }, Rect { y0: r.y0, y1: r.y1, ..all }]
-            } else {
-                [Rect { x1: r.x0, ..all }, Rect { x0: r.x1, ..all }, Rect { x0: r.x0, x1: r.x1, ..all }]
-            };
-            let pieces = areas.into_iter().zip([None, None, Some(look.text.color)]);
-            for (area, color) in pieces {
-                let clip = cx.clip.intersect(&area, &[(0.0, 0.0); 4], &cx.m);
-                self.draw_text(f, t, x, y, color, &Context { clip, ..cx.clone() });
-            }
-        } else {
-            self.draw_text(f, t, x, y, None, cx);
-        }
     }
 
     /// Draws glyphs and decorations, all in one colour if one is given.
-    fn draw_text(&mut self, f: &Fragment, t: &TextRun, x: f32, y: f32, color: Option<Color>, cx: &Context) {
+    /// Highlights add lines, and outline the glyphs in their own way.
+    fn draw_text(&mut self, f: &Fragment, t: &TextRun, x: f32, y: f32, color: Option<Color>, over: Option<&Added>, cx: &Context) {
         let place = Rect::new(x, y, f.w, f.h);
         let mode = f.style.text.writing_mode;
         let long = run_length(&place, mode);
@@ -2271,18 +2375,25 @@ impl<'a> Painter<'a> {
         for d in &t.decorations {
             self.draw_lines(d, &line, color, false, cx);
         }
+        let added = over.map_or(&[][..], |a| &a.lines);
+        for (d, color) in added {
+            self.draw_lines(d, &line, Some(*color), false, cx);
+        }
         let own = color.unwrap_or_else(|| f.style.text_fill());
         if own.a > 0 {
             self.draw_glyphs(&t.glyphs, own, color, None, (x, baseline), &place, flat, cx);
         }
-        if let Some((width, c)) = f.style.text_stroke() {
-            self.draw_glyphs(&t.glyphs, color.unwrap_or(c), color, Some(width), (x, baseline), &place, flat, cx);
+        if let Some((width, c)) = over.map_or_else(|| f.style.text_stroke().map(|s| (s.0, color.unwrap_or(s.1))), |a| a.stroke) {
+            self.draw_glyphs(&t.glyphs, c, color, Some(width), (x, baseline), &place, flat, cx);
         }
         if let Some(m) = &t.marks {
             self.draw_glyphs(&m.glyphs, color.unwrap_or(m.color), color, None, (x, baseline), &place, flat, cx);
         }
         for d in &t.decorations {
             self.draw_lines(d, &line, color, true, cx);
+        }
+        for (d, color) in added {
+            self.draw_lines(d, &line, Some(*color), true, cx);
         }
     }
 

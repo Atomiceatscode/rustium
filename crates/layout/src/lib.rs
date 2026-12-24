@@ -37,7 +37,7 @@ pub use fonts::{ColorLayer, FaceId, FontContext, FontMetrics, Glyph, PageUnits, 
 pub use rustybuzz::ttf_parser::OutlineBuilder;
 
 use boxes::ControlSize;
-pub use decor::{Decoration, LineLook, Marks, UnderlinePlace};
+pub use decor::{decoration, Decoration, LineLook, Marks, UnderlinePlace};
 use rustium_css::flow::Turn;
 use rustium_css::style::*;
 use rustium_css::{Basis, Color, ComputedStyle, Lp, Size, StyleTree};

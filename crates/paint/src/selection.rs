@@ -27,11 +27,13 @@ fn place_among(glyphs: &[Glyph], width: f32, at: u32) -> f32 {
         return glyphs[..i].iter().rev().take_while(|h| h.at == at).last().unwrap_or(g).x;
     }
     let Some(next) = glyphs.get(i + 1).filter(|n| n.at > at) else { return width };
-    // White space has no glyph, and all of it but one character collapses.
-    if at > g.at + 1 {
-        return next.x;
+    let end = g.x + g.advance;
+    if next.x - end < 0.5 {
+        // Inside of a glyph for several characters.
+        return g.x + (next.x - g.x) * (at - g.at) as f32 / (next.at - g.at) as f32;
     }
-    (next.x - g.size * 0.25).max((g.x + next.x) / 2.0)
+    // White space has no glyph, and all of it but one character collapses.
+    if at > g.at + 1 { next.x } else { end }
 }
 
 /// How long the line of a run is that takes up a box.

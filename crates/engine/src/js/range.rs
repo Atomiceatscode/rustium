@@ -1,6 +1,7 @@
 //! Ranges, the selection, and walking through trees (DOM Standard §5 and §6,
 //! Selection API).
 
+use crate::highlight::Marked;
 use super::classes as c;
 use super::node::{char_data, replace_data, split, substring, units};
 use super::*;
@@ -307,6 +308,44 @@ fn abstract_part(vm: &mut Vm, this: Value, which: u8) -> Res {
     })
 }
 
+// ---- highlights --------------------------------------------------------
+
+/// A range as something to highlight.
+fn marked(vm: &mut Vm, v: Value) -> Res<Marked> {
+    if let Some(d) = host_object(vm, v).and_then(|h| h.get::<RangeData>()) {
+        return Ok(Marked::Live(d.0.clone()));
+    }
+    ends(vm, v).map(|(a, b)| Marked::Fixed(a, b))
+}
+pub(super) fn natives(vm: &mut Vm, o: ObjId) {
+    define(vm, o, "", NATIVES, None);
+}
+const NATIVES: &[M] = &[
+    M::Fn("isRange", 1, |vm, _, args| Ok(Value::Bool(ends(vm, arg(args, 0)).is_ok()))),
+    // Every highlight is an array of its name and its ranges.
+    M::Fn("setHighlights", 1, |vm, _, args| {
+        let mut all = Vec::new();
+        for h in vm.array_like(arg(args, 0))? {
+            let l = vm.array_like(h)?;
+            let name = text(vm, &l, 0)?;
+            let ranges = l[1..].iter().map(|&r| marked(vm, r)).collect::<Res<Vec<_>>>()?;
+            all.push((rustium_css::highlight::highlight_number(&name), ranges));
+        }
+        core(vm).highlights = all;
+        core(vm).generation += 1;
+        Ok(Value::Undefined)
+    }),
+    M::Fn("rangeCovers", 3, |vm, _, args| {
+        let r = marked(vm, arg(args, 0))?;
+        let (x, y) = (number(vm, args, 1)? as f32, number(vm, args, 2)? as f32);
+        let n = r.ends().0 .0;
+        let core = super::frames::fitted(vm);
+        core.update_for(n);
+        let (w, h) = core.port();
+        Ok(Value::Bool(x <= w && y <= h && core.range_covers(&r, x, y)))
+    }),
+];
+
 // ---- the selection -----------------------------------------------------
 
 fn selection_range(vm: &mut Vm) -> Option<(Place, Place)> {
@@ -330,6 +369,9 @@ fn selection_changed(vm: &mut Vm) {
 }
 /// A range changed that may be the selection.
 fn selection_moved(vm: &mut Vm, range: Value) {
+    if !core(vm).highlights.is_empty() {
+        core(vm).generation += 1;
+    }
     if js(vm).selection.is_some() && js(vm).selection == range.as_obj() {
         selection_changed(vm);
     }

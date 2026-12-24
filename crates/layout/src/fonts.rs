@@ -38,6 +38,8 @@ pub struct Glyph {
     /// Stands upright in a vertical line: how far its origin is from the
     /// middle of the line, and from the start of its place there.
     pub upright: Option<(f32, f32)>,
+    /// How much room it takes up along the line.
+    pub advance: f32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -983,7 +985,7 @@ impl FontContext {
                 extra += gap(p);
             }
             previous = Some(g.at);
-            out.glyphs.push(Glyph { x: g.x + base + extra, at: g.at + start as u32, ..*g });
+            out.glyphs.push(Glyph { x: g.x + base + extra, at: g.at + start as u32, advance: g.advance + gap(g.at), ..*g });
         }
         if let Some(p) = previous {
             extra += gap(p);
@@ -1049,6 +1051,7 @@ impl FontContext {
                 at: i.cluster,
                 size,
                 upright: upright.then(|| (p.x_offset as f32 * k, -p.y_offset as f32 * k)),
+                advance: if upright { -p.y_advance } else { p.x_advance } as f32 * k,
             });
             x += if upright { -p.y_advance } else { p.x_advance };
         }

@@ -721,6 +721,7 @@ const BOOT: &str = concat!(
     include_str!("boot/3-navigation.js"),
     include_str!("boot/3-media.js"),
     include_str!("boot/4-svg.js"),
+    include_str!("boot/4-highlight.js"),
     include_str!("boot/5-animation.js"),
     include_str!("boot/5-idb.js"),
     include_str!("boot/6-worker.js"),
@@ -850,6 +851,7 @@ pub(crate) fn install(vm: &mut Vm) {
     canvas::natives(vm, natives);
     motion::natives(vm, natives);
     markup::natives(vm, natives);
+    range::natives(vm, natives);
     worker::natives(vm, natives);
     streams::natives(vm, natives);
     media::natives(vm, natives);

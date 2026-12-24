@@ -12,6 +12,7 @@ mod fast;
 pub mod flow;
 pub mod fonts;
 pub mod gradient;
+pub mod highlight;
 mod grammar;
 pub mod grid;
 mod hints;

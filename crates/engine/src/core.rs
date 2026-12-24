@@ -8,7 +8,7 @@ use crate::{forms, images, webfonts::PageFonts};
 use rustium_css::style::{ContentItem, Image, Overflow, BOTTOM, LEFT, RIGHT, TOP, WritingMode};
 use rustium_css::selector::state::VALIDITY;
 use rustium_css::{Feature, MatchContext, PseudoElement, StyleTree, Stylesheet, Stylist, Viewport};
-use rustium_dom::{Document, NodeData, NodeId};
+use rustium_dom::{Document, NodeId};
 use rustium_html::{Options, Step, TreeBuilder};
 use rustium_layout::{TextRun, layout_document, Scrollbars, FontContext, Fragment, FragmentKind, PageUnits};
 use rustium_net::{decode_sheet, mime_essence, Guard, ReferrerPolicy, Request, Response};
@@ -452,6 +452,8 @@ pub struct Core {
     pub(crate) unrecorded: bool,
     /// What the user or a script has selected.
     pub(crate) selected: Option<Rc<LiveRange>>,
+    /// The highlights of the page, the topmost last.
+    pub(crate) highlights: Vec<crate::highlight::Highlight>,
     pub(crate) iterators: Vec<Weak<LiveIterator>>,
     /// The documents of nodes outside any tree, where that is not the page's.
     pub(crate) owners: HashMap<NodeId, NodeId>,
@@ -591,6 +593,7 @@ impl Core {
             moving: false,
             unrecorded: false,
             selected: None,
+            highlights: Vec::new(),
             iterators: Vec::new(),
             owners: HashMap::new(),
             documents: HashMap::new(),
@@ -1825,7 +1828,7 @@ impl Core {
     }
 
     fn scene<'a>(&'a self, layout: &'a Fragment) -> Scene<'a> {
-        Scene { doc: &self.doc, page: layout, styles: self.zoomed.as_ref().unwrap_or(&self.styles), scroll: &self.scroll, scale: self.viewport.scale, selection: HashMap::new() }
+        Scene { doc: &self.doc, page: layout, styles: self.zoomed.as_ref().unwrap_or(&self.styles), scroll: &self.scroll, scale: self.viewport.scale, highlights: HashMap::new() }
     }
 
     /// Whether an image could not be loaded.
@@ -1869,9 +1872,8 @@ impl Core {
         let mut res = std::mem::take(&mut self.res);
         if let Some(l) = &self.layout {
             let mut scene = self.scene(l);
-            if self.selected.is_some() {
-                scene.selection = self.selected_parts();
-                scene.selection.retain(|&n, _| self.has_selection_style(n));
+            if self.selected.is_some() || !self.highlights.is_empty() {
+                scene.highlights = self.highlighted();
             }
             paint(&scene, canvas, &mut self.env.fonts.borrow_mut(), &mut res);
         }
@@ -1976,7 +1978,7 @@ impl Core {
     }
 
     /// Every piece of text on the page, in viewport coordinates.
-    fn text_runs<'a>(&'a self, visit: &mut dyn FnMut(NodeId, Rect, &'a Fragment, &'a TextRun)) {
+    pub(crate) fn text_runs<'a>(&'a self, visit: &mut dyn FnMut(NodeId, Rect, &'a Fragment, &'a TextRun)) {
         fn walk<'a>(f: &'a Fragment, x: f32, y: f32, scroll: &Scroll, visit: &mut dyn FnMut(NodeId, Rect, &'a Fragment, &'a TextRun)) {
             let (sx, sy) = f.node.and_then(|n| scroll.elements.get(&n).copied()).unwrap_or_default();
             for c in &f.children {
@@ -2026,7 +2028,7 @@ impl Core {
     }
 
     /// Whether the page says how a text looks when it is selected.
-    fn has_selection_style(&self, text: NodeId) -> bool {
+    pub(crate) fn has_selection_style(&self, text: NodeId) -> bool {
         self.doc.flat_parent(text).is_some_and(|p| self.styles.pseudo(p, PseudoElement::Selection).is_some())
     }
 
@@ -2040,33 +2042,8 @@ impl Core {
     }
     fn selected_parts(&self) -> HashMap<NodeId, (u32, u32)> {
         let Some(range) = &self.selected else { return HashMap::new() };
-        let (start, end) = (range.start.get(), range.end.get());
-        if start == end || !self.in_page(start.0) {
-            return HashMap::new();
-        }
-        let doc = &self.doc;
-        let is_text = |n: NodeId| matches!(doc.node(n).data, NodeData::Text(_));
-        // The nodes in the range, in the order of the document.
-        let after = |p: (NodeId, u32)| match doc.children(p.0).get(p.1 as usize) {
-            Some(&c) if !is_text(p.0) => Some(c),
-            _ if is_text(p.0) => Some(p.0),
-            _ => std::iter::successors(Some(p.0), |&n| doc.parent(n)).find_map(|n| doc.next_sibling(n)),
-        };
-        let (first, last) = (after(start), after(end));
-        let mut parts = HashMap::new();
-        let mut inside = false;
-        for n in doc.descendants(doc.page) {
-            inside |= Some(n) == first;
-            if inside && is_text(n) {
-                let from = if n == start.0 { start.1 } else { 0 };
-                let to = if n == end.0 { end.1 } else if Some(n) == last { 0 } else { u32::MAX };
-                parts.insert(n, (from, to));
-            }
-            if Some(n) == last {
-                break;
-            }
-        }
-        parts
+        let is_text = |n: &NodeId| self.doc.element(*n).is_none();
+        self.parts_between(range.start.get(), range.end.get()).into_iter().filter(|p| is_text(&p.0)).collect()
     }
 
     /// The place in a text that is closest to a point of the viewport.

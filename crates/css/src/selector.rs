@@ -126,6 +126,8 @@ pub enum PseudoElement {
     ScrollbarTrack,
     Checkmark,
     PickerIcon,
+    /// `::highlight()` with the number of its name, or zero for `*`.
+    Highlight(u32),
 }
 
 impl PseudoElement {
@@ -815,7 +817,7 @@ impl<'a> Parser<'a> {
                 let args = self.t.get(self.p + 1..end)?;
                 self.p = (end + 1).min(self.t.len());
                 if double {
-                    self.element_function(&name, args, out, spec)?;
+                    self.element_function(&name, args, out, pseudo, spec)?;
                 } else {
                     self.class_function(&name, args, out, spec)?;
                 }
@@ -914,8 +916,8 @@ impl<'a> Parser<'a> {
     }
 
     /// `::name(…)`, without what closes it.
-    fn element_function(&mut self, name: &str, args: &'a [Token], out: &mut Vec<Simple>, spec: &mut u32) -> Option<()> {
-        if self.env.stage != Stage::Element {
+    fn element_function(&mut self, name: &str, args: &'a [Token], out: &mut Vec<Simple>, pseudo: &mut Option<PseudoElement>, spec: &mut u32) -> Option<()> {
+        if self.env.stage != Stage::Element && !(name == "highlight" && matches!(self.env.stage, Stage::Part | Stage::Slotted)) {
             return None;
         }
         *spec += 1;
@@ -935,7 +937,23 @@ impl<'a> Parser<'a> {
                 words.iter().enumerate().for_each(|(i, w)| self.put_name(if i > 0 { " " } else { "" }, w));
                 out.push(Simple::Part(words.into_iter().cloned().collect()));
             }
-            "highlight" | "picker" if !(plain && words.len() == 1) => return None,
+            "highlight" => {
+                let kind = match trim(args) {
+                    [Token::Ident(w)] => {
+                        self.put_name("", w);
+                        crate::highlight::highlight_number(w)
+                    }
+                    [Token::Delim('*')] => {
+                        *spec -= 1;
+                        self.put("*");
+                        0
+                    }
+                    _ => return None,
+                };
+                self.env.stage = Stage::Pseudo;
+                *pseudo = Some(PseudoElement::Highlight(kind));
+            }
+            "picker" if !(plain && words.len() == 1) => return None,
             "picker" if words[0].eq_ignore_ascii_case("select") => {
                 self.env.stage = Stage::Part;
                 self.put("select");
@@ -959,7 +977,7 @@ impl<'a> Parser<'a> {
                 self.env.stage = Stage::TransitionPart;
                 out.push(Simple::Never);
             }
-            "highlight" | "picker" | "scroll-button" | "cue"
+            "picker" | "scroll-button" | "cue"
                 if !args.is_empty() =>
             {
                 self.env.stage = Stage::Pseudo;

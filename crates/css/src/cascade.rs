@@ -621,7 +621,10 @@ thread_local!(static NONE: Rc<ComputedStyle> = Rc::default());
 impl Stylist {
     /// All rules for an element, wherever they come from.
     fn collect(&self, doc: &Document, n: NodeId, pseudo: Option<PseudoElement>, ctx: &MatchContext, around: &Around) -> Vec<Matched> {
-        let mut out = Vec::new();
+        let mut out = match pseudo {
+            Some(PseudoElement::Highlight(1..)) => self.collect(doc, n, Some(crate::highlight::ANY), ctx, around),
+            _ => Vec::new(),
+        };
         let Some(e) = doc.element(n) else { return out };
         // Pseudo-elements often have no rules at all.
         let any = |r: &Rules| r.named.contains_key(&pseudo) || r.other.contains_key(&pseudo);
@@ -685,6 +688,24 @@ impl Stylist {
             }
         }
         out
+    }
+
+    /// The names and values that rules give to a pseudo-element.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn declared(
+        &self,
+        doc: &Document,
+        n: NodeId,
+        pseudo: PseudoElement,
+        parent: &ComputedStyle,
+        root_size: f32,
+        ctx: &MatchContext,
+        fonts: &dyn FontUnits,
+    ) -> Vec<(Rc<str>, Rc<[Token]>)> {
+        let cx = ApplyContext { parent, root_font_size: root_size, viewport: self.viewport, fonts, sibling: (1, 1), element: Some((doc, n)) };
+        let around = Around { doc, all: &self.containers, cx };
+        let matched = self.collect(doc, n, Some(pseudo), ctx, &around);
+        matched.iter().flat_map(|m| m.1.iter()).map(|d| (d.name.clone(), d.value.clone())).collect()
     }
 
     /// The style of one element or pseudo-element below a styled parent.
