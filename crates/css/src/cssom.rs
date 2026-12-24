@@ -74,7 +74,7 @@ pub fn computed_names() -> &'static [&'static str] {
 /// Shorthands that stay as they are in a declaration block.
 const KEPT: &[&str] = &[
     "border-spacing", "mask-position",
-    "offset", "text-box", "marker",
+    "offset", "marker",
     "scroll-timeline", "view-timeline", "timeline-trigger",
 ];
 
@@ -945,6 +945,11 @@ pub fn expand(name: &str, value: &[Token]) -> Vec<(&'static str, String)> {
             Some((a, b)) => vec![(i.longhands[0], a.into()), (i.longhands[1], if b { "nowrap" } else { "wrap" }.into())],
             None => whole(),
         },
+        "text-box" => {
+            let (trims, edges): (Vec<String>, Vec<String>) = w.iter().map(|t| ident(t)).filter(|k| k != "normal").partition(|k| k == "none" || k.starts_with("trim-"));
+            let trim = trims.into_iter().next().unwrap_or(if edges.is_empty() { "none" } else { "trim-both" }.into());
+            vec![(i.longhands[0], trim), (i.longhands[1], if edges.is_empty() { "auto".into() } else { edges.join(" ") })]
+        }
         "text-wrap" => {
             let mut out = vec![(i.longhands[0], "wrap".to_string()), (i.longhands[1], "auto".to_string())];
             for t in &w {
@@ -1482,6 +1487,12 @@ pub fn compose(name: &str, longhands: &[&str], v: &[&str]) -> String {
             }
             if nowrap { format!("{} nowrap", v[0]) } else { v[0].into() }
         }
+        "text-box" => match (v[0], v[1]) {
+            ("none" | "initial", "auto" | "initial") => "normal".into(),
+            (t, "auto" | "initial") => t.into(),
+            ("trim-both", e) => e.into(),
+            (t, e) => format!("{} {e}", if t == "initial" { "none" } else { t }),
+        },
         "text-wrap" => match (v[0], v[1]) {
             (a, "auto" | "initial") => if a == "initial" { "wrap" } else { a }.into(),
             ("wrap" | "initial", b) => b.into(),

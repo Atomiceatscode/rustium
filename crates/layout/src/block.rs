@@ -31,6 +31,8 @@ struct FloatBox {
     x1: f32,
     y0: f32,
     y1: f32,
+    /// It is an initial letter.
+    initial: bool,
 }
 
 #[derive(Clone, Default)]
@@ -79,7 +81,7 @@ impl Floats {
                 let x = if left { bl } else { br - w };
                 self.last_top = y;
                 *self.adjoining[usize::from(!left)].get_or_insert(0.0) += w;
-                self.boxes.push(FloatBox { left, x0: x, x1: x + w, y0: y, y1: y + h });
+                self.boxes.push(FloatBox { left, x0: x, x1: x + w, y0: y, y1: y + h, initial: false });
                 return (x, y);
             }
             match self.next_edge(y) {
@@ -89,11 +91,30 @@ impl Floats {
         }
     }
 
+    /// Where the last initial letter ends.
+    pub fn below_initials(&self) -> f32 {
+        self.boxes.iter().filter(|b| b.initial).map(|b| b.y1).fold(f32::NEG_INFINITY, f32::max)
+    }
+
+    pub fn add_initial(&mut self, left: bool, [x0, x1]: [f32; 2], [y0, y1]: [f32; 2]) {
+        self.last_top = self.last_top.max(y0);
+        *self.adjoining[usize::from(!left)].get_or_insert(0.0) += x1 - x0;
+        self.boxes.push(FloatBox { left, x0, x1, y0, y1, initial: true });
+    }
+
+    /// Moves the initial letter that was added last down.
+    pub fn sink_initial(&mut self, by: f32) {
+        if let Some(b) = self.boxes.iter_mut().rev().find(|b| b.initial) {
+            b.y1 += by;
+        }
+    }
+
     pub fn clear_y(&self, c: Clear) -> f32 {
         self.boxes
             .iter()
             .filter(|b| match c {
                 Clear::None => false,
+                _ if b.initial => false,
                 Clear::Left => b.left,
                 Clear::Right => !b.left,
                 _ => true,
@@ -103,7 +124,7 @@ impl Floats {
     }
 
     pub fn bottom(&self) -> f32 {
-        self.clear_y(Clear::Both)
+        self.boxes.iter().map(|b| b.y1).fold(f32::NEG_INFINITY, f32::max)
     }
 }
 
@@ -167,8 +188,21 @@ impl Layouter<'_> {
         collapse_top: bool,
     ) -> (Contents, Margin) {
         let b = self.tree.get(id);
+        let own = b.style.text_box_trim();
+        let given = self.trim.filter(|t| t.0 == id).map_or([false; 2], |t| t.1);
+        let trim = [own[0] || given[0], own[1] || given[1]];
         if b.kind == BoxKind::InlineContainer {
+            self.trim = Some((id, trim));
             return (self.inline_contents(id, cw, ch, flow), Margin::default());
+        }
+        // The boxes that have the first line and the last one.
+        let mut lined = [None; 2];
+        if trim != [false; 2] {
+            let solid = |c: &&BoxId| {
+                let s = self.style(**c);
+                !s.is_out_of_flow() && !s.is_floating() && !self.is_split_around(**c)
+            };
+            lined = [b.children.iter().find(solid), b.children.iter().rev().find(solid)].map(|c| c.copied());
         }
         let mut out = Contents::default();
         let mut y = 0.0;
@@ -182,6 +216,11 @@ impl Layouter<'_> {
                 break;
             }
             let s = self.style(c);
+            self.trim = None;
+            if trim != [false; 2] && matches!(self.tree.get(c).kind, BoxKind::BlockContainer | BoxKind::InlineContainer) {
+                let e = self.edges(c, cw);
+                self.trim = Some((c, [trim[0] && lined[0] == Some(c) && e.bp(TOP) == 0.0, trim[1] && lined[1] == Some(c) && e.bp(BOTTOM) == 0.0]));
+            }
             if s.is_out_of_flow() {
                 let mut p = Pending::at_start(c, cw, y + pending.value(), b.style.text.rtl);
                 if s.static_inline {
@@ -363,7 +402,7 @@ impl Layouter<'_> {
         self.spans = spans;
         let mut bottom = Margin::of(e.margin[BOTTOM]);
         let collapses_bottom = h.is_none() && e.bp(BOTTOM) == 0.0;
-        let empty = contents.height == 0.0;
+        let empty = contents.height == 0.0 && (b.kind != BoxKind::InlineContainer || self.inline_is_empty(id));
         if collapses_bottom {
             bottom = bottom.join(last);
         } else if e.bp(BOTTOM) != 0.0 || !self.has_ratio_height(id, &c, &e) {
@@ -502,7 +541,10 @@ impl Layouter<'_> {
         let c = Constraint::new(cw, ch, Width::Shrink(cw));
         let mut f = self.layout(id, c);
         let s = self.style(id);
-        let y = (flow.y + y).max(flow.floats.clear_y(s.clear));
+        let mut y = (flow.y + y).max(flow.floats.clear_y(s.clear));
+        if let Some(under) = flow.floats.boxes.iter().filter(|b| b.initial && b.left == (s.float == Float::Left)).map(|b| b.y1).max_by(f32::total_cmp) {
+            y = y.max(under);
+        }
         let (x, y) = flow.floats.place(
             s.float == Float::Left,
             f.w + e.margin_h(),
@@ -608,11 +650,18 @@ impl Layouter<'_> {
             BoxKind::Text(t) => !preserves_space(&b.style) && t.chars().all(is_collapsible),
             BoxKind::Inline => {
                 let e = self.edges(id, 0.0);
-                e.bp_h() == 0.0 && e.margin_h() == 0.0 && b.children.iter().all(|&c| self.inline_is_empty(c))
+                e.bp_h() == 0.0 && e.margin[LEFT] == 0.0 && e.margin[RIGHT] == 0.0 && b.children.iter().all(|&c| self.inline_is_empty(c))
             }
             BoxKind::InlineContainer => b.children.iter().all(|&c| self.inline_is_empty(c)),
             _ => false,
         }
+    }
+
+    /// Whether an empty line is only there because an inline element starts or
+    /// ends around a block.
+    fn is_split_around(&self, id: BoxId) -> bool {
+        let b = self.tree.get(id);
+        b.kind == BoxKind::InlineContainer && self.inline_is_empty(id) && b.children.iter().any(|&c| self.tree.get(c).split.is_some())
     }
 
     pub(crate) fn block_intrinsic(&mut self, id: BoxId) -> (f32, f32) {

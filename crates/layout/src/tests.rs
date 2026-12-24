@@ -325,3 +325,21 @@ fn columns() {
         &[("a", [0.0, 0.0, 200.0, 60.0]), ("b", [0.0, 40.0, 200.0, 20.0])],
     );
 }
+
+#[test]
+fn text_box_trim() {
+    // The text is taller than its lines are.
+    check(
+        "<div id=a style='text-box:trim-both'>x<br>y</div><div id=b style='text-box-trim:trim-start'><div>x</div></div>",
+        &[("a", [0.0, 0.0, 800.0, 42.0]), ("b", [0.0, 42.0, 800.0, 21.0])],
+    );
+}
+
+#[test]
+fn initial_letter() {
+    // Three lines go around it, the next paragraph too.
+    check(
+        "<style>p{margin:0}#a::first-letter{initial-letter:3}</style><p id=a>xy</p><p id=b>z</p><p style='clear:both' id=c>z</p>",
+        &[("a", [0.0, 0.0, 800.0, 20.0]), ("b", [0.0, 20.0, 800.0, 20.0]), ("c", [0.0, 40.0, 800.0, 20.0])],
+    );
+}

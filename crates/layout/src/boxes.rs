@@ -6,6 +6,7 @@ use rustium_css::values::{Lp, Size};
 use rustium_css::style::*;
 use rustium_css::{ComputedStyle, PseudoElement, StyleTree};
 use rustium_dom::{Document, Element, Namespace, NodeData, NodeId, BASE_SELECT};
+use crate::initial::Initial;
 use crate::table::Collapsed;
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -178,6 +179,8 @@ pub struct BoxTree {
     pub(crate) collapsing: Vec<BoxId>,
     /// The squares of combined characters and the text in them.
     pub(crate) combined: Vec<(BoxId, BoxId)>,
+    /// Initial letters, and the blocks whose lines they are measured by.
+    pub(crate) initials: HashMap<BoxId, (BoxId, Initial)>,
     /// What boxes are in, if there is more than one writing mode.
     pub(crate) parents: HashMap<BoxId, BoxId>,
 }
@@ -650,7 +653,7 @@ impl Builder<'_> {
         let id = self.tree.push(b);
         if let Some(s) = n.and_then(|n| self.styles.pseudo(n, PseudoElement::FirstLetter)).cloned() {
             if matches!(self.tree.get(id).kind, BoxKind::BlockContainer | BoxKind::InlineContainer) {
-                self.first_letter(id, &s);
+                self.first_letter(id, id, &s);
             }
         }
         if let Some(s) = n.and_then(|n| self.styles.pseudo(n, PseudoElement::FirstLine)).cloned() {
@@ -666,7 +669,7 @@ impl Builder<'_> {
     /// Gives the first letter in a box a box of its own, with the punctuation
     /// around it (CSS Pseudo-Elements 4 §2.2). Returns whether the first line
     /// has been found.
-    fn first_letter(&mut self, id: BoxId, style: &Rc<ComputedStyle>) -> bool {
+    fn first_letter(&mut self, id: BoxId, block: BoxId, style: &Rc<ComputedStyle>) -> bool {
         for i in 0..self.tree.get(id).children.len() {
             let kid = self.tree.get(id).children[i];
             let b = self.tree.get(kid);
@@ -674,11 +677,11 @@ impl Builder<'_> {
                 let flow = !b.style.is_floating() && !b.style.is_out_of_flow();
                 let found = match b.kind {
                     _ if b.is_marker || !flow => false,
-                    BoxKind::Inline => self.first_letter(kid, style),
+                    BoxKind::Inline => self.first_letter(kid, block, style),
                     BoxKind::BlockContainer | BoxKind::InlineContainer
                         if matches!(b.style.display, Display::Block | Display::ListItem | Display::FlowRoot) =>
                     {
-                        self.first_letter(kid, style);
+                        self.first_letter(kid, kid, style);
                         true
                     }
                     _ => true,
@@ -703,10 +706,21 @@ impl Builder<'_> {
             };
             let units = |s: &str| s.encode_utf16().count() as u32;
             let mut inner = Vec::new();
+            let initial = Some(style).filter(|s| !s.is_floating()).and_then(|s| Initial::of(s));
+            let mut own = style.clone();
+            if initial.is_some() {
+                let s = Rc::make_mut(&mut own);
+                s.float = if self.tree.get(block).style.text.rtl { Float::Right } else { Float::Left };
+                s.display = Display::Block;
+            }
+            let style = &own;
             self.text(&t[r.clone()], style, n, &mut inner);
             self.tree.get_mut(inner[0]).start = start + units(&t[..r.start]);
             let mut new = Vec::new();
             self.finish(style.clone(), None, inner, None, &mut new);
+            if let Some(i) = initial {
+                self.tree.initials.insert(new[0], (block, i));
+            }
             if r.end < t.len() {
                 let mut rest = node(BoxKind::Text(t[r.end..].into()), text_style, n, Vec::new());
                 rest.start = start + units(&t[..r.end]);

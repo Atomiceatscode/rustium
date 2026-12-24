@@ -26,7 +26,7 @@ const INHERITED: &[&str] = &[
     "list-style-image", "marker-end", "marker-mid", "marker-start", "math-depth", "math-shift", "math-style",
     "orphans", "paint-order", "print-color-adjust", "ruby-align", "ruby-overhang", "ruby-position", "shape-rendering",
     "speak", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-miterlimit", "text-align-last",
-    "text-anchor", "text-autospace", "text-combine-upright", "text-decoration-skip-ink", "text-emphasis-color",
+    "text-anchor", "text-autospace", "text-box-edge", "text-combine-upright", "text-decoration-skip-ink", "text-emphasis-color",
     "text-emphasis-position", "text-emphasis-style", "text-justify", "text-rendering",
     "text-size-adjust", "text-spacing-trim", "text-underline-offset", "text-underline-position", "widows",
     "-webkit-border-horizontal-spacing", "-webkit-border-vertical-spacing", "-webkit-font-smoothing",
@@ -95,6 +95,17 @@ impl ComputedStyle {
     /// The value of a property that has no field, if it is not the initial one.
     pub fn raw(&self, name: &str) -> Option<&Rc<[Token]>> {
         find(&self.raw, name).or_else(|| find(&self.text.raw, name))
+    }
+    /// The sides on which the box is cut down to its text, start and end.
+    pub fn text_box_trim(&self) -> [bool; 2] {
+        if self.raw.is_empty() {
+            return [false; 2];
+        }
+        match find(&self.raw, "text-box-trim").and_then(|v| v.first()) {
+            Some(t) if t.is_ident("trim-both") => [true; 2],
+            Some(t) => [t.is_ident("trim-start"), t.is_ident("trim-end")],
+            None => [false; 2],
+        }
     }
     /// Whether every piece of a box that is broken has all edges.
     pub fn repeats_edges(&self) -> bool {

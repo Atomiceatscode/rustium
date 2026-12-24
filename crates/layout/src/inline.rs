@@ -789,6 +789,8 @@ impl Layouter<'_> {
     }
 
     fn lines_of(&mut self, id: BoxId, cw: f32, ch: Option<f32>, flow: &mut Flow) -> Contents {
+        let [mut trims_start, trims_end] = self.trim.filter(|t| t.0 == id).map_or([false; 2], |t| t.1);
+        let mut slack = 0.0;
         let mut segs = self.segments(id);
         // The first line has its own boxes, all in one that the others lack.
         let mut first = self.tree.get(id).first_line.clone().map(|f| (std::mem::replace(&mut segs, self.segments(f.container)), f));
@@ -808,6 +810,7 @@ impl Layouter<'_> {
         let mut y = 0.0;
         let mut pos = 0;
         let mut lines = Vec::new();
+        let mut initial = None;
         let mut inset = Some(0.0).filter(|_| style.text.wrap_style != rustium_css::style::WrapStyle::Balance);
         while pos < segs.len() && self.clamp != Some(0) {
             let mut deferred = Vec::new();
@@ -858,6 +861,17 @@ impl Layouter<'_> {
                         }
                         if i >= placed_floats {
                             placed_floats = i + 1;
+                            if !content && self.tree.initials.contains_key(&b) {
+                                let s = self.tree.get(id).style.clone();
+                                let (f, down) = self.layout_initial(b, &s, (cw, ch), flow, y, indent);
+                                beside = (0.0, down - y);
+                                (y, indent) = (down, 0.0);
+                                (x, room, i) = (before, after, i + 1);
+                                initial = Some(out.children.len());
+                                out.push(f, cw, ch);
+                                band = flow.floats.band(flow.y + y, tall, flow.x, flow.x + cw);
+                                continue;
+                            }
                             let w = self.intrinsic_float_width(b, cw);
                             let hanging = segs[pos..i].iter().rev().find(|s| matches!(s.kind, Kind::Text(..) | Kind::Atomic(_))).map_or(0.0, |s| s.space);
                             if content && (x - hanging + w > band.1 - band.0 || !deferred.is_empty() || i >= held) {
@@ -1015,6 +1029,7 @@ impl Layouter<'_> {
                 self.add_hyphen(&mut segs, pos, end);
             }
             starts.push(out.children.len());
+            self.trims_start = trims_start;
             let (h, now) = self.build_line(
                 first.as_ref().map_or(id, |f| f.1.container),
                 &segs[pos..end],
@@ -1024,12 +1039,22 @@ impl Layouter<'_> {
                 &mut atoms,
                 &mut out,
             );
+            if let Some(k) = initial.take().filter(|_| h > 0.0) {
+                // Annotations move the first line down, and the letter too.
+                let (_, above, _) = self.level(&self.tree.get(id).style.clone(), 0, 0.0);
+                let by = self.line_baseline - y + above;
+                if by > 0.0 && !self.tree.get(id).style.text.is_flipped() {
+                    out.children[k].y += by;
+                    flow.floats.sink_initial(by);
+                }
+            }
             if h > 0.0 {
                 beside = now;
                 if self.in_columns {
                     lines.push(y);
                 }
-                y += h;
+                y += h - if std::mem::take(&mut trims_start) { self.slack[0] } else { 0.0 };
+                slack = self.slack[1];
                 indent = 0.0;
                 self.clamp = self.clamp.map(|n| n - 1);
             }
@@ -1050,6 +1075,9 @@ impl Layouter<'_> {
             }
         }
         out.height = y + beside.0;
+        if trims_end || self.clamp_trim && self.clamp == Some(0) {
+            out.height = y - slack;
+        }
         crate::decor::inset_lines(&mut out.children, &starts, &self.decorations, style.text.rtl);
         self.decorations = around;
         if std::mem::take(&mut self.sliced) {
@@ -1182,9 +1210,13 @@ impl Layouter<'_> {
         let e = self.edges(id, cw);
         let h = f.h + e.margin_v();
         let from_over = |b: Option<f32>| if p.over == TOP { b } else { b.map(|b| f.h - b) };
+        let source = s.raw("baseline-source").and_then(|v| v.first());
+        let source = source.filter(|t| t.is_ident("first") || t.is_ident("last"));
         // Boxes without text, and those that clip, sit on the baseline.
         let ascent = match b.kind {
             BoxKind::Replaced(_) => None,
+            _ if source.is_some_and(|t| t.is_ident("first")) => from_over(f.first_baseline),
+            _ if source.is_some() && !s.is_scroll_container() => from_over(f.last_baseline),
             BoxKind::Flex | BoxKind::Grid | BoxKind::Table => from_over(f.first_baseline),
             _ if matches!(s.appearance, Appearance::Checkbox | Appearance::Radio) => {
                 // The bottom border edge, whatever the margin.
@@ -1422,13 +1454,24 @@ impl Layouter<'_> {
         }
         let (before, before_free) = space.beside;
         let shift = match (before > 0.0, past.0 > 0.0) {
-            _ if height == 0.0 => 0.0,
+            _ if height == 0.0 || self.trims_start => 0.0,
             (true, true) => before + past.0,
             (true, false) => (before - free.0).max(0.0),
             _ => (past.0 - before_free).max(0.0),
         };
         let after = (past.1, if past.1 > 0.0 { 0.0 } else { free.1 });
         y += shift;
+        if height > 0.0 {
+            let (over, under) = self.text_edges(style, root.central);
+            let mut slack = [root.baseline - over - line_top, line_top + height - root.baseline - under];
+            if root.over == BOTTOM {
+                slack.reverse();
+            }
+            self.slack = slack;
+            if std::mem::take(&mut self.trims_start) {
+                y -= slack[0];
+            }
+        }
         let offsets: Vec<f32> = groups
             .iter()
             .map(|g| match g.align {
@@ -1874,9 +1917,35 @@ impl Layouter<'_> {
         out
     }
 
+    /// How far `text-box-edge` is over the baseline and under it.
+    fn text_edges(&mut self, s: &ComputedStyle, central: bool) -> (f32, f32) {
+        let m = self.line_metrics(&s.text);
+        let (mut over, mut under) = (m.ascent, m.descent);
+        let Some(v) = s.raw("text-box-edge") else { return (over, under) };
+        let real = self.fonts.metrics(&s.text);
+        let down = if central { (real.ascent - real.descent) / 2.0 } else { 0.0 };
+        if v.iter().any(|t| t.is_ident("cap")) {
+            over = self.fonts.cap_height(&s.text) - down;
+        } else if v.iter().any(|t| t.is_ident("ex")) {
+            over = real.x_height - down;
+        }
+        if v.iter().any(|t| t.is_ident("alphabetic")) {
+            under = down;
+        }
+        (over, under)
+    }
+
     fn start_inline(&mut self, id: BoxId, l: Level, offset: f32, x: f32, cw: f32, left: bool) -> OpenBox {
         let b = self.tree.get(id);
         let e = self.edges(id, cw);
+        let trim = b.style.text_box_trim();
+        let mut l = l;
+        if trim != [false; 2] {
+            let (over, under) = self.text_edges(&b.style, l.central);
+            let flipped = l.over == BOTTOM;
+            l.ascent = if trim[flipped as usize] { over } else { l.ascent };
+            l.descent = if trim[!flipped as usize] { under } else { l.descent };
+        }
         let mut f = Fragment::of(b, 0.0, l.ascent + l.descent + e.bp_v());
         f.x = x;
         f.y = l.baseline + offset - l.ascent - e.bp(l.over);

@@ -725,6 +725,7 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
                     _ => return None,
                 },
             };
+            s.set_raw("baseline-source", None);
             set!(s.vertical_align, v)
         }
         "object-fit" => keyword!(s.object_fit, ObjectFit),
@@ -1648,7 +1649,7 @@ fn line_height(c: &mut Cur) -> Option<LineHeight> {
         return (n >= 0.0).then_some(LineHeight::Number(n));
     }
     let em = c.units.em;
-    c.lp().map(|l| LineHeight::Px(l.resolve(em)))
+    c.lp().map(|l| LineHeight::Px(l.resolve(em).max(0.0)))
 }
 
 /// Copies one of the properties kept in [`FontOptions`].

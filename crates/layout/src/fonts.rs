@@ -752,6 +752,11 @@ impl FontContext {
         Some((-m.position as f32 * k, m.thickness as f32 * k))
     }
 
+    /// How tall capital letters are.
+    pub fn cap_height(&mut self, s: &TextStyle) -> f32 {
+        self.unit_sizes(s).cap
+    }
+
     /// The sizes that font-relative CSS units stand for.
     fn unit_sizes(&mut self, s: &TextStyle) -> FontSizes {
         let mut out = FontSizes::fallback(s.font_size);

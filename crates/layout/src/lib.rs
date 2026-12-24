@@ -15,6 +15,7 @@ mod fallback;
 mod flex;
 mod fonts;
 mod grid;
+mod initial;
 mod inline;
 pub mod letters;
 mod matching;
@@ -334,6 +335,16 @@ struct Layouter<'a> {
     cutting: bool,
     /// Lines left before `-webkit-line-clamp` cuts the text off.
     clamp: Option<u32>,
+    /// Whether the last line that is left loses what is below its text.
+    clamp_trim: bool,
+    /// A box whose first and last lines lose what `text-box-trim` of an
+    /// ancestor says.
+    trim: Option<(BoxId, [bool; 2])>,
+    /// The line being placed is the first of these.
+    trims_start: bool,
+    /// How much `text-box-trim` takes from the start and end of the line that
+    /// was placed last.
+    slack: [f32; 2],
     /// The last box with vertical margins that can be part of those of its
     /// parent.
     joined: Option<(BoxId, [bool; 2])>,
@@ -373,6 +384,7 @@ pub fn layout_document(
     let all = styles;
     let (mut tree, root) = BoxTree::build(doc, styles, bars)?;
     combine::squeeze(&mut tree, fonts);
+    initial::enlarge(&mut tree, fonts);
     let quirks = doc.quirks == QuirksMode::Quirks;
     if quirks {
         fill_viewport(doc, &mut tree, root, width, height);
@@ -404,6 +416,10 @@ pub fn layout_document(
         subgrids: HashMap::new(),
         cutting: false,
         clamp: None,
+        clamp_trim: false,
+        trim: None,
+        trims_start: false,
+        slack: [0.0; 2],
         joined: None,
         in_columns: false,
         sliced: false,
@@ -951,10 +967,11 @@ impl<'a> Layouter<'a> {
         let b = self.tree.get(id);
         // Decorations do not propagate into atomic inlines, floats or
         // absolutely positioned boxes.
-        let isolated = b.style.display.is_inline_level() || b.style.is_floating() || b.style.is_out_of_flow();
+        let isolated = !self.tree.initials.contains_key(&id) && (b.style.display.is_inline_level() || b.style.is_floating() || b.style.is_out_of_flow());
         let saved = isolated.then(|| std::mem::take(&mut self.decorations));
         let depth = self.push_decoration(&b.style);
         let clamp = std::mem::replace(&mut self.clamp, b.style.line_clamp);
+        let clamp_trim = std::mem::replace(&mut self.clamp_trim, b.style.line_clamp.is_some() && b.style.text_box_trim()[1]);
         let spans = std::mem::replace(&mut self.spans, false);
         let e = self.edges(id, c.cbw);
         let mut f = match &b.kind {
@@ -1004,6 +1021,7 @@ impl<'a> Layouter<'a> {
         }
         self.decorations.truncate(depth);
         self.clamp = clamp;
+        self.clamp_trim = clamp_trim;
         self.spans = spans;
         if let Some(s) = saved {
             self.decorations = s;
