@@ -1041,6 +1041,14 @@ fn step(vm: &mut Vm) -> bool {
             changed_state(vm);
             js(vm).timers.reach(4);
             if js::is_listened(vm, "load") {
+                // Pictures of vectors have loaded, the last one first.
+                let page = js::page(vm);
+                let doc = &core(vm).doc;
+                let is_svg = |&n: &NodeId| doc.element(n).is_some_and(|e| e.ns == rustium_dom::Namespace::Svg && e.name == "svg");
+                let l: Vec<NodeId> = doc.descendants(page).filter(is_svg).collect();
+                for n in l.into_iter().rev() {
+                    fire_simple(vm, Target::Node(n), "load", false, false);
+                }
                 let mark = vm.mark();
                 let e = js::new_event(vm, js::classes::EVENT, "load", false, false, &[]);
                 fire(vm, Target::Window, e);

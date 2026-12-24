@@ -1337,7 +1337,7 @@ fn matches_simple(s: &Simple, doc: &Document, n: NodeId, e: &Element, ctx: &Matc
             }
         }
         Simple::Id(id) => e.attr("id").is_some_and(|v| v == &**id || (quirks && v.eq_ignore_ascii_case(id))),
-        Simple::Class(c) => e.attr("class").is_some_and(|v| {
+        Simple::Class(c) => e.seen("class").is_some_and(|v| {
             v.split_ascii_whitespace().any(|x| x == &**c || (quirks && x.eq_ignore_ascii_case(c)))
         }),
         Simple::Space(want) => doc.namespace_uri(e.ns).unwrap_or("") == want.as_deref().unwrap_or(""),

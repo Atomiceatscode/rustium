@@ -83,7 +83,7 @@ impl Stylist {
         if given.is_empty() {
             return outer.cloned();
         }
-        let s = self.style_element(doc, n, Some(kind), &base, root_size, ctx, fonts);
+        let s = self.style_element(doc, n, Some(kind), &base, root_size, ctx, fonts, None);
         let mut look = outer.map(|o| (**o).clone()).unwrap_or_default();
         let has = |names: &[&str]| given.iter().any(|g| names.contains(&&*g.0));
         let current = given.iter().any(|g| &*g.0 == "color" && matches!(&g.1[..], [Token::Ident(i)] if ["currentcolor", "inherit", "unset"].iter().any(|w| i.eq_ignore_ascii_case(w))));

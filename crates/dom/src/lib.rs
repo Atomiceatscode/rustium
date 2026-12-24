@@ -85,6 +85,8 @@ pub struct Element {
     /// How a `<select>` and its picker are drawn: `BASE_SELECT`,
     /// `BASE_PICKER` and `PICKING`.
     pub look: Cell<u8>,
+    /// Attributes that animations of SVG show other values of.
+    pub shown: Option<Rc<[(Rc<str>, String)]>>,
 }
 /// `appearance: base-select` applies to the box of the select.
 pub const BASE_SELECT: u8 = 1;
@@ -131,6 +133,19 @@ impl Element {
     /// The `style` attribute, if it counts.
     pub fn inline_style(&self) -> Option<&str> {
         self.attr("style").filter(|_| !self.state.style_off)
+    }
+    /// The value of an attribute that an animation shows, or its own.
+    pub fn seen(&self, name: &str) -> Option<&str> {
+        self.shown_value(name).or_else(|| self.attr(name))
+    }
+    pub fn shown_value(&self, name: &str) -> Option<&str> {
+        self.shown.as_ref()?.iter().find(|a| *a.0 == *name).map(|a| a.1.as_str())
+    }
+    /// All attributes without a namespace, as animations show them.
+    pub fn all_seen(&self) -> impl Iterator<Item = (&str, &str)> {
+        let own = self.attrs.iter().filter(|a| a.ns == Namespace::Null || a.name == "space");
+        let more = self.shown.iter().flat_map(|l| l.iter()).filter(|a| self.attr(&a.0).is_none());
+        own.map(|a| (&*a.name, self.shown_value(&a.name).unwrap_or(&a.value))).chain(more.map(|a| (&*a.0, &*a.1)))
     }
     /// Checkedness of an input, or selectedness of an option.
     pub fn is_checked(&self) -> bool {
@@ -339,6 +354,7 @@ impl Document {
             name: name.to_string(),
             is: attrs.iter().find(|a| a.name == "is" && a.ns == Namespace::Null && ns == Namespace::Html).map(|a| a.value.as_str().into()),
             look: Cell::new(0),
+            shown: None,
             attrs,
             shadow: None,
             template,

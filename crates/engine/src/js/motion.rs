@@ -457,6 +457,7 @@ fn edge_text(e: &Edge) -> String {
 /// A new frame: moves animations on, and tells scripts about it.
 pub(crate) fn frame(vm: &mut Vm, time: f64) {
     super::frames::fitted(vm).sample();
+    core(vm).step_animations(time);
     core(vm).motion.tick(time);
     tell(vm);
 }
@@ -491,7 +492,7 @@ pub(crate) fn tell(vm: &mut Vm) {
 pub(crate) fn wake(core: &Core) -> Option<f64> {
     let scrolled = core.has_scrolled().then_some(core.motion.now + FRAME);
     let next = core.motion.wake().map(|t| t.max(core.motion.now + FRAME));
-    next.into_iter().chain(scrolled).reduce(f64::min)
+    next.into_iter().chain(scrolled).chain(core.animations_wake()).reduce(f64::min)
 }
 
 pub(super) fn natives(vm: &mut Vm, o: ObjId) {

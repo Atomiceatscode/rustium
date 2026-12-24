@@ -112,20 +112,20 @@ impl Renderer<'_> {
         if w <= 0.0 || h <= 0.0 || self.nesting > 4 {
             return;
         }
-        let angle = match e.attr("orient").map(str::trim) {
+        let angle = match e.seen("orient").map(str::trim) {
             Some("auto") => v.angle(),
             Some("auto-start-reverse") => v.angle() + if first { std::f32::consts::PI } else { 0.0 },
             Some(a) => turn(a),
             None => 0.0,
         };
-        let k = if e.attr("markerUnits") == Some("userSpaceOnUse") { 1.0 } else { stroke };
-        let view = view_box(e.attr("viewBox"));
+        let k = if e.seen("markerUnits") == Some("userSpaceOnUse") { 1.0 } else { stroke };
+        let view = view_box(e.seen("viewBox"));
         let fitted = match &view {
-            Some(v) => fit(v, e.attr("preserveAspectRatio").unwrap_or(""), w, h),
+            Some(v) => fit(v, e.seen("preserveAspectRatio").unwrap_or(""), w, h),
             None => Matrix::IDENTITY,
         };
         let inside = view.as_ref().map_or([0.0, 0.0, w, h], |v| [v[0], v[1], v[2], v[3]]);
-        let side = |name: &str, from: f32, size: f32| match e.attr(name).map(str::trim) {
+        let side = |name: &str, from: f32, size: f32| match e.seen(name).map(str::trim) {
             Some("left" | "top") => from,
             Some("center") => from + size / 2.0,
             Some("right" | "bottom") => from + size,

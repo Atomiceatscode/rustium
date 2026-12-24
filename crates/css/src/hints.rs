@@ -6,21 +6,23 @@ use crate::values::{hex_color, named_color, Color};
 use rustium_dom::{Document, Element, NodeId};
 use std::fmt::Write;
 
+/// The properties that attributes of SVG stand for.
+pub const SVG_PROPERTIES: &[&str] = &[
+    "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "fill-rule", "fill-opacity",
+    "stroke-opacity", "opacity", "color", "display", "visibility", "clip-path", "clip-rule", "color-interpolation",
+    "color-interpolation-filters", "cursor", "direction", "dominant-baseline", "filter", "flood-color",
+    "flood-opacity", "font-family", "font-size", "font-size-adjust", "font-stretch", "font-style", "font-variant",
+    "font-weight", "image-rendering", "letter-spacing", "lighting-color", "marker-end", "marker-mid",
+    "marker-start", "mask", "mask-type", "overflow", "paint-order", "pointer-events", "shape-rendering",
+    "stop-color", "stop-opacity", "stroke-dasharray", "stroke-dashoffset", "stroke-miterlimit", "text-anchor",
+    "text-decoration", "text-overflow", "text-rendering", "transform-origin", "unicode-bidi", "vector-effect",
+    "white-space", "word-spacing", "writing-mode",
+];
+/// Those that need a unit in style sheets but not here.
+pub const SVG_LENGTHS: &[&str] = &["font-size", "letter-spacing", "word-spacing", "stroke-dashoffset"];
+
 /// SVG presentation attributes (SVG 2 §6.6).
 pub fn svg_presentation_attributes(e: &Element, outer: bool) -> Vec<Declaration> {
-    const PROPERTIES: &[&str] = &[
-        "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "fill-rule", "fill-opacity",
-        "stroke-opacity", "opacity", "color", "display", "visibility", "clip-path", "clip-rule", "color-interpolation",
-        "color-interpolation-filters", "cursor", "direction", "dominant-baseline", "filter", "flood-color",
-        "flood-opacity", "font-family", "font-size", "font-size-adjust", "font-stretch", "font-style", "font-variant",
-        "font-weight", "image-rendering", "letter-spacing", "lighting-color", "marker-end", "marker-mid",
-        "marker-start", "mask", "mask-type", "overflow", "paint-order", "pointer-events", "shape-rendering",
-        "stop-color", "stop-opacity", "stroke-dasharray", "stroke-dashoffset", "stroke-miterlimit", "text-anchor",
-        "text-decoration", "text-overflow", "text-rendering", "transform-origin", "unicode-bidi", "vector-effect",
-        "white-space", "word-spacing", "writing-mode",
-    ];
-    /// Those that need a unit in style sheets but not here.
-    const LENGTHS: &[&str] = &["font-size", "letter-spacing", "word-spacing", "stroke-dashoffset"];
     let geometry: &[&str] = match e.name.as_str() {
         "rect" => &["x", "y", "width", "height", "rx", "ry"],
         "circle" => &["cx", "cy", "r"],
@@ -31,22 +33,21 @@ pub fn svg_presentation_attributes(e: &Element, outer: bool) -> Vec<Declaration>
         _ => &[],
     };
     let mut css = String::new();
-    for a in &e.attrs {
-        let name = a.name.as_str();
-        if geometry.contains(&name) && !a.value.contains([';', '{', '}']) {
-            let v = a.value.trim();
+    for (name, value) in e.all_seen() {
+        if geometry.contains(&name) && !value.contains([';', '{', '}']) {
+            let v = value.trim();
             let _ = write!(css, "{name}:{v}{};", if v.parse::<f32>().is_ok() { "px" } else { "" });
-        } else if PROPERTIES.contains(&name) && !a.value.contains([';', '{', '}']) {
-            let unit = if LENGTHS.contains(&name) && a.value.trim().parse::<f32>().is_ok() { "px" } else { "" };
-            let _ = write!(css, "{name}:{}{unit};", a.value.trim());
-        } else if a.name == "space" && a.value == "preserve" {
+        } else if SVG_PROPERTIES.contains(&name) && !value.contains([';', '{', '}']) {
+            let unit = if SVG_LENGTHS.contains(&name) && value.trim().parse::<f32>().is_ok() { "px" } else { "" };
+            let _ = write!(css, "{name}:{}{unit};", value.trim());
+        } else if name == "space" && value == "preserve" {
             css.push_str("white-space:pre;");
         } else if e.name == "svg" && outer && name == "transform" {
-            if let Some(t) = transform(&a.value) {
+            if let Some(t) = transform(value) {
                 let _ = write!(css, "transform:{t};");
             }
         } else if e.name == "svg" && matches!(name, "width" | "height") {
-            if let Some(d) = parse_dimension(&a.value) {
+            if let Some(d) = parse_dimension(value) {
                 let _ = write!(css, "{name}:{d};");
             }
         }

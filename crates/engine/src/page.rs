@@ -105,6 +105,7 @@ impl Page {
         let now = self.js.timers.now();
         if now - self.motion.now >= crate::motion::FRAME - 1.0 {
             self.sample();
+            self.step_animations(now);
             self.motion.tick(now);
             self.motion.notes.clear();
             self.motion.events.clear();

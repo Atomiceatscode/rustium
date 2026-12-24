@@ -99,12 +99,12 @@ impl Step<'_> {
         number(self.e, name, usual)
     }
     fn pair(&self, name: &str, usual: f32) -> (f32, f32) {
-        let v = self.e.attr(name).map(numbers).unwrap_or_default();
+        let v = self.e.seen(name).map(numbers).unwrap_or_default();
         let x = v.first().copied().unwrap_or(usual);
         (x, v.get(1).copied().unwrap_or(x))
     }
     fn word(&self, name: &str) -> &str {
-        self.e.attr(name).map_or("", str::trim)
+        self.e.seen(name).map_or("", str::trim)
     }
     fn get(&self, p: &Picture, x: i64, y: i64) -> Pixel {
         if x < 0 || y < 0 || x >= self.w || y >= self.h { [0.0; 4] } else { p.pixels[(y * self.w + x) as usize] }
@@ -141,7 +141,7 @@ impl Step<'_> {
     }
 
     fn color_matrix(&self, p: &mut Picture) {
-        let v = self.e.attr("values").map(numbers).unwrap_or_default();
+        let v = self.e.seen("values").map(numbers).unwrap_or_default();
         let m: [[f32; 5]; 4] = match self.word("type") {
             "saturate" => from_function(Filter::Saturate(v.first().copied().unwrap_or(1.0))),
             "hueRotate" => from_function(Filter::HueRotate(v.first().copied().unwrap_or(0.0))),
@@ -209,7 +209,7 @@ impl Step<'_> {
     fn convolve(&self, p: &Picture) -> Picture {
         let (ox, oy) = self.pair("order", 3.0);
         let (ox, oy) = (ox as i64, oy as i64);
-        let k = self.e.attr("kernelMatrix").map(numbers).unwrap_or_default();
+        let k = self.e.seen("kernelMatrix").map(numbers).unwrap_or_default();
         if ox < 1 || oy < 1 || k.len() as i64 != ox * oy {
             return Picture::filled(p.pixels.len(), [0.0; 4], p.linear);
         }
@@ -290,7 +290,7 @@ impl Step<'_> {
         let distant = [azimuth.cos() * elevation.cos(), azimuth.sin() * elevation.cos(), elevation.sin()];
         let axis = unit([at("pointsAtX", 0.0) - source[0], at("pointsAtY", 0.0) - source[1], at("pointsAtZ", 0.0) - source[2]]);
         let focus = at("specularExponent", 1.0);
-        let cone = light.attr("limitingConeAngle").map(|_| at("limitingConeAngle", 90.0).to_radians().cos());
+        let cone = light.seen("limitingConeAngle").map(|_| at("limitingConeAngle", 90.0).to_radians().cos());
         self.each(linear, |x, y| {
             // Slopes by Sobel's kernels, which are one-sided at the edges.
             let slope = |across: bool| {
@@ -328,7 +328,7 @@ impl Step<'_> {
 }
 
 fn number(e: &Element, name: &str, usual: f32) -> f32 {
-    e.attr(name).and_then(|v| numbers(v).first().copied()).unwrap_or(usual)
+    e.seen(name).and_then(|v| numbers(v).first().copied()).unwrap_or(usual)
 }
 
 fn from_function(f: Filter) -> [[f32; 5]; 4] {
@@ -362,10 +362,10 @@ fn three_boxes(line: &mut [Pixel], r: usize, copy: &mut Vec<Pixel>) {
 
 /// The function of one channel in `feComponentTransfer`.
 fn transfer(e: &Element) -> impl Fn(f32) -> f32 + '_ {
-    let table = e.attr("tableValues").map(numbers).unwrap_or_default();
+    let table = e.seen("tableValues").map(numbers).unwrap_or_default();
     let (slope, intercept) = (number(e, "slope", 1.0), number(e, "intercept", 0.0));
     let (amplitude, exponent, offset) = (number(e, "amplitude", 1.0), number(e, "exponent", 1.0), number(e, "offset", 0.0));
-    let kind = e.attr("type").unwrap_or("identity");
+    let kind = e.seen("type").unwrap_or("identity");
     move |v| match kind {
         "table" if !table.is_empty() => {
             let n = table.len() - 1;
@@ -401,7 +401,7 @@ impl Renderer<'_> {
             let mut r = self.apart(layer, clip, Mode::Draw);
             match own {
                 Some(n) => r.element(n, m, 1),
-                None => r.picture(link, area, e.attr("preserveAspectRatio").unwrap_or(""), m),
+                None => r.picture(link, area, e.seen("preserveAspectRatio").unwrap_or(""), m),
             }
         }
         self.nesting -= 1;
@@ -412,7 +412,7 @@ impl Renderer<'_> {
         let Some(n) = self.find(id) else { return };
         let Some(e) = self.doc.element(n).filter(|e| e.name == "filter") else { return };
         let region = self.region(e, "filterUnits", bounds);
-        let in_box = e.attr("primitiveUnits") == Some("objectBoundingBox");
+        let in_box = e.seen("primitiveUnits") == Some("objectBoundingBox");
         let size = (bounds.w(), bounds.h());
         let unit = if in_box { size } else { (1.0, 1.0) };
         let scale = (m.0[0].hypot(m.0[1]) * unit.0, m.0[2].hypot(m.0[3]) * unit.1);
@@ -446,7 +446,7 @@ impl Renderer<'_> {
             let space = self.styles.get(c).and_then(|s| s.raw("color-interpolation-filters"));
             let linear = !space.is_some_and(|v| v.iter().any(|t| t.is_ident("srgb") || t.is_ident("sRGB")));
             let input = |e: &Element, name: &str| -> Made {
-                match e.attr(name).map(str::trim) {
+                match e.seen(name).map(str::trim) {
                     Some("SourceGraphic") => (source.clone(), whole, false),
                     Some("SourceAlpha") => {
                         let pixels = source.pixels.iter().map(|p| [0.0, 0.0, 0.0, p[3]]).collect();
@@ -466,7 +466,7 @@ impl Renderer<'_> {
             };
             // The part of the filter's area that the step fills.
             let side = |name: &str, own: f32, from: f32| {
-                let v = e.attr(name)?.trim();
+                let v = e.seen(name)?.trim();
                 let basis = match name {
                     _ if in_box => own,
                     "x" | "width" => self.viewport.0,
@@ -561,7 +561,7 @@ impl Renderer<'_> {
                 _ => own || input(e, "in").2,
             };
             let made = (Rc::new(out), area, secret);
-            if let Some(name) = e.attr("result") {
+            if let Some(name) = e.seen("result") {
                 named.insert(name.trim(), made.clone());
             }
             last = Some(made);

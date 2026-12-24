@@ -460,6 +460,8 @@ pub struct Core {
     pub(crate) pointed_at: crate::pointed::Pointed,
     /// An element that was looked for but that is hidden until then.
     pub(crate) veiled: Option<NodeId>,
+    /// Animations of SVG.
+    pub(crate) smil: crate::smil::Smil,
     pub(crate) unveiling: bool,
     pub(crate) iterators: Vec<Weak<LiveIterator>>,
     /// The documents of nodes outside any tree, where that is not the page's.
@@ -606,6 +608,7 @@ impl Core {
             highlights: Vec::new(),
             pointed_at: Default::default(),
             veiled: None,
+            smil: Default::default(),
             unveiling: false,
             iterators: Vec::new(),
             owners: HashMap::new(),
@@ -1206,6 +1209,10 @@ impl Core {
         }
         let root = self.doc.import(&doc, root);
         self.doc.externals.insert(key, root);
+        let moving = self.doc.descendants(root).filter(|&n| self.doc.element(n).is_some_and(crate::smil::is_animation));
+        for n in moving.collect::<Vec<_>>() {
+            self.animation_arrived(n);
+        }
         self.mark(Dirty::Style);
     }
 

@@ -123,6 +123,7 @@ impl Core {
             "object" | "embed" if e.ns == Namespace::Html => self.refresh_image(n),
             "base" => self.rebase(),
             "meta" => self.read_meta(n),
+            _ if crate::smil::is_animation(e) => self.animation_arrived(n),
             "details" if self.scripting && e.attr("open").is_some() => self.after.push_back(After::Details(n, true)),
             "script" if self.scripting => self.after.push_back(After::Script(n)),
             "iframe" | "frame" => self.after.push_back(After::Frame(n)),
@@ -142,6 +143,10 @@ impl Core {
 
     fn departed(&mut self, n: NodeId) {
         let Some(e) = self.doc.element(n) else { return };
+        if crate::smil::is_animation(e) {
+            self.animation_departed(n);
+            return;
+        }
         match e.name.as_str() {
             "style" | "link" => self.refresh_sheet(n),
             "base" => self.rebase(),
@@ -402,6 +407,13 @@ impl Core {
             self.references.remove(&(n, name.clone()));
         }
         self.custom_attribute(n, &name, uri, old.as_deref(), new.as_deref());
+        let Some(e) = self.doc.element(n) else { return };
+        if !same && e.ns == Namespace::Svg && !(self.smil.anims.is_empty() && !crate::smil::is_animation(e)) {
+            self.smil.stale = true;
+            if crate::smil::is_animation(e) && self.in_page(n) {
+                self.animation_changed(n, &name);
+            }
+        }
         if ns != Namespace::Null {
             return self.touch(|_, t, _| t.mark(n, true));
         }

@@ -2,8 +2,9 @@
 //! same rules apply, but the copy inherits from the `use` element
 //! (SVG 2 §5.6).
 
-use crate::cascade::{StyleTree, Stylist};
-use crate::selector::MatchContext;
+use crate::cascade::{Animator, StyleTree, Stylist};
+use crate::animate::{Again, Apply};
+use crate::selector::{MatchContext, PseudoElement};
 use crate::style::{ComputedStyle, Display, SvgPaint};
 use crate::values::FontUnits;
 use rustium_dom::{Document, Namespace, NodeId};
@@ -47,6 +48,9 @@ pub(crate) fn is_use(doc: &Document, n: NodeId) -> bool {
 
 /// The address in a `href` attribute.
 pub fn href(e: &rustium_dom::Element) -> Option<&str> {
+    if let Some(v) = e.shown_value("href") {
+        return Some(v.trim());
+    }
     let own = e.attrs.iter().find(|a| a.name == "href" && a.ns == Namespace::Null);
     let old = || e.attrs.iter().find(|a| a.name == "href" || a.name == "xlink:href");
     own.or_else(old).map(|a| a.value.trim())
@@ -56,7 +60,20 @@ pub fn href(e: &rustium_dom::Element) -> Option<&str> {
 /// otherwise grow without limit.
 const MOST: usize = 200_000;
 
+/// Applies the animations of the originals to the copies.
+struct Copied<'a>(&'a dyn Animator);
+impl Animator for Copied<'_> {
+    fn style(&self, el: (NodeId, Option<PseudoElement>), style: ComputedStyle, important: &dyn Fn(&str) -> bool, apply: Apply, again: Again) -> ComputedStyle {
+        self.0.copy_style(el.0, style, important, apply, again)
+    }
+    fn is_idle(&self, el: (NodeId, Option<PseudoElement>), _: &ComputedStyle) -> bool {
+        el.1.is_some() || self.0.is_copy_idle(el.0)
+    }
+    fn hidden(&self, _: NodeId) {}
+}
+
 struct Copier<'a> {
+    anim: Option<Copied<'a>>,
     stylist: &'a Stylist,
     doc: &'a Document,
     root_size: f32,
@@ -85,7 +102,7 @@ impl<'a> Copier<'a> {
             }
             self.left -= 1;
             let parent = parent.as_deref().unwrap_or(style);
-            let s = self.stylist.style_element(doc, n, None, parent, self.root_size, self.ctx, self.fonts);
+            let s = self.stylist.style_element(doc, n, None, parent, self.root_size, self.ctx, self.fonts, self.anim.as_ref().map(|a| a as &dyn Animator));
             let s = Rc::new(s);
             out.styles.insert(n, s.clone());
             if s.display == Display::None {
@@ -104,12 +121,12 @@ impl<'a> Copier<'a> {
 
 impl Stylist {
     /// Styles what the `use` elements of a styled document show.
-    pub(crate) fn instantiate(&self, tree: &mut StyleTree, doc: &Document, root_size: f32, ctx: &MatchContext, fonts: &dyn FontUnits) {
+    pub(crate) fn instantiate(&self, tree: &mut StyleTree, doc: &Document, root_size: f32, ctx: &MatchContext, fonts: &dyn FontUnits, anim: Option<&dyn Animator>) {
         if tree.uses.is_empty() {
             return;
         }
         let mut c =
-            Copier { stylist: self, doc, root_size, ctx, fonts, active: Vec::new(), left: MOST };
+            Copier { anim: anim.map(Copied), stylist: self, doc, root_size, ctx, fonts, active: Vec::new(), left: MOST };
         let mut uses: Vec<NodeId> = tree.uses.keys().copied().collect();
         uses.sort_by_key(|n| n.0);
         for n in uses {

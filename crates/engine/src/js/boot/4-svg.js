@@ -4,7 +4,10 @@
 {
 const { getAttribute, setAttribute, hasAttribute, removeAttribute, setAttributeNS, getAttributeNS } = Element.prototype;
 const XLINK = 'http://www.w3.org/1999/xlink', SVG = 'http://www.w3.org/2000/svg';
-const attr = (e, n) => getAttribute.call(e, n), put = (e, n, v) => setAttribute.call(e, n, v);
+const attr = (e, n) => getAttribute.call(e, n),
+  /** What an animation shows, or the attribute. */
+  seen = (e, n) => N.shownAttribute(e, n) ?? attr(e, n),
+  put = (e, n, v) => setAttribute.call(e, n, v);
 const num = (v, what = 'value') => { const n = Number(v); if (!isFinite(n)) throw new TypeError(`Failed to set the '${what}' property: The provided float value is non-finite.`); return Math.fround(n); };
 const show = (n) => `${Math.abs(n) >= 1e21 ? n : parseFloat(n.toPrecision(6))}`;
 const NUMBER = '[+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?';
@@ -126,7 +129,7 @@ const detach = (kind, o, v) => { if (kind === 'point') watch(o, null); else stat
 class ListState {
   constructor(kind, e, name, axis, fixed) { Object.assign(this, { kind, e, name, axis, fixed, k: KINDS[kind], text: undefined, values: [], items: [] }); }
   sync() {
-    const t = attr(this.e, this.name) ?? '';
+    const t = (this.fixed ? seen : attr)(this.e, this.name) ?? '';
     if (t !== this.text) {
       this.items.forEach((o, i) => o && detach(this.kind, o, this.values[i]));
       this.text = t; this.values = this.k.parse(t); this.items = [];
@@ -229,7 +232,7 @@ for (const [n, to] of [['Number', num], ['Integer', (v) => Number(v) | 0], ['Boo
 const cache = new WeakMap();
 const same = (e, name, f) => { let m = cache.get(e); if (!m) cache.set(e, m = {}); return m[name] ??= f(); };
 const pair = (cls, build) => { const base = build(false), anim = build(true); return { cls, base: () => base, anim: () => anim }; };
-const linked = (e, name, parse, write, first) => (fixed) => ({ e, get: () => parse(attr(e, name)) ?? first, set: (v) => { if (fixed) readOnly(); put(e, name, write(v)); } });
+const linked = (e, name, parse, write, first) => (fixed) => ({ e, get: () => parse((fixed ? seen : attr)(e, name)) ?? first, set: (v) => { if (fixed) readOnly(); put(e, name, write(v)); } });
 const M = {
   length: (e, n, axis, first = '0') => pair('Length', (fixed) => make(SVGLength, { axis, ...linked(e, n, parseLength, ([u, v]) => show(v) + UNITS[u], parseLength(first))(fixed) })),
   angle: (e, n) => pair('Angle', (fixed) => make(SVGAngle, linked(e, n, parseAngle, ([u, v]) => show(v) + ANGLES[u], [1, 0])(fixed))),
@@ -238,14 +241,14 @@ const M = {
   lengths: (e, n, axis) => ({ cls: 'LengthList', base: () => lengthList(e, n, axis), anim: () => lengthList(e, n, axis, true) }),
   numbers: (e, n) => ({ cls: 'NumberList', base: () => numberList(e, n), anim: () => numberList(e, n, null, true) }),
   transforms: (e, n) => ({ cls: 'TransformList', base: () => transformList(e, n), anim: () => transformList(e, n, null, true) }),
-  number: (e, n, first = 0, which = 0) => { const get = () => numbers(attr(e, n))[which] ?? (which ? numbers(attr(e, n))[0] : undefined) ?? first; return { cls: 'Number', base: get, anim: get, put: (v) => put(e, n, which ? `${show(numbers(attr(e, n))[0] ?? first)} ${show(v)}` : show(v)) }; },
-  integer: (e, n, first = 0, which = 0) => { const get = () => Math.trunc(numbers(attr(e, n))[which] ?? numbers(attr(e, n))[0] ?? first); return { cls: 'Integer', base: get, anim: get, put: (v) => put(e, n, which ? `${numbers(attr(e, n))[0] ?? first} ${v}` : `${v}`) }; },
-  boolean: (e, n) => { const get = () => attr(e, n)?.trim() === 'true'; return { cls: 'Boolean', base: get, anim: get, put: (v) => put(e, n, `${v}`) }; },
-  string: (e, n) => { const get = () => attr(e, n) ?? ''; return { cls: 'String', base: get, anim: get, put: (v) => put(e, n, v) }; },
-  href: (e) => { const get = () => attr(e, 'href') ?? getAttributeNS.call(e, XLINK, 'href') ?? ''; return { cls: 'String', base: get, anim: get, put: (v) => { if (e.localName === 'script') v = trustedText('TrustedScriptURL', v, 'SVGScriptElement href'); if (!hasAttribute.call(e, 'href') && getAttributeNS.call(e, XLINK, 'href') !== null) setAttributeNS.call(e, XLINK, 'xlink:href', v); else put(e, 'href', v); } }; },
+  number: (e, n, first = 0, which = 0) => { const get = (from) => () => { const l = numbers(from(e, n)), k = /%\s*$/.test(from(e, n) ?? '') ? 100 : 1; return Math.fround((l[which] ?? (which ? l[0] : undefined) ?? first * k) / k); }; return { cls: 'Number', base: get(attr), anim: get(seen), put: (v) => put(e, n, which ? `${show(numbers(attr(e, n))[0] ?? first)} ${show(v)}` : show(v)) }; },
+  integer: (e, n, first = 0, which = 0) => { const get = (from) => () => { const l = numbers(from(e, n)); return Math.trunc(l[which] ?? l[0] ?? first); }; return { cls: 'Integer', base: get(attr), anim: get(seen), put: (v) => put(e, n, which ? `${numbers(attr(e, n))[0] ?? first} ${v}` : `${v}`) }; },
+  boolean: (e, n) => { const get = (from) => () => from(e, n)?.trim() === 'true'; return { cls: 'Boolean', base: get(attr), anim: get(seen), put: (v) => put(e, n, `${v}`) }; },
+  string: (e, n) => { const get = (from) => () => from(e, n) ?? ''; return { cls: 'String', base: get(attr), anim: get(seen), put: (v) => put(e, n, v) }; },
+  href: (e) => { const get = () => attr(e, 'href') ?? getAttributeNS.call(e, XLINK, 'href') ?? ''; return { cls: 'String', base: get, anim: () => N.shownAttribute(e, 'href') ?? get(), put: (v) => { if (e.localName === 'script') v = trustedText('TrustedScriptURL', v, 'SVGScriptElement href'); if (!hasAttribute.call(e, 'href') && getAttributeNS.call(e, XLINK, 'href') !== null) setAttributeNS.call(e, XLINK, 'xlink:href', v); else put(e, 'href', v); } }; },
   enum: (e, n, names, first) => {
-    const get = () => { const i = names.indexOf(attr(e, n)?.trim()); return i >= 0 ? i + 1 : first; };
-    return { cls: 'Enumeration', base: get, anim: get, put: (v) => { if (!(v >= 1 && v <= names.length)) throw new TypeError(v === 0 ? 'The enumeration value provided is 0, which is not settable.' : `The enumeration value provided (${v}) is larger than the largest allowed value (${names.length}).`); put(e, n, names[v - 1]); } };
+    const get = (from) => () => { const i = names.indexOf(from(e, n)?.trim()); return i >= 0 ? i + 1 : first; };
+    return { cls: 'Enumeration', base: get(attr), anim: get(seen), put: (v) => { if (!(v >= 1 && v <= names.length)) throw new TypeError(v === 0 ? 'The enumeration value provided is 0, which is not settable.' : `The enumeration value provided (${v}) is larger than the largest allowed value (${names.length}).`); put(e, n, names[v - 1]); } };
   },
 };
 /** Members that reflect attributes: `{ member: [kind, attribute, ...] }`. */
@@ -318,7 +321,7 @@ for (const n of ['SVGSVGElement', 'SVGViewElement']) {
   extend(cls(n).prototype, { get zoomAndPan() { return attr(this, 'zoomAndPan') === 'disable' ? 1 : 2; }, set zoomAndPan(v) { if (v === 1 || v === 2) put(this, 'zoomAndPan', v === 1 ? 'disable' : 'magnify'); } });
 }
 extend(cls('SVGMarkerElement').prototype, {
-  get orientType() { const e = this; return same(e, 'orientType', () => { const get = () => /^auto/.test(attr(e, 'orient') ?? '') ? 1 : 2; return make(animated.Enumeration, { base: get, anim: get, put: (v) => { if (v !== 1 && v !== 2) throw new TypeError('The enumeration value provided is not settable.'); put(e, 'orient', v === 1 ? 'auto' : '0'); } }); }); },
+  get orientType() { const e = this; return same(e, 'orientType', () => { const get = (from) => () => /^auto/.test(from(e, 'orient') ?? '') ? 1 : 2; return make(animated.Enumeration, { base: get(attr), anim: get(seen), put: (v) => { if (v !== 1 && v !== 2) throw new TypeError('The enumeration value provided is not settable.'); put(e, 'orient', v === 1 ? 'auto' : '0'); } }); }); },
   setOrientToAuto() { put(this, 'orient', 'auto'); }, setOrientToAngle(a) { put(this, 'orient', a.valueAsString); },
 });
 for (const n of ['SVGPolygonElement', 'SVGPolylineElement']) extend(cls(n).prototype, { get points() { return pointList(this, 'points'); }, get animatedPoints() { return pointList(this, 'points', null, true); } });
@@ -328,23 +331,28 @@ const text = (name, attribute = name, first = '') => Object.defineProperty({}, n
 for (const [n, l] of Object.entries({ SVGAElement: ['download', 'ping', 'rel', 'referrerPolicy', 'hreflang', 'type'], SVGScriptElement: ['type'], SVGStyleElement: ['type', 'media', 'title'], SVGImageElement: ['decoding'] })) for (const k of l) extend(cls(n).prototype, text(k, k.toLowerCase(), k === 'decoding' ? 'auto' : ''));
 extend(cls('SVGImageElement').prototype, { get crossOrigin() { const v = attr(this, 'crossorigin'); return v === null ? null : v.toLowerCase() === 'use-credentials' ? 'use-credentials' : 'anonymous'; }, set crossOrigin(v) { if (v === null) removeAttribute.call(this, 'crossorigin'); else put(this, 'crossorigin', `${v}`); }, decode() { return Promise.resolve(); } });
 extend(cls('SVGAnimationElement').prototype, {
-  get targetElement() { const h = attr(this, 'href') ?? getAttributeNS.call(this, XLINK, 'href'); return h ? document.getElementById(h.slice(1)) : this.parentElement; },
-  getStartTime() { throw error('InvalidStateError', 'No current interval.'); }, getCurrentTime() { return ownerSvg(this)?.getCurrentTime() ?? 0; },
-  getSimpleDuration() { const m = /^\s*([\d.]+)(ms|s|min|h)?\s*$/.exec(attr(this, 'dur') ?? ''); if (!m) throw error('NotSupportedError', 'No simple duration defined.'); return parseFloat(m[1]) * ({ ms: 0.001, min: 60, h: 3600 }[m[2]] ?? 1); },
-  beginElement() {}, beginElementAt() {}, endElement() {}, endElementAt() {},
+  get targetElement() {
+    const h = attr(this, 'href') ?? getAttributeNS.call(this, XLINK, 'href'), t = h === null ? this.parentNode : h[0] === '#' ? this.getRootNode().getElementById?.(h.slice(1)) : null;
+    return t?.namespaceURI === SVG && t.nodeType === 1 ? t : null;
+  },
+  getStartTime() { const t = N.animationStart(this); if (t === null) throw error('InvalidStateError', 'No current interval.'); return Math.fround(t); },
+  getCurrentTime() { const v = ownerSvg(this); return v ? v.getCurrentTime() : 0; },
+  getSimpleDuration() { const p = /^\s*(?:(\d+):)?([0-5]\d):([0-5]\d(?:\.\d+)?)\s*$/.exec(attr(this, 'dur') ?? ''); if (p) return Math.fround((p[1] ?? 0) * 3600 + p[2] * 60 + Number(p[3])); const m = /^\s*([\d.]+)(ms|s|min|h)?\s*$/.exec(attr(this, 'dur') ?? ''); if (!m) throw error('NotSupportedError', 'No simple duration defined.'); return parseFloat(m[1]) * ({ ms: 0.001, min: 60, h: 3600 }[m[2]] ?? 1); },
+  beginElement() { N.orderAnimation(this, false, 0); }, beginElementAt(t) { need(arguments, 1, 'beginElementAt', 'SVGAnimationElement'); N.orderAnimation(this, false, num(t)); },
+  endElement() { N.orderAnimation(this, true, 0); }, endElementAt(t) { need(arguments, 1, 'endElementAt', 'SVGAnimationElement'); N.orderAnimation(this, true, num(t)); },
 });
 
 // ---- geometry ----------------------------------------------------------------
 
 function ownerSvg(e) { for (let p = e.parentNode; p?.namespaceURI === SVG; p = p.parentNode) if (p.localName === 'svg') return p; else if (p.localName === 'foreignObject') return null; return null; }
-const viewBox = (e) => { const l = numbers(attr(e, 'viewBox')); return l.length === 4 && l[2] >= 0 && l[3] >= 0 ? l : null; };
-const value = (e, n) => e[n].baseVal.value;
+const viewBox = (e) => { const l = numbers(seen(e, 'viewBox')); return l.length === 4 && l[2] >= 0 && l[3] >= 0 ? l : null; };
+const value = (e, n) => e[n].animVal.value;
 /** An outline as path data. */
 function outline(e) {
   switch (e.localName) {
-    case 'path': return attr(e, 'd') || global.getComputedStyle(e).d?.match?.(/path\("(.*)"\)/)?.[1] || '';
+    case 'path': return seen(e, 'd') || global.getComputedStyle(e).d?.match?.(/path\("(.*)"\)/)?.[1] || '';
     case 'line': return `M${value(e, 'x1')} ${value(e, 'y1')}L${value(e, 'x2')} ${value(e, 'y2')}`;
-    case 'polyline': case 'polygon': { const p = KINDS.point.parse(attr(e, 'points') ?? ''); return p.length ? `M${p.map((q) => q.join(' ')).join('L')}${e.localName === 'polygon' ? 'Z' : ''}` : ''; }
+    case 'polyline': case 'polygon': { const p = KINDS.point.parse(seen(e, 'points') ?? ''); return p.length ? `M${p.map((q) => q.join(' ')).join('L')}${e.localName === 'polygon' ? 'Z' : ''}` : ''; }
     case 'circle': case 'ellipse': {
       const cx = value(e, 'cx'), cy = value(e, 'cy'); let rx, ry;
       if (e.localName === 'circle') rx = ry = value(e, 'r');
@@ -372,7 +380,7 @@ const inside = (lines, x, y, evenOdd) => {
   return evenOdd ? w % 2 !== 0 : w !== 0;
 };
 const extendBox = (b, x, y) => b ? [Math.min(b[0], x), Math.min(b[1], y), Math.max(b[2], x), Math.max(b[3], y)] : [x, y, x, y];
-const localTransform = (e) => { const l = KINDS.transform.parse(attr(e, 'transform') ?? ''); return l.reduce((a, v) => a.multiply(matrixOf(v)), new DOMMatrix()); };
+const localTransform = (e) => { const l = KINDS.transform.parse(`${N.shownAttribute(e, ' motion') ?? ''} ${seen(e, 'transform') ?? ''}`); return l.reduce((a, v) => a.multiply(matrixOf(v)), new DOMMatrix()); };
 let pen;
 const measure = (e, t) => { pen ??= document.createElement('canvas').getContext('2d'); const s = global.getComputedStyle(e); pen.font = `${s.fontStyle} ${s.fontWeight} ${s.fontSize} ${s.fontFamily}`; return pen.measureText(t); };
 const content = (e) => e.textContent.replace(/\s+/g, ' ').trim();
@@ -381,14 +389,14 @@ function boxOf(e) {
   const name = e.localName;
   if (['text', 'tspan', 'textPath'].includes(name)) {
     const t = content(e); if (!t) return null;
-    const m = measure(e, t), x = e.x?.baseVal[0]?.value ?? 0, y = e.y?.baseVal[0]?.value ?? 0;
+    const m = measure(e, t), x = e.x?.animVal[0]?.value ?? 0, y = e.y?.animVal[0]?.value ?? 0;
     const a = global.getComputedStyle(e).textAnchor, left = x - (a === 'middle' ? m.width / 2 : a === 'end' ? m.width : 0);
     return [left, y - m.fontBoundingBoxAscent, left + m.width, y + m.fontBoundingBoxDescent];
   }
   if (['image', 'foreignObject'].includes(name)) { const [x, y, w, h] = RECT.map((n) => value(e, n)); return [x, y, x + w, y + h]; }
   if (['g', 'svg', 'a', 'switch', 'use', 'symbol', 'defs', 'clipPath'].includes(name)) {
     let kids = [...e.children], b = null, dx = 0, dy = 0;
-    if (name === 'use') { const t = document.getElementById(e.href.baseVal.replace(/^#/, '')); kids = t && t !== e && !t.contains(e) ? [t] : []; dx = value(e, 'x'); dy = value(e, 'y'); }
+    if (name === 'use') { const t = document.getElementById(e.href.animVal.replace(/^#/, '')); kids = t && t !== e && !t.contains(e) ? [t] : []; dx = value(e, 'x'); dy = value(e, 'y'); }
     if (name === 'defs') return null;
     for (const c of kids) {
       if (!(c instanceof cls('SVGGraphicsElement')) || ['defs', 'symbol'].includes(c.localName) && name !== 'use' || global.getComputedStyle(c).display === 'none') continue;
@@ -409,7 +417,7 @@ function viewMatrix(e) {
   const w = nested ? value(e, 'width') : e.clientWidth, h = nested ? value(e, 'height') : e.clientHeight;
   const m = new DOMMatrix(); if (nested) m.translateSelf(value(e, 'x'), value(e, 'y'));
   if (!b || !b[2] || !b[3]) return m;
-  const [align, how] = parseAspect(attr(e, 'preserveAspectRatio'));
+  const [align, how] = parseAspect(seen(e, 'preserveAspectRatio'));
   let sx = w / b[2], sy = h / b[3];
   if (align !== 1) { sx = sy = how === 2 ? Math.max(sx, sy) : Math.min(sx, sy); m.translateSelf((w - b[2] * sx) * ((align - 2) % 3) / 2, (h - b[3] * sy) * Math.floor((align - 2) / 3) / 2); }
   return m.scaleSelf(sx, sy).translateSelf(-b[0], -b[1]);
@@ -546,10 +554,10 @@ extend(cls('SVGGeometryElement').prototype, {
 extend(cls('SVGTextContentElement').prototype, {
   getNumberOfChars() { return content(this).length; }, getComputedTextLength() { return measure(this, content(this)).width; },
   getSubStringLength(i, n) { const t = content(this); i = range(i, t.length); return measure(this, t.slice(i, i + (Number(n) >>> 0))).width; },
-  getStartPositionOfChar(i) { const t = content(this), b = boxOf(this); i = range(i, t.length); return new DOMPoint(b[0] + measure(this, t.slice(0, i)).width, this.y?.baseVal[0]?.value ?? 0); },
-  getEndPositionOfChar(i) { const t = content(this), b = boxOf(this); i = range(i, t.length); return new DOMPoint(b[0] + measure(this, t.slice(0, i + 1)).width, this.y?.baseVal[0]?.value ?? 0); },
+  getStartPositionOfChar(i) { const t = content(this), b = boxOf(this); i = range(i, t.length); return new DOMPoint(b[0] + measure(this, t.slice(0, i)).width, this.y?.animVal[0]?.value ?? 0); },
+  getEndPositionOfChar(i) { const t = content(this), b = boxOf(this); i = range(i, t.length); return new DOMPoint(b[0] + measure(this, t.slice(0, i + 1)).width, this.y?.animVal[0]?.value ?? 0); },
   getExtentOfChar(i) { const a = this.getStartPositionOfChar(i), z = this.getEndPositionOfChar(i), b = boxOf(this); return rect([a.x, b[1], z.x, b[3]]); },
-  getRotationOfChar(i) { range(i, content(this).length); return numbers(attr(this, 'rotate'))[i] ?? 0; },
+  getRotationOfChar(i) { range(i, content(this).length); return numbers(seen(this, 'rotate'))[i] ?? 0; },
   getCharNumAtPosition(p = {}) { const n = content(this).length; for (let i = 0; i < n; i++) { const r = this.getExtentOfChar(i); if (p.x >= r.x && p.x < r.x + r.width && p.y >= r.y && p.y < r.y + r.height) return i; } return -1; },
   selectSubString() {},
 });
@@ -563,9 +571,8 @@ extend(cls('SVGSVGElement').prototype, {
   createSVGTransform: () => make(SVGTransform, own([1, [1, 0, 0, 1, 0, 0]])), createSVGTransformFromMatrix(m) { const t = this.createSVGTransform(); t.setMatrix(m); return t; },
   getElementById(id) { return this.querySelector(`[id="${`${id}`.replace(/["\\]/g, '\\$&')}"]`); },
   suspendRedraw: () => 1, unsuspendRedraw() {}, unsuspendRedrawAll() {}, forceRedraw() {}, deselectAll() { global.getSelection()?.removeAllRanges(); },
-  pauseAnimations() { const t = this.getCurrentTime(); times.set(this, { ...times.get(this), paused: t }); }, unpauseAnimations() { const t = times.get(this); if (t?.paused !== undefined) times.set(this, { ...t, start: performance.now() / 1000 - t.paused, paused: undefined }); },
-  animationsPaused() { return times.get(this)?.paused !== undefined; }, getCurrentTime() { const t = times.get(this); return t?.paused ?? performance.now() / 1000 - (t?.start ?? 0); },
-  setCurrentTime(v) { v = num(v); const t = times.get(this) ?? {}; times.set(this, t.paused !== undefined ? { ...t, paused: v } : { ...t, start: performance.now() / 1000 - v }); },
+  pauseAnimations() { N.animationClock(this, 'pause', 0); }, unpauseAnimations() { N.animationClock(this, 'resume', 0); }, animationsPaused() { return N.animationClock(this, 'paused', 0) === 1; },
+  getCurrentTime() { return Math.fround(N.animationClock(this, 'time', 0)); }, setCurrentTime(v) { need(arguments, 1, 'setCurrentTime', 'SVGSVGElement'); N.animationClock(this, 'seek', num(v)); },
   ...Object.fromEntries([['checkIntersection', 0], ['checkEnclosure', 1]].map(([n, all]) => [n, { [n](e, r) { const b = boxOf(e); return !!b && (all ? b[0] >= r.x && b[1] >= r.y && b[2] <= r.x + r.width && b[3] <= r.y + r.height : b[0] < r.x + r.width && b[2] > r.x && b[1] < r.y + r.height && b[3] > r.y); } }[n]])),
   getIntersectionList(r) { return N.nodeList(...[...this.querySelectorAll('*')].filter((e) => e instanceof cls('SVGGeometryElement') && this.checkIntersection(e, r))); },
   getEnclosureList(r) { return N.nodeList(...[...this.querySelectorAll('*')].filter((e) => e instanceof cls('SVGGeometryElement') && this.checkEnclosure(e, r))); },

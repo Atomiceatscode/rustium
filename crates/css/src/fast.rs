@@ -63,12 +63,15 @@ impl Names {
     pub fn of(e: &Element) -> Names {
         let mut all = Vec::with_capacity(e.attrs.len() + 8);
         all.push(hash(TYPE, &e.name));
+        if let Some(v) = e.shown_value("class").filter(|_| e.attr("class").is_none()) {
+            all.extend(v.split_ascii_whitespace().map(|c| hash(CLASS, c)));
+        }
         for a in &e.attrs {
             all.push(hash(ATTRIBUTE, &a.name));
             match a.name.as_str() {
                 "class" => {
                     let start = all.len();
-                    for c in a.value.split_ascii_whitespace() {
+                    for c in e.shown_value("class").unwrap_or(&a.value).split_ascii_whitespace() {
                         let h = hash(CLASS, c);
                         if !all[start..].contains(&h) {
                             all.push(h);

@@ -495,7 +495,7 @@ fn dispatch_event(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
 
 /// Whether anyone could notice an event of this type.
 pub(crate) fn is_listened(vm: &mut Vm, kind: &str) -> bool {
-    js(vm).listened.contains(&Str::from(kind))
+    js(vm).listened.contains(&Str::from(kind)) || core(vm).animations_hear(kind)
 }
 
 /// Fires an event without details. Returns false if it was cancelled.
@@ -550,6 +550,12 @@ pub(crate) fn fire(vm: &mut Vm, t: Target, e: ObjId) -> bool {
                 invoke(vm, e, &d, &kind, &path, i, 3, false);
             }
         }
+    }
+    let name = kind.to_string();
+    if core(vm).animations_hear(&name) {
+        let steps = path.iter().filter(|s| s.target.is_some() || d.bubbles.get());
+        let nodes: Vec<NodeId> = steps.filter_map(|s| if let Target::Node(n) = s.at { Some(n) } else { None }).collect();
+        core(vm).animations_heard(&name, &nodes);
     }
     let target = if hides { Value::Null } else { target_value(vm, last_target) };
     d.target.set(target);
@@ -834,7 +840,14 @@ pub(super) fn is_handler(kind: &str) -> bool {
 /// An `on…` attribute was set or removed.
 pub(super) fn attribute_handler(vm: &mut Vm, n: NodeId, name: &str) {
     let kind = &name[2..];
-    if !HANDLERS.contains(&kind) && !WINDOW_HANDLERS.contains(&kind) {
+    // Their events have longer names than these attributes.
+    let kind = match (kind, core(vm).doc.element(n).is_some_and(crate::smil::is_animation)) {
+        ("begin", true) => "beginEvent",
+        ("end", true) => "endEvent",
+        ("repeat", true) => "repeatEvent",
+        _ => kind,
+    };
+    if !kind.ends_with("Event") && !HANDLERS.contains(&kind) && !WINDOW_HANDLERS.contains(&kind) {
         return;
     }
     let kind = Str::from(kind);
@@ -902,12 +915,19 @@ pub(super) fn install(vm: &mut Vm) {
     for (h, places) in everywhere {
         add_handler(vm, h, &places);
     }
+    let animation = js(vm).protos[c::SVG_ANIMATION as usize];
+    for h in ["begin", "end", "repeat"] {
+        add_handler_for(vm, h, &format!("{h}Event"), &[animation]);
+    }
 }
 
 /// Gives objects the `on…` attribute for a type of event.
 pub(super) fn add_handler(vm: &mut Vm, h: &str, places: &[ObjId]) {
+    add_handler_for(vm, h, h, places);
+}
+fn add_handler_for(vm: &mut Vm, h: &str, kind: &str, places: &[ObjId]) {
     let mark = vm.mark();
-    let kind = vm.new_str(h);
+    let kind = vm.new_str(kind);
     vm.keep(kind);
     let g = vm.new_native_with(format!("get on{h}").as_str(), 0, get_handler, vec![kind], false);
     vm.keep(Value::Obj(g));

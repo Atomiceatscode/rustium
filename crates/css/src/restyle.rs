@@ -578,7 +578,7 @@ impl Stylist {
         // What has not been reached is in something hidden.
         marks.keys().filter(|&&n| doc.element(n).is_some() && !seen.contains(&n)).for_each(|&n| tree.forget(doc, n));
         self.begin();
-        self.instantiate(tree, doc, root_size, ctx, fonts);
+        self.instantiate(tree, doc, root_size, ctx, fonts, Some(anim));
         tree.propagate_to_viewport(doc, root);
         Some(seen)
     }

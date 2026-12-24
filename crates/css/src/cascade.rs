@@ -99,6 +99,14 @@ pub trait Animator {
     ) -> ComputedStyle;
     /// Whether `style` would change nothing.
     fn is_idle(&self, element: (NodeId, Option<PseudoElement>), style: &ComputedStyle) -> bool;
+    /// The style of a copy of an element, and whether there is nothing to do
+    /// for one. Nothing begins or ends because of copies.
+    fn copy_style(&self, _element: NodeId, style: ComputedStyle, _important: &dyn Fn(&str) -> bool, _apply: crate::animate::Apply, _again: crate::animate::Again) -> ComputedStyle {
+        style
+    }
+    fn is_copy_idle(&self, _element: NodeId) -> bool {
+        true
+    }
     /// Whether something is animated to a size relative to containers.
     fn asks_containers(&self) -> bool {
         false
@@ -718,9 +726,10 @@ impl Stylist {
         root_size: f32,
         ctx: &MatchContext,
         fonts: &dyn FontUnits,
+        anim: Option<&dyn Animator>,
     ) -> ComputedStyle {
         let s = self.compute(
-            doc, n, pseudo, parent, None, root_size, false, ctx, fonts, None,
+            doc, n, pseudo, parent, None, root_size, false, ctx, fonts, anim,
         );
         if NONE.with(|none| Rc::ptr_eq(&s, none)) {
             return self.inherit(parent);
@@ -767,7 +776,7 @@ impl Stylist {
             }
         }
         self.begin();
-        self.instantiate(&mut tree, doc, root_size, ctx, fonts);
+        self.instantiate(&mut tree, doc, root_size, ctx, fonts, anim);
         tree.propagate_to_viewport(doc, root);
         tree
     }
@@ -1050,7 +1059,11 @@ impl Stylist {
             *users.entry(Rc::as_ptr(s) as usize).or_default() += 1;
         }
         while let Some(n) = stack.pop() {
-            let Some(old) = tree.styles.get(n.0 as usize).cloned().flatten() else { continue };
+            let Some(old) = tree.styles.get(n.0 as usize).cloned().flatten() else {
+                // Copies of what is not shown can be.
+                layout |= !tree.uses.is_empty();
+                continue;
+            };
             let Some(parent) = doc.flat_parent(n).and_then(|p| tree.computed(p)).cloned() else { continue };
             if !done.insert(n) && !elements.contains(&n) {
                 continue;
@@ -1091,7 +1104,7 @@ impl Stylist {
         }
         self.begin();
         if layout || !swaps.is_empty() {
-            self.instantiate(tree, doc, root_size, ctx, fonts);
+            self.instantiate(tree, doc, root_size, ctx, fonts, Some(anim));
         }
         if layout { Change::Layout } else { Change::Paint(swaps) }
     }

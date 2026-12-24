@@ -84,7 +84,7 @@ impl Renderer<'_> {
                 None => break,
             }
         }
-        let attr = |name: &str| chain.iter().find_map(|(_, e)| e.attr(name));
+        let attr = |name: &str| chain.iter().find_map(|(_, e)| e.seen(name));
         let user_space = attr("gradientUnits") == Some("userSpaceOnUse");
         let (vw, vh) = if user_space { self.viewport } else { (1.0, 1.0) };
         let num = |name: &str, basis: f32| {
@@ -123,7 +123,7 @@ impl Renderer<'_> {
         match style.filter(|s| s.is_transformed()) {
             Some(s) => m = m.then(crate::transform_matrix(s, *bounds)),
             None => {
-                let own = chain.iter().find_map(|(_, e)| transform_of(e.attr("gradientTransform")?));
+                let own = chain.iter().find_map(|(_, e)| transform_of(e.seen("gradientTransform")?));
                 m = m.then(own.unwrap_or(Matrix::IDENTITY));
             }
         }
@@ -178,7 +178,7 @@ impl Renderer<'_> {
             [Token::Percentage(p)] => Some(p / 100.0),
             v => Cursor::new(v, Units::default()).number(),
         });
-        let at = self.doc.attr(n, "offset").and_then(ratio).unwrap_or(0.0).clamp(0.0, 1.0);
+        let at = self.doc.element(n).and_then(|e| e.seen("offset")).and_then(ratio).unwrap_or(0.0).clamp(0.0, 1.0);
         ColorStop { color: color.with_alpha(alpha.unwrap_or(1.0).clamp(0.0, 1.0) * opacity), at: Some((0.0, at)) }
     }
 }

@@ -30,7 +30,7 @@ impl Renderer<'_> {
             }
             Mode::Stencil(_) | Mode::Locate(_) | Mode::Boxes(_) => {}
             Mode::Draw if !s.text.visible => {}
-            Mode::Draw => self.picture(url, &area, e.attr("preserveAspectRatio").unwrap_or(""), m),
+            Mode::Draw => self.picture(url, &area, e.seen("preserveAspectRatio").unwrap_or(""), m),
         }
     }
 

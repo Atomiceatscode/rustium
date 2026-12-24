@@ -133,6 +133,8 @@ pub(crate) struct Motion {
     pub guided: BTreeSet<u32>,
     /// It is not known yet which timelines those are.
     pub unguided: bool,
+    /// What animations of SVG do to properties.
+    pub smil: HashMap<NodeId, Vec<Layer>>,
     pub notes: Vec<Note>,
     pub events: Vec<MotionEvent>,
     last: u32,
@@ -1240,6 +1242,21 @@ struct Driver<'a> {
     first: std::cell::Cell<Option<Rc<ComputedStyle>>>,
 }
 
+impl Motion {
+    /// All that is animated of an element at the moment.
+    fn layers(&mut self, el: Target) -> Vec<Layer> {
+        let mut layers = if el.1.is_none() { self.smil.get(&el.0).cloned().unwrap_or_default() } else { Vec::new() };
+        for id in self.of(el) {
+            let moment = self.moment(id);
+            self.get(id).shown = Some((moment.progress, moment.iteration));
+            let a = &self.anims[&id];
+            let (Some(progress), Some(e)) = (moment.progress, a.effect.and_then(|e| self.effects.get(&e))) else { continue };
+            layers.push(Layer { frames: e.frames.clone(), composite: e.composite, progress, before: moment.phase == Phase::Before });
+        }
+        layers
+    }
+}
+
 impl Driver<'_> {
     /// The style that an element had before, if it was shown.
     fn before(&self, m: &Motion, el: Target) -> Option<Rc<ComputedStyle>> {
@@ -1272,6 +1289,7 @@ impl Animator for Driver<'_> {
         let still = s.raw("animation-name").is_none()
             && !animate::has_transitions(s)
             && !m.by_target.contains_key(&el)
+            && (m.smil.is_empty() || !m.smil.contains_key(&el.0))
             && !m.css.contains_key(&el)
             && !m.transitions.contains_key(&el);
         if still && !m.bases.is_empty() {
@@ -1291,21 +1309,21 @@ impl Animator for Driver<'_> {
         };
         m.update_transitions(el, before.as_ref(), &base);
         m.bases.insert(el, base);
-        let mut layers = Vec::new();
-        for id in m.of(el) {
-            let moment = m.moment(id);
-            m.get(id).shown = Some((moment.progress, moment.iteration));
-            let a = &m.anims[&id];
-            let (Some(progress), Some(e)) = (moment.progress, a.effect.and_then(|e| m.effects.get(&e))) else { continue };
-            layers.push(Layer {
-                frames: e.frames.clone(),
-                composite: e.composite,
-                progress,
-                before: moment.phase == Phase::Before,
-            });
-        }
+        let layers = m.layers(el);
         m.moved.remove(&el.0);
         drop(m);
+        if !layers.is_empty() {
+            apply_layers(&mut s, &layers, important, apply, again);
+        }
+        s
+    }
+
+    fn is_copy_idle(&self, n: NodeId) -> bool {
+        let m = self.motion.borrow();
+        !m.smil.contains_key(&n) && !m.by_target.contains_key(&(n, None))
+    }
+    fn copy_style(&self, n: NodeId, mut s: ComputedStyle, important: &dyn Fn(&str) -> bool, apply: Apply, again: animate::Again) -> ComputedStyle {
+        let layers = self.motion.borrow_mut().layers((n, None));
         if !layers.is_empty() {
             apply_layers(&mut s, &layers, important, apply, again);
         }
@@ -1324,6 +1342,10 @@ impl Animator for Driver<'_> {
 }
 
 impl Core {
+    /// Whether a node is in another document that this one shows a part of.
+    fn is_outside(&self, n: NodeId) -> bool {
+        !self.doc.externals.is_empty() && { let root = self.doc.root(n); self.doc.externals.values().any(|&r| r == root) }
+    }
     /// Styles the whole page. `again` is set when that is because of what the
     /// layout turned out to be, so that nothing seems to have changed since.
     pub(crate) fn style_all(&mut self, fonts: &dyn rustium_css::FontUnits, again: bool) {
@@ -1362,7 +1384,7 @@ impl Core {
         let cx = rustium_css::MatchContext { log: Some(stylist.log.clone()), ..self.match_context() };
         let old = self.styles.snapshot();
         let mut motion = std::mem::take(&mut self.motion);
-        let moved: Vec<NodeId> = std::mem::take(&mut motion.moved).into_iter().filter(|&n| self.in_page(n)).collect();
+        let moved: Vec<NodeId> = std::mem::take(&mut motion.moved).into_iter().filter(|&n| self.in_page(n) || self.is_outside(n)).collect();
         let Some(stylist) = &self.stylist else { return false };
         let driver = Driver {
             motion: RefCell::new(&mut motion),
@@ -1398,7 +1420,7 @@ impl Core {
         let Some(stylist) = &self.stylist else { return false };
         let cx = self.match_context();
         let mut motion = std::mem::take(&mut self.motion);
-        let moved: Vec<NodeId> = std::mem::take(&mut motion.moved).into_iter().filter(|&n| self.in_page(n)).collect();
+        let moved: Vec<NodeId> = std::mem::take(&mut motion.moved).into_iter().filter(|&n| self.in_page(n) || self.is_outside(n)).collect();
         let driver =
             Driver { motion: RefCell::new(&mut motion), before: None, keyframes: &stylist.keyframes, seen: RefCell::default(), first: Default::default() };
         let change = stylist.restyle(&mut self.styles, &self.doc, &moved, &cx, fonts, &driver);

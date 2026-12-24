@@ -15,7 +15,7 @@ pub mod gradient;
 pub mod highlight;
 mod grammar;
 pub mod grid;
-mod hints;
+pub mod hints;
 mod instances;
 pub mod cssom;
 pub mod math;

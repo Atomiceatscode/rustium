@@ -176,6 +176,7 @@ pub(crate) fn tick(vm: &mut Vm) {
     }
     if time - js(vm).timers.last_frame >= FRAME - 1.0 {
         crate::interact::autofocus(vm);
+        core(vm).step_animations(time);
         frame(vm, time);
         crate::interact::settle_focus(vm);
     }

@@ -583,6 +583,31 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             }
             Ok(Value::Obj(vm.new_array(out)))
         }),
+        // What an animation shows for an attribute, or nothing.
+        M::Fn("shownAttribute", 2, |vm, _, args| {
+            let n = node_arg(vm, args, 0)?;
+            let name = text(vm, args, 1)?;
+            match core(vm).doc.element(n).and_then(|e| e.shown_value(&name)).map(str::to_string) {
+                Some(v) => super::string(vm, &*v),
+                None => Ok(Value::Null),
+            }
+        }),
+        M::Fn("animationClock", 3, |vm, _, args| {
+            let n = node_arg(vm, args, 0)?;
+            let what = text(vm, args, 1)?;
+            let t = number(vm, args, 2)?;
+            Ok(Value::Num(core(vm).animation_clock(n, &what, t)))
+        }),
+        M::Fn("orderAnimation", 3, |vm, _, args| {
+            let n = node_arg(vm, args, 0)?;
+            let offset = number(vm, args, 2)?;
+            core(vm).order_animation(n, matches!(args[1], Value::Bool(true)), offset);
+            Ok(Value::Undefined)
+        }),
+        M::Fn("animationStart", 1, |vm, _, args| {
+            let n = node_arg(vm, args, 0)?;
+            Ok(core(vm).animation_start(n).map_or(Value::Null, Value::Num))
+        }),
         // Width, height, scale, whether dark, scroll position.
         M::Fn("viewport", 0, |vm, _, _| {
             let core = core(vm);

@@ -628,6 +628,7 @@ pub enum Frames {
 }
 
 /// An effect at some progress.
+#[derive(Clone)]
 pub struct Layer {
     pub frames: Frames,
     pub composite: Composite,

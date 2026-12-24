@@ -72,7 +72,7 @@ impl Renderer<'_> {
         let mut squeeze = 1.0;
         if let Some(wanted) = wanted {
             let natural: f32 = runs.iter().map(|r| r.shaped.width).sum();
-            if e.attr("lengthAdjust") == Some("spacingAndGlyphs") {
+            if e.seen("lengthAdjust") == Some("spacingAndGlyphs") {
                 squeeze = if natural > 0.0 { wanted / natural } else { 1.0 };
             } else if all.list.len() > 1 {
                 let extra = (wanted - natural) / (all.list.len() - 1) as f32;
@@ -182,12 +182,12 @@ impl Renderer<'_> {
         let lists: [(&str, f32, Field); 4] =
             [("x", w, |p| &mut p.x), ("y", h, |p| &mut p.y), ("dx", w, |p| &mut p.dx), ("dy", h, |p| &mut p.dy)];
         for (name, basis, field) in lists {
-            let Some(v) = e.attr(name).filter(|_| e.name != "a" && e.name != "textPath") else { continue };
+            let Some(v) = e.seen(name).filter(|_| e.name != "a" && e.name != "textPath") else { continue };
             for (p, v) in places.iter_mut().zip(lengths(v, basis, size)) {
                 field(p).get_or_insert(v);
             }
         }
-        let turns = e.attr("rotate").map(numbers).unwrap_or_default();
+        let turns = e.seen("rotate").map(numbers).unwrap_or_default();
         for (i, p) in places.iter_mut().enumerate() {
             if let Some(&r) = turns.get(i).or(turns.last()) {
                 p.rotate.get_or_insert(r);
@@ -199,17 +199,17 @@ impl Renderer<'_> {
         let mut o = Outline::new(0.05);
         let mut wanted = None;
         // Its own path comes before that of another element.
-        if let Some(d) = e.attr("path") {
+        if let Some(d) = e.seen("path") {
             o.path_data(d);
         }
         if o.lines.is_empty() {
             let n = self.find(href(e)?)?;
             let target = self.doc.element(n)?;
-            wanted = target.attr("pathLength").and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| *v > 0.0);
+            wanted = target.seen("pathLength").and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| *v > 0.0);
             let style = self.styles.get(n).filter(|s| s.is_transformed());
             let m = match style {
                 Some(s) => crate::transform_matrix(s, Rect::new(0.0, 0.0, self.viewport.0, self.viewport.1)),
-                None => super::transform(target.attr("transform").unwrap_or("")),
+                None => super::transform(target.seen("transform").unwrap_or("")),
             };
             o = self.shape_of(n, target)?;
             o.lines.iter_mut().flat_map(|l| &mut l.points).for_each(|p| *p = m.apply(p.0, p.1));
@@ -219,14 +219,14 @@ impl Renderer<'_> {
             points.extend(l.points.iter().copied());
             points.extend(l.points.first().filter(|_| l.closed));
         }
-        if e.attr("side") == Some("right") {
+        if e.seen("side") == Some("right") {
             points.reverse();
         }
         if points.len() < 2 {
             return None;
         }
         let total: f32 = points.windows(2).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum();
-        let offset = e.attr("startOffset").unwrap_or("0").trim();
+        let offset = e.seen("startOffset").unwrap_or("0").trim();
         let offset = match offset.strip_suffix('%') {
             Some(p) => p.parse::<f32>().unwrap_or(0.0) / 100.0 * total,
             None => length(offset).unwrap_or(0.0) * wanted.map_or(1.0, |w| total / w),

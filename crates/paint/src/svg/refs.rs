@@ -191,9 +191,9 @@ impl Renderer<'_> {
         let mut m = *m;
         match self.styles.get(n).filter(|s| s.is_transformed()) {
             Some(s) => m = m.then(crate::transform_matrix(s, *bounds)),
-            None => m = m.then(transform(e.attr("transform").unwrap_or(""))),
+            None => m = m.then(transform(e.seen("transform").unwrap_or(""))),
         }
-        if e.attr("clipPathUnits") == Some("objectBoundingBox") {
+        if e.seen("clipPathUnits") == Some("objectBoundingBox") {
             m = m.then(unit_box(bounds));
         }
         let (w, h) = ((area.x1 - area.x0).max(0), (area.y1 - area.y0).max(0));
@@ -225,7 +225,7 @@ impl Renderer<'_> {
         let (vw, vh) = self.viewport;
         let get = |i: usize| {
             let basis = if i % 2 == 0 { vw } else { vh };
-            let v = e.attr(names[i]).map(str::trim);
+            let v = e.seen(names[i]).map(str::trim);
             let part = v.and_then(|v| v.strip_suffix('%')).and_then(|p| p.trim().parse::<f32>().ok());
             match (part, v.and_then(length)) {
                 (Some(p), _) if in_box => p / 100.0,
@@ -241,7 +241,7 @@ impl Renderer<'_> {
 
     /// The area of a `mask` or `filter` element.
     pub(super) fn region(&self, e: &Element, units: &str, bounds: &Rect) -> Rect {
-        let in_box = e.attr(units) != Some("userSpaceOnUse");
+        let in_box = e.seen(units) != Some("userSpaceOnUse");
         self.extent(e, ["x", "y", "width", "height"], [-0.1, -0.1, 1.2, 1.2], in_box, bounds)
     }
 
@@ -249,7 +249,7 @@ impl Renderer<'_> {
     pub(super) fn mask(&mut self, id: &str, bounds: &Rect, m: &Matrix, area: &Bounds, depth: usize) -> Option<Canvas> {
         let (n, e) = self.named(id, "mask")?;
         let r = self.region(e, "maskUnits", bounds);
-        let in_box = e.attr("maskContentUnits") == Some("objectBoundingBox");
+        let in_box = e.seen("maskContentUnits") == Some("objectBoundingBox");
         let alpha = self.styles.get(n).and_then(|s| s.raw("mask-type")).is_some();
         let own = self.styles.get(n).and_then(|s| mask_reference(s)).map(str::to_string);
         let mut layer = Canvas::layer(area);
@@ -279,13 +279,13 @@ impl Renderer<'_> {
             let Some(next) = href(last).and_then(|a| self.named(a, "pattern")) else { break };
             chain.push(next);
         }
-        let attr = |name: &str| chain.iter().find_map(|(_, e)| e.attr(name));
+        let attr = |name: &str| chain.iter().find_map(|(_, e)| e.seen(name));
         let has_elements = |n: NodeId| self.doc.children(n).iter().any(|&c| self.doc.element(c).is_some());
         let content = chain.iter().map(|c| c.0).find(|&n| has_elements(n))?;
         // Attributes come from the first element of the chain that has them.
         let mut merged = e.clone();
         for name in ["x", "y", "width", "height"] {
-            if let (None, Some((_, from))) = (e.attr(name), chain.iter().find(|c| c.1.attr(name).is_some())) {
+            if let (None, Some((_, from))) = (e.seen(name), chain.iter().find(|c| c.1.seen(name).is_some())) {
                 merged.attrs.extend(from.attrs.iter().filter(|a| a.name == *name).cloned());
             }
         }
@@ -299,7 +299,7 @@ impl Renderer<'_> {
         let scaled = attr("patternContentUnits") == Some("objectBoundingBox");
         let to_user = match self.styles.get(n).filter(|s| s.is_transformed()) {
             Some(s) => crate::transform_matrix(s, *bounds),
-            None => chain.iter().find_map(|c| transform_of(c.1.attr("patternTransform")?)).unwrap_or(Matrix::IDENTITY),
+            None => chain.iter().find_map(|c| transform_of(c.1.seen("patternTransform")?)).unwrap_or(Matrix::IDENTITY),
         };
         let place = m.then(to_user);
         let k = place.mean_scale();

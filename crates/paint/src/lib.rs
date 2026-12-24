@@ -20,7 +20,7 @@ pub use effects::filter;
 pub use path::place_on_paths;
 pub use selection::{along_run, part_of, place_in, run_length, run_piece};
 pub use space::{SPACES, space_below, transform_space, Projection, Space};
-pub use svg::{boxes as svg_boxes, foreign_spaces, href, path_lines, render_document as render_svg, render_document_with as render_svg_with, Stroke};
+pub use svg::{boxes as svg_boxes, foreign_spaces, href, path_lines, render_document as render_svg, render_document_with as render_svg_with, suits as svg_suits, Stroke};
 
 use bitmap::{GradientPaint, GradientShape, ImagePaint};
 use blend::composite;

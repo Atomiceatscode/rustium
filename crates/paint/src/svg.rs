@@ -200,7 +200,7 @@ pub fn render_document_with(source: &str, min_pixels: f32, fragment: &str, load:
         (Some(w), None, Some(r)) => (w, w / r),
         (None, Some(h), Some(r)) => (h * r, h),
         (None, None, Some(_)) => {
-            let view = doc.element(root)?.attr("viewBox").map(numbers)?;
+            let view = doc.element(root)?.seen("viewBox").map(numbers)?;
             (view[2], view[3])
         }
         (w, h, None) => (w.unwrap_or(300.0), h.unwrap_or(150.0)),
@@ -217,8 +217,8 @@ pub fn render_document_with(source: &str, min_pixels: f32, fragment: &str, load:
 
 /// Width, height and ratio that an `<svg>` element gives itself.
 fn own_size(e: &Element) -> (Option<f32>, Option<f32>, Option<f32>) {
-    let view = e.attr("viewBox").map(numbers).filter(|v| v.len() == 4 && v[2] > 0.0 && v[3] > 0.0);
-    let dimension = |name| e.attr(name).filter(|v| !v.trim_end().ends_with('%')).and_then(length);
+    let view = e.seen("viewBox").map(numbers).filter(|v| v.len() == 4 && v[2] > 0.0 && v[3] > 0.0);
+    let dimension = |name| e.seen(name).filter(|v| !v.trim_end().ends_with('%')).and_then(length);
     let (w, h) = (dimension("width"), dimension("height"));
     let ratio = match (w, h) {
         (Some(w), Some(h)) if h > 0.0 => Some(w / h),
@@ -243,7 +243,7 @@ fn draw_vector(v: &Vector, size: (f32, f32), dark: bool, pixels: &dyn Fn(f32, f3
         .collect();
     let region = view::choose(&mut doc, root, &v.fragment);
     let e = doc.element(root)?;
-    let view = e.attr("viewBox").map(numbers).filter(|v| v.len() == 4 && v[2] > 0.0 && v[3] > 0.0);
+    let view = e.seen("viewBox").map(numbers).filter(|v| v.len() == 4 && v[2] > 0.0 && v[3] > 0.0);
     let (w, h) = size;
     if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
         return None;
@@ -883,12 +883,12 @@ impl<'a> Renderer<'a> {
         let mut m = m.then(Matrix::translate(area.x0, area.y0));
         let saved = self.viewport;
         self.viewport = (area.w(), area.h());
-        let view = e.attr("viewBox").map(numbers);
+        let view = e.seen("viewBox").map(numbers);
         if view.is_some_and(|v| v.len() == 4 && (v[2] == 0.0 || v[3] == 0.0)) {
             return;
         }
-        if let Some(v) = view_box(e.attr("viewBox")) {
-            m = m.then(fit(&v, e.attr("preserveAspectRatio").unwrap_or(""), area.w(), area.h()));
+        if let Some(v) = view_box(e.seen("viewBox")) {
+            m = m.then(fit(&v, e.seen("preserveAspectRatio").unwrap_or(""), area.w(), area.h()));
             self.viewport = (v[2], v[3]);
         }
         self.children(n, &m, depth);
@@ -913,7 +913,7 @@ impl<'a> Renderer<'a> {
 
     /// A length in an attribute.
     fn coordinate(&self, e: &Element, name: &str) -> Option<f32> {
-        let v = e.attr(name)?.trim();
+        let v = e.seen(name)?.trim();
         match v.strip_suffix('%') {
             Some(p) => p.trim().parse::<f32>().ok().map(|p| p / 100.0 * self.basis(name)),
             None => length(v),
@@ -950,6 +950,9 @@ impl<'a> Renderer<'a> {
         }
         // The property takes the place of the attribute.
         let mut m = *m;
+        if let Some(t) = e.shown_value(" motion") {
+            m = m.then(transform(t));
+        }
         if style.is_transformed() {
             let (w, h) = self.viewport;
             let mut area = Rect::new(0.0, 0.0, w, h);
@@ -966,7 +969,7 @@ impl<'a> Renderer<'a> {
                 m = m.then(crate::transform_matrix(&style, area));
             }
         }
-        if let Some(t) = e.attr("transform").filter(|_| style.transform.is_empty()) {
+        if let Some(t) = e.seen("transform").filter(|_| style.transform.is_empty()) {
             m = m.then(transform(t));
         }
         self.current = n;
@@ -1046,7 +1049,7 @@ impl<'a> Renderer<'a> {
                         shape.path_data(d);
                     }
                 }
-                _ => shape.path_data(e.attr("d").unwrap_or("")),
+                _ => shape.path_data(e.seen("d").unwrap_or("")),
             },
             "rect" => {
                 let r = Rect::new(get("x"), get("y"), get("width"), get("height"));
@@ -1068,8 +1071,8 @@ impl<'a> Renderer<'a> {
                 let get = |name: &str| self.coordinate(e, name).unwrap_or(0.0);
                 shape.polygon(&[get("x1"), get("y1"), get("x2"), get("y2")], false);
             }
-            "polyline" => shape.polygon(&numbers(e.attr("points").unwrap_or("")), false),
-            "polygon" => shape.polygon(&numbers(e.attr("points").unwrap_or("")), true),
+            "polyline" => shape.polygon(&numbers(e.seen("points").unwrap_or("")), false),
+            "polygon" => shape.polygon(&numbers(e.seen("points").unwrap_or("")), true),
             _ => return None,
         }
         Some(shape)
@@ -1256,7 +1259,7 @@ impl<'a> Renderer<'a> {
         let mut dashes = self.lengths(s, "stroke-dasharray");
         if dashes.iter().sum::<f32>() > 0.0 && dashes.iter().all(|&d| d >= 0.0) {
             let mut offset = self.lengths(s, "stroke-dashoffset").first().copied().unwrap_or(0.0);
-            let wanted = self.doc.element(self.current).and_then(|e| e.attr("pathLength"));
+            let wanted = self.doc.element(self.current).and_then(|e| e.seen("pathLength"));
             if let Some(wanted) = wanted.and_then(|v| v.trim().parse::<f32>().ok()).filter(|w| *w >= 0.0) {
                 if wanted == 0.0 {
                     return (shape.stroke(&line), at);
@@ -1353,10 +1356,10 @@ impl<'a> Renderer<'a> {
 }
 
 /// Whether an element suits the user (SVG 2 §5.7).
-fn suits(e: &Element) -> bool {
+pub fn suits(e: &Element) -> bool {
     let language = |l: &str| l.trim().split('-').next().is_some_and(|l| l.eq_ignore_ascii_case("en"));
-    let speaks = e.attr("systemLanguage").is_none_or(|l| l.split(',').any(language));
-    speaks && e.attr("requiredExtensions").is_none()
+    let speaks = e.seen("systemLanguage").is_none_or(|l| l.split(',').any(language));
+    speaks && e.seen("requiredExtensions").is_none()
 }
 
 #[cfg(test)]

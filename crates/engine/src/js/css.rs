@@ -251,7 +251,7 @@ pub(crate) fn style_of(core: &mut Core, n: NodeId, pseudo: Option<PseudoElement>
     let mut fonts = env.fonts.borrow_mut();
     let units = rustium_layout::PageUnits::new(&mut fonts);
     let cx = core.match_context();
-    let s = core.stylist.as_ref()?.style_element(&core.doc, n, pseudo, &parent, root, &cx, &units);
+    let s = core.stylist.as_ref()?.style_element(&core.doc, n, pseudo, &parent, root, &cx, &units, None);
     Some(Rc::new(s))
 }
 
@@ -335,6 +335,12 @@ fn is_replaced(core: &Core, n: NodeId) -> bool {
 
 pub(crate) fn computed(core: &mut Core, n: NodeId, pseudo: Option<PseudoElement>, name: &str) -> String {
     let Some(s) = style_of(core, n, pseudo) else { return String::new() };
+    // The attribute of a path is as good as the property.
+    if name == "d" && pseudo.is_none() && s.raw("d").is_none() {
+        let e = core.doc.element(n).filter(|e| e.name == "path" && e.ns == rustium_dom::Namespace::Svg);
+        let d = e.and_then(|e| e.seen("d")).map(|d| rustium_css::path::parse(d)).filter(|d| !d.is_empty());
+        return d.map_or("none".into(), |d| format!("path(\"{}\")", rustium_css::path::text(&d)));
+    }
     // What other boxes give a box its place by shows in its style.
     let anchored = is_about_place(name) && rustium_layout::is_anchored(&s);
     if anchored {
