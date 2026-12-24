@@ -177,6 +177,8 @@ fn blend_filters(a: &[Filter], b: &[Filter], x: f32, y: f32, mix: &dyn Fn(Color,
 /// The box that a shape's lengths refer to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefBox {
+    /// Through the middle of the border.
+    Half,
     Margin,
     Border,
     Padding,
@@ -228,7 +230,8 @@ pub struct ClipPath {
     pub area: RefBox,
 }
 
-const BOXES: [(&str, RefBox); 7] = [
+const BOXES: [(&str, RefBox); 8] = [
+    ("half-border-box", RefBox::Half),
     ("border-box", RefBox::Border),
     ("margin-box", RefBox::Margin),
     ("padding-box", RefBox::Padding),
@@ -507,6 +510,39 @@ pub fn clip_path(value: &[Token], units: Units) -> Option<ClipPath> {
     (c.done() && some).then(|| ClipPath { shape, area: area.unwrap_or(RefBox::Border) })
 }
 
+/// The shapes in `border-shape`. A single one is in the middle of the border,
+/// and two are its edges.
+pub fn border_shape(value: &[Token], units: Units) -> Option<(ClipPath, Option<ClipPath>)> {
+    let mut c = Cur::new(value, units);
+    let mut all = Vec::new();
+    while !c.done() && all.len() < 2 {
+        let shape = basic_shape(&mut c)?;
+        all.push((shape, ref_box(&mut c)));
+    }
+    if !c.done() {
+        return None;
+    }
+    let mut all = all.into_iter();
+    let one = |(shape, area): (BasicShape, Option<RefBox>), usual| ClipPath { shape: Some(shape), area: area.unwrap_or(usual) };
+    Some(match (all.next()?, all.next()) {
+        (a, None) => (one(a, RefBox::Half), None),
+        (a, Some(b)) => (one(a, RefBox::Border), Some(one(b, RefBox::Padding))),
+    })
+}
+
+fn border_shape_text((a, b): &(ClipPath, Option<ClipPath>)) -> String {
+    // The usual box of `clip-path` is another one.
+    let one = |c: &ClipPath, usual: RefBox| {
+        let shape = clip_path_text(&ClipPath { area: RefBox::Border, ..c.clone() });
+        let area = BOXES.iter().find(|b| b.1 == c.area && c.area != usual).map_or("", |b| b.0);
+        format!("{shape} {area}").trim_end().to_string()
+    };
+    match b {
+        None => one(a, RefBox::Half),
+        Some(b) => format!("{} {}", one(a, RefBox::Border), one(b, RefBox::Padding)),
+    }
+}
+
 /// A position by itself.
 pub fn place(value: &[Token]) -> Option<(Lp, Lp)> {
     let mut c = Cur::new(value, Units::default());
@@ -697,6 +733,10 @@ pub fn settle(name: &str, value: &[Token], units: Units, current: Option<Color>)
             [Token::Function(f), ..] if f.eq_ignore_ascii_case("url") => Some(crate::cssom::serialize(name, value)),
             _ => clip_path(value, units).map(|c| clip_path_text(&c)),
         },
+        "border-shape" => match value {
+            [Token::Ident(k)] if k.eq_ignore_ascii_case("none") => Some("none".into()),
+            _ => border_shape(value, units).map(|c| border_shape_text(&c)),
+        },
         "mix-blend-mode" => word(&BLENDS),
         "clip" => match value {
             [Token::Ident(k)] if k.eq_ignore_ascii_case("auto") => Some("auto".into()),
@@ -745,6 +785,16 @@ pub fn blend(name: &str, a: &[Token], b: &[Token], x: f32, y: f32, mix: &dyn Fn(
             format!("path(\"{}\")", crate::path::blend(&data(a)?, &data(b)?, x, y)?)
         }
         "clip-path" => clip_path_text(&blend_clip(&clip_path(a, units)?, &clip_path(b, units)?, x, y)?),
+        "border-shape" => {
+            let ((a, c), (b, d)) = (border_shape(a, units)?, border_shape(b, units)?);
+            let inner = match (c, d) {
+                (Some(c), Some(d)) => Some(blend_clip(&c, &d, x, y)?),
+                (None, None) => None,
+                // A single shape is both edges at once.
+                (c, d) => Some(blend_clip(c.as_ref().unwrap_or(&a), d.as_ref().unwrap_or(&b), x, y)?),
+            };
+            border_shape_text(&(blend_clip(&a, &b, x, y)?, inner))
+        }
         _ => return None,
     };
     Some(tokenize(&s).into())
@@ -792,6 +842,9 @@ impl ComputedStyle {
             return None;
         }
         clip_edges(self.raw("clip")?, Units::default())
+    }
+    pub fn border_shape(&self) -> Option<(ClipPath, Option<ClipPath>)> {
+        if self.raw.is_empty() { None } else { border_shape(self.raw("border-shape")?, Units::default()) }
     }
     pub fn clip_path(&self) -> Option<ClipPath> {
         if self.raw.is_empty() { None } else { clip_path(self.raw("clip-path")?, Units::default()) }

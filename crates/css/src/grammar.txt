@@ -126,6 +126,7 @@ box-decoration-break -webkit-box-decoration-break: slice | clone
 box-shadow: none | [ <color>? && [ <length>{2} [ <length+> <length>? ]? ] && inset? ]#
 caption-side: top | bottom
 caret-color: auto | <color> [ auto | <color> ]?
+border-shape: none | [ <basic-shape> [ <geometry-box> | half-border-box ]? ]{1,2}
 clip-path: none | <url> | <basic-shape> || [ border-box^ | <geometry-box> | half-border-box ] | <geometry-box> | half-border-box
 color-interpolation-filters color-interpolation: auto | srgb | linearrgb
 column-rule row-rule rule: [ <gap-rule> | repeat( <times> , <gap-rule># ) ]#
@@ -148,6 +149,8 @@ direction: ltr | rtl
 display: none | contents | block^ && flow^ "block" | flow^ "block" | inline && flow^ | [ inline && flow-root ]^ "inline-block" | [ inline && flex ]^ "inline-flex" | [ inline && grid ]^ "inline-grid" | [ inline && table ]^ "inline-table" | block^ && [ flow-root | flex | grid | table | list-item ] | block && ruby | [ inline && ruby ]^ "ruby" | block^ && flow^ && list-item | flow^ && list-item | <any>
 dominant-baseline: auto | text-bottom | alphabetic | ideographic | middle | central | mathematical | hanging | text-top | use-script | no-change | reset-size | text-after-edge | text-before-edge
 empty-cells: show | hide
+corner-shape: <corner>{1,4}=
+corner-top-shape corner-right-shape corner-bottom-shape corner-left-shape corner-block-start-shape corner-block-end-shape corner-inline-start-shape corner-inline-end-shape: <corner>{1,2}=
 corner-top-left-shape corner-top-right-shape corner-bottom-right-shape corner-bottom-left-shape corner-start-start-shape corner-start-end-shape corner-end-end-shape corner-end-start-shape: <corner>
 field-sizing: fixed | content
 filter backdrop-filter: none | <filter>+

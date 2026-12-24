@@ -148,6 +148,9 @@ impl Core {
                 }
             }
         }
+        if let Some((n, l)) = self.caret_highlight() {
+            out.entry(n).or_default().push(l);
+        }
         out
     }
 

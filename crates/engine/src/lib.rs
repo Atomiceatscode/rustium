@@ -3,6 +3,7 @@
 
 mod ahead;
 mod anchor;
+mod caret;
 mod core;
 mod encoding;
 pub mod fetcher;

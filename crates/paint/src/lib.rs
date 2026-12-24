@@ -10,6 +10,7 @@ mod decor;
 mod effects;
 mod moving;
 mod path;
+mod rim;
 mod selection;
 mod space;
 mod svg;
@@ -26,7 +27,8 @@ pub use svg::{boxes as svg_boxes, outline as svg_outline, foreign_spaces, href, 
 
 use bitmap::{GradientPaint, GradientShape, ImagePaint};
 use blend::composite;
-use canvas::{premultiply, Mask, Paint, PathBuilder};
+pub use canvas::premultiply;
+use canvas::{Mask, Paint, PathBuilder};
 use effects::Lens;
 use rustium_css::effects::{Filter, RefBox};
 use rustium_css::gradient::{Gradient, Line};
@@ -336,6 +338,12 @@ impl Boxes {
         Boxes { border: border_box(f, x, y), padding, content, beside: around, scrolled: None, canvas: None }
     }
 
+    /// The box through the middle of the border.
+    fn middle(&self, s: &ComputedStyle) -> Rect {
+        let e = [0, 1, 2, 3].map(|i| s.border(i) / 2.0);
+        self.border.inset(e[TOP], e[RIGHT], e[BOTTOM], e[LEFT])
+    }
+
     fn clip(&self, area: BoxArea, corners: &Corners, s: &ComputedStyle) -> (Rect, Corners) {
         if let Some(c) = self.canvas {
             return (c, *corners);
@@ -492,6 +500,9 @@ fn radii(s: &ComputedStyle, r: &Rect) -> Corners {
     if s.appearance == Appearance::Radio {
         return [(w / 2.0, h / 2.0); 4].into();
     }
+    if !s.raw.is_empty() && s.raw("border-shape").is_some() {
+        return Corners::default();
+    }
     let out = [0, 1, 2, 3].map(|i| {
         let (x, y) = &s.border_radius[i];
         (x.resolve(w).max(0.0), y.resolve(h).max(0.0))
@@ -558,11 +569,9 @@ pub fn float_shape(f: &Fragment, res: &Resources) -> Option<Vec<Vec<(f32, f32)>>
     let (shape, half) = rustium_css::effects::float_area(s.raw("shape-outside")?)?;
     let m = f.margin;
     let area = match shape.area {
-        _ if half => {
-            let e = [0, 1, 2, 3].map(|i| s.border(i) / 2.0);
-            b.inset(e[TOP], e[RIGHT], e[BOTTOM], e[LEFT])
-        }
+        _ if half => boxes.middle(s),
         RefBox::Margin => b.inset(-m[TOP], -m[RIGHT], -m[BOTTOM], -m[LEFT]),
+        RefBox::Half => boxes.middle(s),
         RefBox::Border | RefBox::Stroke | RefBox::View => *b,
         RefBox::Padding => boxes.padding,
         RefBox::Content | RefBox::Fill => boxes.content,
@@ -584,7 +593,7 @@ pub fn float_shape(f: &Fragment, res: &Resources) -> Option<Vec<Vec<(f32, f32)>>
             let radii = if shape.area == RefBox::Margin {
                 let c = &corners.radii;
                 let grown = [grown(c[0], LEFT, TOP), grown(c[1], RIGHT, TOP), grown(c[2], RIGHT, BOTTOM), grown(c[3], LEFT, BOTTOM)];
-                Corners { radii: grown, ..corners }
+                Corners { shape: corners.shape, ..grown.into() }
             } else {
                 shrink_radii(corners, edges)
             };
@@ -605,6 +614,7 @@ fn clip_outline(f: &Fragment, x: f32, y: f32, c: &rustium_css::effects::ClipPath
     let boxes = Boxes::new(f, x, y);
     let area = match c.area {
         RefBox::Margin => effects::margin_box(f, x, y),
+        RefBox::Half => boxes.middle(&f.style),
         RefBox::Border | RefBox::Stroke | RefBox::View => boxes.border,
         RefBox::Padding => boxes.padding,
         RefBox::Content | RefBox::Fill => boxes.content,
@@ -1095,7 +1105,10 @@ impl<'a> Painter<'a> {
             let pad = effects::reach(&behind, k, &r);
             if let Some(mut b) = effects::backdrop(c, &Bounds::around(&r.map(&cx.m)), pad) {
                 self.run_filters(&mut b, &behind, &r, &cx.m, s);
-                let shape = Clip::new(area).intersect(&r, &radii(s, &r), &cx.m);
+                let shape = match rim::Rim::new(f, x, y) {
+                    Some(rim) => Clip::new(area).intersect_mask(rim.outside(0.0, &cx.m, &area)),
+                    None => Clip::new(area).intersect(&r, &radii(s, &r), &cx.m),
+                };
                 composite(&mut layer, &b, Operator::DestinationOver, &shape);
             }
         }
@@ -1189,7 +1202,12 @@ impl<'a> Painter<'a> {
             return (cx, x, y);
         }
         let Some((inner, corners)) = clip_area(f, x, y) else { return (cx, x, y) };
+        let around = if is_scrolled(s) { cx.clip.intersect(&inner, &corners, &cx.m) } else { cx.clip.clone() };
         cx.clip = cx.clip.intersect(&inner, &corners, &cx.m);
+        if let Some(rim) = rim::Rim::new(f, x, y).filter(|_| !s.skipped && s.clips()) {
+            // The rectangle around it is of no use when that is larger.
+            cx.clip = around.intersect_mask(rim.cut(s, &cx.m, &around.bounds));
+        }
         let scrolls = |o| matches!(o, Overflow::Auto | Overflow::Scroll);
         let Some(node) = f.node.filter(|_| is_scrolled(s)) else {
             return (cx, x, y);
@@ -1376,7 +1394,12 @@ impl<'a> Painter<'a> {
     fn paint_box(&mut self, f: &Fragment, x: f32, y: f32, cx: &Context) {
         let s = &f.style;
         let r = border_box(f, x, y);
-        if self.drawing() || self.in_corners(s, &r, cx) {
+        let rim = rim::Rim::new(f, x, y);
+        if let (Some(rim), Target::Probe(px, py, _)) = (&rim, &self.target) {
+            if cx.m.invert().map(|i| i.apply(*px, *py)).is_some_and(|p| rim.contains(p.0, p.1)) {
+                self.probe(f.node, s, &rim.around().inset(-1.0, -1.0, -1.0, -1.0), cx);
+            }
+        } else if self.drawing() || self.in_corners(s, &r, cx) {
             // Blocks inside of an inline element take all of the line.
             self.probe(f.node.or(f.split), s, &r, cx);
         }
@@ -1386,12 +1409,19 @@ impl<'a> Painter<'a> {
         }
         let reach = s.box_shadow.iter().map(|b| b.blur * 1.5 + b.spread + b.x.abs().max(b.y.abs())).fold(0.0, f32::max)
             + if s.outline_style == Some(BorderStyle::None) { 0.0 } else { s.outline_width.max(2.0) + s.outline_offset.max(0.0) };
-        if !self.visible(&r.inset(-reach, -reach, -reach, -reach), cx) {
+        let seen = rim.as_ref().map_or(r, |rim| {
+            let a = rim.around();
+            Rect { x0: a.x0.min(r.x0), y0: a.y0.min(r.y0), x1: a.x1.max(r.x1), y1: a.y1.max(r.y1) }
+        });
+        if !self.visible(&seen.inset(-reach, -reach, -reach, -reach), cx) {
             return;
         }
         let corners = radii(s, &r);
         for b in s.box_shadow.iter().rev().filter(|b| !b.inset) {
-            self.paint_shadow(b, s, &r, &corners, cx);
+            match &rim {
+                Some(rim) => self.paint_rim_shadow(b, s, rim, cx),
+                None => self.paint_shadow(b, s, &r, &corners, cx),
+            }
         }
         let native = self.paint_control(f, &r, cx);
         // The root's background was already painted on the canvas.
@@ -1399,12 +1429,21 @@ impl<'a> Painter<'a> {
         if is_root && std::mem::take(&mut self.root_waits) {
             self.paint_canvas(f, x, y, cx);
         } else if !is_root && !native && s.has_background() {
-            self.paint_background(f, &Boxes::new(f, x, y), &corners, (x, y), cx);
+            let mut cx = cx.clone();
+            if let Some(rim) = &rim {
+                cx.clip = cx.clip.intersect_mask(rim.ground(&cx.m, &cx.clip.bounds));
+            }
+            self.paint_background(f, &Boxes::new(f, x, y), &corners, (x, y), &cx);
         }
         for b in s.box_shadow.iter().rev().filter(|b| b.inset) {
-            self.paint_inset_shadow(b, s, &padding_box(f, x, y), &inner_radii(corners, s), cx);
+            match &rim {
+                Some(rim) => self.paint_rim_shadow(b, s, rim, cx),
+                None => self.paint_inset_shadow(b, s, &padding_box(f, x, y), &inner_radii(corners, s), cx),
+            }
         }
-        if !native && !self.paint_border_image(f, &r, cx) {
+        if let Some(rim) = &rim {
+            self.paint_rim(rim, cx);
+        } else if !native && !self.paint_border_image(f, &r, cx) {
             self.paint_border(f, &r, &corners, cx);
         }
         if let Target::Canvas(canvas) = &mut self.target {
@@ -1423,6 +1462,12 @@ impl<'a> Painter<'a> {
         if w > 0.0 && s.outline_style != Some(BorderStyle::None) {
             let color = s.outline_color.unwrap_or(s.text.color);
             let o = s.outline_offset;
+            let style = s.outline_style.unwrap_or(BorderStyle::Solid);
+            if let Some(rim) = rim.filter(|_| matches!(style, BorderStyle::Solid | BorderStyle::Double)) {
+                // Automatic ones lie on the edge.
+                let (o, w) = if s.outline_style.is_none() { (o - 2.0, 2.0) } else { (o, w) };
+                return self.paint_rim_outline(&rim, o, w, style == BorderStyle::Double, color, cx);
+            }
             let inner = r.inset(-o, -o, -o, -o);
             let outer = inner.inset(-w, -w, -w, -w);
             let grow = |by: f32| corners.moved([-by; 4], corners.map(|c| if c.0 > 0.0 { ((c.0 + by).max(0.0), (c.1 + by).max(0.0)) } else { c }));
@@ -2172,6 +2217,9 @@ impl<'a> Painter<'a> {
                 cx.clip = cx.clip.intersect(&r, &corners, &cx.m);
             }
             room = r;
+        }
+        if let Some(rim) = rim::Rim::new(f, x, y).filter(|_| s.clips()) {
+            cx.clip = cx.clip.intersect_mask(rim.cut(s, &cx.m, &cx.clip.bounds));
         }
         match kind {
             Replaced::Image { url, .. } => {

@@ -250,7 +250,12 @@ pub fn shape_path(shape: &BasicShape, r: &Rect) -> Path {
         if rx <= 0.0 || ry <= 0.0 {
             return Path::default();
         }
-        Path::rounded(&Rect::new(cx - rx, cy - ry, rx * 2.0, ry * 2.0), &[(rx, ry); 4])
+        let n = (rx.max(ry).sqrt() * 10.0).ceil().clamp(96.0, 256.0) as i32;
+        let point = |i| {
+            let (s, c) = (i as f32 / n as f32 * std::f32::consts::TAU).sin_cos();
+            (cx + rx * c, cy + ry * s)
+        };
+        Path::polygon((0..n).map(point).collect())
     };
     match shape {
         BasicShape::Inset(sides, corners) => {

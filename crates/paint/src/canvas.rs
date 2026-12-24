@@ -292,18 +292,19 @@ impl Corners {
         for w in rows.windows(2) {
             let e = ((w[1] - w[0]) * 0.01).min(1e-3);
             let ((a, b), (c, d)) = (ends(w[0] + e), ends(w[1] - e));
-            if a >= b && c >= d {
+            // A line without width counts still, for what floats beside it.
+            if a > b + 1e-3 && c > d + 1e-3 {
                 close(&mut left, &mut right);
                 continue;
             }
-            if a >= b {
+            if a > b + 1e-3 {
                 close(&mut left, &mut right);
             }
             let at = |a: f32, b: f32| if a > b { ((a + b) / 2.0, (a + b) / 2.0) } else { (a, b) };
             let ((a, b), (c, d)) = (at(a, b), at(c, d));
             left.extend([(a, w[0]), (c, w[1])]);
             right.extend([(b, w[0]), (d, w[1])]);
-            if c >= d {
+            if c > d + 1e-3 {
                 close(&mut left, &mut right);
             }
         }
@@ -486,6 +487,24 @@ impl Mask {
                 *d = v.max(*d);
             }
         }
+    }
+    /// What this one does not cover, within bounds.
+    pub fn rest_of(&self, within: &Bounds) -> Mask {
+        if within.is_empty() {
+            return Mask { bounds: Bounds { x0: 0, y0: 0, x1: 0, y1: 0 }, data: Vec::new() };
+        }
+        let w = (within.x1 - within.x0) as usize;
+        let mut out = Mask { bounds: *within, data: vec![255; w * (within.y1 - within.y0) as usize] };
+        let b = self.bounds.intersect(within);
+        for y in b.y0..b.y1 {
+            let Some(row) = self.row(y) else { continue };
+            let row = &row[(b.x0 - self.bounds.x0) as usize..];
+            let to = (y - within.y0) as usize * w + (b.x0 - within.x0) as usize;
+            for (d, v) in out.data[to..].iter_mut().zip(row).take((b.x1 - b.x0).max(0) as usize) {
+                *d = 255 - v;
+            }
+        }
+        out
     }
     /// Keeps only what another mask covers.
     pub fn multiply(&mut self, o: &Mask) {

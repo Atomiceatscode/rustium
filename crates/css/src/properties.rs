@@ -385,7 +385,7 @@ fn apply_wide_keyword(s: &mut ComputedStyle, name: &str, kw: &str, ctx: &ApplyCo
 /// `canonical_name` does not know it.
 fn real_name(s: &ComputedStyle, name: &str) -> Option<String> {
     let course = s.text.course();
-    let kept = !course.is_usual() || ["contain-intrinsic-", "over", "scroll-"].iter().any(|p| name.starts_with(p));
+    let kept = !course.is_usual() || ["contain-intrinsic-", "over", "scroll-", "corner-"].iter().any(|p| name.starts_with(p));
     if kept { course.physical(name) } else { None }
 }
 

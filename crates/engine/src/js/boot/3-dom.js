@@ -26,7 +26,7 @@ fill(Document, {
     const d = new Date(), two = (n) => `${n}`.padStart(2, '0');
     return `${two(d.getMonth() + 1)}/${two(d.getDate())}/${d.getFullYear()} ${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`;
   },
-  get activeElement() { return isPage(this) ? N.activeElement() : null; },
+  get activeElement() { return isPage(this) ? N.activeElement() : this.body ?? this.documentElement; },
   hasFocus() { return isPage(this); },
   get visibilityState() { return isPage(this) ? 'visible' : 'hidden'; },
   get hidden() { return !isPage(this); },
@@ -587,6 +587,17 @@ const editable = (n) => { for (let e = n?.nodeType === 1 ? n : n?.parentElement;
 function selectionHost() { const s = selection(); return s?.rangeCount ? editable(s.anchorNode) : null; }
 const selected = () => `${selection() ?? ''}`;
 register('selectedText', selected);
+// What gets the focus to be edited has the caret in it, at its start if it was elsewhere.
+register('caretInto', (host) => {
+  const s = selection();
+  if (!s || s.rangeCount && host.contains(s.anchorNode)) return;
+  const all = document.createTreeWalker(host, 5);
+  for (let n; n = all.nextNode();) {
+    if (n.nodeType === 3 && /\S/.test(n.data)) { s.collapse(n, 0); return; }
+    if (['img', 'video', 'canvas', 'input', 'button', 'br'].includes(n.localName)) break;
+  }
+  s.collapse(host, 0);
+});
 register('clickedAt', () => { const s = selection(); if (s?.rangeCount && !s.isCollapsed) s.removeAllRanges(); });
 /** The text nodes inside an element that is being edited. */
 function textsIn(host) {

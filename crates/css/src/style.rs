@@ -1135,7 +1135,7 @@ impl ComputedStyle {
             ["border-image-", "mask-", "corner-", "offset-", "perspective", "text-decoration-", "text-emphasis-color"].iter().any(|p| n.starts_with(p))
                 || matches!(
                     n,
-                    "filter" | "backdrop-filter" | "clip-path" | "mix-blend-mode" | "background-blend-mode" | "isolation" | "backface-visibility"
+                    "filter" | "backdrop-filter" | "clip-path" | "border-shape" | "mix-blend-mode" | "background-blend-mode" | "isolation" | "backface-visibility"
                         | "transform-style" | "transform-box" | "will-change" | "object-position" | "image-rendering" | "column-rule-color"
                 )
         };

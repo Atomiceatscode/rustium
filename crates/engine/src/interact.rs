@@ -992,6 +992,10 @@ pub(crate) fn set_focus(vm: &mut Vm, n: Option<NodeId>) {
         focus_event(vm, "blur", o, n, false);
         focus_event(vm, "focusout", o, n, true);
     }
+    if let Some(n) = n.filter(|&n| is_editing_host(core(vm), n)) {
+        let host = js::wrap(vm, n);
+        js::frames::told(vm, "caretInto", &[host]);
+    }
     if let Some(n) = n.filter(|&n| core(vm).focused == Some(n)) {
         focus_event(vm, "focus", n, old, false);
         focus_event(vm, "focusin", n, old, true);

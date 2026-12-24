@@ -1998,17 +1998,13 @@ impl Core {
                 canvas.fill_box(&r, self.viewport.scale, [18, 51, 90, 90]);
             }
         }
-        let mut caret = self.caret();
-        if let Some(r) = self.selected.as_ref().filter(|r| r.start.get() == r.end.get()) {
-            // The caret in an element that is being edited.
-            let (n, at) = r.start.get();
-            if self.focused.is_some() && self.in_page(n) && crate::interact::is_editable(self, n) {
-                caret.extend(self.text_rects(n, at, at).first().map(|r| Rect { x1: r.x1.max(r.x0 + 1.0), y1: r.y1.max(r.y0 + 1.0), ..*r }));
-            }
+        if let Some((r, color)) = self.caret_box() {
+            canvas.fill_box(&Rect { x1: r.x1.max(r.x0 + 1.0), y1: r.y1.max(r.y0 + 1.0), ..r }, self.viewport.scale, rustium_paint::premultiply(color));
         }
+        let caret = self.caret();
         let one = caret.len() == 1 && caret[0].w() <= 1.0;
         for r in caret {
-            canvas.fill_box(&r, self.viewport.scale, if one { [0, 0, 0, 255] } else { [18, 51, 90, 90] });
+            canvas.fill_box(&r, self.viewport.scale, if one { rustium_paint::premultiply(self.field_caret_color()) } else { [18, 51, 90, 90] });
         }
         if let Some(mut p) = self.popup.take() {
             p.paint(canvas, self.viewport.scale);

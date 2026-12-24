@@ -675,7 +675,7 @@ pub fn expand(name: &str, value: &[Token]) -> Vec<(&'static str, String)> {
     let part = |k: usize| serialize(i.longhands[0], w[k]);
     match name {
         "margin" | "padding" | "inset" | "border-width" | "border-style" | "border-color" | "scroll-margin"
-        | "scroll-padding"
+        | "scroll-padding" | "corner-shape"
             if (1..=4).contains(&w.len()) =>
         {
             let n = w.len();
@@ -1366,7 +1366,7 @@ pub fn compose(name: &str, longhands: &[&str], v: &[&str]) -> String {
     let value = |l: &str| longhands.iter().position(|x| *x == l).map_or("", |i| v[i]);
     match name {
         "margin" | "padding" | "inset" | "border-width" | "border-style" | "border-color" | "scroll-margin"
-        | "scroll-padding" => four(v),
+        | "scroll-padding" | "corner-shape" => four(v),
         "border-radius" => {
             let split: Vec<(&str, &str)> = v.iter().map(|x| x.split_once(' ').unwrap_or((x, x))).collect();
             let (a, b): (Vec<&str>, Vec<&str>) = split.into_iter().unzip();
