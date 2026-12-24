@@ -104,6 +104,7 @@ impl Page {
         }
         let now = self.js.timers.now();
         if now - self.motion.now >= crate::motion::FRAME - 1.0 {
+            self.sample();
             self.motion.tick(now);
             self.motion.notes.clear();
             self.motion.events.clear();
@@ -118,7 +119,10 @@ impl Page {
     pub fn update(&mut self) {
         match self.framed() {
             Some(vm) => js::frames::update(vm),
-            None => self.deref_mut().update(),
+            None => {
+                self.deref_mut().update();
+                self.settle_timelines();
+            }
         }
     }
     pub fn needs_update(&self) -> bool {

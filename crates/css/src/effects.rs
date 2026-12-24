@@ -246,6 +246,53 @@ fn ref_box(c: &mut Cur) -> Option<RefBox> {
 }
 
 /// `border-radius` in its short form, with vertical radii after a slash.
+/// The exponent of a corner's curve as a power of two, from its shape:
+/// 1 is round, 0 straight, and without end square one way or the other.
+pub fn corner_shape(t: &[Token]) -> Option<f32> {
+    Some(match t {
+        [Token::Ident(k)] => match &*k.to_ascii_lowercase() {
+            "round" => 1.0,
+            "scoop" => -1.0,
+            "bevel" => 0.0,
+            "notch" => f32::NEG_INFINITY,
+            "square" => f32::INFINITY,
+            "squircle" => 2.0,
+            _ => return None,
+        },
+        [Token::Function(f), rest @ .., Token::CloseParen] if f.eq_ignore_ascii_case("superellipse") => match crate::parser::trim(rest) {
+            [Token::Ident(k)] if k.eq_ignore_ascii_case("infinity") => f32::INFINITY,
+            [Token::Ident(k)] if k.eq_ignore_ascii_case("-infinity") => f32::NEG_INFINITY,
+            v => {
+                let mut c = Cur::new(v, Units::default());
+                c.number().filter(|_| c.done())?
+            }
+        },
+        _ => return None,
+    })
+}
+pub(crate) fn corner_tokens(k: f32) -> Rc<[Token]> {
+    let v = if k.is_finite() { Token::Number(k) } else { Token::Ident(if k > 0.0 { "infinity".into() } else { "-infinity".into() }) };
+    [Token::Function("superellipse".into()), v, Token::CloseParen].into()
+}
+/// Between two shapes, by how far the middle of the curve is from the corner.
+pub(crate) fn blend_corners(a: f32, b: f32, x: f32, y: f32) -> f32 {
+    let middle = |k: f32| {
+        let v = 0.5f64.powf(0.5f64.powf(k.abs() as f64));
+        if k < 0.0 { 1.0 - v } else { v }
+    };
+    let m = middle(a) * x as f64 + middle(b) * y as f64;
+    let k = |m: f64| (0.5f64.ln() / m.ln()).log2() as f32;
+    if m >= 1.0 {
+        f32::INFINITY
+    } else if m <= 0.0 {
+        f32::NEG_INFINITY
+    } else if m >= 0.5 {
+        k(m)
+    } else {
+        -k(1.0 - m)
+    }
+}
+
 pub fn round_corners(c: &mut Cur) -> Option<[(Lp, Lp); 4]> {
     let length = |c: &mut Cur| if negative(c) { None } else { c.lp() };
     let x = sides(c, length)?;
@@ -458,6 +505,30 @@ pub fn clip_path(value: &[Token], units: Units) -> Option<ClipPath> {
     }
     let some = shape.is_some() || area.is_some();
     (c.done() && some).then(|| ClipPath { shape, area: area.unwrap_or(RefBox::Border) })
+}
+
+/// A position by itself.
+pub fn place(value: &[Token]) -> Option<(Lp, Lp)> {
+    let mut c = Cur::new(value, Units::default());
+    position(&mut c).filter(|_| c.done())
+}
+
+/// The shape in `shape-outside`, which refers to the margin box unless it
+/// says otherwise. The flag is for the box half way through the border.
+pub fn float_area(value: &[Token]) -> Option<(ClipPath, bool)> {
+    let half = |t: &Token| t.is_ident("half-border-box");
+    let rest: Vec<Token> = value.iter().filter(|t| !half(t)).cloned().collect();
+    if rest.len() < value.len() {
+        let rest = crate::parser::trim(&rest);
+        let shape = if rest.is_empty() { None } else { clip_path(rest, Units::default())?.shape };
+        return Some((ClipPath { shape, area: RefBox::Border }, true));
+    }
+    let named = value.iter().any(|t| matches!(t, Token::Ident(k) if BOXES.iter().any(|b| k.eq_ignore_ascii_case(b.0))));
+    let mut p = clip_path(value, Units::default())?;
+    if !named {
+        p.area = RefBox::Margin;
+    }
+    Some((p, false))
 }
 
 fn pair_text(p: &(Lp, Lp)) -> String {
@@ -708,6 +779,12 @@ impl ComputedStyle {
     pub fn backdrop_filters(&self) -> Vec<Filter> {
         if self.raw.is_empty() { Vec::new() } else { self.filter_list("backdrop-filter") }
     }
+    /// The shapes of the corners, from the top left one clockwise.
+    pub fn corner_shapes(&self) -> [f32; 4] {
+        const NAMES: [&str; 4] = ["corner-top-left-shape", "corner-top-right-shape", "corner-bottom-right-shape", "corner-bottom-left-shape"];
+        NAMES.map(|n| self.raw(n).and_then(|t| corner_shape(t)).unwrap_or(1.0))
+    }
+
     /// The edges given to `clip`, from the top left corner; it only applies to
     /// boxes that are positioned absolutely.
     pub fn clip_rect(&self) -> Option<[Option<f32>; 4]> {
@@ -759,7 +836,7 @@ impl ComputedStyle {
             "content-visibility" => !self.display.is_inline_box() && self.content_visibility() != crate::style::Skipping::Never,
             "will-change" => has(v, &[
                 "transform", "opacity", "filter", "backdrop-filter", "clip-path", "mask", "mask-image", "mix-blend-mode",
-                "isolation", "perspective", "translate", "rotate", "scale", "z-index", "position", "transform-style", "contain",
+                "isolation", "perspective", "translate", "rotate", "scale", "offset-path", "z-index", "position", "transform-style", "contain",
             ]),
             _ => false,
         })
@@ -779,7 +856,7 @@ impl ComputedStyle {
                 "filter" | "backdrop-filter" | "perspective" | "transform-style" => true,
                 "contain" => self.can_contain() && !self.display.is_inline_box() && has(v, &CONTAINED),
             "content-visibility" => !self.display.is_inline_box() && self.content_visibility() != crate::style::Skipping::Never,
-                "will-change" => has(v, &["transform", "filter", "backdrop-filter", "perspective", "contain", "translate", "rotate", "scale"]),
+                "will-change" => has(v, &["transform", "filter", "backdrop-filter", "perspective", "contain", "translate", "rotate", "scale", "offset-path"]),
                 _ => false,
             })
     }

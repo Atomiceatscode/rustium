@@ -888,6 +888,12 @@ pub struct ComputedStyle {
     /// How the frame that the sides, widths and heights are about sits on the
     /// page. Only layout has other ones than the page itself.
     pub turn: crate::flow::Turn,
+    /// Where the box is on its `offset-path`, from its own corner. Only the
+    /// fragments of a laid out page have it.
+    pub motion: Option<[f32; 6]>,
+    /// How much larger everything in it is than the page asks for, with
+    /// `zoom`. Only styles for layout have it.
+    pub zoom: f32,
 }
 
 impl Default for TextStyle {
@@ -1043,6 +1049,8 @@ impl Default for ComputedStyle {
             grid_placement: [LINE; 4],
             raw: Rc::default(),
             turn: Default::default(),
+            motion: None,
+            zoom: 1.0,
         }
     }
 }
@@ -1122,7 +1130,17 @@ impl ComputedStyle {
             raw: o.raw.clone(),
             ..self.clone()
         };
-        s == *o && self.holds_fixed() == o.holds_fixed()
+        // Of the properties without a field, only these leave boxes alone.
+        let paints = |n: &str| {
+            ["border-image-", "mask-", "corner-", "offset-", "perspective", "text-decoration-", "text-emphasis-color"].iter().any(|p| n.starts_with(p))
+                || matches!(
+                    n,
+                    "filter" | "backdrop-filter" | "clip-path" | "mix-blend-mode" | "background-blend-mode" | "isolation" | "backface-visibility"
+                        | "transform-style" | "transform-box" | "will-change" | "object-position" | "image-rendering" | "column-rule-color"
+                )
+        };
+        let same = |a: &crate::raw::Raw, b: &crate::raw::Raw| a.iter().filter(|e| !paints(e.0)).all(|e| b.iter().any(|f| f == e));
+        same(&self.raw, &o.raw) && same(&o.raw, &self.raw) && s == *o && self.holds_fixed() == o.holds_fixed()
     }
 
     /// Used border width: zero when the style is `none` or `hidden`.
@@ -1139,7 +1157,7 @@ impl ComputedStyle {
         self.background_color.unwrap_or(self.text.color)
     }
     pub fn is_transformed(&self) -> bool {
-        !self.transform.is_empty() || self.translate.is_some() || self.rotate.is_some() || self.scale.is_some()
+        !self.transform.is_empty() || self.translate.is_some() || self.rotate.is_some() || self.scale.is_some() || self.motion.is_some() || !self.raw.is_empty() && self.raw("offset-path").is_some()
     }
     pub fn is_floating(&self) -> bool {
         self.float != Float::None
@@ -1196,6 +1214,10 @@ impl ComputedStyle {
     pub fn is_scroll_container(&self) -> bool {
         let scrolls = |o| matches!(o, Overflow::Hidden | Overflow::Scroll | Overflow::Auto);
         scrolls(self.overflow_x) || scrolls(self.overflow_y)
+    }
+    /// Whether it scrolls to the side, or up and down.
+    pub fn scrolls(&self, flat: bool) -> bool {
+        !matches!(if flat { self.overflow_x } else { self.overflow_y }, Overflow::Visible | Overflow::Clip)
     }
     pub fn has_background(&self) -> bool {
         self.background_fill().a != 0 || self.background.has_image()

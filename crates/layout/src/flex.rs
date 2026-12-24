@@ -80,7 +80,7 @@ impl Layouter<'_> {
         let without = self.edges(id, 0.0);
         let b = self.tree.get(id);
         // Check boxes and radio buttons have nothing inside, only their size.
-        let content = if b.control.is_none() && b.children.is_empty() && b.node.is_some_and(|n| self.doc.is_html(n, "input")) {
+        let content = if b.control.is_none() && b.node.is_some_and(|n| self.doc.is_html(n, "input") && (b.children.is_empty() || crate::boxes::is_tick(self.doc, n))) {
             if matches!(&s.width, Size::Lp(l) if l.has_pct()) { e.bp_h() } else { f32::INFINITY }
         } else {
             self.widths_by_ratio(id, &without).0 - without.bp_h() + e.bp_h()

@@ -33,6 +33,8 @@ struct FloatBox {
     y1: f32,
     /// It is an initial letter.
     initial: bool,
+    /// What lines go around instead of the box.
+    shape: Option<Rc<crate::shape::Outline>>,
 }
 
 #[derive(Clone, Default)]
@@ -68,6 +70,34 @@ impl Floats {
         (l, r)
     }
 
+    /// The same for a line of text, which follows the shapes of floats.
+    pub fn line_band(&self, y: f32, h: f32, l: f32, r: f32) -> (f32, f32) {
+        if self.boxes.iter().all(|b| b.shape.is_none()) {
+            return self.band(y, h, l, r);
+        }
+        let (mut l, mut r) = (l, r);
+        let to = y + h.max(0.01);
+        for b in self.boxes.iter().filter(|b| b.x1 > b.x0 && b.y0 < to && b.y1 > y) {
+            let sign = if b.left { 1.0 } else { -1.0 };
+            let edge = match &b.shape {
+                None => Some(if b.left { b.x1 } else { b.x0 }),
+                Some(s) => s.reach(sign, y.max(b.y0), to.min(b.y1)).map(|x| x.clamp(b.x0, b.x1)),
+            };
+            match edge {
+                Some(x) if b.left => l = l.max(x),
+                Some(x) => r = r.min(x),
+                None => {}
+            }
+        }
+        (l, r)
+    }
+
+    /// Where to try a line next that does not fit at `y`.
+    pub fn next_line(&self, y: f32) -> Option<f32> {
+        let shaped = self.boxes.iter().any(|b| b.shape.is_some() && b.y0 <= y + 1.0 && b.y1 > y);
+        self.next_edge(y).map(|n| if shaped { n.min(y + 1.0) } else { n })
+    }
+
     /// The next position below `y` where a float ends.
     pub fn next_edge(&self, y: f32) -> Option<f32> {
         self.boxes.iter().map(|b| b.y1).filter(|&b| b > y).min_by(f32::total_cmp)
@@ -81,7 +111,7 @@ impl Floats {
                 let x = if left { bl } else { br - w };
                 self.last_top = y;
                 *self.adjoining[usize::from(!left)].get_or_insert(0.0) += w;
-                self.boxes.push(FloatBox { left, x0: x, x1: x + w, y0: y, y1: y + h, initial: false });
+                self.boxes.push(FloatBox { left, x0: x, x1: x + w, y0: y, y1: y + h, initial: false, shape: None });
                 return (x, y);
             }
             match self.next_edge(y) {
@@ -99,7 +129,7 @@ impl Floats {
     pub fn add_initial(&mut self, left: bool, [x0, x1]: [f32; 2], [y0, y1]: [f32; 2]) {
         self.last_top = self.last_top.max(y0);
         *self.adjoining[usize::from(!left)].get_or_insert(0.0) += x1 - x0;
-        self.boxes.push(FloatBox { left, x0, x1, y0, y1, initial: true });
+        self.boxes.push(FloatBox { left, x0, x1, y0, y1, initial: true, shape: None });
     }
 
     /// Moves the initial letter that was added last down.
@@ -317,6 +347,54 @@ impl Layouter<'_> {
         }
         out.height = y;
         (out, pending)
+    }
+
+    /// Finds the margins that `margin-trim` takes away.
+    pub(crate) fn trim_margins(&mut self) {
+        let tree = self.tree;
+        for (i, b) in tree.all().enumerate() {
+            if b.style.raw.is_empty() || b.kind != BoxKind::BlockContainer {
+                continue;
+            }
+            let Some(v) = b.style.raw("margin-trim") else { continue };
+            let is = |k: &str| v.iter().any(|t| t.is_ident("block") || t.is_ident(k));
+            if is("block-start") {
+                self.trim_children(BoxId(i as _), 0);
+            }
+            if is("block-end") {
+                self.trim_children(BoxId(i as _), 1);
+            }
+        }
+    }
+
+    /// Takes away the margins next to the start or the end of a box, and says
+    /// whether nothing in it stops them.
+    fn trim_children(&mut self, id: BoxId, end: usize) {
+        let mut l: Vec<BoxId> = self.tree.get(id).children.clone();
+        if end == 1 {
+            l.reverse();
+        }
+        for c in l {
+            let s = self.style(c);
+            if s.is_floating() || s.is_out_of_flow() {
+                continue;
+            }
+            let empty = self.is_empty_block(c);
+            let e = self.edges(c, 0.0);
+            let open = match end {
+                0 => e.bp(TOP) == 0.0,
+                _ => e.bp(BOTTOM) == 0.0 && s.height == Size::Auto && matches!(s.min_height, Size::Auto) && s.max_height == Size::Auto,
+            };
+            if self.tree.get(c).kind == BoxKind::BlockContainer && (open || empty) && !self.establishes_bfc(c) {
+                self.trim_children(c, end);
+            }
+            let own = self.trimmed.entry(c).or_default();
+            own[end] = true;
+            if !empty {
+                return;
+            }
+            own[1 - end] = true;
+        }
     }
 
     /// Aligns a block that is taken out of the flow where it would have been.
@@ -553,6 +631,11 @@ impl Layouter<'_> {
             flow.x,
             flow.x + cw,
         );
+        if let Some(shape) = self.float_outline(id, &f, cw, (x + e.margin[LEFT], y + e.margin[TOP])) {
+            if let Some(b) = flow.floats.boxes.last_mut() {
+                b.shape = Some(shape);
+            }
+        }
         f.x = x - flow.x + e.margin[LEFT];
         f.y = y - flow.y + e.margin[TOP];
         f

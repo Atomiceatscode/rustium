@@ -44,7 +44,12 @@ fill(Document, {
   },
   close() { N.closeDocument(this); },
   get fonts() { return isPage(this) ? fonts : null; },
-  get scrollingElement() { return this.compatMode === 'BackCompat' ? this.body : this.documentElement; },
+  get scrollingElement() {
+    if (this.compatMode !== 'BackCompat') return this.documentElement;
+    // A body that scrolls by itself does not stand for the page.
+    const b = this.body, clips = (n) => { const s = this.defaultView?.getComputedStyle(n); return s && s.overflowX !== 'visible' && s.overflowY !== 'visible' && s.display !== 'none'; };
+    return b && this.defaultView && clips(b) && clips(this.documentElement) ? null : b;
+  },
   get designMode() { return 'off'; }, set designMode(v) {},
   get dir() { return this.documentElement?.dir ?? ''; }, set dir(v) { if (this.documentElement) this.documentElement.dir = v; },
   get fullscreenElement() { return fullscreenIn(this); }, get fullscreenEnabled() { return isPage(this) && N.mayFullscreen(); }, get fullscreen() { return isPage(this) && full.length > 0; },
@@ -493,7 +498,6 @@ fill(Element, {
   requestPointerLock() { return Promise.reject(error('NotSupportedError', 'Not supported.')); },
   setPointerCapture() {}, releasePointerCapture() {}, hasPointerCapture() { return false; },
   computedStyleMap() { return computedMap(this); },
-  get currentCSSZoom() { return 1; },
 });
 for (const n of ['HTMLObjectElement']) if (cls(n)) fill(cls(n), { get contentDocument() { return null; }, get contentWindow() { return null; }, getSVGDocument() { return null; } });
 for (const n of ['HTMLElement', 'SVGElement', 'MathMLElement']) if (cls(n)) fill(cls(n), { get attributeStyleMap() { return declaredMap(this); } });

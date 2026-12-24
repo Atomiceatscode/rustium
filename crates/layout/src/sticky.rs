@@ -109,6 +109,70 @@ fn inside(f: &Fragment, (x, y): (f32, f32), mut around: Around, scrolls: &Scroll
     around
 }
 
+/// A sticky box on the way to another one, where it is without scrolling.
+pub struct Step<'a> {
+    of: &'a Fragment,
+    at: (f32, f32),
+    around: Around,
+    rtl: bool,
+}
+
+impl Step<'_> {
+    /// How far it moves along an axis when that is scrolled by some amount
+    /// and what it is in has moved already.
+    pub fn shift(&self, axis: usize, scroll: f32, moved: f32) -> f32 {
+        let Around { mut port, block } = self.around;
+        port[axis] += scroll - moved;
+        port[axis + 2] += scroll - moved;
+        shift(self.of, axis, [self.at.0, self.at.1][axis], &Around { port, block }, self.rtl)
+    }
+}
+
+/// The sticky boxes around some box and itself, as far as the same thing
+/// scrolls them.
+pub fn steps<'a>(page: &'a Fragment, is: &dyn Fn(&Fragment) -> bool, view: (f32, f32)) -> Vec<Step<'a>> {
+    fn visit<'a>(f: &'a Fragment, is: &dyn Fn(&Fragment) -> bool, at: (f32, f32), around: Around, rtl: bool, out: &mut Vec<Step<'a>>) -> bool {
+        if matches!(f.kind, FragmentKind::Text(_) | FragmentKind::Shape(_)) {
+            return false;
+        }
+        let at = (at.0 + f.x - f.stuck.0, at.1 + f.y - f.stuck.1);
+        let before = out.len();
+        if f.style.position == Position::Sticky {
+            out.push(Step { of: f, at, around, rtl });
+        }
+        if is(f) {
+            return true;
+        }
+        let mut inner = inside(f, at, around, &Scrolls { all: &HashMap::new(), into: Turn::default() });
+        if f.style.is_scroll_container() && matches!(f.kind, FragmentKind::Box) {
+            // From here on something else scrolls.
+            let start = out.len();
+            let hit = f.children.iter().any(|c| visit(c, is, at, inner, f.style.text.rtl, out));
+            if hit {
+                out.drain(before..start);
+            } else {
+                out.truncate(before);
+            }
+            return hit;
+        }
+        if f.style.position == Position::Fixed {
+            inner.port = [f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY];
+        }
+        let rtl = if f.style.display.is_inline_box() { rtl } else { f.style.text.rtl };
+        let hit = f.children.iter().any(|c| visit(c, is, at, inner, rtl, out));
+        if !hit {
+            out.truncate(before);
+        }
+        hit
+    }
+    let mut out = Vec::new();
+    if has_sticky(page) {
+        let around = Around { port: [0.0, 0.0, view.0, view.1], block: [0.0, 0.0, page.w, page.h] };
+        page.children.iter().any(|c| visit(c, is, (0.0, 0.0), around, page.style.text.rtl, &mut out));
+    }
+    out
+}
+
 fn extend(all: &mut [f32; 4], e: [f32; 4]) {
     for i in 0..4 {
         all[i] = if i < 2 { all[i].min(e[i]) } else { all[i].max(e[i]) };

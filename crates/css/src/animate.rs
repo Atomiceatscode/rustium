@@ -1,11 +1,13 @@
 //! Animations: easing functions (CSS Easing 2), the timing model (Web
 //! Animations 1) and interpolation of computed values (CSS Values 4).
 
+use crate::substitute::{marked, taint_of};
 use crate::cssom::{self, num};
 use crate::parser::Declaration;
 use crate::properties::{assign, longhands_of, same, NAMES};
 use crate::selector::split_commas;
 use crate::style::*;
+use crate::timeline::{Edge, TimelineRef};
 use crate::tokenizer::Token;
 use crate::values::{Color, Cursor as Cur, Lp, Size, Units};
 use std::rc::Rc;
@@ -345,15 +347,17 @@ impl Timing {
         (self.delay + self.active() + self.end_delay).max(0.0)
     }
 
-    pub fn at(&self, local: Option<f64>, rate: f64) -> Moment {
+    /// `limit` says that the timeline cannot go any further, so that the
+    /// effect does not end just there.
+    pub fn at(&self, local: Option<f64>, rate: f64, limit: bool) -> Moment {
         const IDLE: Moment = Moment { phase: Phase::Idle, progress: None, iteration: 0.0 };
         let Some(local) = local else { return IDLE };
         let (active, end) = (self.active(), self.end());
         let before = self.delay.min(end).max(0.0);
         let after = (self.delay + active).min(end).max(0.0);
-        let phase = if local < before || (rate < 0.0 && local == before) {
+        let phase = if local < before || (rate < 0.0 && local == before && !limit) {
             Phase::Before
-        } else if local > after || (rate >= 0.0 && local == after) {
+        } else if local > after || (rate >= 0.0 && local == after && !limit) {
             Phase::After
         } else {
             Phase::Active
@@ -367,6 +371,8 @@ impl Timing {
         let overall = self.iteration_start
             + if self.duration == 0.0 {
                 if phase == Phase::Before { 0.0 } else { self.iterations }
+            } else if time == active {
+                self.iterations
             } else {
                 time / self.duration
             };
@@ -405,6 +411,11 @@ pub struct AnimationSpec {
     pub easing: Easing,
     pub paused: bool,
     pub composite: Composite,
+    /// It lasts as long as its timeline.
+    pub auto: bool,
+    pub timeline: TimelineRef,
+    /// The part of the timeline that it is for.
+    pub range: [Option<Edge>; 2],
 }
 
 /// One entry of the `transition-*` lists.
@@ -480,6 +491,9 @@ pub fn animations(s: &ComputedStyle) -> Vec<AnimationSpec> {
             Some(AnimationSpec {
                 name,
                 timing,
+                auto: nth(s, "animation-duration", i, true, |t| Some(keyword(t).eq_ignore_ascii_case("auto"))),
+                timeline: nth(s, "animation-timeline", i, TimelineRef::Auto, TimelineRef::parse),
+                range: ["animation-range-start", "animation-range-end"].map(|n| nth(s, n, i, None, Edge::parse)),
                 easing: nth(s, "animation-timing-function", i, Easing::ease(), Easing::parse),
                 paused: nth(s, "animation-play-state", i, false, |t| Some(keyword(t).eq_ignore_ascii_case("paused"))),
                 composite: nth(s, "animation-composition", i, Composite::Replace, |t| Composite::parse(keyword(t))),
@@ -589,6 +603,8 @@ impl Composite {
 pub struct Keyframe {
     /// As given, and as worked out.
     pub offset: Option<f64>,
+    /// A place on the timeline. `at` is infinite as long as it is not known.
+    pub edge: Option<Edge>,
     pub at: f64,
     pub easing: Easing,
     pub composite: Option<Composite>,
@@ -623,12 +639,53 @@ pub struct Layer {
 /// Applies declarations to a style.
 pub type Apply<'a> = &'a dyn Fn(&mut ComputedStyle, &[&Declaration]);
 
+/// Works out a style again with other values of custom properties.
+pub type Again<'a> = &'a dyn Fn(&[Declaration]) -> ComputedStyle;
+
 /// Puts effects on top of a style, the first at the bottom.
-pub fn apply_layers(s: &mut ComputedStyle, layers: &[Layer], skip: &dyn Fn(&str) -> bool, apply: Apply) {
+pub fn apply_layers(s: &mut ComputedStyle, layers: &[Layer], skip: &dyn Fn(&str) -> bool, apply: Apply, again: Again) {
+    let custom = |n: &str| n.starts_with("--");
+    let mut names: Vec<Rc<str>> = Vec::new();
+    for l in layers {
+        match &l.frames {
+            Frames::Between { property, .. } => names.extend(custom(property).then(|| property.clone())),
+            Frames::Keys(k) => names.extend(k.iter().flat_map(|k| k.declarations.iter()).filter(|d| custom(&d.name)).map(|d| d.name.clone())),
+        }
+    }
+    if !names.is_empty() {
+        // The other properties can depend on them.
+        let before = s.text.vars.clone();
+        put_layers(s, layers, skip, apply, true);
+        names.sort();
+        names.dedup();
+        let tainted = |n: &str| s.text.vars.get(&taint_of(n)).is_some();
+        let changed = names.into_iter().filter(|n| before.get(n) != s.text.vars.get(n) || tainted(n));
+        let new: Vec<Declaration> = changed
+            .map(|name| {
+                let value = match s.text.vars.get(&name) {
+                    // What comes from an attribute is not for addresses.
+                    Some(v) if tainted(&name) => marked(v.to_vec()).into(),
+                    Some(v) => v.clone(),
+                    None => [Token::Ident("initial".into())].into(),
+                };
+                Declaration { name, value, important: false }
+            })
+            .collect();
+        if !new.is_empty() {
+            *s = again(&new);
+        }
+    }
+    put_layers(s, layers, skip, apply, false);
+}
+
+fn put_layers(s: &mut ComputedStyle, layers: &[Layer], skip: &dyn Fn(&str) -> bool, apply: Apply, custom: bool) {
     for layer in layers {
         let p = layer.progress;
         let keys = match &layer.frames {
             Frames::Between { property, from, to } => {
+                if property.starts_with("--") != custom {
+                    continue;
+                }
                 if !interpolate(s, property, from, to, p as f32) {
                     let end = if p < 0.5 { from } else { to };
                     assign(s, end, property);
@@ -642,7 +699,10 @@ pub fn apply_layers(s: &mut ComputedStyle, layers: &[Layer], skip: &dyn Fn(&str)
             .iter()
             .map(|k| {
                 let mut f = base.clone();
-                let d: Vec<&Declaration> = k.declarations.iter().collect();
+                let d: Vec<&Declaration> = k.declarations.iter().filter(|d| {
+                    // Lengths in custom properties can depend on the font.
+                    d.name.starts_with("--") == custom || custom && matches!(&*d.name, "font" | "font-size" | "font-family" | "line-height")
+                }).collect();
                 apply(&mut f, &d);
                 f
             })
@@ -656,17 +716,19 @@ pub fn apply_layers(s: &mut ComputedStyle, layers: &[Layer], skip: &dyn Fn(&str)
             }
         }
         for name in names {
-            if skip(name) {
+            if skip(name) || name.starts_with("--") != custom {
                 continue;
             }
             // Position, frame and style; none for the implied first and last.
             let mut own: Vec<(f64, Option<usize>)> =
-                (0..keys.len()).filter(|&i| sets[i].contains(name)).map(|i| (keys[i].at, Some(i))).collect();
-            if own.first().is_none_or(|f| f.0 != 0.0) {
-                own.insert(0, (0.0, None));
-            }
-            if own.last().is_none_or(|f| f.0 != 1.0) {
-                own.push((1.0, None));
+                (0..keys.len()).filter(|&i| sets[i].contains(name) && keys[i].at.is_finite()).map(|i| (keys[i].at, Some(i))).collect();
+            // Places on the timeline can be before the start and after the end.
+            own.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for end in [0.0, 1.0] {
+                if !own.iter().any(|f| if end == 0.0 { f.0 <= end } else { f.0 >= end }) {
+                    let at = own.partition_point(|f| f.0 < end);
+                    own.insert(at, (end, None));
+                }
             }
             let value = |k: &(f64, Option<usize>)| {
                 let Some(i) = k.1 else { return base.clone() };
@@ -681,15 +743,16 @@ pub fn apply_layers(s: &mut ComputedStyle, layers: &[Layer], skip: &dyn Fn(&str)
             };
             let firsts = own.iter().filter(|k| k.0 == 0.0).count();
             let lasts = own.iter().filter(|k| k.0 == 1.0).count();
-            if p < 0.0 && firsts > 1 {
+            if p < 0.0 && firsts > 1 && own[0].0 == 0.0 {
                 assign(s, &value(&own[0]), name);
                 continue;
             }
-            if p >= 1.0 && lasts > 1 {
+            let top = own[own.len() - 1].0;
+            if p >= 1.0 && lasts > 1 && top == 1.0 {
                 assign(s, &value(&own[own.len() - 1]), name);
                 continue;
             }
-            let i = own.iter().rposition(|k| k.0 <= p && k.0 < 1.0).unwrap_or(firsts.max(1) - 1).min(own.len() - 2);
+            let i = own.iter().rposition(|k| k.0 <= p && k.0 < top).unwrap_or(if own[0].0 < 0.0 { 0 } else { firsts.max(1) - 1 }).min(own.len() - 2);
             let (a, b) = (&own[i], &own[i + 1]);
             let mut local = if b.0 == a.0 { 0.0 } else { (p - a.0) / (b.0 - a.0) };
             if let Some(i) = a.1 {
@@ -724,7 +787,7 @@ fn sizes_of_content(a: &ComputedStyle, b: &ComputedStyle, name: &str) -> bool {
 // ---- interpolation ----------------------------------------------------
 
 /// Values that can be combined as `self * a + other * b`.
-trait Blend: Sized {
+pub(crate) trait Blend: Sized {
     fn blend(&self, o: &Self, a: f32, b: f32) -> Option<Self>;
 }
 
@@ -913,7 +976,9 @@ pub fn interpolate(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &C
     if name.starts_with("--") {
         let (Some(x), Some(y)) = (a.text.vars.get(name), b.text.vars.get(name)) else { return false };
         let Some(v) = b.text.registry.blend(name, x, y, p) else { return false };
-        let vars = crate::fast::Vars::with(&out.text.vars, [(name.into(), Some(v))]);
+        let taint = taint_of(name);
+        let mark = a.text.vars.get(&taint).or(b.text.vars.get(&taint)).cloned();
+        let vars = crate::fast::Vars::with(&out.text.vars, [(name.into(), Some(v)), (taint.into(), mark)]);
         out.text_mut().vars = vars;
         return true;
     }
@@ -1005,6 +1070,13 @@ fn transform_of<'a>(s: &'a ComputedStyle, name: &str) -> Option<&'a Rc<[Transfor
 
 /// Adds a value to the one below it.
 fn add(out: &mut ComputedStyle, name: &str, under: &ComputedStyle, over: &ComputedStyle, accumulate: bool) {
+    if name.starts_with("--") {
+        let sum = under.text.vars.get(name).zip(over.text.vars.get(name)).and_then(|(a, b)| over.text.registry.add(name, a, b, accumulate));
+        if let Some(v) = sum {
+            out.text_mut().vars = crate::fast::Vars::with(&over.text.vars, [(name.into(), Some(v))]);
+        }
+        return;
+    }
     let now = (under.text.color, over.text.color);
     match name {
         "transform" => {
@@ -1299,6 +1371,12 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
             let own_color = n.ends_with("-color") && i.initial == "rgb(0, 0, 0)" && !matches!(n, "flood-color" | "stop-color");
             initial = crate::tokenizer::tokenize(if own_color { "currentcolor" } else { i.initial }).into();
             let (p, q) = (p.unwrap_or(&initial), q.unwrap_or(&initial));
+            if n.starts_with("corner-") {
+                let of = crate::effects::corner_shape;
+                let (Some(p), Some(q)) = (of(p), of(q)) else { return false };
+                out.set_raw(i.name, Some(crate::effects::corner_tokens(crate::effects::blend_corners(p, q, x, y))));
+                return true;
+            }
             if n == "font-size-adjust" {
                 let of = |t: &[Token]| match t {
                     [Token::Number(v)] => Some((None, *v)),
@@ -1471,14 +1549,14 @@ mod tests {
     #[test]
     fn timing() {
         let t = Timing { duration: 100.0, iterations: 2.0, direction: Direction::Alternate, delay: 10.0, ..Timing::default() };
-        assert_eq!(t.at(Some(5.0), 1.0), Moment { phase: Phase::Before, progress: None, iteration: 0.0 });
-        assert_eq!(t.at(Some(35.0), 1.0).progress, Some(0.25));
-        let m = t.at(Some(135.0), 1.0);
+        assert_eq!(t.at(Some(5.0), 1.0, false), Moment { phase: Phase::Before, progress: None, iteration: 0.0 });
+        assert_eq!(t.at(Some(35.0), 1.0, false).progress, Some(0.25));
+        let m = t.at(Some(135.0), 1.0, false);
         assert_eq!((m.progress, m.iteration), (Some(0.75), 1.0));
-        assert_eq!(t.at(Some(210.0), 1.0).phase, Phase::After);
+        assert_eq!(t.at(Some(210.0), 1.0, false).phase, Phase::After);
         let t = Timing { fill: Fill::Both, ..t };
-        assert_eq!(t.at(Some(500.0), 1.0).progress, Some(0.0));
-        assert_eq!(t.at(None, 1.0).phase, Phase::Idle);
+        assert_eq!(t.at(Some(500.0), 1.0, false).progress, Some(0.0));
+        assert_eq!(t.at(None, 1.0, false).phase, Phase::Idle);
     }
 
     #[test]

@@ -118,6 +118,9 @@ fn scroll_position(core: &mut Core, n: NodeId) -> (f32, f32) {
         core.update();
         return core.scroll.page;
     }
+    if core.scroll.elements.contains_key(&n) {
+        core.update_within(n);
+    }
     core.scroll.elements.get(&n).copied().unwrap_or_default()
 }
 
@@ -366,6 +369,8 @@ fn try_scroll(vm: &mut Vm, n: Option<NodeId>, args: &[Value], by: bool) -> Res {
     let (mut x, mut y) = scroll_args(vm, args)?;
     let core = super::frames::fitted(vm);
     core.update();
+    let zoom = n.map_or(1.0, |n| core.zoom_of(n));
+    (x, y) = (x.map(|x| x * zoom), y.map(|y| y * zoom));
     if by {
         let old = n.map_or(core.scroll.page, |n| scroll_position(core, n));
         (x, y) = (Some(old.0 + x.unwrap_or(0.0)), Some(old.1 + y.unwrap_or(0.0)));
@@ -630,7 +635,9 @@ macro_rules! size {
     ($name:literal, $f:ident, $side:tt) => {
         M::Get($name, |vm, this, _| {
             let n = element(vm, this)?;
-            round($f(super::frames::fitted(vm), n).$side)
+            let core = super::frames::fitted(vm);
+            let v = $f(core, n).$side;
+            round(v / core.zoom_of(n))
         })
     };
 }
@@ -641,7 +648,7 @@ macro_rules! border {
             super::frames::refit(vm);
             let core = core(vm);
             core.update_for(n);
-            round(fragment(core, n).filter(|f| !is_inline(f.0)).map_or(0.0, |(f, ..)| f.style.border($side) + f.bars[$side]))
+            round(fragment(core, n).filter(|f| !is_inline(f.0)).map_or(0.0, |(f, ..)| (f.style.border($side) + f.bars[$side]) / f.style.zoom))
         })
     };
 }
@@ -732,12 +739,14 @@ pub(super) const DEFS: &[Def] = &[
                 "scrollLeft",
                 |vm, this, _| {
                     let n = element(vm, this)?;
-                    Ok(Value::Num(scroll_position(super::frames::fitted(vm), n).0 as f64))
+                    let core = super::frames::fitted(vm);
+                    Ok(Value::Num((scroll_position(core, n).0 / core.zoom_of(n)) as f64))
                 },
                 |vm, this, args| {
                     let n = element(vm, this)?;
                     let v = number(vm, args, 0)? as f32;
-                    scroll_element(super::frames::fitted(vm), n, Some(if v.is_finite() { v } else { 0.0 }), None, Pace::Auto);
+                    let core = super::frames::fitted(vm);
+                    scroll_element(core, n, Some(if v.is_finite() { v * core.zoom_of(n) } else { 0.0 }), None, Pace::Auto);
                     Ok(Value::Undefined)
                 },
             ),
@@ -745,12 +754,14 @@ pub(super) const DEFS: &[Def] = &[
                 "scrollTop",
                 |vm, this, _| {
                     let n = element(vm, this)?;
-                    Ok(Value::Num(scroll_position(super::frames::fitted(vm), n).1 as f64))
+                    let core = super::frames::fitted(vm);
+                    Ok(Value::Num((scroll_position(core, n).1 / core.zoom_of(n)) as f64))
                 },
                 |vm, this, args| {
                     let n = element(vm, this)?;
                     let v = number(vm, args, 0)? as f32;
-                    scroll_element(super::frames::fitted(vm), n, None, Some(if v.is_finite() { v } else { 0.0 }), Pace::Auto);
+                    let core = super::frames::fitted(vm);
+                    scroll_element(core, n, None, Some(if v.is_finite() { v * core.zoom_of(n) } else { 0.0 }), Pace::Auto);
                     Ok(Value::Undefined)
                 },
             ),
@@ -777,6 +788,13 @@ pub(super) const DEFS: &[Def] = &[
                     scroll_into_view(core, n, a, a, Pace::Instant, false);
                 }
                 Ok(Value::Undefined)
+            }),
+            M::Get("currentCSSZoom", |vm, this, _| {
+                let n = element(vm, this)?;
+                super::frames::refit(vm);
+                let core = core(vm);
+                core.settle_styles();
+                Ok(Value::Num(if core.styles.get(n).is_some() { core.styles.zoom_of(&core.doc, n) } else { 1.0 } as f64))
             }),
             M::Fn("checkVisibility", 0, |vm, this, args| {
                 let n = element(vm, this)?;

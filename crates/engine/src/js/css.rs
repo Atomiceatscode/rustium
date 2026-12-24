@@ -133,7 +133,7 @@ pub(super) fn get_own(vm: &mut Vm, o: ObjId, class: u32, key: PropKey) -> Res<Op
     if let PropKey::Index(i) = key {
         let name = match block(vm, &s) {
             Some(b) => b.decls.get(i as usize).map(|d| d.name.clone()),
-            None => cssom::computed_names().get(i as usize).map(|n| n.to_string()),
+            None => computed_name(vm, &s, i as usize),
         };
         return Ok(name.map(|n| Prop { value: vm.new_str(n), attrs: E | C }));
     }
@@ -164,7 +164,8 @@ pub(super) fn own_keys(vm: &mut Vm, o: ObjId, class: u32) -> Res<Vec<PropKey>> {
         return geometry::own_keys(vm, o, class);
     }
     let s: Rc<Style> = host_data(vm, Value::Obj(o))?;
-    let count = block(vm, &s).map_or(cssom::computed_names().len(), |b| b.decls.len());
+    let count = block(vm, &s).map(|b| b.decls.len());
+    let count = count.unwrap_or_else(|| cssom::computed_names().len() + custom_names(vm, &s).len());
     let mut keys: Vec<PropKey> = (0..count as u32).map(PropKey::Index).collect();
     for name in cssom::names() {
         let mut camel = String::new();
@@ -196,6 +197,19 @@ fn value(vm: &mut Vm, s: &Style, name: &str) -> String {
     match &s.0 {
         Of::Computed(n, p) => computed(super::frames::fitted(vm), *n, *p, name),
         _ => block(vm, s).map_or(String::new(), |b| b.get(name)),
+    }
+}
+
+/// The custom properties of a computed style that have a value.
+fn custom_names(vm: &mut Vm, s: &Style) -> Vec<Rc<str>> {
+    let Of::Computed(n, p) = &s.0 else { return Vec::new() };
+    style_of(super::frames::fitted(vm), *n, *p).map_or(Vec::new(), |s| s.text.vars.names())
+}
+fn computed_name(vm: &mut Vm, s: &Style, i: usize) -> Option<String> {
+    let usual = cssom::computed_names();
+    match usual.get(i) {
+        Some(n) => Some(n.to_string()),
+        None => custom_names(vm, s).get(i - usual.len()).map(|n| n.to_string()),
     }
 }
 
@@ -338,7 +352,22 @@ pub(crate) fn computed(core: &mut Core, n: NodeId, pseudo: Option<PseudoElement>
     if layout {
         core.update_for(n);
     }
-    let mut sizes = layout.then(|| used(core, n, &s)).flatten();
+    // What pages see is without the zoom.
+    let k = if layout { core.zoom_of(n) } else { 1.0 };
+    let mut sizes = layout
+        .then(|| {
+            if k == 1.0 {
+                return used(core, n, &s);
+            }
+            let u = used(core, n, &s.zoomed(k))?;
+            Some(Used {
+                size: u.size.map(|(w, h)| (w / k, h / k)),
+                margin: u.margin.map(|v| v / k),
+                padding: u.padding.map(|v| v / k),
+                inset: u.inset.map(|i| i.map(|v| v.map(|v| v / k))),
+            })
+        })
+        .flatten();
     if let (Some(p), Some(i)) = (&placed, sizes.as_mut().and_then(|u| u.inset.as_mut())) {
         *i = std::array::from_fn(|k| p.inset[k].or(i[k]));
     }
@@ -346,7 +375,7 @@ pub(crate) fn computed(core: &mut Core, n: NodeId, pseudo: Option<PseudoElement>
     let matrix = || {
         let zero = (rustium_css::Lp::ZERO, rustium_css::Lp::ZERO);
         let only = ComputedStyle { transform: s.transform.clone(), transform_origin: zero, ..Default::default() };
-        let r = rect.map_or(rustium_paint::Rect::new(0.0, 0.0, 0.0, 0.0), |r| rustium_paint::Rect::new(0.0, 0.0, r.w(), r.h()));
+        let r = rect.map_or(rustium_paint::Rect::new(0.0, 0.0, 0.0, 0.0), |r| rustium_paint::Rect::new(0.0, 0.0, r.w() / k, r.h() / k));
         rustium_paint::transform_space(&only, r).text()
     };
     if layout && matches!(name, "grid-template-columns" | "grid-template-rows") {
@@ -370,7 +399,9 @@ pub(crate) fn computed(core: &mut Core, n: NodeId, pseudo: Option<PseudoElement>
 /// The tracks of a grid as laid out.
 fn track_sizes(core: &Core, n: NodeId, columns: bool) -> Option<String> {
     let (f, ..) = crate::core::find_fragment(core.layout.as_ref()?, n, 0.0, 0.0)?;
-    Some(f.tracks.as_ref()?[!columns as usize].text())
+    let mut t = f.tracks.as_ref()?[!columns as usize].clone();
+    t.sizes.iter_mut().for_each(|v| *v /= f.style.zoom);
+    Some(t.text())
 }
 
 /// `getComputedStyle()`.
@@ -454,6 +485,18 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let v = cssom::computed(&s, &name, None, &|| cssom::transform_text(&s.transform));
             string(vm, v)
         }),
+        // The kind and the parts of the value of a registered property.
+        M::Fn("customItems", 2, |vm, _, args| {
+            let Some(n) = as_node(vm, arg(args, 0)) else { return Ok(Value::Null) };
+            let name = text(vm, args, 1)?;
+            let Some(s) = style_of(core(vm), n, None) else { return Ok(Value::Null) };
+            let Some((kind, items)) = s.text.vars.get(&name).and_then(|v| s.text.registry.items(&name, v)) else { return Ok(Value::Null) };
+            let mut out = vec![string(vm, kind)?];
+            for i in items {
+                out.push(string(vm, i)?);
+            }
+            Ok(Value::Obj(vm.new_array(out)))
+        }),
         M::Fn("cssEscape", 1, |vm, _, args| {
             let s = text(vm, args, 0)?;
             string(vm, cssom::escape(&s))
@@ -471,6 +514,24 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             Ok(Value::Obj(new_exotic(vm, c::CSS_STYLE_DECLARATION, 0, Some(Rc::new(s)))))
         }),
         // The name, result and parameters of an `@function` rule.
+        M::Fn("propertyRule", 2, |vm, _, args| {
+            let (name, body) = (text(vm, args, 0)?, text(vm, args, 1)?);
+            let Some(p) = rustium_css::register::rule_of(&name, &body) else { return Ok(Value::Null) };
+            let initial = match &p.initial {
+                Some(v) => string(vm, cssom::token_text(v))?,
+                None => Value::Null,
+            };
+            let l = vec![string(vm, &*p.name)?, string(vm, &*p.syntax)?, Value::Bool(p.inherits()), initial];
+            Ok(Value::Obj(vm.new_array(l)))
+        }),
+        M::Fn("canRegister", 2, |vm, _, args| {
+            let kind = text(vm, args, 0)?;
+            let initial = if matches!(arg(args, 1), Value::Undefined) { None } else { Some(text(vm, args, 1)?) };
+            match rustium_css::register::can_register(&kind, initial.as_deref()) {
+                Ok(()) => Ok(Value::Null),
+                Err(e) => string(vm, e),
+            }
+        }),
         M::Fn("functionRule", 1, |vm, _, args| {
             let t = rustium_css::tokenizer::tokenize(&text(vm, args, 0)?);
             let Some((name, parameters, returns)) = rustium_css::functions::prelude(&t) else { return Ok(Value::Null) };
@@ -859,7 +920,10 @@ pub(super) const DEFS: &[Def] = &[Def {
             let s = data(vm, this)?;
             let n = match &s.0 {
                 Of::Computed(n, _) if !core(vm).in_page(*n) => 0,
-                _ => block(vm, &s).map_or(cssom::computed_names().len(), |b| b.decls.len()),
+                _ => match block(vm, &s) {
+                    Some(b) => b.decls.len(),
+                    None => cssom::computed_names().len() + custom_names(vm, &s).len(),
+                },
             };
             Ok(Value::Num(n as f64))
         }),
@@ -869,7 +933,7 @@ pub(super) const DEFS: &[Def] = &[Def {
             let i = vm.to_uint32(arg(args, 0))? as usize;
             let name = match block(vm, &s) {
                 Some(b) => b.decls.get(i).map(|d| d.name.clone()),
-                None => cssom::computed_names().get(i).map(|n| n.to_string()),
+                None => computed_name(vm, &s, i),
             };
             string(vm, name.unwrap_or_default())
         }),

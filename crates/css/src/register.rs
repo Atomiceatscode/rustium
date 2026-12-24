@@ -1,11 +1,12 @@
 //! Custom properties with a type, an initial value and a say in whether they
 //! inherit (CSS Properties and Values API Level 1).
 
+use crate::animate::Blend;
 use crate::cssom;
 use crate::media;
 use crate::parser::{block_end, trim};
 use crate::tokenizer::{tokenize, Token};
-use crate::values::{Calc, Color, Cursor, Units};
+use crate::values::{Calc, Cursor, Units};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -15,6 +16,9 @@ pub struct PropertyRule {
     pub name: Rc<str>,
     pub media: Vec<Rc<[Token]>>,
     pub layer: Option<Rc<str>>,
+    /// The syntax as written, and the tokens of the initial value.
+    pub syntax: Rc<str>,
+    pub initial: Option<Rc<[Token]>>,
     property: Rc<Property>,
 }
 
@@ -144,7 +148,7 @@ impl Kind {
                     Kind::Percentage => vec![Token::Percentage(v.resolve(100.0))],
                     _ if !part => vec![Token::Dimension(v.resolve(0.0), "px".into())],
                     _ if !whole => vec![Token::Percentage(v.resolve(100.0))],
-                    _ => in_pixels(trim(&c.t[from..c.i]), &c.units),
+                    _ => tokenize(&cssom::lp(&v)),
                 }
             }
             Kind::Integer => vec![Token::Number(c.integer()? as f32)],
@@ -153,7 +157,7 @@ impl Kind {
             Kind::Angle => vec![Token::Dimension(c.angle()?, "deg".into())],
             Kind::Time => vec![Token::Dimension(c.time()?, "s".into())],
             Kind::Resolution => match c.calc_value()? {
-                Calc::Resolution(v) => vec![Token::Dimension(v, "dppx".into())],
+                Calc::Resolution(v) if v >= 0.0 => vec![Token::Dimension(v, "dppx".into())],
                 _ => return None,
             },
             Kind::Color => match c.color()? {
@@ -177,7 +181,20 @@ impl Kind {
                     }
                     _ => return None,
                 }
-                in_pixels(trim(&c.t[from..c.i]), &c.units)
+                let t = in_pixels(trim(&c.t[from..c.i]), &c.units);
+                let property = if *self == Kind::Transform { "transform" } else { "background-image" };
+                // Mathematics is worked out as far as it can be.
+                let mut t = crate::grammar::arrange(property, &t).map_or(t.clone(), |t| t.into_owned());
+                if let (Kind::Transform, Some(Token::Function(f))) = (self, t.first_mut()) {
+                    let mut name = f.to_ascii_lowercase();
+                    if matches!(name.as_bytes().last(), Some(b'x' | b'y' | b'z')) && name != "matrix" {
+                        let axis = name.pop().unwrap().to_ascii_uppercase();
+                        name.push(axis);
+                    }
+                    *f = name.into();
+                    t = settle(&t, c.units);
+                }
+                t
             }
             Kind::Ident => match c.bump()? {
                 t @ Token::Ident(i) if !WIDE.iter().any(|w| i.eq_ignore_ascii_case(w)) => vec![t.clone()],
@@ -213,7 +230,20 @@ impl Part {
     }
 }
 
+impl Part {
+    fn is_transforms(&self) -> bool {
+        self.kind == Kind::Transform && self.many == Many::Spaces
+    }
+}
+
 impl Property {
+    /// The alternative that two computed values are both of.
+    fn common(&self, a: &[Token], b: &[Token]) -> Option<&Part> {
+        let fits = |p: &&Part, t: &[Token]| p.read(trim(t), Units::default()).is_some();
+        let l = self.syntax.as_ref()?;
+        let one = |t: &[Token]| l.iter().find(|p| fits(p, t));
+        one(a).filter(|p| fits(p, b)).or_else(|| one(b).filter(|p| fits(p, a)))
+    }
     fn compute(&self, value: &[Token], units: Units) -> Option<Rc<[Token]>> {
         match &self.syntax {
             None => Some(value.into()),
@@ -223,18 +253,33 @@ impl Property {
 }
 
 impl PropertyRule {
+    pub fn inherits(&self) -> bool {
+        self.property.inherits
+    }
+    /// What it says in a document of some size.
+    fn settled(&self, viewport: &media::Viewport) -> Rc<Property> {
+        let relative = |t: &Token| matches!(t, Token::Dimension(_, u) if u.len() > 1 && u.contains(['v', 'V']));
+        match &self.initial {
+            Some(v) if self.property.syntax.is_some() && v.iter().any(relative) => {
+                let p = &self.property;
+                let initial = p.compute(v, Units { viewport: *viewport, ..Units::default() });
+                Rc::new(Property { syntax: p.syntax.clone(), inherits: p.inherits, initial })
+            }
+            _ => self.property.clone(),
+        }
+    }
     /// Reads a rule from its descriptors.
     pub(crate) fn new(name: &[Token], descriptors: &[crate::parser::Declaration], media: &[Rc<[Token]>], layer: &Option<Rc<str>>) -> Option<PropertyRule> {
         let [Token::Ident(name)] = name else { return None };
         (name.starts_with("--") && name.len() > 2).then_some(())?;
         let get = |n: &str| descriptors.iter().rev().find(|d| &*d.name == n).map(|d| trim(&d.value));
-        let [Token::String(s)] = get("syntax")? else { return None };
+        let [Token::String(text)] = get("syntax")? else { return None };
         let inherits = match get("inherits")? {
             [t] if t.is_ident("true") => true,
             [t] if t.is_ident("false") => false,
             _ => return None,
         };
-        let mut p = Property { syntax: syntax(s)?, inherits, initial: None };
+        let mut p = Property { syntax: syntax(text)?, inherits, initial: None };
         // It must mean the same everywhere.
         let depends = |t: &Token| match t {
             Token::Function(_) => crate::substitute::is_pending(std::slice::from_ref(t)),
@@ -242,13 +287,38 @@ impl PropertyRule {
             _ => false,
         };
         p.initial = match get("initial-value") {
-            Some(v) if p.syntax.is_some() && v.iter().any(depends) => return None,
+            Some(v) if v.iter().any(depends) => return None,
+            Some([]) if p.syntax.is_none() => None,
             Some(v) => Some(p.compute(v, Units::default())?),
             None if p.syntax.is_some() => return None,
             None => None,
         };
-        Some(PropertyRule { name: name.clone(), media: media.to_vec(), layer: layer.clone(), property: Rc::new(p) })
+        Some(PropertyRule { name: name.clone(), media: media.to_vec(), layer: layer.clone(), syntax: text.clone(), initial: get("initial-value").filter(|v| !v.is_empty()).map(Into::into), property: Rc::new(p) })
     }
+}
+
+/// What a rule says, for scripts.
+pub fn rule_of(name: &str, body: &str) -> Option<PropertyRule> {
+    PropertyRule::new(trim(&tokenize(name)), &crate::parser::declaration_list(&tokenize(body)), &[], &None)
+}
+/// Whether a syntax and an initial value are what scripts can register.
+/// The syntax and the value are told apart.
+pub fn can_register(kind: &str, initial: Option<&str>) -> Result<(), &'static str> {
+    let syntax = syntax(kind).ok_or("The syntax provided is not a valid custom property syntax.")?;
+    let Some(v) = initial else {
+        return if syntax.is_none() { Ok(()) } else { Err("An initial value must be provided if the syntax is not '*'") };
+    };
+    let t = tokenize(v);
+    let typed = syntax.is_some();
+    let p = Property { syntax, inherits: false, initial: None };
+    if !crate::functions::is_value(&t) || cssom::is_wide(trim(&t)) || typed && p.compute(&t, Units::default()).is_none() {
+        return Err("The initial value provided does not parse for the given syntax.");
+    }
+    let relative = |t: &Token| matches!(t, Token::Dimension(_, u) if is_relative(u));
+    if crate::substitute::is_pending(&t) || typed && t.iter().any(relative) {
+        return Err("The initial value provided is not computationally independent.");
+    }
+    Ok(())
 }
 
 /// Whether a value is of the type of a syntax.
@@ -277,13 +347,19 @@ impl Eq for Registry {}
 impl Registry {
     pub(crate) fn new<'a>(rules: impl Iterator<Item = &'a PropertyRule>, viewport: &media::Viewport) -> Registry {
         let active = rules.filter(|r| r.media.iter().all(|m| media::matches(m, viewport)));
-        Registry(active.map(|r| (r.name.clone(), r.property.clone())).collect(), Rc::default())
+        Registry(active.map(|r| (r.name.clone(), r.settled(viewport))).collect(), Rc::default())
     }
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
     pub(crate) fn has(&self, name: &str) -> bool {
         self.0.contains_key(name)
+    }
+    /// Adds rules of shadow trees. Those of the page go first.
+    pub(crate) fn extend(&mut self, other: Registry) {
+        for (n, p) in other.0 {
+            self.0.entry(n).or_insert(p);
+        }
     }
     /// Whether a property takes the value of the parent by itself.
     pub(crate) fn inherits(&self, name: &str) -> bool {
@@ -305,37 +381,186 @@ impl Registry {
         }
     }
 
+    /// What a computed value is and the values in it, for scripts.
+    pub fn items(&self, name: &str, value: &[Token]) -> Option<(&'static str, Vec<String>)> {
+        let part = self.0.get(name)?.common(value, value)?;
+        let kind = match part.kind {
+            Kind::Color => "color",
+            Kind::Transform => "transform",
+            Kind::Image => "image",
+            Kind::Url => "url",
+            Kind::String => "string",
+            Kind::Ident | Kind::Word(_) => "ident",
+            _ => "number",
+        };
+        let whole = part.is_transforms() || part.many == Many::One;
+        let l = if whole { vec![value.to_vec()] } else { split(value) };
+        Some((kind, l.iter().map(|t| cssom::token_text(t)).collect()))
+    }
+
+    /// Whether only values of some type are allowed.
+    pub(crate) fn is_typed(&self, name: &str) -> bool {
+        self.0.get(name).is_some_and(|p| p.syntax.is_some())
+    }
+
     /// The value between two computed ones, if there are such.
     pub(crate) fn blend(&self, name: &str, a: &[Token], b: &[Token], p: f32) -> Option<Rc<[Token]>> {
-        let parts = self.0.get(name)?.syntax.as_ref()?;
-        let whole = parts.iter().all(|p| p.kind == Kind::Integer);
-        let between = |x: f32, y: f32| {
-            let v = x + (y - x) * p;
-            if whole { (v + 0.5).floor() } else { v }
-        };
-        let color = |t: &[Token], i: usize| -> Option<(Color, usize)> {
-            matches!(&t[i], Token::Function(f) if crate::color::is_function(f)).then_some(())?;
-            let end = block_end(t, i);
-            Some((Cursor::new(&t[i..=end.min(t.len() - 1)], Units::default()).color()??, end + 1))
-        };
-        let (mut i, mut j) = (0, 0);
-        let mut out = Vec::with_capacity(a.len());
-        while i < a.len() && j < b.len() {
-            if let (Some((x, k)), Some((y, l))) = (color(a, i), color(b, j)) {
-                out.extend(tokenize(&cssom::color(x.mix(y, p))));
-                (i, j) = (k, l);
-                continue;
-            }
-            out.push(match (&a[i], &b[j]) {
-                (Token::Number(x), Token::Number(y)) => Token::Number(between(*x, *y)),
-                (Token::Percentage(x), Token::Percentage(y)) => Token::Percentage(between(*x, *y)),
-                (Token::Dimension(x, u), Token::Dimension(y, v)) if u == v => Token::Dimension(between(*x, *y), u.clone()),
-                (x, y) if x == y => x.clone(),
-                _ => return None,
-            });
-            (i, j) = (i + 1, j + 1);
+        self.combine(name, a, b, 1.0 - p, p)
+    }
+    /// A value on top of another one, if they can be added.
+    pub(crate) fn add(&self, name: &str, under: &[Token], over: &[Token], accumulate: bool) -> Option<Rc<[Token]>> {
+        let part = self.0.get(name)?.common(under, over)?;
+        if part.is_transforms() && !accumulate {
+            return Some([under, &[Token::Whitespace], over].concat().into());
         }
-        (i == a.len() && j == b.len()).then(|| out.into())
+        self.combine(name, under, over, 1.0, 1.0)
+    }
+    /// `a * x + b * y`.
+    fn combine(&self, name: &str, a: &[Token], b: &[Token], x: f32, y: f32) -> Option<Rc<[Token]>> {
+        let part = self.0.get(name)?.common(a, b)?;
+        let (mut l, mut r) = (split(a), split(b));
+        if part.is_transforms() && l.len() != r.len() {
+            // What is missing does nothing.
+            for i in l.len()..r.len() {
+                l.push(idle(&r[i])?);
+            }
+            for i in r.len()..l.len() {
+                r.push(idle(&l[i])?);
+            }
+        }
+        (l.len() == r.len()).then_some(())?;
+        let mut out: Vec<Token> = Vec::with_capacity(a.len());
+        for (i, (p, q)) in l.iter().zip(&r).enumerate() {
+            if i > 0 {
+                out.extend((part.many == Many::Commas).then_some(Token::Comma));
+                out.push(Token::Whitespace);
+            }
+            out.extend(part.kind.combine(p, q, x, y)?);
+        }
+        Some(out.into())
+    }
+}
+
+/// Works out the arguments of a function.
+fn settle(t: &[Token], units: Units) -> Vec<Token> {
+    let mut out = vec![t[0].clone()];
+    for (i, a) in cssom::commas(&t[1..t.len() - 1]).into_iter().map(trim).enumerate() {
+        if i > 0 {
+            out.extend([Token::Comma, Token::Whitespace]);
+        }
+        let one = |k: Kind| {
+            let mut c = Cursor::new(a, units);
+            k.read(&mut c).filter(|_| c.done())
+        };
+        let known = matches!(a.first(), Some(Token::Function(_))).then(|| one(Kind::Number).or_else(|| one(Kind::Angle)).or_else(|| one(Kind::LengthPercentage)));
+        out.extend(known.flatten().unwrap_or_else(|| a.to_vec()));
+    }
+    out.push(Token::CloseParen);
+    out
+}
+
+/// The values of a list.
+fn split(t: &[Token]) -> Vec<Vec<Token>> {
+    let (mut out, mut i) = (vec![Vec::new()], 0);
+    while i < t.len() {
+        let end = block_end(t, i).min(t.len() - 1);
+        match &t[i] {
+            Token::Whitespace | Token::Comma => {
+                if out.last().is_some_and(|l| !l.is_empty()) {
+                    out.push(Vec::new());
+                }
+            }
+            Token::Function(_) => out.last_mut().unwrap().extend_from_slice(&t[i..=end]),
+            one => out.last_mut().unwrap().push(one.clone()),
+        }
+        i = if matches!(t[i], Token::Function(_)) { end + 1 } else { i + 1 };
+    }
+    out
+}
+
+/// A function that does nothing, of the same kind.
+fn idle(t: &[Token]) -> Option<Vec<Token>> {
+    let Token::Function(f) = t.first()? else { return None };
+    let rest = if f.to_ascii_lowercase().starts_with("scale") { 1.0 } else { 0.0 };
+    (!matches!(&*f.to_ascii_lowercase(), "matrix" | "matrix3d" | "perspective" | "rotate3d")).then_some(())?;
+    Some(t.iter().map(|t| match t {
+        Token::Number(_) => Token::Number(rest),
+        Token::Dimension(_, u) => Token::Dimension(0.0, u.clone()),
+        Token::Percentage(_) => Token::Percentage(0.0),
+        t => t.clone(),
+    }).collect())
+}
+
+fn plain(a: &Token, b: &Token, x: f32, y: f32) -> Option<Token> {
+    Some(match (a, b) {
+        (Token::Number(p), Token::Number(q)) => Token::Number(p * x + q * y),
+        (Token::Percentage(p), Token::Percentage(q)) => Token::Percentage(p * x + q * y),
+        (Token::Dimension(p, u), Token::Dimension(q, v)) if u == v => Token::Dimension(p * x + q * y, u.clone()),
+        _ => return None,
+    })
+}
+fn lengths(a: &[Token], b: &[Token], x: f32, y: f32) -> Option<Vec<Token>> {
+    if let ([p], [q]) = (a, b) {
+        if let Some(t) = plain(p, q, x, y) {
+            return Some(vec![t]);
+        }
+    }
+    let read = |t: &[Token]| Cursor::new(t, Units::default()).lp();
+    Some(tokenize(&cssom::lp(&read(a)?.blend(&read(b)?, x, y)?)))
+}
+
+impl Kind {
+    fn combine(&self, a: &[Token], b: &[Token], x: f32, y: f32) -> Option<Vec<Token>> {
+        match self {
+            Kind::Integer => match plain(a.first()?, b.first()?, x, y)? {
+                Token::Number(v) => Some(vec![Token::Number((v + 0.5).floor())]),
+                _ => None,
+            },
+            Kind::LengthPercentage => lengths(a, b, x, y),
+            Kind::Color => {
+                let read = |t: &[Token]| Cursor::new(t, Units::default()).color()?;
+                Some(tokenize(&cssom::color(read(a)?.blend(&read(b)?, x, y)?)))
+            }
+            Kind::Transform => {
+                let (Token::Function(f), Token::Function(g)) = (a.first()?, b.first()?) else { return None };
+                (f == g && a.last() == Some(&Token::CloseParen) && b.last() == Some(&Token::CloseParen)).then_some(())?;
+                let name = f.to_ascii_lowercase();
+                (!matches!(&*name, "matrix" | "matrix3d" | "perspective" | "rotate3d")).then_some(())?;
+                let (l, r) = (cssom::commas(&a[1..a.len() - 1]), cssom::commas(&b[1..b.len() - 1]));
+                let scale = name.starts_with("scale");
+                let mut out = vec![a[0].clone()];
+                for i in 0..l.len().max(r.len()) {
+                    if i > 0 {
+                        out.extend([Token::Comma, Token::Whitespace]);
+                    }
+                    // A scale without a second factor uses the first twice.
+                    let get = |l: &[&[Token]]| match l.get(i) {
+                        Some(t) => trim(t).to_vec(),
+                        None if scale => trim(l[0]).to_vec(),
+                        None => vec![Token::Dimension(0.0, if name.starts_with("skew") { "deg".into() } else { "px".into() })],
+                    };
+                    let mut v = lengths_or_plain(&get(&l), &get(&r), x, y)?;
+                    // Two scales that are added change the size by both.
+                    if let ([Token::Number(v)], true) = (&mut v[..], scale) {
+                        *v -= x + y - 1.0;
+                    }
+                    out.extend(v);
+                }
+                out.push(Token::CloseParen);
+                Some(out)
+            }
+            Kind::Image | Kind::Url | Kind::Ident | Kind::String | Kind::Word(_) => (a == b).then(|| a.to_vec()),
+            _ => match (a, b) {
+                ([p], [q]) => plain(p, q, x, y).map(|t| vec![t]),
+                _ => None,
+            },
+        }
+    }
+}
+fn lengths_or_plain(a: &[Token], b: &[Token], x: f32, y: f32) -> Option<Vec<Token>> {
+    match (a, b) {
+        ([p @ (Token::Number(_) | Token::Dimension(..))], [q]) if plain(p, q, x, y).is_some() => plain(p, q, x, y).map(|t| vec![t]),
+        _ => lengths(a, b, x, y),
     }
 }
 
@@ -400,5 +625,7 @@ mod tests {
         assert_eq!(mid("<integer>", "0", "0", "5").as_deref(), Some("3"));
         assert_eq!(mid("<color>", "red", "rgb(0, 0, 0)", "rgb(200, 100, 0)").as_deref(), Some("rgb(100, 50, 0)"));
         assert_eq!(mid("<length>+", "0px", "1px 2px", "3px"), None);
+        assert_eq!(mid("<length-percentage>", "0px", "100px", "100%").as_deref(), Some("calc(50% + 50px)"));
+        assert_eq!(mid("<transform-list>", "scale(1)", "translateX(10px)", "translateX(20px) scale(3)").as_deref(), Some("translatex(15px) scale(2)"));
     }
 }

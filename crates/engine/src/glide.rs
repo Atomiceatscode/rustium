@@ -61,6 +61,10 @@ impl Core {
         pace == Pace::Smooth || pace == Pace::Auto && says() == Some(true)
     }
 
+    pub(crate) fn is_gliding(&self, at: Option<NodeId>) -> bool {
+        self.glides.list.contains_key(&at)
+    }
+
     /// Ends the way something was on.
     pub(crate) fn stop_glide(&mut self, at: Option<NodeId>) {
         if let Some(g) = self.glides.list.remove(&at) {

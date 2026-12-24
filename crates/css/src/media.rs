@@ -116,9 +116,8 @@ fn feature_function(name: &str, t: &[Token]) -> bool {
 
 /// Whether a property that is only stored has an effect too.
 fn is_done(name: &str, value: &[Token]) -> bool {
-    const MISSING: [&str; 13] = [
-        "view-", "scroll-timeline", "animation-timeline", "animation-range", "timeline-", "offset",
-        "initial-letter", "corner-", "interpolate-size", "column", "reading-", "field-sizing", "ruby-",
+    const MISSING: [&str; 3] = [
+        "timeline-trigger", "column", "ruby-",
     ];
     let name = name.to_ascii_lowercase();
     let scroll = value.iter().any(|t| t.is_ident("scroll-state"));

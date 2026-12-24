@@ -263,6 +263,11 @@ fn settle(s: &ComputedStyle, name: &str, value: &[Token], ctx: &ApplyContext) ->
         let value = &*crate::grammar::arrange(name, value).unwrap_or(value.into());
         return crate::tries::computed_area(value).map_or_else(|| value.into(), |v| v.into());
     }
+    if name.starts_with("corner-") {
+        if let Some(k) = crate::effects::corner_shape(value) {
+            return crate::effects::corner_tokens(k);
+        }
+    }
     let settled;
     let mut value = value;
     if has_math {
@@ -273,7 +278,7 @@ fn settle(s: &ComputedStyle, name: &str, value: &[Token], ctx: &ApplyContext) ->
             return [Token::Number((n + 0.5).floor().max(if name == "math-depth" { f32::MIN } else { 1.0 }))].into();
         }
     }
-    if name.starts_with("animation") || name.starts_with("transition") {
+    if name.starts_with("animation") && !name.starts_with("animation-range") && name != "animation-timeline" || name.starts_with("transition") {
         let times = value.iter().map(|t| match t {
             Token::Dimension(v, u) if u.eq_ignore_ascii_case("ms") => Token::Dimension((*v as f64 / 1000.0) as f32, "s".into()),
             t => t.clone(),

@@ -95,6 +95,7 @@ pub trait Animator {
         style: ComputedStyle,
         important: &dyn Fn(&str) -> bool,
         apply: crate::animate::Apply,
+        again: crate::animate::Again,
     ) -> ComputedStyle;
     /// Whether `style` would change nothing.
     fn is_idle(&self, element: (NodeId, Option<PseudoElement>), style: &ComputedStyle) -> bool;
@@ -113,7 +114,14 @@ pub trait Animator {
 }
 
 /// The frames of a `@keyframes` rule.
-pub type KeyframeList = Rc<[(f32, Rc<[Declaration]>)]>;
+pub type KeyframeList = Rc<[(FrameAt, Rc<[Declaration]>)]>;
+
+/// Where a keyframe is in the animation, or on its timeline.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FrameAt {
+    Part(f32),
+    Edge(crate::timeline::Edge),
+}
 
 /// How much the restyling of some elements has changed.
 pub enum Change {
@@ -358,6 +366,13 @@ impl Stylist {
         let rules = Rc::new(Rules::author(sheets, &self.viewport));
         self.add_keyframes(sheets);
         self.add_counters(sheets);
+        let more = Registry::new(by_layer(sheets, &self.viewport, |s| &s.properties, |p| &p.layer).into_iter(), &self.viewport);
+        if !more.is_empty() {
+            let t = self.initial.text_mut();
+            Rc::make_mut(&mut t.registry).extend(more);
+            t.vars = Vars::with(&Rc::default(), t.registry.initials(true));
+            self.passed = RefCell::default();
+        }
         self.add_functions(&roots.iter().map(|r| Some(*r)).collect::<Vec<_>>(), sheets);
         self.shadows
             .extend(roots.iter().map(|&r| (r, rules.clone())));
@@ -1260,6 +1275,17 @@ impl Stylist {
                 all.extend(d);
                 levels.resize(all.len(), (ANIMATED, 0, 1));
                 self.apply_all(s, &all, &levels, &cx);
+            }, &|new| {
+                // Custom properties that are animated change what uses them.
+                let mut all: Vec<&Declaration> = decls.clone();
+                all.extend(new);
+                let mut levels = levels.clone();
+                if !levels.is_empty() {
+                    levels.resize(all.len(), (ANIMATED, 0, usize::MAX));
+                }
+                let mut t = self.inherit(parent);
+                self.apply_all(&mut t, &all, &levels, &cx);
+                t
             });
         }
         finish(&mut s);
@@ -1337,6 +1363,7 @@ impl Stylist {
             Some((0..i).filter(move |&j| kept(levels[j])))
         };
         let start = (!levels.is_empty()).then(|| s.clone());
+        let (unset, initial) = ([Token::Ident("unset".into())], [Token::Ident("initial".into())]);
         let mut custom: HashMap<&str, &[Token]> = HashMap::new();
         for (i, d) in decls.iter().enumerate().filter(|(_, d)| d.name.starts_with("--")) {
             let mut at = i;
@@ -1369,6 +1396,21 @@ impl Stylist {
             let Some((doc, n)) = ctx.element else { return false };
             Around { doc, all: &self.containers, cx: ApplyContext { parent: ctx.parent, ..*ctx } }.matches(q, n, false)
         };
+        // What the size of the font or of lines depends on cannot depend on
+        // that size.
+        let mut circular: Vec<*const Declaration> = Vec::new();
+        for (name, units) in [("font-size", FONT_UNITS), ("line-height", LINE_UNITS)] {
+            let Some(d) = decls.iter().rev().find(|d| &*d.name == name || &*d.name == "font").filter(|d| is_pending(&d.value)) else { continue };
+            let is_root = ctx.element.is_some_and(|(doc, n)| doc.parent(n).is_some_and(|p| p == doc.root(n)));
+            let depends = |u: &str| units.contains(&u) || is_root && u.starts_with('r') && units.contains(&&u[1..]);
+            let l = crate::substitute::circle(&d.value, &custom, &around, &s.text.registry, &depends);
+            if !l.is_empty() {
+                circular.push(*d as *const Declaration);
+            }
+            for n in l {
+                custom.insert(n, if s.text.registry.has(n) { &unset } else { &initial });
+            }
+        }
         let set_custom = |s: &mut ComputedStyle| {
             let units = |t: &[Token]| units_for(s, "width", t, ctx);
             let mut c = Substitution::new(&custom, (&around, &ctx.parent.text.vars), &s.text.registry, &units, ctx.viewport, ctx.element);
@@ -1390,6 +1432,10 @@ impl Stylist {
             }
             if !is_pending(&d.value) {
                 apply(s, &d.name, &d.value, ctx);
+                return;
+            }
+            if circular.contains(&(d as *const Declaration)) {
+                apply(s, &d.name, &[Token::Ident("unset".into())], ctx);
                 return;
             }
             let (vars, none) = (s.text.vars.clone(), HashMap::new());
@@ -1438,8 +1484,16 @@ impl Stylist {
         }
         // Lengths of custom properties can be relative to the font.
         let relative = |t: &Token| matches!(t, Token::Dimension(_, u) if is_relative(u));
-        if custom.iter().any(|(n, v)| s.text.registry.has(n) && v.iter().any(relative)) {
-            set_custom(s);
+        let is_relative = custom.iter().any(|(n, v)| s.text.registry.has(n) && v.iter().any(relative));
+        if is_relative {
+            if custom.values().any(|v| v.iter().any(|t| matches!(t, Token::Dimension(_, u) if u.eq_ignore_ascii_case("lh")))) {
+                let line = s.text.line_height.clone();
+                decls.iter().filter(|d| &*d.name == "line-height").for_each(|d| run(s, d));
+                set_custom(s);
+                s.text_mut().line_height = line;
+            } else {
+                set_custom(s);
+            }
         }
         // `font` and `all` run again here so that they reset the longhands
         // declared before them, but not the values settled above.
@@ -1479,6 +1533,9 @@ impl Stylist {
         }
     }
 }
+
+const FONT_UNITS: &[&str] = &["em", "ex", "cap", "ch", "ic", "lh"];
+const LINE_UNITS: &[&str] = &["lh"];
 
 /// Whether the value could turn into one that `reverts`.
 fn may_revert(d: &Declaration) -> bool {
@@ -1592,12 +1649,11 @@ fn adjust(s: &mut ComputedStyle, parent: &ComputedStyle, is_root: bool) {
     if !(s.legacy_box && s.legacy_box_vertical) {
         s.line_clamp = None;
     }
-    // `visible` and `clip` cannot be combined with scrolling on the other axis.
+    // `visible` cannot be combined with scrolling on the other axis.
     if s.is_scroll_container() {
         for o in [&mut s.overflow_x, &mut s.overflow_y] {
             match o {
                 Overflow::Visible => *o = Overflow::Auto,
-                Overflow::Clip => *o = Overflow::Hidden,
                 _ => {}
             }
         }

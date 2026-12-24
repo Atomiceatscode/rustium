@@ -32,6 +32,13 @@ pub struct Vector {
     pub images: HashMap<String, Bitmap>,
 }
 
+impl Vector {
+    /// Whether it looks different with a dark colour scheme.
+    pub fn has_schemes(&self) -> bool {
+        self.source.contains("color-scheme") || self.source.contains("light-dark(")
+    }
+}
+
 impl Bitmap {
     /// Natural width, height and ratio, as far as there are any.
     pub fn natural(&self) -> (Option<f32>, Option<f32>, Option<f32>) {

@@ -241,6 +241,11 @@ pub fn transform_space(s: &ComputedStyle, r: Rect) -> Space {
     if let Some(v) = s.scale {
         m = m.then(scale(v));
     }
+    if let Some(v) = s.motion {
+        // It is about the corner of the box rather than the origin.
+        let (x, y) = (ox - r.x0, oy - r.y0);
+        m = m.then(Space::translate(-x, -y, 0.0)).then(Matrix(v).into()).then(Space::translate(x, y, 0.0));
+    }
     m.then(transform_list(&s.transform, w, h)).then(Space::translate(-ox, -oy, -oz))
 }
 

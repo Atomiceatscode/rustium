@@ -187,7 +187,7 @@ impl BoxTree {
 
 impl Fragment {
     /// Turns the box and everything in it.
-    fn turn(&mut self, t: Turn) {
+    pub(crate) fn turn(&mut self, t: Turn) {
         let room = (self.w, self.h);
         for c in &mut self.children {
             (c.x, c.y) = t.place((c.x, c.y), (c.w, c.h), room);

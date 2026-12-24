@@ -265,7 +265,7 @@ pub fn shape_path(shape: &BasicShape, r: &Rect) -> Path {
             }
             let inner = r.inset(t, right, b, l);
             let corners = [0, 1, 2, 3].map(|i| (corners[i].0.resolve(w).max(0.0), corners[i].1.resolve(h).max(0.0)));
-            Path::rounded(&inner, &fit_corners(corners, &inner))
+            Path::rounded(&inner, fit_corners(corners.into(), &inner))
         }
         BasicShape::Circle(reach, center) => ellipse(reach, reach, center, true),
         BasicShape::Ellipse(x, y, center) => ellipse(x, y, center, false),
@@ -346,7 +346,8 @@ pub fn fit_corners(mut c: Corners, r: &Rect) -> Corners {
         .min(fit(c[3].0 + c[2].0, w))
         .min(fit(c[0].1 + c[3].1, h))
         .min(fit(c[1].1 + c[2].1, h));
-    c.iter_mut().for_each(|r| *r = (r.0 * k, r.1 * k));
+    let fitted = c.radii.map(|r| (r.0 * k, r.1 * k));
+    (c.radii, c.from) = (fitted, fitted);
     c
 }
 

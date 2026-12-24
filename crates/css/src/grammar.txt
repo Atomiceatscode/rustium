@@ -28,6 +28,7 @@
 <discretionary>: discretionary-ligatures | no-discretionary-ligatures
 <east-asian>: jis78 | jis83 | jis90 | jis04 | simplified | traditional
 <east-width>: full-width | proportional-width
+<corner>: round | scoop | bevel | notch | square | squircle | superellipse( [ <number> | infinity | -infinity ] )
 <ending>: <no-ending>^ | circle && farthest-corner^ | circle | circle^ && <length+> | <length+> | ellipse^ && <lp+>{2} | <lp+>{2} | ellipse^ && <side> | circle && <side> | <side>
 <fallbacks>: none | [ <dashed> || <tactic> | <area> ]#
 <figure>: lining-nums | oldstyle-nums
@@ -78,6 +79,8 @@
 <spacing>: proportional-nums | tabular-nums
 <tactic>: flip-block ||| flip-inline ||| flip-start ||| flip-x ||| flip-y
 <text-edge>: [ text text ]^ "text" | [ text alphabetic ]^ "alphabetic" | [ cap | ex ] text^ | [ ideographic ideographic ]^ "ideographic" | [ ideographic-ink ideographic-ink ]^ "ideographic-ink" | [ text | cap | ex | ideographic | ideographic-ink ] [ text | alphabetic | ideographic | ideographic-ink ] | text | cap | ex | alphabetic | ideographic | ideographic-ink
+<timeline-axis>: block^ | inline | x | y
+<timeline-inset>: [ auto auto ]^ | [ auto | <lp> ]{2}= | auto^ | <lp>
 <times>: <integer1> | auto
 <transform-function>: matrix( <number># ) | matrix3d( <number># ) | translate( <lp> [ , <lp> ]? ) | translatex( <lp> ) | translatey( <lp> ) | translatez( <length> ) | translate3d( <lp> , <lp> , <length> ) | scale( <factor> [ , <factor> ]? ) | scalex( <factor> ) | scaley( <factor> ) | scalez( <factor> ) | scale3d( <factor> , <factor> , <factor> ) | rotate( <turn> ) | rotatex( <turn> ) | rotatey( <turn> ) | rotatez( <turn> ) | rotate3d( <number> , <number> , <number> , <turn> ) | skew( <turn> [ , <turn> ]? ) | skewx( <turn> ) | skewy( <turn> ) | perspective( [ none | <length+> ] )
 <unit-size>: <length-unit+> | <size-word> | fit-content( <lp+> ) | calc-size() | anchor-size() | stretch( <lp+> )
@@ -90,6 +93,12 @@ anchor-scope timeline-scope trigger-scope: none | all | <dashed>#
 animation-range-end: [ normal | <lp> | <range-name> <100>^ | <range-name> <lp>? ]#
 animation-range-start: [ normal | <lp> | <range-name> <0>^ | <range-name> <lp>? ]#
 animation-range: [ <range-edge>{1,2} ]#
+animation-timeline: [ auto | none | <dashed> | scroll( [ [ nearest^ | root | self ] || <timeline-axis> ]? ) | view( [ <timeline-axis> || <timeline-inset> ]? ) ]#
+scroll-timeline-axis view-timeline-axis: [ block | inline | x | y ]#
+scroll-timeline-name view-timeline-name timeline-trigger-name: [ none | <dashed> ]#
+scroll-timeline: [ [ none | <dashed> ] <timeline-axis>? ]#
+view-timeline-inset: [ [ auto | <lp> ]{1,2}= ]#
+view-timeline: [ [ none | <dashed> ] [ <timeline-axis> || <timeline-inset> ]? ]#
 background-clip: [ <visual-box> | border-area | text ]#
 background-image mask-image: [ none | <image> ]#
 background-origin: <visual-box>#
@@ -139,6 +148,7 @@ direction: ltr | rtl
 display: none | contents | block^ && flow^ "block" | flow^ "block" | inline && flow^ | [ inline && flow-root ]^ "inline-block" | [ inline && flex ]^ "inline-flex" | [ inline && grid ]^ "inline-grid" | [ inline && table ]^ "inline-table" | block^ && [ flow-root | flex | grid | table | list-item ] | block && ruby | [ inline && ruby ]^ "ruby" | block^ && flow^ && list-item | flow^ && list-item | <any>
 dominant-baseline: auto | text-bottom | alphabetic | ideographic | middle | central | mathematical | hanging | text-top | use-script | no-change | reset-size | text-after-edge | text-before-edge
 empty-cells: show | hide
+corner-top-left-shape corner-top-right-shape corner-bottom-right-shape corner-bottom-left-shape corner-start-start-shape corner-start-end-shape corner-end-end-shape corner-end-start-shape: <corner>
 field-sizing: fixed | content
 filter backdrop-filter: none | <filter>+
 flex-basis: auto | content | <size>

@@ -241,7 +241,7 @@ pub(crate) fn assign(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
     if name.starts_with("--") {
         let vars = crate::fast::Vars::with(
             &dst.text.vars,
-            [(name.into(), src.text.vars.get(name).cloned())],
+            [name, &crate::substitute::taint_of(name)].map(|n| (n.into(), src.text.vars.get(n).cloned())),
         );
         dst.text_mut().vars = vars;
     } else if copy(dst, src, name).is_none() {

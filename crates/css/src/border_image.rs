@@ -56,6 +56,14 @@ fn extents(t: &[Token], usual: Extent) -> [Extent; 4] {
 }
 
 impl ComputedStyle {
+    /// The image whose shape lines go around, if it is a float.
+    pub fn shape_image(&self) -> Option<Image> {
+        if self.raw.is_empty() {
+            return None;
+        }
+        crate::properties::image(&mut Cursor::new(self.raw("shape-outside")?, Units::default())).filter(|i| *i != Image::None)
+    }
+
     /// The address of the picture used as the marker of a list item.
     pub fn list_image(&self) -> Option<std::rc::Rc<str>> {
         match crate::properties::image(&mut Cursor::new(self.raw("list-style-image")?, Units::default()))? {

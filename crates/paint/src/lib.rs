@@ -8,14 +8,16 @@ pub mod context2d;
 mod controls;
 mod decor;
 mod effects;
+mod path;
 mod selection;
 mod space;
 mod svg;
 
 pub use bitmap::Bitmap;
 pub use blend::Operator;
-pub use canvas::{Bounds, Canvas, Clip, Matrix, Path, Pixel, Rect};
+pub use canvas::{Bounds, Canvas, Clip, Corners, Matrix, Path, Pixel, Rect};
 pub use effects::filter;
+pub use path::place_on_paths;
 pub use selection::{along_run, part_of, place_in, run_length, run_piece};
 pub use space::{SPACES, space_below, transform_space, Projection, Space};
 pub use svg::{boxes as svg_boxes, foreign_spaces, href, path_lines, render_document as render_svg, render_document_with as render_svg_with, Stroke};
@@ -34,7 +36,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 /// Identifies a shadow: size, blur and radii as bits.
-type ShadowKey = [u32; 11];
+type ShadowKey = [u32; 16];
 
 /// How high the controls of a video are.
 pub const CONTROLS: f32 = 36.0;
@@ -56,7 +58,12 @@ pub struct Resources {
     pub images: HashMap<String, Rc<Bitmap>>,
     /// The controls of videos, by the name of their pictures.
     pub controls: HashMap<String, Controls>,
-    scaled: HashMap<(usize, u32, u32), Rc<Bitmap>>,
+    scaled: HashMap<(usize, u32, u32, bool), Rc<Bitmap>>,
+    /// Parts of images, by their pixels.
+    parts: HashMap<(usize, [u32; 4]), Rc<Bitmap>>,
+    /// Whether what is painted now has a dark colour scheme, which drawings
+    /// can follow.
+    dark: bool,
     glyphs: HashMap<(FaceId, u16, u32, u8), Rc<Mask>>,
     shadows: HashMap<ShadowKey, Rc<Mask>>,
 }
@@ -64,6 +71,7 @@ pub struct Resources {
 impl Resources {
     pub fn add_image(&mut self, url: &str, b: Bitmap) {
         self.scaled.clear();
+        self.parts.clear();
         self.images.insert(url.to_string(), Rc::new(b));
     }
 
@@ -77,6 +85,7 @@ impl Resources {
         self.images.clear();
         self.controls.clear();
         self.scaled.clear();
+        self.parts.clear();
         self.shadows.clear();
     }
 
@@ -84,17 +93,18 @@ impl Resources {
         if (w, h) == (b.width, b.height) {
             return b.clone();
         }
-        let key = (Rc::as_ptr(b) as usize, w, h);
+        let key = (Rc::as_ptr(b) as usize, w, h, false);
         self.scaled.entry(key).or_insert_with(|| Rc::new(b.scaled(w, h))).clone()
     }
 
     /// An image for a tile with the given size, on `w` by `h` pixels. Drawings
     /// are made anew if they fit themselves to it, or would be blurred.
     fn sized(&mut self, b: &Rc<Bitmap>, tile: (f32, f32), w: u32, h: u32) -> Rc<Bitmap> {
-        let Some(v) = b.vector.as_ref().filter(|v| v.width.is_none() || v.height.is_none() || w > b.width) else {
+        let dark = self.dark && b.vector.as_ref().is_some_and(|v| v.has_schemes());
+        let Some(v) = b.vector.as_ref().filter(|v| dark || v.width.is_none() || v.height.is_none() || w > b.width) else {
             return self.scaled(b, w, h);
         };
-        let key = (Rc::as_ptr(b) as usize, w, h);
+        let key = (Rc::as_ptr(b) as usize, w, h, dark);
         if let Some(b) = self.scaled.get(&key) {
             return b.clone();
         }
@@ -103,9 +113,19 @@ impl Resources {
             (w, h, None) => (w.unwrap_or(tile.0), h.unwrap_or(tile.1)),
             _ => tile,
         };
-        let new = Rc::new(svg::redraw(v, size, (w, h)).unwrap_or_else(|| b.scaled(w, h)));
+        let new = Rc::new(svg::redraw(v, size, (w, h), dark).unwrap_or_else(|| b.scaled(w, h)));
         self.scaled.insert(key, new.clone());
         new
+    }
+
+    /// The pixels of an image from `x0, y0` up to `x1, y1`.
+    fn part(&mut self, b: &Rc<Bitmap>, [x0, y0, x1, y1]: [u32; 4]) -> Rc<Bitmap> {
+        let make = || {
+            let rows = (y0..y1).map(|y| (y * b.width) as usize);
+            let pixels = rows.flat_map(|r| b.pixels[r + x0 as usize..r + x1 as usize].iter().copied()).collect();
+            Rc::new(Bitmap { width: x1 - x0, height: y1 - y0, size: ((x1 - x0) as f32, (y1 - y0) as f32), pixels, vector: None })
+        };
+        self.parts.entry((Rc::as_ptr(b) as usize, [x0, y0, x1, y1])).or_insert_with(make).clone()
     }
 }
 
@@ -276,7 +296,6 @@ struct Boxes {
     canvas: Option<Rect>,
 }
 
-type Corners = [(f32, f32); 4];
 
 impl Boxes {
     fn new(f: &Fragment, x: f32, y: f32) -> Self {
@@ -447,15 +466,109 @@ fn without_cuts(f: &Fragment, mut sides: [f32; 4]) -> [f32; 4] {
 /// Corner radii, scaled down when neighbours would overlap.
 fn radii(s: &ComputedStyle, r: &Rect) -> Corners {
     let (w, h) = (r.w(), r.h());
+    if s.appearance == Appearance::Radio {
+        return [(w / 2.0, h / 2.0); 4].into();
+    }
     let out = [0, 1, 2, 3].map(|i| {
         let (x, y) = &s.border_radius[i];
         (x.resolve(w).max(0.0), y.resolve(h).max(0.0))
     });
+    let out = Corners { shape: if s.raw.is_empty() { [1.0; 4] } else { s.corner_shapes() }, ..out.into() };
     effects::fit_corners(out, r)
 }
 
 fn inner_radii(outer: Corners, s: &ComputedStyle) -> Corners {
     shrink_radii(outer, [s.border(TOP), s.border(RIGHT), s.border(BOTTOM), s.border(LEFT)])
+}
+
+/// The shape in `shape-outside` as polygons, measured from the corner of the
+/// border box. `None` if the margin box counts.
+pub fn float_shape(f: &Fragment, res: &Resources) -> Option<Vec<Vec<(f32, f32)>>> {
+    let s = &f.style;
+    let boxes = Boxes::new(f, 0.0, 0.0);
+    let b = &boxes.border;
+    if let Some(image) = s.shape_image() {
+        let threshold = match s.raw("shape-image-threshold").and_then(|v| v.first()) {
+            Some(rustium_css::tokenizer::Token::Number(n)) => n.clamp(0.0, 1.0),
+            Some(rustium_css::tokenizer::Token::Percentage(n)) => (n / 100.0).clamp(0.0, 1.0),
+            _ => 0.0,
+        };
+        let c = &boxes.content;
+        let (w, h) = (c.w().ceil().min(4096.0) as u32, c.h().ceil().min(4096.0) as u32);
+        if w == 0 || h == 0 {
+            return Some(Vec::new());
+        }
+        let bitmap = match &image {
+            Image::Url(u) => {
+                let b = res.images.get(&**u)?;
+                let drawn = b.vector.as_ref().and_then(|v| svg::redraw(v, (c.w(), c.h()), (w, h), false));
+                Some(drawn.unwrap_or_else(|| b.scaled(w, h)))
+            }
+            _ => None,
+        };
+        let local = Rect::new(0.0, 0.0, c.w(), c.h());
+        let paint = if let Image::Gradient(g) = &image { gradient_paint(g, &local, s.text.color, &Matrix::IDENTITY) } else { None };
+        let seen = |x: u32, y: u32| {
+            let p = match (&bitmap, &paint) {
+                (Some(b), _) => b.pixels[(y * w + x) as usize],
+                (_, Some(p)) => p.at(x as f32 + 0.5, y as f32 + 0.5),
+                _ => [0; 4],
+            };
+            p[3] as f32 > threshold * 255.0
+        };
+        // Rows that are alike make one rectangle.
+        let mut rows: Vec<(u32, u32, u32, u32)> = Vec::new();
+        for y in 0..h {
+            let Some(from) = (0..w).find(|&x| seen(x, y)) else { continue };
+            let to = (0..w).rev().find(|&x| seen(x, y)).unwrap_or(from) + 1;
+            match rows.last_mut() {
+                Some(r) if r.3 == y && (r.0, r.1) == (from, to) => r.3 = y + 1,
+                _ => rows.push((from, to, y, y + 1)),
+            }
+        }
+        let place = |(x0, x1, y0, y1): (u32, u32, u32, u32)| {
+            let ([x0, x1], [y0, y1]) = ([x0, x1].map(|x| c.x0 + x as f32), [y0, y1].map(|y| c.y0 + y as f32));
+            vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        };
+        return Some(rows.into_iter().map(place).collect());
+    }
+    let (shape, half) = rustium_css::effects::float_area(s.raw("shape-outside")?)?;
+    let m = f.margin;
+    let area = match shape.area {
+        _ if half => {
+            let e = [0, 1, 2, 3].map(|i| s.border(i) / 2.0);
+            b.inset(e[TOP], e[RIGHT], e[BOTTOM], e[LEFT])
+        }
+        RefBox::Margin => b.inset(-m[TOP], -m[RIGHT], -m[BOTTOM], -m[LEFT]),
+        RefBox::Border | RefBox::Stroke | RefBox::View => *b,
+        RefBox::Padding => boxes.padding,
+        RefBox::Content | RefBox::Fill => boxes.content,
+    };
+    let path = match &shape.shape {
+        Some(shape) => effects::shape_path(shape, &area),
+        None => {
+            let corners = radii(s, b);
+            let edges = [area.y0 - b.y0, b.x1 - area.x1, b.y1 - area.y1, area.x0 - b.x0];
+            // Small radii grow less than the margin, so that corners that are
+            // almost square stay so.
+            let grown = |r: (f32, f32), h: usize, v: usize| {
+                let one = |r: f32, m: f32| {
+                    let k = if m > 0.0 && r < m { 1.0 + (r / m - 1.0).powi(3) } else { 1.0 };
+                    r + m * k
+                };
+                (one(r.0, -edges[h]).max(0.0), one(r.1, -edges[v]).max(0.0))
+            };
+            let radii = if shape.area == RefBox::Margin {
+                let c = &corners.radii;
+                let grown = [grown(c[0], LEFT, TOP), grown(c[1], RIGHT, TOP), grown(c[2], RIGHT, BOTTOM), grown(c[3], LEFT, BOTTOM)];
+                Corners { radii: grown, ..corners }
+            } else {
+                shrink_radii(corners, edges)
+            };
+            Path::rounded(&area, radii)
+        }
+    };
+    Some(path.polygons)
 }
 
 /// Whether what is in a box can be moved. The text of an input can, although
@@ -506,18 +619,19 @@ fn clip_area(f: &Fragment, x: f32, y: f32) -> Option<(Rect, Corners)> {
 /// distance is negative; sharp corners stay sharp.
 fn grow_radii(outer: Corners, b: [f32; 4]) -> Corners {
     let to = shrink_radii(outer, b);
-    [0, 1, 2, 3].map(|i| if outer[i].0 > 0.0 && outer[i].1 > 0.0 { to[i] } else { (0.0, 0.0) })
+    Corners { radii: [0, 1, 2, 3].map(|i| if outer[i].0 > 0.0 && outer[i].1 > 0.0 { to[i] } else { (0.0, 0.0) }), ..to }
 }
 
 /// Corner radii after moving each edge inwards.
 fn shrink_radii(outer: Corners, b: [f32; 4]) -> Corners {
     let shrink = |r: (f32, f32), h: usize, v: usize| ((r.0 - b[h]).max(0.0), (r.1 - b[v]).max(0.0));
-    [
+    let radii = [
         shrink(outer[0], LEFT, TOP),
         shrink(outer[1], RIGHT, TOP),
         shrink(outer[2], RIGHT, BOTTOM),
         shrink(outer[3], LEFT, BOTTOM),
-    ]
+    ];
+    outer.moved(b, radii)
 }
 
 /// Whether what does not fit in a box sticks out to the left, and at the top.
@@ -643,7 +757,7 @@ pub fn scroll_area(f: &Fragment) -> Rect {
 pub fn scroll_range(f: &Fragment) -> Rect {
     let (p, all) = (padding_box(f, 0.0, 0.0), scroll_area(f));
     let mut r = Rect { x0: all.x0 - p.x0, y0: all.y0 - p.y0, x1: all.x1 - p.x1, y1: all.y1 - p.y1 };
-    let field = is_scrolled(&f.style);
+    let field = is_scrolled(&f.style) && !f.style.is_scroll_container();
     let still = |o| o == Overflow::Visible || o == Overflow::Clip && !field;
     if still(f.style.overflow_x) {
         (r.x0, r.x1) = (0.0, 0.0);
@@ -704,7 +818,7 @@ impl<'a> Painter<'a> {
     fn paint_canvas(&mut self, root: &Fragment, x: f32, y: f32, cx: &Context) {
         let mut boxes = Boxes::new(root, x, y);
         boxes.canvas = Some(self.viewport_rect(cx));
-        self.paint_background(root, &boxes, &[(0.0, 0.0); 4], (x, y), cx);
+        self.paint_background(root, &boxes, &Corners::default(), (x, y), cx);
     }
 
     /// Records a hit if the probed point is inside.
@@ -723,7 +837,7 @@ impl<'a> Painter<'a> {
     /// Whether the probed point is not cut off by round corners.
     fn in_corners(&self, s: &ComputedStyle, r: &Rect, cx: &Context) -> bool {
         let corners = radii(s, r);
-        if corners.iter().all(|c| c.0 <= 0.0 || c.1 <= 0.0) {
+        if corners.is_square() {
             return true;
         }
         let Target::Probe(x, y, _) = self.target else { return true };
@@ -868,7 +982,7 @@ impl<'a> Painter<'a> {
                     let edges = [area.y0 - b.y0, b.x1 - area.x1, b.y1 - area.y1, area.x0 - b.x0];
                     let corners = radii(s, b);
                     let grown = shrink_radii(corners, edges);
-                    Path::rounded(&area, &[0, 1, 2, 3].map(|i| if corners[i].0 > 0.0 { grown[i] } else { (0.0, 0.0) }))
+                    Path::rounded(&area, Corners { radii: [0, 1, 2, 3].map(|i| if corners[i].0 > 0.0 { grown[i] } else { (0.0, 0.0) }), ..grown })
                 }
             };
             if let Target::Probe(px, py, _) = &self.target {
@@ -1034,7 +1148,7 @@ impl<'a> Painter<'a> {
         };
         let (dx, dy) = self.scene.scroll.elements.get(&node).copied().unwrap_or_default();
         if let Target::Probe(px, py, hit) = &mut self.target {
-            if (scrolls(s.overflow_x) || scrolls(s.overflow_y)) && cx.clip.contains(*px, *py) {
+            if s.is_scroll_container() && cx.clip.contains(*px, *py) {
                 let mut range = scroll_range(f);
                 if !scrolls(s.overflow_x) {
                     (range.x0, range.x1) = (0.0, 0.0);
@@ -1263,7 +1377,7 @@ impl<'a> Painter<'a> {
             let o = s.outline_offset;
             let inner = r.inset(-o, -o, -o, -o);
             let outer = inner.inset(-w, -w, -w, -w);
-            let grow = |by: f32| corners.map(|c| if c.0 > 0.0 { (c.0 + by, c.1 + by) } else { c });
+            let grow = |by: f32| corners.moved([-by; 4], corners.map(|c| if c.0 > 0.0 { ((c.0 + by).max(0.0), (c.1 + by).max(0.0)) } else { c }));
             if let Some(style) = s.outline_style.filter(|k| *k != BorderStyle::Solid) {
                 let mut like = (**s).clone();
                 like.border_style = [style; 4];
@@ -1377,7 +1491,7 @@ impl<'a> Painter<'a> {
             return;
         }
         let (area, corners) = boxes.clip(clip, corners, s);
-        if corners.iter().all(|c| c.0 <= 0.0 || c.1 <= 0.0) {
+        if corners.is_square() {
             self.fill_rect(&area, color, cx);
         } else {
             self.fill_path(&Path::rounded(&area, &corners), &premultiply(color), cx);
@@ -1439,6 +1553,7 @@ impl<'a> Painter<'a> {
         };
         let origin = origin.inset(-boxes.beside[TOP], -boxes.beside[RIGHT], -boxes.beside[BOTTOM], -boxes.beside[LEFT]);
         let natural = bitmap.as_ref().map_or((None, None, None), |b| b.natural());
+        let natural = (natural.0.map(|w| w * s.zoom), natural.1.map(|h| h * s.zoom), natural.2);
         let size = layers.size.get(i % layers.size.len().max(1));
         let (mut w, mut h) = background_size(size, natural, &origin);
         if !(w > 0.0 && h > 0.0) {
@@ -1530,6 +1645,7 @@ impl<'a> Painter<'a> {
         cx: &Context,
     ) {
         let (current, crisp) = (s.text.color, is_crisp(s));
+        self.res.dark = s.text.dark;
         let mut dest = *area;
         if gaps.0.is_none() {
             (dest.x0, dest.x1) = (dest.x0.max(tile.x0), dest.x1.min(tile.x1));
@@ -1609,7 +1725,7 @@ impl<'a> Painter<'a> {
         if color.a == 0 || shape.is_empty() {
             return;
         }
-        let corners2 = corners.map(|c| if c.0 > 0.0 { ((c.0 + grow).max(0.0), (c.1 + grow).max(0.0)) } else { c });
+        let corners2 = corners.moved([-grow; 4], corners.map(|c| if c.0 > 0.0 { ((c.0 + grow).max(0.0), (c.1 + grow).max(0.0)) } else { c }));
         // Shadows are not drawn underneath the box itself.
         let outside = {
             let reach = b.blur * 2.0 + grow.abs() + b.x.abs().max(b.y.abs()) + 10.0;
@@ -1631,8 +1747,9 @@ impl<'a> Painter<'a> {
             }
             return;
         }
-        let mut key = [0u32; 11];
+        let mut key = [0u32; 16];
         let parts = [shape.w() * k, shape.h() * k, sigma].into_iter().chain(corners2.iter().flat_map(|c| [c.0 * k, c.1 * k]));
+        let parts = parts.chain(corners2.shape).chain([if corners2.is_usual() { 0.0 } else { grow }]);
         for (slot, v) in key.iter_mut().zip(parts) {
             *slot = v.to_bits();
         }
@@ -1655,7 +1772,7 @@ impl<'a> Painter<'a> {
         let reach = b.blur * 2.0 + 10.0 + b.x.abs().max(b.y.abs());
         let g = b.spread;
         let hole = Rect::new(r.x0 + b.x, r.y0 + b.y, r.w(), r.h()).inset(g, g, g, g);
-        let shrunk = corners.map(|c| ((c.0 - g).max(0.0), (c.1 - g).max(0.0)));
+        let shrunk = corners.moved([g; 4], corners.map(|c| ((c.0 - g).max(0.0), (c.1 - g).max(0.0))));
         let mut frame = Path::rect(&r.inset(-reach, -reach, -reach, -reach));
         if !hole.is_empty() {
             frame = frame.minus(Path::rounded(&hole, &shrunk));
@@ -1698,7 +1815,15 @@ impl<'a> Painter<'a> {
             Extent::Auto => 0.0,
         });
         let area = r.inset(-out[TOP], -out[RIGHT], -out[BOTTOM], -out[LEFT]);
-        let (iw, ih) = bitmap.as_ref().map_or((area.w(), area.h()), |b| b.size);
+        let (iw, ih) = match bitmap.as_ref().map(|b| b.natural()) {
+            Some((Some(w), Some(h), _)) => (w, h),
+            // What a drawing does not say comes from the area.
+            Some((w, h, None)) => (w.unwrap_or(area.w()), h.unwrap_or(area.h())),
+            Some((Some(w), _, Some(r))) => (w, w / r),
+            Some((_, Some(h), Some(r))) => (h * r, h),
+            Some((_, _, Some(r))) => (area.w().min(area.h() * r), area.h().min(area.w() / r)),
+            None => (area.w(), area.h()),
+        };
         let along = |i: usize, w: f32, h: f32| if i % 2 == 0 { h } else { w };
         let slice = [0, 1, 2, 3].map(|i| {
             let len = along(i, iw, ih);
@@ -1718,9 +1843,9 @@ impl<'a> Painter<'a> {
         let k = fit(area.w(), w[LEFT], w[RIGHT]).min(fit(area.h(), w[TOP], w[BOTTOM]));
         w.iter_mut().for_each(|v| *v *= k);
 
-        // The lines that cut the image and the area into nine parts.
-        let sx = [0.0, slice[LEFT], (iw - slice[RIGHT]).max(slice[LEFT]), iw];
-        let sy = [0.0, slice[TOP], (ih - slice[BOTTOM]).max(slice[TOP]), ih];
+        // The nine parts of the image, which can overlap, and of the area.
+        let sx = [(0.0, slice[LEFT]), (slice[LEFT], iw - slice[RIGHT]), (iw - slice[RIGHT], iw)];
+        let sy = [(0.0, slice[TOP]), (slice[TOP], ih - slice[BOTTOM]), (ih - slice[BOTTOM], ih)];
         let dx = [area.x0, area.x0 + w[LEFT], area.x1 - w[RIGHT], area.x1];
         let dy = [area.y0, area.y0 + w[TOP], area.y1 - w[BOTTOM], area.y1];
         // Start and length of each copy along one direction.
@@ -1751,7 +1876,7 @@ impl<'a> Painter<'a> {
         let ratio = |to: f32, from: f32| if from > 0.0 && to > 0.0 { to / from } else { 0.0 };
         for row in 0..3 {
             for col in 0..3 {
-                let (sw, sh) = (sx[col + 1] - sx[col], sy[row + 1] - sy[row]);
+                let (sw, sh) = (sx[col].1 - sx[col].0, sy[row].1 - sy[row].0);
                 let part = Rect::new(dx[col], dy[row], dx[col + 1] - dx[col], dy[row + 1] - dy[row]);
                 let middle = (row, col) == (1, 1);
                 if part.is_empty() || sw <= 0.0 || sh <= 0.0 || (middle && !b.fill) {
@@ -1772,14 +1897,29 @@ impl<'a> Painter<'a> {
                 };
                 let across = copies(part.x0, part.w(), wide, if col == 1 { b.repeat.0 } else { Fill::Stretch });
                 let down = copies(part.y0, part.h(), high, if row == 1 { b.repeat.1 } else { Fill::Stretch });
+                // Only the pixels of the slice: those beside it must not
+                // shine through where it is made larger.
+                let mut from = [0.0, 0.0, iw, ih];
+                let mut pixels = bitmap.clone();
+                if let Some(b) = bitmap.as_ref().filter(|b| b.vector.is_none() && b.width > 0 && b.height > 0) {
+                    let (px, py) = (b.width as f32 / iw, b.height as f32 / ih);
+                    let cut = |(a, z): (f32, f32), k: f32, n: u32| {
+                        let a = ((a * k + 0.01).floor() as u32).min(n - 1);
+                        (a, ((z * k - 0.01).ceil() as u32).clamp(a + 1, n))
+                    };
+                    let ((x0, x1), (y0, y1)) = (cut(sx[col], px, b.width), cut(sy[row], py, b.height));
+                    from = [x0 as f32 / px, y0 as f32 / py, x1 as f32 / px, y1 as f32 / py];
+                    pixels = Some(self.res.part(b, [x0, y0, x1, y1]));
+                }
                 for &(y, h) in &down {
                     for &(x, w) in &across {
                         // The whole image, placed so that its slice is here.
                         let (kx, ky) = (w / sw, h / sh);
-                        let whole = Rect::new(x - sx[col] * kx, y - sy[row] * ky, iw * kx, ih * ky);
+                        let at = (x + (from[0] - sx[col].0) * kx, y + (from[1] - sy[row].0) * ky);
+                        let whole = Rect::new(at.0, at.1, (from[2] - from[0]) * kx, (from[3] - from[1]) * ky);
                         let piece = Rect::new(x, y, w, h).intersect(&part);
                         if !piece.is_empty() {
-                            self.paint_tiles(&b.source, bitmap.clone(), &whole, (None, None), &piece, s, cx);
+                            self.paint_tiles(&b.source, pixels.clone(), &whole, (None, None), &piece, s, cx);
                         }
                     }
                 }
@@ -1811,7 +1951,7 @@ impl<'a> Painter<'a> {
             cut.clip = cut.clip.intersect_path(&Path::rect(&around).minus(Path::rect(&hole.intersect(&around))), &cx.m);
         }
         let cx = &cut;
-        let square = corners.iter().all(|c| c.0 <= 0.0 || c.1 <= 0.0);
+        let square = corners.is_square();
         let colors = [0, 1, 2, 3].map(|i| s.border_color(i));
         let styles = s.border_style;
         let shown = (0..4).find(|&i| w[i] > 0.0).unwrap_or(0);
@@ -1973,6 +2113,7 @@ impl<'a> Painter<'a> {
             Replaced::Image { url, .. } => {
                 let Some(b) = self.res.images.get(&**url).cloned() else { return };
                 let dest = object_rect(s, &content, b.natural());
+                self.res.dark = s.text.dark;
                 let paint = self.image_paint(&b, &dest, (false, false), is_crisp(s), &cx);
                 let area = dest.intersect(&room);
                 if let (Some(p), Target::Canvas(c)) = (paint, &mut self.target) {

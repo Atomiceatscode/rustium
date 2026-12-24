@@ -395,6 +395,15 @@ pub struct Core {
     font_units: bool,
     pub(crate) stylist: Option<Stylist>,
     pub(crate) styles: StyleTree,
+    /// The styles for layout, if there is any `zoom`.
+    pub(crate) zoomed: Option<StyleTree>,
+    /// How things were scrolled when timelines were looked at, and which
+    /// layout there was.
+    /// The layout with which style sheets got their timelines.
+    guided_by: u64,
+    /// Where elements were scrolled to that cannot be scrolled now.
+    still: HashMap<NodeId, (f32, f32)>,
+    pub(crate) sampled: Option<((f32, f32), HashMap<NodeId, (f32, f32)>, u64)>,
     /// The styles before the last change, if they depend on the layout.
     pub(crate) styles_before: StyleTree,
     pub(crate) layout: Option<Fragment>,
@@ -410,7 +419,7 @@ pub struct Core {
     pub(crate) placed: Vec<rustium_layout::Placed>,
     page_bars: [f32; 2],
     /// The boxes of shapes in SVG images, for one generation of the layout.
-    shapes: Option<(u64, HashMap<NodeId, HashMap<NodeId, Rect>>)>,
+    pub(crate) shapes: Option<(u64, HashMap<NodeId, HashMap<NodeId, Rect>>)>,
     /// What is scrolling bit by bit.
     pub(crate) glides: crate::glide::Glides,
     /// A frame that must not have scroll bars.
@@ -428,7 +437,7 @@ pub struct Core {
     pub(crate) pointed: bool,
     pub(crate) target: Option<NodeId>,
     /// Scroll to the URL's fragment once the page has a layout.
-    seek_fragment: bool,
+    pub(crate) seek_fragment: bool,
     /// Requests to the browser that it has not seen yet.
     pub actions: Vec<Action>,
     pub(crate) tasks: VecDeque<Task>,
@@ -543,6 +552,10 @@ impl Core {
             font_units: false,
             stylist: None,
             styles: StyleTree::default(),
+            zoomed: None,
+            sampled: None,
+            still: HashMap::new(),
+            guided_by: 0,
             styles_before: StyleTree::default(),
             layout: None,
             dirty: Dirty::Sheets,
@@ -1059,6 +1072,8 @@ impl Core {
                     Some(Image::Url(u)) => Some(u),
                     _ => None,
                 };
+                let shape = s.shape_image().and_then(|i| if let Image::Url(u) = i { Some(u) } else { None });
+                urls.extend(shape.filter(|u| !self.images.contains_key(&**u)));
                 let marker = Some(s).filter(|s| s.display == rustium_css::style::Display::ListItem).and_then(|s| s.list_image());
                 urls.extend(marker.filter(|u| !self.images.contains_key(&**u)));
                 urls.extend(border.filter(|u| !self.images.contains_key(&**u)));
@@ -1466,6 +1481,14 @@ impl Core {
 
     /// Brings styles and layout up to date.
     pub fn update(&mut self) {
+        self.update_once();
+        // Timelines go by the layout, and styles by them.
+        if (self.motion.unguided || !self.motion.guided.is_empty() && self.guided_by != self.generation) && self.guide() {
+            self.update_once();
+        }
+        self.guided_by = self.generation;
+    }
+    fn update_once(&mut self) {
         if self.dirty < Dirty::Some && !self.motion.moved.is_empty() {
             self.restyle();
         }
@@ -1482,6 +1505,7 @@ impl Core {
         self.bars.size = size;
         self.bars.scrolls.clone_from(&self.scroll.elements);
         self.bars.page_scroll = self.scroll.page;
+        let anchors = self.drop_anchors();
         // Styles can depend on the sizes of containers, and those on styles.
         for _ in 0..12 {
             self.lay_out(&mut fonts, size, w, h);
@@ -1510,6 +1534,7 @@ impl Core {
                 None => self.scroll_to_fragment(),
             }
         }
+        self.weigh_anchors(anchors);
         self.clamp_scroll();
         self.clamp_elements();
         self.stick();
@@ -1519,6 +1544,19 @@ impl Core {
 
     /// What is in a box may have got smaller since it was scrolled.
     fn clamp_elements(&mut self) {
+        // What does not scroll any more may do so again.
+        let scrolls = |n: &NodeId| self.styles.get(*n).is_some_and(|s| s.is_scroll_container() || s.own_look == rustium_css::style::Appearance::TextField);
+        let still: Vec<NodeId> = self.scroll.elements.iter().filter(|(n, at)| **at != (0.0, 0.0) && !scrolls(n) && self.styles.get(**n).is_some()).map(|e| *e.0).collect();
+        let back: Vec<NodeId> = self.still.keys().filter(|n| scrolls(n)).copied().collect();
+        for n in still {
+            self.still.extend(self.scroll.elements.insert(n, (0.0, 0.0)).map(|at| (n, at)));
+        }
+        for n in back {
+            let at = self.still.remove(&n).unwrap_or_default();
+            if self.scroll.elements.get(&n).is_none_or(|s| *s == (0.0, 0.0)) {
+                self.scroll.elements.insert(n, at);
+            }
+        }
         fn visit(f: &Fragment, all: &HashMap<NodeId, (f32, f32)>, out: &mut Vec<(NodeId, (f32, f32))>) {
             if let Some((n, old)) = f.node.filter(|_| !f.style.skipped).and_then(|n| Some((n, *all.get(&n)?))) {
                 if matches!(f.kind, FragmentKind::Box) {
@@ -1569,10 +1607,15 @@ impl Core {
         self.stylist.as_ref().is_some_and(|s| s.containers.follow_layout())
     }
 
+    /// How much larger an element is shown than its styles say, by `zoom`.
+    pub(crate) fn zoom_of(&self, n: NodeId) -> f32 {
+        if self.zoomed.is_some() { self.styles.zoom_of(&self.doc, n) } else { 1.0 }
+    }
+
     /// Brings styles up to date, for which the layout may be needed.
     pub(crate) fn settle_styles(&mut self) {
         self.restyle();
-        if self.follows_layout() {
+        if self.follows_layout() || self.motion.unguided {
             self.update();
         }
     }
@@ -1587,7 +1630,7 @@ impl Core {
             if let Some(n) = f.node.filter(|&n| matches!(f.kind, FragmentKind::Box | FragmentKind::Replaced(_)) && all.is_container(n)) {
                 let s = &f.style;
                 let (h, v) = (s.border(LEFT) + s.border(RIGHT) + f.padding[LEFT] + f.padding[RIGHT] + f.bars[LEFT] + f.bars[RIGHT], s.border(TOP) + s.border(BOTTOM) + f.padding[TOP] + f.padding[BOTTOM] + f.bars[TOP] + f.bars[BOTTOM]);
-                out.entry(n).or_insert(((f.w - h).max(0.0), (f.h - v).max(0.0)));
+                out.entry(n).or_insert(((f.w - h).max(0.0) / s.zoom, (f.h - v).max(0.0) / s.zoom));
             }
             f.children.iter().chain(f.foreign.iter()).for_each(|c| visit(c, all, out));
         }
@@ -1611,10 +1654,22 @@ impl Core {
 
     /// Lays out the page, with the scroll bars that it needs.
     fn lay_out(&mut self, fonts: &mut FontContext, size: f32, w: f32, h: f32) {
+        self.zoomed = self.styles.zoomed(&self.doc);
         for pass in 0..5 {
             let images = |u: &str| self.res.images.get(u).map(|b| b.size);
+            let shapes = |f: &rustium_layout::Fragment| {
+                // Images of other sites must not be measured.
+                match f.style.shape_image() {
+                    Some(Image::Url(u)) if self.images.get(&*u).is_some_and(|i| !i.clean) => None,
+                    _ => rustium_paint::float_shape(f, &self.res),
+                }
+            };
             let (pw, ph) = ((w - self.page_bars[0]).max(0.0), (h - self.page_bars[1]).max(0.0));
-            self.layout = layout_document(&self.doc, &self.styles, fonts, &images, &self.bars, &mut self.placed, pw, ph);
+            let styles = self.zoomed.as_ref().unwrap_or(&self.styles);
+            self.layout = layout_document(&self.doc, styles, fonts, &images, &shapes, &self.bars, &mut self.placed, pw, ph);
+            if let Some(l) = &mut self.layout {
+                rustium_paint::place_on_paths(l, (&self.doc, self.zoomed.as_ref().unwrap_or(&self.styles)));
+            }
             if size == 0.0 {
                 self.page_bars = [0.0; 2];
                 break;
@@ -1734,7 +1789,7 @@ impl Core {
     }
 
     fn scene<'a>(&'a self, layout: &'a Fragment) -> Scene<'a> {
-        Scene { doc: &self.doc, page: layout, styles: &self.styles, scroll: &self.scroll, scale: self.viewport.scale, selection: HashMap::new() }
+        Scene { doc: &self.doc, page: layout, styles: self.zoomed.as_ref().unwrap_or(&self.styles), scroll: &self.scroll, scale: self.viewport.scale, selection: HashMap::new() }
     }
 
     /// Whether an image could not be loaded.
@@ -1845,7 +1900,7 @@ impl Core {
             let whole = Rect::new(x, y, f.w, f.h);
             let seen = self.rects().get(&outer).copied()?;
             let mut res = std::mem::take(&mut self.res);
-            let l = rustium_paint::svg_boxes(&self.doc, &self.styles, outer, &content, &mut self.env.fonts.borrow_mut(), &mut res);
+            let l = rustium_paint::svg_boxes(&self.doc, self.zoomed.as_ref().unwrap_or(&self.styles), outer, &content, &mut self.env.fonts.borrow_mut(), &mut res);
             self.res = res;
             // The image may be scaled and moved as a whole.
             let (sx, sy) = (seen.w() / whole.w().max(1e-6), seen.h() / whole.h().max(1e-6));
@@ -2063,7 +2118,7 @@ impl Core {
         }
         let mut found = HashMap::new();
         if let Some(l) = &self.layout {
-            visit((&self.doc, &self.styles), &l.children, (0.0, 0.0), &Space::IDENTITY, self.scroll.page, &self.scroll.elements, &mut found);
+            visit((&self.doc, self.zoomed.as_ref().unwrap_or(&self.styles)), &l.children, (0.0, 0.0), &Space::IDENTITY, self.scroll.page, &self.scroll.elements, &mut found);
         }
         // Blocks inside an inline element belong to its area, along with the
         // rest of the line they interrupt.

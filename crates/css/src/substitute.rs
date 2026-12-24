@@ -162,7 +162,7 @@ fn strip(mut t: Vec<Token>) -> (Vec<Token>, bool) {
     let (from, len) = (t.iter().take_while(|t| **t == Token::Whitespace).count(), trim(&t).len());
     (if len == t.len() { t } else { t[from..from + len].to_vec() }, marked)
 }
-fn marked(v: Vec<Token>) -> Vec<Token> {
+pub(crate) fn marked(v: Vec<Token>) -> Vec<Token> {
     let mut out = Vec::with_capacity(v.len() + 2);
     out.push(Token::Ident(OPEN.into()));
     out.extend(v);
@@ -171,7 +171,7 @@ fn marked(v: Vec<Token>) -> Vec<Token> {
 }
 
 /// What the taint of a custom property is stored as.
-fn taint_of(name: &str) -> String {
+pub(crate) fn taint_of(name: &str) -> String {
     format!("\u{1}{name}")
 }
 
@@ -211,6 +211,69 @@ pub(crate) struct Substitution<'a> {
     known: RefCell<HashMap<String, Value>>,
     /// How much was looked up. Circles could go on for long.
     steps: std::cell::Cell<u32>,
+}
+
+/// The custom properties in a circle with the property that has `value`.
+/// Values of some type are computed, for which they need what `depends` says
+/// of their units.
+pub(crate) fn circle<'a>(
+    value: &'a [Token],
+    own: &HashMap<&'a str, &'a [Token]>,
+    around: &Vars,
+    registry: &Registry,
+    depends: &dyn Fn(&str) -> bool,
+) -> Vec<&'a str> {
+    if registry.is_empty() {
+        return Vec::new();
+    }
+    struct Walk<'a, 'b> {
+        own: &'b HashMap<&'a str, &'a [Token]>,
+        around: &'b Vars,
+        registry: &'b Registry,
+        depends: &'b dyn Fn(&str) -> bool,
+        path: Vec<&'a str>,
+        /// Whether the value has such a unit, and whether it is in the circle.
+        seen: HashMap<&'a str, (bool, bool)>,
+    }
+    impl<'a> Walk<'a, '_> {
+        fn tokens(&mut self, t: &'a [Token]) -> (bool, bool) {
+            let mut r = (false, false);
+            for t in t {
+                match t {
+                    Token::Dimension(_, u) => r.0 |= (self.depends)(&u.to_ascii_lowercase()),
+                    Token::Ident(n) if n.starts_with("--") => {
+                        let (unit, circular) = self.property(n);
+                        r = (r.0 | unit, r.1 | circular);
+                    }
+                    _ => {}
+                }
+            }
+            r
+        }
+        fn property(&mut self, name: &'a str) -> (bool, bool) {
+            if let Some(r) = self.seen.get(name) {
+                return *r;
+            }
+            let Some(t) = self.own.get(name).copied() else {
+                let unit = |t: &Token| matches!(t, Token::Dimension(_, u) if (self.depends)(&u.to_ascii_lowercase()));
+                return (self.around.get(name).is_some_and(|v| v.iter().any(unit)), false);
+            };
+            if self.path.contains(&name) || self.path.len() > 100 {
+                return (false, false);
+            }
+            self.path.push(name);
+            let (unit, below) = self.tokens(t);
+            self.path.pop();
+            let typed = self.registry.is_typed(name);
+            // What is computed has no such units any more.
+            let r = (unit && !typed, below || unit && typed);
+            self.seen.insert(name, r);
+            r
+        }
+    }
+    let mut w = Walk { own, around, registry, depends, path: Vec::new(), seen: HashMap::new() };
+    w.tokens(value);
+    w.seen.into_iter().filter(|s| s.1 .1).map(|s| s.0).collect()
 }
 
 impl<'a> Substitution<'a> {
@@ -303,7 +366,7 @@ impl<'a> Substitution<'a> {
                 Some(v) => Some((v.to_vec(), marked)),
                 None => self.unset(name),
             },
-            None if self.registry.has(name) => self.unset(name),
+            None if self.registry.is_typed(name) => self.unset(name),
             r => r,
         };
         // The others in a circle have to find it too.

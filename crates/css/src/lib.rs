@@ -31,8 +31,10 @@ pub mod selector;
 pub mod style;
 pub mod tokenizer;
 pub mod values;
+pub mod timeline;
+mod zoom;
 
-pub use cascade::{Animator, Change, KeyframeList, StyleTree, Stylist};
+pub use cascade::{Animator, Change, FrameAt, KeyframeList, StyleTree, Stylist};
 pub use instances::{href, Instance};
 pub use media::Viewport;
 pub use parser::Stylesheet;

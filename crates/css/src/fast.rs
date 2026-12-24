@@ -225,6 +225,14 @@ impl Vars {
         }
         None
     }
+    /// The names of those that have a value, sorted.
+    pub fn names(&self) -> Vec<Rc<str>> {
+        let mut all: Vec<Rc<str>> = std::iter::successors(Some(self), |v| v.parent.as_deref()).flat_map(|v| v.own.keys().cloned()).collect();
+        all.sort();
+        all.dedup();
+        all.retain(|n| n.starts_with("--") && self.get(n).is_some());
+        all
+    }
     /// Those of `parent` with some that are different or gone. The same
     /// changes give the same object as long as it is in use, so that styles
     /// can be compared quickly.

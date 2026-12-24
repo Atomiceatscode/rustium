@@ -134,6 +134,184 @@ impl Bounds {
     }
 }
 
+/// The corners of a box: their radii, horizontal and vertical, from the top
+/// left one clockwise.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Corners {
+    pub radii: [(f32, f32); 4],
+    /// The kinds of curves; 1 is round. See `rustium_css::effects::corner_shape`.
+    pub shape: [f32; 4],
+    /// The radii of the box that this one is made from, and how far each edge
+    /// was moved inwards, from the top one clockwise.
+    pub from: [(f32, f32); 4],
+    pub moved: [f32; 4],
+}
+
+impl Default for Corners {
+    fn default() -> Self {
+        [(0.0, 0.0); 4].into()
+    }
+}
+impl From<[(f32, f32); 4]> for Corners {
+    fn from(radii: [(f32, f32); 4]) -> Self {
+        Corners { radii, shape: [1.0; 4], from: radii, moved: [0.0; 4] }
+    }
+}
+impl From<&[(f32, f32); 4]> for Corners {
+    fn from(radii: &[(f32, f32); 4]) -> Self {
+        (*radii).into()
+    }
+}
+impl From<&Corners> for Corners {
+    fn from(c: &Corners) -> Self {
+        *c
+    }
+}
+impl std::ops::Deref for Corners {
+    type Target = [(f32, f32); 4];
+    fn deref(&self) -> &Self::Target {
+        &self.radii
+    }
+}
+
+impl Corners {
+    /// Whether they are all round, or not there.
+    pub fn is_usual(&self) -> bool {
+        (0..4).all(|i| self.shape[i] == 1.0 || self.from[i].0 <= 0.0 || self.from[i].1 <= 0.0)
+    }
+    /// Whether the box is just a rectangle.
+    pub fn is_square(&self) -> bool {
+        let none = |l: &[(f32, f32); 4]| l.iter().all(|r| r.0 <= 0.0 || r.1 <= 0.0);
+        none(&self.radii) && (self.is_usual() || none(&self.from))
+    }
+    /// The same with other radii, for edges that were moved.
+    pub fn moved(&self, by: [f32; 4], radii: [(f32, f32); 4]) -> Corners {
+        Corners { radii, moved: std::array::from_fn(|i| self.moved[i] + by[i]), ..*self }
+    }
+
+    /// What a corner cuts off: a line from the vertical edge to the
+    /// horizontal one, as distances from the corner. Empty if nothing is.
+    fn line(&self, i: usize) -> Vec<(f32, f32)> {
+        let ((rx, ry), k) = (self.from[i], self.shape[i]);
+        if rx <= 0.0 || ry <= 0.0 || k >= 10.0 {
+            return Vec::new();
+        }
+        let a = self.moved[if i == 0 || i == 3 { 3 } else { 1 }];
+        let b = self.moved[if i < 2 { 0 } else { 2 }];
+        // How round the ends are: 1 if they go on straight from the edges, and
+        // 0 if they are at right angles to them.
+        let middle = 0.5f32.powf(0.5f32.powf(k.abs()));
+        let middle = if k < 0.0 { 1.0 - middle } else { middle };
+        let bend = (middle / (std::f32::consts::SQRT_2 - 1.0) - std::f32::consts::FRAC_1_SQRT_2).clamp(0.0, 1.0);
+        let (mut first, mut last) = (bend, bend);
+        let apart = (b - a).clamp(-ry, rx);
+        if k < 0.0 && k > f32::NEG_INFINITY && (apart == -ry || apart == rx) && a != b {
+            return Vec::new();
+        }
+        if apart != 0.0 && k.is_finite() {
+            // The line that is at a different distance from each end.
+            let d = (rx * rx + ry * ry - apart * apart).max(0.0).sqrt();
+            let (nx, ny) = (ry * d - rx * apart, ry * apart + rx * d);
+            let at = ry * nx / (ry * nx + rx * ny);
+            let at = if at.is_finite() { 1.0 - at } else { 0.5 };
+            first = if k < 0.0 { (1.0 - at) * 2.0 * bend } else { 1.0 - at * 2.0 * (1.0 - bend) };
+            last = 2.0 * bend - first;
+        }
+        let normal = |x: f32, y: f32| {
+            let l = x.hypot(y).max(1e-6);
+            (x / l, y / l)
+        };
+        let n = normal(first * ry, (1.0 - first) * rx);
+        let m = normal((1.0 - last) * ry, last * rx);
+        let start = (n.0 * a - a, ry + n.1 * a - b);
+        let end = (rx + m.0 * b - a, m.1 * b - b);
+        if k > 0.0 && (end.0 <= start.0 || start.1 <= end.1) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        // The ends go on until they meet the edges.
+        if start.0 > 0.0 {
+            out.push((0.0, start.1 + start.0 * n.0 / n.1.max(1e-3)));
+        }
+        if k == f32::NEG_INFINITY || k <= -10.0 {
+            out.extend([start, (end.0, start.1), end]);
+        } else {
+            let e = 0.5f32.powf(k.abs());
+            let steps = ((end.0 - start.0).abs().max((start.1 - end.1).abs()).sqrt() * 4.0).ceil().clamp(6.0, 96.0) as i32;
+            for s in 0..=steps {
+                let (y, x) = (s as f32 / steps as f32 * std::f32::consts::FRAC_PI_2).sin_cos();
+                let (p, q) = ((x * x).powf(e), (y * y).powf(e));
+                out.push(if k >= 0.0 {
+                    (end.0 + (start.0 - end.0) * p, start.1 + (end.1 - start.1) * q)
+                } else {
+                    (start.0 + (end.0 - start.0) * q, end.1 + (start.1 - end.1) * p)
+                });
+            }
+        }
+        if end.1 > 0.0 {
+            out.push((end.0 + end.1 * m.1 / m.0.max(1e-3), 0.0));
+        }
+        out
+    }
+
+    /// A box with such corners.
+    fn outline(&self, r: &Rect) -> Path {
+        let lines: [Vec<(f32, f32)>; 4] = std::array::from_fn(|i| self.line(i));
+        // Every row goes from one place to another.
+        let mut rows = vec![r.y0, r.y1];
+        for (i, l) in lines.iter().enumerate() {
+            rows.extend(l.iter().map(|p| if i < 2 { r.y0 + p.1 } else { r.y1 - p.1 }).filter(|y| *y > r.y0 && *y < r.y1));
+        }
+        rows.sort_by(f32::total_cmp);
+        rows.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
+        let cut = |i: usize, y: f32| {
+            let l = &lines[i];
+            let v = if i < 2 { y - r.y0 } else { r.y1 - y };
+            let mut most = 0.0f32;
+            for w in l.windows(2) {
+                let (p, q) = (w[0], w[1]);
+                let (low, high) = (p.1.min(q.1), p.1.max(q.1));
+                if v >= low && v <= high && high > low {
+                    most = most.max(p.0 + (q.0 - p.0) * (v - p.1) / (q.1 - p.1));
+                }
+            }
+            most
+        };
+        let ends = |y: f32| (r.x0 + cut(0, y).max(cut(3, y)), r.x1 - cut(1, y).max(cut(2, y)));
+        let mut path = Path::default();
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        let mut close = |left: &mut Vec<(f32, f32)>, right: &mut Vec<(f32, f32)>| {
+            if left.len() > 1 {
+                let mut p = std::mem::take(right);
+                p.extend(left.drain(..).rev());
+                path.polygons.push(p);
+            }
+            left.clear();
+            right.clear();
+        };
+        for w in rows.windows(2) {
+            let e = ((w[1] - w[0]) * 0.01).min(1e-3);
+            let ((a, b), (c, d)) = (ends(w[0] + e), ends(w[1] - e));
+            if a >= b && c >= d {
+                close(&mut left, &mut right);
+                continue;
+            }
+            if a >= b {
+                close(&mut left, &mut right);
+            }
+            let at = |a: f32, b: f32| if a > b { ((a + b) / 2.0, (a + b) / 2.0) } else { (a, b) };
+            let ((a, b), (c, d)) = (at(a, b), at(c, d));
+            left.extend([(a, w[0]), (c, w[1])]);
+            right.extend([(b, w[0]), (d, w[1])]);
+            if c >= d {
+                close(&mut left, &mut right);
+            }
+        }
+        close(&mut left, &mut right);
+        path
+    }
+}
+
 /// A path as closed polygons in local coordinates; curves are flattened.
 #[derive(Clone, Debug, Default)]
 pub struct Path {
@@ -153,7 +331,11 @@ impl Path {
 
     /// A rectangle with elliptical corners: top-left, top-right,
     /// bottom-right, bottom-left radii as (horizontal, vertical).
-    pub fn rounded(r: &Rect, radii: &[(f32, f32); 4]) -> Path {
+    pub fn rounded(r: &Rect, corners: impl Into<Corners>) -> Path {
+        let radii: Corners = corners.into();
+        if !radii.is_usual() {
+            return radii.outline(r);
+        }
         let mut p = Vec::new();
         let corners = [
             (r.x0, r.y0, 1.0, 1.0, 180.0f32),
@@ -161,7 +343,7 @@ impl Path {
             (r.x1, r.y1, -1.0, -1.0, 0.0),
             (r.x0, r.y1, 1.0, -1.0, 90.0),
         ];
-        for (&(x, y, sx, sy, start), &(rx, ry)) in corners.iter().zip(radii) {
+        for (&(x, y, sx, sy, start), &(rx, ry)) in corners.iter().zip(&radii.radii) {
             if rx <= 0.0 || ry <= 0.0 {
                 p.push((x, y));
                 continue;
@@ -558,7 +740,11 @@ impl Clip {
         self.shapes.is_empty()
     }
 
-    pub fn intersect(&self, r: &Rect, radii: &[(f32, f32); 4], m: &Matrix) -> Clip {
+    pub fn intersect(&self, r: &Rect, corners: impl Into<Corners>, m: &Matrix) -> Clip {
+        let radii: Corners = corners.into();
+        if !radii.is_usual() {
+            return self.intersect_path(&Path::rounded(r, radii), m);
+        }
         let mut c = self.clone();
         let mapped = r.map(m);
         let round = |v: f32| v.clamp(-1e8, 1e8).round() as i32;

@@ -1,8 +1,10 @@
 //! What the scripts of the Web Animations API are built on.
 
 use super::*;
-use crate::motion::{declaration, spread, Kind, MotionEvent, Note, Target, FRAME};
+use crate::motion::{declaration, spread, Clock, Kind, MotionEvent, Note, Target, FRAME};
 use rustium_css::animate::{Composite, Direction, Easing, Fill, Frames, Keyframe, Phase, Timing};
+use crate::timelines::Source;
+use rustium_css::timeline::{self, Axis, Edge};
 use rustium_css::{cssom, tokenizer::{tokenize, Token}, PseudoElement};
 
 const DIRECTIONS: [(&str, Direction); 4] = [
@@ -62,7 +64,7 @@ fn anim(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     let x = arg(args, 2);
     let time = if x.is_nullish() || !matches!(x, Value::Num(_)) { None } else { Some(vm.to_number(x)?) };
     // Styles may have changed the animations.
-    if matches!(op.as_str(), "of" | "all" | "state" | "current" | "pending" | "start" | "timing" | "frames" | "moment" | "play" | "pause") {
+    if matches!(op.as_str(), "of" | "all" | "state" | "current" | "pending" | "start" | "timing" | "frames" | "moment" | "play" | "pause" | "clock" | "range") {
         core(vm).settle_styles();
     }
     let m = &mut core(vm).motion;
@@ -95,9 +97,75 @@ fn anim(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
             Value::Undefined
         }
         "setTimeline" => {
-            let on = vm.truthy(x);
-            core(vm).motion.set_timeline(id, on);
+            // No timeline, that of the page, or the number of another one.
+            let clock = match time {
+                None => Clock::None,
+                Some(0.0) => Clock::Page,
+                Some(t) => Clock::Scroll(t as u32),
+            };
+            m.anims.get_mut(&id).unwrap().chosen[0] = true;
+            m.guided.remove(&id);
+            m.set_timeline(id, clock);
             Value::Undefined
+        }
+        "clock" => match m.anims[&id].clock {
+            Clock::None => Value::Null,
+            Clock::Page => Value::Num(0.0),
+            Clock::Scroll(t) if m.timelines[&t].source == Some(Source::Nothing) => Value::Null,
+            Clock::Scroll(t) => {
+                m.timelines.get_mut(&t).unwrap().wrapped = true;
+                Value::Num(t as f64)
+            }
+        },
+        // A new timeline: whether it is for a box, the element, the axis and insets.
+        "timeline" => {
+            let n = as_node(vm, arg(args, 3));
+            let axis = Axis::parse(&text(vm, args, 4)?).unwrap_or(Axis::Block);
+            let source = if vm.truthy(x) {
+                let inset = timeline::inset(&tokenize(&text(vm, args, 5)?)).unwrap_or([None, None]);
+                n.map(|n| Source::View { subject: (n, None), axis, inset })
+            } else {
+                Some(Source::Scroll { of: n, axis, flat: None })
+            };
+            let core = super::frames::fitted(vm);
+            let id = core.timeline(source, None);
+            core.motion.timelines.get_mut(&id).unwrap().wrapped = true;
+            core.update();
+            core.sample_timelines(false);
+            Value::Num(id as f64)
+        }
+        "timelineNow" => opt(m.timelines.get(&id).and_then(|t| t.now)),
+        // Whether it is for a box, the element, the axis, what scrolls it, and
+        // where it starts and ends.
+        "timelineInfo" => {
+            let core = super::frames::fitted(vm);
+            let Some(t) = core.motion.timelines.get(&id) else { return Ok(Value::Null) };
+            let (ends, source) = (t.offsets(), t.source.clone());
+            let (view, n, axis, of) = match source {
+                Some(Source::Scroll { of, axis, .. }) => (false, of, axis, of),
+                Some(Source::View { subject, axis, .. }) => (true, Some(subject.0), axis, core.scroller_of(subject, axis).map(|s| s.0)),
+                Some(Source::Nothing) | None => (true, None, Axis::Block, None),
+            };
+            let [n, of] = [n, of].map(|n| n.map_or(Value::Null, |n| wrap(vm, n)));
+            let axis = vm.new_str(axis.name());
+            let ends = [ends.map(|e| e.0), ends.map(|e| e.1)].map(opt);
+            return Ok(list(vm, vec![Value::Bool(view), n, axis, of, ends[0], ends[1]]));
+        }
+        // The start or end of the range, as text.
+        "range" => {
+            let e = m.anims[&id].range[time.unwrap_or(0.0) as usize].clone();
+            let s = e.map_or("normal".into(), |e| edge_text(&e));
+            vm.new_str(s)
+        }
+        // Returns whether the text is one.
+        "setRange" => {
+            let s = text(vm, args, 3)?;
+            let end = time.unwrap_or(0.0) as usize;
+            let Some(e) = Edge::parse(&tokenize(&s)) else { return Ok(Value::Bool(false)) };
+            let m = &mut core(vm).motion;
+            m.anims.get_mut(&id).unwrap().chosen[end + 1] = true;
+            m.set_range(id, end, e);
+            Value::Bool(true)
         }
         "current" => opt(m.current(id)),
         "setCurrent" => {
@@ -200,11 +268,13 @@ fn anim(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
         // Local time, progress, iteration, active duration, end.
         "moment" => {
             let e = &m.effects[&id];
-            let (active, end) = (e.timing.active(), e.timing.end());
+            let t = e.owner.map_or_else(|| e.timing.clone(), |a| m.timing(a));
+            let (active, end) = (t.active(), t.end());
             let (local, at) = match e.owner {
                 Some(a) => (m.current(a), m.moment(a)),
-                None => (None, e.timing.at(None, 1.0)),
+                None => (None, t.at(None, 1.0, false)),
             };
+            let finite = e.owner.is_some_and(|a| m.is_finite(a));
             let known = at.phase != Phase::Idle && at.progress.is_some();
             let v = vec![
                 opt(local),
@@ -212,6 +282,7 @@ fn anim(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
                 opt(known.then_some(at.iteration)),
                 Value::Num(active),
                 Value::Num(end),
+                if finite { Value::Num(t.duration) } else { Value::Null },
             ];
             return Ok(list(vm, v));
         }
@@ -301,7 +372,12 @@ fn frames(vm: &mut Vm, id: u32) -> Res {
     match f {
         Frames::Keys(k) => {
             for k in core(vm).motion.full_frames(id).unwrap_or_else(|| k.to_vec()).iter().filter(|k| !k.is_implied()) {
-                let mut l = vec![opt(k.offset), Value::Num(k.at), vm.new_str(k.easing.to_string())];
+                // Places on the timeline are text.
+                let offset = match &k.edge {
+                    Some(e) => vm.new_str(edge_text(e)),
+                    None => opt(k.offset),
+                };
+                let mut l = vec![offset, opt(Some(k.at).filter(|a| a.is_finite())), vm.new_str(k.easing.to_string())];
                 l.push(vm.new_str(k.composite.map_or("auto", Composite::keyword)));
                 for d in k.declarations.iter() {
                     l.push(vm.new_str(&*d.name));
@@ -343,10 +419,17 @@ fn set_frames(vm: &mut Vm, id: u32, v: Value) -> Res {
             let (name, value) = (vm.text(p[0]).to_string(), vm.text(p[1]).to_string());
             d.extend(declaration(&name, &value));
         }
-        keys.push((Keyframe { offset: n(l[0]), at: 0.0, easing, composite, declarations: d.into() }, n(l[1])));
+        let edge = match l[0] {
+            Value::Str(_) => Edge::parse(&tokenize(&vm.text(l[0]).to_string())).flatten(),
+            _ => None,
+        };
+        keys.push((Keyframe { offset: n(l[0]), edge, at: 0.0, easing, composite, declarations: d.into() }, n(l[1])));
     }
-    let at = spread(&keys.iter().map(|k| k.0.offset.or(k.1)).collect::<Vec<_>>());
-    let keys: Vec<Keyframe> = keys.into_iter().zip(at).map(|(k, at)| Keyframe { at, ..k.0 }).collect();
+    // Frames with a place on the timeline do not matter to where others are.
+    let own = |k: &&(Keyframe, Option<f64>)| k.0.edge.is_none();
+    let mut at = spread(&keys.iter().filter(own).map(|k| k.0.offset.or(k.1)).collect::<Vec<_>>()).into_iter();
+    let mut place = |k: &Keyframe| if k.edge.is_some() { f64::INFINITY } else { at.next().unwrap_or(0.0) };
+    let keys: Vec<Keyframe> = keys.into_iter().map(|(k, _)| Keyframe { at: place(&k), ..k }).collect();
     let unit = |t: &Token| matches!(t, Token::Dimension(_, u) if u.starts_with("cq"));
     let asks = keys.iter().flat_map(|k| k.declarations.iter()).any(|d| d.value.iter().any(unit));
     let m = &mut core(vm).motion;
@@ -357,12 +440,23 @@ fn set_frames(vm: &mut Vm, id: u32, v: Value) -> Res {
             m.moved.insert(t.0);
         }
     }
+    if let Some(a) = m.effects.get(&id).and_then(|e| e.owner) {
+        m.place_frames(a);
+    }
     m.effect_changed(id);
     Ok(Value::Undefined)
 }
 
+/// The text of the start or end of a range.
+fn edge_text(e: &Edge) -> String {
+    let name = e.name.map_or("", |n| n.name());
+    let offset = e.offset.as_ref().map(|l| cssom::lp(l));
+    [Some(name.to_string()).filter(|n| !n.is_empty()), offset].into_iter().flatten().collect::<Vec<_>>().join(" ")
+}
+
 /// A new frame: moves animations on, and tells scripts about it.
 pub(crate) fn frame(vm: &mut Vm, time: f64) {
+    super::frames::fitted(vm).sample();
     core(vm).motion.tick(time);
     tell(vm);
 }
@@ -395,7 +489,9 @@ pub(crate) fn tell(vm: &mut Vm) {
 
 /// When the animations of a page need another frame.
 pub(crate) fn wake(core: &Core) -> Option<f64> {
-    core.motion.wake().map(|t| t.max(core.motion.now + FRAME))
+    let scrolled = core.has_scrolled().then_some(core.motion.now + FRAME);
+    let next = core.motion.wake().map(|t| t.max(core.motion.now + FRAME));
+    next.into_iter().chain(scrolled).reduce(f64::min)
 }
 
 pub(super) fn natives(vm: &mut Vm, o: ObjId) {

@@ -80,7 +80,7 @@ impl Core {
     }
 
     /// Scrolls what is under the pointer, or the page if that cannot move.
-    pub fn scroll_by(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
+    pub fn scroll_by(&mut self, x: f32, y: f32, mut dx: f32, mut dy: f32) {
         for (n, r) in self.hit(x, y).scrollers.into_iter().rev() {
             let s = self.scroll.elements.entry(n).or_default();
             let next = ((s.0 + dx).clamp(r.x0, r.x1), (s.1 + dy).clamp(r.y0, r.y1));
@@ -88,6 +88,20 @@ impl Core {
                 *s = next;
                 self.stop_glide(Some(n));
                 self.scrolled(Some(n));
+                return;
+            }
+            // What is left may go on to what is around it.
+            let stays = |axis: &str| {
+                let v = self.styles.get(n).filter(|s| s.scrolls(axis == "x")).and_then(|s| s.raw(&format!("overscroll-behavior-{axis}")));
+                v.is_some_and(|t| t.iter().any(|t| t.is_ident("contain") || t.is_ident("none")))
+            };
+            if stays("x") {
+                dx = 0.0;
+            }
+            if stays("y") {
+                dy = 0.0;
+            }
+            if (dx, dy) == (0.0, 0.0) {
                 return;
             }
         }
@@ -1044,9 +1058,10 @@ fn tab_stops(core: &Core) -> Vec<NodeId> {
             let shown = core.styles.get(n).is_some_and(|s| s.text.visible);
             let gives = e.shadow.and_then(|s| doc.shadow(s)).is_some_and(|s| s.delegates_focus);
             let stop = shown && !slot && !gives && js::is_focusable(core, n) && radio_stop(core, n) && core.is_list_stop(n);
-            if host || slot {
+            let flow = reading_flow(core, n);
+            if host || slot || flow.is_some() {
                 if index >= 0 {
-                    let inside = doc.flat_children(n).to_vec();
+                    let inside = flow.unwrap_or_else(|| doc.flat_children(n).to_vec());
                     out.push((key(index), Stop::Scope(Some(n).filter(|_| stop), inside)));
                 }
                 continue;
@@ -1075,6 +1090,83 @@ fn tab_stops(core: &Core) -> Vec<NodeId> {
     walk(core, core.doc.children(core.doc.page), &mut out);
     out
 }
+
+/// What is in a container with a `reading-flow`, in the order that it asks
+/// for (CSS Display 4 §4).
+fn reading_flow(core: &Core, n: NodeId) -> Option<Vec<NodeId>> {
+    use rustium_css::style::{Display, FlexDirection, FlexWrap, WritingMode};
+    let s = core.styles.get(n).filter(|s| !s.raw.is_empty())?;
+    let flow = s.raw("reading-flow")?.first()?;
+    let (flex, grid) = (matches!(s.display, Display::Flex | Display::InlineFlex), matches!(s.display, Display::Grid | Display::InlineGrid));
+    let is = |k: &str| flow.is_ident(k);
+    let applies = match () {
+        _ if is("source-order") => flex || grid || matches!(s.display, Display::Block | Display::InlineBlock | Display::FlowRoot),
+        _ if is("flex-visual") || is("flex-flow") => flex,
+        _ => grid && (is("grid-rows") || is("grid-columns") || is("grid-order")),
+    };
+    if !applies {
+        return None;
+    }
+    // Elements without a box give their place to what is in them.
+    fn items(core: &Core, n: NodeId, out: &mut Vec<NodeId>) {
+        for &c in core.doc.flat_children(n).iter() {
+            match core.styles.get(c).map(|s| s.display) {
+                Some(Display::Contents) if core.doc.element(c).is_some_and(|e| e.shadow.is_none()) => items(core, c, out),
+                Some(_) => out.push(c),
+                None => {}
+            }
+        }
+    }
+    let mut all = Vec::new();
+    items(core, n, &mut all);
+    let of = |c: NodeId| core.styles.get(c);
+    if !is("source-order") {
+        all.sort_by_key(|&c| of(c).map_or(0, |s| s.order));
+    }
+    let rects = core.rects();
+    let vertical = s.text.writing_mode.is_vertical();
+    // Where an item starts, along its line and across the lines.
+    let place = |c: NodeId| {
+        let r = rects.get(&c).copied().unwrap_or_default();
+        let right_to_left = matches!(s.text.writing_mode, WritingMode::VerticalRl | WritingMode::SidewaysRl);
+        let (along, across) = if vertical { ((r.y0, r.y1), (r.x0, r.x1)) } else { ((r.x0, r.x1), (r.y0, r.y1)) };
+        let along = if s.text.rtl { -along.1 } else { along.0 };
+        (along, if vertical && right_to_left { -across.1 } else { across.0 })
+    };
+    if is("grid-rows") {
+        all.sort_by(|&a, &b| (place(a).1, place(a).0).partial_cmp(&(place(b).1, place(b).0)).unwrap_or(std::cmp::Ordering::Equal));
+    } else if is("grid-columns") {
+        all.sort_by(|&a, &b| place(a).partial_cmp(&place(b)).unwrap_or(std::cmp::Ordering::Equal));
+    } else if is("flex-visual") {
+        // The lines are read from the start, whichever way they are filled.
+        let back = matches!(s.flex_direction, FlexDirection::RowReverse | FlexDirection::ColumnReverse);
+        let column = matches!(s.flex_direction, FlexDirection::Column | FlexDirection::ColumnReverse);
+        let along = |c: NodeId| if column { place(c).1 } else { place(c).0 };
+        let mut lines: Vec<Vec<NodeId>> = Vec::new();
+        for c in all.drain(..) {
+            let goes_on = |l: &Vec<NodeId>| l.last().is_some_and(|&p| if back { along(c) < along(p) } else { along(c) > along(p) });
+            match lines.last_mut().filter(|l| s.flex_wrap == FlexWrap::Nowrap || goes_on(l)) {
+                Some(l) => l.push(c),
+                None => lines.push(vec![c]),
+            }
+        }
+        if back {
+            lines.iter_mut().for_each(|l| l.reverse());
+        }
+        if s.flex_wrap == FlexWrap::WrapReverse {
+            lines.reverse();
+        }
+        all = lines.concat();
+    }
+    // `reading-order` moves items between the others.
+    let given = |c: NodeId| match of(c).and_then(|s| s.raw("reading-order")).and_then(|t| t.first()) {
+        Some(rustium_css::tokenizer::Token::Number(v)) => *v as i32,
+        _ => 0,
+    };
+    all.sort_by_key(|&c| given(c));
+    Some(all)
+}
+
 /// Tab goes to one radio button of a group: the one with the focus, the one
 /// that is checked, or the first.
 fn radio_stop(core: &Core, n: NodeId) -> bool {

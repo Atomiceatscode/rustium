@@ -89,6 +89,14 @@ struct GridItem {
     cols: (usize, usize),
 }
 
+/// What is known about the height of a grid while its columns are sized.
+#[derive(Default)]
+struct Down<'a> {
+    height: Option<f32>,
+    /// Where the rows start, and their sizes.
+    rows: Option<(&'a [f32], &'a [f32])>,
+}
+
 struct Grid {
     items: Vec<GridItem>,
     cols: Lines,
@@ -620,14 +628,61 @@ impl Layouter<'_> {
     }
 
     /// What the items ask of the columns, including those of subgrids.
-    fn column_shares(&mut self, g: &Grid, cw: f32, sizing: &[(Least, Most)], gap: f32) -> Vec<Share> {
+    fn column_shares(&mut self, id: BoxId, g: &Grid, cw: f32, sizing: &[(Least, Most)], gap: f32, down: &Down) -> Vec<Share> {
         let gaps = g.cols.gaps(gap);
         let mut out = Vec::new();
         self.hand_down(g, 0, None, gap, cw);
-        for i in &g.items {
-            self.column_share(i.id, i.cols, cw, sizing, (&gaps, gap), [0.0; 2], &mut out);
+        let heights = self.area_heights(id, g, down);
+        for (i, h) in g.items.iter().zip(heights) {
+            // Widths can follow from the height of the area.
+            let forced = h.filter(|_| self.fills_height(id, i.id)).map(|h| {
+                let e = self.edges(i.id, cw);
+                self.clamp_height(i.id, (h - e.margin_v()).max(e.bp_v()), Some(h), &e)
+            });
+            self.given(h, forced, |this| this.column_share(i.id, i.cols, cw, sizing, (&gaps, gap), [0.0; 2], &mut out));
         }
         out
+    }
+
+    /// The heights of the areas of all items, as far as they are known before
+    /// the columns are.
+    fn area_heights(&self, id: BoxId, g: &Grid, down: &Down) -> Vec<Option<f32>> {
+        let s = self.style(id);
+        if let Some((pos, sizes)) = down.rows.filter(|r| r.0.len() == g.rows.tracks.len()) {
+            return g.items.iter().map(|i| Some(pos[i.rows.1 - 1] + sizes[i.rows.1 - 1] - pos[i.rows.0])).collect();
+        }
+        if g.rows.inherited.is_some() {
+            return vec![None; g.items.len()];
+        }
+        let gaps = g.rows.gaps(resolve_gap(&s.row_gap, down.height));
+        let kinds = sizing(&g.rows, down.height);
+        // What a row will be at most is taken for its size.
+        let rows: Vec<Option<f32>> = kinds
+            .iter()
+            .map(|k| match *k {
+                (Least::Fixed(a), Most::Fixed(b)) => Some(b.max(a)),
+                (_, Most::Fixed(b)) => Some(b),
+                _ => None,
+            })
+            .collect();
+        let grows = |k: &(Least, Most)| matches!(k.1, Most::Flex(f) if f >= 1.0) || k.1 == Most::Auto && fills(s.align_content);
+        g.items
+            .iter()
+            .map(|i| {
+                let (a, b) = i.rows;
+                let all = b - a == kinds.len() && kinds.iter().any(grows);
+                let sum = rows[a..b].iter().copied().sum::<Option<f32>>().map(|h| h + gaps[a + 1..b].iter().sum::<f32>());
+                sum.or(down.height.filter(|_| all))
+            })
+            .collect()
+    }
+
+    /// Whether an item gets the height of its area.
+    fn fills_height(&self, grid: BoxId, id: BoxId) -> bool {
+        let (g, s) = (self.style(grid), self.style(id));
+        let ratio = s.aspect_ratio.is_some() || matches!(self.tree.get(id).kind, BoxKind::Replaced(_));
+        let a = own(s.align_self, g.align_items).to;
+        s.height == Size::Auto && s.margin[TOP] != Size::Auto && s.margin[BOTTOM] != Size::Auto && (a == Align::Stretch || a == Align::Normal && !ratio)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -664,7 +719,7 @@ impl Layouter<'_> {
     }
 
     /// The columns of a grid with a known width.
-    fn grid_across(&mut self, id: BoxId, cw: f32, h: Option<(f32, bool)>) -> (Grid, Vec<f32>, Vec<f32>) {
+    fn grid_across(&mut self, id: BoxId, cw: f32, h: Option<(f32, bool)>, down: &Down) -> (Grid, Vec<f32>, Vec<f32>) {
         let s = self.style(id);
         let ids = self.ordered_items(id, &mut Contents::default());
         let g = self.build_grid(id, ids, Some((cw, false)), h);
@@ -673,7 +728,7 @@ impl Layouter<'_> {
             Some(t) => t.into_iter().map(|t| (t.1, t.0)).unzip(),
             None => {
                 let sizing = sizing(&g.cols, Some(cw));
-                let shares = self.column_shares(&g, cw, &sizing, gap);
+                let shares = self.column_shares(id, &g, cw, &sizing, gap, down);
                 let gaps = g.cols.gaps(gap);
                 let sizes = size_tracks(&sizing, &shares, Space::Definite(cw), &gaps, fills(s.justify_content), false);
                 let course = Course { reversed: false, across: Some(s.text.rtl) };
@@ -752,7 +807,7 @@ impl Layouter<'_> {
             if self.is_subgrid(i.id, 1) && self.subgrids.contains_key(&(i.id, 1)) {
                 let (before, after, half) = self.subgrid_edges(i.id, 1, w, gaps.1);
                 let inner = (self.used_width(i.id, &c, &e) - e.bp_h()).max(0.0);
-                let (sub, sizes, pos) = self.grid_across(i.id, inner, None);
+                let (sub, sizes, pos) = self.grid_across(i.id, inner, None, &Down::default());
                 let shims = vec![0.0; sub.items.len()];
                 let own = (gaps.0, gaps.1 + 2.0 * half);
                 let more = [edge[0] + before, edge[1] + after, half];
@@ -801,11 +856,14 @@ impl Layouter<'_> {
             (None, Some(min)) if min > 0.0 => Some((min, true)),
             _ => None,
         });
-        let (mut g, mut cols, mut col_pos) = self.grid_across(id, cw, room);
+        let asked = std::mem::replace(&mut self.asked, false);
+        let (mut g, mut cols, mut col_pos) = self.grid_across(id, cw, room, &Down { height: ch, rows: None });
+        let depends = std::mem::replace(&mut self.asked, asked);
         let area = |pos: &[f32], size: &[f32], (a, b): (usize, usize)| (pos[a], pos[b - 1] + size[b - 1] - pos[a]);
 
         let course = Course::default();
-        let mut again = g.items.iter().any(|i| self.is_orthogonal(i.id));
+        let turned = g.items.iter().any(|i| self.is_orthogonal(i.id));
+        let mut again = depends || turned;
         let ((rows, row_pos, height), shims) = loop {
             // Rows are sized from the height of items at their final width.
             let shims = self.baseline_shims(id, &g, ch, &|cols_at| area(&col_pos, &cols, cols_at));
@@ -844,8 +902,9 @@ impl Layouter<'_> {
                         if relative {
                             // Percentages are of the height that comes out without them.
                             rows = run(self, Some(height), Space::Definite(height));
-                        } else if free > 0.01 || flexible && free < -0.01 {
-                            // `min-height` leaves room that tracks can use.
+                        } else if free > 0.01 || flexible {
+                            // `min-height` leaves room that tracks can use, and
+                            // flexible ones take a part of what came out.
                             rows = run(self, None, Space::Definite(height));
                         }
                     }
@@ -855,12 +914,12 @@ impl Layouter<'_> {
             };
             if std::mem::take(&mut again) {
                 // Where lines go down, widths follow from the rows.
-                for i in &g.items {
+                for i in g.items.iter().filter(|_| turned) {
                     let (_, h) = area(&found.1, &found.0, i.rows);
                     let m = self.edges(i.id, cw).margin_v();
                     self.set_room(i.id, Some((h - m).max(0.0)));
                 }
-                let new = self.grid_across(id, cw, room);
+                let new = self.grid_across(id, cw, room, &Down { height: ch, rows: Some((&found.1, &found.0)) });
                 if new.1 != cols {
                     (g, cols, col_pos) = new;
                     continue;
@@ -1017,7 +1076,9 @@ impl Layouter<'_> {
         let g = self.build_grid(id, items, room, None);
         let gap = resolve_gap(&s.column_gap, None);
         let sizing = sizing(&g.cols, None);
-        let shares = self.column_shares(&g, 0.0, &sizing, gap);
+        let e = self.edges(id, 0.0);
+        let height = self.own_height(id, &e).map(|h| (h - e.bp_v()).max(0.0));
+        let shares = self.column_shares(id, &g, 0.0, &sizing, gap, &Down { height, rows: None });
         let gaps = g.cols.gaps(gap);
         let size = |space| size_tracks(&sizing, &shares, space, &gaps, false, true).iter().sum::<f32>() + gaps.iter().sum::<f32>();
         (size(Space::MinContent), size(Space::MaxContent))

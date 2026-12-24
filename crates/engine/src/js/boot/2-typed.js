@@ -701,8 +701,8 @@ class StylePropertyMapReadOnly {
     need(arguments, 1, 'getAll', 'StylePropertyMapReadOnly');
     property = cssName(property);
     if (!isProperty(property)) throw new TypeError(`Failed to execute 'getAll' on 'StylePropertyMapReadOnly': Invalid propertyName: ${property}`);
-    const text = typed_sourceOf(this).text(property);
-    return text === '' || text === null ? [] : styleValuesOf(property, text);
+    const s = typed_sourceOf(this), text = s.text(property);
+    return text === '' || text === null ? [] : s.items?.(property) ?? styleValuesOf(property, text);
   }
   has(property) {
     need(arguments, 1, 'has', 'StylePropertyMapReadOnly');
@@ -717,8 +717,18 @@ expose('StylePropertyMapReadOnly', StylePropertyMapReadOnly);
 const nameRank = (n) => n.startsWith('--') ? 2 : n.startsWith('-') ? 1 : 0;
 pairs(StylePropertyMapReadOnly, 'StylePropertyMap', (o) => {
   const s = typed_sourceOf(o);
-  return s.names().sort((a, b) => nameRank(a) - nameRank(b) || (a < b ? -1 : a > b ? 1 : 0)).map((n) => [n, styleValuesOf(n, s.text(n))]);
+  return s.names().sort((a, b) => nameRank(a) - nameRank(b) || (a < b ? -1 : a > b ? 1 : 0)).map((n) => [n, s.items?.(n) ?? styleValuesOf(n, s.text(n))]);
 });
+/** The computed value of a property with a type. */
+function customItems(e, name) {
+  const l = name.startsWith('--') ? N.customItems(e, name) : null;
+  if (l === null) return null;
+  const like = { image: 'background-image', ident: 'float', number: 'width', transform: 'transform' }[l[0]];
+  return l.slice(1).map((text) => {
+    if (l[0] === 'ident') return new CSSKeywordValue(solid(cssTokens(text))[0].name);
+    return like ? readStyleValue(like, text) : opaqueValue(name, text);
+  });
+}
 /** The text for a property that a script gives a value, or an error. */
 function valueForProperty(property, v, what) {
   const bad = (m = 'Invalid type for property') => new TypeError(`Failed to execute '${what}' on 'StylePropertyMap': ${m}`);
@@ -729,7 +739,8 @@ function valueForProperty(property, v, what) {
   }
   const s = typedOf(v), text = styleValueText(v), custom = property.startsWith('--');
   if (s.op === 'opaque' && s.property !== property) throw bad();
-  if (s.op === 'unparsed' || custom) return text;
+  if (custom && s.op !== 'unparsed') throw bad();
+  if (s.op === 'unparsed') return text;
   if (s.type) {
     if (N.isShorthand(property) && !/-(block|inline)$/.test(property)) throw bad();
     // A plain zero counts as a length only where other numbers do.
@@ -782,6 +793,6 @@ function declaredMap(o) {
 const computedMaps = new WeakMap();
 function computedMap(e) {
   let m = computedMaps.get(e);
-  if (!m) computedMaps.set(e, m = new StylePropertyMapReadOnly(SECRET, { text: (n) => N.computedValue(e, n), names: () => [...global.getComputedStyle(e)] }));
+  if (!m) computedMaps.set(e, m = new StylePropertyMapReadOnly(SECRET, { text: (n) => N.computedValue(e, n), names: () => [...global.getComputedStyle(e)], items: (n) => customItems(e, n) }));
   return m;
 }

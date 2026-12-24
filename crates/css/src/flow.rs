@@ -122,6 +122,11 @@ impl Course {
                 let k = self.corner(ends.next()?, ends.next()?);
                 format!("border-{}-radius", ["top-left", "top-right", "bottom-right", "bottom-left"][k])
             }
+            "corner-start-start-shape" | "corner-start-end-shape" | "corner-end-start-shape" | "corner-end-end-shape" => {
+                let mut ends = name.split('-').skip(1).map(|p| (p == "end") as usize);
+                let k = self.corner(ends.next()?, ends.next()?);
+                format!("corner-{}-shape", ["top-left", "top-right", "bottom-right", "bottom-left"][k])
+            }
             _ => {
                 let of = |k: &str| name.starts_with(k);
                 if !(of("margin-") || of("padding-") || of("border-") || of("inset-") || of("scroll-margin-") || of("scroll-padding-")) {

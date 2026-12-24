@@ -79,6 +79,8 @@ pub struct Marker {
 /// Form controls whose automatic size does not come from their content.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ControlSize {
+    /// As large as its text, with `extra` room beside it.
+    Text { extra: f32 },
     /// A button made with `<input>`, as wide as its label.
     Button,
     /// A single-line field this many characters wide.
@@ -187,6 +189,13 @@ pub struct BoxTree {
 
 /// Elements nested deeper than this are not rendered, which bounds recursion.
 const MAX_DEPTH: usize = 512;
+
+/// Whether an element is a check box, a radio button or a slider: a control
+/// without content of its own.
+pub(crate) fn is_tick(doc: &Document, n: NodeId) -> bool {
+    let kinds = ["checkbox", "radio", "range"];
+    doc.is_html(n, "input") && doc.attr(n, "type").is_some_and(|t| kinds.iter().any(|k| t.eq_ignore_ascii_case(k)))
+}
 
 impl BoxTree {
     pub fn get(&self, id: BoxId) -> &BoxNode {
@@ -489,8 +498,16 @@ impl Builder<'_> {
         let fits_content = e.ns == Namespace::Html
             && matches!(&*e.name, "button" | "input" | "select" | "textarea" | "meter" | "progress");
         let mut style = style;
-        if fits_content && style.display == Display::Inline {
-            Rc::make_mut(&mut style).display = Display::InlineBlock;
+        if fits_content {
+            // Controls are never tables or parts of one (HTML §15.5.2).
+            let display = match style.display {
+                Display::Inline | Display::InlineTable => Some(Display::InlineBlock),
+                d if d.is_table_part() || d == Display::Table => Some(Display::Block),
+                _ => None,
+            };
+            if let Some(d) = display {
+                Rc::make_mut(&mut style).display = d;
+            }
         }
         if control.is_none() && !skips {
             if style.display == Display::ListItem {
@@ -523,6 +540,10 @@ impl Builder<'_> {
             if e.is_html("select") {
                 self.pseudo(n, PseudoElement::PickerIcon, &mut kids, depth + 1);
             }
+        } else if !skips && is_tick(self.doc, n) {
+            // Pages draw their own check boxes with these.
+            self.pseudo(n, PseudoElement::Before, &mut kids, depth + 1);
+            self.pseudo(n, PseudoElement::After, &mut kids, depth + 1);
         }
         if e.is_html("fieldset") {
             let is_legend = |&k: &BoxId| {
@@ -645,7 +666,7 @@ impl Builder<'_> {
             b.colspan = span("colspan").unwrap_or(1).clamp(1, 1000);
             b.rowspan = span("rowspan").unwrap_or(1).clamp(1, 65534);
             b.center_content = self.doc.is_html(n, "button")
-                || self.doc.is_html(n, "input")
+                || (self.doc.is_html(n, "input") && !is_tick(self.doc, n))
                 || (self.doc.is_html(n, "select") && !self.doc.is_list_box(n) && !self.doc.looks(n, BASE_SELECT));
         }
         b.marker = marker;
@@ -1215,6 +1236,7 @@ impl Builder<'_> {
         if e.ns != Namespace::Html {
             return None;
         }
+        let by_content = style.raw("field-sizing").is_some_and(|v| v.iter().any(|t| t.is_ident("content")));
         let number = |a, default: f32| {
             e.attr(a).and_then(|v| v.trim().parse::<u32>().ok()).filter(|v| *v > 0).map_or(default, |v| v as f32)
         };
@@ -1258,6 +1280,11 @@ impl Builder<'_> {
                 } else {
                     self.text(&value, style, None, out);
                 }
+                if by_content {
+                    // The arrows of a number.
+                    let extra = if ty == "number" && style.appearance == rustium_css::style::Appearance::TextField { 15.0 } else { 0.0 };
+                    return Some(Some(ControlSize::Text { extra }));
+                }
                 Some(Some(ControlSize::Field { cols: number("size", 20.0) }))
             }
             "textarea" => {
@@ -1267,6 +1294,9 @@ impl Builder<'_> {
                 } else {
                     self.text(&t, style, None, out);
                 }
+                if by_content {
+                    return Some(Some(ControlSize::Text { extra: 0.0 }));
+                }
                 Some(Some(ControlSize::Area { cols: number("cols", 20.0), rows: number("rows", 2.0) }))
             }
             // The style sheet says it all.
@@ -1275,7 +1305,7 @@ impl Builder<'_> {
                 for &c in self.doc.children(n) {
                     self.element(c, out, 0);
                 }
-                Some(Some(ControlSize::List { rows: number("size", 4.0) }))
+                Some(Some(ControlSize::List { rows: if by_content { 0.0 } else { number("size", 4.0) } }))
             }
             "select" => {
                 let label = |o: NodeId| -> Rc<str> {
@@ -1288,6 +1318,9 @@ impl Builder<'_> {
                 let mut labels: Vec<Rc<str>> = self.doc.options(n).into_iter().map(label).collect();
                 labels.sort();
                 labels.dedup();
+                if by_content {
+                    labels = shown.iter().cloned().collect();
+                }
                 self.text(shown.as_deref().unwrap_or(""), style, None, out);
                 Some(Some(ControlSize::Menu { labels }))
             }

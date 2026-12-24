@@ -1,5 +1,6 @@
 //! Stylesheet parsing (CSS Syntax §5, CSS Nesting, Cascade Layers, Conditional Rules).
 
+use crate::cascade::FrameAt;
 use crate::media;
 use crate::selector::{self, Selector};
 use crate::tokenizer::{tokenize, Token};
@@ -119,7 +120,7 @@ pub use crate::fonts::{FontFace, FontSource};
 #[derive(Clone, Debug)]
 pub struct Keyframes {
     pub name: Rc<str>,
-    pub frames: Rc<[(f32, Rc<[Declaration]>)]>,
+    pub frames: crate::cascade::KeyframeList,
     pub media: Vec<Rc<[Token]>>,
     pub layer: Option<Rc<str>>,
 }
@@ -436,7 +437,7 @@ impl Stylesheet {
     }
 }
 
-fn keyframes(body: &[Token]) -> Vec<(f32, Rc<[Declaration]>)> {
+fn keyframes(body: &[Token]) -> Vec<(FrameAt, Rc<[Declaration]>)> {
     let mut frames = Vec::new();
     let mut i = 0;
     while i < body.len() {
@@ -459,13 +460,21 @@ fn keyframes(body: &[Token]) -> Vec<(f32, Rc<[Declaration]>)> {
                     }
                     at
                 }
+                t @ [Token::Ident(_), _, ..] => {
+                    if let Some(Some(e)) = crate::timeline::Edge::parse(t) {
+                        frames.push((FrameAt::Edge(e), d.clone()));
+                    }
+                    continue;
+                }
                 _ => continue,
             };
-            frames.push((at, d.clone()));
+            frames.push((FrameAt::Part(at), d.clone()));
         }
         i = end + 1;
     }
-    frames.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Those on a timeline have no fixed place among the others.
+    let part = |f: &(FrameAt, Rc<[Declaration]>)| if let FrameAt::Part(at) = f.0 { at } else { 2.0 };
+    frames.sort_by(|a, b| part(a).total_cmp(&part(b)));
     frames
 }
 
@@ -614,7 +623,7 @@ mod tests {
         assert_eq!((&*f.family, f.weight), ("my font", Some((100.0, 900.0))));
         assert_eq!(f.sources, [FontSource::Url("a.woff2".into()), FontSource::Local("Arial".into())]);
         assert_eq!(f.ranges, [(0, 0xff), (0x2e80, 0x2eff), (0x400, 0x4ff)]);
-        assert_eq!(s.keyframes[0].frames.iter().map(|f| f.0).collect::<Vec<_>>(), [0.0, 0.5, 0.6, 1.0]);
+        assert_eq!(s.keyframes[0].frames.iter().map(|f| f.0.clone()).collect::<Vec<_>>(), [0.0, 0.5, 0.6, 1.0].map(FrameAt::Part));
         assert_eq!(s.rules.len(), 1);
     }
 

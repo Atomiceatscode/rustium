@@ -594,7 +594,7 @@ mod tests {
 
     struct Still;
     impl Animator for Still {
-        fn style(&self, _: (NodeId, Option<PseudoElement>), s: ComputedStyle, _: &dyn Fn(&str) -> bool, _: crate::animate::Apply) -> ComputedStyle {
+        fn style(&self, _: (NodeId, Option<PseudoElement>), s: ComputedStyle, _: &dyn Fn(&str) -> bool, _: crate::animate::Apply, _: crate::animate::Again) -> ComputedStyle {
             s
         }
         fn is_idle(&self, _: (NodeId, Option<PseudoElement>), _: &ComputedStyle) -> bool {

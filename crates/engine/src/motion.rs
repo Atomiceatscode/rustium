@@ -7,7 +7,9 @@ use rustium_css::animate::{
     Layer, Moment, Phase, Timing, TransitionSpec,
 };
 use rustium_css::parser::Declaration;
-use rustium_css::{Animator, ComputedStyle, KeyframeList, PseudoElement, StyleTree};
+use rustium_css::timeline::{Edge, TimelineRef};
+use rustium_css::{Animator, ComputedStyle, FrameAt, KeyframeList, PseudoElement, StyleTree};
+use crate::timelines::Timeline;
 use rustium_dom::NodeId;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -48,6 +50,16 @@ pub(crate) enum Pending {
     Pause,
 }
 
+/// What gives an animation its time.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Clock {
+    None,
+    Page,
+    /// The timeline with this number, which goes by scrolling. Its times are
+    /// percentages.
+    Scroll(u32),
+}
+
 pub(crate) struct Anim {
     pub kind: Kind,
     /// The element whose style asked for it.
@@ -59,7 +71,12 @@ pub(crate) struct Anim {
     pub rate: f64,
     pending_rate: Option<f64>,
     pub pending: Option<Pending>,
-    pub timeline: bool,
+    pub clock: Clock,
+    /// A script has chosen the timeline or the range.
+    pub chosen: [bool; 3],
+    pub range: [Option<Edge>; 2],
+    /// It starts where its range of the timeline does.
+    align: bool,
     /// Whether scripts have been told that it has finished.
     finished: bool,
     phase: Phase,
@@ -111,13 +128,18 @@ pub(crate) struct Motion {
     pub(crate) bases: HashMap<Target, Rc<ComputedStyle>>,
     /// Elements whose style must be computed again.
     pub moved: HashSet<NodeId>,
+    pub timelines: BTreeMap<u32, Timeline>,
+    /// Animations of style sheets that ask for a timeline.
+    pub guided: BTreeSet<u32>,
+    /// It is not known yet which timelines those are.
+    pub unguided: bool,
     pub notes: Vec<Note>,
     pub events: Vec<MotionEvent>,
     last: u32,
 }
 
 impl Motion {
-    fn next(&mut self) -> u32 {
+    pub(crate) fn next(&mut self) -> u32 {
         self.last += 1;
         self.last
     }
@@ -147,7 +169,10 @@ impl Motion {
             rate: 1.0,
             pending_rate: None,
             pending: None,
-            timeline: true,
+            clock: Clock::Page,
+            chosen: [false; 3],
+            range: [None, None],
+            align: false,
             finished: false,
             phase: Phase::Idle,
             iteration: 0.0,
@@ -164,16 +189,125 @@ impl Motion {
 
     // ---- times --------------------------------------------------------
 
+    /// What time it is for an animation.
+    fn time(&self, id: u32) -> Option<f64> {
+        match self.anims[&id].clock {
+            Clock::None => None,
+            Clock::Page => Some(self.now),
+            Clock::Scroll(t) => self.timelines.get(&t)?.now,
+        }
+    }
+    /// Whether times are parts of a timeline that has an end.
+    pub fn is_finite(&self, id: u32) -> bool {
+        matches!(self.anims[&id].clock, Clock::Scroll(_))
+    }
+    /// Without a timeline from its style sheet, nothing happens.
+    fn is_lost(&self, id: u32) -> bool {
+        let a = &self.anims[&id];
+        a.clock == Clock::None && !a.chosen[0] && matches!(&a.kind, Kind::Animation { spec, .. } if spec.timeline != TimelineRef::None)
+    }
+    /// The part of the timeline that an animation is for, in percent.
+    pub fn span(&self, id: u32) -> (f64, f64) {
+        let a = &self.anims[&id];
+        let Clock::Scroll(t) = a.clock else { return (0.0, 100.0) };
+        let place = |e: &Option<Edge>, end: usize| match (e, self.timelines.get(&t)) {
+            (Some(e), Some(t)) => t.place(e, end),
+            _ => [0.0, 100.0][end],
+        };
+        (place(&a.range[0], 0), place(&a.range[1], 1))
+    }
+    /// The timing of the effect. With timelines that have an end it is
+    /// stretched to fit them.
+    pub fn timing(&self, id: u32) -> Timing {
+        let Some(e) = self.anims[&id].effect.and_then(|e| self.effects.get(&e)) else { return Timing::default() };
+        let mut t = e.timing.clone();
+        if !self.is_finite(id) {
+            return t;
+        }
+        let (from, to) = self.span(id);
+        let long = (to - from).max(0.0);
+        if e.auto[0] || t.duration.is_infinite() {
+            (t.delay, t.end_delay) = (0.0, 0.0);
+            t.duration = if t.iterations == 0.0 || t.iterations.is_infinite() { 0.0 } else { long / t.iterations };
+            return t;
+        }
+        let all = t.delay + t.active() + t.end_delay;
+        let k = if all > 0.0 && all.is_finite() { long / all } else { 0.0 };
+        for v in [&mut t.delay, &mut t.duration, &mut t.end_delay] {
+            *v = if v.is_finite() { *v * k } else { 0.0 };
+        }
+        t
+    }
+    /// Starts an animation where its range does.
+    fn align(&mut self, id: u32) {
+        let (from, to) = self.span(id);
+        let rate = self.effective_rate(id);
+        if !self.anims[&id].align || !self.is_finite(id) || self.time(id).is_none() {
+            return;
+        }
+        let state = self.state(id);
+        let a = self.get(id);
+        if state == "idle" || state == "paused" && a.hold.is_some() {
+            return;
+        }
+        a.start = Some(if rate >= 0.0 { from } else { to });
+        a.hold = None;
+        if a.pending == Some(Pending::Play) {
+            a.rate = a.pending_rate.take().unwrap_or(a.rate);
+        }
+    }
+    /// The timelines have moved, or the ranges on them.
+    pub fn timelines_moved(&mut self, moved: &BTreeSet<u32>) {
+        let l: Vec<u32> = self.anims.iter().filter(|(_, a)| matches!(a.clock, Clock::Scroll(t) if moved.contains(&t))).map(|(id, _)| *id).collect();
+        for id in l {
+            self.align(id);
+            self.place_frames(id);
+            self.settle(id, false, false);
+        }
+    }
+    pub fn set_range(&mut self, id: u32, end: usize, e: Option<Edge>) {
+        self.get(id).range[end] = e;
+        self.align(id);
+        self.place_frames(id);
+        self.settle(id, false, false);
+    }
+    /// Works out where the keyframes with a place on the timeline are.
+    pub fn place_frames(&mut self, id: u32) {
+        let Some(effect) = self.anims[&id].effect else { return };
+        let Some(Frames::Keys(k)) = self.effects.get(&effect).map(|e| &e.frames) else { return };
+        if !k.iter().any(|k| k.edge.is_some()) {
+            return;
+        }
+        let (from, to) = self.span(id);
+        let timeline = match self.anims[&id].clock {
+            Clock::Scroll(t) => self.timelines.get(&t).filter(|t| t.now.is_some()),
+            _ => None,
+        };
+        let place = |e: &Edge| match timeline {
+            Some(t) if to > from => (t.place(e, 0) - from) / (to - from),
+            _ => f64::INFINITY,
+        };
+        let k: Rc<[Keyframe]> = k.iter().map(|k| Keyframe { at: k.edge.as_ref().map_or(k.at, place), ..k.clone() }).collect();
+        if let Some(e) = self.effects.get_mut(&effect) {
+            e.frames = Frames::Keys(k);
+            if let Some(t) = e.target {
+                self.moved.insert(t.0);
+            }
+        }
+    }
+
     pub fn current(&self, id: u32) -> Option<f64> {
         let a = &self.anims[&id];
-        if a.hold.is_some() {
+        let time = self.time(id);
+        // One that has got to its end is held there only while time passes.
+        if a.hold.is_some() && !(time.is_none() && a.start.is_some() && self.is_finite(id)) {
             return a.hold;
         }
-        let v = (self.now - a.start.filter(|_| a.timeline)?) * a.rate;
+        let v = (time? - a.start?) * a.rate;
         Some(if v == 0.0 { 0.0 } else { v })
     }
     pub fn end(&self, id: u32) -> f64 {
-        self.anims[&id].effect.and_then(|e| self.effects.get(&e)).map_or(0.0, |e| e.timing.end())
+        if self.anims[&id].effect.is_some() { self.timing(id).end() } else { 0.0 }
     }
     fn effective_rate(&self, id: u32) -> f64 {
         let a = &self.anims[&id];
@@ -184,7 +318,7 @@ impl Motion {
         let now = self.current(id);
         let rate = self.effective_rate(id);
         match now {
-            None if a.pending.is_none() => "idle",
+            None if a.pending.is_none() && (a.start.is_none() || a.clock == Clock::Page) => "idle",
             _ if a.pending == Some(Pending::Pause) || (a.start.is_none() && a.pending != Some(Pending::Play)) => "paused",
             Some(t) if (rate > 0.0 && t >= self.end(id)) || (rate < 0.0 && t <= 0.0) => "finished",
             _ => "running",
@@ -194,7 +328,11 @@ impl Motion {
     pub fn moment(&self, id: u32) -> Moment {
         let a = &self.anims[&id];
         match a.effect.and_then(|e| self.effects.get(&e)) {
-            Some(e) => e.timing.at(self.current(id), a.rate),
+            Some(_) if self.is_lost(id) => Timing::default().at(None, 1.0, false),
+            Some(_) => {
+                let limit = self.is_finite(id) && matches!(self.time(id), Some(0.0 | 100.0));
+                self.timing(id).at(self.current(id), a.rate, limit)
+            }
             None => Moment { phase: Phase::Idle, progress: None, iteration: 0.0 },
         }
     }
@@ -221,16 +359,55 @@ impl Motion {
                 e.owner = Some(id);
             }
             self.get(id).effect = effect;
+            self.align(id);
+            self.place_frames(id);
         }
         self.settle(id, false, false);
     }
-    pub fn set_timeline(&mut self, id: u32, on: bool) {
-        let now = self.current(id);
-        let a = self.get(id);
-        if a.timeline == on {
+    pub fn set_timeline(&mut self, id: u32, clock: Clock) {
+        if self.anims[&id].clock == clock {
             return;
         }
-        a.timeline = on;
+        let (state, now, end, was) = (self.state(id), self.current(id), self.end(id), self.is_finite(id));
+        let part = now.map(|t| if end == 0.0 { 0.0 } else { t / end });
+        self.get(id).clock = clock;
+        let is = self.is_finite(id);
+        let on = clock != Clock::None;
+        self.place_frames(id);
+        if is {
+            let end = self.end(id);
+            let a = self.get(id);
+            a.rate = a.pending_rate.take().unwrap_or(a.rate);
+            (a.align, a.start, a.hold) = (true, None, None);
+            match state {
+                "running" | "finished" => {
+                    let fresh = a.pending.is_none();
+                    a.pending = Some(Pending::Play);
+                    if fresh {
+                        self.notes.push(Note::Waiting(id));
+                    }
+                }
+                "paused" => a.hold = part.map(|p| p * end),
+                _ => {}
+            }
+            self.align(id);
+            self.settle(id, false, false);
+            return;
+        }
+        if let (true, Some(p)) = (was, part) {
+            let t = p * self.end(id);
+            let a = self.get(id);
+            a.align = false;
+            if on || a.start.is_none() {
+                self.silently_set_current(id, t);
+            } else {
+                a.hold = Some(t);
+                a.start = None;
+            }
+            self.settle(id, false, false);
+            return;
+        }
+        let a = self.get(id);
         if a.start.is_some() {
             a.hold = None;
         }
@@ -262,14 +439,14 @@ impl Motion {
     }
 
     fn silently_set_current(&mut self, id: u32, t: f64) {
-        let now = self.now;
+        let now = self.time(id);
         let a = self.get(id);
-        if a.hold.is_some() || a.start.is_none() || !a.timeline || a.rate == 0.0 {
-            a.hold = Some(t);
-        } else {
-            a.start = Some(now - t / a.rate);
+        a.align = false;
+        match now {
+            Some(now) if a.hold.is_none() && a.start.is_some() && a.rate != 0.0 => a.start = Some(now - t / a.rate),
+            _ => a.hold = Some(t),
         }
-        if !a.timeline {
+        if now.is_none() {
             a.start = None;
         }
         a.previous = None;
@@ -287,17 +464,18 @@ impl Motion {
         self.settle(id, true, false);
     }
     pub fn set_start(&mut self, id: u32, t: Option<f64>) {
-        let now = self.now;
+        let now = self.time(id);
         let before = self.current(id);
         let a = self.get(id);
-        if !a.timeline && t.is_some() {
+        a.align = false;
+        if now.is_none() && t.is_some() {
             a.hold = None;
         }
-        let before = if a.hold.is_none() && !a.timeline { None } else { before };
+        let before = if a.hold.is_none() && now.is_none() { None } else { before };
         a.rate = a.pending_rate.take().unwrap_or(a.rate);
         a.start = t;
         if t.is_some() {
-            a.hold = if a.rate == 0.0 { before.or(Some(now - t.unwrap_or(0.0))) } else { None };
+            a.hold = if a.rate == 0.0 { before.or(now.map(|n| n - t.unwrap_or(0.0))) } else { None };
         } else {
             a.hold = before;
         }
@@ -312,7 +490,13 @@ impl Motion {
         let rate = self.effective_rate(id);
         let end = self.end(id);
         let now = self.current(id);
+        let finite = self.is_finite(id) || self.is_lost(id);
         let a = self.get(id);
+        let rewinds = rewind;
+        let rewind = rewind && !finite;
+        if finite && (rewinds || a.hold.is_some() || now.is_none()) {
+            a.align = true;
+        }
         let was_pausing = a.pending == Some(Pending::Pause);
         let mut seek = None;
         let mut ready = false;
@@ -324,7 +508,7 @@ impl Motion {
             }
             seek = Some(end);
         }
-        if seek.is_none() && a.start.is_none() && now.is_none() {
+        if seek.is_none() && a.start.is_none() && now.is_none() && !finite {
             seek = Some(0.0);
         }
         if seek.is_some() {
@@ -336,7 +520,7 @@ impl Motion {
         if a.pending.take().is_some() {
             ready = true;
         }
-        if a.hold.is_none() && seek.is_none() && !was_pausing && a.pending_rate.is_none() {
+        if a.hold.is_none() && seek.is_none() && !was_pausing && a.pending_rate.is_none() && !(finite && a.align) {
             // It is running already.
             if ready {
                 self.get(id).pending = Some(Pending::Play);
@@ -359,8 +543,11 @@ impl Motion {
         }
         let now = self.current(id);
         let end = self.end(id);
+        let finite = self.is_finite(id) || self.is_lost(id);
         let a = self.get(id);
-        if now.is_none() {
+        if now.is_none() && finite {
+            a.align = true;
+        } else if now.is_none() {
             let seek = if a.pending_rate.unwrap_or(a.rate) >= 0.0 { 0.0 } else { end };
             if seek.is_infinite() {
                 return false;
@@ -384,7 +571,7 @@ impl Motion {
         self.tell(id, true);
         let a = self.get(id);
         a.rate = a.pending_rate.take().unwrap_or(a.rate);
-        (a.pending, a.hold, a.start, a.previous, a.finished) = (None, None, None, None, false);
+        (a.pending, a.hold, a.start, a.previous, a.finished, a.align) = (None, None, None, None, false, false);
         a.shown = None;
         self.unlink(id);
         self.running.remove(&id);
@@ -396,19 +583,20 @@ impl Motion {
         if rate == 0.0 || (rate > 0.0 && end.is_infinite()) {
             return false;
         }
-        let now = self.now;
+        let now = self.time(id);
         let a = self.get(id);
         a.rate = a.pending_rate.take().unwrap_or(a.rate);
         let limit = if rate > 0.0 { end } else { 0.0 };
         self.silently_set_current(id, limit);
         let a = self.get(id);
-        if a.start.is_none() && a.timeline {
-            a.start = Some(now - limit / a.rate);
+        if a.start.is_none() {
+            a.start = now.map(|n| n - limit / a.rate);
         }
         if a.pending == Some(Pending::Pause) && a.start.is_some() {
             a.hold = None;
         }
-        if a.pending.take().is_some() && a.start.is_some() {
+        if a.pending.is_some() && a.start.is_some() {
+            a.pending = None;
             self.notes.push(Note::Ready(id));
         }
         self.settle(id, true, true);
@@ -417,12 +605,18 @@ impl Motion {
     pub fn set_rate(&mut self, id: u32, rate: f64) {
         let before = self.current(id);
         let end = self.end(id);
+        let finite = self.is_finite(id);
         let a = self.get(id);
         a.pending_rate = None;
         let old = a.rate;
         a.rate = rate;
-        if !a.timeline && a.start.is_some() && before.is_some() && (old < 0.0) != (rate < 0.0) {
-            a.start = a.start.map(|s| s + end / rate);
+        if finite && a.align {
+            // It starts at the other end of its range now.
+            self.align(id);
+        } else if finite {
+            if (old < 0.0) != (rate < 0.0) {
+                a.start = a.start.map(|s| end - s);
+            }
         } else if let Some(t) = before {
             self.set_current(id, t);
             return;
@@ -432,7 +626,7 @@ impl Motion {
     pub fn update_rate(&mut self, id: u32, rate: f64) {
         let state = self.state(id);
         let current = self.current(id);
-        let now = self.now;
+        let now = self.time(id);
         let a = self.get(id);
         a.pending_rate = Some(rate);
         if a.pending.is_some() {
@@ -444,8 +638,8 @@ impl Motion {
                 a.pending_rate = None;
             }
             "finished" => {
-                let t = a.start.map(|s| (now - s) * a.rate).or(current).unwrap_or(0.0);
-                a.start = if rate == 0.0 { Some(now) } else { Some(now - t / rate) };
+                let t = a.start.and_then(|s| Some((now? - s) * a.rate)).or(current).unwrap_or(0.0);
+                a.start = if rate == 0.0 { now } else { now.map(|n| n - t / rate) };
                 a.rate = rate;
                 a.pending_rate = None;
                 self.settle(id, false, false);
@@ -456,7 +650,8 @@ impl Motion {
     }
     pub fn reverse(&mut self, id: u32) -> bool {
         let old = self.anims[&id].pending_rate;
-        self.get(id).pending_rate = Some(-self.effective_rate(id));
+        let rate = self.effective_rate(id);
+        self.get(id).pending_rate = Some(if rate == 0.0 { rate } else { -rate });
         let ok = self.play(id, true);
         if !ok {
             self.get(id).pending_rate = old;
@@ -469,10 +664,18 @@ impl Motion {
     /// Updates the finished state, and everything that depends on the time.
     fn settle(&mut self, id: u32, seek: bool, at_once: bool) {
         let end = self.end(id);
-        let now = self.now;
+        let now = self.time(id);
         let current = self.current(id);
+        let finite = self.is_finite(id);
         let a = self.get(id);
-        let free = if seek || !a.timeline { current } else { a.start.map(|s| (now - s) * a.rate).or(current) };
+        if finite && a.align {
+            // Its range may have changed since.
+            a.previous = None;
+        }
+        let free = match (now, a.start) {
+            (Some(n), Some(s)) if !seek => Some((n - s) * a.rate),
+            _ => current,
+        };
         if let (Some(t), true, None) = (free, a.start.is_some(), a.pending) {
             if a.rate > 0.0 && t >= end {
                 a.hold = Some(if seek { t } else { a.previous.map_or(end, |p| p.max(end)) });
@@ -480,7 +683,7 @@ impl Motion {
                 a.hold = Some(if seek { t } else { a.previous.map_or(0.0, |p| p.min(0.0)) });
             } else if a.rate != 0.0 {
                 if let (true, Some(h)) = (seek, a.hold) {
-                    a.start = Some(now - h / a.rate);
+                    a.start = now.map(|n| n - h / a.rate);
                 }
                 a.hold = None;
             }
@@ -524,7 +727,9 @@ impl Motion {
         let m = self.moment(id);
         let shows = (m.progress, m.iteration);
         let Some(t) = self.target(id) else { return };
-        let ends = matches!(m.phase, Phase::Idle | Phase::After) && m.progress.is_none();
+        // On a timeline that can go back, nothing is over for good.
+        let returns = self.is_finite(id) && self.state(id) != "idle";
+        let ends = matches!(m.phase, Phase::Idle | Phase::After) && m.progress.is_none() && !returns;
         let changed = self.anims[&id].shown != Some(shows);
         if ends {
             if self.by_target.get(&t).is_some_and(|l| l.contains(&id)) {
@@ -547,11 +752,14 @@ impl Motion {
     pub fn tick(&mut self, now: f64) {
         self.now = now;
         for id in self.running.clone() {
-            let Some(a) = self.anims.get_mut(&id) else {
+            if !self.anims.contains_key(&id) {
                 self.running.remove(&id);
                 continue;
-            };
-            if let Some(p) = a.pending.filter(|_| a.timeline) {
+            }
+            self.align(id);
+            let now = self.time(id);
+            let a = self.get(id);
+            if let (Some(p), Some(now)) = (a.pending, now) {
                 match p {
                     Pending::Play => {
                         if let Some(h) = a.hold {
@@ -583,7 +791,7 @@ impl Motion {
             self.settle(id, false, false);
             self.tell(id, false);
             let a = &self.anims[&id];
-            let still = a.start.is_none() || a.finished || a.rate == 0.0;
+            let still = a.start.is_none() || a.finished || a.rate == 0.0 || a.clock != Clock::Page;
             if still && a.pending.is_none() {
                 self.running.remove(&id);
                 if matches!(a.kind, Kind::Transition { .. }) && a.finished {
@@ -616,6 +824,7 @@ impl Motion {
         self.touch(id);
         self.unlink(id);
         self.running.remove(&id);
+        self.guided.remove(&id);
         if let Some(e) = self.anims.remove(&id).and_then(|a| a.effect) {
             self.effects.remove(&e);
         }
@@ -629,13 +838,13 @@ impl Motion {
         let m = if cancelled { Moment { phase: Phase::Idle, progress: None, iteration: 0.0 } } else { self.moment(id) };
         let current = self.current(id);
         let a = &self.anims[&id];
-        let (Some(target), Some(e)) = (a.owner, a.effect.and_then(|e| self.effects.get(&e))) else { return };
+        let (Some(target), Some(_)) = (a.owner, a.effect) else { return };
         let (name, transition) = match &a.kind {
             Kind::Script => return,
             Kind::Animation { spec, .. } => (spec.name.clone(), false),
             Kind::Transition { property, .. } => (property.clone(), true),
         };
-        let t = &e.timing;
+        let t = &self.timing(id);
         let active = t.active();
         let first = (-t.delay).min(active).max(0.0);
         let last = (t.end() - t.delay).min(active).max(0.0);
@@ -689,10 +898,13 @@ impl Motion {
             .filter_map(|&id| {
                 let a = &self.anims[&id];
                 if a.pending.is_some() {
-                    return a.timeline.then_some(self.now + FRAME);
+                    return self.time(id).map(|_| self.now + FRAME);
+                }
+                if a.clock != Clock::Page {
+                    return None;
                 }
                 let e = a.effect.and_then(|e| self.effects.get(&e));
-                let (Some(start), Some(e)) = (a.start.filter(|_| a.timeline), e) else { return Some(self.now + FRAME) };
+                let (Some(start), Some(e)) = (a.start, e) else { return Some(self.now + FRAME) };
                 let local = (self.now - start) * a.rate;
                 // Nothing happens during a delay, nor in frames without a target.
                 if a.rate > 0.0 && local < e.timing.delay {
@@ -707,8 +919,8 @@ impl Motion {
         !self.events.is_empty()
             || self.running.iter().any(|&id| {
                 let a = &self.anims[&id];
-                a.pending.is_some() && self.end(id) <= within
-                    || a.start.is_some_and(|s| a.rate > 0.0 && s + self.end(id) / a.rate - self.now <= within)
+                a.clock == Clock::Page && (a.pending.is_some() && self.end(id) <= within
+                    || a.start.is_some_and(|s| a.rate > 0.0 && s + self.end(id) / a.rate - self.now <= within))
             })
     }
 
@@ -754,13 +966,13 @@ impl Motion {
             k.declarations = k.declarations.iter().flat_map(split).collect();
         }
         let mut names: Vec<Rc<str>> = Vec::new();
-        for d in out.iter().flat_map(|k| k.declarations.iter()) {
+        for d in out.iter().filter(|k| k.at.is_finite()).flat_map(|k| k.declarations.iter()) {
             if !names.contains(&d.name) {
                 names.push(d.name.clone());
             }
         }
         for at in [0.0, 1.0] {
-            let has = |n: &Rc<str>| out.iter().any(|k| k.at == at && k.declarations.iter().any(|d| d.name == *n));
+            let has = |n: &Rc<str>| out.iter().any(|k| if at == 0.0 { k.at <= at } else { k.at >= at && k.at.is_finite() } && k.declarations.iter().any(|d| d.name == *n));
             let missing: Vec<Declaration> = names
                 .iter()
                 .filter(|n| !has(n))
@@ -772,10 +984,10 @@ impl Motion {
             if missing.is_empty() {
                 continue;
             }
-            let k = Keyframe { offset: Some(at), at, easing: spec.easing.clone(), composite: Some(Composite::Replace), declarations: missing.into() };
-            if at == 0.0 {
-                out.insert(0, k)
-            } else { out.push(k) }
+            let k = Keyframe { offset: Some(at), edge: None, at, easing: spec.easing.clone(), composite: Some(Composite::Replace), declarations: missing.into() };
+            // Those with a place on the timeline come after the others.
+            let last = out.iter().position(|k| k.edge.is_some()).unwrap_or(out.len());
+            out.insert(if at == 0.0 { 0 } else { last }, k);
         }
         Some(out)
     }
@@ -801,7 +1013,14 @@ impl Motion {
             let e = self.add_effect(Some(el));
             self.describe(e, &spec, keys);
             let paused = spec.paused;
+            let (auto, range) = (spec.timeline == TimelineRef::Auto, spec.range.clone());
             let id = self.add(Kind::Animation { spec, keys: keys.clone() }, Some(el), Some(e));
+            self.get(id).range = range;
+            if !auto {
+                self.get(id).clock = Clock::None;
+                self.guided.insert(id);
+                self.unguided = true;
+            }
             if paused {
                 self.pause(id);
             } else {
@@ -825,6 +1044,7 @@ impl Motion {
     fn describe(&mut self, effect: u32, spec: &AnimationSpec, keys: &KeyframeList) {
         let Some(e) = self.effects.get_mut(&effect) else { return };
         e.timing = spec.timing.clone();
+        e.auto[0] = spec.auto;
         e.composite = spec.composite;
         e.frames = Frames::Keys(keyframes(keys, spec));
     }
@@ -839,6 +1059,23 @@ impl Motion {
         if let Some(e) = self.anims[&id].effect {
             self.describe(e, &spec, keys);
         }
+        let chosen = self.anims[&id].chosen;
+        for end in 0..2 {
+            if !chosen[end + 1] {
+                self.get(id).range[end] = spec.range[end].clone();
+            }
+        }
+        if !chosen[0] {
+            if spec.timeline == TimelineRef::Auto {
+                self.guided.remove(&id);
+                self.set_timeline(id, Clock::Page);
+            } else {
+                self.guided.insert(id);
+                self.unguided = true;
+            }
+        }
+        self.align(id);
+        self.place_frames(id);
         if was != paused && !self.anims[&id].taken {
             if paused {
                 self.pause(id);
@@ -966,18 +1203,29 @@ fn keyframes(keys: &KeyframeList, spec: &AnimationSpec) -> Rc<[Keyframe]> {
             _ => None,
         });
         let own = d.iter().filter(|d| !d.important && !d.name.starts_with("animation")).cloned();
-        let at = *at as f64;
-        let at = (at * 1e6).round() / 1e6;
+        let edge = match at {
+            FrameAt::Edge(e) => Some(e.clone()),
+            _ => None,
+        };
+        let at = if let FrameAt::Part(at) = at { *at as f64 } else { f64::INFINITY };
+        let at = if at.is_finite() { (at * 1e6).round() / 1e6 } else { at };
+        let same = |l: &Keyframe| l.at == at && l.edge == edge && l.easing == easing && l.composite == composite;
+        let known = if edge.is_some() { out.iter().rposition(same) } else { out.len().checked_sub(1).filter(|&i| same(&out[i])) };
+        if let (Some(i), Some(_)) = (known, &edge) {
+            // It moves to the later place.
+            let k = out.remove(i);
+            out.push(k);
+        }
         match out.last_mut() {
-            Some(l) if l.at == at && l.easing == easing && l.composite == composite => {
+            Some(l) if known.is_some() => {
                 l.declarations = l.declarations.iter().cloned().chain(own).collect();
             }
-            _ => out.push(Keyframe { offset: Some(at), at, easing, composite, declarations: own.collect() }),
+            _ => out.push(Keyframe { offset: Some(at), edge, at, easing, composite, declarations: own.collect() }),
         }
     }
     // The frame that is implied at the start has the usual easing.
     if out.first().is_some_and(|k| k.at != 0.0) {
-        out.insert(0, Keyframe { offset: Some(Keyframe::IMPLIED), at: 0.0, easing: spec.easing.clone(), composite: None, declarations: [].into() });
+        out.insert(0, Keyframe { offset: Some(Keyframe::IMPLIED), edge: None, at: 0.0, easing: spec.easing.clone(), composite: None, declarations: [].into() });
     }
     out.into()
 }
@@ -1032,7 +1280,7 @@ impl Animator for Driver<'_> {
         still
     }
 
-    fn style(&self, el: Target, mut s: ComputedStyle, important: &dyn Fn(&str) -> bool, apply: Apply) -> ComputedStyle {
+    fn style(&self, el: Target, mut s: ComputedStyle, important: &dyn Fn(&str) -> bool, apply: Apply, again: animate::Again) -> ComputedStyle {
         let mut m = self.motion.borrow_mut();
         self.seen.borrow_mut().insert(el);
         m.update_css(el, animate::animations(&s), self.keyframes);
@@ -1059,7 +1307,7 @@ impl Animator for Driver<'_> {
         m.moved.remove(&el.0);
         drop(m);
         if !layers.is_empty() {
-            apply_layers(&mut s, &layers, important, apply);
+            apply_layers(&mut s, &layers, important, apply, again);
         }
         s
     }
@@ -1161,7 +1409,8 @@ impl Core {
             rustium_css::Change::All => return false,
             rustium_css::Change::Layout => self.dirty = self.dirty.max(Dirty::Layout),
             // Boxes can be placed by others that move.
-            rustium_css::Change::Paint(swaps) if !swaps.is_empty() && !self.placed.is_empty() => self.dirty = self.dirty.max(Dirty::Layout),
+            // Paths go by where boxes are, too.
+            rustium_css::Change::Paint(swaps) if !self.placed.is_empty() && !swaps.is_empty() || !swaps.is_empty() && self.zoomed.is_some() || swaps.values().any(|s| s.raw("offset-path").is_some()) => self.dirty = self.dirty.max(Dirty::Layout),
             rustium_css::Change::Paint(swaps) => {
                 if self.dirty == Dirty::Clean && !swaps.is_empty() {
                     let found = self.layout.as_mut().map_or(0, |l| swap_styles(l, &swaps));

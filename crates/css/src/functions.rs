@@ -84,10 +84,10 @@ fn kind(t: &[Token]) -> Option<Rc<str>> {
     crate::register::is_syntax(&text).then(|| text.into())
 }
 
-fn is_value(t: &[Token]) -> bool {
+pub(crate) fn is_value(t: &[Token]) -> bool {
     is_sound(t) && pieces(t, &Token::Semicolon).is_empty() && pieces(t, &Token::Delim('!')).is_empty()
         && !t.iter().any(|t| matches!(t, Token::BadString | Token::BadUrl))
-        && pieces(t, &Token::CloseSquare).is_empty() && pieces(t, &Token::CloseCurly).is_empty()
+        && pieces(t, &Token::CloseParen).is_empty() && pieces(t, &Token::CloseSquare).is_empty() && pieces(t, &Token::CloseCurly).is_empty()
 }
 
 fn parameter(t: &[Token]) -> Option<Parameter> {

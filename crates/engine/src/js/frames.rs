@@ -1781,13 +1781,17 @@ pub(crate) fn update(vm: &mut Vm) {
         within(vm, r, |vm| core(vm).mark(crate::core::Dirty::Sheets));
     }
     core(vm).update();
+    core(vm).settle_timelines();
     let top = top(vm);
     for (ctx, realm) in open_realms(vm) {
         if top_of(vm, ctx) != top {
             continue;
         }
         fit(vm, ctx);
-        within(vm, realm, |vm| core(vm).update());
+        within(vm, realm, |vm| {
+            core(vm).update();
+            core(vm).settle_timelines();
+        });
     }
 }
 /// Paints all frames, inner ones first, for the documents around them.

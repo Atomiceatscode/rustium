@@ -184,7 +184,7 @@ input:is([type=checkbox i], [type=radio i]) {
   width: 13px; height: 13px; padding: 0; border: 0; background: none; margin: 3px 3px 3px 4px; cursor: default;
   box-sizing: border-box; appearance: -rustium-checkbox; overflow: visible;
 }
-input[type=radio i] { margin: 3px 3px 0 5px; border-radius: 50%; appearance: -rustium-radio; }
+input[type=radio i] { margin: 3px 3px 0 5px; appearance: -rustium-radio; }
 input[type=range i] {
   width: 129px; height: 16px; margin: 2px; padding: 0; border: 0; background: none; color: #101010; cursor: default;
   appearance: -rustium-range;
@@ -227,8 +227,8 @@ audio { width: 300px; height: 54px; }
 object, embed { width: auto; height: auto; }
 video { object-fit: contain; }
 audio:not([controls]) { display: none; }
-svg { overflow: hidden; }
-img, video, canvas, iframe { overflow: clip; overflow-clip-margin: content-box; }
+svg { overflow: hidden; overflow-clip-margin: content-box; }
+img, video, canvas, iframe, embed, object, input[type=image i], fencedframe { overflow: clip; overflow-clip-margin: content-box; }
 symbol, marker, pattern, foreignObject { overflow: hidden; }
 
 details > summary:first-of-type { display: list-item; list-style: disclosure-closed inside; cursor: default; }

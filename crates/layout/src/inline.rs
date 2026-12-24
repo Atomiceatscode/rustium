@@ -827,7 +827,7 @@ impl Layouter<'_> {
             let mut i = pos;
             // How tall the line has become so far, about.
             let mut tall = strut;
-            let mut band = flow.floats.band(flow.y + y, tall, flow.x, flow.x + cw);
+            let mut band = flow.floats.line_band(flow.y + y, tall, flow.x, flow.x + cw);
             let end = loop {
                 if segs.get(i).is_some_and(|s| s.tab) {
                     let at = band.0 - flow.x + x;
@@ -869,7 +869,7 @@ impl Layouter<'_> {
                                 (x, room, i) = (before, after, i + 1);
                                 initial = Some(out.children.len());
                                 out.push(f, cw, ch);
-                                band = flow.floats.band(flow.y + y, tall, flow.x, flow.x + cw);
+                                band = flow.floats.line_band(flow.y + y, tall, flow.x, flow.x + cw);
                                 continue;
                             }
                             let w = self.intrinsic_float_width(b, cw);
@@ -882,7 +882,7 @@ impl Layouter<'_> {
                                 }
                                 let f = self.layout_float(b, cw, ch, flow, y);
                                 out.push(f, cw, ch);
-                                band = flow.floats.band(flow.y + y, tall, flow.x, flow.x + cw);
+                                band = flow.floats.line_band(flow.y + y, tall, flow.x, flow.x + cw);
                             }
                         }
                     }
@@ -919,7 +919,7 @@ impl Layouter<'_> {
                                 out.children.truncate(children);
                                 out.pending.truncate(pending);
                                 (held, placed_floats, tall) = (at, at, strut);
-                                band = flow.floats.band(flow.y + y, tall, flow.x, flow.x + cw);
+                                band = flow.floats.line_band(flow.y + y, tall, flow.x, flow.x + cw);
                                 (x, room, i, content) = (indent + before, after, pos, false);
                                 deferred.clear();
                                 continue;
@@ -931,10 +931,10 @@ impl Layouter<'_> {
                             };
                             if band.1 - band.0 < cw && x + w - ends + room > avail + 0.01 {
                                 // Move down past the floats that narrow the line.
-                                if let Some(n) = flow.floats.next_edge(flow.y + y) {
+                                if let Some(n) = flow.floats.next_line(flow.y + y) {
                                     y = n - flow.y;
                                     tall = strut;
-                                    band = flow.floats.band(flow.y + y, tall, flow.x, flow.x + cw);
+                                    band = flow.floats.line_band(flow.y + y, tall, flow.x, flow.x + cw);
                                     (x, room, i, content) = (indent + before, after, pos, false);
                                     continue;
                                 }
@@ -982,7 +982,7 @@ impl Layouter<'_> {
                             };
                             if h > tall {
                                 tall = h;
-                                let narrower = flow.floats.band(flow.y + y, tall, flow.x, flow.x + cw);
+                                let narrower = flow.floats.line_band(flow.y + y, tall, flow.x, flow.x + cw);
                                 if narrower != band {
                                     // There are floats next to the lower part of it.
                                     band = narrower;
@@ -1014,7 +1014,7 @@ impl Layouter<'_> {
                 out.pending.truncate(pending);
                 placed_floats = at;
                 deferred.clear();
-                band = flow.floats.band(flow.y + y, tall, flow.x, flow.x + cw);
+                band = flow.floats.line_band(flow.y + y, tall, flow.x, flow.x + cw);
             }
             if first.is_some() && end + 1 == segs.len() {
                 end += 1;
@@ -1101,7 +1101,7 @@ impl Layouter<'_> {
         }
         let rooms: Vec<f32> = (0..=MAX_LINES)
             .map(|k| {
-                let band = flow.floats.band(flow.y + y + k as f32 * strut, strut, flow.x, flow.x + cw);
+                let band = flow.floats.line_band(flow.y + y + k as f32 * strut, strut, flow.x, flow.x + cw);
                 band.1 - band.0
             })
             .collect();

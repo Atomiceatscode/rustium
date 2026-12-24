@@ -21,6 +21,7 @@ pub mod letters;
 mod matching;
 mod palette;
 mod spacing;
+mod shape;
 mod sticky;
 mod table;
 mod turn;
@@ -28,7 +29,7 @@ pub mod woff;
 
 pub use boxes::{BoxId, BoxKind, BoxNode, BoxTree, Replaced, Shape};
 pub use anchor::is_anchored;
-pub use sticky::stick;
+pub use sticky::{steps, stick};
 pub use grid::UsedTracks;
 pub use matching::{face_distance, Offer, Wish};
 pub use palette::FontNames;
@@ -305,6 +306,8 @@ struct Measured {
 }
 
 /// Looks up the natural size of a loaded image.
+/// The shape in `shape-outside` of a float: polygons from its border box.
+pub type Shapes<'a> = &'a dyn Fn(&Fragment) -> Option<Vec<Vec<(f32, f32)>>>;
 pub type ImageSizes<'a> = &'a dyn Fn(&str) -> Option<(f32, f32)>;
 
 struct Layouter<'a> {
@@ -317,6 +320,7 @@ struct Layouter<'a> {
     quirks: bool,
     fonts: &'a mut FontContext,
     images: ImageSizes<'a>,
+    shapes: Shapes<'a>,
     bars: &'a Scrollbars,
     /// The baseline of the block itself on the line that is being put together.
     line_baseline: f32,
@@ -340,6 +344,9 @@ struct Layouter<'a> {
     /// A box whose first and last lines lose what `text-box-trim` of an
     /// ancestor says.
     trim: Option<(BoxId, [bool; 2])>,
+    /// The boxes whose margins at the start and the end are gone because of
+    /// `margin-trim`.
+    trimmed: HashMap<BoxId, [bool; 2]>,
     /// The line being placed is the first of these.
     trims_start: bool,
     /// How much `text-box-trim` takes from the start and end of the line that
@@ -375,6 +382,7 @@ pub fn layout_document(
     styles: &StyleTree,
     fonts: &mut FontContext,
     images: ImageSizes,
+    shapes: Shapes,
     bars: &Scrollbars,
     placed: &mut Vec<Placed>,
     width: f32,
@@ -407,6 +415,7 @@ pub fn layout_document(
         quirks,
         fonts,
         images,
+        shapes,
         bars,
         line_baseline: 0.0,
         mark_lift: 0.0,
@@ -418,6 +427,7 @@ pub fn layout_document(
         clamp: None,
         clamp_trim: false,
         trim: None,
+        trimmed: HashMap::new(),
         trims_start: false,
         slack: [0.0; 2],
         joined: None,
@@ -431,6 +441,7 @@ pub fn layout_document(
             forced: None,
             asked: false,
     };
+    l.trim_margins();
     let c = Constraint::new(width, Some(height), Width::Fill);
     let mut style = ComputedStyle::default();
     let text = Rc::make_mut(&mut style.text);
@@ -702,6 +713,15 @@ impl<'a> Layouter<'a> {
             e.margin[i] = definite(&s.margin[i], Some(cbw)).unwrap_or(0.0);
             e.padding[i] = unit(s.padding[i].resolve(cbw).max(0.0));
             e.border[i] = s.border(i);
+        }
+        if !self.trimmed.is_empty() {
+            let [top, bottom] = self.trimmed.get(&id).copied().unwrap_or_default();
+            if top {
+                e.margin[TOP] = 0.0;
+            }
+            if bottom {
+                e.margin[BOTTOM] = 0.0;
+            }
         }
         if let Some((_, open)) = self.joined.filter(|j| j.0 == id) {
             e.shared = [TOP, BOTTOM].into_iter().zip(open).filter(|o| o.1).map(|o| e.margin[o.0]).sum();
@@ -1068,8 +1088,9 @@ impl<'a> Layouter<'a> {
     fn control_height(&mut self, s: &ComputedStyle, control: &ControlSize, content: f32) -> f32 {
         let line = self.line_height(s);
         match control {
-            ControlSize::Button | ControlSize::Field { .. } | ControlSize::Picker | ControlSize::Menu { .. } => content.max(line),
+            ControlSize::Text { .. } | ControlSize::Button | ControlSize::Field { .. } | ControlSize::Picker | ControlSize::Menu { .. } => content.max(line),
             ControlSize::Area { rows, .. } => rows * line,
+            ControlSize::List { rows: 0.0 } => content,
             ControlSize::List { rows } => rows * (line + 2.0),
         }
     }
@@ -1083,6 +1104,8 @@ impl<'a> Layouter<'a> {
         let (average, max) = self.fonts.char_widths(&s.text);
         match control {
             ControlSize::Button => self.inline_intrinsic(id).1,
+            // There is always room for the caret.
+            ControlSize::Text { extra } => self.inline_intrinsic(id).1.ceil().max(1.0) + extra,
             ControlSize::Field { cols } => {
                 // Chrome never uses less than the nearest whole pixel.
                 let average = average.max(average.round());
@@ -1182,7 +1205,7 @@ impl<'a> Layouter<'a> {
         if let Some(shift) = align::content_shift(s.align_content, free).filter(|_| blocks && s.display != Display::TableCell) {
             dy += shift;
         } else if b.center_content {
-            dy += (free / 2.0).max(0.0).floor();
+            dy += (free / 2.0).max(0.0);
         }
         let dx = e.bp(LEFT);
         for k in &mut c.children {
@@ -1464,7 +1487,7 @@ impl<'a> Layouter<'a> {
                 (Some(size.unwrap_or((300.0, 150.0))), size.is_some())
             }
         };
-        let mut size = size.map(|s| turn.size(s));
+        let mut size = size.map(|z| turn.size((z.0 * s.zoom, z.1 * s.zoom)));
         if contained.width {
             size = size.map(|z| (s.contained_size(true), z.1));
         }
@@ -1729,7 +1752,7 @@ impl<'a> Layouter<'a> {
             && matches!(b.kind, BoxKind::BlockContainer | BoxKind::InlineContainer);
         let basis = match b.kind {
             _ if through => self.basis,
-            BoxKind::Table | BoxKind::Grid => None,
+            BoxKind::Table => None,
             _ => {
                 let own = self.own_height(id, &e).map(|h| (h - e.bp_v()).max(0.0));
                 let passed = self.height_for_children(id, own, self.basis, &e);
@@ -1747,7 +1770,7 @@ impl<'a> Layouter<'a> {
         let b = self.tree.get(id);
         let e = self.edges(id, 0.0);
         if let Some(control) = &b.control {
-            let empty = !matches!(**control, ControlSize::Field { .. } | ControlSize::Area { .. }) && !b.style.raw.is_empty() && b.style.containment().width;
+            let empty = !matches!(**control, ControlSize::Text { .. } | ControlSize::Field { .. } | ControlSize::Area { .. }) && !b.style.raw.is_empty() && b.style.containment().width;
             let w = if empty { b.style.contained_size(true) } else { self.control_width(id, control) } + e.bp_h();
             return (w, w);
         }

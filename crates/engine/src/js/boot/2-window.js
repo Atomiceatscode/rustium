@@ -935,17 +935,19 @@ class CSSNamespaceRule extends CSSRule {
   get cssText() { return `@namespace ${this.#prefix ? `${N.escapeCss(this.#prefix)} ` : ''}url(${N.quoted(this.#uri)});`; }
 }
 expose('CSSNamespaceRule', CSSNamespaceRule);
+const quoted = (s) => `"${s.replace(/["\\]/g, '\\$&').replace(/\n/g, '\\a ')}"`;
 class CSSPropertyRule extends CSSRule {
-  #name; #d = {}; #body;
-  constructor(key, sheet, parent, prelude, body) {
-    super(key, sheet, parent); this.#name = prelude; this.#body = strip(body);
-    for (const p of body.split(';')) { const i = p.indexOf(':'); if (i > 0) this.#d[p.slice(0, i).trim()] = p.slice(i + 1).trim(); }
+  #d;
+  constructor(key, sheet, parent, d) { super(key, sheet, parent); this.#d = d; }
+  get type() { this.#d; return 0; }
+  get name() { return this.#d[0]; }
+  get syntax() { return this.#d[1]; }
+  get inherits() { return this.#d[2]; }
+  get initialValue() { return this.#d[3]; }
+  get cssText() {
+    const [name, syntax, inherits, initial] = this.#d;
+    return `@property ${N.cssEscape(name)} { syntax: ${quoted(syntax)}; inherits: ${inherits};${initial === null ? '' : ` initial-value: ${initial};`} }`;
   }
-  get name() { return this.#name; }
-  get syntax() { return (this.#d.syntax ?? '').replace(/^["']|["']$/g, ''); }
-  get inherits() { return this.#d.inherits === 'true'; }
-  get initialValue() { return this.#d['initial-value'] ?? null; }
-  get cssText() { return `@property ${this.#name} { ${this.#body} }`; }
 }
 expose('CSSPropertyRule', CSSPropertyRule);
 const COUNTER_PARTS = { system: 'system', symbols: 'symbols', additiveSymbols: 'additive-symbols', negative: 'negative', prefix: 'prefix', suffix: 'suffix', range: 'range', pad: 'pad', speakAs: 'speak-as', fallback: 'fallback' };
@@ -1061,7 +1063,7 @@ function makeRules(css, sheet, parent, imports = []) {
       case 'function': { const f = body === null ? null : N.functionRule(rest); if (f) out.push(new CSSFunctionRule(...args, f, body)); break; }
       case 'keyframes': { const n = body === null ? null : N.keyframesName(rest); if (n !== null) { const r = new CSSKeyframesRule(...args, n, body), p = makeFrames(r); shownAs.set(r, p); out.push(p); } break; }
       case 'counter-style': { const n = N.counterName(rest); if (body !== null && n !== null) out.push(new CSSCounterStyleRule(...args, n, body)); break; }
-      case 'property': if (body !== null) out.push(new CSSPropertyRule(...args, rest, body)); break;
+      case 'property': { const p = body === null ? null : N.propertyRule(rest, body); if (p) out.push(new CSSPropertyRule(...args, p)); break; }
       default: out.push(new OtherRule(...args, body === null ? `${prelude};` : `${prelude} { ${strip(body)} }`));
     }
   }
@@ -1233,9 +1235,20 @@ for (const u of ['number', 'percent', 'em', 'ex', 'ch', 'ic', 'rem', 'lh', 'rlh'
 const CSS = extend({}, {
   supports(name, value) { need(arguments, 1, 'supports', 'CSS'); return arguments.length > 1 ? N.supports(name, value) : N.supports(name); },
   escape(s) { need(arguments, 1, 'escape', 'CSS'); return N.cssEscape(s); },
-  registerProperty({ name, syntax = '*', inherits, initialValue }) {
+  registerProperty(definition) {
+    need(arguments, 1, 'registerProperty', 'CSS');
+    const failed = "Failed to execute 'registerProperty' on 'CSS': ";
+    if (definition !== undefined && definition !== null && typeof definition !== 'object' && typeof definition !== 'function') throw new TypeError(`${failed}The provided value is not of type 'PropertyDefinition'.`);
+    let { inherits, initialValue, name, syntax = '*' } = definition ?? {};
+    for (const [k, v] of [['inherits', inherits], ['name', name]]) if (v === undefined) throw new TypeError(`${failed}Failed to read the '${k}' property from 'PropertyDefinition': Required member is undefined.`);
+    name = `${name}`; syntax = `${syntax}`; if (initialValue !== undefined) initialValue = `${initialValue}`;
+    if (!name.startsWith('--') || name.length < 3) throw new DOMException(`${failed}The name provided is not a custom property name.`, 'SyntaxError');
+    const wrong = N.canRegister(syntax, initialValue);
+    if (wrong !== null) throw new DOMException(failed + wrong, 'SyntaxError');
+    if (registered.has(name)) throw new DOMException(`${failed}The name provided has already been registered.`, 'InvalidModificationError');
+    registered.add(name);
     const s = new CSSStyleSheet();
-    s.replaceSync(`@property ${name} { syntax: "${syntax}"; inherits: ${!!inherits}; ${initialValue === undefined ? '' : `initial-value: ${initialValue};`} }`);
+    s.replaceSync(`@property ${N.cssEscape(name)} { syntax: ${quoted(syntax)}; inherits: ${!!inherits}; ${initialValue === undefined ? '' : `initial-value: ${initialValue};`} }`);
     extraSheets.push(sheetState(s).slot); applyFonts();
   },
   ...units,
@@ -1245,7 +1258,7 @@ hide(global, 'CSS', CSS);
 
 // ---- fonts ---------------------------------------------------------------
 
-const extraSheets = [], faces = new Set();
+const registered = new Set(), extraSheets = [], faces = new Set();
 let faceSheet = null;
 const fontSheets = () => faceSheet === null ? extraSheets : [faceSheet, ...extraSheets];
 function applyFonts() { document.adoptedStyleSheets; applyAdopted.get(document)(); }

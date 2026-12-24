@@ -75,7 +75,7 @@ pub fn computed_names() -> &'static [&'static str] {
 const KEPT: &[&str] = &[
     "border-spacing", "mask-position",
     "offset", "marker",
-    "scroll-timeline", "view-timeline", "timeline-trigger",
+    "timeline-trigger",
 ];
 
 /// The property that another name stands for.
@@ -110,6 +110,9 @@ pub fn accepts(name: &str, value: &[Token]) -> bool {
         let w = words(t);
         position(w.iter().map(|t| serialize(name, t)).collect()).is_some()
     }) {
+        return false;
+    }
+    if canonical(name) == "animation" && !is_wide(value) && commas(value).iter().any(|t| animation_row(&words(trim(t))).is_none()) {
         return false;
     }
     let Some(value) = &crate::grammar::arrange(name, value) else { return false };
@@ -784,29 +787,17 @@ pub fn expand(name: &str, value: &[Token]) -> Vec<(&'static str, String)> {
             let mut times = times.into_iter();
             vec![property, times.next(), easing, times.next(), behavior]
         }),
-        "animation" => layers(i, value, |w| {
-            let mut out: Vec<Option<String>> = vec![None; i.longhands.len()];
-            for t in w {
-                let id = ident(t);
-                let at = if is_time(t) {
-                    if out[0].is_none() { 0 } else { 2 }
-                } else if matches!(t, [Token::Function(_), ..]) || EASINGS.contains(&id.as_str()) {
-                    1
-                } else if id == "infinite" || matches!(t, [Token::Number(_)]) {
-                    3
-                } else if matches!(id.as_str(), "normal" | "reverse" | "alternate" | "alternate-reverse") {
-                    4
-                } else if matches!(id.as_str(), "forwards" | "backwards" | "both") {
-                    5
-                } else if matches!(id.as_str(), "running" | "paused") {
-                    6
-                } else {
-                    7
-                };
-                out[at] = Some(serialize("animation-name", t));
-            }
-            out
+        // The name comes first, then the axis and insets in any order.
+        "scroll-timeline" | "view-timeline" => layers(i, value, |w| {
+            let is_axis = |t: &&&[Token]| crate::timeline::Axis::parse(&ident(t)).is_some();
+            let rest = w.get(1..).unwrap_or_default();
+            let inset: Vec<String> = rest.iter().filter(|t| !is_axis(t)).map(|t| serialize("view-timeline-inset", t)).collect();
+            let inset = if inset.len() == 2 && inset[0] == inset[1] { inset[0].clone() } else { inset.join(" ") };
+            let axis = rest.iter().find(is_axis).map(|t| ident(t));
+            let or = |v: Option<String>, usual: &str| Some(v.filter(|v| !v.is_empty()).unwrap_or(usual.into()));
+            vec![w.first().map(|t| serialize("view-timeline-name", t)), or(axis, "block"), or(Some(inset), "auto")]
         }),
+        "animation" => layers(i, value, |w| animation_row(w).unwrap_or_default()),
         "list-style" => {
             let mut out = all("initial");
             for t in &w {
@@ -1024,6 +1015,38 @@ pub fn expand(name: &str, value: &[Token]) -> Vec<(&'static str, String)> {
 
 fn flex(i: &'static Info, grow: &str, shrink: &str, basis: &str) -> Vec<(&'static str, String)> {
     i.longhands.iter().copied().zip([grow, shrink, basis].map(str::to_string)).collect()
+}
+
+/// The longhands of one animation in the shorthand, if it is a valid one.
+fn animation_row(w: &[&[Token]]) -> Option<Vec<Option<String>>> {
+    let mut out: Vec<Option<String>> = vec![None; 8];
+    for t in w {
+        let id = ident(t);
+        let at = if is_time(t) {
+            if out[0].is_none() { 0 } else { 2 }
+        } else if matches!(t, [Token::Function(f), ..] if !f.eq_ignore_ascii_case("ident")) || EASINGS.contains(&id.as_str()) {
+            1
+        } else if id == "infinite" || matches!(t, [Token::Number(_)]) {
+            3
+        } else if matches!(id.as_str(), "normal" | "reverse" | "alternate" | "alternate-reverse") {
+            4
+        } else if matches!(id.as_str(), "forwards" | "backwards" | "both") {
+            5
+        } else if matches!(id.as_str(), "running" | "paused") {
+            6
+        } else if id == "auto" && out[0].is_none() {
+            0
+        } else {
+            7
+        };
+        // A word that has its place already is the name.
+        let at = if out[at].is_some() && matches!(t, [Token::Ident(_)]) { 7 } else { at };
+        if out[at].is_some() || at == 7 && is_wide(t) {
+            return None;
+        }
+        out[at] = Some(serialize("animation-name", t));
+    }
+    Some(out)
 }
 
 const EASINGS: &[&str] = &["ease", "linear", "ease-in", "ease-out", "ease-in-out", "step-start", "step-end"];
@@ -1412,7 +1435,15 @@ pub fn compose(name: &str, longhands: &[&str], v: &[&str]) -> String {
             whole_font(&|l| value(l).to_string(), longhands).unwrap_or_default()
         }
         "transition" | "animation" => {
-            let columns: Vec<Vec<&str>> = v.iter().map(|x| split_top(x)).collect();
+            let mut columns: Vec<Vec<&str>> = v.iter().map(|x| split_top(x)).collect();
+            if name == "animation" {
+                // Timelines and ranges have no place in it.
+                let usual = |k: usize, c: &[&str]| c == ["initial"] || c == [info(longhands[k]).map_or("", |i| i.initial)];
+                if (8..columns.len()).any(|k| !usual(k, &columns[k])) {
+                    return String::new();
+                }
+                columns.truncate(8);
+            }
             let count = columns.iter().map(Vec::len).max().unwrap_or(1);
             let rows = (0..count).map(|k| {
                 let row = columns.iter().zip(longhands).filter_map(|(c, l)| {
@@ -1473,6 +1504,20 @@ pub fn compose(name: &str, longhands: &[&str], v: &[&str]) -> String {
                 return String::new();
             }
             (0..count).map(|k| mask_text(&layer(k))).collect::<Vec<_>>().join(", ")
+        }
+        "scroll-timeline" | "view-timeline" => {
+            let columns: Vec<Vec<&str>> = v.iter().map(|x| split_top(x)).collect();
+            // All lists must be as long as the first.
+            let count = columns[0].len();
+            if columns.iter().any(|c| c.len() != count && *c != ["initial"]) {
+                return String::new();
+            }
+            let row = |k: usize| {
+                let of = |i: usize| columns.get(i).map(|c| c[k % c.len()]).filter(|x| *x != "initial");
+                let inset = of(2).filter(|x| *x != "auto" && *x != "auto auto");
+                [Some(of(0).unwrap_or("none")), of(1).filter(|x| *x != "block"), inset].into_iter().flatten().collect::<Vec<_>>().join(" ")
+            };
+            (0..count).map(row).collect::<Vec<_>>().join(", ")
         }
         "animation-range" => {
             let (a, b) = (split_top(v[0]), split_top(v[1]));

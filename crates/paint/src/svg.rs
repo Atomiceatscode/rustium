@@ -88,12 +88,19 @@ pub fn draw(
     fonts: Option<&mut FontContext>,
     res: Option<&mut Resources>,
 ) {
+    // With `zoom` the drawing becomes larger as a whole.
+    let k = styles.get(node).map_or(1.0, |s| s.zoom);
+    let (content, m) = if k == 1.0 {
+        (*content, *m)
+    } else {
+        (Rect::new(content.x0 / k, content.y0 / k, content.w() / k, content.h() / k), m.then(Matrix::scale(k, k)))
+    };
     let mut r = Renderer::new(doc, styles, node, clip.clone(), canvas, (content.w(), content.h()), fonts, res);
     if let Some((scene, foreign)) = boxes {
         (r.scene, r.foreign) = (Some(scene), foreign);
     }
     r.base = m.mean_scale();
-    r.viewport_element(node, content, m, 0);
+    r.viewport_element(node, &content, &m, 0);
 }
 
 /// Finds the topmost element inside an `<svg>` element at a device position.
@@ -122,6 +129,22 @@ pub fn hit(
         Mode::Probe(_, _, found) => found,
         _ => Vec::new(),
     }
+}
+
+/// The lines of a shape in the document, and whether they end where they began.
+pub(crate) fn lines_of(doc: &Document, styles: &StyleTree, node: NodeId) -> Option<(Vec<Vec<(f32, f32)>>, bool)> {
+    let mut canvas = Canvas::new(1, 1);
+    let clip = Clip::new(canvas.bounds());
+    let r = Renderer::new(doc, styles, node, clip, &mut canvas, (300.0, 150.0), None, None);
+    let lines = r.outline(doc.element(node)?, styles.get(node)?, 0.001)?.lines;
+    let closed = lines.last().is_some_and(|l| l.closed);
+    let close = |mut l: Line| {
+        if l.closed && l.points.first() != l.points.last() {
+            l.points.push(l.points[0]);
+        }
+        l.points
+    };
+    Some((lines.into_iter().map(close).collect(), closed))
 }
 
 /// The spaces around the `foreignObject` elements inside an `<svg>` element.
@@ -182,7 +205,7 @@ pub fn render_document_with(source: &str, min_pixels: f32, fragment: &str, load:
         }
         (w, h, None) => (w.unwrap_or(300.0), h.unwrap_or(150.0)),
     };
-    let (mut b, region) = draw_vector(&v, size, &|w, h| {
+    let (mut b, region) = draw_vector(&v, size, false, &|w, h| {
         let k = (min_pixels / w.max(h)).max(1.0).min(4096.0 / w.max(h));
         ((w * k).ceil(), (h * k).ceil())
     })?;
@@ -205,12 +228,12 @@ fn own_size(e: &Element) -> (Option<f32>, Option<f32>, Option<f32>) {
 }
 
 /// Draws an image again, `size` large and with other pixels.
-pub(crate) fn redraw(v: &Vector, size: (f32, f32), pixels: (u32, u32)) -> Option<Bitmap> {
-    draw_vector(v, size, &|_, _| (pixels.0 as f32, pixels.1 as f32)).map(|b| b.0)
+pub(crate) fn redraw(v: &Vector, size: (f32, f32), pixels: (u32, u32), dark: bool) -> Option<Bitmap> {
+    draw_vector(v, size, dark, &|_, _| (pixels.0 as f32, pixels.1 as f32)).map(|b| b.0)
 }
 
 /// The flag tells whether only a part was drawn, as the fragment asks for.
-fn draw_vector(v: &Vector, size: (f32, f32), pixels: &dyn Fn(f32, f32) -> (f32, f32)) -> Option<(Bitmap, bool)> {
+fn draw_vector(v: &Vector, size: (f32, f32), dark: bool, pixels: &dyn Fn(f32, f32) -> (f32, f32)) -> Option<(Bitmap, bool)> {
     let mut doc = rustium_html::parse(&v.source, false);
     let root = doc.descendants(Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.name == "svg"))?;
     let sheets: Vec<_> = doc
@@ -239,7 +262,7 @@ fn draw_vector(v: &Vector, size: (f32, f32), pixels: &dyn Fn(f32, f32) -> (f32, 
         }
         None => (w, h),
     };
-    let vp = Viewport { width: w, height: h, scale: 1.0, ..Default::default() };
+    let vp = Viewport { width: w, height: h, scale: 1.0, dark, ..Default::default() };
     let styles = Stylist::new(&sheets, vp, false).style_document(&doc, &MatchContext::default(), &NoFonts, None);
     let (pw, ph) = pixels(w, h);
     let (pw, ph) = (pw.max(1.0), ph.max(1.0));
@@ -927,15 +950,21 @@ impl<'a> Renderer<'a> {
         }
         // The property takes the place of the attribute.
         let mut m = *m;
-        let moved = style.translate.is_some() || style.rotate.is_some() || style.scale.is_some();
-        if moved || !style.transform.is_empty() {
+        if style.is_transformed() {
             let (w, h) = self.viewport;
             let mut area = Rect::new(0.0, 0.0, w, h);
             let own = |t: &Token| ["fill-box", "content-box", "stroke-box", "border-box"].iter().any(|b| t.is_ident(b));
             if style.raw("transform-box").is_some_and(|v| v.iter().any(own)) {
                 area = self.bounding_box(n, &style, depth).unwrap_or(area);
             }
-            m = m.then(crate::transform_matrix(&style, area));
+            let motion = crate::path::motion(&style, &area, None, (self.doc, self.styles));
+            if motion.is_some() {
+                let mut placed = (*style).clone();
+                placed.motion = motion;
+                m = m.then(crate::transform_matrix(&placed, area));
+            } else {
+                m = m.then(crate::transform_matrix(&style, area));
+            }
         }
         if let Some(t) = e.attr("transform").filter(|_| style.transform.is_empty()) {
             m = m.then(transform(t));

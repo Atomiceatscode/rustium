@@ -72,7 +72,7 @@ const { AnimationEvent, TransitionEvent } = global;
 
 class AnimationPlaybackEvent extends Event {
   #c; #t;
-  constructor(type, init = {}) { super(type, init); this.#c = init?.currentTime == null ? null : +init.currentTime; this.#t = init?.timelineTime == null ? null : +init.timelineTime; }
+  constructor(type, init = {}) { super(type, init); const t = (v) => v == null ? null : v instanceof global.CSSNumericValue ? v : +v; this.#c = t(init?.currentTime); this.#t = t(init?.timelineTime); }
   get currentTime() { return this.#c; } get timelineTime() { return this.#t; }
 }
 expose('AnimationPlaybackEvent', AnimationPlaybackEvent);
@@ -90,6 +90,105 @@ class DocumentTimeline extends AnimationTimeline {
   get currentTime() { return this.#dead ? null : N.anim('now') - this.#origin; }
 }
 expose('DocumentTimeline', DocumentTimeline);
+// ---- timelines that go by scrolling ----
+const numbers = new WeakMap(), madeOf = new Map(); // The numbers of such timelines, and the objects for them.
+const percent = (v) => v === null || v === undefined ? null : global.CSS.percent(v);
+const AXES = ['block', 'inline', 'x', 'y'];
+const readAxis = (o) => o.axis === undefined ? 'block' : oneOf(o.axis, AXES, 'ScrollAxis');
+class ScrollTimeline extends AnimationTimeline {
+  #source; #axis;
+  constructor(options = {}, id, info) {
+    super(PRIVATE);
+    if (options === PRIVATE) { if (id !== null) keepTimeline(this, id); this.#source = info?.[1]; this.#axis = info?.[2]; return; }
+    const o = options ?? {}, axis = readAxis(o), source = o.source;
+    if (source !== undefined && source !== null && !(source instanceof Element)) throw new TypeError("Failed to construct 'ScrollTimeline': Failed to read the 'source' property from 'ScrollTimelineOptions': Failed to convert value to 'Element'.");
+    this.#axis = axis; this.#source = source === undefined ? document.scrollingElement : source;
+    keepTimeline(this, N.anim('timeline', null, false, this.#source, axis));
+  }
+  get source() { return this.#source ?? null; }
+  get axis() { return this.#axis; }
+  get currentTime() { return percent(N.anim('timelineNow', numbers.get(this))); }
+  get duration() { return percent(100); }
+}
+function keepTimeline(t, id) { numbers.set(t, id); madeOf.set(id, new WeakRef(t)); }
+expose('ScrollTimeline', ScrollTimeline);
+Object.defineProperty(ScrollTimeline, 'length', { value: 0, configurable: true });
+const insetText = (v) => {
+  if (v === undefined || v === null || v === 'auto') return 'auto';
+  if (v instanceof global.CSSStyleValue) v = [v];
+  if (typeof v === 'string') { if (!global.CSS.supports('view-timeline-inset', v)) throw new TypeError(`Invalid inset`); return v; }
+  const l = [...v];
+  if (!l.length || l.length > 2) throw new TypeError('Invalid inset');
+  return l.map((x) => {
+    if (x === 'auto') return x;
+    if (typeof x === 'string') x = global.CSSNumericValue.parse(x);
+    if (x instanceof global.CSSKeywordValue) { if (x.value !== 'auto') throw new TypeError('Invalid inset'); return 'auto'; }
+    if (!(x instanceof global.CSSNumericValue) || !global.CSS.supports('view-timeline-inset', `${x}`)) throw new TypeError('Invalid inset');
+    return `${x}`;
+  }).join(' ');
+};
+class ViewTimeline extends ScrollTimeline {
+  #subject; #axis;
+  constructor(options = {}, id, info) {
+    if (options === PRIVATE) { super(PRIVATE, id); this.#subject = info[1]; this.#axis = info[2]; return; }
+    const o = options ?? {}, axis = readAxis(o), subject = o.subject;
+    if (subject !== undefined && subject !== null && !(subject instanceof Element)) throw new TypeError("Failed to construct 'ViewTimeline': Failed to read the 'subject' property from 'ViewTimelineOptions': Failed to convert value to 'Element'.");
+    const inset = insetText(o.inset);
+    super(PRIVATE, null); this.#subject = subject ?? null; this.#axis = axis;
+    // Lengths can depend on the element.
+    let used = inset;
+    if (/[a-z]{2}/i.test(inset.replace(/auto|px/g, '')) && this.#subject) used = inset.replace(/(-?[\d.]+)(em|rem|ex|ch|v[hw]|vmin|vmax|cm|mm|in|pt|pc|q)\b/gi, (_, n, u) => `${N.lengthOf ? N.lengthOf(this.#subject, _) : toPx(this.#subject, +n, u.toLowerCase())}px`);
+    keepTimeline(this, N.anim('timeline', null, true, this.#subject, axis, used));
+  }
+  get subject() { return this.#subject; }
+  get source() { return N.anim('timelineInfo', numbers.get(this))?.[3] ?? null; }
+  get axis() { return this.#axis; }
+  get startOffset() { this.#subject; const v = N.anim('timelineInfo', numbers.get(this))?.[4] ?? null; return v === null ? null : global.CSS.px(v); }
+  get endOffset() { this.#subject; const v = N.anim('timelineInfo', numbers.get(this))?.[5] ?? null; return v === null ? null : global.CSS.px(v); }
+}
+expose('ViewTimeline', ViewTimeline);
+Object.defineProperty(ViewTimeline, 'length', { value: 1, configurable: true });
+function toPx(n, v, unit) {
+  const size = (n) => parseFloat(global.getComputedStyle(n).fontSize), fixed = { cm: 96 / 2.54, mm: 9.6 / 2.54, in: 96, pt: 4 / 3, pc: 16, q: 2.4 / 2.54 };
+  switch (unit) {
+    case 'em': return v * size(n); case 'rem': return v * size(document.documentElement); case 'ex': case 'ch': return v * size(n) / 2;
+    case 'vh': return v * global.innerHeight / 100; case 'vw': return v * global.innerWidth / 100;
+    case 'vmin': return v * Math.min(global.innerHeight, global.innerWidth) / 100; case 'vmax': return v * Math.max(global.innerHeight, global.innerWidth) / 100;
+    default: return v * fixed[unit];
+  }
+}
+/** The object for a timeline that a style sheet has made. */
+function timelineObject(id) {
+  if (id === null) return null;
+  if (id === 0) return timeline;
+  const old = madeOf.get(id)?.deref();
+  if (old) return old;
+  const info = N.anim('timelineInfo', id);
+  return info[0] ? new ViewTimeline(PRIVATE, id, info) : new ScrollTimeline(PRIVATE, id, info);
+}
+/** What animations call a timeline: none, that of the page or a number. */
+const clockOf = (t) => t instanceof ScrollTimeline ? numbers.get(t) : t === null || t.currentTime === null ? null : 0;
+/** A place on a timeline, from its text. */
+function placeOf(s) {
+  if (s === 'normal') return s;
+  const m = /^([a-z][a-z-]*)?(?:\s+|$|^)(.*)$/.exec(s), name = m && !m[1]?.startsWith('calc') ? m[1] ?? null : null, rest = name ? s.slice(name.length).trim() : s;
+  return { rangeName: name ?? 'none', offset: rest ? global.CSSNumericValue.parse(rest) : null };
+}
+const place = (v, end) => {
+  const o = placeOf(v);
+  if (typeof o === 'object') { o.offset ??= percent(end ? 100 : 0); if (o.rangeName === 'none') o.rangeName = null; }
+  return o;
+};
+/** The text of a place that a script gives. */
+function placeText(v, n) {
+  if (typeof v === 'object' && v !== null && !(v instanceof global.CSSNumericValue)) {
+    if (v instanceof global.CSSKeywordValue) return v.value;
+    const name = v.rangeName, offset = v.offset;
+    if (offset !== undefined && offset !== null && !(offset instanceof global.CSSNumericValue)) throw new TypeError('CSSNumericValue must be a length or percentage for animation range.');
+    return `${name === undefined || name === null || name === 'none' ? '' : name}${offset === undefined || offset === null ? '' : ` ${offset}`}`.trim() || 'normal';
+  }
+  return `${v}`;
+}
 const timeline = new DocumentTimeline(), timelines = new WeakMap([[document, timeline]]);
 
 // ---- timing ----
@@ -132,7 +231,21 @@ const kebab = (k) => k === 'cssFloat' ? 'float' : k === 'cssOffset' ? 'offset' :
 const camel = (k) => k === 'float' ? 'cssFloat' : k === 'offset' ? 'cssOffset' : k.startsWith('--') ? k : k.replace(/^-(?=webkit-)/, '').replace(/-([a-z])/g, (_, c) => c.toUpperCase());
 let probe;
 const animatable = (k) => k.startsWith('--') || !k.includes('-') && !/^(animation|transition)/.test(k) && (k === 'cssFloat' || k === 'cssOffset' || k !== 'offset' && k !== 'float' && (probe ??= global.getComputedStyle(document.documentElement ?? document.createElement('a')), k in probe) && typeof probe[k] === 'string');
-const offsetOf = (v) => v === undefined || v === null ? null : finite(v, 'double');
+const offsetOf = (v) => {
+  if (v === undefined || v === null || typeof v === 'number') return v === undefined || v === null ? null : finite(v, 'double');
+  const isPlace = typeof v === 'object' || typeof v === 'string' && !(v.trim() !== '' && isFinite(+v));
+  if (!isPlace) return finite(v, 'double');
+  // A place on the timeline.
+  if (v instanceof global.CSSUnitValue && v.unit === 'percent') return v.value / 100;
+  const s = placeText(v);
+  if (typeof v === 'string' && !/^\s*[a-z-]+\s/i.test(s)) {
+    let n; try { n = global.CSSNumericValue.parse(s); n = n.to('percent').value / 100; } catch { throw new TypeError('Invalid keyframe offset.'); }
+    return n;
+  }
+  if (!/^\s*[a-z-]+\s+\S/i.test(s) || !global.CSS.supports('animation-range-start', s)) throw new TypeError('Invalid keyframe offset.');
+  try { global.CSSNumericValue.parse(s.trim().replace(/^\S+\s+/, '')).to('percent'); } catch { throw new TypeError('Invalid keyframe offset.'); }
+  return s;
+};
 const listOf = (v, f) => v !== null && typeof v === 'object' && callable(v[Symbol.iterator]) ? [...v].map(f) : [f(v)];
 /** Offset, known position, easing, composite, then properties and values. */
 function readKeyframes(input) {
@@ -180,7 +293,7 @@ function readKeyframes(input) {
   }
   let last = -Infinity;
   for (const k of out) {
-    if (k.offset === null) continue;
+    if (k.offset === null || typeof k.offset === 'string') continue;
     if (k.offset < 0 || k.offset > 1) throw new TypeError('Offsets must be null or in the range [0,1].');
     if (k.offset < last) throw new TypeError('Offsets must be monotonically non-decreasing.');
     last = k.offset;
@@ -201,12 +314,17 @@ class AnimationEffect {
   constructor(k, id) { if (k !== PRIVATE) throw new TypeError('Illegal constructor'); this.#i = id; effectOf.set(this, id); effects.set(id, new WeakRef(this)); }
   getTiming() { N.anim('timing', this.#i); return timingOf(this.#i); }
   getComputedTiming() {
-    const t = timingOf(this.#i), [localTime, progress, currentIteration, activeDuration, endTime] = N.anim('moment', this.#i);
+    const t = timingOf(this.#i), [localTime, progress, currentIteration, activeDuration, endTime, stretched] = N.anim('moment', this.#i);
     if (t.duration === 'auto') t.duration = 0;
     if (t.fill === 'auto') t.fill = 'none';
+    if (stretched !== null) return { ...t, duration: percent(stretched), activeDuration: percent(activeDuration), currentIteration, endTime: percent(endTime), localTime: percent(localTime), progress };
     return { ...t, activeDuration, currentIteration, endTime, localTime, progress };
   }
-  updateTiming(o = {}) { setTiming(this.#i, readTiming(o)); }
+  updateTiming(o = {}) {
+    const t = readTiming(o);
+    if (t.iterations === Infinity && N.anim('moment', this.#i)[5] !== null) throw new TypeError('iterations must be finite for animations with a timeline that has an end.');
+    setTiming(this.#i, t);
+  }
 }
 expose('AnimationEffect', AnimationEffect);
 class KeyframeEffect extends AnimationEffect {
@@ -243,7 +361,7 @@ class KeyframeEffect extends AnimationEffect {
   get iterationComposite() { return 'replace'; } set iterationComposite(v) {}
   getKeyframes() {
     return N.anim('frames', this.#i).map(([offset, computedOffset, easing, composite, ...p]) => {
-      const o = { offset, computedOffset, easing, composite };
+      const o = { offset: typeof offset === 'string' ? place(offset) : offset, computedOffset, easing, composite };
       for (let i = 0; i < p.length; i += 2) o[camel(p[i])] = p[i + 1];
       return o;
     });
@@ -254,7 +372,7 @@ expose('KeyframeEffect', KeyframeEffect);
 const effectObject = (id) => id === null ? null : effects.get(id)?.deref() ?? new KeyframeEffect(PRIVATE, id);
 
 class Animation extends EventTarget {
-  #i; #s; #e; #t; #id = ''; #replace = 'active';
+  #i; #s; #e; #t; #own; #id = ''; #replace = 'active';
   constructor(effect = null, tl = timeline, id, number) {
     super();
     const wrap = id === PRIVATE;
@@ -267,7 +385,8 @@ class Animation extends EventTarget {
     internals.set(this, this.#s); known.set(this.#i, new WeakRef(this));
     if (!wrap || !N.anim('pending', this.#i)) this.#s.ready.resolve();
     this.#t = tl;
-    if (!wrap && (tl === null || tl.currentTime === null)) N.anim('setTimeline', this.#i, false);
+    if (!wrap) { const c = clockOf(tl); if (c !== 0) N.anim('setTimeline', this.#i, c); }
+    this.#own = !wrap;
     this.#e = wrap ? effect : null;
     if (wrap && N.anim('state', this.#i) === 'finished') this.#s.finished.resolve();
     if (!wrap && effect) this.effect = effect;
@@ -280,13 +399,24 @@ class Animation extends EventTarget {
     if (v) { const o = owners.get(v); if (o && o !== this) o.#e = null; owners.set(v, this); }
     this.#e = v; op('setEffect', this.#i, v ? effectOf.get(v) : null);
   }
-  get timeline() { return this.#t; }
-  set timeline(v) { if (v !== null && !(v instanceof AnimationTimeline)) throw new TypeError("Failed to set the 'timeline' property on 'Animation': Failed to convert value to 'AnimationTimeline'."); this.#t = v; op('setTimeline', this.#i, v !== null && v.currentTime !== null); }
-  get startTime() { return N.anim('start', this.#i); }
-  set startTime(v) { op('setStart', this.#i, time(v)); }
-  get currentTime() { return N.anim('current', this.#i); }
+  get timeline() { return this.#own ? this.#t : this.#t = timelineObject(N.anim('clock', this.#i)); }
+  get #finite() { return this.timeline instanceof ScrollTimeline; }
+  #time(v) {
+    if (v === null || v === undefined) return null;
+    if (!this.#finite) return time(v);
+    if (typeof v === 'object' && v.unit === 'percent') return v.value;
+    if (typeof v !== 'object') throw error('NotSupportedError', 'Invalid time value. Progress based animations require percentage values.');
+    throw new TypeError('Invalid time value. Progress based animations require percentage values.');
+  }
+  set timeline(v) { if (v !== null && !(v instanceof AnimationTimeline)) throw new TypeError("Failed to set the 'timeline' property on 'Animation': Failed to convert value to 'AnimationTimeline'."); this.#t = v; this.#own = true; op('setTimeline', this.#i, clockOf(v)); }
+  get rangeStart() { return place(N.anim('range', this.#i, 0), 0); } set rangeStart(v) { this.#range(0, v); }
+  get rangeEnd() { return place(N.anim('range', this.#i, 1), 1); } set rangeEnd(v) { this.#range(1, v); }
+  #range(end, v) { let s = placeText(v); const n = this.#e?.target; if (n) s = s.replace(/(-?[\d.]+)(em|rem|ex|ch|v[hw]|vmin|vmax|cm|mm|in|pt|pc|q)\b/gi, (_, x, u) => `${toPx(n, +x, u.toLowerCase())}px`); if (!op('setRange', this.#i, end, s)) throw new TypeError(`Animation range ${end ? 'end' : 'start'} is not valid.`); }
+  get startTime() { const v = N.anim('start', this.#i); return this.#finite ? percent(v) : v; }
+  set startTime(v) { op('setStart', this.#i, this.#time(v)); }
+  get currentTime() { const v = N.anim('current', this.#i); return this.#finite ? percent(v) : v; }
   set currentTime(v) {
-    v = time(v);
+    v = this.#time(v);
     if (v === null) { if (N.anim('current', this.#i) !== null) throw new TypeError("Failed to set the 'currentTime' property on 'Animation': currentTime may not be changed from resolved to unresolved"); return; }
     op('setCurrent', this.#i, v);
   }
@@ -296,13 +426,13 @@ class Animation extends EventTarget {
   get replaceState() { return this.#replace; }
   get ready() { this.pending; settle(); return this.#s.ready.promise; } get finished() { this.pending; settle(); return this.#s.finished.promise; }
   get id() { return this.#id; } set id(v) { this.#id = `${v}`; }
-  get overallProgress() { const t = this.currentTime, e = this.#e?.getComputedTiming().endTime ?? 0; return t === null ? null : e === 0 ? (t < 0 ? 0 : 1) : e === Infinity ? 0 : Math.min(Math.max(t / e, 0), 1); }
+  get overallProgress() { const t = N.anim('current', this.#i), m = this.#e ? N.anim('moment', effectOf.get(this.#e)) : null, e = m ? m[4] : 0; return t === null ? null : e === 0 ? (t < 0 ? 0 : 1) : e === Infinity ? 0 : Math.min(Math.max(t / e, 0), 1); }
   play() { if (!op('play', this.#i)) throw invalid("Failed to execute 'play' on 'Animation': Cannot play reversed Animation with infinite target effect end."); }
   pause() { if (!op('pause', this.#i)) throw invalid("Failed to execute 'pause' on 'Animation': Cannot pause, Animation has infinite target effect end."); }
   finish() { if (!op('finish', this.#i)) throw invalid(`Failed to execute 'finish' on 'Animation': Cannot finish Animation with ${this.playbackRate === 0 ? 'a playbackRate of 0' : 'an infinite target effect end'}.`); }
   cancel() { op('cancel', this.#i); }
   reverse() {
-    if (this.#t === null || this.#t.currentTime === null) throw invalid("Failed to execute 'reverse' on 'Animation': Cannot reverse an animation with no active timeline");
+    const tl = this.timeline; if (tl === null || tl.currentTime === null) throw invalid("Failed to execute 'reverse' on 'Animation': Cannot reverse an animation with no active timeline");
     if (!op('reverse', this.#i)) throw invalid("Failed to execute 'reverse' on 'Animation': Cannot play reversed Animation with infinite target effect end.");
   }
   updatePlaybackRate(v) { op('updateRate', this.#i, finite(v, 'double')); }
@@ -344,6 +474,8 @@ fill(Element, {
     const tl = o && o.timeline !== undefined ? o.timeline : timeline;
     const a = new Animation(new KeyframeEffect(this, keyframes, options), tl);
     if (o?.id !== undefined) a.id = o.id;
+    if (o?.rangeStart !== undefined) a.rangeStart = o.rangeStart;
+    if (o?.rangeEnd !== undefined) a.rangeEnd = o.rangeEnd;
     a.play();
     return a;
   },
