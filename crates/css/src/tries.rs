@@ -192,6 +192,8 @@ fn mirrored(a: Alignment) -> Alignment {
         Align::SelfEnd => Align::SelfStart,
         Align::FlexStart => Align::FlexEnd,
         Align::FlexEnd => Align::FlexStart,
+        Align::FlowStart => Align::FlowEnd,
+        Align::FlowEnd => Align::FlowStart,
         Align::Left => Align::Right,
         Align::Right => Align::Left,
         a => a,

@@ -1190,7 +1190,7 @@ impl Layouter<'_> {
                 // The bottom border edge, whatever the margin.
                 return self.place_at(p, s, h, f.h + e.margin[p.over], groups);
             }
-            _ if s.is_scroll_container() && !b.center_content => None,
+            _ if s.is_scroll_container() && !b.center_content && !matches!(b.kind, BoxKind::Flex | BoxKind::Grid) => None,
             _ if b.center_content && f.last_baseline.is_none() && s.text.white_space == WhiteSpace::Pre => {
                 // Empty text fields align as though they contained text.
                 let m = self.line_metrics(&s.text);
@@ -1637,12 +1637,17 @@ impl Layouter<'_> {
                         Kind::Open(b) => self.edges(b, cw).bp(LEFT) != 0.0,
                         _ => false,
                     });
+                    let at_block = |y: f32| {
+                        let mut p = Pending::at_start(*b, cw, y, rtl);
+                        self.align_static(&mut p, style, cw);
+                        p
+                    };
                     let p = if !inline && begins {
-                        Pending::at_start(*b, cw, y, rtl)
+                        at_block(y)
                     } else if inline || height == 0.0 {
                         Pending { x, ..Pending::at_start(*b, cw, y, s.level % 2 == 1) }
                     } else {
-                        Pending::at_start(*b, cw, y + height, rtl)
+                        at_block(y + height)
                     };
                     match stack.last_mut() {
                         Some(o) => o.fragment.pending.push(p),

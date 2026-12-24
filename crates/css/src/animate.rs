@@ -1240,6 +1240,7 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
         "order" => set!(order),
         "grid-template-columns" => list!(grid_columns),
         "grid-template-rows" => list!(grid_rows),
+        "row-gap" | "column-gap" if [&a.row_gap, &b.row_gap].iter().any(|g| g.is_normal_gap()) && name == "row-gap" || name == "column-gap" && [&a.column_gap, &b.column_gap].iter().any(|g| g.is_normal_gap()) => false,
         "row-gap" => length!(row_gap),
         "column-gap" => length!(column_gap),
         "z-index" => match (a.z_index, b.z_index) {

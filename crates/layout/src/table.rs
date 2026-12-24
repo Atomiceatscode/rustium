@@ -679,8 +679,10 @@ impl Layouter<'_> {
                 content = f.children.iter().filter(|k| !k.style.is_out_of_flow()).map(|k| k.y + k.h + k.margin[BOTTOM]).fold(e.bp(TOP), f32::max) + e.bp(BOTTOM);
             }
             let free = (h - content).max(0.0);
+            let aligned = align::content_shift(self.style(c.id).align_content, h - content);
             let shift = match &self.style(c.id).vertical_align {
                 _ if turned.is_some() => 0.0,
+                _ if aligned.is_some() => aligned.unwrap_or(0.0),
                 VerticalAlign::Middle => free / 2.0,
                 VerticalAlign::Bottom => free,
                 VerticalAlign::Baseline => ascents[c.row] - f.first_baseline.unwrap_or(ascents[c.row]),

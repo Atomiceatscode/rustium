@@ -334,7 +334,9 @@ impl Divider<'_> {
     fn place(&self, mut f: Fragment, y: f32, out: &mut Vec<(usize, Fragment)>) {
         let first = self.at(y);
         if !divisible(&f) {
-            let k = if f.h > self.columns[first].height { first } else { self.at(y + f.h / 2.0) };
+            // Glyphs may be taller than their line, and so than the column.
+            let text = matches!(f.kind, FragmentKind::Text(_)) || f.style.display == Display::Inline;
+            let k = if !text && f.h > self.columns[first].height { first } else { self.at(y + f.h / 2.0) };
             f.y = y - self.columns[k].start;
             return out.push((k, f));
         }

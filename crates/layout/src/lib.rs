@@ -1104,8 +1104,12 @@ impl<'a> Layouter<'a> {
             self.add_marker(id, &mut c, w - e.bp_h(), e);
         }
         let mut dy = e.bp(TOP);
-        if b.center_content {
-            dy += ((h - e.bp_v() - c.height) / 2.0).max(0.0).floor();
+        let free = h - e.bp_v() - c.height;
+        let blocks = matches!(b.kind, BoxKind::BlockContainer | BoxKind::InlineContainer) && (b.node.is_some() || b.of.is_some());
+        if let Some(shift) = align::content_shift(s.align_content, free).filter(|_| blocks && s.display != Display::TableCell) {
+            dy += shift;
+        } else if b.center_content {
+            dy += (free / 2.0).max(0.0).floor();
         }
         let dx = e.bp(LEFT);
         for k in &mut c.children {
@@ -1129,6 +1133,14 @@ impl<'a> Layouter<'a> {
             l.iter_mut().for_each(|y| *y += dy);
             l
         });
+        if s.is_scroll_container() && !b.center_content {
+            // Content that is scrolled away does not count.
+            let within = |b: f32| b.clamp(0.0, h);
+            (f.first_baseline, f.last_baseline) = (f.first_baseline.map(within), f.last_baseline.map(within));
+            if matches!(b.kind, BoxKind::BlockContainer | BoxKind::InlineContainer) {
+                f.last_baseline = Some(h + e.margin[BOTTOM]);
+            }
+        }
         f.padding = e.padding;
         f.bars = bars_of(&b.style, e);
         f.tracks = c.tracks;
@@ -1221,8 +1233,10 @@ impl<'a> Layouter<'a> {
         if let (Some(from), Some(to)) = (t, b) {
             b = Some(to.min(cbh - from));
         }
-        // Tables are as large as their content too.
-        let replaced = matches!(self.tree.get(p.id).kind, BoxKind::Replaced(_) | BoxKind::Table);
+        // Tables are as large as their content too, unless they are told to fill
+        // the space.
+        let whole = matches!(self.tree.get(p.id).kind, BoxKind::Replaced(_) | BoxKind::Table);
+        let [replaced, replaced_high] = [s.justify_self, s.align_self].map(|a| whole && a.to != Align::Stretch);
 
         let around = self.tree.get(p.id).node.and_then(|n| self.bars.anchored.get(&n)).copied();
         if let Some(a) = around.filter(|_| s.inset.iter().all(|i| *i == Size::Auto)) {
@@ -1271,24 +1285,36 @@ impl<'a> Layouter<'a> {
                 c.width = Width::Exact(self.clamp_width(p.id, w, cbw, avail, &e));
             }
         }
-        if let (Some(t), Some(b), Size::Calc(z), false) = (t, b, &s.height, replaced) {
+        if let (Some(t), Some(b), Size::Calc(z), false) = (t, b, &s.height, replaced_high) {
             if z.is_auto() {
                 let h = height_of(s, &s.height, Some(cbh), &e, Some(cbh - t - b - e.margin_v()));
                 c.height = h.map(|h| self.clamp_height(p.id, h, Some(cbh), &e));
             }
         }
         let by_width = s.aspect_ratio.is_some() && s.align_self.to != Align::Stretch && (s.width != Size::Auto || matches!(c.width, Width::Exact(_)));
-        if let (Some(t), Some(b), Size::Auto, false, true) = (t, b, &s.height, replaced, align::fills(s.align_self) && !by_width) {
+        if let (Some(t), Some(b), Size::Auto, false, true) = (t, b, &s.height, replaced_high, align::fills(s.align_self) && !by_width) {
             c.height = Some(self.clamp_height(p.id, cbh - t - b - e.margin_v(), Some(cbh), &e));
         }
         let mut f = self.layout(p.id, c);
 
+        // What does not fit between the insets stays within the edges of
+        // these and of the block around it as far as it can.
+        let kept = |at: f32, [a, z]: [f32; 2], cb: f32, len: f32, m: [usize; 2], to: Alignment, course: align::Course| {
+            let whole = len + e.margin[m[0]] + e.margin[m[1]];
+            if whole <= cb - a - z || to.safe == Some(false) || align::fills(to) || m.iter().any(|&m| s.margin[m] == Size::Auto) {
+                return at;
+            }
+            let (from, end) = (a.min(0.0), (cb - z).max(cb) - whole);
+            let outer = at - e.margin[m[0]];
+            let outer = if end >= from { outer.clamp(from, end) } else if course.is_flipped() { end } else { from };
+            outer + e.margin[m[0]]
+        };
         let place = |start: Option<f32>, end: Option<f32>, cb: f32, len: f32, m: [usize; 2], stat: f32, to: Alignment, course: align::Course, spot: Option<align::Spot>| {
             let auto = [s.margin[m[0]] == Size::Auto, s.margin[m[1]] == Size::Auto];
             match (start, end) {
                 (Some(a), Some(z)) => {
                     let free = cb - a - z - len - e.margin[m[0]] - e.margin[m[1]];
-                    a + e.margin[m[0]]
+                    let at = a + e.margin[m[0]]
                         + match auto {
                             // What is too wide sticks out at the end.
                             [true, true] if free < 0.0 && m[0] == LEFT => if rtl { free } else { 0.0 },
@@ -1298,7 +1324,8 @@ impl<'a> Layouter<'a> {
                             // Text from right to left starts at the right.
                             _ if course.is_flipped() => free - course.offset(to, s.text.rtl, free),
                             _ => course.offset(to, s.text.rtl, free),
-                        }
+                        };
+                    kept(at, [a, z], cb, len, m, to, course)
                 }
                 (Some(a), None) => a + e.margin[m[0]],
                 (None, Some(z)) => cb - z - e.margin[m[1]] - len,

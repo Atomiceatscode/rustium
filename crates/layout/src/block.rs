@@ -143,6 +143,7 @@ impl Layouter<'_> {
             || s.is_floating()
             || s.is_out_of_flow()
             || crate::columns::wanted(b).is_some()
+            || b.node.is_some() && align::sided(s.align_content).is_some()
             || matches!(s.display, Display::FlowRoot | Display::InlineBlock | Display::TableCell | Display::TableCaption)
     }
 
@@ -194,6 +195,8 @@ impl Layouter<'_> {
                         TextAlign::End if !rtl => to,
                         _ => from,
                     } - flow.x;
+                } else {
+                    self.align_static(&mut p, &b.style, cw);
                 }
                 out.pending.push(p);
                 continue;
@@ -277,12 +280,42 @@ impl Layouter<'_> {
         (out, pending)
     }
 
+    /// Aligns a block that is taken out of the flow where it would have been.
+    pub(crate) fn align_static(&self, p: &mut Pending, parent: &ComputedStyle, cw: f32) {
+        let s = self.style(p.id);
+        let ways = [align::own(s.justify_self, parent.justify_items), align::own(s.align_self, parent.align_items)];
+        let [x, y] = ways.map(align::sided);
+        if let Some(to) = x {
+            p.x = 0.0;
+            let course = align::Course { reversed: false, across: Some(parent.text.rtl) };
+            p.spot = Some([align::Spot::new(cw, course, to), align::Spot::default()]);
+        }
+        if let Some(to) = y {
+            // There is no space to align in along the blocks.
+            p.spot.get_or_insert_default()[1] = align::Spot::new(0.0, align::Course::default(), to);
+        }
+    }
+
+    /// What `justify-self` says about a block, if it has to do with sides.
+    fn beside(&self, id: BoxId, parent: &BoxNode) -> Option<Alignment> {
+        let b = self.tree.get(id);
+        if b.node.is_none() && b.of.is_none() {
+            return None;
+        }
+        align::sided(align::own(b.style.justify_self, parent.style.justify_items))
+    }
+
     /// Horizontal position of an in-flow block, handling `auto` margins and
     /// the alignment `<center>` applies to blocks.
     pub(crate) fn block_x(&self, id: BoxId, cw: f32, w: f32, e: &Edges, parent: &BoxNode) -> f32 {
         let s = self.style(id);
         let free = cw - w - e.margin_h();
         let auto = (s.margin[LEFT] == Size::Auto, s.margin[RIGHT] == Size::Auto);
+        if let Some(a) = self.beside(id, parent).filter(|_| auto == (false, false)) {
+            let course = align::Course { reversed: false, across: Some(parent.style.text.rtl) };
+            let off = course.offset(a, s.text.rtl, free);
+            return if parent.style.text.rtl { cw - w - e.margin[RIGHT] - off } else { e.margin[LEFT] + off };
+        }
         let shift = match (auto, parent.style.text.text_align) {
             ((true, true), _) if free >= 0.0 => free / 2.0,
             ((true, false), _) if free >= 0.0 => free,
@@ -309,7 +342,7 @@ impl Layouter<'_> {
         let b = self.tree.get(id);
         let depth = self.push_decoration(&b.style);
         let e = self.edges(id, cw);
-        let c = Constraint::new(cw, ch, Width::Fill);
+        let c = Constraint::new(cw, ch, if self.beside(id, parent).is_some() { Width::Shrink(cw) } else { Width::Fill });
         let w = self.used_width(id, &c, &e);
         let h = self.definite_height(id, &c, &e, w);
         let x = self.block_x(id, cw, w, &e, parent);
@@ -359,7 +392,14 @@ impl Layouter<'_> {
         parent: &BoxNode,
     ) -> Fragment {
         let e = self.edges(id, cw);
-        let c = Constraint::new(cw, ch, Width::Fill);
+        let across = self.is_orthogonal(id) && align::own(self.style(id).justify_self, parent.style.justify_items).to == Align::Stretch;
+        let width = match self.style(id) {
+            _ if self.beside(id, parent).is_some() => Width::Shrink(cw),
+            // Lines that run across those around them fill it only if asked to.
+            s if across && s.width == Size::Auto => Width::Exact((cw - e.margin_h()).max(0.0)),
+            _ => Width::Fill,
+        };
+        let c = Constraint::new(cw, ch, width);
         let replaced = matches!(self.tree.get(id).kind, BoxKind::Replaced(_));
         let table = matches!(self.tree.get(id).kind, BoxKind::Table);
         let s = self.style(id);

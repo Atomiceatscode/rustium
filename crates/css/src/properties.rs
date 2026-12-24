@@ -1237,17 +1237,39 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
 
         // ---- flex and alignment ------------------------------------------
         "flex-direction" => keyword!(s.flex_direction, FlexDirection),
-        "flex-wrap" => keyword!(s.flex_wrap, FlexWrap),
-        "flex-flow" => {
+        "flex-wrap" => {
+            let (mut wrap, mut balance) = (None, false);
             while !c.done() {
-                let k = c.ident()?;
-                if let Some(d) = FlexDirection::from_keyword(&k) {
-                    s.flex_direction = d;
+                if !balance && c.eat_ident("balance") {
+                    balance = true;
+                } else if wrap.is_none() {
+                    wrap = Some(FlexWrap::from_keyword(&c.ident()?)?);
                 } else {
-                    s.flex_wrap = FlexWrap::from_keyword(&k)?;
+                    return None;
                 }
             }
+            s.flex_wrap = match wrap {
+                Some(FlexWrap::Nowrap) if balance => return None,
+                Some(FlexWrap::WrapReverse) if balance => FlexWrap::BalanceReverse,
+                Some(w) if !balance => w,
+                _ => FlexWrap::Balance,
+            };
             Some(())
+        }
+        "flex-flow" => {
+            let (mut direction, mut wrap) = (None, Vec::new());
+            while !c.done() {
+                let token = c.peek()?.clone();
+                let k = c.ident()?;
+                match FlexDirection::from_keyword(&k) {
+                    Some(d) if direction.is_none() => direction = Some(d),
+                    Some(_) => return None,
+                    None => wrap.extend([token, Token::Whitespace]),
+                }
+            }
+            s.flex_direction = direction.unwrap_or(FlexDirection::Row);
+            s.flex_wrap = FlexWrap::Nowrap;
+            if wrap.is_empty() { Some(()) } else { apply(s, "flex-wrap", crate::parser::trim(&wrap), ctx) }
         }
         "flex-grow" => set!(s.flex_grow, flex_factor(c)?),
         "flex-shrink" => set!(s.flex_shrink, flex_factor(c)?),
@@ -1295,7 +1317,7 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
         "place-items" | "place-content" | "place-self" => {
             let (a, b) = place(name, c)?;
             match name {
-                "place-items" => (s.align_items, s.justify_items) = (a, b),
+                "place-items" => (s.align_items, s.justify_items) = (a, legacy_of(b, ctx)),
                 "place-content" => (s.align_content, s.justify_content) = (a, b),
                 _ => (s.align_self, s.justify_self) = (a, b),
             }
@@ -1867,6 +1889,15 @@ fn list_style(c: &mut Cur) -> Option<ListStyle> {
     })
 }
 
+/// `legacy` without a side is what the parent has, if that is one with it.
+fn legacy_of(a: Alignment, ctx: &ApplyContext) -> Alignment {
+    match ctx.parent {
+        _ if !a.legacy || a.to != Align::Normal => a,
+        p if p.justify_items.legacy => p.justify_items,
+        _ => Alignment::new(Align::Normal),
+    }
+}
+
 /// The value of an alignment property.
 fn align(name: &str, c: &mut Cur) -> Option<Alignment> {
     let content = name.ends_with("content");
@@ -1879,7 +1910,7 @@ fn align(name: &str, c: &mut Cur) -> Option<Alignment> {
         "stretch" => return plain(Align::Stretch),
         "space-between" | "space-around" | "space-evenly" if content => return plain(Align::from_keyword(&first)?),
         "baseline" if name != "justify-content" => {
-            return plain(if c.eat_ident("last") { Align::LastBaseline } else { c.eat_ident("first"); Align::Baseline })
+            return plain(Align::Baseline)
         }
         "first" | "last" if name != "justify-content" => {
             return c.eat_ident("baseline").then(|| Alignment::new(if first == "last" { Align::LastBaseline } else { Align::Baseline }));
@@ -1897,7 +1928,7 @@ fn align(name: &str, c: &mut Cur) -> Option<Alignment> {
     };
     let to = Align::from_keyword(&word)?;
     let fits = match to {
-        Align::Center | Align::Start | Align::End | Align::FlexStart | Align::FlexEnd => true,
+        Align::Center | Align::Start | Align::End | Align::FlexStart | Align::FlexEnd | Align::FlowStart | Align::FlowEnd => true,
         Align::Left | Align::Right => across,
         Align::SelfStart | Align::SelfEnd => !content,
         Align::AnchorCenter => !content,

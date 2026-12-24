@@ -221,7 +221,7 @@ impl ComputedStyle {
             swap(&mut s.overflow_x, &mut s.overflow_y);
             s.aspect_ratio = s.aspect_ratio.map(|r| 1.0 / r);
             // Without a left and right they are the start.
-            for a in [&mut s.justify_content, &mut s.justify_items, &mut s.justify_self] {
+            for a in [&mut s.justify_content, &mut s.justify_items] {
                 if matches!(a.to, Align::Left | Align::Right) {
                     a.to = Align::Start;
                 }

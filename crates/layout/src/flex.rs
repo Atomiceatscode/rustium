@@ -3,6 +3,7 @@
 use crate::align::{fills, own, Course};
 use crate::boxes::*;
 use crate::*;
+use rustium_css::tokenizer::Token;
 
 struct Item {
     id: BoxId,
@@ -234,15 +235,21 @@ impl Layouter<'_> {
     /// Width of an item in a column container.
     fn cross_width(&mut self, item: &Item, cw: f32, ch: Option<f32>, main: Option<f32>, wraps: bool) -> f32 {
         let ax = Axes { row: false, over: Course::default(), main: [TOP, BOTTOM], cross: [LEFT, RIGHT] };
-        let avail = cw - item.e.margin_h();
+        let room = cw - item.e.margin_h();
+        // Balanced lines share the width.
+        let s = self.tree.get(item.id).node.and_then(|n| self.doc.flat_parent(n)).and_then(|n| self.styles.get(n)).filter(|s| wraps && s.flex_wrap.balances());
+        let avail = s.map_or(cw, |s| {
+            let n = least_lines(s) as f32;
+            (cw - resolve_gap(&s.column_gap, Some(cw)) * (n - 1.0)) / n
+        });
         // With more than one line, that comes once those have a size.
         if !wraps && self.stretches(item, ax) {
-            let w = self.clamp_width(item.id, avail, cw, avail, &item.e);
+            let w = self.clamp_width(item.id, room, cw, room, &item.e);
             return if self.tree.get(item.id).kind == BoxKind::Table { w.max(self.content_intrinsic(item.id).0) } else { w };
         }
         // Once the height is known, the width follows from an aspect ratio.
         let height = main.filter(|_| self.style(item.id).aspect_ratio.is_some());
-        let c = Constraint { height, ..Constraint::new(cw, ch, Width::Shrink(cw)) };
+        let c = Constraint { height, ..Constraint::new(cw, ch, Width::Shrink(avail)) };
         if matches!(self.tree.get(item.id).kind, BoxKind::Replaced(_)) {
             return self.layout(item.id, Constraint { height: main, ..c }).w;
         }
@@ -265,7 +272,7 @@ impl Layouter<'_> {
             FlexDirection::Column => (false, false),
             FlexDirection::ColumnReverse => (false, true),
         };
-        let wrap_reverse = s.flex_wrap == FlexWrap::WrapReverse;
+        let wrap_reverse = s.flex_wrap.is_reverse();
         let rtl = Some(s.text.rtl);
         let along = Course { reversed: main_reverse, across: rtl.filter(|_| row) };
         let over = Course { reversed: wrap_reverse, across: rtl.filter(|_| !row) };
@@ -296,21 +303,8 @@ impl Layouter<'_> {
             Some(h) => Some(h - e.bp_v()),
             None => height_of(s, &s.max_height, c.cbh, e, None).map(|h| self.clamp_height(id, h, c.cbh, e) - e.bp_v()),
         });
-        let mut lines: Vec<std::ops::Range<usize>> = Vec::new();
-        let (mut start, mut sum) = (0, 0.0);
-        for (i, it) in items.iter().enumerate() {
-            let outer = it.hypothetical + it.margin(ax.main);
-            let gap = if i > start { main_gap } else { 0.0 };
-            if wrap && i > start && longest.is_some_and(|l| sum + gap + outer > l + 0.01) {
-                lines.push(start..i);
-                (start, sum) = (i, outer);
-            } else {
-                sum += gap + outer;
-            }
-        }
-        if start < items.len() {
-            lines.push(start..items.len());
-        }
+        let long: Vec<f32> = items.iter().map(|it| it.hypothetical + it.margin(ax.main)).collect();
+        let lines = if wrap { lines_of(&long, main_gap, longest, s) } else if items.is_empty() { Vec::new() } else { vec![0..items.len()] };
 
         let natural = |items: &[Item]| {
             items.iter().map(|i| i.hypothetical + i.margin(ax.main)).sum::<f32>()
@@ -500,27 +494,21 @@ impl Layouter<'_> {
     }
 
     /// The widths of a container with columns that are `h` high.
-    fn wrapped_columns(&mut self, id: BoxId, h: f32) -> (f32, f32) {
+    fn wrapped_columns(&mut self, id: BoxId, h: Option<f32>) -> (f32, f32) {
         let s = self.style(id);
         let ax = Axes { row: false, over: Course::default(), main: [TOP, BOTTOM], cross: [LEFT, RIGHT] };
-        let gaps = [resolve_gap(&s.row_gap, Some(h)), resolve_gap(&s.column_gap, None)];
-        let (mut min, mut max, mut wide, mut used) = (0.0f32, 0.0f32, 0.0f32, None);
+        let gaps = [resolve_gap(&s.row_gap, h), resolve_gap(&s.column_gap, None)];
+        let (mut min, mut wide, mut long) = (0.0f32, Vec::new(), Vec::new());
         for k in self.ordered_items(id, &mut Contents::default()) {
             let (lo, hi) = self.outer_intrinsic(k);
-            let item = self.flex_item(k, ax, hi, Some(h), s);
-            let long = item.hypothetical + item.margin(ax.main);
+            let item = self.flex_item(k, ax, hi, h, s);
+            long.push(item.hypothetical + item.margin(ax.main));
+            wide.push(hi);
             min = min.max(lo);
-            used = match used {
-                Some(u) if u + gaps[0] + long > h + 0.01 => {
-                    max += wide + gaps[1];
-                    wide = 0.0;
-                    Some(long)
-                }
-                u => Some(u.map_or(0.0, |u| u + gaps[0]) + long),
-            };
-            wide = wide.max(hi);
         }
-        (min, max + wide)
+        let lines = lines_of(&long, gaps[0], h, s);
+        let max: f32 = lines.iter().map(|l| wide[l.clone()].iter().copied().fold(0.0, f32::max)).sum();
+        (min, max + gaps[1] * lines.len().saturating_sub(1) as f32)
     }
 
     pub(crate) fn flex_intrinsic(&mut self, id: BoxId) -> (f32, f32) {
@@ -528,9 +516,10 @@ impl Layouter<'_> {
         let row = matches!(s.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
         let gap = resolve_gap(&s.column_gap, None);
         let (mut min, mut max, mut n) = (0.0f32, 0.0f32, 0);
-        if let Some(h) = self.basis.filter(|_| !row && s.flex_wrap != FlexWrap::Nowrap) {
-            return self.wrapped_columns(id, h);
+        if !row && s.flex_wrap != FlexWrap::Nowrap && (self.basis.is_some() || least_lines(s) > 1) {
+            return self.wrapped_columns(id, self.basis);
         }
+        let mut wide = Vec::new();
         for &c in &self.tree.get(id).children {
             if self.style(c).is_out_of_flow() {
                 continue;
@@ -564,16 +553,79 @@ impl Layouter<'_> {
                 continue;
             }
             max += hi;
+            wide.push(hi);
             min = if s.flex_wrap == FlexWrap::Nowrap { min + lo } else { min.max(lo) };
             n += 1;
         }
         let gaps = gap * (n as f32 - 1.0).max(0.0);
-        max += gaps;
+        if row && least_lines(s) > 1 {
+            max = lines_of(&wide, gap, None, s).into_iter().map(|l| wide[l.clone()].iter().sum::<f32>() + gap * (l.len() - 1) as f32).fold(0.0, f32::max);
+        } else {
+            max += gaps;
+        }
         if s.flex_wrap == FlexWrap::Nowrap {
             min += gaps;
         }
         (min, max)
     }
+}
+
+/// The number of lines that a balanced container has at least.
+fn least_lines(s: &ComputedStyle) -> usize {
+    let n = s.raw("flex-line-count").filter(|_| s.flex_wrap.balances()).and_then(|v| match v.first() {
+        Some(Token::Number(n)) => Some(*n as usize),
+        _ => None,
+    });
+    n.unwrap_or(1).max(1)
+}
+
+/// Breaks items with these lengths into lines.
+fn lines_of(long: &[f32], gap: f32, limit: Option<f32>, s: &ComputedStyle) -> Vec<std::ops::Range<usize>> {
+    let floor = |l: f32| if s.flex_wrap.balances() { l.max(0.0) } else { l };
+    let too_long = |l: f32| limit.is_some_and(|m| l > m + 0.01);
+    let mut lines = Vec::new();
+    let (mut start, mut sum) = (0, 0.0);
+    for (i, &l) in long.iter().enumerate() {
+        let l = floor(l);
+        if i > start && too_long(sum + gap + l) {
+            lines.push(start..i);
+            (start, sum) = (i, l);
+        } else {
+            sum += l + if i > start { gap } else { 0.0 };
+        }
+    }
+    if start < long.len() {
+        lines.push(start..long.len());
+    }
+    let (n, k) = (long.len(), lines.len().max(least_lines(s)).min(long.len()));
+    if !s.flex_wrap.balances() || k < 2 || n > 2000 {
+        return lines;
+    }
+    // As many lines as needed whose lengths squared add up to the least,
+    // with as many items as possible on the first ones.
+    let mut best = vec![vec![(f64::INFINITY, n); n + 1]; k + 1];
+    best[0][n].0 = 0.0;
+    for left in 1..=k {
+        for i in (0..n).rev() {
+            let mut sum = 0.0f32;
+            for end in i + 1..=n {
+                sum += floor(long[end - 1]) + if end > i + 1 { gap } else { 0.0 };
+                if end > i + 1 && too_long(sum) {
+                    break;
+                }
+                let cost = f64::from(sum).powi(2) + best[left - 1][end].0;
+                if cost <= best[left][i].0 + 0.01 && cost.is_finite() {
+                    best[left][i] = (cost, end);
+                }
+            }
+        }
+    }
+    let mut at = 0;
+    (1..=k).rev().map(|left| {
+        let start = at;
+        at = best[left][start].1;
+        start..at
+    }).collect()
 }
 
 /// Resolves flexible lengths (§9.7). `space` excludes gaps.

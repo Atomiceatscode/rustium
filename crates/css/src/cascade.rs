@@ -1555,6 +1555,7 @@ fn adjust(s: &mut ComputedStyle, parent: &ComputedStyle, is_root: bool) {
         s.display = Display::InlineBlock;
     }
     if s.legacy_box && matches!(s.display, Display::Flex | Display::InlineFlex) {
+        s.flex_wrap = FlexWrap::Nowrap;
         if s.line_clamp.is_some() && s.legacy_box_vertical {
             s.display = if s.display == Display::Flex { Display::FlowRoot } else { Display::InlineBlock };
         } else if s.legacy_box_vertical {

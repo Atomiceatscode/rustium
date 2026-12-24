@@ -469,7 +469,7 @@ fn backwards(f: &Fragment) -> (bool, bool) {
     if matches!(s.display, Display::Flex | Display::InlineFlex) {
         let row = matches!(s.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
         let main = matches!(s.flex_direction, FlexDirection::RowReverse | FlexDirection::ColumnReverse);
-        let cross = s.flex_wrap == FlexWrap::WrapReverse;
+        let cross = s.flex_wrap.is_reverse();
         // Rows go along the lines of text.
         let across = row == (s.text.course().inline_sides()[0] % 2 == 1);
         (left, up) = if across { (left ^ main, up ^ cross) } else { (left ^ cross, up ^ main) };

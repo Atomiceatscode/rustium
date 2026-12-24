@@ -198,7 +198,10 @@ offset-path: none | <offset-path>
 offset-position: auto | normal | <position>
 offset-rotate: auto <zero-turn>^ | [ auto | reverse ] || <angle>
 offset: [ [ normal^ | auto | <position> ] [ [ none | <offset-path> ] [ <lp> || [ auto^ <zero-turn>^ | auto^ | [ auto | reverse ] || <angle> ] ]? ]? | [ none | <offset-path> ] [ <lp> || [ auto^ <zero-turn>^ | auto^ | [ auto | reverse ] || <angle> ] ]? ] [ [ / auto ]^ | / <position> ]?
-orphans widows: <integer1>
+orphans widows flex-line-count: <integer1>
+align-items align-self align-content justify-self justify-content: auto | normal | stretch | [ first^ | last ]? baseline | space-between | space-around | space-evenly | [ safe | unsafe ]? <ident>
+justify-items: normal | stretch | [ first^ | last ]? baseline | [ legacy && [ left | right | center ] ] | legacy | [ safe | unsafe ]? <ident>
+flex-wrap: nowrap | wrap | wrap-reverse | [ [ wrap^ | wrap-reverse ]? && balance ]
 outline: <line-width> || [ auto | none | dotted | dashed | solid | double | groove | ridge | inset | outset ] || <color>
 overflow-anchor: auto | none
 overflow-clip-margin: padding-box^ "0px" | padding-box^ && <zero> | [ content-box | border-box ] && <zero>^ | padding-box^ && <length> | [ content-box | border-box ] || <length>

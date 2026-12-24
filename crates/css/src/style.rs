@@ -138,9 +138,11 @@ keywords! {
     UnicodeBidi { Normal = "normal", Embed = "embed", Isolate = "isolate" | "-webkit-isolate",
                   Override = "bidi-override", IsolateOverride = "isolate-override", Plaintext = "plaintext" }
     FlexDirection { Row = "row", RowReverse = "row-reverse", Column = "column", ColumnReverse = "column-reverse" }
-    FlexWrap { Nowrap = "nowrap", Wrap = "wrap", WrapReverse = "wrap-reverse" }
+    FlexWrap { Nowrap = "nowrap", Wrap = "wrap", WrapReverse = "wrap-reverse", Balance = "balance",
+               BalanceReverse = "wrap-reverse balance" }
     /// Shared by the `justify-*` and `align-*` properties.
     Align { Auto = "auto", Normal = "normal", Start = "start", End = "end", FlexStart = "flex-start", FlexEnd = "flex-end",
+            FlowStart = "flow-start", FlowEnd = "flow-end",
             SelfStart = "self-start", SelfEnd = "self-end", Left = "left", Right = "right", Center = "center",
             Stretch = "stretch", Baseline = "baseline", LastBaseline = "last baseline", SpaceBetween = "space-between",
             SpaceAround = "space-around", SpaceEvenly = "space-evenly", AnchorCenter = "anchor-center" }
@@ -205,6 +207,15 @@ pub struct Alignment {
 impl Alignment {
     pub const fn new(to: Align) -> Self {
         Alignment { to, safe: None, legacy: false }
+    }
+    /// The text of the computed value.
+    pub fn computed(self) -> String {
+        let to = match self.to {
+            Align::FlexStart => Align::FlowStart,
+            Align::FlexEnd => Align::FlowEnd,
+            to => to,
+        };
+        Alignment { to, ..self }.text()
     }
     pub fn text(self) -> String {
         let front = match self.safe {
@@ -1019,10 +1030,25 @@ impl Default for ComputedStyle {
     }
 }
 
+impl FlexWrap {
+    pub fn is_reverse(self) -> bool {
+        matches!(self, FlexWrap::WrapReverse | FlexWrap::BalanceReverse)
+    }
+    /// Whether the lines are about as long as each other.
+    pub fn balances(self) -> bool {
+        matches!(self, FlexWrap::Balance | FlexWrap::BalanceReverse)
+    }
+}
+
 impl ComputedStyle {
     /// Initial values for everything that does not inherit.
     pub fn inherit_from(parent: &ComputedStyle) -> Self {
-        ComputedStyle { text: parent.text.clone(), ..Default::default() }
+        let mut s = ComputedStyle { text: parent.text.clone(), ..Default::default() };
+        if parent.justify_items.legacy {
+            // This is for `align` attributes, which reach further down.
+            s.justify_items = parent.justify_items;
+        }
+        s
     }
 
     /// This style on the first line of a block, where whatever comes from the

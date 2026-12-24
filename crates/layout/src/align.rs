@@ -24,8 +24,8 @@ impl Course {
     pub fn settle(self, a: Align, own: bool) -> Align {
         let flow = |end: bool| if end != self.reversed { Align::End } else { Align::Start };
         match a {
-            Align::Start => flow(false),
-            Align::End => flow(true),
+            Align::Start | Align::FlowStart => flow(false),
+            Align::End | Align::FlowEnd => flow(true),
             Align::FlexStart => Align::Start,
             Align::FlexEnd => Align::End,
             // Without a left side they are the start.
@@ -74,6 +74,22 @@ pub(crate) fn fills(a: Alignment) -> bool {
     matches!(a.to, Align::Normal | Align::Stretch | Align::Auto)
 }
 
+/// The alignment that a box or its content was given, if it is about sides.
+pub(crate) fn sided(a: Alignment) -> Option<Alignment> {
+    (!fills(a)).then_some(a)
+}
+
+/// How far down content goes in a box with some space left.
+pub(crate) fn content_shift(a: Alignment, free: f32) -> Option<f32> {
+    let a = sided(a)?;
+    let free = if a.safe == Some(false) { free } else { free.max(0.0) };
+    Some(match Course::default().settle(a.to, false) {
+        Align::Center | Align::SpaceAround | Align::SpaceEvenly => free / 2.0,
+        Align::End | Align::LastBaseline => free,
+        _ => 0.0,
+    })
+}
+
 impl Layouter<'_> {
     /// Static positions of the absolutely positioned children of a flex or
     /// grid container, which align as if each were the only item there. `to`
@@ -119,6 +135,9 @@ impl Default for Spot {
 }
 
 impl Spot {
+    pub fn new(room: f32, course: Course, to: Alignment) -> Spot {
+        Spot { room, course, to, mirrored: false }
+    }
     pub fn mirrored(self, flip: bool) -> Spot {
         Spot { mirrored: self.mirrored != flip, ..self }
     }
