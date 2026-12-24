@@ -359,6 +359,19 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             }
             Ok(Value::Undefined)
         }),
+        M::Fn("defers", 1, |vm, _, args| {
+            let n = node_arg(vm, args, 0)?;
+            let lazy = core(vm).defers(n);
+            settle(vm);
+            Ok(Value::Bool(lazy))
+        }),
+        // An element with `loading=lazy` has come near the viewport.
+        M::Fn("wakeLazy", 1, |vm, _, args| {
+            let n = node_arg(vm, args, 0)?;
+            let woke = super::frames::wake(vm, n);
+            settle(vm);
+            Ok(Value::Bool(woke))
+        }),
         // Whether a type can be played: 0 no, 1 maybe, 2 probably.
         M::Fn("holdLoad", 1, |vm, _, args| {
             js(vm).scripts.holds += vm.to_int32(arg(args, 0))?;

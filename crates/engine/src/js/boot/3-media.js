@@ -58,7 +58,7 @@ const isVideo = (e) => e instanceof cls('HTMLVideoElement');
 const tell = (e, type, owner = e) => { const s = media(owner), turn = s.turn; setTimeout(() => { if (s.turn === turn) N.fire(e, type); }); };
 const toVolume = (e) => { const s = media(e); if (s.id) N.mediaControl(s.id, 'volume', e.muted ? 0 : s.volume); showControls(e); showPlaying(e, s); tell(e, 'volumechange'); };
 /** Keeps the page from being loaded for as long as it is not known what an element shows. */
-function holdLoad(s, on) { if (!!s.holds !== on) { s.holds = on; N.holdLoad(on ? 1 : -1); } }
+function holdLoad(s, on) { if (on && s.lazy) return; if (!!s.holds !== on) { s.holds = on; N.holdLoad(on ? 1 : -1); } }
 const now = (s) => s.seeking ? s.target : s.id && s.ready > 0 ? N.mediaState(s.id)[0] : s.start;
 const settlePlay = (s, reason) => { for (const w of s.waiting.splice(0)) if (reason === undefined) w.resolve(); else w.reject(reason); };
 
@@ -96,11 +96,15 @@ function chooseMedia(e) {
   s.network = NO_SOURCE;
   s.last = false;
   s.watch?.disconnect(); s.watch = null;
+  s.wake = null;
+  s.lazy = N.attribute(e, 'loading')?.toLowerCase() === 'lazy';
   holdLoad(s, true);
-  queueMicrotask(() => {
+  const go = () => {
     if (s.turn !== turn) return;
     const src = N.attribute(e, 'src');
     if (s.object === null && src === null && ![...e.children].some((c) => c instanceof cls('HTMLSourceElement'))) { s.network = EMPTY; holdLoad(s, false); return; }
+    if (s.wake === null && N.defers(e)) { s.lazy = true; holdLoad(s, false); s.wake = go; return; }
+    s.wake = null;
     s.network = LOADING;
     tell(e, 'loadstart');
     const none = (why) => {
@@ -152,8 +156,23 @@ function chooseMedia(e) {
       startMedia(e, s.src, null, bad);
     };
     next();
-  });
+  };
+  queueMicrotask(go);
 }
+let lazyWatcher = null;
+/** Waits for an element with `loading=lazy` to come near the viewport. */
+register('watchLazy', (e) => {
+  lazyWatcher ??= new IntersectionObserver((l) => {
+    for (const { target, isIntersecting } of l) {
+      if (!isIntersecting) continue;
+      lazyWatcher.unobserve(target);
+      N.wakeLazy(target);
+      if (isMedia(target)) media(target).wake?.();
+    }
+  }, { rootMargin: '1250px', scrollMargin: '1250px' });
+  lazyWatcher.unobserve(e);
+  lazyWatcher.observe(e);
+});
 
 function startMedia(e, url, object, fail) {
   const s = media(e), turn = s.turn;
@@ -399,7 +418,8 @@ register('mediaChanged', (e, why) => {
   const s = media(e);
   if (why !== 'source') { showCues(e); showPlaying(e, s); }
   if (why === 'src') { if (N.attribute(e, 'src') !== null) { s.object = null; loadMedia(e); } }
-  else if (why === 'new') { if (s.network !== EMPTY || s.turn !== 0) updateMedia(e); else if (N.attribute(e, 'src') !== null || [...e.children].some((c) => c instanceof cls('HTMLSourceElement'))) chooseMedia(e); }
+  else if (why === 'loading') s.wake?.();
+  else if (why === 'new') { if (s.wake) N.defers(e); else if (s.network !== EMPTY || s.turn !== 0) updateMedia(e); else if (N.attribute(e, 'src') !== null || [...e.children].some((c) => c instanceof cls('HTMLSourceElement'))) chooseMedia(e); }
   else if (why === 'source') {
     if (N.attribute(e, 'src') === null && s.object === null && s.network === EMPTY) chooseMedia(e);
     else if (s.last && s.network === NO_SOURCE) { s.last = false; queueMicrotask(s.next); }
@@ -418,6 +438,7 @@ fill(cls('HTMLMediaElement'), {
     const w = Promise.withResolvers();
     s.waiting.push(w);
     if (s.network === EMPTY) chooseMedia(this);
+    s.wake?.();
     if (s.ended) { s.ended = false; seekMedia(this, 0); }
     if (s.paused) {
       s.paused = false;

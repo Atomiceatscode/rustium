@@ -1120,7 +1120,8 @@ fn shown(core: &Core, n: NodeId) -> Option<&str> {
     e.current_src.as_deref().or(e.attr("src"))
 }
 fn image_size(core: &Core, n: NodeId) -> (f32, f32) {
-    shown(core, n).and_then(|u| core.res.images.get(u)).map_or((0.0, 0.0), |b| b.size)
+    let waits = core.doc.element(n).is_some_and(|e| e.state.deferred);
+    shown(core, n).filter(|_| !waits).and_then(|u| core.res.images.get(u)).map_or((0.0, 0.0), |b| b.size)
 }
 /// The size an image is shown with, or its own.
 fn image_side(vm: &mut Vm, this: Value, height: bool) -> Res {
@@ -1178,6 +1179,7 @@ const IMAGE: &[M] = &[
         let core = core(vm);
         let done = match shown(core, n) {
             None | Some("") => true,
+            _ if core.doc.element(n).is_some_and(|e| e.state.deferred) => false,
             Some(u) => core.images.get(u).is_some_and(|i| i.loaded.is_some()),
         };
         Ok(Value::Bool(done))
@@ -1673,6 +1675,7 @@ const MEDIA_ATTRS: &[M] = &[
     M::Attr("src", "src", Url),
     M::Attr("crossOrigin", "crossorigin", CORS),
     M::Attr("preload", "preload", Text),
+    M::Attr("loading", "loading", LOADING),
     M::Attr("autoplay", "autoplay", Flag),
     M::Attr("loop", "loop", Flag),
     M::Attr("controls", "controls", Flag),

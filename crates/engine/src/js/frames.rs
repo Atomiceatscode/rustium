@@ -90,6 +90,10 @@ struct Context {
     loading: Option<LoadId>,
     /// Its `load` event is over, so that the parent's can come.
     loaded: bool,
+    /// The parent's does not wait for it.
+    aside: bool,
+    /// Where it goes once it comes near the viewport.
+    put_off: Option<(Url, ReferrerPolicy)>,
     /// Its size has been settled at least once.
     fitted: bool,
     /// The kind of navigation that brought the document, and the entry before.
@@ -384,10 +388,20 @@ pub(super) fn arrived(vm: &mut Vm, n: NodeId) {
     };
     let core_ = core(vm);
     let e = core_.doc.element(n);
-    let lazy = e.and_then(|e| e.attr("loading")).is_some_and(|l| l.eq_ignore_ascii_case("lazy"));
     let srcdoc = e.and_then(|e| e.attr("srcdoc")).map(str::to_string);
     let src = e.and_then(|e| e.attr("src")).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let url = src.and_then(|s| core_.resolve(&s).ok());
+    let policy = core_.policy_of(n).unwrap_or(core_.referral());
+    let lazy = core_.is_lazy(n);
+    // It has been told where to go before, when things may have been different.
+    let put_off = core_.frames.contexts[ctx as usize].put_off.take().filter(|_| core_.waking == Some(n));
+    let (url, policy) = put_off.map_or((url, policy), |(u, p)| (Some(u), p));
+    let blank = |u: &Url| u.scheme == "about" && u.to_string().starts_with("about:blank");
+    if (srcdoc.is_some() || url.as_ref().is_some_and(|u| !blank(u))) && core_.defers(n) {
+        frames(vm).contexts[ctx as usize].put_off = url.map(|u| (u, policy));
+        return;
+    }
+    frames(vm).contexts[ctx as usize].aside = lazy;
     if let Some(html) = srcdoc {
         if let Ok(url) = Url::parse("about:srcdoc") {
             if known.is_some() && !hears(vm, ctx, &url) {
@@ -406,7 +420,6 @@ pub(super) fn arrived(vm: &mut Vm, n: NodeId) {
         }
         return;
     }
-    let blank = |u: &Url| u.scheme == "about" && u.to_string().starts_with("about:blank");
     match url {
         Some(u) if !blank(&u) => {
             // A document within itself would never end.
@@ -433,13 +446,12 @@ pub(super) fn arrived(vm: &mut Vm, n: NodeId) {
                 return;
             }
             let core_ = core(vm);
-            let (referrer, initiator, policy) = (Some(core_.source_url()), core_.initiator(), core_.policy_of(n).unwrap_or(core_.referral()));
+            let (referrer, initiator) = (Some(core_.source_url()), core_.initiator());
             let how = manner(vm, ctx, &u, false);
             let name = if core(vm).doc.is_html(n, "frame") { "frame" } else { "iframe" };
             frames(vm).contexts[ctx as usize].heir = None;
             frames(vm).contexts[ctx as usize].timed = matches!(u.scheme.as_str(), "http" | "https").then(|| (u.clone(), name, std::time::Instant::now()));
             load(vm, ctx, u, Request { referrer, initiator, policy, ..Default::default() }, how);
-            frames(vm).contexts[ctx as usize].loaded = lazy;
         }
         _ if known.is_some() => {
             if let Some(u) = url.or(Url::parse("about:blank").ok()) {
@@ -450,6 +462,30 @@ pub(super) fn arrived(vm: &mut Vm, n: NodeId) {
         }
         _ => fire_load(vm, n),
     }
+}
+/// An element with `loading=lazy` has come near the viewport, or is not lazy
+/// any more. Tells whether it has waited for that.
+pub(super) fn wake(vm: &mut Vm, n: NodeId) -> bool {
+    if !core(vm).doc.element(n).is_some_and(|e| e.state.deferred) {
+        return false;
+    }
+    let realm = realm_of_node(vm, n).unwrap_or(vm.realm);
+    within(vm, realm, |vm| {
+        let core_ = core(vm);
+        core_.waking = Some(n);
+        if let Some(e) = core_.doc.element_mut(n) {
+            e.state.deferred = false;
+        }
+        if core_.doc.is_html(n, "img") {
+            core_.refresh_image(n);
+        } else if is_container(core_, n) {
+            arrived(vm, n);
+        } else {
+            core_.request_poster(n);
+        }
+        core(vm).waking = None;
+    });
+    true
 }
 /// Tells the document in a frame that its element brings another one.
 fn hears(vm: &mut Vm, ctx: u32, url: &Url) -> bool {
@@ -469,7 +505,7 @@ impl Context {
         Context {
             timed: None,
             element: None, parent: 0, opener: None, group: 0, sandbox: None, source: None, heir: None, how: How::Replace, policy: None, fresh: true, closing: false, place: [0.0; 2], popup: false,
-            realm, proxy, name, open: true, loading: None, loaded: true, fitted: true, came: None, before: None, note: None, asked: false, free: true, back_to: None,
+            realm, proxy, name, open: true, loading: None, loaded: true, aside: false, put_off: None, fitted: true, came: None, before: None, note: None, asked: false, free: true, back_to: None,
         }
     }
 }
@@ -486,6 +522,19 @@ fn begin(vm: &mut Vm) {
 /// The context around another one.
 fn outside(vm: &Vm, ctx: u32) -> Option<u32> {
     core_ref(vm).frames.contexts.get(ctx as usize).filter(|c| c.element.is_some()).map(|c| c.parent)
+}
+/// The `<iframe>` that shows the document of a realm, and the realm that has it.
+pub(super) fn frame_around(vm: &Vm, realm: u32) -> Option<(NodeId, u32)> {
+    let f = &core_ref(vm).frames;
+    let c = f.contexts.get(*f.of_realm.get(realm as usize)? as usize)?;
+    Some((c.element?, f.contexts.get(c.parent as usize)?.realm))
+}
+/// A number that changes with the looks of any of the documents.
+pub(super) fn generations(vm: &Vm) -> u64 {
+    if core_ref(vm).frames.is_empty() {
+        return core_ref(vm).generation;
+    }
+    core_ref(vm).frames.contexts.iter().enumerate().filter(|(_, c)| c.open).filter_map(|(c, x)| Some((core_of(vm, x.realm)?.generation).wrapping_add(c as u64 + 1))).fold(0, u64::wrapping_add)
 }
 /// The window that a context is in.
 fn top_of(vm: &Vm, mut ctx: u32) -> u32 {
@@ -1456,6 +1505,10 @@ fn manner(vm: &Vm, ctx: u32, url: &Url, replace: bool) -> How {
 fn load(vm: &mut Vm, ctx: u32, mut url: Url, mut request: Request, how: How) {
     let mut permitted = true;
     if let Some(n) = frames(vm).contexts[ctx as usize].element {
+        // Whatever the element was going to load is not wanted any more.
+        if let Some(e) = core(vm).doc.element_mut(n) {
+            e.state.deferred = false;
+        }
         let policy = core(vm).policy_of(n);
         frames(vm).contexts[ctx as usize].policy = policy;
         // The document around it decides what may be in its frames.
@@ -1663,7 +1716,7 @@ pub(crate) fn reopened(vm: &mut Vm) {
 /// Whether the `load` event has to wait for frames.
 pub(crate) fn waiting(vm: &Vm) -> bool {
     let me = here(vm);
-    core_ref(vm).frames.contexts.iter().skip(1).any(|c| c.open && c.parent == me && c.element.is_some() && !c.loaded)
+    core_ref(vm).frames.contexts.iter().skip(1).any(|c| c.open && c.parent == me && c.element.is_some() && !c.loaded && !c.aside)
 }
 
 /// Makes a window the one that the browser deals with, and its realm the
@@ -2025,7 +2078,7 @@ const PLACE: u32 = 1 << 31;
 /// Marks the objects that have the named elements of a realm's window.
 pub(super) const NAMES: u64 = 1 << 41;
 
-fn is_same_origin(vm: &Vm, realm: u32) -> bool {
+pub(super) fn is_same_origin(vm: &Vm, realm: u32) -> bool {
     let same = |a: &Core, b: &Core| match (&a.domain, &b.domain) {
         (None, None) => a.origin == b.origin,
         // Both have agreed on a part of their names.

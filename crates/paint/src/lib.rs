@@ -595,6 +595,45 @@ fn is_scrolled(s: &ComputedStyle) -> bool {
     s.is_scroll_container() || s.own_look == Appearance::TextField && s.overflow_x == Overflow::Clip
 }
 
+/// The outline that `clip-path` cuts a box with.
+fn clip_outline(f: &Fragment, x: f32, y: f32, c: &rustium_css::effects::ClipPath) -> Path {
+    let boxes = Boxes::new(f, x, y);
+    let area = match c.area {
+        RefBox::Margin => effects::margin_box(f, x, y),
+        RefBox::Border | RefBox::Stroke | RefBox::View => boxes.border,
+        RefBox::Padding => boxes.padding,
+        RefBox::Content | RefBox::Fill => boxes.content,
+    };
+    match &c.shape {
+        Some(shape) => effects::shape_path(shape, &area),
+        None => {
+            let b = &boxes.border;
+            let edges = [area.y0 - b.y0, b.x1 - area.x1, b.y1 - area.y1, area.x0 - b.x0];
+            let corners = radii(&f.style, b);
+            let grown = shrink_radii(corners, edges);
+            Path::rounded(&area, Corners { radii: [0, 1, 2, 3].map(|i| if corners[i].0 > 0.0 { grown[i] } else { (0.0, 0.0) }), ..grown })
+        }
+    }
+}
+/// The rectangles outside of which nothing in a box is seen, relative to it:
+/// because of its overflow, and around its `clip-path`.
+pub fn clip_boxes(f: &Fragment) -> [Option<Rect>; 2] {
+    let path = f.style.clip_path().map(|c| {
+        let mut r: Option<Rect> = None;
+        for &(x, y) in clip_outline(f, 0.0, 0.0, &c).polygons.iter().flatten() {
+            let r = r.get_or_insert(Rect { x0: x, y0: y, x1: x, y1: y });
+            *r = Rect { x0: r.x0.min(x), y0: r.y0.min(y), x1: r.x1.max(x), y1: r.y1.max(y) };
+        }
+        // Where nothing is left, it should not even touch anything.
+        r.filter(|r| r.w() > 0.0 && r.h() > 0.0).unwrap_or(Rect::new(-1e9, -1e9, 0.0, 0.0))
+    });
+    [clip_area(f, 0.0, 0.0).map(|c| c.0), path]
+}
+/// The inside of a box's borders and scroll bars, relative to it.
+pub fn port_box(f: &Fragment) -> Rect {
+    padding_box(f, 0.0, 0.0)
+}
+
 /// Where what is in a box is cut off, with the corners of that area.
 fn clip_area(f: &Fragment, x: f32, y: f32) -> Option<(Rect, Corners)> {
     let s = &f.style;
@@ -988,23 +1027,7 @@ impl<'a> Painter<'a> {
         }
         let mut cx = cx.clone();
         if let Some(c) = s.clip_path() {
-            let boxes = Boxes::new(f, x, y);
-            let area = match c.area {
-                RefBox::Margin => effects::margin_box(f, x, y),
-                RefBox::Border | RefBox::Stroke | RefBox::View => boxes.border,
-                RefBox::Padding => boxes.padding,
-                RefBox::Content | RefBox::Fill => boxes.content,
-            };
-            let path = match &c.shape {
-                Some(shape) => effects::shape_path(shape, &area),
-                None => {
-                    let b = &boxes.border;
-                    let edges = [area.y0 - b.y0, b.x1 - area.x1, b.y1 - area.y1, area.x0 - b.x0];
-                    let corners = radii(s, b);
-                    let grown = shrink_radii(corners, edges);
-                    Path::rounded(&area, Corners { radii: [0, 1, 2, 3].map(|i| if corners[i].0 > 0.0 { grown[i] } else { (0.0, 0.0) }), ..grown })
-                }
-            };
+            let path = clip_outline(f, x, y, &c);
             if let Target::Probe(px, py, _) = &self.target {
                 let inside = cx.m.invert().map(|i| i.apply(*px, *py)).is_some_and(|p| path.contains(p.0, p.1));
                 if !inside {

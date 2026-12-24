@@ -318,54 +318,85 @@ function watchLayout(o) { layoutWatchers.add(o); N.watchLayout(); }
 const fields = (cls, names) => {
   const data = new WeakMap();
   const members = {};
-  for (const n of names) Object.defineProperty(members, n, { get() { const d = data.get(this); if (!d) throw new TypeError('Illegal invocation'); return d[n]; }, enumerable: true, configurable: true });
+  for (const n of names) Object.defineProperty(members, n, Object.getOwnPropertyDescriptor({ get [n]() { const d = data.get(this); if (!d) throw new TypeError('Illegal invocation'); return d[n]; } }, n));
   extend(cls.prototype, members);
   return (o, d) => { data.set(o, d); return o; };
 };
-class IntersectionObserverEntry { constructor(key) { if (key !== SECRET && typeof key !== 'object') throw new TypeError('Illegal constructor'); } }
+class IntersectionObserverEntry { constructor(key) { if (key !== SECRET) throw new TypeError("Failed to construct 'IntersectionObserverEntry': Illegal constructor"); } }
 const entryFields = fields(IntersectionObserverEntry, ['time', 'target', 'rootBounds', 'boundingClientRect', 'intersectionRect', 'isIntersecting', 'intersectionRatio', 'isVisible']);
 expose('IntersectionObserverEntry', IntersectionObserverEntry);
 class IntersectionObserver {
-  #f; #root; #margins; #thresholds; #targets = new Map(); #records = []; #margin;
+  #f; #root; #margins; #scrolls; #thresholds; #targets = new Map(); #records = []; #delay; #sight; #timer = 0;
   constructor(callback, options = {}) {
-    if (!callable(callback)) throw new TypeError("Failed to construct 'IntersectionObserver': parameter 1 is not of type 'Function'.");
+    const fail = (m) => { throw new TypeError(`Failed to construct 'IntersectionObserver': ${m}`); };
+    if (!callable(callback)) fail("parameter 1 is not of type 'Function'.");
     options ??= {};
-    this.#f = callback; this.#root = options.root ?? null;
-    const m = `${options.rootMargin ?? '0px'}`.trim().split(/\s+/).filter(Boolean);
-    if (m.length > 4 || !m.every((x) => /^-?[\d.]+(px|%)$/.test(x) || x === '0')) throw error('SyntaxError', "Failed to construct 'IntersectionObserver': rootMargin must be specified in pixels or percent.");
-    while (m.length < 4) m.push(m.length === 0 ? '0px' : m.length === 3 ? m[1] : m[0]);
-    this.#margin = m.map((x) => x === '0' ? '0px' : x).join(' ');
-    this.#margins = m.map((x) => x.endsWith('%') ? x : parseFloat(x));
-    const t = options.threshold;
-    this.#thresholds = (t !== null && typeof t === 'object' ? [...t].map(Number) : [Number(t ?? 0)]).sort((a, b) => a - b);
-    if (!this.#thresholds.length) this.#thresholds = [0];
-    if (this.#thresholds.some((x) => !(x >= 0 && x <= 1))) throw new RangeError("Failed to construct 'IntersectionObserver': Threshold values must be numbers between 0.0 and 1.0");
+    if (typeof options !== 'object' && typeof options !== 'function') fail("The provided value is not of type 'IntersectionObserverInit'.");
+    const { delay, root, rootMargin, scrollMargin, threshold, trackVisibility } = options;
+    this.#f = callback;
+    this.#root = root ?? null;
+    if (this.#root && !(N.nodeKind(this.#root) % 8)) fail("Failed to read the 'root' property from 'IntersectionObserverInit': The provided value is not of type '(Document or Element)'.");
+    this.#margins = IntersectionObserver.#margin(rootMargin, 'rootMargin');
+    this.#scrolls = IntersectionObserver.#margin(scrollMargin, 'scrollMargin');
+    const t = threshold !== null && typeof threshold === 'object' ? [...threshold].map(Number) : [Number(threshold ?? 0)];
+    if (!t.every(isFinite)) fail("Failed to read the 'threshold' property from 'IntersectionObserverInit': The provided double value is non-finite.");
+    this.#thresholds = Object.freeze((t.length ? t : [0]).map(Math.fround).sort((a, b) => a - b));
+    if (this.#thresholds.some((x) => x < 0 || x > 1)) throw new RangeError("Failed to construct 'IntersectionObserver': Threshold values must be numbers between 0 and 1");
+    this.#delay = Number(delay ?? 0) | 0;
+    this.#sight = !!trackVisibility;
+    if (this.#sight && this.#delay < 100) throw error('NotSupportedError', "Failed to construct 'IntersectionObserver': To enable the 'trackVisibility' option, you must also use a 'delay' option with a value of at least 100.");
   }
+  /** Reads margins: numbers for pixels, strings for percentages. */
+  static #margin(text, name) {
+    const UNITS = { px: 1, cm: 96 / 2.54, mm: 96 / 25.4, q: 96 / 101.6, in: 96, pt: 4 / 3, pc: 16 };
+    const l = `${text ?? ''}`.replace(/\/\*[^]*?\*\//g, ' ').trim().split(/\s+/).filter(Boolean).map((x) => {
+      const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|cm|mm|q|in|pt|pc|%)$/i.exec(x);
+      if (!m) return null;
+      return m[2] === '%' ? `${Number(m[1])}%` : Math.floor(m[1] * UNITS[m[2].toLowerCase()]) + 0;
+    });
+    if (l.length > 4 || l.includes(null)) throw error('SyntaxError', `Failed to construct 'IntersectionObserver': ${name} must be specified in absolute length units or percent.`);
+    const [a = 0, b = a, c = a, d = b] = l;
+    return [a, b, c, d];
+  }
+  static #text(l) { return l.map((x) => typeof x === 'string' ? x : `${x}px`).join(' '); }
   get root() { return this.#root; }
-  get rootMargin() { return this.#margin; }
-  get scrollMargin() { return '0px 0px 0px 0px'; }
+  get rootMargin() { return IntersectionObserver.#text(this.#margins); }
+  get scrollMargin() { return IntersectionObserver.#text(this.#scrolls); }
   get thresholds() { return Object.freeze([...this.#thresholds]); }
-  get delay() { return 0; }
-  get trackVisibility() { return false; }
+  get delay() { return this.#delay; }
+  get trackVisibility() { return this.#sight; }
   observe(target) {
-    if (!(target instanceof Element)) throw new TypeError("Failed to execute 'observe' on 'IntersectionObserver': parameter 1 is not of type 'Element'.");
+    if (N.nodeKind(target) !== 1) throw new TypeError("Failed to execute 'observe' on 'IntersectionObserver': parameter 1 is not of type 'Element'.");
     if (this.#targets.has(target)) return;
-    this.#targets.set(target, -1);
+    this.#targets.set(target, { at: -1, plain: false, time: -Infinity });
     watchLayout(this);
   }
-  unobserve(target) { this.#targets.delete(target); if (!this.#targets.size) layoutWatchers.delete(this); }
+  unobserve(target) {
+    if (N.nodeKind(target) !== 1) throw new TypeError("Failed to execute 'unobserve' on 'IntersectionObserver': parameter 1 is not of type 'Element'.");
+    this.#targets.delete(target);
+    if (!this.#targets.size) layoutWatchers.delete(this);
+  }
   disconnect() { this.#targets.clear(); layoutWatchers.delete(this); }
   takeRecords() { return this.#records.splice(0); }
   static check(o, time) {
     for (const [target, last] of o.#targets) {
-      const [isIntersecting, ratio, box, rootBounds, seen] = N.intersection(target, o.#root, o.#margins);
+      const wait = last.time + o.#delay - time;
+      if (o.#delay > 0 && wait > 0) {
+        if (!o.#timer) o.#timer = setTimeout(() => { o.#timer = 0; if (o.#targets.size) watchLayout(o); }, Math.ceil(wait));
+        continue;
+      }
+      last.time = time;
+      const found = N.intersection(target, o.#root, o.#margins, o.#scrolls, o.#sight);
+      if (!found) continue;
+      const [meet, exact, box, rootBounds, seen, plain] = found;
+      const ratio = Math.fround(exact);
       let at = 0;
-      if (isIntersecting) { at = o.#thresholds.findIndex((t) => t > ratio); if (at < 0) at = o.#thresholds.length; at++; }
-      if (at === last) continue;
-      o.#targets.set(target, at);
-      const hit = isIntersecting && (ratio >= o.#thresholds[0] || o.#thresholds[0] === 0);
-      if (last <= 0 && at <= 0 && last !== -1) continue;
-      o.#records.push(entryFields(new IntersectionObserverEntry(SECRET), { time, target, rootBounds, boundingClientRect: box, intersectionRect: seen, isIntersecting: hit, intersectionRatio: ratio, isVisible: false }));
+      if (meet) { at = o.#thresholds.findIndex((t) => t > ratio); if (at < 0) at = o.#thresholds.length; }
+      const isVisible = plain && at > 0;
+      if (at === last.at && isVisible === last.plain) continue;
+      last.at = at;
+      last.plain = isVisible;
+      o.#records.push(entryFields(new IntersectionObserverEntry(SECRET), { time, target, rootBounds, boundingClientRect: box, intersectionRect: seen, isIntersecting: at > 0, intersectionRatio: exact, isVisible }));
     }
     if (o.#records.length) call(o.#f, o, o.takeRecords(), o);
   }

@@ -349,8 +349,9 @@ fn frame(vm: &mut Vm, time: f64) {
         crate::skipping::step(vm);
     }
     if js(vm).timers.watching {
-        if js(vm).timers.seen != core(vm).generation {
-            js(vm).timers.seen = core(vm).generation;
+        let now = super::frames::generations(vm);
+        if js(vm).timers.seen != now {
+            js(vm).timers.seen = now;
             if let Err(e) = hosted(vm, "layoutChanged", &[Value::Num(time)]) {
                 report(vm, e);
             }

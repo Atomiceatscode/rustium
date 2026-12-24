@@ -216,6 +216,22 @@ fn decode_part(bytes: &[u8], content_type: &str, fragment: &str) -> Option<Bitma
         };
         return rustium_paint::render_svg_with(&rustium_net::decode_xml(bytes, content_type).0, 512.0, fragment, &inner);
     }
+    decode_picture(bytes).or_else(|| decode_picture(&mend_png(bytes)?))
+}
+/// Corrects the checksums of a PNG file. Pages have files where one is wrong,
+/// and their pictures are fine otherwise.
+fn mend_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut out = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n").map(|_| bytes.to_vec())?;
+    let mut at = 8;
+    while let Some(n) = out.get(at..at + 4).and_then(|n| n.try_into().ok()).map(u32::from_be_bytes) {
+        let end = at + 8 + n as usize;
+        let sum = !out.get(at + 4..end)?.iter().fold(u32::MAX, |c, &b| (0..8).fold(c ^ b as u32, |c, _| c >> 1 ^ if c & 1 == 1 { 0xedb8_8320 } else { 0 }));
+        out.get_mut(end..end + 4)?.copy_from_slice(&sum.to_be_bytes());
+        at = end + 4;
+    }
+    (out != bytes).then_some(out)
+}
+fn decode_picture(bytes: &[u8]) -> Option<Bitmap> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(16384);

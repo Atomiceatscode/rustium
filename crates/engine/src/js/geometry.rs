@@ -485,71 +485,235 @@ fn is_rendered(core: &mut Core, n: NodeId) -> bool {
     fragment(core, n).is_some()
 }
 
-/// `[isIntersecting, ratio, target rect, root rect, visible part]`, for an
-/// `IntersectionObserver`.
-fn intersection(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
-    let n = node_arg(vm, args, 0)?;
-    let page = page(vm);
-    let root = optional_node(vm, args, 1)?.filter(|&r| r != page);
-    let mut margins = [0.0f32; 4];
-    for (i, m) in vm.array_like(arg(args, 2))?.into_iter().enumerate().take(4) {
-        // Numbers are pixels; strings are percentages.
-        margins[i] = match m {
-            Value::Num(n) => n as f32,
-            m => {
-                let t = vm.to_text(m)?;
-                let core = core(vm);
-                let basis = if i % 2 == 0 { core.viewport.height } else { core.viewport.width };
-                t.trim_end_matches('%').parse::<f32>().unwrap_or(0.0) / 100.0 * basis
-            }
+// ---- what can be seen of a box ----------------------------------------
+
+/// Four distances, each in pixels or as a part of what they are around.
+type Margins = [(f32, bool); 4];
+fn margins_arg(vm: &mut Vm, args: &[Value], i: usize) -> Res<Margins> {
+    let mut out = [(0.0, false); 4];
+    for (o, v) in out.iter_mut().zip(vm.array_like(arg(args, i))?) {
+        // Strings are percentages.
+        *o = match v {
+            Value::Num(n) => (n as f32, false),
+            v => (vm.to_text(v)?.trim_end_matches('%').parse::<f32>().unwrap_or(0.0) / 100.0, true),
         };
     }
-    super::frames::refit(vm);
-    let core = core(vm);
-    core.update();
-    let target = if core.skipped_by(n).is_empty() { client_rect(core, n) } else { None };
-    let port = match root {
-        Some(r) => client_rect(core, r).unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0)),
-        None => Rect::new(0.0, 0.0, core.viewport.width, core.viewport.height),
+    Ok(out)
+}
+fn widen(r: Rect, m: &Margins) -> Rect {
+    let by = |i: usize| match m[i] {
+        // Never so much that nothing would be left where that adds up to all.
+        (v, true) => (v * if i % 2 == 0 { r.h() } else { r.w() } * 64.0).trunc() / 64.0,
+        (v, _) => v,
     };
-    let port = Rect { x0: port.x0 - margins[3], y0: port.y0 - margins[0], x1: port.x1 + margins[1], y1: port.y1 + margins[2] };
-    let mut seen = target;
-    let clip = |a: Rect, b: Rect| {
-        let r = Rect { x0: a.x0.max(b.x0), y0: a.y0.max(b.y0), x1: a.x1.min(b.x1), y1: a.y1.min(b.y1) };
-        (r.x0 <= r.x1 && r.y0 <= r.y1).then_some(r)
-    };
-    let mut up = core.doc.flat_parent(n);
-    let mut inside = root.is_none();
+    Rect { x0: r.x0 - by(3), y0: r.y0 - by(0), x1: r.x1 + by(1), y1: r.y1 + by(2) }
+}
+/// What two boxes have in common, which can be no more than an edge.
+fn common(a: Rect, b: Rect) -> Option<Rect> {
+    let r = Rect { x0: a.x0.max(b.x0), y0: a.y0.max(b.y0), x1: a.x1.min(b.x1), y1: a.y1.min(b.y1) };
+    (r.x0 <= r.x1 && r.y0 <= r.y1).then_some(r)
+}
+/// Moves something relative to a box to where the box is shown.
+fn shown_at(r: Rect, size: (f32, f32), at: Rect) -> Rect {
+    let k = |shown: f32, size: f32| if size > 0.0 && (shown - size).abs() > 0.01 { shown / size } else { 1.0 };
+    let (kx, ky) = (k(at.w(), size.0), k(at.h(), size.1));
+    Rect { x0: at.x0 + r.x0 * kx, y0: at.y0 + r.y0 * ky, x1: at.x0 + r.x1 * kx, y1: at.y0 + r.y1 * ky }
+}
+
+/// Where the search for the root has come to.
+enum Way {
+    /// The root, which is this area.
+    Root(Rect),
+    /// The viewport of the document.
+    Viewport,
+    /// The root is not around the target.
+    Lost,
+}
+/// Goes up through the boxes that an element is in as far as the root, and
+/// takes away from `seen` what they hide.
+fn go_up(core: &mut Core, from: NodeId, root: Option<NodeId>, margins: Option<&Margins>, seen: &mut Option<Rect>) -> Way {
+    let Some(mut position) = core.styles.get(from).map(|s| s.position) else { return Way::Lost };
+    let mut up = core.doc.flat_parent(from);
     while let Some(p) = up {
-        if Some(p) == root {
-            inside = true;
-            break;
+        up = core.doc.flat_parent(p);
+        let Some(s) = core.styles.get(p) else { continue };
+        let holds = match position {
+            Position::Fixed => s.holds_fixed(),
+            Position::Absolute => s.is_positioned() || s.holds_fixed(),
+            _ => true,
+        };
+        if !holds {
+            continue;
         }
-        let clips = core.styles.get(p).is_some_and(|s| s.overflow_x != Overflow::Visible || s.overflow_y != Overflow::Visible);
-        if clips {
-            if let Some(r) = client_rect(core, p) {
-                seen = seen.and_then(|s| clip(s, r));
+        position = s.position;
+        let Some(at) = client_rect(core, p) else { continue };
+        let Some((f, ..)) = fragment(core, p) else {
+            if Some(p) == root {
+                return Way::Root(at);
+            }
+            continue;
+        };
+        let size = (f.w, f.h);
+        let [cut, path] = rustium_paint::clip_boxes(f).map(|r| r.map(|r| shown_at(r, size, at)));
+        // Tables do not scroll.
+        let cut = cut.filter(|_| !(f.style.is_scroll_container() && matches!(f.style.display, Display::Table | Display::InlineTable)));
+        if Some(p) == root {
+            return Way::Root(if cut.is_some() { shown_at(rustium_paint::port_box(f), size, at) } else { at });
+        }
+        let scrolls = f.style.is_scroll_container();
+        let cut = cut.filter(|_| core.doc.document_element() != Some(p) && !is_viewport(core, p));
+        let both = match (cut, path) {
+            (Some(a), Some(b)) => common(a, b),
+            (a, b) => match a.or(b) {
+                Some(r) => Some(r),
+                None => continue,
+            },
+        };
+        let both = both.map(|r| margins.filter(|_| scrolls && cut.is_some()).map_or(r, |m| widen(r, m)));
+        *seen = seen.and_then(|s| common(s, both?));
+    }
+    if root.is_some() { Way::Lost } else { Way::Viewport }
+}
+
+/// Whether nothing changes how an element looks or is over a part of it.
+fn is_plain_sight(core: &mut Core, n: NodeId, part: Rect) -> bool {
+    let mut up = Some(n);
+    while let Some(p) = up {
+        up = core.doc.flat_parent(p);
+        let Some(s) = core.styles.get(p) else { continue };
+        let effect = ["filter", "mix-blend-mode"].iter().any(|k| s.raw(k).is_some_and(|v| !v.iter().any(|t| t.is_ident("none") || t.is_ident("normal"))));
+        if s.opacity < 1.0 || effect || s.mask.has_image() || s.rotate.is_some() || p == n && !s.text.visible {
+            return false;
+        }
+        if s.is_transformed() {
+            let Some((f, ..)) = fragment(core, p) else { continue };
+            let size = (f.w, f.h);
+            let Some(r) = client_rect(core, p) else { continue };
+            let (kx, ky) = (r.w() / size.0.max(0.01), r.h() / size.1.max(0.01));
+            if (kx - ky).abs() > 0.01 || kx < 0.99 {
+                return false;
             }
         }
-        up = core.doc.flat_parent(p);
     }
-    seen = seen.filter(|_| inside).and_then(|s| clip(s, port));
+    const STEPS: usize = 6;
+    let along = |a: f32, b: f32, i: usize| a + ((b - a) * i as f32 / STEPS as f32).clamp(0.05, (b - a - 0.05).max(0.05));
+    for i in 0..=STEPS {
+        for j in 0..=STEPS {
+            let hit = core.hit(along(part.x0, part.x1, i), along(part.y0, part.y1, j));
+            let around = |a: NodeId| std::iter::successors(Some(a), |&p| core.doc.flat_parent(p));
+            let clear = |a: NodeId| around(a).any(|p| core.styles.get(p).is_some_and(|s| s.opacity <= 0.0));
+            let Some(&top) = hit.all.iter().rev().find(|&&a| !clear(a)) else { continue };
+            let within = |a: NodeId, b: NodeId| around(a).any(|p| p == b);
+            if !within(top, n) && !within(n, top) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// `[whether they meet, ratio, target rect, root rect, visible part, whether
+/// nothing is over it]`, for an `IntersectionObserver` with a target, a root,
+/// the margins of the root and of what scrolls in between, and whether the
+/// last one matters.
+fn intersection(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+    let n = node_arg(vm, args, 0)?;
+    let root = optional_node(vm, args, 1)?;
+    let (margins, scroll_margins) = (margins_arg(vm, args, 2)?, margins_arg(vm, args, 3)?);
+    let sight = matches!(args.get(4), Some(Value::Bool(true)));
+    let shown = super::frames::realm_of_node(vm, n).is_some() || node::doc_of(core(vm), n) == core(vm).doc.page;
+    if !shown && root.is_none() {
+        return Ok(Value::Null);
+    }
+    let found = if core(vm).in_page(n) || super::frames::realm_of_node(vm, n).is_some() { find_intersection(vm, n, root, &margins, &scroll_margins, sight) } else { None };
     let empty = Rect::new(0.0, 0.0, 0.0, 0.0);
-    let t = target.unwrap_or(empty);
-    let area = t.w() * t.h();
+    let (target, port, seen, plain) = found.unwrap_or((empty, Some(empty), None, false));
+    let area = |r: Rect| r.w() as f64 * r.h() as f64;
     let ratio = match seen {
-        Some(s) if area > 0.0 => s.w() * s.h() / area,
+        Some(s) if area(target) > 0.0 => (area(s) / area(target)).min(1.0),
         Some(_) => 1.0,
         None => 0.0,
     };
-    let rects = [t, port, seen.unwrap_or(empty)].map(|r| new_rect(vm, r));
-    let v = [Value::Bool(seen.is_some()), Value::Num(ratio as f64)].into_iter().chain(rects).collect();
-    Ok(Value::Obj(vm.new_array(v)))
+    let port = port.map_or(Value::Null, |r| new_rect(vm, r));
+    let (target, part) = (new_rect(vm, target), new_rect(vm, seen.unwrap_or(empty)));
+    Ok(Value::Obj(vm.new_array(vec![Value::Bool(seen.is_some()), Value::Num(ratio), target, port, part, Value::Bool(plain)])))
+}
+#[allow(clippy::type_complexity)]
+fn find_intersection(vm: &mut Vm, n: NodeId, root: Option<NodeId>, margins: &Margins, scroll_margins: &Margins, sight: bool) -> Option<(Rect, Option<Rect>, Option<Rect>, bool)> {
+    use super::frames;
+    let mut realm = frames::realm_of_node(vm, n).unwrap_or(vm.realm);
+    let watcher = vm.realm;
+    let target = frames::within(vm, realm, |vm| {
+        let core = frames::fitted(vm);
+        core.update();
+        if core.skipped_by(n).is_empty() { client_rect(core, n) } else { None }
+    })?;
+    let mut seen = Some(target);
+    // Lengths there are `k` times as long as in the target's document.
+    let (mut k, mut by) = ((1.0f32, 1.0f32), (0.0f32, 0.0f32));
+    let (mut at, mut same, mut plain) = (n, true, sight);
+    let port = loop {
+        let view = frames::within(vm, realm, |vm| {
+            let core = frames::fitted(vm);
+            core.update();
+            let is_document = root == Some(core.doc.page);
+            let way = go_up(core, at, root.filter(|_| !is_document), Some(scroll_margins).filter(|_| same), &mut seen);
+            let (w, h) = core.port();
+            (way, Rect::new(0.0, 0.0, w, h), is_document)
+        });
+        let outside = frames::frame_around(vm, realm);
+        let (port, done) = match view {
+            (Way::Root(r), ..) => (widen(r, margins), true),
+            (Way::Lost, ..) if root.is_none() || outside.is_none() => return None,
+            (_, r, true) => (widen(r, margins), true),
+            _ if root.is_some() => return None,
+            (_, r, _) if outside.is_none() => (if same { widen(r, margins) } else { r }, true),
+            (_, r, _) => (r, false),
+        };
+        let wide = if same && !matches!(view.0, Way::Root(_)) { widen(port, scroll_margins) } else { port };
+        seen = seen.and_then(|s| common(s, wide));
+        if let (true, Some(s)) = (plain, seen) {
+            plain = frames::within(vm, realm, |vm| is_plain_sight(core(vm), at, s));
+        }
+        if done {
+            break port;
+        }
+        let (element, around) = outside?;
+        let place = frames::within(vm, around, |vm| {
+            let core = frames::fitted(vm);
+            core.update();
+            let at = client_rect(core, element)?;
+            let (f, ..) = fragment(core, element)?;
+            let edge = |i: usize| f.style.border(i) + f.padding[i];
+            let content = Rect { x0: edge(3), y0: edge(0), x1: (f.w - edge(1)).max(edge(3)), y1: (f.h - edge(2)).max(edge(0)) };
+            Some((shown_at(content, (f.w, f.h), at), (content.w(), content.h())))
+        });
+        let (r, size) = place?;
+        if (r.w() <= 0.0 || r.h() <= 0.0) && size.0 > 0.0 && size.1 > 0.0 {
+            seen = None;
+        }
+        let step = (r.w() / size.0.max(0.01), r.h() / size.1.max(0.01));
+        let step = if (step.0 - 1.0).abs() < 1e-3 && (step.1 - 1.0).abs() < 1e-3 { (1.0, 1.0) } else { step };
+        seen = seen.map(|s| Rect { x0: r.x0 + s.x0 * step.0, y0: r.y0 + s.y0 * step.1, x1: r.x0 + s.x1 * step.0, y1: r.y0 + s.y1 * step.1 });
+        (k, by) = ((k.0 * step.0, k.1 * step.1), (r.x0 + by.0 * step.0, r.y0 + by.1 * step.1));
+        (at, realm) = (element, around);
+        same &= frames::within(vm, watcher, |vm| frames::is_same_origin(vm, around));
+    };
+    // The visible part, as the document of the target sees it.
+    let back = |v: f32, by: f32, k: f32| if k == 1.0 { v - by } else { (v - by) / k };
+    let seen = seen.map(|s| Rect { x0: back(s.x0, by.0, k.0), y0: back(s.y0, by.1, k.1), x1: back(s.x1, by.0, k.0), y1: back(s.y1, by.1, k.1) });
+    Some((target, Some(port).filter(|_| same), seen, plain && seen.is_some()))
 }
 
 pub(super) fn natives(vm: &mut Vm, o: ObjId) {
     const NATIVES: &[M] = &[
-        M::Fn("intersection", 3, intersection),
+        M::Fn("intersection", 5, intersection),
+        // The type of a node, of whatever document, and 0 for all else.
+        M::Fn("nodeKind", 1, |vm, _, args| {
+            let n = as_node(vm, arg(args, 0));
+            let core = core(vm);
+            Ok(Value::Num(n.map_or(0.0, |n| if core.doc.element(n).is_some() { 1.0 } else if matches!(core.doc.node(n).data, rustium_dom::NodeData::Document) { 9.0 } else { 3.0 })))
+        }),
         // Left and top padding, then the sizes of the content and border boxes.
         M::Fn("boxes", 1, |vm, _, args| {
             let n = node_arg(vm, args, 0)?;

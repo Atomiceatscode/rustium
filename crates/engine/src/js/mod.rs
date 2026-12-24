@@ -447,6 +447,16 @@ pub(crate) fn settle(vm: &mut Vm) {
                         report(vm, e);
                     }
                 }
+                After::Wake(n) => drop(frames::wake(vm, n)),
+                After::Lazy(n) => {
+                    let realm = frames::realm_of_node(vm, n).unwrap_or(vm.realm);
+                    frames::within(vm, realm, |vm| {
+                        let args = [wrap(vm, n)];
+                        if let Err(e) = hosted(vm, "watchLazy", &args) {
+                            report(vm, e);
+                        }
+                    });
+                }
                 After::Options(n) => crate::picker::options_changed(vm, n),
                 After::OptionsLater(n) => crate::picker::options_later(vm, n),
                 After::Frame(n) => frames::arrived(vm, n),

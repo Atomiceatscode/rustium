@@ -297,6 +297,10 @@ pub(crate) enum After {
     Options(NodeId),
     /// The same, but the change shows a little later.
     OptionsLater(NodeId),
+    /// An element waits for coming near the viewport before it loads.
+    Lazy(NodeId),
+    /// It does not wait any longer.
+    Wake(NodeId),
 }
 
 pub struct Core {
@@ -331,6 +335,8 @@ pub struct Core {
     /// before was told to go.
     pub(crate) lazy: bool,
     pub(crate) unloaded: Option<(std::time::Instant, std::time::Instant)>,
+    /// The element with `loading=lazy` that has come near the viewport.
+    pub(crate) waking: Option<NodeId>,
     /// What the next requests are because of, if not of what they are for.
     pub(crate) because: Option<&'static str>,
     /// The text that trusted code has given to scripts.
@@ -525,6 +531,7 @@ impl Core {
             url_from: HashMap::new(),
             links: HashMap::new(),
             waiting: Vec::new(),
+            waking: None,
             aside: Vec::new(),
             because: None,
             lazy: false,
@@ -1059,8 +1066,48 @@ impl Core {
     pub(crate) fn request_poster(&mut self, n: NodeId) {
         let poster = self.doc.element(n).filter(|e| e.is_html("video")).and_then(|e| e.attr("poster"));
         if let Some(p) = poster.filter(|p| !p.trim().is_empty()).map(str::to_string) {
+            if self.defers(n) {
+                return;
+            }
             self.request_image(&p, 1.0);
         }
+    }
+    /// Whether an element is to load only once it comes near the viewport,
+    /// which is watched from now on.
+    pub(crate) fn defers(&mut self, n: NodeId) -> bool {
+        let lazy = self.scripting && self.waking != Some(n) && self.is_lazy(n);
+        if let Some(e) = self.doc.element_mut(n) {
+            e.state.deferred = lazy;
+        }
+        if lazy && self.in_page(n) {
+            self.after.push_back(After::Lazy(n));
+        }
+        lazy
+    }
+    /// Takes an image that is there already under another name for the address.
+    fn share_image(&mut self, n: NodeId, key: &str) {
+        let (Ok(url), false) = (self.resolve(key), self.images.contains_key(key)) else { return };
+        let cors = Cors::from_attr(self.doc.attr(n, "crossorigin"));
+        let same = |k: &str, i: &ImageState| i.loaded == Some(true) && i.cors == cors && self.resolve(k).is_ok_and(|u| u == url);
+        let Some((other, i)) = self.images.iter().find(|(k, i)| same(k, i)) else { return };
+        let (other, new) = (other.clone(), ImageState { density: i.density, cors, clean: i.clean, loaded: Some(true), ..Default::default() });
+        if let Some(b) = self.res.images.get(&other).cloned() {
+            self.res.images.insert(key.to_string(), b);
+            self.images.insert(key.to_string(), new);
+        }
+    }
+    /// An image that nobody else waits for has become lazy before it was there.
+    pub(crate) fn delay_image(&mut self, n: NodeId) {
+        let Some((key, i)) = self.images.iter_mut().find(|(_, i)| i.loaded.is_none() && i.waiting == [n]) else { return };
+        i.waiting.clear();
+        let kind = Kind::Image(key.clone());
+        if !self.aside.contains(&kind) {
+            self.set_aside(kind);
+        }
+        self.defers(n);
+    }
+    pub(crate) fn is_lazy(&self, n: NodeId) -> bool {
+        self.doc.attr(n, "loading").is_some_and(|l| l.eq_ignore_ascii_case("lazy"))
     }
     pub(crate) fn refresh_image(&mut self, n: NodeId) {
         let Some(e) = self.doc.element(n) else { return };
@@ -1090,10 +1137,23 @@ impl Core {
             }
         }
         let Some(s) = source else { return };
+        // Those that are there already are shown at once.
+        if self.is_lazy(n) {
+            self.share_image(n, &s.url);
+        }
+        let cors = Cors::from_attr(self.doc.attr(n, "crossorigin"));
+        let there = self.images.get(&s.url).is_some_and(|i| i.loaded == Some(true) && i.cors == cors);
+        if self.doc.is_html(n, "img") && !there && !s.url.is_empty() && self.defers(n) {
+            return;
+        }
+        let fresh = !self.images.contains_key(&s.url);
         self.asker = Asker { node: Some(n), ..Default::default() };
         self.asker_policy = self.policy_of(n);
         self.request_image(&s.url, s.density);
         (self.asker, self.asker_policy) = Default::default();
+        if fresh && self.waking == Some(n) && self.images.get(&s.url).is_some_and(|i| i.loaded.is_none()) {
+            self.set_aside(Kind::Image(s.url.clone()));
+        }
         if !is_img && !svg {
             return;
         }
