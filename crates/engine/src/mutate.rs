@@ -116,9 +116,8 @@ impl Core {
                 }
                 self.refresh_sheet(n)
             }
-            "img" | "input" if e.ns == Namespace::Html && self.doc.element(n).is_some_and(|e| e.current_src.is_none() || e.state.deferred) => {
-                self.refresh_image(n)
-            }
+            "img" if e.ns == Namespace::Html => self.image_arrived(n),
+            "input" if e.ns == Namespace::Html => self.refresh_image(n),
             "image" if e.ns == Namespace::Svg => self.refresh_image(n),
             "object" | "embed" if e.ns == Namespace::Html => self.refresh_image(n),
             "base" => self.rebase(),
@@ -236,6 +235,11 @@ impl Core {
         if self.scripting {
             nodes.iter().for_each(|&n| self.track_moved(n, Some(parent)));
         }
+        if self.doc.is_html(parent, "picture") {
+            for &n in &nodes {
+                self.picture_child(n, Some(parent), self.doc.next_sibling(n));
+            }
+        }
         if self.in_page(parent) {
             self.touch_children(parent, &nodes, false);
             for &n in &nodes {
@@ -314,6 +318,7 @@ impl Core {
         if self.scripting {
             self.track_moved(node, Some(parent));
         }
+        self.picture_child(node, Some(parent), next);
         self.custom_removed(node, connected);
         self.children_changed(parent);
     }
@@ -453,16 +458,12 @@ impl Core {
         if element == "link" && self.scripting && matches!(name.as_str(), "rel" | "href" | "as" | "type" | "media" | "crossorigin" | "imagesrcset" | "imagesizes") {
             self.after.push_back(After::Ahead(n, false));
         }
+        if matches!(element.as_str(), "img" | "source") {
+            self.image_attribute(n, &name, old.as_deref(), new.as_deref());
+        }
         match (element.as_str(), name.as_str()) {
             ("meta", "content" | "name") if self.in_page(n) && self.doc.attr(n, "name").is_some() => self.read_meta(n),
             ("style" | "link", "media" | "type" | "rel" | "href" | "disabled") => self.refresh_sheet(n),
-            ("img", "src" | "srcset" | "sizes") => {
-                self.refresh_image(n);
-                let named = |k| self.doc.attr(n, k).map(|v| !v.is_empty());
-                if name == "src" && named("src") == Some(false) && named("srcset") != Some(true) {
-                    self.image_event(n, false);
-                }
-            }
             ("img" | "iframe" | "video" | "audio", "loading") if self.doc.element(n).is_some_and(|e| e.state.deferred) && !self.is_lazy(n) => {
                 self.after.push_back(After::Wake(n));
                 if matches!(element.as_str(), "video" | "audio") {
@@ -472,12 +473,6 @@ impl Core {
             ("img", "loading") if self.is_lazy(n) && self.scripting => self.delay_image(n),
             ("object", "data" | "type") | ("embed", "src" | "type") => self.refresh_image(n),
             ("input", "src" | "type") | ("image", "href") => self.refresh_image(n),
-            ("source", "src" | "srcset" | "media" | "type" | "sizes") => {
-                let img = self.doc.parent(n).and_then(|p| {
-                    self.doc.children(p).iter().copied().find(|&c| self.doc.is_html(c, "img"))
-                });
-                img.into_iter().for_each(|i| self.refresh_image(i));
-            }
             ("video" | "audio", "src" | "autoplay" | "controls") if self.scripting => {
                 self.after.push_back(After::Media(n, match name.as_str() { "src" => "src", "controls" => "controls", _ => "autoplay" }));
             }

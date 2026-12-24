@@ -1387,7 +1387,7 @@ fn replaced(n: NodeId, e: &Element) -> Option<Replaced> {
     }
     match e.name.as_str() {
         "img" => Some(Replaced::Image {
-            url: e.current_src.as_deref().or(e.attr("src")).unwrap_or("").into(),
+            url: e.current_src.as_deref().unwrap_or("").into(),
             alt: e.attr("alt").unwrap_or("").into(),
         }),
         "object" | "embed" if e.current_src.is_some() => {

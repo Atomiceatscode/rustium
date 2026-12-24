@@ -183,7 +183,7 @@ fn run(job: &Job, response: Result<Response, String>) -> Result<Payload, String>
     match &job.kind {
         Kind::Document | Kind::Download(_) | Kind::Fetch(_) | Kind::Socket(_) | Kind::Mail(_) | Kind::Worker(_) | Kind::Connect(_) | Kind::Media(_) | Kind::Idb | Kind::Timing | Kind::Wake => Ok(Payload::Response(r)),
         Kind::Preload(k) if k.starts_with("prefetch:") => Ok(Payload::Response(r)),
-        _ if r.status >= 400 => Err(format!("HTTP status {}", r.status)),
+        _ if r.status >= 400 && !matches!(job.kind, Kind::Image(_)) => Err(format!("HTTP status {}", r.status)),
         Kind::Sheet(_) | Kind::Script(_) | Kind::Preload(_) | Kind::Ahead(_) | Kind::External(_) => Ok(Payload::Response(r)),
         Kind::Font(_) => {
             let font = std::panic::catch_unwind(|| rustium_layout::woff::unpack(&r.body));
@@ -238,11 +238,45 @@ fn decode_picture(bytes: &[u8]) -> Option<Bitmap> {
     limits.max_image_height = Some(16384);
     reader.limits(limits);
     let mut decoder = reader.into_decoder().ok()?;
+    let exif = image::ImageDecoder::exif_metadata(&mut decoder).ok().flatten().unwrap_or_default();
     let orientation = image::ImageDecoder::orientation(&mut decoder).ok();
     let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
+    let own = own_size(&exif, img.width() as f32, img.height() as f32);
     if let Some(o) = orientation {
         img.apply_orientation(o);
     }
     let rgba = img.into_rgba8();
-    Some(Bitmap::from_rgba(rgba.width(), rgba.height(), &rgba))
+    let mut b = Bitmap::from_rgba(rgba.width(), rgba.height(), &rgba);
+    b.turned = orientation.map_or(0, |o| o.to_exif());
+    if let Some((w, h)) = own {
+        b.size = if b.turned > 4 { (h, w) } else { (w, h) };
+    }
+    Some(b)
+}
+/// The size in CSS pixels that the notes in a photo give it: both its
+/// resolution and its size must say so (HTML Standard, "density-corrected
+/// natural size").
+fn own_size(exif: &[u8], width: f32, height: f32) -> Option<(f32, f32)> {
+    let little = exif.starts_with(b"II");
+    let short = |at: usize| exif.get(at..at + 2).map(|b| [b[0], b[1]]).map(|b| if little { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) } as u32);
+    let long = |at: usize| exif.get(at..at + 4).map(|b| [b[0], b[1], b[2], b[3]]).map(|b| if little { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) });
+    let find = |list: usize, tag: u32| (0..short(list)? as usize).map(|i| list + 2 + 12 * i).find(|&at| short(at) == Some(tag));
+    let value = |at: usize| match short(at + 2)? {
+        3 => short(at + 8).map(|v| v as f32),
+        4 => long(at + 8).map(|v| v as f32),
+        5 => {
+            let at = long(at + 8)? as usize;
+            Some(long(at)? as f32 / long(at + 4)? as f32)
+        }
+        _ => None,
+    };
+    let first = long(4)? as usize;
+    let more = long(find(first, 0x8769)? + 8)? as usize;
+    if value(find(first, 0x0128)?)? != 2.0 {
+        return None;
+    }
+    let (x, y) = (value(find(first, 0x011a)?)?, value(find(first, 0x011b)?)?);
+    let (w, h) = (value(find(more, 0xa002)?)?, value(find(more, 0xa003)?)?);
+    let fits = |own: f32, pixels: f32, dots: f32| own > 0.0 && own == (pixels * 72.0 / dots).round();
+    (fits(w, width, x) && fits(h, height, y)).then_some((w, h))
 }

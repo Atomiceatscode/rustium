@@ -204,7 +204,7 @@ fn start(vm: &mut Vm, node: Option<NodeId>, l: Link) {
                 if what == "image" {
                     let is_new = !core.images.contains_key(&href);
                     (core.asker, core.asker_policy) = (asker, l.policy);
-                    core.request_image(&href, 1.0);
+                    core.request_image(&href);
                     (core.asker, core.asker_policy) = Default::default();
                     let state = core.images.get_mut(&href);
                     let done = state.as_ref().and_then(|i| i.loaded);

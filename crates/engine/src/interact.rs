@@ -268,7 +268,9 @@ impl Core {
         }
         let link = self.link_at(&self.hovered).map(|u| u.to_string());
         let style = hit.node.and_then(|n| self.styles.get(n));
-        let cursor = style.map_or(Cursor::Auto, |s| s.text.cursor);
+        // Areas have no box, and may have no style.
+        let usual = if link.is_some() { Cursor::Pointer } else { Cursor::Auto };
+        let cursor = style.map_or(usual, |s| s.text.cursor);
         (cursor, link)
     }
 }

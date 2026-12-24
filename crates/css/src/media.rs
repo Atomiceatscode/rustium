@@ -28,6 +28,7 @@ pub fn matches(query: &[Token], vp: &Viewport) -> bool {
     q.is_empty() || selector::split_commas(q).into_iter().any(|q| media_query(trim(q), vp).unwrap_or(false))
 }
 
+/// `None` where the query is not valid at all.
 fn media_query(q: &[Token], vp: &Viewport) -> Option<bool> {
     let words: Vec<&Token> = q.iter().filter(|t| **t != Token::Whitespace).collect();
     let mut negate = false;
@@ -46,16 +47,82 @@ fn media_query(q: &[Token], vp: &Viewport) -> Option<bool> {
         _ => false,
     };
     if !typed {
-        return condition(q, &|b| media_feature(b, vp));
+        return Some(media_condition(q, vp, true)? == Some(true));
     }
     let Token::Ident(kind) = words.get(i)? else { return None };
+    if ["and", "or", "not", "only", "layer"].iter().any(|k| kind.eq_ignore_ascii_case(k)) {
+        return None;
+    }
     let kind_ok = kind.eq_ignore_ascii_case("all") || kind.eq_ignore_ascii_case("screen");
     // Everything after `<type> and` is an ordinary condition.
-    let rest = match q.iter().position(|t| t.is_ident("and")) {
-        Some(p) => condition(&q[p + 1..], &|b| media_feature(b, vp))?,
-        None => true,
+    let rest = match words.get(i + 1) {
+        Some(t) if t.is_ident("and") => {
+            let p = q.iter().position(|t| t.is_ident("and"))?;
+            media_condition(&q[p + 1..], vp, false)?
+        }
+        Some(_) => return None,
+        None => Some(true),
     };
-    Some((kind_ok && rest) != negate)
+    let all = if kind_ok { rest } else { Some(false) };
+    Some(all.map(|b| b != negate) == Some(true))
+}
+/// Whether a condition without a media type holds.
+pub fn holds(t: &[Token], vp: &Viewport) -> bool {
+    media_condition(t, vp, true) == Some(Some(true))
+}
+/// The outer `None` stands for something that is no condition, the inner one
+/// for a condition that nobody knows the truth of.
+fn media_condition(t: &[Token], vp: &Viewport, or: bool) -> Option<Option<bool>> {
+    let t = trim(t);
+    if t.first()?.is_ident("not") {
+        let (v, rest) = media_group(t.get(1..).filter(|t| t.first() == Some(&Token::Whitespace))?, vp)?;
+        return rest.is_empty().then_some(v.map(|b| !b));
+    }
+    let (mut all, mut rest) = media_group(t, vp)?;
+    let mut by = None;
+    while let Some(w) = rest.first() {
+        let and = w.is_ident("and");
+        if !and && !(or && w.is_ident("or")) || by.is_some_and(|b| b != and) || rest.get(1) != Some(&Token::Whitespace) {
+            return None;
+        }
+        by = Some(and);
+        let (v, after) = media_group(&rest[1..], vp)?;
+        all = match (all, v, and) {
+            (Some(false), _, true) | (_, Some(false), true) => Some(false),
+            (Some(true), _, false) | (_, Some(true), false) => Some(true),
+            (Some(a), Some(_), _) => Some(a),
+            _ => None,
+        };
+        rest = after;
+    }
+    Some(all)
+}
+/// Something in parentheses, and what comes after it.
+#[allow(clippy::type_complexity)]
+fn media_group<'a>(t: &'a [Token], vp: &Viewport) -> Option<(Option<bool>, &'a [Token])> {
+    let t = trim(t);
+    let end = block_end(t, 0);
+    let after = trim(t.get(end + 1..).unwrap_or(&[]));
+    let inner = trim(t.get(1..end).unwrap_or(&[]));
+    // Brackets that nothing has opened are not allowed anywhere.
+    let mut i = 0;
+    while i < inner.len() {
+        if matches!(inner[i], Token::CloseCurly | Token::CloseParen | Token::CloseSquare) {
+            return None;
+        }
+        i = if inner[i].closer().is_some() { block_end(inner, i) + 1 } else { i + 1 };
+    }
+    match t.first()? {
+        Token::OpenParen => {
+            let v = match media_condition(inner, vp, true) {
+                Some(v) if matches!(inner.first(), Some(Token::OpenParen | Token::Function(_))) || inner.first().is_some_and(|t| t.is_ident("not")) => v,
+                _ => media_feature(inner, vp),
+            };
+            Some((v, after))
+        }
+        Token::Function(_) => Some((None, after)),
+        _ => None,
+    }
 }
 
 /// Evaluates `not X`, `X and Y`, `X or Y` with parenthesised groups. `leaf`
@@ -195,7 +262,10 @@ fn media_feature(t: &[Token], vp: &Viewport) -> Option<bool> {
         if let Some(v) = feature_value(&name, vp) {
             return Some(v != 0.0);
         }
-        return Some(matches!(name.as_str(), "hover" | "any-hover" | "pointer" | "any-pointer" | "scripting"));
+        let known = ["prefers-color-scheme", "prefers-reduced-motion", "prefers-reduced-transparency", "prefers-contrast", "prefers-reduced-data"];
+        let known = known.contains(&&*name) || matches!(&*name, "orientation" | "display-mode" | "update" | "forced-colors" | "inverted-colors" | "color-gamut" | "overflow-block" | "overflow-inline");
+        let yes = matches!(name.as_str(), "hover" | "any-hover" | "pointer" | "any-pointer" | "scripting");
+        return (yes || known).then_some(yes);
     }
     range_feature(t, vp)
 }

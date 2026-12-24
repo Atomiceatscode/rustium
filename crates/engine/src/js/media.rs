@@ -359,6 +359,17 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             }
             Ok(Value::Undefined)
         }),
+        M::Fn("imageState", 2, super::html::image_state),
+        // Something about an image was changed before.
+        M::Fn("updateImage", 1, |vm, _, args| {
+            let n = node_arg(vm, args, 0)?;
+            let core_ = core(vm);
+            if core_.doc.element(n).is_some_and(|e| e.wanted.as_ref().is_some_and(|w| w.due)) {
+                core_.update_image(n);
+            }
+            settle(vm);
+            Ok(Value::Undefined)
+        }),
         M::Fn("defers", 1, |vm, _, args| {
             let n = node_arg(vm, args, 0)?;
             let lazy = core(vm).defers(n);

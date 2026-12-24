@@ -305,10 +305,25 @@ struct Measured {
     last_baseline: Option<f32>,
 }
 
-/// Looks up the natural size of a loaded image.
 /// The shape in `shape-outside` of a float: polygons from its border box.
 pub type Shapes<'a> = &'a dyn Fn(&Fragment) -> Option<Vec<Vec<(f32, f32)>>>;
-pub type ImageSizes<'a> = &'a dyn Fn(&str) -> Option<(f32, f32)>;
+/// What a loaded image says about its own size.
+#[derive(Clone, Copy, Debug)]
+pub struct Outline {
+    pub size: (f32, f32),
+    /// Width to height, if it keeps that.
+    pub ratio: Option<f32>,
+    /// It has only a ratio, and takes the space that there is.
+    pub fills: bool,
+    /// It has its sides swapped, unless `image-orientation` is `none`.
+    pub swapped: bool,
+}
+pub type ImageSizes<'a> = &'a dyn Fn(&str) -> Option<Outline>;
+
+/// Whether images are shown as their files have them.
+pub fn is_plain(s: &ComputedStyle) -> bool {
+    !s.raw.is_empty() && matches!(s.raw("image-orientation").map(|t| &**t), Some([rustium_css::tokenizer::Token::Ident(v)]) if v.eq_ignore_ascii_case("none"))
+}
 
 struct Layouter<'a> {
     tree: &'a BoxTree,
@@ -1465,6 +1480,18 @@ impl<'a> Layouter<'a> {
 
     // ---- replaced elements --------------------------------------------
 
+    /// The ratio of an image, if it has one but no size.
+    fn filling(&self, id: BoxId, r: &Replaced) -> Option<f32> {
+        let Replaced::Image { url, .. } = r else { return None };
+        let b = self.tree.get(id);
+        let contained = if b.style.raw.is_empty() { Default::default() } else { b.style.containment() };
+        let o = (self.images)(url).filter(|o| o.fills && !contained.width)?;
+        Some(b.frame.size((o.ratio?, 1.0))).map(|z| z.0 / z.1)
+    }
+    /// Whether an image has a size without a ratio.
+    fn is_loose(&self, r: &Replaced) -> bool {
+        matches!(r, Replaced::Image { url, .. } if (self.images)(url).is_some_and(|o| o.ratio.is_none()))
+    }
     /// Natural size and aspect ratio of replaced content.
     fn natural_size(&self, id: BoxId, r: &Replaced) -> (Option<(f32, f32)>, bool) {
         let turn = self.tree.get(id).frame;
@@ -1475,7 +1502,8 @@ impl<'a> Layouter<'a> {
         }
         let (size, loaded) = match r {
             Replaced::Image { url, .. } => match (self.images)(url) {
-                Some(s) => (Some(s), true),
+                Some(o) if o.swapped && is_plain(s) => (Some((o.size.1, o.size.0)), true),
+                Some(o) => (Some(o.size), true),
                 None => (None, false),
             },
             // The default object size, for content without a natural one.
@@ -1483,7 +1511,7 @@ impl<'a> Layouter<'a> {
             Replaced::Svg { .. } => (None, true),
             Replaced::Canvas { size, .. } => (Some(*size), true),
             Replaced::Video { key, poster } => {
-                let size = (self.images)(key).or_else(|| (self.images)(poster).filter(|_| !poster.is_empty()));
+                let size = (self.images)(key).or_else(|| (self.images)(poster).filter(|_| !poster.is_empty())).map(|o| o.size);
                 (Some(size.unwrap_or((300.0, 150.0))), size.is_some())
             }
         };
@@ -1509,9 +1537,9 @@ impl<'a> Layouter<'a> {
         }
         let svg_ratio = match r {
             Replaced::Svg { view } => view.map(|v| b.frame.size(v)).map(|v| v.0 / v.1),
-            _ => None,
+            _ => self.filling(id, r),
         };
-        let is_image = matches!(r, Replaced::Image { .. } | Replaced::Canvas { .. } | Replaced::Video { .. });
+        let is_image = matches!(r, Replaced::Image { .. } | Replaced::Canvas { .. } | Replaced::Video { .. }) && !self.is_loose(r);
         let own = svg_ratio.or_else(|| natural.filter(|n| is_image && loaded && n.0 > 0.0 && n.1 > 0.0).map(|n| n.0 / n.1));
         // The attributes of a canvas say what its ratio is, whatever is in it.
         let kept = |s: &ComputedStyle| s.raw.is_empty() || !s.containment().width;
@@ -1835,6 +1863,7 @@ impl<'a> Layouter<'a> {
         let ratio = match r {
             Replaced::Svg { view } => view.map(|v| self.tree.get(id).frame.size(v)).map(|v| v.0 / v.1),
             Replaced::Frame { .. } => None,
+            _ if self.is_loose(r) => None,
             _ => natural.filter(|n| loaded && n.1 > 0.0).map(|n| n.0 / n.1),
         };
         let ratio = ratio.filter(|_| s.raw.is_empty() || !s.containment().width);

@@ -447,6 +447,18 @@ pub(crate) fn settle(vm: &mut Vm) {
                         report(vm, e);
                     }
                 }
+                After::Image(n) => {
+                    let args = [wrap(vm, n)];
+                    if let Err(e) = hosted(vm, "imageSoon", &args) {
+                        report(vm, e);
+                    }
+                }
+                After::Decoded(n) => {
+                    let args = [wrap(vm, n)];
+                    if let Err(e) = hosted(vm, "imageDecoded", &args) {
+                        report(vm, e);
+                    }
+                }
                 After::Wake(n) => drop(frames::wake(vm, n)),
                 After::Lazy(n) => {
                     let realm = frames::realm_of_node(vm, n).unwrap_or(vm.realm);

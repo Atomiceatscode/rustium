@@ -75,6 +75,8 @@ pub struct Resources {
     shadows: HashMap<ShadowKey, Rc<Mask>>,
 }
 
+use rustium_layout::is_plain;
+
 impl Resources {
     pub fn add_image(&mut self, url: &str, b: Bitmap) {
         self.scaled.clear();
@@ -132,7 +134,7 @@ impl Resources {
         let make = || {
             let rows = (y0..y1).map(|y| (y * b.width) as usize);
             let pixels = rows.flat_map(|r| b.pixels[r + x0 as usize..r + x1 as usize].iter().copied()).collect();
-            Rc::new(Bitmap { width: x1 - x0, height: y1 - y0, size: ((x1 - x0) as f32, (y1 - y0) as f32), pixels, vector: None })
+            Rc::new(Bitmap { width: x1 - x0, height: y1 - y0, size: ((x1 - x0) as f32, (y1 - y0) as f32), pixels, vector: None, turned: 0 })
         };
         self.parts.entry((Rc::as_ptr(b) as usize, [x0, y0, x1, y1])).or_insert_with(make).clone()
     }
@@ -1556,8 +1558,8 @@ impl<'a> Painter<'a> {
         let image = &layers.image[i];
         let bitmap = match image {
             Image::None => return,
-            Image::Url(u) => match self.res.shown(u) {
-                Some(b) => Some(b.clone()),
+            Image::Url(u) => match self.res.shown(u, is_plain(s)) {
+                Some(b) => Some(b),
                 None => return,
             },
             _ => None,
@@ -1842,8 +1844,8 @@ impl<'a> Painter<'a> {
         let s = &f.style;
         let Some(b) = BorderImage::of(s) else { return false };
         let bitmap = match &b.source {
-            Image::Url(u) => match self.res.shown(u) {
-                Some(b) => Some(b.clone()),
+            Image::Url(u) => match self.res.shown(u, is_plain(s)) {
+                Some(b) => Some(b),
                 None => return false,
             },
             _ => None,
@@ -2170,7 +2172,7 @@ impl<'a> Painter<'a> {
         }
         match kind {
             Replaced::Image { url, .. } => {
-                let Some(b) = self.res.shown(url).cloned() else { return };
+                let Some(b) = self.res.shown(url, is_plain(s)) else { return };
                 let dest = object_rect(s, &content, b.natural());
                 self.res.dark = s.text.dark;
                 let paint = self.image_paint(&b, &dest, (false, false), is_crisp(s), &cx);
@@ -2191,7 +2193,7 @@ impl<'a> Painter<'a> {
             Replaced::Canvas { key, .. } | Replaced::Frame { key } | Replaced::Video { key, .. } => {
                 let mut found = self.res.images.get(&**key).cloned();
                 if let (None, Replaced::Video { poster, .. }) = (&found, kind) {
-                    found = self.res.shown(poster).cloned();
+                    found = self.res.shown(poster, is_plain(s));
                 }
                 let bar = self.res.controls.get(&**key).copied();
                 let Some(b) = found else { return self.paint_controls(bar, &content, &cx) };

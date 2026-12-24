@@ -542,7 +542,7 @@ impl Context2d {
     }
     pub fn bitmap(&self) -> Bitmap {
         let (w, h) = (self.canvas.width as u32, self.canvas.height as u32);
-        Bitmap { width: w, height: h, size: (w as f32, h as f32), pixels: self.canvas.pixels.clone(), vector: None }
+        Bitmap { width: w, height: h, size: (w as f32, h as f32), pixels: self.canvas.pixels.clone(), vector: None, turned: 0 }
     }
 
     // ---- text ---------------------------------------------------------

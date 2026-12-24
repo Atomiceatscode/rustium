@@ -146,14 +146,20 @@ impl Resources {
     }
 
     /// What an image shows at the moment, for painting it.
-    pub(crate) fn shown(&mut self, url: &str) -> Option<&Rc<Bitmap>> {
+    /// `plain` is for images that are not to be turned as they say.
+    pub(crate) fn shown(&mut self, url: &str, plain: bool) -> Option<Rc<Bitmap>> {
         if let Some(m) = self.moving.get_mut(url) {
             m.seen = true;
             if m.shown.is_some() {
-                return m.shown.as_ref();
+                return m.shown.clone();
             }
         }
-        self.images.get(url)
+        let b = self.images.get(url)?;
+        if !plain || b.turned < 2 {
+            return Some(b.clone());
+        }
+        let key = (Rc::as_ptr(b) as usize, 0, 0, false);
+        Some(self.scaled.entry(key).or_insert_with(|| Rc::new(b.unturned())).clone())
     }
 }
 
@@ -170,7 +176,7 @@ mod tests {
         r.move_image("a", Some(1), Box::new(all));
         assert_eq!(r.images_wake(), None);
         assert!(!r.step_images(0.0));
-        let seen = |r: &mut Resources| r.shown("a").unwrap().pixels[0][0];
+        let seen = |r: &mut Resources| r.shown("a", false).unwrap().pixels[0][0];
         assert_eq!(seen(&mut r), 1);
         assert_eq!(r.images_wake(), Some(0.0));
         assert!(!r.step_images(10.0));

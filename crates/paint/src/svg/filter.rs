@@ -401,7 +401,7 @@ impl Renderer<'_> {
             let mut r = self.apart(layer, clip, Mode::Draw);
             match own {
                 Some(n) => r.element(n, m, 1),
-                None => r.picture(link, area, e.seen("preserveAspectRatio").unwrap_or(""), m),
+                None => r.picture(link, area, e.seen("preserveAspectRatio").unwrap_or(""), m, false),
             }
         }
         self.nesting -= 1;

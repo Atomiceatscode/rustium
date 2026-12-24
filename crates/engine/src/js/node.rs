@@ -620,8 +620,8 @@ pub(super) fn prepare_element(vm: &mut Vm, n: NodeId) {
     for h in handlers {
         core.after.push_back(After::Handler(n, h));
     }
-    if is_img {
-        core.refresh_image(n);
+    if is_img && core.doc.element(n).is_some_and(|e| e.wanted.is_none()) {
+        core.image_changed(n);
     }
 }
 
@@ -1609,6 +1609,9 @@ fn adopt(vm: &mut Vm, this: Value, args: Args) -> Res {
     own(core_, n, d);
     if from != d {
         core_.custom_adopted(n, from, d);
+        for i in core_.doc.descendants(n).filter(|&i| core_.doc.is_html(i, "img")).collect::<Vec<_>>() {
+            core_.image_changed(i);
+        }
     }
     settle(vm);
     Ok(args[0])

@@ -232,8 +232,6 @@ impl Action {
 /// An image that the page has asked for, by the URL it uses.
 #[derive(Default)]
 pub(crate) struct ImageState {
-    /// Image pixels per CSS pixel.
-    pub density: f32,
     /// `Some(false)` is a failure.
     pub loaded: Option<bool>,
     /// Elements that want to know when it is there.
@@ -301,6 +299,10 @@ pub(crate) enum After {
     Lazy(NodeId),
     /// It does not wait any longer.
     Wake(NodeId),
+    /// Something that an `<img>` goes by was changed by a script.
+    Image(NodeId),
+    /// An image is there, or another one is wanted, and `decode()` was called.
+    Decoded(NodeId),
 }
 
 pub struct Core {
@@ -335,6 +337,10 @@ pub struct Core {
     /// before was told to go.
     pub(crate) lazy: bool,
     pub(crate) unloaded: Option<(std::time::Instant, std::time::Instant)>,
+    /// The images that have a `srcset` or are in a `<picture>`.
+    pub(crate) choosing: Vec<NodeId>,
+    /// The viewport is not what it was when they were chosen.
+    pub(crate) refitted: bool,
     /// The element with `loading=lazy` that has come near the viewport.
     pub(crate) waking: Option<NodeId>,
     /// What the next requests are because of, if not of what they are for.
@@ -532,6 +538,8 @@ impl Core {
             links: HashMap::new(),
             waiting: Vec::new(),
             waking: None,
+            choosing: Vec::new(),
+            refitted: false,
             aside: Vec::new(),
             because: None,
             lazy: false,
@@ -1028,7 +1036,14 @@ impl Core {
         true
     }
 
-    pub(crate) fn request_image(&mut self, key: &str, density: f32) {
+    /// Requests an image for an element.
+    pub(crate) fn ask_for_image(&mut self, n: NodeId, policy: Option<ReferrerPolicy>, key: &str) {
+        self.asker = Asker { node: Some(n), ..Default::default() };
+        self.asker_policy = policy;
+        self.request_image(key);
+        (self.asker, self.asker_policy) = Default::default();
+    }
+    pub(crate) fn request_image(&mut self, key: &str) {
         let cors = Cors::from_attr(self.asker.node.and_then(|n| self.doc.attr(n, "crossorigin")));
         // One that nobody may read is of no use for those who want to.
         let known = self.images.get(key).is_some_and(|i| cors == Cors::No || i.cors == cors || i.clean);
@@ -1037,9 +1052,9 @@ impl Core {
             return;
         }
         let waiting = self.images.remove(key).map(|i| i.waiting).unwrap_or_default();
-        self.images.insert(key.to_string(), ImageState { density, cors, waiting, ..Default::default() });
+        self.images.insert(key.to_string(), ImageState { cors, waiting, ..Default::default() });
         let accept = "image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8";
-        let sent = self.resolve(key).is_ok_and(|url| self.request_as(Kind::Image(key.to_string()), url, accept, cors));
+        let sent = self.resolve(crate::pictures::address(key)).is_ok_and(|url| self.request_as(Kind::Image(key.to_string()), url, accept, cors));
         if !sent {
             self.image_done(key, false);
         }
@@ -1048,7 +1063,7 @@ impl Core {
         let Some(i) = self.images.get_mut(key) else { return };
         i.loaded = Some(ok);
         for n in std::mem::take(&mut i.waiting) {
-            self.image_event(n, ok);
+            self.image_came(n, key, ok);
         }
     }
     pub(crate) fn image_event(&mut self, n: NodeId, ok: bool) {
@@ -1069,7 +1084,7 @@ impl Core {
             if self.defers(n) {
                 return;
             }
-            self.request_image(&p, 1.0);
+            self.request_image(&p);
         }
     }
     /// Whether an element is to load only once it comes near the viewport,
@@ -1084,36 +1099,15 @@ impl Core {
         }
         lazy
     }
-    /// Takes an image that is there already under another name for the address.
-    fn share_image(&mut self, n: NodeId, key: &str) {
-        let (Ok(url), false) = (self.resolve(key), self.images.contains_key(key)) else { return };
-        let cors = Cors::from_attr(self.doc.attr(n, "crossorigin"));
-        let same = |k: &str, i: &ImageState| i.loaded == Some(true) && i.cors == cors && self.resolve(k).is_ok_and(|u| u == url);
-        let Some((other, i)) = self.images.iter().find(|(k, i)| same(k, i)) else { return };
-        let (other, new) = (other.clone(), ImageState { density: i.density, cors, clean: i.clean, loaded: Some(true), ..Default::default() });
-        if let Some(b) = self.res.images.get(&other).cloned() {
-            self.res.images.insert(key.to_string(), b);
-            self.images.insert(key.to_string(), new);
-        }
-    }
-    /// An image that nobody else waits for has become lazy before it was there.
-    pub(crate) fn delay_image(&mut self, n: NodeId) {
-        let Some((key, i)) = self.images.iter_mut().find(|(_, i)| i.loaded.is_none() && i.waiting == [n]) else { return };
-        i.waiting.clear();
-        let kind = Kind::Image(key.clone());
-        if !self.aside.contains(&kind) {
-            self.set_aside(kind);
-        }
-        self.defers(n);
-    }
     pub(crate) fn is_lazy(&self, n: NodeId) -> bool {
         self.doc.attr(n, "loading").is_some_and(|l| l.eq_ignore_ascii_case("lazy"))
     }
     pub(crate) fn refresh_image(&mut self, n: NodeId) {
         let Some(e) = self.doc.element(n) else { return };
-        let source = if e.is_html("img") {
-            images::select(&self.doc, n, &self.viewport)
-        } else if e.ns == rustium_dom::Namespace::Svg {
+        if e.is_html("img") {
+            return self.update_image(n);
+        }
+        let source = if e.ns == rustium_dom::Namespace::Svg {
             let url = rustium_paint::href(e).filter(|u| !u.is_empty());
             url.map(|u| images::Source { url: u.to_string(), density: 1.0 })
         } else {
@@ -1130,30 +1124,15 @@ impl Core {
             self.mark(Dirty::Layout);
         }
         let Some(e) = self.doc.element(n) else { return };
-        let is_img = e.is_html("img") || holder;
+        let is_img = holder;
         if e.current_src != differs {
             if let Some(e) = self.doc.element_mut(n) {
                 e.current_src = differs;
             }
         }
         let Some(s) = source else { return };
-        // Those that are there already are shown at once.
-        if self.is_lazy(n) {
-            self.share_image(n, &s.url);
-        }
-        let cors = Cors::from_attr(self.doc.attr(n, "crossorigin"));
-        let there = self.images.get(&s.url).is_some_and(|i| i.loaded == Some(true) && i.cors == cors);
-        if self.doc.is_html(n, "img") && !there && !s.url.is_empty() && self.defers(n) {
-            return;
-        }
-        let fresh = !self.images.contains_key(&s.url);
-        self.asker = Asker { node: Some(n), ..Default::default() };
-        self.asker_policy = self.policy_of(n);
-        self.request_image(&s.url, s.density);
-        (self.asker, self.asker_policy) = Default::default();
-        if fresh && self.waking == Some(n) && self.images.get(&s.url).is_some_and(|i| i.loaded.is_none()) {
-            self.set_aside(Kind::Image(s.url.clone()));
-        }
+        let policy = self.policy_of(n);
+        self.ask_for_image(n, policy, &s.url);
         if !is_img && !svg {
             return;
         }
@@ -1199,7 +1178,7 @@ impl Core {
             }
         }
         for u in urls {
-            self.request_image(&u, 1.0);
+            self.request_image(&u);
         }
     }
 
@@ -1331,8 +1310,10 @@ impl Core {
                 if let Some(i) = self.images.get_mut(&key) {
                     i.clean = clean;
                 }
-                let density = self.images.get(&key).map_or(1.0, |i| i.density);
-                b.size = (b.size.0 / density, b.size.1 / density);
+                b.set_density(1.0, crate::pictures::density(&key));
+                if !clean {
+                    b.turned = 0;
+                }
                 self.res.add_image(&key, b);
                 if !r.body.is_empty() {
                     crate::moving::add(&mut self.res, &key, r.body.into());
@@ -1464,6 +1445,7 @@ impl Core {
     pub fn set_viewport(&mut self, v: Viewport) {
         if v != self.viewport {
             self.viewport = v;
+            self.refitted = true;
             self.dirty = Dirty::Sheets;
         }
     }
@@ -1784,7 +1766,7 @@ impl Core {
     fn lay_out(&mut self, fonts: &mut FontContext, size: f32, w: f32, h: f32) {
         self.zoomed = self.styles.zoomed(&self.doc);
         for pass in 0..5 {
-            let images = |u: &str| self.res.images.get(u).map(|b| b.size);
+            let images = |u: &str| self.res.images.get(u).map(|b| b.outline());
             let shapes = |f: &rustium_layout::Fragment| {
                 // Images of other sites must not be measured.
                 match f.style.shape_image() {
@@ -1997,8 +1979,9 @@ impl Core {
 
     pub(crate) fn hit(&mut self, x: f32, y: f32) -> Hit {
         let mut res = std::mem::take(&mut self.res);
-        let hit = self.layout.as_ref().map(|l| hit_test(&self.scene(l), x, y, &mut self.env.fonts.borrow_mut(), &mut res)).unwrap_or_default();
+        let mut hit = self.layout.as_ref().map(|l| hit_test(&self.scene(l), x, y, &mut self.env.fonts.borrow_mut(), &mut res)).unwrap_or_default();
         self.res = res;
+        hit.node = hit.node.map(|n| self.area_at(n, x, y).unwrap_or(n));
         hit
     }
 

@@ -195,16 +195,10 @@ pub fn render_document_with(source: &str, min_pixels: f32, fragment: &str, load:
     let root = doc.descendants(Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.name == "svg"))?;
     let (width, height, ratio) = own_size(doc.element(root)?);
     let v = Vector { source: source.into(), fragment: fragment.into(), width, height, ratio, images };
-    let size = match (width, height, ratio) {
-        (Some(w), Some(h), _) => (w, h),
-        (Some(w), None, Some(r)) => (w, w / r),
-        (None, Some(h), Some(r)) => (h * r, h),
-        (None, None, Some(_)) => {
-            let view = doc.element(root)?.seen("viewBox").map(numbers)?;
-            (view[2], view[3])
-        }
-        (w, h, None) => (w.unwrap_or(300.0), h.unwrap_or(150.0)),
-    };
+    let size = crate::bitmap::default_size(width, height, ratio);
+    if size.0 <= 0.0 || size.1 <= 0.0 {
+        return Some(Bitmap { width: 1, height: 1, size, pixels: vec![[0; 4]], vector: Some(Arc::new(v)), turned: 0 });
+    }
     let (mut b, region) = draw_vector(&v, size, false, &|w, h| {
         let k = (min_pixels / w.max(h)).max(1.0).min(4096.0 / w.max(h));
         ((w * k).ceil(), (h * k).ceil())
@@ -218,10 +212,10 @@ pub fn render_document_with(source: &str, min_pixels: f32, fragment: &str, load:
 /// Width, height and ratio that an `<svg>` element gives itself.
 fn own_size(e: &Element) -> (Option<f32>, Option<f32>, Option<f32>) {
     let view = e.seen("viewBox").map(numbers).filter(|v| v.len() == 4 && v[2] > 0.0 && v[3] > 0.0);
-    let dimension = |name| e.seen(name).filter(|v| !v.trim_end().ends_with('%')).and_then(length);
+    let dimension = |name| e.seen(name).filter(|v| !v.trim_end().ends_with('%')).and_then(length).map(|v| v.max(0.0));
     let (w, h) = (dimension("width"), dimension("height"));
     let ratio = match (w, h) {
-        (Some(w), Some(h)) if h > 0.0 => Some(w / h),
+        (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(w / h),
         _ => view.map(|v| v[2] / v[3]),
     };
     (w, h, ratio)
@@ -280,7 +274,7 @@ fn draw_vector(v: &Vector, size: (f32, f32), dark: bool, pixels: &dyn Fn(f32, f3
     } else {
         run(None);
     }
-    Some((Bitmap { width: pw as u32, height: ph as u32, size: (w, h), pixels: canvas.pixels, vector: None }, part))
+    Some((Bitmap { width: pw as u32, height: ph as u32, size: (w, h), pixels: canvas.pixels, vector: None, turned: 0 }, part))
 }
 
 fn keyword<'a>(s: &'a ComputedStyle, name: &str) -> &'a str {
@@ -1379,7 +1373,7 @@ mod tests {
 
     #[test]
     fn shapes_cover_their_area() {
-        let svg = |body: &str| format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>{body}</svg>");
+        let svg = |body: &str| format!("<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100' viewBox='0 0 100 100'>{body}</svg>");
         let cases = [
             ("<rect x=10 y=10 width=50 height=20 />", 1000.0),
             ("<circle cx=50 cy=50 r=20 />", std::f32::consts::PI * 400.0),
@@ -1399,7 +1393,7 @@ mod tests {
 
     #[test]
     fn text_and_dashes() {
-        let svg = |body: &str| format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>{body}</svg>");
+        let svg = |body: &str| format!("<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100' viewBox='0 0 100 100'>{body}</svg>");
         // The middle of the ink, for text that is placed around x = 50.
         let middle = |anchor: &str| {
             let b = render_document(&svg(&format!("<text x=50 y=50 font-size=20 text-anchor={anchor}>HHH</text>")), 100.0).unwrap();

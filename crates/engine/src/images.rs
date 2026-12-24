@@ -2,9 +2,8 @@
 //! (HTML Standard §4.8.4.3).
 
 use rustium_css::media;
-use rustium_css::parser::trim;
-use rustium_css::selector::split_commas;
-use rustium_css::tokenizer::tokenize;
+use rustium_css::parser::{block_end, trim};
+use rustium_css::tokenizer::{tokenize, Token};
 use rustium_css::values::{Cursor, Units};
 use rustium_css::Viewport;
 use rustium_dom::{Document, Element, NodeId};
@@ -16,102 +15,172 @@ pub struct Source {
     pub density: f32,
 }
 
-/// Picks the source for an `<img>` element.
-pub fn select(doc: &Document, img: NodeId, vp: &Viewport) -> Option<Source> {
+/// Picks the source for an `<img>` element. `auto` is the width that
+/// `sizes=auto` stands for.
+pub fn select(doc: &Document, img: NodeId, vp: &Viewport, auto: Option<f32>, there: &dyn Fn(&str) -> bool) -> Option<Source> {
     let e = doc.element(img)?;
-    if let Some(p) = doc.parent(img).filter(|&p| doc.is_html(p, "picture")) {
-        for &s in doc.children(p) {
-            if s == img {
-                break;
-            }
-            let Some(source) = doc.element(s).filter(|e| e.is_html("source")) else { continue };
-            let supported = source.attr("type").is_none_or(|t| is_supported(&rustium_net::mime_essence(t)));
-            let applies = source.attr("media").is_none_or(|m| media::matches(&tokenize(m), vp));
-            if supported && applies {
-                if let Some(s) = from_attributes(source, None, vp) {
-                    return Some(s);
-                }
+    for source in sources_before(doc, img) {
+        let supported = source.attr("type").is_none_or(|t| is_supported(&rustium_net::mime_essence(t)));
+        let applies = source.attr("media").is_none_or(|m| media::matches(&tokenize(m), vp));
+        if supported && applies {
+            let sizes = source.attr("sizes").or(e.attr("sizes").filter(|_| auto.is_some())).unwrap_or("");
+            if let Some(s) = pick(source.attr("srcset").unwrap_or(""), sizes, None, vp, auto, there) {
+                return Some(s);
             }
         }
     }
-    from_attributes(e, e.attr("src"), vp)
+    pick(e.attr("srcset").unwrap_or(""), e.attr("sizes").unwrap_or(""), e.attr("src"), vp, auto, there)
+}
+/// The `<source>` elements that an image goes by.
+fn sources_before(doc: &Document, img: NodeId) -> impl Iterator<Item = &Element> {
+    let picture = doc.parent(img).filter(|&p| doc.is_html(p, "picture"));
+    let all = picture.map_or(&[][..], |p| doc.children(p));
+    all.iter().take_while(move |&&s| s != img).filter_map(|&s| doc.element(s)).filter(|e| e.is_html("source"))
+}
+/// Whether the size of the image itself can matter for the choice.
+pub fn is_auto(doc: &Document, img: NodeId) -> bool {
+    let has = |e: &Element| may_auto(e.attr("sizes").unwrap_or(""));
+    doc.element(img).is_some_and(has)
+}
+
+fn may_auto(sizes: &str) -> bool {
+    let s = sizes.trim_matches(SPACES);
+    s.get(..4).is_some_and(|a| a.eq_ignore_ascii_case("auto")) && matches!(s.as_bytes().get(4), None | Some(b','))
 }
 
 /// Whether images of a type can be shown.
 pub fn is_supported(mime: &str) -> bool {
     matches!(mime, "" | "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/svg+xml" | "image/bmp" | "image/x-icon")
 }
-fn from_attributes(e: &Element, src: Option<&str>, vp: &Viewport) -> Option<Source> {
-    from_set(e.attr("srcset").unwrap_or(""), e.attr("sizes").unwrap_or(""), src, vp)
-}
 /// Picks one of the images of a set.
 pub fn from_set(set: &str, sizes: &str, src: Option<&str>, vp: &Viewport) -> Option<Source> {
-    let mut list = Vec::new();
-    let mut by_width = false;
-    for (url, descriptor) in candidates(set) {
-        let value = |suffix: char| descriptor.strip_suffix(suffix).and_then(|v| v.parse::<f32>().ok()).filter(|v| *v > 0.0);
-        let density = if descriptor.is_empty() {
-            1.0
-        } else if let Some(x) = value('x') {
-            x
-        } else if let Some(w) = value('w') {
-            by_width = true;
-            w / slot_width(sizes, vp).max(1.0)
-        } else {
-            continue;
+    pick(set, sizes, src, vp, None, &|_| false)
+}
+fn pick(set: &str, sizes: &str, src: Option<&str>, vp: &Viewport, auto: Option<f32>, there: &dyn Fn(&str) -> bool) -> Option<Source> {
+    let all = candidates(set);
+    let slot = if all.iter().any(|c| matches!(c.1, Descriptor::Width(_))) { slot_width(sizes, vp, auto) } else { 0.0 };
+    let mut list: Vec<Source> = Vec::new();
+    let src = src.filter(|s| !s.is_empty() && !all.iter().any(|c| matches!(c.1, Descriptor::Width(_) | Descriptor::Density(1.0))));
+    let src = src.map(|s| (s.to_string(), Descriptor::Density(1.0)));
+    for (url, d) in all.into_iter().chain(src) {
+        let density = match d {
+            Descriptor::Density(x) => x,
+            Descriptor::Width(w) => w as f32 / slot,
         };
-        list.push(Source { url, density });
-    }
-    if let Some(s) = src.map(str::trim).filter(|s| !s.is_empty()) {
-        if !by_width && !list.iter().any(|c| c.density == 1.0) {
-            list.push(Source { url: s.to_string(), density: 1.0 });
+        if !list.iter().any(|c| c.density == density) {
+            list.push(Source { url, density });
         }
     }
     list.sort_by(|a, b| a.density.total_cmp(&b.density));
     let enough = list.iter().position(|c| c.density >= vp.scale * 0.99);
     let pick = enough.unwrap_or(list.len().checked_sub(1)?);
+    // A larger one that is there already is better than loading another.
+    let pick = if there(&list[pick].url) { pick } else { (pick + 1..list.len()).find(|&i| there(&list[i].url)).unwrap_or(pick) };
     Some(list.swap_remove(pick))
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Descriptor {
+    Density(f32),
+    Width(u32),
+}
+const SPACES: [char; 5] = [' ', '\t', '\n', '\u{c}', '\r'];
+
 /// Splits a `srcset` into URLs and descriptors. URLs may contain commas, but
 /// not start or end with one.
-fn candidates(srcset: &str) -> Vec<(String, String)> {
+fn candidates(srcset: &str) -> Vec<(String, Descriptor)> {
     let mut out = Vec::new();
     let mut rest = srcset;
     loop {
-        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+        rest = rest.trim_start_matches(|c: char| SPACES.contains(&c) || c == ',');
         if rest.is_empty() {
             return out;
         }
-        let end = rest.find(|c: char| c.is_ascii_whitespace()).unwrap_or(rest.len());
-        let (url, after) = rest.split_at(end);
+        let (url, after) = rest.split_at(rest.find(SPACES).unwrap_or(rest.len()));
         let trimmed = url.trim_end_matches(',');
-        if trimmed.len() < url.len() {
-            out.push((trimmed.to_string(), String::new()));
-            rest = after;
-            continue;
+        rest = after;
+        let mut words: Vec<String> = Vec::new();
+        if trimmed.len() == url.len() {
+            // Commas in parentheses do not end the descriptors.
+            let (mut word, mut inside, mut end) = (String::new(), false, rest.len());
+            for (i, c) in rest.char_indices() {
+                match c {
+                    ',' if !inside => {
+                        end = i + 1;
+                        break;
+                    }
+                    c if SPACES.contains(&c) && !inside => words.push(std::mem::take(&mut word)),
+                    c => {
+                        inside = if inside { c != ')' } else { c == '(' };
+                        word.push(c);
+                    }
+                }
+            }
+            words.push(word);
+            words.retain(|w| !w.is_empty());
+            rest = &rest[end..];
         }
-        let end = after.find(',').unwrap_or(after.len());
-        out.push((url.to_string(), after[..end].trim().to_string()));
-        rest = &after[end..];
+        out.extend(descriptor(&words).map(|d| (trimmed.to_string(), d)));
     }
+}
+/// What the words behind an address say, unless there is a mistake in them.
+fn descriptor(words: &[String]) -> Option<Descriptor> {
+    let (mut width, mut density, mut height) = (None, None, None);
+    let whole = |v: &str| v.parse::<u32>().ok().filter(|v| *v > 0).filter(|_| v.bytes().all(|b| b.is_ascii_digit()));
+    for w in words {
+        let (v, unit) = w.split_at(w.char_indices().next_back()?.0);
+        match unit {
+            "w" if width.is_none() && density.is_none() => width = Some(whole(v)?),
+            "x" if width.is_none() && density.is_none() && height.is_none() => density = Some(float(v)?),
+            "h" if height.is_none() && density.is_none() => height = Some(whole(v)?),
+            _ => return None,
+        }
+    }
+    match (width, height) {
+        (None, Some(_)) => None,
+        (Some(w), _) => Some(Descriptor::Width(w)),
+        _ => Some(Descriptor::Density(density.unwrap_or(1.0))),
+    }
+}
+/// A number as HTML writes it, which cannot be negative here.
+fn float(v: &str) -> Option<f32> {
+    let digits = v.strip_prefix('-').unwrap_or(v);
+    let ends = digits.starts_with(|c: char| c.is_ascii_digit() || c == '.') && digits.ends_with(|c: char| c.is_ascii_digit());
+    v.parse::<f32>().ok().filter(|x| ends && x.is_finite() && *x >= 0.0).map(f32::abs)
 }
 
 /// The layout width promised by `sizes`; the whole viewport by default.
-fn slot_width(sizes: &str, vp: &Viewport) -> f32 {
+fn slot_width(sizes: &str, vp: &Viewport, auto: Option<f32>) -> f32 {
     let tokens = tokenize(sizes);
     let units = Units { viewport: *vp, ..Units::default() };
-    for entry in split_commas(&tokens) {
-        let entry = trim(entry);
+    let mut rest = &tokens[..];
+    while !rest.is_empty() {
+        let mut end = 0;
+        while end < rest.len() && rest[end] != Token::Comma {
+            end = if rest[end].closer().is_some() { block_end(rest, end) + 1 } else { end + 1 };
+        }
+        let entry = trim(&rest[..end.min(rest.len())]);
+        rest = rest.get(end + 1..).unwrap_or(&[]);
         // The length comes last, after an optional media condition.
-        for start in 0..entry.len() {
-            let mut c = Cursor::new(&entry[start..], units);
-            if let Some(w) = c.length().filter(|_| c.done()) {
-                if media::matches(&entry[..start], vp) {
-                    return w;
-                }
-                break;
+        let (mut last, mut i) = (0, 0);
+        while i < entry.len() {
+            last = if entry[i] == Token::Whitespace { last } else { i };
+            i = if entry[i].closer().is_some() { block_end(entry, i) + 1 } else { i + 1 };
+        }
+        if let ([t], Some(w)) = (entry, auto) {
+            if t.is_ident("auto") {
+                return w;
             }
+        }
+        if !matches!(entry.get(last), Some(Token::Dimension(..) | Token::Number(..) | Token::Function(_))) {
+            continue;
+        }
+        let mut c = Cursor::new(&entry[last..], units);
+        let sum = matches!(entry[last], Token::Function(_));
+        let Some(w) = c.length().filter(|w| w.is_finite() && *w > f32::MIN / 2.0).map(|w| if sum { w.max(0.0) } else { w }).filter(|w| c.done() && *w >= 0.0) else { continue };
+        let condition = trim(&entry[..last]);
+        if condition.is_empty() || media::holds(condition, vp) {
+            return w;
         }
     }
     vp.width
@@ -125,7 +194,7 @@ mod tests {
         let doc = rustium_html::parse(html, false);
         let img = doc.find_html("img").unwrap();
         let vp = Viewport { width, height: 600.0, scale, dark: false, ..Default::default() };
-        let s = select(&doc, img, &vp).unwrap();
+        let s = select(&doc, img, &vp, None, &|_| false).unwrap();
         (s.url, s.density)
     }
 

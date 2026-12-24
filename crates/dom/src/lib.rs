@@ -81,12 +81,32 @@ pub struct Element {
     /// The image source chosen from `srcset` or `<picture>`, as in
     /// `HTMLImageElement.currentSrc`.
     pub current_src: Option<String>,
+    /// How far the choice of an image has come, for `<img>`.
+    pub wanted: Option<Box<Wanted>>,
     pub state: ControlState,
     /// How a `<select>` and its picker are drawn: `BASE_SELECT`,
     /// `BASE_PICKER` and `PICKING`.
     pub look: Cell<u8>,
     /// Attributes that animations of SVG show other values of.
     pub shown: Option<Rc<[(Rc<str>, String)]>>,
+}
+/// What an `<img>` is up to.
+#[derive(Clone, Debug, Default)]
+pub struct Wanted {
+    /// The image that will take the place of the current one.
+    pub next: Option<String>,
+    /// Something has changed that has not been looked at yet.
+    pub due: bool,
+    /// Only the viewport has changed, so failures do not count.
+    pub quiet: bool,
+    /// How often another image was wanted.
+    pub turn: u32,
+    /// The first of these turns that still means the same image.
+    pub since: u32,
+    /// Someone wants to know when that happens, or when it is there.
+    pub heard: bool,
+    /// The width that `sizes=auto` stood for the last time.
+    pub width: Option<f32>,
 }
 /// `appearance: base-select` applies to the box of the select.
 pub const BASE_SELECT: u8 = 1;
@@ -361,6 +381,7 @@ impl Document {
             shadow: None,
             template,
             current_src: None,
+            wanted: None,
             state: ControlState::default(),
         }))
     }
@@ -981,6 +1002,10 @@ impl Document {
             e.state.layer = 0;
             e.shadow = None;
             e.look = Cell::new(0);
+            if e.wanted.take().is_some() {
+                e.current_src = None;
+                e.state.deferred = false;
+            }
         }
         let n = self.create(data);
         if self.cdata.contains(&id) {
@@ -1025,6 +1050,10 @@ impl Document {
             self.keep_inert(e.template);
             e.shadow = None;
             e.look = Cell::new(0);
+            if e.wanted.take().is_some() {
+                e.current_src = None;
+                e.state.deferred = false;
+            }
         }
         let n = self.create(data);
         if from.cdata.contains(&id) {

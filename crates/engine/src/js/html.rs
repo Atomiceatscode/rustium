@@ -1114,13 +1114,12 @@ const REL_LIST: M = M::Get("relList", |vm, this, _| {
 
 // ---- images ------------------------------------------------------------
 
-/// The URL an image element shows, as the page wrote it.
+/// The key of the image that an element shows.
 fn shown(core: &Core, n: NodeId) -> Option<&str> {
-    let e = core.doc.element(n)?;
-    e.current_src.as_deref().or(e.attr("src"))
+    core.doc.element(n)?.current_src.as_deref()
 }
 fn image_size(core: &Core, n: NodeId) -> (f32, f32) {
-    let waits = core.doc.element(n).is_some_and(|e| e.state.deferred);
+    let waits = core.doc.element(n).is_some_and(|e| e.state.deferred && e.wanted.as_ref().is_none_or(|w| w.next.is_none()));
     shown(core, n).filter(|_| !waits).and_then(|u| core.res.images.get(u)).map_or((0.0, 0.0), |b| b.size)
 }
 /// The size an image is shown with, or its own.
@@ -1134,8 +1133,14 @@ fn image_side(vm: &mut Vm, this: Value, height: bool) -> Res {
         Some(if height { r.h() - s.border(0) - s.border(2) } else { r.w() - s.border(1) - s.border(3) })
     });
     let own = image_size(core, n);
-    let v = shown.unwrap_or(if height { own.1 } else { own.0 });
-    Ok(Value::Num(v.round() as f64))
+    let said = core.doc.attr(n, if height { "height" } else { "width" }).and_then(|v| {
+        let v = v.trim_start_matches([' ', '\t', '\n', '\u{c}', '\r']);
+        let (v, minus) = v.strip_prefix('-').map_or((v.strip_prefix('+').unwrap_or(v), false), |v| (v, true));
+        let end = v.find(|c: char| !c.is_ascii_digit()).unwrap_or(v.len());
+        v[..end].parse::<i32>().ok().filter(|v| !minus || *v == 0)
+    });
+    let v = shown.map(f64::from).or(said.map(f64::from)).unwrap_or(if height { own.1 } else { own.0 } as f64);
+    Ok(Value::Num(v.round()))
 }
 fn set_count(vm: &mut Vm, this: Value, args: &[Value], name: &str) -> Res {
     let n = element(vm, this)?;
@@ -1145,6 +1150,29 @@ fn set_count(vm: &mut Vm, this: Value, args: &[Value], name: &str) -> Res {
     Ok(Value::Undefined)
 }
 const LOADING: Reflect = Keyword(&["lazy", "eager"], "eager", "eager");
+/// What a call of `decode()` goes by: a number for the image, and whether that
+/// is missing (0), loading (1) or there (2).
+pub(super) fn image_state(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+    let n = node_arg(vm, args, 0)?;
+    let here = super::node::doc_of(core(vm), n) == page(vm) && super::frames::is_shown(vm);
+    let core = core(vm);
+    let Some(w) = core.wanted(n) else { return Ok(Value::Null) };
+    if let Some(Value::Bool(v)) = args.get(1) {
+        w.heard = *v;
+    }
+    let (turn, since, due) = (w.turn, w.since, w.due);
+    let Some(e) = core.doc.element(n) else { return Ok(Value::Null) };
+    let key = e.wanted.as_ref().and_then(|w| w.next.as_deref()).or(e.current_src.as_deref()).unwrap_or("");
+    let state = match core.images.get(key).map(|i| i.loaded) {
+        _ if !here => 0.0,
+        _ if due => 1.0,
+        Some(Some(true)) => 2.0,
+        Some(None) => 1.0,
+        None if e.state.deferred && !key.is_empty() => 1.0,
+        _ => 0.0,
+    };
+    Ok(Value::Obj(vm.new_array(vec![Value::Num(turn as f64), Value::Num(state), Value::Num(since as f64)])))
+}
 const IMAGE: &[M] = &[
     M::Attr("alt", "alt", Text),
     M::Attr("src", "src", Url),
@@ -1177,17 +1205,19 @@ const IMAGE: &[M] = &[
     M::Get("complete", |vm, this, _| {
         let n = element(vm, this)?;
         let core = core(vm);
-        let done = match shown(core, n) {
-            None | Some("") => true,
-            _ if core.doc.element(n).is_some_and(|e| e.state.deferred) => false,
+        let Some(e) = core.doc.element(n) else { return Ok(Value::Null) };
+        let nothing = e.attr("srcset").is_none() && e.attr("src").is_none_or(|s| s.is_empty());
+        let waits = e.state.deferred || e.wanted.as_ref().is_some_and(|w| w.due || w.next.is_some());
+        let done = || match shown(core, n) {
+            None => false,
+            Some("") => true,
             Some(u) => core.images.get(u).is_some_and(|i| i.loaded.is_some()),
         };
-        Ok(Value::Bool(done))
+        Ok(Value::Bool(nothing || !waits && done()))
     }),
     M::Get("currentSrc", |vm, this, _| {
         let n = element(vm, this)?;
-        let core = core(vm);
-        let s = shown(core, n).map_or(String::new(), |u| core.resolve(u).map_or(u.to_string(), |u| u.to_string()));
+        let s = shown(core(vm), n).map_or(String::new(), |u| crate::pictures::address(u).to_string());
         string(vm, s)
     }),
     M::Get("x", |vm, this, _| {

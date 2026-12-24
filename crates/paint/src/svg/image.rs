@@ -10,7 +10,7 @@ use rustium_dom::Element;
 impl Renderer<'_> {
     pub(super) fn image(&mut self, e: &Element, s: &ComputedStyle, m: &Matrix) {
         let Some(url) = href(e) else { return };
-        let natural = self.res.as_ref().and_then(|r| r.images.get(url)).map(|b| b.size);
+        let natural = self.res.as_ref().and_then(|r| r.images.get(url)).map(|b| if b.turned > 4 && rustium_layout::is_plain(s) { (b.size.1, b.size.0) } else { b.size });
         let get = |name: &str| self.geometry(s, name);
         let ratio = natural.filter(|n| n.0 > 0.0 && n.1 > 0.0).map(|n| n.0 / n.1);
         let (w, h) = match (get("width"), get("height")) {
@@ -30,14 +30,14 @@ impl Renderer<'_> {
             }
             Mode::Stencil(_) | Mode::Locate(_) | Mode::Boxes(_) => {}
             Mode::Draw if !s.text.visible => {}
-            Mode::Draw => self.picture(url, &area, e.seen("preserveAspectRatio").unwrap_or(""), m),
+            Mode::Draw => self.picture(url, &area, e.seen("preserveAspectRatio").unwrap_or(""), m, rustium_layout::is_plain(s)),
         }
     }
 
     /// Fits a loaded image into an area.
-    pub(super) fn picture(&mut self, url: &str, area: &Rect, aspect: &str, m: &Matrix) {
+    pub(super) fn picture(&mut self, url: &str, area: &Rect, aspect: &str, m: &Matrix, plain: bool) {
         let Some(res) = self.res.as_deref_mut() else { return };
-        let Some(b) = res.shown(url).cloned() else { return };
+        let Some(b) = res.shown(url, plain) else { return };
         let (w, h) = b.size;
         if area.is_empty() || w <= 0.0 || h <= 0.0 || b.width == 0 || b.height == 0 {
             return;

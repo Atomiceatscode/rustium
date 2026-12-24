@@ -525,13 +525,36 @@ const formValueOf = (e) => formValues.get(e);
 
 // ---- images and canvases -------------------------------------------------
 
+/** Those who wait for images to be there, for each image. */
+const decoding = new WeakMap();
+function checkDecoding(e) {
+  const l = decoding.get(e);
+  if (!l) return;
+  const [, state, since] = N.imageState(e, true);
+  const done = l.filter((w) => w.turn < since || state !== 1);
+  if (done.length < l.length) decoding.set(e, l.filter((w) => !done.includes(w))); else { decoding.delete(e); N.imageState(e, false); }
+  for (const w of done) if (w.turn >= since && state === 2) w.ok(); else w.no(error('EncodingError', 'The source image cannot be decoded.'));
+}
+register('imageDecoded', checkDecoding);
+register('imageSoon', (e) => { queueMicrotask(() => N.updateImage(e)); });
 fill(cls('HTMLImageElement'), {
   decode() {
     return new Promise((ok, no) => {
-      const bad = () => no(error('EncodingError', 'The source image cannot be decoded.'));
-      if (this.complete) { if (this.naturalWidth) ok(); else bad(); return; }
-      this.addEventListener('load', () => ok(), { once: true });
-      this.addEventListener('error', bad, { once: true });
+      const [turn, state] = N.imageState(this, null);
+      queueMicrotask(() => {
+        // Pictures take a moment to be decoded.
+        if (state === 2 && N.imageState(this, null)[2] <= turn && !this.currentSrc.includes('.svg')) {
+          setTimeout(() => {
+            const [, now, since] = N.imageState(this, null);
+            if (now === 2 && since <= turn) ok(); else no(error('EncodingError', 'The source image cannot be decoded.'));
+          });
+          return;
+        }
+        const w = { ok, no, turn };
+        const l = decoding.get(this);
+        if (l) l.push(w); else decoding.set(this, [w]);
+        checkDecoding(this);
+      });
     });
   },
   get x() { return Math.round(this.getBoundingClientRect().x); }, get y() { return Math.round(this.getBoundingClientRect().y); },

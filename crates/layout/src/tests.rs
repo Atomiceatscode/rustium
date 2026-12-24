@@ -5,7 +5,11 @@ use rustium_css::{MatchContext, Stylist, Viewport};
 /// elements with an `id`, as `id: x y w h`.
 fn boxes(html: &str) -> Vec<(String, [f32; 4])> {
     let html = format!("<!doctype html><style>body{{margin:0}} div,p{{font:20px/20px Arial}}</style>{html}");
-    let doc = rustium_html::parse(&html, false);
+    let mut doc = rustium_html::parse(&html, false);
+    for n in doc.descendants(Document::ROOT).filter(|&n| doc.is_html(n, "img")).collect::<Vec<_>>() {
+        let src = doc.attr(n, "src").map(str::to_string);
+        doc.element_mut(n).unwrap().current_src = src;
+    }
     let sheets: Vec<_> = doc
         .descendants(Document::ROOT)
         .filter(|&n| doc.is_html(n, "style"))
@@ -15,7 +19,7 @@ fn boxes(html: &str) -> Vec<(String, [f32; 4])> {
     let mut fonts = FontContext::new();
     let units = PageUnits::new(&mut fonts);
     let styles = Stylist::new(&sheets, vp, false).style_document(&doc, &MatchContext::default(), &units, None);
-    let images = |url: &str| (url == "a.png").then_some((100.0, 50.0));
+    let images = |url: &str| (url == "a.png").then_some(Outline { size: (100.0, 50.0), ratio: Some(2.0), fills: false, swapped: false });
     let page = layout_document(&doc, &styles, &mut fonts, &images, &|_| None, &Scrollbars::default(), &mut Vec::new(), 800.0, 600.0).unwrap();
     let mut out = Vec::new();
     collect(&doc, &page, 0.0, 0.0, &mut out);

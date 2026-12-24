@@ -231,6 +231,7 @@ x-rustium-cue { background: rgba(0, 0, 0, 0.8); line-height: normal; }
 audio:not([controls]) { display: none; }
 svg { overflow: hidden; overflow-clip-margin: content-box; }
 img, video, canvas, iframe, embed, object, input[type=image i], fencedframe { overflow: clip; overflow-clip-margin: content-box; }
+img:is([sizes="auto" i], [sizes^="auto," i]) { contain: size !important; contain-intrinsic-size: 3000px 1500px !important; }
 symbol, marker, pattern, foreignObject { overflow: hidden; }
 
 details > summary:first-of-type { display: list-item; list-style: disclosure-closed inside; cursor: default; }

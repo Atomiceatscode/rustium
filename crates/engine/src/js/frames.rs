@@ -477,7 +477,7 @@ pub(super) fn wake(vm: &mut Vm, n: NodeId) -> bool {
             e.state.deferred = false;
         }
         if core_.doc.is_html(n, "img") {
-            core_.refresh_image(n);
+            core_.wake_image(n);
         } else if is_container(core_, n) {
             arrived(vm, n);
         } else {
@@ -1913,7 +1913,7 @@ pub(crate) fn paint(vm: &mut Vm) {
             }
             let mut canvas = Canvas::new(w, h);
             core.paint_over(&mut canvas);
-            Some(Bitmap { width: w as u32, height: h as u32, size: (v.width, v.height), pixels: canvas.pixels, vector: None })
+            Some(Bitmap { width: w as u32, height: h as u32, size: (v.width, v.height), pixels: canvas.pixels, vector: None, turned: 0 })
         });
         if let Some(b) = b {
             within(vm, outer, |vm| core(vm).res.set_canvas(&format!("canvas:{}", n.0), b));

@@ -17,6 +17,10 @@ pub struct Bitmap {
     pub pixels: Vec<Pixel>,
     /// The drawing that the pixels were made from, for other sizes.
     pub vector: Option<Arc<Vector>>,
+    /// How the file says that the picture is to be turned, as EXIF counts it.
+    /// The pixels here are turned already; zero is for those that were not,
+    /// or that nobody may know about.
+    pub turned: u8,
 }
 
 /// An SVG document that is used as an image.
@@ -39,6 +43,17 @@ impl Vector {
     }
 }
 
+/// The size of something that may only know a part of it (CSS Images 3 §5.3.1).
+pub fn default_size(width: Option<f32>, height: Option<f32>, ratio: Option<f32>) -> (f32, f32) {
+    match (width, height, ratio) {
+        (Some(w), Some(h), _) => (w, h),
+        (Some(w), None, Some(r)) => (w, w / r),
+        (None, Some(h), Some(r)) => (h * r, h),
+        (None, None, Some(r)) => (r * 150.0f32.min(300.0 / r), 150.0f32.min(300.0 / r)),
+        (w, h, None) => (w.unwrap_or(300.0), h.unwrap_or(150.0)),
+    }
+}
+
 impl Bitmap {
     /// Natural width, height and ratio, as far as there are any.
     pub fn natural(&self) -> (Option<f32>, Option<f32>, Option<f32>) {
@@ -47,12 +62,47 @@ impl Bitmap {
             None => (Some(self.size.0), Some(self.size.1), Some(self.size.0 / self.size.1)),
         }
     }
+    /// What layout wants to know.
+    pub fn outline(&self) -> rustium_layout::Outline {
+        let (w, h, ratio) = self.natural();
+        let ratio = ratio.filter(|_| self.size.0 > 0.0 && self.size.1 > 0.0);
+        rustium_layout::Outline { size: self.size, ratio, fills: w.is_none() && h.is_none() && ratio.is_some(), swapped: self.turned > 4 }
+    }
+    /// Changes how many of its pixels make a CSS pixel. The default size of
+    /// drawings without one of their own stays as it is.
+    pub fn set_density(&mut self, old: f32, new: f32) {
+        self.size = match &self.vector {
+            Some(v) => default_size(v.width.map(|w| w / new), v.height.map(|h| h / new), v.ratio),
+            None => (self.size.0 * old / new, self.size.1 * old / new),
+        };
+    }
+    /// The picture as its file has it, not turned.
+    pub fn unturned(&self) -> Bitmap {
+        let swap = self.turned > 4;
+        let (w, h) = if swap { (self.height, self.width) } else { (self.width, self.height) };
+        let size = if swap { (self.size.1, self.size.0) } else { self.size };
+        let at = |(x, y): (u32, u32)| match self.turned {
+            2 => (w - 1 - x, y),
+            3 => (w - 1 - x, h - 1 - y),
+            4 => (x, h - 1 - y),
+            5 => (y, x),
+            6 => (h - 1 - y, x),
+            7 => (h - 1 - y, w - 1 - x),
+            8 => (y, w - 1 - x),
+            _ => (x, y),
+        };
+        let pixels = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).map(|p| {
+            let (x, y) = at(p);
+            self.pixels[(y * self.width + x) as usize]
+        });
+        Bitmap { width: w, height: h, size, pixels: pixels.collect(), vector: None, turned: 0 }
+    }
 
     /// From straight-alpha RGBA bytes.
     pub fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> Bitmap {
         let pixels =
             rgba.chunks_exact(4).map(|p| premultiply(Color::rgba(p[0], p[1], p[2], p[3]))).collect();
-        Bitmap { width, height, size: (width as f32, height as f32), pixels, vector: None }
+        Bitmap { width, height, size: (width as f32, height as f32), pixels, vector: None, turned: 0 }
     }
 
     /// Resamples with a triangle filter that widens when shrinking.
@@ -89,7 +139,7 @@ impl Bitmap {
             }
             pixels.extend(row.iter().map(|p| p.map(|v| (v + 0.5) as u8)));
         }
-        Bitmap { width: w, height: h, size: self.size, pixels, vector: None }
+        Bitmap { width: w, height: h, size: self.size, pixels, vector: None, turned: 0 }
     }
 }
 
@@ -352,7 +402,7 @@ mod tests {
 
     #[test]
     fn scaling_keeps_flat_colours() {
-        let b = Bitmap { width: 7, height: 5, size: (7.0, 5.0), pixels: vec![[10, 20, 30, 255]; 35], vector: None };
+        let b = Bitmap { width: 7, height: 5, size: (7.0, 5.0), pixels: vec![[10, 20, 30, 255]; 35], vector: None, turned: 0 };
         for (w, h) in [(3, 2), (20, 11), (1, 1)] {
             let s = b.scaled(w, h);
             assert_eq!(s.pixels.len(), (w * h) as usize);
@@ -362,7 +412,7 @@ mod tests {
 
     #[test]
     fn halving_averages() {
-        let b = Bitmap { width: 4, height: 1, size: (4.0, 1.0), pixels: vec![[0; 4], [0; 4], [200; 4], [200; 4]], vector: None };
+        let b = Bitmap { width: 4, height: 1, size: (4.0, 1.0), pixels: vec![[0; 4], [0; 4], [200; 4], [200; 4]], vector: None, turned: 0 };
         let s = b.scaled(2, 1);
         assert!(s.pixels[0][0] < 60 && s.pixels[1][0] > 140, "{:?}", s.pixels);
     }

@@ -156,7 +156,7 @@ fn invalid_state(vm: &mut Vm, message: &str) -> Value {
 
 /// The pixels of anything that can be drawn, and whether scripts may see
 /// them. There are none while an image is still loading.
-fn image_source(vm: &mut Vm, v: Value) -> Res<Option<(Rc<Bitmap>, bool)>> {
+fn image_source(vm: &mut Vm, v: Value, styled: bool) -> Res<Option<(Rc<Bitmap>, bool)>> {
     if let Some(n) = as_node(vm, v) {
         let core_ = core(vm);
         let e = core_.doc.element(n);
@@ -174,17 +174,20 @@ fn image_source(vm: &mut Vm, v: Value) -> Res<Option<(Rc<Bitmap>, bool)>> {
             }));
         }
         if let Some(e) = e.filter(|e| e.is_html("img") || e.is_html("image")) {
-            let Some(src) = e.current_src.as_deref().or(e.attr("src")) else { return Ok(None) };
-            let with_cors = e.attr("crossorigin").is_some();
+            // One that is about to show something else has nothing for now.
+            if e.wanted.as_ref().is_some_and(|w| w.due) {
+                return Ok(None);
+            }
+            let Some(src) = e.current_src.as_deref() else { return Ok(None) };
             let Some(b) = core_.res.images.get(src).cloned() else {
                 if core_.image_failed(src) {
                     return Err(invalid_state(vm, "The HTMLImageElement provided is in the 'broken' state."));
                 }
                 return Ok(None);
             };
-            let clean = with_cors && core_.images.get(src).is_none_or(|i| i.clean)
-                || core_.base.join(src).is_ok_and(|u| matches!(u.scheme.as_str(), "data" | "blob") || u.origin() == core_.origin);
-            return Ok(Some((b, clean)));
+            let clean = core_.images.get(src).is_none_or(|i| i.clean);
+            let plain = styled && b.turned > 1 && core_.styles.get(n).is_some_and(|s| rustium_layout::is_plain(s));
+            return Ok(Some((if plain { Rc::new(b.unturned()) } else { b }, clean)));
         }
         if e.is_some_and(|e| e.is_html("video")) {
             return Ok(core_.video_picture(n));
@@ -212,7 +215,7 @@ fn image_source(vm: &mut Vm, v: Value) -> Res<Option<(Rc<Bitmap>, bool)>> {
 
 fn draw_image(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     let s = surface(vm, this)?;
-    let Some((b, clean)) = image_source(vm, arg(args, 0))? else { return Ok(Value::Undefined) };
+    let Some((b, clean)) = image_source(vm, arg(args, 0), true)? else { return Ok(Value::Undefined) };
     // SVG images are drawn at their natural size, whatever their resolution.
     let (w, h) = b.size;
     let (from, to) = match args.len() {
@@ -798,7 +801,7 @@ const CONTEXT: &[M] = &[
         None => Err(not_finite(vm)),
     }),
     M::Fn("createPattern", 2, |vm, _, args| {
-        let source = image_source(vm, arg(args, 0))?;
+        let source = image_source(vm, arg(args, 0), true)?;
         let how = if matches!(arg(args, 1), Value::Null) { String::new() } else { text(vm, args, 1)? };
         let repeat = match how.as_str() {
             "" | "repeat" => (true, true),
@@ -900,7 +903,7 @@ fn crop(b: &Bitmap, [x, y, w, h]: [i32; 4]) -> Bitmap {
             pixels.push(if inside { b.pixels[(py * b.width as i32 + px) as usize] } else { [0; 4] });
         }
     }
-    Bitmap { width: w as u32, height: h as u32, size: (w as f32, h as f32), pixels, vector: None }
+    Bitmap { width: w as u32, height: h as u32, size: (w as f32, h as f32), pixels, vector: None, turned: 0 }
 }
 
 /// A pixel without the alpha that its colours are multiplied by.
@@ -1024,7 +1027,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         }),
         // The contents as a file: its type and bytes.
         M::Fn("canvasEncode", 3, |vm, _, args| {
-            let (b, clean) = image_source(vm, arg(args, 0))?.expect("canvases have pixels");
+            let (b, clean) = image_source(vm, arg(args, 0), false)?.expect("canvases have pixels");
             if !clean {
                 return Err(security(vm, "Tainted canvases may not be exported."));
             }
@@ -1054,14 +1057,14 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         }),
         // Width, height and RGBA bytes of an image, if pages may see them.
         M::Fn("imagePixels", 1, |vm, _, args| {
-            let Some((b, true)) = image_source(vm, arg(args, 0))? else { return Ok(Value::Null) };
+            let Some((b, true)) = image_source(vm, arg(args, 0), false)? else { return Ok(Value::Null) };
             let bytes = b.pixels.iter().flat_map(straight).collect();
             let list = vec![Value::Num(b.width as f64), Value::Num(b.height as f64), Value::Obj(vm.new_buffer(bytes))];
             Ok(Value::Obj(vm.new_array(list)))
         }),
         // `newImageBitmap(source, x, y, w, h, toWidth, toHeight, flip)`
         M::Fn("newImageBitmap", 8, |vm, _, args| {
-            let Some((b, clean)) = image_source(vm, arg(args, 0))? else {
+            let Some((b, clean)) = image_source(vm, arg(args, 0), false)? else {
                 return Err(dom_error(vm, "InvalidStateError", "The source image could not be decoded."));
             };
             let mut n = [0; 6];

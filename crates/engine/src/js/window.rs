@@ -317,7 +317,7 @@ pub(crate) fn later(vm: &mut Vm, n: NodeId, skipped: bool) {
 fn frame(vm: &mut Vm, time: f64) {
     let t = &mut js(vm).timers;
     let is_idle = t.frames.is_empty() && !t.watching;
-    if is_idle && core(vm).placed.is_empty() && !core(vm).has_skipping() {
+    if is_idle && core(vm).placed.is_empty() && !core(vm).has_skipping() && !core(vm).refitted && core(vm).choosing.is_empty() {
         return;
     }
     let t = &mut js(vm).timers;
@@ -348,6 +348,10 @@ fn frame(vm: &mut Vm, time: f64) {
     if core(vm).has_skipping() {
         crate::skipping::step(vm);
     }
+    if std::mem::take(&mut core(vm).refitted) {
+        core(vm).images_react();
+    }
+    settle(vm);
     if js(vm).timers.watching {
         let now = super::frames::generations(vm);
         if js(vm).timers.seen != now {
@@ -358,6 +362,8 @@ fn frame(vm: &mut Vm, time: f64) {
             checkpoint(vm);
         }
     }
+    core(vm).auto_sizes_react();
+    settle(vm);
 }
 
 fn add_timer(vm: &mut Vm, args: &[Value], repeat: bool) -> Res {
