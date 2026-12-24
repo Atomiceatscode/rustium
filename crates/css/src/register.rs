@@ -252,20 +252,32 @@ impl PropertyRule {
 }
 
 /// Whether a value is of the type of a syntax.
+pub(crate) fn is_syntax(kind: &str) -> bool {
+    syntax(kind).is_some()
+}
+/// The computed value of a type.
+pub(crate) fn typed(kind: &str, value: &[Token], units: Units) -> Option<Rc<[Token]>> {
+    Property { syntax: syntax(kind)?, inherits: false, initial: None }.compute(value, units)
+}
 pub(crate) fn fits(kind: &str, value: &[Token], units: Units) -> bool {
     syntax(kind).is_some_and(|syntax| Property { syntax, inherits: false, initial: None }.compute(value, units).is_some())
 }
 
 /// All registered properties of a document.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Registry(HashMap<Rc<str>, Rc<Property>>);
+#[derive(Clone, Debug, Default)]
+pub struct Registry(HashMap<Rc<str>, Rc<Property>>, pub(crate) Rc<crate::functions::Functions>);
+impl PartialEq for Registry {
+    fn eq(&self, o: &Registry) -> bool {
+        self.0 == o.0 && (Rc::ptr_eq(&self.1, &o.1) || self.1.is_empty() && o.1.is_empty())
+    }
+}
 // Lets references to the same one count as equal without a look at it.
 impl Eq for Registry {}
 
 impl Registry {
     pub(crate) fn new<'a>(rules: impl Iterator<Item = &'a PropertyRule>, viewport: &media::Viewport) -> Registry {
         let active = rules.filter(|r| r.media.iter().all(|m| media::matches(m, viewport)));
-        Registry(active.map(|r| (r.name.clone(), r.property.clone())).collect())
+        Registry(active.map(|r| (r.name.clone(), r.property.clone())).collect(), Rc::default())
     }
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()

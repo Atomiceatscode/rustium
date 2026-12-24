@@ -464,10 +464,26 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 Value::Num(2.0) => BlockOf::PositionTry,
                 Value::Num(3.0) => BlockOf::FontFace,
                 Value::Num(4.0) => BlockOf::Palette,
+                Value::Num(5.0) => BlockOf::Function,
                 _ => BlockOf::Style,
             });
             let s = Style(Of::Rule(RefCell::new(Rc::new(b)), arg(args, 1)));
             Ok(Value::Obj(new_exotic(vm, c::CSS_STYLE_DECLARATION, 0, Some(Rc::new(s)))))
+        }),
+        // The name, result and parameters of an `@function` rule.
+        M::Fn("functionRule", 1, |vm, _, args| {
+            let t = rustium_css::tokenizer::tokenize(&text(vm, args, 0)?);
+            let Some((name, parameters, returns)) = rustium_css::functions::prelude(&t) else { return Ok(Value::Null) };
+            let mut out = vec![string(vm, &*name)?, string(vm, &*returns)?];
+            for p in parameters {
+                out.push(string(vm, &*p.name)?);
+                out.push(string(vm, &*p.kind)?);
+                out.push(match p.default {
+                    Some(d) => string(vm, cssom::token_text(&d))?,
+                    None => Value::Undefined,
+                });
+            }
+            Ok(Value::Obj(vm.new_array(out)))
         }),
         M::Fn("tryName", 1, |vm, _, args| {
             let t = rustium_css::tokenizer::tokenize(&text(vm, args, 0)?);

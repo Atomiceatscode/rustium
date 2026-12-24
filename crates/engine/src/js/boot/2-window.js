@@ -854,6 +854,37 @@ class CSSPositionTryRule extends CSSRule {
   get cssText() { return `@position-try ${this.name} ${block(this.#style.cssText)}`; }
 }
 expose('CSSPositionTryRule', CSSPositionTryRule);
+class CSSFunctionDescriptors extends CSSStyleDeclaration {
+  constructor(key) { if (key !== SECRET) throw new TypeError('Illegal constructor'); }
+  get result() { return this.getPropertyValue('result'); } set result(v) { this.setProperty('result', v); }
+}
+expose('CSSFunctionDescriptors', CSSFunctionDescriptors);
+class CSSFunctionDeclarations extends CSSRule {
+  #style;
+  constructor(key, sheet, parent, text) { super(key, sheet, parent); this.#style = Object.setPrototypeOf(N.newStyle(text, () => touch(this), 5), CSSFunctionDescriptors.prototype); }
+  get style() { return this.#style; } set style(v) { this.#style.cssText = v; }
+  get cssText() { return this.#style.cssText; }
+}
+expose('CSSFunctionDeclarations', CSSFunctionDeclarations);
+const typeText = (t) => /[|*]|^$/.test(t) ? `type(${t})` : t;
+class CSSFunctionRule extends CSSGroupingRule {
+  #name; #type; #params;
+  constructor(key, sheet, parent, [name, type, ...rest], body) {
+    super(key, sheet, parent, body); this.#name = name; this.#type = type; this.#params = [];
+    for (let i = 0; i < rest.length; i += 3) this.#params.push(rest.slice(i, i + 3));
+  }
+  get type() { this.#name; return 0; }
+  get name() { return this.#name; }
+  get returnType() { return this.#type; }
+  getParameters() { return this.#params.map(([name, type, value]) => value === undefined ? { name, type } : { defaultValue: value, name, type }); }
+  get cssText() {
+    const list = this.#params.map(([n, t, v]) => `${N.cssEscape(n)}${t === '*' ? '' : ` ${typeText(t)}`}${v === undefined ? '' : `: ${v.includes(',') ? `{${v}}` : v}`}`);
+    const body = [...this.cssRules].map((r) => r.cssText).filter(Boolean).join(' ');
+    return `@function ${N.cssEscape(this.#name)}(${list.join(', ')})${this.#type === '*' ? '' : ` returns ${typeText(this.#type)}`} ${block(body)}`;
+  }
+}
+expose('CSSFunctionRule', CSSFunctionRule);
+const inFunction = (r) => { while (r) { if (r instanceof CSSFunctionRule) return true; r = r.parentRule; } return false; };
 class CSSMarginRule extends CSSRule {
   #name; #style;
   constructor(key, sheet, parent, name, body) { super(key, sheet, parent); this.#name = name; this.#style = N.newStyle(body, () => touch(this)); }
@@ -970,9 +1001,9 @@ class OtherRule extends CSSRule {
 function makeRules(css, sheet, parent, imports = []) {
   const out = [];
   let late = false;
-  const nested = isNested(parent);
+  const nested = isNested(parent), called = inFunction(parent);
   let list = css;
-  if (nested || Array.isArray(css)) {
+  if (nested || called || Array.isArray(css)) {
     list = [];
     for (const s of Array.isArray(css) ? css : splitBlock(css)) {
       if (Array.isArray(s)) list.push(...splitRules(s[1])); else list.push([null, s]);
@@ -980,6 +1011,12 @@ function makeRules(css, sheet, parent, imports = []) {
   } else list = splitRules(css);
   for (const [prelude, body] of list) {
     const args = [SECRET, sheet, parent];
+    if (called && (prelude === null ? !(body.trim()) : !/^@(media|supports|container)\b/i.test(prelude))) continue;
+    if (prelude === null && called) {
+      const r = new CSSFunctionDeclarations(...args, body);
+      if (r.style.length) out.push(r);
+      continue;
+    }
     if (prelude === null) {
       const r = new CSSNestedDeclarations(...args, body);
       if (r.style.length) out.push(r);
@@ -1021,6 +1058,7 @@ function makeRules(css, sheet, parent, imports = []) {
       case 'font-feature-values': { const f = body === null ? null : N.featureFamilies(rest); if (f !== null) out.push(new CSSFontFeatureValuesRule(...args, f, body)); break; }
       case 'page': { const p = body === null ? null : N.pageSelector(rest); if (p !== null) out.push(new CSSPageRule(...args, p, body)); break; }
       case 'position-try': { const n = body === null ? null : N.tryName(rest); if (n !== null) out.push(new CSSPositionTryRule(...args, n, body)); break; }
+      case 'function': { const f = body === null ? null : N.functionRule(rest); if (f) out.push(new CSSFunctionRule(...args, f, body)); break; }
       case 'keyframes': { const n = body === null ? null : N.keyframesName(rest); if (n !== null) { const r = new CSSKeyframesRule(...args, n, body), p = makeFrames(r); shownAs.set(r, p); out.push(p); } break; }
       case 'counter-style': { const n = N.counterName(rest); if (body !== null && n !== null) out.push(new CSSCounterStyleRule(...args, n, body)); break; }
       case 'property': if (body !== null) out.push(new CSSPropertyRule(...args, rest, body)); break;
@@ -1030,7 +1068,7 @@ function makeRules(css, sheet, parent, imports = []) {
   return out;
 }
 
-for (const C of [CSSStyleRule, CSSImportRule, CSSNamespaceRule, CSSPageRule, CSSPositionTryRule, CSSPositionTryDescriptors, CSSMarginRule, CSSStyleProperties, CSSPageDescriptors, CSSKeyframeRule, CSSKeyframesRule, CSSFontFaceRule, CSSFontFaceDescriptors, CSSFontPaletteValuesRule, CSSFontFeatureValuesRule, CSSFontFeatureValuesMap, CSSConditionRule, CSSMediaRule, CSSSupportsRule, CSSContainerRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSScopeRule, CSSStartingStyleRule, CSSPropertyRule, CSSCounterStyleRule, CSSNestedDeclarations, MediaList])
+for (const C of [CSSStyleRule, CSSImportRule, CSSNamespaceRule, CSSPageRule, CSSPositionTryRule, CSSPositionTryDescriptors, CSSFunctionRule, CSSFunctionDescriptors, CSSFunctionDeclarations, CSSMarginRule, CSSStyleProperties, CSSPageDescriptors, CSSKeyframeRule, CSSKeyframesRule, CSSFontFaceRule, CSSFontFaceDescriptors, CSSFontPaletteValuesRule, CSSFontFeatureValuesRule, CSSFontFeatureValuesMap, CSSConditionRule, CSSMediaRule, CSSSupportsRule, CSSContainerRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSScopeRule, CSSStartingStyleRule, CSSPropertyRule, CSSCounterStyleRule, CSSNestedDeclarations, MediaList])
   Object.defineProperty(C, 'length', { value: 0, configurable: true });
 
 class StyleSheet {

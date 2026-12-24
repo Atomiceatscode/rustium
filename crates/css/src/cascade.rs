@@ -312,6 +312,7 @@ impl Stylist {
             t.vars = Vars::with(&Rc::default(), registry.initials(true));
             t.registry = Rc::new(registry);
         }
+        s.add_functions(&[None], author);
         s.look_for_containers();
         s
     }
@@ -326,6 +327,17 @@ impl Stylist {
             if t.media.iter().all(|m| media::matches(m, &self.viewport)) {
                 self.tries.insert(t.name.clone(), t.declarations.clone());
             }
+        }
+    }
+
+    /// Makes the functions of a set of sheets known in the trees they are for.
+    fn add_functions(&mut self, trees: &[Option<NodeId>], sheets: &[Rc<Stylesheet>]) {
+        let all = by_layer(sheets, &self.viewport, |s| &s.functions, |f| &f.layer);
+        let active = all.into_iter().filter(|f| f.media.iter().all(|m| media::matches(m, &self.viewport)));
+        let own: HashMap<_, _> = active.map(|f| (f.name.clone(), f.clone())).collect();
+        if !own.is_empty() {
+            let registry = Rc::make_mut(&mut self.initial.text_mut().registry);
+            Rc::make_mut(&mut registry.1).extend(trees.iter().map(|t| (*t, own.clone())));
         }
     }
 
@@ -346,6 +358,7 @@ impl Stylist {
         let rules = Rc::new(Rules::author(sheets, &self.viewport));
         self.add_keyframes(sheets);
         self.add_counters(sheets);
+        self.add_functions(&roots.iter().map(|r| Some(*r)).collect::<Vec<_>>(), sheets);
         self.shadows
             .extend(roots.iter().map(|&r| (r, rules.clone())));
         self.features = OnceCell::new();
@@ -371,6 +384,12 @@ impl Stylist {
             sized |= d.value.iter().any(unit);
             counts |= d.value.iter().any(count);
             asks |= asks_attributes(&d.value);
+        }
+        for p in self.initial.text.registry.1.values().flat_map(|l| l.values()).flat_map(|f| &f.body) {
+            sized |= !p.containers.is_empty() || p.values.iter().any(|v| v.1.iter().any(unit));
+            styled |= !p.containers.is_empty();
+            asks |= p.values.iter().any(|v| asks_attributes(&v.1));
+            counts |= p.values.iter().any(|v| v.1.iter().any(count));
         }
         self.containers.sized.set(sized);
         self.counts_siblings.set(counts);
@@ -1346,9 +1365,14 @@ impl Stylist {
             }
         }
         let around = s.text.vars.clone();
+        let queries = |q: &crate::container::Queries| {
+            let Some((doc, n)) = ctx.element else { return false };
+            Around { doc, all: &self.containers, cx: ApplyContext { parent: ctx.parent, ..*ctx } }.matches(q, n, false)
+        };
         let set_custom = |s: &mut ComputedStyle| {
             let units = |t: &[Token]| units_for(s, "width", t, ctx);
-            let c = Substitution::new(&custom, (&around, &ctx.parent.text.vars), &s.text.registry, &units, ctx.viewport, ctx.element);
+            let mut c = Substitution::new(&custom, (&around, &ctx.parent.text.vars), &s.text.registry, &units, ctx.viewport, ctx.element);
+            c.queries = Some(&queries);
             let vars = Vars::with(&around, c.all());
             s.text_mut().vars = vars;
         };
@@ -1370,7 +1394,10 @@ impl Stylist {
             }
             let (vars, none) = (s.text.vars.clone(), HashMap::new());
             let units = |t: &[Token]| units_for(s, "width", t, ctx);
-            let value = Substitution::new(&none, (&vars, &ctx.parent.text.vars), &s.text.registry, &units, ctx.viewport, ctx.element).value(&d.value);
+            let mut c = Substitution::new(&none, (&vars, &ctx.parent.text.vars), &s.text.registry, &units, ctx.viewport, ctx.element);
+            c.queries = Some(&queries);
+            let value = c.value(&d.value);
+            drop(c);
             if let Some(v) = value.as_ref().filter(|_| !levels.is_empty()) {
                 let new = Declaration { value: trim(v).into(), ..d.clone() };
                 if reverts(&new).is_some() {

@@ -7,6 +7,7 @@ pub mod container;
 pub mod effects;
 pub mod color;
 pub mod counter_style;
+pub mod functions;
 mod fast;
 pub mod flow;
 pub mod fonts;

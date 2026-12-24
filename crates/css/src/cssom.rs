@@ -363,6 +363,8 @@ pub enum BlockOf {
     Style,
     Page,
     PositionTry,
+    /// What is in an `@function` rule.
+    Function,
     FontFace,
     /// `@font-palette-values`.
     Palette,
@@ -399,7 +401,7 @@ impl Block {
         if self.of == BlockOf::PositionTry && !crate::tries::allows(name) {
             return false;
         }
-        if !name.starts_with("--") && crate::substitute::is_pending(tokens) && !value.contains("/*") {
+        if !name.starts_with("--") && self.of != BlockOf::Function && crate::substitute::is_pending(tokens) && !value.contains("/*") {
             // The text stays as it is.
             let name = canonical(name);
             let first = expand(name, tokens).into_iter().next();
@@ -415,6 +417,9 @@ impl Block {
         }
         if self.of == BlockOf::PositionTry && (important || !crate::tries::allows(name)) {
             return false;
+        }
+        if self.of == BlockOf::Function {
+            return !important && (name.starts_with("--") || name == "result") && self.store(name, custom_value(value), false, last_wins);
         }
         if name.starts_with("--") {
             return self.store(name, custom_value(value), important, last_wins);

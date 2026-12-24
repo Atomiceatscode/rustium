@@ -14,6 +14,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+/// What functions of the page are called in here.
+const OWN: &str = "--";
+
 const NAMES: [&str; 6] = ["var", "env", "attr", "if", "inherit", "ident"];
 
 /// These words around tokens say that they came from an attribute. They are
@@ -23,6 +26,7 @@ const CLOSE: &str = "\u{1})";
 
 fn name_of(t: &Token) -> Option<&'static str> {
     match t {
+        Token::Function(f) if f.starts_with("--") && f.len() > 2 => Some(OWN),
         Token::Function(f) if f.len() < 8 => NAMES.into_iter().find(|n| f.eq_ignore_ascii_case(n)),
         _ => None,
     }
@@ -72,7 +76,7 @@ fn fallback(t: &[Token]) -> Option<&[Token]> {
 }
 
 /// The first argument can be in braces too.
-fn braced(t: &[Token]) -> &[Token] {
+pub(crate) fn braced(t: &[Token]) -> &[Token] {
     fallback(t).unwrap_or(t)
 }
 
@@ -89,6 +93,15 @@ pub(crate) fn is_sound(value: &[Token]) -> bool {
         // In custom properties too, braces go around all of a fallback.
         let fine = rest.is_none_or(|r| fallback(r).is_some() && !(r.first() == Some(&Token::OpenCurly) && r.len() < 2));
         match name {
+            OWN => {
+                let forbidden = |t: &[Token]| {
+                    [Token::Semicolon, Token::Delim('!'), Token::CloseCurly, Token::CloseSquare].iter().any(|b| !pieces(t, b).is_empty())
+                };
+                trim(args).is_empty() || crate::selector::split_commas(args).into_iter().all(|a| {
+                    let a = trim(a);
+                    fallback(a).is_some_and(|a| !a.is_empty() && !forbidden(a) && !a.iter().any(|t| matches!(t, Token::BadUrl | Token::BadString)))
+                })
+            }
             // This one was never checked in detail.
             "var" => !first.is_empty() && fine,
             "inherit" => custom(braced(first)) && fine,
@@ -167,6 +180,7 @@ fn taint_of(name: &str) -> String {
 enum Active {
     Property(String),
     Attribute(String),
+    Function(Rc<str>),
 }
 
 /// A value, and whether it has something from an attribute.
@@ -183,6 +197,16 @@ pub(crate) struct Substitution<'a> {
     pub units: &'a dyn Fn(&[Token]) -> Units,
     pub viewport: Viewport,
     pub element: Option<(&'a Document, NodeId)>,
+    /// Whether conditions about containers are true.
+    pub queries: Option<&'a dyn Fn(&crate::container::Queries) -> bool>,
+    /// Where a function was called, for what is in it. `own` has its local
+    /// variables, or the values its parameters have by themselves.
+    outer: Option<&'a Substitution<'a>>,
+    /// The types of parameters. Only the frame that has those has any.
+    kinds: HashMap<&'a str, &'a str>,
+    is_call: bool,
+    /// The tree that the rule being worked out is from.
+    tree: Option<Option<NodeId>>,
     active: RefCell<Vec<(Active, bool)>>,
     known: RefCell<HashMap<String, Value>>,
     /// How much was looked up. Circles could go on for long.
@@ -198,12 +222,26 @@ impl<'a> Substitution<'a> {
         viewport: Viewport,
         element: Option<(&'a Document, NodeId)>,
     ) -> Self {
-        Self { own, around, parent, registry, units, viewport, element, active: Default::default(), known: Default::default(), steps: Default::default() }
+        Self { own, around, parent, registry, units, viewport, element, queries: None, outer: None, kinds: HashMap::new(), is_call: false, tree: None, active: Default::default(), known: Default::default(), steps: Default::default() }
     }
 
     /// Works something out unless that is going on already.
     /// Also says whether it needs itself.
     fn guard(&self, what: Active, f: impl FnOnce() -> Option<Vec<Token>>) -> (Option<Vec<Token>>, bool) {
+        if matches!(what, Active::Function(_)) {
+            let chain = || std::iter::successors(Some(self), |s| s.outer);
+            if let Some(k) = chain().position(|s| s.active.borrow().iter().any(|a| a.0 == what)) {
+                for (i, s) in chain().take(k + 1).enumerate() {
+                    let mut l = s.active.borrow_mut();
+                    let from = if i == k { l.iter().position(|a| a.0 == what).unwrap_or(0) } else { 0 };
+                    l[from..].iter_mut().for_each(|a| a.1 = true);
+                }
+                return (None, true);
+            }
+            if chain().count() > 100 {
+                return (None, false);
+            }
+        }
         {
             let mut l = self.active.borrow_mut();
             if let Some(i) = l.iter().position(|a| a.0 == what) {
@@ -211,8 +249,12 @@ impl<'a> Substitution<'a> {
                 l[i..].iter_mut().for_each(|a| a.1 = true);
                 return (None, true);
             }
-            self.steps.set(self.steps.get() + 1);
-            if l.len() > 100 || self.steps.get() > 20_000 {
+            let mut root = self;
+            while let Some(o) = root.outer {
+                root = o;
+            }
+            root.steps.set(root.steps.get() + 1);
+            if l.len() > 100 || root.steps.get() > 20_000 {
                 return (None, false);
             }
             l.push((what, false));
@@ -229,11 +271,29 @@ impl<'a> Substitution<'a> {
     /// Computes a custom property. `None` means the guaranteed-invalid value
     /// (missing reference or a cycle).
     fn property(&self, name: &str) -> Value {
-        let Some(value) = self.own.get(name) else { return Self::passed(self.around, name) };
         if let Some(v) = self.known.borrow().get(name) {
             return v.clone();
         }
+        let Some(value) = self.own.get(name) else {
+            return match self.outer {
+                Some(o) => o.property(name),
+                None => Self::passed(self.around, name),
+            };
+        };
         let (r, circular) = self.guard(Active::Property(name.to_string()), || self.replace(value));
+        if self.outer.is_some() {
+            let r = r.map(strip).and_then(|(v, marked)| match self.wide(name, &v) {
+                Some(w) => w,
+                None => match self.kinds.get(name) {
+                    Some(k) => Some((register::typed(k, &v, (self.units)(&v))?.to_vec(), marked)),
+                    None => Some((v, marked)),
+                },
+            });
+            if !circular && !self.active.borrow().iter().any(|a| a.1) {
+                self.known.borrow_mut().insert(name.to_string(), r.clone());
+            }
+            return r;
+        }
         // An address is one even before something uses it.
         let r = r.filter(|v| !self.registry.has(name) || !is_blocked(v));
         let r = match r.map(strip) {
@@ -261,12 +321,102 @@ impl<'a> Substitution<'a> {
     /// What the keywords for all properties mean.
     fn wide(&self, name: &str, value: &[Token]) -> Option<Value> {
         let [Token::Ident(k)] = value else { return None };
+        if self.outer.is_some() {
+            return Some(match &*k.to_ascii_lowercase() {
+                // Parameters go back to what was passed.
+                "initial" => self.outer.filter(|o| self.is_call && o.kinds.contains_key(name)).and_then(|o| o.property(name)),
+                "inherit" => self.caller(name),
+                "unset" | "revert" | "revert-layer" | "revert-rule" => None,
+                _ => return None,
+            });
+        }
         Some(match &*k.to_ascii_lowercase() {
             "initial" => self.initial(name),
             "inherit" => Self::passed(self.parent, name),
             "unset" | "revert" | "revert-layer" | "revert-rule" => self.unset(name),
             _ => return None,
         })
+    }
+
+    /// The value of a custom property where the function that this is in was
+    /// called, or that of the parent.
+    fn caller(&self, name: &str) -> Value {
+        match self.outer {
+            Some(o) if self.is_call => o.caller(name),
+            Some(o) => o.property(name),
+            None => Self::passed(self.parent, name),
+        }
+    }
+
+    /// What a function of the page gives.
+    fn call(&self, name: &str, args: &[Token]) -> Option<Vec<Token>> {
+        let doc = self.element.map(|e| e.0);
+        let tree = std::iter::successors(Some(self), |s| s.outer).find_map(|s| s.tree);
+        let tree = tree.unwrap_or_else(|| self.element.and_then(|(d, n)| crate::functions::tree_around(d, n)));
+        let (f, tree) = crate::functions::find(&self.registry.1, name, doc, tree)?;
+        let args: Vec<&[Token]> = if trim(args).is_empty() { Vec::new() } else { crate::selector::split_commas(args) };
+        if args.len() > f.parameters.len() {
+            return None;
+        }
+        let (mut defaults, mut given) = (HashMap::new(), HashMap::new());
+        for (i, p) in f.parameters.iter().enumerate() {
+            let value = args.get(i).and_then(|a| {
+                let (v, m) = self.replace(braced(trim(a))).map(strip)?;
+                Some((register::typed(&p.kind, &v, (self.units)(&v))?.to_vec(), m))
+            });
+            match (value, &p.default) {
+                (None, Some(d)) => {
+                    defaults.insert(&*p.name, &**d);
+                }
+                (None, None) if i >= args.len() => return None,
+                (v, _) => {
+                    given.insert(p.name.to_string(), v);
+                }
+            }
+        }
+        let mut locals: HashMap<&str, &[Token]> = HashMap::new();
+        for p in &f.body {
+            let holds = p.media.iter().all(|m| media::matches(m, &self.viewport)) && p.containers.iter().all(|q| self.queries.is_some_and(|f| f(q)));
+            if holds {
+                locals.extend(p.values.iter().map(|(n, v)| (&**n, &**v)));
+            }
+        }
+        let result = locals.remove("result")?;
+        let (r, _) = self.guard(Active::Function(f.name.clone()), || {
+            let new = |own, outer| Substitution {
+                own,
+                around: self.around,
+                parent: self.parent,
+                registry: self.registry,
+                units: self.units,
+                viewport: self.viewport,
+                element: self.element,
+                queries: self.queries,
+                outer: Some(outer),
+                kinds: HashMap::new(),
+                is_call: false,
+                tree: Some(tree),
+                active: Default::default(),
+                known: Default::default(),
+                steps: Default::default(),
+            };
+            let mut around = new(&defaults, self);
+            around.kinds = f.parameters.iter().map(|p| (&*p.name, &*p.kind)).collect();
+            around.known = RefCell::new(given);
+            let mut inner = new(&locals, &around);
+            inner.is_call = true;
+            let (v, m) = inner.replace(result).map(strip)?;
+            let v = register::typed(&f.returns, &v, (self.units)(&v))?.to_vec();
+            // Circles count even where nobody uses them.
+            for n in locals.keys() {
+                inner.property(n);
+            }
+            for n in defaults.keys() {
+                around.property(n);
+            }
+            Some(if m { marked(v) } else { v })
+        });
+        r
     }
 
     /// The values of all declared custom properties.
@@ -304,7 +454,11 @@ impl<'a> Substitution<'a> {
             let end = block_end(value, i);
             let args = value.get(i + 1..end).unwrap_or(&[]);
             // Circles matter even if something else is missing.
-            match self.function(name, args) {
+            let found = match &value[i] {
+                Token::Function(f) if name == OWN => self.call(f, args),
+                _ => self.function(name, args),
+            };
+            match found {
                 Some(v) => out.extend(v),
                 None => fine = false,
             }
@@ -365,7 +519,7 @@ impl<'a> Substitution<'a> {
             _ => {
                 let v = match first {
                     [Token::Ident(n)] if name == "var" => self.property(n),
-                    [Token::Ident(n)] => Self::passed(self.parent, n),
+                    [Token::Ident(n)] => self.caller(n),
                     _ => None,
                 };
                 v.map(|(v, m)| if m { marked(v) } else { v })
@@ -641,6 +795,19 @@ mod tests {
         let tree = stylist.style_document(&doc, &MatchContext::default(), &NoFonts, None);
         let n = doc.descendants(Document::ROOT).find(|&n| doc.attr(n, "id") == Some("x")).unwrap();
         tree.get(n).unwrap().text.vars.get("--x").map(|v| token_text(v))
+    }
+
+    #[test]
+    fn functions_of_the_page() {
+        let is = |rules: &str, css: &str, want: Option<&str>| {
+            let v = value(&format!("{css} }} {rules} q {{"));
+            assert_eq!(v.as_deref(), want, "{rules} {css}");
+        };
+        is("@function --f(--a, --b: 2) { result: var(--c); --c: var(--a) var(--b) }", "--x: --f(1)", Some("1 2"));
+        is("@function --f(--a <length>) returns <length> { result: calc(var(--a) * 2) }", "--x: --f(3px)", Some("6px"));
+        is("@function --f() { @media (width < 1px) { result: a } @supports (color: red) { result: b } }", "--x: --f()", Some("b"));
+        is("@function --f() { result: --f() }", "--x: --f()", None);
+        is("@function --f(--a) { result: 1 }", "--x: --f(1, 2)", None);
     }
 
     #[test]

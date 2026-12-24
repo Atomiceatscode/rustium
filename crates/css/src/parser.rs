@@ -150,6 +150,7 @@ pub struct Stylesheet {
     pub properties: Vec<crate::register::PropertyRule>,
     pub counter_styles: Vec<crate::counter_style::CounterRule>,
     pub tries: Vec<crate::tries::TryRule>,
+    pub functions: Vec<Rc<crate::functions::FunctionRule>>,
     /// What `@scope` without a start is about, if not a whole tree.
     pub owner: Option<rustium_dom::NodeId>,
     pub namespaces: selector::Namespaces,
@@ -221,6 +222,7 @@ impl Stylesheet {
             s.properties.iter_mut().for_each(|p| p.media.insert(0, media.clone()));
             s.counter_styles.iter_mut().for_each(|c| c.media.insert(0, media.clone()));
             s.tries.iter_mut().for_each(|t| t.media.insert(0, media.clone()));
+            s.functions.iter_mut().for_each(|f| Rc::make_mut(f).media.insert(0, media.clone()));
             s.layers.iter_mut().for_each(|l| l.media.insert(0, media.clone()));
         }
         if let Some(outer) = layer {
@@ -234,6 +236,7 @@ impl Stylesheet {
             s.properties.iter_mut().for_each(|p| put(&mut p.layer));
             s.counter_styles.iter_mut().for_each(|c| put(&mut c.layer));
             s.tries.iter_mut().for_each(|t| put(&mut t.layer));
+            s.functions.iter_mut().for_each(|f| put(&mut Rc::make_mut(f).layer));
             s.layers.iter_mut().for_each(|l| l.name = inside(&l.name));
             let media = if media.is_empty() { Vec::new() } else { vec![media.clone()] };
             s.layers.insert(0, LayerName { name: outer.clone(), media });
@@ -334,6 +337,7 @@ impl Stylesheet {
                     });
                 }
             }
+            "function" if has_block => self.functions.extend(crate::functions::FunctionRule::new(prelude, body, ctx).map(Rc::new)),
             "property" if has_block => {
                 self.properties.extend(crate::register::PropertyRule::new(prelude, &declaration_list(body), &ctx.media, &ctx.layer));
             }
