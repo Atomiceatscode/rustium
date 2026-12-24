@@ -8,6 +8,7 @@ pub mod context2d;
 mod controls;
 mod decor;
 mod effects;
+mod moving;
 mod path;
 mod selection;
 mod space;
@@ -17,6 +18,7 @@ pub use bitmap::Bitmap;
 pub use blend::Operator;
 pub use canvas::{Bounds, Canvas, Clip, Corners, Matrix, Path, Pixel, Rect};
 pub use effects::filter;
+pub use moving::Pictures;
 pub use path::place_on_paths;
 pub use selection::{along_run, part_of, place_in, run_length, run_piece};
 pub use space::{SPACES, space_below, transform_space, Projection, Space};
@@ -57,6 +59,10 @@ pub struct Controls {
 pub struct Resources {
     /// Decoded images by the URL used in the page.
     pub images: HashMap<String, Rc<Bitmap>>,
+    /// Those that move, which `images` has the first picture of.
+    moving: HashMap<String, moving::Moving>,
+    /// Images move though nobody paints them.
+    pub unwatched: bool,
     /// The controls of videos, by the name of their pictures.
     pub controls: HashMap<String, Controls>,
     scaled: HashMap<(usize, u32, u32, bool), Rc<Bitmap>>,
@@ -73,6 +79,7 @@ impl Resources {
     pub fn add_image(&mut self, url: &str, b: Bitmap) {
         self.scaled.clear();
         self.parts.clear();
+        self.moving.remove(url);
         self.images.insert(url.to_string(), Rc::new(b));
     }
 
@@ -84,6 +91,7 @@ impl Resources {
     /// Forgets everything that belongs to a page, keeping glyphs.
     pub fn clear_page(&mut self) {
         self.images.clear();
+        self.moving.clear();
         self.controls.clear();
         self.scaled.clear();
         self.parts.clear();
@@ -1525,7 +1533,7 @@ impl<'a> Painter<'a> {
         let image = &layers.image[i];
         let bitmap = match image {
             Image::None => return,
-            Image::Url(u) => match self.res.images.get(&**u) {
+            Image::Url(u) => match self.res.shown(u) {
                 Some(b) => Some(b.clone()),
                 None => return,
             },
@@ -1811,7 +1819,7 @@ impl<'a> Painter<'a> {
         let s = &f.style;
         let Some(b) = BorderImage::of(s) else { return false };
         let bitmap = match &b.source {
-            Image::Url(u) => match self.res.images.get(&**u) {
+            Image::Url(u) => match self.res.shown(u) {
                 Some(b) => Some(b.clone()),
                 None => return false,
             },
@@ -2139,7 +2147,7 @@ impl<'a> Painter<'a> {
         }
         match kind {
             Replaced::Image { url, .. } => {
-                let Some(b) = self.res.images.get(&**url).cloned() else { return };
+                let Some(b) = self.res.shown(url).cloned() else { return };
                 let dest = object_rect(s, &content, b.natural());
                 self.res.dark = s.text.dark;
                 let paint = self.image_paint(&b, &dest, (false, false), is_crisp(s), &cx);
@@ -2158,12 +2166,12 @@ impl<'a> Painter<'a> {
                 }
             }
             Replaced::Canvas { key, .. } | Replaced::Frame { key } | Replaced::Video { key, .. } => {
-                let mut found = self.res.images.get(&**key);
-                if let (None, Replaced::Video { poster, .. }) = (found, kind) {
-                    found = self.res.images.get(&**poster);
+                let mut found = self.res.images.get(&**key).cloned();
+                if let (None, Replaced::Video { poster, .. }) = (&found, kind) {
+                    found = self.res.shown(poster).cloned();
                 }
                 let bar = self.res.controls.get(&**key).copied();
-                let Some(b) = found.cloned() else { return self.paint_controls(bar, &content, &cx) };
+                let Some(b) = found else { return self.paint_controls(bar, &content, &cx) };
                 let dest = object_rect(s, &content, b.natural());
                 let k = cx.m.then(Matrix::translate(dest.x0, dest.y0)).then(Matrix::scale(dest.w(), dest.h()));
                 let area = dest.intersect(&room);

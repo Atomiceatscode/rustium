@@ -193,7 +193,10 @@ fn run(job: &Job, response: Result<Response, String>) -> Result<Payload, String>
             // A malformed image must not take the worker down with it.
             let fragment = job.url.fragment.as_deref().unwrap_or("");
             let decoded = std::panic::catch_unwind(|| decode_part(&r.body, r.content_type(), fragment));
-            decoded.unwrap_or(None).map(|b| Payload::Image(b, Box::new(Response { body: Vec::new(), ..r }))).ok_or_else(|| "unsupported image".to_string())
+            // Only the further pictures of those that move are needed later.
+            let moves = std::panic::catch_unwind(|| crate::moving::is_moving(&r.body)).unwrap_or(false);
+            let body = |r: &mut Response| if moves { std::mem::take(&mut r.body) } else { Vec::new() };
+            decoded.unwrap_or(None).map(|b| { let mut r = r; Payload::Image(b, Box::new(Response { body: body(&mut r), ..r })) }).ok_or_else(|| "unsupported image".to_string())
         }
     }
 }

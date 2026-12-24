@@ -1274,6 +1274,9 @@ impl Core {
                 let density = self.images.get(&key).map_or(1.0, |i| i.density);
                 b.size = (b.size.0 / density, b.size.1 / density);
                 self.res.add_image(&key, b);
+                if !r.body.is_empty() {
+                    crate::moving::add(&mut self.res, &key, r.body.into());
+                }
                 self.mark(Dirty::Layout);
                 self.image_done(&key, true);
             }

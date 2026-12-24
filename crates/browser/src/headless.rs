@@ -47,6 +47,7 @@ pub fn run(o: &Options) -> Result<(), String> {
                 Err(e) => return Err(format!("{url}: {e}")),
             };
             let mut page = Page::new(load, &response, viewport, &env);
+            page.move_unwatched();
             if let Some(r) = &referrer {
                 page.set_referrer(&r.to_string());
             }

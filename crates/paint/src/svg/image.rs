@@ -37,7 +37,7 @@ impl Renderer<'_> {
     /// Fits a loaded image into an area.
     pub(super) fn picture(&mut self, url: &str, area: &Rect, aspect: &str, m: &Matrix) {
         let Some(res) = self.res.as_deref_mut() else { return };
-        let Some(b) = res.images.get(url).cloned() else { return };
+        let Some(b) = res.shown(url).cloned() else { return };
         let (w, h) = b.size;
         if area.is_empty() || w <= 0.0 || h <= 0.0 || b.width == 0 || b.height == 0 {
             return;

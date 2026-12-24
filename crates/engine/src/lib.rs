@@ -13,6 +13,7 @@ mod images;
 mod interact;
 mod js;
 mod motion;
+mod moving;
 mod mutate;
 mod picker;
 mod popup;

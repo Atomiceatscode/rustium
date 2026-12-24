@@ -105,11 +105,17 @@ impl Page {
         let now = self.js.timers.now();
         if now - self.motion.now >= crate::motion::FRAME - 1.0 {
             self.sample();
+            self.step_images(now);
             self.step_animations(now);
             self.motion.tick(now);
             self.motion.notes.clear();
             self.motion.events.clear();
         }
+    }
+    /// Images move even if nothing is painted, so that pictures of the page
+    /// show them at the right time.
+    pub fn move_unwatched(&mut self) {
+        self.res.unwatched = true;
     }
     /// Whether a reply is for this page or a frame in it.
     pub fn expects(&self, load: LoadId) -> bool {
