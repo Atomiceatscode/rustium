@@ -23,6 +23,7 @@ impl Margin {
     }
 }
 
+#[derive(Clone)]
 struct FloatBox {
     left: bool,
     /// Margin box, in the coordinates of the block formatting context.
@@ -32,17 +33,28 @@ struct FloatBox {
     y1: f32,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Floats {
     boxes: Vec<FloatBox>,
     last_top: f32,
+    /// How wide the floats on both sides are whose place depends on the
+    /// margins that are being collapsed, if there are any.
+    adjoining: [Option<f32>; 2],
+}
+
+/// Floats that come before a box while margins still collapse.
+#[derive(Clone)]
+struct Adjoining {
+    placed: [Option<f32>; 2],
+    ahead: Vec<BoxId>,
 }
 
 impl Floats {
     /// Narrows `[l, r]` to the space between floats over `[y, y + h)`.
     pub fn band(&self, y: f32, h: f32, l: f32, r: f32) -> (f32, f32) {
         let (mut l, mut r) = (l, r);
-        for b in &self.boxes {
+        // Floats that take no room are in nobody's way.
+        for b in self.boxes.iter().filter(|b| b.x1 > b.x0) {
             if b.y0 < y + h.max(0.01) && b.y1 > y {
                 if b.left {
                     l = l.max(b.x1);
@@ -66,6 +78,7 @@ impl Floats {
             if w <= br - bl + 0.01 || (bl <= l && br >= r) {
                 let x = if left { bl } else { br - w };
                 self.last_top = y;
+                *self.adjoining[usize::from(!left)].get_or_insert(0.0) += w;
                 self.boxes.push(FloatBox { left, x0: x, x1: x + w, y0: y, y1: y + h });
                 return (x, y);
             }
@@ -106,6 +119,17 @@ struct BlockResult {
     bottom: Margin,
     /// The box has no height and its top and bottom margins adjoin.
     through: bool,
+}
+
+/// Whether floats that would move with a box have to be cleared by it.
+fn must_clear(c: Clear, adjoining: &[Option<f32>; 2]) -> bool {
+    let [left, right] = adjoining.map(|w| w.is_some());
+    match c {
+        Clear::None => false,
+        Clear::Left => left,
+        Clear::Right => right,
+        _ => left || right,
+    }
 }
 
 impl Layouter<'_> {
@@ -176,6 +200,9 @@ impl Layouter<'_> {
             }
             if s.is_floating() {
                 let f = self.layout_float(c, cw, ch, flow, y + pending.value());
+                if !at_top {
+                    flow.floats.adjoining = [None; 2];
+                }
                 out.push(f, cw, ch);
                 continue;
             }
@@ -185,6 +212,7 @@ impl Layouter<'_> {
                 (f.y, f.spanner) = (y, Some(c));
                 out.push(f, cw, ch);
                 (at_top, cleared) = (false, false);
+                flow.floats.adjoining = [None; 2];
                 continue;
             }
             let fills = |z: &Size| matches!(z, Size::Stretch | Size::Calc(_));
@@ -193,16 +221,25 @@ impl Layouter<'_> {
                 let open = |side: usize| !self.establishes_bfc(id) && e.bp(side) == 0.0;
                 self.joined = Some((c, [open(TOP), open(BOTTOM)]));
             }
-            let base = flow.y + y + if at_top { 0.0 } else { pending.value() };
-            let top = self.collapsed_top(c, cw, flow.floats, base);
+            let base = flow.y + y;
+            let before = if at_top { Margin::default() } else { pending };
+            let mut floats = Adjoining { placed: flow.floats.adjoining, ahead: Vec::new() };
+            let top = self.collapsed_top(c, cw, flow.floats, base, before, &mut floats);
             let mut cy = if at_top { y } else { y + pending.join(top).value() };
             let floor = flow.floats.clear_y(s.clear) - flow.y;
-            let clearance = floor > cy;
+            // Floats that would move along are left where they are.
+            let clearance = floor > cy || must_clear(s.clear, &flow.floats.adjoining);
             if clearance {
-                cy = if at_top { floor.max(y + top.value()) } else { floor };
+                cy = floor;
                 at_top = false;
+                flow.floats.adjoining = [None; 2];
             }
             if self.establishes_bfc(c) {
+                let floats = Adjoining { placed: flow.floats.adjoining, ahead: Vec::new() };
+                if !clearance && !self.fits_beside(c, cw, &floats) {
+                    cy = y + before.value();
+                }
+                flow.floats.adjoining = [None; 2];
                 let f = self.layout_beside_floats(c, cw, ch, flow, cy, b);
                 y = f.y + f.h;
                 cleared = false;
@@ -222,9 +259,13 @@ impl Layouter<'_> {
                 }
             } else {
                 cleared = false;
+                flow.floats.adjoining = [None; 2];
                 y = r.fragment.y + r.fragment.h;
                 pending = r.bottom;
                 at_top = false;
+            }
+            if !at_top {
+                flow.floats.adjoining = [None; 2];
             }
             out.push(r.fragment, cw, ch);
         }
@@ -274,6 +315,9 @@ impl Layouter<'_> {
         let x = self.block_x(id, cw, w, &e, parent);
         let spans = self.spans;
         self.spans &= !b.style.holds_fixed();
+        if e.bp(TOP) != 0.0 {
+            flow.floats.adjoining = [None; 2];
+        }
         let mut inner =
             Flow { floats: flow.floats, x: flow.x + x + e.bp(LEFT), y: flow.y + y + e.bp(TOP) };
         let (mut contents, last) = self.flow_contents(
@@ -292,9 +336,14 @@ impl Layouter<'_> {
         } else {
             contents.height += last.value();
         }
+        let natural = contents.height + e.bp_v();
         let mut f = self.finish(id, w, h, contents, &c, &e);
         (f.x, f.y, f.margin) = (x, y, e.margin);
         self.decorations.truncate(depth);
+        // A height limit comes between the margins.
+        if collapses_bottom && (f.h - natural).abs() > 0.01 {
+            bottom = Margin::of(e.margin[BOTTOM]);
+        }
         let through = empty && f.h == 0.0 && e.bp_v() == 0.0;
         BlockResult { fragment: f, bottom, through }
     }
@@ -312,34 +361,99 @@ impl Layouter<'_> {
         let e = self.edges(id, cw);
         let c = Constraint::new(cw, ch, Width::Fill);
         let replaced = matches!(self.tree.get(id).kind, BoxKind::Replaced(_));
+        let table = matches!(self.tree.get(id).kind, BoxKind::Table);
+        let s = self.style(id);
+        let auto = [s.margin[LEFT] == Size::Auto, s.margin[RIGHT] == Size::Auto];
+        // Its margins can be under floats, only it cannot.
+        let (mut left, mut right) = (e.margin[LEFT], cw - e.margin[RIGHT]);
+        if replaced || s.width != Size::Auto {
+            // The margin at the end gives way.
+            if parent.style.text.rtl {
+                left = left.min(0.0);
+            } else {
+                right = right.max(cw);
+            }
+        }
+        let fluid = !replaced && s.width == Size::Auto;
         let mut y = y;
         loop {
-            let (l, r) = flow.floats.band(flow.y + y, 1.0, flow.x, flow.x + cw);
-            let (l, r) = (l - flow.x, r - flow.x);
-            let unobstructed = l <= 0.0 && r >= cw;
-            let mut f = if unobstructed || replaced || self.style(id).width != Size::Auto {
-                self.layout(id, c)
-            } else {
-                // `auto` width shrinks to the space the floats leave.
-                let min = self.intrinsic(id).0;
-                let avail = (r - l - e.margin_h()).max(min.min(cw));
-                let w = self.used_width(id, &c, &e).min(avail);
-                self.layout(id, Constraint { width: Width::Exact(w), ..c })
-            };
-            if !unobstructed && f.w > r - l + 0.01 {
-                if let Some(n) = flow.floats.next_edge(flow.y + y) {
-                    y = n - flow.y;
-                    continue;
+            let mut tall = 0.0f32;
+            loop {
+                let (l, r) = flow.floats.band(flow.y + y, tall, flow.x + left, flow.x + right);
+                let (l, r) = (l - flow.x, r - flow.x);
+                let unobstructed = l <= left && r >= right;
+                // Negative margins do not widen what is left beside floats, but
+                // have to fit in it.
+                let (l, r) = if fluid && !unobstructed { (l.max(0.0), r.min(cw)) } else { (l, r) };
+                if fluid && !unobstructed && -e.margin_h() > r - l + 0.01 {
+                    break;
+                }
+                let mut f = if unobstructed || !fluid {
+                    self.layout(id, c)
+                } else {
+                    // `auto` width shrinks to the space the floats leave.
+                    let least = if table { self.intrinsic(id).0.min(cw) } else { 0.0 };
+                    let avail = (r - l).max(least);
+                    let w = self.used_width(id, &c, &e).min(avail);
+                    self.layout(id, Constraint { width: Width::Exact(w), ..c })
+                };
+                if !unobstructed && f.w > r - l + 0.01 {
+                    break;
+                }
+                f.x = if unobstructed {
+                    self.block_x(id, cw, f.w, &e, parent)
+                } else {
+                    let free = r - l - f.w;
+                    l + match (auto, parent.style.text.text_align) {
+                        ([true, true], _) | ([false, false], TextAlign::BlockCenter) => free / 2.0,
+                        ([true, false], _) | ([false, false], TextAlign::BlockRight) => free,
+                        ([false, false], _) if parent.style.text.rtl => free,
+                        _ => 0.0,
+                    }
+                };
+                f.y = y;
+                // There can be more floats further down.
+                let (x0, x1) = (flow.x + f.x, flow.x + f.x + f.w);
+                if f.h <= tall || flow.floats.band(flow.y + y, f.h, x0, x1) == (x0, x1) {
+                    return f;
+                }
+                tall = f.h;
+            }
+            match flow.floats.next_edge(flow.y + y) {
+                Some(n) => y = n - flow.y,
+                None => {
+                    let mut f = self.layout(id, c);
+                    (f.x, f.y) = (self.block_x(id, cw, f.w, &e, parent), y);
+                    return f;
                 }
             }
-            f.x = if unobstructed {
-                self.block_x(id, cw, f.w, &e, parent)
-            } else {
-                l + self.block_x(id, r - l, f.w, &e, parent)
-            };
-            f.y = y;
-            return f;
         }
+    }
+
+    /// Whether there is room for a box next to the floats whose place depends
+    /// on its margin too.
+    fn fits_beside(&mut self, id: BoxId, cw: f32, floats: &Adjoining) -> bool {
+        if floats.ahead.is_empty() && floats.placed == [None; 2] {
+            return true;
+        }
+        let mut taken = floats.placed.map(|w| w.unwrap_or(0.0));
+        for &f in &floats.ahead {
+            let e = self.edges(f, cw);
+            let w = self.used_width(f, &Constraint::new(cw, None, Width::Shrink(cw)), &e) + e.margin_h();
+            taken[usize::from(self.style(f).float != Float::Left)] += w;
+        }
+        let e = self.edges(id, cw);
+        let has_width = self.style(id).width != Size::Auto || matches!(self.tree.get(id).kind, BoxKind::Replaced(_));
+        let w = if has_width { self.used_width(id, &Constraint::new(cw, None, Width::Fill), &e) } else if self.tree.get(id).kind == BoxKind::Table { self.intrinsic(id).0 } else { 0.0 };
+        let [mut left, mut right] = [e.margin[LEFT], e.margin[RIGHT]];
+        if has_width {
+            if self.style(id).text.rtl {
+                left = left.min(0.0);
+            } else {
+                right = right.min(0.0);
+            }
+        }
+        w <= cw - taken[0].max(left) - taken[1].max(right) + 0.01
     }
 
     /// Lays out and places a float whose earliest position is `y`.
@@ -363,40 +477,64 @@ impl Layouter<'_> {
     }
 
     /// The top margin of a box joined with those of its first descendants.
-    /// `base` is where the box would be without the margin.
-    fn collapsed_top(&self, id: BoxId, cbw: f32, floats: &Floats, base: f32) -> Margin {
+    /// `base` is where the box would be without any of the margins, `before`
+    /// has those that come before it.
+    fn collapsed_top(&mut self, id: BoxId, cbw: f32, floats: &Floats, base: f32, before: Margin, adjoining: &mut Adjoining) -> Margin {
         let e = self.edges(id, cbw);
-        let mut m = Margin::of(e.margin[TOP]);
-        let b = self.tree.get(id);
-        if self.establishes_bfc(id) || e.bp(TOP) != 0.0 || b.kind != BoxKind::BlockContainer {
+        let m = Margin::of(e.margin[TOP]);
+        if self.establishes_bfc(id) || e.bp(TOP) != 0.0 {
             return m;
         }
-        let (mut left, mut right) = (false, false);
-        for &c in &b.children {
+        let b = self.tree.get(id);
+        if b.kind != BoxKind::BlockContainer {
+            self.floats_in_line(id, &mut adjoining.ahead);
+            return m;
+        }
+        let inner = self.used_width(id, &Constraint::new(cbw, None, Width::Fill), &e) - e.bp(LEFT) - e.bp(RIGHT);
+        self.margins_ahead(&b.children, inner, floats, base, before.join(m), adjoining)
+    }
+
+    fn floats_in_line(&self, id: BoxId, out: &mut Vec<BoxId>) {
+        for &c in &self.tree.get(id).children {
+            if self.style(c).is_floating() {
+                out.push(c);
+            } else if self.tree.get(c).kind == BoxKind::Inline {
+                self.floats_in_line(c, out);
+            }
+        }
+    }
+
+    /// Joins margins with those of the boxes that come next, as far as nothing
+    /// is between them.
+    fn margins_ahead(&mut self, boxes: &[BoxId], cbw: f32, floats: &Floats, base: f32, margins: Margin, adjoining: &mut Adjoining) -> Margin {
+        let mut m = margins;
+        for &c in boxes {
             let s = self.style(c);
             if s.is_floating() {
-                left |= s.float == Float::Left;
-                right |= s.float == Float::Right;
+                adjoining.ahead.push(c);
+                continue;
             }
-            if s.is_floating() || s.is_out_of_flow() {
+            if s.is_out_of_flow() {
                 continue;
             }
             if self.spans && crate::columns::is_spanner(s) {
-                break;
+                return m;
             }
             // Margins do not collapse across clearance.
-            let inside = match s.clear {
-                Clear::None => false,
-                Clear::Left => left,
-                Clear::Right => right,
-                _ => left || right,
-            };
-            if inside || floats.clear_y(s.clear) > base + m.value() {
-                break;
+            let sides = [Float::Left, Float::Right].map(|side| adjoining.ahead.iter().any(|&f| self.style(f).float == side).then_some(0.0));
+            if must_clear(s.clear, &adjoining.placed) || must_clear(s.clear, &sides) {
+                return m;
             }
-            m = m.join(self.collapsed_top(c, cbw, floats, base));
+            if self.establishes_bfc(c) && !self.fits_beside(c, cbw, adjoining) {
+                return m;
+            }
+            let top = m.join(self.collapsed_top(c, cbw, floats, base, m, adjoining));
+            if floats.clear_y(s.clear) > base + top.value() {
+                return m;
+            }
+            m = top;
             if !self.is_empty_block(c) {
-                break;
+                return m;
             }
             m = m.join(Margin::of(self.edges(c, cbw).margin[BOTTOM]));
         }
@@ -423,6 +561,9 @@ impl Layouter<'_> {
 
     fn inline_is_empty(&self, id: BoxId) -> bool {
         let b = self.tree.get(id);
+        if b.style.is_floating() || b.style.is_out_of_flow() {
+            return true;
+        }
         match &b.kind {
             BoxKind::Text(t) => !preserves_space(&b.style) && t.chars().all(is_collapsible),
             BoxKind::Inline => {
@@ -430,7 +571,7 @@ impl Layouter<'_> {
                 e.bp_h() == 0.0 && e.margin_h() == 0.0 && b.children.iter().all(|&c| self.inline_is_empty(c))
             }
             BoxKind::InlineContainer => b.children.iter().all(|&c| self.inline_is_empty(c)),
-            _ => b.style.is_floating() || b.style.is_out_of_flow(),
+            _ => false,
         }
     }
 
@@ -485,7 +626,7 @@ impl Layouter<'_> {
     }
 
     /// Adds the marker of a list item.
-    pub(crate) fn add_marker(&mut self, id: BoxId, c: &mut Contents, cw: f32) {
+    pub(crate) fn add_marker(&mut self, id: BoxId, c: &mut Contents, cw: f32, e: &Edges) {
         let b = self.tree.get(id);
         let Some(marker) = &b.marker else { return };
         if b.style.text.list_style_inside {
@@ -535,9 +676,8 @@ impl Layouter<'_> {
                 f
             }
         };
-        if b.style.text.rtl {
-            f.x = cw - f.x - f.w;
-        }
+        // It is outside of the borders.
+        f.x = if b.style.text.rtl { cw - f.x - f.w + e.bp(RIGHT) } else { f.x - e.bp(LEFT) };
         if c.first_baseline.is_none() {
             c.height = c.height.max(self.line_height(&b.style));
             c.first_baseline = Some(baseline);

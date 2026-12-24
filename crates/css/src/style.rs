@@ -489,7 +489,8 @@ pub struct TextStyle {
     pub hyphens: bool,
     /// `text-wrap-style`.
     pub wrap_style: WrapStyle,
-    pub tab_size: f32,
+    /// As a number of spaces, or a length if the second part is set.
+    pub tab_size: (f32, bool),
     pub rtl: bool,
     pub writing_mode: WritingMode,
     pub text_orientation: TextOrientation,
@@ -503,6 +504,8 @@ pub struct TextStyle {
     pub list_style_type: ListStyle,
     pub list_style_inside: bool,
     pub visible: bool,
+    /// `visibility: collapse`, which is not visible either.
+    pub collapsed: bool,
     pub cursor: Cursor,
     pub pointer_events: PointerEvents,
     /// `user-select: none`.
@@ -817,7 +820,7 @@ impl Default for TextStyle {
             word_break: WordBreak::Normal,
             hyphens: true,
             wrap_style: WrapStyle::Auto,
-            tab_size: 8.0,
+            tab_size: (8.0, false),
             rtl: false,
             writing_mode: WritingMode::HorizontalTb,
             text_orientation: TextOrientation::Mixed,
@@ -829,6 +832,7 @@ impl Default for TextStyle {
             list_style_type: ListStyle::Disc,
             list_style_inside: false,
             visible: true,
+            collapsed: false,
             cursor: Cursor::Auto,
             pointer_events: PointerEvents::Auto,
             no_select: false,

@@ -1190,6 +1190,20 @@ impl<'a> Painter<'a> {
         at: (f32, f32),
         cx: &Context,
     ) {
+        if let Some(parts) = &f.parts {
+            for [x0, y0, x1, y1] in parts.iter() {
+                let mut part = cx.clone();
+                part.clip = cx.clip.intersect(&Rect { x0: at.0 + x0, y0: at.1 + y0, x1: at.0 + x1, y1: at.1 + y1 }, &[(0.0, 0.0); 4], &cx.m);
+                if !part.clip.is_empty() {
+                    self.paint_behind(f, boxes, corners, at, &part);
+                }
+            }
+            return;
+        }
+        self.paint_behind(f, boxes, corners, at, cx);
+    }
+
+    fn paint_behind(&mut self, f: &Fragment, boxes: &Boxes, corners: &Corners, at: (f32, f32), cx: &Context) {
         let s = &f.style;
         let mut own;
         let mut boxes = boxes;
@@ -1873,7 +1887,7 @@ impl<'a> Painter<'a> {
                     svg::draw(self.scene.doc, self.scene.styles, node, Some((self.scene, &f.foreign)), &content, &cx.m, &cx.clip, c, Some(self.fonts), Some(self.res));
                 }
             }
-            Replaced::Canvas { key, .. } | Replaced::Video { key, .. } => {
+            Replaced::Canvas { key, .. } | Replaced::Frame { key } | Replaced::Video { key, .. } => {
                 let mut found = self.res.images.get(&**key);
                 if let (None, Replaced::Video { poster, .. }) = (found, kind) {
                     found = self.res.images.get(&**poster);

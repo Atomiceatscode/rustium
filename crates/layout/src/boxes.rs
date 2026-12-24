@@ -2,6 +2,7 @@
 //! anonymous boxes CSS requires (CSS 2 §9.2, §17.2.1; Flexbox §4).
 
 use rustium_css::flow::Turn;
+use rustium_css::values::{Lp, Size};
 use rustium_css::style::*;
 use rustium_css::{ComputedStyle, PseudoElement, StyleTree};
 use rustium_dom::{Document, Element, Namespace, NodeData, NodeId, BASE_SELECT};
@@ -40,6 +41,8 @@ pub enum Replaced {
     Svg { view: Option<(f32, f32)> },
     /// The name of the pixels, and their size.
     Canvas { key: Rc<str>, size: (f32, f32) },
+    /// Another document, whose size says nothing about its proportions.
+    Frame { key: Rc<str> },
     /// The name of the picture, once there is one, and what to show before.
     Video { key: Rc<str>, poster: Rc<str> },
     /// Content this engine cannot render: plug-ins.
@@ -198,6 +201,19 @@ impl BoxTree {
             self.get_mut(id).order = next;
             next += 1;
             let b = self.get(id);
+            let [start, end] = b.style.text.course().inline_sides();
+            if (start == RIGHT || start == BOTTOM) && !matches!(b.kind, BoxKind::Text(_)) {
+                // The inset at the start wins over the other one, which is
+                // about the text of the containing block.
+                for k in b.children.clone() {
+                    let k = self.get_mut(k);
+                    let s = &k.style;
+                    if s.position == Position::Relative && [start, end].iter().all(|&i| s.inset[i] != Size::Auto) && !matches!(k.kind, BoxKind::Text(_)) {
+                        Rc::make_mut(&mut k.style).inset[end] = Size::Auto;
+                    }
+                }
+            }
+            let b = self.get(id);
             let at = left.len();
             left.extend(b.children.iter().rev().chain(&b.legend));
             if matches!(b.kind, BoxKind::Flex | BoxKind::Grid) {
@@ -292,6 +308,10 @@ fn node(kind: BoxKind, style: Rc<ComputedStyle>, node: Option<NodeId>, children:
     }
 }
 
+fn is_nothing(s: &Size) -> bool {
+    matches!(s, Size::Auto) || matches!(s, Size::Lp(l) if *l == Lp::ZERO)
+}
+
 impl Builder<'_> {
     fn is_inline_level(&self, id: BoxId) -> bool {
         let b = self.tree.get(id);
@@ -316,7 +336,12 @@ impl Builder<'_> {
             // It is about all text right in the element.
             s.unicode_bidi = parent.unicode_bidi;
         }
-        self.tree.push(node(kind, Rc::new(s), None, kids))
+        let collapse = kind == BoxKind::Table && s.text.border_collapse;
+        let id = self.tree.push(node(kind, Rc::new(s), None, kids));
+        if collapse {
+            self.tree.collapsing.push(id);
+        }
+        id
     }
 
     fn text(&mut self, text: &str, style: &Rc<ComputedStyle>, n: Option<NodeId>, out: &mut Vec<BoxId>) {
@@ -495,31 +520,14 @@ impl Builder<'_> {
             Display::Contents => return out.extend(kids),
             Display::Inline | Display::Ruby => {
                 kids.retain(|&k| !self.is_column(k));
+                kids = self.wrap_orphan_table_parts(&style, kids);
                 // Block-level children split the inline: each piece becomes its
                 // own inline box around the blocks (CSS 2 §9.2.1.1).
                 if kids.iter().all(|&k| self.is_inline_level(k) || self.is_neutral(k)) {
                     out.push(self.tree.push(node(BoxKind::Inline, style, n, kids)));
                     return;
                 }
-                if style.position != Position::Static || style.opacity != 1.0 {
-                    return self.split_inline(style, n, kids, out);
-                }
-                let mut run = Vec::new();
-                for k in kids {
-                    if self.is_inline_level(k) || self.is_neutral(k) {
-                        run.push(k);
-                        continue;
-                    }
-                    if !run.iter().all(|&r| self.is_blank(r)) {
-                        let r = std::mem::take(&mut run);
-                        out.push(self.tree.push(node(BoxKind::Inline, style.clone(), n, r)));
-                    }
-                    run.clear();
-                    out.push(k);
-                }
-                if !run.iter().all(|&r| self.is_blank(r)) {
-                    out.push(self.tree.push(node(BoxKind::Inline, style, n, run)));
-                }
+                self.split_inline(style, n, kids, out);
                 return;
             }
             _ => {}
@@ -722,7 +730,13 @@ impl Builder<'_> {
         if run.iter().all(|&k| self.is_blank(k) || self.is_neutral(k)) {
             out.extend(run.into_iter().filter(|&k| self.is_neutral(k)));
         } else {
-            out.push(self.anonymous(BoxKind::InlineContainer, style, Display::Block, run));
+            let first = matches!(style.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid) || out.iter().all(|&k| self.is_neutral(k));
+            let id = self.anonymous(BoxKind::InlineContainer, style, Display::Block, run);
+            if !first && style.text.text_indent != Lp::ZERO {
+                // Only the first line of the block is indented.
+                Rc::make_mut(&mut self.tree.get_mut(id).style).text_mut().text_indent = Lp::ZERO;
+            }
+            out.push(id);
         }
     }
 
@@ -762,12 +776,35 @@ impl Builder<'_> {
             parts.push((true, Vec::new()));
         }
         let last = parts.len() - 1;
+        let sides = style.text.course().inline_sides();
+        // Only then does it matter where the element starts and ends.
+        let moves = style.position != Position::Static || style.opacity != 1.0;
         for (i, (inline, kids)) in parts.into_iter().enumerate() {
-            // The edges are there even without anything in them.
-            if inline && i != 0 && i != last && kids.iter().all(|&k| self.is_blank(k)) {
+            if !inline && !moves {
+                out.extend(kids);
                 continue;
             }
-            let mut b = if inline { node(BoxKind::Inline, style.clone(), n, kids) } else { node(BoxKind::BlockContainer, around.clone(), None, kids) };
+            let ends = [i == 0, i == last];
+            if inline && kids.iter().all(|&k| self.is_blank(k)) {
+                let has_edge = |k: usize| ends[k] && (style.border(sides[k]) != 0.0 || !is_nothing(&Size::Lp(style.padding[sides[k]].clone())) || !is_nothing(&style.margin[sides[k]]));
+                if !(moves && ends != [false; 2] || has_edge(0) || has_edge(1)) {
+                    continue;
+                }
+            }
+            let mut b = if !inline {
+                node(BoxKind::BlockContainer, around.clone(), None, kids)
+            } else if ends == [true; 2] || style.repeats_edges() {
+                node(BoxKind::Inline, style.clone(), n, kids)
+            } else {
+                // Its edges are only at its ends.
+                let mut own = (*style).clone();
+                for k in (0..2).filter(|&k| !ends[k]) {
+                    let side = sides[k];
+                    own.border_style[side] = BorderStyle::None;
+                    (own.padding[side], own.margin[side]) = (Lp::ZERO, Size::Lp(Lp::ZERO));
+                }
+                node(BoxKind::Inline, Rc::new(own), n, kids)
+            };
             b.split = n;
             out.push(self.tree.push(b));
         }
@@ -804,6 +841,7 @@ impl Builder<'_> {
             let cells = self.wrap_runs(style, run, Display::TableCell, |d| d == Display::TableCell);
             self.anonymous(BoxKind::BlockContainer, style, wrapper, cells)
         } else {
+            let run = self.wrap_orphan_table_parts(style, run);
             let (kind, kids) = self.block_container(style, run);
             self.anonymous(kind, style, wrapper, kids)
         };
@@ -827,10 +865,13 @@ impl Builder<'_> {
             }
         }
         self.flush_rows(style, &mut rows, &mut out);
+        // Only the first of each are the header and the footer.
+        let first = |d: Display| out.iter().copied().find(|&k| self.tree.get(k).style.display == d);
+        let (header, footer) = (first(Display::TableHeaderGroup), first(Display::TableFooterGroup));
         out.sort_by_key(|&k| match self.tree.get(k).style.display {
             Display::TableCaption | Display::TableColumn | Display::TableColumnGroup => 0,
-            Display::TableHeaderGroup => 1,
-            Display::TableFooterGroup => 3,
+            _ if Some(k) == header => 1,
+            _ if Some(k) == footer => 3,
             _ => 2,
         });
         out
@@ -862,24 +903,29 @@ impl Builder<'_> {
         if !kids.iter().any(|&k| is_part(self.tree.get(k))) {
             return kids;
         }
+        // In a line the table is a part of that.
+        let display = if style.display.is_inline_box() { Display::InlineTable } else { Display::Table };
         let mut out = Vec::new();
         let mut run = Vec::new();
+        let wrap = |s: &mut Self, mut run: Vec<BoxId>, out: &mut Vec<BoxId>| {
+            // Spaces after the last part are not in the table.
+            let end = run.iter().rposition(|&k| !s.is_blank(k)).map_or(0, |i| i + 1);
+            let after = run.split_off(end);
+            if !run.is_empty() {
+                let r = s.table_children(style, run);
+                out.push(s.anonymous(BoxKind::Table, style, display, r));
+            }
+            out.extend(after);
+        };
         for k in kids {
             if is_part(self.tree.get(k)) || (!run.is_empty() && self.is_blank(k)) {
                 run.push(k);
                 continue;
             }
-            if !run.is_empty() {
-                let r = std::mem::take(&mut run);
-                let r = self.table_children(style, r);
-                out.push(self.anonymous(BoxKind::Table, style, Display::Table, r));
-            }
+            wrap(self, std::mem::take(&mut run), &mut out);
             out.push(k);
         }
-        if !run.is_empty() {
-            let r = self.table_children(style, run);
-            out.push(self.anonymous(BoxKind::Table, style, Display::Table, r));
-        }
+        wrap(self, run, &mut out);
         out
     }
 
@@ -1240,7 +1286,7 @@ fn replaced(n: NodeId, e: &Element) -> Option<Replaced> {
             };
             Some(Replaced::Canvas { key: format!("canvas:{}", n.0).into(), size: (side("width", 300.0), side("height", 150.0)) })
         }
-        "iframe" => Some(Replaced::Canvas { key: format!("canvas:{}", n.0).into(), size: (300.0, 150.0) }),
+        "iframe" => Some(Replaced::Frame { key: format!("canvas:{}", n.0).into() }),
         "video" => Some(Replaced::Video { key: format!("video:{}", n.0).into(), poster: e.attr("poster").unwrap_or("").into() }),
         "audio" if e.attr("controls").is_some() => Some(Replaced::Video { key: format!("video:{}", n.0).into(), poster: "".into() }),
         "embed" => Some(Replaced::Placeholder),

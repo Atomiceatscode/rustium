@@ -298,6 +298,20 @@ impl BoxTree {
 }
 
 impl Layouter<'_> {
+    /// Whether something in a cell is sized by the height of the cell.
+    fn fills_cell(&self, id: BoxId) -> bool {
+        self.tree.get(id).children.iter().any(|&k| {
+            let b = self.tree.get(k);
+            let has = |s: &Size| matches!(s, Size::Lp(l) if l.has_pct()) || matches!(s, Size::Stretch | Size::Calc(_));
+            match b.kind {
+                BoxKind::Text(_) => false,
+                BoxKind::Inline => self.fills_cell(k),
+                BoxKind::InlineContainer if b.node.is_none() => self.fills_cell(k),
+                _ => !b.style.is_out_of_flow() && (has(&b.style.height) || has(&b.style.min_height) || has(&b.style.max_height)),
+            }
+        })
+    }
+
     fn spacing(&self, id: BoxId) -> Spacing {
         let s = &self.style(id).text;
         let (x, y) = if s.border_collapse { (0.0, 0.0) } else { s.border_spacing };
@@ -322,7 +336,8 @@ impl Layouter<'_> {
             match &s.width {
                 Size::Lp(l) if l.has_pct() => col.pct = Some(l.resolve(1.0).max(0.0)),
                 Size::Lp(l) => {
-                    let w = border_box(l.resolve(0.0)).max(lo);
+                    let most = definite(&s.max_width, None).map_or(f32::INFINITY, border_box);
+                    let w = border_box(l.resolve(0.0)).min(most).max(lo);
                     col.fixed = Some(w);
                     col.max = w;
                 }
@@ -356,14 +371,17 @@ impl Layouter<'_> {
                 continue;
             }
             let s = self.style(c.id);
+            let most = definite(&s.max_width, None).unwrap_or(f32::INFINITY);
             for t in &mut cols[c.cols.clone()] {
                 match &s.width {
+                    Size::Lp(l) if l.has_pct() && fixed_layout => (t.pct, t.extra) = (Some(l.resolve(1.0)), 0.0),
                     Size::Lp(l) if l.has_pct() => t.pct = Some(t.pct.unwrap_or(0.0).max(l.resolve(1.0))),
                     // The first row does not matter where columns are sized.
-                    Size::Lp(l) if fixed_layout => t.fixed = Some(l.resolve(0.0)),
+                    Size::Lp(l) if fixed_layout => t.fixed = Some(l.resolve(0.0).min(most)),
                     Size::Lp(l) => {
-                        t.fixed = Some(t.fixed.unwrap_or(0.0).max(l.resolve(0.0)).max(t.min));
-                        t.max = t.max.max(l.resolve(0.0));
+                        let w = l.resolve(0.0).min(most);
+                        t.fixed = Some(t.fixed.unwrap_or(0.0).max(w).max(t.min));
+                        t.max = t.max.max(w);
                     }
                     _ => {}
                 }
@@ -425,7 +443,8 @@ impl Layouter<'_> {
         let sp = self.spacing(id);
         let cols = self.columns(id, &g, &sp);
         let gaps = if g.cols == 0 { 0.0 } else { sp.x * (g.cols + 1) as f32 };
-        let mut min: f32 = cols.iter().map(|c| c.min).sum();
+        let fixed = self.style(id).table_layout_fixed && self.style(id).width != Size::Auto;
+        let mut min: f32 = cols.iter().map(|c| if fixed && c.pct.is_none() { c.fixed.unwrap_or(0.0) } else { c.min }).sum();
         let mut max: f32 = cols.iter().map(|c| c.max).sum();
         // Percentage columns imply a width that makes the rest fit.
         let pct: f32 = cols.iter().filter_map(|c| c.pct).sum();
@@ -452,26 +471,51 @@ impl Layouter<'_> {
         let cw = (w - e.bp_h()).max(0.0);
         let gaps = if g.cols == 0 { 0.0 } else { sp.x * (g.cols + 1) as f32 };
         let fixed = self.style(id).table_layout_fixed && self.style(id).width != Size::Auto;
-        let widths = distribute_columns(&cols, cw - gaps, fixed);
+        let mut widths = distribute_columns(&cols, cw - gaps, fixed);
+        let full = widths.clone();
+        let full_width = |c: &Cell| full[c.col..c.col + c.cols].iter().sum::<f32>() + sp.x * (c.cols - 1) as f32;
+        // Columns that are taken out leave no gap, and the cells in them are
+        // as wide as before.
+        let gone = |l: &Self, id: BoxId| {
+            let s = &l.style(id).text;
+            s.collapsed && !s.visible
+        };
+        let mut gone_cols = vec![false; g.cols];
+        for c in g.columns.iter().filter(|c| gone(self, c.id)) {
+            gone_cols[c.cols.clone()].fill(true);
+        }
+        let mut gone_rows: Vec<bool> = g.rows.iter().map(|&r| gone(self, r)).collect();
+        for (k, r) in &g.groups {
+            if gone(self, *k) {
+                gone_rows[r.clone()].fill(true);
+            }
+        }
+        let mut narrower = 0.0;
+        for (w, _) in widths.iter_mut().zip(&gone_cols).filter(|(_, g)| **g) {
+            narrower += sp.x + std::mem::take(w);
+        }
+        let (w, cw) = (w - narrower, cw - narrower);
         let mut xs = Vec::with_capacity(g.cols);
         let mut x = 0.0;
-        for w in &widths {
-            x += sp.x;
-            xs.push(x);
-            x += w;
+        for (w, gone) in widths.iter().zip(&gone_cols) {
+            xs.push(x + sp.x);
+            x += if *gone { 0.0 } else { sp.x + w };
         }
-        let span_width = |c: &Cell| {
-            let last = c.col + c.cols - 1;
-            xs[last] + widths[last] - xs[c.col]
+        // The size over all lines that are left.
+        let over = |sizes: &[f32], gone: &[bool], gap: f32| {
+            let left = gone.iter().filter(|g| !**g).count();
+            sizes.iter().sum::<f32>() + gap * left.saturating_sub(1) as f32
         };
+        let span_width = |c: &Cell| over(&widths[c.col..c.col + c.cols], &gone_cols[c.col..c.col + c.cols], sp.x);
 
         // Row heights: `height` acts as a minimum on both rows and cells.
         let height_of = |s: &ComputedStyle| definite(&s.height, None).unwrap_or(0.0);
         let mut heights: Vec<f32> = g.rows.iter().map(|&r| height_of(self.style(r))).collect();
         let mut ascents = vec![0.0f32; g.rows.len()];
+        let height = h;
         let mut frags = Vec::with_capacity(g.cells.len());
         for c in &g.cells {
-            let cw = span_width(c);
+            let cw = full_width(c);
             let natural = Constraint { auto_height: true, ..Constraint::new(cw, None, Width::Exact(cw)) };
             let f = self.layout(c.id, natural);
             let s = self.style(c.id);
@@ -526,12 +570,16 @@ impl Layouter<'_> {
                 *h += if rows > 0.0 { (target - natural) * *h / rows } else { (target - natural) / n };
             }
         }
+        let mut shorter = 0.0;
+        for (h, _) in heights.iter_mut().zip(&gone_rows).filter(|(_, g)| **g) {
+            shorter += sp.y + std::mem::take(h);
+        }
+        let h = h.map(|h| h - shorter);
         let mut ys = Vec::with_capacity(g.rows.len());
         let mut y = 0.0;
-        for h in &heights {
-            y += sp.y;
-            ys.push(y);
-            y += h;
+        for (h, gone) in heights.iter().zip(&gone_rows) {
+            ys.push(y + sp.y);
+            y += if *gone { 0.0 } else { sp.y + h };
         }
         let mut out = Contents { height: if g.rows.is_empty() { 0.0 } else { y + sp.y }, ..Default::default() };
 
@@ -541,6 +589,18 @@ impl Layouter<'_> {
             _ => (0.0, cw),
         };
         let mut columns = Vec::new();
+        // Backgrounds of rows and columns are only behind cells.
+        let areas: Vec<[f32; 4]> = g.cells.iter().map(|c| {
+            let h = over(&heights[c.row..c.row + c.rows], &gone_rows[c.row..c.row + c.rows], sp.y);
+            [xs[c.col], ys[c.row], xs[c.col] + span_width(c), ys[c.row] + h]
+        }).collect();
+        let gappy = sp.x > 0.0 || sp.y > 0.0 || g.cells.iter().map(|c| c.rows * c.cols).sum::<usize>() < g.cols * g.rows.len();
+        let show = |f: &mut Fragment, among: &dyn Fn(&Cell) -> bool| {
+            if gappy && f.style.has_background() {
+                let cells = g.cells.iter().zip(&areas).filter(|(c, _)| among(c));
+                f.parts = Some(cells.map(|(_, a)| [a[0] - f.x, a[1] - f.y, a[2] - f.x, a[3] - f.y]).collect());
+            }
+        };
         let strip = |l: &Self, id: BoxId, rows: std::ops::Range<usize>| {
             if rows.is_empty() {
                 return None;
@@ -549,6 +609,7 @@ impl Layouter<'_> {
             let end = ys[rows.end - 1] + heights[rows.end - 1];
             let mut f = Fragment::of(b, right - left, end - ys[rows.start]);
             (f.x, f.y) = (left, ys[rows.start]);
+            show(&mut f, &|k| rows.contains(&k.row));
             Some(f)
         };
         if let (Some(top), Some(bottom), Some(last)) = (ys.first(), ys.last(), heights.last()) {
@@ -556,7 +617,12 @@ impl Layouter<'_> {
                 let b = self.tree.get(c.id);
                 let end = xs[c.cols.end - 1] + widths[c.cols.end - 1];
                 let mut f = Fragment::of(b, end - xs[c.cols.start], bottom + last - top);
+                if f.style.outline_width != 0.0 {
+                    // They have a background and nothing else.
+                    Rc::make_mut(&mut f.style).outline_width = 0.0;
+                }
                 (f.x, f.y) = (xs[c.cols.start], *top);
+                show(&mut f, &|k| c.cols.contains(&k.col));
                 columns.push(f);
             }
         }
@@ -569,8 +635,9 @@ impl Layouter<'_> {
         let mut loose = Vec::new();
 
         for (c, mut f) in g.cells.iter().zip(frags) {
-            let last = c.row + c.rows - 1;
-            let h = ys[last] + heights[last] - ys[c.row];
+            let (across, down) = (c.col..c.col + c.cols, c.row..c.row + c.rows);
+            let h = over(&heights[down.clone()], &gone_rows[down.clone()], sp.y);
+            let cut = gone_cols[across.clone()].contains(&true) || gone_rows[down.clone()].contains(&true);
             let turned = self.change(c.id).filter(|t| t.1.swap);
             if let Some((inner, t)) = turned {
                 // Now that its lines have a length, they are laid out for that,
@@ -588,7 +655,16 @@ impl Layouter<'_> {
                 f.children.iter_mut().for_each(|k| k.x += shift);
                 f.pending.iter_mut().for_each(|p| p.x += shift);
             }
-            let free = (h - f.h).max(0.0);
+            let mut content = f.h;
+            let sized = height.is_some() || [c.id, g.rows[c.row]].iter().any(|&b| definite(&self.style(b).height, None).is_some());
+            if turned.is_none() && !cut && sized && self.fills_cell(c.id) {
+                // Percentages are of the height that the cell got.
+                let cw = full_width(c);
+                f = self.layout(c.id, Constraint { height: Some(h), cbh: Some(h), ..Constraint::new(cw, None, Width::Exact(cw)) });
+                let e = self.edges(c.id, 0.0);
+                content = f.children.iter().filter(|k| !k.style.is_out_of_flow()).map(|k| k.y + k.h + k.margin[BOTTOM]).fold(e.bp(TOP), f32::max) + e.bp(BOTTOM);
+            }
+            let free = (h - content).max(0.0);
             let shift = match &self.style(c.id).vertical_align {
                 _ if turned.is_some() => 0.0,
                 VerticalAlign::Middle => free / 2.0,
@@ -606,6 +682,23 @@ impl Layouter<'_> {
             f.last_baseline = f.last_baseline.map(|b| b + shift);
             f.h = h;
             (f.x, f.y) = (xs[c.col], ys[c.row]);
+            if f.children.is_empty() && self.tree.get(id).collapsed.is_none() && self.style(c.id).raw("empty-cells").is_some_and(|v| v.iter().any(|t| t.is_ident("hide"))) {
+                Rc::make_mut(&mut f.style).text_mut().visible = false;
+            }
+            if cut {
+                // What is left of it shows the part of the cell that is there.
+                let before = across.clone().take_while(|&i| gone_cols[i]).map(|i| full[i] + sp.x).sum::<f32>();
+                f.children.iter_mut().for_each(|k| k.x -= before);
+                f.pending.iter_mut().for_each(|p| p.x -= before);
+                f.w = span_width(c);
+                let s = Rc::make_mut(&mut f.style);
+                (s.overflow_x, s.overflow_y) = (Overflow::Hidden, Overflow::Hidden);
+                if across.clone().all(|i| gone_cols[i]) || down.clone().all(|i| gone_rows[i]) {
+                    f.children.clear();
+                    f.pending.clear();
+                    (s.border_width, s.background) = ([0.0; 4], Default::default());
+                }
+            }
             if rows.get(c.row).is_some_and(&holds) {
                 rows[c.row].hold(f, cw);
             } else {
@@ -703,21 +796,36 @@ fn collapsed_fragments(t: &Collapsed, turn: Turn, xs: &[f32], ys: &[f32], out: &
         (f.x, f.y) = (x, y);
         out.push(f);
     };
-    // Horizontal lines reach over the vertical ones they meet.
-    let reach = |x: usize, y: usize| {
-        let meets = [y.checked_sub(1), Some(y).filter(|&y| y < t.rows)];
-        meets.into_iter().flatten().filter_map(|r| t.v(x, r)).map(|e| e.width).fold(0.0, f32::max) / 2.0
+    // Where lines meet, the one that would win against the others goes on.
+    // Gives whether that is a horizontal one, its edge, and half of the size.
+    let joint = |x: usize, y: usize| {
+        let v = [y.checked_sub(1), Some(y).filter(|&y| y < t.rows)].map(|r| t.v(x, r?));
+        let h = [x.checked_sub(1), Some(x).filter(|&x| x < t.cols)].map(|c| t.h(y, c?));
+        let mut best = None;
+        for e in [v[0], h[0], h[1], v[1]] {
+            if let Some(e) = e {
+                contend(&mut best, e);
+            }
+        }
+        let across = h.contains(&best) && (!v.contains(&best) || h[0] == best && h[0] == h[1]);
+        let half = |e: [Option<Edge>; 2]| e.iter().flatten().map(|e| e.width).fold(0.0, f32::max) / 2.0;
+        (across, best, [half(v), half(h)])
     };
     for y in 0..=t.rows {
         let mut c = 0;
         while c < t.cols {
             let start = c;
             let e = t.h(y, c);
-            while c < t.cols && t.h(y, c) == e {
+            c += 1;
+            while c < t.cols && t.h(y, c) == e && joint(c, y).1 == e {
                 c += 1;
             }
             if let Some(e) = e {
-                let (a, b) = (xs[start] - reach(start, y), xs[c] + reach(c, y));
+                let reach = |x: usize| {
+                    let (across, best, [half, _]) = joint(x, y);
+                    if across && best == Some(e) { half } else { -half }
+                };
+                let (a, b) = (xs[start] - reach(start), xs[c] + reach(c));
                 line(e, a, ys[y] - e.width / 2.0, b - a, e.width, TOP);
             }
         }
@@ -727,11 +835,17 @@ fn collapsed_fragments(t: &Collapsed, turn: Turn, xs: &[f32], ys: &[f32], out: &
         while r < t.rows {
             let start = r;
             let e = t.v(x, r);
-            while r < t.rows && t.v(x, r) == e {
+            r += 1;
+            while r < t.rows && t.v(x, r) == e && joint(x, r).1 == e && !joint(x, r).0 {
                 r += 1;
             }
             if let Some(e) = e {
-                line(e, xs[x] - e.width / 2.0, ys[start], e.width, ys[r] - ys[start], LEFT);
+                let reach = |y: usize| {
+                    let (across, best, [_, half]) = joint(x, y);
+                    if !across && best == Some(e) { half } else { -half }
+                };
+                let (a, b) = (ys[start] - reach(start), ys[r] + reach(r));
+                line(e, xs[x] - e.width / 2.0, a, e.width, b - a, LEFT);
             }
         }
     }

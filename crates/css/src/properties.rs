@@ -657,7 +657,11 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
             };
             set!(s.opacity, v.clamp(0.0, 1.0))
         }
-        "visibility" => set!(s.text_mut().visible, c.ident()? == "visible"),
+        "visibility" => {
+            let v = c.ident()?;
+            let v = (v.eq_ignore_ascii_case("visible"), v.eq_ignore_ascii_case("collapse"));
+            set!((s.text_mut().visible, s.text_mut().collapsed), v)
+        }
         "cursor" => {
             // Custom cursor images fall through to the final keyword.
             let kw = value.iter().rev().find_map(|t| if let Token::Ident(i) = t { Some(i) } else { None })?;
@@ -949,6 +953,8 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
         "text-align" => {
             let kw = c.ident()?;
             let v = match kw.as_str() {
+                // There is nothing around the root.
+                "match-parent" if ctx.element.is_some_and(|(doc, n)| doc.document_element() == Some(n)) => TextAlign::Start,
                 "match-parent" => match (ctx.parent.text.text_align, ctx.parent.text.rtl) {
                     (TextAlign::Start, false) | (TextAlign::End, true) => TextAlign::Left,
                     (TextAlign::Start, true) | (TextAlign::End, false) => TextAlign::Right,
@@ -1039,8 +1045,11 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
             Some(())
         }
         "tab-size" => {
-            let v = c.number()?;
-            set!(s.text_mut().tab_size, v.max(0.0))
+            let v = match c.number() {
+                Some(n) => (n, false),
+                None => (c.lp().filter(|l| !l.has_pct())?.resolve(0.0), true),
+            };
+            set!(s.text_mut().tab_size, (v.0.max(0.0), v.1))
         }
         "direction" => {
             let v = c.ident()? == "rtl";

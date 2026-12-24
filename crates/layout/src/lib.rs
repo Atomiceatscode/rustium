@@ -83,6 +83,9 @@ pub struct Fragment {
     pub order: u32,
     /// How far a sticky box has been moved from its place.
     pub stuck: (f32, f32),
+    /// The only parts that show the background, for rows and columns: the
+    /// borders of the cells in it.
+    pub parts: Option<Rc<[[f32; 4]]>>,
     /// Not shown at all, for `position-visibility`.
     pub hidden: bool,
     /// Padding resolved to pixels, for painting replaced content.
@@ -457,6 +460,7 @@ impl Fragment {
             hidden: false,
             order: 0,
             stuck: (0.0, 0.0),
+            parts: None,
             padding: [0.0; 4],
             margin: [0.0; 4],
             bars: [0.0; 2],
@@ -797,7 +801,10 @@ impl<'a> Layouter<'a> {
                 let cw = (w - e.bp_h()).max(0.0);
                 let ch = h.map(|h| (h - e.bp_v()).max(0.0));
                 match b.kind {
-                    BoxKind::Table => self.layout_table(id, w, h, &c, &e),
+                    BoxKind::Table => {
+                        let least = height_of(&b.style, &b.style.min_height, c.cbh, &e, None).filter(|&h| h > e.bp_v());
+                        self.layout_table(id, w, h.or(least), &c, &e)
+                    }
                     BoxKind::Flex => {
                         let k = self.flex_contents(id, cw, ch, &c, &e);
                         self.finish(id, w, h, k, &c, &e)
@@ -958,7 +965,7 @@ impl<'a> Layouter<'a> {
             }
         };
         if b.marker.is_some() {
-            self.add_marker(id, &mut c, w - e.bp_h());
+            self.add_marker(id, &mut c, w - e.bp_h(), e);
         }
         let mut dy = e.bp(TOP);
         if b.center_content {
@@ -1139,7 +1146,7 @@ impl<'a> Layouter<'a> {
                     a + e.margin[m[0]]
                         + match auto {
                             // What is too wide sticks out at the end.
-                            [true, _] | [_, true] if free < 0.0 && m[0] == LEFT => if rtl { free } else { 0.0 },
+                            [true, true] if free < 0.0 && m[0] == LEFT => if rtl { free } else { 0.0 },
                             [true, true] => free / 2.0,
                             [true, false] => free,
                             [false, true] => 0.0,
@@ -1193,7 +1200,7 @@ impl<'a> Layouter<'a> {
                 None => (None, false),
             },
             // The default object size, for content without a natural one.
-            Replaced::Svg { view: None } | Replaced::Placeholder => (Some((300.0, 150.0)), true),
+            Replaced::Svg { view: None } | Replaced::Placeholder | Replaced::Frame { .. } => (Some((300.0, 150.0)), true),
             Replaced::Svg { .. } => (None, true),
             Replaced::Canvas { size, .. } => (Some(*size), true),
             Replaced::Video { key, poster } => {
@@ -1452,6 +1459,7 @@ impl<'a> Layouter<'a> {
         }
         let ratio = match r {
             Replaced::Svg { view } => view.map(|v| self.tree.get(id).frame.size(v)).map(|v| v.0 / v.1),
+            Replaced::Frame { .. } => None,
             _ => natural.filter(|n| n.1 > 0.0).map(|n| n.0 / n.1),
         };
         match (definite(&s.height, None), if s.aspect_auto { ratio.or(s.aspect_ratio) } else { s.aspect_ratio.or(ratio) }) {

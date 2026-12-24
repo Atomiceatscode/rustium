@@ -1159,7 +1159,11 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
         "text-indent" => text!(text_indent),
         "letter-spacing" => text!(letter_spacing),
         "word-spacing" => text!(word_spacing),
-        "tab-size" => text!(tab_size),
+        "tab-size" if a.text.tab_size.1 != b.text.tab_size.1 => false,
+        "tab-size" => {
+            out.text_mut().tab_size.0 = (a.text.tab_size.0 * x + b.text.tab_size.0 * y).max(0.0);
+            true
+        }
         "border-spacing" => text!(border_spacing),
         "stroke-width" => text!(stroke_width),
         "fill-opacity" | "stroke-opacity" => {

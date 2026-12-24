@@ -24,6 +24,8 @@ pub(crate) struct Segment {
     level: u8,
     /// The level of the paragraph it is in.
     base: u8,
+    /// It is a tab, whose width depends on where it is.
+    tab: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -66,12 +68,9 @@ struct Flattener {
     items: Vec<Flat>,
     /// Where in the text each item is.
     places: Vec<usize>,
-    /// Where spaces stand for tabs.
-    tabs: Vec<std::ops::Range<usize>>,
     /// What starts the directions of text that are in effect, by element.
     within: Vec<&'static str>,
     after_space: bool,
-    column: usize,
 }
 
 fn wraps(s: &ComputedStyle) -> bool {
@@ -168,7 +167,6 @@ impl Flattener {
                     self.item(Flat::Atomic(c));
                     self.text.push('\u{fffc}');
                     self.after_space = false;
-                    self.column += 1;
                 }
             }
         }
@@ -180,7 +178,6 @@ impl Flattener {
         // Directions end with a paragraph, and start again in the next.
         self.text.extend(self.within.iter().copied());
         self.after_space = true;
-        self.column = 0;
     }
 
     fn add_text(&mut self, id: BoxId, text: &str, s: &ComputedStyle, first: u32) {
@@ -205,21 +202,10 @@ impl Flattener {
                 }
                 c if is_collapsible(c) => {
                     if preserve {
-                        let stop = (s.text.tab_size as usize).min(100);
-                        let n = match (c, stop) {
-                            ('\t', 0) => 0,
-                            ('\t', _) => stop - self.column % stop,
-                            _ => 1,
-                        };
-                        self.text.extend(std::iter::repeat_n(' ', n));
-                        if c == '\t' {
-                            self.tabs.push(self.text.len() - n..self.text.len());
-                        }
-                        self.column += n;
+                        self.text.push(if c == '\t' { c } else { ' ' });
                         self.after_space = false;
                     } else if !self.after_space {
                         self.text.push(' ');
-                        self.column += 1;
                         self.after_space = true;
                     }
                     self.origin.resize(self.text.len(), here);
@@ -244,7 +230,6 @@ impl Flattener {
             self.origin.resize(self.text.len(), here);
             word_start = !c.is_alphanumeric() && c != '\'' && c != '\u{2019}';
             self.after_space = false;
-            self.column += 1;
         }
         if self.text.len() > start {
             self.item(Flat::Text(id, start, self.text.len()));
@@ -341,10 +326,8 @@ impl Layouter<'_> {
             origin: Vec::new(),
             items: Vec::new(),
             places: Vec::new(),
-            tabs: Vec::new(),
             within: Vec::new(),
             after_space: true,
-            column: 0,
         };
         if matches!(b.style.unicode_bidi, UnicodeBidi::Override | UnicodeBidi::IsolateOverride) {
             let start = if b.style.text.rtl { "\u{202e}" } else { "\u{202d}" };
@@ -365,16 +348,17 @@ impl Layouter<'_> {
         let rtl = (b.style.unicode_bidi != UnicodeBidi::Plaintext).then_some(b.style.text.rtl);
         let levels = if b.style.text.is_upright() {
             None
-        } else if f.tabs.is_empty() {
-            bidi::levels(&f.text, rtl)
         } else {
-            let mut text = f.text.clone();
-            f.tabs.iter().for_each(|t| text.replace_range(t.clone(), &"\t".repeat(t.len())));
-            bidi::levels(&text, rtl)
+            bidi::levels(&f.text, rtl)
         };
 
         let mut allowed = vec![false; f.text.len() + 1];
-        break_opportunities(&f.text, &mut allowed);
+        if f.text.contains('\t') {
+            // Lines end after tabs as they do after spaces.
+            break_opportunities(&f.text.replace('\t', " "), &mut allowed);
+        } else {
+            break_opportunities(&f.text, &mut allowed);
+        }
         for item in &f.items {
             if let Flat::Text(c, start, end) = *item {
                 word_break(&f.text, start, end, tree.get(c).style.text.word_break, &mut allowed);
@@ -385,7 +369,7 @@ impl Layouter<'_> {
         // The last piece of text and its final character, while the next one
         // can still be kerned against it.
         let mut previous: Option<(usize, BoxId, char)> = None;
-        let plain = |kind| Segment { kind, width: 0.0, space: 0.0, spaces: 0, breakable: false, hyphen: 0.0, level: 0, base: 0 };
+        let plain = |kind| Segment { kind, width: 0.0, space: 0.0, spaces: 0, breakable: false, hyphen: 0.0, level: 0, base: 0, tab: false };
         // The inline boxes around the current item.
         let mut around = vec![id];
         for (index, item) in f.items.iter().enumerate() {
@@ -462,7 +446,9 @@ impl Layouter<'_> {
                     let mut from = start;
                     for at in start + 1..=end {
                         let turns = levels.as_ref().is_some_and(|(l, _)| at != end && l[at] != l[at - 1]);
-                        if at != end && !allowed[at] && !turns {
+                        let bytes = f.text.as_bytes();
+                        let tab = at != end && bytes[at] == b'\t' || bytes[at - 1] == b'\t';
+                        if at != end && !allowed[at] && !turns && !tab {
                             continue;
                         }
                         let level = levels.as_ref().map_or(0, |(l, _)| l[from]);
@@ -470,7 +456,8 @@ impl Layouter<'_> {
                         let piece = &f.text[from..at];
                         let origin = &f.origin[from.min(f.origin.len())..];
                         from = at;
-                        let word = piece.trim_end_matches(' ');
+                        // Spaces that stay have their place in lines that never wrap.
+                        let word = if wrap || !preserves_space(s) { piece.trim_end_matches(' ') } else { piece };
                         // `<wbr>` works even where wrapping is off.
                         let breakable = if at != end { wrap && allowed[at] } else { end_wraps || piece == "\u{200b}" };
                         let hyphen = if breakable && piece.ends_with('\u{ad}') {
@@ -479,7 +466,15 @@ impl Layouter<'_> {
                             0.0
                         };
                         let spaces = (piece.len() - word.len()) as u32;
-                        let (mut shaped, space) = self.shape_piece(piece, word.len(), &s.text, to);
+                        let tab = piece == "\t";
+                        let (mut shaped, mut space) = if tab { (self.fonts.shape(" ", &s.text), 0.0) } else { self.shape_piece(piece, word.len(), &s.text, to) };
+                        if tab {
+                            // It gets its size when the line does.
+                            shaped.width = self.tab_stop(s);
+                            if wrap {
+                                space = std::mem::take(&mut shaped.width);
+                            }
+                        }
                         for g in &mut shaped.glyphs {
                             g.at = origin.get(g.at as usize).copied().unwrap_or(0);
                         }
@@ -497,6 +492,7 @@ impl Layouter<'_> {
                             hyphen,
                             level,
                             base,
+                            tab,
                             kind: Kind::Text(c, Rc::new(shaped)),
                         });
                     }
@@ -529,6 +525,34 @@ impl Layouter<'_> {
             let ascent = if at.central { (m.ascent + m.descent) / 2.0 } else { m.ascent };
             let above = ascent + ((lh - m.ascent - m.descent) / 2.0).floor();
             groups[at.group].include(at.baseline - above, at.baseline - above + lh);
+        }
+    }
+
+    /// The distance between tab stops.
+    fn tab_stop(&mut self, s: &ComputedStyle) -> f32 {
+        let (n, is_length) = s.text.tab_size;
+        if is_length { n } else { n * self.fonts.shape(" ", &s.text).width }
+    }
+
+    /// Makes a tab reach to the next stop when it is `x` from where the
+    /// content of its block starts.
+    fn size_tab(&mut self, seg: &mut Segment, x: f32) {
+        let Kind::Text(b, t) = &mut seg.kind else { return };
+        let s = &self.tree.get(*b).style;
+        let stop = self.tab_stop(s);
+        let mut w = 0.0;
+        if stop > 0.0 {
+            w = ((x + 0.01) / stop).floor() * stop + stop - x;
+            // Stops that are too close are passed over.
+            if w < self.fonts.shape("0", &s.text).width / 2.0 {
+                w += stop;
+            }
+        }
+        if wraps(s) {
+            seg.space = w;
+        } else {
+            Rc::make_mut(t).width = w;
+            seg.width = w;
         }
     }
 
@@ -591,6 +615,13 @@ impl Layouter<'_> {
         let mut hanging = 0.0;
         let mut run_hangs = false;
         for s in segs.iter() {
+            let mut sized;
+            let mut s = s;
+            if s.tab {
+                sized = s.clone();
+                self.size_tab(&mut sized, line + hanging);
+                s = &sized;
+            }
             if !matches!(s.kind, Kind::Text(..)) {
                 (run, line) = (unit_up(run), unit_up(line));
             }
@@ -678,6 +709,10 @@ impl Layouter<'_> {
         let measure = if style.text.wrap_style == rustium_css::style::WrapStyle::Balance { self.balanced_width(&segs, cw - indent, flow) } else { f32::INFINITY };
         while pos < segs.len() && self.clamp != Some(0) {
             let mut deferred = Vec::new();
+            // The state before each of the floats that follow something on this
+            // line, and the first float that has to come after the line.
+            let mut before_floats: Vec<(usize, crate::block::Floats, usize, usize)> = Vec::new();
+            let mut held = usize::MAX;
             let mut content = false;
             let mut forced = false;
             let mut last_break: Option<usize> = None;
@@ -685,8 +720,14 @@ impl Layouter<'_> {
             let (before, after) = open.iter().map(|&b| self.repeated_edges(b, cw)).fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
             let (mut x, mut room) = (indent + before, after);
             let mut i = pos;
-            let mut band = flow.floats.band(flow.y + y, strut, flow.x, flow.x + cw);
+            // How tall the line has become so far, about.
+            let mut tall = strut;
+            let mut band = flow.floats.band(flow.y + y, tall, flow.x, flow.x + cw);
             let end = loop {
+                if segs.get(i).is_some_and(|s| s.tab) {
+                    let at = band.0 - flow.x + x;
+                    self.size_tab(&mut Rc::make_mut(&mut segs)[i], at);
+                }
                 let Some(s) = segs.get(i) else { break i };
                 match s.kind {
                     Kind::Open(b) => {
@@ -710,16 +751,22 @@ impl Layouter<'_> {
                     }
                     Kind::Abs(_) => {}
                     Kind::Float(b) => {
+                        if last_break == Some(i) {
+                            last_break = Some(i + 1);
+                        }
                         if i >= placed_floats {
                             placed_floats = i + 1;
                             let w = self.intrinsic_float_width(b, cw);
                             let hanging = segs[pos..i].iter().rev().find(|s| matches!(s.kind, Kind::Text(..) | Kind::Atomic(_))).map_or(0.0, |s| s.space);
-                            if content && x - hanging + w > band.1 - band.0 {
-                                deferred.push(b);
+                            if content && (x - hanging + w > band.1 - band.0 || !deferred.is_empty() || i >= held) {
+                                deferred.push((i, b));
                             } else {
+                                if content {
+                                    before_floats.push((i, flow.floats.clone(), out.children.len(), out.pending.len()));
+                                }
                                 let f = self.layout_float(b, cw, ch, flow, y);
                                 out.push(f, cw, ch);
-                                band = flow.floats.band(flow.y + y, strut, flow.x, flow.x + cw);
+                                band = flow.floats.band(flow.y + y, tall, flow.x, flow.x + cw);
                             }
                         }
                     }
@@ -736,15 +783,30 @@ impl Layouter<'_> {
                             _ => s.width,
                         };
                         let avail = (band.1 - band.0).min(measure);
-                        if x + w + room > avail + 0.01 {
+                        // More tabs hang along with what already does.
+                        if x + w + room > avail + 0.01 && !(s.tab && w == 0.0 && content) {
                             if let Some(b) = last_break {
                                 break b;
+                            }
+                            if !before_floats.is_empty() {
+                                // The floats inside of what cannot be broken come after it.
+                                let (at, floats, children, pending) = before_floats.swap_remove(0);
+                                before_floats.clear();
+                                *flow.floats = floats;
+                                out.children.truncate(children);
+                                out.pending.truncate(pending);
+                                (held, placed_floats, tall) = (at, at, strut);
+                                band = flow.floats.band(flow.y + y, tall, flow.x, flow.x + cw);
+                                (x, room, i, content) = (indent + before, after, pos, false);
+                                deferred.clear();
+                                continue;
                             }
                             if band.1 - band.0 < cw {
                                 // Move down past the floats that narrow the line.
                                 if let Some(n) = flow.floats.next_edge(flow.y + y) {
                                     y = n - flow.y;
-                                    band = flow.floats.band(flow.y + y, strut, flow.x, flow.x + cw);
+                                    tall = strut;
+                                    band = flow.floats.band(flow.y + y, tall, flow.x, flow.x + cw);
                                     (x, room, i, content) = (indent + before, after, pos, false);
                                     continue;
                                 }
@@ -784,6 +846,23 @@ impl Layouter<'_> {
                                 }
                             }
                         }
+                        if flow.floats.next_edge(flow.y + y).is_some() {
+                            let h = match &s.kind {
+                                Kind::Atomic(b) => atoms[&i].h + self.edges(*b, cw).margin_v(),
+                                Kind::Text(b, _) => self.line_height(self.style(*b)),
+                                _ => 0.0,
+                            };
+                            if h > tall {
+                                tall = h;
+                                let narrower = flow.floats.band(flow.y + y, tall, flow.x, flow.x + cw);
+                                if narrower != band {
+                                    // There are floats next to the lower part of it.
+                                    band = narrower;
+                                    (x, room, i, content, last_break) = (indent + before, after, pos, false, None);
+                                    continue;
+                                }
+                            }
+                        }
                         x += w + s.space;
                         content = true;
                         if s.breakable && (s.hyphen == 0.0 || x + s.hyphen <= band.1 - band.0 || last_break.is_none()) {
@@ -795,8 +874,21 @@ impl Layouter<'_> {
             };
             // Always make progress, even if nothing fits.
             let mut end = end.max(pos + 1);
+            // Floats after the break belong to the next line.
+            if let Some((at, floats, children, pending)) = before_floats.into_iter().find(|f| f.0 >= end) {
+                *flow.floats = floats;
+                out.children.truncate(children);
+                out.pending.truncate(pending);
+                placed_floats = at;
+                deferred.clear();
+                band = flow.floats.band(flow.y + y, tall, flow.x, flow.x + cw);
+            }
             if first.is_some() && end + 1 == segs.len() {
                 end += 1;
+            }
+            if let Some(n) = deferred.iter().position(|f| f.0 >= end) {
+                placed_floats = deferred[n].0;
+                deferred.truncate(n);
             }
             let last = end == segs.len();
             let clamped = self.clamp == Some(1) && !last;
@@ -822,7 +914,7 @@ impl Layouter<'_> {
                 indent = 0.0;
                 self.clamp = self.clamp.map(|n| n - 1);
             }
-            for b in deferred {
+            for (_, b) in deferred {
                 let f = self.layout_float(b, cw, ch, flow, y);
                 out.push(f, cw, ch);
             }
@@ -1232,10 +1324,23 @@ impl Layouter<'_> {
         // What does not fit goes over the end.
         let past = if rtl { free.min(0.0) } else { 0.0 };
         x += past;
-        match style.text.text_align {
+        let mut align = style.text.text_align;
+        if !space.justify {
+            align = match style.raw("text-align-last").and_then(|v| v.first()) {
+                Some(t) if t.is_ident("start") => TextAlign::Start,
+                Some(t) if t.is_ident("end") => TextAlign::End,
+                Some(t) if t.is_ident("center") => TextAlign::Center,
+                Some(t) if t.is_ident("justify") => TextAlign::Justify,
+                Some(t) if t.is_ident("left") => TextAlign::Left,
+                Some(t) if t.is_ident("right") => TextAlign::Right,
+                _ if align == TextAlign::Justify => TextAlign::Start,
+                _ => align,
+            };
+        }
+        match align {
             TextAlign::Center | TextAlign::BlockCenter => x += unit(free.max(0.0) / 2.0),
             TextAlign::Right | TextAlign::BlockRight => x += free.max(0.0),
-            TextAlign::Justify if space.justify && gaps > 0 => gap_extra = free.max(0.0) / gaps as f32,
+            TextAlign::Justify if gaps > 0 && !style.raw("text-justify").is_some_and(|v| v.iter().any(|t| t.is_ident("none"))) => gap_extra = free.max(0.0) / gaps as f32,
             TextAlign::End if !rtl => x += free.max(0.0),
             TextAlign::Start | TextAlign::Justify if rtl => x += free.max(0.0),
             _ => {}
@@ -1377,7 +1482,14 @@ impl Layouter<'_> {
                 Kind::Abs(b) => {
                     let inline = self.style(*b).static_inline;
                     // Block-level boxes would have started below this line.
-                    let p = if inline || height == 0.0 {
+                    let begins = !line[..i].iter().any(|s| match s.kind {
+                        Kind::Text(..) | Kind::Atomic(_) | Kind::Ruby(_) => true,
+                        Kind::Open(b) => self.edges(b, cw).bp(LEFT) != 0.0,
+                        _ => false,
+                    });
+                    let p = if !inline && begins {
+                        Pending::at_start(*b, cw, y, rtl)
+                    } else if inline || height == 0.0 {
                         Pending { x, ..Pending::at_start(*b, cw, y, s.level % 2 == 1) }
                     } else {
                         Pending::at_start(*b, cw, y + height, rtl)
