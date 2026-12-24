@@ -343,6 +343,10 @@ impl Builder<'_> {
             // It is about all text right in the element.
             s.unicode_bidi = parent.unicode_bidi;
         }
+        if parent.clips() && matches!(kind, BoxKind::BlockContainer | BoxKind::InlineContainer) && display == Display::Block {
+            // This is about all lines right in the element, too.
+            s.text_overflow = parent.text_overflow.clone();
+        }
         let collapse = kind == BoxKind::Table && s.text.border_collapse;
         let id = self.tree.push(node(kind, Rc::new(s), None, kids));
         if collapse {

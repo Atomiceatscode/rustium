@@ -47,8 +47,8 @@ enum Kind {
     /// Around some text with an annotation, whose box it is.
     Ruby(BoxId),
     RubyEnd(BoxId, Rc<Fragment>),
-    /// A forced break.
-    Break,
+    /// A forced break, and its box if it has one.
+    Break(Option<BoxId>),
 }
 
 #[derive(Clone)]
@@ -62,7 +62,7 @@ enum Flat {
     Atomic(BoxId),
     Float(BoxId),
     Abs(BoxId),
-    Break,
+    Break(Option<BoxId>),
 }
 
 /// Collects the text of a whole inline formatting context, so that white
@@ -152,7 +152,7 @@ impl Flattener {
             let b = tree.get(c);
             match &b.kind {
                 BoxKind::Text(t) => self.add_text(c, t, &b.style, b.start),
-                BoxKind::LineBreak => self.add_break(),
+                BoxKind::LineBreak => self.add_break(Some(c)),
                 _ if b.style.is_out_of_flow() => self.item(Flat::Abs(c)),
                 _ if b.style.is_floating() => self.item(Flat::Float(c)),
                 BoxKind::Inline => {
@@ -178,9 +178,9 @@ impl Flattener {
         }
     }
 
-    fn add_break(&mut self) {
+    fn add_break(&mut self, id: Option<BoxId>) {
         self.text.push('\n');
-        self.item(Flat::Break);
+        self.item(Flat::Break(id));
         // Directions end with a paragraph, and start again in the next.
         self.text.extend(self.within.iter().copied());
         self.after_space = true;
@@ -203,7 +203,7 @@ impl Flattener {
                     if self.text.len() > start {
                         self.item(Flat::Text(id, start, self.text.len()));
                     }
-                    self.add_break();
+                    self.add_break(None);
                     start = self.text.len();
                     in_word = false;
                     continue;
@@ -453,7 +453,7 @@ impl Layouter<'_> {
             let base = levels.as_ref().map_or(0, |l| l.1[place]);
             let level = levels.as_ref().map_or(0, |(all, bases)| match item {
                 Flat::Atomic(_) => all[place],
-                Flat::Marker(..) | Flat::Break => base,
+                Flat::Marker(..) | Flat::Break(_) => base,
                 _ if place == 0 || place >= all.len() || bases[place - 1] != base || f.text.as_bytes()[place - 1] == b'\n' => base,
                 _ => all[place - 1].min(all[place]),
             });
@@ -468,7 +468,7 @@ impl Layouter<'_> {
                     self.close_ruby(c, end, &mut out);
                 }
                 Flat::Abs(c) => out.push(plain(Kind::Abs(c))),
-                Flat::Break => out.push(plain(Kind::Break)),
+                Flat::Break(c) => out.push(plain(Kind::Break(c))),
                 Flat::Marker(m, s) => {
                     let width = self.shape_metrics(s, &m.style).advance;
                     out.push(Segment { width, ..plain(Kind::Marker(m, s)) });
@@ -756,7 +756,7 @@ impl Layouter<'_> {
                     continue;
                 }
                 Kind::Abs(_) => continue,
-                Kind::Break => {
+                Kind::Break(_) => {
                     max = max.max(line + floats + if kept { hanging } else { 0.0 });
                     (run, line, floats, hanging) = (0.0, 0.0, 0.0, 0.0);
                     continue;
@@ -845,7 +845,7 @@ impl Layouter<'_> {
                             last_break = Some(i + 1);
                         }
                     }
-                    Kind::Break => {
+                    Kind::Break(_) => {
                         forced = true;
                         // Elements that end here do not continue below.
                         let closes = segs[i + 1..].iter().take_while(|s| matches!(s.kind, Kind::Close(_))).count();
@@ -1068,7 +1068,7 @@ impl Layouter<'_> {
     /// being more of them, for `text-wrap: balance`.
     fn balanced_inset(&mut self, segs: &[Segment], indent: f32, strut: f32, (cw, y): (f32, f32), flow: &Flow) -> f32 {
         const MAX_LINES: usize = 6;
-        if !segs.iter().all(|s| !matches!(s.kind, Kind::Float(_) | Kind::Atomic(_) | Kind::Break)) {
+        if !segs.iter().all(|s| !matches!(s.kind, Kind::Float(_) | Kind::Atomic(_) | Kind::Break(_))) {
             return 0.0;
         }
         let rooms: Vec<f32> = (0..=MAX_LINES)
@@ -1351,7 +1351,7 @@ impl Layouter<'_> {
                     inked.push((here.0, here.1, here.1 + h));
                     notes.iter_mut().for_each(|n| (n.1, n.2) = (n.1.min(here.1), n.2.max(here.1 + h)));
                 }
-                Kind::Break => {
+                Kind::Break(_) => {
                     // In quirks mode a break is only as tall as text on lines
                     // that have nothing else.
                     if !self.quirks || empty || last.is_none() {
@@ -1455,7 +1455,7 @@ impl Layouter<'_> {
                         break;
                     }
                 }
-                Kind::Open(_) | Kind::Close(_) | Kind::Abs(_) | Kind::Float(_) | Kind::Break => {}
+                Kind::Open(_) | Kind::Close(_) | Kind::Abs(_) | Kind::Float(_) | Kind::Break(_) => {}
                 _ => break,
             }
         }
@@ -1496,12 +1496,9 @@ impl Layouter<'_> {
             _ => {}
         }
         x -= if rtl { hanging } else { 0.0 };
-        let overflows = style.text_overflow_ellipsis && style.clips() && free < -0.05;
-        let ellipsis = (space.clamped || overflows).then(|| {
-            let dots = self.fonts.shape("\u{2026}", &style.text);
-            (if rtl { space.x + dots.width } else { space.x + space.width - dots.width }, dots)
-        });
-        let (mut truncated, mut dotted) = (false, false);
+        let marked = style.text_overflow != TextOverflow::Clip && (style.clips() || self.tree.get(id).node.is_none());
+        let cut = space.clamped || marked && free < -0.05;
+        self.cutting = cut;
         // Where the text of annotations begins.
         let mut begun: Vec<(BoxId, f32)> = Vec::new();
 
@@ -1547,46 +1544,23 @@ impl Layouter<'_> {
                     if !matches!(line.get(i + 1), Some(Segment { kind: Kind::Text(next, _), .. }) if next == b) {
                         w = unit_up(x + w) - x;
                     }
-                    if !truncated {
+                    let to_left = s.level % 2 == 1;
+                    if to_left && trailing != 0.0 {
                         let mut shaped = shaped.clone();
-                        let mut width = w;
-                        let to_left = s.level % 2 == 1;
-                        if to_left && trailing != 0.0 {
-                            Rc::make_mut(&mut shaped).glyphs.iter_mut().for_each(|g| g.x += trailing);
-                        }
-                        if let Some((limit, dots)) = &ellipsis {
-                            if rtl {
-                                // The line goes on past the left side.
-                                if x + w <= *limit && !space.clamped {
-                                    x += w;
-                                    continue;
-                                }
-                                if !dotted {
-                                    dotted = true;
-                                    let t = Rc::make_mut(&mut shaped);
-                                    t.glyphs.retain(|g| x + g.x >= *limit);
-                                    let from = t.glyphs.first().map_or(w, |g| g.x) - dots.width;
-                                    t.glyphs.splice(0..0, dots.glyphs.iter().map(|g| Glyph { x: g.x + from, ..*g }));
-                                }
-                            } else if x + s.width > *limit {
-                                truncated = true;
-                                let t = Rc::make_mut(&mut shaped);
-                                let ends: Vec<f32> =
-                                    t.glyphs.iter().skip(1).map(|g| g.x).chain([t.width]).collect();
-                                let keep = ends.iter().take_while(|&&e| x + e <= *limit).count();
-                                width = if keep == 0 { 0.0 } else { ends[keep - 1] };
-                                t.glyphs.truncate(keep);
-                                t.glyphs.extend(dots.glyphs.iter().map(|g| Glyph { x: g.x + width, ..*g }));
-                                width += dots.width;
-                            } else if space.clamped && Some(i) == last {
-                                let t = Rc::make_mut(&mut shaped);
-                                t.glyphs.extend(dots.glyphs.iter().map(|g| Glyph { x: g.x + s.width, ..*g }));
-                                width = s.width + dots.width;
-                            }
-                        }
-                        self.push_text(*b, &shaped, to_left, x, v, width, &mut stack, out);
+                        Rc::make_mut(&mut shaped).glyphs.iter_mut().for_each(|g| g.x += trailing);
+                        self.push_text(*b, &shaped, to_left, x, v, w, &mut stack, out);
+                    } else {
+                        self.push_text(*b, shaped, to_left, x, v, w, &mut stack, out);
                     }
                     x += w;
+                }
+                Kind::Break(Some(b)) => {
+                    let m = self.line_metrics(&self.style(*b).text);
+                    let mut f = Fragment::of(self.tree.get(*b), 0.0, if empty { 0.0 } else { m.ascent + m.descent });
+                    let line = stack.last().map_or(self.line_baseline, |o| o.baseline);
+                    (f.x, f.y) = (x, if empty { y } else { line - m.ascent });
+                    f.kind = FragmentKind::Inline { left: false, right: false, beside: [0.0; 2] };
+                    attach(f, &mut stack, out, cw, ch);
                 }
                 Kind::Ruby(b) | Kind::RubyEnd(b, _) => {
                     // From right to left the end comes first.
@@ -1624,9 +1598,7 @@ impl Layouter<'_> {
                         f.x = x + e.margin[LEFT];
                         f.y = v + e.margin[root.over];
                         x += f.w + e.margin_h();
-                        if !truncated {
-                            attach(f, &mut stack, out, cw, ch);
-                        }
+                        attach(f, &mut stack, out, cw, ch);
                     }
                 }
                 Kind::Abs(b) => {
@@ -1664,6 +1636,10 @@ impl Layouter<'_> {
                 _ => {}
             }
         }
+        self.cutting = false;
+        if cut {
+            self.mark_cut(id, &mut out.children, placed, (space.x, space.x + space.width), space.clamped);
+        }
         let mut baseline = y - line_top;
         if root.over == BOTTOM {
             baseline = 2.0 * y + height - baseline;
@@ -1674,6 +1650,35 @@ impl Layouter<'_> {
             out.last_baseline = Some(baseline);
         }
         (height + shift, after)
+    }
+
+    /// Hides what does not fit on a line, and puts dots in its place.
+    fn mark_cut(&mut self, id: BoxId, line: &mut Vec<Fragment>, first: usize, (left, right): (f32, f32), clamped: bool) {
+        let style = self.tree.get(id).style.clone();
+        let dots = match &style.text_overflow {
+            TextOverflow::Text(t) if !clamped => t.clone(),
+            _ => "\u{2026}".into(),
+        };
+        let rtl = style.text.rtl;
+        let shaped = self.fonts.shape(&dots, &style.text);
+        let width = shaped.width;
+        let mut c = Cut { limit: if rtl { left + width } else { right - width }, rtl, any: false, over: false, edge: if rtl { right } else { left } };
+        let mut rest = line.split_off(first);
+        c.apply(&mut rest, 0.0);
+        line.append(&mut rest);
+        let m = self.line_metrics(&style.text);
+        let mut f = Fragment::new(style.clone(), None, width, m.ascent + m.descent);
+        (f.x, f.y) = (if rtl { c.edge - width } else { c.edge }, self.line_baseline - m.ascent);
+        f.kind = FragmentKind::Text(TextRun {
+            glyphs: shaped.glyphs.clone(),
+            rtl,
+            font_size: style.text.font_size,
+            ink: width,
+            baseline: self.fonts.metrics(&style.text).ascent,
+            decorations: Vec::new(),
+            marks: None,
+        });
+        line.push(f);
     }
 
     /// The space that an annotation has above its baseline and below.
@@ -1817,7 +1822,7 @@ impl Layouter<'_> {
                     path.pop();
                     edges.iter_mut().filter(|e| e.0 == b).for_each(|e| e.2 = true);
                 }
-                Kind::Float(_) | Kind::Break => {}
+                Kind::Float(_) | Kind::Break(None) => {}
                 _ => pieces.push(Piece { item: Some(i), level: s.level, path: path.clone() }),
             }
         }
@@ -1828,7 +1833,7 @@ impl Layouter<'_> {
         for p in pieces.iter_mut().rev() {
             match p.item.map(|i| &line[i]) {
                 Some(Segment { kind: Kind::Text(..), width, spaces, .. }) if *spaces > 0 && *width == 0.0 => p.level = base,
-                None | Some(Segment { kind: Kind::Abs(_), .. }) => {}
+                None | Some(Segment { kind: Kind::Abs(_) | Kind::Break(_), .. }) => {}
                 _ => break,
             }
         }
@@ -2004,7 +2009,7 @@ impl Layouter<'_> {
         };
         let m = self.line_metrics(&b.style.text);
         // Join text from the same source so that a line has few fragments.
-        if let Some(prev) = siblings.last_mut() {
+        if let Some(prev) = siblings.last_mut().filter(|_| !self.cutting) {
             let adjoins = Rc::ptr_eq(&prev.style, &b.style)
                 && (prev.x + prev.w - x).abs() < 0.01
                 && (prev.y + m.ascent - baseline).abs() < 0.01
@@ -2022,7 +2027,7 @@ impl Layouter<'_> {
                         none => *none = Some(Box::new(m)),
                     }
                 }
-                prev.w = dx + width;
+                (prev.w, run.ink) = (dx + width, dx + shaped.width);
                 return;
             }
         }
@@ -2033,11 +2038,105 @@ impl Layouter<'_> {
             glyphs: shaped.glyphs.clone(),
             rtl,
             font_size: b.style.text.font_size,
+            ink: shaped.width,
             baseline: self.fonts.metrics(&b.style.text).ascent,
             decorations,
             marks: marks.map(Box::new),
         });
         siblings.push(f);
+    }
+}
+
+/// Where a line is cut off.
+struct Cut {
+    limit: f32,
+    rtl: bool,
+    /// Whether anything is shown. The first thing is, even if it does not fit.
+    any: bool,
+    /// Whether anything is hidden, and so all that follows.
+    over: bool,
+    /// Where the visible part ends.
+    edge: f32,
+}
+
+impl Cut {
+    /// Whether something still fits.
+    fn fits(&mut self, from: f32, to: f32) -> bool {
+        let inside = if self.rtl { from >= self.limit - 0.01 } else { to <= self.limit + 0.01 };
+        self.over |= !inside && self.any;
+        if !self.over {
+            self.any |= to > from;
+            self.edge = if self.rtl { self.edge.min(from) } else { self.edge.max(to) };
+        }
+        !self.over
+    }
+
+    fn apply(&mut self, line: &mut Vec<Fragment>, x: f32) {
+        let order: Vec<usize> = if self.rtl { (0..line.len()).rev().collect() } else { (0..line.len()).collect() };
+        let mut pieces = Vec::new();
+        for i in order {
+            let f = &mut line[i];
+            let from = x + f.x;
+            match &mut f.kind {
+                FragmentKind::Text(run) => {
+                    // Glyphs of the same characters stay together. A space
+                    // before or after them has none.
+                    let all = &run.glyphs;
+                    let mut places = vec![(0, 0.0)];
+                    places.extend(all.first().filter(|g| run.rtl && g.x > 0.01).map(|g| (0, g.x)));
+                    places.extend((1..all.len()).filter(|&k| all[k].at != all[k - 1].at).map(|k| (k, all[k].x)));
+                    places.extend((!run.rtl && run.ink < f.w - 0.01).then_some((all.len(), run.ink)));
+                    let n = places.len();
+                    places.push((all.len(), f.w));
+                    let edge = |k: usize| places[k].1;
+                    let shown = if self.rtl {
+                        (0..n).rev().take_while(|&k| self.fits(from + edge(k), from + edge(k + 1))).count()
+                    } else {
+                        (0..n).take_while(|&k| self.fits(from + edge(k), from + edge(k + 1))).count()
+                    };
+                    if shown == n {
+                        continue;
+                    }
+                    if shown == 0 {
+                        f.hidden = true;
+                        continue;
+                    }
+                    let k = if self.rtl { n - shown } else { shown };
+                    let (glyph, at) = places[k];
+                    let mut right = f.clone();
+                    (right.x, right.w) = (f.x + at, f.w - at);
+                    f.w = at;
+                    let cut = |f: &mut Fragment, second: bool| {
+                        let FragmentKind::Text(run) = &mut f.kind else { return };
+                        let shift = |all: &mut Vec<Glyph>| {
+                            all.drain(..glyph.min(all.len()));
+                            all.iter_mut().for_each(|g| g.x -= at);
+                        };
+                        if second { shift(&mut run.glyphs) } else { run.glyphs.truncate(glyph) }
+                        if let Some(m) = &mut run.marks {
+                            m.glyphs.retain(|g| (g.x >= at) == second);
+                            if second {
+                                m.glyphs.iter_mut().for_each(|g| g.x -= at);
+                            }
+                        }
+                    };
+                    cut(f, false);
+                    cut(&mut right, true);
+                    if self.rtl { f.hidden = true } else { right.hidden = true }
+                    pieces.push((i + 1, right));
+                }
+                FragmentKind::Inline { .. } => self.apply(&mut f.children, from),
+                _ => {
+                    if !self.fits(from - f.margin[LEFT], from + f.w + f.margin[RIGHT]) {
+                        f.hidden = true;
+                    }
+                }
+            }
+        }
+        pieces.sort_by_key(|p| std::cmp::Reverse(p.0));
+        for (i, f) in pieces {
+            line.insert(i, f);
+        }
     }
 }
 
@@ -2218,7 +2317,7 @@ fn next_content<'a>(items: &'a [Flat], index: usize, around: &[BoxId]) -> Option
             Flat::Close(_) if depth > 0 => depth -= 1,
             Flat::Close(_) => shared = shared.saturating_sub(1),
             Flat::Float(_) | Flat::Abs(_) | Flat::Ruby(_) | Flat::RubyEnd(_) => {}
-            Flat::Break => return None,
+            Flat::Break(_) => return None,
             Flat::Text(..) | Flat::Atomic(_) | Flat::Marker(..) => return Some((around[shared], item)),
         }
     }

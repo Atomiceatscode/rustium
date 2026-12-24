@@ -335,7 +335,7 @@ fields! {
         "counter-set" => { counter_set },
         "text-decoration-line" => { text_decoration }, "text-decoration-color" => { text_decoration_color },
         "-webkit-line-clamp" => { line_clamp }, "-webkit-box-orient" => { legacy_box_vertical },
-        "text-overflow" => { text_overflow_ellipsis }, "content" => { content }, "object-fit" => { object_fit },
+        "text-overflow" => { text_overflow }, "content" => { content }, "object-fit" => { object_fit },
         "appearance" => { appearance },
         "table-layout" => { table_layout_fixed }, "flex-direction" => { flex_direction },
         "flex-wrap" => { flex_wrap }, "flex-grow" => { flex_grow }, "flex-shrink" => { flex_shrink },
@@ -616,7 +616,7 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
             s.legacy_box = legacy;
             Some(())
         }
-        "-webkit-line-clamp" | "line-clamp" => {
+        "-webkit-line-clamp" => {
             let n = if c.eat_ident("none") { None } else { Some(c.number().filter(|n| *n >= 1.0)? as u32) };
             set!(s.line_clamp, n)
         }
@@ -986,7 +986,18 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
             Some(())
         }
         "text-decoration-color" => set!(s.text_decoration_color, c.color()?),
-        "text-overflow" => set!(s.text_overflow_ellipsis, c.ident()? == "ellipsis"),
+        "text-overflow" => {
+            if let Some(Token::String(t)) = c.peek() {
+                let t = TextOverflow::Text((**t).into());
+                c.bump();
+                return set!(s.text_overflow, t);
+            }
+            set!(s.text_overflow, match c.ident()?.as_str() {
+                "ellipsis" => TextOverflow::Ellipsis,
+                "clip" => TextOverflow::Clip,
+                _ => return None,
+            })
+        }
         "white-space" => {
             let (collapse, nowrap) = white_space(&crate::cssom::token_text(value))?;
             s.text_mut().white_space = WhiteSpace::of(collapse, nowrap);

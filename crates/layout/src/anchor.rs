@@ -136,7 +136,7 @@ impl Anchors {
         let mut window = through;
         if f.style.clips() && !matches!(f.kind, FragmentKind::Inline { .. } | FragmentKind::Text(_)) {
             let b = |i: usize| f.style.border(i);
-            let own = moved.seen_at(seen_as([x + b(LEFT), y + b(TOP), x + f.w - b(RIGHT) - f.bars[0], y + f.h - b(BOTTOM) - f.bars[1]]));
+            let own = moved.seen_at(seen_as([x + b(LEFT) + f.bars[LEFT], y + b(TOP) + f.bars[TOP], x + f.w - b(RIGHT) - f.bars[RIGHT], y + f.h - b(BOTTOM) - f.bars[BOTTOM]]));
             for i in 0..4 {
                 window.edges[i] = if i < 2 { window.edges[i].max(own[i]) } else { window.edges[i].min(own[i]) };
             }

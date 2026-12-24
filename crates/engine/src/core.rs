@@ -408,6 +408,10 @@ pub struct Core {
     /// The boxes that others give a place.
     pub(crate) placed: Vec<rustium_layout::Placed>,
     page_bars: [f32; 2],
+    /// The boxes of shapes in SVG images, for one generation of the layout.
+    shapes: Option<(u64, HashMap<NodeId, HashMap<NodeId, Rect>>)>,
+    /// What is scrolling bit by bit.
+    pub(crate) glides: crate::glide::Glides,
     /// A frame that must not have scroll bars.
     pub(crate) no_bars: bool,
     /// Whether there are boxes that stay in sight.
@@ -551,6 +555,8 @@ impl Core {
             page_bars: [0.0; 2],
             no_bars: false,
             has_sticky: false,
+            shapes: None,
+            glides: Default::default(),
             grabbed: None,
             viewport,
             hovered: Vec::new(),
@@ -1503,7 +1509,32 @@ impl Core {
             }
         }
         self.clamp_scroll();
+        self.clamp_elements();
         self.stick();
+    }
+
+    /// What is in a box may have got smaller since it was scrolled.
+    fn clamp_elements(&mut self) {
+        fn visit(f: &Fragment, all: &HashMap<NodeId, (f32, f32)>, out: &mut Vec<(NodeId, (f32, f32))>) {
+            if let Some((n, old)) = f.node.and_then(|n| Some((n, *all.get(&n)?))) {
+                if matches!(f.kind, FragmentKind::Box) {
+                    let r = rustium_paint::scroll_range(f);
+                    let new = (old.0.clamp(r.x0, r.x1), old.1.clamp(r.y0, r.y1));
+                    if new != old {
+                        out.push((n, new));
+                    }
+                }
+            }
+            f.children.iter().for_each(|c| visit(c, all, out));
+        }
+        let mut out = Vec::new();
+        if let Some(l) = self.layout.as_ref().filter(|_| self.scroll.elements.values().any(|s| *s != (0.0, 0.0))) {
+            visit(l, &self.scroll.elements, &mut out);
+        }
+        for (n, new) in out {
+            self.scroll.elements.insert(n, new);
+            self.scrolled(Some(n));
+        }
     }
 
     /// Moves sticky boxes to where they belong now.
@@ -1551,7 +1582,7 @@ impl Core {
         fn visit(f: &Fragment, all: &rustium_css::container::Containers, out: &mut HashMap<NodeId, (f32, f32)>) {
             if let Some(n) = f.node.filter(|&n| matches!(f.kind, FragmentKind::Box | FragmentKind::Replaced(_)) && all.is_container(n)) {
                 let s = &f.style;
-                let (h, v) = (s.border(LEFT) + s.border(RIGHT) + f.padding[LEFT] + f.padding[RIGHT] + f.bars[0], s.border(TOP) + s.border(BOTTOM) + f.padding[TOP] + f.padding[BOTTOM] + f.bars[1]);
+                let (h, v) = (s.border(LEFT) + s.border(RIGHT) + f.padding[LEFT] + f.padding[RIGHT] + f.bars[LEFT] + f.bars[RIGHT], s.border(TOP) + s.border(BOTTOM) + f.padding[TOP] + f.padding[BOTTOM] + f.bars[TOP] + f.bars[BOTTOM]);
                 out.entry(n).or_insert(((f.w - h).max(0.0), (f.h - v).max(0.0)));
             }
             f.children.iter().chain(f.foreign.iter()).for_each(|c| visit(c, all, out));
@@ -1626,7 +1657,8 @@ impl Core {
             Overflow::Hidden | Overflow::Clip => 0.0,
             _ => if more { wide } else { 0.0 },
         };
-        let v = on(y, all.h() > self.viewport.height - self.page_bars[1] + 0.5);
+        let kept = y != Overflow::Clip && root.is_some_and(|r| r.gutters().0 && !r.is_vertical());
+        let v = on(y, all.h() > self.viewport.height - self.page_bars[1] + 0.5).max(if kept { wide } else { 0.0 });
         ([v, on(x, all.w() > self.viewport.width - self.page_bars[0] + 0.5)], out)
     }
     /// The size of the viewport without scroll bars.
@@ -1789,12 +1821,47 @@ impl Core {
         find_fragment(self.layout.as_ref()?, n, 0.0, 0.0).map(|(f, x, y)| Rect::new(x, y, f.w, f.h))
     }
 
+    /// The bounding box of an element inside of an SVG image, in page coordinates.
+    pub(crate) fn shape_rect(&mut self, n: NodeId) -> Option<Rect> {
+        if self.doc.element(n)?.ns != rustium_dom::Namespace::Svg {
+            return None;
+        }
+        if self.shapes.as_ref().is_none_or(|s| s.0 != self.generation) {
+            self.shapes = Some((self.generation, HashMap::new()));
+        }
+        let mut all = Vec::new();
+        let outer = std::iter::successors(self.doc.flat_parent(n), |&p| self.doc.flat_parent(p)).find(|&p| self.element_rect(p).is_some())?;
+        if !self.shapes.as_ref()?.1.contains_key(&outer) {
+            let (f, x, y) = find_fragment(self.layout.as_ref()?, outer, 0.0, 0.0)?;
+            if !matches!(f.kind, FragmentKind::Replaced(rustium_layout::Replaced::Svg { .. })) {
+                return None;
+            }
+            let edge = |i: usize| f.style.border(i) + f.padding[i];
+            let content = Rect { x0: edge(3), y0: edge(0), x1: f.w - edge(1), y1: f.h - edge(2) };
+            let whole = Rect::new(x, y, f.w, f.h);
+            let seen = self.rects().get(&outer).copied()?;
+            let mut res = std::mem::take(&mut self.res);
+            let l = rustium_paint::svg_boxes(&self.doc, &self.styles, outer, &content, &mut self.env.fonts.borrow_mut(), &mut res);
+            self.res = res;
+            // The image may be scaled and moved as a whole.
+            let (sx, sy) = (seen.w() / whole.w().max(1e-6), seen.h() / whole.h().max(1e-6));
+            let (px, py) = (seen.x0, seen.y0);
+            all.extend(l.into_iter().map(|(n, r)| (n, Rect { x0: px + r.x0 * sx, y0: py + r.y0 * sy, x1: px + r.x1 * sx, y1: py + r.y1 * sy })));
+            self.shapes.as_mut()?.1.insert(outer, all.into_iter().collect());
+        }
+        self.shapes.as_ref()?.1.get(&outer)?.get(&n).copied()
+    }
+
     /// The bounding boxes of the current layout.
     pub(crate) fn rects(&self) -> Rc<HashMap<NodeId, Rect>> {
         self.rects.borrow_mut().get_or_insert_with(|| Rc::new(self.element_rects())).clone()
     }
     /// An element or the page has scrolled.
     pub(crate) fn scrolled(&mut self, n: Option<NodeId>) {
+        self.moved(n, true);
+    }
+    /// The same, where this may not have been all yet.
+    pub(crate) fn moved(&mut self, n: Option<NodeId>, end: bool) {
         self.rects.replace(None);
         if self.has_sticky {
             self.stick();
@@ -1805,7 +1872,7 @@ impl Core {
         self.generation += 1;
         if self.scripting {
             let target = Some(n.unwrap_or(self.doc.page));
-            for kind in ["scroll", "scrollend"] {
+            for kind in ["scroll", "scrollend"].into_iter().take(1 + end as usize) {
                 let same = |t: &Task| matches!(t, Task::Event { target: t, kind: k, .. } if *t == target && *k == kind);
                 self.tasks.retain(|t| !same(t));
                 self.tasks.push_back(Task::Event { target, kind, bubbles: n.is_none() });

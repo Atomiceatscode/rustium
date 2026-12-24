@@ -96,6 +96,23 @@ impl Renderer<'_> {
             }));
         }
         let bounds = bounds.unwrap_or_default();
+        if let Mode::Boxes(l) = &mut self.mode {
+            // The parts of the text, and all that they are in.
+            let first = l.len();
+            for r in &runs {
+                let turn = Matrix::translate(r.x, r.y).then(Matrix::rotate(r.rotate.to_radians()));
+                let cell = Rect::new(0.0, -r.ascent, r.shaped.width * squeeze, r.ascent + r.descent).map(&m.then(turn));
+                let mut at = Some(all.owners[r.owner].node);
+                while let Some(k) = at.filter(|&k| k != n) {
+                    match l[first..].iter_mut().find(|b| b.0 == k) {
+                        Some(b) => b.1 = super::refs::unite(Some(b.1), cell),
+                        None => l.push((k, cell)),
+                    }
+                    at = self.doc.parent(k);
+                }
+            }
+            return;
+        }
         for (r, shape) in runs.iter().zip(&drawn) {
             let owner = &all.owners[r.owner];
             let style = owner.style.clone();

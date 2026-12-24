@@ -73,6 +73,7 @@ impl Core {
         let r = self.scroll_range();
         let new = (x.clamp(r.x0, r.x1), y.clamp(r.y0, r.y1));
         if new != self.scroll.page {
+            self.stop_glide(None);
             self.scroll.page = new;
             self.scrolled(None);
         }
@@ -85,6 +86,7 @@ impl Core {
             let next = ((s.0 + dx).clamp(r.x0, r.x1), (s.1 + dy).clamp(r.y0, r.y1));
             if next != *s {
                 *s = next;
+                self.stop_glide(Some(n));
                 self.scrolled(Some(n));
                 return;
             }
@@ -168,8 +170,9 @@ impl Core {
                 self.mark(Dirty::Style);
             }
         }
-        if let Some(r) = target.and_then(|n| self.element_rect(n)) {
-            self.scroll_to(self.scroll.page.0, r.y0);
+        if let Some(n) = target.filter(|&n| self.element_rect(n).is_some()) {
+            let pace = if self.js.scripts.is_complete() { crate::glide::Pace::Auto } else { crate::glide::Pace::Instant };
+            crate::js::scroll_into_view(self, n, crate::js::Align::Start, crate::js::Align::Nearest, pace, false);
         } else if f.is_empty() || f.eq_ignore_ascii_case("top") {
             self.scroll_to(0.0, 0.0);
         }
@@ -978,7 +981,7 @@ pub(crate) fn focus_element(vm: &mut Vm, n: NodeId, scroll: bool) {
     core(vm).start_at = Some(target);
     set_focus(vm, Some(target));
     if scroll {
-        js::scroll_into_view(core(vm), target, js::Align::Nearest, js::Align::Nearest);
+        js::scroll_into_view(core(vm), target, js::Align::Nearest, js::Align::Nearest, crate::glide::Pace::Instant, false);
     }
 }
 

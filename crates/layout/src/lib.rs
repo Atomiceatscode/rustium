@@ -49,6 +49,8 @@ pub struct TextRun {
     /// Whether it runs to the left.
     pub rtl: bool,
     pub font_size: f32,
+    /// Where the glyphs end, which a space may follow.
+    pub ink: f32,
     /// Distance from the top of the fragment to the baseline.
     pub baseline: f32,
     pub decorations: Vec<Decoration>,
@@ -98,8 +100,12 @@ pub struct Fragment {
     /// Padding resolved to pixels, for painting replaced content.
     pub padding: [f32; 4],
     pub margin: [f32; 4],
-    /// Space taken by scroll bars, on the right and at the bottom.
-    pub bars: [f32; 2],
+    /// Space taken by scroll bars, or kept for them.
+    pub bars: [f32; 4],
+    /// Where the content in the normal flow is in a scroll container, with its
+    /// margins and the padding around it, as if none of it was moved: left,
+    /// top, right and bottom. In other boxes this is the area of the lines.
+    pub flow: Option<[f32; 4]>,
     /// What there is around the box's own border and background on each side:
     /// table captions, for one.
     pub outside: [f32; 4],
@@ -318,6 +324,8 @@ struct Layouter<'a> {
     measured: HashMap<(BoxId, [u32; 6], u64), Measured>,
     /// The tracks that subgrids take from their containers.
     subgrids: grid::Subgrids,
+    /// The line that is placed will be cut off.
+    cutting: bool,
     /// Lines left before `-webkit-line-clamp` cuts the text off.
     clamp: Option<u32>,
     /// The last box with vertical margins that can be part of those of its
@@ -388,6 +396,7 @@ pub fn layout_document(
         segments: HashMap::new(),
         measured: HashMap::new(),
         subgrids: HashMap::new(),
+        cutting: false,
         clamp: None,
         joined: None,
         in_columns: false,
@@ -493,7 +502,8 @@ impl Fragment {
             parts: None,
             padding: [0.0; 4],
             margin: [0.0; 4],
-            bars: [0.0; 2],
+            bars: [0.0; 4],
+            flow: None,
             outside: [0.0; 4],
             first_baseline: None,
             last_baseline: None,
@@ -565,6 +575,28 @@ impl Contents {
         self.pending.extend(f.take_pending());
         self.children.push(f);
     }
+}
+
+/// The room that the normal flow takes in a scroll container, in which
+/// percentages are of `cw` and `ch`.
+fn flow_area(f: &Fragment, blocks: Option<f32>, padded: bool, cw: f32, ch: Option<f32>) -> Option<[f32; 4]> {
+    let mut all: Option<[f32; 4]> = None;
+    let real = |c: &&Fragment| !c.style.is_out_of_flow() && !matches!(c.kind, FragmentKind::Shape(_));
+    for c in f.children.iter().filter(real) {
+        let text = matches!(c.kind, FragmentKind::Text(_));
+        let (dx, dy) = if c.style.position == Position::Relative && !text { relative_offset(&c.style, cw, ch) } else { (0.0, 0.0) };
+        let m = if text { [0.0; 4] } else { c.margin };
+        let (x, y) = (c.x - dx, c.y - dy);
+        let r = [x - m[LEFT], y - m[TOP], x + c.w + m[RIGHT], y + c.h + m[BOTTOM]];
+        let a = all.get_or_insert(r);
+        *a = [a[0].min(r[0]), a[1].min(r[1]), a[2].max(r[2]), a[3].max(r[3])];
+    }
+    // Margins of blocks collapse, so their edges do not say it.
+    if let (Some(end), Some(a)) = (blocks, &mut all) {
+        a[3] = end;
+    }
+    let p = if padded { f.padding } else { [0.0; 4] };
+    all.map(|a| [a[0] - p[LEFT], a[1] - p[TOP], a[2] + p[RIGHT], a[3] + p[BOTTOM]])
 }
 
 /// What can be scrolled to in a box, given the edges of its padding.
@@ -664,9 +696,22 @@ impl<'a> Layouter<'a> {
             e.padding = [0.0; 4];
         }
         if s.is_scroll_container() && self.bars.size > 0.0 {
-            if let Some(&on) = self.tree.get(id).node.and_then(|n| self.bars.elements.get(&n)) {
-                let [right, bottom] = on.map(|on| if on { s.bar_width(self.bars.size) } else { 0.0 });
-                e.bars = s.turn.inverse().sides(&[0.0, right, bottom, 0.0]);
+            let on = self.tree.get(id).node.and_then(|n| self.bars.elements.get(&n)).copied().unwrap_or_default();
+            let (stable, both) = s.gutters();
+            if stable || on != [false; 2] {
+                let wide = s.bar_width(self.bars.size);
+                let (down, rtl) = (s.is_vertical(), s.text.rtl);
+                let across = if down == s.turn.swap { s.overflow_y } else { s.overflow_x };
+                let kept = stable && matches!(across, Overflow::Auto | Overflow::Scroll | Overflow::Hidden);
+                let mut sides = [false, on[0] || kept && !down, on[1] || kept && down, false];
+                if rtl {
+                    sides.swap(LEFT, RIGHT);
+                }
+                if kept && both {
+                    let (a, b) = if down { (TOP, BOTTOM) } else { (LEFT, RIGHT) };
+                    (sides[a], sides[b]) = (true, true);
+                }
+                e.bars = s.turn.inverse().sides(&sides.map(|on| if on { wide } else { 0.0 }));
             }
         }
         e
@@ -1067,6 +1112,7 @@ impl<'a> Layouter<'a> {
         e: &Edges,
     ) -> Fragment {
         let b = self.tree.get(id);
+        let natural = c.height;
         if let Some(control) = &b.control {
             c.height = self.control_height(&b.style, control, c.height);
         }
@@ -1144,6 +1190,12 @@ impl<'a> Layouter<'a> {
         f.padding = e.padding;
         f.bars = bars_of(&b.style, e);
         f.tracks = c.tracks;
+        if s.is_scroll_container() {
+            let blocks = matches!(b.kind, BoxKind::BlockContainer | BoxKind::InlineContainer).then_some(natural + dy);
+            f.flow = flow_area(&f, blocks, true, w - e.bp_h(), Some(h - e.bp_v()));
+        } else if f.lines.is_some() {
+            f.flow = flow_area(&f, Some(natural + dy), false, w - e.bp_h(), Some(h - e.bp_v()));
+        }
         let area = |a: [f32; 4]| [a[0] + dx, a[1] + dy, a[2] + dx, a[3] + dy];
         f.pending = c.pending.into_iter().map(|p| Pending { x: p.x + dx, y: p.y + dy, area: p.area.map(area), ..p }).collect();
         if b.split.is_none() && (b.style.is_positioned() || b.style.holds_fixed()) {
@@ -1507,6 +1559,7 @@ impl<'a> Layouter<'a> {
         let mut t = Fragment::of(b, shaped.width, h);
         (t.x, t.y) = (e.bp(LEFT), e.bp(TOP));
         t.kind = FragmentKind::Text(TextRun {
+            ink: shaped.width,
             rtl: b.style.text.rtl,
             glyphs: shaped.glyphs,
             font_size: b.style.text.font_size,
@@ -1753,10 +1806,9 @@ fn height_by_ratio(s: &ComputedStyle, w: f32, r: f32, e: &Edges) -> f32 {
     if is_ratio_of_border(s) { unit(w / r).max(e.bp_v()) } else { unit((w - e.bp_h()).max(0.0) / r) + e.bp_v() }
 }
 
-/// The scroll bars on the right and at the bottom of the page's own frame.
-fn bars_of(s: &ComputedStyle, e: &Edges) -> [f32; 2] {
-    let b = s.turn.sides(&e.bars);
-    [b[RIGHT], b[BOTTOM]]
+/// The scroll bars in the page's own frame.
+fn bars_of(s: &ComputedStyle, e: &Edges) -> [f32; 4] {
+    s.turn.sides(&e.bars)
 }
 
 /// Resolves a gap, treating percentages of an unknown size as zero.

@@ -88,7 +88,7 @@ fn inside(f: &Fragment, (x, y): (f32, f32), mut around: Around, scrolls: &Scroll
         return around;
     }
     let b = |i: usize| f.style.border(i);
-    let p = [x + b(LEFT), y + b(TOP), x + f.w - b(RIGHT) - f.bars[0], y + f.h - b(BOTTOM) - f.bars[1]];
+    let p = [x + b(LEFT) + f.bars[LEFT], y + b(TOP) + f.bars[TOP], x + f.w - b(RIGHT) - f.bars[RIGHT], y + f.h - b(BOTTOM) - f.bars[BOTTOM]];
     let pad = [f.padding[LEFT], f.padding[TOP], f.padding[RIGHT], f.padding[BOTTOM]];
     around.block = [p[0] + pad[0], p[1] + pad[1], p[2] - pad[2], p[3] - pad[3]];
     if f.style.is_scroll_container() {

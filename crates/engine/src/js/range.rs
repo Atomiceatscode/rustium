@@ -277,7 +277,16 @@ fn range_rects(core: &mut Core, start: Place, end: Place) -> Vec<Rect> {
             let from = if n == start.0 { start.1 } else { 0 };
             let to = if n == end.0 { end.1 } else { len };
             if (n == start.0 || n == end.0 || inside(core, n)) && (to > from || start == end) {
-                out.extend(core.text_rects(n, from, to));
+                let up = core.doc.parent(n).filter(|&p| core.doc.element(p).is_some_and(|e| e.ns == rustium_dom::Namespace::Svg));
+                match up.and_then(|p| core.shape_rect(p)) {
+                    // Every character of a drawn text counts as equally wide.
+                    Some(r) => {
+                        let (sx, sy) = core.scroll.page;
+                        let at = |i: u32| r.x0 - sx + r.w() * i as f32 / len.max(1) as f32;
+                        out.push(Rect { x0: at(from), y0: r.y0 - sy, x1: at(to), y1: r.y1 - sy });
+                    }
+                    None => out.extend(core.text_rects(n, from, to)),
+                }
             }
         } else if inside(core, n) && core.doc.parent(n).is_some_and(|p| !inside(core, p)) {
             out.extend(geometry::client_rects(core, n));

@@ -28,7 +28,7 @@ impl Renderer<'_> {
                     self.found();
                 }
             }
-            Mode::Stencil(_) | Mode::Locate(_) => {}
+            Mode::Stencil(_) | Mode::Locate(_) | Mode::Boxes(_) => {}
             Mode::Draw if !s.text.visible => {}
             Mode::Draw => self.picture(url, &area, e.attr("preserveAspectRatio").unwrap_or(""), m),
         }

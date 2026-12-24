@@ -706,6 +706,7 @@ impl Layouter<'_> {
                 let mut f = Fragment::new(Rc::new(style), b.node, shaped.width, m.ascent + m.descent);
                 (f.x, f.y) = (-shaped.width, baseline - m.ascent);
                 f.kind = FragmentKind::Text(TextRun {
+                    ink: shaped.width,
                     glyphs: shaped.glyphs,
                     rtl: ms.text.rtl,
                     font_size: ms.text.font_size,

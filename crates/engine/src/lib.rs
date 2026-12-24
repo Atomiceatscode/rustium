@@ -6,6 +6,7 @@ mod core;
 mod encoding;
 pub mod fetcher;
 mod forms;
+mod glide;
 mod images;
 mod interact;
 mod js;

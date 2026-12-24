@@ -18,7 +18,7 @@ pub use canvas::{Bounds, Canvas, Clip, Matrix, Path, Pixel, Rect};
 pub use effects::filter;
 pub use selection::{along_run, part_of, place_in, run_length, run_piece};
 pub use space::{SPACES, space_below, transform_space, Projection, Space};
-pub use svg::{foreign_spaces, href, path_lines, render_document as render_svg, render_document_with as render_svg_with, Stroke};
+pub use svg::{boxes as svg_boxes, foreign_spaces, href, path_lines, render_document as render_svg, render_document_with as render_svg_with, Stroke};
 
 use bitmap::{GradientPaint, GradientShape, ImagePaint};
 use blend::composite;
@@ -132,6 +132,8 @@ pub struct Scene<'a> {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Hit {
     pub node: Option<NodeId>,
+    /// Everything there, the topmost last.
+    pub all: Vec<NodeId>,
     /// Scrollable boxes under the point, innermost last, with how far each
     /// can scroll.
     pub scrollers: Vec<(NodeId, Rect)>,
@@ -383,7 +385,7 @@ fn paint_foreign(
     canvas: &mut Canvas,
     fonts: &mut FontContext,
     res: &mut Resources,
-) -> Option<NodeId> {
+) -> Vec<NodeId> {
     let cx = Context { m: *m, clip: clip.clone(), lens: None, plane: None };
     let target = match probe {
         Some((x, y)) => Target::Probe(x, y, Hit::default()),
@@ -395,8 +397,8 @@ fn paint_foreign(
         Painter { scene, target, fonts, res, root_context, stencil: false, blends, backdrops: false, root_waits: false };
     p.paint_unit(f, f.x, f.y, &cx, true);
     match p.target {
-        Target::Probe(_, _, h) => h.node,
-        Target::Canvas(_) => None,
+        Target::Probe(_, _, h) => h.all,
+        Target::Canvas(_) => Vec::new(),
     }
 }
 
@@ -423,7 +425,12 @@ fn border_box(f: &Fragment, x: f32, y: f32) -> Rect {
 
 fn padding_box(f: &Fragment, x: f32, y: f32) -> Rect {
     let s = &f.style;
-    border_box(f, x, y).inset(s.border(TOP), s.border(RIGHT) + f.bars[0], s.border(BOTTOM) + f.bars[1], s.border(LEFT))
+    border_box(f, x, y).inset(
+        s.border(TOP) + f.bars[TOP],
+        s.border(RIGHT) + f.bars[RIGHT],
+        s.border(BOTTOM) + f.bars[BOTTOM],
+        s.border(LEFT) + f.bars[LEFT],
+    )
 }
 
 /// What is on the sides of a box, less where an inline element was cut at the
@@ -449,6 +456,48 @@ fn radii(s: &ComputedStyle, r: &Rect) -> Corners {
 
 fn inner_radii(outer: Corners, s: &ComputedStyle) -> Corners {
     shrink_radii(outer, [s.border(TOP), s.border(RIGHT), s.border(BOTTOM), s.border(LEFT)])
+}
+
+/// Where what is in a box is cut off, with the corners of that area.
+fn clip_area(f: &Fragment, x: f32, y: f32) -> Option<(Rect, Corners)> {
+    let s = &f.style;
+    let outer = border_box(f, x, y);
+    let replaced = matches!(f.kind, FragmentKind::Replaced(_));
+    if s.is_scroll_container() && !replaced {
+        return Some((padding_box(f, x, y), inner_radii(radii(s, &outer), s)));
+    }
+    let contained = s.contains_paint();
+    if !s.clips() && !contained {
+        return None;
+    }
+    let (edge, by) = s.clip_margin();
+    let edge = edge.unwrap_or(if replaced { ClipBox::Content } else { ClipBox::Padding });
+    let sides = [TOP, RIGHT, BOTTOM, LEFT].map(|i| {
+        let border = if edge == ClipBox::Border { 0.0 } else { s.border(i) };
+        border + if edge == ClipBox::Content { f.padding[i] } else { 0.0 } - by
+    });
+    let mut r = outer.inset(sides[0], sides[1], sides[2], sides[3]);
+    let mut b = [0.0; 4];
+    for (side, v) in [TOP, RIGHT, BOTTOM, LEFT].into_iter().zip(sides) {
+        b[side] = v;
+    }
+    let mut corners = grow_radii(radii(s, &outer), b);
+    // Only one of the axes may be cut.
+    const FAR: f32 = 1e7;
+    if !contained && s.overflow_x == Overflow::Visible {
+        (r.x0, r.x1, corners) = (-FAR, FAR, Corners::default());
+    }
+    if !contained && s.overflow_y == Overflow::Visible {
+        (r.y0, r.y1, corners) = (-FAR, FAR, Corners::default());
+    }
+    Some((r, corners))
+}
+
+/// Corner radii after moving each edge inwards, or outwards where the
+/// distance is negative; sharp corners stay sharp.
+fn grow_radii(outer: Corners, b: [f32; 4]) -> Corners {
+    let to = shrink_radii(outer, b);
+    [0, 1, 2, 3].map(|i| if outer[i].0 > 0.0 && outer[i].1 > 0.0 { to[i] } else { (0.0, 0.0) })
 }
 
 /// Corner radii after moving each edge inwards.
@@ -483,7 +532,15 @@ fn backwards(f: &Fragment) -> (bool, bool) {
 pub fn content_area(f: &Fragment) -> Rect {
     fn extent(f: &Fragment, x: f32, y: f32, around: Option<&Space>, whole: &Fragment, all: &mut Rect) {
         let (left, up) = backwards(whole);
+        let scrolls = whole.style.is_scroll_container() || whole.node.is_none();
         let edges = padding_box(whole, 0.0, 0.0);
+        if let (Some([x0, y0, x1, y1]), None, false) = (f.flow, around, f.style.is_scroll_container()) {
+            // Lines are as wide as what is in them with its margins.
+            let r = Rect { x0: x + x0, y0: y + y0, x1: x + x1, y1: y + y1 };
+            if r.x1 > r.x0 && r.y1 > r.y0 && r.x1 > edges.x0 && r.y1 > edges.y0 && r.x0 < edges.x1 && r.y0 < edges.y1 {
+                *all = Rect { x0: all.x0.min(r.x0), y0: all.y0.min(r.y0), x1: all.x1.max(r.x1), y1: all.y1.max(r.y1) };
+            }
+        }
         for c in f.children.iter().filter(|c| !c.fixed) {
             // Sticky boxes count where they would be otherwise.
             let (cx, cy) = (x + c.x - c.stuck.0, y + c.y - c.stuck.1);
@@ -499,15 +556,28 @@ pub fn content_area(f: &Fragment) -> Rect {
                 r = s.projection().bounds(&r);
             }
             // What cannot be scrolled to does not make more room elsewhere.
-            let beyond = if left { r.x0 >= edges.x1 } else { r.x1 <= edges.x0 } || if up { r.y0 >= edges.y1 } else { r.y1 <= edges.y0 };
-            if !beyond || r.w() == 0.0 || r.h() == 0.0 {
+            let beyond = scrolls && (if left { r.x0 >= edges.x1 } else { r.x1 <= edges.x0 } || if up { r.y0 >= edges.y1 } else { r.y1 <= edges.y0 });
+            if !beyond && r.w() > 0.0 && r.h() > 0.0 {
                 all.x0 = all.x0.min(r.x0);
                 all.y0 = all.y0.min(r.y0);
                 all.x1 = all.x1.max(r.x1);
                 all.y1 = all.y1.max(r.y1);
             }
-            if !c.style.clips() {
-                extent(c, cx, cy, own.as_ref().or(around), whole, all);
+            let (h, v) = (c.style.overflow_x != Overflow::Visible, c.style.overflow_y != Overflow::Visible);
+            match own.as_ref().or(around) {
+                around if !c.style.clips() => extent(c, cx, cy, around, whole, all),
+                // Clipped on one axis only.
+                None if h != v => {
+                    let mut below = r;
+                    extent(c, cx, cy, None, whole, &mut below);
+                    if h {
+                        (below.x0, below.x1) = (r.x0, r.x1);
+                    } else {
+                        (below.y0, below.y1) = (r.y0, r.y1);
+                    }
+                    *all = Rect { x0: all.x0.min(below.x0), y0: all.y0.min(below.y0), x1: all.x1.max(below.x1), y1: all.y1.max(below.y1) };
+                }
+                _ => {}
             }
         }
     }
@@ -518,17 +588,22 @@ pub fn content_area(f: &Fragment) -> Rect {
 
 /// The scroll bars of a box.
 fn bars_of(f: &Fragment, x: f32, y: f32, scroll: &Scroll) -> Vec<Bar> {
-    if f.bars == [0.0; 2] {
+    if f.bars == [0.0; 4] {
         return Vec::new();
     }
     let (p, max) = (padding_box(f, x, y), scroll_range(f));
     let at = f.node.and_then(|n| scroll.elements.get(&n).copied()).unwrap_or_default();
     let mut out = Vec::new();
-    if f.bars[0] > 0.0 {
-        out.push(Bar::new(f.node, true, Rect::new(p.x1, p.y0, f.bars[0], p.h()), at.1, (max.y0, max.y1)));
+    // Space may be kept for bars that are not there.
+    let shown = |o: Overflow, far: f32| o == Overflow::Scroll || o == Overflow::Auto && far > 0.5;
+    let [top, right, bottom, left] = f.bars;
+    if right.max(left) > 0.0 && shown(f.style.overflow_y, max.h()) {
+        let first = f.style.text.rtl && left > 0.0;
+        let at_side = if first { Rect::new(p.x0 - left, p.y0, left, p.h()) } else { Rect::new(p.x1, p.y0, right, p.h()) };
+        out.push(Bar::new(f.node, true, at_side, at.1, (max.y0, max.y1)));
     }
-    if f.bars[1] > 0.0 {
-        out.push(Bar::new(f.node, false, Rect::new(p.x0, p.y1, p.w(), f.bars[1]), at.0, (max.x0, max.x1)));
+    if bottom.max(top) > 0.0 && shown(f.style.overflow_x, max.w()) {
+        out.push(Bar::new(f.node, false, Rect::new(p.x0, p.y1, p.w(), bottom), at.0, (max.x0, max.x1)));
     }
     out
 }
@@ -539,31 +614,11 @@ pub fn scroll_area(f: &Fragment) -> Rect {
     let p = padding_box(f, 0.0, 0.0);
     let mut all = content_area(f);
     let (left, up) = backwards(f);
-    if f.style.is_scroll_container() {
-        // Content in the normal flow keeps its margins and the box's padding.
-        fn margin(f: &Fragment, side: usize) -> f32 {
-            let own = match &f.style.margin[side] {
-                Size::Lp(l) if !l.has_pct() => l.resolve(0.0),
-                _ => 0.0,
-            };
-            let last = f.children.iter().rev().find(|c| in_flow(c));
-            match last {
-                Some(c) if side == BOTTOM && f.style.border(BOTTOM) + f.padding[BOTTOM] == 0.0 && !c.style.display.is_inline_level() && c.y + c.h >= f.h - 0.1 => own.max(margin(c, side)),
-                _ => own,
-            }
-        }
-        fn in_flow(f: &Fragment) -> bool {
-            !f.style.is_out_of_flow() && !f.style.is_floating()
-        }
-        for c in f.children.iter().filter(|c| in_flow(c)) {
-            let boxed = matches!(c.kind, FragmentKind::Box);
-            let (x, y) = (c.x - c.stuck.0, c.y - c.stuck.1);
-            let side = |i| if boxed { margin(c, i) } else { 0.0 } + f.padding[i];
-            all.x0 = all.x0.min(x - side(LEFT));
-            all.y0 = all.y0.min(y - side(TOP));
-            all.x1 = all.x1.max(x + c.w + side(RIGHT));
-            all.y1 = all.y1.max(y + c.h + side(BOTTOM));
-        }
+    if let Some([x0, y0, x1, y1]) = f.flow {
+        all.x0 = all.x0.min(x0);
+        all.y0 = all.y0.min(y0);
+        all.x1 = all.x1.max(x1);
+        all.y1 = all.y1.max(y1);
     }
     Rect {
         x0: if left { all.x0.min(p.x0) } else { p.x0 },
@@ -577,7 +632,15 @@ pub fn scroll_area(f: &Fragment) -> Rect {
 /// at zero.
 pub fn scroll_range(f: &Fragment) -> Rect {
     let (p, all) = (padding_box(f, 0.0, 0.0), scroll_area(f));
-    Rect { x0: all.x0 - p.x0, y0: all.y0 - p.y0, x1: all.x1 - p.x1, y1: all.y1 - p.y1 }
+    let mut r = Rect { x0: all.x0 - p.x0, y0: all.y0 - p.y0, x1: all.x1 - p.x1, y1: all.y1 - p.y1 };
+    let still = |o| matches!(o, Overflow::Clip | Overflow::Visible);
+    if still(f.style.overflow_x) {
+        (r.x0, r.x1) = (0.0, 0.0);
+    }
+    if still(f.style.overflow_y) {
+        (r.y0, r.y1) = (0.0, 0.0);
+    }
+    r
 }
 
 impl<'a> Painter<'a> {
@@ -642,6 +705,7 @@ impl<'a> Painter<'a> {
         let Some((x, y)) = cx.m.invert().map(|i| i.apply(*px, *py)) else { return };
         if r.contains(x, y) && node.is_some() {
             hit.node = node;
+            hit.all.extend(node);
         }
     }
 
@@ -948,11 +1012,11 @@ impl<'a> Painter<'a> {
         if !s.raw.is_empty() {
             cx.lens = effects::lens_below(f, &outer, &cx.m, plane.map(|p| (*p).clone())).map(Rc::new);
         }
-        if !s.clips() || !matches!(f.kind, FragmentKind::Box) {
+        if !matches!(f.kind, FragmentKind::Box) {
             return (cx, x, y);
         }
-        let inner = padding_box(f, x, y);
-        cx.clip = cx.clip.intersect(&inner, &inner_radii(radii(s, &outer), s), &cx.m);
+        let Some((inner, corners)) = clip_area(f, x, y) else { return (cx, x, y) };
+        cx.clip = cx.clip.intersect(&inner, &corners, &cx.m);
         let scrolls = |o| matches!(o, Overflow::Auto | Overflow::Scroll);
         let Some(node) = f.node.filter(|_| s.is_scroll_container()) else {
             return (cx, x, y);
@@ -1082,6 +1146,9 @@ impl<'a> Painter<'a> {
 
     fn paint_inline(&mut self, parent: &Fragment, x: f32, y: f32, cx: &Context) {
         for f in &parent.children {
+            if f.hidden {
+                continue;
+            }
             let (fx, fy) = (x + f.x, y + f.y);
             if let FragmentKind::Text(t) = &f.kind {
                 self.paint_text(f, t, fx, fy, cx);
@@ -1137,7 +1204,8 @@ impl<'a> Painter<'a> {
         let s = &f.style;
         let r = border_box(f, x, y);
         if self.drawing() || self.in_corners(s, &r, cx) {
-            self.probe(f.node, s, &r, cx);
+            // Blocks inside of an inline element take all of the line.
+            self.probe(f.node.or(f.split), s, &r, cx);
         }
         self.probe_bars(f, x, y, cx);
         if !self.drawing() || !s.text.visible || self.stencil {
@@ -1170,9 +1238,10 @@ impl<'a> Painter<'a> {
             for b in bars_of(f, x, y, self.scene.scroll) {
                 b.paint(s, canvas, &cx.m, &cx.clip);
             }
-            if f.bars[0] > 0.0 && f.bars[1] > 0.0 && s.scrollbar.is_none() {
+            if f.bars[LEFT].max(f.bars[RIGHT]) > 0.0 && f.bars[BOTTOM] > 0.0 && s.scrollbar.is_none() {
                 let p = padding_box(f, x, y);
-                let corner = Rect::new(p.x1, p.y1, f.bars[0], f.bars[1]);
+                let side = if s.text.rtl && f.bars[LEFT] > 0.0 { (p.x0 - f.bars[LEFT], f.bars[LEFT]) } else { (p.x1, f.bars[RIGHT]) };
+                let corner = Rect::new(side.0, p.y1, side.1, f.bars[BOTTOM]);
                 canvas.fill_rect(&corner, &cx.m, &if s.text.dark { [44, 44, 44, 255] } else { [252, 252, 252, 255] }, &cx.clip);
             }
         }
@@ -1865,7 +1934,8 @@ impl<'a> Painter<'a> {
                 if inside || !s.clips() {
                     let (scene, at) = (self.scene, (*px, *py));
                     let found = svg::hit(scene, node, &f.foreign, &content, &cx.m, at, self.fonts, self.res);
-                    hit.node = found.or(hit.node);
+                    hit.node = found.last().copied().or(hit.node);
+                    hit.all.extend(found);
                 }
             }
             return;
@@ -1875,27 +1945,32 @@ impl<'a> Painter<'a> {
         }
         let p = &f.padding;
         let content = padding_box(f, x, y).inset(p[TOP], p[RIGHT], p[BOTTOM], p[LEFT]);
-        if content.is_empty() || !self.visible(&content, cx) {
+        let cut = clip_area(f, x, y);
+        if content.is_empty() || cut.is_some() && s.clip_margin().1 <= 0.0 && !self.visible(&content, cx) {
             return;
         }
         let mut cx = cx.clone();
-        let corners = radii(s, &border_box(f, x, y));
-        if corners.iter().any(|c| c.0 > 0.0) {
-            cx.clip = cx.clip.intersect(&padding_box(f, x, y), &inner_radii(corners, s), &cx.m);
+        let mut room = Rect { x0: f32::NEG_INFINITY, y0: f32::NEG_INFINITY, x1: f32::INFINITY, y1: f32::INFINITY };
+        if let Some((r, corners)) = cut {
+            // What fits is snapped to pixels together with its box.
+            if corners.iter().any(|c| c.0 > 0.0) || r != content {
+                cx.clip = cx.clip.intersect(&r, &corners, &cx.m);
+            }
+            room = r;
         }
         match kind {
             Replaced::Image { url, .. } => {
                 let Some(b) = self.res.images.get(&**url).cloned() else { return };
                 let dest = object_rect(s, &content, b.natural());
                 let paint = self.image_paint(&b, &dest, (false, false), is_crisp(s), &cx);
-                let area = dest.intersect(&content);
+                let area = dest.intersect(&room);
                 if let (Some(p), Target::Canvas(c)) = (paint, &mut self.target) {
                     c.fill_rect(&snap(&area, &cx.m), &cx.m, &p, &cx.clip);
                 }
             }
             Replaced::Svg { .. } => {
                 let Some(node) = f.node else { return };
-                if s.clips() {
+                if room == content {
                     cx.clip = cx.clip.intersect(&content, &[(0.0, 0.0); 4], &cx.m);
                 }
                 if let Target::Canvas(c) = &mut self.target {
@@ -1911,7 +1986,7 @@ impl<'a> Painter<'a> {
                 let Some(b) = found.cloned() else { return self.paint_controls(bar, &content, &cx) };
                 let dest = object_rect(s, &content, b.natural());
                 let k = cx.m.then(Matrix::translate(dest.x0, dest.y0)).then(Matrix::scale(dest.w(), dest.h()));
-                let area = dest.intersect(&content);
+                let area = dest.intersect(&room);
                 // The contents change all the time, so nothing is cached.
                 let same = (dest.w() * cx.m.mean_scale() - b.width as f32).abs() < 0.01;
                 if let (Some(inverse), Target::Canvas(c)) = (k.invert(), &mut self.target) {

@@ -201,6 +201,12 @@ impl Fragment {
             p.spot = Some([a.mirrored(t.flip_x), b.mirrored(t.flip_y)]);
             p.area = None;
         }
+        if let Some([a, b, c, d]) = self.flow {
+            let size = (c - a, d - b);
+            let (x, y) = t.place((a, b), size, room);
+            let (w, h) = t.size(size);
+            self.flow = Some([x, y, x + w, y + h]);
+        }
         (self.w, self.h) = t.size(room);
         self.padding = t.sides(&self.padding);
         self.margin = t.sides(&self.margin);

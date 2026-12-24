@@ -417,13 +417,15 @@ delete ResizeObserver.check;
 expose('ResizeObserver', ResizeObserver);
 
 class MediaQueryList extends EventTarget {
-  #query; #last;
+  #query; #last; #id = MediaQueryList.#count++;
+  static #count = 0;
   constructor(key, query) { secret(key); super(); this.#query = query; this.#last = N.matchMedia(query); }
   get media() { return N.mediaText(this.#query); }
   get matches() { return N.matchMedia(this.#query); }
   addListener(f) { if (f) this.addEventListener('change', f); }
   removeListener(f) { if (f) this.removeEventListener('change', f); }
   addEventListener(...a) { watchLayout(this); return super.addEventListener(...a); }
+  static order(a, b) { return a.#id - b.#id; }
   static check(o) {
     const now = o.matches;
     if (now === o.#last) return;
@@ -431,8 +433,8 @@ class MediaQueryList extends EventTarget {
     N.fire(o, new global.MediaQueryListEvent('change', { media: o.media, matches: now }));
   }
 }
-const checkMedia = MediaQueryList.check;
-delete MediaQueryList.check;
+const checkMedia = MediaQueryList.check, mediaOrder = MediaQueryList.order;
+delete MediaQueryList.check; delete MediaQueryList.order;
 N.handlers(MediaQueryList.prototype, ['change']);
 {
   const d = Object.getOwnPropertyDescriptor(MediaQueryList.prototype, 'onchange');
@@ -442,7 +444,7 @@ expose('MediaQueryList', MediaQueryList);
 
 register('layoutChanged', (time) => {
   const all = [...layoutWatchers];
-  for (const o of all) if (o instanceof MediaQueryList) checkMedia(o);
+  for (const o of all.filter((o) => o instanceof MediaQueryList).sort(mediaOrder)) checkMedia(o);
   if (all.includes(pageFonts)) checkFonts(pageFonts);
   for (const o of all) if (o instanceof ResizeObserver) checkSizes(o);
   for (const o of all) if (o instanceof IntersectionObserver) checkIntersections(o, time);
@@ -1664,7 +1666,7 @@ extend(global, {
     N.post(message, target, transfer);
   },
   matchMedia(query) { need(arguments, 1, 'matchMedia', 'Window'); return new MediaQueryList(SECRET, `${query}`); },
-  scroll(...a) { N.scrollTo(...a); }, scrollTo(...a) { N.scrollTo(...a); }, scrollBy(...a) { N.scrollBy(...a); },
+  scroll(...a) { return N.scrollTo(...a); }, scrollTo(...a) { return N.scrollTo(...a); }, scrollBy(...a) { return N.scrollBy(...a); },
   moveTo() {}, moveBy() {}, resizeTo() {}, resizeBy() {}, captureEvents() {}, releaseEvents() {},
   find() { return false; },
   getMatchedCSSRules() { return null; },

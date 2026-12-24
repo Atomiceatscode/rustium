@@ -18,10 +18,13 @@ pub(super) enum Mode {
     Measure(Option<Rect>),
     /// Collects their outlines for clipping.
     Stencil(Vec<Mask>),
-    /// Nothing is drawn; the topmost element at this device position is found.
-    Probe(f32, f32, Option<NodeId>),
+    /// Nothing is drawn; the elements at this device position are found, the
+    /// topmost last.
+    Probe(f32, f32, Vec<NodeId>),
     /// Finds the space around each `foreignObject`.
     Locate(Vec<(NodeId, Matrix)>),
+    /// Finds the box of each element.
+    Boxes(Vec<(NodeId, Rect)>),
 }
 
 /// An address with an identifier.
@@ -45,7 +48,7 @@ pub fn mask_reference(s: &ComputedStyle) -> Option<&str> {
     })
 }
 
-fn unite(a: Option<Rect>, b: Rect) -> Rect {
+pub(super) fn unite(a: Option<Rect>, b: Rect) -> Rect {
     match a {
         Some(a) => Rect { x0: a.x0.min(b.x0), y0: a.y0.min(b.y0), x1: a.x1.max(b.x1), y1: a.y1.max(b.y1) },
         None => b,

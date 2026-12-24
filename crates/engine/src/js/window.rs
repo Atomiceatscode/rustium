@@ -36,6 +36,9 @@ pub(crate) struct Timers {
     frames: Vec<(u32, Value)>,
     last_frame: f64,
     idle: Vec<(u32, Value)>,
+    /// Promises for the end of some scrolling, and whether any of it was
+    /// interrupted.
+    waits: Vec<(Vec<u32>, bool, ObjId)>,
     /// Someone wants to know about changes of the layout.
     pub watching: bool,
     seen: u64,
@@ -55,6 +58,7 @@ impl Default for Timers {
             frames: Vec::new(),
             last_frame: -100.0,
             idle: Vec::new(),
+            waits: Vec::new(),
             watching: false,
             seen: u64::MAX,
             entered: now,
@@ -67,6 +71,7 @@ impl Timers {
         self.list.clear();
         self.frames.clear();
         self.idle.clear();
+        self.waits.clear();
         self.watching = false;
     }
     pub fn trace(&self, out: &mut Vec<Value>) {
@@ -75,6 +80,7 @@ impl Timers {
             out.extend(&t.args);
         }
         out.extend(self.frames.iter().chain(&self.idle).map(|f| f.1));
+        out.extend(self.waits.iter().map(|w| Value::Obj(w.2)));
     }
     /// Notes that the page has got to a stage.
     pub fn reach(&mut self, stage: usize) {
@@ -102,7 +108,8 @@ pub(crate) fn next_wake(core: &Core) -> Option<Instant> {
         return Some(Instant::now());
     }
     let frame = (!t.frames.is_empty() || (t.watching && t.seen != core.generation)).then_some(t.last_frame + FRAME);
-    let frame = [frame, super::motion::wake(core)].into_iter().flatten().reduce(f64::min);
+    let glide = (!core.glides.is_empty()).then_some(core.motion.now + FRAME);
+    let frame = [frame, glide, super::motion::wake(core)].into_iter().flatten().reduce(f64::min);
     let timer = t.list.iter().map(|t| t.due).reduce(f64::min);
     let due = match (frame, timer) {
         (Some(a), Some(b)) => a.min(b),
@@ -115,7 +122,7 @@ pub(crate) fn next_wake(core: &Core) -> Option<Instant> {
 pub(crate) fn is_busy(core: &Core, within: f64) -> bool {
     let t = &core.js.timers;
     let soon = t.now() + within;
-    !core.tasks.is_empty() || core.motion.is_busy(within) || t.list.iter().any(|t| t.every.is_none() && t.due <= soon)
+    !core.tasks.is_empty() || !core.glides.is_empty() || core.motion.is_busy(within) || t.list.iter().any(|t| t.every.is_none() && t.due <= soon)
 }
 
 /// Marks the start of code that the event loop runs.
@@ -164,6 +171,8 @@ pub(crate) fn tick(vm: &mut Vm) {
     let time = now(vm);
     if time - core(vm).motion.now >= FRAME - 1.0 {
         super::motion::frame(vm, time);
+        core(vm).step_glides(time);
+        end_glides(vm);
     }
     if time - js(vm).timers.last_frame >= FRAME - 1.0 {
         crate::interact::autofocus(vm);
@@ -189,6 +198,55 @@ pub(crate) fn tick(vm: &mut Vm) {
             vm.release(mark);
         }
     }
+}
+
+/// A promise for the end of some scrolling.
+pub(super) fn when_scrolled(vm: &mut Vm, ids: Vec<u32>) -> Res {
+    let p = vm.new_promise();
+    let mark = vm.mark();
+    vm.keep(Value::Obj(p));
+    if ids.is_empty() {
+        scroll_over(vm, p, false)?;
+    } else {
+        js(vm).timers.waits.push((ids, false, p));
+    }
+    vm.release(mark);
+    Ok(Value::Obj(p))
+}
+fn scroll_over(vm: &mut Vm, p: ObjId, early: bool) -> Res<()> {
+    let o = vm.new_object();
+    vm.keep(Value::Obj(o));
+    let key = vm.heap.key("interrupted");
+    vm.set(o, key, Value::Bool(early))?;
+    vm.resolve_promise(p, Value::Obj(o));
+    Ok(())
+}
+/// Tells those who wait that something has stopped scrolling.
+fn end_glides(vm: &mut Vm) {
+    let done = std::mem::take(&mut core(vm).glides.done);
+    if done.is_empty() {
+        return;
+    }
+    let mut over = Vec::new();
+    js(vm).timers.waits.retain_mut(|(ids, early, p)| {
+        for d in done.iter().filter(|d| ids.contains(&d.0)) {
+            *early |= d.1;
+        }
+        ids.retain(|i| !done.iter().any(|d| d.0 == *i));
+        if ids.is_empty() {
+            over.push((*p, *early));
+        }
+        !ids.is_empty()
+    });
+    let mark = vm.mark();
+    over.iter().for_each(|o| vm.keep(Value::Obj(o.0)));
+    for (p, early) in over {
+        if let Err(e) = scroll_over(vm, p, early) {
+            report(vm, e);
+        }
+    }
+    vm.release(mark);
+    checkpoint(vm);
 }
 
 /// Fires events for what other documents have stored.

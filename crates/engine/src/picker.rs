@@ -167,7 +167,7 @@ pub(crate) fn open(vm: &mut Vm, select: NodeId) -> bool {
     let shown = core_.doc.selected_option(select).filter(|o| all.contains(o));
     let to = core_.is_dialog(select).or(shown).or(all.first().copied());
     if let Some(o) = to {
-        js::scroll_into_view(core_, o, Align::Center, Align::Nearest);
+        js::scroll_into_view(core_, o, Align::Center, Align::Nearest, crate::glide::Pace::Instant, true);
         set_focus(vm, Some(o));
     }
     true
@@ -353,7 +353,7 @@ pub(crate) fn key_in_picker(vm: &mut Vm, k: &Key, m: Modifiers) -> bool {
     };
     if let Some(o) = to.filter(|&o| Some(o) != own) {
         set_focus(vm, Some(o));
-        js::scroll_into_view(core(vm), o, Align::Nearest, Align::Nearest);
+        js::scroll_into_view(core(vm), o, Align::Nearest, Align::Nearest, crate::glide::Pace::Instant, true);
     }
     true
 }

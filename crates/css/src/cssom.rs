@@ -2156,7 +2156,11 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
             if l.is_empty() { "none".into() } else { l.join(" ") }
         }
         "text-decoration-color" => color(s.text_decoration_color.unwrap_or(current)),
-        "text-overflow" => if s.text_overflow_ellipsis { "ellipsis" } else { "clip" }.into(),
+        "text-overflow" => match &s.text_overflow {
+            TextOverflow::Clip => "clip".into(),
+            TextOverflow::Ellipsis => "ellipsis".into(),
+            TextOverflow::Text(t) => quoted(t),
+        },
         "-webkit-line-clamp" => s.line_clamp.map_or("none".into(), |n| n.to_string()),
         "content" => match &s.content {
             None => "normal".into(),

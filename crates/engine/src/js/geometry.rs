@@ -3,7 +3,9 @@
 use super::classes as c;
 use super::*;
 use crate::core::find_fragment;
-use rustium_css::style::{Display, Overflow, Position};
+use crate::glide::Pace;
+use rustium_css::style::{ComputedStyle, Display, Overflow, Position};
+use rustium_css::values::Cursor;
 use rustium_js::object::Prop;
 use rustium_layout::{Fragment, FragmentKind};
 use rustium_paint::{scroll_area, scroll_range, Rect};
@@ -40,7 +42,8 @@ pub(super) fn own_keys(vm: &mut Vm, o: ObjId, class: u32) -> Res<Vec<PropKey>> {
 pub(crate) fn client_rect(core: &mut Core, n: NodeId) -> Option<Rect> {
     core.update();
     let (sx, sy) = core.scroll.page;
-    let r = *core.rects().get(&n)?;
+    let known = core.rects().get(&n).copied();
+    let r = known.or_else(|| core.shape_rect(n))?;
     Some(Rect { x0: r.x0 - sx, y0: r.y0 - sy, x1: r.x1 - sx, y1: r.y1 - sy })
 }
 
@@ -93,7 +96,7 @@ fn client_size(core: &mut Core, n: NodeId) -> (f32, f32) {
     match fragment(core, n) {
         Some((f, ..)) if !is_inline(f) => {
             let b = |i| f.style.border(i);
-            ((f.w - b(1) - b(3) - f.bars[0]).max(0.0), (f.h - b(0) - b(2) - f.bars[1]).max(0.0))
+            ((f.w - b(1) - b(3) - f.bars[1] - f.bars[3]).max(0.0), (f.h - b(0) - b(2) - f.bars[0] - f.bars[2]).max(0.0))
         }
         _ => (0.0, 0.0),
     }
@@ -118,24 +121,22 @@ fn scroll_position(core: &mut Core, n: NodeId) -> (f32, f32) {
 }
 
 /// Scrolls an element, or the page for its root, as far as possible.
-pub(crate) fn scroll_element(core: &mut Core, n: NodeId, x: Option<f32>, y: Option<f32>) {
+pub(crate) fn scroll_element(core: &mut Core, n: NodeId, x: Option<f32>, y: Option<f32>, pace: Pace) -> Option<u32> {
     core.update();
     if is_viewport(core, n) {
-        let (px, py) = core.scroll.page;
-        core.scroll_to(x.unwrap_or(px), y.unwrap_or(py));
-        return;
+        return move_page(core, x, y, pace);
     }
-    let Some((f, ..)) = fragment(core, n) else { return };
+    let (f, ..) = fragment(core, n)?;
     if is_inline(f) || f.style.overflow_x == Overflow::Visible && f.style.overflow_y == Overflow::Visible {
-        return;
+        return None;
     }
     let max = scroll_range(f);
     let old = core.scroll.elements.get(&n).copied().unwrap_or_default();
-    let new = (x.unwrap_or(old.0).clamp(max.x0, max.x1), y.unwrap_or(old.1).clamp(max.y0, max.y1));
-    if new != old {
-        core.scroll.elements.insert(n, new);
-        core.scrolled(Some(n));
-    }
+    core.move_to(Some(n), (x.unwrap_or(old.0).clamp(max.x0, max.x1), y.unwrap_or(old.1).clamp(max.y0, max.y1)), pace)
+}
+fn move_page(core: &mut Core, x: Option<f32>, y: Option<f32>, pace: Pace) -> Option<u32> {
+    let (r, (px, py)) = (core.scroll_range(), core.scroll.page);
+    core.move_to(None, (x.unwrap_or(px).clamp(r.x0, r.x1), y.unwrap_or(py).clamp(r.y0, r.y1)), pace)
 }
 
 /// Where the edge of a box goes in what scrolls it.
@@ -158,32 +159,104 @@ fn aligned(at: Align, (from, to): (f32, f32), size: f32) -> f32 {
     }
 }
 
-/// Scrolls everything around an element so that it can be seen.
-pub(crate) fn scroll_into_view(core: &mut Core, n: NodeId, block: Align, inline: Align) {
+/// The lengths on the four sides that a property like `scroll-margin` has.
+fn sides_of(s: &ComputedStyle, name: &str, size: (f32, f32)) -> [f32; 4] {
+    ["top", "right", "bottom", "left"].map(|side| {
+        let v = s.raw(&format!("{name}-{side}")).and_then(|v| Cursor::new(v, Default::default()).lp());
+        v.map_or(0.0, |l| l.resolve(if matches!(side, "top" | "bottom") { size.1 } else { size.0 }))
+    })
+}
+
+/// Scrolls everything around an element so that it can be seen, or only the
+/// next thing around it that can scroll.
+pub(crate) fn scroll_into_view(core: &mut Core, n: NodeId, block: Align, inline: Align, pace: Pace, nearest: bool) -> Vec<u32> {
     core.update();
+    let mut out = Vec::new();
+    let (Some(mut r), Some(s)) = (client_rect(core, n), core.styles.get(n).cloned()) else { return out };
+    let m = sides_of(&s, "scroll-margin", (0.0, 0.0));
+    r = Rect { x0: r.x0 - m[3], y0: r.y0 - m[0], x1: r.x1 + m[1], y1: r.y1 + m[2] };
+    // Which side things start at depends on how the text runs.
+    let course = s.text.course();
+    let physical = |at: Align, start: usize| match at {
+        Align::Start if matches!(start, 1 | 2) => Align::End,
+        Align::End if matches!(start, 1 | 2) => Align::Start,
+        at => at,
+    };
+    let (block, inline) = (physical(block, course.block_sides()[0]), physical(inline, course.inline_sides()[0]));
+    let (across, down) = if course.inline_sides()[0] % 2 == 1 { (inline, block) } else { (block, inline) };
+    let mut fixed = s.position == Position::Fixed;
     let mut up = core.doc.flat_parent(n);
     while let Some(p) = up {
         up = core.doc.flat_parent(p);
-        let clips = core.styles.get(p).is_some_and(|s| s.overflow_y != Overflow::Visible || s.overflow_x != Overflow::Visible);
-        if !clips || is_viewport(core, p) {
+        let Some(s) = core.styles.get(p).cloned() else { continue };
+        if fixed && !s.holds_fixed() {
             continue;
         }
-        let (Some(r), Some(port)) = (client_rect(core, n), client_rect(core, p)) else { continue };
+        fixed = s.position == Position::Fixed;
+        if !s.is_scroll_container() || is_viewport(core, p) {
+            continue;
+        }
+        let Some(port) = client_rect(core, p) else { continue };
         let (w, h) = client_size(core, p);
-        let border = fragment(core, p).map_or((0.0, 0.0), |(f, ..)| (f.style.border(3), f.style.border(0)));
-        let (px, py) = (port.x0 + border.0, port.y0 + border.1);
-        let dx = aligned(inline, (r.x0 - px, r.x1 - px), w);
-        let dy = aligned(block, (r.y0 - py, r.y1 - py), h);
+        let Some((f, ..)) = fragment(core, p) else { continue };
+        let pad = sides_of(&s, "scroll-padding", (w, h));
+        let (px, py) = (port.x0 + s.border(3) + f.bars[3] + pad[3], port.y0 + s.border(0) + f.bars[0] + pad[0]);
+        let (w, h) = ((w - pad[1] - pad[3]).max(0.0), (h - pad[0] - pad[2]).max(0.0));
+        let dx = aligned(across, (r.x0 - px, r.x1 - px), w);
+        let dy = aligned(down, (r.y0 - py, r.y1 - py), h);
+        let max = scroll_range(f);
         let old = scroll_position(core, p);
-        scroll_element(core, p, Some(old.0 + dx), Some(old.1 + dy));
+        let to = ((old.0 + dx).clamp(max.x0, max.x1), (old.1 + dy).clamp(max.y0, max.y1));
+        out.extend(core.move_to(Some(p), to, pace));
+        // This is where it will be.
+        r = Rect { x0: r.x0 + old.0 - to.0, x1: r.x1 + old.0 - to.0, y0: r.y0 + old.1 - to.1, y1: r.y1 + old.1 - to.1 };
+        if nearest {
+            return out;
+        }
     }
-    let Some(r) = client_rect(core, n) else { return };
-    let dx = aligned(inline, (r.x0, r.x1), core.port().0);
-    let dy = aligned(block, (r.y0, r.y1), core.port().1);
+    if fixed {
+        return out;
+    }
+    let (w, h) = core.port();
+    let pad = core.doc.document_element().and_then(|r| core.styles.get(r)).map_or([0.0; 4], |s| sides_of(s, "scroll-padding", (w, h)));
+    let (w, h) = ((w - pad[1] - pad[3]).max(0.0), (h - pad[0] - pad[2]).max(0.0));
+    let dx = aligned(across, (r.x0 - pad[3], r.x1 - pad[3]), w);
+    let dy = aligned(down, (r.y0 - pad[0], r.y1 - pad[0]), h);
     let (x, y) = core.scroll.page;
-    if dx != 0.0 || dy != 0.0 {
-        core.scroll_to(x + dx, y + dy);
+    out.extend(move_page(core, Some(x + dx), Some(y + dy), pace));
+    out
+}
+
+/// The nearest box that scrolls an element, for `scrollParent()`.
+fn scroll_parent(core: &mut Core, n: NodeId) -> Option<NodeId> {
+    core.update();
+    fragment(core, n)?;
+    let page = if core.quirks() { core.doc.descendants(core.doc.page).find(|&n| core.doc.is_html(n, "body")) } else { core.doc.document_element() };
+    if Some(n) == page || core.doc.document_element() == Some(n) {
+        return None;
     }
+    let mut position = core.styles.get(n)?.position;
+    let mut up = core.doc.flat_parent(n);
+    while let Some(p) = up {
+        up = core.doc.flat_parent(p);
+        let Some(s) = core.styles.get(p) else { continue };
+        let holds = match position {
+            Position::Fixed => s.holds_fixed(),
+            Position::Absolute => s.is_positioned() || s.holds_fixed(),
+            _ => true,
+        };
+        if !holds {
+            continue;
+        }
+        if is_viewport(core, p) {
+            break;
+        }
+        if s.is_scroll_container() && event::retarget(core, p, Some(n)) == p {
+            return Some(p);
+        }
+        position = s.position;
+    }
+    if position == Position::Fixed { None } else { page }
 }
 
 fn offset_parent(core: &Core, n: NodeId) -> Option<NodeId> {
@@ -250,31 +323,73 @@ fn scroll_args(vm: &mut Vm, args: &[Value]) -> Res<(Option<f32>, Option<f32>)> {
     }
     Ok((get(vm, args[0])?, get(vm, args[1])?))
 }
+/// The `behavior` in the options for scrolling.
+fn pace_arg(vm: &mut Vm, args: &[Value], at: usize) -> Res<Pace> {
+    let o = arg(args, at);
+    if args.len() > at + 1 || o.as_obj().is_none() {
+        return Ok(Pace::Auto);
+    }
+    let v = member(vm, o, "behavior")?;
+    if v.is_undefined() {
+        return Ok(Pace::Auto);
+    }
+    match vm.to_text(v)?.as_str() {
+        "auto" => Ok(Pace::Auto),
+        "instant" => Ok(Pace::Instant),
+        "smooth" => Ok(Pace::Smooth),
+        k => Err(vm.type_error(format!("The provided value '{k}' is not a valid enum value of type ScrollBehavior."))),
+    }
+}
+/// `scrollTo()` and `scrollBy()` of elements, or of the page.
+fn scroll(vm: &mut Vm, n: Option<NodeId>, args: &[Value], by: bool) -> Res {
+    let r = try_scroll(vm, n, args, by);
+    promised(vm, r)
+}
+/// What is wrong with the arguments is told by the promise.
+fn promised(vm: &mut Vm, r: Res) -> Res {
+    match r {
+        Err(e) => {
+            let p = vm.new_promise();
+            vm.reject_promise(p, e);
+            Ok(Value::Obj(p))
+        }
+        r => r,
+    }
+}
+fn try_scroll(vm: &mut Vm, n: Option<NodeId>, args: &[Value], by: bool) -> Res {
+    let one = args.len() == 1;
+    if one && !matches!(args[0], Value::Undefined | Value::Null) && args[0].as_obj().is_none() {
+        return Err(vm.type_error("The provided value is not of type 'ScrollToOptions'."));
+    }
+    let pace = if one { pace_arg(vm, args, 0)? } else { Pace::Auto };
+    let (mut x, mut y) = scroll_args(vm, args)?;
+    let core = super::frames::fitted(vm);
+    core.update();
+    if by {
+        let old = n.map_or(core.scroll.page, |n| scroll_position(core, n));
+        (x, y) = (Some(old.0 + x.unwrap_or(0.0)), Some(old.1 + y.unwrap_or(0.0)));
+    }
+    let id = match n {
+        Some(n) => scroll_element(core, n, x, y, pace),
+        None => move_page(core, x, y, pace),
+    };
+    super::window::when_scrolled(vm, id.into_iter().collect())
+}
 fn scroll_to(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     let n = element(vm, this)?;
-    let (x, y) = scroll_args(vm, args)?;
-    scroll_element(super::frames::fitted(vm), n, x, y);
-    Ok(Value::Undefined)
-}
-/// `window.scrollTo()` and `window.scrollBy()`.
-fn scroll_page(vm: &mut Vm, args: &[Value], by: bool) -> Res {
-    let (x, y) = scroll_args(vm, args)?;
-    super::frames::refit(vm);
-    let core = core(vm);
-    core.update();
-    let (px, py) = core.scroll.page;
-    if by {
-        core.scroll_to(px + x.unwrap_or(0.0), py + y.unwrap_or(0.0));
-    } else {
-        core.scroll_to(x.unwrap_or(px), y.unwrap_or(py));
-    }
-    Ok(Value::Undefined)
+    scroll(vm, Some(n), args, false)
 }
 
 fn into_view(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     let n = element(vm, this)?;
+    let r = try_into_view(vm, n, args);
+    promised(vm, r)
+}
+fn try_into_view(vm: &mut Vm, n: NodeId, args: &[Value]) -> Res {
     let o = arg(args, 0);
     let (mut block, mut inline) = (Align::Start, Align::Nearest);
+    let pace = pace_arg(vm, args, 0)?;
+    let mut nearest = false;
     if o.as_obj().is_some() {
         for (name, to) in [("block", &mut block), ("inline", &mut inline)] {
             let v = member(vm, o, name)?;
@@ -287,39 +402,53 @@ fn into_view(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
                 };
             }
         }
+        let v = member(vm, o, "container")?;
+        nearest = !v.is_undefined() && vm.to_text(v)?.as_str() == "nearest";
     } else if !o.is_undefined() && !vm.truthy(o) {
         block = Align::End;
     }
-    scroll_into_view(super::frames::fitted(vm), n, block, inline);
-    Ok(Value::Undefined)
+    let ids = scroll_into_view(super::frames::fitted(vm), n, block, inline, pace, nearest);
+    super::window::when_scrolled(vm, ids)
 }
 
 /// Elements under a point, topmost first.
 fn at_point(vm: &mut Vm, args: &[Value], all: bool) -> Res<Vec<NodeId>> {
+    if args.len() < 2 {
+        let n = args.len();
+        return Err(vm.type_error(format!("2 arguments required, but only {n} present.")));
+    }
     let (x, y) = (number(vm, args, 0)? as f32, number(vm, args, 1)? as f32);
+    if !x.is_finite() || !y.is_finite() {
+        return Err(vm.type_error("The provided double value is non-finite."));
+    }
     super::frames::refit(vm);
     let core = core(vm);
     core.update();
     if !(0.0..=core.viewport.width).contains(&x) || !(0.0..=core.viewport.height).contains(&y) {
         return Ok(Vec::new());
     }
-    let mut hit = core.hit(x, y).node.or(core.doc.document_element());
-    while let Some(n) = hit.filter(|&n| core.doc.element(n).is_none()) {
-        hit = core.doc.flat_parent(n);
+    let hit = core.hit(x, y);
+    let root = core.doc.document_element();
+    let mut found = if all { hit.all } else { hit.node.into_iter().collect() };
+    found.reverse();
+    if all || found.is_empty() {
+        found.retain(|n| Some(*n) != root);
+        found.extend(root);
     }
-    let Some(n) = hit else { return Ok(Vec::new()) };
-    if !all {
-        return Ok(vec![event::retarget(core, n, Some(core.doc.page))]);
+    let mut out: Vec<NodeId> = Vec::new();
+    for n in found {
+        let mut n = Some(n);
+        while let Some(m) = n.filter(|&n| core.doc.element(n).is_none()) {
+            n = core.doc.flat_parent(m);
+        }
+        // Parts of tables do not count on their own.
+        let row = |s: &ComputedStyle| s.display.is_table_part() && !matches!(s.display, Display::TableCell | Display::TableCaption);
+        let Some(n) = n.filter(|&n| !all || !core.styles.get(n).is_some_and(|s| row(s))) else { continue };
+        let n = event::retarget(core, n, Some(core.doc.page));
+        if !out.contains(&n) {
+            out.push(n);
+        }
     }
-    let rects = core.rects();
-    let (sx, sy) = core.scroll.page;
-    let covers = |n: &NodeId| {
-        rects.get(n).is_some_and(|r| (r.x0..r.x1).contains(&(x + sx)) && (r.y0..r.y1).contains(&(y + sy)))
-    };
-    let chain = core.ancestors(Some(n));
-    let chain = chain.into_iter().filter(|a| core.doc.element(*a).is_some() && (*a == n || covers(a)));
-    let mut out: Vec<NodeId> = chain.map(|a| event::retarget(core, a, Some(core.doc.page))).collect();
-    out.dedup();
     Ok(out)
 }
 
@@ -409,8 +538,8 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let v = v.map(|v| Value::Num(v as f64)).to_vec();
             Ok(Value::Obj(vm.new_array(v)))
         }),
-        M::Fn("scrollTo", 0, |vm, _, args| scroll_page(vm, args, false)),
-        M::Fn("scrollBy", 0, |vm, _, args| scroll_page(vm, args, true)),
+        M::Fn("scrollTo", 0, |vm, _, args| scroll(vm, None, args, false)),
+        M::Fn("scrollBy", 0, |vm, _, args| scroll(vm, None, args, true)),
         // The lines that path data stands for.
         M::Fn("pathLines", 1, |vm, _, args| {
             let d = text(vm, args, 0)?;
@@ -503,7 +632,7 @@ macro_rules! border {
             super::frames::refit(vm);
             let core = core(vm);
             core.update();
-            round(fragment(core, n).filter(|f| !is_inline(f.0)).map_or(0.0, |(f, ..)| f.style.border($side)))
+            round(fragment(core, n).filter(|f| !is_inline(f.0)).map_or(0.0, |(f, ..)| f.style.border($side) + f.bars[$side]))
         })
     };
 }
@@ -599,7 +728,7 @@ pub(super) const DEFS: &[Def] = &[
                 |vm, this, args| {
                     let n = element(vm, this)?;
                     let v = number(vm, args, 0)? as f32;
-                    scroll_element(super::frames::fitted(vm), n, Some(if v.is_finite() { v } else { 0.0 }), None);
+                    scroll_element(super::frames::fitted(vm), n, Some(if v.is_finite() { v } else { 0.0 }), None, Pace::Auto);
                     Ok(Value::Undefined)
                 },
             ),
@@ -612,7 +741,7 @@ pub(super) const DEFS: &[Def] = &[
                 |vm, this, args| {
                     let n = element(vm, this)?;
                     let v = number(vm, args, 0)? as f32;
-                    scroll_element(super::frames::fitted(vm), n, None, Some(if v.is_finite() { v } else { 0.0 }));
+                    scroll_element(super::frames::fitted(vm), n, None, Some(if v.is_finite() { v } else { 0.0 }), Pace::Auto);
                     Ok(Value::Undefined)
                 },
             ),
@@ -620,11 +749,12 @@ pub(super) const DEFS: &[Def] = &[
             M::Fn("scrollTo", 0, scroll_to),
             M::Fn("scrollBy", 0, |vm, this, args| {
                 let n = element(vm, this)?;
-                let (x, y) = scroll_args(vm, args)?;
-                let core = core(vm);
-                let old = scroll_position(core, n);
-                scroll_element(core, n, Some(old.0 + x.unwrap_or(0.0)), Some(old.1 + y.unwrap_or(0.0)));
-                Ok(Value::Undefined)
+                scroll(vm, Some(n), args, true)
+            }),
+            M::Fn("scrollParent", 0, |vm, this, _| {
+                let n = element(vm, this)?;
+                let p = scroll_parent(super::frames::fitted(vm), n);
+                Ok(wrap_opt(vm, p))
             }),
             M::Fn("scrollIntoView", 0, into_view),
             M::Fn("scrollIntoViewIfNeeded", 0, |vm, this, args| {
@@ -635,7 +765,7 @@ pub(super) const DEFS: &[Def] = &[
                     .is_some_and(|r| r.y0 < 0.0 || r.y1 > core.viewport.height || r.x0 < 0.0 || r.x1 > core.viewport.width);
                 if hidden {
                     let a = if center { Align::Center } else { Align::Nearest };
-                    scroll_into_view(core, n, a, a);
+                    scroll_into_view(core, n, a, a, Pace::Instant, false);
                 }
                 Ok(Value::Undefined)
             }),

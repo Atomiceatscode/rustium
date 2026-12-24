@@ -1,6 +1,7 @@
 //! Computed style. Inherited properties live in [`TextStyle`], which is shared
 //! between elements until one of them changes it.
 
+use crate::tokenizer::Token;
 use crate::values::{Color, Lp, Size};
 use std::rc::Rc;
 
@@ -89,6 +90,16 @@ impl Display {
             _ => Display::Block,
         }
     }
+}
+
+/// What there is at the end of a line that does not fit.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum TextOverflow {
+    #[default]
+    Clip,
+    Ellipsis,
+    /// Other text in place of the dots.
+    Text(Rc<str>),
 }
 
 macro_rules! keywords {
@@ -825,7 +836,7 @@ pub struct ComputedStyle {
     pub unicode_bidi: UnicodeBidi,
     pub text_decoration: DecorationLines,
     pub text_decoration_color: Option<Color>,
-    pub text_overflow_ellipsis: bool,
+    pub text_overflow: TextOverflow,
     /// `-webkit-line-clamp`.
     pub line_clamp: Option<u32>,
     /// `display: -webkit-box`, the first draft of flexbox.
@@ -989,7 +1000,7 @@ impl Default for ComputedStyle {
             unicode_bidi: UnicodeBidi::Normal,
             text_decoration: DecorationLines::default(),
             text_decoration_color: None,
-            text_overflow_ellipsis: false,
+            text_overflow: TextOverflow::Clip,
             line_clamp: None,
             tries: None,
             legacy_box: false,
@@ -1136,6 +1147,26 @@ impl ComputedStyle {
     pub fn clips(&self) -> bool {
         self.overflow_x != Overflow::Visible || self.overflow_y != Overflow::Visible
     }
+    /// Whether `contain` keeps everything drawn within the box.
+    pub fn contains_paint(&self) -> bool {
+        let keeps = |t: &Token| ["paint", "strict", "content"].iter().any(|k| t.is_ident(k));
+        !self.display.is_inline_box() && self.raw("contain").is_some_and(|v| v.iter().any(keeps))
+    }
+    /// The box that `overflow: clip` cuts at, if one is named, and how far
+    /// beyond it.
+    pub fn clip_margin(&self) -> (Option<ClipBox>, f32) {
+        let (mut b, mut by) = (None, 0.0);
+        for t in self.raw("overflow-clip-margin").into_iter().flat_map(|v| v.iter()) {
+            match t {
+                Token::Dimension(v, _) => by = *v,
+                t if t.is_ident("content-box") => b = Some(ClipBox::Content),
+                t if t.is_ident("padding-box") => b = Some(ClipBox::Padding),
+                t if t.is_ident("border-box") => b = Some(ClipBox::Border),
+                _ => {}
+            }
+        }
+        (b, by)
+    }
     /// How wide scroll bars are, given their usual width.
     pub fn bar_width(&self, usual: f32) -> f32 {
         match (self.scrollbar_width, self.scrollbar) {
@@ -1146,6 +1177,12 @@ impl ComputedStyle {
             _ => usual,
         }
     }
+    /// Whether the space of scroll bars is kept on one or both of the sides
+    /// that lines start and end at.
+    pub fn gutters(&self) -> (bool, bool) {
+        let has = |k: &str| self.raw("scrollbar-gutter").is_some_and(|v| v.iter().any(|t| matches!(t, crate::tokenizer::Token::Ident(i) if i.eq_ignore_ascii_case(k))));
+        (has("stable"), has("both-edges"))
+    }
     /// Clips and can be scrolled, if only by scripts.
     pub fn is_scroll_container(&self) -> bool {
         let scrolls = |o| matches!(o, Overflow::Hidden | Overflow::Scroll | Overflow::Auto);
@@ -1154,6 +1191,14 @@ impl ComputedStyle {
     pub fn has_background(&self) -> bool {
         self.background_fill().a != 0 || self.background.has_image()
     }
+}
+
+/// The edges that `overflow-clip-margin` counts from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipBox {
+    Content,
+    Padding,
+    Border,
 }
 
 impl TextStyle {

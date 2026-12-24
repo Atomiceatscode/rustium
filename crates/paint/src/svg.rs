@@ -107,7 +107,7 @@ pub fn hit(
     at: (f32, f32),
     fonts: &mut FontContext,
     res: &mut Resources,
-) -> Option<NodeId> {
+) -> Vec<NodeId> {
     // Clip paths only have to be known at this one pixel.
     let (x, y) = (at.0.floor() as i32, at.1.floor() as i32);
     let clip = Clip::new(Bounds { x0: x, y0: y, x1: x + 1, y1: y + 1 });
@@ -116,11 +116,11 @@ pub fn hit(
     let mut r = Renderer::new(scene.doc, scene.styles, node, clip, &mut canvas, size, Some(fonts), Some(res));
     (r.scene, r.foreign) = (Some(scene), foreign);
     r.base = m.mean_scale();
-    r.mode = Mode::Probe(at.0, at.1, None);
+    r.mode = Mode::Probe(at.0, at.1, Vec::new());
     r.viewport_element(node, content, m, 0);
     match r.mode {
         Mode::Probe(_, _, found) => found,
-        _ => None,
+        _ => Vec::new(),
     }
 }
 
@@ -133,6 +133,20 @@ pub fn foreign_spaces(doc: &Document, styles: &StyleTree, node: NodeId, content:
     r.viewport_element(node, content, &Matrix::IDENTITY, 0);
     match r.mode {
         Mode::Locate(l) => l,
+        _ => Vec::new(),
+    }
+}
+
+/// The bounding boxes of the elements inside an `<svg>` element, whose content
+/// box is given.
+pub fn boxes(doc: &Document, styles: &StyleTree, node: NodeId, content: &Rect, fonts: &mut FontContext, res: &mut Resources) -> Vec<(NodeId, Rect)> {
+    let mut canvas = Canvas::new(1, 1);
+    let clip = Clip::new(canvas.bounds());
+    let mut r = Renderer::new(doc, styles, node, clip, &mut canvas, (content.w(), content.h()), Some(fonts), Some(res));
+    r.mode = Mode::Boxes(Vec::new());
+    r.viewport_element(node, content, &Matrix::IDENTITY, 0);
+    match r.mode {
+        Mode::Boxes(l) => l,
         _ => Vec::new(),
     }
 }
@@ -927,6 +941,12 @@ impl<'a> Renderer<'a> {
             m = m.then(transform(t));
         }
         self.current = n;
+        if matches!(self.mode, Mode::Boxes(_)) && self.used.is_none() {
+            let b = self.bounding_box(n, &style, depth).unwrap_or_default().map(&m);
+            if let Mode::Boxes(l) = &mut self.mode {
+                l.push((n, b));
+            }
+        }
         match self.mode {
             Mode::Draw if self.has_effects(&style) => return self.with_effects(n, &style, &m, depth),
             Mode::Probe(..) if style.raw("clip-path").is_some() => {
@@ -1114,14 +1134,14 @@ impl<'a> Renderer<'a> {
         match &mut self.mode {
             Mode::Measure(_) => self.mode.measure(area.map(m)),
             Mode::Locate(l) => l.push((n, *m)),
-            Mode::Stencil(_) => {}
+            Mode::Stencil(_) | Mode::Boxes(_) => {}
             Mode::Draw | Mode::Probe(..) => {
                 let (Some(scene), Some(boxes)) = (self.scene, boxes) else { return };
                 let (Some(fonts), Some(res)) = (self.fonts.as_deref_mut(), self.res.as_deref_mut()) else { return };
                 let at = if let Mode::Probe(x, y, _) = self.mode { Some((x, y)) } else { None };
                 let hit = crate::paint_foreign(scene, boxes, m, &self.clip, at, self.canvas, fonts, res);
-                if let (Mode::Probe(_, _, found), Some(hit)) = (&mut self.mode, hit) {
-                    *found = Some(self.used.unwrap_or(hit));
+                if let Mode::Probe(_, _, found) = &mut self.mode {
+                    found.extend(hit.into_iter().map(|hit| self.used.unwrap_or(hit)));
                 }
             }
         }
@@ -1146,7 +1166,7 @@ impl<'a> Renderer<'a> {
                 return;
             }
             Mode::Probe(..) => return self.probe(shape, s, m, fill),
-            Mode::Locate(_) => return,
+            Mode::Locate(_) | Mode::Boxes(_) => return,
         }
         if !t.visible {
             return;
@@ -1256,7 +1276,7 @@ impl<'a> Renderer<'a> {
 
     fn found(&mut self) {
         if let Mode::Probe(_, _, found) = &mut self.mode {
-            *found = self.used.or(Some(self.current));
+            found.push(self.used.unwrap_or(self.current));
         }
     }
 

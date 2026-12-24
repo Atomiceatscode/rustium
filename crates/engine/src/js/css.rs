@@ -249,7 +249,7 @@ fn used(core: &Core, n: NodeId, s: &ComputedStyle) -> Option<Used> {
     // The content box of the parent, or the viewport.
     let (left, right) = match parent {
         Some((p, px, _)) => {
-            (px + p.style.border(3) + p.padding[3], px + p.w - p.style.border(1) - p.padding[1] - p.bars[0])
+            (px + p.style.border(3) + p.padding[3] + p.bars[3], px + p.w - p.style.border(1) - p.padding[1] - p.bars[1])
         }
         None => (0.0, core.port().0),
     };
@@ -259,7 +259,7 @@ fn used(core: &Core, n: NodeId, s: &ComputedStyle) -> Option<Used> {
         if s.border_box {
             (f.w, f.h)
         } else {
-            ((f.w - edge(1, 3) - f.bars[0]).max(0.0), (f.h - edge(0, 2) - f.bars[1]).max(0.0))
+            ((f.w - edge(1, 3) - f.bars[1] - f.bars[3]).max(0.0), (f.h - edge(0, 2) - f.bars[0] - f.bars[2]).max(0.0))
         }
     });
     let margin = std::array::from_fn(|i| match &s.margin[i] {
@@ -280,7 +280,7 @@ fn used(core: &Core, n: NodeId, s: &ComputedStyle) -> Option<Used> {
         let inside = |p: NodeId, content: bool| {
             let (h, hx, hy) = find(p)?;
             let side = |i: usize| h.style.border(i) + if content { h.padding[i] } else { 0.0 };
-            Some([hx + side(3), hy + side(0), hx + h.w - side(1) - h.bars[0], hy + h.h - side(2) - h.bars[1]])
+            Some([hx + side(3) + h.bars[3], hy + side(0) + h.bars[0], hx + h.w - side(1) - h.bars[1], hy + h.h - side(2) - h.bars[2]])
         };
         let above = |test: &dyn Fn(&ComputedStyle) -> bool| std::iter::successors(core.doc.flat_parent(n), up).find(|&p| core.styles.get(p).is_some_and(|s| test(s)));
         let port = [0.0, 0.0, core.port().0, core.port().1];
@@ -483,7 +483,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         }),
         M::Fn("matchMedia", 1, |vm, _, args| {
             let t = rustium_css::tokenizer::tokenize(&text(vm, args, 0)?);
-            let vp = core(vm).viewport;
+            let vp = super::frames::fitted(vm).viewport;
             Ok(Value::Bool(rustium_css::media::matches(&t, &vp)))
         }),
         // The state and the text of every `@font-face` rule in use.

@@ -1054,10 +1054,13 @@ fn mouse_position(vm: &mut Vm, this: Value) -> (f64, f64) {
 fn mouse_offset(vm: &mut Vm, this: Value) -> Res<(f64, f64)> {
     let (x, y) = mouse_position(vm, this);
     let target = data(vm, this)?.target.get();
-    let Some(n) = as_node(vm, target) else { return Ok((x, y)) };
-    super::frames::refit(vm);
-    let core = core(vm);
+    let target = as_node(vm, target);
+    let core = super::frames::fitted(vm);
     core.update();
+    let Some(n) = target else {
+        let (sx, sy) = core.scroll.page;
+        return Ok((x + sx as f64, y + sy as f64));
+    };
     Ok(core.element_rect(n).map_or((x, y), |r| {
         let (sx, sy) = core.scroll.page;
         let border = core.styles.get(n).map_or((0.0, 0.0), |s| (s.border(3), s.border(0)));

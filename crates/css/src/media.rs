@@ -115,8 +115,8 @@ fn feature_function(name: &str, t: &[Token]) -> bool {
 
 /// Whether a property that is only stored has an effect too.
 fn is_done(name: &str, value: &[Token]) -> bool {
-    const MISSING: [&str; 16] = [
-        "anchor-", "position-", "view-", "scroll-timeline", "animation-timeline", "animation-range", "timeline-", "offset",
+    const MISSING: [&str; 14] = [
+        "view-", "scroll-timeline", "animation-timeline", "animation-range", "timeline-", "offset",
         "initial-letter", "corner-", "interpolate-size", "column", "reading-", "field-sizing", "text-box", "ruby-",
     ];
     let name = name.to_ascii_lowercase();
