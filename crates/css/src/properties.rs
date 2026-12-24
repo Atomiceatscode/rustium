@@ -1249,11 +1249,13 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
             }
             Some(())
         }
-        "flex-grow" => set!(s.flex_grow, c.number()?.max(0.0)),
-        "flex-shrink" => set!(s.flex_shrink, c.number()?.max(0.0)),
+        "flex-grow" => set!(s.flex_grow, flex_factor(c)?),
+        "flex-shrink" => set!(s.flex_shrink, flex_factor(c)?),
         "flex-basis" => set!(s.flex_basis, if c.eat_ident("content") { Size::MaxContent } else { sizing(c, true)? }),
         "flex" => {
-            let (mut g, mut sh, mut b) = (1.0, 1.0, Size::Lp(Lp::ZERO));
+            // Without a basis it is `0%`, which is the content where nothing
+            // is known that it could be a part of.
+            let (mut g, mut sh, mut b) = (1.0, 1.0, Size::Lp(Lp::pct(0.0)));
             if c.eat_ident("none") {
                 (g, sh, b) = (0.0, 0.0, Size::Auto);
             } else if c.eat_ident("auto") {
@@ -1261,7 +1263,7 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
             } else {
                 let mut numbers = 0;
                 while !c.done() {
-                    if let Some(n) = c.number() {
+                    if let Some(n) = flex_factor(c) {
                         match numbers {
                             0 => g = n,
                             1 => sh = n,
@@ -1345,6 +1347,14 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
 
 
 // ---- value helpers ----------------------------------------------------
+
+/// A number that is not negative, as `flex` takes them.
+fn flex_factor(c: &mut Cur) -> Option<f32> {
+    if matches!(c.peek(), Some(Token::Number(n)) if *n < 0.0) {
+        return None;
+    }
+    Some(c.number()?.clamp(0.0, 1e30))
+}
 
 /// Parses one to four values in top/right/bottom/left order.
 pub(crate) fn sides<'a, T: Clone>(c: &mut Cur<'a>, f: impl Fn(&mut Cur<'a>) -> Option<T>) -> Option<[T; 4]> {

@@ -323,7 +323,7 @@ impl Layouter<'_> {
         let (mut contents, last) = self.flow_contents(
             id,
             (w - e.bp_h()).max(0.0),
-            h.map(|h| (h - e.bp_v()).max(0.0)),
+            self.height_for_children(id, h.map(|h| (h - e.bp_v()).max(0.0)), ch, &e),
             &mut inner,
             e.bp(TOP) == 0.0,
         );
@@ -333,7 +333,7 @@ impl Layouter<'_> {
         let empty = contents.height == 0.0;
         if collapses_bottom {
             bottom = bottom.join(last);
-        } else {
+        } else if e.bp(BOTTOM) != 0.0 || !self.has_ratio_height(id, &c, &e) {
             contents.height += last.value();
         }
         let natural = contents.height + e.bp_v();
@@ -547,7 +547,7 @@ impl Layouter<'_> {
         let s = &b.style;
         let e = self.edges(id, 0.0);
         let zero = |z: &Size| matches!(z, Size::Auto) || *z == Size::Lp(Lp::ZERO);
-        if self.establishes_bfc(id) || e.bp_v() != 0.0 || !zero(&s.height) || !zero(&s.min_height) {
+        if self.establishes_bfc(id) || e.bp_v() != 0.0 || s.aspect_ratio.is_some() || !zero(&s.height) || !zero(&s.min_height) {
             return false;
         }
         match b.kind {

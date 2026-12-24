@@ -309,7 +309,7 @@ impl Layouter<'_> {
             let room = c.cbh.unwrap_or_else(|| self.view_along(inner));
             let width = c.height.map_or(Width::Shrink(room), Width::Exact);
             let height = if let Width::Exact(w) = c.width { Some(w) } else { None };
-            let k = Constraint { cbw: room, cbh: Some(c.cbw), width, height, auto_height: false, auto_width: c.auto_height };
+            let k = Constraint { cbw: room, cbh: Some(c.cbw), width, height, auto_height: false, auto_width: c.auto_height, loose: false, unlimited: false };
             self.layout(inner, k)
         } else {
             self.layout(inner, c)

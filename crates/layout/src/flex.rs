@@ -23,6 +23,8 @@ struct Item {
     main_pos: f32,
     cross_pos: f32,
     frozen: bool,
+    /// Its margins, once those that are `auto` have a size.
+    used: [f32; 4],
 }
 
 /// The sides of the main and cross axes.
@@ -71,13 +73,26 @@ impl Layouter<'_> {
     /// The automatic minimum width of a flex or grid item.
     pub(crate) fn auto_min_width(&mut self, id: BoxId, cw: f32, e: &Edges) -> f32 {
         let s = self.style(id);
-        if s.clips() && !matches!(self.tree.get(id).kind, BoxKind::Replaced(_)) {
+        if s.is_scroll_container() && !matches!(self.tree.get(id).kind, BoxKind::Replaced(_)) {
             return e.bp_h();
         }
-        let content = self.content_intrinsic(id).0 - self.edges(id, 0.0).bp_h() + e.bp_h();
-        let mut limit = |z: &Size| self.resolve_width(id, z, cw, cw, e).unwrap_or(f32::INFINITY);
-        let specified = if s.width.is_content() { f32::INFINITY } else { limit(&s.width) };
-        content.min(specified).min(limit(&s.max_width))
+        let without = self.edges(id, 0.0);
+        let b = self.tree.get(id);
+        // Check boxes and radio buttons have nothing inside, only their size.
+        let content = if b.control.is_none() && b.children.is_empty() && b.node.is_some_and(|n| self.doc.is_html(n, "input")) {
+            if matches!(&s.width, Size::Lp(l) if l.has_pct()) { e.bp_h() } else { f32::INFINITY }
+        } else {
+            self.widths_by_ratio(id, &without).0 - without.bp_h() + e.bp_h()
+        };
+        let limit = |this: &mut Self, z: &Size| this.resolve_width(id, z, cw, cw, e).unwrap_or(f32::INFINITY);
+        let can_shrink = self.is_compressible(id) && b.control.is_some();
+        let specified = match &s.width {
+            z if z.is_content() => f32::INFINITY,
+            // Percentages are nothing for what can shrink to nothing.
+            z @ Size::Lp(l) if l.has_pct() && can_shrink => self.resolve_width(id, z, 0.0, 0.0, e).unwrap_or(f32::INFINITY),
+            z => limit(self, z),
+        };
+        content.min(specified).min(limit(self, &s.max_width))
     }
 
     fn flex_item(&mut self, id: BoxId, ax: Axes, cw: f32, ch: Option<f32>, container: &ComputedStyle) -> Item {
@@ -95,7 +110,6 @@ impl Layouter<'_> {
             && s.height == Size::Auto
             && s.margin[TOP] != Size::Auto
             && s.margin[BOTTOM] != Size::Auto
-            && !(s.aspect_ratio.is_some() && to.to != Align::Stretch)
     }
 
     fn make_item(&mut self, id: BoxId, ax: Axes, cw: f32, ch: Option<f32>, container: &ComputedStyle) -> Item {
@@ -120,9 +134,9 @@ impl Layouter<'_> {
             main_pos: 0.0,
             cross_pos: 0.0,
             frozen: false,
+            used: e.margin,
         };
         if ax.row {
-            let bp = e.bp_h();
             let avail = cw - e.margin_h();
             let basis = if s.flex_basis == Size::Auto { &s.width } else { &s.flex_basis };
             let mut auto = |this: &mut Self| {
@@ -134,13 +148,7 @@ impl Layouter<'_> {
             };
             item.base = match self.width_of(id, basis, cw, avail, &e, &mut auto) {
                 Some(w) => w,
-                None => {
-                    let c = Constraint::new(cw, ch, Width::Shrink(f32::MAX));
-                    match s.aspect_ratio.and_then(|_| self.definite_height(id, &c, &e, bp)) {
-                        Some(h) if height_of(s, &s.height, ch, &e, None).is_some() => width_by_ratio(s, h, s.aspect_ratio.unwrap_or(1.0), &e),
-                        _ => self.intrinsic(id).1,
-                    }
-                }
+                None => self.own_intrinsic(id, &e).1,
             };
             item.min = match self.width_of(id, &s.min_width, cw, avail, &e, &mut |this| this.auto_min_width(id, cw, &e)) {
                 Some(w) => w,
@@ -149,35 +157,53 @@ impl Layouter<'_> {
             if let Some(w) = self.resolve_width(id, &s.max_width, cw, avail, &e) {
                 item.max = w;
             }
+            if self.tree.get(id).kind == BoxKind::Table {
+                item.min = item.min.max(self.content_intrinsic(id).0);
+            }
         } else {
             let bp = e.bp_v();
-            let w = self.cross_width(&item, cw, ch);
+            let w = self.cross_width(&item, cw, ch, None, container.flex_wrap != FlexWrap::Nowrap);
             let c = Constraint::new(cw, ch, Width::Exact(w));
             let basis = if s.flex_basis == Size::Auto { &s.height } else { &s.flex_basis };
             let specified = height_of(s, basis, ch, &e, None);
+            let replaced = matches!(self.tree.get(id).kind, BoxKind::Replaced(_));
+            let ratio = s.aspect_ratio.filter(|_| !matches!(self.tree.get(id).kind, BoxKind::Replaced(_) | BoxKind::Table));
+            // The height of a table leaves out its captions.
+            let captions = match self.tree.get(id).kind {
+                BoxKind::Table => self.captions_of(id, w),
+                _ => 0.0,
+            };
+            let specified = specified.map(|h| h + captions);
             item.base = match specified {
                 Some(h) => h,
                 None if matches!(s.flex_basis, Size::Calc(_)) => {
                     let of_height = matches!(&s.flex_basis, Size::Calc(c) if c.is_auto());
-                    let content = self.measure(id, Constraint { auto_height: !of_height, ..c }).h;
+                    let content = self.measure(id, Constraint { auto_height: !of_height, unlimited: true, ..c }).h;
                     height_of(s, basis, ch, &e, Some(content)).unwrap_or(content)
                 }
-                None => self.measure(id, Constraint { auto_height: s.flex_basis != Size::Auto, ..c }).h,
+                None if ratio.is_some() => ratio.map_or(0.0, |r| height_by_ratio(s, w, r, &e)),
+                None => self.measure(id, Constraint { auto_height: s.flex_basis != Size::Auto, unlimited: !replaced, ..c }).h,
             };
             item.min = match height_of(s, &s.min_height, ch, &e, None) {
                 Some(h) => h,
-                None if matches!(&s.min_height, Size::Calc(c) if c.is_auto()) && s.clips() => {
+                None if matches!(&s.min_height, Size::Calc(c) if c.is_auto()) && s.is_scroll_container() => {
                     height_of(s, &s.min_height, ch, &e, Some(bp)).unwrap_or(bp)
                 }
                 None if s.min_height.is_content() => {
                     let content = self.measure(id, Constraint { auto_height: true, ..c }).h;
                     height_of(s, &s.min_height, ch, &e, Some(content)).unwrap_or(bp)
                 }
-                None if s.min_height != Size::Auto || s.clips() => bp,
-                None if specified.is_none() && s.flex_basis == Size::Auto => item.base,
+                None if s.min_height != Size::Auto || s.is_scroll_container() => bp,
+                None if specified.is_none() && s.flex_basis == Size::Auto && ratio.is_none() => item.base,
                 None => {
-                    let content = self.measure(id, Constraint { auto_height: true, ..c }).h;
-                    match height_of(s, &s.height, ch, &e, None) {
+                    let mut content = self.measure(id, Constraint { auto_height: true, ..c }).h;
+                    // The limits of the width are limits of the height too.
+                    if let Some(r) = ratio {
+                        let mut limit = |z: &Size| self.resolve_width(id, z, cw, cw, &e).map(|w| height_by_ratio(s, w, r, &e));
+                        content = content.min(limit(&s.max_width).unwrap_or(f32::INFINITY)).max(limit(&s.min_width).unwrap_or(0.0));
+                    }
+                    let pct = matches!(&s.height, Size::Lp(l) if l.has_pct());
+                    match height_of(s, &s.height, if pct && !replaced && self.is_compressible(id) { Some(0.0) } else { ch }, &e, None) {
                         Some(h) => content.min(h),
                         None => content,
                     }
@@ -186,6 +212,9 @@ impl Layouter<'_> {
             let content = s.max_height.is_content().then(|| self.measure(id, Constraint { auto_height: true, ..c }).h);
             if let Some(h) = height_of(s, &s.max_height, ch, &e, content) {
                 item.max = h;
+            }
+            if self.tree.get(id).kind == BoxKind::Table {
+                item.min = item.min.max(self.measure(id, Constraint { auto_height: true, unlimited: true, ..c }).h);
             }
         }
         item.hypothetical = item.base.min(item.max).max(item.min);
@@ -200,20 +229,24 @@ impl Layouter<'_> {
             && *size == Size::Auto
             && !item.auto[ax.cross[0]]
             && !item.auto[ax.cross[1]]
-            && !(s.aspect_ratio.is_some() && item.align.to != Align::Stretch)
     }
 
     /// Width of an item in a column container.
-    fn cross_width(&mut self, item: &Item, cw: f32, ch: Option<f32>) -> f32 {
+    fn cross_width(&mut self, item: &Item, cw: f32, ch: Option<f32>, main: Option<f32>, wraps: bool) -> f32 {
         let ax = Axes { row: false, over: Course::default(), main: [TOP, BOTTOM], cross: [LEFT, RIGHT] };
         let avail = cw - item.e.margin_h();
-        if self.stretches(item, ax) {
-            return self.clamp_width(item.id, avail, cw, avail, &item.e);
+        // With more than one line, that comes once those have a size.
+        if !wraps && self.stretches(item, ax) {
+            let w = self.clamp_width(item.id, avail, cw, avail, &item.e);
+            return if self.tree.get(item.id).kind == BoxKind::Table { w.max(self.content_intrinsic(item.id).0) } else { w };
         }
+        // Once the height is known, the width follows from an aspect ratio.
+        let height = main.filter(|_| self.style(item.id).aspect_ratio.is_some());
+        let c = Constraint { height, ..Constraint::new(cw, ch, Width::Shrink(cw)) };
         if matches!(self.tree.get(item.id).kind, BoxKind::Replaced(_)) {
-            return self.layout(item.id, Constraint::new(cw, ch, Width::Shrink(cw))).w;
+            return self.layout(item.id, Constraint { height: main, ..c }).w;
         }
-        self.used_width(item.id, &Constraint::new(cw, ch, Width::Shrink(cw)), &item.e)
+        self.used_width(item.id, &c, &item.e)
     }
 
     pub(crate) fn flex_contents(
@@ -258,12 +291,17 @@ impl Layouter<'_> {
         // Lines (§9.3).
         let wrap = s.flex_wrap != FlexWrap::Nowrap;
         let limit = if row { Some(cw) } else { ch };
+        // Lines are also as long as they are allowed to become.
+        let longest = limit.or_else(|| match c.height {
+            Some(h) => Some(h - e.bp_v()),
+            None => height_of(s, &s.max_height, c.cbh, e, None).map(|h| self.clamp_height(id, h, c.cbh, e) - e.bp_v()),
+        });
         let mut lines: Vec<std::ops::Range<usize>> = Vec::new();
         let (mut start, mut sum) = (0, 0.0);
         for (i, it) in items.iter().enumerate() {
             let outer = it.hypothetical + it.margin(ax.main);
             let gap = if i > start { main_gap } else { 0.0 };
-            if wrap && i > start && limit.is_some_and(|l| sum + gap + outer > l + 0.01) {
+            if wrap && i > start && longest.is_some_and(|l| sum + gap + outer > l + 0.01) {
                 lines.push(start..i);
                 (start, sum) = (i, outer);
             } else {
@@ -305,7 +343,7 @@ impl Layouter<'_> {
                         it.ascent = if wrap_reverse { m.h - line + it.e.margin[BOTTOM] } else { line + it.e.margin[TOP] };
                     }
                 } else {
-                    it.cross = self.cross_width(it, cw, ch);
+                    it.cross = self.cross_width(it, cw, ch, Some(it.main), wrap);
                 }
                 let outer = it.cross + it.margin(ax.cross);
                 if let Some(last) = it.baseline(ax) {
@@ -361,14 +399,27 @@ impl Layouter<'_> {
                 let (before, after) = (ax.main[0], ax.main[1]);
                 pos += it.e.margin[before] + if it.auto[before] { share } else { 0.0 };
                 it.main_pos = pos;
+                for k in ax.main.into_iter().filter(|&k| it.auto[k]) {
+                    it.used[k] = share;
+                }
                 pos += it.main + it.e.margin[after] + if it.auto[after] { share } else { 0.0 } + gap;
 
                 let (top, bottom) = (ax.cross[0], ax.cross[1]);
                 if self.stretches(it, ax) {
                     let h = line_size - it.margin(ax.cross);
-                    it.cross = if row { self.clamp_height(it.id, h, ch, &it.e) } else { it.cross };
+                    it.cross = if row {
+                        self.clamp_height(it.id, h, ch, &it.e)
+                    } else if wrap && self.tree.get(it.id).kind != BoxKind::Table {
+                        self.clamp_width(it.id, h, cw, h, &it.e)
+                    } else {
+                        it.cross
+                    };
                 }
                 let free = line_size - it.cross - it.margin(ax.cross);
+                let part = free.max(0.0) / if it.auto[top] && it.auto[bottom] { 2.0 } else { 1.0 };
+                for k in ax.cross.into_iter().filter(|&k| it.auto[k]) {
+                    it.used[k] = part;
+                }
                 let offset = match (it.auto[top], it.auto[bottom]) {
                     (true, true) => free.max(0.0) / 2.0,
                     (true, false) => free.max(0.0),
@@ -398,16 +449,25 @@ impl Layouter<'_> {
                 let height = self.stretches(it, ax).then_some(it.cross);
                 Constraint { height, ..Constraint::new(cw, ch, Width::Exact(it.main)) }
             } else {
-                Constraint { height: Some(it.main), ..Constraint::new(cw, ch, Width::Exact(it.cross)) }
+                // The size is only definite if that of the container is, or if
+                // the item has one of its own.
+                let s = self.style(it.id);
+                let height = |z: &Size| height_of(s, z, ch, &it.e, None).is_some();
+                let own = s.aspect_ratio.is_some()
+                    || height(if s.flex_basis == Size::Auto { &s.height } else { &s.flex_basis });
+                Constraint { height: Some(it.main), loose: ch.is_none() && !own, ..Constraint::new(cw, ch, Width::Exact(it.cross)) }
             };
             let mut f = self.layout(it.id, c);
+            f.margin = it.used;
             let main = if along.is_flipped() { main_size - it.main_pos - it.main } else { it.main_pos };
             let cross = if over.is_flipped() {
                 cross_size - it.cross_pos - it.cross
             } else {
                 it.cross_pos
             };
-            (f.x, f.y) = if row { (main, cross) } else { (cross, main) };
+            // Sums of fractions of pixels leave traces.
+            let clean = |v: f32| (v * 1024.0).round() / 1024.0;
+            (f.x, f.y) = if row { (clean(main), clean(cross)) } else { (clean(cross), clean(main)) };
             let shares = |b: Option<bool>| b.is_some_and(|b| it.baseline(ax) == Some(b)) as u8;
             if ends[0].contains(&i) || !row && i == 0 {
                 let rank = shares(Some(false));
@@ -439,11 +499,38 @@ impl Layouter<'_> {
         out
     }
 
+    /// The widths of a container with columns that are `h` high.
+    fn wrapped_columns(&mut self, id: BoxId, h: f32) -> (f32, f32) {
+        let s = self.style(id);
+        let ax = Axes { row: false, over: Course::default(), main: [TOP, BOTTOM], cross: [LEFT, RIGHT] };
+        let gaps = [resolve_gap(&s.row_gap, Some(h)), resolve_gap(&s.column_gap, None)];
+        let (mut min, mut max, mut wide, mut used) = (0.0f32, 0.0f32, 0.0f32, None);
+        for k in self.ordered_items(id, &mut Contents::default()) {
+            let (lo, hi) = self.outer_intrinsic(k);
+            let item = self.flex_item(k, ax, hi, Some(h), s);
+            let long = item.hypothetical + item.margin(ax.main);
+            min = min.max(lo);
+            used = match used {
+                Some(u) if u + gaps[0] + long > h + 0.01 => {
+                    max += wide + gaps[1];
+                    wide = 0.0;
+                    Some(long)
+                }
+                u => Some(u.map_or(0.0, |u| u + gaps[0]) + long),
+            };
+            wide = wide.max(hi);
+        }
+        (min, max + wide)
+    }
+
     pub(crate) fn flex_intrinsic(&mut self, id: BoxId) -> (f32, f32) {
         let s = self.style(id);
         let row = matches!(s.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
         let gap = resolve_gap(&s.column_gap, None);
         let (mut min, mut max, mut n) = (0.0f32, 0.0f32, 0);
+        if let Some(h) = self.basis.filter(|_| !row && s.flex_wrap != FlexWrap::Nowrap) {
+            return self.wrapped_columns(id, h);
+        }
         for &c in &self.tree.get(id).children {
             if self.style(c).is_out_of_flow() {
                 continue;
@@ -451,7 +538,27 @@ impl Layouter<'_> {
             let forced = self.basis.filter(|_| row && s.flex_wrap == FlexWrap::Nowrap && self.fills_line(c, s));
             let e = self.edges(c, 0.0);
             let forced = forced.map(|h| self.clamp_height(c, h - e.margin_v(), self.basis, &e));
-            let (lo, hi) = self.given(self.basis, forced, |this| this.outer_intrinsic(c));
+            let (mut lo, mut hi) = self.given(self.basis, forced, |this| this.outer_intrinsic(c));
+            let k = self.style(c);
+            let fixed = |z: &Size| match z {
+                Size::Lp(l) if !l.has_pct() => Some(Self::to_border_box(k, unit(l.resolve(0.0)), e.box_h()) + e.margin_h()),
+                _ => None,
+            };
+            // Items that cannot grow or shrink are not wider or narrower
+            // than their basis.
+            if let Some(base) = fixed(&k.flex_basis).filter(|_| row) {
+                let least = match &k.min_width {
+                    Size::Auto if !k.is_scroll_container() => fixed(&k.width).unwrap_or(f32::INFINITY).min(lo),
+                    z => fixed(z).unwrap_or(0.0),
+                };
+                let most = fixed(&k.max_width).unwrap_or(f32::INFINITY);
+                let kept = |w: f32| {
+                    let w = if k.flex_grow == 0.0 { w.min(base) } else { w };
+                    let w = if k.flex_shrink == 0.0 { w.max(base) } else { w };
+                    w.min(most).max(least)
+                };
+                (lo, hi) = (kept(lo), kept(hi));
+            }
             if !row {
                 (min, max) = (min.max(lo), max.max(hi));
                 continue;

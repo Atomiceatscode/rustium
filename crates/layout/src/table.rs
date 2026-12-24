@@ -463,9 +463,23 @@ impl Layouter<'_> {
         (min + gaps, max.max(min) + gaps)
     }
 
+    fn caption_heights(&mut self, captions: &[BoxId], w: f32) -> f32 {
+        captions.iter().map(|&k| {
+            let e = self.edges(k, w);
+            self.measure(k, Constraint::new(w, None, Width::Exact((w - e.margin_h()).max(0.0)))).h + e.margin_v()
+        }).sum()
+    }
+
+    pub(crate) fn captions_of(&mut self, id: BoxId, w: f32) -> f32 {
+        let g = self.tree.table_grid(id);
+        self.caption_heights(&g.captions, w)
+    }
+
     /// Lays out a table and its captions. `w` and `h` are border-box sizes.
     pub(crate) fn layout_table(&mut self, id: BoxId, w: f32, h: Option<f32>, c: &Constraint, e: &Edges) -> Fragment {
         let g = self.tree.table_grid(id);
+        // A height decided from outside is for the captions too.
+        let h = h.map(|h| if c.height.is_some() { h - self.caption_heights(&g.captions, w) } else { h });
         let sp = self.spacing(id);
         let cols = self.columns(id, &g, &sp);
         let cw = (w - e.bp_h()).max(0.0);

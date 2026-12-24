@@ -1428,6 +1428,13 @@ impl Stylist {
                 run(s, d);
                 let line = std::mem::replace(&mut s.text, text).line_height.clone();
                 s.text_mut().line_height = line;
+                // It is relative to the size that the element ends up with.
+                if let Some(i) = d.value.iter().position(|t| *t == Token::Delim('/')) {
+                    let rest = crate::parser::trim(&d.value[i + 1..]);
+                    if let Some(Token::Dimension(..)) = rest.first() {
+                        run(s, &Declaration { name: "line-height".into(), value: rest[..1].to_vec().into(), ..(*d).clone() });
+                    }
+                }
                 continue;
             }
             run(s, d);
@@ -1540,6 +1547,7 @@ fn adjust(s: &mut ComputedStyle, parent: &ComputedStyle, is_root: bool) {
     if is_root || s.is_floating() || s.is_out_of_flow() || in_flex_or_grid {
         s.static_inline = s.is_out_of_flow() && s.display.is_inline_level();
         s.display = s.display.blockified();
+        s.item = in_flex_or_grid && !is_root && !s.is_out_of_flow();
     } else if matches!(parent.display, Display::Ruby | Display::BlockRuby | Display::RubyText) {
         s.display = s.display.inlinified();
     }

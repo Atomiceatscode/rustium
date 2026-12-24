@@ -250,11 +250,16 @@ struct Constraint {
     auto_height: bool,
     /// The same for the `width` property.
     auto_width: bool,
+    /// Percentages of the children are not of the height decided by the
+    /// parent, as that depends on their content.
+    loose: bool,
+    /// Ignore the limits of the height.
+    unlimited: bool,
 }
 
 impl Constraint {
     fn new(cbw: f32, cbh: Option<f32>, width: Width) -> Self {
-        Constraint { cbw, cbh, width, height: None, auto_height: false, auto_width: false }
+        Constraint { cbw, cbh, width, height: None, auto_height: false, auto_width: false, loose: false, unlimited: false }
     }
 
     fn key(&self) -> [u32; 6] {
@@ -265,7 +270,7 @@ impl Constraint {
             Width::Shrink(w) => (1, w),
             Width::Exact(w) => (2, w),
         };
-        [self.cbw.to_bits(), opt(self.cbh), kind, w.to_bits(), opt(self.height), self.auto_height as u32 | (self.auto_width as u32) << 1]
+        [self.cbw.to_bits(), opt(self.cbh), kind, w.to_bits(), opt(self.height), [self.auto_height, self.auto_width, self.loose, self.unlimited].iter().fold(0, |bits, &b| bits << 1 | b as u32)]
     }
 }
 
@@ -712,13 +717,53 @@ impl<'a> Layouter<'a> {
     /// The widths of the content, whatever the properties say.
     fn own_intrinsic(&mut self, id: BoxId, e: &Edges) -> (f32, f32) {
         let s = self.style(id);
-        if s.width == Size::Auto && s.min_width == Size::Auto && s.max_width == Size::Auto {
-            return self.intrinsic(id);
-        }
-        let (min, max) = self.content_intrinsic(id);
+        let without = self.edges(id, 0.0);
+        let (min, max) = if s.width == Size::Auto && s.min_width == Size::Auto && s.max_width == Size::Auto {
+            self.intrinsic(id)
+        } else {
+            self.widths_by_ratio(id, &without)
+        };
         // Percentages of the padding are known now.
-        let more = e.bp_h() - self.edges(id, 0.0).bp_h();
+        let more = e.bp_h() - without.bp_h();
         (min + more, max + more)
+    }
+
+    /// The widths of the content, or those that the aspect ratio makes of the
+    /// height.
+    pub(crate) fn widths_by_ratio(&mut self, id: BoxId, e: &Edges) -> (f32, f32) {
+        let b = self.tree.get(id);
+        let (lo, hi) = self.content_intrinsic(id);
+        let s: &ComputedStyle = &b.style;
+        let Some(r) = s.aspect_ratio.filter(|_| !matches!(b.kind, BoxKind::Replaced(_) | BoxKind::Table)) else { return (lo, hi) };
+        match self.own_height(id, e) {
+            Some(h) => {
+                let w = width_by_ratio(s, h, r, e);
+                let w = if s.min_width == Size::Auto && !s.is_scroll_container() { w.max(lo) } else { w };
+                (w, w)
+            }
+            None => (self.limit_by_ratio(s, lo, r, self.basis, e), self.limit_by_ratio(s, hi.max(lo), r, self.basis, e)),
+        }
+    }
+
+    /// The height that percentages of the children are of, for a box with the
+    /// content height `ch`. In quirks mode they look past boxes whose height
+    /// depends on their content.
+    pub(crate) fn height_for_children(&self, id: BoxId, ch: Option<f32>, cbh: Option<f32>, e: &Edges) -> Option<f32> {
+        let b = self.tree.get(id);
+        let s = &b.style;
+        // Boxes without an element are as if they were not there.
+        let nameless = b.node.is_none() && b.of.is_none() && b.split.is_none() && s.height == Size::Auto;
+        if ch.is_none() && nameless && matches!(b.kind, BoxKind::BlockContainer | BoxKind::InlineContainer) && !s.display.is_table_part() {
+            return cbh;
+        }
+        if ch.is_some() || !self.quirks || b.kind != BoxKind::BlockContainer || s.height != Size::Auto || s.aspect_ratio.is_some() {
+            return ch;
+        }
+        if s.display.is_table_part() || s.is_out_of_flow() {
+            return ch;
+        }
+        let top = b.node.is_some_and(|n| self.doc.is_html(n, "html") || self.doc.is_html(n, "body"));
+        cbh.map(|h| if top { (h - e.margin_v() - e.bp_v()).max(0.0) } else { h })
     }
 
     fn clamp_width(&mut self, id: BoxId, mut w: f32, cbw: f32, avail: f32, e: &Edges) -> f32 {
@@ -763,7 +808,7 @@ impl<'a> Layouter<'a> {
                 Some(width_by_ratio(s, h, r, e))
             });
             let auto = match from_ratio {
-                Some(w) if s.min_width == Size::Auto && !s.clips() => w.max(this.content_intrinsic(id).0),
+                Some(w) if s.min_width == Size::Auto && !s.is_scroll_container() => w.max(this.content_intrinsic(id).0),
                 Some(w) => w,
                 // Tables and form controls do not stretch.
                 None if shrink || this.tree.get(id).kind == BoxKind::Table || this.tree.get(id).fits_content => {
@@ -821,6 +866,9 @@ impl<'a> Layouter<'a> {
             None if matches!(s.height, Size::Calc(_)) && !c.auto_height => return None,
             None => height_by_ratio(s, w, s.aspect_ratio?, e),
         };
+        if c.unlimited {
+            return Some(h);
+        }
         Some(self.clamp_height(id, h, c.cbh, e))
     }
 
@@ -865,21 +913,32 @@ impl<'a> Layouter<'a> {
                 let w = self.used_width(id, &c, &e);
                 let h = self.definite_height(id, &c, &e, w);
                 let cw = (w - e.bp_h()).max(0.0);
-                let ch = h.map(|h| (h - e.bp_v()).max(0.0));
+                let ch = h.map(|h| (h - e.bp_v()).max(0.0)).filter(|_| !c.loose);
                 match b.kind {
                     BoxKind::Table => {
-                        let least = height_of(&b.style, &b.style.min_height, c.cbh, &e, None).filter(|&h| h > e.bp_v());
+                        let least = height_of(&b.style, &b.style.min_height, c.cbh, &e, None).filter(|&h| h > e.bp_v() && !c.unlimited);
                         self.layout_table(id, w, h.or(least), &c, &e)
                     }
-                    BoxKind::Flex => {
-                        let k = self.flex_contents(id, cw, ch, &c, &e);
-                        self.finish(id, w, h, k, &c, &e)
-                    }
-                    BoxKind::Grid => {
-                        let k = self.grid_contents(id, cw, ch, &c, &e);
+                    BoxKind::Flex | BoxKind::Grid => {
+                        let made = |this: &mut Self, ch: Option<f32>| match b.kind {
+                            BoxKind::Flex => this.flex_contents(id, cw, ch, &c, &e),
+                            _ => this.grid_contents(id, cw, ch, &c, &e),
+                        };
+                        let (mut h, mut ch) = (h, ch);
+                        // The ratio does not make it smaller than its content.
+                        let s = self.style(id);
+                        if let Some(least) = h.filter(|_| s.min_height == Size::Auto && !s.is_scroll_container() && !(s.flex_wrap != FlexWrap::Nowrap && matches!(s.flex_direction, FlexDirection::Column | FlexDirection::ColumnReverse)) && self.has_ratio_height(id, &c, &e)) {
+                            let content = made(self, None).height + e.bp_v();
+                            if content > least {
+                                let more = self.limit_height(id, content, c.cbh, &e, Some(content));
+                                (h, ch) = (Some(more), Some((more - e.bp_v()).max(0.0)));
+                            }
+                        }
+                        let k = made(self, ch);
                         self.finish(id, w, h, k, &c, &e)
                     }
                     _ => {
+                        let ch = self.height_for_children(id, ch, c.cbh, &e);
                         let k = match columns::wanted(b) {
                             Some(want) => self.column_contents(id, cw, ch, want),
                             None => self.block_root_contents(id, cw, ch),
@@ -984,6 +1043,9 @@ impl<'a> Layouter<'a> {
     /// The content-box height an auto-height container ends up with once its
     /// own `min-height` and `max-height` apply.
     fn clamped_content_height(&self, id: BoxId, h: f32, c: &Constraint, e: &Edges) -> f32 {
+        if let Some(h) = c.height {
+            return (h - e.bp_v()).max(0.0);
+        }
         self.clamp_height(id, h + e.bp_v(), c.cbh, e) - e.bp_v()
     }
 
@@ -1022,8 +1084,13 @@ impl<'a> Layouter<'a> {
         }
         let s: &ComputedStyle = &b.style;
         let content = c.height + e.bp_v();
-        let grows = definite_h.is_some() && s.min_height == Size::Auto && !s.clips() && self.has_ratio_height(id, cx, e);
+        let grows = definite_h.is_some() && s.min_height == Size::Auto && !s.is_scroll_container() && !cx.unlimited && self.has_ratio_height(id, cx, e);
         let h = match definite_h {
+            Some(h) if cx.unlimited => h,
+            None if cx.unlimited => {
+                let given = if cx.auto_height { None } else { height_of(s, &s.height, cx.cbh, e, Some(content)) };
+                given.unwrap_or(content)
+            }
             // The ratio does not make it smaller than its content.
             Some(h) if grows && content > h => self.limit_height(id, content, cx.cbh, e, Some(content)),
             Some(h) if cx.height.is_some() || !s.max_height.is_content() && !s.min_height.is_content() => h,
@@ -1163,13 +1230,21 @@ impl<'a> Layouter<'a> {
         }
 
         let mut c = Constraint::new(cbw, Some(cbh), Width::Shrink(cbw));
-        let fills = |a: Alignment| align::fills(a) && (a.to == Align::Stretch || s.aspect_ratio.is_none());
+        // With an aspect ratio one side follows from the other: the height
+        // from the width, unless only the height is given.
+        let free_height = height_of(s, &s.height, Some(cbh), &e, None).is_none();
+        let high = t.is_some() && b.is_some() && s.align_self.to == Align::Stretch;
+        let fills = |a: Alignment| align::fills(a) && (a.to == Align::Stretch || s.aspect_ratio.is_none() || free_height && !high);
+        let limited = |this: &Self, w: f32| match s.aspect_ratio.filter(|_| free_height) {
+            Some(r) => this.limit_by_ratio(s, w, r, Some(cbh), &e),
+            None => w,
+        };
         match (l, r) {
             (Some(l), Some(r)) if s.width == Size::Auto && !replaced && !fills(s.justify_self) => c.width = Width::Shrink((cbw - l - r).max(0.0)),
             (Some(l), Some(r)) if s.width == Size::Auto && !replaced => {
                 let avail = cbw - l - r;
-                let w = self.clamp_width(p.id, avail - e.margin_h(), cbw, avail, &e);
-                c.width = Width::Exact(w);
+                let w = limited(self, avail - e.margin_h());
+                c.width = Width::Exact(self.clamp_width(p.id, w, cbw, avail, &e));
             }
             (None, None) => {
                 // There is as much room as it can take where it is without
@@ -1202,7 +1277,8 @@ impl<'a> Layouter<'a> {
                 c.height = h.map(|h| self.clamp_height(p.id, h, Some(cbh), &e));
             }
         }
-        if let (Some(t), Some(b), Size::Auto, false, true) = (t, b, &s.height, replaced, align::fills(s.align_self)) {
+        let by_width = s.aspect_ratio.is_some() && s.align_self.to != Align::Stretch && (s.width != Size::Auto || matches!(c.width, Width::Exact(_)));
+        if let (Some(t), Some(b), Size::Auto, false, true) = (t, b, &s.height, replaced, align::fills(s.align_self) && !by_width) {
             c.height = Some(self.clamp_height(p.id, cbh - t - b - e.margin_v(), Some(cbh), &e));
         }
         let mut f = self.layout(p.id, c);
@@ -1274,7 +1350,7 @@ impl<'a> Layouter<'a> {
             Replaced::Canvas { size, .. } => (Some(*size), true),
             Replaced::Video { key, poster } => {
                 let size = (self.images)(key).or_else(|| (self.images)(poster).filter(|_| !poster.is_empty()));
-                (Some(size.unwrap_or((300.0, 150.0))), true)
+                (Some(size.unwrap_or((300.0, 150.0))), size.is_some())
             }
         };
         (size.map(|s| turn.size(s)), loaded)
@@ -1298,7 +1374,7 @@ impl<'a> Layouter<'a> {
             _ => None,
         };
         let is_image = matches!(r, Replaced::Image { .. } | Replaced::Canvas { .. } | Replaced::Video { .. });
-        let own = svg_ratio.or_else(|| natural.filter(|n| is_image && n.0 > 0.0 && n.1 > 0.0).map(|n| n.0 / n.1));
+        let own = svg_ratio.or_else(|| natural.filter(|n| is_image && loaded && n.0 > 0.0 && n.1 > 0.0).map(|n| n.0 / n.1));
         let ratio = if s.aspect_auto { own.or(s.aspect_ratio) } else { s.aspect_ratio.or(own) };
         let to_h = |w: f32, r: f32| height_by_ratio(s, w + e.bp_h(), r, e) - e.bp_v();
         let to_w = |h: f32, r: f32| width_by_ratio(s, h + e.bp_v(), r, e) - e.bp_h();
@@ -1334,9 +1410,16 @@ impl<'a> Layouter<'a> {
                 let w = if avail < 1e6 { (avail - e.bp_h()).max(0.0) } else { 300.0 };
                 (w, to_h(w, r))
             }
+            (None, None, Some(r)) if ratio != own => (nw, to_h(nw, r)),
             (None, None, _) => (nw, nh),
         };
         let forced_w = matches!(c.width, Width::Exact(_));
+        if let (None, None, Some(r), false) = (css_w, css_h, ratio, forced_w) {
+            let mut wide = |w: f32| self.clamp_width(id, w, c.cbw, avail, e) - e.bp_h();
+            let widths = [wide(0.0), wide(f32::INFINITY)];
+            let heights = [0.0, f32::INFINITY].map(|h| self.clamp_height(id, h, c.cbh, e) - e.bp_v());
+            (w, h) = keep_ratio((w, h), widths, heights, |h| to_w(h, r), |w| to_h(w, r));
+        }
         if !forced_w {
             let clamped = self.clamp_width(id, w + e.bp_h(), c.cbw, avail, e) - e.bp_h();
             if clamped != w && css_h.is_none() {
@@ -1445,6 +1528,11 @@ impl<'a> Layouter<'a> {
         height_of(s, &s.height, self.basis, e, None).map(|h| self.clamp_height(id, h, self.basis, e))
     }
 
+    fn is_compressible(&self, id: BoxId) -> bool {
+        let b = self.tree.get(id);
+        matches!(b.kind, BoxKind::Replaced(_)) || b.control.as_deref().is_some_and(|c| !matches!(c, ControlSize::Button))
+    }
+
     fn find_intrinsic(&mut self, id: BoxId) -> (f32, f32) {
         let b = self.tree.get(id);
         // Percentages have no basis here, so they contribute nothing.
@@ -1481,24 +1569,13 @@ impl<'a> Layouter<'a> {
             })
         }
         let words = |z: &Size| z.is_content() || matches!(z, Size::Calc(_));
-        let content = if [&s.width, &s.min_width, &s.max_width].into_iter().any(words) { self.content_intrinsic(id) } else { (0.0, 0.0) };
+        let content = if [&s.width, &s.min_width, &s.max_width].into_iter().any(words) { self.widths_by_ratio(id, &e) } else { (0.0, 0.0) };
         let (mut min, mut max) = match fixed(&s.width) {
             Some(w) if b.kind != BoxKind::Table => (w, w),
             None if words(&s.width) => made(s, &s.width, &e, content, content).unwrap_or(content),
             w => {
-                let (lo, hi) = self.content_intrinsic(id);
-                let ratio = s.aspect_ratio.filter(|_| s.width == Size::Auto && !matches!(b.kind, BoxKind::Replaced(_) | BoxKind::Table));
-                match ratio.map(|r| (r, self.own_height(id, &e))) {
-                    Some((r, Some(h))) => {
-                        let w = width_by_ratio(s, h, r, &e);
-                        let w = if s.min_width == Size::Auto && !s.clips() { w.max(lo) } else { w };
-                        (w, w)
-                    }
-                    Some((r, None)) => {
-                        (self.limit_by_ratio(s, lo, r, self.basis, &e), self.limit_by_ratio(s, hi.max(lo), r, self.basis, &e))
-                    }
-                    None => (lo.max(w.unwrap_or(0.0)), hi.max(lo).max(w.unwrap_or(0.0))),
-                }
+                let (lo, hi) = self.widths_by_ratio(id, &e);
+                (lo.max(w.unwrap_or(0.0)), hi.max(lo).max(w.unwrap_or(0.0)))
             }
         };
         if let Some(m) = made(s, &s.max_width, &e, content, content).filter(|_| s.max_width != Size::Stretch) {
@@ -1506,8 +1583,7 @@ impl<'a> Layouter<'a> {
         }
         // Replaced elements and text fields limited by a percentage can shrink
         // to nothing (CSS Sizing 3 §5.2.2).
-        let compressible = matches!(b.kind, BoxKind::Replaced(_))
-            || b.control.as_deref().is_some_and(|c| !matches!(c, ControlSize::Button));
+        let compressible = self.is_compressible(id);
         let pct = |z: &Size| matches!(z, Size::Lp(l) if l.has_pct());
         if compressible && (pct(&s.width) || pct(&s.max_width)) {
             min = 0.0;
@@ -1532,7 +1608,12 @@ impl<'a> Layouter<'a> {
         let basis = match b.kind {
             _ if through => self.basis,
             BoxKind::Table | BoxKind::Grid => None,
-            _ => self.own_height(id, &e).map(|h| (h - e.bp_v()).max(0.0)),
+            _ => {
+                let own = self.own_height(id, &e).map(|h| (h - e.bp_v()).max(0.0));
+                let passed = self.height_for_children(id, own, self.basis, &e);
+                self.asked |= passed != own;
+                passed
+            }
         };
         let own = std::mem::replace(&mut self.asked, false);
         let out = self.given(basis, None, |this| this.widths_inside(id));
@@ -1595,7 +1676,7 @@ impl<'a> Layouter<'a> {
         let ratio = match r {
             Replaced::Svg { view } => view.map(|v| self.tree.get(id).frame.size(v)).map(|v| v.0 / v.1),
             Replaced::Frame { .. } => None,
-            _ => natural.filter(|n| n.1 > 0.0).map(|n| n.0 / n.1),
+            _ => natural.filter(|n| loaded && n.1 > 0.0).map(|n| n.0 / n.1),
         };
         let used = if s.aspect_auto { ratio.or(s.aspect_ratio) } else { s.aspect_ratio.or(ratio) };
         match (self.own_height(id, e), used) {
@@ -1617,6 +1698,23 @@ impl<'a> Layouter<'a> {
 }
 
 /// Whether an aspect ratio is that of the border box.
+/// A size within limits that keeps its ratio if it can (CSS 2 §10.4).
+fn keep_ratio((w, h): (f32, f32), [min_w, max_w]: [f32; 2], [min_h, max_h]: [f32; 2], to_w: impl Fn(f32) -> f32, to_h: impl Fn(f32) -> f32) -> (f32, f32) {
+    match (w > max_w, w < min_w, h > max_h, h < min_h) {
+        (true, _, true, _) if max_w * h <= max_h * w => (max_w, to_h(max_w).max(min_h)),
+        (true, _, true, _) => (to_w(max_h).max(min_w), max_h),
+        (_, true, _, true) if min_w * h <= min_h * w => (to_w(min_h).min(max_w), min_h),
+        (_, true, _, true) => (min_w, to_h(min_w).min(max_h)),
+        (_, true, true, _) => (min_w, max_h),
+        (true, _, _, true) => (max_w, min_h),
+        (true, ..) => (max_w, to_h(max_w).max(min_h)),
+        (_, true, ..) => (min_w, to_h(min_w).min(max_h)),
+        (_, _, true, _) => (to_w(max_h).max(min_w), max_h),
+        (.., true) => (to_w(min_h).min(max_w), min_h),
+        _ => (w, h),
+    }
+}
+
 fn is_ratio_of_border(s: &ComputedStyle) -> bool {
     s.border_box && !s.aspect_auto && s.aspect_ratio.is_some()
 }

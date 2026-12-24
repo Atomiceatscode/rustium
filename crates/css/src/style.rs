@@ -754,6 +754,8 @@ pub struct ComputedStyle {
     /// An absolutely positioned box that would have been inline-level, which
     /// decides its static position.
     pub static_inline: bool,
+    /// Whether the box is an item of a flex or grid container.
+    pub item: bool,
     pub position: Position,
     pub float: Float,
     pub clear: Clear,
@@ -932,6 +934,7 @@ impl Default for ComputedStyle {
             text: Rc::default(),
             display: Display::Inline,
             static_inline: false,
+            item: false,
             position: Position::Static,
             float: Float::None,
             clear: Clear::None,

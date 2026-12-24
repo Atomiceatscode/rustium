@@ -401,11 +401,11 @@ fn paint_foreign(
 }
 
 fn is_layer(s: &ComputedStyle) -> bool {
-    s.is_positioned() || s.opacity < 1.0 || s.is_transformed() || s.mask.has_image() || s.is_effect()
+    s.is_positioned() || s.item && s.z_index.is_some() || s.opacity < 1.0 || s.is_transformed() || s.mask.has_image() || s.is_effect()
 }
 
 fn is_stacking_context(s: &ComputedStyle) -> bool {
-    s.z_index.is_some() && s.is_positioned()
+    s.z_index.is_some() && (s.is_positioned() || s.item)
         || s.opacity < 1.0
         || s.is_transformed()
         || s.mask.has_image()
@@ -414,7 +414,7 @@ fn is_stacking_context(s: &ComputedStyle) -> bool {
 }
 
 fn is_inline_level(f: &Fragment) -> bool {
-    !matches!(f.kind, FragmentKind::Box | FragmentKind::Replaced(_)) || f.style.display.is_inline_level()
+    !matches!(f.kind, FragmentKind::Box | FragmentKind::Replaced(_)) || f.style.display.is_inline_level() || f.style.item
 }
 
 fn border_box(f: &Fragment, x: f32, y: f32) -> Rect {
@@ -462,12 +462,27 @@ fn shrink_radii(outer: Corners, b: [f32; 4]) -> Corners {
     ]
 }
 
+/// Whether what does not fit in a box sticks out to the left, and at the top.
+fn backwards(f: &Fragment) -> (bool, bool) {
+    let s = &f.style;
+    let (mut left, mut up) = s.text.course().backwards();
+    if matches!(s.display, Display::Flex | Display::InlineFlex) {
+        let row = matches!(s.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
+        let main = matches!(s.flex_direction, FlexDirection::RowReverse | FlexDirection::ColumnReverse);
+        let cross = s.flex_wrap == FlexWrap::WrapReverse;
+        // Rows go along the lines of text.
+        let across = row == (s.text.course().inline_sides()[0] % 2 == 1);
+        (left, up) = if across { (left ^ main, up ^ cross) } else { (left ^ cross, up ^ main) };
+    }
+    (left, up)
+}
+
 /// The area of everything inside a fragment, relative to its border box, whose
 /// top left corner is always part of it. Fixed boxes and clipped content do
 /// not count.
 pub fn content_area(f: &Fragment) -> Rect {
     fn extent(f: &Fragment, x: f32, y: f32, around: Option<&Space>, whole: &Fragment, all: &mut Rect) {
-        let (left, up) = whole.style.text.course().backwards();
+        let (left, up) = backwards(whole);
         let edges = padding_box(whole, 0.0, 0.0);
         for c in f.children.iter().filter(|c| !c.fixed) {
             // Sticky boxes count where they would be otherwise.
@@ -523,7 +538,7 @@ fn bars_of(f: &Fragment, x: f32, y: f32, scroll: &Scroll) -> Vec<Bar> {
 pub fn scroll_area(f: &Fragment) -> Rect {
     let p = padding_box(f, 0.0, 0.0);
     let mut all = content_area(f);
-    let (left, up) = f.style.text.course().backwards();
+    let (left, up) = backwards(f);
     if f.style.is_scroll_container() {
         // Content in the normal flow keeps its margins and the box's padding.
         fn margin(f: &Fragment, side: usize) -> f32 {
@@ -1000,7 +1015,7 @@ impl<'a> Painter<'a> {
                 let on_top = f.node.and_then(|n| self.scene.doc.element(n)).is_some_and(|e| e.state.layer != 0);
                 let z = match s.z_index {
                     _ if on_top => i32::MAX,
-                    Some(z) if s.is_positioned() => z,
+                    Some(z) if s.is_positioned() || s.item => z,
                     _ => 0,
                 };
                 let mut own = own.clone();

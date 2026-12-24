@@ -594,11 +594,7 @@ impl Layouter<'_> {
             Some(w) => w,
             None if !auto || s.is_scroll_container() => e.bp_h(),
             None => {
-                let mut w = self.content_intrinsic(id).0;
-                let ratio = s.aspect_ratio.filter(|_| !matches!(self.tree.get(id).kind, BoxKind::Replaced(_)));
-                if let Some((r, h)) = ratio.zip(height_of(s, &s.height, None, &e, None)) {
-                    w = w.max((h - e.bp_v()) * r + e.bp_h());
-                }
+                let mut w = self.widths_by_ratio(id, &e).0;
                 // Compressible replaced elements can lose all of their width.
                 if matches!(s.width, Size::Lp(_)) && matches!(self.tree.get(id).kind, BoxKind::Replaced(_)) {
                     w = e.bp_h();
@@ -887,8 +883,10 @@ impl Layouter<'_> {
             let mut f = self.layout(i.id, c);
             let e = self.edges(i.id, w);
             let st = self.style(i.id);
-            let place = |sides: [usize; 2], free: f32, a: Alignment, course: Course| {
+            let place = |used: &mut [f32; 4], sides: [usize; 2], free: f32, a: Alignment, course: Course| {
                 let auto = sides.map(|k| st.margin[k] == Size::Auto);
+                let share = free.max(0.0) / auto.iter().filter(|a| **a).count().max(1) as f32;
+                sides.into_iter().zip(auto).filter(|a| a.1).for_each(|(k, _)| used[k] = share);
                 e.margin[sides[0]]
                     + match auto {
                         [true, true] => free.max(0.0) / 2.0,
@@ -898,12 +896,12 @@ impl Layouter<'_> {
                     }
             };
             let sides = if rtl { [RIGHT, LEFT] } else { [LEFT, RIGHT] };
-            f.x = x + place(sides, w - f.w - e.margin_h(), own(st.justify_self, s.justify_items), across);
+            f.x = x + place(&mut f.margin, sides, w - f.w - e.margin_h(), own(st.justify_self, s.justify_items), across);
             if rtl {
                 f.x = cw - f.x - f.w;
             }
             let up = own(st.align_self, s.align_items);
-            f.y = y + place([TOP, BOTTOM], h - f.h - e.margin_v(), up, course);
+            f.y = y + place(&mut f.margin, [TOP, BOTTOM], h - f.h - e.margin_v(), up, course);
             let shared = shims[k] != 0.0 || matches!(up.to, Align::Baseline | Align::LastBaseline);
             f.y += if up.to == Align::LastBaseline { -shims[k] } else { shims[k] };
             // Items that share a baseline have priority, then those that come
@@ -958,9 +956,13 @@ impl Layouter<'_> {
         let (g, s) = (self.style(grid), self.style(id));
         let e = self.edges(id, w);
         let replaced = matches!(self.tree.get(id).kind, BoxKind::Replaced(_));
-        let stretches = |a: Alignment, container: Alignment, size: &Size, sides: [usize; 2]| {
+        // With an aspect ratio the height follows from the width that fills
+        // the area, unless something is said about the height.
+        let free_height = height_of(s, &s.height, h, &e, None).is_none();
+        let high = own(s.align_self, g.align_items).to == Align::Stretch && free_height && h.is_some();
+        let stretches = |a: Alignment, container: Alignment, size: &Size, sides: [usize; 2], by_ratio: bool| {
             let a = own(a, container).to;
-            let natural = replaced || s.aspect_ratio.is_some();
+            let natural = replaced || s.aspect_ratio.is_some() && !by_ratio;
             *size == Size::Auto
                 && sides.iter().all(|&k| s.margin[k] != Size::Auto)
                 && (a == Align::Stretch || a == Align::Normal && !natural)
@@ -969,14 +971,18 @@ impl Layouter<'_> {
         let mut c = Constraint::new(w, h, Width::Shrink(w));
         if subgrid(self, 0) {
             c.width = Width::Exact((w - e.margin_h()).max(e.bp_h()));
-        } else if stretches(s.justify_self, g.justify_items, &s.width, [LEFT, RIGHT]) {
+        } else if stretches(s.justify_self, g.justify_items, &s.width, [LEFT, RIGHT], free_height && !high) {
             let avail = w - e.margin_h();
-            c.width = Width::Exact(self.clamp_width(id, avail, w, avail, &e));
+            let wide = match s.aspect_ratio.filter(|_| free_height) {
+                Some(r) => self.limit_by_ratio(s, avail, r, h, &e),
+                None => avail,
+            };
+            c.width = Width::Exact(self.clamp_width(id, wide, w, avail, &e));
         }
         if let Some(h) = h {
             if subgrid(self, 1) {
                 c.height = Some((h - e.margin_v()).max(e.bp_v()));
-            } else if stretches(s.align_self, g.align_items, &s.height, [TOP, BOTTOM]) {
+            } else if stretches(s.align_self, g.align_items, &s.height, [TOP, BOTTOM], s.width == Size::Auto && !matches!(c.width, Width::Exact(_))) {
                 c.height = Some(self.clamp_height(id, h - e.margin_v(), Some(h), &e));
             }
         }

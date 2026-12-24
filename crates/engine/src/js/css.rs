@@ -265,7 +265,7 @@ fn used(core: &Core, n: NodeId, s: &ComputedStyle) -> Option<Used> {
     let margin = std::array::from_fn(|i| match &s.margin[i] {
         // Grid areas are what the percentages of items are about.
         Size::Lp(l) => if l.has_pct() && size.is_some() { f.margin[i] } else { l.resolve(basis) },
-        _ if s.is_out_of_flow() => 0.0,
+        _ if s.is_out_of_flow() || s.item => f.margin[i],
         _ => match i {
             1 => (right - x - f.w).max(0.0),
             3 => (x - left).max(0.0),

@@ -227,7 +227,8 @@ audio { width: 300px; height: 54px; }
 object, embed { width: auto; height: auto; }
 video { object-fit: contain; }
 audio:not([controls]) { display: none; }
-img, svg, video, canvas, iframe { overflow: hidden; }
+svg { overflow: hidden; }
+img, video, canvas, iframe { overflow: clip; }
 symbol, marker, pattern, foreignObject { overflow: hidden; }
 
 details > summary:first-of-type { display: list-item; list-style: disclosure-closed inside; cursor: default; }

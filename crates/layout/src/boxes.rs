@@ -745,10 +745,11 @@ impl Builder<'_> {
 
     fn flush_run(&mut self, style: &Rc<ComputedStyle>, run: &mut Vec<BoxId>, out: &mut Vec<BoxId>) {
         let run = std::mem::take(run);
-        if run.iter().all(|&k| self.is_blank(k) || self.is_neutral(k)) {
+        let items = matches!(style.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid);
+        if run.iter().all(|&k| self.is_blank(k) || self.is_neutral(k) || items && self.is_space(k)) {
             out.extend(run.into_iter().filter(|&k| self.is_neutral(k)));
         } else {
-            let first = matches!(style.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid) || out.iter().all(|&k| self.is_neutral(k));
+            let first = items || out.iter().all(|&k| self.is_neutral(k));
             let id = self.anonymous(BoxKind::InlineContainer, style, Display::Block, run);
             if !first && style.text.text_indent != Lp::ZERO {
                 // Only the first line of the block is indented.
