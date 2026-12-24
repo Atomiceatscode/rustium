@@ -139,6 +139,13 @@ impl Fetcher {
         Fetcher { jobs: tx, deliver, client }
     }
 
+    /// One that loads nothing, and what it was asked for.
+    pub(crate) fn offline() -> (Fetcher, Offline) {
+        let (jobs, asked) = channel::<Order>();
+        let client = Arc::new(Client::new());
+        (Fetcher { jobs, deliver: Arc::new(|_| {}), client: client.clone() }, Offline { asked, client })
+    }
+
     /// One with the same threads that delivers to someone else.
     pub(crate) fn sharing(&self, deliver: impl Fn(Reply) + Send + Sync + 'static) -> Self {
         Fetcher { jobs: self.jobs.clone(), deliver: Arc::new(deliver), client: self.client.clone() }
@@ -171,6 +178,26 @@ impl Fetcher {
         // A blob is looked up now, as its address may stop working any time.
         let ready = (job.url.scheme == "blob").then(|| self.client.fetch(&job.url, &job.request).map_err(|e| e.to_string()));
         let _ = self.jobs.send((job, self.deliver.clone(), ready));
+    }
+}
+
+/// What a page inside an image has asked for.
+pub(crate) struct Offline {
+    asked: Receiver<Order>,
+    client: Arc<Client>,
+}
+impl Offline {
+    /// The answers. Only what is in the addresses themselves can be loaded.
+    pub fn answers(&self) -> Vec<Reply> {
+        let answer = |(job, _, _): Order| {
+            let response = match job.url.scheme.as_str() {
+                "data" => self.client.fetch(&job.url, &job.request).map_err(|e| e.to_string()),
+                _ => Err("images load nothing".to_string()),
+            };
+            let result = run(&job, response);
+            Reply { load: job.load, kind: job.kind, result }
+        };
+        self.asked.try_iter().map(answer).collect()
     }
 }
 

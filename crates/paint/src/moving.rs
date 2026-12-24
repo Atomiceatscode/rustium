@@ -1,15 +1,29 @@
 //! Images with several pictures that follow each other.
 
+use crate::bitmap::Vector;
 use crate::{Bitmap, Resources};
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Pictures, each with how many milliseconds it stays.
 pub type Pictures = Box<dyn Iterator<Item = (Bitmap, f64)>>;
+
+/// How large a drawing is, and on how many pixels.
+pub type Extent = ((f32, f32), (u32, u32));
+/// Draws a picture for now, and tells after how many milliseconds there is
+/// another one, if ever.
+pub type Drawing = Box<dyn FnMut(Extent) -> Option<(Bitmap, Option<f64>)>>;
 
 /// All pictures are kept if they have no more pixels than this together.
 const KEPT: usize = 4_000_000;
 
 pub(crate) struct Moving {
+    /// It is drawn anew each time, instead of the rest.
+    live: Option<Drawing>,
+    /// How large it was when it was painted.
+    pub(crate) wanted: Option<Extent>,
+    /// The original, without its contents.
+    hollow: Option<Arc<Vector>>,
     /// Begins again with the first picture.
     start: Box<dyn Fn() -> Option<Pictures>>,
     coming: Option<Pictures>,
@@ -59,6 +73,20 @@ impl Moving {
         if self.over || !self.seen {
             return false;
         }
+        if let Some(draw) = &mut self.live {
+            if self.until.is_some_and(|t| t > now) {
+                return false;
+            }
+            let own = ((self.size.0, self.size.1), (self.size.0.ceil() as u32, self.size.1.ceil() as u32));
+            let Some((b, next)) = draw(self.wanted.take().unwrap_or(own)) else {
+                self.over = true;
+                return false;
+            };
+            self.shown = Some(Rc::new(Bitmap { size: self.size, vector: self.hollow.clone(), ..b }));
+            self.until = next.map(|d| now + d);
+            (self.over, self.seen) = (next.is_none(), false);
+            return true;
+        }
         let Some(mut until) = self.until else {
             self.coming = (self.start)();
             match self.next() {
@@ -103,8 +131,21 @@ impl Resources {
     /// Makes an image move that has been added. `rounds` is how often it is
     /// repeated, if not for ever.
     pub fn move_image(&mut self, url: &str, rounds: Option<u32>, start: Box<dyn Fn() -> Option<Pictures>>) {
-        let Some(size) = self.images.get(url).map(|b| b.size) else { return };
+        self.add_moving(url, rounds, start, None);
+    }
+    /// The same for one that is drawn anew each time.
+    pub fn move_drawing(&mut self, url: &str, draw: Drawing) {
+        self.add_moving(url, None, Box::new(|| None), Some(draw));
+    }
+    fn add_moving(&mut self, url: &str, rounds: Option<u32>, start: Box<dyn Fn() -> Option<Pictures>>, live: Option<Drawing>) {
+        let Some(b) = self.images.get(url) else { return };
+        let size = b.size;
+        let empty = |v: &Vector| Vector { source: String::new(), fragment: String::new(), images: Default::default(), ..*v };
+        let hollow = b.vector.as_ref().filter(|_| live.is_some()).map(|v| Arc::new(empty(v)));
         let m = Moving {
+            live,
+            wanted: None,
+            hollow,
             start,
             coming: None,
             kept: Vec::new(),
@@ -119,6 +160,17 @@ impl Resources {
             seen: false,
         };
         self.moving.insert(url.to_string(), m);
+    }
+
+    /// Notes how large a drawing that moves is painted, so that the next
+    /// picture of it fits.
+    pub(crate) fn note_extent(&mut self, b: &Rc<Bitmap>, new: Extent) {
+        for (k, m) in &mut self.moving {
+            let is = |o: &Rc<Bitmap>| Rc::ptr_eq(o, b);
+            if m.live.is_some() && m.shown.as_ref().or(self.images.get(k)).is_some_and(is) && m.wanted.is_none_or(|w| w.1 .0 < new.1 .0) {
+                m.wanted = Some(new);
+            }
+        }
     }
 
     /// Moves images on. Returns whether any looks different now.

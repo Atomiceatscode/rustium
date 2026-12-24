@@ -1,12 +1,17 @@
-//! Images with several pictures: GIF, PNG and WebP.
+//! Images with several pictures: GIF, PNG and WebP, and SVG with animations.
 
-use crate::core::Core;
+use crate::core::{Core, Env, Shared};
+use crate::fetcher::{Fetcher, Offline};
 use crate::motion::FRAME;
 use image::codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder};
 use image::{AnimationDecoder, Frames};
-use rustium_paint::{Bitmap, Pictures, Resources};
+use crate::page::Page;
+use rustium_css::Viewport;
+use rustium_net::Response;
+use rustium_paint::{Bitmap, Canvas, Drawing, Pictures, Resources};
 use std::io::Cursor;
 use std::rc::Rc;
+use std::time::Instant;
 
 /// The data of an image, as something that can be read for as long as needed.
 #[derive(Clone)]
@@ -52,6 +57,10 @@ where
 
 /// Whether an image has more than one picture.
 pub(crate) fn is_moving(data: &[u8]) -> bool {
+    let has = |s: &[u8]| data.windows(s.len()).any(|w| w == s);
+    if is_drawing(data) {
+        return has(b"<animate") || has(b"<set") || has(b":animate") || has(b"@keyframes") || has(b"@-webkit-keyframes");
+    }
     if !data.starts_with(b"GIF8") && !data.starts_with(b"RIFF") && !data.starts_with(b"\x89PNG") {
         return false;
     }
@@ -61,9 +70,45 @@ pub(crate) fn is_moving(data: &[u8]) -> bool {
     frames(data.to_vec()).is_some_and(|(f, _)| f.take(2).filter(Result::is_ok).count() == 2)
 }
 
+fn is_drawing(data: &[u8]) -> bool {
+    String::from_utf8_lossy(&data[..data.len().min(1024)]).contains("<svg")
+}
+
+thread_local! {
+    /// What the documents inside images have in common.
+    static INSIDE: (Env, Offline) = {
+        let (f, net) = Fetcher::offline();
+        (Shared::new(f), net)
+    };
+}
+/// An SVG image is a page of its own, painted again for each frame.
+fn drawing(r: Response) -> Drawing {
+    let mut page: Option<Page> = None;
+    Box::new(move |(size, pixels)| {
+        let (w, h) = (pixels.0.clamp(1, 4096), pixels.1.clamp(1, 4096));
+        let view = Viewport { width: size.0, height: size.1, scale: w as f32 / size.0.max(1.0), ..Default::default() };
+        let page = page.get_or_insert_with(|| INSIDE.with(|(env, net)| Page::picture(&r, view, env, net)));
+        page.set_viewport(view);
+        page.tick();
+        page.update();
+        let mut c = Canvas::new(w as i32, h as i32);
+        page.paint_over(&mut c);
+        let b = Bitmap { width: w, height: h, size, pixels: c.pixels, vector: None, turned: 0 };
+        let next = page.next_wake().map(|t| (t.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.0).max(FRAME));
+        Some((b, next))
+    })
+}
+
 /// Makes an image move that has been added already.
-pub(crate) fn add(res: &mut Resources, key: &str, data: Rc<[u8]>) {
-    let data = Data(data);
+pub(crate) fn add(res: &mut Resources, key: &str, r: Response) {
+    if is_drawing(&r.body) {
+        // Those that choose a part of the picture stay as they are.
+        if res.images.get(key).is_some_and(|b| b.vector.is_some() && b.size.0 > 0.0 && b.size.1 > 0.0) {
+            res.move_drawing(key, drawing(r));
+        }
+        return;
+    }
+    let data = Data(r.body.into());
     let Some((_, rounds)) = frames(data.clone()) else { return };
     let start = move || {
         let (f, _) = frames(data.clone())?;

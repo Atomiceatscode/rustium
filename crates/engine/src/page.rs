@@ -73,6 +73,25 @@ impl Page {
         Page { inner: Inner::Plain(core) }
     }
 
+    /// A document inside an image, which can neither run scripts nor load
+    /// anything.
+    pub(crate) fn picture(r: &Response, viewport: Viewport, env: &Env, net: &crate::fetcher::Offline) -> Page {
+        let mut core = Box::new(Core::new(LoadId(0), &r.url, &to_markup(r, None), false, viewport, env));
+        while matches!(core.parse(), Some(Step::Script(_))) {}
+        core.tasks.clear();
+        let mut p = Page { inner: Inner::Plain(core) };
+        // Sheets and pictures may ask for more.
+        for _ in 0..4 {
+            p.update();
+            let all = net.answers();
+            if all.is_empty() {
+                break;
+            }
+            all.into_iter().for_each(|r| p.receive(r));
+        }
+        p
+    }
+
     fn vm(&mut self) -> Option<&mut Vm> {
         match &mut self.inner {
             Inner::Plain(_) => None,

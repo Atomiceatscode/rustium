@@ -1352,7 +1352,7 @@ impl Core {
                 }
                 self.res.add_image(&key, b);
                 if !r.body.is_empty() {
-                    crate::moving::add(&mut self.res, &key, r.body.into());
+                    crate::moving::add(&mut self.res, &key, *r);
                 }
                 self.mark(Dirty::Layout);
                 self.image_done(&key, true);

@@ -18,7 +18,7 @@ pub use bitmap::Bitmap;
 pub use blend::Operator;
 pub use canvas::{Bounds, Canvas, Clip, Corners, Matrix, Path, Pixel, Rect};
 pub use effects::filter;
-pub use moving::Pictures;
+pub use moving::{Drawing, Pictures};
 pub use path::place_on_paths;
 pub use selection::{along_run, part_of, place_in, run_length, run_piece};
 pub use space::{SPACES, space_below, transform_space, Projection, Space};
@@ -111,6 +111,14 @@ impl Resources {
     /// An image for a tile with the given size, on `w` by `h` pixels. Drawings
     /// are made anew if they fit themselves to it, or would be blurred.
     fn sized(&mut self, b: &Rc<Bitmap>, tile: (f32, f32), w: u32, h: u32) -> Rc<Bitmap> {
+        let fits = |v: &bitmap::Vector| match (v.width, v.height, v.ratio) {
+            (Some(w), Some(h), _) => (w, h),
+            (w, h, None) => (w.unwrap_or(tile.0), h.unwrap_or(tile.1)),
+            _ => tile,
+        };
+        if let Some(v) = b.vector.as_ref().filter(|_| !self.moving.is_empty()) {
+            self.note_extent(b, (fits(v), (w, h)));
+        }
         let dark = self.dark && b.vector.as_ref().is_some_and(|v| v.has_schemes());
         let Some(v) = b.vector.as_ref().filter(|v| dark || v.width.is_none() || v.height.is_none() || w > b.width) else {
             return self.scaled(b, w, h);
@@ -119,12 +127,7 @@ impl Resources {
         if let Some(b) = self.scaled.get(&key) {
             return b.clone();
         }
-        let size = match (v.width, v.height, v.ratio) {
-            (Some(w), Some(h), _) => (w, h),
-            (w, h, None) => (w.unwrap_or(tile.0), h.unwrap_or(tile.1)),
-            _ => tile,
-        };
-        let new = Rc::new(svg::redraw(v, size, (w, h), dark).unwrap_or_else(|| b.scaled(w, h)));
+        let new = Rc::new(svg::redraw(v, fits(v), (w, h), dark).unwrap_or_else(|| b.scaled(w, h)));
         self.scaled.insert(key, new.clone());
         new
     }
