@@ -173,6 +173,7 @@ pub fn parse_program(src: Rc<str>, atoms: &mut Atoms, cx: Context, module: bool,
         body: RefCell::new(body),
         body_at: 0,
         dropped: Cell::new(false),
+        eager: true,
             trimmed: Cell::new(false),
         kind: FuncKind::Normal,
         is_async: module,
@@ -409,6 +410,7 @@ impl<'a> Parser<'a> {
             }
             out.push(self.statement_item()?);
         }
+        out.shrink_to_fit();
         Ok((out, self.cx.strict))
     }
 
@@ -528,6 +530,7 @@ impl<'a> Parser<'a> {
             body: RefCell::new(body),
             body_at,
             dropped: Cell::new(false),
+            eager: self.lexer.src[..h.start as usize].ends_with(['(', '!']),
             trimmed: Cell::new(false),
             kind: h.kind,
             is_async: h.is_async,
@@ -757,6 +760,7 @@ impl<'a> Parser<'a> {
         while self.eat(P::Comma)? {
             list.push(self.assign()?);
         }
+        list.shrink_to_fit();
         Ok(Expr::Seq(list))
     }
 
@@ -1072,7 +1076,7 @@ impl<'a> Parser<'a> {
         self.depth = self.depth.saturating_sub(1);
         let callee = self.members(callee, start, false)?;
         let args = if self.is(P::LParen) { self.arguments()? } else { Vec::new() };
-        Ok(Expr::New { callee: Box::new(callee), args, pos: start })
+        Ok(Expr::New { callee: Box::new(callee), args: args.into(), pos: start })
     }
 
     fn left_hand_side(&mut self) -> R<Expr> {
@@ -1141,12 +1145,12 @@ impl<'a> Parser<'a> {
                         if let Some(f) = self.async_arrow(start)? {
                             match f {
                                 Ok(arrow) => return Ok(arrow),
-                                Err(args) => e = Expr::Call { callee: Box::new(e), args, optional, pos },
+                                Err(args) => e = Expr::Call { callee: Box::new(e), args: args.into(), optional, pos },
                             }
                         }
                     } else {
                         let args = self.arguments()?;
-                        e = Expr::Call { callee: Box::new(e), args, optional, pos };
+                        e = Expr::Call { callee: Box::new(e), args: args.into(), optional, pos };
                     }
                 }
                 Tok::Template { .. } => {
@@ -1154,7 +1158,7 @@ impl<'a> Parser<'a> {
                         return self.error("Invalid tagged template on optional chain", pos);
                     }
                     let (cooked, raw, args) = self.template_parts(true)?;
-                    e = Expr::TaggedTemplate { tag: Box::new(e), cooked, raw, args, pos };
+                    e = Expr::TaggedTemplate(Box::new(Tagged { tag: e, cooked, raw, args, pos }));
                 }
                 _ => return Ok(if chain { Expr::Chain(Box::new(e)) } else { e }),
             }
@@ -1243,7 +1247,7 @@ impl<'a> Parser<'a> {
             Tok::BigInt(s) => Expr::BigInt(s),
             Tok::Template { .. } => {
                 let (cooked, _, args) = self.template_parts(false)?;
-                return Ok(Expr::Template(cooked.into_iter().flatten().collect(), args));
+                return Ok(Expr::Template(Box::new((cooked.into_iter().flatten().collect(), args))));
             }
             Tok::Punct(P::LParen) => return self.paren(),
             Tok::Punct(P::LBracket) => {
@@ -1270,6 +1274,7 @@ impl<'a> Parser<'a> {
                 }
                 self.advance()?;
                 self.no_in = no_in;
+                items.shrink_to_fit();
                 return Ok(Expr::Array(items));
             }
             Tok::Punct(P::LBrace) => return self.object(),
@@ -1473,6 +1478,7 @@ impl<'a> Parser<'a> {
                 self.expect(P::Comma)?;
             }
         }
+        props.shrink_to_fit();
         self.advance()?;
         self.no_in = no_in;
         Ok(Expr::Object(props))
@@ -1822,6 +1828,7 @@ impl<'a> Parser<'a> {
             }
             list.push((pat, init));
             if !self.eat(P::Comma)? {
+                list.shrink_to_fit();
                 return Ok(list);
             }
         }
@@ -1839,6 +1846,7 @@ impl<'a> Parser<'a> {
         }
         self.no_using = outer;
         self.advance()?;
+        stmts.shrink_to_fit();
         Ok(Block { stmts, scope: Cell::new(NO_SCOPE) })
     }
 
@@ -2095,7 +2103,7 @@ impl<'a> Parser<'a> {
         if handler.is_none() && finalizer.is_none() {
             return self.error("Missing catch or finally after try", self.tok.start);
         }
-        Ok(Stmt::Try { block, param, handler, param_scope: Cell::new(NO_SCOPE), finalizer })
+        Ok(Stmt::Try(Box::new(Try { block, param, handler, param_scope: Cell::new(NO_SCOPE), finalizer })))
     }
 
     fn switch(&mut self) -> R<Stmt> {
@@ -2125,10 +2133,11 @@ impl<'a> Parser<'a> {
                 body.push(self.statement_item()?);
             }
             self.no_using = outer;
+            body.shrink_to_fit();
             cases.push((test, body));
         }
         self.labels.switches -= 1;
-        Ok(Stmt::Switch { on, cases, scope: Cell::new(NO_SCOPE) })
+        Ok(Stmt::Switch(Box::new(Switch { on, cases, scope: Cell::new(NO_SCOPE) })))
     }
 
     fn for_statement(&mut self) -> R<Stmt> {
@@ -2233,7 +2242,7 @@ impl<'a> Parser<'a> {
         let update = if self.is(P::RParen) { None } else { Some(self.expression()?) };
         self.expect(P::RParen)?;
         let body = self.loop_body()?;
-        Ok(Stmt::For { init, test, update, body, scope: Cell::new(NO_SCOPE) })
+        Ok(Stmt::For(Box::new(ForLoop { init, test, update, body: *body, scope: Cell::new(NO_SCOPE) })))
     }
 
     fn for_each(&mut self, head: ForHead, of: bool, is_await: bool) -> R<Stmt> {
@@ -2315,7 +2324,7 @@ impl<'a> Parser<'a> {
         let mut names = Vec::new();
         if matches!(self.tok.t, Tok::Str(_)) {
             let from = self.module_request()?;
-            return Ok(Stmt::Import(ImportDecl { from, phase: Phase::Evaluation, names }));
+            return Ok(Stmt::Import(Box::new(ImportDecl { from, phase: Phase::Evaluation, names })));
         }
         let mut phase = Phase::Evaluation;
         if self.is_word(a::DEFER) && self.peek()?.t == Tok::Punct(P::Mul) {
@@ -2364,7 +2373,7 @@ impl<'a> Parser<'a> {
         }
         self.expect_word(a::FROM)?;
         let from = self.module_request()?;
-        Ok(Stmt::Import(ImportDecl { from, phase, names }))
+        Ok(Stmt::Import(Box::new(ImportDecl { from, phase, names })))
     }
 
     fn export(&mut self) -> R<Stmt> {
@@ -2451,7 +2460,7 @@ impl<'a> Parser<'a> {
             }
             ExportDecl::Decl(Box::new(s))
         };
-        Ok(Stmt::Export(decl))
+        Ok(Stmt::Export(Box::new(decl)))
     }
 }
 

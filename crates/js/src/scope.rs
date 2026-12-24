@@ -450,6 +450,11 @@ impl Analyzer<'_> {
             }
         }
         self.close();
+        // Most functions of a page are never called. The others are parsed
+        // again then, which takes less than going through so much memory.
+        if !f.eager {
+            f.drop_body();
+        }
     }
 
     /// Adds the variables that stand for `this`, `arguments` and so on, where
@@ -552,7 +557,8 @@ impl Analyzer<'_> {
                 self.stmt(y);
                 n.iter().for_each(|n| self.stmt(n));
             }
-            Stmt::For { init, test, update, body, scope } => {
+            Stmt::For(f) => {
+                let ForLoop { init, test, update, body, scope } = &**f;
                 scope.set(self.opened(ScopeKind::Block, strict));
                 match init {
                     ForInit::None => {}
@@ -588,7 +594,8 @@ impl Analyzer<'_> {
                 self.expr(t);
                 self.stmt(b);
             }
-            Stmt::Try { block, param, handler, param_scope, finalizer } => {
+            Stmt::Try(t) => {
+                let Try { block, param, handler, param_scope, finalizer } = &**t;
                 self.block(block);
                 if let Some(h) = handler {
                     param_scope.set(self.opened(ScopeKind::Catch, strict));
@@ -602,7 +609,8 @@ impl Analyzer<'_> {
                 }
                 finalizer.iter().for_each(|f| self.block(f));
             }
-            Stmt::Switch { on, cases, scope } => {
+            Stmt::Switch(s) => {
+                let Switch { on, cases, scope } = &**s;
                 self.expr(on);
                 scope.set(self.opened(ScopeKind::Switch, strict));
                 for (test, body) in cases {
@@ -626,7 +634,7 @@ impl Analyzer<'_> {
                     self.declare(local, Bind::Import, 0);
                 }
             }
-            Stmt::Export(d) => match d {
+            Stmt::Export(d) => match &**d {
                 ExportDecl::Decl(s) | ExportDecl::DefaultDecl(s) => self.stmt(s),
                 ExportDecl::Default(e) => {
                     self.expr(e);
@@ -726,10 +734,10 @@ impl Analyzer<'_> {
             Expr::This(_) => self.refer(a::THIS),
             Expr::NewTarget => self.refer(a::P_NEW_TARGET),
             Expr::Ident(n, _) => self.refer(*n),
-            Expr::Template(_, l) => self.list(l),
-            Expr::TaggedTemplate { tag, args, .. } => {
-                self.expr(tag);
-                self.list(args);
+            Expr::Template(t) => self.list(&t.1),
+            Expr::TaggedTemplate(t) => {
+                self.expr(&t.tag);
+                self.list(&t.args);
             }
             Expr::Array(l) => l.iter().flatten().for_each(|e| self.expr(e)),
             Expr::Object(props) => {

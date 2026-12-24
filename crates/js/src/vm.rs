@@ -1921,6 +1921,7 @@ fn empty_program(body: Vec<Stmt>) -> Func {
         body: RefCell::new(body),
         body_at: 0,
         dropped: Cell::new(false),
+        eager: true,
         trimmed: Cell::new(false),
         kind: FuncKind::Normal,
         is_async: false,

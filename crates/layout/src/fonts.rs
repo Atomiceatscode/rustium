@@ -501,8 +501,10 @@ impl FontContext {
         if let Some(d) = self.installed_data.get(&id) {
             return Some(*d);
         }
-        let (data, index) = self.db.with_face_data(id, |d, i| (d.to_vec(), i))?;
-        let data: (&'static [u8], u32) = (Box::leak(data.into_boxed_slice()), index);
+        // SAFETY: the file is mapped, and only read. Windows does not let
+        // others change it meanwhile; it stays mapped as long as we run.
+        let (data, index) = unsafe { self.db.make_shared_face_data(id) }?;
+        let data: (&'static [u8], u32) = ((**Box::leak(Box::new(data))).as_ref(), index);
         self.installed_data.insert(id, data);
         Some(data)
     }

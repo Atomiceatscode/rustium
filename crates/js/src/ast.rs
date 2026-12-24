@@ -66,8 +66,8 @@ pub enum Expr {
     Null,
     This(u32),
     Ident(Atom, u32),
-    Template(Vec<Atom>, Vec<Expr>),
-    TaggedTemplate { tag: Box<Expr>, cooked: Vec<Option<Atom>>, raw: Vec<Atom>, args: Vec<Expr>, pos: u32 },
+    Template(Box<(Vec<Atom>, Vec<Expr>)>),
+    TaggedTemplate(Box<Tagged>),
     /// Holes are `None`. Elements can be `Spread`.
     Array(Vec<Option<Expr>>),
     Object(Vec<Prop>),
@@ -80,8 +80,8 @@ pub enum Expr {
     Assign(AssignOp, Box<(Pat, Expr)>, u32),
     Cond(Box<(Expr, Expr, Expr)>),
     /// `optional` marks the link after `?.` in a chain.
-    Call { callee: Box<Expr>, args: Vec<Expr>, optional: bool, pos: u32 },
-    New { callee: Box<Expr>, args: Vec<Expr>, pos: u32 },
+    Call { callee: Box<Expr>, args: Box<[Expr]>, optional: bool, pos: u32 },
+    New { callee: Box<Expr>, args: Box<[Expr]>, pos: u32 },
     Member { obj: Box<Expr>, name: Atom, optional: bool, pos: u32 },
     Index { obj: Box<Expr>, key: Box<Expr>, optional: bool, pos: u32 },
     Private { obj: Box<Expr>, name: Atom, optional: bool, pos: u32 },
@@ -99,6 +99,15 @@ pub enum Expr {
     ImportMeta,
     Import(Box<(Expr, Option<Expr>)>, Phase),
     Paren(Box<Expr>),
+}
+
+#[derive(Debug)]
+pub struct Tagged {
+    pub tag: Expr,
+    pub cooked: Vec<Option<Atom>>,
+    pub raw: Vec<Atom>,
+    pub args: Vec<Expr>,
+    pub pos: u32,
 }
 
 #[derive(Debug)]
@@ -162,6 +171,8 @@ pub struct Func {
     /// Where the body can be parsed again from, or 0.
     pub body_at: u32,
     pub dropped: Cell<bool>,
+    /// It is probably called right where it is written.
+    pub eager: bool,
     /// The functions inside have been seen by `Vm::trim`.
     pub trimmed: Cell<bool>,
     pub kind: FuncKind,
@@ -292,6 +303,32 @@ pub struct ForEach {
 }
 
 #[derive(Debug)]
+pub struct ForLoop {
+    pub init: ForInit,
+    pub test: Option<Expr>,
+    pub update: Option<Expr>,
+    pub body: Stmt,
+    pub scope: Cell<ScopeId>,
+}
+
+#[derive(Debug)]
+pub struct Try {
+    pub block: Block,
+    pub param: Option<Pat>,
+    pub handler: Option<Block>,
+    pub param_scope: Cell<ScopeId>,
+    pub finalizer: Option<Block>,
+}
+
+#[derive(Debug)]
+pub struct Switch {
+    pub on: Expr,
+    pub cases: Vec<(Option<Expr>, Vec<Stmt>)>,
+    pub scope: Cell<ScopeId>,
+}
+
+/// Kept small, as scripts have a great many of these.
+#[derive(Debug)]
 pub enum Stmt {
     Empty,
     Expr(Expr),
@@ -300,21 +337,21 @@ pub enum Stmt {
     Class(Box<Class>),
     Return(Option<Expr>),
     If(Expr, Box<Stmt>, Option<Box<Stmt>>),
-    For { init: ForInit, test: Option<Expr>, update: Option<Expr>, body: Box<Stmt>, scope: Cell<ScopeId> },
+    For(Box<ForLoop>),
     ForEach(Box<ForEach>),
     While(Expr, Box<Stmt>),
     DoWhile(Box<Stmt>, Expr),
     Break(Option<Atom>),
     Continue(Option<Atom>),
     Throw(Expr, u32),
-    Try { block: Block, param: Option<Pat>, handler: Option<Block>, param_scope: Cell<ScopeId>, finalizer: Option<Block> },
-    Switch { on: Expr, cases: Vec<(Option<Expr>, Vec<Stmt>)>, scope: Cell<ScopeId> },
+    Try(Box<Try>),
+    Switch(Box<Switch>),
     Labeled(Atom, Box<Stmt>),
     Block(Block),
     With(Expr, Box<Stmt>, Cell<ScopeId>),
     Debugger,
-    Import(ImportDecl),
-    Export(ExportDecl),
+    Import(Box<ImportDecl>),
+    Export(Box<ExportDecl>),
 }
 
 /// How far an import goes: to the module's source, to a namespace that runs
@@ -347,4 +384,17 @@ pub enum ExportDecl {
     Default(Expr),
     /// `export default function` or `class`; the name is `*default*` if absent.
     DefaultDecl(Box<Stmt>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Scripts have a great many of these.
+    #[test]
+    fn nodes_are_small() {
+        use std::mem::size_of;
+        println!("{} {}", size_of::<Pat>(), size_of::<Prop>());
+        assert!(size_of::<Expr>() <= 40 && size_of::<Stmt>() <= 64, "{} {}", size_of::<Expr>(), size_of::<Stmt>());
+    }
 }

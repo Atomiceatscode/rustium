@@ -164,7 +164,8 @@ fn may_assign(e: &Expr) -> bool {
         Expr::Assign(..) | Expr::Update { .. } | Expr::Yield { .. } => true,
         Expr::Num(_) | Expr::Str(_) | Expr::BigInt(_) | Expr::Regex(..) | Expr::Bool(_) | Expr::Null | Expr::This(_)
         | Expr::Ident(..) | Expr::Func(_) | Expr::NewTarget | Expr::ImportMeta | Expr::SuperMember(..) => false,
-        Expr::Template(_, l) | Expr::Seq(l) => l.iter().any(may_assign),
+        Expr::Template(t) => t.1.iter().any(may_assign),
+        Expr::Seq(l) => l.iter().any(may_assign),
         Expr::Array(l) => l.iter().flatten().any(may_assign),
         Expr::Unary(_, e) | Expr::Chain(e) | Expr::Spread(e) | Expr::Await(e) | Expr::Paren(e) | Expr::PrivateIn(_, e, _)
         | Expr::SuperIndex(e, _) => may_assign(e),
@@ -174,7 +175,7 @@ fn may_assign(e: &Expr) -> bool {
         Expr::Call { callee, args, .. } | Expr::New { callee, args, .. } => may_assign(callee) || args.iter().any(may_assign),
         Expr::Member { obj, .. } | Expr::Private { obj, .. } => may_assign(obj),
         Expr::Index { obj, key, .. } => may_assign(obj) || may_assign(key),
-        Expr::Object(_) | Expr::Class(_) | Expr::TaggedTemplate { .. } | Expr::SuperCall(..) | Expr::Import(..) => true,
+        Expr::Object(_) | Expr::Class(_) | Expr::TaggedTemplate(_) | Expr::SuperCall(..) | Expr::Import(..) => true,
     }
 }
 
@@ -755,8 +756,10 @@ impl<'a> Compiler<'a> {
             while let Stmt::Labeled(_, inner) = s {
                 s = inner;
             }
-            if let Stmt::Export(ExportDecl::Decl(inner) | ExportDecl::DefaultDecl(inner)) = s {
-                s = inner;
+            if let Stmt::Export(e) = s {
+                if let ExportDecl::Decl(inner) | ExportDecl::DefaultDecl(inner) = &**e {
+                    s = inner;
+                }
             }
             let Stmt::Func(f) = s else { continue };
             let name = f.name.unwrap_or(a::EMPTY);
@@ -946,7 +949,7 @@ impl<'a> Compiler<'a> {
                 self.patch_all(out);
                 self.patch_all(breaks);
             }
-            Stmt::For { init, test, update, body, scope } => self.for_loop(init, test, update, body, scope.get(), labels),
+            Stmt::For(f) => self.for_loop(&f.init, &f.test, &f.update, &f.body, f.scope.get(), labels),
             Stmt::ForEach(f) => self.for_each(f, labels),
             Stmt::Break(label) | Stmt::Continue(label) => {
                 let is_break = matches!(s, Stmt::Break(_));
@@ -966,14 +969,15 @@ impl<'a> Compiler<'a> {
                 self.at(*pos);
                 self.emit(Op::Throw { s: r });
             }
-            Stmt::Try { block, param, handler, param_scope, finalizer } => {
+            Stmt::Try(t) => {
+                let Try { block, param, handler, param_scope, finalizer } = &**t;
                 self.clear_completion();
                 match finalizer {
                     None => self.try_catch(block, param, handler, param_scope.get()),
                     Some(f) => self.try_finally(block, param, handler, param_scope.get(), f),
                 }
             }
-            Stmt::Switch { on, cases, scope } => self.switch(on, cases, scope.get(), labels),
+            Stmt::Switch(s) => self.switch(&s.on, &s.cases, s.scope.get(), labels),
             Stmt::Labeled(l, body) => {
                 let mut labels = labels;
                 labels.push(*l);
@@ -981,7 +985,7 @@ impl<'a> Compiler<'a> {
                 while let Stmt::Labeled(_, b) = inner {
                     inner = b;
                 }
-                if matches!(inner, Stmt::For { .. } | Stmt::ForEach(_) | Stmt::While(..) | Stmt::DoWhile(..)) {
+                if matches!(inner, Stmt::For(_) | Stmt::ForEach(_) | Stmt::While(..) | Stmt::DoWhile(..)) {
                     self.labels = labels;
                     self.stmt(body);
                 } else {
@@ -1003,7 +1007,7 @@ impl<'a> Compiler<'a> {
                 self.close_scope();
             }
             Stmt::Import(_) => {}
-            Stmt::Export(d) => match d {
+            Stmt::Export(d) => match &**d {
                 ExportDecl::Decl(s) | ExportDecl::DefaultDecl(s) => self.stmt(s),
                 ExportDecl::Default(e) => {
                     let t = self.temp();
@@ -1653,8 +1657,9 @@ impl<'a> Compiler<'a> {
                 }
                 self.load(*n, d, false, None);
             }
-            Expr::Template(texts, exprs) => self.template(texts, exprs, d),
-            Expr::TaggedTemplate { tag, cooked, raw, args, pos } => {
+            Expr::Template(t) => self.template(&t.0, &t.1, d),
+            Expr::TaggedTemplate(t) => {
+                let Tagged { tag, cooked, raw, args, pos } = &**t;
                 let f = self.temps(2 + 1 + args.len() as u16);
                 self.callee(tag, f);
                 self.code.templates.push(TemplateParts { cooked: cooked.clone(), raw: raw.clone(), object: Cell::new(None) });
