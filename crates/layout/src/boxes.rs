@@ -176,6 +176,8 @@ pub struct BoxTree {
     extra: Chunk,
     /// The tables with collapsed borders.
     pub(crate) collapsing: Vec<BoxId>,
+    /// The squares of combined characters and the text in them.
+    pub(crate) combined: Vec<(BoxId, BoxId)>,
     /// What boxes are in, if there is more than one writing mode.
     pub(crate) parents: HashMap<BoxId, BoxId>,
 }
@@ -355,6 +357,17 @@ impl Builder<'_> {
         }
         // Text boxes take inherited properties from their parent element.
         let s = ComputedStyle::inherit_from(style);
+        if crate::combine::combines(style) && !text.chars().all(is_collapsible) {
+            let square = Rc::new(crate::combine::square(style));
+            let mut inner = ComputedStyle::inherit_from(&square);
+            inner.unicode_bidi = style.unicode_bidi;
+            let inner = Rc::new(inner);
+            let t = self.tree.push(node(BoxKind::Text(text.into()), inner, n, Vec::new()));
+            let from = out.len();
+            self.finish(square, None, vec![t], None, out);
+            self.tree.combined.extend(out[from..].iter().map(|&b| (b, t)));
+            return;
+        }
         out.push(self.tree.push(node(BoxKind::Text(text.into()), Rc::new(s), n, Vec::new())));
     }
 

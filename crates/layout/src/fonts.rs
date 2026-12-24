@@ -158,9 +158,6 @@ struct Want<'a> {
 type Axis = ([u8; 4], f32, f32);
 
 impl Want<'_> {
-    fn is_slanted(&self) -> bool {
-        !matches!(self.wish.slant, Slant::Oblique(0.0, _))
-    }
     fn plain(weight: f32, adjust: Option<(Metric, u32)>) -> Want<'static> {
         thread_local! {
             static DEFAULT: &'static FontOptions = Box::leak(Box::default());
@@ -173,7 +170,6 @@ impl Want<'_> {
     fn settings(&self, axes: &[Axis], offer: &Offer, look: &FaceLook) -> Vec<([u8; 4], u32)> {
         let within = |v: f32, r: Option<(f32, f32)>| r.map_or(v, |(lo, hi)| v.clamp(lo, hi));
         let sized = !self.style.is_some_and(|s| s.raw_is("font-optical-sizing", "none"));
-        let slants = axes.iter().any(|a| a.0 == *b"slnt");
         let mut out = Vec::new();
         for &(tag, lo, hi) in axes {
             let chosen = self.options.variations.iter().chain(&look.variations).find(|v| v.0 == tag).map(|v| v.1);
@@ -187,9 +183,10 @@ impl Want<'_> {
                     (Slant::Oblique(a, _), Some(Slant::Oblique(lo, hi))) => Some(-a.clamp(lo, hi)),
                     (Slant::Oblique(a, _), None) => Some(-a),
                     (Slant::Italic, Some(Slant::Oblique(lo, hi))) => Some(-(14f32.clamp(lo, hi))),
+                    (Slant::Italic, None) if axes.iter().any(|a| a.0 == *b"ital") => None,
                     (Slant::Italic, None) => Some(-14.0),
                 },
-                b"ital" if !slants => Some((self.wish.slant == Slant::Italic && !matches!(offer.slant, Some(Slant::Oblique(..)))) as u8 as f32),
+                b"ital" => Some((self.wish.slant == Slant::Italic && !matches!(offer.slant, Some(Slant::Oblique(..)))) as u8 as f32),
                 _ => None,
             });
             out.extend(v.map(|v| (tag, v.clamp(lo, hi.max(lo)).to_bits())));
@@ -460,15 +457,16 @@ impl FontContext {
             let list = old.or_else(|| self.installed.get(base_family(&name)?).cloned());
             self.installed.insert(name.clone(), list.unwrap_or_default());
         }
-        let stretch = stretch_class(want.wish.stretch).to_number() as i32;
-        let (weight, italic) = (want.wish.weight as i32, want.is_slanted());
         let score = |&id: &fontdb::ID| {
             let f = self.db.face(id)?;
-            // The nearest weight, or the heavier of two equally near ones. A
-            // face with the right slant may be somewhat further away.
-            let distance = 2 * (f.weight.0 as i32 - weight).abs() - (f.weight.0 as i32 > weight) as i32;
-            let slant = if italic == (f.style != fontdb::Style::Normal) { 0 } else { 300 };
-            Some(((f.stretch.to_number() as i32 - stretch).abs(), distance + slant))
+            let (weight, stretch) = (f.weight.0 as f32, rustium_css::fonts::WIDTHS[f.stretch.to_number() as usize - 1].1);
+            let slant = match f.style {
+                fontdb::Style::Normal => Slant::Oblique(0.0, 0.0),
+                fontdb::Style::Italic => Slant::Italic,
+                fontdb::Style::Oblique => Slant::Oblique(14.0, 14.0),
+            };
+            let offer = Offer { weight: Some((weight, weight)), stretch: Some((stretch, stretch)), slant: Some(slant) };
+            Some(face_distance(&want.wish, &offer))
         };
         self.installed[&name].iter().min_by_key(|id| score(id)).copied()
     }
@@ -532,7 +530,10 @@ impl FontContext {
             return Vec::new();
         }
         let family = rustium_css::fonts::bare(family).to_ascii_lowercase();
-        let score = |f: &WebFont| face_distance(&want.wish, &f.offer);
+        // Slanted faces only stand in for italic ones then if there is nothing else.
+        let strict = want.wish.slant == Slant::Italic && want.style.is_some_and(|s| s.raw_is("font-synthesis-style", "oblique-only"));
+        let fits = |f: &WebFont| !(strict && matches!(f.offer.slant, Some(Slant::Oblique(a, b)) if (a, b) != (0.0, 0.0)));
+        let score = |f: &WebFont| (!fits(f), face_distance(&want.wish, &f.offer));
         let candidates: Vec<Rc<WebFont>> = self.web.iter().filter(|f| *f.family == *family).cloned().collect();
         let Some(best) = candidates.iter().map(|f| score(f)).min() else { return Vec::new() };
         let mut out = Vec::new();
@@ -544,7 +545,7 @@ impl FontContext {
                 }
                 WebFontSource::Data(url, data) => {
                     let axes = variation_axes(data, 0);
-                    let heaviest = f.offer.weight.map(|w| w.1).or(axes.iter().find(|a| a.0 == *b"wght").map(|a| a.2)).unwrap_or(400.0);
+                    let heaviest = f.offer.weight.map(|w| w.1).or(axes.iter().find(|a| a.0 == *b"wght").map(|a| a.2)).unwrap_or_else(|| own_weight(data));
                     let slanted = !matches!(f.offer.slant, None | Some(Slant::Oblique(0.0, 0.0)));
                     let (bold, oblique) = want.synthesis(&axes, heaviest, slanted, f.offer.slant);
                     let mut instance = Instance { axes: want.settings(&axes, &f.offer, &f.look), bold, oblique, ..Default::default() };
@@ -851,6 +852,10 @@ impl FontContext {
         out
     }
 
+    /// Whether the font of a style has a feature.
+    pub(crate) fn offers(&mut self, s: &TextStyle, tag: &[u8; 4]) -> bool {
+        self.primary_face(s).is_some_and(|f| self.has_feature(f, tag))
+    }
     fn has_feature(&self, f: FaceId, tag: &[u8; 4]) -> bool {
         let tag = ttf_parser::Tag::from_bytes(tag);
         self.faces[f.0 as usize].face.tables().gsub.is_some_and(|g| g.features.find(tag).is_some())
@@ -1252,14 +1257,19 @@ fn variation_axes(data: &[u8], index: u32) -> Vec<Axis> {
 }
 
 /// A size of a font as a part of the font size.
+/// The weight that a font says it has.
+fn own_weight(data: &[u8]) -> f32 {
+    ttf_parser::Face::parse(data, 0).map_or(400.0, |f| f.weight().to_number() as f32)
+}
+
 fn measure(face: &ttf_parser::Face, metric: Metric) -> f32 {
     let height = |c| Some(face.glyph_bounding_box(face.glyph_index(c)?)?.y_max);
     let v = match metric {
         Metric::Ex => face.x_height().filter(|h| *h > 0).or_else(|| height('x')).map(|h| h as f32),
         Metric::Cap => face.capital_height().filter(|h| *h > 0).or_else(|| height('H')).map(|h| h as f32),
         Metric::Ch => face.glyph_index('0').and_then(|g| face.glyph_hor_advance(g)).map(|h| h as f32),
-        Metric::IcWidth => face.glyph_index('\u{6c34}').and_then(|g| face.glyph_hor_advance(g)).map(|h| h as f32),
-        Metric::IcHeight => face.glyph_index('\u{6c34}').map(|g| face.glyph_ver_advance(g).map_or(face.units_per_em() as f32, |h| h as f32)),
+        Metric::IcWidth => face.glyph_index('\u{6c34}').and_then(|g| face.glyph_hor_advance(g)).map(|h| h as f32).or(Some(face.units_per_em() as f32)),
+        Metric::IcHeight => face.glyph_index('\u{6c34}').map(|g| face.glyph_ver_advance(g).map_or(face.units_per_em() as f32, |h| h as f32)).or(Some(face.units_per_em() as f32)),
     };
     v.unwrap_or(0.0) / face.units_per_em() as f32
 }
@@ -1315,21 +1325,6 @@ fn features(o: &FontOptions, of: &Instance, ligatures: bool, upright: bool) -> V
     }
     out.extend(o.features.iter().map(|(t, v)| feature(t, *v)));
     out
-}
-
-fn stretch_class(percent: f32) -> fontdb::Stretch {
-    use fontdb::Stretch::*;
-    match percent {
-        p if p < 56.0 => UltraCondensed,
-        p if p < 69.0 => ExtraCondensed,
-        p if p < 81.0 => Condensed,
-        p if p < 94.0 => SemiCondensed,
-        p if p < 106.0 => Normal,
-        p if p < 119.0 => SemiExpanded,
-        p if p < 137.0 => Expanded,
-        p if p < 175.0 => ExtraExpanded,
-        _ => UltraExpanded,
-    }
 }
 
 /// Shifts and slants an outline on its way to another builder.

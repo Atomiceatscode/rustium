@@ -55,6 +55,9 @@ impl TextStyle {
     pub fn raw_value(&self, name: &str) -> Option<&Rc<[Token]>> {
         find(&self.raw, name)
     }
+    pub(crate) fn set_raw_value(&mut self, name: &'static str, value: Option<Rc<[Token]>>) {
+        place(&mut self.raw, name, value);
+    }
 }
 
 impl TextStyle {

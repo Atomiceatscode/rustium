@@ -1040,6 +1040,12 @@ impl ComputedStyle {
             fill_opacity stroke_opacity fill_even_odd stroke_round_cap stroke_square_cap stroke_join
             accent_color scrollbar_color
         );
+        let names: Vec<&'static str> = from.raw.iter().chain(to.raw.iter()).map(|r| r.0).collect();
+        for n in names {
+            if from.raw_value(n) != to.raw_value(n) && own.raw_value(n) == near.raw_value(n) {
+                own.set_raw_value(n, to.raw_value(n).cloned());
+            }
+        }
         s
     }
 

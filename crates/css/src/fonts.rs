@@ -267,7 +267,7 @@ pub(crate) fn font_face(body: &[Token], ctx: &Context) -> Option<FontFace> {
     }
     f.text = text.into();
     f.look = Rc::new(look);
-    (!f.family.is_empty() && !f.sources.is_empty()).then_some(f)
+    (said.iter().any(|s| s.0 == "font-family") && !f.sources.is_empty()).then_some(f)
 }
 
 /// One entry of `src`: its text, and what it is unless that is of no use here.

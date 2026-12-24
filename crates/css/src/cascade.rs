@@ -1395,7 +1395,7 @@ impl Stylist {
             }
         }
         // Font size and colour first: other properties are computed from them.
-        let is_early = |d: &Declaration| matches!(&*d.name, "font" | "font-size" | "font-family" | "color" | "all" | "direction" | "writing-mode" | "-webkit-writing-mode");
+        let is_early = |d: &Declaration| d.name.starts_with("font-") || matches!(&*d.name, "font" | "color" | "all" | "direction" | "writing-mode" | "-webkit-writing-mode");
         for d in decls.iter().filter(|d| is_early(d)) {
             run(s, d);
         }
@@ -1417,7 +1417,19 @@ impl Stylist {
         // `font` and `all` run again here so that they reset the longhands
         // declared before them, but not the values settled above.
         let (size, origin, color) = (s.text.font_size, s.text.size_origin, s.text.color);
+        let has_all = decls.iter().any(|d| &*d.name == "all");
         for d in decls.iter().filter(|d| !matches!(&*d.name, "font-size" | "color") && !d.name.starts_with("--")) {
+            if !has_all && d.name.starts_with("font-") {
+                continue;
+            }
+            if !has_all && &*d.name == "font" {
+                // Of what it sets only this has not been settled.
+                let text = s.text.clone();
+                run(s, d);
+                let line = std::mem::replace(&mut s.text, text).line_height.clone();
+                s.text_mut().line_height = line;
+                continue;
+            }
             run(s, d);
             if s.text.font_size != size || s.text.color != color {
                 let t = s.text_mut();

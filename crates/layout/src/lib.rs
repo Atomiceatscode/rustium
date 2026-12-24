@@ -9,6 +9,7 @@ mod bidi;
 mod block;
 mod boxes;
 mod columns;
+mod combine;
 mod decor;
 mod fallback;
 mod flex;
@@ -338,6 +339,7 @@ pub fn layout_document(
     placed.clear();
     let all = styles;
     let (mut tree, root) = BoxTree::build(doc, styles)?;
+    combine::squeeze(&mut tree, fonts);
     let quirks = doc.quirks == QuirksMode::Quirks;
     if quirks {
         fill_viewport(doc, &mut tree, root, width, height);
