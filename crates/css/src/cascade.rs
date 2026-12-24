@@ -161,6 +161,8 @@ pub struct Stylist {
     shared: RefCell<Shared>,
     /// Whether any rule has `sibling-index()` or `sibling-count()`.
     counts_siblings: std::cell::Cell<bool>,
+    /// Whether any rule is for buttons or markers that scroll.
+    carousels: OnceCell<bool>,
     /// Whether some declaration has the value of an attribute.
     pub(crate) asks_attributes: std::cell::Cell<bool>,
     /// What the root inherits: the initial values of registered properties.
@@ -189,6 +191,12 @@ pub struct StyleTree {
     /// Selects that have become customizable, with their pickers or without,
     /// or that no longer are.
     pub switched: Vec<NodeId>,
+    /// Elements with buttons or markers that scroll, or with links that do
+    /// (CSS Overflow 5 §3 and §4).
+    pub carousels: std::collections::BTreeSet<NodeId>,
+    /// Those of them whose columns have markers.
+    pub columned: std::collections::BTreeSet<NodeId>,
+    pub(crate) body: Option<NodeId>,
 }
 
 impl StyleTree {
@@ -202,6 +210,9 @@ impl StyleTree {
             counters: self.counters.clone(),
             uses: HashMap::new(),
             switched: Vec::new(),
+            carousels: self.carousels.clone(),
+            columned: self.columned.clone(),
+            body: self.body,
         }
     }
     /// Gives the root and body back what the viewport took.
@@ -247,6 +258,7 @@ impl StyleTree {
         };
         let mut body_style = body.and_then(|b| self.styles[b.0 as usize].take());
         self.own.push((root, root_style.clone()));
+        self.body = body;
         self.own.extend(body.zip(body_style.clone()));
         let b_bar = body_style.as_ref().and_then(|b| b.scrollbar);
         let r = Rc::make_mut(&mut root_style);
@@ -275,6 +287,34 @@ impl StyleTree {
         if let Some(b) = body {
             self.styles[b.0 as usize] = body_style;
         }
+    }
+
+    /// The element whose group the scroll marker of another goes to: one that
+    /// scrolls the box.
+    pub fn group_around(&self, doc: &Document, n: NodeId, mut position: Position) -> Option<NodeId> {
+        let mut up = doc.flat_parent(n);
+        while let Some(p) = up {
+            up = doc.flat_parent(p);
+            let Some(s) = self.get(p) else { continue };
+            let is_root = doc.document_element() == Some(p);
+            let holds = is_root || match position {
+                Position::Fixed => s.holds_fixed(),
+                Position::Absolute => s.is_positioned() || s.holds_fixed(),
+                _ => true,
+            };
+            if !holds {
+                continue;
+            }
+            if self.pseudo.contains_key(&(p, PseudoElement::ScrollMarkerGroup)) {
+                return Some(p);
+            }
+            position = s.position;
+        }
+        None
+    }
+    /// The element whose `overflow` the viewport may take.
+    pub(crate) fn body_of(doc: &Document) -> Option<NodeId> {
+        doc.children(doc.document_element()?).iter().copied().find(|&c| doc.is_html(c, "body"))
     }
 
     pub fn get(&self, n: NodeId) -> Option<&Rc<ComputedStyle>> {
@@ -316,6 +356,7 @@ impl Stylist {
             ancestors: RefCell::default(),
             shared: RefCell::default(),
             counts_siblings: Default::default(),
+            carousels: OnceCell::new(),
             asks_attributes: Default::default(),
             initial: ComputedStyle::default(),
             passed: RefCell::default(),
@@ -621,8 +662,14 @@ impl Entry {
     }
     /// Whether the containers around an element are as the rule wants them.
     fn is_inside(&self, around: &Around, n: NodeId, pseudo: Option<PseudoElement>) -> bool {
-        self.containers.iter().all(|q| around.matches(q, n, pseudo.is_some()))
+        self.containers.iter().all(|q| around.matches(q, n, pseudo.is_some(), beside(around.doc.document_element(), n, pseudo)))
     }
+}
+
+/// Whether a pseudo-element is beside its element, which has no say in how
+/// large it is then.
+fn beside(root: Option<NodeId>, n: NodeId, p: Option<PseudoElement>) -> bool {
+    root != Some(n) && matches!(p, Some(PseudoElement::ScrollButton(_) | PseudoElement::ScrollMarker | PseudoElement::ScrollMarkerGroup | PseudoElement::ColumnMarker(_)))
 }
 
 /// Whether a declaration keeps the usual colours of the selection away.
@@ -636,11 +683,24 @@ thread_local!(static NONE: Rc<ComputedStyle> = Rc::default());
 impl Stylist {
     /// All rules for an element, wherever they come from.
     fn collect(&self, doc: &Document, n: NodeId, pseudo: Option<PseudoElement>, ctx: &MatchContext, around: &Around) -> Vec<Matched> {
+        if !matches!(pseudo, Some(PseudoElement::ScrollButton(4..))) {
+            ctx.part.set(pseudo);
+        }
         let mut out = match pseudo {
             Some(PseudoElement::Highlight(1..)) => self.collect(doc, n, Some(crate::highlight::ANY), ctx, around),
+            Some(p @ PseudoElement::ScrollButton(0..=3)) => {
+                let course = around.cx.parent.text.course();
+                let same = (4..8).map(PseudoElement::ScrollButton).filter(|l| l.on_side(course) == p);
+                same.chain([crate::selector::ANY_SIDE]).flat_map(|l| self.collect(doc, n, Some(l), ctx, around)).collect()
+            }
             _ => Vec::new(),
         };
         let Some(e) = doc.element(n) else { return out };
+        // All columns have the same rules.
+        let pseudo = match pseudo {
+            Some(PseudoElement::ColumnMarker(_)) => Some(PseudoElement::ColumnMarker(0)),
+            p => p,
+        };
         // Pseudo-elements often have no rules at all.
         let any = |r: &Rules| r.named.contains_key(&pseudo) || r.other.contains_key(&pseudo);
         if !doc.has_shadow && !any(&self.ua) && !any(&self.author) {
@@ -998,6 +1058,7 @@ impl Stylist {
             if let Some(s) = selection {
                 tree.pseudo.insert((n, PseudoElement::Selection), s);
             }
+            self.visit_carousel(doc, n, parent.as_ref(), &style, root_size, ctx, fonts, anim, tree);
             if doc.element(n).is_some_and(|e| e.state.layer != 0) {
                 tree.pseudo.insert((n, PseudoElement::Backdrop), part(PseudoElement::Backdrop, anim));
             }
@@ -1025,6 +1086,125 @@ impl Stylist {
                 tree.uses.insert(n, crate::Instance::default());
             }
             Some(style)
+        }
+    }
+
+    /// Styles the buttons and markers that scroll. They are beside what they
+    /// belong to, and so what is around that is what places them.
+    #[allow(clippy::too_many_arguments)]
+    fn visit_carousel(&self, doc: &Document, n: NodeId, parent: Option<&Rc<ComputedStyle>>, style: &Rc<ComputedStyle>, root_size: f32, ctx: &MatchContext, fonts: &dyn FontUnits, anim: Option<&dyn Animator>, tree: &mut StyleTree) {
+        let any = *self.carousels.get_or_init(|| {
+            let is = |p: &Option<PseudoElement>| matches!(p, Some(PseudoElement::ScrollButton(_) | PseudoElement::ScrollMarker | PseudoElement::Column | PseudoElement::ColumnMarker(_)));
+            let has = |r: &Rules| r.named.keys().chain(r.other.keys()).any(is);
+            has(&self.author) || self.shadows.values().any(|r| has(r))
+        });
+        let group = !style.raw.is_empty() && style.raw("scroll-marker-group").is_some_and(|v| !v.iter().any(|t| t.is_ident("none")));
+        let links = !style.raw.is_empty() && style.raw("scroll-target-group").is_some_and(|v| v.iter().any(|t| t.is_ident("auto")));
+        tree.carousels.remove(&n);
+        tree.columned.remove(&n);
+        if !any && !group && !links {
+            return;
+        }
+        let mut found = links;
+        // Only what is around matters to them, not how the inside is laid out.
+        let holder = |p: Display| {
+            let mut s = (**style).clone();
+            s.display = p;
+            Rc::new(s)
+        };
+        let around = holder(parent.map_or(Display::Block, |p| p.display));
+        let given = |s: &Rc<ComputedStyle>| !NONE.with(|n| Rc::ptr_eq(s, n));
+        let make = |p, anim| self.compute(doc, n, Some(p), &around, None, root_size, false, ctx, fonts, anim);
+        if any {
+            for p in PseudoElement::BUTTONS {
+                let mut s = make(p, anim);
+                if s.content.is_some() && s.display != Display::None {
+                    // Its look depends on that.
+                    if ctx.carousels.states.get(&(n, Some(p))).is_none_or(|b| b & crate::selector::carousel::ENABLED == 0) {
+                        Rc::make_mut(&mut s).set_raw("-rustium-disabled", Some([Token::Ident("on".into())].into()));
+                    }
+                    tree.pseudo.insert((n, p), s);
+                    found = true;
+                }
+            }
+        }
+        // The viewport may take the overflow of the body.
+        let root = doc.document_element();
+        let taken = doc.is_html(n, "body") && !style.is_contained() && doc.parent(n) == root
+            && root.and_then(|r| tree.get(r)).is_some_and(|r| !r.clips() && !r.is_contained())
+            && root.is_some_and(|r| doc.children(r).iter().find(|&&c| doc.is_html(c, "body")) == Some(&n));
+        if group && (parent.is_none() || style.is_scroll_container() && !taken) {
+            let mut s = make(PseudoElement::ScrollMarkerGroup, anim);
+            if s.display != Display::None {
+                // Nobody can change that.
+                let own = Rc::make_mut(&mut s);
+                own.display = own.display.blockified();
+                let c = own.containment();
+                let mut words = vec!["layout"];
+                if !own.is_out_of_flow() || c.width && c.height {
+                    words.insert(0, "size");
+                }
+                if own.contains_style() {
+                    words.push("style");
+                }
+                if own.contains_paint() {
+                    words.push("paint");
+                }
+                let mut value: Vec<Token> = Vec::new();
+                for w in words {
+                    if !value.is_empty() {
+                        value.push(Token::Whitespace);
+                    }
+                    value.push(Token::Ident(w.into()));
+                }
+                own.set_raw("contain", Some(value.into()));
+                tree.pseudo.insert((n, PseudoElement::ScrollMarkerGroup), s);
+                found = true;
+            }
+        }
+        if any {
+            let s = make(PseudoElement::ScrollMarker, None);
+            if given(&s) && s.content.is_some() {
+                let group = tree.group_around(doc, n, style.position).and_then(|p| tree.pseudo.get(&(p, PseudoElement::ScrollMarkerGroup))).cloned();
+                if let Some(g) = group {
+                    let s = self.compute(doc, n, Some(PseudoElement::ScrollMarker), &g, None, root_size, false, ctx, fonts, anim);
+                    if s.display != Display::None {
+                        tree.pseudo.insert((n, PseudoElement::ScrollMarker), s);
+                        found = true;
+                    }
+                }
+            }
+        }
+        if any {
+            for i in 0u16.. {
+                if tree.pseudo.remove(&(n, PseudoElement::ColumnMarker(i))).is_none() {
+                    break;
+                }
+            }
+            let s = make(PseudoElement::Column, None);
+            if given(&s) {
+                tree.pseudo.insert((n, PseudoElement::Column), s);
+                found = true;
+            }
+            let s = make(PseudoElement::ColumnMarker(0), None);
+            if given(&s) && s.content.is_some() {
+                found = true;
+                // Here its own group will do.
+                let own = || Some(n).filter(|&n| tree.pseudo.contains_key(&(n, PseudoElement::ScrollMarkerGroup)));
+                let group = own().or_else(|| tree.group_around(doc, n, style.position)).and_then(|p| tree.pseudo.get(&(p, PseudoElement::ScrollMarkerGroup))).cloned();
+                for i in 0..group.as_ref().map_or(0, |_| ctx.carousels.columns.get(&n).copied().unwrap_or(0)) {
+                    let p = PseudoElement::ColumnMarker(i);
+                    let s = self.compute(doc, n, Some(p), group.as_ref().expect("there are some"), None, root_size, false, ctx, fonts, anim);
+                    if s.display == Display::None {
+                        break;
+                    }
+                    tree.pseudo.insert((n, p), s);
+                }
+                tree.columned.insert(n);
+            }
+        }
+        if found {
+            tree.carousels.insert(n);
         }
     }
 
@@ -1062,7 +1242,7 @@ impl Stylist {
         fonts: &dyn FontUnits,
         anim: &dyn Animator,
     ) -> Change {
-        const PARTS: [PseudoElement; 11] = PseudoElement::STYLED;
+        const PARTS: [PseudoElement; 17] = PseudoElement::STYLED;
         let Some(root) = doc.document_element() else { return Change::All };
         if tree.styles.len() < doc.len() || elements.iter().any(|&n| tree.own.iter().any(|o| o.0 == n)) {
             return Change::All;
@@ -1096,11 +1276,14 @@ impl Stylist {
             if shown.is_none() || old.display == Display::None {
                 return Change::All;
             }
+            layout |= tree.columned.contains(&n);
             let mut pairs = vec![(old.clone(), new.clone())];
             for (p, old) in PARTS.into_iter().zip(parts) {
                 match (old, tree.pseudo.get(&(n, p))) {
                     (Some(o), Some(new)) => pairs.push((o, new.clone())),
                     (None, None) => {}
+                    // What is in a group inherits from it.
+                    _ if p == PseudoElement::ScrollMarkerGroup => return Change::All,
                     _ => layout = true,
                 }
             }
@@ -1155,7 +1338,7 @@ impl Stylist {
             self.containers.sized.set(true);
         }
         if self.containers.sized.get() {
-            viewport.container = self.containers.unit_sizes(doc, n, pseudo.is_some());
+            viewport.container = self.containers.unit_sizes(doc, n, pseudo.is_some() && !beside(doc.document_element(), n, pseudo));
         }
         let counts = self.counts_siblings.get() || inline.is_some_and(|s| s.contains("sibling-"));
         let sibling = if counts {
@@ -1450,7 +1633,7 @@ impl Stylist {
         let around = s.text.vars.clone();
         let queries = |q: &crate::container::Queries| {
             let Some((doc, n)) = ctx.element else { return false };
-            Around { doc, all: &self.containers, cx: ApplyContext { parent: ctx.parent, ..*ctx } }.matches(q, n, false)
+            Around { doc, all: &self.containers, cx: ApplyContext { parent: ctx.parent, ..*ctx } }.matches(q, n, false, false)
         };
         // What the size of the font or of lines depends on cannot depend on
         // that size.

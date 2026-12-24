@@ -126,6 +126,15 @@ button, input:is([type=button i], [type=submit i], [type=reset i]) {
   color: buttontext; background: buttonface; border: 2px outset buttonborder; padding: 1px 6px; box-sizing: border-box; text-align: center;
   cursor: default; appearance: button;
 }
+::scroll-button(*) {
+  display: inline-block; box-sizing: border-box; letter-spacing: initial; word-spacing: initial; line-height: initial;
+  text-transform: initial; text-indent: initial; margin: 0; font: 13.3333px Arial, sans-serif; color: buttontext;
+  background: buttonface; border: 2px outset buttonborder; padding: 1px 6px; text-align: center; align-items: flow-start;
+  cursor: default; appearance: button; user-select: none;
+}
+::scroll-button(*):disabled { color: rgba(16, 16, 16, .3); }
+::scroll-marker-group { display: block; contain: layout; }
+::scroll-marker, ::column::scroll-marker { color: linktext; text-decoration: underline; cursor: pointer; }
 button { overflow: visible; }
 input:is([type=button i], [type=submit i], [type=reset i]) { white-space: pre; }
 select {

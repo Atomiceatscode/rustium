@@ -118,6 +118,9 @@ pub struct Fragment {
     last_baseline: Option<f32>,
     /// The columns and rows of a grid.
     pub tracks: Option<Rc<[UsedTracks; 2]>>,
+    /// Where the columns are, if there are any: left, top, width and height
+    /// from its border box on.
+    pub columns: Option<Rc<[[f32; 4]]>>,
     /// Absolutely positioned boxes still waiting for their containing block,
     /// with their static position relative to this fragment.
     pending: Vec<Pending>,
@@ -581,6 +584,7 @@ impl Fragment {
             first_baseline: None,
             last_baseline: None,
             tracks: None,
+            columns: None,
             pending: Vec::new(),
             lines: None,
             spanner: None,
@@ -626,6 +630,7 @@ struct Contents {
     last_baseline: Option<f32>,
     lines: Option<Box<[f32]>>,
     tracks: Option<Rc<[UsedTracks; 2]>>,
+    columns: Vec<[f32; 4]>,
 }
 
 impl Contents {
@@ -663,6 +668,10 @@ fn flow_area(f: &Fragment, blocks: Option<f32>, padded: bool, cw: f32, ch: Optio
         let r = [x - m[LEFT], y - m[TOP], x + c.w + m[RIGHT], y + c.h + m[BOTTOM]];
         let a = all.get_or_insert(r);
         *a = [a[0].min(r[0]), a[1].min(r[1]), a[2].max(r[2]), a[3].max(r[3])];
+    }
+    for &[x, y, w, h] in f.columns.iter().flat_map(|l| l.iter()) {
+        let a = all.get_or_insert([x, y, x + w, y + h]);
+        *a = [a[0].min(x), a[1].min(y), a[2].max(x + w), a[3].max(y + h)];
     }
     // Margins of blocks collapse, so their edges do not say it.
     if let (Some(end), Some(a)) = (blocks, &mut all) {
@@ -1248,7 +1257,7 @@ impl<'a> Layouter<'a> {
         let blocks = matches!(b.kind, BoxKind::BlockContainer | BoxKind::InlineContainer) && (b.node.is_some() || b.of.is_some());
         if let Some(shift) = align::content_shift(s.align_content, free).filter(|_| blocks && s.display != Display::TableCell) {
             dy += shift;
-        } else if b.center_content {
+        } else if b.center_content || matches!(b.of, Some((_, PseudoElement::ScrollButton(_)))) {
             dy += (free / 2.0).max(0.0);
         }
         let dx = e.bp(LEFT);
@@ -1284,10 +1293,11 @@ impl<'a> Layouter<'a> {
         f.padding = e.padding;
         f.bars = bars_of(&b.style, e);
         f.tracks = c.tracks;
+        f.columns = Some(c.columns).filter(|l| !l.is_empty()).map(|l| l.into_iter().map(|[x, y, w, h]| [x + dx, y + dy, w, h]).collect());
         if s.is_scroll_container() {
             let blocks = matches!(b.kind, BoxKind::BlockContainer | BoxKind::InlineContainer).then_some(natural + dy);
             f.flow = flow_area(&f, blocks, true, w - e.bp_h(), Some(h - e.bp_v()));
-        } else if f.lines.is_some() {
+        } else if f.lines.is_some() || f.columns.is_some() {
             f.flow = flow_area(&f, Some(natural + dy), false, w - e.bp_h(), Some(h - e.bp_v()));
         }
         let area = |a: [f32; 4]| [a[0] + dx, a[1] + dy, a[2] + dx, a[3] + dy];

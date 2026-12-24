@@ -502,6 +502,7 @@ impl Layouter<'_> {
         (self.in_columns, self.spans) = was;
         out.height = (y + margin).max(0.0);
 
+        out.columns = columns.iter().map(|c| [c.x, c.y, width, c.height]).collect();
         let d = Divider { columns: &columns };
         let base = strip.first_baseline.map(|b| (d.at(b), b)).map(|(k, b)| b - columns[k].start + columns[k].y);
         out.first_baseline = match (out.first_baseline, base) {

@@ -42,6 +42,8 @@ pub(crate) struct Pointer {
     /// The element it is over, and the one where the button went down.
     over: Option<NodeId>,
     down: Option<NodeId>,
+    /// The button or marker that scrolls and is being pressed.
+    part: Option<crate::carousel::Part>,
     buttons: u8,
     /// The last press and how many came close after each other.
     clicks: Option<(Instant, f32, f32, u32)>,
@@ -248,11 +250,14 @@ impl Core {
     pub fn press(&mut self, down: bool) {
         let old = std::mem::replace(&mut self.active, if down { self.hovered.clone() } else { Vec::new() });
         self.touch_states(&old, &self.active.clone(), Feature::Active);
+        let part = self.carousel.hover.filter(|_| down);
+        self.carousel.stale |= part != self.carousel.active;
+        self.carousel.active = part;
     }
 
 
     pub fn needs_update(&self) -> bool {
-        self.dirty != Dirty::Clean || self.canvas_changed || !self.motion.moved.is_empty()
+        self.dirty != Dirty::Clean || self.is_carousel_stale() || self.canvas_changed || !self.motion.moved.is_empty()
     }
 
     pub(crate) fn link_at(&self, chain: &[NodeId]) -> Option<Url> {
@@ -273,6 +278,12 @@ impl Core {
         if chain != self.hovered {
             let old = std::mem::replace(&mut self.hovered, chain.clone());
             self.touch_states(&old, &chain, Feature::Hover);
+        }
+        let part = self.part_of(&hit);
+        self.carousel.stale |= part != self.carousel.hover;
+        self.carousel.hover = part;
+        if let Some(s) = part.and_then(|(n, p)| self.styles.pseudo(n, p)) {
+            return (s.text.cursor, None);
         }
         let link = self.link_at(&self.hovered).map(|u| u.to_string());
         let style = hit.node.and_then(|n| self.styles.get(n));
@@ -416,6 +427,14 @@ pub(crate) fn mouse_down(vm: &mut Vm, x: f32, y: f32, button: i32, keys: Modifie
         return;
     }
     let core_ = core(vm);
+    core_.update();
+    let hit = core_.hit(x, y);
+    if let Some(p) = core_.part_of(&hit) {
+        core_.pointer.part = Some(p).filter(|_| button == 0);
+        let _ = js::hosted(vm, "clickedAt", &[]);
+        crate::carousel::focus(vm, p, true);
+        return;
+    }
     let to = core_.ancestors(Some(n)).into_iter().find(|&a| js::is_focusable(core_, a) || is_editing_host(core_, a));
     // Labels give the focus to their controls, once clicked.
     if to.is_none() && core_.ancestors(Some(n)).into_iter().any(|a| core_.doc.is_html(a, "label")) {
@@ -531,6 +550,7 @@ pub(crate) fn mouse_up(vm: &mut Vm, x: f32, y: f32, button: i32, keys: Modifiers
     p.buttons &= !button_bit(button);
     let last = p.buttons == 0;
     let down = p.down.take();
+    let part = p.part.take();
     (p.selecting, p.from) = (None, None);
     let count = p.clicks.map_or(1, |c| c.3);
     if button == 0 {
@@ -552,8 +572,23 @@ pub(crate) fn mouse_up(vm: &mut Vm, x: f32, y: f32, button: i32, keys: Modifiers
     let kind = if button == 0 { "click" } else { "auxclick" };
     let mark = vm.mark();
     let e = new_mouse_event(vm, c::POINTER_EVENT, kind, &m(count), true, &[]);
-    let ok = click_with(vm, n, e);
+    let core_ = core(vm);
+    let hit = core_.hit(x, y);
+    let over = core_.part_of(&hit);
+    let ok = match over {
+        // Links around a button have nothing to do with it.
+        Some(p) if crate::carousel::is_handled(core_, p) => {
+            let ok = fire(vm, Target::Node(n), e);
+            checkpoint(vm);
+            ok
+        }
+        _ => click_with(vm, n, e),
+    };
     vm.release(mark);
+    if let Some(p) = over.filter(|_| ok && over == part) {
+        crate::carousel::press(vm, p);
+        js::settle(vm);
+    }
     if button == 0 && count == 2 {
         mouse_event(vm, c::MOUSE_EVENT, "dblclick", n, &m(2), true);
     }
@@ -977,6 +1012,7 @@ fn commit(vm: &mut Vm) {
 /// Moves the focus, with the events that tell of it.
 pub(crate) fn set_focus(vm: &mut Vm, n: Option<NodeId>) {
     let old = core(vm).focused;
+    core(vm).leave_part();
     if old == n {
         return;
     }
@@ -1261,6 +1297,13 @@ fn focus_next(vm: &mut Vm, back: bool) {
     let core_ = core(vm);
     core_.update();
     let order = tab_stops(core_);
+    if !core_.styles.carousels.is_empty() {
+        match crate::carousel::next_stop(core_, &order, back) {
+            Some((n, None)) => return focus_element(vm, n, true),
+            Some((n, Some(p))) => return crate::carousel::focus(vm, (n, p), false),
+            None => {}
+        }
+    }
     let now = core_.focused.and_then(|f| order.iter().position(|&o| o == f));
     // From elsewhere, it goes on from there.
     let from = core_.focused.or(core_.start_at).filter(|&f| now.is_none() && core_.in_page(f));
@@ -1424,6 +1467,9 @@ pub(crate) fn key_down(vm: &mut Vm, k: &Key, m: Modifiers) -> bool {
         return true;
     }
     if matches!(k.key.as_str(), "Enter" | " ") && crate::picker::key_in_picker(vm, k, m) {
+        return true;
+    }
+    if crate::carousel::key(vm, &k.key) {
         return true;
     }
     let command = m.ctrl && !m.alt || m.meta;

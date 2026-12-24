@@ -236,6 +236,11 @@ pub(crate) fn style_of(core: &mut Core, n: NodeId, pseudo: Option<PseudoElement>
         return None;
     }
     core.settle_styles();
+    let course = core.styles.computed(n).map(|s| s.text.course()).unwrap_or_default();
+    let pseudo = pseudo.map(|p| p.on_side(course));
+    if pseudo == Some(PseudoElement::ScrollMarker) && !crate::carousel::is_shown(core, n) {
+        return None;
+    }
     let known = match pseudo {
         Some(p) => core.styles.pseudo(n, p),
         None => core.styles.computed(n),

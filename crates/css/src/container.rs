@@ -239,18 +239,19 @@ impl Containers {
 impl Around<'_> {
     /// Whether one of the queries matches for an element. `own` includes the
     /// element itself, for its pseudo-elements.
-    pub fn matches(&self, queries: &Queries, n: NodeId, own: bool) -> bool {
-        queries.iter().any(|q| self.query(q, n, own) == Some(true))
+    /// `beside` says that the size of the element does not matter.
+    pub fn matches(&self, queries: &Queries, n: NodeId, own: bool, beside: bool) -> bool {
+        queries.iter().any(|q| self.query(q, n, own, beside) == Some(true))
     }
 
-    fn query(&self, q: &Query, n: NodeId, own: bool) -> Option<bool> {
+    fn query(&self, q: &Query, n: NodeId, own: bool, beside: bool) -> Option<bool> {
         let needed = needs(&q.condition)?;
         let styles = self.all.styles.borrow();
         let mut at = if own { Some(n) } else { self.doc.flat_parent(n) };
         while let Some(p) = at {
             if let Some(s) = styles.get(&p) {
                 let axes = s.container_axes();
-                let fits = (axes.width || !needed.axes.width) && (axes.height || !needed.axes.height) && (!needed.anchored || s.is_anchored_container());
+                let fits = (axes.width || !needed.axes.width) && (axes.height || !needed.axes.height) && (!needed.anchored || s.is_anchored_container()) && !(beside && p == n && (needed.axes.width || needed.axes.height));
                 if fits && q.name.as_ref().is_none_or(|name| s.is_named(name)) {
                     return self.condition(&q.condition, p, s);
                 }

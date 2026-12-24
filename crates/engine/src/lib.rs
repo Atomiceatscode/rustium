@@ -4,6 +4,7 @@
 mod ahead;
 mod anchor;
 mod caret;
+mod carousel;
 mod core;
 mod encoding;
 pub mod fetcher;

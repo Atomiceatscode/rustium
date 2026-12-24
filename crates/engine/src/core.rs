@@ -448,6 +448,7 @@ pub struct Core {
     /// What is scrolling bit by bit.
     pub(crate) glides: crate::glide::Glides,
     pub(crate) snaps: crate::snap::Snaps,
+    pub(crate) carousel: crate::carousel::Carousel,
     /// A frame that must not have scroll bars.
     pub(crate) no_bars: bool,
     /// Whether there are boxes that stay in sight.
@@ -622,6 +623,7 @@ impl Core {
             shapes: None,
             glides: Default::default(),
             snaps: Default::default(),
+            carousel: Default::default(),
             grabbed: None,
             viewport,
             hovered: Vec::new(),
@@ -1623,6 +1625,8 @@ impl Core {
             scope: Default::default(),
             upgraded: self.js.custom.upgraded.clone(),
             log: None,
+            carousels: self.carousel.now.clone(),
+            part: Default::default(),
         }
     }
 
@@ -1634,6 +1638,13 @@ impl Core {
             self.update_once();
         }
         self.guided_by = self.generation;
+        // Buttons and markers show how far along something is.
+        for _ in 0..3 {
+            if !self.turn_carousels() {
+                break;
+            }
+            self.update_once();
+        }
     }
     fn update_once(&mut self) {
         if self.dirty < Dirty::Some && !self.motion.moved.is_empty() {
@@ -1766,7 +1777,7 @@ impl Core {
     /// Brings styles up to date, for which the layout may be needed.
     pub(crate) fn settle_styles(&mut self) {
         self.restyle();
-        if self.follows_layout() || self.motion.unguided {
+        if self.follows_layout() || self.motion.unguided || !self.styles.carousels.is_empty() {
             self.update();
         }
     }

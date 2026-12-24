@@ -83,6 +83,7 @@ impl Core {
     /// what will be in `Glides::done` once it is there, if that takes a while.
     pub(crate) fn move_to(&mut self, at: Option<NodeId>, to: (f32, f32), pace: Pace, by: bool) -> Option<u32> {
         let to = self.rest_at(at, to, by);
+        self.free_markers(at);
         self.snaps.loose.remove(&at);
         self.snaps.moved.insert(at);
         if self.is_smooth(at, pace) && to != self.scrolled_to(at) { self.foretell(at, to) } else { self.rested(at, to) }

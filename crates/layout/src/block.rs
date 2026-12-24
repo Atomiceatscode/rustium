@@ -549,7 +549,7 @@ impl Layouter<'_> {
                     self.layout(id, c)
                 } else {
                     // `auto` width shrinks to the space the floats leave.
-                    let least = if table { self.intrinsic(id).0.min(cw) } else { 0.0 };
+                    let least = if table { self.intrinsic(id).0.min(cw) } else { e.bp_h() };
                     let avail = (r - l).max(least);
                     let w = self.used_width(id, &c, &e).min(avail);
                     self.layout(id, Constraint { width: Width::Exact(w), ..c })
@@ -601,7 +601,7 @@ impl Layouter<'_> {
         }
         let e = self.edges(id, cw);
         let has_width = self.style(id).width != Size::Auto || matches!(self.tree.get(id).kind, BoxKind::Replaced(_));
-        let w = if has_width { self.used_width(id, &Constraint::new(cw, None, Width::Fill), &e) } else if self.tree.get(id).kind == BoxKind::Table { self.intrinsic(id).0 } else { 0.0 };
+        let w = if has_width { self.used_width(id, &Constraint::new(cw, None, Width::Fill), &e) } else if self.tree.get(id).kind == BoxKind::Table { self.intrinsic(id).0 } else { e.bp_h() };
         let [mut left, mut right] = [e.margin[LEFT], e.margin[RIGHT]];
         if has_width {
             if self.style(id).text.rtl {

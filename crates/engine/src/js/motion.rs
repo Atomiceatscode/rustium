@@ -18,6 +18,9 @@ const FILLS: [(&str, Fill); 4] =
 
 fn pseudo_name(p: Option<PseudoElement>) -> &'static str {
     match p {
+        Some(PseudoElement::ScrollButton(s)) => ["::scroll-button(up)", "::scroll-button(right)", "::scroll-button(down)", "::scroll-button(left)"][s as usize % 4],
+        Some(PseudoElement::ScrollMarker) => "::scroll-marker",
+        Some(PseudoElement::ScrollMarkerGroup) => "::scroll-marker-group",
         Some(PseudoElement::Before) => "::before",
         Some(PseudoElement::After) => "::after",
         Some(PseudoElement::Marker) => "::marker",
@@ -35,7 +38,7 @@ fn pseudo(s: &str) -> Option<PseudoElement> {
         "::backdrop" => Some(PseudoElement::Backdrop),
         "::checkmark" => Some(PseudoElement::Checkmark),
         "::picker-icon" => Some(PseudoElement::PickerIcon),
-        _ => None,
+        _ => PseudoElement::carousel(s),
     }
 }
 

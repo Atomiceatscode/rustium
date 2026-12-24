@@ -204,7 +204,9 @@ pub(crate) fn sides_of(s: &ComputedStyle, name: &str, size: (f32, f32)) -> [f32;
 pub(crate) fn scroll_into_view(core: &mut Core, n: NodeId, block: Align, inline: Align, pace: Pace, nearest: bool) -> Vec<u32> {
     core.show_for(n);
     let Some(r) = client_rect(core, n) else { return Vec::new() };
-    bring_into_view(core, n, r, block, inline, pace, nearest)
+    let ids = bring_into_view(core, n, r, block, inline, pace, nearest);
+    core.choose_marker(n);
+    ids
 }
 /// Does so with a part of an element.
 pub(crate) fn scroll_rect_into_view(core: &mut Core, n: NodeId, r: Rect, block: Align, inline: Align, pace: Pace) {

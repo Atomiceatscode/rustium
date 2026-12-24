@@ -85,7 +85,7 @@ impl Painter<'_> {
             return false;
         }
         let doc = self.scene.doc;
-        let disabled = f.node.is_some_and(|n| rustium_css::selector::is_disabled(doc, n));
+        let disabled = f.node.is_some_and(|n| rustium_css::selector::is_disabled(doc, n)) || f.of.is_some() && !s.raw.is_empty() && s.raw("-rustium-disabled").is_some();
         let accent = if disabled { DISABLED_EDGE } else { s.text.accent_color.unwrap_or(ACCENT) };
         let (edge, face) = if disabled { (DISABLED_EDGE, DISABLED_FACE) } else { (EDGE, Color::WHITE) };
         let r = &snap(r, &cx.m);

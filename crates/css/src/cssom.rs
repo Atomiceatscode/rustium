@@ -2204,6 +2204,9 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
     };
     let v: String = match physical.as_str() {
         "color" => color(current),
+        "scroll-marker-group" if s.raw(name).is_some_and(|v| v.len() == 1 && (v[0].is_ident("before") || v[0].is_ident("after"))) => {
+            format!("{} links", if s.raw(name).is_some_and(|v| v[0].is_ident("before")) { "before" } else { "after" })
+        }
         "display" => match s.display {
             Display::Flex if s.legacy_box => "-webkit-box".into(),
             Display::InlineFlex if s.legacy_box => "-webkit-inline-box".into(),

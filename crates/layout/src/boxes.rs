@@ -2,6 +2,7 @@
 //! anonymous boxes CSS requires (CSS 2 §9.2, §17.2.1; Flexbox §4).
 
 use rustium_css::flow::Turn;
+use rustium_css::tokenizer::Token;
 use rustium_css::values::{Lp, Size};
 use rustium_css::style::*;
 use rustium_css::{ComputedStyle, PseudoElement, StyleTree};
@@ -253,7 +254,7 @@ impl BoxTree {
     pub fn build(doc: &Document, styles: &StyleTree, bars: &crate::Scrollbars) -> Option<(BoxTree, BoxId)> {
         let root = doc.document_element()?;
         let mut b =
-            Builder { doc, styles, tree: BoxTree::default(), counters: HashMap::new(), quote_depth: 0, on_top: false, bars, kept: 0 };
+            Builder { doc, styles, tree: BoxTree::default(), counters: HashMap::new(), quote_depth: 0, on_top: false, bars, kept: 0, groups: Vec::new() };
         let mut out = Vec::new();
         b.element(root, &mut out, 0);
         let root = *out.first()?;
@@ -290,6 +291,8 @@ struct Builder<'a> {
     bars: &'a crate::Scrollbars,
     /// How deep the last element is that keeps its counters to itself.
     kept: usize,
+    /// The boxes in the groups of scroll markers that are open.
+    groups: Vec<(NodeId, Vec<BoxId>)>,
 }
 
 /// One nested instance of a counter (CSS Lists 3 §4).
@@ -443,7 +446,70 @@ impl Builder<'_> {
         }
     }
 
+    /// Makes the boxes of an element, and those of the buttons and markers
+    /// around it that scroll it (CSS Overflow 5 §3).
     fn element(&mut self, n: NodeId, out: &mut Vec<BoxId>, depth: usize) {
+        if !self.styles.carousels.contains(&n) {
+            return self.own_element(n, out, depth);
+        }
+        let start = out.len();
+        let group = self.styles.pseudo(n, PseudoElement::ScrollMarkerGroup).cloned();
+        if group.is_some() {
+            self.groups.push((n, Vec::new()));
+        }
+        self.own_element(n, out, depth);
+        let kids = group.as_ref().and_then(|_| self.groups.pop()).map_or(Vec::new(), |g| g.1);
+        if out.len() == start && self.styles.get(n).is_none_or(|s| s.display != Display::Contents) {
+            return;
+        }
+        let first = self.styles.get(n).and_then(|s| s.raw("scroll-marker-group")).is_some_and(|v| v.iter().any(|t| matches!(t, Token::Ident(w) if w.eq_ignore_ascii_case("before"))));
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        for p in PseudoElement::BUTTONS {
+            self.pseudo(n, p, &mut after, depth);
+        }
+        if let Some(s) = group {
+            let to = if first { &mut before } else { &mut after };
+            let at = to.len();
+            self.finish(s, None, kids, None, to);
+            if to.len() > at {
+                self.tree.get_mut(to[at]).of = Some((n, PseudoElement::ScrollMarkerGroup));
+            }
+        }
+        if self.doc.document_element() != Some(n) {
+            out.splice(start..start, before);
+            out.extend(after);
+            return;
+        }
+        // Nothing can be beside the root.
+        let Some(&root) = out.get(start) else { return };
+        let b = self.tree.get(root);
+        if !matches!(b.kind, BoxKind::BlockContainer | BoxKind::InlineContainer | BoxKind::Flex | BoxKind::Grid) {
+            return;
+        }
+        let (style, kids) = (b.style.clone(), b.children.clone());
+        let all: Vec<BoxId> = before.into_iter().chain(kids).chain(after).collect();
+        let (kind, all) = match b.kind.clone() {
+            k @ (BoxKind::Flex | BoxKind::Grid) => (k, self.blockify_children(&style, all)),
+            _ => self.block_container(&style, all),
+        };
+        let b = self.tree.get_mut(root);
+        (b.kind, b.children) = (kind, all);
+    }
+
+    /// Puts the scroll marker of an element in its group.
+    fn scroll_marker(&mut self, n: NodeId, depth: usize) {
+        if self.styles.pseudo(n, PseudoElement::ScrollMarker).is_none() {
+            return;
+        }
+        let Some(s) = self.styles.get(n) else { return };
+        let around = self.styles.group_around(self.doc, n, s.position);
+        let Some(i) = self.groups.iter().rposition(|g| Some(g.0) == around) else { return };
+        let mut l = std::mem::take(&mut self.groups[i].1);
+        self.pseudo(n, PseudoElement::ScrollMarker, &mut l, depth);
+        self.groups[i].1 = l;
+    }
+
+    fn own_element(&mut self, n: NodeId, out: &mut Vec<BoxId>, depth: usize) {
         let Some(e) = self.doc.element(n) else { return };
         let Some(mut style) = self.styles.get(n).cloned() else { return };
         if style.display == Display::None || depth > MAX_DEPTH {
@@ -462,6 +528,9 @@ impl Builder<'_> {
         self.on_top = false;
         self.count(&style, depth);
         self.count_items(n, &style, depth);
+        if !self.groups.is_empty() {
+            self.scroll_marker(n, depth);
+        }
         if e.is_html("br") {
             out.push(self.tree.push(node(BoxKind::LineBreak, style, Some(n), Vec::new())));
             return;
@@ -563,6 +632,21 @@ impl Builder<'_> {
                     && !b.style.is_out_of_flow()
             };
             legend = kids.iter().position(is_legend).map(|i| kids.remove(i));
+        }
+        if !self.groups.is_empty() && self.styles.columned.contains(&n) {
+            let i = self.groups.len() - 1;
+            let mut l = std::mem::take(&mut self.groups[i].1);
+            let mut own = Vec::new();
+            for k in 0.. {
+                if self.styles.pseudo(n, PseudoElement::ColumnMarker(k)).is_none() {
+                    break;
+                }
+                self.pseudo(n, PseudoElement::ColumnMarker(k), &mut own, depth + 1);
+            }
+            // They come before what is in the columns.
+            let at = if self.groups[i].0 == n { 0 } else { l.len() };
+            l.splice(at..at, own);
+            self.groups[i].1 = l;
         }
         self.leave(depth);
         if let Some((old, quotes, kept)) = kept {

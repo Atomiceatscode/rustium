@@ -380,7 +380,7 @@ impl Core {
 
     /// The nearest thing around an element that scrolls it, and how deep in
     /// it the element is. There is none for what always stays.
-    fn caught_by(&self, n: NodeId) -> Option<(At, usize)> {
+    pub(crate) fn caught_by(&self, n: NodeId) -> Option<(At, usize)> {
         let mut position = self.styles.get(n)?.position;
         let mut up = self.doc.flat_parent(n);
         let mut depth = 0;
@@ -527,6 +527,7 @@ impl Core {
     /// Someone scrolls by hand from here on.
     pub(crate) fn let_loose(&mut self, at: At, from: (f32, f32)) {
         self.snaps.moved.insert(at);
+        self.free_markers(at);
         if self.snaps.now.contains_key(&at) {
             self.snaps.loose.entry(at).or_insert((from, None)).1 = None;
             let to = self.rest_at(at, self.scrolled_to(at), false);

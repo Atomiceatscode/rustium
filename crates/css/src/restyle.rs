@@ -140,7 +140,7 @@ impl Features {
             Simple::Hover => Feature::Hover,
             Simple::Active => Feature::Active,
             Simple::Focus | Simple::FocusVisible | Simple::FocusWithin => Feature::Focus,
-            Simple::Target => Feature::Target,
+            Simple::Target | Simple::Carousel(..) => Feature::Target,
             Simple::Dir(_) => Feature::Direction,
             Simple::State(b) => {
                 self.states |= b;
@@ -485,6 +485,10 @@ impl Stylist {
         if marks.get(&root) == Some(&true) {
             return None;
         }
+        // Whose markers go where depends on which body scrolls.
+        if !tree.carousels.is_empty() && tree.body != StyleTree::body_of(doc) {
+            return None;
+        }
 
         // What leads to them.
         let mut path = HashSet::new();
@@ -517,6 +521,7 @@ impl Stylist {
                 Some(s) if !whole && !must && own.is_none() => s,
                 old => {
                     seen.insert(n);
+                    let group = tree.pseudo.get(&(n, PseudoElement::ScrollMarkerGroup)).cloned();
                     for p in PseudoElement::STYLED {
                         tree.pseudo.remove(&(n, p));
                     }
@@ -543,6 +548,8 @@ impl Stylist {
                     if is_root && new.text.font_size != root_size {
                         return None;
                     }
+                    // Markers inherit from their group, which is elsewhere.
+                    whole |= group.as_ref() != tree.pseudo.get(&(n, PseudoElement::ScrollMarkerGroup));
                     match old {
                         // The boxes keep the style that they have.
                         Some(o) if *o == *new => {

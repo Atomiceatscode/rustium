@@ -406,6 +406,11 @@ class ClipboardEvent extends Event {
   get clipboardData() { return this.#d; }
 }
 expose('ClipboardEvent', ClipboardEvent);
+// Where the pointer comes from and goes to, by their old names.
+extend(global.MouseEvent.prototype, {
+  get fromElement() { return this.type === 'mouseout' || this.type === 'mouseleave' ? this.target : this.relatedTarget; },
+  get toElement() { return this.type === 'mouseout' || this.type === 'mouseleave' ? this.relatedTarget : this.target; },
+});
 class DragEvent extends global.MouseEvent {
   #d;
   constructor(type, init = {}) { super(type, init); this.#d = givenData(init, 'dataTransfer'); }

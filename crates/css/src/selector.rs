@@ -47,6 +47,8 @@ pub enum Case {
 
 #[derive(Clone, Debug)]
 pub enum Simple {
+    /// One of [`carousel`], and whether it should be so.
+    Carousel(u8, bool),
     Universal,
     Type(Rc<str>),
     Id(Rc<str>),
@@ -132,11 +134,20 @@ pub enum PseudoElement {
     TargetText,
     /// `::highlight()` with the number of its name, or zero for `*`.
     Highlight(u32),
+    /// `::scroll-button()` for a side: that of the box from the top one
+    /// clockwise, then where blocks start and end and where lines do, and
+    /// at last `*`.
+    ScrollButton(u8),
+    ScrollMarkerGroup,
+    ScrollMarker,
+    /// `::column`, and `::column::scroll-marker` for one of the columns.
+    Column,
+    ColumnMarker(u16),
 }
 
 impl PseudoElement {
     /// Those with a style in a [`crate::StyleTree`].
-    pub const STYLED: [PseudoElement; 11] = [
+    pub const STYLED: [PseudoElement; 17] = [
         PseudoElement::Before,
         PseudoElement::After,
         PseudoElement::Marker,
@@ -148,7 +159,67 @@ impl PseudoElement {
         PseudoElement::FileButton,
         PseudoElement::Checkmark,
         PseudoElement::PickerIcon,
+        PseudoElement::ScrollButton(0),
+        PseudoElement::ScrollButton(1),
+        PseudoElement::ScrollButton(2),
+        PseudoElement::ScrollButton(3),
+        PseudoElement::ScrollMarkerGroup,
+        PseudoElement::ScrollMarker,
     ];
+    /// The buttons in the order that they are shown in.
+    pub const BUTTONS: [PseudoElement; 4] =
+        [PseudoElement::ScrollButton(0), PseudoElement::ScrollButton(3), PseudoElement::ScrollButton(1), PseudoElement::ScrollButton(2)];
+
+    /// The buttons and markers for scrolling by their names, with the colons.
+    pub fn carousel(name: &str) -> Option<PseudoElement> {
+        let name = name.to_ascii_lowercase();
+        match name.as_str() {
+            "::scroll-marker" => Some(PseudoElement::ScrollMarker),
+            "::scroll-marker-group" => Some(PseudoElement::ScrollMarkerGroup),
+            "::column" => Some(PseudoElement::Column),
+            _ => {
+                let side = name.strip_prefix("::scroll-button(")?.strip_suffix(')')?.trim();
+                SCROLL_SIDES.iter().position(|s| *s == side).map(|i| PseudoElement::ScrollButton(i as u8))
+            }
+        }
+    }
+    /// The same with the side that is meant where text runs in some way.
+    pub fn on_side(self, course: crate::flow::Course) -> PseudoElement {
+        match self {
+            PseudoElement::ScrollButton(s @ 4..=7) => {
+                let sides = if s < 6 { course.block_sides() } else { course.inline_sides() };
+                PseudoElement::ScrollButton(sides[s as usize % 2] as u8)
+            }
+            p => p,
+        }
+    }
+}
+
+/// What there can be buttons for.
+const SCROLL_SIDES: [&str; 8] = ["up", "right", "down", "left", "block-start", "block-end", "inline-start", "inline-end"];
+/// Rules for all of them.
+pub const ANY_SIDE: PseudoElement = PseudoElement::ScrollButton(8);
+
+/// States of the pseudo-elements for scrolling, and of links that do the
+/// same ([`Simple::Carousel`]).
+pub mod carousel {
+    pub const CURRENT: u8 = 1;
+    pub const BEFORE: u8 = 1 << 1;
+    pub const AFTER: u8 = 1 << 2;
+    pub const HOVER: u8 = 1 << 3;
+    pub const ACTIVE: u8 = 1 << 4;
+    pub const FOCUS: u8 = 1 << 5;
+    pub const FOCUS_VISIBLE: u8 = 1 << 6;
+    pub const ENABLED: u8 = 1 << 7;
+}
+
+/// What is known about the buttons, markers and links for scrolling. What
+/// is about a link has no pseudo-element.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Carousels {
+    /// How many columns there are in elements whose columns have markers.
+    pub columns: std::collections::HashMap<NodeId, u16>,
+    pub states: std::collections::HashMap<(NodeId, Option<PseudoElement>), u8>,
 }
 
 /// Compound selectors are stored right to left. Each entry carries the
@@ -180,6 +251,9 @@ pub struct MatchContext {
     pub upgraded: Rc<HashSet<NodeId>>,
     /// Notes what matching depends on.
     pub log: Option<Rc<crate::restyle::Log>>,
+    pub carousels: Rc<Carousels>,
+    /// The pseudo-element that rules are being found for.
+    pub part: std::cell::Cell<Option<PseudoElement>>,
 }
 
 fn pack(a: u32, b: u32, c: u32) -> u32 {
@@ -243,6 +317,9 @@ enum Stage {
     /// `::view-transition`, and those inside of it.
     Transition,
     TransitionPart,
+    /// `::scroll-button()`, and `::scroll-marker` or the group of those.
+    ScrollButton,
+    ScrollMarker,
     /// Any other pseudo-element.
     Pseudo,
 }
@@ -422,7 +499,7 @@ pub const PICKER: &str = "-rustium-picker";
 /// Pseudo-elements that exist but that no page can see here.
 const UNSEEN: &[&str] = &[
     "spelling-error", "grammar-error", "details-content", "view-transition",
-    "scroll-marker", "scroll-marker-group", "column", "search-text",
+    "search-text",
 ];
 
 /// States that the engine keeps up to date for elements ([`Simple::State`]).
@@ -813,17 +890,21 @@ impl<'a> Parser<'a> {
             "file-selector-button" | "-webkit-file-upload-button" => Some(PseudoElement::FileButton),
             "checkmark" => Some(PseudoElement::Checkmark),
             "picker-icon" => Some(PseudoElement::PickerIcon),
+            "scroll-marker" => Some(PseudoElement::ScrollMarker),
+            "scroll-marker-group" => Some(PseudoElement::ScrollMarkerGroup),
+            "column" => Some(PseudoElement::Column),
             "-webkit-scrollbar" => Some(PseudoElement::Scrollbar),
             "-webkit-scrollbar-thumb" => Some(PseudoElement::ScrollbarThumb),
             "-webkit-scrollbar-track" => Some(PseudoElement::ScrollbarTrack),
             n if n.starts_with("-webkit-") || UNSEEN.contains(&n) => None,
             _ => return None,
         };
-        self.env.stage = if name.starts_with("-webkit-scrollbar") { Stage::Scrollbar } else if name == "view-transition" { Stage::Transition } else { Stage::Pseudo };
+        self.env.stage = if name.starts_with("-webkit-scrollbar") { Stage::Scrollbar } else if name == "view-transition" { Stage::Transition } else if name.starts_with("scroll-marker") { Stage::ScrollMarker } else { Stage::Pseudo };
         *spec += 1;
         match (was, element) {
             (Stage::Element | Stage::Part | Stage::Slotted, Some(e)) => *pseudo = Some(e),
             (Stage::Element | Stage::Part | Stage::Slotted, None) => out.push(Simple::Never),
+            (Stage::Pseudo, Some(PseudoElement::ScrollMarker)) if *pseudo == Some(PseudoElement::Column) => *pseudo = Some(PseudoElement::ColumnMarker(0)),
             (Stage::Pseudo, Some(PseudoElement::Marker)) if matches!(pseudo, Some(PseudoElement::Before | PseudoElement::After)) => {
                 out.push(Simple::Never)
             }
@@ -878,6 +959,23 @@ impl<'a> Parser<'a> {
             Stage::Element => {}
             Stage::Part if !order => {}
             Stage::Scrollbar | Stage::Pseudo if acts => {}
+            Stage::ScrollButton | Stage::ScrollMarker => {
+                use self::carousel::*;
+                let marker = self.env.stage == Stage::ScrollMarker;
+                out.push(match name {
+                    "hover" => Simple::Carousel(HOVER, true),
+                    "active" => Simple::Carousel(ACTIVE, true),
+                    "focus" | "focus-within" => Simple::Carousel(FOCUS, true),
+                    "focus-visible" => Simple::Carousel(FOCUS_VISIBLE, true),
+                    "enabled" if !marker => Simple::Carousel(ENABLED, true),
+                    "disabled" if !marker => Simple::Carousel(ENABLED, false),
+                    "target-current" if marker => Simple::Carousel(CURRENT, true),
+                    "target-before" if marker => Simple::Carousel(BEFORE, true),
+                    "target-after" if marker => Simple::Carousel(AFTER, true),
+                    _ => return None,
+                });
+                return Some(());
+            }
             Stage::TransitionPart if name == "only-child" => {}
             Stage::Scrollbar => {
                 match name {
@@ -946,7 +1044,10 @@ impl<'a> Parser<'a> {
             "future" => Simple::State(FUTURE),
             "fullscreen" | "-webkit-full-screen" => Simple::Layer(3),
             "visited" | "autofill" | "-webkit-autofill" | "picture-in-picture" | "active-view-transition"
-            | "volume-locked" | "target-current" => Simple::Never,
+            | "volume-locked" => Simple::Never,
+            "target-current" => Simple::Carousel(carousel::CURRENT, true),
+            "target-before" => Simple::Carousel(carousel::BEFORE, true),
+            "target-after" => Simple::Carousel(carousel::AFTER, true),
             _ => return None,
         };
         out.push(simple);
@@ -955,7 +1056,7 @@ impl<'a> Parser<'a> {
 
     /// `::name(…)`, without what closes it.
     fn element_function(&mut self, name: &str, args: &'a [Token], out: &mut Vec<Simple>, pseudo: &mut Option<PseudoElement>, spec: &mut u32) -> Option<()> {
-        if self.env.stage != Stage::Element && !(name == "highlight" && matches!(self.env.stage, Stage::Part | Stage::Slotted)) {
+        if self.env.stage != Stage::Element && !(name == "highlight" && matches!(self.env.stage, Stage::Part | Stage::Slotted)) && !(name == "scroll-button" && self.env.stage == Stage::Slotted) {
             return None;
         }
         *spec += 1;
@@ -1021,7 +1122,24 @@ impl<'a> Parser<'a> {
                 self.env.stage = Stage::Pseudo;
                 out.push(Simple::Cue(Some(l.iter().map(in_cue).collect())));
             }
-            "picker" | "scroll-button"
+            "scroll-button" => {
+                let side = match trim(args) {
+                    [Token::Ident(w)] => {
+                        let i = SCROLL_SIDES.iter().position(|s| w.eq_ignore_ascii_case(s))?;
+                        self.put(SCROLL_SIDES[i]);
+                        i as u8
+                    }
+                    [Token::Delim('*')] => {
+                        *spec -= 1;
+                        self.put("*");
+                        8
+                    }
+                    _ => return None,
+                };
+                self.env.stage = Stage::ScrollButton;
+                *pseudo = Some(PseudoElement::ScrollButton(side));
+            }
+            "picker"
                 if !args.is_empty() =>
             {
                 self.env.stage = Stage::Pseudo;
@@ -1040,7 +1158,7 @@ impl<'a> Parser<'a> {
         match self.env.stage {
             Stage::Element => {}
             Stage::Part if !order => {}
-            Stage::Pseudo | Stage::Scrollbar if logical => {}
+            Stage::Pseudo | Stage::Scrollbar | Stage::ScrollButton | Stage::ScrollMarker if logical => {}
             _ => return None,
         }
         self.put_name(":", name);
@@ -1478,6 +1596,10 @@ fn matches_simple(s: &Simple, doc: &Document, n: NodeId, e: &Element, ctx: &Matc
         Simple::Enabled => is_form_control(e) && !is_disabled(doc, n),
         Simple::Disabled => is_form_control(e) && is_disabled(doc, n),
         Simple::Hover => ctx.hovered.contains(&n),
+        Simple::Carousel(bit, on) => {
+            let part = ctx.part.get().filter(|p| matches!(p, PseudoElement::ScrollButton(_) | PseudoElement::ScrollMarker | PseudoElement::ColumnMarker(_) | PseudoElement::ScrollMarkerGroup));
+            ctx.carousels.states.get(&(n, part)).is_some_and(|s| s & bit != 0) == *on
+        }
         Simple::Nth {
             a,
             b,
