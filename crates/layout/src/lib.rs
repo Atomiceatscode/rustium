@@ -40,7 +40,7 @@ use rustium_css::flow::Turn;
 use rustium_css::style::*;
 use rustium_css::{Basis, Color, ComputedStyle, Lp, Size, StyleTree};
 use rustium_dom::{Document, NodeId, QuirksMode};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -184,6 +184,12 @@ pub struct Scrollbars {
     /// How far elements and the page are scrolled, if that matters.
     pub scrolls: HashMap<NodeId, (f32, f32)>,
     pub page_scroll: (f32, f32),
+    /// The elements with `content-visibility: auto` that show their contents.
+    pub shown: HashSet<NodeId>,
+    /// Those that do not, but whose contents have to have places.
+    pub opened: HashSet<NodeId>,
+    /// How large the contents of elements were last.
+    pub remembered: HashMap<NodeId, [f32; 2]>,
     /// The `position-try-fallbacks` of boxes, and which one was used last.
     pub tried: HashMap<(NodeId, Option<rustium_css::selector::PseudoElement>), Tried>,
 }
@@ -365,7 +371,7 @@ pub fn layout_document(
 ) -> Option<Fragment> {
     placed.clear();
     let all = styles;
-    let (mut tree, root) = BoxTree::build(doc, styles)?;
+    let (mut tree, root) = BoxTree::build(doc, styles, bars)?;
     combine::squeeze(&mut tree, fonts);
     let quirks = doc.quirks == QuirksMode::Quirks;
     if quirks {
@@ -1120,6 +1126,9 @@ impl<'a> Layouter<'a> {
             let contained = b.style.containment();
             if contained.height {
                 c.height = b.style.contained_size(false);
+                if matches!(b.control.as_deref(), Some(ControlSize::Menu { .. } | ControlSize::Picker)) {
+                    c.height = c.height.max(self.line_height(&b.style));
+                }
                 if b.kind == BoxKind::Grid && c.height == 0.0 {
                     c.height = self.empty_grid(id).1;
                 }
@@ -1418,6 +1427,11 @@ impl<'a> Layouter<'a> {
     /// Natural size and aspect ratio of replaced content.
     fn natural_size(&self, id: BoxId, r: &Replaced) -> (Option<(f32, f32)>, bool) {
         let turn = self.tree.get(id).frame;
+        let s = &self.tree.get(id).style;
+        let contained = if s.raw.is_empty() { Default::default() } else { s.containment() };
+        if contained.width && contained.height {
+            return (Some((s.contained_size(true), s.contained_size(false))), true);
+        }
         let (size, loaded) = match r {
             Replaced::Image { url, .. } => match (self.images)(url) {
                 Some(s) => (Some(s), true),
@@ -1432,7 +1446,11 @@ impl<'a> Layouter<'a> {
                 (Some(size.unwrap_or((300.0, 150.0))), size.is_some())
             }
         };
-        (size.map(|s| turn.size(s)), loaded)
+        let mut size = size.map(|s| turn.size(s));
+        if contained.width {
+            size = size.map(|z| (s.contained_size(true), z.1));
+        }
+        (size, loaded)
     }
 
     fn layout_replaced(&mut self, id: BoxId, r: &Replaced, c: &Constraint, e: &Edges) -> Fragment {
@@ -1454,6 +1472,12 @@ impl<'a> Layouter<'a> {
         };
         let is_image = matches!(r, Replaced::Image { .. } | Replaced::Canvas { .. } | Replaced::Video { .. });
         let own = svg_ratio.or_else(|| natural.filter(|n| is_image && loaded && n.0 > 0.0 && n.1 > 0.0).map(|n| n.0 / n.1));
+        // The attributes of a canvas say what its ratio is, whatever is in it.
+        let kept = |s: &ComputedStyle| s.raw.is_empty() || !s.containment().width;
+        let own = match r {
+            Replaced::Canvas { size, .. } if !kept(s) => Some(b.frame.size(*size)).filter(|z| z.0 > 0.0 && z.1 > 0.0).map(|z| z.0 / z.1),
+            _ => own.filter(|_| kept(s)),
+        };
         let ratio = if s.aspect_auto { own.or(s.aspect_ratio) } else { s.aspect_ratio.or(own) };
         let to_h = |w: f32, r: f32| height_by_ratio(s, w + e.bp_h(), r, e) - e.bp_v();
         let to_w = |h: f32, r: f32| width_by_ratio(s, h + e.bp_v(), r, e) - e.bp_h();
@@ -1705,7 +1729,8 @@ impl<'a> Layouter<'a> {
         let b = self.tree.get(id);
         let e = self.edges(id, 0.0);
         if let Some(control) = &b.control {
-            let w = self.control_width(id, control) + e.bp_h();
+            let empty = !matches!(**control, ControlSize::Field { .. } | ControlSize::Area { .. }) && !b.style.raw.is_empty() && b.style.containment().width;
+            let w = if empty { b.style.contained_size(true) } else { self.control_width(id, control) } + e.bp_h();
             return (w, w);
         }
         let (mut lo, mut hi) = match &b.kind {
@@ -1758,6 +1783,7 @@ impl<'a> Layouter<'a> {
             Replaced::Frame { .. } => None,
             _ => natural.filter(|n| loaded && n.1 > 0.0).map(|n| n.0 / n.1),
         };
+        let ratio = ratio.filter(|_| s.raw.is_empty() || !s.containment().width);
         let used = if s.aspect_auto { ratio.or(s.aspect_ratio) } else { s.aspect_ratio.or(ratio) };
         match (self.own_height(id, e), used) {
             (Some(h), Some(r)) => width_by_ratio(s, h, r, e) - e.bp_h(),

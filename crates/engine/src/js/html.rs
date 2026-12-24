@@ -1260,6 +1260,9 @@ fn inner_text(core: &mut Core, n: NodeId) -> String {
         Lines(u8),
     }
     fn walk(core: &Core, n: NodeId, out: &mut Vec<Item>) {
+        if core.skips(n) {
+            return;
+        }
         for &k in core.doc.flat_children(n).iter() {
             let Some(e) = core.doc.element(k) else {
                 let NodeData::Text(t) = &core.doc.node(k).data else { continue };
@@ -1414,7 +1417,7 @@ pub(crate) fn is_blocked(core: &Core, n: NodeId) -> bool {
 
 pub(crate) fn is_focusable(core: &Core, n: NodeId) -> bool {
     let Some(e) = core.doc.element(n) else { return false };
-    if is_blocked(core, n) {
+    if is_blocked(core, n) || core.is_locked_away(n) {
         return false;
     }
     if e.attr("tabindex").and_then(parse_int).is_some() {

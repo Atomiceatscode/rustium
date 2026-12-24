@@ -405,6 +405,7 @@ pub struct Core {
     pub(crate) res: Resources,
     pub scroll: Scroll,
     pub(crate) bars: Scrollbars,
+    pub(crate) found: crate::skipping::Found,
     /// The boxes that others give a place.
     pub(crate) placed: Vec<rustium_layout::Placed>,
     page_bars: [f32; 2],
@@ -550,6 +551,7 @@ impl Core {
             motion: Default::default(),
             res: Resources::default(),
             scroll: Scroll::default(),
+            found: Default::default(),
             bars: Scrollbars { spaces: Some(rustium_paint::SPACES), ..Default::default() },
             placed: Vec::new(),
             page_bars: [0.0; 2],
@@ -1511,12 +1513,14 @@ impl Core {
         self.clamp_scroll();
         self.clamp_elements();
         self.stick();
+        self.note_skipping();
+        self.show_new();
     }
 
     /// What is in a box may have got smaller since it was scrolled.
     fn clamp_elements(&mut self) {
         fn visit(f: &Fragment, all: &HashMap<NodeId, (f32, f32)>, out: &mut Vec<(NodeId, (f32, f32))>) {
-            if let Some((n, old)) = f.node.and_then(|n| Some((n, *all.get(&n)?))) {
+            if let Some((n, old)) = f.node.filter(|_| !f.style.skipped).and_then(|n| Some((n, *all.get(&n)?))) {
                 if matches!(f.kind, FragmentKind::Box) {
                     let r = rustium_paint::scroll_range(f);
                     let new = (old.0.clamp(r.x0, r.x1), old.1.clamp(r.y0, r.y1));
@@ -1936,6 +1940,13 @@ impl Core {
     }
 
     /// The texts that are selected, and from where to where.
+    /// The texts that are selected, and what the selection starts and ends in.
+    pub(crate) fn selected_nodes(&self) -> Vec<NodeId> {
+        let Some(range) = &self.selected else { return Vec::new() };
+        let ends = [range.start.get(), range.end.get()];
+        if ends[0] == ends[1] { return Vec::new() }
+        self.selected_parts().into_keys().chain(ends.map(|e| e.0)).collect()
+    }
     fn selected_parts(&self) -> HashMap<NodeId, (u32, u32)> {
         let Some(range) = &self.selected else { return HashMap::new() };
         let (start, end) = (range.start.get(), range.end.get());

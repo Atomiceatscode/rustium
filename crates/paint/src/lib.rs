@@ -458,12 +458,21 @@ fn inner_radii(outer: Corners, s: &ComputedStyle) -> Corners {
     shrink_radii(outer, [s.border(TOP), s.border(RIGHT), s.border(BOTTOM), s.border(LEFT)])
 }
 
+/// Whether what is in a box can be moved. The text of an input can, although
+/// it is not a scroll container.
+fn is_scrolled(s: &ComputedStyle) -> bool {
+    s.is_scroll_container() || s.own_look == Appearance::TextField && s.overflow_x == Overflow::Clip
+}
+
 /// Where what is in a box is cut off, with the corners of that area.
 fn clip_area(f: &Fragment, x: f32, y: f32) -> Option<(Rect, Corners)> {
     let s = &f.style;
     let outer = border_box(f, x, y);
+    if s.skipped {
+        return Some((Rect::new(outer.x0, outer.y0, 0.0, 0.0), Corners::default()));
+    }
     let replaced = matches!(f.kind, FragmentKind::Replaced(_));
-    if s.is_scroll_container() && !replaced {
+    if is_scrolled(s) && !replaced {
         return Some((padding_box(f, x, y), inner_radii(radii(s, &outer), s)));
     }
     let contained = s.contains_paint();
@@ -565,6 +574,7 @@ pub fn content_area(f: &Fragment) -> Rect {
             }
             let (h, v) = (c.style.overflow_x != Overflow::Visible, c.style.overflow_y != Overflow::Visible);
             match own.as_ref().or(around) {
+                _ if is_box && !c.style.raw.is_empty() && (c.style.contains_paint() || c.style.containment().layout) => {}
                 around if !c.style.clips() => extent(c, cx, cy, around, whole, all),
                 // Clipped on one axis only.
                 None if h != v => {
@@ -633,7 +643,8 @@ pub fn scroll_area(f: &Fragment) -> Rect {
 pub fn scroll_range(f: &Fragment) -> Rect {
     let (p, all) = (padding_box(f, 0.0, 0.0), scroll_area(f));
     let mut r = Rect { x0: all.x0 - p.x0, y0: all.y0 - p.y0, x1: all.x1 - p.x1, y1: all.y1 - p.y1 };
-    let still = |o| matches!(o, Overflow::Clip | Overflow::Visible);
+    let field = is_scrolled(&f.style);
+    let still = |o| o == Overflow::Visible || o == Overflow::Clip && !field;
     if still(f.style.overflow_x) {
         (r.x0, r.x1) = (0.0, 0.0);
     }
@@ -1018,7 +1029,7 @@ impl<'a> Painter<'a> {
         let Some((inner, corners)) = clip_area(f, x, y) else { return (cx, x, y) };
         cx.clip = cx.clip.intersect(&inner, &corners, &cx.m);
         let scrolls = |o| matches!(o, Overflow::Auto | Overflow::Scroll);
-        let Some(node) = f.node.filter(|_| s.is_scroll_container()) else {
+        let Some(node) = f.node.filter(|_| is_scrolled(s)) else {
             return (cx, x, y);
         };
         let (dx, dy) = self.scene.scroll.elements.get(&node).copied().unwrap_or_default();
@@ -1940,7 +1951,7 @@ impl<'a> Painter<'a> {
             }
             return;
         }
-        if !self.drawing() || self.stencil || !s.text.visible && !svg {
+        if s.skipped || !self.drawing() || self.stencil || !s.text.visible && !svg {
             return;
         }
         let p = &f.padding;

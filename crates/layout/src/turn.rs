@@ -105,7 +105,7 @@ impl BoxTree {
         };
         // The page takes its directions from the body.
         let is_body = |&k: &BoxId| self.get(k).node.is_some_and(|n| doc.is_html(n, "body"));
-        let from = self.get(root).children.iter().copied().find(is_body).unwrap_or(root);
+        let from = self.get(root).children.iter().copied().find(is_body).filter(|&k| ![root, k].iter().any(|&b| self.get(b).style.is_contained())).unwrap_or(root);
         let course = self.get(from).style.text.course();
         if !self.all().any(turns) {
             return (styles, Turn::default(), course);

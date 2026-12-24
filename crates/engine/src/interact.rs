@@ -170,7 +170,10 @@ impl Core {
                 self.mark(Dirty::Style);
             }
         }
-        if let Some(n) = target.filter(|&n| self.element_rect(n).is_some()) {
+        if let Some(n) = target {
+            self.show_for(n);
+        }
+        if let Some(n) = target.filter(|&n| !self.is_locked_away(n) && self.element_rect(n).is_some()) {
             let pace = if self.js.scripts.is_complete() { crate::glide::Pace::Auto } else { crate::glide::Pace::Instant };
             crate::js::scroll_into_view(self, n, crate::js::Align::Start, crate::js::Align::Nearest, pace, false);
         } else if f.is_empty() || f.eq_ignore_ascii_case("top") {
@@ -980,6 +983,7 @@ pub(crate) fn focus_element(vm: &mut Vm, n: NodeId, scroll: bool) {
     core(vm).pointed = false;
     core(vm).start_at = Some(target);
     set_focus(vm, Some(target));
+    core(vm).show_for(target);
     if scroll {
         js::scroll_into_view(core(vm), target, js::Align::Nearest, js::Align::Nearest, crate::glide::Pace::Instant, false);
     }

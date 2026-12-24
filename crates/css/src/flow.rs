@@ -220,6 +220,7 @@ impl ComputedStyle {
             swap(&mut s.max_width, &mut s.max_height);
             swap(&mut s.overflow_x, &mut s.overflow_y);
             s.aspect_ratio = s.aspect_ratio.map(|r| 1.0 / r);
+            s.remembered.swap(0, 1);
             // Without a left and right they are the start.
             for a in [&mut s.justify_content, &mut s.justify_items] {
                 if matches!(a.to, Align::Left | Align::Right) {

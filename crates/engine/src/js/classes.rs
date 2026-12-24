@@ -237,6 +237,7 @@ classes! {
     MEDIA_QUERY_LIST_EVENT "MediaQueryListEvent" EVENT,
     SECURITY_POLICY_EVENT "SecurityPolicyViolationEvent" EVENT,
     TRACK_EVENT "TrackEvent" EVENT,
+    SKIPPED_EVENT "ContentVisibilityAutoStateChangeEvent" EVENT,
     // The last kind of event.
     WINDOW_CONTROLS_EVENT "WindowControlsOverlayGeometryChangeEvent" EVENT,
     DOM_EXCEPTION "DOMException" NONE,

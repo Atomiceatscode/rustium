@@ -259,7 +259,8 @@ fn range_text(core: &Core, start: Place, end: Place, shown: &dyn Fn(NodeId) -> b
 
 /// The boxes of a range: those of the elements in it, and of its text.
 fn range_rects(core: &mut Core, start: Place, end: Place) -> Vec<Rect> {
-    core.update();
+    core.update_for(start.0);
+    core.update_for(end.0);
     let top = common(&core.doc, start.0, end.0);
     let mut out = Vec::new();
     let all: Vec<NodeId> = core.doc.descendants(top).collect();
@@ -315,6 +316,11 @@ fn selection_range(vm: &mut Vm) -> Option<(Place, Place)> {
 fn selection_changed(vm: &mut Vm) {
     let range = js(vm).selection.and_then(|r| live(vm, Value::Obj(r)).ok());
     core(vm).selected = range;
+    if core(vm).has_skipping() {
+        for n in core(vm).selected_nodes() {
+            core(vm).show_for(n);
+        }
+    }
     core(vm).generation += 1;
     let t = Task::Event { target: Some(page(vm)), kind: "selectionchange", bubbles: false };
     let tasks = &mut core(vm).tasks;

@@ -396,7 +396,9 @@ class ResizeObserver {
   static check(o) {
     const entries = [];
     for (const [target, last] of o.#targets) {
-      const [left, top, w, h, bw, bh] = N.boxes(target);
+      const now = N.boxes(target);
+      if (!now) continue;
+      const [left, top, w, h, bw, bh] = now;
       const [nw, nh] = last.box === 'border-box' ? [bw, bh] : [w, h];
       if (nw === last.w && nh === last.h) continue;
       const first = last.w === -1;
@@ -441,6 +443,11 @@ N.handlers(MediaQueryList.prototype, ['change']);
   extend(MediaQueryList.prototype, { get onchange() { return Reflect.apply(d.get, this, []); }, set onchange(f) { watchLayout(this); Reflect.apply(d.set, this, [f]); } });
 }
 expose('MediaQueryList', MediaQueryList);
+
+// Whether the contents of elements with content-visibility are left out.
+register('skippingChanged', (target, skipped) => {
+  N.fire(target, new global.ContentVisibilityAutoStateChangeEvent('contentvisibilityautostatechange', { skipped, bubbles: true }));
+});
 
 register('layoutChanged', (time) => {
   const all = [...layoutWatchers];

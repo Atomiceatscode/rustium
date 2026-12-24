@@ -37,7 +37,8 @@ pub(crate) use event::{field, forget_listeners, fire, fire_simple, is_listened, 
 pub(crate) use html::{is_blocked, is_focusable, labeled_control, select_index, selected_index, set_checked};
 pub(crate) use geometry::{scroll_into_view, Align};
 pub(crate) use node::{byte_at, units};
-pub(crate) use window::{enter, fetched, go_to, is_busy, next_wake, socket_event, tick, Timers};
+pub(crate) use geometry::client_rect;
+pub(crate) use window::{enter, fetched, go_to, is_busy, later, next_wake, socket_event, tick, Timers};
 pub(crate) use idb::idb_news;
 pub(crate) use media::{media_click, media_news, Media};
 pub(crate) use worker::{mail, worker_event};

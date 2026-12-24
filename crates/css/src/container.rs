@@ -1,5 +1,6 @@
 //! Container queries (CSS Conditional Rules 5 §4 and §5).
 
+use crate::style::{Display, Skipping};
 use crate::media;
 use crate::parser::{block_end, trim};
 use crate::cssom::token_text;
@@ -93,6 +94,34 @@ impl ComputedStyle {
         !self.raw.is_empty() && self.raw("container-type").is_some_and(|v| v.iter().any(|t| t.is_ident("anchored")))
     }
 
+    /// Whether it is a kind of box that containment works for.
+    pub fn can_contain(&self) -> bool {
+        !matches!(self.display, Display::None | Display::Contents | Display::Ruby | Display::RubyText)
+            && (!self.display.is_table_part() || matches!(self.display, Display::TableCell | Display::TableCaption))
+    }
+
+    pub fn content_visibility(&self) -> Skipping {
+        let Some(v) = self.raw("content-visibility").filter(|_| self.can_contain() && self.display != Display::TableCell && !self.display.is_table()) else { return Skipping::Never };
+        match &v[..] {
+            [t] if t.is_ident("hidden") => Skipping::Always,
+            [t] if t.is_ident("auto") => Skipping::Auto,
+            _ => Skipping::Never,
+        }
+    }
+
+    /// Whether counters and quotes inside do not go on outside.
+    pub fn contains_style(&self) -> bool {
+        let keeps = |t: &Token| ["style", "strict", "content"].iter().any(|k| t.is_ident(k));
+        !self.raw.is_empty() && self.display != Display::Contents && (self.raw("contain").is_some_and(|v| v.iter().any(keeps)) || self.content_visibility() != Skipping::Never)
+    }
+
+    /// Whether anything of it is kept from the rest of the page.
+    pub fn is_contained(&self) -> bool {
+        !self.raw.is_empty()
+            && self.display != Display::Contents
+            && (self.containment() != Containment::default() || self.raw("contain").is_some_and(|v| !v.iter().any(|t| t.is_ident("none"))))
+    }
+
     pub fn containment(&self) -> Containment {
         if self.raw.is_empty() {
             return Containment::default();
@@ -112,6 +141,12 @@ impl ComputedStyle {
                 _ => {}
             }
         }
+        if self.content_visibility() != Skipping::Never {
+            (c.layout, c.root) = (true, true);
+        }
+        if self.skipped {
+            (c.width, c.height) = (true, true);
+        }
         if self.turn.swap {
             (c.width, c.height) = (c.height, c.width);
         }
@@ -126,7 +161,8 @@ impl ComputedStyle {
     pub fn contained_size(&self, width: bool) -> f32 {
         let v = self.raw(if width { "contain-intrinsic-width" } else { "contain-intrinsic-height" });
         let px = |t: &Token| if let Token::Dimension(v, _) = t { Some(*v) } else { None };
-        v.and_then(|v| v.iter().find_map(px)).unwrap_or(0.0)
+        let last = self.remembered[!width as usize].filter(|_| self.skipped && (self.content_visibility() == Skipping::Auto || v.is_some_and(|v| v.iter().any(|t| t.is_ident("auto")))));
+        last.or_else(|| v.and_then(|v| v.iter().find_map(px))).unwrap_or(0.0)
     }
 
     fn is_named(&self, name: &str) -> bool {

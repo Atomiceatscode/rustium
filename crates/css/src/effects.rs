@@ -755,10 +755,11 @@ impl ComputedStyle {
     pub fn is_effect(&self) -> bool {
         self.raw.iter().any(|(n, v)| match *n {
             "filter" | "backdrop-filter" | "clip-path" | "mix-blend-mode" | "isolation" | "perspective" | "transform-style" => true,
-            "contain" => has(v, &CONTAINED),
+            "contain" => self.can_contain() && !self.display.is_inline_box() && has(v, &CONTAINED),
+            "content-visibility" => !self.display.is_inline_box() && self.content_visibility() != crate::style::Skipping::Never,
             "will-change" => has(v, &[
                 "transform", "opacity", "filter", "backdrop-filter", "clip-path", "mask", "mask-image", "mix-blend-mode",
-                "isolation", "perspective", "translate", "rotate", "scale", "z-index", "position", "transform-style",
+                "isolation", "perspective", "translate", "rotate", "scale", "z-index", "position", "transform-style", "contain",
             ]),
             _ => false,
         })
@@ -776,8 +777,9 @@ impl ComputedStyle {
         self.is_transformed()
             || self.raw.iter().any(|(n, v)| match *n {
                 "filter" | "backdrop-filter" | "perspective" | "transform-style" => true,
-                "contain" => has(v, &CONTAINED),
-                "will-change" => has(v, &["transform", "filter", "backdrop-filter", "perspective", "translate", "rotate", "scale"]),
+                "contain" => self.can_contain() && !self.display.is_inline_box() && has(v, &CONTAINED),
+            "content-visibility" => !self.display.is_inline_box() && self.content_visibility() != crate::style::Skipping::Never,
+                "will-change" => has(v, &["transform", "filter", "backdrop-filter", "perspective", "contain", "translate", "rotate", "scale"]),
                 _ => false,
             })
     }

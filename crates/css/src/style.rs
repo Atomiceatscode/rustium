@@ -839,6 +839,10 @@ pub struct ComputedStyle {
     pub text_overflow: TextOverflow,
     /// `-webkit-line-clamp`.
     pub line_clamp: Option<u32>,
+    /// What is in it is left out for now (`content-visibility`).
+    pub skipped: bool,
+    /// How large it was before that.
+    pub remembered: [Option<f32>; 2],
     /// `display: -webkit-box`, the first draft of flexbox.
     pub legacy_box: bool,
     pub legacy_box_vertical: bool,
@@ -1002,6 +1006,8 @@ impl Default for ComputedStyle {
             text_decoration_color: None,
             text_overflow: TextOverflow::Clip,
             line_clamp: None,
+            skipped: false,
+            remembered: [None; 2],
             tries: None,
             legacy_box: false,
             legacy_box_vertical: false,
@@ -1150,7 +1156,10 @@ impl ComputedStyle {
     /// Whether `contain` keeps everything drawn within the box.
     pub fn contains_paint(&self) -> bool {
         let keeps = |t: &Token| ["paint", "strict", "content"].iter().any(|k| t.is_ident(k));
-        !self.display.is_inline_box() && self.raw("contain").is_some_and(|v| v.iter().any(keeps))
+        !self.raw.is_empty()
+            && !self.display.is_inline_box()
+            && self.can_contain()
+            && (self.raw("contain").is_some_and(|v| v.iter().any(keeps)) || self.content_visibility() != Skipping::Never)
     }
     /// The box that `overflow: clip` cuts at, if one is named, and how far
     /// beyond it.
@@ -1191,6 +1200,15 @@ impl ComputedStyle {
     pub fn has_background(&self) -> bool {
         self.background_fill().a != 0 || self.background.has_image()
     }
+}
+
+/// What `content-visibility` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Skipping {
+    Never,
+    /// While it is far from what can be seen.
+    Auto,
+    Always,
 }
 
 /// The edges that `overflow-clip-margin` counts from.

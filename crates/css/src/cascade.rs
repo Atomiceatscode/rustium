@@ -236,7 +236,7 @@ impl StyleTree {
         let r = Rc::make_mut(&mut root_style);
         let b = body_style.as_mut().map(Rc::make_mut);
         // Nothing leaves contained elements, or ones without a box.
-        let kept = |s: &ComputedStyle| !s.raw.is_empty() && s.containment() != Default::default();
+        let kept = |s: &ComputedStyle| s.is_contained();
         let kept_in = b.as_ref().is_some_and(|b| kept(b) || matches!(b.display, Display::None | Display::Contents));
         if let Some(b) = b.filter(|_| !kept_in && !kept(r) && r.display != Display::None) {
             if !r.clips() {

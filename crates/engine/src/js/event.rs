@@ -187,6 +187,7 @@ fn own_fields(class: u32) -> &'static [(&'static str, F)] {
         c::MEDIA_QUERY_LIST_EVENT => &[("media", Text), ("matches", Flag)],
         c::SECURITY_POLICY_EVENT => &[("blockedURI", Text), ("violatedDirective", Text), ("effectiveDirective", Text)],
         c::TRACK_EVENT => &[("track", Any)],
+        c::SKIPPED_EVENT => &[("skipped", Flag)],
         _ => &[],
     }
 }

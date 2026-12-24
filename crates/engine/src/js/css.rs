@@ -336,7 +336,7 @@ pub(crate) fn computed(core: &mut Core, n: NodeId, pseudo: Option<PseudoElement>
     }
     let layout = needs_layout(name) && pseudo.is_none();
     if layout {
-        core.update();
+        core.update_for(n);
     }
     let mut sizes = layout.then(|| used(core, n, &s)).flatten();
     if let (Some(p), Some(i)) = (&placed, sizes.as_mut().and_then(|u| u.inset.as_mut())) {

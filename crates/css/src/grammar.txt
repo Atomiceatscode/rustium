@@ -128,6 +128,7 @@ column-rule-visibility-items row-rule-visibility-items rule-visibility-items: no
 column-rule-width row-rule-width rule-width: [ <line-width> | repeat( <times> , <line-width># ) ]#
 contain: none | strict | content | [ size | inline-size ] || layout || style || paint
 content: normal | none | [ <string> | <image> | <url> | <counter> | open-quote | close-quote | no-open-quote | no-close-quote ]+ [ / [ <string> | <counter> ]+ ]?
+content-visibility: visible | auto | hidden
 counter-increment: none | [ <ident!none> [ <integer> | "1" ] ]+
 counter-reset: none | [ <ident!none> [ <integer> | "0" ] | reversed( <ident!none> ) <integer>? ]+
 counter-set: none | [ <ident!none> [ <integer> | "0" ] ]+

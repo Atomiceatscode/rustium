@@ -108,6 +108,7 @@ fn feature_function(name: &str, t: &[Token]) -> bool {
             "media" | "supports" | "layer" | "import" | "container" | "font-face" | "keyframes" | "namespace" | "page"
         ),
         ("font-format", [Token::Ident(f)]) => ["woff", "woff2", "truetype", "opentype"].iter().any(|k| f.eq_ignore_ascii_case(k)),
+        ("named-feature", [Token::Ident(f)]) => f.eq_ignore_ascii_case("anchor-position-follows-transforms"),
         ("font-tech", [Token::Ident(f)]) => ["features-opentype", "variations", "color-colrv0", "color-colrv1"].iter().any(|k| f.eq_ignore_ascii_case(k)),
         _ => false,
     }

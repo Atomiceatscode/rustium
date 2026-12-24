@@ -303,11 +303,20 @@ fn run_timer(vm: &mut Vm, i: usize) {
 /// Marks what is to be done at the start of a frame.
 const EARLY: u32 = u32::MAX;
 
+/// Tells an element whether its contents are left out, in a moment.
+pub(crate) fn later(vm: &mut Vm, n: NodeId, skipped: bool) {
+    let target = wrap(vm, n);
+    if let Err(e) = hosted(vm, "skippingChanged", &[target, Value::Bool(skipped)]) {
+        report(vm, e);
+    }
+    checkpoint(vm);
+}
+
 /// Animation frame callbacks, then observers of the layout.
 fn frame(vm: &mut Vm, time: f64) {
     let t = &mut js(vm).timers;
     let is_idle = t.frames.is_empty() && !t.watching;
-    if is_idle && core(vm).placed.is_empty() {
+    if is_idle && core(vm).placed.is_empty() && !core(vm).has_skipping() {
         return;
     }
     let t = &mut js(vm).timers;
@@ -335,6 +344,9 @@ fn frame(vm: &mut Vm, time: f64) {
     super::frames::refit(vm);
     core(vm).update();
     core(vm).keep_places();
+    if core(vm).has_skipping() {
+        crate::skipping::step(vm);
+    }
     if js(vm).timers.watching {
         if js(vm).timers.seen != core(vm).generation {
             js(vm).timers.seen = core(vm).generation;

@@ -40,7 +40,7 @@ pub(super) fn own_keys(vm: &mut Vm, o: ObjId, class: u32) -> Res<Vec<PropKey>> {
 
 /// The box of an element, in viewport coordinates.
 pub(crate) fn client_rect(core: &mut Core, n: NodeId) -> Option<Rect> {
-    core.update();
+    core.update_for(n);
     let (sx, sy) = core.scroll.page;
     let known = core.rects().get(&n).copied();
     let r = known.or_else(|| core.shape_rect(n))?;
@@ -60,7 +60,7 @@ pub(crate) fn client_rects(core: &mut Core, n: NodeId) -> Vec<Rect> {
             visit(c, x, y, n, core, out);
         }
     }
-    core.update();
+    core.update_for(n);
     let mut out = Vec::new();
     let (sx, sy) = core.scroll.page;
     if let Some(l) = &core.layout {
@@ -89,7 +89,7 @@ fn is_inline(f: &Fragment) -> bool {
 
 /// The size of the padding box.
 fn client_size(core: &mut Core, n: NodeId) -> (f32, f32) {
-    core.update();
+    core.update_for(n);
     if is_viewport(core, n) || core.doc.document_element() == Some(n) {
         return core.port();
     }
@@ -102,6 +102,7 @@ fn client_size(core: &mut Core, n: NodeId) -> (f32, f32) {
     }
 }
 fn scroll_size(core: &mut Core, n: NodeId) -> (f32, f32) {
+    core.update_within(n);
     let client = client_size(core, n);
     if is_viewport(core, n) {
         let s = core.size();
@@ -122,7 +123,7 @@ fn scroll_position(core: &mut Core, n: NodeId) -> (f32, f32) {
 
 /// Scrolls an element, or the page for its root, as far as possible.
 pub(crate) fn scroll_element(core: &mut Core, n: NodeId, x: Option<f32>, y: Option<f32>, pace: Pace) -> Option<u32> {
-    core.update();
+    core.update_within(n);
     if is_viewport(core, n) {
         return move_page(core, x, y, pace);
     }
@@ -170,7 +171,7 @@ fn sides_of(s: &ComputedStyle, name: &str, size: (f32, f32)) -> [f32; 4] {
 /// Scrolls everything around an element so that it can be seen, or only the
 /// next thing around it that can scroll.
 pub(crate) fn scroll_into_view(core: &mut Core, n: NodeId, block: Align, inline: Align, pace: Pace, nearest: bool) -> Vec<u32> {
-    core.update();
+    core.show_for(n);
     let mut out = Vec::new();
     let (Some(mut r), Some(s)) = (client_rect(core, n), core.styles.get(n).cloned()) else { return out };
     let m = sides_of(&s, "scroll-margin", (0.0, 0.0));
@@ -229,7 +230,7 @@ pub(crate) fn scroll_into_view(core: &mut Core, n: NodeId, block: Align, inline:
 
 /// The nearest box that scrolls an element, for `scrollParent()`.
 fn scroll_parent(core: &mut Core, n: NodeId) -> Option<NodeId> {
-    core.update();
+    core.update_for(n);
     fragment(core, n)?;
     let page = if core.quirks() { core.doc.descendants(core.doc.page).find(|&n| core.doc.is_html(n, "body")) } else { core.doc.document_element() };
     if Some(n) == page || core.doc.document_element() == Some(n) {
@@ -284,7 +285,7 @@ fn offset_parent(core: &Core, n: NodeId) -> Option<NodeId> {
     None
 }
 fn offset_position(core: &mut Core, n: NodeId) -> (f32, f32) {
-    core.update();
+    core.update_for(n);
     let Some((_, x, y)) = fragment(core, n) else { return (0.0, 0.0) };
     let Some(p) = offset_parent(core, n) else { return (x, y) };
     if core.doc.is_html(p, "body") && core.styles.get(p).is_some_and(|s| s.position == Position::Static) {
@@ -296,7 +297,7 @@ fn offset_position(core: &mut Core, n: NodeId) -> (f32, f32) {
     }
 }
 fn offset_size(core: &mut Core, n: NodeId) -> (f32, f32) {
-    core.update();
+    core.update_for(n);
     match fragment(core, n) {
         Some((f, ..)) if !is_inline(f) => (f.w, f.h),
         _ => core.rects().get(&n).map_or((0.0, 0.0), |r| (r.w(), r.h())),
@@ -454,6 +455,10 @@ fn at_point(vm: &mut Vm, args: &[Value], all: bool) -> Res<Vec<NodeId>> {
 
 fn is_rendered(core: &mut Core, n: NodeId) -> bool {
     core.update();
+    let by = core.skipped_by(n);
+    if !by.is_empty() {
+        return !core.is_locked_away(n) && core.styles.get(n).is_some_and(|s| s.display != Display::None);
+    }
     fragment(core, n).is_some()
 }
 
@@ -479,7 +484,7 @@ fn intersection(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     super::frames::refit(vm);
     let core = core(vm);
     core.update();
-    let target = client_rect(core, n);
+    let target = if core.skipped_by(n).is_empty() { client_rect(core, n) } else { None };
     let port = match root {
         Some(r) => client_rect(core, r).unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0)),
         None => Rect::new(0.0, 0.0, core.viewport.width, core.viewport.height),
@@ -528,6 +533,10 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             super::frames::refit(vm);
             let core = core(vm);
             core.update();
+            // The size stays what it was while it is left out.
+            if !core.skipped_by(n).is_empty() {
+                return Ok(Value::Null);
+            }
             let v = match fragment(core, n) {
                 Some((f, ..)) if !is_inline(f) => {
                     let e = |a: usize, b: usize| f.style.border(a) + f.style.border(b) + f.padding[a] + f.padding[b];
@@ -631,7 +640,7 @@ macro_rules! border {
             let n = element(vm, this)?;
             super::frames::refit(vm);
             let core = core(vm);
-            core.update();
+            core.update_for(n);
             round(fragment(core, n).filter(|f| !is_inline(f.0)).map_or(0.0, |(f, ..)| f.style.border($side) + f.bars[$side]))
         })
     };
@@ -773,9 +782,13 @@ pub(super) const DEFS: &[Def] = &[
                 let n = element(vm, this)?;
                 let o = arg(args, 0);
                 let opacity = flag(vm, o, "checkOpacity")? || flag(vm, o, "opacityProperty")?;
+                let auto = flag(vm, o, "contentVisibilityAuto")?;
                 let hidden = flag(vm, o, "checkVisibilityCSS")? || flag(vm, o, "visibilityProperty")?;
                 let core = core(vm);
                 if !is_rendered(core, n) && !core.styles.get(n).is_some_and(|s| s.display == Display::Contents) {
+                    return Ok(Value::Bool(false));
+                }
+                if core.is_locked_away(n) || auto && !core.skipped_by(n).is_empty() {
                     return Ok(Value::Bool(false));
                 }
                 let shown = !hidden || core.styles.get(n).is_some_and(|s| s.text.visible);

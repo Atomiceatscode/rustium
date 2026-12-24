@@ -240,16 +240,18 @@ impl BoxTree {
         BoxId(self.nodes.len() as u32 - 1)
     }
 
-    pub fn build(doc: &Document, styles: &StyleTree) -> Option<(BoxTree, BoxId)> {
+    pub fn build(doc: &Document, styles: &StyleTree, bars: &crate::Scrollbars) -> Option<(BoxTree, BoxId)> {
         let root = doc.document_element()?;
         let mut b =
-            Builder { doc, styles, tree: BoxTree::default(), counters: HashMap::new(), quote_depth: 0, on_top: false };
+            Builder { doc, styles, tree: BoxTree::default(), counters: HashMap::new(), quote_depth: 0, on_top: false, bars, kept: 0 };
         let mut out = Vec::new();
         b.element(root, &mut out, 0);
         let root = *out.first()?;
         // The top layer comes last, whatever its boxes are in.
         let mut top = Vec::new();
-        for &n in doc.top_layer.iter().filter(|&&n| styles.get(n).is_some_and(|s| s.display != Display::None)) {
+        let locked = |n: NodeId| std::iter::successors(doc.flat_parent(n), |&p| doc.flat_parent(p)).any(|p| styles.get(p).is_some_and(|s| b.skips(p, s)));
+        let shown: Vec<NodeId> = doc.top_layer.iter().copied().filter(|&n| styles.get(n).is_some_and(|s| s.display != Display::None) && !locked(n)).collect();
+        for n in shown {
             if let Some(s) = styles.pseudo(n, PseudoElement::Backdrop).cloned() {
                 b.finish(s, None, Vec::new(), None, &mut top);
                 if let Some(&k) = top.last() {
@@ -275,6 +277,9 @@ struct Builder<'a> {
     quote_depth: usize,
     /// The next element is one of the top layer.
     on_top: bool,
+    bars: &'a crate::Scrollbars,
+    /// How deep the last element is that keeps its counters to itself.
+    kept: usize,
 }
 
 /// One nested instance of a counter (CSS Lists 3 §4).
@@ -413,12 +418,34 @@ impl Builder<'_> {
         }
     }
 
+    /// Whether the contents of an element are left out for now.
+    fn skips(&self, n: NodeId, s: &ComputedStyle) -> bool {
+        use rustium_css::style::Skipping;
+        if s.raw.is_empty() {
+            return false;
+        }
+        let Some(e) = self.doc.element(n) else { return false };
+        let able = if s.display == Display::Inline { replaced(n, e).is_some() } else { true };
+        able && match s.content_visibility() {
+            Skipping::Never => false,
+            Skipping::Auto => !self.bars.shown.contains(&n),
+            Skipping::Always => true,
+        }
+    }
+
     fn element(&mut self, n: NodeId, out: &mut Vec<BoxId>, depth: usize) {
         let Some(e) = self.doc.element(n) else { return };
-        let Some(style) = self.styles.get(n).cloned() else { return };
+        let Some(mut style) = self.styles.get(n).cloned() else { return };
         if style.display == Display::None || depth > MAX_DEPTH {
             return;
         }
+        let skips = self.skips(n, &style);
+        if skips {
+            let s = Rc::make_mut(&mut style);
+            s.skipped = true;
+            s.remembered = self.bars.remembered.get(&n).map_or([None; 2], |r| r.map(Some));
+        }
+        let skips = skips && !self.bars.opened.contains(&n);
         if e.state.layer != 0 && !self.on_top {
             return;
         }
@@ -444,17 +471,25 @@ impl Builder<'_> {
             out.push(self.tree.push(node(BoxKind::Replaced(r), style, Some(n), Vec::new())));
             return;
         }
+        // Counters and quotes stay inside.
+        let kept = style.contains_style().then(|| {
+            let old = self.counters.iter().map(|(k, v)| (k.clone(), v.iter().map(|c| c.value).collect())).collect::<Vec<(Rc<str>, Vec<i32>)>>();
+            (old, self.quote_depth, std::mem::replace(&mut self.kept, depth + 1))
+        });
         let mut kids = Vec::new();
         let mut marker = None;
         let mut legend = None;
         let control = self.form_control(n, e, &style, &mut kids);
+        if skips {
+            kids.clear();
+        }
         let fits_content = e.ns == Namespace::Html
             && matches!(&*e.name, "button" | "input" | "select" | "textarea" | "meter" | "progress");
         let mut style = style;
         if fits_content && style.display == Display::Inline {
             Rc::make_mut(&mut style).display = Display::InlineBlock;
         }
-        if control.is_none() {
+        if control.is_none() && !skips {
             if style.display == Display::ListItem {
                 marker = self.marker(Some(n), &style);
                 if style.text.list_style_inside {
@@ -497,6 +532,13 @@ impl Builder<'_> {
             legend = kids.iter().position(is_legend).map(|i| kids.remove(i));
         }
         self.leave(depth);
+        if let Some((old, quotes, kept)) = kept {
+            for (name, values) in old {
+                let l = self.counters.entry(name).or_default();
+                l.iter_mut().zip(values).for_each(|(c, v)| c.value = v);
+            }
+            (self.quote_depth, self.kept) = (quotes, kept);
+        }
         let is_box = !matches!(style.display, Display::Inline | Display::Ruby | Display::Contents);
         self.finish(style, Some(n), kids, marker, out);
         if is_box {
@@ -1138,7 +1180,8 @@ impl Builder<'_> {
     }
     fn change_counter(&mut self, name: Rc<str>, v: i32, add: bool, depth: usize) {
         let c = self.counters.entry(name).or_default();
-        if c.is_empty() {
+        // The first change below an element that keeps them is a new one.
+        if c.last().is_none_or(|c| c.depth < self.kept) {
             c.push(Counter { depth, value: 0 });
         }
         if let Some(c) = c.last_mut() {
