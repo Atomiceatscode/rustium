@@ -4,7 +4,7 @@
 use crate::cssom::{self, info};
 use crate::parser::Declaration;
 use crate::properties::{apply, units_for, ApplyContext};
-use crate::style::ComputedStyle;
+use crate::style::{ComputedStyle, TextStyle};
 use crate::tokenizer::{tokenize, Token};
 use crate::values::{Color, Cursor, Cursor as Cur};
 use std::rc::Rc;
@@ -43,6 +43,14 @@ fn place(raw: &mut Raw, name: &'static str, value: Option<Rc<[Token]>>) {
         (Some(i), Some(v)) if raw[i].1 == v => {}
         (Some(i), Some(v)) => Rc::make_mut(raw)[i].1 = v,
         (None, Some(v)) => Rc::make_mut(raw).push((name, v)),
+    }
+}
+
+impl TextStyle {
+    /// The value of an inherited property that has no field, if it is not the
+    /// initial one.
+    pub fn raw_value(&self, name: &str) -> Option<&Rc<[Token]>> {
+        find(&self.raw, name)
     }
 }
 

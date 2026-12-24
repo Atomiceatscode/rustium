@@ -1172,8 +1172,10 @@ impl Stylist {
         let mut s = self.inherit(parent);
         if let Some(lang) = e.attr("lang").or_else(|| e.attr("xml:lang")).filter(|_| pseudo.is_none()) {
             let locale = Locale::from_tag(lang);
-            if locale != s.text.locale {
+            let casing = Casing::from_tag(lang);
+            if locale != s.text.locale || casing != s.text.casing {
                 s.text_mut().locale = locale;
+                s.text_mut().casing = casing;
             }
         }
         self.apply_all(&mut s, &decls, &levels, &cx);

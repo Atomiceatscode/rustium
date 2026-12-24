@@ -288,7 +288,7 @@ fields! {
         "color" => color, "font-family" => font_family, "font-size" => font_size, "font-weight" => font_weight,
         "font-style" => italic, "line-height" => line_height, "text-align" => text_align,
         "text-indent" => text_indent, "text-transform" => text_transform, "white-space" => white_space,
-        "overflow-wrap" => overflow_wrap, "word-break" => word_break, "hyphens" => hyphens,
+        "overflow-wrap" => overflow_wrap, "word-break" => word_break, "line-break" => line_break, "hyphens" => hyphens,
         "text-wrap-style" => wrap_style, "tab-size" => tab_size, "direction" => rtl, "writing-mode" => writing_mode, "text-orientation" => text_orientation, "letter-spacing" => letter_spacing, "word-spacing" => word_spacing,
         "list-style-type" => list_style_type, "list-style-position" => list_style_inside,
         "visibility" => visible, "cursor" => cursor, "pointer-events" => pointer_events,
@@ -969,7 +969,20 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
             set!(s.text_mut().text_indent, v)
         }
         "text-transform" => {
-            let v = TextTransform::from_keyword(&c.ident()?)?;
+            let mut v = TextTransform::default();
+            let mut first = true;
+            while first || !c.done() {
+                let k = c.ident()?;
+                match k.as_str() {
+                    "none" | "math-auto" if first && c.done() => v.math = k == "math-auto",
+                    "full-width" if !v.full_width => v.full_width = true,
+                    "full-size-kana" if !v.full_size_kana => v.full_size_kana = true,
+                    "none" => return None,
+                    _ if v.case == Case::None => v.case = Case::from_keyword(&k)?,
+                    _ => return None,
+                }
+                first = false;
+            }
             set!(s.text_mut().text_transform, v)
         }
         "text-decoration" | "text-decoration-line" => {
@@ -1024,11 +1037,8 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
             }
         }
         "line-break" => {
-            if c.ident()? == "anywhere" {
-                s.text_mut().overflow_wrap = OverflowWrap::Anywhere;
-                s.text_mut().word_break = WordBreak::BreakAll;
-            }
-            Some(())
+            let v = LineBreak::from_keyword(&c.ident()?)?;
+            set!(s.text_mut().line_break, v)
         }
         "hyphens" => {
             let v = c.ident()? != "none";
@@ -1057,11 +1067,11 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
         }
         "unicode-bidi" => keyword!(s.unicode_bidi, UnicodeBidi),
         "letter-spacing" => {
-            let v = if c.eat_ident("normal") { 0.0 } else { c.length()? };
+            let v = if c.eat_ident("normal") { Lp::ZERO } else { c.lp()? };
             set!(s.text_mut().letter_spacing, v)
         }
         "word-spacing" => {
-            let v = if c.eat_ident("normal") { 0.0 } else { c.length()? };
+            let v = if c.eat_ident("normal") { Lp::ZERO } else { c.lp()? };
             set!(s.text_mut().word_spacing, v)
         }
         "list-style-type" => {

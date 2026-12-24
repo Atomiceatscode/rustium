@@ -701,6 +701,12 @@ impl FontContext {
         self.faces[f.0 as usize].face.tables().gsub.is_some_and(|g| g.features.find(tag).is_some())
     }
 
+    /// Whether a font says how punctuation can go without the space in it.
+    pub fn has_half_forms(&self, f: FaceId, upright: bool) -> bool {
+        let tag = ttf_parser::Tag::from_bytes(if upright { b"vhal" } else { b"halt" });
+        self.faces[f.0 as usize].face.tables().gpos.is_some_and(|g| g.features.find(tag).is_some())
+    }
+
     fn shape_sized(&mut self, text: &str, s: &TextStyle, size: f32, out: &mut ShapedText) {
         if s.is_central() {
             // Runs of characters that stand upright, and those that lie.
@@ -734,10 +740,11 @@ impl FontContext {
         let mut start = 0;
         let mut joined = false;
         for (at, c) in text.char_indices() {
-            // Joiners, variation selectors and spaces stay with the current run.
-            let sticky = matches!(c, ' ' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{ad}' | '\u{fe00}'..='\u{fe0f}') || is_control(c);
+            // Joiners and variation selectors stay with the current run.
+            let sticky = matches!(c, '\u{200b}' | '\u{2060}' | '\u{feff}' | '\u{200c}' | '\u{200d}' | '\u{ad}' | '\u{fe00}'..='\u{fe0f}') || is_control(c);
             let face = match run_face {
                 Some(f) if sticky => Some(f),
+                Some(f) if c == ' ' => faces.iter().copied().find(|&f| self.covers(f, c)).or(Some(f)),
                 // Parts of one emoji.
                 Some(f) if (joined || matches!(c, '\u{1f3fb}'..='\u{1f3ff}' | '\u{20e3}')) && self.covers(f, c) => Some(f),
                 _ if !c.is_ascii_alphabetic() && text[at + c.len_utf8()..].starts_with('\u{fe0f}') => self
@@ -770,7 +777,8 @@ impl FontContext {
         start: usize,
     ) {
         let Some(face) = face else { return };
-        let spaced = s.letter_spacing != 0.0;
+        let (letters, words) = (s.letter_spacing.resolve(s.font_size), s.word_spacing.resolve(s.font_size));
+        let spaced = letters != 0.0;
         let shaped = self.shape_word(text, face, (size, upright), !spaced, &s.font_options);
         let base = out.width;
         if self.to == Some(true) && !out.glyphs.is_empty() {
@@ -784,7 +792,7 @@ impl FontContext {
             *out = run;
             return;
         }
-        if !spaced && s.word_spacing == 0.0 {
+        if !spaced && words == 0.0 {
             out.glyphs.extend(shaped.glyphs.iter().map(|g| Glyph { x: g.x + base, at: g.at + start as u32, ..*g }));
             out.width += shaped.width;
             return;
@@ -794,13 +802,13 @@ impl FontContext {
         let mut previous = None;
         for g in &shaped.glyphs {
             if let Some(p) = previous.filter(|&p| p != g.at) {
-                extra += s.letter_spacing + if text[p as usize..].starts_with([' ', '\u{a0}']) { s.word_spacing } else { 0.0 };
+                extra += letters + if text[p as usize..].starts_with([' ', '\u{a0}']) { words } else { 0.0 };
             }
             previous = Some(g.at);
             out.glyphs.push(Glyph { x: g.x + base + extra, at: g.at + start as u32, ..*g });
         }
         if let Some(p) = previous {
-            extra += s.letter_spacing + if text[p as usize..].starts_with([' ', '\u{a0}']) { s.word_spacing } else { 0.0 };
+            extra += letters + if text[p as usize..].starts_with([' ', '\u{a0}']) { words } else { 0.0 };
         }
         out.width += shaped.width + extra;
     }

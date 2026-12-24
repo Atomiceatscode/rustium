@@ -329,6 +329,11 @@ impl Builder<'_> {
         matches!(&b.kind, BoxKind::Text(t) if !preserves_space(&b.style) && t.chars().all(is_collapsible))
     }
 
+    /// Text that means nothing between the parts of a table.
+    fn is_space(&self, id: BoxId) -> bool {
+        matches!(&self.tree.get(id).kind, BoxKind::Text(t) if t.chars().all(is_collapsible))
+    }
+
     fn anonymous(&mut self, kind: BoxKind, parent: &Rc<ComputedStyle>, display: Display, kids: Vec<BoxId>) -> BoxId {
         let mut s = ComputedStyle::inherit_from(parent);
         s.display = display;
@@ -834,7 +839,7 @@ impl Builder<'_> {
 
     fn flush_table_run(&mut self, style: &Rc<ComputedStyle>, run: &mut Vec<BoxId>, wrapper: Display, out: &mut Vec<BoxId>) {
         let run = std::mem::take(run);
-        if run.iter().all(|&k| self.is_blank(k)) {
+        if run.iter().all(|&k| self.is_space(k)) {
             return;
         }
         let id = if wrapper == Display::TableRow {
@@ -879,7 +884,7 @@ impl Builder<'_> {
 
     fn flush_rows(&mut self, style: &Rc<ComputedStyle>, rows: &mut Vec<BoxId>, out: &mut Vec<BoxId>) {
         let rows = std::mem::take(rows);
-        if rows.iter().all(|&k| self.is_blank(k)) {
+        if rows.iter().all(|&k| self.is_space(k)) {
             return;
         }
         let rows = self.wrap_runs(style, rows, Display::TableRow, |d| d == Display::TableRow);

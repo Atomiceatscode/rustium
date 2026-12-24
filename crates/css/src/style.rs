@@ -122,13 +122,14 @@ keywords! {
                   Double = "double", Groove = "groove", Ridge = "ridge", Inset = "inset", Outset = "outset" }
     TextAlign { Start = "start", Left = "left", Right = "right", End = "end", Center = "center", Justify = "justify",
                 BlockCenter = "-webkit-center" | "-moz-center", BlockRight = "-webkit-right" }
-    TextTransform { None = "none", Uppercase = "uppercase", Lowercase = "lowercase", Capitalize = "capitalize" }
+    Case { None = "none", Uppercase = "uppercase", Lowercase = "lowercase", Capitalize = "capitalize" }
     WhiteSpace { Normal = "normal", Pre = "pre", Nowrap = "nowrap", PreWrap = "pre-wrap", PreLine = "pre-line",
                  BreakSpaces = "break-spaces", LinesNowrap = "preserve-breaks nowrap",
                  BreakSpacesNowrap = "break-spaces nowrap" }
     /// `text-wrap-style`.
     WrapStyle { Auto = "auto", Balance = "balance", Stable = "stable", Pretty = "pretty" }
     OverflowWrap { Normal = "normal", BreakWord = "break-word", Anywhere = "anywhere" }
+    LineBreak { Auto = "auto", Loose = "loose", Normal = "normal", Strict = "strict", Anywhere = "anywhere" }
     WordBreak { Normal = "normal", BreakAll = "break-all", KeepAll = "keep-all" }
     UnicodeBidi { Normal = "normal", Embed = "embed", Isolate = "isolate" | "-webkit-isolate",
                   Override = "bidi-override", IsolateOverride = "isolate-override", Plaintext = "plaintext" }
@@ -380,6 +381,58 @@ pub enum SmallCaps {
     All,
 }
 
+/// `text-transform`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextTransform {
+    pub case: Case,
+    pub full_width: bool,
+    pub full_size_kana: bool,
+    /// `math-auto`.
+    pub math: bool,
+}
+
+impl Default for TextTransform {
+    fn default() -> Self {
+        TextTransform { case: Case::None, full_width: false, full_size_kana: false, math: false }
+    }
+}
+
+impl TextTransform {
+    pub fn keyword(self) -> String {
+        let case = Some(self.case.keyword()).filter(|_| self.case != Case::None);
+        let mut l: Vec<&str> = case.into_iter().collect();
+        l.extend(self.full_width.then_some("full-width"));
+        l.extend(self.full_size_kana.then_some("full-size-kana"));
+        l.extend(self.math.then_some("math-auto"));
+        if l.is_empty() { "none".into() } else { l.join(" ") }
+    }
+}
+
+/// Languages with their own rules for capitals, from `lang`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Casing {
+    #[default]
+    Other,
+    Turkic,
+    Lithuanian,
+    Greek,
+    Dutch,
+    Armenian,
+}
+
+impl Casing {
+    pub fn from_tag(tag: &str) -> Casing {
+        match tag.trim().to_ascii_lowercase().split(['-', '_']).next().unwrap_or("") {
+            "tr" | "az" | "crh" | "tt" | "ba" => Casing::Turkic,
+            "lt" => Casing::Lithuanian,
+            "el" => Casing::Greek,
+            "nl" => Casing::Dutch,
+            "hy" => Casing::Armenian,
+            _ => Casing::Other,
+        }
+    }
+}
+
 /// Languages whose readers expect other default fonts, from `lang`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Locale {
@@ -407,7 +460,7 @@ impl Locale {
             match *part {
                 "hans" => return Locale::SimplifiedChinese,
                 "hant" => return Locale::TraditionalChinese,
-                "jpan" => return Locale::Japanese,
+                "jpan" | "kana" | "hira" | "hrkt" => return Locale::Japanese,
                 "kore" | "hang" => return Locale::Korean,
                 "arab" => return Locale::Arabic,
                 "deva" => return Locale::Devanagari,
@@ -478,6 +531,7 @@ pub struct TextStyle {
     pub italic: bool,
     pub font_options: Rc<FontOptions>,
     pub locale: Locale,
+    pub casing: Casing,
     pub line_height: LineHeight,
     pub text_align: TextAlign,
     pub text_indent: Lp,
@@ -485,6 +539,7 @@ pub struct TextStyle {
     pub white_space: WhiteSpace,
     pub overflow_wrap: OverflowWrap,
     pub word_break: WordBreak,
+    pub line_break: LineBreak,
     /// Soft hyphens allow breaks.
     pub hyphens: bool,
     /// `text-wrap-style`.
@@ -494,8 +549,10 @@ pub struct TextStyle {
     pub rtl: bool,
     pub writing_mode: WritingMode,
     pub text_orientation: TextOrientation,
-    pub letter_spacing: f32,
-    pub word_spacing: f32,
+    /// What is added to letters and to spaces, where percentages are of the
+    /// font size.
+    pub letter_spacing: Lp,
+    pub word_spacing: Lp,
     pub shadow: Rc<[Shadow]>,
     /// Pairs of quotation marks by nesting depth. `None` is `auto`.
     pub quotes: Option<Rc<[(Rc<str>, Rc<str>)]>>,
@@ -811,21 +868,23 @@ impl Default for TextStyle {
             italic: false,
             font_options: Rc::default(),
             locale: Locale::Other,
+            casing: Casing::Other,
             line_height: LineHeight::Normal,
             text_align: TextAlign::Start,
             text_indent: Lp::ZERO,
-            text_transform: TextTransform::None,
+            text_transform: TextTransform::default(),
             white_space: WhiteSpace::Normal,
             overflow_wrap: OverflowWrap::Normal,
             word_break: WordBreak::Normal,
+            line_break: LineBreak::Auto,
             hyphens: true,
             wrap_style: WrapStyle::Auto,
             tab_size: (8.0, false),
             rtl: false,
             writing_mode: WritingMode::HorizontalTb,
             text_orientation: TextOrientation::Mixed,
-            letter_spacing: 0.0,
-            word_spacing: 0.0,
+            letter_spacing: Lp::ZERO,
+            word_spacing: Lp::ZERO,
             shadow: Rc::new([]),
             quotes: None,
             dark: false,
@@ -968,7 +1027,7 @@ impl ComputedStyle {
         }
         follow!(
             color font_family font_size size_origin font_weight italic
-            font_options locale line_height text_transform overflow_wrap word_break
+            font_options locale casing line_height text_transform overflow_wrap word_break line_break
             hyphens wrap_style tab_size letter_spacing word_spacing shadow
             quotes list_style_type list_style_inside visible cursor pointer_events
             no_select caption_bottom fill stroke stroke_width stroke_part

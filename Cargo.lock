@@ -1779,6 +1779,7 @@ dependencies = [
  "rustybuzz",
  "unicode-bidi",
  "unicode-linebreak",
+ "unicode-normalization",
  "unicode-properties",
  "unicode-segmentation",
 ]

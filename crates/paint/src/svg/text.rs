@@ -237,8 +237,9 @@ impl Renderer<'_> {
             let style = &all.owners[owner].style;
             let mut s = (*style.text).clone();
             s.font_size *= zoom;
-            s.letter_spacing = (s.letter_spacing + spacing) * zoom;
-            s.word_spacing *= zoom;
+            let size = all.owners[owner].style.text.font_size;
+            s.letter_spacing = rustium_css::values::Lp::px((s.letter_spacing.resolve(size) + spacing) * zoom);
+            s.word_spacing = rustium_css::values::Lp::px(s.word_spacing.resolve(size) * zoom);
             let mut shaped = fonts.shape(&text, &s);
             shaped.width /= zoom;
             for g in &mut shaped.glyphs {

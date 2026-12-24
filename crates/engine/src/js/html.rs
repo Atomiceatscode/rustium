@@ -1265,6 +1265,11 @@ fn inner_text(core: &mut Core, n: NodeId) -> String {
                 let NodeData::Text(t) = &core.doc.node(k).data else { continue };
                 let Some(s) = core.styles.get(n).filter(|s| s.text.visible) else { continue };
                 let keep = s.text.white_space;
+                let before = match out.last() {
+                    Some(Item::Text(t)) => t.as_str(),
+                    _ => "",
+                };
+                let t = rustium_layout::letters::transform(t, before, &s.text);
                 if keep.keeps_spaces() {
                     out.push(Item::Text(t.clone()));
                     continue;

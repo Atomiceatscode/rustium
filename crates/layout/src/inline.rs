@@ -4,7 +4,9 @@
 use crate::block::Flow;
 use crate::boxes::*;
 use crate::*;
+use std::borrow::Cow;
 use unicode_linebreak::linebreaks;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// A piece of inline content that lines never break inside of, except when
 /// `overflow-wrap` allows it.
@@ -26,6 +28,8 @@ pub(crate) struct Segment {
     base: u8,
     /// It is a tab, whose width depends on where it is.
     tab: bool,
+    /// Its spaces can be seen at the end of a line, too.
+    visible: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -184,9 +188,11 @@ impl Flattener {
         let preserve = preserves_space(s);
         let keep_newlines = preserve || s.text.white_space.keeps_lines();
         let mut start = self.text.len();
-        let mut word_start = true;
+        let mut in_word = crate::letters::in_word(&self.text);
         let mut source = first;
-        for c in text.chars() {
+        // What a run of spaces has already become.
+        let mut spaced = false;
+        for (at, c) in text.char_indices() {
             let here = source;
             source += c.len_utf16() as u32;
             self.origin.resize(self.text.len(), here);
@@ -197,19 +203,20 @@ impl Flattener {
                     }
                     self.add_break();
                     start = self.text.len();
-                    word_start = true;
+                    in_word = false;
                     continue;
                 }
                 c if is_collapsible(c) => {
+                    let space = if s.text.text_transform.full_width { '\u{3000}' } else { ' ' };
                     if preserve {
-                        self.text.push(if c == '\t' { c } else { ' ' });
+                        self.text.push(if c == '\t' { c } else { space });
                         self.after_space = false;
-                    } else if !self.after_space {
-                        self.text.push(' ');
+                    } else if !self.after_space && !std::mem::replace(&mut spaced, true) && !joins(&self.text, &text[at..], &s.text) {
+                        self.text.push(space);
                         self.after_space = true;
                     }
                     self.origin.resize(self.text.len(), here);
-                    word_start = true;
+                    in_word = false;
                     continue;
                 }
                 '\u{ad}' if !s.text.hyphens => continue,
@@ -218,23 +225,43 @@ impl Flattener {
                     self.origin.resize(self.text.len(), here);
                     continue;
                 }
-                '\u{2060}'..='\u{2065}' | '\u{feff}' => continue,
+                '\u{2061}'..='\u{2065}' => continue,
                 _ => {}
             }
-            match s.text.text_transform {
-                TextTransform::Uppercase => self.text.extend(c.to_uppercase()),
-                TextTransform::Lowercase => self.text.extend(c.to_lowercase()),
-                TextTransform::Capitalize if word_start => self.text.extend(c.to_uppercase()),
-                _ => self.text.push(c),
+            spaced = false;
+            match crate::letters::changed(c, &text[..at], &text[at + c.len_utf8()..], in_word, &s.text) {
+                Some(new) => self.text.push_str(&new),
+                None => self.text.push(c),
             }
             self.origin.resize(self.text.len(), here);
-            word_start = !c.is_alphanumeric() && c != '\'' && c != '\u{2019}';
+            in_word = crate::letters::stays_in_word(c, in_word);
             self.after_space = false;
         }
         if self.text.len() > start {
             self.item(Flat::Text(id, start, self.text.len()));
         }
     }
+}
+
+/// Whether a new line in the source between two texts goes away, instead of
+/// becoming a space (CSS Text 3 §4.1.3).
+fn joins(before: &str, rest: &str, s: &TextStyle) -> bool {
+    let spaces = rest.len() - rest.trim_start_matches(is_collapsible).len();
+    if !rest[..spaces].contains('\n') {
+        return false;
+    }
+    let unseen = |c: &char| !matches!(c, '\u{ad}' | '\u{200c}'..='\u{200f}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}');
+    let (Some(a), Some(b)) = (before.chars().rev().find(unseen), rest[spaces..].chars().find(unseen)) else { return false };
+    if a == '\u{200b}' || b == '\u{200b}' {
+        return true;
+    }
+    let hangul = |c: char| matches!(c as u32, 0x1100..=0x11ff | 0x3130..=0x318f | 0xa960..=0xa97f | 0xac00..=0xd7ff | 0xffa0..=0xffdc);
+    let wide = |c: char| is_wide(c) && !hangul(c) || matches!(c as u32, 0xff61..=0xff9f | 0xffe0..=0xffe6);
+    // Punctuation is as wide as the text around it is.
+    let native = matches!(s.locale, Locale::Japanese | Locale::SimplifiedChinese | Locale::TraditionalChinese);
+    let mark = |c: char| matches!(c, '\u{a7}' | '\u{b7}' | '\u{d7}' | '\u{2010}'..='\u{203b}');
+    let wide_mark = |c: char| matches!(c as u32, 0x3001..=0x3003 | 0x3008..=0x3020 | 0x3030 | 0x30a0 | 0x30fb | 0xfe30..=0xfe6f | 0xff01..=0xff0f | 0xff1a..=0xff20 | 0xff3b..=0xff40 | 0xff5b..=0xff65);
+    wide(a) && wide(b) || native && (wide(a) && mark(b) || mark(a) && wide(b) || wide_mark(a) || wide_mark(b))
 }
 
 /// What is on a line, from left to right. Boxes know whether they have the
@@ -353,25 +380,36 @@ impl Layouter<'_> {
         };
 
         let mut allowed = vec![false; f.text.len() + 1];
+        let texts = || f.items.iter().filter_map(|i| if let Flat::Text(c, start, end) = *i { Some((&tree.get(c).style, start, end)) } else { None });
+        // What the rules are about, for which some characters count as others.
+        let mut sample = Cow::Borrowed(&f.text[..]);
         if f.text.contains('\t') {
             // Lines end after tabs as they do after spaces.
-            break_opportunities(&f.text.replace('\t', " "), &mut allowed);
-        } else {
-            break_opportunities(&f.text, &mut allowed);
+            sample = Cow::Owned(f.text.replace('\t', " "));
         }
-        for item in &f.items {
-            if let Flat::Text(c, start, end) = *item {
-                word_break(&f.text, start, end, tree.get(c).style.text.word_break, &mut allowed);
+        let (sample, places) = if sample.is_ascii() { (sample, None) } else { stand_ins(&sample, texts()) };
+        break_opportunities(&sample, places.as_deref(), &mut allowed);
+        // Spaces go together at the end of a line.
+        for (i, c) in f.text.char_indices().filter(|(_, c)| is_other_space(*c)) {
+            if f.text[..i].ends_with(|c| c == ' ' || is_other_space(c)) {
+                allowed[i] = false;
             }
+            if f.text[i + c.len_utf8()..].starts_with(' ') {
+                allowed[i + c.len_utf8()] = false;
+            }
+        }
+        for (s, start, end) in texts() {
+            word_break(&f.text, start, end, &s.text, &mut allowed);
         }
         allowed[f.text.len()] = false;
         let mut out: Vec<Segment> = Vec::new();
         // The last piece of text and its final character, while the next one
         // can still be kerned against it.
         let mut previous: Option<(usize, BoxId, char)> = None;
-        let plain = |kind| Segment { kind, width: 0.0, space: 0.0, spaces: 0, breakable: false, hyphen: 0.0, level: 0, base: 0, tab: false };
+        let plain = |kind| Segment { kind, width: 0.0, space: 0.0, spaces: 0, breakable: false, hyphen: 0.0, level: 0, base: 0, tab: false, visible: false };
         // The inline boxes around the current item.
         let mut around = vec![id];
+        let spacing = crate::spacing::find(&f.text, texts().map(|(s, start, _)| (start, &*s.text)));
         for (index, item) in f.items.iter().enumerate() {
             match item {
                 Flat::Open(c) => around.push(*c),
@@ -420,8 +458,14 @@ impl Layouter<'_> {
                     let breakable = match next_content(&f.items, index, &around) {
                         Some((shared, next)) => {
                             // Not before a space, which goes on this line.
-                            let space = matches!(next, Flat::Text(_, at, _) if f.text.as_bytes()[*at] == b' ');
-                            wraps(self.style(shared)) && !space
+                            let open = match next {
+                                Flat::Text(_, at, _) => {
+                                    let after = f.places[index] + '\u{fffc}'.len_utf8();
+                                    f.text[*at..].starts_with(|c: char| c == '\u{a0}' || c.is_ascii_punctuation()) || allowed[after..=*at].contains(&true)
+                                }
+                                _ => true,
+                            };
+                            wraps(self.style(shared)) && open
                         }
                         None => false,
                     };
@@ -437,6 +481,10 @@ impl Layouter<'_> {
                             // Isolation marks may sit in between.
                             let open = match next {
                                 Flat::Text(_, at, _) => allowed[end..=*at].contains(&true),
+                                Flat::Atomic(_) => {
+                                    let at = f.text[end..].find('\u{fffc}').map_or(end, |i| end + i);
+                                    f.text[..end].ends_with(|c: char| c == '\u{a0}' || c.is_ascii()) || allowed[end..=at].contains(&true)
+                                }
                                 _ => true,
                             };
                             wraps(self.style(shared)) && open && !spaced
@@ -454,10 +502,13 @@ impl Layouter<'_> {
                         let level = levels.as_ref().map_or(0, |(l, _)| l[from]);
                         let to = levels.as_ref().map(|_| level % 2 == 1);
                         let piece = &f.text[from..at];
+                        let from_at = from;
                         let origin = &f.origin[from.min(f.origin.len())..];
                         from = at;
                         // Spaces that stay have their place in lines that never wrap.
-                        let word = if wrap || !preserves_space(s) { piece.trim_end_matches(' ') } else { piece };
+                        // So do those that lines can end between.
+                        let stays = preserves_space(s) && (!wrap || s.text.white_space == WhiteSpace::BreakSpaces);
+                        let word = if stays { piece } else { piece.trim_end_matches(|c| c == ' ' || is_other_space(c)) };
                         // `<wbr>` works even where wrapping is off.
                         let breakable = if at != end { wrap && allowed[at] } else { end_wraps || piece == "\u{200b}" };
                         let hyphen = if breakable && piece.ends_with('\u{ad}') {
@@ -465,14 +516,22 @@ impl Layouter<'_> {
                         } else {
                             0.0
                         };
-                        let spaces = (piece.len() - word.len()) as u32;
+                        let spaces = piece.bytes().rev().take_while(|b| *b == b' ').count() as u32;
+                        let visible = piece.len() - word.len() > spaces as usize;
                         let tab = piece == "\t";
                         let (mut shaped, mut space) = if tab { (self.fonts.shape(" ", &s.text), 0.0) } else { self.shape_piece(piece, word.len(), &s.text, to) };
                         if tab {
                             // It gets its size when the line does.
                             shaped.width = self.tab_stop(s);
-                            if wrap {
+                            if wrap && !stays {
                                 space = std::mem::take(&mut shaped.width);
+                            }
+                        }
+                        for s in spacing.iter().filter(|s| (from_at..at).contains(&s.at)) {
+                            let before = s.apply(&mut shaped, word.len(), from_at, to == Some(true), &self.fonts);
+                            // What is before a letter goes with what the line has before it.
+                            if let Some((i, ..)) = previous.filter(|_| before != 0.0) {
+                                out[i].space += before;
                             }
                         }
                         for g in &mut shaped.glyphs {
@@ -493,6 +552,7 @@ impl Layouter<'_> {
                             level,
                             base,
                             tab,
+                            visible,
                             kind: Kind::Text(c, Rc::new(shaped)),
                         });
                     }
@@ -548,7 +608,7 @@ impl Layouter<'_> {
                 w += stop;
             }
         }
-        if wraps(s) {
+        if wraps(s) && s.text.white_space != WhiteSpace::BreakSpaces {
             seg.space = w;
         } else {
             Rc::make_mut(t).width = w;
@@ -614,6 +674,8 @@ impl Layouter<'_> {
         // Spaces count only once something follows them on the line.
         let mut hanging = 0.0;
         let mut run_hangs = false;
+        // Preserved spaces count, too, where the text ends.
+        let mut kept = false;
         for s in segs.iter() {
             let mut sized;
             let mut s = s;
@@ -622,7 +684,9 @@ impl Layouter<'_> {
                 self.size_tab(&mut sized, line + hanging);
                 s = &sized;
             }
-            if !matches!(s.kind, Kind::Text(..)) {
+            if let Kind::Text(b, _) = s.kind {
+                kept = self.style(b).text.white_space == WhiteSpace::PreWrap;
+            } else {
                 (run, line) = (unit_up(run), unit_up(line));
             }
             let anywhere = match &s.kind {
@@ -658,6 +722,7 @@ impl Layouter<'_> {
                 }
                 Kind::Abs(_) => continue,
                 Kind::Break => {
+                    max = max.max(line + floats + if kept { hanging } else { 0.0 });
                     (run, line, floats, hanging) = (0.0, 0.0, 0.0, 0.0);
                     continue;
                 }
@@ -673,10 +738,12 @@ impl Layouter<'_> {
             max = max.max(line + floats);
             hanging += s.space;
             if s.breakable {
-                run = 0.0;
+                (run, run_hangs) = (0.0, false);
+            } else if s.space != 0.0 {
+                run_hangs = true;
             }
-            run_hangs = !s.breakable;
         }
+        max = max.max(line + floats + if kept { hanging } else { 0.0 });
         (min, max)
     }
 
@@ -706,7 +773,7 @@ impl Layouter<'_> {
         let mut y = 0.0;
         let mut pos = 0;
         let mut lines = Vec::new();
-        let measure = if style.text.wrap_style == rustium_css::style::WrapStyle::Balance { self.balanced_width(&segs, cw - indent, flow) } else { f32::INFINITY };
+        let mut inset = Some(0.0).filter(|_| style.text.wrap_style != rustium_css::style::WrapStyle::Balance);
         while pos < segs.len() && self.clamp != Some(0) {
             let mut deferred = Vec::new();
             // The state before each of the floats that follow something on this
@@ -782,7 +849,12 @@ impl Layouter<'_> {
                             }
                             _ => s.width,
                         };
-                        let avail = (band.1 - band.0).min(measure);
+                        // The floats before the text are known now.
+                        let inset = match inset {
+                            Some(w) => w,
+                            None => *inset.insert(self.balanced_inset(&segs[i..], indent, strut, (cw, y), flow)),
+                        };
+                        let avail = band.1 - band.0 - inset;
                         // More tabs hang along with what already does.
                         if x + w + room > avail + 0.01 && !(s.tab && w == 0.0 && content) {
                             if let Some(b) = last_break {
@@ -801,7 +873,12 @@ impl Layouter<'_> {
                                 deferred.clear();
                                 continue;
                             }
-                            if band.1 - band.0 < cw {
+                            let ends = match &s.kind {
+                                // Spaces at the end need no room, wherever they are.
+                                Kind::Text(b, _) if s.spaces > 0 && s.width > 0.0 && s.space == 0.0 => s.spaces as f32 * self.fonts.shape(" ", &self.tree.get(*b).style.text).width,
+                                _ => 0.0,
+                            };
+                            if band.1 - band.0 < cw && x + w - ends + room > avail + 0.01 {
                                 // Move down past the floats that narrow the line.
                                 if let Some(n) = flow.floats.next_edge(flow.y + y) {
                                     y = n - flow.y;
@@ -945,46 +1022,59 @@ impl Layouter<'_> {
         out
     }
 
-    /// The narrowest measure that needs no more lines than `width` does, for
-    /// `text-wrap: balance`. Infinite where balancing does not apply.
-    fn balanced_width(&mut self, segs: &[Segment], width: f32, flow: &Flow) -> f32 {
+    /// How much shorter lines can be than there is room for without there
+    /// being more of them, for `text-wrap: balance`.
+    fn balanced_inset(&mut self, segs: &[Segment], indent: f32, strut: f32, (cw, y): (f32, f32), flow: &Flow) -> f32 {
         const MAX_LINES: usize = 6;
-        let plain = |s: &Segment| !matches!(s.kind, Kind::Float(_) | Kind::Atomic(_) | Kind::Break);
-        if flow.floats.bottom() > flow.y || !segs.iter().all(plain) {
-            return f32::INFINITY;
+        if !segs.iter().all(|s| !matches!(s.kind, Kind::Float(_) | Kind::Atomic(_) | Kind::Break)) {
+            return 0.0;
         }
-        let lines = |measure: f32| {
-            let (mut n, mut x, mut since) = (1, 0.0, 0.0);
-            for s in segs {
-                if x + since + s.width > measure + 0.01 && x > 0.0 {
-                    n += 1;
-                    x = 0.0;
-                }
-                since += s.width + s.space;
-                if s.breakable {
-                    x += since;
-                    since = 0.0;
-                }
-                if since > measure + 0.01 && x == 0.0 && since - s.space > measure + 0.01 {
-                    return usize::MAX;
+        let rooms: Vec<f32> = (0..=MAX_LINES)
+            .map(|k| {
+                let band = flow.floats.band(flow.y + y + k as f32 * strut, strut, flow.x, flow.x + cw);
+                band.1 - band.0
+            })
+            .collect();
+        // Words, and the spaces after them.
+        let mut words = vec![(0.0, 0.0)];
+        for s in segs {
+            if let Some(w) = words.last_mut() {
+                *w = (w.0 + w.1 + s.width, s.space);
+                if s.width == 0.0 && s.space == 0.0 {
+                    *w = (w.0 - w.1, w.1);
                 }
             }
-            n
-        };
-        let wanted = lines(width);
-        if !(2..=MAX_LINES).contains(&wanted) {
-            return f32::INFINITY;
+            if s.breakable {
+                words.push((0.0, 0.0));
+            }
         }
-        let (mut lo, mut hi) = (width / wanted as f32 * 0.5, width);
+        let lines = |inset: f32| {
+            let (mut n, mut x) = (0, indent);
+            for (i, (w, space)) in words.iter().enumerate() {
+                if i > 0 && x + w > rooms.get(n)? - inset + 0.01 {
+                    (n, x) = (n + 1, 0.0);
+                }
+                if x + w > rooms.get(n)? - inset + 0.01 {
+                    return None;
+                }
+                x += w + space;
+            }
+            Some(n + 1)
+        };
+        let wanted = match lines(0.0) {
+            Some(n) if (2..=MAX_LINES).contains(&n) && self.clamp.is_none_or(|c| n <= c as usize) => n,
+            _ => return 0.0,
+        };
+        let (mut lo, mut hi) = (0.0, rooms.iter().fold(cw, |a, b| a.min(*b)));
         while hi - lo > 1.0 {
             let mid = (lo + hi) / 2.0;
-            if lines(mid) <= wanted {
-                hi = mid;
-            } else {
+            if lines(mid).is_some_and(|n| n <= wanted) {
                 lo = mid;
+            } else {
+                hi = mid;
             }
         }
-        hi
+        lo
     }
 
     fn intrinsic_float_width(&mut self, id: BoxId, cw: f32) -> f32 {
@@ -1135,7 +1225,7 @@ impl Layouter<'_> {
         let mut at: Vec<(usize, f32)> = Vec::with_capacity(line.len());
         // What comes after it are only spaces that hang.
         let last = line.iter().rposition(|s| match &s.kind {
-            Kind::Text(b, _) => s.width > 0.0 || s.spaces == 0 || preserves_space(self.style(*b)),
+            Kind::Text(b, _) => s.width > 0.0 || s.spaces == 0 || s.visible || preserves_space(self.style(*b)),
             Kind::Atomic(_) => true,
             _ => false,
         });
@@ -1150,6 +1240,7 @@ impl Layouter<'_> {
             used += edges.0 + edges.1;
         }
         let mut gaps = 0;
+        let mut tabbed = 0;
         // Annotations being gone through: the first segment, and what they go around.
         let mut notes: Vec<(usize, f32, f32)> = Vec::new();
         // What is on the line, by group: the text and what is beside it.
@@ -1200,6 +1291,10 @@ impl Layouter<'_> {
                         }
                     }
                     used += s.width;
+                    if s.tab {
+                        // Only what comes after the last tab can move.
+                        (gaps, tabbed) = (0, i);
+                    }
                     if !hangs(i) {
                         used += s.space;
                         gaps += s.spaces;
@@ -1303,18 +1398,31 @@ impl Layouter<'_> {
 
         // Spaces that are preserved hang, too, if lines may wrap after them.
         let mut hanging = 0.0;
+        // The first of these.
+        let mut hung = last.unwrap_or(0);
         for (i, s) in line.iter().enumerate().rev() {
             match &s.kind {
                 Kind::Text(b, _) if self.style(*b).text.white_space == WhiteSpace::PreWrap => {
                     hanging += s.space;
-                    used -= if hangs(i) { 0.0 } else { s.space };
+                    if !hangs(i) {
+                        used -= s.space;
+                        gaps -= s.spaces.min(gaps);
+                    }
+                    hung = hung.min(i);
                     if s.width > 0.0 {
                         break;
                     }
                 }
-                Kind::Open(_) | Kind::Close(_) | Kind::Abs(_) | Kind::Float(_) => {}
+                Kind::Open(_) | Kind::Close(_) | Kind::Abs(_) | Kind::Float(_) | Kind::Break => {}
                 _ => break,
             }
+        }
+
+        if !space.justify {
+            // Before a line break they do so only where there is no room.
+            let stays = hanging.min((space.width - used).max(0.0));
+            used += stays;
+            hanging -= stays;
         }
 
         // Horizontal alignment.
@@ -1392,7 +1500,7 @@ impl Layouter<'_> {
                 Kind::Text(b, shaped) => {
                     self.mark_lift = lifts[i];
                     // Preserved spaces at the end of a line hang.
-                    let trailing = if hangs(i) && !preserves_space(self.style(*b)) { 0.0 } else { s.space + gap_extra * s.spaces as f32 };
+                    let trailing = if hangs(i) && !s.visible && !preserves_space(self.style(*b)) { 0.0 } else { s.space + if i >= hung || i < tabbed { 0.0 } else { gap_extra * s.spaces as f32 } };
                     let mut w = s.width + trailing;
                     if !matches!(line.get(i + 1), Some(Segment { kind: Kind::Text(next, _), .. }) if next == b) {
                         w = unit_up(x + w) - x;
@@ -2070,40 +2178,117 @@ fn next_content<'a>(items: &'a [Flat], index: usize, around: &[BoxId]) -> Option
     None
 }
 
-/// Applies `word-break` to the text of one element.
-fn word_break(text: &str, start: usize, end: usize, rule: WordBreak, allowed: &mut [bool]) {
-    if rule == WordBreak::Normal {
-        return;
+/// Characters as wide as those of Chinese and Japanese.
+fn is_wide(c: char) -> bool {
+    matches!(c as u32, 0x1100..=0x11ff | 0x2e80..=0x9fff | 0xac00..=0xd7ff | 0xf900..=0xfaff | 0xff01..=0xff60 | 0x20000..=0x3ffff)
+}
+
+/// Spaces that take part in what `white-space` says besides the usual one.
+fn is_other_space(c: char) -> bool {
+    matches!(c, '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}')
+}
+
+/// Text in which characters that `line-break` allows a break at are ones that
+/// always do (CSS Text 3 §5.3), with where each byte comes from.
+fn stand_ins<'a, 't>(text: &str, items: impl Iterator<Item = (&'a Rc<ComputedStyle>, usize, usize)>) -> (Cow<'t, str>, Option<Vec<usize>>) {
+    let mut rules: Vec<(usize, &Rc<ComputedStyle>)> = Vec::new();
+    for (s, start, _) in items {
+        rules.push((start, s));
     }
-    let wide = |c: char| matches!(c as u32, 0x1100..=0x11ff | 0x2e80..=0x9fff | 0xac00..=0xd7ff | 0xf900..=0xfaff | 0x20000..=0x3ffff);
-    let mut previous: Option<char> = None;
-    for (i, c) in text[start..end].char_indices() {
-        if let Some(p) = previous {
-            if rule == WordBreak::BreakAll && p.is_alphanumeric() && c.is_alphanumeric() {
-                allowed[start + i] = true;
-            }
-            if rule == WordBreak::KeepAll && (wide(p) || p.is_alphanumeric()) && (wide(c) || c.is_alphanumeric()) {
-                allowed[start + i] = false;
+    let mut out = String::with_capacity(text.len());
+    let mut from = Vec::with_capacity(text.len());
+    let mut rule = 0;
+    let mut previous = ' ';
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        while rules.get(rule + 1).is_some_and(|r| r.0 <= at) {
+            rule += 1;
+        }
+        let next = chars.peek().map_or(' ', |c| c.1);
+        let mut new = c;
+        if let Some((_, s)) = rules.get(rule).filter(|_| !c.is_ascii()) {
+            let level = s.text.line_break;
+            let chinese = matches!(s.text.locale, Locale::SimplifiedChinese | Locale::TraditionalChinese);
+            let native = chinese || s.text.locale == Locale::Japanese;
+            let ideographic = match c {
+                // What boxes in a line count as.
+                '\u{fffc}' => true,
+                'ぁ' | 'ぃ' | 'ぅ' | 'ぇ' | 'ぉ' | 'っ' | 'ゃ' | 'ゅ' | 'ょ' | 'ゎ' | 'ゕ' | 'ゖ' | 'ァ' | 'ィ' | 'ゥ' | 'ェ' | 'ォ' | 'ッ' | 'ャ' | 'ュ'
+                | 'ョ' | 'ヮ' | 'ヵ' | 'ヶ' | 'ー' | '\u{31f0}'..='\u{31ff}' | '\u{ff67}'..='\u{ff70}' => level != LineBreak::Strict,
+                '〜' | '゠' => match level {
+                    LineBreak::Strict => false,
+                    LineBreak::Auto => chinese,
+                    _ => native,
+                },
+                '々' | '〻' | 'ゝ' | 'ゞ' | 'ヽ' | 'ヾ' | '‥' | '…' => level == LineBreak::Loose,
+                '‐' | '–' | '・' | '：' | '；' | '･' | '‼' | '⁇' | '⁈' | '⁉' | '！' | '？' | '°' | '‰' | '′' | '″' | '℃' | '％' | '￠' | '¢'
+                | '№' | '￡' | '￥' | '＄' | '€' | '£' | '¥' => level == LineBreak::Loose && native,
+                _ => false,
+            };
+            if ideographic {
+                new = '文';
+            } else if is_wide(previous) && is_wide(next) {
+                // Quotes in such text have a side.
+                new = match c {
+                    '“' | '‘' => '「',
+                    '”' | '’' => '」',
+                    _ => c,
+                };
             }
         }
-        previous = Some(c);
+        previous = c;
+        out.push(new);
+        from.resize(out.len(), at);
+    }
+    from.push(text.len());
+    (Cow::Owned(out), Some(from))
+}
+
+/// Applies `word-break`, `line-break: anywhere` and `break-spaces` to the
+/// places inside a piece of text.
+fn word_break(text: &str, start: usize, end: usize, s: &TextStyle, allowed: &mut [bool]) {
+    let rule = s.word_break;
+    let spaces = s.white_space == WhiteSpace::BreakSpaces;
+    let anywhere = s.line_break == LineBreak::Anywhere;
+    if rule != WordBreak::Normal || anywhere {
+        let mut previous = text[..start].chars().next_back().filter(|_| anywhere);
+        for (i, g) in text[start..end].grapheme_indices(true) {
+            let c = g.chars().next().unwrap_or(' ');
+            if let Some(p) = previous {
+                if anywhere {
+                    allowed[start + i] = p != '\n' && (spaces || !is_collapsible(c) && !is_other_space(c));
+                } else if rule == WordBreak::BreakAll && p.is_alphanumeric() && c.is_alphanumeric() {
+                    allowed[start + i] = true;
+                } else if rule == WordBreak::KeepAll && p.is_alphanumeric() && c.is_alphanumeric() {
+                    allowed[start + i] = false;
+                }
+            }
+            previous = g.chars().next();
+        }
+    }
+    if spaces {
+        for (i, c) in text[start..end].char_indices().filter(|(_, c)| is_collapsible(*c) || is_other_space(*c) && !matches!(c, '\u{2007}' | '\u{202f}')) {
+            allowed[start + i + c.len_utf8()] = true;
+        }
     }
 }
 
 /// Marks the byte offsets where a line may end. The rules are those of
 /// UAX #14, except between ASCII characters, where Chrome is known to use
 /// simpler ones; the sets below were measured from its behaviour.
-fn break_opportunities(text: &str, allowed: &mut [bool]) {
+/// `places` says which offset is meant by each in the text.
+fn break_opportunities(text: &str, places: Option<&[usize]>, allowed: &mut [bool]) {
+    let place = |at: usize| places.map_or(at, |p| p[at]);
     if !text.is_ascii() {
         for (at, _) in linebreaks(text) {
-            allowed[at] = true;
+            allowed[place(at)] = true;
         }
     }
     let b = text.as_bytes();
     for at in 1..b.len() {
         let (p, c) = (b[at - 1], b[at]);
         if p.is_ascii() && c.is_ascii() {
-            allowed[at] = c != b' ' && c != b'\n' && match p {
+            allowed[place(at)] = c != b' ' && c != b'\n' && match p {
                 b' ' | b'\n' => true,
                 // A hyphen before a digit may be a minus sign.
                 b'-' if c.is_ascii_digit() => at >= 2 && b[at - 2].is_ascii_alphanumeric(),
@@ -2114,7 +2299,7 @@ fn break_opportunities(text: &str, allowed: &mut [bool]) {
             };
         }
     }
-    allowed[text.len()] = false;
+    allowed[place(text.len())] = false;
 }
 
 /// Whether text in both styles is shaped together.
@@ -2161,7 +2346,7 @@ mod tests {
 
     fn pieces(text: &str) -> Vec<&str> {
         let mut allowed = vec![false; text.len() + 1];
-        break_opportunities(text, &mut allowed);
+        break_opportunities(text, None, &mut allowed);
         let mut out = Vec::new();
         let mut from = 0;
         for at in (1..=text.len()).filter(|&i| i == text.len() || allowed[i]) {

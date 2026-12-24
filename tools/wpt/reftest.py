@@ -65,12 +65,18 @@ def run(job):
     i, (page, references) = job
     try:
         shot = picture(page, f"{i}.png")
+        # Looking like one of the pages it can look like is enough.
+        problems, alike = [], False
         for k, (reference, equal) in enumerate(references):
             difference = ImageChops.difference(shot, picture(reference, f"{i}-{k}.png")).convert("L")
             count = sum(difference.point(lambda v: 255 if v > 24 else 0).histogram()[255:])
-            if (count <= 30) != equal:
-                return page, f"{count} pixels differ from {reference}" if equal else f"looks like {reference}"
-        return page, None
+            if equal and count <= 30:
+                alike = True
+            elif equal:
+                problems.append(f"{count} pixels differ from {reference}")
+            elif count <= 30:
+                return page, f"looks like {reference}"
+        return page, None if alike or not problems else problems[0]
     except Exception as e:
         return page, f"{type(e).__name__}: {e}"
 

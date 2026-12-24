@@ -324,7 +324,7 @@ fn set_font(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     let mut c = s.context.borrow_mut();
     let old = c.state.text.clone();
     let mut new = (*style.text).clone();
-    (new.rtl, new.letter_spacing, new.word_spacing) = (old.rtl, old.letter_spacing, old.word_spacing);
+    (new.rtl, new.letter_spacing, new.word_spacing) = (old.rtl, old.letter_spacing.clone(), old.word_spacing.clone());
     new.line_height = old.line_height.clone();
     c.state.text = Rc::new(new);
     Ok(Value::Undefined)
@@ -988,7 +988,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let (word, v) = (vm.truthy(arg(args, 1)), number(vm, args, 2)? as f32);
             let mut c = s.context.borrow_mut();
             let t = Rc::make_mut(&mut c.state.text);
-            *(if word { &mut t.word_spacing } else { &mut t.letter_spacing }) = v;
+            *(if word { &mut t.word_spacing } else { &mut t.letter_spacing }) = rustium_css::values::Lp::px(v);
             Ok(Value::Undefined)
         }),
         // Width, left, right, up, down, ascent, descent, and the baseline.
