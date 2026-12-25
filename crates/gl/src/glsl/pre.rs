@@ -300,7 +300,7 @@ impl Pre<'_> {
         Ok(())
     }
     fn long(&self, t: &Tok) -> Res<()> {
-        if t.t.len() > if self.three { 1024 } else { 256 } {
+        if t.t.len() > if self.o.two { 1024 } else { 256 } {
             return fail(t.line, &t.t[..32], "identifier is too long");
         }
         Ok(())
@@ -459,7 +459,7 @@ struct Block(bool, bool, bool, u32);
 
 pub fn preprocess(source: &str, o: &Options) -> Res<Text> {
     // The version comes before anything else, so it is found first.
-    let three = source.starts_with("#") && {
+    let three = source.trim_start_matches([' ', '\t']).starts_with('#') && {
         let l = scan(source.lines().next().unwrap_or(""), 1);
         l.get(1).is_some_and(|t| &*t.t == "version") && l.get(2).is_some_and(|t| &*t.t == "300")
     };

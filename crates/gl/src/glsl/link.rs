@@ -53,9 +53,6 @@ pub fn link(v: &Shader, f: &Shader, limits: &Limits, bound: &[(String, u32)]) ->
     if v.three != f.three {
         return say("Versions of linked shaders have to match.".into());
     }
-    if v.views != f.views && f.own.contains(&"gl_ViewID_OVR") {
-        return say("The number of views does not match.".into());
-    }
     let outer = |s: &Shader, st: Storage| -> Vec<Outer> { s.outer.iter().filter(|o| o.storage == st).cloned().collect() };
     let (outs, ins) = (outer(v, Storage::Out), outer(f, Storage::In));
     for i in &ins {
@@ -126,7 +123,7 @@ pub fn link(v: &Shader, f: &Shader, limits: &Limits, bound: &[(String, u32)]) ->
     let max = limits.attributes.max(0) as u32;
     let mut taken = vec![false; max as usize];
     let mut open = Vec::new();
-    for a in given.iter().filter(|a| a.used || a.location.is_some()) {
+    for a in given.iter().filter(|a| a.used || v.three) {
         let place = a.location.or_else(|| bound.iter().find(|b| b.0 == a.name).map(|b| b.1));
         let n = a.ty.slots();
         let Some(p) = place else {

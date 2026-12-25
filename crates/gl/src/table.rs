@@ -76,7 +76,6 @@ functions! {
     fn BlendEquationSeparatei(i: u32, rgb: u32, alpha: u32);
     fn BlendFunci(i: u32, s: u32, d: u32);
     fn BlendFuncSeparatei(i: u32, s: u32, d: u32, sa: u32, da: u32);
-    fn ColorMaski(i: u32, r: u8, g: u8, b: u8, a: u8);
     fn Enablei(cap: u32, i: u32);
     fn Disablei(cap: u32, i: u32);
     fn IsEnabledi(cap: u32, i: u32) -> u8;
@@ -88,7 +87,6 @@ functions! {
     fn ClearDepthf(d: f32);
     fn ClearStencil(s: i32);
     fn ClipControl(origin: u32, depth: u32);
-    fn ColorMask(r: u8, g: u8, b: u8, a: u8);
     fn CompileShader(s: u32);
     fn CopyBufferSubData(from: u32, to: u32, a: isize, b: isize, n: isize);
     fn CopyTexImage2D(target: u32, level: i32, format: u32, x: i32, y: i32, w: i32, h: i32, border: i32);
@@ -100,7 +98,6 @@ functions! {
     fn DeleteProgram(p: u32);
     fn DeleteShader(s: u32);
     fn DepthFunc(f: u32);
-    fn DepthMask(on: u8);
     fn DepthRangef(near: f32, far: f32);
     fn DetachShader(program: u32, shader: u32);
     fn Disable(cap: u32);
@@ -173,6 +170,9 @@ functions! {
     fn VertexAttribDivisor(i: u32, n: u32);
     fn Viewport(x: i32, y: i32, w: i32, h: i32);
 raw:
+    fn ColorMaski(i: u32, r: u8, g: u8, b: u8, a: u8);
+    fn ColorMask(r: u8, g: u8, b: u8, a: u8);
+    fn DepthMask(on: u8);
     fn BindAttribLocation(p: u32, i: u32, name: P);
     fn BufferData(target: u32, size: isize, data: P, usage: u32);
     fn BufferSubData(target: u32, at: isize, size: isize, data: P);

@@ -107,12 +107,16 @@ pub(crate) struct Obj {
     places: RefCell<Vec<(String, u32)>>,
     attributes: RefCell<Vec<buffers::Attribute>>,
     texture: RefCell<textures::Info>,
+    feedback: RefCell<buffers::Feedback>,
     /// Where names go that nothing uses any more.
     gone: Rc<RefCell<Vec<(Thing, usize)>>>,
 }
 impl HostData for Obj {
     fn trace(&self, f: &mut dyn FnMut(Value)) {
         self.parts.borrow().iter().for_each(|p| f(p.1 .0));
+        if let Some(p) = &self.feedback.borrow().program {
+            f(p.0);
+        }
     }
 }
 impl Drop for Obj {
@@ -135,6 +139,7 @@ impl Obj {
         if let Some((c, two)) = self.linking.take() {
             let mut l = programs::linked(&c, two, self.id());
             l.colours = self.linked.borrow().colours.clone();
+            l.second = self.linked.borrow().second;
             *self.linked.borrow_mut() = Rc::new(l);
         }
         self.linked.borrow().clone()
@@ -178,8 +183,8 @@ struct State {
     plain_array: Rc<Obj>,
     feedback: Held,
     plain_feedback: Rc<Obj>,
-    /// Whether feedback is recorded, and whether that pauses.
-    recording: (bool, bool),
+    /// The transform feedbacks that have begun and not ended.
+    recorders: Vec<Rc<Obj>>,
     active: usize,
     units: Vec<[Held; 4]>,
     samplers: Vec<Held>,
@@ -295,6 +300,7 @@ fn new_obj(age: u32, thing: Thing, name: usize, gone: &Rc<RefCell<Vec<(Thing, us
         places: RefCell::default(),
         attributes: RefCell::default(),
         texture: RefCell::default(),
+        feedback: RefCell::default(),
         gone: gone.clone(),
     })
 }
@@ -313,7 +319,7 @@ impl State {
             plain_array: new_obj(age, Thing::VertexArray, array as usize, gone),
             feedback: None,
             plain_feedback: new_obj(age, Thing::TransformFeedback, 0, gone),
-            recording: (false, false),
+            recorders: Vec::new(),
             active: 0,
             units: vec![Default::default(); units],
             samplers: vec![None; units],
@@ -339,6 +345,12 @@ impl State {
     }
     fn feedback(&self) -> Rc<Obj> {
         self.feedback.as_ref().map_or_else(|| self.plain_feedback.clone(), |h| h.1.clone())
+    }
+    /// Whether feedback is recorded, and whether that pauses.
+    fn recording(&self) -> (bool, bool) {
+        let f = self.feedback();
+        let r = f.feedback.borrow();
+        (r.active, r.paused)
     }
     fn buffer(&self, target: u32) -> Held {
         if target == ELEMENTS {
@@ -531,7 +543,7 @@ impl Gl {
     /// Runs `f` with settings that let everything be written.
     fn open(&self, f: impl FnOnce(&Context)) {
         let g = self.g();
-        let (color, depth) = (g.get_b(0x0C23), g.get_b(0x0B72)[0]);
+        let masks = g.masks();
         let (front, back) = (g.get_i(0x0B98)[0], g.get_i(0x8CA5)[0]);
         let caps = [0x0C11, 0x8C89].map(|c| (c, g.IsEnabled(c) != 0));
         for (c, _) in caps.iter().filter(|c| c.1) {
@@ -541,8 +553,7 @@ impl Gl {
         g.DepthMask(1);
         g.StencilMask(u32::MAX);
         f(&g);
-        g.ColorMask(color[0] as u8, color[1] as u8, color[2] as u8, color[3] as u8);
-        g.DepthMask(depth as u8);
+        g.set_masks(masks);
         g.StencilMaskSeparate(0x0404, front as u32);
         g.StencilMaskSeparate(0x0405, back as u32);
         for (c, _) in caps.iter().filter(|c| c.1) {
@@ -998,7 +1009,7 @@ fn delete(vm: &mut Vm, g: &Gl, a: &[Value], t: Thing) -> R {
     {
         let mut s = g.st.borrow_mut();
         if t == Thing::TransformFeedback {
-            check(!(is(&s.feedback, &o) && s.recording.0), BAD_OPERATION)?;
+            check(!o.feedback.borrow().active, BAD_OPERATION)?;
         }
         o.marked.set(true);
         match t {

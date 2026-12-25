@@ -18,6 +18,11 @@ pub(super) struct Linked {
     pub blocks: RefCell<Vec<(u32, u32)>>,
     /// The colours that come out, with their kinds of number.
     pub colours: Vec<(u32, B)>,
+    /// Whether there are second colours to blend with.
+    pub second: bool,
+    /// Whether what transform feedback records goes to one buffer, and the
+    /// bytes that each of its variables takes.
+    pub recorded: (bool, Vec<u64>),
     /// Where the number of the drawing in a list goes, or -1.
     draw_id: i32,
 }
@@ -47,8 +52,10 @@ fn shape(kind: u32) -> (usize, usize, u8) {
 
 /// The kind of numbers that the current value of an attribute has.
 pub(super) fn attribute_sort(g: &Gl, i: u32) -> u8 {
-    let a = g.st.borrow().plain_array.part(0x1_0000 + i);
-    a.map_or(0, |h| h.1.target.get() as u8)
+    attribute_sort_of(&g.st.borrow(), i)
+}
+pub(super) fn attribute_sort_of(s: &State, i: u32) -> u8 {
+    s.plain_array.part(0x1_0000 + i).map_or(0, |h| h.1.target.get() as u8)
 }
 fn set_attribute_sort(g: &Gl, i: u32, sort: u8) {
     // Kept with the plain vertex array, though it is the same for all.
@@ -79,7 +86,6 @@ const SHADER_EXTENSIONS: &[(&str, &str)] = &[
     ("GL_OES_shader_multisample_interpolation", "OES_shader_multisample_interpolation"),
     ("GL_EXT_conservative_depth", "EXT_conservative_depth"),
     ("GL_OVR_multiview2", "OVR_multiview2"),
-    ("GL_OVR_multiview", "OVR_multiview2"),
 ];
 
 /// The limits of the driver that shaders can see.
@@ -104,6 +110,7 @@ pub(super) fn limits(c: &Context, two: bool) -> glsl::Limits {
         both: when("EXT_clip_cull_distance", 0x82FA),
         dual: if c.has("EXT_blend_func_extended") { one(0x88FC) } else { 0 },
         samples: one(0x8D57),
+        views: when("GL_OVR_multiview2", 0x9631).max(when("OVR_multiview2", 0x9631)),
     }
 }
 /// Which extensions a version of the language can have at all.
@@ -140,13 +147,13 @@ fn link(g: &Gl, p: &Rc<Obj>) {
     let c = g.g();
     let shader = |kind: u32| p.part(kind).and_then(|h| h.1.shader.borrow().clone());
     let made = match (shader(0x8B31), shader(0x8B30)) {
-        (Some(v), Some(f)) => glsl::link(&v, &f, &g.shader_limits, &p.places.borrow()).map(|_| f.colours.clone()),
+        (Some(v), Some(f)) => glsl::link(&v, &f, &g.shader_limits, &p.places.borrow()).map(|_| (f.colours.clone(), f.second)),
         _ => Err("Both shaders have to be attached and compiled.".into()),
     };
     *p.linking.borrow_mut() = None;
     *p.log.borrow_mut() = made.as_ref().err().cloned();
-    let colours = made.unwrap_or_default();
-    *p.linked.borrow_mut() = Rc::new(Linked { colours, draw_id: -1, ..Linked::default() });
+    let (colours, second) = made.unwrap_or_default();
+    *p.linked.borrow_mut() = Rc::new(Linked { colours, second, draw_id: -1, ..Linked::default() });
     if p.log.borrow().is_some() {
         return;
     }
@@ -185,6 +192,13 @@ pub(super) fn linked(c: &Context, two: bool, id: u32) -> Linked {
         }
         l.samplers = RefCell::new(samplers);
         if two {
+            let count = c.program(id, 0x8C83).max(0) as u32;
+            let bytes = |i: u32| {
+                let (_, size, kind) = c.active(2, id, i);
+                let (columns, rows, _) = shape(kind);
+                (columns * rows * 4) as u64 * size.max(1) as u64
+            };
+            l.recorded = (c.program(id, 0x8C7F) == 0x8C8C, (0..count).map(bytes).collect());
             let n = c.program(id, 0x8A36).max(0) as u32;
             l.blocks = RefCell::new((0..n).map(|i| (c.block_info(id, i, 0x8A3F) as u32, c.block_info(id, i, 0x8A40) as u32)).collect());
         }
@@ -437,7 +451,10 @@ pub(super) const ONE: &[M] = &[
             0x8B80 => Value::Bool(s.marked.get()),
             0x8B81 => Value::Bool(v != 0),
             0x8B4F => s.target.get().out(),
-            _ => return Err(BAD_ENUM),
+            _ => {
+                g.g().GetError();
+                return Err(BAD_ENUM);
+            },
         })
     }),
     f!("getShaderInfoLog", 1, Value::Null, |vm, g, a| {
@@ -482,7 +499,7 @@ pub(super) const ONE: &[M] = &[
         let p = program(vm, g, a, 0)?;
         {
             let s = g.st.borrow();
-            check(!(s.recording.0 && is(&s.program, &p)), BAD_OPERATION)?;
+            check(!s.recorders.iter().any(|r| is(&r.feedback.borrow().program, &p)), BAD_OPERATION)?;
         }
         link(g, &p);
         Ok(())
@@ -499,7 +516,7 @@ pub(super) const ONE: &[M] = &[
             check(p.alive(), BAD_VALUE)?;
             check(p.linked().fine, BAD_OPERATION)?;
         }
-        check(g.st.borrow().recording != (true, false), BAD_OPERATION)?;
+        check(g.st.borrow().recording() != (true, false), BAD_OPERATION)?;
         g.g().UseProgram(id_of(&h));
         if let Some((_, p)) = &h {
             p.users.set(p.users.get() + 1);
@@ -530,7 +547,10 @@ pub(super) const ONE: &[M] = &[
             0x8B89 => v.out(),
             0x8B86 => (v - (p.linked().draw_id >= 0) as i32).out(),
             0x8C7F | 0x8C83 | 0x8A36 if g.two => v.out(),
-            _ => return Err(BAD_ENUM),
+            _ => {
+                g.g().GetError();
+                return Err(BAD_ENUM);
+            },
         })
     }),
     f!("getProgramInfoLog", 1, Value::Null, |vm, g, a| {
@@ -591,7 +611,7 @@ pub(super) const TWO: &[M] = &[
     f!("getFragDataLocation", 2, Value::Num(-1.0), |vm, g, a| {
         let (p, name) = (program(vm, g, a, 0)?, name_arg(vm, g, a, 1)?);
         check(p.linked().fine, BAD_OPERATION)?;
-        Ok(g.g().fragment_output(p.id(), &inner_name(&name)))
+        Ok(if reserved(&name) { -1 } else { g.g().fragment_output(p.id(), &inner_name(&name)) })
     }),
     f!("uniform1ui", 2, |vm, g, a| uniform_u(vm, g, a, 1)),
     f!("uniform2ui", 3, |vm, g, a| uniform_u(vm, g, a, 2)),
@@ -690,7 +710,7 @@ pub(super) const TWO: &[M] = &[
     f!("bindTransformFeedback", 2, |vm, g, a| {
         let (t, h) = (e(vm, a, 0)?, obj(vm, g, a, 1, Thing::TransformFeedback)?);
         check(t == 0x8E22, BAD_ENUM)?;
-        check(g.st.borrow().recording != (true, false), BAD_OPERATION)?;
+        check(g.st.borrow().recording() != (true, false), BAD_OPERATION)?;
         if let Some((_, o)) = &h {
             o.target.set(t);
         }
@@ -702,31 +722,69 @@ pub(super) const TWO: &[M] = &[
         let mode = e(vm, a, 0)?;
         check(matches!(mode, 0 | 1 | 4), BAD_ENUM)?;
         let mut s = g.st.borrow_mut();
-        check(!s.recording.0 && s.program.is_some(), BAD_OPERATION)?;
-        let c = g.g();
-        c.BeginTransformFeedback(mode);
-        s.recording = (c.get_b(0x8E24)[0], false);
+        let f = s.feedback();
+        check(!f.feedback.borrow().active, BAD_OPERATION)?;
+        let Some(p) = s.program.clone() else { return Err(BAD_OPERATION) };
+        let linked = p.1.linked();
+        let (one, bytes) = &linked.recorded;
+        check(!bytes.is_empty(), BAD_OPERATION)?;
+        let strides = if *one { vec![bytes.iter().sum()] } else { bytes.clone() };
+        // Every variable needs a buffer of its own, which must be large enough.
+        let (mut room, mut used) = (u64::MAX, Vec::new());
+        for (i, stride) in strides.iter().enumerate() {
+            let Some((_, b)) = f.part(i as u32) else { return Err(BAD_OPERATION) };
+            check(!used.iter().any(|u| Rc::ptr_eq(u, &b)), BAD_OPERATION)?;
+            let (at, size) = f.feedback.borrow().ranges.iter().find(|r| r.0 == i as u32).map_or((0, 0), |r| (r.1, r.2));
+            let rest = (b.size.get() as i64 - at).max(0);
+            room = room.min(if size > 0 { size.min(rest) } else { rest } as u64 / stride);
+            used.push(b);
+        }
+        let all = f.parts.borrow();
+        let twice = all.iter().any(|x| all.iter().any(|y| x.0 != y.0 && Rc::ptr_eq(&x.1 .1, &y.1 .1) && used.iter().any(|u| Rc::ptr_eq(u, &x.1 .1))));
+        drop(all);
+        check(!twice, BAD_OPERATION)?;
+        g.g().BeginTransformFeedback(mode);
+        {
+            let mut r = f.feedback.borrow_mut();
+            (r.active, r.paused, r.mode, r.room, r.program, r.used) = (true, false, mode, room, Some(p), strides.len());
+        }
+        s.recorders.push(f);
         Ok(())
     }),
     f!("endTransformFeedback", 0, |_, g, _| {
         let mut s = g.st.borrow_mut();
-        check(s.recording.0, BAD_OPERATION)?;
-        s.recording = (false, false);
-        g.g().EndTransformFeedback();
+        let f = s.feedback();
+        check(f.feedback.borrow().active, BAD_OPERATION)?;
+        s.recorders.retain(|r| !Rc::ptr_eq(r, &f));
+        let mut r = f.feedback.borrow_mut();
+        let c = g.g();
+        if r.paused {
+            // Drivers can keep the program for ever if another one is used.
+            c.UseProgram(id_of(&r.program));
+            c.ResumeTransformFeedback();
+            c.EndTransformFeedback();
+            c.UseProgram(id_of(&s.program));
+        } else {
+            c.EndTransformFeedback();
+        }
+        (r.active, r.paused, r.program) = (false, false, None);
         Ok(())
     }),
     f!("pauseTransformFeedback", 0, |_, g, _| {
-        let mut s = g.st.borrow_mut();
-        check(s.recording == (true, false), BAD_OPERATION)?;
-        s.recording.1 = true;
+        let s = g.st.borrow();
+        check(s.recording() == (true, false), BAD_OPERATION)?;
+        s.feedback().feedback.borrow_mut().paused = true;
         g.g().PauseTransformFeedback();
         Ok(())
     }),
     f!("resumeTransformFeedback", 0, |_, g, _| {
-        let c = g.g();
-        check(g.st.borrow().recording == (true, true), BAD_OPERATION)?;
-        c.ResumeTransformFeedback();
-        g.st.borrow_mut().recording.1 = c.get_b(0x8E23)[0];
+        let s = g.st.borrow();
+        check(s.recording() == (true, true), BAD_OPERATION)?;
+        let f = s.feedback();
+        let mut r = f.feedback.borrow_mut();
+        check(r.program.as_ref().is_some_and(|p| is(&s.program, &p.1)), BAD_OPERATION)?;
+        g.g().ResumeTransformFeedback();
+        r.paused = false;
         Ok(())
     }),
 ];

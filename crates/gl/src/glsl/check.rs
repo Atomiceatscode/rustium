@@ -129,6 +129,8 @@ struct Check<'a> {
     invariant_all: bool,
     unnamed: u32,
     ids: u32,
+    /// Where the expression begins that a field is asked of.
+    begun: usize,
     /// Sizes that built-in arrays were given or need at least.
     distances: [u32; 2],
     colours: Vec<(String, Type, Option<u32>, u32)>,
@@ -172,6 +174,7 @@ pub fn check(text: Text, o: &Options) -> Res<Shader> {
         invariant_all: text.all_invariant,
         unnamed: 0,
         ids: 0,
+        begun: 0,
         distances: [0; 2],
         colours: Vec::new(),
     };
@@ -379,12 +382,11 @@ impl Check<'_> {
                 }
                 "index" if self.on("GL_EXT_blend_func_extended") => q.index = Some(number(self)?),
                 "num_views" if self.on("GL_OVR_multiview2") || self.on("GL_OVR_multiview") => q.views = Some(number(self)?),
-                "shared" => q.block = Some(0),
-                "packed" => q.block = Some(1),
+                "shared" | "packed" => return self.wrong(&w.t, "Only std140 layout is allowed in WebGL"),
                 "std140" => q.block = Some(2),
                 "row_major" => q.rows_first = Some(true),
                 "column_major" => q.rows_first = Some(false),
-                "depth_any" | "depth_greater" | "depth_less" | "depth_unchanged" if self.on("GL_EXT_conservative_depth") => q.depth = Some(w.t.clone()),
+                "depth_any" | "depth_greater" | "depth_less" if self.on("GL_EXT_conservative_depth") => q.depth = Some(w.t.clone()),
                 _ => return self.wrong(&w.t, "invalid layout qualifier"),
             }
             if !self.skip(",") {
@@ -612,7 +614,7 @@ impl Check<'_> {
             }
             Q::In if q.views.is_some() && self.o.vertex => {
                 let n = q.views.unwrap_or(1);
-                if self.s.views.is_some_and(|v| v != n) || n == 0 || n > 4 {
+                if self.s.views.is_some_and(|v| v != n) || n == 0 || n as i32 > self.o.limits.views {
                     return self.wrong("num_views", "invalid number of views");
                 }
                 self.s.views = Some(n);
@@ -624,7 +626,7 @@ impl Check<'_> {
     fn block_usual(&self) -> (u8, bool) {
         match self.scopes[0].get(" block") {
             Some(Sym::Var(v)) => (v.at as u8, v.looping),
-            _ => (0, false),
+            _ => (2, false),
         }
     }
     fn set_block_usual(&mut self, (at, looping): (u8, bool)) {
@@ -1371,6 +1373,10 @@ impl Check<'_> {
         if label {
             return self.wrong("}", "no statement between the last label and the end of the switch statement");
         }
+        // Drivers want more than an empty statement after the last label.
+        if any {
+            self.put("break;");
+        }
         self.switches -= 1;
         self.close();
         self.depth -= 1;
@@ -1601,7 +1607,7 @@ impl Check<'_> {
                     if !b.ty.same(&c.ty) {
                         return fail(line, "?:", "mismatching ternary operator operand types");
                     }
-                    if b.ty.base == B::Void || b.ty.has_sampler() || b.ty.array.is_some() || !self.three && b.ty.base == B::Struct {
+                    if b.ty.base == B::Void || b.ty.has_sampler() || b.ty.has_array() || !self.three && b.ty.base == B::Struct {
                         return fail(line, "?:", "ternary operator is not allowed for this type");
                     }
                     let mut r = E::of(b.ty.clone(), &[&a, &b, &c]);
@@ -1772,8 +1778,14 @@ impl Check<'_> {
         self.postfix()
     }
     fn postfix(&mut self) -> Res<E> {
+        let begun = self.out.len();
         let mut e = self.primary()?;
         loop {
+            // A block is only good for its parts.
+            let block = |t: &Type| t.base == B::Struct && t.parts.as_ref().is_some_and(|p| self.s.blocks.iter().any(|b| b.name == p.name));
+            if e.kind == Kind::Block && block(&e.ty) && !self.is(if e.ty.array.is_some() { "[" } else { "." }) && !self.is(".") {
+                return self.unexpected("a part of the interface block");
+            }
             let t = self.peek().clone();
             if self.is("[") {
                 self.next();
@@ -1783,6 +1795,7 @@ impl Check<'_> {
                 e = self.indexed(e, &i, t.line)?;
             } else if self.is(".") {
                 self.next();
+                self.begun = begun;
                 e = self.field(e)?;
             } else if self.is("++") || self.is("--") {
                 self.next();
@@ -1851,7 +1864,13 @@ impl Check<'_> {
             }
             self.need_skip("(")?;
             self.need_skip(")")?;
-            self.put(".length()");
+            // Drivers forget what the expression does.
+            if e.stuck.is_some() && e.kind == Kind::Local {
+                self.out.insert_str(self.begun, "( ");
+                self.put(&format!(", {} )", e.ty.array.unwrap_or(0)));
+            } else {
+                self.put(".length()");
+            }
             return Ok(E::known(Type::vector(B::Int, 1), vec![e.ty.array.unwrap_or(0) as f64]));
         }
         if let Some(p) = &e.ty.parts {
@@ -1912,7 +1931,7 @@ impl Check<'_> {
                 let Some(v) = v else { return self.wrong(&t.t, "syntax error") };
                 // Numbers that are too large are infinite, which nobody can write.
                 let v32 = v as f32;
-                self.put(&if v32.is_finite() { format!("{:?}", v32) } else { "3.4028235e38".into() });
+                self.put(&if v32.is_finite() { format!("{:?}", v32) } else if self.three { "uintBitsToFloat(0x7F800000u)".into() } else { "3.4028235e38".into() });
                 Ok(E::known(Type::vector(B::Float, 1), vec![v32 as f64]))
             }
             K::P if t.is("(") => {
@@ -1980,7 +1999,7 @@ impl Check<'_> {
     fn own(&mut self, n: &str) -> Res<E> {
         let l = self.o.limits;
         let (one, three, vertex) = (!self.three, self.three, self.o.vertex);
-        let buffers = self.on("GL_EXT_draw_buffers");
+        let buffers = self.on("GL_EXT_draw_buffers") || (self.o.extensions)(false).contains(&"GL_EXT_draw_buffers");
         let number = match n {
             "gl_MaxVertexAttribs" => l.attributes,
             "gl_MaxVertexUniformVectors" => l.vertex_uniforms,
@@ -2278,6 +2297,14 @@ impl Check<'_> {
         if self.s.own.contains(&"gl_DrawID") {
             head += "uniform highp int webgl_DrawID;\n";
         }
+        if self.three && self.o.vertex {
+            // Transform feedback may record what is never written.
+            let outs: Vec<_> = self.s.outer.iter().filter(|o| o.storage == Storage::Out).map(|o| (o.name.clone(), o.ty.clone())).collect();
+            for (n, ty) in outs {
+                let zero = self.zero_later(&format!("_u{n}"), &ty);
+                self.early.insert_str(0, &zero);
+            }
+        }
         let body = if self.out.contains("__") { without_doubles(&self.out) } else { self.out };
         self.early = if self.early.contains("__") { without_doubles(&self.early) } else { self.early };
         self.s.text = format!("{head}{}\nvoid main() {{ {}_umain(); }}\n", body, self.early);
@@ -2328,11 +2355,12 @@ impl Check<'_> {
             if self.s.own.iter().any(|o| matches!(*o, "gl_FragColor" | "gl_FragData")) {
                 self.s.colours = (0..all).map(|i| (i, B::Float)).collect();
             }
+            self.s.second = self.s.own.iter().any(|o| matches!(*o, "gl_SecondaryFragColorEXT" | "gl_SecondaryFragDataEXT"));
             return Ok(());
         }
         let mut taken: HashSet<(u32, u32)> = HashSet::new();
         for (n, ty, at, index) in &self.colours {
-            if at.is_none() && self.colours.len() > 1 && !self.on("GL_EXT_blend_func_extended") {
+            if at.is_none() && self.colours.len() > 1 {
                 return fail(self.line, n, "must explicitly specify all locations when using multiple fragment outputs");
             }
             let from = at.unwrap_or(0);
@@ -2344,6 +2372,7 @@ impl Check<'_> {
                 if at.is_some() && !taken.insert((from + i, *index)) {
                     return fail(self.line, n, "conflicting output locations");
                 }
+                self.s.second |= *index > 0;
                 if *index == 0 {
                     self.s.colours.push((from + i, ty.base));
                 }

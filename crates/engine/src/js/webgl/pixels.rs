@@ -67,6 +67,12 @@ pub(super) fn fits(kind: u32, view: Option<ElemType>) -> bool {
 }
 
 impl Store {
+    /// Whether what is skipped and taken stays within a row, and a layer if
+    /// there are any.
+    pub fn fits(&self, w: i32, h: i32, deep: bool) -> bool {
+        let within = |skip: i32, n: i32, all: i32| skip as i64 + n as i64 <= if all > 0 { all } else { n } as i64;
+        within(self.skip[0], w, self.row) && (!deep || within(self.skip[1], h, self.rows))
+    }
     /// The bytes from one row to the next, and from one layer to the next.
     pub fn strides(&self, w: i32, h: i32, pixel: usize) -> (u64, u64) {
         let row = if self.row > 0 { self.row } else { w } as u64 * pixel as u64;

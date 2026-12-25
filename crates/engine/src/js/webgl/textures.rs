@@ -26,6 +26,8 @@ pub(super) struct Level {
     d: i32,
     inner: u32,
     kind: u32,
+    /// Of renderbuffers with several for each pixel.
+    samples: i32,
 }
 
 /// What is known about a texture, sampler or framebuffer.
@@ -38,9 +40,11 @@ pub(super) struct Info {
     settings: HashMap<u32, i32>,
     /// For framebuffers: where, which level, and which face or layer.
     attached: Vec<(u32, i32, u32)>,
+    /// And how many layers, for those that several views are drawn to.
+    views: Vec<(u32, i32)>,
 }
 impl Info {
-    fn setting(&self, name: u32) -> i32 {
+    pub fn setting(&self, name: u32) -> i32 {
         self.settings.get(&name).copied().unwrap_or(match name {
             0x2801 => 0x2702,
             0x2800 => 0x2601,
@@ -55,13 +59,72 @@ impl Info {
     pub fn level_at(&self, at: u32) -> i32 {
         self.attached.iter().find(|a| a.0 == at).map_or(0, |a| a.1)
     }
-    pub fn reads_level(&self, i: i32) -> bool {
+    pub fn reads_level(&self, i: i32, min: Option<i32>, target: u32) -> bool {
+        let base = self.base();
+        if self.frozen == 0 && base > self.setting(0x813D) {
+            return false;
+        }
+        if min.unwrap_or(self.setting(0x2801)) < 0x2700 {
+            return i == base;
+        }
+        // Textures without all of their levels are read as black.
+        let top = if self.frozen > 0 { self.frozen - 1 } else { self.top(target) };
+        i >= base && i <= top.min(self.setting(0x813D).max(base)) && (self.frozen > 0 || self.has_part(top, target))
+    }
+    /// The first level that is read.
+    fn base(&self) -> i32 {
         let base = self.setting(0x813C);
-        i == base || i > base && i <= self.setting(0x813D) && self.setting(0x2801) >= 0x2700
+        if self.frozen > 0 { base.clamp(0, self.frozen - 1) } else { base }
+    }
+    /// Whether a level belongs to what is read, with all others there as well.
+    fn has_part(&self, level: i32, target: u32) -> bool {
+        let base = self.base();
+        if self.frozen > 0 {
+            return true;
+        }
+        if base > self.setting(0x813D) {
+            return false;
+        }
+        let Some(first) = self.levels.get(&(0, base)) else { return false };
+        let (deep, top) = (target == 0x806F, self.top(target));
+        let half = |n: i32, k: i32| (n >> (k - base)).max(1);
+        let right = |k: i32| {
+            (0..if target == 0x8513 { 6 } else { 1 }).all(|face| {
+                let size = (half(first.w, k), half(first.h, k), if deep { half(first.d, k) } else { first.d });
+                self.levels.get(&(face, k)).is_some_and(|l| (l.w, l.h, l.d) == size && l.inner == first.inner)
+            })
+        };
+        level == base && (target != 0x8513 || right(base)) || level > base && level <= top && (base..=top).all(right)
+    }
+    /// The last level that mipmaps have.
+    fn top(&self, target: u32) -> i32 {
+        let base = self.base();
+        let Some(first) = self.levels.get(&(0, base)) else { return base };
+        let size = first.w.max(first.h).max(if target == 0x806F { first.d } else { 1 }).max(1);
+        (base + 31 - size.leading_zeros() as i32).min(self.setting(0x813D))
+    }
+    /// Whether a type of sampler can read this: floats, whole numbers, or
+    /// comparisons with depths.
+    pub fn suits(&self, kind: u32, sampler: Option<&Obj>) -> bool {
+        let Some(l) = self.levels.get(&(0, self.base())) else { return true };
+        let compares = match sampler {
+            Some(s) => s.texture.borrow().setting(0x884C),
+            None => self.setting(0x884C),
+        } == 0x884E;
+        let stencil = has_stencil(l.inner) && self.setting(0x90EA) == 0x1901;
+        let depth = has_depth(l.inner) && !stencil;
+        let (whole, sort) = plain_format(l.inner);
+        let whole = matches!(whole, 0x8D94 | 0x8228 | 0x8D98 | 0x8D99);
+        match kind {
+            0x8B62 | 0x8DC4 | 0x8DC5 => depth && compares,
+            0x8DCA..=0x8DCF => whole && sort == 0x1404,
+            0x8DD2..=0x8DD7 => stencil || whole && sort == 0x1405,
+            _ => !whole && !stencil && !(depth && compares),
+        }
     }
     /// Whether it can be read by the rules that the driver does not have.
     pub fn complete(&self, g: &Gl, sampler: Option<&Obj>) -> bool {
-        let Some(l) = self.levels.get(&(0, self.setting(0x813C))) else { return true };
+        let Some(l) = self.levels.get(&(0, self.base())) else { return true };
         let given = sampler.map(|s| s.texture.borrow());
         let of = |n: u32| given.as_ref().map_or_else(|| self.setting(n), |s| s.setting(n));
         let min = of(0x2801);
@@ -70,12 +133,39 @@ impl Info {
             return false;
         }
         let smooth = !matches!(min, 0x2600 | 0x2700) || of(0x2800) != 0x2600;
+        if g.two && smooth {
+            let whole = matches!(plain_format(l.inner).0, 0x8D94 | 0x8228 | 0x8D98 | 0x8D99);
+            let stencil = has_stencil(l.inner) && self.setting(0x90EA) == 0x1901;
+            if whole || stencil || has_depth(l.inner) && of(0x884C) != 0x884E {
+                return false;
+            }
+        }
         let float = match l.kind {
             FLOAT => !matches!(l.inner, 0x8C3A | 0x8C3D | 0x881A | 0x881B | 0x822D | 0x822F | 0x8051 | 0x8058) && !g.on("OES_texture_float_linear"),
             0x8D61 => !g.on("OES_texture_half_float_linear"),
             _ => false,
         };
         !(smooth && float)
+    }
+}
+
+fn has_depth(inner: u32) -> bool {
+    matches!(inner, 0x1902 | 0x81A5..=0x81A7 | 0x8CAC | 0x84F9 | 0x88F0 | 0x8CAD)
+}
+fn has_stencil(inner: u32) -> bool {
+    matches!(inner, 0x84F9 | 0x88F0 | 0x8CAD | 0x8D48)
+}
+/// Whether WebGL 2 can draw colours of a format.
+fn drawable(g: &Gl, inner: u32) -> bool {
+    match inner {
+        0x1907 | 0x1908 | 0x8229 | 0x822B | 0x8051 | 0x8058 | 0x8D62 | 0x8056 | 0x8057 | 0x8059 | 0x906F | 0x8C43 => true,
+        0x8231..=0x823C | 0x8D70 | 0x8D76 | 0x8D7C | 0x8D82 | 0x8D88 | 0x8D8E => true,
+        0x822D | 0x822F | 0x881A => g.on("EXT_color_buffer_float") || g.on("EXT_color_buffer_half_float"),
+        0x822E | 0x8230 | 0x8814 | 0x8C3A => g.on("EXT_color_buffer_float"),
+        0x8F94 | 0x8F95 | 0x8F97 => g.on("EXT_render_snorm"),
+        0x822A | 0x822C | 0x805B => g.on("EXT_texture_norm16"),
+        0x8F98 | 0x8F99 | 0x8F9B => g.on("EXT_texture_norm16") && g.on("EXT_render_snorm"),
+        _ => false,
     }
 }
 
@@ -212,10 +302,15 @@ fn sized(g: &Gl, inner: u32, format: u32, kind: u32) -> (u32, u32, u32) {
 fn foreign(g: &Gl, inner: u32) -> bool {
     match inner {
         0x822A | 0x822C | 0x8054 | 0x805B | 0x8F98..=0x8F9B => !g.on("EXT_texture_norm16"),
+        0x1903 | 0x8227 | 0x8D94 | 0x8228 | 0x8D98 | 0x8D99 | 0x8C40 | 0x8C42 => true,
         0x8D48 | 0x80E1 | 0x93A1 | 0x8FBD | 0x8FBE | 0x1901 => true,
         0x83F0..=0x83F3 | 0x8C4C..=0x8C4F | 0x9270..=0x9279 | 0x93B0..=0x93DD | 0x8E8C..=0x8E8F | 0x8DBB..=0x8DBE | 0x8D64 => true,
         _ => false,
     }
+}
+
+fn foreign_picture(vm: &mut Vm) -> Fail {
+    Fail::Js(dom_error(vm, "SecurityError", "The image element contains cross-origin data, and may not be loaded."))
 }
 
 /// `glTex(context, sub, deep, target, level, inner, x, y, z, w, h, d, format,
@@ -239,7 +334,16 @@ pub(super) fn tex(vm: &mut Vm, g: &Gl, a: &[Value]) -> R {
         (s.flip && how != 4, s.premultiply)
     };
     let (i, face) = split(g, target, deep)?;
-    let t = bound(g, i)?;
+    let t = match bound(g, i) {
+        Err(e) if how == 2 => {
+            // Pictures of others are errors first of all.
+            return Err(match canvas::image_source(vm, source, false)? {
+                Some((_, false)) => foreign_picture(vm),
+                _ => e,
+            });
+        }
+        t => t?,
+    };
     if !g.two {
         check_one(g, format, kind)?;
         if !sub {
@@ -251,6 +355,11 @@ pub(super) fn tex(vm: &mut Vm, g: &Gl, a: &[Value]) -> R {
         if !sub && inner != format && matches!(inner, 0x1906..=0x190A) {
             return Err(BAD_OPERATION);
         }
+        // Formats without a size are for bytes only.
+        if !sub && matches!(inner, 0x1906..=0x190A) {
+            check(kind == 0x1401 || inner == 0x1907 && kind == 0x8363 || inner == 0x1908 && matches!(kind, 0x8033 | 0x8034), BAD_OPERATION)?;
+        }
+        check(how < 2 || format != 0x8D99 || kind != 0x8368, BAD_ENUM)?;
     }
     check(level >= 0, BAD_VALUE)?;
     if !g.two && matches!(format, 0x1902 | 0x84F9) {
@@ -269,8 +378,7 @@ pub(super) fn tex(vm: &mut Vm, g: &Gl, a: &[Value]) -> R {
         } else {
             let Some((b, clean)) = canvas::image_source(vm, source, false)? else { return Ok(()) };
             if !clean {
-                let e = dom_error(vm, "SecurityError", "The image element contains cross-origin data, and may not be loaded.");
-                return Err(Fail::Js(e));
+                return Err(foreign_picture(vm));
             }
             let b = canvas::in_pixels(vm, b, source);
             let l = if how == 4 && b.exact.is_none() || how == 2 && multiply { b.pixels.clone().into() } else { crate::fetcher::exact_pixels(&b) };
@@ -351,14 +459,41 @@ pub(super) fn tex(vm: &mut Vm, g: &Gl, a: &[Value]) -> R {
         let at = long(vm, a, 15)?;
         check(at >= 0, BAD_VALUE)?;
         check(!flip && !multiply, BAD_OPERATION)?;
+        if let Some((_, b)) = g.st.borrow().buffer(UNPACK) {
+            check(!buffers::also_recorded(g, &b), BAD_OPERATION)?;
+        }
         let (size, unpack) = {
             let s = g.st.borrow();
             (s.buffer(UNPACK).map_or(0, |b| b.1.size.get()), s.unpack)
         };
         let unpack = if deep { unpack } else { Store { rows: 0, skip: [unpack.skip[0], unpack.skip[1], 0], ..unpack } };
+        check(unpack.fits(w, h, deep), BAD_OPERATION)?;
         check(at as u64 + unpack.needed(w, h, d, pixel) <= size as u64, BAD_OPERATION)?;
         check(at as u64 % pixel_size(format, kind).map_or(1, |p| p.1) as u64 == 0, BAD_OPERATION)?;
-        trying(g, |c| send(c, Pixels::Buffer(at as usize)))
+        let (row, layer) = unpack.strides(w, h, pixel);
+        if w == 0 || h == 0 || d == 0 || row == w as u64 * pixel as u64 {
+            trying(g, |c| send(c, Pixels::Buffer(at as usize)))
+        } else {
+            // Drivers want room for the end of the last row, too.
+            let mut fine = true;
+            if !sub {
+                fine = trying(g, |c| g.writing_plainly(|| c.tex_image(target, level, inner_, w, h, deep.then_some(d), format_, kind_, Pixels::None)));
+            }
+            let put = |c: &Context, z0: i32, y0: i32, h: i32, d: i32, at: u64| {
+                if h > 0 && d > 0 {
+                    let part = Part { x, y: y + y0, z: z + z0, w, h, d };
+                    c.tex_sub_image(target, level, part, deep, format_, kind_, Pixels::Buffer(at as usize));
+                }
+            };
+            fine && trying(g, |c| {
+                let last = at as u64 + (d as u64 - 1) * layer;
+                put(c, 0, 0, h, d - 1, at as u64);
+                put(c, d - 1, 0, h - 1, 1, last);
+                store(c, true, &Store { align: 1, ..Store::default() });
+                put(c, d - 1, h - 1, 1, 1, last + unpack.start(w, h, pixel) + (h as u64 - 1) * row);
+                store(c, true, &g.st.borrow().unpack);
+            })
+        }
     } else if source.is_nullish() {
         check(!sub, BAD_VALUE)?;
         check(packer == 0, BAD_OPERATION)?;
@@ -376,7 +511,7 @@ pub(super) fn tex(vm: &mut Vm, g: &Gl, a: &[Value]) -> R {
         }
         fine
     } else {
-        check(packer == 0, BAD_OPERATION)?;
+        check(packer == 0 && !(deep && (flip || multiply)), BAD_OPERATION)?;
         let view = source.as_obj().and_then(|o| vm.elem_type(o));
         let float_depth = kind == 0x8DAD;
         check(!float_depth && fits(kind, view), BAD_OPERATION)?;
@@ -384,6 +519,7 @@ pub(super) fn tex(vm: &mut Vm, g: &Gl, a: &[Value]) -> R {
         let (o, r) = part_of_view(vm, source, start, 0).map_err(|_| BAD_OPERATION)?;
         let unpack = g.st.borrow().unpack;
         let unpack = if deep { unpack } else { Store { rows: 0, skip: [unpack.skip[0], unpack.skip[1], 0], ..unpack } };
+        check(!g.two || unpack.fits(w, h, deep), BAD_OPERATION)?;
         let need = unpack.needed(w, h, d, pixel);
         check(need <= r.len() as u64, BAD_OPERATION)?;
         let bytes = vm.bytes(o).and_then(|b| b.get(r)).unwrap_or_default();
@@ -400,7 +536,7 @@ pub(super) fn tex(vm: &mut Vm, g: &Gl, a: &[Value]) -> R {
         }
     };
     if fine && !sub {
-        t.texture.borrow_mut().levels.insert((face, level), Level { w, h, d, inner, kind });
+        t.texture.borrow_mut().levels.insert((face, level), Level { w, h, d, inner, kind, samples: 0 });
     }
     Ok(())
 }
@@ -463,13 +599,14 @@ pub(super) fn compressed_tex(vm: &mut Vm, g: &Gl, a: &[Value]) -> R {
         let (size, at) = (n(vm, a, 13)?, long(vm, a, 14)?);
         let Some((_, b)) = packer else { return Err(BAD_OPERATION) };
         check(size >= 0 && at >= 0, BAD_VALUE)?;
+        check(!buffers::also_recorded(g, &b), BAD_OPERATION)?;
         check(at as u64 + size as u64 <= b.size.get() as u64, BAD_OPERATION)?;
         trying(g, |c| send(c, size, Pixels::Buffer(at as usize)))
     } else {
         return Err(wrong(vm, 6, "ArrayBufferView"));
     };
     if fine && !sub {
-        t.texture.borrow_mut().levels.insert((face, level), Level { w, h, d, inner: format, kind: 0 });
+        t.texture.borrow_mut().levels.insert((face, level), Level { w, h, d, inner: format, kind: 0, samples: 0 });
     }
     Ok(())
 }
@@ -481,6 +618,9 @@ fn tex_storage(vm: &mut Vm, g: &Gl, a: &[Value], deep: bool) -> R {
     check((i > 1) == deep, BAD_ENUM)?;
     let t = bound(g, i)?;
     let packed = compressed(g, inner);
+    if packed && i == 2 {
+        check(matches!(inner, 0x8E8C..=0x8E8F), BAD_OPERATION)?;
+    }
     if in_blocks(inner) {
         check(w % 4 == 0 && h % 4 == 0, BAD_OPERATION)?;
     }
@@ -495,7 +635,7 @@ fn tex_storage(vm: &mut Vm, g: &Gl, a: &[Value], deep: bool) -> R {
     info.levels.clear();
     for l in 0..levels {
         let d = if i == 2 { (d >> l).max(1) } else { d };
-        let level = Level { w: (w >> l).max(1), h: (h >> l).max(1), d, inner, kind: if packed { 0 } else { k } };
+        let level = Level { w: (w >> l).max(1), h: (h >> l).max(1), d, inner, kind: if packed { 0 } else { k }, samples: 0 };
         for face in 0..if i == 1 { 6 } else { 1 } {
             info.levels.insert((face, l), level);
         }
@@ -523,9 +663,12 @@ fn read_level(g: &Gl) -> Option<Level> {
     match read {
         None => {
             let (w, h) = g.screen.borrow().size;
-            Some(Level { w, h, d: 1, inner: if g.alpha { 0x8058 } else { 0x8051 }, kind: 0x1401 })
+            Some(Level { w, h, d: 1, inner: if g.alpha { 0x8058 } else { 0x8051 }, kind: 0x1401, samples: 0 })
         }
         Some((_, f)) => {
+            if g.two {
+                return attached_level(g, &f, g.g().get_i(0x0C02)[0] as u32);
+            }
             let at = f.parts.borrow().iter().map(|p| p.0).filter(|k| (COLOR0..COLOR0 + 16).contains(k)).min()?;
             attached_level(g, &f, at)
         }
@@ -570,12 +713,16 @@ pub(super) fn takes_floats(g: &Gl) -> bool {
     let keys: Vec<u32> = f.parts.borrow().iter().map(|p| p.0).filter(|k| (COLOR0..COLOR0 + 16).contains(k)).collect();
     keys.into_iter().filter_map(|k| attached_level(g, &f, k)).any(|l| matches!(l.kind, FLOAT | 0x8D61 | 0x140B) || plain_format(l.inner).1 == FLOAT)
 }
-/// Whether a colour buffer that is drawn to has whole numbers.
-pub(super) fn has_whole_numbers(g: &Gl) -> bool {
-    let draw = g.st.borrow().draw.clone();
-    let Some((_, f)) = draw else { return false };
-    let keys: Vec<u32> = f.parts.borrow().iter().map(|p| p.0).filter(|k| (COLOR0..COLOR0 + 16).contains(k)).collect();
-    keys.into_iter().filter_map(|k| attached_level(g, &f, k)).any(|l| matches!(plain_format(l.inner).0, 0x8D94 | 0x8228 | 0x8D98 | 0x8D99))
+/// Whether several views are drawn to while time is measured.
+pub(super) fn timed_views(g: &Gl) -> bool {
+    let s = g.st.borrow();
+    s.draw.as_ref().is_some_and(|f| f.1.texture.borrow().views.iter().any(|v| v.1 > 1)) && s.queries.iter().any(|q| q.0 == 0x88BF)
+}
+/// Whether two places of framebuffers have the same picture.
+fn same_picture(a: &Obj, i: u32, b: &Obj, j: u32) -> bool {
+    let (Some(p), Some(q)) = (a.part(i), b.part(j)) else { return false };
+    let at = |f: &Obj, k: u32| f.texture.borrow().attached.iter().find(|x| x.0 == k).map(|x| (x.1, x.2));
+    Rc::ptr_eq(&p.1, &q.1) && at(a, i) == at(b, j)
 }
 pub(super) fn status(g: &Gl, target: u32) -> u32 {
     let h = if target == READ_FRAMEBUFFER { g.st.borrow().read.clone() } else { g.st.borrow().draw.clone() };
@@ -603,12 +750,7 @@ pub(super) fn status(g: &Gl, target: u32) -> u32 {
         if keys.iter().filter(|k| color(k)).filter_map(|k| attached_level(g, &f, *k)).any(no) {
             return 0x8CD6;
         }
-        let same = |k: &u32, j: &u32| {
-            let (Some(p), Some(q)) = (f.part(*k), f.part(*j)) else { return false };
-            let info = f.texture.borrow();
-            let at = |k: u32| info.attached.iter().find(|a| a.0 == k).map(|a| (a.1, a.2));
-            Rc::ptr_eq(&p.1, &q.1) && at(*k) == at(*j)
-        };
+        let same = |k: &u32, j: &u32| same_picture(&f, *k, &f, *j);
         if keys.iter().enumerate().any(|(i, k)| color(k) && keys[..i].iter().any(|j| color(j) && same(k, j))) {
             return 0x8CDD;
         }
@@ -616,7 +758,45 @@ pub(super) fn status(g: &Gl, target: u32) -> u32 {
         let s = g.g().CheckFramebufferStatus(target);
         return if s == 0x8CD5 && sizes.windows(2).any(|w| w[0] != w[1]) { 0x8CD9 } else { s };
     }
-    g.g().CheckFramebufferStatus(target)
+    let keys: Vec<u32> = f.parts.borrow().iter().map(|p| p.0).collect();
+    let mut sizes = Vec::new();
+    for (i, k) in keys.iter().enumerate() {
+        let Some(l) = attached_level(g, &f, *k) else { return 0x8CD6 };
+        let fine = match *k {
+            DEPTH => has_depth(l.inner),
+            STENCIL => has_stencil(l.inner),
+            _ => drawable(g, l.inner),
+        };
+        if !fine || l.w == 0 || l.h == 0 {
+            return 0x8CD6;
+        }
+        let level = f.texture.borrow().level_at(*k);
+        if f.part(*k).is_some_and(|p| p.1.thing == Thing::Texture && !p.1.texture.borrow().has_part(level, p.1.target.get())) {
+            return 0x8CD6;
+        }
+        sizes.push((l.w, l.h));
+        if *k >= COLOR0 && *k < COLOR0 + 32 && keys[..i].iter().any(|j| same_picture(&f, *k, &f, *j)) {
+            return 0x8CDD;
+        }
+    }
+    {
+        let info = f.texture.borrow();
+        let view = |k: u32| info.views.iter().find(|v| v.0 == k).map(|v| (v.1, info.attached.iter().find(|x| x.0 == k).map(|x| x.2)));
+        if keys.windows(2).any(|w| view(w[0]) != view(w[1])) {
+            return 0x9633;
+        }
+    }
+    let s = g.g().CheckFramebufferStatus(target);
+    if s != 0x8CD5 && s != 0x8CDD {
+        return s;
+    }
+    if sizes.windows(2).any(|w| w[0] != w[1]) {
+        return 0x8CD9;
+    }
+    if keys.contains(&DEPTH) && keys.contains(&STENCIL) && !same_picture(&f, DEPTH, &f, STENCIL) {
+        return 0x8CDD;
+    }
+    s
 }
 
 /// Copies from the framebuffer; what lies outside of it becomes zero.
@@ -665,6 +845,7 @@ fn copy(vm: &mut Vm, g: &Gl, a: &[Value], deep: bool) -> R {
     let Some(l) = l else { return Err(BAD_OPERATION) };
     check(status(g, READ_FRAMEBUFFER) == 0x8CD5, Fail::Gl(0x506))?;
     check(w >= 0 && h >= 0, BAD_VALUE)?;
+    check(!g.two || read_level(g).is_some(), BAD_OPERATION)?;
     check(loops(g, &t, level).is_none(), BAD_OPERATION)?;
     check(!is_compressed(l.inner) && !(!g.two && matches!(l.inner, 0x1902 | 0x84F9)), BAD_OPERATION)?;
     check(tx >= 0 && ty >= 0 && tz >= 0 && tx as i64 + w as i64 <= l.w as i64 && ty as i64 + h as i64 <= l.h as i64 && tz < l.d.max(1), BAD_VALUE)?;
@@ -688,7 +869,8 @@ fn copy(vm: &mut Vm, g: &Gl, a: &[Value], deep: bool) -> R {
     });
     Ok(())
 }
-/// Copies floats from the framebuffer to a format that the driver has no copy for.
+/// Copies from the framebuffer where the driver cannot: floats to some
+/// formats, and a picture of a texture to another of its own.
 fn by_hand(g: &Gl, target: u32, level: i32, inner: u32, at: Option<(i32, i32)>, [x, y, w, h]: [i32; 4]) -> bool {
     let from = read_level(g).map_or((0x1908, 0), |l| (l.inner, l.kind));
     // There is no alpha to take from a colour without one.
@@ -696,20 +878,23 @@ fn by_hand(g: &Gl, target: u32, level: i32, inner: u32, at: Option<(i32, i32)>, 
         g.fail(0x502);
         return false;
     }
-    let mut colours = vec![0u8; w as usize * h as usize * 16];
-    g.g().read_pixels(x, y, w, h, 0x1908, FLOAT, &mut colours);
-    let keep: &[usize] = match inner {
+    let float = from.1 == FLOAT || from.1 == 0x8D61;
+    let (sort, kind) = if float { (0, FLOAT) } else { plain_format(from.0) };
+    let whole = matches!(sort, 0x8D94 | 0x8228 | 0x8D98 | 0x8D99);
+    let size = if kind == 0x1401 { 1 } else { 4 };
+    let format = if g.two && !matches!(inner, 0x1906..=0x190A) { plain_format(inner).0 } else { inner };
+    let mut colours = vec![0u8; w as usize * h as usize * size * 4];
+    g.reading_plainly(|| g.g().read_pixels(x, y, w, h, if whole { 0x8D99 } else { 0x1908 }, kind, &mut colours));
+    let keep: &[usize] = match format {
         0x1906 => &[3],
-        0x1907 => &[0, 1, 2],
-        0x1909 => &[0],
         0x190A => &[0, 3],
-        _ => &[0, 1, 2, 3],
+        _ => &[0, 1, 2, 3][..channels(format).unwrap_or(4)],
     };
-    let some: Vec<u8> = colours.chunks_exact(16).flat_map(|c| keep.iter().flat_map(|i| c[i * 4..i * 4 + 4].iter().copied())).collect();
+    let some: Vec<u8> = colours.chunks_exact(size * 4).flat_map(|c| keep.iter().flat_map(|i| c[i * size..i * size + size].iter().copied())).collect();
     trying(g, |c| {
         g.writing_plainly(|| match at {
-            Some((x, y)) => c.tex_sub_image(target, level, Part { x, y, z: 0, w, h, d: 1 }, false, inner, FLOAT, Pixels::Bytes(&some)),
-            None => c.tex_image(target, level, inner, w, h, None, inner, FLOAT, Pixels::Bytes(&some)),
+            Some((x, y)) => c.tex_sub_image(target, level, Part { x, y, z: 0, w, h, d: 1 }, false, format, kind, Pixels::Bytes(&some)),
+            None => c.tex_image(target, level, inner, w, h, None, format, kind, Pixels::Bytes(&some)),
         })
     })
 }
@@ -717,6 +902,10 @@ fn by_hand(g: &Gl, target: u32, level: i32, inner: u32, at: Option<(i32, i32)>, 
 fn loops(g: &Gl, t: &Rc<Obj>, level: i32) -> Option<()> {
     let (_, f) = g.st.borrow().read.clone()?;
     let info = f.texture.borrow();
+    if g.two {
+        let at = g.g().get_i(0x0C02)[0] as u32;
+        return (f.part(at).is_some_and(|p| Rc::ptr_eq(&p.1, t)) && info.level_at(at) == level).then_some(());
+    }
     let same = f.parts.borrow().iter().any(|p| Rc::ptr_eq(&p.1 .1, t) && info.level_at(p.0) == level);
     same.then_some(())
 }
@@ -756,9 +945,6 @@ fn framebuffer(g: &Gl, target: u32) -> R<Held> {
 }
 fn check_place(g: &Gl, at: u32) -> R {
     let many = if g.two_or("WEBGL_draw_buffers") { g.g().get_i(0x8CDF)[0] as u32 } else { 1 };
-    if at >= COLOR0 + many && at < COLOR0 + 32 && g.two {
-        return Err(BAD_OPERATION);
-    }
     check((COLOR0..COLOR0 + many).contains(&at) || matches!(at, DEPTH | STENCIL | DEPTH_STENCIL), BAD_ENUM)
 }
 /// Notes what is attached, after the driver has accepted it.
@@ -768,6 +954,7 @@ fn attach(g: &Gl, f: &Obj, at: u32, h: Held, level: i32, face: u32) {
         f.set_part(*k, h.clone());
         let mut info = f.texture.borrow_mut();
         info.attached.retain(|x| x.0 != *k);
+        info.views.retain(|x| x.0 != *k);
         info.attached.push((*k, level, face));
     }
 }
@@ -800,9 +987,12 @@ fn attach_texture(vm: &mut Vm, g: &Gl, a: &[Value]) -> R {
         check((t.target.get() == TEXTURE_2D) == (kind == TEXTURE_2D) && t.target.get() != 0, BAD_OPERATION)?;
     }
     let Some((_, f)) = f else { return Err(BAD_OPERATION) };
-    if trying(g, |c| c.FramebufferTexture2D(target, at, kind, id_of(&h), level)) {
+    // Levels that a texture will never have are attached all the same.
+    let beyond = h.as_ref().is_some_and(|t| t.1.texture.borrow().frozen > 0 && level >= t.1.texture.borrow().frozen && level <= 31 - g.limits[0].max(1).leading_zeros() as i32);
+    let given = if beyond { 0 } else { id_of(&h) };
+    if trying(g, |c| c.FramebufferTexture2D(target, at, kind, given, if beyond { 0 } else { level })) {
         attach(g, &f, at, h, level, kind.saturating_sub(0x8515));
-        if at < COLOR0 {
+        if !(COLOR0..DEPTH).contains(&at) {
             reattach(g, &f, target);
         }
     }
@@ -871,11 +1061,12 @@ fn storage(vm: &mut Vm, g: &Gl, a: &[Value], several: bool) -> R {
         0x84F9 => 0x88F0,
         0x8C43 if g.on("EXT_sRGB") => format,
         0x8814 if g.on("WEBGL_color_buffer_float") => format,
-        0x881A | 0x881B if g.on("EXT_color_buffer_half_float") => format,
-        _ if g.two && !foreign(g, format) => format,
+        0x881A | 0x881B if !g.two && g.on("EXT_color_buffer_half_float") => format,
+        _ if g.two && (drawable(g, format) && !matches!(format, 0x1907 | 0x1908) || has_depth(format) && format != 0x1902) => format,
         _ => return Err(BAD_ENUM),
     };
     check(w >= 0 && h >= 0 && samples >= 0, BAD_VALUE)?;
+    check(samples == 0 || format != 0x84F9, BAD_OPERATION)?;
     let fine = trying(g, |c| {
         if several {
             c.RenderbufferStorageMultisample(target, samples, inner, w, h);
@@ -886,7 +1077,7 @@ fn storage(vm: &mut Vm, g: &Gl, a: &[Value], several: bool) -> R {
     if !fine {
         return Ok(());
     }
-    r.texture.borrow_mut().levels.insert((0, 0), Level { w, h, d: 1, inner: format, kind: 0 });
+    r.texture.borrow_mut().levels.insert((0, 0), Level { w, h, d: 1, inner: format, kind: 0, samples });
     if w == 0 || h == 0 {
         return Ok(());
     }
@@ -931,6 +1122,9 @@ fn read_pixels(vm: &mut Vm, g: &Gl, a: &[Value]) -> R {
     if g.st.borrow().read.is_none() && g.st.borrow().read_buffer == 0 {
         return Err(BAD_OPERATION);
     }
+    check(!g.two || read_level(g).is_some(), BAD_OPERATION)?;
+    check(!g.two || !matches!(format, 0x84F9 | 0x1909 | 0x190A | 0x1902) && !matches!(kind, 0x84FA | 0x8DAD), BAD_ENUM)?;
+    check(!g.two || g.st.borrow().pack.fits(w, h, false), BAD_OPERATION)?;
     g.before_read();
     let c = g.g();
     let Some((pixel, _)) = pixel_size(format, kind).filter(|_| kind != 0x8D61 || !g.two) else { return Err(BAD_ENUM) };
@@ -954,9 +1148,21 @@ fn read_pixels(vm: &mut Vm, g: &Gl, a: &[Value]) -> R {
         let at = long(vm, a, 6)?;
         let Some((_, b)) = packer else { return Err(BAD_OPERATION) };
         check(at >= 0, BAD_VALUE)?;
+        check(!buffers::also_recorded(g, &b), BAD_OPERATION)?;
         let need = g.st.borrow().pack.needed(w, h, 1, pixel);
         check(at as u64 + need <= b.size.get() as u64, BAD_OPERATION)?;
-        c.read_pixels_to_buffer(x, y, w, h, format, real, at as usize);
+        let pack = g.st.borrow().pack;
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        // Drivers want room for the end of the last row, too.
+        let last = pack.start(w, h, pixel) + (h as u64 - 1) * pack.strides(w, h, pixel).0;
+        if h > 1 {
+            c.read_pixels_to_buffer(x, y, w, h - 1, format, real, at as usize);
+        }
+        store(&c, false, &Store { align: 1, ..Store::default() });
+        c.read_pixels_to_buffer(x, y + h - 1, w, 1, format, real, at as usize + last as usize);
+        store(&c, false, &pack);
         return Ok(());
     }
     check(packer.is_none(), BAD_OPERATION)?;
@@ -983,20 +1189,38 @@ fn blit(vm: &mut Vm, g: &Gl, a: &[Value]) -> R {
     check(mask & !0x4500 == 0, BAD_VALUE)?;
     check(v.chunks(4).all(|r| r[2].checked_sub(r[0]).is_some_and(|d| d != i32::MIN) && r[3].checked_sub(r[1]).is_some_and(|d| d != i32::MIN)), BAD_VALUE)?;
     check(status(g, READ_FRAMEBUFFER) == 0x8CD5 && status(g, DRAW_FRAMEBUFFER) == 0x8CD5, Fail::Gl(0x506))?;
+    let drawn = known(g).1;
     {
         let s = g.st.borrow();
+        let views = |h: &Held| h.as_ref().and_then(|f| f.1.texture.borrow().views.iter().map(|v| v.1).max()).unwrap_or(0);
+        check(views(&s.read) < 2 && views(&s.draw) == 0, Fail::Gl(0x506))?;
         check(s.read.is_some() || s.draw.is_some(), BAD_OPERATION)?;
         if let (Some((_, r)), Some((_, d))) = (&s.read, &s.draw) {
-            let same = mask & 0x4000 != 0 && {
-                let (p, q) = (r.parts.borrow(), d.parts.borrow());
-                let color = |k: u32| (COLOR0..COLOR0 + 16).contains(&k);
-                p.iter().filter(|x| color(x.0)).any(|x| {
-                    let level = |f: &Obj, k: u32| f.texture.borrow().attached.iter().find(|a| a.0 == k).map(|a| (a.1, a.2));
-                    q.iter().any(|y| color(y.0) && Rc::ptr_eq(&x.1 .1, &y.1 .1) && level(r, x.0) == level(d, y.0))
-                })
-            };
+            let from = g.g().get_i(0x0C02)[0] as u32;
+            let same = mask & 0x4000 != 0 && drawn.iter().any(|(i, _)| same_picture(r, from, d, COLOR0 + i));
             check(!same, BAD_OPERATION)?;
+            for (bit, at) in [(0x0100, DEPTH), (0x0400, STENCIL)] {
+                check(mask & bit == 0 || !same_picture(r, at, d, at), BAD_OPERATION)?;
+            }
         }
+        // What is written has to come from somewhere.
+        let has = |h: &Held, at: u32, own: bool| h.as_ref().map_or(own, |f| f.1.part(at).is_some());
+        for (bit, at, own) in [(0x0100, DEPTH, g.depth), (0x0400, STENCIL, g.stencil)] {
+            check(mask & bit == 0 || has(&s.read, at, own) || !has(&s.draw, at, own), BAD_OPERATION)?;
+        }
+        let samples = |f: &Obj| f.parts.borrow().iter().filter_map(|p| p.1 .1.texture.borrow().levels.get(&(0, 0)).map(|l| l.samples)).max().unwrap_or(0);
+        check(s.draw.as_ref().is_none_or(|d| samples(&d.1) == 0), BAD_OPERATION)?;
+        let several = s.read.as_ref().is_some_and(|r| samples(&r.1) > 0) || s.read.is_none() && g.screen.borrow().flat != 0;
+        check(!several || v[..4] == v[4..], BAD_OPERATION)?;
+        drop(s);
+        if several && mask & 0x4000 != 0 {
+            let (from, to) = (read_level(g).map(|l| l.inner), g.st.borrow().draw.clone());
+            let same = drawn.iter().all(|(i, _)| to.as_ref().and_then(|d| attached_level(g, &d.1, COLOR0 + i)).map(|l| l.inner).is_none_or(|t| Some(t) == from));
+            check(same, BAD_OPERATION)?;
+        }
+    }
+    if mask & 0x4000 != 0 && !drawn.is_empty() {
+        check(read_level(g).is_some() && (g.st.borrow().read.is_some() || g.st.borrow().read_buffer != 0), BAD_OPERATION)?;
     }
     g.before_read();
     g.before_draw();
@@ -1065,7 +1289,10 @@ pub(super) const ONE: &[M] = &[
             0x82DF if g.two => t.texture.borrow().frozen.out(),
             0x84FE if g.on("EXT_texture_filter_anisotropic") => Value::Num(v as f64),
             0x90EA if g.on("WEBGL_stencil_texturing") => (v as i32).out(),
-            _ => return Err(BAD_ENUM),
+            _ => {
+                g.g().GetError();
+                return Err(BAD_ENUM);
+            },
         })
     }),
     f!("generateMipmap", 1, |vm, g, a| {
@@ -1073,7 +1300,7 @@ pub(super) const ONE: &[M] = &[
         let target = e(vm, a, 0)?;
         let i = whole(g, target)?;
         let t = bound(g, i)?;
-        let base = t.texture.borrow().setting(0x813C);
+        let base = t.texture.borrow().base();
         let level = t.texture.borrow().levels.get(&(0, base)).copied();
         let Some(l) = level else { return Err(BAD_OPERATION) };
         let odd = |n: i32| n & (n - 1) != 0;
@@ -1082,6 +1309,12 @@ pub(super) const ONE: &[M] = &[
             check(!matches!(l.inner, 0x8C40 | 0x8C42 | 0x1902 | 0x84F9), BAD_OPERATION)?;
         }
         check(!is_compressed(l.inner), BAD_OPERATION)?;
+        if g.two {
+            check(l.w > 0 && l.h > 0 && l.d > 0, BAD_OPERATION)?;
+            let whole = matches!(plain_format(l.inner).0, 0x8D94 | 0x8228 | 0x8D98 | 0x8D99);
+            let large = matches!(l.inner, 0x822E | 0x8230 | 0x8814);
+            check(matches!(l.inner, 0x1906..=0x190A) || drawable(g, l.inner) && !whole && (!large || g.on("OES_texture_float_linear")), BAD_OPERATION)?;
+        }
         if trying(g, |c| c.GenerateMipmap(target)) {
             let mut info = t.texture.borrow_mut();
             let deep = if i == 2 { l.d } else { 1 };
@@ -1108,6 +1341,7 @@ pub(super) const ONE: &[M] = &[
         }
         check(t.texture.borrow().frozen == 0, BAD_OPERATION)?;
         check(status(g, READ_FRAMEBUFFER) == 0x8CD5, Fail::Gl(0x506))?;
+        check(!g.two || read_level(g).is_some(), BAD_OPERATION)?;
         check(loops(g, &t, level).is_none(), BAD_OPERATION)?;
         g.before_read();
         // Floats stay so.
@@ -1118,7 +1352,10 @@ pub(super) const ONE: &[M] = &[
             (0x1907, 0x881A | 0x881B) if !g.two => 0x881B,
             _ => inner,
         };
-        let fine = if sized == 0x1908 || matches!(sized, 0x8814 | 0x8815 | 0x881A | 0x881B) || g.two || read_level(g).is_none_or(|l| !matches!(l.kind, FLOAT | 0x8D61)) {
+        let own = g.st.borrow().read.as_ref().is_some_and(|f| f.1.parts.borrow().iter().any(|p| Rc::ptr_eq(&p.1 .1, &t)));
+        let fine = if own {
+            by_hand(g, target, level, sized, None, [x, y, w, h])
+        } else if sized == 0x1908 || matches!(sized, 0x8814 | 0x8815 | 0x881A | 0x881B) || g.two || read_level(g).is_none_or(|l| !matches!(l.kind, FLOAT | 0x8D61)) {
             trying(g, |c| c.CopyTexImage2D(target, level, sized, x, y, w, h, 0))
         } else {
             by_hand(g, target, level, inner, None, [x, y, w, h])
@@ -1126,7 +1363,7 @@ pub(super) const ONE: &[M] = &[
         if fine {
             let from = read_level(g);
             let kind = if from.is_some_and(|l| l.kind == FLOAT) { FLOAT } else if from.is_some_and(|l| l.kind == 0x8D61) && !g.two { 0x8D61 } else { 0x1401 };
-            t.texture.borrow_mut().levels.insert((face, level), Level { w, h, d: 1, inner, kind });
+            t.texture.borrow_mut().levels.insert((face, level), Level { w, h, d: 1, inner, kind, samples: 0 });
             if let Some(from) = from {
                 copied(g, target, false, level, inner, [0; 3], [x, y, w, h], from);
             }
@@ -1205,7 +1442,7 @@ pub(super) const ONE: &[M] = &[
         let Some((_, f)) = f else { return Err(BAD_OPERATION) };
         if trying(g, |c| c.FramebufferRenderbuffer(target, at, kind, id_of(&h))) {
             attach(g, &f, at, h, 0, 0);
-            if at < COLOR0 || at == DEPTH_STENCIL {
+            if !(COLOR0..DEPTH).contains(&at) {
                 reattach(g, &f, target);
             }
         }
@@ -1257,7 +1494,11 @@ pub(super) const TWO: &[M] = &[
         }
         let Some((_, f)) = f else { return Err(BAD_OPERATION) };
         if trying(g, |c| c.FramebufferTextureMultiviewOVR(target, at, id_of(&h), level, base, views)) {
+            let many = h.is_some();
             attach(g, &f, at, h, level, base as u32);
+            for k in [at, DEPTH, STENCIL].iter().filter(|k| many && (**k == at || at == DEPTH_STENCIL)) {
+                f.texture.borrow_mut().views.push((*k, views));
+            }
         }
         Ok(())
     }),
@@ -1306,8 +1547,7 @@ pub(super) const TWO: &[M] = &[
     f!("getInternalformatParameter", 3, Value::Null, |vm, g, a| {
         let (target, format, what) = (e(vm, a, 0)?, e(vm, a, 1)?, e(vm, a, 2)?);
         check(target == RENDERBUFFER && what == 0x80A9, BAD_ENUM)?;
-        check(!foreign(g, format) || format == 0x8D48, BAD_ENUM)?;
-        check(!matches!(format, 0x1906..=0x190A | 0x8C40 | 0x8C42 | 0x1902 | 0x84F9), BAD_ENUM)?;
+        check(drawable(g, format) && !matches!(format, 0x1907 | 0x1908) || format == 0x8D48 || has_depth(format) && !matches!(format, 0x1902 | 0x84F9), BAD_ENUM)?;
         let (f, _) = plain_format(format);
         let mut l = g.g().samples(target, format);
         if matches!(f, 0x8D94 | 0x8228 | 0x8D98 | 0x8D99) {

@@ -38,6 +38,7 @@ pub struct Limits {
     pub both: i32,
     pub dual: i32,
     pub samples: i32,
+    pub views: i32,
 }
 pub struct Options<'a> {
     pub vertex: bool,
@@ -94,6 +95,8 @@ pub struct Shader {
     pub invariant: Vec<String>,
     /// The places of the colours that come out, with their kinds of number.
     pub colours: Vec<(u32, B)>,
+    /// Whether there are second colours to blend with.
+    pub second: bool,
     pub views: Option<u32>,
 }
 

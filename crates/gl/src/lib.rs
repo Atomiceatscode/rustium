@@ -70,6 +70,9 @@ pub struct Context {
     handle: windows::Handle,
     table: Table,
     extensions: Vec<String>,
+    /// What colours and depths are written to. Some drivers have only one
+    /// such setting for all contexts of a thread.
+    masks: Cell<([[u8; 4]; 8], u8)>,
 }
 impl Drop for Context {
     fn drop(&mut self) {
@@ -91,7 +94,7 @@ impl Context {
             let handle = windows::Handle::new()?;
             let id = NEXT.replace(NEXT.get() + 1);
             CURRENT.set(id);
-            let mut c = Context { id, handle, table: Table::load(), extensions: Vec::new() };
+            let mut c = Context { id, handle, table: Table::load(), extensions: Vec::new(), masks: Cell::new(([[1; 4]; 8], 1)) };
             if !c.string(0x1F02).starts_with("OpenGL ES 3") {
                 return None;
             }
@@ -107,7 +110,58 @@ impl Context {
             #[cfg(windows)]
             self.handle.enter();
             CURRENT.set(self.id);
+            self.mask();
         }
+    }
+    fn mask(&self) {
+        let (l, depth) = self.masks.get();
+        let [r, g, b, a] = l[0];
+        // SAFETY: only numbers; the context is current.
+        unsafe {
+            if l.iter().all(|m| *m == l[0]) {
+                (self.table.ColorMask)(r, g, b, a);
+            } else {
+                for (i, [r, g, b, a]) in l.into_iter().enumerate() {
+                    (self.table.ColorMaski)(i as u32, r, g, b, a);
+                }
+            }
+            (self.table.DepthMask)(depth);
+        }
+    }
+    #[allow(non_snake_case)]
+    pub fn ColorMask(&self, r: u8, g: u8, b: u8, a: u8) {
+        self.enter();
+        self.masks.set(([[r, g, b, a]; 8], self.masks.get().1));
+        self.mask();
+    }
+    #[allow(non_snake_case)]
+    pub fn ColorMaski(&self, i: u32, r: u8, g: u8, b: u8, a: u8) {
+        self.enter();
+        let (mut l, depth) = self.masks.get();
+        if let Some(m) = l.get_mut(i as usize) {
+            *m = [r, g, b, a];
+        }
+        self.masks.set((l, depth));
+        self.mask();
+    }
+    /// What is written to, to set it again later.
+    pub fn masks(&self) -> ([[u8; 4]; 8], u8) {
+        self.masks.get()
+    }
+    pub fn set_masks(&self, m: ([[u8; 4]; 8], u8)) {
+        self.enter();
+        self.masks.set(m);
+        self.mask();
+    }
+    /// The colours that a buffer lets be written.
+    pub fn color_mask(&self, i: usize) -> [u8; 4] {
+        self.masks.get().0.get(i).copied().unwrap_or([1; 4])
+    }
+    #[allow(non_snake_case)]
+    pub fn DepthMask(&self, on: u8) {
+        self.enter();
+        self.masks.set((self.masks.get().0, on));
+        self.mask();
     }
     pub fn has(&self, extension: &str) -> bool {
         self.extensions.iter().any(|e| e == extension)

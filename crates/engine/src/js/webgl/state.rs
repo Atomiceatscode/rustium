@@ -155,8 +155,7 @@ fn get_parameter(vm: &mut Vm, g: &Gl, name: u32) -> R<Value> {
         0x0BE2 | 0x0B44 | 0x0B71 | 0x0BD0 | 0x8037 | 0x809E | 0x80A0 | 0x0C11 | 0x0B90 => Value::Bool(c.IsEnabled(name) != 0),
         0x0B72 | 0x80AB => Value::Bool(c.get_b(name)[0]),
         0x0C23 => {
-            let v = c.get_b(name);
-            list(vm, v.into_iter().map(Value::Bool).collect())
+            list(vm, c.color_mask(0).iter().map(|v| Value::Bool(*v != 0)).collect())
         }
         0x9240 => Value::Bool(s.flip),
         0x9241 => Value::Bool(s.premultiply),
@@ -212,7 +211,13 @@ fn get_parameter(vm: &mut Vm, g: &Gl, name: u32) -> R<Value> {
             check(textures::status(g, READ_FRAMEBUFFER) == 0x8CD5, BAD_OPERATION)?;
             g.before_read();
             let v = c.get_i(name)[0];
-            (if v == 0x140B && !g.two { 0x8D61 } else { v }).out()
+            match v {
+                0x140B if !g.two => 0x8D61,
+                0x8C42 => 0x1908,
+                0x8C40 => 0x1907,
+                v => v,
+            }
+            .out()
         }
         // Vectors, which the driver may count by their numbers.
         0x8DFB..=0x8DFD => c.get_i(name)[0].out(),
@@ -266,8 +271,8 @@ fn get_parameter(vm: &mut Vm, g: &Gl, name: u32) -> R<Value> {
         0x8C1D => texture(3),
         0x8919 => value_of(&s.samplers[s.active]),
         0x8E25 => value_of(&s.feedback),
-        0x8E24 => Value::Bool(s.recording.0),
-        0x8E23 => Value::Bool(s.recording.1),
+        0x8E24 => Value::Bool(s.recording().0),
+        0x8E23 => Value::Bool(s.recording().1),
         0x8C89 => Value::Bool(c.IsEnabled(name) != 0),
         0x0C02 => {
             if s.read.is_none() { s.read_buffer.out() } else { c.get_i(name)[0].out() }
@@ -281,10 +286,13 @@ fn get_parameter(vm: &mut Vm, g: &Gl, name: u32) -> R<Value> {
         0x0D04 => s.pack.skip[0].out(),
         0x0D03 => s.pack.skip[1].out(),
         0x84FD => Value::Num(c.get_f(name)[0] as f64),
+        // How long to wait is limited so that pages stay alive.
+        0x9247 => 0.out(),
+        0x8E5B | 0x8E5C if g.on("OES_shader_multisample_interpolation") => Value::Num(c.get_f(name)[0] as f64),
+        0x8E5D if g.on("OES_shader_multisample_interpolation") => c.get_i(name)[0].out(),
         0x8D6B | 0x9111 | 0x8A31 | 0x8A33 | 0x8A30 => {
             let v = c.get_i64(name);
-            // How long to wait is limited so that pages stay alive.
-            Value::Num(if name == 0x9111 { 0.0 } else { v as f64 })
+            Value::Num(if v < 0 { i64::MAX } else { v } as f64)
         }
         0x8073 | 0x80E9 | 0x80E8 | 0x88FF | 0x8D57 | 0x8904 | 0x8905 | 0x8A2B | 0x8A2D | 0x8A2E | 0x8A2F | 0x8A34 | 0x8B49 | 0x8B4A | 0x8B4B | 0x8C80 | 0x8C8A
         | 0x8C8B | 0x9122 | 0x9125 => c.get_i(name)[0].out(),
@@ -403,6 +411,9 @@ pub(super) const ONE: &[M] = &[
     f!("isEnabled", 1, Value::Bool(false), |vm, g, a| {
         let cap = e(vm, a, 0)?;
         capability(g, cap)?;
+        if cap == 0x0BE2 && g.on("OES_draw_buffers_indexed") {
+            return Ok(g.g().IsEnabledi(cap, 0) != 0);
+        }
         Ok(g.g().IsEnabled(cap) != 0)
     }),
     f!("finish", 0, |_, g, _| {
@@ -530,10 +541,10 @@ pub(super) const TWO: &[M] = &[
             return Ok(Value::Bool(!early && c.query_info(q.id(), what) != 0));
         }
         if early {
-            return Ok(if matches!(q.target.get(), 0x8C2F | 0x8D6A) { Value::Bool(false) } else { 0u32.out() });
+            return Ok(0u32.out());
         }
         let v = c.query_info(q.id(), what);
-        Ok(if matches!(q.target.get(), 0x8C2F | 0x8D6A) { Value::Bool(v != 0) } else { Value::Num(v as f64) })
+        Ok(if matches!(q.target.get(), 0x8C2F | 0x8D6A) { ((v != 0) as u32).out() } else { Value::Num(v as f64) })
     }),
     f!("queryCounter", 2, |vm, g, a| {
         let ((_, q), t) = (given(vm, g, a, 0, Thing::Query)?, e(vm, a, 1)?);
@@ -564,6 +575,7 @@ pub(super) const TWO: &[M] = &[
     f!("samplerParameterf", 3, |vm, g, a| {
         let ((_, s), name, v) = (given(vm, g, a, 0, Thing::Sampler)?, e(vm, a, 1)?, fl(vm, a, 2)?);
         sampler_name(g, name)?;
+        check(!matches!(name, 0x2802 | 0x2803 | 0x8072) || matches!(v as u32, 0x2901 | 0x812F | 0x8370) || v as u32 == 0x8743 && g.on("EXT_texture_mirror_clamp_to_edge"), BAD_ENUM)?;
         g.g().SamplerParameterf(s.id(), name, v);
         s.texture.borrow_mut().set(name, v as i32);
         Ok(())
@@ -629,17 +641,22 @@ pub(super) const TWO: &[M] = &[
                 }
             }
             0x8C8F | 0x8C84 | 0x8C85 => {
-                check((i as i32) < c.get_i(0x8C8B)[0], BAD_VALUE)?;
-                let b = s.feedback().part(i);
+                check(i < c.get_i(0x8C8B)[0] as u32, BAD_VALUE)?;
+                let f = s.feedback();
+                let range = f.feedback.borrow().ranges.iter().find(|r| r.0 == i).map_or((0, 0), |r| (r.1, r.2));
                 match t {
-                    0x8C8F => value_of(&b),
-                    _ => 0u32.out(),
+                    0x8C8F => value_of(&f.part(i)),
+                    0x8C84 => Value::Num(range.0 as f64),
+                    _ => Value::Num(range.1 as f64),
                 }
             }
             0x8009 | 0x883D | 0x80C8..=0x80CB | 0x0C23 if g.on("OES_draw_buffers_indexed") => {
-                check((i as i32) < c.get_i(0x8824)[0], BAD_VALUE)?;
+                check(i < c.get_i(0x8824)[0] as u32, BAD_VALUE)?;
+                if t == 0x0C23 {
+                    return Ok(list(vm, c.color_mask(i as usize).iter().map(|v| Value::Bool(*v != 0)).collect()));
+                }
                 let v = c.get_indexed(t, i);
-                if t == 0x0C23 { list(vm, v.iter().map(|v| Value::Bool(*v != 0)).collect()) } else { v[0].out() }
+                v[0].out()
             }
             _ => return Err(BAD_ENUM),
         })
@@ -683,6 +700,7 @@ pub(super) const TWO: &[M] = &[
     }),
     f!("colorMaski", 5, |vm, g, a| {
         let i = e(vm, a, 0)?;
+        check(i < g.g().get_i(0x8824)[0].min(8) as u32, BAD_VALUE)?;
         g.g().ColorMaski(i, b(vm, a, 1), b(vm, a, 2), b(vm, a, 3), b(vm, a, 4));
         Ok(())
     }),
