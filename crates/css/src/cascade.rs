@@ -1,6 +1,8 @@
 //! The cascade (CSS Cascading and Inheritance Level 5): collects matching
 //! declarations, sorts them, resolves custom properties and computes styles.
 
+mod changed;
+
 use crate::substitute::{asks_attributes, is_pending, Substitution};
 use crate::container::{Around, Containers, Queries};
 use crate::fast::{above, subject_keys, Ancestors, Names, QuickMap, Vars};
@@ -153,6 +155,8 @@ pub enum Change {
 /// The rules of the browser, a document and its shadow trees.
 pub struct Stylist {
     ua: Rules,
+    /// The sheets of the page itself, and their rules.
+    sheets: Vec<Rc<Stylesheet>>,
     author: Rc<Rules>,
     /// By shadow root. Trees with the same sheets share their rules.
     shadows: HashMap<NodeId, Rc<Rules>>,
@@ -366,6 +370,7 @@ impl Stylist {
         }
         let mut s = Stylist {
             ua,
+            sheets: author.to_vec(),
             author: Rules::author(author, &viewport),
             shadows: HashMap::new(),
             kinds: Vec::new(),
@@ -597,6 +602,27 @@ impl Rules {
         r
     }
 
+    /// Makes a rule known by what its selector ends in.
+    fn index(&mut self, i: u32, sel: &Selector, scopes: &[Rc<Scope>]) {
+        let subject = sel.subject();
+        let host = Selector { compounds: vec![(subject.to_vec(), sel.compounds[0].1)], pseudo: None, specificity: 0 };
+        if host.any(&|s| matches!(s, Simple::Host(_) | Simple::HostContext(_)) || !scopes.is_empty() && matches!(s, Simple::Scope)) {
+            self.host.push(i);
+        }
+        match subject.first() {
+            Some(Simple::Slotted(_)) => self.slotted.push(i),
+            Some(Simple::Part(_) | Simple::Cue(_)) => self.parts.push(i),
+            _ => match subject_keys(subject) {
+                Some(keys) => {
+                    let map = self.named.entry(sel.pseudo).or_default();
+                    keys.into_iter()
+                        .for_each(|k| map.entry(k).or_default().push(i));
+                }
+                None => self.other.entry(sel.pseudo).or_default().push(i),
+            },
+        }
+    }
+
     fn add(&mut self, sheet: &Stylesheet, origin: u8, ranks: &HashMap<Rc<str>, u32>, viewport: &Viewport) {
         for rule in &sheet.rules {
             if !rule.media.iter().all(|m| media::matches(m, viewport)) {
@@ -605,23 +631,7 @@ impl Rules {
             let layer = rule.layer.as_ref().map_or(u32::MAX, |l| ranks.get(l).copied().unwrap_or(u32::MAX));
             for sel in rule.selectors.iter() {
                 let i = self.entries.len() as u32;
-                let subject = sel.subject();
-                let host = Selector { compounds: vec![(subject.to_vec(), sel.compounds[0].1)], pseudo: None, specificity: 0 };
-                if host.any(&|s| matches!(s, Simple::Host(_) | Simple::HostContext(_)) || !rule.scopes.is_empty() && matches!(s, Simple::Scope)) {
-                    self.host.push(i);
-                }
-                match subject.first() {
-                    Some(Simple::Slotted(_)) => self.slotted.push(i),
-                    Some(Simple::Part(_) | Simple::Cue(_)) => self.parts.push(i),
-                    _ => match subject_keys(subject) {
-                        Some(keys) => {
-                            let map = self.named.entry(sel.pseudo).or_default();
-                            keys.into_iter()
-                                .for_each(|k| map.entry(k).or_default().push(i));
-                        }
-                        None => self.other.entry(sel.pseudo).or_default().push(i),
-                    },
-                }
+                self.index(i, sel, &rule.scopes);
                 self.entries.push(Entry {
                     selector: sel.clone(),
                     declarations: rule.declarations.clone(),

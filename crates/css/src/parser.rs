@@ -74,7 +74,7 @@ pub fn import_prelude(t: &[Token]) -> Option<ImportParts<'_>> {
 }
 
 /// The part of the tree that an `@scope` rule is about.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct Scope {
     /// The elements that scopes start at; the root element without any.
     pub roots: Option<Rc<[Selector]>>,
@@ -117,7 +117,7 @@ pub struct Import {
 pub use crate::fonts::{FontFace, FontSource};
 
 /// A `@keyframes` rule: declarations by position from 0 to 1.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Keyframes {
     pub name: Rc<str>,
     pub frames: crate::cascade::KeyframeList,

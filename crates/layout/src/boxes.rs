@@ -256,15 +256,19 @@ impl BoxTree {
     pub(crate) fn all(&self) -> impl Iterator<Item = &BoxNode> {
         self.nodes.iter()
     }
+    pub(crate) fn all_mut(&mut self) -> impl Iterator<Item = &mut BoxNode> {
+        self.nodes.iter_mut()
+    }
     pub(crate) fn push(&mut self, n: BoxNode) -> BoxId {
         self.nodes.push(n);
         BoxId(self.nodes.len() as u32 - 1)
     }
 
-    pub fn build(doc: &Document, styles: &StyleTree, bars: &crate::Scrollbars) -> Option<(BoxTree, BoxId)> {
+    pub(crate) fn build(doc: &Document, styles: &StyleTree, bars: &crate::Scrollbars, derived: &mut crate::again::Derived) -> Option<(BoxTree, BoxId)> {
+        derived.turn();
         let root = doc.document_element()?;
         let mut b =
-            Builder { doc, styles, tree: BoxTree::default(), counters: HashMap::new(), quote_depth: 0, on_top: false, bars, kept: 0, groups: Vec::new() };
+            Builder { doc, styles, tree: BoxTree::default(), counters: HashMap::new(), quote_depth: 0, on_top: false, bars, kept: 0, groups: Vec::new(), derived };
         let mut out = Vec::new();
         b.element(root, &mut out, 0);
         let root = *out.first()?;
@@ -302,6 +306,7 @@ struct Builder<'a> {
     /// The next element is one of the top layer.
     on_top: bool,
     bars: &'a crate::Scrollbars,
+    derived: &'a mut crate::again::Derived,
     /// How deep the last element is that keeps its counters to itself.
     kept: usize,
     /// The boxes in the groups of scroll markers that are open.
@@ -368,18 +373,22 @@ impl Builder<'_> {
     }
 
     fn anonymous(&mut self, kind: BoxKind, parent: &Rc<ComputedStyle>, display: Display, kids: Vec<BoxId>) -> BoxId {
+        let clips = parent.clips() && matches!(kind, BoxKind::BlockContainer | BoxKind::InlineContainer) && display == Display::Block;
+        let s = self.derived.get(parent, Some((display, clips)), || {
         let mut s = ComputedStyle::inherit_from(parent);
         s.display = display;
         if matches!(parent.unicode_bidi, UnicodeBidi::Override | UnicodeBidi::IsolateOverride | UnicodeBidi::Plaintext) {
             // It is about all text right in the element.
             s.unicode_bidi = parent.unicode_bidi;
         }
-        if parent.clips() && matches!(kind, BoxKind::BlockContainer | BoxKind::InlineContainer) && display == Display::Block {
+        if clips {
             // This is about all lines right in the element, too.
             s.text_overflow = parent.text_overflow.clone();
         }
+        s
+        });
         let collapse = kind == BoxKind::Table && s.text.border_collapse;
-        let id = self.tree.push(node(kind, Rc::new(s), None, kids));
+        let id = self.tree.push(node(kind, s, None, kids));
         if collapse {
             self.tree.collapsing.push(id);
         }
@@ -391,7 +400,6 @@ impl Builder<'_> {
             return;
         }
         // Text boxes take inherited properties from their parent element.
-        let s = ComputedStyle::inherit_from(style);
         if crate::combine::combines(style) && !text.chars().all(is_collapsible) {
             let square = Rc::new(crate::combine::square(style));
             let mut inner = ComputedStyle::inherit_from(&square);
@@ -403,7 +411,8 @@ impl Builder<'_> {
             self.tree.combined.extend(out[from..].iter().map(|&b| (b, t)));
             return;
         }
-        out.push(self.tree.push(node(BoxKind::Text(text.into()), Rc::new(s), n, Vec::new())));
+        let s = self.derived.get(style, None, || ComputedStyle::inherit_from(style));
+        out.push(self.tree.push(node(BoxKind::Text(text.into()), s, n, Vec::new())));
     }
 
     /// Makes boxes for the `foreignObject` elements inside an SVG element. The

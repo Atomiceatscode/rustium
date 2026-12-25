@@ -10,7 +10,7 @@ use crate::values::Size;
 use std::rc::Rc;
 
 /// An `@position-try` rule.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TryRule {
     pub name: Rc<str>,
     pub declarations: Rc<[Declaration]>,

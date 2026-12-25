@@ -6,7 +6,7 @@ use crate::*;
 
 /// A set of adjoining margins.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Margin {
+pub struct Margin {
     pos: f32,
     neg: f32,
 }
@@ -151,6 +151,11 @@ impl Floats {
             })
             .map(|b| b.y1)
             .fold(f32::NEG_INFINITY, f32::max)
+    }
+
+    /// Whether there are none, nor any on their way.
+    pub fn is_unused(&self) -> bool {
+        self.boxes.is_empty() && self.adjoining == [None; 2]
     }
 
     pub fn bottom(&self) -> f32 {
@@ -457,9 +462,16 @@ impl Layouter<'_> {
         parent: &BoxNode,
     ) -> BlockResult {
         let b = self.tree.get(id);
-        let depth = self.push_decoration(&b.style);
         let e = self.edges(id, cw);
         let c = Constraint::new(cw, ch, if self.beside(id, parent).is_some() { Width::Shrink(cw) } else { Width::Fill });
+        let how = self.how_in_flow(id, &c, flow);
+        if let Some(mut f) = how.as_ref().and_then(|h| self.again(h)) {
+            if let Some((bottom, through)) = f.made.as_ref().and_then(|m| m.flow) {
+                (f.x, f.y) = (self.block_x(id, cw, f.w, &e, parent), y);
+                return BlockResult { fragment: f, bottom, through };
+            }
+        }
+        let depth = self.push_decoration(&b.style);
         let w = self.used_width(id, &c, &e);
         let h = self.definite_height(id, &c, &e, w);
         let x = self.block_x(id, cw, w, &e, parent);
@@ -495,6 +507,9 @@ impl Layouter<'_> {
             bottom = Margin::of(e.margin[BOTTOM]);
         }
         let through = empty && f.h == 0.0 && e.bp_v() == 0.0;
+        if let Some(h) = how.filter(|_| flow.floats.is_unused()) {
+            self.keep(h, &mut f, Some((bottom, through)));
+        }
         BlockResult { fragment: f, bottom, through }
     }
 

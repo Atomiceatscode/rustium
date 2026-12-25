@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 /// An `@counter-style` rule.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CounterRule {
     pub name: Rc<str>,
     pub media: Vec<Rc<[Token]>>,

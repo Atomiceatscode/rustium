@@ -12,7 +12,7 @@ use std::rc::Rc;
 /// The type of values that take anything.
 pub const ANYTHING: &str = "*";
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Parameter {
     pub name: Rc<str>,
     /// Its type as a syntax string.
@@ -21,7 +21,7 @@ pub struct Parameter {
 }
 
 /// Declarations in a function, and the rules around them.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Part {
     pub values: Vec<(Rc<str>, Rc<[Token]>)>,
     pub media: Vec<Rc<[Token]>>,
@@ -29,7 +29,7 @@ pub(crate) struct Part {
 }
 
 /// An `@function` rule.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FunctionRule {
     pub name: Rc<str>,
     pub parameters: Vec<Parameter>,

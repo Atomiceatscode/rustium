@@ -1,0 +1,378 @@
+//! What stays of a layout for the next one. Most changes of a page affect few
+//! boxes, but the tree of boxes is made anew each time. Comparing it with the
+//! last one tells which boxes have the same contents as before, and those
+//! that also get the same room are copied from the last layout.
+
+use crate::boxes::*;
+use crate::*;
+use std::cell::RefCell;
+
+/// The styles of boxes without an element, by the address of the style that
+/// they are made from, which is kept here so that nothing else gets it.
+#[derive(Default)]
+pub(crate) struct Derived {
+    old: HashMap<*const ComputedStyle, (Rc<ComputedStyle>, Vec<Way>)>,
+    new: HashMap<*const ComputedStyle, (Rc<ComputedStyle>, Vec<Way>)>,
+}
+/// What a style was made for, and what came out.
+type Way = (Option<(Display, bool)>, Rc<ComputedStyle>);
+
+impl Derived {
+    pub fn get(&mut self, from: &Rc<ComputedStyle>, why: Option<(Display, bool)>, make: impl FnOnce() -> ComputedStyle) -> Rc<ComputedStyle> {
+        let at = Rc::as_ptr(from);
+        let entry = self.new.entry(at).or_insert_with(|| self.old.remove(&at).unwrap_or_else(|| (from.clone(), Vec::new())));
+        if let Some(w) = entry.1.iter().find(|w| w.0 == why) {
+            return w.1.clone();
+        }
+        let s = Rc::new(make());
+        entry.1.push((why, s.clone()));
+        s
+    }
+    /// Forgets what was not asked for since the last time.
+    pub fn turn(&mut self) {
+        self.old = std::mem::take(&mut self.new);
+    }
+}
+
+/// What layout knows about the last time.
+#[derive(Default)]
+pub struct Kept {
+    pub(crate) derived: Derived,
+    last: Option<Last>,
+}
+
+struct Last {
+    tree: BoxTree,
+    measured: HashMap<Trial, Measured>,
+    outlines: HashMap<String, Option<Outline>>,
+    elements: HashMap<NodeId, [bool; 2]>,
+    size: f32,
+    quirks: bool,
+    fonts: u64,
+}
+
+/// A box that was laid out on its own, and how.
+pub(crate) type Trial = (BoxId, [u32; 6], u64);
+
+/// How a fragment was made, and how it was then.
+#[derive(Clone, Debug)]
+pub(crate) struct Made {
+    pub how: Trial,
+    size: (f32, f32),
+    margin: [f32; 4],
+    baselines: [Option<f32>; 2],
+    kids: usize,
+    pending: Vec<Pending>,
+    /// The margin at its end, and whether margins collapse through it, for
+    /// blocks that share the formatting context around them.
+    pub flow: Option<(crate::block::Margin, bool)>,
+}
+
+impl Kept {
+    /// Styles have changed in the fragments, in ways that make no difference
+    /// for layout.
+    pub fn swap(&mut self, new: &HashMap<*const ComputedStyle, Rc<ComputedStyle>>) {
+        for b in self.last.iter_mut().flat_map(|l| l.tree.all_mut()) {
+            if let Some(s) = new.get(&Rc::as_ptr(&b.style)) {
+                b.style = s.clone();
+            }
+        }
+    }
+}
+
+/// Notes what is said about images.
+pub(crate) struct Watched<'a> {
+    pub from: ImageSizes<'a>,
+    pub seen: RefCell<HashMap<String, Option<Outline>>>,
+}
+impl Watched<'_> {
+    pub fn get(&self, key: &str) -> Option<Outline> {
+        if let Some(o) = self.seen.borrow().get(key) {
+            return *o;
+        }
+        let o = (self.from)(key);
+        self.seen.borrow_mut().insert(key.into(), o);
+        o
+    }
+}
+
+const NONE: u32 = u32::MAX;
+
+/// The last layout, as far as the new tree of boxes is the same.
+pub(crate) struct Again<'a> {
+    last: &'a Last,
+    /// The boxes that were there before, by new box, and the other way round.
+    was: Vec<u32>,
+    now: Vec<u32>,
+    fragments: Vec<Option<&'a Fragment>>,
+    /// Equal styles that have taken the place of others.
+    styles: HashMap<*const ComputedStyle, Rc<ComputedStyle>>,
+}
+
+/// Whether what is remembered about boxes says all there is to know.
+fn is_simple(tree: &BoxTree, bars: &Scrollbars) -> bool {
+    tree.initials.is_empty()
+        && tree.combined.is_empty()
+        && tree.parents.is_empty()
+        && bars.anchored.is_empty()
+        && bars.implicit.is_empty()
+        && !tree.all().any(|b| b.settled || b.style.is_out_of_flow() && anchor::is_anchored(&b.style) || b.style.raw("margin-trim").is_some())
+}
+
+impl<'a> Again<'a> {
+    pub fn new(kept: &'a Kept, page: &'a Fragment, tree: &BoxTree, root: BoxId, bars: &Scrollbars, images: &Watched, quirks: bool, fonts: u64) -> Option<Again<'a>> {
+        let last = kept.last.as_ref()?;
+        if last.quirks != quirks || last.fonts != fonts || last.size != bars.size {
+            return None;
+        }
+        let changed: HashSet<&str> = last.outlines.iter().filter(|(k, o)| images.get(k) != **o).map(|(k, _)| &**k).collect();
+        // Boxes of elements and texts by what they are for. What is there more
+        // than once is told apart by nothing.
+        let count = last.tree.all().count();
+        let mut parents = vec![NONE; count];
+        let mut places: HashMap<(NodeId, u32, Option<PseudoElement>), u32> = HashMap::with_capacity(count);
+        for (i, b) in last.tree.all().enumerate() {
+            for k in &b.children {
+                if let Some(p) = parents.get_mut(k.0 as usize) {
+                    *p = i as u32;
+                }
+            }
+            if let Some(k) = name(b) {
+                places.entry(k).and_modify(|p| *p = NONE).or_insert(i as u32);
+            }
+        }
+        let mut order = vec![root];
+        let mut at = 0;
+        while at < order.len() {
+            let b = tree.get(order[at]);
+            order.extend(b.children.iter().chain(&b.legend).copied());
+            at += 1;
+        }
+        let same_bars = last.elements == bars.elements;
+        let mut out = Again { last, was: vec![NONE; tree.all().count()], now: vec![NONE; count], fragments: vec![None; count], styles: HashMap::new() };
+        // The likely partner of each box, and whether it is the same.
+        let mut likely = vec![NONE; out.was.len()];
+        for id in order.into_iter().rev() {
+            let b = tree.get(id);
+            let old = match name(b) {
+                Some(k) => places.get(&k).copied().unwrap_or(NONE),
+                None => {
+                    // Boxes without a name go by what they hold.
+                    let kid = b.children.first().map_or(NONE, |k| likely[k.0 as usize]);
+                    if kid == NONE { NONE } else { parents[kid as usize] }
+                }
+            };
+            if old == NONE {
+                continue;
+            }
+            likely[id.0 as usize] = old;
+            let o = last.tree.get(BoxId(old));
+            let is = |k: &BoxId, p: &BoxId| out.was[k.0 as usize] == p.0;
+            let kids = b.children.len() == o.children.len() && b.children.iter().zip(&o.children).all(|(k, p)| is(k, p));
+            let legend = match (&b.legend, &o.legend) {
+                (None, None) => true,
+                (Some(k), Some(p)) => is(k, p),
+                _ => false,
+            };
+            let bars = same_bars || b.node.is_none_or(|n| last.elements.get(&n) == bars.elements.get(&n));
+            if kids && legend && bars && out.now[old as usize] == NONE && is_same(b, o, &changed) {
+                out.was[id.0 as usize] = old;
+                out.now[old as usize] = id.0;
+                b.intrinsic.set(o.intrinsic.get());
+                if !Rc::ptr_eq(&b.style, &o.style) {
+                    out.styles.insert(Rc::as_ptr(&o.style), b.style.clone());
+                }
+            }
+        }
+        out.note(page);
+        Some(out)
+    }
+
+    fn note(&mut self, f: &'a Fragment) {
+        if let Some(m) = &f.made {
+            if let Some(p) = self.fragments.get_mut(m.how.0.0 as usize) {
+                *p = Some(f);
+            }
+        }
+        f.children.iter().chain(&f.foreign).for_each(|c| self.note(c));
+    }
+
+    fn old(&self, id: BoxId) -> Option<BoxId> {
+        self.was.get(id.0 as usize).filter(|&&o| o != NONE).map(|&o| BoxId(o))
+    }
+
+    pub fn measured(&self, how: &Trial) -> Option<Measured> {
+        self.last.measured.get(&(self.old(how.0)?, how.1, how.2)).copied()
+    }
+
+    /// A copy of the fragment that a box had, if it was made in the same way.
+    pub fn fragment(&self, tree: &BoxTree, how: &Trial) -> Option<Fragment> {
+        let old = self.old(how.0)?;
+        let f = self.fragments[old.0 as usize]?;
+        let m = f.made.as_ref()?;
+        if (m.how.1, m.how.2) != (how.1, how.2) || m.size != (f.w, f.h) || m.kids != f.children.len() {
+            return None;
+        }
+        let pending: Option<Vec<Pending>> = m.pending.iter().map(|p| self.renamed(p)).collect();
+        let pending = pending?;
+        let by = tree.get(how.0).order.wrapping_sub(self.last.tree.get(old).order);
+        let mut out = self.copy(f, by);
+        (out.x, out.y, out.fixed, out.hidden, out.margin) = (0.0, 0.0, false, false, m.margin);
+        [out.first_baseline, out.last_baseline] = m.baselines;
+        out.pending = pending;
+        Some(out)
+    }
+
+    fn new_id(&self, id: BoxId) -> Option<BoxId> {
+        self.now.get(id.0 as usize).filter(|&&n| n != NONE).map(|&n| BoxId(n))
+    }
+    fn renamed(&self, p: &Pending) -> Option<Pending> {
+        let within = match p.within {
+            Some(w) => Some(self.new_id(w)?),
+            None => None,
+        };
+        Some(Pending { id: self.new_id(p.id)?, within, ..*p })
+    }
+
+    fn copy(&self, f: &Fragment, by: u32) -> Fragment {
+        let made = f.made.as_ref().and_then(|m| {
+            let pending: Option<Vec<Pending>> = m.pending.iter().map(|p| self.renamed(p)).collect();
+            Some(Box::new(Made { how: (self.new_id(m.how.0)?, m.how.1, m.how.2), pending: pending?, ..(**m).clone() }))
+        });
+        let all = |l: &[Fragment]| l.iter().map(|c| self.copy(c, by)).collect();
+        Fragment {
+            x: f.x - f.stuck.0,
+            y: f.y - f.stuck.1,
+            stuck: (0.0, 0.0),
+            style: self.styles.get(&Rc::as_ptr(&f.style)).unwrap_or(&f.style).clone(),
+            kind: f.kind.clone(),
+            children: all(&f.children),
+            foreign: all(&f.foreign),
+            order: if f.order == 0 { 0 } else { f.order.wrapping_add(by) },
+            parts: f.parts.clone(),
+            tracks: f.tracks.clone(),
+            columns: f.columns.clone(),
+            pending: Vec::new(),
+            lines: f.lines.clone(),
+            made,
+            ..*f
+        }
+    }
+}
+
+/// What tells a box from others, for those that have an element or a text.
+fn name(b: &BoxNode) -> Option<(NodeId, u32, Option<PseudoElement>)> {
+    match b.of {
+        Some((n, p)) => Some((n, b.start, Some(p))),
+        None => b.node.map(|n| (n, b.start, None)),
+    }
+}
+
+fn is_same(a: &BoxNode, b: &BoxNode, changed: &HashSet<&str>) -> bool {
+    let fresh = |r: &Replaced| match r {
+        Replaced::Image { url, .. } => changed.contains(&**url),
+        Replaced::Frame { key } => changed.contains(&*key.replace("canvas:", "frame:")),
+        Replaced::Video { key, poster } => changed.contains(&**key) || changed.contains(&**poster),
+        _ => false,
+    };
+    let style = |a: &Rc<ComputedStyle>, b: &Rc<ComputedStyle>| Rc::ptr_eq(a, b) || a == b;
+    let marker = match (&a.marker, &b.marker) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.content == b.content && a.image.is_none() && b.image.is_none() && style(&a.style, &b.style),
+        _ => false,
+    };
+    let odd = |b: &BoxNode| b.first_line.is_some() || b.collapsed.is_some() || !b.style.raw.is_empty() && (b.style.raw("offset-path").is_some() || b.style.raw("shape-outside").is_some());
+    a.kind == b.kind
+        && marker
+        && (changed.is_empty() || !matches!(&a.kind, BoxKind::Replaced(r) if fresh(r)))
+        && a.node == b.node
+        && a.of == b.of
+        && a.control == b.control
+        && (a.fits_content, a.colspan, a.rowspan, a.center_content, a.start, a.is_marker, a.split) == (b.fits_content, b.colspan, b.rowspan, b.center_content, b.start, b.is_marker, b.split)
+        && style(&a.style, &b.style)
+        && !odd(a)
+        && !odd(b)
+}
+
+impl Layouter<'_> {
+    /// Whether what comes out for a box follows from it and its room alone.
+    fn is_alone(&self, id: BoxId) -> bool {
+        self.keeps
+            && !self.in_columns
+            && (id.0 as usize) < self.boxes
+            && self.trim.is_none_or(|t| t.0 != id || t.1 == [false; 2])
+            && self.joined.is_none_or(|j| j.0 != id)
+            && !self.style(id).display.is_table_part()
+    }
+    /// How a box with a formatting context of its own is laid out, if that
+    /// can be remembered.
+    pub(crate) fn how(&self, id: BoxId, c: &Constraint) -> Option<Trial> {
+        let s = self.style(id);
+        let isolated = s.display.is_inline_level() || s.is_floating() || s.is_out_of_flow();
+        ((isolated || self.decorations.is_empty()) && self.is_alone(id)).then(|| (id, c.key(), self.subgrid_key(id)))
+    }
+    /// The same for a block that shares one, without floats around.
+    pub(crate) fn how_in_flow(&self, id: BoxId, c: &Constraint, flow: &crate::block::Flow) -> Option<Trial> {
+        let open = self.decorations.is_empty() && self.clamp.is_none() && !self.clamp_trim && !self.spans && flow.floats.is_unused();
+        (open && self.is_alone(id)).then(|| {
+            let mut key = c.key();
+            key[5] |= 1 << 16;
+            (id, key, self.subgrid_key(id))
+        })
+    }
+    pub(crate) fn again(&self, how: &Trial) -> Option<Fragment> {
+        let mut f = self.last?.fragment(self.tree, how)?;
+        if let Some(m) = &mut f.made {
+            m.how.0 = how.0;
+        }
+        Some(f)
+    }
+    pub(crate) fn keep(&self, how: Trial, f: &mut Fragment, flow: Option<(crate::block::Margin, bool)>) {
+        f.made = Some(Box::new(Made {
+            how,
+            size: (f.w, f.h),
+            margin: f.margin,
+            baselines: [f.first_baseline, f.last_baseline],
+            kids: f.children.len(),
+            pending: f.pending.clone(),
+            flow,
+        }));
+    }
+}
+
+/// Whether anything of a layout can be used again.
+pub(crate) fn can_keep(tree: &BoxTree, bars: &Scrollbars, turn: Turn) -> bool {
+    turn == Turn::default() && is_simple(tree, bars)
+}
+
+impl Kept {
+    pub(crate) fn store(&mut self, keeps: bool, tree: BoxTree, measured: HashMap<Trial, Measured>, outlines: HashMap<String, Option<Outline>>, bars: &Scrollbars, quirks: bool, fonts: u64) {
+        let mut all = self.last.take().map(|l| l.outlines).unwrap_or_default();
+        all.extend(outlines);
+        self.last = (keeps && all.len() < 4096).then(|| Last { tree, measured, outlines: all, elements: bars.elements.clone(), size: bars.size, quirks, fonts });
+    }
+}
+
+/// The first difference between two layouts, for looking for mistakes.
+pub fn difference(a: &Fragment, b: &Fragment) -> Option<String> {
+    let near = |a: f32, b: f32| (a - b).abs() < 0.001;
+    let place = |f: &Fragment| [f.x - f.stuck.0, f.y - f.stuck.1, f.w, f.h];
+    let (p, q) = (place(a), place(b));
+    let say = |what: &str| Some(format!("{what}: {:?} {:?} {p:?} {q:?}", a.node, a.of));
+    if !(0..4).all(|i| near(p[i], q[i])) {
+        return say("place");
+    }
+    if a.node != b.node || a.of != b.of || a.kind != b.kind || a.order != b.order || a.split != b.split {
+        return say("kind or order");
+    }
+    if (a.fixed, a.hidden, a.padding, a.margin, a.bars, a.flow, a.outside, &a.columns, &a.parts) != (b.fixed, b.hidden, b.padding, b.margin, b.bars, b.flow, b.outside, &b.columns, &b.parts) {
+        return say("edges");
+    }
+    if a.style != b.style {
+        return say("style");
+    }
+    if a.children.len() != b.children.len() || a.foreign.len() != b.foreign.len() {
+        return say("number of children");
+    }
+    a.children.iter().zip(&b.children).chain(a.foreign.iter().zip(&b.foreign)).find_map(|(a, b)| difference(a, b))
+}

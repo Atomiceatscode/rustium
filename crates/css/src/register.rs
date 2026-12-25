@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 /// An `@property` rule.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PropertyRule {
     pub name: Rc<str>,
     pub media: Vec<Rc<[Token]>>,

@@ -210,7 +210,7 @@ impl Core {
     }
     /// The same for all sheets of a tree.
     pub(crate) fn tree_changed(&mut self, root: NodeId) {
-        if self.doc.shadow(root).is_none() || self.stylist.is_none() {
+        if self.doc.shadow(root).is_none() && root != self.doc.page || self.stylist.is_none() {
             self.dirty = Dirty::Sheets;
         } else if self.resheeted.insert(root) {
             self.mark(Dirty::Some);
@@ -228,6 +228,18 @@ impl Core {
         if self.dirty == Dirty::Sheets {
             return;
         }
+        let page = self.doc.page;
+        if roots.contains(&page) {
+            let sheets = self.sheets();
+            let cx = self.match_context();
+            let Some(stylist) = &mut self.stylist else { return };
+            let cx = rustium_css::MatchContext { log: Some(stylist.log.clone()), ..cx };
+            if !stylist.set_sheets(&sheets, &self.doc, &cx, &mut self.touched) {
+                self.dirty = Dirty::Sheets;
+                return;
+            }
+        }
+        let roots: Vec<NodeId> = roots.into_iter().filter(|&r| r != page).collect();
         let sheets: Vec<_> = roots.iter().map(|&r| self.sheets_of(r)).collect();
         let Some(stylist) = &mut self.stylist else { return };
         if !sheets.iter().flatten().all(|s| s.is_local()) {

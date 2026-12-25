@@ -3,6 +3,7 @@
 //! [`layout_document`] produces a tree of positioned [`Fragment`]s. Every
 //! fragment's position is relative to the border box of its parent.
 
+mod again;
 mod align;
 mod anchor;
 mod bidi;
@@ -28,6 +29,7 @@ mod table;
 mod turn;
 pub mod woff;
 
+pub use again::{difference, Kept};
 pub use boxes::{BoxId, BoxKind, BoxNode, BoxTree, Replaced, Shape};
 pub use anchor::is_anchored;
 pub use sticky::{steps, stick};
@@ -129,6 +131,8 @@ pub struct Fragment {
     lines: Option<Box<[f32]>>,
     /// Stands for this box, which will span all columns.
     spanner: Option<BoxId>,
+    /// How it came about, if that can be told.
+    made: Option<Box<again::Made>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -317,7 +321,7 @@ struct Measured {
 /// The shape in `shape-outside` of a float: polygons from its border box.
 pub type Shapes<'a> = &'a dyn Fn(&Fragment) -> Option<Vec<Vec<(f32, f32)>>>;
 /// What a loaded image says about its own size.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Outline {
     pub size: (f32, f32),
     /// Width to height, if it keeps that.
@@ -343,9 +347,14 @@ struct Layouter<'a> {
     origins: Vec<NodeId>,
     quirks: bool,
     fonts: &'a mut FontContext,
-    images: ImageSizes<'a>,
+    images: &'a again::Watched<'a>,
     shapes: Shapes<'a>,
     bars: &'a Scrollbars,
+    /// The last layout, and whether this one can be used again.
+    last: Option<&'a again::Again<'a>>,
+    keeps: bool,
+    /// How many boxes there were before layout added some.
+    boxes: usize,
     /// The baseline of the block itself on the line that is being put together.
     line_baseline: f32,
     /// What is between the text being placed and its emphasis marks.
@@ -356,7 +365,7 @@ struct Layouter<'a> {
     segments: HashMap<BoxId, Rc<Vec<inline::Segment>>>,
     /// Trial layouts. Flex, grid and table containers measure their items
     /// before placing them; without this, nesting would cost exponential time.
-    measured: HashMap<(BoxId, [u32; 6], u64), Measured>,
+    measured: HashMap<again::Trial, Measured>,
     /// The tracks that subgrids take from their containers.
     subgrids: grid::Subgrids,
     /// The line that is placed will be cut off.
@@ -403,6 +412,7 @@ struct Layouter<'a> {
 }
 
 /// Lays out a styled document. The result's size covers the whole page.
+/// `kept` and `old` are what the last layout of the same document left.
 pub fn layout_document(
     doc: &Document,
     styles: &StyleTree,
@@ -413,10 +423,12 @@ pub fn layout_document(
     placed: &mut Vec<Placed>,
     width: f32,
     height: f32,
+    kept: &mut Kept,
+    old: Option<Fragment>,
 ) -> Option<Fragment> {
     placed.clear();
     let all = styles;
-    let (mut tree, root) = BoxTree::build(doc, styles, bars)?;
+    let (mut tree, root) = BoxTree::build(doc, styles, bars, &mut kept.derived)?;
     combine::squeeze(&mut tree, fonts);
     initial::enlarge(&mut tree, fonts);
     let quirks = doc.quirks == QuirksMode::Quirks;
@@ -433,7 +445,14 @@ pub fn layout_document(
     let (width, height) = turn.inverse().size(view);
     let of = tree.all().filter_map(|b| b.of.filter(|_| b.style.is_out_of_flow() && anchor::is_anchored(&b.style))).map(|o| o.0);
     let origins = of.chain(bars.implicit.values().copied()).collect();
+    let images = &again::Watched { from: images, seen: Default::default() };
+    let keeps = again::can_keep(&tree, bars, turn);
+    let version = fonts.web_version;
+    let last = old.as_ref().filter(|_| keeps).and_then(|old| again::Again::new(kept, old, &tree, root, bars, images, quirks, version));
     let mut l = Layouter {
+        last: last.as_ref(),
+        keeps,
+        boxes: tree.all().count(),
         tree: &tree,
         doc,
         styles: all,
@@ -508,6 +527,10 @@ pub fn layout_document(
     }
     turn::turn_page(&mut page, turn, view);
     styles.restore(&mut page);
+    let measured = std::mem::take(&mut l.measured);
+    drop(l);
+    drop(last);
+    kept.store(keeps, tree, measured, images.seen.take(), bars, quirks, version);
     Some(page)
 }
 
@@ -594,6 +617,7 @@ impl Fragment {
             pending: Vec::new(),
             lines: None,
             spanner: None,
+            made: None,
         }
     }
 
@@ -1033,7 +1057,15 @@ impl<'a> Layouter<'a> {
 
     /// Lays out a box that establishes its own formatting context.
     fn layout(&mut self, id: BoxId, c: Constraint) -> Fragment {
-        self.given(None, None, |this| this.layout_here(id, c))
+        let how = self.how(id, &c);
+        if let Some(f) = how.as_ref().and_then(|h| self.again(h)) {
+            return f;
+        }
+        let mut f = self.given(None, None, |this| this.layout_here(id, c));
+        if let Some(h) = how {
+            self.keep(h, &mut f, None);
+        }
+        f
     }
     fn layout_here(&mut self, id: BoxId, c: Constraint) -> Fragment {
         if let Some(change) = self.change(id) {
@@ -1181,6 +1213,10 @@ impl<'a> Layouter<'a> {
         let key = (id, c.key(), self.subgrid_key(id));
         if let Some(m) = self.measured.get(&key) {
             return *m;
+        }
+        if let Some(m) = self.last.and_then(|l| l.measured(&key)) {
+            self.measured.insert(key, m);
+            return m;
         }
         let f = self.layout(id, c);
         let m = Measured { w: f.w, h: f.h, first_baseline: f.first_baseline, last_baseline: f.last_baseline };
@@ -1536,8 +1572,8 @@ impl<'a> Layouter<'a> {
     }
     fn outline(&self, r: &Replaced) -> Option<Outline> {
         match r {
-            Replaced::Image { url, .. } => (self.images)(url),
-            Replaced::Frame { key } => (self.images)(&key.replace("canvas:", "frame:")),
+            Replaced::Image { url, .. } => self.images.get(url),
+            Replaced::Frame { key } => self.images.get(&key.replace("canvas:", "frame:")),
             _ => None,
         }
     }
@@ -1554,7 +1590,7 @@ impl<'a> Layouter<'a> {
             return (Some((s.contained_size(true), s.contained_size(false))), true);
         }
         let (size, loaded) = match r {
-            Replaced::Image { url, .. } => match (self.images)(url) {
+            Replaced::Image { url, .. } => match self.images.get(url) {
                 Some(o) if o.swapped && is_plain(s) => (Some((o.size.1, o.size.0)), true),
                 Some(o) => (Some(o.size), true),
                 None => (None, false),
@@ -1565,7 +1601,7 @@ impl<'a> Layouter<'a> {
             Replaced::Svg { .. } => (None, true),
             Replaced::Canvas { size, .. } => (Some(*size), true),
             Replaced::Video { key, poster } => {
-                let size = (self.images)(key).or_else(|| (self.images)(poster).filter(|_| !poster.is_empty())).map(|o| o.size);
+                let size = self.images.get(key).or_else(|| self.images.get(poster).filter(|_| !poster.is_empty())).map(|o| o.size);
                 (Some(size.unwrap_or((300.0, 150.0))), size.is_some())
             }
         };

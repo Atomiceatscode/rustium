@@ -98,6 +98,9 @@ struct Context {
     put_off: Option<(Url, ReferrerPolicy)>,
     /// Its size has been settled at least once.
     fitted: bool,
+    /// Its realm, the one around it, and how often that had been laid out
+    /// when the size was last looked at.
+    fit: Option<(u32, u32, u64)>,
     /// The kind of navigation that brought the document, and the entry before.
     came: Came,
     /// The same for the document that is on its way.
@@ -569,7 +572,7 @@ impl Context {
         Context {
             timed: None, held: false,
             element: None, parent: 0, opener: None, group: 0, sandbox: None, source: None, heir: None, how: How::Replace, policy: None, fresh: true, closing: false, place: [0.0; 2], popup: false,
-            realm, proxy, name, open: true, loading: None, loaded: true, aside: false, put_off: None, fitted: true, came: None, before: None, note: None, asked: false, free: true, back_to: None,
+            realm, proxy, name, open: true, loading: None, loaded: true, aside: false, put_off: None, fitted: true, fit: None, came: None, before: None, note: None, asked: false, free: true, back_to: None,
         }
     }
 }
@@ -2003,6 +2006,9 @@ pub(crate) fn carry_out(vm: &mut Vm) {
         return;
     }
     for (ctx, realm) in open_realms(vm) {
+        if core_of(vm, realm).is_some_and(|c| c.actions.is_empty()) {
+            continue;
+        }
         for a in within(vm, realm, |vm| std::mem::take(&mut core(vm).actions)) {
             if !frames(vm).contexts[ctx as usize].open {
                 break;
@@ -2040,6 +2046,11 @@ pub(crate) fn carry_out(vm: &mut Vm) {
 fn fit(vm: &mut Vm, ctx: u32) {
     let c = &core_ref(vm).frames.contexts[ctx as usize];
     let (Some(n), realm, outer) = (c.element, c.realm, realm_of_context(vm, c.parent)) else { return };
+    // Nothing has changed around it since the last time.
+    let current = core_of(vm, outer).filter(|o| o.is_current()).map(|o| (realm, outer, o.generation));
+    if current.is_some() && c.fit == current {
+        return;
+    }
     let size = within(vm, outer, |vm| {
         let core = core(vm);
         core.update();
@@ -2050,6 +2061,8 @@ fn fit(vm: &mut Vm, ctx: u32) {
         core.content_size(n).or_else(|| gone(core).then_some((0.0, 0.0))).map(|s| (s, dark))
     });
     let Some(((w, h), dark)) = size else { return };
+    let now = core_of(vm, outer).filter(|o| o.is_current()).map(|o| (realm, outer, o.generation));
+    frames(vm).contexts[ctx as usize].fit = now;
     within(vm, realm, |vm| {
         let core = core(vm);
         let v = core.viewport();
@@ -2098,6 +2111,9 @@ pub(crate) fn update(vm: &mut Vm) {
             continue;
         }
         fit(vm, ctx);
+        if core_of(vm, realm).is_some_and(|c| c.is_current()) {
+            continue;
+        }
         within(vm, realm, |vm| {
             core(vm).update();
             core(vm).settle_timelines();

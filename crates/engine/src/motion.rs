@@ -1435,6 +1435,7 @@ impl Core {
             rustium_css::Change::Paint(swaps) if !self.placed.is_empty() && !swaps.is_empty() || !swaps.is_empty() && self.zoomed.is_some() || swaps.values().any(|s| s.raw("offset-path").is_some()) => self.dirty = self.dirty.max(Dirty::Layout),
             rustium_css::Change::Paint(swaps) => {
                 if self.dirty == Dirty::Clean && !swaps.is_empty() {
+                    self.kept.swap(&swaps);
                     let found = self.layout.as_mut().map_or(0, |l| swap_styles(l, &swaps));
                     if found == 0 {
                         self.dirty = Dirty::Layout;

@@ -428,8 +428,10 @@ pub struct Core {
     pub(crate) zoomed: Option<StyleTree>,
     /// How things were scrolled when timelines were looked at, and which
     /// layout there was.
+    /// What the next layout can use of the last one.
+    pub(crate) kept: rustium_layout::Kept,
     /// The layout with which style sheets got their timelines.
-    guided_by: u64,
+    pub(crate) guided_by: u64,
     /// Where elements were scrolled to that cannot be scrolled now.
     still: HashMap<NodeId, (f32, f32)>,
     pub(crate) sampled: Option<((f32, f32), HashMap<NodeId, (f32, f32)>, u64)>,
@@ -613,6 +615,7 @@ impl Core {
             zoomed: None,
             sampled: None,
             still: HashMap::new(),
+            kept: Default::default(),
             guided_by: 0,
             styles_before: StyleTree::default(),
             layout: None,
@@ -1844,7 +1847,14 @@ impl Core {
             let (pw, ph) = ((w - self.page_bars[0]).max(0.0), (h - self.page_bars[1]).max(0.0));
             let styles = self.zoomed.as_ref().unwrap_or(&self.styles);
             self.places.take();
-            self.layout = layout_document(&self.doc, styles, fonts, &images, &shapes, &self.bars, &mut self.placed, pw, ph);
+            let old = self.layout.take();
+            self.layout = layout_document(&self.doc, styles, fonts, &images, &shapes, &self.bars, &mut self.placed, pw, ph, &mut self.kept, old);
+            if CHECKS.with(|c| *c) {
+                let again = layout_document(&self.doc, styles, fonts, &images, &shapes, &self.bars, &mut self.placed, pw, ph, &mut Default::default(), None);
+                if let Some(d) = self.layout.as_ref().zip(again.as_ref()).and_then(|(a, b)| rustium_layout::difference(a, b)) {
+                    eprintln!("layout differs: {d}");
+                }
+            }
             if let Some(l) = &mut self.layout {
                 rustium_paint::place_on_paths(l, (&self.doc, self.zoomed.as_ref().unwrap_or(&self.styles)));
             }
@@ -2516,4 +2526,10 @@ pub(crate) fn held_image(e: &rustium_dom::Element, vectors: bool) -> Option<imag
     let is = if kind.is_empty() { named() } else { kind.starts_with("image/") };
     let vector = kind == "image/svg+xml" || kind.is_empty() && (url.starts_with("data:image/svg") || url.split(['?', '#']).next().is_some_and(|u| u.to_ascii_lowercase().ends_with(".svg")));
     (is && !url.is_empty() && (vectors || !vector)).then(|| images::Source { url: url.to_string(), density: 1.0 })
+}
+
+thread_local! {
+    /// Whether to lay out everything a second time, to find mistakes in what
+    /// is used again.
+    static CHECKS: bool = std::env::var_os("RUSTIUM_LAYOUT").is_some_and(|v| v == "check");
 }

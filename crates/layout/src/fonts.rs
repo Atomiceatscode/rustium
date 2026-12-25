@@ -240,7 +240,7 @@ pub struct FontContext {
     around: [Option<char>; 2],
     web_data: HashMap<Rc<str>, &'static [u8]>,
     web: Vec<Rc<WebFont>>,
-    web_version: u64,
+    pub(crate) web_version: u64,
     names: Rc<FontNames>,
     /// The data of installed fonts that are in use, and fonts with numbers for colours.
     installed_data: HashMap<fontdb::ID, (&'static [u8], u32)>,

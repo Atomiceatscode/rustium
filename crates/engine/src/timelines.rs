@@ -355,6 +355,14 @@ impl Core {
     }
 
     /// Looks at new timelines before the page is shown.
+    /// Whether bringing styles, layout and timelines up to date would do
+    /// nothing.
+    pub(crate) fn is_current(&self) -> bool {
+        let m = &self.motion;
+        let guided = !m.unguided && (m.guided.is_empty() || self.guided_by == self.generation);
+        let carousels = !self.is_carousel_stale();
+        self.dirty == Dirty::Clean && m.moved.is_empty() && guided && carousels && m.timelines.values().all(|t| t.seen)
+    }
     pub(crate) fn settle_timelines(&mut self) {
         if self.motion.timelines.values().any(|t| !t.seen) {
             self.sample_timelines(false);

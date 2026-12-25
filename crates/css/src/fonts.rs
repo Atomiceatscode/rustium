@@ -389,7 +389,7 @@ pub enum BasePalette {
 }
 
 /// A palette that a page names.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PaletteRule {
     pub name: Rc<str>,
     /// Lowercased.
@@ -506,7 +506,7 @@ pub const FEATURE_KINDS: [(&str, usize); 7] = [
 ];
 
 /// Names for the values of features of some fonts.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FeatureRule {
     /// Lowercased.
     pub families: Vec<Rc<str>>,

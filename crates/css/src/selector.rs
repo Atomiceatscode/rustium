@@ -45,7 +45,7 @@ pub enum Case {
     Html,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Simple {
     /// One of [`carousel`], and whether it should be so.
     Carousel(u8, bool),
@@ -224,7 +224,7 @@ pub struct Carousels {
 
 /// Compound selectors are stored right to left. Each entry carries the
 /// combinator that links it to the entry on its left (the next one).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Selector {
     pub compounds: Vec<(Vec<Simple>, Combinator)>,
     pub pseudo: Option<PseudoElement>,
