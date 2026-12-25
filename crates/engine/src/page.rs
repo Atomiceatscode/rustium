@@ -471,6 +471,7 @@ pub(crate) fn deliver(vm: &mut Vm, reply: Reply) {
         Kind::Mail(id) => js::mail(vm, id),
         Kind::Worker(id) => js::worker_event(vm, id, reply.result),
         Kind::Media(id) => js::media_news(vm, id),
+        Kind::Capture(id) => js::capture::news(vm, id),
         Kind::Timing => {
             if let Ok(Payload::Timing(t)) = reply.result {
                 js::window::timed(vm, *t);

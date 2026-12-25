@@ -2,6 +2,7 @@
 
 pub mod classes;
 mod canvas;
+pub(crate) mod capture;
 mod collection;
 mod crypto;
 pub(crate) use crypto::plain as digest;
@@ -146,6 +147,8 @@ pub(crate) struct Js {
     pub selection_backwards: bool,
     /// Private symbols for hidden properties of errors.
     pub name_key: Option<SymId>,
+    /// Questions to the user and their answers.
+    pub consents: HashMap<u32, std::sync::Arc<std::sync::Mutex<Option<bool>>>>,
     /// How the last response to a script came about.
     pub timing: Option<(Box<rustium_net::Timing>, u16, String)>,
     pub message_key: Option<SymId>,
@@ -772,10 +775,12 @@ const BOOT: &str = concat!(
     include_str!("boot/5-caches.js"),
     include_str!("boot/6-service.js"),
     include_str!("boot/6-worker.js"),
+    include_str!("boot/6-capture.js"),
     include_str!("boot/7-audio.js"),
 );
 /// Parts that only run once a page looks for something in them, and the names
 /// that they put on the global object.
+/// The second and later ones are for pages only.
 const PARTS: &[(&str, &str, &[&str])] = &[(
     include_str!("boot/webgl.js"),
     "internal:webgl.js",
@@ -799,12 +804,13 @@ const PARTS: &[(&str, &str, &[&str])] = &[(
         "WebGLRenderingContext",
         "WebGL2RenderingContext",
     ],
-)];
+), (include_str!("boot/record.js"), "internal:record.js", &["MediaRecorder", "BlobEvent"])];
 
 /// Announces what the parts have.
 fn announce(vm: &mut Vm) {
     let global = vm.global;
-    for (i, (.., names)) in PARTS.iter().enumerate() {
+    let some = if core(vm).worker.is_some() { 1 } else { PARTS.len() };
+    for (i, (.., names)) in PARTS[..some].iter().enumerate() {
         for name in *names {
             let key = vm.heap.key(name);
             vm.put(global, key, Value::Empty, WC);
@@ -963,6 +969,7 @@ pub(crate) fn install(vm: &mut Vm) {
     worker::natives(vm, natives);
     streams::natives(vm, natives);
     media::natives(vm, natives);
+    capture::natives(vm, natives);
     idb::natives(vm, natives);
     caches::natives(vm, natives);
     service::natives(vm, natives);
@@ -985,6 +992,20 @@ pub(crate) fn install(vm: &mut Vm) {
         }
     }
     vm.release(mark);
+    if core_ref(vm).worker.is_some() {
+        tidy();
+    }
+}
+static TIDY: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+/// Says how the allocator gives back what the current thread has freed.
+pub fn tidy_with(f: fn()) {
+    let _ = TIDY.set(f);
+}
+/// Making a realm takes far more memory than the realm.
+fn tidy() {
+    if let Some(f) = TIDY.get() {
+        f();
+    }
 }
 
 /// What the bindings keep alive for a realm.

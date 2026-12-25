@@ -418,6 +418,7 @@ pub struct Core {
     pub(crate) canvases: HashMap<NodeId, Rc<crate::js::Surface>>,
     /// Players of sound and video, by number.
     pub(crate) media: HashMap<u32, crate::js::Media>,
+    pub(crate) capture: crate::js::capture::Capture,
     /// Some canvas was drawn on since the last frame.
     pub(crate) canvas_changed: bool,
     pub(crate) preloads: HashMap<String, Preload>,
@@ -614,6 +615,7 @@ impl Core {
             externals: Default::default(),
             canvases: HashMap::new(),
             media: HashMap::new(),
+            capture: Default::default(),
             canvas_changed: false,
             preloads: HashMap::new(),
             pending_sheets: 0,
@@ -2041,6 +2043,10 @@ impl Core {
             canvas.pixels.fill([255; 4]);
         }
         self.paint_with(canvas, paint);
+    }
+    /// What was drawn last with WebGL, even if the page counts it as gone.
+    pub(crate) fn canvas_shown(&self, n: NodeId) -> Option<(Rc<rustium_paint::Bitmap>, bool)> {
+        self.canvases.get(&n)?.shown()
     }
     /// Paints without a backdrop.
     pub(crate) fn paint_over(&mut self, canvas: &mut Canvas) {

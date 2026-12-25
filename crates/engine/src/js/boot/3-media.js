@@ -38,6 +38,7 @@ const media = (e) => {
       id: 0, turn: 0, shown: 0, until: Infinity, holds: false, network: EMPTY, ready: 0, error: null, src: '', object: null, source: null, stop: null,
       paused: true, autoplaying: true, seeking: false, seekFrame: -1, target: 0, start: 0, ended: false, complete: false, begun: false,
       duration: NaN, width: 0, height: 0, sound: false, picture: false, played: [], from: 0,
+      element: e, live: null, captures: null, captured: null,
       volume: 1, muted: null, rate: 1, defaultRate: 1, pitch: true, waiting: [], timer: 0, told: 0, frames: [],
     });
     // Selectors ask for some of it.
@@ -53,13 +54,14 @@ function showPlaying(e, s) {
   const waits = !s.paused && s.network === LOADING && s.ready < 3;
   N.setFlags(e, 0b111101 << 6, !s.paused << 6 | e.muted << 8 | s.seeking << 9 | (waits && s.stuck) << 10 | waits << 11);
 }
+const isStream = (o) => o !== null && streamLists.has(o);
 const isVideo = (e) => e instanceof cls('HTMLVideoElement');
 /** Fires an event at an element in a task, unless another file is loaded by then. */
 const tell = (e, type, owner = e) => { const s = media(owner), turn = s.turn; setTimeout(() => { if (s.turn === turn) N.fire(e, type); }); };
 const toVolume = (e) => { const s = media(e); if (s.id) N.mediaControl(s.id, 'volume', e.muted ? 0 : s.volume); showControls(e); showPlaying(e, s); tell(e, 'volumechange'); };
 /** Keeps the page from being loaded for as long as it is not known what an element shows. */
 function holdLoad(s, on) { if (on && s.lazy) return; if (!!s.holds !== on) { s.holds = on; N.holdLoad(on ? 1 : -1); } }
-const now = (s) => s.seeking ? s.target : s.id && s.ready > 0 ? N.mediaState(s.id)[0] : s.start;
+const now = (s) => s.live ? liveTime(s.live) : s.seeking ? s.target : s.id && s.ready > 0 ? N.mediaState(s.id)[0] : s.start;
 const settlePlay = (s, reason) => { for (const w of s.waiting.splice(0)) if (reason === undefined) w.resolve(); else w.reject(reason); };
 
 /** The load algorithm: gives up what there is and begins anew. */
@@ -79,12 +81,14 @@ function loadMedia(e) {
     s.paused = true;
   }
   s.network = EMPTY;
-  s.rate = s.defaultRate;
+  if (!isStream(s.object)) s.rate = s.defaultRate;
   s.error = null;
   s.autoplaying = true;
   chooseMedia(e);
 }
 function dropPlayer(s) {
+  s.live?.stop();
+  if (s.captured) captureEnd(s.element);
   if (s.id) { N.mediaDrop(s.id); playing.delete(s.id); }
   clearTimeout(s.timer);
   Object.assign(s, { id: 0, ready: 0, seeking: false, start: 0, ended: false, complete: false, begun: false, duration: NaN, width: 0, height: 0, sound: false, picture: false, played: [], source: null, timer: 0 });
@@ -192,8 +196,8 @@ function startMedia(e, url, object, fail) {
     openSource(source, e);
     return;
   }
+  if (isStream(object)) { s.stop = () => s.live?.stop(); startStream(e, object); return; }
   if (object instanceof Blob) url = URL.createObjectURL(object);
-  else if (object) { fail('This kind of object cannot be played yet.'); return; }
   const begin = () => {
     s.begin = null;
     s.network = LOADING;
@@ -265,6 +269,7 @@ function feedMedia(e, source, bytes, offset, from, to, sequence) {
     if (s.duration !== s.duration) setDuration(e, duration === duration ? duration : Infinity);
     if (s.ready === 0) {
       s.ready = 1;
+      captureTracks(e);
       if (resized) tell(e, 'resize');
       tell(e, 'loadedmetadata');
       const [from, until] = fragmentTimes(s.src);
@@ -317,6 +322,7 @@ function setDuration(e, d) {
 /** Looks what can be shown by now, and tells about changes. */
 function updateMedia(e) {
   const s = media(e);
+  if (s.live) { updateLive(e); return; }
   showControls(e);
   if (!s.id || s.ready === 0 || s.error) return;
   const [time, running, failed, frames] = N.mediaState(s.id);
@@ -383,6 +389,7 @@ function finishMedia(e) {
   const s = media(e), turn = s.turn;
   if (e.loop) { seekMedia(e, 0); return; }
   s.ended = true;
+  if (s.captured) captureEnd(e);
   marchOn(e, false);
   setTimeout(() => {
     setTimeout(() => showControls(e));
@@ -394,6 +401,7 @@ function finishMedia(e) {
 }
 function seekMedia(e, t) {
   const s = media(e);
+  if (s.live || isStream(s.object)) return;
   if (s.ready === 0) { s.start = t; return; }
   t = Math.max(0, Math.min(t, s.duration === s.duration ? s.duration : t));
   s.seeking = true; s.ended = false;
@@ -412,6 +420,7 @@ register('mediaNews', (id) => {
   const s = media(e), [, , , , , width, height] = N.mediaState(id);
   if (s.ready > 0 && width > 0 && (width !== s.width || height !== s.height)) { s.width = width; s.height = height; tell(e, 'resize'); }
   if (s.seeking || s.ready < 2 || N.mediaState(id)[2]) updateMedia(e);
+  if (s.captured) captureFrame(e);
   if (s.frames.length) {
     const time = N.now(), [t, , , shown] = N.mediaState(id);
     for (const [, f] of s.frames.splice(0)) call(f, undefined, time, { presentationTime: time, expectedDisplayTime: time, width: s.width, height: s.height, mediaTime: t, presentedFrames: shown });
@@ -444,7 +453,7 @@ fill(cls('HTMLMediaElement'), {
     s.waiting.push(w);
     if (s.network === EMPTY) chooseMedia(this);
     s.wake?.();
-    if (s.ended) { s.ended = false; seekMedia(this, 0); }
+    if (s.ended && !s.live) { s.ended = false; seekMedia(this, 0); captureTracks(this); }
     if (s.paused) {
       s.paused = false;
       s.from = now(s); s.told = 0;
@@ -464,7 +473,7 @@ fill(cls('HTMLMediaElement'), {
     s.paused = true;
     if (s.id) N.mediaControl(s.id, 'play', 0);
     tell(this, 'timeupdate'); tell(this, 'pause');
-    showControls(this);
+    if (s.live) updateLive(this); else showControls(this);
     const list = { waiting: s.waiting.splice(0) };
     setTimeout(() => settlePlay(list, error('AbortError', 'The play() request was interrupted by a call to pause().')));
   },
@@ -480,13 +489,13 @@ fill(cls('HTMLMediaElement'), {
   get buffered() { const s = media(this); return new TimeRanges(SECRET, s.id ? N.mediaBuffered(s.id) : []); },
   get seekable() {
     const s = media(this);
-    if (s.ready === 0 && s.duration !== Infinity) return new TimeRanges(SECRET);
+    if (s.live || s.ready === 0 && s.duration !== Infinity) return new TimeRanges(SECRET);
     if (s.duration !== Infinity) return new TimeRanges(SECRET, s.duration > 0 ? [0, s.duration] : []);
     const l = N.mediaBuffered(s.id), live = s.source && sourceState(s.source).live;
     if (live) return new TimeRanges(SECRET, l.length ? [Math.min(live[0], l[0]), Math.max(live[1], l[l.length - 1])] : [...live]);
     return new TimeRanges(SECRET, l.length ? [0, l[l.length - 1]] : []);
   },
-  get played() { return new TimeRanges(SECRET, media(this).played); },
+  get played() { const s = media(this); return new TimeRanges(SECRET, s.live ? liveTime(s.live) > 0 ? [0, liveTime(s.live)] : [] : s.played); },
   get volume() { return media(this).volume; },
   set volume(v) {
     v = finiteNumber(v, 'volume');
@@ -495,32 +504,37 @@ fill(cls('HTMLMediaElement'), {
     media(this).volume = v; toVolume(this);
   },
   get muted() { return media(this).muted ?? this.defaultMuted ?? false; }, set muted(v) { const old = this.muted; media(this).muted = !!v; if (old !== !!v) toVolume(this); },
-  get playbackRate() { return media(this).rate; },
+  get playbackRate() { const s = media(this); return isStream(s.object) ? 1 : s.rate; },
   set playbackRate(v) {
     const s = media(this);
     v = finiteNumber(v, 'playbackRate');
+    if (isStream(s.object)) return;
     if (v < 0 || v > 0 && v < 0.0625 || v > 16) throw error('NotSupportedError', `Failed to set the 'playbackRate' property on 'HTMLMediaElement': The provided playback rate (${v}) is not in the supported playback range.`);
     if (s.rate === v) return;
     s.rate = v;
     if (s.id) N.mediaControl(s.id, 'rate', v);
     tell(this, 'ratechange');
   },
-  get defaultPlaybackRate() { return media(this).defaultRate; }, set defaultPlaybackRate(v) { v = finiteNumber(v, 'defaultPlaybackRate'); if (media(this).defaultRate === v) return; media(this).defaultRate = v; tell(this, 'ratechange'); },
+  get defaultPlaybackRate() { const s = media(this); return isStream(s.object) ? 1 : s.defaultRate; }, set defaultPlaybackRate(v) { v = finiteNumber(v, 'defaultPlaybackRate'); if (isStream(media(this).object) || media(this).defaultRate === v) return; media(this).defaultRate = v; tell(this, 'ratechange'); },
   get preservesPitch() { return media(this).pitch; }, set preservesPitch(v) { media(this).pitch = !!v; },
   get srcObject() { return media(this).object; },
   set srcObject(v) {
-    if (v !== null && v !== undefined && !(v instanceof MediaSource) && !(v instanceof Blob)) throw new TypeError("Failed to set the 'srcObject' property on 'HTMLMediaElement': Failed to convert value to 'MediaStream'.");
-    media(this).object = v ?? null; loadMedia(this);
+    if (v !== null && v !== undefined && !isStream(v) && !(v instanceof MediaSource) && !(v instanceof Blob)) throw new TypeError("Failed to set the 'srcObject' property on 'HTMLMediaElement': Failed to convert value to 'MediaStream'.");
+    const s = media(this), over = isStream(s.object) && !isStream(v) && s.rate !== s.defaultRate;
+    s.object = v ?? null; loadMedia(this);
+    if (over) tell(this, 'ratechange');
   },
   get mediaKeys() { return null; }, setMediaKeys() { return Promise.reject(error('NotSupportedError', 'Not supported.')); },
-  captureStream() { throw error('NotSupportedError', 'Not supported.'); },
   setSinkId() { return Promise.resolve(); }, get sinkId() { return ''; },
 });
+const preload = Object.getOwnPropertyDescriptor(cls('HTMLMediaElement').prototype, 'preload');
+// Nothing of a stream can be loaded ahead.
+extend(cls('HTMLMediaElement').prototype, { get preload() { return isStream(media(this).object) ? 'none' : call(preload.get, this); }, set preload(v) { call(preload.set, this, v); } });
 let frameId = 0;
 fill(cls('HTMLVideoElement'), {
   get videoWidth() { return media(this).ready ? media(this).width : 0; }, get videoHeight() { return media(this).ready ? media(this).height : 0; },
   get webkitDecodedFrameCount() { return this.getVideoPlaybackQuality().totalVideoFrames; }, get webkitDroppedFrameCount() { return this.getVideoPlaybackQuality().droppedVideoFrames; },
-  getVideoPlaybackQuality() { const s = media(this), [, , , a, b] = s.id ? N.mediaState(s.id) : [0, 0, 0, 0, 0]; return { creationTime: N.now(), droppedVideoFrames: b, totalVideoFrames: a + b, corruptedVideoFrames: 0 }; },
+  getVideoPlaybackQuality() { const s = media(this), [, , , a, b] = s.live ? [0, 0, 0, s.live.shown, 0] : s.id ? N.mediaState(s.id) : [0, 0, 0, 0, 0]; return { creationTime: N.now(), droppedVideoFrames: b, totalVideoFrames: a + b, corruptedVideoFrames: 0 }; },
   requestVideoFrameCallback(f) {
     if (!callable(f)) throw new TypeError("Failed to execute 'requestVideoFrameCallback' on 'HTMLVideoElement': parameter 1 is not of type 'Function'.");
     media(this).frames.push([++frameId, f]); return frameId;

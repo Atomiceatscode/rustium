@@ -62,6 +62,8 @@ struct State {
     failed: bool,
     /// Who gets the sound instead of the device.
     tap: Option<Tap>,
+    /// Who hears it as well, and whether anyone would without them.
+    ear: Option<Tap>,
 }
 /// Takes samples of all channels in turn, with how many there are and the
 /// rate.
@@ -192,6 +194,11 @@ impl Player {
     /// Has the sound go to someone else.
     pub fn divert(&self, tap: Tap) {
         self.change(|s| s.tap = Some(tap));
+    }
+
+    /// Lets someone listen too, whatever the volume is.
+    pub fn listen(&self, ear: Tap) {
+        self.change(|s| s.ear = Some(ear));
     }
 
     pub fn time(&self) -> f64 {
@@ -475,7 +482,11 @@ fn sound(shared: &Shared) {
         let now = s.now();
         let (speed, volume) = (s.rate, s.volume);
         let running = s.since.is_some();
-        let tap = s.tap.clone();
+        let (mut tap, ear) = (s.tap.clone(), s.ear.clone());
+        if ear.is_some() && tap.is_none() && (mute || crate::is_silent()) {
+            // Goes nowhere but there.
+            tap = Some(Arc::new(|_, _, _| {}));
+        }
         if tap.is_some() {
             // It goes by the clock of the system then.
             (speaker, mute) = (None, false);
@@ -536,7 +547,11 @@ fn sound(shared: &Shared) {
             drop(s);
             let per = channels as usize;
             let due = ((now + 0.03 * speed - from) * rate as f64).max(0.0) as usize * per;
-            let part: Vec<f32> = ready.drain(..due.min(ready.len())).map(|x| x * volume).collect();
+            let mut part: Vec<f32> = ready.drain(..due.min(ready.len())).collect();
+            if let Some(e) = ear.filter(|_| !part.is_empty()) {
+                e(&part, per, rate as f64 * speed);
+            }
+            part.iter_mut().for_each(|x| *x *= volume);
             from += (part.len() / per) as f64 / rate as f64;
             if !part.is_empty() {
                 tap(&part, per, rate as f64 * speed);
@@ -565,7 +580,11 @@ fn sound(shared: &Shared) {
             ready.drain(..n);
             from += n as f64 / (rate as f64 * per as f64);
         }
+        let copy: Vec<f32> = if ear.is_some() { ready.iter().take((0.3 * speed * rate as f64) as usize * per).copied().collect() } else { Vec::new() };
         let used = p.play(&mut ready, volume, speed, off.max(0.0));
+        if let Some(e) = ear.filter(|_| used > 0) {
+            e(&copy[..used.min(copy.len())], per, rate as f64 * speed);
+        }
         from += used as f64 / (rate as f64 * per as f64);
         s = shared.lock();
         // Small differences between the two clocks add up.

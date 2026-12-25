@@ -36,3 +36,58 @@ impl Speaker {
         0
     }
 }
+
+pub fn encodes(_: Codec) -> bool {
+    false
+}
+pub struct Encoded {
+    pub time: f64,
+    pub data: Vec<u8>,
+}
+pub struct Encoder;
+impl Encoder {
+    pub fn video(_: (u32, u32), _: u32) -> Option<Encoder> {
+        None
+    }
+    pub fn audio(_: u32, _: u16, _: u32) -> Option<Encoder> {
+        None
+    }
+    pub fn config(&self) -> Vec<u8> {
+        Vec::new()
+    }
+    pub fn push(&mut self, _: &[u8], _: f64, _: f64, _: bool) -> Option<Vec<Encoded>> {
+        None
+    }
+    pub fn drain(&mut self) -> Vec<Encoded> {
+        Vec::new()
+    }
+}
+
+pub fn devices(_: bool) -> Vec<(String, String)> {
+    Vec::new()
+}
+pub struct Microphone;
+impl Microphone {
+    pub fn open(_: &str) -> Option<Microphone> {
+        None
+    }
+    pub fn read(&mut self) -> Option<Vec<f32>> {
+        None
+    }
+}
+pub struct Camera;
+impl Camera {
+    pub fn open(_: &str, _: (u32, u32), _: f64) -> Option<Camera> {
+        None
+    }
+    pub fn read(&mut self) -> Option<Option<rustium_paint::Bitmap>> {
+        None
+    }
+}
+
+pub fn ask(_: &str) -> bool {
+    false
+}
+pub fn screen(_: (u32, u32)) -> Option<rustium_paint::Bitmap> {
+    None
+}

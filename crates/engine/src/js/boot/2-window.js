@@ -1688,12 +1688,12 @@ class Clipboard extends EventTarget {
 }
 expose('Clipboard', Clipboard);
 const CLIPBOARD = new Clipboard(SECRET);
-class PermissionStatus extends EventTarget { #n; constructor(key = 0, n) { secret(key); super(); this.#n = n; } get name() { return this.#n; } get state() { return 'denied'; } }
+class PermissionStatus extends EventTarget { #n; constructor(key = 0, n) { secret(key); super(); this.#n = n; } get name() { return this.#n; } get state() { return Object.hasOwn(consent, this.#n) ? consent[this.#n] : 'denied'; } }
 N.handlers(PermissionStatus.prototype, ['change']);
 expose('PermissionStatus', PermissionStatus);
-class Permissions { constructor(key = 0) { secret(key); } async query({ name }) { return new PermissionStatus(SECRET, `${name}`); } }
+class Permissions { constructor(key = 0) { secret(key); } async query({ name }) { const s = new PermissionStatus(SECRET, `${name}`); if (Object.hasOwn(consent, `${name}`)) permissionsSeen.add(s); return s; } }
 expose('Permissions', Permissions);
-const PERMISSIONS = new Permissions(SECRET);
+const PERMISSIONS = new Permissions(SECRET), permissionsSeen = new Set();
 expose('Navigator', Navigator);
 const navigator = new Navigator(SECRET);
 

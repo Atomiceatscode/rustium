@@ -238,6 +238,8 @@ pub(crate) struct Gl {
     errors: RefCell<Vec<u32>>,
     lost: Cell<bool>,
     changed: Cell<bool>,
+    /// How often something was drawn.
+    pub drawn: Cell<u32>,
     /// Something was drawn since the samples were last put together.
     stale: Cell<bool>,
     /// The picture was shown, and is to be cleared before the next drawing.
@@ -384,6 +386,7 @@ impl Gl {
             errors: RefCell::default(),
             lost: Cell::new(false),
             changed: Cell::new(true),
+            drawn: Cell::new(0),
             stale: Cell::new(false),
             shown: Cell::new(false),
             kept: RefCell::default(),
@@ -637,6 +640,7 @@ impl Gl {
         }
         self.stale.set(true);
         self.kept.take();
+        self.drawn.set(self.drawn.get() + 1);
         if !self.changed.replace(true) {
             if self.node.is_some() {
                 core(vm).canvas_changed = true;
@@ -672,7 +676,7 @@ impl Gl {
         self.refresh(true);
         self.read()
     }
-    fn read(&self) -> Bitmap {
+    pub fn read(&self) -> Bitmap {
         let (w, h) = self.screen.borrow().size;
         let mut pixels = vec![[0u8; 4]; (w * h) as usize];
         let mut exact = None;

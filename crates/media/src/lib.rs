@@ -9,9 +9,11 @@ mod bits;
 mod buffer;
 mod flac;
 mod mp4;
+mod mux;
 mod ogg;
 mod player;
 mod plain;
+mod record;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod system;
@@ -27,8 +29,10 @@ mod webm;
 mod whole;
 
 pub use buffer::{Buffer, Ranges};
+pub use mux::Container;
 pub use player::{Frame, Player};
-pub use system::{enter, Speaker};
+pub use record::{encodes, News, Plan, Planes, Recorder};
+pub use system::{ask, devices, enter, screen, Camera, Microphone, Speaker};
 pub use whole::{decode_all, Sound};
 pub use system::decodes;
 pub use types::{can_play, split_type, Support};

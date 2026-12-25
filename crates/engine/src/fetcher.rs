@@ -42,6 +42,8 @@ pub enum Kind {
     Connect(u64),
     /// News of a player of sound or video, by its number.
     Media(u32),
+    /// Something from a camera, a microphone or a recorder.
+    Capture(u32),
     /// News of the databases that a page uses.
     Idb,
     /// News of service workers.
@@ -269,7 +271,7 @@ fn next(rx: &Mutex<Receiver<Order>>) -> Option<Order> {
 fn run(job: &Job, response: Result<Response, String>) -> Result<Payload, String> {
     let r = response?;
     match &job.kind {
-        Kind::Document | Kind::Download(_) | Kind::Fetch(_) | Kind::Socket(_) | Kind::Mail(_) | Kind::Worker(_) | Kind::Connect(_) | Kind::Media(_) | Kind::Idb | Kind::Service | Kind::Audio | Kind::Timing | Kind::Wake => Ok(Payload::Response(r)),
+        Kind::Document | Kind::Download(_) | Kind::Fetch(_) | Kind::Socket(_) | Kind::Mail(_) | Kind::Worker(_) | Kind::Connect(_) | Kind::Media(_) | Kind::Capture(_) | Kind::Idb | Kind::Service | Kind::Audio | Kind::Timing | Kind::Wake => Ok(Payload::Response(r)),
         Kind::Preload(k) if k.starts_with("prefetch:") => Ok(Payload::Response(r)),
         _ if r.status >= 400 && !matches!(job.kind, Kind::Image(_)) => Err(format!("HTTP status {}", r.status)),
         Kind::Sheet(_) | Kind::Script(_) | Kind::Preload(_) | Kind::Ahead(_) | Kind::External(_) => Ok(Payload::Response(r)),

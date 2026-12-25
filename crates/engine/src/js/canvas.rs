@@ -25,6 +25,8 @@ pub(crate) struct Surface {
     styles: RefCell<Vec<[Value; 2]>>,
     font: RefCell<Vec<Rc<str>>>,
     changed: Cell<bool>,
+    /// How often it did.
+    count: Cell<u32>,
     /// What draws the picture instead of the 2D context.
     gl: Option<Rc<webgl::Gl>>,
 }
@@ -67,6 +69,7 @@ impl Surface {
             }
             g.resize(size);
             self.changed.set(true);
+            self.count.set(self.count.get() + self.count.get().min(1));
             return;
         }
         let mut c = self.context.borrow_mut();
@@ -75,6 +78,16 @@ impl Surface {
         *self.styles.borrow_mut() = vec![[Value::Undefined; 2]];
         *self.font.borrow_mut() = vec!["10px sans-serif".into()];
         self.changed.set(true);
+        self.count.set(self.count.get() + self.count.get().min(1));
+    }
+    /// How often it was drawn on. Making an empty one larger does not count.
+    pub fn changes(&self) -> u32 {
+        self.count.get() + self.gl.as_ref().map_or(0, |g| g.drawn.get())
+    }
+    /// What was drawn last with WebGL, and whether it may be read.
+    pub fn shown(&self) -> Option<(Rc<Bitmap>, bool)> {
+        let g = self.gl.as_ref()?;
+        Some((Rc::new(g.read()), self.context.borrow().clean))
     }
     /// The pixels, if they changed since the last time.
     pub fn take_changes(&self) -> Option<Bitmap> {
@@ -108,6 +121,7 @@ fn surface(vm: &mut Vm, this: Value) -> Res<Rc<Surface>> {
 /// Notes that a surface was drawn on.
 fn drawn(vm: &mut Vm, s: &Surface) {
     s.changed.set(true);
+    s.count.set(s.count.get() + 1);
     if s.node.is_some() {
         core(vm).canvas_changed = true;
     } else {
@@ -931,7 +945,7 @@ pub(super) const DEFS: &[Def] = &[
     },
 ];
 
-fn new_bitmap(vm: &mut Vm, b: Bitmap, clean: bool) -> Value {
+pub(super) fn new_bitmap(vm: &mut Vm, b: Bitmap, clean: bool) -> Value {
     Value::Obj(new_object(vm, c::IMAGE_BITMAP, 0, Some(Rc::new(BitmapData(RefCell::new(Some(Rc::new(b))), clean)))))
 }
 
@@ -967,6 +981,7 @@ pub(super) fn new_surface(vm: &mut Vm, n: Option<NodeId>, size: (u32, u32), opaq
         styles: RefCell::default(),
         font: RefCell::default(),
         changed: Cell::new(true),
+        count: Cell::new(0),
         gl,
     });
     if s.gl.is_none() {
@@ -1104,6 +1119,11 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             Ok(Value::Undefined)
         }),
         // The contents as a file: its type and bytes.
+        M::Fn("canvasTainted", 1, |vm, _, args| {
+            let n = node_arg(vm, args, 0)?;
+            let dirty = core(vm).canvases.get(&n).is_some_and(|s| !s.context.borrow().clean);
+            Ok(Value::Bool(dirty))
+        }),
         M::Fn("canvasEncode", 3, |vm, _, args| {
             let (b, clean) = image_source(vm, arg(args, 0), false)?.expect("canvases have pixels");
             if !clean {

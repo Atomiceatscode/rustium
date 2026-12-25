@@ -334,7 +334,6 @@ extend(global.HTMLCanvasElement.prototype, {
     showOn(o, port2);
     return o;
   },
-  captureStream() { throw error('NotSupportedError', 'Not supported.'); },
 });
 // What is drawn on an offscreen canvas that belongs to an element is sent to
 // it once the script that draws is over.

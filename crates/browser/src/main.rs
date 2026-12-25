@@ -17,12 +17,15 @@ use std::process::ExitCode;
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 extern "C" {
     fn mi_option_set(option: std::ffi::c_int, value: std::ffi::c_long);
+    fn mi_collect(force: bool);
 }
 /// Has threads that use little memory, such as workers, reserve little.
 fn tune_allocator() {
     const EAGER_COMMIT_DELAY: std::ffi::c_int = 14;
     // SAFETY: the allocator lets this change at any time.
     unsafe { mi_option_set(EAGER_COMMIT_DELAY, 4) }
+    // SAFETY: only looks through what this thread has freed.
+    rustium_engine::tidy_with(|| unsafe { mi_collect(true) });
 }
 
 const HELP: &str = "\
@@ -44,6 +47,8 @@ Options:
   --disable-javascript          Do not run scripts
   --evaluate=CODE               Run a script in the loaded page, print the result
   --input-from-console          Let the page play a user: see `Script` in headless.rs
+  --use-fake-device-for-media-stream  Pretend that there are a camera and a microphone
+  --use-fake-ui-for-media-stream  Let pages use them without asking
   --host-resolver-rules=RULES   Look for hosts elsewhere, as with MAP *.test 127.0.0.1
   --until-console=TEXT          Stop once the page logs a message starting so
   --reftest                     Wait while the root element has the class reftest-wait
@@ -70,6 +75,8 @@ pub struct Options {
     pub evaluate: Vec<String>,
     pub until_console: Option<String>,
     pub input_from_console: bool,
+    pub fake_devices: bool,
+    pub fake_consent: bool,
     pub urls: Vec<Url>,
 }
 
@@ -96,6 +103,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
         evaluate: Vec::new(),
         until_console: None,
         input_from_console: false,
+        fake_devices: false,
+        fake_consent: false,
         urls: Vec::new(),
     };
     for a in args {
@@ -131,6 +140,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
             "disable-javascript" => o.scripting = false,
             "evaluate" => o.evaluate.push(value.ok_or_else(bad)?.to_string()),
             "input-from-console" => o.input_from_console = true,
+            "use-fake-device-for-media-stream" => o.fake_devices = true,
+            "use-fake-ui-for-media-stream" => o.fake_consent = true,
             "host-resolver-rules" => rustium_net::map_hosts(value.ok_or_else(bad)?),
             "until-console" => o.until_console = Some(value.ok_or_else(bad)?.to_string()),
             "version" => return Ok(Command::Print(format!("Rustium {}\n", env!("CARGO_PKG_VERSION")))),
@@ -185,6 +196,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    rustium_engine::pretend(options.fake_devices, options.fake_consent);
     let result = if options.headless {
         // Layout recurses to the depth of the page.
         let t = std::thread::Builder::new().stack_size(256 << 20).spawn(move || headless::run(&options));

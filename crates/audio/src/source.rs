@@ -217,6 +217,35 @@ impl Tap {
         *at += (Q as f64 * step).round() as u64;
         out
     }
+    /// What has come after frame `at`, of as many channels in turn as wanted
+    /// and at another rate. `at` is moved on.
+    pub fn pull(&self, at: &mut f64, channels: usize, rate: f64) -> Vec<f32> {
+        if self.channels.is_empty() || self.rate <= 0.0 {
+            return Vec::new();
+        }
+        *at = at.max(self.first as f64);
+        let step = self.rate / rate;
+        let n = ((self.last as f64 - 1.0 - *at) / step).floor().max(0.0) as usize;
+        let from = *at - self.first as f64;
+        let mut out = vec![0.0; n * channels];
+        let there = self.channels.len();
+        for (c, own) in self.channels.iter().enumerate().take(if channels == 1 { there } else { channels }) {
+            for i in 0..n {
+                let x = from + i as f64 * step;
+                let (k, f) = (x as usize, x.fract() as f32);
+                let a = own.get(k).copied().unwrap_or(0.0);
+                let v = if f == 0.0 { a } else { a + (own.get(k + 1).copied().unwrap_or(a) - a) * f };
+                if channels == 1 {
+                    out[i] += v / there as f32;
+                } else {
+                    // One channel is heard on both sides.
+                    out[i * channels + c..(i + 1) * channels].iter_mut().take(if there == 1 { channels } else { 1 }).for_each(|o| *o = v);
+                }
+            }
+        }
+        *at += n as f64 * step;
+        out
+    }
     /// All from `at` on, one list for each channel.
     pub fn take(&self, at: &mut u64) -> Vec<Vec<f32>> {
         let skip = (at.saturating_sub(self.first) as usize).min(self.channels.first().map_or(0, |c| c.len()));

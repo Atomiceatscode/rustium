@@ -175,3 +175,47 @@ fn ogg_pages() {
     let got: Vec<_> = packets(&out).map(|p| (p.pts, (p.duration * 1000.0).round(), p.data.len())).collect();
     assert_eq!(got, [(0.0, 20.0, 300), (0.02, 10.0, 2)]);
 }
+
+/// What is recorded can be read again.
+#[test]
+fn recordings_can_be_read() {
+    use crate::{Codec, Container, News, Plan, Recorder};
+    for container in [Container::Webm, Container::Matroska] {
+        let (tell, news) = std::sync::mpsc::channel();
+        let plan = Plan {
+            container,
+            video: Some(Codec::Vp8),
+            audio: Some(Codec::Opus),
+            channels: 2,
+            video_rate: 500_000,
+            audio_rate: 64_000,
+            constant: false,
+            key_time: None,
+            key_count: None,
+        };
+        let mut n = 0;
+        let source = move |out: &mut Vec<f32>| {
+            out.extend((n..n + 960).flat_map(|i| [(i as f32 * 0.05).sin() * 0.5; 2]));
+            n += 960;
+        };
+        let r = Recorder::new(plan, Some(Box::new(source)), move |n| drop(tell.send(n))).unwrap();
+        for i in 0..5u8 {
+            r.picture(std::sync::Arc::new(rustium_paint::Bitmap::from_rgba(64, 48, &[i * 40, 0, 200, 255].repeat(64 * 48))));
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        r.stop();
+        let mut bytes = Vec::new();
+        loop {
+            match news.recv_timeout(std::time::Duration::from_secs(20)).unwrap() {
+                News::Bytes(b) => bytes.extend(b),
+                News::Done => break,
+                News::Failed => panic!("the recording failed"),
+                News::Flushed(_) => {}
+            }
+        }
+        assert!(bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]));
+        let s = crate::decode_all(&bytes).expect("no sound");
+        let loudest = s.samples.iter().fold(0.0f32, |a, b| a.max(b.abs()));
+        assert!((0.4..0.6).contains(&loudest), "{loudest}");
+    }
+}

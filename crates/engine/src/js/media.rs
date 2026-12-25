@@ -54,6 +54,24 @@ struct Window {
 }
 
 impl Media {
+    pub fn node(&self) -> NodeId {
+        self.node
+    }
+    pub fn is_hidden(&self) -> bool {
+        self.hidden
+    }
+    /// Shows a picture that does not come from the player.
+    pub fn show(&mut self, b: Rc<Bitmap>, clean: bool) {
+        (self.picture, self.clean) = (Some(b), clean);
+    }
+    /// Has a tap hear what is played, if scripts may.
+    pub fn listen(&self, tap: Arc<Mutex<Tap>>) {
+        let clean = self.clean;
+        self.player.listen(Arc::new(move |l, channels, rate| {
+            let mut t = tap.lock().unwrap_or_else(|e| e.into_inner());
+            if clean { t.pour(l, channels, rate) } else { t.pour(&vec![0.0; l.len()], channels, rate) }
+        }));
+    }
     /// Has the sound go to an audio context, which hears nothing of files that
     /// scripts may not read.
     fn divert(&self) {
@@ -192,7 +210,7 @@ impl Core {
             self.show_video(n, b);
         }
     }
-    fn show_video(&mut self, n: NodeId, b: Rc<Bitmap>) {
+    pub(super) fn show_video(&mut self, n: NodeId, b: Rc<Bitmap>) {
         let key = format!("video:{}", n.0);
         let old = self.res.images.insert(key, b.clone());
         if old.is_none_or(|o| o.size != b.size) {

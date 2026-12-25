@@ -12,6 +12,10 @@ use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED};
 
+#[path = "windows_make.rs"]
+mod make;
+pub use make::*;
+
 /// What a thread needs while it uses the system.
 pub struct Entered {
     com: bool,
@@ -57,13 +61,14 @@ fn is_video(c: Codec) -> bool {
 }
 
 /// The decoders for a codec, best first.
-#[allow(non_snake_case)]
 fn find(c: Codec) -> Vec<IMFActivate> {
+    transforms(c, if is_video(c) { MFT_CATEGORY_VIDEO_DECODER } else { MFT_CATEGORY_AUDIO_DECODER }, false)
+}
+/// What is there of a kind that takes a codec, or that makes it.
+#[allow(non_snake_case)]
+fn transforms(c: Codec, category: GUID, makes: bool) -> Vec<IMFActivate> {
     let Some(guidSubtype) = subtype(c) else { return Vec::new() };
-    let (category, guidMajorType) = match is_video(c) {
-        true => (MFT_CATEGORY_VIDEO_DECODER, MFMediaType_Video),
-        false => (MFT_CATEGORY_AUDIO_DECODER, MFMediaType_Audio),
-    };
+    let guidMajorType = if is_video(c) { MFMediaType_Video } else { MFMediaType_Audio };
     let info = MFT_REGISTER_TYPE_INFO { guidMajorType, guidSubtype };
     let flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER;
     let (mut list, mut n) = (std::ptr::null_mut(), 0);
@@ -71,7 +76,8 @@ fn find(c: Codec) -> Vec<IMFActivate> {
     // SAFETY: the system hands over an array of `n` pointers, each of which
     // is taken once, and which is freed afterwards.
     unsafe {
-        if MFTEnumEx(category, flags, Some(&info), None, &mut list, &mut n).is_ok() && !list.is_null() {
+        let (from, to) = if makes { (None, Some(&info as *const _)) } else { (Some(&info as *const _), None) };
+        if MFTEnumEx(category, flags, from, to, &mut list, &mut n).is_ok() && !list.is_null() {
             out.extend((0..n as usize).filter_map(|i| list.add(i).read()));
             CoTaskMemFree(Some(list as *const _));
         }
@@ -230,35 +236,14 @@ impl Transform {
                 o.float = kind == MFAudioFormat_Float;
                 return Ok(());
             }
-            let size = t.GetUINT64(&MF_MT_FRAME_SIZE)?;
-            (o.width, o.height) = ((size >> 32) as usize, size as u32 as usize);
-            o.stride = t.GetUINT32(&MF_MT_DEFAULT_STRIDE).map_or(o.width, |s| (s as i32).unsigned_abs() as usize).max(o.width);
-            o.crop = (0, 0, o.width, o.height);
-            // MFVideoArea: two fixed-point offsets, then the size.
-            let mut area = [0u8; 16];
-            if t.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut area, None).is_ok() {
-                let short = |i: usize| i16::from_le_bytes([area[i], area[i + 1]]).max(0) as usize;
-                let long = |i: usize| i32::from_le_bytes([area[i], area[i + 1], area[i + 2], area[i + 3]]).max(0) as usize;
-                let (x, y, w, h) = (short(2), short(6), long(8), long(12));
-                if w > 0 && h > 0 && x + w <= o.width && y + h <= o.height {
-                    o.crop = (x, y, w, h);
-                }
-            }
-            let hd = match t.GetUINT32(&MF_MT_YUV_MATRIX).map(|m| MFVideoTransferMatrix(m as i32)) {
-                Ok(m) if m == MFVideoTransferMatrix_BT709 => true,
-                Ok(m) if m == MFVideoTransferMatrix_BT601 => false,
-                _ => o.crop.3 >= 720,
-            };
-            let full = t.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).is_ok_and(|r| r == MFNominalRange_0_255.0 as u32);
-            o.matrix = Matrix::new(hd, full);
-            Ok(())
+            o.pictures(&t)
         }
     }
 
     fn push(&mut self, p: &Packet, out: &mut Vec<Decoded>) -> Result<()> {
         let sample = match &self.units {
-            Some((n, sets)) => sample(&start_codes(&p.data, *n, if p.key { sets } else { &[] }), p)?,
-            None => sample(&p.data, p)?,
+            Some((n, sets)) => sample(&start_codes(&p.data, *n, if p.key { sets } else { &[] }), p.pts, p.duration, p.key)?,
+            None => sample(&p.data, p.pts, p.duration, p.key)?,
         };
         for _ in 0..3 {
             // SAFETY: the sample was just made and has one buffer.
@@ -276,28 +261,12 @@ impl Transform {
     /// Takes everything that is ready.
     fn pull(&mut self, out: &mut Vec<Decoded>) -> Result<()> {
         loop {
-            // SAFETY: the output has a sample with room for what was asked,
-            // unless the decoder makes its own; both are released once.
-            let sample = unsafe {
-                let info = self.mft.GetOutputStreamInfo(0)?;
-                let own = info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
-                let sample = if own { None } else { Some(empty(info.cbSize)?) };
-                let mut data = [MFT_OUTPUT_DATA_BUFFER { pSample: ManuallyDrop::new(sample), ..Default::default() }];
-                let mut status = 0;
-                let r = self.mft.ProcessOutput(0, &mut data, &mut status);
-                let sample = ManuallyDrop::take(&mut data[0].pSample);
-                drop(ManuallyDrop::take(&mut data[0].pEvents));
-                match r {
-                    Ok(()) => sample,
-                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
-                    Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                        self.choose_output()?;
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                }
-            };
-            out.extend(sample.and_then(|s| self.unpack(&s).ok()).flatten());
+            match process(&self.mft) {
+                Ok(s) => out.extend(s.and_then(|s| self.unpack(&s).ok()).flatten()),
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
+                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => self.choose_output()?,
+                Err(e) => return Err(e),
+            }
         }
     }
 
@@ -325,6 +294,54 @@ impl Transform {
         }
     }
 }
+impl Output {
+    /// Reads how pictures lie in memory.
+    fn pictures(&mut self, t: &IMFMediaType) -> Result<()> {
+        let o = self;
+        // SAFETY: plain calls on objects that live long enough.
+        unsafe {
+            let size = t.GetUINT64(&MF_MT_FRAME_SIZE)?;
+            (o.width, o.height) = ((size >> 32) as usize, size as u32 as usize);
+            o.stride = t.GetUINT32(&MF_MT_DEFAULT_STRIDE).map_or(o.width, |s| (s as i32).unsigned_abs() as usize).max(o.width);
+            o.crop = (0, 0, o.width, o.height);
+            // MFVideoArea: two fixed-point offsets, then the size.
+            let mut area = [0u8; 16];
+            if t.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut area, None).is_ok() {
+                let short = |i: usize| i16::from_le_bytes([area[i], area[i + 1]]).max(0) as usize;
+                let long = |i: usize| i32::from_le_bytes([area[i], area[i + 1], area[i + 2], area[i + 3]]).max(0) as usize;
+                let (x, y, w, h) = (short(2), short(6), long(8), long(12));
+                if w > 0 && h > 0 && x + w <= o.width && y + h <= o.height {
+                    o.crop = (x, y, w, h);
+                }
+            }
+            let hd = match t.GetUINT32(&MF_MT_YUV_MATRIX).map(|m| MFVideoTransferMatrix(m as i32)) {
+                Ok(m) if m == MFVideoTransferMatrix_BT709 => true,
+                Ok(m) if m == MFVideoTransferMatrix_BT601 => false,
+                _ => o.crop.3 >= 720,
+            };
+            let full = t.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).is_ok_and(|r| r == MFNominalRange_0_255.0 as u32);
+            o.matrix = Matrix::new(hd, full);
+            Ok(())
+        }
+    }
+}
+
+/// Takes the next thing out of a transform.
+fn process(mft: &IMFTransform) -> Result<Option<IMFSample>> {
+    // SAFETY: the output has a sample with room for what was asked, unless
+    // the transform makes its own; both are released once.
+    unsafe {
+        let info = mft.GetOutputStreamInfo(0)?;
+        let own = info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
+        let sample = if own { None } else { Some(empty(info.cbSize)?) };
+        let mut data = [MFT_OUTPUT_DATA_BUFFER { pSample: ManuallyDrop::new(sample), ..Default::default() }];
+        let mut status = 0;
+        let r = mft.ProcessOutput(0, &mut data, &mut status);
+        let sample = ManuallyDrop::take(&mut data[0].pSample);
+        drop(ManuallyDrop::take(&mut data[0].pEvents));
+        r.map(|()| sample)
+    }
+}
 
 fn empty(size: u32) -> Result<IMFSample> {
     // SAFETY: plain calls on objects that live long enough.
@@ -334,7 +351,7 @@ fn empty(size: u32) -> Result<IMFSample> {
         Ok(sample)
     }
 }
-fn sample(data: &[u8], p: &Packet) -> Result<IMFSample> {
+fn sample(data: &[u8], time: f64, duration: f64, key: bool) -> Result<IMFSample> {
     // SAFETY: the buffer has room for `data`, and is unlocked before use.
     unsafe {
         let sample = empty(data.len() as u32)?;
@@ -344,9 +361,9 @@ fn sample(data: &[u8], p: &Packet) -> Result<IMFSample> {
         std::ptr::copy_nonoverlapping(data.as_ptr(), to, data.len());
         buffer.Unlock()?;
         buffer.SetCurrentLength(data.len() as u32)?;
-        sample.SetSampleTime((p.pts * 1e7).round() as i64)?;
-        sample.SetSampleDuration((p.duration * 1e7).round() as i64)?;
-        if p.key {
+        sample.SetSampleTime((time * 1e7).round() as i64)?;
+        sample.SetSampleDuration((duration * 1e7).round() as i64)?;
+        if key {
             sample.SetUINT32(&MFSampleExtension_CleanPoint, 1)?;
         }
         Ok(sample)

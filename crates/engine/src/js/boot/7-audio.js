@@ -3,48 +3,6 @@
 // Contexts, nodes and parameters: https://webaudio.github.io/web-audio-api/.
 // The sound itself is worked out on another thread (`audio.rs`), which knows
 // contexts and nodes by numbers.
-const streamTracks = new WeakMap(), makeTrack = (d) => { const t = new MediaStreamTrack(SECRET); streamTracks.set(t, { id: uuid(), label: '', enabled: true, muted: false, state: 'live', ...d }); return t; };
-class MediaStreamTrack extends EventTarget {
-  constructor(key = 0) { secret(key); super(); }
-  static #of(t) { const s = streamTracks.get(t); if (!s) throw new TypeError('Illegal invocation'); return s; }
-  get kind() { return MediaStreamTrack.#of(this).kind; } get id() { return MediaStreamTrack.#of(this).id; } get label() { return MediaStreamTrack.#of(this).label; }
-  get enabled() { return MediaStreamTrack.#of(this).enabled; } set enabled(v) { MediaStreamTrack.#of(this).enabled = !!v; }
-  get muted() { return MediaStreamTrack.#of(this).muted; } get readyState() { return MediaStreamTrack.#of(this).state; }
-  get contentHint() { return MediaStreamTrack.#of(this).hint ?? ''; }
-  set contentHint(v) { const s = MediaStreamTrack.#of(this); v = `${v}`; if ((s.kind === 'audio' ? ['', 'speech', 'speech-recognition', 'music'] : ['', 'motion', 'detail', 'text']).includes(v)) s.hint = v; }
-  clone() { const s = MediaStreamTrack.#of(this); return makeTrack({ ...s, id: uuid() }); }
-  stop() { MediaStreamTrack.#of(this).state = 'ended'; }
-  getCapabilities() { return {}; } getConstraints() { return { ...MediaStreamTrack.#of(this).constraints }; } getSettings() { return { deviceId: MediaStreamTrack.#of(this).id }; }
-  applyConstraints(c = {}) { const s = MediaStreamTrack.#of(this); if (s.state === 'live') s.constraints = { ...c }; return Promise.resolve(); }
-}
-N.handlers(MediaStreamTrack.prototype, ['mute', 'unmute', 'ended']);
-if (N.isPage()) expose('MediaStreamTrack', MediaStreamTrack);
-const streamLists = new WeakMap(), streamList = (s) => { const l = streamLists.get(s); if (!l) throw new TypeError('Illegal invocation'); return l; };
-class MediaStream extends EventTarget {
-  #id = uuid();
-  constructor(from = undefined) {
-    super();
-    const l = [];
-    if (from !== undefined) for (const t of streamLists.get(from)?.values() ?? sequence(from, 'value')) {
-      if (!streamTracks.has(t)) throw new TypeError("Failed to construct 'MediaStream': Failed to convert value to 'MediaStreamTrack'.");
-      if (!l.includes(t)) l.push(t);
-    }
-    streamLists.set(this, l);
-  }
-  get id() { return this.#id; }
-  get active() { return streamList(this).some((t) => t.readyState === 'live'); }
-  getTracks() { return [...streamList(this)]; }
-  getAudioTracks() { return streamList(this).filter((t) => t.kind === 'audio'); }
-  getVideoTracks() { return streamList(this).filter((t) => t.kind === 'video'); }
-  getTrackById(id) { need(arguments, 1, 'getTrackById', 'MediaStream'); return streamList(this).find((t) => t.id === `${id}`) ?? null; }
-  addTrack(t) { MediaStream.#track(t, 'addTrack'); const l = streamList(this); if (!l.includes(t)) l.push(t); }
-  removeTrack(t) { MediaStream.#track(t, 'removeTrack'); const l = streamList(this), i = l.indexOf(t); if (i >= 0) l.splice(i, 1); }
-  clone() { return new MediaStream(streamList(this).map((t) => t.clone())); }
-  static #track(t, how) { if (!streamTracks.has(t)) throw new TypeError(`Failed to execute '${how}' on 'MediaStream': parameter 1 is not of type 'MediaStreamTrack'.`); }
-}
-N.handlers(MediaStream.prototype, ['addtrack', 'removetrack', 'active', 'inactive']);
-if (N.isPage()) expose('MediaStream', MediaStream, { alias: ['webkitMediaStream'] });
-
 if (N.isPage()) {
   const { Float32Array, Float64Array, WeakRef, FinalizationRegistry } = global;
   const MOST = 3.4028234663852886e38;
@@ -849,7 +807,7 @@ if (N.isPage()) {
       if (!streamLists.has(m)) throw new TypeError(`${how}: Failed to convert value to 'MediaStream'.`);
       const [track] = m.getAudioTracks().sort((a, b) => a.id < b.id ? -1 : 1);
       if (!track) throw error('InvalidStateError', `${how}: MediaStream has no audio track`);
-      this.#stream = m; begin(this, c, 'stream', { ins: 0, more: [streamTracks.get(track).tap] });
+      this.#stream = m; begin(this, c, 'stream', { ins: 0, more: [trackOf(track).source.tap] });
     }
     get mediaStream() { return this.#stream; }
   }
@@ -859,28 +817,9 @@ if (N.isPage()) {
       const [c, o, how] = start(arguments, 'MediaStreamAudioDestinationNode'); realtime(context, 'MediaStreamAudioDestinationNode', how); super(SECRET);
       const [tap] = N.audio(['tap']);
       begin(this, c, 'record', { o, how, outs: 0, mode: 'explicit', more: [tap] });
-      this.#stream = new MediaStream([makeTrack({ kind: 'audio', label: 'MediaStreamAudioDestinationNode', tap })]);
+      this.#stream = new MediaStream([makeTrack({ kind: 'audio', label: 'MediaStreamAudioDestinationNode', tap, rate: c.sampleRate ?? context.sampleRate })]);
     }
     get stream() { return this.#stream; }
-  }
-
-  // -- devices --
-  if (global.isSecureContext) {
-    class MediaDevices extends EventTarget {
-      constructor(key = 0) { secret(key); super(); }
-      enumerateDevices() { return Promise.resolve([]); }
-      getSupportedConstraints() { return Object.fromEntries(['aspectRatio', 'autoGainControl', 'channelCount', 'deviceId', 'echoCancellation', 'facingMode', 'frameRate', 'groupId', 'height', 'noiseSuppression', 'sampleRate', 'sampleSize', 'width'].map((n) => [n, true])); }
-      async getUserMedia(constraints = {}) {
-        const { audio = false, video = false } = options(constraints, 'MediaStreamConstraints', executing('getUserMedia', 'MediaDevices'));
-        if (!audio && !video) throw new TypeError("Failed to execute 'getUserMedia' on 'MediaDevices': At least one of audio and video must be requested");
-        throw error('NotFoundError', 'Requested device not found');
-      }
-      async getDisplayMedia() { throw error('NotAllowedError', 'Permission denied'); }
-    }
-    N.handlers(MediaDevices.prototype, ['devicechange']);
-    expose('MediaDevices', MediaDevices);
-    const devices = new MediaDevices(SECRET);
-    extend(Object.getPrototypeOf(navigator), { get mediaDevices() { return devices; } });
   }
 
   // -- worklets --
@@ -1057,6 +996,7 @@ register('workletScope', (sampleRate, portId) => {
 // ---- parts that run when they are needed ---------------------------------
 
 const partsRun = [], shared = { Object, Reflect, Map, WeakMap, TypeError, Promise, Event, setTimeout, secret, SECRET, expose, extend, error, need, dictionary, call, isView: ArrayBuffer.isView,
+  Blob, EventTarget, Set, clearTimeout, streamLists, trackOf, watchTrack, watchStream, captureSinks,
   canvasOf, contextOf, offscreen, OffscreenCanvas, ImageData, imageBytes, ImageBitmap: global.ImageBitmap };
 function lazily(i) { return partsRun[i] ??= N.part(i)(N, global, shared); }
 register('part', lazily);
