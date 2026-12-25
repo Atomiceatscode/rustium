@@ -95,6 +95,8 @@ pub(crate) struct Def {
 /// What the bindings remember.
 #[derive(Default)]
 pub(crate) struct Js {
+    /// Whether the boot code has to know what the user turns to.
+    pub attending: bool,
     pub protos: Vec<ObjId>,
     pub ctors: Vec<ObjId>,
     pub wrappers: Vec<Option<ObjId>>,
@@ -766,6 +768,8 @@ const BOOT: &str = concat!(
     include_str!("boot/3-dom.js"),
     include_str!("boot/3-markup.js"),
     include_str!("boot/3-popover.js"),
+    include_str!("boot/4-interest.js"),
+    include_str!("boot/4-small.js"),
     include_str!("boot/3-navigation.js"),
     include_str!("boot/3-media.js"),
     include_str!("boot/3-tracks.js"),

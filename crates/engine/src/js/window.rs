@@ -1169,6 +1169,22 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             core.mark(crate::core::Dirty::Style);
             Ok(Value::Undefined)
         }),
+        M::Fn("setInterest", 3, |vm, _, args| {
+            let n = node_arg(vm, args, 0)?;
+            let (bit, on) = (vm.to_uint32(arg(args, 1))? as u8, vm.truthy(arg(args, 2)));
+            let core = core(vm);
+            if let Some(e) = core.doc.element_mut(n) {
+                e.state.interest = if on { e.state.interest | bit } else { e.state.interest & !bit };
+            }
+            core.mark(crate::core::Dirty::Style);
+            Ok(Value::Undefined)
+        }),
+        M::Fn("attending", 1, |vm, _, args| {
+            js(vm).attending = vm.truthy(arg(args, 0));
+            Ok(Value::Undefined)
+        }),
+        // How often the user has done something with the page.
+        M::Fn("activations", 0, |vm, _, _| Ok(Value::Num(core(vm).activations as f64))),
         M::Fn("beforeFrame", 1, |vm, _, args| {
             js(vm).timers.frames.push((EARLY, arg(args, 0)));
             Ok(Value::Undefined)

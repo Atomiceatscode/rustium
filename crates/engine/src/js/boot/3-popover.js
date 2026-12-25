@@ -124,6 +124,7 @@ function openPopover(e, loud, source = null) {
       list.push(e);
     }
     s.mode = type;
+    if (type !== 'manual') s.watch = watchClose(() => true, () => hidePopover(e, true, true, false));
     s.back = null;
     s.invoker = source;
     const focused = focusedNow();
@@ -151,12 +152,14 @@ function hidePopover(e, focus, loud, strict, source = null) {
       if (!mayToggle(e, true, strict)) return;
     }
     s.invoker = null;
+    if (s.watch) { endWatch(s.watch); s.watch = null; }
     drop(autos, e); drop(hints, e);
     N.setLayer(e, 0);
     if (loud) toggled(e, 'open', 'closed', source);
     const back = s.back;
     s.back = null;
-    if (back && focus && holds(e, focusedNow())) back.focus({ preventScroll: true });
+    if (back && focus && holds(e, focusedNow())) { returning = true; try { back.focus({ preventScroll: true }); } finally { returning = false; } }
+    if (interested.size) hiddenPopover(e, s.mode);
   } finally { if (!nested) s.busy = false; }
 }
 /** The options of a customizable select, which are in a popover of the engine. */
@@ -177,6 +180,8 @@ register('leftLayer', (e, gone) => {
     for (const p of above.reverse()) if (isShown(p)) hidePopover(p, false, false, false);
   }
   s.invoker = s.back = null;
+  if (s.watch) { endWatch(s.watch); s.watch = null; }
+  if (interested.size) hiddenPopover(e, null);
 });
 
 const dialogError = (f, m) => error('InvalidStateError', `Failed to execute '${f}' on 'HTMLDialogElement': ${m}`);
@@ -200,6 +205,8 @@ function openDialog(d, modal, source = null) {
   if (modal) { N.setLayer(d, 2); modals.push(d); }
   d.setAttribute('open', '');
   drop(dialogs, d); dialogs.push(d);
+  if (s.watch) endWatch(s.watch);
+  s.watch = watchClose((may) => N.fire(d, 'cancel', false, may), () => { const v = s.request; s.request = undefined; closeDialog(d, v); }, () => closedBy(d) !== 'none' && d.open && d.isConnected);
   if (!d.isConnected) return;
   closePopovers(popoverAncestor(d, autos, null), false, true);
   focusDialog(d);
@@ -214,6 +221,7 @@ function closeDialog(d, value, source = null) {
   d.removeAttribute('open');
   if (modal) { drop(modals, d); N.setLayer(d, 0); }
   drop(dialogs, d);
+  if (s.watch) { endWatch(s.watch); s.watch = null; }
   if (value !== undefined) s.value = `${value}`;
   const back = s.back;
   s.back = null;
@@ -226,6 +234,7 @@ function requestClose(d, value, source = null) {
   if (!d.open || !d.isConnected) return;
   const s = popupOf(d);
   if (s.asking) return;
+  if (s.watch && isWatched(s.watch) && !source) { s.request = value; askToClose(s.watch, false); return; }
   s.asking = true;
   try { if (N.fire(d, 'cancel', false, true)) closeDialog(d, value, source); } finally { s.asking = false; }
 }
@@ -290,7 +299,7 @@ const refer = (b, name, v) => {
 };
 const referred = (b, name) => {
   const v = namedBy.get(b)?.get(name);
-  if (v && b.getAttribute(name) === '') return holds(b.getRootNode(), v) || holds(v.getRootNode(), b) ? v : null;
+  if (v && b.getAttribute(name) === '') return holdsDeeply(v.getRootNode(), b) ? v : null;
   return targetOf(b, name);
 };
 for (const n of ['HTMLButtonElement', 'HTMLInputElement']) fill(cls(n), {
@@ -303,13 +312,14 @@ fill(cls('HTMLButtonElement'), {
   get command() { const c = this.getAttribute('command') ?? '', l = c.toLowerCase(); return PRESSES.includes(l) ? l : c.startsWith('--') ? c : ''; }, set command(v) { this.setAttribute('command', v); },
 });
 register('pressedButton', (b, clicked) => {
+  if ((b.hasAttribute('command') || b.hasAttribute('commandfor')) && b.form && !/^(button|submit|reset)$/i.test(b.getAttribute('type') ?? '')) return;
   const t = b.commandForElement;
   if (t) {
     const c = b.command;
     if (!c) return;
-    const e = new Event('command', { cancelable: true });
-    hide(e, 'command', c); hide(e, 'source', b);
-    if (!N.fire(t, e) || !t.isConnected) return;
+    const html = t.namespaceURI === 'http://www.w3.org/1999/xhtml';
+    if (!c.startsWith('--') && !(html && (c.endsWith('-popover') ? t instanceof HTMLElement : isTag(t, 'dialog')))) return;
+    if (!N.fire(t, new CommandEvent('command', { cancelable: true, composed: true, command: c, source: b })) || !t.isConnected || c.startsWith('--')) return;
     const value = b.hasAttribute('value') ? b.value : undefined;
     if (isTag(t, 'dialog') && t.isConnected) {
       if (c === 'show-modal') { if (!t.open) openDialog(t, true, b); return; }
@@ -352,15 +362,6 @@ document.addEventListener('pointerup', (e) => {
     if (on === dialog.on && on !== top && closedBy(top) === 'any') requestClose(top);
   }
 }, { capture: true });
-global.addEventListener('keydown', (e) => {
-  if (e.key !== 'Escape' || !e.isTrusted || e.defaultPrevented) return;
-  const p = hints.at(-1) ?? autos.at(-1);
-  if (p) return hidePopover(p, true, true, false);
-  for (const d of [...dialogs].reverse()) if (d.open && d.isConnected) {
-    if (closedBy(d) !== 'none') { e.preventDefault(); return requestClose(d); }
-    if (modals.includes(d)) return;
-  }
-});
 
 // ---- fullscreen ----------------------------------------------------------
 

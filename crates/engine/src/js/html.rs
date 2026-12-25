@@ -1015,6 +1015,7 @@ fn set_text_member(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
 }
 
 const FORM: &[M] = &[
+    REL_LIST,
     M::Attr("acceptCharset", "accept-charset", Text),
     M::Attr("action", "action", Url),
     M::Attr("autocomplete", "autocomplete", Keyword(&["on", "off"], "on", "on")),
@@ -1550,7 +1551,17 @@ const ANY: &[M] = &[
     M::Fn("focus", 0, |vm, this, args| {
         let n = element(vm, this)?;
         let still = flag(vm, arg(args, 0), "preventScroll")?;
+        let look = match arg(args, 0) {
+            Value::Obj(o) => {
+                let key = vm.heap.key("focusVisible");
+                let v = vm.get(o, key)?;
+                (!v.is_undefined()).then(|| vm.truthy(v))
+            }
+            _ => None,
+        };
+        core(vm).focus_look = look;
         interact::focus_element(vm, n, !still);
+        core(vm).focus_look = None;
         Ok(Value::Undefined)
     }),
     M::Fn("blur", 0, |vm, this, _| {
@@ -1760,6 +1771,10 @@ pub(super) fn install(vm: &mut Vm) {
     }
 }
 
+const BLOCKING: M = M::Get("blocking", |vm, this, _| {
+    let n = element(vm, this)?;
+    Ok(token_list(vm, n, "blocking", 28))
+});
 const fn def(class: u32, members: &'static [M]) -> Def {
     Def { class, ctor: None, members }
 }
@@ -1803,10 +1818,12 @@ pub(super) const DEFS: &[Def] = &[
             M::Attr("coords", "coords", Text),
             M::Attr("rev", "rev", Text),
             M::Attr("shape", "shape", Text),
+            M::Attr("hrefTranslate", "hreftranslate", Text),
             M::GetSet("text", get_text_member, set_text_member),
         ],
     ),
     def(c::HTML_AREA, HYPERLINK),
+    def(c::HTML_AREA, &[M::Attr("noHref", "nohref", Flag)]),
     texts!(c::HTML_AREA, "alt" "alt", "coords" "coords", "shape" "shape"),
     def(c::HTML_IMAGE, IMAGE),
     def(c::HTML_SCRIPT, SCRIPT),
@@ -1936,6 +1953,10 @@ pub(super) const DEFS: &[Def] = &[
             }),
         ],
     ),
+    def(c::HTML_STYLE, &[BLOCKING]),
+    def(c::HTML_LINK, &[BLOCKING]),
+    def(c::HTML_SCRIPT, &[BLOCKING]),
+    texts!(c::HTML_LINK, "charset" "charset", "rev" "rev", "target" "target"),
     texts!(c::HTML_STYLE, "media" "media", "type" "type"),
     texts!(c::HTML_META, "name" "name", "httpEquiv" "http-equiv", "content" "content", "media" "media", "scheme" "scheme"),
     def(c::HTML_BASE, &[
@@ -2011,6 +2032,8 @@ pub(super) const DEFS: &[Def] = &[
         M::Attr("shadowRootDelegatesFocus", "shadowrootdelegatesfocus", Flag),
         M::Attr("shadowRootSlotAssignment", "shadowrootslotassignment", Keyword(&["named", "manual"], "named", "named")),
         M::Attr("shadowRootCustomElementRegistry", "shadowrootcustomelementregistry", Text),
+        M::Attr("htmlFor", "for", Text),
+        M::Attr("shadowRootReferenceTarget", "shadowrootreferencetarget", Nullable),
         M::Attr("shadowRootClonable", "shadowrootclonable", Flag),
         M::Attr("shadowRootSerializable", "shadowrootserializable", Flag),
     ]),
@@ -2038,8 +2061,10 @@ pub(super) const DEFS: &[Def] = &[
         }),
     ]),
     def(c::HTML_CELL, CELL_ATTRS),
-    texts!(c::HTML_ROW, "align" "align", "vAlign" "valign", "bgColor" "bgcolor"),
-    texts!(c::HTML_SECTION, "align" "align", "vAlign" "valign"),
+    texts!(c::HTML_CELL, "ch" "char", "chOff" "charoff"),
+    texts!(c::HTML_COL, "ch" "char", "chOff" "charoff"),
+    texts!(c::HTML_ROW, "ch" "char", "chOff" "charoff", "align" "align", "vAlign" "valign", "bgColor" "bgcolor"),
+    texts!(c::HTML_SECTION, "ch" "char", "chOff" "charoff", "align" "align", "vAlign" "valign"),
     def(c::HTML_COL, &[M::Attr("span", "span", Count(1)), M::Attr("align", "align", Text), M::Attr("width", "width", Text), M::Attr("vAlign", "valign", Text)]),
     texts!(
         c::HTML_TABLE, "align" "align", "border" "border", "frame" "frame", "rules" "rules", "summary" "summary",
@@ -2095,6 +2120,37 @@ pub(super) const DEFS: &[Def] = &[
             Ok(Value::Undefined)
         }),
     ]),
+    def(c::HTML_IFRAME, &[
+        M::Attr("longDesc", "longdesc", Url),
+        M::Attr("csp", "csp", Text),
+        M::Attr("credentialless", "credentialless", Flag),
+        M::Attr("allowPaymentRequest", "allowpaymentrequest", Flag),
+    ]),
+    def(c::HTML_FRAME, &[
+        M::Attr("name", "name", Text),
+        M::Attr("scrolling", "scrolling", Text),
+        M::Attr("src", "src", Url),
+        M::Attr("frameBorder", "frameborder", Text),
+        M::Attr("longDesc", "longdesc", Url),
+        M::Attr("noResize", "noresize", Flag),
+        M::Attr("marginHeight", "marginheight", Text),
+        M::Attr("marginWidth", "marginwidth", Text),
+    ]),
+    texts!(c::HTML_FRAME_SET, "cols" "cols", "rows" "rows"),
+    def(c::HTML_DIRECTORY, &[M::Attr("compact", "compact", Flag)]),
+    def(c::HTML_MARQUEE, &[
+        M::Attr("behavior", "behavior", Keyword(&["scroll", "slide", "alternate"], "scroll", "scroll")),
+        M::Attr("bgColor", "bgcolor", Text),
+        M::Attr("direction", "direction", Keyword(&["left", "right", "up", "down"], "left", "left")),
+        M::Attr("height", "height", Text),
+        M::Attr("hspace", "hspace", Count(0)),
+        M::Attr("loop", "loop", Int(-1)),
+        M::Attr("scrollAmount", "scrollamount", Count(6)),
+        M::Attr("scrollDelay", "scrolldelay", Count(85)),
+        M::Attr("trueSpeed", "truespeed", Flag),
+        M::Attr("vspace", "vspace", Count(0)),
+        M::Attr("width", "width", Text),
+    ]),
     def(c::HTML_EMBED, &[
         M::Attr("name", "name", Text),
         M::Attr("align", "align", Text),
@@ -2103,7 +2159,12 @@ pub(super) const DEFS: &[Def] = &[
         M::Attr("width", "width", Text),
         M::Attr("height", "height", Text),
     ]),
+    texts!(c::HTML_OBJECT, "align" "align", "archive" "archive", "border" "border", "code" "code", "codeType" "codetype", "standby" "standby"),
     def(c::HTML_OBJECT, &[
+        M::Attr("codeBase", "codebase", Url),
+        M::Attr("declare", "declare", Flag),
+        M::Attr("hspace", "hspace", Count(0)),
+        M::Attr("vspace", "vspace", Count(0)),
         M::Attr("data", "data", Url),
         M::Attr("type", "type", Text),
         M::Attr("name", "name", Text),

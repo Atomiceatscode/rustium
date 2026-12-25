@@ -31,6 +31,7 @@ parser.add_argument("--workers", action="store_true", help="only run the variant
 parser.add_argument("--timeout", type=int, default=12000, help="milliseconds for each page")
 parser.add_argument("--json", type=pathlib.Path, help="write all results to this file")
 parser.add_argument("-j", "--jobs", type=int, default=6, help="pages at once")
+parser.add_argument("--tentative", action="store_true", help="also run tests that are not settled yet")
 parser.add_argument("-v", "--verbose", action="store_true", help="list pages and failures")
 args = parser.parse_args()
 
@@ -54,7 +55,9 @@ def pages():
         name = file.rsplit("/", 1)[-1]
         if re.search(r"/(support|resources|tools|reference|tentative)/", "/" + file):
             continue
-        if re.search(r"(-manual|-ref|-notref|tentative)\b", name) or ".h2." in name:
+        if "tentative" in name and not args.tentative:
+            continue
+        if re.search(r"(-manual|-ref|-notref)\b", name) or ".h2." in name:
             continue
         if not name.endswith((".js", ".html", ".htm", ".xhtml", ".xht", ".svg", ".xml")):
             continue

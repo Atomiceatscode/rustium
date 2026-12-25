@@ -132,6 +132,8 @@ pub struct ControlState {
     pub custom: Option<Rc<[String]>>,
     /// Shown above the page: 1 for an open popover, 2 for a modal dialog.
     pub layer: u8,
+    /// 1 for what the user shows interest in, 2 for what that is about.
+    pub interest: u8,
     /// Start and end of the selected text in UTF-16 units, and whether the
     /// caret is at its start (1) or end (2).
     pub selection: (u32, u32, u8),

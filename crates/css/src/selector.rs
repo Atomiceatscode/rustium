@@ -90,6 +90,7 @@ pub enum Simple {
     Open,
     /// A popover (1) or modal dialog (2) that is shown.
     Layer(u8),
+    Interest(u8),
     /// One of [`state`].
     State(u32),
     /// `:state()` of a custom element.
@@ -1026,6 +1027,8 @@ impl<'a> Parser<'a> {
             "-rustium-base-picker" => Simple::Look(rustium_dom::BASE_PICKER),
             "popover-open" => Simple::Layer(1),
             "modal" => Simple::Layer(2),
+            "interest-source" => Simple::Interest(1),
+            "interest-target" => Simple::Interest(2),
             "default" => Simple::Default,
             "heading" => Simple::Heading(None),
             "valid" => Simple::State(VALID),
@@ -1589,6 +1592,7 @@ fn matches_simple(s: &Simple, doc: &Document, n: NodeId, e: &Element, ctx: &Matc
             let field = e.is_html("textarea") || (e.is_html("input") && !is_push_control(e));
             editable || (field && e.attr("readonly").is_none() && e.attr("disabled").is_none())
         }
+        Simple::Interest(i) => e.state.interest & i != 0,
         Simple::Layer(l) => e.state.layer == *l || *l == 2 && e.state.layer == 3,
         Simple::Look(bits) => e.look.get() & bits != 0,
         Simple::Open if e.is_html("select") => e.look.get() & rustium_dom::PICKING != 0,

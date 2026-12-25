@@ -201,6 +201,7 @@ const TOKENS: &[M] = &[
         let known: &[&str] = match t.attribute {
             "rel" => &["alternate", "dns-prefetch", "icon", "manifest", "modulepreload", "next", "preconnect",
                 "prefetch", "preload", "prerender", "stylesheet", "noopener", "noreferrer", "opener"],
+            "blocking" => &["render"],
             "sandbox" => &["allow-forms", "allow-modals", "allow-popups", "allow-same-origin", "allow-scripts",
                 "allow-top-navigation"],
             _ => return Err(vm.type_error("Failed to execute 'supports' on 'DOMTokenList': DOMTokenList has no supported tokens.")),

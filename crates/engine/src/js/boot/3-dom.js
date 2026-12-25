@@ -561,7 +561,7 @@ const frozenList = (o, n, list) => {
   if (old && old.length === list.length && old.every((e, i) => e === list[i])) return old;
   const l = Object.freeze([...list]); m.set(n, l); return l;
 };
-for (const [n, attr, many] of [['ariaActiveDescendantElement', 'aria-activedescendant'], ['ariaControlsElements', 'aria-controls', 1], ['ariaDescribedByElements', 'aria-describedby', 1], ['ariaDetailsElements', 'aria-details', 1],
+for (const [n, attr, many] of [['ariaActiveDescendantElement', 'aria-activedescendant'], ['ariaActionsElements', 'aria-actions', 1], ['ariaControlsElements', 'aria-controls', 1], ['ariaDescribedByElements', 'aria-describedby', 1], ['ariaDetailsElements', 'aria-details', 1],
   ['ariaErrorMessageElements', 'aria-errormessage', 1], ['ariaFlowToElements', 'aria-flowto', 1], ['ariaLabelledByElements', 'aria-labelledby', 1], ['ariaOwnsElements', 'aria-owns', 1]]) {
   const take = (o, v) => {
     if (v === null || v === undefined) return null;

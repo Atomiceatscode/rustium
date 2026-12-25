@@ -384,6 +384,9 @@ pub(crate) fn mouse_move(vm: &mut Vm, at: Option<(f32, f32)>, keys: Modifiers) {
             }
         }
     }
+    if old != new {
+        attend(vm, "hover", new);
+    }
     if let Some((x, y)) = at {
         drag_selection(vm, x, y);
     }
@@ -406,6 +409,7 @@ pub(crate) fn mouse_down(vm: &mut Vm, x: f32, y: f32, button: i32, keys: Modifie
         return;
     }
     let core_ = core(vm);
+    core_.by_pointer = true;
     let Some(n) = element_at(core_, x, y) else { return };
     let now = Instant::now();
     let p = &mut core_.pointer;
@@ -1019,11 +1023,12 @@ pub(crate) fn set_focus(vm: &mut Vm, n: Option<NodeId>) {
     // Scripts pass on whether the focus is shown.
     core(vm).focus_moves += 1;
     let hidden = old.is_some() && core(vm).pointed && !core(vm).focus_visible;
+    let look = core(vm).focus_look.take();
     commit(vm);
     let core_ = core(vm);
     let value = n.map(|n| core_.doc.control_value(n)).unwrap_or_default();
     core_.focused = n;
-    core_.focus_visible = n.is_some_and(|n| !hidden || forms::is_text_field(&core_.doc, n));
+    core_.focus_visible = n.is_some_and(|n| look.unwrap_or(!hidden) || forms::is_text_field(&core_.doc, n));
     core_.pointer.before = value;
     core_.pointer.edited = false;
     for f in old.into_iter().chain(n) {
@@ -1044,6 +1049,25 @@ pub(crate) fn set_focus(vm: &mut Vm, n: Option<NodeId>) {
         focus_event(vm, "focus", n, old, false);
         focus_event(vm, "focusin", n, old, true);
     }
+    if core(vm).focused == n {
+        attend(vm, "focus", n);
+    }
+}
+
+/// Tells the boot code that the pointer or the focus is in another element, if
+/// that has to do with an `interestfor`.
+fn attend(vm: &mut Vm, how: &str, n: Option<NodeId>) {
+    let on = js::js(vm).attending;
+    let core_ = core(vm);
+    if !on && !core_.ancestors(n).into_iter().any(|a| core_.doc.attr(a, "interestfor").is_some()) {
+        return;
+    }
+    let mark = vm.mark();
+    let (how, n) = (vm.new_str(how), n.map_or(Value::Null, |n| js::wrap(vm, n)));
+    vm.keep(how);
+    vm.keep(n);
+    js::frames::told(vm, "attends", &[how, n]);
+    vm.release(mark);
 }
 
 /// What gets the focus of the host of a shadow tree that passes it on.
@@ -1086,7 +1110,10 @@ pub(crate) fn focus_element(vm: &mut Vm, n: NodeId, scroll: bool) {
     if core_.styles.get(target).is_none() {
         return;
     }
-    core(vm).pointed = false;
+    let core_ = core(vm);
+    let shown = !core_.by_pointer || core_.focused.is_some() && core_.focus_visible;
+    core_.focus_look.get_or_insert(shown);
+    core_.pointed = false;
     core(vm).start_at = Some(target);
     set_focus(vm, Some(target));
     js::frames::focus_on(vm, target);
@@ -1453,12 +1480,21 @@ pub(crate) fn key_down(vm: &mut Vm, k: &Key, m: Modifiers) -> bool {
     if crate::popup::key_down(vm, k) {
         return true;
     }
+    core(vm).by_pointer &= matches!(k.key.as_str(), "Shift" | "Control" | "Alt" | "Meta");
     let go_on = key_event(vm, "keydown", k, m);
     if k.key == "Escape" {
         crate::picker::leave_closed(vm);
     }
     if !go_on {
         return true;
+    }
+    if k.key == "Escape" {
+        let closed = js::frames::told(vm, "closeRequest", &[]);
+        crate::picker::leave_closed(vm);
+        checkpoint(vm);
+        if vm.truthy(closed) {
+            return true;
+        }
     }
     if k.key == "Tab" && !m.ctrl && !m.alt {
         if crate::picker::key_in_picker(vm, k, m) {

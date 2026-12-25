@@ -154,6 +154,9 @@ pub(crate) fn plausible(name: &str, value: &[Token]) -> bool {
     let words = |l: &[&str]| commas(value).into_iter().all(|t| l.contains(&ident(trim(t)).as_str()));
     match name {
         "interpolate-size" => words(&["numeric-only", "allow-keywords"]) && commas(value).len() == 1,
+        "interest-delay-start" | "interest-delay-end" => {
+            ident(trim(value)) == "normal" || is_time(trim(value)) && !matches!(trim(value), [Token::Dimension(v, _)] if *v < 0.0) || gives(trim(value), "s")
+        }
         "transition-duration" | "transition-delay" | "animation-duration" | "animation-delay" => commas(value).into_iter().all(|t| {
             let t = trim(t);
             let negative = matches!(t, [Token::Dimension(v, _)] if *v < 0.0);

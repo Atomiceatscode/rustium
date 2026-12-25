@@ -399,6 +399,8 @@ pub struct Core {
     /// Where Tab goes on from if nothing has the focus.
     pub(crate) start_at: Option<NodeId>,
     pub(crate) activation: Option<crate::js::frames::Activation>,
+    /// How many of them there have been.
+    pub(crate) activations: u64,
     /// How many changes of storage areas the document knows of.
     storage_seen: u64,
     pub(crate) resetting: Vec<NodeId>,
@@ -481,6 +483,10 @@ pub struct Core {
     pub(crate) focus_visible: bool,
     /// The focus has come from the pointer once.
     pub(crate) pointed: bool,
+    /// Whether the last thing that the user has used was the pointer.
+    pub(crate) by_pointer: bool,
+    /// Whether the focus that comes next is shown, if that is known.
+    pub(crate) focus_look: Option<bool>,
     pub(crate) target: Option<NodeId>,
     /// Scroll to the URL's fragment once the page has a layout.
     pub(crate) seek_fragment: bool,
@@ -628,6 +634,7 @@ impl Core {
             submitting: Vec::new(),
             start_at: None,
             activation: None,
+            activations: 0,
             storage_seen: env.changed.get(),
             resetting: Vec::new(),
             typing: Default::default(),
@@ -681,6 +688,8 @@ impl Core {
             focused: None,
             focus_visible: false,
             pointed: false,
+            by_pointer: false,
+            focus_look: None,
             target: None,
             seek_fragment: url.fragment.is_some(),
             actions: Vec::new(),

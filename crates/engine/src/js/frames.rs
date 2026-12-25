@@ -2334,7 +2334,9 @@ pub(crate) struct Activation {
 pub(crate) fn activate(vm: &mut Vm, ctx: u32) {
     let now = std::time::Instant::now();
     if core(vm).frames.is_empty() {
-        core(vm).activation = Some(Activation { until: Some(now + ACTIVE) });
+        let core = core(vm);
+        core.activation = Some(Activation { until: Some(now + ACTIVE) });
+        core.activations += 1;
         return;
     }
     let origin = enter_context(vm, ctx, |vm| core(vm).origin.clone());
@@ -2352,6 +2354,7 @@ pub(crate) fn activate(vm: &mut Vm, ctx: u32) {
             let core = core(vm);
             if around.contains(&c) || core.origin == origin && inside {
                 core.activation = Some(Activation { until: Some(now + ACTIVE) });
+                core.activations += 1;
             }
         });
     }

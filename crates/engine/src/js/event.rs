@@ -823,7 +823,7 @@ const WINDOW_HANDLERS: &[&str] = &[
 ];
 const HANDLERS: &[&str] = &[
     "abort", "animationcancel", "animationend", "animationiteration", "animationstart", "auxclick", "beforeinput",
-    "beforematch", "beforetoggle", "blur", "cancel", "canplay", "canplaythrough", "change", "click", "close",
+    "beforematch", "beforetoggle", "blur", "cancel", "canplay", "canplaythrough", "change", "click", "close", "command",
     "contentvisibilityautostatechange", "contextlost", "contextmenu", "contextrestored", "copy", "cuechange", "cut",
     "dblclick", "drag", "dragend", "dragenter", "dragleave", "dragover", "dragstart", "drop", "durationchange",
     "emptied", "ended", "error", "focus", "formdata", "gotpointercapture", "input", "invalid", "keydown", "keypress",
