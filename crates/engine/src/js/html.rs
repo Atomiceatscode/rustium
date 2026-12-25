@@ -2030,7 +2030,7 @@ pub(super) const DEFS: &[Def] = &[
             let core = core(vm);
             core.doc.manual_slots.values_mut().for_each(|l| l.retain(|x| !nodes.contains(x)));
             core.doc.manual_slots.insert(n, nodes);
-            core.doc.version += 1;
+            core.doc.slots_changed();
             core.mark(crate::core::Dirty::Style);
             core.slots_given();
             settle(vm);

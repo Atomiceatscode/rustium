@@ -203,10 +203,52 @@ struct Custom {
     _from: (Vec<Rc<[Token]>>, Rc<Vars>, Rc<Vars>),
 }
 
+/// Styles of pseudo-elements. Most elements have none, which is quick to see.
+#[derive(Clone, Default)]
+pub(crate) struct Pseudos {
+    all: QuickMap<(NodeId, PseudoElement), Rc<ComputedStyle>>,
+    /// One bit for each node that has had some.
+    nodes: Vec<u64>,
+}
+impl Pseudos {
+    fn may_have(&self, n: NodeId) -> bool {
+        self.nodes.get(n.0 as usize / 64).is_some_and(|w| w >> (n.0 % 64) & 1 != 0)
+    }
+    pub fn get(&self, k: &(NodeId, PseudoElement)) -> Option<&Rc<ComputedStyle>> {
+        if self.may_have(k.0) { self.all.get(k) } else { None }
+    }
+    pub fn contains_key(&self, k: &(NodeId, PseudoElement)) -> bool {
+        self.get(k).is_some()
+    }
+    pub fn insert(&mut self, k: (NodeId, PseudoElement), s: Rc<ComputedStyle>) {
+        let i = k.0.0 as usize / 64;
+        if self.nodes.len() <= i {
+            self.nodes.resize(i + 1, 0);
+        }
+        self.nodes[i] |= 1 << (k.0.0 % 64);
+        self.all.insert(k, s);
+    }
+    pub fn remove(&mut self, k: &(NodeId, PseudoElement)) -> Option<Rc<ComputedStyle>> {
+        if self.may_have(k.0) { self.all.remove(k) } else { None }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.all.is_empty()
+    }
+    pub fn keys(&self) -> impl Iterator<Item = &(NodeId, PseudoElement)> {
+        self.all.keys()
+    }
+    pub fn values(&self) -> impl Iterator<Item = &Rc<ComputedStyle>> {
+        self.all.values()
+    }
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&(NodeId, PseudoElement), &mut Rc<ComputedStyle>)> {
+        self.all.iter_mut()
+    }
+}
+
 #[derive(Default)]
 pub struct StyleTree {
     pub(crate) styles: Vec<Option<Rc<ComputedStyle>>>,
-    pub(crate) pseudo: HashMap<(NodeId, PseudoElement), Rc<ComputedStyle>>,
+    pub(crate) pseudo: Pseudos,
     /// The `overflow` of the viewport.
     pub overflow: (Overflow, Overflow),
     /// Styles of the root and body before the viewport took parts of them.
@@ -226,6 +268,11 @@ pub struct StyleTree {
 }
 
 impl StyleTree {
+    /// All styles, with the elements that they or their pseudo-elements are of.
+    pub fn all(&self) -> impl Iterator<Item = (NodeId, &Rc<ComputedStyle>)> {
+        let own = self.styles.iter().enumerate().filter_map(|(i, s)| Some((NodeId(i as u32), s.as_ref()?)));
+        own.chain(self.pseudo.all.iter().map(|(k, s)| (k.0, s)))
+    }
     /// A copy to compare with, without what `use` elements show.
     pub fn snapshot(&self) -> StyleTree {
         StyleTree {

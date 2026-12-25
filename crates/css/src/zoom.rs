@@ -266,7 +266,7 @@ impl StyleTree {
                 out.styles[n.0 as usize] = Some(one(s, k));
             }
         }
-        for (key, s) in &mut out.pseudo {
+        for (key, s) in out.pseudo.iter_mut() {
             let k = zooms.get(&key.0).copied().unwrap_or(1.0) * s.own_zoom();
             if k != 1.0 {
                 *s = one(s, k);

@@ -242,8 +242,15 @@ pub enum QuirksMode {
     Quirks,
 }
 
-/// The nodes assigned to each slot, for one version of the document.
-type Slots = (u64, HashMap<NodeId, Vec<NodeId>>);
+/// Which nodes are in which slot, for the hosts that somebody has asked about.
+#[derive(Clone, Debug, Default)]
+struct Slots {
+    /// The version of the tree that this is about.
+    version: u64,
+    hosts: HashSet<NodeId>,
+    nodes: HashMap<NodeId, Vec<NodeId>>,
+    slots: HashMap<NodeId, NodeId>,
+}
 
 #[derive(Clone, Debug)]
 pub struct Document {
@@ -254,6 +261,8 @@ pub struct Document {
     pub quirks: QuirksMode,
     /// Changes with every change of the tree.
     pub version: u64,
+    /// Changes with those that can matter to slots.
+    slot_version: u64,
     /// The last answer of `selected_option`, for a version and a `<select>`.
     chosen: std::cell::Cell<(u64, NodeId, Option<NodeId>)>,
     /// Nodes made before this one are being watched: whether the parser has
@@ -305,6 +314,7 @@ impl Document {
             page: Self::ROOT,
             quirks: QuirksMode::NoQuirks,
             version: 1,
+            slot_version: 1,
             chosen: std::cell::Cell::new((0, NodeId(0), None)),
             watched: 0,
             disturbed: false,
@@ -397,11 +407,12 @@ impl Document {
     }
     pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
         self.version += 1;
+        self.slot_version += matches!(name, "slot" | "name") as u64;
         self.disturbed |= id.0 < self.watched;
         if name == "id" {
             self.ids.entry(value.to_string()).or_default().push(id);
         }
-        let Some(e) = self.element_mut(id) else { return };
+        let NodeData::Element(e) = &mut self.nodes[id.0 as usize].data else { return };
         match e.attrs.iter_mut().find(|a| a.ns == Namespace::Null && a.name == name) {
             Some(a) => a.value = value.to_string(),
             None => e.attrs.push(Attribute::new(name, value)),
@@ -421,10 +432,11 @@ impl Document {
     }
     /// Removes an attribute and returns it.
     pub fn remove_attr(&mut self, id: NodeId, ns: Namespace, name: &str) -> Option<Attribute> {
-        let e = self.element_mut(id)?;
+        let NodeData::Element(e) = &mut self.nodes[id.0 as usize].data else { return None };
         let i = e.attrs.iter().position(|a| a.ns == ns && a.name == name)?;
         let old = e.attrs.remove(i);
         self.version += 1;
+        self.slot_version += matches!(name, "slot" | "name") as u64;
         Some(old)
     }
 
@@ -446,6 +458,7 @@ impl Document {
     }
     pub fn node_mut(&mut self, id: NodeId) -> &mut Node {
         self.version += 1;
+        self.slot_version += 1;
         &mut self.nodes[id.0 as usize]
     }
     pub fn parent(&self, id: NodeId) -> Option<NodeId> {
@@ -850,62 +863,68 @@ impl Document {
 
     /// The slot that a child of a shadow host is shown in.
     pub fn assigned_slot(&self, n: NodeId) -> Option<NodeId> {
-        let shadow = self.element(self.parent(n)?)?.shadow?;
-        self.with_slots(|s| {
-            s.iter().find(|(slot, l)| l.contains(&n) && self.root(**slot) == shadow).map(|(&slot, _)| slot)
-        })
+        let host = self.parent(n)?;
+        self.element(host)?.shadow?;
+        self.with_slots(host, |s| s.slots.get(&n).copied())
     }
     /// The nodes assigned to a slot, without its fallback content.
     pub fn slotted(&self, slot: NodeId) -> Vec<NodeId> {
-        self.with_slots(|s| s.get(&slot).cloned().unwrap_or_default())
+        let Some(host) = self.shadow(self.root(slot)).map(|s| s.host) else { return Vec::new() };
+        self.with_slots(host, |s| s.nodes.get(&slot).cloned().unwrap_or_default())
     }
-    fn with_slots<T>(&self, f: impl FnOnce(&HashMap<NodeId, Vec<NodeId>>) -> T) -> T {
+    fn with_slots<T>(&self, host: NodeId, f: impl FnOnce(&Slots) -> T) -> T {
         let mut cache = self.slots.borrow_mut();
-        if cache.0 != self.version {
-            *cache = (self.version, self.assign_slots());
+        if cache.version != self.slot_version {
+            *cache = Slots { version: self.slot_version, ..Default::default() };
         }
-        f(&cache.1)
+        if cache.hosts.insert(host) {
+            for (slot, l) in self.assign_slots(host) {
+                cache.slots.extend(l.iter().map(|&n| (n, slot)));
+                cache.nodes.insert(slot, l);
+            }
+        }
+        f(&cache)
     }
-    fn assign_slots(&self) -> HashMap<NodeId, Vec<NodeId>> {
+    /// Something other than the tree has changed what is in slots.
+    pub fn slots_changed(&mut self) {
+        self.version += 1;
+        self.slot_version += 1;
+    }
+    fn assign_slots(&self, host: NodeId) -> HashMap<NodeId, Vec<NodeId>> {
         let mut out: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
-        for (i, n) in self.nodes.iter().enumerate() {
-            let NodeData::Shadow(s) = &n.data else { continue };
-            // Later shadow roots of the same host do not exist.
-            if self.element(s.host).and_then(|e| e.shadow) != Some(NodeId(i as u32)) {
-                continue;
-            }
-            let slots: Vec<NodeId> = self.descendants(NodeId(i as u32)).filter(|&n| self.is_html(n, "slot")).collect();
-            if s.manual_slots {
-                for &slot in &slots {
-                    if let Some(l) = self.manual_slots.get(&slot) {
-                        out.insert(slot, l.iter().copied().filter(|&n| self.parent(n) == Some(s.host)).collect());
-                    }
-                }
-                continue;
-            }
-            if self.is_html(s.host, "select") {
-                // The button, if it comes first, and what the picker shows.
-                let button = self.picker_button(s.host);
-                for &c in self.children(s.host) {
-                    if matches!(self.node(c).data, NodeData::Element(_) | NodeData::Text(_)) {
-                        out.entry(slots[(Some(c) != button) as usize]).or_default().push(c);
-                    }
-                }
-                continue;
-            }
-            let mut names: HashMap<&str, NodeId> = HashMap::new();
+        let Some(i) = self.element(host).and_then(|e| e.shadow) else { return out };
+        let NodeData::Shadow(s) = &self.node(i).data else { return out };
+        let slots: Vec<NodeId> = self.descendants(i).filter(|&n| self.is_html(n, "slot")).collect();
+        if s.manual_slots {
             for &slot in &slots {
-                names.entry(self.attr(slot, "name").unwrap_or("")).or_insert(slot);
-            }
-            for &c in self.children(s.host) {
-                let name = match &self.node(c).data {
-                    NodeData::Element(e) => e.attr("slot").unwrap_or(""),
-                    NodeData::Text(_) => "",
-                    _ => continue,
-                };
-                if let Some(&slot) = names.get(name) {
-                    out.entry(slot).or_default().push(c);
+                if let Some(l) = self.manual_slots.get(&slot) {
+                    out.insert(slot, l.iter().copied().filter(|&n| self.parent(n) == Some(s.host)).collect());
                 }
+            }
+            return out;
+        }
+        if self.is_html(s.host, "select") {
+            // The button, if it comes first, and what the picker shows.
+            let button = self.picker_button(s.host);
+            for &c in self.children(s.host) {
+                if matches!(self.node(c).data, NodeData::Element(_) | NodeData::Text(_)) {
+                    out.entry(slots[(Some(c) != button) as usize]).or_default().push(c);
+                }
+            }
+            return out;
+        }
+        let mut names: HashMap<&str, NodeId> = HashMap::new();
+        for &slot in &slots {
+            names.entry(self.attr(slot, "name").unwrap_or("")).or_insert(slot);
+        }
+        for &c in self.children(s.host) {
+            let name = match &self.node(c).data {
+                NodeData::Element(e) => e.attr("slot").unwrap_or(""),
+                NodeData::Text(_) => "",
+                _ => continue,
+            };
+            if let Some(&slot) = names.get(name) {
+                out.entry(slot).or_default().push(c);
             }
         }
         out

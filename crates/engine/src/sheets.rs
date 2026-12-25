@@ -5,7 +5,7 @@ use crate::fetcher::Kind;
 use crate::policy::Inline;
 use rustium_css::parser::LayerName;
 use rustium_css::tokenizer::{tokenize, Token};
-use rustium_css::{media, Stylesheet};
+use rustium_css::{media, ComputedStyle, Stylesheet};
 use rustium_dom::NodeId;
 use rustium_net::mime_essence;
 use rustium_url::Url;
@@ -87,7 +87,7 @@ impl Core {
             return;
         }
         let (owner, importer) = (s.owner, s.importer.take());
-        if let Some(n) = owner.filter(|n| self.scripting && self.sheet_of.get(n).is_none_or(|&s| s == slot)) {
+        if let Some(n) = owner.filter(|n| self.scripting && self.sheet_of.get(n) == Some(&slot)) {
             self.image_event(n, ok);
         }
         if let Some(i) = importer {
@@ -203,8 +203,14 @@ impl Core {
         let mut roots: Vec<NodeId> = self.adopted.iter().filter(|(_, l)| l.contains(&slot)).map(|(&r, _)| r).collect();
         match self.slots[slot].owner {
             Some(n) => roots.push(self.doc.root(n)),
-            None if roots.is_empty() => self.dirty = Dirty::Sheets,
-            None => {}
+            None => {
+                // Sheets that are in no tree yet, like new ones of scripts, are
+                // no matter.
+                if let Some(by) = self.slots.iter().position(|s| s.imports.contains(&slot)) {
+                    return self.sheet_changed(by);
+                }
+                roots.extend(self.sheet_of.iter().filter(|(_, &s)| s == slot).map(|(&n, _)| self.doc.root(n)));
+            }
         }
         roots.into_iter().for_each(|r| self.tree_changed(r));
     }
@@ -234,9 +240,17 @@ impl Core {
             let cx = self.match_context();
             let Some(stylist) = &mut self.stylist else { return };
             let cx = rustium_css::MatchContext { log: Some(stylist.log.clone()), ..cx };
-            if !stylist.set_sheets(&sheets, &self.doc, &cx, &mut self.touched) {
+            let news = stylist.set_sheets(&sheets, &self.doc, &cx, &mut self.touched);
+            let Some(news) = news.filter(|n| !n.fonts || !self.font_units) else {
                 self.dirty = Dirty::Sheets;
                 return;
+            };
+            if news.fonts {
+                self.web_fonts.set_rules(&sheets, &self.viewport);
+            }
+            if !news.keyframes.is_empty() {
+                let moves = |s: &Rc<ComputedStyle>| rustium_css::animate::animations(s).iter().any(|a| news.keyframes.contains(&a.name));
+                self.styles.all().filter(|(_, s)| moves(s)).for_each(|(n, _)| self.touched.mark(n, false));
             }
         }
         let roots: Vec<NodeId> = roots.into_iter().filter(|&r| r != page).collect();

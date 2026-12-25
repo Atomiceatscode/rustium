@@ -1379,10 +1379,11 @@ impl Core {
 
     /// Styles what has been touched, and moves animations along. Returns false
     /// if everything must be styled again.
-    pub(crate) fn style_touched(&mut self, fonts: &dyn rustium_css::FontUnits) -> bool {
+    /// `again` is for a second time with other sizes of containers.
+    pub(crate) fn style_touched(&mut self, fonts: &dyn rustium_css::FontUnits, again: bool) -> bool {
         let Some(stylist) = &self.stylist else { return false };
         let cx = rustium_css::MatchContext { log: Some(stylist.log.clone()), ..self.match_context() };
-        let old = self.styles.snapshot();
+        let old = if again { std::mem::take(&mut self.styles_before) } else { self.styles.snapshot() };
         let mut motion = std::mem::take(&mut self.motion);
         let moved: Vec<NodeId> = std::mem::take(&mut motion.moved).into_iter().filter(|&n| self.in_page(n) || self.is_outside(n)).collect();
         let Some(stylist) = &self.stylist else { return false };
@@ -1398,7 +1399,7 @@ impl Core {
         drop(driver);
         let Some(looked) = looked else {
             self.motion = motion;
-            self.styles = old;
+            *(if again { &mut self.styles_before } else { &mut self.styles }) = old;
             return false;
         };
         let gone = |t: &&Target| !seen.contains(t) && (looked.contains(&t.0) || self.styles.get(t.0).is_none());

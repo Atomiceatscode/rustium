@@ -421,7 +421,7 @@ pub struct Core {
     pub(crate) background: usize,
     pub(crate) web_fonts: PageFonts,
     /// Computed styles depend on font metrics.
-    font_units: bool,
+    pub(crate) font_units: bool,
     pub(crate) stylist: Option<Stylist>,
     pub(crate) styles: StyleTree,
     /// The styles for layout, if there is any `zoom`.
@@ -1567,7 +1567,7 @@ impl Core {
         let mut fonts = env.fonts.borrow_mut();
         self.web_fonts.install(&mut fonts);
         let units = PageUnits::new(&mut fonts);
-        let done = self.style_touched(&units);
+        let done = self.style_touched(&units, false);
         self.font_units |= units.used.get();
         drop(units);
         drop(fonts);
@@ -1687,11 +1687,17 @@ impl Core {
                 self.bars.anchored = places;
                 self.lay_out(&mut fonts, size, w, h);
             }
-            if !self.measure_containers() {
+            let changed = self.measure_containers();
+            if changed == Some(Vec::new()) {
                 break;
             }
             let units = PageUnits::new(&mut fonts);
-            self.style_all(&units, true);
+            // Only what is in these can look different now.
+            self.touched.clear();
+            changed.iter().flatten().for_each(|&n| self.touched.mark(n, true));
+            if changed.is_none() || !self.style_touched(&units, true) {
+                self.style_all(&units, true);
+            }
             self.font_units |= units.used.get();
             drop(units);
             self.collect_backgrounds();
@@ -1799,9 +1805,10 @@ impl Core {
 
     /// Notes how large the query containers are. Returns whether styles have
     /// to be worked out again.
-    fn measure_containers(&mut self) -> bool {
+    /// The containers whose size has changed, or nothing if more has.
+    fn measure_containers(&mut self) -> Option<Vec<NodeId>> {
         if !self.follows_layout() {
-            return false;
+            return Some(Vec::new());
         }
         fn visit(f: &Fragment, all: &rustium_css::container::Containers, out: &mut HashMap<NodeId, (f32, f32)>) {
             if let Some(n) = f.node.filter(|&n| matches!(f.kind, FragmentKind::Box | FragmentKind::Replaced(_)) && all.is_container(n)) {
@@ -1812,7 +1819,7 @@ impl Core {
             f.children.iter().chain(f.foreign.iter()).for_each(|c| visit(c, all, out));
         }
         let mut sizes = HashMap::new();
-        let Some(stylist) = &mut self.stylist else { return false };
+        let stylist = self.stylist.as_mut()?;
         if let Some(l) = &self.layout {
             visit(l, &stylist.containers, &mut sizes);
         }
@@ -1823,10 +1830,12 @@ impl Core {
                 fallbacks.extend(item.map(|t| (p.of.0, t)));
             }
         }
-        let same = sizes == stylist.containers.sizes && fallbacks == stylist.containers.fallbacks;
+        let same = fallbacks == stylist.containers.fallbacks;
+        let old = &stylist.containers.sizes;
+        let changed = sizes.iter().filter(|(n, s)| old.get(n) != Some(s)).map(|e| *e.0).chain(old.keys().filter(|n| !sizes.contains_key(n)).copied()).collect();
         stylist.containers.sizes = sizes;
         stylist.containers.fallbacks = fallbacks;
-        !same
+        same.then_some(changed)
     }
 
     /// Lays out the page, with the scroll bars that it needs.

@@ -3,18 +3,30 @@
 //! be styled as a whole each time.
 
 use super::*;
+use std::collections::HashSet;
 use crate::fast::Names;
 use crate::restyle::Touched;
 
 /// More rules than this are not looked at one by one.
-const MANY: usize = 4000;
+const MANY: usize = 20000;
+
+/// What else has come with other sheets.
+#[derive(Default)]
+pub struct News {
+    pub fonts: bool,
+    /// The names of `@keyframes` rules. Elements with such animations are to
+    /// be styled.
+    pub keyframes: HashSet<Rc<str>>,
+}
 
 /// Whether two sheets are the same in all but their rules.
 fn differ_in_rules(a: &Stylesheet, b: &Stylesheet) -> bool {
-    a.fonts == b.fonts
-        && a.palettes == b.palettes
+    a.fonts == b.fonts && a.keyframes == b.keyframes && differ_in_simple(a, b)
+}
+/// The same, but their fonts and keyframes may differ too.
+fn differ_in_simple(a: &Stylesheet, b: &Stylesheet) -> bool {
+    a.palettes == b.palettes
         && a.features == b.features
-        && a.keyframes == b.keyframes
         && a.properties == b.properties
         && a.counter_styles == b.counter_styles
         && a.tries == b.tries
@@ -31,29 +43,40 @@ fn is_same(a: &Entry, b: &Entry) -> bool {
 
 impl Stylist {
     /// Gives the page other sheets, and marks the elements that this matters
-    /// to. Returns false if it takes a new stylist.
-    pub fn set_sheets(&mut self, sheets: &[Rc<Stylesheet>], doc: &Document, ctx: &MatchContext, touched: &mut Touched) -> bool {
+    /// to. Returns nothing if it takes a new stylist.
+    pub fn set_sheets(&mut self, sheets: &[Rc<Stylesheet>], doc: &Document, ctx: &MatchContext, touched: &mut Touched) -> Option<News> {
         let lacks = |l: &[Rc<Stylesheet>], s: &Rc<Stylesheet>| !l.iter().any(|x| Rc::ptr_eq(x, s));
         let gone: Vec<&Rc<Stylesheet>> = self.sheets.iter().filter(|s| lacks(sheets, s)).collect();
         let come: Vec<&Rc<Stylesheet>> = sheets.iter().filter(|s| lacks(&self.sheets, s)).collect();
         let stay = self.sheets.iter().filter(|s| !lacks(sheets, s));
-        if !stay.eq_by_address(sheets.iter().filter(|s| !lacks(&self.sheets, s))) {
-            return false;
-        }
+        let in_order = stay.eq_by_address(sheets.iter().filter(|s| !lacks(&self.sheets, s)));
         let none = Stylesheet::default();
         let same = if gone.len() == come.len() {
-            gone.iter().zip(&come).all(|(a, b)| differ_in_rules(a, b))
+            gone.iter().zip(&come).all(|(a, b)| differ_in_simple(a, b) && (a.keyframes.is_empty() || a.keyframes == b.keyframes))
         } else {
-            gone.iter().chain(&come).all(|s| differ_in_rules(s, &none))
+            gone.iter().chain(&come).all(|s| differ_in_simple(s, &none)) && gone.iter().all(|s| s.keyframes.is_empty())
         };
         if !same {
-            return false;
+            return None;
         }
+        let mut news = News::default();
+        news.fonts = !gone.iter().flat_map(|s| &s.fonts).eq(come.iter().flat_map(|s| &s.fonts));
         // The order of layers matters to more than rules.
         let more = |s: &Rc<Stylesheet>| !differ_in_rules(s, &none);
         let layers = |l: &[Rc<Stylesheet>]| l.iter().flat_map(|s| s.layers.clone()).collect::<Vec<_>>();
-        if sheets.iter().any(more) && layers(sheets) != layers(&self.sheets) {
-            return false;
+        if sheets.iter().any(more) && (!in_order || layers(sheets) != layers(&self.sheets)) {
+            return None;
+        }
+        if !gone.iter().flat_map(|s| &s.keyframes).eq(come.iter().flat_map(|s| &s.keyframes)) {
+            let own: HashSet<&Rc<str>> = self.sheets.iter().flat_map(|s| &s.keyframes).map(|k| &k.name).collect();
+            for k in by_layer(sheets, &self.viewport, |s| &s.keyframes, |k| &k.layer) {
+                // Those of components go before those of the page.
+                let theirs = self.keyframes.contains_key(&k.name) && !own.contains(&k.name) && !news.keyframes.contains(&k.name);
+                if !theirs && k.media.iter().all(|m| media::matches(m, &self.viewport)) {
+                    self.keyframes.insert(k.name.clone(), k.frames.clone());
+                    news.keyframes.insert(k.name.clone());
+                }
+            }
         }
         let new = Rules::author(sheets, &self.viewport);
         let old = std::mem::replace(&mut self.author, new.clone());
@@ -69,16 +92,16 @@ impl Stylist {
         for (i, e) in changed.iter().enumerate() {
             some.index(i as u32, &e.selector, &e.scopes);
         }
-        // These are about elements in other trees.
-        let elsewhere = !some.host.is_empty() || !some.slotted.is_empty() || !some.parts.is_empty();
+        // These are about elements in other trees. (`:host` and `::slotted()`
+        // say nothing in the page itself.)
         let global = |p: &Option<PseudoElement>| matches!(p, Some(PseudoElement::Scrollbar | PseudoElement::Highlight(_)));
-        if elsewhere || changed.len() > MANY || some.named.keys().chain(some.other.keys()).any(global) {
-            return false;
+        if !some.parts.is_empty() || changed.len() > MANY || some.named.keys().chain(some.other.keys()).any(global) {
+            return None;
         }
         if changed.is_empty() {
-            return true;
+            return Some(news);
         }
-        let Some(root) = doc.document_element() else { return false };
+        let Some(root) = doc.document_element() else { return None };
         for n in std::iter::once(root).chain(doc.descendants(root)) {
             let Some(e) = doc.element(n) else { continue };
             // All of them are tried, as what they ask for is noted.
@@ -100,7 +123,7 @@ impl Stylist {
                 touched.mark(n, false);
             }
         }
-        true
+        Some(news)
     }
 }
 
