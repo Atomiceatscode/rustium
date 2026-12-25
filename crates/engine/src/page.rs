@@ -486,6 +486,11 @@ pub(crate) fn deliver(vm: &mut Vm, reply: Reply) {
                 js::service_news(vm, items);
             }
         }
+        Kind::Audio => {
+            if let Ok(Payload::News(items)) = reply.result {
+                js::audio_news(vm, items);
+            }
+        }
         Kind::Script(id) => script::received(vm, id, reply.result),
         _ => js::core(vm).receive(reply),
     }

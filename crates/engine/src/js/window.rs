@@ -1123,6 +1123,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let d = page(vm);
             Ok(wrap(vm, d))
         }),
+        M::Fn("isActive", 0, |vm, _, _| Ok(Value::Bool(super::frames::is_active(vm)))),
         M::Fn("now", 0, |vm, _, _| Ok(Value::Num(now(vm)))),
         M::Fn("userAgent", 0, |vm, _, _| string(vm, rustium_net::USER_AGENT)),
         M::Fn("copy", 1, |vm, _, args| {

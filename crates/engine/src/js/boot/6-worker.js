@@ -182,4 +182,3 @@ register('workerScope', (which, module, name) => {
     readAsBinaryString(blob) { return N.latin1(this.#b(blob)); }
   });
 });
-})

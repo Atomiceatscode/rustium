@@ -331,6 +331,26 @@ pub(super) fn swept(vm: &mut Vm, gone: &[u32]) {
 fn frames(vm: &mut Vm) -> &mut Frames {
     &mut core(vm).frames
 }
+/// Whether the document of the current realm is one that is shown: it has not
+/// been left, and neither have those around it.
+pub(super) fn is_active(vm: &mut Vm) -> bool {
+    let realm = vm.realm;
+    let l = &frames(vm).contexts;
+    if l.is_empty() {
+        return true;
+    }
+    let Some(mut i) = l.iter().position(|c| c.realm == realm && c.open) else { return false };
+    loop {
+        let up = l[i].parent as usize;
+        if up == i {
+            return true;
+        }
+        if !l[up].open {
+            return false;
+        }
+        i = up;
+    }
+}
 /// The core of a realm.
 fn core_of(vm: &Vm, realm: u32) -> Option<&Core> {
     if realm == vm.realm {

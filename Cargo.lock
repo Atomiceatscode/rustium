@@ -1740,6 +1740,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustium-audio"
+version = "0.1.0"
+
+[[package]]
 name = "rustium-css"
 version = "0.1.0"
 dependencies = [
@@ -1759,6 +1763,7 @@ dependencies = [
  "aws-lc-sys",
  "encoding_rs",
  "image",
+ "rustium-audio",
  "rustium-css",
  "rustium-dom",
  "rustium-html",

@@ -6,6 +6,8 @@ use crate::core::Dirty;
 use crate::fetcher::{Kind as Load, Payload, Reply};
 use rustium_media::{Broken, Codec, Demuxer, Item, Packet, Player, Shape};
 use rustium_paint::Bitmap;
+use rustium_audio::Tap;
+use std::sync::{Arc, Mutex};
 
 pub(crate) struct Media {
     player: Player,
@@ -18,6 +20,8 @@ pub(crate) struct Media {
     /// The last picture, and whether scripts may look at it.
     pub picture: Option<Rc<Bitmap>>,
     pub clean: bool,
+    /// Where the sound goes, if an audio context has it.
+    tap: Option<Arc<Mutex<Tap>>>,
     /// Whether a media source has ended, so that all streams last as long as
     /// the longest.
     ended: bool,
@@ -48,6 +52,20 @@ struct Window {
 }
 
 impl Media {
+    /// Has the sound go to an audio context, which hears nothing of files that
+    /// scripts may not read.
+    fn divert(&self) {
+        let Some(tap) = self.tap.clone() else { return };
+        let clean = self.clean;
+        self.player.divert(Arc::new(move |l, channels, rate| {
+            let mut t = tap.lock().unwrap_or_else(|e| e.into_inner());
+            if clean {
+                t.pour(l, channels, rate);
+            } else {
+                t.pour(&vec![0.0; l.len()], channels, rate);
+            }
+        }));
+    }
     /// The source with a number, which may be new. The file is 0.
     fn source(&mut self, n: u32) -> &mut Source {
         self.sources.entry(n).or_insert_with(|| Source {
@@ -222,6 +240,13 @@ fn list(vm: &mut Vm, v: impl IntoIterator<Item = f64>) -> Res {
     Ok(Value::Obj(vm.new_array(v)))
 }
 
+pub(crate) fn divert(core: &mut Core, id: u32, tap: Arc<Mutex<Tap>>) {
+    if let Some(m) = core.media.get_mut(&id) {
+        m.tap = Some(tap);
+        m.divert();
+    }
+}
+
 pub(super) fn natives(vm: &mut Vm, o: ObjId) {
     const NATIVES: &[M] = &[
         M::Fn("attribute", 2, |vm, _, args| {
@@ -236,7 +261,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let core = core(vm);
             let (deliver, load) = (core.env.fetcher.deliver(), core.load);
             let player = Player::new(move || deliver(Reply { load, kind: Load::Media(id), result: Ok(Payload::Nothing) }));
-            let m = Media { player, node, sources: HashMap::new(), seen: 0, hidden: false, picture: None, clean: true, ended: false };
+            let m = Media { player, node, sources: HashMap::new(), seen: 0, hidden: false, picture: None, clean: true, tap: None, ended: false };
             core.media.insert(id, m);
             Ok(Value::Num(id as f64))
         }),
@@ -360,7 +385,10 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                     m.player.complete(v != 0.0);
                     m.ended = v != 0.0 && !m.sources.contains_key(&0);
                 }
-                "clean" => m.clean = v != 0.0,
+                "clean" => {
+                    m.clean = v != 0.0;
+                    m.divert();
+                }
                 "hidden" => {
                     m.hidden = v != 0.0;
                     let (n, b) = (m.node, m.picture.clone());

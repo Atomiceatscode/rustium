@@ -3,6 +3,7 @@
 
 mod ahead;
 mod anchor;
+mod audio;
 mod caret;
 mod carousel;
 mod core;

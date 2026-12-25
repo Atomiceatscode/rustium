@@ -24,9 +24,12 @@ mod types;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod vorbis;
 mod webm;
+mod whole;
 
 pub use buffer::{Buffer, Ranges};
 pub use player::{Frame, Player};
+pub use system::{enter, Speaker};
+pub use whole::{decode_all, Sound};
 pub use system::decodes;
 pub use types::{can_play, split_type, Support};
 
@@ -204,6 +207,6 @@ static SILENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 pub fn silence() {
     SILENT.store(true, std::sync::atomic::Ordering::Relaxed);
 }
-fn is_silent() -> bool {
+pub fn is_silent() -> bool {
     SILENT.load(std::sync::atomic::Ordering::Relaxed)
 }

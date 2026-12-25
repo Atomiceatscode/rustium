@@ -179,6 +179,7 @@ register('watchLazy', (e) => {
 function startMedia(e, url, object, fail) {
   const s = media(e), turn = s.turn;
   s.id = N.mediaNew(e);
+  if (s.tap !== undefined) N.audio(['divert', s.tap, s.id]);
   playing.set(s.id, e);
   N.mediaControl(s.id, 'volume', e.muted ? 0 : s.volume);
   N.mediaControl(s.id, 'rate', s.rate);

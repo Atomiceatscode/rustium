@@ -60,7 +60,12 @@ struct State {
     /// Which threads have been started.
     has: [bool; 2],
     failed: bool,
+    /// Who gets the sound instead of the device.
+    tap: Option<Tap>,
 }
+/// Takes samples of all channels in turn, with how many there are and the
+/// rate.
+pub type Tap = Arc<dyn Fn(&[f32], usize, f64) + Send + Sync>;
 
 impl State {
     fn now(&mut self) -> f64 {
@@ -182,6 +187,11 @@ impl Player {
     }
     pub fn set_volume(&self, v: f32) {
         self.shared.lock().volume = v;
+    }
+
+    /// Has the sound go to someone else.
+    pub fn divert(&self, tap: Tap) {
+        self.change(|s| s.tap = Some(tap));
     }
 
     pub fn time(&self) -> f64 {
@@ -449,6 +459,11 @@ fn sound(shared: &Shared) {
         let now = s.now();
         let (speed, volume) = (s.rate, s.volume);
         let running = s.since.is_some();
+        let tap = s.tap.clone();
+        if tap.is_some() {
+            // It goes by the clock of the system then.
+            (speaker, mute) = (None, false);
+        }
         let held = ready.len() as f64 / (rate as f64 * channels as f64);
         // A second is enough ahead.
         if held < 1.0 && !mute {
@@ -458,11 +473,11 @@ fn sound(shared: &Shared) {
                 Step::Got(list) => {
                     for d in list {
                         let Decoded::Audio { pts, rate: r, channels: c, samples } = d else { continue };
-                        if (r, c) != (rate, channels) || speaker.is_none() {
+                        if (r, c) != (rate, channels) || speaker.is_none() && tap.is_none() {
                             ready.clear();
                             (rate, channels) = (r, c);
-                            speaker = if crate::is_silent() { None } else { Speaker::open(rate, channels) };
-                            mute = speaker.is_none();
+                            speaker = if crate::is_silent() || tap.is_some() { None } else { Speaker::open(rate, channels) };
+                            mute = speaker.is_none() && tap.is_none();
                         }
                         let per = channels as usize;
                         let step = rate as f64 * per as f64;
@@ -500,6 +515,19 @@ fn sound(shared: &Shared) {
                 }
                 continue;
             }
+        }
+        if let Some(tap) = tap.filter(|_| running) {
+            drop(s);
+            let per = channels as usize;
+            let due = ((now + 0.03 * speed - from) * rate as f64).max(0.0) as usize * per;
+            let part: Vec<f32> = ready.drain(..due.min(ready.len())).map(|x| x * volume).collect();
+            from += (part.len() / per) as f64 / rate as f64;
+            if !part.is_empty() {
+                tap(&part, per, rate as f64 * speed);
+            }
+            s = shared.lock();
+            s = shared.wait(s, 0.005);
+            continue;
         }
         let Some(p) = &mut speaker else {
             s = shared.wait(s, 0.1);

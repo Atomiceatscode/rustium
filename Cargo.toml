@@ -19,6 +19,7 @@ rustium-paint = { path = "crates/paint" }
 rustium-net = { path = "crates/net" }
 rustium-js = { path = "crates/js" }
 rustium-media = { path = "crates/media" }
+rustium-audio = { path = "crates/audio" }
 rustium-engine = { path = "crates/engine" }
 serde_json = "1"
 

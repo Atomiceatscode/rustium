@@ -49,7 +49,7 @@ function caretAt(doc, x, y, shadows) {
 fill(Document, {
   get location() { return isPage(this) ? location : null; },
   set location(v) { if (isPage(this)) location.href = v; },
-  get defaultView() { return isPage(this) ? win : null; },
+  get defaultView() { return isPage(this) && N.isActive() ? win : null; },
   get cookie() { return isPage(this) ? N.cookie() : ''; },
   set cookie(v) { if (isPage(this)) N.setCookie(`${v}`); },
   get readyState() { return isPage(this) ? N.readyState() : 'complete'; },

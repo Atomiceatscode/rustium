@@ -14,6 +14,7 @@ pub(crate) mod holders;
 pub(crate) mod html;
 pub(crate) mod markup;
 mod caches;
+mod audio;
 mod service;
 mod idb;
 mod media;
@@ -44,7 +45,10 @@ pub(crate) use node::{byte_at, units};
 pub(crate) use geometry::{client_rect, sides_of};
 pub(crate) use window::{enter, fetched, go_to, is_busy, later, next_wake, socket_event, tick, Timers};
 pub(crate) use idb::idb_news;
+pub(crate) use audio::audio_news;
+pub(crate) use media::divert;
 pub(crate) use service::service_news;
+pub(crate) use worker::from_items;
 pub(crate) use media::{media_click, media_news, Media};
 pub(crate) use worker::{mail, worker_event};
 
@@ -760,6 +764,7 @@ const BOOT: &str = concat!(
     include_str!("boot/5-caches.js"),
     include_str!("boot/6-service.js"),
     include_str!("boot/6-worker.js"),
+    include_str!("boot/7-audio.js"),
 );
 
 /// Gives a new world the interfaces of the web.
@@ -893,6 +898,7 @@ pub(crate) fn install(vm: &mut Vm) {
     idb::natives(vm, natives);
     caches::natives(vm, natives);
     service::natives(vm, natives);
+    audio::natives(vm, natives);
     crypto::natives(vm, natives);
     custom::natives(vm, natives);
     match vm.run_internal(BOOT, "internal:boot.js") {

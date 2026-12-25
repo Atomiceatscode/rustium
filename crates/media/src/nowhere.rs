@@ -21,7 +21,9 @@ impl Decoder {
     pub fn flush(&mut self) {}
 }
 
-pub struct Speaker;
+pub struct Speaker {
+    pub queue: f64,
+}
 impl Speaker {
     pub fn open(_: u32, _: u16) -> Option<Speaker> {
         None

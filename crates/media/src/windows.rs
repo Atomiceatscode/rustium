@@ -499,10 +499,9 @@ pub struct Speaker {
     running: bool,
     /// How far between two frames the next one is, if the speed is changed.
     phase: f64,
+    /// How much is queued in the device, in seconds.
+    pub queue: f64,
 }
-
-/// How much is queued in the device, in seconds.
-const QUEUE: f64 = 0.08;
 
 impl Speaker {
     pub fn open(rate: u32, channels: u16) -> Option<Speaker> {
@@ -527,7 +526,7 @@ impl Speaker {
             client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &format, None)?;
             let render = client.GetService()?;
             let room = client.GetBufferSize()?;
-            Ok(Speaker { client, render, room, rate, channels: channels.max(1), running: false, phase: 0.0 })
+            Ok(Speaker { client, render, room, rate, channels: channels.max(1), running: false, phase: 0.0, queue: 0.08 })
         }
     }
 
@@ -562,7 +561,7 @@ impl Speaker {
         // which are all written before they are handed back.
         unsafe {
             let queued = self.client.GetCurrentPadding()?;
-            let want = ((QUEUE * self.rate as f64) as u32).min(self.room).saturating_sub(queued) as usize;
+            let want = ((self.queue * self.rate as f64) as u32).min(self.room).saturating_sub(queued) as usize;
             let quiet = if silence > 0.01 { ((silence * self.rate as f64) as usize).min(want) } else { 0 };
             let there = ((from.len() / per) as f64 / speed) as usize;
             let n = (quiet + there).min(want);

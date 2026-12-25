@@ -535,6 +535,8 @@ pub struct Core {
     pub(crate) worker: Option<Box<crate::worker::Side>>,
     /// Its place among those that can have a service worker.
     pub(crate) seat: Option<crate::service::Seat>,
+    /// Its audio contexts.
+    pub(crate) audio: crate::audio::Audio,
 }
 
 impl Core {
@@ -686,6 +688,7 @@ impl Core {
             pointer: Default::default(),
             worker: None,
             seat: None,
+            audio: Default::default(),
         };
         if scripting && !markup.is_xml() {
             c.preload(&markup.text);
