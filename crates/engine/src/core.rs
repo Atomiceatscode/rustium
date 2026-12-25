@@ -42,9 +42,16 @@ pub struct Shared {
 }
 pub type Env = Rc<Shared>;
 
+/// Where an environment begins to count. Loads have different numbers in the
+/// whole program.
+fn first_number() -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    (LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1) << 32
+}
+
 impl Shared {
     pub fn new(fetcher: Fetcher) -> Env {
-        Rc::new(Shared { fonts: RefCell::new(FontContext::new()), fetcher, scripting: Cell::new(true), popups: Cell::new(true), scrollbar: Cell::new(15.0), local: RefCell::default(), session: RefCell::default(), changes: RefCell::default(), changed: Cell::new(0), last: Cell::new(1 << 32) })
+        Rc::new(Shared { fonts: RefCell::new(FontContext::new()), fetcher, scripting: Cell::new(true), popups: Cell::new(true), scrollbar: Cell::new(15.0), local: RefCell::default(), session: RefCell::default(), changes: RefCell::default(), changed: Cell::new(0), last: Cell::new(first_number()) })
     }
     fn next(&self) -> u64 {
         self.last.set(self.last.get() + 1);
@@ -526,6 +533,8 @@ pub struct Core {
     pub(crate) pointer: crate::interact::Pointer,
     /// Set for the world of a worker.
     pub(crate) worker: Option<Box<crate::worker::Side>>,
+    /// Its place among those that can have a service worker.
+    pub(crate) seat: Option<crate::service::Seat>,
 }
 
 impl Core {
@@ -676,6 +685,7 @@ impl Core {
             revealed: false,
             pointer: Default::default(),
             worker: None,
+            seat: None,
         };
         if scripting && !markup.is_xml() {
             c.preload(&markup.text);
@@ -719,9 +729,16 @@ impl Core {
             let p = &*p;
             self.options_parsed(first, |n| step != Step::Done && matches!(p, Parser::Html(p) if p.is_open(n)));
         }
+        let known = self.after.len();
         for (n, old) in std::mem::take(&mut self.doc.grown) {
             self.text_grown(n, old);
         }
+        // The text of a script that is still being parsed.
+        let mut i = 0;
+        self.after.retain(|a| {
+            i += 1;
+            i <= known || !matches!(a, After::Script(_))
+        });
         let mut changed = Vec::new();
         for i in first..self.doc.len() {
             let n = NodeId(i as u32);
@@ -739,9 +756,9 @@ impl Core {
                 self.arrived(n);
             }
         }
-        changed.into_iter().for_each(|p| self.children_changed(p));
+        changed.iter().for_each(|&p| self.children_changed(p));
         // The parser decides when its own scripts run.
-        self.after.retain(|a| !matches!(a, After::Script(n) if n.0 as usize >= first));
+        self.after.retain(|a| !matches!(a, After::Script(n) if n.0 as usize >= first || changed.contains(n)));
         self.doc.watched = 0;
         if self.doc.disturbed {
             self.mark(Dirty::Style);
@@ -1010,6 +1027,7 @@ impl Core {
         };
         let by_cors = cors != Cors::No || matches!(kind, Kind::Font(_));
         asker.node = None;
+        let integrity = asker.integrity.clone();
         if what.is_some_and(|w| !self.may_use(w, &url, &url, &asker)) {
             return false;
         }
@@ -1067,6 +1085,13 @@ impl Core {
         if matches!(&kind, Kind::Preload(k) if k.starts_with("prefetch:")) {
             request.headers.push(("Sec-Purpose".into(), "prefetch".into()));
         }
+        request.credentials = match cors {
+            Cors::No if !by_cors => "include",
+            Cors::No | Cors::SameOrigin => "same-origin",
+            Cors::Omit => "omit",
+            _ => "include",
+        };
+        request.integrity = integrity;
         request.anonymous = cors == Cors::Omit || cors == Cors::SameOrigin && other;
         self.env.fetcher.send(Job { load: self.load, kind, url, request, initiator: Some((because, by_cors, blocking)) });
         true

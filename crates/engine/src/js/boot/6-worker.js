@@ -86,7 +86,8 @@ WeakRef WeakSet WebAssembly WebSocket Worker WritableStream WritableStreamDefaul
 XMLHttpRequestEventTarget XMLHttpRequestUpload console decodeURI decodeURIComponent encodeURI encodeURIComponent escape eval globalThis isFinite isNaN
 parseFloat parseInt undefined unescape`.split(/\s+/);
 
-register('workerScope', (shared, module, name) => {
+register('workerScope', (which, module, name) => {
+  const shared = which === 1, serves = which === 2;
   // Matrices have nothing to do with CSS without a page.
   delete DOMMatrixReadOnly.prototype.toString; delete DOMMatrix.prototype.setMatrixValue;
   class WorkerGlobalScope extends EventTarget { constructor(key = 0) { secret(key); super(); } }
@@ -141,12 +142,13 @@ register('workerScope', (shared, module, name) => {
   delete XMLHttpRequest.prototype.responseXML;
   delete Performance.prototype.timing; delete Performance.prototype.navigation; delete Performance.prototype.eventCounts;
   entries.navigation = [];
-  N.reduce(IN_WORKERS, cls.prototype);
-  Object.defineProperty(global, 'name', {
+  if (!serves) N.reduce(IN_WORKERS, cls.prototype);
+  if (!serves) Object.defineProperty(global, 'name', {
     get: { name() { return name; } }.name, enumerable: true, configurable: true,
     set: { name(v) { Object.defineProperty(global, 'name', { value: v, writable: true, enumerable: true, configurable: true }); } }.name,
   });
-  if (shared) {
+  if (serves) serviceScope(WorkerGlobalScope, scope);
+  else if (shared) {
     N.handlers(global, ['connect']);
     register('connect', (id) => { N.portTake(id); const p = new MessagePort(SECRET, id); N.fire(global, N.message('connect', '', '', p, [p])); });
   } else {
@@ -167,12 +169,12 @@ register('workerScope', (shared, module, name) => {
     });
     register('connect', () => N.portOpen(port));
   }
-  extend(global, { close() { N.closeWorker(); } });
+  if (!serves) extend(global, { close() { N.closeWorker(); } });
   expose('WorkerGlobalScope', WorkerGlobalScope);
-  expose(className, cls);
+  if (!serves) expose(className, cls);
   expose('WorkerLocation', WorkerLocation);
   expose('WorkerNavigator', WorkerNavigator);
-  expose('FileReaderSync', class FileReaderSync {
+  if (!serves) expose('FileReaderSync', class FileReaderSync {
     #b(blob) { if (!(blob instanceof Blob)) throw new TypeError("Failed to read: parameter 1 is not of type 'Blob'."); return blobBytes(blob); }
     readAsText(blob, encoding = 'utf-8') { const b = this.#b(blob); return N.decode(N.newDecoder(encoding, false), b, false, true); }
     readAsArrayBuffer(blob) { return this.#b(blob).slice().buffer; }

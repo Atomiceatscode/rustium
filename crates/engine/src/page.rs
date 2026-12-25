@@ -61,6 +61,8 @@ impl Page {
         let mut vm = Box::new(Vm::new());
         // Threads that run pages have large stacks.
         vm.set_stack_size(100 << 20);
+        let mut core = core;
+        core.seat = crate::service::arrive(&core, "window", "top-level", None, None);
         vm.host = Some(Box::new(core));
         js::install(&mut vm);
         Page { inner: Inner::Web(vm) }
@@ -477,6 +479,11 @@ pub(crate) fn deliver(vm: &mut Vm, reply: Reply) {
         Kind::Idb => {
             if let Ok(Payload::News(items)) = reply.result {
                 js::idb_news(vm, items);
+            }
+        }
+        Kind::Service => {
+            if let Ok(Payload::News(items)) = reply.result {
+                js::service_news(vm, items);
             }
         }
         Kind::Script(id) => script::received(vm, id, reply.result),

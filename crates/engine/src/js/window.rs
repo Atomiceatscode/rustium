@@ -610,7 +610,18 @@ fn fetch(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
 fn fetch_now(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     let (url, request) = request_arg(vm, args)?;
     let result = if may_fetch(vm, args, &url)? {
-        core(vm).env.fetcher.client.fetch(&url, &request).map(crate::fetcher::Payload::Response).map_err(|e| e.to_string())
+        let import = vm.to_uint32(arg(args, 4))? & 1024 != 0;
+        let core = core(vm);
+        let f = &core.env.fetcher;
+        let r = match f.scripts.as_ref().filter(|_| import) {
+            Some(s) => s.get(&url).unwrap_or_else(|| {
+                let r = f.client.fetch(&url, &request).map_err(|e| e.to_string());
+                r.inspect(|r| s.put(&url, r))
+            }),
+            None if import => crate::service::fetch(f, core.load, false, &url, &request),
+            None => f.client.fetch(&url, &request).map_err(|e| e.to_string()),
+        };
+        r.map(crate::fetcher::Payload::Response)
     } else {
         Err("not allowed".into())
     };
@@ -717,6 +728,8 @@ fn request_arg(vm: &mut Vm, args: &[Value]) -> Res<(Url, Request)> {
         policy,
         guard: None,
         crossed,
+        credentials: "",
+        integrity: String::new(),
         anonymous: flags & 1 != 0,
         keep_redirects: flags & 2 != 0,
         sink: None,

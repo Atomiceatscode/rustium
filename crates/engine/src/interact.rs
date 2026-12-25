@@ -1089,6 +1089,7 @@ pub(crate) fn focus_element(vm: &mut Vm, n: NodeId, scroll: bool) {
     core(vm).pointed = false;
     core(vm).start_at = Some(target);
     set_focus(vm, Some(target));
+    js::frames::focus_on(vm, target);
     core(vm).show_for(target);
     if scroll {
         js::scroll_into_view(core(vm), target, js::Align::Needed, js::Align::Needed, crate::glide::Pace::Instant, false);

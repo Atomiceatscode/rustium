@@ -1510,6 +1510,10 @@ fn show_new(vm: &mut Vm, ctx: u32, load: Option<LoadId>, url: &Url, html: &Marku
         let wants = new.rules.keyed && Url::parse(&new.origin).is_ok_and(|u| rustium_net::is_trustworthy(&u));
         new.rules.keyed = *frames(vm).keyed.entry((group, new.origin.clone())).or_insert(wants);
     }
+    let place = if element.is_some() { "nested" } else if core_ref(vm).frames.contexts[ctx as usize].opener.is_some() { "auxiliary" } else { "top-level" };
+    let from = core_of(vm, parent).map(|c| c.load);
+    let was = core_of(vm, old).map(|c| c.load);
+    new.seat = crate::service::arrive(&new, "window", place, from, was);
     let realm = vm.new_realm(Some(Box::new(new)));
     let f = frames(vm);
     f.of_realm.resize(realm as usize + 1, 0);
@@ -1592,6 +1596,7 @@ fn say_goodbye(vm: &mut Vm, ctx: u32, quietly: bool) {
         }
         let core = core(vm);
         core.stop();
+        core.seat = None;
         let page = core.doc.page;
         core.frames.of_document.remove(&page);
     });
@@ -1712,6 +1717,10 @@ fn load(vm: &mut Vm, ctx: u32, mut url: Url, mut request: Request, how: How) {
     let id = core_.env.new_load();
     request.headers.push(("Accept".into(), "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8".into()));
     let allowed = permitted && core_.may_load(&url);
+    let element = core_.frames.contexts[ctx as usize].element;
+    // What is in a frame without an origin of its own is no better off.
+    let apart = core_.rules.sandbox.as_ref().is_some_and(|s| !s.split_ascii_whitespace().any(|t| t == "allow-same-origin"));
+    let confined = element.is_some() && apart || element.and_then(|n| core_.doc.attr(n, "sandbox")).is_some_and(|s| !s.to_ascii_lowercase().split_ascii_whitespace().any(|t| t == "allow-same-origin"));
     let env = core_.env.clone();
     let c = &mut core_.frames.contexts[ctx as usize];
     (c.loading, c.loaded, c.how) = (Some(id), false, how);
@@ -1722,6 +1731,11 @@ fn load(vm: &mut Vm, ctx: u32, mut url: Url, mut request: Request, how: How) {
             for (k, v) in [("Sec-Fetch-Dest", dest), ("Sec-Fetch-Mode", "navigate"), ("Upgrade-Insecure-Requests", "1")] {
                 request.headers.push((k.into(), v.into()));
             }
+        }
+        if confined {
+            crate::service::keep_apart(id);
+        } else if how == How::Travel {
+            crate::service::note_way(id, request.cache == CacheMode::NoCache);
         }
         env.fetcher.send(Send { load: id, kind, url, request, initiator: None });
     } else {
@@ -2217,6 +2231,33 @@ pub(crate) fn press(vm: &mut Vm, ctx: u32) {
         }
     }
 }
+/// A service worker has the document go elsewhere.
+pub(super) fn send_on(vm: &mut Vm, url: Url) {
+    if core(vm).frames.is_empty() {
+        return window::go_with(vm, url, None);
+    }
+    let me = here(vm);
+    navigate(vm, me, url, Request::default());
+}
+/// A script gives an element the focus: a frame passes it on.
+pub(crate) fn focus_on(vm: &mut Vm, n: NodeId) {
+    if core(vm).frames.is_empty() {
+        return;
+    }
+    let me = here(vm);
+    let inner = frames(vm).contexts.iter().position(|c| c.open && c.element == Some(n) && c.parent == me);
+    if let Some(ctx) = inner.map(|i| i as u32).filter(|&c| c != 0) {
+        enter_context(vm, ctx, focus_window);
+    }
+}
+/// `window.focus()`: what is typed goes to this document.
+pub(super) fn focus_window(vm: &mut Vm) {
+    let me = here(vm);
+    if !core(vm).frames.is_empty() {
+        frames(vm).focus = me;
+    }
+    crate::service::focused(core(vm).load);
+}
 /// Tab has reached an element: if it is a frame, the focus goes to what is in
 /// there.
 pub(crate) fn tab_into(vm: &mut Vm, n: NodeId, back: bool) {
@@ -2227,7 +2268,10 @@ pub(crate) fn tab_into(vm: &mut Vm, n: NodeId, back: bool) {
     let inner = frames(vm).contexts.iter().position(|c| c.open && c.element == Some(n) && c.parent == me);
     let Some(ctx) = inner.map(|i| i as u32).filter(|&c| c != 0) else { return };
     frames(vm).focus = ctx;
-    enter_context(vm, ctx, |vm| crate::interact::enter_frame(vm, back));
+    enter_context(vm, ctx, |vm| {
+        crate::service::focused(core(vm).load);
+        crate::interact::enter_frame(vm, back)
+    });
 }
 /// Tab has left the last element of a document. Returns whether there is a
 /// document around it that goes on.
@@ -2718,7 +2762,12 @@ pub(super) fn get_own(vm: &mut Vm, o: ObjId, key: PropKey) -> Res<Option<Prop>> 
             close_window(vm, c);
             Ok(Value::Undefined)
         }, 0)),
-        "focus" | "blur" => Some((|_, _, _| Ok(Value::Undefined), 0)),
+        "focus" => Some((|vm, _, _| {
+            let c = target(vm);
+            enter_context(vm, c, focus_window);
+            Ok(Value::Undefined)
+        }, 0)),
+        "blur" => Some((|_, _, _| Ok(Value::Undefined), 0)),
         _ => None,
     };
     let set = if place { name == "href" } else { name == "location" };

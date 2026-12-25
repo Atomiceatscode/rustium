@@ -44,6 +44,8 @@ pub enum Kind {
     Media(u32),
     /// News of the databases that a page uses.
     Idb,
+    /// News of service workers.
+    Service,
     /// How long a request took that will be answered next.
     Timing,
     /// Nothing but a reason to look around.
@@ -59,6 +61,10 @@ pub struct Job {
     /// whether the page may read the answer by CORS and waits for it.
     pub initiator: Option<(&'static str, bool, bool)>,
 }
+
+/// One whose redirects are followed step by step, as each address may have a
+/// service worker, and how many there have been.
+type Steps = Option<(Fetcher, u32)>;
 
 /// What a page gets to know about how something was loaded.
 pub struct Timed {
@@ -97,12 +103,15 @@ pub struct Reply {
 pub(crate) type Deliver = Arc<dyn Fn(Reply) + Send + Sync>;
 
 /// A job, whom to give the result, and the response if it is there already.
-type Order = (Job, Deliver, Option<Result<Response, String>>);
+type Order = (Job, Deliver, Option<Result<Response, String>>, Steps);
 
+#[derive(Clone)]
 pub struct Fetcher {
     jobs: Sender<Order>,
     deliver: Deliver,
     pub client: Arc<Client>,
+    /// In a service worker, the scripts that it was installed with.
+    pub(crate) scripts: Option<Arc<crate::service::Scripts>>,
 }
 
 const WORKERS: usize = 12;
@@ -117,11 +126,18 @@ impl Fetcher {
         for _ in 0..WORKERS {
             let (rx, client) = (rx.clone(), client.clone());
             let work = move || {
-                while let Some((job, deliver, ready)) = next(&rx) {
+                while let Some((job, deliver, ready, steps)) = next(&rx) {
                     let start = std::time::Instant::now();
                     let response = match ready {
                         Some(r) => r,
                         None => client.fetch(&job.url, &job.request).map_err(|e| e.to_string()),
+                    };
+                    let response = match (response, steps) {
+                        (Ok(r), Some((f, hops))) if rustium_net::is_redirect(&r) => {
+                            f.follow(job, &r, hops);
+                            continue;
+                        }
+                        (r, _) => r,
                     };
                     if let Some((initiator, cors, blocking)) = job.initiator.filter(|_| matches!(job.url.scheme.as_str(), "http" | "https")) {
                         let rest = response.as_ref().ok().and_then(|r| Some((r.timing.clone()?, r.status, r.content_type().to_string())));
@@ -136,19 +152,22 @@ impl Fetcher {
             let spawned = std::thread::Builder::new().name("fetch".into()).stack_size(32 << 20).spawn(work);
             spawned.expect("failed to start a worker thread");
         }
-        Fetcher { jobs: tx, deliver, client }
+        Fetcher { jobs: tx, deliver, client, scripts: None }
     }
 
     /// One that loads nothing, and what it was asked for.
     pub(crate) fn offline() -> (Fetcher, Offline) {
         let (jobs, asked) = channel::<Order>();
         let client = Arc::new(Client::new());
-        (Fetcher { jobs, deliver: Arc::new(|_| {}), client: client.clone() }, Offline { asked, client })
+        (Fetcher { jobs, deliver: Arc::new(|_| {}), client: client.clone(), scripts: None }, Offline { asked, client })
     }
 
     /// One with the same threads that delivers to someone else.
     pub(crate) fn sharing(&self, deliver: impl Fn(Reply) + Send + Sync + 'static) -> Self {
-        Fetcher { jobs: self.jobs.clone(), deliver: Arc::new(deliver), client: self.client.clone() }
+        Fetcher { jobs: self.jobs.clone(), deliver: Arc::new(deliver), client: self.client.clone(), scripts: None }
+    }
+    pub(crate) fn set_deliver(&mut self, d: Deliver) {
+        self.deliver = d;
     }
     pub(crate) fn deliver(&self) -> Deliver {
         self.deliver.clone()
@@ -174,10 +193,50 @@ impl Fetcher {
                 job.request.headers.push((k.into(), v.into()));
             }
         }
-        // Workers only stop when the program exits.
+        // What changes something tells where it comes from.
+        if job.request.navigation && job.request.method == "POST" && !job.request.headers.iter().any(|h| h.0.eq_ignore_ascii_case("origin")) {
+            use rustium_net::ReferrerPolicy::*;
+            let r = &job.request;
+            let from = r.initiator.as_ref().or(r.referrer.as_ref());
+            let hidden = match r.policy {
+                NoReferrer => true,
+                NoReferrerWhenDowngrade | StrictOrigin | StrictOriginWhenCrossOrigin => from.is_some_and(|f| f.scheme == "https") && job.url.scheme != "https",
+                SameOrigin => from.is_some_and(|f| f.origin() != job.url.origin()),
+                _ => false,
+            };
+            let origin = from.filter(|_| !hidden).map_or("null".into(), |f| f.origin());
+            job.request.headers.push(("Origin".into(), origin));
+        }
         // A blob is looked up now, as its address may stop working any time.
         let ready = (job.url.scheme == "blob").then(|| self.client.fetch(&job.url, &job.request).map_err(|e| e.to_string()));
-        let _ = self.jobs.send((job, self.deliver.clone(), ready));
+        if let (Kind::Script(_), Some(s)) = (&job.kind, &self.scripts) {
+            let ready = ready.or_else(|| s.get(&job.url));
+            let (s, url, deliver) = (s.clone(), job.url.clone(), self.deliver.clone());
+            let keep: Deliver = Arc::new(move |r| {
+                if let Ok(Payload::Response(x)) = &r.result {
+                    s.put(&url, x);
+                }
+                deliver(r);
+            });
+            let _ = self.jobs.send((job, keep, ready, None));
+            return;
+        }
+        if let Some(job) = if ready.is_none() { crate::service::intercept(self, job, 0) } else { return self.queue(job, ready) } {
+            if job.kind == Kind::Document && crate::service::exist() {
+                return self.step(job, 0);
+            }
+            self.queue(job, None);
+        }
+    }
+    /// Has a job done, with the response if it is known already.
+    pub(crate) fn queue(&self, job: Job, ready: Option<Result<Response, String>>) {
+        // The threads only stop when the program exits.
+        let _ = self.jobs.send((job, self.deliver.clone(), ready, None));
+    }
+    /// Has the redirects of a document given back.
+    pub(crate) fn step(&self, mut job: Job, hops: u32) {
+        job.request.keep_redirects = true;
+        let _ = self.jobs.send((job, self.deliver.clone(), None, Some((self.clone(), hops))));
     }
 }
 
@@ -189,7 +248,7 @@ pub(crate) struct Offline {
 impl Offline {
     /// The answers. Only what is in the addresses themselves can be loaded.
     pub fn answers(&self) -> Vec<Reply> {
-        let answer = |(job, _, _): Order| {
+        let answer = |(job, ..): Order| {
             let response = match job.url.scheme.as_str() {
                 "data" => self.client.fetch(&job.url, &job.request).map_err(|e| e.to_string()),
                 _ => Err("images load nothing".to_string()),
@@ -208,7 +267,7 @@ fn next(rx: &Mutex<Receiver<Order>>) -> Option<Order> {
 fn run(job: &Job, response: Result<Response, String>) -> Result<Payload, String> {
     let r = response?;
     match &job.kind {
-        Kind::Document | Kind::Download(_) | Kind::Fetch(_) | Kind::Socket(_) | Kind::Mail(_) | Kind::Worker(_) | Kind::Connect(_) | Kind::Media(_) | Kind::Idb | Kind::Timing | Kind::Wake => Ok(Payload::Response(r)),
+        Kind::Document | Kind::Download(_) | Kind::Fetch(_) | Kind::Socket(_) | Kind::Mail(_) | Kind::Worker(_) | Kind::Connect(_) | Kind::Media(_) | Kind::Idb | Kind::Service | Kind::Timing | Kind::Wake => Ok(Payload::Response(r)),
         Kind::Preload(k) if k.starts_with("prefetch:") => Ok(Payload::Response(r)),
         _ if r.status >= 400 && !matches!(job.kind, Kind::Image(_)) => Err(format!("HTTP status {}", r.status)),
         Kind::Sheet(_) | Kind::Script(_) | Kind::Preload(_) | Kind::Ahead(_) | Kind::External(_) => Ok(Payload::Response(r)),

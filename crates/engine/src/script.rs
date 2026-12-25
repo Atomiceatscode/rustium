@@ -4,7 +4,7 @@
 use crate::core::{Core, Cors, Dirty, Parser};
 use crate::fetcher::{Kind as Load, Payload};
 use crate::js::{self, checkpoint, core, fire, fire_simple, js, report, settle, wrap, Target};
-use rustium_dom::NodeId;
+use rustium_dom::{NodeData, NodeId};
 use rustium_html::{Options, Step, TreeBuilder};
 use rustium_js::code::Source;
 use rustium_js::heap::{ObjId, Value};
@@ -207,7 +207,7 @@ fn examine(core: &mut Core, n: NodeId) -> Prepared {
                 let ev = ev.trim().trim_end_matches("()");
                 !f.trim().eq_ignore_ascii_case("window") || !ev.eq_ignore_ascii_case("onload")
             }));
-    let text = core.doc.text_content(n);
+    let text: String = core.doc.children(n).iter().filter_map(|&c| if let NodeData::Text(t) = &core.doc.node(c).data { Some(&**t) } else { None }).collect();
     if src.is_none() && text.is_empty() {
         return Prepared::No;
     }
@@ -745,13 +745,28 @@ pub(crate) fn start_module(vm: &mut Vm, url: &Url, code: &str) -> usize {
     s.modules.len() - 1
 }
 /// Runs it once everything is there.
-pub(crate) fn run_module(vm: &mut Vm, m: usize) -> Outcome {
+/// With `whole` it has to get to its end at once and without an error.
+pub(crate) fn run_module(vm: &mut Vm, m: usize, whole: bool) -> Outcome {
     match graph(vm, m) {
         Graph::Loading => return Outcome::Waiting,
         Graph::Failed(url) => return Outcome::Failed(format!("{url} could not be loaded")),
         // Code that cannot be parsed counts as not loaded.
         Graph::Broken(e) => return Outcome::Failed(vm.error_text(e)),
-        Graph::Ready(id) => evaluate(vm, id),
+        Graph::Ready(id) if !whole => evaluate(vm, id),
+        Graph::Ready(id) => {
+            if let Err(e) = vm.link_module(id) {
+                let why = vm.error_text(e);
+                report(vm, e);
+                return Outcome::Failed(why);
+            }
+            let p = vm.evaluate_module(id);
+            checkpoint(vm);
+            match vm.promise(p).map(|p| (p.state, p.value)) {
+                Some((rustium_js::heap::PromiseState::Fulfilled, _)) => {}
+                Some((rustium_js::heap::PromiseState::Rejected, e)) => return Outcome::Failed(vm.error_text(e)),
+                _ => return Outcome::Failed("Top-level await is disallowed in service workers.".into()),
+            }
+        }
     }
     Outcome::Done
 }

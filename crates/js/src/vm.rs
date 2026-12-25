@@ -146,7 +146,10 @@ pub(crate) struct Stack(pub std::ptr::NonNull<Value>);
 
 impl Stack {
     fn new() -> Stack {
-        let all: Box<[Value]> = vec![Value::Undefined; STACK].into_boxed_slice();
+        // Memory only gets used where something is written. Each frame fills in
+        // its own part.
+        // SAFETY: zeros are `Value::Empty`.
+        let all: Box<[Value]> = unsafe { Box::new_zeroed_slice(STACK).assume_init() };
         Stack(std::ptr::NonNull::from(Box::leak(all)).cast())
     }
 }

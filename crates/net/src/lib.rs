@@ -262,6 +262,10 @@ pub struct Request {
     pub guard: Option<Guard>,
     /// Neither sends cookies nor keeps the ones that come back.
     pub anonymous: bool,
+    /// What a service worker is told about that and about the data that the
+    /// page expects.
+    pub credentials: &'static str,
+    pub integrity: String,
     /// It has gone through another origin, or another site.
     pub crossed: Crossed,
     /// Redirects are returned as they are instead of being followed.
@@ -425,46 +429,11 @@ impl Client {
             let mut r = self.exchange_as(&url, &request)?;
             hops.push((url.clone(), r.headers.all("timing-allow-origin")));
             r.referrer = request.referrer.as_ref().and_then(|from| referrer(from, &url, request.policy));
-            let location = match r.status {
-                301 | 302 | 303 | 307 | 308 => r.headers.get("location"),
-                _ => None,
-            };
-            let Some(location) = location.filter(|_| !request.keep_redirects) else {
+            if request.keep_redirects || !is_redirect(&r) {
                 r.timing = Some(Box::new(Timing { start, fetch: began, end: Instant::now(), marks: MARKS.with(|m| m.get()), hops, coding: r.headers.all("content-encoding").unwrap_or_default(), server: r.headers.all("server-timing").unwrap_or_default() }));
                 return Ok(r);
-            };
-            // Header bytes outside ASCII are read as UTF-8 where possible.
-            let mut next = url.join(location).map_err(|_| Error::BadUrl)?;
-            if !matches!(next.scheme.as_str(), "http" | "https") {
-                return Err(Error::UnsupportedScheme(next.scheme));
             }
-            if next.fragment.is_none() {
-                next.fragment = url.fragment.clone();
-            }
-            let is_post = request.method == "POST";
-            // What was sent is all that the next one can know.
-            let from = r.referrer.as_deref().and_then(|f| Url::parse(f).ok());
-            let mute = from.is_none() && request.referrer.is_some();
-            if (r.status == 303 && !matches!(request.method.as_str(), "GET" | "HEAD")) || (matches!(r.status, 301 | 302) && is_post) {
-                request.method = "GET".into();
-                request.body.clear();
-                request.headers.retain(|h| !h.0.to_ascii_lowercase().starts_with("content-"));
-            }
-            if origin(&next)? != origin(&url)? {
-                request.headers.retain(|h| !h.0.eq_ignore_ascii_case("authorization"));
-            }
-            if let Some(p) = r.headers.all("referrer-policy").and_then(|p| ReferrerPolicy::from_header(&p)) {
-                request.policy = p;
-            }
-            match from {
-                Some(f) => request.referrer = Some(f),
-                None if mute => request.policy = ReferrerPolicy::NoReferrer,
-                None => {}
-            }
-            if request.guard.as_ref().is_some_and(|g| !(g.0)(&next)) {
-                return Err(Error::Blocked);
-            }
-            url = next;
+            url = redirect(&url, &mut request, &r)?;
         }
         Err(Error::TooManyRedirects)
     }
@@ -802,6 +771,55 @@ fn origin(url: &Url) -> Result<Origin, Error> {
         return Err(Error::BadUrl);
     }
     Ok((secure, host, url.port.unwrap_or(if secure { 443 } else { 80 })))
+}
+
+/// The address that a redirect leads to. The request becomes what is sent
+/// there.
+pub fn redirect(url: &Url, request: &mut Request, r: &Response) -> Result<Url, Error> {
+    // Header bytes outside ASCII are read as UTF-8 where possible.
+    let mut next = url.join(r.headers.get("location").unwrap_or_default()).map_err(|_| Error::BadUrl)?;
+    if !matches!(next.scheme.as_str(), "http" | "https") {
+        return Err(Error::UnsupportedScheme(next.scheme));
+    }
+    if next.fragment.is_none() {
+        next.fragment = url.fragment.clone();
+    }
+    if let Some(from) = request.initiator.as_ref().or(request.referrer.as_ref()) {
+        request.crossed = request.crossed.max(Crossed::between(from, url));
+    }
+    // What was sent is all that the next one can know.
+    let from = request.referrer.as_ref().and_then(|f| referrer(f, url, request.policy)).and_then(|f| Url::parse(&f).ok());
+    let mute = from.is_none() && request.referrer.is_some();
+    if (r.status == 303 && !matches!(request.method.as_str(), "" | "GET" | "HEAD")) || (matches!(r.status, 301 | 302) && request.method == "POST") {
+        request.method = "GET".into();
+        request.body.clear();
+        request.headers.retain(|h| !h.0.to_ascii_lowercase().starts_with("content-"));
+    }
+    if origin(&next)? != origin(url)? {
+        request.headers.retain(|h| !h.0.eq_ignore_ascii_case("authorization"));
+    }
+    // Someone else has sent it here.
+    if request.navigation && origin(&next)? != origin(url)? && request.initiator.as_ref().or(request.referrer.as_ref()).is_some_and(|f| origin(f).ok() != origin(url).ok()) {
+        for h in request.headers.iter_mut().filter(|h| h.0.eq_ignore_ascii_case("origin")) {
+            h.1 = "null".into();
+        }
+    }
+    if let Some(p) = r.headers.all("referrer-policy").and_then(|p| ReferrerPolicy::from_header(&p)) {
+        request.policy = p;
+    }
+    match from {
+        Some(f) => request.referrer = Some(f),
+        None if mute => request.policy = ReferrerPolicy::NoReferrer,
+        None => {}
+    }
+    if request.guard.as_ref().is_some_and(|g| !(g.0)(&next)) {
+        return Err(Error::Blocked);
+    }
+    Ok(next)
+}
+/// Whether a response leads elsewhere.
+pub fn is_redirect(r: &Response) -> bool {
+    matches!(r.status, 301 | 302 | 303 | 307 | 308) && r.headers.get("location").is_some()
 }
 
 /// The `Referer` value for a request.

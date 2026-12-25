@@ -37,9 +37,14 @@ pub(crate) struct Side {
     pub closing: bool,
     /// Who hears about errors, with the number that they know it by.
     owner: (Address, u32),
+    /// The number of a service worker.
+    pub service: Option<u64>,
 }
 
 impl Side {
+    pub fn service(id: u64, kill: Arc<AtomicBool>, owner: Address) -> Side {
+        Side { kill, shared: false, closing: false, owner: (owner, 0), service: Some(id) }
+    }
     pub fn is_killed(&self) -> bool {
         self.kill.load(Ordering::Relaxed)
     }
@@ -146,9 +151,9 @@ pub(crate) fn start(s: Start) -> Result<Handle, String> {
     Ok(handle)
 }
 
-const STACK: usize = 64 << 20;
+pub(crate) const STACK: usize = 64 << 20;
 
-fn load(s: &Start, ready: Option<Result<Response, String>>) -> Result<(Url, String, Rules), String> {
+fn load(s: &Start, id: LoadId, ready: Option<Result<Response, String>>) -> Result<(Url, String, Rules), String> {
     let headers = [("Accept", "*/*"), ("Sec-Fetch-Dest", if s.shared { "sharedworker" } else { "worker" }), ("Sec-Fetch-Mode", "same-origin")];
     let request = Request {
         headers: headers.map(|(k, v)| (k.to_string(), v.to_string())).to_vec(),
@@ -160,7 +165,7 @@ fn load(s: &Start, ready: Option<Result<Response, String>>) -> Result<(Url, Stri
     };
     let r = match ready {
         Some(r) => r?,
-        None => s.fetcher.client.fetch(&s.url, &request).map_err(|e| e.to_string())?,
+        None => crate::service::fetch(&s.fetcher, id, true, &s.url, &request)?,
     };
     if r.status >= 300 {
         return Err(format!("HTTP status {}", r.status));
@@ -182,13 +187,16 @@ fn load(s: &Start, ready: Option<Result<Response, String>>) -> Result<(Url, Stri
 }
 
 fn run(s: Start, kill: Arc<AtomicBool>, ready: Option<Result<Response, String>>, tx: Sender<Reply>, rx: &Receiver<Reply>) {
-    let side = Side { kill: kill.clone(), shared: s.shared, closing: false, owner: s.owner.clone() };
+    let side = Side { kill: kill.clone(), shared: s.shared, closing: false, owner: s.owner.clone(), service: None };
     let forget = |s: &Start| {
         if s.shared {
             known().retain(|_, k| !Arc::ptr_eq(&k.kill, &kill));
         }
     };
-    let (url, code, rules) = match load(&s, ready) {
+    let deliver = tx.clone();
+    let env = Shared::new(s.fetcher.sharing(move |r| drop(deliver.send(r))));
+    let loadid = env.new_load();
+    let (url, code, rules) = match load(&s, loadid, ready) {
         Ok(l) => l,
         Err(e) => {
             forget(&s);
@@ -196,9 +204,6 @@ fn run(s: Start, kill: Arc<AtomicBool>, ready: Option<Result<Response, String>>,
             return side.tell(WorkerEvent::Failed(e));
         }
     };
-    let deliver = tx.clone();
-    let env = Shared::new(s.fetcher.sharing(move |r| drop(deliver.send(r))));
-    let loadid = env.new_load();
     let mut c = Core::new(loadid, &url, &crate::core::Markup::html(""), true, Viewport::default(), &env);
     while c.parse().is_some_and(|s| s != rustium_html::Step::Done) {}
     c.tasks.clear();
@@ -208,12 +213,13 @@ fn run(s: Start, kill: Arc<AtomicBool>, ready: Option<Result<Response, String>>,
     c.js.scripts.finish();
     c.js.scripts.module_cors = s.cors;
     c.worker = Some(Box::new(side));
+    c.seat = crate::service::arrive(&c, if s.shared { "sharedworker" } else { "worker" }, "none", Some(s.owner.0.load), None);
     let mut vm = Box::new(Vm::new());
     vm.set_stack_size(STACK - (8 << 20));
     vm.host = Some(Box::new(c));
     js::install(&mut vm);
     let vm = &mut *vm;
-    let args = [Value::Bool(s.shared), Value::Bool(s.module), vm.new_str(s.name.as_str())];
+    let args = [Value::Num(s.shared as u8 as f64), Value::Bool(s.module), vm.new_str(s.name.as_str())];
     if let Err(e) = js::hosted(vm, "workerScope", &args) {
         let e = vm.error_text(e);
         eprintln!("rustium: a worker failed to start: {e}");
@@ -253,7 +259,7 @@ fn run(s: Start, kill: Arc<AtomicBool>, ready: Option<Result<Response, String>>,
     let mut begun = false;
     loop {
         if let Some(m) = root {
-            match script::run_module(vm, m) {
+            match script::run_module(vm, m, false) {
                 script::Outcome::Waiting => {}
                 script::Outcome::Done => root = None,
                 script::Outcome::Failed(e) => {
@@ -316,12 +322,12 @@ fn run(s: Start, kill: Arc<AtomicBool>, ready: Option<Result<Response, String>>,
     forget(&s);
 }
 
-fn is_over(vm: &mut Vm) -> bool {
+pub(crate) fn is_over(vm: &mut Vm) -> bool {
     core(vm).worker.as_ref().is_some_and(|w| w.closing || w.is_killed())
 }
 
 /// The console of a worker is that of its page.
-fn pass_on_messages(vm: &mut Vm) {
+pub(crate) fn pass_on_messages(vm: &mut Vm) {
     let core = core(vm);
     core.actions.clear();
     let Some(w) = &core.worker else { return };

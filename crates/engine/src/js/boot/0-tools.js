@@ -13,13 +13,20 @@ const has = (o, k) => own.call(o, k);
 const SECRET = Symbol('secret');
 const iteratorPrototype = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()));
 
+/** What each realm can do with its own objects, by the prototypes of its
+ * classes: objects of one can be used in another. */
+const HOME = { copied: [], movable: [], classes: { __proto__: null } }, homes = (N.shared().homes ??= new WeakMap());
+const homeOf = (o) => { for (let p = o; p; p = Object.getPrototypeOf(p)) { const h = homes.get(p); if (h) return h; } return HOME; };
+/** Whether something is of a class, of whatever realm. */
+const isA = (o, name) => { if (o === null || typeof o !== 'object') return false; const c = homeOf(o).classes[name]; return !!c && o instanceof c; };
+
 const platform = new WeakSet();
 /** Whether an object is of one of the classes made here. */
 const isPlatform = (v) => { while ((v = Object.getPrototypeOf(v))) if (platform.has(v)) return true; return false; };
 /** Makes a class look like one of the platform's own and shows it to pages. */
 function expose(name, cls, { hidden = false, alias = [] } = {}) {
   const proto = cls.prototype;
-  platform.add(proto);
+  platform.add(proto); homes.set(proto, HOME); HOME.classes[name] = cls;
   for (const [o, skip] of [[proto, 'constructor'], [cls, 'prototype']]) {
     for (const k of Object.getOwnPropertyNames(o)) {
       if (k === skip || o === cls && (k === 'name' || k === 'length')) continue;
@@ -253,7 +260,7 @@ class URL {
   static canParse(url, base = undefined) { return N.url(url, base) !== null; }
   static parse(url, base = undefined) { return N.url(url, base) ? new URL(url, base) : null; }
   static createObjectURL(o) {
-    if (!(o instanceof Blob)) throw new TypeError("Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.");
+    if (!isA(o, 'Blob')) throw new TypeError("Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.");
     const url = `blob:${origin()}/${uuid()}`;
     N.putBlob(url, blobBytes(o), o.type);
     return url;
@@ -350,8 +357,8 @@ expose('AbortController', AbortController);
 // ---- text and binary data ------------------------------------------------
 
 const viewBytes = (v) => {
-  if (v instanceof ArrayBuffer) return new Uint8Array(v);
-  if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+  if (N.kind(v) === 'buffer' || v instanceof ArrayBuffer) return new Uint8Array(v);
+  if (ArrayBuffer.isView(v)) return v.buffer.detached ? new Uint8Array(0) : new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
   throw new TypeError("The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.");
 };
 const encodeText = (s) => new Uint8Array(N.encode(usv(s)));
@@ -398,12 +405,12 @@ const decodeUtf8 = (bytes) => N.decode(N.newDecoder('utf-8', false), bytes, fals
 let blobBytes;
 class Blob {
   #bytes; #type;
-  static { blobBytes = (b) => b.#bytes; }
+  static { blobBytes = HOME.blobBytes = (b) => #bytes in b ? b.#bytes : homeOf(b).blobBytes(b); }
   constructor(parts = [], options = {}) {
     if (parts === SECRET) { this.#bytes = options.bytes; this.#type = options.type; return; }
     const all = [];
     for (const p of sequence(parts, 'blobParts')) {
-      if (p instanceof Blob) all.push(p.#bytes);
+      if (isA(p, 'Blob')) all.push(blobBytes(p));
       else if (p instanceof ArrayBuffer || ArrayBuffer.isView(p)) all.push(viewBytes(p).slice());
       else all.push(encodeText(options?.endings === 'native' ? `${p}`.replace(/\r\n?|\n/g, '\r\n') : p));
     }
@@ -460,7 +467,7 @@ class FileReader extends EventTarget {
   get result() { return this.#result; }
   get error() { return this.#error; }
   #read(blob, how) {
-    if (!(blob instanceof Blob)) throw new TypeError(`Failed to read: parameter 1 is not of type 'Blob'.`);
+    if (!isA(blob, 'Blob')) throw new TypeError(`Failed to read: parameter 1 is not of type 'Blob'.`);
     if (this.#state === 1) throw error('InvalidStateError', 'The object is already busy reading Blobs.');
     this.#state = 1; this.#result = null; this.#error = null;
     const job = ++this.#job, bytes = blobBytes(blob);

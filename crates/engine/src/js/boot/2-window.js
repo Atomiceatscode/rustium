@@ -4,16 +4,17 @@
 // `pack` makes and `unpack` reads. Every value starts with what it is.
 const [PLAIN, AGAIN, BOX, DATE, REGEXP, BUFFER, VIEW, MAP, SET, ERROR, DOM_ERROR, ARRAY, OBJECT, HOSTED] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
 /** Classes of the platform that can be copied, and those that can be moved. */
-const copied = [], movable = [];
+const { copied, movable } = HOME;
 function copies(name, is, write, read) { copied.push({ name, is, write, read }); }
 function moves(name, is, gone, write, read) { movable.push({ name, is, gone, write, read }); }
 const T = { Map, Set, Date, RegExp, Object, Array, Error, EvalError: global.EvalError, RangeError, ReferenceError: global.ReferenceError, SyntaxError, TypeError, URIError: global.URIError };
 const VIEWS = {};
 for (const n of ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float16Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array', 'DataView']) if (global[n]) VIEWS[n] = global[n];
 const viewName = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;
+const isShared = (b) => Reflect.apply(Object.prototype.toString, b, []) === '[object SharedArrayBuffer]';
 /** An object as errors about it call it. */
 const described = (v) => { const kind = N.kind(v), s = N.describe(v); return kind === 'platform' || kind === 'node' || kind === 'object' && isPlatform(v) ? s.replace(/^#<(.*)>$/, '$1 object') : s; };
-moves('ArrayBuffer', (v) => N.kind(v) === 'buffer' && v instanceof ArrayBuffer, (b) => b.detached,
+moves('ArrayBuffer', (v) => N.kind(v) === 'buffer' && !isShared(v), (b) => b.detached,
   (b, put) => { const max = b.resizable ? b.maxByteLength : null; put.raw(b.transferToFixedLength()); put.raw(max); },
   (raw) => grown(raw(), raw()));
 const grown = (b, max) => { if (max === null) return b; const r = new ArrayBuffer(b.byteLength, { maxByteLength: max }); new Uint8Array(r).set(new Uint8Array(b)); return r; };
@@ -24,7 +25,7 @@ function pack(value, transfer = [], how = "'structuredClone' on 'Window'") {
   const refuse = (why) => error('DataCloneError', `Failed to execute ${how}: ${why}`), cloneError = (what) => refuse(`${what} could not be cloned.`);
   const seen = new Map(), out = [transfer.length], ways = [];
   for (const t of transfer) {
-    const way = movable.find((m) => m.is(t));
+    const way = movable.find((m) => m.is(t)) ?? homeOf(t).movable.find((m) => m.is(t));
     if (!way) throw refuse(`Value at index ${ways.length} does not have a transferable type.`);
     if (seen.has(t)) throw refuse(`${way.name} at index ${ways.length} is a duplicate of an earlier ${way.name}.`);
     seen.set(t, seen.size); ways.push(way);
@@ -39,13 +40,13 @@ function pack(value, transfer = [], how = "'structuredClone' on 'Window'") {
     if (n !== undefined) { out.push(AGAIN, n); return; }
     const kind = N.kind(v);
     if ((kind === 'object' || kind === 'error') && Object.getPrototypeOf(v) !== Object.prototype || kind === 'platform' || kind === 'proxy') {
-      const i = copied.findIndex((c) => c.is(v));
-      if (i >= 0) {
+      const c = copied.find((c) => c.is(v)) ?? homeOf(v).copied.find((c) => c.is(v));
+      if (c) {
         // Modules are for those who are there, not for later.
-        if (copied[i].name === 'WebAssembly.Module' && !/structuredClone|postMessage/.test(how)) throw refuse('A WebAssembly.Module can not be serialized for storage.');
-        seen.set(v, seen.size); out.push(HOSTED, copied[i].name); copied[i].write(v, put); return; }
+        if (c.name === 'WebAssembly.Module' && !/structuredClone|postMessage/.test(how)) throw refuse('A WebAssembly.Module can not be serialized for storage.');
+        seen.set(v, seen.size); out.push(HOSTED, c.name); c.write(v, put); return; }
       if (kind === 'platform' || kind === 'object' && isPlatform(v)) {
-        const m = movable.find((m) => m.is(v));
+        const m = movable.find((m) => m.is(v)) ?? homeOf(v).movable.find((m) => m.is(v));
         throw m ? refuse(`${/^[AO]/.test(m.name) ? 'An' : 'A'} ${m.name} could not be cloned because it was not transferred.`) : cloneError(described(v));
       }
     }
@@ -55,7 +56,7 @@ function pack(value, transfer = [], how = "'structuredClone' on 'Window'") {
       case 'date': out.push(DATE, N.unbox(v)); return;
       case 'regexp': out.push(REGEXP, v.source, v.flags); return;
       case 'buffer':
-        if (!(v instanceof ArrayBuffer)) throw cloneError('A SharedArrayBuffer');
+        if (isShared(v)) throw cloneError('A SharedArrayBuffer');
         if (v.detached) throw refuse('An ArrayBuffer is detached and could not be cloned.');
         out.push(BUFFER, v, v.resizable ? v.maxByteLength : null);
         return;
@@ -1840,7 +1841,7 @@ extend(global, {
   alert(message = '') { if (N.permits('allow-modals')) N.log('info', `alert: ${message}`); },
   confirm(message = '') { N.log('info', `confirm: ${message}`); return false; },
   prompt(message = '', value = '') { N.log('info', `prompt: ${message}`); return null; },
-  print() {}, stop() { if (navigationObject) abortNavigation(); N.stop(); }, focus() {}, blur() {}, close() { N.close(); },
+  print() {}, stop() { if (navigationObject) abortNavigation(); N.stop(); }, focus() { N.focusWindow(); }, blur() {}, close() { N.close(); },
   open(url = '', target = '_blank', features = '') {
     let p = null;
     if ((url = `${url}`) !== '') {

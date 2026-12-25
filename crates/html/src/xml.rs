@@ -178,7 +178,9 @@ impl<'a> Parser<'a> {
         Ok(self.take(is_name))
     }
     fn parent(&self) -> NodeId {
-        self.open.last().map_or(Document::ROOT, |o| o.0)
+        let n = self.open.last().map_or(Document::ROOT, |o| o.0);
+        // What is in a template is not among its children.
+        self.doc.element(n).and_then(|e| e.template).unwrap_or(n)
     }
 
     fn run(&mut self) -> Res {

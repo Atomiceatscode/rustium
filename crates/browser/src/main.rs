@@ -15,6 +15,15 @@ use std::process::ExitCode;
 /// is slow with.
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+extern "C" {
+    fn mi_option_set(option: std::ffi::c_int, value: std::ffi::c_long);
+}
+/// Has threads that use little memory, such as workers, reserve little.
+fn tune_allocator() {
+    const EAGER_COMMIT_DELAY: std::ffi::c_int = 14;
+    // SAFETY: the allocator lets this change at any time.
+    unsafe { mi_option_set(EAGER_COMMIT_DELAY, 4) }
+}
 
 const HELP: &str = "\
 Usage: rustium [options] [url...]
@@ -163,6 +172,7 @@ pub fn parse_location(input: &str) -> Option<Url> {
 }
 
 fn main() -> ExitCode {
+    tune_allocator();
     attach_console();
     let options = match parse_args(std::env::args().skip(1)) {
         Ok(Command::Run(o)) => o,

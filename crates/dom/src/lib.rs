@@ -403,7 +403,7 @@ impl Document {
     /// The address of the script that a `script` element refers to.
     pub fn script_address(&self, id: NodeId) -> Option<&str> {
         let e = self.element(id)?;
-        if e.ns == Namespace::Svg { e.attr("href").or_else(|| e.attr("xlink:href")) } else { e.attr("src") }
+        if e.ns == Namespace::Svg { e.attr("href").or_else(|| e.attrs.iter().find(|a| a.ns == Namespace::XLink && a.name == "href").map(|a| a.value.as_str())) } else { e.attr("src") }
     }
     pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
         self.version += 1;

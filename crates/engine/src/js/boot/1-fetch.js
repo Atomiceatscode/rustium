@@ -39,8 +39,8 @@ let headerList, newHeaders, headerGuard;
 class Headers {
   #list = []; #guard = 'none';
   static {
-    headerList = (h) => h.#list;
-    headerGuard = (h) => h.#guard;
+    headerList = HOME.headerList = (h) => #list in h ? h.#list : homeOf(h).headerList(h);
+    headerGuard = HOME.headerGuard = (h) => #list in h ? h.#guard : homeOf(h).headerGuard(h);
     newHeaders = (list, guard) => { const h = new Headers(); h.#list = list; h.#guard = guard; return h; };
   }
   constructor(init = undefined) { if (init !== undefined) for (const [k, v] of headerPairs(init)) this.append(k, v); }
@@ -107,7 +107,7 @@ expose('Headers', Headers);
 let formData;
 class FormData {
   #list = [];
-  static { formData = (f) => f.#list; }
+  static { formData = HOME.formData = (f) => #list in f ? f.#list : homeOf(f).formData(f); }
   constructor(form = undefined, submitter = null) {
     if (form === undefined) return;
     if (!(form instanceof global.HTMLFormElement)) throw new TypeError("Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'.");
@@ -119,8 +119,8 @@ class FormData {
     if (!makeEntries(form, submitter ?? null, 'UTF-8', this)) throw error('InvalidStateError', "Failed to construct 'FormData': The form is constructing entry list.");
   }
   #entry(name, value, filename) {
-    if (value instanceof Blob) {
-      if (!(value instanceof File) || filename !== undefined) value = new File([value], filename ?? value.name ?? 'blob', { type: value.type });
+    if (isA(value, 'Blob')) {
+      if (!isA(value, 'File') || filename !== undefined) value = new File([value], filename ?? value.name ?? 'blob', { type: value.type });
     } else value = usv(value);
     return [usv(name), value];
   }
@@ -224,16 +224,16 @@ function toBody(v) {
     if (s.disturbed || streams.isLocked(s)) throw new TypeError('Response body object should not be disturbed or locked');
     return { bytes: null, stream: s, type: null };
   }
-  if (v instanceof Blob) return { bytes: blobBytes(v), type: v.type || null };
-  if (v instanceof ArrayBuffer || ArrayBuffer.isView(v)) return { bytes: viewBytes(v).slice(), type: null };
-  if (v instanceof URLSearchParams) return { bytes: encodeText(v), type: 'application/x-www-form-urlencoded;charset=UTF-8' };
-  if (v instanceof FormData) {
+  if (isA(v, 'Blob')) return { bytes: blobBytes(v), type: v.type || null };
+  if (N.kind(v) === 'buffer' || ArrayBuffer.isView(v)) return { bytes: viewBytes(v).slice(), type: null };
+  if (isA(v, 'URLSearchParams')) return { bytes: encodeText(v), type: 'application/x-www-form-urlencoded;charset=UTF-8' };
+  if (isA(v, 'FormData')) {
     const boundary = `----RustiumFormBoundary${uuid().replaceAll('-', '').slice(0, 16)}`;
     const esc = (s) => s.replace(/\n/g, '%0A').replace(/\r/g, '%0D').replace(/"/g, '%22');
     const parts = [];
     for (const [k, x] of formData(v)) {
       let head = `--${boundary}\r\nContent-Disposition: form-data; name="${esc(k.replace(/\r?\n|\r/g, '\r\n'))}"`;
-      if (x instanceof Blob) parts.push(encodeText(`${head}; filename="${esc(x.name)}"\r\nContent-Type: ${x.type || 'application/octet-stream'}\r\n\r\n`), blobBytes(x), encodeText('\r\n'));
+      if (isA(x, 'Blob')) parts.push(encodeText(`${head}; filename="${esc(x.name)}"\r\nContent-Type: ${x.type || 'application/octet-stream'}\r\n\r\n`), blobBytes(x), encodeText('\r\n'));
       else parts.push(encodeText(`${head}\r\n\r\n${x.replace(/\r?\n|\r/g, '\r\n')}\r\n`));
     }
     parts.push(encodeText(`--${boundary}--\r\n`));
@@ -288,7 +288,7 @@ const raw = (s) => Uint8Array.from(s, (c) => c.charCodeAt(0));
 /** Members of Request and Response that read the body. A body has bytes, or a
  * stream with the state of a readable stream, or neither. The stream of known
  * bytes is only made when someone asks for it. */
-const bodies = new WeakMap();
+const bodies = (N.shared().bodies ??= new WeakMap());
 const bodyStream = (b) => {
   if (b.stream || b.bytes === null) return b.stream ?? null;
   const s = b.stream = streams.bytesStream(b.used ? new Uint8Array(0) : b.bytes);
@@ -341,7 +341,7 @@ const bodyMembers = {
   },
 };
 
-let requestState;
+let requestState, newRequest;
 const REQUEST_INIT = {
   __proto__: null,
   body: null, cache: ['default', 'no-store', 'reload', 'no-cache', 'force-cache', 'only-if-cached'], credentials: ['omit', 'same-origin', 'include'], duplex: ['half'],
@@ -352,12 +352,16 @@ const POLICIES = new Set(REQUEST_INIT.referrerPolicy);
 const CACHE_MODES = REQUEST_INIT.cache;
 class Request {
   #r;
-  static { requestState = (r) => r.#r; }
+  static {
+    requestState = HOME.requestState = (r) => #r in r ? r.#r : homeOf(r).requestState(r);
+    newRequest = (state, bytes) => { const r = new Request('about:blank'); r.#r = state; bodies.set(r, { bytes }); return r; };
+  }
   constructor(input, options = {}) {
     need(arguments, 1, 'constructor', 'Request');
     const wrong = (why) => { throw new TypeError(`Failed to construct 'Request': ${why}`); };
     if (options !== null && options !== undefined && typeof options !== 'object' && !callable(options)) wrong("The provided value is not of type 'RequestInit'.");
-    if (!(input instanceof Request)) input = usv(input);
+    const again = isA(input, 'Request');
+    if (!again) input = usv(input);
     const init = { __proto__: null };
     for (const k in REQUEST_INIT) {
       let v = options?.[k];
@@ -365,7 +369,7 @@ class Request {
       if (REQUEST_INIT[k] && !REQUEST_INIT[k].includes(v = `${v}`)) wrong(`The provided value '${v}' is not a valid enum value of '${k}'.`);
       init[k] = v;
     }
-    const from = input instanceof Request ? input.#r : null, isNew = Object.keys(init).length > 0;
+    const from = again ? requestState(input) : null, isNew = Object.keys(init).length > 0;
     const parts = from ? from.parts : resolve(input);
     if (!from && (parts[USERNAME] || parts[PASSWORD])) wrong(`Request cannot be constructed from a URL that includes credentials: ${input}`);
     if (init.window !== undefined && init.window !== null) wrong('The window can only be null.');
@@ -388,7 +392,7 @@ class Request {
     this.#r = {
       parts, method, headers, signal: follow, mode, credentials: pick('credentials', 'same-origin'), cache,
       redirect: pick('redirect', 'follow'), referrer: isNew ? 'about:client' : from?.referrer ?? 'about:client', referrerPolicy: init.referrerPolicy ?? (isNew ? '' : from?.referrerPolicy ?? ''),
-      integrity: pick('integrity', ''), keepalive: !!(init.keepalive ?? from?.keepalive), destination: '',
+      integrity: pick('integrity', ''), reload: !isNew && from?.reload, back: !isNew && from?.back, keepalive: !!(init.keepalive ?? from?.keepalive), destination: '',
     };
     if (init.referrer !== undefined) {
       const text = usv(init.referrer), p = text && N.url(text, N.baseUrl());
@@ -429,8 +433,8 @@ class Request {
   get keepalive() { return this.#r.keepalive; }
   get signal() { return this.#r.signal; }
   get duplex() { return 'half'; }
-  get isHistoryNavigation() { return this.#r === null; }
-  get isReloadNavigation() { return this.#r === null; }
+  get isHistoryNavigation() { return !!this.#r.back; }
+  get isReloadNavigation() { return !!this.#r.reload; }
   clone() {
     const b = bodies.get(this);
     if (isTaken(b)) throw new TypeError("Failed to execute 'clone' on 'Request': Request body is already used");
@@ -446,11 +450,12 @@ extend(Request.prototype, bodyMembers);
 expose('Request', Request);
 
 const STATUS = { 200: 'OK', 201: 'Created', 202: 'Accepted', 204: 'No Content', 206: 'Partial Content', 301: 'Moved Permanently', 302: 'Found', 303: 'See Other', 304: 'Not Modified', 307: 'Temporary Redirect', 308: 'Permanent Redirect', 400: 'Bad Request', 401: 'Unauthorized', 403: 'Forbidden', 404: 'Not Found', 405: 'Method Not Allowed', 408: 'Request Timeout', 409: 'Conflict', 410: 'Gone', 413: 'Payload Too Large', 415: 'Unsupported Media Type', 422: 'Unprocessable Entity', 429: 'Too Many Requests', 500: 'Internal Server Error', 501: 'Not Implemented', 502: 'Bad Gateway', 503: 'Service Unavailable', 504: 'Gateway Timeout' };
-let newResponse;
+let newResponse, responseState;
 class Response {
   #r = { type: 'default', url: '', status: 200, statusText: '', redirected: false };
   #headers = new Headers();
   static {
+    responseState = HOME.responseState = (r) => #r in r ? r.#r : homeOf(r).responseState(r);
     newResponse = (r, headers, bytes, stream = null) => { const x = new Response(); x.#r = r; x.#headers = newHeaders(headers, 'immutable'); bodies.set(x, { bytes, stream }); return x; };
   }
   constructor(body = null, init = {}) {
@@ -495,12 +500,14 @@ class Response {
     return r;
   }
 }
+/** A response of what `load` gives. */
+const madeOf = (x) => newResponse({ type: x.type, url: x.url, status: x.status, statusText: x.reason ?? STATUS[x.status] ?? '', redirected: x.redirected, inner: x.inner }, x.headers, x.bytes, x.stream);
 extend(Response.prototype, bodyMembers);
 expose('Response', Response);
 /** The module in a response, or in what a promise for one gives. */
 async function streamed(source, options, how) {
   const r = await source, fail = (why) => { throw new TypeError(`Failed to execute '${how}' on 'WebAssembly': ${why}`); };
-  if (!bodies.has(r) || !(r instanceof Response)) fail('An argument must be provided, which must be a Response or Promise<Response> object');
+  if (!bodies.has(r) || !isA(r, 'Response')) fail('An argument must be provided, which must be a Response or Promise<Response> object');
   if (!['basic', 'cors', 'default'].includes(r.type)) fail('Response is of a type that cannot be read');
   if (!r.ok) fail('HTTP status code is not ok');
   if ((r.headers.get('content-type') ?? '').toLowerCase() !== 'application/wasm') fail("Incorrect response MIME type. Expected 'application/wasm'.");
@@ -516,6 +523,8 @@ extend(wasm, {
   },
 });
 
+/** Sends a request to the service worker, if there is one for it. */
+let askService = null;
 const EXPOSED = new Set(['cache-control', 'content-language', 'content-length', 'content-type', 'expires', 'last-modified', 'pragma']);
 /** What other sites have allowed, and until when. */
 const preflights = new Map();
@@ -524,7 +533,7 @@ const preflights = new Map();
  * Calls back with an error, or type, status, url, headers, and bytes. With
  * `live` there can be a stream in place of the bytes, and with `pour` a
  * function that takes who wants the parts. */
-function load({ sync = false, parts, method, headers, body, mode = 'cors', credentials = 'same-origin', redirect = 'follow', cache = 'default', background = true, live = false, pour = false, media = false, quiet = false, initiator = 'fetch', referrer, policy, integrity = '', force = false, ended }, done) {
+function load({ sync = false, parts, method, headers, body, mode = 'cors', credentials = 'same-origin', redirect = 'follow', cache = 'default', background = true, live = false, pour = false, media = false, quiet = false, initiator = 'fetch', destination = '', referrer, policy, integrity = '', force = false, ended }, done) {
   const first = parts[HREF], chain = [];
   if (integrity.trim()) live = false; else integrity = '';
   const began = N.now(), times = [], told = quiet || media || !/^https?:$/.test(parts[PROTOCOL]);
@@ -555,7 +564,7 @@ function load({ sync = false, parts, method, headers, body, mode = 'cors', crede
     if (!list.some((h) => h[2] === 'accept')) list.push(['Accept', '*/*', 'accept']);
     const extra = [];
     if (cross && mode === 'cors' || method !== 'GET' && method !== 'HEAD' && !local) extra.push(['Origin', me]);
-    extra.push(['sec-fetch-dest', 'empty'], ['sec-fetch-mode', mode]);
+    extra.push(['sec-fetch-dest', destination || 'empty'], ['sec-fetch-mode', mode]);
     const allowed = (h) => { const o = h.get('access-control-allow-origin'); return o === me || o === '*' && !cookies ? !cookies || h.get('access-control-allow-credentials') === 'true' : false; };
     const go = () => {
       id = request(parts[HREF], method, [...list, ...extra].flatMap((h) => h.slice(0, 2)), body, (cookies ? 0 : 1) | 2 | (live && (media || mode !== 'no-cors') ? 8 : 0) | CACHE_MODES.indexOf(cache) << 4 | (quiet ? 256 : 0) | (media ? 512 : 0), (err, status, url, pairs, buffer, more) => {
@@ -574,7 +583,7 @@ function load({ sync = false, parts, method, headers, body, mode = 'cors', crede
         }
         const moved = [301, 302, 303, 307, 308].includes(status);
         if (moved && redirect === 'error') return fail();
-        if (moved && redirect === 'manual') { recorded(true); return done(null, { type: 'opaqueredirect', status: 0, url: parts[HREF], headers: [], bytes: null, redirected: false }); }
+        if (moved && redirect === 'manual') { recorded(true); return done(null, { type: 'opaqueredirect', status: 0, url: parts[HREF], headers: [], bytes: null, redirected: false, reason: '', inner: { status, reason, url: parts[HREF], headers: h, bytes: null } }); }
         if (moved && location !== null) {
           const next = N.url(location, parts[HREF]);
           if (mode === 'cors' && next && (cross || next[ORIGIN] !== self) && (next[USERNAME] || next[PASSWORD])) return fail();
@@ -606,7 +615,7 @@ function load({ sync = false, parts, method, headers, body, mode = 'cors', crede
           else if (buffer) c.enqueue(new Uint8Array(buffer));
           else { c.close(); if (c.pulls.length) c.respond(0); }
         };
-        if (cross && mode === 'no-cors') return done(null, { type: 'opaque', status: 0, url: '', headers: [], bytes: null, redirected: false, bytesFor: bytes, reason: '' });
+        if (cross && mode === 'no-cors') return done(null, { type: 'opaque', status: 0, url: '', headers: [], bytes: null, redirected: false, bytesFor: bytes, reason: '', inner: { status, reason, url: parts[HREF], headers: h, bytes } });
         let seen = h.filter((x) => x[0] !== 'set-cookie' && x[0] !== 'set-cookie2');
         if (cross) {
           const more = (all.get('access-control-expose-headers') ?? '').toLowerCase().split(',').map((x) => x.trim());
@@ -642,7 +651,37 @@ function load({ sync = false, parts, method, headers, body, mode = 'cors', crede
       fail();
     });
   };
-  step(parts, method, body, 0, false, false);
+  const direct = () => step(parts, method, body, 0, false, false);
+  /** A service worker has answered: with null if it leaves it to the network. */
+  const given = (l) => {
+    if (stopped) return;
+    if (l === null) return direct();
+    if (!l) return fail();
+    const x = readResponse(l), inner = x.inner ?? x;
+    // The worker may have sent it elsewhere.
+    const to = [301, 302, 303, 307, 308].includes(inner.status) ? inner.headers.find((h) => h[0].toLowerCase() === 'location') : null;
+    if (to) {
+      const from = inner.url || first;
+      if (redirect === 'error') return fail();
+      if (redirect === 'manual') return done(null, x.type === 'opaqueredirect' ? x : { type: 'opaqueredirect', status: 0, url: first, headers: [], bytes: null, redirected: false, reason: '', inner: { ...inner, url: from } });
+      const next = N.url(to[1], from), get = inner.status === 303 && method !== 'HEAD' || inner.status < 303 && method === 'POST';
+      if (!next || !/^https?:$/.test(next[PROTOCOL])) return fail();
+      chain.push(first);
+      return step(next, get ? 'GET' : method, get ? null : body, 1, parts[ORIGIN] !== self, false);
+    }
+    recorded(true);
+    if (media) return done(null, { status: inner.status, bytes: inner.bytes ?? new Uint8Array(0), feed: null });
+    if (integrity && !N.isIntact(integrity, x.bytes ?? new Uint8Array(0))) return fail();
+    if (x.type !== 'opaque') x.url ||= first.split('#')[0];
+    x.bytesFor = inner.bytes;
+    done(null, x);
+  };
+  const packed = () => {
+    const h = [...headers];
+    if (!h.some((x) => x[0] === 'accept')) h.push(['accept', '*/*']);
+    return [first, method, mode, credentials, cache, redirect, referrer ?? null, policy ?? '', integrity, false, destination, h.length, ...h.flatMap(([k, v, name = k]) => [name, v]), false, false];
+  };
+  if (quiet || !/^https?:$/.test(parts[PROTOCOL]) || !askService?.(packed(), body, sync, given)) direct();
   return () => { stopped = true; ended?.(); ended = null; N.abort(id); };
 }
 
@@ -664,7 +703,7 @@ extend(global, {
         keptBytes += size;
         stop = load({ ...s, ended: () => { keptBytes -= size; }, referrer: s.referrer === 'about:client' ? undefined : s.referrer, policy: s.referrerPolicy || undefined, headers: headerList(s.headers), body: bytes, live: true }, (err, x) => {
           if (err) return fail();
-          const r = newResponse({ type: x.type, url: x.url, status: x.status, statusText: x.reason ?? STATUS[x.status] ?? '', redirected: x.redirected }, x.headers, x.bytes, x.stream);
+          const r = madeOf(x);
           got = bodies.get(r);
           yes(r);
         });
@@ -681,6 +720,8 @@ extend(global, {
     });
   },
 });
+
+const fetchHere = global.fetch;
 
 class XMLHttpRequestEventTarget extends EventTarget { constructor() { secret(arguments[0]); super(); } }
 N.handlers(XMLHttpRequestEventTarget.prototype, ['loadstart', 'progress', 'abort', 'error', 'load', 'timeout', 'loadend']);
