@@ -370,6 +370,10 @@ pub struct Core {
     pub(crate) refitted: bool,
     /// Elements that show something else once they are displayed.
     pub(crate) holders: Vec<NodeId>,
+    /// All of the document can be edited (`designMode`).
+    pub(crate) design: bool,
+    /// What can be taken back in text fields.
+    pub(crate) histories: HashMap<NodeId, crate::interact::FieldHistory>,
     /// The sizes that drawings in frames have by themselves.
     pub(crate) framed: HashMap<NodeId, rustium_layout::Outline>,
     /// The element with `loading=lazy` that has come near the viewport.
@@ -625,6 +629,8 @@ impl Core {
             choosing: Vec::new(),
             refitted: false,
             holders: Vec::new(),
+            design: false,
+            histories: HashMap::new(),
             framed: HashMap::new(),
             aside: Vec::new(),
             because: None,

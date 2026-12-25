@@ -40,7 +40,11 @@ if (N.isPage()) {
     get wheelDeltaX() { return turned(this, this.deltaX); }, get wheelDeltaY() { return turned(this, this.deltaY); },
     get wheelDelta() { return turned(this, this.deltaY) || turned(this, this.deltaX); },
   });
-  extend(cls('InputEvent').prototype, { getTargetRanges() { return []; } });
+  extend(cls('InputEvent').prototype, { getTargetRanges() {
+    if (!(this instanceof cls('InputEvent'))) throw new TypeError('Illegal invocation');
+    const at = this.currentTarget;
+    return [...targetRanges.get(this) ?? []].filter((r) => { const root = r.startContainer.getRootNode(); return !(root instanceof ShadowRoot) || !at?.getRootNode || root.contains(at); });
+  } });
   extend(cls('Selection').prototype, {
     getComposedRanges(options = undefined) {
       const { shadowRoots = [] } = dictionary(options, 'GetComposedRangesOptions'), known = sequence(shadowRoots);

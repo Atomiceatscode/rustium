@@ -867,6 +867,13 @@ const PARTS: &[Part] = &[
             "FileSystemObserver", "StorageBucket", "StorageBucketManager",
         ],
     },
+    Part {
+        source: include_str!("boot/edit.js"),
+        url: "internal:edit.js",
+        everywhere: false,
+        names: &["EditContext", "TextUpdateEvent", "TextFormat", "TextFormatUpdateEvent", "CharacterBoundsUpdateEvent"],
+        secure: &[],
+    },
 ];
 /// Names in parts that workers do not have, or only some of them.
 const NOT_IN_WORKERS: &[&str] = &["CookieChangeEvent", "CookieStore"];

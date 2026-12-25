@@ -148,6 +148,8 @@ pub struct ControlState {
     /// An `<object>` or `<embed>` has a document in it, or this `<svg>` is
     /// the root of such a document.
     pub framed: bool,
+    /// An EditContext hears of what is typed into the element.
+    pub edited: bool,
     /// What the `nonce` attribute was before it was hidden.
     pub nonce: Option<String>,
 }
@@ -1024,6 +1026,7 @@ impl Document {
             self.keep_inert(e.template);
             e.state.selection = (0, 0, 0);
             e.state.layer = 0;
+            e.state.edited = false;
             e.shadow = None;
             e.look = Cell::new(0);
             if e.wanted.take().is_some() {

@@ -103,7 +103,7 @@ fill(Document, {
     const b = this.body, clips = (n, still) => { const s = this.defaultView?.getComputedStyle(n); return s && !still.includes(s.overflowX) && !still.includes(s.overflowY) && s.display !== 'none'; };
     return b && this.defaultView && clips(b, ['visible', 'clip']) && clips(this.documentElement, ['visible']) ? null : b;
   },
-  get designMode() { return 'off'; }, set designMode(v) {},
+  get designMode() { return isPage(this) && N.design() ? 'on' : 'off'; }, set designMode(v) { v = `${v}`.toLowerCase(); if (isPage(this) && (v === 'on' || v === 'off')) N.design(v === 'on'); },
   get dir() { return this.documentElement?.dir ?? ''; }, set dir(v) { if (this.documentElement) this.documentElement.dir = v; },
   get fullscreenElement() { return fullscreenIn(this); }, get fullscreenEnabled() { return isPage(this) && N.mayFullscreen(); }, get fullscreen() { return isPage(this) && full.length > 0; },
   set fullscreenElement(v) {}, set fullscreenEnabled(v) {}, set fullscreen(v) {},
@@ -113,21 +113,16 @@ fill(Document, {
   get pictureInPictureElement() { return null; }, get pictureInPictureEnabled() { return false; }, get pointerLockElement() { return null; },
   exitPointerLock() {},
   get featurePolicy() { return { allowsFeature: () => true, features: () => [], allowedFeatures: () => [], getAllowlistForFeature: () => [] }; },
-  queryCommandSupported(c) { return has(COMMANDS, `${c}`.toLowerCase()); },
-  queryCommandEnabled(c) { return has(COMMANDS, `${c}`.toLowerCase()) && selectionHost() !== null; },
-  queryCommandState() { return false; }, queryCommandValue() { return ''; }, queryCommandIndeterm() { return false; },
+  queryCommandSupported(command) { need(arguments, 1, 'queryCommandSupported', 'Document'); onlyHtml(this); return editPart().query.supported(`${command}`); },
+  queryCommandEnabled(command) { need(arguments, 1, 'queryCommandEnabled', 'Document'); onlyHtml(this); return editPart().query.enabled(`${command}`); },
+  queryCommandIndeterm(command) { need(arguments, 1, 'queryCommandIndeterm', 'Document'); onlyHtml(this); return editPart().query.indeterm(`${command}`); },
+  queryCommandState(command) { need(arguments, 1, 'queryCommandState', 'Document'); onlyHtml(this); return editPart().query.state(`${command}`); },
+  queryCommandValue(command) { need(arguments, 1, 'queryCommandValue', 'Document'); onlyHtml(this); return editPart().query.value(`${command}`); },
   execCommand(command, ui = false, value = '') {
+    onlyHtml(this);
     command = `${command}`.toLowerCase();
-    if (command === 'inserthtml') value = trustedText('TrustedHTML', value, 'Document execCommand');
-    if (command === 'copy' || command === 'cut') {
-      const t = selected();
-      const e = new global.ClipboardEvent('copy', { bubbles: true, cancelable: true });
-      if (N.fire(N.activeElement() ?? document, e) && t) N.copy(t);
-      if (command === 'cut' && t) edit('deleteByCut', '');
-      return t !== '' || e.defaultPrevented;
-    }
-    if (!has(COMMANDS, command)) return false;
-    return COMMANDS[command](`${value}`) !== false;
+    value = command === 'inserthtml' ? trustedText('TrustedHTML', value, 'Document execCommand') : `${value}`;
+    return isPage(this) && editPart().command(command, value);
   },
   hasStorageAccess() { return Promise.resolve(true); }, requestStorageAccess() { return Promise.resolve(); },
   startViewTransition(f) {
@@ -503,7 +498,7 @@ fill(HTMLElement, {
     internals.set(this, i);
     return i;
   },
-  get editContext() { return null; },
+  get editContext() { return editPart().contextOf(this); }, set editContext(v) { editPart().setContext(this, v); },
   get virtualKeyboardPolicy() { const v = (this.getAttribute('virtualkeyboardpolicy') ?? '').toLowerCase(); return v === 'auto' || v === 'manual' ? v : ''; }, set virtualKeyboardPolicy(v) { this.setAttribute('virtualkeyboardpolicy', `${v}`); },
 });
 
@@ -644,8 +639,6 @@ for (const [n, tag, set] of [['Image', 'img', (e, [w, h]) => { if (w !== undefin
 // ---- editing -------------------------------------------------------------
 
 const selection = () => global.getSelection();
-const editable = (n) => { for (let e = n?.nodeType === 1 ? n : n?.parentElement; e; e = e.parentElement) { const v = e.getAttribute('contenteditable'); if (v !== null) return v.toLowerCase() === 'false' ? null : e; } return null; };
-function selectionHost() { const s = selection(); return s?.rangeCount ? editable(s.anchorNode) : null; }
 const selected = () => `${selection() ?? ''}`;
 register('selectedText', selected);
 // What gets the focus to be edited has the caret in it, at its start if it was elsewhere.
@@ -660,146 +653,21 @@ register('caretInto', (host) => {
   s.collapse(host, 0);
 });
 register('clickedAt', () => { const s = selection(); if (s?.rangeCount && !s.isCollapsed) s.removeAllRanges(); });
-/** The text nodes inside an element that is being edited. */
-function textsIn(host) {
-  const w = document.createTreeWalker(host, 4), out = [];
-  while (w.nextNode()) out.push(w.currentNode);
-  return out;
-}
-const isBlock = (e) => e.nodeType === 1 && /^(block|flex|grid|list-item|table)/.test(global.getComputedStyle(e).display);
-function deleteBackward(range, host, forward) {
-  // One character, or the join of two blocks.
-  let { startContainer: n, startOffset: i } = range;
-  if (n.nodeType !== 3) {
-    const c = n.childNodes[forward ? i : i - 1];
-    if (c?.nodeType === 1 && c.localName === 'br') { c.remove(); return; }
-    const inside = c && (c.nodeType === 3 ? c : textsIn(c).at(forward ? 0 : -1));
-    if (inside) { n = inside; i = forward ? 0 : inside.length; }
-  }
-  if (n.nodeType === 3 && (forward ? i < n.length : i > 0)) {
-    const segments = [...new Intl.Segmenter().segment(forward ? n.data.slice(i) : n.data.slice(0, i))];
-    const size = (forward ? segments[0] : segments.at(-1)).segment.length;
-    n.deleteData(forward ? i : i - size, size);
-    selection().collapse(n, forward ? i : i - size);
-    return;
-  }
-  const all = textsIn(host), at = all.indexOf(n), other = all[at + (forward ? 1 : -1)];
-  const block = (x) => { while (x && x !== host && !isBlock(x)) x = x.parentNode; return x; };
-  const [a, b] = forward ? [block(n), other && block(other)] : [other && block(other), block(n)];
-  if (a && b && a !== b && !b.contains(a)) {
-    const caret = [selection().anchorNode, selection().anchorOffset];
-    const end = a.lastChild;
-    while (b.firstChild && !isBlock(b.firstChild)) a.append(b.firstChild);
-    if (end?.localName === 'br') end.remove();
-    if (!b.hasChildNodes()) b.remove();
-    if (caret[0].isConnected) selection().collapse(...caret); else if (other) selection().collapse(other, other.length);
-  } else if (other) { selection().collapse(other, forward ? 0 : other.length); deleteBackward(selection().getRangeAt(0), host, forward); }
-}
-function insertText(range, text) {
-  let { startContainer: n, startOffset: i } = range;
-  if (n.nodeType !== 3) {
-    const near = n.childNodes[i - 1]?.nodeType === 3 ? n.childNodes[i - 1] : null;
-    if (near) { n = near; i = near.length; } else {
-      const t = document.createTextNode('');
-      const br = n.childNodes[i];
-      n.insertBefore(t, br ?? null);
-      if (br?.localName === 'br' && !br.nextSibling) br.remove();
-      n = t; i = 0;
-    }
-  }
-  n.insertData(i, text);
-  selection().collapse(n, i + text.length);
-}
-function splitBlock2(range, host) {
-  let block = range.startContainer;
-  while (block !== host && !isBlock(block)) block = block.parentNode;
-  if (block === host) {
-    // Bare text in the host becomes paragraphs.
-    const p = document.createElement('div');
-    let from = range.startContainer;
-    if (from === host) from = host.childNodes[Math.max(0, range.startOffset - 1)] ?? null;
-    while (from && from.parentNode !== host) from = from.parentNode;
-    const first = from;
-    if (!first) { host.append(p); p.append(document.createElement('br')); const q = document.createElement('div'); q.append(document.createElement('br')); host.append(q); selection().collapse(q, 0); return; }
-    const keep = [range.startContainer, range.startOffset];
-    first.before(p);
-    p.append(first);
-    range = document.createRange();
-    range.setStart(...(keep[0] === host ? [p, 1] : keep)); range.collapse(true);
-    block = p;
-  }
-  const rest = document.createRange();
-  rest.setStart(range.startContainer, range.startOffset);
-  rest.setEnd(block, block.childNodes.length);
-  const next = block.cloneNode(false);
-  next.removeAttribute('id');
-  next.append(rest.extractContents());
-  block.after(next);
-  for (const b of [block, next]) if (!b.textContent && !b.querySelector('br, img')) b.append(document.createElement('br'));
-  const t = textsIn(next).find((x) => x.length);
-  if (t) selection().collapse(t, 0); else selection().collapse(next, 0);
-}
-function moveCaret(how) {
-  const [, key, extend_] = /^(\w+?)(\+?)$/.exec(how) ?? [];
-  const s = selection(), dir = { ArrowLeft: ['backward', 'character'], ArrowRight: ['forward', 'character'], ArrowUp: ['backward', 'line'], ArrowDown: ['forward', 'line'], Home: ['backward', 'lineboundary'], End: ['forward', 'lineboundary'] }[key];
-  if (dir) s.modify(extend_ ? 'extend' : 'move', ...dir);
-}
-function edit(what, text) {
-  const host = selectionHost() ?? editable(N.activeElement());
-  if (!host) return false;
-  const s = selection();
-  if (!s.rangeCount || !host.contains(s.anchorNode)) s.collapse(host, host.childNodes.length);
-  if (what === 'move') { moveCaret(text); return true; }
-  const plaintext = host.getAttribute('contenteditable').toLowerCase() === 'plaintext-only';
-  const init = { inputType: what, data: what === 'insertText' ? text : null, bubbles: true, composed: true };
-  if (!N.fire(host, new global.InputEvent('beforeinput', { ...init, cancelable: true }))) return false;
-  const range = s.getRangeAt(0), empty = range.collapsed;
-  if (!empty) { const n = range.startContainer, i = range.startOffset; range.deleteContents(); s.collapse(n, Math.min(i, n.nodeType === 3 ? n.length : n.childNodes.length)); }
-  const at = s.getRangeAt(0);
-  switch (what) {
-    case 'insertText': case 'insertFromPaste': {
-      const lines = text.split(/\r\n|\r|\n/);
-      lines.forEach((l, i) => { if (i) lineBreak(s.getRangeAt(0)); if (l) insertText(s.getRangeAt(0), l); });
-      break;
-    }
-    case 'insertParagraph': if (plaintext) lineBreak(at); else splitBlock2(at, host); break;
-    case 'insertLineBreak': lineBreak(at); break;
-    case 'deleteContentBackward': if (empty) deleteBackward(at, host, false); break;
-    case 'deleteContentForward': if (empty) deleteBackward(at, host, true); break;
-  }
-  N.fire(host, new global.InputEvent('input', init));
-  return true;
-}
-function lineBreak(range) {
-  const br = document.createElement('br');
-  range.insertNode(br);
-  if (!br.nextSibling || br.nextSibling.nodeType === 3 && !br.nextSibling.length && !br.nextSibling.nextSibling) br.after(document.createElement('br'));
-  selection().collapse(br.parentNode, [...br.parentNode.childNodes].indexOf(br) + 1);
-}
-register('editContent', edit);
-const around = (tag) => () => {
-  const s = selection();
-  if (!selectionHost() || s.isCollapsed) return false;
-  const r = s.getRangeAt(0), e = document.createElement(tag);
-  e.append(r.extractContents()); r.insertNode(e); s.selectAllChildren(e);
-  N.fire(editable(e), new global.InputEvent('input', { bubbles: true, inputType: `format${tag}` }));
-};
-const COMMANDS = {
-  __proto__: null,
-  inserttext: (v) => edit('insertText', v), insertparagraph: () => edit('insertParagraph', ''), insertlinebreak: () => edit('insertLineBreak', ''),
-  delete: () => edit('deleteContentBackward', ''), forwarddelete: () => edit('deleteContentForward', ''),
-  inserthtml: (v) => {
-    const host = selectionHost();
-    if (!host) return false;
-    const r = selection().getRangeAt(0), f = r.createContextualFragment(v), last = f.lastChild;
-    r.deleteContents(); r.insertNode(f);
-    if (last) { r.setStartAfter(last); r.collapse(true); }
-    N.fire(host, new global.InputEvent('input', { bubbles: true, inputType: 'insertHTML' }));
-  },
-  selectall: () => selection().selectAllChildren(selectionHost() ?? document.body),
-  bold: around('b'), italic: around('i'), underline: around('u'), strikethrough: around('s'), subscript: around('sub'), superscript: around('sup'),
-  stylewithcss: () => {}, defaultparagraphseparator: () => {},
-};
+/** What `edit.js` has. */
+/** Editing is for HTML documents only. */
+const onlyHtml = (d) => { if (d.contentType !== 'text/html') throw error('InvalidStateError', 'execCommand is only supported on HTML documents.'); };
+const editPart = () => lazily(8), targetRanges = new WeakMap();
+register('editContent', (what, text) => editPart().typed(what, text));
+/** Up and down in a field for a number. */
+register('stepField', (e, up) => {
+  if (e.disabled || e.readOnly || !N.fire(e, new InputEvent('beforeinput', { inputType: 'insertReplacementText', bubbles: true, composed: true, cancelable: true, view: global })) || !e.isConnected || !isPage(e.ownerDocument)) return;
+  const was = e.value;
+  try { up ? e.stepUp() : e.stepDown(); } catch { return; }
+  if (e.value === was) return;
+  N.fire(e, new InputEvent('input', { inputType: 'insertReplacementText', bubbles: true, composed: true, view: global }));
+  if (e.isConnected) N.fire(e, 'change', true);
+});
+register('clipKey', (kind) => editPart().clipCommand(kind));
 
 // ---- XPath ---------------------------------------------------------------
 

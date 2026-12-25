@@ -1489,7 +1489,7 @@ pub(crate) fn is_focusable(core: &Core, n: NodeId) -> bool {
             let bits = rustium_dom::BASE_SELECT | rustium_dom::BASE_PICKER | rustium_dom::PICKING;
             select.is_some_and(|s| core.doc.looks(s, bits) || core.is_base_list(s)) && !rustium_css::selector::is_disabled(&core.doc, n)
         }
-        _ => e.attr("contenteditable").is_some_and(|v| !v.eq_ignore_ascii_case("false")),
+        _ => crate::interact::is_editing_host(core, n),
     }
 }
 

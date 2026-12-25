@@ -993,19 +993,127 @@ pub(crate) fn fire_input(vm: &mut Vm, n: NodeId) {
 
 // ---- focus -------------------------------------------------------------
 
-fn is_editing_host(core: &Core, n: NodeId) -> bool {
-    core.doc.attr(n, "contenteditable").is_some_and(|v| !v.eq_ignore_ascii_case("false"))
+pub(crate) fn is_editing_host(core: &Core, n: NodeId) -> bool {
+    core.doc.element(n).is_some_and(|e| {
+        e.state.edited || e.attr("contenteditable").map_or(core.design && core.doc.document_element() == Some(n), |v| !v.eq_ignore_ascii_case("false"))
+    })
 }
 /// Whether the user can edit the content of an element.
 pub(crate) fn is_editable(core: &Core, n: NodeId) -> bool {
     let mut cur = Some(n);
     while let Some(n) = cur {
-        if core.doc.attr(n, "contenteditable").is_some() {
+        if core.doc.attr(n, "contenteditable").is_some() || is_editing_host(core, n) {
             return is_editing_host(core, n);
         }
         cur = core.doc.parent(n);
     }
     false
+}
+
+/// What Ctrl and a letter do to what is edited, by the names that events have
+/// for it. `clip` ones have to do with the clipboard.
+enum Shortcut {
+    Clip(&'static str),
+    Edit(&'static str),
+}
+fn shortcut(k: &Key, m: Modifiers) -> Option<Shortcut> {
+    if m.alt || m.ctrl == m.meta {
+        return None;
+    }
+    Some(match k.key.to_ascii_lowercase().as_str() {
+        "c" | "insert" if !m.shift => Shortcut::Clip("copy"),
+        "x" if !m.shift => Shortcut::Clip("cut"),
+        "v" => Shortcut::Clip("paste"),
+        "z" => Shortcut::Edit(if m.shift { "historyRedo" } else { "historyUndo" }),
+        "y" if !m.shift => Shortcut::Edit("historyRedo"),
+        "a" if !m.shift => Shortcut::Edit("selectAll"),
+        "b" if !m.shift => Shortcut::Edit("formatBold"),
+        "i" if !m.shift => Shortcut::Edit("formatItalic"),
+        "u" if !m.shift => Shortcut::Edit("formatUnderline"),
+        _ => return None,
+    })
+}
+
+/// What was in a field before the user changed it, and what they took back.
+#[derive(Default)]
+pub(crate) struct FieldHistory {
+    undo: Vec<(String, (u32, u32, u8))>,
+    redo: Vec<(String, (u32, u32, u8))>,
+    /// What the field had in it after the last change, where the caret was,
+    /// and whether text was typed.
+    now: (String, u32, bool),
+}
+/// Whether something can be taken back in a field, or done again.
+pub(crate) fn field_can(core: &Core, n: NodeId, what: &str) -> bool {
+    let v = core.doc.control_value(n);
+    core.histories.get(&n).filter(|h| h.now.0 == v).is_some_and(|h| !if what == "historyUndo" { &h.undo } else { &h.redo }.is_empty())
+}
+fn take_back(vm: &mut Vm, n: NodeId, what: &str) -> bool {
+    if !input_event(vm, n, "beforeinput", what, "", true) || !field_can(core(vm), n, what) {
+        return false;
+    }
+    let core_ = core(vm);
+    let old = (core_.doc.control_value(n), core_.doc.element(n).map_or((0, 0, 0), |e| e.state.selection));
+    let Some(h) = core_.histories.get_mut(&n) else { return false };
+    let (from, to) = if what == "historyUndo" { (&mut h.undo, &mut h.redo) } else { (&mut h.redo, &mut h.undo) };
+    let Some((v, selection)) = from.pop() else { return false };
+    to.push(old);
+    h.now = (v.clone(), selection.1, false);
+    forms::set_value(&mut core_.doc, n, &v);
+    if let Some(e) = core_.doc.element_mut(n) {
+        e.state.selection = selection;
+    }
+    core_.pointer.edited = true;
+    core_.mark(Dirty::Style);
+    input_event(vm, n, "input", what, "", false);
+    true
+}
+
+/// Does to the focused field what a command of the page says.
+pub(crate) fn field_edit(vm: &mut Vm, what: &str, text: &str) -> bool {
+    let core_ = core(vm);
+    let Some(n) = core_.focused.filter(|&n| forms::is_text_field(&core_.doc, n)) else { return false };
+    if matches!(what, "historyUndo" | "historyRedo") {
+        return take_back(vm, n, what);
+    }
+    if what == "selectAll" {
+        let len = units(&core_.doc.control_value(n));
+        core_.select_text(n, 0, len, 0);
+        return true;
+    }
+    if core_.doc.attr(n, "readonly").is_some() || is_disabled(&core_.doc, n) {
+        return false;
+    }
+    let area = core_.doc.is_html(n, "textarea");
+    let v: Vec<u16> = core_.doc.control_value(n).encode_utf16().collect();
+    let (s, e, _) = core_.doc.element(n).map_or((0, 0, 0), |x| x.state.selection);
+    let (s, e) = (s.min(v.len() as u32), e.min(v.len() as u32));
+    let (from, to, text) = match what {
+        "deleteContentBackward" if s == e => (s - before_caret(&v, s as usize), e, String::new()),
+        "deleteContentForward" if s == e => (s, e + after_caret(&v, e as usize), String::new()),
+        "deleteContentBackward" | "deleteContentForward" | "deleteByCut" => (s, e, String::new()),
+        "insertLineBreak" if !area => return false,
+        "insertLineBreak" => (s, e, "\n".to_string()),
+        _ => (s, e, text.replace("\r\n", "\n").chars().filter(|&c| !c.is_control() || (area && matches!(c, '\n' | '\t'))).collect()),
+    };
+    edit(vm, n, from, to, &text, what);
+    true
+}
+/// How many units one press of a key takes away.
+fn before_caret(v: &[u16], at: usize) -> u32 {
+    match at {
+        0 => 0,
+        1 => 1,
+        _ if (0xdc00..0xe000).contains(&v[at - 1]) && (0xd800..0xdc00).contains(&v[at - 2]) => 2,
+        _ => 1,
+    }
+}
+fn after_caret(v: &[u16], at: usize) -> u32 {
+    match v.get(at) {
+        None => 0,
+        Some(u) if (0xd800..0xdc00).contains(u) && v.get(at + 1).is_some_and(|u| (0xdc00..0xe000).contains(u)) => 2,
+        Some(_) => 1,
+    }
 }
 
 fn focus_event(vm: &mut Vm, kind: &str, n: NodeId, related: Option<NodeId>, bubbles: bool) {
@@ -1533,8 +1641,34 @@ pub(crate) fn key_down(vm: &mut Vm, k: &Key, m: Modifiers) -> bool {
     if (typed.is_some_and(|t| !t.chars().all(char::is_control)) || k.key == "Enter") && !key_event(vm, "keypress", k, m) {
         return true;
     }
+    if let Some(s) = shortcut(k, m) {
+        let core_ = core(vm);
+        let field = core_.focused.filter(|&n| forms::is_text_field(&core_.doc, n));
+        let edits = core_.focused.or(core_.doc.document_element()).is_some_and(|n| is_editable(core_, n));
+        match s {
+            Shortcut::Clip(kind) => {
+                let mark = vm.mark();
+                let kind = vm.new_str(kind);
+                if let Err(e) = js::hosted(vm, "clipKey", &[kind]) {
+                    js::report(vm, e);
+                }
+                checkpoint(vm);
+                vm.release(mark);
+                return true;
+            }
+            Shortcut::Edit(what) if field.is_some() && !what.starts_with("format") => {
+                field_edit(vm, what, "");
+                return true;
+            }
+            Shortcut::Edit(what) if field.is_none() && (edits || what == "selectAll") => {
+                edit_content(vm, what, "");
+                return true;
+            }
+            _ => {}
+        }
+    }
     let core_ = core(vm);
-    let Some(n) = core_.focused else { return false };
+    let Some(n) = core_.focused.or(core_.doc.document_element().filter(|_| core_.design)) else { return false };
     if !forms::is_text_field(&core_.doc, n) && crate::picker::key_in_picker(vm, k, m) {
         return true;
     }
@@ -1549,9 +1683,11 @@ pub(crate) fn key_down(vm: &mut Vm, k: &Key, m: Modifiers) -> bool {
     if is_editable(core_, n) {
         let (what, text) = match k.key.as_str() {
             "Enter" => (if m.shift { "insertLineBreak" } else { "insertParagraph" }, String::new()),
+            "Backspace" if m.ctrl => ("deleteWordBackward", String::new()),
+            "Delete" if m.ctrl => ("deleteWordForward", String::new()),
             "Backspace" => ("deleteContentBackward", String::new()),
             "Delete" => ("deleteContentForward", String::new()),
-            "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" | "Home" | "End" => ("move", format!("{}{}", k.key, if m.shift { "+" } else { "" })),
+            "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" | "Home" | "End" => ("move", format!("{}{}{}", k.key, if m.shift { "+" } else { "" }, if m.ctrl { "*" } else { "" })),
             _ => match typed.filter(|t| !t.chars().all(char::is_control)) {
                 Some(t) => ("insertText", t.to_string()),
                 None => return false,
@@ -1663,6 +1799,14 @@ fn field_key(vm: &mut Vm, n: NodeId, k: &Key, m: Modifiers, typed: Option<&str>)
         "End" if m.ctrl => len,
         "Home" => line_start(head),
         "End" => line_end(head),
+        "ArrowUp" | "ArrowDown" if !area && forms::input_type(&core_.doc, n) == "number" => {
+            let e = js::wrap(vm, n);
+            if let Err(e) = js::hosted(vm, "stepField", &[e, Value::Bool(k.key == "ArrowUp")]) {
+                js::report(vm, e);
+            }
+            checkpoint(vm);
+            return true;
+        }
         "ArrowUp" if area => {
             let l = line_start(head);
             if l == 0 { 0 } else { (line_start(l - 1) + head - l).min(l - 1) }
@@ -1673,13 +1817,13 @@ fn field_key(vm: &mut Vm, n: NodeId, k: &Key, m: Modifiers, typed: Option<&str>)
         }
         "Backspace" => {
             let from = if s != e { s } else if m.ctrl { word(&v, s as usize, true) as u32 } else { left(s) };
-            let what = if m.ctrl { "deleteWordBackward" } else { "deleteContentBackward" };
+            let what = if m.ctrl && s == e { "deleteWordBackward" } else { "deleteContentBackward" };
             edit(vm, n, from, e, "", what);
             return true;
         }
         "Delete" => {
             let end = if s != e { e } else if m.ctrl { word(&v, e as usize, false) as u32 } else { right(e) };
-            let what = if m.ctrl { "deleteWordForward" } else { "deleteContentForward" };
+            let what = if m.ctrl && s == e { "deleteWordForward" } else { "deleteContentForward" };
             edit(vm, n, s, end, "", what);
             return true;
         }
@@ -1738,22 +1882,7 @@ fn starts_number(s: &str) -> bool {
 }
 /// Replaces a part of what a field holds, on behalf of the user.
 fn edit(vm: &mut Vm, n: NodeId, from: u32, to: u32, text: &str, what: &str) {
-    let input = |vm: &mut Vm, kind: &str, cancelable: bool| {
-        if !is_listened(vm, kind) {
-            return true;
-        }
-        let mark = vm.mark();
-        let data = if text.is_empty() || text == "\n" { Value::Null } else { vm.new_str(text) };
-        vm.keep(data);
-        let what = vm.new_str(what);
-        let view = Value::Obj(vm.global_this);
-        let e = new_event(vm, c::INPUT_EVENT, kind, true, cancelable, &[("data", data), ("inputType", what), ("view", view)]);
-        let r = fire(vm, Target::Node(n), e);
-        checkpoint(vm);
-        vm.release(mark);
-        r
-    };
-    if from == to && text.is_empty() || !input(vm, "beforeinput", true) {
+    if from == to && text.is_empty() || !input_event(vm, n, "beforeinput", what, text, true) {
         return;
     }
     let core_ = core(vm);
@@ -1777,14 +1906,42 @@ fn edit(vm: &mut Vm, n: NodeId, from: u32, to: u32, text: &str, what: &str) {
         text = &kept;
     }
     let new = format!("{}{text}{}", &v[..js::byte_at(&v, from)], &v[js::byte_at(&v, to)..]);
-    forms::set_value(&mut core_.doc, n, &new);
+    let was = core_.doc.element(n).map_or((0, 0, 0), |e| e.state.selection);
     let caret = from + units(text);
+    let typed = what == "insertText";
+    let h = core_.histories.entry(n).or_default();
+    if h.now.0 != v {
+        *h = FieldHistory::default();
+    }
+    // Text that is typed in one go is taken back in one go.
+    if !(typed && h.now.2 && from == to && h.now.1 == from && !h.undo.is_empty()) {
+        h.undo.push((v, was));
+    }
+    h.redo.clear();
+    h.now = (new.clone(), caret, typed);
+    forms::set_value(&mut core_.doc, n, &new);
     if let Some(e) = core_.doc.element_mut(n) {
         e.state.selection = (caret, caret, 0);
     }
     core_.pointer.edited = true;
     core_.mark(Dirty::Style);
-    input(vm, "input", false);
+    input_event(vm, n, "input", what, text, false);
+}
+/// Tells the page that the user changes a field. Returns whether it may be.
+fn input_event(vm: &mut Vm, n: NodeId, kind: &str, what: &str, text: &str, cancelable: bool) -> bool {
+    if !is_listened(vm, kind) {
+        return true;
+    }
+    let mark = vm.mark();
+    let data = if text.is_empty() || text == "\n" { Value::Null } else { vm.new_str(text) };
+    vm.keep(data);
+    let what = vm.new_str(what);
+    let view = Value::Obj(vm.global_this);
+    let e = new_event(vm, c::INPUT_EVENT, kind, true, cancelable, &[("data", data), ("inputType", what), ("view", view)]);
+    let r = fire(vm, Target::Node(n), e);
+    checkpoint(vm);
+    vm.release(mark);
+    r
 }
 
 impl Core {

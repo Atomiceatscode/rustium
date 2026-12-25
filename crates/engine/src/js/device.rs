@@ -241,6 +241,45 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             }
             list(vm, out)
         }),
+        // The focused text field: whether there is one, what is selected in
+        // it, and changes to it.
+        M::Fn("fieldHere", 0, |vm, _, _| {
+            let core = core(vm);
+            Ok(Value::Bool(core.focused.is_some_and(|n| crate::forms::is_text_field(&core.doc, n))))
+        }),
+        M::Fn("fieldText", 0, |vm, _, _| {
+            let t = core(vm).selected_field_text().unwrap_or_default();
+            string(vm, t.as_str())
+        }),
+        M::Fn("fieldCan", 1, |vm, _, args| {
+            let what = text(vm, args, 0)?;
+            let core = core(vm);
+            Ok(Value::Bool(core.focused.is_some_and(|n| crate::interact::field_can(core, n, &what))))
+        }),
+        M::Fn("fieldEdit", 2, |vm, _, args| {
+            let (what, s) = (text(vm, args, 0)?, text(vm, args, 1)?);
+            Ok(Value::Bool(crate::interact::field_edit(vm, &what, &s)))
+        }),
+        // An EditContext hears of what is typed into an element, or not any more.
+        M::Fn("setEdited", 2, |vm, _, args| {
+            let n = node_arg(vm, args, 0)?;
+            let on = vm.truthy(arg(args, 1));
+            if let Some(e) = core(vm).doc.element_mut(n) {
+                e.state.edited = on;
+            }
+            core(vm).mark(crate::core::Dirty::Layout);
+            Ok(Value::Undefined)
+        }),
+        // Whether the whole document can be edited, which it may be told to be.
+        M::Fn("design", 0, |vm, _, args| {
+            if let Some(&v) = args.first() {
+                let on = vm.truthy(v);
+                let core = core(vm);
+                core.design = on;
+                core.mark(crate::core::Dirty::Style);
+            }
+            Ok(Value::Bool(core(vm).design))
+        }),
         M::Fn("setClip", 1, |vm, _, args| {
             let l = vm.iter_collect(arg(args, 0))?;
             let mut out = Vec::new();

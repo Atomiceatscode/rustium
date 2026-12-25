@@ -996,7 +996,7 @@ register('workletScope', (sampleRate, portId) => {
 // ---- parts that run when they are needed ---------------------------------
 
 const partsRun = [], shared = { Object, Reflect, Map, WeakMap, TypeError, Promise, Event, setTimeout, secret, SECRET, expose, extend, error, need, dictionary, call, isView: ArrayBuffer.isView,
-  File, fileAt, setFiles: (e, l) => setFiles(e, newFileList(l)), copies, blobBytes, encodeText, viewBytes, inBucket, WritableStream: global.WritableStream, filesPart: () => filesPart(), windowOnly: (t) => windowOnly(t ?? global),
+  targetRanges, File, fileAt, setFiles: (e, l) => setFiles(e, newFileList(l)), copies, blobBytes, encodeText, viewBytes, inBucket, WritableStream: global.WritableStream, filesPart: () => filesPart(), windowOnly: (t) => windowOnly(t ?? global),
   newFactory: (b) => newFactory(b), newCaches: (b) => newCaches(b),
   Blob, EventTarget, Set, clearTimeout, timing: { PerformanceEntry }, timedCall, streamLists, trackOf, watchTrack, watchStream, captureSinks,
   Date, Number, String, Array, Math, RegExp, AbortSignal, AbortController, JSON, WeakSet, RangeError, SyntaxError, DOMException, Symbol, Uint8Array, BigInt, queueMicrotask, pairs, single, constants, navigator, clipboard: CLIPBOARD, newId, clone,
