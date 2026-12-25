@@ -566,6 +566,11 @@ impl Builder<'_> {
                 return;
             }
             let mut kids = Vec::new();
+            // Nor is it a part of a table.
+            let mut style = style;
+            if style.display.is_table_part() || matches!(style.display, Display::TableCaption | Display::Table) {
+                Rc::make_mut(&mut style).display = Display::Block;
+            }
             // The cues of a video lie above it.
             if let (Replaced::Video { .. }, Some(s)) = (&r, e.shadow) {
                 self.doc.children(s).iter().for_each(|&c| self.element(c, &mut kids, depth + 1));
@@ -592,8 +597,9 @@ impl Builder<'_> {
         if fits_content {
             // Controls are never tables or parts of one (HTML §15.5.2).
             let display = match style.display {
-                Display::Inline | Display::InlineTable => Some(Display::InlineBlock),
-                d if d.is_table_part() || d == Display::Table => Some(Display::Block),
+                Display::Inline | Display::InlineTable | Display::TableCaption => Some(Display::InlineBlock),
+                d if d.is_table_part() => Some(Display::InlineBlock),
+                Display::Table => Some(Display::Block),
                 _ => None,
             };
             if let Some(d) = display {

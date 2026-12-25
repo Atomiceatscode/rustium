@@ -5,6 +5,7 @@
 //! fragments are divided among the columns.
 
 use crate::block::{Floats, Flow};
+use crate::pages::{is_parallel, rows, shift_of, Pager};
 use crate::*;
 use rustium_css::tokenizer::Token;
 use rustium_css::values::Cursor;
@@ -20,7 +21,7 @@ pub(crate) struct Wanted {
     width: Option<f32>,
 }
 
-fn word<'a>(s: &'a ComputedStyle, name: &str) -> &'a str {
+pub(crate) fn word<'a>(s: &'a ComputedStyle, name: &str) -> &'a str {
     match s.raw(name).map(|v| &v[..]) {
         Some([Token::Ident(w)]) => w,
         _ => "",
@@ -96,7 +97,7 @@ struct Cut {
 }
 
 /// Whether the parts of a box may go to different columns.
-fn divisible(f: &Fragment) -> bool {
+pub(crate) fn divisible(f: &Fragment) -> bool {
     let s = &f.style;
     matches!(f.kind, FragmentKind::Box)
         && !s.display.is_inline_level()
@@ -105,23 +106,33 @@ fn divisible(f: &Fragment) -> bool {
         && style_wants(s).is_none()
 }
 
-fn in_flow(f: &Fragment) -> bool {
+pub(crate) fn in_flow(f: &Fragment) -> bool {
     f.spanner.is_none() && !f.style.is_floating() && !f.style.is_out_of_flow() && !matches!(f.kind, FragmentKind::Shape(_) | FragmentKind::Text(_))
 }
 
 fn forces(w: &str) -> bool {
     matches!(w, "column" | "always" | "all")
 }
-fn avoids(w: &str) -> bool {
+pub(crate) fn avoids(w: &str) -> bool {
     matches!(w, "avoid" | "avoid-column")
 }
 
 /// The breaks wanted before or after a box, by itself or its first or last
 /// child: whether one is forced, and whether one is to be avoided.
-fn wish(f: &Fragment, name: &str) -> (bool, bool) {
+pub(crate) fn wish(f: &Fragment, name: &str) -> (bool, bool) {
     let w = word(&f.style, name);
     let mut found = (forces(w), avoids(w));
-    if divisible(f) && f.lines.is_none() {
+    if divisible(f) && is_parallel(f) {
+        // Those of all in the first or last row count.
+        let column = f.style.display == Display::Flex && matches!(f.style.flex_direction, FlexDirection::Column | FlexDirection::ColumnReverse);
+        let rows = rows(f);
+        if let Some((start, row)) = if name == "break-before" { rows.first() } else { rows.last() } {
+            for c in row.iter().map(|&i| &f.children[i]).filter(|c| !column || name == "break-after" || c.y <= start + EPS) {
+                let inner = wish(c, name);
+                found = (found.0 || inner.0, found.1 || inner.1);
+            }
+        }
+    } else if divisible(f) && f.lines.is_none() {
         let mut kids = f.children.iter().filter(|c| in_flow(c));
         if let Some(c) = if name == "break-before" { kids.next() } else { kids.next_back() } {
             let inner = wish(c, name);
@@ -129,6 +140,43 @@ fn wish(f: &Fragment, name: &str) -> (bool, bool) {
         }
     }
     found
+}
+
+/// `orphans` and `widows`.
+pub(crate) fn least_lines(s: &ComputedStyle) -> (usize, usize) {
+    let least = |name| number(s, name).map_or(2, |v| v as usize);
+    (least("orphans"), least("widows"))
+}
+
+/// The least column height with which content that has parts beside each other
+/// fits into `n` columns.
+fn balance_parallel(kids: &[Fragment], bottom: f32, n: usize) -> f32 {
+    let measure = |h: f32| {
+        let mut kids = kids.to_vec();
+        let mut p = Pager::new(h);
+        let len = p.run(&mut kids, bottom);
+        (p.columns(len).len(), p.over.get())
+    };
+    // What sticks out counts, too.
+    let mut flat = Pager::new(1e7);
+    flat.flat = true;
+    let bottom = flat.run(&mut kids.to_vec(), bottom).min(1e6).max(bottom);
+    let (mut lo, mut hi) = (bottom / n as f32, bottom.max(1.0));
+    let n = n.max(measure(hi).0);
+    let good = |h: f32| {
+        let (k, over) = measure(h);
+        k <= n && !over
+    };
+    if good(lo) {
+        return lo;
+    }
+    while hi - lo > 1.0 / 128.0 {
+        let mid = (lo + hi) / 2.0;
+        if good(mid) { hi = mid } else { lo = mid }
+    }
+    // Sizes are multiples of this.
+    let near = (hi * 64.0).floor() / 64.0;
+    if near > lo && good(near) { near } else { hi }
 }
 
 #[derive(Default)]
@@ -168,8 +216,7 @@ impl Cuts {
         }
         if let Some(lines) = lines {
             let n = lines.len() - 1;
-            let least = |name| number(s, name).map_or(2, |v| v as usize);
-            let (orphans, widows) = (least("orphans"), least("widows"));
+            let (orphans, widows) = least_lines(s);
             for i in 1..n {
                 self.at(y + lines[i], avoid || i < orphans || n - i < widows);
             }
@@ -330,23 +377,33 @@ impl Divider<'_> {
     }
 
     /// Adds the pieces of a fragment whose border box starts at `y` in the
-    /// strip. They are positioned from the top of their columns.
-    fn place(&self, mut f: Fragment, y: f32, out: &mut Vec<(usize, Fragment)>) {
+    /// strip. They are positioned from the top of their columns. `around` is what
+    /// the boxes around repeat at the start and end of every column.
+    fn place(&self, mut f: Fragment, y: f32, around: (f32, f32), out: &mut Vec<(usize, Fragment)>) {
+        // It is divided where it would be without its relative position.
+        let dy = shift_of(&f);
+        let y = y - dy;
         let first = self.at(y);
         if !divisible(&f) {
             // Glyphs may be taller than their line, and so than the column.
             let text = matches!(f.kind, FragmentKind::Text(_)) || f.style.display == Display::Inline;
             let k = if !text && f.h > self.columns[first].height { first } else { self.at(y + f.h / 2.0) };
-            f.y = y - self.columns[k].start;
+            f.y = y + dy - self.columns[k].start;
             return out.push((k, f));
         }
         let bottom = y + f.h;
         let last = (self.columns.partition_point(|c| c.start < bottom - EPS).max(1) - 1).max(first);
+        let repeats = f.style.repeats_edges();
+        let edges = |side: usize| if repeats { f.style.border(side) + f.padding[side] } else { 0.0 };
+        let inside = (around.0 + edges(TOP), around.1 + edges(BOTTOM));
+        // Captions are outside of the borders.
+        let (box_start, box_end) = (y + f.outside[TOP], bottom - f.outside[BOTTOM]);
+        let (opens, closes) = (self.at(box_start).max(first), self.at(box_end - 2.0 * EPS).min(last));
         let mut inner = Vec::new();
         for c in std::mem::take(&mut f.children) {
             if c.spanner.is_none() {
                 let at = y + c.y;
-                self.place(c, at, &mut inner);
+                self.place(c, at, inside, &mut inner);
             }
         }
         let low = inner.iter().map(|p| p.0).fold(first, usize::min);
@@ -354,25 +411,30 @@ impl Divider<'_> {
         let at = out.len();
         for k in low..=high {
             let Column { start, end, height, .. } = self.columns[k];
-            let top = if k < first { end - start } else if k > first { 0.0 } else { y - start };
-            let low_edge = if k < last { height.max(end - start) } else if k > last { 0.0 } else { bottom - start };
+            let top = if k < first { end - start } else if k > first { around.0 } else { y - start };
+            let low_edge = if k < last { height.max(end - start) - around.1 } else if k > last { 0.0 } else { bottom - start };
             let mut p = f.clone();
             p.lines = None;
             p.y = top;
             p.h = if k < first { 0.0 } else { (low_edge - top).max(0.0) };
-            if low < high {
+            if low < high && !repeats {
                 let s = Rc::make_mut(&mut p.style);
                 let mut open = |side: usize, corners: [usize; 2]| {
                     s.border_width[side] = 0.0;
                     p.padding[side] = 0.0;
                     corners.iter().for_each(|&c| s.border_radius[c] = (Lp::ZERO, Lp::ZERO));
                 };
-                if k != first {
+                if k != opens {
                     open(TOP, [0, 1]);
                 }
-                if k != last {
+                if k != closes {
                     open(BOTTOM, [2, 3]);
                 }
+            }
+            if f.outside != [0.0; 4] {
+                let (from, to) = (self.columns[k].start + p.y, self.columns[k].start + p.y + p.h);
+                p.outside[TOP] = (box_start - from).clamp(0.0, p.h);
+                p.outside[BOTTOM] = (to - box_end).clamp(0.0, p.h - p.outside[TOP]);
             }
             if k != first {
                 p.first_baseline = None;
@@ -383,6 +445,9 @@ impl Divider<'_> {
             let p = &mut out[at + k - low].1;
             c.y -= p.y;
             p.children.push(c);
+        }
+        for p in &mut out[at..=at + high - low] {
+            p.1.y += dy;
         }
     }
 }
@@ -410,9 +475,9 @@ impl Layouter<'_> {
         let was = (std::mem::replace(&mut self.in_columns, true), std::mem::replace(&mut self.spans, true));
         let mut floats = Floats::default();
         let mut flow = Flow { floats: &mut floats, x: 0.0, y: 0.0 };
-        let (strip, after) = self.flow_contents(id, width, ch, &mut flow, false);
+        let (mut strip, after) = self.flow_contents(id, width, ch, &mut flow, false);
         self.spans = false;
-        let bottom = strip.height.max(floats.bottom()).max(0.0);
+        let mut bottom = strip.height.max(floats.bottom()).max(0.0);
         let after = (strip.height + after.value() - bottom).max(0.0);
 
         let mut cuts = Cuts::default();
@@ -439,6 +504,7 @@ impl Layouter<'_> {
 
         let mut found = Vec::new();
         spanners(&strip.children, 0.0, &mut found);
+        let parallel = found.is_empty() && strip.lines.is_none();
         let mut out = Contents::default();
         let mut columns: Vec<Column> = Vec::new();
         let (mut y, mut margin, mut from) = (0.0f32, 0.0f32, 0.0f32);
@@ -452,16 +518,28 @@ impl Layouter<'_> {
                     .filter(|c| c.end > from - EPS && c.end < to - EPS && c.next < to - EPS)
                     .map(|c| Cut { end: c.end - from, next: c.next - from, to: c.to.min(to) - from, ..*c })
                     .collect();
-                let len = to - from;
+                let mut len = to - from;
+                let balanced = |len: f32| if parallel { balance_parallel(&strip.children, len, n) } else { balance(&own, len, n) };
                 let room = limit.map(|l| (l - y).max(1.0));
                 let most = tall.into_iter().chain(room).min_by(f32::total_cmp);
                 let fill = fill && i == found.len();
                 let mut height = match most {
                     Some(l) if fill || tall.is_some() && wraps && i == found.len() && len > l * n as f32 => l,
-                    Some(l) => balance(&own, len, n).min(l),
-                    None => balance(&own, len, n),
+                    Some(l) => balanced(len).min(l),
+                    None => balanced(len),
                 };
-                let list = divide(&own, len, height).columns;
+                let list = if parallel {
+                    let mut pager = Pager::new(height);
+                    let now = pager.run(&mut strip.children, len);
+                    for p in &mut strip.pending {
+                        p.y += pager.moved(p.y);
+                    }
+                    (len, bottom) = (now, now);
+                    let starts = pager.columns(len);
+                    (0..starts.len()).map(|i| (starts[i], starts.get(i + 1).copied().unwrap_or(len.max(starts[i])))).collect()
+                } else {
+                    divide(&own, len, height).columns
+                };
                 if tall.is_some() && len > 0.0 {
                     height = tall.unwrap_or(height);
                 } else if !fill {
@@ -488,7 +566,7 @@ impl Layouter<'_> {
                     });
                 }
                 y += rows as f32 * height + (rows - 1) as f32 * row_gap;
-                from = to;
+                from = if parallel { bottom } else { to };
             }
             let Some(&(_, c)) = found.get(i) else { break };
             let e = self.edges(c, cw);
@@ -518,7 +596,7 @@ impl Layouter<'_> {
         for f in strip.children {
             if f.spanner.is_none() {
                 let at = f.y;
-                d.place(f, at, &mut pieces);
+                d.place(f, at, (0.0, 0.0), &mut pieces);
             }
         }
         for (k, mut f) in pieces {

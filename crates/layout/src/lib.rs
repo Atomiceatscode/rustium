@@ -19,6 +19,7 @@ mod initial;
 mod inline;
 pub mod letters;
 mod matching;
+mod pages;
 mod palette;
 mod spacing;
 mod shape;
