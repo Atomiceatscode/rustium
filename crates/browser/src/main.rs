@@ -11,6 +11,11 @@ mod ui;
 use rustium_url::Url;
 use std::process::ExitCode;
 
+/// Pages are made of a great many small pieces, which the system's allocator
+/// is slow with.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const HELP: &str = "\
 Usage: rustium [options] [url...]
 

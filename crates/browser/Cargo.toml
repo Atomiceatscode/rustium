@@ -18,3 +18,4 @@ arboard = { version = "3", default-features = false }
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
 softbuffer = "0.4"
 winit = "0.30"
+mimalloc = { version = "0.1", default-features = false, features = ["v2"] }

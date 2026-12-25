@@ -26,6 +26,7 @@ Third-party crates are used for plumbing that is not the point of the project:
 | Fonts and shaping | `fontdb`, `rustybuzz`, which brings `ttf-parser` |
 | Text tables | `idna`, `encoding_rs`, `unicode-linebreak`, `unicode-ident`, `unicode-normalization`, `unicode-segmentation`, `regex-syntax` (character tables only) |
 | Time zones | `chrono`, `chrono-tz`, `iana-time-zone` |
+| Memory allocation | `mimalloc` |
 | Window and clipboard | `winit`, `softbuffer`, `arboard` |
 
 Parsing, styling, layout, painting and JavaScript use no libraries beyond these.
