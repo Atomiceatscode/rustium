@@ -534,7 +534,7 @@ let frameId = 0;
 fill(cls('HTMLVideoElement'), {
   get videoWidth() { return media(this).ready ? media(this).width : 0; }, get videoHeight() { return media(this).ready ? media(this).height : 0; },
   get webkitDecodedFrameCount() { return this.getVideoPlaybackQuality().totalVideoFrames; }, get webkitDroppedFrameCount() { return this.getVideoPlaybackQuality().droppedVideoFrames; },
-  getVideoPlaybackQuality() { const s = media(this), [, , , a, b] = s.live ? [0, 0, 0, s.live.shown, 0] : s.id ? N.mediaState(s.id) : [0, 0, 0, 0, 0]; return { creationTime: N.now(), droppedVideoFrames: b, totalVideoFrames: a + b, corruptedVideoFrames: 0 }; },
+  getVideoPlaybackQuality() { const s = media(this), [, , , a, b] = s.live ? [0, 0, 0, s.live.shown, 0] : s.id ? N.mediaState(s.id) : [0, 0, 0, 0, 0]; return devicePart().quality({ creationTime: N.now(), droppedVideoFrames: b, totalVideoFrames: a + b, corruptedVideoFrames: 0 }); },
   requestVideoFrameCallback(f) {
     if (!callable(f)) throw new TypeError("Failed to execute 'requestVideoFrameCallback' on 'HTMLVideoElement': parameter 1 is not of type 'Function'.");
     media(this).frames.push([++frameId, f]); return frameId;

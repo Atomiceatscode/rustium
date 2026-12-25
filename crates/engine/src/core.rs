@@ -423,6 +423,7 @@ pub struct Core {
     /// Players of sound and video, by number.
     pub(crate) media: HashMap<u32, crate::js::Media>,
     pub(crate) capture: crate::js::capture::Capture,
+    pub(crate) device: crate::js::device::Device,
     pub(crate) locks: crate::js::locks::Mine,
     /// Names of cookies that have changed.
     pub(crate) cookie_news: std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>,
@@ -647,6 +648,7 @@ impl Core {
             canvases: HashMap::new(),
             media: HashMap::new(),
             capture: Default::default(),
+            device: Default::default(),
             locks: Default::default(),
             cookie_news: Default::default(),
             canvas_changed: false,
@@ -1546,6 +1548,7 @@ impl Core {
         self.js.ports = Default::default();
         self.locks = Default::default();
         self.cookie_news = Default::default();
+        self.device = Default::default();
         self.js.blobs = Default::default();
         self.load = LoadId(u64::MAX);
         self.layout = None;

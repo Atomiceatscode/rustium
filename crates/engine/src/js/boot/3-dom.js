@@ -501,7 +501,7 @@ fill(HTMLElement, {
     return i;
   },
   get editContext() { return null; },
-  get virtualKeyboardPolicy() { return ''; }, set virtualKeyboardPolicy(v) {},
+  get virtualKeyboardPolicy() { const v = (this.getAttribute('virtualkeyboardpolicy') ?? '').toLowerCase(); return v === 'auto' || v === 'manual' ? v : ''; }, set virtualKeyboardPolicy(v) { this.setAttribute('virtualkeyboardpolicy', `${v}`); },
 });
 
 const internals = new WeakMap();

@@ -3,6 +3,7 @@
 pub mod classes;
 mod canvas;
 pub(crate) mod capture;
+pub(crate) mod device;
 pub(crate) mod locks;
 mod collection;
 mod crypto;
@@ -814,6 +815,30 @@ const PARTS: &[Part] = &[
         names: &["URLPattern", "Scheduler", "TaskController", "TaskSignal", "TaskPriorityChangeEvent", "MediaCapabilities"],
         secure: &["Lock", "LockManager", "StorageManager", "NavigatorUAData", "CookieStore", "CookieChangeEvent"],
     },
+    Part {
+        source: include_str!("boot/device.js"),
+        url: "internal:device.js",
+        everywhere: false,
+        names: &[
+            "NetworkInformation", "Gamepad", "GamepadButton", "GamepadEvent", "GamepadHapticActuator", "MediaSession", "MediaMetadata",
+            "ChapterInformation", "Geolocation", "GeolocationCoordinates", "GeolocationPosition", "GeolocationPositionError", "Plugin",
+            "PluginArray", "MimeType", "MimeTypeArray", "SpeechSynthesis", "SpeechSynthesisUtterance", "SpeechSynthesisVoice",
+            "SpeechSynthesisEvent", "SpeechSynthesisErrorEvent", "SpeechRecognition", "SpeechGrammar", "SpeechGrammarList",
+            "SpeechRecognitionEvent", "SpeechRecognitionErrorEvent", "webkitSpeechRecognition",
+            "webkitSpeechGrammar", "webkitSpeechGrammarList", "webkitSpeechRecognitionError", "webkitSpeechRecognitionEvent",
+            "ClipboardChangeEvent", "Touch", "TouchList", "TextEvent", "RemotePlayback", "InputDeviceCapabilities", "Scheduling", "Ink",
+            "DelegatedInkTrailPresenter", "DeviceMotionEvent", "DeviceMotionEventAcceleration", "DeviceMotionEventRotationRate",
+            "DeviceOrientationEvent", "External", "VideoPlaybackQuality", "FeaturePolicy", "PermissionsPolicy",
+        ],
+        secure: &[
+            "BatteryManager", "WakeLock", "WakeLockSentinel", "Credential", "CredentialsContainer", "PasswordCredential",
+            "FederatedCredential", "PublicKeyCredential", "AuthenticatorResponse", "AuthenticatorAttestationResponse",
+            "AuthenticatorAssertionResponse", "Keyboard", "KeyboardLayoutMap", "VirtualKeyboard", "VirtualKeyboardGeometryChangeEvent",
+            "ClipboardItem", "IdleDetector", "SpeechRecognitionPhrase", "DevicePosture",
+        ],
+    },
+    Part { source: include_str!("boot/notify.js"), url: "internal:notify.js", everywhere: true, names: &["Notification"], secure: &[] },
+    Part { source: include_str!("boot/observable.js"), url: "internal:observable.js", everywhere: true, names: &["Observable", "Subscriber"], secure: &[] },
 ];
 /// Names in parts that workers do not have, or only some of them.
 const NOT_IN_WORKERS: &[&str] = &["CookieChangeEvent", "CookieStore"];
@@ -986,6 +1011,7 @@ pub(crate) fn install(vm: &mut Vm) {
     media::natives(vm, natives);
     capture::natives(vm, natives);
     locks::natives(vm, natives);
+    device::natives(vm, natives);
     idb::natives(vm, natives);
     caches::natives(vm, natives);
     service::natives(vm, natives);

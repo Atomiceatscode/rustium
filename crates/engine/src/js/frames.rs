@@ -1524,6 +1524,16 @@ fn show_new(vm: &mut Vm, ctx: u32, load: Option<LoadId>, url: &Url, html: &Marku
             }
         }
     }
+    if let (Some(n), Some(outer)) = (element, core_of(vm, parent)) {
+        let own = outer.origin.clone();
+        let doc = &core_ref(vm).doc;
+        // Where a page goes that has no address of its own is up to it.
+        let given = doc.attr(n, "src").and_then(|s| outer.base.join(s.trim()).ok()).filter(|u| matches!(u.scheme.as_str(), "http" | "https"));
+        let given = given.filter(|_| !new.origin.starts_with("null") && doc.attr(n, "srcdoc").is_none()).map(|u| u.origin());
+        let frame = crate::features::Frame::new(doc.attr(n, "allow"), doc.attr(n, "allowfullscreen").is_some(), given);
+        let inner = new.origin.clone();
+        new.rules.features.enclose(&outer.rules.features, &own, &inner, &frame);
+    }
     // What the user has done lasts within an origin, but not for long.
     let before = core_of(vm, old).filter(|c| !first && c.activation.is_some() && c.origin == new.origin);
     let source = c_source(vm, ctx).and_then(|s| core_of(vm, s)).is_none_or(|s| s.origin == new.origin);
@@ -3046,31 +3056,11 @@ pub(super) const NATIVES: &[M] = &[
     }),
     // Whether the frames around this document let it fill the screen.
     M::Fn("mayFullscreen", 0, |vm, _, _| {
-        if core(vm).frames.is_empty() {
-            return Ok(Value::Bool(true));
-        }
-        if !is_shown(vm) {
+        if !core(vm).frames.is_empty() && !is_shown(vm) {
             return Ok(Value::Bool(false));
         }
-        let mut ctx = here(vm);
-        while let Some(parent) = outside(vm, ctx) {
-            let core = core_ref(vm);
-            let element = core.frames.contexts[ctx as usize].element;
-            let attr = |a: &str| element.and_then(|n| core.doc.attr(n, a));
-            let origin = |c| core_of(vm, realm_of_context(vm, c)).map(|c| &c.origin);
-            let same = origin(ctx) == origin(parent);
-            let policy = attr("allow").unwrap_or("").to_ascii_lowercase();
-            let rule = policy.split(';').map(str::trim).find_map(|p| p.strip_prefix("fullscreen").filter(|r| r.is_empty() || r.starts_with(' ')));
-            let ok = match rule {
-                Some(r) => !r.contains("'none'") && (same || !r.contains("'self'")),
-                None => same || attr("allowfullscreen").is_some(),
-            };
-            if !ok {
-                return Ok(Value::Bool(false));
-            }
-            ctx = parent;
-        }
-        Ok(Value::Bool(true))
+        let c = core_ref(vm);
+        Ok(Value::Bool(c.rules.features.allows("fullscreen", &c.origin, &c.origin)))
     }),
     M::Fn("historyLength", 0, history_length),
     M::Fn("close", 0, |vm, _, _| {

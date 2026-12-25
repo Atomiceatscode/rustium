@@ -433,6 +433,7 @@ fn add_listener(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     if known {
         return Ok(Value::Undefined);
     }
+    let pads = kind.is("gamepadconnected") || kind.is("gamepaddisconnected");
     js(vm).listened.insert(kind.clone());
     l.list.borrow_mut().push(Rc::new(Listener {
         kind,
@@ -443,6 +444,9 @@ fn add_listener(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
         handler: false,
         removed: Cell::new(false),
     }));
+    if pads {
+        frames::told(vm, "padsWanted", &[]);
+    }
     if !signal.is_undefined() {
         fn stop(vm: &mut Vm, _: Value, _: &[Value]) -> Res {
             let all: Vec<Value> = (0..4).map(|i| vm.captured(i)).collect();
@@ -817,8 +821,8 @@ fn put_handler(vm: &mut Vm, t: Target, kind: Str, h: Option<Handler>) {
 
 /// Handlers that `<body>` sets on the window.
 const WINDOW_HANDLERS: &[&str] = &[
-    "blur", "error", "focus", "load", "resize", "scroll", "afterprint", "beforeprint", "beforeunload", "hashchange",
-    "languagechange", "message", "messageerror", "offline", "online", "pagehide", "pagereveal", "pageshow", "pageswap", "popstate",
+    "blur", "error", "focus", "load", "resize", "scroll", "afterprint", "beforeprint", "beforeunload", "gamepadconnected", "gamepaddisconnected",
+    "hashchange", "languagechange", "message", "messageerror", "offline", "online", "pagehide", "pagereveal", "pageshow", "pageswap", "popstate",
     "rejectionhandled", "storage", "unhandledrejection", "unload",
 ];
 const HANDLERS: &[&str] = &[
@@ -1109,7 +1113,7 @@ pub(super) fn create_event(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
         "uievent" | "uievents" => c::UI_EVENT,
         "mouseevent" | "mouseevents" => c::MOUSE_EVENT,
         "keyboardevent" => c::KEYBOARD_EVENT,
-        "compositionevent" | "textevent" => c::COMPOSITION_EVENT,
+        "compositionevent" => c::COMPOSITION_EVENT,
         "focusevent" => c::FOCUS_EVENT,
         "messageevent" => c::MESSAGE_EVENT,
         "hashchangeevent" => c::HASH_CHANGE_EVENT,
@@ -1117,6 +1121,15 @@ pub(super) fn create_event(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
         "storageevent" => c::STORAGE_EVENT,
         "dragevent" => c::DRAG_EVENT,
         "touchevent" => c::TOUCH_EVENT,
+        // Those that scripts of ours make.
+        "textevent" | "devicemotionevent" | "deviceorientationevent" => {
+            let name = vm.new_str(name);
+            vm.keep(name);
+            let e = hosted(vm, "legacyEvent", &[name])?;
+            let d = data(vm, e)?;
+            d.initialized.set(false);
+            return Ok(e);
+        }
         _ => {
             let m = format!("The provided event type ('{name}') is invalid.");
             return Err(failed(vm, "NotSupportedError", &m));

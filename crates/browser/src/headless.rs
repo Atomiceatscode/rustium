@@ -1,7 +1,7 @@
 //! Loading a page without a window, for screenshots and DOM dumps.
 
 use rustium_engine::fetcher::{Fetcher, Job, Kind, LoadId, Payload, Reply};
-use rustium_engine::{Action, Key, Modifiers, Page, Shared};
+use rustium_engine::{desk, Action, Key, Modifiers, Page, Shared};
 use crate::Options;
 use rustium_css::Viewport;
 use rustium_net::{CacheMode, Request};
@@ -153,6 +153,16 @@ impl Script {
             "up" => page.mouse_up(num(1), num(2), num(3) as i32, keys(4)),
             "wheel" => page.wheel(num(1), num(2), num(3), num(4), keys(5)),
             "forget" => page.clear_cookies(),
+            // Latitude, longitude, accuracy and so on; `error`; or nothing.
+            "place" => {
+                let at = |i: usize| text(i).parse::<f64>().ok();
+                desk::pretend_place(match text(1) {
+                    "" => None,
+                    "error" => Some(Err(false)),
+                    _ => Some(Ok(std::array::from_fn(|i| at(i + 1)))),
+                });
+            }
+            "consent" => page.set_consent(text(1), text(2)),
             "report" => page.test_report(text(1)),
             "keydown" => drop(page.key_down(&key(), keys(4))),
             "keyup" => page.key_up(&key(), keys(4)),

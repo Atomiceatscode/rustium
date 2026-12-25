@@ -7,6 +7,7 @@
 
 mod bits;
 mod buffer;
+pub mod desk;
 mod flac;
 mod mp4;
 mod mux;

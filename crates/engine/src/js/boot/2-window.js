@@ -1648,7 +1648,6 @@ register('hashChanged', (oldURL, newURL) => {
   setTimeout(() => N.fire(global, new global.HashChangeEvent('hashchange', { oldURL, newURL })));
 });
 
-const mimeTypes = Object.freeze([]);
 class Navigator {
   constructor(key = 0) { secret(key); }
   get userAgent() { return N.userAgent(); }
@@ -1658,10 +1657,7 @@ class Navigator {
   get language() { return 'en-US'; } get languages() { return LANGUAGES; }
   get onLine() { return true; } get cookieEnabled() { return true; } get doNotTrack() { return null; } get webdriver() { return false; }
   get hardwareConcurrency() { return 8; } get deviceMemory() { return 8; } get maxTouchPoints() { return 0; } get pdfViewerEnabled() { return false; }
-  get plugins() { return mimeTypes; } get mimeTypes() { return mimeTypes; }
   get userActivation() { return ACTIVATION; }
-  get clipboard() { return CLIPBOARD; }
-  get permissions() { return PERMISSIONS; }
   javaEnabled() { return false; }
   sendBeacon(url, data = null) {
     const parts = resolve(url), b = toBody(data);
@@ -1681,17 +1677,37 @@ expose('UserActivation', UserActivation);
 const ACTIVATION = new UserActivation(SECRET);
 class Clipboard extends EventTarget {
   constructor(key = 0) { secret(key); super(); }
-  async writeText(s) { N.copy(`${s}`); }
-  async readText() { throw error('NotAllowedError', "Failed to execute 'readText' on 'Clipboard': Read permission denied."); }
-  async write() { throw error('NotAllowedError', "Failed to execute 'write' on 'Clipboard': Write permission denied."); }
-  async read() { throw error('NotAllowedError', "Failed to execute 'read' on 'Clipboard': Read permission denied."); }
+  async writeText(data) { onClipboard(this); need(arguments, 1, 'writeText', 'Clipboard'); return devicePart().clipWriteText(`${data}`); }
+  async readText() { onClipboard(this); return devicePart().clipText(); }
+  async write(data) { onClipboard(this); need(arguments, 1, 'write', 'Clipboard'); return devicePart().clipWrite(data); }
+  async read(formats = undefined) { onClipboard(this); return devicePart().clipRead(formats); }
 }
+Object.defineProperty(Clipboard.prototype.read, 'length', { value: 0, configurable: true });
+const onClipboard = (o) => { if (o !== CLIPBOARD) throw new TypeError('Illegal invocation'); };
+N.handlers(Clipboard.prototype, ['clipboardchange']);
 expose('Clipboard', Clipboard);
 const CLIPBOARD = new Clipboard(SECRET);
-class PermissionStatus extends EventTarget { #n; constructor(key = 0, n) { secret(key); super(); this.#n = n; } get name() { return this.#n; } get state() { return Object.hasOwn(consent, this.#n) ? consent[this.#n] : 'denied'; } }
+class PermissionStatus extends EventTarget { #n; constructor(key = 0, n) { secret(key); super(); this.#n = n; } get name() { return this.#n; } get state() { const p = POLICED[this.#n]; return p && !N.allows(p) ? 'denied' : consent[this.#n]; } }
 N.handlers(PermissionStatus.prototype, ['change']);
 expose('PermissionStatus', PermissionStatus);
-class Permissions { constructor(key = 0) { secret(key); } async query({ name }) { const s = new PermissionStatus(SECRET, `${name}`); if (Object.hasOwn(consent, `${name}`)) permissionsSeen.add(s); return s; } }
+class Permissions { constructor(key = 0) { secret(key); } async query(permissionDesc) {
+  if (this !== PERMISSIONS) throw new TypeError('Illegal invocation');
+  need(arguments, 1, 'query', 'Permissions');
+  if (N.isPage() && !N.isActive()) throw error('InvalidStateError', "Failed to execute 'query' on 'Permissions': The document is not fully active.");
+  if (permissionDesc === null || typeof permissionDesc !== 'object') throw new TypeError("Failed to execute 'query' on 'Permissions': parameter 1 is not of type 'object'.");
+  let { name } = permissionDesc;
+  if (name === undefined) throw new TypeError("Failed to execute 'query' on 'Permissions': Failed to read the 'name' property from 'PermissionDescriptor': Required member is undefined.");
+  name = `${name}`;
+  // This one has more to it, which is read together with the name again.
+  if (name === 'midi') name = `${permissionDesc.name}`;
+  if (!Object.hasOwn(consent, name)) throw new TypeError(`Failed to execute 'query' on 'Permissions': Failed to read the 'name' property from 'PermissionDescriptor': The provided value '${name}' is not a valid enum value of type PermissionName.`);
+  if (name === 'push' && !permissionDesc.userVisibleOnly) throw error('NotSupportedError', "Failed to execute 'query' on 'Permissions': Push Permission without userVisibleOnly:true isn't supported yet.");
+  const s = new PermissionStatus(SECRET, name);
+  permissionsSeen.add(s);
+  return s;
+} }
+/** Names that rules for features have for permissions. */
+const POLICED = { __proto__: null, geolocation: 'geolocation', camera: 'camera', microphone: 'microphone', midi: 'midi', 'clipboard-read': 'clipboard-read', 'clipboard-write': 'clipboard-write', 'screen-wake-lock': 'screen-wake-lock', 'idle-detection': 'idle-detection', accelerometer: 'accelerometer', gyroscope: 'gyroscope', magnetometer: 'magnetometer', 'display-capture': 'display-capture', 'local-fonts': 'local-fonts', 'window-management': 'window-management', 'speaker-selection': 'speaker-selection' };
 expose('Permissions', Permissions);
 const PERMISSIONS = new Permissions(SECRET), permissionsSeen = new Set();
 expose('Navigator', Navigator);

@@ -25,6 +25,7 @@ pub(crate) struct Rules {
     pub timing: Option<(Box<rustium_net::Timing>, u16, String)>,
     /// The `Refresh` header.
     pub refresh: Option<String>,
+    pub features: crate::features::Features,
 }
 
 impl Rules {
@@ -37,6 +38,7 @@ impl Rules {
         rules.keyed = r.headers.get("origin-agent-cluster").and_then(|v| v.trim().strip_prefix("?1")).is_some_and(|v| v.is_empty() || v.starts_with(';'));
         rules.endpoints = r.headers.all("reporting-endpoints").unwrap_or_default();
         rules.links = r.headers.all("link").unwrap_or_default();
+        rules.features = r.headers.all("permissions-policy").map(|p| crate::features::Features::of_header(&p)).unwrap_or_default();
         for (name, report_only) in [("integrity-policy", false), ("integrity-policy-report-only", true)] {
             rules.integrity.extend(r.headers.all(name).and_then(|t| IntegrityPolicy::parse(&t)).map(|p| (p, report_only)));
         }

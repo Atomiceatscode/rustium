@@ -441,6 +441,22 @@ impl Page {
     pub fn clear_cookies(&mut self) {
         self.env.fetcher.client.clear_cookies();
     }
+    /// Has the user agree to something (`granted`), or not (`denied`), in all
+    /// documents.
+    pub fn set_consent(&mut self, what: &str, state: &str) {
+        let Some(vm) = self.vm() else { return };
+        let set = |vm: &mut Vm| {
+            let args = [what, state].map(|s| {
+                let s = vm.new_str(s);
+                vm.keep(s);
+                s
+            });
+            js::frames::told(vm, "setConsent", &args);
+            js::checkpoint(vm);
+        };
+        set(vm);
+        js::frames::each(vm, set);
+    }
     /// Makes a report for those who observe them, as tests want.
     pub fn test_report(&mut self, message: &str) {
         let Some(vm) = self.vm() else { return };

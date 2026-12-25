@@ -53,9 +53,9 @@ def pages():
     """The addresses of the tests: one file can stand for several."""
     for file in files():
         name = file.rsplit("/", 1)[-1]
-        if re.search(r"/(support|resources|tools|reference|tentative)/", "/" + file):
+        if re.search(r"/(support|resources|tools|reference)/", "/" + file):
             continue
-        if "tentative" in name and not args.tentative:
+        if ("tentative" in name or "/tentative/" in file) and not args.tentative:
             continue
         if re.search(r"(-manual|-ref|-notref)\b", name) or ".h2." in name:
             continue

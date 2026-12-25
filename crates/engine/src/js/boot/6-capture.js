@@ -416,19 +416,25 @@ function updateLive(e) {
 
 // -- devices --
 /** What the user has agreed to: `prompt`, `granted` or `denied`. */
-const consent = { camera: 'prompt', microphone: 'prompt' };
+const consent = { camera: 'prompt', microphone: 'prompt', geolocation: 'prompt', notifications: 'prompt', push: 'prompt', midi: 'prompt', 'clipboard-read': 'prompt', 'clipboard-write': 'granted', 'screen-wake-lock': 'granted', 'idle-detection': 'prompt', accelerometer: 'granted', gyroscope: 'granted', magnetometer: 'granted', 'background-sync': 'granted', 'background-fetch': 'granted', 'persistent-storage': 'prompt', 'payment-handler': 'granted', 'storage-access': 'granted', 'top-level-storage-access': 'prompt', 'window-management': 'prompt', 'local-fonts': 'prompt', 'display-capture': 'prompt', 'periodic-background-sync': 'denied', 'speaker-selection': 'prompt', 'keyboard-lock': 'prompt', 'pointer-lock': 'prompt', 'captured-surface-control': 'prompt', 'local-network-access': 'prompt', 'web-app-installation': 'prompt', nfc: 'prompt' };
+function setConsent(k, state) { if (consent[k] === state) return; consent[k] = state; for (const s of permissionsSeen) if (s.name === k) queueMicrotask(() => N.fire(s, 'change')); }
+register('setConsent', setConsent);
+const newId = () => ++questionId;
 /** What to do when there is news from a camera, microphone, recorder or the user. */
 const captureSinks = new Map();
 register('captureNews', (id) => { captureSinks.get(id)?.(); });
 let questionId = 0x40000000;
-async function askFor(kinds) {
+/** Asks the user whether a page may use something; `what` it wants to do is said
+ * in other words if that is given. */
+async function askFor(kinds, what = undefined) {
+  if (kinds.some((k) => consent[k] === 'denied')) return false;
   const open = kinds.filter((k) => consent[k] !== 'granted');
   if (!open.length) return true;
   const id = ++questionId;
-  const yes = await new Promise((f) => { captureSinks.set(id, () => f(N.consented(id))); N.consent(id, `${origin()} wants to use your ${open.join(' and ')}.\n\nAllow that?`); });
+  const yes = await new Promise((f) => { captureSinks.set(id, () => f(N.consented(id))); N.consent(id, `${origin()} ${what ?? `wants to use your ${open.join(' and ')}`}.\n\nAllow that?`); });
   captureSinks.delete(id);
   // Only what was agreed to is remembered, so that pages may ask again.
-  if (yes) for (const k of open) { consent[k] = 'granted'; for (const s of permissionsSeen) if (s.name === k) queueMicrotask(() => N.fire(s, 'change')); }
+  if (yes) for (const k of open) setConsent(k, 'granted');
   return yes;
 }
 /** A name for a device that only makes sense to this origin. */
@@ -496,6 +502,7 @@ if (N.isPage() && global.isSecureContext) {
     const audio = read('audio'), video = read('video');
     if (!audio && !video) throw new TypeError(`${how}: At least one of audio and video must be requested`);
     if (!N.isActive()) throw inert();
+    if (audio && !N.allows('microphone') || video && !N.allows('camera')) throw error('NotAllowedError', 'Permission denied');
     const wanted = [];
     for (const [kind, set] of [['audio', audio], ['video', video]]) {
       if (!set) continue;
@@ -517,9 +524,12 @@ if (N.isPage() && global.isSecureContext) {
       try { t = await openDevice(kind, d, chosen); } catch (e) { for (const t of m.getTracks()) t.stop(); throw e; }
       trackOf(t).constraints = given;
       addTo(m, t);
+      opened.add(kind === 'video' ? 'camera' : 'microphone');
     }
     return m;
   };
+  /** What this page has used, and so may know by name. */
+  const opened = new Set();
   class MediaDevices extends EventTarget {
     constructor(key = 0) { secret(key); super(); }
     async enumerateDevices() {
@@ -527,9 +537,10 @@ if (N.isPage() && global.isSecureContext) {
       if (!N.isActive()) return new Promise(() => {});
       const out = [];
       for (const [kind, name] of [['audioinput', 'microphone'], ['videoinput', 'camera']]) {
+        if (!N.allows(name)) continue;
         const l = listDevices(kind === 'videoinput');
         // Without permission, only whether there are any.
-        for (const d of consent[name] === 'granted' ? l : l.slice(0, 1).map(() => ({ id: '', label: '', group: '' }))) { const o = new InputDeviceInfo(SECRET); info.set(o, { kind, ...d }); out.push(o); }
+        for (const d of consent[name] === 'granted' && opened.has(name) ? l : l.slice(0, 1).map(() => ({ id: '', label: '', group: '' }))) { const o = new InputDeviceInfo(SECRET); info.set(o, { kind, ...d }); out.push(o); }
       }
       return out;
     }
@@ -542,6 +553,7 @@ if (N.isPage() && global.isSecureContext) {
       const c = readConstraints(typeof o.video === 'object' && o.video || {}, how);
       if (c.given.advanced || c.sets[0].some(([, w]) => w.exact !== undefined || w.min !== undefined)) throw new TypeError(`${how}: Neither exact, min nor advanced constraints are allowed.`);
       if (!N.isActive()) throw inert();
+      if (!N.allows('display-capture')) throw error('NotAllowedError', `${how}: Access to the feature "display-capture" is disallowed by permissions policy.`);
       const id = ++questionId;
       const yes = await new Promise((f) => { captureSinks.set(id, () => f(N.consented(id))); N.consent(id, `${origin()} wants to see everything on your screen.\n\nAllow that?`); });
       captureSinks.delete(id);

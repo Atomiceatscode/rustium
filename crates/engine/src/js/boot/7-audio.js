@@ -997,16 +997,61 @@ register('workletScope', (sampleRate, portId) => {
 
 const partsRun = [], shared = { Object, Reflect, Map, WeakMap, TypeError, Promise, Event, setTimeout, secret, SECRET, expose, extend, error, need, dictionary, call, isView: ArrayBuffer.isView,
   Blob, EventTarget, Set, clearTimeout, streamLists, trackOf, watchTrack, watchStream, captureSinks,
-  Date, Number, String, Array, Math, RegExp, AbortSignal, AbortController, JSON, WeakSet, abortSignal, signalState, setSignal, sequence, usv, URL, origin, pageParts, isPage: N.isPage(), consent, askFor, permissionsSeen,
+  Date, Number, String, Array, Math, RegExp, AbortSignal, AbortController, JSON, WeakSet, RangeError, SyntaxError, DOMException, Symbol, Uint8Array, BigInt, queueMicrotask, pairs, single, constants, navigator, clipboard: CLIPBOARD, newId, clone,
+  isElement: (o, name) => o instanceof cls(name), baseURL: () => N.isPage() ? global.document.baseURI : pageParts()[0], atob, btoa, get DOMParser() { return cls('DOMParser'); }, isMedia: N.isPage() && isMedia,
+  abortSignal, signalState, setSignal, sequence, usv, URL, origin, pageParts, isPage: N.isPage(), consent, askFor, permissionsSeen,
   canvasOf, contextOf, offscreen, OffscreenCanvas, ImageData, imageBytes, ImageBitmap: global.ImageBitmap };
 function lazily(i) { return partsRun[i] ??= N.part(i)(N, global, shared); }
 register('part', lazily);
 const isNavigator = (o) => { if (o !== navigator) throw new TypeError('Illegal invocation'); };
-const platformPart = () => lazily(2);
+const platformPart = () => lazily(2), devicePart = () => lazily(3), notePart = () => lazily(4);
 if (global.isSecureContext) {
   extend(Navigator.prototype, { get locks() { isNavigator(this); return platformPart().locks; }, get storage() { isNavigator(this); return platformPart().storage; }, get userAgentData() { isNavigator(this); return platformPart().userAgentData; } });
   if (N.isPage()) extend(global, { get cookieStore() { windowOnly(this ?? global); return platformPart().cookieStore; } });
 }
-extend(Navigator.prototype, { get mediaCapabilities() { isNavigator(this); return platformPart().mediaCapabilities; } });
+extend(Navigator.prototype, { get mediaCapabilities() { isNavigator(this); return platformPart().mediaCapabilities; }, get permissions() { isNavigator(this); return PERMISSIONS; } });
 replaceable('scheduler', () => platformPart().scheduler);
+HOME.when = (t, type, options) => lazily(5).when(t, type, options);
+extend(EventTarget.prototype, { when(type, options = undefined) {
+  const t = this ?? global, home = t === global ? HOME : typeof t === 'object' && t.window === t ? homeOf(t.EventTarget.prototype) : t instanceof EventTarget ? HOME : isA(t, 'EventTarget') ? homeOf(t) : null;
+  if (!home) throw new TypeError('Illegal invocation');
+  need(arguments, 1, 'when', 'EventTarget');
+  return home.when(t, `${type}`, options);
+} });
+Object.defineProperty(EventTarget.prototype.when, 'length', { value: 1, configurable: true });
+if (N.isPage()) {
+  /** Attributes and methods that a part has. */
+  const lend = (target, names, check) => { for (const n of names) extend(target, { get [n]() { check(this); return devicePart()[n]; } }); };
+  lend(Navigator.prototype, ['connection', 'geolocation', 'mediaSession', 'plugins', 'mimeTypes', 'scheduling', 'ink'], isNavigator);
+  if (global.isSecureContext) {
+    lend(Navigator.prototype, ['wakeLock', 'keyboard', 'virtualKeyboard', 'credentials', 'devicePosture'], isNavigator);
+    extend(Navigator.prototype, {
+      get clipboard() { isNavigator(this); return CLIPBOARD; },
+      async getBattery() { isNavigator(this); return devicePart().getBattery(); },
+      async setAppBadge(contents = undefined) { isNavigator(this); if (contents !== undefined && (+contents !== +contents || +contents < 0 || +contents > 9007199254740991 || +contents - +contents !== 0)) throw new TypeError("Failed to execute 'setAppBadge' on 'Navigator': Value is outside the 'unsigned long long' value range."); if (!N.isActive()) throw error('InvalidStateError', 'The document is not fully active.'); },
+      async clearAppBadge() { isNavigator(this); if (!N.isActive()) throw error('InvalidStateError', 'The document is not fully active.'); },
+      async getInstalledRelatedApps() { isNavigator(this); return []; },
+      unregisterProtocolHandler(scheme, url) { isNavigator(this); need(arguments, 2, 'unregisterProtocolHandler', 'Navigator'); },
+    });
+    N.handlers(global, ['devicemotion', 'deviceorientation', 'deviceorientationabsolute']);
+    Object.defineProperty(Navigator.prototype.setAppBadge, 'length', { value: 0, configurable: true });
+  } else { delete global.Clipboard; }
+  extend(Navigator.prototype, { getGamepads() {
+    isNavigator(this);
+    if (!N.allows('gamepad')) throw error('SecurityError', "Failed to execute 'getGamepads' on 'Navigator': Access to the feature \"gamepad\" is disallowed by permissions policy.");
+    return devicePart().getGamepads();
+  } });
+  register('padsWanted', () => { if (N.allows('gamepad')) devicePart().watchPads(); });
+  extend(global, { get speechSynthesis() { windowOnly(this ?? global); return devicePart().speechSynthesis; } });
+  register('legacyEvent', (name) => devicePart().legacyEvent(name));
+  replaceable('external', () => devicePart().external);
+  fill(global.Document, { get featurePolicy() { return devicePart().policy(this); } });
+  fill(cls('HTMLIFrameElement'), { get featurePolicy() { if (!isElementOf(this, 'iframe')) throw new TypeError('Illegal invocation'); return devicePart().policy(this); } });
+  fill(cls('HTMLMediaElement'), { get remote() { if (!isMedia(this)) throw new TypeError('Illegal invocation'); return devicePart().remote(this); }, get disableRemotePlayback() { media(this); return this.hasAttribute('disableremoteplayback'); }, set disableRemotePlayback(v) { media(this); this.toggleAttribute('disableremoteplayback', !!v); } });
+  if (global.isSecureContext) extend(cls('ServiceWorkerRegistration').prototype, {
+    async showNotification(title, options = undefined) { const r = [this.scope, this.active]; need(arguments, 1, 'showNotification', 'ServiceWorkerRegistration'); return notePart().showFor(r[0], `${title}`, options, r[1]); },
+    async getNotifications(filter = undefined) { return notePart().listFor(this.scope, filter); },
+  });
+}
+const isElementOf = (e, name) => N.nodeKind(e) === 1 && e.localName === name;
 })

@@ -1,0 +1,192 @@
+//! Things of the computer that pages may use: its battery, gamepads, voices,
+//! clipboard, place, and notes in the corner of the screen. Without a window
+//! of our own (see `is_silent`) nothing is shown, heard or shared with other
+//! programs.
+
+use crate::is_silent;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+#[cfg(windows)]
+#[path = "desk_windows.rs"]
+mod system;
+#[cfg(not(windows))]
+#[path = "desk_nowhere.rs"]
+mod system;
+
+/// How full the battery is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Battery {
+    pub charging: bool,
+    pub level: f64,
+    /// Seconds until it is empty, if known.
+    pub left: Option<f64>,
+}
+pub fn battery() -> Option<Battery> {
+    system::battery()
+}
+
+/// What is pressed on a gamepad, in the order of the standard mapping.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Pad {
+    pub buttons: [f32; 17],
+    pub axes: [f32; 4],
+}
+pub fn pads() -> [Option<Pad>; 4] {
+    if is_silent() { [None; 4] } else { system::pads() }
+}
+pub fn rumble(pad: u32, strong: f32, weak: f32) {
+    if !is_silent() {
+        system::rumble(pad, strong, weak);
+    }
+}
+
+/// Keeps the screen on for as long as somebody wants that.
+pub fn keep_awake(on: bool) {
+    static WANTED: AtomicU32 = AtomicU32::new(0);
+    let before = if on { WANTED.fetch_add(1, Ordering::Relaxed) } else { WANTED.fetch_sub(1, Ordering::Relaxed) };
+    if !is_silent() && before == if on { 0 } else { 1 } {
+        system::keep_awake(on);
+    }
+}
+
+/// Milliseconds since the user has last touched anything, and whether the
+/// screen is locked.
+pub fn idle() -> (f64, bool) {
+    system::idle()
+}
+/// What a key writes, by the place it has on the keyboard.
+pub fn key_at(scan: u32) -> Option<char> {
+    system::key_at(scan)
+}
+
+/// A voice of the system: its number, name and language.
+#[derive(Clone, Debug)]
+pub struct Voice {
+    pub id: String,
+    pub name: String,
+    pub lang: String,
+}
+pub fn voices() -> Vec<Voice> {
+    system::voices()
+}
+#[derive(Clone, Debug, Default)]
+pub struct Speech {
+    pub text: String,
+    pub voice: String,
+    /// All from -10 to 10, 0 being normal.
+    pub rate: i32,
+    pub pitch: i32,
+    /// From 0 to 100.
+    pub volume: u16,
+}
+/// What is said to somebody who speaks, and what they tell.
+#[derive(Default)]
+pub struct Talk {
+    pub pause: AtomicBool,
+    pub stop: AtomicBool,
+    pub news: Mutex<Vec<Said>>,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Said {
+    Start,
+    /// Where in the text a word starts, and how long it is.
+    Word(u32, u32),
+    End,
+    Failed,
+}
+/// Says something, in this thread. Silently that takes a moment per word.
+pub fn speak(what: &Speech, talk: &Talk, tell: &dyn Fn()) {
+    let say = |s: Said| {
+        talk.news.lock().unwrap_or_else(|e| e.into_inner()).push(s);
+        tell();
+    };
+    if !is_silent() {
+        return system::speak(what, talk, &say);
+    }
+    let wait = || {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        while talk.pause.load(Ordering::Relaxed) && !talk.stop.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        !talk.stop.load(Ordering::Relaxed)
+    };
+    if !wait() {
+        return;
+    }
+    say(Said::Start);
+    let (mut at, mut start) = (0, None);
+    for c in what.text.chars().chain([' ']) {
+        match (c.is_alphanumeric() || c == '\'', start) {
+            (true, None) => start = Some(at),
+            (false, Some(s)) => {
+                say(Said::Word(s, at - s));
+                start = None;
+                if !wait() {
+                    return;
+                }
+            }
+            _ => {}
+        }
+        at += c.len_utf16() as u32;
+    }
+    say(Said::End);
+}
+
+/// Where the computer is: latitude, longitude, how exact, then altitude, how
+/// exact that is, heading and speed where they are known.
+pub type Place = [Option<f64>; 7];
+static PRETENDED: Mutex<Option<Result<Place, bool>>> = Mutex::new(None);
+/// Has all think that the computer is somewhere, or that it cannot be found.
+pub fn pretend_place(p: Option<Result<Place, bool>>) {
+    *PRETENDED.lock().unwrap_or_else(|e| e.into_inner()) = p;
+}
+/// Asks the system for that. `Err(true)` if it does not allow it.
+pub fn locate(exact: bool) -> Result<Place, bool> {
+    if let Some(p) = *PRETENDED.lock().unwrap_or_else(|e| e.into_inner()) {
+        return p;
+    }
+    if is_silent() { Err(false) } else { system::locate(exact) }
+}
+
+/// What has happened to a note.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Noted {
+    Shown,
+    Clicked,
+    Closed,
+}
+#[derive(Default)]
+pub struct Note {
+    pub gone: AtomicBool,
+    pub news: Mutex<Vec<Noted>>,
+}
+/// Shows a note in the corner of the screen until it is gone. Blocks.
+pub fn note(title: &str, body: &str, note: &Arc<Note>, tell: &dyn Fn()) {
+    let say = |n: Noted| {
+        note.news.lock().unwrap_or_else(|e| e.into_inner()).push(n);
+        tell();
+    };
+    if !is_silent() {
+        return system::note(title, body, &note.gone, &say);
+    }
+    say(Noted::Shown);
+    while !note.gone.load(Ordering::Relaxed) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    say(Noted::Closed);
+}
+
+/// What is on the clipboard: MIME types and bytes. Text is UTF-8.
+pub type Clip = Vec<(String, Vec<u8>)>;
+static OWN: Mutex<Clip> = Mutex::new(Vec::new());
+pub fn clip() -> Clip {
+    if is_silent() { OWN.lock().unwrap_or_else(|e| e.into_inner()).clone() } else { system::clip().unwrap_or_default() }
+}
+pub fn set_clip(c: Clip) -> bool {
+    if is_silent() {
+        *OWN.lock().unwrap_or_else(|e| e.into_inner()) = c;
+        return true;
+    }
+    system::set_clip(&c).is_some()
+}
