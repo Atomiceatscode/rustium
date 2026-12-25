@@ -162,6 +162,8 @@ impl Script {
                     _ => Some(Ok(std::array::from_fn(|i| at(i + 1)))),
                 });
             }
+            // Answers the next question about files.
+            "pick" => desk::pretend_picked((1..).map(text).take_while(|s| !s.is_empty()).map(Into::into).collect()),
             "consent" => page.set_consent(text(1), text(2)),
             "report" => page.test_report(text(1)),
             "keydown" => drop(page.key_down(&key(), keys(4))),

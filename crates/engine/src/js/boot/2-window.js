@@ -5,6 +5,8 @@
 const [PLAIN, AGAIN, BOX, DATE, REGEXP, BUFFER, VIEW, MAP, SET, ERROR, DOM_ERROR, ARRAY, OBJECT, HOSTED] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
 /** Classes of the platform that can be copied, and those that can be moved. */
 const { copied, movable } = HOME;
+/** A class whose part has not run yet. */
+const lateCopy = (name) => { if (/^FileSystem/.test(name) && global.isSecureContext) filesPart(); return copied.find((c) => c.name === name); };
 function copies(name, is, write, read) { copied.push({ name, is, write, read }); }
 function moves(name, is, gone, write, read) { movable.push({ name, is, gone, write, read }); }
 const T = { Map, Set, Date, RegExp, Object, Array, Error, EvalError: global.EvalError, RangeError, ReferenceError: global.ReferenceError, SyntaxError, TypeError, URIError: global.URIError };
@@ -121,7 +123,7 @@ function unpack(list, keep = false) {
       }
       case ARRAY: { const a = add(new T.Array(raw())); for (let n = raw(); n--;) { const k = raw(), v = get(); if (k in a) a[k] = v; else Object.defineProperty(a, k, { value: v, writable: true, enumerable: true, configurable: true }); } return a; }
       case OBJECT: { raw(); const o = add({}); for (let n = raw(); n--;) { const k = raw(), v = get(); if (k in o) Object.defineProperty(o, k, { value: v, writable: true, enumerable: true, configurable: true }); else o[k] = v; } return o; }
-      case HOSTED: { const n = seen.push(null) - 1, name = raw(), c = copied.find((c) => c.name === name); return seen[n] = c.read(get); }
+      case HOSTED: { const n = seen.push(null) - 1, name = raw(), c = copied.find((c) => c.name === name) ?? lateCopy(name); return seen[n] = c.read(get); }
     }
   };
   get.raw = raw;
@@ -399,7 +401,7 @@ class IntersectionObserver {
       last.plain = isVisible;
       o.#records.push(entryFields(new IntersectionObserverEntry(SECRET), { time, target, rootBounds, boundingClientRect: box, intersectionRect: seen, isIntersecting: at > 0, intersectionRatio: exact, isVisible }));
     }
-    if (o.#records.length) call(o.#f, o, o.takeRecords(), o);
+    if (o.#records.length) timedCall('IntersectionObserverCallback', o.#f, o, o.takeRecords(), o);
   }
 }
 const checkIntersections = IntersectionObserver.check;
@@ -460,7 +462,7 @@ class ResizeObserver {
         borderBoxSize: size(now.border), contentBoxSize: size(now.content), devicePixelContentBoxSize: size(now.pixels),
       });
     });
-    try { Reflect.apply(o.#f, o, [entries, o]); } catch (e) { N.reportFor(o.#f, e); }
+    try { timedCall('ResizeObserverCallback', o.#f, o, entries, o); } catch (e) { N.reportFor(o.#f, e); }
   }
 }
 /** The sizes of an element's boxes, along its own lines and across them. */

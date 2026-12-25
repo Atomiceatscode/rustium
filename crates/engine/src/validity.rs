@@ -34,7 +34,6 @@ pub const MESSAGE: u32 = 1 << 18;
 /// A custom element that is a form control.
 pub use rustium_dom::ASSOCIATED;
 /// A file field that has files.
-pub const CHOSEN: u32 = 1 << 30;
 /// Where the reasons given by `ElementInternals.setValidity()` begin.
 pub const REASONS: u32 = 20;
 
@@ -179,7 +178,7 @@ fn find_problems(core: &Core, n: NodeId, patterns: &mut Patterns) -> u32 {
     } else if e.attr("required").is_some() && !fixed {
         let missing = match ty {
             "checkbox" => !e.is_checked(),
-            "file" => e.state.flags & CHOSEN == 0,
+            "file" => crate::js::html::chosen_files(e).is_empty(),
             "select" => {
                 let options = doc.options(n);
                 let chosen = doc.chosen_options(n);

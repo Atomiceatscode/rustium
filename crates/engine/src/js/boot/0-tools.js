@@ -363,6 +363,9 @@ const viewBytes = (v) => {
   if (ArrayBuffer.isView(v)) return v.buffer.detached ? new Uint8Array(0) : new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
   throw new TypeError("The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.");
 };
+/** Does something with the storage of a bucket; 0 is the usual one. */
+const inBucket = (bucket, f) => { if (!bucket) return f(); N.useBucket(bucket); try { return f(); } finally { N.useBucket(0); } };
+let newFactory, newCaches;
 const encodeText = (s) => new Uint8Array(N.encode(usv(s)));
 
 class TextEncoder {
@@ -439,8 +442,11 @@ function join(all) {
   return out;
 }
 expose('Blob', Blob);
+let fileAt;
 class File extends Blob {
-  #name; #modified;
+  #name; #modified; #where = '';
+  /** Says where a file is under the directory that was picked. */
+  static { fileAt = (f, where) => { f.#where = where; return f; }; }
   constructor(parts, name, options = {}) {
     if (arguments.length < 2) throw new TypeError(`Failed to construct 'File': 2 arguments required, but only ${arguments.length} present.`);
     super(parts, options);
@@ -449,7 +455,7 @@ class File extends Blob {
   get name() { return this.#name; }
   get lastModified() { return this.#modified; }
   get lastModifiedDate() { return new Date(this.#modified); }
-  get webkitRelativePath() { return ''; }
+  get webkitRelativePath() { return this.#where; }
 }
 expose('File', File);
 const filesOf = new WeakMap();

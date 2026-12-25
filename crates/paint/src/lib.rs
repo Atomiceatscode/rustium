@@ -2737,7 +2737,7 @@ fn object_rect(s: &ComputedStyle, r: &Rect, natural: (Option<f32>, Option<f32>, 
     }
     let sized = |size: Option<&BgSize>| background_size(size, natural, r);
     let (w, h) = match s.object_fit {
-        ObjectFit::Fill => return *r,
+        ObjectFit::Fill => (r.w(), r.h()),
         ObjectFit::Contain => sized(Some(&BgSize::Contain)),
         ObjectFit::Cover => sized(Some(&BgSize::Cover)),
         ObjectFit::None => sized(None),
@@ -2748,6 +2748,31 @@ fn object_rect(s: &ComputedStyle, r: &Rect, natural: (Option<f32>, Option<f32>, 
     };
     let (x, y) = rustium_css::properties::object_position(s);
     Rect::new(r.x0 + x.resolve(r.w() - w), r.y0 + y.resolve(r.h() - h), w, h)
+}
+
+/// The area that an image of a background covers within a border box, or
+/// nothing if it is too small to be seen.
+pub fn background_place(s: &ComputedStyle, i: usize, r: &Rect, (w, h): (f32, f32)) -> Option<Rect> {
+    let b = &s.background;
+    let size = (!b.size.is_empty()).then(|| &b.size[i % b.size.len()]);
+    let (tw, th) = background_size(size, (Some(w), Some(h), Some(w / h)), r);
+    if !(tw > 0.0 && th > 0.0) {
+        return None;
+    }
+    let once = !b.repeat.is_empty() && b.repeat[i % b.repeat.len()] == (Repeat::No, Repeat::No);
+    if !once {
+        return Some(*r);
+    }
+    let (x, y) = if b.position.is_empty() { (0.0, 0.0) } else { let p = &b.position[i % b.position.len()]; (p.0.resolve(r.w() - tw), p.1.resolve(r.h() - th)) };
+    Some(Rect::new(r.x0 + x, r.y0 + y, tw, th))
+}
+
+/// Where an image of some size is within the content box of its element.
+pub fn object_place(s: &ComputedStyle, r: &Rect, (w, h): (f32, f32)) -> Rect {
+    if w <= 0.0 || h <= 0.0 {
+        return *r;
+    }
+    object_rect(s, r, (Some(w), Some(h), Some(w / h)))
 }
 
 fn gradient_paint(g: &Gradient, r: &Rect, current: Color, m: &Matrix) -> Option<GradientPaint> {

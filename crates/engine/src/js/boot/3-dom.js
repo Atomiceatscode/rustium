@@ -65,8 +65,8 @@ fill(Document, {
   },
   get activeElement() { return isPage(this) ? N.activeElement() : this.body ?? this.documentElement; },
   hasFocus() { return isPage(this); },
-  get visibilityState() { return isPage(this) ? 'visible' : 'hidden'; },
-  get hidden() { return !isPage(this); },
+  get visibilityState() { return isPage(this) && !N.isHidden() ? 'visible' : 'hidden'; },
+  get hidden() { return !isPage(this) || N.isHidden(); },
   get webkitVisibilityState() { return this.visibilityState; }, get webkitHidden() { return this.hidden; },
   get prerendering() { return false; }, get wasDiscarded() { return false; },
   write(...a) { N.write(this, writtenText(a, 'write')); },
@@ -187,7 +187,7 @@ const limits = (e, f) => {
 const near = (x, step) => { const r = Math.abs(x / step - Math.round(x / step)); return r < 1e-9 * Math.max(1, Math.abs(x / step)) || r * step < 1e-10; };
 const REASONS = ['valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort', 'rangeUnderflow', 'rangeOverflow', 'stepMismatch', 'badInput', 'customError'];
 // Flags of elements, as in `validity.rs`.
-const EDITED = 1 << 16, USED = 1 << 17, MESSAGE = 1 << 18, ASSOCIATED = 1 << 19, REASON = 20, CHOSEN = 1 << 30;
+const EDITED = 1 << 16, USED = 1 << 17, MESSAGE = 1 << 18, ASSOCIATED = 1 << 19, REASON = 20;
 const setFlag = (e, flag, on = true) => N.setFlags(e, flag, on ? flag : 0);
 /** The reasons why the value of a control is not acceptable. */
 const problems = (e) => { const p = N.problems(e); return Object.fromEntries(REASONS.map((k, i) => [k, !!(p >> i & 1)])); };
@@ -284,8 +284,9 @@ fill(cls('HTMLInputElement'), {
     const type = this.type;
     if (N.isDisabled(this) || this.readOnly && /^(date|month|week|time|datetime-local|text|search|url|tel|email|password|number)$/.test(type)) throw error('InvalidStateError', "Failed to execute 'showPicker' on 'HTMLInputElement': showPicker() cannot be used on immutable controls.");
     allowPicker(this, type !== 'file' && type !== 'color');
+    if (type === 'file' || type === 'color') filesPart().pickFor(this);
   },
-  get files() { return this.type === 'file' ? chosen(this) : null; }, set files(v) { if (this.type === 'file' && v instanceof FileList) { picked.set(this, v); setFlag(this, CHOSEN, v.length > 0); } },
+  get files() { return this.type === 'file' ? chosen(this) : null; }, set files(v) { if (this.type === 'file' && v instanceof FileList) setFiles(this, v); },
 });
 function allowPicker(e, sameOnly) {
   const name = e.constructor.name;
@@ -345,6 +346,7 @@ class DataTransferItem {
   getAsString(f) { const i = draggedItem.get(this); if (callable(f) && !i.file && !i.gone) global.setTimeout(() => f(i.text), 0); }
   getAsFile() { const i = draggedItem.get(this); return i.gone ? null : i.file ?? null; }
   webkitGetAsEntry() { return null; }
+  async getAsFileSystemHandle() { draggedItem.get(this).gone; return null; }
 }
 expose('DataTransferItem', DataTransferItem);
 const itemOf = (i) => i.shown ??= new DataTransferItem(SECRET, i);
@@ -418,7 +420,8 @@ class DragEvent extends global.MouseEvent {
 }
 expose('DragEvent', DragEvent);
 const picked = new WeakMap();
-function chosen(e) { let l = picked.get(e); if (!l) picked.set(e, l = newFileList([])); return l; }
+const setFiles = (e, l) => { picked.set(e, l); N.setFiles(e, l.length ? `${l[0].name}\n${l.length > 1 ? `${l.length} files` : l[0].name}` : ''); };
+function chosen(e) { let l = picked.get(e); if (!l || l.length && !N.hasFiles(e)) picked.set(e, l = newFileList([])); return l; }
 
 // ---- tables --------------------------------------------------------------
 

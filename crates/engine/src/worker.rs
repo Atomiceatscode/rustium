@@ -182,7 +182,8 @@ fn load(s: &Start, id: LoadId, ready: Option<Result<Response, String>>) -> Resul
     }
     url.fragment = s.url.fragment.clone();
     // What has no response of its own follows the rules of its owner.
-    let rules = if matches!(url.scheme.as_str(), "http" | "https" | "file") { Rules::of(&r) } else { s.rules.clone() };
+    let mut rules = if matches!(url.scheme.as_str(), "http" | "https" | "file") { Rules::of(&r) } else { s.rules.clone() };
+    rules.insecure = s.rules.insecure;
     Ok((url, rustium_net::decode_css(&r.body, "text/plain; charset=utf-8", None), rules))
 }
 

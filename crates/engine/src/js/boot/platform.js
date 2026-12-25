@@ -432,7 +432,7 @@ class Scheduler {
         run() {
           const before = current;
           current = t;
-          try { resolve(callback()); } catch (e) { reject(e); }
+          try { resolve(T.timedCall('SchedulerPostTaskCallback', callback, undefined)); } catch (e) { reject(e); }
           drop();
           Promise.resolve().then(() => {}).then(() => { if (current === t) current = before; });
         },
@@ -564,9 +564,10 @@ class StorageManager {
   async estimate() {
     if (origin() === 'null') throw new TypeError("Failed to execute 'estimate' on 'StorageManager': The operation is not supported in this context.");
     const [free, ...used] = N.storageUse(), usageDetails = {};
-    ['indexedDB', 'caches', 'serviceWorkerRegistrations'].forEach((n, i) => { if (used[i]) usageDetails[n] = used[i]; });
+    ['indexedDB', 'caches', 'serviceWorkerRegistrations', 'fileSystem'].forEach((n, i) => { if (used[i]) usageDetails[n] = used[i]; });
     return { quota: Math.floor(free * 0.6), usage: used.reduce((a, b) => a + b, 0), usageDetails };
   }
+  async getDirectory() { if (!(this instanceof StorageManager)) throw new TypeError('Illegal invocation'); return T.filesPart().getDirectory(); }
   async persisted() { if (origin() === 'null') throw new TypeError("Failed to execute 'persisted' on 'StorageManager': The operation is not supported in this context."); return false; }
 }
 if (isPage) T.extend(StorageManager.prototype, { async persist() { if (origin() === 'null') throw new TypeError("Failed to execute 'persist' on 'StorageManager': The operation is not supported in this context."); return false; } });

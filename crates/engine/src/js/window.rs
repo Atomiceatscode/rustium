@@ -82,6 +82,9 @@ impl Timers {
         out.extend(self.frames.iter().chain(&self.idle).map(|f| f.1));
         out.extend(self.waits.iter().map(|w| Value::Obj(w.2)));
     }
+    pub fn has_frames(&self) -> bool {
+        !self.frames.is_empty()
+    }
     /// Notes that the page has got to a stage.
     pub fn reach(&mut self, stage: usize) {
         self.stages[stage] = self.now();
@@ -110,7 +113,8 @@ pub(crate) fn next_wake(core: &Core) -> Option<Instant> {
     let refits = core.refitted && !core.choosing.is_empty();
     let frame = (refits || !t.frames.is_empty() || (t.watching && t.seen != core.generation)).then_some(t.last_frame + FRAME);
     let glide = core.is_moving().then_some(core.motion.now + FRAME);
-    let frame = [frame, glide, super::motion::wake(core)].into_iter().flatten().reduce(f64::min);
+    let vitals = super::vitals::wake(core).map(|w| w.max(t.last_frame + FRAME));
+    let frame = [frame, glide, vitals, super::motion::wake(core)].into_iter().flatten().reduce(f64::min);
     let timer = t.list.iter().map(|t| t.due).reduce(f64::min);
     let due = match (frame, timer) {
         (Some(a), Some(b)) => a.min(b),
@@ -148,14 +152,16 @@ pub(super) fn tick_until(vm: &mut Vm, end: Option<Instant>) {
     let begin = Instant::now();
     let budget = Duration::from_millis(12);
     enter(vm);
-    script::advance(vm);
+    super::vitals::timed(vm, script::advance);
     if core(vm).has_storage_news() {
         storage_news(vm);
     }
     while let Some(t) = core(vm).tasks.pop_front() {
         enter(vm);
-        run_task(vm, t);
-        script::advance(vm);
+        super::vitals::timed(vm, |vm| {
+            run_task(vm, t);
+            script::advance(vm);
+        });
         if begin.elapsed() > budget {
             break;
         }
@@ -170,8 +176,10 @@ pub(super) fn tick_until(vm: &mut Vm, end: Option<Instant>) {
         });
         let Some(i) = next.map(|t| t.0) else { break };
         enter(vm);
-        run_timer(vm, i);
-        script::advance(vm);
+        super::vitals::timed(vm, |vm| {
+            run_timer(vm, i);
+            script::advance(vm);
+        });
         if begin.elapsed() > budget {
             break;
         }
@@ -185,9 +193,12 @@ pub(super) fn tick_until(vm: &mut Vm, end: Option<Instant>) {
     if time - js(vm).timers.last_frame >= FRAME - 1.0 {
         crate::interact::autofocus(vm);
         core(vm).step_animations(time);
-        frame(vm, time);
+        super::vitals::timed_frame(vm, |vm| frame(vm, time));
         core(vm).show_contexts();
         crate::interact::settle_focus(vm);
+        if core(vm).worker.is_none() {
+            super::vitals::after_frame(vm);
+        }
     }
     if js(vm).showing && std::mem::take(&mut js(vm).drawn) {
         if let Err(e) = hosted(vm, "showCanvases", &[]) {
@@ -204,9 +215,12 @@ pub(super) fn tick_until(vm: &mut Vm, end: Option<Instant>) {
             };
             let mark = vm.mark();
             vm.keep(d);
-            callback(vm, f, Value::Undefined, &[d]);
+            super::vitals::timed(vm, |vm| super::vitals::ran(vm, f, "user-callback", |_| "IdleRequestCallback".into(), |vm| callback(vm, f, Value::Undefined, &[d])));
             vm.release(mark);
         }
+    }
+    if core(vm).worker.is_none() {
+        super::vitals::end_frame(vm);
     }
 }
 
@@ -284,7 +298,7 @@ fn run_timer(vm: &mut Vm, i: usize) {
     let mark = vm.mark();
     let time = now(vm);
     let t = &mut js(vm).timers.list[i];
-    let (f, args, depth) = (t.callback, t.args.clone(), t.depth);
+    let (f, args, depth, repeats) = (t.callback, t.args.clone(), t.depth, t.every.is_some());
     match t.every {
         Some(every) => {
             t.depth = t.depth.saturating_add(1);
@@ -296,15 +310,18 @@ fn run_timer(vm: &mut Vm, i: usize) {
     args.iter().for_each(|&a| vm.keep(a));
     js(vm).timers.depth = depth;
     let this = Value::Obj(vm.global_this);
+    let who = if repeats { "TimerHandler:setInterval" } else { "TimerHandler:setTimeout" };
     if vm.is_callable(f) {
-        callback(vm, f, this, &args);
+        super::vitals::ran(vm, f, "user-callback", |_| who.into(), |vm| callback(vm, f, this, &args));
     } else {
         let code = vm.text(f).to_string();
         let url = core(vm).url.to_string();
-        if let Err(e) = vm.run_script(&code, &url) {
-            report(vm, e);
-        }
-        checkpoint(vm);
+        super::vitals::ran(vm, Value::Undefined, "user-callback", |_| who.into(), |vm| {
+            if let Err(e) = vm.run_script(&code, &url) {
+                report(vm, e);
+            }
+            checkpoint(vm);
+        });
     }
     js(vm).timers.depth = 0;
     vm.release(mark);
@@ -330,6 +347,7 @@ fn frame(vm: &mut Vm, time: f64) {
     if is_idle && core(vm).placed.is_empty() && !core(vm).has_skipping() && !core(vm).refitted && core(vm).choosing.is_empty() && core(vm).holders.is_empty() {
         return;
     }
+    super::vitals::rendering(vm, false);
     let t = &mut js(vm).timers;
     t.last_frame = time;
     // The browser's own come first, and may ask for more in this frame.
@@ -355,9 +373,10 @@ fn frame(vm: &mut Vm, time: f64) {
             continue;
         }
         enter(vm);
-        callback(vm, f, Value::Undefined, &[Value::Num(time)]);
+        super::vitals::ran(vm, f, "user-callback", |_| "FrameRequestCallback".into(), |vm| callback(vm, f, Value::Undefined, &[Value::Num(time)]));
     }
     vm.release(mark);
+    super::vitals::rendering(vm, true);
     // What a frame shows is what boxes with fallbacks stay with.
     super::frames::refit(vm);
     core(vm).update();

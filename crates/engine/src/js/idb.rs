@@ -73,7 +73,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
     const NATIVES: &[M] = &[
         // Asks to open or delete: name, version, whether to delete.
         M::Fn("idbOpen", 3, |vm, _, args| {
-            let (owner, origin) = (address(vm), core(vm).origin.clone());
+            let (owner, origin) = (address(vm), files::storage(vm));
             let name = key(vm, arg(args, 0));
             let version = match arg(args, 1) {
                 Value::Num(n) => Some(n),
@@ -124,7 +124,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         }),
         M::Fn("idbList", 0, |vm, _, _| {
             let mut out = Vec::new();
-            let origin = core(vm).origin.clone();
+            let origin = files::storage(vm);
             for (name, version) in idb::list(&origin) {
                 let n = new_key(vm, name);
                 vm.keep(n);
@@ -164,6 +164,11 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 entries.push((index, key(vm, pair[1])));
             }
             let only_new = vm.truthy(arg(args, 5));
+            // Null if there is no room for it.
+            let size = value.iter().map(|i| if let Item::Bytes(b) = i { b.len() } else { 8 }).sum();
+            if idb::storage_of(tx).is_some_and(|k| k.contains('\n') && crate::files::is_full(&k, size)) {
+                return Ok(Value::Null);
+            }
             Ok(Value::Bool(idb::put(tx, store, at, value, entries, only_new)))
         }),
         M::Fn("idbRemove", 6, |vm, _, args| {

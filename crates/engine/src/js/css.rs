@@ -776,6 +776,17 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             core(vm).set_flags(n, mask, bits);
             Ok(Value::Undefined)
         }),
+        // The name of the first file of an input and what is shown for them.
+        M::Fn("setFiles", 2, |vm, _, args| {
+            let (n, s) = (node_arg(vm, args, 0)?, text(vm, args, 1)?);
+            crate::forms::set_value(&mut core(vm).doc, n, &s);
+            core(vm).mark(crate::core::Dirty::Layout);
+            Ok(Value::Undefined)
+        }),
+        M::Fn("hasFiles", 1, |vm, _, args| {
+            let n = node_arg(vm, args, 0)?;
+            Ok(Value::Bool(core(vm).doc.element(n).is_some_and(|e| !html::chosen_files(e).is_empty())))
+        }),
         M::Fn("customStates", 2, |vm, _, args| {
             let n = node_arg(vm, args, 0)?;
             let mut l = Vec::new();

@@ -1020,24 +1020,71 @@ fn fetch_file(url: &Url) -> Result<Response, Error> {
     if std::fs::metadata(&path)?.is_dir() {
         return directory_listing(url, &path);
     }
-    let mime = match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
-        "html" | "htm" => "text/html",
-        "xhtml" | "xht" => "application/xhtml+xml",
-        "css" => "text/css",
-        "js" | "mjs" => "text/javascript",
-        "json" => "application/json",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "bmp" => "image/bmp",
-        "ico" => "image/x-icon",
-        "svg" => "image/svg+xml",
-        "xml" => "text/xml",
-        "txt" | "md" | "rs" | "toml" | "log" => "text/plain;charset=utf-8",
-        _ => "",
+    let mime = match mime_of_name(&path.to_string_lossy()) {
+        "text/plain" | "text/markdown" | "text/csv" => "text/plain;charset=utf-8",
+        m => m,
     };
     Ok(Response::local(url, mime, std::fs::read(path)?))
+}
+/// Endings of names and the kinds of files that they are for. The first of a
+/// kind is the usual one.
+pub const MIMES: &[(&str, &str)] = &[
+    ("html", "text/html"),
+    ("htm", "text/html"),
+    ("xhtml", "application/xhtml+xml"),
+    ("xht", "application/xhtml+xml"),
+    ("css", "text/css"),
+    ("js", "text/javascript"),
+    ("mjs", "text/javascript"),
+    ("json", "application/json"),
+    ("png", "image/png"),
+    ("jpg", "image/jpeg"),
+    ("jpeg", "image/jpeg"),
+    ("gif", "image/gif"),
+    ("webp", "image/webp"),
+    ("bmp", "image/bmp"),
+    ("ico", "image/x-icon"),
+    ("svg", "image/svg+xml"),
+    ("xml", "text/xml"),
+    ("txt", "text/plain"),
+    ("rs", "text/plain"),
+    ("toml", "text/plain"),
+    ("log", "text/plain"),
+    ("text", "text/plain"),
+    ("md", "text/markdown"),
+    ("csv", "text/csv"),
+    ("pdf", "application/pdf"),
+    ("zip", "application/zip"),
+    ("gz", "application/gzip"),
+    ("wasm", "application/wasm"),
+    ("avif", "image/avif"),
+    ("tif", "image/tiff"),
+    ("tiff", "image/tiff"),
+    ("mp3", "audio/mpeg"),
+    ("wav", "audio/wav"),
+    ("ogg", "audio/ogg"),
+    ("oga", "audio/ogg"),
+    ("opus", "audio/ogg"),
+    ("flac", "audio/flac"),
+    ("m4a", "audio/x-m4a"),
+    ("mp4", "video/mp4"),
+    ("m4v", "video/mp4"),
+    ("webm", "video/webm"),
+    ("mov", "video/quicktime"),
+    ("ttf", "font/ttf"),
+    ("otf", "font/otf"),
+    ("woff", "font/woff"),
+    ("woff2", "font/woff2"),
+    ("doc", "application/msword"),
+    ("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+    ("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    ("pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+    ("exe", "application/x-msdownload"),
+];
+/// What kind of file a name is for, or nothing.
+pub fn mime_of_name(name: &str) -> &'static str {
+    let Some((_, end)) = name.rsplit_once('.') else { return "" };
+    MIMES.iter().find(|m| m.0.eq_ignore_ascii_case(end)).map_or("", |m| m.1)
 }
 
 /// Converts a `file:` URL to a path.

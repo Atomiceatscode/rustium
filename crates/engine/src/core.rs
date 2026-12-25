@@ -241,6 +241,8 @@ impl Action {
 pub(crate) struct ImageState {
     /// `Some(false)` is a failure.
     pub loaded: Option<bool>,
+    /// When it was there.
+    pub when: Option<std::time::Instant>,
     /// Elements that want to know when it is there.
     pub waiting: Vec<NodeId>,
     pub cors: Cors,
@@ -252,6 +254,14 @@ pub(crate) struct ImageState {
 pub(crate) enum Preload {
     Pending(Vec<Kind>),
     Done(Result<Response, String>),
+}
+
+thread_local! {
+    static TIMES: Cell<(f64, f64)> = const { Cell::new((0.0, 0.0)) };
+}
+/// How many milliseconds styling and layout have taken so far.
+pub(crate) fn times() -> (f64, f64) {
+    TIMES.get()
 }
 
 /// Something to do once no script is running.
@@ -426,6 +436,7 @@ pub struct Core {
     pub(crate) device: crate::js::device::Device,
     pub(crate) locks: crate::js::locks::Mine,
     /// Names of cookies that have changed.
+    pub(crate) files: crate::files::Mine,
     pub(crate) cookie_news: std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>,
     /// Some canvas was drawn on since the last frame.
     pub(crate) canvas_changed: bool,
@@ -555,13 +566,16 @@ pub struct Core {
 impl Core {
     /// Whether nobody on the way could have changed the page.
     pub(crate) fn is_secure(&self) -> bool {
-        let own = Url::parse(&self.origin).ok();
+        let (own, inner) = (Url::parse(&self.origin).ok(), Url::parse(&self.url.pathname()).ok());
         let u = match self.url.scheme.as_str() {
             "about" => self.fallback_base.as_ref().or(own.as_ref()),
-            "blob" => own.as_ref(),
+            "blob" => own.as_ref().or(inner.as_ref()),
             _ => None,
         };
-        self.url.scheme != "data" && rustium_net::is_trustworthy(u.unwrap_or(&self.url))
+        if self.rules.insecure || self.url.scheme == "data" {
+            return !self.rules.insecure && self.worker.is_some();
+        }
+        rustium_net::is_trustworthy(u.unwrap_or(&self.url))
     }
     /// The address whose cookies the page has.
     pub(crate) fn cookie_url(&self) -> &Url {
@@ -650,6 +664,7 @@ impl Core {
             capture: Default::default(),
             device: Default::default(),
             locks: Default::default(),
+            files: Default::default(),
             cookie_news: Default::default(),
             canvas_changed: false,
             preloads: HashMap::new(),
@@ -1165,11 +1180,13 @@ impl Core {
     fn image_done(&mut self, key: &str, ok: bool) {
         let Some(i) = self.images.get_mut(key) else { return };
         i.loaded = Some(ok);
+        i.when = Some(std::time::Instant::now());
         for n in std::mem::take(&mut i.waiting) {
             self.image_came(n, key, ok);
         }
     }
     pub(crate) fn image_event(&mut self, n: NodeId, ok: bool) {
+        self.js.vitals.came.insert(n, std::time::Instant::now());
         // An object shows its contents instead.
         if !ok && (self.doc.is_html(n, "object") || self.doc.is_html(n, "embed")) {
             if let Some(e) = self.doc.element_mut(n) {
@@ -1450,6 +1467,7 @@ impl Core {
                     _ => None,
                 };
                 self.web_fonts.receive(&url, data);
+                self.js.vitals.refonted = true;
                 self.mark(if self.font_units { Dirty::Style } else { Dirty::Layout });
             }
             _ => {}
@@ -1547,6 +1565,7 @@ impl Core {
         self.js.workers.clear();
         self.js.ports = Default::default();
         self.locks = Default::default();
+        self.files = Default::default();
         self.cookie_news = Default::default();
         self.device = Default::default();
         self.js.blobs = Default::default();
@@ -1737,8 +1756,10 @@ impl Core {
         if self.dirty == Dirty::Clean {
             return;
         }
+        let begin = std::time::Instant::now();
         self.restyle();
         self.collect_fonts(false);
+        let styled = begin.elapsed().as_secs_f64() * 1000.0;
         let env = self.env.clone();
         let mut fonts = env.fonts.borrow_mut();
         self.web_fonts.install(&mut fonts);
@@ -1793,6 +1814,8 @@ impl Core {
         self.snap_again();
         self.note_skipping();
         self.show_new();
+        let all = begin.elapsed().as_secs_f64() * 1000.0;
+        TIMES.set((TIMES.get().0 + styled, TIMES.get().1 + all - styled));
     }
 
     /// What is in a box may have got smaller since it was scrolled.

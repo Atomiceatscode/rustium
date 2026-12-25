@@ -4,6 +4,7 @@
 //! programs.
 
 use crate::is_silent;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -189,4 +190,39 @@ pub fn set_clip(c: Clip) -> bool {
         return true;
     }
     system::set_clip(&c).is_some()
+}
+
+/// What the user is asked to pick.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pick {
+    File,
+    Files,
+    Folder,
+    /// A file to write to, which need not be there.
+    Save,
+}
+#[derive(Clone, Debug)]
+pub struct Choice {
+    pub what: Pick,
+    /// Names of kinds of files with the endings that they have, like `.txt`.
+    pub kinds: Vec<(String, Vec<String>)>,
+    /// Whether files of other kinds may be picked as well.
+    pub all: bool,
+    /// The name that is proposed.
+    pub name: String,
+    pub start: Option<PathBuf>,
+}
+static PICKED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// Has the next question about files answered with these.
+pub fn pretend_picked(l: Vec<PathBuf>) {
+    *PICKED.lock().unwrap_or_else(|e| e.into_inner()) = l;
+}
+/// Lets the user pick files. Blocks. Gives nothing if they would rather not.
+pub fn pick(c: &Choice) -> Vec<PathBuf> {
+    let l = std::mem::take(&mut *PICKED.lock().unwrap_or_else(|e| e.into_inner()));
+    if !l.is_empty() || is_silent() { l } else { system::pick(c).unwrap_or_default() }
+}
+/// Lets the user pick a colour. Blocks.
+pub fn colour(now: [u8; 3]) -> Option<[u8; 3]> {
+    if is_silent() { None } else { system::colour(now) }
 }

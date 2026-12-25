@@ -289,8 +289,10 @@ impl Page {
                 js::fire_simple(vm, js::Target::Window, kind, false, false);
             }
         });
-        for kind in ["pagehide", "unload"] {
-            js::fire_simple(vm, js::Target::Window, kind, false, false);
+        for kind in ["pagehide", "visibilitychange", "unload"] {
+            let target = if kind == "visibilitychange" { js::Target::Node(js::core(vm).doc.page) } else { js::Target::Window };
+            js::js(vm).scripts.hidden |= kind == "visibilitychange";
+            js::fire_simple(vm, target, kind, kind == "visibilitychange", false);
             js::checkpoint(vm);
         }
     }
@@ -299,6 +301,9 @@ impl Page {
 
     /// Moves the pointer. Gives the cursor and the address of a link.
     pub fn mouse_move(&mut self, x: f32, y: f32, keys: Modifiers) -> (Cursor, Option<String>) {
+        js::vitals::at_input(|| self.mouse_moved(x, y, keys))
+    }
+    fn mouse_moved(&mut self, x: f32, y: f32, keys: Modifiers) -> (Cursor, Option<String>) {
         self.update();
         let held = if let Some(vm) = self.framed() {
             let (ctx, x, y) = js::frames::pressed_at(vm, x, y);
@@ -322,13 +327,13 @@ impl Page {
             }
             return js::frames::enter_context(vm, ctx, |vm| {
                 let r = js::core(vm).hover(ix, iy);
-                interact::mouse_move(vm, Some((ix, iy)), keys);
+                js::vitals::timed(vm, |vm| interact::mouse_move(vm, Some((ix, iy)), keys));
                 r
             });
         }
         let r = self.hover(x, y);
         if let Some(vm) = self.vm() {
-            interact::mouse_move(vm, Some((x, y)), keys);
+            js::vitals::timed(vm, |vm| interact::mouse_move(vm, Some((x, y)), keys));
         }
         r
     }
@@ -347,7 +352,7 @@ impl Page {
             js::frames::activate(vm, ctx);
             js::frames::enter_context(vm, ctx, |vm| {
                 if button != 0 || !js::core(vm).grab_bar(x, y) {
-                    interact::mouse_down(vm, x, y, button, keys);
+                    js::vitals::at_input(|| js::vitals::timed(vm, |vm| interact::mouse_down(vm, x, y, button, keys)));
                 }
             });
             js::frames::carry_out(vm);
@@ -361,7 +366,7 @@ impl Page {
             let (ctx, x, y) = js::frames::pressed_at(vm, x, y);
             js::frames::enter_context(vm, ctx, |vm| {
                 if js::core(vm).grabbed.take().is_none() {
-                    interact::mouse_up(vm, x, y, button, keys);
+                    js::vitals::at_input(|| js::vitals::timed(vm, |vm| interact::mouse_up(vm, x, y, button, keys)));
                 }
             });
             js::frames::carry_out(vm);
@@ -400,10 +405,10 @@ impl Page {
                 js::frames::activate(vm, ctx);
             }
         }
-        self.at_focus(|vm| interact::key_down(vm, k, keys)).unwrap_or(false)
+        js::vitals::at_input(|| self.at_focus(|vm| js::vitals::timed(vm, |vm| interact::key_down(vm, k, keys))).unwrap_or(false))
     }
     pub fn key_up(&mut self, k: &Key, keys: Modifiers) {
-        self.at_focus(|vm| interact::key_up(vm, k, keys));
+        js::vitals::at_input(|| self.at_focus(|vm| js::vitals::timed(vm, |vm| interact::key_up(vm, k, keys))));
     }
     pub fn paste(&mut self, text: &str) {
         self.at_focus(|vm| interact::type_text(vm, text, "insertFromPaste"));
@@ -481,6 +486,13 @@ impl Page {
 /// Handles a reply for the current realm.
 pub(crate) fn deliver(vm: &mut Vm, reply: Reply) {
     js::js(vm).scripts.hurry = true;
+    if js::core(vm).worker.is_some() {
+        hand_over(vm, reply);
+    } else {
+        js::vitals::timed(vm, |vm| hand_over(vm, reply));
+    }
+}
+fn hand_over(vm: &mut Vm, reply: Reply) {
     match reply.kind {
         Kind::Fetch(id) => js::fetched(vm, id, reply.result),
         Kind::Socket(id) => js::socket_event(vm, id, reply.result),

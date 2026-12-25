@@ -566,7 +566,7 @@ impl Builder<'_> {
             self.leave(depth);
             return;
         }
-        if let Some(r) = replaced(n, e) {
+        if let Some(r) = shown_instead(e, &style).or_else(|| replaced(n, e)) {
             if matches!(r, Replaced::Svg { .. }) {
                 let mut kids = Vec::new();
                 self.foreign_objects(n, &mut kids, depth + 1);
@@ -1485,7 +1485,16 @@ impl Builder<'_> {
             self.text("Choose File", &b, None, &mut label);
             self.finish(b, None, label, None, out);
         }
-        self.text("No file chosen", style, None, out);
+        let shown = self.doc.element(n).and_then(|e| e.state.value.as_deref()).and_then(|v| v.split_once('\n')).map_or("No file chosen", |v| v.1);
+        self.text(shown, style, None, out);
+    }
+}
+
+/// The image that `content` puts in the place of an element.
+fn shown_instead(e: &Element, s: &ComputedStyle) -> Option<Replaced> {
+    match s.content.as_deref()? {
+        [ContentItem::Url(u)] if e.ns == Namespace::Html && e.name != "html" => Some(Replaced::Image { url: u.clone(), alt: e.attr("alt").unwrap_or("").into() }),
+        _ => None,
     }
 }
 

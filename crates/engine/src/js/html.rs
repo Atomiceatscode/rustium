@@ -389,6 +389,10 @@ fn valid_date(ty: &str, v: &str) -> bool {
     }
 }
 
+/// The name of the first file of an input, and in the next line what is shown.
+pub(crate) fn chosen_files(e: &rustium_dom::Element) -> &str {
+    e.state.value.as_deref().unwrap_or("")
+}
 /// The `value` of a form control as scripts see it.
 pub(crate) fn control_value(core: &Core, n: NodeId) -> String {
     let Some(e) = core.doc.element(n) else { return String::new() };
@@ -399,7 +403,7 @@ pub(crate) fn control_value(core: &Core, n: NodeId) -> String {
                 Mode::Value => sanitize(e, &ty, &core.doc.control_value(n)),
                 Mode::Default => e.attr("value").unwrap_or("").to_string(),
                 Mode::On => e.attr("value").unwrap_or("on").to_string(),
-                Mode::File => String::new(),
+                Mode::File => chosen_files(e).split_once('\n').map_or(String::new(), |(name, _)| format!("C:\\fakepath\\{name}")),
             }
         }
         "textarea" => core.doc.control_value(n).replace("\r\n", "\n").replace('\r', "\n"),
@@ -431,7 +435,7 @@ fn put_value(vm: &mut Vm, n: NodeId, v: String) -> Res<()> {
                     let v = sanitize(e, &ty, &v);
                     change_value(core_, n, &v);
                 }
-                Mode::File if v.is_empty() => {}
+                Mode::File if v.is_empty() => forms::set_value(&mut core_.doc, n, ""),
                 Mode::File => {
                     return Err(failed(vm, "InvalidStateError", "This input element accepts a filename, which may only be programmatically set to the empty string."));
                 }

@@ -102,7 +102,7 @@ register('workerScope', (which, module, name) => {
   const location = new WorkerLocation(SECRET);
 
   class WorkerNavigator { constructor(key = 0) { secret(key); } }
-  for (const n of ['permissions', 'hardwareConcurrency', 'appCodeName', 'appName', 'appVersion', 'platform', 'product', 'userAgent', 'language', 'languages', 'onLine', 'connection', 'deviceMemory', 'userAgentData', 'locks', 'storage', 'mediaCapabilities'])
+  for (const n of ['permissions', 'hardwareConcurrency', 'appCodeName', 'appName', 'appVersion', 'platform', 'product', 'userAgent', 'language', 'languages', 'onLine', 'connection', 'deviceMemory', 'userAgentData', 'locks', 'storage', 'storageBuckets', 'mediaCapabilities'])
     if (n in navigator) Object.defineProperty(WorkerNavigator.prototype, n, { get: { [`get ${n}`]() { return navigator[n]; } }[`get ${n}`], enumerable: true, configurable: true });
   const own = new WorkerNavigator(SECRET);
 

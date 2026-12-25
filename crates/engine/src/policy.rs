@@ -26,6 +26,8 @@ pub(crate) struct Rules {
     /// The `Refresh` header.
     pub refresh: Option<String>,
     pub features: crate::features::Features,
+    /// Whether it is within or belongs to something that is not secure.
+    pub insecure: bool,
 }
 
 impl Rules {

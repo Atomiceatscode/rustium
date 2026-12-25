@@ -90,6 +90,23 @@ pub(crate) fn put(id: u64, new: Vec<Entry>) {
         l.push(e);
     }
 }
+/// About how many bytes the caches of an origin take.
+pub(crate) fn used(origin: &str) -> usize {
+    fn item(i: &Item) -> usize {
+        match i {
+            Item::Latin(s) => s.len(),
+            Item::Text(s) => s.len() * 2,
+            Item::Bytes(b) => b.len(),
+            _ => 8,
+        }
+    }
+    let a = all();
+    let l = a.names.get(origin).into_iter().flatten().filter_map(|c| Some((&c.0, a.caches.get(&c.1)?)));
+    l.map(|(n, l)| 256 + n.len() + l.iter().flat_map(|e| e.request.iter().chain(&e.response)).map(item).sum::<usize>()).sum()
+}
+pub(crate) fn clear(origin: &str) {
+    all().names.remove(origin);
+}
 /// The responses or requests that match, or all of them.
 pub(crate) fn find(id: u64, q: Option<&Query>, requests: bool, first: bool) -> Vec<Vec<Item>> {
     let a = all();

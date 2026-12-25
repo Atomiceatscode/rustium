@@ -334,7 +334,7 @@ impl Core {
         }
         let same = |k: &str, i: &crate::core::ImageState| i.loaded == Some(true) && i.cors == cors && address(k) == address(key);
         let Some((other, i)) = self.images.iter().find(|(k, i)| same(k, i)) else { return };
-        let new = crate::core::ImageState { cors, clean: i.clean, loaded: Some(true), ..Default::default() };
+        let new = crate::core::ImageState { cors, clean: i.clean, loaded: Some(true), when: i.when, ..Default::default() };
         let Some(b) = self.res.images.get(other) else { return };
         let mut b = (**b).clone();
         b.set_density(density(other), density(key));

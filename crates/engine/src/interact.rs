@@ -83,6 +83,7 @@ impl Core {
 
     /// Scrolls what is under the pointer, or the page if that cannot move.
     pub fn scroll_by(&mut self, x: f32, y: f32, mut dx: f32, mut dy: f32) {
+        js::vitals::scrolled(self);
         for (n, r) in self.hit(x, y).scrollers.into_iter().rev() {
             let s = self.scroll.elements.entry(n).or_default();
             let old = *s;
@@ -303,8 +304,14 @@ struct Mouse {
     related: Option<NodeId>,
 }
 
+/// Counts an event that nobody listens for.
+fn unheard(vm: &mut Vm, kind: &str, n: NodeId, cancelable: bool, key: Option<&str>) {
+    let time = js::vitals::event_time(vm);
+    js::vitals::heard(vm, kind, Target::Node(n), time, time, cancelable, key);
+}
 fn mouse_event(vm: &mut Vm, class: u32, kind: &str, n: NodeId, m: &Mouse, bubbles: bool) -> bool {
     if !is_listened(vm, kind) {
+        unheard(vm, kind, n, bubbles, None);
         return true;
     }
     let mark = vm.mark();
@@ -632,6 +639,10 @@ pub(crate) fn wheel(vm: &mut Vm, x: f32, y: f32, dx: f32, dy: f32, keys: Modifie
 
 /// Clicks an element for a script.
 pub(crate) fn click(vm: &mut Vm, n: NodeId) {
+    click_as(vm, n, false);
+}
+/// Clicks an element because of what the user did elsewhere.
+fn click_as(vm: &mut Vm, n: NodeId, trusted: bool) {
     if is_control(core(vm), n) && is_disabled(&core(vm).doc, n) {
         return;
     }
@@ -639,7 +650,7 @@ pub(crate) fn click(vm: &mut Vm, n: NodeId) {
     let m = Mouse { button: 0, detail: 0, keys: Modifiers::default(), related: None };
     let e = new_mouse_event(vm, c::POINTER_EVENT, "click", &m, true, &[]);
     if let Some(d) = js::host_object(vm, Value::Obj(e)).and_then(|h| h.get::<js::EventData>()) {
-        d.trusted.set(false);
+        d.trusted.set(trusted);
     }
     click_with(vm, n, e);
     vm.release(mark);
@@ -778,7 +789,8 @@ fn activate(vm: &mut Vm, n: NodeId, clicked: NodeId, new_tab: bool, links_only: 
             if js::is_focusable(core_, control) {
                 focus_element(vm, control, false);
             }
-            click(vm, control);
+            let by_user = core(vm).frames.reason.user;
+            click_as(vm, control, by_user);
         }
         name => {
             let ty = if name == "button" { forms::button_type(doc, n).to_string() } else { forms::input_type(doc, n) };
@@ -786,6 +798,12 @@ fn activate(vm: &mut Vm, n: NodeId, clicked: NodeId, new_tab: bool, links_only: 
             let is_submit = matches!(ty.as_str(), "submit" | "image");
             if name == "input" && matches!(ty.as_str(), "color" | "file" | "date" | "month" | "week" | "time" | "datetime-local") {
                 js::frames::use_activation(vm);
+                if matches!(ty.as_str(), "color" | "file") {
+                    let e = wrap(vm, n);
+                    if let Err(e) = js::hosted(vm, "pickFor", &[e]) {
+                        js::report(vm, e);
+                    }
+                }
             }
             match form {
                 Some(f) if is_submit => submit_form(vm, f, Some(n)),
@@ -1439,11 +1457,12 @@ fn key_code(k: &Key) -> u32 {
 }
 
 fn key_event(vm: &mut Vm, kind: &str, k: &Key, m: Modifiers) -> bool {
-    if !is_listened(vm, kind) {
-        return true;
-    }
     let core_ = core(vm);
     let Some(n) = core_.focused.or_else(|| core_.doc.find_html("body")).or(core_.doc.document_element()) else { return true };
+    if !is_listened(vm, kind) {
+        unheard(vm, kind, n, true, Some(&k.code));
+        return true;
+    }
     let mark = vm.mark();
     let char_code = if kind == "keypress" { k.text.as_ref().and_then(|t| t.chars().next()).map_or(0, |c| c as u32) } else { 0 };
     let number = if kind == "keypress" { char_code } else { key_code(k) };
@@ -1545,8 +1564,8 @@ pub(crate) fn key_down(vm: &mut Vm, k: &Key, m: Modifiers) -> bool {
     let is_button = doc.is_html(n, "button") || doc.is_html(n, "summary") || (doc.is_html(n, "input") && !is_box);
     match k.key.as_str() {
         "Enter" if is_box => implicit_submit(vm, n),
-        "Enter" if has_activation(core_, n) => click(vm, n),
-        " " if is_box || is_button => click(vm, n),
+        "Enter" if has_activation(core_, n) => click_as(vm, n, true),
+        " " if is_box || is_button => click_as(vm, n, true),
         "Escape" => {
             set_focus(vm, None);
             return false;
@@ -1582,7 +1601,7 @@ fn implicit_submit(vm: &mut Vm, n: NodeId) {
     let button = doc.descendants(doc.root(form)).find(|&b| submits(b) && forms::form_of(doc, b) == Some(form));
     match button {
         Some(b) if is_disabled(doc, b) => {}
-        Some(b) => click(vm, b),
+        Some(b) => click_as(vm, b, true),
         None => {
             // Several fields need a button.
             let fields = js::html::form_elements(core(vm), form).into_iter().filter(|&f| {

@@ -6,7 +6,7 @@ use windows::core::{w, HSTRING, PCWSTR};
 use windows::Devices::Geolocation::{GeolocationAccessStatus, Geolocator, PositionAccuracy};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Media::Speech::*;
-use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Power::*;
@@ -393,4 +393,98 @@ pub fn set_clip(c: &Clip) -> Option<()> {
         }
     }
     Some(())
+}
+
+/// The window of ours that a question belongs to.
+fn our_window() -> Option<HWND> {
+    // SAFETY: plain calls.
+    unsafe {
+        let w = GetForegroundWindow();
+        let mut process = 0;
+        GetWindowThreadProcessId(w, Some(&mut process));
+        (process == std::process::id()).then_some(w)
+    }
+}
+pub fn pick(c: &Choice) -> Option<Vec<PathBuf>> {
+    // Such windows need a thread with rules of its own.
+    let c = c.clone();
+    std::thread::spawn(move || {
+        // SAFETY: the call is paired with its opposite once all is let go of.
+        let inited = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+        let r = pick_here(&c).ok();
+        if inited {
+            // SAFETY: see above.
+            unsafe { CoUninitialize() };
+        }
+        r
+    })
+    .join()
+    .ok()?
+}
+fn pick_here(c: &Choice) -> windows::core::Result<Vec<PathBuf>> {
+    let kinds: Vec<(HSTRING, HSTRING)> = c
+        .kinds
+        .iter()
+        .map(|(name, ends)| {
+            let l: Vec<String> = ends.iter().map(|e| format!("*{e}")).collect();
+            (HSTRING::from(if name.is_empty() { l.join(", ") } else { name.clone() }), HSTRING::from(l.join(";")))
+        })
+        .chain((c.all || c.kinds.is_empty()).then(|| ("All files".into(), "*.*".into())))
+        .collect();
+    let specs: Vec<Common::COMDLG_FILTERSPEC> = kinds.iter().map(|k| Common::COMDLG_FILTERSPEC { pszName: PCWSTR(k.0.as_ptr()), pszSpec: PCWSTR(k.1.as_ptr()) }).collect();
+    // SAFETY: all texts live until the window is gone, and those that come
+    // from the system are given back.
+    unsafe {
+        let path = |i: &IShellItem| -> windows::core::Result<PathBuf> {
+            let s = i.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let p = PathBuf::from(s.to_string().unwrap_or_default());
+            CoTaskMemFree(Some(s.as_ptr() as _));
+            Ok(p)
+        };
+        let d: IFileDialog = CoCreateInstance(if c.what == Pick::Save { &FileSaveDialog } else { &FileOpenDialog }, None, CLSCTX_ALL)?;
+        let more = match c.what {
+            Pick::File => FOS_FILEMUSTEXIST,
+            Pick::Files => FOS_FILEMUSTEXIST | FOS_ALLOWMULTISELECT,
+            Pick::Folder => FOS_PICKFOLDERS,
+            Pick::Save => FOS_OVERWRITEPROMPT,
+        };
+        d.SetOptions(d.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | more)?;
+        if c.what != Pick::Folder {
+            d.SetFileTypes(&specs)?;
+        }
+        if c.what == Pick::Save {
+            if let Some(e) = c.kinds.first().and_then(|k| k.1.first()) {
+                d.SetDefaultExtension(&HSTRING::from(e.trim_start_matches('.')))?;
+            }
+        }
+        if !c.name.is_empty() {
+            d.SetFileName(&HSTRING::from(&c.name))?;
+        }
+        if let Some(s) = &c.start {
+            if let Ok(i) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(s.as_os_str()), None) {
+                d.SetFolder(&i)?;
+            }
+        }
+        d.Show(our_window())?;
+        if c.what != Pick::Files {
+            return Ok(vec![path(&d.GetResult()?)?]);
+        }
+        let l = windows::core::Interface::cast::<IFileOpenDialog>(&d)?.GetResults()?;
+        (0..l.GetCount()?).map(|i| path(&l.GetItemAt(i)?)).collect()
+    }
+}
+pub fn colour(now: [u8; 3]) -> Option<[u8; 3]> {
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW};
+    let mut own = [COLORREF(0xffffff); 16];
+    let mut c = CHOOSECOLORW {
+        lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
+        hwndOwner: our_window().unwrap_or_default(),
+        rgbResult: COLORREF(now[0] as u32 | (now[1] as u32) << 8 | (now[2] as u32) << 16),
+        lpCustColors: own.as_mut_ptr(),
+        Flags: CC_FULLOPEN | CC_RGBINIT,
+        ..Default::default()
+    };
+    // SAFETY: the structure and its colours live through the call.
+    unsafe { ChooseColorW(&mut c) }.as_bool().then(|| [0, 8, 16].map(|s| (c.rgbResult.0 >> s) as u8))
 }

@@ -107,22 +107,25 @@ const unpackResponse = (l) => madeOf(readResponse(l));
   }
   const allowed = () => { if (origin() === 'null') throw error('SecurityError', 'An attempt was made to break through the security policy of the user agent.'); };
   class CacheStorage {
-    constructor(key = 0) { secret(key); }
+    #bucket;
+    constructor(key = 0, bucket = 0) { secret(key); this.#bucket = bucket; }
+    #in(f) { return inBucket(this.#bucket, f); }
     async match(request, o = undefined) {
       need(arguments, 1, 'match', 'CacheStorage'); allowed();
       const opts = options(o, how('match', 'CacheStorage'), true), q = asRequest(request, 'match', 'CacheStorage');
-      for (const n of opts.cacheName !== undefined ? [opts.cacheName] : N.cacheNames()) {
-        const id = N.cacheOpen(n, false), l = id !== null && search(id, q, opts, false, true)[0];
+      for (const n of opts.cacheName !== undefined ? [opts.cacheName] : this.#in(() => N.cacheNames())) {
+        const id = this.#in(() => N.cacheOpen(n, false)), l = id !== null && search(id, q, opts, false, true)[0];
         if (l) return unpackResponse(l);
       }
     }
-    async has(name) { need(arguments, 1, 'has', 'CacheStorage'); allowed(); return N.cacheOpen(`${name}`, false) !== null; }
-    async open(name) { need(arguments, 1, 'open', 'CacheStorage'); allowed(); return new Cache(SECRET, N.cacheOpen(`${name}`, true)); }
-    async delete(name) { need(arguments, 1, 'delete', 'CacheStorage'); allowed(); return N.cacheDelete(`${name}`); }
-    async keys() { allowed(); return N.cacheNames(); }
+    async has(name) { need(arguments, 1, 'has', 'CacheStorage'); allowed(); name = `${name}`; return this.#in(() => N.cacheOpen(name, false)) !== null; }
+    async open(name) { need(arguments, 1, 'open', 'CacheStorage'); allowed(); name = `${name}`; return new Cache(SECRET, this.#in(() => N.cacheOpen(name, true))); }
+    async delete(name) { need(arguments, 1, 'delete', 'CacheStorage'); allowed(); name = `${name}`; return this.#in(() => N.cacheDelete(name)); }
+    async keys() { allowed(); return this.#in(() => N.cacheNames()); }
   }
   if (global.isSecureContext) {
     const storage = new CacheStorage(SECRET);
+    newCaches = (bucket) => new CacheStorage(SECRET, bucket);
     expose('Cache', Cache);
     expose('CacheStorage', CacheStorage);
     extend(global, { get caches() { return storage; } });

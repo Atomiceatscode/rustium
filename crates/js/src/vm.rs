@@ -746,6 +746,22 @@ impl Vm {
         Some((f.code.unit.source.url.clone(), line, column))
     }
 
+    /// Where a function was written: URL, its name, the offset, line and
+    /// column.
+    pub fn whereabouts(&mut self, f: Value) -> Option<(String, String, u32, u32, u32)> {
+        let mut f = f.as_obj()?;
+        while let Kind::Bound { target, .. } = self.heap[f].kind {
+            f = target;
+        }
+        let Kind::Closure(c) = &self.heap[f].kind else { return None };
+        let (source, at) = (c.unit.source.clone(), c.func.start);
+        if source.is_internal() {
+            return None;
+        }
+        let (line, column) = source.line_column(at);
+        Some((source.url.clone(), self.function_name(f).to_string(), at, line, column))
+    }
+
     /// The text of an error for people.
     pub fn error_text(&mut self, e: Value) -> String {
         if let Value::Obj(o) = e {

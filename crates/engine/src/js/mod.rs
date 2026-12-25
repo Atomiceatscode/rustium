@@ -4,6 +4,7 @@ pub mod classes;
 mod canvas;
 pub(crate) mod capture;
 pub(crate) mod device;
+pub(crate) mod vitals;
 pub(crate) mod locks;
 mod collection;
 mod crypto;
@@ -20,6 +21,7 @@ mod caches;
 mod audio;
 mod webgl;
 mod service;
+mod files;
 mod idb;
 mod media;
 pub(crate) mod motion;
@@ -109,6 +111,7 @@ pub(crate) struct Js {
     pub custom: custom::Registry,
     pub streams: markup::Streams,
     pub timers: Timers,
+    pub vitals: vitals::Vitals,
     pub scripts: script::Scripts,
     /// Event types that anyone has ever listened for.
     pub listened: std::collections::HashSet<Str>,
@@ -153,6 +156,10 @@ pub(crate) struct Js {
     pub name_key: Option<SymId>,
     /// Questions to the user and their answers.
     pub consents: HashMap<u32, std::sync::Arc<std::sync::Mutex<Option<bool>>>>,
+    /// The bucket that storage is looked for in now; 0 is the usual one.
+    pub bucket: u32,
+    picks: files::Answers<Vec<std::path::PathBuf>>,
+    colours: files::Answers<Option<[u8; 3]>>,
     /// How the last response to a script came about.
     pub timing: Option<(Box<rustium_net::Timing>, u16, String)>,
     pub message_key: Option<SymId>,
@@ -551,7 +558,7 @@ pub(crate) fn checkpoint(vm: &mut Vm) {
     }
     js(vm).depth += 1;
     settle(vm);
-    vm.run_jobs();
+    vitals::jobs(vm);
     js(vm).depth -= 1;
     // Transactions can be used until the task that made them is over.
     if std::mem::take(&mut js(vm).idb_fresh) {
@@ -839,6 +846,27 @@ const PARTS: &[Part] = &[
     },
     Part { source: include_str!("boot/notify.js"), url: "internal:notify.js", everywhere: true, names: &["Notification"], secure: &[] },
     Part { source: include_str!("boot/observable.js"), url: "internal:observable.js", everywhere: true, names: &["Observable", "Subscriber"], secure: &[] },
+    Part {
+        source: include_str!("boot/vitals.js"),
+        url: "internal:vitals.js",
+        everywhere: false,
+        names: &[
+            "PerformancePaintTiming", "LargestContentfulPaint", "PerformanceElementTiming", "LayoutShift", "LayoutShiftAttribution",
+            "PerformanceEventTiming", "EventCounts", "PerformanceLongTaskTiming", "TaskAttributionTiming",
+            "PerformanceLongAnimationFrameTiming", "PerformanceScriptTiming", "VisibilityStateEntry",
+        ],
+        secure: &[],
+    },
+    Part {
+        source: include_str!("boot/files.js"),
+        url: "internal:files.js",
+        everywhere: true,
+        names: &[],
+        secure: &[
+            "FileSystemHandle", "FileSystemFileHandle", "FileSystemDirectoryHandle", "FileSystemWritableFileStream", "FileSystemSyncAccessHandle",
+            "FileSystemObserver", "StorageBucket", "StorageBucketManager",
+        ],
+    },
 ];
 /// Names in parts that workers do not have, or only some of them.
 const NOT_IN_WORKERS: &[&str] = &["CookieChangeEvent", "CookieStore"];
@@ -847,9 +875,13 @@ const NOT_IN_WORKERS: &[&str] = &["CookieChangeEvent", "CookieStore"];
 fn announce(vm: &mut Vm) {
     let global = vm.global;
     let (worker, secure) = (core(vm).worker.is_some(), core(vm).is_secure());
+    let (dedicated, serves) = core(vm).worker.as_ref().map_or((false, false), |w| (!w.shared && w.service.is_none(), w.service.is_some()));
     for (i, p) in PARTS.iter().enumerate().filter(|p| !worker || p.1.everywhere) {
         for name in p.names.iter().chain(p.secure.iter().filter(|_| secure)) {
             if worker && NOT_IN_WORKERS.contains(name) {
+                continue;
+            }
+            if *name == "FileSystemSyncAccessHandle" && !dedicated || *name == "FileSystemObserver" && serves {
                 continue;
             }
             let key = vm.heap.key(name);
@@ -1012,8 +1044,10 @@ pub(crate) fn install(vm: &mut Vm) {
     capture::natives(vm, natives);
     locks::natives(vm, natives);
     device::natives(vm, natives);
+    vitals::natives(vm, natives);
     idb::natives(vm, natives);
     caches::natives(vm, natives);
+    files::natives(vm, natives);
     service::natives(vm, natives);
     audio::natives(vm, natives);
     crypto::natives(vm, natives);

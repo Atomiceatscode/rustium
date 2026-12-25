@@ -11,6 +11,7 @@ mod encoding;
 mod features;
 pub mod fetcher;
 pub use rustium_media::desk;
+mod files;
 mod forms;
 mod glide;
 mod highlight;

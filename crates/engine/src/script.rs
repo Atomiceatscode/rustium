@@ -116,6 +116,8 @@ pub(crate) struct Scripts {
     external: u32,
     /// The document is about to go.
     pub leaving: bool,
+    /// Nobody sees the page any more.
+    pub hidden: bool,
     /// The parser has made elements that are now looked at, and constructors
     /// that run because of that.
     pub settling: bool,
@@ -451,6 +453,8 @@ pub(crate) fn run(vm: &mut Vm, i: usize) {
                 begin_writing(vm);
             }
             let this = Value::Obj(vm.global_this);
+            let (began, url) = (js::vitals::began(vm), source.url.clone());
+            js(vm).vitals.within = true;
             let r = vm.compile_script(source).and_then(|f| {
                 vm.keep(Value::Obj(f));
                 vm.call(Value::Obj(f), this, &[])
@@ -459,6 +463,8 @@ pub(crate) fn run(vm: &mut Vm, i: usize) {
                 report(vm, e);
             }
             checkpoint(vm);
+            js(vm).vitals.within = false;
+            js::vitals::note_script(vm, began, "classic-script", |_| url.clone(), Some((url.clone(), String::new(), 0, 1, 1)));
             if writes {
                 end_writing(vm);
             }
@@ -468,7 +474,12 @@ pub(crate) fn run(vm: &mut Vm, i: usize) {
         State::Module(m) => match graph(vm, m) {
             Graph::Ready(id) => {
                 let before = js(vm).scripts.current.take();
+                let began = js::vitals::began(vm);
+                js(vm).vitals.within = true;
                 evaluate(vm, id);
+                js(vm).vitals.within = false;
+                let url = core(vm).doc.script_address(n).map(str::to_string).and_then(|u| core(vm).resolve(&u).ok()).unwrap_or_else(|| core(vm).url.clone()).to_string();
+                js::vitals::note_script(vm, began, "module-script", |_| url.clone(), Some((url.clone(), String::new(), 0, 1, 1)));
                 js(vm).scripts.current = before;
                 true
             }

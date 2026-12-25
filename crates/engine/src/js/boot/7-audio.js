@@ -996,7 +996,9 @@ register('workletScope', (sampleRate, portId) => {
 // ---- parts that run when they are needed ---------------------------------
 
 const partsRun = [], shared = { Object, Reflect, Map, WeakMap, TypeError, Promise, Event, setTimeout, secret, SECRET, expose, extend, error, need, dictionary, call, isView: ArrayBuffer.isView,
-  Blob, EventTarget, Set, clearTimeout, streamLists, trackOf, watchTrack, watchStream, captureSinks,
+  File, fileAt, setFiles: (e, l) => setFiles(e, newFileList(l)), copies, blobBytes, encodeText, viewBytes, inBucket, WritableStream: global.WritableStream, filesPart: () => filesPart(), windowOnly: (t) => windowOnly(t ?? global),
+  newFactory: (b) => newFactory(b), newCaches: (b) => newCaches(b),
+  Blob, EventTarget, Set, clearTimeout, timing: { PerformanceEntry }, timedCall, streamLists, trackOf, watchTrack, watchStream, captureSinks,
   Date, Number, String, Array, Math, RegExp, AbortSignal, AbortController, JSON, WeakSet, RangeError, SyntaxError, DOMException, Symbol, Uint8Array, BigInt, queueMicrotask, pairs, single, constants, navigator, clipboard: CLIPBOARD, newId, clone,
   isElement: (o, name) => o instanceof cls(name), baseURL: () => N.isPage() ? global.document.baseURI : pageParts()[0], atob, btoa, get DOMParser() { return cls('DOMParser'); }, isMedia: N.isPage() && isMedia,
   abortSignal, signalState, setSignal, sequence, usv, URL, origin, pageParts, isPage: N.isPage(), consent, askFor, permissionsSeen,
@@ -1004,8 +1006,15 @@ const partsRun = [], shared = { Object, Reflect, Map, WeakMap, TypeError, Promis
 function lazily(i) { return partsRun[i] ??= N.part(i)(N, global, shared); }
 register('part', lazily);
 const isNavigator = (o) => { if (o !== navigator) throw new TypeError('Illegal invocation'); };
-const platformPart = () => lazily(2), devicePart = () => lazily(3), notePart = () => lazily(4);
+const platformPart = () => lazily(2), devicePart = () => lazily(3), notePart = () => lazily(4), vitalsPart = () => lazily(6), filesPart = () => lazily(7);
+register('pickFor', (e) => { filesPart().pickFor(e).catch((e) => reportError(e)); });
 if (global.isSecureContext) {
+  extend(Navigator.prototype, { get storageBuckets() { isNavigator(this); return filesPart().buckets; } });
+  if (N.isPage()) extend(global, {
+    showDirectoryPicker(options = undefined) { return filesPart().showDirectoryPicker(this, options); },
+    showOpenFilePicker(options = undefined) { return filesPart().showOpenFilePicker(this, options); },
+    showSaveFilePicker(options = undefined) { return filesPart().showSaveFilePicker(this, options); },
+  });
   extend(Navigator.prototype, { get locks() { isNavigator(this); return platformPart().locks; }, get storage() { isNavigator(this); return platformPart().storage; }, get userAgentData() { isNavigator(this); return platformPart().userAgentData; } });
   if (N.isPage()) extend(global, { get cookieStore() { windowOnly(this ?? global); return platformPart().cookieStore; } });
 }

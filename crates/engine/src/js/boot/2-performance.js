@@ -4,7 +4,13 @@
 const timeOrigin = Date.now() - N.now();
 /** Entries by type, in the order of their start. */
 const entries = { mark: [], measure: [], navigation: [], resource: [] };
+/** The types that `vitals.rs` takes notes of, by number, and those that only
+ * observers get. */
+const VITALS = ['paint', 'largest-contentful-paint', 'element', 'layout-shift', 'event', 'first-input', 'longtask', 'long-animation-frame'];
+const UNLISTED = ['largest-contentful-paint', 'element', 'layout-shift', 'event', 'longtask'];
+const VITAL_LIMIT = 150, SLOW_EVENT = 104;
 const perfObservers = new Set();
+const documentNumber = 1 + Math.floor(Math.random() * 1e6);
 let newestEntry = 0;
 const isWindow = () => typeof document !== 'undefined' && global.document === document;
 const inOrder = (l) => l.sort((a, b) => a.startTime - b.startTime);
@@ -16,14 +22,20 @@ class PerformanceEntry {
   get entryType() { return this.#e.entryType; }
   get startTime() { return this.#e.startTime; }
   get duration() { return typeof this.#e.duration === 'function' ? this.#e.duration() : this.#e.duration; }
-  get navigationId() { return this.#e.id ??= isWindow() ? 1 : 0; }
-  toJSON() { return { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration, navigationId: this.navigationId }; }
+  get navigationId() { return this.#e.id ??= isWindow() ? documentNumber : 0; }
+  toJSON() { this.#e; return { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration, navigationId: this.navigationId }; }
 }
 expose('PerformanceEntry', PerformanceEntry);
 
 // What the times of a navigation are called, in their order.
 const EVENTS = ['unloadEventStart', 'unloadEventEnd', 'domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd', 'domComplete', 'loadEventStart', 'loadEventEnd'];
 const OLD_TIMES = ['navigationStart', 'unloadEventStart', 'unloadEventEnd', 'redirectStart', 'redirectEnd', 'fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart', 'connectEnd', 'secureConnectionStart', 'requestStart', 'responseStart', 'responseEnd', 'domLoading', 'domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd', 'domComplete', 'loadEventStart', 'loadEventEnd'];
+
+/** Calls a function of the page, and has a note taken if that takes long. */
+const timedCall = (name, f, self, ...args) => {
+  const start = N.callsBack();
+  try { return call(f, self, ...args); } finally { if (start >= 0) N.calledBack(start, name, f); }
+};
 
 const markOptions = (o, what) => {
   if (o === undefined || o === null) return {};
@@ -246,12 +258,33 @@ const tellObservers = () => {
   observersDue = false;
   for (const o of [...perfObservers]) o();
 };
-const SUPPORTED_ENTRIES = Object.freeze(isWindow() ? ['mark', 'measure', 'navigation', 'resource'] : ['mark', 'measure', 'resource']);
+/** Makes entries of what has been noted since the last time. */
+const takeVitals = () => {
+  if (!isWindow()) return;
+  if (!entries.paint) {
+    for (const t of VITALS) entries[t] = [];
+    entries['visibility-state'] = [vitalsPart().visible()];
+  }
+  for (const note of N.vitals()) {
+    const e = vitalsPart().make(note), l = entries[e.entryType];
+    if (l.length < VITAL_LIMIT && (e.entryType !== 'event' || e.duration >= SLOW_EVENT)) l.push(e);
+    for (const o of perfObservers) perfQueue(o, e);
+  }
+};
+register('vitals', takeVitals);
+const wantVitals = () => {
+  if (!isWindow()) return;
+  let wanted = 0, least = SLOW_EVENT;
+  for (const o of perfObservers) { for (const [i, t] of VITALS.entries()) if (o.wants(t)) wanted |= 1 << i; if (o.wants('event')) least = Math.min(least, o.least()); }
+  N.wantVitals(wanted, least);
+};
+const droppedOf = (t) => (dropped[t] ?? 0) + (isWindow() && VITALS.includes(t) ? N.vitalsDropped(VITALS.indexOf(t)) : 0);
+const SUPPORTED_ENTRIES = Object.freeze(isWindow() ? [...VITALS, 'mark', 'measure', 'navigation', 'resource', 'visibility-state'].sort() : ['mark', 'measure', 'resource']);
 class PerformanceObserver {
-  #f; #kind = null; #types = new Set(); #queue = []; #new = false; #tell;
+  #f; #kind = null; #types = new Set(); #queue = []; #new = false; #tell; #least = SLOW_EVENT;
   static {
     // An observer stands in the list as the function that tells it.
-    perfQueue = (o, e) => { if (o.wants(e.entryType)) { o.add(e); if (!observersDue) { observersDue = true; setTimeout(tellObservers); } } };
+    perfQueue = (o, e) => { if (o.wants(e.entryType) && (e.entryType !== 'event' || e.duration >= o.least())) { o.add(e); if (!observersDue) { observersDue = true; setTimeout(tellObservers); } } };
   }
   constructor(callback) {
     need(arguments, 1, 'constructor', 'PerformanceObserver');
@@ -261,9 +294,10 @@ class PerformanceObserver {
       const l = this.takeRecords();
       if (!l.length) return;
       const options = {};
-      if (this.#new) { this.#new = false; options.droppedEntriesCount = [...this.#types].reduce((n, t) => n + (dropped[t] ?? 0), 0); }
-      call(this.#f, this, new PerformanceObserverEntryList(SECRET, inOrder(l)), this, options);
+      if (this.#new) { this.#new = false; options.droppedEntriesCount = [...this.#types].reduce((n, t) => n + droppedOf(t), 0); }
+      timedCall('PerformanceObserverCallback', this.#f, this, new PerformanceObserverEntryList(SECRET, inOrder(l)), this, options);
     };
+    this.#tell.least = () => this.#least;
     this.#tell.wants = (t) => this.#types.has(t);
     this.#tell.add = (e) => { this.#queue.push(e); };
   }
@@ -272,7 +306,7 @@ class PerformanceObserver {
     const what = "Failed to execute 'observe' on 'PerformanceObserver'";
     options ??= {};
     if (typeof options !== 'object' && !callable(options)) throw new TypeError(`${what}: The provided value is not of type 'PerformanceObserverInit'.`);
-    const { buffered, entryTypes, type } = options;
+    const { buffered, durationThreshold, entryTypes, type } = options;
     if (entryTypes === undefined && type === undefined) throw new TypeError(`${what}: An observe() call must include either entryTypes or type arguments.`);
     if (entryTypes !== undefined && (type !== undefined || buffered !== undefined)) throw new TypeError(`${what}: An observe() call must not include both entryTypes and type arguments.`);
     const kind = type === undefined ? 'multiple' : 'single';
@@ -281,11 +315,15 @@ class PerformanceObserver {
     const types = (type === undefined ? sequence(entryTypes) : [type]).map((t) => `${t}`).filter((t) => SUPPORTED_ENTRIES.includes(t));
     if (!types.length) return N.log('warning', 'The entry types passed to observe() are not supported.');
     if (type === undefined) this.#types = new Set(types); else this.#types.add(types[0]);
+    if (types.some((t) => VITALS.includes(t))) takeVitals();
+    if (types.includes('event')) this.#least = Math.max(16, durationThreshold === undefined ? SLOW_EVENT : finite(durationThreshold, what));
+    if (types.includes('visibility-state')) takeVitals();
     this.#new = true;
     perfObservers.add(this.#tell);
+    wantVitals();
     if (buffered && type !== undefined) for (const e of entries[types[0]]) if (e.entryType !== 'navigation' || e.duration) perfQueue(this.#tell, e);
   }
-  disconnect() { perfObservers.delete(this.#tell); this.#types = new Set(); this.#queue = []; this.#kind = null; }
+  disconnect() { if (perfObservers.delete(this.#tell)) wantVitals(); this.#types = new Set(); this.#queue = []; this.#kind = null; }
   takeRecords() { return this.#queue.splice(0); }
 }
 expose('PerformanceObserver', PerformanceObserver);
@@ -317,7 +355,8 @@ class Performance extends EventTarget {
   get timing() { return this.#own && oldTiming; }
   get navigation() { return this.#own && oldNavigation; }
   get memory() { return this.#own && { jsHeapSizeLimit: 4294967296, totalJSHeapSize: 50000000, usedJSHeapSize: 30000000 }; }
-  get eventCounts() { return this.#own && new Map(); }
+  get eventCounts() { return this.#own && vitalsPart().eventCounts; }
+  get interactionCount() { return this.#own && N.interactions(); }
   mark(markName, markOptions = {}) { this.#own; need(arguments, 1, 'mark', 'Performance'); return record(new PerformanceMark(markName, markOptions)); }
   measure(measureName, startOrMeasureOptions = {}, endMark = undefined) {
     this.#own;
@@ -358,8 +397,8 @@ class Performance extends EventTarget {
   clearMeasures(measureName = undefined) { this.#own; entries.measure = measureName === undefined ? [] : entries.measure.filter((e) => e.name !== `${measureName}`); }
   clearResourceTimings() { this.#own; entries.resource = []; }
   setResourceTimingBufferSize(maxSize) { this.#own; need(arguments, 1, 'setResourceTimingBufferSize', 'Performance'); resourceLimit = maxSize >>> 0; }
-  getEntries() { this.#own; return inOrder(Object.values(entries).flat()); }
-  getEntriesByType(type) { this.#own; need(arguments, 1, 'getEntriesByType', 'Performance'); type = `${type}`; return inOrder(SUPPORTED_ENTRIES.includes(type) ? entries[type].slice() : []); }
+  getEntries() { this.#own; takeVitals(); return inOrder(Object.keys(entries).filter((t) => !UNLISTED.includes(t)).flatMap((t) => entries[t])); }
+  getEntriesByType(type) { this.#own; need(arguments, 1, 'getEntriesByType', 'Performance'); type = `${type}`; takeVitals(); if (UNLISTED.includes(type) && isWindow()) N.log('warning', `The entry type '${type}' is only for a PerformanceObserver.`); else if (SUPPORTED_ENTRIES.includes(type)) return inOrder(entries[type].slice()); return []; }
   getEntriesByName(name, type = undefined) { this.#own; need(arguments, 1, 'getEntriesByName', 'Performance'); return byName(this.getEntries(), `${name}`, type === undefined ? type : `${type}`); }
   toJSON() { const o = { timeOrigin: this.timeOrigin }; if (isWindow()) { o.timing = oldTiming.toJSON(); o.navigation = oldNavigation.toJSON(); } return o; }
 }

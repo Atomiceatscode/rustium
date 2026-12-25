@@ -1526,6 +1526,7 @@ fn show_new(vm: &mut Vm, ctx: u32, load: Option<LoadId>, url: &Url, html: &Marku
     }
     if let (Some(n), Some(outer)) = (element, core_of(vm, parent)) {
         let own = outer.origin.clone();
+        new.rules.insecure = !outer.is_secure();
         let doc = &core_ref(vm).doc;
         // Where a page goes that has no address of its own is up to it.
         let given = doc.attr(n, "src").and_then(|s| outer.base.join(s.trim()).ok()).filter(|u| matches!(u.scheme.as_str(), "http" | "https"));
@@ -1631,6 +1632,7 @@ fn say_goodbye(vm: &mut Vm, ctx: u32, quietly: bool) {
         if !quietly {
             super::event::fire_of(vm, Target::Window, c::PAGE_TRANSITION_EVENT, "pagehide", &[]);
             let page = core(vm).doc.page;
+            js(vm).scripts.hidden = true;
             fire_simple(vm, Target::Node(page), "visibilitychange", true, false);
             let began = std::time::Instant::now();
             fire_simple(vm, Target::Window, "unload", false, false);

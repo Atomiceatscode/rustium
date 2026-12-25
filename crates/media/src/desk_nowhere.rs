@@ -34,3 +34,9 @@ pub fn clip() -> Option<Clip> {
 pub fn set_clip(_: &Clip) -> Option<()> {
     None
 }
+pub fn pick(_: &Choice) -> Option<Vec<PathBuf>> {
+    None
+}
+pub fn colour(_: [u8; 3]) -> Option<[u8; 3]> {
+    None
+}

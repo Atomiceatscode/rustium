@@ -604,6 +604,10 @@ pub(crate) fn index_record(tx: u64, store: u32, index: u32, key: &Key, keys: Vec
 }
 
 /// Stores a record. Returns false if its key, or one for an index, is taken.
+/// The origin or bucket that a transaction works for.
+pub(crate) fn storage_of(tx: u64) -> Option<String> {
+    shared().homes.get(&tx).map(|n| n.0.clone())
+}
 pub(crate) fn put(tx: u64, store: u32, key: Key, value: Vec<Item>, entries: Vec<(u32, Key)>, only_new: bool) -> bool {
     with(tx, store, |s, undo| {
         if only_new && s.records.contains_key(&key) || entries.iter().any(|(i, k)| s.is_taken(*i, k, &key)) {

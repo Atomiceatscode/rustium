@@ -120,7 +120,8 @@ fn new_worker(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     let core_ = core(vm);
     let allowed = core_.may_use(Use::Worker, &url, &url, &Default::default());
     let guard = core_.guard(Use::Worker, &url, &Default::default());
-    let rules = core_.rules.clone();
+    let mut rules = core_.rules.clone();
+    rules.insecure = !shared && !core_.is_secure();
     let owner = address(vm);
     let (here, there) = post::pair();
     post::assign(here, Some(owner.clone()));

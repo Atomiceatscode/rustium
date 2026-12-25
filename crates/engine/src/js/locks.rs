@@ -138,8 +138,8 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         // How much room there is, and how much the origin uses for databases,
         // caches and registrations.
         M::Fn("storageUse", 0, |vm, _, _| {
-            let used = crate::idb::used(&core(vm).origin);
-            let l = [1e12, used as f64, 0.0, 0.0].map(Value::Num).to_vec();
+            let key = files::storage(vm);
+            let l = [1e12, crate::idb::used(&key) as f64, crate::caches::used(&key) as f64, 0.0, crate::files::used(&key) as f64].map(Value::Num).to_vec();
             Ok(Value::Obj(vm.new_array(l)))
         }),
         // Names and values of the cookies that scripts may see.

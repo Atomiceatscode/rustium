@@ -33,14 +33,14 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         // The number of a cache. The second argument says whether to make it.
         M::Fn("cacheOpen", 2, |vm, _, args| {
             let (name, make) = (name(vm, args, 0), vm.truthy(arg(args, 1)));
-            Ok(caches::open(&core(vm).origin, &name, make).map_or(Value::Null, |n| Value::Num(n as f64)))
+            Ok(caches::open(&files::storage(vm), &name, make).map_or(Value::Null, |n| Value::Num(n as f64)))
         }),
         M::Fn("cacheDelete", 1, |vm, _, args| {
             let name = name(vm, args, 0);
-            Ok(Value::Bool(caches::delete(&core(vm).origin, &name)))
+            Ok(Value::Bool(caches::delete(&files::storage(vm), &name)))
         }),
         M::Fn("cacheNames", 0, |vm, _, _| {
-            let l = caches::names(&core(vm).origin).into_iter().map(|n| if n.iter().all(|&c| c < 256) { crate::post::Item::Latin(n.iter().map(|&c| c as u8).collect()) } else { crate::post::Item::Text(n.into()) }).collect();
+            let l = caches::names(&files::storage(vm)).into_iter().map(|n| if n.iter().all(|&c| c < 256) { crate::post::Item::Latin(n.iter().map(|&c| c as u8).collect()) } else { crate::post::Item::Text(n.into()) }).collect();
             Ok(from_items(vm, l))
         }),
         // `cachePut(cache, entries)`: address, headers, what it depends on,

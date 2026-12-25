@@ -615,7 +615,9 @@ hide(DOMStringList.prototype, Symbol.iterator, Array.prototype.values);
     }
     const entries = [];
     for (const i of s.live) for (const k of keysFor(i, value())) entries.push(i.id, k);
-    if (!N.idbPut(t.id, s.id, key, list, entries, onlyNew)) throw error('ConstraintError', onlyNew ? 'Key already exists in the object store, or an index has it already and its keys are unique.' : 'Unable to add key to index: at least one key does not satisfy the uniqueness requirements.');
+    const put = N.idbPut(t.id, s.id, key, list, entries, onlyNew);
+    if (put === null) throw error('QuotaExceededError', 'Encountered full disk while opening backing store for indexedDB.open.');
+    if (!put) throw error('ConstraintError', onlyNew ? 'Key already exists in the object store, or an index has it already and its keys are unique.' : 'Unable to add key to index: at least one key does not satisfy the uniqueness requirements.');
     if (then !== null) N.idbNumber(t.id, s.id, then);
     return fromKey(key);
   };
@@ -855,14 +857,15 @@ hide(DOMStringList.prototype, Symbol.iterator, Array.prototype.values);
 
   // -- opening --
   const origins = (how) => { if (origin() === 'null') throw refuse('SecurityError', how, 'access to the Indexed Database API is denied in this context.'); };
-  const ask = (name, version, remove) => {
+  const ask = (name, version, remove, bucket) => {
     const s = { name, result: undefined }, self = new IDBOpenDBRequest(SECRET, s), r = inner.get(self);
-    r.id = N.idbOpen(fromString(name), version, remove);
+    r.id = inBucket(bucket, () => N.idbOpen(fromString(name), version, remove));
     opening.set(r.id, r);
     return self;
   };
   class IDBFactory {
-    constructor(key = 0) { secret(key); inner.set(this, { cls: IDBFactory }); }
+    #bucket;
+    constructor(key = 0, bucket = 0) { secret(key); this.#bucket = bucket; inner.set(this, { cls: IDBFactory }); }
     open(name, version = undefined) {
       my(this, IDBFactory);
       const how = "'open' on 'IDBFactory'";
@@ -870,19 +873,19 @@ hide(DOMStringList.prototype, Symbol.iterator, Array.prototype.values);
       name = `${name}`;
       if (version !== undefined && (version = whole(version, how, MOST - 1)) === 0) throw new TypeError(`Failed to execute ${how}: The version provided must not be 0.`);
       origins(how);
-      return ask(name, version ?? null, false);
+      return ask(name, version ?? null, false, this.#bucket);
     }
     deleteDatabase(name) {
       my(this, IDBFactory);
       need(arguments, 1, 'deleteDatabase', 'IDBFactory');
       name = `${name}`;
       origins("'deleteDatabase' on 'IDBFactory'");
-      return ask(name, null, true);
+      return ask(name, null, true, this.#bucket);
     }
     async databases() {
       my(this, IDBFactory);
       origins("'databases' on 'IDBFactory'");
-      const l = N.idbList(), out = [];
+      const l = inBucket(this.#bucket, () => N.idbList()), out = [];
       for (let i = 0; i < l.length; i += 2) plainly(out, out.length, { name: fromKey(STRING + l[i]), version: l[i + 1] });
       return out;
     }
@@ -895,6 +898,7 @@ hide(DOMStringList.prototype, Symbol.iterator, Array.prototype.values);
   }
   expose('IDBFactory', IDBFactory);
   const factory = new IDBFactory(SECRET);
+  newFactory = (bucket) => new IDBFactory(SECRET, bucket);
   extend(global, { get indexedDB() { return factory; } });
 
   const news = {

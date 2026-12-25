@@ -118,7 +118,7 @@ impl EventData {
             passive: Cell::new(false),
             initialized: Cell::new(true),
             dispatching: Cell::new(false),
-            time: Cell::new(window::now(vm)),
+            time: Cell::new(vitals::event_time(vm)),
             path: RefCell::default(),
             route: RefCell::default(),
             fields: RefCell::default(),
@@ -541,6 +541,7 @@ pub(crate) fn fire(vm: &mut Vm, t: Target, e: ObjId) -> bool {
     vm.keep(Value::Obj(e));
     let Ok(d) = data(vm, Value::Obj(e)) else { return true };
     let kind = d.kind.borrow().clone();
+    let begin = window::now(vm);
     d.dispatching.set(true);
     let path = path(vm, t, &d, &kind);
     *d.path.borrow_mut() = path.clone();
@@ -588,6 +589,10 @@ pub(crate) fn fire(vm: &mut Vm, t: Target, e: ObjId) -> bool {
     d.dispatching.set(false);
     d.stop.set(false);
     d.stop_now.set(false);
+    if d.trusted.get() && core(vm).worker.is_none() {
+        let key = if name.starts_with("key") { { let v = field(vm, Value::Obj(e), "code"); vm.to_text(v).ok() } } else { None };
+        vitals::heard(vm, &name, last_target, d.time.get(), begin, d.cancelable.get(), key.as_deref());
+    }
     !d.canceled.get()
 }
 
@@ -691,9 +696,10 @@ fn invoke(vm: &mut Vm, e: ObjId, d: &Rc<EventData>, kind: &Str, path: &[Step], i
         }
         d.passive.set(l.passive);
         if l.handler {
-            run_handler(vm, s.at, &all, kind, this, e, d);
+            let f = if let Some(Handler::Function(f)) = all.handlers.borrow().get(kind) { *f } else { Value::Null };
+            vitals::ran(vm, f, "event-listener", |vm| vitals::listener_name(vm, s.at, &kind.to_string()), |vm| run_handler(vm, s.at, &all, kind, this, e, d));
         } else {
-            run_listener(vm, l.callback, this, e);
+            vitals::ran(vm, l.callback, "event-listener", |vm| vitals::listener_name(vm, s.at, &kind.to_string()), |vm| run_listener(vm, l.callback, this, e));
         }
         d.passive.set(false);
         if d.stop_now.get() {
