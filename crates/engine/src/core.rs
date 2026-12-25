@@ -325,6 +325,8 @@ pub struct Core {
     pub url: Url,
     pub doc: Document,
     pub(crate) base: Url,
+    /// The address that the page came with.
+    pub(crate) born: Url,
     /// The base URL of the document around it, for those without an address.
     pub(crate) fallback_base: Option<Url>,
     pub(crate) origin: String,
@@ -419,6 +421,9 @@ pub struct Core {
     /// Players of sound and video, by number.
     pub(crate) media: HashMap<u32, crate::js::Media>,
     pub(crate) capture: crate::js::capture::Capture,
+    pub(crate) locks: crate::js::locks::Mine,
+    /// Names of cookies that have changed.
+    pub(crate) cookie_news: std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>,
     /// Some canvas was drawn on since the last frame.
     pub(crate) canvas_changed: bool,
     pub(crate) preloads: HashMap<String, Preload>,
@@ -541,6 +546,24 @@ pub struct Core {
 }
 
 impl Core {
+    /// Whether nobody on the way could have changed the page.
+    pub(crate) fn is_secure(&self) -> bool {
+        let own = Url::parse(&self.origin).ok();
+        let u = match self.url.scheme.as_str() {
+            "about" => self.fallback_base.as_ref().or(own.as_ref()),
+            "blob" => own.as_ref(),
+            _ => None,
+        };
+        self.url.scheme != "data" && rustium_net::is_trustworthy(u.unwrap_or(&self.url))
+    }
+    /// The address whose cookies the page has.
+    pub(crate) fn cookie_url(&self) -> &Url {
+        if self.url.scheme == "about" { self.fallback_base.as_ref().unwrap_or(&self.url) } else { &self.url }
+    }
+    /// The same without what scripts have done to the address.
+    pub(crate) fn first_url(&self) -> &Url {
+        if self.url.scheme == "about" { self.cookie_url() } else { &self.born }
+    }
     pub(crate) fn new(load: LoadId, url: &Url, markup: &Markup, scripting: bool, viewport: Viewport, env: &Env) -> Core {
         let mut url = url.clone();
         let directive = crate::pointed::take_directive(&mut url);
@@ -562,6 +585,7 @@ impl Core {
             url: url.clone(),
             doc: Document::new(),
             base: url.clone(),
+            born: url.clone(),
             fallback_base: None,
             origin: if markup.rules.permits("allow-same-origin") { env.origin_of(url) } else { env.opaque_origin() },
             rules: markup.rules.clone(),
@@ -616,6 +640,8 @@ impl Core {
             canvases: HashMap::new(),
             media: HashMap::new(),
             capture: Default::default(),
+            locks: Default::default(),
+            cookie_news: Default::default(),
             canvas_changed: false,
             preloads: HashMap::new(),
             pending_sheets: 0,
@@ -1509,6 +1535,8 @@ impl Core {
         self.media.clear();
         self.js.workers.clear();
         self.js.ports = Default::default();
+        self.locks = Default::default();
+        self.cookie_news = Default::default();
         self.js.blobs = Default::default();
         self.load = LoadId(u64::MAX);
         self.layout = None;

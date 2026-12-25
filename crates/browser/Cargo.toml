@@ -19,3 +19,6 @@ image = { version = "0.25", default-features = false, features = ["bmp", "gif", 
 softbuffer = "0.4"
 winit = "0.30"
 mimalloc = { version = "0.1", default-features = false, features = ["v2"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }

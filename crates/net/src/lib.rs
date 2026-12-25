@@ -9,7 +9,7 @@ pub mod blobs;
 mod cache;
 pub mod coding;
 mod cookies;
-pub use cookies::{may_relax, same_site};
+pub use cookies::{is_suffix as is_public_suffix, may_relax, same_site};
 pub mod data;
 mod h2;
 mod hpack;
@@ -391,8 +391,17 @@ impl Client {
         lock(&self.cookies).clear();
     }
     /// Sets a cookie from a script.
-    pub fn set_script_cookie(&self, url: &Url, cookie: &str) {
-        lock(&self.cookies).store(url, cookie, From::Script);
+    pub fn set_script_cookie(&self, url: &Url, cookie: &str) -> bool {
+        lock(&self.cookies).store(url, cookie, From::Script)
+    }
+    /// Names and values of the cookies that scripts may see.
+    pub fn cookie_list(&self, url: &Url) -> Vec<(String, String)> {
+        lock(&self.cookies).list(url)
+    }
+    /// Has somebody told when cookies that a page sees change: the name, and
+    /// the value unless it is gone.
+    pub fn watch_cookies(&self, url: Url, w: cookies::Watcher) {
+        lock(&self.cookies).watchers.push((url, w));
     }
 
     pub fn get(&self, url: &Url) -> Result<Response, Error> {

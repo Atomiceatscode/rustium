@@ -42,9 +42,14 @@ pub enum From {
 }
 
 /// The cookies in the order in which they were made.
-#[derive(Default, Debug)]
+/// Hears the names of cookies that change, until it says that it does not
+/// want to any more.
+pub type Watcher = Box<dyn Fn(&str, Option<&str>) -> bool + Send>;
+
+#[derive(Default)]
 pub struct Jar {
     cookies: Vec<Cookie>,
+    pub watchers: Vec<(Url, Watcher)>,
     clock: u64,
 }
 
@@ -63,7 +68,8 @@ const SUFFIXES: &str = " co.uk org.uk ac.uk gov.uk me.uk ltd.uk plc.uk net.uk sc
     blogspot.com cloudfront.net azurewebsites.net onrender.com fly.dev surge.sh glitch.me repl.co neocities.org translate.goog \
     r2.dev deno.dev ngrok.io ngrok.app myshopify.com readthedocs.io fastly.net akamaized.net duckdns.org ";
 
-fn is_suffix(domain: &str) -> bool {
+/// Whether anyone can have a name below this one.
+pub fn is_suffix(domain: &str) -> bool {
     !domain.contains('.') || SUFFIXES.contains(&format!(" {domain} "))
 }
 
@@ -133,19 +139,20 @@ impl Jar {
     pub fn clear(&mut self) {
         self.cookies.clear();
     }
-    pub fn store(&mut self, url: &Url, header: &str, from: From) {
-        self.store_at(url, header, from, SystemTime::now());
+    /// Whether it was taken.
+    pub fn store(&mut self, url: &Url, header: &str, from: From) -> bool {
+        self.store_at(url, header, from, SystemTime::now())
     }
-    fn store_at(&mut self, url: &Url, header: &str, from: From, now: SystemTime) {
+    fn store_at(&mut self, url: &Url, header: &str, from: From, now: SystemTime) -> bool {
         if header.contains(|c: char| c.is_ascii_control() && c != '\t') {
-            return;
+            return false;
         }
         let mut parts = header.split(';');
         let first = parts.next().unwrap_or("");
         let (name, value) = first.split_once('=').unwrap_or(("", first));
         let (name, value) = (name.trim_matches(SPACE), value.trim_matches(SPACE));
         if (name.is_empty() && value.is_empty()) || name.len() + value.len() > 4096 {
-            return;
+            return false;
         }
         let host = url.host_str();
         let mut c = Cookie {
@@ -202,7 +209,7 @@ impl Jar {
                 // A public suffix or an address can only speak for itself.
                 c.host_only = !named || is_suffix(&host);
             } else if !named || is_suffix(&domain) || !domain_matches(&host, &domain) {
-                return;
+                return false;
             } else {
                 (c.domain, c.host_only) = (domain.clone(), false);
             }
@@ -212,11 +219,11 @@ impl Jar {
         }
         c.expires = c.expires.map(|e| e.min(now + MAX_AGE));
         if c.secure && !is_safe(url) || c.same_site == SameSite::None && !c.secure {
-            return;
+            return false;
         }
         // Other sites cannot use a request to plant cookies.
         if from == From::OtherSite && c.same_site != SameSite::None {
-            return;
+            return false;
         }
         // Name prefixes promise how a cookie was set. Without a name, a value
         // that looks like one would be taken for it.
@@ -228,12 +235,12 @@ impl Jar {
             || is_host && (!c.host_only || !rooted || !domain.is_empty())
             || is_http && (!c.hidden || from == From::Script)
         {
-            return;
+            return false;
         }
         let script = from == From::Script;
         let same = |o: &Cookie| o.name == c.name && o.domain == c.domain && o.host_only == c.host_only && o.path == c.path;
         if script && (c.hidden || self.cookies.iter().any(|o| o.hidden && same(o))) {
-            return;
+            return false;
         }
         // An open connection must not cover a cookie from a secure one.
         let covers = |o: &Cookie| {
@@ -241,11 +248,23 @@ impl Jar {
             o.secure && o.name == c.name && near && path_matches(&c.path, &o.path)
         };
         if !c.secure && !is_safe(url) && self.cookies.iter().any(covers) {
-            return;
+            return false;
         }
         self.cookies.retain(|o| o.expires.is_none_or(|e| e > now));
         let gone = c.expires.is_some_and(|e| e <= now);
-        match self.cookies.iter().position(same) {
+        let news = (c.name.clone(), (!gone).then(|| c.value.clone()));
+        let place = self.cookies.iter().position(same);
+        let changes = place.map_or(!gone, |i| {
+            let o = &self.cookies[i];
+            gone || (&o.value, o.secure, o.same_site, o.expires) != (&c.value, c.secure, c.same_site, c.expires)
+        });
+        if changes && !c.hidden {
+            self.watchers.retain(|(u, w)| {
+                let near = if c.host_only { u.host_str() == c.domain } else { domain_matches(&u.host_str(), &c.domain) };
+                !(near && path_matches(&u.pathname(), &c.path) && (!c.secure || is_safe(u))) || w(&news.0, news.1.as_deref())
+            });
+        }
+        match place {
             Some(i) if gone => {
                 self.cookies.remove(i);
             }
@@ -262,6 +281,7 @@ impl Jar {
                 self.make_room(|_| true, MAX_COOKIES);
             }
         }
+        true
     }
     /// Drops the cookie that was not used for the longest time if there are
     /// too many. Secure ones go last.
@@ -277,11 +297,15 @@ impl Jar {
         }
     }
 
+    /// Names and values of what a script sees.
+    pub fn list(&mut self, url: &Url) -> Vec<(String, String)> {
+        self.select(url, From::Script, SystemTime::now()).into_iter().map(|c| (c.name.clone(), c.value.clone())).collect()
+    }
     /// The `Cookie` header for a request, or what a script sees.
     pub fn header(&mut self, url: &Url, from: From) -> Option<String> {
         self.header_at(url, from, SystemTime::now())
     }
-    fn header_at(&mut self, url: &Url, from: From, now: SystemTime) -> Option<String> {
+    fn select(&mut self, url: &Url, from: From, now: SystemTime) -> Vec<&Cookie> {
         let (host, path, safe) = (url.host_str(), url.pathname(), is_safe(url));
         self.clock += 1;
         let allowed = |c: &Cookie| match from {
@@ -308,6 +332,10 @@ impl Jar {
         }
         // Longer paths first, then the order in which they were made.
         list.sort_by_key(|c| std::cmp::Reverse(c.path.len()));
+        list
+    }
+    fn header_at(&mut self, url: &Url, from: From, now: SystemTime) -> Option<String> {
+        let list = self.select(url, from, now);
         let pair = |c: &&Cookie| if c.name.is_empty() { c.value.clone() } else { format!("{}={}", c.name, c.value) };
         (!list.is_empty()).then(|| list.iter().map(pair).collect::<Vec<_>>().join("; "))
     }
@@ -372,7 +400,7 @@ mod tests {
     }
     fn jar(u: &str, all: &[&str]) -> Jar {
         let mut j = Jar::default();
-        all.iter().for_each(|c| j.store(&url(u), c, From::SameSite));
+        all.iter().for_each(|c| { j.store(&url(u), c, From::SameSite); });
         j
     }
     fn sent(j: &mut Jar, u: &str) -> String {

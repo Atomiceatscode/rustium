@@ -220,7 +220,7 @@ pub(crate) fn news(vm: &mut Vm, id: u32) {
     checkpoint(vm);
 }
 /// How another thread says that.
-fn teller(core: &Core, id: u32) -> impl Fn() + Send + 'static {
+pub(super) fn teller(core: &Core, id: u32) -> impl Fn() + Send + 'static {
     let (deliver, load) = (core.env.fetcher.deliver(), core.load);
     move || deliver(Reply { load, kind: Load::Capture(id), result: Ok(Payload::Nothing) })
 }

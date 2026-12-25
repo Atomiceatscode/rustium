@@ -206,7 +206,7 @@ impl Entry {
     }
 }
 /// A random UUID for a number.
-fn uuid_of(n: u64) -> String {
+pub(super) fn uuid_of(n: u64) -> String {
     use std::hash::{BuildHasher, RandomState};
     static KEY: std::sync::OnceLock<RandomState> = std::sync::OnceLock::new();
     let key = KEY.get_or_init(RandomState::new);
@@ -900,7 +900,10 @@ pub(super) fn begin_navigation(vm: &mut Vm, url: Url, mut request: Request, repl
     if !within_page {
         core(vm).tasks.retain(|t| !matches!(t, Task::Code(_)));
         unplan(vm, ctx);
-        about_to_leave(vm, ctx);
+        if !about_to_leave(vm, ctx) {
+            told(vm, "stopped", &[]);
+            return;
+        }
         if !is_shown(vm) {
             return;
         }
@@ -1227,7 +1230,9 @@ pub(crate) fn travel(vm: &mut Vm, to: usize) {
         }
         let now = realm_of_context(vm, *ctx);
         if now != *realm && frames(vm).contexts.get(*ctx as usize).is_some_and(|c| !c.fresh) {
-            about_to_leave(vm, *ctx);
+            if !about_to_leave(vm, *ctx) {
+                return;
+            }
             if gone(vm, *ctx) {
                 continue;
             }
@@ -1575,17 +1580,24 @@ fn c_source(vm: &Vm, ctx: u32) -> Option<u32> {
     core_ref(vm).frames.contexts[ctx as usize].source
 }
 
-/// Asks a document and those in it whether it may go. The answer is not heeded.
-fn about_to_leave(vm: &mut Vm, ctx: u32) {
+/// Asks a document and those in it whether it may go, and the user if it had
+/// rather not. Says whether it goes.
+fn about_to_leave(vm: &mut Vm, ctx: u32) -> bool {
+    let fine = tell_leaving(vm, ctx);
+    fine || super::ask(vm, "leave", String::new(), String::new()).is_none_or(|a| a.is_some())
+}
+fn tell_leaving(vm: &mut Vm, ctx: u32) -> bool {
     let realm = realm_of_context(vm, ctx);
     frames(vm).leaving += 1;
     frames(vm).asked.push(ctx);
-    within(vm, realm, |vm| super::event::fire_of(vm, Target::Window, c::BEFORE_UNLOAD_EVENT, "beforeunload", &[]));
+    // Pages that nobody has touched have no say.
+    let mut fine = within(vm, realm, |vm| super::event::fire_of(vm, Target::Window, c::BEFORE_UNLOAD_EVENT, "beforeunload", &[]) || core(vm).activation.is_none());
     frames(vm).asked.pop();
     frames(vm).leaving -= 1;
     for c in children(vm, ctx) {
-        about_to_leave(vm, c);
+        fine &= tell_leaving(vm, c);
     }
+    fine
 }
 /// Tells a document that it is about to go, and stops what it does.
 fn leave(vm: &mut Vm, ctx: u32, quietly: bool) {
@@ -1728,7 +1740,9 @@ fn load(vm: &mut Vm, ctx: u32, mut url: Url, mut request: Request, how: How) {
     }
     let c = &mut frames(vm).contexts[ctx as usize];
     if !std::mem::take(&mut c.asked) {
-        about_to_leave(vm, ctx);
+        if !about_to_leave(vm, ctx) {
+            return;
+        }
         if !frames(vm).contexts[ctx as usize].open {
             return;
         }
@@ -2018,6 +2032,7 @@ pub(crate) fn expects(vm: &Vm, load: LoadId) -> bool {
 
 /// One turn of the event loops of all frames.
 pub(crate) fn tick(vm: &mut Vm) {
+    let begin = std::time::Instant::now();
     if core(vm).frames.is_empty() {
         return;
     }
@@ -2029,7 +2044,7 @@ pub(crate) fn tick(vm: &mut Vm) {
         if !std::mem::replace(&mut c.fitted, true) {
             fit(vm, ctx);
         }
-        within(vm, realm, window::tick);
+        within(vm, realm, |vm| window::tick_until(vm, Some(begin)));
     }
     carry_out(vm);
 }
@@ -2062,7 +2077,9 @@ pub(crate) fn carry_out(vm: &mut Vm) {
                     }
                 }
                 Action::Close if ctx != 0 && outside(vm, ctx).is_none() => {
-                    about_to_leave(vm, ctx);
+                    if !about_to_leave(vm, ctx) {
+                        continue;
+                    }
                     close(vm, ctx);
                     frames(vm).sessions.remove(&ctx);
                 }

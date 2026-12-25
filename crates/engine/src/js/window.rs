@@ -140,6 +140,11 @@ fn patience(vm: &mut Vm) -> bool {
 
 /// One turn of the event loop: tasks, timers that are due, then a frame.
 pub(crate) fn tick(vm: &mut Vm) {
+    tick_until(vm, None);
+}
+/// The same, but timers that are due after a moment wait for the next turn, so
+/// that messages to several frames come in the order they were sent in.
+pub(super) fn tick_until(vm: &mut Vm, end: Option<Instant>) {
     let begin = Instant::now();
     let budget = Duration::from_millis(12);
     enter(vm);
@@ -155,7 +160,8 @@ pub(crate) fn tick(vm: &mut Vm) {
             break;
         }
     }
-    let limit = now(vm);
+    let start = js(vm).timers.start;
+    let limit = end.map_or(now(vm), |e| e.saturating_duration_since(start).as_secs_f64() * 1000.0);
     super::webgl::next_task(vm);
     loop {
         let list = &js(vm).timers.list;
@@ -1094,6 +1100,21 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             core(vm).log(level, &s);
             Ok(Value::Undefined)
         }),
+        // `ask(kind, text, value)` for `alert`, `confirm` and `prompt`:
+        // nothing if there is nobody to ask, and `null` if they refuse.
+        M::Fn("ask", 3, |vm, _, args| {
+            let kind = match text(vm, args, 0)?.as_str() {
+                "alert" => "alert",
+                "confirm" => "confirm",
+                _ => "prompt",
+            };
+            let (s, value) = (text(vm, args, 1)?, text(vm, args, 2)?);
+            match super::ask(vm, kind, s, value) {
+                None => Ok(Value::Undefined),
+                Some(None) => Ok(Value::Null),
+                Some(Some(s)) => string(vm, s),
+            }
+        }),
         M::Fn("describe", 1, |vm, _, args| {
             let s = vm.describe(arg(args, 0));
             string(vm, s)
@@ -1214,13 +1235,14 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             frames::moved(vm, old, replace, state, Some(data));
             Ok(Value::Undefined)
         }),
+        M::Fn("isSecure", 0, |vm, _, _| Ok(Value::Bool(core(vm).is_secure()))),
         M::Fn("cookie", 0, |vm, _, _| {
             if core(vm).origin.starts_with("null") && core(vm).rules.sandbox.is_some() {
                 let m = "Failed to read the 'cookie' property from 'Document': The document is sandboxed and lacks the 'allow-same-origin' flag.";
                 return Err(dom_error(vm, "SecurityError", m));
             }
             let core = core(vm);
-            let s = core.env.fetcher.client.script_cookies(&core.url);
+            let s = core.env.fetcher.client.script_cookies(core.cookie_url());
             string(vm, s)
         }),
         M::Fn("setCookie", 1, |vm, _, args| {
@@ -1230,7 +1252,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 return Err(dom_error(vm, "SecurityError", m));
             }
             let core = core(vm);
-            core.env.fetcher.client.set_script_cookie(&core.url, &s);
+            core.env.fetcher.client.set_script_cookie(core.cookie_url(), &s);
             Ok(Value::Undefined)
         }),
         // The stages of the page, the kind of navigation, when the page before

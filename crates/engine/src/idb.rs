@@ -757,3 +757,21 @@ mod tests {
         end(t, true);
     }
 }
+
+/// About how many bytes the databases of an origin take.
+pub(crate) fn used(origin: &str) -> usize {
+    fn item(i: &Item) -> usize {
+        match i {
+            Item::Latin(s) => s.len() + 4,
+            Item::Text(s) => s.len() * 2 + 4,
+            Item::Bytes(b) => b.len() + 4,
+            _ => 8,
+        }
+    }
+    let s = shared();
+    let own = s.dbs.iter().filter(|(n, d)| n.0 == origin && d.version > 0.0);
+    own.map(|(_, d)| {
+        let records = d.stores.values().flat_map(|s| s.records.values());
+        1024 + records.map(|r| 32 + r.value.iter().map(item).sum::<usize>()).sum::<usize>()
+    }).sum()
+}

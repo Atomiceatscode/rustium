@@ -1822,6 +1822,14 @@ const windowFeatures = (s) => {
     out.set(name, value === '' || value === 'yes' || value === 'true' ? 1 : parseInt(value, 10) || 0);
   return out;
 };
+/** Whether the user may be kept from all else. Those that ask again and again are ignored. */
+let asked = [];
+const mayAsk = () => {
+  if (!N.permits('allow-modals') || !N.isActive()) return false;
+  const time = N.now();
+  asked = asked.filter((t) => time - t < 10000);
+  return asked.push(time) <= 20;
+};
 extend(global, {
   get name() { return N.windowName(); }, set name(v) { N.windowName(v); },
   get status() { return status; }, set status(v) { status = `${v}`; },
@@ -1833,14 +1841,14 @@ extend(global, {
   get navigator() { return navigator; },
   get customElements() { return customElements; },
   get crypto() { return crypto; },
-  get isSecureContext() { let u = pageParts(); if (/^(about|blob):$/.test(u[PROTOCOL]) && origin() !== 'null') u = N.url(origin()) ?? u; return u[PROTOCOL] === 'https:' || u[PROTOCOL] === 'file:' || /^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$/.test(u[HOSTNAME]) || u[HOSTNAME].endsWith('.localhost'); },
+  get isSecureContext() { return N.isSecure(); },
   get crossOriginIsolated() { return false; },
   get originAgentCluster() { return origin() === 'null' || global.isSecureContext && N.isKeyed(); },
   get localStorage() { return N.storage(true); },
   get sessionStorage() { return N.storage(false); },
-  alert(message = '') { if (N.permits('allow-modals')) N.log('info', `alert: ${message}`); },
-  confirm(message = '') { N.log('info', `confirm: ${message}`); return false; },
-  prompt(message = '', value = '') { N.log('info', `prompt: ${message}`); return null; },
+  alert(message = '') { message = `${message}`; if (mayAsk() && N.ask('alert', message, '') === undefined) N.log('info', `alert: ${message}`); },
+  confirm(message = '') { message = `${message}`; if (!mayAsk()) return false; const r = N.ask('confirm', message, ''); if (r === undefined) N.log('info', `confirm: ${message}`); return typeof r === 'string'; },
+  prompt(message = '', value = '') { message = `${message}`; value = `${value}`; if (!mayAsk()) return null; const r = N.ask('prompt', message, value); if (r === undefined) N.log('info', `prompt: ${message}`); return r ?? null; },
   print() {}, stop() { if (navigationObject) abortNavigation(); N.stop(); }, focus() { N.focusWindow(); }, blur() {}, close() { N.close(); },
   open(url = '', target = '_blank', features = '') {
     let p = null;

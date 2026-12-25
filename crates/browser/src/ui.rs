@@ -125,6 +125,7 @@ pub fn run(options: Options) -> Result<(), String> {
     let env = Shared::new(fetcher);
     env.scripting.set(options.scripting);
     env.popups.set(false);
+    rustium_engine::ask_with(crate::dialogs::show);
     let mut app = App {
         env,
         window: None,

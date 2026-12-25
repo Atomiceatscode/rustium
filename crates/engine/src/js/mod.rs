@@ -3,6 +3,7 @@
 pub mod classes;
 mod canvas;
 pub(crate) mod capture;
+pub(crate) mod locks;
 mod collection;
 mod crypto;
 pub(crate) use crypto::plain as digest;
@@ -778,40 +779,50 @@ const BOOT: &str = concat!(
     include_str!("boot/6-capture.js"),
     include_str!("boot/7-audio.js"),
 );
-/// Parts that only run once a page looks for something in them, and the names
-/// that they put on the global object.
-/// The second and later ones are for pages only.
-const PARTS: &[(&str, &str, &[&str])] = &[(
-    include_str!("boot/webgl.js"),
-    "internal:webgl.js",
-    &[
-        "WebGLObject",
-        "WebGLBuffer",
-        "WebGLFramebuffer",
-        "WebGLProgram",
-        "WebGLQuery",
-        "WebGLRenderbuffer",
-        "WebGLSampler",
-        "WebGLShader",
-        "WebGLSync",
-        "WebGLTexture",
-        "WebGLTransformFeedback",
-        "WebGLVertexArrayObject",
-        "WebGLUniformLocation",
-        "WebGLActiveInfo",
-        "WebGLShaderPrecisionFormat",
-        "WebGLContextEvent",
-        "WebGLRenderingContext",
-        "WebGL2RenderingContext",
-    ],
-), (include_str!("boot/record.js"), "internal:record.js", &["MediaRecorder", "BlobEvent"])];
+/// A script that only runs once a page looks for something in it.
+struct Part {
+    source: &'static str,
+    url: &'static str,
+    /// Whether workers have it as well.
+    everywhere: bool,
+    /// The names that it puts on the global object.
+    names: &'static [&'static str],
+    /// Those that only secure pages have.
+    secure: &'static [&'static str],
+}
+const PARTS: &[Part] = &[
+    Part {
+        source: include_str!("boot/webgl.js"),
+        url: "internal:webgl.js",
+        everywhere: true,
+        names: &[
+            "WebGLObject", "WebGLBuffer", "WebGLFramebuffer", "WebGLProgram", "WebGLQuery", "WebGLRenderbuffer", "WebGLSampler",
+            "WebGLShader", "WebGLSync", "WebGLTexture", "WebGLTransformFeedback", "WebGLVertexArrayObject", "WebGLUniformLocation",
+            "WebGLActiveInfo", "WebGLShaderPrecisionFormat", "WebGLContextEvent", "WebGLRenderingContext", "WebGL2RenderingContext",
+        ],
+        secure: &[],
+    },
+    Part { source: include_str!("boot/record.js"), url: "internal:record.js", everywhere: false, names: &["MediaRecorder", "BlobEvent"], secure: &[] },
+    Part {
+        source: include_str!("boot/platform.js"),
+        url: "internal:platform.js",
+        everywhere: true,
+        names: &["URLPattern", "Scheduler", "TaskController", "TaskSignal", "TaskPriorityChangeEvent", "MediaCapabilities"],
+        secure: &["Lock", "LockManager", "StorageManager", "NavigatorUAData", "CookieStore", "CookieChangeEvent"],
+    },
+];
+/// Names in parts that workers do not have, or only some of them.
+const NOT_IN_WORKERS: &[&str] = &["CookieChangeEvent", "CookieStore"];
 
 /// Announces what the parts have.
 fn announce(vm: &mut Vm) {
     let global = vm.global;
-    let some = if core(vm).worker.is_some() { 1 } else { PARTS.len() };
-    for (i, (.., names)) in PARTS[..some].iter().enumerate() {
-        for name in *names {
+    let (worker, secure) = (core(vm).worker.is_some(), core(vm).is_secure());
+    for (i, p) in PARTS.iter().enumerate().filter(|p| !worker || p.1.everywhere) {
+        for name in p.names.iter().chain(p.secure.iter().filter(|_| secure)) {
+            if worker && NOT_IN_WORKERS.contains(name) {
+                continue;
+            }
             let key = vm.heap.key(name);
             vm.put(global, key, Value::Empty, WC);
             js(vm).later.insert(key, i);
@@ -835,7 +846,7 @@ fn run_part(vm: &mut Vm, i: usize) {
     let mark = vm.mark();
     if let Err(e) = hosted(vm, "part", &[Value::Num(i as f64)]) {
         let e = vm.error_text(e);
-        eprintln!("rustium: {} failed to start: {e}", PARTS[i].1);
+        eprintln!("rustium: {} failed to start: {e}", PARTS[i].url);
     }
     vm.release(mark);
 }
@@ -970,6 +981,7 @@ pub(crate) fn install(vm: &mut Vm) {
     streams::natives(vm, natives);
     media::natives(vm, natives);
     capture::natives(vm, natives);
+    locks::natives(vm, natives);
     idb::natives(vm, natives);
     caches::natives(vm, natives);
     service::natives(vm, natives);
@@ -995,6 +1007,27 @@ pub(crate) fn install(vm: &mut Vm) {
     if core_ref(vm).worker.is_some() {
         tidy();
     }
+}
+/// What a page asks the user while it waits.
+pub struct Dialog {
+    /// `alert`, `confirm`, `prompt` or `leave`.
+    pub kind: &'static str,
+    /// The host that the page is from.
+    pub who: String,
+    pub text: String,
+    /// What is in the field at first.
+    pub value: String,
+}
+static ASK: std::sync::OnceLock<fn(&Dialog) -> Option<String>> = std::sync::OnceLock::new();
+/// Says how to ask the user. Without that, nobody is there to agree.
+pub fn ask_with(f: fn(&Dialog) -> Option<String>) {
+    let _ = ASK.set(f);
+}
+/// Asks the user, or gives nothing at all if there is nobody to ask.
+pub(crate) fn ask(vm: &mut Vm, kind: &'static str, text: String, value: String) -> Option<Option<String>> {
+    let f = ASK.get()?;
+    let who = core_ref(vm).url.host.as_ref().map_or(String::new(), |h| h.to_string());
+    Some(f(&Dialog { kind, who, text, value }))
 }
 static TIDY: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 /// Says how the allocator gives back what the current thread has freed.

@@ -347,8 +347,10 @@ abortSignal = (signal, reason = error('AbortError', 'signal is aborted without r
 };
 register('onAbort', (signal, f) => { signalState(signal).steps.push(f); });
 expose('AbortSignal', AbortSignal);
+let setSignal;
 class AbortController {
   #signal = new AbortSignal(SECRET);
+  static { setSignal = (c, s) => { c.#signal = s; }; }
   get signal() { return this.#signal; }
   abort(reason = undefined) { abortSignal(this.#signal, reason); }
 }

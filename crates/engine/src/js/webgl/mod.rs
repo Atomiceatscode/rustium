@@ -1135,8 +1135,8 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         })),
         // The program of a part of the boot code.
         M::Fn("part", 1, |vm, _, args| {
-            let (text, url, _) = PARTS[vm.to_uint32(arg(args, 0))? as usize];
-            vm.run_internal(text, url)
+            let p = &PARTS[vm.to_uint32(arg(args, 0))? as usize];
+            vm.run_internal(p.source, p.url)
         }),
         // Puts constants on a class or object: names with values.
         M::Fn("constants", 2, |vm, _, args| {

@@ -997,7 +997,16 @@ register('workletScope', (sampleRate, portId) => {
 
 const partsRun = [], shared = { Object, Reflect, Map, WeakMap, TypeError, Promise, Event, setTimeout, secret, SECRET, expose, extend, error, need, dictionary, call, isView: ArrayBuffer.isView,
   Blob, EventTarget, Set, clearTimeout, streamLists, trackOf, watchTrack, watchStream, captureSinks,
+  Date, Number, String, Array, Math, RegExp, AbortSignal, AbortController, JSON, WeakSet, abortSignal, signalState, setSignal, sequence, usv, URL, origin, pageParts, isPage: N.isPage(), consent, askFor, permissionsSeen,
   canvasOf, contextOf, offscreen, OffscreenCanvas, ImageData, imageBytes, ImageBitmap: global.ImageBitmap };
 function lazily(i) { return partsRun[i] ??= N.part(i)(N, global, shared); }
 register('part', lazily);
+const isNavigator = (o) => { if (o !== navigator) throw new TypeError('Illegal invocation'); };
+const platformPart = () => lazily(2);
+if (global.isSecureContext) {
+  extend(Navigator.prototype, { get locks() { isNavigator(this); return platformPart().locks; }, get storage() { isNavigator(this); return platformPart().storage; }, get userAgentData() { isNavigator(this); return platformPart().userAgentData; } });
+  if (N.isPage()) extend(global, { get cookieStore() { windowOnly(this ?? global); return platformPart().cookieStore; } });
+}
+extend(Navigator.prototype, { get mediaCapabilities() { isNavigator(this); return platformPart().mediaCapabilities; } });
+replaceable('scheduler', () => platformPart().scheduler);
 })
