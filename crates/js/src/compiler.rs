@@ -123,6 +123,7 @@ pub fn compile(f: &Func, unit: &Rc<Unit>, atoms: &mut Atoms, part: Part) -> Resu
         arguments: None,
         mapped: None,
         unit: unit.clone(),
+        heat: Default::default(),
     };
     let mut c = Compiler {
         atoms,

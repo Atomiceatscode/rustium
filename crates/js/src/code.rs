@@ -246,6 +246,7 @@ pub enum Op {
 
 /// Remembers where a property was found last time.
 #[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
 pub struct Cache {
     /// Shape of the receiver, or 0 if empty.
     pub shape: u32,
@@ -351,6 +352,7 @@ pub struct Code {
     /// Environment slots of the parameters that `arguments` is linked to.
     pub mapped: Option<Vec<u16>>,
     pub unit: Rc<Unit>,
+    pub heat: crate::jit::Heat,
 }
 
 impl Code {

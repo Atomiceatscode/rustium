@@ -285,6 +285,8 @@ pub struct Vm {
     /// Belongs to the embedder.
     pub host: Option<Box<dyn std::any::Any>>,
     pub(crate) ticks: u32,
+    /// Where compiled functions are.
+    pub(crate) machine_code: crate::jit::Pool,
     /// Native recursion must not go below this address.
     stack_limit: usize,
     pub(crate) empty_func: Rc<Func>,
@@ -351,6 +353,7 @@ impl Vm {
             wasm: Default::default(),
             host: None,
             ticks: TICKS,
+            machine_code: Default::default(),
             stack_limit: 0,
             empty_func: func,
             random: seed(),

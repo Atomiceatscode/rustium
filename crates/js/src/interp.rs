@@ -5,6 +5,7 @@ use crate::atoms::{self as a, Atom};
 use crate::code::*;
 use crate::convert::{number_op, Hint};
 use crate::heap::*;
+use crate::jit;
 use crate::number::to_int32;
 use crate::object::{Desc, Prop};
 use crate::regex::Regex;
@@ -14,11 +15,11 @@ use std::cmp::Ordering;
 use std::rc::Rc;
 
 /// `Cache::holder` for properties of the receiver itself.
-const OWN: u32 = u32::MAX;
+pub(crate) const OWN: u32 = u32::MAX;
 /// The property gets added; `slot` holds the epoch and `epoch` the new shape.
-const ADD: u32 = u32::MAX - 1;
+pub(crate) const ADD: u32 = u32::MAX - 1;
 /// A script-level lexical variable, whose number is in `slot`.
-const LEXICAL: u32 = u32::MAX - 2;
+pub(crate) const LEXICAL: u32 = u32::MAX - 2;
 /// Added to `Cache::slot` for a property with a getter.
 const GETTER: u32 = 1 << 31;
 
@@ -51,6 +52,7 @@ impl Vm {
             self.top = base + code.nregs as usize;
             let regs = self.stack[base - 2..self.top].as_mut_ptr();
             let ops = &code.ops[..];
+            let mut fast = jit::warm(self, &code, 1);
 
             // SAFETY: the compiler counts in `nregs` every register it uses,
             // so all of them lie inside the slice taken above, two registers
@@ -134,6 +136,20 @@ impl Vm {
                     };
                 }
 
+                if let Some(f) = fast.filter(|f| f.has(pc)) {
+                    let entry = jit::Entry {
+                        // SAFETY: the registers start two in, as above.
+                        regs: unsafe { regs.add(2) },
+                        env: self.heap.envs.as_ptr().wrapping_add(env.i()),
+                        objs: self.heap.objs.as_mut_ptr(),
+                        caches: code.caches.as_ptr(),
+                        envs: self.heap.envs.as_ptr(),
+                        vm: self,
+                    };
+                    // SAFETY: all of this belongs to this frame, and none of it
+                    // moves while the code runs.
+                    pc = unsafe { f.run(pc, &entry) };
+                }
                 let op = &ops[pc];
                 self.pc = pc;
                 pc += 1;
@@ -371,6 +387,9 @@ impl Vm {
                             if self.hooks.tick.is_some_and(|f| !f(self)) {
                                 break 'run Value::Empty;
                             }
+                        }
+                        if fast.is_none() {
+                            fast = jit::warm(self, &code, 1);
                         }
                     }
                     Op::JTrue { s, to } => {

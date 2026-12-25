@@ -9,6 +9,7 @@ pub mod compiler;
 pub mod convert;
 pub mod heap;
 mod interp;
+mod jit;
 pub mod lexer;
 pub mod module;
 pub mod number;

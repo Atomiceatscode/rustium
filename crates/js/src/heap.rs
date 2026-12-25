@@ -341,6 +341,8 @@ fn copy_table(t: &Table, len: u32) -> Table {
 
 // ---- objects ----------------------------------------------------------
 
+/// The tag is a word of its own, for machine code.
+#[repr(u64)]
 pub enum Elems {
     /// Plain data properties. Holes are `Empty`.
     Dense(Vec<Value>),
@@ -649,9 +651,16 @@ pub struct Trace {
     pub frames: Vec<(Rc<Code>, u32, Str)>,
 }
 
+/// The tags of the two kinds that machine code looks at.
+pub const ARRAY_KIND: i32 = 1;
+pub const TYPED_KIND: i32 = 2;
+
+/// The tag comes first, and the length of an array right after it.
+#[repr(u32)]
 pub enum Kind {
     Ordinary,
     Array { len: u32, fixed: bool },
+    TypedArray(Box<TypedArray>),
     Closure(Box<Closure>),
     Native(Box<NativeFn>),
     Bound { target: ObjId, this: Value, args: Vec<Value> },
@@ -684,7 +693,6 @@ pub enum Kind {
     Proxy { target: Option<ObjId>, handler: Option<ObjId>, callable: bool, constructor: bool },
     Coroutine(Box<Coroutine>),
     Buffer(Box<Buffer>),
-    TypedArray(Box<TypedArray>),
     DataView(Box<TypedArray>),
     /// `arguments`, with the environment slots its elements are linked to.
     Arguments { env: EnvId, mapped: Vec<Option<u16>> },

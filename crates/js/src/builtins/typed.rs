@@ -195,7 +195,7 @@ impl Vm {
         }
         true
     }
-    fn typed_load(&self, o: ObjId, i: usize) -> Option<f64> {
+    pub(crate) fn typed_load(&self, o: ObjId, i: usize) -> Option<f64> {
         let (buffer, ty, at) = self.typed_place(o, i)?;
         let Kind::Buffer(b) = &self.heap[buffer].kind else { return None };
         let (None, Some(data)) = (b.max, &b.data) else { return None };
