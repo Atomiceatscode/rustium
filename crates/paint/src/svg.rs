@@ -197,7 +197,7 @@ pub fn render_document_with(source: &str, min_pixels: f32, fragment: &str, load:
     let v = Vector { source: source.into(), fragment: fragment.into(), width, height, ratio, images };
     let size = crate::bitmap::default_size(width, height, ratio);
     if size.0 <= 0.0 || size.1 <= 0.0 {
-        return Some(Bitmap { width: 1, height: 1, size, pixels: vec![[0; 4]], vector: Some(Arc::new(v)), turned: 0 });
+        return Some(Bitmap { width: 1, height: 1, size, pixels: vec![[0; 4]], vector: Some(Arc::new(v)), turned: 0, exact: None });
     }
     let (mut b, region) = draw_vector(&v, size, false, &|w, h| {
         let k = (min_pixels / w.max(h)).max(1.0).min(4096.0 / w.max(h));
@@ -279,7 +279,7 @@ fn draw_vector(v: &Vector, size: (f32, f32), dark: bool, pixels: &dyn Fn(f32, f3
     } else {
         run(None);
     }
-    Some((Bitmap { width: pw as u32, height: ph as u32, size: (w, h), pixels: canvas.pixels, vector: None, turned: 0 }, part))
+    Some((Bitmap { width: pw as u32, height: ph as u32, size: (w, h), pixels: canvas.pixels, vector: None, turned: 0, exact: None }, part))
 }
 
 fn keyword<'a>(s: &'a ComputedStyle, name: &str) -> &'a str {

@@ -1766,6 +1766,7 @@ dependencies = [
  "rustium-audio",
  "rustium-css",
  "rustium-dom",
+ "rustium-gl",
  "rustium-html",
  "rustium-js",
  "rustium-layout",
@@ -1775,6 +1776,13 @@ dependencies = [
  "rustium-url",
  "unicode-normalization",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "rustium-gl"
+version = "0.1.0"
+dependencies = [
+ "windows",
 ]
 
 [[package]]

@@ -27,6 +27,7 @@ pub use date::{abbreviation, local_parts, now, set_local_zone, to_iso, Parts};
 pub use dispose::Disposer;
 pub(crate) use error::error as new_error;
 pub use intl::IntlObject;
+pub use typed::{f16_to_f64, f64_to_f16};
 
 /// Creates all standard objects.
 pub(crate) fn install(vm: &mut Vm) {

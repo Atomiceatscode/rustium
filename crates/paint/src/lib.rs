@@ -15,7 +15,7 @@ mod selection;
 mod space;
 mod svg;
 
-pub use bitmap::Bitmap;
+pub use bitmap::{Bitmap, Exact};
 pub use blend::Operator;
 pub use canvas::{Bounds, Canvas, Clip, Corners, Matrix, Path, Pixel, Rect};
 pub use effects::filter;
@@ -139,7 +139,7 @@ impl Resources {
         let make = || {
             let rows = (y0..y1).map(|y| (y * b.width) as usize);
             let pixels = rows.flat_map(|r| b.pixels[r + x0 as usize..r + x1 as usize].iter().copied()).collect();
-            Rc::new(Bitmap { width: x1 - x0, height: y1 - y0, size: ((x1 - x0) as f32, (y1 - y0) as f32), pixels, vector: None, turned: 0 })
+            Rc::new(Bitmap { width: x1 - x0, height: y1 - y0, size: ((x1 - x0) as f32, (y1 - y0) as f32), pixels, vector: None, turned: 0, exact: None })
         };
         self.parts.entry((Rc::as_ptr(b) as usize, [x0, y0, x1, y1])).or_insert_with(make).clone()
     }

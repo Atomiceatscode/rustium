@@ -2046,6 +2046,15 @@ impl Core {
     pub(crate) fn paint_over(&mut self, canvas: &mut Canvas) {
         self.paint_with(canvas, rustium_paint::paint_over);
     }
+    /// After a frame, contexts of WebGL count as shown, whether or not
+    /// anybody looks at the page.
+    pub(crate) fn show_contexts(&self) {
+        for (n, s) in &self.canvases {
+            if self.doc.is_connected(*n) && self.styles.get(*n).is_some() {
+                s.show();
+            }
+        }
+    }
     fn paint_with(&mut self, canvas: &mut Canvas, paint: fn(&Scene, &mut Canvas, &mut FontContext, &mut Resources)) {
         self.keep_places();
         if std::mem::take(&mut self.canvas_changed) {

@@ -319,7 +319,38 @@ fn mend_png(bytes: &[u8]) -> Option<Vec<u8>> {
     }
     (out != bytes).then_some(out)
 }
+/// The pixels of an image with colours that alpha is not multiplied into.
+pub(crate) fn exact_pixels(b: &Bitmap) -> Arc<Vec<[u8; 4]>> {
+    match &b.exact {
+        Some(rustium_paint::Exact::Pixels(p)) => return p.clone(),
+        Some(rustium_paint::Exact::File(f)) => {
+            if let Some((rgba, ..)) = decode_rgba(f).or_else(|| decode_rgba(&mend_png(f)?)) {
+                if (rgba.width(), rgba.height()) == (b.width, b.height) {
+                    return Arc::new(rgba.as_chunks::<4>().0.to_vec());
+                }
+            }
+        }
+        None => {}
+    }
+    Arc::new(b.pixels.iter().map(crate::js::straight).collect())
+}
 fn decode_picture(bytes: &[u8]) -> Option<Bitmap> {
+    let (rgba, orientation, exif, (w, h)) = decode_rgba(bytes)?;
+    let own = own_size(&exif, w, h);
+    let mut b = Bitmap::from_rgba(rgba.width(), rgba.height(), &rgba);
+    b.turned = orientation.map_or(0, |o| o.to_exif());
+    if rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 255 && *p != [0; 4]) {
+        b.exact = Some(rustium_paint::Exact::File(Arc::new(bytes.to_vec())));
+    }
+    if let Some((w, h)) = own {
+        b.size = if b.turned > 4 { (h, w) } else { (w, h) };
+    }
+    Some(b)
+}
+type Decoded = (image::RgbaImage, Option<image::metadata::Orientation>, Vec<u8>, (f32, f32));
+/// The pixels of a file, how they were turned, its notes, and its size before
+/// it was turned.
+fn decode_rgba(bytes: &[u8]) -> Option<Decoded> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(16384);
@@ -329,17 +360,11 @@ fn decode_picture(bytes: &[u8]) -> Option<Bitmap> {
     let exif = image::ImageDecoder::exif_metadata(&mut decoder).ok().flatten().unwrap_or_default();
     let orientation = image::ImageDecoder::orientation(&mut decoder).ok();
     let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
-    let own = own_size(&exif, img.width() as f32, img.height() as f32);
+    let size = (img.width() as f32, img.height() as f32);
     if let Some(o) = orientation {
         img.apply_orientation(o);
     }
-    let rgba = img.into_rgba8();
-    let mut b = Bitmap::from_rgba(rgba.width(), rgba.height(), &rgba);
-    b.turned = orientation.map_or(0, |o| o.to_exif());
-    if let Some((w, h)) = own {
-        b.size = if b.turned > 4 { (h, w) } else { (w, h) };
-    }
-    Some(b)
+    Some((img.into_rgba8(), orientation, exif, size))
 }
 /// The size in CSS pixels that the notes in a photo give it: both its
 /// resolution and its size must say so (HTML Standard, "density-corrected

@@ -324,7 +324,7 @@ function updateMedia(e) {
   marchOn(e, false);
   const l = N.mediaBuffered(s.id);
   const t = s.seeking ? s.target : time;
-  const last = s.duration - 0.05;
+  const last = s.duration - Math.min(0.05, s.duration / 2);
   const over = t >= last && (s.complete || s.source !== null && sourceState(s.source).state === 'ended');
   let end = -1;
   for (let i = 0; i < l.length; i += 2) if (t >= l[i] - 0.1 && t < l[i + 1]) end = l[i + 1];

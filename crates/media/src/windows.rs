@@ -484,7 +484,7 @@ fn picture(b: &[u8], o: &Output) -> Option<Bitmap> {
             convert(0, part);
         }
     });
-    Some(Bitmap { width: w as u32, height: h as u32, size: (w as f32, h as f32), pixels, vector: None, turned: 0 })
+    Some(Bitmap { width: w as u32, height: h as u32, size: (w as f32, h as f32), pixels, vector: None, turned: 0, exact: None })
 }
 
 /// The default device for sound.

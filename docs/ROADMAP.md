@@ -11,11 +11,11 @@ The goal is to do everything Chromium does. That is a very large goal, so the or
 ## Then
 
 - [x] `@starting-style`, `@scope`, `revert` and `revert-layer`
-- [ ] Right-to-left text
-- [ ] SMIL animations
+- [x] Right-to-left text
+- [x] SMIL animations
 - [x] Colour emoji
 - [ ] HTTP/3 and a disk cache
-- [ ] Service workers
+- [x] Service workers
 - [ ] Every CSS module measured with reftests
 - [ ] Temporal, `Intl` beyond English
 
@@ -26,7 +26,8 @@ The goal is to do everything Chromium does. That is a very large goal, so the or
 - [x] A compiler from JavaScript to machine code, for x86-64
 - [ ] A second one that optimises what runs most
 - [ ] A compiler to machine code for WebAssembly, and its modules in `import`
-- [ ] GPU rendering, WebGL and WebGPU
+- [ ] GPU rendering and WebGPU
+- [ ] WebRTC
 - [ ] Developer tools
 - [ ] Accessibility tree
 - [ ] Linux and macOS
@@ -49,6 +50,8 @@ The goal is to do everything Chromium does. That is a very large goal, so the or
 - [x] A runner for reftests
 - [x] Audio and video, with media source extensions
 - [x] IndexedDB, in memory
+- [x] Web Audio
+- [x] WebGL and WebGL 2, with a shader translator of its own
 - [x] CSS font loading and `@property`
 - [x] Fetch, XMLHttpRequest, WebSocket, CORS
 - [x] Web workers, shared workers, transferable objects

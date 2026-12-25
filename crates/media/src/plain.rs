@@ -92,7 +92,7 @@ impl Plain {
                     return Err(Broken("bad format of samples"));
                 }
                 let shape = Shape::Audio { rate, channels };
-                let track = Arc::new(Track { id: 1, codec: Codec::Pcm(bits as u8, float), shape, config: Vec::new() });
+                let track = Arc::new(Track { id: 1, codec: Codec::Pcm(bits as u8, float), shape, config: Vec::new(), turn: 0, aspect: 1.0 });
                 let step = channels as u32 * bits as u32 / 8;
                 // Files that were recorded live do not know their size.
                 let open = size == 0 || size >= u32::MAX - 64;
@@ -169,7 +169,7 @@ impl Plain {
             if self.track.is_none() {
                 self.what = What::Frames(Some(is_mp3));
                 let (codec, config) = if is_mp3 { (Codec::Mp3, Vec::new()) } else { (Codec::Aac, f.config) };
-                let track = Track { id: 1, codec, shape: Shape::Audio { rate: f.rate, channels: f.channels }, config };
+                let track = Track { id: 1, codec, shape: Shape::Audio { rate: f.rate, channels: f.channels }, config, turn: 0, aspect: 1.0 };
                 let track = Arc::new(track);
                 out.push(Item::Start { tracks: vec![track.clone()], duration: None });
                 self.track = Some(track);

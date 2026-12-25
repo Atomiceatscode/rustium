@@ -1,7 +1,7 @@
 use crate::*;
 
 fn video(id: u32) -> Arc<Track> {
-    Arc::new(Track { id, codec: Codec::H264, shape: Shape::Video { width: 16, height: 16 }, config: Vec::new() })
+    Arc::new(Track { id, codec: Codec::H264, shape: Shape::Video { width: 16, height: 16 }, config: Vec::new(), turn: 0, aspect: 1.0 })
 }
 fn packet(t: &Arc<Track>, at: f64, key: bool) -> Packet {
     Packet { track: t.clone(), dts: at, pts: at, duration: 0.1, key, data: [0u8; 10].into() }

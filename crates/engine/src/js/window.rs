@@ -156,6 +156,7 @@ pub(crate) fn tick(vm: &mut Vm) {
         }
     }
     let limit = now(vm);
+    super::webgl::next_task(vm);
     loop {
         let list = &js(vm).timers.list;
         let next = list.iter().enumerate().filter(|t| t.1.due <= limit).min_by(|a, b| {
@@ -179,6 +180,7 @@ pub(crate) fn tick(vm: &mut Vm) {
         crate::interact::autofocus(vm);
         core(vm).step_animations(time);
         frame(vm, time);
+        core(vm).show_contexts();
         crate::interact::settle_focus(vm);
     }
     if js(vm).showing && std::mem::take(&mut js(vm).drawn) {

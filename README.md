@@ -95,25 +95,23 @@ cargo run --release -p rustium-js -- -e "[1, 2, 3].map(x => x ** 2).join()"
 | **HTML** | Parser that passes the shared suite, forms, frames, custom elements, shadow DOM, templates |
 | **CSS** | Cascade layers, nesting, custom properties, media and container queries, `:has()`, animations and transitions |
 | **Layout** | Block, inline, floats, positioning, tables, flexbox, grid |
-| **Painting** | Anti-aliased software renderer: gradients, shadows, rounded corners, 2D and 3D transforms, filters, blending, masks, clip paths, SVG |
-| **JavaScript** | Classes, modules, async, generators, proxies, BigInt, typed arrays, `using`, on a bytecode interpreter |
-| **Web APIs** | DOM, fetch, XHR, WebSocket, canvas 2D, web and shared workers, messaging, blobs, storage, IndexedDB, observers, streams, compression, `crypto.subtle`, WebAssembly |
-| **Audio and video** | MP4, WebM, MP3, AAC and WAV files, media source extensions as streaming sites use them, controls; decoded by Media Foundation |
-| **Text** | Shaping, ligatures, font fallback across scripts, WOFF and WOFF2, every legacy encoding |
+| **Painting** | Anti-aliased software renderer: gradients, shadows, rounded corners, 2D and 3D transforms, filters, blending, masks, clip paths, SVG and its animations |
+| **JavaScript** | Classes, modules, async, generators, proxies, BigInt, typed arrays, `using`, on a bytecode interpreter with a compiler to x86-64 machine code |
+| **Web APIs** | DOM, fetch, XHR, WebSocket, canvas 2D, WebGL and WebGL 2, Web Audio, web, shared and service workers, messaging, blobs, storage, IndexedDB, observers, streams, compression, `crypto.subtle`, WebAssembly |
+| **Audio and video** | MP4, WebM, Ogg, MP3, AAC, FLAC and WAV files, media source extensions as streaming sites use them, captions, controls; decoded by Media Foundation |
+| **Text** | Shaping, ligatures, both directions of writing, font fallback across scripts, WOFF and WOFF2, every legacy encoding |
 | **Network** | HTTP/1.1 and HTTP/2, TLS 1.2 and 1.3, brotli and gzip, a cache in memory, cookies, CORS |
 | **Browser** | Tabs, history, zoom, an address bar that also searches, a dark interface, headless mode |
 
 ### What doesn't work yet
 
-- WebGL, WebGPU, WebRTC and Web Audio
-- Vorbis sound, text tracks, protected video
-- Service workers
+- WebGPU and WebRTC
+- Protected video
 - HTTP/3, a cache on disk
-- Right-to-left text, SMIL animations
 - `Temporal`
 - `Intl` in languages other than English
-- Extensions, developer tools, downloads, find in page
-- Profiles: cookies, storage and databases last until the program ends
+- Extensions, developer tools, find in page
+- Profiles: cookies, storage, databases and service workers last until the program ends
 - Scripts run on the window's thread, so a long one freezes the window
 - Only Windows has been tried
 

@@ -2,7 +2,7 @@
 
 use crate::buffer::{Buffer, Ranges};
 use crate::system::{self, Decoder, Speaker};
-use crate::{Shape, Packet, Track};
+use crate::{Packet, Track};
 use rustium_paint::Bitmap;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -346,11 +346,27 @@ impl Stream {
 }
 /// Pixels are not always square, so the file has the last word on the size.
 fn fit(list: &mut [Decoded], t: &Track) {
-    let Shape::Video { width, height } = t.shape else { return };
+    let Some((width, height)) = t.size() else { return };
     for d in list {
         if let Decoded::Video { bitmap, .. } = d {
+            turn(bitmap, t.turn);
             bitmap.size = (width as f32, height as f32);
         }
+    }
+}
+
+/// Turns a picture to the right by some quarters.
+fn turn(b: &mut Bitmap, quarters: u8) {
+    let (w, h) = (b.width as usize, b.height as usize);
+    let old = &b.pixels;
+    b.pixels = match quarters {
+        1 => (0..w).flat_map(|x| (0..h).rev().map(move |y| old[y * w + x])).collect(),
+        2 => old.iter().rev().copied().collect(),
+        3 => (0..w).rev().flat_map(|x| (0..h).map(move |y| old[y * w + x])).collect(),
+        _ => return,
+    };
+    if quarters % 2 == 1 {
+        (b.width, b.height) = (b.height, b.width);
     }
 }
 

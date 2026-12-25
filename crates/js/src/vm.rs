@@ -107,6 +107,8 @@ pub struct Hooks {
     pub code: Option<fn(&mut Vm, &[Value], &str, bool) -> Res<Option<String>>>,
     /// The text of an object that stands for code.
     pub code_text: Option<fn(&mut Vm, Value) -> Option<String>>,
+    /// Makes the value of a property that the embedder has only announced.
+    pub materialize: Option<fn(&mut Vm, ObjId, PropKey) -> Value>,
     /// Completes `import.meta`.
     pub import_meta: Option<fn(&mut Vm, u32, ObjId)>,
     pub get_own: Option<fn(&mut Vm, ObjId, PropKey) -> Res<Option<Prop>>>,

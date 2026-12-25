@@ -232,7 +232,7 @@ impl Vm {
     }
 
     /// Creates properties that most programs never look at.
-    fn materialize(&mut self, o: ObjId, _key: PropKey) -> Value {
+    fn materialize(&mut self, o: ObjId, key: PropKey) -> Value {
         match &self.heap[o].kind {
             Kind::Closure(c) => {
                 let (generator, is_async) = (c.func.is_generator, c.func.is_async);
@@ -249,7 +249,7 @@ impl Vm {
                 let s = self.format_trace(&t);
                 self.new_str(s)
             }
-            _ => Value::Undefined,
+            _ => self.hooks.materialize.map_or(Value::Undefined, |f| f(self, o, key)),
         }
     }
 

@@ -93,7 +93,7 @@ fn drawing(r: Response) -> Drawing {
         page.update();
         let mut c = Canvas::new(w as i32, h as i32);
         page.paint_over(&mut c);
-        let b = Bitmap { width: w, height: h, size, pixels: c.pixels, vector: None, turned: 0 };
+        let b = Bitmap { width: w, height: h, size, pixels: c.pixels, vector: None, turned: 0, exact: None };
         let next = page.next_wake().map(|t| (t.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.0).max(FRAME));
         Some((b, next))
     })

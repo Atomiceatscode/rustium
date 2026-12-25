@@ -289,8 +289,16 @@ class ImageBitmapRenderingContext {
 expose('ImageBitmapRenderingContext', ImageBitmapRenderingContext);
 function getContext(canvas, kind, options, make) {
   kind = `${kind}`;
+  if (kind === 'experimental-webgl') kind = 'webgl';
   const old = contextOf.get(canvas);
   if (old) return old.kind === kind ? old.context : null;
+  if (kind === 'webgl' || kind === 'webgl2') {
+    const l = lazily(0)(canvas, kind === 'webgl2', options, make(null));
+    if (!l) return null;
+    make(l[1]);
+    contextOf.set(canvas, { kind, context: l[0] });
+    return l[0];
+  }
   if (kind !== '2d' && kind !== 'bitmaprenderer') return null;
   const c = make(options?.alpha === false);
   canvasOf.set(c, canvas);
@@ -301,7 +309,7 @@ function getContext(canvas, kind, options, make) {
 }
 const asBlob = (canvas, type, quality) => { const r = N.canvasEncode(canvas, type === undefined ? 'image/png' : `${type}`, quality); return r && new Blob([r[1]], { type: r[0] }); };
 extend(global.HTMLCanvasElement.prototype, {
-  getContext(kind, options = null) { need(arguments, 1, 'getContext', 'HTMLCanvasElement'); return getContext(this, kind, options, (opaque) => N.context2d(this, opaque)); },
+  getContext(kind, options = null) { need(arguments, 1, 'getContext', 'HTMLCanvasElement'); return getContext(this, kind, options, (opaque) => typeof opaque === 'boolean' ? N.context2d(this, opaque) : this); },
   toDataURL(type = 'image/png', quality = undefined) {
     if (!this.width || !this.height) return 'data:,';
     const r = N.canvasEncode(this, `${type}`, quality);
@@ -338,7 +346,8 @@ register('showCanvases', () => {
     const port = screens.get(o);
     if (!port) shown.delete(o);
     else if (contextOf.has(o) && N.canvasTake(offscreen(o)) && o.width && o.height) {
-      const b = N.newImageBitmap(offscreen(o), 0, 0, 0, 0, 0, 0, false);
+      const b = N.newImageBitmap(offscreen(o), 0, 0, 0, 0, 0, 0, false, false);
+      N.canvasShown(offscreen(o), false);
       port.postMessage(b, [b]);
     }
   }
@@ -350,9 +359,9 @@ class OffscreenCanvas extends EventTarget {
   get width() { return this.#w; } set width(v) { this.#w = v >>> 0; this.#resize(); }
   get height() { return this.#h; } set height(v) { this.#h = v >>> 0; this.#resize(); }
   static surface(o) { return o.#c ??= N.context2d(null, false, o.#w, o.#h); }
-  getContext(kind, options = null) { if (goneCanvases.has(this)) throw error('InvalidStateError', "Failed to execute 'getContext' on 'OffscreenCanvas': OffscreenCanvas object is detached"); return getContext(this, kind, options, (opaque) => this.#c = N.context2d(null, opaque, this.#w, this.#h)); }
+  getContext(kind, options = null) { if (goneCanvases.has(this)) throw error('InvalidStateError', "Failed to execute 'getContext' on 'OffscreenCanvas': OffscreenCanvas object is detached"); return getContext(this, kind, options, (opaque) => opaque === null ? null : this.#c = typeof opaque === 'boolean' ? N.context2d(null, opaque, this.#w, this.#h) : opaque); }
   async convertToBlob({ type = 'image/png', quality } = {}) { return asBlob(offscreen(this), type, quality); }
-  transferToImageBitmap() { const c = offscreen(this), b = N.newImageBitmap(c, 0, 0, 0, 0, 0, 0, false); c.reset(); return b; }
+  transferToImageBitmap() { const c = offscreen(this), b = N.newImageBitmap(c, 0, 0, 0, 0, 0, 0, false, false); if (!N.canvasShown(c, true)) c.reset(); return b; }
 }
 const offscreen = OffscreenCanvas.surface;
 delete OffscreenCanvas.surface;
@@ -378,9 +387,9 @@ extend(global, {
     if (image instanceof Blob) {
       image = N.decodeImage(blobBytes(image), image.type);
       if (!image) throw error('InvalidStateError', 'The source image could not be decoded.');
-    } else if (image instanceof ImageData) image = N.bitmapFromPixels(...imageBytes(image));
+    } else if (image instanceof ImageData) image = N.bitmapFromPixels(...imageBytes(image), true);
     else if (image instanceof OffscreenCanvas) image = offscreen(image);
-    return N.newImageBitmap(image, x, y, w, h, o.resizeWidth ?? 0, o.resizeHeight ?? 0, o.imageOrientation === 'flipY');
+    return N.newImageBitmap(image, x, y, w, h, o.resizeWidth ?? 0, o.resizeHeight ?? 0, o.imageOrientation === 'flipY', o.premultiplyAlpha === 'none');
   },
 });
 
@@ -400,7 +409,7 @@ for (const name of ['DOMMatrixReadOnly', 'DOMMatrix']) {
 {
   const { ImageBitmap } = global;
   const write = (b, put) => { const l = N.imagePixels(b); if (!l) throw error('DataCloneError', 'An ImageBitmap with data from another origin could not be cloned.'); l.forEach(put.raw); };
-  const read = (raw) => { const w = raw(), h = raw(); return N.bitmapFromPixels(raw(), w, h); };
+  const read = (raw) => { const w = raw(), h = raw(), exact = raw(); return N.bitmapFromPixels(raw(), w, h, exact); };
   copies('ImageBitmap', (v) => v instanceof ImageBitmap && v.width > 0, write, (get) => read(get.raw));
   moves('ImageBitmap', (v) => v instanceof ImageBitmap, (b) => b.width === 0, (b, put) => { write(b, put); b.close(); }, read);
 }

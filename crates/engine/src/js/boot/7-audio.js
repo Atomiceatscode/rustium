@@ -1053,4 +1053,11 @@ register('workletScope', (sampleRate, portId) => {
     } finally { frame = -1; }
   });
 });
+
+// ---- parts that run when they are needed ---------------------------------
+
+const partsRun = [], shared = { Object, Reflect, Map, WeakMap, TypeError, Promise, Event, setTimeout, secret, SECRET, expose, extend, error, need, dictionary, call, isView: ArrayBuffer.isView,
+  canvasOf, contextOf, offscreen, OffscreenCanvas, ImageData, imageBytes, ImageBitmap: global.ImageBitmap };
+function lazily(i) { return partsRun[i] ??= N.part(i)(N, global, shared); }
+register('part', lazily);
 })

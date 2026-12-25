@@ -136,7 +136,7 @@ impl Flac {
         let mut config = b[4..42].to_vec();
         let (rate, channels, total) = shape(&config).ok_or(Broken("bad FLAC header"))?;
         config[0] |= 0x80;
-        let track = Arc::new(Track { id: 1, codec: Codec::Flac, shape: Shape::Audio { rate, channels }, config });
+        let track = Arc::new(Track { id: 1, codec: Codec::Flac, shape: Shape::Audio { rate, channels }, config, turn: 0, aspect: 1.0 });
         let duration = (total > 0).then_some(total as f64 / rate as f64);
         out.push(Item::Start { tracks: vec![track.clone()], duration });
         (self.track, self.total, self.at) = (Some(track), total, at as u64);

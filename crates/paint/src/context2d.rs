@@ -499,7 +499,11 @@ impl Context2d {
         let (sx, sy) = (m.0[0].hypot(m.0[1]) * kx, m.0[2].hypot(m.0[3]) * ky);
         let small = self.state.smooth && (sx < 0.75 || sy < 0.75);
         let fit = |n: f32, k: f32| (n * k.min(1.0)).ceil().max(1.0) as u32;
-        let bitmap = if small { Rc::new(b.scaled(fit(bw, sx), fit(bh, sy))) } else { b.clone() };
+        let own = |n: f32, k: f32| (n * k).round().clamp(1.0, 8192.0) as u32;
+        let redrawn = if b.vector.is_some() { b.drawn_at(own(bw, sx), own(bh, sy)) } else { None };
+        let bitmap = if let Some(b) = redrawn {
+            b
+        } else if small { Rc::new(b.scaled(fit(bw, sx), fit(bh, sy))) } else { b.clone() };
         let to_device = m.then(Matrix::translate(whole.x0, whole.y0)).then(Matrix::scale(whole.w(), whole.h()));
         let Some(inverse) = to_device.invert() else { return };
         let paint = ImagePaint { bitmap, inverse, repeat: (false, false), smooth: self.state.smooth };
@@ -542,7 +546,7 @@ impl Context2d {
     }
     pub fn bitmap(&self) -> Bitmap {
         let (w, h) = (self.canvas.width as u32, self.canvas.height as u32);
-        Bitmap { width: w, height: h, size: (w as f32, h as f32), pixels: self.canvas.pixels.clone(), vector: None, turned: 0 }
+        Bitmap { width: w, height: h, size: (w as f32, h as f32), pixels: self.canvas.pixels.clone(), vector: None, turned: 0, exact: None }
     }
 
     // ---- text ---------------------------------------------------------

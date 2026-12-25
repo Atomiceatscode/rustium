@@ -142,7 +142,7 @@ impl Stream {
     }
     fn begin(&mut self, codec: Codec, rate: u32, channels: u16, config: Vec<u8>) {
         self.rate = rate;
-        self.track = Some(Arc::new(Track { id: self.serial, codec, shape: Shape::Audio { rate, channels }, config }));
+        self.track = Some(Arc::new(Track { id: self.serial, codec, shape: Shape::Audio { rate, channels }, config, turn: 0, aspect: 1.0 }));
         self.heads.clear();
     }
     fn packet(&mut self, p: Vec<u8>, out: &mut Vec<Item>) -> Read<()> {

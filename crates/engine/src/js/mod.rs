@@ -15,6 +15,7 @@ pub(crate) mod html;
 pub(crate) mod markup;
 mod caches;
 mod audio;
+mod webgl;
 mod service;
 mod idb;
 mod media;
@@ -35,7 +36,7 @@ use rustium_js::vm::*;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-pub(crate) use canvas::{canvas_size, Surface};
+pub(crate) use canvas::{canvas_size, straight, Surface};
 pub(crate) use frames::Frames;
 pub(crate) use node::{keep_from_running, own};
 pub(crate) use event::{field, fire_of, forget_listeners, fire, fire_simple, is_listened, new_event, report, EventData, Target};
@@ -108,6 +109,13 @@ pub(crate) struct Js {
     pub listened: std::collections::HashSet<Str>,
     /// Functions of the self-hosted part, by name.
     pub hosted: HashMap<&'static str, Value>,
+    /// Properties of the global object that parts of the boot code have,
+    /// which have not run yet.
+    pub later: HashMap<PropKey, usize>,
+    /// The prototypes of WebGL's objects.
+    pub gl_protos: Vec<ObjId>,
+    /// What becomes known in the next task.
+    pub gl_waiting: Vec<Rc<webgl::Obj>>,
     /// Callbacks of requests by number.
     pub fetches: HashMap<u32, Value>,
     /// Ends requests whose answers come in parts.
@@ -766,6 +774,65 @@ const BOOT: &str = concat!(
     include_str!("boot/6-worker.js"),
     include_str!("boot/7-audio.js"),
 );
+/// Parts that only run once a page looks for something in them, and the names
+/// that they put on the global object.
+const PARTS: &[(&str, &str, &[&str])] = &[(
+    include_str!("boot/webgl.js"),
+    "internal:webgl.js",
+    &[
+        "WebGLObject",
+        "WebGLBuffer",
+        "WebGLFramebuffer",
+        "WebGLProgram",
+        "WebGLQuery",
+        "WebGLRenderbuffer",
+        "WebGLSampler",
+        "WebGLShader",
+        "WebGLSync",
+        "WebGLTexture",
+        "WebGLTransformFeedback",
+        "WebGLVertexArrayObject",
+        "WebGLUniformLocation",
+        "WebGLActiveInfo",
+        "WebGLShaderPrecisionFormat",
+        "WebGLContextEvent",
+        "WebGLRenderingContext",
+        "WebGL2RenderingContext",
+    ],
+)];
+
+/// Announces what the parts have.
+fn announce(vm: &mut Vm) {
+    let global = vm.global;
+    for (i, (.., names)) in PARTS.iter().enumerate() {
+        for name in *names {
+            let key = vm.heap.key(name);
+            vm.put(global, key, Value::Empty, WC);
+            js(vm).later.insert(key, i);
+        }
+    }
+}
+/// Runs the part that has a property of the global object.
+fn materialize(vm: &mut Vm, o: ObjId, key: PropKey) -> Value {
+    let owner = (0..vm.parked.len() as u32).find(|&r| r != vm.realm && vm.parked[r as usize].global == o).unwrap_or(vm.realm);
+    frames::within(vm, owner, |vm| {
+        if let Some(i) = js(vm).later.get(&key).copied() {
+            run_part(vm, i);
+        }
+        let shape = vm.heap[o].shape;
+        let slot = vm.heap.shapes.find(shape, key).map(|s| vm.heap[o].slots[s.0]);
+        slot.filter(|v| !v.is_empty()).unwrap_or(Value::Undefined)
+    })
+}
+fn run_part(vm: &mut Vm, i: usize) {
+    js(vm).later.retain(|_, p| *p != i);
+    let mark = vm.mark();
+    if let Err(e) = hosted(vm, "part", &[Value::Num(i as f64)]) {
+        let e = vm.error_text(e);
+        eprintln!("rustium: {} failed to start: {e}", PARTS[i].1);
+    }
+    vm.release(mark);
+}
 
 /// Gives a new world the interfaces of the web.
 pub(crate) fn install(vm: &mut Vm) {
@@ -784,6 +851,7 @@ pub(crate) fn install(vm: &mut Vm) {
     vm.hooks.delete = Some(collection::delete);
     vm.hooks.own_keys = Some(collection::own_keys);
     vm.hooks.import = Some(script::import);
+    vm.hooks.materialize = Some(materialize);
     vm.hooks.code_text = Some(|vm, v| {
         let r = hosted(vm, "codeText", &[v]).ok()?;
         matches!(r, Value::Str(_)).then(|| vm.text(r).to_string())
@@ -901,6 +969,8 @@ pub(crate) fn install(vm: &mut Vm) {
     audio::natives(vm, natives);
     crypto::natives(vm, natives);
     custom::natives(vm, natives);
+    webgl::natives(vm, natives);
+    announce(vm);
     match vm.run_internal(BOOT, "internal:boot.js") {
         Ok(boot) => {
             let g = Value::Obj(vm.global);
@@ -1003,6 +1073,7 @@ fn trace_core(core: &Core, out: &mut Vec<Value>) {
 
 /// Runs a task from the event loop.
 pub(crate) fn run_task(vm: &mut Vm, t: Task) {
+    webgl::next_task(vm);
     match t {
         Task::Event { target, kind, bubbles } => {
             let target = target.map_or(Target::Window, Target::Node);

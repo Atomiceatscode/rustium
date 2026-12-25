@@ -4,7 +4,7 @@
 use super::*;
 use crate::core::Dirty;
 use crate::fetcher::{Kind as Load, Payload, Reply};
-use rustium_media::{Broken, Codec, Demuxer, Item, Packet, Player, Shape};
+use rustium_media::{Broken, Codec, Demuxer, Item, Packet, Player};
 use rustium_paint::Bitmap;
 use rustium_audio::Tap;
 use std::sync::{Arc, Mutex};
@@ -25,6 +25,8 @@ pub(crate) struct Media {
     /// Whether a media source has ended, so that all streams last as long as
     /// the longest.
     ended: bool,
+    /// All of a file has come.
+    whole: bool,
 }
 
 /// Where data comes from: the file of the element, or a source buffer.
@@ -144,6 +146,10 @@ impl Media {
     fn ranges(&self, source: Option<u32>) -> Vec<(f64, f64)> {
         let has = self.has(source);
         let mut all: Vec<_> = [false, true].into_iter().filter(|&v| has[v as usize]).map(|v| self.player.ranges(v)).collect();
+        // Streams that turned out to have nothing do not count.
+        if self.whole && source.is_none() && all.iter().any(|l| !l.is_empty()) {
+            all.retain(|l| !l.is_empty());
+        }
         if self.ended {
             let end = all.iter().filter_map(|l| l.last()).map(|r| r.1).fold(0.0, f64::max);
             all.iter_mut().filter_map(|l| l.last_mut()).for_each(|r| r.1 = end);
@@ -261,7 +267,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let core = core(vm);
             let (deliver, load) = (core.env.fetcher.deliver(), core.load);
             let player = Player::new(move || deliver(Reply { load, kind: Load::Media(id), result: Ok(Payload::Nothing) }));
-            let m = Media { player, node, sources: HashMap::new(), seen: 0, hidden: false, picture: None, clean: true, tap: None, ended: false };
+            let m = Media { player, node, sources: HashMap::new(), seen: 0, hidden: false, picture: None, clean: true, tap: None, ended: false, whole: false };
             core.media.insert(id, m);
             Ok(Value::Num(id as f64))
         }),
@@ -291,7 +297,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let mut out = vec![Value::Bool(ok), Value::Num(w.offset)];
             if let Ok(Some(Item::Start { tracks, duration })) = r {
                 out.push(Value::Num(duration.unwrap_or(f64::NAN)));
-                let size = tracks.iter().find_map(|t| if let Shape::Video { width, height } = t.shape { Some((width, height)) } else { None });
+                let size = tracks.iter().find_map(|t| t.size());
                 let (w, h) = size.unwrap_or_default();
                 out.extend([Value::Num(w as f64), Value::Num(h as f64)]);
                 for v in [false, true] {
@@ -384,6 +390,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 "complete" => {
                     m.player.complete(v != 0.0);
                     m.ended = v != 0.0 && !m.sources.contains_key(&0);
+                    m.whole = v != 0.0 && m.sources.contains_key(&0);
                 }
                 "clean" => {
                     m.clean = v != 0.0;

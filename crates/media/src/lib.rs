@@ -66,8 +66,18 @@ pub struct Track {
     pub shape: Shape,
     /// What the decoder has to know, in the form that the MP4 file has it.
     pub config: Vec<u8>,
+    /// Quarters of a turn to the right that pictures need, and how wide a
+    /// pixel is for its height.
+    pub turn: u8,
+    pub aspect: f32,
 }
 impl Track {
+    /// How large its pictures are when shown.
+    pub fn size(&self) -> Option<(u32, u32)> {
+        let Shape::Video { width, height } = self.shape else { return None };
+        let wide = (width as f32 * self.aspect).round() as u32;
+        Some(if self.turn % 2 == 1 { (height, wide) } else { (wide, height) })
+    }
     pub fn is_video(&self) -> bool {
         matches!(self.shape, Shape::Video { .. })
     }

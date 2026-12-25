@@ -29,6 +29,8 @@ struct Stream {
     /// The time of the last block and the shortest step so far.
     last: Option<f64>,
     step: f64,
+    /// Vorbis packets tell how long they are along with the one before.
+    vorbis: Option<(Box<crate::vorbis::Setup>, usize)>,
 }
 
 const EBML: u32 = 0x1a45_dfa3;
@@ -216,7 +218,14 @@ impl Webm {
         s.last = Some(pts);
         let whole = length.map(|n| n as f64 * self.unit / frames.len() as f64);
         for data in frames {
-            let own = if s.track.codec == Codec::Opus { opus_length(data) } else { None };
+            let own = match (&mut s.vorbis, &s.track.shape) {
+                (Some((setup, last)), Shape::Audio { rate, .. }) => setup.block(data).map(|n| {
+                    let old = std::mem::replace(last, n);
+                    if old == 0 { 0.0 } else { (old / 4 + n / 4) as f64 / (*rate).max(1) as f64 }
+                }),
+                _ if s.track.codec == Codec::Opus => opus_length(data),
+                _ => None,
+            };
             // Without any hint, a usual length until the next frame tells.
             let guess = if s.step.is_finite() { s.step } else { 1.0 / 30.0 };
             let duration = whole.or(own).or(s.every).unwrap_or(guess);
@@ -345,7 +354,8 @@ fn stream(b: Bytes) -> Read<Result<Stream, u32>> {
         true => Shape::Video { width, height },
         false => Shape::Audio { rate: rate as u32, channels },
     };
-    Ok(Ok(Stream { track: Arc::new(Track { id, codec, shape, config }), every, last: None, step: f64::INFINITY }))
+    let vorbis = if codec == Codec::Vorbis { crate::vorbis::Setup::new(&config).ok().map(|s| (Box::new(s), 0)) } else { None };
+    Ok(Ok(Stream { vorbis, track: Arc::new(Track { id, codec, shape, config, turn: 0, aspect: 1.0 }), every, last: None, step: f64::INFINITY }))
 }
 
 /// Turns an `OpusHead` (RFC 7845 §5.1) into the contents of a `dOps` box.

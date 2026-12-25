@@ -10,7 +10,7 @@ use rustium_css::values::Cursor;
 use rustium_css::{Color, ComputedStyle};
 use rustium_layout::PageUnits;
 use rustium_paint::context2d::{Align, Baseline, Context2d, Fill, Gradient, GradientKind, Path2d, Pattern};
-use rustium_paint::{Bitmap, Matrix, Operator};
+use rustium_paint::{Bitmap, Exact, Matrix, Operator};
 use std::cell::{Cell, RefCell};
 
 /// Larger canvases stay blank, as pages could otherwise use up all memory.
@@ -25,9 +25,14 @@ pub(crate) struct Surface {
     styles: RefCell<Vec<[Value; 2]>>,
     font: RefCell<Vec<Rc<str>>>,
     changed: Cell<bool>,
+    /// What draws the picture instead of the 2D context.
+    gl: Option<Rc<webgl::Gl>>,
 }
 impl HostData for Surface {
     fn trace(&self, f: &mut dyn FnMut(Value)) {
+        if let Some(g) = &self.gl {
+            g.trace(f);
+        }
         self.styles.borrow().iter().flatten().for_each(|v| f(*v));
     }
 }
@@ -55,6 +60,15 @@ fn blank(size: (u32, u32), opaque: bool) -> Context2d {
 
 impl Surface {
     pub fn resize(&self, size: (u32, u32)) {
+        if let Some(g) = &self.gl {
+            // One that stays as large as it was keeps its picture.
+            if self.size.replace(size) == size {
+                return;
+            }
+            g.resize(size);
+            self.changed.set(true);
+            return;
+        }
         let mut c = self.context.borrow_mut();
         *c = blank(size, c.opaque);
         self.size.set(size);
@@ -64,7 +78,19 @@ impl Surface {
     }
     /// The pixels, if they changed since the last time.
     pub fn take_changes(&self) -> Option<Bitmap> {
+        if let Some(g) = &self.gl {
+            return (self.changed.replace(false) || g.has_changed()).then(|| g.present());
+        }
         self.changed.replace(false).then(|| self.context.borrow().bitmap())
+    }
+    /// Counts a picture of WebGL as shown, though nothing was painted.
+    pub fn show(&self) {
+        if let Some(g) = self.gl.as_ref().filter(|g| self.changed.get() || g.has_changed()) {
+            g.set_shown();
+        }
+    }
+    fn picture(&self) -> Bitmap {
+        self.gl.as_ref().map_or_else(|| self.context.borrow().bitmap(), |g| g.picture())
     }
 }
 
@@ -156,7 +182,7 @@ fn invalid_state(vm: &mut Vm, message: &str) -> Value {
 
 /// The pixels of anything that can be drawn, and whether scripts may see
 /// them. There are none while an image is still loading.
-fn image_source(vm: &mut Vm, v: Value, styled: bool) -> Res<Option<(Rc<Bitmap>, bool)>> {
+pub(super) fn image_source(vm: &mut Vm, v: Value, styled: bool) -> Res<Option<(Rc<Bitmap>, bool)>> {
     if let Some(n) = as_node(vm, v) {
         let core_ = core(vm);
         let e = core_.doc.element(n);
@@ -166,10 +192,7 @@ fn image_source(vm: &mut Vm, v: Value, styled: bool) -> Res<Option<(Rc<Bitmap>, 
                 return Err(invalid_state(vm, "The image argument is a canvas element with a width or height of 0."));
             }
             return Ok(Some(match core_.canvases.get(&n) {
-                Some(s) => {
-                    let c = s.context.borrow();
-                    (Rc::new(c.bitmap()), c.clean)
-                }
+                Some(s) => (Rc::new(s.picture()), s.context.borrow().clean),
                 None => (Rc::new(blank(size, false).bitmap()), true),
             }));
         }
@@ -193,10 +216,10 @@ fn image_source(vm: &mut Vm, v: Value, styled: bool) -> Res<Option<(Rc<Bitmap>, 
             return Ok(core_.video_picture(n));
         }
     } else if let Ok(s) = host_data::<Surface>(vm, v) {
-        let (b, clean) = {
-            let c = s.context.borrow();
-            (Rc::new(c.bitmap()), c.clean)
-        };
+        if s.size.get().0 == 0 || s.size.get().1 == 0 {
+            return Err(invalid_state(vm, "The image argument is a canvas element with a width or height of 0."));
+        }
+        let (b, clean) = (Rc::new(s.picture()), s.context.borrow().clean);
         if b.width == 0 || b.height == 0 {
             return Err(invalid_state(vm, "The image argument is a canvas element with a width or height of 0."));
         }
@@ -213,6 +236,24 @@ fn image_source(vm: &mut Vm, v: Value, styled: bool) -> Res<Option<(Rc<Bitmap>, 
     )))
 }
 
+/// The same with one pixel for each CSS pixel, which only matters for SVG.
+/// The element can say how large that is; without that, those without a size
+/// of their own have none.
+pub(super) fn in_pixels(vm: &mut Vm, b: Rc<Bitmap>, from: Value) -> Rc<Bitmap> {
+    let Some(v) = &b.vector else { return b };
+    let own = |name: &str| {
+        let n = as_node(vm, from)?;
+        core(vm).doc.element(n)?.attr(name)?.trim().parse::<u32>().ok()
+    };
+    let mut own = own;
+    if let (Some(w), Some(h)) = (own("width"), own("height")) {
+        return b.drawn_at(w, h).unwrap_or(b);
+    }
+    if v.width.is_none() || v.height.is_none() {
+        return Rc::new(Bitmap { width: 0, height: 0, size: (0.0, 0.0), pixels: Vec::new(), vector: None, turned: 0, exact: None });
+    }
+    b.drawn_at(b.size.0.round() as u32, b.size.1.round() as u32).unwrap_or(b)
+}
 fn draw_image(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     let s = surface(vm, this)?;
     let Some((b, clean)) = image_source(vm, arg(args, 0), true)? else { return Ok(Value::Undefined) };
@@ -894,23 +935,51 @@ fn new_bitmap(vm: &mut Vm, b: Bitmap, clean: bool) -> Value {
     Value::Obj(new_object(vm, c::IMAGE_BITMAP, 0, Some(Rc::new(BitmapData(RefCell::new(Some(Rc::new(b))), clean)))))
 }
 
-/// Cuts a rectangle out of a bitmap, with nothing where it reaches outside.
-fn crop(b: &Bitmap, [x, y, w, h]: [i32; 4]) -> Bitmap {
+fn crop_list(l: &[[u8; 4]], b: &Bitmap, [x, y, w, h]: [i32; 4]) -> Vec<[u8; 4]> {
     let mut pixels = Vec::with_capacity((w * h) as usize);
     for py in y..y + h {
         for px in x..x + w {
             let inside = px >= 0 && py >= 0 && px < b.width as i32 && py < b.height as i32;
-            pixels.push(if inside { b.pixels[(py * b.width as i32 + px) as usize] } else { [0; 4] });
+            pixels.push(if inside { l[(py * b.width as i32 + px) as usize] } else { [0; 4] });
         }
     }
-    Bitmap { width: w as u32, height: h as u32, size: (w as f32, h as f32), pixels, vector: None, turned: 0 }
+    pixels
+}
+/// Cuts a rectangle out of a bitmap, with nothing where it reaches outside.
+fn crop(b: &Bitmap, [x, y, w, h]: [i32; 4]) -> Bitmap {
+    let pixels = crop_list(&b.pixels, b, [x, y, w, h]);
+    Bitmap { width: w as u32, height: h as u32, size: (w as f32, h as f32), pixels, vector: None, turned: 0, exact: None }
 }
 
 /// A pixel without the alpha that its colours are multiplied by.
-fn straight(p: &[u8; 4]) -> [u8; 4] {
+pub(crate) fn straight(p: &[u8; 4]) -> [u8; 4] {
     let a = p[3] as u32;
     let f = |v: u8| if a == 0 { 0 } else { ((v as u32 * 255 + a / 2) / a).min(255) as u8 };
     [f(p[0]), f(p[1]), f(p[2]), p[3]]
+}
+
+/// The object for a surface of an element or without one.
+pub(super) fn new_surface(vm: &mut Vm, n: Option<NodeId>, size: (u32, u32), opaque: bool, gl: Option<Rc<webgl::Gl>>) -> Value {
+    let s = Rc::new(Surface {
+        context: RefCell::new(blank(if gl.is_some() { (1, 1) } else { size }, opaque)),
+        node: n,
+        size: Cell::new(size),
+        styles: RefCell::default(),
+        font: RefCell::default(),
+        changed: Cell::new(true),
+        gl,
+    });
+    if s.gl.is_none() {
+        s.resize(size);
+    }
+    if let Some(n) = n {
+        core(vm).canvases.insert(n, s.clone());
+        core(vm).canvas_changed = true;
+    }
+    let class = if n.is_some() { c::CANVAS_2D } else { c::OFFSCREEN_2D };
+    let o = Value::Obj(new_object(vm, class, 0, Some(s)));
+    vm.keep(o);
+    o
 }
 
 pub(super) fn natives(vm: &mut Vm, o: ObjId) {
@@ -923,21 +992,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 Some(n) => canvas_size(core(vm), n),
                 None => (vm.to_uint32(arg(args, 2))?, vm.to_uint32(arg(args, 3))?),
             };
-            let s = Rc::new(Surface {
-                context: RefCell::new(blank(size, opaque)),
-                node: n,
-                size: Cell::new(size),
-                styles: RefCell::default(),
-                font: RefCell::default(),
-                changed: Cell::new(true),
-            });
-            s.resize(size);
-            if let Some(n) = n {
-                core(vm).canvases.insert(n, s.clone());
-                core(vm).canvas_changed = true;
-            }
-            let class = if n.is_some() { c::CANVAS_2D } else { c::OFFSCREEN_2D };
-            Ok(Value::Obj(new_object(vm, class, 0, Some(s))))
+            Ok(new_surface(vm, n, size, opaque, None))
         }),
         M::Fn("canvasResize", 3, |vm, _, args| {
             let s = surface(vm, arg(args, 0))?;
@@ -949,7 +1004,19 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         // Whether something was drawn since the last time.
         M::Fn("canvasTake", 1, |vm, _, args| {
             let s = surface(vm, arg(args, 0))?;
-            Ok(Value::Bool(s.changed.replace(false)))
+            Ok(Value::Bool(s.changed.replace(false) | s.gl.as_ref().is_some_and(|g| g.take_changed())))
+        }),
+        // Clears a picture that was handed over, if it is one of WebGL.
+        M::Fn("canvasShown", 2, |vm, _, args| {
+            let s = surface(vm, arg(args, 0))?;
+            if let Some(g) = &s.gl {
+                if vm.truthy(arg(args, 1)) {
+                    g.hand_over();
+                } else {
+                    g.set_shown();
+                }
+            }
+            Ok(Value::Bool(s.gl.is_some()))
         }),
         M::Fn("watchCanvases", 0, |vm, _, _| {
             (js(vm).showing, js(vm).drawn) = (true, true);
@@ -1053,7 +1120,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 let rgb: Vec<u8> = b.pixels.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
                 image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.max(1)).encode(&rgb, w, h, image::ExtendedColorType::Rgb8)
             } else {
-                let rgba: Vec<u8> = b.pixels.iter().flat_map(straight).collect();
+                let rgba: Vec<u8> = crate::fetcher::exact_pixels(&b).as_flattened().to_vec();
                 let format = if kind == "image/webp" { image::ImageFormat::WebP } else { image::ImageFormat::Png };
                 image::write_buffer_with_format(&mut out, &rgba, w, h, image::ColorType::Rgba8, format)
             };
@@ -1069,15 +1136,17 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         // Width, height and RGBA bytes of an image, if pages may see them.
         M::Fn("imagePixels", 1, |vm, _, args| {
             let Some((b, true)) = image_source(vm, arg(args, 0), false)? else { return Ok(Value::Null) };
-            let bytes = b.pixels.iter().flat_map(straight).collect();
-            let list = vec![Value::Num(b.width as f64), Value::Num(b.height as f64), Value::Obj(vm.new_buffer(bytes))];
+            let bytes = crate::fetcher::exact_pixels(&b).as_flattened().to_vec();
+            let exact = b.exact.is_some();
+            let list = vec![Value::Num(b.width as f64), Value::Num(b.height as f64), Value::Bool(exact), Value::Obj(vm.new_buffer(bytes))];
             Ok(Value::Obj(vm.new_array(list)))
         }),
-        // `newImageBitmap(source, x, y, w, h, toWidth, toHeight, flip)`
-        M::Fn("newImageBitmap", 8, |vm, _, args| {
+        // `newImageBitmap(source, x, y, w, h, toWidth, toHeight, flip, exact)`
+        M::Fn("newImageBitmap", 9, |vm, _, args| {
             let Some((b, clean)) = image_source(vm, arg(args, 0), false)? else {
                 return Err(dom_error(vm, "InvalidStateError", "The source image could not be decoded."));
             };
+            let b = if b.vector.is_some() { b.drawn_at(b.size.0.round() as u32, b.size.1.round() as u32).unwrap_or(b) } else { b };
             let mut n = [0; 6];
             for (i, n) in n.iter_mut().enumerate() {
                 *n = vm.to_int32(arg(args, i + 1))?;
@@ -1097,9 +1166,19 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 out = out.scaled(w, h);
                 out.size = (w as f32, h as f32);
             }
-            if vm.truthy(arg(args, 7)) {
-                let rows: Vec<Vec<_>> = out.pixels.chunks(out.width as usize).rev().map(<[_]>::to_vec).collect();
-                out.pixels = rows.concat();
+            let turn = |l: &[[u8; 4]]| l.chunks(out.width as usize).rev().flatten().copied().collect::<Vec<_>>();
+            let flip = vm.truthy(arg(args, 7));
+            // Only those that are to have exact colours keep them.
+            out.exact = vm.truthy(arg(args, 8)).then(|| {
+                let same = (out.width, out.height) == (area[2] as u32, area[3] as u32);
+                let mut l = if same { crop_list(&crate::fetcher::exact_pixels(&b), &b, area) } else { out.pixels.iter().map(straight).collect() };
+                if flip {
+                    l = turn(&l);
+                }
+                Exact::Pixels(l.into())
+            });
+            if flip {
+                out.pixels = turn(&out.pixels);
             }
             Ok(new_bitmap(vm, out, clean))
         }),
@@ -1115,7 +1194,9 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         M::Fn("bitmapFromPixels", 3, |vm, _, args| {
             let bytes = vm.view_bytes(arg(args, 0)).unwrap_or_default();
             let (w, h) = (vm.to_uint32(arg(args, 1))?, vm.to_uint32(arg(args, 2))?);
-            Ok(new_bitmap(vm, Bitmap::from_rgba(w, h, &bytes), true))
+            let mut b = Bitmap::from_rgba(w, h, &bytes);
+            b.exact = vm.truthy(arg(args, 3)).then(|| Exact::Pixels(bytes.as_chunks::<4>().0.to_vec().into()));
+            Ok(new_bitmap(vm, b, true))
         }),
     ];
     define(vm, o, "", NATIVES, None);

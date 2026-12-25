@@ -310,6 +310,18 @@ fn stream(b: &[u8], movie_scale: f64, index: usize) -> Read<Option<(Stream, Vec<
     let long = version(&mut h)?.0 == 1;
     h.skip(if long { 16 } else { 8 })?;
     let id = h.u32()?;
+    // Behind times, layers and volume: how the picture is turned.
+    h.skip(if long { 28 } else { 24 })?;
+    let mut m = [0i32; 5];
+    for v in &mut m {
+        *v = h.u32()? as i32;
+    }
+    let turn = match (m[0].signum(), m[1].signum(), m[3].signum(), m[4].signum()) {
+        (0, 1, -1, 0) => 1,
+        (-1, 0, 0, -1) => 2,
+        (0, -1, 1, 0) => 3,
+        _ => 0,
+    };
     let media = needed(b, b"mdia")?;
     let mut h = Bytes(needed(media, b"mdhd")?);
     let long = version(&mut h)?.0 == 1;
@@ -324,9 +336,14 @@ fn stream(b: &[u8], movie_scale: f64, index: usize) -> Read<Option<(Stream, Vec<
     let table = needed(needed(media, b"minf")?, b"stbl")?;
     let mut list = Bytes(needed(table, b"stsd")?);
     list.skip(8)?;
-    let mut found = None;
+    let (mut found, mut aspect) = (None, 1.0);
     boxes(list.0, |kind, body| {
         if found.is_none() {
+            // The boxes of a picture begin after 78 bytes.
+            if let Some(mut p) = body.0.get(78..).filter(|_| handler == b"vide").and_then(|b| child(b, b"pasp")).map(Bytes) {
+                let (w, h) = (p.u32()? as f32, p.u32()? as f32);
+                aspect = if w > 0.0 && h > 0.0 { w / h } else { 1.0 };
+            }
             found = entry(kind, body, handler == b"vide")?;
         }
         Ok(())
@@ -348,7 +365,7 @@ fn stream(b: &[u8], movie_scale: f64, index: usize) -> Read<Option<(Stream, Vec<
         }
     }
     let samples = samples(table, index)?;
-    let track = Arc::new(Track { id, codec, shape, config });
+    let track = Arc::new(Track { id, codec, shape, config, turn, aspect });
     Ok(Some((Stream { track, scale, shift, defaults: (0, 0, 0), next: 0 }, samples)))
 }
 
