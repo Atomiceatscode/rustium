@@ -172,6 +172,17 @@ pub(crate) struct Context {
 }
 
 impl Stylesheet {
+    /// Whether only the tree that it is for has to be styled again when it
+    /// comes: it defines nothing that others could refer to.
+    pub fn is_local(&self) -> bool {
+        self.palettes.is_empty()
+            && self.features.is_empty()
+            && self.properties.is_empty()
+            && self.counter_styles.is_empty()
+            && self.tries.is_empty()
+            && self.functions.is_empty()
+    }
+
     pub fn parse(css: &str) -> Stylesheet {
         Self::parse_resolving(css, &|u| u.to_string())
     }

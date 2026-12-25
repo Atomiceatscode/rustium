@@ -376,6 +376,10 @@ pub struct Core {
     pub(crate) slots: Vec<Slot>,
     /// Style sheets by the element that they come from.
     pub(crate) sheet_of: HashMap<NodeId, usize>,
+    /// Shadow trees with other sheets than the stylist knows of.
+    pub(crate) resheeted: HashSet<NodeId>,
+    /// Sheets of `<style>` elements by their text and base address.
+    pub(crate) parsed: HashMap<(Rc<str>, String), std::rc::Weak<Stylesheet>>,
     /// Constructed sheets that a document or shadow root uses.
     pub(crate) adopted: HashMap<NodeId, Vec<usize>>,
     pub(crate) images: HashMap<String, ImageState>,
@@ -576,6 +580,8 @@ impl Core {
             scripting,
             slots: Vec::new(),
             sheet_of: HashMap::new(),
+            resheeted: HashSet::new(),
+            parsed: HashMap::new(),
             adopted: HashMap::new(),
             images: HashMap::new(),
             autofocus: Vec::new(),
@@ -1503,6 +1509,7 @@ impl Core {
         }
     }
     fn restyle_once(&mut self) {
+        self.resheet();
         if self.dirty >= Dirty::Some && self.stylist.as_ref().is_some_and(|s| s.asks_for(VALIDITY)) {
             self.refresh_validity();
         }

@@ -847,8 +847,10 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             }
             let core = core(vm);
             slots.retain(|&s| s < core.slots.len());
-            core.adopted.insert(root, slots);
-            core.dirty = crate::core::Dirty::Sheets;
+            if core.adopted.get(&root).map_or(&[][..], |a| a) != slots {
+                core.adopted.insert(root, slots);
+                core.tree_changed(root);
+            }
             Ok(Value::Undefined)
         }),
         // Text, address, media, owner and state of a sheet.
@@ -902,7 +904,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let at = at.min(parts.len());
             let end = (at + count).min(parts.len());
             parts.splice(at..end, new);
-            core.dirty = crate::core::Dirty::Sheets;
+            core.sheet_changed(i);
             Ok(Value::Undefined)
         }),
         M::Fn("setSheetDisabled", 2, |vm, _, args| {
@@ -910,7 +912,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let on = vm.truthy(arg(args, 1));
             let core = core(vm);
             core.slots[i].disabled = on;
-            core.dirty = crate::core::Dirty::Sheets;
+            core.sheet_changed(i);
             Ok(Value::Undefined)
         }),
         M::Fn("setSheetMedia", 2, |vm, _, args| {
@@ -919,7 +921,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let core = core(vm);
             core.slots[i].media = rustium_css::tokenizer::tokenize(&m).into();
             core.slots[i].media_text = m;
-            core.dirty = crate::core::Dirty::Sheets;
+            core.sheet_changed(i);
             Ok(Value::Undefined)
         }),
     ];

@@ -103,7 +103,16 @@ impl Core {
             seen.borrow_mut().push(u.clone());
             u
         };
-        let sheet = Stylesheet::parse_resolving(css, &resolve);
+        // Every instance of a component may bring the same style.
+        let key = self.slots[slot].href.is_none().then(|| (Rc::<str>::from(css), base.to_string()));
+        let known = key.as_ref().and_then(|k| self.parsed.get(k)).and_then(|w| w.upgrade()).filter(|s| s.imports.is_empty());
+        let sheet = known.unwrap_or_else(|| Rc::new(Stylesheet::parse_resolving(css, &resolve)));
+        if let Some(k) = key {
+            if self.parsed.len() > 200 {
+                self.parsed.retain(|_, s| s.strong_count() > 0);
+            }
+            self.parsed.insert(k, Rc::downgrade(&sheet));
+        }
         if self.slots[slot].href.is_some() {
             let imports = sheet.imports.iter().filter_map(|i| base.join(&i.url).ok()).map(|u| u.to_string());
             for u in seen.into_inner().into_iter().chain(imports) {
@@ -131,15 +140,17 @@ impl Core {
         }
         let s = &mut self.slots[slot];
         (s.source, s.base, s.loaded) = (css.into(), base.clone(), true);
-        s.parts = vec![Rc::new(sheet)];
-        self.dirty = Dirty::Sheets;
+        s.parts = vec![sheet];
+        self.sheet_changed(slot);
     }
 
     /// Style sheets in the order that they apply, for the tree of a document
     /// or shadow root.
     pub(crate) fn sheet_order(&self, root: NodeId) -> Vec<usize> {
-        let mut owned: Vec<(NodeId, usize)> =
-            self.sheet_of.iter().filter(|(&n, _)| self.doc.root(n) == root).map(|(&n, &s)| (n, s)).collect();
+        self.in_order(root, self.sheet_of.iter().filter(|(&n, _)| self.doc.root(n) == root).map(|(&n, &s)| (n, s)).collect())
+    }
+    /// The same, given the sheets of elements in the tree.
+    fn in_order(&self, root: NodeId, mut owned: Vec<(NodeId, usize)>) -> Vec<usize> {
         if owned.len() > 1 {
             let places: HashMap<NodeId, usize> = self.doc.descendants(root).enumerate().map(|(i, n)| (n, i)).collect();
             owned.sort_by_key(|(n, _)| places.get(n).copied());
@@ -187,6 +198,50 @@ impl Core {
         out
     }
 
+    /// Has styles follow a sheet that is not what it was.
+    pub(crate) fn sheet_changed(&mut self, slot: usize) {
+        let mut roots: Vec<NodeId> = self.adopted.iter().filter(|(_, l)| l.contains(&slot)).map(|(&r, _)| r).collect();
+        match self.slots[slot].owner {
+            Some(n) => roots.push(self.doc.root(n)),
+            None if roots.is_empty() => self.dirty = Dirty::Sheets,
+            None => {}
+        }
+        roots.into_iter().for_each(|r| self.tree_changed(r));
+    }
+    /// The same for all sheets of a tree.
+    pub(crate) fn tree_changed(&mut self, root: NodeId) {
+        if self.doc.shadow(root).is_none() || self.stylist.is_none() {
+            self.dirty = Dirty::Sheets;
+        } else if self.resheeted.insert(root) {
+            self.mark(Dirty::Some);
+        }
+    }
+    /// Gives the stylist the new sheets of shadow trees, if that is all there
+    /// is to do.
+    pub(crate) fn resheet(&mut self) {
+        if self.resheeted.is_empty() {
+            return;
+        }
+        // The others may be put into the page later.
+        let (roots, out) = std::mem::take(&mut self.resheeted).into_iter().partition::<Vec<_>, _>(|&r| self.in_page(r));
+        self.resheeted = out.into_iter().collect();
+        if self.dirty == Dirty::Sheets {
+            return;
+        }
+        let sheets: Vec<_> = roots.iter().map(|&r| self.sheets_of(r)).collect();
+        let Some(stylist) = &mut self.stylist else { return };
+        if !sheets.iter().flatten().all(|s| s.is_local()) {
+            self.dirty = Dirty::Sheets;
+            return;
+        }
+        for (r, sheets) in roots.into_iter().zip(sheets) {
+            stylist.set_shadow_sheets(&[r], &sheets);
+            if let Some(s) = self.doc.shadow(r) {
+                self.touched.mark(s.host, true);
+            }
+        }
+    }
+
     /// Gives the shadow trees their own sheets.
     pub(crate) fn add_shadow_sheets(&self, stylist: &mut rustium_css::Stylist) {
         if !self.doc.has_shadow {
@@ -194,14 +249,22 @@ impl Core {
         }
         // Trees of the same kind of component often share their sheets.
         let mut groups: Vec<(Vec<usize>, Vec<NodeId>)> = Vec::new();
+        let mut known: HashMap<Vec<usize>, usize> = HashMap::new();
+        let mut owned: HashMap<NodeId, Vec<(NodeId, usize)>> = HashMap::new();
+        for (&n, &s) in &self.sheet_of {
+            owned.entry(self.doc.root(n)).or_default().push((n, s));
+        }
         for n in self.everything_in(self.doc.page) {
             if self.doc.shadow(n).is_none() {
                 continue;
             }
-            let order = self.sheet_order(n);
-            match groups.iter_mut().find(|g| g.0 == order) {
-                Some(g) => g.1.push(n),
-                None => groups.push((order, vec![n])),
+            let order = self.in_order(n, owned.remove(&n).unwrap_or_default());
+            match known.get(&order) {
+                Some(&i) => groups[i].1.push(n),
+                None => {
+                    known.insert(order.clone(), groups.len());
+                    groups.push((order, vec![n]));
+                }
             }
         }
         for (_, roots) in groups {
@@ -213,7 +276,7 @@ impl Core {
     pub(crate) fn refresh_sheet(&mut self, n: NodeId) {
         let had = self.sheet_of.remove(&n);
         if had.is_some() {
-            self.dirty = Dirty::Sheets;
+            self.tree_changed(self.doc.root(n));
         }
         if !self.in_page(n) {
             return;

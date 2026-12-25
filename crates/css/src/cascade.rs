@@ -83,6 +83,16 @@ struct Rules {
     host: Vec<u32>,
     slotted: Vec<u32>,
     parts: Vec<u32>,
+    asks: Asks,
+}
+
+impl Features {
+    fn add_rules(&mut self, r: &Rules) {
+        for e in &r.entries {
+            self.add(&e.selector);
+            e.scopes.iter().for_each(|s| self.add_scope(s));
+        }
+    }
 }
 
 /// Changes styles as time passes.
@@ -143,9 +153,11 @@ pub enum Change {
 /// The rules of the browser, a document and its shadow trees.
 pub struct Stylist {
     ua: Rules,
-    author: Rules,
+    author: Rc<Rules>,
     /// By shadow root. Trees with the same sheets share their rules.
     shadows: HashMap<NodeId, Rc<Rules>>,
+    /// Each of those once.
+    kinds: Vec<Rc<Rules>>,
     viewport: Viewport,
     pub keyframes: HashMap<Rc<str>, KeyframeList>,
     counters: Rc<CounterStyles>,
@@ -336,6 +348,7 @@ impl Stylist {
             static UA: Rc<Stylesheet> = Rc::new(Stylesheet::parse(UA_CSS));
             static QUIRKS: Rc<Stylesheet> = Rc::new(Stylesheet::parse(QUIRKS_CSS));
         }
+        CACHE.with(|c| c.borrow_mut().retain(|_, c| Rc::strong_count(&c.rules) > 1));
         let mut ua = Rules::default();
         ua.add(&UA.with(Rc::clone), ORIGIN_UA, &HashMap::new(), &viewport);
         if quirks {
@@ -345,6 +358,7 @@ impl Stylist {
             ua,
             author: Rules::author(author, &viewport),
             shadows: HashMap::new(),
+            kinds: Vec::new(),
             viewport,
             keyframes: HashMap::new(),
             counters: Rc::default(),
@@ -412,9 +426,13 @@ impl Stylist {
 
     /// Gives a set of shadow trees with the same sheets their rules.
     pub fn set_shadow_sheets(&mut self, roots: &[NodeId], sheets: &[Rc<Stylesheet>]) {
-        let rules = Rc::new(Rules::author(sheets, &self.viewport));
-        self.add_keyframes(sheets);
-        self.add_counters(sheets);
+        let rules = Rules::author(sheets, &self.viewport);
+        self.carousels = OnceCell::new();
+        let new = !self.kinds.iter().any(|k| Rc::ptr_eq(k, &rules));
+        if new {
+            self.add_keyframes(sheets);
+            self.add_counters(sheets);
+        }
         let more = Registry::new(by_layer(sheets, &self.viewport, |s| &s.properties, |p| &p.layer).into_iter(), &self.viewport);
         if !more.is_empty() {
             let t = self.initial.text_mut();
@@ -425,23 +443,25 @@ impl Stylist {
         self.add_functions(&roots.iter().map(|r| Some(*r)).collect::<Vec<_>>(), sheets);
         self.shadows
             .extend(roots.iter().map(|&r| (r, rules.clone())));
-        self.features = OnceCell::new();
-        self.look_for_containers();
+        if new {
+            // That rules which these replace stay in there only costs time.
+            if let Some(f) = self.features.get_mut() {
+                f.add_rules(&rules);
+            }
+            self.kinds.push(rules);
+            self.look_for_containers();
+        }
     }
 
     /// Finds out whether rules depend on containers.
     fn look_for_containers(&mut self) {
-        let all = [&self.author].into_iter().chain(self.shadows.values().map(|r| &**r));
-        let unit = |t: &Token| matches!(t, Token::Dimension(_, u) if u.starts_with("cq"));
-        let count = |t: &Token| matches!(t, Token::Function(f) if f.len() > 8 && f.as_bytes()[..8].eq_ignore_ascii_case(b"sibling-"));
+        let all = [&*self.author].into_iter().chain(self.kinds.iter().map(|r| &**r));
         let (mut sized, mut styled, mut counts, mut asks) = (false, false, false, false);
-        for e in all.flat_map(|r| &r.entries) {
-            sized |= !e.containers.is_empty() || e.declarations.iter().any(|d| d.value.iter().any(unit));
-            counts |= e.declarations.iter().any(|d| d.value.iter().any(count));
-            asks |= e.declarations.iter().any(|d| asks_attributes(&d.value));
-            styled |= e.containers.iter().flat_map(|q| q.iter()).any(|q| {
-                q.condition.is_empty() || q.condition.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("style") || f.eq_ignore_ascii_case("anchored")))
-            });
+        for r in all {
+            sized |= r.asks.sized;
+            styled |= r.asks.styled;
+            counts |= r.asks.counts;
+            asks |= r.asks.attributes;
         }
         let mut frames = self.keyframes.values().flat_map(|k| k.iter()).flat_map(|f| f.1.iter()).chain(self.tries.values().flat_map(|t| t.iter()));
         for d in frames.by_ref() {
@@ -471,40 +491,97 @@ impl Stylist {
     pub(crate) fn features(&self) -> &Features {
         self.features.get_or_init(|| {
             let mut f = Features::default();
-            let all = [&self.ua, &self.author]
+            let all = [&self.ua, &*self.author]
                 .into_iter()
-                .chain(self.shadows.values().map(|r| &**r));
-            all.flat_map(|r| &r.entries)
-                .for_each(|e| {
-                    f.add(&e.selector);
-                    e.scopes.iter().for_each(|s| f.add_scope(s));
-                });
+                .chain(self.kinds.iter().map(|r| &**r));
+            all.for_each(|r| f.add_rules(r));
             f
         })
     }
 
     pub(crate) fn has_scrollbar_rules(&self) -> bool {
-        let all = [&self.author]
+        let all = [&*self.author]
             .into_iter()
-            .chain(self.shadows.values().map(|r| &**r));
+            .chain(self.kinds.iter().map(|r| &**r));
         all.flat_map(|r| &r.entries)
             .any(|e| e.selector.pseudo == Some(PseudoElement::Scrollbar))
     }
 
     /// Whether any selector contains a simple selector satisfying `f`.
     pub fn uses(&self, f: impl Fn(&Simple) -> bool) -> bool {
-        let all = [&self.ua, &self.author].into_iter().chain(self.shadows.values().map(|r| &**r));
+        let all = [&self.ua, &*self.author].into_iter().chain(self.kinds.iter().map(|r| &**r));
         all.flat_map(|r| &r.entries).any(|e| e.selector.any(&f))
     }
 }
 
+fn unit(t: &Token) -> bool {
+    matches!(t, Token::Dimension(_, u) if u.starts_with("cq"))
+}
+fn count(t: &Token) -> bool {
+    matches!(t, Token::Function(f) if f.len() > 8 && f.as_bytes()[..8].eq_ignore_ascii_case(b"sibling-"))
+}
+
+/// What a set of rules depends on besides the element itself.
+#[derive(Default)]
+struct Asks {
+    /// The size of containers.
+    sized: bool,
+    /// The style of containers.
+    styled: bool,
+    /// How many siblings there are.
+    counts: bool,
+    attributes: bool,
+}
+
+impl Asks {
+    fn of(entries: &[Entry]) -> Asks {
+        let mut a = Asks::default();
+        for e in entries {
+            a.sized |= !e.containers.is_empty();
+            a.styled |= e.containers.iter().flat_map(|q| q.iter()).any(|q| {
+                q.condition.is_empty() || q.condition.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("style") || f.eq_ignore_ascii_case("anchored")))
+            });
+            for d in e.declarations.iter() {
+                a.sized |= d.value.iter().any(unit);
+                a.counts |= d.value.iter().any(count);
+                a.attributes |= asks_attributes(&d.value);
+            }
+        }
+        a
+    }
+}
+
+/// The rules of some sheets, which are kept so that their addresses stay theirs.
+struct Cached {
+    viewport: Viewport,
+    _sheets: Vec<Rc<Stylesheet>>,
+    rules: Rc<Rules>,
+}
+
+thread_local! {
+    /// Rules by the addresses of the sheets they are from. Pages get new sheets
+    /// all the time, but most of those that they have stay the same.
+    static CACHE: RefCell<HashMap<Vec<usize>, Cached>> = RefCell::default();
+}
+
 impl Rules {
-    fn author(sheets: &[Rc<Stylesheet>], viewport: &Viewport) -> Rules {
+    fn author(sheets: &[Rc<Stylesheet>], viewport: &Viewport) -> Rc<Rules> {
+        let key: Vec<usize> = sheets.iter().map(|s| Rc::as_ptr(s) as usize).collect();
+        let known = CACHE.with(|c| c.borrow().get(&key).filter(|c| c.viewport == *viewport).map(|c| c.rules.clone()));
+        known.unwrap_or_else(|| {
+            let rules = Rc::new(Rules::made_of(sheets, viewport));
+            let c = Cached { viewport: *viewport, _sheets: sheets.to_vec(), rules: rules.clone() };
+            CACHE.with(|all| all.borrow_mut().insert(key, c));
+            rules
+        })
+    }
+    fn made_of(sheets: &[Rc<Stylesheet>], viewport: &Viewport) -> Rules {
         let mut r = Rules::default();
         let ranks = layer_ranks(sheets, viewport);
         for s in sheets {
             r.add(s, ORIGIN_AUTHOR, &ranks, viewport);
         }
+        r.asks = Asks::of(&r.entries);
         r
     }
 
@@ -717,7 +794,7 @@ impl Stylist {
             return out;
         }
         let root = doc.root(n);
-        let of = |tree: NodeId| if doc.shadow(tree).is_some() { self.shadows.get(&tree).map(|r| &**r) } else { Some(&self.author) };
+        let of = |tree: NodeId| if doc.shadow(tree).is_some() { self.shadows.get(&tree).map(|r| &**r) } else { Some(&*self.author) };
         if let Some(r) = of(root) {
             r.collect(doc, n, &names, pseudo, ctx, around, up, &mut out);
         }
@@ -1096,7 +1173,7 @@ impl Stylist {
         let any = *self.carousels.get_or_init(|| {
             let is = |p: &Option<PseudoElement>| matches!(p, Some(PseudoElement::ScrollButton(_) | PseudoElement::ScrollMarker | PseudoElement::Column | PseudoElement::ColumnMarker(_)));
             let has = |r: &Rules| r.named.keys().chain(r.other.keys()).any(is);
-            has(&self.author) || self.shadows.values().any(|r| has(r))
+            has(&self.author) || self.kinds.iter().any(|r| has(r))
         });
         let group = !style.raw.is_empty() && style.raw("scroll-marker-group").is_some_and(|v| !v.iter().any(|t| t.is_ident("none")));
         let links = !style.raw.is_empty() && style.raw("scroll-target-group").is_some_and(|v| v.iter().any(|t| t.is_ident("auto")));
