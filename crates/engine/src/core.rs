@@ -510,6 +510,8 @@ pub struct Core {
     pub console: Vec<(&'static str, String)>,
     /// Boxes of the elements in page coordinates, for the current layout.
     pub(crate) rects: RefCell<Option<Rc<HashMap<NodeId, Rect>>>>,
+    /// For quick searches in this layout.
+    pub(crate) places: RefCell<Places>,
     /// Changes whenever something may have moved.
     pub(crate) generation: u64,
     /// The address that `document.referrer` shows.
@@ -664,6 +666,7 @@ impl Core {
             js: Default::default(),
             console: Vec::new(),
             rects: RefCell::new(None),
+            places: Default::default(),
             generation: 0,
             referrer: String::new(),
             domain: Default::default(),
@@ -1476,6 +1479,7 @@ impl Core {
         self.js.blobs = Default::default();
         self.load = LoadId(u64::MAX);
         self.layout = None;
+        self.places.take();
     }
 
     pub(crate) fn quirks(&self) -> bool {
@@ -1839,6 +1843,7 @@ impl Core {
             };
             let (pw, ph) = ((w - self.page_bars[0]).max(0.0), (h - self.page_bars[1]).max(0.0));
             let styles = self.zoomed.as_ref().unwrap_or(&self.styles);
+            self.places.take();
             self.layout = layout_document(&self.doc, styles, fonts, &images, &shapes, &self.bars, &mut self.placed, pw, ph);
             if let Some(l) = &mut self.layout {
                 rustium_paint::place_on_paths(l, (&self.doc, self.zoomed.as_ref().unwrap_or(&self.styles)));
@@ -1972,13 +1977,13 @@ impl Core {
 
     /// The size of an element's content box.
     pub(crate) fn content_size(&self, n: NodeId) -> Option<(f32, f32)> {
-        let (f, ..) = find_fragment(self.layout.as_ref()?, n, 0.0, 0.0)?;
+        let (f, ..) = self.fragment_of(n)?;
         let sides = |a: usize, b: usize| f.style.border(a) + f.style.border(b) + f.padding[a] + f.padding[b];
         Some(((f.w - sides(1, 3)).max(0.0), (f.h - sides(0, 2)).max(0.0)))
     }
     /// The corner of an element's content box, in viewport coordinates.
     pub(crate) fn content_origin(&self, n: NodeId) -> Option<(f32, f32)> {
-        let (f, ..) = find_fragment(self.layout.as_ref()?, n, 0.0, 0.0)?;
+        let (f, ..) = self.fragment_of(n)?;
         let r = *self.rects().get(&n)?;
         let side = |i: usize| f.style.border(i) + f.padding[i];
         Some((r.x0 + side(3) - self.scroll.page.0, r.y0 + side(0) - self.scroll.page.1))
@@ -2046,7 +2051,7 @@ impl Core {
 
     /// The border box of an element's first fragment, in page coordinates.
     pub(crate) fn element_rect(&self, n: NodeId) -> Option<Rect> {
-        find_fragment(self.layout.as_ref()?, n, 0.0, 0.0).map(|(f, x, y)| Rect::new(x, y, f.w, f.h))
+        self.fragment_of(n).map(|(f, x, y)| Rect::new(x, y, f.w, f.h))
     }
 
     /// The bounding box of an element inside of an SVG image, in page coordinates.
@@ -2060,7 +2065,7 @@ impl Core {
         let mut all = Vec::new();
         let outer = std::iter::successors(self.doc.flat_parent(n), |&p| self.doc.flat_parent(p)).find(|&p| self.element_rect(p).is_some())?;
         if !self.shapes.as_ref()?.1.contains_key(&outer) {
-            let (f, x, y) = find_fragment(self.layout.as_ref()?, outer, 0.0, 0.0)?;
+            let (f, x, y) = self.fragment_of(outer)?;
             if !matches!(f.kind, FragmentKind::Replaced(rustium_layout::Replaced::Svg { .. })) {
                 return None;
             }
@@ -2326,7 +2331,7 @@ impl Core {
     /// Where a caret goes in a field for each offset of its value, in page
     /// coordinates.
     pub(crate) fn caret_places(&self, n: NodeId) -> Vec<Rect> {
-        let found = self.layout.as_ref().and_then(|l| find_fragment(l, n, 0.0, 0.0));
+        let found = self.fragment_of(n);
         let Some((f, x, y)) = found else { return Vec::new() };
         fn runs(f: &Fragment, x: f32, y: f32, out: &mut Vec<(Rect, Vec<f32>)>) {
             if let FragmentKind::Text(run) = &f.kind {
@@ -2410,13 +2415,49 @@ impl Core {
     }
 }
 
-/// The first fragment of an element, with its page position.
-pub(crate) fn find_fragment(f: &Fragment, n: NodeId, x: f32, y: f32) -> Option<(&Fragment, f32, f32)> {
-    let (x, y) = (x + f.x, y + f.y);
-    if f.node == Some(n) && !matches!(f.kind, FragmentKind::Text(_)) {
-        return Some((f, x, y));
+/// Where the first fragments of elements are in the tree of fragments.
+#[derive(Default)]
+pub(crate) struct Places {
+    /// For each fragment its parent, and which child it is there.
+    up: Vec<(u32, u32)>,
+    first: HashMap<NodeId, u32>,
+}
+
+impl Places {
+    fn add(&mut self, f: &Fragment, parent: u32, i: u32) {
+        let me = self.up.len() as u32;
+        self.up.push((parent, i));
+        if let Some(n) = f.node.filter(|_| !matches!(f.kind, FragmentKind::Text(_))) {
+            self.first.entry(n).or_insert(me);
+        }
+        for (i, c) in f.children.iter().enumerate() {
+            self.add(c, me, i as u32);
+        }
     }
-    f.children.iter().find_map(|c| find_fragment(c, n, x, y))
+}
+
+impl Core {
+    /// The first fragment of an element, with its page position.
+    pub(crate) fn fragment_of(&self, n: NodeId) -> Option<(&Fragment, f32, f32)> {
+        let root = self.layout.as_ref()?;
+        let mut all = self.places.borrow_mut();
+        if all.up.is_empty() {
+            all.add(root, 0, 0);
+        }
+        let mut at = *all.first.get(&n)?;
+        let mut path = Vec::new();
+        while at != 0 {
+            let (up, i) = all.up[at as usize];
+            path.push(i as usize);
+            at = up;
+        }
+        let (mut f, mut x, mut y) = (root, root.x, root.y);
+        for i in path.into_iter().rev() {
+            f = f.children.get(i)?;
+            (x, y) = (x + f.x, y + f.y);
+        }
+        (f.node == Some(n)).then_some((f, x, y))
+    }
 }
 
 /// Shows what is wrong with an XML document at its start.

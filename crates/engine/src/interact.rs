@@ -1135,7 +1135,7 @@ fn scrolls_itself(core: &Core, n: NodeId) -> bool {
     if !core.styles.get(n).is_some_and(|s| moves(s.overflow_x) || moves(s.overflow_y)) || js::is_blocked(core, n) {
         return false;
     }
-    let Some((f, ..)) = core.layout.as_ref().and_then(|l| crate::core::find_fragment(l, n, 0.0, 0.0)) else { return false };
+    let Some((f, ..)) = core.fragment_of(n) else { return false };
     let r = rustium_paint::scroll_range(f);
     moves(f.style.overflow_x) && r.w() > 0.5 || moves(f.style.overflow_y) && r.h() > 0.5
 }

@@ -181,6 +181,8 @@ pub struct Stylist {
     initial: ComputedStyle,
     /// For custom properties of a parent, what children get of them.
     passed: RefCell<QuickMap<usize, (Rc<Vars>, Rc<Vars>)>>,
+    /// The custom properties that declarations give with those around them.
+    customs: RefCell<QuickMap<Vec<usize>, Custom>>,
 }
 
 /// Styles for elements with the same rules in the same surroundings: by the
@@ -188,6 +190,14 @@ pub struct Stylist {
 /// declarations. The parent is kept so that its address stays its own.
 type Shared = QuickMap<ShareKey, (Rc<ComputedStyle>, Rc<ComputedStyle>)>;
 type ShareKey = (usize, Option<PseudoElement>, [Option<u32>; 2], Vec<usize>);
+
+/// Custom properties, and what they come from: the declarations and the
+/// properties of the element and its parent before them. Those are kept so that
+/// their addresses stay theirs.
+struct Custom {
+    vars: Rc<Vars>,
+    _from: (Vec<Rc<[Token]>>, Rc<Vars>, Rc<Vars>),
+}
 
 #[derive(Default)]
 pub struct StyleTree {
@@ -374,6 +384,7 @@ impl Stylist {
             asks_attributes: Default::default(),
             initial: ComputedStyle::default(),
             passed: RefCell::default(),
+            customs: RefCell::default(),
         };
         s.add_keyframes(author);
         s.add_counters(author);
@@ -486,6 +497,7 @@ impl Stylist {
         self.ancestors.borrow_mut().clear();
         self.shared.borrow_mut().clear();
         self.passed.borrow_mut().clear();
+        self.customs.borrow_mut().clear();
     }
 
     pub(crate) fn features(&self) -> &Features {
@@ -1680,8 +1692,17 @@ impl Stylist {
         };
         let start = (!levels.is_empty()).then(|| s.clone());
         let (unset, initial) = ([Token::Ident("unset".into())], [Token::Ident("initial".into())]);
+        let around = s.text.vars.clone();
+        // Many elements get the same ones.
+        let own = || decls.iter().filter(|d| d.name.starts_with("--"));
+        let key: Option<Vec<usize>> = levels.is_empty().then(|| {
+            let ends = [&around, &ctx.parent.text.vars].map(|v| Rc::as_ptr(v) as usize);
+            own().map(|d| d.value.as_ptr() as usize).chain(ends).collect()
+        });
+        let key = key.filter(|k| k.len() > 2);
+        let known = key.as_ref().and_then(|k| self.customs.borrow().get(k).map(|c| c.vars.clone()));
         let mut custom: HashMap<&str, &[Token]> = HashMap::new();
-        for (i, d) in decls.iter().enumerate().filter(|(_, d)| d.name.starts_with("--")) {
+        for (i, d) in decls.iter().enumerate().filter(|(_, d)| known.is_none() && d.name.starts_with("--")) {
             let mut at = i;
             // Each step goes further down.
             while let Some(j) = below(at).and_then(|mut l| l.rfind(|&j| decls[j].name == d.name)) {
@@ -1707,7 +1728,6 @@ impl Stylist {
                 which.push((*d as *const Declaration as usize, k));
             }
         }
-        let around = s.text.vars.clone();
         let queries = |q: &crate::container::Queries| {
             let Some((doc, n)) = ctx.element else { return false };
             Around { doc, all: &self.containers, cx: ApplyContext { parent: ctx.parent, ..*ctx } }.matches(q, n, false, false)
@@ -1734,8 +1754,15 @@ impl Stylist {
             let vars = Vars::with(&around, c.all());
             s.text_mut().vars = vars;
         };
-        if !custom.is_empty() {
+        if let Some(vars) = known {
+            s.text_mut().vars = vars;
+        } else if !custom.is_empty() {
             set_custom(s);
+            let plain = || own().all(|d| !s.text.registry.has(&d.name) && !crate::substitute::asks_element(&d.value));
+            if let Some(key) = key.filter(|_| circular.is_empty() && plain()) {
+                let from = (own().map(|d| d.value.clone()).collect(), around.clone(), ctx.parent.text.vars.clone());
+                self.customs.borrow_mut().insert(key, Custom { vars: s.text.vars.clone(), _from: from });
+            }
         }
 
         // Those that turned out to go back to what others say.

@@ -41,6 +41,11 @@ pub(crate) fn asks_attributes(value: &[Token]) -> bool {
     value.iter().any(|t| name_of(t) == Some("attr"))
 }
 
+/// Whether what is put into a value depends on more than custom properties.
+pub(crate) fn asks_element(value: &[Token]) -> bool {
+    value.iter().any(|t| !matches!(name_of(t), None | Some("var" | "env" | "inherit")))
+}
+
 /// The arguments before the first comma, and what comes after it.
 fn split(args: &[Token]) -> (&[Token], Option<&[Token]>) {
     let mut i = 0;

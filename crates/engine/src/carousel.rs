@@ -104,7 +104,7 @@ impl Core {
             let (w, h) = self.port();
             return Some(shape(self.scroll_range(), w, h));
         };
-        let (f, ..): (&Fragment, f32, f32) = crate::core::find_fragment(self.layout.as_ref()?, n, 0.0, 0.0)?;
+        let (f, ..): (&Fragment, f32, f32) = self.fragment_of(n)?;
         let r = self.rects().get(&n).copied()?;
         let side = |i: usize| f.style.border(i) + f.bars[i];
         let mut p = shape(rustium_paint::scroll_range(f), (f.w - side(1) - side(3)).max(0.0), (f.h - side(0) - side(2)).max(0.0));
@@ -120,7 +120,7 @@ impl Core {
         let mut s = self.zoomed.as_ref().unwrap_or(&self.styles).get(n)?;
         let mut m = sides_of(s, "scroll-margin", (0.0, 0.0));
         if let Some(i) = column {
-            let (f, ..) = crate::core::find_fragment(self.layout.as_ref()?, n, 0.0, 0.0)?;
+            let (f, ..) = self.fragment_of(n)?;
             let [x, y, w, h] = *f.columns.as_ref()?.get(i as usize)?;
             let (kx, ky) = (if f.w > 0.0 { r.w() / f.w } else { 1.0 }, if f.h > 0.0 { r.h() / f.h } else { 1.0 });
             let (sx, sy) = self.scrolled_to(Some(n));
@@ -307,7 +307,7 @@ impl Core {
             }
         }
         let count = |&n: &NodeId| {
-            let f = crate::core::find_fragment(self.layout.as_ref()?, n, 0.0, 0.0)?.0;
+            let f = self.fragment_of(n)?.0;
             Some((n, f.columns.as_ref().map_or(0, |c| c.len().min(u16::MAX as usize) as u16)))
         };
         let columns = self.styles.columned.iter().filter_map(count).collect();
@@ -493,7 +493,7 @@ pub(crate) fn key(vm: &mut Vm, key: &str) -> bool {
 impl Core {
     /// The last element before those that start in a column or after it.
     fn before_column(&self, n: NodeId, i: u16) -> Option<NodeId> {
-        let (f, ..) = crate::core::find_fragment(self.layout.as_ref()?, n, 0.0, 0.0)?;
+        let (f, ..) = self.fragment_of(n)?;
         let (rects, columns) = (self.rects(), f.columns.clone()?);
         let r = *rects.get(&n)?;
         let (sx, sy) = self.scrolled_to(Some(n));

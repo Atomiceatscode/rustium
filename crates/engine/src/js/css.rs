@@ -262,9 +262,9 @@ pub(crate) fn style_of(core: &mut Core, n: NodeId, pseudo: Option<PseudoElement>
 
 /// Sizes of an element's box as computed styles show them.
 fn used(core: &Core, n: NodeId, s: &ComputedStyle) -> Option<Used> {
-    let (f, x, y) = crate::core::find_fragment(core.layout.as_ref()?, n, 0.0, 0.0)?;
+    let (f, x, y) = core.fragment_of(n)?;
     let (f, x, y) = (f, x, y);
-    let parent = core.doc.flat_parent(n).and_then(|p| crate::core::find_fragment(core.layout.as_ref()?, p, 0.0, 0.0));
+    let parent = core.doc.flat_parent(n).and_then(|p| core.fragment_of(p));
     // The content box of the parent, or the viewport.
     let (left, right) = match parent {
         Some((p, px, _)) => {
@@ -292,7 +292,7 @@ fn used(core: &Core, n: NodeId, s: &ComputedStyle) -> Option<Used> {
         },
     });
     let inset = (s.position != Position::Static).then(|| {
-        let find = |p: NodeId| crate::core::find_fragment(core.layout.as_ref()?, p, 0.0, 0.0);
+        let find = |p: NodeId| core.fragment_of(p);
         let up = |&p: &NodeId| core.doc.flat_parent(p);
         // Left, top, right and bottom of what is inside of a box's border, and
         // of its padding too.
@@ -409,7 +409,7 @@ pub(crate) fn computed(core: &mut Core, n: NodeId, pseudo: Option<PseudoElement>
 
 /// The tracks of a grid as laid out.
 fn track_sizes(core: &Core, n: NodeId, columns: bool) -> Option<String> {
-    let (f, ..) = crate::core::find_fragment(core.layout.as_ref()?, n, 0.0, 0.0)?;
+    let (f, ..) = core.fragment_of(n)?;
     let mut t = f.tracks.as_ref()?[!columns as usize].clone();
     t.sizes.iter_mut().for_each(|v| *v /= f.style.zoom);
     Some(t.text())

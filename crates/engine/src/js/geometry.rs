@@ -2,7 +2,6 @@
 
 use super::classes as c;
 use super::*;
-use crate::core::find_fragment;
 use crate::glide::Pace;
 use rustium_css::style::{Appearance, ComputedStyle, Display, Overflow, Position};
 use rustium_css::values::Cursor;
@@ -86,7 +85,7 @@ fn scrolls_apart(core: &Core, body: NodeId) -> bool {
 }
 
 fn fragment(core: &Core, n: NodeId) -> Option<(&Fragment, f32, f32)> {
-    find_fragment(core.layout.as_ref()?, n, 0.0, 0.0)
+    core.fragment_of(n)
 }
 fn is_inline(f: &Fragment) -> bool {
     f.style.display.is_inline_box() && !matches!(f.kind, FragmentKind::Replaced(_)) && !f.style.is_out_of_flow() && !f.style.is_floating()
