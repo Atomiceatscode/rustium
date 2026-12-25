@@ -82,6 +82,10 @@ pub struct Frame {
     /// Called from native code, which gets the result.
     pub entry: bool,
     pub construct: bool,
+    /// Nothing has to be done at the end but to pass on the value.
+    pub plain: bool,
+    /// Where the machine code that called goes on, or 0.
+    pub back: usize,
 }
 
 pub enum Job {
@@ -138,7 +142,7 @@ pub struct Hooks {
 ///
 /// It is accessed through a raw pointer so that the run loop can keep one into
 /// it while other code uses `&mut Vm`.
-pub(crate) struct Stack(std::ptr::NonNull<Value>);
+pub(crate) struct Stack(pub std::ptr::NonNull<Value>);
 
 impl Stack {
     fn new() -> Stack {
@@ -185,8 +189,8 @@ impl std::ops::IndexMut<std::ops::Range<usize>> for Stack {
     }
 }
 
-const STACK: usize = 1 << 19;
-const MAX_FRAMES: usize = 10_000;
+pub(crate) const STACK: usize = 1 << 19;
+pub(crate) const MAX_FRAMES: usize = 10_000;
 pub const TICKS: u32 = 20_000;
 
 /// A set of global objects, of the page or of a frame in it.
@@ -947,14 +951,30 @@ impl Vm {
             ret,
             entry,
             construct,
+            plain: !entry && !construct && promise.is_none(),
+            back: 0,
         });
         Ok(())
     }
+    #[inline]
     pub(crate) fn push_frame(&mut self, f: Frame) {
         if let Some(caller) = self.frames.last_mut() {
             caller.pc = self.pc + 1;
         }
-        self.frames.push(f);
+        self.frames.reserve(1);
+        let n = self.frames.len();
+        let Frame { code, pc, base, env, func, new_target, tries, coroutine, promise, ret, entry, construct, plain, back } = f;
+        // SAFETY: there is room for one more, and all its fields get written.
+        // One by one they need not be put together elsewhere and then moved,
+        // which takes processors long right after they were written.
+        unsafe {
+            let to = self.frames.as_mut_ptr().add(n);
+            macro_rules! write {
+                ($($f:ident)*) => { $((&raw mut (*to).$f).write($f);)* };
+            }
+            write!(code pc base env func new_target tries coroutine promise ret entry construct plain back);
+            self.frames.set_len(n + 1);
+        }
     }
 
     fn make_arguments(&mut self, f: ObjId, code: &Code, args: &[Value]) -> ObjId {
@@ -1775,6 +1795,8 @@ impl Vm {
             ret: NO_REG,
             entry: true,
             construct: false,
+            plain: false,
+            back: 0,
         });
         let mut error = None;
         let d = base + dst as usize;

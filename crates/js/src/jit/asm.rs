@@ -8,9 +8,12 @@ pub const RDX: R = 2;
 pub const RBX: R = 3;
 pub const RSP: R = 4;
 pub const RBP: R = 5;
+pub const RSI: R = 6;
 pub const RDI: R = 7;
 pub const R8: R = 8;
 pub const R9: R = 9;
+pub const R10: R = 10;
+pub const R11: R = 11;
 pub const R12: R = 12;
 pub const R13: R = 13;
 pub const R14: R = 14;
@@ -132,6 +135,12 @@ impl Asm {
     pub fn load32(&mut self, d: R, m: M) {
         self.rm(0, false, &[0x8b], d, m);
     }
+    pub fn load16(&mut self, d: R, m: M) {
+        self.rm(0, false, &[0x0f, 0xb7], d, m);
+    }
+    pub fn store16(&mut self, m: M, s: R) {
+        self.rm(0x66, false, &[0x89], s, m);
+    }
     pub fn load8(&mut self, d: R, m: M) {
         self.rm(0, false, &[0x0f, 0xb6], d, m);
     }
@@ -145,6 +154,10 @@ impl Asm {
     pub fn store_int(&mut self, m: M, v: i32) {
         self.rm(0, true, &[0xc7], 0, m);
         self.int(v);
+    }
+    pub fn store8(&mut self, m: M, v: u8) {
+        self.rm(0, false, &[0xc6], 0, m);
+        self.byte(v);
     }
     pub fn int32(&mut self, d: R, v: u32) {
         if v == 0 {
@@ -232,6 +245,13 @@ impl Asm {
         self.byte(0x58 | r & 7);
     }
 
+    /// The address of a place in the code.
+    pub fn address(&mut self, d: R, l: Label) {
+        self.code.extend([0x48 | (d >> 3) << 2, 0x8d, (d & 7) << 3 | 5]);
+        self.uses.push((self.code.len(), l));
+        self.int(0);
+    }
+
     // ---- jumps ---------------------------------------------------------
 
     pub fn jmp(&mut self, to: Label) {
@@ -243,6 +263,9 @@ impl Asm {
         self.code.extend([0x0f, 0x80 | cc as u8]);
         self.uses.push((self.code.len(), to));
         self.int(0);
+    }
+    pub fn jmp_reg(&mut self, r: R) {
+        self.rr(0, false, &[0xff], 4, r);
     }
     pub fn call_reg(&mut self, r: R) {
         self.rr(0, false, &[0xff], 2, r);

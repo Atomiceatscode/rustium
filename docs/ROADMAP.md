@@ -23,7 +23,8 @@ The goal is to do everything Chromium does. That is a very large goal, so the or
 
 - [ ] Separate, sandboxed processes
 - [ ] Pages off the window's thread
-- [ ] A faster JavaScript engine: inline caches, then a compiler to machine code
+- [x] A compiler from JavaScript to machine code, for x86-64
+- [ ] A second one that optimises what runs most
 - [ ] A compiler to machine code for WebAssembly, and its modules in `import`
 - [ ] GPU rendering, WebGL and WebGPU
 - [ ] Developer tools

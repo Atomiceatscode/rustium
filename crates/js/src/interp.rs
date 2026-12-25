@@ -21,7 +21,7 @@ pub(crate) const ADD: u32 = u32::MAX - 1;
 /// A script-level lexical variable, whose number is in `slot`.
 pub(crate) const LEXICAL: u32 = u32::MAX - 2;
 /// Added to `Cache::slot` for a property with a getter.
-const GETTER: u32 = 1 << 31;
+pub(crate) const GETTER: u32 = 1 << 31;
 
 /// An iteration in progress. Plain arrays are walked by index.
 #[derive(Clone, Copy, Debug)]
@@ -43,6 +43,8 @@ impl Vm {
                 return r;
             }
         }
+        // The next instruction is one that machine code has left to us.
+        let mut skip = false;
         'frame: loop {
             let Some(frame) = self.frames.last() else { return Ok(Value::Undefined) };
             let code = frame.code.clone();
@@ -136,20 +138,42 @@ impl Vm {
                     };
                 }
 
-                if let Some(f) = fast.filter(|f| f.has(pc)) {
-                    let entry = jit::Entry {
+                if let Some(f) = fast.filter(|f| f.has(pc) && !std::mem::take(&mut skip)) {
+                    let mut entry = jit::Entry {
                         // SAFETY: the registers start two in, as above.
                         regs: unsafe { regs.add(2) },
-                        env: self.heap.envs.as_ptr().wrapping_add(env.i()),
-                        objs: self.heap.objs.as_mut_ptr(),
+                        env: std::ptr::null(),
+                        objs: std::ptr::null_mut(),
+                        envs: std::ptr::null(),
                         caches: code.caches.as_ptr(),
-                        envs: self.heap.envs.as_ptr(),
+                        code: &*code,
+                        base,
+                        temps,
+                        next: 0,
+                        moved: false,
+                        taken: false,
+                        value: Value::Undefined,
                         vm: self,
                     };
-                    // SAFETY: all of this belongs to this frame, and none of it
-                    // moves while the code runs.
-                    pc = unsafe { f.run(pc, &entry) };
+                    entry.refresh(self, env);
+                    // SAFETY: all of this belongs to this frame, and what else
+                    // moves gets noted there.
+                    let next = unsafe { f.run(pc, &mut entry) };
+                    match next {
+                        jit::FAILED => break 'run entry.value,
+                        jit::RETURNED => return Ok(entry.value),
+                        _ => {}
+                    }
+                    if entry.moved {
+                        if let Some(f) = self.frames.last_mut() {
+                            f.pc = next as usize;
+                        }
+                        skip = true;
+                        continue 'frame;
+                    }
+                    pc = next as usize;
                 }
+                skip = false;
                 let op = &ops[pc];
                 self.pc = pc;
                 pc += 1;
@@ -183,13 +207,7 @@ impl Vm {
                     Op::PopEnv => set_env!(self.heap.envs[env.i()].parent),
                     Op::CloneEnv => {
                         safe_point!();
-                        let e = &self.heap.envs[env.i()];
-                        let (parent, n) = (e.parent, e.vars.len());
-                        let new = self.heap.blank_env(parent, n, 0);
-                        for i in 0..n {
-                            self.heap.envs[new.i()].vars[i] = self.heap.envs[env.i()].vars[i];
-                        }
-                        set_env!(new);
+                        set_env!(self.heap.copy_env(env));
                     }
                     Op::GetEnv { d, depth, i } => {
                         let e = self.outer_env(env, depth);
@@ -299,9 +317,10 @@ impl Vm {
                     }
 
                     // ---- operators ------------------------------------
-                    Op::Add { d, a, b } => match (r!(a), r!(b)) {
+                    Op::Add { d, a, b } | Op::AddAny { d, a, b } => match (r!(a), r!(b)) {
                         (Value::Num(x), Value::Num(y)) => set!(d, Value::Num(x + y)),
                         (x, y) => {
+                            code.heat.mix(self.pc);
                             safe_point!();
                             set!(d, tri!(self.add(x, y)))
                         }
@@ -685,28 +704,7 @@ impl Vm {
                         }
                     }
                     Op::InitProp { o, s, c, name } => {
-                        let Value::Obj(id) = r!(o) else { continue };
-                        let obj = &mut self.heap.objs[id.i()];
-                        let cache = code.caches.get(c as usize);
-                        if let Some(cache) = cache.map(Cell::get) {
-                            if cache.shape == obj.shape.0 {
-                                obj.slots.push(r!(s));
-                                obj.shape = ShapeId(cache.epoch);
-                                self.heap.allocated += 16;
-                                continue;
-                            }
-                        }
-                        let (old, n) = (obj.shape, obj.slots.len());
-                        if matches!(obj.kind, Kind::Ordinary) {
-                            self.put(id, name.into(), r!(s), WEC);
-                        } else {
-                            tri!(self.create(id, name, r!(s)));
-                        }
-                        let obj = &self.heap.objs[id.i()];
-                        let fresh = obj.slots.len() == n + 1 && !obj.is_proto && !self.heap.shapes.get(old).unique;
-                        if let (Some(cache), true) = (cache, fresh && !self.heap.shapes.get(obj.shape).unique) {
-                            cache.set(Cache { shape: old.0, holder: ADD, slot: 0, epoch: obj.shape.0 });
-                        }
+                        tri!(self.init_prop(&code, r!(o), name, r!(s), c));
                     }
                     Op::InitElem { o, k, s } => {
                         let key = tri!(self.to_key(r!(k)));
@@ -1150,7 +1148,7 @@ impl Vm {
 
     /// Returns from the innermost frame. Gives the value back if the caller
     /// is native code.
-    fn leave(&mut self, v: Value) -> Option<Value> {
+    pub(crate) fn leave(&mut self, v: Value) -> Option<Value> {
         let f = self.frames.last()?;
         let mut v = v;
         if f.construct && v.as_obj().is_none() {
@@ -1220,7 +1218,7 @@ impl Vm {
 
     /// Starts a constructor written in JavaScript. False if it is not one or
     /// has no code of its own.
-    fn enter_constructor(&mut self, f: ObjId, target: ObjId, at: usize, n: usize, ret: Reg) -> Res<bool> {
+    pub(crate) fn enter_constructor(&mut self, f: ObjId, target: ObjId, at: usize, n: usize, ret: Reg) -> Res<bool> {
         let Kind::Closure(c) = &self.heap[f].kind else { return Ok(false) };
         if c.realm != self.realm {
             return Ok(false);
@@ -1343,7 +1341,7 @@ impl Vm {
         Err(self.not_defined(name))
     }
 
-    fn set_global(&mut self, name: Atom, v: Value, strict: bool) -> Res<()> {
+    pub(crate) fn set_global(&mut self, name: Atom, v: Value, strict: bool) -> Res<()> {
         if let Some(&i) = self.lexical_index.get(&name) {
             let (old, constant) = self.lexicals[i as usize];
             if old.is_empty() {
@@ -1485,7 +1483,7 @@ impl Vm {
 
     // ---- property access ----------------------------------------------
 
-    fn get_prop(&mut self, code: &Code, v: Value, name: Atom, c: u16) -> Res {
+    pub(crate) fn get_prop(&mut self, code: &Code, v: Value, name: Atom, c: u16) -> Res {
         let key = PropKey::Str(name);
         let start = match v {
             Value::Obj(o) => o,
@@ -1534,7 +1532,34 @@ impl Vm {
         }
     }
 
-    fn set_prop(&mut self, code: &Code, o: Value, name: Atom, v: Value, c: u16) -> Res<()> {
+    /// Gives a new object a property.
+    pub(crate) fn init_prop(&mut self, code: &Code, o: Value, name: Atom, v: Value, c: u16) -> Res<()> {
+        let Value::Obj(id) = o else { return Ok(()) };
+        let obj = &mut self.heap.objs[id.i()];
+        let cache = code.caches.get(c as usize);
+        if let Some(cache) = cache.map(Cell::get) {
+            if cache.shape == obj.shape.0 {
+                obj.slots.push(v);
+                obj.shape = ShapeId(cache.epoch);
+                self.heap.allocated += 16;
+                return Ok(());
+            }
+        }
+        let (old, n) = (obj.shape, obj.slots.len());
+        if matches!(obj.kind, Kind::Ordinary) {
+            self.put(id, name.into(), v, WEC);
+        } else {
+            self.create(id, name, v)?;
+        }
+        let obj = &self.heap.objs[id.i()];
+        let fresh = obj.slots.len() == n + 1 && !obj.is_proto && !self.heap.shapes.get(old).unique;
+        if let (Some(cache), true) = (cache, fresh && !self.heap.shapes.get(obj.shape).unique) {
+            cache.set(Cache { shape: old.0, holder: ADD, slot: 0, epoch: obj.shape.0 });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_prop(&mut self, code: &Code, o: Value, name: Atom, v: Value, c: u16) -> Res<()> {
         let key = PropKey::Str(name);
         let Value::Obj(id) = o else { return self.set_on_primitive(o, key, v, code.strict) };
         let numeric = matches!(self.heap[id].kind, Kind::TypedArray(_)) && self.numeric_key(key).is_some();
@@ -1614,7 +1639,7 @@ impl Vm {
         Ok(())
     }
 
-    fn get_elem(&mut self, o: Value, k: Value) -> Res {
+    pub(crate) fn get_elem(&mut self, o: Value, k: Value) -> Res {
         if o.is_nullish() {
             let what = if matches!(o, Value::Null) { "null" } else { "undefined" };
             let k = if k.as_obj().is_some() { "[object]".into() } else { self.describe(k) };
@@ -1623,7 +1648,7 @@ impl Vm {
         let key = self.to_key(k)?;
         self.get_v(o, key)
     }
-    fn set_elem_op(&mut self, o: Value, k: Value, v: Value, strict: bool) -> Res<()> {
+    pub(crate) fn set_elem_op(&mut self, o: Value, k: Value, v: Value, strict: bool) -> Res<()> {
         if o.is_nullish() {
             let what = if matches!(o, Value::Null) { "null" } else { "undefined" };
             let k = if k.as_obj().is_some() { "[object]".into() } else { self.describe(k) };
@@ -1675,6 +1700,22 @@ impl Vm {
             *len += 1;
             self.heap.allocated += 16;
         }
+    }
+    /// Adds an element right after the last one of an ordinary array. False if
+    /// it takes more than that.
+    pub(crate) fn append(&mut self, o: Value, k: Value, v: Value) -> bool {
+        let (Value::Obj(o), Value::Num(k)) = (o, k) else { return false };
+        let obj = &mut self.heap.objs[o.i()];
+        let plain = obj.extensible && !obj.is_proto && !self.indexed_protos;
+        if let (Kind::Array { len, fixed: false }, Elems::Dense(e), true) = (&mut obj.kind, &mut obj.elems, plain) {
+            if *len as f64 == k && e.len() == *len as usize && *len < u32::MAX - 1 {
+                e.push(v);
+                *len += 1;
+                self.heap.allocated += 16;
+                return true;
+            }
+        }
+        false
     }
     /// The items of an array that a program cannot have seen yet.
     fn array_items(&self, a: Value) -> Vec<Value> {
@@ -1820,7 +1861,7 @@ impl Vm {
         Value::Obj(o)
     }
 
-    fn regex_literal(&mut self, r: &RegexSource) -> Res {
+    pub(crate) fn regex_literal(&mut self, r: &RegexSource) -> Res {
         let (source, flags) = (self.atom_value(r.body), self.atom_value(r.flags));
         let regex = match r.compiled.get() {
             Some(r) => r.clone(),
@@ -2007,7 +2048,7 @@ impl Vm {
         keys.retain(|k| !matches!(k, PropKey::Sym(_)));
         Ok(keys)
     }
-    fn for_in_next(&mut self, it: Value) -> Res<Option<Value>> {
+    pub(crate) fn for_in_next(&mut self, it: Value) -> Res<Option<Value>> {
         let Value::Obj(it) = it else { return Ok(None) };
         loop {
             let Kind::ForIn { object, keys, next, seen } = &mut self.heap[it].kind else { return Ok(None) };

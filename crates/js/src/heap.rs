@@ -651,9 +651,10 @@ pub struct Trace {
     pub frames: Vec<(Rc<Code>, u32, Str)>,
 }
 
-/// The tags of the two kinds that machine code looks at.
+/// The tags of the kinds that machine code looks at.
 pub const ARRAY_KIND: i32 = 1;
 pub const TYPED_KIND: i32 = 2;
+pub const CLOSURE_KIND: i32 = 3;
 
 /// The tag comes first, and the length of an array right after it.
 #[repr(u32)]
@@ -890,6 +891,17 @@ impl Heap {
                 EnvId(self.envs.len() as u32 - 1)
             }
         }
+    }
+
+    /// Another environment with the same variables.
+    pub fn copy_env(&mut self, env: EnvId) -> EnvId {
+        let e = &self.envs[env.i()];
+        let (parent, n) = (e.parent, e.vars.len());
+        let new = self.blank_env(parent, n, 0);
+        for i in 0..n {
+            self.envs[new.i()].vars[i] = self.envs[env.i()].vars[i];
+        }
+        new
     }
 
     /// An environment with the first `undef` of `n` variables undefined and

@@ -127,6 +127,7 @@ fn facts(op: &Op) -> Facts {
         | Op::DeleteGlobal { d, .. }
         | Op::DynFind { d, .. }
         | Op::GetDyn { d, .. }
+        | Op::AddAny { d, .. }
         | Op::Eq { d, .. }
         | Op::Ne { d, .. }
         | Op::StrictEq { d, .. }
@@ -177,6 +178,10 @@ pub fn after(op: &Op, mut known: Set) -> Set {
     }
     let f = facts(op);
     f.learn.iter().flatten().for_each(|&r| known.set(r, true));
+    // The registers of the called function begin with the arguments.
+    if let Op::Call { f, .. } | Op::New { f, .. } | Op::Super { f, .. } = *op {
+        (f..MOST as u16).for_each(|r| known.set(r, false));
+    }
     if let Some((d, num)) = f.write {
         (0..f.more).for_each(|i| known.set(d + i, num));
     }

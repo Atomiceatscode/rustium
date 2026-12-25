@@ -72,6 +72,8 @@ pub enum Op {
     PushWith { s: Reg },
 
     Add { d: Reg, a: Reg, b: Reg },
+    /// The same where it is not of numbers. Only machine code is made of this.
+    AddAny { d: Reg, a: Reg, b: Reg },
     Sub { d: Reg, a: Reg, b: Reg },
     Mul { d: Reg, a: Reg, b: Reg },
     Div { d: Reg, a: Reg, b: Reg },

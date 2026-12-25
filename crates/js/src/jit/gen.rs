@@ -6,13 +6,16 @@
 //! below are free to use.
 
 use super::asm::*;
+use super::calls::{self, has_step};
 use super::flow::{self, Set};
 use super::Entry;
 use crate::atoms as a;
 use crate::code::*;
 use crate::heap::*;
 use crate::interp::{ADD, LEXICAL, OWN};
-use crate::vm::Vm;
+use crate::ast::FuncKind;
+use crate::vm::{Frame, Vm, MAX_FRAMES, STACK};
+use std::rc::Rc;
 use std::mem::{offset_of, size_of};
 
 const UNDEFINED: i32 = 1;
@@ -32,6 +35,8 @@ const ENVS: R = RBP;
 const HOMES: X = 6;
 /// Space on the stack for one number.
 const LOCAL: M = M(RSP, 40);
+/// Where the pointer to the `Entry` is kept.
+const ENTRY: M = M(RSP, 48);
 
 const SHAPE: i32 = offset_of!(Object, shape) as i32;
 const SLOTS: i32 = offset_of!(Object, slots) as i32;
@@ -42,6 +47,14 @@ const VARS: i32 = offset_of!(Env, vars) as i32;
 const EPOCH: M = M(VM, (offset_of!(Vm, heap) + offset_of!(Heap, epoch)) as i32);
 const ALLOCATED: M = M(VM, (offset_of!(Vm, heap) + offset_of!(Heap, allocated)) as i32);
 const THRESHOLD: M = M(VM, (offset_of!(Vm, heap) + offset_of!(Heap, threshold)) as i32);
+
+/// Memory of the `Vm`, and of the innermost frame, whose end is in `r9`.
+const fn vm_at(at: usize) -> M {
+    M(VM, at as i32)
+}
+const FRAME: i32 = size_of::<Frame>() as i32;
+/// What the pointer in an `Rc` leads to begins with two counts.
+const RC: i32 = 16;
 
 // The numbers of instructions in `Asm::alu`.
 const PLUS: u8 = 0;
@@ -54,6 +67,10 @@ const CMP: u8 = 7;
 const LEFT: u8 = 4;
 const RIGHT: u8 = 5;
 const SIGNED: u8 = 7;
+
+/// The functions that help, by address.
+const CALL: fn() -> usize = || calls::call as *const () as usize;
+const STEP: fn() -> usize = || calls::step as *const () as usize;
 
 /// Where the parts of a `Vec` are, which only a look at one can tell.
 #[derive(Clone, Copy)]
@@ -108,6 +125,31 @@ extern "win64" fn typed_store(vm: &mut Vm, o: u32, i: usize, v: f64) -> u32 {
     vm.typed_store(ObjId(o), i, v) as u32
 }
 
+/// Whether this is how the standard library arranges things.
+fn as_expected() -> bool {
+    let rc = Rc::new(7usize);
+    let _more = [rc.clone(), rc.clone()];
+    // SAFETY: only reads what is allocated, and `None` leaves no part unset
+    // that gets read.
+    unsafe {
+        let p: *const usize = std::ptr::read((&raw const rc).cast());
+        let mut none = [u32::MAX; 2];
+        (&raw mut none).cast::<Option<ObjId>>().write(None);
+        let some: [u32; 2] = std::mem::transmute(Some(ObjId(9)));
+        *p == 3 && *p.add(2) == 7 && size_of::<Option<ObjId>>() == 8 && none[0] == 0 && some == [1, 9] && !std::mem::needs_drop::<TryEntry>()
+    }
+}
+
+pub struct Output {
+    pub bytes: Vec<u8>,
+    /// Where each instruction can be entered, or 0.
+    pub entries: Vec<u32>,
+    /// See `Compiled::inside`.
+    pub inside: usize,
+    /// Where other machine code can call the function.
+    pub quick: Option<usize>,
+}
+
 struct Gen<'a> {
     asm: Asm,
     code: &'a Code,
@@ -121,6 +163,14 @@ struct Gen<'a> {
     leave: Label,
     /// Where the current instruction is left to the interpreter.
     slow: Option<Label>,
+    /// Where it is left to `calls::step`.
+    other: Option<Label>,
+    /// Whether it can be.
+    steps: bool,
+    /// What is known after the current instruction.
+    after: Set,
+    /// Sees to what a call gave back, unless that was to go on.
+    handoff: Label,
     vec: VecParts,
 }
 
@@ -152,33 +202,40 @@ fn is_native(op: &Op) -> bool {
         JUndef { .. } | JNotUndef { .. } | JNotInt { .. } | JStrictEq { .. } | JStrictNe { .. } => true,
         JLt { .. } | JNotLt { .. } | JLe { .. } | JNotLe { .. } | JGt { .. } | JNotGt { .. } | JGe { .. } | JNotGe { .. } => true,
         GetGlobal { c, .. } | GetProp { c, .. } | SetProp { c, .. } | InitProp { c, .. } => *c != NO_CACHE,
-        GetElem { .. } | SetElem { .. } => true,
-        _ => false,
+        Call { .. } | New { .. } | Return { .. } => true,
+        _ => has_step(op),
     }
 }
 
-/// The machine code of a function, and where each instruction can be entered.
-pub fn generate(vm: &mut Vm, code: &Code) -> Option<(Vec<u8>, Vec<u32>)> {
-    let ops = &code.ops[..];
+/// The machine code of a function.
+/// `ops` are the instructions of `code`, some in the way they should be done.
+pub fn generate(vm: &mut Vm, code: &Code, ops: &[Op]) -> Option<Output> {
+    if !as_expected() {
+        return None;
+    }
     let known = flow::numbers(ops);
     let homes = flow::homes(ops, &known, 16 - HOMES as usize);
     let mut asm = Asm::default();
     // Nothing starts at 0, which stands for no code.
     asm.code.push(0xcc);
     let places = ops.iter().map(|_| asm.label()).collect();
-    let leave = asm.label();
-    let mut g = Gen { asm, code, places, homes, known: Set::default(), leave, slow: None, vec: vec_parts()? };
+    let (leave, handoff) = (asm.label(), asm.label());
+    let known_now = Set::default();
+    let vec = vec_parts()?;
+    let mut g = Gen { asm, code, places, homes, known: known_now, leave, slow: None, other: None, steps: false, after: known_now, handoff, vec };
 
-    let mut left = Vec::new();
+    let (mut left, mut others) = (Vec::new(), Vec::new());
     // Where the interpreter may come from elsewhere, or from the one before.
     let mut entered = vec![false; ops.len() + 1];
     entered[0] = true;
     for (pc, op) in ops.iter().enumerate() {
         g.known = known[pc];
         g.asm.bind(g.places[pc]);
-        g.slow = None;
+        let calls = matches!(op, Op::Call { .. } | Op::New { .. } | Op::Return { .. });
+        g.steps = has_step(op) || calls;
+        g.after = known.get(pc + 1).copied().unwrap_or_default();
         if is_native(op) {
-            g.op(vm, op);
+            g.op(vm, pc, op);
         } else {
             let l = g.slow();
             g.asm.jmp(l);
@@ -193,7 +250,27 @@ pub fn generate(vm: &mut Vm, code: &Code) -> Option<(Vec<u8>, Vec<u32>)> {
             }
             left.push((pc, l));
         }
+        if g.steps || matches!(op, Op::Call { .. } | Op::New { .. }) {
+            entered[pc + 1] = true;
+        }
+        others.extend(g.other.take().map(|l| (pc, l, if calls { CALL } else { STEP })));
     }
+    for (pc, l, f) in others {
+        g.asm.bind(l);
+        g.help(pc, f());
+        if flow::target(&ops[pc]).1 {
+            g.asm.jmp(g.places[pc + 1]);
+        }
+    }
+    g.asm.bind(handoff);
+    let go = g.asm.label();
+    g.asm.load(RDI, ENTRY);
+    g.asm.test(true, RAX, RAX);
+    g.asm.jcc(Cc::NE, go);
+    g.asm.load32(RAX, M(RDI, offset_of!(Entry, next) as i32));
+    g.asm.jmp(leave);
+    g.asm.bind(go);
+    g.asm.jmp_reg(RAX);
     // The way back to the interpreter.
     for (pc, l) in left {
         g.asm.bind(l);
@@ -216,29 +293,69 @@ pub fn generate(vm: &mut Vm, code: &Code) -> Option<(Vec<u8>, Vec<u32>)> {
         }
     }
     let mut entries = vec![0; ops.len()];
+    let mut inside = 0;
     for pc in 0..ops.len() {
-        if run[pc] >= 3 && entered[pc] {
+        // Calls return right to machine code, which costs less.
+        let back = pc > 0 && matches!(ops[pc - 1], Op::Call { .. } | Op::New { .. });
+        if run[pc] >= if back { 1 } else { 3 } && entered[pc] {
             entries[pc] = g.asm.code.len() as u32;
-            g.enter(pc, &known[pc]);
+            inside = g.enter(pc, &known[pc]);
         }
     }
+    let simple = code.rest.is_none() && code.arguments.is_none() && !code.is_async && !code.is_generator;
+    let normal = !matches!(code.kind, FuncKind::Constructor | FuncKind::DerivedConstructor);
+    let quick = (simple && normal && code.nregs < 200).then(|| {
+        let at = g.asm.code.len();
+        g.called(vm.stack.0.as_ptr() as usize);
+        at
+    });
     g.asm.finish();
-    Some((g.asm.code, entries))
+    Some(Output { bytes: g.asm.code, entries, inside, quick })
 }
 
 impl Gen<'_> {
-    /// Leaves the current instruction to the interpreter.
+    /// Leaves the current instruction to someone else.
     fn slow(&mut self) -> Label {
+        if !self.steps {
+            return self.exit();
+        }
+        let asm = &mut self.asm;
+        *self.other.get_or_insert_with(|| asm.label())
+    }
+    /// Leaves it to the interpreter. This has to be so if what is known after
+    /// it depends on taking the fast way.
+    fn exit(&mut self) -> Label {
         let asm = &mut self.asm;
         *self.slow.get_or_insert_with(|| asm.label())
     }
 
-    /// Starts at an instruction, unless what is known there is not so.
-    fn enter(&mut self, pc: usize, known: &Set) {
+    /// Calls one of the functions in `calls` for an instruction.
+    fn help(&mut self, pc: usize, f: usize) {
+        self.asm.load(RCX, ENTRY);
+        self.asm.int32(RDX, pc as u32);
+        self.call(f);
+        self.asm.alu_int(CMP, true, RAX, 1);
+        self.asm.jcc(Cc::NE, self.handoff);
+        // There may be new objects, for which the others had to move.
+        self.asm.load(RCX, ENTRY);
+        self.places_of(RCX);
+    }
+    fn places_of(&mut self, entry: R) {
+        self.asm.load(ENV, M(entry, offset_of!(Entry, env) as i32));
+        self.asm.load(OBJS, M(entry, offset_of!(Entry, objs) as i32));
+        self.asm.load(ENVS, M(entry, offset_of!(Entry, envs) as i32));
+    }
+
+    /// Starts at an instruction, unless what is known there is not so. Gives
+    /// the length of the part that is only for coming from the interpreter.
+    fn enter(&mut self, pc: usize, known: &Set) -> usize {
+        let start = self.asm.code.len();
         for r in [RBX, RBP, R12, R13, R14, R15] {
             self.asm.push(r);
         }
         self.asm.alu_int(MINUS, true, RSP, 56);
+        self.asm.store(ENTRY, RDI);
+        let inside = self.asm.code.len() - start;
         self.asm.load(REGS, M(RDI, offset_of!(Entry, regs) as i32));
         let fail = self.asm.label();
         for r in known.iter() {
@@ -248,19 +365,14 @@ impl Gen<'_> {
                 self.asm.load_f64(x, payload(r));
             }
         }
-        for (r, at) in [
-            (VM, offset_of!(Entry, vm)),
-            (ENV, offset_of!(Entry, env)),
-            (OBJS, offset_of!(Entry, objs)),
-            (CACHES, offset_of!(Entry, caches)),
-            (ENVS, offset_of!(Entry, envs)),
-        ] {
-            self.asm.load(r, M(RDI, at as i32));
-        }
+        self.asm.load(VM, M(RDI, offset_of!(Entry, vm) as i32));
+        self.asm.load(CACHES, M(RDI, offset_of!(Entry, caches) as i32));
+        self.places_of(RDI);
         self.asm.jmp(self.places[pc]);
         self.asm.bind(fail);
         self.asm.int32(RAX, pc as u32);
         self.asm.jmp(self.leave);
+        inside
     }
 
     fn home(&self, r: Reg) -> Option<X> {
@@ -271,7 +383,7 @@ impl Gen<'_> {
     fn num(&mut self, r: Reg, x: X) -> X {
         let home = self.home(r);
         if !self.known.has(r) {
-            let slow = self.slow();
+            let slow = self.exit();
             self.asm.alu_mem_int(CMP, true, tag(r), NUM);
             self.asm.jcc(Cc::NE, slow);
             self.known.set(r, true);
@@ -563,6 +675,178 @@ impl Gen<'_> {
         self.asm.bind(next);
     }
 
+    // ---- calls ---------------------------------------------------------
+
+    /// Calls a function that has machine code, too, with nothing else to do.
+    fn call_op(&mut self, pc: usize, d: Reg, f: Reg, n: u16) {
+        let slow = self.slow();
+        let back = self.asm.label();
+        self.asm.alu_mem_int(CMP, true, tag(f), OBJ);
+        self.asm.jcc(Cc::NE, slow);
+        self.asm.load32(RDI, payload(f));
+        self.asm.mov(RAX, RDI);
+        self.object_at(RAX);
+        self.asm.alu_mem_int(CMP, false, M(RAX, KIND), CLOSURE_KIND);
+        self.asm.jcc(Cc::NE, slow);
+        self.asm.load(RAX, M(RAX, KIND + 8));
+        self.asm.load32(RCX, vm_at(offset_of!(Vm, realm)));
+        self.asm.alu_mem(CMP, false, RCX, M(RAX, offset_of!(Closure, realm) as i32));
+        self.asm.jcc(Cc::NE, slow);
+        self.asm.load(R8, M(RAX, offset_of!(Closure, code) as i32));
+        self.asm.test(true, R8, R8);
+        self.asm.jcc(Cc::E, slow);
+        self.asm.load(R9, M(R8, RC + (offset_of!(Code, heat) + super::QUICK) as i32));
+        self.asm.test(true, R9, R9);
+        self.asm.jcc(Cc::E, slow);
+        self.asm.int32(RCX, n as u32);
+        self.asm.lea(RDX, tag(f + 2));
+        self.asm.address(RSI, back);
+        self.asm.address(R10, slow);
+        self.asm.int64(R11, (pc as u64 + 1) | (d as u64) << 32);
+        self.asm.jmp_reg(R9);
+        // The registers up to here are as they were, but for the result.
+        self.asm.bind(back);
+        for r in self.after.iter() {
+            if let Some(x) = self.home(r) {
+                self.asm.load_f64(x, payload(r));
+            }
+        }
+    }
+
+    /// Where `call_op` of other functions goes. It has these in registers:
+    /// `rax` the closure, `rdi` its object, `r8` its code, `ecx` the number of
+    /// arguments, `rdx` where they are, `rsi` where to go on afterwards, `r11`
+    /// the next instruction and the register for the result, and `r10` where
+    /// to go if this does not work.
+    fn called(&mut self, stack: usize) {
+        let code = self.code;
+        let n = code.nregs as i32;
+        let bail = self.asm.label();
+        let frames = offset_of!(Vm, frames);
+        let len = vm_at(frames + self.vec.len as usize);
+        self.asm.int64(R9, (stack + (STACK - 1024 - n as usize) * 16) as u64);
+        self.asm.alu(CMP, true, RDX, R9);
+        self.asm.jcc(Cc::A, bail);
+        self.asm.load(R9, len);
+        self.asm.alu_mem(CMP, true, R9, vm_at(frames + self.vec.cap as usize));
+        self.asm.jcc(Cc::AE, bail);
+        self.asm.alu_int(CMP, true, R9, MAX_FRAMES as i32);
+        self.asm.jcc(Cc::AE, bail);
+        if !code.strict && code.kind != FuncKind::Arrow {
+            let fine = self.asm.label();
+            self.asm.alu_mem_int(CMP, true, M(RDX, -16), OBJ);
+            self.asm.jcc(Cc::E, fine);
+            self.asm.alu_mem_int(CMP, true, M(RDX, -16), UNDEFINED);
+            self.asm.jcc(Cc::NE, bail);
+            self.asm.load32(REGS, vm_at(offset_of!(Vm, global_this)));
+            self.asm.store_int(M(RDX, -16), OBJ);
+            self.asm.store(M(RDX, -8), REGS);
+            self.asm.bind(fine);
+        }
+        // From here on it works.
+        self.asm.mul_int(R9, R9, FRAME);
+        self.asm.alu_mem(PLUS, true, R9, vm_at(frames + self.vec.ptr as usize));
+        self.asm.alu_mem_int(PLUS, true, len, 1);
+        self.asm.mov32(R10, R11);
+        self.asm.store(M(R9, offset_of!(Frame, pc) as i32 - FRAME), R10);
+        self.asm.shift_int(RIGHT, true, R11, 32);
+        let at = |f: usize| M(R9, f as i32);
+        self.asm.store16(at(offset_of!(Frame, ret)), R11);
+        self.asm.alu_mem_int(PLUS, true, M(R8, 0), 1);
+        self.asm.store(at(offset_of!(Frame, code)), R8);
+        self.asm.store_int(at(offset_of!(Frame, pc)), 0);
+        self.asm.store32(at(offset_of!(Frame, func)), RDI);
+        self.asm.store_int(at(offset_of!(Frame, new_target)), UNDEFINED);
+        self.asm.load(R10, vm_at(offset_of!(Vm, tries) + self.vec.len as usize));
+        self.asm.store(at(offset_of!(Frame, tries)), R10);
+        self.asm.store_int(at(offset_of!(Frame, coroutine)), 0);
+        self.asm.store_int(at(offset_of!(Frame, promise)), 0);
+        self.asm.store8(at(offset_of!(Frame, entry)), 0);
+        self.asm.store8(at(offset_of!(Frame, construct)), 0);
+        self.asm.store8(at(offset_of!(Frame, plain)), 1);
+        self.asm.store(at(offset_of!(Frame, back)), RSI);
+        self.asm.load32(ENV, M(RAX, offset_of!(Closure, env) as i32));
+        self.asm.store32(at(offset_of!(Frame, env)), ENV);
+        self.asm.mov(REGS, RDX);
+        self.asm.int64(R10, stack as u64);
+        self.asm.alu(MINUS, true, RDX, R10);
+        self.asm.shift_int(RIGHT, true, RDX, 4);
+        self.asm.store(at(offset_of!(Frame, base)), RDX);
+        self.arrive(RDX);
+        self.asm.alu_int(PLUS, true, RDX, n);
+        self.asm.store(vm_at(offset_of!(Vm, top)), RDX);
+
+        // Everything but arguments starts out undefined.
+        for r in 0..code.nparams.min(code.nregs) {
+            let given = self.asm.label();
+            self.asm.alu_int(CMP, false, RCX, r as i32);
+            self.asm.jcc(Cc::A, given);
+            self.asm.store_int(tag(r), UNDEFINED);
+            self.asm.bind(given);
+        }
+        for r in code.nparams..code.nregs {
+            self.asm.store_int(tag(r), UNDEFINED);
+        }
+        self.asm.jmp(self.places[0]);
+        self.asm.bind(bail);
+        self.asm.jmp_reg(R10);
+    }
+    /// Changes over to a frame: `r8` has its code, `r13` the number of its
+    /// environment and `base` where its registers are on the stack.
+    fn arrive(&mut self, base: R) {
+        self.asm.mul_int(ENV, ENV, size_of::<Env>() as i32);
+        self.asm.alu(PLUS, true, ENV, ENVS);
+        self.asm.load(CACHES, M(R8, RC + offset_of!(Code, caches) as i32 + self.vec.ptr));
+        self.asm.load(R10, ENTRY);
+        self.asm.lea(RAX, M(R8, RC));
+        self.asm.store(M(R10, offset_of!(Entry, code) as i32), RAX);
+        self.asm.store(M(R10, offset_of!(Entry, base) as i32), base);
+        self.asm.store(M(R10, offset_of!(Entry, regs) as i32), REGS);
+        self.asm.store8(M(R10, offset_of!(Entry, moved) as i32), 1);
+    }
+
+    /// Returns to machine code, if that is what called.
+    fn return_op(&mut self, stack: usize, s: Reg) {
+        let slow = self.slow();
+        let frames = offset_of!(Vm, frames);
+        let len = vm_at(frames + self.vec.len as usize);
+        self.asm.load(R9, len);
+        self.asm.mul_int(R9, R9, FRAME);
+        self.asm.alu_mem(PLUS, true, R9, vm_at(frames + self.vec.ptr as usize));
+        let last = |f: usize| M(R9, f as i32 - FRAME);
+        let caller = |f: usize| M(R9, f as i32 - 2 * FRAME);
+        self.asm.load(RSI, last(offset_of!(Frame, back)));
+        self.asm.test(true, RSI, RSI);
+        self.asm.jcc(Cc::E, slow);
+        // The closure has the code as well, so it is not for us to free.
+        self.asm.load(R8, last(offset_of!(Frame, code)));
+        self.asm.alu_mem_int(CMP, true, M(R8, 0), 1);
+        self.asm.jcc(Cc::E, slow);
+        self.asm.alu_mem_int(MINUS, true, M(R8, 0), 1);
+        self.asm.alu_mem_int(MINUS, true, len, 1);
+        self.asm.load(RAX, last(offset_of!(Frame, tries)));
+        self.asm.store(vm_at(offset_of!(Vm, tries) + self.vec.len as usize), RAX);
+        self.asm.load(RCX, tag(s));
+        self.asm.load(RDX, payload(s));
+        self.asm.load(RDI, caller(offset_of!(Frame, base)));
+        self.asm.mov(REGS, RDI);
+        self.asm.shift_int(LEFT, true, REGS, 4);
+        self.asm.int64(RAX, stack as u64);
+        self.asm.alu(PLUS, true, REGS, RAX);
+        self.asm.load16(RAX, last(offset_of!(Frame, ret)));
+        self.asm.shift_int(LEFT, true, RAX, 4);
+        self.asm.alu(PLUS, true, RAX, REGS);
+        self.asm.store(M(RAX, 0), RCX);
+        self.asm.store(M(RAX, 8), RDX);
+        self.asm.load(R8, caller(offset_of!(Frame, code)));
+        self.asm.load32(ENV, caller(offset_of!(Frame, env)));
+        self.arrive(RDI);
+        self.asm.load16(RAX, M(R8, RC + offset_of!(Code, nregs) as i32));
+        self.asm.alu(PLUS, true, RAX, RDI);
+        self.asm.store(vm_at(offset_of!(Vm, top)), RAX);
+        self.asm.jmp_reg(RSI);
+    }
+
     // ---- variables and properties --------------------------------------
 
     /// Where a variable is.
@@ -705,8 +989,11 @@ impl Gen<'_> {
 
     // ---- instructions --------------------------------------------------
 
-    fn op(&mut self, vm: &mut Vm, op: &Op) {
+    fn op(&mut self, vm: &mut Vm, pc: usize, op: &Op) {
         match *op {
+            Op::New { .. } => self.help(pc, CALL()),
+            Op::Call { d, f, n } => self.call_op(pc, d, f, n),
+            Op::Return { s } => self.return_op(vm.stack.0.as_ptr() as usize, s),
             Op::Move { d, s } => {
                 if self.known.has(s) {
                     let x = self.num(s, 0);
@@ -759,6 +1046,20 @@ impl Gen<'_> {
             Op::GetGlobal { d, c, .. } => self.global(d, c),
 
             Op::Add { d, a, b } => self.arith(0x58, d, a, b),
+            Op::AddAny { d, a, b } => {
+                let slow = self.slow();
+                for r in [a, b] {
+                    if !self.known.has(r) {
+                        self.asm.alu_mem_int(CMP, true, tag(r), NUM);
+                        self.asm.jcc(Cc::NE, slow);
+                    }
+                }
+                self.asm.load_f64(0, payload(a));
+                self.asm.load_f64(1, payload(b));
+                self.asm.sse(0x58, 0, 1);
+                self.asm.store_int(tag(d), NUM);
+                self.asm.store_f64(payload(d), 0);
+            }
             Op::Sub { d, a, b } => self.arith(0x5c, d, a, b),
             Op::Mul { d, a, b } => self.arith(0x59, d, a, b),
             Op::Div { d, a, b } => self.arith(0x5e, d, a, b),
@@ -913,6 +1214,16 @@ impl Gen<'_> {
                 self.asm.jcc(Cc::E, slow);
                 self.asm.bind(end);
             }
+            Op::IterNext { to, .. } | Op::ForInNext { to, .. } => {
+                self.asm.load(RAX, ENTRY);
+                let taken = offset_of!(Entry, taken) as i32;
+                self.asm.store8(M(RAX, taken), 0);
+                self.help(pc, STEP());
+                self.asm.load8(RAX, M(RCX, taken));
+                self.asm.test(false, RAX, RAX);
+                self.asm.jcc(Cc::NE, self.places[to as usize]);
+            }
+            _ if self.steps => self.help(pc, STEP()),
             _ => {
                 let slow = self.slow();
                 self.asm.jmp(slow);
