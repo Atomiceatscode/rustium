@@ -19,9 +19,11 @@ pub mod streams;
 mod stun;
 #[cfg(test)]
 mod tests;
+mod far;
 mod transport;
 
 pub use dimpl::DtlsCertificate as Certificate;
+pub use far::Network;
 pub use ice::{Counts, State};
 pub use sctp::{Channel, Told};
 pub use transport::Stats;
@@ -190,13 +192,18 @@ impl Drop for Peer {
 }
 
 fn look_up(host: &str, port: u16) -> Option<SocketAddr> {
-    let all: Vec<SocketAddr> = (host, port).to_socket_addrs().ok()?.collect();
-    all.iter().find(|a| a.is_ipv4()).or(all.first()).copied()
+    far::or_ask("rtc look up", &(host.to_string(), port), None, || {
+        let all: Vec<SocketAddr> = (host, port).to_socket_addrs().ok()?.collect();
+        all.iter().find(|a| a.is_ipv4()).or(all.first()).copied()
+    })
 }
 
 /// The addresses that this machine reaches others from. Nothing is sent for
 /// this.
 fn own_addresses() -> Vec<IpAddr> {
+    far::or_ask("rtc own", &(), Vec::new(), find_addresses)
+}
+fn find_addresses() -> Vec<IpAddr> {
     let ask = |from: SocketAddr, to: SocketAddr| {
         let s = UdpSocket::bind(from).ok()?;
         s.connect(to).ok()?;

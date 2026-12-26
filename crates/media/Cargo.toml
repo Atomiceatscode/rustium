@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 rustium-paint.workspace = true
+rustium-gate.workspace = true
 opus-pure = "0.2.7"
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 vp8-encoder = "0.1.3"

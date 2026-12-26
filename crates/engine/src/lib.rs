@@ -47,7 +47,8 @@ mod worker;
 
 pub use crate::core::{Action, Core, Env, Shared};
 pub use interact::{Key, Modifiers};
-pub use rustium_media::silence;
+pub use rustium_media::{ask, silence};
+pub use rustium_rtc::Network;
 pub use js::capture::pretend;
 pub use js::{ask_with, tidy_with, Dialog};
 pub use page::{attachment, error_page, message_page, Page};

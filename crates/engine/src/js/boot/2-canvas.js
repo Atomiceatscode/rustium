@@ -299,6 +299,12 @@ function getContext(canvas, kind, options, make) {
     contextOf.set(canvas, { kind, context: l[0], opaque: options?.alpha === false });
     return l[0];
   }
+  if (kind === 'webgpu' && global.isSecureContext) {
+    const [context, surface] = gpuPart().context(canvas, make(null));
+    make(surface);
+    contextOf.set(canvas, { kind, context, opaque: false });
+    return context;
+  }
   if (kind !== '2d' && kind !== 'bitmaprenderer') return null;
   const c = make(options?.alpha === false);
   canvasOf.set(c, canvas);
@@ -360,7 +366,7 @@ class OffscreenCanvas extends EventTarget {
   static surface(o) { return o.#c ??= N.context2d(null, false, o.#w, o.#h); }
   getContext(kind, options = null) { if (goneCanvases.has(this)) throw error('InvalidStateError', "Failed to execute 'getContext' on 'OffscreenCanvas': OffscreenCanvas object is detached"); return getContext(this, kind, options, (opaque) => opaque === null ? null : this.#c = typeof opaque === 'boolean' ? N.context2d(null, opaque, this.#w, this.#h) : opaque); }
   async convertToBlob({ type = 'image/png', quality } = {}) { return asBlob(offscreen(this), type, quality); }
-  transferToImageBitmap() { const c = offscreen(this), b = N.newImageBitmap(c, 0, 0, 0, 0, 0, 0, false, false); if (!N.canvasShown(c, true)) c.reset(); return b; }
+  transferToImageBitmap() { const c = offscreen(this); if (this.width * this.height > 2 ** 27) throw error('InvalidStateError', "Failed to execute 'transferToImageBitmap' on 'OffscreenCanvas': The canvas is too large."); const b = N.newImageBitmap(c, 0, 0, 0, 0, 0, 0, false, false); if (!N.canvasShown(c, true)) c.reset(); return b; }
 }
 const offscreen = OffscreenCanvas.surface;
 delete OffscreenCanvas.surface;

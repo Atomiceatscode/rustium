@@ -1,23 +1,20 @@
-//! The browser window. Its own controls are HTML, rendered by the same engine
-//! as web pages; clicks are recognised by element id.
+//! What is in the browser window. Its own controls are HTML, rendered by the
+//! same engine as web pages; clicks are recognised by element id. The window
+//! itself is usually of another process, which `gate` leads to.
 
 use rustium_engine::fetcher::{Fetcher, Job, Kind, LoadId, Payload, Reply};
-use rustium_engine::{error_page, Action, Env, Key as PageKey, Modifiers, Page, Shared};
+use rustium_engine::{desk, error_page, Action, Env, Key as PageKey, Modifiers, Page, Shared};
 use crate::{parse_location, Options};
 use rustium_css::style::Cursor;
 use rustium_css::Viewport;
 use rustium_net::{CacheMode, Request};
 use rustium_paint::{Bitmap, Canvas};
 use rustium_url::Url;
-use std::num::NonZeroU32;
-use std::rc::Rc;
+use crate::window::{Button, Event, Look, Pressed};
+use rustium_gate::Gate;
+use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
-use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
-use winit::window::{CursorIcon, Fullscreen, Theme, Window, WindowId};
 
 pub const ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8";
 
@@ -95,8 +92,17 @@ struct Edit {
 struct App {
     options: Options,
     env: Env,
-    window: Option<Rc<Window>>,
-    surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
+    /// Leads to the window.
+    gate: Arc<Gate>,
+    look: Look,
+    /// What the window shows, or will soon.
+    shown: Canvas,
+    title: String,
+    cursor: String,
+    /// Something has to be drawn, and the last picture is still on its way.
+    dirty: bool,
+    waiting: bool,
+    over: bool,
     tabs: Vec<Tab>,
     active: usize,
     next_id: u64,
@@ -106,30 +112,45 @@ struct App {
     status: Option<String>,
     downloads: Vec<LoadId>,
     mouse: (f32, f32),
-    modifiers: ModifiersState,
+    modifiers: Modifiers,
     zoom: f32,
-    clipboard: Option<arboard::Clipboard>,
     /// Tabs whose pages asked to be closed.
     closing: Vec<u64>,
     /// Whether the pointer was over the page.
     over_page: bool,
     /// The tab that has the whole screen.
     fullscreen: Option<u64>,
-    error: Option<String>,
 }
 
-pub fn run(options: Options) -> Result<(), String> {
-    let event_loop = EventLoop::<Reply>::with_user_event().build().map_err(|e| e.to_string())?;
-    let proxy: EventLoopProxy<Reply> = event_loop.create_proxy();
-    let fetcher = Fetcher::new(move |r| drop(proxy.send_event(r)));
+/// What wakes the browser up.
+enum Input {
+    Reply(Reply),
+    Event(Event),
+}
+
+/// Runs the browser until its window is closed.
+pub fn run(mut options: Options, gate: Arc<Gate>) {
+    let (tx, rx) = channel::<Input>();
+    let replies = Mutex::new(tx.clone());
+    let fetcher = Fetcher::new(move |r| drop(replies.lock().unwrap_or_else(|e| e.into_inner()).send(Input::Reply(r))));
     let env = Shared::new(fetcher);
     env.scripting.set(options.scripting);
     env.popups.set(false);
-    rustium_engine::ask_with(crate::dialogs::show);
+    crate::dialogs::through(gate.clone());
+    let tx = Mutex::new(tx);
+    let ear = gate.hear(move |e: Event| tx.lock().unwrap_or_else(|e| e.into_inner()).send(Input::Event(e)).is_ok());
+    gate.tell("window begin", &ear);
+    let urls = std::mem::take(&mut options.urls);
     let mut app = App {
         env,
-        window: None,
-        surface: None,
+        gate,
+        look: Look::default(),
+        shown: Canvas::new(0, 0),
+        title: String::new(),
+        cursor: String::new(),
+        dirty: true,
+        waiting: false,
+        over: false,
         tabs: Vec::new(),
         active: 0,
         next_id: 1,
@@ -139,17 +160,59 @@ pub fn run(options: Options) -> Result<(), String> {
         status: None,
         downloads: Vec::new(),
         mouse: (0.0, 0.0),
-        modifiers: ModifiersState::empty(),
+        modifiers: Modifiers::default(),
         zoom: 1.0,
-        clipboard: None,
         closing: Vec::new(),
         over_page: false,
         fullscreen: None,
-        error: None,
         options,
     };
-    event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
-    app.error.map_or(Ok(()), Err)
+    // Pages want to know how large they are.
+    while app.look.size.0 == 0 {
+        match rx.recv() {
+            Ok(Input::Event(e)) => app.event(e),
+            Ok(_) => {}
+            Err(_) => return,
+        }
+    }
+    if urls.is_empty() {
+        app.open_tab(None, true);
+    }
+    for (i, u) in urls.into_iter().enumerate() {
+        app.open_tab(Some(u), i == 0);
+    }
+    while !app.over {
+        if app.dirty && !app.waiting && !app.look.minimized {
+            app.dirty = false;
+            let start = Instant::now();
+            app.draw();
+            if std::env::var_os("RUSTIUM_TIMING").is_some() {
+                eprintln!("frame: {:.1} ms", start.elapsed().as_secs_f32() * 1000.0);
+            }
+        }
+        // Input goes first even if a page always has something to do.
+        let wait = match app.prepare() {
+            Some(w) => w.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)),
+            None => Duration::from_secs(3600),
+        };
+        let mut next = match rx.recv_timeout(if app.dirty && !app.waiting && !app.look.minimized { Duration::ZERO } else { wait }) {
+            Ok(i) => Some(i),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        let start = Instant::now();
+        while let Some(i) = next {
+            match i {
+                Input::Reply(r) => app.receive(r),
+                Input::Event(e) => app.event(e),
+            }
+            if app.over || app.tabs.is_empty() {
+                return;
+            }
+            // Though not for so long that nothing is drawn.
+            next = if start.elapsed() < Duration::from_millis(8) { rx.try_recv().ok() } else { None };
+        }
+    }
 }
 
 fn escape(s: &str) -> String {
@@ -185,17 +248,17 @@ const PLUS: &str = "<svg viewBox='0 0 16 16'><path d='M8 1v14M1 8h14'/></svg>";
 
 impl App {
     fn scale(&self) -> f32 {
-        self.options.scale.unwrap_or_else(|| self.window.as_ref().map_or(1.0, |w| w.scale_factor() as f32))
+        self.look.scale.max(0.1)
     }
 
     fn dark(&self) -> bool {
-        self.options.dark || self.window.as_ref().and_then(|w| w.theme()) == Some(Theme::Dark)
+        self.look.dark
     }
 
     /// Window size in CSS pixels at normal zoom.
     fn window_size(&self) -> (f32, f32) {
-        let s = self.window.as_ref().map(|w| w.inner_size()).unwrap_or_default();
-        (s.width as f32 / self.scale(), s.height as f32 / self.scale())
+        let (w, h) = self.look.size;
+        (w as f32 / self.scale(), h as f32 / self.scale())
     }
 
     /// How much of the window is for the browser's own controls.
@@ -208,18 +271,16 @@ impl App {
             return;
         }
         self.fullscreen = tab;
-        if let Some(w) = &self.window {
-            w.set_fullscreen(tab.map(|_| Fullscreen::Borderless(None)));
-        }
+        self.gate.tell("window full", &tab.is_some());
         self.redraw();
     }
 
     fn viewport(&self) -> Viewport {
         let (w, h) = self.window_size();
-        let monitor = self.window.as_ref().and_then(|w| w.current_monitor()).map(|m| m.size());
+        let monitor = self.look.monitor;
         let scale = self.scale().max(0.1);
         Viewport {
-            screen: monitor.map_or((0.0, 0.0), |s| (s.width as f32 / scale, s.height as f32 / scale)),
+            screen: monitor.map_or((0.0, 0.0), |s| (s.0 as f32 / scale, s.1 as f32 / scale)),
             width: (w / self.zoom).max(1.0),
             height: ((h - self.bar()) / self.zoom).max(1.0),
             scale: self.scale() * self.zoom,
@@ -228,10 +289,8 @@ impl App {
         }
     }
 
-    fn redraw(&self) {
-        if let Some(w) = &self.window {
-            w.request_redraw();
-        }
+    fn redraw(&mut self) {
+        self.dirty = true;
     }
 
     fn new_id(&mut self) -> u64 {
@@ -348,7 +407,7 @@ impl App {
         }
     }
 
-    fn close_tab(&mut self, i: usize, event_loop: &ActiveEventLoop) {
+    fn close_tab(&mut self, i: usize) {
         if i >= self.tabs.len() {
             return;
         }
@@ -357,7 +416,8 @@ impl App {
         }
         let gone = self.tabs.remove(i);
         if self.tabs.is_empty() {
-            return event_loop.exit();
+            self.over = true;
+            return;
         }
         let opener = gone.popup.and_then(|p| self.tabs.iter().position(|t| t.id == p.0));
         if let Some(o) = opener.filter(|_| self.active == i) {
@@ -457,8 +517,9 @@ impl App {
     /// Keeps a file for the user, and says where it is.
     fn save(&mut self, url: &Url, name: &str, body: &[u8]) {
         let from_web = matches!(url.scheme.as_str(), "http" | "https");
-        self.status = Some(match crate::downloads::save(&crate::downloads::folder(), name, body, from_web) {
-            Ok(path) => format!("Saved as {}", path.display()),
+        let saved = self.gate.ask::<Result<String, String>>("window save", &(from_web, name.to_string(), body.to_vec()));
+        self.status = Some(match saved.unwrap_or(Err("the browser is gone".into())) {
+            Ok(path) => format!("Saved as {path}"),
             Err(e) => format!("Could not save {name}: {e}"),
         });
         self.redraw();
@@ -777,21 +838,23 @@ impl App {
             c.hover(x, if y < bar { y } else { -1.0 });
             c.update();
         }
-        if let Some(w) = &self.window {
-            w.set_title(&format!("{} - Rustium", self.tabs[self.active].title()));
+        let title = format!("{} - Rustium", self.tabs[self.active].title());
+        if title != self.title {
+            self.gate.tell("window title", &title);
+            self.title = title;
         }
     }
 
-    fn click_chrome(&mut self, middle: bool, event_loop: &ActiveEventLoop) {
+    fn click_chrome(&mut self, middle: bool) {
         let (x, y) = self.mouse;
         let id = self.chrome.as_mut().and_then(|c| c.id_at(x, y)).unwrap_or_default();
         let index = |s: &str| s.parse::<usize>().unwrap_or(usize::MAX);
         if let Some(i) = id.strip_prefix("close:") {
-            return self.close_tab(index(i), event_loop);
+            return self.close_tab(index(i));
         }
         if let Some(i) = id.strip_prefix("tab:").map(index).filter(|&i| i < self.tabs.len()) {
             if middle {
-                return self.close_tab(i, event_loop);
+                return self.close_tab(i);
             }
             self.active = i;
             self.edit = None;
@@ -818,21 +881,21 @@ impl App {
     // ---- drawing ------------------------------------------------------
 
     fn modifiers(&self) -> Modifiers {
-        let m = self.modifiers;
-        Modifiers { ctrl: m.control_key(), shift: m.shift_key(), alt: m.alt_key(), meta: m.super_key() }
+        self.modifiers
     }
 
-    fn draw(&mut self) -> Result<(), String> {
+    fn draw(&mut self) {
         if self.fullscreen.is_some_and(|t| t != self.tabs[self.active].id) {
             self.set_fullscreen(None);
         }
-        let Some(window) = self.window.clone() else { return Ok(()) };
-        let size = window.inner_size();
-        let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return Ok(()) };
+        let (w, h) = self.look.size;
+        if w == 0 || h == 0 {
+            return;
+        }
         self.update_chrome();
         let viewport = self.viewport();
         let top = (self.bar() * self.scale()).round() as i32;
-        let mut content = Canvas::new(w.get() as i32, (h.get() as i32 - top).max(1));
+        let mut content = Canvas::new(w as i32, (h as i32 - top).max(1));
         let painted = self.with_page(self.active, |p| {
             p.set_viewport(viewport);
             p.update();
@@ -844,18 +907,30 @@ impl App {
         if let Some(s) = self.status.clone() {
             self.draw_status(&s, &mut content);
         }
-        let mut bar = Canvas::new(w.get() as i32, top);
+        let mut all = Canvas::new(w as i32, top);
         if let Some(c) = self.chrome.as_mut().filter(|_| top > 0) {
-            c.paint(&mut bar);
+            c.paint(&mut all);
         }
-        let Some(surface) = &mut self.surface else { return Ok(()) };
-        surface.resize(w, h).map_err(|e| e.to_string())?;
-        let mut buffer = surface.buffer_mut().map_err(|e| e.to_string())?;
-        for (d, s) in buffer.iter_mut().zip(bar.pixels.iter().chain(&content.pixels)) {
-            *d = u32::from_be_bytes([0, s[0], s[1], s[2]]);
+        all.pixels.append(&mut content.pixels);
+        all.pixels.resize(w as usize * h as usize, [255; 4]);
+        all.height = h as i32;
+        self.present(all);
+    }
+    /// Sends the lines that are new to the window.
+    fn present(&mut self, new: Canvas) {
+        let row = new.width as usize;
+        let (mut from, mut to) = (0, new.height as usize);
+        if (self.shown.width, self.shown.height) == (new.width, new.height) {
+            let same = |y: &usize| new.pixels[y * row..(y + 1) * row] == self.shown.pixels[y * row..(y + 1) * row];
+            from = (0..to).take_while(same).count();
+            to -= (from..to).rev().take_while(same).count();
         }
-        window.pre_present_notify();
-        buffer.present().map_err(|e| e.to_string())
+        if from < to {
+            let lines = new.pixels[from * row..to * row].as_flattened().to_vec();
+            self.gate.tell("window lines", &(new.width as u32, new.height as u32, from as u32, lines));
+            self.waiting = true;
+        }
+        self.shown = new;
     }
 
     /// The address of the hovered link, in the bottom left corner.
@@ -892,14 +967,14 @@ impl App {
 
     fn pointer_moved(&mut self) {
         let keys = self.modifiers();
-        let mut icon = CursorIcon::Default;
+        let mut icon = "default";
         let mut status = None;
         if let Some((x, y)) = self.page_mouse() {
             if let Some((cursor, link)) = self.with_page(self.active, |p| p.mouse_move(x, y, keys)) {
                 self.over_page = true;
                 icon = match cursor {
-                    Cursor::Auto => CursorIcon::Default,
-                    c => c.keyword().parse().unwrap_or(CursorIcon::Default),
+                    Cursor::Auto => "default",
+                    c => c.keyword(),
                 };
                 status = link;
                 self.pump(self.active);
@@ -914,22 +989,23 @@ impl App {
             self.status = status;
             self.redraw();
         }
-        if let Some(w) = &self.window {
-            w.set_cursor(icon);
+        if icon != self.cursor {
+            self.cursor = icon.to_string();
+            self.gate.tell("window cursor", &self.cursor);
         }
     }
 
-    fn pressed(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
+    fn pressed(&mut self, button: Button) {
         match button {
-            MouseButton::Back => return self.go(self.active, -1),
-            MouseButton::Forward => return self.go(self.active, 1),
+            Button::Back => return self.go(self.active, -1),
+            Button::Forward => return self.go(self.active, 1),
             _ => {}
         }
         let Some(number) = button_number(button) else { return };
-        let middle = button == MouseButton::Middle;
+        let middle = button == Button::Middle;
         let Some((x, y)) = self.page_mouse() else {
-            if button != MouseButton::Right {
-                self.click_chrome(middle, event_loop);
+            if button != Button::Right {
+                self.click_chrome(middle);
             }
             return;
         };
@@ -940,7 +1016,7 @@ impl App {
         self.redraw();
     }
 
-    fn released(&mut self, button: MouseButton) {
+    fn released(&mut self, button: Button) {
         let keys = self.modifiers();
         let (x, y) = (self.mouse.0 / self.zoom, (self.mouse.1 - self.bar()) / self.zoom);
         let Some(n) = button_number(button) else { return };
@@ -968,38 +1044,32 @@ impl App {
         self.redraw();
     }
 
-    fn clipboard(&mut self) -> Option<&mut arboard::Clipboard> {
-        if self.clipboard.is_none() {
-            self.clipboard = arboard::Clipboard::new().ok();
-        }
-        self.clipboard.as_mut()
-    }
     fn copy(&mut self, text: String) {
-        if let Some(c) = self.clipboard().filter(|_| !text.is_empty()) {
-            let _ = c.set_text(text);
+        if !text.is_empty() {
+            desk::set_clip(vec![("text/plain".into(), text.into_bytes())]);
         }
     }
     fn paste(&mut self) -> String {
-        self.clipboard().and_then(|c| c.get_text().ok()).unwrap_or_default()
+        let text = desk::clip().into_iter().find(|c| c.0.starts_with("text/plain"));
+        text.map_or(String::new(), |c| String::from_utf8_lossy(&c.1).into_owned())
     }
 
-    fn key(&mut self, event: &KeyEvent, event_loop: &ActiveEventLoop) {
-        let (key, text) = (&event.logical_key, event.text.as_deref());
-        let (ctrl, shift, alt) =
-            (self.modifiers.control_key(), self.modifiers.shift_key(), self.modifiers.alt_key());
+    fn key(&mut self, event: &Pressed) {
+        let (key, text) = (event.key.as_str(), event.text.as_deref());
+        let Modifiers { ctrl, shift, alt, .. } = self.modifiers;
         if ctrl && !alt {
             let n = self.tabs.len();
             match key {
-                Key::Named(NamedKey::Tab) => {
+                "Tab" => {
                     self.active = if shift { (self.active + n - 1) % n } else { (self.active + 1) % n };
                     self.edit = None;
                     return self.redraw();
                 }
-                Key::Character(c) => {
+                c if !event.named => {
                     let editing = self.edit.is_some();
                     match c.to_lowercase().as_str() {
                         "t" => self.open_tab(None, true),
-                        "w" => return self.close_tab(self.active, event_loop),
+                        "w" => return self.close_tab(self.active),
                         "l" => self.start_editing(),
                         "r" => self.reload(self.active),
                         "=" | "+" => self.set_zoom(self.zoom * 1.1),
@@ -1024,17 +1094,17 @@ impl App {
         }
         if alt {
             match key {
-                Key::Named(NamedKey::ArrowLeft) => return self.go(self.active, -1),
-                Key::Named(NamedKey::ArrowRight) => return self.go(self.active, 1),
+                "ArrowLeft" => return self.go(self.active, -1),
+                "ArrowRight" => return self.go(self.active, 1),
                 _ => {}
             }
         }
-        if self.fullscreen.is_some() && matches!(key, Key::Named(NamedKey::Escape | NamedKey::F11)) {
+        if self.fullscreen.is_some() && matches!(key, "Escape" | "F11") {
             self.with_page(self.active, |p| p.end_fullscreen());
             self.pump(self.active);
             return self.set_fullscreen(None);
         }
-        if *key == Key::Named(NamedKey::F5) {
+        if key == "F5" {
             return self.reload(self.active);
         }
         if self.edit.is_some() {
@@ -1046,7 +1116,7 @@ impl App {
 
     /// Gives a key to the page, and does what is left to do with it.
     /// `shortcut` is the letter pressed with Ctrl.
-    fn key_in_page(&mut self, event: &KeyEvent, shortcut: &str) {
+    fn key_in_page(&mut self, event: &Pressed, shortcut: &str) {
         let keys = self.modifiers();
         let i = self.active;
         let down = self.with_page(i, |p| (p.key_down(&page_key(event, keys), keys), p.is_editing()));
@@ -1068,26 +1138,26 @@ impl App {
                     self.with_page(i, |p| p.paste(&t));
                 }
                 _ if keys.ctrl || keys.alt || editing => {}
-                _ => self.scroll_by_key(&event.logical_key, keys.shift),
+                _ => self.scroll_by_key(&event.key, keys.shift),
             }
         }
         self.pump(i);
         self.redraw();
     }
 
-    fn scroll_by_key(&mut self, key: &Key, shift: bool) {
+    fn scroll_by_key(&mut self, key: &str, shift: bool) {
         let page_step = self.viewport().height * 0.875;
         let Some(max) = self.with_page(self.active, |p| p.max_scroll().1) else { return };
         match key {
-            Key::Named(NamedKey::ArrowDown) => self.scroll(0.0, 40.0),
-            Key::Named(NamedKey::ArrowUp) => self.scroll(0.0, -40.0),
-            Key::Named(NamedKey::ArrowRight) => self.scroll(40.0, 0.0),
-            Key::Named(NamedKey::ArrowLeft) => self.scroll(-40.0, 0.0),
-            Key::Named(NamedKey::PageDown) => self.scroll(0.0, page_step),
-            Key::Named(NamedKey::PageUp) => self.scroll(0.0, -page_step),
-            Key::Named(NamedKey::Space) => self.scroll(0.0, if shift { -page_step } else { page_step }),
-            Key::Named(NamedKey::Home) => drop(self.with_page(self.active, |p| p.scroll_to(0.0, 0.0))),
-            Key::Named(NamedKey::End) => drop(self.with_page(self.active, |p| p.scroll_to(0.0, max))),
+            "ArrowDown" => self.scroll(0.0, 40.0),
+            "ArrowUp" => self.scroll(0.0, -40.0),
+            "ArrowRight" => self.scroll(40.0, 0.0),
+            "ArrowLeft" => self.scroll(-40.0, 0.0),
+            "PageDown" => self.scroll(0.0, page_step),
+            "PageUp" => self.scroll(0.0, -page_step),
+            " " => self.scroll(0.0, if shift { -page_step } else { page_step }),
+            "Home" => drop(self.with_page(self.active, |p| p.scroll_to(0.0, 0.0))),
+            "End" => drop(self.with_page(self.active, |p| p.scroll_to(0.0, max))),
             _ => {}
         }
     }
@@ -1107,25 +1177,25 @@ impl App {
         }
     }
 
-    fn key_in_address_bar(&mut self, key: &Key, text: Option<&str>) {
+    fn key_in_address_bar(&mut self, key: &str, text: Option<&str>) {
         let Some(e) = &mut self.edit else { return };
         let all = std::mem::take(&mut e.all_selected);
         match key {
-            Key::Named(NamedKey::Enter) => self.commit_edit(),
-            Key::Named(NamedKey::Escape) => self.edit = None,
-            Key::Named(NamedKey::Backspace | NamedKey::Delete) if all => {
+            "Enter" => self.commit_edit(),
+            "Escape" => self.edit = None,
+            "Backspace" | "Delete" if all => {
                 e.text.clear();
                 e.caret = 0;
             }
-            Key::Named(NamedKey::Backspace) if e.caret > 0 => {
+            "Backspace" if e.caret > 0 => {
                 e.caret -= 1;
                 e.text.remove(e.caret);
             }
-            Key::Named(NamedKey::Delete) if e.caret < e.text.len() => drop(e.text.remove(e.caret)),
-            Key::Named(NamedKey::ArrowLeft) => e.caret = if all { 0 } else { e.caret.saturating_sub(1) },
-            Key::Named(NamedKey::ArrowRight) => e.caret = (e.caret + 1).min(e.text.len()),
-            Key::Named(NamedKey::Home) => e.caret = 0,
-            Key::Named(NamedKey::End) => e.caret = e.text.len(),
+            "Delete" if e.caret < e.text.len() => drop(e.text.remove(e.caret)),
+            "ArrowLeft" => e.caret = if all { 0 } else { e.caret.saturating_sub(1) },
+            "ArrowRight" => e.caret = (e.caret + 1).min(e.text.len()),
+            "Home" => e.caret = 0,
+            "End" => e.caret = e.text.len(),
             _ => match text.filter(|t| !t.chars().all(char::is_control)) {
                 Some(t) => {
                     e.all_selected = all;
@@ -1139,43 +1209,28 @@ impl App {
 }
 
 /// The number that scripts know a mouse button by.
-fn button_number(b: MouseButton) -> Option<i32> {
+fn button_number(b: Button) -> Option<i32> {
     match b {
-        MouseButton::Left => Some(0),
-        MouseButton::Middle => Some(1),
-        MouseButton::Right => Some(2),
+        Button::Left => Some(0),
+        Button::Middle => Some(1),
+        Button::Right => Some(2),
         _ => None,
     }
 }
 
-/// A key with the names that the web has for it.
-fn page_key(e: &KeyEvent, keys: Modifiers) -> PageKey {
-    let key = match &e.logical_key {
-        Key::Named(NamedKey::Space) => " ".to_string(),
-        Key::Named(NamedKey::Super) => "Meta".to_string(),
-        Key::Named(n) => format!("{n:?}"),
-        Key::Character(c) => c.to_string(),
-        Key::Dead(_) => "Dead".to_string(),
-        Key::Unidentified(_) => "Unidentified".to_string(),
-    };
-    let code = match e.physical_key {
-        PhysicalKey::Code(KeyCode::SuperLeft) => "MetaLeft".to_string(),
-        PhysicalKey::Code(KeyCode::SuperRight) => "MetaRight".to_string(),
-        PhysicalKey::Code(c) => format!("{c:?}"),
-        PhysicalKey::Unidentified(_) => String::new(),
-    };
+/// A key as pages get it.
+fn page_key(e: &Pressed, keys: Modifiers) -> PageKey {
     let text = e.text.as_ref().filter(|t| (!keys.ctrl || keys.alt) && !t.chars().any(char::is_control));
-    PageKey { key, code, text: text.map(|t| t.to_string()), repeat: e.repeat }
+    PageKey { key: e.key.clone(), code: e.code.clone(), text: text.cloned(), repeat: e.repeat }
 }
 
-impl ApplicationHandler<Reply> for App {
-    /// Runs the pages between events, and sleeps until they need it again.
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+impl App {
+    /// Runs the pages between events, and returns when they need it again.
+    fn prepare(&mut self) -> Option<Instant> {
         // Pages of other tabs go on, but do not draw.
-        let seen = self.window.as_ref().is_none_or(|w| w.is_minimized() != Some(true));
         let on = self.tabs.get(self.active).map(|t| t.popup.map_or(t.id, |p| p.0));
         for t in &mut self.tabs {
-            let shown = seen && on == Some(t.id);
+            let shown = !self.look.minimized && on == Some(t.id);
             t.page.iter_mut().for_each(|p| p.show(shown));
         }
         for i in 0..self.tabs.len() {
@@ -1185,95 +1240,47 @@ impl ApplicationHandler<Reply> for App {
         }
         for id in std::mem::take(&mut self.closing) {
             if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
-                self.close_tab(i, event_loop);
+                self.close_tab(i);
             }
         }
-        let wake = self.tabs.iter().flat_map(|t| t.page.iter().chain(&t.incoming)).filter_map(|p| p.next_wake()).min();
-        event_loop.set_control_flow(match wake {
-            // Input goes first even if a page always has something to do.
-            Some(w) => ControlFlow::WaitUntil(w.max(Instant::now() + Duration::from_millis(1))),
-            None => ControlFlow::Wait,
-        });
+        self.tabs.iter().flat_map(|t| t.page.iter().chain(&t.incoming)).filter_map(|p| p.next_wake()).min()
     }
 
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
-            return;
+    fn event(&mut self, event: Event) {
+        if let Event::Look(l) = event {
+            self.look = l;
+            return self.redraw();
         }
-        let (w, h) = self.options.size.unwrap_or((1280.0, 800.0));
-        let attributes = Window::default_attributes().with_title("Rustium").with_inner_size(LogicalSize::new(w, h));
-        let opened = event_loop.create_window(attributes).map_err(|e| e.to_string()).and_then(|w| {
-            let w = Rc::new(w);
-            let context = softbuffer::Context::new(w.clone()).map_err(|e| e.to_string())?;
-            let surface = softbuffer::Surface::new(&context, w.clone()).map_err(|e| e.to_string())?;
-            Ok((w, surface))
-        });
-        match opened {
-            Ok((w, s)) => (self.window, self.surface) = (Some(w), Some(s)),
-            Err(e) => {
-                self.error = Some(format!("cannot open a window: {e}"));
-                return event_loop.exit();
-            }
-        }
-        let urls = std::mem::take(&mut self.options.urls);
-        if urls.is_empty() {
-            self.open_tab(None, true);
-        }
-        for (i, u) in urls.into_iter().enumerate() {
-            self.open_tab(Some(u), i == 0);
-        }
-        self.redraw();
-    }
-
-    fn user_event(&mut self, _: &ActiveEventLoop, reply: Reply) {
-        self.receive(reply);
-    }
-
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         if self.tabs.is_empty() {
             return;
         }
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::RedrawRequested => {
-                let start = Instant::now();
-                if let Err(e) = self.draw() {
-                    eprintln!("rustium: drawing failed: {e}");
-                }
-                if std::env::var_os("RUSTIUM_TIMING").is_some() {
-                    eprintln!("frame: {:.1} ms", start.elapsed().as_secs_f32() * 1000.0);
-                }
-            }
-            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::ThemeChanged(_) => self.redraw(),
-            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
-            WindowEvent::CursorMoved { position, .. } => {
-                let k = self.scale();
-                self.mouse = (position.x as f32 / k, position.y as f32 / k);
+            Event::Look(_) => {}
+            Event::Close => self.over = true,
+            Event::Shown => self.waiting = false,
+            Event::Modifiers(m) => self.modifiers = crate::window::modifiers(m),
+            Event::Moved(x, y) => {
+                self.mouse = (x, y);
                 self.pointer_moved();
             }
-            WindowEvent::MouseInput { state: ElementState::Pressed, button, .. } => self.pressed(button, event_loop),
-            WindowEvent::MouseInput { state: ElementState::Released, button, .. } => self.released(button),
-            WindowEvent::MouseWheel { delta, .. } => {
-                let (dx, dy) = match delta {
-                    MouseScrollDelta::LineDelta(x, y) => (x * 100.0, y * 100.0),
-                    MouseScrollDelta::PixelDelta(p) => (p.x as f32 / self.scale(), p.y as f32 / self.scale()),
-                };
-                if self.modifiers.control_key() {
+            Event::Button(b, true) => self.pressed(b),
+            Event::Button(b, false) => self.released(b),
+            Event::Wheel(dx, dy) => {
+                if self.modifiers.ctrl {
                     self.set_zoom(self.zoom * if dy > 0.0 { 1.1 } else { 1.0 / 1.1 });
-                } else if self.modifiers.shift_key() {
+                } else if self.modifiers.shift {
                     self.wheel(-dy, -dx);
                 } else {
                     self.wheel(-dx, -dy);
                 }
             }
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => self.key(&event, event_loop),
-            WindowEvent::KeyboardInput { event, .. } => {
+            Event::Key(k, true) => self.key(&k),
+            Event::Key(k, false) => {
                 let keys = self.modifiers();
                 if self.edit.is_none() {
-                    self.with_page(self.active, |p| p.key_up(&page_key(&event, keys), keys));
+                    self.with_page(self.active, |p| p.key_up(&page_key(&k, keys), keys));
                 }
             }
-            _ => {}
         }
     }
 }

@@ -443,6 +443,7 @@ pub struct Core {
     pub(crate) capture: crate::js::capture::Capture,
     pub(crate) codecs: crate::js::codecs::Codecs,
     pub(crate) calls: crate::js::rtc::Calls,
+    pub(crate) gpu: crate::js::gpu::Gpu,
     pub(crate) device: crate::js::device::Device,
     pub(crate) locks: crate::js::locks::Mine,
     /// Names of cookies that have changed.
@@ -678,6 +679,7 @@ impl Core {
             capture: Default::default(),
             codecs: Default::default(),
             calls: Default::default(),
+            gpu: Default::default(),
             device: Default::default(),
             locks: Default::default(),
             files: Default::default(),
@@ -2137,7 +2139,7 @@ impl Core {
     /// anybody looks at the page.
     pub(crate) fn show_contexts(&self) {
         for (n, s) in &self.canvases {
-            if self.doc.is_connected(*n) && self.styles.get(*n).is_some() {
+            if s.expires() || self.doc.is_connected(*n) && self.styles.get(*n).is_some() {
                 s.show();
             }
         }

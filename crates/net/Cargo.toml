@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 rustium-url.workspace = true
+rustium-gate.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"] }
 webpki-roots = "1"
 flate2 = "1"

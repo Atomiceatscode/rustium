@@ -1604,9 +1604,3 @@ pub fn is_collapsible(c: char) -> bool {
 pub fn preserves_space(s: &ComputedStyle) -> bool {
     s.text.white_space.keeps_spaces()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-}

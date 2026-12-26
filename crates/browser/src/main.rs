@@ -7,9 +7,14 @@
 mod dialogs;
 mod downloads;
 mod headless;
+#[cfg(windows)]
+mod shut_in;
 mod ui;
+mod window;
 
+use rustium_gate::Gate;
 use rustium_url::Url;
+use std::sync::Arc;
 use std::process::ExitCode;
 
 /// Pages are made of a great many small pieces, which the system's allocator
@@ -54,6 +59,7 @@ Options:
   --until-console=TEXT          Stop once the page logs a message starting so
   --reftest                     Wait while the root element has the class reftest-wait
   --full-page                   Make the screenshot as tall as the page
+  --no-sandbox                  Run pages in this process, which can do everything
   --version                     Print the version
   --help                        Print this text
 ";
@@ -78,6 +84,8 @@ pub struct Options {
     pub input_from_console: bool,
     pub fake_devices: bool,
     pub fake_consent: bool,
+    /// Pages run in this process, which can do everything.
+    pub open: bool,
     pub urls: Vec<Url>,
 }
 
@@ -106,6 +114,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
         input_from_console: false,
         fake_devices: false,
         fake_consent: false,
+        open: false,
         urls: Vec::new(),
     };
     for a in args {
@@ -144,6 +153,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
             "use-fake-device-for-media-stream" => o.fake_devices = true,
             "use-fake-ui-for-media-stream" => o.fake_consent = true,
             "host-resolver-rules" => rustium_net::map_hosts(value.ok_or_else(bad)?),
+            "no-sandbox" => o.open = true,
+            #[cfg(windows)]
+            shut_in::FLAG => o.open = shut_in::enter(value.unwrap_or("")),
             "until-console" => o.until_console = Some(value.ok_or_else(bad)?.to_string()),
             "version" => return Ok(Command::Print(format!("Rustium {}\n", env!("CARGO_PKG_VERSION")))),
             "help" => return Ok(Command::Print(HELP.into())),
@@ -197,6 +209,17 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    #[cfg(windows)]
+    if !options.open {
+        if options.headless {
+            match shut_in::headless(&options) {
+                Ok(code) => return ExitCode::from(code.min(255) as u8),
+                Err(e) => eprintln!("rustium: pages run without a sandbox: {e}"),
+            }
+        } else {
+            return done(shut_in::windowed(&options));
+        }
+    }
     rustium_engine::pretend(options.fake_devices, options.fake_consent);
     let result = if options.headless {
         // Layout recurses to the depth of the page.
@@ -206,8 +229,37 @@ fn main() -> ExitCode {
             _ => Err("the page crashed the engine".to_string()),
         }
     } else {
-        ui::run(options)
+        windowed(options)
     };
+    done(result)
+}
+
+/// Runs pages on another thread than the window, whether that is one of this
+/// process or of the one that started it.
+fn windowed(options: Options) -> Result<(), String> {
+    let pages = |o: Options, g: Arc<Gate>| {
+        let t = std::thread::Builder::new().stack_size(256 << 20).spawn(move || ui::run(o, g));
+        t.map_err(|e| e.to_string())
+    };
+    if let Some(g) = rustium_gate::gate() {
+        return pages(options, g.clone())?.join().map_err(|_| "the page crashed the engine".to_string());
+    }
+    let own = options.clone();
+    window::run(&options, move |bell| {
+        let ((a, b), (c, d)) = (std::io::pipe().map_err(|e| e.to_string())?, std::io::pipe().map_err(|e| e.to_string())?);
+        let end = bell.clone();
+        let near = Gate::new(a, d, move |_, topic, body| bell.handle(topic, body), || {});
+        let far = Gate::new(c, b, |_, _, _| None, || {});
+        let t = pages(own, far)?;
+        std::thread::spawn(move || {
+            let _ = t.join();
+            end.end();
+        });
+        Ok((near, ()))
+    })
+}
+
+fn done(result: Result<(), String>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

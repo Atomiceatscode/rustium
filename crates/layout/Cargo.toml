@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 rustium-dom.workspace = true
 rustium-css.workspace = true
+rustium-gate.workspace = true
 fontdb = "0.23"
 rustybuzz = "0.20"
 flate2 = "1"

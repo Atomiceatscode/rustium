@@ -197,7 +197,7 @@ impl Page {
     }
     /// Whether something outside may still have a say, like a worker.
     pub fn is_listening(&self) -> bool {
-        let open = |c: &Core| !c.js.workers.is_empty() || !c.js.sockets.is_empty() || c.calls.is_busy();
+        let open = |c: &Core| !c.js.workers.is_empty() || !c.js.sockets.is_empty() || c.calls.is_busy() || c.gpu.is_busy();
         open(self) || self.frames().into_iter().any(open)
     }
     /// Whether the `load` event is over.

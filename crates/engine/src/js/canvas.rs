@@ -14,7 +14,7 @@ use rustium_paint::{Bitmap, Exact, Matrix, Operator};
 use std::cell::{Cell, RefCell};
 
 /// Larger canvases stay blank, as pages could otherwise use up all memory.
-const MAX_AREA: u64 = 1 << 27;
+pub(super) const MAX_AREA: u64 = 1 << 27;
 
 /// A drawing surface: that of a canvas element, or one without an element.
 pub(crate) struct Surface {
@@ -28,7 +28,30 @@ pub(crate) struct Surface {
     /// How often it did.
     count: Cell<u32>,
     /// What draws the picture instead of the 2D context.
-    gl: Option<Rc<webgl::Gl>>,
+    gl: Option<Rc<dyn Draws>>,
+}
+/// Something else than a 2D context that makes the picture of a canvas.
+pub(super) trait Draws {
+    fn trace(&self, f: &mut dyn FnMut(Value));
+    /// Returns whether that clears it.
+    fn resize(&self, size: (u32, u32), same: bool) -> bool;
+    /// Whether each frame has a picture of its own, even when nobody sees it.
+    fn expires(&self) -> bool {
+        false
+    }
+    /// How often it drew something.
+    fn drawn(&self) -> u32;
+    /// What was drawn last.
+    fn read(&self) -> Bitmap;
+    fn has_changed(&self) -> bool;
+    fn take_changed(&self) -> bool;
+    /// The picture for showing it, after which it is cleared.
+    fn present(&self) -> Bitmap;
+    fn set_shown(&self);
+    /// The picture as it is now.
+    fn picture(&self) -> Bitmap;
+    /// The picture goes to somebody else, and a clear one takes its place.
+    fn hand_over(&self);
 }
 impl HostData for Surface {
     fn trace(&self, f: &mut dyn FnMut(Value)) {
@@ -63,11 +86,10 @@ fn blank(size: (u32, u32), opaque: bool) -> Context2d {
 impl Surface {
     pub fn resize(&self, size: (u32, u32)) {
         if let Some(g) = &self.gl {
-            // One that stays as large as it was keeps its picture.
-            if self.size.replace(size) == size {
+            let same = self.size.replace(size) == size;
+            if !g.resize(size, same) {
                 return;
             }
-            g.resize(size);
             self.changed.set(true);
             self.count.set(self.count.get() + self.count.get().min(1));
             return;
@@ -82,7 +104,7 @@ impl Surface {
     }
     /// How often it was drawn on. Making an empty one larger does not count.
     pub fn changes(&self) -> u32 {
-        self.count.get() + self.gl.as_ref().map_or(0, |g| g.drawn.get())
+        self.count.get() + self.gl.as_ref().map_or(0, |g| g.drawn())
     }
     /// What was drawn last with WebGL, and whether it may be read.
     pub fn shown(&self) -> Option<(Rc<Bitmap>, bool)> {
@@ -95,6 +117,9 @@ impl Surface {
             return (self.changed.replace(false) || g.has_changed()).then(|| g.present());
         }
         self.changed.replace(false).then(|| self.context.borrow().bitmap())
+    }
+    pub fn expires(&self) -> bool {
+        self.gl.as_ref().is_some_and(|g| g.expires())
     }
     /// Counts a picture of WebGL as shown, though nothing was painted.
     pub fn show(&self) {
@@ -987,7 +1012,7 @@ pub(crate) fn straight(p: &[u8; 4]) -> [u8; 4] {
 }
 
 /// The object for a surface of an element or without one.
-pub(super) fn new_surface(vm: &mut Vm, n: Option<NodeId>, size: (u32, u32), opaque: bool, gl: Option<Rc<webgl::Gl>>) -> Value {
+pub(super) fn new_surface(vm: &mut Vm, n: Option<NodeId>, size: (u32, u32), opaque: bool, gl: Option<Rc<dyn Draws>>) -> Value {
     let s = Rc::new(Surface {
         context: RefCell::new(blank(if gl.is_some() { (1, 1) } else { size }, opaque)),
         node: n,

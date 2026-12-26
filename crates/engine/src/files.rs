@@ -3,6 +3,7 @@
 //! pages and workers share them, so they are kept in one place.
 
 use crate::fetcher::LoadId;
+use rustium_gate::disk;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -116,7 +117,7 @@ impl All {
                 Some(Node::Dir(_)) => 2,
                 None => 0,
             },
-            Some(Place::Real(b, _)) => std::fs::metadata(real(b, path)).map_or(0, |m| if m.is_dir() { 2 } else { 1 }),
+            Some(Place::Real(b, _)) => disk::state(&real(b, path)).map_or(0, |m| if m.0 { 2 } else { 1 }),
             None => 0,
         }
     }
@@ -244,7 +245,7 @@ pub(crate) fn open(root: u32, path: &[String], dir: bool, make: bool) -> Result<
                 return Err("NotAllowedError");
             }
             let p = real(b, path);
-            if dir { std::fs::create_dir(p) } else { std::fs::OpenOptions::new().write(true).create_new(true).open(p).map(drop) }.map_err(io)?;
+            if dir { disk::create_dir(&p) } else { disk::create(&p) }.map_err(io)?;
         }
     }
     a.say(root, path, "appeared");
@@ -258,8 +259,7 @@ pub(crate) fn list(root: u32, path: &[String]) -> Result<Vec<(String, bool)>, Wr
             _ => Err("NotFoundError"),
         },
         Place::Real(b, _) => {
-            let l = std::fs::read_dir(real(b, path)).map_err(io)?.flatten();
-            Ok(l.filter_map(|e| Some((e.file_name().into_string().ok()?, e.file_type().ok()?.is_dir()))).collect())
+            disk::list(&real(b, path)).map_err(io)
         }
     }
 }
@@ -273,9 +273,9 @@ pub(crate) fn read(root: u32, path: &[String]) -> Result<(Arc<Vec<u8>>, f64), Wr
         },
         Place::Real(b, _) => {
             let p = real(b, path);
-            let time = std::fs::metadata(&p).and_then(|m| m.modified()).map_err(io)?;
+            let time = disk::state(&p).map_err(io)?.1;
             let time = time.duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_millis() as f64);
-            Ok((Arc::new(std::fs::read(p).map_err(io)?), time))
+            Ok((Arc::new(disk::read(&p).map_err(io)?), time))
         }
     }
 }
@@ -294,7 +294,7 @@ pub(crate) fn write(root: u32, path: &[String], new: Vec<u8>) -> Result<(), Wron
             if !*w {
                 return Err("NotAllowedError");
             }
-            std::fs::write(real(b, path), new).map_err(io)?;
+            disk::write(&real(b, path), new).map_err(io)?;
         }
     }
     a.say(root, path, "modified");
@@ -325,11 +325,11 @@ pub(crate) fn remove(root: u32, path: &[String], deep: bool) -> Result<(), Wrong
             }
             let p = real(b, path);
             if kind == 1 {
-                std::fs::remove_file(p)
+                disk::remove_file(&p)
             } else if deep {
-                std::fs::remove_dir_all(p)
+                disk::remove_all(&p)
             } else {
-                std::fs::remove_dir(p)
+                disk::remove_dir(&p)
             }
             .map_err(io)?;
         }
@@ -359,7 +359,7 @@ pub(crate) fn rename(from: (u32, &[String]), to: (u32, &[String])) -> Result<(),
     }
     let [x, y] = [from.0, to.0].map(|r| if let Some(Place::Real(b, w)) = a.roots.get(r as usize).map(|r| &r.place) { Some((b.clone(), *w)) } else { None });
     match (x, y) {
-        (Some((x, true)), Some((y, true))) => std::fs::rename(real(&x, from.1), real(&y, to.1)).map_err(io)?,
+        (Some((x, true)), Some((y, true))) => disk::rename(&real(&x, from.1), &real(&y, to.1)).map_err(io)?,
         (None, None) => {
             let Place::Own(n) = &mut a.root(from.0)?.place else { return Err("NotFoundError") };
             let (old_up, old) = parent(from.1)?;

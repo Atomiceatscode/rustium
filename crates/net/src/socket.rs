@@ -2,6 +2,7 @@
 //! neither has to wait for the other.
 
 use crate::cookies::{self, From};
+use crate::far::{self, FromSocket};
 use crate::{lock, origin, read_head, request_head, Client, Error, Stream};
 use rustium_url::Url;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -32,10 +33,23 @@ enum Command {
 /// A connection as its user sees it. It ends when this is dropped.
 pub struct Socket {
     commands: Sender<Command>,
-    waiting: Arc<AtomicUsize>,
+    waiting: Arc<Waiting>,
     dropped: Arc<AtomicBool>,
     tcp: Arc<Mutex<Option<TcpStream>>>,
     taking: Option<Arc<Taking>>,
+    /// Who has the connection, if not this process, and its number there.
+    far: Option<(Arc<rustium_gate::Gate>, u32)>,
+}
+/// How many bytes have not been sent yet, and who wants to know of the rest.
+#[derive(Default)]
+pub(crate) struct Waiting(AtomicUsize, Option<Box<dyn Fn(usize) + Send + Sync>>);
+impl Waiting {
+    fn less(&self, n: usize) {
+        self.0.fetch_sub(n, Ordering::SeqCst);
+        if let Some(tell) = &self.1 {
+            tell(n);
+        }
+    }
 }
 /// How many more messages somebody wants, for those who say so.
 #[derive(Default)]
@@ -58,9 +72,27 @@ impl Socket {
     /// Connects in the background. `tell` is called on other threads. With
     /// `one_by_one` messages only come after `take`.
     pub fn open(client: Arc<Client>, url: Url, protocols: Vec<String>, from: String, one_by_one: bool, tell: impl Fn(SocketEvent) + Send + 'static) -> Socket {
+        let Some(g) = rustium_gate::gate() else { return Self::open_with(client, url, protocols, from, one_by_one, tell, None) };
+        let waiting = Arc::new(Waiting::default());
+        let (left, tell) = (waiting.clone(), Mutex::new(tell));
+        let ear = g.hear(move |e: FromSocket| match e {
+            FromSocket::Wrote(n) => {
+                left.less(n);
+                true
+            }
+            FromSocket::Event(e) => {
+                let more = !matches!(e, SocketEvent::Closed { .. });
+                lock(&tell)(e);
+                more
+            }
+        });
+        far::open_socket(g, ear, url, protocols, from, one_by_one);
+        Socket { commands: channel().0, waiting, dropped: Arc::default(), tcp: Arc::default(), taking: None, far: Some((g.clone(), ear)) }
+    }
+    pub(crate) fn open_with(client: Arc<Client>, url: Url, protocols: Vec<String>, from: String, one_by_one: bool, tell: impl Fn(SocketEvent) + Send + 'static, wrote: Option<Box<dyn Fn(usize) + Send + Sync>>) -> Socket {
         let (commands, rx) = channel();
-        let (waiting, dropped, tcp) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(None)));
-        let s = Socket { commands: commands.clone(), waiting: waiting.clone(), dropped: dropped.clone(), tcp: tcp.clone(), taking: one_by_one.then(Arc::default) };
+        let (waiting, dropped, tcp) = (Arc::new(Waiting(AtomicUsize::new(0), wrote)), Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(None)));
+        let s = Socket { commands: commands.clone(), waiting: waiting.clone(), dropped: dropped.clone(), tcp: tcp.clone(), taking: one_by_one.then(Arc::default), far: None };
         let taking = s.taking.clone();
         std::thread::spawn(move || {
             let tell = Arc::new(Mutex::new(tell));
@@ -73,6 +105,9 @@ impl Socket {
     }
     /// Wants one more message.
     pub fn take(&self) {
+        if let Some((g, id)) = &self.far {
+            g.tell("net socket take", id);
+        }
         if let Some(t) = &self.taking {
             *t.wanted.lock().unwrap_or_else(|e| e.into_inner()) += 1;
             t.more.notify_all();
@@ -84,16 +119,25 @@ impl Socket {
     pub fn send_binary(&self, b: Vec<u8>) {
         self.send(2, b);
     }
-    fn send(&self, op: u8, b: Vec<u8>) {
-        self.waiting.fetch_add(b.len(), Ordering::SeqCst);
+    pub(crate) fn send(&self, op: u8, b: Vec<u8>) {
+        self.waiting.0.fetch_add(b.len(), Ordering::SeqCst);
+        if let Some((g, id)) = &self.far {
+            return g.tell("net socket send", &((*id, op), b));
+        }
         let _ = self.commands.send(Command::Frame(op, b));
     }
     /// Starts the closing handshake.
     pub fn close(&self, code: Option<u16>, reason: &str) {
+        if let Some((g, id)) = &self.far {
+            g.tell("net socket close", &(*id, code, reason.to_string()));
+        }
         let _ = self.commands.send(Command::Close(code, reason.to_string()));
     }
     /// Gives up a connection that is not there yet.
     pub fn abort(&self) {
+        if let Some((g, id)) = &self.far {
+            g.tell("net socket abort", id);
+        }
         self.dropped.store(true, Ordering::SeqCst);
         if let Some(t) = &*self.tcp.lock().unwrap_or_else(|e| e.into_inner()) {
             let _ = t.shutdown(Shutdown::Both);
@@ -101,12 +145,15 @@ impl Socket {
     }
     /// Bytes that have not been sent yet.
     pub fn buffered(&self) -> usize {
-        self.waiting.load(Ordering::SeqCst)
+        self.waiting.0.load(Ordering::SeqCst)
     }
 }
 
 impl Drop for Socket {
     fn drop(&mut self) {
+        if let Some((g, id)) = &self.far {
+            return g.tell("net socket drop", id);
+        }
         self.dropped.store(true, Ordering::SeqCst);
         self.take();
         let _ = self.commands.send(Command::Close(Some(1001), String::new()));
@@ -201,7 +248,7 @@ fn run(
     tell: Tell<impl Fn(SocketEvent) + Send + 'static>,
     commands: Sender<Command>,
     rx: Receiver<Command>,
-    waiting: Arc<AtomicUsize>,
+    waiting: Arc<Waiting>,
     dropped: &AtomicBool,
     abort: &Mutex<Option<TcpStream>>,
     taking: Option<&Taking>,
@@ -280,7 +327,7 @@ fn run(
     };
     let mut end = read(input, &hand, &commands, &closing);
     // Those who wait for what they have written learn that it was in vain.
-    if taking.is_some() && waiting.load(Ordering::SeqCst) > 0 {
+    if taking.is_some() && waiting.0.load(Ordering::SeqCst) > 0 {
         let _ = tcp.shutdown(Shutdown::Both);
         if let Ok(e) = &mut end {
             e.2 = false;
@@ -299,7 +346,7 @@ fn run(
 fn write(
     rx: &Receiver<Command>,
     out: &Mutex<Out>,
-    waiting: &AtomicUsize,
+    waiting: &Waiting,
     closing: &AtomicBool,
     tcp: &TcpStream,
     random: &dyn rustls::crypto::SecureRandom,
@@ -324,7 +371,7 @@ fn write(
         let f = frame(op, body, mask);
         let sent = out.lock().unwrap_or_else(|e| e.into_inner()).write(&f);
         if op < 8 {
-            waiting.fetch_sub(size, Ordering::SeqCst);
+            waiting.less(size);
         }
         if sent.is_err() {
             break;

@@ -8,7 +8,8 @@ use crate::srtp::{self, Srtp};
 use crate::streams::{Coming, Got, Incoming, Outgoing, Received, Sent};
 use crate::{certificate, names, stun, Do, Ear, Job, News, Server, Tell};
 use dimpl::{Config, Dtls, Output};
-use std::net::{SocketAddr, UdpSocket};
+use std::net::SocketAddr;
+use crate::far::Udp;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -35,7 +36,7 @@ pub struct Stats {
 }
 
 struct Shared {
-    socket: UdpSocket,
+    socket: Udp,
     stop: AtomicBool,
 }
 
@@ -250,18 +251,14 @@ impl Transport {
             return;
         }
         for ip in crate::own_addresses() {
-            let Ok(socket) = UdpSocket::bind((ip, 0)) else { continue };
-            let Ok(address) = socket.local_addr() else { continue };
-            // So that the reader notices when it is to end.
-            let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
-            let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(1 << 20);
-            let _ = socket2::SockRef::from(&socket).set_send_buffer_size(1 << 20);
+            let Ok(socket) = Udp::bind(ip) else { continue };
+            let Ok(address) = socket.address() else { continue };
             let shared = Arc::new(Shared { socket, stop: AtomicBool::new(false) });
             let (own, jobs, id, nth) = (shared.clone(), self.jobs.clone(), self.id, self.sockets.len());
             std::thread::spawn(move || {
                 let mut buf = vec![0; 65536];
                 while !own.stop.load(Ordering::Relaxed) {
-                    match own.socket.recv_from(&mut buf) {
+                    match own.socket.receive(&mut buf) {
                         Ok((n, from)) => {
                             if jobs.send(Job::Packet(id, nth, from, buf[..n].to_vec())).is_err() {
                                 return;
@@ -314,7 +311,7 @@ impl Transport {
             if let Some((s, ..)) = self.sockets.get(socket) {
                 self.stats.packets_sent += 1;
                 self.stats.bytes_sent += p.len() as u64;
-                let _ = s.socket.send_to(&p, to);
+                let _ = s.socket.send(&p, to);
             }
         }
     }

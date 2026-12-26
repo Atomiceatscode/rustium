@@ -2,13 +2,39 @@
 //! before a page with unsaved work goes.
 
 use rustium_engine::Dialog;
+use rustium_gate::{packs, Gate};
+use std::sync::{Arc, OnceLock};
+
+/// A `Dialog` on its way to the process that has the window.
+pub struct Asked {
+    kind: String,
+    who: String,
+    text: String,
+    value: String,
+}
+packs! { Asked { kind, who, text, value } }
+impl Asked {
+    pub fn told(self) -> Dialog {
+        let kind = ["alert", "confirm", "prompt", "leave"].into_iter().find(|k| *k == self.kind).unwrap_or("alert");
+        Dialog { kind, who: self.who, text: self.text, value: self.value }
+    }
+}
+static WAY: OnceLock<Arc<Gate>> = OnceLock::new();
+/// Has the boxes shown by whoever has the window.
+pub fn through(g: Arc<Gate>) {
+    let _ = WAY.set(g);
+    rustium_engine::ask_with(|d| {
+        let a = Asked { kind: d.kind.into(), who: d.who.clone(), text: d.text.clone(), value: d.value.clone() };
+        WAY.get()?.ask::<Option<String>>("window dialog", &a)?
+    });
+}
 
 /// Shows a box and waits for the answer: the text for `prompt`, and anything
 /// at all for `confirm`, or nothing if it was not agreed to.
 #[cfg(windows)]
 pub fn show(d: &Dialog) -> Option<String> {
     use windows::core::HSTRING;
-    use windows::Win32::UI::{Input::KeyboardAndMouse::GetActiveWindow, WindowsAndMessaging::*};
+    use windows::Win32::UI::{WindowsAndMessaging::*};
     let title = if d.who.is_empty() { "This page says".to_string() } else { format!("{} says", d.who) };
     // Nobody can read more than a screen.
     let mut text: String = d.text.chars().filter(|c| *c != '\0').take(3000).collect();
@@ -23,7 +49,7 @@ pub fn show(d: &Dialog) -> Option<String> {
     };
     // SAFETY: the texts live through the call, and the window is of this
     // thread.
-    let r = unsafe { MessageBoxW(Some(GetActiveWindow()), &HSTRING::from(text), &HSTRING::from(title), buttons | MB_SETFOREGROUND) };
+    let r = unsafe { MessageBoxW(Some(GetForegroundWindow()), &HSTRING::from(text), &HSTRING::from(title), buttons | MB_SETFOREGROUND) };
     (r == IDOK).then(String::new)
 }
 #[cfg(not(windows))]
@@ -36,7 +62,7 @@ pub fn show(d: &Dialog) -> Option<String> {
 mod prompt {
     use windows::core::HSTRING;
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-    use windows::Win32::UI::{Input::KeyboardAndMouse::GetActiveWindow, WindowsAndMessaging::*};
+    use windows::Win32::UI::{WindowsAndMessaging::*};
 
     struct Work {
         value: HSTRING,
@@ -115,7 +141,7 @@ mod prompt {
         let mut work = Work { value: HSTRING::from(value), answer: None };
         // SAFETY: the description and `work` live until the box is closed.
         unsafe {
-            DialogBoxIndirectParamW(None, t.as_ptr().cast::<DLGTEMPLATE>(), Some(GetActiveWindow()), Some(run), LPARAM(&raw mut work as isize));
+            DialogBoxIndirectParamW(None, t.as_ptr().cast::<DLGTEMPLATE>(), Some(GetForegroundWindow()), Some(run), LPARAM(&raw mut work as isize));
         }
         work.answer
     }

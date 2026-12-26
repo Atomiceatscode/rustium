@@ -275,6 +275,12 @@ impl Vm {
         let n = self.typed_len(o) * t.ty.size();
         Some(self.bytes(t.buffer).map_or(Vec::new(), |b| b[t.offset..t.offset + n].to_vec()))
     }
+    /// Says whether scripts may move the bytes of a buffer elsewhere.
+    pub fn pin_buffer(&mut self, v: Value, pinned: bool) {
+        if let Some(b) = v.as_obj().and_then(|o| self.buffer_mut(o)) {
+            b.pinned = pinned;
+        }
+    }
     /// The buffer behind a view, and the range of bytes it covers.
     pub fn view_range(&self, v: Value) -> Option<(ObjId, std::ops::Range<usize>)> {
         let o = v.as_obj()?;

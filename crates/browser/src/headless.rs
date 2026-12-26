@@ -269,7 +269,11 @@ fn screenshot(page: &mut Page, path: &str) -> Result<(), String> {
     image::write_buffer_with_format(&mut png, &bytes, w as u32, h as u32, image::ColorType::Rgba8, image::ImageFormat::Png)
         .map_err(|e| e.to_string())?;
     let png = png.into_inner();
-    std::fs::write(path, &png).map_err(|e| format!("{path}: {e}"))?;
+    match rustium_gate::gate() {
+        Some(g) => g.ask("picture is", &png).unwrap_or(Err("it cannot be saved".to_string())),
+        None => std::fs::write(path, &png).map_err(|e| e.to_string()),
+    }
+    .map_err(|e| format!("{path}: {e}"))?;
     eprintln!("{} bytes written to file {path}", png.len());
     Ok(())
 }

@@ -89,6 +89,10 @@ XMLHttpRequestEventTarget XMLHttpRequestUpload console decodeURI decodeURICompon
 parseFloat parseInt undefined unescape PressureObserver PressureRecord PushManager PushSubscription PushSubscriptionOptions Serial SerialPort SyncManager USB USBAlternateInterface
 USBConfiguration USBConnectionEvent USBDevice USBEndpoint USBInTransferResult USBInterface USBIsochronousInTransferPacket USBIsochronousInTransferResult
 USBIsochronousOutTransferPacket USBIsochronousOutTransferResult USBOutTransferResult WebSocketError WebSocketStream AudioData AudioDecoder AudioEncoder EncodedAudioChunk EncodedVideoChunk
+GPU GPUAdapter GPUAdapterInfo GPUBindGroup GPUBindGroupLayout GPUBuffer GPUBufferUsage GPUCanvasContext GPUColorWrite GPUCommandBuffer GPUCommandEncoder GPUCompilationInfo
+GPUCompilationMessage GPUComputePassEncoder GPUComputePipeline GPUDevice GPUDeviceLostInfo GPUError GPUExternalTexture GPUInternalError GPUMapMode GPUOutOfMemoryError GPUPipelineError
+GPUPipelineLayout GPUQuerySet GPUQueue GPURenderBundle GPURenderBundleEncoder GPURenderPassEncoder GPURenderPipeline GPUSampler GPUShaderModule GPUShaderStage GPUSupportedFeatures
+GPUSupportedLimits GPUTexture GPUTextureUsage GPUTextureView GPUUncapturedErrorEvent GPUValidationError WGSLLanguageFeatures
 RTCDataChannel RTCEncodedAudioFrame RTCEncodedVideoFrame RTCRtpScriptTransformer RTCTransformEvent KeyFrameRequestEvent
 ImageDecoder ImageTrack ImageTrackList VideoColorSpace VideoDecoder VideoEncoder VideoFrame`.split(/\s+/);
 
@@ -108,7 +112,7 @@ register('workerScope', (which, module, name) => {
   const location = new WorkerLocation(SECRET);
 
   class WorkerNavigator { constructor(key = 0) { secret(key); } }
-  for (const n of ['permissions', 'hardwareConcurrency', 'appCodeName', 'appName', 'appVersion', 'platform', 'product', 'userAgent', 'language', 'languages', 'onLine', 'connection', 'deviceMemory', 'userAgentData', 'locks', 'storage', 'storageBuckets', 'mediaCapabilities', 'usb', 'hid', 'serial'])
+  for (const n of ['permissions', 'hardwareConcurrency', 'appCodeName', 'appName', 'appVersion', 'platform', 'product', 'userAgent', 'language', 'languages', 'onLine', 'connection', 'deviceMemory', 'userAgentData', 'locks', 'storage', 'storageBuckets', 'mediaCapabilities', 'usb', 'hid', 'serial', 'gpu'])
     if (n in navigator) Object.defineProperty(WorkerNavigator.prototype, n, { get: { [`get ${n}`]() { return navigator[n]; } }[`get ${n}`], enumerable: true, configurable: true });
   const own = new WorkerNavigator(SECRET);
 

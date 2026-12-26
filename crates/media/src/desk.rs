@@ -11,6 +11,10 @@ use std::sync::{Arc, Mutex};
 #[cfg(windows)]
 #[path = "desk_windows.rs"]
 mod system;
+#[path = "desk_far.rs"]
+mod far;
+pub use far::Server;
+pub(crate) use far::or_ask;
 #[cfg(not(windows))]
 #[path = "desk_nowhere.rs"]
 mod system;
@@ -34,11 +38,11 @@ pub struct Pad {
     pub axes: [f32; 4],
 }
 pub fn pads() -> [Option<Pad>; 4] {
-    if is_silent() { [None; 4] } else { system::pads() }
+    if is_silent() { [None; 4] } else { or_ask("desk pads", &(), [None; 4], system::pads) }
 }
 pub fn rumble(pad: u32, strong: f32, weak: f32) {
     if !is_silent() {
-        system::rumble(pad, strong, weak);
+        or_ask("desk rumble", &(pad, strong, weak), (), || system::rumble(pad, strong, weak));
     }
 }
 
@@ -54,7 +58,7 @@ pub fn keep_awake(on: bool) {
 /// Milliseconds since the user has last touched anything, and whether the
 /// screen is locked.
 pub fn idle() -> (f64, bool) {
-    system::idle()
+    if is_silent() { system::idle() } else { or_ask("desk idle", &(), (0.0, false), system::idle) }
 }
 /// What a key writes, by the place it has on the keyboard.
 pub fn key_at(scan: u32) -> Option<char> {
@@ -69,7 +73,7 @@ pub struct Voice {
     pub lang: String,
 }
 pub fn voices() -> Vec<Voice> {
-    system::voices()
+    if is_silent() { system::voices() } else { or_ask("desk voices", &(), Vec::new(), system::voices) }
 }
 #[derive(Clone, Debug, Default)]
 pub struct Speech {
@@ -103,7 +107,7 @@ pub fn speak(what: &Speech, talk: &Talk, tell: &dyn Fn()) {
         tell();
     };
     if !is_silent() {
-        return system::speak(what, talk, &say);
+        return far::speak(what, talk, &say);
     }
     let wait = || {
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -147,7 +151,7 @@ pub fn locate(exact: bool) -> Result<Place, bool> {
     if let Some(p) = *PRETENDED.lock().unwrap_or_else(|e| e.into_inner()) {
         return p;
     }
-    if is_silent() { Err(false) } else { system::locate(exact) }
+    if is_silent() { Err(false) } else { or_ask("desk locate", &exact, Err(false), || system::locate(exact)) }
 }
 
 /// What has happened to a note.
@@ -169,7 +173,7 @@ pub fn note(title: &str, body: &str, note: &Arc<Note>, tell: &dyn Fn()) {
         tell();
     };
     if !is_silent() {
-        return system::note(title, body, &note.gone, &say);
+        return far::note(title, body, &note.gone, &say);
     }
     say(Noted::Shown);
     while !note.gone.load(Ordering::Relaxed) {
@@ -182,14 +186,14 @@ pub fn note(title: &str, body: &str, note: &Arc<Note>, tell: &dyn Fn()) {
 pub type Clip = Vec<(String, Vec<u8>)>;
 static OWN: Mutex<Clip> = Mutex::new(Vec::new());
 pub fn clip() -> Clip {
-    if is_silent() { OWN.lock().unwrap_or_else(|e| e.into_inner()).clone() } else { system::clip().unwrap_or_default() }
+    if is_silent() { OWN.lock().unwrap_or_else(|e| e.into_inner()).clone() } else { or_ask("desk clip", &(), None, system::clip).unwrap_or_default() }
 }
 pub fn set_clip(c: Clip) -> bool {
     if is_silent() {
         *OWN.lock().unwrap_or_else(|e| e.into_inner()) = c;
         return true;
     }
-    system::set_clip(&c).is_some()
+    or_ask("desk set clip", &c, false, || system::set_clip(&c).is_some())
 }
 
 /// Things that tests have us take for real, by name: what a sensor tells or
@@ -228,7 +232,7 @@ pub struct Screen {
     pub first: bool,
 }
 pub fn screens() -> Vec<Screen> {
-    if is_silent() { Vec::new() } else { system::screens() }
+    if is_silent() { Vec::new() } else { or_ask("desk screens", &(), Vec::new(), system::screens) }
 }
 /// Lets the user pick a pixel anywhere on the screen. Blocks. `None` if they
 /// would rather not, or once `stop` is set.
@@ -239,7 +243,7 @@ pub fn pixel(stop: &AtomicBool) -> Option<[u8; 3]> {
         }
         return None;
     }
-    system::pixel(stop)
+    far::pixel(stop)
 }
 
 /// What the user is asked to pick.
@@ -270,9 +274,9 @@ pub fn pretend_picked(l: Vec<PathBuf>) {
 /// Lets the user pick files. Blocks. Gives nothing if they would rather not.
 pub fn pick(c: &Choice) -> Vec<PathBuf> {
     let l = std::mem::take(&mut *PICKED.lock().unwrap_or_else(|e| e.into_inner()));
-    if !l.is_empty() || is_silent() { l } else { system::pick(c).unwrap_or_default() }
+    if !l.is_empty() || is_silent() { l } else { or_ask("desk pick", c, Vec::new(), || system::pick(c).unwrap_or_default()) }
 }
 /// Lets the user pick a colour. Blocks.
 pub fn colour(now: [u8; 3]) -> Option<[u8; 3]> {
-    if is_silent() { None } else { system::colour(now) }
+    if is_silent() { None } else { or_ask("desk colour", &now, None, || system::colour(now)) }
 }

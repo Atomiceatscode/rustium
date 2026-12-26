@@ -21,12 +21,13 @@ The goal is to do everything Chromium does. That is a very large goal, so the or
 
 ## Large projects
 
-- [ ] Separate, sandboxed processes
-- [ ] Pages off the window's thread
+- [x] Pages in a sandboxed process, away from the window
+- [ ] A process for each site
 - [x] A compiler from JavaScript to machine code, for x86-64
 - [ ] A second one that optimises what runs most
 - [ ] A compiler to machine code for WebAssembly, and its modules in `import`
-- [ ] GPU rendering and WebGPU
+- [x] WebGPU, with 99% of the API part of its conformance suite passing
+- [ ] Pages drawn on the GPU
 - [x] WebRTC: calls, data channels, simulcast, encoded transforms (no TURN over TCP, no VP9 sending)
 - [ ] Developer tools
 - [ ] Accessibility tree

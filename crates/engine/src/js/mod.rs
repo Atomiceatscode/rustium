@@ -7,6 +7,7 @@ pub(crate) mod device;
 pub(crate) mod vitals;
 pub(crate) mod locks;
 pub(crate) mod codecs;
+pub(crate) mod gpu;
 pub(crate) mod rtc;
 mod collection;
 mod crypto;
@@ -972,6 +973,19 @@ const PARTS: &[Part] = &[
         names: &["RTCDataChannel", "RTCEncodedVideoFrame", "RTCEncodedAudioFrame", "RTCRtpScriptTransform", "RTCRtpScriptTransformer", "RTCTransformEvent", "KeyFrameRequestEvent"],
         secure: &[],
     },
+    Part {
+        source: include_str!("boot/gpu.js"),
+        url: "internal:gpu.js",
+        everywhere: true,
+        names: &[],
+        secure: &[
+            "GPU", "GPUAdapter", "GPUAdapterInfo", "GPUBindGroup", "GPUBindGroupLayout", "GPUBuffer", "GPUBufferUsage", "GPUCanvasContext", "GPUColorWrite", "GPUCommandBuffer",
+            "GPUCommandEncoder", "GPUCompilationInfo", "GPUCompilationMessage", "GPUComputePassEncoder", "GPUComputePipeline", "GPUDevice", "GPUDeviceLostInfo", "GPUError",
+            "GPUExternalTexture", "GPUInternalError", "GPUMapMode", "GPUOutOfMemoryError", "GPUPipelineError", "GPUPipelineLayout", "GPUQuerySet", "GPUQueue", "GPURenderBundle",
+            "GPURenderBundleEncoder", "GPURenderPassEncoder", "GPURenderPipeline", "GPUSampler", "GPUShaderModule", "GPUShaderStage", "GPUSupportedFeatures", "GPUSupportedLimits",
+            "GPUTexture", "GPUTextureUsage", "GPUTextureView", "GPUUncapturedErrorEvent", "GPUValidationError", "WGSLLanguageFeatures",
+        ],
+    },
 ];
 /// Names in parts that workers do not have, or only some of them.
 const NOT_IN_WORKERS: &[&str] = &[
@@ -1160,6 +1174,7 @@ pub(crate) fn install(vm: &mut Vm) {
     capture::natives(vm, natives);
     codecs::natives(vm, natives);
     rtc::natives(vm, natives);
+    gpu::natives(vm, natives);
     locks::natives(vm, natives);
     device::natives(vm, natives);
     vitals::natives(vm, natives);

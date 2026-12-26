@@ -50,7 +50,7 @@ flowchart LR
     interp <--> heap[(heap)]
 ```
 
-- Source becomes a syntax tree, then bytecode for a register machine. There is no just-in-time compiler.
+- Source becomes a syntax tree, then bytecode for a register machine. Functions that run often are compiled to x86-64 machine code.
 - Variables that no closure captures live in registers. The rest live in environments on the heap.
 - Objects live in arenas and are addressed by index. A mark-and-sweep collector frees them. It runs only between instructions, when every live value can be found.
 - Regular expressions have their own compiler and backtracking matcher.
@@ -63,11 +63,16 @@ Most interfaces are written in JavaScript, in [`crates/engine/src/js/boot`](../c
 
 | Thread | Work |
 | --- | --- |
-| Window | The interface, and the scripts, layout and painting of all pages |
+| Window | Input and showing pictures, in the browser's process |
+| Pages | The interface, and the scripts, layout and painting of all pages |
 | Fetch pool | Requests and image decoding |
 | One per worker | A `Vm` and event loop of its own |
 | Two per WebSocket | One reads, one writes |
 
 Message ports connect threads through one table for the whole program ([`post.rs`](../crates/engine/src/post.rs)). A port is a number there, with the messages that wait for it.
 
-There is one process. Chromium's separation of sites into sandboxed processes has no counterpart yet, which is the main reason not to trust Rustium with anything private.
+## Processes
+
+The process that is started first has the window, the network, cookies and the right to read files. It starts another one for the pages in a Windows app container, which may do none of that ([`gate`](../crates/gate)). The two talk through pipes: a question with an answer, a message without one, or news for somebody who listens. The rest of the code hardly notices. `net::Client`, the sockets of `rtc`, and `media::desk` with the clipboard, cameras and dialog boxes ask the other process if there is one, and do the work themselves if not (`--no-sandbox`).
+
+What comes from the pages is not trusted: files only open if the user has picked them, and cameras only after the user has agreed. Chromium also gives each site a process of its own. Rustium does not yet, which is the main reason not to trust it with anything private.

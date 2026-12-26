@@ -34,6 +34,14 @@ impl Sink {
     pub fn new(stopped: Arc<AtomicBool>, tell: impl Fn(Part) + Send + Sync + 'static) -> Sink {
         Sink { tell: Arc::new(tell), begun: Arc::default(), stopped }
     }
+    /// Hands on a part that came from elsewhere.
+    pub(crate) fn pass(&self, p: Part) {
+        self.begun.store(true, Ordering::Relaxed);
+        (self.tell)(p);
+    }
+    pub(crate) fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
     /// Whether it has got anything, so that the request cannot be repeated.
     pub fn begun(&self) -> bool {
         self.begun.load(Ordering::Relaxed)

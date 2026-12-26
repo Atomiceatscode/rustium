@@ -2,6 +2,7 @@
 //! those (mDNS candidates). Others on the same network ask for them by
 //! multicast DNS (RFC 6762).
 
+use crate::far;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::{Mutex, OnceLock};
@@ -24,6 +25,9 @@ fn socket() -> Option<UdpSocket> {
 
 /// A name for an address. The same address gets another one each time.
 pub fn give(ip: IpAddr) -> String {
+    far::or_ask("rtc name", &ip, String::new(), || give_here(ip))
+}
+fn give_here(ip: IpAddr) -> String {
     let r: [u8; 16] = crate::random();
     let hex: String = r.iter().enumerate().map(|(i, b)| format!("{}{:02x}", if matches!(i, 4 | 6 | 8 | 10) { "-" } else { "" }, if i == 6 { b & 0xf | 0x40 } else if i == 8 { b & 0x3f | 0x80 } else { *b })).collect();
     let name = format!("{hex}.local");
@@ -37,6 +41,9 @@ pub fn give(ip: IpAddr) -> String {
     name
 }
 pub fn drop_name(name: &str) {
+    if let Some(g) = rustium_gate::gate() {
+        return g.tell("rtc drop name", &name.to_string());
+    }
     if let Ok(mut k) = known().lock() {
         k.remove(name);
     }
@@ -111,6 +118,9 @@ fn answer() {
 
 /// The address behind a name. May take some seconds.
 pub fn resolve(name: &str) -> Option<IpAddr> {
+    far::or_ask("rtc resolve", &name.to_string(), None, || find(name))
+}
+fn find(name: &str) -> Option<IpAddr> {
     let name = name.to_ascii_lowercase();
     if let Some(ip) = known().lock().ok().and_then(|k| k.get(&name).copied()) {
         return Some(ip);

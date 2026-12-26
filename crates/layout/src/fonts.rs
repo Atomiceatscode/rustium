@@ -341,6 +341,9 @@ impl FontContext {
     pub fn new() -> Self {
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
+        for f in rustium_gate::disk::fonts() {
+            db.load_font_source(fontdb::Source::Binary(f.clone()));
+        }
         let mut installed: HashMap<String, Vec<fontdb::ID>> = HashMap::new();
         for f in db.faces() {
             for (n, _) in &f.families {

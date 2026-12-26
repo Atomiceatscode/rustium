@@ -11,6 +11,8 @@ pub mod coding;
 mod cookies;
 pub use cookies::{is_suffix as is_public_suffix, may_relax, same_site};
 pub mod data;
+mod far;
+pub use far::Server;
 mod h2;
 mod hpack;
 mod hsts;
@@ -71,6 +73,8 @@ pub enum Error {
     BadUrl,
     /// The request wanted only what is in the cache.
     NotCached,
+    /// What another process says about it.
+    Told(String),
 }
 
 impl fmt::Display for Error {
@@ -84,6 +88,7 @@ impl fmt::Display for Error {
             Error::UnsupportedScheme(s) => write!(f, "cannot open {s}: URLs"),
             Error::BlockedPort(p) => write!(f, "port {p} is not used for the web"),
             Error::BadUrl => f.write_str("invalid URL"),
+            Error::Told(s) => f.write_str(s),
             Error::NotCached => f.write_str("the cache does not have it"),
         }
     }
@@ -308,6 +313,8 @@ pub struct Client {
     /// What the sites that ask who we are were told.
     logins: Mutex<Vec<(Origin, String, String)>>,
     hsts: Mutex<Hsts>,
+    /// Who loads for us, if we cannot do it.
+    far: Option<Arc<rustium_gate::Gate>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -380,27 +387,42 @@ impl Client {
             .with_root_certificates(roots)
             .with_no_client_auth();
         tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-        Client { pool: Pool::new(tls), cookies: Mutex::default(), cache: Mutex::default(), logins: Mutex::default(), hsts: Mutex::default() }
+        Client { pool: Pool::new(tls), cookies: Mutex::default(), cache: Mutex::default(), logins: Mutex::default(), hsts: Mutex::default(), far: rustium_gate::gate().cloned() }
     }
 
     /// What `document.cookie` shows for a page.
     pub fn script_cookies(&self, url: &Url) -> String {
+        if let Some(g) = &self.far {
+            return far::script_cookies(g, url);
+        }
         lock(&self.cookies).header(url, From::Script).unwrap_or_default()
     }
     pub fn clear_cookies(&self) {
+        if let Some(g) = &self.far {
+            return far::clear_cookies(g);
+        }
         lock(&self.cookies).clear();
     }
     /// Sets a cookie from a script.
     pub fn set_script_cookie(&self, url: &Url, cookie: &str) -> bool {
+        if let Some(g) = &self.far {
+            return far::set_script_cookie(g, url, cookie);
+        }
         lock(&self.cookies).store(url, cookie, From::Script)
     }
     /// Names and values of the cookies that scripts may see.
     pub fn cookie_list(&self, url: &Url) -> Vec<(String, String)> {
+        if let Some(g) = &self.far {
+            return far::cookie_list(g, url);
+        }
         lock(&self.cookies).list(url)
     }
     /// Has somebody told when cookies that a page sees change: the name, and
     /// the value unless it is gone.
     pub fn watch_cookies(&self, url: Url, w: cookies::Watcher) {
+        if let Some(g) = &self.far {
+            return far::watch_cookies(g, url, w);
+        }
         lock(&self.cookies).watchers.push((url, w));
     }
 
@@ -420,14 +442,17 @@ impl Client {
         for _ in 0..=MAX_REDIRECTS {
             mark(|m| *m = Marks::default());
             let began = Instant::now();
-            lock(&self.hsts).upgrade(&mut url, SystemTime::now());
+            // Whoever loads it does this otherwise.
+            if self.far.is_none() {
+                lock(&self.hsts).upgrade(&mut url, SystemTime::now());
+            }
             match url.scheme.as_str() {
                 "http" | "https" => {}
                 "data" => {
                     let (mime, body) = data::parse(&url).ok_or(Error::BadUrl)?;
                     return Ok(Response::local(&url, &mime, body));
                 }
-                "file" => return fetch_file(&url),
+                "file" => return self.far.as_ref().map_or_else(|| fetch_file(&url), |g| far::file(g, &url)),
                 "blob" => return fetch_blob(&url, &request),
                 "about" => return Ok(Response::local(&url, "text/html;charset=utf-8", Vec::new())),
                 s => return Err(Error::UnsupportedScheme(s.to_string())),
@@ -435,7 +460,10 @@ impl Client {
             if let Some(from) = request.initiator.as_ref().or(request.referrer.as_ref()) {
                 request.crossed = request.crossed.max(Crossed::between(from, &url));
             }
-            let mut r = self.exchange_as(&url, &request)?;
+            let mut r = match &self.far {
+                Some(g) => far::exchange(g, &mut url, &request)?,
+                None => self.exchange_as(&url, &request)?,
+            };
             hops.push((url.clone(), r.headers.all("timing-allow-origin")));
             r.referrer = request.referrer.as_ref().and_then(|from| referrer(from, &url, request.policy));
             if request.keep_redirects || !is_redirect(&r) {
@@ -447,6 +475,14 @@ impl Client {
         Err(Error::TooManyRedirects)
     }
 
+    /// One request and response for another process.
+    pub(crate) fn hop(&self, url: &mut Url, request: &Request) -> Result<Response, Error> {
+        lock(&self.hsts).upgrade(url, SystemTime::now());
+        if !matches!(url.scheme.as_str(), "http" | "https") {
+            return Err(Error::UnsupportedScheme(url.scheme.clone()));
+        }
+        self.exchange_as(url, request)
+    }
     /// One request and response with the name and password of the address, or
     /// those that the site got before.
     fn exchange_as(&self, url: &Url, request: &Request) -> Result<Response, Error> {

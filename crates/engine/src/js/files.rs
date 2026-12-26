@@ -239,7 +239,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             for p in l {
                 let name = vm.new_str(p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned());
                 vm.keep(name);
-                let dir = p.is_dir();
+                let dir = rustium_gate::disk::state(&p).is_ok_and(|s| s.0);
                 out.extend([Value::Num(files::adopt(p, write) as f64), Value::Bool(dir), name]);
             }
             Ok(Value::Obj(vm.new_array(out)))

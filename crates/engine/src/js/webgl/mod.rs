@@ -260,6 +260,42 @@ pub(crate) struct Gl {
     known: RefCell<(u32, usize, u32, Rc<Vec<(u32, B)>>)>,
     shader_limits: glsl::Limits,
 }
+impl canvas::Draws for Gl {
+    fn trace(&self, f: &mut dyn FnMut(Value)) {
+        HostData::trace(self, f)
+    }
+    /// One that stays as large as it was keeps its picture.
+    fn resize(&self, size: (u32, u32), same: bool) -> bool {
+        if !same {
+            self.resize(size);
+        }
+        !same
+    }
+    fn drawn(&self) -> u32 {
+        self.drawn.get()
+    }
+    fn read(&self) -> Bitmap {
+        self.read()
+    }
+    fn has_changed(&self) -> bool {
+        self.has_changed()
+    }
+    fn take_changed(&self) -> bool {
+        self.take_changed()
+    }
+    fn present(&self) -> Bitmap {
+        self.present()
+    }
+    fn set_shown(&self) {
+        self.set_shown()
+    }
+    fn picture(&self) -> Bitmap {
+        self.picture()
+    }
+    fn hand_over(&self) {
+        self.hand_over()
+    }
+}
 impl HostData for Gl {
     fn trace(&self, f: &mut dyn FnMut(Value)) {
         let s = self.st.borrow();

@@ -1002,7 +1002,7 @@ const partsRun = [], shared = { Object, Reflect, Map, WeakMap, TypeError, Promis
   Date, Number, String, Array, Math, RegExp, AbortSignal, AbortController, JSON, WeakSet, RangeError, SyntaxError, DOMException, Symbol, Uint8Array, BigInt, queueMicrotask, pairs, single, constants, navigator, clipboard: CLIPBOARD, newId, clone,
   isElement: (o, name) => o instanceof cls(name), baseURL: () => N.isPage() ? global.document.baseURI : pageParts()[0], atob, btoa, get DOMParser() { return cls('DOMParser'); }, isMedia: N.isPage() && isMedia,
   abortSignal, signalState, setSignal, sequence, usv, URL, origin, pageParts, isPage: N.isPage(), consent, askFor, permissionsSeen,
-  canvasOf, contextOf, offscreen, OffscreenCanvas, ImageData, imageBytes, ImageBitmap: global.ImageBitmap,
+  canvasOf, contextOf, isTaken: (c) => taken.has(c) || goneCanvases.has(c), offscreen, OffscreenCanvas, ImageData, imageBytes, ImageBitmap: global.ImageBitmap,
   // Everything after the parts before `makers.js` needs is here.
   agents, nearby, makers: () => lazily(10), classes: (n) => ({ EventTarget, Event, DOMException, PerformanceEntry })[n] ?? (n === 'Screen' ? Screen : global[n]), DataView, ArrayBuffer, Float32Array, Float64Array, parseInt, Intl: global.Intl, isA, HREF, ORIGIN, PROTOCOL, HOSTNAME,
   ReadableStream: global.ReadableStream, streams, socketAddress, Request: global.Request, requestState, bodies, headerList, load, QuotaExceededError: global.QuotaExceededError, uuid, screenStates, DOMRect: global.DOMRect, DOMPointReadOnly: global.DOMPointReadOnly, Element: global.Element,
@@ -1010,9 +1010,10 @@ const partsRun = [], shared = { Object, Reflect, Map, WeakMap, TypeError, Promis
 function lazily(i) { return partsRun[i] ??= N.part(i)(N, global, shared); }
 register('part', lazily);
 const isNavigator = (o) => { if (o !== navigator) throw new TypeError('Illegal invocation'); };
-const platformPart = () => lazily(2), devicePart = () => lazily(3), notePart = () => lazily(4), vitalsPart = () => lazily(6), filesPart = () => lazily(7), portsPart = () => lazily(11), wirePart = () => lazily(12), offersPart = () => lazily(13), codecsPart = () => lazily(14), floatPart = () => lazily(15), keysPart = () => lazily(16), callsPart = () => lazily(17), throughPart = () => lazily(18);
+const platformPart = () => lazily(2), devicePart = () => lazily(3), notePart = () => lazily(4), vitalsPart = () => lazily(6), filesPart = () => lazily(7), portsPart = () => lazily(11), wirePart = () => lazily(12), offersPart = () => lazily(13), codecsPart = () => lazily(14), floatPart = () => lazily(15), keysPart = () => lazily(16), callsPart = () => lazily(17), throughPart = () => lazily(18), gpuPart = () => lazily(19);
 register('pickFor', (e) => { filesPart().pickFor(e).catch((e) => reportError(e)); });
 if (global.isSecureContext) {
+  extend(Navigator.prototype, { get gpu() { isNavigator(this); return gpuPart().gpu; } });
   extend(Navigator.prototype, { get storageBuckets() { isNavigator(this); return filesPart().buckets; } });
   if (N.isPage()) extend(global, {
     showDirectoryPicker(options = undefined) { return filesPart().showDirectoryPicker(this, options); },

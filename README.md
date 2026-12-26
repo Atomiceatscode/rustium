@@ -38,7 +38,7 @@ Rustium aims to do what Chromium does, in Rust, working only from the public web
 It is a young project. It opens and runs many real websites, and it is measured against the same public test suites as every other browser. It is not a finished browser.
 
 > [!WARNING]
-> Rustium has **no security sandbox** and has not been audited. Don't use it for banking, passwords or anything private.
+> Pages run in a sandboxed process, but all sites share one, and nobody has audited Rustium. Don't use it for banking, passwords or anything private.
 
 <div align="center">
 <img src="docs/assets/wikipedia.png" width="860" alt="The Wikipedia article on web browsers, open in Rustium">
@@ -97,7 +97,7 @@ cargo run --release -p rustium-js -- -e "[1, 2, 3].map(x => x ** 2).join()"
 | **Layout** | Block, inline, floats, positioning, tables, flexbox, grid |
 | **Painting** | Anti-aliased software renderer: gradients, shadows, rounded corners, 2D and 3D transforms, filters, blending, masks, clip paths, SVG and its animations |
 | **JavaScript** | Classes, modules, async, generators, proxies, BigInt, typed arrays, `using`, on a bytecode interpreter with a compiler to x86-64 machine code |
-| **Web APIs** | DOM, fetch, XHR, WebSocket, canvas 2D, WebGL and WebGL 2, Web Audio, web, shared and service workers, messaging, blobs, storage, IndexedDB, observers, streams, compression, `crypto.subtle`, WebAssembly |
+| **Web APIs** | DOM, fetch, XHR, WebSocket, canvas 2D, WebGL, WebGL 2 and WebGPU, WebRTC, WebCodecs, Web Audio, web, shared and service workers, messaging, blobs, storage, IndexedDB, observers, streams, compression, `crypto.subtle`, WebAssembly |
 | **Audio and video** | MP4, WebM, Ogg, MP3, AAC, FLAC and WAV files, media source extensions as streaming sites use them, captions, controls; decoded by Media Foundation |
 | **Text** | Shaping, ligatures, both directions of writing, font fallback across scripts, WOFF and WOFF2, every legacy encoding |
 | **Network** | HTTP/1.1 and HTTP/2, TLS 1.2 and 1.3, brotli and gzip, a cache in memory, cookies, CORS |
@@ -105,14 +105,13 @@ cargo run --release -p rustium-js -- -e "[1, 2, 3].map(x => x ** 2).join()"
 
 ### What doesn't work yet
 
-- WebGPU and WebRTC
-- Protected video
+- Drawing pages on the graphics card, though WebGL and WebGPU use it
+- Protected video that needs Widevine or PlayReady; only Clear Key works
 - HTTP/3, a cache on disk
-- `Temporal`
 - `Intl` in languages other than English
 - Extensions, developer tools, find in page
 - Profiles: cookies, storage, databases and service workers last until the program ends
-- Scripts run on the window's thread, so a long one freezes the window
+- All pages share one thread, so a long script holds up the others
 - Only Windows has been tried
 
 The [roadmap](docs/ROADMAP.md) says what comes next.

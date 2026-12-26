@@ -2,7 +2,7 @@
 
 ## What to expect
 
-Rustium is experimental. It runs untrusted scripts **without a sandbox**, in one process, and nobody has audited it. Don't use it for banking, passwords or anything private.
+Rustium is experimental, and nobody has audited it. On Windows, pages run in a sandboxed process (an app container) without access to the network, to files or to other programs; what they may have of that, the browser's own process does for them. All sites share that one process, so the sandbox protects the computer, not one site from another. Don't use it for banking, passwords or anything private.
 
 Only the newest commit on `main` gets fixes.
 
@@ -22,5 +22,6 @@ Useful things to include:
 - reading data of another origin, or files of the computer
 - accepting a certificate that should be refused
 - running programs or writing files
+- a way out of the sandbox
 
-The missing sandbox itself is known. A page that only makes the browser slow, freeze or crash is an ordinary bug, so an ordinary issue is fine.
+That sites share a process is known. A page that only makes the browser slow, freeze or crash is an ordinary bug, so an ordinary issue is fine.
