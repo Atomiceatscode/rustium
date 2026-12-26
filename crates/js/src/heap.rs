@@ -8,7 +8,7 @@
 use crate::ast::Func;
 use crate::atoms::{Atom, Atoms};
 use crate::bigint::BigInt;
-use crate::builtins::{Disposer, IntlObject};
+use crate::builtins::{Disposer, IntlObject, Temporal};
 use crate::code::{Code, Unit};
 use crate::regex::Regex;
 use crate::string::{FastMap, Str, StrBuf};
@@ -704,6 +704,7 @@ pub enum Kind {
     /// Made by `JSON.rawJSON`.
     RawJson,
     Intl(Box<IntlObject>),
+    Temporal(Box<Temporal>),
     /// Resources of a block or of a `DisposableStack`.
     Disposer(Box<Disposer>),
     /// An object of the embedder with properties like any other.

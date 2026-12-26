@@ -468,7 +468,7 @@ pub fn to_text(t: f64) -> String {
 
 // ---- the class --------------------------------------------------------
 
-fn this_time(vm: &mut Vm, this: Value) -> Res<f64> {
+pub(super) fn this_time(vm: &mut Vm, this: Value) -> Res<f64> {
     if let Value::Obj(o) = this {
         if let Kind::Date(t) = vm.heap[o].kind {
             return Ok(t);

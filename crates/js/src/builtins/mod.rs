@@ -15,6 +15,7 @@ mod promise;
 mod regexp;
 mod string;
 mod symbol;
+mod temporal;
 mod typed;
 
 use crate::atoms as a;
@@ -27,6 +28,7 @@ pub use date::{abbreviation, local_parts, now, set_local_zone, to_iso, Parts};
 pub use dispose::Disposer;
 pub(crate) use error::error as new_error;
 pub use intl::IntlObject;
+pub use temporal::Temporal;
 pub use typed::{f16_to_f64, f64_to_f16};
 
 /// Creates all standard objects.
@@ -63,6 +65,7 @@ pub(crate) fn install(vm: &mut Vm) {
     json::install(vm);
     typed::install(vm);
     intl::install(vm);
+    temporal::install(vm);
     crate::wasm::install(vm);
     globals(vm);
 }

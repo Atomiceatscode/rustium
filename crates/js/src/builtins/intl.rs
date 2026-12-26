@@ -7,6 +7,8 @@ use crate::heap::*;
 use crate::number;
 use crate::string::Str;
 use crate::vm::*;
+pub(super) use calendars::temporal_to_locale;
+use super::temporal::calendar::{Cal, CALENDARS};
 use chrono_tz::Tz;
 use std::cmp::Ordering;
 use unicode_normalization::UnicodeNormalization;
@@ -22,9 +24,10 @@ enum Data {
     Collator(Collator),
     Number(Box<NumberFormat>),
     Date(Box<DateFormat>),
+    Duration(Box<duration::DurationFormat>),
     Plural(NumberFormat, bool),
     List { locale: String, kind: &'static str, style: &'static str },
-    Relative { locale: String, style: &'static str, auto: bool },
+    Relative { name: String, system: &'static str, style: &'static str, auto: bool },
     Segmenter { locale: String, granularity: &'static str },
     Segments { text: Str, granularity: &'static str },
     SegmentIter { text: Str, list: Vec<Segment>, next: usize, words: bool },
@@ -327,6 +330,10 @@ macro_rules! this {
         }
     };
 }
+mod calendars;
+mod digits;
+mod duration;
+use digits::{numbering, with_keywords};
 
 fn record(vm: &mut Vm, fields: &[(&str, Value)]) -> Value {
     let o = vm.new_object();
@@ -630,6 +637,9 @@ impl Decimal {
 #[derive(Clone)]
 struct NumberFormat {
     locale: String,
+    /// The locale with its keywords, and the numbering system.
+    name: String,
+    system: &'static str,
     style: &'static str,
     currency: String,
     currency_display: &'static str,
@@ -811,35 +821,46 @@ fn is_unit(s: &str) -> bool {
 const ROUNDING: &[&str] =
     &["ceil", "floor", "expand", "trunc", "halfCeil", "halfFloor", "halfExpand", "halfTrunc", "halfEven"];
 
+impl NumberFormat {
+    /// Plain decimal numbers.
+    fn simple(locale: &str) -> NumberFormat {
+        NumberFormat {
+            locale: locale.into(),
+            name: locale.into(),
+            system: "latn",
+            style: "decimal",
+            currency: String::new(),
+            currency_display: "symbol",
+            accounting: false,
+            unit: String::new(),
+            unit_display: "short",
+            min_int: 1,
+            min_frac: 0,
+            max_frac: 3,
+            significant: None,
+            explicit: false,
+            notation: "standard",
+            compact_long: false,
+            sign: "auto",
+            grouping: "auto",
+            rounding: "halfExpand",
+            strip_zeros: false,
+        }
+    }
+}
+
 fn new_number_format(vm: &mut Vm, locales: Value, options: Value) -> Res<NumberFormat> {
     let list = locale_list(vm, locales)?;
-    let (locale, _) = choose(&list);
+    let (locale, tag) = choose(&list);
     let o = Options::new(vm, options, true)?;
-    let mut f = NumberFormat {
-        locale,
-        style: "decimal",
-        currency: String::new(),
-        currency_display: "symbol",
-        accounting: false,
-        unit: String::new(),
-        unit_display: "short",
-        min_int: 1,
-        min_frac: 0,
-        max_frac: 3,
-        significant: None,
-        explicit: false,
-        notation: "standard",
-        compact_long: false,
-        sign: "auto",
-        grouping: "auto",
-        rounding: "halfExpand",
-        strip_zeros: false,
-    };
-    if o.0.is_none() {
+    let mut f = NumberFormat::simple(&locale);
+    if o.0.is_none() && tag.keywords.is_empty() {
         return Ok(f);
     }
     o.one_of(vm, "localeMatcher", &["lookup", "best fit"])?;
-    o.text(vm, "numberingSystem")?;
+    let mut kept = String::new();
+    f.system = numbering(vm, &o, &tag, &mut kept)?;
+    f.name = with_keywords(&f.locale, &kept);
     f.style = o.one_of(vm, "style", &["decimal", "percent", "currency", "unit"])?.unwrap_or("decimal");
     if let Some(c) = o.text(vm, "currency")? {
         if c.len() != 3 || !c.bytes().all(|b| b.is_ascii_alphabetic()) {
@@ -1133,7 +1154,7 @@ impl NumberFormat {
             "+" => out.insert(0, ("plusSign", "+".into())),
             _ => {}
         }
-        out
+        digits::show(out, self.system)
     }
 
     fn add_unit(&self, out: &mut Text, one: bool) {
@@ -1178,7 +1199,7 @@ impl NumberFormat {
     }
 
     fn resolved(&self, vm: &mut Vm) -> Value {
-        let mut f: Vec<(&str, Value)> = vec![("locale", vm.new_str(self.locale.as_str())), ("numberingSystem", vm.new_str("latn"))];
+        let mut f: Vec<(&str, Value)> = vec![("locale", vm.new_str(self.name.as_str())), ("numberingSystem", vm.new_str(self.system))];
         f.push(("style", vm.new_str(self.style)));
         if self.style == "currency" {
             f.push(("currency", vm.new_str(self.currency.as_str())));
@@ -1265,7 +1286,7 @@ impl Zone {
     fn id(self) -> String {
         match self {
             Zone::Named(Tz::UTC) => "UTC".into(),
-            Zone::Named(z) => z.name().into(),
+            Zone::Named(z) => super::temporal::zone::intl_name(z).into(),
             Zone::Fixed(m) => format!("{}{:02}:{:02}", if m < 0 { '-' } else { '+' }, m.abs() / 60, m.abs() % 60),
         }
     }
@@ -1374,6 +1395,12 @@ fn zone_text(zone: Zone, t: f64, style: &str, locale: &str) -> String {
 #[derive(Clone)]
 struct DateFormat {
     locale: String,
+    /// The locale with its keywords, and the numbering system.
+    name: String,
+    system: &'static str,
+    calendar: Cal,
+    /// Whether no fields were asked for.
+    bare: bool,
     zone: Zone,
     weekday: &'static str,
     era: &'static str,
@@ -1395,15 +1422,33 @@ struct DateFormat {
 const NAMES: &[&str] = &["narrow", "short", "long"];
 const TWO: &[&str] = &["2-digit", "numeric"];
 
+/// An option whose value could be in a language tag.
+fn keyword_option(vm: &mut Vm, o: &Options, name: &str) -> Res<Option<String>> {
+    let Some(s) = o.text(vm, name)? else { return Ok(None) };
+    if !s.split('-').all(|p| (3..=8).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_alphanumeric())) {
+        return Err(vm.range_error(format!("Invalid {name} : {s}")));
+    }
+    Ok(Some(s))
+}
+
 fn new_date_format(vm: &mut Vm, locales: Value, options: Value, date: bool, time: bool, required: (bool, bool)) -> Res<DateFormat> {
     let list = locale_list(vm, locales)?;
     let (locale, tag) = choose(&list);
     let o = Options::new(vm, options, true)?;
     o.one_of(vm, "localeMatcher", &["lookup", "best fit"])?;
-    o.text(vm, "calendar")?;
-    o.text(vm, "numberingSystem")?;
+    let calendar = keyword_option(vm, &o, "calendar")?;
+    let mut kept = String::new();
+    let known = |s: &str| Cal::parse(s).map(Cal::id);
+    let calendar = digits::choose_keyword(&tag, "ca", calendar, known, &mut kept).and_then(Cal::parse).unwrap_or(Cal::Gregory);
+    let mut more = String::new();
+    let system = numbering(vm, &o, &tag, &mut more)?;
     let hour12 = o.flag(vm, "hour12")?;
     let cycle = o.one_of(vm, "hourCycle", &["h11", "h12", "h23", "h24"])?;
+    if hour12.is_none() {
+        let known = |s: &str| ["h11", "h12", "h23", "h24"].into_iter().find(|x| *x == s);
+        digits::choose_keyword(&tag, "hc", cycle.map(String::from), known, &mut kept);
+    }
+    let name = with_keywords(&locale, &(kept + &more));
     let zone = match o.get(vm, "timeZone")? {
         Value::Undefined => Zone::Named(date::local_zone()),
         v => {
@@ -1429,6 +1474,10 @@ fn new_date_format(vm: &mut Vm, locales: Value, options: Value, date: bool, time
     };
     let mut f = DateFormat {
         locale,
+        name,
+        system,
+        calendar,
+        bare: false,
         zone,
         weekday: o.one_of(vm, "weekday", NAMES)?.unwrap_or(""),
         era: o.one_of(vm, "era", NAMES)?.unwrap_or(""),
@@ -1464,6 +1513,7 @@ fn new_date_format(vm: &mut Vm, locales: Value, options: Value, date: bool, time
         return Ok(f);
     }
     if !(has_date && required.0 || has_time && required.1) {
+        f.bare = true;
         if date {
             (f.year, f.month, f.day) = ("numeric", "numeric", "numeric");
         }
@@ -1515,41 +1565,61 @@ impl DateFormat {
             out.push(("literal", if at && !only_zone { " at " } else { ", " }.into()));
         }
         out.extend(time);
-        out
+        digits::show(out, self.system)
     }
 
     fn date(&self, p: &Parts) -> Text {
         let mut out = Text::new();
         let two = |n: i64, style: &str| if style == "2-digit" { format!("{:02}", n % 100) } else { n.to_string() };
         let british = day_first(&self.locale);
-        let year = if self.era.is_empty() || p.year > 0 { p.year } else { 1 - p.year };
-        let year = || ("year", two(year, self.year));
         let lit = |s: &str| ("literal", s.to_string());
-        let textual = matches!(self.month, "narrow" | "short" | "long");
+        let usual = calendars::is_usual(self.calendar);
+        if self.calendar == Cal::Iso && self.era.is_empty() {
+            return self.iso_date(p);
+        }
+        let (iso, own) = calendars::fields(self.calendar, p);
+        let eras = !self.era.is_empty() || !usual && !self.year.is_empty() && !calendars::is_named(self.calendar);
+        let year = self.calendar.era(iso).filter(|_| eras).map_or(own.year, |e| e.1);
+        let related = matches!(self.calendar, Cal::Chinese | Cal::Dangi);
+        let years = |out: &mut Text| {
+            if !related {
+                return out.push(("year", two(year, self.year)));
+            }
+            out.push(("relatedYear", own.year.to_string()));
+            if matches!(self.month, "" | "long") {
+                out.extend([lit("("), ("yearName", calendars::year_name(own.year)), lit(")")]);
+            }
+        };
+        let textual = matches!(self.month, "narrow" | "short" | "long") || calendars::is_named(self.calendar) && !self.month.is_empty();
         let (y, m, d) = (!self.year.is_empty(), !self.month.is_empty(), !self.day.is_empty());
         if textual {
             let name = MONTHS[p.month as usize - 1];
             let month = match self.month {
+                s if !usual => calendars::month_name(self.calendar, &own, s),
                 "long" => name.to_string(),
                 "short" if british && p.month == 9 && self.locale != "en-CA" => "Sept".into(),
                 "short" => name[..3].to_string(),
                 _ => name[..1].to_string(),
             };
-            let day = ("day", two(p.day as i64, self.day));
+            let day = ("day", two(own.day, self.day));
             match (d, british) {
+                (true, _) if calendars::is_named(self.calendar) => out.extend([day, lit(" "), ("month", month)]),
                 (true, true) => out.extend([day, lit(" "), ("month", month)]),
                 (true, false) => out.extend([("month", month), lit(" "), day]),
                 _ => out.push(("month", month)),
             }
             if y {
-                out.extend([lit(if d && !british { ", " } else { " " }), year()]);
+                out.push(lit(if d && !british && !calendars::is_named(self.calendar) { ", " } else { " " }));
+                years(&mut out);
             }
         } else {
             // Day and month have two digits in the British order.
             let pad = british && m && d;
             let style = |s: &'static str| if pad { "2-digit" } else { s };
-            let month = ("month", two(p.month as i64, style(self.month)));
-            let day = ("day", two(p.day as i64, style(self.day)));
+            let bis = if related && own.code.1 { "bis" } else { "" };
+            let number = if related { own.code.0 as i64 } else { own.month };
+            let month = ("month", two(number, style(self.month)) + bis);
+            let day = ("day", two(own.day, style(self.day)));
             let mut list = Vec::new();
             if british {
                 list.extend(d.then_some(day));
@@ -1558,12 +1628,17 @@ impl DateFormat {
                 list.extend(m.then_some(month));
                 list.extend(d.then_some(day));
             }
-            list.extend(y.then(year));
             for (i, x) in list.into_iter().enumerate() {
                 if i > 0 {
                     out.push(lit("/"));
                 }
                 out.push(x);
+            }
+            if y {
+                if !out.is_empty() {
+                    out.push(lit("/"));
+                }
+                years(&mut out);
             }
         }
         if !self.weekday.is_empty() {
@@ -1583,7 +1658,17 @@ impl DateFormat {
                 out.insert(0, ("weekday", name.into()));
             }
         }
-        if !self.era.is_empty() {
+        if eras && !usual {
+            let style = match self.era {
+                "" if self.month == "numeric" || self.month == "2-digit" => "narrow",
+                "" => "short",
+                e => e,
+            };
+            let name = calendars::era_name(self.calendar, iso, style);
+            if !name.is_empty() {
+                out.extend([lit(" "), ("era", name)]);
+            }
+        } else if eras {
             let past = p.year <= 0;
             let name = match self.era {
                 "long" => ["Anno Domini", "Before Christ"][past as usize],
@@ -1718,9 +1803,9 @@ impl DateFormat {
     }
 
     fn resolved(&self, vm: &mut Vm) -> Value {
-        let mut f: Vec<(&str, Value)> = vec![("locale", vm.new_str(self.locale.as_str()))];
-        f.push(("calendar", vm.new_str("gregory")));
-        f.push(("numberingSystem", vm.new_str("latn")));
+        let mut f: Vec<(&str, Value)> = vec![("locale", vm.new_str(self.name.as_str()))];
+        f.push(("calendar", vm.new_str(self.calendar.id())));
+        f.push(("numberingSystem", vm.new_str(self.system)));
         f.push(("timeZone", vm.new_str(self.zone.id())));
         if !self.hour.is_empty() || !self.time_style.is_empty() {
             f.push(("hourCycle", vm.new_str(self.cycle)));
@@ -1967,8 +2052,8 @@ fn list_parts(items: Vec<String>, kind: &str, style: &str, locale: &str) -> Text
 }
 
 fn relative(vm: &mut Vm, this: Value, args: &[Value]) -> Res<(Text, Vec<&'static str>)> {
-    let (locale, style, auto) = this!(vm, this, "Intl.RelativeTimeFormat.prototype.format()", Data::Relative { locale, style, auto } => {
-        (locale.clone(), *style, *auto)
+    let (system, style, auto) = this!(vm, this, "Intl.RelativeTimeFormat.prototype.format()", Data::Relative { system, style, auto, .. } => {
+        (*system, *style, *auto)
     });
     let n = vm.to_number(arg(args, 0))?;
     let unit = vm.to_text(arg(args, 1))?;
@@ -2008,7 +2093,7 @@ fn relative(vm: &mut Vm, this: Value, args: &[Value]) -> Res<(Text, Vec<&'static
         }
     }
     let mut f = new_number_format(vm, Value::Undefined, Value::Undefined)?;
-    f.locale = locale;
+    f.system = system;
     let past = n.is_sign_negative();
     let number = f.parts(amount_of(n.abs()));
     let one = plain(&number) == "1";
@@ -2066,11 +2151,11 @@ pub fn install(vm: &mut Vm) {
     vm.method(i, "supportedValuesOf", 1, |vm, _, args| {
         let k = vm.to_text(arg(args, 0))?;
         let mut list: Vec<String> = match k.as_str() {
-            "calendar" => vec!["gregory".into(), "iso8601".into()],
+            "calendar" => CALENDARS.iter().map(|c| c.1.to_string()).collect(),
             "collation" => vec!["default".into()],
             "currency" => CURRENCIES.iter().map(|c| c.0.into()).collect(),
-            "numberingSystem" => vec!["latn".into()],
-            "timeZone" => chrono_tz::TZ_VARIANTS.iter().map(|z| z.name().to_string()).filter(|n| n.contains('/') || n == "UTC").collect(),
+            "numberingSystem" => digits::SYSTEMS.iter().map(|s| s.0.into()).collect(),
+            "timeZone" => super::temporal::zone::intl_names(),
             "unit" => UNITS.iter().map(|u| u.0.into()).collect(),
             _ => return Err(vm.range_error(format!("Invalid key : {k}"))),
         };
@@ -2111,6 +2196,7 @@ pub fn install(vm: &mut Vm) {
     numbers(vm, i);
     dates(vm, i);
     small(vm, i);
+    duration::install(vm, i);
     segmenter(vm, i);
     locale(vm, i);
 }
@@ -2292,15 +2378,15 @@ fn dates(vm: &mut Vm, intl: ObjId) {
     });
     vm.getter(p, "format", |vm, this, _| {
         bound(vm, this, 1, "get Intl.DateTimeFormat.prototype.format", |d| matches!(d, Data::Date(_)), |vm, _, args| {
-            let t = date_arg(vm, arg(args, 0))?;
             let f = vm.captured(0);
-            let s = this!(vm, f, "format", Data::Date(f) => plain(&f.parts(t)));
-            Ok(vm.new_str(s))
+            let f = this!(vm, f, "format", Data::Date(f) => f.clone());
+            let (f, t) = calendars::formattable(vm, &f, arg(args, 0))?;
+            Ok(vm.new_str(plain(&f.parts(t))))
         })
     });
     vm.method(p, "formatToParts", 1, |vm, this, args| {
         let f = this!(vm, this, "Intl.DateTimeFormat.prototype.formatToParts", Data::Date(f) => f.clone());
-        let t = date_arg(vm, arg(args, 0))?;
+        let (f, t) = calendars::formattable(vm, &f, arg(args, 0))?;
         Ok(part_objects(vm, f.parts(t), None))
     });
     fn range(vm: &mut Vm, this: Value, args: &[Value]) -> Res<(Text, Vec<&'static str>)> {
@@ -2308,7 +2394,7 @@ fn dates(vm: &mut Vm, intl: ObjId) {
         if arg(args, 0).is_undefined() || arg(args, 1).is_undefined() {
             return Err(vm.type_error("startDate or endDate cannot be undefined"));
         }
-        let (a, b) = (date_arg(vm, args[0])?, date_arg(vm, args[1])?);
+        let (f, a, b) = calendars::formattable_range(vm, &f, args[0], args[1])?;
         Ok(f.range(a, b))
     }
     vm.method(p, "formatRange", 2, |vm, this, args| {
@@ -2376,10 +2462,12 @@ fn small(vm: &mut Vm, intl: ObjId) {
         let list = locale_list(vm, arg(args, 0))?;
         let o = Options::new(vm, arg(args, 1), true)?;
         o.one_of(vm, "localeMatcher", &["lookup", "best fit"])?;
-        o.text(vm, "numberingSystem")?;
+        let (locale, tag) = choose(&list);
+        let mut kept = String::new();
+        let system = numbering(vm, &o, &tag, &mut kept)?;
         let style = o.one_of(vm, "style", STYLES)?.unwrap_or("long");
         let auto = o.one_of(vm, "numeric", &["always", "auto"])? == Some("auto");
-        make(vm, P::IntlRelativeTimeFormat, Data::Relative { locale: choose(&list).0, style, auto })
+        make(vm, P::IntlRelativeTimeFormat, Data::Relative { name: with_keywords(&locale, &kept), system, style, auto })
     });
     vm.method(p, "format", 2, |vm, this, args| {
         let (t, _) = relative(vm, this, args)?;
@@ -2390,14 +2478,14 @@ fn small(vm: &mut Vm, intl: ObjId) {
         Ok(part_objects(vm, t, Some(("unit", k))))
     });
     vm.method(p, "resolvedOptions", 0, |vm, this, _| {
-        let (l, s, a) = this!(vm, this, "Intl.RelativeTimeFormat.prototype.resolvedOptions()", Data::Relative { locale, style, auto } => {
-            (locale.clone(), *style, *auto)
+        let (l, n, s, a) = this!(vm, this, "Intl.RelativeTimeFormat.prototype.resolvedOptions()", Data::Relative { name, system, style, auto } => {
+            (name.clone(), *system, *style, *auto)
         });
         let f = [
             ("locale", vm.new_str(l)),
             ("style", vm.new_str(s)),
             ("numeric", vm.new_str(if a { "auto" } else { "always" })),
-            ("numberingSystem", vm.new_str("latn")),
+            ("numberingSystem", vm.new_str(n)),
         ];
         Ok(record(vm, &f))
     });

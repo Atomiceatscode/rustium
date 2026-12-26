@@ -38,7 +38,9 @@ intrinsics! {
     FinalizationRegistry, ArrayBuffer, SharedArrayBuffer, DataView, TypedArray,
     Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float16Array,
     Float32Array, Float64Array, BigInt64Array, BigUint64Array, IntlNumberFormat, IntlDateTimeFormat, IntlCollator,
-    IntlPluralRules, IntlListFormat, IntlRelativeTimeFormat, IntlSegmenter, IntlDisplayNames, IntlLocale, Arguments,
+    IntlPluralRules, IntlListFormat, IntlRelativeTimeFormat, IntlSegmenter, IntlDisplayNames, IntlLocale, IntlDurationFormat, Arguments,
+    TemporalInstant, TemporalZonedDateTime, TemporalPlainDateTime, TemporalPlainDate, TemporalPlainTime,
+    TemporalPlainYearMonth, TemporalPlainMonthDay, TemporalDuration,
     // Functions.
     PromiseCtor, ArrayCtor, RegExpCtor, SymbolCtor, ArrayBufferCtor, TypedArrayCtor, Eval, ArrayValues, ArrayIteratorNext,
     GeneratorNext, PromiseThen, PromiseResolve, FunctionHasInstance, ThrowTypeError, RegExpExec, ObjectToString,
