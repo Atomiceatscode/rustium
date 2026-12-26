@@ -729,6 +729,10 @@ fn relative_offset(s: &ComputedStyle, cbw: f32, cbh: Option<f32>) -> (f32, f32) 
     (dx, dy)
 }
 
+/// How much longer than its line text may be. Sizes are cut down to a 64th of
+/// a pixel, and what is as wide as its own text has to fit.
+pub(crate) const SLACK: f32 = 1.0 / 64.0 + 0.0005;
+
 /// Cuts a length to a multiple of 1/64 pixel. Chrome's layout works in these
 /// units, and over a long page the difference adds up to whole pixels.
 pub(crate) fn unit(v: f32) -> f32 {

@@ -405,7 +405,8 @@ impl Layouter<'_> {
     /// Aligns a block that is taken out of the flow where it would have been.
     pub(crate) fn align_static(&self, p: &mut Pending, parent: &ComputedStyle, cw: f32) {
         let s = self.style(p.id);
-        let ways = [align::own(s.justify_self, parent.justify_items), align::own(s.align_self, parent.align_items)];
+        // Only containers of items say how these align downwards.
+        let ways = [align::own(s.justify_self, parent.justify_items), s.align_self];
         let [x, y] = ways.map(align::sided);
         if let Some(to) = x {
             p.x = 0.0;

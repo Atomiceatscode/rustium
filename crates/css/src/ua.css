@@ -1,10 +1,12 @@
 /* User agent stylesheet, from the HTML Standard §15 "Rendering".
    Features the engine lacks (appearance, counters) are omitted. */
 
+@namespace html url(http://www.w3.org/1999/xhtml);
+
 area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp,
 script, style, template, title, source, track { display: none; }
 [hidden]:not([hidden=until-found i]) { display: none; }
-@media (scripting) { noscript { display: none !important; } }
+@media (scripting) { html|noscript { display: none !important; } }
 [hidden=until-found i] { content-visibility: hidden; }
 input[type=hidden i] { display: none !important; }
 

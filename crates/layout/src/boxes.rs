@@ -617,6 +617,9 @@ impl Builder<'_> {
                 Display::Inline | Display::InlineTable | Display::TableCaption => Some(Display::InlineBlock),
                 d if d.is_table_part() => Some(Display::InlineBlock),
                 Display::Table => Some(Display::Block),
+                // What is inside of the others is theirs to arrange.
+                Display::Flex | Display::Grid if !e.is_html("button") => Some(Display::Block),
+                Display::InlineFlex | Display::InlineGrid if !e.is_html("button") => Some(Display::InlineBlock),
                 _ => None,
             };
             if let Some(d) = display {

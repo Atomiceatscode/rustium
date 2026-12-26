@@ -913,7 +913,7 @@ impl Layouter<'_> {
                         // Beside a float there has to be room for a hyphen, too.
                         let w = if s.breakable && !content && band.1 - band.0 < cw { w + s.hyphen } else { w };
                         // More tabs hang along with what already does.
-                        if x + w + room > avail + 0.01 && !(s.tab && w == 0.0 && content) {
+                        if x + w + room > avail + crate::SLACK && !(s.tab && w == 0.0 && content) {
                             if let Some(b) = last_break {
                                 break b;
                             }
@@ -935,7 +935,7 @@ impl Layouter<'_> {
                                 Kind::Text(b, _) if s.spaces > 0 && s.width > 0.0 && s.space == 0.0 => s.spaces as f32 * self.fonts.shape(" ", &self.tree.get(*b).style.text).width,
                                 _ => 0.0,
                             };
-                            if wraps_here && band.1 - band.0 < cw && x + w - ends + room > avail + 0.01 {
+                            if wraps_here && band.1 - band.0 < cw && x + w - ends + room > avail + crate::SLACK {
                                 // Move down past the floats that narrow the line.
                                 if let Some(n) = flow.floats.next_line(flow.y + y) {
                                     y = n - flow.y;
@@ -1128,10 +1128,10 @@ impl Layouter<'_> {
         let lines = |inset: f32| {
             let (mut n, mut x) = (0, indent);
             for (i, (w, space)) in words.iter().enumerate() {
-                if i > 0 && x + w > rooms.get(n)? - inset + 0.01 {
+                if i > 0 && x + w > rooms.get(n)? - inset + crate::SLACK {
                     (n, x) = (n + 1, 0.0);
                 }
-                if x + w > rooms.get(n)? - inset + 0.01 {
+                if x + w > rooms.get(n)? - inset + crate::SLACK {
                     return None;
                 }
                 x += w + space;
