@@ -1,11 +1,14 @@
-"""Draws the chart of docs/conformance.json and writes its table to docs/CONFORMANCE.md.
+"""Keeps the numbers on the project's pages up to date.
 
-Run it from the root of the repository after changing the numbers:
+It draws the chart of docs/conformance.json, writes its table to
+docs/CONFORMANCE.md, and counts the lines of each crate for README.md. Run it
+from the root of the repository after changing the numbers or the code:
 
     python tools/conformance.py
 """
 import json
 import pathlib
+import re
 from html import escape
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -66,3 +69,33 @@ page = ROOT / "docs/CONFORMANCE.md"
 before, rest = page.read_text(encoding="utf-8").split(START)
 after = rest.split(END)[1]
 page.write_text(f"{before}{START}\n{table()}\n{END}{after}", encoding="utf-8", newline="\n")
+
+
+def lines(crate):
+    """Lines of Rust and of JavaScript in a crate, without build output."""
+    files = [f for kind in ("*.rs", "*.js") for f in crate.rglob(kind)]
+    return sum(f.read_bytes().count(b"\n") for f in files)
+
+
+def readme(text):
+    """Puts the current numbers into the text of README.md."""
+    counts = {c.name: lines(c) for c in (ROOT / "crates").iterdir() if c.is_dir()}
+    total = f"about {round(sum(counts.values()), -3):,} lines"
+    text = re.sub(r"about [\d,]+ lines", total, text)
+    row = re.compile(r"^\| \[`(\w+)`\]\(crates/\w+\) \| [\d,]+ \| (.*) \|$", re.M)
+    rows = {m[1]: m[2] for m in row.finditer(text)}
+    if missing := counts.keys() - rows.keys():
+        raise SystemExit(f"README.md does not say what these crates do: {', '.join(sorted(missing))}")
+    order = iter(sorted(counts, key=lambda c: -counts[c]))
+    text = row.sub(lambda _: (lambda c: f"| [`{c}`](crates/{c}) | {round(counts[c], -2):,} | {rows[c]} |")(next(order)), text)
+    rates = {s["source"]: shown(rate(s)) for s in DATA["suites"]}
+    for alt, badge, source in (("test262 language tests", "test262_language", "test262 language/"), ("DOM tests", "WPT_dom", "dom")):
+        text = re.sub(rf'alt="{alt}: [^"]*"', f'alt="{alt}: {rates[source]}"', text)
+        text = re.sub(rf"badge/{badge}-[\d.]+%25", f"badge/{badge}-{rates[source]}25", text)
+    worst = min((s for s in DATA["suites"] if s.get("chart")), key=rate)
+    return re.sub(r"parsing to [\d.]+% for [^.]+\.", f"parsing to {shown(rate(worst))} for {worst['area']}.", text)
+
+
+if __name__ == "__main__":
+    front = ROOT / "README.md"
+    front.write_text(readme(front.read_text(encoding="utf-8")), encoding="utf-8", newline="\n")

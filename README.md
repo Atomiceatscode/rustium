@@ -33,7 +33,7 @@ No Chromium, no WebKit, no Gecko, no V8.
 
 ## About
 
-Rustium aims to do what Chromium does, in Rust, working only from the public web standards. Everything between the bytes from the network and the pixels on the screen is written in this repository: about 107,000 lines so far.
+Rustium aims to do what Chromium does, in Rust, working only from the public web standards. Everything between the bytes from the network and the pixels on the screen is written in this repository: about 234,000 lines so far.
 
 It is a young project. It opens and runs many real websites, and it is measured against the same public test suites as every other browser. It is not a finished browser.
 
@@ -100,7 +100,7 @@ cargo run --release -p rustium-js -- -e "[1, 2, 3].map(x => x ** 2).join()"
 | **Web APIs** | DOM, fetch, XHR, WebSocket, canvas 2D, WebGL, WebGL 2 and WebGPU, WebRTC, WebCodecs, Web Audio, web, shared and service workers, messaging, blobs, storage that outlasts the browser, IndexedDB, observers, streams, compression, `crypto.subtle`, WebAssembly |
 | **Audio and video** | MP4, WebM, Ogg, MP3, AAC, FLAC and WAV files, media source extensions as streaming sites use them, captions, controls; decoded by Media Foundation |
 | **Text** | Shaping, ligatures, both directions of writing, font fallback across scripts, WOFF and WOFF2, every legacy encoding |
-| **Network** | HTTP/1.1, HTTP/2 and HTTP/3, WebTransport, TLS 1.2 and 1.3, brotli and gzip, a cache in memory and on the disk, cookies, CORS |
+| **Network** | HTTP/1.1, HTTP/2 and HTTP/3, WebTransport, TLS 1.2 and 1.3, brotli, gzip and Zstandard, a cache in memory and on the disk, cookies, CORS, mixed content, CORP and COEP checks |
 | **Browser** | Tabs, history, zoom, an address bar that also searches, a dark interface, headless mode |
 
 ### What doesn't work yet
@@ -119,7 +119,7 @@ The [roadmap](docs/ROADMAP.md) says what comes next.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/conformance-dark.svg">
-  <img alt="Bar chart of the share of conformance tests passed in each area. From 100% for URL and HTML parsing to 25.7% for shadow DOM." src="docs/assets/conformance-light.svg">
+  <img alt="Bar chart of the share of conformance tests passed in each area. From 100% for URL and HTML parsing to 25.7% for Shadow DOM." src="docs/assets/conformance-light.svg">
 </picture>
 
 The numbers come from [web-platform-tests](https://github.com/web-platform-tests/wpt), [test262](https://github.com/tc39/test262) and [html5lib-tests](https://github.com/html5lib/html5lib-tests). [All results](docs/CONFORMANCE.md) lists every area and explains what is counted and what is left out. Only some areas include picture comparison tests so far.
@@ -145,16 +145,22 @@ flowchart LR
 
 | Crate | Lines | What it does |
 | --- | ---: | --- |
-| [`js`](crates/js) | 29,400 | Lexer, parser, bytecode compiler, interpreter, garbage collector, standard library |
-| [`engine`](crates/engine) | 26,300 | Pages: loading, scripts, Web APIs, events, forms, animations, workers |
-| [`css`](crates/css) | 10,100 | Parsing, selectors, the cascade, computed values, interpolation |
-| [`layout`](crates/layout) | 7,200 | Boxes, formatting contexts, line breaking, fonts |
-| [`html`](crates/html) | 5,800 | Tokenizer, tree construction, XML |
-| [`paint`](crates/paint) | 4,600 | Rasterizer, compositing, canvas 2D, SVG |
-| [`net`](crates/net) | 1,700 | HTTP, TLS, cookies, WebSocket |
-| [`browser`](crates/browser) | 1,500 | The window, tabs, headless mode |
+| [`engine`](crates/engine) | 85,500 | Pages: loading, scripts, Web APIs, events, forms, animations, workers |
+| [`js`](crates/js) | 45,900 | Lexer, parser, bytecode, interpreter, machine code compiler, garbage collector, standard library, WebAssembly |
+| [`css`](crates/css) | 27,300 | Parsing, selectors, the cascade, computed values, interpolation, typed objects |
+| [`layout`](crates/layout) | 17,000 | Boxes, formatting contexts, line breaking, fonts |
+| [`paint`](crates/paint) | 11,200 | Rasterizer, compositing, canvas 2D, SVG |
+| [`media`](crates/media) | 10,400 | Containers, codecs, cameras, microphones and other devices |
+| [`net`](crates/net) | 9,800 | HTTP/1.1 to HTTP/3, TLS, cookies, caches, WebSocket, WebTransport |
+| [`html`](crates/html) | 6,500 | Tokenizer, tree construction, XML |
+| [`gl`](crates/gl) | 4,800 | WebGL: the shader translator and its state |
+| [`rtc`](crates/rtc) | 4,100 | WebRTC: ICE, DTLS, SCTP, RTP and congestion control |
+| [`browser`](crates/browser) | 3,400 | The window, tabs, headless mode |
+| [`audio`](crates/audio) | 2,300 | The nodes of Web Audio |
+| [`gpu`](crates/gpu) | 1,600 | WebGPU, on top of wgpu |
+| [`dom`](crates/dom) | 1,600 | The node tree |
+| [`gate`](crates/gate) | 1,300 | Messages between the browser and its sandboxed page processes |
 | [`url`](crates/url) | 1,100 | The URL standard |
-| [`dom`](crates/dom) | 900 | The node tree |
 
 [ARCHITECTURE.md](docs/ARCHITECTURE.md) follows a page from its address to the screen.
 
