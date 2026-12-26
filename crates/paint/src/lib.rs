@@ -37,7 +37,8 @@ use rustium_css::style::*;
 use rustium_css::{Color, ComputedStyle, Size, StyleTree};
 use rustium_dom::{Document, NodeId};
 use rustium_layout::{FaceId, FontContext, Fragment, FragmentKind, Replaced, Shape, TextRun};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
 use std::rc::Rc;
 
 /// Identifies a shadow: size, blur and radii as bits.
@@ -67,6 +68,9 @@ pub struct Resources {
     pub unwatched: bool,
     /// The controls of videos, by the name of their pictures.
     pub controls: HashMap<String, Controls>,
+    /// By the name of the picture of an element, where the picture is relative
+    /// to the box of the element.
+    pub shots: HashMap<String, Rect>,
     scaled: HashMap<(usize, u32, u32, bool), Rc<Bitmap>>,
     /// Parts of images, by their pixels.
     parts: HashMap<(usize, [u32; 4]), Rc<Bitmap>>,
@@ -171,6 +175,10 @@ pub struct Scene<'a> {
     pub scale: f32,
     /// Highlighted parts of texts and what they look like, the topmost last.
     pub highlights: HashMap<NodeId, Vec<Highlighted>>,
+    /// Elements that a view transition shows elsewhere.
+    pub hidden: HashSet<NodeId>,
+    /// The elements that were painted in one go, if someone wants to know.
+    pub order: Option<RefCell<Vec<NodeId>>>,
 }
 
 /// What lies under a point.
@@ -308,6 +316,11 @@ struct Painter<'a> {
     backdrops: bool,
     /// The background of the canvas is still to be painted.
     root_waits: bool,
+    /// Boxes that are placed outside of the stacking context that they are
+    /// painted in, by its element.
+    astray: HashMap<NodeId, Vec<Layer<'a>>>,
+    /// The stacking context whose layers are looked for.
+    within: Option<NodeId>,
 }
 
 /// The nested areas of a box that backgrounds refer to.
@@ -387,6 +400,7 @@ struct Plane<'f> {
 }
 
 /// A positioned box waiting for its turn in the painting order.
+#[derive(Clone)]
 struct Layer<'f> {
     f: &'f Fragment,
     x: f32,
@@ -411,6 +425,130 @@ pub fn paint(scene: &Scene, canvas: &mut Canvas, fonts: &mut FontContext, res: &
 pub fn paint_over(scene: &Scene, canvas: &mut Canvas, fonts: &mut FontContext, res: &mut Resources) {
     let bounds = canvas.bounds();
     Painter::new(scene, Target::Canvas(canvas), fonts, res, bounds).run();
+}
+
+/// The stacking context that a box belongs to although it is placed in
+/// something around it.
+fn owner(scene: &Scene, f: &Fragment) -> Option<NodeId> {
+    let fixed = f.style.position == Position::Fixed;
+    if !fixed && f.style.position != Position::Absolute {
+        return None;
+    }
+    let doc = scene.doc;
+    let n = f.node.filter(|&n| doc.element(n).is_some_and(|e| e.state.layer == 0))?;
+    let root = doc.document_element();
+    for a in std::iter::successors(doc.flat_parent(n), |&p| doc.flat_parent(p)) {
+        let Some(s) = scene.styles.get(a).filter(|_| Some(a) != root) else { return None };
+        if s.display == Display::Contents {
+            continue;
+        }
+        if s.holds_fixed() || !fixed && s.is_positioned() {
+            return None;
+        }
+        if is_stacking_context(s) {
+            return Some(a);
+        }
+    }
+    None
+}
+
+/// Finds the boxes that belong to an element but are placed around it.
+fn find_astray<'f>(scene: &Scene, parent: &'f Fragment, (x, y): (f32, f32), window: (f32, f32), node: NodeId, out: &mut Vec<(&'f Fragment, f32, f32)>) {
+    for f in &parent.children {
+        if f.hidden || matches!(f.kind, FragmentKind::Text(_) | FragmentKind::Shape(_)) {
+            continue;
+        }
+        let (fx, fy) = if f.fixed { (window.0 + f.x, window.1 + f.y) } else { (x + f.x, y + f.y) };
+        if is_layer(&f.style) && owner(scene, f) == Some(node) {
+            out.push((f, fx, fy));
+        }
+        let (sx, sy) = f.node.filter(|_| is_scrolled(&f.style)).and_then(|n| scene.scroll.elements.get(&n)).copied().unwrap_or_default();
+        find_astray(scene, f, (fx - sx, fy - sy), window, node, out);
+    }
+}
+
+/// Paints an element with everything in it, as if nothing was around it.
+/// `pieces` are its boxes, `at` is where its corner is among the pixels, and
+/// only what is in `most` matters. Returns the picture and where it is, both
+/// relative to the place of the pieces.
+pub fn capture(scene: &Scene, node: NodeId, pieces: &[(&Fragment, f32, f32)], (dx, dy): (f32, f32), at: (f32, f32), most: &Rect, fonts: &mut FontContext, res: &mut Resources) -> Option<(Bitmap, Rect)> {
+    let mut area: Option<Rect> = None;
+    for (f, x, y) in pieces {
+        let mut r = border_box(f, *x, *y);
+        if !f.style.clips() {
+            ink(f, *x, *y, &mut r);
+        }
+        area = Some(area.map_or(r, |a| Rect { x0: a.x0.min(r.x0), y0: a.y0.min(r.y0), x1: a.x1.max(r.x1), y1: a.y1.max(r.y1) }));
+    }
+    let mut area = area?;
+    let mut astray = Vec::new();
+    let (sx, sy) = scene.scroll.page;
+    find_astray(scene, scene.page, (-dx - sx, -dy - sy), (-dx, -dy), node, &mut astray);
+    for &(f, x, y) in &astray {
+        let mut r = border_box(f, x, y);
+        ink(f, x, y, &mut r);
+        area = Rect { x0: area.x0.min(r.x0), y0: area.y0.min(r.y0), x1: area.x1.max(r.x1), y1: area.y1.max(r.y1) };
+    }
+    let area = area.inset(-100.0, -100.0, -100.0, -100.0);
+    // As much as there would be in the window of what is closest to it.
+    let part = |a: f32, b: f32, from: f32, to: f32| {
+        let long = b - a;
+        let start = a.min(to - long).max(from);
+        (start, to.min(start + long))
+    };
+    let ((x0, x1), (y0, y1)) = (part(most.x0, most.x1, area.x0, area.x1), part(most.y0, most.y1, area.y0, area.y1));
+    let area = Rect { x0, y0, x1, y1 };
+    let k = scene.scale;
+    let m = Matrix::scale(k, k).then(Matrix::translate(at.0, at.1));
+    if area.is_empty() {
+        return None;
+    }
+    let bounds = Bounds::around(&area.map(&m));
+    let mut canvas = Canvas::layer(&bounds);
+    let mut p = Painter::new(scene, Target::Canvas(&mut canvas), fonts, res, bounds);
+    p.root_context.m = m;
+    let cx = p.root_context.clone();
+    p.backdrops = false;
+    if !astray.is_empty() {
+        let l = astray.into_iter().map(|(f, x, y)| Layer { f, x, y, cx: cx.clone(), z: f.style.z_index.unwrap_or(0) }).collect();
+        p.astray.insert(node, l);
+    }
+    for (f, x, y) in pieces {
+        p.paint_group(f, *x, *y, &cx, true);
+    }
+    cut_out(&canvas, k, at)
+}
+
+/// The elements that are painted as a unit, the topmost last.
+pub fn paint_order(mut scene: Scene, fonts: &mut FontContext, res: &mut Resources) -> Vec<NodeId> {
+    scene.order = Some(RefCell::default());
+    hit_test(&scene, -1e5, -1e5, fonts, res);
+    scene.order.map_or(Vec::new(), RefCell::into_inner)
+}
+
+/// What is not transparent on a canvas, and where it is.
+fn cut_out(canvas: &Canvas, k: f32, at: (f32, f32)) -> Option<(Bitmap, Rect)> {
+    let (w, h, b) = (canvas.width as usize, canvas.height as usize, canvas.bounds());
+    let full = |y: &usize| canvas.pixels[y * w..(y + 1) * w].iter().any(|p| p[3] != 0);
+    let (top, bottom) = ((0..h).find(full)?, (0..h).rev().find(full)? + 1);
+    let (mut left, mut right) = (w, 0);
+    for row in canvas.pixels.chunks_exact(w).take(bottom).skip(top) {
+        left = row[..left].iter().position(|p| p[3] != 0).unwrap_or(left);
+        right = row.iter().rposition(|p| p[3] != 0).map_or(right, |r| right.max(r + 1));
+    }
+    let pixels = canvas.pixels.chunks_exact(w).take(bottom).skip(top).flat_map(|r| &r[left..right]).copied().collect();
+    let place = |v: usize, from: i32, at: f32| (v as i32 + from) as f32 / k - at;
+    let r = Rect { x0: place(left, b.x0, at.0), y0: place(top, b.y0, at.1), x1: place(right, b.x0, at.0), y1: place(bottom, b.y0, at.1) };
+    let (w, h) = ((right - left) as u32, (bottom - top) as u32);
+    Some((Bitmap { width: w, height: h, size: (w as f32 / k, h as f32 / k), pixels, vector: None, turned: 1, exact: None }, r))
+}
+
+/// Paints what can be seen of the page for the picture of its root.
+/// `solid` says that nothing can be seen through it.
+pub fn capture_page(scene: &Scene, (w, h): (f32, f32), solid: bool, fonts: &mut FontContext, res: &mut Resources) -> Option<(Bitmap, Rect)> {
+    let mut canvas = Canvas::new((w * scene.scale).round().max(1.0) as i32, (h * scene.scale).round().max(1.0) as i32);
+    if solid { paint(scene, &mut canvas, fonts, res) } else { paint_over(scene, &mut canvas, fonts, res) }
+    cut_out(&canvas, scene.scale, (0.0, 0.0))
 }
 
 /// Finds what is at a position given in CSS pixels relative to the viewport.
@@ -446,7 +584,7 @@ fn paint_foreign(
     let root_context = cx.clone();
     let blends = effects::blends_within(f, scene);
     let mut p =
-        Painter { scene, target, fonts, res, root_context, stencil: false, blends, backdrops: false, root_waits: false };
+        Painter { scene, target, fonts, res, root_context, stencil: false, blends, backdrops: false, root_waits: false, astray: HashMap::new(), within: None };
     p.paint_unit(f, f.x, f.y, &cx, true);
     match p.target {
         Target::Probe(_, _, h) => h.all,
@@ -865,8 +1003,9 @@ impl<'a> Painter<'a> {
         let root = Context { m: Matrix::scale(scene.scale, scene.scale), clip: Clip::new(bounds), lens: None, plane: None };
         let blends = effects::blends_anywhere(scene.page, scene);
         let backdrops = effects::any(scene.page, &|s| !s.backdrop_filters().is_empty());
-        Painter { scene, target, fonts, res, root_context: root, stencil: false, blends, backdrops, root_waits: false }
+        Painter { scene, target, fonts, res, root_context: root, stencil: false, blends, backdrops, root_waits: false, astray: HashMap::new(), within: None }
     }
+
 
     fn run(&mut self) {
         // What blends at the top blends with the page only.
@@ -885,6 +1024,24 @@ impl<'a> Painter<'a> {
     fn paint_page(&mut self) {
         let page = self.scene.page;
         let (sx, sy) = self.scene.scroll.page;
+        if !self.scene.hidden.is_empty() && page.children.first().and_then(|r| r.node).is_some_and(|n| self.scene.hidden.contains(&n)) {
+            // Only what is over the root is left.
+            let cx = self.root_context.clone();
+            let mut units = Vec::new();
+            for f in page.children.iter().chain(page.children.iter().take(1).flat_map(|r| &r.children)) {
+                let over = |n| self.scene.doc.overlay.is_some() && Some(self.scene.doc.root(n)) == self.scene.doc.overlay && !self.scene.hidden.contains(&n);
+                if f.node.is_some_and(over) {
+                    match owner(self.scene, f) {
+                        Some(o) => self.astray.entry(o).or_default().push(Layer { f, x: f.x, y: f.y, cx: cx.clone(), z: f.style.z_index.unwrap_or(0) }),
+                        None => units.push(f),
+                    }
+                }
+            }
+            for f in units {
+                self.paint_unit(f, f.x, f.y, &cx, true);
+            }
+            return;
+        }
         let mut cx = self.root_context.clone();
         // Whole device pixels keep text crisp while scrolling.
         let k = self.scene.scale;
@@ -963,7 +1120,10 @@ impl<'a> Painter<'a> {
 
     /// Paints a box as a unit. `own_layers` is false when positioned
     /// descendants belong to an enclosing stacking context.
-    fn paint_unit(&mut self, f: &Fragment, x: f32, y: f32, cx: &Context, own_layers: bool) {
+    fn paint_unit(&mut self, f: &'a Fragment, x: f32, y: f32, cx: &Context, own_layers: bool) {
+        if let Some(o) = &self.scene.order {
+            o.borrow_mut().extend(f.node);
+        }
         if f.style.preserves_3d() && !cx.lens.as_ref().is_some_and(|l| l.kept) {
             // Everything in the same space is sorted by depth.
             let mut planes = Vec::new();
@@ -978,7 +1138,7 @@ impl<'a> Painter<'a> {
     }
 
     /// A box and those that share its space.
-    fn gather<'f>(&mut self, l: Layer<'f>, out: &mut Vec<Plane<'f>>) {
+    fn gather(&mut self, l: Layer<'a>, out: &mut Vec<Plane<'a>>) {
         let f = l.f;
         let (cx, _, _) = turned(f, l.x, l.y, &l.cx);
         let mut inside = Vec::new();
@@ -1000,7 +1160,7 @@ impl<'a> Painter<'a> {
         }
     }
 
-    fn paint_plane(&mut self, f: &Fragment, x: f32, y: f32, cx: &Context, own_layers: bool) {
+    fn paint_plane(&mut self, f: &'a Fragment, x: f32, y: f32, cx: &Context, own_layers: bool) {
         let (mut cx, projection, hidden) = turned(f, x, y, cx);
         if cx.clip.is_empty() || hidden {
             return;
@@ -1057,7 +1217,7 @@ impl<'a> Painter<'a> {
     }
 
     /// Paints a box with the effects that apply to it as a whole.
-    fn paint_group(&mut self, f: &Fragment, x: f32, y: f32, cx: &Context, own_layers: bool) {
+    fn paint_group(&mut self, f: &'a Fragment, x: f32, y: f32, cx: &Context, own_layers: bool) {
         let s = &f.style;
         let masked = s.mask.has_image();
         let isolated = (is_stacking_context(s) || self.is_foreign(f))
@@ -1200,7 +1360,7 @@ impl<'a> Painter<'a> {
         out
     }
 
-    fn paint_self(&mut self, f: &Fragment, x: f32, y: f32, cx: &Context, own_layers: bool) {
+    fn paint_self(&mut self, f: &'a Fragment, x: f32, y: f32, cx: &Context, own_layers: bool) {
         match &f.kind {
             FragmentKind::Text(t) => self.paint_text(f, t, x, y, cx),
             FragmentKind::Shape(s) => self.paint_shape(f, *s, x, y, cx),
@@ -1255,14 +1415,19 @@ impl<'a> Painter<'a> {
     }
 
     /// Paints the children of a box in the order of CSS 2 Appendix E.
-    fn paint_contents(&mut self, f: &Fragment, x: f32, y: f32, cx: &Context, own_layers: bool) {
-        if f.children.is_empty() {
+    fn paint_contents(&mut self, f: &'a Fragment, x: f32, y: f32, cx: &Context, own_layers: bool) {
+        if f.children.is_empty() && !f.node.is_some_and(|n| self.astray.contains_key(&n)) {
             return;
         }
         let (cx, x, y) = self.inner_context(f, x, y, cx);
         let mut layers = Vec::new();
         if own_layers {
+            let before = std::mem::replace(&mut self.within, f.node);
             self.collect_layers(f, x, y, &cx, &mut layers);
+            self.within = before;
+            if !self.astray.is_empty() {
+                layers.extend(f.node.and_then(|n| self.astray.remove(&n)).unwrap_or_default());
+            }
             layers.sort_by_key(|l| (l.z, l.f.order));
             // Boxes in the same space were gathered before.
             layers.retain(|l| !l.cx.lens.as_ref().is_some_and(|l| l.kept));
@@ -1279,9 +1444,12 @@ impl<'a> Painter<'a> {
         }
     }
 
-    fn collect_layers<'f>(&mut self, parent: &'f Fragment, x: f32, y: f32, cx: &Context, out: &mut Vec<Layer<'f>>) {
+    fn collect_layers(&mut self, parent: &'a Fragment, x: f32, y: f32, cx: &Context, out: &mut Vec<Layer<'a>>) {
         for f in &parent.children {
             if f.hidden || matches!(f.kind, FragmentKind::Text(_) | FragmentKind::Shape(_)) {
+                continue;
+            }
+            if !self.scene.hidden.is_empty() && f.node.is_some_and(|n| self.scene.hidden.contains(&n)) {
                 continue;
             }
             let (mut fx, mut fy) = (x + f.x, y + f.y);
@@ -1305,6 +1473,10 @@ impl<'a> Painter<'a> {
                 let up = |n: &NodeId| self.scene.doc.flat_parent(*n);
                 let parent = f.node.map(|n| std::iter::successors(up(&n), up).find(|n| !boxless(n)));
                 own.lens = own.lens.filter(|l| f.node.is_none() || f.node == l.owner || parent == Some(l.owner));
+                if let Some(o) = owner(self.scene, f).filter(|&o| !on_top && self.within != Some(o)) {
+                    self.astray.entry(o).or_default().push(Layer { f, x: fx, y: fy, cx: own, z });
+                    continue;
+                }
                 let spatial = own.lens.as_ref().is_some_and(|l| l.kept);
                 out.push(Layer { f, x: fx, y: fy, cx: own, z });
                 if spatial || on_top || is_stacking_context(s) {
@@ -1332,7 +1504,7 @@ impl<'a> Painter<'a> {
         r
     }
 
-    fn paint_blocks(&mut self, parent: &Fragment, x: f32, y: f32, cx: &Context) {
+    fn paint_blocks(&mut self, parent: &'a Fragment, x: f32, y: f32, cx: &Context) {
         for f in &parent.children {
             if is_layer(&f.style) || f.style.is_floating() || is_inline_level(f) {
                 continue;
@@ -1346,7 +1518,7 @@ impl<'a> Painter<'a> {
         }
     }
 
-    fn paint_floats(&mut self, parent: &Fragment, x: f32, y: f32, cx: &Context) {
+    fn paint_floats(&mut self, parent: &'a Fragment, x: f32, y: f32, cx: &Context) {
         for f in &parent.children {
             if is_layer(&f.style) {
                 continue;
@@ -1361,7 +1533,7 @@ impl<'a> Painter<'a> {
         }
     }
 
-    fn paint_inline(&mut self, parent: &Fragment, x: f32, y: f32, cx: &Context) {
+    fn paint_inline(&mut self, parent: &'a Fragment, x: f32, y: f32, cx: &Context) {
         for f in &parent.children {
             if f.hidden {
                 continue;
@@ -1736,8 +1908,13 @@ impl<'a> Painter<'a> {
     }
 
     /// A painter for the same scene that draws somewhere else.
-    fn nested<'b>(&'b mut self, canvas: &'b mut Canvas) -> Painter<'b> {
+    fn nested<'b>(&'b mut self, canvas: &'b mut Canvas) -> Painter<'b>
+    where
+        'a: 'b,
+    {
         Painter {
+            astray: self.astray.clone(),
+            within: None,
             scene: self.scene,
             target: Target::Canvas(canvas),
             fonts: self.fonts,
@@ -2251,7 +2428,7 @@ impl<'a> Painter<'a> {
         match kind {
             Replaced::Image { url, .. } => {
                 let Some(b) = self.res.shown(url, is_plain(s)) else { return };
-                let dest = object_rect(s, &content, b.natural());
+                let dest = view_rect(s, &content, b.natural());
                 self.res.dark = s.text.dark;
                 let paint = self.image_paint(&b, &dest, (false, false), is_crisp(s), &cx);
                 let area = dest.intersect(&room);
@@ -2276,7 +2453,15 @@ impl<'a> Painter<'a> {
                 let bar = self.res.controls.get(&**key).copied();
                 let Some(b) = found else { return self.paint_controls(bar, &content, &cx) };
                 // A document fills its frame.
-                let dest = if matches!(kind, Replaced::Frame { .. }) { content } else { object_rect(s, &content, b.natural()) };
+                let mut dest = if matches!(kind, Replaced::Frame { .. }) { content } else { view_rect(s, &content, b.natural()) };
+                if let (Replaced::Canvas { key, size: (w, h) }, false) = (kind, self.res.shots.is_empty()) {
+                    if let Some(r) = self.res.shots.get(&**key).copied().filter(|_| *w > 0.0 && *h > 0.0) {
+                        // Shadows and other things are outside of the box.
+                        let d = view_rect(s, &content, (Some(*w), Some(*h), Some(w / h)));
+                        let (kx, ky) = (d.w() / w, d.h() / h);
+                        dest = Rect { x0: d.x0 + r.x0 * kx, y0: d.y0 + r.y0 * ky, x1: d.x0 + r.x1 * kx, y1: d.y0 + r.y1 * ky };
+                    }
+                }
                 let k = cx.m.then(Matrix::translate(dest.x0, dest.y0)).then(Matrix::scale(dest.w(), dest.h()));
                 let area = dest.intersect(&room);
                 // The contents change all the time, so nothing is cached.
@@ -2748,6 +2933,18 @@ fn object_rect(s: &ComputedStyle, r: &Rect, natural: (Option<f32>, Option<f32>, 
     };
     let (x, y) = rustium_css::properties::object_position(s);
     Rect::new(r.x0 + x.resolve(r.w() - w), r.y0 + y.resolve(r.h() - h), w, h)
+}
+
+/// Where all of an image is, of which only a part may be wanted.
+fn view_rect(s: &ComputedStyle, r: &Rect, natural: (Option<f32>, Option<f32>, Option<f32>)) -> Rect {
+    let size = match natural {
+        (Some(w), Some(h), _) => Some((w, h)),
+        _ => None,
+    };
+    let Some((size, [x, y, w, h])) = size.and_then(|z| Some((z, s.view_box(z)?))) else { return object_rect(s, r, natural) };
+    let part = object_rect(s, r, (Some(w), Some(h), Some(w / h)));
+    let (kx, ky) = (part.w() / w, part.h() / h);
+    Rect::new(part.x0 - x * kx, part.y0 - y * ky, size.0 * kx, size.1 * ky)
 }
 
 /// The area that an image of a background covers within a border box, or

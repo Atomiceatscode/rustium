@@ -301,13 +301,14 @@ function readKeyframes(input) {
   for (const k of out) k.easing = easing(k.easing);
   return out.map((k) => [k.offset, k.at, k.easing, k.composite, ...k.props.flat()]);
 }
-const PSEUDO = /^::?(before|after)$|^::(marker|checkmark|picker-icon|placeholder|file-selector-button|backdrop|scroll-marker(-group)?|scroll-button\((up|down|left|right|(block|inline)-(start|end))\)|first-line|first-letter|selection|view-transition(-\w+\(.*\))?|highlight\(.*\))$/i;
+const PSEUDO = /^::?(before|after)$|^::(marker|checkmark|picker-icon|placeholder|file-selector-button|backdrop|scroll-marker(-group)?|scroll-button\((up|down|left|right|(block|inline)-(start|end))\)|first-line|first-letter|selection|view-transition(-[\w-]+\(.*\))?|highlight\(.*\))$/i;
 function pseudoOf(v) {
   if (v === null || v === undefined) return null;
   v = `${v}`;
   if (!PSEUDO.test(v)) throw error('SyntaxError', `'${v}' is not a valid pseudo-element.`);
-  return v.toLowerCase().replace(/^:(?!:)/, '::');
+  return (/^::view-transition-/i.test(v) ? v : v.toLowerCase()).replace(/^:(?!:)/, '::');
 }
+register('transitionStep', () => lazily(9).step());
 
 class AnimationEffect {
   #i;

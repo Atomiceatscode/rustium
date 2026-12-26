@@ -979,7 +979,10 @@ impl Motion {
                 .iter()
                 .filter(|n| !has(n))
                 .filter_map(|n| {
-                    let v = rustium_css::cssom::computed(&base, n, None, &|| "none".into());
+                    let v = rustium_css::cssom::computed(&base, n, None, &|| {
+                        let r = rustium_paint::Rect::new(0.0, 0.0, 0.0, 0.0);
+                        if base.is_transformed() { rustium_paint::transform_space(&base, r).text() } else { "none".into() }
+                    });
                     declaration(n, &v)
                 })
                 .collect();
@@ -1490,5 +1493,9 @@ pub(crate) fn spread(offsets: &[Option<f64>]) -> Vec<f64> {
 pub(crate) fn declaration(name: &str, value: &str) -> Option<Declaration> {
     let t = rustium_css::tokenizer::tokenize(value);
     let t = rustium_css::parser::trim(&t);
+    if name.starts_with("page-break-") || name.starts_with("-webkit-column-break-") {
+        // These have their own words.
+        return rustium_css::raw::take_apart(Declaration { name: name.into(), value: t.into(), important: false }).pop();
+    }
     rustium_css::cssom::accepts(name, t).then(|| Declaration { name: name.into(), value: t.into(), important: false })
 }

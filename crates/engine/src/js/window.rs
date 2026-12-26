@@ -111,10 +111,12 @@ pub(crate) fn next_wake(core: &Core) -> Option<Instant> {
         return Some(Instant::now());
     }
     let refits = core.refitted && !core.choosing.is_empty();
-    let frame = (refits || !t.frames.is_empty() || (t.watching && t.seen != core.generation)).then_some(t.last_frame + FRAME);
+    let holds = core.transition.holds();
+    let frame = !holds && (core.transition.on || refits || !t.frames.is_empty() || (t.watching && t.seen != core.generation));
+    let frame = frame.then_some(t.last_frame + FRAME);
     let glide = core.is_moving().then_some(core.motion.now + FRAME);
     let vitals = super::vitals::wake(core).map(|w| w.max(t.last_frame + FRAME));
-    let frame = [frame, glide, vitals, super::motion::wake(core)].into_iter().flatten().reduce(f64::min);
+    let frame = [frame, glide, vitals, super::motion::wake(core).filter(|_| !holds)].into_iter().flatten().reduce(f64::min);
     let timer = t.list.iter().map(|t| t.due).reduce(f64::min);
     let due = match (frame, timer) {
         (Some(a), Some(b)) => a.min(b),
@@ -185,12 +187,13 @@ pub(super) fn tick_until(vm: &mut Vm, end: Option<Instant>) {
         }
     }
     let time = now(vm);
-    if time - core(vm).motion.now >= FRAME - 1.0 {
+    let holds = core(vm).transition.holds();
+    if time - core(vm).motion.now >= FRAME - 1.0 && !holds {
         super::motion::frame(vm, time);
         core(vm).step_glides(time);
         end_glides(vm);
     }
-    if time - js(vm).timers.last_frame >= FRAME - 1.0 {
+    if time - js(vm).timers.last_frame >= FRAME - 1.0 && !holds {
         crate::interact::autofocus(vm);
         core(vm).step_animations(time);
         super::vitals::timed_frame(vm, |vm| frame(vm, time));
@@ -340,10 +343,13 @@ pub(crate) fn later(vm: &mut Vm, n: NodeId, skipped: bool) {
 }
 
 /// Animation frame callbacks, then observers of the layout.
-fn frame(vm: &mut Vm, time: f64) {
-    let reveals = !core(vm).revealed;
+pub(super) fn frame(vm: &mut Vm, time: f64) {
+    // Not before there is something to see.
+    let started = |c: &Core| c.js.scripts.readiness() != "loading" || c.doc.document_element().is_some_and(|h| c.doc.children(h).iter().any(|&k| c.doc.is_html(k, "body")));
+    let reveals = !core(vm).revealed && started(core(vm));
     let t = &mut js(vm).timers;
     let is_idle = t.frames.is_empty() && !t.watching && !reveals;
+    let is_idle = is_idle && !core(vm).transition.on;
     if is_idle && core(vm).placed.is_empty() && !core(vm).has_skipping() && !core(vm).refitted && core(vm).choosing.is_empty() && core(vm).holders.is_empty() {
         return;
     }
@@ -361,8 +367,11 @@ fn frame(vm: &mut Vm, time: f64) {
     }
     if reveals && core(vm).pending_sheets == 0 {
         core(vm).revealed = true;
-        if super::is_listened(vm, "pagereveal") {
-            super::frames::told(vm, "revealed", &[]);
+        let types = core(vm).uncover();
+        if types.is_some() || super::is_listened(vm, "pagereveal") {
+            let types = types.map_or(Value::Null, |t| strings(vm, t));
+            vm.keep(types);
+            super::frames::told(vm, "revealed", &[types]);
             checkpoint(vm);
         }
     }
@@ -401,6 +410,12 @@ fn frame(vm: &mut Vm, time: f64) {
     core(vm).auto_sizes_react();
     super::holders::step(vm);
     settle(vm);
+    if core(vm).transition.on {
+        if let Err(e) = hosted(vm, "transitionStep", &[]) {
+            report(vm, e);
+        }
+        checkpoint(vm);
+    }
 }
 
 fn add_timer(vm: &mut Vm, args: &[Value], repeat: bool) -> Res {

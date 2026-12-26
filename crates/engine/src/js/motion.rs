@@ -42,6 +42,26 @@ fn pseudo(s: &str) -> Option<PseudoElement> {
     }
 }
 
+/// The part of a view transition that text stands for.
+pub(super) fn transition_part(s: &str) -> Option<(usize, Option<Rc<str>>)> {
+    if !s.trim_start().get(..17).is_some_and(|p| p.eq_ignore_ascii_case("::view-transition")) {
+        return None;
+    }
+    rustium_css::selector::transition_part(&tokenize(s))
+}
+/// The target that an element and the name of a pseudo-element make.
+fn target_of(core: &mut Core, n: NodeId, p: &str) -> Option<Target> {
+    match transition_part(p) {
+        Some((kind, name)) if core.doc.document_element() == Some(n) => core.transition_node(kind, name.as_deref(), false).map(|n| (n, None)),
+        Some(_) => None,
+        None => Some((n, pseudo(p))),
+    }
+}
+/// The other way around.
+fn target_name(core: &Core, t: Target) -> (NodeId, String) {
+    core.transition_name(t.0).unwrap_or_else(|| (t.0, pseudo_name(t.1).to_string()))
+}
+
 fn opt(v: Option<f64>) -> Value {
     v.map_or(Value::Null, Value::Num)
 }
@@ -206,13 +226,14 @@ fn anim(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
         "pending" => Value::Bool(m.anims[&id].pending.is_some()),
         "target" => {
             let n = m.effects[&id].target;
-            let e = n.map_or(Value::Null, |t| wrap(vm, t.0));
-            let p = vm.new_str(pseudo_name(n.and_then(|t| t.1)));
+            let n = n.map(|t| target_name(core(vm), t));
+            let e = n.as_ref().map_or(Value::Null, |t| wrap(vm, t.0));
+            let p = vm.new_str(n.map_or(String::new(), |t| t.1));
             return Ok(list(vm, vec![e, p]));
         }
         "setTarget" => {
             let p = text(vm, args, 3)?;
-            let t: Option<Target> = as_node(vm, x).map(|n| (n, pseudo(&p)));
+            let t: Option<Target> = as_node(vm, x).and_then(|n| target_of(core(vm), n, &p));
             core(vm).motion.retarget(id, t);
             Value::Undefined
         }
@@ -301,19 +322,26 @@ fn anim(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
         "of" | "all" => {
             let n = as_node(vm, arg(args, 3));
             let deep = vm.truthy(x);
-            let only = pseudo(&match arg(args, 4) {
+            let name = match arg(args, 4) {
                 v if v.is_nullish() => String::new(),
                 _ => text(vm, args, 4)?,
-            });
+            };
+            let mut only = pseudo(&name);
             let core = core(vm);
-            let Some(n) = n else { return Ok(list(vm, Vec::new())) };
+            let Some(mut n) = n else { return Ok(list(vm, Vec::new())) };
+            if transition_part(&name).is_some() {
+                let Some(t) = target_of(core, n, &name) else { return Ok(list(vm, Vec::new())) };
+                (n, only) = t;
+            }
+            let html = core.doc.document_element().filter(|_| core.doc.overlay.is_some());
             let mut l: Vec<Target> = core
                 .motion
                 .targets()
                 .copied()
                 .filter(|t| core.doc.element(t.0).is_some())
                 .filter(|t| {
-                    let inside = || std::iter::successors(Some(t.0), |&p| core.doc.parent(p)).any(|p| p == n);
+                    let from = html.filter(|_| Some(core.doc.root(t.0)) == core.doc.overlay).unwrap_or(t.0);
+                    let inside = || std::iter::successors(Some(from), |&p| core.doc.parent(p)).any(|p| p == n);
                     match only {
                         Some(_) if !deep => t.0 == n && t.1 == only,
                         _ if deep => inside(),
@@ -328,7 +356,9 @@ fn anim(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
                 Some(PseudoElement::Before) => 2,
                 _ => 3,
             };
-            l.sort_by_key(|t| (order.get(&t.0).copied().unwrap_or(0), part(t.1)));
+            // Those of a view transition come right after their element.
+            let over = |n: NodeId| if html.is_some() && Some(core.doc.root(n)) == core.doc.overlay { n.0 as usize + 1 } else { 0 };
+            l.sort_by_key(|t| (order.get(&t.0).or_else(|| order.get(&html?)).copied().unwrap_or(0), over(t.0), part(t.1)));
             let m = &core.motion;
             let mut ids: Vec<(u8, usize, usize, u32)> = Vec::new();
             for (i, t) in l.iter().enumerate() {
@@ -341,6 +371,50 @@ fn anim(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
             ids.sort();
             let ids = ids.into_iter().map(|i| Value::Num(i.3 as f64)).collect();
             return Ok(list(vm, ids));
+        }
+        // View transitions.
+        "moves" => Value::Bool(core(vm).transition.on),
+        "moveOn" => {
+            core(vm).transition.on = true;
+            Value::Undefined
+        }
+        "moveStart" | "moveTypes" => {
+            let mut l = Vec::new();
+            for v in items(vm, x)? {
+                l.push(Rc::from(&*vm.text(v).to_string()));
+            }
+            let solid = super::frames::is_outermost(vm);
+            let core = core(vm);
+            core.transition.solid = solid;
+            core.transition.on |= op == "moveStart";
+            core.doc.moving = Some(l);
+            core.mark(crate::core::Dirty::Style);
+            Value::Undefined
+        }
+        "moveHold" | "moveShow" => {
+            let r = if op == "moveHold" { core(vm).hold_page() } else { core(vm).show_transition() };
+            return nullable_string(vm, r.err().map(str::to_string));
+        }
+        "moveFrame" => {
+            let now = m.now;
+            super::window::frame(vm, now);
+            Value::Undefined
+        }
+        "moveRelease" => {
+            core(vm).let_page_go();
+            Value::Undefined
+        }
+        // Whether something still moves, or what is wrong.
+        "moveStep" => match core(vm).follow_transition() {
+            Ok(()) => Value::Bool(core(vm).is_transition_moving()),
+            Err(e) => vm.new_str(e),
+        },
+        "moveEnd" => {
+            let core = core(vm);
+            core.end_transition();
+            core.doc.moving = None;
+            core.mark(crate::core::Dirty::Style);
+            Value::Undefined
         }
         // What has happened since the last time.
         "notes" => return notes(vm),
@@ -474,9 +548,10 @@ pub(crate) fn tell(vm: &mut Vm) {
     let events: Vec<MotionEvent> = std::mem::take(&mut core(vm).motion.events);
     let mut out = Vec::new();
     for e in events {
-        let n = wrap(vm, e.target.0);
+        let (n, p) = target_name(core(vm), e.target);
+        let n = wrap(vm, n);
         vm.keep(n);
-        let [kind, name, p] = [e.kind, &e.name, pseudo_name(e.target.1)].map(|s| vm.new_str(s));
+        let [kind, name, p] = [e.kind, &e.name, &p].map(|s| vm.new_str(s));
         [kind, name, p].into_iter().for_each(|v| vm.keep(v));
         out.extend([n, Value::Bool(e.transition), kind, name, Value::Num(e.elapsed), p]);
     }

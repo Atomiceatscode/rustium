@@ -125,11 +125,8 @@ fill(Document, {
     return isPage(this) && editPart().command(command, value);
   },
   hasStorageAccess() { return Promise.resolve(true); }, requestStorageAccess() { return Promise.resolve(); },
-  startViewTransition(f) {
-    const update = new Promise((ok, no) => queueMicrotask(async () => { try { ok(await (callable(f) ? f : f?.update)?.()); } catch (e) { no(e); } }));
-    const done = update.then(() => {});
-    return { updateCallbackDone: update, ready: done, finished: done, skipTransition() {} };
-  },
+  startViewTransition(callbackOptions = {}) { if (!(this instanceof Document)) throw new TypeError('Illegal invocation'); return lazily(9).start(this, "Failed to execute 'startViewTransition' on 'Document'", callbackOptions); },
+  get activeViewTransition() { return isPage(this) && N.anim('moves') ? lazily(9).active : null; },
   evaluate(expression, context, resolver, type = 0, result = null) { return evaluateXPath(`${expression}`, context ?? this, resolver, type); },
   createExpression(expression, resolver) { return { evaluate: (context, type = 0) => evaluateXPath(`${expression}`, context, resolver, type) }; },
   createNSResolver(n) { return n; },

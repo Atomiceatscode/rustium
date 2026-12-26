@@ -105,6 +105,10 @@ pub enum Simple {
     /// The argument of `::slotted()`.
     Slotted(Rc<[Selector]>),
     Part(Rc<[Rc<str>]>),
+    /// A part of a view transition: which of [`TRANSITIONS`], its name and classes.
+    Transition(usize, Option<Rc<str>>, Rc<[Rc<str>]>),
+    /// The document element during a view transition, maybe only one of some types.
+    Moving(Option<Rc<[Rc<str>]>>),
     /// A cue of a video, or something inside of one ([`CUE`]).
     Cue(Option<Rc<[Selector]>>),
     /// What a `<select>` looks like: bits of [`rustium_dom::Element::look`].
@@ -497,9 +501,31 @@ pub const CUE_ROOT: &str = "x-rustium-cue";
 /// The `part` of what `::picker(select)` stands for.
 pub const PICKER: &str = "-rustium-picker";
 
+/// The `part` of what is made for a view transition, whose `kind` says which
+/// of [`TRANSITIONS`] it is.
+pub const TRANSITION: &str = "-rustium-transition";
+pub const TRANSITIONS: [&str; 6] = [
+    "view-transition", "view-transition-group", "view-transition-image-pair", "view-transition-old", "view-transition-new",
+    "view-transition-group-children",
+];
+
+/// What is between the classes that an element of a transition has.
+pub const TRANSITION_GAP: char = '\u{1}';
+
+/// What a selector for a part of a view transition asks for: the kind, the
+/// name if it is not `*`, and classes.
+pub fn transition_part(t: &[Token]) -> Option<(usize, Option<Rc<str>>)> {
+    let l = parse_list(t, None)?;
+    let [s] = &l[..] else { return None };
+    match s.subject() {
+        [Simple::Transition(k, name, classes)] if s.compounds.len() == 2 && s.compounds[1].0.is_empty() && classes.is_empty() && (*k == 0 || name.is_some()) => Some((*k, name.clone())),
+        _ => None,
+    }
+}
+
 /// Pseudo-elements that exist but that no page can see here.
 const UNSEEN: &[&str] = &[
-    "spelling-error", "grammar-error", "details-content", "view-transition",
+    "spelling-error", "grammar-error", "details-content",
     "search-text",
 ];
 
@@ -595,11 +621,11 @@ impl<'a> Parser<'a> {
             let mut simples = self.compound(&mut pseudo, &mut spec)?;
             // What a pseudo-element selects is related to the rest like
             // another element.
-            let special = simples.iter().position(|s| matches!(s, Simple::Slotted(_) | Simple::Part(_) | Simple::Cue(_)));
+            let special = simples.iter().position(|s| matches!(s, Simple::Slotted(_) | Simple::Part(_) | Simple::Transition(..) | Simple::Cue(_)));
             if let Some(i) = special {
                 let after = simples.split_off(i);
                 compounds.push((simples, comb));
-                let link = if matches!(after[0], Simple::Part(_) | Simple::Cue(_)) { Combinator::Part } else { Combinator::Slot };
+                let link = if matches!(after[0], Simple::Part(_) | Simple::Transition(..) | Simple::Cue(_)) { Combinator::Part } else { Combinator::Slot };
                 compounds.push((after, link));
             } else {
                 compounds.push((simples, comb));
@@ -869,12 +895,13 @@ impl<'a> Parser<'a> {
     fn pseudo_element(&mut self, name: &str, out: &mut Vec<Simple>, pseudo: &mut Option<PseudoElement>, spec: &mut u32) -> Option<()> {
         let was = self.env.stage;
         if name == "cue" {
-            if was != Stage::Element {
+            if !matches!(was, Stage::Element | Stage::Part) {
                 return None;
             }
             self.env.stage = Stage::Pseudo;
             *spec += 1;
-            out.push(Simple::Cue(None));
+            // No part is a video.
+            out.push(if was == Stage::Part { Simple::Never } else { Simple::Cue(None) });
             self.put_name("::", name);
             return Some(());
         }
@@ -898,9 +925,16 @@ impl<'a> Parser<'a> {
             "-webkit-scrollbar-thumb" => Some(PseudoElement::ScrollbarThumb),
             "-webkit-scrollbar-track" => Some(PseudoElement::ScrollbarTrack),
             n if n.starts_with("-webkit-") || UNSEEN.contains(&n) => None,
+            "view-transition" if matches!(was, Stage::Element | Stage::Part) => {
+                self.env.stage = Stage::Transition;
+                *spec += 1;
+                out.push(if was == Stage::Part { Simple::Never } else { Simple::Transition(0, None, Rc::from([])) });
+                self.put_name("::", name);
+                return Some(());
+            }
             _ => return None,
         };
-        self.env.stage = if name.starts_with("-webkit-scrollbar") { Stage::Scrollbar } else if name == "view-transition" { Stage::Transition } else if name.starts_with("scroll-marker") { Stage::ScrollMarker } else { Stage::Pseudo };
+        self.env.stage = if name.starts_with("-webkit-scrollbar") { Stage::Scrollbar } else if name.starts_with("scroll-marker") { Stage::ScrollMarker } else { Stage::Pseudo };
         *spec += 1;
         match (was, element) {
             (Stage::Element | Stage::Part | Stage::Slotted, Some(e)) => *pseudo = Some(e),
@@ -1046,8 +1080,8 @@ impl<'a> Parser<'a> {
             "past" => Simple::State(PAST),
             "future" => Simple::State(FUTURE),
             "fullscreen" | "-webkit-full-screen" => Simple::Layer(3),
-            "visited" | "autofill" | "-webkit-autofill" | "picture-in-picture" | "active-view-transition"
-            | "volume-locked" => Simple::Never,
+            "active-view-transition" => Simple::Moving(None),
+            "visited" | "autofill" | "-webkit-autofill" | "picture-in-picture" | "volume-locked" => Simple::Never,
             "target-current" => Simple::Carousel(carousel::CURRENT, true),
             "target-before" => Simple::Carousel(carousel::BEFORE, true),
             "target-after" => Simple::Carousel(carousel::AFTER, true),
@@ -1059,7 +1093,9 @@ impl<'a> Parser<'a> {
 
     /// `::name(…)`, without what closes it.
     fn element_function(&mut self, name: &str, args: &'a [Token], out: &mut Vec<Simple>, pseudo: &mut Option<PseudoElement>, spec: &mut u32) -> Option<()> {
-        if self.env.stage != Stage::Element && !(name == "highlight" && matches!(self.env.stage, Stage::Part | Stage::Slotted)) && !(name == "scroll-button" && self.env.stage == Stage::Slotted) {
+        let was = self.env.stage;
+        let parted = was == Stage::Part && name.starts_with("view-transition-");
+        if was != Stage::Element && !parted && !(name == "highlight" && matches!(self.env.stage, Stage::Part | Stage::Slotted)) && !(name == "scroll-button" && self.env.stage == Stage::Slotted) {
             return None;
         }
         *spec += 1;
@@ -1106,18 +1142,28 @@ impl<'a> Parser<'a> {
                 // A name or `*`, and then classes, without spaces.
                 let args = trim(args);
                 let named = !matches!(args.first(), Some(Token::Delim('.')));
+                let mut wanted = None;
                 match args.first()? {
-                    Token::Ident(k) if !crate::cssom::is_wide(&args[..1]) && !k.eq_ignore_ascii_case("default") => self.put_name("", k),
+                    Token::Ident(k) if !crate::cssom::is_wide(&args[..1]) && !k.eq_ignore_ascii_case("default") => {
+                        wanted = Some(k.clone());
+                        self.put_name("", k);
+                    }
                     Token::Delim('*') => self.put("*"),
                     Token::Delim('.') => {}
                     _ => return None,
                 }
+                let mut classes = Vec::new();
                 for c in args[named as usize..].chunks(2) {
                     let [Token::Delim('.'), Token::Ident(k)] = c else { return None };
                     self.put_name(".", k);
+                    classes.push(k.clone());
                 }
                 self.env.stage = Stage::TransitionPart;
-                out.push(Simple::Never);
+                if wanted.is_none() && classes.is_empty() {
+                    *spec -= 1;
+                }
+                let kind = TRANSITIONS.iter().position(|t| *t == name)?;
+                out.push(if parted { Simple::Never } else { Simple::Transition(kind, wanted, classes.into()) });
             }
             "cue" => {
                 let l = self.one(args)?;
@@ -1255,7 +1301,21 @@ impl<'a> Parser<'a> {
                 }
                 out.push(Simple::Heading(Some(all.into())));
             }
-            "dir" | "state" | "active-view-transition-type" => {
+            "active-view-transition-type" => {
+                *spec += pack(0, 1, 0);
+                let mut all: Vec<Rc<str>> = Vec::new();
+                for part in split_commas(args) {
+                    let [Token::Ident(w)] = trim(part) else { return None };
+                    self.put(if all.is_empty() { "" } else { ", " });
+                    self.put_name("", w);
+                    // No transition can have one of these.
+                    if !w.eq_ignore_ascii_case("none") && !w.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("-ua-")) {
+                        all.push(w.clone());
+                    }
+                }
+                out.push(Simple::Moving(Some(all.into())));
+            }
+            "dir" | "state" => {
                 *spec += pack(0, 1, 0);
                 let [Token::Ident(w)] = trim(args) else { return None };
                 let lower = w.to_ascii_lowercase();
@@ -1668,6 +1728,15 @@ fn matches_simple(s: &Simple, doc: &Document, n: NodeId, e: &Element, ctx: &Matc
         Simple::Part(names) => {
             let own = e.attr("part").unwrap_or("");
             names.iter().all(|p| own.split_ascii_whitespace().any(|o| o == &**p))
+        }
+        Simple::Transition(kind, name, classes) => {
+            e.attr("part") == Some(TRANSITION)
+                && e.attr("kind") == Some(TRANSITIONS[*kind])
+                && name.as_ref().is_none_or(|w| e.attr("name") == Some(w))
+                && classes.iter().all(|c| e.attr("classes").is_some_and(|l| l.split(TRANSITION_GAP).any(|o| o == &**c)))
+        }
+        Simple::Moving(kinds) => {
+            doc.document_element() == Some(n) && doc.moving.as_ref().is_some_and(|m| kinds.as_ref().is_none_or(|k| k.iter().any(|k| m.contains(k))))
         }
         Simple::Defined => {
             e.ns != Namespace::Html || !(e.name.contains('-') && !is_reserved(&e.name) || e.is.is_some()) || ctx.upgraded.contains(&n)

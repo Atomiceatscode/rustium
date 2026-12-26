@@ -392,6 +392,8 @@ pub struct Core {
     pub(crate) frames: crate::js::Frames,
     /// The document node and its mode while another realm is current.
     pub(crate) view: (NodeId, rustium_dom::QuirksMode),
+    /// And what the shared nodes know about its view transition.
+    pub(crate) crossed: (Option<NodeId>, Option<Vec<Rc<str>>>),
     pub(crate) load: LoadId,
     pub(crate) parser: Option<Parser>,
     /// Scripts run on this page.
@@ -515,6 +517,7 @@ pub struct Core {
     /// The open list of a select.
     pub(crate) popup: Option<crate::popup::Popup>,
     pub(crate) mirrors: crate::picker::Mirrors,
+    pub(crate) transition: crate::transition::Transition,
     /// `moveBefore()` is at work.
     pub(crate) moving: bool,
     /// Changes are not noted for mutation observers.
@@ -642,6 +645,7 @@ impl Core {
             name: String::new(),
             frames: Default::default(),
             view: (Document::ROOT, rustium_dom::QuirksMode::NoQuirks),
+            crossed: (None, None),
             load,
             parser: Some(parser),
             scripting,
@@ -722,6 +726,7 @@ impl Core {
             ranges: Vec::new(),
             popup: None,
             mirrors: Default::default(),
+            transition: Default::default(),
             moving: false,
             unrecorded: false,
             selected: None,
@@ -2084,8 +2089,8 @@ impl Core {
         Rect { x0: all.x0, y0: all.y0, x1: (all.x1 - w).max(0.0), y1: (all.y1 - h).max(0.0) }
     }
 
-    fn scene<'a>(&'a self, layout: &'a Fragment) -> Scene<'a> {
-        Scene { doc: &self.doc, page: layout, styles: self.zoomed.as_ref().unwrap_or(&self.styles), scroll: &self.scroll, scale: self.viewport.scale, highlights: HashMap::new() }
+    pub(crate) fn scene<'a>(&'a self, layout: &'a Fragment) -> Scene<'a> {
+        Scene { doc: &self.doc, page: layout, styles: self.zoomed.as_ref().unwrap_or(&self.styles), scroll: &self.scroll, scale: self.viewport.scale, highlights: HashMap::new(), hidden: self.shown_elsewhere(), order: None }
     }
 
     /// Whether an image could not be loaded.
@@ -2131,6 +2136,9 @@ impl Core {
         }
     }
     fn paint_with(&mut self, canvas: &mut Canvas, paint: fn(&Scene, &mut Canvas, &mut FontContext, &mut Resources)) {
+        if self.paint_held(canvas) {
+            return;
+        }
         self.keep_places();
         if std::mem::take(&mut self.canvas_changed) {
             for (n, s) in &self.canvases {
@@ -2139,6 +2147,7 @@ impl Core {
                 }
             }
         }
+        self.shoot_new();
         let mut res = std::mem::take(&mut self.res);
         if let Some(l) = &self.layout {
             let mut scene = self.scene(l);
@@ -2173,6 +2182,9 @@ impl Core {
     }
 
     pub(crate) fn hit(&mut self, x: f32, y: f32) -> Hit {
+        if let Some(n) = self.doc.document_element().filter(|_| self.transition.holds()) {
+            return Hit { node: Some(n), all: vec![n], boxes: vec![(n, None)], ..Default::default() };
+        }
         let mut res = std::mem::take(&mut self.res);
         let mut hit = self.layout.as_ref().map(|l| hit_test(&self.scene(l), x, y, &mut self.env.fonts.borrow_mut(), &mut res)).unwrap_or_default();
         self.res = res;

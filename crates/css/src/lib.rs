@@ -2,6 +2,7 @@
 
 pub mod animate;
 pub mod border_image;
+pub mod crossing;
 pub mod cascade;
 pub mod container;
 pub mod effects;
@@ -23,7 +24,7 @@ pub mod media;
 pub mod parser;
 pub mod path;
 pub mod properties;
-mod raw;
+pub mod raw;
 mod substitute;
 pub mod tries;
 pub mod register;

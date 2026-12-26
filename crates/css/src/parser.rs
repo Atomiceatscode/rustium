@@ -151,6 +151,7 @@ pub struct Stylesheet {
     pub properties: Vec<crate::register::PropertyRule>,
     pub counter_styles: Vec<crate::counter_style::CounterRule>,
     pub tries: Vec<crate::tries::TryRule>,
+    pub crossings: Vec<crate::crossing::Crossing>,
     pub functions: Vec<Rc<crate::functions::FunctionRule>>,
     /// What `@scope` without a start is about, if not a whole tree.
     pub owner: Option<rustium_dom::NodeId>,
@@ -234,6 +235,7 @@ impl Stylesheet {
             s.properties.iter_mut().for_each(|p| p.media.insert(0, media.clone()));
             s.counter_styles.iter_mut().for_each(|c| c.media.insert(0, media.clone()));
             s.tries.iter_mut().for_each(|t| t.media.insert(0, media.clone()));
+            s.crossings.iter_mut().for_each(|t| t.media.insert(0, media.clone()));
             s.functions.iter_mut().for_each(|f| Rc::make_mut(f).media.insert(0, media.clone()));
             s.layers.iter_mut().for_each(|l| l.media.insert(0, media.clone()));
         }
@@ -248,6 +250,7 @@ impl Stylesheet {
             s.properties.iter_mut().for_each(|p| put(&mut p.layer));
             s.counter_styles.iter_mut().for_each(|c| put(&mut c.layer));
             s.tries.iter_mut().for_each(|t| put(&mut t.layer));
+            s.crossings.iter_mut().for_each(|t| put(&mut t.layer));
             s.functions.iter_mut().for_each(|f| put(&mut Rc::make_mut(f).layer));
             s.layers.iter_mut().for_each(|l| l.name = inside(&l.name));
             let media = if media.is_empty() { Vec::new() } else { vec![media.clone()] };
@@ -337,6 +340,9 @@ impl Stylesheet {
             "counter-style" if has_block => {
                 let list = declaration_list(body);
                 self.counter_styles.extend(crate::counter_style::CounterRule::new(prelude, &list, &ctx.media, &ctx.layer));
+            }
+            "view-transition" if has_block && trim(prelude).is_empty() => {
+                self.crossings.push(crate::crossing::Crossing::new(&declaration_list(body), &ctx.media, &ctx.layer));
             }
             "position-try" if has_block => {
                 if let Some(name) = crate::tries::rule_name(prelude) {
@@ -504,7 +510,7 @@ pub fn parse_declarations(css: &str) -> Vec<Declaration> {
     declaration_list(&tokenize(css))
 }
 
-pub(crate) fn declaration_list(t: &[Token]) -> Vec<Declaration> {
+pub fn declaration_list(t: &[Token]) -> Vec<Declaration> {
     declaration_ranges(t).into_iter().filter_map(|r| declaration(&t[r])).flat_map(crate::raw::take_apart).collect()
 }
 /// Where declarations could be in a block, without the rules between them.

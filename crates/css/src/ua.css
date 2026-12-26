@@ -172,6 +172,18 @@ select:-rustium-base > button:first-child { all: unset; display: contents; }
 selectedcontent option { display: block; }
 selectedcontent option:not(:checked) { display: none; }
 select::picker-icon { content: counter(fake-counter-name, disclosure-open); display: block; margin-inline-start: auto; }
+:root { view-transition-name: -rustium-root; }
+@keyframes -ua-view-transition-fade-out { to { opacity: 0; } }
+@keyframes -ua-view-transition-fade-in { from { opacity: 0; } }
+@keyframes -ua-mix-blend-mode-plus-lighter { from { mix-blend-mode: plus-lighter; } to { mix-blend-mode: plus-lighter; } }
+[part=-rustium-transition] { display: block; position: absolute; }
+[kind=view-transition], [kind=view-transition-image-pair] { inset: 0; }
+[kind=view-transition-group] { top: 0; left: 0; animation-duration: 0.25s; animation-fill-mode: both; }
+[kind=view-transition-image-pair], [kind=view-transition-old], [kind=view-transition-new] {
+  animation-duration: inherit; animation-fill-mode: inherit; animation-delay: inherit; animation-timing-function: inherit;
+  animation-iteration-count: inherit; animation-direction: inherit; animation-play-state: inherit;
+}
+[kind=view-transition-old], [kind=view-transition-new] { inset-block-start: 0; inline-size: 100%; block-size: auto; }
 [part=-rustium-picker]:not(:-rustium-base-picker) { appearance: none; }
 [part=-rustium-picker] {
   box-sizing: border-box; border: 1px solid; padding: 0; margin: 0; inset: auto; overflow: auto;

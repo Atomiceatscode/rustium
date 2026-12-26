@@ -170,10 +170,12 @@ class PageSwapEvent extends Event {
   get viewTransition() { return this.#transition; }
 }
 expose('PageSwapEvent', PageSwapEvent);
-register('revealed', () => { N.fire(global, new PageRevealEvent('pagereveal')); });
-register('swapping', (type, list) => {
+register('revealed', (types) => { N.fire(global, new PageRevealEvent('pagereveal', types ? { viewTransition: lazily(9).arriving(types) } : {})); });
+register('swapping', (type, list, types) => {
   const activation = list && new NavigationActivation(SECRET, { from: currentOne(), entry: entryObject(list), type });
-  N.fire(global, new PageSwapEvent('pageswap', { activation }));
+  const t = types && lazily(9).leaving(types);
+  N.fire(global, new PageSwapEvent('pageswap', { activation, viewTransition: t ? t.object : null }));
+  return t ? t.capture() : null;
 });
 class NavigationCurrentEntryChangeEvent extends Event {
   #type = null; #from;

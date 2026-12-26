@@ -12,6 +12,10 @@ use crate::tokenizer::{tokenize, Token};
 use crate::values::{Calc, Color, Cursor as Cur, Lp, Units};
 use std::rc::Rc;
 
+/// The name that the root element has for view transitions if the page says
+/// nothing about it. Scripts see `root`.
+pub const ROOT_NAME: &str = "-rustium-root";
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Filter {
     Blur(f32),
@@ -868,7 +872,7 @@ impl ComputedStyle {
             && self.raw("transform-style").is_some_and(|v| has(v, &["preserve-3d"]))
             && !self.clips()
             && self.opacity >= 1.0
-            && !["filter", "backdrop-filter", "clip-path", "mix-blend-mode", "isolation"].iter().any(|n| self.raw(n).is_some())
+            && !["filter", "backdrop-filter", "clip-path", "mix-blend-mode", "isolation", "view-transition-name"].iter().any(|n| self.raw(n).is_some())
             && !self.mask.has_image()
     }
     pub fn perspective(&self) -> Option<f32> {
@@ -881,10 +885,25 @@ impl ComputedStyle {
     pub fn hides_back(&self) -> bool {
         !self.raw.is_empty() && self.raw("backface-visibility").is_some()
     }
+    /// The part of an image of some size that is shown (`object-view-box`).
+    pub fn view_box(&self, (w, h): (f32, f32)) -> Option<[f32; 4]> {
+        if self.raw.is_empty() {
+            return None;
+        }
+        let mut c = Cur::new(self.raw("object-view-box")?, Units::default());
+        let BasicShape::Inset([t, r, b, l], _) = basic_shape(&mut c)? else { return None };
+        // Its lengths are zoomed, but not the image.
+        let k = self.zoom;
+        let lp = |l: &Lp, of: f32| l.resolve(of * k) / k;
+        let (x, y) = (lp(&l, w), lp(&t, h));
+        let (vw, vh) = (w - x - lp(&r, w), h - y - lp(&b, h));
+        (vw > 0.0 && vh > 0.0).then_some([x, y, vw, vh])
+    }
     /// Whether a property without a field makes the box a stacking context.
     pub fn is_effect(&self) -> bool {
         self.raw.iter().any(|(n, v)| match *n {
             "filter" | "backdrop-filter" | "clip-path" | "mix-blend-mode" | "isolation" | "perspective" | "transform-style" => true,
+            "view-transition-name" => !has(v, &["none", ROOT_NAME]),
             "contain" => self.can_contain() && !self.display.is_inline_box() && has(v, &CONTAINED),
             "content-visibility" => !self.display.is_inline_box() && self.content_visibility() != crate::style::Skipping::Never,
             "will-change" => has(v, &[
@@ -900,6 +919,7 @@ impl ComputedStyle {
         self.opacity < 1.0
             || self.mask.has_image()
             || PROPERTIES.iter().any(|p| self.raw(p).is_some())
+            || self.raw("view-transition-name").is_some_and(|v| !has(v, &["none", ROOT_NAME]))
             || self.raw("will-change").is_some_and(|v| has(v, &["opacity"]) || has(v, &PROPERTIES))
     }
     /// Whether fixed boxes inside are placed relative to this one.

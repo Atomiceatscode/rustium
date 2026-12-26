@@ -183,6 +183,9 @@ impl Core {
                 }
             }
         }
+        if Some(root) == self.doc.overlay {
+            return vec![self.transition.sheet.clone()];
+        }
         let mut out = Vec::new();
         for s in self.sheet_order(root) {
             let start = out.len();
@@ -277,11 +280,14 @@ impl Core {
         let mut groups: Vec<(Vec<usize>, Vec<NodeId>)> = Vec::new();
         let mut known: HashMap<Vec<usize>, usize> = HashMap::new();
         let mut owned: HashMap<NodeId, Vec<(NodeId, usize)>> = HashMap::new();
+        if let Some(o) = self.doc.overlay {
+            stylist.set_shadow_sheets(&[o], &self.sheets_of(o));
+        }
         for (&n, &s) in &self.sheet_of {
             owned.entry(self.doc.root(n)).or_default().push((n, s));
         }
         for n in self.everything_in(self.doc.page) {
-            if self.doc.shadow(n).is_none() {
+            if self.doc.shadow(n).is_none() || Some(n) == self.doc.overlay {
                 continue;
             }
             let order = self.in_order(n, owned.remove(&n).unwrap_or_default());

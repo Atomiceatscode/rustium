@@ -84,6 +84,9 @@ impl Core {
             out.push(n);
             stack.extend(self.doc.children(n).iter().rev());
             stack.extend(self.doc.element(n).and_then(|e| e.shadow));
+            if n == self.doc.page {
+                stack.extend(self.doc.overlay);
+            }
         }
         out
     }

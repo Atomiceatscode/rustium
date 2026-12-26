@@ -471,6 +471,10 @@ impl Builder<'_> {
     /// Makes the boxes of an element, and those of the buttons and markers
     /// around it that scroll it (CSS Overflow 5 §3).
     fn element(&mut self, n: NodeId, out: &mut Vec<BoxId>, depth: usize) {
+        // A view transition is only in the top layer.
+        if self.doc.overlay.is_some() && !self.on_top && self.doc.parent(n) == self.doc.overlay {
+            return;
+        }
         if !self.styles.carousels.contains(&n) {
             return self.own_element(n, out, depth);
         }
@@ -548,6 +552,10 @@ impl Builder<'_> {
             return;
         }
         self.on_top = false;
+        if self.doc.overlay.is_some() && self.doc.parent(n) == self.doc.overlay {
+            // It covers the window, wherever the page is scrolled to.
+            Rc::make_mut(&mut style).position = Position::Fixed;
+        }
         self.count(&style, depth);
         self.count_items(n, &style, depth);
         if !self.groups.is_empty() {
@@ -1521,6 +1529,11 @@ fn replaced(n: NodeId, e: &Element) -> Option<Replaced> {
             url: e.attr("src").unwrap_or("").into(),
             alt: e.attr("alt").unwrap_or("").into(),
         }),
+        // Pictures for view transitions.
+        "x-rustium-shot" => {
+            let side = |name: &str| e.attr(name).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+            Some(Replaced::Canvas { key: e.attr("key").unwrap_or("").into(), size: (side("width"), side("height")) })
+        }
         "canvas" => {
             let side = |name: &str, d: f32| {
                 let v = e.attr(name).map(str::trim).unwrap_or("");

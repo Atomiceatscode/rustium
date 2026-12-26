@@ -136,7 +136,7 @@ impl Features {
             Simple::Class(c) => Feature::Class(lower(c)),
             Simple::Id(i) => Feature::Id(lower(i)),
             Simple::Attr { name, .. } => Feature::Attribute(lower(name)),
-            Simple::Part(_) | Simple::Cue(None) => Feature::Attribute("part".into()),
+            Simple::Part(_) | Simple::Transition(..) | Simple::Cue(None) => Feature::Attribute("part".into()),
             Simple::Hover => Feature::Hover,
             Simple::Active => Feature::Active,
             Simple::Focus | Simple::FocusVisible | Simple::FocusWithin => Feature::Focus,
@@ -188,7 +188,7 @@ impl Features {
                 self.has_any |= bits & HAS != 0;
                 return;
             }
-            Simple::Never => return,
+            Simple::Never | Simple::Moving(_) => return,
             _ => Feature::State,
         };
         *self.scopes.entry(f).or_default() |= bits;

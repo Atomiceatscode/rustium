@@ -1605,6 +1605,8 @@ impl<'a> Layouter<'a> {
                 (Some(size.unwrap_or((300.0, 150.0))), size.is_some())
             }
         };
+        let whole = matches!(r, Replaced::Frame { .. } | Replaced::Svg { .. }) || self.is_loose(r);
+        let size = size.map(|z| if whole || !loaded { z } else { s.view_box(z).map_or(z, |v| (v[2], v[3])) });
         let mut size = size.map(|z| turn.size((z.0 * s.zoom, z.1 * s.zoom)));
         if contained.width {
             size = size.map(|z| (s.contained_size(true), z.1));

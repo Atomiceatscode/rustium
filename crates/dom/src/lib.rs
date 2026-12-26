@@ -285,6 +285,11 @@ pub struct Document {
     pub externals: HashMap<String, NodeId>,
     /// Modal dialogs and open popovers, the topmost last.
     pub top_layer: Vec<NodeId>,
+    /// The shadow root beside the contents of the document element, with what
+    /// shows a view transition. No page can see it.
+    pub overlay: Option<NodeId>,
+    /// The types of the view transition that is active.
+    pub moving: Option<Vec<Rc<str>>>,
     /// Controls outside of the form that the parser gave them, with that form.
     pub loose: Vec<(NodeId, NodeId)>,
     /// The fragments with the contents of templates.
@@ -329,6 +334,8 @@ impl Document {
             manual_slots: HashMap::new(),
             externals: HashMap::new(),
             top_layer: Vec::new(),
+            overlay: None,
+            moving: None,
             loose: Vec::new(),
             inert: HashSet::new(),
             inert_document: None,
@@ -865,6 +872,24 @@ impl Document {
         root
     }
 
+    /// Makes the tree for a view transition.
+    pub fn make_overlay(&mut self) -> Option<NodeId> {
+        let host = self.document_element()?;
+        let root = self.create(NodeData::Shadow(Shadow {
+            host,
+            open: false,
+            delegates_focus: false,
+            manual_slots: false,
+            clonable: false,
+            serializable: false,
+            declared: false,
+            no_registry: false,
+        }));
+        self.has_shadow = true;
+        self.overlay = Some(root);
+        Some(root)
+    }
+
     /// The slot that a child of a shadow host is shown in.
     pub fn assigned_slot(&self, n: NodeId) -> Option<NodeId> {
         let host = self.parent(n)?;
@@ -947,6 +972,9 @@ impl Document {
                     if !assigned.is_empty() {
                         return assigned.into();
                     }
+                }
+                if let Some(o) = self.overlay.filter(|&o| self.shadow(o).is_some_and(|s| s.host == id)) {
+                    return [self.children(id), self.children(o)].concat().into();
                 }
             }
         }

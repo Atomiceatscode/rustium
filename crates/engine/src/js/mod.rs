@@ -874,6 +874,13 @@ const PARTS: &[Part] = &[
         names: &["EditContext", "TextUpdateEvent", "TextFormat", "TextFormatUpdateEvent", "CharacterBoundsUpdateEvent"],
         secure: &[],
     },
+    Part {
+        source: include_str!("boot/transition.js"),
+        url: "internal:transition.js",
+        everywhere: false,
+        names: &["ViewTransition", "ViewTransitionTypeSet", "CSSViewTransitionRule"],
+        secure: &[],
+    },
 ];
 /// Names in parts that workers do not have, or only some of them.
 const NOT_IN_WORKERS: &[&str] = &["CookieChangeEvent", "CookieStore"];

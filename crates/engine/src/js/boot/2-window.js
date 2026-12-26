@@ -1166,7 +1166,7 @@ function makeRules(css, sheet, parent, imports = []) {
       case 'keyframes': { const n = body === null ? null : N.keyframesName(rest); if (n !== null) { const r = new CSSKeyframesRule(...args, n, body), p = makeFrames(r); shownAs.set(r, p); out.push(p); } break; }
       case 'counter-style': { const n = N.counterName(rest); if (body !== null && n !== null) out.push(new CSSCounterStyleRule(...args, n, body)); break; }
       case 'property': { const p = body === null ? null : N.propertyRule(rest, body); if (p) out.push(new CSSPropertyRule(...args, p)); break; }
-      case 'view-transition': out.push(new OtherRule(...args, body === null ? `${prelude};` : `${prelude} { ${strip(body)} }`));
+      case 'view-transition': if (body !== null && !rest) out.push(new (lazily(9).CSSViewTransitionRule)(...args, body)); break;
     }
   }
   return out;

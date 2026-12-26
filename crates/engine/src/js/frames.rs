@@ -273,6 +273,10 @@ pub(super) fn switched(vm: &mut Vm, from: u32) {
         swap(&mut old.doc, &mut new.doc);
         old.view = (new.doc.page, new.doc.quirks);
         (new.doc.page, new.doc.quirks) = new.view;
+        swap(&mut old.crossed.0, &mut new.doc.overlay);
+        swap(&mut old.crossed.1, &mut new.doc.moving);
+        swap(&mut new.crossed.0, &mut new.doc.overlay);
+        swap(&mut new.crossed.1, &mut new.doc.moving);
         swap(&mut old.frames, &mut new.frames);
         swap(&mut old.owners, &mut new.owners);
         swap(&mut old.ranges, &mut new.ranges);
@@ -967,6 +971,10 @@ fn unplan(vm: &mut Vm, ctx: u32) {
     let left = tasks.into_iter().filter(stay).collect();
     core(vm).tasks = left;
 }
+/// Whether the document is not in a frame.
+pub(crate) fn is_outermost(vm: &Vm) -> bool {
+    outside(vm, here(vm)).is_none()
+}
 /// Whether the document is about to be replaced, so that it has no `load`.
 pub(crate) fn departing(vm: &Vm) -> bool {
     let core = core_ref(vm);
@@ -1402,7 +1410,8 @@ fn show(vm: &mut Vm, ctx: u32, load: Option<LoadId>, url: &Url, html: &Markup, i
     vm.release(mark);
 }
 /// Fires `pageswap` before another document takes the place of one.
-fn tell_swap(vm: &mut Vm, ctx: u32, url: &Url, known: bool) {
+/// Returns what the next one needs to show a view transition.
+fn tell_swap(vm: &mut Vm, ctx: u32, url: &Url, known: bool) -> Option<crate::transition::Crossing> {
     let old = realm_of_context(vm, ctx);
     let c = &frames(vm).contexts[ctx as usize];
     let kind = match &c.before {
@@ -1411,9 +1420,11 @@ fn tell_swap(vm: &mut Vm, ctx: u32, url: &Url, known: bool) {
         None if c.how == How::Travel => "traverse",
         None => "push",
     };
+    let crosses = known && kind != "reload";
     within(vm, old, |vm| {
-        if !super::is_listened(vm, "pageswap") {
-            return;
+        let types = core(vm).crossing().filter(|_| crosses && !js(vm).scripts.hidden && core(vm).layout.is_some());
+        if types.is_none() && !super::is_listened(vm, "pageswap") {
+            return None;
         }
         let (_, s) = session(vm);
         let there = s.steps[s.at].iter().find(|e| e.0 == ctx).map(|e| &s.entries[e.1]).filter(|_| kind == "traverse");
@@ -1422,9 +1433,12 @@ fn tell_swap(vm: &mut Vm, ctx: u32, url: &Url, known: bool) {
         vm.keep(kind);
         let entry = if known { entry_list(vm, key, id, Some(&url.to_string()), false) } else { Value::Null };
         vm.keep(entry);
-        told(vm, "swapping", &[kind, entry]);
+        let types = types.map_or(Value::Null, |t| super::window::strings(vm, t));
+        vm.keep(types);
+        let r = told(vm, "swapping", &[kind, entry, types]);
         checkpoint(vm);
-    });
+        if r.is_nullish() { None } else { core(vm).cross() }
+    })
 }
 fn show_new(vm: &mut Vm, ctx: u32, load: Option<LoadId>, url: &Url, html: &Markup, inherits: bool) {
     let c = &core_ref(vm).frames.contexts[ctx as usize];
@@ -1461,10 +1475,11 @@ fn show_new(vm: &mut Vm, ctx: u32, load: Option<LoadId>, url: &Url, html: &Marku
         let navigation = navigation.as_obj().and_then(|o| event::listeners_on(vm, o));
         kept = Some((within(vm, old, event::window_listeners), global, navigation));
     }
+    let mut crossing = None;
     if goes_on {
         leave(vm, ctx, true);
     } else if !first {
-        tell_swap(vm, ctx, url, same);
+        crossing = tell_swap(vm, ctx, url, same);
         leave(vm, ctx, false);
     }
     let document = core(vm).doc.create(NodeData::Document);
@@ -1550,6 +1565,9 @@ fn show_new(vm: &mut Vm, ctx: u32, load: Option<LoadId>, url: &Url, html: &Marku
     let from = core_of(vm, parent).map(|c| c.load);
     let was = core_of(vm, old).map(|c| c.load);
     new.seat = crate::service::arrive(&new, "window", place, from, was);
+    if let Some(c) = crossing {
+        new.arrive(c);
+    }
     let realm = vm.new_realm(Some(Box::new(new)));
     let f = frames(vm);
     f.of_realm.resize(realm as usize + 1, 0);

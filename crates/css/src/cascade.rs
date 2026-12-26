@@ -438,6 +438,7 @@ impl Stylist {
             passed: RefCell::default(),
             customs: RefCell::default(),
         };
+        s.add_keyframes(&[UA.with(Rc::clone)]);
         s.add_keyframes(author);
         s.add_counters(author);
         let registry = Registry::new(by_layer(author, &s.viewport, |s| &s.properties, |p| &p.layer).into_iter(), &s.viewport);
@@ -658,7 +659,7 @@ impl Rules {
         }
         match subject.first() {
             Some(Simple::Slotted(_)) => self.slotted.push(i),
-            Some(Simple::Part(_) | Simple::Cue(_)) => self.parts.push(i),
+            Some(Simple::Part(_) | Simple::Transition(..) | Simple::Cue(_)) => self.parts.push(i),
             _ => match subject_keys(subject) {
                 Some(keys) => {
                     let map = self.named.entry(sel.pseudo).or_default();
@@ -865,7 +866,12 @@ impl Stylist {
         let root = doc.root(n);
         let of = |tree: NodeId| if doc.shadow(tree).is_some() { self.shadows.get(&tree).map(|r| &**r) } else { Some(&*self.author) };
         if let Some(r) = of(root) {
+            let from = out.len();
             r.collect(doc, n, &names, pseudo, ctx, around, up, &mut out);
+            if doc.overlay == Some(root) {
+                // The page may change all of a view transition.
+                out[from..].iter_mut().for_each(|m| m.0 .0 = ORIGIN_HINT);
+            }
         }
         // Rules from inside for the host.
         if let Some(r) = doc.element(n).and_then(|e| e.shadow).and_then(of) {
@@ -900,7 +906,7 @@ impl Stylist {
                 for r in r.parts.iter().map(|&i| &r.entries[i as usize]) {
                     let hit = || r.selector.pseudo == pseudo && r.selector.matches(doc, n, ctx);
                     let near = r.near(doc, (host, false), ctx, &hit).filter(|_| r.is_inside(around, n, pseudo));
-                    let own = doc.picker(host) == Some(n);
+                    let own = doc.picker(host) == Some(n) || doc.overlay == Some(root);
                     if let Some(near) = near {
                         let place = if own { (r.layer, r.strength(near)) } else { (u32::MAX, u64::MAX) };
                         out.push(((r.origin, place.0, place.1, r.order), r.declarations.clone()));
@@ -1522,7 +1528,15 @@ impl Stylist {
                 if css.contains("attr(") {
                     self.asks_attributes.set(true);
                 }
-                matched.push(((ORIGIN_INLINE, 0, 0, 0), parse_declarations(css).into()));
+                let own = parse_declarations(css);
+                // Rules for parts, from around the tree, go before what the
+                // tree says itself.
+                let parted = doc.has_shadow && matched.iter().any(|m| (m.0 .1, m.0 .2) == (u32::MAX, u64::MAX));
+                let (own, usual) = if parted { own.into_iter().partition(|d| d.important) } else { (own, Vec::new()) };
+                if !usual.is_empty() {
+                    matched.push(((ORIGIN_AUTHOR, u32::MAX, u64::MAX - 1, 0), usual.into()));
+                }
+                matched.push(((ORIGIN_INLINE, 0, 0, 0), own.into()));
             }
         } else if matched.is_empty() || pseudo == Some(PseudoElement::Selection) && !matched.iter().any(|m| m.1.iter().any(colors)) {
             // Without content there is nothing to see.

@@ -340,6 +340,12 @@ fn is_replaced(core: &Core, n: NodeId) -> bool {
 
 pub(crate) fn computed(core: &mut Core, n: NodeId, pseudo: Option<PseudoElement>, name: &str) -> String {
     let Some(s) = style_of(core, n, pseudo) else { return String::new() };
+    if name == "view-transition-name" && s.raw(name).is_some_and(|v| matches!(&v[..], [t] if t.is_ident(rustium_css::effects::ROOT_NAME))) {
+        return "root".into();
+    }
+    if name == "view-transition-name" && s.raw(name).is_some_and(|v| matches!(&v[..], [t] if t.is_ident("match-element"))) {
+        return "match-element".into();
+    }
     // The attribute of a path is as good as the property.
     if name == "d" && pseudo.is_none() && s.raw("d").is_none() {
         let e = core.doc.element(n).filter(|e| e.name == "path" && e.ns == rustium_dom::Namespace::Svg);
@@ -435,6 +441,14 @@ pub(super) fn get_computed_style(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
         core.settle_styles();
         core.fit_picker(n, true);
         let of = core.doc.picker(n).map_or(Of::Nothing, |p| Of::Computed(p, None));
+        return Ok(Value::Obj(new_exotic(vm, c::CSS_STYLE_DECLARATION, 0, Some(Rc::new(Style(of))))));
+    }
+    if let Some((kind, name)) = super::motion::transition_part(&pseudo) {
+        let core = core(vm);
+        core.settle_styles();
+        let html = core.doc.document_element() == Some(n);
+        let of = if html { core.transition_node(kind, name.as_deref(), true) } else { None };
+        let of = of.map_or(Of::Nothing, |p| Of::Computed(p, None));
         return Ok(Value::Obj(new_exotic(vm, c::CSS_STYLE_DECLARATION, 0, Some(Rc::new(Style(of))))));
     }
     // Without a colon it means the element.
@@ -563,6 +577,19 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 Some(n) => string(vm, &*n),
                 None => Ok(Value::Null),
             }
+        }),
+        // What an `@view-transition` rule says: the navigations, and types if
+        // it has them.
+        M::Fn("crossing", 1, |vm, _, args| {
+            let t = rustium_css::tokenizer::tokenize(&text(vm, args, 0)?);
+            let c = rustium_css::crossing::Crossing::new(&rustium_css::parser::declaration_list(&t), &[], &None);
+            let n = vm.new_str(c.navigation.map_or("", |n| if n { "auto" } else { "none" }));
+            vm.keep(n);
+            let types = match c.types {
+                Some(l) => super::window::strings(vm, l.iter().map(|s| s.to_string()).collect()),
+                None => Value::Null,
+            };
+            Ok(Value::Obj(vm.new_array(vec![n, types])))
         }),
         // The canonical text of declarations.
         M::Fn("styleText", 1, |vm, _, args| {
