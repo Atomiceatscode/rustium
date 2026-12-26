@@ -442,6 +442,7 @@ pub struct Core {
     pub(crate) media: HashMap<u32, crate::js::Media>,
     pub(crate) capture: crate::js::capture::Capture,
     pub(crate) codecs: crate::js::codecs::Codecs,
+    pub(crate) calls: crate::js::rtc::Calls,
     pub(crate) device: crate::js::device::Device,
     pub(crate) locks: crate::js::locks::Mine,
     /// Names of cookies that have changed.
@@ -676,6 +677,7 @@ impl Core {
             media: HashMap::new(),
             capture: Default::default(),
             codecs: Default::default(),
+            calls: Default::default(),
             device: Default::default(),
             locks: Default::default(),
             files: Default::default(),

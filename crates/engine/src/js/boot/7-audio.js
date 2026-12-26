@@ -1006,11 +1006,11 @@ const partsRun = [], shared = { Object, Reflect, Map, WeakMap, TypeError, Promis
   // Everything after the parts before `makers.js` needs is here.
   agents, nearby, makers: () => lazily(10), classes: (n) => ({ EventTarget, Event, DOMException, PerformanceEntry })[n] ?? (n === 'Screen' ? Screen : global[n]), DataView, ArrayBuffer, Float32Array, Float64Array, parseInt, Intl: global.Intl, isA, HREF, ORIGIN, PROTOCOL, HOSTNAME,
   ReadableStream: global.ReadableStream, streams, socketAddress, Request: global.Request, requestState, bodies, headerList, load, QuotaExceededError: global.QuotaExceededError, uuid, screenStates, DOMRect: global.DOMRect, DOMPointReadOnly: global.DOMPointReadOnly, Element: global.Element,
-  DOMRectReadOnly: global.DOMRectReadOnly, moves, frames, canvasAlpha: (c) => !contextOf.get(c)?.opaque, performance, setInterval, clearInterval, makeTrack, tellFrame: newFrame, endTrack };
+  DOMRectReadOnly: global.DOMRectReadOnly, moves, frames, canvasAlpha: (c) => !contextOf.get(c)?.opaque, performance, setInterval, clearInterval, makeTrack, isCapturing, tellFrame: newFrame, endTrack, muteTrack, newMediaStream: nameStream, putTrack: addTo, dropTrack: takeFrom, pack, unpack, transfers, portTalk, workerPort, through: () => throughPart() };
 function lazily(i) { return partsRun[i] ??= N.part(i)(N, global, shared); }
 register('part', lazily);
 const isNavigator = (o) => { if (o !== navigator) throw new TypeError('Illegal invocation'); };
-const platformPart = () => lazily(2), devicePart = () => lazily(3), notePart = () => lazily(4), vitalsPart = () => lazily(6), filesPart = () => lazily(7), portsPart = () => lazily(11), wirePart = () => lazily(12), offersPart = () => lazily(13), codecsPart = () => lazily(14), floatPart = () => lazily(15), keysPart = () => lazily(16);
+const platformPart = () => lazily(2), devicePart = () => lazily(3), notePart = () => lazily(4), vitalsPart = () => lazily(6), filesPart = () => lazily(7), portsPart = () => lazily(11), wirePart = () => lazily(12), offersPart = () => lazily(13), codecsPart = () => lazily(14), floatPart = () => lazily(15), keysPart = () => lazily(16), callsPart = () => lazily(17), throughPart = () => lazily(18);
 register('pickFor', (e) => { filesPart().pickFor(e).catch((e) => reportError(e)); });
 if (global.isSecureContext) {
   extend(Navigator.prototype, { get storageBuckets() { isNavigator(this); return filesPart().buckets; } });

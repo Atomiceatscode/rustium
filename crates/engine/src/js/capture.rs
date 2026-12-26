@@ -44,6 +44,15 @@ pub(crate) struct Capture {
     /// Microphones in use, by their taps.
     microphones: HashMap<u32, Arc<AtomicBool>>,
 }
+impl Capture {
+    /// Where another thread puts pictures for a feed.
+    pub(super) fn slot(&mut self, id: u32) -> Option<Shared<Option<Bitmap>>> {
+        Some(self.feeds.get_mut(&id)?.slot.get_or_insert_with(Arc::default).clone())
+    }
+    pub(super) fn shown(&self, id: u32) -> Option<Rc<Bitmap>> {
+        self.feeds.get(&id)?.picture.clone()
+    }
+}
 impl Drop for Capture {
     fn drop(&mut self) {
         self.ears.values().for_each(|h| locked(h).gone = true);
@@ -111,13 +120,31 @@ pub fn pretend(devices: bool, consent: bool) {
     FAKE_CONSENT.store(consent, Ordering::Relaxed);
 }
 
+/// Pixels of pictures that nobody needs any more. Giving them back to the thread
+/// that made them keeps the memory of cameras small.
+static SPARE: Mutex<Vec<Vec<[u8; 4]>>> = Mutex::new(Vec::new());
+fn spare(n: usize) -> Vec<[u8; 4]> {
+    let mut l = locked(&SPARE);
+    let i = l.iter().position(|v| v.len() == n);
+    i.map(|i| l.swap_remove(i)).unwrap_or_default()
+}
+fn give_back(b: Bitmap) {
+    let mut l = locked(&SPARE);
+    if l.len() >= 6 {
+        l.remove(0);
+    }
+    l.push(b.pixels);
+}
+
 /// What a camera that is not there sees: a disc that fills up on green, and
 /// the time as a row of squares.
 fn pretended(size: (u32, u32), n: u32) -> Bitmap {
     let (w, h) = (size.0 as i32, size.1 as i32);
     let r = h / 4;
     let turn = (n % 30) as f32 / 30.0;
-    let mut pixels = vec![[0, 168, 0, 255]; (w * h) as usize];
+    let mut pixels = spare((w * h) as usize);
+    pixels.clear();
+    pixels.resize((w * h) as usize, [0, 168, 0, 255]);
     for y in 0..h {
         for x in 0..w {
             let (dx, dy) = (x - w / 2, y - h / 2);
@@ -145,8 +172,10 @@ fn watch(id: &str, size: (u32, u32), rate: f64, slot: &Shared<Option<Bitmap>>, g
     let _system = rustium_media::enter();
     let show = |b: Bitmap| {
         // Nobody has looked at the last one yet.
-        if locked(slot).replace(b).is_none() {
-            tell();
+        let last = locked(slot).replace(b);
+        match last {
+            Some(b) => give_back(b),
+            None => tell(),
         }
     };
     if FAKE_DEVICES.load(Ordering::Relaxed) {
@@ -297,7 +326,10 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 return Ok(if f.gone.load(Ordering::Relaxed) { Value::Bool(false) } else { Value::Null });
             };
             let l = vec![Value::Num(b.width as f64), Value::Num(b.height as f64), Value::Bool(true)];
-            (f.picture, f.copy) = (Some(Rc::new(b)), None);
+            f.copy = None;
+            if let Some(Ok(b)) = f.picture.replace(Rc::new(b)).map(Rc::try_unwrap) {
+                give_back(b);
+            }
             Ok(Value::Obj(vm.new_array(l)))
         }),
         // `feedShow(element's number, feed, black)`.

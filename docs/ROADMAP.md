@@ -27,7 +27,7 @@ The goal is to do everything Chromium does. That is a very large goal, so the or
 - [ ] A second one that optimises what runs most
 - [ ] A compiler to machine code for WebAssembly, and its modules in `import`
 - [ ] GPU rendering and WebGPU
-- [ ] WebRTC
+- [x] WebRTC: calls, data channels, simulcast, encoded transforms (no TURN over TCP, no VP9 sending)
 - [ ] Developer tools
 - [ ] Accessibility tree
 - [ ] Linux and macOS

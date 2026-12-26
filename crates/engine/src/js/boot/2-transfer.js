@@ -1,5 +1,6 @@
 // ---- moving streams to other worlds ---------------------------------------
 
+let portTalk;
 // A stream that moves leaves a pipe behind, whose two ends talk through a pair
 // of message ports: https://streams.spec.whatwg.org/#transferrable-streams.
 {
@@ -19,6 +20,7 @@
     N.portOpen(id);
     return { tell, close };
   };
+  portTalk = talk;
   /** What is written to this comes out at the other end. */
   const intoPort = (id) => {
     let wanted = pending();

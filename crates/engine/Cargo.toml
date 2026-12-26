@@ -18,6 +18,7 @@ rustium-net.workspace = true
 rustium-audio.workspace = true
 rustium-gl.workspace = true
 rustium-media.workspace = true
+rustium-rtc.workspace = true
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 aws-lc-sys = "0.48"
 encoding_rs = "0.8"

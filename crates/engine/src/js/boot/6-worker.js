@@ -1,5 +1,6 @@
 // ---- workers -------------------------------------------------------------
 
+let workerPort;
 {
   /** What a worker reports: why it could not start, or an error in it. */
   const news = (worker) => (failed, message, filename, lineno, colno) => {
@@ -30,6 +31,7 @@
 
   class Worker extends EventTarget {
     #id; #port;
+    static { workerPort = (w) => w !== null && typeof w === 'object' && #port in w ? w.#port : 0; }
     constructor(url, init = undefined) {
       need(arguments, 1, 'constructor', 'Worker');
       super();
@@ -87,6 +89,7 @@ XMLHttpRequestEventTarget XMLHttpRequestUpload console decodeURI decodeURICompon
 parseFloat parseInt undefined unescape PressureObserver PressureRecord PushManager PushSubscription PushSubscriptionOptions Serial SerialPort SyncManager USB USBAlternateInterface
 USBConfiguration USBConnectionEvent USBDevice USBEndpoint USBInTransferResult USBInterface USBIsochronousInTransferPacket USBIsochronousInTransferResult
 USBIsochronousOutTransferPacket USBIsochronousOutTransferResult USBOutTransferResult WebSocketError WebSocketStream AudioData AudioDecoder AudioEncoder EncodedAudioChunk EncodedVideoChunk
+RTCDataChannel RTCEncodedAudioFrame RTCEncodedVideoFrame RTCRtpScriptTransformer RTCTransformEvent KeyFrameRequestEvent
 ImageDecoder ImageTrack ImageTrackList VideoColorSpace VideoDecoder VideoEncoder VideoFrame`.split(/\s+/);
 
 register('workerScope', (which, module, name) => {
@@ -156,7 +159,7 @@ register('workerScope', (which, module, name) => {
     register('connect', (id) => { N.portTake(id); const p = new MessagePort(SECRET, id); N.fire(global, N.message('connect', '', '', p, [p])); });
   } else {
     let port = 0;
-    N.handlers(global, ['message', 'messageerror']);
+    N.handlers(global, ['message', 'messageerror', 'rtctransform']);
     extend(global, frames);
     extend(global, {
       postMessage(message, options = undefined) {
@@ -168,7 +171,7 @@ register('workerScope', (which, module, name) => {
     register('workerPort', (id) => {
       port = id;
       N.portTake(id);
-      mail.set(id, (list) => { if (list) arrived(global, list); });
+      mail.set(id, (list) => { if (list?.[0] === 'transform') throughPart().begin(list[1], list.slice(2)); else if (list) arrived(global, list); });
     });
     register('connect', () => N.portOpen(port));
   }

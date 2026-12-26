@@ -7,6 +7,7 @@ pub(crate) mod device;
 pub(crate) mod vitals;
 pub(crate) mod locks;
 pub(crate) mod codecs;
+pub(crate) mod rtc;
 mod collection;
 mod crypto;
 pub(crate) use crypto::plain as digest;
@@ -953,12 +954,33 @@ const PARTS: &[Part] = &[
         names: &["MediaEncryptedEvent"],
         secure: &["MediaKeyMessageEvent", "MediaKeySystemAccess", "MediaKeys", "MediaKeySession", "MediaKeyStatusMap"],
     },
+    Part {
+        source: include_str!("boot/calls.js"),
+        url: "internal:calls.js",
+        everywhere: false,
+        names: &[
+            "RTCError", "RTCIceCandidate", "RTCSessionDescription", "RTCCertificate", "RTCErrorEvent", "RTCPeerConnectionIceEvent", "RTCPeerConnectionIceErrorEvent", "RTCDataChannelEvent", "RTCTrackEvent",
+            "RTCDTMFToneChangeEvent", "RTCIceTransport", "RTCDtlsTransport", "RTCSctpTransport", "RTCPeerConnection", "RTCRtpSender", "RTCRtpReceiver", "RTCRtpTransceiver",
+            "RTCDTMFSender", "RTCStatsReport", "webkitRTCPeerConnection", "RTCIceCandidatePair",
+        ],
+        secure: &[],
+    },
+    Part {
+        source: include_str!("boot/through.js"),
+        url: "internal:through.js",
+        everywhere: true,
+        names: &["RTCDataChannel", "RTCEncodedVideoFrame", "RTCEncodedAudioFrame", "RTCRtpScriptTransform", "RTCRtpScriptTransformer", "RTCTransformEvent", "KeyFrameRequestEvent"],
+        secure: &[],
+    },
 ];
 /// Names in parts that workers do not have, or only some of them.
 const NOT_IN_WORKERS: &[&str] = &[
     "CookieChangeEvent", "FetchLaterResult", "HID", "HIDDevice", "HIDConnectionEvent", "HIDInputReportEvent", "CookieStoreManager", "PaymentManager",
     "PeriodicSyncManager", "CookieStore", "MediaStreamTrackProcessor", "MediaStreamTrackGenerator",
+    "RTCRtpScriptTransform",
 ];
+/// Names that only they have.
+const ONLY_IN_WORKERS: &[&str] = &["RTCRtpScriptTransformer", "RTCTransformEvent", "KeyFrameRequestEvent"];
 /// Those of them that service workers do have.
 const FOR_SERVICE: &[&str] = &["HID", "HIDDevice", "HIDConnectionEvent", "HIDInputReportEvent", "CookieStoreManager", "PaymentManager", "PeriodicSyncManager", "CookieStore"];
 
@@ -967,8 +989,11 @@ fn announce(vm: &mut Vm) {
     let global = vm.global;
     let (worker, secure) = (core(vm).worker.is_some(), core(vm).is_secure());
     let (dedicated, serves) = core(vm).worker.as_ref().map_or((false, false), |w| (!w.shared && w.service.is_none(), w.service.is_some()));
-    for (i, p) in PARTS.iter().enumerate().filter(|p| !worker || p.1.everywhere && (dedicated || !p.1.url.ends_with("codecs.js"))) {
+    for (i, p) in PARTS.iter().enumerate().filter(|p| !worker || p.1.everywhere && (dedicated || !matches!(p.1.url, "internal:codecs.js" | "internal:through.js"))) {
         for name in p.names.iter().chain(p.secure.iter().filter(|_| secure)) {
+            if !worker && ONLY_IN_WORKERS.contains(name) {
+                continue;
+            }
             if worker && NOT_IN_WORKERS.contains(name) && !(serves && FOR_SERVICE.contains(name)) {
                 continue;
             }
@@ -1134,6 +1159,7 @@ pub(crate) fn install(vm: &mut Vm) {
     media::natives(vm, natives);
     capture::natives(vm, natives);
     codecs::natives(vm, natives);
+    rtc::natives(vm, natives);
     locks::natives(vm, natives);
     device::natives(vm, natives);
     vitals::natives(vm, natives);

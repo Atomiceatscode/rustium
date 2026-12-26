@@ -6,7 +6,7 @@ const [PLAIN, AGAIN, BOX, DATE, REGEXP, BUFFER, VIEW, MAP, SET, ERROR, DOM_ERROR
 /** Classes of the platform that can be copied, and those that can be moved. */
 const { copied, movable } = HOME;
 /** A class whose part has not run yet. */
-const lateCopy = (name) => { if (/^FileSystem/.test(name) && global.isSecureContext) filesPart(); else if (/^(Video|Audio|Encoded)/.test(name) && 'VideoFrame' in global) codecsPart(); return copied.find((c) => c.name === name); };
+const lateCopy = (name) => { if (/^FileSystem/.test(name) && global.isSecureContext) filesPart(); else if (/^(Video|Audio|Encoded)/.test(name) && 'VideoFrame' in global) codecsPart(); else if (name === 'RTCCertificate') { if (N.isPage()) callsPart(); } else if (/^RTC/.test(name) && 'RTCDataChannel' in global) throughPart(); return copied.find((c) => c.name === name); };
 function copies(name, is, write, read) { copied.push({ name, is, write, read }); }
 function moves(name, is, gone, write, read) { movable.push({ name, is, gone, write, read }); }
 const T = { Map, Set, Date, RegExp, Object, Array, Error, EvalError: global.EvalError, RangeError, ReferenceError: global.ReferenceError, SyntaxError, TypeError, URIError: global.URIError };
@@ -45,7 +45,7 @@ function pack(value, transfer = [], how = "'structuredClone' on 'Window'") {
       const c = copied.find((c) => c.is(v)) ?? homeOf(v).copied.find((c) => c.is(v));
       if (c) {
         // Modules are for those who are there, not for later.
-        if (/^(WebAssembly\.Module|VideoFrame|AudioData|Encoded(Audio|Video)Chunk)$/.test(c.name) && !/structuredClone|postMessage/.test(how)) throw refuse(`${/^[AE]/.test(c.name) ? 'An' : 'A'} ${c.name} can not be serialized for storage.`);
+        if (/^(WebAssembly\.Module|VideoFrame|AudioData|Encoded(Audio|Video)Chunk|RTCEncoded(Audio|Video)Frame)$/.test(c.name) && !/structuredClone|postMessage/.test(how)) throw refuse(`${/^([AE]|RTC)/.test(c.name) ? 'An' : 'A'} ${c.name} can not be serialized for storage.`);
         seen.set(v, seen.size); out.push(HOSTED, c.name); c.write(v, put); return; }
       if (kind === 'platform' || kind === 'object' && isPlatform(v)) {
         const m = movable.find((m) => m.is(v)) ?? homeOf(v).movable.find((m) => m.is(v));

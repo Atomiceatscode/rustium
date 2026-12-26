@@ -186,6 +186,8 @@ const streamLists = new WeakMap(), streamList = (s) => { const l = streamLists.g
 const streamWatchers = new WeakMap();
 const watchStream = (m, f) => { let l = streamWatchers.get(m); if (!l) streamWatchers.set(m, l = new Set()); l.add(f); return () => l.delete(f); };
 const tellStream = (m) => { for (const f of [...streamWatchers.get(m) ?? []]) f(); };
+/** An empty stream with the name that another page gave it. */
+let nameStream;
 class MediaStream extends EventTarget {
   #id = uuid();
   constructor(from = undefined) {
@@ -206,6 +208,7 @@ class MediaStream extends EventTarget {
   addTrack(track) { MediaStream.#track(track, 'addTrack'); addTo(this, track); }
   removeTrack(track) { MediaStream.#track(track, 'removeTrack'); takeFrom(this, track); }
   clone() { return new MediaStream(streamList(this).map((t) => t.clone())); }
+  static { nameStream = (id) => { const m = new MediaStream(); m.#id = id; return m; }; }
   static #track(t, how) { if (!streamTracks.has(t)) throw new TypeError(`Failed to execute '${how}' on 'MediaStream': parameter 1 is not of type 'MediaStreamTrack'.`); }
 }
 function addTo(m, t) {
@@ -351,7 +354,7 @@ function showLive(e) {
   if (s.width !== source.width || s.height !== source.height) { s.width = source.width; s.height = source.height; tell(e, 'resize'); }
   if (s.frames.length) {
     const time = N.now();
-    for (const [, f] of s.frames.splice(0)) call(f, undefined, time, { presentationTime: time, expectedDisplayTime: time, width: s.width, height: s.height, mediaTime: liveTime(l), presentedFrames: l.shown });
+    for (const [, f] of s.frames.splice(0)) call(f, undefined, time, { presentationTime: time, expectedDisplayTime: time, width: s.width, height: s.height, mediaTime: liveTime(l), presentedFrames: l.shown, ...(source.time === undefined ? {} : { rtpTimestamp: source.time }) });
   }
 }
 /** Brings an element up to date with its stream. */
@@ -375,7 +378,7 @@ function updateLive(e) {
     tell(e, 'canplay');
     if (!s.paused) tellPlaying(e);
     tell(e, 'canplaythrough');
-    if (s.autoplaying && s.paused && e.autoplay && e.isConnected) { s.paused = false; tell(e, 'play'); tellPlaying(e); }
+    if (s.autoplaying && s.paused && e.autoplay) { s.paused = false; tell(e, 'play'); tellPlaying(e); }
   }
   if (s.ready > 0 && over && !s.ended && !l.ending) {
     // Nothing more will come.
@@ -416,6 +419,9 @@ function updateLive(e) {
 
 // -- devices --
 /** What the user has agreed to: `prompt`, `granted` or `denied`. */
+/** The cameras and microphones that pages were let use. */
+let devicesUsed = [];
+const isCapturing = () => (devicesUsed = devicesUsed.filter((s) => s.tracks?.size ?? s.tracks?.length)).length > 0;
 const consent = { camera: 'prompt', microphone: 'prompt', geolocation: 'prompt', notifications: 'prompt', push: 'prompt', midi: 'prompt', 'clipboard-read': 'prompt', 'clipboard-write': 'granted', 'screen-wake-lock': 'granted', 'idle-detection': 'prompt', accelerometer: 'granted', gyroscope: 'granted', magnetometer: 'granted', 'background-sync': 'granted', 'background-fetch': 'granted', 'persistent-storage': 'prompt', 'payment-handler': 'granted', 'storage-access': 'granted', 'top-level-storage-access': 'prompt', 'window-management': 'prompt', 'local-fonts': 'prompt', 'display-capture': 'prompt', 'periodic-background-sync': 'denied', 'speaker-selection': 'prompt', 'keyboard-lock': 'prompt', 'pointer-lock': 'prompt', 'captured-surface-control': 'prompt', 'local-network-access': 'prompt', 'web-app-installation': 'prompt', nfc: 'prompt' };
 function setConsent(k, state) { if (consent[k] === state) return; consent[k] = state; for (const s of permissionsSeen) if (s.name === k) queueMicrotask(() => N.fire(s, 'change')); }
 register('setConsent', setConsent);
@@ -523,6 +529,7 @@ if (N.isPage() && global.isSecureContext) {
       let t;
       try { t = await openDevice(kind, d, chosen); } catch (e) { for (const t of m.getTracks()) t.stop(); throw e; }
       trackOf(t).constraints = given;
+      devicesUsed.push(trackOf(t).source);
       addTo(m, t);
       opened.add(kind === 'video' ? 'camera' : 'microphone');
     }
