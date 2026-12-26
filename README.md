@@ -100,14 +100,13 @@ cargo run --release -p rustium-js -- -e "[1, 2, 3].map(x => x ** 2).join()"
 | **Web APIs** | DOM, fetch, XHR, WebSocket, canvas 2D, WebGL, WebGL 2 and WebGPU, WebRTC, WebCodecs, Web Audio, web, shared and service workers, messaging, blobs, storage that outlasts the browser, IndexedDB, observers, streams, compression, `crypto.subtle`, WebAssembly |
 | **Audio and video** | MP4, WebM, Ogg, MP3, AAC, FLAC and WAV files, media source extensions as streaming sites use them, captions, controls; decoded by Media Foundation |
 | **Text** | Shaping, ligatures, both directions of writing, font fallback across scripts, WOFF and WOFF2, every legacy encoding |
-| **Network** | HTTP/1.1, HTTP/2 and HTTP/3, WebTransport, TLS 1.2 and 1.3, brotli and gzip, a cache in memory, cookies, CORS |
+| **Network** | HTTP/1.1, HTTP/2 and HTTP/3, WebTransport, TLS 1.2 and 1.3, brotli and gzip, a cache in memory and on the disk, cookies, CORS |
 | **Browser** | Tabs, history, zoom, an address bar that also searches, a dark interface, headless mode |
 
 ### What doesn't work yet
 
 - Drawing pages on the graphics card, though WebGL and WebGPU use it
 - Protected video that needs Widevine or PlayReady; only Clear Key works
-- A cache on disk
 - `Intl` in languages other than English
 - Extensions, developer tools, find in page
 - Browsing history and open tabs last until the program ends

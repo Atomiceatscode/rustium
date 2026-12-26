@@ -14,7 +14,6 @@ The goal is to do everything Chromium does. That is a very large goal, so the or
 - [x] Right-to-left text
 - [x] SMIL animations
 - [x] Colour emoji
-- [ ] A disk cache
 - [x] Service workers
 - [ ] Every CSS module measured with reftests
 - [ ] Temporal, `Intl` beyond English
@@ -48,7 +47,7 @@ The goal is to do everything Chromium does. That is a very large goal, so the or
 - [x] WebAssembly, interpreted, with its JavaScript interface
 - [x] Streams, compression and Web Cryptography
 - [x] Every encoding of the Encoding standard
-- [x] HTTP/2, HTTP/3 and a cache in memory
+- [x] HTTP/2, HTTP/3 and a cache in memory and on the disk
 - [x] WebTransport
 - [x] A runner for reftests
 - [x] Audio and video, with media source extensions

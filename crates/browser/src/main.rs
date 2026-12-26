@@ -232,10 +232,12 @@ fn main() -> ExitCode {
             let profile = profile::open(&options);
             if let Some(p) = &profile {
                 client.keep_in(&p.dir.join("Cookies"));
+                client.cache_in(&p.dir.join("Cache"));
             }
             let (o, s) = (options.clone(), shut_in::starter(client.clone(), profile.as_ref().map(|p| p.dir.clone())));
             let r = window::run(&options, move |bell| ui::start(o, bell, s, false));
             client.save();
+            client.save_cache();
             return done(r);
         }
     }

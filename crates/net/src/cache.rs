@@ -1,9 +1,15 @@
-//! An HTTP cache in memory (RFC 9111), private to one user.
+//! An HTTP cache (RFC 9111), private to one user, in memory and maybe on the
+//! disk (`disk.rs`).
 
 use crate::cookies::parse_date;
+use crate::disk::{Body, Disk, Key};
 use crate::Headers;
+use rustium_gate::Pack;
 use rustium_url::Url;
 use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -27,15 +33,18 @@ pub enum CacheMode {
 /// All bodies and headers together, and the largest single response.
 const MAX_SIZE: usize = 128 << 20;
 const MAX_ENTRY: usize = MAX_SIZE / 8;
+/// The same if there is a disk, and what stays in memory then.
+const MAX_DISK: usize = 384 << 20;
+const MAX_LOADED: usize = 64 << 20;
 const DAY: u64 = 86_400;
 const YEAR: Duration = Duration::from_secs(365 * DAY);
 
 /// A stored response, with its body unpacked.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Entry {
     pub status: u16,
     pub headers: Headers,
-    pub body: Vec<u8>,
+    pub body: Arc<Body>,
     /// The request headers that the response depends on.
     vary: Vec<(String, String)>,
     /// When the server made it, as far as we know.
@@ -58,9 +67,12 @@ pub enum Found {
 #[derive(Default)]
 pub struct Cache {
     /// The key is the address, with a mark for requests without cookies.
-    entries: HashMap<(bool, String), Vec<(Arc<Entry>, u64)>>,
+    entries: HashMap<Key, Vec<(Arc<Entry>, u64)>>,
     size: usize,
     clock: u64,
+    /// The size of the bodies that are in memory.
+    loaded: Arc<AtomicUsize>,
+    disk: Option<Disk>,
 }
 
 /// The directives of `Cache-Control`, in small letters.
@@ -111,7 +123,7 @@ fn all<'a>(h: &'a Headers, name: &'a str) -> impl Iterator<Item = &'a str> {
 
 impl Entry {
     /// Nothing if it must not be stored. `asked` is when the request began.
-    fn new(status: u16, headers: Headers, body: Vec<u8>, fields: &[(String, String)], asked: SystemTime, now: SystemTime) -> Option<Entry> {
+    fn new(status: u16, headers: Headers, body: impl FnOnce() -> Arc<Body>, fields: &[(String, String)], asked: SystemTime, now: SystemTime) -> Option<Entry> {
         let control = Control::new(all(&headers, "cache-control"));
         // Parts of a body would have to be put together.
         if control.has("no-store") || status == 206 || status < 200 || Control::new(all_of(fields, "cache-control")).has("no-store") {
@@ -154,7 +166,7 @@ impl Entry {
             born: now.checked_sub(age).unwrap_or(SystemTime::UNIX_EPOCH),
             status,
             headers,
-            body,
+            body: body(),
             vary,
         })
     }
@@ -162,7 +174,7 @@ impl Entry {
         self.vary.iter().all(|(n, v)| n == "*" || joined(fields, n) == *v)
     }
     fn size(&self) -> usize {
-        self.headers.0.iter().map(|h| h.0.len() + h.1.len() + 64).sum::<usize>() + self.body.len() + 256
+        self.headers.0.iter().map(|h| h.0.len() + h.1.len() + 64).sum::<usize>() + self.body.size + 256
     }
     /// The headers that ask whether it is still right.
     pub fn conditions(&self) -> Vec<(String, String)> {
@@ -171,15 +183,51 @@ impl Entry {
     }
 }
 
+/// Without the body.
+impl Pack for Entry {
+    fn put(&self, out: &mut Vec<u8>) {
+        (self.status, self.headers.clone(), self.vary.clone()).put(out);
+        (self.born, self.lifetime, self.ask, self.strict).put(out);
+    }
+    fn get(from: &mut &[u8]) -> Option<Entry> {
+        let (status, headers, vary) = Pack::get(from)?;
+        let (born, lifetime, ask, strict) = Pack::get(from)?;
+        Some(Entry { status, headers, body: Arc::default(), vary, born, lifetime, ask, strict })
+    }
+}
+
 fn all_of<'a>(fields: &'a [(String, String)], name: &'a str) -> impl Iterator<Item = &'a str> {
     fields.iter().filter(move |f| f.0.eq_ignore_ascii_case(name)).map(|f| &*f.1)
 }
 
-fn key(url: &Url, anonymous: bool) -> (bool, String) {
+fn key(url: &Url, anonymous: bool) -> Key {
     (anonymous, url.without_fragment().to_string())
 }
 
 impl Cache {
+    /// Keeps things in a directory from now on, and takes what is there.
+    pub fn open(&mut self, dir: &Path) {
+        let Ok((disk, old)) = Disk::open(dir, &self.loaded) else { return };
+        for (key, e) in old {
+            self.clock += 1;
+            self.size += e.size();
+            self.entries.entry(key).or_default().push((Arc::new(e), self.clock));
+        }
+        self.disk = Some(disk);
+        self.shrink();
+    }
+    /// Gives something that waits until all is on the disk.
+    pub fn flush(&mut self) -> Option<Receiver<()>> {
+        Some(self.disk.as_mut()?.flush())
+    }
+    /// An entry is not there any more, unless another one has its body.
+    fn gone(&mut self, e: &Entry, heir: Option<u64>) {
+        self.size -= e.size();
+        if let (Some(d), Some(n)) = (&self.disk, e.body.number().filter(|n| Some(*n) != heir)) {
+            d.remove(n);
+        }
+    }
+
     pub fn find(&mut self, url: &Url, anonymous: bool, fields: &[(String, String)], mode: CacheMode, now: SystemTime) -> Found {
         if matches!(mode, CacheMode::NoStore | CacheMode::Reload) {
             return Found::Nothing;
@@ -190,6 +238,9 @@ impl Cache {
         let Some((e, used)) = list.and_then(|l| l.iter_mut().rev().find(|e| e.0.matches(fields))) else { return Found::Nothing };
         *used = self.clock;
         let e = e.clone();
+        if let (Some(d), Some(n)) = (&mut self.disk, e.body.number()) {
+            d.used(n);
+        }
         if matches!(mode, CacheMode::ForceCache | CacheMode::OnlyIfCached) {
             let varies = e.headers.all("vary").is_some_and(|v| v.contains('*'));
             return if varies { Found::Stale(e) } else { Found::Fresh(e) };
@@ -214,52 +265,78 @@ impl Cache {
     /// Keeps a response if that is allowed. The time is that of the request.
     #[allow(clippy::too_many_arguments)]
     pub fn store(&mut self, url: &Url, anonymous: bool, fields: &[(String, String)], status: u16, headers: &Headers, body: &[u8], asked: SystemTime, now: SystemTime) {
-        if let Some(e) = Entry::new(status, headers.clone(), body.to_vec(), fields, asked, now) {
+        let (disk, loaded) = (self.disk.as_ref().filter(|_| body.len() <= MAX_ENTRY), &self.loaded);
+        if let Some(e) = Entry::new(status, headers.clone(), || Body::new(body.to_vec(), disk, loaded), fields, asked, now) {
             self.put(key(url, anonymous), e, fields);
         }
     }
-    fn put(&mut self, key: (bool, String), e: Entry, fields: &[(String, String)]) {
+    fn put(&mut self, key: Key, e: Entry, fields: &[(String, String)]) {
         let size = e.size();
         self.clock += 1;
-        let list = self.entries.entry(key.clone()).or_default();
+        let mut list = self.entries.remove(&key).unwrap_or_default();
         // It takes the place of what would have been the answer before.
-        list.retain(|(old, _)| {
-            let gone = old.matches(fields);
-            self.size -= if gone { old.size() } else { 0 };
-            !gone
-        });
-        if size <= MAX_ENTRY {
+        let (gone, rest): (Vec<_>, Vec<_>) = list.drain(..).partition(|(old, _)| old.matches(fields));
+        list.extend(rest);
+        let fits = size <= MAX_ENTRY;
+        for (old, _) in gone {
+            self.gone(&old, e.body.number().filter(|_| fits));
+        }
+        if fits {
+            if let Some(d) = &self.disk {
+                d.put(&key, &e);
+            }
             list.push((Arc::new(e), self.clock));
             self.size += size;
         }
-        if list.is_empty() {
-            self.entries.remove(&key);
+        if !list.is_empty() {
+            self.entries.insert(key, list);
         }
-        if self.size > MAX_SIZE {
-            self.shrink();
-        }
+        self.shrink();
     }
-    /// Drops what was not used for the longest time, down to three quarters.
+    /// Drops what was not used for the longest time, down to three quarters,
+    /// if there is too much.
     fn shrink(&mut self) {
+        let most = if self.disk.is_some() { MAX_DISK } else { MAX_SIZE };
+        let loaded = self.disk.is_some() && self.loaded.load(Ordering::Relaxed) > MAX_LOADED;
+        if loaded {
+            let mut all: Vec<&(Arc<Entry>, u64)> = self.entries.values().flatten().filter(|e| e.0.body.is_loaded()).collect();
+            all.sort_unstable_by_key(|e| e.1);
+            for e in all {
+                if self.loaded.load(Ordering::Relaxed) <= MAX_LOADED / 4 * 3 {
+                    break;
+                }
+                e.0.body.unload();
+            }
+        }
+        if self.size <= most {
+            return;
+        }
         let mut all: Vec<(u64, usize)> = self.entries.values().flatten().map(|e| (e.1, e.0.size())).collect();
         all.sort_unstable();
-        let mut last = 0;
-        for (used, size) in all {
-            if self.size <= MAX_SIZE / 4 * 3 {
+        let (mut last, mut size) = (0, self.size);
+        for (used, n) in all {
+            if size <= most / 4 * 3 {
                 break;
             }
-            self.size -= size;
+            size -= n;
             last = used;
         }
+        let mut old = Vec::new();
         self.entries.retain(|_, l| {
-            l.retain(|e| e.1 > last);
+            l.retain(|e| {
+                if e.1 <= last {
+                    old.push(e.0.clone());
+                }
+                e.1 > last
+            });
             !l.is_empty()
         });
+        old.iter().for_each(|e| self.gone(e, None));
     }
 
     /// The server says that a stored response is still right. Returns it with
     /// the new headers.
-    pub fn refresh(&mut self, url: &Url, anonymous: bool, fields: &[(String, String)], old: &Entry, new: &Headers, asked: SystemTime, now: SystemTime) -> (u16, Headers, Vec<u8>) {
+    pub fn refresh(&mut self, url: &Url, anonymous: bool, fields: &[(String, String)], old: &Entry, new: &Headers, asked: SystemTime, now: SystemTime) -> (u16, Headers) {
         let mut headers = old.headers.clone();
         // These describe the stored bytes, not the empty body of the answer.
         const FIXED: [&str; 6] = ["content-length", "content-encoding", "content-type", "content-range", "transfer-encoding", "connection"];
@@ -267,15 +344,17 @@ impl Cache {
         // An age belongs to one answer only.
         headers.0.retain(|h| !h.0.eq_ignore_ascii_case("age") && !of_new.iter().any(|n| n.0.eq_ignore_ascii_case(&h.0)));
         headers.0.extend(of_new);
-        self.store(url, anonymous, fields, old.status, &headers, &old.body, asked, now);
-        (old.status, headers, old.body.clone())
+        if let Some(e) = Entry::new(old.status, headers.clone(), || old.body.clone(), fields, asked, now) {
+            self.put(key(url, anonymous), e, fields);
+        }
+        (old.status, headers)
     }
 
     /// Something has changed at this address.
     pub fn forget(&mut self, url: &Url) {
         for anonymous in [false, true] {
             for e in self.entries.remove(&key(url, anonymous)).into_iter().flatten() {
-                self.size -= e.0.size();
+                self.gone(&e.0, None);
             }
         }
     }
@@ -355,8 +434,8 @@ mod tests {
         let Found::Stale(e) = c.find(&u, false, &fields, CacheMode::Default, at(100)) else { panic!() };
         assert_eq!(e.conditions(), pairs("If-None-Match: \"1\""));
         let new = Headers(pairs("X: y\nCache-Control: max-age=70\nContent-Length: 0"));
-        let (status, h, body) = c.refresh(&u, false, &fields, &e, &new, at(100), at(100));
-        assert_eq!((status, h.get("x"), h.get("content-length"), &body[..]), (200, Some("y"), Some("4"), &b"body"[..]));
+        let (status, h) = c.refresh(&u, false, &fields, &e, &new, at(100), at(100));
+        assert_eq!((status, h.get("x"), h.get("content-length"), &e.body.get().unwrap()[..]), (200, Some("y"), Some("4"), &b"body"[..]));
         assert_eq!(look(&mut c, &u, "accept: a", CacheMode::Default, 165), 'f');
         c.forget(&u);
         assert_eq!((look(&mut c, &u, "accept: a", CacheMode::Default, 1), c.size, c.entries.len()), ('-', 0, 0));

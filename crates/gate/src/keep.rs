@@ -12,7 +12,8 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 /// All that a site stores may not take more than this.
 const MOST: u64 = 4 << 30;
-const MARK: &[u8; 8] = b"rustium1";
+/// The beginning of files that are lists of parts.
+pub const MARK: &[u8; 8] = b"rustium1";
 
 /// The logs in a directory. Nothing is stored without one.
 #[derive(Default)]
@@ -31,7 +32,7 @@ struct Log {
 }
 
 /// A number for some bytes that others hardly have (FNV-1a).
-fn sum(b: &[u8]) -> u64 {
+pub fn sum(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01b3))
 }
 /// A name for files and directories that stands for any text.
@@ -39,14 +40,14 @@ pub fn short(name: &str) -> String {
     let back: Vec<u8> = name.bytes().rev().collect();
     format!("{:016x}{:016x}", sum(name.as_bytes()), sum(&back))
 }
-fn frame(part: &[u8], out: &mut Vec<u8>) {
+pub fn frame(part: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(&(part.len() as u32).to_le_bytes());
     out.extend_from_slice(&(sum(part) as u32).to_le_bytes());
     out.extend_from_slice(part);
 }
 /// Splits a file into its parts, up to the first that is not whole. Also
 /// gives how long the good ones are.
-fn parts(b: &[u8]) -> Option<(Vec<Vec<u8>>, usize)> {
+pub fn parts(b: &[u8]) -> Option<(Vec<Vec<u8>>, usize)> {
     let mut rest = b.strip_prefix(MARK)?;
     let mut all = Vec::new();
     while let Some((head, more)) = rest.split_first_chunk::<8>() {

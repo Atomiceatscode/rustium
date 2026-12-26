@@ -32,6 +32,17 @@ impl Client {
         };
         let _ = std::thread::Builder::new().name("cookies".into()).spawn(work);
     }
+    /// Keeps the cache in a directory from now on.
+    pub fn cache_in(&self, dir: &Path) {
+        lock(&self.cache).open(dir);
+    }
+    /// Writes all of the cache, before the end.
+    pub fn save_cache(&self) {
+        let done = lock(&self.cache).flush();
+        if let Some(d) = done {
+            let _ = d.recv_timeout(Duration::from_secs(3));
+        }
+    }
     /// Writes what is new, if there is something.
     pub fn save(&self) {
         let Some(file) = self.saved.get() else { return };

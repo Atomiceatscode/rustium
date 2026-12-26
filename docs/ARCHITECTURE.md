@@ -80,6 +80,6 @@ The browser ([`ui.rs`](../crates/browser/src/ui.rs)) sends orders, such as to lo
 
 What comes from the pages is not trusted: files only open if the user has picked them, cameras only after the user has agreed, and a page cannot claim an address of another site. Frames of other sites are still in the process of the page around them.
 
-What sites store is in memory in their process, and each change is also written to the end of a log ([`saved.rs`](../crates/engine/src/saved.rs)). The first process has these logs ([`keep.rs`](../crates/gate/src/keep.rs)) in a directory for each site, so a site cannot even ask for those of another. It also saves the cookies, encrypted by Windows for the user. They are in `%LOCALAPPDATA%\Rustium\User Data` unless `--user-data-dir` says otherwise; `--incognito`, `--headless` and `--no-sandbox` keep nothing.
+What sites store is in memory in their process, and each change is also written to the end of a log ([`saved.rs`](../crates/engine/src/saved.rs)). The first process has these logs ([`keep.rs`](../crates/gate/src/keep.rs)) in a directory for each site, so a site cannot even ask for those of another. It also saves the cookies, encrypted by Windows for the user, and the HTTP cache ([`disk.rs`](../crates/net/src/disk.rs)), one file for each body. They are in `%LOCALAPPDATA%\Rustium\User Data` unless `--user-data-dir` says otherwise; `--incognito`, `--headless` and `--no-sandbox` keep nothing.
 
 Without a window (`--headless`), there is one such process for the page.

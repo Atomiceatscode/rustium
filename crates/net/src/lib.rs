@@ -11,6 +11,7 @@ pub mod coding;
 mod cookies;
 pub use cookies::{is_suffix as is_public_suffix, may_relax, same_site, site};
 pub mod data;
+mod disk;
 mod far;
 pub use far::{At, Server};
 mod h2;
@@ -553,21 +554,28 @@ impl Client {
         let asked = SystemTime::now();
         let found = if is_get { lock(&self.cache).find(url, request.anonymous, &fields, mode, asked) } else { Found::Nothing };
         let mut stale = None;
+        // The file of one may be gone.
+        let body = match &found {
+            Found::Fresh(e) | Found::Stale(e) => e.body.get(),
+            Found::Nothing => None,
+        };
+        let found = if body.is_some() { found } else { Found::Nothing };
+        let body = body.unwrap_or_default();
         match found {
             Found::Fresh(e) => {
                 mark(|m| {
                     m.cached = true;
-                    m.decoded = e.body.len();
+                    m.decoded = body.len();
                     m.encoded = e.headers.get("content-length").filter(|_| e.headers.get("content-encoding").is_some()).and_then(|l| l.trim().parse().ok()).unwrap_or(m.decoded);
                 });
-                return Ok(make((e.status, e.headers.clone(), e.body.clone())));
+                return Ok(make((e.status, e.headers.clone(), body.to_vec())));
             }
-            Found::Stale(e) if !e.conditions().is_empty() => stale = Some(e),
+            Found::Stale(e) if !e.conditions().is_empty() => stale = Some((e, body)),
             _ if mode == CacheMode::OnlyIfCached => return Err(Error::NotCached),
             _ => {}
         }
         let sent = match &stale {
-            Some(e) => fields.iter().cloned().chain(e.conditions()).collect(),
+            Some((e, _)) => fields.iter().cloned().chain(e.conditions()).collect(),
             None => fields.clone(),
         };
         let mut to = request.sink.as_ref().map(|s| Passer::new(s, url, is_get && mode != CacheMode::NoStore));
@@ -585,9 +593,10 @@ impl Client {
         if let Some(v) = headers.get("strict-transport-security") {
             lock(&self.hsts).note(url, v, now);
         }
-        if let Some(e) = stale.filter(|_| status == 304) {
+        if let Some((e, old)) = stale.filter(|_| status == 304) {
             mark(|m| m.cached = true);
-            return Ok(make(lock(&self.cache).refresh(url, request.anonymous, &fields, &e, &headers, asked, now)));
+            let (status, headers) = lock(&self.cache).refresh(url, request.anonymous, &fields, &e, &headers, asked, now);
+            return Ok(make((status, headers, old.to_vec())));
         }
         let begun = to.as_ref().is_some_and(|t| t.begun());
         let copy = to.and_then(|t| t.copy);
