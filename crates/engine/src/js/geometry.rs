@@ -72,7 +72,7 @@ pub(crate) fn client_rects(core: &mut Core, n: NodeId) -> Vec<Rect> {
 }
 
 /// Whether scrolling an element means scrolling the page.
-fn is_viewport(core: &Core, n: NodeId) -> bool {
+pub(crate) fn is_viewport(core: &Core, n: NodeId) -> bool {
     if core.quirks() {
         return core.doc.is_html(n, "body") && core.in_page(n) && !scrolls_apart(core, n);
     }
@@ -84,7 +84,7 @@ fn scrolls_apart(core: &Core, body: NodeId) -> bool {
     core.styles.get(body).is_some_and(|s| s.is_scroll_container()) && root.is_some_and(|s| s.overflow_x != Overflow::Visible && s.overflow_y != Overflow::Visible)
 }
 
-fn fragment(core: &Core, n: NodeId) -> Option<(&Fragment, f32, f32)> {
+pub(crate) fn fragment(core: &Core, n: NodeId) -> Option<(&Fragment, f32, f32)> {
     core.fragment_of(n)
 }
 fn is_inline(f: &Fragment) -> bool {
@@ -159,11 +159,19 @@ pub(crate) fn scroll_element(core: &mut Core, n: NodeId, x: Option<f32>, y: Opti
     }
     let max = scroll_range(f);
     let old = core.scroll.elements.get(&n).copied().unwrap_or_default();
-    core.move_to(Some(n), (x.unwrap_or(old.0).clamp(max.x0, max.x1), y.unwrap_or(old.1).clamp(max.y0, max.y1)), pace, by)
+    let to = (x.unwrap_or(old.0).clamp(max.x0, max.x1), y.unwrap_or(old.1).clamp(max.y0, max.y1));
+    if by {
+        core.note_way(Some(n), old, to);
+    }
+    core.move_to(Some(n), to, pace, by)
 }
 fn move_page(core: &mut Core, x: Option<f32>, y: Option<f32>, pace: Pace, by: bool) -> Option<u32> {
     let (r, (px, py)) = (core.scroll_range(), core.scroll.page);
-    core.move_to(None, (x.unwrap_or(px).clamp(r.x0, r.x1), y.unwrap_or(py).clamp(r.y0, r.y1)), pace, by)
+    let to = (x.unwrap_or(px).clamp(r.x0, r.x1), y.unwrap_or(py).clamp(r.y0, r.y1));
+    if by {
+        core.note_way(None, (px, py), to);
+    }
+    core.move_to(None, to, pace, by)
 }
 
 /// Where the edge of a box goes in what scrolls it.

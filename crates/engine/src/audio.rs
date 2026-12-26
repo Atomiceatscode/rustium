@@ -27,6 +27,12 @@ pub(crate) struct Audio {
     /// frame that comes next.
     home: Option<(Address, usize, Arc<AtomicU64>)>,
 }
+impl Audio {
+    /// Whether this is the world of a worklet.
+    pub fn is_world(&self) -> bool {
+        self.home.is_some()
+    }
+}
 struct Context {
     graph: Arc<Mutex<Graph>>,
     orders: Sender<Order>,

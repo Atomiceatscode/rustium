@@ -101,6 +101,9 @@ struct Context {
     aside: bool,
     /// Where it goes once it comes near the viewport.
     put_off: Option<(Url, ReferrerPolicy)>,
+    /// The text of its `srcdoc` it is about to show, and whether something
+    /// else had been in it.
+    text: Option<(String, bool)>,
     /// Its size has been settled at least once.
     fitted: bool,
     /// Its realm, the one around it, and how often that had been laid out
@@ -465,15 +468,13 @@ pub(super) fn arrived(vm: &mut Vm, n: NodeId) {
                 return;
             }
             let how = manner(vm, ctx, &url, false);
+            // Not before the current script is over.
+            let env = core(vm).env.clone();
+            let id = env.new_load();
             let c = &mut frames(vm).contexts[ctx as usize];
-            (c.loaded, c.loading, c.how) = (false, None, how);
-            let realm = c.realm;
-            let old = core_of(vm, realm).map(|c| (c.url.clone(), realm)).filter(|_| known.is_some());
-            show(vm, ctx, None, &url, &Markup::html(html), true);
-            if let Some(old) = old.filter(|_| frames(vm).contexts[ctx as usize].open) {
-                let was_fresh = std::mem::replace(&mut frames(vm).contexts[ctx as usize].fresh, false);
-                arrived_at(vm, ctx, old, was_fresh);
-            }
+            (c.loaded, c.loading, c.how) = (false, Some(id), how);
+            c.text = Some((html, known.is_some()));
+            env.fetcher.answer(Reply { load: id, kind: Load::Document, result: Err(String::new().into()) });
         }
         return;
     }
@@ -603,7 +604,7 @@ impl Context {
         Context {
             timed: None, held: false,
             element: None, parent: 0, opener: None, group: 0, sandbox: None, source: None, heir: None, how: How::Replace, policy: None, fresh: true, closing: false, place: [0.0; 2], popup: false, floats: false, left: 0,
-            realm, proxy, name, open: true, loading: None, loaded: true, aside: false, put_off: None, fitted: true, fit: None, came: None, before: None, note: None, asked: false, free: true, back_to: None,
+            realm, proxy, name, open: true, loading: None, loaded: true, aside: false, put_off: None, text: None, fitted: true, fit: None, came: None, before: None, note: None, asked: false, free: true, back_to: None,
         }
     }
 }
@@ -1896,6 +1897,7 @@ fn load(vm: &mut Vm, ctx: u32, mut url: Url, mut request: Request, how: How) {
     let env = core_.env.clone();
     let c = &mut core_.frames.contexts[ctx as usize];
     (c.loading, c.loaded, c.how) = (Some(id), false, how);
+    c.text = None;
     let kind = Load::Document;
     if allowed {
         if let Some(n) = core_.frames.contexts[ctx as usize].element {
@@ -1929,6 +1931,17 @@ pub(crate) fn receive(vm: &mut Vm, reply: Reply) -> Option<Reply> {
         };
         let parent = frames(vm).contexts[ctx as usize].parent;
         let parent = realm_of_context(vm, parent);
+        if let Some((html, replaces)) = frames(vm).contexts[ctx as usize].text.take() {
+            let Ok(url) = Url::parse("about:srcdoc") else { return None };
+            within(vm, parent, |vm| {
+                show(vm, ctx, None, &url, &Markup::html(html), true);
+                if let Some(old) = old.filter(|_| replaces && frames(vm).contexts[ctx as usize].open) {
+                    let was_fresh = std::mem::replace(&mut frames(vm).contexts[ctx as usize].fresh, false);
+                    arrived_at(vm, ctx, old, was_fresh);
+                }
+            });
+            return None;
+        }
         within(vm, parent, |vm| core(vm).tell_violations(None));
         let mut first = None;
         if let Some((url, initiator, start)) = frames(vm).contexts[ctx as usize].timed.take() {
@@ -3141,8 +3154,7 @@ fn go(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
 }
 pub(super) fn set(vm: &mut Vm, o: ObjId, key: PropKey, v: Value) -> Res<Option<bool>> {
     if let Some(g) = behind(vm, o) {
-        vm.set(g, key, v)?;
-        return Ok(Some(true));
+        return vm.set_with(g, key, v, Value::Obj(g)).map(Some);
     }
     let set = get_own(vm, o, key)?.filter(|p| p.is_accessor()).map(|p| vm.accessor_parts(p.value).1);
     if let Some(f @ Value::Obj(_)) = set {

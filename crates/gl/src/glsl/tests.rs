@@ -29,6 +29,12 @@ fn right_shaders() {
     good(false, "#extension GL_OES_standard_derivatives : enable\n#ifdef GL_ES\nprecision highp float;\n#endif\n#define F(x) dFdx(x)\nvoid main() { gl_FragColor = vec4(F(gl_FragCoord.x)); }");
 }
 #[test]
+fn names_of_gl_as_macros() {
+    // three.js begins its shaders like this.
+    good(false, "#version 300 es\n#define varying in\nlayout(location = 0) out highp vec4 pc_fragColor;\n#define gl_FragColor pc_fragColor\nprecision highp float; varying vec2 v; void main() { gl_FragColor = vec4(v, 0, 1); }");
+    bad(false, "#define GL_x 1\nvoid main() {}", "reserved");
+}
+#[test]
 fn wrong_shaders() {
     bad(false, "void main() { gl_FragColor = vec4(0); float a = 1.0; }", "No precision");
     bad(true, "void main() { gl_Position = vec3(0); }", "cannot convert");

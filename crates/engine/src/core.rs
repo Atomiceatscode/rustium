@@ -8,7 +8,7 @@ use crate::{forms, images, webfonts::PageFonts};
 use rustium_css::style::{ContentItem, Display, Image, Overflow, BOTTOM, LEFT, RIGHT, TOP, WritingMode};
 use rustium_css::selector::state::VALIDITY;
 use rustium_css::{Feature, MatchContext, PseudoElement, StyleTree, Stylesheet, Stylist, Viewport};
-use rustium_dom::{Document, NodeId};
+use rustium_dom::{Document, Element, NodeId};
 use rustium_html::{Options, Step, TreeBuilder};
 use rustium_layout::{TextRun, layout_document, Scrollbars, FontContext, Fragment, FragmentKind, PageUnits};
 use rustium_net::{decode_sheet, mime_essence, Guard, Place, ReferrerPolicy, Request, Response};
@@ -322,6 +322,30 @@ pub(crate) struct ImageState {
     pub clean: bool,
 }
 
+/// Something that the parser will come to.
+pub(crate) struct Coming {
+    url: Url,
+    cors: Cors,
+    script: bool,
+    asker: Asker,
+    policy: Option<ReferrerPolicy>,
+}
+/// Whether a `<meta>` changes what may be loaded, or how.
+fn brings_policy(e: &Element) -> bool {
+    e.attr("content").is_some()
+        && (e.attr("name").is_some_and(|m| m.eq_ignore_ascii_case("referrer"))
+            || e.attr("http-equiv").is_some_and(|h| h.eq_ignore_ascii_case("content-security-policy")))
+}
+/// What policies want to know about an element.
+fn asker_from(e: &Element, node: Option<NodeId>, parser_inserted: bool) -> Asker {
+    let mut nonce = e.state.nonce.as_deref().or(e.attr("nonce")).unwrap_or("").trim().to_string();
+    // Markup that was broken into must not count.
+    let odd = |s: &str| ["<script", "<style", "<link"].iter().any(|t| s.to_ascii_lowercase().contains(t));
+    if e.attrs.iter().any(|a| odd(&a.name) || odd(&a.value)) {
+        nonce.clear();
+    }
+    Asker { node, nonce, parser_inserted, integrity: e.attr("integrity").unwrap_or("").to_string(), what: None, dest: None }
+}
 /// A script or style sheet requested before the parser got to it.
 pub(crate) enum Preload {
     Pending(Vec<Kind>),
@@ -449,6 +473,10 @@ pub struct Core {
     pub(crate) choosing: Vec<NodeId>,
     /// The viewport is not what it was when they were chosen.
     pub(crate) refitted: bool,
+    /// Which way things were last scrolled by some amount, across and down.
+    pub(crate) ways: HashMap<Option<NodeId>, [f32; 2]>,
+    /// Whether queries about scrolling may have another answer.
+    pub(crate) states_due: bool,
     /// Elements that show something else once they are displayed.
     pub(crate) holders: Vec<NodeId>,
     /// All of the document can be edited (`designMode`).
@@ -531,6 +559,10 @@ pub struct Core {
     /// Some canvas was drawn on since the last frame.
     pub(crate) canvas_changed: bool,
     pub(crate) preloads: HashMap<String, Preload>,
+    /// What the last styling has looked at, if that is not everything.
+    pub(crate) just_styled: Option<HashSet<NodeId>>,
+    /// What the page will want, with a gap for each policy to be read before.
+    coming: VecDeque<Option<Coming>>,
     pub(crate) pending_sheets: usize,
     /// Requests that delay the `load` event.
     pub(crate) pending: usize,
@@ -538,7 +570,9 @@ pub struct Core {
     pub(crate) background: usize,
     pub(crate) web_fonts: PageFonts,
     /// Computed styles depend on font metrics.
-    pub(crate) font_units: bool,
+    pub(crate) font_units: std::cell::Cell<bool>,
+    /// The same of a style that a script has asked for.
+    pub(crate) font_units_told: std::cell::Cell<bool>,
     pub(crate) stylist: Option<Stylist>,
     pub(crate) styles: StyleTree,
     /// The styles for layout, if there is any `zoom`.
@@ -654,6 +688,7 @@ pub struct Core {
     pub(crate) seat: Option<crate::service::Seat>,
     /// Its audio contexts.
     pub(crate) audio: crate::audio::Audio,
+    pub(crate) drawing: crate::js::drawing::Drawing,
 }
 
 impl Core {
@@ -725,6 +760,8 @@ impl Core {
             waking: None,
             choosing: Vec::new(),
             refitted: false,
+            ways: HashMap::new(),
+            states_due: false,
             holders: Vec::new(),
             design: false,
             histories: HashMap::new(),
@@ -775,11 +812,14 @@ impl Core {
             cookie_news: Default::default(),
             canvas_changed: false,
             preloads: HashMap::new(),
+            coming: VecDeque::new(),
+            just_styled: None,
             pending_sheets: 0,
             pending: 0,
             background: 0,
             web_fonts: PageFonts::default(),
-            font_units: false,
+            font_units: Default::default(),
+            font_units_told: Default::default(),
             stylist: None,
             styles: StyleTree::default(),
             zoomed: None,
@@ -852,6 +892,7 @@ impl Core {
             worker: None,
             seat: None,
             audio: Default::default(),
+            drawing: Default::default(),
         };
         if scripting && !markup.is_xml() {
             c.preload(&markup.text);
@@ -952,14 +993,9 @@ impl Core {
     /// Finds the scripts and style sheets of a page and requests them, so
     /// that they do not have to wait for each other.
     fn preload(&mut self, html: &str) {
-        // They would go around the policies.
-        if !self.rules.csp.is_empty() || html.to_ascii_lowercase().contains("content-security-policy") || html.contains("referrer") {
-            return;
-        }
         let doc = rustium_html::parse(html, true);
         let base = base_url(&doc, &self.url, &self.url);
         let encode = crate::encoding::query_encoder(self.charset());
-        let mut wanted = Vec::new();
         for n in doc.descendants(doc.page) {
             let Some(e) = doc.element(n) else { continue };
             let rel = || e.attr("rel").unwrap_or("").to_ascii_lowercase();
@@ -967,6 +1003,10 @@ impl Core {
                 "script" if e.attr("nomodule").is_none() => doc.script_address(n),
                 "link" if rel() == "stylesheet" || rel() == "modulepreload" => e.attr("href"),
                 "link" if rel() == "preload" && matches!(e.attr("as"), Some("script" | "style")) => e.attr("href"),
+                "meta" if brings_policy(e) => {
+                    self.coming.push_back(None);
+                    continue;
+                }
                 _ => None,
             };
             let media = e.attr("media").is_none_or(|m| {
@@ -975,18 +1015,41 @@ impl Core {
             if let Some(url) = link.filter(|l| !l.trim().is_empty() && media).and_then(|l| Url::parse_encoding(l, Some(&base), encode.as_ref().map(|e| e as _)).ok()) {
                 let cors = e.attr("crossorigin");
                 let module = rel() == "modulepreload" || e.attr("type").is_some_and(|t| t.trim().eq_ignore_ascii_case("module"));
-                wanted.push((url, if module { Cors::of_module(cors) } else { Cors::from_attr(cors) }, e.name == "script", module));
+                let script = e.name == "script";
+                let mut asker = asker_from(e, None, script);
+                asker.what = Some(if script || module || e.attr("as") == Some("script") { Use::Script } else { Use::Style });
+                let cors = if module { Cors::of_module(cors) } else { Cors::from_attr(cors) };
+                let policy = e.attr("referrerpolicy").and_then(ReferrerPolicy::parse);
+                self.coming.push_back(Some(Coming { url, cors, script, asker, policy }));
             }
         }
-        for (url, cors, script, module) in wanted {
-            let key = url.to_string();
-            if matches!(url.scheme.as_str(), "http" | "https") && !self.preloads.contains_key(&key) {
-                self.preloads.insert(key.clone(), Preload::Pending(Vec::new()));
-                self.because = Some(if script { "script" } else { "link" });
-                self.asker.what = Some(if script || module { Use::Script } else { Use::Style });
-                self.request_as(Kind::Preload(key), url, "*/*", cors);
-                self.because = None;
+        self.preload_more();
+    }
+    /// Requests what comes before the next `<meta>` with a policy, which has
+    /// to be read before anything behind it is asked for.
+    fn preload_more(&mut self) {
+        while let Some(Some(c)) = self.coming.pop_front() {
+            let key = c.url.to_string();
+            if !matches!(c.url.scheme.as_str(), "http" | "https") || self.preloads.contains_key(&key) {
+                continue;
             }
+            // What is against a policy is told about when it is really used.
+            let (told, what) = (crate::policy::Violations::default(), c.asker.what.unwrap_or(Use::Script));
+            policy::allows_url(&self.rules.csp, &told, what, &c.url, &c.url, &c.asker);
+            if !self.rules.integrity.is_empty() {
+                policy::allows_unchecked(&self.rules, &told, what, &c.url, c.cors != Cors::No && policy::is_known(&c.asker.integrity));
+            }
+            if !told.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                continue;
+            }
+            self.preloads.insert(key.clone(), Preload::Pending(Vec::new()));
+            self.because = Some(if c.script { "script" } else { "link" });
+            (self.asker, self.asker_policy) = (c.asker, c.policy);
+            let accept = if what == Use::Style { "text/css,*/*;q=0.1" } else { "*/*" };
+            if !self.request_as(Kind::Preload(key.clone()), c.url, accept, c.cors) {
+                self.preloads.remove(&key);
+            }
+            self.because = None;
         }
     }
 
@@ -1107,14 +1170,7 @@ impl Core {
     }
     /// What policies want to know about an element.
     pub(crate) fn asker_of(&self, n: NodeId, parser_inserted: bool) -> Asker {
-        let Some(e) = self.doc.element(n) else { return Asker::default() };
-        let mut nonce = e.state.nonce.as_deref().or(e.attr("nonce")).unwrap_or("").trim().to_string();
-        // Markup that was broken into must not count.
-        let odd = |s: &str| ["<script", "<style", "<link"].iter().any(|t| s.to_ascii_lowercase().contains(t));
-        if e.attrs.iter().any(|a| odd(&a.name) || odd(&a.value)) {
-            nonce.clear();
-        }
-        Asker { node: Some(n), nonce, parser_inserted, integrity: e.attr("integrity").unwrap_or("").to_string(), what: None, dest: None }
+        self.doc.element(n).map(|e| asker_from(e, Some(n), parser_inserted)).unwrap_or_default()
     }
     /// The `referrerpolicy` of an element.
     pub(crate) fn policy_of(&self, n: NodeId) -> Option<ReferrerPolicy> {
@@ -1134,6 +1190,12 @@ impl Core {
     }
     /// Reads the policies that a `<meta>` brings.
     pub(crate) fn read_meta(&mut self, n: NodeId) {
+        self.apply_meta(n);
+        if !self.coming.is_empty() && self.doc.element(n).is_some_and(brings_policy) {
+            self.preload_more();
+        }
+    }
+    fn apply_meta(&mut self, n: NodeId) {
         let Some(e) = self.doc.element(n) else { return };
         let Some(content) = e.attr("content") else { return };
         if e.attr("name").is_some_and(|m| m.eq_ignore_ascii_case("referrer")) {
@@ -1440,7 +1502,7 @@ impl Core {
     /// Requests background images used by the current styles.
     fn collect_backgrounds(&mut self) {
         let mut urls: Vec<Rc<str>> = Vec::new();
-        for n in self.doc.flat_descendants(self.doc.page) {
+        for n in self.styled_now() {
             if let Some(e) = self.doc.element(n).filter(|e| e.ns == rustium_dom::Namespace::Svg && matches!(e.name.as_str(), "image" | "feImage")) {
                 let url = rustium_paint::href(e).filter(|u| !u.is_empty() && !u.starts_with('#'));
                 urls.extend(url.filter(|u| !self.images.contains_key(*u)).map(Rc::from));
@@ -1472,13 +1534,25 @@ impl Core {
         }
     }
 
+    /// The elements that can have a style now which they did not have before.
+    fn styled_now(&self) -> Vec<NodeId> {
+        match &self.just_styled {
+            Some(l) => {
+                let mut l: Vec<NodeId> = l.iter().copied().collect();
+                l.sort_unstable_by_key(|n| n.0);
+                l
+            }
+            None => self.doc.flat_descendants(self.doc.page),
+        }
+    }
+
     /// Requests other documents that SVG elements refer to parts of.
     fn collect_externals(&mut self) {
         use rustium_css::style::SvgPaint;
         let mut found: Vec<String> = Vec::new();
         let outside: Vec<NodeId> = self.doc.externals.values().copied().filter(|&n| n != self.doc.page).collect();
         let outside: Vec<NodeId> = outside.into_iter().flat_map(|r| self.doc.descendants(r)).collect();
-        for n in self.doc.flat_descendants(self.doc.page).into_iter().chain(outside) {
+        for n in self.styled_now().into_iter().chain(outside) {
             let Some(e) = self.doc.element(n).filter(|e| e.ns == rustium_dom::Namespace::Svg) else { continue };
             let mut add = |url: &str| {
                 let base = url.trim().split_once('#').map_or("", |u| u.0);
@@ -1621,7 +1695,7 @@ impl Core {
                 };
                 self.web_fonts.receive(&url, data);
                 self.js.vitals.refonted = true;
-                self.mark(if self.font_units { Dirty::Style } else { Dirty::Layout });
+                self.mark(if self.font_units.get() || self.font_units_told.get() { Dirty::Style } else { Dirty::Layout });
             }
             _ => {}
         }
@@ -1630,7 +1704,8 @@ impl Core {
     /// Requests the web fonts the page's text needs.
     pub(crate) fn collect_fonts(&mut self, restyled: bool) {
         if restyled {
-            self.web_fonts.find_needed(&self.doc, &self.styles);
+            let some = self.just_styled.take();
+            self.web_fonts.find_needed(&self.doc, &self.styles, some);
         }
         let missing = self.web_fonts.missing(&self.env.fonts.borrow());
         for u in missing {
@@ -1787,6 +1862,7 @@ impl Core {
             self.add_shadow_sheets(&mut stylist);
             if let Some(old) = self.stylist.take() {
                 stylist.containers.sizes = old.containers.sizes;
+                stylist.containers.states = old.containers.states;
             }
             if stylist.asks_for(VALIDITY) {
                 self.refresh_validity();
@@ -1798,7 +1874,7 @@ impl Core {
         self.web_fonts.install(&mut fonts);
         let units = PageUnits::new(&mut fonts);
         self.style_all(&units, false);
-        self.font_units = units.used.get();
+        self.font_units.set(units.used.get());
         drop(units);
         drop(fonts);
         self.collect_backgrounds();
@@ -1815,7 +1891,7 @@ impl Core {
         self.web_fonts.install(&mut fonts);
         let units = PageUnits::new(&mut fonts);
         let done = self.style_touched(&units, false);
-        self.font_units |= units.used.get();
+        self.font_units.set(self.font_units.get() | units.used.get());
         drop(units);
         drop(fonts);
         if done {
@@ -1863,7 +1939,7 @@ impl Core {
         self.web_fonts.install(&mut fonts);
         let units = PageUnits::new(&mut fonts);
         let done = self.style_moved(&units);
-        self.font_units |= units.used.get();
+        self.font_units.set(self.font_units.get() | units.used.get());
         drop(units);
         drop(fonts);
         if !done {
@@ -1895,7 +1971,7 @@ impl Core {
     pub fn update(&mut self) {
         self.update_once();
         // Timelines go by the layout, and styles by them.
-        if (self.motion.unguided || !self.motion.guided.is_empty() && self.guided_by != self.generation) && self.guide() {
+        if (self.motion.unguided || self.motion.is_guided() && self.guided_by != self.generation) && self.guide() {
             self.update_once();
         }
         self.guided_by = self.generation;
@@ -1947,13 +2023,14 @@ impl Core {
             if changed.is_none() || !self.style_touched(&units, true) {
                 self.style_all(&units, true);
             }
-            self.font_units |= units.used.get();
+            self.font_units.set(self.font_units.get() | units.used.get());
             drop(units);
             self.collect_backgrounds();
         }
         drop(fonts);
         self.dirty = Dirty::Clean;
         self.generation += 1;
+        self.states_due = true;
         self.rects.replace(None);
         if self.seek_fragment && self.is_ready() {
             self.seek_fragment = self.parser.is_some() || !self.is_all_found();
@@ -2044,6 +2121,77 @@ impl Core {
     /// How much larger an element is shown than its styles say, by `zoom`.
     pub(crate) fn zoom_of(&self, n: NodeId) -> f32 {
         if self.zoomed.is_some() { self.styles.zoom_of(&self.doc, n) } else { 1.0 }
+    }
+
+    /// Notes that something was scrolled from one place to another, not just
+    /// to a place.
+    pub(crate) fn note_way(&mut self, at: Option<NodeId>, from: (f32, f32), to: (f32, f32)) {
+        let way = self.ways.entry(at).or_default();
+        for (w, d) in way.iter_mut().zip([to.0 - from.0, to.1 - from.1]) {
+            if d != 0.0 {
+                *w = d;
+            }
+        }
+        self.states_due = true;
+    }
+    /// Whether a frame has to look at the scrolling again.
+    pub(crate) fn wonders(&self) -> bool {
+        self.states_due && self.stylist.as_ref().is_some_and(|s| s.containers.asks_scrolling())
+    }
+    /// Looks at what queries ask about scrolling. Returns whether styles have
+    /// to follow.
+    pub(crate) fn look_at_scrolling(&mut self) -> bool {
+        if !std::mem::take(&mut self.states_due) {
+            return false;
+        }
+        let Some(watched) = self.stylist.as_ref().map(|s| s.containers.watched()) else { return false };
+        let mut now: HashMap<NodeId, rustium_css::container::ScrollState> = HashMap::new();
+        if !watched.is_empty() {
+            fn visit(f: &Fragment, watched: &[NodeId], visitor: &mut dyn FnMut(NodeId, &Fragment)) {
+                if let Some(n) = f.node.filter(|n| watched.contains(n)) {
+                    visitor(n, f);
+                }
+                f.children.iter().chain(f.foreign.iter()).for_each(|c| visit(c, watched, visitor));
+            }
+            let sides = |r: Rect, at: (f32, f32), on: (Overflow, Overflow)| {
+                let (x, y) = (on.0 != Overflow::Hidden, on.1 != Overflow::Hidden);
+                [y && at.1 > r.y0 + 0.5, x && at.0 < r.x1 - 0.5, y && at.1 < r.y1 - 0.5, x && at.0 > r.x0 + 0.5]
+            };
+            let scrolled = |at: Option<NodeId>| self.ways.get(&at).map_or([false; 4], |w| [w[1] < 0.0, w[0] > 0.0, w[1] > 0.0, w[0] < 0.0]);
+            let root = self.doc.document_element();
+            let mut look = |n: NodeId, f: &Fragment| {
+                let s = now.entry(n).or_default();
+                let (x, y) = f.stuck;
+                s.stuck = [y > 0.0, x < 0.0, y < 0.0, x > 0.0];
+                if Some(n) == root {
+                    s.scrollable = sides(self.scroll_range(), self.scroll.page, self.styles.overflow);
+                    s.scrolled = scrolled(None);
+                } else if f.style.is_scroll_container() && matches!(f.kind, FragmentKind::Box) {
+                    let at = self.scroll.elements.get(&n).copied().unwrap_or_default();
+                    s.scrollable = sides(rustium_paint::scroll_range(f), at, (f.style.overflow_x, f.style.overflow_y));
+                    s.scrolled = scrolled(Some(n));
+                }
+            };
+            if let Some(l) = &self.layout {
+                visit(l, &watched, &mut look);
+            }
+            for n in watched {
+                let on = self.snaps.holds(n);
+                if on != [false; 2] {
+                    now.entry(n).or_default().snapped = on;
+                }
+            }
+        }
+        let Some(stylist) = &mut self.stylist else { return false };
+        let old = std::mem::replace(&mut stylist.containers.states, now);
+        let states = &stylist.containers.states;
+        let of = |all: &HashMap<NodeId, rustium_css::container::ScrollState>, n: &NodeId| all.get(n).copied().unwrap_or_default();
+        let changed: Vec<NodeId> = old.keys().chain(states.keys()).filter(|n| of(&old, n) != of(states, n)).copied().collect();
+        changed.iter().for_each(|&n| self.touched.mark(n, true));
+        if !changed.is_empty() {
+            self.mark(Dirty::Some);
+        }
+        !changed.is_empty()
     }
 
     /// Brings styles up to date, for which the layout may be needed.
@@ -2301,7 +2449,24 @@ impl Core {
             if self.selected.is_some() || !self.highlights.is_empty() || !self.pointed_at.found.is_empty() {
                 scene.highlights = self.highlighted();
             }
+            res.times += 1;
+            // Scripts may have to draw something for it first.
+            let before = (!res.painters.is_empty()).then(|| canvas.pixels.clone());
             paint(&scene, canvas, &mut self.env.fonts.borrow_mut(), &mut res);
+            if let Some(before) = before.filter(|_| !res.wanted.is_empty()) {
+                drop(scene);
+                self.res = res;
+                self.draw_wanted();
+                res = std::mem::take(&mut self.res);
+                canvas.pixels = before;
+                if let Some(l) = &self.layout {
+                    let mut scene = self.scene(l);
+                    if self.selected.is_some() || !self.highlights.is_empty() || !self.pointed_at.found.is_empty() {
+                        scene.highlights = self.highlighted();
+                    }
+                    paint(&scene, canvas, &mut self.env.fonts.borrow_mut(), &mut res);
+                }
+            }
         }
         self.res = res;
         let bars = self.page_scrollbars();
@@ -2393,6 +2558,7 @@ impl Core {
             self.mark(Dirty::Layout);
         }
         self.generation += 1;
+        self.states_due = true;
         if self.scripting {
             let target = Some(n.unwrap_or(self.doc.page));
             for kind in ["scroll", "scrollend"].into_iter().take(1 + end as usize) {

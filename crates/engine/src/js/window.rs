@@ -113,7 +113,7 @@ pub(crate) fn next_wake(core: &Core) -> Option<Instant> {
     let refits = core.refitted && !core.choosing.is_empty();
     // Nobody sees frames of a hidden page.
     let holds = core.transition.holds() || core.js.scripts.hidden;
-    let frame = !holds && (core.transition.on || refits || !t.frames.is_empty() || (t.watching && t.seen != core.generation));
+    let frame = !holds && (core.transition.on || refits || core.wonders() || !t.frames.is_empty() || (t.watching && t.seen != core.generation));
     let frame = frame.then_some(t.last_frame + FRAME);
     let glide = core.is_moving().then_some(core.motion.now + FRAME);
     let glide = glide.filter(|_| !core.js.scripts.hidden);
@@ -131,7 +131,7 @@ pub(crate) fn next_wake(core: &Core) -> Option<Instant> {
 pub(crate) fn is_busy(core: &Core, within: f64) -> bool {
     let t = &core.js.timers;
     let soon = t.now() + within;
-    !core.tasks.is_empty() || core.is_moving() || core.motion.is_busy(within) || t.list.iter().any(|t| t.every.is_none() && t.due <= soon)
+    !core.tasks.is_empty() || core.drawing.is_busy() || core.is_moving() || core.motion.is_busy(within) || t.list.iter().any(|t| t.every.is_none() && t.due <= soon)
 }
 
 /// Marks the start of code that the event loop runs.
@@ -161,6 +161,7 @@ pub(super) fn tick_until(vm: &mut Vm, end: Option<Instant>) {
         checkpoint(vm);
     }
     super::vitals::timed(vm, script::advance);
+    super::drawing::tick(vm);
     if core(vm).has_storage_news() {
         storage_news(vm);
     }
@@ -356,7 +357,7 @@ pub(super) fn frame(vm: &mut Vm, time: f64) {
     let t = &mut js(vm).timers;
     let is_idle = t.frames.is_empty() && !t.watching && !reveals;
     let is_idle = is_idle && !core(vm).transition.on;
-    if is_idle && core(vm).placed.is_empty() && !core(vm).has_skipping() && !core(vm).refitted && core(vm).choosing.is_empty() && core(vm).holders.is_empty() {
+    if is_idle && core(vm).placed.is_empty() && !core(vm).has_skipping() && !core(vm).refitted && core(vm).choosing.is_empty() && core(vm).holders.is_empty() && !core(vm).wonders() {
         return;
     }
     super::vitals::rendering(vm, false);
@@ -395,6 +396,9 @@ pub(super) fn frame(vm: &mut Vm, time: f64) {
     // What a frame shows is what boxes with fallbacks stay with.
     super::frames::refit(vm);
     core(vm).update();
+    if core(vm).look_at_scrolling() {
+        core(vm).update();
+    }
     core(vm).keep_places();
     if core(vm).has_skipping() {
         crate::skipping::step(vm);

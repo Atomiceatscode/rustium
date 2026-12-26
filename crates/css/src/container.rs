@@ -60,6 +60,21 @@ pub struct Axes {
 struct Needs {
     axes: Axes,
     anchored: bool,
+    scroll: bool,
+}
+
+/// How something scrolls or is scrolled: what `scroll-state()` asks about
+/// (CSS Conditional 5 §4). Sides are top, right, bottom and left.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScrollState {
+    /// The edges that a sticky box is held at.
+    pub stuck: [bool; 4],
+    /// Whether something rests at it, across and down.
+    pub snapped: [bool; 2],
+    /// Where there is more to see.
+    pub scrollable: [bool; 4],
+    /// Where the last scrolling by some amount went.
+    pub scrolled: [bool; 4],
 }
 
 /// What happens to a box that is laid out as if it had no contents, or that
@@ -92,6 +107,11 @@ impl ComputedStyle {
     /// Whether queries can ask how it is placed.
     pub fn is_anchored_container(&self) -> bool {
         !self.raw.is_empty() && self.raw("container-type").is_some_and(|v| v.iter().any(|t| t.is_ident("anchored")))
+    }
+
+    /// Whether queries can ask how it is scrolled.
+    pub fn is_scroll_state_container(&self) -> bool {
+        !self.raw.is_empty() && self.raw("container-type").is_some_and(|v| v.iter().any(|t| t.is_ident("scroll-state")))
     }
 
     /// Whether it is a kind of box that containment works for.
@@ -177,6 +197,10 @@ pub struct Containers {
     pub sizes: HashMap<NodeId, (f32, f32)>,
     /// The `position-try-fallbacks` in use there.
     pub fallbacks: HashMap<NodeId, Rc<[Token]>>,
+    /// How they were scrolled when that was last looked at.
+    pub states: HashMap<NodeId, ScrollState>,
+    /// Whether some style depends on that.
+    pub(crate) scrolled: Cell<bool>,
     /// Styles of elements that queries can be about.
     pub(crate) styles: RefCell<HashMap<NodeId, Rc<ComputedStyle>>>,
     /// Whether some style depends on the size of a container.
@@ -196,6 +220,16 @@ impl Containers {
     /// Whether styles have to follow the layout.
     pub fn follow_layout(&self) -> bool {
         self.sized.get() && self.styles.borrow().values().any(|s| s.container_axes() != Axes::default() || s.is_anchored_container())
+    }
+    pub fn asks_scrolling(&self) -> bool {
+        self.scrolled.get()
+    }
+    /// The boxes that somebody wants to know the scrolling of.
+    pub fn watched(&self) -> Vec<NodeId> {
+        if !self.scrolled.get() {
+            return Vec::new();
+        }
+        self.styles.borrow().iter().filter(|(_, s)| s.is_scroll_state_container()).map(|e| *e.0).collect()
     }
     pub fn is_container(&self, n: NodeId) -> bool {
         self.styles.borrow().get(&n).is_some_and(|s| s.container_axes() != Axes::default())
@@ -246,12 +280,15 @@ impl Around<'_> {
 
     fn query(&self, q: &Query, n: NodeId, own: bool, beside: bool) -> Option<bool> {
         let needed = needs(&q.condition)?;
+        if needed.scroll {
+            self.all.scrolled.set(true);
+        }
         let styles = self.all.styles.borrow();
         let mut at = if own { Some(n) } else { self.doc.flat_parent(n) };
         while let Some(p) = at {
             if let Some(s) = styles.get(&p) {
                 let axes = s.container_axes();
-                let fits = (axes.width || !needed.axes.width) && (axes.height || !needed.axes.height) && (!needed.anchored || s.is_anchored_container()) && !(beside && p == n && (needed.axes.width || needed.axes.height));
+                let fits = (axes.width || !needed.axes.width) && (axes.height || !needed.axes.height) && (!needed.anchored || s.is_anchored_container()) && (!needed.scroll || s.is_scroll_state_container()) && !(beside && p == n && (needed.axes.width || needed.axes.height));
                 if fits && q.name.as_ref().is_none_or(|name| s.is_named(name)) {
                     return self.condition(&q.condition, p, s);
                 }
@@ -274,6 +311,7 @@ impl Around<'_> {
                 Kind::Size => this.size(t, p, s, size),
                 Kind::Style => this.style(t, p, s),
                 Kind::Anchored => this.anchored(t, p, s),
+                Kind::Scroll => this.scrolling(t, p, s),
                 Kind::Other => None,
             })
         })?
@@ -347,6 +385,54 @@ impl Around<'_> {
         Some(crate::tries::asks_for(query, got.map(|t| &**t), cb, s.text.course()))
     }
 
+    fn scrolling(&self, t: &[Token], n: NodeId, s: &ComputedStyle) -> Option<bool> {
+        let (feature, value) = scroll_query(t)?;
+        let v = match value {
+            Some(v) => match &self.with(n, s, |c| c.value(v))?[..] {
+                [Token::Ident(v)] if is_scroll_value(feature, v) => v.to_ascii_lowercase(),
+                _ => return None,
+            },
+            None => "any".into(),
+        };
+        let now = self.all.states.get(&n).copied().unwrap_or_default();
+        let c = s.text.course();
+        let (block, inline) = (c.block_sides(), c.inline_sides());
+        if feature == "snapped" {
+            let [x, y] = now.snapped;
+            let (down, along) = if s.is_vertical() { (x, y) } else { (y, x) };
+            return Some(match &*v {
+                "none" => !x && !y,
+                "any" => x || y,
+                "x" => x,
+                "y" => y,
+                "block" => down,
+                "inline" => along,
+                _ => x && y,
+            });
+        }
+        let on = match feature {
+            "stuck" => now.stuck,
+            "scrollable" => now.scrollable,
+            _ => now.scrolled,
+        };
+        Some(match &*v {
+            "none" => on == [false; 4],
+            "any" => on != [false; 4],
+            "top" => on[0],
+            "right" => on[1],
+            "bottom" => on[2],
+            "left" => on[3],
+            "y" => on[0] || on[2],
+            "x" => on[1] || on[3],
+            "block" => on[block[0]] || on[block[1]],
+            "inline" => on[inline[0]] || on[inline[1]],
+            "block-start" => on[block[0]],
+            "block-end" => on[block[1]],
+            "inline-start" => on[inline[0]],
+            _ => on[inline[1]],
+        })
+    }
+
     fn style(&self, t: &[Token], n: NodeId, s: &ComputedStyle) -> Option<bool> {
         self.with(n, s, |c| c.style(t, &mut false))
     }
@@ -364,12 +450,38 @@ fn fallback_query(t: &[Token]) -> Option<&[Token]> {
     }
 }
 
+fn is_scroll_value(feature: &str, v: &str) -> bool {
+    let v = v.to_ascii_lowercase();
+    match &*v {
+        "none" => true,
+        "x" | "y" | "block" | "inline" => feature != "stuck",
+        "both" => feature == "snapped",
+        "top" | "right" | "bottom" | "left" | "block-start" | "block-end" | "inline-start" | "inline-end" => feature != "snapped",
+        _ => false,
+    }
+}
+/// What `(stuck: top)` and the like ask about, and the value if there is one.
+fn scroll_query(t: &[Token]) -> Option<(&'static str, Option<&[Token]>)> {
+    let Token::Ident(k) = t.first()? else { return None };
+    let feature = ["stuck", "snapped", "scrollable", "scrolled"].into_iter().find(|f| k.eq_ignore_ascii_case(f))?;
+    match trim(&t[1..]) {
+        [] => Some((feature, None)),
+        [Token::Colon, v @ ..] => {
+            let v = trim(v);
+            let fits = matches!(v, [Token::Ident(v)] if is_scroll_value(feature, v)) || crate::substitute::is_pending(v);
+            fits.then_some((feature, Some(v)))
+        }
+        _ => None,
+    }
+}
+
 /// What the axes are that a condition needs, or nothing if it has parts that
 /// are not known and so never holds.
 fn needs(t: &[Token]) -> Option<Needs> {
     let axes = Cell::new(Axes::default());
     let known = Cell::new(true);
     let anchored = Cell::new(false);
+    let scroll = Cell::new(false);
     if !t.is_empty() {
         check(t, &|kind, t| {
             match kind {
@@ -405,6 +517,12 @@ fn needs(t: &[Token]) -> Option<Needs> {
                         known.set(false);
                     }
                 }
+                Kind::Scroll => {
+                    scroll.set(true);
+                    if scroll_query(t).is_none() {
+                        known.set(false);
+                    }
+                }
                 Kind::Other => known.set(false),
             }
             Some(None)
@@ -412,7 +530,7 @@ fn needs(t: &[Token]) -> Option<Needs> {
     }
     // Conditions with unknown parts can still hold through the others, but
     // no container is right for them.
-    known.get().then_some(Needs { axes: axes.get(), anchored: anchored.get() })
+    known.get().then_some(Needs { axes: axes.get(), anchored: anchored.get(), scroll: scroll.get() })
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -420,6 +538,7 @@ enum Kind {
     Size,
     Style,
     Anchored,
+    Scroll,
     Other,
 }
 
@@ -467,6 +586,7 @@ fn part<'a>(
         Token::OpenParen => kind,
         Token::Function(f) if f.eq_ignore_ascii_case("style") && kind == Kind::Size => Kind::Style,
         Token::Function(f) if f.eq_ignore_ascii_case("anchored") && kind == Kind::Size => Kind::Anchored,
+        Token::Function(f) if f.eq_ignore_ascii_case("scroll-state") && kind == Kind::Size => Kind::Scroll,
         Token::Function(_) => Kind::Other,
         _ => return None,
     };
@@ -479,7 +599,7 @@ fn part<'a>(
     let nested = kind != Kind::Other
         && match inner.first() {
             Some(Token::OpenParen) => true,
-            Some(Token::Function(f)) => kind == Kind::Size && (f.eq_ignore_ascii_case("style") || f.eq_ignore_ascii_case("anchored")),
+            Some(Token::Function(f)) => kind == Kind::Size && (f.eq_ignore_ascii_case("style") || f.eq_ignore_ascii_case("anchored") || f.eq_ignore_ascii_case("scroll-state")),
             Some(t) => t.is_ident("not"),
             None => false,
         };
@@ -500,6 +620,8 @@ fn text(t: &[Token]) -> String {
     // Names keep their case where authors choose them.
     let mut value = None;
     let mut depth = 0;
+    // Inside `scroll-state()` everything is a word of the language.
+    let mut scroll = None;
     let mut i = 0;
     while i < t.len() {
         let gap = |out: &mut String| {
@@ -514,12 +636,18 @@ fn text(t: &[Token]) -> String {
                     out += &f.to_ascii_lowercase();
                 }
                 out.push('(');
+                if matches!(&t[i], Token::Function(f) if f.eq_ignore_ascii_case("scroll-state")) {
+                    scroll = Some(depth);
+                }
                 depth += 1;
             }
             Token::CloseParen => {
                 out.truncate(out.trim_end().len());
                 out.push(')');
                 depth -= 1;
+                if scroll == Some(depth) {
+                    scroll = None;
+                }
                 if value.is_some_and(|d| depth < d) {
                     value = None;
                 }
@@ -538,7 +666,7 @@ fn text(t: &[Token]) -> String {
                 }
                 out.push(' ');
             }
-            Token::Ident(k) if value.is_none() && !k.starts_with("--") => out += &k.to_ascii_lowercase(),
+            Token::Ident(k) if (value.is_none() || scroll.is_some()) && !k.starts_with("--") => out += &k.to_ascii_lowercase(),
             other => out += &token_text(std::slice::from_ref(other)),
         }
         i += 1;
@@ -572,7 +700,7 @@ mod tests {
     fn preludes() {
         let q = parse(&tokenize("card (width > 40em)")).unwrap();
         assert_eq!(q[0].name.as_deref(), Some("card"));
-        assert_eq!(needs(&q[0].condition), Some(Needs { axes: Axes { width: true, height: false }, anchored: false }));
+        assert_eq!(needs(&q[0].condition), Some(Needs { axes: Axes { width: true, height: false }, anchored: false, scroll: false }));
         assert_eq!(parse(&tokenize("card")).unwrap()[0].condition.len(), 0);
         assert_eq!(parse(&tokenize("a, (height)")).unwrap().len(), 2);
         assert!(parse(&tokenize("none (width)")).is_none());

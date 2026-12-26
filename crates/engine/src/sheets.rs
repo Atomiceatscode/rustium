@@ -244,7 +244,7 @@ impl Core {
             let Some(stylist) = &mut self.stylist else { return };
             let cx = rustium_css::MatchContext { log: Some(stylist.log.clone()), ..cx };
             let news = stylist.set_sheets(&sheets, &self.doc, &cx, &mut self.touched);
-            let Some(news) = news.filter(|n| !n.fonts || !self.font_units) else {
+            let Some(news) = news.filter(|n| !n.fonts || !self.font_units.get()) else {
                 self.dirty = Dirty::Sheets;
                 return;
             };

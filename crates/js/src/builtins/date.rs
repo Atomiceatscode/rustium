@@ -446,7 +446,7 @@ fn time_text(t: f64, p: &Parts) -> String {
     let zone = local_zone();
     let o = (offset_at(zone, t) / 60_000.0).trunc() as i64;
     let sign = if o < 0 { '-' } else { '+' };
-    let name = intl::zone_name(zone, t, true);
+    let name = intl::zone_name(zone, t);
     format!("{:02}:{:02}:{:02} GMT{sign}{:02}{:02} ({name})", p.hour, p.minute, p.second, o.abs() / 60, o.abs() % 60)
 }
 pub fn to_iso(t: f64) -> String {

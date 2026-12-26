@@ -642,6 +642,15 @@ pub enum Image {
     None,
     Url(Rc<str>),
     Gradient(Rc<crate::gradient::Gradient>),
+    /// What a script draws (CSS Painting API).
+    Paint(Rc<PaintCall>),
+}
+
+/// `paint(name, arguments…)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaintCall {
+    pub name: Rc<str>,
+    pub arguments: Vec<Vec<crate::tokenizer::Token>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

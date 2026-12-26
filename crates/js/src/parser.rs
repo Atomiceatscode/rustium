@@ -6,6 +6,7 @@
 use crate::ast::*;
 use crate::atoms::{self as a, Atom, Atoms};
 use crate::lexer::{describe, LexResult, Lexer, SyntaxError, Tok, Token, P};
+use crate::scope::{known_body, Known};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 
@@ -59,6 +60,8 @@ pub struct Parser<'a> {
     outer_privates: Vec<Atom>,
     /// The code has been parsed before without errors.
     known: bool,
+    /// What is known about functions in it, which need no second look.
+    bodies: &'a [Known],
     /// Where this function's last `yield` or `await` expression is, and the
     /// last use of `await` as a name.
     suspends: Option<u32>,
@@ -189,7 +192,8 @@ pub fn parse_program(src: Rc<str>, atoms: &mut Atoms, cx: Context, module: bool,
 }
 
 /// Parses the body of a function again after `drop_body`.
-pub fn parse_body(src: Rc<str>, atoms: &mut Atoms, f: &Func, module: bool) -> R<Vec<Stmt>> {
+/// The bodies of functions in it are left out where they are known.
+pub fn parse_body<'a>(src: Rc<str>, atoms: &'a mut Atoms, f: &Func, module: bool, bodies: &'a [Known]) -> R<Vec<Stmt>> {
     let cx = Context {
         strict: f.strict,
         in_func: true,
@@ -203,6 +207,7 @@ pub fn parse_body(src: Rc<str>, atoms: &mut Atoms, f: &Func, module: bool) -> R<
     };
     let mut p = Parser::at(src, atoms, cx, module, f.body_at as usize)?;
     p.known = true;
+    p.bodies = bodies;
     p.no_using = false;
     Ok(p.body(&[], false)?.0)
 }
@@ -250,6 +255,7 @@ impl<'a> Parser<'a> {
             privates: Vec::new(),
             outer_privates: Vec::new(),
             known: false,
+            bodies: &[],
             suspends: None,
             await_name: None,
             in_params: false,
@@ -484,10 +490,18 @@ impl<'a> Parser<'a> {
         let outer_strict = self.cx.strict;
         // Arrow functions in static blocks may use `await` as a name.
         self.cx.no_await &= h.kind != FuncKind::Arrow;
-        let body;
+        let mut body = Vec::new();
         let after = self.prev_end;
         let body_at = if braces && self.lexer.src[..after as usize].ends_with('{') { after } else { 0 };
-        if braces {
+        let eager = self.lexer.src[..h.start as usize].ends_with(['(', '!']);
+        let known = if eager || body_at == 0 { None } else { known_body(self.bodies, body_at) };
+        if let Some(k) = known {
+            // Goes on at the closing brace.
+            self.peeked = None;
+            self.lexer.pos = k.end as usize - 1;
+            self.tok = self.lexer.next(self.atoms)?;
+            self.cx.strict = k.strict;
+        } else if braces {
             body = self.body(&params, rest.is_some())?.0;
         } else {
             self.no_in = saved.no_in;
@@ -515,8 +529,9 @@ impl<'a> Parser<'a> {
         }
         (self.cx, self.labels, self.no_in, self.in_params) = (saved.cx, saved.labels, saved.no_in, saved.in_params);
         self.no_using = saved.no_using;
+        self.suspends = saved.suspends;
         if braces {
-            (self.suspends, self.await_name) = (saved.suspends, saved.await_name);
+            self.await_name = saved.await_name;
         }
         if braces {
             // The token after the brace belongs to the outer context.
@@ -529,8 +544,8 @@ impl<'a> Parser<'a> {
             rest,
             body: RefCell::new(body),
             body_at,
-            dropped: Cell::new(false),
-            eager: self.lexer.src[..h.start as usize].ends_with(['(', '!']),
+            dropped: Cell::new(known.is_some()),
+            eager,
             trimmed: Cell::new(false),
             kind: h.kind,
             is_async: h.is_async,
@@ -1284,7 +1299,7 @@ impl<'a> Parser<'a> {
                 let Tok::Regex { body, flags } = t else { return self.unexpected() };
                 self.tok.end = self.lexer.pos as u32;
                 let (b, f) = (self.atoms.get(body).clone(), self.atoms.get(flags).clone());
-                if let Err(m) = crate::regex::Regex::new(&b, &f) {
+                if let Some(m) = (!self.known).then(|| crate::regex::Regex::new(&b, &f).err()).flatten() {
                     return self.error(format!("Invalid regular expression: /{b}/{f}: {m}"), start);
                 }
                 self.advance()?;

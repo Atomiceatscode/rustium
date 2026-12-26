@@ -150,6 +150,25 @@ pub struct ScopeTree {
     /// Where functions start whose block-level name is also a variable
     /// outside the block.
     pub hoisted_functions: std::collections::HashSet<u32>,
+    /// The bodies of functions, in the order in which they start.
+    pub bodies: Vec<Known>,
+}
+
+/// What there is to know about the body of a function to pass over it when
+/// the code around it is parsed again.
+#[derive(Clone, Copy)]
+pub struct Known {
+    /// Behind the opening brace.
+    pub start: u32,
+    /// Behind the closing one.
+    pub end: u32,
+    /// How many scopes are inside.
+    scopes: u32,
+    pub strict: bool,
+}
+/// Finds a body by its start.
+pub fn known_body(list: &[Known], start: u32) -> Option<Known> {
+    list.binary_search_by_key(&start, |k| k.start).ok().map(|i| list[i])
 }
 
 impl ScopeTree {
@@ -173,6 +192,8 @@ impl ScopeTree {
 }
 
 struct Analyzer<'a> {
+    /// Not empty if this only numbers scopes.
+    known: &'a [Known],
     tree: ScopeTree,
     cur: ScopeId,
     atoms: &'a Atoms,
@@ -188,8 +209,8 @@ pub fn analyze(
     outer: Option<(Rc<ScopeTree>, ScopeId)>,
     atoms: &Atoms,
 ) -> LexResult<ScopeTree> {
-    let tree = ScopeTree { scopes: Vec::new(), outer, hoisted_functions: Default::default() };
-    let mut an = Analyzer { tree, cur: NO_SCOPE, atoms, error: None, first: 0 };
+    let tree = ScopeTree { scopes: Vec::new(), outer, hoisted_functions: Default::default(), bodies: Vec::new() };
+    let mut an = Analyzer { known: &[], tree, cur: NO_SCOPE, atoms, error: None, first: 0 };
     let s = an.open(kind, program.strict);
     program.scope.set(s);
     program.body_scope.set(s);
@@ -199,6 +220,8 @@ pub fn analyze(
         an.program_specials();
     }
     an.close();
+    an.tree.bodies.sort_unstable_by_key(|k| k.start);
+    an.tree.bodies.shrink_to_fit();
     match an.error {
         Some(e) => Err(e),
         None => Ok(an.tree),
@@ -206,9 +229,9 @@ pub fn analyze(
 }
 
 /// Numbers the scopes in a body that was parsed again as they were before.
-pub fn number_scopes(f: &Func, body: &[Stmt], atoms: &Atoms) {
-    let tree = ScopeTree { scopes: Vec::new(), outer: None, hoisted_functions: Default::default() };
-    let mut an = Analyzer { tree, cur: NO_SCOPE, atoms, error: None, first: f.body_scope.get() };
+pub fn number_scopes(f: &Func, body: &[Stmt], atoms: &Atoms, known: &[Known]) {
+    let tree = ScopeTree { scopes: Vec::new(), outer: None, hoisted_functions: Default::default(), bodies: Vec::new() };
+    let mut an = Analyzer { known, tree, cur: NO_SCOPE, atoms, error: None, first: f.body_scope.get() };
     an.open(ScopeKind::Function, f.strict);
     an.statements(body);
 }
@@ -434,7 +457,16 @@ impl Analyzer<'_> {
         self.scope().separate_body = separate;
         let body = if separate { self.open(ScopeKind::Body, f.strict) } else { id };
         f.body_scope.set(body + self.first);
-        self.statements(&f.body.borrow());
+        let before = self.tree.scopes.len();
+        match known_body(self.known, f.body_at).filter(|_| f.dropped.get()) {
+            Some(k) => self.first += k.scopes,
+            None => self.statements(&f.body.borrow()),
+        }
+        // Short ones are as quick to parse as to look up.
+        if f.body_at != 0 && f.end - f.body_at > 24 && self.known.is_empty() {
+            let scopes = (self.tree.scopes.len() - before) as u32;
+            self.tree.bodies.push(Known { start: f.body_at, end: f.end, scopes, strict: f.strict });
+        }
         self.close_function_body();
         if separate {
             self.close();

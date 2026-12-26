@@ -102,6 +102,7 @@ fn anim(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
             let id = m.add_effect(None);
             Value::Num(id as f64)
         }
+        "has" => Value::Bool(m.anims.contains_key(&id)),
         "wrap" => {
             // Kind, name, effect.
             let Some(a) = m.anims.get_mut(&id) else { return Ok(Value::Null) };
@@ -156,6 +157,49 @@ fn anim(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
             core.update();
             core.sample_timelines(false);
             Value::Num(id as f64)
+        }
+        // A new trigger: its timeline, and where it is activated and stays so.
+        "trigger" => {
+            let clock = match time {
+                None => Clock::None,
+                Some(0.0) => Clock::Page,
+                Some(t) => Clock::Scroll(t as u32),
+            };
+            let mut ends = Vec::new();
+            for i in 3..args.len().min(7) {
+                let s = text(vm, args, i)?;
+                match Edge::parse(&tokenize(&s)) {
+                    _ if s == "auto" && i > 4 => ends.push(ends.get(i - 5).cloned().flatten()),
+                    Some(e) => ends.push(e),
+                    None => return Ok(Value::Null),
+                }
+            }
+            let mut ends = ends.into_iter();
+            let range = [(); 2].map(|_| [(); 2].map(|_| ends.next().flatten()));
+            Value::Num(core(vm).motion.add_trigger(None, clock, range) as f64)
+        }
+        // Returns whether that is possible.
+        "attach" => {
+            let actions = [text(vm, args, 3)?, text(vm, args, 4)?].map(|s| timeline::Action::parse(&s).unwrap_or_default());
+            core(vm).settle_styles();
+            let m = &mut core(vm).motion;
+            let a = time.unwrap_or(0.0) as u32;
+            if m.triggers.all.iter().any(|(k, t)| *k != id && t.list.iter().any(|l| l.0 == a)) {
+                return Ok(Value::Bool(false));
+            }
+            m.triggers.armed.remove(&a);
+            m.anims.get_mut(&a).unwrap().untriggered = true;
+            m.attach(id, a, actions);
+            Value::Bool(true)
+        }
+        "detach" => {
+            m.detach(id, time.unwrap_or(0.0) as u32);
+            Value::Undefined
+        }
+        "attached" => {
+            core(vm).settle_styles();
+            let l = core(vm).motion.triggers.all.get(&id).map(|t| t.list.iter().map(|a| Value::Num(a.0 as f64)).collect()).unwrap_or_default();
+            return Ok(list(vm, l));
         }
         "timelineNow" => opt(m.timelines.get(&id).and_then(|t| t.now)),
         // Whether it is for a box, the element, the axis, what scrolls it, and
@@ -553,7 +597,7 @@ pub(crate) fn tell(vm: &mut Vm) {
         vm.keep(n);
         let [kind, name, p] = [e.kind, &e.name, &p].map(|s| vm.new_str(s));
         [kind, name, p].into_iter().for_each(|v| vm.keep(v));
-        out.extend([n, Value::Bool(e.transition), kind, name, Value::Num(e.elapsed), p]);
+        out.extend([n, Value::Bool(e.transition), kind, name, Value::Num(e.elapsed), p, Value::Num(e.id as f64)]);
     }
     let l = list(vm, out);
     vm.keep(l);

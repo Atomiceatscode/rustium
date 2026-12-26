@@ -266,16 +266,6 @@ fn feature_function(name: &str, t: &[Token]) -> bool {
     }
 }
 
-/// Whether a property that is only stored has an effect too.
-fn is_done(name: &str, value: &[Token]) -> bool {
-    const MISSING: [&str; 3] = [
-        "timeline-trigger", "column", "ruby-",
-    ];
-    let name = name.to_ascii_lowercase();
-    let scroll = value.iter().any(|t| t.is_ident("scroll-state"));
-    !scroll && !MISSING.iter().any(|m| name.starts_with(m))
-}
-
 pub fn supports(t: &[Token]) -> bool {
     condition(t, &|decl| {
         let Token::Ident(name) = decl.first()? else { return None };
@@ -287,7 +277,7 @@ pub fn supports(t: &[Token]) -> bool {
                     value = trim(v);
                 }
             }
-            crate::properties::supports(name, value) || is_done(name, value) && crate::cssom::accepts(&name.to_ascii_lowercase(), value)
+            crate::properties::supports(name, value) || crate::cssom::accepts(&name.to_ascii_lowercase(), value)
         })
     })
     .unwrap_or(false)

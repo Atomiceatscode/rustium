@@ -5,7 +5,7 @@
 const { Object, Map, TypeError, WeakMap, secret, SECRET, expose, call, need } = T;
 const { PerformanceEntry } = T.timing;
 const kept = new WeakMap(), data = (o) => { const d = kept.get(o); if (!d) throw new TypeError('Illegal invocation'); return d; };
-const frozen = (l) => Object.freeze(l), json = (v) => Array.isArray(v) ? v.map((x) => typeof x.toJSON === 'function' ? x.toJSON() : x) : v;
+const frozen = (l) => Object.freeze(l), json = (v) => Array.isArray(v) ? [...v] : v;
 const { Array } = T;
 /** Nodes that have left the page are not told of. */
 const present = (n) => n && n.isConnected && n.ownerDocument.defaultView ? n : null;

@@ -855,7 +855,7 @@ impl Default for Heap {
             temps: Vec::new(),
             epoch: 1,
             allocated: 0,
-            threshold: 32 << 20,
+            threshold: 64 << 20,
         };
         h.chars = (0..=255u8).map(|c| h.new_str(Str::Narrow(Rc::from([c])))).collect();
         h
@@ -1484,7 +1484,7 @@ impl Heap {
         self.shapes.roots.retain(|p, _| p.is_none_or(|p| m.objs[p.i()]));
         self.shapes.sweep(self.objs.iter().map(|o| o.shape));
         self.allocated = 0;
-        self.threshold = live.max(32 << 20);
+        self.threshold = (live + live / 2).max(64 << 20);
     }
 }
 

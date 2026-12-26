@@ -10,7 +10,7 @@ const makeTrack = (source, more = {}, Class = MediaStreamTrack) => {
   const t = new Class(SECRET);
   source.tracks ??= new Set();
   source.tracks.add(t);
-  streamTracks.set(t, { id: uuid(), source, enabled: true, muted: !!source.muted, state: 'live', hint: '', constraints: {}, watchers: new Set(), streams: new Set(), ...more });
+  streamTracks.set(t, { id: uuid(), seen: source.device ? givenBy(source) : null, source, enabled: true, muted: !!source.muted, state: 'live', hint: '', constraints: {}, watchers: new Set(), streams: new Set(), ...more });
   return t;
 };
 const tellTrack = (t, what) => { for (const f of [...trackOf(t).watchers]) f(what, t); };
@@ -25,6 +25,7 @@ function watchTrack(t, f) {
 function endTrack(t, says) {
   const s = trackOf(t);
   if (s.state === 'ended') return;
+  if (s.stats) tally(s);
   const { deviceId, facingMode, groupId } = settingsOf(t);
   s.last = { ...(deviceId === undefined ? {} : { deviceId }), ...(facingMode === undefined ? {} : { facingMode }), ...(groupId === undefined ? {} : { groupId }) };
   s.state = 'ended';
@@ -64,12 +65,50 @@ const capabilitiesOf = (s, id) => {
   return { aspectRatio: { max: width, min: height ? 1 / height : 0 }, deviceId: s.deviceId ?? id, facingMode: s.groupId ? ['user'] : [], frameRate: { max: s.device ? 60 : s.rate ?? 60, min: s.device ? 1 : 0 }, ...(s.groupId ? { groupId: s.groupId } : {}),
     height: { max: height, min: 1 }, resizeMode: ['none', 'crop-and-scale'], width: { max: width, min: 1 } };
 };
+/** What the device of a source has given so far, and how much of it was left out. */
+const givenBy = (source) => { const [all, skipped] = N.feedCounts(source.feed ?? 0), [a, b] = source.before ?? [0, 0]; return [all + a, skipped + b]; };
+/** Brings the counters of a track up to date; those of tracks that are off stand still. */
+function tally(s) {
+  const now = givenBy(s.source), old = s.seen ?? now;
+  s.seen = now;
+  s.counts ??= [0, 0];
+  if (s.enabled && s.state === 'live') s.counts = s.counts.map((c, i) => c + now[i] - old[i]);
+  return s.counts;
+}
+/** The counters stay the same until the script lets go. */
+const steady = (s) => {
+  if (!s.steady) { s.steady = tally(s); queueMicrotask(() => { s.steady = null; }); }
+  return s.steady;
+};
+class MediaStreamTrackAudioStats {
+  #s;
+  constructor(key = 0, s = null) { secret(key); this.#s = s; }
+  get deliveredFrames() { return steady(this.#s)[0]; } get deliveredFramesDuration() { return steady(this.#s)[0] / 48; }
+  get totalFrames() { return steady(this.#s)[0]; } get totalFramesDuration() { return steady(this.#s)[0] / 48; }
+  // The microphone hands its sound over in parts this long.
+  get latency() { return steady(this.#s)[0] ? 10 : 0; } get averageLatency() { return this.latency; }
+  get minimumLatency() { return this.latency; } get maximumLatency() { return this.latency; }
+  resetLatency() { this.#s; }
+  toJSON() {
+    const { deliveredFrames, deliveredFramesDuration, totalFrames, totalFramesDuration, latency, averageLatency, minimumLatency, maximumLatency } = this;
+    return { deliveredFrames, deliveredFramesDuration, totalFrames, totalFramesDuration, latency, averageLatency, minimumLatency, maximumLatency };
+  }
+}
+class MediaStreamTrackVideoStats {
+  #s;
+  constructor(key = 0, s = null) { secret(key); this.#s = s; }
+  get deliveredFrames() { const [all, skipped] = steady(this.#s); return all - skipped; }
+  get discardedFrames() { return steady(this.#s)[1]; } get totalFrames() { return steady(this.#s)[0]; }
+  toJSON() { const { deliveredFrames, discardedFrames, totalFrames } = this; return { deliveredFrames, discardedFrames, totalFrames }; }
+}
+if (N.isPage()) { expose('MediaStreamTrackAudioStats', MediaStreamTrackAudioStats); expose('MediaStreamTrackVideoStats', MediaStreamTrackVideoStats); }
 class MediaStreamTrack extends EventTarget {
   constructor(key = 0) { secret(key); super(); }
   get kind() { return trackOf(this).source.kind; } get id() { return trackOf(this).id; } get label() { return trackOf(this).source.label ?? ''; }
   get enabled() { return trackOf(this).enabled; }
-  set enabled(v) { const s = trackOf(this); if (s.enabled === !!v) return; s.enabled = !!v; tellTrack(this, 'enabled'); }
+  set enabled(v) { const s = trackOf(this); if (s.enabled === !!v) return; tally(s); s.enabled = !!v; tellTrack(this, 'enabled'); }
   get muted() { return trackOf(this).muted; } get readyState() { return trackOf(this).state; }
+  get stats() { const s = trackOf(this); return s.source.kind === 'audio' ? s.stats ??= new MediaStreamTrackAudioStats(SECRET, s) : s.source.device ? s.stats ??= new MediaStreamTrackVideoStats(SECRET, s) : null; }
   get contentHint() { return trackOf(this).hint; }
   set contentHint(v) { const s = trackOf(this); v = `${v}`; if ((s.source.kind === 'audio' ? ['', 'speech', 'speech-recognition', 'music'] : ['', 'motion', 'detail', 'text']).includes(v)) s.hint = v; }
   clone() {
@@ -79,6 +118,7 @@ class MediaStreamTrack extends EventTarget {
     return t;
   }
   stop() { endTrack(this, false); }
+  getCaptureHandle() { trackOf(this); return null; }
   getCapabilities() { const s = trackOf(this); return capabilitiesOf(s.source, s.id); }
   getConstraints() { return structuredClone(trackOf(this).constraints); }
   getSettings() { return { ...settingsOf(this) }; }
@@ -94,7 +134,7 @@ class MediaStreamTrack extends EventTarget {
     if (s.source.kind === 'video') await s.source.change(chosen);
   }
 }
-N.handlers(MediaStreamTrack.prototype, ['mute', 'unmute', 'ended']);
+N.handlers(MediaStreamTrack.prototype, ['mute', 'unmute', 'ended', 'capturehandlechange']);
 if (N.isPage()) expose('MediaStreamTrack', MediaStreamTrack);
 class CanvasCaptureMediaStreamTrack extends MediaStreamTrack {
   get canvas() { return trackOf(this).source.canvas; }
@@ -464,18 +504,19 @@ async function openDevice(kind, d, chosen, more = {}) {
   const source = { kind, device: d.native, deviceId: d.id, groupId: d.group, label: d.label };
   if (kind === 'audio') {
     const [tap] = N.audio(['tap']), id = N.feedNew();
-    source.tap = tap;
+    source.tap = tap; source.feed = id;
     N.microphoneOpen(id, tap, d.native);
     captureSinks.set(id, () => { for (const t of [...source.tracks]) endTrack(t, true); });
     source.stop = () => { captureSinks.delete(id); N.microphoneClose(id); N.feedDrop(id); };
     return makeTrack(source, { chosen });
   }
   Object.assign(source, { most: [1920, 1080], frames: 0, feed: 0 }, more);
-  source.stop = () => { if (source.feed) { captureSinks.delete(source.feed); N.feedDrop(source.feed); } };
+  source.stop = () => { if (source.feed) { source.before = givenBy(source); captureSinks.delete(source.feed); N.feedDrop(source.feed); } };
   source.change = (c) => {
     if (source.feed && source.width === c.width && source.height === c.height && source.rate === c.frameRate) return Promise.resolve();
+    if (source.feed && source.width === c.width && source.height === c.height && c.frameRate <= source.full) { N.feedRate(source.feed, source.rate = c.frameRate); return Promise.resolve(); }
     source.stop();
-    source.rate = c.frameRate;
+    source.rate = source.full = c.frameRate;
     const id = source.feed = N.feedNew(), first = Promise.withResolvers();
     captureSinks.set(id, () => {
       const r = N.feedTake(id);
@@ -550,6 +591,14 @@ if (N.isPage() && global.isSecureContext) {
         for (const d of consent[name] === 'granted' && opened.has(name) ? l : l.slice(0, 1).map(() => ({ id: '', label: '', group: '' }))) { const o = new InputDeviceInfo(SECRET); info.set(o, { kind, ...d }); out.push(o); }
       }
       return out;
+    }
+    setCaptureHandleConfig(config = undefined) {
+      const how = "Failed to execute 'setCaptureHandleConfig' on 'MediaDevices'", { exposeOrigin = false, handle = '', permittedOrigins = [] } = dictionary(config, 'CaptureHandleConfig');
+      if (global.top !== global) throw error('InvalidStateError', `${how}: Can only be called from the top-level document.`);
+      if (`${handle}`.length > 1024) throw new TypeError(`${how}: handle length exceeds 1024 16-bit characters.`);
+      const l = sequence(permittedOrigins, 'permittedOrigins').map((x) => `${x}`);
+      if (l.includes('*') && l.length > 1) throw error('NotSupportedError', `${how}: Wildcard only valid in isolation.`);
+      if (l.some((x) => x !== '*' && (URL.parse(x)?.origin ?? 'null') === 'null')) throw error('NotSupportedError', `${how}: Invalid origin encountered.`);
     }
     getSupportedConstraints() { return Object.fromEntries([...NUMBERS, ...WORDS, ...FLAGS].sort().map((n) => [n, true])); }
     getUserMedia(constraints = undefined) { return getUserMedia(constraints); }

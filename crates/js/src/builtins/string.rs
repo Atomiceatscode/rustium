@@ -97,8 +97,8 @@ pub fn install(vm: &mut Vm) {
             let to = if arg(args, 1).is_undefined() { n } else { vm.to_integer(args[1])?.clamp(0.0, n) };
             Ok(part(vm, s, from.min(to), from.max(to)))
         }),
-        ("toLocaleLowerCase", 0, |vm, this, _| lower(vm, this, "toLocaleLowerCase")),
-        ("toLocaleUpperCase", 0, |vm, this, _| upper(vm, this, "toLocaleUpperCase")),
+        ("toLocaleLowerCase", 0, |vm, this, args| in_language(vm, this, args, false)),
+        ("toLocaleUpperCase", 0, |vm, this, args| in_language(vm, this, args, true)),
         ("toLowerCase", 0, |vm, this, _| lower(vm, this, "toLowerCase")),
         ("toString", 0, |vm, this, _| this_value(vm, this, "toString")),
         ("toUpperCase", 0, |vm, this, _| upper(vm, this, "toUpperCase")),
@@ -376,6 +376,61 @@ fn repeat(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     Ok(vm.new_str(r))
 }
 
+/// `toLocaleLowerCase` and `toLocaleUpperCase`. Three languages have letters
+/// that go another way (Unicode SpecialCasing).
+fn in_language(vm: &mut Vm, this: Value, args: &[Value], up: bool) -> Res {
+    let name = if up { "toLocaleUpperCase" } else { "toLocaleLowerCase" };
+    let s = this_str(vm, this, name)?;
+    let language = super::intl::first_language(vm, arg(args, 0))?;
+    // Whether the marks behind a letter contain one above it.
+    let above = |rest: &str| {
+        let mut marks = rest.chars().take_while(|c| ('\u{300}'..='\u{36f}').contains(c));
+        marks.any(|c| matches!(c, '\u{300}'..='\u{314}' | '\u{33d}'..='\u{344}' | '\u{346}' | '\u{34a}'..='\u{34c}' | '\u{350}'..='\u{352}' | '\u{357}' | '\u{35b}' | '\u{363}'..='\u{36f}'))
+    };
+    let special = |t: &str, f: &dyn Fn(char, &str, &str) -> Option<&'static str>| {
+        let mut out = String::new();
+        let mut plain = 0;
+        for (i, c) in t.char_indices() {
+            if let Some(to) = f(c, &t[..i], &t[i + c.len_utf8()..]) {
+                out += &if up { t[plain..i].to_uppercase() } else { t[plain..i].to_lowercase() };
+                out += to;
+                plain = i + c.len_utf8();
+            }
+        }
+        out + &if up { t[plain..].to_uppercase() } else { t[plain..].to_lowercase() }
+    };
+    match (language.as_str(), up) {
+        ("tr" | "az", true) => Ok(map_case(vm, &s, |t| special(t, &|c, _, _| (c == 'i').then_some("\u{130}")))),
+        ("tr" | "az", false) => Ok(map_case(vm, &s, |t| {
+            special(t, &|c, before, after| match c {
+                '\u{130}' => Some("i"),
+                'I' if after.starts_with('\u{307}') => Some("i"),
+                'I' => Some("\u{131}"),
+                '\u{307}' if before.ends_with('I') => Some(""),
+                _ => None,
+            })
+        })),
+        ("lt", true) => Ok(map_case(vm, &s, |t| {
+            special(t, &|c, before, _| {
+                let base = before.trim_end_matches(|c| ('\u{300}'..='\u{36f}').contains(&c) && !above(&c.to_string()));
+                (c == '\u{307}' && base.ends_with(['i', 'j', '\u{12f}', '\u{268}', '\u{1ecb}', '\u{1e2d}', '\u{456}', '\u{458}', '\u{249}'])).then_some("")
+            })
+        })),
+        ("lt", false) => Ok(map_case(vm, &s, |t| {
+            special(t, &|c, _, after| match c {
+                'I' if above(after) => Some("i\u{307}"),
+                'J' if above(after) => Some("j\u{307}"),
+                '\u{12e}' if above(after) => Some("\u{12f}\u{307}"),
+                '\u{cc}' => Some("i\u{307}\u{300}"),
+                '\u{cd}' => Some("i\u{307}\u{301}"),
+                '\u{128}' => Some("i\u{307}\u{303}"),
+                _ => None,
+            })
+        })),
+        (_, true) => upper(vm, this, name),
+        (_, false) => lower(vm, this, name),
+    }
+}
 fn lower(vm: &mut Vm, this: Value, name: &str) -> Res {
     let s = this_str(vm, this, name)?;
     if let Str::Narrow(b) = &s {

@@ -59,10 +59,14 @@ register('animationsMoved', (l) => {
   inFrame = true;
   settle();
   const css = [];
-  for (let i = 0; i < l.length; i += 6) {
-    const [n, transition, kind, name, elapsedTime, pseudoElement] = l.slice(i, i + 6);
-    css.push(() => N.fire(n, transition ? new TransitionEvent(kind, { propertyName: name, elapsedTime, pseudoElement, bubbles: true, cancelable: true })
-      : new AnimationEvent(kind, { animationName: name, elapsedTime, pseudoElement, bubbles: true, cancelable: !kind.endsWith('cancel') })));
+  for (let i = 0; i < l.length; i += 7) {
+    const [n, transition, kind, name, elapsedTime, pseudoElement, id] = l.slice(i, i + 7), animation = known.get(id)?.deref() ?? (N.anim('has', id) ? objectOf(id) : null);
+    css.push(() => {
+      const e = transition ? new TransitionEvent(kind, { propertyName: name, elapsedTime, pseudoElement, animation, bubbles: true, cancelable: true })
+        : new AnimationEvent(kind, { animationName: name, elapsedTime, pseudoElement, animation, bubbles: true, cancelable: !kind.endsWith('cancel') });
+      if (pseudoElement) aimed.set(e, [n, pseudoElement]);
+      N.fire(n, e);
+    });
   }
   frameEvents.push(...css);
 });
@@ -308,6 +312,49 @@ function pseudoOf(v) {
   if (!PSEUDO.test(v)) throw error('SyntaxError', `'${v}' is not a valid pseudo-element.`);
   return (/^::view-transition-/i.test(v) ? v : v.toLowerCase()).replace(/^:(?!:)/, '::');
 }
+// Objects that stand for pseudo-elements: one for each element, or pseudo-element, and name.
+const aimed = new WeakMap(), partsOf = new WeakMap();
+const VIEW_PARTS = ['', 'group', 'image-pair', 'old', 'new'];
+class CSSPseudoElement {
+  #type; #element; #parent;
+  constructor(k, type, element, parent) { if (k !== PRIVATE) throw new TypeError("Failed to construct 'CSSPseudoElement': Illegal constructor"); this.#type = type; this.#element = element; this.#parent = parent; }
+  get type() { return this.#type; }
+  get element() { return this.#element; }
+  get parent() { return this.#parent; }
+  pseudo(type) { need(arguments, 1, 'pseudo', 'CSSPseudoElement'); return partOf(this, `${type}`, this.#element); }
+}
+function partOf(from, text, element) {
+  const view = /^::view-transition(?:-(group|image-pair|old|new)\(\s*(-?[_a-z\u0080-\uffff][-\w\u0080-\uffff]*|--[-\w\u0080-\uffff]*)\s*\))?$/i.exec(text);
+  const inner = from !== element && from.type;
+  let type = text.toLowerCase(), key = type, parent = from;
+  if (view) {
+    const level = VIEW_PARTS.indexOf((view[1] ?? '').toLowerCase()), name = view[2];
+    type = level ? `::view-transition-${VIEW_PARTS[level]}` : '::view-transition'; key = level ? `${type}(${name})` : type;
+    if (inner) {
+      const at = ['::view-transition', '::view-transition-group', '::view-transition-image-pair'].indexOf(inner);
+      if (at < 0 || Math.min(level, 3) !== at + 1 || at && viewName.get(from) !== name) return null;
+    } else if (level) parent = partOf(element, level === 1 ? '::view-transition' : `::view-transition-${VIEW_PARTS[level === 4 ? 2 : level - 1]}(${name})`, element);
+  } else {
+    if (/^:(before|after)$/.test(type)) key = type = `:${type}`;
+    if (inner ? !(type === '::marker' && /^::(before|after)$/.test(inner)) : !/^::(before|after|marker|backdrop|scroll-marker)$/.test(type)) return null;
+  }
+  if (!partsOf.has(parent)) partsOf.set(parent, new Map());
+  const all = partsOf.get(parent);
+  let o = all.get(key);
+  if (!o) { all.set(key, o = new CSSPseudoElement(PRIVATE, type, element, parent)); if (view?.[2]) viewName.set(o, view[2]); }
+  return o;
+}
+const viewName = new WeakMap();
+extend(cls('Element').prototype, { pseudo(type) { need(arguments, 1, 'pseudo', 'Element'); return partOf(this, `${type}`, this); } });
+expose('CSSPseudoElement', CSSPseudoElement);
+// Outside of the shadow tree of the element an event does not tell about its parts.
+for (const c of ['UIEvent', 'AnimationEvent', 'TransitionEvent']) {
+  const p = cls(c).prototype, own = Object.getOwnPropertyDescriptor(p, 'pseudoTarget');
+  Object.defineProperty(p, 'pseudoTarget', { ...own, get: { get pseudoTarget() {
+    const at = own.get.call(this) ?? aimed.get(this);
+    return at && this.target === at[0] ? partOf(at[0], at[1], at[0]) : null;
+  } }.__lookupGetter__('pseudoTarget') });
+}
 register('transitionStep', () => lazily(9).step());
 
 class AnimationEffect {
@@ -448,6 +495,76 @@ class Animation extends EventTarget {
     for (const [p, x] of v) t.style.setProperty(p, x);
   }
 }
+// ---- triggers ----
+const ACTIONS = ['none', 'play', 'play-once', 'play-forwards', 'play-backwards', 'pause', 'reset', 'replay'];
+const listenTo = (v, what, method) => { if (!(v instanceof Animation)) throw new TypeError(`Failed to execute '${method}' on 'AnimationTrigger': parameter 1 is not of type 'Animation'.`); return internals.get(v).id; };
+class AnimationTrigger {
+  #i;
+  constructor(k, id) { if (k !== PRIVATE) throw new TypeError("Failed to construct 'AnimationTrigger': Illegal constructor"); this.#i = id; }
+  addAnimation(animation, activate, deactivate = undefined) {
+    need(arguments, 2, 'addAnimation', 'AnimationTrigger');
+    const how = "Failed to execute 'addAnimation' on 'AnimationTrigger': ", id = listenTo(animation, 'Animation', 'addAnimation');
+    const [first, second] = [activate, deactivate === undefined ? 'none' : deactivate].map((v) => {
+      v = `${v}`; if (!ACTIONS.includes(v)) throw new TypeError(`${how}The provided value '${v}' is not a valid enum value of type AnimationTriggerBehavior.`); return v;
+    });
+    if (!op('attach', this.#i, id, first, second)) throw error('NotSupportedError', `${how}The animation already has a trigger.`);
+    lively.add(animation);
+  }
+  removeAnimation(animation) { need(arguments, 1, 'removeAnimation', 'AnimationTrigger'); op('detach', this.#i, listenTo(animation, 'Animation', 'removeAnimation')); }
+  getAnimations() { return N.anim('attached', this.#i).map(objectOf); }
+}
+expose('AnimationTrigger', AnimationTrigger);
+Object.defineProperty(AnimationTrigger, 'length', { value: 0, configurable: true });
+const BOUNDS = ['activationRangeStart', 'activationRangeEnd', 'activeRangeStart', 'activeRangeEnd'];
+class TimelineTriggerRange {
+  #v;
+  constructor(k, v) { if (k !== PRIVATE) throw new TypeError("Failed to construct 'TimelineTriggerRange': Illegal constructor"); this.#v = v; }
+  get timeline() { return this.#v.timeline; }
+  get activationRangeStart() { return this.#v.activationRangeStart; } get activationRangeEnd() { return this.#v.activationRangeEnd; }
+  get activeRangeStart() { return this.#v.activeRangeStart; } get activeRangeEnd() { return this.#v.activeRangeEnd; }
+}
+expose('TimelineTriggerRange', TimelineTriggerRange);
+Object.defineProperty(TimelineTriggerRange, 'length', { value: 0, configurable: true });
+class TimelineTriggerRangeList {
+  #l;
+  constructor(k, l) { if (k !== PRIVATE) throw new TypeError("Failed to construct 'TimelineTriggerRangeList': Illegal constructor"); this.#l = l; l.forEach((v, i) => Object.defineProperty(this, i, { value: v, enumerable: true })); }
+  get length() { return this.#l.length; }
+  item(i) { need(arguments, 1, 'item', 'TimelineTriggerRangeList'); return this.#l[i >>> 0] ?? null; }
+}
+for (const k of ['entries', 'keys', 'values', 'forEach']) Object.defineProperty(TimelineTriggerRangeList.prototype, k, { value: Array.prototype[k], writable: true, enumerable: true, configurable: true });
+Object.defineProperty(TimelineTriggerRangeList.prototype, Symbol.iterator, { value: Array.prototype.values, writable: true, configurable: true });
+expose('TimelineTriggerRangeList', TimelineTriggerRangeList);
+Object.defineProperty(TimelineTriggerRangeList, 'length', { value: 0, configurable: true });
+class TimelineTrigger extends AnimationTrigger {
+  #ranges;
+  constructor(ranges = []) {
+    const bad = (m) => new TypeError(`Failed to construct 'TimelineTrigger': ${m}`);
+    if (ranges === null || typeof ranges !== 'object' || !callable(ranges[Symbol.iterator])) throw bad('The provided value cannot be converted to a sequence.');
+    const made = [...ranges].map((o) => {
+      if (o !== null && o !== undefined && typeof o !== 'object' && typeof o !== 'function') throw bad("The provided value is not of type 'TimelineTriggerOptions'.");
+      const v = {}; for (const k of [...BOUNDS].sort()) v[k] = o?.[k];
+      const t = o?.timeline;
+      if (t !== undefined && t !== null && !(t instanceof AnimationTimeline)) throw bad("Failed to read the 'timeline' property from 'TimelineTriggerOptions': Failed to convert value to 'AnimationTimeline'.");
+      for (const end of ['Start', 'End']) {
+        const [first, second] = [`activationRange${end}`, `activeRange${end}`];
+        if (v[first] === undefined && v[second] !== undefined && v[second] !== 'auto') v[first] = v[second];
+        if (v[second] === undefined && v[first] !== undefined) v[second] = v[first];
+        v[first] ??= 'normal'; v[second] ??= 'auto';
+      }
+      return { ...v, timeline: t ?? timeline };
+    });
+    if (made.length > 1) throw bad('Multiple ranges are not supported.');
+    const v = made[0], unit = v?.timeline instanceof ViewTimeline && v.timeline.subject || document.documentElement;
+    const text = v ? BOUNDS.map((k) => k.startsWith('active') && v[k] === 'auto' ? 'auto' : placeText(v[k]).replace(/(-?[\d.]+)(em|rem|ex|ch|v[hw]|vmin|vmax|cm|mm|in|pt|pc|q)\b/gi, (_, x, u) => `${toPx(unit, +x, u.toLowerCase())}px`)) : [];
+    const id = N.anim('trigger', null, v ? clockOf(v.timeline) : null, ...text);
+    if (id === null) throw bad('TimelineTrigger range must be a name <length-percent> pair');
+    super(PRIVATE, id);
+    this.#ranges = new TimelineTriggerRangeList(PRIVATE, made.map((v) => new TimelineTriggerRange(PRIVATE, v)));
+  }
+  get ranges() { return this.#ranges; }
+}
+expose('TimelineTrigger', TimelineTrigger);
+
 const owners = new WeakMap();
 const time = (v) => { if (v === null || v === undefined) return null; if (typeof v === 'object' && 'unit' in v) { if (v.unit === 'ms') return v.value; if (v.unit === 's') return v.value * 1000; throw new TypeError('CSSNumericValue must be a time.'); } return finite(v, 'double'); };
 N.handlers(Animation.prototype, ['finish', 'cancel', 'remove']);

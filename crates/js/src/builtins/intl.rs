@@ -31,7 +31,7 @@ enum Data {
     Segmenter { locale: String, granularity: &'static str },
     Segments { text: Str, granularity: &'static str },
     SegmentIter { text: Str, list: Vec<Segment>, next: usize, words: bool },
-    Names { locale: String, kind: &'static str, style: &'static str, code: bool },
+    Names { locale: String, kind: &'static str, style: &'static str, code: bool, dialect: bool },
     Locale(Tag),
 }
 
@@ -61,143 +61,6 @@ fn part_objects(vm: &mut Vm, parts: Text, more: Option<(&str, Vec<&'static str>)
 
 // ---- language tags ----------------------------------------------------
 
-#[derive(Clone, Default, Debug)]
-struct Tag {
-    language: String,
-    script: String,
-    region: String,
-    variants: Vec<String>,
-    /// Keywords of the `u` extension.
-    keywords: Vec<(String, String)>,
-    /// Other extensions, as they are.
-    rest: String,
-}
-
-impl Tag {
-    /// Checks and normalises a BCP 47 language tag.
-    fn parse(s: &str) -> Option<Tag> {
-        let all: Vec<String> = s.split('-').map(str::to_ascii_lowercase).collect();
-        let alpha = |s: &str, n: std::ops::RangeInclusive<usize>| n.contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphabetic());
-        let alnum = |s: &str, n: std::ops::RangeInclusive<usize>| n.contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric());
-        let mut i = 1;
-        let mut t = Tag::default();
-        if !alpha(&all[0], 2..=3) && !alpha(&all[0], 5..=8) {
-            return None;
-        }
-        t.language = match all[0].as_str() {
-            "iw" => "he".into(),
-            "in" => "id".into(),
-            "ji" => "yi".into(),
-            "mo" => "ro".into(),
-            _ => all[0].clone(),
-        };
-        if let Some(s) = all.get(i).filter(|s| alpha(s, 4..=4)) {
-            t.script = s[..1].to_ascii_uppercase() + &s[1..];
-            i += 1;
-        }
-        if let Some(s) = all.get(i).filter(|s| alpha(s, 2..=2) || s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit())) {
-            t.region = s.to_ascii_uppercase();
-            i += 1;
-        }
-        while let Some(s) = all.get(i).filter(|s| alnum(s, 5..=8) || s.len() == 4 && s.as_bytes()[0].is_ascii_digit() && alnum(s, 4..=4)) {
-            if t.variants.contains(s) {
-                return None;
-            }
-            t.variants.push(s.clone());
-            i += 1;
-        }
-        t.variants.sort();
-        let mut seen = Vec::new();
-        let mut others = Vec::new();
-        while let Some(s) = all.get(i) {
-            if !alnum(s, 1..=1) || seen.contains(s) {
-                return None;
-            }
-            seen.push(s.clone());
-            let start = i;
-            i += 1;
-            let private = s == "x";
-            let from = i;
-            while all.get(i).is_some_and(|s| alnum(s, if private { 1 } else { 2 }..=8)) {
-                i += 1;
-            }
-            if i == from {
-                return None;
-            }
-            if s == "u" {
-                let mut k: Option<(String, String)> = None;
-                for p in &all[from..i] {
-                    if p.len() == 2 {
-                        t.keywords.extend(k.take());
-                        k = Some((p.clone(), String::new()));
-                    } else if let Some((_, v)) = &mut k {
-                        if !v.is_empty() {
-                            v.push('-');
-                        }
-                        v.push_str(p);
-                    }
-                }
-                t.keywords.extend(k);
-                for k in &mut t.keywords {
-                    if k.1 == "true" {
-                        k.1.clear();
-                    }
-                }
-                t.keywords.sort();
-                t.keywords.dedup_by(|a, b| a.0 == b.0);
-            } else {
-                others.push(all[start..i].join("-"));
-            }
-            if private {
-                break;
-            }
-        }
-        others.sort_by_key(|o| o.starts_with('x'));
-        t.rest = others.join("-");
-        (i == all.len()).then_some(t)
-    }
-
-    fn base(&self) -> String {
-        let mut s = self.language.clone();
-        for p in [&self.script, &self.region].into_iter().chain(&self.variants) {
-            if !p.is_empty() {
-                s = s + "-" + p;
-            }
-        }
-        s
-    }
-    fn keyword(&self, k: &str) -> Option<&str> {
-        self.keywords.iter().find(|x| x.0 == k).map(|x| x.1.as_str())
-    }
-    fn set_keyword(&mut self, k: &str, v: &str) {
-        self.keywords.retain(|x| x.0 != k);
-        self.keywords.push((k.into(), v.into()));
-        self.keywords.sort();
-    }
-}
-impl std::fmt::Display for Tag {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str(&self.base())?;
-        let private = self.rest.starts_with('x');
-        if !self.rest.is_empty() && !private {
-            write!(f, "-{}", self.rest)?;
-        }
-        if !self.keywords.is_empty() {
-            f.write_str("-u")?;
-            for (k, v) in &self.keywords {
-                write!(f, "-{k}")?;
-                if !v.is_empty() {
-                    write!(f, "-{v}")?;
-                }
-            }
-        }
-        if private {
-            write!(f, "-{}", self.rest)?;
-        }
-        Ok(())
-    }
-}
-
 /// CanonicalizeLocaleList.
 fn locale_list(vm: &mut Vm, v: Value) -> Res<Vec<Tag>> {
     let mut out: Vec<Tag> = Vec::new();
@@ -218,7 +81,7 @@ fn locale_list(vm: &mut Vm, v: Value) -> Res<Vec<Tag>> {
                 }
                 Ok(())
             }
-            None => Err(vm.range_error(format!("Incorrect locale information provided: {s}"))),
+            None => Err(vm.range_error(format!("Invalid language tag: {s}"))),
         }
     };
     match v {
@@ -240,8 +103,6 @@ fn locale_list(vm: &mut Vm, v: Value) -> Res<Vec<Tag>> {
     Ok(out)
 }
 
-const REGIONS_EN: &[&str] = &["US", "GB", "CA", "AU", "NZ", "IE", "IN", "ZA", "SG", "HK", "PH"];
-
 fn is_supported(t: &Tag) -> bool {
     t.language == "en"
 }
@@ -249,16 +110,12 @@ fn is_supported(t: &Tag) -> bool {
 fn choose(list: &[Tag]) -> (String, Tag) {
     for t in list {
         if is_supported(t) {
-            let known = REGIONS_EN.contains(&t.region.as_str());
+            let known = regions::is_known(&t.region);
             return (if known { format!("en-{}", t.region) } else { "en".into() }, t.clone());
         }
     }
     ("en-US".into(), Tag::default())
 }
-fn day_first(locale: &str) -> bool {
-    !matches!(locale, "en" | "en-US" | "en-PH")
-}
-
 // ---- options ----------------------------------------------------------
 
 struct Options(Option<ObjId>);
@@ -333,6 +190,10 @@ macro_rules! this {
 mod calendars;
 mod digits;
 mod duration;
+mod locale;
+mod names;
+mod regions;
+use locale::{locale, Tag};
 use digits::{numbering, with_keywords};
 
 fn record(vm: &mut Vm, fields: &[(&str, Value)]) -> Value {
@@ -522,8 +383,16 @@ fn new_collator(vm: &mut Vm, locales: Value, options: Value) -> Res<Collator> {
     let first = o.one_of(vm, "caseFirst", &["upper", "lower", "false"])?;
     let sensitivity = o.one_of(vm, "sensitivity", &["base", "accent", "case", "variant"])?.unwrap_or("variant");
     let ignore_punctuation = o.flag(vm, "ignorePunctuation")?.unwrap_or(false);
+    // What the locale asks for stays in its name if no option says otherwise.
+    let mut kept = String::new();
+    if let Some(v) = tag.keyword("kf").filter(|v| matches!(*v, "upper" | "lower" | "false") && first.is_none_or(|f| f == *v)) {
+        kept = format!("-kf-{v}");
+    }
+    if let Some(v) = tag.keyword("kn").filter(|v| matches!(*v, "" | "false") && numeric.is_none_or(|n| n == v.is_empty())) {
+        kept += if v.is_empty() { "-kn" } else { "-kn-false" };
+    }
     Ok(Collator {
-        locale,
+        locale: with_keywords(&locale, &kept),
         usage,
         sensitivity,
         ignore_punctuation,
@@ -624,6 +493,45 @@ impl Decimal {
         }
         self.trim();
     }
+    /// Rounds to a multiple of a number of units at some place.
+    fn round_to(&mut self, step: u32, places: i32, mode: &str) {
+        let step = step as u64;
+        // How many steps there are, digit by digit, with a mark for what is left.
+        let whole = (self.exp + places).max(0) as usize;
+        let mut digits = Vec::with_capacity(whole + 1);
+        let mut left = 0;
+        for i in 0..whole {
+            left = left * 10 + self.digits.get(i).copied().unwrap_or(0) as u64;
+            digits.push((left / step) as u8);
+            left %= step;
+        }
+        let rest = !self.is_zero() && (self.exp + places < 0 || self.digits.len() > whole);
+        digits.push(match (left * 2).cmp(&step) {
+            _ if left == 0 && !rest => 0,
+            Ordering::Less if left * 2 + 1 == step && rest && step % 2 == 1 => {
+                // Half a unit is still missing to the middle.
+                match self.digits.get(whole).copied().unwrap_or(0) {
+                    5 if self.digits.len() == whole + 1 => 5,
+                    5.. => 7,
+                    _ => 3,
+                }
+            }
+            Ordering::Less => 3,
+            Ordering::Equal if rest => 7,
+            Ordering::Equal => 5,
+            Ordering::Greater => 7,
+        });
+        let mut d = Decimal { neg: self.neg, digits, exp: whole as i32 };
+        d.trim();
+        d.round(0, mode);
+        let n = d.split().0.parse::<u128>().unwrap_or(0) * step as u128;
+        let mut out = Decimal::parse(&n.to_string());
+        out.neg = self.neg;
+        if !out.is_zero() {
+            out.exp -= places;
+        }
+        *self = out;
+    }
     /// Digits before and after the point.
     fn split(&self) -> (String, String) {
         let digit = |i: i32| char::from(b'0' + self.digits.get(i as usize).copied().unwrap_or(0));
@@ -657,110 +565,43 @@ struct NumberFormat {
     sign: &'static str,
     grouping: &'static str,
     rounding: &'static str,
+    /// The last digit is a multiple of this.
+    increment: u32,
+    /// Which of the digit options counts when there are both kinds.
+    priority: &'static str,
     strip_zeros: bool,
 }
 
 /// Codes with their symbol in American English and their name.
-const CURRENCIES: &[(&str, &str, &str, &str)] = &[
-    ("USD", "$", "US dollar", "US dollars"),
-    ("EUR", "€", "euro", "euros"),
-    ("GBP", "£", "British pound", "British pounds"),
-    ("JPY", "¥", "Japanese yen", "Japanese yen"),
-    ("CNY", "CN¥", "Chinese yuan", "Chinese yuan"),
-    ("INR", "₹", "Indian rupee", "Indian rupees"),
-    ("KRW", "₩", "South Korean won", "South Korean won"),
-    ("CAD", "CA$", "Canadian dollar", "Canadian dollars"),
-    ("AUD", "A$", "Australian dollar", "Australian dollars"),
-    ("NZD", "NZ$", "New Zealand dollar", "New Zealand dollars"),
-    ("HKD", "HK$", "Hong Kong dollar", "Hong Kong dollars"),
-    ("TWD", "NT$", "New Taiwan dollar", "New Taiwan dollars"),
-    ("MXN", "MX$", "Mexican peso", "Mexican pesos"),
-    ("BRL", "R$", "Brazilian real", "Brazilian reals"),
-    ("ILS", "₪", "Israeli new shekel", "Israeli new shekels"),
-    ("VND", "₫", "Vietnamese dong", "Vietnamese dong"),
-    ("PHP", "₱", "Philippine peso", "Philippine pesos"),
-    ("XAF", "FCFA", "Central African CFA franc", "Central African CFA francs"),
-    ("XOF", "F\u{202f}CFA", "West African CFA franc", "West African CFA francs"),
-    ("XCD", "EC$", "East Caribbean dollar", "East Caribbean dollars"),
-    ("XPF", "CFPF", "CFP franc", "CFP francs"),
-    ("CHF", "", "Swiss franc", "Swiss francs"),
-    ("SEK", "", "Swedish krona", "Swedish kronor"),
-    ("NOK", "", "Norwegian krone", "Norwegian kroner"),
-    ("DKK", "", "Danish krone", "Danish kroner"),
-    ("PLN", "", "Polish zloty", "Polish zlotys"),
-    ("CZK", "", "Czech koruna", "Czech korunas"),
-    ("HUF", "", "Hungarian forint", "Hungarian forints"),
-    ("RUB", "", "Russian ruble", "Russian rubles"),
-    ("TRY", "", "Turkish lira", "Turkish Lira"),
-    ("UAH", "", "Ukrainian hryvnia", "Ukrainian hryvnias"),
-    ("ZAR", "", "South African rand", "South African rand"),
-    ("SGD", "", "Singapore dollar", "Singapore dollars"),
-    ("THB", "", "Thai baht", "Thai baht"),
-    ("IDR", "", "Indonesian rupiah", "Indonesian rupiahs"),
-    ("MYR", "", "Malaysian ringgit", "Malaysian ringgits"),
-    ("AED", "", "United Arab Emirates dirham", "UAE dirhams"),
-    ("SAR", "", "Saudi riyal", "Saudi riyals"),
-    ("EGP", "", "Egyptian pound", "Egyptian pounds"),
-    ("NGN", "", "Nigerian naira", "Nigerian nairas"),
-    ("ARS", "", "Argentine peso", "Argentine pesos"),
-    ("CLP", "", "Chilean peso", "Chilean pesos"),
-    ("COP", "", "Colombian peso", "Colombian pesos"),
-    ("KWD", "", "Kuwaiti dinar", "Kuwaiti dinars"),
-    ("BHD", "", "Bahraini dinar", "Bahraini dinars"),
-];
 fn currency_digits(code: &str) -> usize {
-    match code {
-        "BIF" | "CLP" | "DJF" | "GNF" | "ISK" | "JPY" | "KMF" | "KRW" | "PYG" | "RWF" | "UGX" | "UYI" | "VND" | "VUV" | "XAF"
-        | "XOF" | "XPF" => 0,
-        "BHD" | "IQD" | "JOD" | "KWD" | "LYD" | "OMR" | "TND" => 3,
-        "CLF" | "UYW" => 4,
-        _ => 2,
-    }
+    names::currency(code).map_or(2, |c| c.digits)
 }
 fn currency_symbol(code: &str, locale: &str, narrow: bool) -> String {
     // The home currency needs no country.
-    let home = match locale {
-        "en-CA" => "CAD",
-        "en-AU" => "AUD",
-        "en-NZ" => "NZD",
-        "en-HK" => "HKD",
-        "en-SG" => "SGD",
+    let r = regions::region(locale);
+    let home = match r {
+        "CA" => "CAD",
+        "AU" => "AUD",
+        "NZ" => "NZD",
+        "SG" => "SGD",
+        _ if regions::is_american(r) || matches!(r, "AE" | "IN" | "JP") => "USD",
         _ => "",
     };
     if code == home {
         return "$".into();
     }
-    if code == "USD" && !matches!(locale, "en" | "en-US" | "en-PH" | "en-IE") && !narrow {
-        return "US$".into();
+    match (code, r) {
+        _ if narrow => {}
+        (_, "AU") => return code.into(),
+        ("ZAR", "ZA") => return "R".into(),
+        ("USD", _) => return "US$".into(),
+        ("JPY", _) if !regions::is_american(r) && r != "JP" => return "JP¥".into(),
+        _ => {}
     }
-    let s = CURRENCIES.iter().find(|c| c.0 == code).map_or("", |c| c.1);
-    if narrow {
-        if let Some(i) = s.find(['$', '¥']) {
-            return s[i..].into();
-        }
-        let more = match code {
-            "SEK" | "NOK" | "DKK" => "kr",
-            "RUB" => "₽",
-            "TRY" => "₺",
-            "UAH" => "₴",
-            "PLN" => "zł",
-            "CZK" => "Kč",
-            "HUF" => "Ft",
-            "THB" => "฿",
-            "NGN" => "₦",
-            "ZAR" => "R",
-            "SGD" | "ARS" | "CLP" | "COP" => "$",
-            "IDR" => "Rp",
-            "MYR" => "RM",
-            "EGP" => "E£",
-            _ => s,
-        };
-        return if more.is_empty() { code.into() } else { more.into() };
-    }
-    if s.is_empty() {
-        code.into()
-    } else {
-        s.into()
+    match names::currency(code) {
+        Some(c) if narrow => c.narrow.into(),
+        Some(c) => c.symbol.into(),
+        None => code.into(),
     }
 }
 
@@ -844,6 +685,8 @@ impl NumberFormat {
             sign: "auto",
             grouping: "auto",
             rounding: "halfExpand",
+            increment: 1,
+            priority: "auto",
             strip_zeros: false,
         }
     }
@@ -931,27 +774,50 @@ fn digit_options(vm: &mut Vm, o: &Options, f: &mut NumberFormat, low: usize, hig
     let max_f = o.get(vm, "maximumFractionDigits")?;
     let min_s = o.get(vm, "minimumSignificantDigits")?;
     let max_s = o.get(vm, "maximumSignificantDigits")?;
-    o.number(vm, "roundingIncrement", 1.0, 5000.0)?;
+    let increment = o.number(vm, "roundingIncrement", 1.0, 5000.0)?.unwrap_or(1) as u32;
+    if ![1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000].contains(&increment) {
+        return Err(vm.range_error("roundingIncrement value is out of range."));
+    }
+    let high = if increment == 1 { high } else { low };
+    f.increment = increment;
     f.rounding = o.one_of(vm, "roundingMode", ROUNDING)?.unwrap_or("halfExpand");
-    o.one_of(vm, "roundingPriority", &["auto", "morePrecision", "lessPrecision"])?;
+    let priority = o.one_of(vm, "roundingPriority", &["auto", "morePrecision", "lessPrecision"])?.unwrap_or("auto");
     f.strip_zeros = o.one_of(vm, "trailingZeroDisplay", &["auto", "stripIfInteger"])? == Some("stripIfInteger");
-    if !min_s.is_undefined() || !max_s.is_undefined() {
+    let has_s = !min_s.is_undefined() || !max_s.is_undefined();
+    if has_s || priority != "auto" {
         let min = range(vm, "minimumSignificantDigits", min_s, 1.0, 21.0)?.unwrap_or(1);
         let max = range(vm, "maximumSignificantDigits", max_s, min as f64, 21.0)?.unwrap_or(21);
         f.significant = Some((min, max));
         f.explicit = true;
-        return Ok(());
     }
-    let min = range(vm, "minimumFractionDigits", min_f, 0.0, 100.0)?;
-    let max = range(vm, "maximumFractionDigits", max_f, 0.0, 100.0)?;
-    f.explicit = min.is_some() || max.is_some();
-    (f.min_frac, f.max_frac) = match (min, max) {
-        (None, None) => (low, high),
-        (Some(a), None) => (a, high.max(a)),
-        (None, Some(b)) => (low.min(b), b),
-        (Some(a), Some(b)) if a > b => return Err(vm.range_error("maximumFractionDigits value is out of range.")),
-        (Some(a), Some(b)) => (a, b),
+    if !has_s || priority != "auto" {
+        let min = range(vm, "minimumFractionDigits", min_f, 0.0, 100.0)?;
+        let max = range(vm, "maximumFractionDigits", max_f, 0.0, 100.0)?;
+        f.explicit |= min.is_some() || max.is_some();
+        (f.min_frac, f.max_frac) = match (min, max) {
+            (None, None) => (low, high),
+            (Some(a), None) => (a, high.max(a)),
+            (None, Some(b)) => (low.min(b), b),
+            (Some(a), Some(b)) if a > b => return Err(vm.range_error("maximumFractionDigits value is out of range.")),
+            (Some(a), Some(b)) => (a, b),
+        };
+    }
+    if f.notation == "compact" && !f.explicit {
+        // Two digits, but never cutting into the integer.
+        (f.min_frac, f.max_frac, f.significant) = (0, 0, Some((1, 2)));
+    }
+    f.priority = match f.significant {
+        Some(_) if !f.explicit => "morePrecision",
+        _ => priority,
     };
+    if increment != 1 {
+        if f.significant.is_some() {
+            return Err(vm.type_error("RoundingType is not fractionDigits"));
+        }
+        if f.min_frac != f.max_frac {
+            return Err(vm.range_error("maximumFractionDigits value is out of range."));
+        }
+    }
     Ok(())
 }
 
@@ -992,18 +858,22 @@ fn amount_of(n: f64) -> Amount {
 
 impl NumberFormat {
     fn round(&self, d: &mut Decimal) -> (usize, usize) {
-        if let Some((min, max)) = self.significant {
-            d.round(max as i32 - d.exp, self.rounding);
+        let places = self.significant.map(|(_, max)| if d.is_zero() { max as i32 - 1 } else { max as i32 - d.exp });
+        let by_places = places.is_some_and(|p| match self.priority {
+            "morePrecision" => p >= self.max_frac as i32,
+            "lessPrecision" => p < self.max_frac as i32,
+            _ => true,
+        });
+        if let (Some((min, _)), Some(places), true) = (self.significant, places, by_places) {
+            d.round(places, self.rounding);
             let first = if d.is_zero() { 1 } else { d.exp };
             return ((min as i32 - first).max(0) as usize, 100);
         }
-        if self.notation == "compact" && !self.explicit {
-            // Two digits, but never cutting into the integer.
-            let places = (2 - d.exp).max(0);
-            d.round(if d.is_zero() { 0 } else { places }, self.rounding);
-            return (0, 100);
+        if self.increment != 1 {
+            d.round_to(self.increment, self.max_frac as i32, self.rounding);
+        } else {
+            d.round(self.max_frac as i32, self.rounding);
         }
-        d.round(self.max_frac as i32, self.rounding);
         (self.min_frac, self.max_frac)
     }
 
@@ -1026,6 +896,7 @@ impl NumberFormat {
         if group {
             // India groups by hundreds above the first thousand.
             let size = if self.locale == "en-IN" { 2 } else { 3 };
+            let mark = regions::number_marks(regions::region(&self.locale), self.style == "currency").0;
             let last = int.split_off(int.len() - 3);
             let first = int.len() % size;
             let mut parts = Vec::new();
@@ -1035,14 +906,14 @@ impl NumberFormat {
             parts.extend(int.as_bytes()[first..].chunks(size).map(|c| String::from_utf8_lossy(c).into_owned()));
             for p in parts {
                 out.push(("integer", p));
-                out.push(("group", ",".into()));
+                out.push(("group", mark.into()));
             }
             out.push(("integer", last));
         } else {
             out.push(("integer", int));
         }
         if !frac.is_empty() {
-            out.push(("decimal", ".".into()));
+            out.push(("decimal", regions::number_marks(regions::region(&self.locale), self.style == "currency").1.into()));
             out.push(("fraction", frac));
         }
         out
@@ -1052,7 +923,10 @@ impl NumberFormat {
         let mut out = Text::new();
         let (mut neg, mut zero, mut one) = (false, false, false);
         match a {
-            Amount::Nan => out.push(("nan", "NaN".into())),
+            Amount::Nan => {
+                zero = true;
+                out.push(("nan", "NaN".into()));
+            }
             Amount::Infinite(n) => {
                 neg = n;
                 out.push(("infinity", "∞".into()));
@@ -1066,19 +940,31 @@ impl NumberFormat {
                 let mut exponent = None;
                 match self.notation {
                     "compact" if !d.is_zero() => {
-                        let mut step = ((d.exp - 1) / 3).clamp(0, 4);
-                        d.exp -= step * 3;
+                        // India counts in lakhs and crores.
+                        let indian = self.locale == "en-IN";
+                        let steps: &[i32] = if indian { &[0, 3, 5, 7, 12] } else { &[0, 3, 6, 9, 12] };
+                        let mut i = steps.iter().rposition(|&s| d.exp > s).unwrap_or(0);
+                        d.exp -= steps[i];
                         self.round(&mut d);
-                        if d.exp > 3 && step < 4 {
-                            // Rounding made it a thousand of the next.
-                            d.exp -= 3;
-                            step += 1;
+                        if i < 4 && d.exp > steps[i + 1] - steps[i] {
+                            // Rounding made it one of the next.
+                            d.exp -= steps[i + 1] - steps[i];
+                            i += 1;
                         }
-                        let i = step as usize;
                         suffix = Some(if self.compact_long {
-                            ["", " thousand", " million", " billion", " trillion"][i]
+                            let names = if indian {
+                                ["", " thousand", "\u{202f}lakh", "\u{202f}crore", "\u{202f}lakh\u{202f}crore"]
+                            } else {
+                                ["", " thousand", " million", " billion", " trillion"]
+                            };
+                            names[i]
                         } else {
-                            ["", "K", "M", "B", "T"][i]
+                            let names = match self.locale.as_str() {
+                                "en-GB" => ["", "k", "m", "bn", "tn"],
+                                _ if indian => ["", "K", "L", "Cr", "LCr"],
+                                _ => ["", "K", "M", "B", "T"],
+                            };
+                            names[i]
                         });
                     }
                     "scientific" | "engineering" if !d.is_zero() => {
@@ -1100,8 +986,8 @@ impl NumberFormat {
                 out = self.digits(&d, min);
                 one = plain(&out) == "1" && suffix.is_none_or(str::is_empty);
                 if let Some(s) = suffix.filter(|s| !s.is_empty()) {
-                    match s.strip_prefix(' ') {
-                        Some(s) => out.extend([("literal", " ".into()), ("compact", s.into())]),
+                    match s.strip_prefix([' ', '\u{202f}']) {
+                        Some(rest) => out.extend([("literal", s[..s.len() - rest.len()].into()), ("compact", rest.into())]),
                         None => out.push(("compact", s.into())),
                     }
                 }
@@ -1115,12 +1001,17 @@ impl NumberFormat {
             }
         }
         match self.style {
-            "percent" => out.push(("percentSign", "%".into())),
+            "percent" => {
+                if matches!(regions::region(&self.locale), "AT" | "DE" | "DK" | "FI" | "NO" | "SE") {
+                    out.push(("literal", "\u{a0}".into()));
+                }
+                out.push(("percentSign", "%".into()));
+            }
             "unit" => self.add_unit(&mut out, one),
             "currency" => {
                 if self.currency_display == "name" {
-                    let name = CURRENCIES.iter().find(|c| c.0 == self.currency);
-                    let name = name.map_or(self.currency.as_str(), |c| if one { c.2 } else { c.3 });
+                    let name = names::currency(&self.currency);
+                    let name = name.map_or(self.currency.as_str(), |c| if one { c.one } else { c.many });
                     out.push(("literal", " ".into()));
                     out.push(("currency", name.into()));
                 } else {
@@ -1222,21 +1113,19 @@ impl NumberFormat {
     }
     fn digit_fields(&self, f: &mut Vec<(&str, Value)>) {
         f.push(("minimumIntegerDigits", Value::Num(self.min_int as f64)));
-        match self.significant {
-            Some((a, b)) => {
-                f.push(("minimumSignificantDigits", Value::Num(a as f64)));
-                f.push(("maximumSignificantDigits", Value::Num(b as f64)));
-            }
-            None => {
-                f.push(("minimumFractionDigits", Value::Num(self.min_frac as f64)));
-                f.push(("maximumFractionDigits", Value::Num(self.max_frac as f64)));
-            }
+        if self.significant.is_none() || self.priority != "auto" {
+            f.push(("minimumFractionDigits", Value::Num(self.min_frac as f64)));
+            f.push(("maximumFractionDigits", Value::Num(self.max_frac as f64)));
+        }
+        if let Some((a, b)) = self.significant {
+            f.push(("minimumSignificantDigits", Value::Num(a as f64)));
+            f.push(("maximumSignificantDigits", Value::Num(b as f64)));
         }
     }
     fn rounding_fields(&self, vm: &mut Vm, f: &mut Vec<(&str, Value)>) {
-        f.push(("roundingIncrement", Value::Num(1.0)));
+        f.push(("roundingIncrement", Value::Num(self.increment as f64)));
         f.push(("roundingMode", vm.new_str(self.rounding)));
-        f.push(("roundingPriority", vm.new_str("auto")));
+        f.push(("roundingPriority", vm.new_str(self.priority)));
         f.push(("trailingZeroDisplay", vm.new_str(if self.strip_zeros { "stripIfInteger" } else { "auto" })));
     }
 }
@@ -1292,104 +1181,9 @@ impl Zone {
     }
 }
 
-/// Zones that share names: standard and summer time, and short forms where
-/// Americans know them.
-const ZONE_NAMES: &[(&str, &str, &str, &str, &str)] = &[
-    ("America/New_York America/Detroit America/Toronto America/Montreal America/Nassau America/Indiana/Indianapolis America/Kentucky/Louisville US/Eastern Canada/Eastern America/Jamaica America/Panama America/Cancun America/Port-au-Prince EST5EDT EST", "Eastern Standard Time", "Eastern Daylight Time", "EST", "EDT"),
-    ("America/Chicago America/Winnipeg America/Mexico_City America/Menominee America/Costa_Rica America/Guatemala America/El_Salvador America/Tegucigalpa America/Managua America/Regina America/Matamoros America/Monterrey US/Central Canada/Central CST6CDT", "Central Standard Time", "Central Daylight Time", "CST", "CDT"),
-    ("America/Denver America/Edmonton America/Boise America/Phoenix America/Ciudad_Juarez US/Mountain US/Arizona Canada/Mountain MST7MDT MST", "Mountain Standard Time", "Mountain Daylight Time", "MST", "MDT"),
-    ("America/Los_Angeles America/Vancouver America/Tijuana US/Pacific Canada/Pacific PST8PDT", "Pacific Standard Time", "Pacific Daylight Time", "PST", "PDT"),
-    ("America/Anchorage America/Juneau America/Sitka America/Nome US/Alaska", "Alaska Standard Time", "Alaska Daylight Time", "AKST", "AKDT"),
-    ("Pacific/Honolulu US/Hawaii HST", "Hawaii-Aleutian Standard Time", "Hawaii-Aleutian Daylight Time", "HST", "HDT"),
-    ("America/Halifax America/Puerto_Rico America/Moncton Atlantic/Bermuda America/Barbados America/Martinique America/Santo_Domingo Canada/Atlantic", "Atlantic Standard Time", "Atlantic Daylight Time", "AST", "ADT"),
-    ("America/St_Johns Canada/Newfoundland", "Newfoundland Standard Time", "Newfoundland Daylight Time", "", ""),
-    ("Europe/London", "Greenwich Mean Time", "British Summer Time", "GMT", ""),
-    ("Europe/Dublin", "Greenwich Mean Time", "Irish Standard Time", "GMT", ""),
-    ("Africa/Abidjan Africa/Accra Africa/Dakar Atlantic/Reykjavik", "Greenwich Mean Time", "Greenwich Mean Time", "GMT", "GMT"),
-    ("Europe/Paris Europe/Berlin Europe/Madrid Europe/Rome Europe/Amsterdam Europe/Brussels Europe/Vienna Europe/Zurich Europe/Stockholm Europe/Oslo Europe/Copenhagen Europe/Prague Europe/Budapest Europe/Warsaw Europe/Belgrade Europe/Zagreb Europe/Ljubljana Europe/Bratislava Europe/Luxembourg Europe/Monaco Europe/Malta Europe/Andorra Europe/Tirane Europe/Sarajevo Europe/Skopje Europe/Podgorica Europe/San_Marino Europe/Vatican Europe/Vaduz Europe/Gibraltar Africa/Tunis Africa/Algiers", "Central European Standard Time", "Central European Summer Time", "", ""),
-    ("Europe/Athens Europe/Helsinki Europe/Kiev Europe/Kyiv Europe/Bucharest Europe/Sofia Europe/Riga Europe/Tallinn Europe/Vilnius Europe/Chisinau Asia/Nicosia Asia/Beirut Africa/Cairo Africa/Tripoli Europe/Kaliningrad", "Eastern European Standard Time", "Eastern European Summer Time", "", ""),
-    ("Europe/Lisbon Atlantic/Canary Atlantic/Madeira Atlantic/Faroe", "Western European Standard Time", "Western European Summer Time", "", ""),
-    ("Europe/Moscow Europe/Minsk Europe/Simferopol", "Moscow Standard Time", "Moscow Summer Time", "", ""),
-    ("Asia/Kolkata Asia/Calcutta Asia/Colombo", "India Standard Time", "India Standard Time", "", ""),
-    ("Asia/Shanghai Asia/Chongqing Asia/Macau PRC", "China Standard Time", "China Daylight Time", "", ""),
-    ("Asia/Hong_Kong Hongkong", "Hong Kong Standard Time", "Hong Kong Summer Time", "", ""),
-    ("Asia/Taipei", "Taipei Standard Time", "Taipei Daylight Time", "", ""),
-    ("Asia/Tokyo Japan", "Japan Standard Time", "Japan Daylight Time", "", ""),
-    ("Asia/Seoul Asia/Pyongyang ROK", "Korean Standard Time", "Korean Daylight Time", "", ""),
-    ("Asia/Singapore Singapore", "Singapore Standard Time", "Singapore Standard Time", "", ""),
-    ("Asia/Kuala_Lumpur", "Malaysia Time", "Malaysia Time", "", ""),
-    ("Asia/Manila", "Philippine Standard Time", "Philippine Summer Time", "", ""),
-    ("Asia/Jakarta Asia/Pontianak", "Western Indonesia Time", "Western Indonesia Time", "", ""),
-    ("Asia/Bangkok Asia/Ho_Chi_Minh Asia/Saigon Asia/Phnom_Penh Asia/Vientiane", "Indochina Time", "Indochina Time", "", ""),
-    ("Asia/Karachi", "Pakistan Standard Time", "Pakistan Summer Time", "", ""),
-    ("Asia/Dhaka", "Bangladesh Standard Time", "Bangladesh Summer Time", "", ""),
-    ("Asia/Kathmandu Asia/Katmandu", "Nepal Time", "Nepal Time", "", ""),
-    ("Asia/Dubai Asia/Muscat", "Gulf Standard Time", "Gulf Standard Time", "", ""),
-    ("Asia/Tehran Iran", "Iran Standard Time", "Iran Daylight Time", "", ""),
-    ("Asia/Jerusalem Asia/Tel_Aviv Israel", "Israel Standard Time", "Israel Daylight Time", "", ""),
-    ("Asia/Riyadh Asia/Baghdad Asia/Kuwait Asia/Qatar Asia/Bahrain Asia/Aden", "Arabian Standard Time", "Arabian Daylight Time", "", ""),
-    ("Australia/Sydney Australia/Melbourne Australia/Hobart Australia/Canberra Australia/Brisbane", "Australian Eastern Standard Time", "Australian Eastern Daylight Time", "", ""),
-    ("Australia/Adelaide Australia/Darwin Australia/Broken_Hill", "Australian Central Standard Time", "Australian Central Daylight Time", "", ""),
-    ("Australia/Perth", "Australian Western Standard Time", "Australian Western Daylight Time", "", ""),
-    ("Pacific/Auckland NZ", "New Zealand Standard Time", "New Zealand Daylight Time", "", ""),
-    ("America/Sao_Paulo America/Bahia America/Fortaleza America/Recife America/Belem Brazil/East", "Brasilia Standard Time", "Brasilia Summer Time", "", ""),
-    ("America/Argentina/Buenos_Aires America/Buenos_Aires America/Argentina/Cordoba", "Argentina Standard Time", "Argentina Summer Time", "", ""),
-    ("America/Santiago", "Chile Standard Time", "Chile Summer Time", "", ""),
-    ("America/Bogota", "Colombia Standard Time", "Colombia Summer Time", "", ""),
-    ("America/Lima", "Peru Standard Time", "Peru Summer Time", "", ""),
-    ("America/Caracas", "Venezuela Time", "Venezuela Time", "", ""),
-    ("Africa/Johannesburg", "South Africa Standard Time", "South Africa Standard Time", "", ""),
-    ("Africa/Lagos Africa/Kinshasa Africa/Luanda", "West Africa Standard Time", "West Africa Summer Time", "", ""),
-    ("Africa/Nairobi Africa/Addis_Ababa Africa/Mogadishu", "East Africa Time", "East Africa Time", "", ""),
-    ("Africa/Harare Africa/Maputo Africa/Khartoum", "Central Africa Time", "Central Africa Time", "", ""),
-];
-
-/// The name of a zone at some instant, as in `Central European Summer Time`
-/// or `GMT+2`.
-pub fn zone_name(zone: Tz, t: f64, long: bool) -> String {
-    zone_text(Zone::Named(zone), t, if long { "long" } else { "short" }, "en-US")
-}
-fn zone_text(zone: Zone, t: f64, style: &str, locale: &str) -> String {
-    let offset = (zone.offset(t) / 60_000.0).trunc() as i32;
-    let sign = if offset < 0 { '-' } else { '+' };
-    let (h, m) = (offset.abs() / 60, offset.abs() % 60);
-    if let (Zone::Named(z), "long" | "short" | "longGeneric" | "shortGeneric") = (zone, style) {
-        if z == Tz::UTC {
-            return if style.starts_with("long") { "Coordinated Universal Time" } else { "UTC" }.into();
-        }
-        if let Some(n) = ZONE_NAMES.iter().find(|n| n.0.split(' ').any(|x| x == z.name())) {
-            let summer = date::is_daylight_time(z, t);
-            // Ireland has it the other way round in the database.
-            let summer = if z.name() == "Europe/Dublin" { offset != 0 } else { summer };
-            if style == "longGeneric" {
-                return n.1.replace(" Standard", "");
-            }
-            if style == "long" {
-                return if summer { n.2 } else { n.1 }.into();
-            }
-            let short = if summer { n.4 } else { n.3 };
-            if locale == "en-GB" {
-                match (z.name(), summer) {
-                    ("Europe/London", true) => return "BST".into(),
-                    (_, _) if n.1.contains("European") => {
-                        let c = &n.1[..1];
-                        return if summer { format!("{c}EST") } else { format!("{c}ET") };
-                    }
-                    _ => {}
-                }
-            } else if !short.is_empty() {
-                return if style == "shortGeneric" { short.replace(['S', 'D'], "") } else { short.into() };
-            }
-        }
-    }
-    if style.starts_with("long") {
-        return if offset == 0 { "GMT".into() } else { format!("GMT{sign}{h:02}:{m:02}") };
-    }
-    match (offset, m) {
-        (0, _) => "GMT".into(),
-        (_, 0) => format!("GMT{sign}{h}"),
-        _ => format!("GMT{sign}{h}:{m:02}"),
-    }
+/// The name of a zone at some instant, as `Date.prototype.toString` has it.
+pub fn zone_name(zone: Tz, t: f64) -> String {
+    regions::full_name(zone, t)
 }
 
 #[derive(Clone)]
@@ -1417,6 +1211,8 @@ struct DateFormat {
     cycle: &'static str,
     date_style: &'static str,
     time_style: &'static str,
+    /// Whether this makes one side of a range.
+    ranged: bool,
 }
 
 const NAMES: &[&str] = &["narrow", "short", "long"];
@@ -1459,8 +1255,7 @@ fn new_date_format(vm: &mut Vm, locales: Value, options: Value, date: bool, time
             }
         }
     };
-    let twelve = matches!(locale.as_str(), "en" | "en-US" | "en-CA" | "en-AU" | "en-NZ" | "en-IN" | "en-PH" | "en-SG" | "en-HK");
-    let default = if twelve { "h12" } else { "h23" };
+    let default = regions::cycle(regions::region(&locale));
     let cycle = match hour12 {
         Some(true) => "h12",
         Some(false) => "h23",
@@ -1495,6 +1290,7 @@ fn new_date_format(vm: &mut Vm, locales: Value, options: Value, date: bool, time
         cycle,
         date_style: "",
         time_style: "",
+        ranged: false,
     };
     o.one_of(vm, "formatMatcher", &["basic", "best fit"])?;
     let styles = &["full", "long", "medium", "short"];
@@ -1525,53 +1321,78 @@ fn new_date_format(vm: &mut Vm, locales: Value, options: Value, date: bool, time
 }
 
 impl DateFormat {
+    fn region(&self) -> &str {
+        regions::region(&self.locale)
+    }
     fn local(&self, t: f64) -> Parts {
         date::parts(t + self.zone.offset(t))
     }
 
     fn parts(&self, t: f64) -> Text {
         let p = self.local(t);
-        let mut f = self.clone();
-        let mut at = false;
-        match self.date_style {
-            "full" => (f.weekday, f.month, f.day, f.year) = ("long", "long", "numeric", "numeric"),
-            "long" => (f.month, f.day, f.year) = ("long", "numeric", "numeric"),
-            "medium" => (f.month, f.day, f.year) = ("short", "numeric", "numeric"),
-            "short" if day_first(&self.locale) => (f.month, f.day, f.year) = ("2-digit", "2-digit", "numeric"),
-            "short" => (f.month, f.day, f.year) = ("numeric", "numeric", "2-digit"),
-            _ => {}
-        }
-        if matches!(self.date_style, "full" | "long") {
-            at = true;
-        }
-        match self.time_style {
-            "" => {}
-            s => {
-                (f.hour, f.minute) = ("numeric", "2-digit");
-                if s != "short" {
-                    f.second = "2-digit";
-                }
-                f.zone_name = match s {
-                    "full" => "long",
-                    "long" => "short",
-                    _ => "",
-                };
-            }
-        }
+        let f = self.styled();
         let mut out = f.date(&p);
         let time = f.time(t, &p);
         if !out.is_empty() && !time.is_empty() {
-            let only_zone = f.hour.is_empty() && f.minute.is_empty() && f.second.is_empty();
-            out.push(("literal", if at && !only_zone { " at " } else { ", " }.into()));
+            out.push(("literal", f.joiner().into()));
         }
         out.extend(time);
         digits::show(out, self.system)
     }
 
+    /// The same with the fields that its styles stand for.
+    fn styled(&self) -> DateFormat {
+        let mut f = self.clone();
+        match self.date_style {
+            "full" => (f.weekday, f.month, f.day, f.year) = ("long", "long", "numeric", "numeric"),
+            "long" => (f.month, f.day, f.year) = ("long", "numeric", "numeric"),
+            "medium" => (f.month, f.day, f.year) = ("short", "numeric", "numeric"),
+            "short" => {
+                let (width, year) = regions::short_style(self.region());
+                (f.month, f.day, f.year) = (width, width, year);
+            }
+            _ => {}
+        }
+        if regions::pads_style(self.region(), self.date_style) {
+            f.day = "2-digit";
+        }
+        if !self.time_style.is_empty() {
+            (f.hour, f.minute) = ("numeric", "2-digit");
+            if self.time_style != "short" {
+                f.second = "2-digit";
+            }
+            f.zone_name = match self.time_style {
+                "full" => "long",
+                "long" => "short",
+                _ => "",
+            };
+        }
+        f
+    }
+
+    /// What stands between the date and the time.
+    fn joiner(&self) -> &'static str {
+        if self.month == "long" {
+            return " at ";
+        }
+        let alone = [self.year, self.month, self.day, self.era].iter().all(|s| s.is_empty());
+        if !alone || self.weekday.is_empty() || self.hour.is_empty() || !self.zone_name.is_empty() {
+            return ", ";
+        }
+        // A weekday and the time belong together.
+        let twelve = matches!(self.cycle, "h11" | "h12");
+        if self.minute.is_empty() && !twelve || self.region() == "IN" && !self.minute.is_empty() {
+            ", "
+        } else {
+            " "
+        }
+    }
+
     fn date(&self, p: &Parts) -> Text {
         let mut out = Text::new();
         let two = |n: i64, style: &str| if style == "2-digit" { format!("{:02}", n % 100) } else { n.to_string() };
-        let british = day_first(&self.locale);
+        let region = self.region();
+        let british = !regions::is_month_first(region);
         let lit = |s: &str| ("literal", s.to_string());
         let usual = calendars::is_usual(self.calendar);
         if self.calendar == Cal::Iso && self.era.is_empty() {
@@ -1597,11 +1418,11 @@ impl DateFormat {
             let month = match self.month {
                 s if !usual => calendars::month_name(self.calendar, &own, s),
                 "long" => name.to_string(),
-                "short" if british && p.month == 9 && self.locale != "en-CA" => "Sept".into(),
-                "short" => name[..3].to_string(),
+                "short" => regions::short_month(region, p.month as usize, !d && !y).into(),
                 _ => name[..1].to_string(),
             };
-            let day = ("day", two(own.day, self.day));
+            let padded = usual && regions::pads_day(region, self.weekday, self.month, y);
+            let day = ("day", two(own.day, if padded { "2-digit" } else { self.day }));
             match (d, british) {
                 (true, _) if calendars::is_named(self.calendar) => out.extend([day, lit(" "), ("month", month)]),
                 (true, true) => out.extend([day, lit(" "), ("month", month)]),
@@ -1609,36 +1430,27 @@ impl DateFormat {
                 _ => out.push(("month", month)),
             }
             if y {
-                out.push(lit(if d && !british && !calendars::is_named(self.calendar) { ", " } else { " " }));
+                let indian = region == "IN" && self.month == "short" && self.weekday == "short";
+                let comma = d && (!british && !calendars::is_named(self.calendar) || indian);
+                out.push(lit(if comma { ", " } else { " " }));
                 years(&mut out);
             }
         } else {
-            // Day and month have two digits in the British order.
-            let pad = british && m && d;
-            let style = |s: &'static str| if pad { "2-digit" } else { s };
+            let r = if region == "CA" && eras { "US" } else { region };
+            let form = regions::numeric(r, self.year, self.month, self.day, !self.weekday.is_empty());
+            let style = |two: bool| if two { "2-digit" } else { "numeric" };
             let bis = if related && own.code.1 { "bis" } else { "" };
             let number = if related { own.code.0 as i64 } else { own.month };
-            let month = ("month", two(number, style(self.month)) + bis);
-            let day = ("day", two(own.day, style(self.day)));
-            let mut list = Vec::new();
-            if british {
-                list.extend(d.then_some(day));
-                list.extend(m.then_some(month));
-            } else {
-                list.extend(m.then_some(month));
-                list.extend(d.then_some(day));
-            }
-            for (i, x) in list.into_iter().enumerate() {
-                if i > 0 {
-                    out.push(lit("/"));
+            for part in form.order.chars() {
+                if !out.is_empty() && (part == 'y' && y || part == 'm' && m || part == 'd' && d) {
+                    out.push(lit(form.mark));
                 }
-                out.push(x);
-            }
-            if y {
-                if !out.is_empty() {
-                    out.push(lit("/"));
+                match part {
+                    'y' if y => years(&mut out),
+                    'm' if m => out.push(("month", two(number, style(form.month)) + bis)),
+                    'd' if d => out.push(("day", two(own.day, style(form.day)))),
+                    _ => {}
                 }
-                years(&mut out);
             }
         }
         if !self.weekday.is_empty() {
@@ -1648,12 +1460,16 @@ impl DateFormat {
                 "short" => &name[..3],
                 _ => &name[..1],
             };
-            if d && !m && !y {
+            if d && !m && !y && regions::is_american(region) {
                 out.extend([lit(" "), ("weekday", name.into())]);
             } else {
                 if !out.is_empty() {
-                    let bare = british && textual && self.weekday == "long";
-                    out.insert(0, lit(if bare { " " } else { ", " }));
+                    let mark = match self.date_style {
+                        "full" if region != "IE" && !self.ranged => ", ",
+                        _ if d && !m && !y => " ",
+                        _ => regions::weekday_mark(region, self.weekday, self.month, y && !(self.ranged && self.weekday == "long")),
+                    };
+                    out.insert(0, lit(mark));
                 }
                 out.insert(0, ("weekday", name.into()));
             }
@@ -1683,6 +1499,30 @@ impl DateFormat {
         out
     }
 
+    /// Whether the hour always has two digits.
+    fn pads_hour(&self) -> bool {
+        if self.hour == "2-digit" {
+            return true;
+        }
+        let r = self.region();
+        if matches!(self.cycle, "h11" | "h12") {
+            return false;
+        }
+        if regions::cycle(r) == "h12" {
+            return true;
+        }
+        if matches!(r, "FI" | "IL" | "JP") {
+            return r == "FI" && self.minute.is_empty();
+        }
+        let dated = [self.year, self.month, self.day].iter().any(|s| !s.is_empty());
+        self.bare
+            || self.ranged
+            || !self.time_style.is_empty()
+            || self.minute.is_empty()
+            || !self.weekday.is_empty() && !dated
+            || !self.zone_name.is_empty() && self.second.is_empty()
+    }
+
     fn time(&self, t: f64, p: &Parts) -> Text {
         let mut out = Text::new();
         let lit = |s: &str| ("literal", s.to_string());
@@ -1695,81 +1535,93 @@ impl DateFormat {
                 "h24" => (p.hour + 23) % 24 + 1,
                 _ => p.hour,
             };
-            let pad = self.hour == "2-digit" || !twelve;
+            let pad = self.pads_hour();
             out.push(("hour", if pad { format!("{n:02}") } else { n.to_string() }));
         }
+        let mark = regions::time_mark(self.region());
         if m {
             if h {
-                out.push(lit(":"));
+                out.push(lit(mark));
             }
             out.push(("minute", if h || s || self.minute == "x" { format!("{:02}", p.minute) } else { p.minute.to_string() }));
         }
         if s {
             if h || m {
-                out.push(lit(":"));
+                out.push(lit(mark));
             }
             out.push(("second", if h || m { format!("{:02}", p.second) } else { p.second.to_string() }));
         }
-        if self.fraction > 0 {
+        let fraction = (self.fraction > 0).then(|| ("fractionalSecond", format!("{:03}", p.ms)[..self.fraction].to_string()));
+        if let Some(f) = fraction.clone().filter(|_| s || !h && !m) {
             if s {
                 out.push(lit("."));
             }
-            out.push(("fractionalSecond", format!("{:03}", p.ms)[..self.fraction].into()));
+            out.push(f);
         }
         if h && twelve {
-            let name = if self.period.is_empty() {
-                // American capitals; most others write them small.
-                let lower = day_first(&self.locale) && self.locale != "en-CA";
-                match (p.hour < 12, lower) {
-                    (true, false) => "AM",
-                    (false, false) => "PM",
-                    (true, true) => "am",
-                    (false, true) => "pm",
-                }
-            } else {
-                match p.hour {
-                    12 => "noon",
-                    6..12 => "in the morning",
-                    13..18 => "in the afternoon",
-                    18..21 => "in the evening",
-                    _ => "at night",
-                }
-            };
+            let name = if self.period.is_empty() { regions::half(self.region(), p.hour < 12) } else { self.time_of_day(p) };
             out.extend([lit(" "), ("dayPeriod", name.into())]);
         } else if !self.period.is_empty() && !h {
-            let name = match p.hour {
-                12 => "noon",
-                6..12 => "in the morning",
-                13..18 => "in the afternoon",
-                18..21 => "in the evening",
-                _ => "at night",
-            };
-            out.push(("dayPeriod", name.into()));
+            out.push(("dayPeriod", self.time_of_day(p).into()));
+        }
+        if let Some(f) = fraction.filter(|_| !s && (h || m)) {
+            // No pattern has a fraction without its seconds, so that it is added at the end.
+            out.extend([lit(" \u{251c}F14: "), f, lit("\u{2524}")]);
         }
         if !self.zone_name.is_empty() {
             if !out.is_empty() {
                 out.push(lit(" "));
             }
-            out.push(("timeZoneName", zone_text(self.zone, t, self.zone_name, &self.locale)));
+            out.push(("timeZoneName", regions::zone_text(self.zone, t, self.zone_name, self.region())));
         }
         out
     }
 
+    fn time_of_day(&self, p: &Parts) -> &'static str {
+        let sharp = (self.minute.is_empty() || p.minute == 0) && (self.second.is_empty() || p.second == 0);
+        match p.hour {
+            12 if sharp => ["noon", "n"][(self.period == "narrow") as usize],
+            0..12 => "in the morning",
+            12..18 => "in the afternoon",
+            18..21 => "in the evening",
+            _ => "at night",
+        }
+    }
+
     /// Two dates, without repeating what they share.
     fn range(&self, a: f64, b: f64) -> (Text, Vec<&'static str>) {
-        let (x, y) = (self.parts(a), self.parts(b));
-        if plain(&x) == plain(&y) {
-            let n = x.len();
-            return (x, vec!["shared"; n]);
+        let one = self.parts(a);
+        if plain(&one) == plain(&self.parts(b)) && !self.hides_difference(a, b) {
+            let n = one.len();
+            return (one, vec!["shared"; n]);
         }
-        let dash = ("literal", "\u{2009}–\u{2009}".to_string());
-        let is_time = |k: &str| matches!(k, "hour" | "minute" | "second" | "fractionalSecond" | "dayPeriod" | "timeZoneName");
+        let mut f = self.styled();
+        f.ranged = true;
         let (p, q) = (self.local(a), self.local(b));
         let same_day = (p.year, p.month, p.day) == (q.year, q.month, q.day);
-        // The date is said once if only the time differs.
+        let timed = [f.period, f.hour, f.minute, f.second].iter().any(|s| !s.is_empty()) || f.fraction > 0;
+        // What tells the two apart is added if it isn't there.
+        let dated = [f.year, f.month, f.day].iter().any(|s| !s.is_empty());
+        if timed && !same_day && !dated {
+            (f.year, f.month, f.day) = ("numeric", "numeric", "numeric");
+        } else if !f.day.is_empty() && f.year.is_empty() && p.year != q.year {
+            f.year = "numeric";
+            if f.month.is_empty() {
+                f.month = "numeric";
+            }
+        } else if !f.day.is_empty() && f.month.is_empty() && f.weekday.is_empty() && p.month != q.month {
+            f.month = "numeric";
+        }
+        // The fields are known by now.
+        (f.date_style, f.time_style) = (if f.date_style == "full" { "full" } else { "" }, "");
+        let (x, y) = (f.parts(a), f.parts(b));
+        let is_time = |k: &str| matches!(k, "hour" | "minute" | "second" | "fractionalSecond" | "dayPeriod" | "timeZoneName");
         let mut start = 0;
         let mut end = 0;
+        let words = matches!(f.month, "short" | "long");
+        let find = |k: &str| x.iter().position(|p| p.0 == k);
         if same_day {
+            // The date is said once if only the time differs.
             start = x.iter().position(|p| is_time(p.0)).unwrap_or(0);
             if x.last().is_some_and(|p| p.0 == "timeZoneName") {
                 end = 2;
@@ -1779,15 +1631,21 @@ impl DateFormat {
             if half(&x).is_some() && half(&x) == half(&y) {
                 end += 2;
             }
-        } else if p.year == q.year && matches!(self.month, "short" | "long") && self.hour.is_empty() && !day_first(&self.locale) {
-            // January 1 – 5, 2020
-            if self.weekday.is_empty() && p.month == q.month {
-                start = x.iter().position(|p| p.0 == "day").unwrap_or(0);
-            }
+        } else if p.year == q.year && words && !timed {
+            // January 1 – 5, 2020, or 1 – 5 January 2020
             if x.last().is_some_and(|p| p.0 == "year") && x.len() > 2 {
                 end = 2;
             }
+            if f.weekday.is_empty() && p.month == q.month {
+                match (find("day"), find("month")) {
+                    (Some(d), Some(m)) if d < m => end = x.len() - d - 1,
+                    (Some(d), _) => start = d,
+                    _ => {}
+                }
+            }
         }
+        let long_day = same_day && regions::cycle(self.region()) == "h23" && !matches!(f.cycle, "h11" | "h12");
+        let dash = ("literal", if long_day { "–" } else { " – " }.to_string());
         let mut out = Text::new();
         let mut source = Vec::new();
         let mut add = |t: &[(&'static str, String)], s: &'static str| {
@@ -1800,6 +1658,16 @@ impl DateFormat {
         add(&y[start..y.len() - end], "endRange");
         add(&y[y.len() - end..], "shared");
         (out, source)
+    }
+
+    /// Whether two times that read the same are on different days, or months
+    /// apart when only the day is shown.
+    fn hides_difference(&self, a: f64, b: f64) -> bool {
+        let f = self.styled();
+        let (p, q) = (self.local(a), self.local(b));
+        let timed = !f.hour.is_empty() || !f.minute.is_empty() || !f.second.is_empty();
+        let far = (p.year, p.month) != (q.year, q.month);
+        timed && (far || p.day != q.day) || far && !f.day.is_empty() || p.year != q.year && !f.month.is_empty()
     }
 
     fn resolved(&self, vm: &mut Vm) -> Value {
@@ -1821,7 +1689,7 @@ impl DateFormat {
             ("month", self.month),
             ("day", self.day),
             ("dayPeriod", self.period),
-            ("hour", if h23 { "2-digit" } else { self.hour }),
+            ("hour", if h23 && self.pads_hour() { "2-digit" } else if both { self.hour } else { "" }),
             ("minute", if both && !self.minute.is_empty() { "2-digit" } else { self.minute }),
             ("second", if !self.minute.is_empty() && !self.second.is_empty() { "2-digit" } else { self.second }),
         ] {
@@ -1896,97 +1764,43 @@ fn segment_object(vm: &mut Vm, text: &Str, s: Segment, words: bool) -> Value {
 
 // ---- names ------------------------------------------------------------
 
-const LANGUAGES: &[(&str, &str)] = &[
-    ("ar", "Arabic"), ("bg", "Bulgarian"), ("bn", "Bangla"), ("ca", "Catalan"), ("cs", "Czech"), ("da", "Danish"), ("de", "German"),
-    ("el", "Greek"), ("en", "English"), ("en-US", "American English"), ("en-GB", "British English"), ("en-AU", "Australian English"),
-    ("en-CA", "Canadian English"), ("es", "Spanish"), ("es-419", "Latin American Spanish"), ("es-ES", "European Spanish"),
-    ("es-MX", "Mexican Spanish"), ("et", "Estonian"), ("fa", "Persian"), ("fi", "Finnish"), ("fil", "Filipino"), ("fr", "French"),
-    ("fr-CA", "Canadian French"), ("fr-CH", "Swiss French"), ("gu", "Gujarati"), ("he", "Hebrew"), ("hi", "Hindi"), ("hr", "Croatian"),
-    ("hu", "Hungarian"), ("hy", "Armenian"), ("id", "Indonesian"), ("is", "Icelandic"), ("it", "Italian"), ("ja", "Japanese"),
-    ("ka", "Georgian"), ("kk", "Kazakh"), ("kn", "Kannada"), ("ko", "Korean"), ("la", "Latin"), ("lt", "Lithuanian"), ("lv", "Latvian"),
-    ("ml", "Malayalam"), ("mr", "Marathi"), ("ms", "Malay"), ("nb", "Norwegian Bokmål"), ("nl", "Dutch"), ("nl-BE", "Flemish"),
-    ("no", "Norwegian"), ("pl", "Polish"), ("pt", "Portuguese"), ("pt-BR", "Brazilian Portuguese"), ("pt-PT", "European Portuguese"),
-    ("ro", "Romanian"), ("ru", "Russian"), ("sk", "Slovak"), ("sl", "Slovenian"), ("sq", "Albanian"), ("sr", "Serbian"), ("sv", "Swedish"),
-    ("sw", "Swahili"), ("ta", "Tamil"), ("te", "Telugu"), ("th", "Thai"), ("tr", "Turkish"), ("uk", "Ukrainian"), ("ur", "Urdu"),
-    ("uz", "Uzbek"), ("vi", "Vietnamese"), ("zh", "Chinese"), ("zh-Hans", "Simplified Chinese"), ("zh-Hant", "Traditional Chinese"),
-];
-const REGIONS: &[(&str, &str)] = &[
-    ("AE", "United Arab Emirates"), ("AR", "Argentina"), ("AT", "Austria"), ("AU", "Australia"), ("BD", "Bangladesh"), ("BE", "Belgium"),
-    ("BG", "Bulgaria"), ("BR", "Brazil"), ("CA", "Canada"), ("CH", "Switzerland"), ("CL", "Chile"), ("CN", "China"), ("CO", "Colombia"),
-    ("CZ", "Czechia"), ("DE", "Germany"), ("DK", "Denmark"), ("EE", "Estonia"), ("EG", "Egypt"), ("ES", "Spain"), ("FI", "Finland"),
-    ("FR", "France"), ("GB", "United Kingdom"), ("GR", "Greece"), ("HK", "Hong Kong SAR China"), ("HR", "Croatia"), ("HU", "Hungary"),
-    ("ID", "Indonesia"), ("IE", "Ireland"), ("IL", "Israel"), ("IN", "India"), ("IS", "Iceland"), ("IT", "Italy"), ("JP", "Japan"),
-    ("KE", "Kenya"), ("KR", "South Korea"), ("KZ", "Kazakhstan"), ("LT", "Lithuania"), ("LU", "Luxembourg"), ("LV", "Latvia"),
-    ("MA", "Morocco"), ("MX", "Mexico"), ("MY", "Malaysia"), ("NG", "Nigeria"), ("NL", "Netherlands"), ("NO", "Norway"),
-    ("NZ", "New Zealand"), ("PE", "Peru"), ("PH", "Philippines"), ("PK", "Pakistan"), ("PL", "Poland"), ("PT", "Portugal"),
-    ("RO", "Romania"), ("RS", "Serbia"), ("RU", "Russia"), ("SA", "Saudi Arabia"), ("SE", "Sweden"), ("SG", "Singapore"),
-    ("SI", "Slovenia"), ("SK", "Slovakia"), ("TH", "Thailand"), ("TR", "Türkiye"), ("TW", "Taiwan"), ("UA", "Ukraine"),
-    ("US", "United States"), ("UN", "United Nations"), ("VE", "Venezuela"), ("VN", "Vietnam"), ("ZA", "South Africa"),
-    ("419", "Latin America"), ("001", "world"), ("150", "Europe"),
-];
-const SCRIPTS: &[(&str, &str)] = &[
-    ("Arab", "Arabic"), ("Cyrl", "Cyrillic"), ("Deva", "Devanagari"), ("Grek", "Greek"), ("Hans", "Simplified Han"),
-    ("Hant", "Traditional Han"), ("Hebr", "Hebrew"), ("Jpan", "Japanese"), ("Kore", "Korean"), ("Latn", "Latin"), ("Thai", "Thai"),
-];
-/// Likely script and region of languages.
-const LIKELY: &[(&str, &str, &str)] = &[
-    ("ar", "Arab", "EG"), ("bg", "Cyrl", "BG"), ("cs", "Latn", "CZ"), ("da", "Latn", "DK"), ("de", "Latn", "DE"), ("el", "Grek", "GR"),
-    ("en", "Latn", "US"), ("es", "Latn", "ES"), ("et", "Latn", "EE"), ("fa", "Arab", "IR"), ("fi", "Latn", "FI"), ("fr", "Latn", "FR"),
-    ("he", "Hebr", "IL"), ("hi", "Deva", "IN"), ("hr", "Latn", "HR"), ("hu", "Latn", "HU"), ("id", "Latn", "ID"), ("it", "Latn", "IT"),
-    ("ja", "Jpan", "JP"), ("ko", "Kore", "KR"), ("lt", "Latn", "LT"), ("lv", "Latn", "LV"), ("nb", "Latn", "NO"), ("nl", "Latn", "NL"),
-    ("no", "Latn", "NO"), ("pl", "Latn", "PL"), ("pt", "Latn", "BR"), ("ro", "Latn", "RO"), ("ru", "Cyrl", "RU"), ("sk", "Latn", "SK"),
-    ("sl", "Latn", "SI"), ("sr", "Cyrl", "RS"), ("sv", "Latn", "SE"), ("th", "Thai", "TH"), ("tr", "Latn", "TR"), ("uk", "Cyrl", "UA"),
-    ("ur", "Arab", "PK"), ("vi", "Latn", "VN"), ("zh", "Hans", "CN"),
-];
 
 fn find(list: &[(&str, &'static str)], k: &str) -> Option<&'static str> {
     list.iter().find(|x| x.0 == k).map(|x| x.1)
 }
 
-fn display_name(kind: &str, style: &str, code: &str) -> Option<String> {
+fn display_name(kind: &str, style: &str, code: &str, dialect: bool) -> Option<String> {
+    let short = style != "long";
     match kind {
-        "region" => find(REGIONS, code).map(|n| match (code, style) {
-            ("US", "short" | "narrow") => "US".into(),
-            ("GB", "short" | "narrow") => "UK".into(),
-            ("HK", "short" | "narrow") => "Hong Kong".into(),
-            _ => n.to_string(),
-        }),
-        "script" => find(SCRIPTS, code).map(str::to_string),
-        "currency" => {
-            if style == "long" {
-                let name = CURRENCIES.iter().find(|c| c.0 == code)?.2;
-                // As titles, names are capitalised.
-                let title: Vec<String> = name
-                    .split(' ')
-                    .map(|w| {
-                        let mut c = w.chars();
-                        c.next().map_or(String::new(), |f| f.to_uppercase().collect::<String>() + c.as_str())
-                    })
-                    .collect();
-                Some(title.join(" "))
-            } else {
-                Some(currency_symbol(code, "en-US", style == "narrow"))
-            }
-        }
+        "region" => names::name('R', code, short).map(str::to_string),
+        "script" => names::name('S', code, short).map(str::to_string),
+        "currency" => names::currency(code).filter(|c| !c.title.is_empty()).map(|c| c.title.to_string()),
         "language" => {
-            if let Some(n) = find(LANGUAGES, code) {
+            if let Some(n) = names::name('L', code, short).filter(|_| dialect || !code.contains('-')) {
                 return Some(n.into());
             }
             let t = Tag::parse(code)?;
-            let mut base = find(LANGUAGES, &t.language)?.to_string();
+            let base = names::name('L', &t.language, short)?.to_string();
             let mut more = Vec::new();
             if !t.script.is_empty() {
-                match find(LANGUAGES, &format!("{}-{}", t.language, t.script)) {
-                    Some(n) => base = n.into(),
-                    None => more.push(find(SCRIPTS, &t.script).unwrap_or(&t.script).to_string()),
-                }
+                let script = names::name('S', &t.script, short).unwrap_or(&t.script);
+                // Those of Han are only called simplified beside a language.
+                more.push(script.strip_suffix(" Han").unwrap_or(script).to_string());
             }
             if !t.region.is_empty() {
-                more.push(find(REGIONS, &t.region).unwrap_or(&t.region).to_string());
+                more.push(names::name('R', &t.region, short).unwrap_or(&t.region).to_string());
             }
+            more.extend(t.variants.iter().map(|v| v.to_uppercase()));
             Some(if more.is_empty() { base } else { format!("{base} ({})", more.join(", ")) })
         }
-        "calendar" => find(&[("gregory", "Gregorian Calendar"), ("iso8601", "Gregorian Calendar (Year First)")], code).map(str::to_string),
+        "calendar" => find(&[
+            ("buddhist", "Buddhist Calendar"), ("chinese", "Chinese Calendar"), ("coptic", "Coptic Calendar"), ("dangi", "Dangi Calendar"),
+            ("ethioaa", "Ethiopic Amete Alem Calendar"), ("ethiopic", "Ethiopic Calendar"), ("gregory", "Gregorian Calendar"), ("hebrew", "Hebrew Calendar"),
+            ("indian", "Indian National Calendar"), ("islamic", "Hijri Calendar"), ("islamic-civil", "Hijri Calendar (tabular, civil epoch)"),
+            ("islamic-rgsa", "Hijri Calendar (Saudi Arabia, sighting)"), ("islamic-tbla", "Hijri Calendar (tabular, astronomical epoch)"),
+            ("islamic-umalqura", "Hijri Calendar (Umm al-Qura)"), ("iso8601", "Gregorian Calendar (ISO 8601 Weeks)"), ("japanese", "Japanese Calendar"),
+            ("persian", "Persian Calendar"), ("roc", "Minguo Calendar"),
+        ], code).map(str::to_string),
         _ => {
             let names = [
                 ("era", "era"), ("year", "year"), ("quarter", "quarter"), ("month", "month"), ("weekOfYear", "week"), ("weekday", "day of the week"),
@@ -2025,13 +1839,13 @@ fn list_parts(items: Vec<String>, kind: &str, style: &str, locale: &str) -> Text
     let n = items.len();
     let word = match (kind, style) {
         ("conjunction", "long") => "and ",
-        ("conjunction", "short") if locale == "en" || locale == "en-US" => "& ",
+        ("conjunction", "short") if regions::is_american(regions::region(locale)) => "& ",
         ("conjunction", "short") => "and ",
         ("disjunction", _) => "or ",
         _ => "",
     };
     let comma = if kind == "unit" && style == "narrow" { " " } else { ", " };
-    let oxford = !(day_first(locale) && kind != "unit");
+    let oxford = regions::is_american(regions::region(locale)) || kind == "unit";
     let mut out = Text::new();
     for (i, s) in items.into_iter().enumerate() {
         if i > 0 {
@@ -2101,7 +1915,7 @@ fn relative(vm: &mut Vm, this: Value, args: &[Value]) -> Res<(Text, Vec<&'static
         ("long", u) => format!("{u}{}", if one { "" } else { "s" }),
         ("narrow", u) => match u {
             "second" => "s".into(),
-            "minute" => "min".into(),
+            "minute" => "m".into(),
             "hour" => "h".into(),
             "day" => "d".into(),
             "week" => "w".into(),
@@ -2153,7 +1967,7 @@ pub fn install(vm: &mut Vm) {
         let mut list: Vec<String> = match k.as_str() {
             "calendar" => CALENDARS.iter().map(|c| c.1.to_string()).collect(),
             "collation" => vec!["default".into()],
-            "currency" => CURRENCIES.iter().map(|c| c.0.into()).collect(),
+            "currency" => names::currencies().map(Into::into).collect(),
             "numberingSystem" => digits::SYSTEMS.iter().map(|s| s.0.into()).collect(),
             "timeZone" => super::temporal::zone::intl_names(),
             "unit" => UNITS.iter().map(|u| u.0.into()).collect(),
@@ -2262,24 +2076,18 @@ fn numbers(vm: &mut Vm, intl: ObjId) {
             let n = x.len();
             return Ok((x, vec!["shared"; n]));
         }
-        // Symbols are said once where possible.
         let mut out = Text::new();
         let mut kinds = Vec::new();
-        let symbol = |p: Option<&(&'static str, String)>| p.is_some_and(|p| p.0 == "currency");
-        if symbol(x.first()) && x.first() == y.first() {
-            out.push(x.remove(0));
-            y.remove(0);
-            kinds.push("shared");
-        }
+        // Symbols and short numbers stand at both ends, words only once.
+        let apart = f.style == "currency" && f.currency_display != "name" || f.style == "percent" || f.notation == "compact";
         let mut tail = Text::new();
-        while x.len() > 1 && x.last() == y.last() && matches!(x.last().map(|p| p.0), Some("unit" | "percentSign" | "currency" | "literal")) {
+        while !apart && x.len() > 1 && x.last() == y.last() && matches!(x.last().map(|p| p.0), Some("unit" | "percentSign" | "currency" | "literal")) {
             tail.insert(0, x.pop().unwrap_or_default());
             y.pop();
         }
         kinds.extend(std::iter::repeat_n("startRange", x.len()));
         out.extend(x);
-        let wide = !kinds.contains(&"shared") && tail.is_empty();
-        out.push(("literal", if wide || !tail.is_empty() { "–" } else { " – " }.into()));
+        out.push(("literal", if apart { " – " } else { "–" }.into()));
         kinds.push("shared");
         kinds.extend(std::iter::repeat_n("endRange", y.len()));
         out.extend(y);
@@ -2339,13 +2147,16 @@ fn numbers(vm: &mut Vm, intl: ObjId) {
         let ordinal = o.one_of(vm, "type", &["cardinal", "ordinal"])? == Some("ordinal");
         let mut f = new_number_format(vm, Value::Undefined, Value::Undefined)?;
         f.locale = choose(&list).0;
+        f.notation = o.one_of(vm, "notation", &["standard", "scientific", "engineering", "compact"])?.unwrap_or("standard");
+        let long = o.one_of(vm, "compactDisplay", &["short", "long"])? == Some("long");
         digit_options(vm, &o, &mut f, 0, 3)?;
+        f.compact_long = long;
         make(vm, P::IntlPluralRules, Data::Plural(f, ordinal))
     });
     vm.method(p, "select", 1, |vm, this, args| {
         let (f, o) = this!(vm, this, "Intl.PluralRules.prototype.select", Data::Plural(f, o) => (f.clone(), *o));
-        let n = vm.to_number(arg(args, 0))?;
-        Ok(vm.new_str(plural(&f, o, amount_of(n))))
+        let n = amount(vm, arg(args, 0))?;
+        Ok(vm.new_str(plural(&f, o, n)))
     });
     vm.method(p, "selectRange", 2, |vm, this, args| {
         let (f, o) = this!(vm, this, "Intl.PluralRules.prototype.selectRange", Data::Plural(f, o) => (f.clone(), *o));
@@ -2362,9 +2173,12 @@ fn numbers(vm: &mut Vm, intl: ObjId) {
     });
     vm.method(p, "resolvedOptions", 0, |vm, this, _| {
         let (f, o) = this!(vm, this, "Intl.PluralRules.prototype.resolvedOptions", Data::Plural(f, o) => (f.clone(), *o));
-        let mut fields = vec![("locale", vm.new_str(f.locale.as_str())), ("type", vm.new_str(if o { "ordinal" } else { "cardinal" }))];
+        let mut fields = vec![("locale", vm.new_str(f.locale.as_str())), ("type", vm.new_str(if o { "ordinal" } else { "cardinal" })), ("notation", vm.new_str(f.notation))];
+        if f.notation == "compact" {
+            fields.push(("compactDisplay", vm.new_str(if f.compact_long { "long" } else { "short" })));
+        }
         f.digit_fields(&mut fields);
-        let names: Vec<Value> = if o { &["few", "one", "two", "other"][..] } else { &["one", "other"] }.iter().map(|s| vm.new_str(*s)).collect();
+        let names: Vec<Value> = if o { &["one", "two", "few", "other"][..] } else { &["one", "other"] }.iter().map(|s| vm.new_str(*s)).collect();
         fields.push(("pluralCategories", Value::Obj(vm.new_array(names))));
         f.rounding_fields(vm, &mut fields);
         Ok(record(vm, &fields))
@@ -2504,32 +2318,32 @@ fn small(vm: &mut Vm, intl: ObjId) {
             return Err(vm.type_error("Required option \"type\" must not be undefined"));
         };
         let code = o.one_of(vm, "fallback", &["code", "none"])? != Some("none");
-        o.one_of(vm, "languageDisplay", &["dialect", "standard"])?;
-        make(vm, P::IntlDisplayNames, Data::Names { locale: choose(&list).0, kind, style, code })
+        let dialect = o.one_of(vm, "languageDisplay", &["dialect", "standard"])? != Some("standard");
+        make(vm, P::IntlDisplayNames, Data::Names { locale: choose(&list).0, kind, style, code, dialect })
     });
     vm.method(p, "of", 1, |vm, this, args| {
-        let (k, s, c) = this!(vm, this, "Intl.DisplayNames.prototype.of", Data::Names { kind, style, code, .. } => (*kind, *style, *code));
+        let (k, s, c, d) = this!(vm, this, "Intl.DisplayNames.prototype.of", Data::Names { kind, style, code, dialect, .. } => (*kind, *style, *code, *dialect));
         let text = vm.to_text(arg(args, 0))?;
         let alpha = |n: usize| text.len() == n && text.bytes().all(|b| b.is_ascii_alphabetic());
         let canonical = match k {
-            "language" => Tag::parse(&text).filter(|t| t.keywords.is_empty() && t.rest.is_empty()).map(|t| t.base()),
+            "language" => Tag::parse(&text).filter(|t| t.is_plain()).map(|t| t.base()),
             "region" if alpha(2) || text.len() == 3 && text.bytes().all(|b| b.is_ascii_digit()) => Some(text.to_ascii_uppercase()),
             "script" if alpha(4) => Some(text[..1].to_ascii_uppercase() + &text[1..].to_ascii_lowercase()),
             "currency" if alpha(3) => Some(text.to_ascii_uppercase()),
-            "calendar" if !text.is_empty() && text.is_ascii() => Some(text.to_ascii_lowercase()),
-            "dateTimeField" if display_name(k, s, &text).is_some() => Some(text.clone()),
+            "calendar" if text.split('-').all(|p| (3..=8).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_alphanumeric())) => Some(text.to_ascii_lowercase()),
+            "dateTimeField" if display_name(k, s, &text, d).is_some() => Some(text.clone()),
             _ => None,
         };
         let Some(t) = canonical else { return Err(vm.range_error(format!("Invalid argument to Intl.DisplayNames.prototype.of"))) };
-        Ok(match display_name(k, s, &t) {
+        Ok(match display_name(k, s, &t, d) {
             Some(n) => vm.new_str(n),
             None if c => vm.new_str(t),
             None => Value::Undefined,
         })
     });
     vm.method(p, "resolvedOptions", 0, |vm, this, _| {
-        let (l, k, s, c) = this!(vm, this, "Intl.DisplayNames.prototype.resolvedOptions", Data::Names { locale, kind, style, code } => {
-            (locale.clone(), *kind, *style, *code)
+        let (l, k, s, c, d) = this!(vm, this, "Intl.DisplayNames.prototype.resolvedOptions", Data::Names { locale, kind, style, code, dialect } => {
+            (locale.clone(), *kind, *style, *code, *dialect)
         });
         let mut f = vec![
             ("locale", vm.new_str(l)),
@@ -2538,7 +2352,7 @@ fn small(vm: &mut Vm, intl: ObjId) {
             ("fallback", vm.new_str(if c { "code" } else { "none" })),
         ];
         if k == "language" {
-            f.push(("languageDisplay", vm.new_str("dialect")));
+            f.push(("languageDisplay", vm.new_str(if d { "dialect" } else { "standard" })));
         }
         Ok(record(vm, &f))
     });
@@ -2627,121 +2441,7 @@ fn segmenter(vm: &mut Vm, intl: ObjId) {
     vm.tag(iterator_proto, "Segmenter String Iterator");
 }
 
-fn locale(vm: &mut Vm, intl: ObjId) {
-    let (_, p) = class(vm, intl, "Locale", 1, P::IntlLocale, |vm, _, args| {
-        vm.need_new("Intl.Locale")?;
-        let v = arg(args, 0);
-        if !matches!(v, Value::Str(_) | Value::Obj(_)) {
-            return Err(vm.type_error("First argument to Intl.Locale constructor can't be empty or missing"));
-        }
-        let given = v.as_obj().and_then(|o| data(vm, o)).and_then(|d| if let Data::Locale(t) = d { Some(t.clone()) } else { None });
-        let mut t = match given {
-            Some(t) => t,
-            None => {
-                let s = vm.to_text(v)?;
-                match Tag::parse(&s) {
-                    Some(t) => t,
-                    None => return Err(vm.range_error(format!("Incorrect locale information provided"))),
-                }
-            }
-        };
-        let o = Options::new(vm, arg(args, 1), true)?;
-        let bad = |vm: &mut Vm| vm.range_error("Incorrect locale information provided");
-        if let Some(l) = o.text(vm, "language")? {
-            match Tag::parse(&l).filter(|t| t.base() == t.language) {
-                Some(x) => t.language = x.language,
-                None => return Err(bad(vm)),
-            }
-        }
-        for (name, is_script) in [("script", true), ("region", false)] {
-            if let Some(s) = o.text(vm, name)? {
-                let x = Tag::parse(&format!("en-{s}")).filter(|x| if is_script { !x.script.is_empty() } else { !x.region.is_empty() });
-                match x {
-                    Some(x) if is_script => t.script = x.script,
-                    Some(x) => t.region = x.region,
-                    None => return Err(bad(vm)),
-                }
-            }
-        }
-        for (name, k) in [("calendar", "ca"), ("collation", "co"), ("hourCycle", "hc"), ("caseFirst", "kf")] {
-            let v = if name == "hourCycle" {
-                o.one_of(vm, name, &["h11", "h12", "h23", "h24"])?.map(str::to_string)
-            } else {
-                o.text(vm, name)?
-            };
-            if let Some(v) = v {
-                if !v.split('-').all(|p| (3..=8).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_alphanumeric())) {
-                    return Err(bad(vm));
-                }
-                t.set_keyword(k, &v);
-            }
-        }
-        if let Some(n) = o.flag(vm, "numeric")? {
-            t.set_keyword("kn", if n { "" } else { "false" });
-        }
-        if let Some(v) = o.text(vm, "numberingSystem")? {
-            t.set_keyword("nu", &v);
-        }
-        make(vm, P::IntlLocale, Data::Locale(t))
-    });
-    macro_rules! getters {
-        ($($name:literal $f:expr;)*) => { $(
-            vm.getter(p, $name, |vm, this, _| {
-                let t = this!(vm, this, $name, Data::Locale(t) => t.clone());
-                let f: fn(&Tag) -> Option<String> = $f;
-                Ok(match f(&t) {
-                    Some(s) => vm.new_str(s),
-                    None => Value::Undefined,
-                })
-            });
-        )* };
-    }
-    getters! {
-        "baseName" |t| Some(t.base());
-        "language" |t| Some(t.language.clone());
-        "script" |t| Some(t.script.clone()).filter(|s| !s.is_empty());
-        "region" |t| Some(t.region.clone()).filter(|s| !s.is_empty());
-        "calendar" |t| t.keyword("ca").map(str::to_string);
-        "collation" |t| t.keyword("co").map(str::to_string);
-        "hourCycle" |t| t.keyword("hc").map(str::to_string);
-        "caseFirst" |t| t.keyword("kf").map(str::to_string);
-        "numberingSystem" |t| t.keyword("nu").map(str::to_string);
-    }
-    vm.getter(p, "numeric", |vm, this, _| {
-        let t = this!(vm, this, "numeric", Data::Locale(t) => t.clone());
-        Ok(t.keyword("kn").is_some_and(|v| v != "false").into())
-    });
-    vm.method(p, "toString", 0, |vm, this, _| {
-        let t = this!(vm, this, "Intl.Locale.prototype.toString", Data::Locale(t) => t.to_string());
-        Ok(vm.new_str(t))
-    });
-    fn likely(vm: &mut Vm, this: Value, add: bool) -> Res {
-        let mut t = this!(vm, this, "Intl.Locale.prototype.maximize", Data::Locale(t) => t.clone());
-        if let Some(&(_, script, region)) = LIKELY.iter().find(|l| l.0 == t.language) {
-            let script = match t.region.as_str() {
-                "TW" | "HK" | "MO" if t.language == "zh" => "Hant",
-                _ => script,
-            };
-            let region = if t.script == "Hant" && t.language == "zh" { "TW" } else { region };
-            if add {
-                if t.script.is_empty() {
-                    t.script = script.into();
-                }
-                if t.region.is_empty() {
-                    t.region = region.into();
-                }
-            } else {
-                if t.script == script {
-                    t.script.clear();
-                }
-                if t.region == region && t.script.is_empty() {
-                    t.region.clear();
-                }
-            }
-        }
-        let kind = Kind::Intl(Box::new(IntlObject { bound: Value::Undefined, data: Data::Locale(t) }));
-        Ok(Value::Obj(vm.new_kind(P::IntlLocale, kind)))
-    }
-    vm.method(p, "maximize", 0, |vm, this, _| likely(vm, this, true));
-    vm.method(p, "minimize", 0, |vm, this, _| likely(vm, this, false));
+/// The language of the first locale asked for.
+pub(super) fn first_language(vm: &mut Vm, locales: Value) -> Res<String> {
+    Ok(locale_list(vm, locales)?.into_iter().next().map_or(String::new(), |t| t.language))
 }

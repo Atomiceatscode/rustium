@@ -36,6 +36,7 @@ pub mod values;
 pub mod timeline;
 mod zoom;
 
+pub use fast::Vars;
 pub use cascade::{Animator, Change, FrameAt, KeyframeList, StyleTree, Stylist};
 pub use instances::{href, Instance};
 pub use media::Viewport;

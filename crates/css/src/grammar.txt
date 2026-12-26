@@ -90,10 +90,17 @@
 
 alignment-baseline: baseline | before-edge | text-before-edge | middle | central | after-edge | text-after-edge | ideographic | alphabetic | hanging | mathematical | text-top | text-bottom
 anchor-scope timeline-scope trigger-scope: none | all | <dashed>#
-animation-range-end: [ normal | <lp> | <range-name> <100>^ | <range-name> <lp>? ]#
-animation-range-start: [ normal | <lp> | <range-name> <0>^ | <range-name> <lp>? ]#
-animation-range: [ <range-edge>{1,2} ]#
-animation-timeline: [ auto | none | <dashed> | scroll( [ [ nearest^ | root | self ] || <timeline-axis> ]? ) | view( [ <timeline-axis> || <timeline-inset> ]? ) ]#
+animation-range-end timeline-trigger-activation-range-end: [ normal | <lp> | <range-name> <100>^ | <range-name> <lp>? ]#
+animation-range-start timeline-trigger-activation-range-start: [ normal | <lp> | <range-name> <0>^ | <range-name> <lp>? ]#
+animation-range timeline-trigger-activation-range: [ <range-edge>{1,2} ]#
+animation-timeline timeline-trigger-source: [ auto | none | <dashed> | scroll( [ [ nearest^ | root | self ] || <timeline-axis> ]? ) | view( [ <timeline-axis> || <timeline-inset> ]? ) ]#
+<trigger-source>: auto | none | <dashed> | scroll( [ [ nearest^ | root | self ] || <timeline-axis> ]? ) | view( [ <timeline-axis> || <timeline-inset> ]? )
+timeline-trigger-active-range-end: [ auto | normal | <lp> | <range-name> <100>^ | <range-name> <lp>? ]#
+timeline-trigger-active-range-start: [ auto | normal | <lp> | <range-name> <0>^ | <range-name> <lp>? ]#
+timeline-trigger-active-range: [ [ auto | <range-edge> ]{1,2} ]#
+timeline-trigger: [ [ none | <dashed> ]? <trigger-source>? <range-edge>{0,2} [ / [ auto | <range-edge> ]{1,2} ]? ]#
+<trigger-action>: none | play | play-once | play-forwards | play-backwards | pause | reset | replay
+animation-trigger: [ none | <dashed> <trigger-action>{1,2} ]#
 scroll-timeline-axis view-timeline-axis: [ block | inline | x | y ]#
 scroll-timeline-name view-timeline-name timeline-trigger-name: [ none | <dashed> ]#
 scroll-timeline: [ [ none | <dashed> ] <timeline-axis>? ]#

@@ -573,6 +573,24 @@ class StorageManager {
 if (isPage) T.extend(StorageManager.prototype, { async persist() { if (origin() === 'null') throw new TypeError("Failed to execute 'persist' on 'StorageManager': The operation is not supported in this context."); return false; } });
 expose('StorageManager', StorageManager);
 out.storage = guard(StorageManager);
+if (isPage) {
+  // The old way to ask the same, which pages still use to learn the quota.
+  class DeprecatedStorageQuota {
+    constructor(key = 0) { secret(key); }
+    queryUsageAndQuota(done, failed) {
+      need(arguments, 1, 'queryUsageAndQuota', 'DeprecatedStorageQuota');
+      if (typeof done !== 'function') throw new TypeError("Failed to execute 'queryUsageAndQuota' on 'DeprecatedStorageQuota': parameter 1 is not of type 'Function'.");
+      const [free, ...used] = N.storageUse();
+      global.setTimeout(done, 0, used.reduce((a, b) => a + b, 0), Math.floor(free * 0.6));
+    }
+    requestQuota(bytes, done, failed) {
+      need(arguments, 1, 'requestQuota', 'DeprecatedStorageQuota');
+      const all = Math.floor(N.storageUse()[0] * 0.6);
+      if (typeof done === 'function') global.setTimeout(done, 0, Math.min(Number(bytes) || 0, all));
+    }
+  }
+  out.quota = new DeprecatedStorageQuota(SECRET);
+}
 
 // ---- what the browser is --------------------------------------------------
 

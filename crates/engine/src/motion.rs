@@ -10,6 +10,7 @@ use rustium_css::parser::Declaration;
 use rustium_css::timeline::{Edge, TimelineRef};
 use rustium_css::{Animator, ComputedStyle, FrameAt, KeyframeList, PseudoElement, StyleTree};
 use crate::timelines::Timeline;
+use crate::triggers::Triggers;
 use rustium_dom::NodeId;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -87,6 +88,10 @@ pub(crate) struct Anim {
     pub wrapped: bool,
     /// Scripts have played or paused it, so that the style no longer does.
     pub taken: bool,
+    /// It waits at its start for a trigger, as if it had not begun.
+    held: bool,
+    /// Triggers of style sheets have no say in it.
+    pub untriggered: bool,
 }
 
 /// What scripts want to know about animations.
@@ -108,6 +113,7 @@ pub(crate) struct MotionEvent {
     pub name: Rc<str>,
     /// In seconds.
     pub elapsed: f64,
+    pub id: u32,
 }
 
 #[derive(Default)]
@@ -133,6 +139,7 @@ pub(crate) struct Motion {
     pub guided: BTreeSet<u32>,
     /// It is not known yet which timelines those are.
     pub unguided: bool,
+    pub triggers: Triggers,
     /// What animations of SVG do to properties.
     pub smil: HashMap<NodeId, Vec<Layer>>,
     pub notes: Vec<Note>,
@@ -181,6 +188,8 @@ impl Motion {
             shown: None,
             wrapped: false,
             taken: false,
+            held: false,
+            untriggered: false,
         };
         self.anims.insert(id, a);
         if effect.is_some() {
@@ -330,12 +339,42 @@ impl Motion {
     pub fn moment(&self, id: u32) -> Moment {
         let a = &self.anims[&id];
         match a.effect.and_then(|e| self.effects.get(&e)) {
+            Some(_) if a.held => self.timing(id).at(Some(-1.0), 1.0, false),
             Some(_) if self.is_lost(id) => Timing::default().at(None, 1.0, false),
             Some(_) => {
                 let limit = self.is_finite(id) && matches!(self.time(id), Some(0.0 | 100.0));
                 self.timing(id).at(self.current(id), a.rate, limit)
             }
             None => Moment { phase: Phase::Idle, progress: None, iteration: 0.0 },
+        }
+    }
+
+    /// Whether styles ask for timelines or triggers.
+    pub fn is_guided(&self) -> bool {
+        !self.guided.is_empty() || !self.triggers.armed.is_empty()
+    }
+    /// Lets an animation wait at its start.
+    pub(crate) fn hold(&mut self, id: u32) {
+        let a = self.get(id);
+        (a.hold, a.start, a.previous, a.align) = (Some(0.0), None, None, false);
+        a.rate = a.pending_rate.take().unwrap_or(a.rate);
+        if a.pending.take().is_some() {
+            self.notes.push(Note::Ready(id));
+        }
+        self.settle(id, false, false);
+        self.get(id).held = true;
+        self.touch(id);
+    }
+    /// Plays an animation that a trigger is for, from where it is.
+    pub(crate) fn start_triggered(&mut self, id: u32) {
+        let a = self.get(id);
+        if matches!(&a.kind, Kind::Animation { spec, .. } if spec.paused) && !a.taken {
+            // It goes on when its style lets it.
+            a.held = false;
+            return;
+        }
+        if self.state(id) != "running" {
+            self.play(id, false);
         }
     }
 
@@ -443,7 +482,7 @@ impl Motion {
     fn silently_set_current(&mut self, id: u32, t: f64) {
         let now = self.time(id);
         let a = self.get(id);
-        a.align = false;
+        (a.align, a.held) = (false, false);
         match now {
             Some(now) if a.hold.is_none() && a.start.is_some() && a.rate != 0.0 => a.start = Some(now - t / a.rate),
             _ => a.hold = Some(t),
@@ -469,7 +508,7 @@ impl Motion {
         let now = self.time(id);
         let before = self.current(id);
         let a = self.get(id);
-        a.align = false;
+        (a.align, a.held) = (false, false);
         if now.is_none() && t.is_some() {
             a.hold = None;
         }
@@ -494,6 +533,7 @@ impl Motion {
         let now = self.current(id);
         let finite = self.is_finite(id) || self.is_lost(id);
         let a = self.get(id);
+        a.held = false;
         let rewinds = rewind;
         let rewind = rewind && !finite;
         if finite && (rewinds || a.hold.is_some() || now.is_none()) {
@@ -575,8 +615,10 @@ impl Motion {
         a.rate = a.pending_rate.take().unwrap_or(a.rate);
         (a.pending, a.hold, a.start, a.previous, a.finished, a.align) = (None, None, None, None, false, false);
         a.shown = None;
+        (a.held, a.untriggered) = (false, true);
         self.unlink(id);
         self.running.remove(&id);
+        self.release(id);
     }
     /// Returns false if it has no end.
     pub fn finish(&mut self, id: u32) -> bool {
@@ -827,6 +869,7 @@ impl Motion {
         self.unlink(id);
         self.running.remove(&id);
         self.guided.remove(&id);
+        self.release(id);
         if let Some(e) = self.anims.remove(&id).and_then(|a| a.effect) {
             self.effects.remove(&e);
         }
@@ -884,7 +927,7 @@ impl Motion {
             _ => {}
         }
         for (kind, elapsed) in out {
-            self.events.push(MotionEvent { target, transition, kind, name: name.clone(), elapsed: elapsed / 1000.0 });
+            self.events.push(MotionEvent { target, transition, kind, name: name.clone(), elapsed: elapsed / 1000.0, id });
         }
         let a = self.get(id);
         (a.phase, a.iteration) = (m.phase, m.iteration);
@@ -892,7 +935,7 @@ impl Motion {
 
     /// When something changes next, in the page's time.
     pub fn wake(&self) -> Option<f64> {
-        if !self.moved.is_empty() || !self.events.is_empty() {
+        if !self.moved.is_empty() || !self.events.is_empty() || self.triggers.due {
             return Some(self.now + FRAME);
         }
         self.running
@@ -1017,7 +1060,7 @@ impl Motion {
             }
             let e = self.add_effect(Some(el));
             self.describe(e, &spec, keys);
-            let paused = spec.paused;
+            let (paused, triggered) = (spec.paused, spec.trigger.is_some());
             let (auto, range) = (spec.timeline == TimelineRef::Auto, spec.range.clone());
             let id = self.add(Kind::Animation { spec, keys: keys.clone() }, Some(el), Some(e));
             self.get(id).range = range;
@@ -1026,7 +1069,11 @@ impl Motion {
                 self.guided.insert(id);
                 self.unguided = true;
             }
-            if paused {
+            if triggered {
+                self.hold(id);
+                self.triggers.armed.insert(id, None);
+                self.unguided = true;
+            } else if paused {
                 self.pause(id);
             } else {
                 self.play(id, true);
@@ -1060,6 +1107,7 @@ impl Motion {
             return;
         }
         let (was, paused) = (s.paused, spec.paused);
+        let triggers = [&s.trigger, &spec.trigger].map(|t| t.is_some());
         (*s, *k) = (spec.clone(), keys.clone());
         if let Some(e) = self.anims[&id].effect {
             self.describe(e, &spec, keys);
@@ -1081,7 +1129,21 @@ impl Motion {
         }
         self.align(id);
         self.place_frames(id);
-        if was != paused && !self.anims[&id].taken {
+        let a = &self.anims[&id];
+        let mut free = false;
+        if !a.untriggered && triggers != [false, false] {
+            self.unguided = true;
+            if triggers[1] {
+                self.triggers.armed.entry(id).or_insert(None);
+            } else {
+                // Nothing keeps it from running any more.
+                free = a.held;
+                self.release(id);
+                self.get(id).held = false;
+            }
+        }
+        let a = &self.anims[&id];
+        if (was != paused || free) && !a.taken && !a.held {
             if paused {
                 self.pause(id);
             } else {
@@ -1352,6 +1414,7 @@ impl Core {
     /// Styles the whole page. `again` is set when that is because of what the
     /// layout turned out to be, so that nothing seems to have changed since.
     pub(crate) fn style_all(&mut self, fonts: &dyn rustium_css::FontUnits, again: bool) {
+        self.just_styled = None;
         let Some(stylist) = &self.stylist else { return };
         let cx = rustium_css::MatchContext { log: Some(stylist.log.clone()), ..self.match_context() };
         let mut old = std::mem::take(&mut self.styles);
@@ -1410,6 +1473,7 @@ impl Core {
         for t in gone {
             motion.vanish(t);
         }
+        self.just_styled = Some(looked);
         self.motion = motion;
         self.touched.clear();
         if self.follows_layout() {

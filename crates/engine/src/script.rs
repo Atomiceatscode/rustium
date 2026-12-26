@@ -784,6 +784,15 @@ pub(crate) fn run_module(vm: &mut Vm, m: usize, whole: bool) -> Outcome {
 
 /// `import()`.
 pub(crate) fn import(vm: &mut Vm, _: Option<u32>, specifier: Str, ty: Str, promise: ObjId) {
+    if core(vm).drawing.is_world || core(vm).audio.is_world() {
+        let e = vm.type_error("import() is disallowed on WorkletGlobalScope.");
+        vm.reject_promise(promise, e);
+        return;
+    }
+    load_import(vm, specifier, ty, promise);
+}
+/// The same without asking whether scripts may.
+pub(crate) fn load_import(vm: &mut Vm, specifier: Str, ty: Str, promise: ObjId) {
     let base = vm.base_url();
     match resolve(vm, &specifier.to_string(), &base) {
         Ok(url) => {

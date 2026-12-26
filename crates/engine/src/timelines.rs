@@ -300,6 +300,9 @@ impl Core {
         if self.has_scrolled() {
             self.sample_timelines(true);
         }
+        if !self.motion.triggers.all.is_empty() {
+            self.motion.pull();
+        }
     }
     /// Whether timelines may have moved since they were looked at.
     pub(crate) fn has_scrolled(&self) -> bool {
@@ -323,35 +326,44 @@ impl Core {
         for id in guided {
             let Some(a) = self.motion.anims.get(&id).filter(|a| !a.chosen[0]) else { continue };
             let (Some(owner), Kind::Animation { spec, .. }) = (a.owner, &a.kind) else { continue };
-            let one = matches!(spec.timeline, TimelineRef::Scroll(..) | TimelineRef::View(..)).then_some(owner);
-            let source = match spec.timeline.clone() {
-                TimelineRef::Auto | TimelineRef::None => None,
-                TimelineRef::Scroll(of, axis) => {
-                    let (of, flat) = match of {
-                        Scroller::Nearest => self.scroller_of(owner, axis).map_or((None, None), |(n, flat)| (Some(n), Some(flat))),
-                        Scroller::Root => (self.page_scroller(), None),
-                        Scroller::Own => (owner.1.is_none().then_some(owner.0), None),
-                    };
-                    Some(Source::Scroll { of, axis, flat })
-                }
-                TimelineRef::View(axis, inset) => Some(Source::View { subject: owner, axis, inset }),
-                TimelineRef::Named(n) => self.named_timeline(owner, &n, &mut names),
-            };
-            let clock = match source {
+            let wanted = spec.timeline.clone();
+            let clock = match self.source_of(owner, &wanted, &mut names) {
                 None => Clock::None,
-                Some(s) => {
-                    let known = self.motion.timelines.iter().find(|(_, t)| t.owner == one && t.source.as_ref() == Some(&s)).map(|(id, _)| *id);
-                    Clock::Scroll(known.unwrap_or_else(|| self.timeline(Some(s), one)))
-                }
+                Some(s) => self.clock_for(s, &wanted, owner),
             };
             if clock != self.motion.anims[&id].clock {
                 self.motion.set_timeline(id, clock);
             }
         }
+        self.arm(&mut names);
         // What nobody uses any more.
-        let used: BTreeSet<u32> = self.motion.anims.values().filter_map(|a| if let Clock::Scroll(t) = a.clock { Some(t) } else { None }).collect();
+        let clocks = self.motion.anims.values().map(|a| a.clock).chain(self.motion.triggers.all.values().map(|t| t.clock));
+        let used: BTreeSet<u32> = clocks.filter_map(|c| if let Clock::Scroll(t) = c { Some(t) } else { None }).collect();
         self.motion.timelines.retain(|id, t| t.wrapped || used.contains(id));
         !self.motion.moved.is_empty()
+    }
+
+    /// What a timeline goes by that a style asks for.
+    pub(crate) fn source_of(&self, owner: Target, wanted: &TimelineRef, names: &mut HashMap<NodeId, Vec<Named>>) -> Option<Source> {
+        match wanted.clone() {
+            TimelineRef::Auto | TimelineRef::None => None,
+            TimelineRef::Scroll(of, axis) => {
+                let (of, flat) = match of {
+                    Scroller::Nearest => self.scroller_of(owner, axis).map_or((None, None), |(n, flat)| (Some(n), Some(flat))),
+                    Scroller::Root => (self.page_scroller(), None),
+                    Scroller::Own => (owner.1.is_none().then_some(owner.0), None),
+                };
+                Some(Source::Scroll { of, axis, flat })
+            }
+            TimelineRef::View(axis, inset) => Some(Source::View { subject: owner, axis, inset }),
+            TimelineRef::Named(n) => self.named_timeline(owner, &n, names),
+        }
+    }
+    /// The timeline with such a source, which may be there already.
+    pub(crate) fn clock_for(&mut self, s: Source, wanted: &TimelineRef, owner: Target) -> Clock {
+        let one = matches!(wanted, TimelineRef::Scroll(..) | TimelineRef::View(..)).then_some(owner);
+        let known = self.motion.timelines.iter().find(|(_, t)| t.owner == one && t.source.as_ref() == Some(&s)).map(|(id, _)| *id);
+        Clock::Scroll(known.unwrap_or_else(|| self.timeline(Some(s), one)))
     }
 
     /// Looks at new timelines before the page is shown.
@@ -359,7 +371,7 @@ impl Core {
     /// nothing.
     pub(crate) fn is_current(&self) -> bool {
         let m = &self.motion;
-        let guided = !m.unguided && (m.guided.is_empty() || self.guided_by == self.generation);
+        let guided = !m.unguided && (!m.is_guided() || self.guided_by == self.generation);
         let carousels = !self.is_carousel_stale();
         self.dirty == Dirty::Clean && m.moved.is_empty() && guided && carousels && m.timelines.values().all(|t| t.seen)
     }

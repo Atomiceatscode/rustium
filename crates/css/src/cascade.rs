@@ -179,6 +179,8 @@ pub struct Stylist {
     counts_siblings: std::cell::Cell<bool>,
     /// Whether any rule is for buttons or markers that scroll.
     carousels: OnceCell<bool>,
+    /// Pseudo-elements without content need no style now.
+    boxes_only: std::cell::Cell<bool>,
     /// Whether some declaration has the value of an attribute.
     pub(crate) asks_attributes: std::cell::Cell<bool>,
     /// What the root inherits: the initial values of registered properties.
@@ -433,6 +435,7 @@ impl Stylist {
             shared: RefCell::default(),
             counts_siblings: Default::default(),
             carousels: OnceCell::new(),
+            boxes_only: Default::default(),
             asks_attributes: Default::default(),
             initial: ComputedStyle::default(),
             passed: RefCell::default(),
@@ -550,7 +553,12 @@ impl Stylist {
         self.ancestors.borrow_mut().clear();
         self.shared.borrow_mut().clear();
         self.passed.borrow_mut().clear();
-        self.customs.borrow_mut().clear();
+        // These do not depend on the document. Styles that are made again
+        // then share them with the old ones, and are quick to compare.
+        let mut customs = self.customs.borrow_mut();
+        if customs.len() > 500 {
+            customs.clear();
+        }
     }
 
     pub(crate) fn features(&self) -> &Features {
@@ -1267,7 +1275,11 @@ impl Stylist {
             s.display = p;
             Rc::new(s)
         };
-        let around = holder(parent.map_or(Display::Block, |p| p.display));
+        let around = match parent.map_or(Display::Block, |p| p.display) {
+            p if p == style.display => style.clone(),
+            p => holder(p),
+        };
+        self.boxes_only.set(true);
         let given = |s: &Rc<ComputedStyle>| !NONE.with(|n| Rc::ptr_eq(s, n));
         let make = |p, anim| self.compute(doc, n, Some(p), &around, None, root_size, false, ctx, fonts, anim);
         if any {
@@ -1358,6 +1370,7 @@ impl Stylist {
                 tree.columned.insert(n);
             }
         }
+        self.boxes_only.set(false);
         if found {
             tree.carousels.insert(n);
         }
@@ -1515,6 +1528,7 @@ impl Stylist {
             (starting, matched) = matched.into_iter().partition(|m| m.0 .0 >= STARTING);
             starting.iter_mut().for_each(|m| m.0 .0 -= STARTING);
         }
+        use PseudoElement::{After, Before, ColumnMarker, FirstLetter, FirstLine, ScrollButton, ScrollMarker, Selection};
         let mut share = share.filter(|_| !counts && starting.is_empty() && e.attr("lang").or_else(|| e.attr("xml:lang")).is_none());
         if pseudo.is_none() {
             let h = match e.ns {
@@ -1543,11 +1557,16 @@ impl Stylist {
             }
         } else if matched.is_empty() || pseudo == Some(PseudoElement::Selection) && !matched.iter().any(|m| m.1.iter().any(colors)) {
             // Without content there is nothing to see.
-            use PseudoElement::*;
             if matches!(pseudo, Some(Before | After | FirstLetter | FirstLine | Selection)) {
                 return NONE.with(Rc::clone);
             }
             return Rc::new(self.inherit(parent));
+        } else if let (true, Some(Before | After | ScrollButton(_) | ScrollMarker | ColumnMarker(_))) = (anim.is_some() || self.boxes_only.get(), pseudo) {
+            // Sheets like to reset all of them, although most have no box.
+            let fills = |m: &Matched| m.1.iter().any(|d| matches!(&*d.name, "content" | "all"));
+            if !matched.iter().chain(&starting).any(fills) {
+                return NONE.with(Rc::clone);
+            }
         }
         if share.is_some() && self.asks_attributes.get() && matched.iter().any(|m| m.1.iter().any(|d| asks_attributes(&d.value))) {
             share = None;

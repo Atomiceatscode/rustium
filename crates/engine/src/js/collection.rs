@@ -61,13 +61,14 @@ impl Collection {
             }),
             Items::Class(r, names) => {
                 let quirks = core.quirks();
-                within(*r, &|n| {
+                let few = if let ([one], false) = (&names[..], quirks) { doc.with_class(*r, one) } else { None };
+                few.unwrap_or_else(|| within(*r, &|n| {
                     let Some(class) = doc.attr(n, "class") else { return false };
                     !names.is_empty()
                         && names.iter().all(|want| {
                             class.split_ascii_whitespace().any(|k| k == want || quirks && k.eq_ignore_ascii_case(want))
                         })
-                })
+                }))
             }
             Items::Name(r, name) => {
                 within(*r, &|n| doc.attr(n, "name") == Some(name) && doc.element(n).is_some_and(|e| e.ns == Namespace::Html))
@@ -237,6 +238,14 @@ pub(crate) struct AttrData {
     pub value: RefCell<String>,
 }
 impl HostData for AttrData {}
+/// What an object is about if it is an attribute.
+pub(crate) fn attr_of(vm: &mut Vm, v: Value) -> Option<Rc<AttrData>> {
+    host_object(vm, v).filter(|h| h.class == c::ATTR)?;
+    host_data(vm, v).ok()
+}
+fn no_children(vm: &mut Vm, _: Value, _: &[Value]) -> Res {
+    Err(failed(vm, "HierarchyRequestError", "This node type does not support this method."))
+}
 
 pub(crate) fn attr_object(vm: &mut Vm, owner: Option<NodeId>, a: Attribute) -> Value {
     let key = owner.map(|n| (n.0, a.ns, a.name.clone()));
@@ -413,6 +422,18 @@ pub(super) fn window_named(vm: &mut Vm, name: &str) -> Option<Value> {
         return None;
     }
     let core = core(vm);
+    if let Some(l) = core.doc.called(core.doc.root(core.doc.page), name) {
+        let counts = |n: &NodeId| {
+            let Some(e) = core.doc.element(*n) else { return false };
+            e.attr("id") == Some(name) || matches!(e.name.as_str(), "embed" | "form" | "img" | "object") && core.doc.is_html(*n, &e.name)
+        };
+        let found: Vec<NodeId> = l.into_iter().filter(counts).collect();
+        return match found[..] {
+            [] => None,
+            [n] => Some(wrap(vm, n)),
+            _ => Some(Value::Obj(new_collection(vm, c::HTML_COLLECTION, Items::Fixed(found)))),
+        };
+    }
     let version = core.doc.version;
     if core.js.names.0 != version {
         let mut names: HashMap<String, Vec<NodeId>> = HashMap::new();
@@ -826,7 +847,17 @@ pub(crate) fn select(vm: &mut Vm, root: NodeId, selectors: &str, first: bool) ->
             }
         }
     }
-    for n in core.doc.descendants(root) {
+    // So are classes, if the last part of the selector has one.
+    let class = match &list[..] {
+        [s] if !core.quirks() => s.subject().iter().find_map(|s| if let rustium_css::selector::Simple::Class(c) = s { Some(c) } else { None }),
+        _ => None,
+    };
+    let few = class.and_then(|c| core.doc.with_class(root, c));
+    let all: Box<dyn Iterator<Item = NodeId>> = match few {
+        Some(l) => Box::new(l.into_iter()),
+        None => Box::new(core.doc.descendants(root)),
+    };
+    for n in all {
         if n == root || core.doc.element(n).is_none() {
             continue;
         }
@@ -1001,6 +1032,65 @@ pub(super) const DEFS: &[Def] = &[
             M::Get("isConnected", |_, _, _| Ok(Value::Bool(false))),
             M::Get("parentNode", |_, _, _| Ok(Value::Null)),
             M::Get("firstChild", |_, _, _| Ok(Value::Null)),
+            // What the other members of nodes are for one that is in no tree.
+            M::Get("parentElement", |_, _, _| Ok(Value::Null)),
+            M::Get("lastChild", |_, _, _| Ok(Value::Null)),
+            M::Get("previousSibling", |_, _, _| Ok(Value::Null)),
+            M::Get("nextSibling", |_, _, _| Ok(Value::Null)),
+            M::Get("childNodes", |vm, _, _| Ok(Value::Obj(new_collection(vm, c::NODE_LIST, Items::Fixed(Vec::new()))))),
+            M::Get("baseURI", |vm, _, _| {
+                let s = core(vm).base.to_string();
+                string(vm, s)
+            }),
+            M::Fn("getRootNode", 0, |_, this, _| Ok(this)),
+            M::Fn("hasChildNodes", 0, |_, _, _| Ok(Value::Bool(false))),
+            M::Fn("normalize", 0, |_, _, _| Ok(Value::Undefined)),
+            M::Fn("isSameNode", 1, |vm, this, args| Ok(Value::Bool(vm.strict_eq(arg(args, 0), this)))),
+            M::Fn("contains", 1, |vm, this, args| Ok(Value::Bool(vm.strict_eq(arg(args, 0), this)))),
+            M::Fn("isEqualNode", 1, |vm, this, args| {
+                let a: Rc<AttrData> = host_data(vm, this)?;
+                let Some(b) = attr_of(vm, arg(args, 0)) else { return Ok(Value::Bool(false)) };
+                let same = a.name.ns == b.name.ns && a.name.name == b.name.name;
+                Ok(Value::Bool(same && attr_value(vm, &a) == attr_value(vm, &b)))
+            }),
+            M::Fn("compareDocumentPosition", 1, node::compare_position),
+            M::Fn("lookupPrefix", 1, |vm, this, args| {
+                let d: Rc<AttrData> = host_data(vm, this)?;
+                match d.owner.get() {
+                    Some(n) => {
+                        let (n, f) = (wrap(vm, n), vm.heap.key("lookupPrefix"));
+                        let f = vm.get_v(n, f)?;
+                        vm.call(f, n, args)
+                    }
+                    None => Ok(Value::Null),
+                }
+            }),
+            M::Fn("lookupNamespaceURI", 1, |vm, this, args| {
+                let d: Rc<AttrData> = host_data(vm, this)?;
+                match d.owner.get() {
+                    Some(n) => {
+                        let (n, f) = (wrap(vm, n), vm.heap.key("lookupNamespaceURI"));
+                        let f = vm.get_v(n, f)?;
+                        vm.call(f, n, args)
+                    }
+                    None => Ok(Value::Null),
+                }
+            }),
+            M::Fn("isDefaultNamespace", 1, |vm, this, args| {
+                let d: Rc<AttrData> = host_data(vm, this)?;
+                match d.owner.get() {
+                    Some(n) => {
+                        let (n, f) = (wrap(vm, n), vm.heap.key("isDefaultNamespace"));
+                        let f = vm.get_v(n, f)?;
+                        vm.call(f, n, args)
+                    }
+                    None => Ok(Value::Bool(arg(args, 0).is_nullish())),
+                }
+            }),
+            M::Fn("appendChild", 1, no_children),
+            M::Fn("insertBefore", 2, no_children),
+            M::Fn("replaceChild", 2, no_children),
+            M::Fn("removeChild", 1, |vm, _, _| Err(failed(vm, "NotFoundError", "This node type does not support this method."))),
             M::Fn("cloneNode", 0, |vm, this, _| {
                 let d: Rc<AttrData> = host_data(vm, this)?;
                 let value = attr_value(vm, &d);

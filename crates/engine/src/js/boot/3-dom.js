@@ -125,8 +125,21 @@ fill(Document, {
     value = command === 'inserthtml' ? trustedText('TrustedHTML', value, 'Document execCommand') : `${value}`;
     return isPage(this) && editPart().command(command, value);
   },
-  hasStorageAccess() { return Promise.resolve(!N.isAlone()); },
-  requestStorageAccess() { return N.isAlone() ? Promise.reject(error('NotAllowedError', 'requestStorageAccess: Refused to execute request in a credentialless frame.')) : Promise.resolve(); },
+  async hasStorageAccess() {
+    if (!(this instanceof Document)) throw new TypeError('Illegal invocation');
+    if (!isPage(this) || !N.isActive()) throw error('InvalidStateError', 'hasStorageAccess: Cannot be used unless the document is fully active.');
+    return !N.isAlone() && global.isSecureContext && origin() !== 'null';
+  },
+  async hasUnpartitionedCookieAccess() { return Reflect.apply(global.Document.prototype.hasStorageAccess, this, []); },
+  async requestStorageAccess(types = undefined) {
+    if (!(this instanceof Document)) throw new TypeError('Illegal invocation');
+    if (!isPage(this) || !N.isActive()) throw error('InvalidStateError', 'requestStorageAccess: Cannot be used unless the document is fully active.');
+    const refuse = (m) => { throw error('NotAllowedError', `requestStorageAccess: ${m}`); };
+    if (N.isAlone()) refuse('Refused to execute request in a credentialless frame.');
+    if (!global.isSecureContext) refuse('May not be used in an insecure context.');
+    if (origin() === 'null') refuse('Cannot be used by opaque origins.');
+    if (!N.allows('storage-access')) refuse('Permission denied by the permissions policy.');
+  },
   startViewTransition(callbackOptions = {}) { if (!(this instanceof Document)) throw new TypeError('Illegal invocation'); return lazily(9).start(this, "Failed to execute 'startViewTransition' on 'Document'", callbackOptions); },
   get activeViewTransition() { return isPage(this) && N.anim('moves') ? lazily(9).active : null; },
   evaluate(expression, context, resolver, type = 0, result = null) { return evaluateXPath(`${expression}`, context ?? this, resolver, type); },

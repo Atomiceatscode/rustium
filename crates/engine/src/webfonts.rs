@@ -23,6 +23,8 @@ pub struct PageFonts {
     names: Rc<FontNames>,
     version: u64,
     stale: bool,
+    /// When the whole page was last looked through, and how long it took.
+    looked: Option<(std::time::Instant, std::time::Duration)>,
 }
 
 struct Rule {
@@ -61,10 +63,19 @@ impl PageFonts {
 
     /// Finds the faces that match some text of the page by family, weight,
     /// style and characters. The others are never loaded.
-    pub fn find_needed(&mut self, doc: &Document, styles: &StyleTree) {
+    ///
+    /// After small changes it is enough to look at what they have styled
+    /// again (`some`). The whole page still gets its turn now and then.
+    pub fn find_needed(&mut self, doc: &Document, styles: &StyleTree, some: Option<HashSet<NodeId>>) {
         if self.rules.iter().all(|r| r.needed) {
             return;
         }
+        let some = some.filter(|_| self.looked.is_some_and(|(at, took)| at.elapsed() < took * 20));
+        let (begin, whole) = (std::time::Instant::now(), some.is_none());
+        let nodes: Vec<NodeId> = match some {
+            Some(l) => l.into_iter().flat_map(|n| std::iter::once(n).chain(doc.children(n).iter().copied().filter(|&c| matches!(doc.node(c).data, NodeData::Text(_))))).collect(),
+            None => doc.flat_descendants(doc.page),
+        };
         let families: HashSet<Rc<str>> = self.rules.iter().map(|r| r.face.family.clone()).collect();
         let mut uses: Vec<(Rc<str>, Wish)> = Vec::new();
         let mut seen: HashSet<*const rustium_css::style::TextStyle> = HashSet::new();
@@ -73,7 +84,7 @@ impl PageFonts {
             chars.extend(t.chars().map(|c| (c as u32, ())).filter(|c| !(0x20..0x7f).contains(&c.0)));
         };
         let visible = |n: NodeId| styles.get(n).is_some();
-        for n in doc.flat_descendants(doc.page) {
+        for n in nodes {
             if let NodeData::Text(t) = &doc.node(n).data {
                 if doc.flat_parent(n).is_some_and(visible) {
                     add(&mut chars, t);
@@ -110,6 +121,9 @@ impl PageFonts {
                     self.stale = true;
                 }
             }
+        }
+        if whole {
+            self.looked = Some((std::time::Instant::now(), begin.elapsed()));
         }
     }
 

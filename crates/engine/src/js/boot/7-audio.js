@@ -835,6 +835,7 @@ if (N.isPage()) {
       const p = N.url(moduleURL, N.baseUrl());
       if (!active()) throw inactive(how);
       if (!p) throw error('SyntaxError', `${how}: '${moduleURL}' is not a valid URL.`);
+      if (s.add) return s.add(p[HREF], credentials === 'omit');
       if (s.state === 'closed' && !s.offline) throw error('InvalidStateError', `${how}: The context is closed.`);
       return later(s, 'module', waits, p[HREF], credentials === 'omit', portOf(this));
     }
@@ -844,6 +845,19 @@ if (N.isPage()) {
     constructor(key = 0, s) { super(key, s); const [a, b] = N.ports(); this.#port = new MessagePort(SECRET, a); N.portGive(b); this.#other = b; }
     get port() { return this.#port; }
     static { portOf = (w) => { const p = w.#other; w.#other = 0; return p; }; }
+  }
+  // Images that scripts draw for styles.
+  if (N.isPage() && global.isSecureContext) {
+    const waiting = new Map();
+    let number = 0, worklet;
+    register('paintLoaded', ([, n, failed, message]) => {
+      const w = waiting.get(n);
+      waiting.delete(n);
+      if (failed === false) w.resolve();
+      else w.reject(failed === 'load' ? new DOMException("The user aborted a request.", 'AbortError') : new SyntaxError(message));
+    });
+    const add = (url, omits) => { const w = Promise.withResolvers(); waiting.set(++number, w); N.paintModule(number, url, omits); return w.promise; };
+    extend(global.CSS, { get paintWorklet() { return worklet ??= new Worklet(SECRET, { add }); } });
   }
   const maps = new WeakMap(), mapOf = (m) => { const l = maps.get(m); if (!l) throw new TypeError('Illegal invocation'); return l; };
   class AudioParamMap {
@@ -993,6 +1007,106 @@ register('workletScope', (sampleRate, portId) => {
   });
 });
 
+// ---- the inside of a paint worklet ---------------------------------------
+
+register('paintScope', (ratio) => {
+  const painters = new Map(), { OffscreenCanvasRenderingContext2D: Usual } = global, broken = new Set();
+  class WorkletGlobalScope { constructor(key = 0) { secret(key); } }
+  class PaintWorkletGlobalScope extends WorkletGlobalScope {}
+  class PaintSize { #w; #h; constructor(key = 0, w, h) { secret(key); this.#w = w; this.#h = h; } get width() { return this.#w; } get height() { return this.#h; } }
+  class PaintRenderingContext2D { constructor(key = 0) { secret(key); } }
+  const own = PaintRenderingContext2D.prototype, usual = Usual.prototype, scales = new WeakMap();
+  const NOT = /^(constructor|canvas|getImageData|putImageData|createImageData|measureText|fillText|strokeText|font.*|text.*|direction|letterSpacing|wordSpacing|lang|getContextAttributes|drawFocusIfNeeded|commit|isContextLost)$/;
+  for (const k of Reflect.ownKeys(usual)) if (typeof k !== 'string' || !NOT.test(k)) { const d = Object.getOwnPropertyDescriptor(usual, k); if (typeof k === 'string') Object.defineProperty(own, k, d); }
+  // Places are in pixels of the style, of which the screen can have more.
+  const { setTransform, transform, reset, getTransform, drawImage, createPattern } = usual;
+  const base = (c) => { const k = scales.get(c); Reflect.apply(setTransform, c, [k, 0, 0, k, 0, 0]); };
+  const drawable = (i) => {
+    if (typedState.get(i)?.op !== 'image') return i;
+    const t = cssTokens(typedState.get(i).text)?.[0], url = t?.t === 'url' ? t.raw.slice(4, -1).trim() : t?.items?.map((x) => x.raw).join('').trim().slice(1, -1);
+    const b = url && N.pageImage(url);
+    if (!b) throw error('InvalidStateError', 'The image is not loaded.');
+    return b;
+  };
+  extend(own, {
+    setTransform(...a) {
+      base(this);
+      if (a.length === 0) return;
+      if (a.length < 6) { const m = DOMMatrixReadOnly.fromMatrix(a[0]); a = [m.a, m.b, m.c, m.d, m.e, m.f]; }
+      Reflect.apply(transform, this, a);
+    },
+    resetTransform() { base(this); },
+    getTransform() { const k = 1 / scales.get(this); return new DOMMatrix([k, 0, 0, k, 0, 0]).multiply(Reflect.apply(getTransform, this, [])); },
+    reset() { Reflect.apply(reset, this, []); base(this); },
+    drawImage(image, ...a) { return Reflect.apply(drawImage, this, [drawable(image), ...a]); },
+    createPattern(image, repetition) { return Reflect.apply(createPattern, this, [drawable(image), repetition]); },
+  });
+  N.reduce([...IN_WORKLETS, 'Path2D', 'CanvasGradient', 'CanvasPattern', 'ImageBitmap', 'DOMMatrix', 'DOMMatrixReadOnly', 'DOMPoint', 'DOMPointReadOnly', 'StylePropertyMapReadOnly', ...Object.getOwnPropertyNames(global).filter((n) => /^CSS[A-Z]\w*(Value|Array|Component)$|^CSS(Translate|Rotate|Scale|Skew|SkewX|SkewY|Perspective|Math\w+)$/.test(n))], PaintWorkletGlobalScope.prototype);
+  expose('WorkletGlobalScope', WorkletGlobalScope); expose('PaintWorkletGlobalScope', PaintWorkletGlobalScope); expose('PaintRenderingContext2D', PaintRenderingContext2D); expose('PaintSize', PaintSize);
+  const how = "Failed to execute 'registerPaint' on 'PaintWorkletGlobalScope'";
+  const isConstructor = (f) => { try { Reflect.construct(Object, [], f); return callable(f); } catch { return false; } };
+  const names = (v) => v === undefined ? [] : sequence(v).map(String);
+  extend(global, {
+    get devicePixelRatio() { return ratio; },
+    registerPaint(name, paintCtor) {
+      need(arguments, 2, 'registerPaint', 'PaintWorkletGlobalScope');
+      name = `${name}`;
+      if (name === '') throw new TypeError(`${how}: The empty string is not a valid name.`);
+      if (!callable(paintCtor)) throw new TypeError(`${how}: parameter 2 is not of type 'Function'.`);
+      if (painters.has(name)) throw error('InvalidModificationError', `${how}: A class with name:'${name}' is already registered.`);
+      const read = () => {
+        const known = (n) => n.startsWith('--') ? n.length > 2 : N.supports(n, 'initial');
+        const props = names(paintCtor.inputProperties).map((n) => n.startsWith('--') ? n : n.toLowerCase()).filter(known), args = names(paintCtor.inputArguments);
+        for (const a of args) if (!N.isSyntax(a)) throw new TypeError(`${how}: Invalid argument types.`);
+        return [props, args];
+      };
+      const [props, args] = read(), options = paintCtor.contextOptions;
+      if (options !== undefined && options !== null && typeof options !== 'object' && !callable(options)) throw new TypeError(`${how}: The provided value is not of type 'PaintRenderingContext2DSettings'.`);
+      const alpha = options?.alpha === undefined ? true : !!options.alpha;
+      if (!isConstructor(paintCtor)) throw new TypeError(`${how}: The 'paintCtor' object is not a constructor.`);
+      const proto = paintCtor.prototype;
+      if (proto === null || typeof proto !== 'object' && !callable(proto)) throw new TypeError(`${how}: The 'prototype' object on the class is not an object.`);
+      const paint = proto.paint;
+      if (!callable(paint)) throw new TypeError(`${how}: The 'paint' property on the prototype is not a function.`);
+      const p = { ctor: paintCtor, paint, props, args, alpha, o: null, bad: false };
+      painters.set(name, p);
+      // More than one world may get the script; they all have to agree.
+      try { p.bad = JSON.stringify(read()) !== JSON.stringify([props, args]); } catch { p.bad = true; }
+      N.paintTell(['painter', name, ...props]);
+    },
+  });
+  register('paintAdd', (number, url) => {
+    N.importModule(url).then(() => N.paintTell(['module', number, false]), (e) => {
+      if (e instanceof TypeError && /^Failed to fetch/.test(e.message)) { N.paintTell(['module', number, 'load']); return; }
+      if (!(e instanceof SyntaxError)) { N.report(e); N.paintTell(['module', number, false]); return; }
+      N.paintTell(['module', number, 'SyntaxError', e.message]);
+    });
+  });
+  const LIKE = { image: 'background-image', number: 'width', transform: 'transform' };
+  const valuesOf = (name, [kind, ...l]) => l.map((t) => kind === 'ident' ? new CSSKeywordValue(solid(cssTokens(t))[0].name) : kind === 'any' ? readUnparsed(cssTokens(t)) : LIKE[kind] ? readStyleValue(LIKE[kind], t) : opaqueValue(name, t));
+  register('paintRun', (name, w, h, scale, given, values) => {
+    const p = painters.get(name);
+    if (!p || p.bad) return null;
+    // Arguments that nobody asked for do no harm; those that are missing do.
+    const args = [];
+    if (given.length < p.args.length) return null;
+    for (let i = 0; i < p.args.length; i++) {
+      const v = N.paintArgument(p.args[i], given[i]);
+      if (!v) return null;
+      args.push(...valuesOf('', v));
+    }
+    if (p.o === null) try { p.o = new p.ctor(); } catch (e) { p.bad = true; throw e; }
+    const all = new Map(values.map((v) => [v[0], v]));
+    const map = new StylePropertyMapReadOnly(SECRET, { text: (n) => all.has(n) ? all.get(n)[1] || ' ' : '', names: () => [...all.keys()], items: (n) => { const v = all.get(n); return v.length > 2 ? valuesOf(n, v.slice(2)) : n.startsWith('--') ? [readUnparsed(cssTokens(v[1]))] : null; } });
+    const c = N.context2d(null, !p.alpha, Math.max(1, Math.min(8192, Math.round(w * scale))), Math.max(1, Math.min(8192, Math.round(h * scale))));
+    Object.setPrototypeOf(c, own);
+    scales.set(c, scale);
+    base(c);
+    Reflect.apply(p.paint, p.o, [c, new PaintSize(SECRET, w, h), map, args]);
+    return c;
+  });
+});
+
 // ---- parts that run when they are needed ---------------------------------
 
 const partsRun = [], shared = { Object, Reflect, Map, WeakMap, TypeError, Promise, Event, setTimeout, secret, SECRET, expose, extend, error, need, dictionary, call, isView: ArrayBuffer.isView,
@@ -1020,7 +1134,7 @@ if (global.isSecureContext) {
     showOpenFilePicker(options = undefined) { return filesPart().showOpenFilePicker(this, options); },
     showSaveFilePicker(options = undefined) { return filesPart().showSaveFilePicker(this, options); },
   });
-  extend(Navigator.prototype, { get locks() { isNavigator(this); return platformPart().locks; }, get storage() { isNavigator(this); return platformPart().storage; }, get userAgentData() { isNavigator(this); return platformPart().userAgentData; } });
+  extend(Navigator.prototype, { get locks() { isNavigator(this); return platformPart().locks; }, get storage() { isNavigator(this); return platformPart().storage; }, get webkitTemporaryStorage() { isNavigator(this); return platformPart().quota; }, get webkitPersistentStorage() { isNavigator(this); return platformPart().quota; }, get userAgentData() { isNavigator(this); return platformPart().userAgentData; } });
   if (N.isPage() || N.serviceSelf()[0] === null) extend(Navigator.prototype, { get usb() { isNavigator(this); return portsPart().usb; }, get serial() { isNavigator(this); return portsPart().serial; } });
   if (N.isPage() || N.serviceSelf()[0] !== null) extend(Navigator.prototype, { get hid() { isNavigator(this); return portsPart().hid; } });
   for (const n of ['pushManager', 'sync', 'periodicSync', 'backgroundFetch', 'cookies', 'paymentManager']) extend(service.ServiceWorkerRegistration.prototype, { get [n]() { return portsPart().manager(this, service.idOf(this), n); } });

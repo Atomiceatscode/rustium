@@ -7,7 +7,7 @@ use crate::parser::Declaration;
 use crate::properties::{assign, longhands_of, same, NAMES};
 use crate::selector::split_commas;
 use crate::style::*;
-use crate::timeline::{Edge, TimelineRef};
+use crate::timeline::{Action, Edge, TimelineRef};
 use crate::tokenizer::Token;
 use crate::values::{Color, Cursor as Cur, Lp, Size, Units};
 use std::rc::Rc;
@@ -442,6 +442,9 @@ pub struct AnimationSpec {
     pub timeline: TimelineRef,
     /// The part of the timeline that it is for.
     pub range: [Option<Edge>; 2],
+    /// The trigger that plays it, and what it does when it is activated and
+    /// deactivated.
+    pub trigger: Option<(Rc<str>, [Action; 2])>,
 }
 
 /// One entry of the `transition-*` lists.
@@ -520,6 +523,7 @@ pub fn animations(s: &ComputedStyle) -> Vec<AnimationSpec> {
                 auto: nth(s, "animation-duration", i, true, |t| Some(keyword(t).eq_ignore_ascii_case("auto"))),
                 timeline: nth(s, "animation-timeline", i, TimelineRef::Auto, TimelineRef::parse),
                 range: ["animation-range-start", "animation-range-end"].map(|n| nth(s, n, i, None, Edge::parse)),
+                trigger: nth(s, "animation-trigger", i, None, |t| Some(Action::pair(t))),
                 easing: nth(s, "animation-timing-function", i, Easing::ease(), Easing::parse),
                 paused: nth(s, "animation-play-state", i, false, |t| Some(keyword(t).eq_ignore_ascii_case("paused"))),
                 composite: nth(s, "animation-composition", i, Composite::Replace, |t| Composite::parse(keyword(t))),

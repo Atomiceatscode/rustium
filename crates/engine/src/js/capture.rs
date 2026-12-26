@@ -8,7 +8,7 @@ use rustium_audio::Tap;
 use rustium_media::{Camera, Codec, Container, Microphone, News, Plan, Recorder, Speaker};
 use rustium_paint::Bitmap;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -17,9 +17,21 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// What the thread of a device counts.
+#[derive(Default)]
+struct Counts {
+    /// Pictures or frames of sound so far.
+    all: AtomicU64,
+    /// Pictures left out since fewer are wanted than the device gives.
+    skipped: AtomicU64,
+    /// How many are wanted in a second, as the bits of an `f64`; all if zero.
+    wanted: AtomicU64,
+}
+
 /// Where pictures come from.
 #[derive(Default)]
 struct Feed {
+    counts: Arc<Counts>,
     picture: Option<Rc<Bitmap>>,
     clean: bool,
     /// The same for other threads.
@@ -168,9 +180,20 @@ fn pretended(size: (u32, u32), n: u32) -> Bitmap {
 }
 
 /// The thread of a camera.
-fn watch(id: &str, size: (u32, u32), rate: f64, slot: &Shared<Option<Bitmap>>, gone: &AtomicBool, tell: &dyn Fn()) {
+fn watch(id: &str, size: (u32, u32), rate: f64, slot: &Shared<Option<Bitmap>>, gone: &AtomicBool, counts: &Counts, tell: &dyn Fn()) {
     let _system = rustium_media::enter();
+    let due = std::cell::Cell::new(1.0);
     let show = |b: Bitmap| {
+        counts.all.fetch_add(1, Ordering::Relaxed);
+        let wanted = f64::from_bits(counts.wanted.load(Ordering::Relaxed));
+        if wanted > 0.0 && wanted < rate {
+            due.set(due.get() + wanted / rate);
+            if due.get() < 1.0 {
+                counts.skipped.fetch_add(1, Ordering::Relaxed);
+                return give_back(b);
+            }
+            due.set(due.get() - 1.0);
+        }
         // Nobody has looked at the last one yet.
         let last = locked(slot).replace(b);
         match last {
@@ -209,7 +232,7 @@ fn watch(id: &str, size: (u32, u32), rate: f64, slot: &Shared<Option<Bitmap>>, g
     tell();
 }
 /// The thread of a microphone.
-fn listen(id: &str, tap: &Mutex<Tap>, gone: &AtomicBool, tell: &dyn Fn()) {
+fn listen(id: &str, tap: &Mutex<Tap>, gone: &AtomicBool, counts: &Counts, tell: &dyn Fn()) {
     let _system = rustium_media::enter();
     if FAKE_DEVICES.load(Ordering::Relaxed) {
         // A short beep twice a second.
@@ -219,6 +242,7 @@ fn listen(id: &str, tap: &Mutex<Tap>, gone: &AtomicBool, tell: &dyn Fn()) {
                 .flat_map(|i| [if i % 24000 < 4800 { (i as f64 * 440.0 / 48000.0 * std::f64::consts::TAU).sin() as f32 * 0.3 } else { 0.0 }; 2])
                 .collect();
             locked(tap).pour(&part, 2, 48000.0);
+            counts.all.fetch_add(480, Ordering::Relaxed);
             n += 1;
             std::thread::sleep(Duration::from_millis(n * 10).saturating_sub(start.elapsed()));
         }
@@ -227,7 +251,10 @@ fn listen(id: &str, tap: &Mutex<Tap>, gone: &AtomicBool, tell: &dyn Fn()) {
     if let Some(mut m) = Microphone::open(id) {
         while !gone.load(Ordering::Relaxed) {
             match m.read() {
-                Some(l) if !l.is_empty() => locked(tap).pour(&l, 2, 48000.0),
+                Some(l) if !l.is_empty() => {
+                    counts.all.fetch_add(l.len() as u64 / 2, Ordering::Relaxed);
+                    locked(tap).pour(&l, 2, 48000.0);
+                }
                 Some(_) => {}
                 None => break,
             }
@@ -412,8 +439,23 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             if let Some(f) = core.capture.feeds.get_mut(&id) {
                 let slot: Shared<Option<Bitmap>> = Arc::default();
                 f.slot = Some(slot.clone());
-                let gone = f.gone.clone();
-                let _ = std::thread::Builder::new().name("camera".into()).spawn(move || watch(&name, size, rate, &slot, &gone, &tell));
+                let (gone, counts) = (f.gone.clone(), f.counts.clone());
+                let _ = std::thread::Builder::new().name("camera".into()).spawn(move || watch(&name, size, rate, &slot, &gone, &counts, &tell));
+            }
+            Ok(Value::Undefined)
+        }),
+        // How many pictures a camera, or frames a microphone, has given, and how many were left out.
+        M::Fn("feedCounts", 1, |vm, _, args| {
+            let id = vm.to_uint32(arg(args, 0))?;
+            let c = core(vm).capture.feeds.get(&id).map(|f| f.counts.clone()).unwrap_or_default();
+            let l = [&c.all, &c.skipped].map(|n| Value::Num(n.load(Ordering::Relaxed) as f64)).to_vec();
+            Ok(Value::Obj(vm.new_array(l)))
+        }),
+        // Fewer pictures in a second than the camera gives.
+        M::Fn("feedRate", 2, |vm, _, args| {
+            let (id, rate) = (vm.to_uint32(arg(args, 0))?, number(vm, args, 1)?);
+            if let Some(f) = core(vm).capture.feeds.get(&id) {
+                f.counts.wanted.store(rate.to_bits(), Ordering::Relaxed);
             }
             Ok(Value::Undefined)
         }),
@@ -425,7 +467,8 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             if let Some(tap) = core.audio.taps.get(tap).cloned() {
                 let gone = Arc::new(AtomicBool::new(false));
                 core.capture.microphones.insert(id, gone.clone());
-                let _ = std::thread::Builder::new().name("microphone".into()).spawn(move || listen(&name, &tap, &gone, &tell));
+                let counts = core.capture.feeds.get(&id).map(|f| f.counts.clone()).unwrap_or_default();
+                let _ = std::thread::Builder::new().name("microphone".into()).spawn(move || listen(&name, &tap, &gone, &counts, &tell));
             }
             Ok(Value::Undefined)
         }),

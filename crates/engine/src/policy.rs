@@ -375,6 +375,10 @@ impl Csp {
         if word("'unsafe-inline'") && !strict && !list.iter().any(exact) {
             return Ok(());
         }
+        // Scripts that are trusted may bring in others.
+        if strict && matches!(what, Inline::Script) && asker.node.is_some() && !asker.parser_inserted {
+            return Ok(());
+        }
         let whole = matches!(what, Inline::Script | Inline::Style);
         if whole && nonce_matches(list, &asker.nonce) {
             return Ok(());

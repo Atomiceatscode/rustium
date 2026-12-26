@@ -254,7 +254,7 @@ impl Pre<'_> {
 
     fn define(&mut self, l: &[Tok], line: u32) -> Res<()> {
         let Some(name) = l.first().filter(|t| t.k == K::Id) else { return fail(line, "define", "macro name missing") };
-        if name.t.starts_with("GL_") || name.t.starts_with("gl_") || matches!(&*name.t, "defined" | "__LINE__" | "__FILE__" | "__VERSION__") {
+        if name.t.starts_with("GL_") || matches!(&*name.t, "defined" | "__LINE__" | "__FILE__" | "__VERSION__") {
             return fail(line, &name.t, "macro name is reserved");
         }
         if name.t.contains("webgl_") && (name.t.starts_with("webgl_") || name.t.starts_with("_webgl_")) {

@@ -82,6 +82,18 @@ fn both(p: (f32, f32)) -> [f32; 2] {
     [p.0, p.1]
 }
 
+impl Snaps {
+    /// Whether something rests at a box, or will once it stops, across and down.
+    pub(crate) fn holds(&self, n: NodeId) -> [bool; 2] {
+        let mut on = [false; 2];
+        for r in self.rests.values() {
+            for (on, t) in on.iter_mut().zip(r.told) {
+                *on |= t == Some(n);
+            }
+        }
+        on
+    }
+}
 impl Snap {
     /// The part of the size that boxes are lined up in.
     fn room(&self, i: usize) -> f32 {
@@ -526,6 +538,7 @@ impl Core {
 
     /// Someone scrolls by hand from here on.
     pub(crate) fn let_loose(&mut self, at: At, from: (f32, f32)) {
+        self.note_way(at, from, self.scrolled_to(at));
         self.snaps.moved.insert(at);
         self.free_markers(at);
         if self.snaps.now.contains_key(&at) {

@@ -152,6 +152,22 @@ fn fold(r: &Ranges, unicode: bool) -> Ranges {
         // Some letters outside ASCII have uppercase forms of one unit there.
         return normalize(out);
     }
+    // Pages use the same few classes in many expressions.
+    thread_local!(static KNOWN: std::cell::RefCell<std::collections::HashMap<(Ranges, bool), Ranges>> = Default::default());
+    let key = (r.clone(), unicode);
+    if let Some(out) = KNOWN.with_borrow(|k| k.get(&key).cloned()) {
+        return out;
+    }
+    let out = fold_all(r, unicode);
+    KNOWN.with_borrow_mut(|k| {
+        if k.len() >= 64 {
+            k.clear();
+        }
+        k.insert(key, out.clone());
+    });
+    out
+}
+fn fold_all(r: &Ranges, unicode: bool) -> Ranges {
     let class = |r: &Ranges| {
         let mut c = ClassUnicode::empty();
         for &(a, b) in r {

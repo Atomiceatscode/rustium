@@ -652,7 +652,41 @@ fn same_node(core: &Core, a: NodeId, b: NodeId) -> bool {
         && d.children(a).iter().zip(d.children(b)).all(|(&x, &y)| same_node(core, x, y))
 }
 
-fn compare_position(vm: &mut Vm, this: Value, args: Args) -> Res {
+pub(super) fn compare_position(vm: &mut Vm, this: Value, args: Args) -> Res {
+    // An attribute is inside of its element, before what else is there.
+    let (first, second) = (collection::attr_of(vm, this), collection::attr_of(vm, arg(args, 0)));
+    if first.is_some() || second.is_some() {
+        let bits = if vm.strict_eq(this, arg(args, 0)) {
+            0
+        } else {
+            let a = match &first {
+                Some(d) => d.owner.get(),
+                None => Some(node(vm, this)?),
+            };
+            let b = match &second {
+                Some(d) => d.owner.get(),
+                None => Some(node_arg(vm, args, 0)?),
+            };
+            let doc = &core(vm).doc;
+            match (a, b) {
+                (Some(a), Some(b)) if doc.root(a) == doc.root(b) => match (&first, &second) {
+                    (Some(x), Some(y)) if a == b => {
+                        let at = |d: &collection::AttrData| doc.element(a).and_then(|e| e.attrs.iter().position(|t| t.ns == d.name.ns && t.name == d.name.name));
+                        32 + if at(y) < at(x) { 2 } else { 4 }
+                    }
+                    (Some(_), None) if a == b || doc.contains(b, a) => 8 + 2,
+                    (None, Some(_)) if a == b || doc.contains(a, b) => 16 + 4,
+                    // What is in the element comes after its attributes.
+                    _ if a != b && doc.contains(a, b) => 4,
+                    _ if a != b && doc.contains(b, a) => 2,
+                    _ if doc.precedes(b, a) => 2,
+                    _ => 4,
+                },
+                _ => 1 + 32 + 4,
+            }
+        };
+        return Ok(Value::Num(bits as f64));
+    }
     let (a, b) = (node(vm, this)?, node_arg(vm, args, 0)?);
     let doc = &core(vm).doc;
     let bits = if a == b {
@@ -1346,10 +1380,20 @@ const ELEMENT: &[M] = &[
             Ok(Value::Undefined)
         },
     ),
-    M::Get("part", |vm, this, _| {
-        let n = element(vm, this)?;
-        Ok(token_list(vm, n, "part", 5))
-    }),
+    M::GetSet(
+        "part",
+        |vm, this, _| {
+            let n = element(vm, this)?;
+            Ok(token_list(vm, n, "part", 5))
+        },
+        |vm, this, args| {
+            let n = element(vm, this)?;
+            let s = text(vm, args, 0)?;
+            core(vm).set_attribute(n, "part", &s);
+            settle(vm);
+            Ok(Value::Undefined)
+        },
+    ),
     M::Get("attributes", |vm, this, _| {
         let n = element(vm, this)?;
         Ok(attributes(vm, n))

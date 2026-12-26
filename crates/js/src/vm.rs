@@ -751,7 +751,7 @@ impl Vm {
         }
         Trace { header, frames }
     }
-    pub(crate) fn format_trace(&mut self, t: &Trace) -> String {
+    pub fn format_trace(&mut self, t: &Trace) -> String {
         let mut out = t.header.to_string();
         for (code, pos, name) in &t.frames {
             let source = &code.unit.source;
@@ -906,9 +906,9 @@ impl Vm {
     /// Compiles a function. After that its syntax tree is of no more use.
     fn compile_function(&mut self, func: &Rc<Func>, unit: &Rc<Unit>) -> Result<Code, String> {
         if func.dropped.get() {
-            let body = parse_body(unit.source.text.clone(), &mut self.heap.atoms, func, unit.module.is_some());
+            let body = parse_body(unit.source.text.clone(), &mut self.heap.atoms, func, unit.module.is_some(), &unit.tree.bodies);
             let body = body.map_err(|e| e.message)?;
-            number_scopes(func, &body, &self.heap.atoms);
+            number_scopes(func, &body, &self.heap.atoms, &unit.tree.bodies);
             func.body.replace(body);
             func.dropped.set(false);
         }

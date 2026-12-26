@@ -275,6 +275,10 @@ pub struct Document {
     pub disturbed: bool,
     /// Elements that have had each id, in or out of the tree.
     ids: HashMap<String, Vec<NodeId>>,
+    /// The same for each class that some element has or had, in any order.
+    classes: HashMap<Box<str>, std::collections::HashSet<NodeId>>,
+    /// Elements that have had each value of `name`.
+    named: HashMap<String, Vec<NodeId>>,
     namespaces: Vec<String>,
     /// Some element has a shadow root.
     pub has_shadow: bool,
@@ -313,6 +317,15 @@ impl Default for Document {
     }
 }
 
+fn index_classes(all: &mut HashMap<Box<str>, std::collections::HashSet<NodeId>>, value: &str, n: NodeId) {
+    for c in value.split_ascii_whitespace() {
+        match all.get_mut(c) {
+            Some(l) => drop(l.insert(n)),
+            None => drop(all.insert(c.into(), [n].into())),
+        }
+    }
+}
+
 impl Document {
     pub const ROOT: NodeId = NodeId(0);
 
@@ -328,6 +341,8 @@ impl Document {
             watched: 0,
             disturbed: false,
             ids: HashMap::new(),
+            classes: HashMap::new(),
+            named: HashMap::new(),
             namespaces: Vec::new(),
             has_shadow: false,
             slots: RefCell::default(),
@@ -358,6 +373,12 @@ impl Document {
         if let NodeData::Element(e) = &data {
             if let Some(v) = e.attr("id") {
                 self.ids.entry(v.to_string()).or_default().push(id);
+            }
+            if let Some(v) = e.attr("name") {
+                self.named.entry(v.to_string()).or_default().push(id);
+            }
+            if let Some(v) = e.attr("class") {
+                index_classes(&mut self.classes, v, id);
             }
         }
         self.nodes.push(Node { parent: None, children: Vec::new(), data, place: Cell::new(0) });
@@ -422,6 +443,10 @@ impl Document {
         self.disturbed |= id.0 < self.watched;
         if name == "id" {
             self.ids.entry(value.to_string()).or_default().push(id);
+        } else if name == "name" {
+            self.named.entry(value.to_string()).or_default().push(id);
+        } else if name == "class" {
+            index_classes(&mut self.classes, value, id);
         }
         let NodeData::Element(e) = &mut self.nodes[id.0 as usize].data else { return };
         match e.attrs.iter_mut().find(|a| a.ns == Namespace::Null && a.name == name) {
@@ -462,6 +487,49 @@ impl Document {
         let mut list = self.ids.get(id)?.iter().copied().filter(|&n| self.attr(n, "id") == Some(id) && self.root(n) == root);
         let first = list.next()?;
         Some(list.fold(first, |a, b| if self.precedes(b, a) { b } else { a }))
+    }
+
+    /// The elements below `root` whose `id` or `name` is `text`, in the order
+    /// of the tree, and `None` if too many had it.
+    pub fn called(&self, root: NodeId, text: &str) -> Option<Vec<NodeId>> {
+        let (a, b) = (self.ids.get(text).map_or(&[][..], |l| l), self.named.get(text).map_or(&[][..], |l| l));
+        if a.len() + b.len() > 24 {
+            return None;
+        }
+        let mut list: Vec<NodeId> = Vec::new();
+        for &n in a.iter().chain(b) {
+            if !list.contains(&n) && (self.attr(n, "id") == Some(text) || self.attr(n, "name") == Some(text)) && self.root(n) == root {
+                let at = list.iter().position(|&o| self.precedes(n, o)).unwrap_or(list.len());
+                list.insert(at, n);
+            }
+        }
+        Some(list)
+    }
+
+    /// The elements below `root` that may have a class, in the order of the
+    /// tree, if there are so few that this is quicker than looking at all.
+    pub fn with_class(&self, root: NodeId, class: &str) -> Option<Vec<NodeId>> {
+        let Some(all) = self.classes.get(class) else { return Some(Vec::new()) };
+        if all.len() > 24.max(self.nodes.len() / 64) {
+            return None;
+        }
+        let has = |n: NodeId| self.attr(n, "class").is_some_and(|v| v.split_ascii_whitespace().any(|c| c == class));
+        let mut list: Vec<(Vec<usize>, NodeId)> = Vec::new();
+        for &n in all.iter().filter(|&&n| n != root && has(n)) {
+            let mut path = Vec::new();
+            let mut at = n;
+            while at != root {
+                let Some(p) = self.parent(at) else { break };
+                path.push(self.index(at));
+                at = p;
+            }
+            if at == root {
+                path.reverse();
+                list.push((path, n));
+            }
+        }
+        list.sort_unstable();
+        Some(list.into_iter().map(|l| l.1).collect())
     }
 
     pub fn node(&self, id: NodeId) -> &Node {

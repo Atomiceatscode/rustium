@@ -41,6 +41,8 @@ const CHILDREN: u8 = 16;
 
 /// All siblings, for `:nth-child(… of S)`.
 const SIBLINGS: u8 = 32;
+/// What is about other elements.
+const FAR: u8 = BELOW | AFTER | SIBLINGS;
 
 type HasList = Rc<[(Combinator, Selector)]>;
 
@@ -90,10 +92,78 @@ fn address(l: &HasList) -> usize {
     Rc::as_ptr(l) as *const u8 as usize
 }
 
+/// What an element must have for a selector to end at it. Any of these will do.
+#[derive(Clone, Default, Debug)]
+struct Ends {
+    ids: HashSet<String>,
+    classes: HashSet<String>,
+    attributes: HashSet<String>,
+    types: HashSet<String>,
+}
+impl Ends {
+    /// Finds them for the last part of a selector, if it is about something
+    /// that is easy to see.
+    fn of(simples: &[Simple]) -> Option<Ends> {
+        let lower = |s: &str| HashSet::from([s.to_ascii_lowercase()]);
+        let mut best = (0, Ends::default());
+        let mut found = |rank: u8, e: Ends| {
+            if rank > best.0 {
+                best = (rank, e);
+            }
+        };
+        for s in simples {
+            match s {
+                Simple::Id(i) => found(5, Ends { ids: lower(i), ..Default::default() }),
+                Simple::Class(c) => found(4, Ends { classes: lower(c), ..Default::default() }),
+                Simple::Attr { name, .. } => found(3, Ends { attributes: lower(name), ..Default::default() }),
+                Simple::Type(t) => found(1, Ends { types: lower(t), ..Default::default() }),
+                Simple::Is(l) | Simple::Where(l) => {
+                    let mut all = Ends::default();
+                    let known = l.iter().all(|s| s.compounds.first().and_then(|c| Ends::of(&c.0)).map(|e| all.extend(&e)).is_some());
+                    if known && !l.is_empty() {
+                        found(2, all);
+                    }
+                }
+                // These are about another element than the one that is styled.
+                Simple::Slotted(_) | Simple::Part(_) | Simple::Host(_) | Simple::HostContext(_) | Simple::Cue(_) | Simple::Transition(..) => return None,
+                _ => {}
+            }
+        }
+        (best.0 > 0).then_some(best.1)
+    }
+    fn extend(&mut self, o: &Ends) {
+        self.ids.extend(o.ids.iter().cloned());
+        self.classes.extend(o.classes.iter().cloned());
+        self.attributes.extend(o.attributes.iter().cloned());
+        self.types.extend(o.types.iter().cloned());
+    }
+    fn fits(&self, doc: &Document, n: NodeId) -> bool {
+        let Some(e) = doc.element(n) else { return false };
+        let has = |set: &HashSet<String>, s: &str| {
+            !set.is_empty() && if s.bytes().any(|b| b.is_ascii_uppercase()) { set.contains(&s.to_ascii_lowercase()) } else { set.contains(s) }
+        };
+        has(&self.types, &e.name)
+            || e.attrs.iter().any(|a| {
+                has(&self.attributes, &a.name)
+                    || a.name.eq_ignore_ascii_case("class") && !self.classes.is_empty() && a.value.split_ascii_whitespace().any(|c| has(&self.classes, c))
+                    || a.name.eq_ignore_ascii_case("id") && has(&self.ids, &a.value)
+            })
+    }
+}
+
+/// What depends on a feature.
+#[derive(Default)]
+struct Reach {
+    /// Everything there.
+    bits: u8,
+    /// Only what a selector can end at.
+    some: Vec<(u8, Rc<Ends>)>,
+}
+
 /// What the selectors of all rules ask for.
 #[derive(Default)]
 pub(crate) struct Features {
-    scopes: HashMap<Feature, u8>,
+    scopes: HashMap<Feature, Reach>,
     /// Which elements depend on the result of a `:has()`.
     has: HashMap<usize, u8>,
     /// Element names inside `:has()`.
@@ -106,20 +176,22 @@ pub(crate) struct Features {
 
 impl Features {
     pub fn add(&mut self, s: &Selector) {
-        self.selector(s, OWN);
+        let ends = s.compounds.first().and_then(|c| Ends::of(&c.0));
+        self.selector(s, OWN, ends.as_ref());
     }
 
     /// The selectors that a rule's scopes consist of.
     pub fn add_scope(&mut self, s: &crate::parser::Scope) {
-        s.roots.iter().flat_map(|r| r.iter()).chain(s.limits.iter()).for_each(|s| self.selector(s, OWN | BELOW));
+        s.roots.iter().flat_map(|r| r.iter()).chain(s.limits.iter()).for_each(|s| self.selector(s, OWN | BELOW, None));
     }
 
-    fn selector(&mut self, s: &Selector, base: u8) {
+    /// `ends` says what the whole selector that this is part of is about.
+    fn selector(&mut self, s: &Selector, base: u8, ends: Option<&Ends>) {
         let mut path = 0;
         for (i, (simples, comb)) in s.compounds.iter().enumerate() {
             let bits = if i == 0 { base } else { base & !OWN | path };
             for s in simples {
-                self.simple(s, bits);
+                self.simple(s, bits, ends);
             }
             // Anything can come between two neighbours.
             self.has_any |= base & HAS != 0 && *comb == Combinator::NextSibling;
@@ -130,7 +202,7 @@ impl Features {
         }
     }
 
-    fn simple(&mut self, s: &Simple, bits: u8) {
+    fn simple(&mut self, s: &Simple, bits: u8, ends: Option<&Ends>) {
         let lower = |s: &str| s.to_ascii_lowercase();
         let f = match s {
             Simple::Class(c) => Feature::Class(lower(c)),
@@ -156,25 +228,25 @@ impl Features {
             Simple::Not(l) | Simple::Is(l) | Simple::Where(l) | Simple::Slotted(l) | Simple::Cue(Some(l)) => {
                 // `:not()` is true for what lacks a feature.
                 self.has_any |= bits & HAS != 0 && matches!(s, Simple::Not(_));
-                return l.iter().for_each(|s| self.selector(s, bits));
+                return l.iter().for_each(|s| self.selector(s, bits, ends));
             }
             Simple::Host(l) => {
                 return l
                     .iter()
                     .flat_map(|l| l.iter())
-                    .for_each(|s| self.selector(s, bits | BELOW))
+                    .for_each(|s| self.selector(s, bits | BELOW, ends))
             }
-            Simple::HostContext(l) => return l.iter().for_each(|s| self.selector(s, bits | BELOW)),
+            Simple::HostContext(l) => return l.iter().for_each(|s| self.selector(s, bits | BELOW, ends)),
             Simple::Has(l) => {
                 *self.has.entry(address(l)).or_default() |= bits & !HAS;
                 self.has_any |= l.iter().any(|(c, _)| *c == Combinator::NextSibling);
-                return l.iter().for_each(|(_, s)| self.selector(s, HAS));
+                return l.iter().for_each(|(_, s)| self.selector(s, HAS, None));
             }
             Simple::Nth { of: Some(l), .. } => {
                 self.has_any |= bits & HAS != 0;
                 // What it is about can change the place of any sibling.
                 let bits = if bits & HAS != 0 { bits } else { bits | SIBLINGS };
-                return l.iter().for_each(|s| self.selector(s, bits));
+                return l.iter().for_each(|s| self.selector(s, bits, ends));
             }
             Simple::Universal
             | Simple::Space(_)
@@ -191,11 +263,32 @@ impl Features {
             Simple::Never | Simple::Moving(_) => return,
             _ => Feature::State,
         };
-        *self.scopes.entry(f).or_default() |= bits;
+        let reach = self.scopes.entry(f).or_default();
+        let far = bits & FAR;
+        let Some(ends) = ends.filter(|_| far != 0 && bits & HAS == 0) else {
+            reach.bits |= bits;
+            return;
+        };
+        reach.bits |= bits & OWN;
+        match reach.some.iter_mut().find(|s| s.0 == far) {
+            Some((_, e)) => Rc::make_mut(e).extend(ends),
+            None => reach.some.push((far, Rc::new(ends.clone()))),
+        }
     }
 
+    /// Everything that a feature could matter to.
     fn scope(&self, f: &Feature) -> u8 {
-        self.scopes.get(f).copied().unwrap_or(0)
+        self.scopes.get(f).map_or(0, |r| r.some.iter().fold(r.bits, |b, s| b | s.0))
+    }
+    /// Notes that a feature of an element has changed.
+    fn touch(&self, t: &mut Touched, n: NodeId, f: &Feature) {
+        let Some(r) = self.scopes.get(f) else { return };
+        t.add(n, r.bits);
+        for (bits, ends) in &r.some {
+            if !t.some.iter().any(|s| s.0 == n && s.1 == *bits && Rc::ptr_eq(&s.2, ends)) {
+                t.some.push((n, *bits, ends.clone()));
+            }
+        }
     }
 
     /// Whether adding or removing a node can change the result of a `:has()`.
@@ -232,6 +325,8 @@ impl Features {
 #[derive(Default)]
 pub struct Touched {
     marks: HashMap<NodeId, u8>,
+    /// Only some of what is there.
+    some: Vec<(NodeId, u8, Rc<Ends>)>,
     /// Where something changed that `:has()` can ask for.
     has: Vec<NodeId>,
     removed: Vec<NodeId>,
@@ -286,7 +381,7 @@ impl Stylist {
     }
 
     pub fn touch(&self, t: &mut Touched, n: NodeId, f: Feature) {
-        t.add(n, self.features().scope(&f));
+        self.features().touch(t, n, &f);
     }
 
     /// An attribute has another value.
@@ -311,12 +406,12 @@ impl Stylist {
                         .collect::<HashSet<_>>()
                 };
                 for w in words(a).symmetric_difference(&words(b)) {
-                    bits |= all.scope(&Feature::Class(w.clone()));
+                    all.touch(t, n, &Feature::Class(w.clone()));
                 }
             }
             "id" => {
                 for i in [a, b] {
-                    bits |= all.scope(&Feature::Id(i.to_ascii_lowercase()));
+                    all.touch(t, n, &Feature::Id(i.to_ascii_lowercase()));
                 }
             }
             "headingoffset" | "headingreset" => {
@@ -329,11 +424,15 @@ impl Stylist {
             }
             n if is_plain(n) => {}
             // The slot decides where an element is shown.
-            _ => bits |= OWN | BELOW | all.scope(&Feature::State) | all.scope(&Feature::Direction),
+            _ => {
+                bits |= OWN | BELOW;
+                all.touch(t, n, &Feature::State);
+                all.touch(t, n, &Feature::Direction);
+            }
         }
         // For `attr()`.
         bits |= OWN * (self.asks_attributes.get() || name != "class" && name != "id") as u8;
-        bits |= all.scope(&Feature::Attribute(name.clone()));
+        all.touch(t, n, &Feature::Attribute(name.clone()));
         t.add(n, bits);
         if doc.has_shadow && matches!(name.as_str(), "slot" | "name") {
             for p in [doc.parent(n), doc.shadow(doc.root(n)).map(|s| s.host)]
@@ -390,7 +489,10 @@ impl Stylist {
         if bits != 0 {
             let auto = |&n: &NodeId| doc.is_html(n, "bdi") || doc.attr(n, "dir").is_some_and(|d| d.eq_ignore_ascii_case("auto"));
             let around = std::iter::successors(Some(parent), |&n| doc.composed_parent(n));
-            around.filter(auto).for_each(|n| t.add(n, bits | OWN | BELOW));
+            around.filter(auto).for_each(|n| {
+                self.features().touch(t, n, &Feature::Direction);
+                t.add(n, OWN | BELOW);
+            });
         }
     }
 
@@ -435,7 +537,7 @@ impl Stylist {
             }
             if bits & SIBLINGS != 0 {
                 let all = doc.parent(n).map_or(&[][..], |p| doc.children(p));
-                all.iter().for_each(|&c| mark(c, true));
+                all.iter().for_each(|&c| mark(c, bits & BELOW != 0));
             }
             if bits & AFTER != 0 {
                 let all = doc.parent(n).map_or(&[][..], |p| doc.children(p));
@@ -448,6 +550,28 @@ impl Stylist {
         };
         touched.marks.iter().for_each(|(&n, &bits)| spread(n, bits));
         moved.iter().for_each(|&n| spread(n, OWN));
+        for (n, bits, ends) in &touched.some {
+            let all = doc.parent(*n).map_or(&[][..], |p| doc.children(p));
+            let near = if bits & SIBLINGS != 0 {
+                all
+            } else if bits & AFTER != 0 {
+                &all[all.iter().position(|x| x == n).map_or(all.len(), |i| i + 1)..]
+            } else {
+                &[]
+            };
+            let inside = |n: NodeId, spread: &mut dyn FnMut(NodeId, u8)| {
+                if bits & BELOW != 0 && !touched.marks.get(&n).is_some_and(|b| b & BELOW != 0) {
+                    doc.flat_descendants(n).into_iter().filter(|&d| d != n && ends.fits(doc, d)).for_each(|d| spread(d, OWN));
+                }
+            };
+            for &s in near {
+                if ends.fits(doc, s) {
+                    spread(s, OWN);
+                }
+                inside(s, &mut spread);
+            }
+            inside(*n, &mut spread);
+        }
         if !touched.has.is_empty() {
             let mut around = HashSet::new();
             for &n in &touched.has {
@@ -619,13 +743,15 @@ mod tests {
         :not(.a):has(+ [t]) { max-height: 7px } [t='1'] .a { left: 1px } [t] { --v: 2px }
         .b::before { content: 'x'; width: var(--v) } #i .c::after { content: attr(t) }
         .a .b:is(.c, b, #i) { top: 4px } :is(.a, #j) p { bottom: 6px } #j { display: none }
-        .c { display: list-item; font-size: 2em } b { width: 3em } :nth-child(2 of .a) { right: 2px }";
+        .c { display: list-item; font-size: 2em } b { width: 3em } :nth-child(2 of .a) { right: 2px }
+        .a:not(.b .c) p { top: 7px } :is(.b, #i) ~ :is(.c, b) { bottom: 8px } [t] :where(#j, p.a) > * { left: 9px }
+        :nth-child(1 of .c) .b { right: 5px } .b ~ p > :is(b.a, .c *) { max-width: 3px } .a .b, .c .b .a { --v: 4px }";
 
     /// Changes documents at random. Partial styling has to give the same as
     /// styling everything.
     #[test]
     fn is_like_styling_everything() {
-        for seed in 1..60u64 {
+        for seed in 1..200u64 {
             let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
             let mut any = |n: usize| {
                 x ^= x << 13;

@@ -829,7 +829,7 @@ impl<'a> Layouter<'a> {
                 let across = if down == s.turn.swap { s.overflow_y } else { s.overflow_x };
                 let kept = stable && matches!(across, Overflow::Auto | Overflow::Scroll | Overflow::Hidden);
                 let mut sides = [false, on[0] || kept && !down, on[1] || kept && down, false];
-                if rtl {
+                if rtl && !down {
                     sides.swap(LEFT, RIGHT);
                 }
                 if kept && both {

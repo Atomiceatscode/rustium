@@ -1036,8 +1036,19 @@ pub(super) fn new_surface(vm: &mut Vm, n: Option<NodeId>, size: (u32, u32), opaq
     o
 }
 
+/// What a context has drawn.
+pub(super) fn picture_of(vm: &mut Vm, context: Value) -> Option<Bitmap> {
+    surface(vm, context).ok().map(|s| s.picture())
+}
+
 pub(super) fn natives(vm: &mut Vm, o: ObjId) {
     const NATIVES: &[M] = &[
+        // An image of the page, for scripts that draw for it.
+        M::Fn("pageImage", 1, |vm, _, args| {
+            let url = text(vm, args, 0)?;
+            let Some(b) = core(vm).res.images.get(&url).cloned() else { return Ok(Value::Null) };
+            Ok(new_bitmap(vm, (*b).clone(), true))
+        }),
         // `context2d(canvas, opaque)`, or `context2d(null, opaque, w, h)`.
         M::Fn("context2d", 2, |vm, _, args| {
             let opaque = vm.truthy(arg(args, 1));
@@ -1105,7 +1116,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             Ok(Value::Obj(vm.new_array(m.iter().map(|&v| Value::Num(v as f64)).collect())))
         }),
         // Without an argument, the filter as it was written.
-        M::Fn("canvasFilter", 2, |vm, _, args| {
+        M::Fn("canvasFilter", 1, |vm, _, args| {
             let s = surface(vm, arg(args, 0))?;
             if !matches!(arg(args, 1), Value::Undefined) {
                 let t = text(vm, args, 1)?;

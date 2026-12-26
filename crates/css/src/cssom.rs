@@ -75,7 +75,6 @@ pub fn computed_names() -> &'static [&'static str] {
 const KEPT: &[&str] = &[
     "border-spacing", "mask-position",
     "offset", "marker",
-    "timeline-trigger",
 ];
 
 /// The property that another name stands for.
@@ -203,7 +202,7 @@ pub(crate) fn plausible(name: &str, value: &[Token]) -> bool {
             let times = commas(value).iter().any(|t| words_of(t).iter().filter(|w| is_time(w)).count() > 2);
             parts.len() > 1 && !times && !commas(value).iter().any(|t| trim(t).is_empty()) && parts.iter().all(|(n, v)| {
                 let t = crate::tokenizer::tokenize(v);
-                n.contains("range") || n.contains("timeline") || *n == name || plausible(n, &t)
+                n.contains("range") || n.contains("timeline") || n.contains("trigger") || *n == name || plausible(n, &t)
             })
         }
         "column-count" | "column-width" | "column-height" => match value {
@@ -612,7 +611,7 @@ impl Block {
         match parts {
             Some(p) if p.iter().all(|d| d.important == p[0].important) => {
                 let values: Vec<&str> = p.iter().map(|d| d.value.as_str()).collect();
-                compose(name, &i.longhands, &values)
+                put_together(name, &i.longhands, &values, true)
             }
             _ => String::new(),
         }
@@ -981,26 +980,37 @@ pub fn expand(name: &str, value: &[Token]) -> Vec<(&'static str, String)> {
             };
             i.longhands.iter().map(|l| (*l, pick(l))).collect()
         }
-        "animation-range" => layers(i, value, |w| {
-            // Each end is `normal`, a length, or the name of a range with a length.
-            let mut ends: Vec<(String, bool)> = Vec::new();
-            for t in w {
-                let v = serialize("animation-range-start", t);
-                let named = !matches!(ident(t).as_str(), "" | "normal");
-                match ends.last_mut() {
-                    Some((last, open)) if *open && !named && v != "normal" => {
-                        *last += &format!(" {v}");
-                        *open = false;
-                    }
-                    _ => ends.push((v, named)),
+        "animation-range" | "timeline-trigger-activation-range" => layers(i, value, |w| {
+            let [start, end] = range_row(w, "normal");
+            vec![Some(start), Some(end)]
+        }),
+        "timeline-trigger-active-range" => layers(i, value, |w| {
+            let [start, end] = range_row(w, "auto");
+            vec![Some(start), Some(end)]
+        }),
+        // The name, the timeline, and the ranges with a slash between them.
+        "timeline-trigger" => layers(i, value, |w| {
+            let slash = w.iter().position(|t| matches!(t, [Token::Delim('/')]));
+            let (mut front, back) = (&w[..slash.unwrap_or(w.len())], slash.map(|at| &w[at + 1..]).unwrap_or_default());
+            let mut name = None;
+            if let [t @ [Token::Ident(k)], rest @ ..] = front {
+                if k.starts_with("--") || ident(t) == "none" {
+                    (name, front) = (Some(serialize("timeline-trigger-name", t)), rest);
                 }
             }
-            let mut ends = ends.into_iter().map(|e| e.0);
-            let start = ends.next().unwrap_or("normal".into());
-            let own = start.split(' ').next().filter(|k| k.starts_with(|c: char| c.is_ascii_alphabetic()) && !k.contains('(')).unwrap_or("normal");
-            let end = ends.next().unwrap_or(own.to_string());
-            let short = |v: &str, usual: &str| v.strip_suffix(usual).filter(|k| !k.is_empty()).unwrap_or(v).to_string();
-            vec![Some(short(&start, " 0%")), Some(short(&end, " 100%"))]
+            let mut source = None;
+            if let [t, rest @ ..] = front {
+                let is = matches!(t, [Token::Ident(k)] if k.starts_with("--")) || matches!(ident(t).as_str(), "none" | "auto")
+                    || matches!(t, [Token::Function(f), ..] if f.eq_ignore_ascii_case("view") || f.eq_ignore_ascii_case("scroll"));
+                if is {
+                    (source, front) = (Some(serialize("timeline-trigger-source", t)), rest);
+                }
+            }
+            let mut out = vec![name, source];
+            for (w, usual) in [(front, "normal"), (back, "auto")] {
+                out.extend(if w.is_empty() { [None, None] } else { range_row(w, usual).map(Some) });
+            }
+            out
         }),
         "mask" => {
             let layers: Option<Vec<_>> = commas(value).into_iter().map(mask_layer).collect();
@@ -1106,6 +1116,41 @@ fn flex(i: &'static Info, grow: &str, shrink: &str, basis: &str) -> Vec<(&'stati
 }
 
 /// The longhands of one animation in the shorthand, if it is a valid one.
+/// The two ends of a range of a timeline. Without a second one it is the end
+/// of the part that the first one names.
+fn range_row(w: &[&[Token]], usual: &str) -> [String; 2] {
+    // Each end is a word, a length, or the name of a range with a length.
+    let mut ends: Vec<(String, bool)> = Vec::new();
+    for t in w {
+        let v = serialize("animation-range-start", t);
+        let word = matches!(v.as_str(), "normal" | "auto");
+        let named = !word && ident(t) != "";
+        match ends.last_mut() {
+            Some((last, open)) if *open && !named && !word => {
+                *last += &format!(" {v}");
+                *open = false;
+            }
+            _ => ends.push((v, named)),
+        }
+    }
+    let mut ends = ends.into_iter().map(|e| e.0);
+    let start = ends.next().unwrap_or(usual.into());
+    let end = ends.next().unwrap_or(range_name(&start).unwrap_or(usual).to_string());
+    let short = |v: &str, usual: &str| v.strip_suffix(usual).filter(|k| !k.is_empty()).unwrap_or(v).to_string();
+    [short(&start, " 0%"), short(&end, " 100%")]
+}
+/// The part of a timeline that an edge names.
+fn range_name(s: &str) -> Option<&str> {
+    let k = s.split(' ').next()?;
+    (k.starts_with(|c: char| c.is_ascii_alphabetic()) && !k.contains('(') && !matches!(k, "normal" | "auto")).then_some(k)
+}
+/// The text for both ends of a range.
+fn range_text(a: &str, b: &str, usual: &str) -> String {
+    let of = |s: &str| if s == "initial" { usual.to_string() } else { s.to_string() };
+    let (a, b) = (of(a), of(b));
+    if b == range_name(&a).unwrap_or(usual) || usual == "normal" && range_name(&a).is_none() && b == "100%" { a } else { format!("{a} {b}") }
+}
+
 fn animation_row(w: &[&[Token]]) -> Option<Vec<Option<String>>> {
     let mut out: Vec<Option<String>> = vec![None; 8];
     for t in w {
@@ -1118,7 +1163,7 @@ fn animation_row(w: &[&[Token]]) -> Option<Vec<Option<String>>> {
             3
         } else if matches!(id.as_str(), "normal" | "reverse" | "alternate" | "alternate-reverse") {
             4
-        } else if matches!(id.as_str(), "forwards" | "backwards" | "both") {
+        } else if matches!(id.as_str(), "forwards" | "backwards" | "both" | "none") {
             5
         } else if matches!(id.as_str(), "running" | "paused") {
             6
@@ -1146,16 +1191,21 @@ fn layers(
     f: impl Fn(&[&[Token]]) -> Vec<Option<String>>,
 ) -> Vec<(&'static str, String)> {
     let rows: Vec<Vec<Option<String>>> = commas(value).into_iter().map(|l| f(&words(l))).collect();
+    let initial = |l: &str| info(l).map_or("", |i| i.initial.split(", ").next().unwrap_or("")).to_string();
     i.longhands
         .iter()
         .enumerate()
         .map(|(k, l)| {
             let column: Vec<Option<&String>> = rows.iter().map(|r| r.get(k).and_then(|v| v.as_ref())).collect();
-            if column.iter().all(|v| v.is_none()) {
+            let explicit = i.name == "animation" || i.name == "timeline-trigger";
+            if column.iter().all(|v| v.is_none()) && !explicit {
                 return (*l, "initial".to_string());
             }
-            let first = |s: &str| s.split(", ").next().unwrap_or("").to_string();
-            let initial = info(l).map_or(String::new(), |i| first(i.initial));
+            let initial = if *l == "animation-duration" { "auto".to_string() } else { initial(l) };
+            // The shorthand only resets these.
+            if i.name == "animation" && matches!(*l, "animation-timeline" | "animation-range-start" | "animation-range-end") {
+                return (*l, initial);
+            }
             (*l, column.into_iter().map(|v| v.cloned().unwrap_or(initial.clone())).collect::<Vec<_>>().join(", "))
         })
         .collect()
@@ -1444,6 +1494,9 @@ fn expand_font(i: &'static Info, value: &[Token], w: &[&[Token]]) -> Vec<(&'stat
 /// The value of a shorthand from those of its longhands, or nothing if it
 /// cannot express them.
 pub fn compose(name: &str, longhands: &[&str], v: &[&str]) -> String {
+    put_together(name, longhands, v, false)
+}
+fn put_together(name: &str, longhands: &[&str], v: &[&str], declared: bool) -> String {
     let wide = |s: &str| matches!(s, "inherit" | "unset" | "revert" | "revert-layer" | "revert-rule");
     if v.iter().any(|x| wide(x) || x.is_empty()) {
         return if v.iter().all(|x| *x == v[0]) { v[0].to_string() } else { String::new() };
@@ -1533,10 +1586,13 @@ pub fn compose(name: &str, longhands: &[&str], v: &[&str]) -> String {
                 columns.truncate(8);
             }
             let count = columns.iter().map(Vec::len).max().unwrap_or(1);
+            // What a rule says has all parts, and what comes out of the
+            // cascade only those that matter.
+            let whole = name == "animation" && declared;
             let rows = (0..count).map(|k| {
                 let row = columns.iter().zip(longhands).filter_map(|(c, l)| {
                     let x = c[k % c.len()];
-                    let skip = x == "initial" || info(l).is_some_and(|i| i.initial == x);
+                    let skip = !whole && (x == "initial" || info(l).is_some_and(|i| i.initial == x));
                     (!skip).then_some(x)
                 });
                 let row = row.collect::<Vec<_>>().join(" ");
@@ -1607,16 +1663,31 @@ pub fn compose(name: &str, longhands: &[&str], v: &[&str]) -> String {
             };
             (0..count).map(row).collect::<Vec<_>>().join(", ")
         }
-        "animation-range" => {
+        "animation-range" | "timeline-trigger-activation-range" | "timeline-trigger-active-range" => {
             let (a, b) = (split_top(v[0]), split_top(v[1]));
             let count = a.len().max(b.len());
-            let one = |k: usize| {
-                let of = |s: &str| if s == "initial" { "normal".to_string() } else { s.to_string() };
-                let (a, b) = (of(a[k % a.len()]), of(b[k % b.len()]));
-                let own = a.split(' ').next().filter(|k| k.starts_with(|c: char| c.is_ascii_alphabetic()) && !k.contains('(')).unwrap_or("normal");
-                if b == own || own == "normal" && b == "100%" { a } else { format!("{a} {b}") }
+            let usual = if name == "timeline-trigger-active-range" { "auto" } else { "normal" };
+            (0..count).map(|k| range_text(a[k % a.len()], b[k % b.len()], usual)).collect::<Vec<_>>().join(", ")
+        }
+        "timeline-trigger" => {
+            let columns: Vec<Vec<&str>> = v.iter().map(|x| split_top(x)).collect();
+            let count = columns[0].len();
+            if columns.iter().any(|c| c.len() != count && *c != ["initial"]) {
+                return String::new();
+            }
+            let row = |k: usize| {
+                let of = |i: usize| columns[i][k % columns[i].len()];
+                let word = |i: usize, usual: &str| Some(of(i).to_string()).filter(|x| x != "initial" && x != usual);
+                let (name, mut source) = (word(0, "none"), word(1, "auto"));
+                let range = Some(range_text(of(2), of(3), "normal")).filter(|x| x != "normal");
+                let active = Some(range_text(of(4), of(5), "auto")).filter(|x| x != "auto").map(|x| format!("/ {x}"));
+                if source.is_none() && (range.is_some() || active.is_some()) {
+                    source = Some("auto".into());
+                }
+                let s = [name, source, range, active].into_iter().flatten().collect::<Vec<_>>().join(" ");
+                if s.is_empty() { "none".into() } else { s }
             };
-            (0..count).map(one).collect::<Vec<_>>().join(", ")
+            (0..count).map(row).collect::<Vec<_>>().join(", ")
         }
         "white-space" => {
             let nowrap = v[1] == "nowrap";
@@ -1874,6 +1945,39 @@ thread_local! {
 }
 /// The text of a value in its canonical form.
 pub fn serialize(name: &str, value: &[Token]) -> String {
+    // What a container is asked about has an order.
+    if name == "container-type" && value.len() > 1 {
+        let place = |s: &&str| ["size", "inline-size", "scroll-state", "anchored"].iter().position(|k| k == s);
+        let all = value.iter().filter_map(|t| if let Token::Ident(k) = t { Some(k.to_ascii_lowercase()) } else { None }).collect::<Vec<_>>();
+        let mut all: Vec<&str> = all.iter().map(|s| s.as_str()).collect();
+        all.sort_by_key(place);
+        return all.join(" ");
+    }
+    let is_paint = |t: &Token| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("paint"));
+    if value.iter().any(is_paint) && (name.contains("image") || name == "shape-outside" || name == "content" || name == "cursor") {
+        let mut tidy: Vec<Token> = Vec::with_capacity(value.len() + 1);
+        let mut open: Vec<&Token> = Vec::new();
+        for t in trim(value) {
+            if *t == Token::Whitespace && tidy.last().is_some_and(is_paint) {
+                continue;
+            }
+            if open.last().is_some_and(|o| o.closer().as_ref() == Some(t)) {
+                if open.pop().is_some_and(is_paint) {
+                    while tidy.last() == Some(&Token::Whitespace) {
+                        tidy.pop();
+                    }
+                }
+            } else if t.closer().is_some() {
+                open.push(t);
+            }
+            tidy.push(t.clone());
+        }
+        // One that the end of the text closes.
+        while let Some(t) = open.pop() {
+            tidy.extend(t.closer());
+        }
+        return text(&tidy, false, !has_names(name), false);
+    }
     if name.starts_with("grid-") && !is_wide(value) && !crate::substitute::is_pending(value) {
         if let Some(v) = crate::grid::specified(name, trim(value)) {
             return v;
@@ -2141,7 +2245,31 @@ pub(crate) fn image(i: &Image, current: Color) -> String {
         Image::None => "none".into(),
         Image::Url(u) => format!("url({})", quoted(u)),
         Image::Gradient(g) => g.text(current),
+        Image::Paint(p) => {
+            let l = p.arguments.iter().map(|a| format!(", {}", token_text(a))).collect::<String>();
+            format!("paint({}{l})", escape(&p.name))
+        }
     }
+}
+/// The value of a property for a script that draws: its text, and for one
+/// with a type the kind of the values in it and these.
+pub fn for_painter(s: &ComputedStyle, name: &str) -> (String, Option<(&'static str, Vec<String>)>) {
+    if !name.starts_with("--") {
+        return (computed(s, name, None, &|| "none".into()), None);
+    }
+    match s.text.vars.get(name) {
+        Some(v) => (custom_value(v), s.text.registry.items(name, v)),
+        None => (String::new(), None),
+    }
+}
+/// An argument of `paint()` read by the syntax that the script wants.
+pub fn painter_argument(syntax: &str, value: &str) -> Option<(&'static str, Vec<String>)> {
+    let t = crate::register::typed(syntax, &tokenize(value), Default::default())?;
+    Some(crate::register::kind_of(syntax, &t).unwrap_or(("any", vec![token_text(&t)])))
+}
+/// Whether something is a syntax for the values of a property.
+pub fn is_syntax(s: &str) -> bool {
+    crate::register::is_syntax(s)
 }
 fn counters(l: &[(std::rc::Rc<str>, i32)]) -> String {
     if l.is_empty() {
@@ -2207,6 +2335,12 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
     };
     let v: String = match physical.as_str() {
         "color" => color(current),
+        "timeline-trigger" if s.raw("timeline-trigger-name").is_none_or(|v| matches!(&v[..], [t] if t.is_ident("none"))) => return String::new(),
+        // Only animations by time have to say how long they take.
+        "animation-duration" if s.raw("animation-timeline").is_none_or(|v| matches!(&v[..], [t] if t.is_ident("auto"))) && s.raw(name).is_some_and(|v| v.iter().any(|t| t.is_ident("auto"))) => {
+            let all: Vec<Token> = s.raw(name).into_iter().flat_map(|v| v.iter()).map(|t| if t.is_ident("auto") { Token::Dimension(0.0, "s".into()) } else { t.clone() }).collect();
+            serialize(name, &all)
+        }
         "scroll-marker-group" if s.raw(name).is_some_and(|v| v.len() == 1 && (v[0].is_ident("before") || v[0].is_ident("after"))) => {
             format!("{} links", if s.raw(name).is_some_and(|v| v[0].is_ident("before")) { "before" } else { "after" })
         }

@@ -42,6 +42,7 @@ fn quick_paths() {
         ("function f(o) { return o.a } class A { get a() { return 1 } } var o = new A, r = []; for (var i = 0; i < 4; i++) { if (i == 2) Object.defineProperty(o, 'a', { value: 5 }); r.push(f(o)) } var out = r.join()", "1,1,5,5"),
         ("var t = new Uint8Array(2); t[0] = 300; t[5] = 1; t[1] = -1; var out = [t[0], t[1], t[5], t.length].join()", "44,255,,2"),
         ("var s = 'aé€', out = ''; for (var i = 0; i <= s.length; i++) out += s[i] + s.charCodeAt(i) + ' '", "a97 é233 €8364 NaN "),
+        ("var out = 1, f = (r = (async e => (await g(e)).x)) => {}, g = (a, r = async e => await a) => r", "1"),
         ("var a = []; a[0] = 1; a[3] = 2; Array.prototype[1] = 'p'; var out = a.join() + a.length; delete Array.prototype[1]", "1,p,,24"),
     ] {
         assert_eq!(run(source), want, "{source}");

@@ -30,7 +30,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let url = text(vm, args, 0)?;
             let p = vm.new_promise();
             vm.keep(Value::Obj(p));
-            crate::script::import(vm, None, url.as_str().into(), "".into(), p);
+            crate::script::load_import(vm, url.as_str().into(), "".into(), p);
             Ok(Value::Obj(p))
         }),
     ];

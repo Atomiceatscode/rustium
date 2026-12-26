@@ -130,6 +130,8 @@ impl EventData {
 #[derive(Clone, Copy)]
 enum F {
     Num,
+    /// A number that has to be finite.
+    Real,
     Text,
     Flag,
     /// Anything, by default `null`.
@@ -139,6 +141,9 @@ enum F {
     /// A node that has to be adjusted for shadow trees.
     Related,
     List,
+    /// The pseudo-element it happened to, which scripts can't set. Inside it
+    /// is a list of the element and the name of the pseudo-element.
+    Part,
 }
 
 /// The members that each class adds to those of its parent.
@@ -146,7 +151,7 @@ fn own_fields(class: u32) -> &'static [(&'static str, F)] {
     use F::*;
     match class {
         c::CUSTOM_EVENT => &[("detail", Any)],
-        c::UI_EVENT => &[("view", Any), ("detail", Num), ("sourceCapabilities", Any), ("which", Num)],
+        c::UI_EVENT => &[("view", Any), ("detail", Num), ("sourceCapabilities", Any), ("which", Num), ("pseudoTarget", Part)],
         c::MOUSE_EVENT => &[
             ("screenX", Num), ("screenY", Num), ("clientX", Num), ("clientY", Num), ("ctrlKey", Flag),
             ("shiftKey", Flag), ("altKey", Flag), ("metaKey", Flag), ("button", Num), ("buttons", Num),
@@ -184,8 +189,8 @@ fn own_fields(class: u32) -> &'static [(&'static str, F)] {
         c::SUBMIT_EVENT => &[("submitter", Any)],
         c::FORM_DATA_EVENT => &[("formData", Undef)],
         c::TOGGLE_EVENT => &[("oldState", Text), ("newState", Text), ("source", Any)],
-        c::ANIMATION_EVENT => &[("animationName", Text), ("elapsedTime", Num), ("pseudoElement", Text)],
-        c::TRANSITION_EVENT => &[("propertyName", Text), ("elapsedTime", Num), ("pseudoElement", Text)],
+        c::ANIMATION_EVENT => &[("animationName", Text), ("elapsedTime", Real), ("pseudoElement", Text), ("pseudoTarget", Part), ("animation", Any)],
+        c::TRANSITION_EVENT => &[("propertyName", Text), ("elapsedTime", Real), ("pseudoElement", Text), ("pseudoTarget", Part), ("animation", Any)],
         c::CLIPBOARD_EVENT => &[("clipboardData", Any)],
         c::MEDIA_QUERY_LIST_EVENT => &[("media", Text), ("matches", Flag)],
         c::SECURITY_POLICY_EVENT => &[("blockedURI", Text), ("violatedDirective", Text), ("effectiveDirective", Text)],
@@ -212,12 +217,12 @@ fn default_of(vm: &mut Vm, name: &str, f: F) -> Value {
     match f {
         F::Num if matches!(name, "width" | "height") => Value::Num(1.0),
         F::Num if name == "altitudeAngle" => Value::Num(std::f64::consts::FRAC_PI_2),
-        F::Num => Value::Num(0.0),
+        F::Num | F::Real => Value::Num(0.0),
         F::Text => vm.new_str(""),
         F::Flag => Value::Bool(false),
         F::Undef => Value::Undefined,
         F::List => Value::Obj(vm.new_array(Vec::new())),
-        F::Any | F::Related => Value::Null,
+        F::Any | F::Related | F::Part => Value::Null,
     }
 }
 
@@ -269,12 +274,22 @@ pub(super) fn construct(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     d.composed.set(flag(vm, init, "composed")?);
     for k in lineage(class) {
         for (name, f) in own_fields(k) {
-            let v = member(vm, init, name)?;
+            let v = if let F::Part = f { Value::Undefined } else { member(vm, init, name)? };
             let v = match f {
                 _ if v.is_undefined() => default_of(vm, name, *f),
                 F::Num => {
                     let n = vm.to_number(v)?;
                     Value::Num(if n.is_finite() { n } else { 0.0 })
+                }
+                F::Real => {
+                    let n = vm.to_number(v)?;
+                    if !n.is_finite() {
+                        let (what, class) = (call_context(vm), c::CLASSES[class as usize].0);
+                        return Err(vm.type_error(format!(
+                            "{what}: Failed to read the '{name}' property from '{class}Init': The provided double value is non-finite."
+                        )));
+                    }
+                    Value::Num(n)
                 }
                 F::Text => Value::Str(vm.to_string(v)?),
                 F::Flag => Value::Bool(vm.truthy(v)),

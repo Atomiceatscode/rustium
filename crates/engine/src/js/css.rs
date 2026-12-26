@@ -201,9 +201,20 @@ fn value(vm: &mut Vm, s: &Style, name: &str) -> String {
 }
 
 /// The custom properties of a computed style that have a value.
-fn custom_names(vm: &mut Vm, s: &Style) -> Vec<Rc<str>> {
-    let Of::Computed(n, p) = &s.0 else { return Vec::new() };
-    style_of(super::frames::fitted(vm), *n, *p).map_or(Vec::new(), |s| s.text.vars.names())
+fn custom_names(vm: &mut Vm, s: &Style) -> Rc<Vec<Rc<str>>> {
+    // Scripts go through them one by one.
+    type Last = (Rc<rustium_css::Vars>, Rc<Vec<Rc<str>>>);
+    thread_local!(static LAST: std::cell::RefCell<Option<Last>> = const { std::cell::RefCell::new(None) });
+    let Of::Computed(n, p) = &s.0 else { return Rc::default() };
+    let Some(s) = style_of(super::frames::fitted(vm), *n, *p) else { return Rc::default() };
+    LAST.with_borrow_mut(|last| match last {
+        Some((of, names)) if Rc::ptr_eq(of, &s.text.vars) => names.clone(),
+        _ => {
+            let names = Rc::new(s.text.vars.names());
+            *last = Some((s.text.vars.clone(), names.clone()));
+            names
+        }
+    })
 }
 fn computed_name(vm: &mut Vm, s: &Style, i: usize) -> Option<String> {
     let usual = cssom::computed_names();
@@ -257,6 +268,8 @@ pub(crate) fn style_of(core: &mut Core, n: NodeId, pseudo: Option<PseudoElement>
     let units = rustium_layout::PageUnits::new(&mut fonts);
     let cx = core.match_context();
     let s = core.stylist.as_ref()?.style_element(&core.doc, n, pseudo, &parent, root, &cx, &units, None);
+    // Whoever asks again after a font has come wants to know better.
+    core.font_units_told.set(core.font_units_told.get() | units.used.get());
     Some(Rc::new(s))
 }
 

@@ -1,0 +1,144 @@
+# Names of time zones in English: standard time | summer time | zones, with the place where it is not the last part of the zone.
+Greenwich Mean Time||Africa/Abidjan,Africa/Accra,Africa/Bamako,Africa/Banjul,Africa/Bissau,Africa/Conakry,Africa/Dakar,Africa/Freetown,Africa/Lome,Africa/Monrovia,Africa/Nouakchott,Africa/Ouagadougou,Africa/Sao_Tome,America/Danmarkshavn,Antarctica/Troll,Atlantic/Reykjavik,Atlantic/St_Helena
+East Africa Time||Africa/Addis_Ababa=Ethiopia,Africa/Asmera=Eritrea,Africa/Dar_es_Salaam=Tanzania,Africa/Djibouti,Africa/Kampala=Uganda,Africa/Mogadishu=Somalia,Africa/Nairobi=Kenya,Indian/Antananarivo=Madagascar,Indian/Comoro=Comoros,Indian/Mayotte
+Central European Standard Time|Central European Summer Time|Africa/Algiers=Algeria,Africa/Ceuta,Africa/Tunis=Tunisia,Arctic/Longyearbyen=Svalbard & Jan Mayen,Europe/Amsterdam=Netherlands,Europe/Andorra,Europe/Belgrade=Serbia,Europe/Berlin=Germany,Europe/Bratislava=Slovakia,Europe/Brussels=Belgium,Europe/Budapest=Hungary,Europe/Busingen,Europe/Copenhagen=Denmark,Europe/Gibraltar,Europe/Ljubljana=Slovenia,Europe/Luxembourg,Europe/Madrid=Spain,Europe/Malta,Europe/Monaco,Europe/Oslo=Norway,Europe/Paris=France,Europe/Podgorica=Montenegro,Europe/Prague=Czechia,Europe/Rome=Italy,Europe/San_Marino,Europe/Sarajevo=Bosnia & Herzegovina,Europe/Skopje=North Macedonia,Europe/Stockholm=Sweden,Europe/Tirane=Albania,Europe/Vaduz=Liechtenstein,Europe/Vatican=Vatican City,Europe/Vienna=Austria,Europe/Warsaw=Poland,Europe/Zagreb=Croatia,Europe/Zurich=Switzerland
+West Africa Time||Africa/Bangui=Central African Republic,Africa/Brazzaville=Congo - Brazzaville,Africa/Douala=Cameroon,Africa/Kinshasa,Africa/Lagos=Nigeria,Africa/Libreville=Gabon,Africa/Luanda=Angola,Africa/Malabo=Equatorial Guinea,Africa/Ndjamena=Chad,Africa/Niamey=Niger,Africa/Porto-Novo=Benin
+Central Africa Time||Africa/Blantyre=Malawi,Africa/Bujumbura=Burundi,Africa/Gaborone=Botswana,Africa/Harare=Zimbabwe,Africa/Juba=South Sudan,Africa/Khartoum=Sudan,Africa/Kigali=Rwanda,Africa/Lubumbashi,Africa/Lusaka=Zambia,Africa/Maputo=Mozambique,Africa/Windhoek=Namibia
+Eastern European Standard Time|Eastern European Summer Time|Africa/Cairo=Egypt,Africa/Tripoli=Libya,Asia/Beirut=Lebanon,Asia/Famagusta,Asia/Gaza,Asia/Hebron,Asia/Nicosia,Europe/Athens=Greece,Europe/Bucharest=Romania,Europe/Chisinau=Moldova,Europe/Helsinki=Finland,Europe/Kaliningrad,Europe/Kiev=Ukraine,Europe/Mariehamn=Åland Islands,Europe/Riga=Latvia,Europe/Sofia=Bulgaria,Europe/Tallinn=Estonia,Europe/Vilnius=Lithuania
+||Africa/Casablanca=Morocco,Africa/El_Aaiun=Western Sahara,Antarctica/Palmer,Asia/Amman=Jordan,Asia/Damascus=Syria,Asia/Urumqi,Europe/Guernsey,Europe/Isle_of_Man,Europe/Jersey,Pacific/Bougainville
+South Africa Standard Time||Africa/Johannesburg=South Africa,Africa/Maseru=Lesotho,Africa/Mbabane=Eswatini
+Hawaii-Aleutian Standard Time|Hawaii-Aleutian Daylight Time|America/Adak,Pacific/Honolulu
+Alaska Standard Time|Alaska Daylight Time|America/Anchorage,America/Juneau,America/Metlakatla,America/Nome,America/Sitka,America/Yakutat
+Atlantic Standard Time|Atlantic Daylight Time|America/Anguilla,America/Antigua=Antigua & Barbuda,America/Aruba,America/Barbados,America/Blanc-Sablon,America/Curacao=Curaçao,America/Dominica,America/Glace_Bay,America/Goose_Bay,America/Grenada,America/Guadeloupe,America/Halifax,America/Kralendijk=Caribbean Netherlands,America/Lower_Princes=Sint Maarten,America/Marigot=St Martin,America/Martinique,America/Moncton,America/Montserrat,America/Port_of_Spain=Trinidad & Tobago,America/Puerto_Rico,America/Santo_Domingo=Dominican Republic,America/St_Barthelemy=St Barthélemy,America/St_Kitts=St Kitts & Nevis,America/St_Lucia,America/St_Thomas=US Virgin Islands,America/St_Vincent=St Vincent & the Grenadines,America/Thule,America/Tortola=British Virgin Islands,Atlantic/Bermuda
+Brasilia Standard Time|Brasilia Summer Time|America/Araguaina,America/Bahia,America/Belem,America/Fortaleza,America/Maceio,America/Recife,America/Santarem,America/Sao_Paulo
+Argentina Standard Time|Argentina Summer Time|America/Argentina/La_Rioja,America/Argentina/Rio_Gallegos,America/Argentina/Salta,America/Argentina/San_Juan,America/Argentina/San_Luis,America/Argentina/Tucuman,America/Argentina/Ushuaia,America/Buenos_Aires,America/Catamarca,America/Cordoba,America/Jujuy,America/Mendoza
+Paraguay Standard Time||America/Asuncion=Paraguay
+Central Standard Time|Central Daylight Time|America/Bahia_Banderas,America/Belize,America/Chicago,America/Chihuahua,America/Costa_Rica,America/El_Salvador,America/Guatemala,America/Indiana/Knox,America/Indiana/Tell_City,America/Managua=Nicaragua,America/Matamoros,America/Menominee,America/Merida,America/Mexico_City,America/Monterrey,America/North_Dakota/Beulah,America/North_Dakota/Center,America/North_Dakota/New_Salem,America/Ojinaga,America/Rankin_Inlet,America/Regina,America/Resolute,America/Swift_Current,America/Tegucigalpa=Honduras,America/Winnipeg
+Amazon Standard Time||America/Boa_Vista,America/Campo_Grande,America/Cuiaba,America/Manaus,America/Porto_Velho
+Colombia Standard Time|Colombia Summer Time|America/Bogota=Colombia
+Mountain Standard Time|Mountain Daylight Time|America/Boise,America/Cambridge_Bay,America/Ciudad_Juarez=Ciudad Juárez,America/Creston,America/Dawson_Creek,America/Denver,America/Edmonton,America/Fort_Nelson,America/Inuvik,America/Phoenix
+Eastern Standard Time|Eastern Daylight Time|America/Cancun,America/Cayman=Cayman Islands,America/Coral_Harbour,America/Detroit,America/Grand_Turk=Turks & Caicos Islands,America/Indiana/Marengo,America/Indiana/Petersburg,America/Indiana/Vevay,America/Indiana/Vincennes,America/Indiana/Winamac,America/Indianapolis,America/Iqaluit,America/Jamaica,America/Kentucky/Monticello,America/Louisville,America/Nassau=Bahamas,America/New_York,America/Panama,America/Port-au-Prince=Haiti,America/Toronto
+Venezuela Time||America/Caracas=Venezuela
+French Guiana Time||America/Cayenne=French Guiana
+Chile Summer Time||America/Coyhaique,America/Punta_Arenas
+Yukon Time||America/Dawson,America/Whitehorse
+Acre Standard Time||America/Eirunepe,America/Rio_Branco
+Greenland Standard Time|Greenland Summer Time|America/Godthab,America/Scoresbysund
+Ecuador Time||America/Guayaquil=Ecuador
+Guyana Time||America/Guyana
+Cuba Standard Time|Cuba Daylight Time|America/Havana=Cuba
+Mexican Pacific Standard Time||America/Hermosillo,America/Mazatlan
+Bolivia Time||America/La_Paz=Bolivia
+Peru Standard Time|Peru Summer Time|America/Lima=Peru
+Pacific Standard Time|Pacific Daylight Time|America/Los_Angeles,America/Tijuana,America/Vancouver
+St. Pierre & Miquelon Standard Time|St. Pierre & Miquelon Daylight Time|America/Miquelon=St Pierre & Miquelon
+Uruguay Standard Time||America/Montevideo=Uruguay
+Fernando de Noronha Standard Time||America/Noronha
+Suriname Time||America/Paramaribo=Suriname
+Chile Standard Time|Chile Summer Time|America/Santiago=Chile
+Newfoundland Standard Time|Newfoundland Daylight Time|America/St_Johns
+Australian Western Standard Time|Australian Western Daylight Time|Antarctica/Casey,Australia/Perth
+Davis Time||Antarctica/Davis
+Dumont d’Urville Time||Antarctica/DumontDUrville
+Australian Eastern Standard Time|Australian Eastern Daylight Time|Antarctica/Macquarie,Australia/Brisbane,Australia/Hobart,Australia/Lindeman,Australia/Melbourne,Australia/Sydney
+Mawson Time||Antarctica/Mawson
+New Zealand Standard Time|New Zealand Daylight Time|Antarctica/McMurdo,Pacific/Auckland=New Zealand
+Rothera Time||Antarctica/Rothera
+Syowa Time||Antarctica/Syowa
+Vostok Time||Antarctica/Vostok
+Arabian Standard Time|Arabian Daylight Time|Asia/Aden=Yemen,Asia/Baghdad=Iraq,Asia/Bahrain,Asia/Kuwait,Asia/Qatar,Asia/Riyadh=Saudi Arabia
+Kazakhstan Time||Asia/Almaty,Asia/Aqtau,Asia/Aqtobe,Asia/Atyrau,Asia/Oral,Asia/Qostanay,Asia/Qyzylorda
+Kamchatka Standard Time||Asia/Anadyr,Asia/Kamchatka
+Turkmenistan Standard Time||Asia/Ashgabat=Turkmenistan
+Azerbaijan Standard Time||Asia/Baku=Azerbaijan
+Indochina Time||Asia/Bangkok=Thailand,Asia/Phnom_Penh=Cambodia,Asia/Saigon=Vietnam,Asia/Vientiane=Laos
+Krasnoyarsk Standard Time||Asia/Barnaul,Asia/Krasnoyarsk,Asia/Novokuznetsk,Asia/Novosibirsk,Asia/Tomsk
+Kyrgyzstan Time||Asia/Bishkek=Kyrgyzstan
+Brunei Time||Asia/Brunei
+India Standard Time||Asia/Calcutta=India,Asia/Colombo=Sri Lanka
+Yakutsk Standard Time||Asia/Chita,Asia/Khandyga,Asia/Yakutsk
+Bangladesh Standard Time|Bangladesh Summer Time|Asia/Dhaka=Bangladesh
+Timor-Leste Time||Asia/Dili=Timor-Leste
+Gulf Standard Time||Asia/Dubai=United Arab Emirates,Asia/Muscat=Oman
+Tajikistan Time||Asia/Dushanbe=Tajikistan
+Hong Kong Standard Time|Hong Kong Summer Time|Asia/Hong_Kong
+Khovd Standard Time||Asia/Hovd
+Irkutsk Standard Time||Asia/Irkutsk
+Western Indonesia Time||Asia/Jakarta,Asia/Pontianak
+Eastern Indonesia Time||Asia/Jayapura
+Israel Standard Time|Israel Daylight Time|Asia/Jerusalem=Israel
+Afghanistan Time||Asia/Kabul=Afghanistan
+Pakistan Standard Time|Pakistan Summer Time|Asia/Karachi=Pakistan
+Nepal Time||Asia/Katmandu=Nepal
+Malaysia Time||Asia/Kuala_Lumpur=Malaysia,Asia/Kuching
+China Standard Time|China Daylight Time|Asia/Macau=Macao,Asia/Shanghai=China
+Magadan Standard Time||Asia/Magadan,Asia/Sakhalin,Asia/Srednekolymsk
+Central Indonesia Time||Asia/Makassar
+Philippine Standard Time|Philippine Summer Time|Asia/Manila=Philippines
+Omsk Standard Time||Asia/Omsk
+Korean Standard Time|Korean Daylight Time|Asia/Pyongyang=North Korea,Asia/Seoul=South Korea
+Myanmar Time||Asia/Rangoon=Myanmar (Burma)
+Uzbekistan Standard Time||Asia/Samarkand,Asia/Tashkent=Uzbekistan
+Singapore Standard Time||Asia/Singapore
+Taiwan Standard Time||Asia/Taipei=Taiwan
+Georgia Standard Time||Asia/Tbilisi=Georgia
+Iran Standard Time|Iran Daylight Time|Asia/Tehran=Iran
+Bhutan Time||Asia/Thimphu=Bhutan
+Japan Standard Time|Japan Daylight Time|Asia/Tokyo=Japan
+Ulaanbaatar Standard Time||Asia/Ulaanbaatar
+Vladivostok Standard Time||Asia/Ust-Nera,Asia/Vladivostok
+Yekaterinburg Standard Time||Asia/Yekaterinburg
+Armenia Standard Time||Asia/Yerevan=Armenia
+Azores Standard Time|Azores Summer Time|Atlantic/Azores
+Western European Standard Time|Western European Summer Time|Atlantic/Canary,Atlantic/Faeroe=Faroe Islands,Atlantic/Madeira,Europe/Lisbon=Portugal
+Cape Verde Standard Time||Atlantic/Cape_Verde
+South Georgia Time||Atlantic/South_Georgia=South Georgia & South Sandwich Islands
+Falkland Islands Standard Time||Atlantic/Stanley=Falkland Islands (Islas Malvinas)
+Australian Central Standard Time|Australian Central Daylight Time|Australia/Adelaide,Australia/Broken_Hill,Australia/Darwin
+Australian Central Western Standard Time||Australia/Eucla
+Lord Howe Standard Time|Lord Howe Daylight Time|Australia/Lord_Howe
+Samara Standard Time||Europe/Astrakhan,Europe/Samara,Europe/Saratov,Europe/Ulyanovsk
+Greenwich Mean Time|Irish Standard Time|Europe/Dublin=Ireland
+Türkiye Standard Time||Europe/Istanbul=Türkiye
+Moscow Standard Time|Moscow Summer Time|Europe/Kirov,Europe/Minsk=Belarus,Europe/Moscow,Europe/Simferopol,Europe/Volgograd
+Greenwich Mean Time|British Summer Time|Europe/London=United Kingdom
+Indian Ocean Time||Indian/Chagos=British Indian Ocean Territory
+Christmas Island Time||Indian/Christmas=Christmas Island
+Cocos Islands Time||Indian/Cocos=Cocos (Keeling) Islands
+French Southern & Antarctic Time||Indian/Kerguelen=French Southern Territories
+Seychelles Time||Indian/Mahe=Seychelles
+Maldives Time||Indian/Maldives
+Mauritius Standard Time||Indian/Mauritius
+Réunion Time||Indian/Reunion=Réunion
+Samoa Standard Time||Pacific/Apia=Samoa
+Chatham Standard Time|Chatham Daylight Time|Pacific/Chatham
+Easter Island Standard Time|Easter Island Summer Time|Pacific/Easter
+Vanuatu Standard Time||Pacific/Efate=Vanuatu
+Phoenix Islands Time||Pacific/Enderbury
+Tokelau Time||Pacific/Fakaofo=Tokelau
+Fiji Standard Time||Pacific/Fiji
+Tuvalu Time||Pacific/Funafuti=Tuvalu
+Galapagos Time||Pacific/Galapagos
+Gambier Time||Pacific/Gambier
+Solomon Islands Time||Pacific/Guadalcanal=Solomon Islands
+Chamorro Standard Time||Pacific/Guam,Pacific/Saipan=Northern Mariana Islands
+Line Islands Time||Pacific/Kiritimati
+Kosrae Time||Pacific/Kosrae
+Marshall Islands Time||Pacific/Kwajalein,Pacific/Majuro=Marshall Islands
+Marquesas Time||Pacific/Marquesas
+American Samoa Standard Time||Pacific/Midway,Pacific/Pago_Pago=American Samoa
+Nauru Time||Pacific/Nauru
+Niue Time||Pacific/Niue
+Norfolk Island Standard Time|Norfolk Island Daylight Time|Pacific/Norfolk=Norfolk Island
+New Caledonia Standard Time||Pacific/Noumea=New Caledonia
+Palau Time||Pacific/Palau
+Pitcairn Time||Pacific/Pitcairn=Pitcairn Islands
+Pohnpei Time||Pacific/Ponape
+Papua New Guinea Time||Pacific/Port_Moresby
+Cook Islands Standard Time||Pacific/Rarotonga=Cook Islands
+Tahiti Time||Pacific/Tahiti
+Gilbert Islands Time||Pacific/Tarawa
+Tonga Standard Time||Pacific/Tongatapu=Tonga
+Chuuk Time||Pacific/Truk
+Wake Island Time||Pacific/Wake
+Wallis & Futuna Time||Pacific/Wallis=Wallis & Futuna

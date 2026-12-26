@@ -199,8 +199,85 @@ pub fn named(s: &ComputedStyle) -> Vec<Named> {
     out
 }
 
+/// What a trigger does to an animation (Animation Triggers 1).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Action {
+    #[default]
+    None,
+    Play,
+    PlayOnce,
+    PlayForwards,
+    PlayBackwards,
+    Pause,
+    Reset,
+    Replay,
+}
+
+impl Action {
+    const NAMES: [(&'static str, Action); 8] = [
+        ("none", Action::None),
+        ("play", Action::Play),
+        ("play-once", Action::PlayOnce),
+        ("play-forwards", Action::PlayForwards),
+        ("play-backwards", Action::PlayBackwards),
+        ("pause", Action::Pause),
+        ("reset", Action::Reset),
+        ("replay", Action::Replay),
+    ];
+    pub fn parse(s: &str) -> Option<Action> {
+        Self::NAMES.iter().find(|n| s.eq_ignore_ascii_case(n.0)).map(|n| n.1)
+    }
+    /// Reads the name of a trigger and one or two actions.
+    pub(crate) fn pair(t: &[Token]) -> Option<(Rc<str>, [Action; 2])> {
+        let mut words = t.iter().filter_map(|t| if let Token::Ident(k) = t { Some(k) } else { None });
+        let name = words.next().filter(|n| n.starts_with("--"))?.clone();
+        let first = Action::parse(words.next()?)?;
+        Some((name, [first, words.next().and_then(|k| Action::parse(k)).unwrap_or_default()]))
+    }
+}
+
+/// The part of a timeline in which a trigger is activated, and the one that
+/// it is deactivated outside of. That is the same without edges of its own.
+pub type TriggerRange = [[Option<Edge>; 2]; 2];
+
+/// A trigger that an element defines with `timeline-trigger`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Trigger {
+    pub name: Rc<str>,
+    pub source: TimelineRef,
+    pub range: TriggerRange,
+}
+
+/// The triggers of an element. Of those with the same name only the last
+/// counts.
+pub fn triggers(s: &ComputedStyle) -> Vec<Trigger> {
+    let Some(names) = s.raw("timeline-trigger-name") else { return Vec::new() };
+    let mut out: Vec<Trigger> = Vec::new();
+    for (i, n) in split_commas(names).into_iter().enumerate() {
+        let [Token::Ident(name)] = trim(n) else { continue };
+        if !name.starts_with("--") {
+            continue;
+        }
+        let ends = ["start", "end"];
+        let edge = |kind: &str, end: &str| nth(s, &format!("timeline-trigger-{kind}-range-{end}"), i, |t| if t.len() == 1 && t[0].is_ident("auto") { None } else { Edge::parse(t) });
+        let activation = ends.map(|e| edge("activation", e).flatten());
+        let active = [0, 1].map(|i| edge("active", ends[i]).unwrap_or_else(|| activation[i].clone()));
+        out.retain(|t| t.name != *name);
+        let source = nth(s, "timeline-trigger-source", i, TimelineRef::parse).unwrap_or(TimelineRef::Auto);
+        out.push(Trigger { name: name.clone(), source, range: [activation, active] });
+    }
+    out
+}
+
 /// Whether names of timelines below an element are known from it on.
 pub fn is_scope(s: &ComputedStyle, name: &str) -> bool {
-    let Some(v) = s.raw("timeline-scope") else { return false };
+    has_scope(s, "timeline-scope", name)
+}
+/// Whether names of triggers below an element are not known outside of it.
+pub fn is_trigger_scope(s: &ComputedStyle, name: &str) -> bool {
+    has_scope(s, "trigger-scope", name)
+}
+fn has_scope(s: &ComputedStyle, property: &str, name: &str) -> bool {
+    let Some(v) = s.raw(property) else { return false };
     v.iter().any(|t| t.is_ident("all") || matches!(t, Token::Ident(n) if **n == *name))
 }

@@ -25,9 +25,13 @@ parser.add_argument("paths", nargs="+", help="directories or files of the suite,
 parser.add_argument("--wpt", required=True, type=pathlib.Path, help="the clone of web-platform-tests")
 parser.add_argument("--exe", default=EXE, type=pathlib.Path, help="the browser to test")
 parser.add_argument("--http", default="http://web-platform.test:8000", help="origin of the server")
+parser.add_argument("--https", default="https://web-platform.test:8443", help="its secure origin, for pages that need one")
+parser.add_argument("--ca", help="the certificate that signed the one of the server")
 parser.add_argument("-j", "--jobs", type=int, default=6, help="pages at once")
 parser.add_argument("-v", "--verbose", action="store_true", help="list the failures")
 args = parser.parse_args()
+if args.ca:
+    os.environ["SSL_CERT_FILE"] = args.ca
 folder = tempfile.TemporaryDirectory()
 
 
@@ -53,7 +57,7 @@ def tests():
 def picture(page, name):
     out = os.path.join(folder.name, name)
     command = [args.exe, "--headless", "--hide-scrollbars", "--reftest", "--window-size=800,600", "--timeout=10000", "--host-resolver-rules=MAP nonexistent.* ^NOTFOUND, MAP *.test 127.0.0.1, MAP *.localhost 127.0.0.1, MAP *not-localhost 127.0.0.1",
-               f"--screenshot={out}", args.http + page]
+               f"--screenshot={out}", (args.https if ".https." in page else args.http) + page]
     subprocess.run(command, capture_output=True, timeout=40)
     image = Image.open(out).convert("RGB")
     image.load()

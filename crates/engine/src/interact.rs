@@ -1,6 +1,7 @@
 //! What pointer and keyboard do to a page.
 
 use crate::policy::{Asker, Use};
+use rustium_css::selector::PseudoElement;
 use rustium_paint::Bar;
 use crate::core::{Action, Core, Dirty, Task};
 use crate::forms;
@@ -42,6 +43,8 @@ pub(crate) struct Pointer {
     /// The element it is over, and the one where the button went down.
     over: Option<NodeId>,
     down: Option<NodeId>,
+    /// The element whose pseudo-element it is over, and which one that is.
+    on: Option<(NodeId, &'static str)>,
     /// The button or marker that scrolls and is being pressed.
     part: Option<crate::carousel::Part>,
     buttons: u8,
@@ -118,6 +121,66 @@ impl Core {
         }
     }
 
+    /// Scrolls what has the focus, or the first thing around it that can go
+    /// any further. Returns whether something has moved.
+    fn scroll_by_key(&mut self, key: &str, shift: bool) -> bool {
+        // By steps, by pages, or as far as it goes.
+        let (dx, dy, unit) = match key {
+            "ArrowDown" => (0.0, 1.0, 0),
+            "ArrowUp" => (0.0, -1.0, 0),
+            "ArrowRight" => (1.0, 0.0, 0),
+            "ArrowLeft" => (-1.0, 0.0, 0),
+            "PageDown" => (0.0, 1.0, 1),
+            "PageUp" => (0.0, -1.0, 1),
+            " " => (0.0, if shift { -1.0 } else { 1.0 }, 1),
+            "Home" => (0.0, -1.0, 2),
+            "End" => (0.0, 1.0, 2),
+            _ => return false,
+        };
+        self.update();
+        let far = |size: f32| [40.0, size * 0.875, f32::MAX][unit];
+        let mut at = self.focused;
+        while let Some(n) = at {
+            at = self.doc.flat_parent(n);
+            if js::geometry::is_viewport(self, n) || !self.styles.get(n).is_some_and(|s| s.is_scroll_container() && s.scrolls(dx != 0.0)) {
+                continue;
+            }
+            let Some((f, ..)) = js::geometry::fragment(self, n) else { continue };
+            let r = rustium_paint::scroll_range(f);
+            let old = self.scroll.elements.get(&n).copied().unwrap_or_default();
+            let new = ((old.0 + dx * far(f.w)).clamp(r.x0, r.x1), (old.1 + dy * far(f.h)).clamp(r.y0, r.y1));
+            if new != old {
+                self.stop_glide(Some(n));
+                self.scroll.elements.insert(n, new);
+                self.loosen(Some(n), old, unit < 2);
+                self.scrolled(Some(n));
+                return true;
+            }
+        }
+        let still = |o| matches!(o, rustium_css::style::Overflow::Hidden | rustium_css::style::Overflow::Clip);
+        if still(if dx != 0.0 { self.styles.overflow.0 } else { self.styles.overflow.1 }) {
+            return false;
+        }
+        let (old, (w, h)) = (self.scroll.page, self.port());
+        self.scroll_to(old.0 + dx * far(w), old.1 + dy * far(h));
+        let moved = self.scroll.page != old;
+        if moved {
+            self.loosen(None, old, unit < 2);
+        }
+        moved
+    }
+    /// Someone has scrolled by hand, by some amount or to an end.
+    fn loosen(&mut self, at: Option<NodeId>, from: (f32, f32), by: bool) {
+        let ways = self.ways.get(&at).copied();
+        self.let_loose(at, from);
+        if !by {
+            match ways {
+                Some(w) => self.ways.insert(at, w),
+                None => self.ways.remove(&at),
+            };
+        }
+    }
+
     /// Whether the pointer is on a scroll bar, which it then holds.
     pub(crate) fn grab_bar(&mut self, x: f32, y: f32) -> bool {
         let page = self.page_scrollbars().into_iter().find(|b| b.track.contains(x, y));
@@ -169,7 +232,13 @@ impl Core {
         let Some((b, start, pos)) = self.grabbed else { return false };
         if b.max > b.min {
             let by = if b.vertical { y - start.1 } else { x - start.0 };
+            // This goes to a place and not in a direction, which `scroll-state()` can tell.
+            let ways = self.ways.get(&b.node).copied();
             self.move_bar(&b, pos + by * b.ratio());
+            match ways {
+                Some(w) => self.ways.insert(b.node, w),
+                None => self.ways.remove(&b.node),
+            };
         }
         true
     }
@@ -315,19 +384,27 @@ fn mouse_event(vm: &mut Vm, class: u32, kind: &str, n: NodeId, m: &Mouse, bubble
         return true;
     }
     let mark = vm.mark();
-    let e = new_mouse_event(vm, class, kind, m, bubbles, &[]);
+    let e = new_mouse_event(vm, class, kind, n, m, bubbles, &[]);
     let r = fire(vm, Target::Node(n), e);
     checkpoint(vm);
     vm.release(mark);
     r
 }
-fn new_mouse_event(vm: &mut Vm, class: u32, kind: &str, m: &Mouse, bubbles: bool, more: &[(&str, Value)]) -> ObjId {
+fn new_mouse_event(vm: &mut Vm, class: u32, kind: &str, target: NodeId, m: &Mouse, bubbles: bool, more: &[(&str, Value)]) -> ObjId {
     let p = &core(vm).pointer;
     let (x, y, buttons) = (p.x as f64, p.y as f64, p.buttons);
     let related = wrap_opt(vm, m.related);
     let view = Value::Obj(vm.global_this);
     let text = vm.new_str("mouse");
     vm.keep(text);
+    let part = match core(vm).pointer.on.filter(|&(n, _)| n == target) {
+        Some((n, name)) => {
+            let l = vec![wrap(vm, n), vm.new_str(name)];
+            Value::Obj(vm.new_array(l))
+        }
+        None => Value::Null,
+    };
+    vm.keep(part);
     let mut fields = vec![
         ("view", view),
         ("detail", Value::Num(m.detail as f64)),
@@ -343,6 +420,7 @@ fn new_mouse_event(vm: &mut Vm, class: u32, kind: &str, m: &Mouse, bubbles: bool
         ("altKey", Value::Bool(m.keys.alt)),
         ("metaKey", Value::Bool(m.keys.meta)),
         ("relatedTarget", related),
+        ("pseudoTarget", part),
         ("pointerId", Value::Num(1.0)),
         ("pointerType", text),
         ("isPrimary", Value::Bool(true)),
@@ -355,7 +433,19 @@ fn new_mouse_event(vm: &mut Vm, class: u32, kind: &str, m: &Mouse, bubbles: bool
 
 fn element_at(core: &mut Core, x: f32, y: f32) -> Option<NodeId> {
     core.update();
-    let hit = core.hit(x, y).node;
+    let hit = core.hit(x, y);
+    core.pointer.on = hit.boxes.last().and_then(|&(n, p)| {
+        let name = match p? {
+            PseudoElement::Before => "::before",
+            PseudoElement::After => "::after",
+            PseudoElement::Marker => "::marker",
+            PseudoElement::Backdrop => "::backdrop",
+            PseudoElement::ScrollMarker => "::scroll-marker",
+            _ => return None,
+        };
+        Some((n, name))
+    });
+    let hit = hit.node;
     let n = core.ancestors(hit).into_iter().find(|&n| core.doc.element(n).is_some());
     n.or(core.doc.document_element())
 }
@@ -582,7 +672,7 @@ pub(crate) fn mouse_up(vm: &mut Vm, x: f32, y: f32, button: i32, keys: Modifiers
     }
     let kind = if button == 0 { "click" } else { "auxclick" };
     let mark = vm.mark();
-    let e = new_mouse_event(vm, c::POINTER_EVENT, kind, &m(count), true, &[]);
+    let e = new_mouse_event(vm, c::POINTER_EVENT, kind, n, &m(count), true, &[]);
     let core_ = core(vm);
     let hit = core_.hit(x, y);
     let over = core_.part_of(&hit);
@@ -630,7 +720,7 @@ pub(crate) fn wheel(vm: &mut Vm, x: f32, y: f32, dx: f32, dy: f32, keys: Modifie
     let mark = vm.mark();
     let more = [("deltaX", Value::Num(dx as f64)), ("deltaY", Value::Num(dy as f64))];
     let m = Mouse { button: 0, detail: 0, keys, related: None };
-    let e = new_mouse_event(vm, c::WHEEL_EVENT, "wheel", &m, true, &more);
+    let e = new_mouse_event(vm, c::WHEEL_EVENT, "wheel", n, &m, true, &more);
     let r = fire(vm, Target::Node(n), e);
     checkpoint(vm);
     vm.release(mark);
@@ -648,7 +738,7 @@ fn click_as(vm: &mut Vm, n: NodeId, trusted: bool) {
     }
     let mark = vm.mark();
     let m = Mouse { button: 0, detail: 0, keys: Modifiers::default(), related: None };
-    let e = new_mouse_event(vm, c::POINTER_EVENT, "click", &m, true, &[]);
+    let e = new_mouse_event(vm, c::POINTER_EVENT, "click", n, &m, true, &[]);
     if let Some(d) = js::host_object(vm, Value::Obj(e)).and_then(|h| h.get::<js::EventData>()) {
         d.trusted.set(trusted);
     }
@@ -1631,6 +1721,9 @@ fn key_event(vm: &mut Vm, kind: &str, k: &Key, m: Modifiers) -> bool {
 
 /// Presses a key. Returns true if the page has used it.
 pub(crate) fn key_down(vm: &mut Vm, k: &Key, m: Modifiers) -> bool {
+    act_on_key(vm, k, m) || !m.ctrl && !m.alt && !m.meta && core(vm).scroll_by_key(&k.key, m.shift)
+}
+fn act_on_key(vm: &mut Vm, k: &Key, m: Modifiers) -> bool {
     if crate::popup::key_down(vm, k) {
         return true;
     }

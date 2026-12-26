@@ -79,7 +79,28 @@ pub struct Resources {
     dark: bool,
     glyphs: HashMap<(FaceId, u16, u32, u8), Rc<Mask>>,
     shadows: HashMap<ShadowKey, Rc<Mask>>,
+    /// The properties that the scripts for `paint()` look at.
+    pub painters: HashMap<Rc<str>, Vec<Rc<str>>>,
+    /// What they have drawn, or nothing if they could not, and when it was
+    /// last on show.
+    pub painted: HashMap<String, (Option<Rc<Bitmap>>, u64)>,
+    /// What they still have to draw.
+    pub wanted: Vec<Wanted>,
+    /// How often the page was painted.
+    pub times: u64,
 }
+
+/// A picture that a script has to draw.
+pub struct Wanted {
+    pub key: String,
+    pub name: Rc<str>,
+    pub arguments: Vec<String>,
+    /// Properties with their values, as `cssom::for_painter` has them.
+    pub values: Vec<(Rc<str>, PainterValue)>,
+    pub size: (f32, f32),
+    pub scale: f32,
+}
+pub type PainterValue = (String, Option<(&'static str, Vec<String>)>);
 
 use rustium_layout::is_plain;
 
@@ -104,6 +125,33 @@ impl Resources {
         self.scaled.clear();
         self.parts.clear();
         self.shadows.clear();
+        self.painters.clear();
+        self.painted.clear();
+        self.wanted.clear();
+    }
+
+    /// What a script draws for a box. It is asked later if it is not there.
+    fn painted(&mut self, call: &rustium_css::style::PaintCall, s: &ComputedStyle, size: (f32, f32), scale: f32) -> Option<Rc<Bitmap>> {
+        use rustium_css::cssom;
+        let names = self.painters.get(&call.name)?;
+        let values: Vec<_> = names.iter().map(|n| (n.clone(), cssom::for_painter(s, n))).collect();
+        let arguments: Vec<String> = call.arguments.iter().map(|a| cssom::token_text(a)).collect();
+        let mut key = format!("{} {} {} {scale}", call.name, size.0, size.1);
+        for t in arguments.iter().chain(values.iter().map(|v| &v.1.0)) {
+            key.push('\0');
+            key += t;
+            if t.contains("url(") {
+                key += &format!(" {}", self.images.len());
+            }
+        }
+        if let Some((b, seen)) = self.painted.get_mut(&key) {
+            *seen = self.times;
+            return b.clone();
+        }
+        if self.wanted.iter().all(|w| w.key != key) {
+            self.wanted.push(Wanted { key, name: call.name.clone(), arguments, values, size, scale });
+        }
+        None
     }
 
     fn scaled(&mut self, b: &Rc<Bitmap>, w: u32, h: u32) -> Rc<Bitmap> {
@@ -919,7 +967,9 @@ pub fn content_area(f: &Fragment) -> Rect {
             }
         }
     }
-    let mut all = Rect::new(0.0, 0.0, 0.0, 0.0);
+    // Bars and borders at the start are no room to scroll to.
+    let p = if f.style.is_scroll_container() { padding_box(f, 0.0, 0.0) } else { Rect::new(0.0, 0.0, 0.0, 0.0) };
+    let mut all = Rect::new(p.x0, p.y0, 0.0, 0.0);
     extent(f, 0.0, 0.0, None, f, &mut all);
     all
 }
@@ -936,7 +986,7 @@ fn bars_of(f: &Fragment, x: f32, y: f32, scroll: &Scroll) -> Vec<Bar> {
     let shown = |o: Overflow, far: f32| o == Overflow::Scroll || o == Overflow::Auto && far > 0.5;
     let [top, right, bottom, left] = f.bars;
     if right.max(left) > 0.0 && shown(f.style.overflow_y, max.h()) {
-        let first = f.style.text.rtl && left > 0.0;
+        let first = f.style.text.rtl && !f.style.is_vertical() && left > 0.0;
         let at_side = if first { Rect::new(p.x0 - left, p.y0, left, p.h()) } else { Rect::new(p.x1, p.y0, right, p.h()) };
         out.push(Bar::new(f.node, true, at_side, at.1, (max.y0, max.y1)));
     }
@@ -1942,6 +1992,13 @@ impl<'a> Painter<'a> {
     ) {
         let (current, crisp) = (s.text.color, is_crisp(s));
         self.res.dark = s.text.dark;
+        let bitmap = match image {
+            Image::Paint(p) if bitmap.is_none() => match self.res.painted(p, s, (tile.w(), tile.h()), cx.m.mean_scale()) {
+                Some(b) => Some(b),
+                None => return,
+            },
+            _ => bitmap,
+        };
         let mut dest = *area;
         if gaps.0.is_none() {
             (dest.x0, dest.x1) = (dest.x0.max(tile.x0), dest.x1.min(tile.x1));
@@ -2119,6 +2176,13 @@ impl<'a> Painter<'a> {
             Some((_, Some(h), Some(r))) => (h * r, h),
             Some((_, _, Some(r))) => (area.w().min(area.h() * r), area.h().min(area.w() / r)),
             None => (area.w(), area.h()),
+        };
+        let bitmap = match &b.source {
+            Image::Paint(p) => match self.res.painted(p, s, (iw, ih), cx.m.mean_scale()) {
+                Some(b) => Some(b),
+                None => return false,
+            },
+            _ => bitmap,
         };
         let along = |i: usize, w: f32, h: f32| if i % 2 == 0 { h } else { w };
         let slice = [0, 1, 2, 3].map(|i| {

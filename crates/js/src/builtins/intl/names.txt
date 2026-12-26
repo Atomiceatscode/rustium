@@ -1,0 +1,855 @@
+# English names that installed Chrome gives, seen from outside:
+# language, region, script (upper case long, lower case short names) and
+# currency|symbol|narrow symbol|one|many|title|digits|listed
+L af Afrikaans
+L ak Akan
+L am Amharic
+L an Aragonese
+L ar Arabic
+L as Assamese
+L ast Asturian
+L ay Aymara
+L az Azerbaijani
+L be Belarusian
+L bg Bulgarian
+L bh Bhojpuri
+L bho Bhojpuri
+L bm Bambara
+L bn Bangla
+L br Breton
+L bs Bosnian
+L ca Catalan
+L ceb Cebuano
+L chr Cherokee
+L ckb Central Kurdish
+L co Corsican
+L cs Czech
+L cy Welsh
+L da Danish
+L de German
+L doi Dogri
+L dv Divehi
+L ee Ewe
+L el Greek
+L en English
+L eo Esperanto
+L es Spanish
+L et Estonian
+L eu Basque
+L fa Persian
+L fi Finnish
+L fil Filipino
+L fo Faroese
+L fr French
+L fy Western Frisian
+L ga Irish
+L gd Scottish Gaelic
+L gl Galician
+L gn Guarani
+L gu Gujarati
+L ha Hausa
+L haw Hawaiian
+L he Hebrew
+L hi Hindi
+L hmn Hmong
+L hr Croatian
+L ht Haitian Creole
+L hu Hungarian
+L hy Armenian
+L ia Interlingua
+L id Indonesian
+L ig Igbo
+L ilo Iloko
+L is Icelandic
+L it Italian
+L ja Japanese
+L jv Javanese
+L ka Georgian
+L kk Kazakh
+L km Khmer
+L kn Kannada
+L ko Korean
+L kok Konkani
+L kri Krio
+L ku Kurdish
+L ky Kyrgyz
+L la Latin
+L lb Luxembourgish
+L lg Ganda
+L ln Lingala
+L lo Lao
+L lt Lithuanian
+L lus Mizo
+L lv Latvian
+L mai Maithili
+L mg Malagasy
+L mi Māori
+L mk Macedonian
+L ml Malayalam
+L mn Mongolian
+L mni Manipuri
+L mr Marathi
+L ms Malay
+L mt Maltese
+L my Burmese
+L nb Norwegian Bokmål
+L ne Nepali
+L nl Dutch
+L nn Norwegian Nynorsk
+L no Norwegian
+L nso Northern Sotho
+L ny Nyanja
+L oc Occitan
+L om Oromo
+L or Odia
+L pa Punjabi
+L pl Polish
+L ps Pashto
+L pt Portuguese
+L qu Quechua
+L rm Romansh
+L ro Romanian
+L ru Russian
+L rw Kinyarwanda
+L sa Sanskrit
+L sd Sindhi
+L si Sinhala
+L sk Slovak
+L sl Slovenian
+L sm Samoan
+L sn Shona
+L so Somali
+L sq Albanian
+L sr Serbian
+L st Southern Sotho
+L su Sundanese
+L sv Swedish
+L sw Swahili
+L ta Tamil
+L te Telugu
+L tg Tajik
+L th Thai
+L ti Tigrinya
+L tk Turkmen
+L tn Tswana
+L to Tongan
+L tr Turkish
+L ts Tsonga
+L tt Tatar
+L tw Akan
+L ug Uyghur
+L uk Ukrainian
+L ur Urdu
+L uz Uzbek
+L vi Vietnamese
+L wa Walloon
+L wo Wolof
+L xh Xhosa
+L yi Yiddish
+L yo Yoruba
+L yue Cantonese
+L zh Chinese
+L zu Zulu
+R AC Ascension Island
+R AD Andorra
+R AE United Arab Emirates
+R AF Afghanistan
+R AG Antigua & Barbuda
+R AI Anguilla
+R AL Albania
+R AM Armenia
+R AN Curaçao
+R AO Angola
+R AQ Antarctica
+R AR Argentina
+R AS American Samoa
+R AT Austria
+R AU Australia
+R AW Aruba
+R AX Åland Islands
+R AZ Azerbaijan
+R BA Bosnia & Herzegovina
+r BA Bosnia
+R BB Barbados
+R BD Bangladesh
+R BE Belgium
+R BF Burkina Faso
+R BG Bulgaria
+R BH Bahrain
+R BI Burundi
+R BJ Benin
+R BL St. Barthélemy
+R BM Bermuda
+R BN Brunei
+R BO Bolivia
+R BQ Caribbean Netherlands
+R BR Brazil
+R BS Bahamas
+R BT Bhutan
+R BU Myanmar (Burma)
+R BV Bouvet Island
+R BW Botswana
+R BY Belarus
+R BZ Belize
+R CA Canada
+R CC Cocos (Keeling) Islands
+r CC Cocos Islands
+R CD Congo - Kinshasa
+R CF Central African Republic
+R CG Congo - Brazzaville
+R CH Switzerland
+R CI Côte d’Ivoire
+R CK Cook Islands
+R CL Chile
+R CM Cameroon
+R CN China
+R CO Colombia
+R CP Clipperton Island
+R CQ Sark
+R CR Costa Rica
+R CS Serbia
+R CU Cuba
+R CV Cape Verde
+R CW Curaçao
+R CX Christmas Island
+R CY Cyprus
+R CZ Czechia
+R DD Germany
+R DE Germany
+R DG Diego Garcia
+R DJ Djibouti
+R DK Denmark
+R DM Dominica
+R DO Dominican Republic
+R DY Benin
+R DZ Algeria
+R EA Ceuta & Melilla
+R EC Ecuador
+R EE Estonia
+R EG Egypt
+R EH Western Sahara
+R ER Eritrea
+R ES Spain
+R ET Ethiopia
+R EU European Union
+R EZ Eurozone
+R FI Finland
+R FJ Fiji
+R FK Falkland Islands (Islas Malvinas)
+R FM Micronesia
+R FO Faroe Islands
+R FR France
+R FX France
+R GA Gabon
+R GB United Kingdom
+r GB UK
+R GD Grenada
+R GE Georgia
+R GF French Guiana
+R GG Guernsey
+R GH Ghana
+R GI Gibraltar
+R GL Greenland
+R GM Gambia
+R GN Guinea
+R GP Guadeloupe
+R GQ Equatorial Guinea
+R GR Greece
+R GS South Georgia & South Sandwich Islands
+R GT Guatemala
+R GU Guam
+R GW Guinea-Bissau
+R GY Guyana
+R HK Hong Kong
+R HM Heard & McDonald Islands
+R HN Honduras
+R HR Croatia
+R HT Haiti
+R HU Hungary
+R HV Burkina Faso
+R IC Canary Islands
+R ID Indonesia
+R IE Ireland
+R IL Israel
+R IM Isle of Man
+R IN India
+R IO British Indian Ocean Territory
+R IQ Iraq
+R IR Iran
+R IS Iceland
+R IT Italy
+R JE Jersey
+R JM Jamaica
+R JO Jordan
+R JP Japan
+R KE Kenya
+R KG Kyrgyzstan
+R KH Cambodia
+R KI Kiribati
+R KM Comoros
+R KN St. Kitts & Nevis
+R KP North Korea
+R KR South Korea
+R KW Kuwait
+R KY Cayman Islands
+R KZ Kazakhstan
+R LA Laos
+R LB Lebanon
+R LC St. Lucia
+R LI Liechtenstein
+R LK Sri Lanka
+R LR Liberia
+R LS Lesotho
+R LT Lithuania
+R LU Luxembourg
+R LV Latvia
+R LY Libya
+R MA Morocco
+R MC Monaco
+R MD Moldova
+R ME Montenegro
+R MF St. Martin
+R MG Madagascar
+R MH Marshall Islands
+R MK North Macedonia
+R ML Mali
+R MM Myanmar (Burma)
+r MM Myanmar
+R MN Mongolia
+R MO Macao
+R MP Northern Mariana Islands
+R MQ Martinique
+R MR Mauritania
+R MS Montserrat
+R MT Malta
+R MU Mauritius
+R MV Maldives
+R MW Malawi
+R MX Mexico
+R MY Malaysia
+R MZ Mozambique
+R NA Namibia
+R NC New Caledonia
+R NE Niger
+R NF Norfolk Island
+R NG Nigeria
+R NH Vanuatu
+R NI Nicaragua
+R NL Netherlands
+R NO Norway
+R NP Nepal
+R NR Nauru
+R NU Niue
+R NZ New Zealand
+R OM Oman
+R PA Panama
+R PE Peru
+R PF French Polynesia
+R PG Papua New Guinea
+R PH Philippines
+R PK Pakistan
+R PL Poland
+R PM St. Pierre & Miquelon
+R PN Pitcairn Islands
+r PN Pitcairn
+R PR Puerto Rico
+R PS Palestine
+R PT Portugal
+R PW Palau
+R PY Paraguay
+R QA Qatar
+R QO Outlying Oceania
+R RE Réunion
+R RH Zimbabwe
+R RO Romania
+R RS Serbia
+R RU Russia
+R RW Rwanda
+R SA Saudi Arabia
+R SB Solomon Islands
+R SC Seychelles
+R SD Sudan
+R SE Sweden
+R SG Singapore
+R SH St. Helena
+R SI Slovenia
+R SJ Svalbard & Jan Mayen
+R SK Slovakia
+R SL Sierra Leone
+R SM San Marino
+R SN Senegal
+R SO Somalia
+R SR Suriname
+R SS South Sudan
+R ST São Tomé & Príncipe
+R SU Russia
+R SV El Salvador
+R SX Sint Maarten
+R SY Syria
+R SZ Eswatini
+R TA Tristan da Cunha
+R TC Turks & Caicos Islands
+R TD Chad
+R TF French Southern Territories
+R TG Togo
+R TH Thailand
+R TJ Tajikistan
+R TK Tokelau
+R TL Timor-Leste
+R TM Turkmenistan
+R TN Tunisia
+R TO Tonga
+R TP Timor-Leste
+R TR Türkiye
+R TT Trinidad & Tobago
+R TV Tuvalu
+R TW Taiwan
+R TZ Tanzania
+R UA Ukraine
+R UG Uganda
+R UK United Kingdom
+R UM U.S. Outlying Islands
+R UN United Nations
+r UN UN
+R US United States
+r US US
+R UY Uruguay
+R UZ Uzbekistan
+R VA Vatican City
+R VC St. Vincent & Grenadines
+R VD Vietnam
+R VE Venezuela
+R VG British Virgin Islands
+R VI U.S. Virgin Islands
+R VN Vietnam
+R VU Vanuatu
+R WF Wallis & Futuna
+R WS Samoa
+R XA Pseudo-Accents
+R XB Pseudo-Bidi
+R XK Kosovo
+R YD Yemen
+R YE Yemen
+R YT Mayotte
+R YU Serbia
+R ZA South Africa
+R ZM Zambia
+R ZR Congo - Kinshasa
+R ZW Zimbabwe
+R ZZ Unknown Region
+R 419 Latin America
+S Adlm Adlam
+S Afak Afaka
+S Aghb Caucasian Albanian
+S Ahom Ahom
+S Arab Arabic
+S Aran Nastaliq
+S Armi Imperial Aramaic
+S Armn Armenian
+S Avst Avestan
+S Bali Balinese
+S Bamu Bamum
+S Bass Bassa Vah
+S Batk Batak
+S Beng Bangla
+S Berf Beria Erfe
+S Bhks Bhaiksuki
+S Blis Blissymbols
+S Bopo Bopomofo
+S Brah Brahmi
+S Brai Braille
+S Bugi Buginese
+S Buhd Buhid
+S Cakm Chakma
+S Cans Unified Canadian Aboriginal Syllabics
+s Cans UCAS
+S Cari Carian
+S Cham Cham
+S Cher Cherokee
+S Chrs Chorasmian
+S Cirt Cirth
+S Copt Coptic
+S Cpmn Cypro-Minoan
+S Cprt Cypriot
+S Cyrl Cyrillic
+S Cyrs Old Church Slavonic Cyrillic
+S Deva Devanagari
+S Diak Dives Akuru
+S Dogr Dogra
+S Dsrt Deseret
+S Dupl Duployan shorthand
+S Egyd Egyptian demotic
+S Egyh Egyptian hieratic
+S Egyp Egyptian hieroglyphs
+S Elba Elbasan
+S Elym Elymaic
+S Ethi Ethiopic
+S Gara Garay
+S Geok Georgian Khutsuri
+S Geor Georgian
+S Glag Glagolitic
+S Gong Gunjala Gondi
+S Gonm Masaram Gondi
+S Goth Gothic
+S Gran Grantha
+S Grek Greek
+S Gujr Gujarati
+S Gukh Gurung Khema
+S Guru Gurmukhi
+S Hanb Han with Bopomofo
+S Hang Hangul
+S Hani Han
+S Hano Hanunoo
+S Hans Simplified
+S Hant Traditional
+S Hatr Hatran
+S Hebr Hebrew
+S Hira Hiragana
+S Hluw Anatolian Hieroglyphs
+S Hmng Pahawh Hmong
+S Hmnp Nyiakeng Puachue Hmong
+S Hrkt Japanese syllabaries
+S Hung Old Hungarian
+S Inds Indus
+S Ital Old Italic
+S Jamo Jamo
+S Java Javanese
+S Jpan Japanese
+S Jurc Jurchen
+S Kali Kayah Li
+S Kana Katakana
+S Kawi Kawi
+S Khar Kharoshthi
+S Khmr Khmer
+S Khoj Khojki
+S Kits Khitan small script
+S Knda Kannada
+S Kore Korean
+S Kpel Kpelle
+S Krai Kirat Rai
+S Kthi Kaithi
+S Lana Lanna
+S Laoo Lao
+S Latf Fraktur Latin
+S Latg Gaelic Latin
+S Latn Latin
+S Lepc Lepcha
+S Limb Limbu
+S Lina Linear A
+S Linb Linear B
+S Lisu Fraser
+S Loma Loma
+S Lyci Lycian
+S Lydi Lydian
+S Mahj Mahajani
+S Maka Makasar
+S Mand Mandaean
+S Mani Manichaean
+S Marc Marchen
+S Maya Mayan hieroglyphs
+S Medf Medefaidrin
+S Mend Mende
+S Merc Meroitic Cursive
+S Mero Meroitic
+S Mlym Malayalam
+S Modi Modi
+S Mong Mongolian
+S Moon Moon
+S Mroo Mro
+S Mtei Meitei Mayek
+S Mult Multani
+S Mymr Myanmar
+S Nagm Nag Mundari
+S Nand Nandinagari
+S Narb Old North Arabian
+S Nbat Nabataean
+S Newa Newa
+S Nkgb Naxi Geba
+S Nkoo N’Ko
+S Nshu Nüshu
+S Ogam Ogham
+S Olck Ol Chiki
+S Onao Ol Onal
+S Orkh Orkhon
+S Orya Odia
+S Osge Osage
+S Osma Osmanya
+S Ougr Old Uyghur
+S Palm Palmyrene
+S Pauc Pau Cin Hau
+S Perm Old Permic
+S Phag Phags-pa
+S Phli Inscriptional Pahlavi
+S Phlp Psalter Pahlavi
+S Phlv Book Pahlavi
+S Phnx Phoenician
+S Plrd Pollard Phonetic
+S Prti Inscriptional Parthian
+S Qaag Zawgyi
+S Rjng Rejang
+S Rohg Hanifi
+S Roro Rongorongo
+S Runr Runic
+S Samr Samaritan
+S Sara Sarati
+S Sarb Old South Arabian
+S Saur Saurashtra
+S Sgnw SignWriting
+S Shaw Shavian
+S Shrd Sharada
+S Sidd Siddham
+S Sidt Sidetic
+S Sind Khudawadi
+S Sinh Sinhala
+S Sogd Sogdian
+S Sogo Old Sogdian
+S Sora Sora Sompeng
+S Soyo Soyombo
+S Sund Sundanese
+S Sunu Sunuwar
+S Sylo Syloti Nagri
+S Syrc Syriac
+S Syre Estrangelo Syriac
+S Syrj Western Syriac
+S Syrn Eastern Syriac
+S Tagb Tagbanwa
+S Takr Takri
+S Tale Tai Le
+S Talu New Tai Lue
+S Taml Tamil
+S Tang Tangut
+S Tavt Tai Viet
+S Tayo Tai Yo
+S Telu Telugu
+S Teng Tengwar
+S Tfng Tifinagh
+S Tglg Tagalog
+S Thaa Thaana
+S Thai Thai
+S Tibt Tibetan
+S Tirh Tirhuta
+S Tnsa Tangsa
+S Todr Todhri
+S Tols Tolong Siki
+S Toto Toto
+S Tutg Tulu-Tigalari
+S Ugar Ugaritic
+S Vaii Vai
+S Visp Visible Speech
+S Vith Vithkuqi
+S Wara Varang Kshiti
+S Wcho Wancho
+S Wole Woleai
+S Xpeo Old Persian
+S Xsux Sumero-Akkadian Cuneiform
+s Xsux S-A Cuneiform
+S Yezi Yezidi
+S Yiii Yi
+S Zanb Zanabazar Square
+S Zinh Inherited
+S Zmth Mathematical Notation
+S Zsye Emoji
+S Zsym Symbols
+S Zxxx Unwritten
+S Zyyy Common
+S Zzzz Unknown Script
+l az Azeri
+L de-AT Austrian German
+L de-CH Swiss High German
+L en-AU Australian English
+L en-CA Canadian English
+L en-GB British English
+l en-GB UK English
+L en-UK British English
+l en-UK UK English
+L en-US American English
+l en-US US English
+L es-ES European Spanish
+L es-MX Mexican Spanish
+L es-419 Latin American Spanish
+L fa-AF Dari
+L fr-CA Canadian French
+L fr-CH Swiss French
+L nl-BE Flemish
+L pt-BR Brazilian Portuguese
+L pt-PT European Portuguese
+L ro-MD Moldavian
+L sr-ME Montenegrin
+L sw-CD Congo Swahili
+L sw-ZR Congo Swahili
+L zh-Hans Simplified Chinese
+L zh-Hant Traditional Chinese
+C ADP|ADP|ADP|ADP|ADP||0|0
+C AED|AED|AED|UAE dirham|UAE dirhams|United Arab Emirates Dirham|2|1
+C AFN|AFN|؋|Afghan Afghani|Afghan Afghanis|Afghan Afghani|0|1
+C ALL|ALL|ALL|Albanian lek|Albanian lekë|Albanian Lek|0|1
+C AMD|AMD|֏|Armenian dram|Armenian drams|Armenian Dram|2|1
+C ANG|ANG|ANG|Netherlands Antillean guilder|Netherlands Antillean guilders|Netherlands Antillean Guilder|2|1
+C AOA|AOA|Kz|Angolan kwanza|Angolan kwanzas|Angolan Kwanza|2|1
+C ARS|ARS|$|Argentine peso|Argentine pesos|Argentine Peso|2|1
+C AUD|A$|$|Australian dollar|Australian dollars|Australian Dollar|2|1
+C AWG|AWG|AWG|Aruban florin|Aruban florin|Aruban Florin|2|1
+C AZN|AZN|₼|Azerbaijani manat|Azerbaijani manats|Azerbaijani Manat|2|1
+C BAM|BAM|KM|Bosnia-Herzegovina convertible mark|Bosnia-Herzegovina convertible marks|Bosnia-Herzegovina Convertible Mark|2|1
+C BBD|BBD|$|Barbadian dollar|Barbadian dollars|Barbadian Dollar|2|1
+C BDT|BDT|৳|Bangladeshi taka|Bangladeshi takas|Bangladeshi Taka|2|1
+C BGN|BGN|BGN|Bulgarian lev|Bulgarian leva|Bulgarian Lev|2|1
+C BHD|BHD|BHD|Bahraini dinar|Bahraini dinars|Bahraini Dinar|3|1
+C BIF|BIF|BIF|Burundian franc|Burundian francs|Burundian Franc|0|1
+C BMD|BMD|$|Bermudan dollar|Bermudan dollars|Bermudan Dollar|2|1
+C BND|BND|$|Brunei dollar|Brunei dollars|Brunei Dollar|2|1
+C BOB|BOB|Bs|Bolivian boliviano|Bolivian bolivianos|Bolivian Boliviano|2|1
+C BRL|R$|R$|Brazilian real|Brazilian reals|Brazilian Real|2|1
+C BSD|BSD|$|Bahamian dollar|Bahamian dollars|Bahamian Dollar|2|1
+C BTN|BTN|BTN|Bhutanese ngultrum|Bhutanese ngultrums|Bhutanese Ngultrum|2|1
+C BWP|BWP|P|Botswanan pula|Botswanan pulas|Botswanan Pula|2|1
+C BYN|BYN|BYN|Belarusian ruble|Belarusian rubles|Belarusian Ruble|2|1
+C BYR|BYR|BYR|BYR|BYR||0|0
+C BZD|BZD|$|Belize dollar|Belize dollars|Belize Dollar|2|1
+C CAD|CA$|$|Canadian dollar|Canadian dollars|Canadian Dollar|2|1
+C CDF|CDF|CDF|Congolese franc|Congolese francs|Congolese Franc|2|1
+C CHF|CHF|CHF|Swiss franc|Swiss francs|Swiss Franc|2|1
+C CLF|CLF|CLF|CLF|CLF||4|0
+C CLP|CLP|$|Chilean peso|Chilean pesos|Chilean Peso|0|1
+C CNY|CN¥|¥|Chinese yuan|Chinese yuan|Chinese Yuan|2|1
+C COP|COP|$|Colombian peso|Colombian pesos|Colombian Peso|0|1
+C CRC|CRC|₡|Costa Rican colón|Costa Rican colóns|Costa Rican Colón|2|1
+C CUC|CUC|$|Cuban convertible peso|Cuban convertible pesos|Cuban Convertible Peso|2|1
+C CUP|CUP|$|Cuban peso|Cuban pesos|Cuban Peso|2|1
+C CVE|CVE|CVE|Cape Verdean escudo|Cape Verdean escudos|Cape Verdean Escudo|2|1
+C CZK|CZK|Kč|Czech koruna|Czech korunas|Czech Koruna|2|1
+C DJF|DJF|DJF|Djiboutian franc|Djiboutian francs|Djiboutian Franc|0|1
+C DKK|DKK|kr|Danish krone|Danish kroner|Danish Krone|2|1
+C DOP|DOP|$|Dominican peso|Dominican pesos|Dominican Peso|2|1
+C DZD|DZD|DZD|Algerian dinar|Algerian dinars|Algerian Dinar|2|1
+C EGP|EGP|E£|Egyptian pound|Egyptian pounds|Egyptian Pound|2|1
+C ERN|ERN|ERN|Eritrean nakfa|Eritrean nakfas|Eritrean Nakfa|2|1
+C ESP|ESP|ESP|ESP|ESP||0|0
+C ETB|ETB|ETB|Ethiopian birr|Ethiopian birrs|Ethiopian Birr|2|1
+C EUR|€|€|euro|euros|Euro|2|1
+C FJD|FJD|$|Fijian dollar|Fijian dollars|Fijian Dollar|2|1
+C FKP|FKP|£|Falkland Islands pound|Falkland Islands pounds|Falkland Islands Pound|2|1
+C GBP|£|£|British pound|British pounds|British Pound|2|1
+C GEL|GEL|₾|Georgian lari|Georgian laris|Georgian Lari|2|1
+C GHS|GHS|GH₵|Ghanaian cedi|Ghanaian cedis|Ghanaian Cedi|2|1
+C GIP|GIP|£|Gibraltar pound|Gibraltar pounds|Gibraltar Pound|2|1
+C GMD|GMD|GMD|Gambian dalasi|Gambian dalasis|Gambian Dalasi|2|1
+C GNF|GNF|FG|Guinean franc|Guinean francs|Guinean Franc|0|1
+C GTQ|GTQ|Q|Guatemalan quetzal|Guatemalan quetzals|Guatemalan Quetzal|2|1
+C GYD|GYD|$|Guyanaese dollar|Guyanaese dollars|Guyanaese Dollar|2|1
+C HKD|HK$|$|Hong Kong dollar|Hong Kong dollars|Hong Kong Dollar|2|1
+C HNL|HNL|L|Honduran lempira|Honduran lempiras|Honduran Lempira|2|1
+C HRK|HRK|kn|Croatian kuna|Croatian kunas|Croatian Kuna|2|1
+C HTG|HTG|HTG|Haitian gourde|Haitian gourdes|Haitian Gourde|2|1
+C HUF|HUF|Ft|Hungarian forint|Hungarian forints|Hungarian Forint|0|1
+C IDR|IDR|Rp|Indonesian rupiah|Indonesian rupiahs|Indonesian Rupiah|0|1
+C ILS|₪|₪|Israeli new shekel|Israeli new shekels|Israeli New Shekel|2|1
+C INR|₹|₹|Indian rupee|Indian rupees|Indian Rupee|2|1
+C IQD|IQD|IQD|Iraqi dinar|Iraqi dinars|Iraqi Dinar|0|1
+C IRR|IRR|IRR|Iranian rial|Iranian rials|Iranian Rial|0|1
+C ISK|ISK|kr|Icelandic króna|Icelandic krónur|Icelandic Króna|0|1
+C ITL|ITL|ITL|ITL|ITL||0|0
+C JMD|JMD|$|Jamaican dollar|Jamaican dollars|Jamaican Dollar|2|1
+C JOD|JOD|JOD|Jordanian dinar|Jordanian dinars|Jordanian Dinar|3|1
+C JPY|¥|¥|Japanese yen|Japanese yen|Japanese Yen|0|1
+C KES|KES|KES|Kenyan shilling|Kenyan shillings|Kenyan Shilling|2|1
+C KGS|KGS|⃀|Kyrgyz som|Kyrgyz soms|Kyrgyz Som|2|1
+C KHR|KHR|៛|Cambodian riel|Cambodian riels|Cambodian Riel|2|1
+C KMF|KMF|CF|Comorian franc|Comorian francs|Comorian Franc|0|1
+C KPW|KPW|₩|North Korean won|North Korean won|North Korean Won|0|1
+C KRW|₩|₩|South Korean won|South Korean won|South Korean Won|0|1
+C KWD|KWD|KWD|Kuwaiti dinar|Kuwaiti dinars|Kuwaiti Dinar|3|1
+C KYD|KYD|$|Cayman Islands dollar|Cayman Islands dollars|Cayman Islands Dollar|2|1
+C KZT|KZT|₸|Kazakhstani tenge|Kazakhstani tenges|Kazakhstani Tenge|2|1
+C LAK|LAK|₭|Laotian kip|Laotian kips|Laotian Kip|0|1
+C LBP|LBP|L£|Lebanese pound|Lebanese pounds|Lebanese Pound|0|1
+C LKR|LKR|Rs|Sri Lankan rupee|Sri Lankan rupees|Sri Lankan Rupee|2|1
+C LRD|LRD|$|Liberian dollar|Liberian dollars|Liberian Dollar|2|1
+C LSL|LSL|LSL|Lesotho loti|Lesotho lotis|Lesotho Loti|2|1
+C LUF|LUF|LUF|LUF|LUF||0|0
+C LYD|LYD|LYD|Libyan dinar|Libyan dinars|Libyan Dinar|3|1
+C MAD|MAD|MAD|Moroccan dirham|Moroccan dirhams|Moroccan Dirham|2|1
+C MDL|MDL|MDL|Moldovan leu|Moldovan lei|Moldovan Leu|2|1
+C MGA|MGA|Ar|Malagasy ariary|Malagasy ariaries|Malagasy Ariary|0|1
+C MGF|MGF|MGF|MGF|MGF||0|0
+C MKD|MKD|MKD|Macedonian denar|Macedonian denari|Macedonian Denar|2|1
+C MMK|MMK|K|Myanmar kyat|Myanmar kyats|Myanmar Kyat|0|1
+C MNT|MNT|₮|Mongolian tugrik|Mongolian tugriks|Mongolian Tugrik|2|1
+C MOP|MOP|MOP|Macanese pataca|Macanese patacas|Macanese Pataca|2|1
+C MRO|MRO|MRO|MRO|MRO||0|0
+C MRU|MRU|MRU|Mauritanian ouguiya|Mauritanian ouguiyas|Mauritanian Ouguiya|2|1
+C MUR|MUR|Rs|Mauritian rupee|Mauritian rupees|Mauritian Rupee|2|1
+C MVR|MVR|MVR|Maldivian rufiyaa|Maldivian rufiyaas|Maldivian Rufiyaa|2|1
+C MWK|MWK|MWK|Malawian kwacha|Malawian kwachas|Malawian Kwacha|2|1
+C MXN|MX$|$|Mexican peso|Mexican pesos|Mexican Peso|2|1
+C MYR|MYR|RM|Malaysian ringgit|Malaysian ringgits|Malaysian Ringgit|2|1
+C MZN|MZN|MZN|Mozambican metical|Mozambican meticals|Mozambican Metical|2|1
+C NAD|NAD|$|Namibian dollar|Namibian dollars|Namibian Dollar|2|1
+C NGN|NGN|₦|Nigerian naira|Nigerian nairas|Nigerian Naira|2|1
+C NIO|NIO|C$|Nicaraguan córdoba|Nicaraguan córdobas|Nicaraguan Córdoba|2|1
+C NOK|NOK|kr|Norwegian krone|Norwegian kroner|Norwegian Krone|2|1
+C NPR|NPR|Rs|Nepalese rupee|Nepalese rupees|Nepalese Rupee|2|1
+C NZD|NZ$|$|New Zealand dollar|New Zealand dollars|New Zealand Dollar|2|1
+C OMR|OMR|OMR|Omani rial|Omani rials|Omani Rial|3|1
+C PAB|PAB|PAB|Panamanian balboa|Panamanian balboas|Panamanian Balboa|2|1
+C PEN|PEN|PEN|Peruvian sol|Peruvian soles|Peruvian Sol|2|1
+C PGK|PGK|PGK|Papua New Guinean kina|Papua New Guinean kina|Papua New Guinean Kina|2|1
+C PHP|₱|₱|Philippine peso|Philippine pesos|Philippine Peso|2|1
+C PKR|PKR|Rs|Pakistani rupee|Pakistani rupees|Pakistani Rupee|0|1
+C PLN|PLN|zł|Polish zloty|Polish zlotys|Polish Zloty|2|1
+C PYG|PYG|₲|Paraguayan guarani|Paraguayan guaranis|Paraguayan Guarani|0|1
+C QAR|QAR|QAR|Qatari riyal|Qatari riyals|Qatari Riyal|2|1
+C RON|RON|lei|Romanian leu|Romanian lei|Romanian Leu|2|1
+C RSD|RSD|RSD|Serbian dinar|Serbian dinars|Serbian Dinar|0|1
+C RUB|RUB|₽|Russian ruble|Russian rubles|Russian Ruble|2|1
+C RWF|RWF|RF|Rwandan franc|Rwandan francs|Rwandan Franc|0|1
+C SAR|SAR|SAR|Saudi riyal|Saudi riyals|Saudi Riyal|2|1
+C SBD|SBD|$|Solomon Islands dollar|Solomon Islands dollars|Solomon Islands Dollar|2|1
+C SCR|SCR|SCR|Seychellois rupee|Seychellois rupees|Seychellois Rupee|2|1
+C SDG|SDG|SDG|Sudanese pound|Sudanese pounds|Sudanese Pound|2|1
+C SEK|SEK|kr|Swedish krona|Swedish kronor|Swedish Krona|2|1
+C SGD|SGD|$|Singapore dollar|Singapore dollars|Singapore Dollar|2|1
+C SHP|SHP|£|St. Helena pound|St. Helena pounds|St. Helena Pound|2|1
+C SLL|SLL|SLL|Sierra Leonean leone (1964—2022)|Sierra Leonean leones (1964—2022)|Sierra Leonean Leone (1964—2022)|0|1
+C SOS|SOS|SOS|Somali shilling|Somali shillings|Somali Shilling|0|1
+C SRD|SRD|$|Surinamese dollar|Surinamese dollars|Surinamese Dollar|2|1
+C SSP|SSP|£|South Sudanese pound|South Sudanese pounds|South Sudanese Pound|2|1
+C STD|STD|STD|STD|STD||0|0
+C STN|STN|Db|São Tomé & Príncipe dobra|São Tomé & Príncipe dobras|São Tomé & Príncipe Dobra|2|1
+C SVC|SVC|SVC|Salvadoran colón|Salvadoran colones|Salvadoran Colón|2|1
+C SYP|SYP|£|Syrian pound|Syrian pounds|Syrian Pound|0|1
+C SZL|SZL|SZL|Swazi lilangeni|Swazi emalangeni|Swazi Lilangeni|2|1
+C THB|THB|฿|Thai baht|Thai baht|Thai Baht|2|1
+C TJS|TJS|TJS|Tajikistani somoni|Tajikistani somonis|Tajikistani Somoni|2|1
+C TMM|TMM|TMM|TMM|TMM||0|0
+C TMT|TMT|TMT|Turkmenistani manat|Turkmenistani manat|Turkmenistani Manat|2|1
+C TND|TND|TND|Tunisian dinar|Tunisian dinars|Tunisian Dinar|3|1
+C TOP|TOP|T$|Tongan paʻanga|Tongan paʻanga|Tongan Paʻanga|2|1
+C TRL|TRL|TRL|TRL|TRL||0|0
+C TRY|TRY|₺|Turkish lira|Turkish Lira|Turkish Lira|2|1
+C TTD|TTD|$|Trinidad & Tobago dollar|Trinidad & Tobago dollars|Trinidad & Tobago Dollar|2|1
+C TWD|NT$|$|New Taiwan dollar|New Taiwan dollars|New Taiwan Dollar|2|1
+C TZS|TZS|TZS|Tanzanian shilling|Tanzanian shillings|Tanzanian Shilling|2|1
+C UAH|UAH|₴|Ukrainian hryvnia|Ukrainian hryvnias|Ukrainian Hryvnia|2|1
+C UGX|UGX|UGX|Ugandan shilling|Ugandan shillings|Ugandan Shilling|0|1
+C USD|$|$|US dollar|US dollars|US Dollar|2|1
+C UYI|UYI|UYI|UYI|UYI||0|0
+C UYU|UYU|$|Uruguayan peso|Uruguayan pesos|Uruguayan Peso|2|1
+C UYW|UYW|UYW|UYW|UYW||4|0
+C UZS|UZS|UZS|Uzbekistani som|Uzbekistani som|Uzbekistani Som|2|1
+C VES|VES|VES|Venezuelan bolívar|Venezuelan bolívars|Venezuelan Bolívar|2|1
+C VND|₫|₫|Vietnamese dong|Vietnamese dong|Vietnamese Dong|0|1
+C VUV|VUV|VUV|Vanuatu vatu|Vanuatu vatus|Vanuatu Vatu|0|1
+C WST|WST|WST|Samoan tala|Samoan tala|Samoan Tala|2|1
+C XAF|FCFA|FCFA|Central African CFA franc|Central African CFA francs|Central African CFA Franc|0|1
+C XCD|EC$|$|East Caribbean dollar|East Caribbean dollars|East Caribbean Dollar|2|1
+C XDR|XDR|XDR|special drawing rights|special drawing rights|Special Drawing Rights|2|1
+C XOF|F CFA|F CFA|West African CFA franc|West African CFA francs|West African CFA Franc|0|1
+C XPF|CFPF|CFPF|CFP franc|CFP francs|CFP Franc|0|1
+C XSU|XSU|XSU|Sucre|Sucres|Sucre|2|1
+C YER|YER|YER|Yemeni rial|Yemeni rials|Yemeni Rial|0|1
+C ZAR|ZAR|R|South African rand|South African rand|South African Rand|2|1
+C ZMK|ZMK|ZMK|ZMK|ZMK||0|0
+C ZMW|ZMW|ZK|Zambian kwacha|Zambian kwachas|Zambian Kwacha|2|1
+C ZWD|ZWD|ZWD|ZWD|ZWD||0|0
+C ZWL|ZWL|ZWL|Zimbabwean dollar (2009–2024)|Zimbabwean dollars (2009–2024)|Zimbabwean Dollar (2009–2024)|2|1

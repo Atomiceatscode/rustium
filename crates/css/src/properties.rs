@@ -2110,6 +2110,26 @@ pub(crate) fn image(c: &mut Cur) -> Option<Image> {
                     _ => None,
                 },
                 "image-set" => image_set(&mut a),
+                "paint" => {
+                    let Some(Token::Ident(name)) = a.bump() else { return None };
+                    let mut arguments = Vec::new();
+                    while !a.done() {
+                        a.eat(&Token::Comma).then_some(())?;
+                        let from = a.i;
+                        while a.peek().is_some_and(|t| *t != Token::Comma) {
+                            if a.enter().is_none() {
+                                a.bump();
+                            }
+                        }
+                        let mut one = a.t[from..a.i].to_vec();
+                        while one.last() == Some(&Token::Whitespace) {
+                            one.pop();
+                        }
+                        (!one.is_empty()).then_some(())?;
+                        arguments.push(one);
+                    }
+                    Some(Image::Paint(Rc::new(crate::style::PaintCall { name: name.clone(), arguments })))
+                }
                 "light-dark" => {
                     let light = image(&mut a)?;
                     a.eat(&Token::Comma).then_some(())?;

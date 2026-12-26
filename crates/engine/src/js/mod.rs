@@ -16,13 +16,14 @@ pub(crate) mod css;
 pub(crate) mod custom;
 mod event;
 pub(crate) mod frames;
-mod geometry;
+pub(crate) mod geometry;
 pub(crate) mod holders;
 pub(crate) mod html;
 pub(crate) mod markup;
 mod caches;
 pub(crate) mod carry;
 mod audio;
+pub(crate) mod drawing;
 mod webgl;
 mod service;
 mod files;
@@ -241,6 +242,9 @@ pub(crate) fn node_arg(vm: &mut Vm, args: &[Value], i: usize) -> Res<NodeId> {
 }
 pub(crate) fn optional_node(vm: &mut Vm, args: &[Value], i: usize) -> Res<Option<NodeId>> {
     if arg(args, i).is_nullish() {
+        return Ok(None);
+    }
+    if collection::attr_of(vm, arg(args, i)).is_some() {
         return Ok(None);
     }
     node_arg(vm, args, i).map(Some)
@@ -1199,6 +1203,7 @@ pub(crate) fn install(vm: &mut Vm) {
     files::natives(vm, natives);
     service::natives(vm, natives);
     audio::natives(vm, natives);
+    drawing::natives(vm, natives);
     crypto::natives(vm, natives);
     custom::natives(vm, natives);
     webgl::natives(vm, natives);

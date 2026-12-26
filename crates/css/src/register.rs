@@ -255,6 +255,28 @@ impl Property {
     }
 }
 
+/// What a value of a type is, and the values in it.
+pub(crate) fn kind_of(kind: &str, value: &[Token]) -> Option<(&'static str, Vec<String>)> {
+    Property { syntax: syntax(kind)?, inherits: false, initial: None }.items(value)
+}
+impl Property {
+    fn items(&self, value: &[Token]) -> Option<(&'static str, Vec<String>)> {
+        let part = self.common(value, value)?;
+        let kind = match part.kind {
+            Kind::Color => "color",
+            Kind::Transform => "transform",
+            Kind::Image => "image",
+            Kind::Url => "url",
+            Kind::String => "string",
+            Kind::Ident | Kind::Word(_) => "ident",
+            _ => "number",
+        };
+        let whole = part.is_transforms() || part.many == Many::One;
+        let l = if whole { vec![value.to_vec()] } else { split(value) };
+        Some((kind, l.iter().map(|t| cssom::token_text(t)).collect()))
+    }
+}
+
 impl PropertyRule {
     pub fn inherits(&self) -> bool {
         self.property.inherits
@@ -386,19 +408,7 @@ impl Registry {
 
     /// What a computed value is and the values in it, for scripts.
     pub fn items(&self, name: &str, value: &[Token]) -> Option<(&'static str, Vec<String>)> {
-        let part = self.0.get(name)?.common(value, value)?;
-        let kind = match part.kind {
-            Kind::Color => "color",
-            Kind::Transform => "transform",
-            Kind::Image => "image",
-            Kind::Url => "url",
-            Kind::String => "string",
-            Kind::Ident | Kind::Word(_) => "ident",
-            _ => "number",
-        };
-        let whole = part.is_transforms() || part.many == Many::One;
-        let l = if whole { vec![value.to_vec()] } else { split(value) };
-        Some((kind, l.iter().map(|t| cssom::token_text(t)).collect()))
+        self.0.get(name)?.items(value)
     }
 
     /// Whether only values of some type are allowed.
