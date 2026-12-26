@@ -996,6 +996,18 @@ constants(EventSource, { CONNECTING: 0, OPEN: 1, CLOSED: 2 });
 N.handlers(EventSource.prototype, ['open', 'message', 'error']);
 expose('EventSource', EventSource);
 
+/** Where a WebSocket is to connect to. Checks the protocols as well. */
+const socketAddress = (url, list, how) => {
+  const p = N.url(url, N.baseUrl());
+  if (!p) throw error('SyntaxError', `${how}: The URL '${url}' is invalid.`);
+  const u = new URL(p[HREF]);
+  if (u.protocol === 'http:') u.protocol = 'ws:'; else if (u.protocol === 'https:') u.protocol = 'wss:';
+  if (u.protocol !== 'ws:' && u.protocol !== 'wss:') throw error('SyntaxError', `${how}: The URL's scheme must be either 'http', 'https', 'ws', or 'wss'. '${u.protocol.slice(0, -1)}' is not allowed.`);
+  if (u.href.includes('#')) throw error('SyntaxError', `${how}: The URL contains a fragment identifier ('${u.hash.slice(1)}'). Fragment identifiers are not allowed in WebSocket URLs.`);
+  for (const x of list) if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(x)) throw error('SyntaxError', `${how}: The subprotocol '${x}' is invalid.`);
+  if (new Set(list).size !== list.length) throw error('SyntaxError', `${how}: The subprotocol list contains duplicates.`);
+  return u;
+};
 const liveSockets = new Set(); // Connections stay while something can still come from them.
 class WebSocket extends EventTarget {
   #url; #id; #origin; #state = 0; #type = 'blob'; #protocol = ''; #unsent = 0;
@@ -1004,14 +1016,7 @@ class WebSocket extends EventTarget {
     super();
     url = usv(url);
     const list = protocols !== null && typeof protocols === 'object' && callable(protocols[Symbol.iterator]) ? [...protocols].map((p) => `${p}`) : [`${protocols}`];
-    const p = N.url(url, N.baseUrl());
-    if (!p) throw error('SyntaxError', `Failed to construct 'WebSocket': The URL '${url}' is invalid.`);
-    const u = new URL(p[HREF]);
-    if (u.protocol === 'http:') u.protocol = 'ws:'; else if (u.protocol === 'https:') u.protocol = 'wss:';
-    if (u.protocol !== 'ws:' && u.protocol !== 'wss:') throw error('SyntaxError', `Failed to construct 'WebSocket': The URL's scheme must be either 'http', 'https', 'ws', or 'wss'. '${u.protocol.slice(0, -1)}' is not allowed.`);
-    if (u.href.includes('#')) throw error('SyntaxError', `Failed to construct 'WebSocket': The URL contains a fragment identifier ('${u.hash.slice(1)}'). Fragment identifiers are not allowed in WebSocket URLs.`);
-    for (const x of list) if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(x)) throw error('SyntaxError', `Failed to construct 'WebSocket': The subprotocol '${x}' is invalid.`);
-    if (new Set(list).size !== list.length) throw error('SyntaxError', "Failed to construct 'WebSocket': The subprotocol list contains duplicates.");
+    const u = socketAddress(url, list, "Failed to construct 'WebSocket'");
     this.#url = u.href; this.#origin = u.origin;
     liveSockets.add(this);
     this.#id = N.socket(u.href, list, (kind, a, reason, wasClean) => {

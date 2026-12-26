@@ -4,7 +4,11 @@ use super::*;
 use std::time::Duration;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Devices::Geolocation::{GeolocationAccessStatus, Geolocator, PositionAccuracy};
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
+use windows::core::BOOL;
+use windows::Win32::Foundation::{GlobalFree, FILETIME, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Threading::GetSystemTimes;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::Media::Speech::*;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::DataExchange::*;
@@ -487,4 +491,97 @@ pub fn colour(now: [u8; 3]) -> Option<[u8; 3]> {
     };
     // SAFETY: the structure and its colours live through the call.
     unsafe { ChooseColorW(&mut c) }.as_bool().then(|| [0, 8, 16].map(|s| (c.rgbResult.0 >> s) as u8))
+}
+
+/// How long the processors have had nothing to do, and how long they have
+/// been there, in units of 100 ns.
+pub fn times() -> (u64, u64) {
+    let (mut idle, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
+    // SAFETY: a plain call that fills three structures.
+    if unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) }.is_err() {
+        return (0, 0);
+    }
+    let n = |t: FILETIME| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
+    // The kernel's time has that of idleness in it.
+    (n(idle), n(kernel) + n(user))
+}
+
+pub fn screens() -> Vec<Screen> {
+    unsafe extern "system" fn add(m: HMONITOR, _: HDC, _: *mut RECT, l: LPARAM) -> BOOL {
+        let mut i = MONITORINFOEXW::default();
+        i.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        // SAFETY: `l` is the list below, and `i` says how large it is.
+        unsafe {
+            if GetMonitorInfoW(m, &mut i.monitorInfo).as_bool() {
+                let (mut x, mut y) = (96, 96);
+                let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut x, &mut y);
+                let r = |r: RECT| [r.left, r.top, r.right - r.left, r.bottom - r.top];
+                let mut d = DISPLAY_DEVICEW { cb: size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+                let _ = EnumDisplayDevicesW(PCWSTR(i.szDevice.as_ptr()), 0, &mut d, 0);
+                let end = d.DeviceString.iter().position(|&c| c == 0).unwrap_or(0);
+                (*(l.0 as *mut Vec<Screen>)).push(Screen {
+                    name: String::from_utf16_lossy(&d.DeviceString[..end]),
+                    all: r(i.monitorInfo.rcMonitor),
+                    free: r(i.monitorInfo.rcWork),
+                    scale: x as f64 / 96.0,
+                    first: i.monitorInfo.dwFlags & 1 != 0,
+                });
+            }
+        }
+        true.into()
+    }
+    let mut l: Vec<Screen> = Vec::new();
+    // SAFETY: the list outlives the call.
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(add), LPARAM(&mut l as *mut _ as isize));
+    }
+    l
+}
+
+/// What the hooks below have seen: nothing yet, a click, or a wish to stop.
+static SEEN: AtomicU32 = AtomicU32::new(0);
+pub fn pixel(stop: &AtomicBool) -> Option<[u8; 3]> {
+    unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if code >= 0 && matches!(w.0 as u32, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP) {
+            if matches!(w.0 as u32, WM_LBUTTONUP | WM_RBUTTONUP) {
+                SEEN.store(if w.0 as u32 == WM_LBUTTONUP { 1 } else { 2 }, Ordering::Relaxed);
+            }
+            // The click is only for us.
+            return LRESULT(1);
+        }
+        // SAFETY: passes on what the system gave.
+        unsafe { CallNextHookEx(None, code, w, l) }
+    }
+    unsafe extern "system" fn keys(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+        // SAFETY: the system hands over such a structure with each key.
+        unsafe {
+            if code >= 0 && (*(l.0 as *const KBDLLHOOKSTRUCT)).vkCode == VK_ESCAPE.0 as u32 {
+                SEEN.store(2, Ordering::Relaxed);
+                return LRESULT(1);
+            }
+            CallNextHookEx(None, code, w, l)
+        }
+    }
+    SEEN.store(0, Ordering::Relaxed);
+    // SAFETY: the hooks are taken away again below, in the thread that set them.
+    unsafe {
+        let a = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), None, 0).ok()?;
+        let b = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keys), None, 0).ok();
+        while SEEN.load(Ordering::Relaxed) == 0 && !stop.load(Ordering::Relaxed) {
+            let mut m = MSG::default();
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {}
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = UnhookWindowsHookEx(a);
+        b.map(|b| UnhookWindowsHookEx(b));
+        if SEEN.load(Ordering::Relaxed) != 1 {
+            return None;
+        }
+        let mut p = POINT::default();
+        GetCursorPos(&mut p).ok()?;
+        let dc = GetDC(None);
+        let c = GetPixel(dc, p.x, p.y).0;
+        ReleaseDC(None, dc);
+        (c != u32::MAX).then_some([c as u8, (c >> 8) as u8, (c >> 16) as u8])
+    }
 }

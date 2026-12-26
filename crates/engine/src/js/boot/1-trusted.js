@@ -43,10 +43,26 @@ const endpoints = () => {
   }
   return l;
 };
+/** What reports of some types have inside. */
+const REPORT_BODIES = {};
+{
+  const kept = new WeakMap();
+  class ReportBody { constructor(key = 0) { secret(key); } toJSON() { const d = kept.get(this); if (!d) throw new TypeError('Illegal invocation'); return { ...d }; } }
+  expose('ReportBody', ReportBody);
+  const body = (type, name, keys) => {
+    const C = { [name]: class extends ReportBody { constructor(key = 0) { secret(key); super(SECRET); } } }[name];
+    for (const k of keys.split(' ')) extend(C.prototype, { get [k]() { const d = kept.get(this); if (!d) throw new TypeError('Illegal invocation'); return d[k]; } });
+    expose(name, C);
+    REPORT_BODIES[type] = (d) => { const o = new C(SECRET); kept.set(o, d); return o; };
+  };
+  body('csp-violation', 'CSPViolationReportBody', 'documentURL referrer blockedURL effectiveDirective originalPolicy sourceFile sample disposition statusCode lineNumber columnNumber');
+  body('integrity-violation', 'IntegrityViolationReportBody', 'documentURL blockedURL destination reportOnly');
+}
 const toJson = (v) => new TextEncoder().encode(JSON.stringify(v));
 let outgoing = [];
 /** Tells observers of something, and the endpoints with these names. */
 const giveReport = (type, body, groups = [], observed = true) => {
+  body = REPORT_BODIES[type]?.(body) ?? body;
   const url = N.url(N.pageUrl())[HREF].split('#')[0], r = { body, type, url };
   if (observed) {
     const l = pastReports.get(type) ?? [];

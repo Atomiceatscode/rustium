@@ -40,3 +40,12 @@ pub fn pick(_: &Choice) -> Option<Vec<PathBuf>> {
 pub fn colour(_: [u8; 3]) -> Option<[u8; 3]> {
     None
 }
+pub fn times() -> (u64, u64) {
+    (0, 0)
+}
+pub fn screens() -> Vec<Screen> {
+    Vec::new()
+}
+pub fn pixel(_: &AtomicBool) -> Option<[u8; 3]> {
+    None
+}

@@ -1002,11 +1002,14 @@ const partsRun = [], shared = { Object, Reflect, Map, WeakMap, TypeError, Promis
   Date, Number, String, Array, Math, RegExp, AbortSignal, AbortController, JSON, WeakSet, RangeError, SyntaxError, DOMException, Symbol, Uint8Array, BigInt, queueMicrotask, pairs, single, constants, navigator, clipboard: CLIPBOARD, newId, clone,
   isElement: (o, name) => o instanceof cls(name), baseURL: () => N.isPage() ? global.document.baseURI : pageParts()[0], atob, btoa, get DOMParser() { return cls('DOMParser'); }, isMedia: N.isPage() && isMedia,
   abortSignal, signalState, setSignal, sequence, usv, URL, origin, pageParts, isPage: N.isPage(), consent, askFor, permissionsSeen,
-  canvasOf, contextOf, offscreen, OffscreenCanvas, ImageData, imageBytes, ImageBitmap: global.ImageBitmap };
+  canvasOf, contextOf, offscreen, OffscreenCanvas, ImageData, imageBytes, ImageBitmap: global.ImageBitmap,
+  // Everything after the parts before `makers.js` needs is here.
+  makers: () => lazily(10), classes: (n) => ({ EventTarget, Event, DOMException, PerformanceEntry })[n] ?? (n === 'Screen' ? Screen : global[n]), DataView, ArrayBuffer, Float32Array, Float64Array, parseInt, Intl: global.Intl, isA, HREF, ORIGIN, PROTOCOL, HOSTNAME,
+  ReadableStream: global.ReadableStream, streams, socketAddress, Request: global.Request, requestState, bodies, headerList, load, QuotaExceededError: global.QuotaExceededError, uuid, screenStates, DOMRect: global.DOMRect, DOMPointReadOnly: global.DOMPointReadOnly, Element: global.Element };
 function lazily(i) { return partsRun[i] ??= N.part(i)(N, global, shared); }
 register('part', lazily);
 const isNavigator = (o) => { if (o !== navigator) throw new TypeError('Illegal invocation'); };
-const platformPart = () => lazily(2), devicePart = () => lazily(3), notePart = () => lazily(4), vitalsPart = () => lazily(6), filesPart = () => lazily(7);
+const platformPart = () => lazily(2), devicePart = () => lazily(3), notePart = () => lazily(4), vitalsPart = () => lazily(6), filesPart = () => lazily(7), portsPart = () => lazily(11), wirePart = () => lazily(12), offersPart = () => lazily(13);
 register('pickFor', (e) => { filesPart().pickFor(e).catch((e) => reportError(e)); });
 if (global.isSecureContext) {
   extend(Navigator.prototype, { get storageBuckets() { isNavigator(this); return filesPart().buckets; } });
@@ -1016,6 +1019,9 @@ if (global.isSecureContext) {
     showSaveFilePicker(options = undefined) { return filesPart().showSaveFilePicker(this, options); },
   });
   extend(Navigator.prototype, { get locks() { isNavigator(this); return platformPart().locks; }, get storage() { isNavigator(this); return platformPart().storage; }, get userAgentData() { isNavigator(this); return platformPart().userAgentData; } });
+  if (N.isPage() || N.serviceSelf()[0] === null) extend(Navigator.prototype, { get usb() { isNavigator(this); return portsPart().usb; }, get serial() { isNavigator(this); return portsPart().serial; } });
+  if (N.isPage() || N.serviceSelf()[0] !== null) extend(Navigator.prototype, { get hid() { isNavigator(this); return portsPart().hid; } });
+  for (const n of ['pushManager', 'sync', 'periodicSync', 'backgroundFetch', 'cookies', 'paymentManager']) extend(service.ServiceWorkerRegistration.prototype, { get [n]() { return portsPart().manager(this, service.idOf(this), n); } });
   if (N.isPage()) extend(global, { get cookieStore() { windowOnly(this ?? global); return platformPart().cookieStore; } });
 }
 extend(Navigator.prototype, { get mediaCapabilities() { isNavigator(this); return platformPart().mediaCapabilities; }, get permissions() { isNavigator(this); return PERMISSIONS; } });
@@ -1031,6 +1037,32 @@ Object.defineProperty(EventTarget.prototype.when, 'length', { value: 1, configur
 if (N.isPage()) {
   /** Attributes and methods that a part has. */
   const lend = (target, names, check) => { for (const n of names) extend(target, { get [n]() { check(this); return devicePart()[n]; } }); };
+  const offer = (target, names, check) => { for (const n of names) extend(target, { get [n]() { check(this); return offersPart()[n]; } }); };
+  offer(global, ['launchQueue', 'crashReport', 'viewport', 'styleMedia'], (t) => windowOnly(t ?? global));
+  offer(Navigator.prototype, ['windowControlsOverlay'], isNavigator);
+  {
+    // What pages find of the browser itself, from its times as a shop for apps.
+    const timing = () => { const t = performance.timing, s = (v) => v ? v / 1000 : 0; return { requestTime: s(t.requestStart || t.fetchStart), startLoadTime: s(t.fetchStart), commitLoadTime: s(t.responseStart), finishDocumentLoadTime: s(t.domContentLoadedEventEnd), finishLoadTime: s(t.loadEventEnd), firstPaintTime: s(t.responseEnd), firstPaintAfterLoadTime: 0, navigationType: 'Other', wasFetchedViaSpdy: false, wasNpnNegotiated: false, npnNegotiatedProtocol: 'unknown', wasAlternateProtocolAvailable: false, connectionInfo: 'http/1.1' }; };
+    const values = (l) => Object.fromEntries(l.map((n) => [n.toUpperCase(), n]));
+    global.chrome = {
+      loadTimes: { loadTimes() { return timing(); } }.loadTimes,
+      csi: { csi() { const t = performance.timing; return { onloadT: t.domContentLoadedEventEnd, startE: t.navigationStart, pageT: performance.now(), tran: 15 }; } }.csi,
+      app: { isInstalled: false, getDetails() { return null; }, getIsInstalled() { return false; }, installState(f) { f?.('not_installed'); }, runningState() { return 'cannot_run'; }, InstallState: values(['disabled', 'installed', 'not_installed']), RunningState: values(['cannot_run', 'ready_to_run', 'running']) },
+    };
+  }
+  if (global.isSecureContext) {
+    offer(Navigator.prototype, ['bluetooth', 'login', 'managed', 'presentation', 'xr'], isNavigator);
+    extend(Navigator.prototype, {
+      async requestMIDIAccess(options = undefined) { isNavigator(this); return offersPart().requestMIDIAccess(options); },
+      async share(data = undefined) { isNavigator(this); return offersPart().share(data); },
+      canShare(data = undefined) { isNavigator(this); return offersPart().canShare(data); },
+    });
+    extend(global, {
+      async queryLocalFonts(options = undefined) { windowOnly(this ?? global); return offersPart().queryLocalFonts(options); },
+      async getScreenDetails() { windowOnly(this ?? global); return offersPart().getScreenDetails(); },
+      fetchLater(input, init = undefined) { windowOnly(this ?? global); need(arguments, 1, 'fetchLater', 'Window'); return wirePart().fetchLater(input, init); },
+    });
+  }
   lend(Navigator.prototype, ['connection', 'geolocation', 'mediaSession', 'plugins', 'mimeTypes', 'scheduling', 'ink'], isNavigator);
   if (global.isSecureContext) {
     lend(Navigator.prototype, ['wakeLock', 'keyboard', 'virtualKeyboard', 'credentials', 'devicePosture'], isNavigator);

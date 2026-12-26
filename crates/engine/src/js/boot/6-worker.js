@@ -67,7 +67,7 @@
 
 /** What the global object of a worker has besides the language. */
 const IN_WORKERS = `AbortController AbortSignal AggregateError Array ArrayBuffer AsyncDisposableStack Atomics BigInt BigInt64Array BigUint64Array Blob Boolean
-BroadcastChannel ByteLengthQueuingStrategy CSSKeywordValue CSSMathClamp CSSMathInvert CSSMathMax CSSMathMin CSSMathNegate CSSMathProduct CSSMathSum
+BackgroundFetchManager BackgroundFetchRecord BackgroundFetchRegistration BroadcastChannel ByteLengthQueuingStrategy CSSKeywordValue CSSMathClamp CSSMathInvert CSSMathMax CSSMathMin CSSMathNegate CSSMathProduct CSSMathSum
 CSSMathValue CSSNumericArray CSSNumericValue CSSSkewX CSSSkewY CSSStyleValue CSSUnitValue CSSUnparsedValue Cache CacheStorage CanvasGradient CanvasPattern
 CloseEvent CompressionStream CountQueuingStrategy Crypto CryptoKey CustomEvent DOMException DOMMatrix DOMMatrixReadOnly DOMPoint DOMPointReadOnly DOMQuad
 DOMRect DOMRectReadOnly DOMStringList DataView Date DecompressionStream DisposableStack Error ErrorEvent EvalError Event EventSource EventTarget File
@@ -84,7 +84,9 @@ TextEncoderStream TextMetrics TransformStream TransformStreamDefaultController T
 TrustedTypePolicyFactory TypeError URIError URL URLPattern URLSearchParams Uint16Array Uint32Array Uint8Array Uint8ClampedArray UserActivation WeakMap
 WeakRef WeakSet WebAssembly WebSocket Worker WritableStream WritableStreamDefaultController WritableStreamDefaultWriter XMLHttpRequest
 XMLHttpRequestEventTarget XMLHttpRequestUpload console decodeURI decodeURIComponent encodeURI encodeURIComponent escape eval globalThis isFinite isNaN
-parseFloat parseInt undefined unescape`.split(/\s+/);
+parseFloat parseInt undefined unescape PressureObserver PressureRecord PushManager PushSubscription PushSubscriptionOptions Serial SerialPort SyncManager USB USBAlternateInterface
+USBConfiguration USBConnectionEvent USBDevice USBEndpoint USBInTransferResult USBInterface USBIsochronousInTransferPacket USBIsochronousInTransferResult
+USBIsochronousOutTransferPacket USBIsochronousOutTransferResult USBOutTransferResult WebSocketError WebSocketStream`.split(/\s+/);
 
 register('workerScope', (which, module, name) => {
   const shared = which === 1, serves = which === 2;
@@ -102,7 +104,7 @@ register('workerScope', (which, module, name) => {
   const location = new WorkerLocation(SECRET);
 
   class WorkerNavigator { constructor(key = 0) { secret(key); } }
-  for (const n of ['permissions', 'hardwareConcurrency', 'appCodeName', 'appName', 'appVersion', 'platform', 'product', 'userAgent', 'language', 'languages', 'onLine', 'connection', 'deviceMemory', 'userAgentData', 'locks', 'storage', 'storageBuckets', 'mediaCapabilities'])
+  for (const n of ['permissions', 'hardwareConcurrency', 'appCodeName', 'appName', 'appVersion', 'platform', 'product', 'userAgent', 'language', 'languages', 'onLine', 'connection', 'deviceMemory', 'userAgentData', 'locks', 'storage', 'storageBuckets', 'mediaCapabilities', 'usb', 'hid', 'serial'])
     if (n in navigator) Object.defineProperty(WorkerNavigator.prototype, n, { get: { [`get ${n}`]() { return navigator[n]; } }[`get ${n}`], enumerable: true, configurable: true });
   const own = new WorkerNavigator(SECRET);
 

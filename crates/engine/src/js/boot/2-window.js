@@ -1728,12 +1728,15 @@ class ScreenOrientation extends EventTarget { constructor(key = 0) { secret(key)
 N.handlers(ScreenOrientation.prototype, ['change']);
 expose('ScreenOrientation', ScreenOrientation);
 const orientation = single(ScreenOrientation, new ScreenOrientation(SECRET));
+/** The sizes of screens that are not simply the one of the page. */
+const screenStates = new WeakMap();
 class Screen extends EventTarget {
   constructor(key = 0) { secret(key); super(); }
-  get width() { return N.window('closed') ? 0 : Math.round(N.viewport()[6]); } get height() { return N.window('closed') ? 0 : Math.round(N.viewport()[7]); }
-  get availWidth() { return this.width; } get availHeight() { return this.height; } get availLeft() { return 0; } get availTop() { return 0; }
-  get colorDepth() { return 24; } get pixelDepth() { return 24; } get orientation() { return orientation; } get isExtended() { return false; }
+  get width() { return screenStates.get(this)?.width ?? (N.window('closed') ? 0 : Math.round(N.viewport()[6])); } get height() { return screenStates.get(this)?.height ?? (N.window('closed') ? 0 : Math.round(N.viewport()[7])); }
+  get availWidth() { return screenStates.get(this)?.availWidth ?? this.width; } get availHeight() { return screenStates.get(this)?.availHeight ?? this.height; } get availLeft() { return screenStates.get(this)?.availLeft ?? 0; } get availTop() { return screenStates.get(this)?.availTop ?? 0; }
+  get colorDepth() { return 24; } get pixelDepth() { return 24; } get orientation() { return orientation; }
 }
+if (global.isSecureContext) { extend(Screen.prototype, { get isExtended() { return N.allows('window-management') && N.screens().length > 11; } }); N.handlers(Screen.prototype, ['change']); }
 expose('Screen', Screen);
 const screen = single(Screen, new Screen(SECRET));
 class BarProp { constructor(key = 0) { secret(key); } get visible() { return !N.window('popup'); } }
@@ -1801,7 +1804,7 @@ const win = N.window('self');
 const named = (how, name, f) => Object.defineProperty(how === 'set' ? ({ f(v) { return f.call(this, v); } }).f : ({ f() { return f.call(this); } }).f, 'name', { value: `${how} ${name}`, configurable: true });
 /** Members of windows work with nothing else. */
 function windowOnly(t) {
-  if (t === null || t === win || typeof t === 'object' && t.window === t) return;
+  if (t === null || t === win || t === global || typeof t === 'object' && t.window === t) return;
   throw new TypeError('Illegal invocation');
 }
 const scrolling = (how) => function (...a) { try { windowOnly(this ?? win); } catch (e) { return Promise.reject(e); } return how(...a); };

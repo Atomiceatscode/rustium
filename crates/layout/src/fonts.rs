@@ -400,6 +400,38 @@ impl FontContext {
         self.local_face(name).is_some()
     }
 
+    /// The installed faces: their PostScript and full names, family and style.
+    pub fn local_fonts(&self) -> Vec<[String; 4]> {
+        use ttf_parser::name_id::{FULL_NAME, SUBFAMILY, TYPOGRAPHIC_SUBFAMILY};
+        let mut out: Vec<[String; 4]> = Vec::new();
+        for f in self.db.faces() {
+            let family = f.families.first().map(|f| f.0.clone()).unwrap_or_default();
+            let (mut full, mut style) = (String::new(), String::new());
+            self.db.with_face_data(f.id, |data, index| {
+                let Ok(face) = ttf_parser::Face::parse(data, index) else { return };
+                // The English names, which come with this number on Windows.
+                let name = |id: u16| face.names().into_iter().filter(|n| n.name_id == id && n.language_id == 0x409).find_map(|n| n.to_string());
+                full = name(FULL_NAME).unwrap_or_default();
+                style = name(TYPOGRAPHIC_SUBFAMILY).or_else(|| name(SUBFAMILY)).unwrap_or_default();
+            });
+            if full.is_empty() {
+                full = f.post_script_name.clone();
+            }
+            if style.is_empty() {
+                style = "Regular".into();
+            }
+            out.push([f.post_script_name.clone(), full, family, style]);
+        }
+        out.sort();
+        out.dedup_by(|a, b| a[0] == b[0]);
+        out
+    }
+    /// The file of the installed face with a PostScript name.
+    pub fn local_file(&self, name: &str) -> Option<Vec<u8>> {
+        let id = self.db.faces().find(|f| f.post_script_name == name)?.id;
+        self.db.with_face_data(id, |data, _| data.to_vec())
+    }
+
     // Faces are kept for the life of the process, so font data is leaked
     // rather than threading a lifetime through every layout structure.
     fn add_face(

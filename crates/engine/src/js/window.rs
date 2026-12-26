@@ -111,11 +111,13 @@ pub(crate) fn next_wake(core: &Core) -> Option<Instant> {
         return Some(Instant::now());
     }
     let refits = core.refitted && !core.choosing.is_empty();
-    let holds = core.transition.holds();
+    // Nobody sees frames of a hidden page.
+    let holds = core.transition.holds() || core.js.scripts.hidden;
     let frame = !holds && (core.transition.on || refits || !t.frames.is_empty() || (t.watching && t.seen != core.generation));
     let frame = frame.then_some(t.last_frame + FRAME);
     let glide = core.is_moving().then_some(core.motion.now + FRAME);
-    let vitals = super::vitals::wake(core).map(|w| w.max(t.last_frame + FRAME));
+    let glide = glide.filter(|_| !core.js.scripts.hidden);
+    let vitals = super::vitals::wake(core).filter(|_| !core.js.scripts.hidden).map(|w| w.max(t.last_frame + FRAME));
     let frame = [frame, glide, vitals, super::motion::wake(core).filter(|_| !holds)].into_iter().flatten().reduce(f64::min);
     let timer = t.list.iter().map(|t| t.due).reduce(f64::min);
     let due = match (frame, timer) {
@@ -187,7 +189,7 @@ pub(super) fn tick_until(vm: &mut Vm, end: Option<Instant>) {
         }
     }
     let time = now(vm);
-    let holds = core(vm).transition.holds();
+    let holds = core(vm).transition.holds() || js(vm).scripts.hidden;
     if time - core(vm).motion.now >= FRAME - 1.0 && !holds {
         super::motion::frame(vm, time);
         core(vm).step_glides(time);
@@ -905,6 +907,7 @@ fn open_socket(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     let list = vm.array_like(arg(args, 1))?;
     let protocols = list.into_iter().map(|p| vm.to_text(p)).collect::<Res<Vec<_>>>()?;
     let ok = core(vm).may_use(Use::Connect, &url, &url, &Asker::default());
+    let one_by_one = vm.truthy(arg(args, 3));
     let core_ = core(vm);
     core_.js.next_id += 1;
     let id = core_.js.next_id;
@@ -913,7 +916,7 @@ fn open_socket(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     // Nobody listens at this address.
     let url = if ok { url } else { Url::parse("ws://127.0.0.1:1").unwrap_or(url) };
     let from = core_.origin_text().to_string();
-    let s = core_.env.fetcher.connect(core_.load, id, url, protocols, from);
+    let s = core_.env.fetcher.connect(core_.load, id, url, protocols, from, one_by_one);
     core_.js.sockets.insert(id, (s, false));
     Ok(Value::Num(id as f64))
 }
@@ -936,6 +939,7 @@ pub(crate) fn socket_event(vm: &mut Vm, id: u32, result: Result<crate::fetcher::
     }
     let args = match e {
         Open { protocol } => vec![vm.new_str("open"), vm.new_str(protocol)],
+        Sent(n) => vec![vm.new_str("sent"), Value::Num(n as f64)],
         Text(s) => vec![vm.new_str("text"), vm.new_str(s)],
         Binary(b) => vec![vm.new_str("binary"), Value::Obj(vm.new_buffer(b))],
         Closed { code, reason, clean } => {
@@ -1428,6 +1432,14 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         M::Fn("socket", 3, open_socket),
         M::Fn("socketSend", 2, socket_send),
         M::Fn("socketClose", 3, socket_close),
+        // Wants another message of a connection that gives them one by one.
+        M::Fn("socketTake", 1, |vm, _, args| {
+            let id = vm.to_uint32(arg(args, 0))?;
+            if let Some((s, _)) = js(vm).sockets.get(&id) {
+                s.take();
+            }
+            Ok(Value::Undefined)
+        }),
         M::Fn("socketBuffered", 1, |vm, _, args| {
             let id = vm.to_uint32(arg(args, 0))?;
             Ok(Value::Num(js(vm).sockets.get(&id).map_or(0, |s| s.0.buffered()) as f64))

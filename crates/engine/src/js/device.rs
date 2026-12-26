@@ -5,7 +5,7 @@ use super::window::strings;
 use super::*;
 use crate::features::{self, Features};
 use rustium_media::desk::{self, Note, Noted, Place, Said, Speech, Talk};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// What a document has under way.
@@ -14,12 +14,16 @@ pub struct Device {
     talks: HashMap<u32, Arc<Talk>>,
     notes: HashMap<u32, Arc<Note>>,
     places: HashMap<u32, Arc<Mutex<Option<Result<Place, bool>>>>>,
+    pixels: HashMap<u32, Arc<Pixel>>,
     awake: u32,
 }
+/// Whether to stop looking for a pixel, and the colour of the one found.
+type Pixel = (AtomicBool, Mutex<Option<[u8; 3]>>);
 impl Drop for Device {
     fn drop(&mut self) {
         // What a page says is over with it; its notes stay.
         self.talks.values().for_each(|t| t.stop.store(true, Ordering::Relaxed));
+        self.pixels.values().for_each(|p| p.0.store(true, Ordering::Relaxed));
         (0..self.awake).for_each(|_| desk::keep_awake(false));
     }
 }
@@ -279,6 +283,67 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 core.mark(crate::core::Dirty::Style);
             }
             Ok(Value::Bool(core(vm).design))
+        }),
+        // What tests have us believe of something, or null; and telling them.
+        M::Fn("pretended", 1, |vm, _, args| {
+            let name = text(vm, args, 0)?;
+            match desk::pretended(&name) {
+                Some(s) => string(vm, s.as_str()),
+                None => Ok(Value::Null),
+            }
+        }),
+        M::Fn("pretend", 2, |vm, _, args| {
+            let (name, what) = (text(vm, args, 0)?, text(vm, args, 1)?);
+            desk::pretend(&name, Some(what));
+            Ok(Value::Undefined)
+        }),
+        M::Fn("load", 0, |_, _, _| Ok(Value::Num(desk::load()))),
+        // Of each screen its name, whether it is the first, how many pixels
+        // make up one of ours, and eight numbers.
+        M::Fn("screens", 0, |vm, _, _| {
+            let mut out = Vec::new();
+            for s in desk::screens() {
+                let name = vm.new_str(s.name);
+                vm.keep(name);
+                out.extend([name, Value::Bool(s.first), Value::Num(s.scale)]);
+                out.extend(s.all.iter().chain(&s.free).map(|&n| Value::Num(n as f64)));
+            }
+            list(vm, out)
+        }),
+        // Has a pixel picked; news of that come to `captureSinks`.
+        M::Fn("pickPixel", 1, |vm, _, args| {
+            let id = vm.to_uint32(arg(args, 0))?;
+            let core = core(vm);
+            let (found, tell) = (Arc::new((AtomicBool::new(false), Mutex::new(None))), capture::teller(core, id));
+            core.device.pixels.insert(id, found.clone());
+            thread("pixel", move || {
+                let c = desk::pixel(&found.0);
+                *locked(&found.1) = c;
+                tell();
+            });
+            Ok(Value::Undefined)
+        }),
+        // Stops that, and tells what it has found.
+        M::Fn("pickedPixel", 1, |vm, _, args| {
+            let id = vm.to_uint32(arg(args, 0))?;
+            let found = core(vm).device.pixels.remove(&id).and_then(|p| {
+                p.0.store(true, Ordering::Relaxed);
+                *locked(&p.1)
+            });
+            match found {
+                Some([r, g, b]) => string(vm, format!("#{r:02x}{g:02x}{b:02x}")),
+                None => Ok(Value::Null),
+            }
+        }),
+        // The installed fonts, with four names each.
+        M::Fn("localFonts", 0, |vm, _, _| {
+            let l = core(vm).env.fonts.borrow().local_fonts().concat();
+            Ok(strings(vm, l))
+        }),
+        M::Fn("localFont", 1, |vm, _, args| {
+            let name = text(vm, args, 0)?;
+            let file = core(vm).env.fonts.borrow().local_file(&name);
+            Ok(Value::Obj(vm.new_buffer(file.unwrap_or_default())))
         }),
         M::Fn("setClip", 1, |vm, _, args| {
             let l = vm.iter_collect(arg(args, 0))?;

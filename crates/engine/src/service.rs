@@ -99,6 +99,10 @@ struct Registration {
     preload: bool,
     preload_header: String,
     checking: bool,
+    /// What scripts have asked for that outlives its workers, by name.
+    notes: HashMap<String, String>,
+    /// Lives as long as the cookies are listened to that it wants to know of.
+    cookies: Option<Arc<()>>,
 }
 impl Registration {
     fn newest(&self) -> Option<u64> {
@@ -523,7 +527,7 @@ pub(crate) fn register(from: Source, scope: String, via_cache: String, asked: As
             }
             None => {
                 let id = s.fresh();
-                s.registrations.push(Registration { id, origin: from.origin.clone(), scope, via_cache: via_cache.clone(), installing: None, waiting: None, active: None, gone: false, preload: false, preload_header: "true".into(), checking: false });
+                s.registrations.push(Registration { id, origin: from.origin.clone(), scope, via_cache: via_cache.clone(), installing: None, waiting: None, active: None, gone: false, preload: false, preload_header: "true".into(), checking: false, notes: HashMap::new(), cookies: None });
                 id
             }
         };
@@ -765,7 +769,10 @@ pub(crate) fn unregister(id: u64, asked: Asked) {
     let Some((origin, scope)) = place else { return asked.done(vec![word("value"), Item::Bool(false)]) };
     enqueue(&origin, &scope, Box::new(move || {
         let mut s = state();
-        let known = s.registration(id).is_some_and(|r| !std::mem::replace(&mut r.gone, true));
+        let known = s.registration(id).is_some_and(|r| {
+            r.cookies = None;
+            !std::mem::replace(&mut r.gone, true)
+        });
         asked.done(vec![word("value"), Item::Bool(known)]);
         let later = s.look(id);
         drop(s);
@@ -989,6 +996,69 @@ pub(crate) fn post(worker: u64, from: Result<LoadId, u64>, message: Vec<Item>) {
     }), None, None);
     drop(s);
     finish(later);
+}
+
+/// What a registration keeps under a name, which `text` replaces.
+pub(crate) fn note(id: u64, name: &str, text: Option<String>) -> Option<String> {
+    let mut s = state();
+    let r = s.registration(id).filter(|r| !r.gone)?;
+    match text {
+        Some(t) => r.notes.insert(name.into(), t),
+        None => r.notes.get(name).cloned(),
+    }
+}
+/// Sends an event of some kind to the active worker of a registration.
+pub(crate) fn notify(id: u64, about: Vec<Item>) {
+    let mut s = state();
+    let Some(worker) = s.registration(id).and_then(|r| r.active) else { return };
+    let later = s.send_event(worker, Box::new(move |e| {
+        let mut l = vec![word("event"), num(e)];
+        l.extend(about);
+        l
+    }), None, None);
+    drop(s);
+    finish(later);
+}
+/// Has the worker of a registration hear of cookies: those of some addresses,
+/// with a name if there is one. Takes the place of what it asked for before.
+pub(crate) fn hear_cookies(id: u64, client: &rustium_net::Client, list: Vec<(Option<String>, Url)>) {
+    type Change = (u64, String, Option<String>);
+    // The jar is locked while it tells of changes, so somebody else has to
+    // pass them on.
+    static NEWS: LazyLock<Mutex<Sender<Change>>> = LazyLock::new(|| {
+        let (tx, rx) = channel::<Change>();
+        std::thread::spawn(move || {
+            for (id, name, value) in rx {
+                notify(id, vec![word("cookiechange"), word(name), value.map_or(Item::Null, word)]);
+            }
+        });
+        Mutex::new(tx)
+    });
+    let alive = Arc::new(());
+    let weak = Arc::downgrade(&alive);
+    if let Some(r) = state().registration(id) {
+        r.cookies = Some(alive);
+    }
+    // One change that several of them are about is one event.
+    let last = Arc::new(Mutex::new(None));
+    for (wanted, url) in list {
+        let (weak, last) = (weak.clone(), last.clone());
+        let news = NEWS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        client.watch_cookies(url, Box::new(move |name, value| {
+            if weak.strong_count() == 0 {
+                return false;
+            }
+            if wanted.as_deref().is_none_or(|w| w == name) {
+                let now = Some((name.to_string(), value.map(str::to_string)));
+                let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+                if *last != now {
+                    last.clone_from(&now);
+                    let _ = news.send((id, name.to_string(), value.map(str::to_string)));
+                }
+            }
+            true
+        }));
+    }
 }
 
 pub(crate) fn skip_waiting(worker: u64) {

@@ -281,6 +281,20 @@ impl Page {
         }
         Some(r)
     }
+    /// Tells the page whether the user can see it. While they cannot, it draws
+    /// no frames.
+    pub fn show(&mut self, shown: bool) {
+        let Some(vm) = self.vm() else { return };
+        if js::js(vm).scripts.hidden != shown {
+            return;
+        }
+        js::frames::each(vm, |vm| {
+            js::js(vm).scripts.hidden = !shown;
+            let page = js::core(vm).doc.page;
+            js::fire_simple(vm, js::Target::Node(page), "visibilitychange", true, false);
+            js::checkpoint(vm);
+        });
+    }
     /// The user is about to leave the page.
     pub fn leave(&mut self) {
         let Some(vm) = self.vm() else { return };

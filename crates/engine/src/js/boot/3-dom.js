@@ -128,7 +128,7 @@ fill(Document, {
   startViewTransition(callbackOptions = {}) { if (!(this instanceof Document)) throw new TypeError('Illegal invocation'); return lazily(9).start(this, "Failed to execute 'startViewTransition' on 'Document'", callbackOptions); },
   get activeViewTransition() { return isPage(this) && N.anim('moves') ? lazily(9).active : null; },
   evaluate(expression, context, resolver, type = 0, result = null) { return evaluateXPath(`${expression}`, context ?? this, resolver, type); },
-  createExpression(expression, resolver) { return { evaluate: (context, type = 0) => evaluateXPath(`${expression}`, context, resolver, type) }; },
+  createExpression(expression, resolver = null) { need(arguments, 1, 'createExpression', 'Document'); return new XPathExpression(SECRET, `${expression}`, resolver); },
   createNSResolver(n) { return n; },
   clear() {}, captureEvents() {}, releaseEvents() {},
 });
@@ -862,3 +862,9 @@ class XPathEvaluator {
   evaluate(e, c, r, t = 0) { return evaluateXPath(`${e}`, c, r, t); } createExpression(e, r) { return document.createExpression(e, r); } createNSResolver(n) { return n; }
 }
 expose('XPathEvaluator', XPathEvaluator);
+class XPathExpression {
+  #f;
+  constructor(key = 0, text, resolver) { secret(key); this.#f = parseXPath(text, resolver ?? null); }
+  evaluate(context, type = 0, result = null) { need(arguments, 1, 'evaluate', 'XPathExpression'); return new XPathResult(SECRET, this.#f(context, 1, 1), type >>> 0); }
+}
+expose('XPathExpression', XPathExpression);

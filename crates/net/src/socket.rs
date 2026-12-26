@@ -8,7 +8,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime};
 
 /// What happens on a connection.
@@ -17,6 +17,9 @@ pub enum SocketEvent {
     Open { protocol: String },
     Text(String),
     Binary(Vec<u8>),
+    /// That many bytes of a message are on their way. Only told to those who
+    /// take messages one by one.
+    Sent(usize),
     /// The last event. A connection that failed is not clean.
     Closed { code: u16, reason: String, clean: bool },
 }
@@ -32,20 +35,48 @@ pub struct Socket {
     waiting: Arc<AtomicUsize>,
     dropped: Arc<AtomicBool>,
     tcp: Arc<Mutex<Option<TcpStream>>>,
+    taking: Option<Arc<Taking>>,
+}
+/// How many more messages somebody wants, for those who say so.
+#[derive(Default)]
+struct Taking {
+    wanted: Mutex<usize>,
+    more: Condvar,
+}
+impl Taking {
+    /// Waits until another message is wanted, but not if all is over.
+    fn wait(&self, dropped: &AtomicBool) {
+        let mut n = self.wanted.lock().unwrap_or_else(|e| e.into_inner());
+        while *n == 0 && !dropped.load(Ordering::SeqCst) {
+            n = self.more.wait(n).unwrap_or_else(|e| e.into_inner());
+        }
+        *n = n.saturating_sub(1);
+    }
 }
 
 impl Socket {
-    /// Connects in the background. `tell` is called on another thread.
-    pub fn open(client: Arc<Client>, url: Url, protocols: Vec<String>, from: String, tell: impl Fn(SocketEvent) + Send + 'static) -> Socket {
+    /// Connects in the background. `tell` is called on other threads. With
+    /// `one_by_one` messages only come after `take`.
+    pub fn open(client: Arc<Client>, url: Url, protocols: Vec<String>, from: String, one_by_one: bool, tell: impl Fn(SocketEvent) + Send + 'static) -> Socket {
         let (commands, rx) = channel();
         let (waiting, dropped, tcp) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(None)));
-        let s = Socket { commands: commands.clone(), waiting: waiting.clone(), dropped: dropped.clone(), tcp: tcp.clone() };
+        let s = Socket { commands: commands.clone(), waiting: waiting.clone(), dropped: dropped.clone(), tcp: tcp.clone(), taking: one_by_one.then(Arc::default) };
+        let taking = s.taking.clone();
         std::thread::spawn(move || {
-            let end = run(&client, &url, &protocols, &from, &tell, commands, rx, waiting, &dropped, &tcp);
+            let tell = Arc::new(Mutex::new(tell));
+            let end = run(&client, &url, &protocols, &from, tell.clone(), commands, rx, waiting, &dropped, &tcp, taking.as_deref());
+            let tell = tell.lock().unwrap_or_else(|e| e.into_inner());
             let (code, reason, clean) = end.unwrap_or((1006, String::new(), false));
             tell(SocketEvent::Closed { code, reason, clean });
         });
         s
+    }
+    /// Wants one more message.
+    pub fn take(&self) {
+        if let Some(t) = &self.taking {
+            *t.wanted.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+            t.more.notify_all();
+        }
     }
     pub fn send_text(&self, s: &str) {
         self.send(1, s.as_bytes().to_vec());
@@ -77,6 +108,7 @@ impl Socket {
 impl Drop for Socket {
     fn drop(&mut self) {
         self.dropped.store(true, Ordering::SeqCst);
+        self.take();
         let _ = self.commands.send(Command::Close(Some(1001), String::new()));
     }
 }
@@ -155,6 +187,10 @@ impl Read for In {
 }
 
 type End = (u16, String, bool);
+type Tell<F> = Arc<Mutex<F>>;
+fn say(tell: &Mutex<impl Fn(SocketEvent)>, e: SocketEvent) {
+    tell.lock().unwrap_or_else(|e| e.into_inner())(e);
+}
 
 #[allow(clippy::too_many_arguments)]
 fn run(
@@ -162,12 +198,13 @@ fn run(
     url: &Url,
     protocols: &[String],
     from: &str,
-    tell: &dyn Fn(SocketEvent),
+    tell: Tell<impl Fn(SocketEvent) + Send + 'static>,
     commands: Sender<Command>,
     rx: Receiver<Command>,
     waiting: Arc<AtomicUsize>,
     dropped: &AtomicBool,
     abort: &Mutex<Option<TcpStream>>,
+    taking: Option<&Taking>,
 ) -> Result<End, Error> {
     // Everything but the scheme is as for a page.
     let mut http = url.clone();
@@ -227,14 +264,29 @@ fn run(
         Stream::Tls(s) => Out::Tls(Box::new(s.conn), s.sock),
     };
     let out = Arc::new(Mutex::new(out));
-    tell(SocketEvent::Open { protocol });
+    say(&tell, SocketEvent::Open { protocol });
     let closing = Arc::new(AtomicBool::new(false));
     let writer = {
-        let (out, closing, tcp) = (out.clone(), closing.clone(), tcp.try_clone()?);
-        std::thread::spawn(move || write(&rx, &out, &waiting, &closing, &tcp, &*random))
+        let (out, closing, tcp, waiting, tell) = (out.clone(), closing.clone(), tcp.try_clone()?, waiting.clone(), tell.clone());
+        let sent = taking.map(|_| move |n| say(&tell, SocketEvent::Sent(n)));
+        std::thread::spawn(move || write(&rx, &out, &waiting, &closing, &tcp, &*random, sent))
     };
     let input = BufReader::with_capacity(32 * 1024, In { tcp: tcp.try_clone()?, out, plain: early, at: 0 });
-    let end = read(input, tell, &commands, &closing);
+    let hand = |e| {
+        if let Some(t) = taking {
+            t.wait(dropped);
+        }
+        say(&tell, e);
+    };
+    let mut end = read(input, &hand, &commands, &closing);
+    // Those who wait for what they have written learn that it was in vain.
+    if taking.is_some() && waiting.load(Ordering::SeqCst) > 0 {
+        let _ = tcp.shutdown(Shutdown::Both);
+        if let Ok(e) = &mut end {
+            e.2 = false;
+        }
+        return end;
+    }
     // The reader's answer to a close is sent before the connection ends.
     drop(commands);
     if end.is_ok() {
@@ -251,6 +303,7 @@ fn write(
     closing: &AtomicBool,
     tcp: &TcpStream,
     random: &dyn rustls::crypto::SecureRandom,
+    told: Option<impl Fn(usize)>,
 ) {
     while let Ok(c) = rx.recv() {
         let (op, body, size) = match c {
@@ -275,6 +328,9 @@ fn write(
         }
         if sent.is_err() {
             break;
+        }
+        if let Some(t) = told.as_ref().filter(|_| op < 8) {
+            t(size);
         }
         if op == 8 {
             // The other side gets some time to agree.

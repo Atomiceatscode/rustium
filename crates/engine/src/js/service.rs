@@ -164,6 +164,32 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             enter(vm);
             Ok(v)
         }),
+        // `serviceKept(registration, name, text)`: what it has under a name,
+        // or null; a text takes its place.
+        M::Fn("serviceKept", 2, |vm, _, args| {
+            let (id, name) = (number(vm, args, 0)?, text(vm, args, 1)?);
+            let new = if arg(args, 2).is_nullish() { None } else { Some(text(vm, args, 2)?) };
+            service::note(id, &name, new).map_or(Ok(Value::Null), |t| string(vm, t.as_str()))
+        }),
+        // `serviceEvent(registration, kind, text)`
+        M::Fn("serviceEvent", 3, |vm, _, args| {
+            let id = number(vm, args, 0)?;
+            let about = args[1..3].iter().map(|v| to_items(vm, *v)).collect::<Res<Vec<_>>>()?;
+            service::notify(id, about.concat());
+            Ok(Value::Undefined)
+        }),
+        // `serviceCookies(registration, [name, address, ...])`
+        M::Fn("serviceCookies", 2, |vm, _, args| {
+            let id = number(vm, args, 0)?;
+            let l = vm.array_like(arg(args, 1))?;
+            let mut list = Vec::new();
+            for c in l.chunks_exact(2) {
+                let name = if c[0].is_nullish() { None } else { Some(text(vm, c, 0)?) };
+                list.push((name, url_arg(vm, c, 1)?));
+            }
+            service::hear_cookies(id, &core(vm).env.fetcher.client, list);
+            Ok(Value::Undefined)
+        }),
         // ---- in a service worker ----
         M::Fn("serviceSelf", 0, |vm, _, _| {
             let l = service::own(me(vm));

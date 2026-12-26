@@ -192,6 +192,56 @@ pub fn set_clip(c: Clip) -> bool {
     system::set_clip(&c).is_some()
 }
 
+/// Things that tests have us take for real, by name: what a sensor tells or
+/// how busy the processor is, as JSON.
+static MADE_UP: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+pub fn pretend(name: &str, what: Option<String>) {
+    let mut l = MADE_UP.lock().unwrap_or_else(|e| e.into_inner());
+    l.retain(|(n, _)| n != name);
+    l.extend(what.map(|w| (name.to_string(), w)));
+}
+pub fn pretended(name: &str) -> Option<String> {
+    let l = MADE_UP.lock().unwrap_or_else(|e| e.into_inner());
+    l.iter().find(|(n, _)| n == name).map(|(_, w)| w.clone())
+}
+
+/// How busy the processors have been since this was last asked, from 0 to 1.
+pub fn load() -> f64 {
+    static LAST: Mutex<(u64, u64, f64)> = Mutex::new((0, 0, 0.0));
+    let (idle, all) = system::times();
+    let mut l = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    // Too short a time says nothing.
+    if all.saturating_sub(l.1) > 1_000_000 {
+        *l = (idle, all, 1.0 - idle.saturating_sub(l.0) as f64 / (all - l.1) as f64);
+    }
+    l.2
+}
+
+/// A screen, in the pixels that it has: all of it and what is free of bars,
+/// each as left, top, width and height.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Screen {
+    pub name: String,
+    pub all: [i32; 4],
+    pub free: [i32; 4],
+    pub scale: f64,
+    pub first: bool,
+}
+pub fn screens() -> Vec<Screen> {
+    if is_silent() { Vec::new() } else { system::screens() }
+}
+/// Lets the user pick a pixel anywhere on the screen. Blocks. `None` if they
+/// would rather not, or once `stop` is set.
+pub fn pixel(stop: &AtomicBool) -> Option<[u8; 3]> {
+    if is_silent() {
+        while !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        return None;
+    }
+    system::pixel(stop)
+}
+
 /// What the user is asked to pick.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Pick {

@@ -54,6 +54,7 @@ const ask = (f) => new Promise((yes, no) => { const n = ++asks; waiting.set(n, [
   class ServiceWorkerRegistration extends EventTarget {
     #id; #scope; #via; #installing = null; #waiting = null; #active = null; #preload = null;
     static {
+      service.idOf = (r) => r.#id;
       change = (id, next) => {
         const r = registrations.get(id);
         const via = next(), i = readWorker(next), w = readWorker(next), a = readWorker(next);
@@ -197,7 +198,7 @@ const ask = (f) => new Promise((yes, no) => { const n = ++asks; waiting.set(n, [
     waiting.delete(n);
     return false;
   };
-  Object.assign(service, { readWorker, readRegistration, ServiceWorker });
+  Object.assign(service, { readWorker, readRegistration, ServiceWorker, ServiceWorkerRegistration });
   if (global.isSecureContext) {
     expose('ServiceWorker', ServiceWorker);
     expose('ServiceWorkerRegistration', ServiceWorkerRegistration);
@@ -284,6 +285,46 @@ function serviceScope(WorkerGlobalScope, scope) {
     get source() { return this.#i.source; }
     get ports() { return this.#i.ports; }
   }
+
+  // Those that come from elsewhere.
+  const { event, str, flag, any, orNull, REQUIRED } = lazily(10);
+  const bytesOf = (v) => new Uint8Array(typeof v === 'object' && v !== null && (N.kind(v) === 'buffer' || N.kind(v) === 'view') ? viewBytes(v) : encodeText(usv(v))).slice();
+  const pushed = new WeakMap();
+  class PushMessageData {
+    constructor(key = 0) { secret(key); }
+    arrayBuffer() { return pushed.get(this).slice().buffer; }
+    blob() { return new Blob([pushed.get(this)]); }
+    bytes() { return pushed.get(this).slice(); }
+    json() { return JSON.parse(this.text()); }
+    text() { return new TextDecoder().decode(pushed.get(this)); }
+  }
+  const pushData = (v) => { const d = new PushMessageData(SECRET); pushed.set(d, bytesOf(v)); return d; };
+  const kindOf = (name) => (v) => { if (!isA(v, name) && !(v instanceof global[name])) throw new TypeError(`Failed to convert value to '${name}'.`); return v; };
+  const cookies = (l) => Object.freeze(sequence(l).map((c) => { const { name, value } = dictionary(c, 'CookieListItem'), o = {}; if (name !== undefined) o.name = usv(name); if (value !== undefined) o.value = usv(value); return o; }));
+  const respond = { respondWith(p) { need(arguments, 1, 'respondWith', 'ExtendableEvent'); if (!this.isTrusted) throw error('InvalidStateError', "Failed to execute 'respondWith': Cannot respond with data when the event is not trusted"); extend_(this, p); } };
+  const ExtendableCookieChangeEvent = event('ExtendableCookieChangeEvent', [['changed', cookies, cookies([])], ['deleted', cookies, cookies([])]], ExtendableEvent);
+  const SyncEvent = event('SyncEvent', [['lastChance', flag, false], ['tag', str, REQUIRED]], ExtendableEvent);
+  event('PeriodicSyncEvent', [['tag', str, REQUIRED]], ExtendableEvent);
+  event('PushEvent', [['data', pushData, null]], ExtendableEvent);
+  event('PushSubscriptionChangeEvent', [['newSubscription', orNull(kindOf('PushSubscription')), null], ['oldSubscription', orNull(kindOf('PushSubscription')), null]], ExtendableEvent);
+  event('NotificationEvent', [['action', str, ''], ['notification', kindOf('Notification'), REQUIRED]], ExtendableEvent);
+  const BackgroundFetchEvent = event('BackgroundFetchEvent', [['registration', kindOf('BackgroundFetchRegistration'), REQUIRED]], ExtendableEvent);
+  const BackgroundFetchUpdateUIEvent = event('BackgroundFetchUpdateUIEvent', [], BackgroundFetchEvent);
+  Object.defineProperty(BackgroundFetchUpdateUIEvent, 'length', { value: 2, configurable: true });
+  extend(BackgroundFetchUpdateUIEvent.prototype, { async updateUI(options = undefined) { throw error('InvalidStateError', 'ExtendableEvent is no longer active.'); } });
+  extend(event('AbortPaymentEvent', [], ExtendableEvent).prototype, respond);
+  extend(event('CanMakePaymentEvent', [['methodData', (l) => Object.freeze(sequence(l)), Object.freeze([])], ['modifiers', (l) => Object.freeze(sequence(l)), Object.freeze([])], ['paymentRequestOrigin', usv, ''], ['topOrigin', usv, '']], ExtendableEvent).prototype, respond);
+  extend(event('PaymentRequestEvent', [['instrumentKey', str, ''], ['methodData', (l) => Object.freeze(sequence(l)), Object.freeze([])], ['modifiers', (l) => Object.freeze(sequence(l)), Object.freeze([])], ['paymentOptions', orNull(any), null], ['paymentRequestId', str, ''], ['paymentRequestOrigin', usv, ''], ['shippingOptions', orNull((l) => Object.freeze(sequence(l))), null], ['topOrigin', usv, ''], ['total', any, null]], ExtendableEvent).prototype, {
+    ...respond, async changePaymentMethod() { throw error('InvalidStateError', 'The event is not trusted.'); }, async changeShippingAddress() { throw error('InvalidStateError', 'The event is not trusted.'); }, async changeShippingOption() { throw error('InvalidStateError', 'The event is not trusted.'); }, async openWindow() { throw error('InvalidAccessError', 'Not allowed to open a window.'); },
+  });
+  service.event = ([, id, kind, a, b]) => {
+    if (kind === 'sync') run(new SyncEvent('sync', { tag: a }), (ok) => {
+      const n = service.idOf(registration), l = JSON.parse(N.serviceKept(n, 'sync') ?? '[]');
+      if (ok) N.serviceKept(n, 'sync', JSON.stringify(l.filter((t) => t !== a)));
+      N.serviceDone(id, ok);
+    });
+    else run(new ExtendableCookieChangeEvent('cookiechange', b === null ? { deleted: [{ name: a }] } : { changed: [{ name: a, value: b }] }), (ok) => N.serviceDone(id, ok));
+  };
 
   let readClient;
   class Client {
@@ -416,8 +457,8 @@ function serviceScope(WorkerGlobalScope, scope) {
   N.handlers(global, ['activate', 'fetch', 'install', 'message', 'messageerror', 'notificationclick', 'notificationclose', 'push', 'pushsubscriptionchange', 'sync', 'periodicsync', 'backgroundfetchabort', 'backgroundfetchclick', 'backgroundfetchfail', 'backgroundfetchsuccess', 'canmakepayment', 'paymentrequest', 'cookiechange']);
   extend(global, {
     get clients() { return clients; }, get registration() { return registration; }, get serviceWorker() { return self; },
-    async skipWaiting() { N.serviceSkip(); },
+    async skipWaiting() { N.serviceSkip(); }, get cookieStore() { return platformPart().cookieStore; },
   });
   for (let p = global; p; p = Object.getPrototypeOf(p)) N.lock(p);
-  for (const [n, c] of Object.entries({ ServiceWorkerGlobalScope, ExtendableEvent, InstallEvent, FetchEvent, ExtendableMessageEvent, Client, WindowClient, Clients })) expose(n, c);
+  for (const [n, c] of Object.entries({ ServiceWorkerGlobalScope, ExtendableEvent, InstallEvent, FetchEvent, ExtendableMessageEvent, PushMessageData, Client, WindowClient, Clients })) expose(n, c);
 }

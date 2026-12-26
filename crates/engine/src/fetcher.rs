@@ -183,9 +183,9 @@ impl Fetcher {
     }
 
     /// Opens a WebSocket, whose events come as replies.
-    pub fn connect(&self, load: LoadId, id: u32, url: Url, protocols: Vec<String>, origin: String) -> Socket {
+    pub fn connect(&self, load: LoadId, id: u32, url: Url, protocols: Vec<String>, origin: String, one_by_one: bool) -> Socket {
         let deliver = self.deliver.clone();
-        Socket::open(self.client.clone(), url, protocols, origin, move |e| {
+        Socket::open(self.client.clone(), url, protocols, origin, one_by_one, move |e| {
             deliver(Reply { load, kind: Kind::Socket(id), result: Ok(Payload::Socket(e)) });
         })
     }

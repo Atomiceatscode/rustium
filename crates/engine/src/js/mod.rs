@@ -881,9 +881,61 @@ const PARTS: &[Part] = &[
         names: &["ViewTransition", "ViewTransitionTypeSet", "CSSViewTransitionRule"],
         secure: &[],
     },
+    Part { source: include_str!("boot/makers.js"), url: "internal:makers.js", everywhere: true, names: &[], secure: &[] },
+    Part {
+        source: include_str!("boot/ports.js"),
+        url: "internal:ports.js",
+        everywhere: true,
+        names: &[
+            "PushManager", "PushSubscription", "PushSubscriptionOptions", "SyncManager", "PeriodicSyncManager", "BackgroundFetchManager",
+            "BackgroundFetchRecord", "BackgroundFetchRegistration",
+        ],
+        secure: &[
+            "USB", "USBDevice", "USBConfiguration", "USBInterface", "USBAlternateInterface", "USBEndpoint", "USBInTransferResult",
+            "USBOutTransferResult", "USBIsochronousInTransferPacket", "USBIsochronousInTransferResult", "USBIsochronousOutTransferPacket",
+            "USBIsochronousOutTransferResult", "HID", "HIDDevice", "Serial", "SerialPort", "PressureRecord", "PressureObserver",
+            "CookieStoreManager", "PaymentManager", "USBConnectionEvent", "HIDConnectionEvent", "HIDInputReportEvent",
+        ],
+    },
+    Part { source: include_str!("boot/wire.js"), url: "internal:wire.js", everywhere: true, names: &["WebSocketError", "WebSocketStream"], secure: &["FetchLaterResult"] },
+    Part {
+        source: include_str!("boot/offers.js"),
+        url: "internal:offers.js",
+        everywhere: false,
+        names: &[
+            "NotRestoredReasonDetails", "NotRestoredReasons", "PerformanceTimingConfidence", "PerformanceSoftNavigation",
+            "InteractionContentfulPaint", "Viewport", "DOMError", "MediaStreamEvent", "BeforeInstallPromptEvent", "BluetoothUUID",
+            "LaunchQueue", "LaunchParams", "WindowControlsOverlay", "CrashReportContext", "Profiler", "CropTarget", "RestrictionTarget",
+            "InstallResultEvent",
+        ],
+        secure: &[
+            "Sensor", "Accelerometer", "GravitySensor", "LinearAccelerationSensor", "Gyroscope", "OrientationSensor",
+            "AbsoluteOrientationSensor", "RelativeOrientationSensor", "Bluetooth", "BluetoothDevice", "BluetoothRemoteGATTServer",
+            "BluetoothRemoteGATTService", "BluetoothRemoteGATTCharacteristic", "BluetoothRemoteGATTDescriptor",
+            "BluetoothCharacteristicProperties", "MIDIAccess", "MIDIPort", "MIDIInput", "MIDIOutput", "MIDIInputMap", "MIDIOutputMap",
+            "XRLayer", "XRCompositionLayer", "XRCubeLayer", "XRCylinderLayer", "XREquirectLayer", "XRProjectionLayer", "XRQuadLayer",
+            "XRAnchor", "XRAnchorSet", "XRDepthInformation", "XRCPUDepthInformation", "XRWebGLDepthInformation", "XRCamera", "XRHand",
+            "XRHitTestResult", "XRHitTestSource", "XRTransientInputHitTestResult", "XRTransientInputHitTestSource", "XRInputSource",
+            "XRInputSourceArray", "XRJointSpace", "XRJointPose", "XRLightEstimate", "XRLightProbe", "XRPlane", "XRPlaneSet", "XRSubImage",
+            "XRWebGLSubImage", "XRBoundedReferenceSpace", "XRDOMOverlayState", "XRWebGLBinding", "XRSystem", "XRRigidTransform", "XRRay",
+            "XRSpace", "XRReferenceSpace", "XRPose", "XRViewerPose", "XRView", "XRViewport", "XRRenderState", "XRFrame", "XRSession",
+            "XRWebGLLayer", "Presentation", "PresentationRequest", "PresentationAvailability", "PresentationConnection", "PresentationReceiver",
+            "PresentationConnectionList", "PaymentRequest", "PaymentResponse", "PaymentAddress", "PaymentRequestUpdateEvent",
+            "PaymentMethodChangeEvent", "EyeDropper", "ScreenDetails", "ScreenDetailed", "NavigatorLogin", "NavigatorManagedData", "Translator",
+            "LanguageDetector", "LanguageModel", "Summarizer", "CreateMonitor", "SensorErrorEvent", "MIDIConnectionEvent", "MIDIMessageEvent",
+            "XRSessionEvent", "XRInputSourceEvent", "XRInputSourcesChangeEvent", "XRReferenceSpaceEvent", "XRLayerEvent",
+            "XRVisibilityMaskChangeEvent", "PresentationConnectionAvailableEvent", "PresentationConnectionCloseEvent", "OTPCredential",
+            "BrowserCaptureMediaStreamTrack", "FontData", "CaptureController",
+        ],
+    },
 ];
 /// Names in parts that workers do not have, or only some of them.
-const NOT_IN_WORKERS: &[&str] = &["CookieChangeEvent", "CookieStore"];
+const NOT_IN_WORKERS: &[&str] = &[
+    "CookieChangeEvent", "FetchLaterResult", "HID", "HIDDevice", "HIDConnectionEvent", "HIDInputReportEvent", "CookieStoreManager", "PaymentManager",
+    "PeriodicSyncManager", "CookieStore",
+];
+/// Those of them that service workers do have.
+const FOR_SERVICE: &[&str] = &["HID", "HIDDevice", "HIDConnectionEvent", "HIDInputReportEvent", "CookieStoreManager", "PaymentManager", "PeriodicSyncManager", "CookieStore"];
 
 /// Announces what the parts have.
 fn announce(vm: &mut Vm) {
@@ -892,10 +944,10 @@ fn announce(vm: &mut Vm) {
     let (dedicated, serves) = core(vm).worker.as_ref().map_or((false, false), |w| (!w.shared && w.service.is_none(), w.service.is_some()));
     for (i, p) in PARTS.iter().enumerate().filter(|p| !worker || p.1.everywhere) {
         for name in p.names.iter().chain(p.secure.iter().filter(|_| secure)) {
-            if worker && NOT_IN_WORKERS.contains(name) {
+            if worker && NOT_IN_WORKERS.contains(name) && !(serves && FOR_SERVICE.contains(name)) {
                 continue;
             }
-            if *name == "FileSystemSyncAccessHandle" && !dedicated || *name == "FileSystemObserver" && serves {
+            if *name == "FileSystemSyncAccessHandle" && !dedicated || serves && (name.starts_with("USB") || name.starts_with("Serial")) || matches!(*name, "FileSystemObserver" | "PressureObserver" | "PressureRecord") && serves {
                 continue;
             }
             let key = vm.heap.key(name);

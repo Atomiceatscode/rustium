@@ -1171,6 +1171,13 @@ fn page_key(e: &KeyEvent, keys: Modifiers) -> PageKey {
 impl ApplicationHandler<Reply> for App {
     /// Runs the pages between events, and sleeps until they need it again.
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Pages of other tabs go on, but do not draw.
+        let seen = self.window.as_ref().is_none_or(|w| w.is_minimized() != Some(true));
+        let on = self.tabs.get(self.active).map(|t| t.popup.map_or(t.id, |p| p.0));
+        for t in &mut self.tabs {
+            let shown = seen && on == Some(t.id);
+            t.page.iter_mut().for_each(|p| p.show(shown));
+        }
         for i in 0..self.tabs.len() {
             if i < self.tabs.len() {
                 self.pump(i);

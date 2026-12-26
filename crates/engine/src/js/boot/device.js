@@ -9,58 +9,7 @@ const out = {}, callable = (f) => typeof f === 'function';
 const illegal = () => new TypeError('Illegal invocation');
 const secure = global.isSecureContext;
 
-// ---- making classes ------------------------------------------------------
-
-const dbl = (v) => { v = +v; if (v - v !== 0) throw new TypeError('The provided double value is non-finite.'); return v; };
-const flt = (v) => Math.fround(dbl(v));
-const str = (v) => `${v}`, flag = (v) => !!v, any = (v) => v, uint = (v) => v >>> 0, int = (v) => v | 0;
-const orNull = (to) => (v) => v === null ? null : to(v);
-const among = (list, what) => (v) => { v = `${v}`; if (!list.includes(v)) throw new TypeError(`The provided value '${v}' is not a valid enum value of type ${what}.`); return v; };
-const REQUIRED = {};
-/** What a dictionary has, in the order of `members`: name, conversion, and
- * what is there otherwise. */
-function read(v, what, members) {
-  v = dictionary(v, what);
-  const d = {};
-  for (const [k, to, other] of members) {
-    const x = v[k];
-    if (x !== undefined) d[k] = to(x);
-    else if (other === REQUIRED) throw new TypeError(`Failed to read the '${k}' property from '${what}': Required member is undefined.`);
-    else if (other !== undefined) d[k] = other;
-  }
-  return d;
-}
-/** Adds attributes that only tell what `kept` has for an object. */
-function attributes(cls, kept, keys) {
-  for (const k of keys) extend(cls.prototype, { get [k]() { const d = kept.get(this); if (!d) throw illegal(); return d[k]; } });
-}
-const plainJSON = (v) => v !== null && typeof v === 'object' && callable(v.toJSON) ? v.toJSON() : v;
-/** A class of objects that pages cannot make. Returns what makes them. */
-function plain(name, keys, { base = null, json = false, scope = true } = {}) {
-  const kept = new WeakMap();
-  const C = base ? { [name]: class extends base { constructor(key = 0) { secret(key); super(SECRET); } } }[name] : { [name]: class { constructor(key = 0) { secret(key); } } }[name];
-  attributes(C, kept, keys);
-  if (json) extend(C.prototype, { toJSON() { const d = kept.get(this); if (!d) throw illegal(); const o = {}; for (const k of keys) o[k] = plainJSON(d[k]); return o; } });
-  if (scope) expose(name, C);
-  const make = (d) => { const o = new C(SECRET); kept.set(o, d); return o; };
-  make.cls = C; make.kept = kept;
-  return make;
-}
-/** A class of events with some more attributes. */
-function event(name, members, Base = Event, alias = undefined) {
-  const kept = new WeakMap(), must = members.some((m) => m[2] === REQUIRED);
-  const C = { [name]: class extends Base {
-    constructor(type, init) {
-      if (arguments.length < (must ? 2 : 1)) throw new TypeError(`Failed to construct '${name}': ${must ? '2 arguments' : '1 argument'} required, but only ${arguments.length} present.`);
-      super(type, init);
-      kept.set(this, read(init, `${name}Init`, members));
-    }
-  } }[name];
-  Object.defineProperty(C, 'length', { value: must ? 2 : 1, configurable: true });
-  attributes(C, kept, members.map((m) => m[0]));
-  expose(name, C, alias ? { alias: [alias] } : {});
-  return C;
-}
+const { dbl, flt, str, flag, any, uint, int, orNull, among, REQUIRED, read, attributes, plainJSON, plain, event } = T.makers();
 const fire = (target, e) => N.fire(target, e);
 const inactive = () => !N.isActive();
 const gone = () => error('InvalidStateError', 'The document is not fully active.');

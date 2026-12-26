@@ -99,6 +99,8 @@ struct Script {
     pause: Option<Instant>,
     /// The window that input is for, if not the page.
     window: Option<u32>,
+    /// What the last question was answered with, as JSON.
+    answer: Option<String>,
 }
 enum Step {
     Input(Vec<String>),
@@ -122,8 +124,9 @@ impl Script {
         let step = match self.steps.pop_front() {
             None => return false,
             Some(Step::Done(id)) => {
+                let answer = self.answer.take().unwrap_or("undefined".into());
                 let id: String = id.chars().filter(char::is_ascii_digit).collect();
-                let tell = format!("(function f(w) {{ try {{ w.__inputDone?.({id}) }} catch {{}} for (let i = 0; i < w.length; i++) f(w[i]) }})(window)");
+                let tell = format!("(function f(w) {{ try {{ w.__inputDone?.({id}, {answer}) }} catch {{}} for (let i = 0; i < w.length; i++) f(w[i]) }})(window)");
                 drop(page.evaluate(&tell));
                 for w in page.windows() {
                     page.within(w, |p| drop(p.evaluate(&tell)));
@@ -164,6 +167,9 @@ impl Script {
             }
             // Answers the next question about files.
             "pick" => desk::pretend_picked((1..).map(text).take_while(|s| !s.is_empty()).map(Into::into).collect()),
+            "pretend" => desk::pretend(text(1), Some(text(2).to_string()).filter(|s| !s.is_empty())),
+            "ask" => self.answer = desk::pretended(text(1)),
+            "show" => page.show(text(1) == "1"),
             "consent" => page.set_consent(text(1), text(2)),
             "report" => page.test_report(text(1)),
             "keydown" => drop(page.key_down(&key(), keys(4))),
