@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 #[derive(Debug, PartialEq)]
 pub struct Broken;
 
-type Field = (Vec<u8>, Vec<u8>);
+pub(crate) type Field = (Vec<u8>, Vec<u8>);
 
 /// The table of recent fields, newest first.
 #[derive(Default)]
@@ -54,7 +54,7 @@ impl Table {
 // ---- integers and strings ----------------------------------------------
 
 /// Appends a number whose first bits share a byte with `flags`.
-fn put_int(out: &mut Vec<u8>, flags: u8, bits: u32, mut n: usize) {
+pub(crate) fn put_int(out: &mut Vec<u8>, flags: u8, bits: u32, mut n: usize) {
     let max = (1usize << bits) - 1;
     if n < max {
         return out.push(flags | n as u8);
@@ -68,7 +68,7 @@ fn put_int(out: &mut Vec<u8>, flags: u8, bits: u32, mut n: usize) {
     out.push(n as u8);
 }
 
-fn take_int(b: &mut &[u8], bits: u32) -> Result<usize, Broken> {
+pub(crate) fn take_int(b: &mut &[u8], bits: u32) -> Result<usize, Broken> {
     let max = (1usize << bits) - 1;
     let (&first, mut rest) = b.split_first().ok_or(Broken)?;
     let mut n = first as usize & max;
@@ -91,13 +91,18 @@ fn take_int(b: &mut &[u8], bits: u32) -> Result<usize, Broken> {
 }
 
 fn put_string(out: &mut Vec<u8>, s: &[u8]) {
+    put_text(out, 0, 7, s);
+}
+/// Appends a string whose length has so many bits of the first byte. The bit
+/// before them says whether it is packed.
+pub(crate) fn put_text(out: &mut Vec<u8>, flags: u8, length_bits: u32, s: &[u8]) {
     let bits: usize = s.iter().map(|&b| CODES[b as usize].1 as usize).sum();
     let len = bits.div_ceil(8);
     if len >= s.len() {
-        put_int(out, 0, 7, s.len());
+        put_int(out, flags, length_bits, s.len());
         return out.extend_from_slice(s);
     }
-    put_int(out, 0x80, 7, len);
+    put_int(out, flags | 1 << length_bits, length_bits, len);
     let (mut acc, mut n) = (0u64, 0);
     for &b in s {
         let (code, bits) = CODES[b as usize];
@@ -115,8 +120,11 @@ fn put_string(out: &mut Vec<u8>, s: &[u8]) {
 }
 
 fn take_string(b: &mut &[u8]) -> Result<Vec<u8>, Broken> {
-    let packed = b.first().ok_or(Broken)? & 0x80 != 0;
-    let len = take_int(b, 7)?;
+    take_text(b, 7)
+}
+pub(crate) fn take_text(b: &mut &[u8], length_bits: u32) -> Result<Vec<u8>, Broken> {
+    let packed = b.first().ok_or(Broken)? & 1 << length_bits != 0;
+    let len = take_int(b, length_bits)?;
     if len > b.len() {
         return Err(Broken);
     }

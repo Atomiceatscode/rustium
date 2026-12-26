@@ -24,6 +24,8 @@ pub enum Kind {
     Fetch(u32),
     /// A connection of a script, by its number.
     Socket(u32),
+    /// A WebTransport session of a script.
+    Carrier(u32),
     /// A style sheet, by its slot in the page.
     Sheet(usize),
     /// An image, by the URL the page uses for it.
@@ -92,6 +94,7 @@ pub enum Payload {
     /// Unpacked OpenType data.
     Font(Vec<u8>),
     Socket(SocketEvent),
+    Carrier(rustium_net::CarrierEvent),
     Worker(crate::worker::WorkerEvent),
     Timing(Box<Timed>),
     /// News in a form that the boot code reads.
@@ -191,6 +194,14 @@ impl Fetcher {
         })
     }
 
+    /// Opens a WebTransport session, whose events come as replies.
+    pub fn carry(&self, load: LoadId, id: u32, url: Url, options: rustium_net::CarrierOptions) -> rustium_net::Carrier {
+        let deliver = self.deliver.clone();
+        rustium_net::Carrier::open(self.client.clone(), url, options, move |e| {
+            deliver(Reply { load, kind: Kind::Carrier(id), result: Ok(Payload::Carrier(e)) });
+        })
+    }
+
     pub fn send(&self, mut job: Job) {
         job.request.navigation = job.kind == Kind::Document;
         if job.request.navigation && !job.request.headers.iter().any(|h| h.0.eq_ignore_ascii_case("sec-fetch-mode")) {
@@ -272,7 +283,7 @@ fn next(rx: &Mutex<Receiver<Order>>) -> Option<Order> {
 fn run(job: &Job, response: Result<Response, String>) -> Result<Payload, String> {
     let r = response?;
     match &job.kind {
-        Kind::Document | Kind::Download(_) | Kind::Fetch(_) | Kind::Socket(_) | Kind::Mail(_) | Kind::Worker(_) | Kind::Connect(_) | Kind::Media(_) | Kind::Capture(_) | Kind::Idb | Kind::Service | Kind::Audio | Kind::Timing | Kind::Wake => Ok(Payload::Response(r)),
+        Kind::Document | Kind::Download(_) | Kind::Fetch(_) | Kind::Socket(_) | Kind::Carrier(_) | Kind::Mail(_) | Kind::Worker(_) | Kind::Connect(_) | Kind::Media(_) | Kind::Capture(_) | Kind::Idb | Kind::Service | Kind::Audio | Kind::Timing | Kind::Wake => Ok(Payload::Response(r)),
         Kind::Preload(k) if k.starts_with("prefetch:") => Ok(Payload::Response(r)),
         _ if r.status >= 400 && !matches!(job.kind, Kind::Image(_)) => Err(format!("HTTP status {}", r.status)),
         Kind::Sheet(_) | Kind::Script(_) | Kind::Preload(_) | Kind::Ahead(_) | Kind::External(_) => Ok(Payload::Response(r)),

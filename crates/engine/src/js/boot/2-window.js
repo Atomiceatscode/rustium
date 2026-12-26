@@ -6,8 +6,9 @@ const [PLAIN, AGAIN, BOX, DATE, REGEXP, BUFFER, VIEW, MAP, SET, ERROR, DOM_ERROR
 /** Classes of the platform that can be copied, and those that can be moved. */
 const { copied, movable } = HOME;
 /** A class whose part has not run yet. */
-const lateCopy = (name) => { if (/^FileSystem/.test(name) && global.isSecureContext) filesPart(); else if (/^(Video|Audio|Encoded)/.test(name) && 'VideoFrame' in global) codecsPart(); else if (name === 'RTCCertificate') { if (N.isPage()) callsPart(); } else if (/^RTC/.test(name) && 'RTCDataChannel' in global) throughPart(); return copied.find((c) => c.name === name); };
-function copies(name, is, write, read) { copied.push({ name, is, write, read }); }
+const lateCopy = (name) => { if (/^FileSystem/.test(name) && global.isSecureContext) filesPart(); else if (/^(Video|Audio|Encoded)/.test(name) && 'VideoFrame' in global) codecsPart(); else if (name === 'RTCCertificate') { if (N.isPage()) callsPart(); } else if (name === 'WebTransportError') { if (global.isSecureContext) carryPart(); } else if (/^RTC/.test(name) && 'RTCDataChannel' in global) throughPart(); return copied.find((c) => c.name === name); };
+/** `first` is for classes whose base can be copied as well. */
+function copies(name, is, write, read, first = false) { copied[first ? 'unshift' : 'push']({ name, is, write, read }); }
 function moves(name, is, gone, write, read) { movable.push({ name, is, gone, write, read }); }
 const T = { Map, Set, Date, RegExp, Object, Array, Error, EvalError: global.EvalError, RangeError, ReferenceError: global.ReferenceError, SyntaxError, TypeError, URIError: global.URIError };
 const VIEWS = {};

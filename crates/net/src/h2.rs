@@ -340,7 +340,7 @@ fn unpad(flags: u8, body: &[u8]) -> Result<&[u8], Fatal> {
 }
 
 /// Checks the fields of a response (RFC 9113 §8.2 and §8.3).
-fn response(fields: Vec<(Vec<u8>, Vec<u8>)>, trailers: bool) -> Option<(u16, Headers)> {
+pub(crate) fn response(fields: Vec<(Vec<u8>, Vec<u8>)>, trailers: bool) -> Option<(u16, Headers)> {
     let (mut status, mut headers) = (None, Headers::default());
     for (n, v) in fields {
         if n == b":status" && !trailers {
@@ -805,7 +805,7 @@ impl Session {
     }
 }
 
-fn timeout() -> Failure {
+pub(crate) fn timeout() -> Failure {
     Failure { error: Error::Io(io::Error::new(io::ErrorKind::TimedOut, "the server takes too long")), again: Again::Never }
 }
 

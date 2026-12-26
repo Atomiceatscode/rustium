@@ -2,6 +2,7 @@
 //! everybody shares; with HTTP/1.1 each request has one for itself.
 
 use crate::h2::{Session, Wire};
+use crate::h3::{Link, Way};
 use crate::{is_timeout, lock, Connection, Error, Origin, Stream, BLOCKED_PORTS, CONNECT_TIMEOUT, READ_TIMEOUT};
 use rustls::pki_types::ServerName;
 use std::collections::HashMap;
@@ -17,8 +18,12 @@ const IDLE: Duration = Duration::from_secs(60);
 const SHARED_IDLE: Duration = Duration::from_secs(300);
 /// When the next address of a host gets its chance (RFC 8305).
 const HEAD_START: Duration = Duration::from_millis(250);
+/// How long an attempt with HTTP/3 may take while others do the work.
+const QUIC_TIMEOUT: Duration = Duration::from_secs(4);
+const QUIC_BROKEN: Duration = Duration::from_secs(300);
 
 pub enum Lane {
+    Quic(Arc<Link>),
     Shared(Arc<Session>),
     /// The flag says whether it was used before.
     Own(Connection, bool),
@@ -32,6 +37,19 @@ enum Speaks {
     Http2,
 }
 
+/// Whether a host speaks HTTP/3 as well.
+#[derive(Default)]
+enum Quic {
+    #[default]
+    Unknown,
+    /// It has said so, for this port and until then.
+    Offered(u16, Instant),
+    Connecting,
+    Open(Arc<Link>),
+    /// It did not work, which is forgotten after a while.
+    Broken(Instant),
+}
+
 /// What we have for one host.
 #[derive(Default)]
 struct Slot {
@@ -40,6 +58,9 @@ struct Slot {
     speaks: Speaks,
     /// The server does not want HTTP/2 after all.
     only_http1: bool,
+    quic: Quic,
+    /// How often HTTP/3 has failed.
+    quic_failures: u32,
     connecting: usize,
     /// The attempts that failed, and why the last one did.
     failures: u64,
@@ -50,7 +71,7 @@ pub struct Pool {
     /// With and without HTTP/2.
     tls: Arc<rustls::ClientConfig>,
     tls1: Arc<rustls::ClientConfig>,
-    slots: Mutex<HashMap<Origin, Slot>>,
+    slots: Arc<Mutex<HashMap<Origin, Slot>>>,
     /// A connection is there, or could not be made.
     settled: Condvar,
     /// Tests speak HTTP/2 without encryption.
@@ -66,7 +87,7 @@ impl Pool {
         Pool {
             tls: Arc::new(tls),
             tls1: Arc::new(tls1),
-            slots: Mutex::default(),
+            slots: Arc::default(),
             settled: Condvar::new(),
             #[cfg(test)]
             plain_h2: false,
@@ -79,6 +100,9 @@ impl Pool {
         let mut failures = None;
         let http1 = loop {
             let slot = slots.entry(origin.clone()).or_default();
+            if let Some(l) = self.quic(origin, slot) {
+                return Ok(Lane::Quic(l));
+            }
             if let Some(s) = &slot.shared {
                 if s.is_open() {
                     return Ok(Lane::Shared(s.clone()));
@@ -117,7 +141,7 @@ impl Pool {
                 slot.speaks = Speaks::Http2;
                 slot.shared = Some(s.clone());
             }
-            Ok(Lane::Own(..)) => slot.speaks = Speaks::Http1,
+            Ok(Lane::Own(..) | Lane::Quic(_)) => slot.speaks = Speaks::Http1,
             Err(e) => {
                 slot.failures += 1;
                 slot.failure = Some(copy(e));
@@ -129,6 +153,11 @@ impl Pool {
                 s.shared.take().iter().for_each(|s| s.close());
             }
             s.idle.retain(|c| c.1 > Instant::now());
+            if let Quic::Open(l) = &s.quic {
+                if l.idle().is_some_and(|i| i > SHARED_IDLE) {
+                    l.close();
+                }
+            }
         }
         drop(slots);
         self.settled.notify_all();
@@ -147,6 +176,64 @@ impl Pool {
         }
     }
 
+    /// The settings for connections of other kinds.
+    pub fn tls(&self) -> rustls::ClientConfig {
+        (*self.tls1).clone()
+    }
+    /// A connection with HTTP/3 if there is one. If the host only offers it,
+    /// one is made in the background, for later requests.
+    fn quic(&self, origin: &Origin, slot: &mut Slot) -> Option<Arc<Link>> {
+        let port = match &slot.quic {
+            Quic::Open(l) if l.is_open() => return Some(l.clone()),
+            // It has been closed as nobody used it.
+            Quic::Open(_) => origin.2,
+            Quic::Offered(port, until) if *until > Instant::now() => *port,
+            Quic::Broken(until) if *until <= Instant::now() => {
+                slot.quic = Quic::Unknown;
+                return None;
+            }
+            _ => return None,
+        };
+        slot.quic = Quic::Connecting;
+        let (slots, origin, tls) = (self.slots.clone(), origin.clone(), self.tls());
+        let connect = move || {
+            let name = origin.1.trim_start_matches('[').trim_end_matches(']');
+            let made = crate::sessions::address(&origin.1, port).and_then(|address| Link::start(Way { address, name, tls, session: None }));
+            let made = made.and_then(|l| l.wait(QUIC_TIMEOUT).map(|_| l));
+            let mut slots = lock(&slots);
+            let slot = slots.entry(origin).or_default();
+            slot.quic = match made {
+                Ok(l) => {
+                    slot.quic_failures = 0;
+                    Quic::Open(l)
+                }
+                Err(_) => broken(slot),
+            };
+        };
+        let _ = std::thread::Builder::new().name("connect".into()).stack_size(512 * 1024).spawn(connect);
+        None
+    }
+    /// HTTP/3 does not work with a host.
+    pub fn without_quic(&self, origin: &Origin) {
+        let mut slots = lock(&self.slots);
+        let slot = slots.entry(origin.clone()).or_default();
+        if let Quic::Open(l) = &slot.quic {
+            l.close();
+            slot.quic = broken(slot);
+        }
+    }
+    /// A host says what else it speaks (RFC 7838).
+    pub fn offers(&self, origin: &Origin, field: &str) {
+        let port = offered(field);
+        let mut slots = lock(&self.slots);
+        let slot = slots.entry(origin.clone()).or_default();
+        match (&slot.quic, port) {
+            (Quic::Unknown | Quic::Offered(..), Some((port, age))) => slot.quic = Quic::Offered(port, Instant::now() + age),
+            (Quic::Offered(..), None) => slot.quic = Quic::Unknown,
+            _ => {}
+        }
+    }
+
     pub fn only_http1(&self, origin: &Origin) {
         let mut slots = lock(&self.slots);
         let slot = slots.entry(origin.clone()).or_default();
@@ -157,7 +244,7 @@ impl Pool {
     pub fn connect_http1(&self, origin: &Origin) -> Result<Connection, Error> {
         match self.connect(origin, true)? {
             Lane::Own(c, _) => Ok(c),
-            Lane::Shared(_) => Err(Error::Protocol("the server only speaks HTTP/2")),
+            Lane::Shared(_) | Lane::Quic(_) => Err(Error::Protocol("the server only speaks HTTP/2")),
         }
     }
 
@@ -204,8 +291,29 @@ impl Pool {
 impl Drop for Pool {
     fn drop(&mut self) {
         // Otherwise their threads would wait forever.
-        lock(&self.slots).values().filter_map(|s| s.shared.as_ref()).for_each(|s| s.close());
+        for s in lock(&self.slots).values() {
+            s.shared.iter().for_each(|s| s.close());
+            if let Quic::Open(l) = &s.quic {
+                l.close();
+            }
+        }
     }
+}
+
+fn broken(slot: &mut Slot) -> Quic {
+    slot.quic_failures += 1;
+    Quic::Broken(Instant::now() + QUIC_BROKEN * slot.quic_failures.min(100))
+}
+
+/// The port for HTTP/3 in a field like `h3=":443"; ma=86400, h2="other:443"`,
+/// and how long that is true. Other hosts are not used.
+fn offered(field: &str) -> Option<(u16, Duration)> {
+    field.split(',').find_map(|one| {
+        let mut parts = one.split(';');
+        let port = parts.next()?.trim().strip_prefix("h3=")?.trim_matches('"').strip_prefix(':')?.parse().ok()?;
+        let age = parts.find_map(|p| p.trim().strip_prefix("ma=")?.trim_matches('"').parse().ok()).unwrap_or(86_400);
+        Some((port, Duration::from_secs(u64::min(age, 30 * 86_400))))
+    })
 }
 
 /// Whether the other side has neither closed a connection nor sent something

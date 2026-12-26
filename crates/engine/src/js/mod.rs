@@ -21,6 +21,7 @@ pub(crate) mod holders;
 pub(crate) mod html;
 pub(crate) mod markup;
 mod caches;
+pub(crate) mod carry;
 mod audio;
 mod webgl;
 mod service;
@@ -136,6 +137,8 @@ pub(crate) struct Js {
     pub shared: Option<ObjId>,
     /// Open connections, and whether they were ever open.
     pub sockets: HashMap<u32, (rustium_net::Socket, bool)>,
+    /// Those of WebTransport, and whether something has come of them.
+    pub carriers: HashMap<u32, (rustium_net::Carrier, bool)>,
     pub workers: HashMap<u32, crate::worker::Handle>,
     pub ports: crate::post::Ports,
     pub blobs: crate::post::BlobUrls,
@@ -986,6 +989,16 @@ const PARTS: &[Part] = &[
             "GPUTexture", "GPUTextureUsage", "GPUTextureView", "GPUUncapturedErrorEvent", "GPUValidationError", "WGSLLanguageFeatures",
         ],
     },
+    Part {
+        source: include_str!("boot/carry.js"),
+        url: "internal:carry.js",
+        everywhere: true,
+        names: &[],
+        secure: &[
+            "WebTransport", "WebTransportBidirectionalStream", "WebTransportDatagramDuplexStream", "WebTransportDatagramsWritable", "WebTransportError",
+            "WebTransportReceiveStream", "WebTransportSendGroup", "WebTransportSendStream",
+        ],
+    },
 ];
 /// Names in parts that workers do not have, or only some of them.
 const NOT_IN_WORKERS: &[&str] = &[
@@ -1176,6 +1189,7 @@ pub(crate) fn install(vm: &mut Vm) {
     rtc::natives(vm, natives);
     gpu::natives(vm, natives);
     locks::natives(vm, natives);
+    carry::natives(vm, natives);
     device::natives(vm, natives);
     vitals::natives(vm, natives);
     idb::natives(vm, natives);

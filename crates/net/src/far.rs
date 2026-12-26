@@ -3,6 +3,7 @@
 
 use crate::cache::CacheMode;
 use crate::parts::{Part, Sink};
+use crate::sessions::{Carrier, CarrierDo, CarrierEvent, CarrierOptions, Opening};
 use crate::{lock, Client, Crossed, Error, Headers, Marks, ReferrerPolicy, Request, Response, Socket, SocketEvent, MARKS};
 use rustium_gate::{names, pack, unpack, Gate, Pack};
 use rustium_url::Url;
@@ -208,6 +209,9 @@ pub(crate) fn watch_cookies(g: &Arc<Gate>, url: Url, w: crate::cookies::Watcher)
 pub(crate) fn open_socket(g: &Gate, ear: u32, url: Url, protocols: Vec<String>, from: String, one_by_one: bool) {
     g.tell("net socket", &(ear, At(url), protocols, from, one_by_one));
 }
+pub(crate) fn open_carrier(g: &Gate, ear: u32, url: Url, options: CarrierOptions) {
+    g.tell("net carrier", &(ear, At(url), options));
+}
 
 /// The side that has the network.
 #[derive(Default)]
@@ -216,6 +220,7 @@ pub struct Server {
     /// Requests whose bodies nobody wants any more can be stopped.
     loads: Mutex<HashMap<u32, Arc<AtomicBool>>>,
     sockets: Arc<Mutex<HashMap<u32, Socket>>>,
+    carriers: Mutex<HashMap<u32, Carrier>>,
     /// The page may see files, as it is one itself.
     pub files: AtomicBool,
     /// Asks the user about that when it is needed.
@@ -293,6 +298,23 @@ impl Server {
                     }
                 }, Some(Box::new(move |n| wrote.news(ear, &FromSocket::Wrote(n)))));
                 lock(&self.sockets).insert(ear, s);
+                None
+            }
+            "net carrier" => {
+                let (ear, At(url), options): Opening = unpack(body)?;
+                let to = g.clone();
+                let c = Carrier::open_with(self.client.clone(), url, options, move |e: CarrierEvent| to.news(ear, &e));
+                lock(&self.carriers).insert(ear, c);
+                None
+            }
+            "net carrier do" => {
+                let (ear, what): (u32, CarrierDo) = unpack(body)?;
+                lock(&self.carriers).get(&ear)?.act(what);
+                None
+            }
+            "net carrier drop" => {
+                let gone = lock(&self.carriers).remove(&unpack(body)?);
+                drop(gone);
                 None
             }
             "net socket send" => {

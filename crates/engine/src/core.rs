@@ -1621,6 +1621,7 @@ impl Core {
         self.js.scripts.finish();
         self.js.fetches.clear();
         self.js.sockets.clear();
+        self.js.carriers.clear();
         self.media.clear();
         self.js.workers.clear();
         self.js.ports = Default::default();

@@ -1,9 +1,9 @@
 //! Networking: fetching `http`, `https`, `file`, `data` and `about` URLs.
 //!
 //! The client is blocking and can be shared between threads. It speaks
-//! HTTP/1.1 (RFC 9112) with keep-alive and HTTP/2 (RFC 9113), and keeps a
-//! cache, cookies and HSTS in memory. HTTP/3 is not implemented. Cross-origin
-//! checks are up to the caller.
+//! HTTP/1.1 (RFC 9112) with keep-alive, HTTP/2 (RFC 9113) and HTTP/3 (RFC
+//! 9114), and keeps a cache, cookies and HSTS. Cross-origin checks are up to
+//! the caller.
 
 pub mod blobs;
 mod cache;
@@ -14,15 +14,19 @@ pub mod data;
 mod far;
 pub use far::{At, Server};
 mod h2;
+mod h3;
 mod hpack;
 mod hsts;
 mod keep;
 pub mod parts;
 mod pool;
+mod qpack;
+mod sessions;
 mod socket;
 pub mod text;
 
 pub use cache::CacheMode;
+pub use sessions::{Carrier, CarrierDo, CarrierEvent, CarrierOptions};
 pub use socket::{Socket, SocketEvent};
 pub use text::{decode_css, decode_sheet, decode_xml, mime_essence};
 
@@ -320,7 +324,7 @@ pub struct Client {
     far: Option<Arc<rustium_gate::Gate>>,
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -575,6 +579,9 @@ impl Client {
                 jar.store(url, v, from);
             }
         }
+        if let Some(v) = headers.all("alt-svc").filter(|_| url.scheme == "https") {
+            self.pool.offers(&origin(url)?, &v);
+        }
         if let Some(v) = headers.get("strict-transport-security") {
             lock(&self.hsts).note(url, v, now);
         }
@@ -621,6 +628,22 @@ impl Client {
         let mut last = Error::BadUrl;
         for _ in 0..ATTEMPTS {
             match self.pool.lane(&origin)? {
+                Lane::Quic(s) => {
+                    let own = h2_fields(url, request, fields);
+                    let own: Vec<(&str, &str)> = own.iter().map(|f| (&*f.0, &*f.1)).collect();
+                    let f = match s.exchange(&own, &request.body, to) {
+                        Ok(r) => return Ok(r),
+                        Err(f) => f,
+                    };
+                    // Whatever is wrong with it, the other versions may work.
+                    if to.as_ref().is_some_and(|t| t.begun()) || !harmless && f.again != h2::Again::Always {
+                        return Err(f.error);
+                    }
+                    if f.again != h2::Again::Always || !s.is_open() {
+                        self.pool.without_quic(&origin);
+                    }
+                    last = f.error;
+                }
                 Lane::Shared(s) => {
                     let own = h2_fields(url, request, fields);
                     let own: Vec<(&str, &str)> = own.iter().map(|f| (&*f.0, &*f.1)).collect();

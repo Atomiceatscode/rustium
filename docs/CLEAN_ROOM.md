@@ -25,6 +25,7 @@ Third-party crates are used for plumbing that is not the point of the project:
 | Image decoding | `image`, `jxl-oxide` |
 | Audio and video codecs that Windows lacks | `openh264`, `rav1d`, `rav1e`, `opus-pure`, `vp8-encoder` |
 | Packets of WebRTC | `dimpl`, `sctp-proto` |
+| Packets of QUIC | `quinn-proto`, `quinn-udp`, `socket2`, `bytes` |
 | Graphics card, shader translation of WebGPU | `wgpu-core`, `naga` |
 | Fonts and shaping | `fontdb`, `rustybuzz`, which brings `ttf-parser` |
 | Text tables | `idna`, `encoding_rs`, `unicode-linebreak`, `unicode-ident`, `unicode-normalization`, `unicode-segmentation`, `regex-syntax` (character tables only) |

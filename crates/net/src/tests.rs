@@ -181,3 +181,21 @@ fn caching() {
     assert_eq!(ask("GET", "/other", Default), (ok, 1));
     assert_eq!(ask("GET", "/other", Default), (ok, 1));
 }
+
+/// Asks real servers, whose addresses are in `RUSTIUM_LIVE`, several times,
+/// and shows how: `cargo test -p rustium-net live -- --ignored --nocapture`.
+#[test]
+#[ignore = "needs the network"]
+fn live() {
+    let c = Client::new();
+    for u in std::env::var("RUSTIUM_LIVE").unwrap_or_default().split_whitespace() {
+        let url = Url::parse(u).unwrap();
+        for _ in 0..5 {
+            let r = c.fetch(&url, &Request { method: "GET".into(), cache: CacheMode::NoStore, ..Default::default() });
+            let t = r.as_ref().ok().and_then(|r| r.timing.clone());
+            let marks = MARKS.with(|m| m.get());
+            println!("{u} {:?} {} {:?}", r.map(|r| (r.status, r.body.len())), marks.protocol, t.map(|t| t.end - t.fetch));
+            std::thread::sleep(Duration::from_millis(400));
+        }
+    }
+}

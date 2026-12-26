@@ -197,7 +197,7 @@ impl Page {
     }
     /// Whether something outside may still have a say, like a worker.
     pub fn is_listening(&self) -> bool {
-        let open = |c: &Core| !c.js.workers.is_empty() || !c.js.sockets.is_empty() || c.calls.is_busy() || c.gpu.is_busy();
+        let open = |c: &Core| !c.js.workers.is_empty() || !c.js.sockets.is_empty() || !c.js.carriers.is_empty() || c.calls.is_busy() || c.gpu.is_busy();
         open(self) || self.frames().into_iter().any(open)
     }
     /// Whether the `load` event is over.
@@ -510,6 +510,7 @@ fn hand_over(vm: &mut Vm, reply: Reply) {
     match reply.kind {
         Kind::Fetch(id) => js::fetched(vm, id, reply.result),
         Kind::Socket(id) => js::socket_event(vm, id, reply.result),
+        Kind::Carrier(id) => js::carry::event(vm, id, reply.result),
         Kind::Mail(id) => js::mail(vm, id),
         Kind::Worker(id) => js::worker_event(vm, id, reply.result),
         Kind::Media(id) => js::media_news(vm, id),

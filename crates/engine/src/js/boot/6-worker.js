@@ -94,6 +94,7 @@ GPUCompilationMessage GPUComputePassEncoder GPUComputePipeline GPUDevice GPUDevi
 GPUPipelineLayout GPUQuerySet GPUQueue GPURenderBundle GPURenderBundleEncoder GPURenderPassEncoder GPURenderPipeline GPUSampler GPUShaderModule GPUShaderStage GPUSupportedFeatures
 GPUSupportedLimits GPUTexture GPUTextureUsage GPUTextureView GPUUncapturedErrorEvent GPUValidationError WGSLLanguageFeatures
 RTCDataChannel RTCEncodedAudioFrame RTCEncodedVideoFrame RTCRtpScriptTransformer RTCTransformEvent KeyFrameRequestEvent
+WebTransport WebTransportBidirectionalStream WebTransportDatagramDuplexStream WebTransportDatagramsWritable WebTransportError WebTransportReceiveStream WebTransportSendGroup WebTransportSendStream
 ImageDecoder ImageTrack ImageTrackList VideoColorSpace VideoDecoder VideoEncoder VideoFrame`.split(/\s+/);
 
 register('workerScope', (which, module, name) => {
