@@ -12,7 +12,7 @@ rustium-gate.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"] }
 webpki-roots = "1"
 flate2 = "1"
-brotli = "8"
+brotli = "9"
 encoding_rs = "0.8"
 quinn-proto = { version = "0.11", default-features = false, features = ["rustls-aws-lc-rs"] }
 quinn-udp = { version = "0.6", default-features = false }
