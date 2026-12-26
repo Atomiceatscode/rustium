@@ -16,7 +16,8 @@ The goal is to do everything Chromium does. That is a very large goal, so the or
 - [x] Colour emoji
 - [x] Service workers
 - [ ] Every CSS module measured with reftests
-- [ ] Temporal, `Intl` beyond English
+- [x] Temporal
+- [ ] `Intl` beyond English
 
 ## Large projects
 
@@ -30,7 +31,8 @@ The goal is to do everything Chromium does. That is a very large goal, so the or
 - [ ] Pages drawn on the GPU
 - [x] WebRTC: calls, data channels, simulcast, encoded transforms (no TURN over TCP, no VP9 sending)
 - [ ] Developer tools
-- [ ] Accessibility tree
+- [x] Accessible roles, names and states of elements, as tests ask for them
+- [ ] Handing the accessibility tree to screen readers
 - [ ] Linux and macOS
 
 ## Done
@@ -56,4 +58,5 @@ The goal is to do everything Chromium does. That is a very large goal, so the or
 - [x] WebGL and WebGL 2, with a shader translator of its own
 - [x] CSS font loading and `@property`
 - [x] Fetch, XMLHttpRequest, WebSocket, CORS
-- [x] Web workers, shared workers, transferable objects
+- [x] Web workers, shared workers, transferable objects, shared memory
+- [x] Mixed content, CORP, COEP, COOP and response blocking

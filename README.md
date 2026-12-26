@@ -13,7 +13,7 @@ No Chromium, no WebKit, no Gecko, no V8.
 <img alt="Written in Rust" src="https://img.shields.io/badge/rust-stable-d9480f?logo=rust">
 <img alt="Platform: Windows" src="https://img.shields.io/badge/platform-windows-59636e">
 <a href="docs/CONFORMANCE.md"><img alt="test262 language tests: 99.5%" src="https://img.shields.io/badge/test262_language-99.5%25-2f9e44"></a>
-<a href="docs/CONFORMANCE.md"><img alt="DOM tests: 91.9%" src="https://img.shields.io/badge/WPT_dom-91.9%25-2f9e44"></a>
+<a href="docs/CONFORMANCE.md"><img alt="DOM tests: 92.6%" src="https://img.shields.io/badge/WPT_dom-92.6%25-2f9e44"></a>
 <a href="LICENSE"><img alt="Licence: BSD-3-Clause" src="https://img.shields.io/badge/licence-BSD--3--Clause-1f6feb"></a>
 
 [Quick start](#quick-start) ·
@@ -33,7 +33,7 @@ No Chromium, no WebKit, no Gecko, no V8.
 
 ## About
 
-Rustium aims to do what Chromium does, in Rust, working only from the public web standards. Everything between the bytes from the network and the pixels on the screen is written in this repository: about 234,000 lines so far.
+Rustium aims to do what Chromium does, in Rust, working only from the public web standards. Everything between the bytes from the network and the pixels on the screen is written in this repository: about 235,000 lines so far.
 
 It is a young project. It opens and runs many real websites, and it is measured against the same public test suites as every other browser. It is not a finished browser.
 
@@ -119,7 +119,7 @@ The [roadmap](docs/ROADMAP.md) says what comes next.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/conformance-dark.svg">
-  <img alt="Bar chart of the share of conformance tests passed in each area. From 100% for URL and HTML parsing to 25.7% for Shadow DOM." src="docs/assets/conformance-light.svg">
+  <img alt="Bar chart of the share of conformance tests passed in each area. From 100% for URL and HTML parsing to 72.7% for Canvas 2D." src="docs/assets/conformance-light.svg">
 </picture>
 
 The numbers come from [web-platform-tests](https://github.com/web-platform-tests/wpt), [test262](https://github.com/tc39/test262) and [html5lib-tests](https://github.com/html5lib/html5lib-tests). [All results](docs/CONFORMANCE.md) lists every area and explains what is counted and what is left out. Only some areas include picture comparison tests so far.
@@ -145,14 +145,14 @@ flowchart LR
 
 | Crate | Lines | What it does |
 | --- | ---: | --- |
-| [`engine`](crates/engine) | 85,500 | Pages: loading, scripts, Web APIs, events, forms, animations, workers |
-| [`js`](crates/js) | 45,900 | Lexer, parser, bytecode, interpreter, machine code compiler, garbage collector, standard library, WebAssembly |
-| [`css`](crates/css) | 27,300 | Parsing, selectors, the cascade, computed values, interpolation, typed objects |
+| [`engine`](crates/engine) | 86,000 | Pages: loading, scripts, Web APIs, events, forms, animations, workers |
+| [`js`](crates/js) | 46,500 | Lexer, parser, bytecode, interpreter, machine code compiler, garbage collector, standard library, WebAssembly |
+| [`css`](crates/css) | 27,400 | Parsing, selectors, the cascade, computed values, interpolation, typed objects |
 | [`layout`](crates/layout) | 17,000 | Boxes, formatting contexts, line breaking, fonts |
 | [`paint`](crates/paint) | 11,200 | Rasterizer, compositing, canvas 2D, SVG |
 | [`media`](crates/media) | 10,400 | Containers, codecs, cameras, microphones and other devices |
-| [`net`](crates/net) | 9,800 | HTTP/1.1 to HTTP/3, TLS, cookies, caches, WebSocket, WebTransport |
-| [`html`](crates/html) | 6,500 | Tokenizer, tree construction, XML |
+| [`net`](crates/net) | 9,900 | HTTP/1.1 to HTTP/3, TLS, cookies, caches, WebSocket, WebTransport |
+| [`html`](crates/html) | 6,600 | Tokenizer, tree construction, XML |
 | [`gl`](crates/gl) | 4,800 | WebGL: the shader translator and its state |
 | [`rtc`](crates/rtc) | 4,100 | WebRTC: ICE, DTLS, SCTP, RTP and congestion control |
 | [`browser`](crates/browser) | 3,400 | The window, tabs, headless mode |
