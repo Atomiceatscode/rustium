@@ -1,12 +1,11 @@
-//! The window: what the user does in it goes to the process that runs the
-//! pages, and what that has drawn comes back. The rest is up to `ui`.
+//! The window: what the user does in it goes to the thread that runs the
+//! browser (see `ui`), and what that has drawn comes back.
 
 use crate::Options;
 use rustium_engine::Modifiers;
-use rustium_gate::{names, pack, packs, unpack, Gate, Pack};
+use rustium_gate::{names, packs};
 use std::num::NonZeroU32;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
@@ -62,48 +61,19 @@ packs! {
     Pressed { key, code, text, repeat, named }
 }
 names! { Button { Left, Middle, Right, Back, Forward } }
-impl Pack for Event {
-    fn put(&self, out: &mut Vec<u8>) {
-        match self {
-            Event::Look(l) => (0u8, *l).put(out),
-            Event::Close => 1u8.put(out),
-            Event::Shown => 2u8.put(out),
-            Event::Modifiers(m) => (3u8, *m).put(out),
-            Event::Moved(x, y) => (4u8, *x, *y).put(out),
-            Event::Button(b, down) => (5u8, *b, *down).put(out),
-            Event::Wheel(x, y) => (6u8, *x, *y).put(out),
-            Event::Key(k, down) => (7u8, k.clone(), *down).put(out),
-        }
-    }
-    fn get(from: &mut &[u8]) -> Option<Event> {
-        Some(match u8::get(from)? {
-            0 => Event::Look(Pack::get(from)?),
-            1 => Event::Close,
-            2 => Event::Shown,
-            3 => Event::Modifiers(Pack::get(from)?),
-            4 => Event::Moved(Pack::get(from)?, Pack::get(from)?),
-            5 => Event::Button(Pack::get(from)?, Pack::get(from)?),
-            6 => Event::Wheel(Pack::get(from)?, Pack::get(from)?),
-            7 => Event::Key(Pack::get(from)?, Pack::get(from)?),
-            _ => return None,
-        })
-    }
-}
 pub fn modifiers([ctrl, shift, alt, meta]: [bool; 4]) -> Modifiers {
     Modifiers { ctrl, shift, alt, meta }
 }
 
-/// What the other side wants from the window.
+/// What the browser wants from the window.
 enum Wish {
-    /// Has the events sent to this number.
-    Begin(u32),
     Title(String),
     Cursor(String),
     Fullscreen(bool),
     /// Lines of pixels: how wide, how many there are in all, where these
     /// begin, and their bytes.
     Lines(u32, u32, u32, Vec<u8>),
-    /// The other side is gone.
+    /// The browser has nothing more to show.
     End,
 }
 
@@ -120,60 +90,50 @@ struct Shell {
     surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
     picture: Picture,
     /// Whom to tell, and what they know.
-    ear: Option<u32>,
+    tell: Box<dyn Fn(Event)>,
     look: Option<Look>,
-    gate: Arc<Mutex<Option<Arc<Gate>>>>,
-    /// A picture that was not acknowledged yet.
-    fresh: bool,
     error: Option<String>,
 }
 
-/// Says what the side with the pages wants, from any thread.
+/// Says what the browser wants, from any thread.
 #[derive(Clone)]
 pub struct Bell(EventLoopProxy<Wish>);
 impl Bell {
-    /// Does what a message says whose topic begins with `window `.
-    pub fn handle(&self, topic: &str, body: &[u8]) -> Option<Vec<u8>> {
-        let wish = match topic {
-            "window begin" => Wish::Begin(unpack(body)?),
-            "window title" => Wish::Title(unpack(body)?),
-            "window cursor" => Wish::Cursor(unpack(body)?),
-            "window full" => Wish::Fullscreen(unpack(body)?),
-            "window lines" => {
-                let (w, h, from, b) = unpack(body)?;
-                Wish::Lines(w, h, from, b)
-            }
-            "window dialog" => return Some(pack(&crate::dialogs::show(&unpack::<crate::dialogs::Asked>(body)?.told()))),
-            "window save" => {
-                let (from_web, name, body): (bool, String, Vec<u8>) = unpack(body)?;
-                let r = crate::downloads::save(&crate::downloads::folder(), &name, &body, from_web);
-                return Some(pack(&r.map(|p| p.display().to_string()).map_err(|e| e.to_string())));
-            }
-            _ => return None,
-        };
-        let _ = self.0.send_event(wish);
-        None
+    fn wish(&self, w: Wish) {
+        let _ = self.0.send_event(w);
+    }
+    pub fn title(&self, t: &str) {
+        self.wish(Wish::Title(t.into()));
+    }
+    /// By the name that CSS has for it.
+    pub fn cursor(&self, c: &str) {
+        self.wish(Wish::Cursor(c.into()));
+    }
+    pub fn fullscreen(&self, on: bool) {
+        self.wish(Wish::Fullscreen(on));
+    }
+    /// Shows lines of a picture of that size, from the given one on. It is
+    /// followed by `Event::Shown`.
+    pub fn lines(&self, (w, h): (u32, u32), from: u32, bytes: Vec<u8>) {
+        self.wish(Wish::Lines(w, h, from, bytes));
     }
     pub fn end(&self) {
-        let _ = self.0.send_event(Wish::End);
+        self.wish(Wish::End);
     }
 }
 
-/// Opens the window. `start` begins the side with the pages, whose messages
-/// about the window go to the bell; what it gives is kept until the end.
-pub fn run<T>(options: &Options, start: impl FnOnce(Bell) -> Result<(Arc<Gate>, T), String>) -> Result<(), String> {
+/// Opens the window. `start` begins what it is for, and gives what hears about
+/// events.
+pub fn run<F: Fn(Event) + 'static>(options: &Options, start: impl FnOnce(Bell) -> Result<F, String>) -> Result<(), String> {
     let event_loop = EventLoop::<Wish>::with_user_event().build().map_err(|e| e.to_string())?;
-    let bell = Bell(event_loop.create_proxy());
-    let (gate, _kept) = start(bell)?;
+    let tell = start(Bell(event_loop.create_proxy()))?;
     let mut shell = Shell {
         options: options.clone(),
         window: None,
         surface: None,
         picture: Picture::default(),
-        ear: None,
+        tell: Box::new(tell),
         look: None,
-        gate: Arc::new(Mutex::new(Some(gate))),
-        fresh: false,
         error: None,
     };
     event_loop.run_app(&mut shell).map_err(|e| e.to_string())?;
@@ -182,16 +142,14 @@ pub fn run<T>(options: &Options, start: impl FnOnce(Bell) -> Result<(Arc<Gate>, 
 
 impl Shell {
     fn tell(&self, e: Event) {
-        if let (Some(ear), Some(g)) = (self.ear, &*self.gate.lock().unwrap_or_else(|e| e.into_inner())) {
-            g.news(ear, &e);
-        }
+        (self.tell)(e);
     }
     fn scale(&self) -> f32 {
         self.options.scale.unwrap_or_else(|| self.window.as_ref().map_or(1.0, |w| w.scale_factor() as f32))
     }
     /// Says what the window is like if that has changed.
     fn look(&mut self) {
-        let Some(w) = self.window.as_ref().filter(|_| self.ear.is_some()) else { return };
+        let Some(w) = &self.window else { return };
         let size = w.inner_size();
         let now = Look {
             size: (size.width, size.height),
@@ -221,8 +179,14 @@ impl Shell {
         for (d, s) in self.picture.pixels.iter_mut().skip(at).zip(b.as_chunks::<4>().0) {
             *d = u32::from_be_bytes([0, s[0], s[1], s[2]]);
         }
-        self.fresh = true;
-        self.redraw();
+        // Windows does not ask for what is behind other windows.
+        self.show();
+        self.tell(Event::Shown);
+    }
+    fn show(&mut self) {
+        if let Err(e) = self.draw() {
+            eprintln!("rustium: drawing failed: {e}");
+        }
     }
     fn draw(&mut self) -> Result<(), String> {
         let (Some(window), Some(surface)) = (&self.window, &mut self.surface) else { return Ok(()) };
@@ -299,10 +263,6 @@ impl ApplicationHandler<Wish> for Shell {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, wish: Wish) {
         match wish {
-            Wish::Begin(ear) => {
-                (self.ear, self.look) = (Some(ear), None);
-                self.look();
-            }
             Wish::Title(t) => {
                 if let Some(w) = &self.window {
                     w.set_title(&t);
@@ -329,14 +289,7 @@ impl ApplicationHandler<Wish> for Shell {
                 self.tell(Event::Close);
                 event_loop.exit();
             }
-            WindowEvent::RedrawRequested => {
-                if let Err(e) = self.draw() {
-                    eprintln!("rustium: drawing failed: {e}");
-                }
-                if std::mem::take(&mut self.fresh) {
-                    self.tell(Event::Shown);
-                }
-            }
+            WindowEvent::RedrawRequested => self.show(),
             WindowEvent::ModifiersChanged(m) => {
                 let m = m.state();
                 self.tell(Event::Modifiers([m.control_key(), m.shift_key(), m.alt_key(), m.super_key()]));

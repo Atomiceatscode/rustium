@@ -22,7 +22,8 @@ The goal is to do everything Chromium does. That is a very large goal, so the or
 ## Large projects
 
 - [x] Pages in a sandboxed process, away from the window
-- [ ] A process for each site
+- [x] A process for each site
+- [ ] Frames of other sites in processes of their own
 - [x] A compiler from JavaScript to machine code, for x86-64
 - [ ] A second one that optimises what runs most
 - [ ] A compiler to machine code for WebAssembly, and its modules in `import`

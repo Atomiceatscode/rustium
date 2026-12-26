@@ -24,7 +24,8 @@ impl Pack for Headers {
     }
 }
 /// An address as text.
-struct At(Url);
+#[derive(Clone, Debug)]
+pub struct At(pub Url);
 impl Pack for At {
     fn put(&self, out: &mut Vec<u8>) {
         self.0.to_string().put(out);
@@ -211,7 +212,7 @@ pub(crate) fn open_socket(g: &Gate, ear: u32, url: Url, protocols: Vec<String>, 
 /// The side that has the network.
 #[derive(Default)]
 pub struct Server {
-    client: Arc<Client>,
+    pub client: Arc<Client>,
     /// Requests whose bodies nobody wants any more can be stopped.
     loads: Mutex<HashMap<u32, Arc<AtomicBool>>>,
     sockets: Arc<Mutex<HashMap<u32, Socket>>>,

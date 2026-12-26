@@ -2,7 +2,7 @@
 
 ## What to expect
 
-Rustium is experimental, and nobody has audited it. On Windows, pages run in a sandboxed process (an app container) without access to the network, to files or to other programs; what they may have of that, the browser's own process does for them. All sites share that one process, so the sandbox protects the computer, not one site from another. Don't use it for banking, passwords or anything private.
+Rustium is experimental, and nobody has audited it. On Windows, the pages of each site run in a sandboxed process (an app container) without access to the network, to files or to other programs; what they may have of that, the browser's own process does for them. Frames of other sites, and windows that a page opens, still share the process of that page, and any page process can ask for any address of the web. Don't use it for banking, passwords or anything private.
 
 Only the newest commit on `main` gets fixes.
 
@@ -24,4 +24,4 @@ Useful things to include:
 - running programs or writing files
 - a way out of the sandbox
 
-That sites share a process is known. A page that only makes the browser slow, freeze or crash is an ordinary bug, so an ordinary issue is fine.
+That frames share a process with their page is known. A page that only makes the browser slow, freeze or crash is an ordinary bug, so an ordinary issue is fine.

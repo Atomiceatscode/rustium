@@ -285,3 +285,31 @@ macro_rules! names {
         }
     })* };
 }
+/// Has an enum packed whose kinds have data in brackets, which get names here:
+/// `choices!(Name { A(x, y), B() });`.
+#[macro_export]
+macro_rules! choices {
+    ($($name:ident { $($kind:ident($($field:ident),*)),* $(,)? })*) => { $(impl $crate::Pack for $name {
+        #[allow(unused_assignments)]
+        fn put(&self, out: &mut Vec<u8>) {
+            let mut n = 0u8;
+            $(if let $name::$kind($($field),*) = self {
+                out.push(n);
+                $($crate::Pack::put($field, out);)*
+                return;
+            }
+            n += 1;)*
+        }
+        #[allow(unused_assignments)]
+        fn get(from: &mut &[u8]) -> Option<Self> {
+            let which: u8 = $crate::Pack::get(from)?;
+            let mut n = 0u8;
+            $(if which == n {
+                $(let $field = $crate::Pack::get(from)?;)*
+                return Some($name::$kind($($field),*));
+            }
+            n += 1;)*
+            None
+        }
+    })* };
+}

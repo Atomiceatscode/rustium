@@ -63,8 +63,9 @@ Most interfaces are written in JavaScript, in [`crates/engine/src/js/boot`](../c
 
 | Thread | Work |
 | --- | --- |
-| Window | Input and showing pictures, in the browser's process |
-| Pages | The interface, and the scripts, layout and painting of all pages |
+| Window | Input and showing pictures |
+| Browser | Tabs, history and the interface, which is a page of its own |
+| Pages | Scripts, layout and painting of the pages of one site, in its process |
 | Fetch pool | Requests and image decoding |
 | One per worker | A `Vm` and event loop of its own |
 | Two per WebSocket | One reads, one writes |
@@ -73,6 +74,10 @@ Message ports connect threads through one table for the whole program ([`post.rs
 
 ## Processes
 
-The process that is started first has the window, the network, cookies and the right to read files. It starts another one for the pages in a Windows app container, which may do none of that ([`gate`](../crates/gate)). The two talk through pipes: a question with an answer, a message without one, or news for somebody who listens. The rest of the code hardly notices. `net::Client`, the sockets of `rtc`, and `media::desk` with the clipboard, cameras and dialog boxes ask the other process if there is one, and do the work themselves if not (`--no-sandbox`).
+The process that is started first has the window, the tabs with their history, the network, cookies and the right to read files. For each site it starts another one in a Windows app container, which may do none of that ([`gate`](../crates/gate)), and which cannot reach into the others. They talk through pipes: a question with an answer, a message without one, or news for somebody who listens. The rest of the code hardly notices. `net::Client`, the sockets of `rtc`, and `media::desk` with the clipboard, cameras and dialog boxes ask the other process if there is one, and do the work themselves if not (`--no-sandbox`).
 
-What comes from the pages is not trusted: files only open if the user has picked them, and cameras only after the user has agreed. Chromium also gives each site a process of its own. Rustium does not yet, which is the main reason not to trust it with anything private.
+The browser ([`ui.rs`](../crates/browser/src/ui.rs)) sends orders, such as to load something for a tab or to press a key, and the pages ([`view.rs`](../crates/browser/src/view.rs)) say what they are called, where they want to go, and which lines of their picture are new. If a document turns out to be of another site after its redirects, it is handed to the process of that site. One process is always ready for the next site, and a few stay for sites that were left. When one crashes, its tabs say so, and the rest goes on.
+
+What comes from the pages is not trusted: files only open if the user has picked them, cameras only after the user has agreed, and a page cannot claim an address of another site. Frames of other sites are still in the process of the page around them.
+
+Without a window (`--headless`), there is one such process for the page.

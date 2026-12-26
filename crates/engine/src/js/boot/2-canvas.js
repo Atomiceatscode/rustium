@@ -389,15 +389,18 @@ extend(global, {
     const o = a.length % 2 ? a.pop() ?? {} : {};
     let [x = 0, y = 0, w = 0, h = 0] = a.map((v) => v | 0);
     if (a.length >= 4 && (!w || !h)) throw new RangeError(`Failed to execute 'createImageBitmap' on 'Window': The crop rect ${w ? 'height' : 'width'} is 0.`);
+    for (const k of ['resizeWidth', 'resizeHeight']) if (o[k] !== undefined && !(o[k] >>> 0)) throw error('InvalidStateError', `The ${k} is 0.`);
     if (w < 0) { x += w; w = -w; }
     if (h < 0) { y += h; h = -h; }
+    const later = (f) => new Promise((r) => setTimeout(() => r(f)));
     if (image instanceof Blob) {
+      await later();
       image = N.decodeImage(blobBytes(image), image.type);
       if (!image) throw error('InvalidStateError', 'The source image could not be decoded.');
     } else if (image instanceof ImageData) image = N.bitmapFromPixels(...imageBytes(image), true);
     else if (image instanceof OffscreenCanvas) image = offscreen(image);
     else if (frames.is?.(image)) image = frames.bitmap(image);
-    return N.newImageBitmap(image, x, y, w, h, o.resizeWidth ?? 0, o.resizeHeight ?? 0, o.imageOrientation === 'flipY', o.premultiplyAlpha === 'none');
+    return later(N.newImageBitmap(image, x, y, w, h, o.resizeWidth ?? 0, o.resizeHeight ?? 0, o.imageOrientation === 'flipY', o.premultiplyAlpha === 'none'));
   },
 });
 

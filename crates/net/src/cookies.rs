@@ -103,6 +103,17 @@ pub fn same_site(a: &Url, b: &Url) -> bool {
     a.scheme == b.scheme && registrable(a) == registrable(b)
 }
 
+/// What all addresses of a site have in common, and no others. Those that are
+/// a site of their own, such as `data:`, have an empty one.
+pub fn site(url: &Url) -> String {
+    match url.scheme.as_str() {
+        "blob" => Url::parse(&url.pathname()).ok().filter(|u| u.scheme != "blob").map_or(String::new(), |u| site(&u)),
+        "http" | "https" => format!("{}://{}", url.scheme, registrable(url)),
+        "file" => "file:".into(),
+        _ => String::new(),
+    }
+}
+
 fn default_path(url: &Url) -> String {
     let p = url.pathname();
     match p.rfind('/') {

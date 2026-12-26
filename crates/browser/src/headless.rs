@@ -33,7 +33,7 @@ pub fn run(o: &Options) -> Result<(), String> {
         let mut page = 'pages: loop {
             last += 1;
             let load = LoadId(last);
-            request.headers.push(("Accept".into(), crate::ui::ACCEPT.into()));
+            request.headers.push(("Accept".into(), crate::view::ACCEPT.into()));
             env.fetcher.send(Job { load, kind: Kind::Document, url: url.clone(), request, initiator: None });
             let reply = loop {
                 let r = wait(&rx, deadline).ok_or("timed out waiting for the page")?;

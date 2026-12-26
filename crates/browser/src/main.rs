@@ -10,6 +10,7 @@ mod headless;
 #[cfg(windows)]
 mod shut_in;
 mod ui;
+mod view;
 mod window;
 
 use rustium_gate::Gate;
@@ -217,7 +218,8 @@ fn main() -> ExitCode {
                 Err(e) => eprintln!("rustium: pages run without a sandbox: {e}"),
             }
         } else {
-            return done(shut_in::windowed(&options));
+            let (o, s) = (options.clone(), shut_in::starter());
+            return done(window::run(&options, move |bell| ui::start(o, bell, s, false)));
         }
     }
     rustium_engine::pretend(options.fake_devices, options.fake_consent);
@@ -234,29 +236,38 @@ fn main() -> ExitCode {
     done(result)
 }
 
-/// Runs pages on another thread than the window, whether that is one of this
-/// process or of the one that started it.
+/// Runs pages for the process that started this one, or, if this is the first
+/// one, opens the window and has them on another thread.
 fn windowed(options: Options) -> Result<(), String> {
-    let pages = |o: Options, g: Arc<Gate>| {
-        let t = std::thread::Builder::new().stack_size(256 << 20).spawn(move || ui::run(o, g));
+    let pages = |o: &Options, g: Arc<Gate>| {
+        let (scripting, logging) = (o.scripting, o.logging);
+        // Layout recurses to the depth of the page.
+        let t = std::thread::Builder::new().stack_size(256 << 20).spawn(move || view::run(scripting, logging, g));
         t.map_err(|e| e.to_string())
     };
     if let Some(g) = rustium_gate::gate() {
-        return pages(options, g.clone())?.join().map_err(|_| "the page crashed the engine".to_string());
+        return pages(&options, g.clone())?.join().map_err(|_| "the page crashed the engine".to_string());
     }
-    let own = options.clone();
-    window::run(&options, move |bell| {
+    let (own, first) = (options.clone(), options.clone());
+    let starter: ui::Starter = Box::new(move |say| {
         let ((a, b), (c, d)) = (std::io::pipe().map_err(|e| e.to_string())?, std::io::pipe().map_err(|e| e.to_string())?);
-        let end = bell.clone();
-        let near = Gate::new(a, d, move |_, topic, body| bell.handle(topic, body), || {});
-        let far = Gate::new(c, b, |_, _, _| None, || {});
-        let t = pages(own, far)?;
+        let say = Arc::new(say);
+        let end = say.clone();
+        let near = Gate::new(a, d, move |_, topic, body| {
+            if topic == view::TOPIC {
+                say(Some(rustium_gate::unpack(body)?));
+                return None;
+            }
+            Some(rustium_gate::pack(&dialogs::show(&rustium_gate::unpack::<dialogs::Asked>(body)?.told())))
+        }, || {});
+        let t = pages(&own, Gate::new(c, b, |_, _, _| None, || {}))?;
         std::thread::spawn(move || {
             let _ = t.join();
-            end.end();
+            end(None);
         });
-        Ok((near, ()))
-    })
+        Ok(ui::Side { gate: near, open: Box::new(|| {}), kept: Box::new(()) })
+    });
+    window::run(&options, move |bell| ui::start(first, bell, starter, true))
 }
 
 fn done(result: Result<(), String>) -> ExitCode {

@@ -58,7 +58,7 @@ impl Shared {
         self.last.get()
     }
     /// A number for the requests of a frame, unlike those of the browser.
-    pub(crate) fn new_load(&self) -> LoadId {
+    pub fn new_load(&self) -> LoadId {
         LoadId(self.next())
     }
     /// An origin that is like no other.

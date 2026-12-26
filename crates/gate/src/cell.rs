@@ -3,11 +3,13 @@
 
 use std::ffi::c_void;
 use std::fs::File;
+use std::sync::OnceLock;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use windows::core::{Result, HSTRING, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, SetHandleInformation, ERROR_ACCESS_DENIED, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
-use windows::Win32::Security::Authorization::{GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W, GRANT_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_W};
+use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W, GRANT_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_W};
 use windows::Win32::Security::Isolation::{CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName};
+use windows::Win32::Security::{GetSecurityDescriptorDacl, GetTokenInformation, SetTokenInformation, TokenDefaultDacl, TokenUser, SECURITY_ATTRIBUTES, TOKEN_ADJUST_DEFAULT, TOKEN_DEFAULT_DACL, TOKEN_QUERY, TOKEN_USER};
 use windows::Win32::Security::{FreeSid, ACE_FLAGS, ACL, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES};
 use windows::Win32::Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ};
 use windows::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
@@ -31,6 +33,10 @@ unsafe impl Send for Started {}
 // SAFETY: see above.
 unsafe impl Sync for Started {}
 impl Started {
+    pub fn id(&self) -> u32 {
+        // SAFETY: the handle is open for as long as `self` lives.
+        unsafe { GetProcessId(self.process) }
+    }
     /// Waits for its end, and returns its exit code.
     pub fn wait(&self) -> u32 {
         let mut code = 1;
@@ -107,6 +113,41 @@ fn let_in(path: &str, sid: PSID) -> Result<()> {
     }
 }
 
+/// A lock for the process and its threads that opens to the user and the
+/// system but not to other processes in the container, which would otherwise be
+/// able to reach into it.
+fn private() -> Result<PSECURITY_DESCRIPTOR> {
+    // SAFETY: the buffer is as long as the system wants it and aligned, what
+    // it points to is in it, and the lock stays allocated: it is made once.
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
+        let mut user = [0u64; 32];
+        let r = GetTokenInformation(token, TokenUser, Some(user.as_mut_ptr().cast()), size_of_val(&user) as u32, &mut 0);
+        let _ = CloseHandle(token);
+        r?;
+        let mut name = PWSTR::null();
+        ConvertSidToStringSidW((*user.as_ptr().cast::<TOKEN_USER>()).User.Sid, &mut name)?;
+        let text = format!("D:P(A;;GA;;;SY)(A;;GA;;;{})", name.to_string().unwrap_or_default());
+        let mut lock = PSECURITY_DESCRIPTOR::default();
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(&HSTRING::from(text), 1, &mut lock, None)?;
+        Ok(lock)
+    }
+}
+/// Has what a process makes, such as its other threads, locked like that.
+fn lock_up(process: HANDLE, lock: PSECURITY_DESCRIPTOR) -> Result<()> {
+    // SAFETY: the list of the lock lives as long as it, which is for ever.
+    unsafe {
+        let (mut there, mut list) = (false.into(), TOKEN_DEFAULT_DACL::default());
+        GetSecurityDescriptorDacl(lock, &mut there, &mut list.DefaultDacl, &mut false.into())?;
+        let mut token = HANDLE::default();
+        OpenProcessToken(process, TOKEN_ADJUST_DEFAULT, &mut token)?;
+        let r = SetTokenInformation(token, TokenDefaultDacl, (&raw const list).cast(), size_of_val(&list) as u32);
+        let _ = CloseHandle(token);
+        r
+    }
+}
+
 /// A pipe, whose first or second end the new process gets.
 fn pipe(give_second: bool) -> Result<(File, File)> {
     let (mut read, mut write) = (HANDLE::default(), HANDLE::default());
@@ -178,7 +219,16 @@ fn spawn(program: &str, args: &[String], flag: &str, sid: PSID) -> Result<Starte
             (how.StartupInfo.hStdOutput, how.StartupInfo.hStdError) = (out.unwrap_or_default(), err.unwrap_or_default());
         }
         let mut made = PROCESS_INFORMATION::default();
-        let r = CreateProcessW(None, Some(PWSTR(line.as_mut_ptr())), None, None, true, EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED, None, None, &how.StartupInfo, &mut made);
+        static LOCK: OnceLock<usize> = OnceLock::new();
+        let lock = match LOCK.get() {
+            Some(l) => *l,
+            None => *LOCK.get_or_init({
+                let l = private()?.0 as usize;
+                move || l
+            }),
+        };
+        let locked = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: lock as *mut c_void, bInheritHandle: false.into() };
+        let r = CreateProcessW(None, Some(PWSTR(line.as_mut_ptr())), Some(&locked), Some(&locked), true, EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED, None, None, &how.StartupInfo, &mut made);
         DeleteProcThreadAttributeList(list);
         r?;
         // It ends with us, whatever happens.
@@ -187,7 +237,8 @@ fn spawn(program: &str, args: &[String], flag: &str, sid: PSID) -> Result<Starte
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
         limits.BasicLimitInformation.ActiveProcessLimit = 1;
         let held = SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&raw const limits).cast(), size_of_val(&limits) as u32)
-            .and_then(|_| AssignProcessToJobObject(job, made.hProcess));
+            .and_then(|_| AssignProcessToJobObject(job, made.hProcess))
+            .and_then(|_| lock_up(made.hProcess, PSECURITY_DESCRIPTOR(lock as *mut c_void)));
         if held.is_ok() {
             ResumeThread(made.hThread);
         } else {

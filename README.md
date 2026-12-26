@@ -38,7 +38,7 @@ Rustium aims to do what Chromium does, in Rust, working only from the public web
 It is a young project. It opens and runs many real websites, and it is measured against the same public test suites as every other browser. It is not a finished browser.
 
 > [!WARNING]
-> Pages run in a sandboxed process, but all sites share one, and nobody has audited Rustium. Don't use it for banking, passwords or anything private.
+> Each site runs in a sandboxed process of its own, but nobody has audited Rustium. Don't use it for banking, passwords or anything private.
 
 <div align="center">
 <img src="docs/assets/wikipedia.png" width="860" alt="The Wikipedia article on web browsers, open in Rustium">
@@ -111,7 +111,7 @@ cargo run --release -p rustium-js -- -e "[1, 2, 3].map(x => x ** 2).join()"
 - `Intl` in languages other than English
 - Extensions, developer tools, find in page
 - Profiles: cookies, storage, databases and service workers last until the program ends
-- All pages share one thread, so a long script holds up the others
+- Frames of other sites share the process of the page that they are in
 - Only Windows has been tried
 
 The [roadmap](docs/ROADMAP.md) says what comes next.
