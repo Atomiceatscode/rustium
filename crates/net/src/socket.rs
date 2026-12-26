@@ -71,7 +71,7 @@ impl Taking {
 impl Socket {
     /// Connects in the background. `tell` is called on other threads. With
     /// `one_by_one` messages only come after `take`.
-    pub fn open(client: Arc<Client>, url: Url, protocols: Vec<String>, from: String, one_by_one: bool, tell: impl Fn(SocketEvent) + Send + 'static) -> Socket {
+    pub fn open(client: Arc<Client>, url: Url, protocols: Vec<String>, from: (String, Vec<String>), one_by_one: bool, tell: impl Fn(SocketEvent) + Send + 'static) -> Socket {
         let Some(g) = rustium_gate::gate() else { return Self::open_with(client, url, protocols, from, one_by_one, tell, None) };
         let waiting = Arc::new(Waiting::default());
         let (left, tell) = (waiting.clone(), Mutex::new(tell));
@@ -89,7 +89,7 @@ impl Socket {
         far::open_socket(g, ear, url, protocols, from, one_by_one);
         Socket { commands: channel().0, waiting, dropped: Arc::default(), tcp: Arc::default(), taking: None, far: Some((g.clone(), ear)) }
     }
-    pub(crate) fn open_with(client: Arc<Client>, url: Url, protocols: Vec<String>, from: String, one_by_one: bool, tell: impl Fn(SocketEvent) + Send + 'static, wrote: Option<Box<dyn Fn(usize) + Send + Sync>>) -> Socket {
+    pub(crate) fn open_with(client: Arc<Client>, url: Url, protocols: Vec<String>, from: (String, Vec<String>), one_by_one: bool, tell: impl Fn(SocketEvent) + Send + 'static, wrote: Option<Box<dyn Fn(usize) + Send + Sync>>) -> Socket {
         let (commands, rx) = channel();
         let (waiting, dropped, tcp) = (Arc::new(Waiting(AtomicUsize::new(0), wrote)), Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(None)));
         let s = Socket { commands: commands.clone(), waiting: waiting.clone(), dropped: dropped.clone(), tcp: tcp.clone(), taking: one_by_one.then(Arc::default), far: None };
@@ -244,7 +244,7 @@ fn run(
     client: &Client,
     url: &Url,
     protocols: &[String],
-    from: &str,
+    (from, around): &(String, Vec<String>),
     tell: Tell<impl Fn(SocketEvent) + Send + 'static>,
     commands: Sender<Command>,
     rx: Receiver<Command>,
@@ -280,6 +280,10 @@ fn run(
         request.headers.push(("Sec-WebSocket-Protocol".into(), protocols.join(", ")));
     }
     let near = Url::parse(from).is_ok_and(|f| cookies::same_site(&f, &http));
+    let near = near && around.iter().all(|a| a.split('!').next() == Some(&cookies::site(&http)));
+    let spot = cookies::Spot::new(&http, around, Url::parse(from).ok().as_ref());
+    request.place.around = around.to_vec();
+    request.initiator = Url::parse(from).ok();
     let from = if near { From::SameSite } else { From::OtherSite };
     let head = request_head(&http, &request, &client.fields(&http, &request, from));
     c.0.get_mut().write_all(&head)?;
@@ -287,7 +291,7 @@ fn run(
     {
         let mut jar = lock(&client.cookies);
         for (_, v) in headers.0.iter().filter(|h| h.0.eq_ignore_ascii_case("set-cookie")) {
-            jar.store(&http, v, from);
+            jar.store(&http, &spot, v, from);
         }
     }
     let accept = base64(&sha1(format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes()));

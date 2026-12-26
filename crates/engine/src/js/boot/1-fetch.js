@@ -533,7 +533,7 @@ const preflights = new Map();
  * Calls back with an error, or type, status, url, headers, and bytes. With
  * `live` there can be a stream in place of the bytes, and with `pour` a
  * function that takes who wants the parts. */
-function load({ sync = false, parts, method, headers, body, mode = 'cors', credentials = 'same-origin', redirect = 'follow', cache = 'default', background = true, live = false, pour = false, media = false, quiet = false, initiator = 'fetch', destination = '', referrer, policy, integrity = '', force = false, ended }, done) {
+function load({ trusted = false, sync = false, parts, method, headers, body, mode = 'cors', credentials = 'same-origin', redirect = 'follow', cache = 'default', background = true, live = false, pour = false, media = false, quiet = false, initiator = 'fetch', destination = '', referrer, policy, integrity = '', force = false, ended }, done) {
   const first = parts[HREF], chain = [];
   if (integrity.trim()) live = false; else integrity = '';
   const began = N.now(), times = [], told = quiet || media || !/^https?:$/.test(parts[PROTOCOL]);
@@ -564,7 +564,8 @@ function load({ sync = false, parts, method, headers, body, mode = 'cors', crede
     for (const [n, v, name = n] of headers) { const old = list.find((h) => h[2] === n); if (old) old[1] += `, ${v}`; else list.push([name, v, n]); }
     if (!list.some((h) => h[2] === 'accept')) list.push(['Accept', '*/*', 'accept']);
     const extra = [];
-    if (cross && mode === 'cors' || method !== 'GET' && method !== 'HEAD' && !local) extra.push(['Origin', me]);
+    if (cross && mode === 'cors') extra.push(['Origin', me]);
+    else if (method !== 'GET' && method !== 'HEAD' && !local) extra.push(['Origin', mode === 'cors' || tainted ? me : N.originTo(parts[HREF], policy)]);
     extra.push(['sec-fetch-dest', destination || 'empty'], ['sec-fetch-mode', mode]);
     const allowed = (h) => { const o = h.get('access-control-allow-origin'); return o === me || o === '*' && !cookies ? !cookies || h.get('access-control-allow-credentials') === 'true' : false; };
     const go = () => {
@@ -580,7 +581,7 @@ function load({ sync = false, parts, method, headers, body, mode = 'cors', crede
         const location = all.get('location');
         if (checked && !allowed(all)) {
           N.log('error', `Access to fetch at '${parts[HREF]}' from origin '${self}' has been blocked by CORS policy.`);
-          return fail();
+          return fail('refused');
         }
         const moved = [301, 302, 303, 307, 308].includes(status);
         if (moved && redirect === 'error') return fail();
@@ -628,7 +629,7 @@ function load({ sync = false, parts, method, headers, body, mode = 'cors', crede
     };
     const safe = headers.filter(isSafe), size = safe.reduce((n, h) => n + h[1].length, 0);
     const unsafe = [...new Set((size > 1024 ? headers : headers.filter((h) => !isSafe(h))).map((h) => h[0]))].sort();
-    if (!checked || !force && /^(GET|HEAD|POST)$/.test(method) && !unsafe.length) return go();
+    if (!checked || trusted || !force && /^(GET|HEAD|POST)$/.test(method) && !unsafe.length) return go();
     const suits = (p) => (/^(GET|HEAD|POST)$/.test(method) || p.methods.includes(method) || p.methods.includes('*') && !cookies)
       && unsafe.every((n) => p.names.includes(n) || p.names.includes('*') && !cookies && n !== 'authorization');
     const key = `${cookies} ${me} ${parts[HREF].split('#')[0]}`, known = preflights.get(key);
@@ -686,6 +687,18 @@ function load({ sync = false, parts, method, headers, body, mode = 'cors', crede
   return () => { stopped = true; ended?.(); ended = null; N.abort(id); };
 }
 
+/** Sends something without caring for the answer, even if the page is gone. */
+function errand({ parts, method, headers, body, mode, credentials, referrer = null, policy = null, initiator }) {
+  const began = N.now(), list = headers.flatMap(([n, v, name = n]) => [name, v]);
+  if (!headers.some((h) => h[0] === 'accept')) list.push('accept', '*/*');
+  const size = body?.byteLength ?? 0; keptBytes += size;
+  const done = (err) => {
+    keptBytes -= size;
+    const t = err ? null : N.timing();
+    recordResource(parts[HREF], initiator, mode !== 'no-cors', t ? [t] : null, began, N.now());
+  };
+  if (!N.errand(parts[HREF], method, list, body, 0, done, referrer, policy, undefined, [], mode === 'cors', credentials)) keptBytes -= size;
+}
 /** Bytes that are on their way in requests that outlive the page. */
 let keptBytes = 0;
 extend(global, {
@@ -957,9 +970,9 @@ class EventSource extends EventTarget {
   #connect() {
     const headers = [['accept', 'text/event-stream'], ['cache-control', 'no-cache']];
     if (this.#last) headers.push(['last-event-id', this.#last]);
-    this.#stop = load({ initiator: 'other', parts: N.url(this.#url), method: 'GET', headers, body: null, credentials: this.#credentials ? 'include' : 'same-origin', cache: 'no-store', live: true }, (err, r) => {
+    this.#stop = load({ initiator: 'other', parts: N.url(this.#url), method: 'GET', headers, body: null, credentials: this.#credentials ? 'include' : 'same-origin', cache: 'no-store', live: true, trusted: true }, (err, r) => {
       if (this.#state === 2) return;
-      if (err || r.status !== 200 || !r.headers.some((h) => h[0] === 'content-type' && h[1].startsWith('text/event-stream'))) { this.#state = err ? 0 : 2; N.fire(this, 'error'); if (err) this.#again(); return; }
+      if (err || r.status !== 200 || !r.headers.some((h) => h[0] === 'content-type' && h[1].startsWith('text/event-stream'))) { const again = err && err !== 'refused' && /^(https?|data|blob):$/.test(N.url(this.#url)[PROTOCOL]); this.#state = again ? 0 : 2; N.fire(this, 'error'); if (again && this.#state === 0) this.#again(); return; }
       this.#state = 1; N.fire(this, 'open');
       const text = new TextDecoder(), from = N.url(r.url)[ORIGIN];
       let rest = '', data = null, kind = '', id = this.#last, skip = false;

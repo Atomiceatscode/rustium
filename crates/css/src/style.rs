@@ -849,6 +849,8 @@ pub struct ComputedStyle {
     pub also_item: bool,
     pub legacy_box_vertical: bool,
     pub content: Option<Rc<[ContentItem]>>,
+    /// What the content says to those who do not see it.
+    pub content_alt: Option<Rc<[ContentItem]>>,
     pub counter_reset: Rc<[(Rc<str>, i32)]>,
     pub counter_increment: Rc<[(Rc<str>, i32)]>,
     pub counter_set: Rc<[(Rc<str>, i32)]>,
@@ -1021,6 +1023,7 @@ impl Default for ComputedStyle {
             also_item: false,
             legacy_box_vertical: false,
             content: None,
+            content_alt: None,
             counter_reset: Rc::new([]),
             counter_increment: Rc::new([]),
             counter_set: Rc::new([]),

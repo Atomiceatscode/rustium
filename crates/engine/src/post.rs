@@ -20,6 +20,17 @@ pub enum Item {
     Text(Box<[u16]>),
     Big(rustium_js::bigint::BigInt),
     Bytes(Vec<u8>),
+    /// Memory that is shared, for those of the same process.
+    Shared(Shared),
+}
+/// A shared buffer: its memory, length and maximum, and whether it belongs to
+/// WebAssembly.
+#[derive(Clone, Debug)]
+pub struct Shared(pub std::sync::Arc<rustium_js::shared::Block>, pub usize, pub Option<usize>, pub bool);
+impl PartialEq for Shared {
+    fn eq(&self, o: &Shared) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &o.0)
+    }
 }
 
 #[derive(Debug)]

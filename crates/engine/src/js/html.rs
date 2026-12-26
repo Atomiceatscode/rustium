@@ -1294,17 +1294,46 @@ const SCRIPT: &[M] = &[
 // ---- text --------------------------------------------------------------
 
 /// The text of an element as it is shown (§3.2.7).
+/// A part of a document, from one place to another.
+pub(crate) struct Cut(pub (NodeId, u32), pub (NodeId, u32));
+impl Cut {
+    /// What of a text is in it.
+    fn of_text(&self, doc: &Document, n: NodeId, t: &str) -> Option<(u32, u32)> {
+        let len = t.encode_utf16().count() as u32;
+        let from = if n == self.0 .0 { self.0 .1 } else { 0 };
+        let to = if n == self.1 .0 { self.1 .1 } else { len };
+        let near = |a, b| super::range::compare(doc, a, b).is_some_and(|o| o != std::cmp::Ordering::Greater);
+        (from < to && near(self.0, (n, from)) && near((n, to), self.1)).then_some((from, to))
+    }
+    /// Whether all of a node is in it.
+    fn has(&self, doc: &Document, n: NodeId) -> bool {
+        let near = |a, b| super::range::compare(doc, a, b).is_some_and(|o| o != std::cmp::Ordering::Greater);
+        let i = doc.index(n) as u32;
+        doc.parent(n).is_some_and(|p| near(self.0, (p, i)) && near((p, i + 1), self.1))
+    }
+    fn ends_inside(&self, doc: &Document) -> bool {
+        matches!(&doc.node(self.1 .0).data, NodeData::Text(t) if (self.1 .1 as usize) < t.encode_utf16().count())
+    }
+}
+fn from_units(t: &str, from: u32, to: u32) -> String {
+    let units: Vec<u16> = t.encode_utf16().skip(from as usize).take((to - from) as usize).collect();
+    String::from_utf16_lossy(&units)
+}
 fn inner_text(core: &mut Core, n: NodeId) -> String {
     core.update();
     if core.styles.get(n).is_none_or(|s| s.display == Display::None) || !core.in_page(n) {
         return core.doc.text_content(n);
     }
+    shown_text(core, n, None)
+}
+/// The text below a node as it can be seen, or the part of it in a range.
+pub(crate) fn shown_text(core: &Core, n: NodeId, cut: Option<&Cut>) -> String {
     enum Item {
         Text(String),
         /// Line breaks that collapse with others around them.
         Lines(u8),
     }
-    fn walk(core: &Core, n: NodeId, out: &mut Vec<Item>) {
+    fn walk(core: &Core, n: NodeId, out: &mut Vec<Item>, cut: Option<&Cut>) {
         if core.skips(n) {
             return;
         }
@@ -1313,6 +1342,15 @@ fn inner_text(core: &mut Core, n: NodeId) -> String {
                 let NodeData::Text(t) = &core.doc.node(k).data else { continue };
                 let Some(s) = core.styles.get(n).filter(|s| s.text.visible) else { continue };
                 let keep = s.text.white_space;
+                let (mut t, mut middle) = (std::borrow::Cow::Borrowed(t.as_str()), false);
+                if let Some(cut) = cut {
+                    if s.text.no_select || s.is_inert() {
+                        continue;
+                    }
+                    let Some((from, to)) = cut.of_text(&core.doc, k, &t) else { continue };
+                    (t, middle) = (from_units(&t, from, to).into(), from > 0);
+                }
+                let t = &*t;
                 let before = match out.last() {
                     Some(Item::Text(t)) => t.as_str(),
                     _ => "",
@@ -1325,7 +1363,7 @@ fn inner_text(core: &mut Core, n: NodeId) -> String {
                 // Spaces collapse, also with those before.
                 let mut after_space = match out.last() {
                     Some(Item::Text(t)) => t.ends_with([' ', '\n', '\t']) || t.is_empty(),
-                    _ => true,
+                    _ => !middle,
                 };
                 let mut s = String::new();
                 for c in t.chars() {
@@ -1346,6 +1384,12 @@ fn inner_text(core: &mut Core, n: NodeId) -> String {
                 }
                 continue;
             };
+            if let Some(cut) = cut.filter(|_| e.is_html("br")) {
+                let hidden = core.styles.get(k).is_none_or(|s| matches!(s.display, Display::None | Display::Contents) || s.text.no_select || s.is_inert());
+                if hidden || !cut.has(&core.doc, k) {
+                    continue;
+                }
+            }
             if e.is_html("br") {
                 trim_end(out);
                 out.push(Item::Text("\n".into()));
@@ -1365,7 +1409,7 @@ fn inner_text(core: &mut Core, n: NodeId) -> String {
                 trim_end(out);
                 out.push(Item::Lines(lines));
             }
-            walk(core, k, out);
+            walk(core, k, out, cut);
             let sibling = |d: Display| {
                 std::iter::successors(core.doc.next_sibling(k), |&n| core.doc.next_sibling(n))
                     .any(|n| core.styles.get(n).is_some_and(|s| s.display == d))
@@ -1393,8 +1437,11 @@ fn inner_text(core: &mut Core, n: NodeId) -> String {
         }
     }
     let mut items = Vec::new();
-    walk(core, n, &mut items);
-    trim_end(&mut items);
+    walk(core, n, &mut items, cut);
+    // Who selects a space at the end wants it.
+    if cut.is_none_or(|c| !c.ends_inside(&core.doc)) {
+        trim_end(&mut items);
+    }
     let mut out = String::new();
     let mut lines = 0;
     for i in items {
@@ -1447,13 +1494,13 @@ fn is_summary(core: &Core, n: NodeId) -> bool {
 /// Whether an element is inert, by an attribute or a modal dialog.
 pub(crate) fn is_blocked(core: &Core, n: NodeId) -> bool {
     let doc = &core.doc;
-    let modal = doc.top_layer.iter().copied().rfind(|&m| doc.element(m).is_some_and(|e| e.state.layer == 2));
+    let modal = doc.top_layer.iter().copied().rfind(|&m| doc.element(m).is_some_and(|e| e.state.layer >= 2));
     for a in std::iter::successors(Some(n), |&n| doc.flat_parent(n)) {
         let Some(e) = doc.element(a) else { continue };
-        if e.attr("inert").is_some() {
+        if e.attr("inert").is_some() && e.ns == Namespace::Html {
             return true;
         }
-        if e.state.layer == 2 {
+        if e.state.layer >= 2 {
             return Some(a) != modal;
         }
     }

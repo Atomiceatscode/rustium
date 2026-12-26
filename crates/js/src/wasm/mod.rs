@@ -13,7 +13,7 @@ mod strings;
 mod types;
 
 pub(crate) use api::install;
-pub use api::{compile as compile_module, module_bytes, module_from};
+pub use api::{compile as compile_module, memory_over, module_bytes, module_from, shared_memory};
 
 use crate::heap::{BigId, Buffer, Kind, ObjId, ShapeId, StrId, SymId, Native, Value, ACCESSOR, C, E, WC, WEC};
 use crate::vm::*;
@@ -380,18 +380,36 @@ impl Vm {
 
     /// The bytes of a memory.
     fn memory_bytes(&mut self, o: ObjId) -> Option<&mut Vec<u8>> {
-        let Some(&Entity::Memory(Memory { buffer, .. })) = self.entity(o) else { return None };
+        let Some(&Entity::Memory(Memory { mut buffer, .. })) = self.entity(o) else { return None };
+        if let Kind::Buffer(b) = &self.heap[buffer].kind {
+            // Another thread may have added to it.
+            if let Some(block) = b.block.as_ref().filter(|s| b.max.is_none() && b.data.as_ref().is_some_and(|d| d.len() < s.len())) {
+                let block = block.clone();
+                self.renew_shared(o, block, None);
+                let Some(Entity::Memory(m)) = self.entity(o) else { return None };
+                buffer = m.buffer;
+            }
+        }
         match &mut self.heap[buffer].kind {
-            Kind::Buffer(b) => b.data.as_mut(),
+            Kind::Buffer(b) => b.bytes_mut(),
             _ => None,
         }
     }
     /// Adds pages to a memory. Gives how many there were.
     fn grow_memory(&mut self, o: ObjId, n: u64) -> Option<u64> {
         let Some(&Entity::Memory(Memory { buffer, limits })) = self.entity(o) else { return None };
+        let most = limits.max.unwrap_or(MAX_PAGES).min(MAX_PAGES);
+        if let Some((block, _, max, _)) = self.shared_block(Value::Obj(buffer)) {
+            let old = block.grow(|old| (n <= most.saturating_sub(old as u64 / PAGE)).then(|| old + (n * PAGE) as usize))?;
+            self.heap.allocated += (n * PAGE) as usize;
+            if max.is_none() {
+                self.renew_shared(o, block, None);
+            }
+            return Some(old as u64 / PAGE);
+        }
         let old = self.memory_bytes(o)?.len();
         let pages = old as u64 / PAGE;
-        if n > limits.max.unwrap_or(MAX_PAGES).min(MAX_PAGES).saturating_sub(pages) {
+        if n > most.saturating_sub(pages) {
             return None;
         }
         let bytes = if n == 0 {
@@ -412,7 +430,7 @@ impl Vm {
             }
             Some(l) => self.renew_buffer(o, l, None),
             None => {
-                let l = if limits.shared { self.memory_bytes(o)?.clone() } else { std::mem::take(self.memory_bytes(o)?) };
+                let l = std::mem::take(self.memory_bytes(o)?);
                 self.renew_buffer(o, l, None);
             }
         }
@@ -420,18 +438,28 @@ impl Vm {
     }
     /// Gives a memory another buffer. The old one is detached.
     fn renew_buffer(&mut self, o: ObjId, data: Vec<u8>, max: Option<usize>) {
-        let Some(&Entity::Memory(Memory { buffer, limits })) = self.entity(o) else { return };
+        let Some(&Entity::Memory(Memory { buffer, .. })) = self.entity(o) else { return };
         if let Kind::Buffer(b) = &mut self.heap[buffer].kind {
-            // One that is shared goes on as it was, but on its own.
-            if !limits.shared {
-                b.data = None;
-            }
+            b.data = None;
         }
-        let proto = self.proto_of(buffer);
-        let new = self.new_with(proto, Kind::Buffer(Box::new(Buffer { data: Some(data), max, shared: limits.shared, fixed: false, pinned: true })));
-        if limits.shared {
-            self.heap[new].extensible = false;
-        }
+        let mut b = Buffer::new(data, max);
+        b.pinned = true;
+        self.replace_buffer(o, buffer, b);
+    }
+    /// Gives a memory another buffer over all that it shares. The old one
+    /// goes on as it was.
+    fn renew_shared(&mut self, o: ObjId, block: std::sync::Arc<crate::shared::Block>, max: Option<usize>) {
+        let Some(&Entity::Memory(Memory { buffer, .. })) = self.entity(o) else { return };
+        let len = block.len();
+        let mut b = Buffer::shared(block, len, max);
+        b.pinned = true;
+        self.replace_buffer(o, buffer, b);
+    }
+    fn replace_buffer(&mut self, o: ObjId, old: ObjId, b: Buffer) {
+        let proto = self.proto_of(old);
+        let shared = b.shared;
+        let new = self.new_with(proto, Kind::Buffer(Box::new(b)));
+        self.heap[new].extensible = !shared;
         if let Kind::Wasm(e) = &mut self.heap[o].kind {
             if let Entity::Memory(m) = &mut **e {
                 m.buffer = new;

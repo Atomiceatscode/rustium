@@ -1,5 +1,8 @@
 //! Binary data: `ArrayBuffer`, typed arrays, `DataView` and `Atomics`.
 
+use crate::shared::{self, Block};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use crate::atoms as a;
 use crate::bigint::BigInt;
 use crate::heap::*;
@@ -117,10 +120,10 @@ impl Vm {
     }
     /// The bytes of an `ArrayBuffer`, unless detached.
     pub fn bytes(&self, o: ObjId) -> Option<&Vec<u8>> {
-        self.buffer(o)?.data.as_ref()
+        self.buffer(o)?.bytes()
     }
     pub fn bytes_mut(&mut self, o: ObjId) -> Option<&mut Vec<u8>> {
-        self.buffer_mut(o).filter(|b| !b.fixed)?.data.as_mut()
+        self.buffer_mut(o).filter(|b| !b.fixed)?.bytes_mut()
     }
     /// Whether an array or `DataView` shows a buffer that never changes.
     pub(crate) fn is_immutable(&self, o: ObjId) -> bool {
@@ -257,7 +260,67 @@ impl Vm {
 
     pub fn new_buffer(&mut self, data: Vec<u8>) -> ObjId {
         self.heap.allocated += data.len();
-        self.new_kind(P::ArrayBuffer, Kind::Buffer(Box::new(Buffer { data: Some(data), max: None, shared: false, fixed: false, pinned: false })))
+        self.new_kind(P::ArrayBuffer, Kind::Buffer(Box::new(Buffer::new(data, None))))
+    }
+    /// A buffer over memory that other threads may have too. Without `max` it
+    /// stays as long as it is.
+    pub fn new_shared_buffer(&mut self, block: Arc<Block>, len: usize, max: Option<usize>, pinned: bool) -> ObjId {
+        let mut b = Buffer::shared(block, len, max);
+        b.pinned = pinned;
+        let o = self.new_kind(P::SharedArrayBuffer, Kind::Buffer(Box::new(b)));
+        self.heap[o].extensible = !pinned;
+        o
+    }
+    /// The shared memory of a buffer, its length and maximum, and whether it
+    /// belongs to WebAssembly.
+    pub fn shared_block(&self, v: Value) -> Option<(Arc<Block>, usize, Option<usize>, bool)> {
+        let b = self.buffer(v.as_obj()?)?;
+        Some((b.block.clone()?, b.bytes()?.len(), b.max, b.pinned))
+    }
+    /// Settles the promises of `Atomics.waitAsync` that are done, and says
+    /// when to look again.
+    pub fn settle_waits(&mut self) -> Option<Instant> {
+        let mut next = None;
+        let now = Instant::now();
+        for w in std::mem::take(&mut self.waits) {
+            let done = w.waiter.outcome().or_else(|| w.until.is_some_and(|t| t <= now).then(|| w.waiter.give_up()));
+            let Some(woken) = done else {
+                next = next.into_iter().chain(w.until).min();
+                self.waits.push(w);
+                continue;
+            };
+            let before = self.switch(w.realm);
+            let v = self.new_str(if woken { "ok" } else { "timed-out" });
+            self.resolve_promise(w.promise, v);
+            self.switch(before);
+        }
+        next
+    }
+    /// When the first `Atomics.waitAsync` gives up.
+    pub fn next_wait(&self) -> Option<Instant> {
+        self.waits.iter().filter_map(|w| w.until).min()
+    }
+    /// Whether some `Atomics.waitAsync` goes on.
+    pub fn is_waiting(&self) -> bool {
+        !self.waits.is_empty()
+    }
+    /// Waits until another thread wakes this one. Nothing if the program was
+    /// told to stop meanwhile, or else whether it was woken.
+    pub(crate) fn sleep(&mut self, w: &Arc<shared::Waiter>, until: Option<Instant>) -> Option<bool> {
+        loop {
+            if let Some(woken) = w.outcome() {
+                return Some(woken);
+            }
+            let left = until.map_or(Duration::MAX, |t| t.saturating_duration_since(Instant::now()));
+            if left.is_zero() {
+                return Some(w.give_up());
+            }
+            std::thread::park_timeout(left.min(Duration::from_millis(20)));
+            if self.hooks.tick.is_some_and(|f| !f(self)) {
+                w.give_up();
+                return None;
+            }
+        }
     }
     /// A typed array over a whole buffer.
     pub fn new_typed_array(&mut self, ty: ElemType, buffer: ObjId) -> ObjId {
@@ -269,7 +332,7 @@ impl Vm {
     pub fn view_bytes(&self, v: Value) -> Option<Vec<u8>> {
         let o = v.as_obj()?;
         if let Some(b) = self.buffer(o) {
-            return Some(b.data.clone().unwrap_or_default());
+            return Some(b.bytes().cloned().unwrap_or_default());
         }
         let t = self.view(o)?;
         let n = self.typed_len(o) * t.ty.size();
@@ -285,7 +348,7 @@ impl Vm {
     pub fn view_range(&self, v: Value) -> Option<(ObjId, std::ops::Range<usize>)> {
         let o = v.as_obj()?;
         if let Some(b) = self.buffer(o) {
-            return Some((o, 0..b.data.as_ref().map_or(0, Vec::len)));
+            return Some((o, 0..b.bytes().map_or(0, Vec::len)));
         }
         let t = self.view(o)?;
         let n = self.typed_len(o) * t.ty.size();
@@ -356,8 +419,15 @@ fn new_buffer(vm: &mut Vm, args: &[Value], shared: bool) -> Res {
     if max.is_some_and(|m| m > MAX_BYTES) {
         return Err(vm.range_error("Array buffer allocation failed"));
     }
-    let data = vm.allocate(n)?;
-    let b = Buffer { data: Some(data), max: max.map(|m| m as usize), shared, fixed: false, pinned: false };
+    let max = max.map(|m| m as usize);
+    let b = if shared {
+        let block = Some(n).filter(|&n| n <= MAX_BYTES).and_then(|n| Block::new(n as usize, max.unwrap_or(0)));
+        let Some(block) = block else { return Err(vm.range_error("Array buffer allocation failed")) };
+        vm.heap.allocated += n as usize;
+        Buffer::shared(block, n as usize, max)
+    } else {
+        Buffer::new(vm.allocate(n)?, max)
+    };
     Ok(Value::Obj(vm.new_with(Some(p), Kind::Buffer(Box::new(b)))))
 }
 
@@ -425,6 +495,12 @@ fn resize(vm: &mut Vm, this: Value, args: &[Value], shared: bool) -> Res {
         return Err(vm.range_error(format!("ArrayBuffer.prototype.{name}: The memory can only grow by whole pages")));
     }
     vm.heap.allocated += (n as usize).saturating_sub(old);
+    if let Some(b) = vm.buffer(o).and_then(|b| b.block.clone()) {
+        if b.grow(|old| (n as usize >= old).then_some(n as usize)).is_none() {
+            return Err(vm.range_error(format!("SharedArrayBuffer.prototype.{name}: Invalid length parameter")));
+        }
+        return Ok(Value::Undefined);
+    }
     if let Some(d) = vm.bytes_mut(o) {
         d.resize(n as usize, 0);
     }
@@ -448,7 +524,8 @@ fn transfer(vm: &mut Vm, this: Value, args: &[Value], fixed: bool, immutable: bo
     }
     let mut data = vm.buffer_mut(o).and_then(|b| b.data.take()).unwrap_or_default();
     data.resize(n as usize, 0);
-    let b = Buffer { data: Some(data), max, shared: false, fixed: immutable, pinned: false };
+    let mut b = Buffer::new(data, max);
+    b.fixed = immutable;
     Ok(Value::Obj(vm.new_kind(P::ArrayBuffer, Kind::Buffer(Box::new(b)))))
 }
 
@@ -642,7 +719,7 @@ fn allocate_elements(vm: &mut Vm, ty: ElemType, n: f64) -> Res<ObjId> {
         return Err(vm.range_error(format!("Invalid typed array length: {}", number::to_string(n))));
     }
     let data = vm.allocate(n * ty.size() as f64)?;
-    Ok(vm.new_kind(P::ArrayBuffer, Kind::Buffer(Box::new(Buffer { data: Some(data), max: None, shared: false, fixed: false, pinned: false }))))
+    Ok(vm.new_kind(P::ArrayBuffer, Kind::Buffer(Box::new(Buffer::new(data, None)))))
 }
 
 /// Copies elements between typed arrays of the same content type.
@@ -1639,7 +1716,6 @@ fn data_view(vm: &mut Vm) {
 
 // ---- Atomics ----------------------------------------------------------
 
-/// There is only one thread, so every access is atomic.
 fn atomics(vm: &mut Vm) {
     let o = vm.new_object();
     fn target(vm: &mut Vm, args: &[Value], waitable: bool) -> Res<(ObjId, usize, ElemType)> {
@@ -1684,10 +1760,23 @@ fn atomics(vm: &mut Vm) {
         let (o, i, ty) = target_mut(vm, args)?;
         let v = operand(vm, ty, arg(args, 2))?;
         again(vm, o, i, "Atomics operation")?;
-        let Some(old) = vm.typed_get(o, i) else { return Ok(Value::Undefined) };
-        let before = vm.to_raw(ty, old)?;
-        vm.store(o, i, f(u64::from_le_bytes(before), u64::from_le_bytes(v)).to_le_bytes());
-        Ok(old)
+        let Some(p) = place(vm, o, i, ty) else { return Ok(Value::Undefined) };
+        let v = u64::from_le_bytes(v);
+        // SAFETY: `place` has just checked it.
+        let old = unsafe { shared::update(p, ty.size(), |old| Some(f(old, v))) };
+        Ok(vm.from_raw(ty, old.to_le_bytes()))
+    }
+    /// Where an element is. Nothing if it is gone.
+    fn place(vm: &mut Vm, o: ObjId, i: usize, ty: ElemType) -> Option<*mut u8> {
+        if i >= vm.typed_len(o) {
+            return None;
+        }
+        let t = vm.view(o)?;
+        let (buffer, at) = (t.buffer, t.offset + i * ty.size());
+        // Reading is fine for those that never change.
+        let b = vm.buffer_mut(buffer)?.bytes_mut()?;
+        let p = b.get_mut(at..at + ty.size())?.as_mut_ptr();
+        (p as usize % ty.size() == 0).then_some(p)
     }
     fn operand(vm: &mut Vm, ty: ElemType, v: Value) -> Res<Raw> {
         if ty.is_big() {
@@ -1707,9 +1796,12 @@ fn atomics(vm: &mut Vm) {
         vm.method(o, name, 3, f);
     }
     vm.method(o, "load", 2, |vm, _, args| {
-        let (o, i, _) = target(vm, args, false)?;
+        let (o, i, ty) = target(vm, args, false)?;
         again(vm, o, i, "Atomics.load")?;
-        Ok(vm.typed_get(o, i).unwrap_or_default())
+        let Some(p) = place(vm, o, i, ty) else { return Ok(vm.typed_get(o, i).unwrap_or_default()) };
+        // SAFETY: `place` has just checked it.
+        let v = unsafe { shared::load(p, ty.size()) };
+        Ok(vm.from_raw(ty, v.to_le_bytes()))
     });
     vm.method(o, "store", 3, |vm, _, args| {
         let (o, i, ty) = target_mut(vm, args)?;
@@ -1721,8 +1813,9 @@ fn atomics(vm: &mut Vm) {
         };
         again(vm, o, i, "Atomics.store")?;
         let raw = vm.to_raw(ty, v)?;
-        if vm.typed_has(o, i as f64) {
-            vm.store(o, i, raw);
+        if let Some(p) = place(vm, o, i, ty) {
+            // SAFETY: `place` has just checked it.
+            unsafe { shared::update(p, ty.size(), |_| Some(u64::from_le_bytes(raw))) };
         }
         Ok(v)
     });
@@ -1731,22 +1824,24 @@ fn atomics(vm: &mut Vm) {
         let expected = operand(vm, ty, arg(args, 2))?;
         let new = operand(vm, ty, arg(args, 3))?;
         again(vm, o, i, "Atomics.compareExchange")?;
-        let Some(old) = vm.typed_get(o, i) else { return Ok(Value::Undefined) };
-        if vm.to_raw(ty, old)?[..ty.size()] == expected[..ty.size()] {
-            vm.store(o, i, new);
-        }
-        Ok(old)
+        let Some(p) = place(vm, o, i, ty) else { return Ok(Value::Undefined) };
+        let mut want = [0; 8];
+        want[..ty.size()].copy_from_slice(&expected[..ty.size()]);
+        let (want, new) = (u64::from_le_bytes(want), u64::from_le_bytes(new));
+        // SAFETY: `place` has just checked it.
+        let old = unsafe { shared::update(p, ty.size(), |old| (old == want).then_some(new)) };
+        Ok(vm.from_raw(ty, old.to_le_bytes()))
     });
     vm.method(o, "isLockFree", 1, |vm, _, args| {
         let n = vm.to_integer(arg(args, 0))?;
         Ok(matches!(n as i64, 1 | 2 | 4 | 8).into())
     });
     vm.method(o, "notify", 3, |vm, _, args| {
-        target(vm, args, true)?;
-        if !arg(args, 2).is_undefined() {
-            vm.to_integer(args[2])?;
-        }
-        Ok(Value::Num(0.0))
+        let (o, i, ty) = target(vm, args, true)?;
+        let n = if arg(args, 2).is_undefined() { f64::INFINITY } else { vm.to_integer(args[2])?.max(0.0) };
+        let is_shared = vm.view(o).is_some_and(|t| vm.buffer(t.buffer).is_some_and(|b| b.shared));
+        let Some(p) = place(vm, o, i, ty).filter(|_| is_shared) else { return Ok(Value::Num(0.0)) };
+        Ok(Value::Num(shared::notify(p, n as usize) as f64))
     });
     fn wait(vm: &mut Vm, args: &[Value], is_async: bool) -> Res {
         let (o, _) = validate_atomic(vm, arg(args, 0), true)?;
@@ -1757,17 +1852,38 @@ fn atomics(vm: &mut Vm) {
         let (o, i, ty) = target(vm, args, true)?;
         let v = vm.to_raw(ty, arg(args, 2))?;
         let timeout = vm.to_number(arg(args, 3))?;
-        if !is_async {
+        if !is_async && !vm.can_block {
             return Err(vm.type_error("Atomics.wait cannot be called in this context"));
         }
-        let Some(old) = vm.typed_get(o, i) else { return Ok(Value::Undefined) };
-        let same = vm.to_raw(ty, old)?[..ty.size()] == v[..ty.size()];
+        let Some(p) = place(vm, o, i, ty) else { return Ok(Value::Undefined) };
+        let block = vm.view(o).and_then(|t| vm.buffer(t.buffer)?.block.clone());
+        let mut want = [0; 8];
+        want[..ty.size()].copy_from_slice(&v[..ty.size()]);
+        // SAFETY: `place` has just checked it.
+        let same = || unsafe { shared::load(p, ty.size()) } == u64::from_le_bytes(want);
+        // A time that is no number or out of reach means forever.
+        let until = Duration::try_from_secs_f64(timeout / 1000.0).ok().and_then(|d| Instant::now().checked_add(d));
+        if !is_async {
+            let text = match shared::wait(p, None, same) {
+                None => "not-equal",
+                Some(w) => match vm.sleep(&w, if timeout <= 0.0 { Some(Instant::now()) } else { until }) {
+                    Some(true) => "ok",
+                    Some(false) => "timed-out",
+                    None => return Err(Value::Empty),
+                },
+            };
+            return Ok(vm.new_str(text));
+        }
         let r = vm.new_object();
-        let waits = same && !(timeout <= 0.0);
-        let value = if waits {
-            Value::Obj(vm.new_promise())
+        let wake = vm.wake.clone().unwrap_or_else(|| Arc::new(|| {}));
+        let (waits, value) = if timeout <= 0.0 {
+            (false, vm.new_str(if same() { "timed-out" } else { "not-equal" }))
+        } else if let Some(waiter) = shared::wait(p, Some(wake), same) {
+            let promise = vm.new_promise();
+            vm.waits.push(crate::vm::AsyncWait { waiter, promise, until, realm: vm.realm, _block: block });
+            (true, Value::Obj(promise))
         } else {
-            vm.new_str(if same { "timed-out" } else { "not-equal" })
+            (false, vm.new_str("not-equal"))
         };
         vm.constant(r, "async", waits, WEC);
         vm.put_data(r, a::VALUE, value);

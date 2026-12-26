@@ -36,7 +36,7 @@ pub use socket::{Socket, SocketEvent};
 pub use text::{decode_css, decode_sheet, decode_xml, mime_essence};
 
 use cache::{Cache, Found};
-use cookies::{From, Jar};
+use cookies::{From, Jar, Spot};
 use hsts::Hsts;
 use parts::Passer;
 use pool::{Lane, Pool};
@@ -183,6 +183,8 @@ pub struct Timing {
     pub marks: Marks,
     /// The addresses of the chain, with their `Timing-Allow-Origin`.
     pub hops: Vec<(Url, Option<String>)>,
+    /// What each of them said of the windows and embedders of documents.
+    pub openings: Vec<[Option<String>; 2]>,
     /// `Content-Encoding` and `Server-Timing`.
     pub coding: String,
     pub server: String,
@@ -258,6 +260,17 @@ impl ReferrerPolicy {
         })
     }
     /// The last one that is known in a list.
+    /// Whether a request that isn't a `GET` keeps to itself what origin it is
+    /// from.
+    pub fn hides_origin(self, from: &Url, to: &Url) -> bool {
+        use ReferrerPolicy::*;
+        match self {
+            NoReferrer => true,
+            NoReferrerWhenDowngrade | StrictOrigin | StrictOriginWhenCrossOrigin => from.scheme == "https" && to.scheme != "https",
+            SameOrigin => from.origin() != to.origin(),
+            _ => false,
+        }
+    }
     pub fn from_header(list: &str) -> Option<ReferrerPolicy> {
         list.split(',').filter_map(ReferrerPolicy::parse).next_back()
     }
@@ -425,11 +438,11 @@ impl Client {
     }
 
     /// What `document.cookie` shows for a page.
-    pub fn script_cookies(&self, url: &Url) -> String {
+    pub fn script_cookies(&self, url: &Url, around: &[String]) -> String {
         if let Some(g) = &self.far {
-            return far::script_cookies(g, url);
+            return far::script_cookies(g, url, around);
         }
-        lock(&self.cookies).header(url, From::Script).unwrap_or_default()
+        lock(&self.cookies).header(url, &Spot::new(url, around, None), From::Script).unwrap_or_default()
     }
     pub fn clear_cookies(&self) {
         if let Some(g) = &self.far {
@@ -438,26 +451,27 @@ impl Client {
         lock(&self.cookies).clear();
     }
     /// Sets a cookie from a script.
-    pub fn set_script_cookie(&self, url: &Url, cookie: &str) -> bool {
+    pub fn set_script_cookie(&self, url: &Url, around: &[String], cookie: &str) -> bool {
         if let Some(g) = &self.far {
-            return far::set_script_cookie(g, url, cookie);
+            return far::set_script_cookie(g, url, around, cookie);
         }
-        lock(&self.cookies).store(url, cookie, From::Script)
+        lock(&self.cookies).store(url, &Spot::new(url, around, None), cookie, From::Script)
     }
     /// Names and values of the cookies that scripts may see.
-    pub fn cookie_list(&self, url: &Url) -> Vec<(String, String)> {
+    pub fn cookie_list(&self, url: &Url, around: &[String]) -> Vec<(String, String)> {
         if let Some(g) = &self.far {
-            return far::cookie_list(g, url);
+            return far::cookie_list(g, url, around);
         }
-        lock(&self.cookies).list(url)
+        lock(&self.cookies).list(url, &Spot::new(url, around, None))
     }
     /// Has somebody told when cookies that a page sees change: the name, and
     /// the value unless it is gone.
-    pub fn watch_cookies(&self, url: Url, w: cookies::Watcher) {
+    pub fn watch_cookies(&self, url: Url, around: &[String], w: cookies::Watcher) {
         if let Some(g) = &self.far {
-            return far::watch_cookies(g, url, w);
+            return far::watch_cookies(g, url, around, w);
         }
-        lock(&self.cookies).watchers.push((url, w));
+        let spot = Spot::new(&url, around, None);
+        lock(&self.cookies).watchers.push((url, spot, w));
     }
 
     pub fn get(&self, url: &Url) -> Result<Response, Error> {
@@ -472,7 +486,7 @@ impl Client {
             request.method = "GET".into();
         }
         let start = Instant::now();
-        let mut hops = Vec::new();
+        let (mut hops, mut openings) = (Vec::new(), Vec::new());
         for _ in 0..=MAX_REDIRECTS {
             mark(|m| *m = Marks::default());
             let began = Instant::now();
@@ -499,9 +513,10 @@ impl Client {
                 None => self.checked(&mut url, &request)?,
             };
             hops.push((url.clone(), r.headers.all("timing-allow-origin")));
+            openings.push(["cross-origin-opener-policy", "cross-origin-embedder-policy"].map(|n| r.headers.all(n)));
             r.referrer = request.referrer.as_ref().and_then(|from| referrer(from, &url, request.policy));
             if request.keep_redirects || !is_redirect(&r) {
-                r.timing = Some(Box::new(Timing { start, fetch: began, end: Instant::now(), marks: MARKS.with(|m| m.get()), hops, coding: r.headers.all("content-encoding").unwrap_or_default(), server: r.headers.all("server-timing").unwrap_or_default() }));
+                r.timing = Some(Box::new(Timing { start, fetch: began, end: Instant::now(), marks: MARKS.with(|m| m.get()), hops, openings, coding: r.headers.all("content-encoding").unwrap_or_default(), server: r.headers.all("server-timing").unwrap_or_default() }));
                 return Ok(r);
             }
             url = redirect(&url, &mut request, &r)?;
@@ -640,7 +655,7 @@ impl Client {
         if !request.anonymous {
             let mut jar = lock(&self.cookies);
             for (_, v) in headers.0.iter().filter(|h| h.0.eq_ignore_ascii_case("set-cookie")) {
-                jar.store(url, v, from);
+                jar.store(url, &spot(url, request), v, from);
             }
         }
         if let Some(v) = headers.all("alt-svc").filter(|_| url.scheme == "https") {
@@ -653,7 +668,7 @@ impl Client {
         if let Some(v) = headers.all("clear-site-data").filter(|_| !request.anonymous && is_trustworthy(url)) {
             // What is stored in other ways is not known here.
             if clears(&v, "cookies") {
-                lock(&self.cookies).clear_site(url);
+                lock(&self.cookies).clear_site(url, &spot(url, request));
             }
             cleared = clears(&v, "cache");
             if cleared {
@@ -821,7 +836,7 @@ impl Client {
         if let Some(v) = r.referrer.as_ref().and_then(|from| referrer(from, url, r.policy)) {
             add("Referer", &v);
         }
-        if let Some(c) = (!r.anonymous).then(|| lock(&self.cookies).header(url, from)).flatten() {
+        if let Some(c) = (!r.anonymous).then(|| lock(&self.cookies).header(url, &spot(url, r), from)).flatten() {
             add("Cookie", &c);
         }
         fields
@@ -878,6 +893,12 @@ fn is_timeout(e: &io::Error) -> bool {
     matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
 }
 
+/// The surroundings of a request.
+fn spot(url: &Url, r: &Request) -> Spot {
+    let asker = r.initiator.as_ref().or(r.referrer.as_ref()).filter(|u| !r.navigation && u.scheme != "about");
+    Spot::new(url, &r.place.around, asker)
+}
+
 /// How a request looks to the cookies of its target.
 fn source(url: &Url, r: &Request) -> From {
     match r.initiator.as_ref().or(r.referrer.as_ref()) {
@@ -886,6 +907,8 @@ fn source(url: &Url, r: &Request) -> From {
             let harmless = matches!(r.method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE");
             if r.navigation { From::Link(harmless) } else { From::OtherSite }
         }
+        // Not even a frame's own site counts inside of others.
+        _ if r.place.around.iter().any(|a| a.split('!').next() != Some(&cookies::site(url))) => From::OtherSite,
         _ => From::SameSite,
     }
 }

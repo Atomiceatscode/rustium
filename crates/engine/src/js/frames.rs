@@ -763,7 +763,7 @@ fn open(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
         (Value::Num(w), Value::Num(h)) => Some((w as f32, h as f32)),
         _ => None,
     };
-    let alone = flags & 1 != 0;
+    let alone = flags & 1 != 0 || core(vm).is_alone() || is_apart(vm);
     if let Some(ctx) = find(vm, &name) {
         let me = here(vm);
         if let Some(url) = url {
@@ -791,7 +791,7 @@ fn open(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
         }
         return Ok(Value::Null);
     }
-    let name = if name == "_blank" { String::new() } else { name };
+    let name = if name == "_blank" || is_apart(vm) { String::new() } else { name };
     let free = core(vm).activation.is_some();
     let Some(ctx) = open_window(vm, !alone, name, size, sandbox) else { return Ok(Value::Null) };
     let place = [arg(args, 5), arg(args, 6)].map(|v| if let Value::Num(n) = v { n } else { 0.0 });
@@ -807,6 +807,13 @@ fn open(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
         return Ok(Value::Null);
     }
     Ok(window_for(vm, ctx))
+}
+/// Whether this is a frame of another origin in a page that keeps its windows
+/// to its own.
+fn is_apart(vm: &Vm) -> bool {
+    use crate::policy::Opening;
+    let top = core_of(vm, realm_of_context(vm, top_of(vm, here(vm))));
+    top.is_some_and(|t| matches!(t.rules.opening, Opening::Same | Opening::Isolated) && t.origin != core_ref(vm).origin)
 }
 /// Whether a window may open now, which uses up what the user has done.
 fn allowed(vm: &mut Vm) -> bool {
@@ -1526,6 +1533,8 @@ fn show_new(vm: &mut Vm, ctx: u32, load: Option<LoadId>, url: &Url, html: &Marku
     let origin = core_of(vm, old).map(|c| c.origin.clone()).unwrap_or_default();
     let heir = core_ref(vm).frames.contexts[ctx as usize].heir.clone().filter(|_| inherits && url.pathname() == "blank");
     let same = heir.as_ref().map_or(inherits || url.origin() == origin, |h| h.origin == origin);
+    let alone = element.zip(core_of(vm, parent)).is_some_and(|(n, c)| c.ring_of(n, &core_ref(vm).doc).last().is_some_and(|t| t.contains('!')));
+    let same = same && (first || core_of(vm, old).is_none_or(|c| c.is_alone() == alone));
     let goes_on = !first && core_ref(vm).frames.contexts[ctx as usize].fresh && same && allows("allow-same-origin");
     let mut kept = None;
     if goes_on {
@@ -1558,10 +1567,22 @@ fn show_new(vm: &mut Vm, ctx: u32, load: Option<LoadId>, url: &Url, html: &Marku
     let mut new = Core::new(load, url, html, scripting, viewport, &outer.env.clone());
     let c = &core_ref(vm).frames.contexts[ctx as usize];
     let source = c.source.and_then(|s| core_of(vm, s));
+    // Who may share memory depends on the window it is in.
+    if element.is_some() {
+        rules.isolated = outer.rules.isolated;
+        rules.keyed |= rules.isolated;
+    }
     let near = c.opener.is_none() || source.is_some_and(|s| s.origin == new.origin);
     new.pointed_at.scrolls = c.free && c.element.is_none() && near;
     new.view = (document, QuirksMode::NoQuirks);
     new.no_bars = matches!(bars.as_deref(), Some("no" | "off" | "noscroll"));
+    // A window takes this from the page that opened it, if it is a part of
+    // that of the same origin.
+    let above = element.is_none().then(|| {
+        let ctx = core_ref(vm).frames.of_realm.get(parent as usize).copied().unwrap_or(0);
+        let top = core_of(vm, realm_of_context(vm, top_of(vm, ctx))).filter(|t| t.origin == outer.origin);
+        top.map(|t| (t.rules.isolated, t.rules.opening)).unwrap_or_default()
+    });
     if inherits {
         let heir = heir.unwrap_or_else(|| Heir::of(outer));
         new.base = heir.base.clone();
@@ -1572,11 +1593,15 @@ fn show_new(vm: &mut Vm, ctx: u32, load: Option<LoadId>, url: &Url, html: &Marku
         new.domain = heir.domain.clone();
         rules.referrer = heir.rules.referrer;
         rules.keyed = heir.rules.keyed;
+        (rules.isolated, rules.opening) = above.unwrap_or((heir.rules.isolated, heir.rules.opening));
         rules.embed_like(&heir.rules);
         rules.csp.splice(0..0, heir.rules.csp.iter().cloned());
     } else if matches!(url.scheme.as_str(), "blob" | "data") {
         rules.csp.splice(0..0, outer.rules.csp.iter().cloned());
         rules.embed_like(&outer.rules);
+        if let Some(a) = above.filter(|_| url.scheme == "blob") {
+            (rules.isolated, rules.opening) = a;
+        }
     }
     rules.upgrade = (inherits || element.is_some()) && crate::policy::upgrades(&outer.rules);
     new.rules = rules;
@@ -1584,7 +1609,7 @@ fn show_new(vm: &mut Vm, ctx: u32, load: Option<LoadId>, url: &Url, html: &Marku
     if !allows("allow-same-origin") {
         new.origin = new.env.opaque_origin();
     }
-    if element.is_some() {
+    if let Some(n) = element {
         let c = &core_ref(vm).frames.contexts[ctx as usize];
         if let Some(outer) = core_of(vm, parent) {
             let around = outer.origin_text().to_string();
@@ -1595,7 +1620,8 @@ fn show_new(vm: &mut Vm, ctx: u32, load: Option<LoadId>, url: &Url, html: &Marku
             };
             let shown = |hidden: bool, o: &str| if hidden { "null".to_string() } else { o.to_string() };
             new.ancestors.push(shown(hidden, &around));
-            new.around = outer.ring();
+            new.around = outer.ring_of(n, &core_ref(vm).doc);
+            new.nonce = outer.nonce;
             for o in &outer.ancestors {
                 hidden &= *o == around;
                 new.ancestors.push(shown(hidden, o));
@@ -1840,7 +1866,7 @@ fn load(vm: &mut Vm, ctx: u32, mut url: Url, mut request: Request, how: How) {
         within(vm, parent, |vm| {
             let core = core(vm);
             let using = if core.is_holder(n) { Use::Object } else { Use::Frame };
-            request.place = core.place_within();
+            request.place = core.place_within(n, &core.doc);
             if url.scheme == "http" && crate::policy::upgrades(&core.rules) {
                 url.scheme = "https".into();
             }
@@ -2008,8 +2034,10 @@ fn document_came(vm: &mut Vm, ctx: u32, load: LoadId, result: Result<Payload, St
             let welcome = crate::policy::allows_ancestors(&rules.csp, &Default::default(), &r.url, &above);
             let denied = if crate::policy::names_ancestors(&rules.csp) { !welcome } else { denied };
             let mut unfit = false;
+            let element = frames(vm).contexts[ctx as usize].element;
+            let free = element.is_some_and(|n| core_of(vm, outer).is_some_and(|c| c.place_within(n, &core_ref(vm).doc).is_free()));
             let shut = crate::policy::names_ancestors(&rules.csp) && denied;
-            if framed && plain && !shut && rules.embed == rustium_net::Embed::Any {
+            if framed && plain && !shut && !free && rules.embed == rustium_net::Embed::Any {
                 let demands = core_of(vm, outer).map(|c| [c.rules.watch, c.rules.embed].map(|e| e != rustium_net::Embed::Any)).unwrap_or_default();
                 unfit = demands[1];
                 let dest = frames(vm).contexts[ctx as usize].element.map_or("iframe", |n| element_name(core_ref(vm), n));
@@ -2029,6 +2057,44 @@ fn document_came(vm: &mut Vm, ctx: u32, load: LoadId, result: Result<Payload, St
                 return show(vm, ctx, Some(load), &r.url, &html, false);
             }
             let blank = r.url.scheme == "about";
+            let mut ctx = ctx;
+            if !framed && ctx != 0 && !blank {
+                let from = core_of(vm, realm_of_context(vm, ctx)).map(|c| (c.rules.opening, c.origin.clone())).unwrap_or_default();
+                let shut = rules.sandbox.as_ref().is_some_and(|s| !s.split_ascii_whitespace().any(|w| w == "allow-same-origin"));
+                // Each step on the way counts.
+                let hops = r.timing.as_ref().map(|t| t.hops.iter().zip(&t.openings).map(|((u, _), [a, b])| (crate::policy::Opening::read(u, a.as_deref(), b.as_deref()), u.origin())).collect::<Vec<_>>());
+                let mut steps = hops.unwrap_or_default();
+                steps.pop();
+                let local = r.url.scheme == "blob";
+                steps.push((if local { from.0 } else { rules.opening }, if shut { "null".into() } else { r.url.origin() }));
+                let c = &frames(vm).contexts[ctx as usize];
+                if c.sandbox.is_some() && steps.iter().any(|s| s.0 != crate::policy::Opening::Any) {
+                    let html = crate::page::message_page("This page can't be reached", "It does not let itself be opened in a sandbox.");
+                    let mut html = Markup::html(html);
+                    html.rules.confine(Some(""));
+                    let new = open_window(vm, false, String::new(), None, None);
+                    if new.is_some() {
+                        close(vm, ctx);
+                    }
+                    return show(vm, new.unwrap_or(ctx), Some(load), &r.url, &html, false);
+                }
+                let (mut last, mut parts) = (from, false);
+                for to in steps {
+                    parts |= crate::policy::Opening::parts((last.0, &last.1), (to.0, &to.1), c.fresh);
+                    last = to;
+                }
+                if parts {
+                    // It goes on in a window that nobody knows, and the one
+                    // that they knew looks closed.
+                    let (place, popup, how) = (c.place, c.popup, c.how);
+                    if let Some(new) = open_window(vm, false, String::new(), None, None) {
+                        close(vm, ctx);
+                        let c = &mut frames(vm).contexts[new as usize];
+                        (c.place, c.popup, c.how) = (place, popup, how);
+                        ctx = new;
+                    }
+                }
+            }
             let html = if blank { Markup::html("") } else { crate::page::to_markup(&r, around) };
             show(vm, ctx, Some(load), &r.url, &html, blank);
             let realm = realm_of_context(vm, ctx);
@@ -2853,7 +2919,7 @@ pub(crate) fn follow(vm: &mut Vm, target: &str, rel: &str, url: Url, mut request
         None => {
             let has = |w: &str| rel.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case(w));
             let blank = target.eq_ignore_ascii_case("_blank");
-            let known = !has("noopener") && !has("noreferrer") && (!blank || has("opener"));
+            let known = !core(vm).is_alone() && !is_apart(vm) && !has("noopener") && !has("noreferrer") && (!blank || has("opener"));
             let Some(sandbox) = may_open(vm).filter(|_| allowed(vm)) else { return };
             if !known && request.body.is_empty() && sandbox.is_none() && !core(vm).env.popups.get() {
                 if url.scheme != "javascript" {
@@ -2861,7 +2927,7 @@ pub(crate) fn follow(vm: &mut Vm, target: &str, rel: &str, url: Url, mut request
                 }
                 return;
             }
-            let name = if blank { String::new() } else { target.to_string() };
+            let name = if blank || is_apart(vm) { String::new() } else { target.to_string() };
             if let Some(ctx) = open_window(vm, known, name, None, sandbox) {
                 first(vm, ctx, url, request);
             }

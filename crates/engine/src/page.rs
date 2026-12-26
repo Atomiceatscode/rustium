@@ -61,6 +61,9 @@ impl Page {
         let mut vm = Box::new(Vm::new());
         // Threads that run pages have large stacks.
         vm.set_stack_size(100 << 20);
+        vm.can_block = false;
+        let deliver = core.env.fetcher.deliver();
+        vm.wake = Some(std::sync::Arc::new(move || deliver(Reply { load, kind: crate::fetcher::Kind::Wake, result: Err(String::new()) })));
         let mut core = core;
         core.seat = crate::service::arrive(&core, "window", "top-level", None, None);
         vm.host = Some(Box::new(core));
@@ -191,7 +194,7 @@ impl Page {
             Inner::Plain(c) => js::next_wake(c),
             Inner::Web(vm) => {
                 let all = js::frames::cores(vm).into_iter().chain([js::core_ref(vm)]);
-                all.filter_map(js::next_wake).min()
+                all.filter_map(js::next_wake).chain(vm.next_wait()).min()
             }
         }
     }
@@ -475,6 +478,24 @@ impl Page {
         };
         set(vm);
         js::frames::each(vm, set);
+    }
+    /// What assistive technology hears of an element, as JSON. It is given by
+    /// its number after `#`, or by the positions of nodes from the document
+    /// on, with `s` for a shadow root.
+    pub fn accessible(&mut self, path: &str) -> Option<String> {
+        let vm = self.vm()?;
+        let core = js::core(vm);
+        core.update();
+        let doc = &core.doc;
+        let n = match path.strip_prefix('#') {
+            Some(id) => rustium_dom::NodeId(id.parse().ok()?),
+            None => path.split_whitespace().try_fold(doc.page, |n, step| match step {
+                "s" => doc.element(n)?.shadow,
+                i => doc.children(n).get(i.parse::<usize>().ok()?).copied(),
+            })?,
+        };
+        doc.element(n)?;
+        Some(crate::access::Access::new(core).describe(n))
     }
     /// Makes a report for those who observe them, as tests want.
     pub fn test_report(&mut self, message: &str) {

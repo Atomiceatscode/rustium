@@ -29,6 +29,10 @@ pub(crate) fn to_items(vm: &mut Vm, list: Value) -> Res<Vec<Item>> {
                 Str::Wide(u) => Item::Text((&*u).into()),
             },
             Value::Big(b) => Item::Big((*vm.heap.big(b)).clone()),
+            Value::Obj(_) if vm.shared_block(v).is_some() => match vm.shared_block(v) {
+                Some((b, len, max, pinned)) => Item::Shared(post::Shared(b, len, max, pinned)),
+                None => Item::Null,
+            },
             Value::Obj(_) => Item::Bytes(vm.view_bytes(v).unwrap_or_default()),
             _ => Item::Undefined,
         });
@@ -48,6 +52,7 @@ pub(crate) fn from_items(vm: &mut Vm, items: Vec<Item>) -> Value {
             Item::Text(u) => vm.new_str(Str::Wide((*u).into())),
             Item::Big(b) => vm.heap.new_big(Rc::new(b)),
             Item::Bytes(b) => Value::Obj(vm.new_buffer(b)),
+            Item::Shared(s) => Value::Obj(vm.new_shared_buffer(s.0, s.1, s.2, s.3)),
         };
         vm.keep(v);
         list.push(v);

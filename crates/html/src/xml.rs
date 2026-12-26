@@ -108,8 +108,19 @@ struct Parser<'a> {
     entities: HashMap<String, String>,
     /// The document type allows the names of HTML's characters.
     html_entities: bool,
+    /// Attributes that elements get unless they have them.
+    defaults: HashMap<String, Vec<Default>>,
     /// How much text entities have added, against ones that grow forever.
     expanded: usize,
+}
+
+/// An attribute from the document type.
+#[derive(Clone)]
+struct Default {
+    name: String,
+    value: Option<String>,
+    /// Spaces around its words do not count.
+    words: bool,
 }
 
 type Res<T = ()> = Result<T, String>;
@@ -137,6 +148,7 @@ impl<'a> Parser<'a> {
             scopes: vec![HashMap::from([(String::new(), String::new())])],
             entities: HashMap::new(),
             html_entities: false,
+            defaults: HashMap::new(),
             expanded: 0,
         }
     }
@@ -185,7 +197,12 @@ impl<'a> Parser<'a> {
 
     fn run(&mut self) -> Res {
         if self.rest().starts_with("<?xml") && self.rest()[5..].starts_with(is_space) {
-            self.until("?>", "The XML declaration")?;
+            let text = self.until("?>", "The XML declaration")?;
+            let version = text.split_once("version").map_or("", |t| t.1).trim_start_matches(|c| is_space(c) || c == '=');
+            let version = version.get(1..).and_then(|v| v.split(['"', '\'']).next()).unwrap_or("");
+            if !version.strip_prefix("1.").is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())) {
+                return Err(format!("Unsupported version '{version}'"));
+            }
         }
         while !self.rest().is_empty() {
             self.item()?;
@@ -294,6 +311,11 @@ impl<'a> Parser<'a> {
             }
             raw.push((key, value));
         };
+        for d in self.defaults.get(&name).cloned().unwrap_or_default() {
+            let Some(v) = d.value.filter(|_| !raw.iter().any(|a| a.0 == d.name)) else { continue };
+            let v = self.decode(&v.replace(['\n', '\t', '\r'], " "), 0)?;
+            raw.push((d.name, if d.words { v.split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ") } else { v }));
+        }
         let mut scope = self.scopes.last().cloned().unwrap_or_default();
         for (k, v) in &raw {
             if k == "xmlns" {
@@ -426,7 +448,42 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// The internal subset, of which only general entities matter.
+    /// What follows `<!ATTLIST`.
+    fn attributes(&mut self) -> Res {
+        self.space();
+        let element = self.name()?.to_string();
+        loop {
+            self.space();
+            if self.eat(">") {
+                return Ok(());
+            }
+            let name = self.name()?.to_string();
+            self.space();
+            let words = !self.eat("CDATA");
+            if words {
+                self.take(is_name);
+                self.space();
+                if self.eat("(") {
+                    self.until(")", "Enumeration")?;
+                }
+            }
+            self.space();
+            let value = if self.eat("#REQUIRED") || self.eat("#IMPLIED") {
+                None
+            } else {
+                self.eat("#FIXED");
+                Some(self.quoted()?)
+            };
+            // The first one counts.
+            let list = self.defaults.entry(element.clone()).or_default();
+            if !list.iter().any(|d| d.name == name) {
+                list.push(Default { name, value, words });
+            }
+        }
+    }
+
+    /// The internal subset, of which only general entities and attributes
+    /// matter.
     fn declarations(&mut self) -> Res {
         loop {
             self.space();
@@ -450,6 +507,8 @@ impl<'a> Parser<'a> {
                     }
                 }
                 self.until(">", "Entity declaration")?;
+            } else if self.eat("<!ATTLIST") {
+                self.attributes()?;
             } else if self.eat("<!") {
                 self.until(">", "Declaration")?;
             } else if self.eat("%") {
@@ -505,6 +564,9 @@ mod tests {
         assert!(m.starts_with("error on line 2 at column"), "{m}");
         let d = parse("<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Strict//EN' ''><a>&nbsp;</a>").unwrap();
         assert_eq!(d.text_content(d.document_element().unwrap()), "\u{a0}");
+        let d = parse("<!DOCTYPE a [<!ATTLIST a b CDATA '1' c (x | y) #FIXED ' y ' d ID #IMPLIED>]><a b='2'/>").unwrap();
+        let a = d.document_element().unwrap();
+        assert_eq!((d.attr(a, "b"), d.attr(a, "c"), d.attr(a, "d")), (Some("2"), Some("y"), None));
         let bomb = "<!DOCTYPE a [<!ENTITY a '&b;&b;'><!ENTITY b '&a;&a;'>]><a>&a;</a>";
         assert!(parse(bomb).is_err());
     }

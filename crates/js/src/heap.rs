@@ -5,6 +5,9 @@
 //! and sweeps. It only runs between instructions, when all values in use are
 //! in registers, in other objects, or in the list of temporary roots.
 
+use crate::shared::Block;
+use std::cell::UnsafeCell;
+use std::sync::Arc;
 use crate::ast::Func;
 use crate::atoms::{Atom, Atoms};
 use crate::bigint::BigInt;
@@ -354,6 +357,8 @@ pub struct Object {
     pub extensible: bool,
     /// Its prototype stays, and it stays extensible.
     pub locked: bool,
+    /// Classes cannot add private members to it.
+    pub sealed: bool,
     /// Some object has this one as its prototype.
     pub is_proto: bool,
     pub slots: Vec<Value>,
@@ -572,6 +577,51 @@ pub struct Buffer {
     pub fixed: bool,
     /// Belongs to a memory of WebAssembly, so nothing else may detach it.
     pub pinned: bool,
+    /// Where `data` really is if other threads may use it too.
+    pub block: Option<Arc<Block>>,
+    /// The same again, for buffers that others can make longer meanwhile.
+    pub(crate) growing: UnsafeCell<Vec<u8>>,
+}
+impl Buffer {
+    pub fn new(data: Vec<u8>, max: Option<usize>) -> Buffer {
+        Buffer { data: Some(data), max, shared: false, fixed: false, pinned: false, block: None, growing: UnsafeCell::default() }
+    }
+    /// The first `len` bytes of shared memory, or with `max` all it has.
+    pub fn shared(block: Arc<Block>, len: usize, max: Option<usize>) -> Buffer {
+        let growing = UnsafeCell::new(if max.is_some() { block.view(len) } else { Vec::new() });
+        Buffer { data: Some(block.view(len)), max, shared: true, fixed: false, pinned: false, block: Some(block), growing }
+    }
+    /// The bytes, unless detached.
+    #[inline]
+    pub fn bytes(&self) -> Option<&Vec<u8>> {
+        if let (Some(b), Some(_)) = (&self.block, self.max) {
+            // SAFETY: only this thread uses the vector, whose length is just
+            // brought up to date; it never moves or gets shorter.
+            return Some(unsafe {
+                let v = self.growing.get();
+                (*v).set_len(b.len());
+                &*v
+            });
+        }
+        self.data.as_ref()
+    }
+    #[inline]
+    pub fn bytes_mut(&mut self) -> Option<&mut Vec<u8>> {
+        if let (Some(b), Some(_), Some(v)) = (&self.block, self.max, &mut self.data) {
+            // SAFETY: the block has that many bytes, and they were zeroed.
+            unsafe { v.set_len(b.len()) };
+        }
+        self.data.as_mut()
+    }
+}
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        if self.block.is_some() {
+            // The memory belongs to the block.
+            std::mem::forget(self.data.take());
+            std::mem::forget(std::mem::take(self.growing.get_mut()));
+        }
+    }
 }
 
 pub struct TypedArray {
@@ -843,6 +893,7 @@ impl Heap {
                     shape,
                     extensible: true,
                     locked: false,
+                    sealed: false,
                     is_proto: false,
                     slots: Vec::new(),
                     elems: Elems::Dense(Vec::new()),
@@ -1383,7 +1434,7 @@ impl Heap {
                     Elems::Sparse(v) => v.len() * 48,
                 };
                 if let Kind::Buffer(b) = &o.kind {
-                    live += b.data.as_ref().map_or(0, Vec::len);
+                    live += b.bytes().map_or(0, Vec::len);
                 }
             } else if !matches!(o.kind, Kind::Free) {
                 o.kind = Kind::Free;
@@ -1398,7 +1449,7 @@ impl Heap {
                     Elems::Dense(v) if v.capacity() == 0 => {}
                     e => *e = Elems::Dense(Vec::new()),
                 }
-                (o.shape, o.extensible, o.locked, o.is_proto) = (ShapeId(0), true, false, false);
+                (o.shape, o.extensible, o.locked, o.sealed, o.is_proto) = (ShapeId(0), true, false, false, false);
                 self.free_objs.push(i as u32);
             }
         }

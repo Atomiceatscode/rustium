@@ -328,6 +328,103 @@ fn marked(vm: &mut Vm, v: Value) -> Res<Marked> {
     }
     ends(vm, v).map(|(a, b)| Marked::Fixed(a, b))
 }
+/// The text that can be seen, with the place of each character. Blocks are
+/// apart by a character that nobody looks for.
+fn seen_text(core: &Core) -> (Vec<char>, Vec<Place>) {
+    fn go(core: &Core, n: NodeId, out: &mut (Vec<char>, Vec<Place>)) {
+        let doc = &core.doc;
+        let style = match &doc.node(n).data {
+            NodeData::Text(t) => {
+                let Some(s) = doc.flat_parent(n).and_then(|p| core.styles.get(p)) else { return };
+                if !s.text.visible || s.is_inert() || s.text.no_select {
+                    return;
+                }
+                let keeps = s.text.white_space.keeps_spaces();
+                let mut at = 0;
+                for c in t.chars() {
+                    let plain = if c == '\u{a0}' || c.is_ascii_whitespace() { ' ' } else { c };
+                    if plain != ' ' || keeps || c == '\u{a0}' || !matches!(out.0.last(), None | Some(' ' | '\0')) {
+                        out.0.push(plain);
+                        out.1.push((n, at));
+                    }
+                    at += c.len_utf16() as u32;
+                }
+                return;
+            }
+            NodeData::Element(_) => core.styles.get(n),
+            _ => None,
+        };
+        let element = doc.element(n).is_some();
+        if element && style.is_none_or(|s| s.display == rustium_css::style::Display::None) {
+            return;
+        }
+        let apart = element && (doc.is_html(n, "br") || style.is_some_and(|s| !s.display.is_inline_level() && s.display != rustium_css::style::Display::Contents));
+        let edge = |out: &mut (Vec<char>, Vec<Place>)| {
+            if apart && !matches!(out.0.last(), None | Some('\0')) {
+                out.0.push('\0');
+                out.1.push((n, 0));
+            }
+        };
+        edge(out);
+        for &c in doc.flat_children(n).iter() {
+            go(core, c, out);
+        }
+        edge(out);
+    }
+    let mut out = Default::default();
+    go(core, core.doc.page, &mut out);
+    out
+}
+/// `findText(text, case, back, wrap, word)`: selects the next place that has
+/// a text, and tells whether there is one.
+fn find_text(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+    let fold = |c: char, case: bool| if case { c } else { c.to_lowercase().next().unwrap_or(c) };
+    let [case, back, wrap, word] = [1, 2, 3, 4].map(|i| vm.truthy(arg(args, i)));
+    let wanted: Vec<char> = text(vm, args, 0)?.chars().map(|c| if c.is_whitespace() { ' ' } else { fold(c, case) }).collect();
+    if wanted.is_empty() {
+        return Ok(Value::Bool(false));
+    }
+    let selected = selection_range(vm);
+    let last = js(vm).found;
+    let core = core(vm);
+    core.update();
+    let (chars, places) = seen_text(core);
+    let folded: Vec<char> = chars.iter().map(|&c| fold(c, case)).collect();
+    // On from what is selected, or from what was found where that cannot be.
+    let after = |p: Place| places.iter().position(|&q| q.0 == p.0 && q.1 >= p.1 || q.0 != p.0 && compare(&core.doc, p, q) == Some(Ordering::Less));
+    let from = match selected {
+        Some((s, e)) => after(if back { s } else { e }).unwrap_or(places.len()),
+        None => last.and_then(|(s, e)| {
+            let i = places.iter().position(|&q| q == s)?;
+            Some(if back { i } else { places.iter().position(|&q| q == e).map_or(i, |i| i + 1) })
+        }).unwrap_or(if back { places.len() } else { 0 }),
+    };
+    let edge = |i: Option<usize>| i.and_then(|i| chars.get(i)).is_none_or(|c| !c.is_alphanumeric());
+    let fits = |&i: &usize| folded[i..].starts_with(&wanted) && (!word || edge(i.checked_sub(1)) && edge(Some(i + wanted.len())));
+    let len = wanted.len();
+    let hit = if back {
+        let first = (0..(from + 1).saturating_sub(len)).rev().find(fits);
+        first.or_else(|| (0..chars.len()).rev().filter(|_| wrap).find(fits))
+    } else {
+        (from..chars.len()).find(fits).or_else(|| (0..chars.len()).filter(|_| wrap).find(fits))
+    };
+    let Some(i) = hit else { return Ok(Value::Bool(false)) };
+    let (start, end) = (places[i], places[i + len - 1]);
+    let wide = chars[i + len - 1].len_utf16() as u32;
+    let near = core.doc.root(start.0) == core.doc.page && core.doc.root(end.0) == core.doc.page;
+    let n = core.doc.flat_parent(start.0);
+    js(vm).found = Some((start, end));
+    if near {
+        select(vm, start, (end.0, end.1 + wide));
+    } else {
+        clear_selection(vm);
+    }
+    if let Some(n) = n {
+        super::scroll_into_view(super::core(vm), n, super::Align::Needed, super::Align::Needed, crate::glide::Pace::Instant, false);
+    }
+    Ok(Value::Bool(true))
+}
+
 pub(super) fn natives(vm: &mut Vm, o: ObjId) {
     define(vm, o, "", NATIVES, None);
 }
@@ -346,6 +443,7 @@ const NATIVES: &[M] = &[
         core(vm).generation += 1;
         Ok(Value::Undefined)
     }),
+    M::Fn("findText", 5, find_text),
     M::Fn("rangeCovers", 3, |vm, _, args| {
         let r = marked(vm, arg(args, 0))?;
         let (x, y) = (number(vm, args, 1)? as f32, number(vm, args, 2)? as f32);
@@ -1028,10 +1126,12 @@ pub(super) const DEFS: &[Def] = &[
                 let t = selection_range(vm).map(|(s, e)| {
                     let core = core(vm);
                     core.update();
-                    // What can be selected, that is.
-                    let core = &*core;
-                    let style = |n: NodeId| core.styles.get(core.doc.flat_parent(n)?);
-                    range_text(core, s, e, &|n| style(n).is_some_and(|s| s.display != rustium_css::style::Display::None && !s.text.no_select && !s.is_inert()))
+                    let mut top = common(&core.doc, s.0, e.0);
+                    while core.doc.element(top).is_none() {
+                        let Some(p) = core.doc.composed_parent(top) else { break };
+                        top = p;
+                    }
+                    super::html::shown_text(core, top, Some(&super::html::Cut(s, e)))
                 });
                 string(vm, t.unwrap_or_default())
             }),

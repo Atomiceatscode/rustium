@@ -24,6 +24,8 @@ const STACK_FOR_CODE: usize = 200 << 20;
 /// What the hooks need to know.
 #[derive(Default)]
 struct Host {
+    agents: Arc<Agents>,
+    inbox: Option<std::sync::mpsc::Receiver<Memory>>,
     output: Vec<String>,
     print: bool,
     modules: HashMap<PathBuf, u32>,
@@ -256,11 +258,106 @@ fn metadata(text: &str) -> Meta {
     m
 }
 
+/// What the threads of a test share, as test262 wants its agents.
+#[derive(Default)]
+struct Agents {
+    reports: Mutex<std::collections::VecDeque<String>>,
+    inboxes: Mutex<Vec<std::sync::mpsc::SyncSender<Memory>>>,
+    /// Set once the test is over.
+    done: std::sync::atomic::AtomicBool,
+}
+/// A shared buffer: its memory, length and maximum.
+type Memory = (Arc<rustium_js::shared::Block>, usize, Option<usize>);
+
+fn sleep_arg(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+    let ms = vm.to_number(arg(args, 0))?.clamp(0.0, 10_000.0);
+    std::thread::sleep(Duration::from_secs_f64(ms / 1000.0));
+    Ok(Value::Undefined)
+}
+fn now(_: &mut Vm, _: Value, _: &[Value]) -> Res {
+    static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+    Ok(Value::Num(START.elapsed().as_secs_f64() * 1000.0))
+}
+/// Makes `$262.agent` for the test, or for one of its other threads.
+fn install_agent(vm: &mut Vm, o: ObjId, inner: bool) {
+    let a = vm.new_object();
+    vm.constant(o, "agent", a, 7);
+    vm.method(a, "sleep", 1, sleep_arg);
+    vm.method(a, "monotonicNow", 0, now);
+    if inner {
+        vm.method(a, "leaving", 0, |_, _, _| Ok(Value::Undefined));
+        vm.method(a, "report", 1, |vm, _, args| {
+            let s = vm.to_text(arg(args, 0))?;
+            host(vm).agents.reports.lock().unwrap_or_else(|e| e.into_inner()).push_back(s);
+            Ok(Value::Undefined)
+        });
+        vm.method(a, "receiveBroadcast", 1, |vm, _, args| {
+            let Some(r) = host(vm).inbox.take() else { return Ok(Value::Undefined) };
+            let Ok((block, len, max)) = r.recv_timeout(Duration::from_secs(10)) else { return Ok(Value::Undefined) };
+            let b = vm.new_shared_buffer(block, len, max, false);
+            vm.call(arg(args, 0), Value::Undefined, &[Value::Obj(b)])
+        });
+        return;
+    }
+    vm.method(a, "start", 1, |vm, _, args| {
+        let code = vm.to_text(arg(args, 0))?;
+        let agents = host(vm).agents.clone();
+        // With no room for it, a broadcast waits until it is taken.
+        let (give, take) = std::sync::mpsc::sync_channel(0);
+        agents.inboxes.lock().unwrap_or_else(|e| e.into_inner()).push(give);
+        let run = move || {
+            let mut vm = new_vm(false, false);
+            let h = host(&mut vm);
+            (h.agents, h.inbox) = (agents, Some(take));
+            h.deadline = Some(Instant::now() + Duration::from_secs(20));
+            vm.hooks.tick = Some(|vm| {
+                let h = host(vm);
+                h.deadline.is_none_or(|d| Instant::now() < d) && !h.agents.done.load(Ordering::Relaxed)
+            });
+            let o = vm.new_object();
+            let g = vm.global;
+            vm.constant(g, "$262", o, 5);
+            install_agent(&mut vm, o, true);
+            let _ = vm.run_script(&code, "agent");
+            finish(&mut vm);
+        };
+        drop(std::thread::Builder::new().stack_size(STACK_FOR_CODE + (1 << 20)).spawn(run));
+        Ok(Value::Undefined)
+    });
+    vm.method(a, "broadcast", 1, |vm, _, args| {
+        let Some((block, len, max, _)) = vm.shared_block(arg(args, 0)) else { return Err(vm.type_error("not shared")) };
+        let to = host(vm).agents.inboxes.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for t in to {
+            drop(t.send((block.clone(), len, max)));
+        }
+        Ok(Value::Undefined)
+    });
+    vm.method(a, "getReport", 0, |vm, _, _| {
+        let r = host(vm).agents.reports.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        Ok(r.map_or(Value::Null, |s| vm.new_str(s)))
+    });
+}
+/// Runs jobs until nothing more can happen.
+fn finish(vm: &mut Vm) {
+    let me = std::thread::current();
+    vm.wake.get_or_insert_with(|| Arc::new(move || me.unpark()));
+    vm.run_jobs();
+    while vm.is_waiting() && host(vm).deadline.is_none_or(|d| Instant::now() < d) {
+        let next = vm.settle_waits();
+        vm.run_jobs();
+        if vm.is_waiting() {
+            let left = next.map_or(Duration::from_millis(50), |t| t.saturating_duration_since(Instant::now()));
+            std::thread::park_timeout(left.min(Duration::from_millis(50)));
+        }
+    }
+}
+
 fn install_262(vm: &mut Vm) {
     let o = vm.new_object();
     let g = vm.global;
     vm.constant(g, "$262", o, 5);
     vm.constant(o, "global", g, 7);
+    install_agent(vm, o, false);
     vm.method(o, "evalScript", 1, |vm, _, args| {
         let s = vm.to_text(arg(args, 0))?;
         vm.run_script(&s, "evalScript")
@@ -299,6 +396,7 @@ fn run_test(suite: &Suite, path: &Path, text: &str, m: &Meta, strict: bool) -> R
     let mut vm = new_vm(false, suite.stress);
     host(&mut vm).deadline = Some(Instant::now() + Duration::from_secs(if suite.stress { 60 } else { 20 }));
     install_262(&mut vm);
+    vm.can_block = !has("CanBlockIsFalse");
     vm.hooks.switched = Some(|vm, from| vm.host = vm.parked[from as usize].host.take());
     let mut harness: Vec<&str> = Vec::new();
     if !has("raw") {
@@ -340,7 +438,8 @@ fn run_test(suite: &Suite, path: &Path, text: &str, m: &Meta, strict: bool) -> R
             vm.call(Value::Obj(f), this, &[]).map(drop)
         })
     };
-    vm.run_jobs();
+    finish(&mut vm);
+    host(&mut vm).agents.done.store(true, Ordering::Relaxed);
     if let (Ok(()), Some(&e)) = (&result, vm.uncaught.first()) {
         result = Err(e);
     }

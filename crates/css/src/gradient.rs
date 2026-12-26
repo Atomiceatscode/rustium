@@ -190,6 +190,18 @@ pub fn parse(name: &str, c: &mut Cur) -> Option<Gradient> {
                         // The prefixed form begins with the centre, and
                         // another argument may give the shape.
                         *center = p;
+                        let size = c.attempt(|c| {
+                            c.eat(&Token::Comma).then_some(())?;
+                            let (x, y) = (c.lp()?, c.lp()?);
+                            (c.peek() == Some(&Token::Comma)).then_some((x, y))
+                        });
+                        if let Some((x, y)) = size {
+                            if x.resolve(1.0) < 0.0 || y.resolve(1.0) < 0.0 {
+                                return None;
+                            }
+                            *extent = Extent::Size(x, y);
+                            continue;
+                        }
                         c.attempt(|c| {
                             c.eat(&Token::Comma).then_some(())?;
                             let word = c.peek().is_some_and(|t| ["circle", "ellipse"].iter().any(|w| t.is_ident(w)));

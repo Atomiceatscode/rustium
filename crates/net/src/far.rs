@@ -188,19 +188,19 @@ pub(crate) fn exchange(g: &Arc<Gate>, url: &mut Url, request: &Request) -> Resul
 pub(crate) fn file(g: &Gate, url: &Url) -> Result<Response, Error> {
     g.ask("net file", &At(url.clone())).ok_or(Error::Blocked)?
 }
-pub(crate) fn script_cookies(g: &Gate, url: &Url) -> String {
-    g.ask("net cookies", &At(url.clone())).unwrap_or_default()
+pub(crate) fn script_cookies(g: &Gate, url: &Url, around: &[String]) -> String {
+    g.ask("net cookies", &(At(url.clone()), around.to_vec())).unwrap_or_default()
 }
 pub(crate) fn clear_cookies(g: &Gate) {
     g.ask::<()>("net cookies clear", &());
 }
-pub(crate) fn set_script_cookie(g: &Gate, url: &Url, cookie: &str) -> bool {
-    g.ask("net cookie", &(At(url.clone()), cookie.to_string())).unwrap_or(false)
+pub(crate) fn set_script_cookie(g: &Gate, url: &Url, around: &[String], cookie: &str) -> bool {
+    g.ask("net cookie", &(At(url.clone()), around.to_vec(), cookie.to_string())).unwrap_or(false)
 }
-pub(crate) fn cookie_list(g: &Gate, url: &Url) -> Vec<(String, String)> {
-    g.ask("net cookie list", &At(url.clone())).unwrap_or_default()
+pub(crate) fn cookie_list(g: &Gate, url: &Url, around: &[String]) -> Vec<(String, String)> {
+    g.ask("net cookie list", &(At(url.clone()), around.to_vec())).unwrap_or_default()
 }
-pub(crate) fn watch_cookies(g: &Arc<Gate>, url: Url, w: crate::cookies::Watcher) {
+pub(crate) fn watch_cookies(g: &Arc<Gate>, url: Url, around: &[String], w: crate::cookies::Watcher) {
     let w = Mutex::new(w);
     let (to, own) = (g.clone(), Arc::new(std::sync::OnceLock::new()));
     let known = own.clone();
@@ -212,9 +212,9 @@ pub(crate) fn watch_cookies(g: &Arc<Gate>, url: Url, w: crate::cookies::Watcher)
         more
     });
     let _ = own.set(ear);
-    g.ask::<()>("net cookies watch", &(At(url), ear));
+    g.ask::<()>("net cookies watch", &(At(url), around.to_vec(), ear));
 }
-pub(crate) fn open_socket(g: &Gate, ear: u32, url: Url, protocols: Vec<String>, from: String, one_by_one: bool) {
+pub(crate) fn open_socket(g: &Gate, ear: u32, url: Url, protocols: Vec<String>, from: (String, Vec<String>), one_by_one: bool) {
     g.tell("net socket", &(ear, At(url), protocols, from, one_by_one));
 }
 pub(crate) fn open_carrier(g: &Gate, ear: u32, url: Url, options: CarrierOptions) {
@@ -269,20 +269,26 @@ impl Server {
                 self.files.fetch_or(may, Ordering::Relaxed);
                 may.then(|| pack(&crate::fetch_file(&url)))
             }
-            "net cookies" => Some(pack(&self.client.script_cookies(&unpack::<At>(body)?.0))),
+            "net cookies" => {
+                let (At(url), around): (At, Vec<String>) = unpack(body)?;
+                Some(pack(&self.client.script_cookies(&url, &around)))
+            }
             "net cookies clear" => {
                 self.client.clear_cookies();
                 Some(Vec::new())
             }
             "net cookie" => {
-                let (At(url), s): (At, String) = unpack(body)?;
-                Some(pack(&(cookies(&url) && self.client.set_script_cookie(&url, &s))))
+                let (At(url), around, s): (At, Vec<String>, String) = unpack(body)?;
+                Some(pack(&(cookies(&url) && self.client.set_script_cookie(&url, &around, &s))))
             }
-            "net cookie list" => Some(pack(&self.client.cookie_list(&unpack::<At>(body)?.0))),
+            "net cookie list" => {
+                let (At(url), around): (At, Vec<String>) = unpack(body)?;
+                Some(pack(&self.client.cookie_list(&url, &around)))
+            }
             "net cookies watch" => {
-                let (At(url), ear): (At, u32) = unpack(body)?;
+                let (At(url), around, ear): (At, Vec<String>, u32) = unpack(body)?;
                 let (g, gone) = (g.clone(), self.deaf.clone());
-                self.client.watch_cookies(url, Box::new(move |name, value| {
+                self.client.watch_cookies(url, &around, Box::new(move |name, value| {
                     if lock(&gone).contains(&ear) {
                         return false;
                     }

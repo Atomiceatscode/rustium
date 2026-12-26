@@ -39,6 +39,46 @@ pub(crate) struct Rules {
     /// What it would demand, and where both kinds of reports go.
     pub watch: Embed,
     pub embed_to: [String; 2],
+    /// Who may share a group of windows with it.
+    pub opening: Opening,
+    /// Its window has kept others out, so that it could share memory.
+    pub isolated: bool,
+}
+
+/// What `Cross-Origin-Opener-Policy` says.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub(crate) enum Opening {
+    #[default]
+    Any,
+    /// Windows of the same origin with the same policy.
+    Same,
+    /// These, and nothing that hasn't said what it may embed.
+    Isolated,
+    /// The same, but it may open others.
+    Popups,
+    /// Nobody that opens it, but it may open others.
+    Alone,
+}
+impl Opening {
+    /// What the two headers of a response mean.
+    pub fn read(url: &Url, opener: Option<&str>, embedder: Option<&str>) -> Opening {
+        let Some((word, _)) = opener.filter(|_| rustium_net::is_trustworthy(url)).and_then(rustium_net::mime::word) else { return Opening::Any };
+        let embeds = embedder.and_then(rustium_net::mime::word).and_then(|w| Embed::named(w.0)).is_some_and(|e| e != Embed::Any);
+        match word {
+            "same-origin" if embeds => Opening::Isolated,
+            "same-origin" => Opening::Same,
+            "same-origin-allow-popups" => Opening::Popups,
+            "noopener-allow-popups" => Opening::Alone,
+            _ => Opening::Any,
+        }
+    }
+    /// Whether a window has to leave its group when it goes from one document
+    /// to another. Each comes with its origin.
+    pub fn parts(from: (Opening, &str), to: (Opening, &str), first: bool) -> bool {
+        let same = from == to || from.0 == Opening::Any && to.0 == Opening::Any;
+        let popup = first && matches!(from.0, Opening::Popups | Opening::Alone) && to.0 == Opening::Any;
+        to.0 == Opening::Alone || !same && !popup
+    }
 }
 
 impl Rules {
@@ -57,6 +97,9 @@ impl Rules {
                 rules.embed_to[i] = params.into_iter().find(|p| p.0 == "report-to").and_then(|p| p.1).unwrap_or_default();
             }
         }
+        rules.opening = Opening::read(&r.url, r.headers.all("cross-origin-opener-policy").as_deref(), r.headers.all("cross-origin-embedder-policy").as_deref());
+        rules.isolated = rules.opening == Opening::Isolated;
+        rules.keyed |= rules.isolated;
         rules.endpoints = r.headers.all("reporting-endpoints").unwrap_or_default();
         rules.groups = r.headers.all("report-to").unwrap_or_default();
         rules.links = r.headers.all("link").unwrap_or_default();

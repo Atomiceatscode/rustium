@@ -40,6 +40,12 @@ pub struct Place {
     /// What is only reported.
     pub watch: Embed,
 }
+impl Place {
+    /// Whether it is in a frame without credentials.
+    pub fn is_free(&self) -> bool {
+        self.around.last().is_some_and(|t| t.contains('!'))
+    }
+}
 
 fn header<'a>(r: &'a Request, name: &str) -> &'a str {
     r.headers.iter().find(|h| h.0.eq_ignore_ascii_case(name)).map_or("", |h| &h.1)

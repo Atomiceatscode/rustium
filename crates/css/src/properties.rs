@@ -1127,14 +1127,15 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
         }
         "content" => {
             if matches!(c.peek(), Some(t) if t.is_ident("none") || t.is_ident("normal")) {
-                s.content = None;
+                (s.content, s.content_alt) = (None, None);
                 return Some(());
             }
             let mut out = Vec::new();
+            let mut shown = None;
             while let Some(t) = c.peek() {
                 match t {
                     Token::String(v) => out.push(ContentItem::Text(v.clone())),
-                    Token::Delim('/') => break,
+                    Token::Delim('/') if shown.is_none() => shown = Some(std::mem::take(&mut out)),
                     Token::Function(f) => {
                         let a = c.enter()?;
                         match (&**f, a.peek()) {
@@ -1168,7 +1169,8 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
                 }
                 c.bump();
             }
-            s.content = Some(out.into());
+            s.content_alt = shown.is_some().then(|| out.clone().into());
+            s.content = Some(shown.unwrap_or(out).into());
             Some(())
         }
 

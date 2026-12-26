@@ -2,7 +2,7 @@
 'use strict';
 // Streams over WebSockets, and requests that are only sent once a page goes.
 const { Object, Reflect, Map, Set, WeakMap, TypeError, RangeError, Promise, Number, Math, JSON, ArrayBuffer, Uint8Array, setTimeout, clearTimeout, SECRET, error, need, sequence, usv, isView, encodeText,
-  DOMException, AbortSignal, WritableStream, ReadableStream, streams, socketAddress, signalState, HREF, ORIGIN, PROTOCOL, HOSTNAME, Request, requestState, bodies, headerList, load, origin, isPage, expose, QuotaExceededError } = T;
+  DOMException, AbortSignal, WritableStream, ReadableStream, streams, socketAddress, signalState, HREF, ORIGIN, PROTOCOL, HOSTNAME, Request, requestState, bodies, headerList, errand, origin, isPage, expose, QuotaExceededError } = T;
 const { read, REQUIRED, dbl, shapes } = T.makers();
 const out = {}, promise = () => { const p = {}; p.promise = new Promise((yes, no) => { p.yes = yes; p.no = no; }); return p; };
 
@@ -113,7 +113,7 @@ if (isPage && global.isSecureContext) {
     mine.delete(w); clearTimeout(w.timer);
     w.state.activated = true;
     const { s } = w;
-    load({ ...s, keepalive: true, referrer: s.referrer === 'about:client' ? undefined : s.referrer, policy: s.referrerPolicy || undefined, headers: headerList(s.headers), body: w.bytes }, () => {});
+    errand({ ...s, initiator: 'fetch', referrer: s.referrer === 'about:client' ? undefined : s.referrer, policy: s.referrerPolicy || undefined, headers: headerList(s.headers), body: w.bytes });
   };
   global.addEventListener('pagehide', () => { for (const w of [...mine]) send(w); }, { capture: true });
   out.fetchLater = (input, init) => {

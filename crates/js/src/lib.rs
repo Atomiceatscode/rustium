@@ -18,6 +18,7 @@ pub mod parser;
 mod proxy;
 pub mod regex;
 pub mod scope;
+pub mod shared;
 pub mod string;
 pub mod vm;
 pub mod wasm;

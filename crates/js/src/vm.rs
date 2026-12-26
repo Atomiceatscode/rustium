@@ -1,5 +1,7 @@
 //! The state of a JavaScript world: calls, errors, promises and jobs.
 
+use std::sync::Arc;
+use std::time::Instant;
 use crate::ast::{Expr, Func, FuncKind, ScopeId, Stmt, NO_SCOPE};
 use crate::atoms::{self as a, Atom};
 use crate::code::{Code, Source, Unit, NO_REG};
@@ -140,6 +142,21 @@ pub struct Hooks {
     pub realm_of: Option<fn(&Vm, Value) -> Option<u32>>,
     /// Called after going from one realm, whose number it gets, to another.
     pub switched: Option<fn(&mut Vm, u32)>,
+}
+
+/// An `Atomics.waitAsync` that goes on.
+pub(crate) struct AsyncWait {
+    pub waiter: Arc<crate::shared::Waiter>,
+    pub promise: ObjId,
+    pub until: Option<Instant>,
+    pub realm: u32,
+    /// Keeps the address from being given to others.
+    pub _block: Option<Arc<crate::shared::Block>>,
+}
+impl Drop for AsyncWait {
+    fn drop(&mut self) {
+        self.waiter.give_up();
+    }
 }
 
 /// The registers of all frames.
@@ -292,6 +309,11 @@ pub struct Vm {
     pub(crate) regexp_proto_shape: ShapeId,
     pub(crate) regex_cache: FastMap<(Str, Str), Rc<Regex>>,
     pub hooks: Hooks,
+    /// Whether this thread may stand still in `Atomics.wait`.
+    pub can_block: bool,
+    /// Makes the embedder call `settle_waits` soon, from any thread.
+    pub wake: Option<crate::shared::Wake>,
+    pub(crate) waits: Vec<AsyncWait>,
     pub(crate) wasm: crate::wasm::State,
     /// Belongs to the embedder.
     pub host: Option<Box<dyn std::any::Any>>,
@@ -361,6 +383,9 @@ impl Vm {
             regexp_proto_shape: null,
             regex_cache: FastMap::default(),
             hooks: Hooks::default(),
+            can_block: true,
+            wake: None,
+            waits: Vec::new(),
             wasm: Default::default(),
             host: None,
             ticks: TICKS,
@@ -592,6 +617,7 @@ impl Vm {
         }
         self.wasm.roots(&self.heap, &mut roots);
         roots.extend(&self.permanent);
+        roots.extend(self.waits.iter().map(|w| Value::Obj(w.promise)));
         roots.extend(self.handles.iter().flatten());
         roots.extend(&self.uncaught);
         roots.extend(self.unhandled.iter().map(|&o| Value::Obj(o)));

@@ -1005,7 +1005,7 @@ const partsRun = [], shared = { Object, Reflect, Map, WeakMap, TypeError, Promis
   canvasOf, contextOf, isTaken: (c) => taken.has(c) || goneCanvases.has(c), offscreen, OffscreenCanvas, ImageData, imageBytes, ImageBitmap: global.ImageBitmap,
   // Everything after the parts before `makers.js` needs is here.
   agents, nearby, makers: () => lazily(10), classes: (n) => ({ EventTarget, Event, DOMException, PerformanceEntry })[n] ?? (n === 'Screen' ? Screen : global[n]), DataView, ArrayBuffer, Float32Array, Float64Array, parseInt, Intl: global.Intl, isA, HREF, ORIGIN, PROTOCOL, HOSTNAME,
-  ReadableStream: global.ReadableStream, streams, socketAddress, Request: global.Request, requestState, bodies, headerList, newHeaders, Headers: global.Headers, load, QuotaExceededError: global.QuotaExceededError, uuid, screenStates, DOMRect: global.DOMRect, DOMPointReadOnly: global.DOMPointReadOnly, Element: global.Element,
+  ReadableStream: global.ReadableStream, streams, socketAddress, Request: global.Request, requestState, bodies, headerList, errand, newHeaders, Headers: global.Headers, load, QuotaExceededError: global.QuotaExceededError, uuid, screenStates, DOMRect: global.DOMRect, DOMPointReadOnly: global.DOMPointReadOnly, Element: global.Element,
   DOMRectReadOnly: global.DOMRectReadOnly, moves, frames, canvasAlpha: (c) => !contextOf.get(c)?.opaque, performance, setInterval, clearInterval, makeTrack, isCapturing, tellFrame: newFrame, endTrack, muteTrack, newMediaStream: nameStream, putTrack: addTo, dropTrack: takeFrom, pack, unpack, transfers, portTalk, workerPort, through: () => throughPart() };
 function lazily(i) { return partsRun[i] ??= N.part(i)(N, global, shared); }
 register('part', lazily);

@@ -169,6 +169,7 @@ impl Script {
             "pick" => desk::pretend_picked((1..).map(text).take_while(|s| !s.is_empty()).map(Into::into).collect()),
             "pretend" => desk::pretend(text(1), Some(text(2).to_string()).filter(|s| !s.is_empty())),
             "ask" => self.answer = desk::pretended(text(1)),
+            "access" => self.answer = page.accessible(text(1)),
             "show" => page.show(text(1) == "1"),
             "consent" => page.set_consent(text(1), text(2)),
             "report" => page.test_report(text(1)),

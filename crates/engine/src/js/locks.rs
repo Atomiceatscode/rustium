@@ -145,7 +145,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         // Names and values of the cookies that scripts may see.
         M::Fn("cookieList", 0, |vm, _, _| {
             let core = core(vm);
-            let l = core.env.fetcher.client.cookie_list(core.first_url());
+            let l = core.env.fetcher.client.cookie_list(core.first_url(), &core.around);
             let mut out = Vec::new();
             for s in l.into_iter().flat_map(|(a, b)| [a, b]) {
                 let s = vm.new_str(s);
@@ -158,7 +158,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         M::Fn("writeCookie", 1, |vm, _, args| {
             let s = text(vm, args, 0)?;
             let core = core(vm);
-            Ok(Value::Bool(core.env.fetcher.client.set_script_cookie(core.first_url(), &s)))
+            Ok(Value::Bool(core.env.fetcher.client.set_script_cookie(core.first_url(), &core.around, &s)))
         }),
         M::Fn("firstPath", 0, |vm, _, _| {
             let s = core(vm).first_url().pathname().to_string();
@@ -175,7 +175,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let core = core(vm);
             let (list, tell) = (core.cookie_news.clone(), capture::teller(core, id));
             let gone = Arc::downgrade(&list);
-            core.env.fetcher.client.watch_cookies(core.first_url().clone(), Box::new(move |name, value| {
+            core.env.fetcher.client.watch_cookies(core.first_url().clone(), &core.around, Box::new(move |name, value| {
                 let Some(list) = gone.upgrade() else { return false };
                 list.lock().unwrap_or_else(|e| e.into_inner()).push((name.to_string(), value.map(str::to_string)));
                 tell();

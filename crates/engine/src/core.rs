@@ -108,6 +108,12 @@ pub(crate) struct Storage {
     log: Option<Log>,
 }
 
+/// A number that no other page has.
+fn nonce() -> u64 {
+    use std::hash::{BuildHasher, RandomState};
+    RandomState::new().hash_one(std::time::Instant::now())
+}
+
 /// The name of the storage of an origin inside of documents of some sites.
 pub(crate) fn partitioned(origin: &str, around: &[String]) -> String {
     let site = Url::parse(origin).map_or(String::new(), |u| rustium_net::site(&u));
@@ -418,8 +424,11 @@ pub struct Core {
     pub(crate) creator: Option<Url>,
     /// The origins of the documents around it.
     pub(crate) ancestors: Vec<String>,
-    /// The sites of these.
+    /// The sites of these. That of the page has a `!` and a number after it
+    /// in frames without credentials, which are kept apart from all else.
     pub(crate) around: Vec<String>,
+    /// The number of the page.
+    pub(crate) nonce: u64,
     /// For a worker: its page is safe.
     pub(crate) strict: bool,
     pub(crate) status: u16,
@@ -619,6 +628,8 @@ pub struct Core {
     pub(crate) slot_watch: crate::slots::SlotWatch,
     /// The elements that scripts gave the ARIA attributes of others.
     pub(crate) references: HashMap<(NodeId, String), Vec<NodeId>>,
+    /// The role and ARIA attributes that custom elements have by themselves.
+    pub(crate) innate: HashMap<(NodeId, String), String>,
     pub(crate) js: crate::js::Js,
     pub(crate) patterns: crate::validity::Patterns,
     /// Messages for the console: level and text.
@@ -647,6 +658,10 @@ pub struct Core {
 
 impl Core {
     /// Whether nobody on the way could have changed the page.
+    /// Whether it may share memory with other threads.
+    pub(crate) fn is_isolated(&self) -> bool {
+        self.rules.isolated && self.rules.embed != rustium_net::Embed::Any && self.is_secure() && self.rules.features.allows("cross-origin-isolated", &self.origin, &self.origin)
+    }
     pub(crate) fn is_secure(&self) -> bool {
         let (own, inner) = (Url::parse(&self.origin).ok(), Url::parse(&self.url.pathname()).ok());
         let u = match self.url.scheme.as_str() {
@@ -672,6 +687,7 @@ impl Core {
         let directive = crate::pointed::take_directive(&mut url);
         let url = &url;
         let scripting = scripting && markup.rules.permits("allow-scripts");
+        let viewport = Viewport { no_script: !scripting, ..viewport };
         let parser = if markup.is_xml() {
             let (mut doc, error) = rustium_html::xml::parse_partially(&markup.text);
             if let Some(e) = error {
@@ -698,6 +714,7 @@ impl Core {
             creator: None,
             ancestors: Vec::new(),
             around: Vec::new(),
+            nonce: nonce(),
             strict: false,
             status: 200,
             by_cssom: false,
@@ -822,6 +839,7 @@ impl Core {
             started: HashSet::new(),
             slot_watch: Default::default(),
             references: HashMap::new(),
+            innate: HashMap::new(),
             js: Default::default(),
             console: Vec::new(),
             rects: RefCell::new(None),
@@ -1008,8 +1026,11 @@ impl Core {
         self.placed(self.around.clone())
     }
     /// The same for a document that is in this one.
-    pub(crate) fn place_within(&self) -> Place {
-        self.placed(self.ring())
+    pub(crate) fn place_within(&self, frame: NodeId, doc: &Document) -> Place {
+        let ring = self.ring_of(frame, doc);
+        // Frames without credentials may show whatever others can get as well.
+        let place = self.placed(ring);
+        if place.is_free() { Place { embed: rustium_net::Embed::Any, watch: rustium_net::Embed::Any, ..place } } else { place }
     }
     fn placed(&self, around: Vec<String>) -> Place {
         let safe = |s: &str| s.starts_with("https:");
@@ -1021,6 +1042,18 @@ impl Core {
     pub(crate) fn ring(&self) -> Vec<String> {
         let own = Url::parse(&self.origin).map_or("null".into(), |u| rustium_net::site(&u));
         std::iter::once(own).chain(self.around.iter().cloned()).collect()
+    }
+    /// The same for one in a frame, which may be without credentials.
+    pub(crate) fn ring_of(&self, frame: NodeId, doc: &Document) -> Vec<String> {
+        let mut ring = self.ring();
+        if let Some(top) = ring.last_mut().filter(|t| !t.contains('!') && doc.attr(frame, "credentialless").is_some() && doc.is_html(frame, "iframe")) {
+            *top += &format!("!{:x}", self.nonce);
+        }
+        ring
+    }
+    /// It is in a frame without credentials.
+    pub(crate) fn is_alone(&self) -> bool {
+        self.around.last().is_some_and(|t| t.contains('!'))
     }
     /// How much requests tell about the document.
     pub(crate) fn referral(&self) -> ReferrerPolicy {
@@ -1711,6 +1744,7 @@ impl Core {
     // ---- rendering ----------------------------------------------------
 
     pub fn set_viewport(&mut self, v: Viewport) {
+        let v = Viewport { no_script: !self.scripting, ..v };
         if v != self.viewport {
             self.viewport = v;
             self.refitted = true;

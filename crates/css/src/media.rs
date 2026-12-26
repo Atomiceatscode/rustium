@@ -18,6 +18,8 @@ pub struct Viewport {
     pub screen: (f32, f32),
     /// It is a small window above the others (Document Picture-in-Picture).
     pub floats: bool,
+    /// Scripts do not run.
+    pub no_script: bool,
 }
 
 impl Viewport {
@@ -28,7 +30,7 @@ impl Viewport {
 
 impl Default for Viewport {
     fn default() -> Self {
-        Self { width: 1280.0, height: 720.0, scale: 1.0, dark: false, container: (None, None), screen: (0.0, 0.0), floats: false }
+        Self { width: 1280.0, height: 720.0, scale: 1.0, dark: false, container: (None, None), screen: (0.0, 0.0), floats: false, no_script: false }
     }
 }
 
@@ -381,7 +383,7 @@ fn keywords_of(name: &str, vp: &Viewport) -> Option<(&'static str, &'static [&'s
         // Something that only televisions have.
         "scan" => ("", &["interlace", "progressive"]),
         "update" => ("fast", &["none", "slow", "fast"]),
-        "scripting" => ("enabled", &["none", "initial-only", "enabled"]),
+        "scripting" => (if vp.no_script { "none" } else { "enabled" }, &["none", "initial-only", "enabled"]),
         "forced-colors" => ("none", &["none", "active"]),
         "inverted-colors" => ("none", &["none", "inverted"]),
         "color-gamut" => ("srgb", &["srgb", "p3", "rec2020"]),

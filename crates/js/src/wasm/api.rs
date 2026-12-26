@@ -93,6 +93,9 @@ macro_rules! this {
     };
 }
 fn this_memory(vm: &mut Vm, this: Value, name: &str) -> Res<(ObjId, ObjId, Limits)> {
+    if let Some(o) = this.as_obj() {
+        vm.memory_bytes(o);
+    }
     match this.as_obj().map(|o| (o, vm.entity(o))) {
         Some((o, Some(Entity::Memory(m)))) => Ok((o, m.buffer, m.limits)),
         _ => Err(vm.type_error(format!("WebAssembly.Memory.{name}: Receiver is not a WebAssembly.Memory"))),
@@ -601,8 +604,11 @@ fn to_buffer(vm: &mut Vm, this: Value, _: &[Value]) -> Res {
     } else {
         return Err(vm.type_error("WebAssembly.Memory.toResizableBuffer(): Memory must have a maximum"));
     };
+    if let Some((block, ..)) = vm.shared_block(Value::Obj(buffer)) {
+        vm.renew_shared(o, block, max);
+        return Ok(Value::Obj(this_memory(vm, this, "buffer")?.1));
+    }
     let data = match vm.memory_bytes(o) {
-        Some(b) if l.shared => b.clone(),
         Some(b) => std::mem::take(b),
         None => Vec::new(),
     };
@@ -632,6 +638,21 @@ fn new_memory(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     let o = descriptor(vm, arg(args, 0), NAME)?;
     let l = limits(vm, o, true, NAME)?;
     Ok(Value::Obj(vm.new_wasm_memory(l, NAME, Some(t))?))
+}
+/// The shared memory of a `WebAssembly.Memory`, and how many pages it may have.
+pub fn shared_memory(vm: &mut Vm, v: Value) -> Option<(Value, u64)> {
+    vm.memory_bytes(v.as_obj()?)?;
+    let Some(Entity::Memory(m)) = vm.entity(v.as_obj()?) else { return None };
+    m.limits.shared.then(|| (Value::Obj(m.buffer), m.limits.max.unwrap_or(MAX_PAGES)))
+}
+/// A `WebAssembly.Memory` over memory that is shared already.
+pub fn memory_over(vm: &mut Vm, buffer: Value, max: u64) -> Option<ObjId> {
+    let (block, ..) = vm.shared_block(buffer)?;
+    let limits = Limits { min: 0, max: Some(max), shared: true, wide: false };
+    let e = Entity::Memory(Memory { buffer: buffer.as_obj()?, limits });
+    let o = vm.new_entity(P::WasmMemory, e);
+    vm.renew_shared(o, block, None);
+    Some(o)
 }
 fn new_table(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     const NAME: &str = "WebAssembly.Table()";

@@ -125,7 +125,8 @@ fill(Document, {
     value = command === 'inserthtml' ? trustedText('TrustedHTML', value, 'Document execCommand') : `${value}`;
     return isPage(this) && editPart().command(command, value);
   },
-  hasStorageAccess() { return Promise.resolve(true); }, requestStorageAccess() { return Promise.resolve(); },
+  hasStorageAccess() { return Promise.resolve(!N.isAlone()); },
+  requestStorageAccess() { return N.isAlone() ? Promise.reject(error('NotAllowedError', 'requestStorageAccess: Refused to execute request in a credentialless frame.')) : Promise.resolve(); },
   startViewTransition(callbackOptions = {}) { if (!(this instanceof Document)) throw new TypeError('Illegal invocation'); return lazily(9).start(this, "Failed to execute 'startViewTransition' on 'Document'", callbackOptions); },
   get activeViewTransition() { return isPage(this) && N.anim('moves') ? lazily(9).active : null; },
   evaluate(expression, context, resolver, type = 0, result = null) { return evaluateXPath(`${expression}`, context ?? this, resolver, type); },
@@ -548,7 +549,7 @@ const hosts = new WeakMap();
 const ariaNames = Object.getOwnPropertyNames(Element.prototype).filter((n) => n.startsWith('aria'));
 for (const n of ['role', ...ariaNames]) {
   const m = new WeakMap();
-  Object.defineProperty(ElementInternals.prototype, n, { ...Object.getOwnPropertyDescriptor({ get [n]() { return m.get(this) ?? null; }, set [n](v) { m.set(this, v === null || v === undefined ? null : `${v}`); } }, n), enumerable: true, configurable: true });
+  Object.defineProperty(ElementInternals.prototype, n, { ...Object.getOwnPropertyDescriptor({ get [n]() { return m.get(this) ?? null; }, set [n](v) { v = v === null || v === undefined ? null : `${v}`; m.set(this, v); N.innate(hosts.get(this), n === 'role' ? n : 'aria-' + n.slice(4).toLowerCase(), v); } }, n), enumerable: true, configurable: true });
 }
 // Properties for the elements that ARIA attributes refer to.
 const frozenLists = new WeakMap();
@@ -573,7 +574,7 @@ for (const [n, attr, many] of [['ariaActiveDescendantElement', 'aria-activedesce
   const put = (proto, d) => Object.defineProperty(proto, n, { ...Object.getOwnPropertyDescriptor(d, n), enumerable: true, configurable: true });
   put(Element.prototype, { get [n]() { return show(this, N.ariaElements(this, attr, !many)); }, set [n](v) { N.setAriaElements(this, attr, take('Element', v)); } });
   const own = new WeakMap();
-  put(ElementInternals.prototype, { get [n]() { const e = hosts.get(this); return show(this, own.get(this)?.filter((x) => N.ariaScope(e, x)) ?? null); }, set [n](v) { own.set(this, take('ElementInternals', v)); } });
+  put(ElementInternals.prototype, { get [n]() { const e = hosts.get(this); return show(this, own.get(this)?.filter((x) => N.ariaScope(e, x)) ?? null); }, set [n](v) { v = take('ElementInternals', v); own.set(this, v); N.innateElements(hosts.get(this), attr, v ?? []); } });
 }
 expose('ElementInternals', ElementInternals);
 const formValues = new WeakMap();

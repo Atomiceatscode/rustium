@@ -156,6 +156,10 @@ pub(super) fn tick_until(vm: &mut Vm, end: Option<Instant>) {
     let begin = Instant::now();
     let budget = Duration::from_millis(12);
     enter(vm);
+    if vm.is_waiting() {
+        vm.settle_waits();
+        checkpoint(vm);
+    }
     super::vitals::timed(vm, script::advance);
     if core(vm).has_storage_news() {
         storage_news(vm);
@@ -649,6 +653,28 @@ fn fetch(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     core_.env.fetcher.send(Send { load: core_.load, kind: Load::Fetch(id), url, request, initiator: None });
     Ok(Value::Num(id as f64))
 }
+/// `errand(…, cors, credentials)`: like `fetch`, but it goes on when the page is
+/// gone, follows redirects, and asks other sites first if that is needed.
+fn errand(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+    let (url, mut request) = request_arg(vm, args)?;
+    let (cors, credentials) = (vm.truthy(arg(args, 10)), text(vm, args, 11)?);
+    if !may_fetch(vm, args, &url)? {
+        return Ok(Value::Bool(false));
+    }
+    let core_ = core(vm);
+    core_.js.next_id += 1;
+    let id = core_.js.next_id;
+    request.guard = core_.guard(Use::Connect, &url, &Asker::default());
+    let origin = if core_.origin.starts_with("null") { "null".into() } else { core_.origin.clone() };
+    let job = crate::errand::Errand { url, request, cors, include: credentials == "include", omit: credentials == "omit", origin };
+    let (client, deliver, load) = (core_.env.fetcher.client.clone(), core_.env.fetcher.deliver(), core_.load);
+    core_.js.fetches.insert(id, arg(args, 5));
+    std::thread::spawn(move || {
+        let r = job.run(&client).map(crate::fetcher::Payload::Response);
+        deliver(crate::fetcher::Reply { load, kind: Load::Fetch(id), result: r });
+    });
+    Ok(Value::Bool(true))
+}
 /// Like `fetch`, but waits for the answer and returns a list of what the
 /// callback would get.
 fn fetch_now(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
@@ -949,7 +975,7 @@ fn open_socket(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     core_.background += 1;
     // Nobody listens at this address.
     let url = if ok { url } else { Url::parse("ws://127.0.0.1:1").unwrap_or(url) };
-    let from = core_.origin_text().to_string();
+    let from = (core_.origin_text().to_string(), core_.around.clone());
     let s = core_.env.fetcher.connect(core_.load, id, url, protocols, from, one_by_one);
     core_.js.sockets.insert(id, (s, false));
     Ok(Value::Num(id as f64))
@@ -1355,7 +1381,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 return Err(dom_error(vm, "SecurityError", m));
             }
             let core = core(vm);
-            let s = core.env.fetcher.client.script_cookies(core.cookie_url());
+            let s = core.env.fetcher.client.script_cookies(core.cookie_url(), &core.around);
             string(vm, s)
         }),
         M::Fn("setCookie", 1, |vm, _, args| {
@@ -1365,7 +1391,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 return Err(dom_error(vm, "SecurityError", m));
             }
             let core = core(vm);
-            core.env.fetcher.client.set_script_cookie(core.cookie_url(), &s);
+            core.env.fetcher.client.set_script_cookie(core.cookie_url(), &core.around, &s);
             Ok(Value::Undefined)
         }),
         // The stages of the page, the kind of navigation, when the page before
@@ -1504,6 +1530,17 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             Ok(Value::Num(js(vm).sockets.get(&id).map_or(0, |s| s.0.buffered()) as f64))
         }),
         M::Fn("fetchNow", 5, fetch_now),
+        M::Fn("errand", 12, errand),
+        // The origin that a request other than a `GET` to an address tells.
+        M::Fn("originTo", 2, |vm, _, args| {
+            let (to, policy) = (url_arg(vm, args, 0)?, arg(args, 1));
+            let policy = if policy.is_nullish() { None } else { rustium_net::ReferrerPolicy::parse(&vm.to_text(policy)?) };
+            let core = core(vm);
+            let from = core.initiator().unwrap_or_else(|| core.url.clone());
+            let hidden = policy.unwrap_or(core.referral()).hides_origin(&from, &to);
+            let origin = if hidden || core.origin.starts_with("null") { "null".into() } else { core.origin.clone() };
+            string(vm, origin)
+        }),
         M::Fn("abort", 1, |vm, _, args| {
             let id = vm.to_uint32(arg(args, 0))?;
             js(vm).fetches.remove(&id);
@@ -1562,6 +1599,29 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         }),
         M::Fn("kind", 1, kind),
         // Compiles a WebAssembly module: bytes, options, and who asks.
+        // Another object for the same shared memory.
+        M::Fn("sameMemory", 1, |vm, _, args| {
+            let Some((block, len, max, pinned)) = vm.shared_block(arg(args, 0)) else { return Ok(Value::Null) };
+            Ok(Value::Obj(vm.new_shared_buffer(block, len, max, pinned)))
+        }),
+        // The buffer and the limit of a shared memory of WebAssembly.
+        M::Fn("wasmShared", 1, |vm, _, args| {
+            let Some((b, max)) = rustium_js::wasm::shared_memory(vm, arg(args, 0)) else { return Ok(Value::Null) };
+            Ok(Value::Obj(vm.new_array(vec![b, Value::Num(max as f64)])))
+        }),
+        M::Fn("wasmMemory", 2, |vm, _, args| {
+            let max = vm.to_number(arg(args, 1))? as u64;
+            Ok(rustium_js::wasm::memory_over(vm, arg(args, 0), max).map_or(Value::Null, Value::Obj))
+        }),
+        // Classes cannot add private members to it.
+        M::Fn("seal", 1, |vm, _, args| {
+            if let Some(o) = arg(args, 0).as_obj() {
+                vm.heap[o].sealed = true;
+            }
+            Ok(Value::Undefined)
+        }),
+        M::Fn("isAlone", 0, |vm, _, _| Ok(Value::Bool(core(vm).is_alone()))),
+        M::Fn("isIsolated", 0, |vm, _, _| Ok(Value::Bool(core(vm).is_isolated()))),
         M::Fn("wasmCompile", 3, |vm, _, args| {
             let bytes = vm.view_bytes(arg(args, 0)).unwrap_or_default();
             let what = text(vm, args, 2)?;

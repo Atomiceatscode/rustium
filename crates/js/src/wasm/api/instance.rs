@@ -1,16 +1,24 @@
 //! Instances, and the functions of `WebAssembly` that make them.
 
+use crate::shared::Block;
 use super::super::exec::init_table;
 use super::*;
 
 impl Vm {
     pub(super) fn new_wasm_memory(&mut self, l: Limits, what: &str, target: Option<ObjId>) -> Res<ObjId> {
-        let Some(bytes) = zeroed((l.min * PAGE) as usize) else {
+        let size = (l.min * PAGE) as usize;
+        let b = if l.shared {
+            let most = (l.max.unwrap_or(MAX_PAGES).min(MAX_PAGES) * PAGE) as usize;
+            Block::new(size, most).map(|b| Buffer::shared(b, size, None))
+        } else {
+            zeroed(size).map(|b| Buffer::new(b, None))
+        };
+        let Some(mut b) = b else {
             return Err(error(self, P::RangeError, what, "could not allocate memory"));
         };
-        self.heap.allocated += bytes.len();
+        b.pinned = true;
+        self.heap.allocated += size;
         let p = self.p(if l.shared { P::SharedArrayBuffer } else { P::ArrayBuffer });
-        let b = Buffer { data: Some(bytes), max: None, shared: l.shared, fixed: false, pinned: true };
         let buffer = self.new_with(Some(p), Kind::Buffer(Box::new(b)));
         if l.shared {
             self.prevent_extensions(buffer)?;

@@ -1149,16 +1149,19 @@ pub(crate) fn hear_cookies(id: u64, client: &rustium_net::Client, list: Vec<(Opt
         Mutex::new(tx)
     });
     let alive = Arc::new(());
-    let weak = Arc::downgrade(&alive);
+    let (weak, mut around) = (Arc::downgrade(&alive), Vec::new());
     if let Some(r) = state().registration(id) {
         r.cookies = Some(alive);
+        if let Some((_, top)) = r.origin.split_once('^') {
+            around = vec!["null".into(), top.to_string()];
+        }
     }
     // One change that several of them are about is one event.
     let last = Arc::new(Mutex::new(None));
     for (wanted, url) in list {
         let (weak, last) = (weak.clone(), last.clone());
         let news = NEWS.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        client.watch_cookies(url, Box::new(move |name, value| {
+        client.watch_cookies(url, &around, Box::new(move |name, value| {
             if weak.strong_count() == 0 {
                 return false;
             }
@@ -1521,10 +1524,12 @@ fn live(l: Life, rx: &Receiver<Reply>) {
         c.around = vec!["null".into(), top.to_string()];
     }
     (c.rules, c.rules.sandbox) = (Rules::of(&l.code), None);
+    c.rules.isolated = c.rules.embed != rustium_net::Embed::Any;
     c.js.scripts.finish();
     c.worker = Some(Box::new(Side::service(l.id, l.kill.clone(), l.owner.clone())));
     let mut vm = Box::new(Vm::new());
     vm.set_stack_size(worker::STACK - (8 << 20));
+    vm.can_block = false;
     vm.host = Some(Box::new(c));
     js::install(&mut vm);
     let vm = &mut *vm;

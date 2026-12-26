@@ -218,7 +218,7 @@ impl Fetcher {
     }
 
     /// Opens a WebSocket, whose events come as replies.
-    pub fn connect(&self, load: LoadId, id: u32, url: Url, protocols: Vec<String>, origin: String, one_by_one: bool) -> Socket {
+    pub fn connect(&self, load: LoadId, id: u32, url: Url, protocols: Vec<String>, origin: (String, Vec<String>), one_by_one: bool) -> Socket {
         let deliver = self.deliver.clone();
         Socket::open(self.client.clone(), url, protocols, origin, one_by_one, move |e| {
             deliver(Reply { load, kind: Kind::Socket(id), result: Ok(Payload::Socket(e)) });
@@ -242,15 +242,9 @@ impl Fetcher {
         }
         // What changes something tells where it comes from.
         if job.request.navigation && job.request.method == "POST" && !job.request.headers.iter().any(|h| h.0.eq_ignore_ascii_case("origin")) {
-            use rustium_net::ReferrerPolicy::*;
             let r = &job.request;
             let from = r.initiator.as_ref().or(r.referrer.as_ref());
-            let hidden = match r.policy {
-                NoReferrer => true,
-                NoReferrerWhenDowngrade | StrictOrigin | StrictOriginWhenCrossOrigin => from.is_some_and(|f| f.scheme == "https") && job.url.scheme != "https",
-                SameOrigin => from.is_some_and(|f| f.origin() != job.url.origin()),
-                _ => false,
-            };
+            let hidden = from.is_none_or(|f| r.policy.hides_origin(f, &job.url));
             let origin = from.filter(|_| !hidden).map_or("null".into(), |f| f.origin());
             job.request.headers.push(("Origin".into(), origin));
         }

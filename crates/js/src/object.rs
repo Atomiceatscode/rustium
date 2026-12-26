@@ -1013,7 +1013,7 @@ impl Vm {
         if twice {
             return Err(self.type_error(format!("Cannot initialize {n} twice on the same object")));
         }
-        if !self.heap[o].extensible {
+        if !self.heap[o].extensible || self.heap[o].sealed || self.heap[o].locked && matches!(self.heap[o].kind, Kind::Host(_)) {
             return Err(self.type_error(format!("Cannot define property {n}, object is not extensible")));
         }
         let (v, attrs) = match kind {

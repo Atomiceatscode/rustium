@@ -962,6 +962,28 @@ const NATIVES: &[M] = &[
         let list = wrap_all(vm, &list);
         Ok(Value::Obj(vm.new_array(list)))
     }),
+    // What an element is and has unless its attributes say otherwise.
+    M::Fn("innate", 2, |vm, _, args| {
+        let n = node_arg(vm, args, 0)?;
+        let name = text(vm, args, 1)?;
+        if arg(args, 2).is_nullish() {
+            core(vm).innate.remove(&(n, name));
+        } else {
+            let v = text(vm, args, 2)?;
+            core(vm).innate.insert((n, name), v);
+        }
+        Ok(Value::Undefined)
+    }),
+    M::Fn("innateElements", 2, |vm, _, args| {
+        let n = node_arg(vm, args, 0)?;
+        let name = text(vm, args, 1)?;
+        let mut list = Vec::new();
+        for v in vm.array_like(arg(args, 2))? {
+            list.push(node(vm, v)?);
+        }
+        core(vm).references.insert((n, format!("innate {name}")), list);
+        Ok(Value::Undefined)
+    }),
     M::Fn("setAriaElements", 3, |vm, _, args| {
         let n = node_arg(vm, args, 0)?;
         let name = text(vm, args, 1)?;

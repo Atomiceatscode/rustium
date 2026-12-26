@@ -1053,12 +1053,15 @@ impl Stylist {
             if doc.has_shadow && doc.is_html(n, "button") && doc.parent(n).is_some_and(|p| doc.looks(p, BASE_SELECT) && doc.picker_button(p) == Some(n)) {
                 Rc::make_mut(&mut style).set_inert(true);
             }
+            if style.is_inert() && doc.attr(n, "inert").is_some() && !doc.element(n).is_some_and(|e| e.ns == rustium_dom::Namespace::Html) {
+                Rc::make_mut(&mut style).set_inert(parent.as_ref().is_some_and(|p| p.is_inert()));
+            }
             if !doc.top_layer.is_empty() {
                 // A modal dialog keeps everything else from being used.
-                let modal = doc.top_layer.iter().rfind(|&&m| doc.element(m).is_some_and(|e| e.state.layer == 2));
+                let modal = doc.top_layer.iter().rfind(|&&m| doc.element(m).is_some_and(|e| e.state.layer >= 2));
                 let layer = doc.element(n).map_or(0, |e| e.state.layer);
-                if modal.is_some() && (parent.is_none() || layer == 2) {
-                    Rc::make_mut(&mut style).set_inert(modal != Some(&n));
+                if modal.is_some() && (parent.is_none() || layer >= 2) {
+                    Rc::make_mut(&mut style).set_inert(modal != Some(&n) || doc.attr(n, "inert").is_some());
                 }
                 if layer != 0 {
                     Rc::make_mut(&mut style).set_raw("overlay", Some([Token::Ident("auto".into())].into()));
@@ -2064,6 +2067,7 @@ fn adjust(s: &mut ComputedStyle, parent: &ComputedStyle, is_root: bool) {
         } else if s.legacy_box_vertical {
             s.flex_direction = FlexDirection::Column;
         }
+        old_box(s);
     }
     if !(s.legacy_box && s.legacy_box_vertical) {
         s.line_clamp = None;
@@ -2076,6 +2080,32 @@ fn adjust(s: &mut ComputedStyle, parent: &ComputedStyle, is_root: bool) {
                 _ => {}
             }
         }
+    }
+}
+
+/// What the first draft of flexbox calls its alignment.
+fn old_box(s: &mut ComputedStyle) {
+    let word = |s: &ComputedStyle, name: &str| match s.raw(name).map(|v| &**v) {
+        Some([Token::Ident(k)]) => k.to_ascii_lowercase(),
+        _ => String::new(),
+    };
+    let to = |w: &str| match w {
+        "start" => Some(Align::FlexStart),
+        "end" => Some(Align::FlexEnd),
+        "center" => Some(Align::Center),
+        "justify" => Some(Align::SpaceBetween),
+        "baseline" => Some(Align::Baseline),
+        "stretch" => Some(Align::Stretch),
+        _ => None,
+    };
+    if let Some(a) = to(&word(s, "-webkit-box-align")) {
+        s.align_items = Alignment::new(a);
+    }
+    if let Some(a) = to(&word(s, "-webkit-box-pack")) {
+        s.justify_content = Alignment::new(a);
+    }
+    if word(s, "-webkit-box-direction") == "reverse" {
+        s.flex_direction = if s.legacy_box_vertical { FlexDirection::ColumnReverse } else { FlexDirection::RowReverse };
     }
 }
 

@@ -3,6 +3,8 @@
 //! Registers are 64 bits wide. A function's frame starts with its parameters,
 //! which its caller has put there, and that is where the results go.
 
+use crate::shared;
+use std::time::{Duration, Instant};
 use super::compile::more::*;
 use super::compile::Code;
 use super::ops::*;
@@ -451,6 +453,15 @@ impl Vm {
                         };
                     }
                     // The place in memory for so many bytes.
+                    // Whether another thread has made the memory long enough.
+                    macro_rules! grown {
+                        ($end:expr) => {{
+                            if matches!(&inst.module.memories[..], [m] if m.shared) {
+                                memory!(0);
+                            }
+                            $end <= size
+                        }};
+                    }
                     macro_rules! at {
                         ($n:expr) => {
                             at!($n, i.imm)
@@ -460,6 +471,7 @@ impl Vm {
                             let a = r!(i.b).checked_add($offset).and_then(|a| Some((a, a.checked_add($n)?)));
                             match a {
                                 Some((a, end)) if end <= size => unsafe { mem.add(a as usize) },
+                                Some((a, end)) if grown!(end) => unsafe { mem.add(a as usize) },
                                 _ => trap!("memory access out of bounds"),
                             }
                         }};
@@ -1258,7 +1270,7 @@ impl Vm {
                         Op::AtomicAddress => {
                             let n = 1u64 << i.c;
                             let p = r!(i.b).checked_add(i.imm);
-                            let Some(a) = p.filter(|a| a.checked_add(n).is_some_and(|e| e <= size)) else {
+                            let Some(a) = p.filter(|a| a.checked_add(n).is_some_and(|e| e <= size || grown!(e))) else {
                                 trap!("memory access out of bounds")
                             };
                             if a % n != 0 {
@@ -1270,9 +1282,10 @@ impl Vm {
                             let sub = i.imm as u16 as usize - 0x10;
                             let n = [4, 8, 1, 2, 1, 2, 4][sub % 7];
                             let p = at!(n as u64, 0);
-                            let old = unsafe { read(p, n) };
                             let x = r!(i.c);
-                            let new = match sub / 7 {
+                            // SAFETY: `at` has checked it, and `AtomicAddress`
+                            // that it is a multiple of the size.
+                            let old = unsafe { shared::update(p, n, |old| match sub / 7 {
                                 0 => None,
                                 1 => Some(x),
                                 2 => Some(old.wrapping_add(x)),
@@ -1282,32 +1295,33 @@ impl Vm {
                                 6 => Some(old ^ x),
                                 7 => Some(x),
                                 _ => Some(r!(i.imm >> 16)).filter(|_| x == old),
-                            };
-                            if let Some(v) = new {
-                                unsafe { write(p, n, v) };
-                            }
+                            }) };
                             if sub / 7 != 1 {
                                 w!(i.a, old);
                             }
                         }
-                        // Nothing else runs that could wait or be waited for.
                         Op::Notify => {
-                            at!(4, 0);
-                            w!(i.a, 0);
+                            let p = at!(4, 0);
+                            let shared = inst.module.memories.first().is_some_and(|m| m.shared);
+                            w!(i.a, if shared { shared::notify(p, r!(i.c) as u32 as usize) as u64 } else { 0 });
                         }
                         Op::Wait => {
                             let n = if i.imm as u16 == 1 { 4 } else { 8 };
                             let p = at!(n as u64, 0);
                             let timeout = r!(i.imm >> 16) as i64;
+                            let want = r!(i.c);
                             let shared = inst.module.memories.first().is_some_and(|m| m.shared);
-                            if !shared || timeout < 0 {
+                            if !shared || !self.can_block {
                                 trap!("Atomics.wait cannot be called in this context");
                             }
-                            if unsafe { read(p, n) } != r!(i.c) {
-                                w!(i.a, 1);
-                            } else {
-                                std::thread::sleep(std::time::Duration::from_nanos(timeout as u64));
-                                w!(i.a, 2);
+                            let until = u64::try_from(timeout).ok().and_then(|t| Instant::now().checked_add(Duration::from_nanos(t)));
+                            // SAFETY: as above.
+                            match shared::wait(p, None, || unsafe { shared::load(p, n) } == want) {
+                                None => w!(i.a, 1),
+                                Some(waiter) => match self.sleep(&waiter, until) {
+                                    Some(woken) => w!(i.a, if woken { 0 } else { 2 }),
+                                    None => break 'run Event::Stop(Stop::Trap(Value::Empty)),
+                                },
                             }
                         }
                     }

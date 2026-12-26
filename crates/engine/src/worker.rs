@@ -200,6 +200,7 @@ fn load(s: &Start, id: LoadId, ready: Option<Result<Response, String>>) -> Resul
     if !s.shared && s.place.embed != Embed::Any && rules.embed == Embed::Any {
         return Err("it does not say what it lets in".into());
     }
+    rules.isolated = if s.shared { rules.embed != Embed::Any } else { s.rules.isolated };
     rules.insecure = s.rules.insecure;
     rules.cluster = s.rules.cluster.clone();
     rules.upgrade = s.place.upgrade;
@@ -241,6 +242,8 @@ fn run(s: Start, kill: Arc<AtomicBool>, ready: Option<Result<Response, String>>,
     c.seat = crate::service::arrive(&c, if s.shared { "sharedworker" } else { "worker" }, "none", Some(s.owner.0.load), None);
     let mut vm = Box::new(Vm::new());
     vm.set_stack_size(STACK - (8 << 20));
+    let deliver = tx.clone();
+    vm.wake = Some(Arc::new(move || drop(deliver.send(crate::fetcher::Reply { load: loadid, kind: Kind::Wake, result: Err(String::new()) }))));
     vm.host = Some(Box::new(c));
     js::install(&mut vm);
     let vm = &mut *vm;

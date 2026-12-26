@@ -2,7 +2,7 @@
 
 // Values travel between worlds as flat lists of primitives and buffers, which
 // `pack` makes and `unpack` reads. Every value starts with what it is.
-const [PLAIN, AGAIN, BOX, DATE, REGEXP, BUFFER, VIEW, MAP, SET, ERROR, DOM_ERROR, ARRAY, OBJECT, HOSTED] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+const [PLAIN, AGAIN, BOX, DATE, REGEXP, BUFFER, VIEW, MAP, SET, ERROR, DOM_ERROR, ARRAY, OBJECT, HOSTED, SHARED] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
 /** Classes of the platform that can be copied, and those that can be moved. */
 const { copied, movable } = HOME;
 /** A class whose part has not run yet. */
@@ -46,7 +46,7 @@ function pack(value, transfer = [], how = "'structuredClone' on 'Window'") {
       const c = copied.find((c) => c.is(v)) ?? homeOf(v).copied.find((c) => c.is(v));
       if (c) {
         // Modules are for those who are there, not for later.
-        if (/^(WebAssembly\.Module|VideoFrame|AudioData|Encoded(Audio|Video)Chunk|RTCEncoded(Audio|Video)Frame)$/.test(c.name) && !/structuredClone|postMessage/.test(how)) throw refuse(`${/^([AE]|RTC)/.test(c.name) ? 'An' : 'A'} ${c.name} can not be serialized for storage.`);
+        if (/^(WebAssembly\.(Module|Memory)|VideoFrame|AudioData|Encoded(Audio|Video)Chunk|RTCEncoded(Audio|Video)Frame)$/.test(c.name) && !/structuredClone|postMessage/.test(how)) throw refuse(`${/^([AE]|RTC)/.test(c.name) ? 'An' : 'A'} ${c.name} can not be serialized for storage.`);
         seen.set(v, seen.size); out.push(HOSTED, c.name); c.write(v, put); return; }
       if (kind === 'platform' || kind === 'object' && isPlatform(v)) {
         const m = movable.find((m) => m.is(v)) ?? homeOf(v).movable.find((m) => m.is(v));
@@ -59,7 +59,11 @@ function pack(value, transfer = [], how = "'structuredClone' on 'Window'") {
       case 'date': out.push(DATE, N.unbox(v)); return;
       case 'regexp': out.push(REGEXP, v.source, v.flags); return;
       case 'buffer':
-        if (isShared(v)) throw cloneError('A SharedArrayBuffer');
+        if (isShared(v)) {
+          if (!N.isIsolated()) throw refuse('SharedArrayBuffer transfer requires self.crossOriginIsolated.');
+          if (!/structuredClone|postMessage/.test(how)) throw refuse('A SharedArrayBuffer can not be stored.');
+          out.push(SHARED, agents(), v); return;
+        }
         if (v.detached) throw refuse('An ArrayBuffer is detached and could not be cloned.');
         out.push(BUFFER, v, v.resizable ? v.maxByteLength : null);
         return;
@@ -113,6 +117,7 @@ function unpack(list, keep = false) {
       case DATE: return add(new T.Date(raw()));
       case REGEXP: return add(new T.RegExp(raw(), raw()));
       case BUFFER: { const b = raw(), max = raw(); return add(max !== null ? grown(b, max) : keep ? b.slice() : b); }
+      case SHARED: { const from = raw(), b = raw(); nearby(from, 'A SharedArrayBuffer'); return add(N.sameMemory(b)); }
       case VIEW: { const n = seen.push(null) - 1, name = raw(), b = get(), at = raw(), length = raw(); return seen[n] = new VIEWS[name](b, at, length ?? undefined); }
       case MAP: { const m = add(new T.Map()); for (let n = raw(); n--;) { const k = get(); m.set(k, get()); } return m; }
       case SET: { const s = add(new T.Set()); for (let n = raw(); n--;) s.add(get()); return s; }
@@ -165,6 +170,10 @@ const nearby = (from, what) => {
   // A key with 'keyed' in front is no address, so those are never of the same site.
   if (from !== here && ((a === from) !== (b === here) || !N.sameSite(a, b))) throw error('DataCloneError', `${what} can only be sent to the same agent cluster.`);
 };
+copies('WebAssembly.Memory', (v) => N.wasmShared(v) !== null, (m, put) => {
+  if (!N.isIsolated()) throw error('DataCloneError', 'SharedArrayBuffer transfer requires self.crossOriginIsolated.');
+  put.raw(agents()); for (const x of N.wasmShared(m)) put.raw(x);
+}, (get) => { nearby(get.raw(), 'A WebAssembly.Memory'); return N.wasmMemory(get.raw(), get.raw()); });
 copies('WebAssembly.Module', (v) => N.wasmBytes(v) !== null, (m, put) => { put.raw(agents()); put.raw(N.wasmBytes(m)); }, (get) => {
   const [from, bytes] = [get.raw(), get.raw()];
   nearby(from, 'A WebAssembly.Module');
@@ -1578,6 +1587,7 @@ class Location {
   constructor(key = 0) { secret(key); }
 }
 const location = new Location(SECRET);
+N.seal(location);
 {
   const go = (url, replace) => N.navigate(url, replace || N.readyState() !== 'complete' && N.activation() < 2);
   const set = (name) => function (v) { const p = N.setUrlPart(N.pageUrl(), name, v); if (p) go(p[HREF], false); };
@@ -1668,8 +1678,15 @@ class Navigator {
   get userActivation() { return ACTIVATION; }
   javaEnabled() { return false; }
   sendBeacon(url, data = null) {
-    const parts = resolve(url), b = toBody(data);
-    load({ initiator: 'beacon', parts, method: 'POST', headers: b.type ? [['content-type', b.type]] : [], body: b.bytes, mode: 'no-cors', credentials: 'include' }, () => {});
+    if (this !== navigator) throw new TypeError('Illegal invocation');
+    need(arguments, 1, 'sendBeacon', 'Navigator');
+    const how = "Failed to execute 'sendBeacon' on 'Navigator'", parts = N.url(usv(url), N.baseUrl());
+    if (!parts || !/^https?:$/.test(parts[PROTOCOL])) throw new TypeError(`${how}: ${parts ? 'Beacons are only supported over HTTP(S).' : 'The URL argument is ill-formed or unsupported.'}`);
+    const b = toBody(data), size = b.bytes?.length ?? 0;
+    if (b.stream) throw new TypeError(`${how}: sendBeacon cannot have a ReadableStream body.`);
+    if (keptBytes + size > 65536) return false;
+    const headers = b.type ? [['content-type', b.type]] : [];
+    errand({ initiator: 'beacon', parts, method: 'POST', headers, body: b.bytes, mode: headers.every(isSafe) ? 'no-cors' : 'cors', credentials: 'include' });
     return true;
   }
   vibrate() { return false; }
@@ -1876,7 +1893,8 @@ extend(global, {
   get customElements() { return customElements; },
   get crypto() { return crypto; },
   get isSecureContext() { return N.isSecure(); },
-  get crossOriginIsolated() { return false; },
+  get crossOriginIsolated() { return N.isIsolated(); },
+  get credentialless() { return N.isAlone(); },
   get originAgentCluster() { return origin() === 'null' || global.isSecureContext && N.isKeyed(); },
   get localStorage() { return N.storage(true); },
   get sessionStorage() { return N.storage(false); },
@@ -1906,8 +1924,10 @@ extend(global, {
   matchMedia(query) { windowOnly(this ?? win); need(arguments, 1, 'matchMedia', 'Window'); return new MediaQueryList(SECRET, `${query}`); },
   scroll(...a) { return scrollPage.call(this, ...a); }, scrollTo(...a) { return scrollPage.call(this, ...a); }, scrollBy(...a) { return scrollPageBy.call(this, ...a); },
   moveTo(x, y) { windowOnly(this ?? win); need(arguments, 2, 'moveTo', 'Window'); }, moveBy(x, y) { windowOnly(this ?? win); need(arguments, 2, 'moveBy', 'Window'); }, resizeTo(width, height) { windowOnly(this ?? win); need(arguments, 2, 'resizeTo', 'Window'); resizeFloat('resizeTo', width | 0, height | 0); }, resizeBy(x, y) { windowOnly(this ?? win); need(arguments, 2, 'resizeBy', 'Window'); const v = N.viewport(); resizeFloat('resizeBy', Math.round(v[0]) + (x | 0), Math.round(v[1]) + (y | 0)); }, captureEvents() {}, releaseEvents() {},
-  find() { return false; },
-  getMatchedCSSRules() { return null; },
+  find(string = '', caseSensitive = false, backwards = false, wrap = false, wholeWord = false) {
+    windowOnly(this ?? win);
+    return N.findText(`${string}`, !!caseSensitive, !!backwards, !!wrap, !!wholeWord);
+  },
 });
 // This runs in the window that sends a message, and the next one in the other.
 register('packMessage', (message, target = '/', transfer) => {

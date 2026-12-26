@@ -11,7 +11,7 @@ use rustium_js::bigint::BigInt;
 /// Whether an origin, or a part of its storage, can have anything saved.
 /// Those that are like no other never come again.
 pub(crate) fn is_kept(origin: &str) -> bool {
-    !origin.starts_with("null") && keep::is_on()
+    !origin.starts_with("null") && !origin.contains('!') && keep::is_on()
 }
 
 pub(crate) struct Log {
@@ -56,7 +56,8 @@ impl Log {
 impl Pack for Item {
     fn put(&self, out: &mut Vec<u8>) {
         match self {
-            Item::Undefined => out.push(0),
+            // Shared memory is never stored.
+            Item::Undefined | Item::Shared(_) => out.push(0),
             Item::Null => out.push(1),
             Item::Bool(b) => out.push(2 + *b as u8),
             Item::Num(n) => {

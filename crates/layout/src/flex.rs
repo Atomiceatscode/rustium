@@ -151,7 +151,10 @@ impl Layouter<'_> {
                 Some(w) => w,
                 None => self.own_intrinsic(id, &e).1,
             };
+            // The first draft lets everything shrink to nothing.
+            let small = container.legacy_box && s.min_width == Size::Auto;
             item.min = match self.width_of(id, &s.min_width, cw, avail, &e, &mut |this| this.auto_min_width(id, cw, &e)) {
+                _ if small => e.bp_h(),
                 Some(w) => w,
                 None => self.auto_min_width(id, cw, &e),
             };
@@ -187,6 +190,7 @@ impl Layouter<'_> {
             };
             item.min = match height_of(s, &s.min_height, ch, &e, None) {
                 Some(h) => h,
+                None if container.legacy_box && s.min_height == Size::Auto => bp,
                 None if matches!(&s.min_height, Size::Calc(c) if c.is_auto()) && s.is_scroll_container() => {
                     height_of(s, &s.min_height, ch, &e, Some(bp)).unwrap_or(bp)
                 }

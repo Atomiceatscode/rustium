@@ -30,6 +30,41 @@ struct Cookie {
     made: SystemTime,
     /// Counts up with each use.
     used: u64,
+    /// In what surroundings alone it exists, or nothing.
+    part: String,
+}
+
+/// The surroundings in which cookies are wanted.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Spot {
+    /// The name of the cookies which are only for this place.
+    part: String,
+    /// Some document around it is of another site.
+    cross: bool,
+}
+impl Spot {
+    /// For an address with the sites of the documents around it, the nearest
+    /// first, and that of the document that asks.
+    pub fn new(url: &Url, around: &[String], asker: Option<&Url>) -> Spot {
+        let (own, asker) = (site(url), asker.map(site));
+        let top = around.last().or(asker.as_ref()).unwrap_or(&own);
+        // Frames without credentials have a jar of their own.
+        let nonce = top.find('!');
+        let cross = around.iter().chain(&asker).any(|s| s.split('!').next() != Some(&own));
+        let part = match nonce {
+            Some(i) => top[i..].to_string(),
+            None if cross => format!("{top}^"),
+            None => top.clone(),
+        };
+        Spot { part, cross }
+    }
+    fn is_alone(&self) -> bool {
+        self.part.starts_with('!')
+    }
+    /// Whether cookies of a part are to be seen here.
+    fn has(&self, part: &str) -> bool {
+        part == self.part || part.is_empty() && !self.is_alone()
+    }
 }
 
 /// Where a request comes from, which decides about `SameSite` cookies.
@@ -51,13 +86,13 @@ pub type Watcher = Box<dyn Fn(&str, Option<&str>) -> bool + Send>;
 #[derive(Default)]
 pub struct Jar {
     cookies: Vec<Cookie>,
-    pub watchers: Vec<(Url, Watcher)>,
+    pub watchers: Vec<(Url, Spot, Watcher)>,
     clock: u64,
     /// Whether there is something new to save.
     pub changed: bool,
 }
 rustium_gate::names!(SameSite { None, Lax, Strict, Unset });
-rustium_gate::packs!(Cookie { name, value, domain, host_only, path, secure, hidden, same_site, expires, made, used });
+rustium_gate::packs!(Cookie { name, value, domain, host_only, path, secure, hidden, same_site, expires, made, used, part });
 
 const MAX_COOKIES: usize = 3000;
 const MAX_PER_DOMAIN: usize = 180;
@@ -157,7 +192,7 @@ impl Jar {
         self.changed = false;
         let now = SystemTime::now();
         let mut out = Vec::new();
-        for c in self.cookies.iter().filter(|c| c.expires.is_some_and(|e| e > now)) {
+        for c in self.cookies.iter().filter(|c| !c.part.starts_with('!') && c.expires.is_some_and(|e| e > now)) {
             rustium_gate::pack(c).put(&mut out);
         }
         out
@@ -176,18 +211,18 @@ impl Jar {
         self.cookies.clear();
     }
     /// Forgets those of all addresses of a site.
-    pub fn clear_site(&mut self, url: &Url) {
+    pub fn clear_site(&mut self, url: &Url, spot: &Spot) {
         let site = registrable(url);
         let of_site = |d: &str| d == site || d.strip_suffix(&site).is_some_and(|d| d.ends_with('.'));
-        self.cookies.retain(|c| !of_site(&c.domain));
+        self.cookies.retain(|c| !(of_site(&c.domain) && spot.has(&c.part)));
         self.changed = true;
     }
     /// Takes one `Set-Cookie` header, or what a script gives. Tells whether
     /// that was right.
-    pub fn store(&mut self, url: &Url, header: &str, from: From) -> bool {
-        self.store_at(url, header, from, SystemTime::now())
+    pub fn store(&mut self, url: &Url, spot: &Spot, header: &str, from: From) -> bool {
+        self.store_at(url, spot, header, from, SystemTime::now())
     }
-    fn store_at(&mut self, url: &Url, header: &str, from: From, now: SystemTime) -> bool {
+    fn store_at(&mut self, url: &Url, spot: &Spot, header: &str, from: From, now: SystemTime) -> bool {
         if header.contains(|c: char| c.is_ascii_control() && c != '\t') {
             return false;
         }
@@ -211,7 +246,9 @@ impl Jar {
             expires: None,
             made: now,
             used: self.clock,
+            part: if spot.is_alone() { spot.part.clone() } else { String::new() },
         };
+        let mut parted = false;
         let (mut max_age, mut domain, mut rooted) = (None, String::new(), false);
         for p in parts {
             let (k, v) = p.split_once('=').unwrap_or((p, ""));
@@ -228,6 +265,7 @@ impl Jar {
                 }
                 "secure" => c.secure = true,
                 "httponly" => c.hidden = true,
+                "partitioned" => parted = true,
                 "max-age" => {
                     let digits = v.strip_prefix('-').unwrap_or(v);
                     if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
@@ -265,8 +303,14 @@ impl Jar {
         if c.secure && !is_safe(url) || c.same_site == SameSite::None && !c.secure {
             return false;
         }
+        if parted {
+            if !c.secure {
+                return false;
+            }
+            c.part.clone_from(&spot.part);
+        }
         // Other sites cannot use a request to plant cookies.
-        if from == From::OtherSite && c.same_site != SameSite::None {
+        if (from == From::OtherSite || from == From::Script && spot.cross) && c.same_site != SameSite::None {
             return false;
         }
         // Name prefixes promise how a cookie was set. Without a name, a value
@@ -282,7 +326,7 @@ impl Jar {
             return false;
         }
         let script = from == From::Script;
-        let same = |o: &Cookie| o.name == c.name && o.domain == c.domain && o.host_only == c.host_only && o.path == c.path;
+        let same = |o: &Cookie| o.name == c.name && o.domain == c.domain && o.host_only == c.host_only && o.path == c.path && o.part == c.part;
         if script && (c.hidden || self.cookies.iter().any(|o| o.hidden && same(o))) {
             return false;
         }
@@ -303,8 +347,9 @@ impl Jar {
             gone || (&o.value, o.secure, o.same_site, o.expires) != (&c.value, c.secure, c.same_site, c.expires)
         });
         if changes && !c.hidden {
-            self.watchers.retain(|(u, w)| {
-                let near = if c.host_only { u.host_str() == c.domain } else { domain_matches(&u.host_str(), &c.domain) };
+            self.watchers.retain(|(u, s, w)| {
+                let near = s.has(&c.part) && (!s.cross || c.same_site == SameSite::None);
+                let near = near && (if c.host_only { u.host_str() == c.domain } else { domain_matches(&u.host_str(), &c.domain) });
                 !(near && path_matches(&u.pathname(), &c.path) && (!c.secure || is_safe(u))) || w(&news.0, news.1.as_deref())
             });
         }
@@ -320,9 +365,9 @@ impl Jar {
             }
             None if gone => {}
             None => {
-                let domain = c.domain.clone();
+                let (domain, part) = (c.domain.clone(), c.part.clone());
                 self.cookies.push(c);
-                self.make_room(|o| o.domain == domain, MAX_PER_DOMAIN);
+                self.make_room(|o| o.domain == domain && o.part == part, MAX_PER_DOMAIN);
                 self.make_room(|_| true, MAX_COOKIES);
             }
         }
@@ -343,18 +388,18 @@ impl Jar {
     }
 
     /// Names and values of what a script sees.
-    pub fn list(&mut self, url: &Url) -> Vec<(String, String)> {
-        self.select(url, From::Script, SystemTime::now()).into_iter().map(|c| (c.name.clone(), c.value.clone())).collect()
+    pub fn list(&mut self, url: &Url, spot: &Spot) -> Vec<(String, String)> {
+        self.select(url, spot, From::Script, SystemTime::now()).into_iter().map(|c| (c.name.clone(), c.value.clone())).collect()
     }
     /// The `Cookie` header for a request, or what a script sees.
-    pub fn header(&mut self, url: &Url, from: From) -> Option<String> {
-        self.header_at(url, from, SystemTime::now())
+    pub fn header(&mut self, url: &Url, spot: &Spot, from: From) -> Option<String> {
+        self.header_at(url, spot, from, SystemTime::now())
     }
-    fn select(&mut self, url: &Url, from: From, now: SystemTime) -> Vec<&Cookie> {
+    fn select(&mut self, url: &Url, spot: &Spot, from: From, now: SystemTime) -> Vec<&Cookie> {
         let (host, path, safe) = (url.host_str(), url.pathname(), is_safe(url));
         self.clock += 1;
         let allowed = |c: &Cookie| match from {
-            From::Script => !c.hidden,
+            From::Script => !c.hidden && (!spot.cross || c.same_site == SameSite::None),
             From::SameSite => true,
             From::OtherSite => c.same_site == SameSite::None,
             // Some sites log in with a form that comes back at once, so new
@@ -370,7 +415,7 @@ impl Jar {
         for c in &mut self.cookies {
             let here = if c.host_only { c.domain == host } else { domain_matches(&host, &c.domain) };
             let alive = c.expires.is_none_or(|e| e > now);
-            if here && alive && path_matches(&path, &c.path) && (safe || !c.secure) && allowed(c) {
+            if here && alive && path_matches(&path, &c.path) && (safe || !c.secure) && spot.has(&c.part) && allowed(c) {
                 c.used = self.clock;
                 list.push(&*c);
             }
@@ -379,8 +424,8 @@ impl Jar {
         list.sort_by_key(|c| std::cmp::Reverse(c.path.len()));
         list
     }
-    fn header_at(&mut self, url: &Url, from: From, now: SystemTime) -> Option<String> {
-        let list = self.select(url, from, now);
+    fn header_at(&mut self, url: &Url, spot: &Spot, from: From, now: SystemTime) -> Option<String> {
+        let list = self.select(url, spot, from, now);
         let pair = |c: &&Cookie| if c.name.is_empty() { c.value.clone() } else { format!("{}={}", c.name, c.value) };
         (!list.is_empty()).then(|| list.iter().map(pair).collect::<Vec<_>>().join("; "))
     }
@@ -445,11 +490,11 @@ mod tests {
     }
     fn jar(u: &str, all: &[&str]) -> Jar {
         let mut j = Jar::default();
-        all.iter().for_each(|c| { j.store(&url(u), c, From::SameSite); });
+        all.iter().for_each(|c| { j.store(&url(u), &Spot::default(), c, From::SameSite); });
         j
     }
     fn sent(j: &mut Jar, u: &str) -> String {
-        j.header(&url(u), From::SameSite).unwrap_or_default()
+        j.header(&url(u), &Spot::default(), From::SameSite).unwrap_or_default()
     }
 
     #[test]
@@ -507,15 +552,15 @@ mod tests {
     fn same_site_rules() {
         let mut j = jar("https://a.com/", &["n=1; SameSite=None; Secure", "bad=1; SameSite=None", "l=1; SameSite=Lax", "s=1; SameSite=strict", "u=1"]);
         let u = url("https://a.com/");
-        let mut h = |from| j.header(&u, from).unwrap();
+        let mut h = |from| j.header(&u, &Spot::default(), from).unwrap();
         assert_eq!(h(From::SameSite), "n=1; l=1; s=1; u=1");
         assert_eq!(h(From::Link(true)), "n=1; l=1; u=1");
         assert_eq!(h(From::Link(false)), "n=1; u=1");
         assert_eq!(h(From::OtherSite), "n=1");
-        assert_eq!(j.header_at(&u, From::Link(false), SystemTime::now() + Duration::from_secs(300)).unwrap(), "n=1");
+        assert_eq!(j.header_at(&u, &Spot::default(), From::Link(false), SystemTime::now() + Duration::from_secs(300)).unwrap(), "n=1");
         let mut j = Jar::default();
         for c in ["a=1", "b=1; SameSite=None; Secure"] {
-            j.store(&u, c, From::OtherSite);
+            j.store(&u, &Spot::default(), c, From::OtherSite);
         }
         assert_eq!(sent(&mut j, "https://a.com/"), "b=1");
         let same = |a, b| same_site(&url(a), &url(b));
@@ -530,13 +575,13 @@ mod tests {
             "f=1; Expires=Sun, 06 Nov 1994 08:49:37 GMT", "g=1; Expires=Sun, 06 Nov 1994 08:49:37 GMT; Max-Age=10"]);
         assert_eq!(sent(&mut j, "https://a.com/x/y"), "c=1; a=2; d=1; e=1; g=1");
         let far = SystemTime::now() + MAX_AGE + Duration::from_secs(5);
-        assert_eq!(j.header_at(&url("https://a.com/x/y"), From::SameSite, far).unwrap(), "c=1; a=2; d=1");
+        assert_eq!(j.header_at(&url("https://a.com/x/y"), &Spot::default(), From::SameSite, far).unwrap(), "c=1; a=2; d=1");
         // Neither a script nor an open connection gets past the marks.
         let mut j = jar("https://a.com/", &["h=1; HttpOnly", "s=1; Secure"]);
-        j.store(&url("https://a.com/"), "h=2", From::Script);
-        j.store(&url("http://a.com/"), "s=2", From::SameSite);
+        j.store(&url("https://a.com/"), &Spot::default(), "h=2", From::Script);
+        j.store(&url("http://a.com/"), &Spot::default(), "s=2", From::SameSite);
         assert_eq!(sent(&mut j, "https://a.com/"), "h=1; s=1");
-        assert_eq!(j.header(&url("https://a.com/"), From::Script).unwrap(), "s=1");
+        assert_eq!(j.header(&url("https://a.com/"), &Spot::default(), From::Script).unwrap(), "s=1");
     }
 
     #[test]
@@ -547,7 +592,7 @@ mod tests {
         let u = url("https://a.com/");
         let mut j = jar("https://a.com/", &["first=1; Secure"]);
         for i in 0..500 {
-            j.store(&u, &format!("c{i}=1"), From::SameSite);
+            j.store(&u, &Spot::default(), &format!("c{i}=1"), From::SameSite);
         }
         assert_eq!(j.cookies.len(), MAX_PER_DOMAIN);
         assert!(sent(&mut j, "https://a.com/").starts_with("first=1; c321=1; "));

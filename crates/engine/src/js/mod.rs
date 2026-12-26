@@ -157,6 +157,8 @@ pub(crate) struct Js {
     pub event: Value,
     pub depth: u32,
     pub selection: Option<ObjId>,
+    /// What `find` has come to.
+    pub found: Option<((NodeId, u32), (NodeId, u32))>,
     pub selection_backwards: bool,
     /// Private symbols for hidden properties of errors.
     pub name_key: Option<SymId>,

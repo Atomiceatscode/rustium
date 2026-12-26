@@ -63,7 +63,7 @@ function secret(key) {
 const register = N.register;
 const error = (name, message) => name === 'QuotaExceededError' ? new QuotaExceededError(message) : new DOMException(message, name);
 register('quotaError', (message) => new QuotaExceededError(message));
-delete global.SharedArrayBuffer; // Only for pages that keep others out.
+if (!N.isIsolated()) delete global.SharedArrayBuffer; // Only for pages that keep others out.
 const hide = (o, k, value) => Object.defineProperty(o, k, { value, writable: true, configurable: true, enumerable: false });
 
 /** Converts to a sequence, as Web IDL does. */

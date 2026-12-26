@@ -1312,7 +1312,7 @@ impl<'a> Renderer<'a> {
         let Mode::Probe(x, y, _) = self.mode else { return false };
         let on = s.text.pointer_events;
         let sees = s.text.visible || matches!(on, On::Painted | On::Fill | On::Stroke | On::All | On::BoundingBox);
-        on != On::None && sees && self.clip.contains(x, y)
+        on != On::None && !s.is_inert() && sees && self.clip.contains(x, y)
     }
 
     fn found(&mut self) {

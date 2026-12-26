@@ -410,6 +410,14 @@ const streamMarkup = (node, how, o, safe) => {
   };
   const inside = ['set', 'append', 'prepend'], around = ['before', 'after', 'replaceWith'];
   extend(Element.prototype, methods('Element', (x) => x instanceof Element, inside));
+  // Nobody listens to announcements yet.
+  for (const [name, C] of [['Element', Element], ['Document', Document]]) extend(C.prototype, { ariaNotify(announcement, options = undefined) {
+    if (!(this instanceof C)) throw new TypeError('Illegal invocation');
+    need(arguments, 1, 'ariaNotify', name); `${announcement}`;
+    if (options !== undefined && options !== null && typeof options !== 'object' && typeof options !== 'function') throw new TypeError(`Failed to execute 'ariaNotify' on '${name}': The provided value is not of type 'AriaNotificationOptions'.`);
+    const p = options?.priority;
+    if (p !== undefined && !['normal', 'high'].includes(`${p}`)) throw new TypeError(`Failed to execute 'ariaNotify' on '${name}': Failed to read the 'priority' property from 'AriaNotificationOptions': The provided value '${p}' is not a valid enum value of type AriaNotificationPriority.`);
+  } });
   extend(ShadowRoot.prototype, methods('ShadowRoot', (x) => x instanceof ShadowRoot, inside));
   for (const c of [Element, CharacterData]) extend(c.prototype, methods('Node', (x) => x instanceof c, around));
 }
