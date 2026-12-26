@@ -1,5 +1,6 @@
 //! Background loading: worker threads that fetch URLs and decode images.
 
+use rustium_media::avif;
 use rustium_net::{mime_essence, Client, Request, Response, Socket, SocketEvent};
 use rustium_paint::Bitmap;
 use rustium_url::Url;
@@ -353,6 +354,19 @@ type Decoded = (image::RgbaImage, Option<image::metadata::Orientation>, Vec<u8>,
 /// The pixels of a file, how they were turned, its notes, and its size before
 /// it was turned.
 fn decode_rgba(bytes: &[u8]) -> Option<Decoded> {
+    if avif::is(bytes) {
+        let (raw, turned) = if avif::stays(bytes) { avif::still(bytes).map(|s| (s.raw, s.turned))? } else { (avif::sequence(bytes)?.0.into_iter().next()?.0, 1) };
+        let (w, h) = raw.size;
+        let mut img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(w as u32, h as u32, raw.rgba((0, 0, w, h))?.into_flattened())?);
+        let o = image::metadata::Orientation::from_exif(turned)?;
+        img.apply_orientation(o);
+        return Some((img.into_rgba8(), Some(o), Vec::new(), (w as f32, h as f32)));
+    }
+    if is_jxl(bytes) {
+        let img = decode_jxl(bytes)?;
+        let size = (img.width() as f32, img.height() as f32);
+        return Some((img, None, Vec::new(), size));
+    }
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(16384);
@@ -367,6 +381,32 @@ fn decode_rgba(bytes: &[u8]) -> Option<Decoded> {
         img.apply_orientation(o);
     }
     Some((img.into_rgba8(), orientation, exif, size))
+}
+/// Whether it is a JPEG XL file, either plain or in boxes.
+fn is_jxl(b: &[u8]) -> bool {
+    b.starts_with(&[0xff, 0x0a]) || b.starts_with(b"\0\0\0\x0cJXL \r\n\x87\n")
+}
+fn decode_jxl(b: &[u8]) -> Option<image::RgbaImage> {
+    use jxl_oxide::{EnumColourEncoding, JxlImage, RenderingIntent};
+    let mut img = JxlImage::builder().read(std::io::Cursor::new(b)).ok()?;
+    if img.width() > 16384 || img.height() > 16384 {
+        return None;
+    }
+    img.request_color_encoding(EnumColourEncoding::srgb(RenderingIntent::Relative));
+    let all = img.render_frame(0).ok()?.image_all_channels();
+    let byte = |v: &f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let out = all.buf().chunks_exact(all.channels()).flat_map(|p| match p {
+        [g] => [byte(g), byte(g), byte(g), 255],
+        [g, a] => [byte(g), byte(g), byte(g), byte(a)],
+        [r, g, b] => [byte(r), byte(g), byte(b), 255],
+        [r, g, b, a, ..] => [byte(r), byte(g), byte(b), byte(a)],
+        [] => [0; 4],
+    });
+    image::RgbaImage::from_raw(all.width() as u32, all.height() as u32, out.collect())
+}
+/// Whether at least the beginning of a picture can be read: its size.
+pub(crate) fn image_head(bytes: &[u8]) -> Option<(u32, u32)> {
+    image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok()
 }
 /// The size in CSS pixels that the notes in a photo give it: both its
 /// resolution and its size must say so (HTML Standard, "density-corrected

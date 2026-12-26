@@ -6,6 +6,7 @@ pub(crate) mod capture;
 pub(crate) mod device;
 pub(crate) mod vitals;
 pub(crate) mod locks;
+pub(crate) mod codecs;
 mod collection;
 mod crypto;
 pub(crate) use crypto::plain as digest;
@@ -928,11 +929,21 @@ const PARTS: &[Part] = &[
             "BrowserCaptureMediaStreamTrack", "FontData", "CaptureController",
         ],
     },
+    Part {
+        source: include_str!("boot/codecs.js"),
+        url: "internal:codecs.js",
+        everywhere: true,
+        names: &["VideoFrame", "VideoColorSpace", "AudioData", "EncodedAudioChunk", "EncodedVideoChunk"],
+        secure: &[
+            "AudioDecoder", "VideoDecoder", "AudioEncoder", "VideoEncoder", "ImageDecoder", "ImageTrackList", "ImageTrack",
+            "MediaStreamTrackProcessor", "MediaStreamTrackGenerator",
+        ],
+    },
 ];
 /// Names in parts that workers do not have, or only some of them.
 const NOT_IN_WORKERS: &[&str] = &[
     "CookieChangeEvent", "FetchLaterResult", "HID", "HIDDevice", "HIDConnectionEvent", "HIDInputReportEvent", "CookieStoreManager", "PaymentManager",
-    "PeriodicSyncManager", "CookieStore",
+    "PeriodicSyncManager", "CookieStore", "MediaStreamTrackProcessor", "MediaStreamTrackGenerator",
 ];
 /// Those of them that service workers do have.
 const FOR_SERVICE: &[&str] = &["HID", "HIDDevice", "HIDConnectionEvent", "HIDInputReportEvent", "CookieStoreManager", "PaymentManager", "PeriodicSyncManager", "CookieStore"];
@@ -942,7 +953,7 @@ fn announce(vm: &mut Vm) {
     let global = vm.global;
     let (worker, secure) = (core(vm).worker.is_some(), core(vm).is_secure());
     let (dedicated, serves) = core(vm).worker.as_ref().map_or((false, false), |w| (!w.shared && w.service.is_none(), w.service.is_some()));
-    for (i, p) in PARTS.iter().enumerate().filter(|p| !worker || p.1.everywhere) {
+    for (i, p) in PARTS.iter().enumerate().filter(|p| !worker || p.1.everywhere && (dedicated || !p.1.url.ends_with("codecs.js"))) {
         for name in p.names.iter().chain(p.secure.iter().filter(|_| secure)) {
             if worker && NOT_IN_WORKERS.contains(name) && !(serves && FOR_SERVICE.contains(name)) {
                 continue;
@@ -1108,6 +1119,7 @@ pub(crate) fn install(vm: &mut Vm) {
     streams::natives(vm, natives);
     media::natives(vm, natives);
     capture::natives(vm, natives);
+    codecs::natives(vm, natives);
     locks::natives(vm, natives);
     device::natives(vm, natives);
     vitals::natives(vm, natives);

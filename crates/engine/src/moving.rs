@@ -7,6 +7,7 @@ use image::codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder};
 use image::{AnimationDecoder, Frames};
 use crate::page::Page;
 use rustium_css::Viewport;
+use rustium_media::avif;
 use rustium_net::Response;
 use rustium_paint::{Bitmap, Canvas, Drawing, Pictures, Resources};
 use std::io::Cursor;
@@ -26,6 +27,15 @@ fn frames<T: AsRef<[u8]> + 'static>(data: T) -> Option<(Frames<'static>, Option<
 where
     Cursor<T>: std::io::BufRead + std::io::Seek,
 {
+    if avif::moves(data.as_ref()) {
+        let (l, rounds) = avif::sequence(data.as_ref())?;
+        let one = |(raw, ms): (rustium_media::raw::Raw, f64)| {
+            let (w, h) = raw.size;
+            let img = image::RgbaImage::from_raw(w as u32, h as u32, raw.rgba((0, 0, w, h))?.into_flattened())?;
+            Some(Ok(image::Frame::from_parts(img, 0, 0, image::Delay::from_numer_denom_ms(ms.round() as u32, 1))))
+        };
+        return Some((Frames::new(Box::new(l.into_iter().map_while(one))), rounds));
+    }
     let start: [u8; 4] = data.as_ref().get(..4)?.try_into().ok()?;
     let has = |s: &[u8]| data.as_ref().windows(s.len()).any(|w| w == s);
     let says = start != *b"GIF8" || has(b"NETSCAPE2.0") || has(b"ANIMEXTS1.0");
@@ -60,6 +70,9 @@ pub(crate) fn is_moving(data: &[u8]) -> bool {
     let has = |s: &[u8]| data.windows(s.len()).any(|w| w == s);
     if is_drawing(data) {
         return has(b"<animate") || has(b"<set") || has(b":animate") || has(b"@keyframes") || has(b"@-webkit-keyframes");
+    }
+    if avif::moves(data) {
+        return true;
     }
     if !data.starts_with(b"GIF8") && !data.starts_with(b"RIFF") && !data.starts_with(b"\x89PNG") {
         return false;
@@ -122,6 +135,21 @@ pub(crate) fn add(res: &mut Resources, key: &str, r: Response) {
         Some(Box::new(pictures) as Pictures)
     };
     res.move_image(key, rounds, Box::new(start));
+}
+
+/// All pictures of an image that moves, with how many milliseconds each stays,
+/// and how often they are repeated, if not for ever.
+#[allow(clippy::type_complexity)]
+pub(crate) fn all(data: Vec<u8>) -> Option<(Vec<(Bitmap, f64)>, Option<u32>)> {
+    let (f, rounds) = frames(data)?;
+    let one = |f: image::Frame| {
+        let (n, d) = f.delay().numer_denom_ms();
+        let b = f.buffer();
+        let mut out = Bitmap::from_rgba(b.width(), b.height(), b);
+        out.exact = Some(rustium_paint::Exact::Pixels(b.as_chunks::<4>().0.to_vec().into()));
+        (out, n as f64 / d.max(1) as f64)
+    };
+    Some((f.map_while(Result::ok).map(one).collect(), rounds))
 }
 
 impl Core {

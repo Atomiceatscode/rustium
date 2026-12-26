@@ -5,14 +5,21 @@
 //! Vorbis, which it does not know. It is the output for the sound as well;
 //! see `system`.
 
+mod av1;
+pub mod avif;
 mod bits;
 mod buffer;
+pub mod codecs;
 pub mod desk;
 mod flac;
+mod flac_frame;
 mod mp4;
 mod mux;
 mod ogg;
+mod opus;
 mod player;
+pub mod raw;
+mod sps;
 mod plain;
 mod record;
 #[cfg(windows)]
@@ -31,6 +38,7 @@ mod whole;
 
 pub use buffer::{Buffer, Ranges};
 pub use mux::Container;
+pub(crate) use player::Decoded;
 pub use player::{Frame, Player};
 pub use record::{encodes, News, Plan, Planes, Recorder};
 pub use system::{ask, devices, enter, screen, Camera, Microphone, Speaker};

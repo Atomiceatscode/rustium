@@ -2,6 +2,7 @@
 //! WASAPI. All calls into the system are in this file.
 
 use crate::player::Decoded;
+use crate::raw::{Codes, Layout, Raw, Weights};
 use crate::{Codec, Packet, Shape, Track};
 use rustium_paint::Bitmap;
 use std::collections::{HashMap, VecDeque};
@@ -96,7 +97,7 @@ pub fn decodes(c: Codec) -> bool {
             !find(c).is_empty()
         };
         // The thread of the page may have joined COM in another way.
-        matches!(c, Codec::Pcm(..) | Codec::Vorbis) || std::thread::spawn(look).join().unwrap_or(false)
+        matches!(c, Codec::Pcm(..) | Codec::Vorbis | Codec::Av1) || std::thread::spawn(look).join().unwrap_or(false)
     })
 }
 
@@ -105,8 +106,27 @@ enum Inner {
     Samples(Track),
     Vorbis(Box<crate::vorbis::Decoder>),
     Transform(Transform),
+    Av1(crate::av1::Decoder),
 }
 impl Decoder {
+    /// One that is not of the system, for the codecs that have one.
+    pub fn own(t: &Track, quick: bool) -> Option<Decoder> {
+        (t.codec == Codec::Av1).then(|| crate::av1::Decoder::new(t, quick).map(|d| Decoder(Inner::Av1(d))))?
+    }
+    /// One whose pictures come as they are, and at once if `quick`.
+    pub fn raw(t: &Track, quick: bool) -> Option<Decoder> {
+        let own = Decoder::own(t, true).or_else(|| {
+            let made = find(t.codec).iter().filter(|_| is_video(t.codec)).find_map(|a| Transform::new(a, t, quick).ok());
+            made.map(|t| Decoder(Inner::Transform(t)))
+        });
+        let mut d = own.or_else(|| Decoder::new(t))?;
+        match &mut d.0 {
+            Inner::Av1(d) => d.raw = true,
+            Inner::Transform(t) => t.raw = true,
+            _ => {}
+        }
+        Some(d)
+    }
     pub fn new(t: &Track) -> Option<Decoder> {
         if let Codec::Pcm(..) = t.codec {
             return Some(Decoder(Inner::Samples(t.clone())));
@@ -114,19 +134,42 @@ impl Decoder {
         if t.codec == Codec::Vorbis {
             return crate::vorbis::Decoder::new(t).map(|d| Decoder(Inner::Vorbis(Box::new(d))));
         }
-        let made = find(t.codec).iter().find_map(|a| Transform::new(a, t).ok());
-        made.map(|t| Decoder(Inner::Transform(t)))
+        if t.codec == Codec::Av1 {
+            // That of the system takes only 8 bits with a quarter of the
+            // colours, and keeps small ones to itself.
+            let plain = t.config.get(2).is_none_or(|b| b & 0x6c == 0x0c);
+            if !plain || matches!(t.shape, Shape::Video { width, height } if width * height <= 640 * 480) {
+                return Decoder::own(t, false);
+            }
+        }
+        let made = find(t.codec).iter().find_map(|a| Transform::new(a, t, false).ok());
+        made.map(|t| Decoder(Inner::Transform(t))).or_else(|| Decoder::own(t, false))
     }
     pub fn push(&mut self, p: &Packet, out: &mut Vec<Decoded>) {
         match &mut self.0 {
             Inner::Samples(t) => out.extend(crate::plain::decode(t, p)),
             Inner::Vorbis(d) => out.extend(d.push(p)),
+            Inner::Av1(d) => drop(d.push(p, out)),
             // A bad packet is left out; the next key frame helps.
             Inner::Transform(t) => drop(t.push(p, out)),
         }
     }
+    /// The same as `push`, but says whether that worked.
+    pub fn try_push(&mut self, p: &Packet, out: &mut Vec<Decoded>) -> bool {
+        match &mut self.0 {
+            Inner::Transform(t) => t.push(p, out).is_ok(),
+            Inner::Av1(d) => d.push(p, out),
+            _ => {
+                self.push(p, out);
+                true
+            }
+        }
+    }
     pub fn drain(&mut self) -> Vec<Decoded> {
         let mut out = Vec::new();
+        if let Inner::Av1(d) = &mut self.0 {
+            return d.drain();
+        }
         if let Inner::Transform(t) = &mut self.0 {
             // SAFETY: a message without a parameter.
             let _ = unsafe { t.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) };
@@ -138,6 +181,9 @@ impl Decoder {
         if let Inner::Vorbis(d) = &mut self.0 {
             d.flush();
         }
+        if let Inner::Av1(d) = &mut self.0 {
+            d.flush();
+        }
         if let Inner::Transform(t) = &mut self.0 {
             // SAFETY: a message without a parameter.
             let _ = unsafe { t.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) };
@@ -147,10 +193,15 @@ impl Decoder {
 
 struct Transform {
     mft: IMFTransform,
+    codec: Codec,
     video: bool,
     /// For H.264 and H.265: how many bytes tell the length of a unit, and
     /// the parameter sets that go before key frames.
     units: Option<(usize, Vec<u8>)>,
+    /// Whether pictures stay as they come.
+    raw: bool,
+    /// Whether each picture has to come out at once.
+    quick: bool,
     output: Output,
 }
 #[derive(Clone, Copy, Default)]
@@ -161,17 +212,27 @@ struct Output {
     stride: usize,
     crop: (usize, usize, usize, usize),
     matrix: Matrix,
+    weights: (Option<Weights>, bool),
     rate: u32,
     channels: u16,
     float: bool,
 }
 
 impl Transform {
-    fn new(a: &IMFActivate, t: &Track) -> Result<Transform> {
+    fn new(a: &IMFActivate, t: &Track, quick: bool) -> Result<Transform> {
         // SAFETY: plain calls on objects that live long enough.
         unsafe {
             let mft: IMFTransform = a.ActivateObject()?;
             let video = is_video(t.codec);
+            if quick && video {
+                // It only listens to this before it knows what comes.
+                if let Ok(a) = mft.GetAttributes() {
+                    let _ = a.SetUINT32(&MF_LOW_LATENCY, 1);
+                }
+                if let Ok(c) = windows::core::Interface::cast::<ICodecAPI>(&mft) {
+                    let _ = c.SetValue(&CODECAPI_AVLowLatencyMode, &1u32.into());
+                }
+            }
             let input = MFCreateMediaType()?;
             input.SetGUID(&MF_MT_MAJOR_TYPE, if video { &MFMediaType_Video } else { &MFMediaType_Audio })?;
             input.SetGUID(&MF_MT_SUBTYPE, &subtype(t.codec).unwrap_or_default())?;
@@ -204,7 +265,7 @@ impl Transform {
                 Codec::H265 => hevc_units(&t.config),
                 _ => None,
             };
-            let mut out = Transform { mft, video, units, output: Output::default() };
+            let mut out = Transform { mft, codec: t.codec, video, units, raw: false, quick, output: Output::default() };
             out.choose_output()?;
             let _ = out.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
             let _ = out.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
@@ -242,7 +303,14 @@ impl Transform {
 
     fn push(&mut self, p: &Packet, out: &mut Vec<Decoded>) -> Result<()> {
         let sample = match &self.units {
-            Some((n, sets)) => sample(&start_codes(&p.data, *n, if p.key { sets } else { &[] }), p.pts, p.duration, p.key)?,
+            Some((n, sets)) => {
+                let mut b = start_codes(&p.data, *n, if p.key { sets } else { &[] });
+                if self.quick {
+                    b.extend_from_slice(self.end());
+                }
+                sample(&b, p.pts, p.duration, p.key)?
+            }
+            None if self.quick && !self.end().is_empty() => sample(&[&p.data, self.end()].concat(), p.pts, p.duration, p.key)?,
             None => sample(&p.data, p.pts, p.duration, p.key)?,
         };
         for _ in 0..3 {
@@ -256,6 +324,15 @@ impl Transform {
             }
         }
         self.pull(out)
+    }
+
+    /// What says that a picture is over, for which the decoder would wait
+    /// until the next one comes.
+    fn end(&self) -> &'static [u8] {
+        match self.codec {
+            Codec::H264 => &[0, 0, 0, 1, 9, 0xf0],
+            _ => &[],
+        }
     }
 
     /// Takes everything that is ready.
@@ -280,7 +357,9 @@ impl Transform {
             buffer.Lock(&mut p, None, Some(&mut n))?;
             let bytes = if p.is_null() { &[][..] } else { std::slice::from_raw_parts(p, n as usize) };
             let o = &self.output;
-            let r = if self.video {
+            let r = if self.raw && self.video {
+                tight(bytes, o).map(|raw| Decoded::Raw { pts, raw })
+            } else if self.video {
                 picture(bytes, o).map(|bitmap| Decoded::Video { pts, duration, bitmap })
             } else {
                 let samples: Vec<f32> = match o.float {
@@ -314,6 +393,12 @@ impl Output {
                     o.crop = (x, y, w, h);
                 }
             }
+            let weights = match t.GetUINT32(&MF_MT_YUV_MATRIX).map(|m| MFVideoTransferMatrix(m as i32)) {
+                Ok(m) if m == MFVideoTransferMatrix_BT709 => Some(Weights::Bt709),
+                Ok(m) if m == MFVideoTransferMatrix_BT601 => Some(Weights::Bt601),
+                Ok(m) if m.0 == 4 || m.0 == 5 => Some(Weights::Bt2020),
+                _ => None,
+            };
             let hd = match t.GetUINT32(&MF_MT_YUV_MATRIX).map(|m| MFVideoTransferMatrix(m as i32)) {
                 Ok(m) if m == MFVideoTransferMatrix_BT709 => true,
                 Ok(m) if m == MFVideoTransferMatrix_BT601 => false,
@@ -321,6 +406,7 @@ impl Output {
             };
             let full = t.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).is_ok_and(|r| r == MFNominalRange_0_255.0 as u32);
             o.matrix = Matrix::new(hd, full);
+            o.weights = (weights, full);
             Ok(())
         }
     }
@@ -455,6 +541,23 @@ impl Matrix {
             bu: fix(2.0 * (1.0 - kb) * c),
         }
     }
+}
+
+/// The part of a picture in NV12 that is to be shown, without gaps.
+fn tight(b: &[u8], o: &Output) -> Option<Raw> {
+    let (x0, y0, w, h) = o.crop;
+    let rows = (b.len() * 2 / 3 / o.stride.max(1)).max(o.height);
+    let (luma, chroma) = b.split_at_checked(o.stride * rows).or_else(|| b.split_at_checked(o.stride * o.height))?;
+    let cw = w.next_multiple_of(2);
+    let mut bytes = Vec::with_capacity(w * h + cw * h.div_ceil(2));
+    for y in y0..y0 + h {
+        bytes.extend_from_slice(luma.get(y * o.stride + x0..)?.get(..w)?);
+    }
+    for y in y0 / 2..y0 / 2 + h.div_ceil(2) {
+        bytes.extend_from_slice(chroma.get(y * o.stride + (x0 & !1)..)?.get(..cw)?);
+    }
+    let weights = o.weights.0.unwrap_or(if h >= 720 { Weights::Bt709 } else { Weights::Bt601 });
+    Some(Raw { layout: Layout::new("NV12")?, size: (w, h), planes: vec![(0, w), (w * h, cw)], bytes, weights, full: o.weights.1, codes: Codes::default() })
 }
 
 /// Turns a picture in NV12 into one that can be drawn.

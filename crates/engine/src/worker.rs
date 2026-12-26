@@ -184,6 +184,7 @@ fn load(s: &Start, id: LoadId, ready: Option<Result<Response, String>>) -> Resul
     // What has no response of its own follows the rules of its owner.
     let mut rules = if matches!(url.scheme.as_str(), "http" | "https" | "file") { Rules::of(&r) } else { s.rules.clone() };
     rules.insecure = s.rules.insecure;
+    rules.cluster = s.rules.cluster.clone();
     if !s.shared {
         rules.features = s.rules.features.clone();
     }

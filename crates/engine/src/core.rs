@@ -439,6 +439,7 @@ pub struct Core {
     /// Players of sound and video, by number.
     pub(crate) media: HashMap<u32, crate::js::Media>,
     pub(crate) capture: crate::js::capture::Capture,
+    pub(crate) codecs: crate::js::codecs::Codecs,
     pub(crate) device: crate::js::device::Device,
     pub(crate) locks: crate::js::locks::Mine,
     /// Names of cookies that have changed.
@@ -672,6 +673,7 @@ impl Core {
             canvases: HashMap::new(),
             media: HashMap::new(),
             capture: Default::default(),
+            codecs: Default::default(),
             device: Default::default(),
             locks: Default::default(),
             files: Default::default(),
@@ -1182,7 +1184,7 @@ impl Core {
         }
         let waiting = self.images.remove(key).map(|i| i.waiting).unwrap_or_default();
         self.images.insert(key.to_string(), ImageState { cors, waiting, ..Default::default() });
-        let accept = "image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8";
+        let accept = "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8";
         let sent = self.resolve(crate::pictures::address(key)).is_ok_and(|url| self.request_as(Kind::Image(key.to_string()), url, accept, cors));
         if !sent {
             self.image_done(key, false);
@@ -1451,7 +1453,8 @@ impl Core {
             }
             (Kind::Image(key), Ok(Payload::Image(mut b, r))) => {
                 let cors = self.images.get(&key).map_or(Cors::No, |i| i.cors);
-                let clean = r.url.origin() == self.origin || !matches!(r.url.scheme.as_str(), "http" | "https") || cors != Cors::No && self.may_read(&r, cors);
+                let straight = r.timing.as_ref().is_none_or(|t| t.hops.iter().all(|h| h.0.origin() == self.origin));
+                let clean = r.url.origin() == self.origin && straight || !matches!(r.url.scheme.as_str(), "http" | "https") || cors != Cors::No && self.may_read(&r, cors);
                 if cors != Cors::No && !clean {
                     self.log("error", &format!("Access to image at '{}' from origin '{}' has been blocked by CORS policy.", r.url, self.origin_text()));
                     return self.image_done(&key, false);

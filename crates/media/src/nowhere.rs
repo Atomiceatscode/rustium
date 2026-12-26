@@ -14,7 +14,13 @@ impl Decoder {
     pub fn new(_: &Track) -> Option<Decoder> {
         None
     }
+    pub fn raw(_: &Track, _: bool) -> Option<Decoder> {
+        None
+    }
     pub fn push(&mut self, _: &Packet, _: &mut Vec<Decoded>) {}
+    pub fn try_push(&mut self, _: &Packet, _: &mut Vec<Decoded>) -> bool {
+        false
+    }
     pub fn drain(&mut self) -> Vec<Decoded> {
         Vec::new()
     }
@@ -47,6 +53,9 @@ pub struct Encoded {
 pub struct Encoder;
 impl Encoder {
     pub fn video(_: (u32, u32), _: u32) -> Option<Encoder> {
+        None
+    }
+    pub fn pictures(_: (u32, u32), _: u32, _: u32, _: u32, _: bool) -> Option<Encoder> {
         None
     }
     pub fn audio(_: u32, _: u16, _: u32) -> Option<Encoder> {

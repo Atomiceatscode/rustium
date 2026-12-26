@@ -434,6 +434,9 @@ impl Core {
                 self.animation_changed(n, &name);
             }
         }
+        if ns == Namespace::XLink && element == "image" {
+            self.refresh_image(n);
+        }
         if ns != Namespace::Null {
             return self.touch(|_, t, _| t.mark(n, true));
         }

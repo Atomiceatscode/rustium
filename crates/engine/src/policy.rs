@@ -28,6 +28,8 @@ pub(crate) struct Rules {
     pub features: crate::features::Features,
     /// Whether it is within or belongs to something that is not secure.
     pub insecure: bool,
+    /// For the worker of a page: which agents it could share memory with.
+    pub cluster: Option<String>,
 }
 
 impl Rules {

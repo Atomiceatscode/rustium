@@ -60,7 +60,7 @@ function event(name, members, Base = Event, alias = undefined) {
 const made = new Map(), kept = new WeakMap();
 /** Makes interfaces from lines like
  *
- *     Name : Base | attribute writable= onevent! method(1 promising{0 .static(1 new(2
+ *     Name : Base | attribute writable= promised~ onevent! method(1 promising{0 .static(1 new(2
  *
  * where a number says how many arguments are required. `how[Name]` has what
  * the methods do, as functions of the state of an object and the arguments;
@@ -94,7 +94,7 @@ function shapes(text, how = {}) {
     const state = (o) => { const s = o instanceof C ? kept.get(o) : undefined; if (!s) throw illegal(); return s; };
     const events = [];
     for (const m of list) {
-      let [, still, n, kind, least] = /^(\.?)(\w+)([!=({]?)(\d*)$/.exec(m);
+      let [, still, n, kind, least] = /^(\.?)(\w+)([!=~({]?)(\d*)$/.exec(m);
       if (n === 'new') continue;
       const at = still ? C : C.prototype, f = h[n];
       least = Number(least);
@@ -110,8 +110,9 @@ function shapes(text, how = {}) {
           : { [n](...args) { try { return Promise.resolve(go(this, args)); } catch (e) { return Promise.reject(e); } } }[n];
         extend(at, { [n]: Object.defineProperty(g, 'length', { value: least, configurable: true }) });
       } else {
-        const d = { get [n]() { const s = still ? null : state(this); return f ? Reflect.apply(f, this, [s]) : s[n]; } };
-        if (kind) {
+        // Attributes that are promises do not throw.
+        const d = kind === '~' ? { get [n]() { try { const s = state(this); return f ? Reflect.apply(f, this, [s]) : s[n]; } catch (e) { return Promise.reject(e); } } } : { get [n]() { const s = still ? null : state(this); return f ? Reflect.apply(f, this, [s]) : s[n]; } };
+        if (kind === '=') {
           const to = h[`${n}=`];
           Object.defineProperty(d, n, { set: { [`set ${n}`](v) { const s = state(this); if (to) { v = Reflect.apply(to, this, [v, s]); if (v === undefined) return; } s[n] = v; } }[`set ${n}`], configurable: true });
         }

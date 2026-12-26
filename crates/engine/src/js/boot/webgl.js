@@ -197,6 +197,7 @@ function picture(gl, where, sub, deep, place, format, type, source, method) {
   if (source instanceof ImageData) [source, w, h] = imageBytes(source), how = 3;
   else if (source instanceof OffscreenCanvas) source = offscreen(source);
   else if (source instanceof ImageBitmap) how = 4;
+  else if (T.frames.is?.(source)) { if (T.frames.closed(source)) return N.glFail(gl, 0x502); source = T.frames.bitmap(source); how = 4; }
   else if (source === null || typeof source !== 'object') throw new TypeError(`Failed to execute '${method}' on '${gl[Symbol.toStringTag]}': Overload resolution failed.`);
   N.glTex(gl, sub, deep, ...where, ...place, format, type, how, source, 0, w, h);
 }

@@ -50,7 +50,7 @@ fn may_auto(sizes: &str) -> bool {
 
 /// Whether images of a type can be shown.
 pub fn is_supported(mime: &str) -> bool {
-    matches!(mime, "" | "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/svg+xml" | "image/bmp" | "image/x-icon")
+    matches!(mime, "" | "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/svg+xml" | "image/bmp" | "image/x-icon" | "image/avif" | "image/jxl")
 }
 /// Picks one of the images of a set.
 pub fn from_set(set: &str, sizes: &str, src: Option<&str>, vp: &Viewport) -> Option<Source> {
@@ -216,7 +216,7 @@ mod tests {
 
     #[test]
     fn picture_sources() {
-        let html = "<picture><source type=image/avif srcset=x.avif><source media='(min-width:900px)' srcset=wide.webp><img src=a.png></picture>";
+        let html = "<picture><source type=image/heic srcset=x.heic><source media='(min-width:900px)' srcset=wide.webp><img src=a.png></picture>";
         assert_eq!(pick(html, 1000.0, 1.0).0, "wide.webp");
         assert_eq!(pick(html, 800.0, 1.0).0, "a.png");
     }

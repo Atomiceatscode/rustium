@@ -32,9 +32,20 @@ pub struct Encoder {
 }
 impl Encoder {
     pub fn video(size: (u32, u32), bits: u32) -> Option<Encoder> {
-        encoders(Codec::H264).iter().find_map(|a| Encoder::try_video(a, size, bits).ok())
+        Encoder::pictures(size, bits, 30, 66, false, (Weights::Bt709, false))
     }
-    fn try_video(a: &IMFActivate, size: (u32, u32), bits: u32) -> Result<Encoder> {
+    /// The same with a frame rate, a profile and always the same number of
+    /// bits if wanted.
+    pub fn pictures(size: (u32, u32), bits: u32, rate: u32, profile: u32, constant: bool, colours: (Weights, bool)) -> Option<Encoder> {
+        encoders(Codec::H264).iter().find_map(|a| Encoder::try_video(a, size, bits, rate, profile, constant, colours).ok())
+    }
+    /// Has some pictures be ones that others do not refer to: with 2 layers
+    /// every other one. Whether it can do that.
+    pub fn layers(&mut self, n: u8) -> bool {
+        // SAFETY: a plain call.
+        self.codec.as_ref().is_some_and(|c| unsafe { c.SetValue(&CODECAPI_AVEncVideoTemporalLayerCount, &(n as u32).into()) }.is_ok())
+    }
+    fn try_video(a: &IMFActivate, size: (u32, u32), bits: u32, rate: u32, profile: u32, constant: bool, colours: (Weights, bool)) -> Result<Encoder> {
         // SAFETY: plain calls on objects that live long enough.
         unsafe {
             let mft: IMFTransform = a.ActivateObject()?;
@@ -42,20 +53,27 @@ impl Encoder {
             if let Some(c) = &codec {
                 // Each picture comes out at once then.
                 let _ = c.SetValue(&CODECAPI_AVLowLatencyMode, &true.into());
+                let mode = if constant { eAVEncCommonRateControlMode_CBR } else { eAVEncCommonRateControlMode_UnconstrainedVBR };
+                let _ = c.SetValue(&CODECAPI_AVEncCommonRateControlMode, &(mode.0 as u32).into());
             }
             let set = |t: &IMFMediaType| -> Result<()> {
                 t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
                 t.SetUINT64(&MF_MT_FRAME_SIZE, (size.0 as u64) << 32 | size.1 as u64)?;
-                t.SetUINT64(&MF_MT_FRAME_RATE, 30 << 32 | 1)?;
+                t.SetUINT64(&MF_MT_FRAME_RATE, (rate as u64) << 32 | 1)?;
                 t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, 1 << 32 | 1)?;
+                let old = colours.0 == Weights::Bt601;
+                t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, if old { MFVideoPrimaries_SMPTE170M.0 } else { MFVideoPrimaries_BT709.0 } as u32)?;
+                t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, if colours.1 { MFVideoTransFunc_sRGB.0 } else { MFVideoTransFunc_709.0 } as u32)?;
+                t.SetUINT32(&MF_MT_YUV_MATRIX, if old { MFVideoTransferMatrix_BT601.0 } else { MFVideoTransferMatrix_BT709.0 } as u32)?;
+                t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
                 t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
             };
             let out = MFCreateMediaType()?;
             set(&out)?;
             out.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
             out.SetUINT32(&MF_MT_AVG_BITRATE, bits)?;
-            // The baseline profile, which has no frames out of order.
-            out.SetUINT32(&MF_MT_MPEG2_PROFILE, 66)?;
+            // The baseline profile (66) has no frames out of order.
+            out.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
             mft.SetOutputType(0, &out, 0)?;
             let input = MFCreateMediaType()?;
             set(&input)?;

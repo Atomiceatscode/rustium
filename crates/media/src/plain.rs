@@ -253,6 +253,12 @@ fn adts(b: &[u8]) -> Option<Frame> {
     })
 }
 
+/// What a decoder has to know about a frame with an ADTS header, and how long
+/// that is.
+pub(crate) fn adts_head(b: &[u8]) -> Option<(Vec<u8>, usize)> {
+    adts(b).map(|f| (f.config, f.head))
+}
+
 /// Plain samples as floating point.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn decode(t: &Track, p: &Packet) -> Option<Decoded> {

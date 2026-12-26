@@ -24,3 +24,4 @@ encoding_rs = "0.8"
 unicode-normalization = "0.1"
 unicode-segmentation = "1"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
+jxl-oxide = "0.12"

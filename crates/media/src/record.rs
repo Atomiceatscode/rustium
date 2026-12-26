@@ -2,6 +2,7 @@
 //! own, and puts them into a file.
 
 use crate::mux::{Container, Piece, Stream, Writer};
+use crate::raw::Weights;
 use crate::system;
 use crate::{Codec, Shape};
 use rustium_paint::Bitmap;
@@ -211,7 +212,7 @@ impl Work {
                 let Ok(e) = vp8_encoder::Encoder::new(vp8_encoder::EncoderConfig::new(size.0, size.1, 30, rate)) else { return false };
                 (self.pictures, self.size) = (Pictures::Vp8(Box::new(e)), size);
             }
-            let planes = Planes::new(&b, size, false);
+            let planes = Planes::new(&b, size, Weights::Bt601.of());
             let Pictures::Vp8(e) = &mut self.pictures else { return false };
             match e.encode(&planes.picture(), due) {
                 Ok(Some(f)) => out.push((time, f.keyframe, f.data)),
@@ -226,8 +227,8 @@ impl Work {
                 let Some(e) = system::Encoder::video(self.size, rate) else { return false };
                 self.pictures = Pictures::System(e);
             }
-            let hd = self.size.1 >= 720;
-            let planes = Planes::new(&b, self.size, hd);
+            let weights = if self.size.1 >= 720 { Weights::Bt709 } else { Weights::Bt601 };
+            let planes = Planes::new(&b, self.size, weights.of());
             let Pictures::System(e) = &mut self.pictures else { return false };
             let Some(l) = e.push(&planes.interleaved(), time, step, due) else { return false };
             self.video_out(l, &mut out);
@@ -401,10 +402,12 @@ pub struct Planes {
     pub y: Vec<u8>,
     pub u: Vec<u8>,
     pub v: Vec<u8>,
+    /// Whether each value is as bright as in sRGB, and not as in films.
+    pub srgb: bool,
 }
 impl Planes {
     /// The colours of a picture over black, brought to a size.
-    pub fn new(b: &Bitmap, size: (u32, u32), hd: bool) -> Planes {
+    pub fn new(b: &Bitmap, size: (u32, u32), (kr, kb): (f64, f64)) -> Planes {
         let (w, h) = (size.0 as usize, size.1 as usize);
         let (bw, bh) = (b.width as usize, b.height as usize);
         let same = (bw, bh) == (w, h);
@@ -417,7 +420,6 @@ impl Planes {
                 to.extend((0..w).map(|x| from[x * bw / w]));
             }
         };
-        let (kr, kb) = if hd { (0.2126, 0.0722) } else { (0.299, 0.114) };
         let fix = |v: f64| (v * 65536.0).round() as i32;
         let (yr, yg, yb) = (fix(kr * 219.0 / 255.0), fix((1.0 - kr - kb) * 219.0 / 255.0), fix(kb * 219.0 / 255.0));
         let c = 112.0 / 255.0;
@@ -443,7 +445,28 @@ impl Planes {
                 vs.push((((half * r + vg * g + vb * b + 0x2_0000) >> 18) + 128) as u8);
             }
         }
-        Planes { size, y: ys, u: us, v: vs }
+        Planes { size, y: ys, u: us, v: vs, srgb: false }
+    }
+    /// The same with colours for each pixel.
+    pub fn dense(b: &Bitmap, size: (u32, u32), (kr, kb): (f64, f64)) -> Planes {
+        let (mut ys, mut us, mut vs) = (Vec::new(), Vec::new(), Vec::new());
+        for p in &b.pixels {
+            let [r, g, bl] = [p[0] as f64, p[1] as f64, p[2] as f64];
+            let y = kr * r + (1.0 - kr - kb) * g + kb * bl;
+            ys.push((y * 219.0 / 255.0 + 16.0).round() as u8);
+            us.push(((bl - y) / (2.0 - 2.0 * kb) * 224.0 / 255.0 + 128.0).round() as u8);
+            vs.push(((r - y) / (2.0 - 2.0 * kr) * 224.0 / 255.0 + 128.0).round() as u8);
+        }
+        Planes { size, y: ys, u: us, v: vs, srgb: false }
+    }
+    /// The same on a larger picture, where the edges go on.
+    pub(crate) fn widened(&self, (w, h): (u32, u32)) -> Planes {
+        let grow = |p: &[u8], (a, b): (u32, u32), (w, h): (u32, u32)| {
+            (0..h).flat_map(|y| (0..w).map(move |x| p[(y.min(b - 1) * a + x.min(a - 1)) as usize])).collect()
+        };
+        let half = |s: (u32, u32)| (s.0.div_ceil(2), s.1.div_ceil(2));
+        let (from, to) = (half(self.size), half((w, h)));
+        Planes { size: (w, h), y: grow(&self.y, self.size, (w, h)), u: grow(&self.u, from, to), v: grow(&self.v, from, to), srgb: self.srgb }
     }
     pub fn picture(&self) -> vp8_encoder::Picture<'_> {
         let (w, h) = self.size;
@@ -451,7 +474,7 @@ impl Planes {
         vp8_encoder::Picture { width: w, height: h, y: &self.y, u: &self.u, v: &self.v, y_stride: w as usize, uv_stride: cw }
     }
     /// As NV12: the two colours in turn after the brightness.
-    fn interleaved(&self) -> Vec<u8> {
+    pub(crate) fn interleaved(&self) -> Vec<u8> {
         let mut out = self.y.clone();
         out.extend(self.u.iter().zip(&self.v).flat_map(|(u, v)| [*u, *v]));
         out
@@ -461,7 +484,7 @@ impl Planes {
 /// Splits a frame of H.264 with start codes: an `avcC` if it has parameter
 /// sets, the frame with lengths in front of its units, and whether it is a key
 /// frame.
-fn units(b: &[u8]) -> (Option<Vec<u8>>, Vec<u8>, bool) {
+pub(crate) fn units(b: &[u8]) -> (Option<Vec<u8>>, Vec<u8>, bool) {
     let mut starts = Vec::new();
     let mut i = 0;
     while i + 3 <= b.len() {

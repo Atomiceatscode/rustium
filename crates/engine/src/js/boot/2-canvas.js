@@ -296,7 +296,7 @@ function getContext(canvas, kind, options, make) {
     const l = lazily(0)(canvas, kind === 'webgl2', options, make(null));
     if (!l) return null;
     make(l[1]);
-    contextOf.set(canvas, { kind, context: l[0] });
+    contextOf.set(canvas, { kind, context: l[0], opaque: options?.alpha === false });
     return l[0];
   }
   if (kind !== '2d' && kind !== 'bitmaprenderer') return null;
@@ -304,7 +304,7 @@ function getContext(canvas, kind, options, make) {
   canvasOf.set(c, canvas);
   const context = kind === '2d' ? c : new ImageBitmapRenderingContext(SECRET, c);
   if (context !== c) canvasOf.set(context, canvas);
-  contextOf.set(canvas, { kind, context });
+  contextOf.set(canvas, { kind, context, opaque: options?.alpha === false });
   return context;
 }
 const asBlob = (canvas, type, quality) => { const r = N.canvasEncode(canvas, type === undefined ? 'image/png' : `${type}`, quality); return r && new Blob([r[1]], { type: r[0] }); };
@@ -366,11 +366,13 @@ const offscreen = OffscreenCanvas.surface;
 delete OffscreenCanvas.surface;
 N.handlers(OffscreenCanvas.prototype, ['contextlost', 'contextrestored']);
 expose('OffscreenCanvas', OffscreenCanvas);
+/** Set by `codecs.js`: what can be asked about a `VideoFrame`. */
+const frames = {};
 {
   // Offscreen canvases can be drawn like others.
   for (const c of ['CanvasRenderingContext2D', 'OffscreenCanvasRenderingContext2D']) for (const n of ['drawImage', 'createPattern']) {
     const p = global[c].prototype, f = p[n];
-    const o = { [n](image, ...a) { return Reflect.apply(f, this, [image instanceof OffscreenCanvas ? offscreen(image) : image, ...a]); } };
+    const o = { [n](image, ...a) { return Reflect.apply(f, this, [image instanceof OffscreenCanvas ? offscreen(image) : frames.is?.(image) ? frames.bitmap(image, this.canvas) : image, ...a]); } };
     Object.defineProperty(o[n], 'length', { value: f.length, configurable: true });
     Object.defineProperty(p, n, { value: o[n], writable: true, enumerable: true, configurable: true });
   }
@@ -388,6 +390,7 @@ extend(global, {
       if (!image) throw error('InvalidStateError', 'The source image could not be decoded.');
     } else if (image instanceof ImageData) image = N.bitmapFromPixels(...imageBytes(image), true);
     else if (image instanceof OffscreenCanvas) image = offscreen(image);
+    else if (frames.is?.(image)) image = frames.bitmap(image);
     return N.newImageBitmap(image, x, y, w, h, o.resizeWidth ?? 0, o.resizeHeight ?? 0, o.imageOrientation === 'flipY', o.premultiplyAlpha === 'none');
   },
 });

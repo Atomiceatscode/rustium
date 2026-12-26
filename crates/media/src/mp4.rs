@@ -50,7 +50,7 @@ const MAX_SAMPLES: usize = 20_000_000;
 const MAX_BOX: u64 = 256 << 20;
 
 /// Goes through the boxes inside another one.
-fn boxes(b: &[u8], mut f: impl FnMut(&[u8; 4], Bytes) -> Read<()>) -> Read<()> {
+pub fn boxes(b: &[u8], mut f: impl FnMut(&[u8; 4], Bytes) -> Read<()>) -> Read<()> {
     let mut b = Bytes(b);
     while b.len() >= 8 {
         let mut size = b.u32()? as u64;
@@ -67,7 +67,7 @@ fn boxes(b: &[u8], mut f: impl FnMut(&[u8; 4], Bytes) -> Read<()>) -> Read<()> {
     }
     Ok(())
 }
-fn child<'a>(b: &'a [u8], want: &[u8; 4]) -> Option<&'a [u8]> {
+pub fn child<'a>(b: &'a [u8], want: &[u8; 4]) -> Option<&'a [u8]> {
     let mut found = None;
     let start = b.as_ptr() as usize;
     let _ = boxes(b, |k, body| {
@@ -79,11 +79,11 @@ fn child<'a>(b: &'a [u8], want: &[u8; 4]) -> Option<&'a [u8]> {
     });
     b.get(found?)
 }
-fn needed<'a>(b: &'a [u8], want: &[u8; 4]) -> Read<&'a [u8]> {
+pub fn needed<'a>(b: &'a [u8], want: &[u8; 4]) -> Read<&'a [u8]> {
     child(b, want).ok_or(Broken("a box is missing"))
 }
 /// The version of a box and its flags.
-fn version(b: &mut Bytes) -> Read<(u8, u32)> {
+pub fn version(b: &mut Bytes) -> Read<(u8, u32)> {
     let v = b.u32()?;
     Ok(((v >> 24) as u8, v & 0xff_ffff))
 }
@@ -330,7 +330,9 @@ fn stream(b: &[u8], movie_scale: f64, index: usize) -> Read<Option<(Stream, Vec<
     let mut h = Bytes(needed(media, b"hdlr")?);
     h.skip(8)?;
     let handler = h.take(4)?;
-    if handler != b"vide" && handler != b"soun" {
+    // Those of images in sequence, and what shows through them.
+    let video = matches!(handler, b"vide" | b"pict" | b"auxv");
+    if !video && handler != b"soun" {
         return Ok(None);
     }
     let table = needed(needed(media, b"minf")?, b"stbl")?;
@@ -340,11 +342,11 @@ fn stream(b: &[u8], movie_scale: f64, index: usize) -> Read<Option<(Stream, Vec<
     boxes(list.0, |kind, body| {
         if found.is_none() {
             // The boxes of a picture begin after 78 bytes.
-            if let Some(mut p) = body.0.get(78..).filter(|_| handler == b"vide").and_then(|b| child(b, b"pasp")).map(Bytes) {
+            if let Some(mut p) = body.0.get(78..).filter(|_| video).and_then(|b| child(b, b"pasp")).map(Bytes) {
                 let (w, h) = (p.u32()? as f32, p.u32()? as f32);
                 aspect = if w > 0.0 && h > 0.0 { w / h } else { 1.0 };
             }
-            found = entry(kind, body, handler == b"vide")?;
+            found = entry(kind, body, video)?;
         }
         Ok(())
     })?;

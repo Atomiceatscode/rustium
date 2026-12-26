@@ -6,7 +6,7 @@ const [PLAIN, AGAIN, BOX, DATE, REGEXP, BUFFER, VIEW, MAP, SET, ERROR, DOM_ERROR
 /** Classes of the platform that can be copied, and those that can be moved. */
 const { copied, movable } = HOME;
 /** A class whose part has not run yet. */
-const lateCopy = (name) => { if (/^FileSystem/.test(name) && global.isSecureContext) filesPart(); return copied.find((c) => c.name === name); };
+const lateCopy = (name) => { if (/^FileSystem/.test(name) && global.isSecureContext) filesPart(); else if (/^(Video|Audio|Encoded)/.test(name) && 'VideoFrame' in global) codecsPart(); return copied.find((c) => c.name === name); };
 function copies(name, is, write, read) { copied.push({ name, is, write, read }); }
 function moves(name, is, gone, write, read) { movable.push({ name, is, gone, write, read }); }
 const T = { Map, Set, Date, RegExp, Object, Array, Error, EvalError: global.EvalError, RangeError, ReferenceError: global.ReferenceError, SyntaxError, TypeError, URIError: global.URIError };
@@ -45,7 +45,7 @@ function pack(value, transfer = [], how = "'structuredClone' on 'Window'") {
       const c = copied.find((c) => c.is(v)) ?? homeOf(v).copied.find((c) => c.is(v));
       if (c) {
         // Modules are for those who are there, not for later.
-        if (c.name === 'WebAssembly.Module' && !/structuredClone|postMessage/.test(how)) throw refuse('A WebAssembly.Module can not be serialized for storage.');
+        if (/^(WebAssembly\.Module|VideoFrame|AudioData|Encoded(Audio|Video)Chunk)$/.test(c.name) && !/structuredClone|postMessage/.test(how)) throw refuse(`${/^[AE]/.test(c.name) ? 'An' : 'A'} ${c.name} can not be serialized for storage.`);
         seen.set(v, seen.size); out.push(HOSTED, c.name); c.write(v, put); return; }
       if (kind === 'platform' || kind === 'object' && isPlatform(v)) {
         const m = movable.find((m) => m.is(v)) ?? homeOf(v).movable.find((m) => m.is(v));
@@ -127,7 +127,7 @@ function unpack(list, keep = false) {
     }
   };
   get.raw = raw;
-  for (let n = raw(); n--;) { const name = raw(); seen.push(movable.find((m) => m.name === name).read(raw, get)); }
+  for (let n = raw(); n--;) { const name = raw(), way = () => movable.find((m) => m.name === name); seen.push((way() ?? (lateCopy(name), way())).read(raw, get)); }
   const moved = seen.slice();
   return [get(), moved];
 }
@@ -157,11 +157,16 @@ copies('FileList', (v) => v instanceof FileList, (l, put) => put([...l]), (get) 
 copies('DOMException', (v) => v instanceof DOMException, (e, put) => { put(e.message); put(e.name); put(`${e.stack}`); }, (get) => { const e = new DOMException(get(), get()); hide(e, 'stack', get()); return e; });
 
 /** Documents and workers that could share memory. */
-const agents = () => (global.SharedWorkerGlobalScope || global.ServiceWorkerGlobalScope ? 'shared ' : '') + (global.isSecureContext && N.isKeyed() ? 'keyed ' : '') + N.originKey();
-copies('WebAssembly.Module', (v) => N.wasmBytes(v) !== null, (m, put) => { put.raw(agents()); put.raw(N.wasmBytes(m)); }, (get) => {
-  const [from, bytes] = [get.raw(), get.raw()], here = agents(), [a, b] = [from, here].map((s) => s.replace('shared ', ''));
+const agents = () => (global.SharedWorkerGlobalScope || global.ServiceWorkerGlobalScope ? 'shared ' : '') + N.cluster();
+/** Refuses what comes from others than those. */
+const nearby = (from, what) => {
+  const here = agents(), [a, b] = [from, here].map((s) => s.replace('shared ', ''));
   // A key with 'keyed' in front is no address, so those are never of the same site.
-  if (from !== here && ((a === from) !== (b === here) || !N.sameSite(a, b))) throw error('DataCloneError', 'A WebAssembly.Module can only be sent to the same agent cluster.');
+  if (from !== here && ((a === from) !== (b === here) || !N.sameSite(a, b))) throw error('DataCloneError', `${what} can only be sent to the same agent cluster.`);
+};
+copies('WebAssembly.Module', (v) => N.wasmBytes(v) !== null, (m, put) => { put.raw(agents()); put.raw(N.wasmBytes(m)); }, (get) => {
+  const [from, bytes] = [get.raw(), get.raw()];
+  nearby(from, 'A WebAssembly.Module');
   return N.wasmCompile(bytes, undefined, 'WebAssembly.Module()');
 });
 

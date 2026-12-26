@@ -59,9 +59,9 @@ fn codec(name: &str, source: bool) -> Option<Codec> {
         "vp9" => Codec::Vp9,
         "vp09" => (parts.next()? == "00").then_some(Codec::Vp9)?,
         "av01" => {
-            (parts.next()? == "0").then_some(())?;
+            matches!(parts.next()?, "0" | "1").then_some(())?;
             (parts.next()?.len() == 3).then_some(())?;
-            (parts.next()? == "08").then_some(Codec::Av1)?
+            matches!(parts.next()?, "08" | "10").then_some(Codec::Av1)?
         }
         "mp4a" => match parts.next()?.to_ascii_lowercase().as_str() {
             "40" => match parts.next() {

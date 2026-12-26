@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 /// Something decoded.
 pub enum Decoded {
     Video { pts: f64, duration: f64, bitmap: Bitmap },
+    /// A picture as the decoder has it.
+    Raw { pts: f64, raw: crate::raw::Raw },
     /// Samples of all channels in turn.
     Audio { pts: f64, rate: u32, channels: u16, samples: Vec<f32> },
 }

@@ -229,6 +229,20 @@ pub(super) fn image_source(vm: &mut Vm, v: Value, styled: bool) -> Res<Option<(R
         if e.is_some_and(|e| e.is_html("video")) {
             return Ok(core_.video_picture(n));
         }
+        // An image in a drawing, by the address it has there.
+        if let Some(e) = e.filter(|e| e.name == "image") {
+            let Some(href) = rustium_paint::href(e) else { return Ok(None) };
+            let Some(b) = core_.res.images.get(href).cloned() else {
+                if core_.image_failed(href) {
+                    return Err(invalid_state(vm, "The SVGImageElement provided is in the 'broken' state."));
+                }
+                return Ok(None);
+            };
+            // Others may have asked for it with their word that it can be read.
+            let own = e.attr("crossorigin").is_some() || core_.resolve(href).is_ok_and(|u| u.origin() == core_.origin);
+            let clean = core_.images.get(href).is_none_or(|i| i.clean && (own || i.cors == crate::core::Cors::No));
+            return Ok(Some((b, clean)));
+        }
     } else if let Ok(s) = host_data::<Surface>(vm, v) {
         if s.size.get().0 == 0 || s.size.get().1 == 0 {
             return Err(invalid_state(vm, "The image argument is a canvas element with a width or height of 0."));
@@ -1154,6 +1168,11 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             Ok(Value::Obj(vm.new_array(vec![kind, bytes])))
         }),
         // Width, height and RGBA bytes of an image, if pages may see them.
+        // Whether a canvas element is to show pictures as they are in files.
+        M::Fn("isUnturned", 1, |vm, _, args| {
+            let n = as_node(vm, arg(args, 0));
+            Ok(Value::Bool(n.and_then(|n| core(vm).styles.get(n)).is_some_and(|s| rustium_layout::is_plain(s))))
+        }),
         M::Fn("imagePixels", 1, |vm, _, args| {
             let Some((b, true)) = image_source(vm, arg(args, 0), false)? else { return Ok(Value::Null) };
             let bytes = crate::fetcher::exact_pixels(&b).as_flattened().to_vec();

@@ -2956,6 +2956,13 @@ pub(super) fn named(vm: &mut Vm, names: u64, name: &str) -> Option<Value> {
     child_named(vm, name).or_else(|| collection::window_named(vm, name))
 }
 
+/// Which agents a page or worker could share memory with, as a name.
+pub(crate) fn cluster(c: &Core) -> String {
+    if let Some(s) = &c.rules.cluster {
+        return s.clone();
+    }
+    format!("{}{}", if c.rules.keyed && c.is_secure() { "keyed " } else { "" }, c.origin)
+}
 pub(super) const NATIVES: &[M] = &[
     M::Fn("contentWindow", 1, content_window),
     M::Fn("contentDocument", 1, content_document),
@@ -3114,6 +3121,11 @@ pub(super) const NATIVES: &[M] = &[
     }),
     // Whether no document of another origin can come near this one.
     M::Fn("isKeyed", 0, |vm, _, _| Ok(Value::Bool(core(vm).rules.keyed))),
+    // The agents that this one could share memory with.
+    M::Fn("cluster", 0, |vm, _, _| {
+        let s = cluster(core(vm));
+        string(vm, s)
+    }),
     M::Fn("newOrigin", 0, |vm, _, _| {
         let o = core(vm).env.opaque_origin();
         string(vm, o)

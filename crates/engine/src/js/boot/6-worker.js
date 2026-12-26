@@ -86,7 +86,8 @@ WeakRef WeakSet WebAssembly WebSocket Worker WritableStream WritableStreamDefaul
 XMLHttpRequestEventTarget XMLHttpRequestUpload console decodeURI decodeURIComponent encodeURI encodeURIComponent escape eval globalThis isFinite isNaN
 parseFloat parseInt undefined unescape PressureObserver PressureRecord PushManager PushSubscription PushSubscriptionOptions Serial SerialPort SyncManager USB USBAlternateInterface
 USBConfiguration USBConnectionEvent USBDevice USBEndpoint USBInTransferResult USBInterface USBIsochronousInTransferPacket USBIsochronousInTransferResult
-USBIsochronousOutTransferPacket USBIsochronousOutTransferResult USBOutTransferResult WebSocketError WebSocketStream`.split(/\s+/);
+USBIsochronousOutTransferPacket USBIsochronousOutTransferResult USBOutTransferResult WebSocketError WebSocketStream AudioData AudioDecoder AudioEncoder EncodedAudioChunk EncodedVideoChunk
+ImageDecoder ImageTrack ImageTrackList VideoColorSpace VideoDecoder VideoEncoder VideoFrame`.split(/\s+/);
 
 register('workerScope', (which, module, name) => {
   const shared = which === 1, serves = which === 2;
