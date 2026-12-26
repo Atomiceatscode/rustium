@@ -1,6 +1,7 @@
 //! Packing and unpacking of data that comes in pieces: for bodies that are
 //! passed on while they load, and for the Compression Streams API.
 
+use crate::zstd::Zstd;
 use brotli::enc::StandardAlloc;
 use brotli::{BrotliDecompressStream, BrotliResult, BrotliState};
 use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
@@ -13,6 +14,8 @@ pub enum Format {
     DeflateRaw,
     Gzip,
     Brotli,
+    /// Only for unpacking.
+    Zstd,
 }
 
 impl Format {
@@ -47,7 +50,7 @@ impl Packer {
             Format::Deflate => Packer::Zlib(ZlibEncoder::new(Vec::new(), level)),
             Format::DeflateRaw => Packer::Raw(DeflateEncoder::new(Vec::new(), level)),
             Format::Gzip => Packer::Gzip(GzEncoder::new(Vec::new(), level)),
-            Format::Brotli => Packer::Brotli(Some(Box::new(brotli::CompressorWriter::new(Vec::new(), PIECE, 5, 22)))),
+            Format::Brotli | Format::Zstd => Packer::Brotli(Some(Box::new(brotli::CompressorWriter::new(Vec::new(), PIECE, 5, 22)))),
         }
     }
     /// Takes input, and gives the output that is ready.
@@ -86,6 +89,7 @@ enum Kind {
     /// checksum and length of the output.
     Gzip { d: Decompress, part: Vec<u8>, inside: bool, sum: Crc },
     Brotli(Box<Brotli>),
+    Zstd(Box<Zstd>),
 }
 
 pub struct Unpacker {
@@ -105,12 +109,13 @@ impl Unpacker {
                 let a = StandardAlloc::default;
                 Kind::Brotli(Box::new(BrotliState::new(a(), a(), a())))
             }
+            Format::Zstd => Kind::Zstd(Box::new(Zstd::new(Vec::new()))),
         };
         Unpacker { kind, done: false, lenient }
     }
     /// Whether the data was complete.
     pub fn is_done(&self) -> bool {
-        self.done
+        if let Kind::Zstd(z) = &self.kind { z.is_done() } else { self.done }
     }
 
     /// Takes input and adds the output that is ready, in pieces. Those are
@@ -176,6 +181,10 @@ impl Unpacker {
                     }
                     None => bytes.len(),
                 })
+            }
+            Kind::Zstd(z) => {
+                z.push(bytes, out).map_err(|_| Broken)?;
+                Ok(bytes.len())
             }
             Kind::Brotli(s) => {
                 let (mut left, mut at, mut size, mut total) = (bytes.len(), 0, 0, 0);

@@ -868,8 +868,8 @@ pub(crate) fn received(vm: &mut Vm, id: u32, result: Result<Payload, String>) {
     match w {
         Wanted::Script(i) => {
             let r = r.filter(|r| {
-                let mime = mime_essence(r.content_type());
-                let nosniff = r.headers.get("x-content-type-options").is_some_and(|v| v.trim().eq_ignore_ascii_case("nosniff"));
+                let mime = mime_essence(&r.content_type());
+                let nosniff = rustium_net::mime::is_strict(&r.headers);
                 let script = JAVASCRIPT.contains(&mime.as_str());
                 let wrong = ["image/", "audio/", "video/"].iter().any(|t| mime.starts_with(t)) || mime == "text/csv";
                 !wrong && (script || !nosniff)
@@ -879,7 +879,7 @@ pub(crate) fn received(vm: &mut Vm, id: u32, result: Result<Payload, String>) {
             let charset = charset.or_else(|| Some(crate::encoding::named(core(vm).charset())));
             js(vm).scripts.list[i].state = match r {
                 Some(r) => {
-                    let text = rustium_net::decode_css(&r.body, r.content_type(), charset);
+                    let text = rustium_net::decode_css(&r.body, &r.content_type(), charset);
                     State::Ready(Vm::new_source(&text, &r.url.to_string(), 1))
                 }
                 None => State::Failed,
@@ -889,7 +889,7 @@ pub(crate) fn received(vm: &mut Vm, id: u32, result: Result<Payload, String>) {
             let ty = js(vm).scripts.module_at.iter().find(|x| *x.1 == m).map(|x| x.0 .1.clone()).unwrap_or_default();
             let new = match r {
                 Some(r) => {
-                    let mime = mime_essence(r.content_type());
+                    let mime = mime_essence(&r.content_type());
                     let text = rustium_net::decode_css(&r.body, "text/plain; charset=utf-8", None);
                     let url = r.url.to_string();
                     let fits = match ty.as_str() {

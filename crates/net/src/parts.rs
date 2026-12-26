@@ -1,7 +1,7 @@
 //! Passing on the body of a response while it still comes in.
 
 use crate::coding::{Format, Unpacker};
-use crate::{read_body, read_line, Error, Headers, Response, MAX_BODY, MAX_HEAD};
+use crate::{checks, length_of, read_body, read_line, Error, Headers, Request, Response, MAX_BODY, MAX_HEAD};
 use rustium_url::Url;
 use std::io::{self, BufRead};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,6 +52,7 @@ impl Sink {
 pub(crate) struct Passer<'a> {
     sink: &'a Sink,
     url: &'a Url,
+    request: &'a Request,
     unpacker: Option<Unpacker>,
     packed: bool,
     /// All that went by, for the cache, unless it is too much.
@@ -62,8 +63,8 @@ pub(crate) struct Passer<'a> {
 const MAX_COPY: usize = 64 << 20;
 
 impl<'a> Passer<'a> {
-    pub fn new(sink: &'a Sink, url: &'a Url, keep: bool) -> Passer<'a> {
-        Passer { sink, url, unpacker: None, packed: false, copy: keep.then(Vec::new) }
+    pub fn new(sink: &'a Sink, url: &'a Url, request: &'a Request, keep: bool) -> Passer<'a> {
+        Passer { sink, url, request, unpacker: None, packed: false, copy: keep.then(Vec::new) }
     }
     pub fn begun(&self) -> bool {
         self.sink.begun()
@@ -80,10 +81,16 @@ impl<'a> Passer<'a> {
             "" | "identity" => None,
             "gzip" | "x-gzip" => Some(Unpacker::new(Format::Gzip, true)),
             "br" => Some(Unpacker::new(Format::Brotli, true)),
+            "zstd" => Some(Unpacker::new(Format::Zstd, true)),
             _ => return false,
         };
+        let mut head = Response { url: self.url.clone(), status, headers: h.clone(), body: Vec::new(), referrer: None, timing: None };
+        // Who asks finds out about that at the end.
+        if checks::after(self.url, self.request, &mut head).is_err() {
+            return false;
+        }
         self.sink.begun.store(true, Ordering::Relaxed);
-        (self.sink.tell)(Part::Head(Response { url: self.url.clone(), status, headers: h.clone(), body: Vec::new(), referrer: None, timing: None }));
+        (self.sink.tell)(Part::Head(head));
         true
     }
     pub fn push(&mut self, b: &[u8]) -> Result<(), Error> {
@@ -123,10 +130,7 @@ impl<'a> Passer<'a> {
 /// there already. Returns what it has not given away.
 pub(crate) fn pass_body(r: &mut impl Buffered, method: &str, status: u16, h: &Headers, to: &mut Passer) -> Result<(Vec<u8>, bool), Error> {
     let chunked = h.has_token("transfer-encoding", "chunked");
-    let length: Option<u64> = match h.get("content-length").filter(|_| !chunked) {
-        Some(l) => Some(l.split(',').next().unwrap_or("").trim().parse().map_err(|_| Error::Protocol("bad length"))?),
-        None => None,
-    };
+    let length = if chunked { None } else { length_of(h)? };
     // Waiting for bytes that will not come is up to `read_body`.
     let whole = length.is_some_and(|n| n > MAX_BODY || n <= r.buffered());
     if whole || !to.begin(method, status, h) {
@@ -197,7 +201,8 @@ mod tests {
         });
         let mut r = io::BufReader::with_capacity(4, body);
         r.fill_buf().unwrap();
-        let mut to = Passer::new(&sink, &url, true);
+        let request = Request::default();
+        let mut to = Passer::new(&sink, &url, &request, true);
         let r = pass_body(&mut r, "GET", 200, &headers, &mut to);
         let got = got.lock().unwrap().clone();
         (r, got, sink.begun())

@@ -1,5 +1,6 @@
 //! `data:` URLs (Fetch Standard, "data: URL processor").
 
+use crate::mime::Mime;
 use rustium_url::{percent_decode, Url};
 
 /// Returns the MIME type and body.
@@ -7,20 +8,19 @@ pub fn parse(url: &Url) -> Option<(String, Vec<u8>)> {
     let full = url.without_fragment().to_string();
     let rest = full.strip_prefix("data:")?;
     let (meta, body) = rest.split_once(',')?;
-    let mut mime = meta.trim().to_string();
+    let space = |c: char| c.is_ascii_whitespace();
+    let mut kind = meta.trim_matches(space).to_string();
     let mut body = percent_decode(body.as_bytes());
-    let base64 = mime.rsplit_once(';').filter(|(_, p)| p.trim().eq_ignore_ascii_case("base64")).map(|(m, _)| m.trim_end());
+    let base64 = kind.rsplit_once(';').filter(|(_, p)| p.trim_start_matches(' ').eq_ignore_ascii_case("base64")).map(|(m, _)| m.to_string());
     if let Some(m) = base64 {
-        mime = m.to_string();
+        kind = m;
         body = forgiving_base64(&body)?;
     }
-    if mime.starts_with(';') {
-        mime.insert_str(0, "text/plain");
+    if kind.starts_with(';') {
+        kind.insert_str(0, "text/plain");
     }
-    if !mime.split(';').next().unwrap_or("").contains('/') {
-        mime = "text/plain;charset=US-ASCII".into();
-    }
-    Some((mime, body))
+    let kind = Mime::parse(&kind).map_or("text/plain;charset=US-ASCII".into(), |m| m.to_string());
+    Some((kind, body))
 }
 
 /// The Infra Standard's forgiving-base64 decode.

@@ -518,6 +518,8 @@ fn hand_over(vm: &mut Vm, reply: Reply) {
         Kind::Timing => {
             if let Ok(Payload::Timing(t)) = reply.result {
                 js::window::timed(vm, *t);
+            } else if let Ok(Payload::Unwelcome(u)) = reply.result {
+                js::window::unwelcome(vm, "corp", &u.url, &u.dest, u.told);
             }
         }
         Kind::Idb => {
@@ -552,14 +554,14 @@ pub(crate) fn to_markup(r: &Response, around: Option<&'static str>) -> Markup {
 fn read_markup(r: &Response, around: Option<&'static str>) -> Markup {
     let decode_html = |body, kind: &str| decode_html(body, kind, around, r.url.scheme == "file");
     let start = &r.body[..r.body.len().min(512)];
-    let mime = mime_essence(r.content_type());
+    let mime = mime_essence(&r.content_type());
     let looks_like_html = || String::from_utf8_lossy(start).trim_start_matches(['\u{feff}', ' ', '\n', '\r', '\t']).starts_with('<');
     let url = escape(&r.url.to_string());
     let decoded = |(text, charset)| Markup { text, mime: mime.clone(), charset, rules: Rules::default() };
     let of_kind = |text| Markup { mime: mime.clone(), ..Markup::html(text) };
     let html = match mime.as_str() {
-        m if is_xml(m) => return decoded(decode_xml(&r.body, r.content_type())),
-        "text/html" => return decoded(decode_html(&r.body, r.content_type())),
+        m if is_xml(m) => return decoded(decode_xml(&r.body, &r.content_type())),
+        "text/html" => return decoded(decode_html(&r.body, &r.content_type())),
         "" if looks_like_html() => return Markup { mime: "text/html".into(), ..decoded(decode_html(&r.body, "")) },
         m if plays(m) => return of_kind(format!(
             "<!doctype html><title>{url}</title><body style=\"margin:0;min-height:100vh;display:grid;place-items:center;background:#0e0e0e\">\
@@ -570,7 +572,7 @@ fn read_markup(r: &Response, around: Option<&'static str>) -> Markup {
              <img src=\"{url}\" style=\"max-width:100%;max-height:100vh\">"
         )),
         m if m.starts_with("text/") || m.is_empty() || m.contains("json") || m.contains("javascript") || m.contains("xml") => {
-            let (text, charset) = decode_html(&r.body, r.content_type());
+            let (text, charset) = decode_html(&r.body, &r.content_type());
             let text = escape(&text);
             let text = format!("<pre style=\"white-space:pre-wrap;overflow-wrap:anywhere\">\n{text}</pre>");
             return Markup { text, mime: if m.is_empty() { "text/plain".into() } else { mime.clone() }, charset, rules: Rules::default() };
@@ -589,7 +591,7 @@ fn plays(mime: &str) -> bool {
 pub fn attachment(r: &Response) -> Option<String> {
     let d = r.headers.get("content-disposition").unwrap_or("");
     let forced = d.split(';').next().is_some_and(|k| k.trim().eq_ignore_ascii_case("attachment"));
-    let mime = mime_essence(r.content_type());
+    let mime = mime_essence(&r.content_type());
     let shown = mime.is_empty() || plays(&mime) || is_xml(&mime) || ["text/", "image/"].iter().any(|p| mime.starts_with(p)) || mime.contains("json") || mime.contains("javascript") || mime.contains("xml");
     (forced || !shown && r.status < 400).then(|| file_name(d, &r.url))
 }

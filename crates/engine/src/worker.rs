@@ -10,7 +10,7 @@ use crate::script;
 use rustium_css::Viewport;
 use rustium_js::heap::Value;
 use rustium_js::vm::Vm;
-use rustium_net::{mime_essence, Request, Response};
+use rustium_net::{mime_essence, Embed, Request, Response};
 use rustium_url::Url;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +23,8 @@ use std::time::Instant;
 pub enum WorkerEvent {
     /// Its script has run.
     Started,
+    /// It does not ask for the same from what it loads.
+    Unwelcome(Url),
     /// Its script could not be loaded.
     Failed(String),
     /// Nobody in the worker handled an error.
@@ -112,14 +114,14 @@ pub(crate) struct Start {
     /// Those of the owner.
     pub rules: Rules,
     pub guard: Option<rustium_net::Guard>,
-    /// The sites around the page.
-    pub around: Vec<String>,
+    /// That of the page.
+    pub place: rustium_net::Place,
 }
 
 /// Starts a worker, or connects to the one that is there. An error says why
 /// that one cannot be used.
 pub(crate) fn start(s: Start) -> Result<Handle, String> {
-    let key = s.shared.then(|| (crate::core::partitioned(&s.origin, &s.around), s.url.to_string(), s.name.clone()));
+    let key = s.shared.then(|| (crate::core::partitioned(&s.origin, &s.place.around), s.url.to_string(), s.name.clone()));
     if let Some(key) = &key {
         if let Some(k) = known().get_mut(key) {
             if k.options != (s.module, s.cors) {
@@ -163,7 +165,7 @@ fn load(s: &Start, id: LoadId, ready: Option<Result<Response, String>>) -> Resul
         policy: s.rules.referrer,
         guard: s.guard.clone(),
         anonymous: s.cors == Cors::Omit,
-        around: s.around.clone(),
+        place: s.place.clone(),
         ..Request::default()
     };
     let r = match ready {
@@ -178,7 +180,7 @@ fn load(s: &Start, id: LoadId, ready: Option<Result<Response, String>>) -> Resul
         if url.origin() != s.url.origin() {
             return Err("it is on another site".into());
         }
-        let mime = mime_essence(r.content_type());
+        let mime = mime_essence(&r.content_type());
         if !script::is_javascript(&mime) {
             return Err(format!("its type is \"{mime}\""));
         }
@@ -186,8 +188,21 @@ fn load(s: &Start, id: LoadId, ready: Option<Result<Response, String>>) -> Resul
     url.fragment = s.url.fragment.clone();
     // What has no response of its own follows the rules of its owner.
     let mut rules = if matches!(url.scheme.as_str(), "http" | "https" | "file") { Rules::of(&r) } else { s.rules.clone() };
+    if !matches!(url.scheme.as_str(), "http" | "https" | "file") {
+        rules.embed_like(&s.rules);
+    }
+    if s.rules.insecure {
+        rules.embed_like(&Default::default());
+    }
+    if !s.shared && rules.embed == Embed::Any && (s.place.embed != Embed::Any || s.place.watch != Embed::Any) {
+        s.owner.0.send(Kind::Worker(s.owner.1), Payload::Worker(WorkerEvent::Unwelcome(s.url.clone())));
+    }
+    if !s.shared && s.place.embed != Embed::Any && rules.embed == Embed::Any {
+        return Err("it does not say what it lets in".into());
+    }
     rules.insecure = s.rules.insecure;
     rules.cluster = s.rules.cluster.clone();
+    rules.upgrade = s.place.upgrade;
     if !s.shared {
         rules.features = s.rules.features.clone();
     }
@@ -217,7 +232,8 @@ fn run(s: Start, kill: Arc<AtomicBool>, ready: Option<Result<Response, String>>,
     c.tasks.clear();
     c.after.clear();
     c.origin = s.origin.clone();
-    c.around = s.around.clone();
+    c.around = s.place.around.clone();
+    c.strict = s.place.strict;
     (c.rules, c.rules.sandbox) = (rules, None);
     c.js.scripts.finish();
     c.js.scripts.module_cors = s.cors;

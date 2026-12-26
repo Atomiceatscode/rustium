@@ -233,7 +233,7 @@ function startMedia(e, url, object, fail) {
       updateMedia(e);
     };
     const headers = [['accept', '*/*']];
-    s.stop = load({ parts: N.url(url), method: 'GET', headers, body: null, mode: cross === null ? 'no-cors' : 'cors', credentials: cross === 'use-credentials' || cross === null ? 'include' : 'same-origin', live: true, media: true }, (err, r) => {
+    s.stop = load({ parts: N.url(url), method: 'GET', headers, body: null, mode: cross === null ? 'no-cors' : 'cors', credentials: cross === 'use-credentials' || cross === null ? 'include' : 'same-origin', live: true, media: true, destination: e instanceof HTMLAudioElement ? 'audio' : 'video' }, (err, r) => {
       if (s.turn !== turn) return;
       if (err || r.status >= 400) { end(true); return; }
       if (r.feed) { r.feed((err, b) => { if (err) end(true); else if (b) bytes(new Uint8Array(b)); else end(); }); return; }

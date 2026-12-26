@@ -86,6 +86,27 @@ pub struct Timed {
     pub rest: Option<(Box<rustium_net::Timing>, u16, String)>,
 }
 
+/// Something that a page did not get, or would not have got, because it does
+/// not say that it can be embedded.
+pub struct Unwelcome {
+    pub url: Url,
+    pub dest: String,
+    /// Whether that is reported for the header which only reports, and for the
+    /// one that counts.
+    pub told: [bool; 2],
+}
+impl Unwelcome {
+    pub(crate) fn of(url: &Url, request: &Request, r: &Result<Response, String>) -> Option<Unwelcome> {
+        let told = match r {
+            Ok(r) => [r.headers.get(":unwelcome").is_some(), false],
+            Err(e) => [e.ends_with("reported"), e.starts_with(rustium_net::UNWELCOME)],
+        };
+        let dest = request.headers.iter().find(|h| h.0.eq_ignore_ascii_case("sec-fetch-dest")).map_or("", |h| h.1.as_str());
+        let dest = if dest == "empty" { "" } else { dest }.to_string();
+        (told[0] || told[1]).then(|| Unwelcome { url: request.first.as_ref().unwrap_or(url).clone(), dest, told })
+    }
+}
+
 pub enum Payload {
     Response(Response),
     /// A piece of a response that is still loading.
@@ -97,6 +118,7 @@ pub enum Payload {
     Carrier(rustium_net::CarrierEvent),
     Worker(crate::worker::WorkerEvent),
     Timing(Box<Timed>),
+    Unwelcome(Box<Unwelcome>),
     /// News in a form that the boot code reads.
     News(Vec<crate::post::Item>),
     Nothing,
@@ -144,7 +166,7 @@ impl Fetcher {
                     if let Some(r) = response.as_ref().ok().filter(|_| !job.request.anonymous) {
                         let q = &job.request;
                         let near = q.initiator.as_ref().or(q.referrer.as_ref()).filter(|_| !q.navigation).map(rustium_net::site);
-                        clear_storage(r, &near.into_iter().chain(q.around.iter().cloned()).collect::<Vec<_>>());
+                        clear_storage(r, &near.into_iter().chain(q.place.around.iter().cloned()).collect::<Vec<_>>());
                     }
                     let response = match (response, steps) {
                         (Ok(r), Some((f, hops))) if rustium_net::is_redirect(&r) => {
@@ -157,6 +179,9 @@ impl Fetcher {
                         let rest = response.as_ref().ok().and_then(|r| Some((r.timing.clone()?, r.status, r.content_type().to_string())));
                         let timed = Timed { url: job.url.clone(), initiator, cors, blocking, start, end: std::time::Instant::now(), rest };
                         deliver(Reply { load: job.load, kind: Kind::Timing, result: Ok(Payload::Timing(Box::new(timed))) });
+                    }
+                    if let Some(u) = Unwelcome::of(&job.url, &job.request, &response).filter(|_| job.kind != Kind::Document) {
+                        deliver(Reply { load: job.load, kind: Kind::Timing, result: Ok(Payload::Unwelcome(Box::new(u))) });
                     }
                     let result = run(&job, response);
                     deliver(Reply { load: job.load, kind: job.kind, result });
@@ -311,7 +336,7 @@ fn run(job: &Job, response: Result<Response, String>) -> Result<Payload, String>
         Kind::Image(_) | Kind::Icon => {
             // A malformed image must not take the worker down with it.
             let fragment = job.url.fragment.as_deref().unwrap_or("");
-            let decoded = std::panic::catch_unwind(|| decode_part(&r.body, r.content_type(), fragment));
+            let decoded = std::panic::catch_unwind(|| decode_part(&r.body, &r.content_type(), fragment));
             // Only the further pictures of those that move are needed later.
             let moves = std::panic::catch_unwind(|| crate::moving::is_moving(&r.body)).unwrap_or(false);
             let body = |r: &mut Response| if moves { std::mem::take(&mut r.body) } else { Vec::new() };

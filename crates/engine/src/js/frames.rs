@@ -1572,10 +1572,13 @@ fn show_new(vm: &mut Vm, ctx: u32, load: Option<LoadId>, url: &Url, html: &Marku
         new.domain = heir.domain.clone();
         rules.referrer = heir.rules.referrer;
         rules.keyed = heir.rules.keyed;
+        rules.embed_like(&heir.rules);
         rules.csp.splice(0..0, heir.rules.csp.iter().cloned());
     } else if matches!(url.scheme.as_str(), "blob" | "data") {
         rules.csp.splice(0..0, outer.rules.csp.iter().cloned());
+        rules.embed_like(&outer.rules);
     }
+    rules.upgrade = (inherits || element.is_some()) && crate::policy::upgrades(&outer.rules);
     new.rules = rules;
     new.set_clock();
     if !allows("allow-same-origin") {
@@ -1602,6 +1605,9 @@ fn show_new(vm: &mut Vm, ctx: u32, load: Option<LoadId>, url: &Url, html: &Marku
     if let (Some(n), Some(outer)) = (element, core_of(vm, parent)) {
         let own = outer.origin.clone();
         new.rules.insecure = !outer.is_secure();
+        if new.rules.insecure {
+            new.rules.embed_like(&Default::default());
+        }
         let doc = &core_ref(vm).doc;
         // Where a page goes that has no address of its own is up to it.
         let given = doc.attr(n, "src").and_then(|s| outer.base.join(s.trim()).ok()).filter(|u| matches!(u.scheme.as_str(), "http" | "https"));
@@ -1834,8 +1840,8 @@ fn load(vm: &mut Vm, ctx: u32, mut url: Url, mut request: Request, how: How) {
         within(vm, parent, |vm| {
             let core = core(vm);
             let using = if core.is_holder(n) { Use::Object } else { Use::Frame };
-            request.around = core.ring();
-            if url.scheme == "http" && crate::policy::upgrades(&core.rules.csp) {
+            request.place = core.place_within();
+            if url.scheme == "http" && crate::policy::upgrades(&core.rules) {
                 url.scheme = "https".into();
             }
             permitted = url.scheme == "about" || core.may_use(using, &url, &url, &Asker::default());
@@ -1898,7 +1904,9 @@ pub(crate) fn receive(vm: &mut Vm, reply: Reply) -> Option<Reply> {
         let parent = frames(vm).contexts[ctx as usize].parent;
         let parent = realm_of_context(vm, parent);
         within(vm, parent, |vm| core(vm).tell_violations(None));
+        let mut first = None;
         if let Some((url, initiator, start)) = frames(vm).contexts[ctx as usize].timed.take() {
+            first = Some(url.clone());
             let rest = match &reply.result {
                 Ok(Payload::Response(r)) => r.timing.clone().map(|t| (t, r.status, r.content_type().to_string())),
                 _ => None,
@@ -1908,7 +1916,19 @@ pub(crate) fn receive(vm: &mut Vm, reply: Reply) -> Option<Reply> {
             let t = crate::fetcher::Timed { url, initiator, cors: false, blocking: false, start, end, rest };
             within(vm, parent, |vm| window::timed(vm, t));
         }
-        document_came(vm, ctx, reply.load, reply.result);
+        // What it says about being embedded, which the page around it demands.
+        if let Some(u) = first.as_ref().and_then(|u| {
+            let plain = Request::default();
+            match &reply.result {
+                Ok(Payload::Response(r)) if r.headers.get(":unwelcome").is_some() => Some(crate::fetcher::Unwelcome { url: u.clone(), dest: String::new(), told: [true, false] }),
+                Err(e) => crate::fetcher::Unwelcome::of(u, &plain, &Err(e.clone())),
+                _ => None,
+            }
+        }) {
+            let dest = frames(vm).contexts[ctx as usize].element.map_or("iframe", |n| element_name(core_ref(vm), n));
+            within(vm, parent, |vm| window::unwelcome(vm, "corp", &u.url, dest, u.told));
+        }
+        document_came(vm, ctx, reply.load, reply.result, first);
         let c = &mut frames(vm).contexts[ctx as usize];
         if let Some(old) = old.filter(|_| c.open && c.realm != realm) {
             let was_fresh = std::mem::replace(&mut c.fresh, false);
@@ -1941,7 +1961,7 @@ pub(crate) fn receive(vm: &mut Vm, reply: Reply) -> Option<Reply> {
     }
 }
 
-fn document_came(vm: &mut Vm, ctx: u32, load: LoadId, result: Result<Payload, String>) {
+fn document_came(vm: &mut Vm, ctx: u32, load: LoadId, result: Result<Payload, String>, first: Option<Url>) {
     let framed = outside(vm, ctx).is_some();
     let (origin, charset) = {
         let parent = frames(vm).contexts[ctx as usize].parent;
@@ -1965,11 +1985,8 @@ fn document_came(vm: &mut Vm, ctx: u32, load: LoadId, result: Result<Payload, St
                 return;
             }
             let around = (r.url.origin() == origin).then_some(charset);
-            let denied = r.headers.get("x-frame-options").map(|v| v.trim().to_ascii_lowercase()).is_some_and(|v| match v.as_str() {
-                "deny" => true,
-                "sameorigin" => r.url.origin() != origin,
-                _ => false,
-            });
+            // A page that lets only willing data in wants the same of its frames.
+            let plain = matches!(r.url.scheme.as_str(), "http" | "https");
             let rules = crate::policy::Rules::of(&r);
             let mut above = Vec::new();
             let mut next = outside(vm, ctx);
@@ -1978,8 +1995,28 @@ fn document_came(vm: &mut Vm, ctx: u32, load: LoadId, result: Result<Payload, St
                 above.push(core_of(vm, realm).filter(|c| !c.origin.starts_with("null")).and_then(|c| Url::parse(&c.origin).ok()));
                 next = outside(vm, c);
             }
+            let framing = r.headers.all("x-frame-options").unwrap_or_default().to_ascii_lowercase();
+            let mut framing: Vec<&str> = framing.split(',').map(|v| v.trim_matches([' ', '\t'])).collect();
+            framing.sort_unstable();
+            framing.dedup();
+            let own = r.url.origin();
+            let denied = match framing[..] {
+                ["deny"] => true,
+                ["sameorigin"] => above.iter().any(|a| a.as_ref().is_none_or(|a| a.origin() != own)),
+                ref l => l.len() > 1 && l.iter().any(|v| matches!(*v, "deny" | "sameorigin" | "allowall")),
+            };
             let welcome = crate::policy::allows_ancestors(&rules.csp, &Default::default(), &r.url, &above);
             let denied = if crate::policy::names_ancestors(&rules.csp) { !welcome } else { denied };
+            let mut unfit = false;
+            let shut = crate::policy::names_ancestors(&rules.csp) && denied;
+            if framed && plain && !shut && rules.embed == rustium_net::Embed::Any {
+                let demands = core_of(vm, outer).map(|c| [c.rules.watch, c.rules.embed].map(|e| e != rustium_net::Embed::Any)).unwrap_or_default();
+                unfit = demands[1];
+                let dest = frames(vm).contexts[ctx as usize].element.map_or("iframe", |n| element_name(core_ref(vm), n));
+                let at = first.unwrap_or_else(|| r.url.clone());
+                within(vm, outer, |vm| window::unwelcome(vm, "navigation", &at, dest, demands));
+            }
+            let denied = denied || unfit;
             if let Some(n) = holder.filter(|&n| denied && core_ref(vm).doc.is_html(n, "object")) {
                 within(vm, outer, |vm| super::holders::fail(vm, n));
                 return;

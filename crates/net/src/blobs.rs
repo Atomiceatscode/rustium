@@ -28,8 +28,13 @@ pub fn get(url: &str) -> Option<Blob> {
 
 /// The part of `len` bytes that a `Range` header asks for.
 pub fn range(header: &str, len: usize) -> Option<std::ops::Range<usize>> {
-    let (a, b) = header.trim().strip_prefix("bytes")?.trim_start().strip_prefix('=')?.trim_start().split_once('-')?;
-    let number = |s: &str| if s.trim().is_empty() { Some(None) } else { s.trim().parse::<usize>().ok().map(Some) };
+    let space = [' ', '\t'];
+    let (a, b) = header.strip_prefix("bytes")?.trim_start_matches(space).strip_prefix('=')?.split_once('-')?;
+    let number = |s: &str| match s.trim_matches(space) {
+        "" => Some(None),
+        s if s.bytes().all(|b| b.is_ascii_digit()) => s.parse::<usize>().ok().map(Some),
+        _ => None,
+    };
     let r = match (number(a)?, number(b)?) {
         (None, None) => return None,
         (None, Some(n)) => len.saturating_sub(n)..len,

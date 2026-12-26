@@ -121,7 +121,7 @@ pub(super) fn came(vm: &mut Vm, n: NodeId, result: &Result<Payload, String>) -> 
     let core_ = core(vm);
     let object = core_.doc.is_html(n, "object");
     let (kind, url) = match result {
-        Ok(Payload::Response(r)) if !object || r.status < 400 => (mime_essence(r.content_type()), r.url.clone()),
+        Ok(Payload::Response(r)) if !object || r.status < 400 => (mime_essence(&r.content_type()), r.url.clone()),
         _ if object => return fail(vm, n),
         _ => return false,
     };

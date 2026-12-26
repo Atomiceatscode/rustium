@@ -25,6 +25,12 @@ const readResponse = (l) => {
   return x;
 };
 const unpackResponse = (l) => madeOf(readResponse(l));
+/** The same, if the page may have it. */
+const admitted = (l) => {
+  const x = readResponse(l), policy = x.type === 'opaque' && x.inner.headers.filter((h) => h[0].toLowerCase() === 'cross-origin-resource-policy').map((h) => h[1]).join(', ');
+  if (policy !== false && !N.welcome(x.inner.url, policy)) throw new TypeError('The response does not allow this page to embed it.');
+  return madeOf(x);
+};
 {
   const how = (name, what) => `Failed to execute '${name}' on '${what}': `;
   const asRequest = (r, name, what) => { try { return isA(r, 'Request') ? r : new Request(r); } catch (e) { e.message = e.message.replace(/^Failed to construct 'Request': /, how(name, what)); throw e; } };
@@ -59,7 +65,7 @@ const unpackResponse = (l) => madeOf(readResponse(l));
     async match(request, o = undefined) {
       need(arguments, 1, 'match', 'Cache');
       const name = how('match', 'Cache'), opts = options(o, name), [l] = search(this.#id, asRequest(request, 'match', 'Cache'), opts, false, true);
-      return l && unpackResponse(l);
+      return l && admitted(l);
     }
     async matchAll(request = undefined, o = undefined) {
       const opts = options(o, how('matchAll', 'Cache'));
@@ -115,7 +121,7 @@ const unpackResponse = (l) => madeOf(readResponse(l));
       const opts = options(o, how('match', 'CacheStorage'), true), q = asRequest(request, 'match', 'CacheStorage');
       for (const n of opts.cacheName !== undefined ? [opts.cacheName] : this.#in(() => N.cacheNames())) {
         const id = this.#in(() => N.cacheOpen(n, false)), l = id !== null && search(id, q, opts, false, true)[0];
-        if (l) return unpackResponse(l);
+        if (l) return admitted(l);
       }
     }
     async has(name) { need(arguments, 1, 'has', 'CacheStorage'); allowed(); name = `${name}`; return this.#in(() => N.cacheOpen(name, false)) !== null; }

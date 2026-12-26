@@ -11,7 +11,7 @@ use rustium_css::{Feature, MatchContext, PseudoElement, StyleTree, Stylesheet, S
 use rustium_dom::{Document, NodeId};
 use rustium_html::{Options, Step, TreeBuilder};
 use rustium_layout::{TextRun, layout_document, Scrollbars, FontContext, Fragment, FragmentKind, PageUnits};
-use rustium_net::{decode_sheet, mime_essence, Guard, ReferrerPolicy, Request, Response};
+use rustium_net::{decode_sheet, mime_essence, Guard, Place, ReferrerPolicy, Request, Response};
 use rustium_paint::{along_run, part_of, run_length, run_piece, place_in,
     content_area, hit_test, space_below, transform_space, Bar, Space, paint, Bitmap, Canvas, Hit, Rect, Resources, Scene, Scroll,
 };
@@ -420,6 +420,8 @@ pub struct Core {
     pub(crate) ancestors: Vec<String>,
     /// The sites of these.
     pub(crate) around: Vec<String>,
+    /// For a worker: its page is safe.
+    pub(crate) strict: bool,
     pub(crate) status: u16,
     /// The object for styles is changing an attribute.
     pub(crate) by_cssom: bool,
@@ -696,6 +698,7 @@ impl Core {
             creator: None,
             ancestors: Vec::new(),
             around: Vec::new(),
+            strict: false,
             status: 200,
             by_cssom: false,
             at: None,
@@ -1000,6 +1003,20 @@ impl Core {
     pub(crate) fn storage_place(&self) -> String {
         partitioned(&self.origin, &self.around)
     }
+    /// Where its requests come from.
+    pub(crate) fn place(&self) -> Place {
+        self.placed(self.around.clone())
+    }
+    /// The same for a document that is in this one.
+    pub(crate) fn place_within(&self) -> Place {
+        self.placed(self.ring())
+    }
+    fn placed(&self, around: Vec<String>) -> Place {
+        let safe = |s: &str| s.starts_with("https:");
+        let creator = self.creator.as_ref().filter(|_| !matches!(self.url.scheme.as_str(), "http" | "https"));
+        let strict = safe(&self.origin) || self.url.scheme == "https" || creator.is_some_and(|c| c.scheme == "https") || self.around.iter().any(|s| safe(s));
+        Place { around, strict: strict || self.strict, upgrade: policy::upgrades(&self.rules), embed: self.rules.embed, watch: self.rules.watch }
+    }
     /// The sites around a document that is in this one.
     pub(crate) fn ring(&self) -> Vec<String> {
         let own = Url::parse(&self.origin).map_or("null".into(), |u| rustium_net::site(&u));
@@ -1064,7 +1081,7 @@ impl Core {
         if e.attrs.iter().any(|a| odd(&a.name) || odd(&a.value)) {
             nonce.clear();
         }
-        Asker { node: Some(n), nonce, parser_inserted, integrity: e.attr("integrity").unwrap_or("").to_string(), what: None }
+        Asker { node: Some(n), nonce, parser_inserted, integrity: e.attr("integrity").unwrap_or("").to_string(), what: None, dest: None }
     }
     /// The `referrerpolicy` of an element.
     pub(crate) fn policy_of(&self, n: NodeId) -> Option<ReferrerPolicy> {
@@ -1140,7 +1157,7 @@ impl Core {
             return false;
         }
         let mut url = url;
-        if policy::upgrades(&self.rules.csp) && url.scheme == "http" {
+        if policy::upgrades(&self.rules) && url.scheme == "http" {
             url.scheme = "https".into();
         }
         let what = match &kind {
@@ -1175,12 +1192,14 @@ impl Core {
             (Kind::Font(_), _) | (_, Some(Use::Font)) => "font",
             (Kind::Image(_) | Kind::External(_), _) => "image",
             (Kind::Preload(k), None) if k.starts_with("prefetch:") => "empty",
+            _ if asker.dest.is_some() => asker.dest.unwrap_or_default(),
             (_, Some(Use::Style)) => "style",
             (_, Some(Use::Script)) => "script",
             (_, Some(Use::Media)) => "video",
             _ => "empty",
         };
         let by_cors = cors != Cors::No || matches!(kind, Kind::Font(_));
+        let choice = matches!(kind, Kind::Image(_)) && asker.node.is_some_and(|n| self.choosing.contains(&n));
         asker.node = None;
         let integrity = asker.integrity.clone();
         if what.is_some_and(|w| !self.may_use(w, &url, &url, &asker)) {
@@ -1226,7 +1245,8 @@ impl Core {
             headers: vec![("Accept".into(), accept.into())],
             referrer: Some(from.as_ref().map_or_else(|| self.source_url(), |f| f.0.clone())),
             initiator: self.initiator(),
-            around: self.around.clone(),
+            place: self.place(),
+            set: choice,
             policy: policy.or(from.map(|f| f.1)).unwrap_or(self.referral()),
             guard: what.and_then(|w| self.guard(w, &url, &asker)),
             ..Default::default()
@@ -1464,8 +1484,8 @@ impl Core {
 
     /// Keeps the tree of another document for those that refer to it.
     fn add_external(&mut self, key: String, r: rustium_net::Response) {
-        let mime = mime_essence(r.content_type());
-        let (text, _) = rustium_net::decode_xml(&r.body, r.content_type());
+        let mime = mime_essence(&r.content_type());
+        let (text, _) = rustium_net::decode_xml(&r.body, &r.content_type());
         let mut doc = if mime.ends_with("html") && mime != "application/xhtml+xml" {
             rustium_html::parse(&text, false)
         } else {
@@ -1516,7 +1536,7 @@ impl Core {
                 self.pending_sheets = self.pending_sheets.saturating_sub(1);
                 let mut ok = false;
                 if let Ok(Payload::Response(r)) = result {
-                    let mime = mime_essence(r.content_type());
+                    let mime = mime_essence(&r.content_type());
                     // Standards mode insists on the right type.
                     let owner = self.slots[slot].owner;
                     let integrity = owner.and_then(|n| self.doc.attr(n, "integrity")).unwrap_or("");
@@ -1528,7 +1548,7 @@ impl Core {
                         let s = &self.slots[slot];
                         let own = s.owner.and_then(|n| encoding_rs::Encoding::for_label(self.doc.attr(n, "charset")?.as_bytes()));
                         let around = own.unwrap_or_else(|| crate::encoding::named(s.charset.unwrap_or(self.charset())));
-                        let (css, charset) = decode_sheet(&r.body, r.content_type(), Some(around));
+                        let (css, charset) = decode_sheet(&r.body, &r.content_type(), Some(around));
                         self.slots[slot].charset = Some(charset);
                         self.sheet_policy = r.headers.all("referrer-policy").and_then(|p| ReferrerPolicy::from_header(&p)).unwrap_or_default();
                         self.fill_slot(slot, &css, &r.url);

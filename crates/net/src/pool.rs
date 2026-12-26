@@ -266,7 +266,7 @@ impl Pool {
         tcp.set_nodelay(true)?;
         let stream = if *secure {
             crate::mark(|m| m.secure = Some(Instant::now()));
-            let name = ServerName::try_from(bare.to_string()).map_err(|_| Error::BadUrl)?;
+            let name = ServerName::try_from(bare.trim_end_matches('.').to_string()).map_err(|_| Error::BadUrl)?;
             let config = if http1 { &self.tls1 } else { &self.tls };
             let mut c = rustls::ClientConnection::new(config.clone(), name).map_err(Error::Tls)?;
             while c.is_handshaking() {

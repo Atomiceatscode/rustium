@@ -3,7 +3,7 @@
 //! integrity that it expects of what it loads.
 
 use rustium_dom::NodeId;
-use rustium_net::ReferrerPolicy;
+use rustium_net::{Embed, ReferrerPolicy};
 use rustium_url::Url;
 use std::sync::{Arc, Mutex};
 
@@ -19,6 +19,8 @@ pub(crate) struct Rules {
     /// The `Reporting-Endpoints` header, `Integrity-Policy` with whether it
     /// only reports, and `Link`.
     pub endpoints: String,
+    /// The older `Report-To` header.
+    pub groups: String,
     pub integrity: Vec<(IntegrityPolicy, bool)>,
     pub links: String,
     /// How the response came about, with its status and type.
@@ -30,6 +32,13 @@ pub(crate) struct Rules {
     pub insecure: bool,
     /// For the worker of a page: which agents it could share memory with.
     pub cluster: Option<String>,
+    /// A document around it upgrades its requests.
+    pub upgrade: bool,
+    /// What it demands of what is in it.
+    pub embed: Embed,
+    /// What it would demand, and where both kinds of reports go.
+    pub watch: Embed,
+    pub embed_to: [String; 2],
 }
 
 impl Rules {
@@ -40,7 +49,16 @@ impl Rules {
             rules.referrer = p;
         }
         rules.keyed = r.headers.get("origin-agent-cluster").and_then(|v| v.trim().strip_prefix("?1")).is_some_and(|v| v.is_empty() || v.starts_with(';'));
+        if rustium_net::is_trustworthy(&r.url) {
+            for (i, name) in ["cross-origin-embedder-policy", "cross-origin-embedder-policy-report-only"].into_iter().enumerate() {
+                let Some(v) = r.headers.all(name) else { continue };
+                let Some((word, params)) = rustium_net::mime::word(&v) else { continue };
+                *[&mut rules.embed, &mut rules.watch][i] = Embed::named(word).unwrap_or_default();
+                rules.embed_to[i] = params.into_iter().find(|p| p.0 == "report-to").and_then(|p| p.1).unwrap_or_default();
+            }
+        }
         rules.endpoints = r.headers.all("reporting-endpoints").unwrap_or_default();
+        rules.groups = r.headers.all("report-to").unwrap_or_default();
         rules.links = r.headers.all("link").unwrap_or_default();
         rules.features = r.headers.all("permissions-policy").map(|p| crate::features::Features::of_header(&p)).unwrap_or_default();
         for (name, report_only) in [("integrity-policy", false), ("integrity-policy-report-only", true)] {
@@ -65,6 +83,10 @@ impl Rules {
             Some(old) => old.split_ascii_whitespace().filter(|w| has(new, w)).collect::<Vec<_>>().join(" "),
             None => new.to_string(),
         });
+    }
+    /// What a document or worker without a response of its own takes over.
+    pub fn embed_like(&mut self, other: &Rules) {
+        (self.embed, self.watch, self.embed_to) = (other.embed, other.watch, other.embed_to.clone());
     }
     /// Whether the sandbox lets the document do something.
     pub fn permits(&self, what: &str) -> bool {
@@ -150,6 +172,8 @@ pub(crate) struct Asker {
     pub integrity: String,
     /// What a script or module is, if it is something else.
     pub what: Option<Use>,
+    /// The destination, if that does not say it all.
+    pub dest: Option<&'static str>,
 }
 
 /// Something that a policy has forbidden, or would have.
@@ -573,8 +597,8 @@ pub(crate) fn allows_policy(csp: &[Arc<Csp>], out: &Violations, name: &str, exis
     ok
 }
 /// Whether requests go to the secure address of the same place.
-pub(crate) fn upgrades(csp: &[Arc<Csp>]) -> bool {
-    csp.iter().any(|c| !c.report_only && c.get("upgrade-insecure-requests").is_some())
+pub(crate) fn upgrades(rules: &Rules) -> bool {
+    rules.upgrade || rules.csp.iter().any(|c| !c.report_only && c.get("upgrade-insecure-requests").is_some())
 }
 
 #[cfg(test)]

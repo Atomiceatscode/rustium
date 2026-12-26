@@ -88,6 +88,10 @@ pub(crate) fn worker_event(vm: &mut Vm, id: u32, result: Result<Payload, String>
             core(vm).background = core(vm).background.saturating_sub(1);
             return;
         }
+        WorkerEvent::Unwelcome(url) => {
+            let told = [core(vm).rules.watch, core(vm).rules.embed].map(|e| e != rustium_net::Embed::Any);
+            return super::window::unwelcome(vm, "worker initialization", &url, "worker", told);
+        }
         WorkerEvent::Failed(why) => {
             core(vm).background = core(vm).background.saturating_sub(1);
             vec![vm.new_str(why)]
@@ -136,8 +140,8 @@ fn new_worker(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     let referrer = core_.source_url();
     let deliver = owner.deliver.clone();
     let fetcher = core_.env.fetcher.sharing(move |r| deliver(r));
-    let around = core_.around.clone();
-    let start = worker::Start { url, name, module, shared, port: there, origin, referrer, cors, owner: (owner.clone(), id), fetcher, rules, guard, around };
+    let place = core_.place();
+    let start = worker::Start { url, name, module, shared, port: there, origin, referrer, cors, owner: (owner.clone(), id), fetcher, rules, guard, place };
     match if allowed { worker::start(start) } else { Err("a policy forbids it".into()) } {
         Ok(h) => drop(core_.js.workers.insert(id, h)),
         Err(e) => owner.send(crate::fetcher::Kind::Worker(id), Payload::Worker(WorkerEvent::Failed(e))),

@@ -7,6 +7,8 @@
 
 pub mod blobs;
 mod cache;
+mod checks;
+pub use checks::{demand, Embed, Place};
 pub mod coding;
 mod cookies;
 pub use cookies::{is_suffix as is_public_suffix, may_relax, same_site, site};
@@ -19,12 +21,14 @@ mod h3;
 mod hpack;
 mod hsts;
 mod keep;
+pub mod mime;
 pub mod parts;
 mod pool;
 mod qpack;
 mod sessions;
 mod socket;
 pub mod text;
+mod zstd;
 
 pub use cache::CacheMode;
 pub use sessions::{Carrier, CarrierDo, CarrierEvent, CarrierOptions};
@@ -74,6 +78,9 @@ pub enum Error {
     TooManyRedirects,
     /// A policy of the page forbids it.
     Blocked,
+    /// It does not allow pages like this to have it. One with other demands
+    /// may have to be told as well.
+    Unwelcome(bool),
     UnsupportedScheme(String),
     /// A port that belongs to another protocol.
     BlockedPort(u16),
@@ -84,6 +91,10 @@ pub enum Error {
     Told(String),
 }
 
+/// What the error says about responses that `Cross-Origin-Embedder-Policy`
+/// keeps out.
+pub const UNWELCOME: &str = "not allowed to be embedded";
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -92,6 +103,8 @@ impl fmt::Display for Error {
             Error::Protocol(m) => write!(f, "invalid response: {m}"),
             Error::TooManyRedirects => f.write_str("too many redirects"),
             Error::Blocked => f.write_str("blocked by a policy"),
+            Error::Unwelcome(false) => f.write_str(UNWELCOME),
+            Error::Unwelcome(true) => write!(f, "{UNWELCOME}, reported"),
             Error::UnsupportedScheme(s) => write!(f, "cannot open {s}: URLs"),
             Error::BlockedPort(p) => write!(f, "port {p} is not used for the web"),
             Error::BadUrl => f.write_str("invalid URL"),
@@ -186,7 +199,7 @@ pub fn map_hosts(rules: &str) {
     let _ = RULES.set(rules.split(',').filter_map(rule).collect());
 }
 pub(crate) fn mapped(host: &str) -> Option<String> {
-    let host = host.to_ascii_lowercase();
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
     let fits = |p: &str| match p.split_once('*') {
         Some((a, b)) => host.len() >= a.len() + b.len() && host.starts_with(a) && host.ends_with(b),
         None => p == host,
@@ -206,8 +219,9 @@ pub(crate) fn mark(f: impl FnOnce(&mut Marks)) {
 }
 
 impl Response {
-    pub fn content_type(&self) -> &str {
-        self.headers.get("content-type").unwrap_or("")
+    /// The type that its headers name, or nothing.
+    pub fn content_type(&self) -> String {
+        mime::of(&self.headers).map_or(String::new(), |m| m.to_string())
     }
     fn local(url: &Url, content_type: &str, body: Vec<u8>) -> Self {
         let headers = Headers(vec![("Content-Type".into(), content_type.into())]);
@@ -286,10 +300,13 @@ pub struct Request {
     /// The response becomes the page itself, which lets some cookies follow
     /// links from other sites.
     pub navigation: bool,
-    /// The sites of the documents around the one that asks, or that is asked
-    /// for, the nearest first. A site can't see from the cache what others
-    /// have loaded.
-    pub around: Vec<String>,
+    /// Where the document that asks is, or that is asked for. A site can't see
+    /// from the cache what others have loaded.
+    pub place: Place,
+    /// The address that led here by redirects.
+    pub first: Option<Url>,
+    /// It is one of several pictures that the page gives a choice of.
+    pub set: bool,
     /// Who gets the body while it loads.
     pub sink: Option<parts::Sink>,
 }
@@ -479,7 +496,7 @@ impl Client {
             }
             let mut r = match &self.far {
                 Some(g) => far::exchange(g, &mut url, &request)?,
-                None => self.exchange_as(&url, &request)?,
+                None => self.checked(&mut url, &request)?,
             };
             hops.push((url.clone(), r.headers.all("timing-allow-origin")));
             r.referrer = request.referrer.as_ref().and_then(|from| referrer(from, &url, request.policy));
@@ -498,7 +515,15 @@ impl Client {
         if !matches!(url.scheme.as_str(), "http" | "https") {
             return Err(Error::UnsupportedScheme(url.scheme.clone()));
         }
-        self.exchange_as(url, request)
+        self.checked(url, request)
+    }
+    /// One request and response that the page may have.
+    fn checked(&self, url: &mut Url, request: &Request) -> Result<Response, Error> {
+        let mut request = request.clone();
+        checks::before(url, &mut request)?;
+        let mut r = self.exchange_as(url, &request)?;
+        checks::after(url, &request, &mut r)?;
+        Ok(r)
     }
     /// One request and response with the name and password of the address, or
     /// those that the site got before.
@@ -609,7 +634,7 @@ impl Client {
             Some((e, _)) => fields.iter().cloned().chain(e.conditions()).collect(),
             None => fields.clone(),
         };
-        let mut to = request.sink.as_ref().map(|s| Passer::new(s, url, is_get && mode != CacheMode::NoStore));
+        let mut to = request.sink.as_ref().map(|s| Passer::new(s, url, request, is_get && mode != CacheMode::NoStore));
         let (status, headers, body) = self.send(url, request, &sent, &mut to)?;
         let now = SystemTime::now();
         if !request.anonymous {
@@ -648,7 +673,14 @@ impl Client {
         let body = match if begun { Ok(Vec::new()) } else { decode_content(&headers, body) } {
             // Nobody reads the bodies of redirects.
             Err(_) if (300..400).contains(&status) => Vec::new(),
-            r => r?,
+            Err(e) => {
+                // Only those who read it hear of that.
+                if let Some(s) = &request.sink {
+                    s.pass(parts::Part::Head(make((status, headers, Vec::new()))));
+                }
+                return Err(e);
+            }
+            Ok(b) => b,
         };
         if !begun {
             mark(|m| m.decoded = body.len());
@@ -763,7 +795,9 @@ impl Client {
         if !r.headers.iter().any(|h| h.0.eq_ignore_ascii_case("accept")) {
             add("Accept", "*/*");
         }
-        add("Accept-Encoding", "gzip, deflate, br");
+        // Parts of packed data are of no use.
+        let part = r.headers.iter().any(|h| h.0.eq_ignore_ascii_case("range"));
+        add("Accept-Encoding", if part { "identity" } else { "gzip, deflate, br, zstd" });
         if !r.headers.iter().any(|h| h.0.eq_ignore_ascii_case("accept-language")) {
             add("Accept-Language", "en-US,en;q=0.9");
         }
@@ -1029,7 +1063,7 @@ fn read_head(r: &mut impl BufRead) -> Result<(u16, Headers, bool), Error> {
     if !version.starts_with("HTTP/1.") {
         return Err(Error::Protocol("not an HTTP/1 response"));
     }
-    let code = parts.next().and_then(|c| c.parse().ok()).ok_or(Error::Protocol("bad status line"))?;
+    let code = parts.next().filter(|c| c.len() == 3).and_then(|c| c.parse().ok()).ok_or(Error::Protocol("bad status line"))?;
     let mut headers = Headers::default();
     // A name that no server can send.
     headers.0.push((":reason".into(), parts.next().unwrap_or("").trim().to_string()));
@@ -1058,6 +1092,18 @@ fn read_head(r: &mut impl BufRead) -> Result<(u16, Headers, bool), Error> {
             headers.0.push((n.trim().to_string(), v.trim_matches([' ', '\t']).to_string()));
         }
     }
+}
+
+/// The length that the headers name. What is not a number is ignored.
+fn length_of(h: &Headers) -> Result<Option<u64>, Error> {
+    let Some(all) = h.all("content-length") else { return Ok(None) };
+    let mut parts = all.split(',').map(str::trim);
+    let first = parts.next().unwrap_or("");
+    // Repeated values may be merged into a list.
+    if parts.any(|p| p != first) {
+        return Err(Error::Protocol("different lengths"));
+    }
+    Ok(first.parse().ok().filter(|_| first.bytes().all(|b| b.is_ascii_digit())))
 }
 
 /// Reads a message body. The flag says whether its end was marked, so that
@@ -1090,9 +1136,7 @@ fn read_body(r: &mut impl BufRead, method: &str, status: u16, h: &Headers) -> Re
             }
         }
     }
-    if let Some(l) = h.get("content-length") {
-        // Repeated identical values may be merged into a list.
-        let n: u64 = l.split(',').next().unwrap_or("").trim().parse().map_err(|_| Error::Protocol("bad length"))?;
+    if let Some(n) = length_of(h)? {
         if n > MAX_BODY {
             return Err(Error::Protocol("body too large"));
         }
@@ -1106,7 +1150,7 @@ fn read_body(r: &mut impl BufRead, method: &str, status: u16, h: &Headers) -> Re
 }
 
 fn decode_content(h: &Headers, mut body: Vec<u8>) -> Result<Vec<u8>, Error> {
-    let Some(codings) = h.get("content-encoding") else { return Ok(body) };
+    let Some(codings) = h.all("content-encoding") else { return Ok(body) };
     for c in codings.rsplit(',') {
         let mut out = Vec::new();
         if body.is_empty() {
@@ -1126,6 +1170,15 @@ fn decode_content(h: &Headers, mut body: Vec<u8>) -> Result<Vec<u8>, Error> {
             "br" => {
                 brotli::Decompressor::new(&body[..], 64 * 1024).take(MAX_BODY).read_to_end(&mut out)?;
             }
+            "zstd" => {
+                let mut pieces = Vec::new();
+                let mut u = coding::Unpacker::new(coding::Format::Zstd, true);
+                u.push(&body, &mut pieces).map_err(|_| Error::Protocol("bad content encoding"))?;
+                if !u.is_done() {
+                    return Err(Error::Protocol("the body is cut off"));
+                }
+                out = pieces.concat();
+            }
             _ => continue,
         }
         body = out;
@@ -1138,7 +1191,7 @@ fn decode_content(h: &Headers, mut body: Vec<u8>) -> Result<Vec<u8>, Error> {
 fn partition(url: &Url, r: &Request) -> String {
     let from = if r.navigation { Some(url) } else { r.initiator.as_ref().or(r.referrer.as_ref()) };
     let frame = from.map_or(String::new(), cookies::site);
-    let top = r.around.last().filter(|t| **t != frame);
+    let top = r.place.around.last().filter(|t| **t != frame);
     top.map_or(frame.clone(), |t| format!("{t} {frame}"))
 }
 /// Whether a `Clear-Site-Data` header names something.

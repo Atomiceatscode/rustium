@@ -221,7 +221,8 @@ fn start(vm: &mut Vm, node: Option<NodeId>, l: Link) {
                     continue;
                 }
                 let key = url.to_string();
-                ask(core, node, key, url, Some(purpose), asker, l.policy, cors);
+                let dest = ["track", "audio"].into_iter().find(|w| *w == what);
+                ask(core, node, key, url, Some(purpose), Asker { dest, ..asker }, l.policy, cors);
             }
             "prefetch" => {
                 let core = crate::js::core(vm);

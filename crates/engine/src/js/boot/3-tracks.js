@@ -240,7 +240,7 @@ function loadTrack(e) {
     if (!p) { over(null); return; }
     if (s.blob) { s.blob.then((b) => over(b === null ? null : parseVtt(decodeUtf8(b)))); return; }
     const cross = N.attribute(t.media, 'crossorigin');
-    s.stop = load({ parts: N.url(p[HREF]), method: 'GET', headers: [], body: null, mode: cross === null ? 'same-origin' : 'cors', credentials: cross?.toLowerCase() === 'use-credentials' ? 'include' : 'same-origin', initiator: 'track' }, (err, r) => {
+    s.stop = load({ parts: N.url(p[HREF]), method: 'GET', headers: [], body: null, mode: cross === null ? 'same-origin' : 'cors', credentials: cross?.toLowerCase() === 'use-credentials' ? 'include' : 'same-origin', initiator: 'track', destination: 'track' }, (err, r) => {
       if (err || r.status >= 400) { over(null); return; }
       over(parseVtt(decodeUtf8(r.bytes ?? r.bytesFor ?? new Uint8Array(0))));
     });

@@ -4,7 +4,7 @@
 use crate::cache::CacheMode;
 use crate::parts::{Part, Sink};
 use crate::sessions::{Carrier, CarrierDo, CarrierEvent, CarrierOptions, Opening};
-use crate::{lock, Client, Crossed, Error, Headers, Marks, ReferrerPolicy, Request, Response, Socket, SocketEvent, MARKS};
+use crate::{lock, Client, Crossed, Embed, Place, Error, Headers, Marks, ReferrerPolicy, Request, Response, Socket, SocketEvent, MARKS};
 use rustium_gate::{names, pack, unpack, Gate, Pack};
 use rustium_url::Url;
 use std::collections::{HashMap, HashSet};
@@ -15,6 +15,7 @@ names! {
     CacheMode { Default, NoStore, Reload, NoCache, ForceCache, OnlyIfCached }
     ReferrerPolicy { NoReferrer, NoReferrerWhenDowngrade, Origin, OriginWhenCrossOrigin, SameOrigin, StrictOrigin, StrictOriginWhenCrossOrigin, UnsafeUrl }
     Crossed { No, Origin, Site }
+    Embed { Any, Allowed, Plain }
 }
 impl Pack for Headers {
     fn put(&self, out: &mut Vec<u8>) {
@@ -40,15 +41,18 @@ impl Pack for Request {
     fn put(&self, out: &mut Vec<u8>) {
         let at = |u: &Option<Url>| u.clone().map(At);
         (self.method.clone(), self.headers.clone(), at(&self.referrer), at(&self.initiator), self.policy, self.anonymous).put(out);
-        (self.crossed, self.keep_redirects, self.cache, self.navigation, self.around.clone()).put(out);
+        (self.crossed, self.keep_redirects, self.cache, self.navigation, self.set).put(out);
+        (self.place.around.clone(), self.place.strict, self.place.upgrade, self.place.embed, self.place.watch).put(out);
         self.body.put(out);
     }
     fn get(from: &mut &[u8]) -> Option<Request> {
         type First = (String, Vec<(String, String)>, Option<At>, Option<At>, ReferrerPolicy, bool);
         let (method, headers, referrer, initiator, policy, anonymous) = First::get(from)?;
-        let (crossed, keep_redirects, cache, navigation, around) = Pack::get(from)?;
+        let (crossed, keep_redirects, cache, navigation, set) = Pack::get(from)?;
+        let (around, strict, upgrade, embed, watch) = Pack::get(from)?;
+        let place = Place { around, strict, upgrade, embed, watch };
         let (referrer, initiator) = (referrer.map(|a| a.0), initiator.map(|a| a.0));
-        Some(Request { method, headers, referrer, initiator, policy, anonymous, crossed, keep_redirects, cache, navigation, around, body: Pack::get(from)?, ..Default::default() })
+        Some(Request { method, headers, referrer, initiator, policy, anonymous, crossed, keep_redirects, cache, navigation, set, place, body: Pack::get(from)?, ..Default::default() })
     }
 }
 /// Without what only the side that asks knows.
@@ -81,6 +85,8 @@ impl Pack for Error {
             Error::Blocked => 1u8,
             Error::NotCached => 2,
             Error::BadUrl => 3,
+            Error::Unwelcome(false) => 4,
+            Error::Unwelcome(true) => 5,
             _ => 0,
         };
         (kind, self.to_string()).put(out);
@@ -91,6 +97,8 @@ impl Pack for Error {
             1 => Error::Blocked,
             2 => Error::NotCached,
             3 => Error::BadUrl,
+            4 => Error::Unwelcome(false),
+            5 => Error::Unwelcome(true),
             _ => Error::Told(text),
         })
     }

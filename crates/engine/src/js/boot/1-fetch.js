@@ -545,6 +545,7 @@ function load({ sync = false, parts, method, headers, body, mode = 'cors', crede
   const self = origin(), later = sync ? (f) => f() : queueMicrotask;
   // `far` once it was at another origin, `tainted` if that sent it elsewhere.
   const step = (parts, method, body, hops, far, tainted) => {
+    if (parts[PROTOCOL] === 'http:') parts = N.secured(parts[HREF]) ?? parts;
     chain.push(parts[HREF]);
     const request = (...a) => {
       const f = a.pop(), rest = [referrer, policy, hops ? first : undefined, chain.slice(0, -1)];
@@ -574,7 +575,7 @@ function load({ sync = false, parts, method, headers, body, mode = 'cors', crede
         timing();
         const h = [];
         let reason = local ? 'OK' : '', from = '';
-        for (let i = 0; i < pairs.length; i += 2) if (pairs[i] === ':reason') reason = pairs[i + 1]; else if (pairs[i] === ':referrer') from = pairs[i + 1]; else h.push([pairs[i].toLowerCase(), pairs[i + 1]]);
+        for (let i = 0; i < pairs.length; i += 2) if (pairs[i] === ':reason') reason = pairs[i + 1]; else if (pairs[i] === ':referrer') from = pairs[i + 1]; else if (pairs[i][0] !== ':') h.push([pairs[i].toLowerCase(), pairs[i + 1]]);
         const all = newHeaders(h, 'none');
         const location = all.get('location');
         if (checked && !allowed(all)) {

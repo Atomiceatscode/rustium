@@ -665,6 +665,9 @@ fn fetch_now(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
             None if import => crate::service::fetch(f, core.load, false, &url, &request),
             None => f.client.fetch(&url, &request).map_err(|e| e.to_string()),
         };
+        if let Some(u) = crate::fetcher::Unwelcome::of(&url, &request, &r) {
+            unwelcome(vm, "corp", &u.url, &u.dest, u.told);
+        }
         r.map(crate::fetcher::Payload::Response)
     } else {
         Err("not allowed".into())
@@ -726,6 +729,28 @@ pub(super) fn violated(vm: &mut Vm, v: crate::policy::Violation, at: Option<(Str
     }
     vm.release(mark);
 }
+/// Reports what could not be embedded. `told` says whether that is for the
+/// header which only reports, and for the one that counts.
+pub(crate) fn unwelcome(vm: &mut Vm, kind: &str, url: &Url, dest: &str, told: [bool; 2]) {
+    for (told, enforced) in told.into_iter().zip([false, true]) {
+        if !told {
+            continue;
+        }
+        let mark = vm.mark();
+        let group = core(vm).rules.embed_to[!enforced as usize].clone();
+        let url = crate::policy::blocked_name(url);
+        let args = [kind, &url, dest, &group].map(|s| {
+            let s = vm.new_str(s);
+            vm.keep(s);
+            s
+        });
+        let [kind, url, dest, group] = args;
+        if let Err(e) = hosted(vm, "unwelcome", &[kind, url, dest, group, Value::Bool(enforced)]) {
+            report(vm, e);
+        }
+        vm.release(mark);
+    }
+}
 fn request_arg(vm: &mut Vm, args: &[Value]) -> Res<(Url, Request)> {
     let url = url_arg(vm, args, 0)?;
     let method = text(vm, args, 1)?;
@@ -763,13 +788,16 @@ fn request_arg(vm: &mut Vm, args: &[Value]) -> Res<(Url, Request)> {
             }
         }
     }
+    let first = if let Value::Str(_) = arg(args, 8) { url_arg(vm, args, 8).ok() } else { None };
     let request = Request {
         method,
         headers,
         body,
         referrer,
         initiator: core(vm).initiator(),
-        around: core(vm).around.clone(),
+        place: core(vm).place(),
+        set: false,
+        first,
         policy,
         guard: None,
         crossed,
@@ -904,10 +932,15 @@ pub(crate) fn timed(vm: &mut Vm, t: crate::fetcher::Timed) {
     vm.release(mark);
 }
 fn open_socket(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
-    let url = url_arg(vm, args, 0)?;
+    let mut url = url_arg(vm, args, 0)?;
     let list = vm.array_like(arg(args, 1))?;
     let protocols = list.into_iter().map(|p| vm.to_text(p)).collect::<Res<Vec<_>>>()?;
-    let ok = core(vm).may_use(Use::Connect, &url, &url, &Asker::default());
+    let place = core(vm).place();
+    if place.upgrade && url.scheme == "ws" {
+        url.scheme = "wss".into();
+    }
+    let safe = url.scheme != "ws" || !place.strict || rustium_net::is_trustworthy(&url);
+    let ok = core(vm).may_use(Use::Connect, &url, &url, &Asker::default()) && safe;
     let one_by_one = vm.truthy(arg(args, 3));
     let core_ = core(vm);
     core_.js.next_id += 1;
@@ -1250,6 +1283,31 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             Ok(wrap_opt(vm, s))
         }),
         M::Fn("url", 1, parse_url),
+        // Whether the page may have a response of another site that it has
+        // stored, which came with this policy.
+        M::Fn("welcome", 2, |vm, _, args| {
+            let (url, policy) = (url_arg(vm, args, 0)?, text(vm, args, 1)?);
+            let core_ = core(vm);
+            let headers = vec![("sec-fetch-mode".to_string(), "no-cors".to_string())];
+            let request = Request { headers, referrer: Some(core_.source_url()), initiator: core_.initiator(), place: core_.place(), ..Default::default() };
+            let headers = rustium_net::Headers(vec![("cross-origin-resource-policy".into(), policy)]);
+            let mut r = rustium_net::Response { url: url.clone(), status: 200, headers, body: Vec::new(), referrer: None, timing: None };
+            let r = rustium_net::demand(&url, &request, &mut r).map(|_| r).map_err(|e| e.to_string());
+            if let Some(u) = crate::fetcher::Unwelcome::of(&url, &request, &r) {
+                unwelcome(vm, "corp", &u.url, &u.dest, u.told);
+            }
+            Ok(Value::Bool(r.is_ok()))
+        }),
+        // Where to ask instead, if the page wants only safe answers.
+        M::Fn("secured", 1, |vm, this, args| {
+            let mut url = url_arg(vm, args, 0)?;
+            if url.scheme != "http" || !crate::policy::upgrades(&core(vm).rules) {
+                return Ok(Value::Null);
+            }
+            url.scheme = "https".into();
+            let s = vm.new_str(url.to_string());
+            parse_url(vm, this, &[s])
+        }),
         M::Fn("setUrlPart", 3, set_url_part),
         M::Fn("pageUrl", 0, |vm, _, _| {
             let u = core(vm).url.to_string();
@@ -1339,7 +1397,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         // relative to.
         M::Fn("endpoints", 0, |vm, _, _| {
             let core = core(vm);
-            let l = vec![core.rules.endpoints.clone(), core.source_url().to_string()];
+            let l = vec![core.rules.endpoints.clone(), core.source_url().to_string(), core.rules.groups.clone()];
             Ok(strings(vm, l))
         }),
         M::Fn("trustedState", 0, |vm, _, _| Ok(Value::Num(crate::policy::trusted_state(&core(vm).rules.csp) as f64))),

@@ -9,12 +9,7 @@ pub fn mime_essence(content_type: &str) -> String {
 
 /// The encoding that a MIME type names.
 pub fn charset(content_type: &str) -> Option<&'static Encoding> {
-    content_type
-        .split(';')
-        .skip(1)
-        .filter_map(|p| p.split_once('='))
-        .find(|(k, _)| k.trim().eq_ignore_ascii_case("charset"))
-        .and_then(|(_, v)| Encoding::for_label(v.trim().trim_matches(['"', '\'']).as_bytes()))
+    crate::mime::Mime::parse(content_type).and_then(|m| Encoding::for_label(m.param("charset")?.trim_matches('\'').as_bytes()))
 }
 
 /// The text and the name of its encoding.

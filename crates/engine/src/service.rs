@@ -650,7 +650,7 @@ fn load(from: &Source, scope: &str, cache: CacheMode) -> Result<Response, (&'sta
     if !(200..300).contains(&r.status) {
         return Err(("TypeError", format!("A bad HTTP response code ({}) was received when fetching the script.", r.status)));
     }
-    let mime = mime_essence(r.content_type());
+    let mime = mime_essence(&r.content_type());
     if !script::is_javascript(&mime) {
         return Err(("SecurityError", if mime.is_empty() { "The script does not have a MIME type.".into() } else { format!("The script has an unsupported MIME type ('{mime}').") }));
     }
@@ -1322,7 +1322,7 @@ pub(crate) fn intercept(f: &Fetcher, job: Job, hops: u32) -> Option<Job> {
     if navigation {
         let load = job.load;
         let dest = job.request.headers.iter().find(|h| h.0.eq_ignore_ascii_case("sec-fetch-dest")).map(|h| h.1.clone()).unwrap_or_default();
-        return arrange(&job.url.clone(), &job.request.around.clone(), load, &dest, Item::Bytes(job.request.body.clone()), job, |j, w| pack(j, true, w), |j| answer(f, j));
+        return arrange(&job.url.clone(), &job.request.place.around.clone(), load, &dest, Item::Bytes(job.request.body.clone()), job, |j, w| pack(j, true, w), |j| answer(f, j));
     }
     let Some(worker) = watches(job.load) else { return Some(job) };
     let (items, load) = (pack(&job, false, (false, false)), job.load);
@@ -1383,6 +1383,10 @@ impl Fetcher {
                     return self.follow(job, &r, hops);
                 }
                 Some(mut r) => {
+                    let opaque = items.first().is_some_and(|k| text_of(k) == "opaque") && job.kind != Kind::Document;
+                    if let Err(e) = if opaque { rustium_net::demand(&r.url.clone(), &job.request, &mut r) } else { Ok(()) } {
+                        return self.queue(job, Some(Err(e.to_string())));
+                    }
                     r.referrer = job.request.referrer.as_ref().and_then(|from| rustium_net::referrer(from, &job.url, job.request.policy));
                     Some(Ok(r))
                 }
@@ -1422,7 +1426,7 @@ pub(crate) fn fetch(f: &Fetcher, load: LoadId, main: bool, url: &Url, request: &
     let answer: Answering = Box::new(move |a| drop(tx.send(a)));
     if main {
         let answer = move |_| answer;
-        if arrange(url, &request.around, load, "worker", Item::Null, job, |j, w| pack(j, false, w), answer).is_some() {
+        if arrange(url, &request.place.around, load, "worker", Item::Null, job, |j, w| pack(j, false, w), answer).is_some() {
             return direct(f);
         }
     } else {

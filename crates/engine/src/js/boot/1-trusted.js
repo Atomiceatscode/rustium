@@ -36,7 +36,13 @@ expose('ReportingObserver', ReportingObserver);
 
 /** The addresses that the `Reporting-Endpoints` header names. */
 const endpoints = () => {
-  const l = new Map(), [text, base] = N.endpoints();
+  const l = new Map(), [text, base, old] = N.endpoints();
+  try {
+    for (const g of old ? JSON.parse(`[${old}]`) : []) {
+      const p = N.url(g.endpoints[0].url, base);
+      if (p && /^https?:$/.test(p[PROTOCOL]) && g.max_age > 0) l.set(g.group ?? 'default', p);
+    }
+  } catch {}
   for (const m of text.matchAll(/(?:^|,)\s*([a-z*][\w\-.*]*)\s*=\s*"([^"]*)"/g)) {
     const p = N.url(m[2], base);
     if (p && /^https:$|^http:$/.test(p[PROTOCOL])) l.set(m[1], p);
@@ -82,7 +88,7 @@ const sendReports = () => {
   outgoing = [];
   for (const [parts, l] of by.values()) {
     const body = toJson(l.map(({ at, type, url, body }) => ({ age: Date.now() - at, body, type, url, user_agent: N.userAgent() })));
-    load({ parts, method: 'POST', headers: [['content-type', 'application/reports+json']], body, mode: 'cors', credentials: 'same-origin', quiet: true }, () => {});
+    load({ parts, method: 'POST', headers: [['content-type', 'application/reports+json']], body, mode: 'cors', credentials: 'same-origin', quiet: true, destination: 'report' }, () => {});
   }
 };
 register('testReport', (message, group = 'default') => giveReport('test', { message }, [group]));
@@ -114,6 +120,7 @@ class SecurityPolicyViolationEvent extends Event {
   get columnNumber() { return this.#v.columnNumber; }
 }
 expose('SecurityPolicyViolationEvent', SecurityPolicyViolationEvent);
+register('unwelcome', (type, blockedURL, destination, group, enforced) => giveReport('coep', { type, blockedURL, destination, disposition: enforced ? 'enforce' : 'reporting' }, group ? [group] : []));
 register('violated', (node, reportOnly, directive, blockedURI, originalPolicy, sample, documentURI, referrer, sourceFile, group, reports, lineNumber, columnNumber, statusCode, integrity) => {
   const groups = group ? group.split(' ') : [];
   if (integrity) return giveReport('integrity-violation', { documentURL: documentURI, blockedURL: blockedURI, destination: directive, reportOnly }, groups);
