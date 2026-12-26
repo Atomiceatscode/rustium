@@ -386,5 +386,5 @@ pub fn screen(size: (u32, u32)) -> Option<Bitmap> {
     for p in &mut pixels {
         *p = [p[2], p[1], p[0], 255];
     }
-    good.then(|| Bitmap { width: size.0, height: size.1, size: (size.0 as f32, size.1 as f32), pixels, vector: None, turned: 0, exact: None })
+    good.then(|| Bitmap { width: size.0, height: size.1, size: (size.0 as f32, size.1 as f32), pixels, vector: None, turned: 0, exact: None, wide: None })
 }

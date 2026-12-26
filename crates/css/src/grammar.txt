@@ -57,7 +57,7 @@
 <old-stops>: <old-color> <lp>{0,2} [ , [ <lp> , ]? <old-color> <lp>{0,2} ]*
 <old-turns>: <old-color> <turn-share>{0,2} [ , [ <turn-share> , ]? <old-color> <turn-share>{0,2} ]*
 <palette>: normal | light | dark | <dashed> | palette-mix( [ [ in oklab , ]^ | <space> , ]? [ <palette> && <percentage+>? ]# )
-<plain-shape>: <inset-shape> | <xywh> | <rect> | circle( [ closest-side^ | <lp+> | <side> ]? <at>? ) | ellipse( [ closest-side{1,2}^ | [ <lp+> | <side> ]{2} | <side> ]? <at>? ) | <polygon> | shape( [ nonzero^ | evenodd ]? from <position> , <shape-command># )
+<plain-shape>: <inset-shape> | <xywh> | <rect> | circle( [ closest-side^ | <lp+> | <side> ]? <at>? ) | ellipse( [ closest-side{2}^ | [ <lp+> | <side> ]{2} ]? <at>? ) | <polygon> | shape( [ nonzero^ | evenodd ]? from <position> , <shape-command># )
 <polygon>: polygon( [ [ [ nonzero round <zero> | nonzero | round <zero> ] , ]^ | [ [ nonzero^ | evenodd ] [ [ round <zero> ]^ | round <length+> ]? | round <length+> ] , ]? [ <lp> <lp> ]# )
 <position>: [ left | center | right | <lp> ] "center" | "center" [ top | bottom ] | [ left | center | right ] && [ top | center | bottom ] | [ left | center | right | <lp> ] [ top | center | bottom | <lp> ] | [ [ left | right ] <lp> ] && [ [ top | bottom ] <lp> ]
 <radial-gradient>: [ [ [ <no-ending> || in srgb ] , ]^ | [ <middle> || <old-space> ] , ]? <old-stops> | [ [ [ <no-ending> || in oklab ] , ]^ | [ <middle> || <new-space> ] , ]? <new-stops>
@@ -67,10 +67,10 @@
 <rect>: rect( [ <lp> | auto ]{4} [ [ round <zero> ]^ | round <radius> ]? )
 <repeat>: [ repeat no-repeat ]^ "repeat-x" | [ no-repeat repeat ]^ "repeat-y" | repeat-x | repeat-y | [ repeat | space | round | no-repeat ]{1,2}=
 <round>: round [ <zero>^ | <radius> ]
-<shape-command>: [ move | line ] <shape-end> | hline [ to [ <lp> | left | center | right | x-start | x-end ] | by <lp> ] | vline [ to [ <lp> | top | center | bottom | y-start | y-end ] | by <lp> ] | curve <shape-end> <shape-with> <shape-from> [ / <shape-from> ]? | smooth <shape-end> [ <shape-with> <shape-from> ]? | arc <shape-end> of <lp>{1,2} [ [ ccw^ | cw ] || [ small^ | large ] || [ [ rotate <zero-turn> ]^ | rotate <angle> ] ]? | close
+<shape-command>: [ move | line ] <shape-end> | hline [ to [ <lp> | left | center | right | x-start | x-end ] | by <lp> ] | vline [ to [ <lp> | top | center | bottom | y-start | y-end ] | by <lp> ] | curve to <position> with <shape-from> [ / <shape-from> ]? | curve by <lp>{2} with <shape-near> [ / <shape-near> ]? | smooth to <position> [ with <shape-from> ]? | smooth by <lp>{2} [ with <shape-near> ]? | arc <shape-end> of <lp>{1,2} [ [ ccw^ | cw ] || [ small^ | large ] || [ [ rotate <zero-turn> ]^ | rotate <angle> ] ]? | close
 <shape-end>: to <position> | by <lp>{2}
-<shape-from>: [ <position> | <lp>{2} ] [ from [ start | end | origin ] ]?
-<shape-with>: with | via
+<shape-from>: [ <position> | <lp>{2} ] [ [ from origin ]^ | from [ start | end ] ]?
+<shape-near>: [ <position> | <lp>{2} ] [ [ from start ]^ | from [ end | origin ] ]?
 <side>: closest-side | farthest-side | closest-corner | farthest-corner
 <size-word>: min-content | max-content | fit-content | stretch | -webkit-fill-available | -webkit-min-content | -webkit-max-content | -webkit-fit-content | -moz-available | -moz-fit-content | -moz-min-content | -moz-max-content | intrinsic | min-intrinsic
 <size>: <lp+> | <unit-size>
@@ -222,6 +222,8 @@ offset-path: none | <offset-path>
 offset-position: auto | normal | <position>
 offset-rotate: auto <zero-turn>^ | [ auto | reverse ] || <angle>
 offset: [ [ normal^ | auto | <position> ] [ [ none | <offset-path> ] [ <lp> || [ auto^ <zero-turn>^ | auto^ | [ auto | reverse ] || <angle> ] ]? ]? | [ none | <offset-path> ] [ <lp> || [ auto^ <zero-turn>^ | auto^ | [ auto | reverse ] || <angle> ] ]? ] [ [ / auto ]^ | / <position> ]?
+math-depth: auto-add | add(<integer>) | <integer>
+math-shift math-style: normal | compact
 orphans widows flex-line-count: <integer1>
 reading-flow: normal | source-order | flex-visual | flex-flow | grid-rows | grid-columns | grid-order
 reading-order: <integer>
@@ -313,3 +315,19 @@ white-space: normal | pre | nowrap | pre-wrap | pre-line | [ collapse | preserve
 white-space-collapse: collapse | preserve | preserve-breaks | preserve-spaces | break-spaces
 width height block-size inline-size: auto | <size>
 will-change: auto | <ident!auto,none,all,will-change>#
+cx cy: <lp>
+clip-rule fill-rule: <fill-rule>
+fill-opacity stroke-opacity: <factor>
+paint-order: normal | fill [ stroke markers? ]^ | fill markers stroke^ | fill markers? | stroke [ fill markers? ]^ | stroke markers fill^ | stroke markers? | markers [ fill stroke? ]^ | markers stroke fill^ | markers stroke?
+r: <lp+>
+rx ry: auto | <lp+>
+shape-rendering: auto | optimizespeed | crispedges | geometricprecision
+stroke-dasharray: none | [ <number+> | <lp+> ] [ , [ <number+> | <lp+> ] | "," [ <number+> | <lp+> ] ]*
+stroke-dashoffset: <number> | <lp>
+stroke-linecap: butt | round | square
+stroke-linejoin: miter | round | bevel
+stroke-miterlimit: <number+>
+stroke-width: <number+> | <lp+>
+text-anchor: start | middle | end
+text-rendering: auto | optimizespeed | optimizelegibility | geometricprecision
+vector-effect: none | non-scaling-stroke

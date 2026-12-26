@@ -176,7 +176,7 @@ fn pretended(size: (u32, u32), n: u32) -> Bitmap {
             }
         }
     }
-    Bitmap { width: size.0, height: size.1, size: (w as f32, h as f32), pixels, vector: None, turned: 0, exact: None }
+    Bitmap { width: size.0, height: size.1, size: (w as f32, h as f32), pixels, vector: None, turned: 0, exact: None, wide: None }
 }
 
 /// The thread of a camera.
@@ -364,7 +364,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let (to, id, black) = (vm.to_uint32(arg(args, 0))?, vm.to_uint32(arg(args, 1))?, vm.truthy(arg(args, 2)));
             let core = core(vm);
             let Some((b, clean)) = core.capture.feeds.get(&id).and_then(|f| Some((f.picture.clone()?, f.clean))) else { return Ok(Value::Undefined) };
-            let b = if black { Rc::new(Bitmap { pixels: vec![[0, 0, 0, 255]; b.pixels.len()], vector: None, exact: None, ..*b }) } else { b };
+            let b = if black { Rc::new(Bitmap { pixels: vec![[0, 0, 0, 255]; b.pixels.len()], vector: None, exact: None, wide: None, ..*b }) } else { b };
             core.show_feed(to, b, clean);
             Ok(Value::Undefined)
         }),
@@ -597,9 +597,9 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                     if let Some(f) = c.feeds.get_mut(&v) {
                         if let Some(p) = f.picture.clone() {
                             let b = if more {
-                                Arc::new(Bitmap { pixels: vec![[0, 0, 0, 255]; p.pixels.len()], vector: None, exact: None, ..*p })
+                                Arc::new(Bitmap { pixels: vec![[0, 0, 0, 255]; p.pixels.len()], vector: None, exact: None, wide: None, ..*p })
                             } else {
-                                f.copy.get_or_insert_with(|| Arc::new(Bitmap { exact: None, vector: None, ..(*p).clone() })).clone()
+                                f.copy.get_or_insert_with(|| Arc::new(Bitmap { exact: None, wide: None, vector: None, ..(*p).clone() })).clone()
                             };
                             r.recorder.picture(b);
                         }

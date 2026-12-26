@@ -1,9 +1,11 @@
 //! Background loading: worker threads that fetch URLs and decode images.
 
+use rustium_css::gradient::Space;
 use rustium_media::avif;
 use rustium_net::{mime_essence, Client, Request, Response, Socket, SocketEvent};
 use rustium_paint::Bitmap;
 use rustium_url::Url;
+use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -374,7 +376,7 @@ pub(crate) fn exact_pixels(b: &Bitmap) -> Arc<Vec<[u8; 4]>> {
     match &b.exact {
         Some(rustium_paint::Exact::Pixels(p)) => return p.clone(),
         Some(rustium_paint::Exact::File(f)) => {
-            if let Some((rgba, ..)) = decode_rgba(f).or_else(|| decode_rgba(&mend_png(f)?)) {
+            if let Some((rgba, ..)) = decode_rgba(f, Space::Srgb).or_else(|| decode_rgba(&mend_png(f)?, Space::Srgb)) {
                 if (rgba.width(), rgba.height()) == (b.width, b.height) {
                     return Arc::new(rgba.as_chunks::<4>().0.to_vec());
                 }
@@ -384,35 +386,46 @@ pub(crate) fn exact_pixels(b: &Bitmap) -> Arc<Vec<[u8; 4]>> {
     }
     Arc::new(b.pixels.iter().map(crate::js::straight).collect())
 }
+/// The picture with its wide colours at hand, if it has any.
+pub(crate) fn with_wide(b: Rc<Bitmap>) -> Rc<Bitmap> {
+    let Some(rustium_paint::Wide::File(f)) = &b.wide else { return b };
+    let found = decode_rgba(f, Space::DisplayP3).or_else(|| decode_rgba(&mend_png(f)?, Space::DisplayP3));
+    let found = found.map(|x| x.0).filter(|p| (p.width(), p.height()) == (b.width, b.height));
+    let wide = found.map(|p| rustium_paint::Wide::Pixels(Arc::new(Bitmap::from_rgba(p.width(), p.height(), &p).pixels)));
+    Rc::new(Bitmap { wide, ..(*b).clone() })
+}
 fn decode_picture(bytes: &[u8]) -> Option<Bitmap> {
-    let (rgba, orientation, exif, (w, h)) = decode_rgba(bytes)?;
+    let (rgba, orientation, exif, (w, h), wide) = decode_rgba(bytes, Space::Srgb)?;
     let own = own_size(&exif, w, h);
     let mut b = Bitmap::from_rgba(rgba.width(), rgba.height(), &rgba);
     b.turned = orientation.map_or(0, |o| o.to_exif());
     if rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 255 && *p != [0; 4]) {
         b.exact = Some(rustium_paint::Exact::File(Arc::new(bytes.to_vec())));
     }
+    if wide {
+        b.wide = Some(rustium_paint::Wide::File(Arc::new(bytes.to_vec())));
+    }
     if let Some((w, h)) = own {
         b.size = if b.turned > 4 { (h, w) } else { (w, h) };
     }
     Some(b)
 }
-type Decoded = (image::RgbaImage, Option<image::metadata::Orientation>, Vec<u8>, (f32, f32));
+type Decoded = (image::RgbaImage, Option<image::metadata::Orientation>, Vec<u8>, (f32, f32), bool);
 /// The pixels of a file, how they were turned, its notes, and its size before
-/// it was turned.
-fn decode_rgba(bytes: &[u8]) -> Option<Decoded> {
+/// it was turned. The last tells whether it has more colours than sRGB.
+fn decode_rgba(bytes: &[u8], space: Space) -> Option<Decoded> {
     if avif::is(bytes) {
         let (raw, turned) = if avif::stays(bytes) { avif::still(bytes).map(|s| (s.raw, s.turned))? } else { (avif::sequence(bytes)?.0.into_iter().next()?.0, 1) };
         let (w, h) = raw.size;
         let mut img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(w as u32, h as u32, raw.rgba((0, 0, w, h))?.into_flattened())?);
         let o = image::metadata::Orientation::from_exif(turned)?;
         img.apply_orientation(o);
-        return Some((img.into_rgba8(), Some(o), Vec::new(), (w as f32, h as f32)));
+        return Some((img.into_rgba8(), Some(o), Vec::new(), (w as f32, h as f32), false));
     }
     if is_jxl(bytes) {
         let img = decode_jxl(bytes)?;
         let size = (img.width() as f32, img.height() as f32);
-        return Some((img, None, Vec::new(), size));
+        return Some((img, None, Vec::new(), size, false));
     }
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
@@ -421,13 +434,24 @@ fn decode_rgba(bytes: &[u8]) -> Option<Decoded> {
     reader.limits(limits);
     let mut decoder = reader.into_decoder().ok()?;
     let exif = image::ImageDecoder::exif_metadata(&mut decoder).ok().flatten().unwrap_or_default();
+    let profile = image::ImageDecoder::icc_profile(&mut decoder).ok().flatten().and_then(|p| crate::icc::Profile::read(&p)).filter(|p| !p.is_plain());
     let orientation = image::ImageDecoder::orientation(&mut decoder).ok();
     let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
     let size = (img.width() as f32, img.height() as f32);
     if let Some(o) = orientation {
         img.apply_orientation(o);
     }
-    Some((img.into_rgba8(), orientation, exif, size))
+    let mut img = img.into_rgba8();
+    if let Some(p) = &profile {
+        p.convert(&mut img, space);
+    } else if space == Space::DisplayP3 {
+        let change = rustium_paint::spaces::Change::new(Space::Srgb, space);
+        for p in img.as_chunks_mut::<4>().0 {
+            let c = change.pixel([p[0], p[1], p[2], 255]);
+            p[..3].copy_from_slice(&c[..3]);
+        }
+    }
+    Some((img, orientation, exif, size, profile.is_some()))
 }
 /// Whether it is a JPEG XL file, either plain or in boxes.
 fn is_jxl(b: &[u8]) -> bool {

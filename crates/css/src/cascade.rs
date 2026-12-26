@@ -406,9 +406,10 @@ impl StyleTree {
 
 impl Stylist {
     /// `author` sheets are in document order, with imports already expanded.
-    pub fn new(author: &[Rc<Stylesheet>], viewport: Viewport, quirks: bool) -> Self {
+    pub fn new(author: &[Rc<Stylesheet>], viewport: Viewport, quirks: bool, math: bool) -> Self {
         thread_local! {
             static UA: Rc<Stylesheet> = Rc::new(Stylesheet::parse(UA_CSS));
+            static MATH: Rc<Stylesheet> = Rc::new(Stylesheet::parse(include_str!("mathml.css")));
             static QUIRKS: Rc<Stylesheet> = Rc::new(Stylesheet::parse(QUIRKS_CSS));
         }
         CACHE.with(|c| c.borrow_mut().retain(|_, c| Rc::strong_count(&c.rules) > 1));
@@ -416,6 +417,9 @@ impl Stylist {
         ua.add(&UA.with(Rc::clone), ORIGIN_UA, &HashMap::new(), &viewport);
         if quirks {
             ua.add(&QUIRKS.with(Rc::clone), ORIGIN_UA, &HashMap::new(), &viewport);
+        }
+        if math {
+            ua.add(&MATH.with(Rc::clone), ORIGIN_UA, &HashMap::new(), &viewport);
         }
         let mut s = Stylist {
             ua,
@@ -1534,6 +1538,7 @@ impl Stylist {
             let h = match e.ns {
                 Namespace::Html => hints::presentational_hints(doc, n, e),
                 Namespace::Svg => hints::svg_presentation_attributes(e, doc.parent(n).and_then(|p| doc.element(p)).is_none_or(|p| p.ns != Namespace::Svg)),
+                Namespace::MathMl => hints::math_attributes(e),
                 _ => Vec::new(),
             };
             if !h.is_empty() {
@@ -1626,10 +1631,7 @@ impl Stylist {
         };
         let mut s = self.inherit(parent);
         if let Some(lang) = e.attr("lang").or_else(|| e.attr("xml:lang")).filter(|_| pseudo.is_none()) {
-            let locale = Locale::from_tag(lang);
-            let casing = Casing::from_tag(lang);
-            let code = lang.trim().split(['-', '_']).next().unwrap_or("").to_ascii_lowercase();
-            let language = <[u8; 2]>::try_from(code.as_bytes()).unwrap_or(*b"  ");
+            let (locale, casing, language) = crate::style::tongue(lang);
             if locale != s.text.locale || casing != s.text.casing || language != s.text.language {
                 s.text_mut().language = language;
                 s.text_mut().locale = locale;
@@ -1638,6 +1640,9 @@ impl Stylist {
         }
         self.apply_all(&mut s, &decls, &levels, &cx);
         let finish = |s: &mut ComputedStyle| {
+            if s.display == Display::Contents && doc.element(n).is_some_and(|e| e.ns == Namespace::MathMl) {
+                s.display = Display::None;
+            }
             adjust(s, parent, is_root);
             if !matches!(s.appearance, Appearance::None | Appearance::Auto) {
                 s.restyled = matched.iter().any(|(k, l)| {
@@ -1893,7 +1898,8 @@ impl Stylist {
             }
         };
         // The colour scheme decides what colours mean.
-        for d in decls.iter().filter(|d| &*d.name == "color-scheme") {
+        // How deep it is in a formula decides the size of the font.
+        for d in decls.iter().filter(|d| matches!(&*d.name, "color-scheme" | "math-depth")) {
             run(s, d);
         }
         if s.text.dark != ctx.parent.text.dark {
@@ -2058,7 +2064,7 @@ fn adjust(s: &mut ComputedStyle, parent: &ComputedStyle, is_root: bool) {
         parent.display,
         Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
     ) || parent.display == Display::Contents && parent.item;
-    if s.is_out_of_flow() {
+    if s.is_out_of_flow() || matches!(parent.display, Display::Math | Display::InlineMath) {
         s.float = Float::None;
     }
     if is_root && s.display == Display::Contents {
@@ -2135,7 +2141,7 @@ mod tests {
 
     fn style(html: &str, css: &str, id: &str) -> ComputedStyle {
         let doc = rustium_html::parse(html, false);
-        let stylist = Stylist::new(&[Rc::new(Stylesheet::parse(css))], Viewport::default(), false);
+        let stylist = Stylist::new(&[Rc::new(Stylesheet::parse(css))], Viewport::default(), false, false);
         let tree = stylist.style_document(&doc, &MatchContext::default(), &NoFonts, None);
         let n = doc.descendants(Document::ROOT).find(|&n| doc.attr(n, "id") == Some(id)).unwrap();
         (**tree.get(n).unwrap()).clone()

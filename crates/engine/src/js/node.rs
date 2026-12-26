@@ -1268,6 +1268,8 @@ fn attach_shadow(vm: &mut Vm, this: Value, args: Args) -> Res {
         return Err(vm.type_error(format!("{what}: The provided value '{slots}' is not a valid enum value of type SlotAssignmentMode.")));
     }
     let manual_slots = slots == "manual";
+    let reference = member(vm, o, "referenceTarget")?;
+    let reference = if reference.is_nullish() { None } else { Some(vm.to_text(reference)?.to_string()) };
     let shadow = Shadow {
         host,
         open: mode == "open",
@@ -1277,6 +1279,7 @@ fn attach_shadow(vm: &mut Vm, this: Value, args: Args) -> Res {
         serializable: flag(vm, o, "serializable")?,
         declared: false,
         no_registry: false,
+        reference,
     };
     let document = doc_of(core(vm), host);
     let home = custom::registry_option(vm, o, document)?;
@@ -1930,6 +1933,27 @@ const SHADOW_ROOT: &[M] = &[
         let manual = core(vm).doc.shadow(n).is_some_and(|s| s.manual_slots);
         string(vm, if manual { "manual" } else { "named" })
     }),
+    M::GetSet(
+        "referenceTarget",
+        |vm, this, _| {
+            let n = node(vm, this)?;
+            match core(vm).doc.shadow(n).and_then(|s| s.reference.clone()) {
+                Some(id) => string(vm, id.as_str()),
+                None => Ok(Value::Null),
+            }
+        },
+        |vm, this, args| {
+            let n = node(vm, this)?;
+            let id = nullable_text(vm, args, 0)?.map(|t| t.to_string());
+            let core = core(vm);
+            if let NodeData::Shadow(s) = &mut core.doc.node_mut(n).data {
+                s.reference = id;
+            }
+            core.mark(crate::core::Dirty::Style);
+            settle(vm);
+            Ok(Value::Undefined)
+        },
+    ),
     M::GetSet("innerHTML", get_inner, set_inner),
     M::Fn("getHTML", 0, get_html),
 ];

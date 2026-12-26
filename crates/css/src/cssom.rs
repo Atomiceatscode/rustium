@@ -74,7 +74,6 @@ pub fn computed_names() -> &'static [&'static str] {
 /// Shorthands that stay as they are in a declaration block.
 const KEPT: &[&str] = &[
     "border-spacing", "mask-position",
-    "offset", "marker",
 ];
 
 /// The property that another name stands for.
@@ -885,6 +884,7 @@ pub fn expand(name: &str, value: &[Token]) -> Vec<(&'static str, String)> {
             vec![w.first().map(|t| serialize("view-timeline-name", t)), or(axis, "block"), or(Some(inset), "auto")]
         }),
         "animation" => layers(i, value, |w| animation_row(w).unwrap_or_default()),
+        "marker" => all(&serialize("marker-start", value)),
         "list-style" => {
             let mut out = all("initial");
             for t in &w {
@@ -935,6 +935,44 @@ pub fn expand(name: &str, value: &[Token]) -> Vec<(&'static str, String)> {
                 out[2].1 = serialize("column-height", t);
             }
             out
+        }
+        "offset" => {
+            // Position, path, distance, rotation, anchor.
+            let mut out = ["normal", "none", "0px", "auto", "auto"].map(str::to_string);
+            let end = w.iter().position(|t| matches!(t, [Token::Delim('/')])).unwrap_or(w.len());
+            let join = |l: &[&[Token]]| l.join(&Token::Whitespace);
+            if end < w.len() {
+                out[4] = serialize("offset-anchor", &join(&w[end + 1..]));
+            }
+            let is_box = |t: &[Token]| ident(t).ends_with("-box");
+            let is_path = |t: &[Token]| match t {
+                [Token::Function(f), ..] => !crate::math::is_math(f),
+                [Token::Url(_)] => true,
+                _ => is_box(t) || ident(t) == "none",
+            };
+            let start = w[..end].iter().position(|t| is_path(t)).unwrap_or(end);
+            if start > 0 {
+                out[0] = serialize("offset-position", &join(&w[..start]));
+            }
+            let mut rest = &w[start..end];
+            if !rest.is_empty() {
+                let n = if rest.len() > 1 && is_path(rest[1]) { 2 } else { 1 };
+                out[1] = serialize("offset-path", &join(&rest[..n]));
+                rest = &rest[n..];
+            }
+            let turns = |t: &[Token]| match t {
+                [Token::Ident(_)] => true,
+                [Token::Dimension(_, u)] => ["deg", "grad", "rad", "turn"].iter().any(|a| u.eq_ignore_ascii_case(a)),
+                _ => crate::math::gives(t, "deg"),
+            };
+            let (turn, far): (Vec<&[Token]>, Vec<&[Token]>) = rest.iter().partition(|t| turns(t));
+            if !far.is_empty() {
+                out[2] = serialize("offset-distance", &join(&far));
+            }
+            if !turn.is_empty() {
+                out[3] = serialize("offset-rotate", &join(&turn));
+            }
+            i.longhands.iter().copied().zip(out).collect()
         }
         "column-rule" | "row-rule" | "rule" => {
             // Each longhand has a list of the same shape.
@@ -1744,6 +1782,20 @@ fn put_together(name: &str, longhands: &[&str], v: &[&str], declared: bool) -> S
             }
         }
         "container" => if matches!(v[1], "normal" | "initial") { v[0].to_string() } else { format!("{} / {}", if v[0] == "initial" { "none" } else { v[0] }, v[1]) },
+        "marker" => if v[0] == v[1] && v[1] == v[2] { v[0].to_string() } else { String::new() },
+        "offset" => {
+            let usual = |k: usize| v[k] == ["normal", "none", "0px", "auto", "auto"][k] || v[k] == "initial" || k == 3 && v[k] == "auto 0deg";
+            let mut out: Vec<&str> = Vec::new();
+            if !usual(0) {
+                out.push(v[0]);
+            }
+            if !usual(1) || !usual(2) || !usual(3) || usual(0) && !usual(4) {
+                out.push(if v[1] == "initial" { "none" } else { v[1] });
+            }
+            out.extend((2..4).filter(|k| !usual(*k)).map(|k| v[k]));
+            let all = if out.is_empty() { "normal".to_string() } else { out.join(" ") };
+            if usual(4) { all } else { format!("{all} / {}", v[4]) }
+        }
         "column-rule" | "row-rule" | "rule" => {
             if v.len() == 6 && v[..3] != v[3..] {
                 return String::new();
@@ -2203,6 +2255,8 @@ fn display(d: Display) -> &'static str {
         Display::FlowRoot => "flow-root",
         Display::Flex => "flex",
         Display::InlineFlex => "inline-flex",
+        Display::Math => "block math",
+        Display::InlineMath => "math",
         Display::Grid => "grid",
         Display::InlineGrid => "inline-grid",
         Display::Table => "table",
@@ -2453,12 +2507,13 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
         }),
         "background-color" => color(s.background_fill()),
         "background-image" | "mask-image" => list(&fill.image, "none", |i| image(i, current)),
+        "mask-position" => list(&fill.position, "0% 0%", |p| format!("{} {}", lp(&p.0), lp(&p.1))),
         "background-position-x" | "-webkit-mask-position-x" => list(&fill.position, "0%", |p| lp(&p.0)),
         "background-position-y" | "-webkit-mask-position-y" => list(&fill.position, "0%", |p| lp(&p.1)),
         "background-size" | "mask-size" => list(&fill.size, "auto", |b| match b {
             BgSize::Cover => "cover".into(),
             BgSize::Contain => "contain".into(),
-            BgSize::Explicit(w, h) if *h == Size::Auto => size(w, "auto"),
+            BgSize::Explicit(w, h) if *h == Size::Auto && (*w == Size::Auto || !name.contains("mask")) => size(w, "auto"),
             BgSize::Explicit(w, h) => format!("{} {}", size(w, "auto"), size(h, "auto")),
         }),
         "background-repeat" | "mask-repeat" => list(&fill.repeat, "repeat", |r| {
@@ -2602,7 +2657,7 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
         "caption-side" => if t.caption_bottom { "bottom" } else { "top" }.into(),
         "fill" => svg_paint(&t.fill, current),
         "stroke" => svg_paint(&t.stroke, current),
-        "stroke-width" => lp(&Lp::Linear { px: t.stroke_width, pct: t.stroke_part }),
+        "stroke-width" => lp(&Lp::Linear { px: if t.stroke_part == 0.0 { t.stroke_width.max(0.0) } else { t.stroke_width }, pct: t.stroke_part }),
         "fill-rule" => if t.fill_even_odd { "evenodd" } else { "nonzero" }.into(),
         "stroke-linejoin" => match t.stroke_join {
             LineJoin::Miter => "miter",
@@ -2630,6 +2685,21 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
                 }
                 "text-decoration" if refs[3] == color(current) => compose(name, &i.longhands, &[refs[0], refs[1], refs[2], "initial"]),
                 "outline" | "border" => compose(name, &i.longhands, &refs),
+                // Computed values are written out in full.
+                "flex-flow" | "text-emphasis" => refs.join(" "),
+                "grid" => refs.join(" / "),
+                "list-style" => {
+                    let get = |l: &str| i.longhands.iter().position(|x| x.ends_with(l)).map_or("", |k| refs[k]);
+                    format!("{} {} {}", get("position"), get("image"), get("type"))
+                }
+                "border-image" if refs[0] == "none" => "none".into(),
+                "border-image" => format!("{} {} / {} / {} {}", refs[0], refs[1], refs[2], refs[3], refs[4]),
+                "offset" => {
+                    let first = if refs[0] == "normal" { String::new() } else { format!("{} ", refs[0]) };
+                    let last = if refs[4] == "auto" { String::new() } else { format!(" / {}", refs[4]) };
+                    format!("{first}{} {} {}{last}", refs[1], refs[2], refs[3])
+                }
+                "font-synthesis" => compose(name, &i.longhands, &refs).trim_end_matches("position").trim_end().to_string(),
                 "font" => {
                     let get = |l: &str| i.longhands.iter().position(|x| *x == l).map_or("", |k| refs[k]);
                     let get = |l: &str| if l == "font-weight" && get(l) == "400" { "normal".into() } else { get(l).to_string() };
@@ -2640,6 +2710,7 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
         }
         "writing-mode" | "-webkit-writing-mode" => t.writing_mode.keyword().into(),
         "text-orientation" => t.text_orientation.keyword().into(),
+        _ if s.raw(i.name).is_some_and(|v| drawn(i.name, v).is_some()) => s.raw(i.name).and_then(|v| drawn(i.name, v)).unwrap_or_default(),
         _ => match s.raw(&physical) {
             Some(v) if matches!(&v[..], [Token::Ident(k)] if k.eq_ignore_ascii_case("currentcolor")) => color(current),
             Some(v) => serialize(i.name, v),
@@ -2649,6 +2720,36 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
         },
     };
     v
+}
+
+/// Computed values of properties that only drawings have. Plain numbers are
+/// pixels there, and what cannot be negative stops at zero.
+fn drawn(name: &str, v: &[Token]) -> Option<String> {
+    let mut c = Cur::new(v, Units::default());
+    match name {
+        "d" => match v {
+            [Token::Function(f), Token::String(d), ..] if f.eq_ignore_ascii_case("path") => {
+                let path = crate::path::absolute(&crate::path::parse(d));
+                Some(format!("path(\"{}\")", crate::path::text(&path)))
+            }
+            _ => None,
+        },
+        "stop-opacity" | "flood-opacity" => match v {
+            [Token::Number(n)] => Some(num(n.clamp(0.0, 1.0))),
+            [Token::Percentage(n)] => Some(num((n / 100.0).clamp(0.0, 1.0))),
+            _ => None,
+        },
+        "stroke-dasharray" | "stroke-dashoffset" | "r" | "rx" | "ry" => {
+            let mut out = Vec::new();
+            while !c.done() {
+                let l = c.attempt(|c| c.lp()).or_else(|| c.number().map(Lp::px))?;
+                out.push(lp(&if name == "stroke-dashoffset" || l.has_pct() { l } else { Lp::px(l.resolve(0.0).max(0.0)) }));
+                c.eat(&Token::Comma);
+            }
+            (!out.is_empty()).then(|| out.join(", "))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

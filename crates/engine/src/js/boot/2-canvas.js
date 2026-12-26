@@ -188,15 +188,34 @@ expose('DOMMatrix', DOMMatrix, { alias: ['WebKitCSSMatrix', 'SVGMatrix'] });
 
 // ---- canvases ------------------------------------------------------------
 
+const SPACES = ['srgb', 'display-p3', 'srgb-linear', 'display-p3-linear'];
+/** Reads a member of a dictionary whose value is one of a list. */
+const optionOf = (o, key, list, kind, normal, what, dict) => {
+  const v = o[key];
+  if (v === undefined) return normal;
+  const s = `${v}`;
+  if (!list.includes(s)) throw new TypeError(`${what}: Failed to read the '${key}' property from '${dict}': The provided value '${s}' is not a valid enum value of type ${kind}.`);
+  return s;
+};
+const imageSettings = (o, normal, what) => {
+  if (o === undefined || o === null) return [normal, false];
+  if (typeof o !== 'object' && !callable(o)) throw new TypeError(`${what}: The provided value is not of type 'ImageDataSettings'.`);
+  return [optionOf(o, 'colorSpace', SPACES, 'PredefinedColorSpace', normal, what, 'ImageDataSettings'),
+    optionOf(o, 'pixelFormat', ['rgba-unorm8', 'rgba-float16'], 'ImageDataPixelFormat', 'rgba-unorm8', what, 'ImageDataSettings') === 'rgba-float16'];
+};
 let imageBytes;
 class ImageData {
-  #d; #w; #h;
-  static { imageBytes = (i) => [i.#d, i.#w, i.#h]; }
-  constructor(a, b, c = undefined) {
+  #d; #w; #h; #s = 'srgb'; #f = false;
+  // The pixels, width, height, colour space, and whether they are numbers of half precision.
+  static { imageBytes = (i) => [i.#d, i.#w, i.#h, i.#s, i.#f]; }
+  constructor(a, b, c = undefined, o = undefined) {
     if (arguments.length < 2) throw new TypeError(`Failed to construct 'ImageData': 2 arguments required, but only ${arguments.length} present.`);
     const bad = (m) => { throw error('IndexSizeError', `Failed to construct 'ImageData': ${m}`); };
     if (a !== null && typeof a === 'object') {
-      if (!(a instanceof global.Uint8ClampedArray)) throw new TypeError("Failed to construct 'ImageData': parameter 1 is not of type 'Uint8ClampedArray'.");
+      const half = a instanceof global.Float16Array;
+      if (!half && !(a instanceof global.Uint8ClampedArray)) throw new TypeError("Failed to construct 'ImageData': parameter 1 is not of type 'Uint8ClampedArray'.");
+      [this.#s, this.#f] = imageSettings(o, 'srgb', "Failed to construct 'ImageData'");
+      if (half !== this.#f) throw error('InvalidStateError', `Failed to construct 'ImageData': ${half ? 'Float16Array must use rgba-float16' : 'Uint8ClampedArray must use rgba-unorm8'} pixelFormat.`);
       this.#d = a; this.#w = b >>> 0;
       if (!this.#w) bad('The source width is zero or not a number.');
       if (!a.length || a.length % 4) throw error('InvalidStateError', "Failed to construct 'ImageData': The input data length is not a multiple of 4.");
@@ -205,14 +224,16 @@ class ImageData {
       if (c !== undefined && typeof c !== 'object' && c >>> 0 !== this.#h) bad('The input data length is not equal to (4 * width * height).');
     } else {
       this.#w = a >>> 0; this.#h = b >>> 0;
+      [this.#s, this.#f] = imageSettings(c, 'srgb', "Failed to construct 'ImageData'");
       if (!this.#w || !this.#h) bad(`The source ${this.#w ? 'height' : 'width'} is zero or not a number.`);
-      this.#d = new global.Uint8ClampedArray(this.#w * this.#h * 4);
+      this.#d = new global[this.#f ? 'Float16Array' : 'Uint8ClampedArray'](this.#w * this.#h * 4);
     }
     Object.defineProperty(this, 'data', { value: this.#d, enumerable: true, configurable: true });
   }
-  get width() { return this.#w; } get height() { return this.#h; } get colorSpace() { return 'srgb'; } get pixelFormat() { return 'rgba-unorm8'; }
+  get width() { return this.#w; } get height() { return this.#h; } get colorSpace() { return this.#s; } get data() { return this.#d; } get pixelFormat() { return this.#f ? 'rgba-float16' : 'rgba-unorm8'; }
 }
-extend(ImageData.prototype, { get data() { return imageBytes(this)[0]; } });
+/** What `imageBytes` gives, as eight-bit sRGB. */
+const plainBytes = (i) => { const l = imageBytes(i); return l[3] === 'srgb' && !l[4] ? l : [new global.Uint8ClampedArray(N.plainPixels(l[0], l[3], l[4])), l[1], l[2], 'srgb', false]; };
 expose('ImageData', ImageData);
 const measured = new WeakMap();
 class TextMetrics { constructor(key = 0) { secret(key); } }
@@ -225,50 +246,58 @@ class TextMetrics { constructor(key = 0) { secret(key); } }
 expose('TextMetrics', TextMetrics);
 
 const canvasOf = new WeakMap(), contextOf = new WeakMap(), canvasExtras = new WeakMap();
-const extras = (c) => { let e = canvasExtras.get(c); if (!e) canvasExtras.set(c, e = { letterSpacing: '0px', wordSpacing: '0px', fontKerning: 'auto', fontStretch: 'normal', fontVariantCaps: 'normal', textRendering: 'auto', lang: 'inherit', imageSmoothingQuality: 'low' }); return e; };
+/** What contexts were made with. */
+const settings = new WeakMap(), spaceOf = (c) => settings.get(c)?.colorSpace ?? 'srgb';
+const extras = (c) => { let e = canvasExtras.get(c); if (!e) canvasExtras.set(c, e = { imageSmoothingQuality: 'low' }); return e; };
 const contextMembers = {
   get canvas() { return canvasOf.get(this); },
-  getContextAttributes() { return { alpha: true, colorSpace: 'srgb', desynchronized: false, willReadFrequently: false }; },
+  getContextAttributes() {
+    const s = settings.get(this) ?? {};
+    return { alpha: s.alpha ?? true, colorSpace: spaceOf(this), colorType: 'unorm8', desynchronized: !!s.desynchronized, toneMapping: { mode: 'standard' }, willReadFrequently: !!s.willReadFrequently };
+  },
   getTransform() { return new DOMMatrix(N.canvasMatrix(this)); },
   measureText(text) {
     need(arguments, 1, 'measureText', 'CanvasRenderingContext2D');
-    const [w, l, r, u, d, up, down, shift] = N.canvasMeasure(this, `${text}`);
+    const [w, l, r, u, d, up, down, shift, over, under, hanging, ideographic] = N.canvasMeasure(this, `${text}`);
     const t = new TextMetrics(SECRET);
-    measured.set(t, [w, l, r, u, d, up - shift, down + shift, up - shift, down + shift, up * 0.8 - shift, -shift, -down - shift]);
+    measured.set(t, [w, l, r, u, d, up - shift, down + shift, over - shift, under + shift, hanging - shift, -shift, ideographic - shift]);
     return t;
   },
-  createImageData(w, h = undefined) {
-    if (w instanceof ImageData) return new ImageData(w.width, w.height);
+  createImageData(w, h = undefined, o = undefined) {
+    need(arguments, 1, 'createImageData', 'CanvasRenderingContext2D');
+    if (w instanceof ImageData) return new ImageData(w.width, w.height, { colorSpace: w.colorSpace, pixelFormat: w.pixelFormat });
+    if (arguments.length < 2) throw new TypeError("Failed to execute 'createImageData' on 'CanvasRenderingContext2D': parameter 1 is not of type 'ImageData'.");
     w = Math.abs(w | 0); h = Math.abs(h | 0);
     if (!w || !h) throw error('IndexSizeError', `Failed to execute 'createImageData' on 'CanvasRenderingContext2D': The source ${w ? 'height' : 'width'} is zero or not a number.`);
-    return new ImageData(w, h);
+    const [colorSpace, half] = imageSettings(o, spaceOf(this), "Failed to execute 'createImageData' on 'CanvasRenderingContext2D'");
+    return new ImageData(w, h, { colorSpace, pixelFormat: half ? 'rgba-float16' : 'rgba-unorm8' });
   },
-  getImageData(x, y, w, h) {
+  getImageData(x, y, w, h, o = undefined) {
     need(arguments, 4, 'getImageData', 'CanvasRenderingContext2D');
     x |= 0; y |= 0; w |= 0; h |= 0;
     if (!w || !h) throw error('IndexSizeError', `Failed to execute 'getImageData' on 'CanvasRenderingContext2D': The source ${w ? 'height' : 'width'} is 0.`);
     if (w < 0) { x += w; w = -w; }
     if (h < 0) { y += h; h = -h; }
-    return new ImageData(new global.Uint8ClampedArray(N.canvasRead(this, x, y, w, h)), w);
+    const [colorSpace, half] = imageSettings(o, spaceOf(this), "Failed to execute 'getImageData' on 'CanvasRenderingContext2D'");
+    return new ImageData(new global[half ? 'Float16Array' : 'Uint8ClampedArray'](N.canvasRead(this, x, y, w, h, colorSpace, half)), w, h, { colorSpace, pixelFormat: half ? 'rgba-float16' : 'rgba-unorm8' });
   },
   putImageData(data, x, y, dx = 0, dy = 0, dw = undefined, dh = undefined) {
     need(arguments, 3, 'putImageData', 'CanvasRenderingContext2D');
     if (!(data instanceof ImageData)) throw new TypeError("Failed to execute 'putImageData' on 'CanvasRenderingContext2D': parameter 1 is not of type 'ImageData'.");
-    const [b, w, h] = imageBytes(data);
+    const [b, w, h, space, half] = imageBytes(data);
     dw ??= w; dh ??= h; dx |= 0; dy |= 0; dw |= 0; dh |= 0;
     if (dw < 0) { dx += dw; dw = -dw; }
     if (dh < 0) { dy += dh; dh = -dh; }
-    N.canvasWrite(this, b, w, h, x | 0, y | 0, dx, dy, dw, dh);
+    N.canvasWrite(this, b, w, h, x | 0, y | 0, dx, dy, dw, dh, space, half);
   },
   get filter() { return N.canvasFilter(this); },
   set filter(v) { N.canvasFilter(this, `${v}`); },
-  get letterSpacing() { return extras(this).letterSpacing; },
-  set letterSpacing(v) { const n = /^(-?[\d.]+)px$/.exec(`${v}`.trim()); if (n) { extras(this).letterSpacing = `${v}`; N.canvasSpacing(this, false, Number(n[1])); } },
-  get wordSpacing() { return extras(this).wordSpacing; },
-  set wordSpacing(v) { const n = /^(-?[\d.]+)px$/.exec(`${v}`.trim()); if (n) { extras(this).wordSpacing = `${v}`; N.canvasSpacing(this, true, Number(n[1])); } },
 };
-for (const [n, l] of Object.entries({ fontKerning: ['auto', 'normal', 'none'], fontStretch: null, fontVariantCaps: null, textRendering: null, lang: null, imageSmoothingQuality: ['low', 'medium', 'high'] }))
-  Object.defineProperty(contextMembers, n, { get() { return extras(this)[n]; }, set(v) { v = `${v}`; if (!l || l.includes(v)) extras(this)[n] = v; }, enumerable: true, configurable: true });
+for (const [n, l] of Object.entries({ direction: ['ltr', 'rtl', 'inherit'], letterSpacing: null, wordSpacing: null, fontKerning: ['auto', 'normal', 'none'],
+  fontStretch: ['ultra-condensed', 'extra-condensed', 'condensed', 'semi-condensed', 'normal', 'semi-expanded', 'expanded', 'extra-expanded', 'ultra-expanded'],
+  fontVariantCaps: ['normal', 'small-caps', 'all-small-caps', 'petite-caps', 'all-petite-caps', 'unicase', 'titling-caps'],
+  textRendering: ['auto', 'optimizeSpeed', 'optimizeLegibility', 'geometricPrecision'], lang: null, imageSmoothingQuality: ['low', 'medium', 'high'] }))
+  Object.defineProperty(contextMembers, n, { get() { return n[0] === 'i' ? extras(this)[n] : N.canvasLook(this, n); }, set(v) { v = `${v}`; if (l && !l.includes(v)) return; if (n[0] === 'i') extras(this)[n] = v; else N.canvasLook(this, n, v); }, enumerable: true, configurable: true });
 for (const c of ['CanvasRenderingContext2D', 'OffscreenCanvasRenderingContext2D']) extend(global[c].prototype, contextMembers);
 // The context for windows without an element has the same members.
 {
@@ -290,32 +319,51 @@ expose('ImageBitmapRenderingContext', ImageBitmapRenderingContext);
 function getContext(canvas, kind, options, make) {
   kind = `${kind}`;
   if (kind === 'experimental-webgl') kind = 'webgl';
-  const old = contextOf.get(canvas);
-  if (old) return old.kind === kind ? old.context : null;
+  const there = () => { const old = contextOf.get(canvas); return old && (old.kind === kind ? old.context : null); };
+  const isGone = () => { if (taken.has(canvas)) throw error('InvalidStateError', "Failed to execute 'getContext' on 'HTMLCanvasElement': Cannot get context from a canvas that has transferred its control to offscreen."); };
   if (kind === 'webgl' || kind === 'webgl2') {
-    const l = lazily(0)(canvas, kind === 'webgl2', options, make(null));
-    if (!l) return null;
+    let old;
+    const l = lazily(0)(canvas, kind === 'webgl2', options, make(null), () => { isGone(); return (old = there()) !== undefined; });
+    if (!l) return old ?? null;
     make(l[1]);
-    contextOf.set(canvas, { kind, context: l[0], opaque: options?.alpha === false });
+    contextOf.set(canvas, { kind, context: l[0], opaque: l[2] });
     return l[0];
   }
   if (kind === 'webgpu' && global.isSecureContext) {
+    isGone();
+    const old = there();
+    if (old !== undefined) return old;
     const [context, surface] = gpuPart().context(canvas, make(null));
     make(surface);
     contextOf.set(canvas, { kind, context, opaque: false });
     return context;
   }
   if (kind !== '2d' && kind !== 'bitmaprenderer') return null;
-  const c = make(options?.alpha === false);
+  // The members of the dictionary, in the order of their names.
+  const o = {}, given = options !== null && options !== undefined && (typeof options === 'object' || callable(options)) ? options : {};
+  if (kind === '2d') {
+    const what = `Failed to execute 'getContext' on '${canvas instanceof OffscreenCanvas ? 'OffscreenCanvas' : 'HTMLCanvasElement'}'`, dict = 'CanvasContextCreationAttributesModule';
+    const flag = (k, d) => { const v = given[k]; return v === undefined ? d : !!v; };
+    o.alpha = flag('alpha', true);
+    o.colorSpace = optionOf(given, 'colorSpace', SPACES, 'PredefinedColorSpace', 'srgb', what, dict);
+    optionOf(given, 'colorType', ['unorm8', 'float16'], 'CanvasColorType', 'unorm8', what, dict);
+    o.desynchronized = flag('desynchronized', false);
+    o.willReadFrequently = flag('willReadFrequently', false);
+  } else o.alpha = given.alpha !== false;
+  isGone();
+  const old = there();
+  if (old !== undefined) return old;
+  const c = make(!o.alpha, o.colorSpace);
+  settings.set(c, o);
   canvasOf.set(c, canvas);
   const context = kind === '2d' ? c : new ImageBitmapRenderingContext(SECRET, c);
   if (context !== c) canvasOf.set(context, canvas);
-  contextOf.set(canvas, { kind, context, opaque: options?.alpha === false });
+  contextOf.set(canvas, { kind, context, opaque: !o.alpha });
   return context;
 }
 const asBlob = (canvas, type, quality) => { const r = N.canvasEncode(canvas, type === undefined ? 'image/png' : `${type}`, quality); return r && new Blob([r[1]], { type: r[0] }); };
 extend(global.HTMLCanvasElement.prototype, {
-  getContext(kind, options = null) { need(arguments, 1, 'getContext', 'HTMLCanvasElement'); return getContext(this, kind, options, (opaque) => typeof opaque === 'boolean' ? N.context2d(this, opaque) : this); },
+  getContext(kind, options = null) { need(arguments, 1, 'getContext', 'HTMLCanvasElement'); return getContext(this, kind, options, (opaque, space) => typeof opaque === 'boolean' ? N.context2d(this, opaque, 0, 0, space) : this); },
   toDataURL(type = 'image/png', quality = undefined) {
     if (!this.width || !this.height) return 'data:,';
     const r = N.canvasEncode(this, `${type}`, quality);
@@ -332,8 +380,8 @@ extend(global.HTMLCanvasElement.prototype, {
     const { port1, port2 } = new MessageChannel(), o = new OffscreenCanvas(this.width, this.height);
     let c = null;
     port1.onmessage = ({ data: b }) => {
-      if (this.width !== b.width) this.width = b.width;
-      if (this.height !== b.height) this.height = b.height;
+      if (this.width !== b.width) Reflect.apply(resizers.width, this, [b.width]);
+      if (this.height !== b.height) Reflect.apply(resizers.height, this, [b.height]);
       c ??= N.context2d(this, false);
       c.reset(); c.drawImage(b, 0, 0); b.close();
     };
@@ -343,6 +391,15 @@ extend(global.HTMLCanvasElement.prototype, {
 });
 // What is drawn on an offscreen canvas that belongs to an element is sent to
 // it once the script that draws is over.
+const resizers = {};
+for (const k of ['width', 'height']) {
+  const p = global.HTMLCanvasElement.prototype, d = Object.getOwnPropertyDescriptor(p, k);
+  resizers[k] = d.set;
+  extend(p, { get [k]() { return Reflect.apply(d.get, this, []); }, set [k](v) {
+    if (taken.has(this)) throw error('InvalidStateError', `Failed to set the '${k}' property on 'HTMLCanvasElement': Cannot resize canvas after call to transferControlToOffscreen().`);
+    Reflect.apply(d.set, this, [v]);
+  } });
+}
 const taken = new WeakSet(), goneCanvases = new WeakSet(), screens = new WeakMap();
 const shown = new Set();
 const showOn = (o, port) => { screens.set(o, port); shown.add(o); N.watchCanvases(); };
@@ -364,9 +421,9 @@ class OffscreenCanvas extends EventTarget {
   get width() { return this.#w; } set width(v) { this.#w = v >>> 0; this.#resize(); }
   get height() { return this.#h; } set height(v) { this.#h = v >>> 0; this.#resize(); }
   static surface(o) { return o.#c ??= N.context2d(null, false, o.#w, o.#h); }
-  getContext(kind, options = null) { if (goneCanvases.has(this)) throw error('InvalidStateError', "Failed to execute 'getContext' on 'OffscreenCanvas': OffscreenCanvas object is detached"); return getContext(this, kind, options, (opaque) => opaque === null ? null : this.#c = typeof opaque === 'boolean' ? N.context2d(null, opaque, this.#w, this.#h) : opaque); }
+  getContext(kind, options = null) { if (goneCanvases.has(this)) throw error('InvalidStateError', "Failed to execute 'getContext' on 'OffscreenCanvas': OffscreenCanvas object is detached"); return getContext(this, kind, options, (opaque, space) => opaque === null ? null : this.#c = typeof opaque === 'boolean' ? N.context2d(null, opaque, this.#w, this.#h, space) : opaque); }
   async convertToBlob({ type = 'image/png', quality } = {}) { return asBlob(offscreen(this), type, quality); }
-  transferToImageBitmap() { const c = offscreen(this); if (this.width * this.height > 2 ** 27) throw error('InvalidStateError', "Failed to execute 'transferToImageBitmap' on 'OffscreenCanvas': The canvas is too large."); const b = N.newImageBitmap(c, 0, 0, 0, 0, 0, 0, false, false); if (!N.canvasShown(c, true)) c.reset(); return b; }
+  transferToImageBitmap() { const c = offscreen(this); if (this.width * this.height > 2 ** 27) throw error('InvalidStateError', "Failed to execute 'transferToImageBitmap' on 'OffscreenCanvas': The canvas is too large."); const b = N.newImageBitmap(c, 0, 0, 0, 0, 0, 0, false, false); if (!N.canvasShown(c, true)) N.canvasWipe(c); return b; }
 }
 const offscreen = OffscreenCanvas.surface;
 delete OffscreenCanvas.surface;
@@ -400,14 +457,14 @@ extend(global, {
       await later();
       image = N.decodeImage(blobBytes(image), image.type);
       if (!image) throw error('InvalidStateError', 'The source image could not be decoded.');
-    } else if (image instanceof ImageData) image = N.bitmapFromPixels(...imageBytes(image), true);
+    } else if (image instanceof ImageData) image = N.bitmapFromData(...imageBytes(image));
     else if (image instanceof OffscreenCanvas) image = offscreen(image);
     else if (frames.is?.(image)) image = frames.bitmap(image);
     return later(N.newImageBitmap(image, x, y, w, h, o.resizeWidth ?? 0, o.resizeHeight ?? 0, o.imageOrientation === 'flipY', o.premultiplyAlpha === 'none', (o.imageOrientation === 'none' ? 1 : 0) | (o.resizeQuality === 'pixelated' ? 2 : 0)));
   },
 });
 
-copies('ImageData', (v) => v instanceof ImageData, (i, put) => { const [d, w, h] = imageBytes(i); put(d); put(w); put(h); }, (get) => { const d = get(), w = get(); get(); return new ImageData(d, w); });
+copies('ImageData', (v) => v instanceof ImageData, (i, put) => { const [d, w, h, s, f] = imageBytes(i); put(d); put(w); put(h); put(s); put(f); }, (get) => { const d = get(), w = get(), h = get(), colorSpace = get(); return new ImageData(d, w, h, { colorSpace, pixelFormat: get() ? 'rgba-float16' : 'rgba-unorm8' }); });
 /** The getters of a class as they are before a page changes them. */
 const readers = (cls, keys) => keys.map((k) => Object.getOwnPropertyDescriptor(cls.prototype, k).get);
 for (const [n, keys] of [['DOMPoint', ['x', 'y', 'z', 'w']], ['DOMRect', ['x', 'y', 'width', 'height']]]) for (const name of [n, `${n}ReadOnly`]) {
@@ -423,7 +480,7 @@ for (const name of ['DOMMatrixReadOnly', 'DOMMatrix']) {
 {
   const { ImageBitmap } = global;
   const write = (b, put) => { const l = N.imagePixels(b); if (!l) throw error('DataCloneError', 'An ImageBitmap with data from another origin could not be cloned.'); l.forEach(put.raw); };
-  const read = (raw) => { const w = raw(), h = raw(), exact = raw(); return N.bitmapFromPixels(raw(), w, h, exact); };
+  const read = (raw) => { const w = raw(), h = raw(), exact = raw(); return N.bitmapFromPixels(raw(), w, h, exact, raw()); };
   copies('ImageBitmap', (v) => v instanceof ImageBitmap && v.width > 0, write, (get) => read(get.raw));
   moves('ImageBitmap', (v) => v instanceof ImageBitmap, (b) => b.width === 0, (b, put) => { write(b, put); b.close(); }, read);
 }

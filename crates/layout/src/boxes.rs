@@ -1,6 +1,7 @@
 //! Box tree construction: turns styled elements into boxes, adding the
 //! anonymous boxes CSS requires (CSS 2 §9.2, §17.2.1; Flexbox §4).
 
+use crate::math::Formula;
 use rustium_css::flow::Turn;
 use rustium_css::tokenizer::Token;
 use rustium_css::values::{Lp, Size};
@@ -27,6 +28,8 @@ pub enum BoxKind {
     Text(Rc<str>),
     LineBreak,
     Replaced(Replaced),
+    /// An element of a formula with others in it.
+    Math(Formula),
     Flex,
     Grid,
     Table,
@@ -127,6 +130,8 @@ pub struct BoxNode {
     /// The inline element with blocks inside that this is a part of: a piece
     /// of it, or what holds some of the blocks.
     pub(crate) split: Option<NodeId>,
+    /// What its attributes say about how a formula is laid out.
+    pub(crate) said: u64,
     /// Where it comes in the document.
     pub(crate) order: u32,
 }
@@ -184,6 +189,8 @@ pub struct BoxTree {
     pub(crate) initials: HashMap<BoxId, (BoxId, Initial)>,
     /// What boxes are in, if there is more than one writing mode.
     pub(crate) parents: HashMap<BoxId, BoxId>,
+    /// The forms of the operators in formulas.
+    pub(crate) forms: HashMap<BoxId, crate::operators::Form>,
 }
 
 /// Elements nested deeper than this are not rendered, which bounds recursion.
@@ -290,6 +297,10 @@ impl BoxTree {
             b.tree.get_mut(root).children.extend(top);
         }
         b.tree.number(root);
+        if doc.has_math {
+            b.tree.forms = crate::math::forms(&b.tree, doc);
+            crate::math::note(&mut b.tree, doc);
+        }
         if let Some(n) = bars.editing {
             b.tree.show_all(n);
         }
@@ -342,6 +353,7 @@ fn node(kind: BoxKind, style: Rc<ComputedStyle>, node: Option<NodeId>, children:
         frame: Turn::default(),
         order: 0,
         split: None,
+        said: 0,
         settled: false,
     }
 }
@@ -509,13 +521,13 @@ impl Builder<'_> {
         // Nothing can be beside the root.
         let Some(&root) = out.get(start) else { return };
         let b = self.tree.get(root);
-        if !matches!(b.kind, BoxKind::BlockContainer | BoxKind::InlineContainer | BoxKind::Flex | BoxKind::Grid) {
+        if !matches!(b.kind, BoxKind::BlockContainer | BoxKind::InlineContainer | BoxKind::Flex | BoxKind::Grid | BoxKind::Math(_)) {
             return;
         }
         let (style, kids) = (b.style.clone(), b.children.clone());
         let all: Vec<BoxId> = before.into_iter().chain(kids).chain(after).collect();
         let (kind, all) = match b.kind.clone() {
-            k @ (BoxKind::Flex | BoxKind::Grid) => (k, self.blockify_children(&style, all)),
+            k @ (BoxKind::Flex | BoxKind::Grid | BoxKind::Math(_)) => (k, self.blockify_children(&style, all)),
             _ => self.block_container(&style, all),
         };
         let b = self.tree.get_mut(root);
@@ -776,6 +788,19 @@ impl Builder<'_> {
                 let kids = self.blockify_children(&style, kids);
                 node(BoxKind::Grid, style, n, kids)
             }
+            Display::Math | Display::InlineMath => {
+                let name = n.and_then(|n| self.doc.element(n)).map_or("mrow", |e| e.name.as_str());
+                let (kind, kids) = match Formula::of(name) {
+                    Some(f) => (BoxKind::Math(f), self.blockify_children(&style, kids)),
+                    None => self.block_container(&style, kids),
+                };
+                node(kind, style, n, kids)
+            }
+            Display::TableCell if n.is_some_and(|n| self.is_math(n) && self.doc.element(n).is_some_and(|e| e.name == "mtd")) => {
+                let kids = self.blockify_children(&style, kids);
+                let row = self.anonymous(BoxKind::Math(Formula::Row), &style, Display::Math, kids);
+                node(BoxKind::BlockContainer, style, n, vec![row])
+            }
             Display::Table | Display::InlineTable => {
                 let kids = self.table_children(&style, kids);
                 node(BoxKind::Table, style, n, kids)
@@ -795,7 +820,7 @@ impl Builder<'_> {
         };
         if let Some(n) = n {
             let span = |a| self.doc.attr(n, a).and_then(|v| v.trim().parse::<u32>().ok());
-            b.colspan = span("colspan").unwrap_or(1).clamp(1, 1000);
+            b.colspan = span(if self.is_math(n) { "columnspan" } else { "colspan" }).unwrap_or(1).clamp(1, 1000);
             b.rowspan = span("rowspan").unwrap_or(1).clamp(1, 65534);
             b.center_content = self.doc.is_html(n, "button")
                 || (self.doc.is_html(n, "input") && !is_tick(self.doc, n))
@@ -956,9 +981,13 @@ impl Builder<'_> {
         (BoxKind::BlockContainer, out)
     }
 
+    fn is_math(&self, n: NodeId) -> bool {
+        self.doc.has_math && self.doc.element(n).is_some_and(|e| e.ns == rustium_dom::Namespace::MathMl)
+    }
+
     fn flush_run(&mut self, style: &Rc<ComputedStyle>, run: &mut Vec<BoxId>, out: &mut Vec<BoxId>) {
         let run = std::mem::take(run);
-        let items = matches!(style.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid);
+        let items = matches!(style.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid | Display::Math | Display::InlineMath);
         if run.iter().all(|&k| self.is_blank(k) || self.is_neutral(k) || items && self.is_space(k)) {
             out.extend(run.into_iter().filter(|&k| self.is_neutral(k)));
         } else {

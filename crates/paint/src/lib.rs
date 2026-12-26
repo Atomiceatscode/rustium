@@ -13,9 +13,10 @@ mod path;
 mod rim;
 mod selection;
 mod space;
+pub mod spaces;
 mod svg;
 
-pub use bitmap::{Bitmap, Exact};
+pub use bitmap::{Bitmap, Exact, Wide};
 pub use blend::Operator;
 pub use canvas::{Bounds, Canvas, Clip, Corners, Matrix, Path, Pixel, Rect};
 pub use effects::filter;
@@ -23,7 +24,7 @@ pub use moving::{Drawing, Pictures};
 pub use path::place_on_paths;
 pub use selection::{along_run, part_of, place_in, run_length, run_piece};
 pub use space::{SPACES, space_below, transform_space, Projection, Space};
-pub use svg::{boxes as svg_boxes, outline as svg_outline, foreign_spaces, href, path_lines, render_document as render_svg, render_document_with as render_svg_with, suits as svg_suits, Stroke};
+pub use svg::{boxes as svg_boxes, outline as svg_outline, foreign_spaces, href, path_lines, render_document as render_svg, render_document_with as render_svg_with, suits as svg_suits, text_cells, Stroke, TextCell};
 
 use bitmap::{GradientPaint, GradientShape, ImagePaint};
 use blend::composite;
@@ -191,7 +192,7 @@ impl Resources {
         let make = || {
             let rows = (y0..y1).map(|y| (y * b.width) as usize);
             let pixels = rows.flat_map(|r| b.pixels[r + x0 as usize..r + x1 as usize].iter().copied()).collect();
-            Rc::new(Bitmap { width: x1 - x0, height: y1 - y0, size: ((x1 - x0) as f32, (y1 - y0) as f32), pixels, vector: None, turned: 0, exact: None })
+            Rc::new(Bitmap { width: x1 - x0, height: y1 - y0, size: ((x1 - x0) as f32, (y1 - y0) as f32), pixels, vector: None, turned: 0, exact: None, wide: None })
         };
         self.parts.entry((Rc::as_ptr(b) as usize, [x0, y0, x1, y1])).or_insert_with(make).clone()
     }
@@ -588,7 +589,7 @@ fn cut_out(canvas: &Canvas, k: f32, at: (f32, f32)) -> Option<(Bitmap, Rect)> {
     let place = |v: usize, from: i32, at: f32| (v as i32 + from) as f32 / k - at;
     let r = Rect { x0: place(left, b.x0, at.0), y0: place(top, b.y0, at.1), x1: place(right, b.x0, at.0), y1: place(bottom, b.y0, at.1) };
     let (w, h) = ((right - left) as u32, (bottom - top) as u32);
-    Some((Bitmap { width: w, height: h, size: (w as f32 / k, h as f32 / k), pixels, vector: None, turned: 1, exact: None }, r))
+    Some((Bitmap { width: w, height: h, size: (w as f32 / k, h as f32 / k), pixels, vector: None, turned: 1, exact: None, wide: None }, r))
 }
 
 /// Paints what can be seen of the page for the picture of its root.
@@ -808,6 +809,12 @@ fn clip_outline(f: &Fragment, x: f32, y: f32, c: &rustium_css::effects::ClipPath
         RefBox::Content | RefBox::Fill => boxes.content,
     };
     match &c.shape {
+        Some(shape @ rustium_css::effects::BasicShape::Path { .. }) if f.style.zoom != 1.0 && f.style.zoom > 0.0 => {
+            // Path data does not know that it is larger.
+            let mut path = effects::shape_path(shape, &Rect::new(0.0, 0.0, 0.0, 0.0));
+            path.polygons.iter_mut().flatten().for_each(|p| *p = (p.0 * f.style.zoom + area.x0, p.1 * f.style.zoom + area.y0));
+            path
+        }
         Some(shape) => effects::shape_path(shape, &area),
         None => {
             let b = &boxes.border;
@@ -1291,12 +1298,22 @@ impl<'a> Painter<'a> {
                 }
             }
         }
-        if let (Some(id), Target::Canvas(c)) = (svg::clip_reference(s), &self.target) {
-            let (r, area) = (border_box(f, x, y), cx.clip.bounds.intersect(&c.bounds()));
+        if let Some(id) = svg::clip_reference(s) {
+            let (r, probe) = (border_box(f, x, y), matches!(self.target, Target::Probe(..)));
+            let area = match &self.target {
+                Target::Canvas(c) => cx.clip.bounds.intersect(&c.bounds()),
+                Target::Probe(px, py, _) => {
+                    let (x0, y0) = (px.floor() as i32, py.floor() as i32);
+                    Bounds { x0, y0, x1: x0 + 1, y1: y0 + 1 }
+                }
+            };
             if area.is_empty() {
                 return;
             }
-            if let Some(mask) = self.outside(&area, |o| o.clip(id, &r, &cx.m, &area)) {
+            if let Some(mask) = self.outside(&area, |o| o.clip(id, &r, &cx.m, &area, s.zoom)) {
+                if probe && mask.data.first().is_none_or(|v| *v < 128) {
+                    return;
+                }
                 cx.clip = cx.clip.intersect_mask(mask);
             }
         }

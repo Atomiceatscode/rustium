@@ -3,6 +3,7 @@
 use super::classes as c;
 use super::*;
 use rustium_css::cssom;
+use rustium_css::gradient::Space;
 use rustium_css::properties::{apply, ApplyContext};
 use rustium_css::style::TextStyle;
 use rustium_css::tokenizer::{tokenize, Token};
@@ -10,6 +11,8 @@ use rustium_css::values::Cursor;
 use rustium_css::{Color, ComputedStyle};
 use rustium_layout::PageUnits;
 use rustium_paint::context2d::{Align, Baseline, Context2d, Fill, Gradient, GradientKind, Path2d, Pattern};
+use image::ImageEncoder;
+use rustium_paint::spaces;
 use rustium_paint::{Bitmap, Exact, Matrix, Operator};
 use std::cell::{Cell, RefCell};
 
@@ -23,12 +26,57 @@ pub(crate) struct Surface {
     size: Cell<(u32, u32)>,
     /// The gradients and patterns that are in use, along with the saved ones.
     styles: RefCell<Vec<[Value; 2]>>,
-    font: RefCell<Vec<Rc<str>>>,
+    /// How text is written, along with what was saved.
+    looks: RefCell<Vec<Look>>,
     changed: Cell<bool>,
     /// How often it did.
     count: Cell<u32>,
     /// What draws the picture instead of the 2D context.
     gl: Option<Rc<dyn Draws>>,
+}
+/// The attributes of a context that are about text (`CanvasTextDrawingStyles`).
+#[derive(Clone)]
+struct Look {
+    font: Rc<str>,
+    /// The style that the font alone makes.
+    base: Rc<TextStyle>,
+    letter: Rc<str>,
+    word: Rc<str>,
+    kerning: Rc<str>,
+    stretch: Rc<str>,
+    caps: Rc<str>,
+    rendering: Rc<str>,
+    lang: Rc<str>,
+    direction: Rc<str>,
+}
+impl Look {
+    fn part(&mut self, name: &str) -> Option<&mut Rc<str>> {
+        Some(match name {
+            "letterSpacing" => &mut self.letter,
+            "wordSpacing" => &mut self.word,
+            "fontKerning" => &mut self.kerning,
+            "fontStretch" => &mut self.stretch,
+            "fontVariantCaps" => &mut self.caps,
+            "textRendering" => &mut self.rendering,
+            "lang" => &mut self.lang,
+            "direction" => &mut self.direction,
+            _ => return None,
+        })
+    }
+    fn new() -> Look {
+        Look {
+            font: "10px sans-serif".into(),
+            base: default_text(),
+            letter: "0px".into(),
+            word: "0px".into(),
+            kerning: "auto".into(),
+            stretch: "normal".into(),
+            caps: "normal".into(),
+            rendering: "auto".into(),
+            lang: "inherit".into(),
+            direction: "inherit".into(),
+        }
+    }
 }
 /// Something else than a 2D context that makes the picture of a canvas.
 pub(super) trait Draws {
@@ -95,10 +143,10 @@ impl Surface {
             return;
         }
         let mut c = self.context.borrow_mut();
-        *c = blank(size, c.opaque);
+        *c = blank(size, c.opaque).with_space(c.space);
         self.size.set(size);
         *self.styles.borrow_mut() = vec![[Value::Undefined; 2]];
-        *self.font.borrow_mut() = vec!["10px sans-serif".into()];
+        *self.looks.borrow_mut() = vec![Look::new()];
         self.changed.set(true);
         self.count.set(self.count.get() + self.count.get().min(1));
     }
@@ -172,15 +220,22 @@ fn color_text(c: Color) -> String {
     }
 }
 fn parse_color(vm: &mut Vm, s: &Surface, text: &str) -> Option<Color> {
-    let tokens = tokenize(text);
+    let mut tokens = tokenize(text);
+    let relative = rustium_css::color::is_relative(&tokens);
+    if relative && tokens.iter().any(|t| t.is_ident("currentcolor")) {
+        let core = core(vm);
+        let now = s.node.and_then(|n| super::css::style_of(core, n, None)).map_or(Color::BLACK, |s| s.text.color);
+        let now = tokenize(&cssom::color(now));
+        tokens = tokens.iter().flat_map(|t| if t.is_ident("currentcolor") { now.clone() } else { vec![t.clone()] }).collect();
+    }
     let mut cursor = Cursor::new(&tokens, Default::default());
     let found = cursor.color().filter(|_| cursor.done())?;
-    if s.node.is_none() && rustium_css::color::is_relative(&tokens) {
+    if s.node.is_none() && relative {
         return None;
     }
     Some(found.unwrap_or_else(|| {
         let core = core(vm);
-        s.node.and_then(|n| core.styles.get(n)).map_or(Color::BLACK, |s| s.text.color)
+        s.node.and_then(|n| super::css::style_of(core, n, None)).map_or(Color::BLACK, |s| s.text.color)
     }))
 }
 
@@ -303,7 +358,7 @@ pub(super) fn in_pixels(vm: &mut Vm, b: Rc<Bitmap>, from: Value) -> Rc<Bitmap> {
         return b.drawn_at(w, h).unwrap_or(b);
     }
     if v.width.is_none() || v.height.is_none() {
-        return Rc::new(Bitmap { width: 0, height: 0, size: (0.0, 0.0), pixels: Vec::new(), vector: None, turned: 0, exact: None });
+        return Rc::new(Bitmap { width: 0, height: 0, size: (0.0, 0.0), pixels: Vec::new(), vector: None, turned: 0, exact: None, wide: None });
     }
     b.drawn_at(b.size.0.round() as u32, b.size.1.round() as u32).unwrap_or(b)
 }
@@ -333,6 +388,7 @@ fn draw_image(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     let (kx, ky) = (b.width as f32 / w.max(1e-6), b.height as f32 / h.max(1e-6));
     {
         let mut c = s.context.borrow_mut();
+        let b = if c.space == Space::Srgb { b } else { crate::fetcher::with_wide(b) };
         c.draw_image(&b, [from[0] * kx, from[1] * ky, from[2] * kx, from[3] * ky], to);
         c.clean &= clean;
     }
@@ -383,20 +439,26 @@ fn set_style(vm: &mut Vm, this: Value, args: &[Value], stroke: bool) -> Res {
 fn set_font(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     let s = surface(vm, this)?;
     let value = text(vm, args, 0)?;
-    if s.font.borrow().last().is_some_and(|f| **f == *value) {
+    if s.looks.borrow().last().is_some_and(|l| *l.font == *value) {
         return Ok(Value::Undefined);
     }
     let tokens = tokenize(&value);
     let core_ = core(vm);
-    let mut parent = s.node.and_then(|n| core_.styles.get(n)).map_or_else(ComputedStyle::default, |s| (**s).clone());
-    if s.node.is_none_or(|n| core_.styles.get(n).is_none()) {
-        parent.text_mut().font_size = 10.0;
-    }
+    // The styles around it only matter if the size is relative.
+    let relative = !value.contains("px") || value.contains('(');
+    let parent = s.node.and_then(|n| if relative { super::css::style_of(core_, n, None) } else { core_.styles.get(n).cloned() });
+    let root = core_.doc.document_element().filter(|_| relative).and_then(|n| super::css::style_of(core_, n, None));
+    let root_font_size = root.map_or(16.0, |s| s.text.font_size);
+    let parent = parent.unwrap_or_else(|| {
+        let mut s = ComputedStyle::default();
+        s.text_mut().font_size = 10.0;
+        Rc::new(s)
+    });
     let mut style = ComputedStyle::default();
     let done = {
         let mut fonts = core_.env.fonts.borrow_mut();
         let units = PageUnits::new(&mut fonts);
-        let cx = ApplyContext { parent: &parent, root_font_size: 16.0, viewport: core_.viewport, fonts: &units, sibling: (1, 1), element: None };
+        let cx = ApplyContext { parent: &parent, root_font_size, viewport: core_.viewport, fonts: &units, sibling: (1, 1), element: None };
         !matches!(value.trim(), "inherit" | "initial" | "unset" | "revert") && apply(&mut style, "font", &tokens, &cx).is_some()
     };
     if !done {
@@ -407,21 +469,78 @@ fn set_font(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     if t.italic {
         name.push_str("italic ");
     }
+    if t.font_options.small_caps != rustium_css::style::SmallCaps::None {
+        name.push_str("small-caps ");
+    }
     match t.font_weight {
         400.0 => {}
         700.0 => name.push_str("bold "),
         w => name.push_str(&format!("{} ", cssom::num(w))),
     }
     name.push_str(&format!("{}px {}", cssom::num(t.font_size), rustium_css::fonts::families_text(&t.font_family)));
-    if let Some(f) = s.font.borrow_mut().last_mut() {
-        *f = name.into();
+    if let Some(l) = s.looks.borrow_mut().last_mut() {
+        (l.font, l.base) = (name.into(), style.text.clone());
     }
-    let mut c = s.context.borrow_mut();
-    let old = c.state.text.clone();
-    let mut new = (*style.text).clone();
-    (new.rtl, new.letter_spacing, new.word_spacing) = (old.rtl, old.letter_spacing.clone(), old.word_spacing.clone());
-    new.line_height = old.line_height.clone();
-    c.state.text = Rc::new(new);
+    write_like(vm, &s);
+    Ok(Value::Undefined)
+}
+
+/// Makes text look as the attributes say.
+fn write_like(vm: &mut Vm, s: &Surface) {
+    let Some(l) = s.looks.borrow().last().cloned() else { return };
+    let core_ = core(vm);
+    let around = s.node.filter(|_| &*l.lang == "inherit" || &*l.direction == "inherit").and_then(|n| super::css::style_of(core_, n, None));
+    let mut style = ComputedStyle { text: l.base.clone(), ..ComputedStyle::default() };
+    {
+        let parent = style.clone();
+        let mut fonts = core_.env.fonts.borrow_mut();
+        let units = PageUnits::new(&mut fonts);
+        let cx = ApplyContext { parent: &parent, root_font_size: 16.0, viewport: core_.viewport, fonts: &units, sibling: (1, 1), element: None };
+        let kerning = if &*l.rendering == "optimizeSpeed" && &*l.kerning == "auto" { "none" } else { &*l.kerning };
+        let said = [("font-kerning", kerning, "auto"), ("font-stretch", &*l.stretch, "normal"), ("font-variant-caps", &*l.caps, "normal"), ("letter-spacing", &*l.letter, "0px"), ("word-spacing", &*l.word, "0px")];
+        for (name, v, usual) in said {
+            if v != usual {
+                let _ = apply(&mut style, name, &tokenize(v), &cx);
+            }
+        }
+        if &*l.rendering == "optimizeSpeed" {
+            let _ = apply(&mut style, "font-variant-ligatures", &tokenize("none"), &cx);
+        }
+    }
+    let t = style.text_mut();
+    t.rtl = match &*l.direction {
+        "inherit" => around.as_ref().is_some_and(|s| s.text.rtl),
+        d => d == "rtl",
+    };
+    if &*l.lang != "inherit" {
+        (t.locale, t.casing, t.language) = rustium_css::style::tongue(&l.lang);
+    } else if let Some(s) = &around {
+        (t.locale, t.casing, t.language) = (s.text.locale.clone(), s.text.casing, s.text.language);
+    }
+    s.context.borrow_mut().state.text = style.text;
+}
+
+/// Reads one of the attributes about text or, with a value, sets it.
+fn look(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+    let s = surface(vm, arg(args, 0))?;
+    let name = text(vm, args, 1)?;
+    if args.len() < 3 {
+        let v = s.looks.borrow_mut().last_mut().and_then(|l| l.part(&name).cloned());
+        return string(vm, v.as_deref().unwrap_or(""));
+    }
+    let mut v = text(vm, args, 2)?;
+    if name.ends_with("Spacing") {
+        let css = if name == "letterSpacing" { "letter-spacing" } else { "word-spacing" };
+        let t = tokenize(v.trim());
+        if !matches!(t[..], [rustium_css::tokenizer::Token::Dimension(..)]) || !cssom::accepts(css, &t) {
+            return Ok(Value::Undefined);
+        }
+        v = cssom::serialize(css, &t).to_ascii_lowercase();
+    }
+    if let Some(p) = s.looks.borrow_mut().last_mut().and_then(|l| l.part(&name)) {
+        *p = v.into();
+    }
+    write_like(vm, &s);
     Ok(Value::Undefined)
 }
 
@@ -532,8 +651,9 @@ fn clip(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
 fn is_in_path(vm: &mut Vm, this: Value, args: &[Value], stroke: bool) -> Res {
     let s = surface(vm, this)?;
     let (p, i) = path_args(vm, args, 0)?;
-    let Some([x, y]) = numbers::<2>(vm, args, i)? else { return Ok(Value::Bool(false)) };
+    let at = numbers::<2>(vm, args, i)?;
     let rule = !stroke && rule_arg(vm, args, i + 2)?;
+    let Some([x, y]) = at else { return Ok(Value::Bool(false)) };
     let c = s.context.borrow();
     let p = p.as_ref().map(|p| p.0.borrow());
     Ok(Value::Bool(if stroke { c.stroke_contains(p.as_deref(), x, y) } else { c.contains(p.as_deref(), x, y, rule) }))
@@ -543,12 +663,22 @@ fn radius_error(vm: &mut Vm, r: f32) -> Value {
     let what = call_context(vm);
     dom_error(vm, "IndexSizeError", format!("{what}: The radius provided ({r}) is negative."))
 }
+/// Angles as small numbers, as single precision is not enough for large ones.
+fn angles(args: &[Value], i: usize, from: f32, to: f32) -> Res<(f32, f32)> {
+    if from.abs() < 7.0 && to.abs() < 7.0 {
+        return Ok((from, to));
+    }
+    let (Value::Num(a), Value::Num(b)) = (arg(args, i), arg(args, i + 1)) else { return Ok((from, to)) };
+    let start = a.rem_euclid(std::f64::consts::TAU);
+    Ok((start as f32, (start + b - a) as f32))
+}
 /// Arguments of `ellipse()`, after which comes the direction.
 fn add_ellipse(vm: &mut Vm, args: &[Value], m: Matrix, path: &mut Path2d) -> Res<()> {
     let Some([x, y, rx, ry, turn, from, to]) = numbers::<7>(vm, args, 0)? else { return Ok(()) };
     if rx < 0.0 || ry < 0.0 {
         return Err(radius_error(vm, rx.min(ry)));
     }
+    let (from, to) = angles(args, 5, from, to)?;
     path.ellipse(&m, x, y, rx, ry, turn, from, to, vm.truthy(arg(args, 7)));
     Ok(())
 }
@@ -557,6 +687,7 @@ fn add_arc(vm: &mut Vm, args: &[Value], m: Matrix, path: &mut Path2d) -> Res<()>
     if r < 0.0 {
         return Err(radius_error(vm, r));
     }
+    let (from, to) = angles(args, 3, from, to)?;
     path.ellipse(&m, x, y, r, r, 0.0, from, to, vm.truthy(arg(args, 5)));
     Ok(())
 }
@@ -694,15 +825,15 @@ const CONTEXT: &[M] = &[
         s.context.borrow_mut().save();
         let last = s.styles.borrow().last().copied().unwrap_or_default();
         s.styles.borrow_mut().push(last);
-        let last = s.font.borrow().last().cloned().unwrap_or("".into());
-        s.font.borrow_mut().push(last);
+        let last = s.looks.borrow().last().cloned().unwrap_or_else(Look::new);
+        s.looks.borrow_mut().push(last);
         Ok(Value::Undefined)
     }),
     M::Fn("restore", 0, |vm, this, _| {
         let s = surface(vm, this)?;
         if s.context.borrow_mut().restore() {
             s.styles.borrow_mut().pop();
-            s.font.borrow_mut().pop();
+            s.looks.borrow_mut().pop();
         }
         Ok(Value::Undefined)
     }),
@@ -719,6 +850,9 @@ const CONTEXT: &[M] = &[
     op!("transform", 6, false, |c, a| c.state.m = c.state.m.then(Matrix(a))),
     M::Fn("setTransform", 0, |vm, this, args| {
         let s = surface(vm, this)?;
+        if (2..6).contains(&args.len()) || args.len() == 1 && !matches!(args[0], Value::Obj(_) | Value::Undefined | Value::Null) {
+            return Err(vm.type_error("Failed to execute 'setTransform' on 'CanvasRenderingContext2D': Overload resolution failed."));
+        }
         if let Some(m) = matrix_arg(vm, args, 0)? {
             s.context.borrow_mut().state.m = m;
         }
@@ -750,7 +884,7 @@ const CONTEXT: &[M] = &[
         "font",
         |vm, this, _| {
             let s = surface(vm, this)?;
-            let f = s.font.borrow().last().map_or(String::new(), |f| f.to_string());
+            let f = s.looks.borrow().last().map_or(String::new(), |l| l.font.to_string());
             string(vm, f)
         },
         set_font,
@@ -839,15 +973,6 @@ const CONTEXT: &[M] = &[
             _ => return,
         }
     ),
-    word_attr!(
-        "direction",
-        |c| if c.state.text.rtl { "rtl" } else { "ltr" },
-        |c, v| {
-            if matches!(v, "ltr" | "rtl" | "inherit") {
-                Rc::make_mut(&mut c.state.text).rtl = v == "rtl";
-            }
-        }
-    ),
     M::GetSet(
         "imageSmoothingEnabled",
         |vm, this, _| Ok(Value::Bool(surface(vm, this)?.context.borrow().state.smooth)),
@@ -911,7 +1036,8 @@ const CONTEXT: &[M] = &[
                 ));
             }
         };
-        let Some((bitmap, clean)) = source else { return Ok(Value::Null) };
+        let Some((bitmap, clean)) = source.filter(|s| s.0.width > 0 && s.0.height > 0) else { return Ok(Value::Null) };
+        let bitmap = crate::fetcher::with_wide(bitmap);
         let p = Pattern { bitmap, repeat, transform: Cell::new(Matrix::IDENTITY) };
         Ok(Value::Obj(new_object(vm, c::CANVAS_PATTERN, 0, Some(Rc::new(PatternData(Rc::new(p), clean))))))
     }),
@@ -988,6 +1114,14 @@ pub(super) fn new_bitmap(vm: &mut Vm, b: Bitmap, clean: bool) -> Value {
     Value::Obj(new_object(vm, c::IMAGE_BITMAP, 0, Some(Rc::new(BitmapData(RefCell::new(Some(Rc::new(b))), clean)))))
 }
 
+/// The colour space that an argument names, or sRGB.
+fn space_arg(vm: &mut Vm, args: &[Value], i: usize) -> Res<Space> {
+    if arg(args, i).is_nullish() {
+        return Ok(Space::Srgb);
+    }
+    Ok(spaces::named(&text(vm, args, i)?).unwrap_or(Space::Srgb))
+}
+
 fn crop_list(l: &[[u8; 4]], b: &Bitmap, [x, y, w, h]: [i32; 4]) -> Vec<[u8; 4]> {
     let mut pixels = Vec::with_capacity((w * h) as usize);
     for py in y..y + h {
@@ -1001,7 +1135,7 @@ fn crop_list(l: &[[u8; 4]], b: &Bitmap, [x, y, w, h]: [i32; 4]) -> Vec<[u8; 4]> 
 /// Cuts a rectangle out of a bitmap, with nothing where it reaches outside.
 fn crop(b: &Bitmap, [x, y, w, h]: [i32; 4]) -> Bitmap {
     let pixels = crop_list(&b.pixels, b, [x, y, w, h]);
-    Bitmap { width: w as u32, height: h as u32, size: (w as f32, h as f32), pixels, vector: None, turned: 0, exact: None }
+    Bitmap { width: w as u32, height: h as u32, size: (w as f32, h as f32), pixels, vector: None, turned: 0, exact: None, wide: None }
 }
 
 /// A pixel without the alpha that its colours are multiplied by.
@@ -1012,13 +1146,13 @@ pub(crate) fn straight(p: &[u8; 4]) -> [u8; 4] {
 }
 
 /// The object for a surface of an element or without one.
-pub(super) fn new_surface(vm: &mut Vm, n: Option<NodeId>, size: (u32, u32), opaque: bool, gl: Option<Rc<dyn Draws>>) -> Value {
+pub(super) fn new_surface(vm: &mut Vm, n: Option<NodeId>, size: (u32, u32), opaque: bool, gl: Option<Rc<dyn Draws>>, space: Space) -> Value {
     let s = Rc::new(Surface {
-        context: RefCell::new(blank(if gl.is_some() { (1, 1) } else { size }, opaque)),
+        context: RefCell::new(blank(if gl.is_some() { (1, 1) } else { size }, opaque).with_space(space)),
         node: n,
         size: Cell::new(size),
         styles: RefCell::default(),
-        font: RefCell::default(),
+        looks: RefCell::new(vec![Look::new()]),
         changed: Cell::new(true),
         count: Cell::new(0),
         gl,
@@ -1049,7 +1183,8 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let Some(b) = core(vm).res.images.get(&url).cloned() else { return Ok(Value::Null) };
             Ok(new_bitmap(vm, (*b).clone(), true))
         }),
-        // `context2d(canvas, opaque)`, or `context2d(null, opaque, w, h)`.
+        // `context2d(canvas, opaque)`, or `context2d(null, opaque, w, h)`,
+        // each with a colour space after the size.
         M::Fn("context2d", 2, |vm, _, args| {
             let opaque = vm.truthy(arg(args, 1));
             let n = as_node(vm, arg(args, 0));
@@ -1057,7 +1192,8 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 Some(n) => canvas_size(core(vm), n),
                 None => (vm.to_uint32(arg(args, 2))?, vm.to_uint32(arg(args, 3))?),
             };
-            Ok(new_surface(vm, n, size, opaque, None))
+            let space = space_arg(vm, args, 4)?;
+            Ok(new_surface(vm, n, size, opaque, None, space))
         }),
         M::Fn("canvasResize", 3, |vm, _, args| {
             let s = surface(vm, arg(args, 0))?;
@@ -1070,6 +1206,11 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         M::Fn("canvasTake", 1, |vm, _, args| {
             let s = surface(vm, arg(args, 0))?;
             Ok(Value::Bool(s.changed.replace(false) | s.gl.as_ref().is_some_and(|g| g.take_changed())))
+        }),
+        M::Fn("canvasWipe", 1, |vm, _, args| {
+            let s = surface(vm, arg(args, 0))?;
+            s.context.borrow_mut().wipe();
+            Ok(Value::Undefined)
         }),
         // Clears a picture that was handed over, if it is one of WebGL.
         M::Fn("canvasShown", 2, |vm, _, args| {
@@ -1127,21 +1268,16 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let t = s.context.borrow().state.filters.0.clone();
             Ok(vm.new_str(if t.is_empty() { "none".into() } else { t }))
         }),
-        M::Fn("canvasSpacing", 3, |vm, _, args| {
-            let s = surface(vm, arg(args, 0))?;
-            let (word, v) = (vm.truthy(arg(args, 1)), number(vm, args, 2)? as f32);
-            let mut c = s.context.borrow_mut();
-            let t = Rc::make_mut(&mut c.state.text);
-            *(if word { &mut t.word_spacing } else { &mut t.letter_spacing }) = rustium_css::values::Lp::px(v);
-            Ok(Value::Undefined)
-        }),
-        // Width, left, right, up, down, ascent, descent, and the baseline.
+        // `canvasLook(context, name, value)`; without a value it returns it.
+        M::Fn("canvasLook", 2, look),
+        // Width, left, right, up, down, ascent, descent, the baseline, the em
+        // square above and below it, the hanging and ideographic baselines.
         M::Fn("canvasMeasure", 2, |vm, _, args| {
             let s = surface(vm, arg(args, 0))?;
             let t = text(vm, args, 1)?;
             let env = core(vm).env.clone();
             let m = s.context.borrow().measure(&t, &mut env.fonts.borrow_mut());
-            let l = [m.width, m.ink[0], m.ink[1], m.ink[2], m.ink[3], m.font.ascent, m.font.descent, m.shift];
+            let l = [m.width, m.ink[0], m.ink[1], m.ink[2], m.ink[3], m.font.ascent, m.font.descent, m.shift, m.em[0], m.em[1], m.hanging, m.ideographic];
             Ok(Value::Obj(vm.new_array(l.iter().map(|&v| Value::Num(v as f64)).collect())))
         }),
         M::Fn("canvasRead", 5, |vm, _, args| {
@@ -1154,7 +1290,11 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             if w as u64 * h as u64 > MAX_AREA {
                 return Err(vm.range_error("Out of memory at ImageData creation"));
             }
-            let bytes = s.context.borrow().pixels(x, y, w, h);
+            let (to, half) = (space_arg(vm, args, 5)?, vm.truthy(arg(args, 6)));
+            let bytes = {
+                let c = s.context.borrow();
+                spaces::export(&c.pixels(x, y, w, h), c.space, to, half)
+            };
             Ok(Value::Obj(vm.new_buffer(bytes)))
         }),
         M::Fn("canvasWrite", 9, |vm, _, args| {
@@ -1164,6 +1304,8 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             for (i, n) in n.iter_mut().enumerate() {
                 *n = vm.to_int32(arg(args, i + 2))?;
             }
+            let (from, half) = (space_arg(vm, args, 10)?, vm.truthy(arg(args, 11)));
+            let bytes = spaces::import(&bytes, from, s.context.borrow().space, half);
             s.context.borrow_mut().put_pixels(&bytes, n[0], n[1], n[2], n[3], [n[4], n[5], n[6], n[7]]);
             drawn(vm, &s);
             Ok(Value::Undefined)
@@ -1186,13 +1328,37 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             };
             let mut out = std::io::Cursor::new(Vec::new());
             let (w, h) = (b.width, b.height);
+            // Colours that sRGB does not have are written with a profile.
+            let b = crate::fetcher::with_wide(b);
+            let wide = match &b.wide {
+                Some(rustium_paint::Wide::Pixels(p)) => Some(p.clone()),
+                _ => None,
+            };
             let done = if kind == "image/jpeg" {
-                let rgb: Vec<u8> = b.pixels.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
-                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.max(1)).encode(&rgb, w, h, image::ExtendedColorType::Rgb8)
+                let rgb: Vec<u8> = wide.as_deref().unwrap_or(&b.pixels).iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+                let mut e = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.max(1));
+                if wide.is_some() {
+                    let _ = e.set_icc_profile(crate::icc::display_p3());
+                }
+                e.encode(&rgb, w, h, image::ExtendedColorType::Rgb8)
             } else {
-                let rgba: Vec<u8> = crate::fetcher::exact_pixels(&b).as_flattened().to_vec();
-                let format = if kind == "image/webp" { image::ImageFormat::WebP } else { image::ImageFormat::Png };
-                image::write_buffer_with_format(&mut out, &rgba, w, h, image::ColorType::Rgba8, format)
+                let rgba: Vec<u8> = match &wide {
+                    Some(p) => p.iter().flat_map(straight).collect(),
+                    None => crate::fetcher::exact_pixels(&b).as_flattened().to_vec(),
+                };
+                if kind == "image/webp" {
+                    let mut e = image::codecs::webp::WebPEncoder::new_lossless(&mut out);
+                    if wide.is_some() {
+                        let _ = e.set_icc_profile(crate::icc::display_p3());
+                    }
+                    e.encode(&rgba, w, h, image::ExtendedColorType::Rgba8)
+                } else {
+                    let mut e = image::codecs::png::PngEncoder::new(&mut out);
+                    if wide.is_some() {
+                        let _ = e.set_icc_profile(crate::icc::display_p3());
+                    }
+                    e.write_image(&rgba, w, h, image::ExtendedColorType::Rgba8)
+                }
             };
             if done.is_err() {
                 return Ok(Value::Null);
@@ -1213,7 +1379,12 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let Some((b, true)) = image_source(vm, arg(args, 0), false)? else { return Ok(Value::Null) };
             let bytes = crate::fetcher::exact_pixels(&b).as_flattened().to_vec();
             let exact = b.exact.is_some();
-            let list = vec![Value::Num(b.width as f64), Value::Num(b.height as f64), Value::Bool(exact), Value::Obj(vm.new_buffer(bytes))];
+            let wide = match &crate::fetcher::with_wide(b.clone()).wide {
+                Some(rustium_paint::Wide::Pixels(p)) => Value::Obj(vm.new_buffer(p.as_flattened().to_vec())),
+                _ => Value::Null,
+            };
+            vm.keep(wide);
+            let list = vec![Value::Num(b.width as f64), Value::Num(b.height as f64), Value::Bool(exact), Value::Obj(vm.new_buffer(bytes)), wide];
             Ok(Value::Obj(vm.new_array(list)))
         }),
         // `newImageBitmap(source, x, y, w, h, toWidth, toHeight, flip, exact)`
@@ -1236,7 +1407,12 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             if area[2] as i64 * area[3] as i64 > MAX_AREA as i64 || (n[4] as u32).max(n[5] as u32) > 1 << 16 || n[4] as u32 as u64 * n[5] as u32 as u64 > MAX_AREA as u64 {
                 return Err(dom_error(vm, "InvalidStateError", "The ImageBitmap could not be allocated."));
             }
+            let b = crate::fetcher::with_wide(b);
             let mut out = crop(&b, area);
+            let mut wide = match &b.wide {
+                Some(rustium_paint::Wide::Pixels(p)) => Some(Bitmap { pixels: crop_list(p, &b, area), ..out.clone() }),
+                _ => None,
+            };
             let (w, h) = match (n[4], n[5]) {
                 (0, 0) => (out.width, out.height),
                 (w, 0) => (w as u32, (out.height as f32 * w as f32 / out.width as f32).ceil() as u32),
@@ -1244,7 +1420,9 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 (w, h) => (w as u32, h as u32),
             };
             if (w, h) != (out.width, out.height) {
-                out = if how & 2 != 0 { out.scaled_hard(w, h) } else { out.scaled(w, h) };
+                let fit = |b: &Bitmap| if how & 2 != 0 { b.scaled_hard(w, h) } else { b.scaled(w, h) };
+                out = fit(&out);
+                wide = wide.map(|b| fit(&b));
                 out.size = (w as f32, h as f32);
             }
             let turn = |l: &[[u8; 4]]| l.chunks(out.width as usize).rev().flatten().copied().collect::<Vec<_>>();
@@ -1260,7 +1438,11 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             });
             if flip {
                 out.pixels = turn(&out.pixels);
+                if let Some(b) = &mut wide {
+                    b.pixels = turn(&b.pixels);
+                }
             }
+            out.wide = wide.map(|b| rustium_paint::Wide::Pixels(b.pixels.into()));
             Ok(new_bitmap(vm, out, clean))
         }),
         // Decodes an image file, or gives null.
@@ -1277,7 +1459,32 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let (w, h) = (vm.to_uint32(arg(args, 1))?, vm.to_uint32(arg(args, 2))?);
             let mut b = Bitmap::from_rgba(w, h, &bytes);
             b.exact = vm.truthy(arg(args, 3)).then(|| Exact::Pixels(bytes.as_chunks::<4>().0.to_vec().into()));
+            if let Some(l) = vm.view_bytes(arg(args, 4)) {
+                b.wide = Some(rustium_paint::Wide::Pixels(l.as_chunks::<4>().0.to_vec().into()));
+            }
             Ok(new_bitmap(vm, b, true))
+        }),
+        // The same from what is in an `ImageData`: its pixels, size, colour
+        // space, and whether its numbers are of half precision.
+        M::Fn("bitmapFromData", 5, |vm, _, args| {
+            let bytes = vm.view_bytes(arg(args, 0)).unwrap_or_default();
+            let (w, h) = (vm.to_uint32(arg(args, 1))?, vm.to_uint32(arg(args, 2))?);
+            let (from, half) = (space_arg(vm, args, 3)?, vm.truthy(arg(args, 4)));
+            let plain = spaces::import(&bytes, from, Space::Srgb, half);
+            let mut b = Bitmap::from_rgba(w, h, plain.as_flattened());
+            b.exact = Some(Exact::Pixels(plain.into()));
+            if from != Space::Srgb || half {
+                let wide = spaces::import(&bytes, from, Space::DisplayP3, half);
+                b.wide = Some(rustium_paint::Wide::Pixels(Bitmap::from_rgba(w, h, wide.as_flattened()).pixels.into()));
+            }
+            Ok(new_bitmap(vm, b, true))
+        }),
+        // Such pixels as plain sRGB in eight bits.
+        M::Fn("plainPixels", 3, |vm, _, args| {
+            let bytes = vm.view_bytes(arg(args, 0)).unwrap_or_default();
+            let (from, half) = (space_arg(vm, args, 1)?, vm.truthy(arg(args, 2)));
+            let plain = spaces::import(&bytes, from, Space::Srgb, half).into_flattened();
+            Ok(Value::Obj(vm.new_buffer(plain)))
         }),
     ];
     define(vm, o, "", NATIVES, None);

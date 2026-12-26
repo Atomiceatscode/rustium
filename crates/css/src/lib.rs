@@ -14,7 +14,7 @@ pub mod flow;
 pub mod fonts;
 pub mod gradient;
 pub mod highlight;
-mod grammar;
+pub mod grammar;
 pub mod grid;
 pub mod hints;
 mod instances;

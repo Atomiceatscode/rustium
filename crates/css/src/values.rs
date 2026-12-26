@@ -298,6 +298,11 @@ impl FontSizes {
 /// Gives the cascade access to fonts, for units such as `ex` and `ch`.
 pub trait FontUnits {
     fn sizes(&self, s: &TextStyle) -> FontSizes;
+    /// How much smaller scripts and scripts of those are, if it is a font for
+    /// formulas.
+    fn script_scales(&self, _: &TextStyle) -> Option<(f32, f32)> {
+        None
+    }
 }
 
 /// Stands in where no fonts are available.

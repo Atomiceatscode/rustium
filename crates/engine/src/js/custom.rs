@@ -931,6 +931,12 @@ const NATIVES: &[M] = &[
             html::is_face(e) || c.early.contains(&n) && c.look_up(core.registry_of(n), e).is_some_and(|i| c.defs[i].associated)
         })))
     }),
+    M::Fn("comesFrom", 2, super::event::comes_from),
+    M::Fn("aimed", 1, |vm, _, args| {
+        // What a reference to an element means, if there is one.
+        let n = optional_node(vm, args, 0)?.and_then(|n| core(vm).doc.aim(n));
+        Ok(wrap_opt(vm, n))
+    }),
     M::Fn("labelsOf", 1, |vm, _, args| {
         let n = node_arg(vm, args, 0)?;
         html::labels(vm, n)

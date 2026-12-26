@@ -442,6 +442,8 @@ impl Layouter<'_> {
         if wrap_reverse {
             ends.reverse();
         }
+        // Items in reverse are counted from where the axis starts on the page.
+        let back = matches!(s.flex_direction, FlexDirection::RowReverse | FlexDirection::ColumnReverse);
         for (i, it) in items.iter().enumerate() {
             let c = if row {
                 let height = self.stretches(it, ax).then_some(it.cross);
@@ -469,13 +471,13 @@ impl Layouter<'_> {
             let shares = |b: Option<bool>| b.is_some_and(|b| it.baseline(ax) == Some(b)) as u8;
             if ends[0].contains(&i) || !row && i == 0 {
                 let rank = shares(Some(false));
-                if baseline.is_none_or(|b: (u8, f32)| rank > b.0) {
+                if baseline.is_none_or(|b: (u8, f32)| rank > b.0 || back && rank == b.0) {
                     baseline = Some((rank, f.y + f.first_baseline.unwrap_or(f.h)));
                 }
             }
             if ends[1].contains(&i) || !row && i + 1 == items.len() {
                 let rank = shares(Some(true));
-                if last.is_none_or(|b: (u8, f32)| rank >= b.0) {
+                if last.is_none_or(|b: (u8, f32)| rank > b.0 || !back && rank == b.0) {
                     last = Some((rank, f.y + f.last_baseline.unwrap_or(f.h)));
                 }
             }

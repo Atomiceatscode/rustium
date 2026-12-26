@@ -162,6 +162,8 @@ impl Spacing {
         }
         let half = self.size / 2.0;
         let first = if self.kind == Kind::Start { i } else { i + 1 };
+        t.glyphs[i].advance -= half;
+        t.glyphs[i].lead += if self.kind == Kind::Start { half } else { 0.0 };
         t.glyphs[first..].iter_mut().for_each(|g| g.x -= half);
         t.width -= half;
         0.0

@@ -20,6 +20,8 @@ mod initial;
 mod inline;
 pub mod letters;
 mod matching;
+mod math;
+mod operators;
 mod pages;
 mod palette;
 mod spacing;
@@ -119,6 +121,8 @@ pub struct Fragment {
     pub outside: [f32; 4],
     first_baseline: Option<f32>,
     last_baseline: Option<f32>,
+    /// Where the first and last line are across, if they run down.
+    side_baselines: [Option<f32>; 2],
     /// The columns and rows of a grid.
     pub tracks: Option<Rc<[UsedTracks; 2]>>,
     /// Where the columns are, if there are any: left, top, width and height
@@ -131,6 +135,8 @@ pub struct Fragment {
     lines: Option<Box<[f32]>>,
     /// Stands for this box, which will span all columns.
     spanner: Option<BoxId>,
+    /// How a part of a formula leans.
+    lean: Option<Box<math::Lean>>,
     /// How it came about, if that can be told.
     made: Option<Box<again::Made>>,
 }
@@ -316,6 +322,7 @@ struct Measured {
     h: f32,
     first_baseline: Option<f32>,
     last_baseline: Option<f32>,
+    side_baselines: [Option<f32>; 2],
 }
 
 /// The shape in `shape-outside` of a float: polygons from its border box.
@@ -376,6 +383,11 @@ struct Layouter<'a> {
     clamp: Option<u32>,
     /// Whether the last line that is left loses what is below its text.
     clamp_trim: bool,
+    /// How large the next box is to become, if it is an operator.
+    stretch: Option<math::Stretch>,
+    window: (f32, f32),
+    /// It is about how wide formulas want to be.
+    preferring: bool,
     /// A box whose first and last lines lose what `text-box-trim` of an
     /// ancestor says.
     trim: Option<(BoxId, [bool; 2])>,
@@ -473,6 +485,9 @@ pub fn layout_document(
         dots_of: None,
         clamp: None,
         clamp_trim: false,
+        stretch: None,
+        window: (width, height),
+        preferring: false,
         trim: None,
         trimmed: HashMap::new(),
         trims_start: false,
@@ -612,11 +627,13 @@ impl Fragment {
             outside: [0.0; 4],
             first_baseline: None,
             last_baseline: None,
+            side_baselines: [None; 2],
             tracks: None,
             columns: None,
             pending: Vec::new(),
             lines: None,
             spanner: None,
+            lean: None,
             made: None,
         }
     }
@@ -1072,6 +1089,7 @@ impl<'a> Layouter<'a> {
         f
     }
     fn layout_here(&mut self, id: BoxId, c: Constraint) -> Fragment {
+        let stretch = self.stretch.take();
         if let Some(change) = self.change(id) {
             return self.layout_turned(id, change, c);
         }
@@ -1087,8 +1105,16 @@ impl<'a> Layouter<'a> {
         let e = self.edges(id, c.cbw);
         let mut f = match &b.kind {
             BoxKind::Replaced(r) => self.layout_replaced(id, r, &c, &e),
-            _ => {
+            _ => 'made: {
                 self.note_height(id, &c, &e);
+                if let BoxKind::Math(kind) = b.kind {
+                    break 'made self.layout_math(id, kind, &c, &e, stretch);
+                }
+                if self.is_math_token(id) {
+                    if let Some(f) = self.layout_token(id, &c, &e, stretch) {
+                        break 'made f;
+                    }
+                }
                 let w = self.used_width(id, &c, &e);
                 let h = self.definite_height(id, &c, &e, w);
                 let cw = (w - e.bp_h()).max(0.0);
@@ -1223,7 +1249,7 @@ impl<'a> Layouter<'a> {
             return m;
         }
         let f = self.layout(id, c);
-        let m = Measured { w: f.w, h: f.h, first_baseline: f.first_baseline, last_baseline: f.last_baseline };
+        let m = Measured { w: f.w, h: f.h, first_baseline: f.first_baseline, last_baseline: f.last_baseline, side_baselines: f.side_baselines };
         self.measured.insert(key, m);
         m
     }
@@ -1920,6 +1946,14 @@ impl<'a> Layouter<'a> {
             BoxKind::Replaced(r) => {
                 let full = self.replaced_natural_width(id, r, &e);
                 (full, full)
+            }
+            BoxKind::Math(_) => {
+                let w = self.math_intrinsic(id);
+                (w, w)
+            }
+            _ if self.is_math_token(id) => {
+                let w = self.math_intrinsic(id);
+                (w, w)
             }
             BoxKind::BlockContainer => self.block_intrinsic(id),
             BoxKind::Flex => self.flex_intrinsic(id),

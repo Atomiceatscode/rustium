@@ -64,7 +64,7 @@ function mayToggle(e, shown, loud) {
 const openAround = (n) => { for (; n; n = flatParent(n)) if (n instanceof HTMLElement && (autos.includes(n) || hints.includes(n))) return n; return null; };
 const invokedAround = (n) => {
   for (; n; n = flatParent(n)) {
-    const p = n.popoverTargetElement ?? (n.commandForElement && n.command?.endsWith('-popover') ? n.commandForElement : null);
+    const p = N.aimed(n.popoverTargetElement) ?? (n.commandForElement && n.command?.endsWith('-popover') ? n.commandForElement : null);
     if (p && (autos.includes(p) || hints.includes(p)) && !n.disabled) return p;
   }
   return null;
@@ -313,7 +313,7 @@ fill(cls('HTMLButtonElement'), {
 });
 register('pressedButton', (b, clicked) => {
   if ((b.hasAttribute('command') || b.hasAttribute('commandfor')) && b.form && !/^(button|submit|reset)$/i.test(b.getAttribute('type') ?? '')) return;
-  const t = b.commandForElement;
+  const t = N.aimed(b.commandForElement);
   if (t) {
     const c = b.command;
     if (!c) return;
@@ -331,7 +331,7 @@ register('pressedButton', (b, clicked) => {
     else if (c !== 'hide-popover' && !isShown(t)) openPopover(t, false, b);
     return;
   }
-  const p = b.popoverTargetElement, a = b.popoverTargetAction;
+  const p = N.aimed(b.popoverTargetElement), a = b.popoverTargetAction;
   if (!p || p.popover === null) return;
   // Clicks in a popover that is in its own button are for what is in it.
   if (clicked && holds(b, p) && holds(p, clicked)) return;

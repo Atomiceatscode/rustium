@@ -1167,6 +1167,9 @@ impl Motion {
                 wanted.insert(t, s);
             }
             if &*s.property == "all" {
+                for t in before.iter().flat_map(|b| animate::kept(b)) {
+                    wanted.insert(t, s);
+                }
                 for v in after.text.vars.keys() {
                     wanted.insert(v, s);
                 }
@@ -1561,5 +1564,9 @@ pub(crate) fn declaration(name: &str, value: &str) -> Option<Declaration> {
         // These have their own words.
         return rustium_css::raw::take_apart(Declaration { name: name.into(), value: t.into(), important: false }).pop();
     }
-    rustium_css::cssom::accepts(name, t).then(|| Declaration { name: name.into(), value: t.into(), important: false })
+    if !rustium_css::cssom::accepts(name, t) {
+        return None;
+    }
+    let value = if name.starts_with("--") { t.into() } else { rustium_css::grammar::arrange(name, t).map_or_else(|| t.into(), |t| t.into_owned().into()) };
+    Some(Declaration { name: name.into(), value, important: false })
 }

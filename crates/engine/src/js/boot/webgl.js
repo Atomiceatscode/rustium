@@ -374,14 +374,17 @@ function bring(gl) {
 }
 
 /** Makes a context for a canvas; `element` is null for one off the screen. */
-return (canvas, two, options, element) => {
+return (canvas, two, options, element, stop) => {
   const o = dictionary(options, 'WebGLContextAttributes');
-  const flag = (k, d) => o[k] === undefined ? d : !!o[k];
+  const flag = (k, d) => { const v = o[k]; return v === undefined ? d : !!v; };
+  const power = (v) => v === undefined ? 'default' : `${v}`;
   const a = { alpha: flag('alpha', true), antialias: flag('antialias', true), depth: flag('depth', true), desynchronized: flag('desynchronized', false),
-    failIfMajorPerformanceCaveat: flag('failIfMajorPerformanceCaveat', false), powerPreference: o.powerPreference === undefined ? 'default' : `${o.powerPreference}`,
+    failIfMajorPerformanceCaveat: flag('failIfMajorPerformanceCaveat', false), powerPreference: power(o.powerPreference),
     premultipliedAlpha: flag('premultipliedAlpha', true), preserveDrawingBuffer: flag('preserveDrawingBuffer', false), stencil: flag('stencil', false), xrCompatible: flag('xrCompatible', false) };
   if (!['default', 'low-power', 'high-performance'].includes(a.powerPreference))
     throw new TypeError(`Failed to execute 'getContext' on 'HTMLCanvasElement': Failed to read the 'powerPreference' property from 'WebGLContextAttributes': The provided value '${a.powerPreference}' is not a valid enum value of type CanvasPowerPreference.`);
+  // Reading them may have run a script that did something to the canvas.
+  if (stop()) return null;
   const flags = a.alpha | a.depth << 1 | a.stencil << 2 | a.antialias << 3 | a.premultipliedAlpha << 4 | a.preserveDrawingBuffer << 5;
   const cls = two ? WebGL2RenderingContext : WebGLRenderingContext;
   const made = N.glContext(cls.prototype, two, element, flags, canvas.width, canvas.height);
@@ -394,6 +397,6 @@ return (canvas, two, options, element) => {
   enabled.set(gl, new Map());
   names.set(gl, new Map(N.glExtensions(gl).map((n) => [n.toLowerCase(), n])));
   canvasOf.set(gl, canvas);
-  return [gl, surface];
+  return [gl, surface, !a.alpha];
 };
 })

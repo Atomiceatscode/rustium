@@ -10,6 +10,19 @@ use rustium_layout::{Fragment, FragmentKind};
 use rustium_paint::{scroll_area, scroll_range, Rect};
 use std::cell::Cell;
 
+/// The characters in an SVG element, with those that take two UTF-16 units
+/// twice, and whether glyphs start there.
+fn text_cells(vm: &mut Vm, args: &[Value]) -> Result<Vec<(rustium_paint::TextCell, bool)>, Value> {
+    let (n, w, h) = (node_arg(vm, args, 0)?, number(vm, args, 1)? as f32, number(vm, args, 2)? as f32);
+    let core = core(vm);
+    core.restyle();
+    let is_text = |&k: &NodeId| core.doc.element(k).is_some_and(|e| e.name == "text");
+    let Some(whole) = std::iter::successors(Some(n), |&k| core.doc.parent(k)).find(is_text) else { return Ok(Vec::new()) };
+    let cells = rustium_paint::text_cells(&core.doc, &core.styles, whole, (w, h), &mut core.env.fonts.borrow_mut());
+    let mine = cells.into_iter().filter(|c| c.owner == n || core.doc.contains(n, c.owner));
+    Ok(mine.flat_map(|c| std::iter::once((c, c.is_first)).chain(c.wide.then_some((c, false)))).collect())
+}
+
 struct RectData([Cell<f64>; 4]);
 impl HostData for RectData {}
 struct RectList(Vec<Value>);
@@ -820,6 +833,46 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         M::Fn("scrollTo", 0, |vm, _, args| scroll(vm, None, args, false)),
         M::Fn("scrollBy", 0, |vm, _, args| scroll(vm, None, args, true)),
         // The lines that path data stands for.
+        // For each UTF-16 unit of the text in an SVG element: its start, its
+        // end, its box, its direction, its advance and whether glyphs start there.
+        M::Fn("textCells", 3, |vm, _, args| {
+            let mut out = Vec::new();
+            for (c, first) in text_cells(vm, args)? {
+                let r = c.cell.unwrap_or(Rect::new(f32::NAN, 0.0, 0.0, 0.0));
+                let all = [c.start.0, c.start.1, c.end.0, c.end.1, r.x0, r.y0, r.x1, r.y1, c.turn, c.advance];
+                out.extend(all.map(|v| Value::Num(v as f64)));
+                out.push(Value::Bool(first));
+            }
+            Ok(Value::Obj(vm.new_array(out)))
+        }),
+        // The text node and the offset of one of them.
+        M::Fn("textSpot", 4, |vm, _, args| {
+            let i = number(vm, args, 3)? as usize;
+            let cells = text_cells(vm, args)?;
+            let Some((c, first)) = cells.get(i) else { return Ok(Value::Null) };
+            let after = !first && c.wide && i > 0 && cells[i - 1].0.spot == c.spot;
+            let list = vec![wrap(vm, c.spot.0), Value::Num((c.spot.1 + after as u32) as f64)];
+            Ok(Value::Obj(vm.new_array(list)))
+        }),
+        // What a length is in pixels for an element.
+        M::Fn("pixels", 2, |vm, _, args| {
+            let n = optional_node(vm, args, 0)?;
+            let t = rustium_css::tokenizer::tokenize(&text(vm, args, 1)?);
+            let core = core(vm);
+            let style = n.and_then(|n| super::css::style_of(core, n, None));
+            let root = core.doc.document_element().and_then(|n| super::css::style_of(core, n, None));
+            let parent = style.unwrap_or_default();
+            let mut style = (*parent).clone();
+            let mut fonts = core.env.fonts.borrow_mut();
+            let units = rustium_layout::PageUnits::new(&mut fonts);
+            let root_font_size = root.map_or(16.0, |s| s.text.font_size);
+            let cx = rustium_css::properties::ApplyContext { parent: &parent, root_font_size, viewport: core.viewport, fonts: &units, sibling: (1, 1), element: None };
+            let done = rustium_css::properties::apply(&mut style, "left", &t, &cx);
+            Ok(match &style.inset[3] {
+                rustium_css::values::Size::Lp(l) if done.is_some() => Value::Num(l.resolve(0.0) as f64),
+                _ => Value::Null,
+            })
+        }),
         M::Fn("pathLines", 1, |vm, _, args| {
             let d = text(vm, args, 0)?;
             let mut out = Vec::new();

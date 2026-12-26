@@ -17,7 +17,8 @@ type Point = (f32, f32);
 
 /// What can be moved along.
 enum Way {
-    Lines(Vec<Vec<Point>>, bool),
+    /// Whether they are closed, and whether they stand for one curve.
+    Lines(Vec<Vec<Point>>, bool, bool),
     /// From a point in a direction in degrees, with its length.
     Ray(Point, f32, f32),
 }
@@ -120,11 +121,7 @@ pub fn motion(s: &ComputedStyle, own: &Rect, around: Option<&(Boxes, Rc<Computed
                         _ => true,
                     };
                     let mut lines = effects::shape_path(&shape, &r).polygons;
-                    if let (true, Some(l)) = (round, lines.first_mut()) {
-                        // From the rightmost point; the outline starts on the left.
-                        let half = l.len() / 2;
-                        l.rotate_left(half);
-                    } else if let (BasicShape::Inset(..), Some(l)) = (&shape, lines.first_mut()) {
+                    if let (BasicShape::Inset(..), Some(l)) = (&shape, lines.first_mut()) {
                         after_corner(l);
                     }
                     if lines.is_empty() && round {
@@ -135,12 +132,12 @@ pub fn motion(s: &ComputedStyle, own: &Rect, around: Option<&(Boxes, Rc<Computed
                         };
                         lines.push(vec![(r.x0 + c.0.resolve(r.w()), r.y0 + c.1.resolve(r.h())); 2]);
                     }
-                    Way::Lines(lines, closed)
+                    Way::Lines(lines, closed, round)
                 }
                 None => {
                     let mut lines = Path::rounded(&r, corners).polygons;
                     lines.iter_mut().for_each(after_corner);
-                    Way::Lines(lines, true)
+                    Way::Lines(lines, true, false)
                 }
             }
         }
@@ -153,7 +150,7 @@ pub fn motion(s: &ComputedStyle, own: &Rect, around: Option<&(Boxes, Rc<Computed
             let (sin, cos) = angle.to_radians().sin_cos();
             ((x + sin * d, y - cos * d), angle - 90.0)
         }
-        Way::Lines(l, closed) => along(l, closed, &distance)?,
+        Way::Lines(l, closed, round) => along(l, closed, round, &distance)?,
     };
     let mut turn = 0.0;
     let rotate = s.raw("offset-rotate").map(|v| v.to_vec()).unwrap_or_else(|| vec![Token::Ident("auto".into())]);
@@ -172,7 +169,10 @@ pub fn motion(s: &ComputedStyle, own: &Rect, around: Option<&(Boxes, Rc<Computed
         Some((x, y)) => (x.resolve(w), y.resolve(h)),
         None => (s.transform_origin.0.resolve(w), s.transform_origin.1.resolve(h)),
     };
-    let (sin, cos) = turn.to_radians().sin_cos();
+    let (mut sin, mut cos) = turn.to_radians().sin_cos();
+    if (turn / 90.0 - (turn / 90.0).round()).abs() < 1e-4 {
+        (sin, cos) = (sin.round(), cos.round());
+    }
     let m = Matrix::translate(to.0 - own.x0, to.1 - own.y0).then(Matrix([cos, sin, -sin, cos, 0.0, 0.0])).then(Matrix::translate(-ax, -ay));
     Some(m.0)
 }
@@ -180,7 +180,8 @@ pub fn motion(s: &ComputedStyle, own: &Rect, around: Option<&(Boxes, Rc<Computed
 /// Boxes with round corners are followed from the end of the first corner.
 fn after_corner(l: &mut Vec<Point>) {
     let top = l.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
-    if let Some(i) = l.iter().position(|p| p.1 <= top + 1e-3) {
+    let first = l.iter().enumerate().filter(|p| p.1 .1 <= top + 1e-3).min_by(|p, q| p.1 .0.total_cmp(&q.1 .0));
+    if let Some((i, _)) = first {
         l.rotate_left(i);
     }
 }
@@ -188,7 +189,7 @@ fn after_corner(l: &mut Vec<Point>) {
 fn from_data(data: &str, own: Rect) -> Way {
     let closed = data.trim_end().ends_with(['z', 'Z']);
     let place = |l: Vec<Point>| l.into_iter().map(|p| (p.0 + own.x0, p.1 + own.y0)).collect();
-    Way::Lines(svg::path_lines(data).into_iter().map(place).collect(), closed)
+    Way::Lines(svg::path_lines(data).into_iter().map(place).collect(), closed, false)
 }
 
 /// The path of an SVG shape in the document.
@@ -196,7 +197,7 @@ fn element_path((doc, styles): (&Document, &StyleTree), url: &str) -> Option<Way
     let id = url.strip_prefix('#')?;
     let n: NodeId = doc.descendants(doc.page).find(|&n| doc.attr(n, "id") == Some(id))?;
     let (lines, closed) = svg::lines_of(doc, styles, n)?;
-    Some(Way::Lines(lines, closed))
+    Some(Way::Lines(lines, closed, false))
 }
 
 fn ray_length(r: &Rect, (x, y): Point, angle: f32, has: &dyn Fn(&str) -> bool) -> f32 {
@@ -222,7 +223,7 @@ fn ray_length(r: &Rect, (x, y): Point, angle: f32, has: &dyn Fn(&str) -> bool) -
 }
 
 /// The point at a distance along lines, and the direction there in degrees.
-fn along(mut lines: Vec<Vec<Point>>, closed: bool, distance: &Lp) -> Option<(Point, f32)> {
+fn along(mut lines: Vec<Vec<Point>>, closed: bool, round: bool, distance: &Lp) -> Option<(Point, f32)> {
     if closed {
         for l in &mut lines {
             if l.first() != l.last() {
@@ -240,14 +241,23 @@ fn along(mut lines: Vec<Vec<Point>>, closed: bool, distance: &Lp) -> Option<(Poi
     let mut left = if closed && lines.len() == 1 { d.rem_euclid(total) } else { d.clamp(0.0, total) };
     let direction = |p: Point, q: Point| (q.1 - p.1).atan2(q.0 - p.0).to_degrees();
     let mut end = (first, 0.0);
-    for w in lines.iter().flat_map(|l| l.windows(2)) {
+    let count: usize = lines.first().map_or(0, |l| l.len() - 1);
+    for (i, w) in lines.iter().flat_map(|l| l.windows(2)).enumerate() {
         let l = len(w[0], w[1]);
         if l <= 0.0 {
             continue;
         }
         if left < l {
             let k = left / l;
-            return Some(((w[0].0 + (w[1].0 - w[0].0) * k, w[0].1 + (w[1].1 - w[0].1) * k), direction(w[0], w[1])));
+            let mut turn = direction(w[0], w[1]);
+            if round && count > 2 {
+                // The lines stand for a curve, which turns from one to the next.
+                let next = |i: usize| direction(lines[0][i % count], lines[0][i % count + 1]);
+                let (before, after) = (next(i + count - 1), next(i + 1));
+                let step = |a: f32, b: f32| (b - a + 540.0).rem_euclid(360.0) - 180.0;
+                turn += if k < 0.5 { -step(before, turn) * (0.5 - k) } else { step(turn, after) * (k - 0.5) };
+            }
+            return Some(((w[0].0 + (w[1].0 - w[0].0) * k, w[0].1 + (w[1].1 - w[0].1) * k), turn));
         }
         left -= l;
         end = (w[1], direction(w[0], w[1]));

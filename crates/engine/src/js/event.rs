@@ -55,6 +55,8 @@ pub(crate) struct EventData {
     pub trusted: Cell<bool>,
     pub target: Cell<Value>,
     pub related: Cell<Option<NodeId>>,
+    /// What caused the event. It does not leave the tree of that.
+    source: Cell<Option<NodeId>>,
     current: Cell<Value>,
     phase: Cell<u8>,
     stop: Cell<bool>,
@@ -110,6 +112,7 @@ impl EventData {
             trusted: Cell::new(false),
             target: Cell::new(Value::Null),
             related: Cell::new(None),
+            source: Cell::new(None),
             current: Cell::new(Value::Null),
             phase: Cell::new(0),
             stop: Cell::new(false),
@@ -628,6 +631,17 @@ pub(crate) fn retarget(core: &Core, mut n: NodeId, from: Option<NodeId>) -> Node
     }
 }
 
+/// Whether a node is in a tree or in shadow trees in it.
+fn within_deeply(core: &Core, root: NodeId, n: NodeId) -> bool {
+    std::iter::successors(Some(n), |&n| core.doc.shadow(n).map(|s| s.host).or_else(|| core.doc.parent(n))).any(|n| n == root)
+}
+/// Notes what an event comes from.
+pub(super) fn comes_from(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+    let n = super::optional_node(vm, args, 1)?;
+    data(vm, arg(args, 0))?.source.set(n);
+    Ok(Value::Undefined)
+}
+
 fn path(vm: &mut Vm, t: Target, d: &EventData, kind: &Str) -> Vec<Step> {
     let related = d.related.get();
     let route = d.route.borrow();
@@ -649,6 +663,7 @@ fn path(vm: &mut Vm, t: Target, d: &EventData, kind: &Str) -> Vec<Step> {
     let mut target = start;
     loop {
         let next = match core.doc.shadow(cur) {
+            Some(_) if d.source.get().is_some_and(|s| within_deeply(core, cur, s)) => None,
             Some(s) => (d.composed.get() || cur != root).then_some(s.host),
             None => core.doc.assigned_slot(cur).or_else(|| core.doc.parent(cur)),
         };

@@ -635,7 +635,13 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
                     _ => Display::ListItem,
                 }
             } else {
-                display(c)?
+                match display(c)? {
+                    // Only elements of MathML are laid out like formulas.
+                    d @ (Display::Math | Display::InlineMath) if !ctx.element.and_then(|(doc, n)| doc.element(n)).is_some_and(|e| e.ns == rustium_dom::Namespace::MathMl) => {
+                        if d == Display::Math { Display::Block } else { Display::Inline }
+                    }
+                    d => d,
+                }
             };
             set!(s.display, of)?;
             s.also_item = also && of != Display::ListItem;
@@ -925,6 +931,12 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
             Some(())
         }
         "font-size" => {
+            if c.eat_ident("math") {
+                let p = &ctx.parent.text;
+                let k = math_scale(depth(ctx.parent), depth(s), ctx.fonts.script_scales(p));
+                let origin = if k == 1.0 { p.size_origin } else { SizeOrigin::Relative };
+                return set!((s.text_mut().font_size, s.text_mut().size_origin), (p.font_size * k, origin));
+            }
             let v = font_size(c, ctx.parent)?;
             set!((s.text_mut().font_size, s.text_mut().size_origin), v)
         }
@@ -1058,6 +1070,10 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
             set!(s.text_mut().hyphens, v)
         }
         "text-wrap" | "text-wrap-mode" | "text-wrap-style" => {
+            if name == "text-wrap" {
+                let t = s.text_mut();
+                (t.white_space, t.wrap_style) = (WhiteSpace::of(t.white_space.parts().0, false), WrapStyle::Auto);
+            }
             while let Some(k) = c.ident() {
                 let t = s.text_mut();
                 match k.as_str() {
@@ -1248,7 +1264,7 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
             })?;
             let old = list.clone();
             let merged = p.iter().enumerate().map(|(i, new)| {
-                let old = old.get(i).cloned().unwrap_or((Lp::ZERO, Lp::ZERO));
+                let old = old.get(i).cloned().unwrap_or((Lp::pct(0.0), Lp::pct(0.0)));
                 // A lone keyword or length lands on the first axis.
                 let v = if new.0 == Lp::pct(0.5) { new.1.clone() } else { new.0.clone() };
                 if x { (v, old.1) } else { (old.0, v) }
@@ -1549,8 +1565,9 @@ fn display(c: &mut Cur) -> Option<Display> {
     // Two-keyword syntax: `<outside> <inside>`.
     let key = match (first.as_str(), second.as_deref()) {
         (a, None) => a.to_string(),
-        ("block", Some("flow" | "math")) | ("math", Some("block")) => "block".into(),
-        ("inline", Some("math")) | ("math", Some("inline")) => "inline".into(),
+        ("block", Some("flow")) => "block".into(),
+        ("block", Some("math")) | ("math", Some("block")) => return Some(Display::Math),
+        ("inline", Some("math")) | ("math", Some("inline")) => return Some(Display::InlineMath),
         ("block", Some("ruby")) | ("ruby", Some("block")) => return Some(Display::BlockRuby),
         ("inline", Some("ruby")) | ("ruby", Some("inline")) => return Some(Display::Ruby),
         ("block", Some(x)) | (x, Some("block")) => x.to_string(),
@@ -1562,7 +1579,8 @@ fn display(c: &mut Cur) -> Option<Display> {
     Some(match key.as_str() {
         "none" => Display::None,
         "contents" => Display::Contents,
-        "inline" | "math" => Display::Inline,
+        "inline" => Display::Inline,
+        "math" => Display::InlineMath,
         "ruby" => Display::Ruby,
         "ruby-text" => Display::RubyText,
         "block" => Display::Block,
@@ -1585,6 +1603,37 @@ fn display(c: &mut Cur) -> Option<Display> {
         "table-column-group" => Display::TableColumnGroup,
         _ => return None,
     })
+}
+
+/// How deep an element is in a formula: its `math-depth`.
+pub(crate) fn depth(s: &ComputedStyle) -> i32 {
+    match s.raw("math-depth").map(|v| &**v) {
+        Some([Token::Number(n)]) => *n as i32,
+        _ => 0,
+    }
+}
+/// How the size of the font changes between two depths, with the scales that
+/// the font has for the first two (MathML Core §4.5).
+fn math_scale(from: i32, to: i32, font: Option<(f32, f32)>) -> f32 {
+    let (a, b) = (from.min(to), from.max(to));
+    let (mut s, mut e) = (1.0f64, b as i64 - a as i64);
+    if e == 0 {
+        return 1.0;
+    }
+    if let Some((one, two)) = font.map(|f| (f.0 as f64, f.1 as f64)) {
+        if a <= 0 && b >= 2 {
+            s *= two;
+            e -= 2;
+        } else if a == 1 {
+            s *= two / one;
+            e -= 1;
+        } else if b == 1 {
+            s *= one;
+            e -= 1;
+        }
+    }
+    s *= 0.71f64.powi(e.min(10_000) as i32);
+    (if to < from { 1.0 / s } else { s }) as f32
 }
 
 /// Sizes of the font size keywords, normally and in monospace fonts.
@@ -2280,9 +2329,13 @@ fn bg_size(c: &mut Cur) -> Option<BgSize> {
     if c.eat_ident("contain") {
         return Some(BgSize::Contain);
     }
+    let least = |s: Size| match s {
+        Size::Lp(l) => Size::Lp(crate::effects::least(l)),
+        s => s,
+    };
     let w = margin(c)?;
     let h = margin(c).unwrap_or(Size::Auto);
-    Some(BgSize::Explicit(w, h))
+    Some(BgSize::Explicit(least(w), least(h)))
 }
 
 fn bg_repeat(c: &mut Cur) -> Option<(Repeat, Repeat)> {
@@ -2345,7 +2398,7 @@ fn fill_shorthand(value: &[Token], units: Units, with_color: bool) -> Option<(Fi
     for (i, layer) in layers.into_iter().enumerate() {
         let mut c = Cur::new(layer, units);
         let mut img = Image::None;
-        let mut pos = (Lp::ZERO, Lp::ZERO);
+        let mut pos = (Lp::pct(0.0), Lp::pct(0.0));
         let mut size = BgSize::Explicit(Size::Auto, Size::Auto);
         let mut rep = (Repeat::Repeat, Repeat::Repeat);
         let mut areas = Vec::new();

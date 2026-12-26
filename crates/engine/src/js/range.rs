@@ -470,9 +470,10 @@ fn selection_changed(vm: &mut Vm) {
         }
     }
     core(vm).generation += 1;
-    let t = Task::Event { target: Some(page(vm)), kind: "selectionchange", bubbles: false };
+    let page = page(vm);
+    let t = Task::Event { target: Some(page), kind: "selectionchange", bubbles: false };
     let tasks = &mut core(vm).tasks;
-    if !tasks.iter().any(|t| matches!(t, Task::Event { kind: "selectionchange", .. })) {
+    if !tasks.iter().any(|t| matches!(t, Task::Event { kind: "selectionchange", target: Some(t), .. } if *t == page)) {
         tasks.push_back(t);
     }
 }
@@ -482,17 +483,24 @@ fn selection_moved(vm: &mut Vm, range: Value) {
         core(vm).generation += 1;
     }
     if js(vm).selection.is_some() && js(vm).selection == range.as_obj() {
+        // A range that leaves the document is no longer selected.
+        if ends(vm, range).is_ok_and(|(s, e)| !is_here(vm, s.0) || !is_here(vm, e.0)) {
+            js(vm).selection = None;
+        }
         selection_changed(vm);
     }
 }
 pub(crate) fn select(vm: &mut Vm, anchor: Place, focus: Place) {
     let backwards = compare(&core(vm).doc, focus, anchor) == Some(Ordering::Less);
     let (a, b) = if backwards { (focus, anchor) } else { (anchor, focus) };
+    let same = selection_range(vm) == Some((a, b)) && js(vm).selection_backwards == backwards;
     js(vm).selection = new_range(vm, a, b).as_obj();
     js(vm).selection_backwards = backwards;
-    selection_changed(vm);
+    if !same {
+        selection_changed(vm);
+    }
 }
-fn anchor_and_focus(vm: &mut Vm) -> Option<(Place, Place)> {
+pub(super) fn anchor_and_focus(vm: &mut Vm) -> Option<(Place, Place)> {
     let (a, b) = selection_range(vm)?;
     Some(if js(vm).selection_backwards { (b, a) } else { (a, b) })
 }
@@ -501,7 +509,12 @@ fn clear_selection(vm: &mut Vm) {
         selection_changed(vm);
     }
 }
-pub(crate) fn get_selection(vm: &mut Vm, _: Value, _: &[Value]) -> Res {
+pub(crate) fn get_selection(vm: &mut Vm, this: Value, _: &[Value]) -> Res {
+    // Documents that no window shows have none.
+    let shown = page(vm);
+    if as_node(vm, this).is_some_and(|n| n != shown && matches!(core(vm).doc.node(n).data, NodeData::Document)) {
+        return Ok(Value::Null);
+    }
     Ok(same(vm, page(vm), 31, |vm| new_object(vm, c::SELECTION, 0, None)))
 }
 fn selection_part(vm: &mut Vm, which: u8) -> Res {
@@ -518,8 +531,15 @@ fn collapse(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     }
     let n = node_arg(vm, args, 0)?;
     let p = if args.len() < 2 { (n, 0) } else { place(vm, args, 0)? };
-    select(vm, p, p);
+    if is_here(vm, p.0) {
+        select(vm, p, p);
+    }
     Ok(Value::Undefined)
+}
+/// Whether a node is in the document whose selection this is.
+fn is_here(vm: &mut Vm, n: NodeId) -> bool {
+    let page = page(vm);
+    core(vm).doc.composed_root(n) == page
 }
 
 // ---- walking -----------------------------------------------------------
@@ -1042,8 +1062,8 @@ pub(super) const DEFS: &[Def] = &[
                 }
             }),
             M::Fn("addRange", 1, |vm, _, args| {
-                live(vm, arg(args, 0))?;
-                if js(vm).selection.is_none() {
+                let (s, e) = ends(vm, arg(args, 0))?;
+                if js(vm).selection.is_none() && is_here(vm, s.0) && is_here(vm, e.0) {
                     js(vm).selection = arg(args, 0).as_obj();
                     js(vm).selection_backwards = false;
                     selection_changed(vm);
@@ -1052,9 +1072,10 @@ pub(super) const DEFS: &[Def] = &[
             }),
             M::Fn("removeRange", 1, |vm, _, args| {
                 live(vm, arg(args, 0))?;
-                if js(vm).selection == arg(args, 0).as_obj() {
-                    clear_selection(vm);
+                if js(vm).selection != arg(args, 0).as_obj() {
+                    return Err(failed(vm, "NotFoundError", "The given range isn't in document."));
                 }
+                clear_selection(vm);
                 Ok(Value::Undefined)
             }),
             M::Fn("removeAllRanges", 0, |vm, _, _| {
@@ -1082,9 +1103,13 @@ pub(super) const DEFS: &[Def] = &[
                 None => Err(failed(vm, "InvalidStateError", "there is no selection.")),
             }),
             M::Fn("extend", 1, |vm, _, args| {
-                let p = if args.len() < 2 { (node_arg(vm, args, 0)?, 0) } else { place(vm, args, 0)? };
+                let n = node_arg(vm, args, 0)?;
                 match anchor_and_focus(vm) {
-                    Some((a, _)) => select(vm, a, p),
+                    _ if !is_here(vm, n) => {}
+                    Some((a, _)) => {
+                        let p = if args.len() < 2 { (n, 0) } else { place(vm, args, 0)? };
+                        select(vm, a, p)
+                    }
                     None => return Err(failed(vm, "InvalidStateError", "This Selection object doesn't have any Ranges.")),
                 }
                 Ok(Value::Undefined)
@@ -1095,13 +1120,20 @@ pub(super) const DEFS: &[Def] = &[
                     return Ok(Value::Undefined);
                 }
                 let (a, b) = (place(vm, args, 0)?, place(vm, args, 2)?);
-                select(vm, a, b);
+                if is_here(vm, a.0) && is_here(vm, b.0) {
+                    select(vm, a, b);
+                }
                 Ok(Value::Undefined)
             }),
             M::Fn("selectAllChildren", 1, |vm, _, args| {
                 let n = node_arg(vm, args, 0)?;
+                if matches!(core(vm).doc.node(n).data, NodeData::Doctype { .. }) {
+                    return Err(failed(vm, "InvalidNodeTypeError", "The node provided is of an invalid type."));
+                }
                 let len = core(vm).doc.children(n).len() as u32;
-                select(vm, (n, 0), (n, len));
+                if is_here(vm, n) {
+                    select(vm, (n, 0), (n, len));
+                }
                 Ok(Value::Undefined)
             }),
             M::Fn("containsNode", 1, |vm, _, args| {
@@ -1121,7 +1153,7 @@ pub(super) const DEFS: &[Def] = &[
                 }
                 Ok(Value::Undefined)
             }),
-            M::Fn("modify", 0, |_, _, _| Ok(Value::Undefined)),
+            M::Fn("modify", 0, super::stride::modify),
             M::Fn("toString", 0, |vm, _, _| {
                 let t = selection_range(vm).map(|(s, e)| {
                     let core = core(vm);

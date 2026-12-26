@@ -25,6 +25,22 @@ pub struct Bitmap {
     /// The colours as they were before alpha was multiplied into them, for
     /// those that want them exactly.
     pub exact: Option<Exact>,
+    /// The picture with the colours of Display P3, if it has more of them than
+    /// sRGB, in which all other pixels here are.
+    pub wide: Option<Wide>,
+}
+
+/// Where the pixels in Display P3 are.
+#[derive(Clone, PartialEq)]
+pub enum Wide {
+    /// In the file that it came from.
+    File(Arc<Vec<u8>>),
+    Pixels(Arc<Vec<Pixel>>),
+}
+impl std::fmt::Debug for Wide {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("wide colours")
+    }
 }
 
 /// Where the exact colours of a picture are.
@@ -142,14 +158,14 @@ impl Bitmap {
             let (x, y) = at(p);
             self.pixels[(y * self.width + x) as usize]
         });
-        Bitmap { width: w, height: h, size, pixels: pixels.collect(), vector: None, turned: 0, exact: None }
+        Bitmap { width: w, height: h, size, pixels: pixels.collect(), vector: None, turned: 0, exact: None, wide: None }
     }
 
     /// From straight-alpha RGBA bytes.
     pub fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> Bitmap {
         let pixels =
             rgba.chunks_exact(4).map(|p| premultiply(Color::rgba(p[0], p[1], p[2], p[3]))).collect();
-        Bitmap { width, height, size: (width as f32, height as f32), pixels, vector: None, turned: 0, exact: None }
+        Bitmap { width, height, size: (width as f32, height as f32), pixels, vector: None, turned: 0, exact: None, wide: None }
     }
 
     /// Resamples with a triangle filter that widens when shrinking.
@@ -162,7 +178,7 @@ impl Bitmap {
             let row = self.pixels.get(at(y, self.height, h) * self.width as usize..).unwrap_or_default();
             pixels.extend((0..w).map(|x| row.get(at(x, self.width, w)).copied().unwrap_or_default()));
         }
-        Bitmap { width: w, height: h, size: self.size, pixels, vector: None, turned: 0, exact: None }
+        Bitmap { width: w, height: h, size: self.size, pixels, vector: None, turned: 0, exact: None, wide: None }
     }
     pub fn scaled(&self, w: u32, h: u32) -> Bitmap {
         let (w, h) = (w.max(1), h.max(1));
@@ -197,7 +213,7 @@ impl Bitmap {
             }
             pixels.extend(row.iter().map(|p| p.map(|v| (v + 0.5) as u8)));
         }
-        Bitmap { width: w, height: h, size: self.size, pixels, vector: None, turned: 0, exact: None }
+        Bitmap { width: w, height: h, size: self.size, pixels, vector: None, turned: 0, exact: None, wide: None }
     }
 }
 
@@ -460,7 +476,7 @@ mod tests {
 
     #[test]
     fn scaling_keeps_flat_colours() {
-        let b = Bitmap { width: 7, height: 5, size: (7.0, 5.0), pixels: vec![[10, 20, 30, 255]; 35], vector: None, turned: 0, exact: None };
+        let b = Bitmap { width: 7, height: 5, size: (7.0, 5.0), pixels: vec![[10, 20, 30, 255]; 35], vector: None, turned: 0, exact: None, wide: None };
         for (w, h) in [(3, 2), (20, 11), (1, 1)] {
             let s = b.scaled(w, h);
             assert_eq!(s.pixels.len(), (w * h) as usize);
@@ -470,7 +486,7 @@ mod tests {
 
     #[test]
     fn halving_averages() {
-        let b = Bitmap { width: 4, height: 1, size: (4.0, 1.0), pixels: vec![[0; 4], [0; 4], [200; 4], [200; 4]], vector: None, turned: 0, exact: None };
+        let b = Bitmap { width: 4, height: 1, size: (4.0, 1.0), pixels: vec![[0; 4], [0; 4], [200; 4], [200; 4]], vector: None, turned: 0, exact: None, wide: None };
         let s = b.scaled(2, 1);
         assert!(s.pixels[0][0] < 60 && s.pixels[1][0] > 140, "{:?}", s.pixels);
     }

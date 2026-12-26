@@ -274,8 +274,9 @@ pub fn shape_path(shape: &BasicShape, r: &Rect) -> Path {
         }
         BasicShape::Circle(reach, center) => ellipse(reach, reach, center, true),
         BasicShape::Ellipse(x, y, center) => ellipse(x, y, center, false),
-        BasicShape::Polygon { even_odd, points } => {
-            Path { even_odd: *even_odd, ..Path::polygon(points.iter().map(at).collect()) }
+        BasicShape::Polygon { even_odd, round, points } => {
+            let points: Vec<_> = points.iter().map(at).collect();
+            Path { even_odd: *even_odd, ..Path::polygon(if *round > 0.0 { round_polygon(&points, *round) } else { points }) }
         }
         BasicShape::Path { even_odd, data } => from_data(data, *even_odd, r),
         BasicShape::Shape { even_odd, from, steps } => {
@@ -283,6 +284,42 @@ pub fn shape_path(shape: &BasicShape, r: &Rect) -> Path {
             from_data(&step_data(start, steps, w, h), *even_odd, r)
         }
     }
+}
+
+/// A polygon whose corners are arcs of a circle, which reach at most to the middle of the edges.
+fn round_polygon(points: &[(f32, f32)], round: f32) -> Vec<(f32, f32)> {
+    let mut points = points.to_vec();
+    points.dedup();
+    if points.len() > 1 && points.first() == points.last() {
+        points.pop();
+    }
+    let n = points.len();
+    if n < 3 {
+        return points;
+    }
+    let mut out = Vec::new();
+    for i in 0..n {
+        let (a, b, c) = (points[(i + n - 1) % n], points[i], points[(i + 1) % n]);
+        let (u, v) = ((a.0 - b.0, a.1 - b.1), (c.0 - b.0, c.1 - b.1));
+        let (lu, lv) = (u.0.hypot(u.1), v.0.hypot(v.1));
+        let (u, v) = ((u.0 / lu, u.1 / lu), (v.0 / lv, v.1 / lv));
+        // Of half the angle between the edges.
+        let cos = (u.0 * v.0 + u.1 * v.1).clamp(-1.0, 1.0);
+        let (sin, cos) = (((1.0 - cos) / 2.0).sqrt(), ((1.0 + cos) / 2.0).sqrt());
+        if cos < 1e-4 || sin < 1e-4 {
+            out.push(b);
+            continue;
+        }
+        let far = (round * cos / sin).min(lu / 2.0).min(lv / 2.0);
+        let (p, q) = ((b.0 + u.0 * far, b.1 + u.1 * far), (b.0 + v.0 * far, b.1 + v.1 * far));
+        out.extend((0..=16).map(|k| {
+            let t = k as f32 / 16.0;
+            let (x, y, z) = ((1.0 - t) * (1.0 - t), 2.0 * sin * t * (1.0 - t), t * t);
+            let all = x + y + z;
+            ((p.0 * x + b.0 * y + q.0 * z) / all, (p.1 * x + b.1 * y + q.1 * z) / all)
+        }));
+    }
+    out
 }
 
 fn from_data(data: &str, even_odd: bool, r: &Rect) -> Path {
@@ -480,7 +517,7 @@ mod tests {
         let p = shape_path(&BasicShape::Circle(Reach::Closest, None), &r);
         assert!(p.contains(60.0, 35.0) && p.contains(84.0, 35.0) && !p.contains(86.0, 35.0));
         let l = |v| (Lp::px(v), Lp::px(v));
-        let p = shape_path(&BasicShape::Polygon { even_odd: false, points: vec![l(0.0), l(20.0), (Lp::ZERO, Lp::px(20.0))] }, &r);
+        let p = shape_path(&BasicShape::Polygon { even_odd: false, round: 0.0, points: vec![l(0.0), l(20.0), (Lp::ZERO, Lp::px(20.0))] }, &r);
         assert!(p.contains(12.0, 20.0) && !p.contains(20.0, 12.0));
     }
 }

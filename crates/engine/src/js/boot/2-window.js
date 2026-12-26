@@ -1549,7 +1549,7 @@ class FontFaceSet extends EventTarget {
     const s = faceStates.get(f);
     if (!s) throw new TypeError("Failed to execute 'add' on 'FontFaceSet': parameter 1 is not of type 'FontFace'.");
     if (s.id === 0) throw error('InvalidModificationError', "Failed to execute 'add' on 'FontFaceSet': Cannot add a CSS-connected FontFace.");
-    if (!faces.has(f)) { faces.add(f); faceById.set(s.id, f); applyFaces(); this.#watch(); }
+    if (!faces.has(f)) { faces.add(f); faceById.set(s.id, f); applyFaces(); if (s.status === 1) noteFont(this, f, 1); this.#watch(); }
     return this;
   }
   delete(f) {

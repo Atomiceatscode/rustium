@@ -193,6 +193,23 @@ pub fn store(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCont
         return Some(());
     }
     let mut value = settle(s, i.name, value, ctx);
+    if i.name == "math-depth" {
+        let old = crate::properties::depth(ctx.parent);
+        let new = match &*value {
+            [Token::Ident(_)] => {
+                let small = ctx.parent.raw("math-style").is_some_and(|v| matches!(v[..], [Token::Ident(ref k)] if k.eq_ignore_ascii_case("compact")));
+                Some(old.saturating_add(small as i32))
+            }
+            [Token::Function(_), rest @ ..] => {
+                let mut c = Cur::new(rest, units_for(s, name, rest, ctx));
+                c.integer().map(|n| old.saturating_add(n))
+            }
+            _ => None,
+        };
+        if let Some(n) = new {
+            value = Rc::new([Token::Number(n as f32)]);
+        }
+    }
     if i.name == "font-size-adjust" && matches!(value.first(), Some(Token::Ident(k)) if k.eq_ignore_ascii_case("ex-height")) {
         value = crate::parser::trim(&value[1..]).into();
     }
@@ -289,7 +306,7 @@ fn settle(s: &ComputedStyle, name: &str, value: &[Token], ctx: &ApplyContext) ->
         });
         return times.collect();
     }
-    if name == "list-style-image" {
+    if matches!(name, "list-style-image" | "shape-outside") {
         let mut c = Cur::new(value, units_for(s, name, value, ctx));
         if let Some(i @ Image::Gradient(_)) = crate::properties::image(&mut c).filter(|_| c.done()) {
             return tokenize(&cssom::image(&i, s.text.color)).into();

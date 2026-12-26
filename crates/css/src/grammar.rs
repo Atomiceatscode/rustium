@@ -439,7 +439,7 @@ fn is_kind(t: &[Token], k: Kind, least: f32) -> bool {
         Kind::Time => c.time(),
         Kind::Angle if matches!(t, [Token::Number(_)]) => None,
         Kind::Angle | Kind::Turn => c.angle(),
-        Kind::Path => return matches!(t, [Token::String(d)] if !crate::path::parse(d).is_empty()),
+        Kind::Path => return matches!(t, [Token::String(d)] if !crate::path::parse(d).is_empty() && crate::path::is_whole(d)),
         Kind::Unit => return !matches!(t, [Token::Number(_)]) && is_length(t, least, true),
         Kind::TurnShare => {
             let angle = c.angle().is_some() && c.done();
@@ -624,6 +624,24 @@ fn tidy(name: &str, mut t: Vec<Token>) -> Vec<Token> {
         };
         t = word.map_or(Vec::new(), |w| vec![Token::Ident(w.into()), Token::Whitespace]);
         t.push(angle);
+    }
+    if matches!(name, "clip-path" | "shape-outside" | "offset-path" | "border-shape") {
+        // Vertical radii that are the horizontal ones again go without saying.
+        if let Some(from) = t.iter().position(|t| t.is_ident("round")) {
+            let end = t.iter().position(|t| *t == Token::CloseParen && from > 0).map_or(t.len(), |_| {
+                let mut deep = 0;
+                (from..t.len()).find(|&i| {
+                    deep += t[i].closer().is_some() as i32 - (t[i] == Token::CloseParen) as i32;
+                    deep < 0
+                }).unwrap_or(t.len())
+            });
+            if let Some(slash) = t[from..end].iter().position(|t| *t == Token::Delim('/')).map(|i| i + from) {
+                if crate::parser::trim(&t[from + 1..slash]) == crate::parser::trim(&t[slash + 1..end]) {
+                    let keep = from + 1 + t[from + 1..slash].iter().rposition(|t| *t != Token::Whitespace).map_or(0, |i| i + 1);
+                    t.drain(keep..end);
+                }
+            }
+        }
     }
     t
 }

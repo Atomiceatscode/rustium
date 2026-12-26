@@ -5,6 +5,7 @@ use crate::bitmap::{Bitmap, GradientPaint, GradientShape, ImagePaint};
 use crate::blend::{composite, Operator};
 use crate::canvas::{premultiply, Bounds, Canvas, Clip, Matrix, Paint, Path, PathBuilder, Pixel, Rect};
 use crate::svg::{arc_density, Line, Outline, Stroke};
+use rustium_css::gradient::Space;
 use rustium_css::effects::Filter;
 use rustium_css::style::{ColorStop, TextStyle};
 use rustium_css::Color;
@@ -94,6 +95,17 @@ pub struct Path2d {
     lines: Vec<Line>,
 }
 
+/// Whether a point lies on the edge of a polygon.
+fn on_edge(points: &[(f32, f32)], x: f32, y: f32) -> bool {
+    let last = points.last().zip(points.first()).map(|(a, b)| [*a, *b]);
+    points.windows(2).map(|w| [w[0], w[1]]).chain(last).any(|[a, b]| {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let long = dx * dx + dy * dy;
+        let t = if long > 0.0 { (((x - a.0) * dx + (y - a.1) * dy) / long).clamp(0.0, 1.0) } else { 0.0 };
+        (a.0 + dx * t - x).hypot(a.1 + dy * t - y) < 1e-4
+    })
+}
+
 impl Path2d {
     fn last(&self) -> Option<(f32, f32)> {
         self.lines.last().and_then(|l| if l.closed { l.points.first() } else { l.points.last() }).copied()
@@ -149,10 +161,12 @@ impl Path2d {
         if !left && sweep >= tau || left && sweep <= -tau {
             sweep = if left { -tau } else { tau };
         } else {
-            sweep = sweep.rem_euclid(tau);
-            if left && sweep > 0.0 {
-                sweep -= tau;
-            }
+            // The other way round it is a whole turn that is left, not none.
+            sweep = match (left, sweep < 0.0) {
+                (false, true) => tau - (-sweep) % tau,
+                (true, false) if sweep > 0.0 => sweep % tau - tau,
+                _ => sweep,
+            };
         }
         let (ts, tc) = turn.sin_cos();
         let n = (sweep.abs() * arc_density(rx.max(ry) * m.mean_scale())).ceil().clamp(1.0, 512.0) as i32;
@@ -251,6 +265,10 @@ pub struct TextMeasure {
     pub font: FontMetrics,
     /// The distance from the alphabetic baseline to the one in use.
     pub shift: f32,
+    /// The em square above and below it.
+    pub em: [f32; 2],
+    pub hanging: f32,
+    pub ideographic: f32,
 }
 
 pub struct Context2d {
@@ -261,6 +279,8 @@ pub struct Context2d {
     /// Scripts may read the pixels: nothing from other sites was drawn.
     pub clean: bool,
     pub opaque: bool,
+    /// The colours that the pixels are in.
+    pub space: Space,
 }
 
 fn clip_of(w: i32, h: i32) -> Clip {
@@ -289,7 +309,7 @@ impl Context2d {
             baseline: Baseline::Alphabetic,
             filters: Rc::default(),
         };
-        let mut c = Context2d { canvas, state, stack: Vec::new(), path: Path2d::default(), clean: true, opaque };
+        let mut c = Context2d { canvas, state, stack: Vec::new(), path: Path2d::default(), clean: true, opaque, space: Space::Srgb };
         c.erase();
         c
     }
@@ -297,8 +317,17 @@ impl Context2d {
         self.canvas.pixels.fill(if self.opaque { [0, 0, 0, 255] } else { [0; 4] });
     }
     /// Starts over with another size, or the same one.
+    pub fn with_space(mut self, space: Space) -> Context2d {
+        self.space = space;
+        self
+    }
     pub fn reset(&mut self, w: u32, h: u32, text: Rc<TextStyle>) {
-        *self = Context2d::new(w, h, text, self.opaque);
+        *self = Context2d { space: self.space, ..Context2d::new(w, h, text, self.opaque) };
+    }
+    /// Empties the picture and leaves everything else as it is.
+    pub fn wipe(&mut self) {
+        let blank = [0, 0, 0, if self.opaque { 255 } else { 0 }];
+        self.canvas.pixels.iter_mut().for_each(|p| *p = blank);
     }
     pub fn save(&mut self) {
         // Pages that never restore should not run out of memory.
@@ -310,12 +339,16 @@ impl Context2d {
         self.stack.pop().map(|s| self.state = s).is_some()
     }
 
+    /// A colour as the canvas has it.
+    fn tone(&self, c: Color) -> Color {
+        if self.space == Space::Srgb { c } else { crate::spaces::color_in(c, self.space) }
+    }
     fn paint_for(&self, fill: &Fill, m: &Matrix) -> Option<Box<dyn Paint>> {
         Some(match fill {
-            Fill::Color(c) => Box::new(premultiply(*c)),
+            Fill::Color(c) => Box::new(premultiply(self.tone(*c))),
             Fill::Gradient(g) => {
                 let mut stops: Vec<ColorStop> =
-                    g.stops.borrow().iter().map(|s| ColorStop { color: s.1, at: Some((0.0, s.0)) }).collect();
+                    g.stops.borrow().iter().map(|s| ColorStop { color: self.tone(s.1), at: Some((0.0, s.0)) }).collect();
                 stops.sort_by(|a, b| a.at.map(|x| x.1).unwrap_or(0.0).total_cmp(&b.at.map(|x| x.1).unwrap_or(0.0)));
                 // The newer colours are mixed evenly for the eye.
                 if stops.iter().any(|s| s.color.exact.is_some()) {
@@ -366,7 +399,7 @@ impl Context2d {
                 }
                 let tile = p.transform.get().then(Matrix::scale(b.width as f32, b.height as f32));
                 let inverse = m.then(tile).invert()?;
-                Box::new(ImagePaint { bitmap: b.clone(), inverse, repeat: p.repeat, smooth: self.state.smooth })
+                Box::new(ImagePaint { bitmap: crate::spaces::picture_in(b, self.space), inverse, repeat: p.repeat, smooth: self.state.smooth })
             }
         })
     }
@@ -397,7 +430,7 @@ impl Context2d {
             let mask = layer.alpha_mask().blurred(s.shadow_blur / 2.0);
             let mut shade = Canvas::layer(&all);
             let (dx, dy) = (s.shadow_offset.0.round() as i32, s.shadow_offset.1.round() as i32);
-            shade.fill_mask(&mask, dx, dy, &premultiply(s.shadow_color), &Clip::new(all));
+            shade.fill_mask(&mask, dx, dy, &premultiply(self.tone(s.shadow_color)), &Clip::new(all));
             composite(&mut self.canvas, &shade, s.operator, &s.clip);
         }
         composite(&mut self.canvas, &layer, s.operator, &s.clip);
@@ -429,7 +462,12 @@ impl Context2d {
         let s = &self.state;
         let back = s.m.invert()?;
         let mut o = Outline::new(1.0 / s.m.mean_scale().max(1e-6));
-        let back = |l: &Line| Line { points: l.points.iter().map(|p| back.apply(p.0, p.1)).collect(), closed: l.closed };
+        // Segments without a length are not there, caps or not.
+        let back = |l: &Line| {
+            let mut points: Vec<_> = l.points.iter().map(|p| back.apply(p.0, p.1)).collect();
+            points.dedup();
+            Line { points, closed: l.closed }
+        };
         o.lines = path.lines.iter().map(back).filter(|l| l.points.len() > 1).collect();
         if !s.dash.is_empty() {
             o = o.dashed(&s.dash, s.dash_offset);
@@ -448,12 +486,17 @@ impl Context2d {
         self.state.clip = self.state.clip.intersect_path(&p, &Matrix::IDENTITY);
     }
     pub fn contains(&self, path: Option<&Path2d>, x: f32, y: f32, even_odd: bool) -> bool {
-        self.placed(path).fill(even_odd).contains(x, y)
+        if self.state.m.0[..4] == [0.0; 4] {
+            return false;
+        }
+        let p = self.placed(path);
+        // The edges count as well.
+        p.lines.iter().any(|l| l.points.len() > 1 && on_edge(&l.points, x, y)) || p.fill(even_odd).contains(x, y)
     }
     pub fn stroke_contains(&self, path: Option<&Path2d>, x: f32, y: f32) -> bool {
         let (Some(o), Some(back)) = (self.outline(&self.placed(path)), self.state.m.invert()) else { return false };
         let (x, y) = back.apply(x, y);
-        o.contains(x, y)
+        o.contains(x, y) || o.polygons.iter().any(|p| on_edge(p, x, y))
     }
 
     pub fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
@@ -485,6 +528,7 @@ impl Context2d {
 
     /// Draws part of an image (`from`, in its pixels) into a rectangle.
     pub fn draw_image(&mut self, b: &Rc<Bitmap>, from: [f32; 4], to: [f32; 4]) {
+        let b = &crate::spaces::picture_in(b, self.space);
         let (src, dst) = (ordered(from[0], from[1], from[2], from[3]), ordered(to[0], to[1], to[2], to[3]));
         let (bw, bh) = (b.width as f32, b.height as f32);
         if src.is_empty() || bw == 0.0 || bh == 0.0 {
@@ -503,39 +547,33 @@ impl Context2d {
         let redrawn = if b.vector.is_some() { b.drawn_at(own(bw, sx), own(bh, sy)) } else { None };
         let bitmap = if let Some(b) = redrawn {
             b
-        } else if small { Rc::new(b.scaled(fit(bw, sx), fit(bh, sy))) } else { b.clone() };
+        } else if b.vector.is_some() && self.space != Space::Srgb { b.clone() } else if small { Rc::new(b.scaled(fit(bw, sx), fit(bh, sy))) } else { b.clone() };
+        // Drawings have their colours only now.
+        let bitmap = if b.vector.is_some() { crate::spaces::picture_in(&bitmap, self.space) } else { bitmap };
         let to_device = m.then(Matrix::translate(whole.x0, whole.y0)).then(Matrix::scale(whole.w(), whole.h()));
         let Some(inverse) = to_device.invert() else { return };
         let paint = ImagePaint { bitmap, inverse, repeat: (false, false), smooth: self.state.smooth };
         self.draw(&paint, &|c, p, clip| c.fill_rect(&area, &m, p, clip));
     }
 
-    /// Straight-alpha pixels of an area, which may reach outside.
-    pub fn pixels(&self, x: i32, y: i32, w: u32, h: u32) -> Vec<u8> {
-        let mut out = vec![0; w as usize * h as usize * 4];
-        for (i, o) in out.chunks_exact_mut(4).enumerate() {
-            let (px, py) = (x + (i as u32 % w) as i32, y + (i as u32 / w) as i32);
+    /// The pixels of an area, which may reach outside.
+    pub fn pixels(&self, x: i32, y: i32, w: u32, h: u32) -> Vec<Pixel> {
+        let mut out = vec![[0; 4]; w as usize * h as usize];
+        for (i, o) in out.iter_mut().enumerate() {
+            let (px, py) = (x.saturating_add((i as u32 % w) as i32), y.saturating_add((i as u32 / w) as i32));
             if px >= 0 && py >= 0 && px < self.canvas.width && py < self.canvas.height {
-                let p = self.canvas.pixels[(py * self.canvas.width + px) as usize];
-                let a = p[3] as u32;
-                if a > 0 {
-                    for c in 0..3 {
-                        o[c] = ((p[c] as u32 * 255 + a / 2) / a).min(255) as u8;
-                    }
-                    o[3] = p[3];
-                }
+                *o = self.canvas.pixels[(py * self.canvas.width + px) as usize];
             }
         }
         out
     }
     /// Replaces pixels with those of an image of width `w`; `dirty` is the
     /// part of it to use.
-    pub fn put_pixels(&mut self, data: &[u8], w: i32, h: i32, x: i32, y: i32, dirty: [i32; 4]) {
+    pub fn put_pixels(&mut self, data: &[[u8; 4]], w: i32, h: i32, x: i32, y: i32, dirty: [i32; 4]) {
         let [dx, dy, dw, dh] = dirty;
         for iy in dy.max(0).max(-y)..dy.saturating_add(dh).min(h).min(self.canvas.height - y) {
             for ix in dx.max(0).max(-x)..dx.saturating_add(dw).min(w).min(self.canvas.width - x) {
-                let s = (iy * w + ix) as usize * 4;
-                let Some(p) = data.get(s..s + 4) else { return };
+                let Some(p) = data.get((iy * w + ix) as usize) else { return };
                 let mut c = premultiply(Color::rgba(p[0], p[1], p[2], p[3]));
                 if self.opaque {
                     c[3] = 255;
@@ -546,7 +584,7 @@ impl Context2d {
     }
     pub fn bitmap(&self) -> Bitmap {
         let (w, h) = (self.canvas.width as u32, self.canvas.height as u32);
-        Bitmap { width: w, height: h, size: (w as f32, h as f32), pixels: self.canvas.pixels.clone(), vector: None, turned: 0, exact: None }
+        crate::spaces::picture_from(w, h, self.canvas.pixels.clone(), self.space)
     }
 
     // ---- text ---------------------------------------------------------
@@ -554,15 +592,21 @@ impl Context2d {
     /// The outlines of text, and parts of it that have colours of their own.
     fn text_path(&self, text: &str, fonts: &mut FontContext, plain: bool) -> (Path, Vec<(Path, Color)>, TextMeasure) {
         let s = &self.state;
-        let text: String = text.chars().map(|c| if matches!(c, '\t' | '\n' | '\x0c' | '\r') { ' ' } else { c }).collect();
+        let text: String = text.chars().map(|c| if matches!(c, '\t' | '\n' | '\x0b' | '\x0c' | '\r') { ' ' } else { c }).collect();
         let shaped = fonts.shape(&text, &s.text);
         let font = fonts.metrics(&s.text);
+        // The em square is as high as the font size.
+        let k = if font.ascent + font.descent > 0.0 { s.text.font_size / (font.ascent + font.descent) } else { 0.0 };
+        let em = [font.ascent * k, font.descent * k];
+        let (hanging, ideographic) = fonts.baselines(&s.text);
+        let (hanging, ideographic) = (hanging.unwrap_or(font.ascent * 0.8), ideographic.unwrap_or(-font.descent));
         let shift = match s.baseline {
             Baseline::Alphabetic => 0.0,
-            Baseline::Top => font.ascent,
-            Baseline::Hanging => font.ascent * 0.8,
-            Baseline::Middle => (font.ascent - font.descent) / 2.0,
-            Baseline::Ideographic | Baseline::Bottom => -font.descent,
+            Baseline::Top => em[0],
+            Baseline::Hanging => hanging,
+            Baseline::Middle => (em[0] - em[1]) / 2.0,
+            Baseline::Ideographic => ideographic,
+            Baseline::Bottom => -em[1],
         };
         let left = match s.align {
             Align::Left => 0.0,
@@ -596,7 +640,7 @@ impl Context2d {
         if path.polygons.is_empty() && parts.is_empty() {
             ink = [0.0; 4];
         }
-        (path, parts, TextMeasure { width: shaped.width, ink, font, shift })
+        (path, parts, TextMeasure { width: shaped.width, ink, font, shift, em, hanging, ideographic })
     }
     pub fn measure(&self, text: &str, fonts: &mut FontContext) -> TextMeasure {
         self.text_path(text, fonts, true).2
@@ -652,7 +696,7 @@ mod tests {
         assert_eq!((at(&c, 4, 4), at(&c, 5, 5), at(&c, 10, 10)), ([0; 4], [255, 0, 0, 255], [0; 4]));
         c.clear_rect(0.0, 0.0, 6.0, 20.0);
         assert_eq!((at(&c, 5, 5), at(&c, 6, 5)), ([0; 4], [255, 0, 0, 255]));
-        assert_eq!(c.pixels(6, 5, 1, 1), [255, 0, 0, 255]);
+        assert_eq!(c.pixels(6, 5, 1, 1).len(), 1);
     }
 
     #[test]

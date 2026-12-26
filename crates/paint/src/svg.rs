@@ -11,6 +11,7 @@ mod text;
 mod view;
 
 pub use refs::{clip_reference, Outside};
+pub use text::{text_cells, TextCell};
 
 use crate::bitmap::Vector;
 use std::collections::HashMap;
@@ -74,6 +75,15 @@ const MAX_DEPTH: usize = 64;
 /// Copies of copies can multiply without end.
 const MAX_ELEMENTS: usize = 400_000;
 
+/// With `zoom` a drawing becomes larger as a whole.
+fn enlarged(styles: &StyleTree, node: NodeId, content: &Rect, m: &Matrix) -> (Rect, Matrix) {
+    let k = styles.get(node).map_or(1.0, |s| s.zoom);
+    if k == 1.0 || k <= 0.0 {
+        return (*content, *m);
+    }
+    (Rect::new(content.x0 / k, content.y0 / k, content.w() / k, content.h() / k), m.then(Matrix::scale(k, k)))
+}
+
 /// Draws an `<svg>` element into a content box.
 #[allow(clippy::too_many_arguments)]
 pub fn draw(
@@ -88,13 +98,7 @@ pub fn draw(
     fonts: Option<&mut FontContext>,
     res: Option<&mut Resources>,
 ) {
-    // With `zoom` the drawing becomes larger as a whole.
-    let k = styles.get(node).map_or(1.0, |s| s.zoom);
-    let (content, m) = if k == 1.0 {
-        (*content, *m)
-    } else {
-        (Rect::new(content.x0 / k, content.y0 / k, content.w() / k, content.h() / k), m.then(Matrix::scale(k, k)))
-    };
+    let (content, m) = enlarged(styles, node, content, m);
     let mut r = Renderer::new(doc, styles, node, clip.clone(), canvas, (content.w(), content.h()), fonts, res);
     if let Some((scene, foreign)) = boxes {
         (r.scene, r.foreign) = (Some(scene), foreign);
@@ -119,6 +123,7 @@ pub fn hit(
     let (x, y) = (at.0.floor() as i32, at.1.floor() as i32);
     let clip = Clip::new(Bounds { x0: x, y0: y, x1: x + 1, y1: y + 1 });
     let mut canvas = Canvas::new(1, 1);
+    let (content, m) = &enlarged(scene.styles, node, content, m);
     let size = (content.w(), content.h());
     let mut r = Renderer::new(scene.doc, scene.styles, node, clip, &mut canvas, size, Some(fonts), Some(res));
     (r.scene, r.foreign) = (Some(scene), foreign);
@@ -165,9 +170,10 @@ pub fn foreign_spaces(doc: &Document, styles: &StyleTree, node: NodeId, content:
 pub fn boxes(doc: &Document, styles: &StyleTree, node: NodeId, content: &Rect, fonts: &mut FontContext, res: &mut Resources) -> Vec<(NodeId, Rect)> {
     let mut canvas = Canvas::new(1, 1);
     let clip = Clip::new(canvas.bounds());
+    let (content, m) = enlarged(styles, node, content, &Matrix::IDENTITY);
     let mut r = Renderer::new(doc, styles, node, clip, &mut canvas, (content.w(), content.h()), Some(fonts), Some(res));
     r.mode = Mode::Boxes(Vec::new());
-    r.viewport_element(node, content, &Matrix::IDENTITY, 0);
+    r.viewport_element(node, &content, &m, 0);
     match r.mode {
         Mode::Boxes(l) => l,
         _ => Vec::new(),
@@ -197,7 +203,7 @@ pub fn render_document_with(source: &str, min_pixels: f32, fragment: &str, load:
     let v = Vector { source: source.into(), fragment: fragment.into(), width, height, ratio, images };
     let size = crate::bitmap::default_size(width, height, ratio);
     if size.0 <= 0.0 || size.1 <= 0.0 {
-        return Some(Bitmap { width: 1, height: 1, size, pixels: vec![[0; 4]], vector: Some(Arc::new(v)), turned: 0, exact: None });
+        return Some(Bitmap { width: 1, height: 1, size, pixels: vec![[0; 4]], vector: Some(Arc::new(v)), turned: 0, exact: None, wide: None });
     }
     let (mut b, region) = draw_vector(&v, size, false, &|w, h| {
         let k = (min_pixels / w.max(h)).max(1.0).min(4096.0 / w.max(h));
@@ -262,7 +268,7 @@ fn draw_vector(v: &Vector, size: (f32, f32), dark: bool, pixels: &dyn Fn(f32, f3
         None => (w, h),
     };
     let vp = Viewport { width: w, height: h, scale: 1.0, dark, ..Default::default() };
-    let styles = Stylist::new(&sheets, vp, false).style_document(&doc, &MatchContext::default(), &NoFonts, None);
+    let styles = Stylist::new(&sheets, vp, false, false).style_document(&doc, &MatchContext::default(), &NoFonts, None);
     let (pw, ph) = pixels(w, h);
     let (pw, ph) = (pw.max(1.0), ph.max(1.0));
     let mut canvas = Canvas::new(pw as i32, ph as i32);
@@ -279,7 +285,7 @@ fn draw_vector(v: &Vector, size: (f32, f32), dark: bool, pixels: &dyn Fn(f32, f3
     } else {
         run(None);
     }
-    Some((Bitmap { width: pw as u32, height: ph as u32, size: (w, h), pixels: canvas.pixels, vector: None, turned: 0, exact: None }, part))
+    Some((Bitmap { width: pw as u32, height: ph as u32, size: (w, h), pixels: canvas.pixels, vector: None, turned: 0, exact: None, wide: None }, part))
 }
 
 fn keyword<'a>(s: &'a ComputedStyle, name: &str) -> &'a str {
@@ -349,17 +355,6 @@ impl Scanner<'_> {
         }
         self.0 = &s[i..];
         std::str::from_utf8(&s[..i]).ok()?.parse().ok()
-    }
-    /// Arc flags may be written without separators.
-    fn flag(&mut self) -> Option<bool> {
-        self.skip_separators();
-        let (&f, rest) = self.0.split_first()?;
-        self.0 = rest;
-        match f {
-            b'0' => Some(false),
-            b'1' => Some(true),
-            _ => None,
-        }
     }
 }
 
@@ -484,111 +479,83 @@ impl Outline {
 
     /// Parses path data (SVG 2 §9.3). Errors end the path where they occur.
     pub fn path_data(&mut self, d: &str) {
-        let mut s = Scanner(d.as_bytes());
         let mut b = self.builder();
         let (mut start, mut cur) = ((0.0, 0.0), (0.0, 0.0));
         // Previous control point, for the smooth curve commands.
         let mut control: Option<((f32, f32), bool)> = None;
-        let mut cmd = b'M';
         let mut open = false;
         // Whether there is nothing but the first point yet.
         let mut single = false;
         let mut marks = Tracer::default();
-        loop {
-            s.skip_separators();
-            let Some(&c) = s.0.first() else { break };
-            if c.is_ascii_alphabetic() {
-                s.0 = &s.0[1..];
-                cmd = c;
-                if matches!(c, b'z' | b'Z') {
-                    if open {
-                        if single {
-                            b.line_to(cur.0, cur.1);
-                        }
-                        let done = std::mem::replace(&mut b, self.builder());
-                        self.push(done, true);
-                        open = false;
+        for (kind, a) in rustium_css::path::parse(d) {
+            let (rel, upper) = (kind.is_ascii_lowercase(), kind.to_ascii_uppercase());
+            if upper == 'Z' {
+                if open {
+                    if single {
+                        b.line_to(cur.0, cur.1);
                     }
-                    marks.close(cur, start);
-                    cur = start;
-                    control = None;
-                    continue;
+                    let done = std::mem::replace(&mut b, self.builder());
+                    self.push(done, true);
+                    open = false;
                 }
-            } else if matches!(cmd, b'z' | b'Z') {
-                break;
+                marks.close(cur, start);
+                cur = start;
+                control = None;
+                continue;
             }
-            let rel = cmd.is_ascii_lowercase();
             let base = if rel { cur } else { (0.0, 0.0) };
-            let mut point = || Some((s.number()? + base.0, s.number()? + base.1));
-            let upper = cmd.to_ascii_uppercase();
-            if upper != b'M' && !open {
+            let point = |i: usize| (a[i] + base.0, a[i + 1] + base.1);
+            if upper != 'M' && !open {
                 b.move_to(cur.0, cur.1);
                 marks.start(cur);
                 open = true;
             }
             let from = cur;
             let mut next = None;
-            let parsed = match upper {
-                b'M' => point().map(|p| {
+            match upper {
+                'M' => {
                     let done = std::mem::replace(&mut b, self.builder());
                     self.push(done, false);
-                    b.move_to(p.0, p.1);
+                    cur = point(0);
+                    b.move_to(cur.0, cur.1);
                     open = true;
-                    marks.start(p);
-                    start = p;
-                    cur = p;
-                    // Further coordinates are implicit lines.
-                    cmd = if rel { b'l' } else { b'L' };
-                }),
-                b'L' => point().map(|p| {
-                    b.line_to(p.0, p.1);
-                    cur = p;
-                }),
-                b'H' => s.number().map(|x| {
-                    cur.0 = x + base.0;
+                    marks.start(cur);
+                    start = cur;
+                }
+                'L' | 'H' | 'V' => {
+                    cur = match upper {
+                        'L' => point(0),
+                        'H' => (a[0] + base.0, cur.1),
+                        _ => (cur.0, a[0] + base.1),
+                    };
                     b.line_to(cur.0, cur.1);
-                }),
-                b'V' => s.number().map(|y| {
-                    cur.1 = y + base.1;
-                    b.line_to(cur.0, cur.1);
-                }),
-                b'C' | b'S' => (|| {
-                    let c1 = if upper == b'C' { point()? } else { reflect(control, cur, true) };
-                    let (c2, p) = (point()?, point()?);
+                    marks.curve(&[from, cur]);
+                }
+                'C' | 'S' => {
+                    let c1 = if upper == 'C' { point(0) } else { reflect(control, cur, true) };
+                    let (c2, p) = (point(a.len() - 4), point(a.len() - 2));
                     b.cubic_to(c1.0, c1.1, c2.0, c2.1, p.0, p.1);
                     marks.curve(&[cur, c1, c2, p]);
                     cur = p;
                     next = Some((c2, true));
-                    Some(())
-                })(),
-                b'Q' | b'T' => (|| {
-                    let c1 = if upper == b'Q' { point()? } else { reflect(control, cur, false) };
-                    let p = point()?;
+                }
+                'Q' | 'T' => {
+                    let c1 = if upper == 'Q' { point(0) } else { reflect(control, cur, false) };
+                    let p = point(a.len() - 2);
                     b.quad_to(c1.0, c1.1, p.0, p.1);
                     marks.curve(&[cur, c1, p]);
                     cur = p;
                     next = Some((c1, false));
-                    Some(())
-                })(),
-                b'A' => (|| {
-                    let (rx, ry, angle) = (s.number()?, s.number()?, s.number()?);
-                    let (large, sweep) = (s.flag()?, s.flag()?);
-                    let p = (s.number()? + base.0, s.number()? + base.1);
-                    let (first, last) = arc(&mut b, cur, p, rx, ry, angle, large, sweep);
+                }
+                _ => {
+                    let p = point(5);
+                    let (first, last) = arc(&mut b, cur, p, a[0], a[1], a[2], a[3] != 0.0, a[4] != 0.0);
                     marks.add(p, first, last);
                     cur = p;
-                    Some(())
-                })(),
-                _ => None,
-            };
+                }
+            }
             control = next;
-            if parsed.is_none() {
-                break;
-            }
-            single = upper == b'M';
-            if matches!(upper, b'L' | b'H' | b'V') {
-                marks.curve(&[from, cur]);
-            }
+            single = upper == 'M';
         }
         self.push(b, false);
         self.marks = marks.0;
@@ -661,9 +628,71 @@ impl Outline {
                 let len = (b.0 - a.0).hypot(b.1 - a.1).max(1e-9);
                 ((b.0 - a.0) / len, (b.1 - a.1) / len)
             };
+            // Curves are many short lines, whose edges meet between them. The
+            // normal there, if the point before segment `i` is like that.
+            let bend = |i: usize| -> Option<(f32, f32)> {
+                if !l.closed && (i == 0 || i == n - 1) {
+                    return None;
+                }
+                let (d, e) = (dir((i + n - 1) % n), dir(i % n));
+                let dot = d.0 * e.0 + d.1 * e.1;
+                let k = r / (1.0 + dot);
+                (dot > 0.95).then(|| (-(d.1 + e.1) * k, (d.0 + e.0) * k))
+            };
+            // Where a curve ends, its direction is not that of the last short
+            // line but turned on by half of what it turns there per line.
+            let tip = |i: usize, next: usize, after: usize| -> Option<(f32, f32)> {
+                let turn = |u: (f32, f32), v: (f32, f32)| (u.0 * v.1 - u.1 * v.0).atan2(u.0 * v.0 + u.1 * v.1);
+                let long = |i: usize| (p[i + 1].0 - p[i].0).hypot(p[i + 1].1 - p[i].1);
+                let (one, two) = (turn(dir(next), dir(i)), turn(dir(after), dir(next)));
+                let alike = |a: f32, b: f32| (a - b).abs() <= 0.25 * a.abs().max(b.abs());
+                if one.abs() < 1e-4 || one.abs() > 0.32 || !alike(one, two) || !alike(long(i), long(next)) {
+                    return None;
+                }
+                let ((s, c), d) = ((one / 2.0).sin_cos(), dir(i));
+                Some((-(d.0 * s + d.1 * c) * r, (d.0 * c - d.1 * s) * r))
+            };
+            let ends = if l.closed || n < 4 { (None, None) } else { (tip(0, 1, 2), tip(n - 2, n - 3, n - 4)) };
             for i in 0..count {
                 let (mut a, mut b, d) = (p[i], p[(i + 1) % n], dir(i));
-                if s.square_cap && !l.closed {
+                let (mut start, mut end) = (bend(i), bend((i + 1) % n));
+                if !l.closed && i == 0 {
+                    start = ends.0;
+                }
+                if !l.closed && i == count - 1 {
+                    end = ends.1;
+                }
+                if start.is_some() || end.is_some() {
+                    let flat = (-d.1 * r, d.0 * r);
+                    let (na, nb) = (start.unwrap_or(flat), end.unwrap_or(flat));
+                    if s.square_cap && !l.closed {
+                        if i == 0 {
+                            a = (a.0 - d.0 * r, a.1 - d.1 * r);
+                        }
+                        if i == count - 1 {
+                            b = (b.0 + d.0 * r, b.1 + d.1 * r);
+                        }
+                    }
+                    let (a1, a2) = ((a.0 + na.0, a.1 + na.1), (a.0 - na.0, a.1 - na.1));
+                    let (b1, b2) = ((b.0 + nb.0, b.1 + nb.1), (b.0 - nb.0, b.1 - nb.1));
+                    let along = |p: (f32, f32), q: (f32, f32)| (q.0 - p.0) * d.0 + (q.1 - p.1) * d.1;
+                    let (one, two) = (along(a1, b1), along(a2, b2));
+                    if one >= 0.0 && two >= 0.0 {
+                        add(vec![a1, b1, b2, a2]);
+                    } else {
+                        // The edges cross where the curve is tighter than the
+                        // stroke is wide.
+                        let t = one / (one - two);
+                        let x = (a1.0 + (a2.0 - a1.0) * t, a1.1 + (a2.1 - a1.1) * t);
+                        add(vec![a1, b1, x]);
+                        add(vec![x, b2, a2]);
+                    }
+                    if end.is_some() {
+                        continue;
+                    }
+                }
+                let done = start.is_some();
+                if s.square_cap && !l.closed && !done {
                     if i == 0 {
                         a = (a.0 - d.0 * r, a.1 - d.1 * r);
                     }
@@ -672,7 +701,9 @@ impl Outline {
                     }
                 }
                 let (nx, ny) = (-d.1 * r, d.0 * r);
-                add(vec![(a.0 + nx, a.1 + ny), (b.0 + nx, b.1 + ny), (b.0 - nx, b.1 - ny), (a.0 - nx, a.1 - ny)]);
+                if !done {
+                    add(vec![(a.0 + nx, a.1 + ny), (b.0 + nx, b.1 + ny), (b.0 - nx, b.1 - ny), (a.0 - nx, a.1 - ny)]);
+                }
                 // Join with the following segment.
                 if !l.closed && i == count - 1 {
                     continue;

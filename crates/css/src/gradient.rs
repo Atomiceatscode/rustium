@@ -262,7 +262,8 @@ fn stops(c: &mut Cur, conic: bool) -> Option<Vec<Stop>> {
     let place = |c: &mut Cur| -> Option<At> {
         if conic {
             if let Some(a) = c.angle() {
-                return Some((0.0, a / 360.0));
+                // A negative zero says that it was an angle.
+                return Some((-0.0, a / 360.0));
             }
         }
         // Lengths mean nothing here and make the whole gradient invalid.
@@ -511,6 +512,7 @@ impl Gradient {
         }
         let conic = matches!(self.line, Line::Conic { .. });
         let place = |&(px, pct): &At| match (px, pct) {
+            (px, p) if conic && px.is_sign_negative() => num(p * 360.0) + "deg",
             (0.0, p) if conic => num(p * 100.0) + "%",
             (px, 0.0) if px != 0.0 => num(px) + "px",
             (0.0, p) => num(p * 100.0) + "%",
@@ -547,7 +549,7 @@ mod tests {
         assert_eq!(text("linear-gradient(red, 30%, blue)"), "linear-gradient(rgb(255, 0, 0), 30%, rgb(0, 0, 255))");
         assert_eq!(
             text("conic-gradient(from 45deg at 10px 20px in oklch longer hue, red 0deg 90deg, blue)"),
-            "conic-gradient(from 45deg at 10px 20px in oklch longer hue, rgb(255, 0, 0) 0%, rgb(255, 0, 0) 25%, rgb(0, 0, 255))"
+            "conic-gradient(from 45deg at 10px 20px in oklch longer hue, rgb(255, 0, 0) 0deg, rgb(255, 0, 0) 90deg, rgb(0, 0, 255))"
         );
         assert_eq!(text("-webkit-linear-gradient(left, red, blue)"), text("linear-gradient(90deg, red, blue)"));
         assert_eq!(text("-webkit-gradient(linear, 0 0, 0 100%, from(red), to(blue))"), "linear-gradient(rgb(255, 0, 0) 0%, rgb(0, 0, 255) 100%)");

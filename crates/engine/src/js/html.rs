@@ -65,9 +65,9 @@ fn html(vm: &mut Vm, this: Value, names: &[&str]) -> Res<NodeId> {
 /// The controls that `form.elements` lists.
 pub(crate) fn form_elements(core: &Core, form: NodeId) -> Vec<NodeId> {
     let doc = &core.doc;
-    let root = doc.root(form);
     let names = ["button", "fieldset", "input", "object", "output", "select", "textarea"];
-    doc.descendants(root)
+    doc.around(form)
+        .into_iter()
         .filter(|&n| {
             doc.element(n).is_some_and(|e| {
                 (is_face(e) || names.iter().any(|x| e.is_html(x)))
@@ -475,9 +475,20 @@ fn set_value(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
 
 const FORM_OWNER: M = M::Get("form", |vm, this, _| {
     let n = element(vm, this)?;
-    let f = forms::form_of(&core(vm).doc, n);
+    let f = shown_form(core(vm), n, n);
     Ok(wrap_opt(vm, f))
 });
+/// That of a legend is the one of its fieldset.
+const LEGEND_FORM: M = M::Get("form", |vm, this, _| {
+    let n = element(vm, this)?;
+    let core_ = core(vm);
+    let f = core_.doc.parent(n).filter(|&p| is(core_, p, "fieldset")).and_then(|p| shown_form(core_, p, n));
+    Ok(wrap_opt(vm, f))
+});
+/// The form of a control as `from` may see it.
+pub(crate) fn shown_form(core: &Core, n: NodeId, from: NodeId) -> Option<NodeId> {
+    Some(super::event::retarget(core, forms::form_of(&core.doc, n)?, Some(from)))
+}
 
 /// Whether this is a custom element that takes part in forms.
 pub(crate) fn is_face(e: &Element) -> bool {
@@ -506,8 +517,8 @@ pub(crate) fn is_interactive(e: &Element) -> bool {
 pub(crate) fn labeled_control(core: &Core, label: NodeId) -> Option<NodeId> {
     let ok = |n: NodeId| core.doc.element(n).is_some_and(is_labelable);
     match core.doc.attr(label, "for") {
-        Some(id) => core.doc.by_id(core.doc.root(label), id).filter(|&n| ok(n)),
-        None => core.doc.descendants(label).find(|&n| ok(n)),
+        Some(id) => core.doc.by_id(core.doc.root(label), id).and_then(|n| core.doc.aim(n)).filter(|&n| ok(n)),
+        None => core.doc.descendants(label).filter_map(|n| core.doc.aim(n)).find(|&n| ok(n)),
     }
 }
 const LABELS: M = M::Get("labels", |vm, this, _| {
@@ -522,7 +533,7 @@ pub(super) fn labels(vm: &mut Vm, n: NodeId) -> Res {
     Ok(same(vm, n, 20, |vm| {
         new_collection(vm, c::NODE_LIST, Items::Listed(n, |core, n| {
             let doc = &core.doc;
-            doc.descendants(doc.root(n)).filter(|&l| is(core, l, "label") && labeled_control(core, l) == Some(n)).collect()
+            doc.around(n).into_iter().filter(|&l| is(core, l, "label") && labeled_control(core, l) == Some(n)).collect()
         }))
     }))
 }
@@ -552,6 +563,7 @@ fn put_selection(vm: &mut Vm, n: NodeId, start: u32, end: u32, direction: u8) {
     if let Some(e) = core.doc.element_mut(n) {
         e.state.selection = new;
     }
+    core.field_selection_moved(n);
     let pending = |t: &Task| matches!(t, Task::Event { target: Some(t), kind: "select", .. } if *t == n);
     if !core.tasks.iter().any(pending) {
         core.tasks.push_back(Task::Event { target: Some(n), kind: "select", bubbles: true });
@@ -729,7 +741,7 @@ const INPUT: &[M] = &[
         let n = html(vm, this, &["input"])?;
         let core_ = core(vm);
         let id = core_.doc.attr(n, "list").unwrap_or("").to_string();
-        let l = core_.doc.by_id(core_.doc.root(n), &id).filter(|&l| is(core_, l, "datalist"));
+        let l = core_.doc.by_id(core_.doc.root(n), &id).filter(|&l| core_.doc.aim(l).is_some_and(|l| is(core_, l, "datalist")));
         Ok(wrap_opt(vm, l))
     }),
     M::Attr("alpha", "alpha", Flag),
@@ -1507,12 +1519,23 @@ pub(crate) fn is_blocked(core: &Core, n: NodeId) -> bool {
     modal.is_some()
 }
 
+/// Whether an SVG element or something around it never shows where it is.
+pub(crate) fn is_never_drawn(doc: &Document, n: NodeId) -> bool {
+    std::iter::successors(Some(n), |&k| doc.flat_parent(k)).filter_map(|k| doc.element(k)).any(|e| {
+        let hides = ["defs", "title", "desc", "metadata", "symbol", "marker", "pattern", "clipPath", "mask", "linearGradient", "radialGradient", "filter"];
+        e.ns == Namespace::Svg && (hides.contains(&&*e.name) || e.name.starts_with("fe") && e.name[2..].starts_with(|c: char| c.is_ascii_uppercase()))
+    })
+}
+
 pub(crate) fn is_focusable(core: &Core, n: NodeId) -> bool {
     let Some(e) = core.doc.element(n) else { return false };
     if is_blocked(core, n) || core.is_locked_away(n) {
         return false;
     }
     if is_face(e) && rustium_css::selector::is_disabled(&core.doc, n) {
+        return false;
+    }
+    if e.ns == Namespace::Svg && is_never_drawn(&core.doc, n) {
         return false;
     }
     if e.attr("tabindex").and_then(parse_int).is_some() {
@@ -1529,6 +1552,7 @@ pub(crate) fn is_focusable(core: &Core, n: NodeId) -> bool {
         "button" if core.doc.parent(n).is_some_and(|s| core.doc.is_html(s, "select") && core.doc.picker_button(s) == Some(n)) => false,
         "button" | "select" | "textarea" => !rustium_css::selector::is_disabled(&core.doc, n),
         "iframe" => true,
+        "audio" | "video" => e.attr("controls").is_some(),
         "object" | "embed" => e.state.framed,
         "summary" => is_summary(core, n),
         "option" => {
@@ -1884,13 +1908,14 @@ pub(super) const DEFS: &[Def] = &[
             M::Attr("htmlFor", "for", Text),
             M::Get("control", |vm, this, _| {
                 let n = html(vm, this, &["label"])?;
-                let r = labeled_control(core(vm), n);
+                let core_ = core(vm);
+                let r = labeled_control(core_, n).map(|c| super::event::retarget(core_, c, Some(n)));
                 Ok(wrap_opt(vm, r))
             }),
             M::Get("form", |vm, this, _| {
                 let n = html(vm, this, &["label"])?;
                 let core_ = core(vm);
-                let f = labeled_control(core_, n).and_then(|n| forms::form_of(&core_.doc, n));
+                let f = labeled_control(core_, n).and_then(|c| shown_form(core_, c, n));
                 Ok(wrap_opt(vm, f))
             }),
         ],
@@ -1913,7 +1938,7 @@ pub(super) const DEFS: &[Def] = &[
             }),
         ],
     ),
-    def(c::HTML_LEGEND, &[FORM_OWNER, M::Attr("align", "align", Text)]),
+    def(c::HTML_LEGEND, &[LEGEND_FORM, M::Attr("align", "align", Text)]),
     def(c::HTML_OPT_GROUP, &[M::Attr("disabled", "disabled", Flag), M::Attr("label", "label", Text)]),
     def(
         c::HTML_OUTPUT,
@@ -1947,10 +1972,19 @@ pub(super) const DEFS: &[Def] = &[
                     Ok(Value::Undefined)
                 },
             ),
-            M::Get("htmlFor", |vm, this, _| {
-                let n = html(vm, this, &["output"])?;
-                Ok(token_list(vm, n, "for", 24))
-            }),
+            M::GetSet(
+                "htmlFor",
+                |vm, this, _| {
+                    let n = html(vm, this, &["output"])?;
+                    Ok(token_list(vm, n, "for", 24))
+                },
+                |vm, this, args| {
+                    let n = html(vm, this, &["output"])?;
+                    let v = text(vm, args, 0)?;
+                    core(vm).set_attribute(n, "for", &v);
+                    Ok(Value::Undefined)
+                },
+            ),
             FORM_OWNER,
             LABELS,
         ],
@@ -1969,6 +2003,7 @@ pub(super) const DEFS: &[Def] = &[
             LABELS,
         ],
     ),
+    def(c::SVG_A, &[REL_LIST]),
     def(
         c::HTML_METER,
         &[

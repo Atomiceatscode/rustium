@@ -275,7 +275,7 @@ impl<B: AsRef<[u8]>> Raw<B> {
                 *p = [(p[0] as u32 * a / 255) as u8, (p[1] as u32 * a / 255) as u8, (p[2] as u32 * a / 255) as u8, 255];
             }
         }
-        let b = Bitmap { width: w as u32, height: h as u32, size: (w as f32, h as f32), pixels, vector: None, turned: 0, exact: None };
+        let b = Bitmap { width: w as u32, height: h as u32, size: (w as f32, h as f32), pixels, vector: None, turned: 0, exact: None, wide: None };
         let b = if same { b } else { b.scaled(size.0, size.1) };
         let weights = if self.layout.is_rgb() { Weights::Bt709 } else { self.weights };
         let mut p = if dense { Planes::dense(&b, size, weights.of()) } else { Planes::new(&b, size, weights.of()) };

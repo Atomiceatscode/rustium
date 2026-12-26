@@ -441,6 +441,9 @@ impl Core {
         if ns != Namespace::Null {
             return self.touch(|_, t, _| t.mark(n, true));
         }
+        if !same && self.doc.element(n).is_some_and(|e| e.ns == Namespace::MathMl) && self.in_page(n) {
+            self.mark(Dirty::Layout);
+        }
         if matches!(element.as_str(), "input" | "option" | "select") {
             crate::js::html::control_changed(self, n, &name, old.as_deref(), new.as_deref());
         }

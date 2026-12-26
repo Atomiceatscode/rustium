@@ -725,7 +725,7 @@ fn small(b: &Bitmap) -> Bitmap {
 }
 /// A picture of plain pixels.
 pub fn bitmap((width, height): (u32, u32), pixels: Vec<[u8; 4]>) -> Bitmap {
-    Bitmap { width, height, size: (width as f32, height as f32), pixels, vector: None, turned: 1, exact: None }
+    Bitmap { width, height, size: (width as f32, height as f32), pixels, vector: None, turned: 1, exact: None, wide: None }
 }
 
 /// What is on the clipboard as text.

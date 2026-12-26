@@ -58,11 +58,20 @@ impl Scanner<'_> {
 
 /// The commands up to the first error.
 pub fn parse(d: &str) -> Vec<Segment> {
+    scan(d).0
+}
+
+/// Whether all of the data is understood.
+pub fn is_whole(d: &str) -> bool {
+    scan(d).1
+}
+
+fn scan(d: &str) -> (Vec<Segment>, bool) {
     let mut s = Scanner(d.as_bytes());
     let mut out: Vec<Segment> = Vec::new();
     loop {
         s.space();
-        let Some(&c) = s.0.first() else { return out };
+        let Some(&c) = s.0.first() else { return (out, true) };
         let kind = match (c.is_ascii_alphabetic(), out.last()) {
             (true, _) => {
                 s.0 = &s.0[1..];
@@ -71,17 +80,17 @@ pub fn parse(d: &str) -> Vec<Segment> {
             (false, Some(('M', _))) => 'L',
             (false, Some(('m', _))) => 'l',
             (false, Some((k, _))) if arguments(*k) > 0 => *k,
-            _ => return out,
+            _ => return (out, false),
         };
         let known = "MmLlHhVvCcSsQqTtAaZz".contains(kind);
         if !known || out.is_empty() && !matches!(kind, 'M' | 'm') {
-            return out;
+            return (out, false);
         }
         let is_flag = |i: usize| matches!(kind, 'A' | 'a') && matches!(i, 3 | 4);
         let args = (0..arguments(kind)).map(|i| if is_flag(i) { s.flag() } else { s.number() }).collect();
         match args {
             Some(a) => out.push((kind, a)),
-            None => return out,
+            None => return (out, false),
         }
     }
 }

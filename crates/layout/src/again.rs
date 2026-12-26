@@ -60,7 +60,7 @@ pub(crate) struct Made {
     pub how: Trial,
     size: (f32, f32),
     margin: [f32; 4],
-    baselines: [Option<f32>; 2],
+    baselines: [Option<f32>; 4],
     kids: usize,
     pending: Vec<Pending>,
     /// The margin at its end, and whether margins collapse through it, for
@@ -218,7 +218,7 @@ impl<'a> Again<'a> {
         let by = tree.get(how.0).order.wrapping_sub(self.last.tree.get(old).order);
         let mut out = self.copy(f, by);
         (out.x, out.y, out.fixed, out.hidden, out.margin) = (0.0, 0.0, false, false, m.margin);
-        [out.first_baseline, out.last_baseline] = m.baselines;
+        [out.first_baseline, out.last_baseline, out.side_baselines[0], out.side_baselines[1]] = m.baselines;
         out.pending = pending;
         Some(out)
     }
@@ -255,6 +255,7 @@ impl<'a> Again<'a> {
             pending: Vec::new(),
             lines: f.lines.clone(),
             made,
+            lean: f.lean.clone(),
             ..*f
         }
     }
@@ -288,7 +289,7 @@ fn is_same(a: &BoxNode, b: &BoxNode, changed: &HashSet<&str>) -> bool {
         && a.node == b.node
         && a.of == b.of
         && a.control == b.control
-        && (a.fits_content, a.colspan, a.rowspan, a.center_content, a.start, a.is_marker, a.split) == (b.fits_content, b.colspan, b.rowspan, b.center_content, b.start, b.is_marker, b.split)
+        && (a.said, a.fits_content, a.colspan, a.rowspan, a.center_content, a.start, a.is_marker, a.split) == (b.said, b.fits_content, b.colspan, b.rowspan, b.center_content, b.start, b.is_marker, b.split)
         && style(&a.style, &b.style)
         && !odd(a)
         && !odd(b)
@@ -332,7 +333,7 @@ impl Layouter<'_> {
             how,
             size: (f.w, f.h),
             margin: f.margin,
-            baselines: [f.first_baseline, f.last_baseline],
+            baselines: [f.first_baseline, f.last_baseline, f.side_baselines[0], f.side_baselines[1]],
             kids: f.children.len(),
             pending: f.pending.clone(),
             flow,

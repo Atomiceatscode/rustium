@@ -1031,7 +1031,7 @@ pub(crate) fn reset_form(vm: &mut Vm, form: NodeId) {
     }
     let core_ = core(vm);
     let doc = &core_.doc;
-    let controls: Vec<NodeId> = doc.descendants(doc.root(form)).filter(|&n| doc.element(n).is_some() && forms::form_of(doc, n) == Some(form)).collect();
+    let controls: Vec<NodeId> = doc.around(form).into_iter().filter(|&n| doc.element(n).is_some() && forms::form_of(doc, n) == Some(form)).collect();
     let mut selects = Vec::new();
     for n in controls {
         if core_.doc.is_html(n, "output") {
@@ -1153,6 +1153,7 @@ fn take_back(vm: &mut Vm, n: NodeId, what: &str) -> bool {
     if let Some(e) = core_.doc.element_mut(n) {
         e.state.selection = selection;
     }
+    core_.field_selection_moved(n);
     core_.pointer.edited = true;
     core_.mark(Dirty::Style);
     input_event(vm, n, "input", what, "", false);
@@ -1854,7 +1855,7 @@ fn implicit_submit(vm: &mut Vm, n: NodeId) {
         (doc.is_html(b, "input") && matches!(ty.as_str(), "submit" | "image"))
             || (doc.is_html(b, "button") && forms::button_type(doc, b) == "submit")
     };
-    let button = doc.descendants(doc.root(form)).find(|&b| submits(b) && forms::form_of(doc, b) == Some(form));
+    let button = doc.around(form).into_iter().find(|&b| submits(b) && forms::form_of(doc, b) == Some(form));
     match button {
         Some(b) if is_disabled(doc, b) => {}
         Some(b) => click_as(vm, b, true),
@@ -2043,6 +2044,7 @@ fn edit(vm: &mut Vm, n: NodeId, from: u32, to: u32, text: &str, what: &str) {
     if let Some(e) = core_.doc.element_mut(n) {
         e.state.selection = (caret, caret, 0);
     }
+    core_.field_selection_moved(n);
     core_.pointer.edited = true;
     core_.mark(Dirty::Style);
     input_event(vm, n, "input", what, text, false);
@@ -2065,11 +2067,21 @@ fn input_event(vm: &mut Vm, n: NodeId, kind: &str, what: &str, text: &str, cance
 }
 
 impl Core {
+    /// The caret or the selection in a field is somewhere else.
+    pub(crate) fn field_selection_moved(&mut self, n: NodeId) {
+        let pending = |t: &Task| matches!(t, Task::Event { target: Some(t), kind: "selectionchange", .. } if *t == n);
+        if self.scripting && !self.tasks.iter().any(pending) {
+            self.tasks.push_back(Task::Event { target: Some(n), kind: "selectionchange", bubbles: true });
+        }
+    }
     fn select_text(&mut self, n: NodeId, from: u32, to: u32, direction: u8) {
         let Some(e) = self.doc.element_mut(n) else { return };
         let new = (from, to, direction);
-        if std::mem::replace(&mut e.state.selection, new) != new && from != to {
-            self.tasks.push_back(Task::Event { target: Some(n), kind: "select", bubbles: true });
+        if std::mem::replace(&mut e.state.selection, new) != new {
+            if from != to {
+                self.tasks.push_back(Task::Event { target: Some(n), kind: "select", bubbles: true });
+            }
+            self.field_selection_moved(n);
         }
     }
 

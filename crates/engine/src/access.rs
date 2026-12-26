@@ -289,14 +289,14 @@ impl<'a> Access<'a> {
     fn references(&self, n: NodeId, name: &str) -> Vec<NodeId> {
         let doc = &self.core.doc;
         if let Some(l) = self.core.references.get(&(n, name.to_string())) {
-            return l.clone();
+            return l.iter().filter_map(|&m| doc.aim(m)).collect();
         }
         let own = doc.attr(n, name);
         if let Some(l) = self.core.references.get(&(n, format!("innate {name}"))).filter(|_| own.is_none()) {
-            return l.clone();
+            return l.iter().filter_map(|&m| doc.aim(m)).collect();
         }
         let root = doc.root(n);
-        own.unwrap_or("").split_ascii_whitespace().filter_map(|id| doc.by_id(root, id)).collect()
+        own.unwrap_or("").split_ascii_whitespace().filter_map(|id| doc.aim(doc.by_id(root, id)?)).collect()
     }
     fn by_reference(&self, n: NodeId, name: &str, seen: &mut HashSet<NodeId>) -> String {
         let how = |m| How { referred: true, within: false, hidden: self.is_hidden(m) };
@@ -411,7 +411,7 @@ impl<'a> Access<'a> {
             return None;
         }
         let labels = |seen: &mut HashSet<NodeId>| {
-            let l: Vec<NodeId> = doc.descendants(doc.root(n)).filter(|&l| self.is(l, "label") && labeled_control(self.core, l) == Some(n) && !self.is_hidden(l)).collect();
+            let l: Vec<NodeId> = doc.around(n).into_iter().filter(|&l| self.is(l, "label") && labeled_control(self.core, l) == Some(n) && !self.is_hidden(l)).collect();
             let l: Vec<String> = l.into_iter().filter(|l| !seen.contains(l)).map(|l| clean(&self.text(l, How { referred: true, within: true, hidden: self.is_hidden(l) }, &mut seen.clone()))).collect();
             full(&l.iter().filter(|t| !t.is_empty()).cloned().collect::<Vec<_>>().join(" "))
         };

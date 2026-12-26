@@ -34,7 +34,7 @@ pub(super) struct Screen {
 }
 
 fn bitmap((w, h): (u32, u32), pixels: Vec<[u8; 4]>) -> Bitmap {
-    Bitmap { width: w, height: h, size: (w as f32, h as f32), pixels, vector: None, turned: 0, exact: None }
+    Bitmap { width: w, height: h, size: (w as f32, h as f32), pixels, vector: None, turned: 0, exact: None, wide: None }
 }
 
 impl Screen {
@@ -413,7 +413,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 None => (vm.to_uint32(arg(args, 1))?, vm.to_uint32(arg(args, 2))?),
             };
             let s = Rc::new(Screen { node, size: Cell::new(size), now: RefCell::default(), opaque: Cell::new(true), drawn: Cell::new(0), last: RefCell::default(), fresh: Cell::new(false) });
-            let surface = canvas::new_surface(vm, node, size, false, Some(s.clone()));
+            let surface = canvas::new_surface(vm, node, size, false, Some(s.clone()), rustium_css::gradient::Space::Srgb);
             let o = Value::Obj(new_object(vm, 0, 0, Some(Rc::new(ScreenData(s)))));
             vm.keep(o);
             Ok(Value::Obj(vm.new_array(vec![surface, o])))

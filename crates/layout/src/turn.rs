@@ -211,9 +211,10 @@ impl Fragment {
         self.padding = t.sides(&self.padding);
         self.margin = t.sides(&self.margin);
         self.outside = t.sides(&self.outside);
-        let turned = |b: Option<f32>| b.filter(|_| !t.swap).map(|b| if t.flip_y { room.1 - b } else { b });
-        self.first_baseline = turned(self.first_baseline);
-        self.last_baseline = turned(self.last_baseline);
+        let turned = |b: Option<f32>, flip: bool, room: f32| b.map(|b| if flip { room - b } else { b });
+        let (down, across) = ([self.first_baseline, self.last_baseline], self.side_baselines);
+        [self.first_baseline, self.last_baseline] = if t.swap { across.map(|b| turned(b, t.flip_y, room.0)) } else { down.map(|b| turned(b, t.flip_y, room.1)) };
+        self.side_baselines = if t.swap { down.map(|b| turned(b, t.flip_x, room.1)) } else { across.map(|b| turned(b, t.flip_x, room.0)) };
         self.lines = None;
     }
 }

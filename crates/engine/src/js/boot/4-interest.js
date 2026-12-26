@@ -21,14 +21,14 @@ class CommandEvent extends Event {
     need(arguments, 1, null, 'CommandEvent');
     super(type, init);
     const { command = '' } = dictionary(init, 'CommandEventInit');
-    this.#command = `${command}`; this.#source = sourceIn(init, 'CommandEvent');
+    this.#command = `${command}`; this.#source = sourceIn(init, 'CommandEvent'); N.comesFrom(this, this.#source);
   }
   get source() { return this.#source && seenFrom(this.#source, this.currentTarget); }
   get command() { return this.#command; }
 }
 class InterestEvent extends Event {
   #source;
-  constructor(type, init = undefined) { need(arguments, 1, null, 'InterestEvent'); super(type, init); this.#source = sourceIn(init, 'InterestEvent'); }
+  constructor(type, init = undefined) { need(arguments, 1, null, 'InterestEvent'); super(type, init); this.#source = sourceIn(init, 'InterestEvent'); N.comesFrom(this, this.#source); }
   get source() { return this.#source && seenFrom(this.#source, this.currentTarget); }
 }
 if (N.isPage()) { expose('CommandEvent', CommandEvent); expose('InterestEvent', InterestEvent); }
@@ -49,7 +49,7 @@ let returning = false;
 const interestOf = (e) => {
   if (!e.hasAttribute('interestfor') || !('interestForElement' in e)) return null;
   if (e.localName === 'button' ? e.matches(':disabled') : !(e.hasAttribute('href') || e.namespaceURI === 'http://www.w3.org/2000/svg' && e.hasAttributeNS('http://www.w3.org/1999/xlink', 'href'))) return null;
-  return e.interestForElement;
+  return N.aimed(e.interestForElement);
 };
 const interestDelay = (e, end) => { const s = global.getComputedStyle(e).getPropertyValue(`interest-delay-${end}`); return s === 'normal' || s === '' ? 500 : parseFloat(s) * 1000; };
 const setInterest = (e, t, on) => {

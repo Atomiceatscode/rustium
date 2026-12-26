@@ -193,6 +193,7 @@ impl Renderer<'_> {
             Some(s) => m = m.then(crate::transform_matrix(s, *bounds)),
             None => m = m.then(transform(e.seen("transform").unwrap_or(""))),
         }
+        let around = m;
         if e.seen("clipPathUnits") == Some("objectBoundingBox") {
             m = m.then(unit_box(bounds));
         }
@@ -213,7 +214,7 @@ impl Renderer<'_> {
                 found.iter().for_each(|f| all.unite(f));
             }
         }
-        if let Some(outer) = own.and_then(|id| self.clip_mask(&id, bounds, &m, area, depth + 8)) {
+        if let Some(outer) = own.and_then(|id| self.clip_mask(&id, bounds, &around, area, depth + 8)) {
             all.multiply(&outer);
         }
         Some(all)
@@ -325,7 +326,7 @@ impl Renderer<'_> {
         for p in &mut canvas.pixels {
             *p = p.map(|v| (v as f32 * opacity + 0.5) as u8);
         }
-        let bitmap = Bitmap { width: pw as u32, height: ph as u32, size: (pw, ph), pixels: canvas.pixels, vector: None, turned: 0, exact: None };
+        let bitmap = Bitmap { width: pw as u32, height: ph as u32, size: (pw, ph), pixels: canvas.pixels, vector: None, turned: 0, exact: None, wide: None };
         let inverse = place.then(unit_box(&tile)).invert()?;
         Some(ImagePaint { bitmap: Rc::new(bitmap), inverse, repeat: (true, true), smooth: !place.is_axis_aligned() })
     }
@@ -346,8 +347,10 @@ impl<'a> Outside<'a> {
     ) -> Self {
         Outside(Renderer::new(doc, styles, doc.page, clip.clone(), canvas, size, Some(fonts), Some(res)))
     }
-    pub fn clip(&mut self, id: &str, r: &Rect, m: &Matrix, area: &Bounds) -> Option<Mask> {
-        self.0.clip_mask(id, &Rect::new(0.0, 0.0, r.w(), r.h()), &m.then(Matrix::translate(r.x0, r.y0)), area, 0)
+    /// `zoom` is how much larger than usual the box is.
+    pub fn clip(&mut self, id: &str, r: &Rect, m: &Matrix, area: &Bounds, zoom: f32) -> Option<Mask> {
+        let k = if zoom > 0.0 { zoom } else { 1.0 };
+        self.0.clip_mask(id, &Rect::new(0.0, 0.0, r.w() / k, r.h() / k), &m.then(Matrix::translate(r.x0, r.y0)).then(Matrix::scale(k, k)), area, 0)
     }
     pub fn mask(&mut self, id: &str, r: &Rect, m: &Matrix, area: &Bounds) -> Option<Canvas> {
         self.0.mask(id, &Rect::new(0.0, 0.0, r.w(), r.h()), &m.then(Matrix::translate(r.x0, r.y0)), area, 0)

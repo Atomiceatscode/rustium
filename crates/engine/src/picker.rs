@@ -61,6 +61,7 @@ impl Core {
                 serializable: false,
                 declared: false,
                 no_registry: false,
+                reference: None,
             });
             let mut add = |parent, name: &str, attrs: &[(&str, &str)]| {
                 let attrs = attrs.iter().map(|a| Attribute::new(a.0, a.1)).collect();

@@ -574,6 +574,8 @@ pub struct Core {
     /// The same of a style that a script has asked for.
     pub(crate) font_units_told: std::cell::Cell<bool>,
     pub(crate) stylist: Option<Stylist>,
+    /// Whether that has the rules for MathML.
+    knows_math: bool,
     pub(crate) styles: StyleTree,
     /// The styles for layout, if there is any `zoom`.
     pub(crate) zoomed: Option<StyleTree>,
@@ -821,6 +823,7 @@ impl Core {
             font_units: Default::default(),
             font_units_told: Default::default(),
             stylist: None,
+            knows_math: false,
             styles: StyleTree::default(),
             zoomed: None,
             sampled: None,
@@ -1849,6 +1852,9 @@ impl Core {
     }
     fn restyle_once(&mut self) {
         self.resheet();
+        if self.doc.has_math && !self.knows_math {
+            self.dirty = Dirty::Sheets;
+        }
         if self.dirty >= Dirty::Some && self.stylist.as_ref().is_some_and(|s| s.asks_for(VALIDITY)) {
             self.refresh_validity();
         }
@@ -1868,7 +1874,8 @@ impl Core {
         if self.dirty == Dirty::Sheets || self.stylist.is_none() {
             let sheets: Vec<Rc<Stylesheet>> = self.sheets();
             self.web_fonts.set_rules(&sheets, &self.viewport);
-            let mut stylist = Stylist::new(&sheets, self.viewport, self.quirks());
+            let mut stylist = Stylist::new(&sheets, self.viewport, self.quirks(), self.doc.has_math);
+            self.knows_math = self.doc.has_math;
             self.add_shadow_sheets(&mut stylist);
             if let Some(old) = self.stylist.take() {
                 stylist.containers.sizes = old.containers.sizes;

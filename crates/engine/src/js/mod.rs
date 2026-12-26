@@ -33,6 +33,7 @@ pub(crate) mod motion;
 pub(crate) mod node;
 mod streams;
 pub(crate) mod range;
+mod stride;
 pub(crate) mod window;
 mod worker;
 
@@ -161,6 +162,9 @@ pub(crate) struct Js {
     /// What `find` has come to.
     pub found: Option<((NodeId, u32), (NodeId, u32))>,
     pub selection_backwards: bool,
+    /// Where moving the caret by lines wants to stay, with the ends of the
+    /// selection that this is for.
+    stride: Option<((NodeId, u32), (NodeId, u32), f32)>,
     /// Private symbols for hidden properties of errors.
     pub name_key: Option<SymId>,
     /// Questions to the user and their answers.

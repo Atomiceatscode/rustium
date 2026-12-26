@@ -1224,7 +1224,7 @@ impl Layouter<'_> {
             BoxKind::Replaced(_) => None,
             _ if source.is_some_and(|t| t.is_ident("first")) => from_over(f.first_baseline),
             _ if source.is_some() && !s.is_scroll_container() => from_over(f.last_baseline),
-            BoxKind::Flex | BoxKind::Grid | BoxKind::Table => from_over(f.first_baseline),
+            BoxKind::Flex | BoxKind::Grid | BoxKind::Table | BoxKind::Math(_) => from_over(f.first_baseline),
             _ if matches!(s.appearance, Appearance::Checkbox | Appearance::Radio) => {
                 // The bottom border edge, whatever the margin.
                 return self.place_at(p, s, h, f.h + e.margin[p.over], groups);

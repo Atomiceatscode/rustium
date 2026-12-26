@@ -32,13 +32,16 @@ pub enum Display {
     Ruby,
     BlockRuby,
     RubyText,
+    /// Formulas, as a block or on a line.
+    Math,
+    InlineMath,
 }
 
 impl Display {
     pub fn is_inline_level(self) -> bool {
         matches!(
             self,
-            Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable | Display::Ruby | Display::RubyText
+            Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable | Display::InlineMath | Display::Ruby | Display::RubyText
         )
     }
     /// Whether its boxes are parts of lines that can break inside of them.
@@ -68,6 +71,7 @@ impl Display {
             Display::Flex => Display::InlineFlex,
             Display::Grid => Display::InlineGrid,
             Display::Table => Display::InlineTable,
+            Display::Math => Display::InlineMath,
             Display::BlockRuby => Display::Ruby,
             d => d,
         }
@@ -78,6 +82,7 @@ impl Display {
             Display::InlineFlex => Display::Flex,
             Display::InlineGrid => Display::Grid,
             Display::InlineTable => Display::Table,
+            Display::InlineMath | Display::Math => Display::Math,
             Display::Ruby | Display::BlockRuby => Display::BlockRuby,
             Display::None
             | Display::Contents
@@ -478,6 +483,12 @@ pub enum Locale {
     /// Greek and languages in the Cyrillic script.
     Greek,
     Mongolian,
+}
+
+/// What the tag of a language says about how it is written.
+pub fn tongue(tag: &str) -> (Locale, Casing, [u8; 2]) {
+    let code = tag.trim().split(['-', '_']).next().unwrap_or("").to_ascii_lowercase();
+    (Locale::from_tag(tag), Casing::from_tag(tag), <[u8; 2]>::try_from(code.as_bytes()).unwrap_or(*b"  "))
 }
 
 impl Locale {

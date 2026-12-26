@@ -208,7 +208,8 @@ pub enum BasicShape {
     Inset([Lp; 4], [(Lp, Lp); 4]),
     Circle(Reach, Option<(Lp, Lp)>),
     Ellipse(Reach, Reach, Option<(Lp, Lp)>),
-    Polygon { even_odd: bool, points: Vec<(Lp, Lp)> },
+    /// The number is the radius of its corners.
+    Polygon { even_odd: bool, round: f32, points: Vec<(Lp, Lp)> },
     Path { even_odd: bool, data: Rc<str> },
     Shape { even_odd: bool, from: (Lp, Lp), steps: Vec<Step> },
 }
@@ -221,7 +222,8 @@ pub struct Step {
     /// Points are relative to where the command starts.
     pub by: bool,
     /// The end point comes first. Control points say what they relate to:
-    /// the start `s`, the end `e` or the origin `o` of the box.
+    /// the start `s`, the end `e` or the origin `o` of the box. An arc has its
+    /// radii here, a second time if both were given.
     pub points: Vec<((Lp, Lp), char)>,
     /// Of an arc: clockwise, large, and its angle.
     pub arc: (bool, bool, f32),
@@ -301,13 +303,22 @@ pub(crate) fn blend_corners(a: f32, b: f32, x: f32, y: f32) -> f32 {
 }
 
 pub fn round_corners(c: &mut Cur) -> Option<[(Lp, Lp); 4]> {
-    let length = |c: &mut Cur| if negative(c) { None } else { c.lp() };
+    let length = |c: &mut Cur| if negative(c) { None } else { c.lp().map(least) };
     let x = sides(c, length)?;
     let y = if c.eat(&Token::Delim('/')) { sides(c, length)? } else { x.clone() };
     Some(std::array::from_fn(|i| (x[i].clone(), y[i].clone())))
 }
 
 const SQUARE: [(Lp, Lp); 4] = [const { (Lp::ZERO, Lp::ZERO) }; 4];
+
+/// A length that is not less than nothing.
+pub(crate) fn least(l: Lp) -> Lp {
+    match l {
+        Lp::Linear { px, pct: 0.0 } if px < 0.0 => Lp::ZERO.add(l.scale(0.0)),
+        Lp::Linear { px: 0.0, pct } if pct < 0.0 => Lp::pct(0.0),
+        l => l,
+    }
+}
 
 /// `100% - a - b`.
 fn rest(a: &Lp, b: &Lp) -> Lp {
@@ -333,7 +344,7 @@ fn basic_shape(c: &mut Cur) -> Option<BasicShape> {
             return None;
         }
         if let Some(l) = c.lp() {
-            return Some(Reach::Size(l));
+            return Some(Reach::Size(least(l)));
         }
         c.attempt(|c| match c.ident()?.as_str() {
             "closest-side" => Some(Reach::Closest),
@@ -366,8 +377,8 @@ fn basic_shape(c: &mut Cur) -> Option<BasicShape> {
                 *v = if c.eat_ident("auto") { None } else { Some(c.lp()?) };
             }
             let [t, r, b, l] = e;
-            let far = |v: Option<Lp>| v.map_or(Lp::ZERO, |v| rest(&v, &Lp::ZERO));
-            BasicShape::Inset([t.unwrap_or(Lp::ZERO), far(r), far(b), l.unwrap_or(Lp::ZERO)], round(c)?)
+            let far = |v: Option<Lp>| v.map_or(Lp::pct(0.0), |v| rest(&v, &Lp::ZERO));
+            BasicShape::Inset([t.unwrap_or(Lp::pct(0.0)), far(r), far(b), l.unwrap_or(Lp::pct(0.0))], round(c)?)
         }
         "circle" => BasicShape::Circle(reach(c).unwrap_or(Reach::Closest), at(c)?),
         "ellipse" => match reach(c) {
@@ -378,7 +389,13 @@ fn basic_shape(c: &mut Cur) -> Option<BasicShape> {
             None => BasicShape::Ellipse(Reach::Closest, Reach::Closest, at(c)?),
         },
         "polygon" => {
-            let even_odd = fill_rule(c);
+            let even_odd = c.eat_ident("evenodd");
+            let ruled = even_odd || c.eat_ident("nonzero");
+            let rounded = c.eat_ident("round");
+            let round = if rounded { c.length()?.max(0.0) } else { 0.0 };
+            if ruled || rounded {
+                c.eat(&Token::Comma);
+            }
             let mut points = Vec::new();
             loop {
                 points.push((c.lp()?, c.lp()?));
@@ -386,7 +403,7 @@ fn basic_shape(c: &mut Cur) -> Option<BasicShape> {
                     break;
                 }
             }
-            BasicShape::Polygon { even_odd, points }
+            BasicShape::Polygon { even_odd, round, points }
         }
         "path" => {
             let even_odd = fill_rule(c);
@@ -482,8 +499,13 @@ fn shape_steps(c: &mut Cur) -> Option<BasicShape> {
                     match k.as_str() {
                         "of" => {
                             let x = c.lp()?;
-                            let y = c.lp().unwrap_or_else(|| x.clone());
-                            step.points.push(((x, y), 'o'));
+                            let y = c.lp();
+                            let both = y.is_some();
+                            let r = (x.clone(), y.unwrap_or(x));
+                            step.points.push((r.clone(), 'o'));
+                            if both {
+                                step.points.push((r, 'o'));
+                            }
                         }
                         "cw" => step.arc.0 = true,
                         "ccw" => step.arc.0 = false,
@@ -493,7 +515,7 @@ fn shape_steps(c: &mut Cur) -> Option<BasicShape> {
                         _ => return None,
                     }
                 }
-                (step.points.len() == 2).then_some(())?;
+                (step.points.len() > 1).then_some(())?;
             }
             _ => return None,
         }
@@ -591,7 +613,7 @@ fn step_text(s: &Step) -> String {
     let mut out = format!("{name} {} {end}", if s.by { "by" } else { "to" });
     if s.kind == 'a' {
         let r = &s.points[1].0;
-        out += &format!(" of {}", if r.0 == r.1 { lp(&r.0) } else { pair_text(r) });
+        out += &format!(" of {}", if s.points.len() == 2 { lp(&r.0) } else { pair_text(r) });
         out += if s.arc.0 { " cw" } else { "" };
         out += if s.arc.1 { " large" } else { "" };
         if s.arc.2 != 0.0 {
@@ -614,6 +636,11 @@ fn step_text(s: &Step) -> String {
 }
 
 fn clip_path_text(p: &ClipPath) -> String {
+    shape_text(p, RefBox::Border)
+}
+
+/// A shape with its box, unless that is the `usual` one.
+fn shape_text(p: &ClipPath, usual: RefBox) -> String {
     let four = |v: [String; 4]| {
         let n = if v[3] != v[1] { 4 } else if v[2] != v[0] { 3 } else if v[1] != v[0] { 2 } else { 1 };
         v[..n].join(" ")
@@ -649,25 +676,144 @@ fn clip_path_text(p: &ClipPath) -> String {
             let r = if plain { String::new() } else { format!("{} {}", reach(x), reach(y)) };
             format!("ellipse({})", words(&[r, at(p)]))
         }
-        BasicShape::Polygon { even_odd, points } => {
-            format!("polygon({}{})", rule(*even_odd), points.iter().map(pair_text).collect::<Vec<_>>().join(", "))
+        BasicShape::Polygon { even_odd, round, points } => {
+            let mut how = if *even_odd { "evenodd".to_string() } else { String::new() };
+            if *round > 0.0 {
+                how += &format!("{}round {}px", if *even_odd { " " } else { "" }, num(*round));
+            }
+            how += if how.is_empty() { "" } else { ", " };
+            format!("polygon({how}{})", points.iter().map(pair_text).collect::<Vec<_>>().join(", "))
         }
-        BasicShape::Path { even_odd, data } => format!("path({}\"{data}\")", rule(*even_odd)),
+        BasicShape::Path { even_odd, data } => {
+            // `shape-outside` has no relative commands.
+            let list = crate::path::parse(data);
+            let data = if usual == RefBox::Margin { crate::path::text(&crate::path::absolute(&list)) } else { data.to_string() };
+            format!("path({}\"{data}\")", rule(*even_odd))
+        }
         BasicShape::Shape { even_odd, from, steps } => {
             let steps: String = steps.iter().map(|s| format!(", {}", step_text(s))).collect();
             format!("shape({}from {}{steps})", if *even_odd { "evenodd " } else { "" }, pair_text(from))
         }
     });
     let area = BOXES.iter().find(|b| b.1 == p.area).map_or("", |b| b.0);
-    let area = if p.shape.is_some() && p.area == RefBox::Border { "" } else { area };
+    let area = if p.shape.is_some() && p.area == usual { "" } else { area };
     words(&[shape, area.into()])
+}
+
+/// Path data as the commands of `shape()`.
+fn as_steps(p: &BasicShape) -> Option<BasicShape> {
+    let BasicShape::Path { even_odd, data } = p else { return None };
+    let list = crate::path::parse(data);
+    let ((_, first), rest) = list.split_first()?;
+    let at = |v: &[f32]| (Lp::px(v[0]), Lp::px(v[1]));
+    let steps = rest.iter().map(|(kind, v)| {
+        let by = kind.is_ascii_lowercase();
+        let kind = kind.to_ascii_lowercase();
+        let base = if by { 's' } else { 'o' };
+        let points = match kind {
+            'z' => Vec::new(),
+            'h' | 'v' => vec![((Lp::px(v[0]), Lp::px(v[0])), 'o')],
+            'a' => vec![(at(&v[5..]), 'o'), (at(v), 'o'), (at(v), 'o')],
+            _ => {
+                let end = v.len() - 2;
+                let controls = v[..end].chunks_exact(2).map(|p| (at(p), base));
+                std::iter::once((at(&v[end..]), 'o')).chain(controls).collect()
+            }
+        };
+        let arc = if kind == 'a' { (v[4] != 0.0, v[3] != 0.0, v[2]) } else { (false, false, 0.0) };
+        Step { kind, by: by && kind != 'z', points, arc }
+    });
+    Some(BasicShape::Shape { even_odd: *even_odd, from: at(first), steps: steps.collect() })
+}
+
+/// What a box moves along with `offset-path: ray()`.
+#[derive(Clone, Debug, PartialEq)]
+struct Ray {
+    angle: f32,
+    size: String,
+    contain: bool,
+    at: Option<(Lp, Lp)>,
+    area: RefBox,
+}
+
+fn ray(value: &[Token], units: Units) -> Option<Ray> {
+    let mut c = Cur::new(value, units);
+    let mut area = ref_box(&mut c);
+    if !matches!(c.peek(), Some(Token::Function(f)) if f.eq_ignore_ascii_case("ray")) {
+        return None;
+    }
+    let mut a = c.enter()?;
+    let (mut angle, mut size, mut contain, mut at) = (None, "closest-side".to_string(), false, None);
+    while !a.done() {
+        if let Some(v) = a.attempt(|a| a.angle()) {
+            angle = Some(v);
+        } else if a.eat_ident("contain") {
+            contain = true;
+        } else if a.eat_ident("at") {
+            at = Some(position(&mut a)?);
+        } else {
+            size = a.ident()?;
+        }
+    }
+    area = area.or_else(|| ref_box(&mut c));
+    let angle = angle.filter(|_| c.done())?;
+    Some(Ray { angle, size, contain, at, area: area.unwrap_or(RefBox::Border) })
+}
+
+fn ray_text(r: &Ray) -> String {
+    let mut out = format!("ray({}deg", num(r.angle));
+    if r.size != "closest-side" {
+        out += &format!(" {}", r.size);
+    }
+    out += if r.contain { " contain" } else { "" };
+    if let Some(p) = &r.at {
+        out += &format!(" at {}", pair_text(p));
+    }
+    let area = BOXES.iter().find(|b| b.1 == r.area && r.area != RefBox::Border).map_or(String::new(), |b| format!(" {}", b.0));
+    out + ")" + &area
+}
+
+/// Whether `offset-rotate` follows the path, and the angle added to that.
+fn turning(value: &[Token], units: Units) -> Option<(bool, f32)> {
+    let mut c = Cur::new(value, units);
+    let (mut auto, mut turn) = (false, 0.0);
+    while !c.done() {
+        if c.eat_ident("auto") {
+            auto = true;
+        } else if c.eat_ident("reverse") {
+            auto = true;
+            turn += 180.0;
+        } else {
+            turn += c.angle()?;
+        }
+    }
+    Some((auto, turn))
+}
+
+fn turning_text((auto, turn): (bool, f32)) -> String {
+    format!("{}{}deg", if auto { "auto " } else { "" }, num(turn))
+}
+
+/// The shape in `shape-outside` with its box.
+fn outside(value: &[Token], units: Units) -> Option<ClipPath> {
+    let named = value.iter().any(|t| matches!(t, Token::Ident(k) if BOXES.iter().any(|b| k.eq_ignore_ascii_case(b.0))));
+    let mut p = clip_path(value, units)?;
+    if !named {
+        p.area = RefBox::Margin;
+    }
+    Some(p)
+}
+
+fn one_length(value: &[Token], units: Units) -> Option<Lp> {
+    let mut c = Cur::new(value, units);
+    c.lp().filter(|_| c.done())
 }
 
 fn blend_clip(a: &ClipPath, b: &ClipPath, x: f32, y: f32) -> Option<ClipPath> {
     let m = |p: &Lp, q: &Lp| p.clone().scale(x).add(q.clone().scale(y));
     let two = |p: &(Lp, Lp), q: &(Lp, Lp)| (m(&p.0, &q.0), m(&p.1, &q.1));
     let reach = |p: &Reach, q: &Reach| match (p, q) {
-        (Reach::Size(p), Reach::Size(q)) => Some(Reach::Size(m(p, q))),
+        (Reach::Size(p), Reach::Size(q)) => Some(Reach::Size(least(m(p, q)))),
         _ => None,
     };
     let half = || (Lp::pct(0.5), Lp::pct(0.5));
@@ -677,17 +823,27 @@ fn blend_clip(a: &ClipPath, b: &ClipPath, x: f32, y: f32) -> Option<ClipPath> {
     if a.area != b.area {
         return None;
     }
-    let shape = match (a.shape.as_ref()?, b.shape.as_ref()?) {
+    // Path data and `shape()` are the same thing said differently.
+    let (mut p, mut q) = (a.shape.clone()?, b.shape.clone()?);
+    match (&p, &q) {
+        (BasicShape::Path { .. }, BasicShape::Shape { .. }) => p = as_steps(&p)?,
+        (BasicShape::Shape { .. }, BasicShape::Path { .. }) => q = as_steps(&q)?,
+        _ => {}
+    }
+    let shape = match (&p, &q) {
         (BasicShape::Inset(e, r), BasicShape::Inset(f, s)) => {
-            BasicShape::Inset(std::array::from_fn(|i| m(&e[i], &f[i])), std::array::from_fn(|i| two(&r[i], &s[i])))
+            BasicShape::Inset(std::array::from_fn(|i| m(&e[i], &f[i])), std::array::from_fn(|i| {
+                let (x, y) = two(&r[i], &s[i]);
+                (least(x), least(y))
+            }))
         }
         (BasicShape::Circle(r, p), BasicShape::Circle(s, q)) => BasicShape::Circle(reach(r, s)?, at(p, q)),
         (BasicShape::Ellipse(r, s, p), BasicShape::Ellipse(t, u, q)) => {
             BasicShape::Ellipse(reach(r, t)?, reach(s, u)?, at(p, q))
         }
-        (BasicShape::Polygon { even_odd, points: p }, BasicShape::Polygon { even_odd: o, points: q }) => {
+        (BasicShape::Polygon { even_odd, round, points: p }, BasicShape::Polygon { even_odd: o, round: s, points: q }) => {
             (even_odd == o && p.len() == q.len()).then_some(())?;
-            BasicShape::Polygon { even_odd: *o, points: p.iter().zip(q).map(|(p, q)| two(p, q)).collect() }
+            BasicShape::Polygon { even_odd: *o, round: (round * x + s * y).max(0.0), points: p.iter().zip(q).map(|(p, q)| two(p, q)).collect() }
         }
         (BasicShape::Path { even_odd, data: p }, BasicShape::Path { even_odd: o, data: q }) => {
             (even_odd == o).then_some(())?;
@@ -699,8 +855,9 @@ fn blend_clip(a: &ClipPath, b: &ClipPath, x: f32, y: f32) -> Option<ClipPath> {
                 let fits = (s.kind, s.by, s.points.len()) == (t.kind, t.by, t.points.len())
                     && s.points.iter().zip(&t.points).all(|(p, q)| p.1 == q.1);
                 let points = s.points.iter().zip(&t.points).map(|(p, q)| (two(&p.0, &q.0), p.1)).collect();
-                // Of different arcs the large and the clockwise one wins.
-                let arc = (s.arc.0 || t.arc.0, s.arc.1 || t.arc.1, s.arc.2 * x + t.arc.2 * y);
+                // Between different arcs it is the large and the clockwise one.
+                let flag = |a: bool, b: bool| a as u8 as f32 * x + b as u8 as f32 * y > 0.0;
+                let arc = (flag(s.arc.0, t.arc.0), flag(s.arc.1, t.arc.1), s.arc.2 * x + t.arc.2 * y);
                 fits.then_some(Step { kind: s.kind, by: s.by, points, arc })
             });
             BasicShape::Shape { even_odd: *o, from: two(from, g), steps: steps.collect::<Option<_>>()? }
@@ -740,6 +897,40 @@ pub fn settle(name: &str, value: &[Token], units: Units, current: Option<Color>)
         "border-shape" => match value {
             [Token::Ident(k)] if k.eq_ignore_ascii_case("none") => Some("none".into()),
             _ => border_shape(value, units).map(|c| border_shape_text(&c)),
+        },
+        "shape-outside" => match value {
+            [Token::Ident(k)] if k.eq_ignore_ascii_case("none") => Some("none".into()),
+            _ => match outside(value, units) {
+                Some(p) => Some(shape_text(&p, RefBox::Margin)),
+                // An image.
+                None => return None,
+            },
+        },
+        "shape-margin" => one_length(value, units).map(|l| crate::cssom::lp(&least(l))),
+        "shape-image-threshold" => {
+            let mut c = Cur::new(value, units);
+            let v = match c.calc_value()? {
+                Calc::Num(n) => n,
+                Calc::Len(Lp::Linear { pct, .. }) => pct,
+                _ => return Some(None),
+            };
+            c.done().then(|| num(v.clamp(0.0, 1.0)))
+        }
+        "offset-path" => match value {
+            [Token::Ident(k)] if k.eq_ignore_ascii_case("none") => Some("none".into()),
+            _ if ray(value, units).is_some() => ray(value, units).map(|r| ray_text(&r)),
+            _ => match clip_path(value, units) {
+                Some(p) => Some(clip_path_text(&p)),
+                None => Some(crate::cssom::serialize(name, value)),
+            },
+        },
+        "offset-rotate" => turning(value, units).map(turning_text),
+        "offset-position" | "offset-anchor" => match value {
+            [Token::Ident(k)] if k.eq_ignore_ascii_case("auto") || k.eq_ignore_ascii_case("normal") => Some(k.to_ascii_lowercase()),
+            _ => {
+                let mut c = Cur::new(value, units);
+                position(&mut c).filter(|_| c.done()).map(|p| pair_text(&p))
+            }
         },
         "mix-blend-mode" => word(&BLENDS),
         "clip" => match value {
@@ -789,6 +980,34 @@ pub fn blend(name: &str, a: &[Token], b: &[Token], x: f32, y: f32, mix: &dyn Fn(
             format!("path(\"{}\")", crate::path::blend(&data(a)?, &data(b)?, x, y)?)
         }
         "clip-path" => clip_path_text(&blend_clip(&clip_path(a, units)?, &clip_path(b, units)?, x, y)?),
+        "shape-outside" => shape_text(&blend_clip(&outside(a, units)?, &outside(b, units)?, x, y)?, RefBox::Margin),
+        "shape-margin" => crate::cssom::lp(&least(one_length(a, units)?.scale(x).add(one_length(b, units)?.scale(y)))),
+        "offset-distance" => crate::cssom::lp(&one_length(a, units)?.scale(x).add(one_length(b, units)?.scale(y))),
+        "shape-image-threshold" => match (a, b) {
+            ([Token::Number(a)], [Token::Number(b)]) => num((a * x + b * y).clamp(0.0, 1.0)),
+            _ => return None,
+        },
+        "offset-path" => match (ray(a, units), ray(b, units)) {
+            (Some(p), Some(q)) => {
+                if (&p.size, p.contain, p.area, p.at.is_some()) != (&q.size, q.contain, q.area, q.at.is_some()) {
+                    return None;
+                }
+                let m = |p: Lp, q: Lp| p.scale(x).add(q.scale(y));
+                let at = p.at.zip(q.at).map(|(p, q)| (m(p.0, q.0), m(p.1, q.1)));
+                ray_text(&Ray { angle: p.angle * x + q.angle * y, at, ..q })
+            }
+            _ => clip_path_text(&blend_clip(&clip_path(a, units)?, &clip_path(b, units)?, x, y)?),
+        },
+        "offset-rotate" => {
+            let (p, q) = (turning(a, units)?, turning(b, units)?);
+            (p.0 == q.0).then_some(())?;
+            turning_text((p.0, p.1 * x + q.1 * y))
+        }
+        "offset-position" | "offset-anchor" => {
+            let (p, q) = (place(a)?, place(b)?);
+            let m = |p: Lp, q: Lp| p.scale(x).add(q.scale(y));
+            pair_text(&(m(p.0, q.0), m(p.1, q.1)))
+        }
         "border-shape" => {
             let ((a, c), (b, d)) = (border_shape(a, units)?, border_shape(b, units)?);
             let inner = match (c, d) {

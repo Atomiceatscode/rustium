@@ -24,7 +24,8 @@ fn place_among(glyphs: &[Glyph], width: f32, at: u32) -> f32 {
     let Some(i) = i else { return 0.0 };
     let g = &glyphs[i];
     if g.at == at {
-        return glyphs[..i].iter().rev().take_while(|h| h.at == at).last().unwrap_or(g).x;
+        let first = glyphs[..i].iter().rev().take_while(|h| h.at == at).last().unwrap_or(g);
+        return first.x + first.lead;
     }
     let Some(next) = glyphs.get(i + 1).filter(|n| n.at > at) else { return width };
     let end = g.x + g.advance;

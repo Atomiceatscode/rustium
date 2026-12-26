@@ -234,7 +234,7 @@ impl Space {
         }
     }
     /// Converts components, all of them present, from this space.
-    fn convert(self, to: Space, v: V) -> V {
+    pub fn convert(self, to: Space, v: V) -> V {
         if self == to {
             return v;
         }

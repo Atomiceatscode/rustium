@@ -1003,6 +1003,7 @@ impl TreeBuilder {
             serializable: attr("shadowrootserializable").is_some(),
             declared: true,
             no_registry: attr("shadowrootcustomelementregistry").is_some(),
+            reference: attr("shadowrootreferencetarget").map(str::to_string),
         });
         self.doc.detach(template);
         if let Some(e) = self.doc.element_mut(template) {

@@ -423,7 +423,29 @@ pub(crate) fn computed(core: &mut Core, n: NodeId, pseudo: Option<PseudoElement>
             return "auto".into();
         }
     }
-    cssom::computed(&s, name, sizes.as_ref(), &matrix)
+    let v = cssom::computed(&s, name, sizes.as_ref(), &matrix);
+    if v.contains("url(\"") && !name.starts_with("--") { with_whole_urls(core, &v) } else { v }
+}
+
+/// Makes the addresses in a computed value absolute; those of the document's own parts stay.
+fn with_whole_urls(core: &Core, v: &str) -> String {
+    let mut out = String::new();
+    let mut rest = v;
+    while let Some(i) = rest.find("url(\"") {
+        let (before, from) = rest.split_at(i + 5);
+        out += before;
+        let Some(end) = from.find('"') else {
+            rest = from;
+            break;
+        };
+        let u = &from[..end];
+        match core.resolve(u).ok().filter(|_| !u.is_empty() && !u.starts_with('#') && !u.contains('\\')) {
+            Some(u) => out += &u.to_string(),
+            None => out += u,
+        }
+        rest = &from[end..];
+    }
+    out + rest
 }
 
 /// The tracks of a grid as laid out.
@@ -803,6 +825,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 serializable: false,
                 declared: false,
                 no_registry: false,
+                reference: None,
             };
             let core = core(vm);
             let root = core.doc.attach_shadow(shadow);

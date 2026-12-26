@@ -17,7 +17,7 @@ fn send(b: Bitmap) -> Sent {
 }
 fn got((width, height, b): Sent) -> Option<Bitmap> {
     let pixels = b.as_chunks::<4>().0.to_vec();
-    (pixels.len() == width as usize * height as usize).then(|| Bitmap { width, height, size: (width as f32, height as f32), pixels, vector: None, turned: 0, exact: None })
+    (pixels.len() == width as usize * height as usize).then(|| Bitmap { width, height, size: (width as f32, height as f32), pixels, vector: None, turned: 0, exact: None, wide: None })
 }
 
 /// The microphones or cameras: what identifies them, and what they are called.

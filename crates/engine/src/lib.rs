@@ -17,6 +17,7 @@ mod files;
 mod forms;
 mod glide;
 mod highlight;
+mod icc;
 mod images;
 mod interact;
 mod js;

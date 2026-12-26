@@ -864,7 +864,7 @@ mod tests {
     fn value(css: &str) -> Option<String> {
         let doc = rustium_html::parse("<p id=x data-n=5 data-self='attr(data-self type(*))'>", false);
         let sheet = Rc::new(Stylesheet::parse(&format!("html {{ --up: 1 }} p {{ {css} }}")));
-        let stylist = Stylist::new(&[sheet], Viewport::default(), false);
+        let stylist = Stylist::new(&[sheet], Viewport::default(), false, false);
         let tree = stylist.style_document(&doc, &MatchContext::default(), &NoFonts, None);
         let n = doc.descendants(Document::ROOT).find(|&n| doc.attr(n, "id") == Some("x")).unwrap();
         tree.get(n).unwrap().text.vars.get("--x").map(|v| token_text(v))

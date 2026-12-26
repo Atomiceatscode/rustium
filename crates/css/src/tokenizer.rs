@@ -62,7 +62,18 @@ struct Tokenizer {
 }
 
 pub fn tokenize(input: &str) -> Vec<Token> {
-    tokenize_at(input).0
+    let mut all = tokenize_at(input).0;
+    // What is still open at the end is closed there.
+    let mut open: Vec<Token> = Vec::new();
+    for t in &all {
+        if let Some(c) = t.closer() {
+            open.push(c);
+        } else if open.last() == Some(t) {
+            open.pop();
+        }
+    }
+    all.extend(open.into_iter().rev());
+    all
 }
 /// The tokens, where each of them starts and ends, and the text after preprocessing.
 pub(crate) fn tokenize_at(input: &str) -> (Vec<Token>, Vec<(u32, u32)>, Vec<char>) {

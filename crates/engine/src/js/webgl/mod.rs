@@ -752,7 +752,7 @@ impl Gl {
                 }
             }
         }
-        Bitmap { width: w as u32, height: h as u32, size: (w as f32, h as f32), pixels, vector: None, turned: 0, exact }
+        Bitmap { width: w as u32, height: h as u32, size: (w as f32, h as f32), pixels, vector: None, turned: 0, exact, wide: None }
     }
     /// Runs `f` with rows of pixels being read lying one after the other.
     fn reading_plainly(&self, f: impl FnOnce()) {
@@ -1219,7 +1219,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             };
             let flags = vm.to_uint32(arg(args, 3))?;
             let Some(gl) = Gl::new(vm.truthy(arg(args, 1)), node, size, flags) else { return Ok(Value::Null) };
-            let surface = canvas::new_surface(vm, node, size, flags & 1 == 0, Some(gl.clone()));
+            let surface = canvas::new_surface(vm, node, size, flags & 1 == 0, Some(gl.clone()), rustium_css::gradient::Space::Srgb);
             let proto = arg(args, 0).as_obj();
             let o = vm.new_with(proto, Kind::Platform(HostObject { class: 0, id: 0, data: Some(gl) }));
             vm.keep(Value::Obj(o));

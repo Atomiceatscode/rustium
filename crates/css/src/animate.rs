@@ -599,6 +599,10 @@ pub fn targets(name: &str, s: &ComputedStyle) -> Vec<Rc<str>> {
     out
 }
 
+/// The properties without a field that a style has a value for.
+pub fn kept(s: &ComputedStyle) -> impl Iterator<Item = Rc<str>> + '_ {
+    s.raw.iter().chain(s.text.raw.iter()).map(|r| r.0).filter(|r| !is_unanimated(r)).map(Rc::from)
+}
 fn is_unanimated(name: &str) -> bool {
     name.starts_with("animation") || name.starts_with("transition")
 }
@@ -810,7 +814,8 @@ fn put_layers(s: &mut ComputedStyle, layers: &[Layer], skip: &dyn Fn(&str) -> bo
                 local = k.easing.at(local, layer.before);
             }
             let (va, vb) = (value(a), value(b));
-            if local == 0.0 && !sizes_of_content(&va, &vb, name) || !interpolate(s, name, &va, &vb, local as f32) {
+            let exact = matches!(&**name, "clip-path" | "shape-outside" | "offset-path" | "offset-distance" | "offset-position" | "offset-anchor" | "shape-margin");
+            if local == 0.0 && !exact && !sizes_of_content(&va, &vb, name) || !interpolate(s, name, &va, &vb, local as f32) {
                 assign(s, nearer(&va, &vb, name, local), name);
             }
         }
@@ -1191,6 +1196,13 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
     macro_rules! set {
         ($($f:tt)+) => { a.$($f)+.blend(&b.$($f)+, x, y).map(|v| out.$($f)+ = v).is_some() };
     }
+    // No positions at all are the initial one.
+    macro_rules! places {
+        ($($f:tt)+) => {{
+            let whole = |v: &Rc<[(crate::Lp, crate::Lp)]>| if v.is_empty() { Rc::from([(crate::Lp::pct(0.0), crate::Lp::pct(0.0))]) } else { v.clone() };
+            whole(&a.$($f)+).blend(&whole(&b.$($f)+), x, y).map(|v| out.$($f)+ = v).is_some()
+        }};
+    }
     macro_rules! least {
         ($min:expr, $($f:tt)+) => { a.$($f)+.blend(&b.$($f)+, x, y).map(|v| out.$($f)+ = v.max($min)).is_some() };
     }
@@ -1385,9 +1397,9 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
             set!(transform_origin)
         }
         "background-color" => maybe!(background_color),
-        "background-position" => set!(background.position),
+        "background-position" => places!(background.position),
         "background-size" => set!(background.size),
-        "mask-position" => set!(mask.position),
+        "mask-position" => places!(mask.position),
         "mask-size" => set!(mask.size),
         "text-decoration-color" => maybe!(text_decoration_color),
         "vertical-align" => match (&a.vertical_align, &b.vertical_align) {
@@ -1482,7 +1494,7 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
                     true
                 });
             }
-            if matches!(n, "filter" | "backdrop-filter" | "clip-path" | "border-shape" | "d") {
+            if matches!(n, "filter" | "backdrop-filter" | "clip-path" | "border-shape" | "d" | "shape-outside" | "shape-margin" | "shape-image-threshold") || n.starts_with("offset-") {
                 let mix = |c: Color, d: Color| c.blend(&d, x, y).unwrap_or(c);
                 let v = crate::effects::blend(i.name, p, q, x, y, &mix);
                 let some = v.is_some();

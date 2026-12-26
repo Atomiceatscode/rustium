@@ -8,6 +8,7 @@ use std::fmt::Write;
 
 /// The properties that attributes of SVG stand for.
 pub const SVG_PROPERTIES: &[&str] = &[
+    "alignment-baseline", "baseline-shift",
     "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "fill-rule", "fill-opacity",
     "stroke-opacity", "opacity", "color", "display", "visibility", "clip-path", "clip-rule", "color-interpolation",
     "color-interpolation-filters", "cursor", "direction", "dominant-baseline", "filter", "flood-color",
@@ -19,7 +20,7 @@ pub const SVG_PROPERTIES: &[&str] = &[
     "white-space", "word-spacing", "writing-mode",
 ];
 /// Those that need a unit in style sheets but not here.
-pub const SVG_LENGTHS: &[&str] = &["font-size", "letter-spacing", "word-spacing", "stroke-dashoffset"];
+pub const SVG_LENGTHS: &[&str] = &["font-size", "letter-spacing", "word-spacing", "stroke-dashoffset", "baseline-shift"];
 
 /// SVG presentation attributes (SVG 2 §6.6).
 pub fn svg_presentation_attributes(e: &Element, outer: bool) -> Vec<Declaration> {
@@ -33,7 +34,12 @@ pub fn svg_presentation_attributes(e: &Element, outer: bool) -> Vec<Declaration>
         _ => &[],
     };
     let mut css = String::new();
+    // `fill` is something else for these.
+    let is_animation = matches!(e.name.as_str(), "animate" | "animateMotion" | "animateTransform" | "set");
     for (name, value) in e.all_seen() {
+        if is_animation && name == "fill" {
+            continue;
+        }
         if geometry.contains(&name) && !value.contains([';', '{', '}']) {
             let v = value.trim();
             let _ = write!(css, "{name}:{v}{};", if v.parse::<f32>().is_ok() { "px" } else { "" });
@@ -88,6 +94,59 @@ fn transform(v: &str) -> Option<String> {
         out.push(' ');
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// What attributes of MathML stand for (MathML Core §2.1.3).
+pub fn math_attributes(e: &Element) -> Vec<Declaration> {
+    let mut css = String::new();
+    let is = |v: &str, k: &str| v.eq_ignore_ascii_case(k);
+    for (name, value) in e.all_seen() {
+        if value.contains([';', '{', '}', '!']) {
+            continue;
+        }
+        let v = value.trim_matches([' ', '\t', '\n', '\r', '\x0c']);
+        let _ = match name {
+            "dir" if is(value, "ltr") || is(value, "rtl") => write!(css, "direction:{value};"),
+            "mathcolor" => write!(css, "color:{v};"),
+            "mathbackground" => write!(css, "background-color:{v};"),
+            "mathsize" if math_length(v).is_some() => write!(css, "font-size:{v};"),
+            "displaystyle" if is(value, "true") => write!(css, "math-style:normal;"),
+            "displaystyle" if is(value, "false") => write!(css, "math-style:compact;"),
+            "scriptlevel" => {
+                let digits = v.strip_prefix(['+', '-']);
+                let d = digits.unwrap_or(v);
+                match d.parse::<u32>() {
+                    Ok(_) if d.bytes().all(|b| b.is_ascii_digit()) => match digits {
+                        Some(_) => write!(css, "math-depth:add({});", v.trim_start_matches('+')),
+                        None => write!(css, "math-depth:{v};"),
+                    },
+                    _ => continue,
+                }
+            }
+            "mathvariant" if e.name == "mi" && is(value, "normal") => write!(css, "text-transform:none;"),
+            "width" if matches!(e.name.as_str(), "mspace" | "mpadded") && math_length(v) == Some(false) => write!(css, "width:{v};"),
+            _ => continue,
+        };
+    }
+    if e.name == "mspace" {
+        let own = |a| e.attr(a).map(|v| v.trim()).filter(|v| math_length(v) == Some(false));
+        let _ = match (own("height"), own("depth")) {
+            (Some(a), Some(b)) => write!(css, "height:calc({a} + {b});"),
+            (Some(a), None) | (None, Some(a)) => write!(css, "height:{a};"),
+            _ => Ok(()),
+        };
+    }
+    if css.is_empty() { Vec::new() } else { parse_declarations(&css) }
+}
+/// Whether a length of MathML is a percentage; nothing for what is not valid.
+pub fn math_length(v: &str) -> Option<bool> {
+    use crate::tokenizer::Token;
+    match &crate::tokenizer::tokenize(v)[..] {
+        [Token::Percentage(_)] => Some(true),
+        [Token::Dimension(..)] => crate::values::Cursor::new(&crate::tokenizer::tokenize(v), Default::default()).length().map(|_| false),
+        [Token::Number(0.0)] => Some(false),
+        _ => None,
+    }
 }
 
 pub fn presentational_hints(doc: &Document, n: NodeId, e: &Element) -> Vec<Declaration> {

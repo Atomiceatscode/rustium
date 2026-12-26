@@ -1814,7 +1814,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         }),
         M::Fn("formOwner", 1, |vm, _, args| {
             let n = node_arg(vm, args, 0)?;
-            let f = core(vm).doc.form_of(n);
+            let f = super::html::shown_form(core(vm), n, n);
             Ok(wrap_opt(vm, f))
         }),
         M::Fn("setFocus", 1, |vm, _, args| {

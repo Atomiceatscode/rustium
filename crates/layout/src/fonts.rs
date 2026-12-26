@@ -40,6 +40,8 @@ pub struct Glyph {
     pub upright: Option<(f32, f32)>,
     /// How much room it takes up along the line.
     pub advance: f32,
+    /// Where that room starts, from its origin: after space that was cut off.
+    pub lead: f32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -252,6 +254,8 @@ pub struct FontContext {
     shaped: HashMap<(FaceId, u32, u64, String), Rc<ShapedText>>,
     /// Glyphs that ideographs and syllables of the same shape were drawn with.
     square: HashSet<(FaceId, u16)>,
+    /// The measures for formulas by font and size.
+    pub(crate) math: HashMap<(FaceId, u32), Rc<crate::math::MathConstants>>,
 }
 
 /// Fonts tried when nothing in `font-family` covers a character.
@@ -367,6 +371,7 @@ impl FontContext {
             faces: Vec::new(),
             by_db_id: HashMap::new(),
             by_url: HashMap::new(),
+            math: HashMap::new(),
             to: None,
             around: [None; 2],
             web_data: HashMap::new(),
@@ -753,6 +758,27 @@ impl FontContext {
         faces.iter().find(|&&f| self.is_meant_for(f, ' ')).or(faces.first()).copied()
     }
 
+    /// Where the hanging and the ideographic baseline are above the usual one,
+    /// if the font says so.
+    pub fn baselines(&mut self, s: &TextStyle) -> (Option<f32>, Option<f32>) {
+        let Some(f) = self.primary_face(s) else { return (None, None) };
+        let (face, k) = self.math_face(f, s.font_size);
+        let Some(t) = face.raw_face().table(ttf_parser::Tag::from_bytes(b"BASE")) else { return (None, None) };
+        let at = |i: usize| t.get(i..i + 2).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize);
+        let find = |tag: &[u8; 4]| -> Option<f32> {
+            let axis = at(4).filter(|&o| o != 0)?;
+            let (tags, scripts) = (axis + at(axis)?, axis + at(axis + 2)?);
+            let i = (0..at(tags)?).position(|i| t.get(tags + 2 + i * 4..tags + 6 + i * 4) == Some(tag))?;
+            let records = (0..at(scripts)?).map(|i| scripts + 2 + i * 6);
+            let one = records.clone().find(|&r| matches!(t.get(r..r + 4), Some(b"DFLT" | b"latn"))).or(records.clone().next())?;
+            let script = scripts + at(one + 4)?;
+            let values = script + at(script)?;
+            let coord = values + at(values + 4 + i * 2)?;
+            Some(at(coord + 2)? as u16 as i16 as f32 * k)
+        };
+        (find(b"hang"), find(b"ideo"))
+    }
+
     pub fn metrics(&mut self, s: &TextStyle) -> FontMetrics {
         let Some(f) = self.primary_face(s) else {
             let z = s.font_size;
@@ -795,7 +821,12 @@ impl FontContext {
     }
 
     /// The sizes that font-relative CSS units stand for.
-    fn unit_sizes(&mut self, s: &TextStyle) -> FontSizes {
+    /// A font, and how large its units are.
+    pub(crate) fn math_face(&self, f: FaceId, size: f32) -> (&rustybuzz::Face<'static>, f32) {
+        let l = &self.faces[f.0 as usize];
+        (&l.face, font_unit(size) * l.scale / l.upem)
+    }
+    pub(crate) fn unit_sizes(&mut self, s: &TextStyle) -> FontSizes {
         let mut out = FontSizes::fallback(s.font_size);
         let Some(f) = self.primary_face(s) else { return out };
         let m = self.face_metrics(f, s.font_size);
@@ -1085,6 +1116,7 @@ impl FontContext {
                 y: if upright { 0.0 } else { -p.y_offset as f32 * k },
                 at: i.cluster,
                 size,
+                lead: 0.0,
                 upright: upright.then(|| (p.x_offset as f32 * k, -p.y_offset as f32 * k)),
                 advance: if upright { -p.y_advance } else { p.x_advance } as f32 * k,
             });
@@ -1420,6 +1452,10 @@ impl FontUnits for PageUnits<'_> {
     fn sizes(&self, s: &TextStyle) -> FontSizes {
         self.used.set(true);
         self.fonts.borrow_mut().unit_sizes(s)
+    }
+    fn script_scales(&self, s: &TextStyle) -> Option<(f32, f32)> {
+        self.used.set(true);
+        self.fonts.borrow_mut().math_scales(s)
     }
 }
 

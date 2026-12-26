@@ -215,6 +215,8 @@ pub struct Shadow {
     /// The markup says that a script will give it a registry of custom
     /// elements.
     pub no_registry: bool,
+    /// The ID of the element that references to the host really mean.
+    pub reference: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -267,6 +269,8 @@ pub struct Document {
     pub version: u64,
     /// The `<?start?>` and `<?marker?>` with each name, also former ones.
     marks: HashMap<String, Vec<NodeId>>,
+    /// Whether there ever was an element of MathML.
+    pub has_math: bool,
     /// Changes with those that can matter to slots.
     slot_version: u64,
     /// The last answer of `selected_option`, for a version and a `<select>`.
@@ -335,6 +339,7 @@ impl Document {
         let root = Node { parent: None, children: Vec::new(), data: NodeData::Document, place: Cell::new(0) };
         Self {
             marks: HashMap::new(),
+            has_math: false,
             nodes: vec![root],
             page: Self::ROOT,
             quirks: QuirksMode::NoQuirks,
@@ -374,6 +379,7 @@ impl Document {
     pub fn create(&mut self, data: NodeData) -> NodeId {
         let id = NodeId(self.nodes.len() as u32);
         if let NodeData::Element(e) = &data {
+            self.has_math |= e.ns == Namespace::MathMl;
             if let Some(v) = e.attr("id") {
                 self.ids.entry(v.to_string()).or_default().push(id);
             }
@@ -580,11 +586,41 @@ impl Document {
         (0..self.nodes.len() as u32).map(NodeId)
     }
 
+    /// The element that a reference to `n` means: `n` itself, or what the
+    /// reference target of its shadow root names.
+    pub fn aim(&self, mut n: NodeId) -> Option<NodeId> {
+        while let Some(root) = self.element(n).and_then(|e| e.shadow) {
+            let Some(id) = self.shadow(root).and_then(|s| s.reference.as_deref()) else { break };
+            n = self.by_id(root, id).filter(|_| !id.is_empty())?;
+        }
+        Some(n)
+    }
+    /// All nodes that may refer to `n`, in the order of the trees: those of
+    /// its own tree, and of the trees around it if references get in here.
+    pub fn around(&self, n: NodeId) -> Vec<NodeId> {
+        let own = self.root(n);
+        let mut top = own;
+        while let Some(s) = self.shadow(top).filter(|s| s.reference.is_some()) {
+            top = self.root(s.host);
+        }
+        if top == own {
+            return self.descendants(own).collect();
+        }
+        let (mut out, mut stack) = (Vec::new(), vec![top]);
+        while let Some(n) = stack.pop() {
+            out.push(n);
+            stack.extend(self.children(n).iter().rev());
+            stack.extend(self.element(n).and_then(|e| e.shadow));
+        }
+        out
+    }
+
     /// The form that a control belongs to.
     pub fn form_of(&self, n: NodeId) -> Option<NodeId> {
         if let Some(id) = self.attr(n, "form") {
             if self.is_connected(n) {
-                return self.by_id(self.root(n), id).filter(|&f| !id.is_empty() && self.is_html(f, "form"));
+                let named = self.by_id(self.root(n), id).filter(|_| !id.is_empty());
+                return named.and_then(|f| self.aim(f)).filter(|&f| self.is_html(f, "form"));
             }
         }
         let given = self.loose.iter().find(|l| l.0 == n).map(|l| l.1);
@@ -977,6 +1013,7 @@ impl Document {
             serializable: false,
             declared: false,
             no_registry: false,
+            reference: None,
         }));
         self.has_shadow = true;
         self.overlay = Some(root);
@@ -1311,10 +1348,17 @@ impl Document {
                     (s.serializable, "shadowrootserializable=\"\""),
                     (s.manual_slots, "shadowrootslotassignment=\"manual\""),
                     (s.clonable, "shadowrootclonable=\"\""),
-                    (self.marked.contains(&root), "shadowrootcustomelementregistry=\"\""),
                 ];
                 for (_, name) in flags.iter().filter(|f| f.0) {
                     let _ = write!(out, " {name}");
+                }
+                if let Some(id) = &s.reference {
+                    out.push_str(" shadowrootreferencetarget=\"");
+                    escape(id, true, out);
+                    out.push('"');
+                }
+                if self.marked.contains(&root) {
+                    out.push_str(" shadowrootcustomelementregistry=\"\"");
                 }
                 out.push('>');
                 self.serialize_inside(root, Some(shows), out);
