@@ -58,6 +58,14 @@ use Next::{Done, Reprocess};
 
 type Place = (NodeId, Option<NodeId>);
 
+/// A `<template for>` that is open. Its content goes where a processing
+/// instruction elsewhere marks a place.
+struct Patch {
+    template: NodeId,
+    /// The marks, which are gone afterwards.
+    marks: (NodeId, Option<NodeId>),
+}
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// The "scripting flag": when set, `noscript` content is treated as raw text.
@@ -96,6 +104,11 @@ pub struct TreeBuilder {
     /// a fragment that is parsed right into a tree, and those of elements that
     /// are not kept.
     moved: HashMap<NodeId, Place>,
+    patches: Vec<Patch>,
+    /// Nodes to take out of the tree before parsing goes on.
+    pub gone: Vec<NodeId>,
+    /// There has been a `<template for>` with a place.
+    pub patched: bool,
     /// The node that things are inserted before is no longer where it was.
     pub lost: bool,
     /// Whether the input ended within a script.
@@ -115,6 +128,8 @@ pub struct TreeBuilder {
 pub enum Step {
     /// A script is complete and has to run before parsing goes on.
     Script(NodeId),
+    /// The nodes in `gone` have to leave the tree.
+    Remove,
     /// A custom element whose constructor has to run.
     Custom(NodeId),
     /// The rest of the input has to wait.
@@ -176,6 +191,9 @@ impl TreeBuilder {
             made: Vec::new(),
             sieve: None,
             moved: HashMap::new(),
+            patches: Vec::new(),
+            gone: Vec::new(),
+            patched: false,
             lost: false,
             unclosed: None,
             in_form: false,
@@ -278,11 +296,28 @@ impl TreeBuilder {
     }
 
     fn run(&mut self) {
-        while self.advance() != Step::Done {}
+        loop {
+            match self.advance() {
+                Step::Done => break,
+                Step::Remove => std::mem::take(&mut self.gone).into_iter().for_each(|n| self.doc.detach(n)),
+                _ => {}
+            }
+        }
     }
 
     fn advance(&mut self) -> Step {
-        while !self.done {
+        loop {
+            if self.done {
+                while let Some(p) = self.patches.pop() {
+                    self.end_patch(p);
+                }
+            }
+            if !self.gone.is_empty() {
+                return Step::Remove;
+            }
+            if self.done {
+                return Step::Done;
+            }
             if !self.made.is_empty() {
                 return Step::Custom(self.made.remove(0));
             }
@@ -300,7 +335,67 @@ impl TreeBuilder {
                 next = self.dispatch(t);
             }
         }
-        Step::Done
+    }
+
+    // ---- content for other places -------------------------------------
+
+    fn is_patch(&self, n: NodeId) -> bool {
+        self.patches.iter().any(|p| p.template == n)
+    }
+    /// Starts a `<template for>` if there is a place for its content.
+    fn start_patch(&mut self, tag: &Tag) -> bool {
+        if tag.attr("for").is_none_or(str::is_empty) || self.shadow_roots && self.shadow_host(tag).is_some() {
+            return false;
+        }
+        let template = self.make(Html, tag);
+        let Some(name) = self.doc.attr(template, "for").map(str::to_string).filter(|_| self.action(template) == Action::Keep) else { return false };
+        let place = self.appropriate_place(None);
+        let Some((mut scope, _)) = self.land(place) else { return false };
+        // From the body of a page its head can be reached.
+        if self.context.is_none() && self.is(scope, "body") {
+            scope = self.doc.parent(scope).filter(|&p| Some(p) == self.doc.document_element()).unwrap_or(scope);
+        }
+        let used = |n: NodeId| self.patches.iter().any(|p| p.marks.0 == n);
+        let Some(mark) = self.doc.find_mark(scope, &name, &used) else { return false };
+        let Some(parent) = self.doc.parent(mark) else { return false };
+        let target = |n: NodeId| match &self.doc.node(n).data {
+            NodeData::ProcessingInstruction { target, .. } => target.as_str(),
+            _ => "",
+        };
+        let mut end = None;
+        if target(mark) == "start" {
+            // The end that belongs to it, or that of the parent.
+            let mut depth = 0;
+            let mut old = Vec::new();
+            for &n in &self.doc.children(parent)[self.doc.index(mark) + 1..] {
+                match target(n) {
+                    "start" => depth += 1,
+                    "end" if depth == 0 => {
+                        end = Some(n);
+                        break;
+                    }
+                    "end" => depth -= 1,
+                    _ => {}
+                }
+                old.push(n);
+            }
+            self.gone.extend(old);
+            self.moved.insert(template, (parent, end));
+        } else {
+            self.moved.insert(template, (parent, Some(mark)));
+        }
+        if let Some(e) = self.doc.element_mut(template) {
+            e.template = None;
+        }
+        self.patches.push(Patch { template, marks: (mark, end) });
+        self.patched = true;
+        self.stack.push(template);
+        true
+    }
+    fn end_patch(&mut self, p: Patch) {
+        self.moved.remove(&p.template);
+        let marks = [Some(p.marks.0), p.marks.1];
+        self.gone.extend(marks.into_iter().flatten().filter(|&n| self.doc.parent(n).is_some()));
     }
 
     // ---- node queries -------------------------------------------------
@@ -311,7 +406,12 @@ impl TreeBuilder {
     fn adjusted_current(&self) -> Option<NodeId> {
         match self.context {
             Some(c) if self.stack.len() == 1 => Some(c),
-            _ => self.stack.last().copied(),
+            _ => {
+                let n = self.stack.last().copied()?;
+                // Content for another place is read as if it were written there.
+                let there = self.moved.get(&n).filter(|_| self.is_patch(n)).map(|p| p.0);
+                Some(there.filter(|&p| self.doc.element(p).is_some()).unwrap_or(n))
+            }
         }
     }
     fn is(&self, id: NodeId, name: &str) -> bool {
@@ -517,6 +617,9 @@ impl TreeBuilder {
     fn land(&mut self, place: Place) -> Option<Place> {
         let Some(&(parent, before)) = self.moved.get(&place.0) else { return Some(place) };
         if before.is_some_and(|b| self.doc.parent(b) != Some(parent)) {
+            if self.is_patch(place.0) {
+                return Some((parent, None));
+            }
             // Only the root is where the caller wants everything.
             self.lost |= self.moved.get(&self.stack[0]) == Some(&(parent, before));
             return None;
@@ -835,9 +938,12 @@ impl TreeBuilder {
                 "noscript" | "noframes" | "style" => return self.raw_text(t, State::Rawtext),
                 "script" => return self.raw_text(t, State::ScriptData),
                 "template" => {
-                    let id = self.insert_html(t);
-                    if self.shadow_roots {
-                        self.declare_shadow(id);
+                    if !self.start_patch(t) {
+                        let host = self.shadow_host(t).filter(|_| self.shadow_roots);
+                        let id = self.insert_html(t);
+                        if let Some(host) = host {
+                            self.declare_shadow(id, host);
+                        }
                     }
                     self.active.push(Formatting::Marker);
                     self.frameset_ok = false;
@@ -871,22 +977,21 @@ impl TreeBuilder {
         Reprocess(token)
     }
 
+    /// The element that a template with `shadowrootmode` makes a shadow root for.
+    fn shadow_host(&self, tag: &Tag) -> Option<NodeId> {
+        let mode = tag.attr("shadowrootmode")?;
+        if !mode.eq_ignore_ascii_case("open") && !mode.eq_ignore_ascii_case("closed") {
+            return None;
+        }
+        let host = self.stack.last().copied().filter(|n| self.stack.len() > 1 && !self.moved.contains_key(n))?;
+        self.doc.element(host).filter(|e| e.shadow.is_none() && can_host_shadow(e)).map(|_| host)
+    }
     /// Turns a template with `shadowrootmode` into its parent's shadow root.
-    fn declare_shadow(&mut self, template: NodeId) {
+    fn declare_shadow(&mut self, template: NodeId, host: NodeId) {
         let e = self.doc.element(template).cloned();
         let attr = |name: &str| e.as_ref().and_then(|e| e.attr(name));
-        let mode = attr("shadowrootmode").map(str::to_ascii_lowercase);
-        let open = match mode.as_deref() {
-            Some("open") => true,
-            Some("closed") => false,
-            _ => return,
-        };
-        let n = self.stack.len();
-        let Some(&host) = n.checked_sub(2).and_then(|i| self.stack.get(i)).filter(|_| n > 2) else { return };
-        if self.moved.contains_key(&host) || self.action(template) != Action::Keep {
-            return;
-        }
-        if !self.doc.element(host).is_some_and(|e| e.shadow.is_none() && can_host_shadow(e)) {
+        let Some(open) = attr("shadowrootmode").map(|m| m.eq_ignore_ascii_case("open")) else { return };
+        if self.action(template) != Action::Keep {
             return;
         }
         let root = self.doc.attach_shadow(Shadow {
@@ -906,7 +1011,12 @@ impl TreeBuilder {
     }
 
     fn close_template(&mut self) {
+        let last = self.stack.iter().rev().copied().find(|&n| self.is(n, "template"));
         self.pop_until(&["template"]);
+        if let Some(i) = self.patches.iter().position(|p| Some(p.template) == last) {
+            let p = self.patches.remove(i);
+            self.end_patch(p);
+        }
         self.clear_active_to_marker();
         self.template_modes.pop();
         self.reset_insertion_mode();
@@ -1920,7 +2030,7 @@ impl TreeBuilder {
             Token::End(tag) => {
                 for i in (0..self.stack.len()).rev() {
                     let e = self.doc.element(self.stack[i]).unwrap();
-                    if i != self.stack.len() - 1 && e.ns == Html {
+                    if e.ns == Html && (i != self.stack.len() - 1 || self.is_patch(self.stack[i])) {
                         return self.process(self.mode, Token::End(tag));
                     }
                     // The root of the stack is never popped (fragment case).

@@ -437,3 +437,35 @@ extend(Document, {
     return N.parseHTML(text, true, settleOptions(o, false).key);
   },
 });
+
+// ---- attributes of processing instructions -------------------------------
+
+const attributesIn = (pi) => { const l = N.piAttributes(pi), m = new Map(); for (let i = 0; i < l.length; i += 2) m.set(l[i], l[i + 1]); return m; };
+const ESCAPED = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' };
+const writeAttributes = (pi, m) => { pi.data = [...m].map(([k, v]) => `${k}="${v.replace(/[&<>"]/g, (c) => ESCAPED[c])}"`).join(' '); };
+const goodName = (name, method) => {
+  if (!name || /[\0\t\n\f\r />=]/.test(name)) throw error('InvalidCharacterError', `Failed to execute '${method}' on 'ProcessingInstruction': '${name}' is not a valid attribute name.`);
+};
+extend(cls('ProcessingInstruction').prototype, {
+  get sheet() { N.piAttributes(this); return null; },
+  getAttribute(name) { need(arguments, 1, 'getAttribute', 'ProcessingInstruction'); return attributesIn(this).get(`${name}`) ?? null; },
+  getAttributeNames() { return [...attributesIn(this).keys()]; },
+  hasAttribute(name) { need(arguments, 1, 'hasAttribute', 'ProcessingInstruction'); return attributesIn(this).has(`${name}`); },
+  hasAttributes() { return attributesIn(this).size > 0; },
+  removeAttribute(name) { need(arguments, 1, 'removeAttribute', 'ProcessingInstruction'); const m = attributesIn(this); if (m.delete(`${name}`)) writeAttributes(this, m); },
+  setAttribute(name, value) {
+    need(arguments, 2, 'setAttribute', 'ProcessingInstruction');
+    name = `${name}`; value = `${value}`;
+    goodName(name, 'setAttribute');
+    writeAttributes(this, attributesIn(this).set(name, value));
+  },
+  toggleAttribute(name, force = undefined) {
+    need(arguments, 1, 'toggleAttribute', 'ProcessingInstruction');
+    name = `${name}`;
+    goodName(name, 'toggleAttribute');
+    const m = attributesIn(this), on = force === undefined ? !m.has(name) : !!force;
+    if (on === m.has(name)) return;
+    if (on) m.set(name, ''); else m.delete(name);
+    writeAttributes(this, m);
+  },
+});

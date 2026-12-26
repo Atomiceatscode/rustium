@@ -354,6 +354,7 @@ impl Core {
             _ => return,
         };
         let old = std::mem::replace(place, text);
+        self.doc.note_mark(node);
         self.record(Record { old: Some(old), ..Record::of(Change::Text, node) });
         if self.in_page(node) {
             self.mark(Dirty::Layout);

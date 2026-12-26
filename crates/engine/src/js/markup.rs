@@ -204,6 +204,8 @@ fn pump(vm: &mut Vm, id: u32) -> Option<&'static str> {
                 settle(vm);
                 checkpoint(vm);
             }
+            // That has been dealt with.
+            Step::Remove => {}
             Step::Paused => break,
             Step::Done => {
                 core(vm).started.extend(unclosed);

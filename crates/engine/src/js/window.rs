@@ -1624,6 +1624,16 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             }
             Ok(Value::Undefined)
         }),
+        // The attributes of a processing instruction, as names and values.
+        M::Fn("piAttributes", 1, |vm, _, args| {
+            let n = node_arg(vm, args, 0)?;
+            let l = match &core(vm).doc.node(n).data {
+                rustium_dom::NodeData::ProcessingInstruction { data, .. } => rustium_dom::pseudo_attributes(data).unwrap_or_default(),
+                _ => return Err(vm.type_error("Illegal invocation")),
+            };
+            let l = l.into_iter().flat_map(|(a, b)| [a, b]).map(|s| vm.new_str(s)).collect();
+            Ok(Value::Obj(vm.new_array(l)))
+        }),
         M::Fn("isAlone", 0, |vm, _, _| Ok(Value::Bool(core(vm).is_alone()))),
         M::Fn("isIsolated", 0, |vm, _, _| Ok(Value::Bool(core(vm).is_isolated()))),
         M::Fn("wasmCompile", 3, |vm, _, args| {

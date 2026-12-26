@@ -265,6 +265,8 @@ pub struct Document {
     pub quirks: QuirksMode,
     /// Changes with every change of the tree.
     pub version: u64,
+    /// The `<?start?>` and `<?marker?>` with each name, also former ones.
+    marks: HashMap<String, Vec<NodeId>>,
     /// Changes with those that can matter to slots.
     slot_version: u64,
     /// The last answer of `selected_option`, for a version and a `<select>`.
@@ -332,6 +334,7 @@ impl Document {
     pub fn new() -> Self {
         let root = Node { parent: None, children: Vec::new(), data: NodeData::Document, place: Cell::new(0) };
         Self {
+            marks: HashMap::new(),
             nodes: vec![root],
             page: Self::ROOT,
             quirks: QuirksMode::NoQuirks,
@@ -382,6 +385,7 @@ impl Document {
             }
         }
         self.nodes.push(Node { parent: None, children: Vec::new(), data, place: Cell::new(0) });
+        self.note_mark(id);
         id
     }
 
@@ -882,6 +886,27 @@ impl Document {
     pub fn prev_sibling(&self, id: NodeId) -> Option<NodeId> {
         let i = self.index(id).checked_sub(1)?;
         self.children(self.parent(id)?).get(i).copied()
+    }
+
+    /// The name that `<template for>` finds a `<?start?>` or `<?marker?>` by.
+    fn mark_name(&self, id: NodeId) -> Option<String> {
+        let NodeData::ProcessingInstruction { target, data } = &self.node(id).data else { return None };
+        if !matches!(target.as_str(), "start" | "marker") {
+            return None;
+        }
+        pseudo_attributes(data)?.into_iter().find(|a| a.0 == "name").map(|a| a.1)
+    }
+    /// Has to be told about processing instructions that are new or changed.
+    pub fn note_mark(&mut self, id: NodeId) {
+        if let Some(name) = self.mark_name(id) {
+            self.marks.entry(name).or_default().push(id);
+        }
+    }
+    /// The first of these with a name in a tree, but for some.
+    pub fn find_mark(&self, scope: NodeId, name: &str, but: &dyn Fn(NodeId) -> bool) -> Option<NodeId> {
+        let all = self.marks.get(name)?.iter().copied();
+        let all = all.filter(|&n| !but(n) && self.contains(scope, n) && self.mark_name(n).as_deref() == Some(name));
+        all.reduce(|a, b| if a != b && self.precedes(b, a) { b } else { a })
     }
 
     /// The topmost ancestor, not leaving shadow trees.
@@ -1451,4 +1476,58 @@ mod tests {
         assert_eq!(d.parent(b), None);
         assert_eq!(d.children(a).len(), 2);
     }
+}
+
+/// The attributes in the data of a processing instruction, written as in XML.
+/// None if anything else is in it.
+pub fn pseudo_attributes(data: &str) -> Option<Vec<(String, String)>> {
+    let is_space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r');
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut rest = data.trim_start_matches(is_space);
+    while !rest.is_empty() {
+        let (name, after) = rest.split_once('=')?;
+        let name = name.trim_end_matches(is_space);
+        let first = name.chars().next()?;
+        let is_name = |c: char| c.is_alphanumeric() || matches!(c, '-' | '.' | '_' | ':' | '\u{b7}');
+        if first.is_numeric() || matches!(first, '-' | '.' | '\u{b7}') || !name.chars().all(is_name) || out.iter().any(|a| a.0 == name) {
+            return None;
+        }
+        let after = after.trim_start_matches(is_space);
+        let quote = after.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        let (value, next) = after[1..].split_once(quote)?;
+        out.push((name.into(), unescaped(value)?));
+        rest = next.trim_start_matches(is_space);
+        if rest.len() == next.len() && !rest.is_empty() {
+            return None;
+        }
+    }
+    Some(out)
+}
+fn unescaped(v: &str) -> Option<String> {
+    if v.contains('<') {
+        return None;
+    }
+    let mut parts = v.split('&');
+    let mut out = parts.next()?.to_string();
+    for p in parts {
+        let (name, rest) = p.split_once(';')?;
+        let c = match name {
+            "amp" => '&',
+            "lt" => '<',
+            "gt" => '>',
+            "quot" => '"',
+            "apos" => '\'',
+            _ => {
+                let n = name.strip_prefix('#')?;
+                let n = match n.strip_prefix('x') {
+                    Some(h) => u32::from_str_radix(h, 16),
+                    None => n.parse(),
+                };
+                char::from_u32(n.ok()?)?
+            }
+        };
+        out.push(c);
+        out.push_str(rest);
+    }
+    Some(out)
 }

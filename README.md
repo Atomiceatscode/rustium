@@ -145,20 +145,20 @@ flowchart LR
 
 | Crate | Lines | What it does |
 | --- | ---: | --- |
-| [`engine`](crates/engine) | 87,500 | Pages: loading, scripts, Web APIs, events, forms, animations, workers |
+| [`engine`](crates/engine) | 87,600 | Pages: loading, scripts, Web APIs, events, forms, animations, workers |
 | [`js`](crates/js) | 47,200 | Lexer, parser, bytecode, interpreter, machine code compiler, garbage collector, standard library, WebAssembly |
 | [`css`](crates/css) | 27,900 | Parsing, selectors, the cascade, computed values, interpolation, typed objects |
 | [`layout`](crates/layout) | 17,000 | Boxes, formatting contexts, line breaking, fonts |
 | [`paint`](crates/paint) | 11,300 | Rasterizer, compositing, canvas 2D, SVG |
 | [`media`](crates/media) | 10,400 | Containers, codecs, cameras, microphones and other devices |
 | [`net`](crates/net) | 9,900 | HTTP/1.1 to HTTP/3, TLS, cookies, caches, WebSocket, WebTransport |
-| [`html`](crates/html) | 6,600 | Tokenizer, tree construction, XML |
+| [`html`](crates/html) | 6,700 | Tokenizer, tree construction, XML |
 | [`gl`](crates/gl) | 4,900 | WebGL: the shader translator and its state |
 | [`rtc`](crates/rtc) | 4,100 | WebRTC: ICE, DTLS, SCTP, RTP and congestion control |
 | [`browser`](crates/browser) | 3,400 | The window, tabs, headless mode |
 | [`audio`](crates/audio) | 2,300 | The nodes of Web Audio |
+| [`dom`](crates/dom) | 1,700 | The node tree |
 | [`gpu`](crates/gpu) | 1,600 | WebGPU, on top of wgpu |
-| [`dom`](crates/dom) | 1,600 | The node tree |
 | [`gate`](crates/gate) | 1,300 | Messages between the browser and its sandboxed page processes |
 | [`url`](crates/url) | 1,100 | The URL standard |
 

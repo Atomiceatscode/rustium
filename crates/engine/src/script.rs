@@ -1033,6 +1033,8 @@ fn step(vm: &mut Vm) -> bool {
                 js::custom::parsed(vm, n);
                 true
             }
+            // That has been dealt with.
+            Some(Step::Remove) => true,
             Some(Step::Paused) => {
                 checkpoint(vm);
                 false
@@ -1172,6 +1174,7 @@ fn parse_loose(vm: &mut Vm, d: NodeId) {
     let step = loop {
         match p.resume(&mut core_.doc) {
             Step::Script(_) | Step::Custom(_) => {}
+            Step::Remove => std::mem::take(&mut p.gone).into_iter().for_each(|n| core_.doc.detach(n)),
             s => break s,
         }
     };

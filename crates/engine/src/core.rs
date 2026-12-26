@@ -920,6 +920,15 @@ impl Core {
     }
     /// Lets a parser go on until it has to stop, and notes what is new.
     pub(crate) fn parse_with(&mut self, p: &mut Parser) -> Step {
+        loop {
+            let step = self.parse_part(p);
+            match p {
+                Parser::Html(p) if step == Step::Remove => std::mem::take(&mut p.gone).into_iter().for_each(|n| self.remove(n)),
+                _ => return step,
+            }
+        }
+    }
+    fn parse_part(&mut self, p: &mut Parser) -> Step {
         let first = self.doc.len();
         (self.doc.watched, self.doc.disturbed) = (first as u32, false);
         let streams = matches!(p, Parser::Html(p) if p.streams);
@@ -936,6 +945,7 @@ impl Core {
             let p = &*p;
             self.options_parsed(first, |n| step != Step::Done && matches!(p, Parser::Html(p) if p.is_open(n)));
         }
+        let streams = streams || matches!(p, Parser::Html(p) if p.patched);
         let known = self.after.len();
         for (n, old) in std::mem::take(&mut self.doc.grown) {
             self.text_grown(n, old);
