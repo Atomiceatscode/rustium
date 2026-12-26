@@ -3,7 +3,8 @@
 
 use crate::ui::{Side, Starter};
 use crate::{view, Options};
-use rustium_gate::{unpack, Gate, Started};
+use rustium_gate::{keep, unpack, Gate, Started};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -15,6 +16,8 @@ struct Servant {
     net: rustium_net::Server,
     rtc: rustium_engine::Network,
     desk: rustium_engine::desk::Server,
+    /// What the site stores.
+    keep: keep::Keeper,
     /// Where the picture of the page goes.
     picture: Option<String>,
     /// Who hears what pages say.
@@ -30,6 +33,7 @@ impl Servant {
             "net" => self.net.handle(g, topic, body),
             "rtc" => self.rtc.handle(g, topic, body),
             "desk" => self.desk.handle(g, topic, body),
+            "keep" => self.keep.handle(topic, body),
             "disk" => rustium_gate::disk::handle(g, topic, body),
             "picture" => {
                 let r = std::fs::write(self.picture.as_ref()?, unpack::<Vec<u8>>(body)?);
@@ -68,9 +72,7 @@ pub fn headless(o: &Options) -> Result<u32, String> {
     Ok(child.wait())
 }
 /// Starts such processes for the pages in a window.
-pub fn starter() -> Starter {
-    // They have cookies and connections in common.
-    let client = Arc::new(rustium_net::Client::new());
+pub fn starter(client: Arc<rustium_net::Client>, profile: Option<PathBuf>) -> Starter {
     Box::new(move |say| {
         let child = Arc::new(start(&[])?);
         let mut s = Servant { view: Some(say), ..Default::default() };
@@ -78,10 +80,16 @@ pub fn starter() -> Starter {
         s.net.ask = Some(Box::new(|url| rustium_engine::ask(&format!("Open this file of yours, and those that it links to?\n\n{url}"))));
         let (from, to) = child.ways().map_err(|e| e.to_string())?;
         let s = Arc::new(s);
-        let (open, ended) = (s.clone(), s.clone());
+        let (open, ended, kept, profile) = (s.clone(), s.clone(), s.clone(), profile.clone());
+        let keep = move |site: &str| if let Some(p) = &profile {
+            // Nobody comes back to a page that has no address.
+            if site != "data:" {
+                kept.keep.open(&p.join("Sites").join(keep::short(site)));
+            }
+        };
         let end = move || if let Some(v) = &ended.view { v(None) };
         let gate = Gate::new(from, to, move |g, topic, body| s.handle(g, topic, body), end);
-        Ok(Side { gate, open: Box::new(move || open.net.files.store(true, Ordering::Relaxed)), kept: Box::new(child) })
+        Ok(Side { gate, open: Box::new(move || open.net.files.store(true, Ordering::Relaxed)), keep: Box::new(keep), kept: Box::new(child) })
     })
 }
 

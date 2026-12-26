@@ -16,6 +16,7 @@ pub use far::{At, Server};
 mod h2;
 mod hpack;
 mod hsts;
+mod keep;
 pub mod parts;
 mod pool;
 mod socket;
@@ -34,7 +35,7 @@ use rustium_url::Url;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Rustium/0.1";
@@ -313,6 +314,8 @@ pub struct Client {
     /// What the sites that ask who we are were told.
     logins: Mutex<Vec<(Origin, String, String)>>,
     hsts: Mutex<Hsts>,
+    /// Where cookies are saved.
+    saved: OnceLock<std::path::PathBuf>,
     /// Who loads for us, if we cannot do it.
     far: Option<Arc<rustium_gate::Gate>>,
 }
@@ -387,7 +390,7 @@ impl Client {
             .with_root_certificates(roots)
             .with_no_client_auth();
         tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-        Client { pool: Pool::new(tls), cookies: Mutex::default(), cache: Mutex::default(), logins: Mutex::default(), hsts: Mutex::default(), far: rustium_gate::gate().cloned() }
+        Client { pool: Pool::new(tls), cookies: Mutex::default(), cache: Mutex::default(), logins: Mutex::default(), hsts: Mutex::default(), saved: OnceLock::new(), far: rustium_gate::gate().cloned() }
     }
 
     /// What `document.cookie` shows for a page.

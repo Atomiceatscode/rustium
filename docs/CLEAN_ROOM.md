@@ -22,7 +22,10 @@ Third-party crates are used for plumbing that is not the point of the project:
 | --- | --- |
 | TLS and cryptography | `rustls`, `aws-lc-rs`, `webpki-roots` |
 | Compression | `flate2`, `brotli` |
-| Image decoding | `image` |
+| Image decoding | `image`, `jxl-oxide` |
+| Audio and video codecs that Windows lacks | `openh264`, `rav1d`, `rav1e`, `opus-pure`, `vp8-encoder` |
+| Packets of WebRTC | `dimpl`, `sctp-proto` |
+| Graphics card, shader translation of WebGPU | `wgpu-core`, `naga` |
 | Fonts and shaping | `fontdb`, `rustybuzz`, which brings `ttf-parser` |
 | Text tables | `idna`, `encoding_rs`, `unicode-linebreak`, `unicode-ident`, `unicode-normalization`, `unicode-segmentation`, `regex-syntax` (character tables only) |
 | Time zones | `chrono`, `chrono-tz`, `iana-time-zone` |

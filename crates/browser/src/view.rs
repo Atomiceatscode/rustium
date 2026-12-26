@@ -293,7 +293,10 @@ impl Pages {
                 self.room = r;
                 self.dirty = true;
             }
-            Order::Site(s) => self.site = s,
+            Order::Site(s) => {
+                self.site = s;
+                rustium_engine::wake(&self.env.fetcher);
+            }
             Order::Load(t) => self.load(t),
             Order::Commit(t, r) => {
                 let (load, tab) = (LoadId(t.load), t.tab);

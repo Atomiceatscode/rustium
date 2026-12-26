@@ -67,7 +67,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         }),
         M::Fn("cacheRemove", 4, |vm, _, args| {
             let (id, q) = (id(vm, args)?, query(vm, args)?);
-            Ok(Value::Bool(q.is_some_and(|q| caches::remove(id, &q))))
+            Ok(Value::Bool(q.is_some_and(|q| caches::remove(id, q))))
         }),
     ];
     define(vm, o, "", NATIVES, None);

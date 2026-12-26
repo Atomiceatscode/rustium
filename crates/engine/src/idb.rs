@@ -1,5 +1,6 @@
 //! The databases of IndexedDB. Pages and workers of an origin share them, so
-//! they are kept in one place for the whole program, for as long as it runs.
+//! they are kept in one place for the whole program, and in logs for the next
+//! time (`saved.rs`).
 //!
 //! What names, key paths and values mean is up to the boot code. Here a key
 //! is a string of bytes that sorts like the key does, none of which is the
@@ -9,6 +10,9 @@
 
 use crate::fetcher::{Kind, Payload};
 use crate::post::{Address, Item};
+use crate::saved::{is_kept, Log};
+use rustium_gate::{choices, pack, packs};
+use rustium_gate::keep;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -23,6 +27,8 @@ struct Shared {
     /// The database that a connection, transaction or request belongs to.
     homes: HashMap<u64, Name>,
     last: u64,
+    /// The origins whose databases from earlier are there.
+    awake: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -37,6 +43,24 @@ struct Db {
     requests: VecDeque<Request>,
     /// Live transactions, in the order in which they were made.
     transactions: Vec<Transaction>,
+    log: Option<Log>,
+}
+
+/// What the log of a database consists of. Each of its parts is a list of
+/// these that has to be done as a whole.
+enum Change {
+    /// The version, the schema, and for each store its number, the next number
+    /// of its key generator, and its indexes. All records are gone.
+    Shape(f64, Arc<Vec<Item>>, Vec<(u32, f64, Vec<(u32, bool)>)>),
+    Put(u32, Key, Arc<Record>),
+    Remove(u32, Key),
+    Next(u32, f64),
+}
+choices!(Change { Shape(v, i, s), Put(s, k, r), Remove(s, k), Next(s, n) });
+packs!(Record { value, entries });
+fn log_name(origin: &str, name: &Key) -> String {
+    let hex: String = name.iter().map(|b| format!("{b:02x}")).collect();
+    format!("idb\t{origin}\t{hex}")
 }
 
 #[derive(Clone, Default)]
@@ -124,6 +148,23 @@ impl Shared {
         self.last += 1;
         self.last
     }
+    /// Finds the databases that an origin has stored earlier.
+    fn wake(&mut self, origin: &str) {
+        if !self.awake.insert(origin.to_string()) || !is_kept(origin) {
+            return;
+        }
+        for full in keep::list(&format!("idb\t{origin}\t")) {
+            let hex = full.rsplit('\t').next().unwrap_or("");
+            let name: Key = (0..hex.len() / 2).filter_map(|i| u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()).collect();
+            let Some((log, all)) = Log::open::<Vec<Change>>(full.clone()) else { return };
+            let mut db = Db::default();
+            all.into_iter().flatten().for_each(|c| db.apply(c));
+            if db.version > 0.0 {
+                db.log = Some(log);
+                self.dbs.insert((origin.to_string(), name), db);
+            }
+        }
+    }
     fn db_of(&mut self, id: u64) -> Option<&mut Db> {
         self.dbs.get_mut(self.homes.get(&id)?)
     }
@@ -176,6 +217,9 @@ impl Shared {
                 news.push((r.owner.clone(), vec![word("deleted"), id(r.id), num(db.version)]));
                 (db.version, db.schema) = (0.0, Arc::default());
                 db.stores.clear();
+                if let Some(l) = db.log.take() {
+                    l.remove();
+                }
                 continue;
             }
             let (connection, transaction) = (new, new + 1);
@@ -209,6 +253,61 @@ impl Shared {
 }
 
 impl Db {
+    fn apply(&mut self, c: Change) {
+        match c {
+            Change::Shape(version, schema, stores) => {
+                let index = |(i, unique)| (i, Index { unique, entries: BTreeSet::new() });
+                let store = |(n, next, indexes): (u32, f64, Vec<(u32, bool)>)| (n, Store { next, records: BTreeMap::new(), indexes: indexes.into_iter().map(index).collect() });
+                (self.version, self.schema, self.stores) = (version, schema, stores.into_iter().map(store).collect());
+            }
+            Change::Put(s, k, r) => drop(self.stores.get_mut(&s).map(|s| s.set(&k, Some(r)))),
+            Change::Remove(s, k) => drop(self.stores.get_mut(&s).map(|s| s.set(&k, None))),
+            Change::Next(s, n) => {
+                if let Some(s) = self.stores.get_mut(&s) {
+                    s.next = n;
+                }
+            }
+        }
+    }
+    /// All that there is, as parts for a log.
+    fn whole(&self) -> Vec<Vec<u8>> {
+        let store = |(n, s): (&u32, &Store)| (*n, s.next, s.indexes.iter().map(|(i, x)| (*i, x.unique)).collect());
+        let shape = Change::Shape(self.version, self.schema.clone(), self.stores.iter().map(store).collect());
+        let mut all = vec![pack(&vec![shape])];
+        for (n, s) in &self.stores {
+            all.extend(s.records.iter().map(|(k, r)| pack(&vec![Change::Put(*n, k.clone(), r.clone())])));
+        }
+        all
+    }
+    /// Writes down what a transaction has changed.
+    fn note(&mut self, t: &Transaction, name: &Name) {
+        if !is_kept(&name.0) {
+            return;
+        }
+        let mut log = self.log.take();
+        if t.before.is_some() {
+            log = Log::new(log_name(&name.0, &name.1));
+            if let Some(l) = &mut log {
+                l.renew(self.whole());
+            }
+        } else if let Some(l) = log.as_mut().filter(|_| !t.undo.is_empty()) {
+            let mut seen = HashSet::new();
+            let mut all = Vec::new();
+            for u in &t.undo {
+                match u {
+                    Undo::Record(s, k, _) if seen.insert((*s, Some(k))) => {
+                        let now = self.stores.get(s).and_then(|x| x.records.get(k));
+                        all.push(now.map_or_else(|| Change::Remove(*s, k.clone()), |r| Change::Put(*s, k.clone(), r.clone())));
+                    }
+                    Undo::Next(s, _) if seen.insert((*s, None)) => all.extend(self.stores.get(s).map(|x| Change::Next(*s, x.next))),
+                    _ => {}
+                }
+            }
+            l.add(&all, || self.whole());
+        }
+        self.log = log;
+    }
+
     /// Starts the transactions that nothing stands in the way of any more.
     fn schedule(&mut self, news: &mut News) {
         for i in 0..self.transactions.len() {
@@ -232,11 +331,11 @@ impl Db {
     }
 
     /// Ends a transaction and takes back what it did if it was not good.
-    fn end(&mut self, tx: u64, good: bool) {
+    fn end(&mut self, tx: u64, good: bool, name: &Name) {
         let Some(i) = self.transactions.iter().position(|t| t.id == tx) else { return };
         let t = self.transactions.remove(i);
         if good {
-            return;
+            return self.note(&t, name);
         }
         if let Some(b) = t.before {
             (self.version, self.schema, self.stores) = *b;
@@ -429,6 +528,7 @@ impl Client {
     pub fn open(&mut self, owner: Address, origin: String, name: Key, version: Option<f64>, delete: bool) -> u64 {
         let client = self.id();
         let mut s = shared();
+        s.wake(&origin);
         let id = s.fresh();
         let name = (origin, name);
         s.homes.insert(id, name.clone());
@@ -474,7 +574,7 @@ impl Drop for Client {
             if !any {
                 continue;
             }
-            mine.into_iter().for_each(|t| db.end(t, false));
+            mine.into_iter().for_each(|t| db.end(t, false, &n));
             db.connections.iter_mut().filter(|c| c.client == me).for_each(|c| c.closing = true);
             db.requests.retain(|r| r.client != me);
             db.sweep();
@@ -527,12 +627,14 @@ pub(crate) fn close(connection: u64) {
     });
 }
 pub(crate) fn end(tx: u64, good: bool) {
-    change(tx, |db| db.end(tx, good));
+    let Some(name) = shared().homes.get(&tx).cloned() else { return };
+    change(tx, |db| db.end(tx, good, &name));
     shared().homes.remove(&tx);
 }
 /// Names and versions of the databases of an origin.
 pub(crate) fn list(origin: &str) -> Vec<(Key, f64)> {
-    let s = shared();
+    let mut s = shared();
+    s.wake(origin);
     let mut l: Vec<(Key, f64)> = s
         .dbs
         .iter()
@@ -651,6 +753,25 @@ pub(crate) fn next_key(tx: u64, store: u32, new: Option<f64>) -> f64 {
     .unwrap_or(1.0)
 }
 
+/// About how many bytes the databases of an origin take.
+pub(crate) fn used(origin: &str) -> usize {
+    fn item(i: &Item) -> usize {
+        match i {
+            Item::Latin(s) => s.len() + 4,
+            Item::Text(s) => s.len() * 2 + 4,
+            Item::Bytes(b) => b.len() + 4,
+            _ => 8,
+        }
+    }
+    let mut s = shared();
+    s.wake(origin);
+    let own = s.dbs.iter().filter(|(n, d)| n.0 == origin && d.version > 0.0);
+    own.map(|(_, d)| {
+        let records = d.stores.values().flat_map(|s| s.records.values());
+        1024 + records.map(|r| 32 + r.value.iter().map(item).sum::<usize>()).sum::<usize>()
+    }).sum()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -760,22 +881,4 @@ mod tests {
         assert_eq!(run(true, true, Some((vec![2], vec![3], false))), [1]);
         end(t, true);
     }
-}
-
-/// About how many bytes the databases of an origin take.
-pub(crate) fn used(origin: &str) -> usize {
-    fn item(i: &Item) -> usize {
-        match i {
-            Item::Latin(s) => s.len() + 4,
-            Item::Text(s) => s.len() * 2 + 4,
-            Item::Bytes(b) => b.len() + 4,
-            _ => 8,
-        }
-    }
-    let s = shared();
-    let own = s.dbs.iter().filter(|(n, d)| n.0 == origin && d.version > 0.0);
-    own.map(|(_, d)| {
-        let records = d.stores.values().flat_map(|s| s.records.values());
-        1024 + records.map(|r| 32 + r.value.iter().map(item).sum::<usize>()).sum::<usize>()
-    }).sum()
 }

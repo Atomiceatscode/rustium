@@ -1,9 +1,11 @@
 //! Files that pages can work with: private ones of an origin or one of its
-//! buckets, which live in memory, and real ones that the user has picked. All
-//! pages and workers share them, so they are kept in one place.
+//! buckets, which live in memory and in logs for the next time (`saved.rs`),
+//! and real ones that the user has picked. All pages and workers share them, so
+//! they are kept in one place.
 
 use crate::fetcher::LoadId;
-use rustium_gate::disk;
+use crate::saved::{is_kept, Log};
+use rustium_gate::{choices, disk, keep, pack, packs};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -27,7 +29,19 @@ struct Root {
     key: String,
     place: Place,
     quota: Option<usize>,
+    log: Option<Log>,
 }
+/// Changes of private files as they are stored.
+enum Change {
+    Dir(Path),
+    /// The bytes of a new or changed file, and when that was.
+    File(Path, Arc<Vec<u8>>, f64),
+    Part(Path, usize, Vec<u8>, f64),
+    Cut(Path, usize, f64),
+    Remove(Path),
+    Rename(Path, Path),
+}
+choices!(Change { Dir(p), File(p, b, t), Part(p, a, b, t), Cut(p, n, t), Remove(p), Rename(p, q) });
 /// Somebody who uses a file so that others cannot do certain things to it.
 struct Lock {
     id: u32,
@@ -87,6 +101,58 @@ impl Node {
     fn find_mut(&mut self, path: &[String]) -> Option<&mut Node> {
         path.iter().try_fold(self, |n, p| if let Node::Dir(d) = n { d.get_mut(p) } else { None })
     }
+    fn apply(&mut self, c: Change) -> Option<()> {
+        match c {
+            Change::Dir(p) => self.insert(&p, Node::Dir(BTreeMap::new()))?,
+            Change::File(p, bytes, time) => self.insert(&p, Node::File { bytes, time })?,
+            Change::Part(p, at, new, now) => {
+                let Node::File { bytes, time } = self.find_mut(&p)? else { return None };
+                let b = Arc::make_mut(bytes);
+                b.resize(b.len().max(at + new.len()), 0);
+                b[at..at + new.len()].copy_from_slice(&new);
+                *time = now;
+            }
+            Change::Cut(p, n, now) => {
+                let Node::File { bytes, time } = self.find_mut(&p)? else { return None };
+                Arc::make_mut(bytes).resize(n, 0);
+                *time = now;
+            }
+            Change::Remove(p) => drop(self.take(&p)?),
+            Change::Rename(p, q) => {
+                let n = self.take(&p)?;
+                self.insert(&q, n)?;
+            }
+        }
+        Some(())
+    }
+    fn insert(&mut self, path: &[String], new: Node) -> Option<()> {
+        let (name, up) = path.split_last()?;
+        let Node::Dir(d) = self.find_mut(up)? else { return None };
+        d.insert(name.clone(), new);
+        Some(())
+    }
+    /// Takes something out. The first directory leaves an empty one.
+    fn take(&mut self, path: &[String]) -> Option<Node> {
+        let Some((name, up)) = path.split_last() else { return Some(std::mem::replace(self, Node::Dir(BTreeMap::new()))) };
+        let Node::Dir(d) = self.find_mut(up)? else { return None };
+        d.remove(name)
+    }
+    /// All that is below, as parts for a log.
+    fn whole(&self, at: &mut Path, out: &mut Vec<Vec<u8>>) {
+        match self {
+            Node::File { bytes, time } => out.push(pack(&Change::File(at.clone(), bytes.clone(), *time))),
+            Node::Dir(d) => {
+                if !at.is_empty() {
+                    out.push(pack(&Change::Dir(at.clone())));
+                }
+                for (k, n) in d {
+                    at.push(k.clone());
+                    n.whole(at, out);
+                    at.pop();
+                }
+            }
+        }
+    }
     fn size(&self) -> usize {
         match self {
             Node::File { bytes, .. } => bytes.len(),
@@ -103,6 +169,18 @@ fn parent(path: &[String]) -> Result<(&[String], &String), Wrong> {
 }
 fn is_shared(mode: &str) -> bool {
     matches!(mode, "siloed" | "read-only" | "readwrite-unsafe")
+}
+
+impl Root {
+    /// Writes a change down that was made already.
+    fn note(&mut self, c: impl FnOnce() -> Change) {
+        let (Some(l), Place::Own(n)) = (&mut self.log, &self.place) else { return };
+        l.add(&c(), || {
+            let mut all = Vec::new();
+            n.whole(&mut Vec::new(), &mut all);
+            all
+        });
+    }
 }
 
 impl All {
@@ -191,13 +269,20 @@ pub(crate) fn root_of(key: &str) -> u32 {
     if let Some(i) = a.roots.iter().position(|r| r.key == key) {
         return i as u32;
     }
-    a.roots.push(Root { key: key.into(), place: Place::Own(Node::Dir(BTreeMap::new())), quota });
+    let mut n = Node::Dir(BTreeMap::new());
+    let log = Log::open::<Change>(format!("files\t{key}")).map(|(l, all)| {
+        for c in all {
+            let _ = n.apply(c);
+        }
+        l
+    });
+    a.roots.push(Root { key: key.into(), place: Place::Own(n), quota, log });
     a.roots.len() as u32 - 1
 }
 /// Lets pages use something of the computer.
 pub(crate) fn adopt(path: PathBuf, write: bool) -> u32 {
     let mut a = all();
-    a.roots.push(Root { key: String::new(), place: Place::Real(path, write), quota: None });
+    a.roots.push(Root { key: String::new(), place: Place::Real(path, write), quota: None, log: None });
     a.roots.len() as u32 - 1
 }
 pub(crate) fn is_real(root: u32) -> bool {
@@ -238,7 +323,9 @@ pub(crate) fn open(root: u32, path: &[String], dir: bool, make: bool) -> Result<
     match &mut a.root(root)?.place {
         Place::Own(n) => {
             let Some(Node::Dir(d)) = n.find_mut(up) else { return Err("NotFoundError") };
-            d.insert(name.clone(), if dir { Node::Dir(BTreeMap::new()) } else { Node::File { bytes: Arc::default(), time: now() } });
+            let time = now();
+            d.insert(name.clone(), if dir { Node::Dir(BTreeMap::new()) } else { Node::File { bytes: Arc::default(), time } });
+            a.root(root)?.note(|| if dir { Change::Dir(path.to_vec()) } else { Change::File(path.to_vec(), Arc::default(), time) });
         }
         Place::Real(b, w) => {
             if !*w {
@@ -289,6 +376,8 @@ pub(crate) fn write(root: u32, path: &[String], new: Vec<u8>) -> Result<(), Wron
                 return Err("QuotaExceededError");
             }
             (*bytes, *time) = (Arc::new(new), now());
+            let (b, t) = (bytes.clone(), *time);
+            a.root(root)?.note(|| Change::File(path.to_vec(), b, t));
         }
         Place::Real(b, w) => {
             if !*w {
@@ -311,6 +400,7 @@ pub(crate) fn remove(root: u32, path: &[String], deep: bool) -> Result<(), Wrong
             // The first directory is only emptied.
             let Ok((up, name)) = parent(path) else {
                 *n = Node::Dir(BTreeMap::new());
+                a.root(root)?.note(|| Change::Remove(Vec::new()));
                 return Ok(());
             };
             let Some(Node::Dir(d)) = n.find_mut(up) else { return Err("NotFoundError") };
@@ -318,6 +408,7 @@ pub(crate) fn remove(root: u32, path: &[String], deep: bool) -> Result<(), Wrong
                 return Err("InvalidModificationError");
             }
             d.remove(name);
+            a.root(root)?.note(|| Change::Remove(path.to_vec()));
         }
         Place::Real(b, w) => {
             if !*w {
@@ -368,6 +459,17 @@ pub(crate) fn rename(from: (u32, &[String]), to: (u32, &[String])) -> Result<(),
             let Place::Own(n) = &mut a.root(to.0)?.place else { return Err("NotFoundError") };
             let Some(Node::Dir(d)) = n.find_mut(up) else { return Err("NotFoundError") };
             d.insert(name.clone(), moved);
+            if from.0 == to.0 {
+                a.root(from.0)?.note(|| Change::Rename(from.1.to_vec(), to.1.to_vec()));
+            } else {
+                a.root(from.0)?.note(|| Change::Remove(from.1.to_vec()));
+                let r = a.root(to.0)?;
+                if let (Some(l), Place::Own(n)) = (&mut r.log, &r.place) {
+                    let mut all = Vec::new();
+                    n.whole(&mut Vec::new(), &mut all);
+                    l.renew(all);
+                }
+            }
         }
         (Some(_), Some(_)) => return Err("NotAllowedError"),
         _ => return Err("InvalidModificationError"),
@@ -402,7 +504,7 @@ pub(crate) fn news(owner: LoadId, id: u32) -> Vec<Record> {
 }
 
 /// Works on the bytes of a private file at once.
-fn at_once<R>(root: u32, path: &[String], grown: impl FnOnce(usize) -> usize, f: impl FnOnce(&mut Vec<u8>) -> R) -> Result<R, Wrong> {
+fn at_once(root: u32, path: &[String], grown: impl FnOnce(usize) -> usize, f: impl FnOnce(&mut Vec<u8>), note: impl FnOnce(Path, f64) -> Change) -> Result<(), Wrong> {
     let mut a = all();
     let old = match &a.root(root)?.place {
         Place::Own(n) => match n.find(path) {
@@ -418,9 +520,11 @@ fn at_once<R>(root: u32, path: &[String], grown: impl FnOnce(usize) -> usize, f:
     let Place::Own(n) = &mut a.root(root)?.place else { return Err("NotFoundError") };
     let Some(Node::File { bytes, time }) = n.find_mut(path) else { return Err("NotFoundError") };
     *time = now();
-    let r = f(Arc::make_mut(bytes));
+    f(Arc::make_mut(bytes));
+    let t = *time;
+    a.root(root)?.note(|| note(path.to_vec(), t));
     a.say(root, path, "modified");
-    Ok(r)
+    Ok(())
 }
 pub(crate) fn write_at(root: u32, path: &[String], at: usize, new: &[u8]) -> Result<(), Wrong> {
     at_once(root, path, |old| old.max(at + new.len()), |b| {
@@ -428,10 +532,10 @@ pub(crate) fn write_at(root: u32, path: &[String], at: usize, new: &[u8]) -> Res
             b.resize(at + new.len(), 0);
         }
         b[at..at + new.len()].copy_from_slice(new);
-    })
+    }, |p, t| Change::Part(p, at, new.to_vec(), t))
 }
 pub(crate) fn cut(root: u32, path: &[String], size: usize) -> Result<(), Wrong> {
-    at_once(root, path, |_| size, |b| b.resize(size, 0))
+    at_once(root, path, |_| size, |b| b.resize(size, 0), |p, t| Change::Cut(p, size, t))
 }
 
 // ---- buckets ---------------------------------------------------------------
@@ -444,22 +548,36 @@ pub(crate) struct Bucket {
     pub persisted: bool,
     pub expires: Option<f64>,
 }
+packs!(Bucket { id, quota, persisted, expires });
 static BUCKETS: LazyLock<Mutex<(HashMap<String, BTreeMap<String, Bucket>>, u32)>> = LazyLock::new(Default::default);
 
 /// Works on the buckets of an origin, without those whose time is up.
 fn with_buckets<R>(origin: &str, f: impl FnOnce(&mut BTreeMap<String, Bucket>, &mut u32) -> R) -> R {
     let mut b = BUCKETS.lock().unwrap_or_else(|e| e.into_inner());
     let (map, last) = &mut *b;
-    let l = map.entry(origin.to_string()).or_default();
+    let before = map.get(origin).map(pack_buckets);
+    let l = map.entry(origin.to_string()).or_insert_with(|| {
+        let all = is_kept(origin).then(|| keep::read(&format!("buckets\t{origin}"))).flatten();
+        let (n, all) = all.and_then(|l| rustium_gate::unpack::<(u32, Vec<(String, Bucket)>)>(l.first()?)).unwrap_or_default();
+        *last = n.max(*last);
+        all.into_iter().collect()
+    });
     let time = now();
     let old: Vec<String> = l.iter().filter(|b| b.1.expires.is_some_and(|e| e <= time)).map(|b| b.0.clone()).collect();
     let old: Vec<u32> = old.iter().filter_map(|n| l.remove(n)).map(|b| b.id).collect();
     let r = f(l, last);
+    if is_kept(origin) && before.unwrap_or_default() != pack_buckets(l) && (*last > 0 || !l.is_empty()) {
+        let all: Vec<(String, Bucket)> = l.iter().map(|(n, b)| (n.clone(), b.clone())).collect();
+        keep::write(&format!("buckets\t{origin}"), vec![pack(&(*last, all))], true);
+    }
     drop(b);
     for id in old {
         clear(&bucket_key(origin, id));
     }
     r
+}
+fn pack_buckets(l: &BTreeMap<String, Bucket>) -> Vec<u8> {
+    pack(&l.iter().map(|(n, b)| (n.clone(), b.clone())).collect::<Vec<_>>())
 }
 /// The name of the storage of a bucket; 0 is the usual one.
 pub(crate) fn bucket_key(origin: &str, id: u32) -> String {
@@ -479,6 +597,11 @@ fn clear(key: &str) {
     if let Some(r) = all().roots.iter_mut().find(|r| r.key == key) {
         r.place = Place::Own(Node::Dir(BTreeMap::new()));
         r.key.push_str(" gone");
+        r.log = None;
+    }
+    if keep::is_on() {
+        keep::remove(&format!("files\t{key}"));
+        keep::list(&format!("idb\t{key}\t")).iter().for_each(|n| keep::remove(n));
     }
 }
 pub(crate) fn open_bucket(origin: &str, name: &str, new: Bucket) -> Bucket {
@@ -507,6 +630,9 @@ pub(crate) fn bucket(origin: &str, id: u32, change: impl FnOnce(&mut Bucket)) ->
 }
 /// How many bytes the private files of a storage take.
 pub(crate) fn used(key: &str) -> usize {
+    if keep::is_on() {
+        root_of(key);
+    }
     all().roots.iter().find(|r| r.key == key).map_or(0, |r| if let Place::Own(n) = &r.place { n.size() } else { 0 })
 }
 

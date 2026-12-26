@@ -87,6 +87,8 @@ pub struct Side {
     pub gate: Arc<Gate>,
     /// Lets it read files.
     pub open: Box<dyn Fn() + Send>,
+    /// Lets it find what its site has stored.
+    pub keep: Box<dyn Fn(&str) + Send>,
     /// It ends when this is dropped.
     #[allow(dead_code)]
     pub kept: Box<dyn Any + Send>,
@@ -385,6 +387,7 @@ impl App {
             if name == "file:" {
                 (h.side.open)();
             }
+            (h.side.keep)(&name);
             h.site = name.clone();
             h.send(Order::Site(name));
         }

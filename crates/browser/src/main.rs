@@ -7,6 +7,7 @@
 mod dialogs;
 mod downloads;
 mod headless;
+mod profile;
 #[cfg(windows)]
 mod shut_in;
 mod ui;
@@ -60,6 +61,8 @@ Options:
   --until-console=TEXT          Stop once the page logs a message starting so
   --reftest                     Wait while the root element has the class reftest-wait
   --full-page                   Make the screenshot as tall as the page
+  --user-data-dir=PATH          Where to keep cookies and what sites store
+  --incognito                   Keep nothing
   --no-sandbox                  Run pages in this process, which can do everything
   --version                     Print the version
   --help                        Print this text
@@ -87,6 +90,8 @@ pub struct Options {
     pub fake_consent: bool,
     /// Pages run in this process, which can do everything.
     pub open: bool,
+    pub incognito: bool,
+    pub profile: Option<std::path::PathBuf>,
     pub urls: Vec<Url>,
 }
 
@@ -116,6 +121,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
         fake_devices: false,
         fake_consent: false,
         open: false,
+        incognito: false,
+        profile: None,
         urls: Vec::new(),
     };
     for a in args {
@@ -154,6 +161,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
             "use-fake-device-for-media-stream" => o.fake_devices = true,
             "use-fake-ui-for-media-stream" => o.fake_consent = true,
             "host-resolver-rules" => rustium_net::map_hosts(value.ok_or_else(bad)?),
+            "incognito" => o.incognito = true,
+            "user-data-dir" => o.profile = Some(std::path::absolute(value.ok_or_else(bad)?).map_err(|_| bad())?),
             "no-sandbox" => o.open = true,
             #[cfg(windows)]
             shut_in::FLAG => o.open = shut_in::enter(value.unwrap_or("")),
@@ -218,8 +227,16 @@ fn main() -> ExitCode {
                 Err(e) => eprintln!("rustium: pages run without a sandbox: {e}"),
             }
         } else {
-            let (o, s) = (options.clone(), shut_in::starter());
-            return done(window::run(&options, move |bell| ui::start(o, bell, s, false)));
+            // Pages have cookies and connections in common.
+            let client = Arc::new(rustium_net::Client::new());
+            let profile = profile::open(&options);
+            if let Some(p) = &profile {
+                client.keep_in(&p.dir.join("Cookies"));
+            }
+            let (o, s) = (options.clone(), shut_in::starter(client.clone(), profile.as_ref().map(|p| p.dir.clone())));
+            let r = window::run(&options, move |bell| ui::start(o, bell, s, false));
+            client.save();
+            return done(r);
         }
     }
     rustium_engine::pretend(options.fake_devices, options.fake_consent);
@@ -265,7 +282,7 @@ fn windowed(options: Options) -> Result<(), String> {
             let _ = t.join();
             end(None);
         });
-        Ok(ui::Side { gate: near, open: Box::new(|| {}), kept: Box::new(()) })
+        Ok(ui::Side { gate: near, open: Box::new(|| {}), keep: Box::new(|_| {}), kept: Box::new(()) })
     });
     window::run(&options, move |bell| ui::start(first, bell, starter, true))
 }

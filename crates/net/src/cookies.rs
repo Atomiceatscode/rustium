@@ -1,6 +1,8 @@
-//! An in-memory cookie jar (RFC 6265bis). Cookies last until the program exits.
+//! The cookie jar (RFC 6265bis). Those cookies that say how long they last can
+//! be saved, see `keep.rs`.
 //! There is no public suffix list, only the most common ones are known.
 
+use rustium_gate::Pack;
 use rustium_url::{Host, Url};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -51,7 +53,11 @@ pub struct Jar {
     cookies: Vec<Cookie>,
     pub watchers: Vec<(Url, Watcher)>,
     clock: u64,
+    /// Whether there is something new to save.
+    pub changed: bool,
 }
+rustium_gate::names!(SameSite { None, Lax, Strict, Unset });
+rustium_gate::packs!(Cookie { name, value, domain, host_only, path, secure, hidden, same_site, expires, made, used });
 
 const MAX_COOKIES: usize = 3000;
 const MAX_PER_DOMAIN: usize = 180;
@@ -146,8 +152,28 @@ fn is_safe(url: &Url) -> bool {
 const SPACE: [char; 2] = [' ', '\t'];
 
 impl Jar {
+    /// The cookies that outlast the program.
+    pub fn save(&mut self) -> Vec<u8> {
+        self.changed = false;
+        let now = SystemTime::now();
+        let mut out = Vec::new();
+        for c in self.cookies.iter().filter(|c| c.expires.is_some_and(|e| e > now)) {
+            rustium_gate::pack(c).put(&mut out);
+        }
+        out
+    }
+    pub fn load(&mut self, mut from: &[u8]) {
+        let now = SystemTime::now();
+        while let Some(c) = <Vec<u8> as Pack>::get(&mut from) {
+            if let Some(c) = rustium_gate::unpack::<Cookie>(&c).filter(|c| c.expires.is_some_and(|e| e > now)) {
+                self.clock = self.clock.max(c.used + 1);
+                self.cookies.push(c);
+            }
+        }
+    }
     /// Takes one `Set-Cookie` header, or what a script gives.
     pub fn clear(&mut self) {
+        self.changed = true;
         self.cookies.clear();
     }
     /// Whether it was taken.
@@ -275,6 +301,7 @@ impl Jar {
                 !(near && path_matches(&u.pathname(), &c.path) && (!c.secure || is_safe(u))) || w(&news.0, news.1.as_deref())
             });
         }
+        self.changed |= changes;
         match place {
             Some(i) if gone => {
                 self.cookies.remove(i);
@@ -416,6 +443,20 @@ mod tests {
     }
     fn sent(j: &mut Jar, u: &str) -> String {
         j.header(&url(u), From::SameSite).unwrap_or_default()
+    }
+
+    #[test]
+    fn some_cookies_are_saved() {
+        let mut j = jar("https://a.com/", &["a=1; Max-Age=100; HttpOnly; SameSite=Strict", "b=2", "c=3; Max-Age=100", "c=; Max-Age=0"]);
+        assert!(j.changed);
+        let b = j.save();
+        assert!(!j.changed);
+        let mut k = Jar::default();
+        k.load(&b[..b.len() - 1]);
+        assert!(k.cookies.is_empty());
+        k.load(&b);
+        assert_eq!(sent(&mut k, "https://a.com/"), "a=1");
+        assert!(k.cookies[0].hidden && k.cookies[0].same_site == SameSite::Strict);
     }
 
     #[test]

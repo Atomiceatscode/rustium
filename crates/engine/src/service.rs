@@ -1,7 +1,7 @@
 //! Service workers (W3C Service Workers): scripts that stand between pages and
 //! the network. Pages, workers and the threads that load things all have to do
 //! with them, so what is registered is kept in one place for the whole
-//! program, for as long as it runs. The boot code has the objects that scripts
+//! program, and in logs for the next time (`saved.rs`). The boot code has the objects that scripts
 //! see (`6-service.js`), which hear of every change by lists of values that
 //! start with what they are about.
 
@@ -9,6 +9,9 @@ use crate::core::{Core, Shared};
 use crate::fetcher::{Fetcher, Job, Kind, LoadId, Payload, Reply};
 use crate::js::{self, checkpoint, core, js};
 use crate::policy::Rules;
+use crate::saved::Log;
+use rustium_gate::{keep, packs};
+use rustium_net::At;
 use crate::post::{Address, Item};
 use crate::worker::{self, Side};
 use crate::script;
@@ -231,7 +234,88 @@ fn is_fit(url: &Url) -> bool {
     matches!(url.scheme.as_str(), "http" | "https") && rustium_net::is_trustworthy(url)
 }
 
+/// A registration as it is stored, with its active worker.
+struct Kept {
+    scope: String,
+    via_cache: String,
+    preload: bool,
+    preload_header: String,
+    notes: Vec<(String, String)>,
+    url: At,
+    referrer: At,
+    module: bool,
+    fetches: bool,
+    scripts: Vec<(String, Response)>,
+}
+packs!(Kept { scope, via_cache, preload, preload_header, notes, url, referrer, module, fetches, scripts });
+
+/// Finds the registrations that were stored earlier, for all origins that this
+/// process can have.
+pub fn wake(fetcher: &Fetcher) {
+    let mut s = state();
+    for name in if keep::is_on() { keep::list("service\t") } else { Vec::new() } {
+        let Some(origin) = name.split('\t').nth(1).map(str::to_string) else { continue };
+        let Some((_, all)) = Log::open::<Kept>(name) else { return };
+        for k in all {
+            ANY.store(true, Ordering::Relaxed);
+            let (id, worker) = (s.fresh(), s.fresh());
+            let scripts = Scripts { all: Mutex::new(k.scripts.into_iter().collect()), frozen: AtomicBool::new(true) };
+            s.workers.insert(worker, Worker {
+                registration: id,
+                origin: origin.clone(),
+                url: k.url.0,
+                module: k.module,
+                phase: Phase::Activated,
+                scripts: Arc::new(scripts),
+                fetcher: fetcher.clone(),
+                referrer: k.referrer.0,
+                owner: Address { deliver: fetcher.deliver(), load: LoadId(0) },
+                fetches: k.fetches,
+                skips: false,
+                run: None,
+                held: Vec::new(),
+            });
+            s.registrations.push(Registration {
+                id,
+                origin: origin.clone(),
+                scope: k.scope,
+                via_cache: k.via_cache,
+                installing: None,
+                waiting: None,
+                active: Some(worker),
+                gone: false,
+                preload: k.preload,
+                preload_header: k.preload_header,
+                checking: false,
+                notes: k.notes.into_iter().collect(),
+                cookies: None,
+            });
+        }
+    }
+}
+
 impl State {
+    /// Stores the registrations of an origin, in place of what is there.
+    fn save(&self, origin: &str) {
+        let Some(mut l) = Log::new(format!("service\t{origin}")) else { return };
+        let kept = |r: &Registration| {
+            let w = self.workers.get(&r.active?).filter(|w| w.phase == Phase::Activated)?;
+            Some(rustium_gate::pack(&Kept {
+                scope: r.scope.clone(),
+                via_cache: r.via_cache.clone(),
+                preload: r.preload,
+                preload_header: r.preload_header.clone(),
+                notes: r.notes.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                url: At(w.url.clone()),
+                referrer: At(w.referrer.clone()),
+                module: w.module,
+                fetches: w.fetches,
+                scripts: w.scripts.list().iter().map(|(u, r)| (u.clone(), r.clone())).collect(),
+            }))
+        };
+        let all: Vec<Vec<u8>> = self.registrations.iter().filter(|r| !r.gone && r.origin == origin).filter_map(kept).collect();
+        if all.is_empty() { l.remove() } else { l.renew(all) }
+    }
     fn fresh(&mut self) -> u64 {
         self.last += 1;
         self.last
@@ -364,9 +448,11 @@ impl State {
     }
     fn clear(&mut self, id: u64) -> Later {
         let Some(r) = self.registration(id) else { return Vec::new() };
+        let origin = r.origin.clone();
         let all = [r.installing.take(), r.waiting.take(), r.active.take()];
         self.tell_registration(id);
         self.registrations.retain(|r| r.id != id);
+        self.save(&origin);
         all.into_iter().flatten().flat_map(|w| self.retire(w)).collect()
     }
 
@@ -393,6 +479,9 @@ impl State {
             let mut later = Vec::new();
             if s.workers.get(&new).is_some_and(|w| w.phase == Phase::Activating) {
                 s.set_phase(new, Phase::Activated);
+                if let Some(o) = s.workers.get(&new).map(|w| w.origin.clone()) {
+                    s.save(&o);
+                }
                 let held = s.workers.get_mut(&new).map(|w| std::mem::take(&mut w.held)).unwrap_or_default();
                 for (make, a, d) in held {
                     later.extend(s.send_event(new, make, a, d));
@@ -630,6 +719,7 @@ fn update(id: u64, from: Source, via_cache: Option<String>, asked: Option<Asked>
             if let (Some(r), Some(v)) = (s.registration(id), via_cache) {
                 r.via_cache = v;
                 s.tell_registration(id);
+                s.save(&from.origin);
             }
             if let Some(a) = asked {
                 a.registration(&s, id);
@@ -774,6 +864,9 @@ pub(crate) fn unregister(id: u64, asked: Asked) {
             !std::mem::replace(&mut r.gone, true)
         });
         asked.done(vec![word("value"), Item::Bool(known)]);
+        if let Some(o) = s.registration(id).map(|r| r.origin.clone()) {
+            s.save(&o);
+        }
         let later = s.look(id);
         drop(s);
         finish(later);
@@ -815,6 +908,8 @@ pub(crate) fn preload(id: u64, change: Option<(Option<bool>, Option<String>)>, a
         }
         r.preload = on.unwrap_or(r.preload);
         r.preload_header = header.unwrap_or(std::mem::take(&mut r.preload_header));
+        let origin = r.origin.clone();
+        s.save(&origin);
         return asked.done(vec![word("value"), Item::Undefined]);
     }
     asked.done(vec![word("preload"), Item::Bool(r.preload), word(&r.preload_header)]);
@@ -1002,10 +1097,10 @@ pub(crate) fn post(worker: u64, from: Result<LoadId, u64>, message: Vec<Item>) {
 pub(crate) fn note(id: u64, name: &str, text: Option<String>) -> Option<String> {
     let mut s = state();
     let r = s.registration(id).filter(|r| !r.gone)?;
-    match text {
-        Some(t) => r.notes.insert(name.into(), t),
-        None => r.notes.get(name).cloned(),
-    }
+    let Some(t) = text else { return r.notes.get(name).cloned() };
+    let (old, origin) = (r.notes.insert(name.into(), t), r.origin.clone());
+    s.save(&origin);
+    old
 }
 /// Sends an event of some kind to the active worker of a registration.
 pub(crate) fn notify(id: u64, about: Vec<Item>) {

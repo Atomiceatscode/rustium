@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 
 /// When each promise ends, and whether it holds for subdomains.
 #[derive(Default)]
-pub struct Hsts(HashMap<String, (SystemTime, bool)>);
+pub struct Hsts(pub HashMap<String, (SystemTime, bool)>);
 
 const MAX_HOSTS: usize = 10_000;
 

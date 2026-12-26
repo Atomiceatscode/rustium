@@ -3,6 +3,7 @@
 //! the network, read files that the user has picked, and so on.
 
 pub mod disk;
+pub mod keep;
 mod pack;
 #[cfg(windows)]
 mod cell;

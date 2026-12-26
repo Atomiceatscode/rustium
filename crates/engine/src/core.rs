@@ -19,6 +19,7 @@ use rustium_url::Url;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::{Rc, Weak};
+use crate::saved::Log;
 
 /// What the pages of a browser have in common.
 pub struct Shared {
@@ -85,9 +86,32 @@ pub(crate) struct StorageChange {
 #[derive(Default)]
 pub(crate) struct Storage {
     pub items: Vec<(String, String)>,
+    log: Option<Log>,
 }
 
 impl Storage {
+    /// What an origin has stored earlier.
+    fn saved(origin: &str) -> Storage {
+        let mut s = Storage::default();
+        // A key without a value is gone, and so is everything without a key.
+        let Some((log, all)) = Log::open::<(Option<String>, Option<String>)>(format!("local\t{origin}")) else { return s };
+        for change in all {
+            match change {
+                (Some(k), Some(v)) => drop(s.set(k, v)),
+                (Some(k), None) => s.remove(&k),
+                _ => s.clear(),
+            }
+        }
+        s.log = Some(log);
+        s
+    }
+    fn note(&mut self, key: Option<&str>, value: Option<&str>) {
+        let all = &self.items;
+        let whole = || all.iter().map(|(k, v)| rustium_gate::pack(&(Some(k.clone()), Some(v.clone())))).collect();
+        if let Some(l) = &mut self.log {
+            l.add(&(key.map(str::to_string), value.map(str::to_string)), whole);
+        }
+    }
     pub fn get(&self, key: &str) -> Option<&str> {
         self.items.iter().find(|i| i.0 == key).map(|i| i.1.as_str())
     }
@@ -98,17 +122,31 @@ impl Storage {
         if used + key.len() + value.len() > QUOTA {
             return false;
         }
-        match self.items.iter_mut().find(|i| i.0 == key) {
-            Some(i) => i.1 = value,
+        let place = self.items.iter().position(|i| i.0 == key);
+        if place.is_some_and(|i| self.items[i].1 == value) {
+            return true;
+        }
+        let i = place.unwrap_or(self.items.len());
+        match place {
+            Some(i) => self.items[i].1 = value,
             None => self.items.push((key, value)),
+        }
+        if self.log.is_some() {
+            let (k, v) = self.items[i].clone();
+            self.note(Some(&k), Some(&v));
         }
         true
     }
     pub fn remove(&mut self, key: &str) {
+        let n = self.items.len();
         self.items.retain(|i| i.0 != key);
+        if self.items.len() != n {
+            self.note(Some(key), None);
+        }
     }
     pub fn clear(&mut self) {
         self.items.clear();
+        self.note(None, None);
     }
 }
 
@@ -1521,7 +1559,9 @@ impl Core {
     }
     pub(crate) fn storage(&self, local: bool) -> Rc<RefCell<Storage>> {
         let all = if local { &self.env.local } else { &self.env.session };
-        all.borrow_mut().entry(self.storage_key()).or_default().clone()
+        let key = self.storage_key();
+        let new = || Rc::new(RefCell::new(if local { Storage::saved(&key) } else { Storage::default() }));
+        all.borrow_mut().entry(key.clone()).or_insert_with(new).clone()
     }
     /// Tells other documents of a change of a storage area.
     pub(crate) fn storage_changed(&self, local: bool, key: Option<String>, old: Option<String>, new: Option<String>) {
