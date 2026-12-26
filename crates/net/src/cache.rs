@@ -54,11 +54,15 @@ pub struct Entry {
     ask: bool,
     /// Old copies must not be used even if a request allows it.
     strict: bool,
+    /// How long it can still be used while a new one is on its way.
+    grace: Duration,
 }
 
 pub enum Found {
     /// This can be used as it is.
     Fresh(Arc<Entry>),
+    /// The same, but it is time to ask for a new one.
+    Late(Arc<Entry>),
     /// This can be used if the server agrees.
     Stale(Arc<Entry>),
     Nothing,
@@ -66,7 +70,8 @@ pub enum Found {
 
 #[derive(Default)]
 pub struct Cache {
-    /// The key is the address, with a mark for requests without cookies.
+    /// The key is the address, with the sites that see it and a mark for
+    /// requests without cookies.
     entries: HashMap<Key, Vec<(Arc<Entry>, u64)>>,
     size: usize,
     clock: u64,
@@ -163,6 +168,7 @@ impl Entry {
             lifetime: explicit.unwrap_or_else(guess),
             ask: control.has("no-cache") || any || old,
             strict: control.has("must-revalidate"),
+            grace: control.seconds("stale-while-revalidate").unwrap_or_default(),
             born: now.checked_sub(age).unwrap_or(SystemTime::UNIX_EPOCH),
             status,
             headers,
@@ -187,12 +193,12 @@ impl Entry {
 impl Pack for Entry {
     fn put(&self, out: &mut Vec<u8>) {
         (self.status, self.headers.clone(), self.vary.clone()).put(out);
-        (self.born, self.lifetime, self.ask, self.strict).put(out);
+        (self.born, self.lifetime, self.ask, self.strict, self.grace).put(out);
     }
     fn get(from: &mut &[u8]) -> Option<Entry> {
         let (status, headers, vary) = Pack::get(from)?;
-        let (born, lifetime, ask, strict) = Pack::get(from)?;
-        Some(Entry { status, headers, body: Arc::default(), vary, born, lifetime, ask, strict })
+        let (born, lifetime, ask, strict, grace) = Pack::get(from)?;
+        Some(Entry { status, headers, body: Arc::default(), vary, born, lifetime, ask, strict, grace })
     }
 }
 
@@ -200,8 +206,9 @@ fn all_of<'a>(fields: &'a [(String, String)], name: &'a str) -> impl Iterator<It
     fields.iter().filter(move |f| f.0.eq_ignore_ascii_case(name)).map(|f| &*f.1)
 }
 
-fn key(url: &Url, anonymous: bool) -> Key {
-    (anonymous, url.without_fragment().to_string())
+/// `place` says on which sites the answer counts.
+pub fn key(url: &Url, anonymous: bool, place: &str) -> Key {
+    (anonymous, place.to_string(), url.without_fragment().to_string())
 }
 
 impl Cache {
@@ -228,12 +235,12 @@ impl Cache {
         }
     }
 
-    pub fn find(&mut self, url: &Url, anonymous: bool, fields: &[(String, String)], mode: CacheMode, now: SystemTime) -> Found {
+    pub fn find(&mut self, key: &Key, fields: &[(String, String)], mode: CacheMode, now: SystemTime) -> Found {
         if matches!(mode, CacheMode::NoStore | CacheMode::Reload) {
             return Found::Nothing;
         }
         self.clock += 1;
-        let list = self.entries.get_mut(&key(url, anonymous));
+        let list = self.entries.get_mut(key);
         // The newest is last.
         let Some((e, used)) = list.and_then(|l| l.iter_mut().rev().find(|e| e.0.matches(fields))) else { return Found::Nothing };
         *used = self.clock;
@@ -257,17 +264,18 @@ impl Cache {
             lifetime += if unlimited { 100 * YEAR } else { control.seconds("max-stale").unwrap_or_default() };
         }
         if ask || too_old || age >= lifetime {
-            return Found::Stale(e);
+            let late = !ask && !too_old && !e.strict && age < lifetime + e.grace;
+            return if late { Found::Late(e) } else { Found::Stale(e) };
         }
         Found::Fresh(e)
     }
 
     /// Keeps a response if that is allowed. The time is that of the request.
     #[allow(clippy::too_many_arguments)]
-    pub fn store(&mut self, url: &Url, anonymous: bool, fields: &[(String, String)], status: u16, headers: &Headers, body: &[u8], asked: SystemTime, now: SystemTime) {
+    pub fn store(&mut self, key: Key, fields: &[(String, String)], status: u16, headers: &Headers, body: &[u8], asked: SystemTime, now: SystemTime) {
         let (disk, loaded) = (self.disk.as_ref().filter(|_| body.len() <= MAX_ENTRY), &self.loaded);
         if let Some(e) = Entry::new(status, headers.clone(), || Body::new(body.to_vec(), disk, loaded), fields, asked, now) {
-            self.put(key(url, anonymous), e, fields);
+            self.put(key, e, fields);
         }
     }
     fn put(&mut self, key: Key, e: Entry, fields: &[(String, String)]) {
@@ -336,7 +344,7 @@ impl Cache {
 
     /// The server says that a stored response is still right. Returns it with
     /// the new headers.
-    pub fn refresh(&mut self, url: &Url, anonymous: bool, fields: &[(String, String)], old: &Entry, new: &Headers, asked: SystemTime, now: SystemTime) -> (u16, Headers) {
+    pub fn refresh(&mut self, key: Key, fields: &[(String, String)], old: &Entry, new: &Headers, asked: SystemTime, now: SystemTime) -> (u16, Headers) {
         let mut headers = old.headers.clone();
         // These describe the stored bytes, not the empty body of the answer.
         const FIXED: [&str; 6] = ["content-length", "content-encoding", "content-type", "content-range", "transfer-encoding", "connection"];
@@ -345,17 +353,24 @@ impl Cache {
         headers.0.retain(|h| !h.0.eq_ignore_ascii_case("age") && !of_new.iter().any(|n| n.0.eq_ignore_ascii_case(&h.0)));
         headers.0.extend(of_new);
         if let Some(e) = Entry::new(old.status, headers.clone(), || old.body.clone(), fields, asked, now) {
-            self.put(key(url, anonymous), e, fields);
+            self.put(key, e, fields);
         }
         (old.status, headers)
     }
 
     /// Something has changed at this address.
-    pub fn forget(&mut self, url: &Url) {
+    pub fn forget(&mut self, url: &Url, place: &str) {
         for anonymous in [false, true] {
-            for e in self.entries.remove(&key(url, anonymous)).into_iter().flatten() {
+            for e in self.entries.remove(&key(url, anonymous, place)).into_iter().flatten() {
                 self.gone(&e.0, None);
             }
+        }
+    }
+    /// Forgets all that an origin has sent.
+    pub fn clear(&mut self, origin: &str) {
+        let keys: Vec<Key> = self.entries.keys().filter(|k| k.2.strip_prefix(origin).is_some_and(|r| r.starts_with('/'))).cloned().collect();
+        for e in keys.iter().filter_map(|k| self.entries.remove(k)).flatten().collect::<Vec<_>>() {
+            self.gone(&e.0, None);
         }
     }
 }
@@ -373,12 +388,13 @@ mod tests {
     /// What a cache says after so many seconds: fresh, stale or nothing.
     fn ask(response: &str, request: &str, mode: CacheMode, after: u64) -> char {
         let (mut c, u) = (Cache::default(), Url::parse("https://a.com/x").unwrap());
-        c.store(&u, false, &[], 200, &Headers(pairs(response)), b"body", at(0), at(0));
+        c.store(key(&u, false, ""), &[], 200, &Headers(pairs(response)), b"body", at(0), at(0));
         look(&mut c, &u, request, mode, after)
     }
     fn look(c: &mut Cache, u: &Url, request: &str, mode: CacheMode, after: u64) -> char {
-        match c.find(u, false, &pairs(request), mode, at(after)) {
+        match c.find(&key(u, false, ""), &pairs(request), mode, at(after)) {
             Found::Fresh(_) => 'f',
+            Found::Late(_) => 'l',
             Found::Stale(_) => 's',
             Found::Nothing => '-',
         }
@@ -415,6 +431,8 @@ mod tests {
             ("Cache-Control: max-age=60", "Cache-Control: max-stale=10", Default, 71, 's'),
             ("Cache-Control: max-age=60, must-revalidate", "Cache-Control: max-stale", Default, 61, 's'),
             ("Cache-Control: max-age=60\nVary: *", "", Default, 0, 's'),
+            ("Cache-Control: max-age=60, stale-while-revalidate=5", "", Default, 64, 'l'),
+            ("Cache-Control: max-age=60, stale-while-revalidate=5", "", Default, 65, 's'),
         ] {
             assert_eq!(ask(response, request, mode, after), want, "{response} / {request} / {mode:?} after {after}");
         }
@@ -425,19 +443,19 @@ mod tests {
         let (mut c, u) = (Cache::default(), Url::parse("https://a.com/x#f").unwrap());
         let headers = Headers(pairs("Cache-Control: max-age=60\nVary: Accept\nETag: \"1\"\nContent-Length: 4"));
         for a in ["a", "b", "a"] {
-            c.store(&u, false, &pairs(&format!("Accept: {a}")), 200, &headers, b"body", at(0), at(0));
+            c.store(key(&u, false, ""), &pairs(&format!("Accept: {a}")), 200, &headers, b"body", at(0), at(0));
         }
         assert_eq!(c.entries.values().map(Vec::len).sum::<usize>(), 2);
         assert_eq!(look(&mut c, &u, "accept: a", CacheMode::Default, 1), 'f');
         assert_eq!(look(&mut c, &u, "accept: c", CacheMode::Default, 1), '-');
         let fields = pairs("accept: a");
-        let Found::Stale(e) = c.find(&u, false, &fields, CacheMode::Default, at(100)) else { panic!() };
+        let Found::Stale(e) = c.find(&key(&u, false, ""), &fields, CacheMode::Default, at(100)) else { panic!() };
         assert_eq!(e.conditions(), pairs("If-None-Match: \"1\""));
         let new = Headers(pairs("X: y\nCache-Control: max-age=70\nContent-Length: 0"));
-        let (status, h) = c.refresh(&u, false, &fields, &e, &new, at(100), at(100));
+        let (status, h) = c.refresh(key(&u, false, ""), &fields, &e, &new, at(100), at(100));
         assert_eq!((status, h.get("x"), h.get("content-length"), &e.body.get().unwrap()[..]), (200, Some("y"), Some("4"), &b"body"[..]));
         assert_eq!(look(&mut c, &u, "accept: a", CacheMode::Default, 165), 'f');
-        c.forget(&u);
+        c.forget(&u, "");
         assert_eq!((look(&mut c, &u, "accept: a", CacheMode::Default, 1), c.size, c.entries.len()), ('-', 0, 0));
     }
 
@@ -447,14 +465,14 @@ mod tests {
         let body = vec![0; MAX_ENTRY - 4096];
         let u = |i: usize| Url::parse(&format!("https://a.com/{i}")).unwrap();
         for i in 0..20 {
-            c.store(&u(i), false, &[], 200, &Headers::default(), &body, at(0), at(0));
-            c.find(&u(0), false, &[], CacheMode::ForceCache, at(0));
+            c.store(key(&u(i), false, ""), &[], 200, &Headers::default(), &body, at(0), at(0));
+            c.find(&key(&u(0), false, ""), &[], CacheMode::ForceCache, at(0));
         }
         assert!(c.size <= MAX_SIZE && c.size == c.entries.values().flatten().map(|e| e.0.size()).sum::<usize>());
         assert_eq!(look(&mut c, &u(0), "", CacheMode::ForceCache, 0), 'f');
         assert_eq!(look(&mut c, &u(1), "", CacheMode::ForceCache, 0), '-');
         assert_eq!(look(&mut c, &u(19), "", CacheMode::ForceCache, 0), 'f');
-        c.store(&u(30), false, &[], 200, &Headers::default(), &vec![0; MAX_ENTRY + 1], at(0), at(0));
+        c.store(key(&u(30), false, ""), &[], 200, &Headers::default(), &vec![0; MAX_ENTRY + 1], at(0), at(0));
         assert_eq!(look(&mut c, &u(30), "", CacheMode::ForceCache, 0), '-');
     }
 }

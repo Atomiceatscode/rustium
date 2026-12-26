@@ -40,15 +40,15 @@ impl Pack for Request {
     fn put(&self, out: &mut Vec<u8>) {
         let at = |u: &Option<Url>| u.clone().map(At);
         (self.method.clone(), self.headers.clone(), at(&self.referrer), at(&self.initiator), self.policy, self.anonymous).put(out);
-        (self.crossed, self.keep_redirects, self.cache, self.navigation).put(out);
+        (self.crossed, self.keep_redirects, self.cache, self.navigation, self.around.clone()).put(out);
         self.body.put(out);
     }
     fn get(from: &mut &[u8]) -> Option<Request> {
         type First = (String, Vec<(String, String)>, Option<At>, Option<At>, ReferrerPolicy, bool);
         let (method, headers, referrer, initiator, policy, anonymous) = First::get(from)?;
-        let (crossed, keep_redirects, cache, navigation) = Pack::get(from)?;
+        let (crossed, keep_redirects, cache, navigation, around) = Pack::get(from)?;
         let (referrer, initiator) = (referrer.map(|a| a.0), initiator.map(|a| a.0));
-        Some(Request { method, headers, referrer, initiator, policy, anonymous, crossed, keep_redirects, cache, navigation, body: Pack::get(from)?, ..Default::default() })
+        Some(Request { method, headers, referrer, initiator, policy, anonymous, crossed, keep_redirects, cache, navigation, around, body: Pack::get(from)?, ..Default::default() })
     }
 }
 /// Without what only the side that asks knows.
@@ -242,6 +242,7 @@ impl Server {
                     Sink::new(stopped, move |p| g.news(ear, &p))
                 });
                 crate::mark(|m| *m = Marks::default());
+                self.client.share();
                 let r = self.client.hop(&mut url, &request);
                 if let Some(ear) = ear {
                     lock(&self.loads).remove(&ear);

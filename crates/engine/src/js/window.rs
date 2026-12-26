@@ -769,6 +769,7 @@ fn request_arg(vm: &mut Vm, args: &[Value]) -> Res<(Url, Request)> {
         body,
         referrer,
         initiator: core(vm).initiator(),
+        around: core(vm).around.clone(),
         policy,
         guard: None,
         crossed,

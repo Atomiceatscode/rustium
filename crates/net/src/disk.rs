@@ -14,8 +14,8 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// The key of an entry in the cache.
-pub type Key = (bool, String);
+/// The key of an entry in the cache, see `cache::key`.
+pub type Key = (bool, String, String);
 
 /// Something that happened to a file.
 enum Change {
@@ -250,7 +250,7 @@ fn work(dir: &Path, mut log: File, jobs: Receiver<Job>) {
 
 #[cfg(test)]
 mod tests {
-    use crate::cache::{Cache, CacheMode, Found};
+    use crate::cache::{key, Cache, CacheMode, Found};
     use crate::Headers;
     use rustium_url::Url;
     use std::time::SystemTime;
@@ -262,7 +262,7 @@ mod tests {
         let u = |n: usize| Url::parse(&format!("https://a.com/{n}")).unwrap();
         let now = SystemTime::now();
         let headers = Headers(vec![("Cache-Control".into(), "max-age=60".into()), ("ETag".into(), "x".into())]);
-        let get = |c: &mut Cache, n: usize| match c.find(&u(n), false, &[], CacheMode::Default, now) {
+        let get = |c: &mut Cache, n: usize| match c.find(&key(&u(n), false, ""), &[], CacheMode::Default, now) {
             Found::Fresh(e) => e.body.get().map(|b| b.to_vec()),
             _ => None,
         };
@@ -274,22 +274,22 @@ mod tests {
         };
         let mut c = begin();
         for n in 0..5 {
-            c.store(&u(n), false, &[], 200, &headers, format!("body {n}").as_bytes(), now, now);
+            c.store(key(&u(n), false, ""), &[], 200, &headers, format!("body {n}").as_bytes(), now, now);
         }
-        c.store(&u(1), false, &[], 200, &headers, b"other", now, now);
-        c.forget(&u(2));
+        c.store(key(&u(1), false, ""), &[], 200, &headers, b"other", now, now);
+        c.forget(&u(2), "");
         // Only the headers are new here.
-        let Found::Fresh(e) = c.find(&u(3), false, &[], CacheMode::Default, now) else { panic!() };
-        c.refresh(&u(3), false, &[], &e, &Headers(vec![("X".into(), "y".into())]), now, now);
+        let Found::Fresh(e) = c.find(&key(&u(3), false, ""), &[], CacheMode::Default, now) else { panic!() };
+        c.refresh(key(&u(3), false, ""), &[], &e, &Headers(vec![("X".into(), "y".into())]), now, now);
         c.flush().unwrap().recv().unwrap();
         assert_eq!(files(), 4);
         drop(c);
         // A file that is damaged, and one that nobody knows.
         let mut c = begin();
         assert_eq!([0, 1, 2, 3].map(|n| get(&mut c, n)), [Some(b"body 0".to_vec()), Some(b"other".to_vec()), None, Some(b"body 3".to_vec())]);
-        let Found::Fresh(e) = c.find(&u(3), false, &[], CacheMode::Default, now) else { panic!() };
+        let Found::Fresh(e) = c.find(&key(&u(3), false, ""), &[], CacheMode::Default, now) else { panic!() };
         assert_eq!(e.headers.get("x"), Some("y"));
-        let Found::Fresh(e) = c.find(&u(4), false, &[], CacheMode::Default, now) else { panic!() };
+        let Found::Fresh(e) = c.find(&key(&u(4), false, ""), &[], CacheMode::Default, now) else { panic!() };
         std::fs::write(dir.join(format!("{:x}", e.body.number().unwrap())), b"body 5--------").unwrap();
         std::fs::write(dir.join("ff"), b"").unwrap();
         assert_eq!(get(&mut c, 4), None);

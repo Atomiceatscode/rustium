@@ -130,6 +130,7 @@ impl Fetcher {
         let (tx, rx) = channel::<Order>();
         let rx = Arc::new(Mutex::new(rx));
         let client = Arc::new(Client::new());
+        client.share();
         let deliver: Deliver = Arc::new(deliver);
         for _ in 0..WORKERS {
             let (rx, client) = (rx.clone(), client.clone());
@@ -140,6 +141,11 @@ impl Fetcher {
                         Some(r) => r,
                         None => client.fetch(&job.url, &job.request).map_err(|e| e.to_string()),
                     };
+                    if let Some(r) = response.as_ref().ok().filter(|_| !job.request.anonymous) {
+                        let q = &job.request;
+                        let near = q.initiator.as_ref().or(q.referrer.as_ref()).filter(|_| !q.navigation).map(rustium_net::site);
+                        clear_storage(r, &near.into_iter().chain(q.around.iter().cloned()).collect::<Vec<_>>());
+                    }
                     let response = match (response, steps) {
                         (Ok(r), Some((f, hops))) if rustium_net::is_redirect(&r) => {
                             f.follow(job, &r, hops);
@@ -253,6 +259,17 @@ impl Fetcher {
     pub(crate) fn step(&self, mut job: Job, hops: u32) {
         job.request.keep_redirects = true;
         let _ = self.jobs.send((job, self.deliver.clone(), None, Some((self.clone(), hops))));
+    }
+}
+
+/// Does what a `Clear-Site-Data` header says of the storage.
+fn clear_storage(r: &Response, around: &[String]) {
+    let told = r.headers.all("clear-site-data").filter(|_| rustium_net::is_trustworthy(&r.url));
+    if told.is_some_and(|t| rustium_net::clears(&t, "storage")) {
+        let place = crate::core::partitioned(&r.url.origin(), around);
+        crate::files::clear_all(&place);
+        crate::service::clear(&place);
+        crate::core::cleared().push(place);
     }
 }
 

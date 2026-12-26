@@ -171,12 +171,19 @@ impl Jar {
             }
         }
     }
-    /// Takes one `Set-Cookie` header, or what a script gives.
     pub fn clear(&mut self) {
         self.changed = true;
         self.cookies.clear();
     }
-    /// Whether it was taken.
+    /// Forgets those of all addresses of a site.
+    pub fn clear_site(&mut self, url: &Url) {
+        let site = registrable(url);
+        let of_site = |d: &str| d == site || d.strip_suffix(&site).is_some_and(|d| d.ends_with('.'));
+        self.cookies.retain(|c| !of_site(&c.domain));
+        self.changed = true;
+    }
+    /// Takes one `Set-Cookie` header, or what a script gives. Tells whether
+    /// that was right.
     pub fn store(&mut self, url: &Url, header: &str, from: From) -> bool {
         self.store_at(url, header, from, SystemTime::now())
     }

@@ -586,6 +586,31 @@ impl Drop for Client {
     }
 }
 
+/// Deletes all databases of a storage, whoever uses them.
+pub(crate) fn clear(origin: &str) {
+    let mut s = shared();
+    s.wake(origin);
+    let mut news = News::new();
+    let names: Vec<Name> = s.dbs.keys().filter(|n| n.0 == origin).cloned().collect();
+    for n in names {
+        let Some(db) = s.dbs.get_mut(&n) else { continue };
+        for t in db.transactions.iter().map(|t| t.id).collect::<Vec<_>>() {
+            db.end(t, false, &n);
+        }
+        news.extend(db.connections.drain(..).map(|c| (c.owner, vec![word("lost"), id(c.id)])));
+        (db.version, db.schema) = (0.0, Arc::default());
+        db.stores.clear();
+        if let Some(l) = db.log.take() {
+            l.remove();
+        }
+        db.requests.retain(|r| !r.running);
+        db.requests.iter_mut().for_each(|r| r.unheard.clear());
+        s.pump(&n, &mut news);
+    }
+    drop(s);
+    tell(news);
+}
+
 fn change<T: Default>(id: u64, f: impl FnOnce(&mut Db) -> T) -> T {
     let mut s = shared();
     let Some(name) = s.homes.get(&id).cloned() else { return T::default() };

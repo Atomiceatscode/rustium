@@ -136,7 +136,8 @@ fn new_worker(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     let referrer = core_.source_url();
     let deliver = owner.deliver.clone();
     let fetcher = core_.env.fetcher.sharing(move |r| deliver(r));
-    let start = worker::Start { url, name, module, shared, port: there, origin, referrer, cors, owner: (owner.clone(), id), fetcher, rules, guard };
+    let around = core_.around.clone();
+    let start = worker::Start { url, name, module, shared, port: there, origin, referrer, cors, owner: (owner.clone(), id), fetcher, rules, guard, around };
     match if allowed { worker::start(start) } else { Err("a policy forbids it".into()) } {
         Ok(h) => drop(core_.js.workers.insert(id, h)),
         Err(e) => owner.send(crate::fetcher::Kind::Worker(id), Payload::Worker(WorkerEvent::Failed(e))),
@@ -162,7 +163,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         }),
         M::Fn("channel", 1, |vm, _, args| {
             let name = text(vm, args, 0)?;
-            let (origin, owner) = (core(vm).origin.clone(), address(vm));
+            let (origin, owner) = (core(vm).storage_place(), address(vm));
             let id = post::join(origin, name, owner);
             js(vm).ports.0.insert(id);
             Ok(Value::Num(id as f64))

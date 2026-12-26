@@ -938,6 +938,14 @@ hide(DOMStringList.prototype, Symbol.iterator, Array.prototype.values);
     blocked(id, oldVersion, newVersion) {
       send(new IDBVersionChangeEvent('blocked', { oldVersion, newVersion }), [opening.get(id).self]);
     },
+    /** The database was deleted while this connection was open. */
+    lost(connection) {
+      const db = databases.get(connection);
+      if (!db) return;
+      for (const t of [...running.values()]) if (t.db === db && t.state !== 'finished') abort(t, error('AbortError', 'The connection was closed.'));
+      closeConnection(db);
+      send(new Event('close'), [db.self]);
+    },
     versionchange(connection, oldVersion, newVersion, request) {
       const db = databases.get(connection);
       if (!db) return N.idbHeard(request, connection);

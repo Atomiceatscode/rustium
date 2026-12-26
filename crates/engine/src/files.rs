@@ -594,6 +594,7 @@ pub(crate) fn is_full(key: &str, more: usize) -> bool {
 }
 fn clear(key: &str) {
     crate::caches::clear(key);
+    crate::idb::clear(key);
     if let Some(r) = all().roots.iter_mut().find(|r| r.key == key) {
         r.place = Place::Own(Node::Dir(BTreeMap::new()));
         r.key.push_str(" gone");
@@ -614,6 +615,11 @@ pub(crate) fn open_bucket(origin: &str, name: &str, new: Bucket) -> Bucket {
 }
 pub(crate) fn bucket_names(origin: &str) -> Vec<String> {
     with_buckets(origin, |l, _| l.keys().cloned().collect())
+}
+/// Empties all that an origin has, and forgets its buckets.
+pub(crate) fn clear_all(origin: &str) {
+    let ids: Vec<u32> = with_buckets(origin, |l, _| std::mem::take(l).into_values().map(|b| b.id).collect());
+    ids.into_iter().chain([0]).for_each(|id| clear(&bucket_key(origin, id)));
 }
 pub(crate) fn delete_bucket(origin: &str, name: &str) {
     if let Some(b) = with_buckets(origin, |l, _| l.remove(name)) {

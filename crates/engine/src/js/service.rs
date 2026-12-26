@@ -76,7 +76,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             if !core.may_use(Use::Worker, &url, &url, &Default::default()) {
                 return Ok(Value::Bool(false));
             }
-            let from = Source { origin: core.origin.clone(), url, module, fetcher: core.env.fetcher.clone(), referrer: core.source_url(), owner };
+            let from = Source { origin: core.storage_place(), url, module, fetcher: core.env.fetcher.clone(), referrer: core.source_url(), owner };
             service::register(from, scope, via_cache, asked);
             Ok(Value::Bool(true))
         }),
@@ -84,7 +84,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         M::Fn("serviceFind", 2, |vm, _, args| {
             let asked = asked(vm, args)?;
             let url = if arg(args, 1).is_nullish() { None } else { Some(text(vm, args, 1)?) };
-            service::find(&core(vm).origin, url.as_deref(), &asked);
+            service::find(&core(vm).storage_place(), url.as_deref(), &asked);
             Ok(Value::Undefined)
         }),
         M::Fn("serviceReady", 1, |vm, _, args| {

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 /// The storage that databases, caches and files are looked for in now.
 pub(super) fn storage(vm: &mut Vm) -> String {
     let id = js(vm).bucket;
-    files::bucket_key(&core(vm).origin, id)
+    files::bucket_key(&core(vm).storage_place(), id)
 }
 fn place(vm: &mut Vm, args: &[Value], i: usize) -> Res<(u32, Path)> {
     let root = vm.to_uint32(arg(args, i))?;
@@ -181,7 +181,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         M::Fn("bucketOpen", 4, |vm, _, args| {
             let name = text(vm, args, 0)?;
             let new = Bucket { id: 0, quota: maybe(vm, arg(args, 1))?, persisted: vm.truthy(arg(args, 2)), expires: maybe(vm, arg(args, 3))? };
-            Ok(Value::Num(files::open_bucket(&core(vm).origin, &name, new).id as f64))
+            Ok(Value::Num(files::open_bucket(&core(vm).storage_place(), &name, new).id as f64))
         }),
         M::Fn("bucketNames", 0, |vm, _, _| {
             let l = files::bucket_names(&core(vm).origin);
@@ -189,14 +189,14 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         }),
         M::Fn("bucketDelete", 1, |vm, _, args| {
             let name = text(vm, args, 0)?;
-            files::delete_bucket(&core(vm).origin, &name);
+            files::delete_bucket(&core(vm).storage_place(), &name);
             Ok(Value::Undefined)
         }),
         // Quota, whether it persists, and when it ends; null if it is gone.
         // The second argument sets the end.
         M::Fn("bucketState", 1, |vm, _, args| {
             let (id, end) = (vm.to_uint32(arg(args, 0))?, maybe(vm, arg(args, 1))?);
-            let b = files::bucket(&core(vm).origin, id, |b| b.expires = end.or(b.expires));
+            let b = files::bucket(&core(vm).storage_place(), id, |b| b.expires = end.or(b.expires));
             let Some(b) = b else { return Ok(Value::Null) };
             let n = |v: Option<f64>| v.map_or(Value::Null, Value::Num);
             Ok(Value::Obj(vm.new_array(vec![n(b.quota), Value::Bool(b.persisted), n(b.expires)])))

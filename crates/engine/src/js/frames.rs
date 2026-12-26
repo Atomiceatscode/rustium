@@ -1592,6 +1592,7 @@ fn show_new(vm: &mut Vm, ctx: u32, load: Option<LoadId>, url: &Url, html: &Marku
             };
             let shown = |hidden: bool, o: &str| if hidden { "null".to_string() } else { o.to_string() };
             new.ancestors.push(shown(hidden, &around));
+            new.around = outer.ring();
             for o in &outer.ancestors {
                 hidden &= *o == around;
                 new.ancestors.push(shown(hidden, o));
@@ -1833,6 +1834,7 @@ fn load(vm: &mut Vm, ctx: u32, mut url: Url, mut request: Request, how: How) {
         within(vm, parent, |vm| {
             let core = core(vm);
             let using = if core.is_holder(n) { Use::Object } else { Use::Frame };
+            request.around = core.ring();
             if url.scheme == "http" && crate::policy::upgrades(&core.rules.csp) {
                 url.scheme = "https".into();
             }

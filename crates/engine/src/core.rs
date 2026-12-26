@@ -36,12 +36,20 @@ pub struct Shared {
     /// there have been.
     changes: RefCell<VecDeque<Rc<StorageChange>>>,
     changed: Cell<u64>,
+    /// How many of `cleared` are known here.
+    cleared: Cell<usize>,
     /// The last number given to something.
     last: Cell<u64>,
     /// How wide scroll bars are.
     pub scrollbar: Cell<f32>,
 }
 pub type Env = Rc<Shared>;
+
+/// The storages that were cleared by responses since the program started.
+pub(crate) fn cleared() -> std::sync::MutexGuard<'static, Vec<String>> {
+    static ALL: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    ALL.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Where an environment begins to count. Loads have different numbers in the
 /// whole program.
@@ -52,7 +60,18 @@ fn first_number() -> u64 {
 
 impl Shared {
     pub fn new(fetcher: Fetcher) -> Env {
-        Rc::new(Shared { fonts: RefCell::new(FontContext::new()), fetcher, scripting: Cell::new(true), popups: Cell::new(true), scrollbar: Cell::new(15.0), local: RefCell::default(), session: RefCell::default(), changes: RefCell::default(), changed: Cell::new(0), last: Cell::new(first_number()) })
+        Rc::new(Shared { fonts: RefCell::new(FontContext::new()), fetcher, scripting: Cell::new(true), popups: Cell::new(true), scrollbar: Cell::new(15.0), local: RefCell::default(), session: RefCell::default(), changes: RefCell::default(), changed: Cell::new(0), cleared: Cell::new(cleared().len()), last: Cell::new(first_number()) })
+    }
+    /// Empties the areas that sites want to be empty.
+    fn sweep(&self) {
+        let new = cleared().get(self.cleared.get()..).unwrap_or_default().to_vec();
+        self.cleared.set(self.cleared.get() + new.len());
+        for place in new {
+            self.local.borrow_mut().entry(place.clone()).or_insert_with(|| Rc::new(RefCell::new(Storage::saved(&place)))).borrow_mut().clear();
+            if let Some(s) = self.session.borrow().get(&place) {
+                s.borrow_mut().clear();
+            }
+        }
     }
     fn next(&self) -> u64 {
         self.last.set(self.last.get() + 1);
@@ -87,6 +106,15 @@ pub(crate) struct StorageChange {
 pub(crate) struct Storage {
     pub items: Vec<(String, String)>,
     log: Option<Log>,
+}
+
+/// The name of the storage of an origin inside of documents of some sites.
+pub(crate) fn partitioned(origin: &str, around: &[String]) -> String {
+    let site = Url::parse(origin).map_or(String::new(), |u| rustium_net::site(&u));
+    match around.last().filter(|_| !origin.starts_with("null") && around.iter().any(|a| *a != site)) {
+        Some(top) => format!("{origin}^{top}"),
+        None => origin.to_string(),
+    }
 }
 
 impl Storage {
@@ -390,6 +418,8 @@ pub struct Core {
     pub(crate) creator: Option<Url>,
     /// The origins of the documents around it.
     pub(crate) ancestors: Vec<String>,
+    /// The sites of these.
+    pub(crate) around: Vec<String>,
     pub(crate) status: u16,
     /// The object for styles is changing an attribute.
     pub(crate) by_cssom: bool,
@@ -665,6 +695,7 @@ impl Core {
             asker_policy: None,
             creator: None,
             ancestors: Vec::new(),
+            around: Vec::new(),
             status: 200,
             by_cssom: false,
             at: None,
@@ -964,6 +995,16 @@ impl Core {
         let plain = matches!(self.url.scheme.as_str(), "http" | "https" | "file");
         (!plain).then(|| Url::parse(&self.origin).or_else(|_| Url::parse("data:,")).ok()).flatten()
     }
+    /// Where the origin stores things. Inside of other sites it is not where
+    /// it does that on its own.
+    pub(crate) fn storage_place(&self) -> String {
+        partitioned(&self.origin, &self.around)
+    }
+    /// The sites around a document that is in this one.
+    pub(crate) fn ring(&self) -> Vec<String> {
+        let own = Url::parse(&self.origin).map_or("null".into(), |u| rustium_net::site(&u));
+        std::iter::once(own).chain(self.around.iter().cloned()).collect()
+    }
     /// How much requests tell about the document.
     pub(crate) fn referral(&self) -> ReferrerPolicy {
         if self.origin.starts_with("null") { ReferrerPolicy::NoReferrer } else { self.rules.referrer }
@@ -1185,6 +1226,7 @@ impl Core {
             headers: vec![("Accept".into(), accept.into())],
             referrer: Some(from.as_ref().map_or_else(|| self.source_url(), |f| f.0.clone())),
             initiator: self.initiator(),
+            around: self.around.clone(),
             policy: policy.or(from.map(|f| f.1)).unwrap_or(self.referral()),
             guard: what.and_then(|w| self.guard(w, &url, &asker)),
             ..Default::default()
@@ -1555,9 +1597,10 @@ impl Core {
     }
 
     fn storage_key(&self) -> String {
-        if self.url.scheme == "file" { "file://".to_string() } else { self.origin.clone() }
+        if self.url.scheme == "file" { "file://".to_string() } else { self.storage_place() }
     }
     pub(crate) fn storage(&self, local: bool) -> Rc<RefCell<Storage>> {
+        self.env.sweep();
         let all = if local { &self.env.local } else { &self.env.session };
         let key = self.storage_key();
         let new = || Rc::new(RefCell::new(if local { Storage::saved(&key) } else { Storage::default() }));

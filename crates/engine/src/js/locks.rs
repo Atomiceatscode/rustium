@@ -83,10 +83,10 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let [exclusive, some, steal] = [2, 3, 4].map(|i| vm.truthy(arg(args, i)));
             let core = core(vm);
             let owner = core.load;
-            core.locks.0 = Some((core.origin.clone(), owner));
+            core.locks.0 = Some((core.storage_place(), owner));
             let e = Entry { id, owner, name, exclusive, tell: Box::new(capture::teller(core, id)) };
             let mut a = all();
-            let o = a.get_or_insert_default().entry(core.origin.clone()).or_default();
+            let o = a.get_or_insert_default().entry(core.storage_place()).or_default();
             if steal {
                 let (gone, rest) = std::mem::take(&mut o.held).into_iter().partition(|h| h.name == e.name);
                 o.held = rest;
@@ -110,7 +110,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         M::Fn("lockDrop", 1, |vm, _, args| {
             let id = vm.to_uint32(arg(args, 0))?;
             let core = core(vm);
-            if let Some(o) = all().as_mut().and_then(|a| a.get_mut(&core.origin)) {
+            if let Some(o) = all().as_mut().and_then(|a| a.get_mut(&core.storage_place())) {
                 o.held.retain(|e| (e.owner, e.id) != (core.load, id));
                 o.waiting.retain(|e| (e.owner, e.id) != (core.load, id));
                 o.serve();
@@ -120,7 +120,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         // Whether it is held, name, whether it is exclusive, and the client of
         // each lock and request.
         M::Fn("lockQuery", 0, |vm, _, _| {
-            let origin = core(vm).origin.clone();
+            let origin = core(vm).storage_place();
             let mut l = Vec::new();
             if let Some(o) = all().as_ref().and_then(|a| a.get(&origin)) {
                 l.extend(o.held.iter().map(|e| (true, e.name.clone(), e.exclusive, e.owner)));

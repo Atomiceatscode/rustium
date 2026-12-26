@@ -324,10 +324,10 @@ impl State {
         self.registrations.iter_mut().find(|r| r.id == id)
     }
     /// The registration that an address belongs to: the one with the longest
-    /// scope.
-    fn matching(&self, url: &str) -> Option<&Registration> {
+    /// scope. `origin` says where that has its storage.
+    fn matching(&self, origin: &str, url: &str) -> Option<&Registration> {
         let url = url.split('#').next().unwrap_or(url);
-        self.registrations.iter().filter(|r| !r.gone && url.starts_with(&r.scope)).max_by_key(|r| r.scope.len())
+        self.registrations.iter().filter(|r| !r.gone && r.origin == origin && url.starts_with(&r.scope)).max_by_key(|r| r.scope.len())
     }
 
     fn worker_items(&self, id: Option<u64>) -> Vec<Item> {
@@ -465,7 +465,7 @@ impl State {
         self.set_phase(new, Phase::Activating);
         let mut ready = Vec::new();
         for (load, c) in &self.clients {
-            if !c.ready.is_empty() && self.matching(&c.place).is_some_and(|r| r.id == id) {
+            if !c.ready.is_empty() && self.matching(&c.origin, &c.place).is_some_and(|r| r.id == id) {
                 ready.push(*load);
             }
         }
@@ -498,7 +498,7 @@ impl State {
         let Some(c) = self.clients.get_mut(&load) else { return };
         let wanted = std::mem::take(&mut c.ready);
         let Some(c) = self.clients.get(&load) else { return };
-        let Some(r) = self.matching(&c.place) else { return };
+        let Some(r) = self.matching(&c.origin, &c.place) else { return };
         for n in wanted {
             let mut l = vec![word("done"), Item::Num(n), word("registration")];
             l.extend(self.items(r));
@@ -873,11 +873,29 @@ pub(crate) fn unregister(id: u64, asked: Asked) {
     }));
 }
 
+/// Removes all registrations of an origin at once, also those in use.
+pub(crate) fn clear(origin: &str) {
+    let mut s = state();
+    let ids: Vec<u64> = s.registrations.iter().filter(|r| r.origin == origin).map(|r| r.id).collect();
+    let mut later = Later::new();
+    for id in ids {
+        let Some(r) = s.registration(id) else { continue };
+        r.gone = true;
+        r.cookies = None;
+        let active = r.active;
+        let held: Vec<LoadId> = s.clients.iter().filter(|(_, c)| active.is_some() && c.controller == active).map(|(l, _)| *l).collect();
+        held.into_iter().for_each(|l| s.control(l, None, true));
+        later.extend(s.clear(id));
+    }
+    drop(s);
+    finish(later);
+}
+
 /// Gives the registration for an address, or all of an origin.
 pub(crate) fn find(origin: &str, url: Option<&str>, asked: &Asked) {
     let s = state();
     match url {
-        Some(u) => match s.matching(u).filter(|r| r.newest().is_some()) {
+        Some(u) => match s.matching(origin, u).filter(|r| r.newest().is_some()) {
             Some(r) => asked.registration(&s, r.id),
             None => asked.done(vec![word("value"), Item::Undefined]),
         },
@@ -895,7 +913,7 @@ pub(crate) fn ready(load: LoadId, number: f64) {
     let Some(c) = s.clients.get_mut(&load) else { return };
     c.ready.push(number);
     let c = &s.clients[&load];
-    if s.matching(&c.place).is_some_and(|r| r.active.is_some()) {
+    if s.matching(&c.origin, &c.place).is_some_and(|r| r.active.is_some()) {
         s.answer_ready(load);
     }
 }
@@ -934,6 +952,7 @@ impl Drop for Seat {
 /// worker of the one that made them.
 pub(crate) fn arrive(c: &Core, kind: &'static str, frame: &'static str, from: Option<LoadId>, was: Option<LoadId>) -> Option<Seat> {
     let (mut reserved, mut waits) = (None, None);
+    let origin = c.storage_place();
     if ANY.load(Ordering::Relaxed) {
         let mut s = state();
         s.apart.remove(&c.load);
@@ -942,7 +961,7 @@ pub(crate) fn arrive(c: &Core, kind: &'static str, frame: &'static str, from: Op
         // A worker may have sent the last one here. It only gets to know its
         // own clients.
         waits = was.and_then(|w| s.sent.remove(&w));
-        if waits.is_some() && was.and_then(|w| s.clients.get(&w)).is_none_or(|x| x.origin != c.origin) {
+        if waits.is_some() && was.and_then(|w| s.clients.get(&w)).is_none_or(|x| x.origin != origin) {
             drop(s);
             waits.take().into_iter().for_each(|a| a.done(vec![word("value"), Item::Null]));
         }
@@ -955,9 +974,9 @@ pub(crate) fn arrive(c: &Core, kind: &'static str, frame: &'static str, from: Op
     let own = matches!(c.url.scheme.as_str(), "http" | "https");
     let controller = if own {
         // It may have been sent elsewhere.
-        let r = s.matching(&url).and_then(|r| r.active);
+        let r = s.matching(&origin, &url).and_then(|r| r.active);
         match &reserved {
-            Some((Some(w), ..)) if s.matching(&url).map(|r| r.id) == s.workers.get(w).map(|w| w.registration) => Some(*w),
+            Some((Some(w), ..)) if s.matching(&origin, &url).map(|r| r.id) == s.workers.get(w).map(|w| w.registration) => Some(*w),
             _ => r,
         }
     } else {
@@ -969,7 +988,7 @@ pub(crate) fn arrive(c: &Core, kind: &'static str, frame: &'static str, from: Op
         place,
         id: reserved.map_or_else(new_id, |r| r.1),
         address: Address { deliver: c.env.fetcher.deliver(), load: c.load },
-        origin: c.origin.clone(),
+        origin,
         url,
         kind,
         frame,
@@ -1171,7 +1190,7 @@ pub(crate) fn claim(worker: u64) -> bool {
     let Some(id) = s.workers.get(&worker).map(|w| w.registration) else { return false };
     let Some(r) = s.registration(id).filter(|r| r.active == Some(worker)) else { return false };
     let origin = r.origin.clone();
-    let mine: Vec<LoadId> = s.clients.iter().filter(|(_, c)| c.origin == origin && c.controller != Some(worker) && s.matching(&c.place).is_some_and(|r| r.id == id)).map(|(l, _)| *l).collect();
+    let mine: Vec<LoadId> = s.clients.iter().filter(|(_, c)| c.origin == origin && c.controller != Some(worker) && s.matching(&c.origin, &c.place).is_some_and(|r| r.id == id)).map(|(l, _)| *l).collect();
     let mut left = Vec::new();
     for l in mine {
         left.extend(s.clients.get(&l).and_then(|c| c.controller).and_then(|w| s.workers.get(&w)).map(|w| w.registration));
@@ -1303,7 +1322,7 @@ pub(crate) fn intercept(f: &Fetcher, job: Job, hops: u32) -> Option<Job> {
     if navigation {
         let load = job.load;
         let dest = job.request.headers.iter().find(|h| h.0.eq_ignore_ascii_case("sec-fetch-dest")).map(|h| h.1.clone()).unwrap_or_default();
-        return arrange(&job.url.clone(), load, &dest, Item::Bytes(job.request.body.clone()), job, |j, w| pack(j, true, w), |j| answer(f, j));
+        return arrange(&job.url.clone(), &job.request.around.clone(), load, &dest, Item::Bytes(job.request.body.clone()), job, |j, w| pack(j, true, w), |j| answer(f, j));
     }
     let Some(worker) = watches(job.load) else { return Some(job) };
     let (items, load) = (pack(&job, false, (false, false)), job.load);
@@ -1311,7 +1330,7 @@ pub(crate) fn intercept(f: &Fetcher, job: Job, hops: u32) -> Option<Job> {
     None
 }
 /// Finds the worker for a new document or worker, and lets it answer.
-fn arrange<T>(url: &Url, load: LoadId, dest: &str, body: Item, job: T, pack: impl FnOnce(&T, (bool, bool)) -> Vec<Item>, answer: impl FnOnce(T) -> Answering) -> Option<T> {
+fn arrange<T>(url: &Url, around: &[String], load: LoadId, dest: &str, body: Item, job: T, pack: impl FnOnce(&T, (bool, bool)) -> Vec<Item>, answer: impl FnOnce(T) -> Answering) -> Option<T> {
     let mut s = state();
     // Another site gets another client.
     let old = s.reserved.remove(&load).filter(|o| o.2 == url.origin());
@@ -1319,7 +1338,7 @@ fn arrange<T>(url: &Url, load: LoadId, dest: &str, body: Item, job: T, pack: imp
     if s.apart.contains(&load) || !is_fit(url) || matches!(dest, "object" | "embed") {
         return Some(job);
     }
-    let Some((worker, id, preload, header)) = s.matching(&url.to_string()).and_then(|r| Some((r.active?, r.id, r.preload, r.preload_header.clone()))) else {
+    let Some((worker, id, preload, header)) = s.matching(&crate::core::partitioned(&url.origin(), around), &url.to_string()).and_then(|r| Some((r.active?, r.id, r.preload, r.preload_header.clone()))) else {
         if let Some(o) = old {
             s.reserved.insert(load, (None, o.1, o.2));
         }
@@ -1403,7 +1422,7 @@ pub(crate) fn fetch(f: &Fetcher, load: LoadId, main: bool, url: &Url, request: &
     let answer: Answering = Box::new(move |a| drop(tx.send(a)));
     if main {
         let answer = move |_| answer;
-        if arrange(url, load, "worker", Item::Null, job, |j, w| pack(j, false, w), answer).is_some() {
+        if arrange(url, &request.around, load, "worker", Item::Null, job, |j, w| pack(j, false, w), answer).is_some() {
             return direct(f);
         }
     } else {
@@ -1491,7 +1510,12 @@ fn live(l: Life, rx: &Receiver<Reply>) {
     while c.parse().is_some_and(|s| s != rustium_html::Step::Done) {}
     c.tasks.clear();
     c.after.clear();
-    c.origin = l.origin.clone();
+    // The origin may be inside of another site.
+    let (origin, top) = l.origin.split_once('^').unwrap_or((&l.origin, ""));
+    c.origin = origin.to_string();
+    if !top.is_empty() {
+        c.around = vec!["null".into(), top.to_string()];
+    }
     (c.rules, c.rules.sandbox) = (Rules::of(&l.code), None);
     c.js.scripts.finish();
     c.worker = Some(Box::new(Side::service(l.id, l.kill.clone(), l.owner.clone())));

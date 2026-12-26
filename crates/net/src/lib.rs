@@ -40,7 +40,8 @@ use rustium_url::Url;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Rustium/0.1";
@@ -285,6 +286,10 @@ pub struct Request {
     /// The response becomes the page itself, which lets some cookies follow
     /// links from other sites.
     pub navigation: bool,
+    /// The sites of the documents around the one that asks, or that is asked
+    /// for, the nearest first. A site can't see from the cache what others
+    /// have loaded.
+    pub around: Vec<String>,
     /// Who gets the body while it loads.
     pub sink: Option<parts::Sink>,
 }
@@ -319,6 +324,10 @@ pub struct Client {
     /// What the sites that ask who we are were told.
     logins: Mutex<Vec<(Origin, String, String)>>,
     hsts: Mutex<Hsts>,
+    /// What is being asked for again while the old answer is in use.
+    renewing: Mutex<HashSet<disk::Key>>,
+    /// This client, for threads of its own.
+    me: OnceLock<Weak<Client>>,
     /// Where cookies are saved.
     saved: OnceLock<std::path::PathBuf>,
     /// Who loads for us, if we cannot do it.
@@ -395,7 +404,7 @@ impl Client {
             .with_root_certificates(roots)
             .with_no_client_auth();
         tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-        Client { pool: Pool::new(tls), cookies: Mutex::default(), cache: Mutex::default(), logins: Mutex::default(), hsts: Mutex::default(), saved: OnceLock::new(), far: rustium_gate::gate().cloned() }
+        Client { pool: Pool::new(tls), cookies: Mutex::default(), cache: Mutex::default(), logins: Mutex::default(), hsts: Mutex::default(), renewing: Mutex::default(), me: OnceLock::new(), saved: OnceLock::new(), far: rustium_gate::gate().cloned() }
     }
 
     /// What `document.cookie` shows for a page.
@@ -536,7 +545,11 @@ impl Client {
         let is_get = request.method == "GET";
         // Those who ask with conditions of their own do their own caching.
         let own = has(&fields, &["if-none-match", "if-modified-since", "if-match", "if-unmodified-since", "if-range", "range"]);
+        // But a part can be taken from the whole.
+        let part = fields.iter().find(|f| f.0.eq_ignore_ascii_case("range")).map(|f| f.1.clone());
+        let part = part.filter(|_| is_get && !has(&fields, &["if-none-match", "if-modified-since", "if-match", "if-unmodified-since", "if-range"]));
         let mode = if own { CacheMode::NoStore } else { request.cache };
+        let key = cache::key(url, request.anonymous, &partition(url, request));
         let mut add = |name: &str, value: &str| {
             if !has(&fields, &[name]) {
                 fields.push((name.into(), value.into()));
@@ -552,12 +565,30 @@ impl Client {
         }
         let make = |(status, headers, body)| Response { url: url.clone(), status, headers, body, referrer: None, timing: None };
         let asked = SystemTime::now();
-        let found = if is_get { lock(&self.cache).find(url, request.anonymous, &fields, mode, asked) } else { Found::Nothing };
+        if let Some(p) = &part {
+            let whole = lock(&self.cache).find(&key, &fields, request.cache, asked);
+            if let Some(r) = if let Found::Fresh(e) = whole { part_of(&e, p) } else { None } {
+                mark(|m| {
+                    m.cached = true;
+                    (m.decoded, m.encoded) = (r.2.len(), r.2.len());
+                });
+                return Ok(make(r));
+            }
+            if request.cache == CacheMode::OnlyIfCached {
+                return Err(Error::NotCached);
+            }
+        }
+        let found = if is_get { lock(&self.cache).find(&key, &fields, mode, asked) } else { Found::Nothing };
+        let found = match found {
+            Found::Late(e) if self.renew(&key, url, request) => Found::Fresh(e),
+            Found::Late(e) => Found::Stale(e),
+            f => f,
+        };
         let mut stale = None;
         // The file of one may be gone.
         let body = match &found {
             Found::Fresh(e) | Found::Stale(e) => e.body.get(),
-            Found::Nothing => None,
+            _ => None,
         };
         let found = if body.is_some() { found } else { Found::Nothing };
         let body = body.unwrap_or_default();
@@ -593,9 +624,20 @@ impl Client {
         if let Some(v) = headers.get("strict-transport-security") {
             lock(&self.hsts).note(url, v, now);
         }
+        let mut cleared = false;
+        if let Some(v) = headers.all("clear-site-data").filter(|_| !request.anonymous && is_trustworthy(url)) {
+            // What is stored in other ways is not known here.
+            if clears(&v, "cookies") {
+                lock(&self.cookies).clear_site(url);
+            }
+            cleared = clears(&v, "cache");
+            if cleared {
+                lock(&self.cache).clear(&url.origin());
+            }
+        }
         if let Some((e, old)) = stale.filter(|_| status == 304) {
             mark(|m| m.cached = true);
-            let (status, headers) = lock(&self.cache).refresh(url, request.anonymous, &fields, &e, &headers, asked, now);
+            let (status, headers) = lock(&self.cache).refresh(key, &fields, &e, &headers, asked, now);
             return Ok(make((status, headers, old.to_vec())));
         }
         let begun = to.as_ref().is_some_and(|t| t.begun());
@@ -612,22 +654,43 @@ impl Client {
             mark(|m| m.decoded = body.len());
         }
         if is_get && mode != CacheMode::NoStore {
-            let whole = if begun { copy.as_ref() } else { Some(&body) };
+            let copy = copy.filter(|_| !cleared);
+            let whole = if begun { copy.as_ref() } else { Some(&body).filter(|_| !cleared) };
             if let Some(b) = whole {
-                lock(&self.cache).store(url, request.anonymous, &fields, status, &headers, b, asked, now);
+                lock(&self.cache).store(key, &fields, status, &headers, b, asked, now);
             }
         } else if !matches!(request.method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE") && (200..400).contains(&status) {
             // It may have changed what we know.
             let mut cache = lock(&self.cache);
-            cache.forget(url);
+            cache.forget(url, &key.1);
             for name in ["location", "content-location"] {
                 let other = headers.get(name).and_then(|l| url.join(l).ok());
                 if let Some(u) = other.filter(|u| u.origin() == url.origin()) {
-                    cache.forget(&u);
+                    cache.forget(&u, &key.1);
                 }
             }
         }
         Ok(make((status, headers, body)))
+    }
+
+    /// Lets threads of its own use this client.
+    pub fn share(self: &Arc<Self>) {
+        let _ = self.me.set(Arc::downgrade(self));
+    }
+    /// Asks for a new version of something while the old one is used. Tells
+    /// whether that happens.
+    fn renew(&self, key: &disk::Key, url: &Url, request: &Request) -> bool {
+        let Some(me) = self.me.get().and_then(Weak::upgrade) else { return false };
+        if !lock(&self.renewing).insert(key.clone()) {
+            return true;
+        }
+        let (key, url) = (key.clone(), url.clone());
+        let request = Request { cache: CacheMode::NoCache, sink: None, guard: None, ..request.clone() };
+        let work = move || {
+            let _ = me.exchange(&url, &request);
+            lock(&me.renewing).remove(&key);
+        };
+        std::thread::Builder::new().name("renew".into()).stack_size(1 << 20).spawn(work).is_ok()
     }
 
     /// Asks the server, again if that is safe when a connection breaks.
@@ -1068,6 +1131,32 @@ fn decode_content(h: &Headers, mut body: Vec<u8>) -> Result<Vec<u8>, Error> {
         body = out;
     }
     Ok(body)
+}
+
+/// The sites for which an answer in the cache counts: that of the page and
+/// that of the frame which wants it.
+fn partition(url: &Url, r: &Request) -> String {
+    let from = if r.navigation { Some(url) } else { r.initiator.as_ref().or(r.referrer.as_ref()) };
+    let frame = from.map_or(String::new(), cookies::site);
+    let top = r.around.last().filter(|t| **t != frame);
+    top.map_or(frame.clone(), |t| format!("{t} {frame}"))
+}
+/// Whether a `Clear-Site-Data` header names something.
+pub fn clears(header: &str, what: &str) -> bool {
+    header.split(',').any(|p| p.trim().strip_prefix('"').and_then(|p| p.strip_suffix('"')).is_some_and(|p| p == what || p == "*"))
+}
+/// A part of a whole response in the cache.
+fn part_of(e: &cache::Entry, range: &str) -> Option<(u16, Headers, Vec<u8>)> {
+    if e.status != 200 || e.headers.get("content-encoding").is_some() {
+        return None;
+    }
+    let b = e.body.get()?;
+    let r = blobs::range(range, b.len())?;
+    let mut h = e.headers.clone();
+    h.0.retain(|h| !h.0.eq_ignore_ascii_case("content-length") && !h.0.eq_ignore_ascii_case("content-range"));
+    h.0.push(("Content-Length".into(), r.len().to_string()));
+    h.0.push(("Content-Range".into(), format!("bytes {}-{}/{}", r.start, r.end - 1, b.len())));
+    Some((206, h, b[r].to_vec()))
 }
 
 fn fetch_blob(url: &Url, request: &Request) -> Result<Response, Error> {

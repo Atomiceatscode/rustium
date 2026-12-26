@@ -112,12 +112,14 @@ pub(crate) struct Start {
     /// Those of the owner.
     pub rules: Rules,
     pub guard: Option<rustium_net::Guard>,
+    /// The sites around the page.
+    pub around: Vec<String>,
 }
 
 /// Starts a worker, or connects to the one that is there. An error says why
 /// that one cannot be used.
 pub(crate) fn start(s: Start) -> Result<Handle, String> {
-    let key = s.shared.then(|| (s.origin.clone(), s.url.to_string(), s.name.clone()));
+    let key = s.shared.then(|| (crate::core::partitioned(&s.origin, &s.around), s.url.to_string(), s.name.clone()));
     if let Some(key) = &key {
         if let Some(k) = known().get_mut(key) {
             if k.options != (s.module, s.cors) {
@@ -161,6 +163,7 @@ fn load(s: &Start, id: LoadId, ready: Option<Result<Response, String>>) -> Resul
         policy: s.rules.referrer,
         guard: s.guard.clone(),
         anonymous: s.cors == Cors::Omit,
+        around: s.around.clone(),
         ..Request::default()
     };
     let r = match ready {
@@ -214,6 +217,7 @@ fn run(s: Start, kill: Arc<AtomicBool>, ready: Option<Result<Response, String>>,
     c.tasks.clear();
     c.after.clear();
     c.origin = s.origin.clone();
+    c.around = s.around.clone();
     (c.rules, c.rules.sandbox) = (rules, None);
     c.js.scripts.finish();
     c.js.scripts.module_cors = s.cors;
