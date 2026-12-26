@@ -107,10 +107,14 @@ enum Inner {
     Vorbis(Box<crate::vorbis::Decoder>),
     Transform(Transform),
     Av1(crate::av1::Decoder),
+    Avc(Box<crate::avc::Decoder>),
 }
 impl Decoder {
     /// One that is not of the system, for the codecs that have one.
     pub fn own(t: &Track, quick: bool) -> Option<Decoder> {
+        if t.codec == Codec::H264 && crate::avc::Decoder::suits(t) {
+            return crate::avc::Decoder::new(t, avc_units(&t.config)).map(|d| Decoder(Inner::Avc(Box::new(d))));
+        }
         (t.codec == Codec::Av1).then(|| crate::av1::Decoder::new(t, quick).map(|d| Decoder(Inner::Av1(d))))?
     }
     /// One whose pictures come as they are, and at once if `quick`.
@@ -122,6 +126,7 @@ impl Decoder {
         let mut d = own.or_else(|| Decoder::new(t))?;
         match &mut d.0 {
             Inner::Av1(d) => d.raw = true,
+            Inner::Avc(d) => d.raw = true,
             Inner::Transform(t) => t.raw = true,
             _ => {}
         }
@@ -142,6 +147,9 @@ impl Decoder {
                 return Decoder::own(t, false);
             }
         }
+        if let Some(d) = Decoder::own(t, false).filter(|d| matches!(d.0, Inner::Avc(_))) {
+            return Some(d);
+        }
         let made = find(t.codec).iter().find_map(|a| Transform::new(a, t, false).ok());
         made.map(|t| Decoder(Inner::Transform(t))).or_else(|| Decoder::own(t, false))
     }
@@ -150,6 +158,7 @@ impl Decoder {
             Inner::Samples(t) => out.extend(crate::plain::decode(t, p)),
             Inner::Vorbis(d) => out.extend(d.push(p)),
             Inner::Av1(d) => drop(d.push(p, out)),
+            Inner::Avc(d) => drop(d.push(p, out)),
             // A bad packet is left out; the next key frame helps.
             Inner::Transform(t) => drop(t.push(p, out)),
         }
@@ -159,6 +168,7 @@ impl Decoder {
         match &mut self.0 {
             Inner::Transform(t) => t.push(p, out).is_ok(),
             Inner::Av1(d) => d.push(p, out),
+            Inner::Avc(d) => d.push(p, out),
             _ => {
                 self.push(p, out);
                 true
@@ -168,6 +178,9 @@ impl Decoder {
     pub fn drain(&mut self) -> Vec<Decoded> {
         let mut out = Vec::new();
         if let Inner::Av1(d) = &mut self.0 {
+            return d.drain();
+        }
+        if let Inner::Avc(d) = &mut self.0 {
             return d.drain();
         }
         if let Inner::Transform(t) = &mut self.0 {
@@ -182,6 +195,9 @@ impl Decoder {
             d.flush();
         }
         if let Inner::Av1(d) = &mut self.0 {
+            d.flush();
+        }
+        if let Inner::Avc(d) = &mut self.0 {
             d.flush();
         }
         if let Inner::Transform(t) = &mut self.0 {
@@ -213,6 +229,11 @@ struct Output {
     crop: (usize, usize, usize, usize),
     matrix: Matrix,
     weights: (Option<Weights>, bool),
+    /// Which red, green and blue are meant.
+    codes: Codes,
+    /// Weights and primaries by the stream itself, where the system cannot
+    /// tell what was not said from what was.
+    said: Option<(Weights, u8, bool)>,
     rate: u32,
     channels: u16,
     float: bool,
@@ -302,6 +323,11 @@ impl Transform {
     }
 
     fn push(&mut self, p: &Packet, out: &mut Vec<Decoded>) -> Result<()> {
+        if p.key && matches!(self.codec, Codec::Vp8 | Codec::Vp9) {
+            let now = if self.codec == Codec::Vp9 { vp9_colours(&p.data) } else { None };
+            self.output.said = Some(now.unwrap_or(if self.output.crop.3 >= 720 { (Weights::Bt709, 1, false) } else { (Weights::Bt601, 6, false) }));
+            self.output.believe();
+        }
         let sample = match &self.units {
             Some((n, sets)) => {
                 let mut b = start_codes(&p.data, *n, if p.key { sets } else { &[] });
@@ -374,6 +400,14 @@ impl Transform {
     }
 }
 impl Output {
+    /// Goes by what the stream says of its colours.
+    fn believe(&mut self) {
+        if let Some((w, primaries, full)) = self.said {
+            self.matrix = Matrix::new(w, full);
+            self.weights = (Some(w), full);
+            self.codes = Codes { primaries, ..Codes::default() };
+        }
+    }
     /// Reads how pictures lie in memory.
     fn pictures(&mut self, t: &IMFMediaType) -> Result<()> {
         let o = self;
@@ -405,7 +439,19 @@ impl Output {
                 _ => o.crop.3 >= 720,
             };
             let full = t.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).is_ok_and(|r| r == MFNominalRange_0_255.0 as u32);
-            o.matrix = Matrix::new(hd, full);
+            o.matrix = Matrix::new(if hd { Weights::Bt709 } else { Weights::Bt601 }, full);
+            // The kinds that differ from those of sRGB. Old television is
+            // what small pictures are taken for if nothing else is said.
+            let primaries = match t.GetUINT32(&MF_MT_VIDEO_PRIMARIES) {
+                Ok(2) => 1,
+                Ok(4) => 5,
+                Ok(5 | 6) => 6,
+                Ok(9) => 9,
+                _ if hd => 2,
+                _ => 6,
+            };
+            o.codes = Codes { primaries, ..Codes::default() };
+            o.believe();
             o.weights = (weights, full);
             Ok(())
         }
@@ -502,8 +548,40 @@ fn unit(c: &[u8], at: usize, out: &mut Vec<u8>) -> Option<usize> {
     out.extend(c.get(at + 2..end)?);
     Some(end)
 }
+/// What a key picture in VP9 says of its colours, if anything.
+fn vp9_colours(b: &[u8]) -> Option<(Weights, u8, bool)> {
+    let mut at = 0;
+    let mut bits = |n: usize| {
+        let mut v = 0u32;
+        for _ in 0..n {
+            v = v << 1 | (*b.get(at / 8)? >> (7 - at % 8) & 1) as u32;
+            at += 1;
+        }
+        Some(v)
+    };
+    let (mark, low, high) = (bits(2)?, bits(1)?, bits(1)?);
+    let profile = high * 2 + low;
+    if profile == 3 {
+        bits(1)?;
+    }
+    // Nothing that was there before, a key picture, and its mark.
+    if (mark, bits(2)?) != (2, 0) || bits(2).is_none() || bits(24)? != 0x498342 {
+        return None;
+    }
+    if profile >= 2 {
+        bits(1)?;
+    }
+    let (weights, primaries) = match bits(3)? {
+        1 | 3 | 4 => (Weights::Bt601, 6),
+        2 => (Weights::Bt709, 1),
+        5 => (Weights::Bt2020, 9),
+        _ => return None,
+    };
+    Some((weights, primaries, bits(1)? == 1))
+}
+
 /// Replaces the lengths in front of units by start codes.
-fn start_codes(mut b: &[u8], n: usize, sets: &[u8]) -> Vec<u8> {
+pub(crate) fn start_codes(mut b: &[u8], n: usize, sets: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(b.len() + sets.len() + 16);
     out.extend_from_slice(sets);
     while b.len() > n {
@@ -527,8 +605,8 @@ struct Matrix {
     bu: i32,
 }
 impl Matrix {
-    fn new(hd: bool, full: bool) -> Matrix {
-        let (kr, kb): (f64, f64) = if hd { (0.2126, 0.0722) } else { (0.299, 0.114) };
+    fn new(weights: Weights, full: bool) -> Matrix {
+        let (kr, kb) = weights.of();
         let kg = 1.0 - kr - kb;
         let (y, c) = if full { (1.0, 1.0) } else { (255.0 / 219.0, 255.0 / 224.0) };
         let fix = |v: f64| (v * 8192.0).round() as i32;
@@ -557,7 +635,7 @@ fn tight(b: &[u8], o: &Output) -> Option<Raw> {
         bytes.extend_from_slice(chroma.get(y * o.stride + (x0 & !1)..)?.get(..cw)?);
     }
     let weights = o.weights.0.unwrap_or(if h >= 720 { Weights::Bt709 } else { Weights::Bt601 });
-    Some(Raw { layout: Layout::new("NV12")?, size: (w, h), planes: vec![(0, w), (w * h, cw)], bytes, weights, full: o.weights.1, codes: Codes::default() })
+    Some(Raw { layout: Layout::new("NV12")?, size: (w, h), planes: vec![(0, w), (w * h, cw)], bytes, weights, full: o.weights.1, codes: o.codes })
 }
 
 /// Turns a picture in NV12 into one that can be drawn.
@@ -573,6 +651,7 @@ fn picture(b: &[u8], o: &Output) -> Option<Bitmap> {
         return None;
     }
     let m = o.matrix;
+    let plain = o.codes.plain();
     let mut pixels = vec![[0u8; 4]; w * h];
     let convert = |first: usize, part: &mut [[u8; 4]]| {
         for (i, row) in part.chunks_exact_mut(w).enumerate() {
@@ -587,6 +666,9 @@ fn picture(b: &[u8], o: &Output) -> Option<Bitmap> {
                     let c = |v: i32| ((l + v) >> 13).clamp(0, 255) as u8;
                     *p = [c(r), c(g), c(b), 255];
                 }
+            }
+            if let Some(p) = &plain {
+                p.apply(row);
             }
         }
     };

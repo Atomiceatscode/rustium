@@ -153,6 +153,17 @@ impl Bitmap {
     }
 
     /// Resamples with a triangle filter that widens when shrinking.
+    /// Brings it to a size with whole pixels of its own.
+    pub fn scaled_hard(&self, w: u32, h: u32) -> Bitmap {
+        let (w, h) = (w.max(1), h.max(1));
+        let at = |i: u32, from: u32, to: u32| ((i as u64 * 2 + 1) * from as u64 / (to as u64 * 2)) as usize;
+        let mut pixels = Vec::with_capacity(w as usize * h as usize);
+        for y in 0..h {
+            let row = self.pixels.get(at(y, self.height, h) * self.width as usize..).unwrap_or_default();
+            pixels.extend((0..w).map(|x| row.get(at(x, self.width, w)).copied().unwrap_or_default()));
+        }
+        Bitmap { width: w, height: h, size: self.size, pixels, vector: None, turned: 0, exact: None }
+    }
     pub fn scaled(&self, w: u32, h: u32) -> Bitmap {
         let (w, h) = (w.max(1), h.max(1));
         if (w, h) == (self.width, self.height) || self.pixels.is_empty() {

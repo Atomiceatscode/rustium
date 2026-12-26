@@ -6,6 +6,8 @@
 //! see `system`.
 
 mod av1;
+#[cfg(windows)]
+mod avc;
 pub mod avif;
 mod bits;
 mod buffer;

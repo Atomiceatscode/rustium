@@ -154,6 +154,9 @@ impl Sink {
                             (g.frames, g.size, g.time) = (g.frames + 1, (raw.size.0 as u32, raw.size.1 as u32), time as u32);
                             drop(g);
                             let To::Feed(slot, tell) = to else { continue };
+                            // Its colours are those that went in.
+                            let codes = rustium_media::raw::Codes { primaries: 1, ..raw.codes };
+                            let raw = rustium_media::raw::Raw { codes, ..raw };
                             let Some(pixels) = raw.rgba((0, 0, raw.size.0, raw.size.1)) else { continue };
                             let b = Bitmap::from_rgba(raw.size.0 as u32, raw.size.1 as u32, pixels.as_flattened());
                             if locked(slot).replace(b).is_none() {

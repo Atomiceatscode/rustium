@@ -392,6 +392,9 @@ extend(global, {
     for (const k of ['resizeWidth', 'resizeHeight']) if (o[k] !== undefined && !(o[k] >>> 0)) throw error('InvalidStateError', `The ${k} is 0.`);
     if (w < 0) { x += w; w = -w; }
     if (h < 0) { y += h; h = -h; }
+    const is = (n) => typeof global[n] === 'function' && image instanceof global[n];
+    if (is('CanvasRenderingContext2D') || is('OffscreenCanvasRenderingContext2D')) throw new TypeError("Failed to execute 'createImageBitmap' on 'Window': The provided value is not of type '(Blob or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or ImageData or OffscreenCanvas or SVGImageElement or VideoFrame)'.");
+    if ((image instanceof OffscreenCanvas || is('HTMLCanvasElement')) && image.width * image.height > 1 << 28) throw error('InvalidStateError', 'The canvas is too large.');
     const later = (f) => new Promise((r) => setTimeout(() => r(f)));
     if (image instanceof Blob) {
       await later();
@@ -400,7 +403,7 @@ extend(global, {
     } else if (image instanceof ImageData) image = N.bitmapFromPixels(...imageBytes(image), true);
     else if (image instanceof OffscreenCanvas) image = offscreen(image);
     else if (frames.is?.(image)) image = frames.bitmap(image);
-    return later(N.newImageBitmap(image, x, y, w, h, o.resizeWidth ?? 0, o.resizeHeight ?? 0, o.imageOrientation === 'flipY', o.premultiplyAlpha === 'none'));
+    return later(N.newImageBitmap(image, x, y, w, h, o.resizeWidth ?? 0, o.resizeHeight ?? 0, o.imageOrientation === 'flipY', o.premultiplyAlpha === 'none', (o.imageOrientation === 'none' ? 1 : 0) | (o.resizeQuality === 'pixelated' ? 2 : 0)));
   },
 });
 

@@ -3,6 +3,7 @@
 
 use crate::Planes;
 use rustium_paint::Bitmap;
+use std::sync::{Arc, Mutex};
 
 /// How the pixels of a picture are written down.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,15 +94,28 @@ impl Default for Codes {
     }
 }
 impl Codes {
-    /// Turns colours of wide spaces and with a high range into those of sRGB.
-    /// What does not fit is cut off.
-    fn plain(&self, pixels: &mut [[u8; 4]]) {
+    /// What was meant if some of it is not said: old weights are of television,
+    /// which had colours of its own.
+    fn guessed(self, weights: Weights) -> Codes {
+        Codes { primaries: if self.primaries == 2 && weights == Weights::Bt601 { 6 } else { self.primaries }, ..self }
+    }
+    /// What turns colours of other spaces and with a high range into those of
+    /// sRGB, if that is needed. What does not fit is cut off.
+    pub(crate) fn plain(&self) -> Option<Arc<Plain>> {
         let to = match self.primaries {
+            5 => [[1.0440, -0.0440, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0118, 0.9882]],
+            6 | 7 => [[0.9395, 0.0502, 0.0103], [0.0178, 0.9658, 0.0164], [-0.0016, -0.0044, 1.0060]],
             9 => [[1.6605, -0.5876, -0.0728], [-0.1246, 1.1329, -0.0083], [-0.0182, -0.1006, 1.1187]],
             12 => [[1.2249, -0.2247, 0.0], [-0.0420, 1.0419, 0.0], [-0.0197, -0.0786, 1.0979]],
             _ if matches!(self.transfer, 16 | 18) => [[1.0f32, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-            _ => return,
+            _ => return None,
         };
+        // Videos have many pictures of the same kind.
+        static LAST: Mutex<Option<((u8, u8), Arc<Plain>)>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, p)) = last.as_ref().filter(|l| l.0 == (self.primaries, self.transfer)) {
+            return Some(p.clone());
+        }
         let light = |v: f32| match self.transfer {
             // White on paper has 203 candelas (ITU-R BT.2408).
             16 => {
@@ -120,12 +134,35 @@ impl Codes {
                 ((if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }) * 255.0).round() as u8
             })
             .collect();
+        let p = Arc::new(Plain { from, to, back });
+        *last = Some(((self.primaries, self.transfer), p.clone()));
+        Some(p)
+    }
+}
+/// Goes from the values of one colour space to light, from there to that of
+/// the primaries of sRGB, and to its values.
+pub(crate) struct Plain {
+    from: Vec<f32>,
+    to: [[f32; 3]; 3],
+    back: Vec<u8>,
+}
+impl Plain {
+    pub(crate) fn apply(&self, pixels: &mut [[u8; 4]]) {
+        let Plain { from, to, back } = self;
+        // Neighbours are often the same.
+        let mut last = ([0u8; 3], [0u8; 3]);
         for p in pixels {
+            let now = [p[0], p[1], p[2]];
+            if now == last.0 {
+                p[..3].copy_from_slice(&last.1);
+                continue;
+            }
             let l = [from[p[0] as usize], from[p[1] as usize], from[p[2] as usize]];
-            for (v, m) in p.iter_mut().zip(&to) {
+            for (v, m) in p.iter_mut().zip(to) {
                 let x = m[0] * l[0] + m[1] * l[1] + m[2] * l[2];
                 *v = back[(x.clamp(0.0, 1.0) * 4095.0).round() as usize];
             }
+            last = (now, [p[0], p[1], p[2]]);
         }
     }
 }
@@ -164,7 +201,9 @@ impl<B: AsRef<[u8]>> Raw<B> {
                     if blue_first { [p[2], p[1], p[0], a] } else { [p[0], p[1], p[2], a] }
                 }));
             }
-            self.codes.plain(&mut out);
+            if let Some(p) = self.codes.plain() {
+                p.apply(&mut out);
+            }
             return Some(out);
         }
         let (kr, kb) = self.weights.of();
@@ -196,7 +235,9 @@ impl<B: AsRef<[u8]>> Raw<B> {
                 out.push([to(rv * v), to(-gu * u - gv * v), to(bu * u), a]);
             }
         }
-        self.codes.plain(&mut out);
+        if let Some(p) = self.codes.guessed(self.weights).plain() {
+            p.apply(&mut out);
+        }
         Some(out)
     }
 

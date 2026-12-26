@@ -1211,12 +1211,18 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 return Err(dom_error(vm, "InvalidStateError", "The source image could not be decoded."));
             };
             let b = if b.vector.is_some() { b.drawn_at(b.size.0.round() as u32, b.size.1.round() as u32).unwrap_or(b) } else { b };
+            if b.width == 0 || b.height == 0 || b.size.0 <= 0.0 || b.size.1 <= 0.0 {
+                return Err(dom_error(vm, "InvalidStateError", "The source image width or height is 0."));
+            }
+            let how = vm.to_int32(arg(args, 9))?;
+            // Some want it as it is in the file.
+            let b = if how & 1 != 0 && b.turned > 1 { Rc::new(b.unturned()) } else { b };
             let mut n = [0; 6];
             for (i, n) in n.iter_mut().enumerate() {
                 *n = vm.to_int32(arg(args, i + 1))?;
             }
             let area = [n[0], n[1], if n[2] == 0 { b.width as i32 } else { n[2] }, if n[3] == 0 { b.height as i32 } else { n[3] }];
-            if area[2] as i64 * area[3] as i64 > MAX_AREA as i64 {
+            if area[2] as i64 * area[3] as i64 > MAX_AREA as i64 || (n[4] as u32).max(n[5] as u32) > 1 << 16 || n[4] as u32 as u64 * n[5] as u32 as u64 > MAX_AREA as u64 {
                 return Err(dom_error(vm, "InvalidStateError", "The ImageBitmap could not be allocated."));
             }
             let mut out = crop(&b, area);
@@ -1227,7 +1233,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 (w, h) => (w as u32, h as u32),
             };
             if (w, h) != (out.width, out.height) {
-                out = out.scaled(w, h);
+                out = if how & 2 != 0 { out.scaled_hard(w, h) } else { out.scaled(w, h) };
                 out.size = (w as f32, h as f32);
             }
             let turn = |l: &[[u8; 4]]| l.chunks(out.width as usize).rev().flatten().copied().collect::<Vec<_>>();
