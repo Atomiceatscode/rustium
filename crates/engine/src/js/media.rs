@@ -27,6 +27,8 @@ pub(crate) struct Media {
     ended: bool,
     /// All of a file has come.
     whole: bool,
+    /// What files have said about their keys, until scripts are told.
+    secrets: Vec<(&'static str, Vec<u8>)>,
 }
 
 /// Where data comes from: the file of the element, or a source buffer.
@@ -109,6 +111,10 @@ impl Media {
         for i in items {
             let mut p = match i {
                 Item::Packet(p) => p,
+                Item::Secret(kind, data) => {
+                    self.secrets.push((kind, data));
+                    continue;
+                }
                 i => {
                     if let Item::Start { tracks, .. } = &i {
                         s.need_key = [true; 2];
@@ -285,7 +291,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let core = core(vm);
             let (deliver, load) = (core.env.fetcher.deliver(), core.load);
             let player = Player::new(move || deliver(Reply { load, kind: Load::Media(id), result: Ok(Payload::Nothing) }));
-            let m = Media { player, node, sources: HashMap::new(), seen: 0, hidden: false, picture: None, clean: true, tap: None, ended: false, whole: false };
+            let m = Media { player, node, sources: HashMap::new(), seen: 0, hidden: false, picture: None, clean: true, tap: None, ended: false, whole: false, secrets: Vec::new() };
             core.media.insert(id, m);
             Ok(Value::Num(id as f64))
         }),
@@ -326,6 +332,38 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 out.push(Value::Bool(tracks.iter().any(|t| good(t.codec))));
             }
             Ok(Value::Obj(vm.new_array(out)))
+        }),
+        // What was said about keys since the last time: the kind and the data.
+        M::Fn("mediaSecrets", 1, |vm, _, args| {
+            let l = std::mem::take(&mut media(vm, args)?.secrets);
+            let mark = vm.mark();
+            let mut out = Vec::new();
+            for (kind, data) in l {
+                let kind = vm.new_str(kind);
+                vm.keep(kind);
+                let data = Value::Obj(vm.new_buffer(data));
+                vm.keep(data);
+                out.extend([kind, data]);
+            }
+            let l = Value::Obj(vm.new_array(out));
+            vm.release(mark);
+            Ok(l)
+        }),
+        // `giveKeys(element, list)`: names of keys and the keys, in turn.
+        M::Fn("giveKeys", 2, |vm, _, args| {
+            let n = node_arg(vm, args, 0)?;
+            let l = vm.iter_collect(arg(args, 1))?;
+            let mut keys = rustium_media::lock::Keys::new();
+            for p in l.chunks_exact(2) {
+                let (id, key) = (vm.view_bytes(p[0]).unwrap_or_default(), vm.view_bytes(p[1]).unwrap_or_default());
+                if let Ok(k) = key[..].try_into() {
+                    keys.insert(id.to_vec(), k);
+                }
+            }
+            if let Some(m) = core(vm).media.values().find(|m| m.node == n) {
+                m.player.set_keys(keys);
+            }
+            Ok(Value::Undefined)
         }),
         // Forgets a piece that is not complete, and the kind of file if the
         // last argument is true.
@@ -427,13 +465,14 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             Ok(Value::Undefined)
         }),
         // The time, whether it passes, whether playing has failed, the numbers
-        // of pictures shown and left out, and the size of the last one.
+        // of pictures shown and left out, the size of the last one, and when it
+        // cannot go on without another key.
         M::Fn("mediaState", 1, |vm, _, args| {
             let m = media(vm, args)?;
             let size = m.picture.as_ref().map_or((0.0, 0.0), |b| b.size);
             let p = &m.player;
             let (shown, late) = p.counts();
-            let r = [p.time(), p.is_running() as u8 as f64, p.failed() as u8 as f64, shown as f64, late as f64, size.0 as f64, size.1 as f64];
+            let r = [p.time(), p.is_running() as u8 as f64, p.failed() as u8 as f64, shown as f64, late as f64, size.0 as f64, size.1 as f64, p.blocked().unwrap_or(f64::INFINITY)];
             list(vm, r)
         }),
         // `mediaControls(element, shown, playing, muted, done, loaded)`.

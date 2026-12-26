@@ -483,6 +483,7 @@ impl Core {
             ("video" | "audio", "src" | "autoplay" | "controls") if self.scripting => {
                 self.after.push_back(After::Media(n, match name.as_str() { "src" => "src", "controls" => "controls", _ => "autoplay" }));
             }
+            ("video", "disablepictureinpicture") if self.scripting && has => self.after.push_back(After::Media(n, "float")),
             ("track", "src" | "default" | "kind") if self.scripting => self.after.push_back(After::Media(n, if name == "src" { "src" } else { "default" })),
             ("details", "open") if self.scripting && was != has => self.after.push_back(After::Details(n, false)),
             ("video", "poster") => self.request_poster(n),

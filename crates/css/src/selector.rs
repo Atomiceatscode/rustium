@@ -549,6 +549,8 @@ pub mod state {
     /// What a cue says before and after the present time.
     pub const PAST: u32 = 1 << 13;
     pub const FUTURE: u32 = 1 << 14;
+    /// The video that is a picture in a picture.
+    pub const FLOATING: u32 = 1 << 15;
 }
 
 impl<'a> Parser<'a> {
@@ -1081,7 +1083,8 @@ impl<'a> Parser<'a> {
             "future" => Simple::State(FUTURE),
             "fullscreen" | "-webkit-full-screen" => Simple::Layer(3),
             "active-view-transition" => Simple::Moving(None),
-            "visited" | "autofill" | "-webkit-autofill" | "picture-in-picture" | "volume-locked" => Simple::Never,
+            "picture-in-picture" => Simple::State(FLOATING),
+            "visited" | "autofill" | "-webkit-autofill" | "volume-locked" => Simple::Never,
             "target-current" => Simple::Carousel(carousel::CURRENT, true),
             "target-before" => Simple::Carousel(carousel::BEFORE, true),
             "target-after" => Simple::Carousel(carousel::AFTER, true),

@@ -4,7 +4,7 @@ fn video(id: u32) -> Arc<Track> {
     Arc::new(Track { id, codec: Codec::H264, shape: Shape::Video { width: 16, height: 16 }, config: Vec::new(), turn: 0, aspect: 1.0 })
 }
 fn packet(t: &Arc<Track>, at: f64, key: bool) -> Packet {
-    Packet { track: t.clone(), dts: at, pts: at, duration: 0.1, key, data: [0u8; 10].into() }
+    Packet { track: t.clone(), dts: at, pts: at, duration: 0.1, key, lock: None, data: [0u8; 10].into() }
 }
 fn packets(out: &[Item]) -> impl Iterator<Item = &Packet> {
     out.iter().filter_map(|i| if let crate::Item::Packet(p) = i { Some(p) } else { None })

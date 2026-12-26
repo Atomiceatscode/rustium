@@ -78,6 +78,11 @@ struct Context {
     /// no more than a title.
     place: [f64; 2],
     popup: bool,
+    /// It is a small window above the others, with a document that its opener
+    /// fills.
+    floats: bool,
+    /// What had the focus before this window was opened.
+    left: u32,
     /// The realm of the document that is there now.
     realm: u32,
     /// What scripts have for its window, whatever the document.
@@ -163,6 +168,8 @@ pub(crate) struct Frames {
     asked: Vec<u32>,
     /// Who sends a context somewhere, if not its own document.
     sender: Option<Rc<Heir>>,
+    /// The size that a floating window had last.
+    float_size: Option<(f32, f32)>,
     /// The histories of windows.
     sessions: HashMap<u32, Session>,
     pub reason: Reason,
@@ -595,7 +602,7 @@ impl Context {
     fn new(realm: u32, proxy: Option<ObjId>, name: String) -> Context {
         Context {
             timed: None, held: false,
-            element: None, parent: 0, opener: None, group: 0, sandbox: None, source: None, heir: None, how: How::Replace, policy: None, fresh: true, closing: false, place: [0.0; 2], popup: false,
+            element: None, parent: 0, opener: None, group: 0, sandbox: None, source: None, heir: None, how: How::Replace, policy: None, fresh: true, closing: false, place: [0.0; 2], popup: false, floats: false, left: 0,
             realm, proxy, name, open: true, loading: None, loaded: true, aside: false, put_off: None, fitted: true, fit: None, came: None, before: None, note: None, asked: false, free: true, back_to: None,
         }
     }
@@ -668,7 +675,59 @@ fn open_window(vm: &mut Vm, opened: bool, name: String, size: Option<(f32, f32)>
         }
     });
     within(vm, 0, |vm| core(vm).actions.push(Action::Popup(ctx)));
+    frames(vm).contexts[ctx as usize].left = frames(vm).focus;
+    move_focus(vm, ctx);
     Some(ctx)
+}
+/// The size of a floating window: neither too small nor all of the screen.
+fn float_size(vm: &Vm, (w, h): (f32, f32)) -> (f32, f32) {
+    let screen = core_ref(vm).viewport().device();
+    (w.min((screen.0 * 0.8).floor()).max(240.0), h.min((screen.1 * 0.8).floor()).max(52.0))
+}
+/// The window that floats above others for one.
+fn float_of(vm: &Vm, ctx: u32) -> Option<u32> {
+    core_ref(vm).frames.contexts.iter().position(|c| c.open && c.floats && c.opener == Some(ctx)).map(|c| c as u32)
+}
+/// `floatWindow(width, height, fresh, quirks)`: opens a window with an empty
+/// document that floats above the others, in place of the one before.
+fn float_window(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+    begin(vm);
+    let me = here(vm);
+    if let Some(old) = float_of(vm, me) {
+        close(vm, old);
+        frames(vm).sessions.remove(&old);
+    }
+    let (w, h) = (number(vm, args, 0)? as f32, number(vm, args, 1)? as f32);
+    let (fresh, quirks) = (vm.truthy(arg(args, 2)), vm.truthy(arg(args, 3)));
+    let last = frames(vm).float_size.filter(|_| !fresh);
+    let wanted = if w > 0.0 { (w, h) } else { (400.0, 300.0) };
+    let size = float_size(vm, last.unwrap_or(wanted));
+    let Some(ctx) = open_window(vm, true, String::new(), Some(size), None) else { return Ok(Value::Null) };
+    let c = &mut frames(vm).contexts[ctx as usize];
+    (c.floats, c.popup) = (true, true);
+    frames(vm).float_size = Some(size);
+    enter_context(vm, ctx, |vm| {
+        let core = core(vm);
+        if !quirks {
+            core.doc.quirks = QuirksMode::NoQuirks;
+        }
+        let v = core.viewport();
+        core.set_viewport(Viewport { floats: true, ..v });
+    });
+    Ok(window_for(vm, ctx))
+}
+/// Gives this floating window another size.
+fn resize_float(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+    let size = (number(vm, args, 0)? as f32, number(vm, args, 1)? as f32);
+    let (width, height) = float_size(vm, size);
+    frames(vm).float_size = Some((width, height));
+    let core = core(vm);
+    let v = core.viewport();
+    if (v.width, v.height) != (width, height) {
+        core.set_viewport(Viewport { width, height, ..v });
+        core.tasks.push_back(Task::Event { target: None, kind: "resize", bubbles: false });
+    }
+    Ok(Value::Undefined)
 }
 /// Shows an address in a new window that nobody has a handle for.
 pub(crate) fn open_alone(vm: &mut Vm, url: Url) {
@@ -1641,8 +1700,12 @@ fn leave(vm: &mut Vm, ctx: u32, quietly: bool) {
 }
 fn say_goodbye(vm: &mut Vm, ctx: u32, quietly: bool) {
     let realm = realm_of_context(vm, ctx);
-    within(vm, realm, |vm| js(vm).scripts.leaving = true);
-    let inner: Vec<u32> = children(vm, ctx);
+    within(vm, realm, |vm| {
+        told(vm, "endFloat", &[]);
+        js(vm).scripts.leaving = true;
+    });
+    let mut inner: Vec<u32> = children(vm, ctx);
+    inner.extend(float_of(vm, ctx));
     for c in inner {
         close(vm, c);
     }
@@ -1679,11 +1742,22 @@ fn close(vm: &mut Vm, ctx: u32) {
     (c.open, c.closing, c.loaded, c.loading) = (false, true, true, None);
     let n = c.element;
     n.map(|n| f.of_element.remove(&n));
-    for at in [&mut f.over, &mut f.focus, &mut f.pressed] {
+    for at in [&mut f.over, &mut f.pressed] {
         if *at == ctx {
             *at = 0;
         }
     }
+    let before = focus_after(f, ctx);
+    // The focus goes back to the window before it, or to what is around it.
+    if f.focus == ctx {
+        move_focus(vm, before);
+    }
+}
+/// What gets the focus when this context, which has it, goes.
+fn focus_after(f: &Frames, ctx: u32) -> u32 {
+    let c = &f.contexts[ctx as usize];
+    let next = if c.element.is_some() { c.parent } else { c.left };
+    if f.contexts[next as usize].open { next } else { 0 }
 }
 /// An `<iframe>` was taken out of its document.
 pub(super) fn departed(vm: &mut Vm, n: NodeId) {
@@ -2093,6 +2167,11 @@ pub(crate) fn carry_out(vm: &mut Vm) {
                 break;
             }
             match a {
+                // Floating windows only ever show what their openers put there.
+                Action::Navigate { .. } | Action::Reload if frames(vm).contexts[ctx as usize].floats => {
+                    close(vm, ctx);
+                    frames(vm).sessions.remove(&ctx);
+                }
                 Action::Navigate { url, request, replace } => {
                     let how = if replace { How::Replace } else { How::Push };
                     load(vm, ctx, url, request, how);
@@ -2107,7 +2186,7 @@ pub(crate) fn carry_out(vm: &mut Vm) {
                     }
                 }
                 Action::Close if ctx != 0 && outside(vm, ctx).is_none() => {
-                    if !about_to_leave(vm, ctx) {
+                    if !frames(vm).contexts[ctx as usize].floats && !about_to_leave(vm, ctx) {
                         continue;
                     }
                     close(vm, ctx);
@@ -2288,15 +2367,65 @@ pub(crate) fn pointer_over(vm: &mut Vm, ctx: u32) -> Option<u32> {
 pub(crate) fn press(vm: &mut Vm, ctx: u32) {
     let f = frames(vm);
     f.pressed = ctx;
-    let old = std::mem::replace(&mut f.focus, ctx);
-    if old != ctx {
-        enter_context(vm, old, |vm| crate::interact::set_focus(vm, None));
-        let mut c = ctx;
-        while let Context { element: element @ Some(_), parent, .. } = frames(vm).contexts[c as usize] {
-            enter_context(vm, parent, |vm| crate::interact::set_focus(vm, element));
-            c = parent;
-        }
+    move_focus(vm, ctx);
+}
+/// Gives a context the focus, with the events that tell of it. Those of the
+/// current document come at once, the others soon.
+fn move_focus(vm: &mut Vm, ctx: u32) {
+    let old = std::mem::replace(&mut frames(vm).focus, ctx);
+    if old == ctx {
+        return;
     }
+    let way = |vm: &Vm, c: u32| std::iter::successors(Some(c), |&c| outside(vm, c)).collect::<Vec<_>>();
+    let (from, to) = (way(vm, old), way(vm, ctx));
+    let open = |vm: &Vm, c: u32| core_ref(vm).frames.contexts[c as usize].open;
+    if from.last() == to.last() {
+        for &c in from.iter().filter(|c| !to.contains(c)) {
+            if open(vm, c) {
+                enter_context(vm, c, |vm| crate::interact::set_focus(vm, None));
+            }
+        }
+        for pair in to.windows(2) {
+            let element = frames(vm).contexts[pair[0] as usize].element;
+            enter_context(vm, pair[1], |vm| crate::interact::set_focus(vm, element));
+        }
+    } else if open(vm, old) {
+        // A window that is left keeps its focused element.
+        enter_context(vm, old, |vm| crate::interact::element_focus(vm, false));
+    }
+    let me = here(vm);
+    for (c, kind) in [(old, "blur"), (ctx, "focus")] {
+        if !open(vm, c) {
+            continue;
+        }
+        enter_context(vm, c, |vm| match c == me {
+            true => crate::interact::window_focus(vm, kind),
+            false => core(vm).tasks.push_back(Task::Focus(kind)),
+        });
+    }
+    if from.last() != to.last() && frames(vm).focus == ctx {
+        enter_context(vm, ctx, |vm| crate::interact::element_focus(vm, true));
+    }
+}
+/// An element of this document gets the focus, and with it the document, if it
+/// belongs to the window that has the focus.
+pub(crate) fn take_focus(vm: &mut Vm, n: NodeId) {
+    // Frames pass it on.
+    if core(vm).frames.is_empty() || frames(vm).of_element.contains_key(&n) {
+        return;
+    }
+    let (me, focus) = (here(vm), frames(vm).focus);
+    if top_of(vm, me) == top_of(vm, focus) {
+        move_focus(vm, me);
+    }
+}
+/// Whether this document or one in it has the focus.
+fn has_focus(vm: &mut Vm, _: Value, _: &[Value]) -> Res {
+    if core(vm).frames.is_empty() {
+        return Ok(Value::Bool(true));
+    }
+    let (me, focus) = (here(vm), frames(vm).focus);
+    Ok(Value::Bool(std::iter::successors(Some(focus), |&c| outside(vm, c)).any(|c| c == me)))
 }
 /// A service worker has the document go elsewhere.
 pub(super) fn send_on(vm: &mut Vm, url: Url) {
@@ -2314,14 +2443,25 @@ pub(crate) fn focus_on(vm: &mut Vm, n: NodeId) {
     let me = here(vm);
     let inner = frames(vm).contexts.iter().position(|c| c.open && c.element == Some(n) && c.parent == me);
     if let Some(ctx) = inner.map(|i| i as u32).filter(|&c| c != 0) {
+        move_focus(vm, ctx);
         enter_context(vm, ctx, focus_window);
     }
+}
+/// Whether all documents around this one have its origin.
+pub(crate) fn all_around_same(vm: &Vm) -> bool {
+    core_ref(vm).frames.is_empty() || std::iter::successors(Some(here(vm)), |&c| outside(vm, c)).all(|c| is_same_origin(vm, realm_of_context(vm, c)))
 }
 /// `window.focus()`: what is typed goes to this document.
 pub(super) fn focus_window(vm: &mut Vm) {
     let me = here(vm);
-    if !core(vm).frames.is_empty() {
-        frames(vm).focus = me;
+    if !core(vm).frames.is_empty() && frames(vm).contexts[me as usize].open {
+        let old = frames(vm).focus;
+        move_focus(vm, me);
+        // It is the document that has it then, not a frame in it.
+        let frame = core(vm).focused.filter(|n| frames(vm).of_element.contains_key(n));
+        if old != me && frame.is_some() {
+            crate::interact::set_focus(vm, None);
+        }
     }
     crate::service::focused(core(vm).load);
 }
@@ -2334,7 +2474,7 @@ pub(crate) fn tab_into(vm: &mut Vm, n: NodeId, back: bool) {
     let me = here(vm);
     let inner = frames(vm).contexts.iter().position(|c| c.open && c.element == Some(n) && c.parent == me);
     let Some(ctx) = inner.map(|i| i as u32).filter(|&c| c != 0) else { return };
-    frames(vm).focus = ctx;
+    move_focus(vm, ctx);
     enter_context(vm, ctx, |vm| {
         crate::service::focused(core(vm).load);
         crate::interact::enter_frame(vm, back)
@@ -2348,8 +2488,7 @@ pub(crate) fn tab_out(vm: &mut Vm, back: bool) -> bool {
     }
     let me = here(vm);
     let Some(parent) = outside(vm, me) else { return false };
-    crate::interact::set_focus(vm, None);
-    frames(vm).focus = parent;
+    move_focus(vm, parent);
     enter_context(vm, parent, |vm| crate::interact::leave_frame(vm, back));
     true
 }
@@ -2375,14 +2514,19 @@ pub(crate) fn activate(vm: &mut Vm, ctx: u32) {
         around.push(c);
     }
     let window = around[around.len() - 1];
+    // A floating window and its opener count as one, but for the opener's frames.
+    let float = float_of(vm, window);
+    let opener = Some(&frames(vm).contexts[window as usize]).filter(|c| c.floats).and_then(|c| c.opener);
     for c in 0..frames(vm).contexts.len() as u32 {
         if !frames(vm).contexts[c as usize].open {
             continue;
         }
-        let inside = top_of(vm, c) == window;
+        let above = top_of(vm, c);
+        let inside = above == window || float == Some(above);
+        let near = float == Some(c) || opener == Some(c);
         enter_context(vm, c, |vm| {
             let core = core(vm);
-            if around.contains(&c) || core.origin == origin && inside {
+            if near || around.contains(&c) || core.origin == origin && inside {
                 core.activation = Some(Activation { until: Some(now + ACTIVE) });
                 core.activations += 1;
             }
@@ -2484,7 +2628,7 @@ fn relative(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
         return Ok(match what.as_str() {
             "element" => Value::Null,
             "length" => Value::Num(0.0),
-            "closed" | "popup" => Value::Bool(false),
+            "closed" | "popup" | "floats" => Value::Bool(false),
             "left" | "top edge" => Value::Num(0.0),
             "opener" | "disown" => Value::Null,
             _ => Value::Obj(vm.global_this),
@@ -2510,6 +2654,10 @@ fn relative(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
                 "left" => Value::Num(c.place[0]),
                 _ => Value::Num(c.place[1]),
             }
+        }
+        "floats" => {
+            let top = top_of(vm, me);
+            Value::Bool(frames(vm).contexts[top as usize].floats)
         }
         "disown" => {
             frames(vm).contexts[me as usize].opener = None;
@@ -3042,6 +3190,12 @@ pub(super) const NATIVES: &[M] = &[
         Ok(Value::Undefined)
     }),
     M::Fn("windowName", 0, window_name),
+    M::Fn("floatWindow", 4, float_window),
+    M::Fn("floatSize", 2, resize_float),
+    M::Fn("hasFocus", 0, has_focus),
+    // Whether videos can float. There is no window for them yet where somebody
+    // would see it.
+    M::Fn("mayFloat", 0, |_, _, _| Ok(Value::Bool(rustium_media::is_silent()))),
     // Sends a message to this window from the one whose code called.
     M::Fn("post", 1, |vm, _, args| {
         let me = here(vm);
@@ -3085,6 +3239,12 @@ pub(super) const NATIVES: &[M] = &[
     M::Fn("mayFullscreen", 0, |vm, _, _| {
         if !core(vm).frames.is_empty() && !is_shown(vm) {
             return Ok(Value::Bool(false));
+        }
+        if !core(vm).frames.is_empty() {
+            let top = top_of(vm, here(vm));
+            if frames(vm).contexts[top as usize].floats {
+                return Ok(Value::Bool(false));
+            }
         }
         let c = core_ref(vm);
         Ok(Value::Bool(c.rules.features.allows("fullscreen", &c.origin, &c.origin)))

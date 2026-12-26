@@ -1,6 +1,7 @@
 //! WebM and Matroska files (RFC 8794 and RFC 9559).
 
 use crate::bits::{Bytes, Tail};
+use crate::lock::{self, Guard};
 use crate::{Broken, Codec, Item, Packet, Read, Shape, Track};
 use std::sync::Arc;
 
@@ -31,6 +32,7 @@ struct Stream {
     step: f64,
     /// Vorbis packets tell how long they are along with the one before.
     vorbis: Option<(Box<crate::vorbis::Setup>, usize)>,
+    guard: Option<Arc<Guard>>,
 }
 
 const EBML: u32 = 0x1a45_dfa3;
@@ -174,6 +176,9 @@ impl Webm {
                 }
                 self.started = true;
                 out.push(Item::Start { tracks: self.streams.iter().map(|s| s.track.clone()).collect(), duration: self.duration });
+                for g in self.streams.iter().filter_map(|s| s.guard.as_ref()) {
+                    out.push(Item::Secret("webm", g.key.clone()));
+                }
             }
             0xe7 => self.cluster = uint(b) as i64,
             0xa3 => self.block(b, None, None, out)?,
@@ -218,6 +223,10 @@ impl Webm {
         s.last = Some(pts);
         let whole = length.map(|n| n as f64 * self.unit / frames.len() as f64);
         for data in frames {
+            let (data, lock) = match &s.guard {
+                Some(g) => lock::webm(data, g)?,
+                None => (data, None),
+            };
             let own = match (&mut s.vorbis, &s.track.shape) {
                 (Some((setup, last)), Shape::Audio { rate, .. }) => setup.block(data).map(|n| {
                     let old = std::mem::replace(last, n);
@@ -229,7 +238,7 @@ impl Webm {
             // Without any hint, a usual length until the next frame tells.
             let guess = if s.step.is_finite() { s.step } else { 1.0 / 30.0 };
             let duration = whole.or(own).or(s.every).unwrap_or(guess);
-            out.push(Item::Packet(Packet { track: s.track.clone(), dts: pts, pts, duration, key, data: data.into() }));
+            out.push(Item::Packet(Packet { track: s.track.clone(), dts: pts, pts, duration, key, lock, data: data.into() }));
             pts += duration;
         }
         Ok(())
@@ -297,7 +306,7 @@ pub(crate) fn opus_length(b: &[u8]) -> Option<f64> {
 /// What a track is, or its number if it cannot be played.
 fn stream(b: Bytes) -> Read<Result<Stream, u32>> {
     let (mut id, mut name, mut config, mut every) = (0, String::new(), Vec::new(), None);
-    let (mut width, mut height, mut rate, mut channels, mut bits, mut locked) = (0, 0, 8000.0, 1, 16, false);
+    let (mut width, mut height, mut rate, mut channels, mut bits, mut locked, mut guard) = (0, 0, 8000.0, 1, 16, false, None);
     elements(b, |tag, b| {
         match tag {
             0xd7 => id = uint(b) as u32,
@@ -305,7 +314,10 @@ fn stream(b: Bytes) -> Read<Result<Stream, u32>> {
             0x63a2 => config = b.0.to_vec(),
             0x23_e383 => every = Some(uint(b) as f64 / 1e9),
             // The contents are packed or encrypted.
-            0x6d80 => locked = true,
+            0x6d80 => {
+                guard = encryption(b)?;
+                locked = guard.is_none();
+            }
             0xe0 => elements(b, |tag, b| {
                 match tag {
                     0xb0 => width = uint(b) as u32,
@@ -355,7 +367,42 @@ fn stream(b: Bytes) -> Read<Result<Stream, u32>> {
         false => Shape::Audio { rate: rate as u32, channels },
     };
     let vorbis = if codec == Codec::Vorbis { crate::vorbis::Setup::new(&config).ok().map(|s| (Box::new(s), 0)) } else { None };
-    Ok(Ok(Stream { vorbis, track: Arc::new(Track { id, codec, shape, config, turn: 0, aspect: 1.0 }), every, last: None, step: f64::INFINITY }))
+    Ok(Ok(Stream { guard, vorbis, track: Arc::new(Track { id, codec, shape, config, turn: 0, aspect: 1.0 }), every, last: None, step: f64::INFINITY }))
+}
+
+/// How a `ContentEncodings` element says that a track is encrypted. Nothing if
+/// it is something else.
+fn encryption(b: Bytes) -> Read<Option<Arc<Guard>>> {
+    let (mut key, mut kind, mut algo, mut mode, mut count) = (Vec::new(), 0, 0, 1, 0);
+    elements(b, |tag, b| {
+        if tag != 0x6240 {
+            return Ok(());
+        }
+        count += 1;
+        elements(b, |tag, b| {
+            match tag {
+                0x5033 => kind = uint(b),
+                0x5035 => elements(b, |tag, b| {
+                    match tag {
+                        0x47e1 => algo = uint(b),
+                        0x47e2 => key = b.0.to_vec(),
+                        0x47e7 => elements(b, |tag, b| {
+                            if tag == 0x47e8 {
+                                mode = uint(b);
+                            }
+                            Ok(())
+                        })?,
+                        _ => {}
+                    }
+                    Ok(())
+                })?,
+                _ => {}
+            }
+            Ok(())
+        })
+    })?;
+    let known = count == 1 && kind == 1 && algo == 5 && mode == 1 && !key.is_empty();
+    Ok(known.then(|| Arc::new(Guard { chained: false, on: true, pattern: (0, 0), iv_size: 8, iv: Vec::new(), key })))
 }
 
 /// Turns an `OpusHead` (RFC 7845 §5.1) into the contents of a `dOps` box.

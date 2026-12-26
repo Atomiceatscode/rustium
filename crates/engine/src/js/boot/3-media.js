@@ -185,6 +185,7 @@ function startMedia(e, url, object, fail) {
   s.id = N.mediaNew(e);
   if (s.tap !== undefined) N.audio(['divert', s.tap, s.id]);
   playing.set(s.id, e);
+  partsRun[16]?.again?.(e);
   N.mediaControl(s.id, 'volume', e.muted ? 0 : s.volume);
   N.mediaControl(s.id, 'rate', s.rate);
   if (N.attribute(e, 'poster')) N.mediaControl(s.id, 'hidden', 1);
@@ -203,7 +204,8 @@ function startMedia(e, url, object, fail) {
     s.network = LOADING;
     const cross = N.attribute(e, 'crossorigin');
     const p = N.resolve(url), same = p[ORIGIN] === origin() || p[PROTOCOL] === 'data:' || p[PROTOCOL] === 'blob:';
-    N.mediaControl(s.id, 'clean', same || cross !== null ? 1 : 0);
+    s.unread = !same && cross === null;
+    N.mediaControl(s.id, 'clean', s.unread ? 0 : 1);
     let last = 0, any = false;
     const bytes = (b) => {
       if (s.turn !== turn) return;
@@ -259,6 +261,7 @@ function breakMedia(e, code, why) {
 function feedMedia(e, source, bytes, offset, from, to, sequence) {
   const s = media(e);
   const [ok, moved, duration, width, height, sound, picture, playable] = N.mediaPush(s.id, source, bytes, offset, from, to, sequence);
+  tellSecrets(e, s);
   if (duration === undefined) return [ok, moved];
   if (!playable) return [false, moved];
   s.sound ||= sound; s.picture ||= picture;
@@ -325,7 +328,7 @@ function updateMedia(e) {
   if (s.live) { updateLive(e); return; }
   showControls(e);
   if (!s.id || s.ready === 0 || s.error) return;
-  const [time, running, failed, frames] = N.mediaState(s.id);
+  const [time, running, failed, frames, , , , blocked] = N.mediaState(s.id);
   if (failed) { breakMedia(e, 3, 'The file could not be decoded.'); return; }
   marchOn(e, false);
   const l = N.mediaBuffered(s.id);
@@ -340,6 +343,10 @@ function updateMedia(e) {
     if (end === all) end = s.duration;
   }
   let ready = over ? 2 : end < 0 ? 1 : end >= last || end - t > 3 ? 4 : end - t > 0.15 ? 3 : 2;
+  // Without a key it does not go on, whatever is there.
+  const lacks = blocked <= t + 0.03;
+  if (lacks) ready = Math.min(ready, 2);
+  if (blocked === Infinity) s.lacks = false;
   // There has to be a picture before it can be said to be there.
   if (s.picture && frames === 0 && ready > 1) ready = 1;
   if (s.seeking) {
@@ -353,6 +360,7 @@ function updateMedia(e) {
   }
   const old = s.ready;
   s.ready = ready;
+  if (lacks && !s.lacks) { s.lacks = true; tell(e, 'waitingforkey'); }
   if (ready >= 2 && !s.begun) { s.begun = true; tell(e, 'loadeddata'); setTimeout(() => holdLoad(s, false)); }
   if (ready >= 3 && old < 3) {
     tell(e, 'canplay');
@@ -377,6 +385,12 @@ function updateMedia(e) {
     const cue = s.paused || s.seeking ? 100 : Math.max(1, untilCue(e, time) * 1000 / (s.rate || 1) + 1);
     s.timer = setTimeout(() => updateMedia(e), left > 0 ? Math.min(100, cue, Math.max(10, left * 1000)) : 100);
   }
+}
+/** Tells of initialization data that a file has. Pages do not learn what is in
+ * files that they may not read. */
+function tellSecrets(e, s) {
+  const l = N.mediaSecrets(s.id), turn = s.turn;
+  for (let i = 0; i < l.length; i += 2) setTimeout(() => { if (s.turn === turn) keysPart().encrypted(e, s.unread ? '' : l[i], s.unread ? null : l[i + 1]); });
 }
 const tellPlaying = (e) => {
   const s = media(e);
@@ -419,17 +433,21 @@ register('mediaNews', (id) => {
   if (!e) return;
   const s = media(e), [, , , , , width, height] = N.mediaState(id);
   if (s.ready > 0 && width > 0 && (width !== s.width || height !== s.height)) { s.width = width; s.height = height; tell(e, 'resize'); }
-  if (s.seeking || s.ready < 2 || N.mediaState(id)[2]) updateMedia(e);
+  const state = N.mediaState(id);
+  if (s.seeking || s.ready < 2 || state[2] || state[7] < Infinity) updateMedia(e);
   if (s.captured) captureFrame(e);
   if (s.frames.length) {
     const time = N.now(), [t, , , shown] = N.mediaState(id);
     for (const [, f] of s.frames.splice(0)) call(f, undefined, time, { presentationTime: time, expectedDisplayTime: time, width: s.width, height: s.height, mediaTime: t, presentedFrames: shown });
   }
 });
+/** The document goes. */
+register('endFloat', () => partsRun[15]?.end());
 /** An attribute that says what to play has changed, or a `source` has come. */
 register('mediaChanged', (e, why) => {
   if (why === 'tracks' || !isMedia(e)) { trackChanged(e, why); return; }
   const s = media(e);
+  if (why === 'float') { partsRun[15]?.stop(e); return; }
   if (why !== 'source') { showCues(e); showPlaying(e, s); }
   if (why === 'src') { if (N.attribute(e, 'src') !== null) { s.object = null; loadMedia(e); } }
   else if (why === 'loading') s.wake?.();
@@ -438,7 +456,7 @@ register('mediaChanged', (e, why) => {
     if (N.attribute(e, 'src') === null && s.object === null && s.network === EMPTY) chooseMedia(e);
     else if (s.last && s.network === NO_SOURCE) { s.last = false; queueMicrotask(s.next); }
   } else if (why === 'gone') {
-    queueMicrotask(() => { if (!e.isConnected) e.pause(); });
+    queueMicrotask(() => { if (!e.isConnected && partsRun[15]?.video !== e) e.pause(); });
     showControls(e);
   } else updateMedia(e);
 });
@@ -524,12 +542,17 @@ fill(cls('HTMLMediaElement'), {
     s.object = v ?? null; loadMedia(this);
     if (over) tell(this, 'ratechange');
   },
-  get mediaKeys() { return null; }, setMediaKeys() { return Promise.reject(error('NotSupportedError', 'Not supported.')); },
   setSinkId() { return Promise.resolve(); }, get sinkId() { return ''; },
 });
 const preload = Object.getOwnPropertyDescriptor(cls('HTMLMediaElement').prototype, 'preload');
 // Nothing of a stream can be loaded ahead.
 extend(cls('HTMLMediaElement').prototype, { get preload() { return isStream(media(this).object) ? 'none' : call(preload.get, this); }, set preload(v) { call(preload.set, this, v); } });
+N.handlers(cls('HTMLMediaElement').prototype, ['encrypted', 'waitingforkey']);
+if (global.isSecureContext) extend(cls('HTMLMediaElement').prototype, {
+  get mediaKeys() { if (!isMedia(this)) throw new TypeError('Illegal invocation'); return partsRun[16]?.keysOf(this) ?? null; },
+  async setMediaKeys(mediaKeys) { if (!isMedia(this)) throw new TypeError('Illegal invocation'); need(arguments, 1, 'setMediaKeys', 'HTMLMediaElement'); return keysPart().set(this, mediaKeys ?? null); },
+});
+N.handlers(cls('HTMLVideoElement').prototype, ['enterpictureinpicture', 'leavepictureinpicture']);
 let frameId = 0;
 fill(cls('HTMLVideoElement'), {
   get videoWidth() { return media(this).ready ? media(this).width : 0; }, get videoHeight() { return media(this).ready ? media(this).height : 0; },
@@ -540,7 +563,7 @@ fill(cls('HTMLVideoElement'), {
     media(this).frames.push([++frameId, f]); return frameId;
   },
   cancelVideoFrameCallback(id) { const s = media(this); s.frames = s.frames.filter((f) => f[0] !== id); },
-  requestPictureInPicture() { return Promise.reject(error('NotSupportedError', 'Not supported.')); },
+  async requestPictureInPicture() { if (!isVideo(this)) throw new TypeError('Illegal invocation'); return floatPart().request(this); },
 });
 
 // ---- media sources (Media Source Extensions) -----------------------------

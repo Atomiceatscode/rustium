@@ -2,6 +2,7 @@
 
 use crate::buffer::{Buffer, Ranges};
 use crate::system::{self, Decoder, Speaker};
+use crate::lock::Keys;
 use crate::{Packet, Track};
 use rustium_paint::Bitmap;
 use std::collections::VecDeque;
@@ -62,6 +63,10 @@ struct State {
     /// Which threads have been started.
     has: [bool; 2],
     failed: bool,
+    /// What opens encrypted packets, and when the first one is shown, of sound
+    /// and of pictures, for which there is no key.
+    keys: Keys,
+    blocked: [Option<f64>; 2],
     /// Who gets the sound instead of the device.
     tap: Option<Tap>,
     /// Who hears it as well, and whether anyone would without them.
@@ -102,6 +107,7 @@ impl State {
         }
         // At the end one stream may be shorter than the other.
         self.limit = if self.complete { high.max(self.last()) } else if low.is_finite() { low } else { t };
+        self.limit = self.blocked.iter().flatten().fold(self.limit, |a, &b| a.min(b.max(t)));
         self.since = (self.playing && self.rate > 0.0 && self.limit > t).then(Instant::now);
     }
     /// The end of the last thing there.
@@ -179,7 +185,19 @@ impl Player {
         self.change(|s| {
             (s.base, s.since) = (t, None);
             s.jumps += 1;
+            s.blocked = [None; 2];
         });
+    }
+    /// Gives it the keys for encrypted packets, in place of those before.
+    pub fn set_keys(&self, keys: Keys) {
+        self.change(|s| {
+            s.keys = keys;
+            s.blocked = [None; 2];
+        });
+    }
+    /// From when on nothing can be played without another key.
+    pub fn blocked(&self) -> Option<f64> {
+        self.shared.lock().blocked.iter().flatten().copied().reduce(f64::min)
     }
     pub fn set_rate(&self, rate: f64) {
         self.change(|s| {
@@ -293,7 +311,7 @@ impl Stream {
     }
 
     fn next(&mut self, s: &mut State) -> Option<Packet> {
-        if self.jump != s.jumps {
+        if self.jump != s.jumps || s.blocked[self.video as usize].is_some() {
             return None;
         }
         let b = s.buffer(self.video);
@@ -307,8 +325,20 @@ impl Stream {
             }
             (t, p) = b.from(b.start_for(p.pts)?)?;
         }
+        let mut p = p.clone();
+        if let Some(l) = &p.lock {
+            let Some(key) = s.keys.get(&l.guard.key) else {
+                (self.at, s.blocked[self.video as usize]) = (t, Some(p.pts));
+                s.adjust();
+                return None;
+            };
+            match l.open(&p.data, key) {
+                Ok(d) => p.data = d.into(),
+                Err(_) => s.failed = true,
+            }
+        }
         self.at = t + 1;
-        Some(p.clone())
+        Some(p)
     }
 
     /// Makes the decoder give away what it holds back for the right order,
@@ -427,7 +457,15 @@ fn show(shared: &Shared) {
             s = shared.wait(s, wait);
             continue;
         }
-        let (packet, complete) = (stream.next(&mut s), s.complete);
+        let free = s.blocked[1].is_none();
+        let packet = stream.next(&mut s);
+        let blocked = s.blocked[1].is_some();
+        let complete = s.complete && !blocked;
+        if free && blocked {
+            drop(s);
+            (shared.tell)();
+            s = shared.lock();
+        }
         let starved = packet.is_none() && !complete && stream.fed && ready.is_empty() && stream.jump == s.jumps;
         let starved = starved && (first || s.playing && s.since.is_none());
         drop(s);
@@ -496,8 +534,14 @@ fn sound(shared: &Shared) {
         let held = ready.len() as f64 / (rate as f64 * channels as f64);
         // A second is enough ahead.
         if held < 1.0 && !mute {
-            let (packet, complete) = (stream.next(&mut s), s.complete);
+            let free = s.blocked[0].is_none();
+            let packet = stream.next(&mut s);
+            let blocked = s.blocked[0].is_some();
+            let complete = s.complete && !blocked;
             drop(s);
+            if free && blocked {
+                (shared.tell)();
+            }
             match stream.step(packet, complete) {
                 Step::Got(list) => {
                     for d in list {
@@ -531,7 +575,13 @@ fn sound(shared: &Shared) {
                         continue;
                     }
                 }
-                Step::Empty => s = shared.lock(),
+                Step::Empty => {
+                    s = shared.lock();
+                    if blocked && ready.is_empty() {
+                        s = shared.wait(s, 0.1);
+                        continue;
+                    }
+                }
                 Step::Broken => {
                     shared.lock().failed = true;
                     (shared.tell)();

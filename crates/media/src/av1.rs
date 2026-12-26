@@ -258,12 +258,12 @@ mod tests {
             d.raw = true;
             for (i, p) in pieces.into_iter().enumerate() {
                 let mut out = Vec::new();
-                assert!(d.push(&Packet { track: t.clone(), dts: 0.0, pts: i as f64, duration: 1.0, key: p.key, data: p.data.into() }, &mut out));
+                assert!(d.push(&Packet { track: t.clone(), dts: 0.0, pts: i as f64, duration: 1.0, key: p.key, lock: None, data: p.data.into() }, &mut out));
                 let [Decoded::Raw { pts, raw }] = &out[..] else { panic!("{}", out.len()) };
                 assert_eq!((*pts, raw.size, raw.layout.bits), (i as f64, (64, 48), 8));
                 assert!(raw.bytes[0].abs_diff(100) < 4 && raw.bytes[raw.planes[2].0].abs_diff(200) < 6);
             }
-            let bad = Packet { track: t.clone(), dts: 0.0, pts: 0.0, duration: 1.0, key: true, data: vec![0x12, 0, 0x0a, 1, 0xff, 0x32, 9, 1].into() };
+            let bad = Packet { track: t.clone(), dts: 0.0, pts: 0.0, duration: 1.0, key: true, lock: None, data: vec![0x12, 0, 0x0a, 1, 0xff, 0x32, 9, 1].into() };
             assert!(!d.push(&bad, &mut Vec::new()));
         }
     }

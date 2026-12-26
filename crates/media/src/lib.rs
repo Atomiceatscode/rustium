@@ -13,6 +13,7 @@ pub mod codecs;
 pub mod desk;
 mod flac;
 mod flac_frame;
+pub mod lock;
 mod mp4;
 mod mux;
 mod ogg;
@@ -107,6 +108,8 @@ pub struct Packet {
     pub duration: f64,
     /// Whether decoding can start here.
     pub key: bool,
+    /// How it is encrypted, if it is.
+    pub lock: Option<lock::Lock>,
     pub data: Arc<[u8]>,
 }
 
@@ -117,6 +120,9 @@ pub enum Item {
     /// made of pieces it can come again.
     Start { tracks: Vec<Arc<Track>>, duration: Option<f64> },
     Packet(Packet),
+    /// What somebody needs to know to get keys for the file, in one of the
+    /// forms of the registry of initialization data.
+    Secret(&'static str, Vec<u8>),
 }
 
 #[derive(Clone, Debug, PartialEq)]

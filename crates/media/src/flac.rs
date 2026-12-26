@@ -112,7 +112,7 @@ impl Flac {
                 }
             };
             let (pts, duration) = (self.done as f64 / rate as f64, head.samples as f64 / rate as f64);
-            out.push(Item::Packet(Packet { track: track.clone(), dts: pts, pts, duration, key: true, data: b[..len].into() }));
+            out.push(Item::Packet(Packet { track: track.clone(), dts: pts, pts, duration, key: true, lock: None, data: b[..len].into() }));
             self.done += head.samples as u64;
             self.at += len as u64;
             self.looked = 0;

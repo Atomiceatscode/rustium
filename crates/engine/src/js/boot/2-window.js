@@ -1826,7 +1826,7 @@ const view = (i) => () => N.viewport()[i];
 for (const [name, get] of Object.entries({
   self: () => win, frames: () => win, parent: () => N.window('parent'),
   innerWidth: () => Math.round(N.viewport()[0]), innerHeight: () => Math.round(N.viewport()[1]),
-  outerWidth: () => Math.round(N.viewport()[0]), outerHeight: () => Math.round(N.viewport()[1]) + 78,
+  outerWidth: () => Math.round(N.viewport()[0]), outerHeight: () => Math.round(N.viewport()[1]) + (N.window('floats') ? 0 : 78),
   devicePixelRatio: view(2), scrollX: view(4), scrollY: view(5), pageXOffset: view(4), pageYOffset: view(5),
   screenX: () => N.window('left'), screenY: () => N.window('top edge'), screenLeft: () => N.window('left'), screenTop: () => N.window('top edge'),
   screen: () => screen, performance: () => performance, visualViewport: () => visualViewport, length: () => N.window('length'),
@@ -1842,6 +1842,13 @@ const fixed = (name, get, set) => Object.defineProperty(global, name, { get, set
   fixed('window', window);
   for (const [k, { get, set }] of Object.entries(d)) fixed(k, get, set);
 }
+/** Of all windows, scripts may only change the size of those that float above the others. */
+const resizeFloat = (how, w, h) => {
+  if (!N.window('floats') || global.top !== global.self) return;
+  if (N.activation() < 2) throw error('NotAllowedError', `Failed to execute '${how}' on 'Window': ${how}() requires user activation in document picture-in-picture`);
+  N.useActivation();
+  N.floatSize(w, h);
+};
 const windowFeatures = (s) => {
   const out = new Map();
   for (const [, name, value = ''] of s.toLowerCase().matchAll(/([^\t\n\f\r =,]+)(?:[\t\n\f\r ]*=[\t\n\f\r =]*([^\t\n\f\r =,]*))?/g))
@@ -1897,7 +1904,7 @@ extend(global, {
   },
   matchMedia(query) { windowOnly(this ?? win); need(arguments, 1, 'matchMedia', 'Window'); return new MediaQueryList(SECRET, `${query}`); },
   scroll(...a) { return scrollPage.call(this, ...a); }, scrollTo(...a) { return scrollPage.call(this, ...a); }, scrollBy(...a) { return scrollPageBy.call(this, ...a); },
-  moveTo(x, y) { windowOnly(this ?? win); need(arguments, 2, 'moveTo', 'Window'); }, moveBy(x, y) { windowOnly(this ?? win); need(arguments, 2, 'moveBy', 'Window'); }, resizeTo(width, height) { windowOnly(this ?? win); need(arguments, 2, 'resizeTo', 'Window'); }, resizeBy(x, y) { windowOnly(this ?? win); need(arguments, 2, 'resizeBy', 'Window'); }, captureEvents() {}, releaseEvents() {},
+  moveTo(x, y) { windowOnly(this ?? win); need(arguments, 2, 'moveTo', 'Window'); }, moveBy(x, y) { windowOnly(this ?? win); need(arguments, 2, 'moveBy', 'Window'); }, resizeTo(width, height) { windowOnly(this ?? win); need(arguments, 2, 'resizeTo', 'Window'); resizeFloat('resizeTo', width | 0, height | 0); }, resizeBy(x, y) { windowOnly(this ?? win); need(arguments, 2, 'resizeBy', 'Window'); const v = N.viewport(); resizeFloat('resizeBy', Math.round(v[0]) + (x | 0), Math.round(v[1]) + (y | 0)); }, captureEvents() {}, releaseEvents() {},
   find() { return false; },
   getMatchedCSSRules() { return null; },
 });

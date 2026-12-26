@@ -64,7 +64,7 @@ fill(Document, {
     return `${two(d.getMonth() + 1)}/${two(d.getDate())}/${d.getFullYear()} ${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`;
   },
   get activeElement() { return isPage(this) ? N.activeElement() : this.body ?? this.documentElement; },
-  hasFocus() { return isPage(this); },
+  hasFocus() { return isPage(this) && N.hasFocus(); },
   get visibilityState() { return isPage(this) && !N.isHidden() ? 'visible' : 'hidden'; },
   get hidden() { return !isPage(this) || N.isHidden(); },
   get webkitVisibilityState() { return this.visibilityState; }, get webkitHidden() { return this.hidden; },
@@ -110,7 +110,8 @@ fill(Document, {
   exitFullscreen() { return isPage(this) ? exitFullscreen() : Promise.reject(new TypeError('Document not active')); },
   get webkitFullscreenElement() { return this.fullscreenElement; }, get webkitFullscreenEnabled() { return this.fullscreenEnabled; }, get webkitCurrentFullScreenElement() { return this.fullscreenElement; }, get webkitIsFullScreen() { return this.fullscreen; },
   webkitExitFullscreen() { this.exitFullscreen().catch(() => {}); }, webkitCancelFullScreen() { this.exitFullscreen().catch(() => {}); },
-  get pictureInPictureElement() { return null; }, get pictureInPictureEnabled() { return false; }, get pointerLockElement() { return null; },
+  get pictureInPictureElement() { return floating(this); }, get pictureInPictureEnabled() { return isPage(this) && floatPart().enabled(); }, get pointerLockElement() { return null; },
+  async exitPictureInPicture() { if (!(this instanceof Document)) throw new TypeError('Illegal invocation'); return floatPart()[isPage(this) ? 'exit' : 'none'](); },
   exitPointerLock() {},
   get featurePolicy() { return { allowsFeature: () => true, features: () => [], allowedFeatures: () => [], getAllowlistForFeature: () => [] }; },
   queryCommandSupported(command) { need(arguments, 1, 'queryCommandSupported', 'Document'); onlyHtml(this); return editPart().query.supported(`${command}`); },
@@ -132,6 +133,8 @@ fill(Document, {
   createNSResolver(n) { return n; },
   clear() {}, captureEvents() {}, releaseEvents() {},
 });
+/** The video that floats, as a document or shadow root may know it. */
+const floating = (root) => partsRun[15]?.video && (root.nodeType !== 9 || isPage(root)) ? floatPart().within(root) : null;
 const fonts = pageFonts = new FontFaceSet(SECRET);
 {
   // Every document has its own, but with the same functions.
@@ -143,7 +146,7 @@ const fonts = pageFonts = new FontFaceSet(SECRET);
 }
 fill(ShadowRoot, {
   get activeElement() { return N.activeIn(this); },
-  get fullscreenElement() { return fullscreenIn(this); }, set fullscreenElement(v) {}, get pointerLockElement() { return null; }, get pictureInPictureElement() { return null; },
+  get fullscreenElement() { return fullscreenIn(this); }, set fullscreenElement(v) {}, get pointerLockElement() { return null; }, get pictureInPictureElement() { return floating(this); },
   getAnimations() { return []; },
 });
 

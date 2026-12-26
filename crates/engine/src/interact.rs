@@ -1117,13 +1117,28 @@ fn after_caret(v: &[u16], at: usize) -> u32 {
 }
 
 fn focus_event(vm: &mut Vm, kind: &str, n: NodeId, related: Option<NodeId>, bubbles: bool) {
+    focus_event_at(vm, kind, Target::Node(n), related, bubbles);
+}
+/// Tells the window that it has got or lost the focus.
+pub(crate) fn window_focus(vm: &mut Vm, kind: &str) {
+    focus_event_at(vm, kind, Target::Window, None, false);
+}
+/// Tells the focused element that its window, which keeps it, has got or lost
+/// the focus.
+pub(crate) fn element_focus(vm: &mut Vm, on: bool) {
+    let Some(n) = core(vm).focused else { return };
+    let kinds = if on { ["focus", "focusin"] } else { ["blur", "focusout"] };
+    focus_event(vm, kinds[0], n, None, false);
+    focus_event(vm, kinds[1], n, None, true);
+}
+fn focus_event_at(vm: &mut Vm, kind: &str, to: Target, related: Option<NodeId>, bubbles: bool) {
     if !is_listened(vm, kind) {
         return;
     }
     let mark = vm.mark();
     let (r, view) = (wrap_opt(vm, related), Value::Obj(vm.global_this));
     let e = new_event(vm, c::FOCUS_EVENT, kind, bubbles, false, &[("relatedTarget", r), ("view", view)]);
-    fire(vm, Target::Node(n), e);
+    fire(vm, to, e);
     checkpoint(vm);
     vm.release(mark);
 }
@@ -1164,8 +1179,15 @@ pub(crate) fn set_focus(vm: &mut Vm, n: Option<NodeId>) {
     }
     core_.mark(Dirty::Layout);
     if let Some(o) = old.filter(|&o| core(vm).in_page(o)) {
+        // Nothing has the focus while the old element is told.
+        core(vm).focused = None;
+        let moves = core(vm).focus_moves;
         focus_event(vm, "blur", o, n, false);
         focus_event(vm, "focusout", o, n, true);
+        if core(vm).focus_moves != moves {
+            return;
+        }
+        core(vm).focused = n.filter(|&n| core(vm).in_page(n));
     }
     if let Some(n) = n.filter(|&n| is_editing_host(core(vm), n)) {
         let host = js::wrap(vm, n);
@@ -1241,6 +1263,7 @@ pub(crate) fn focus_element(vm: &mut Vm, n: NodeId, scroll: bool) {
     core_.focus_look.get_or_insert(shown);
     core_.pointed = false;
     core(vm).start_at = Some(target);
+    js::frames::take_focus(vm, target);
     set_focus(vm, Some(target));
     js::frames::focus_on(vm, target);
     core(vm).show_for(target);
@@ -1256,6 +1279,10 @@ pub(crate) fn autofocus(vm: &mut Vm) {
         return;
     }
     let list = std::mem::take(&mut core_.autofocus);
+    if !js::frames::all_around_same(vm) {
+        return;
+    }
+    let core_ = core(vm);
     let target = core_.url.fragment.as_deref().is_some_and(|f| core_.doc.by_id(core_.doc.page, f).is_some());
     for n in list {
         let core_ = core(vm);

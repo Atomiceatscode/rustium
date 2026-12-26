@@ -2489,6 +2489,7 @@ dependencies = [
 name = "rustium-media"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "opus-pure",
  "rav1d",
  "rav1e",

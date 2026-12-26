@@ -268,6 +268,8 @@ pub(crate) fn times() -> (f64, f64) {
 pub(crate) enum Task {
     /// Fires a simple event at a node, or at the window.
     Event { target: Option<NodeId>, kind: &'static str, bubbles: bool },
+    /// The window has got (`focus`) or lost (`blur`) the focus.
+    Focus(&'static str),
     /// Tells what the page or a box in it rests at.
     Snap { at: Option<NodeId>, kind: &'static str, block: Option<NodeId>, inline: Option<NodeId> },
     /// Opens what hides the element that the address points at.

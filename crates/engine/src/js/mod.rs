@@ -939,6 +939,20 @@ const PARTS: &[Part] = &[
             "MediaStreamTrackProcessor", "MediaStreamTrackGenerator",
         ],
     },
+    Part {
+        source: include_str!("boot/float.js"),
+        url: "internal:float.js",
+        everywhere: false,
+        names: &["PictureInPictureWindow", "PictureInPictureEvent"],
+        secure: &["DocumentPictureInPicture", "DocumentPictureInPictureEvent"],
+    },
+    Part {
+        source: include_str!("boot/keys.js"),
+        url: "internal:keys.js",
+        everywhere: false,
+        names: &["MediaEncryptedEvent"],
+        secure: &["MediaKeyMessageEvent", "MediaKeySystemAccess", "MediaKeys", "MediaKeySession", "MediaKeyStatusMap"],
+    },
 ];
 /// Names in parts that workers do not have, or only some of them.
 const NOT_IN_WORKERS: &[&str] = &[
@@ -1271,6 +1285,7 @@ fn trace_core(core: &Core, out: &mut Vec<Value>) {
 pub(crate) fn run_task(vm: &mut Vm, t: Task) {
     webgl::next_task(vm);
     match t {
+        Task::Focus(kind) => crate::interact::window_focus(vm, kind),
         Task::Event { target, kind, bubbles } => {
             let target = target.map_or(Target::Window, Target::Node);
             fire_simple(vm, target, kind, bubbles, false);

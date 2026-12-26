@@ -1010,7 +1010,7 @@ const partsRun = [], shared = { Object, Reflect, Map, WeakMap, TypeError, Promis
 function lazily(i) { return partsRun[i] ??= N.part(i)(N, global, shared); }
 register('part', lazily);
 const isNavigator = (o) => { if (o !== navigator) throw new TypeError('Illegal invocation'); };
-const platformPart = () => lazily(2), devicePart = () => lazily(3), notePart = () => lazily(4), vitalsPart = () => lazily(6), filesPart = () => lazily(7), portsPart = () => lazily(11), wirePart = () => lazily(12), offersPart = () => lazily(13), codecsPart = () => lazily(14);
+const platformPart = () => lazily(2), devicePart = () => lazily(3), notePart = () => lazily(4), vitalsPart = () => lazily(6), filesPart = () => lazily(7), portsPart = () => lazily(11), wirePart = () => lazily(12), offersPart = () => lazily(13), codecsPart = () => lazily(14), floatPart = () => lazily(15), keysPart = () => lazily(16);
 register('pickFor', (e) => { filesPart().pickFor(e).catch((e) => reportError(e)); });
 if (global.isSecureContext) {
   extend(Navigator.prototype, { get storageBuckets() { isNavigator(this); return filesPart().buckets; } });
@@ -1041,6 +1041,7 @@ if (N.isPage()) {
   const offer = (target, names, check) => { for (const n of names) extend(target, { get [n]() { check(this); return offersPart()[n]; } }); };
   offer(global, ['launchQueue', 'crashReport', 'viewport', 'styleMedia'], (t) => windowOnly(t ?? global));
   offer(Navigator.prototype, ['windowControlsOverlay'], isNavigator);
+  if (global.isSecureContext) extend(global, { get documentPictureInPicture() { windowOnly(this ?? global); return floatPart().documents; } });
   {
     // What pages find of the browser itself, from its times as a shop for apps.
     const timing = () => { const t = performance.timing, s = (v) => v ? v / 1000 : 0; return { requestTime: s(t.requestStart || t.fetchStart), startLoadTime: s(t.fetchStart), commitLoadTime: s(t.responseStart), finishDocumentLoadTime: s(t.domContentLoadedEventEnd), finishLoadTime: s(t.loadEventEnd), firstPaintTime: s(t.responseEnd), firstPaintAfterLoadTime: 0, navigationType: 'Other', wasFetchedViaSpdy: false, wasNpnNegotiated: false, npnNegotiatedProtocol: 'unknown', wasAlternateProtocolAvailable: false, connectionInfo: 'http/1.1' }; };
@@ -1055,6 +1056,7 @@ if (N.isPage()) {
     offer(Navigator.prototype, ['bluetooth', 'login', 'managed', 'presentation', 'xr'], isNavigator);
     extend(Navigator.prototype, {
       async requestMIDIAccess(options = undefined) { isNavigator(this); return offersPart().requestMIDIAccess(options); },
+      async requestMediaKeySystemAccess(keySystem, supportedConfigurations) { isNavigator(this); need(arguments, 2, 'requestMediaKeySystemAccess', 'Navigator'); return keysPart().request(keySystem, supportedConfigurations); },
       async share(data = undefined) { isNavigator(this); return offersPart().share(data); },
       canShare(data = undefined) { isNavigator(this); return offersPart().canShare(data); },
     });

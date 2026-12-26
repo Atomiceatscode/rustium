@@ -1,6 +1,7 @@
 //! MP4 files (ISO/IEC 14496-12 and -14), whole ones and those in fragments.
 
 use crate::bits::{aac_shape, Bytes, Tail};
+use crate::lock::{Guard, Lock};
 use crate::{Broken, Codec, Item, Packet, Read, Shape, Track};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -24,17 +25,38 @@ const KNOWN: [&[u8; 4]; 18] = [
 
 struct Stream {
     track: Arc<Track>,
+    /// The ways in which its samples are coded and encrypted.
+    entries: Vec<Entry>,
+    /// Those for groups of samples (`seig`).
+    groups: Vec<Arc<Guard>>,
     scale: f64,
     /// Seconds by which an edit list moves the stream.
     shift: f64,
-    /// Defaults for fragments: duration, size, flags.
-    defaults: (u32, u32, u32),
+    /// Defaults for fragments: duration, size, flags and the kind of entry.
+    defaults: (u32, u32, u32, u32),
     /// Where the next fragment begins if it does not say.
     next: u64,
 }
 
+#[derive(Clone)]
+struct Entry {
+    track: Arc<Track>,
+    guard: Option<Arc<Guard>>,
+}
+/// What tells how a sample is encrypted.
+#[derive(Clone)]
+enum Secret {
+    None,
+    Known(Lock),
+    /// It is elsewhere in the file: where, and how long it is.
+    At(Arc<Guard>, u64, u8),
+}
+
 struct Sample {
     stream: usize,
+    /// Which entry it goes by.
+    entry: usize,
+    secret: Secret,
     offset: u64,
     size: u32,
     dts: u64,
@@ -142,7 +164,12 @@ impl Mp4 {
                 }
                 let Some(body) = self.file.get(self.at + skip, (size - skip) as usize) else { return Ok(()) };
                 let body = body.to_vec();
-                if &kind == b"moov" { self.movie(&body, out)? } else { self.fragment(&body, self.at)? }
+                if &kind == b"moov" {
+                    self.movie(&body, out)?;
+                } else {
+                    out.extend(secrets(&body));
+                    self.fragment(&body, self.at, skip)?;
+                }
             }
             self.at = self.at.saturating_add(size);
             self.emit(out);
@@ -156,15 +183,24 @@ impl Mp4 {
             if bytes.is_none() && s.offset >= self.file.start {
                 break;
             }
-            if let Some(b) = bytes {
+            let lock = match &s.secret {
+                Secret::None => Some(None),
+                Secret::Known(l) => Some(Some(l.clone())),
+                Secret::At(g, at, n) => match self.file.get(*at, *n as usize) {
+                    None if *at >= self.file.start => break,
+                    b => b.and_then(|b| g.sample(&mut Bytes(b), *n as usize > g.iv_size).ok()).map(Some),
+                },
+            };
+            if let (Some(b), Some(lock)) = (bytes, lock) {
                 let t = &self.streams[s.stream];
                 let dts = s.dts as f64 / t.scale + t.shift;
                 out.push(Item::Packet(Packet {
-                    track: t.track.clone(),
+                    track: t.entries.get(s.entry).map_or(&t.track, |e| &e.track).clone(),
                     dts,
                     pts: dts + s.later as f64 / t.scale,
                     duration: s.duration as f64 / t.scale,
                     key: s.key,
+                    lock,
                     data: b.into(),
                 }));
             }
@@ -172,7 +208,10 @@ impl Mp4 {
         }
         // Without an index, all of it may be needed later.
         if self.started {
-            self.file.drop_before(self.waiting.front().map_or(self.at, |s| s.offset.min(self.at)));
+            self.file.drop_before(self.waiting.front().map_or(self.at, |s| match &s.secret {
+                Secret::At(_, at, _) => s.offset.min(*at).min(self.at),
+                _ => s.offset.min(self.at),
+            }));
         }
     }
 
@@ -207,8 +246,12 @@ impl Mp4 {
         })?;
         for s in &mut self.streams {
             // Those that stay the same are told apart from changes this way.
-            if let Some(o) = old.iter().find(|o| o.track == s.track) {
-                s.track = o.track.clone();
+            let known = old.iter().flat_map(|o| &o.entries).map(|e| &e.track);
+            let known: Vec<&Arc<Track>> = known.collect();
+            for t in s.entries.iter_mut().map(|e| &mut e.track).chain([&mut s.track]) {
+                if let Some(o) = known.iter().find(|o| **o == t) {
+                    *t = (*o).clone();
+                }
             }
         }
         if let Some(mvex) = child(b, b"mvex") {
@@ -220,8 +263,8 @@ impl Mp4 {
                 if kind == b"trex" {
                     version(&mut t)?;
                     let id = t.u32()?;
-                    t.skip(4)?;
-                    let d = (t.u32()?, t.u32()?, t.u32()?);
+                    let entry = t.u32()?;
+                    let d = (t.u32()?, t.u32()?, t.u32()?, entry);
                     self.streams.iter_mut().filter(|s| s.track.id == id).for_each(|s| s.defaults = d);
                 }
                 Ok(())
@@ -232,11 +275,12 @@ impl Mp4 {
         }
         self.started = true;
         out.push(Item::Start { tracks: self.streams.iter().map(|s| s.track.clone()).collect(), duration });
+        out.extend(secrets(b));
         self.queue(samples)
     }
 
-    /// A `moof` box that begins at a position.
-    fn fragment(&mut self, b: &[u8], start: u64) -> Read<()> {
+    /// A `moof` box that begins at a position, `head` bytes before `b`.
+    fn fragment(&mut self, b: &[u8], start: u64, head: u64) -> Read<()> {
         if !self.started {
             return Err(Broken("a fragment without its beginning"));
         }
@@ -253,11 +297,8 @@ impl Mp4 {
             let id = h.u32()?;
             let Some((i, s)) = streams.iter_mut().enumerate().find(|(_, s)| s.track.id == id) else { return Ok(()) };
             let base = if flags & 1 != 0 { h.u64()? } else if flags & 0x20000 != 0 { start } else { end };
-            if flags & 2 != 0 {
-                h.skip(4)?;
-            }
             let mut d = s.defaults;
-            for (bit, v) in [(8, &mut d.0), (0x10, &mut d.1), (0x20, &mut d.2)] {
+            for (bit, v) in [(2, &mut d.3), (8, &mut d.0), (0x10, &mut d.1), (0x20, &mut d.2)] {
                 if flags & bit != 0 {
                     *v = h.u32()?;
                 }
@@ -266,6 +307,7 @@ impl Mp4 {
                 let long = version(&mut t)?.0 == 1;
                 s.next = t.either(long)?;
             }
+            let first = samples.len();
             let mut at = base;
             boxes(body.0, |kind, mut r| {
                 if kind != b"trun" {
@@ -292,13 +334,15 @@ impl Mp4 {
                     }
                     let later = if flags & 0x800 != 0 { r.u32()? as i32 as i64 } else { 0 };
                     let key = one.2 & 0x10000 == 0;
-                    samples.push(Sample { stream: i, offset: at, size: one.1, dts: s.next, later, duration: one.0, key });
+                    samples.push(Sample { stream: i, entry: (one.3 as usize).saturating_sub(1), secret: Secret::None, offset: at, size: one.1, dts: s.next, later, duration: one.0, key });
                     at = at.saturating_add(one.1 as u64);
                     s.next = s.next.saturating_add(one.0 as u64);
                 }
                 end = at;
                 Ok(())
-            })
+            })?;
+            let inside = |from: u64, n: usize| b.get(usize::try_from(from.checked_sub(start + head)?).ok()?..)?.get(..n);
+            secure(s, body.0, base, &mut samples[first..], inside)
         })?;
         self.queue(samples)
     }
@@ -338,19 +382,34 @@ fn stream(b: &[u8], movie_scale: f64, index: usize) -> Read<Option<(Stream, Vec<
     let table = needed(needed(media, b"minf")?, b"stbl")?;
     let mut list = Bytes(needed(table, b"stsd")?);
     list.skip(8)?;
-    let (mut found, mut aspect) = (None, 1.0);
+    let mut aspect = 1.0;
+    let mut found: Vec<(Coding, Option<Arc<Guard>>)> = Vec::new();
+    let mut index_of = Vec::new();
     boxes(list.0, |kind, body| {
-        if found.is_none() {
+        if found.is_empty() {
             // The boxes of a picture begin after 78 bytes.
             if let Some(mut p) = body.0.get(78..).filter(|_| video).and_then(|b| child(b, b"pasp")).map(Bytes) {
                 let (w, h) = (p.u32()? as f32, p.u32()? as f32);
                 aspect = if w > 0.0 && h > 0.0 { w / h } else { 1.0 };
             }
-            found = entry(kind, body, video)?;
         }
+        let (real, guard) = match kind {
+            b"encv" | b"enca" => protection(body.0, video)?.map_or((*kind, None), |(k, g)| (k, Some(Arc::new(g)))),
+            k => (*k, None),
+        };
+        index_of.push(found.len());
+        found.extend(entry(&real, body, video)?.map(|e| (e, guard)));
         Ok(())
     })?;
-    let Some((codec, shape, config)) = found else { return Ok(None) };
+    let mut entries: Vec<Entry> = Vec::new();
+    for ((codec, shape, config), guard) in found {
+        let t = Track { id, codec, shape, config, turn, aspect };
+        let track = entries.iter().find(|e| *e.track == t).map_or_else(|| Arc::new(t.clone()), |e| e.track.clone());
+        entries.push(Entry { track, guard });
+    }
+    // Those that cannot be played leave no gaps in the numbers.
+    let entries: Vec<Entry> = index_of.into_iter().filter_map(|i| entries.get(i).cloned()).collect();
+    let Some(track) = entries.first().map(|e| e.track.clone()) else { return Ok(None) };
     let mut shift = 0.0;
     if let Some(mut l) = child(b, b"edts").and_then(|e| child(e, b"elst")).map(Bytes) {
         let long = version(&mut l)?.0 == 1;
@@ -366,15 +425,152 @@ fn stream(b: &[u8], movie_scale: f64, index: usize) -> Read<Option<(Stream, Vec<
             shift += n as f64 / movie_scale;
         }
     }
-    let samples = samples(table, index)?;
-    let track = Arc::new(Track { id, codec, shape, config, turn, aspect });
-    Ok(Some((Stream { track, scale, shift, defaults: (0, 0, 0), next: 0 }, samples)))
+    let mut samples = samples(table, index)?;
+    let chained = entries.iter().filter_map(|e| e.guard.as_ref()).any(|g| g.chained);
+    let groups = groups(table, chained)?;
+    let s = Stream { track, entries, groups, scale, shift, defaults: (0, 0, 0, 1), next: 0 };
+    secure(&s, table, 0, &mut samples, |_, _| None)?;
+    Ok(Some((s, samples)))
 }
 
-type Entry = (Codec, Shape, Vec<u8>);
+/// The initialization data of a protected file: all its `pssh` boxes.
+fn secrets(b: &[u8]) -> Option<Item> {
+    let mut all = Vec::new();
+    let _ = boxes(b, |kind, body| {
+        if kind == b"pssh" {
+            all.extend((body.len() as u32 + 8).to_be_bytes());
+            all.extend(kind);
+            all.extend(body.0);
+        }
+        Ok(())
+    });
+    (!all.is_empty()).then_some(Item::Secret("cenc", all))
+}
+/// What an encrypted sample entry says: the kind it had before, and how it is
+/// encrypted.
+fn protection(b: &[u8], video: bool) -> Read<Option<([u8; 4], Guard)>> {
+    // Behind the numbers of the entry, which depend on its version for sound.
+    let skip = if video { 78 } else { match b.get(8..10) { Some([0, 1]) => 44, Some([0, 2]) => 64, _ => 28 } };
+    let Some(sinf) = child(b.get(skip..).unwrap_or_default(), b"sinf") else { return Ok(None) };
+    let kind = needed(sinf, b"frma")?.get(..4).and_then(|k| k.try_into().ok()).ok_or(Broken("cut off"))?;
+    let scheme = needed(sinf, b"schm")?.get(4..8).ok_or(Broken("cut off"))?;
+    let chained = match scheme {
+        b"cenc" => false,
+        b"cbcs" => true,
+        _ => return Ok(None),
+    };
+    let tenc = needed(needed(sinf, b"schi")?, b"tenc")?;
+    Ok(Some((kind, Guard::read(Bytes(tenc.get(4..).unwrap_or_default()), chained)?)))
+}
+/// The descriptions of groups of samples that are encrypted in their own way.
+fn groups(b: &[u8], chained: bool) -> Read<Vec<Arc<Guard>>> {
+    let mut out = Vec::new();
+    boxes(b, |kind, mut b| {
+        if kind != b"sgpd" {
+            return Ok(());
+        }
+        let (v, _) = version(&mut b)?;
+        if b.take(4)? != b"seig" {
+            return Ok(());
+        }
+        let size = if v == 1 { b.u32()? } else { 0 };
+        if v >= 2 {
+            b.skip(4)?;
+        }
+        for _ in 0..b.u32()? {
+            let n = if v == 1 && size == 0 { b.u32()? } else { size };
+            let entry = if n == 0 { b.0 } else { b.take(n as usize)? };
+            out.push(Arc::new(Guard::read(Bytes(entry), chained)?));
+            if n == 0 {
+                break;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+/// Finds out how samples are encrypted. `b` is the `traf` or `stbl` box that
+/// tells of them, `base` where offsets count from; `inside` gives bytes that
+/// are at hand by their place in the file.
+fn secure<'a>(s: &Stream, b: &[u8], base: u64, list: &mut [Sample], inside: impl Fn(u64, usize) -> Option<&'a [u8]>) -> Read<()> {
+    if s.entries.iter().all(|e| e.guard.is_none()) {
+        return Ok(());
+    }
+    let chained = s.entries.iter().filter_map(|e| e.guard.as_ref()).any(|g| g.chained);
+    let own = groups(b, chained)?;
+    let mut guards: Vec<Option<Arc<Guard>>> = list.iter().map(|x| s.entries.get(x.entry).and_then(|e| e.guard.clone())).collect();
+    boxes(b, |kind, mut b| {
+        if kind != b"sbgp" {
+            return Ok(());
+        }
+        let (v, _) = version(&mut b)?;
+        if b.take(4)? != b"seig" {
+            return Ok(());
+        }
+        b.skip(if v == 1 { 4 } else { 0 })?;
+        let mut at = 0usize;
+        for _ in 0..b.u32()? {
+            let (count, n) = (b.u32()? as usize, b.u32()? as usize);
+            // Those of the fragment itself have larger numbers.
+            let g = if n > 0x10000 { own.get(n - 0x10001) } else { n.checked_sub(1).and_then(|n| s.groups.get(n)) };
+            if let Some(g) = g {
+                guards.iter_mut().skip(at).take(count).for_each(|x| *x = Some(g.clone()));
+            }
+            at = at.saturating_add(count);
+        }
+        Ok(())
+    })?;
+    let guards: Vec<Option<Arc<Guard>>> = guards.into_iter().map(|g| g.filter(|g| g.on)).collect();
+    if let Some(mut c) = child(b, b"senc").map(Bytes) {
+        let (_, flags) = version(&mut c)?;
+        let n = c.u32()? as usize;
+        for (x, g) in list.iter_mut().zip(&guards).take(n) {
+            if let Some(g) = g {
+                x.secret = Secret::Known(g.sample(&mut c, flags & 2 != 0)?);
+            }
+        }
+        return Ok(());
+    }
+    let sizes = child(b, b"saiz").map(Bytes);
+    if let (Some(mut z), Some(mut o)) = (sizes, child(b, b"saio").map(Bytes)) {
+        let (_, flags) = version(&mut z)?;
+        z.skip(if flags & 1 != 0 { 8 } else { 0 })?;
+        let (one, count) = (z.u8()?, z.u32()? as usize);
+        let (v, flags) = version(&mut o)?;
+        o.skip(if flags & 1 != 0 { 8 } else { 0 })?;
+        // Only one place for all of it is understood.
+        if o.u32()? != 1 {
+            return Err(Broken("scattered encryption data"));
+        }
+        let mut at = base.saturating_add(o.either(v == 1)?);
+        for (x, g) in list.iter_mut().zip(&guards).take(count) {
+            let n = if one != 0 { one } else { z.u8()? };
+            if let Some(g) = g {
+                x.secret = match inside(at, n as usize) {
+                    Some(b) => Secret::Known(g.sample(&mut Bytes(b), n as usize > g.iv_size)?),
+                    None => Secret::At(g.clone(), at, n),
+                };
+            }
+            at += n as u64;
+        }
+        return Ok(());
+    }
+    for (x, g) in list.iter_mut().zip(&guards) {
+        if let Some(g) = g {
+            // With one vector for all, whole samples need nothing else.
+            if g.iv_size != 0 {
+                return Err(Broken("encryption data is missing"));
+            }
+            x.secret = Secret::Known(g.sample(&mut Bytes(&[]), false)?);
+        }
+    }
+    Ok(())
+}
+
+type Coding = (Codec, Shape, Vec<u8>);
 
 /// A sample entry: how the samples are coded.
-fn entry(kind: &[u8; 4], mut b: Bytes, video: bool) -> Read<Option<Entry>> {
+fn entry(kind: &[u8; 4], mut b: Bytes, video: bool) -> Read<Option<Coding>> {
     b.skip(8)?;
     if video {
         b.skip(16)?;
@@ -475,7 +671,7 @@ fn samples(table: &[u8], stream: usize) -> Read<Vec<Sample>> {
     let mut out = Vec::with_capacity(count.min(1 << 20));
     for _ in 0..count {
         let size = if one != 0 { one } else { sizes.u32()? };
-        out.push(Sample { stream, offset: 0, size, dts: 0, later: 0, duration: 0, key: true });
+        out.push(Sample { stream, entry: 0, secret: Secret::None, offset: 0, size, dts: 0, later: 0, duration: 0, key: true });
     }
     if out.is_empty() {
         return Ok(out);
@@ -515,8 +711,7 @@ fn samples(table: &[u8], stream: usize) -> Read<Vec<Sample>> {
     let (mut runs, runs_left) = open(b"stsc")?.ok_or(Broken("a box is missing"))?;
     let mut plan = Vec::new();
     for _ in 0..runs_left {
-        plan.push((runs.u32()?, runs.u32()?));
-        runs.skip(4)?;
+        plan.push((runs.u32()?, runs.u32()?, runs.u32()?));
     }
     let (mut at, mut run) = (0, 0);
     for chunk in 1..=chunks.1 {
@@ -525,7 +720,9 @@ fn samples(table: &[u8], stream: usize) -> Read<Vec<Sample>> {
             run += 1;
         }
         let per = plan.get(run).map_or(0, |r| r.1) as usize;
+        let entry = plan.get(run).map_or(0, |r| r.2.saturating_sub(1)) as usize;
         for s in out.iter_mut().skip(at).take(per) {
+            s.entry = entry;
             s.offset = offset;
             offset = offset.saturating_add(s.size as u64);
         }

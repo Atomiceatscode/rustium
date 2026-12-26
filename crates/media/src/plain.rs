@@ -127,7 +127,7 @@ impl Plain {
             let Some(b) = self.file.get(self.at, n).filter(|b| !b.is_empty()) else { return };
             let count = (n / step) as u64;
             let (pts, duration) = (self.done as f64 / rate as f64, count as f64 / rate as f64);
-            out.push(Item::Packet(Packet { track: track.clone(), dts: pts, pts, duration, key: true, data: b.into() }));
+            out.push(Item::Packet(Packet { track: track.clone(), dts: pts, pts, duration, key: true, lock: None, data: b.into() }));
             self.done += count;
             self.at += n as u64;
         }
@@ -187,7 +187,7 @@ impl Plain {
             }
             if let Some(track) = &self.track {
                 let (pts, duration) = (self.done as f64 / f.rate as f64, f.samples as f64 / f.rate as f64);
-                out.push(Item::Packet(Packet { track: track.clone(), dts: pts, pts, duration, key: true, data: data.into() }));
+                out.push(Item::Packet(Packet { track: track.clone(), dts: pts, pts, duration, key: true, lock: None, data: data.into() }));
             }
             self.done += f.samples;
             self.at += f.len as u64;

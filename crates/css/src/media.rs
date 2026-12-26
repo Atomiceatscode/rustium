@@ -16,6 +16,8 @@ pub struct Viewport {
     pub container: (Option<f32>, Option<f32>),
     /// The size of the screen. Nothing means that of the viewport.
     pub screen: (f32, f32),
+    /// It is a small window above the others (Document Picture-in-Picture).
+    pub floats: bool,
 }
 
 impl Viewport {
@@ -26,7 +28,7 @@ impl Viewport {
 
 impl Default for Viewport {
     fn default() -> Self {
-        Self { width: 1280.0, height: 720.0, scale: 1.0, dark: false, container: (None, None), screen: (0.0, 0.0) }
+        Self { width: 1280.0, height: 720.0, scale: 1.0, dark: false, container: (None, None), screen: (0.0, 0.0), floats: false }
     }
 }
 
@@ -375,7 +377,7 @@ fn keywords_of(name: &str, vp: &Viewport) -> Option<(&'static str, &'static [&'s
         "prefers-contrast" => ("no-preference", &["no-preference", "more", "less", "custom"]),
         "hover" | "any-hover" => ("hover", &["none", "hover"]),
         "pointer" | "any-pointer" => ("fine", &["none", "coarse", "fine"]),
-        "display-mode" => ("browser", &["browser", "fullscreen", "standalone", "minimal-ui", "picture-in-picture", "window-controls-overlay"]),
+        "display-mode" => (if vp.floats { "picture-in-picture" } else { "browser" }, &["browser", "fullscreen", "standalone", "minimal-ui", "picture-in-picture", "window-controls-overlay"]),
         // Something that only televisions have.
         "scan" => ("", &["interlace", "progressive"]),
         "update" => ("fast", &["none", "slow", "fast"]),

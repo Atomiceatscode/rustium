@@ -170,7 +170,7 @@ impl Stream {
         let Some(track) = self.track.clone() else { return Ok(()) };
         let pts = self.base + self.done as f64 / self.rate as f64;
         let duration = count as f64 / self.rate as f64;
-        out.push(Item::Packet(Packet { track, dts: pts, pts, duration, key: true, data: p.into() }));
+        out.push(Item::Packet(Packet { track, dts: pts, pts, duration, key: true, lock: None, data: p.into() }));
         self.done += count as u64;
         Ok(())
     }

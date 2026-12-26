@@ -264,7 +264,7 @@ impl Decoding {
         // The system leaves out what is before zero.
         let time = time.saturating_add(shift);
         let (t, l) = (time as f64 / 1e6, duration.unwrap_or(0) as f64 / 1e6);
-        let p = Packet { track: Arc::new(self.track.clone()), dts: t, pts: t, duration: l, key, data: data.into() };
+        let p = Packet { track: Arc::new(self.track.clone()), dts: t, pts: t, duration: l, key, lock: None, data: data.into() };
         let mut made = Vec::new();
         if !d.try_push(&p, &mut made) {
             return Err(BAD);
