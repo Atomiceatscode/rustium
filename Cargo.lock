@@ -3023,6 +3023,7 @@ dependencies = [
 name = "rustium-gpu"
 version = "0.1.0"
 dependencies = [
+ "log",
  "naga",
  "serde",
  "serde_json",

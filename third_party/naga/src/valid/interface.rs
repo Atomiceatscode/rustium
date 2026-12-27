@@ -130,6 +130,8 @@ pub enum VaryingError {
 pub enum EntryPointError {
     #[error("Multiple conflicting entry points")]
     Conflict,
+    #[error("This variable can't be used in the stage {0:?}")]
+    NotInThisStage(crate::ShaderStage),
     #[error("Vertex shaders must return a `@builtin(position)` output value")]
     MissingVertexOutputPosition,
     #[error("Early depth test is not applicable")]
@@ -1042,6 +1044,15 @@ impl super::Validator {
                 if access == crate::StorageAccess::STORE {
                     return Err(GlobalVariableError::StorageAddressSpaceWriteOnlyNotSupported);
                 }
+                let mut inner = &gctx.types[inner_ty].inner;
+                while let crate::TypeInner::Array { base, .. } = *inner {
+                    inner = &gctx.types[base].inner;
+                }
+                if matches!(*inner, crate::TypeInner::Atomic(_))
+                    && !access.contains(crate::StorageAccess::STORE)
+                {
+                    return Err(GlobalVariableError::InvalidType(var.space));
+                }
                 (
                     TypeFlags::DATA | TypeFlags::HOST_SHAREABLE | TypeFlags::CREATION_RESOLVED,
                     true,
@@ -1068,26 +1079,8 @@ impl super::Validator {
             }
             crate::AddressSpace::Handle => {
                 match gctx.types[inner_ty].inner {
-                    crate::TypeInner::Image { class, .. } => match class {
-                        crate::ImageClass::Storage {
-                            format:
-                                crate::StorageFormat::R16Unorm
-                                | crate::StorageFormat::R16Snorm
-                                | crate::StorageFormat::Rg16Unorm
-                                | crate::StorageFormat::Rg16Snorm
-                                | crate::StorageFormat::Rgba16Unorm
-                                | crate::StorageFormat::Rgba16Snorm,
-                            ..
-                        } if !self
-                            .capabilities
-                            .contains(Capabilities::STORAGE_TEXTURE_16BIT_NORM_FORMATS) =>
-                        {
-                            return Err(GlobalVariableError::UnsupportedCapability(
-                                Capabilities::STORAGE_TEXTURE_16BIT_NORM_FORMATS,
-                            ));
-                        }
-                        _ => {}
-                    },
+                    // Whether the device has a format shows when a pipeline uses it.
+                    crate::TypeInner::Image { .. } => {}
                     crate::TypeInner::RayQuery { .. } => {
                         return Err(GlobalVariableError::InvalidBinding);
                     }
@@ -1538,6 +1531,25 @@ impl super::Validator {
                     return Err(EntryPointError::TaskPayloadTooSmall(size)
                         .with_span_handle(var_handle, &module.global_variables));
                 }
+            }
+
+            let writes = match (var.space, &module.types[var.ty].inner) {
+                (crate::AddressSpace::Storage { access }, _)
+                | (
+                    _,
+                    &crate::TypeInner::Image {
+                        class: crate::ImageClass::Storage { access, .. },
+                        ..
+                    },
+                ) => access.contains(crate::StorageAccess::STORE),
+                (crate::AddressSpace::WorkGroup, _) => true,
+                _ => false,
+            };
+            let too_early = writes && ep.stage == crate::ShaderStage::Vertex;
+            let workgroup = var.space == crate::AddressSpace::WorkGroup;
+            if too_early || (workgroup && ep.stage == crate::ShaderStage::Fragment) {
+                return Err(EntryPointError::NotInThisStage(ep.stage)
+                    .with_span_handle(var_handle, &module.global_variables));
             }
 
             let allowed_usage = match var.space {

@@ -256,7 +256,7 @@ pub fn compact(module: &mut crate::Module, keep_unused: KeepUnused) {
 
         // Treat all named types as used.
         for (handle, ty) in module.types.iter() {
-            if ty.name.is_some() {
+            if ty.name.is_some() && !ty.inner.is_abstract(&module.types) {
                 module_tracer.types_used.insert(handle);
             }
         }

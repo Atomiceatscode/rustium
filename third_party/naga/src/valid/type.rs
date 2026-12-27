@@ -519,6 +519,18 @@ impl super::Validator {
                 if !base_info.flags.contains(TypeFlags::DATA) {
                     return Err(TypeError::InvalidPointerBase(base));
                 }
+                let mut inner = &gctx.types[base].inner;
+                while let Ti::Array { base, .. } = *inner {
+                    inner = &gctx.types[base].inner;
+                }
+                let can_be_atomic = match space {
+                    As::WorkGroup | As::TaskPayload => true,
+                    As::Storage { access } => access.contains(crate::StorageAccess::STORE),
+                    _ => false,
+                };
+                if matches!(*inner, Ti::Atomic(_)) && !can_be_atomic {
+                    return Err(TypeError::InvalidPointerBase(base));
+                }
 
                 // Runtime-sized values can only live in the `Storage` address
                 // space, so it's useless to have a pointer to such a type in

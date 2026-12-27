@@ -281,7 +281,7 @@ gen_component_wise_extractor! {
 
 /// Vectors with a concrete element type.
 #[derive(Debug)]
-enum LiteralVector {
+pub(super) enum LiteralVector {
     F64(ArrayVec<f64, { crate::VectorSize::MAX }>),
     F32(ArrayVec<f32, { crate::VectorSize::MAX }>),
     F16(ArrayVec<f16, { crate::VectorSize::MAX }>),
@@ -377,9 +377,8 @@ impl LiteralVector {
         })
     }
 
-    #[allow(dead_code)]
     /// Returns [`ArrayVec`] of [`Literal`]s
-    fn to_literal_vec(&self) -> ArrayVec<Literal, { crate::VectorSize::MAX }> {
+    pub(super) fn to_literal_vec(&self) -> ArrayVec<Literal, { crate::VectorSize::MAX }> {
         macro_rules! decompose_literals {
             ($v:expr, $variant:ident) => {{
                 let mut out = ArrayVec::new();
@@ -690,7 +689,7 @@ pub struct ConstantEvaluator<'a> {
     /// able to add new types to produce those expressions.
     ///
     /// [`Splat`]: Expression::Splat
-    types: &'a mut UniqueArena<Type>,
+    pub(super) types: &'a mut UniqueArena<Type>,
 
     /// The module's constant arena.
     constants: &'a Arena<Constant>,
@@ -699,7 +698,7 @@ pub struct ConstantEvaluator<'a> {
     overrides: &'a Arena<Override>,
 
     /// The arena to which we are contributing expressions.
-    expressions: &'a mut Arena<Expression>,
+    pub(super) expressions: &'a mut Arena<Expression>,
 
     /// Tracks the constness of expressions residing in [`Self::expressions`]
     expression_kind_tracker: &'a mut ExpressionKindTracker,
@@ -1207,12 +1206,37 @@ impl<'a> ConstantEvaluator<'a> {
             },
             ExpressionKind::Runtime => {
                 if self.behavior.has_runtime_restrictions() {
+                    self.check_known_args(&expr)?;
                     Ok(self.append_expr(expr, span, ExpressionKind::Runtime))
                 } else {
                     Err(ConstantEvaluatorError::RuntimeExpr)
                 }
             }
         }
+    }
+
+    /// Refuses calls whose arguments are wrong as far as they are known.
+    fn check_known_args(&mut self, expr: &Expression) -> Result<(), ConstantEvaluatorError> {
+        let Expression::Math { fun, arg, arg1, arg2, .. } = *expr else {
+            return Ok(());
+        };
+        if !matches!(fun, crate::MathFunction::Clamp | crate::MathFunction::SmoothStep | crate::MathFunction::Ldexp) {
+            return Ok(());
+        }
+        let global = self.function_local_data().map(|d| d.global_expressions);
+        let known = |e: Option<Handle<Expression>>| {
+            let e = e.filter(|&e| self.expression_kind_tracker.is_const(e))?;
+            crate::proc::known(e, self.expressions, self.constants, global?, self.types)
+        };
+        let args = [known(Some(arg)), known(arg1), known(arg2)];
+        // The type only matters for the size of an exponent.
+        let scalar = match self.resolve_type(arg) {
+            Ok(ty) => ty.inner_with(self.types).scalar(),
+            Err(_) if fun == crate::MathFunction::Ldexp => return Ok(()),
+            Err(_) => None,
+        };
+        let (width, abstract_) = scalar.map_or((4, false), |s| (s.width, s.is_abstract()));
+        crate::proc::check_some(fun, args, width, abstract_)
     }
 
     /// Is the [`Self::expressions`] arena the global module expression arena?
@@ -1317,9 +1341,10 @@ impl<'a> ConstantEvaluator<'a> {
                 let expr = self.check_and_get(expr)?;
                 self.cast(expr, target, span)
             }
-            Expression::Bitcast { .. } => Err(ConstantEvaluatorError::NotImplemented(
-                "bitcast built-in function".into(),
-            )),
+            Expression::Bitcast { expr, ty } => {
+                let expr = self.check_and_get(expr)?;
+                self.bitcast(expr, ty, span)
+            }
             Expression::Select {
                 reject,
                 accept,
@@ -1617,15 +1642,12 @@ impl<'a> ConstantEvaluator<'a> {
                 Float::F16([e]) if e >= One::one() => Ok(Float::F16([e.acosh()])),
                 _ => Err(ConstantEvaluatorError::InvalidMathArgValue("acosh".into())),
             }),
-            crate::MathFunction::Atanh => {
-                component_wise_float!(self, span, [arg], |e| {
-                    if e.abs() < One::one() {
-                        Ok([e.atanh()])
-                    } else {
-                        Err(ConstantEvaluatorError::InvalidMathArgValue("atanh".into()))
-                    }
-                })
-            }
+            crate::MathFunction::Atanh => component_wise_float(self, span, [arg], |e| match e {
+                Float::Abstract([e]) if e.abs() < One::one() => Ok(Float::Abstract([libm::atanh(e)])),
+                Float::F32([e]) if e.abs() < One::one() => Ok(Float::F32([libm::atanh(e as f64) as f32])),
+                Float::F16([e]) if e.abs() < One::one() => Ok(Float::F16([f16::from_f64(libm::atanh(e.into()))])),
+                _ => Err(ConstantEvaluatorError::InvalidMathArgValue("atanh".into())),
+            }),
             crate::MathFunction::Radians => {
                 component_wise_float!(self, span, [arg], |e1| { Ok([e1.to_radians()]) })
             }
@@ -2052,35 +2074,10 @@ impl<'a> ConstantEvaluator<'a> {
                 result.register_as_evaluated_expr(self, span)
             }
 
-            // unimplemented
-            crate::MathFunction::Modf
-            | crate::MathFunction::Frexp
-            | crate::MathFunction::Ldexp
-            | crate::MathFunction::Outer
-            | crate::MathFunction::Mix
-            | crate::MathFunction::SmoothStep
-            | crate::MathFunction::Inverse
-            | crate::MathFunction::Transpose
-            | crate::MathFunction::Determinant
-            | crate::MathFunction::QuantizeToF16
-            | crate::MathFunction::Pack4x8snorm
-            | crate::MathFunction::Pack4x8unorm
-            | crate::MathFunction::Pack2x16snorm
-            | crate::MathFunction::Pack2x16unorm
-            | crate::MathFunction::Pack2x16float
-            | crate::MathFunction::Pack4xI8
-            | crate::MathFunction::Pack4xU8
-            | crate::MathFunction::Pack4xI8Clamp
-            | crate::MathFunction::Pack4xU8Clamp
-            | crate::MathFunction::Unpack4x8snorm
-            | crate::MathFunction::Unpack4x8unorm
-            | crate::MathFunction::Unpack2x16snorm
-            | crate::MathFunction::Unpack2x16unorm
-            | crate::MathFunction::Unpack2x16float
-            | crate::MathFunction::Unpack4xI8
-            | crate::MathFunction::Unpack4xU8 => Err(ConstantEvaluatorError::NotImplemented(
+            crate::MathFunction::Inverse => Err(ConstantEvaluatorError::NotImplemented(
                 format!("{fun:?} built-in function"),
             )),
+            _ => self.more_math(fun, [Some(arg), arg1, arg2], span),
         }
     }
 
@@ -2226,7 +2223,7 @@ impl<'a> ConstantEvaluator<'a> {
     /// values.
     ///
     /// Also return the type handle from the `Compose` expression.
-    fn extract_vec(
+    pub(super) fn extract_vec(
         &mut self,
         expr: Handle<Expression>,
         allow_single: bool,
@@ -2352,7 +2349,7 @@ impl<'a> ConstantEvaluator<'a> {
     /// [`Splat`]: Expression::Splat
     /// [`Literal`]: Expression::Literal
     /// [`Compose`]: Expression::Compose
-    fn eval_zero_value_and_splat(
+    pub(super) fn eval_zero_value_and_splat(
         &mut self,
         mut expr: Handle<Expression>,
         span: Span,
@@ -3024,6 +3021,7 @@ impl<'a> ConstantEvaluator<'a> {
                         }),
                         (Literal::AbstractInt(a), Literal::U32(b)) => {
                             Literal::AbstractInt(match op {
+                                BinaryOperator::ShiftLeft if a == 0 => 0,
                                 BinaryOperator::ShiftLeft => {
                                     if (if a.is_negative() { !a } else { a }).leading_zeros() <= b {
                                         return Err(ConstantEvaluatorError::Overflow(
@@ -3032,7 +3030,7 @@ impl<'a> ConstantEvaluator<'a> {
                                     }
                                     a.checked_shl(b).unwrap_or(0)
                                 }
-                                BinaryOperator::ShiftRight => a.checked_shr(b).unwrap_or(0),
+                                BinaryOperator::ShiftRight => a >> b.min(63),
                                 _ => return Err(ConstantEvaluatorError::InvalidBinaryOpArgs),
                             })
                         }
@@ -3597,7 +3595,7 @@ impl<'a> ConstantEvaluator<'a> {
             })
     }
 
-    fn register_evaluated_expr(
+    pub(super) fn register_evaluated_expr(
         &mut self,
         expr: Expression,
         span: Span,

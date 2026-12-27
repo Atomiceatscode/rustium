@@ -22,7 +22,7 @@ impl ir::PredeclaredType {
 }
 
 fn frexp_mod_name(function: &str, size: Option<ir::VectorSize>, scalar: ir::Scalar) -> String {
-    let bits = 8 * scalar.width;
+    let bits = if scalar.is_abstract() { String::from("_abstract") } else { format!("{}", 8 * scalar.width) };
     match size {
         Some(size) => {
             let size = size as u8;

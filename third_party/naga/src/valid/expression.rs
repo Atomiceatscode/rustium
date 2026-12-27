@@ -428,11 +428,14 @@ impl super::Validator {
                     }
                 }
 
-                // If index is const we can do check for non-negative index
+                // If index is const we can do check for non-negative index.
+                // The value of a `let` does not count as one.
+                let runtime = function.named_expressions.contains_key(&index);
                 match module
                     .to_ctx()
                     .get_const_val_from(index, &function.expressions)
                 {
+                    Ok(_) | Err(crate::proc::ConstValueError::Negative) if runtime => {}
                     Ok(value) => {
                         let length = if self.overrides_resolved {
                             base_type.indexable_length_resolved(module)
@@ -624,8 +627,12 @@ impl super::Validator {
                         kind: crate::ScalarKind::Uint | crate::ScalarKind::Sint,
                         multi: false,
                     } if gather.is_some() => false,
-                    crate::ImageClass::External => false,
-                    crate::ImageClass::Depth { multi: false } => true,
+                    crate::ImageClass::External if clamp_to_edge => false,
+                    crate::ImageClass::Depth { multi: false }
+                        if !matches!(level, crate::SampleLevel::Gradient { .. }) =>
+                    {
+                        true
+                    }
                     _ => return Err(ExpressionError::InvalidImageClass(class)),
                 };
                 if comparison != depth_ref.is_some() || (comparison && !image_depth) {
@@ -660,6 +667,12 @@ impl super::Validator {
                 if let Some(const_expr) = offset {
                     if !expr_kind.is_const(const_expr) {
                         return Err(ExpressionError::InvalidSampleOffsetExprType);
+                    }
+                    let fits = |n: i32| (-8..=7).contains(&n);
+                    if dim == crate::ImageDimension::Cube
+                        || !const_ints(const_expr, &function.expressions, module, &fits)
+                    {
+                        return Err(ExpressionError::InvalidSampleOffset(dim, const_expr));
                     }
 
                     match resolver[const_expr] {
@@ -1614,4 +1627,24 @@ fn f64_const_literals() {
         super::Capabilities::default() | super::Capabilities::FLOAT64,
     );
     assert!(result.is_ok());
+}
+
+/// Whether all the whole numbers of a constant are as `good` wants.
+fn const_ints(
+    e: Handle<crate::Expression>,
+    all: &crate::Arena<crate::Expression>,
+    module: &crate::Module,
+    good: &dyn Fn(i32) -> bool,
+) -> bool {
+    match all[e] {
+        crate::Expression::Literal(crate::Literal::I32(n)) => good(n),
+        crate::Expression::Compose { ref components, .. } => {
+            components.iter().all(|&c| const_ints(c, all, module, good))
+        }
+        crate::Expression::Splat { value, .. } => const_ints(value, all, module, good),
+        crate::Expression::Constant(c) => {
+            const_ints(module.constants[c].init, &module.global_expressions, module, good)
+        }
+        _ => true,
+    }
 }

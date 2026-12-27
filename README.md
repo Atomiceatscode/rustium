@@ -33,7 +33,7 @@ No Chromium, no WebKit, no Gecko, no V8.
 
 ## About
 
-Rustium aims to do what Chromium does, in Rust, working only from the public web standards. Everything between the bytes from the network and the pixels on the screen is written in this repository: about 248,000 lines so far.
+Rustium aims to do what Chromium does, in Rust, working only from the public web standards. Everything between the bytes from the network and the pixels on the screen is written in this repository: about 249,000 lines so far.
 
 It is a young project. It opens and runs many real websites, and it is measured against the same public test suites as every other browser. It is not a finished browser.
 
@@ -158,7 +158,7 @@ flowchart LR
 | [`browser`](crates/browser) | 3,500 | The window, tabs, headless mode |
 | [`audio`](crates/audio) | 2,300 | The nodes of Web Audio |
 | [`dom`](crates/dom) | 1,800 | The node tree |
-| [`gpu`](crates/gpu) | 1,600 | WebGPU, on top of wgpu |
+| [`gpu`](crates/gpu) | 1,700 | WebGPU, on top of wgpu |
 | [`gate`](crates/gate) | 1,300 | Messages between the browser and its sandboxed page processes |
 | [`url`](crates/url) | 1,100 | The URL standard |
 

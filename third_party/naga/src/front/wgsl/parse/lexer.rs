@@ -521,6 +521,8 @@ pub(in crate::front::wgsl) struct Lexer<'a> {
     ///
     /// [enable-extensions]: https://gpuweb.github.io/gpuweb/wgsl/#enable-extensions-sec
     pub(in crate::front::wgsl) enable_extensions: EnableExtensions,
+    /// Whether operators need the parentheses that WGSL wants.
+    pub(in crate::front::wgsl) strict: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -531,6 +533,7 @@ impl<'a> Lexer<'a> {
             last_end_offset: 0,
             tokens: Vec::new(),
             enable_extensions: EnableExtensions::empty(),
+            strict: false,
             ignore_doc_comments,
         }
     }

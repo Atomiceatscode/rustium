@@ -123,6 +123,17 @@ pub struct Layouter {
     layouts: HandleVec<crate::Type, TypeLayout>,
 }
 
+impl Layouter {
+    /// Notes that a type, the newest one, wants more than its members need.
+    #[cfg(feature = "wgsl-in")]
+    pub(crate) fn raise(&mut self, ty: Handle<crate::Type>, alignment: Alignment) {
+        if ty.index() < self.layouts.len() {
+            let layout = &mut self.layouts[ty];
+            layout.alignment = layout.alignment.max(alignment);
+        }
+    }
+}
+
 impl ops::Index<Handle<crate::Type>> for Layouter {
     type Output = TypeLayout;
     fn index(&self, handle: Handle<crate::Type>) -> &TypeLayout {

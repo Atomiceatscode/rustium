@@ -45,6 +45,7 @@ impl super::Validator {
             ref global_expressions,
             ref diagnostic_filters,
             ref diagnostic_filter_leaf,
+            diagnostic_ranges: _,
             ref doc_comments,
         } = module;
 

@@ -28,6 +28,9 @@ pub struct TranslationUnit<'a> {
     /// See [`DiagnosticFilterNode`] for details on how the tree is represented and used in
     /// validation.
     pub diagnostic_filters: Arena<DiagnosticFilterNode>,
+
+    /// The filters of statements and blocks, by where they apply.
+    pub diagnostic_ranges: Vec<(Span, Handle<DiagnosticFilterNode>)>,
     /// The leaf of all `diagnostic(…)` directives in this module.
     ///
     /// See [`DiagnosticFilterNode`] for details on how the tree is represented and used in

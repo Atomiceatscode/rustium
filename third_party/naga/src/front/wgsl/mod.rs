@@ -48,11 +48,11 @@ impl Frontend {
         }
     }
 
+    /// Unlike `new`, this is for the shaders of others, and strict.
     pub const fn new_with_options(options: Options) -> Self {
-        Self {
-            parser: Parser::new(),
-            options,
-        }
+        let mut parser = Parser::new();
+        parser.strict = true;
+        Self { parser, options }
     }
 
     pub const fn set_options(&mut self, options: Options) {

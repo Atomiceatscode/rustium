@@ -3,6 +3,7 @@
 //! ask for. Objects have numbers here, as scripts cannot hold them; errors and
 //! answers that come later are told as [`News`].
 
+mod warnings;
 mod pixels;
 pub mod shapes;
 
@@ -477,7 +478,10 @@ impl Gpu {
             "shader" => {
                 let d: shapes::Shader = of_json(json)?;
                 let desc = pipe::ShaderModuleDescriptor { label: label(d.label), runtime_checks: wgt::ShaderRuntimeChecks::checked() };
-                Thing::Shader(dev.create_shader_module(&desc, pipe::ShaderModuleSource::Wgsl(plain_textures(d.code).into())))
+                warnings::listen();
+                let s = dev.create_shader_module(&desc, pipe::ShaderModuleSource::Wgsl(plain_textures(d.code).into()));
+                warnings::keep(&s);
+                Thing::Shader(s)
             }
             "compute" => Thing::Compute(dev.create_compute_pipeline(self.compute(json)?)),
             "render" => Thing::Render(dev.create_render_pipeline(self.render(json)?)),
@@ -598,7 +602,8 @@ impl Gpu {
             wgt::CompilationMessageType::Warning => "warning",
             wgt::CompilationMessageType::Info => "info",
         };
-        Ok(s.compilation_info().messages.iter().map(|m| (kind(m.message_type), m.location.map_or([0; 4], |l| [l.line_number, l.line_position, l.offset, l.length]), m.message.clone())).collect())
+        let warned = warnings::of(&s).into_iter().map(|w| ("warning", [0; 4], w));
+        Ok(s.compilation_info().messages.iter().map(|m| (kind(m.message_type), m.location.map_or([0; 4], |l| [l.line_number, l.line_position, l.offset, l.length]), m.message.clone())).chain(warned).collect())
     }
     pub fn destroy(&mut self, id: u32) {
         match self.thing(id) {

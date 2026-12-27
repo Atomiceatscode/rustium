@@ -76,6 +76,7 @@ pub enum FilterableTriggeringRule {
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
 pub enum StandardFilterableTriggeringRule {
     DerivativeUniformity,
+    SubgroupUniformity,
 }
 
 impl StandardFilterableTriggeringRule {
@@ -85,7 +86,7 @@ impl StandardFilterableTriggeringRule {
     /// severities.
     pub(crate) const fn default_severity(self) -> Severity {
         match self {
-            Self::DerivativeUniformity => Severity::Error,
+            Self::DerivativeUniformity | Self::SubgroupUniformity => Severity::Error,
         }
     }
 }
@@ -254,7 +255,17 @@ impl DiagnosticFilterNode {
         arena: &Arena<Self>,
         triggering_rule: StandardFilterableTriggeringRule,
     ) -> Severity {
-        let mut next = node;
+        node.and_then(|n| Self::find(n, arena, triggering_rule))
+            .unwrap_or_else(|| triggering_rule.default_severity())
+    }
+
+    /// The same, but without a default.
+    pub(crate) fn find(
+        node: Handle<Self>,
+        arena: &Arena<Self>,
+        triggering_rule: StandardFilterableTriggeringRule,
+    ) -> Option<Severity> {
+        let mut next = Some(node);
         while let Some(handle) = next {
             let node = &arena[handle];
             let &Self { ref inner, parent } = node;
@@ -264,11 +275,11 @@ impl DiagnosticFilterNode {
             } = inner;
 
             if rule == &FilterableTriggeringRule::Standard(triggering_rule) {
-                return new_severity;
+                return Some(new_severity);
             }
 
             next = parent;
         }
-        triggering_rule.default_severity()
+        None
     }
 }

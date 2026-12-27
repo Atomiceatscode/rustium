@@ -218,8 +218,8 @@ function wanted(s, options, what) {
   const d = read(options, 'VideoFrameCopyToOptions', COPY), f = d.format ?? s.format;
   if (d.format !== undefined && !isRGB(f) && f !== s.format) throw error('NotSupportedError', `${what}: This pixel format conversion is not supported.`);
   const area = d.rect ? part(d.rect, s.coded, s.format, `${what}: Invalid rect`) : s.rect;
-  const turns = isRGB(f) && f !== s.format;
-  return { format: f, area, turns, ...plan(f, turns ? [0, 0, area[2], area[3]] : area, d.layout, what) };
+  const turns = isRGB(f) && (f !== s.format || d.colorSpace === 'display-p3');
+  return { format: f, area, turns, colours: d.colorSpace ?? 'srgb', ...plan(f, turns ? [0, 0, area[2], area[3]] : area, d.layout, what) };
 }
 function rows(from, own, to, planes) {
   planes.forEach((p, i) => {
@@ -247,7 +247,7 @@ how.VideoFrame = {
     const w = wanted(s, options, what), to = bytesOf(destination);
     if (to.length < w.size) throw new TypeError(`${what}: destination is not large enough.`);
     if (w.turns) {
-      const l = picture({ ...s, rect: w.area, space: out.VideoColorSpace.of(s.space) }), from = new Uint8Array(N.frameColours(...l));
+      const l = picture({ ...s, rect: w.area, space: out.VideoColorSpace.of(s.space) }), from = new Uint8Array(N.frameColours(...l, w.colours));
       if (w.format[0] === 'B') for (let i = 0; i < from.length; i += 4) { const r = from[i]; from[i] = from[i + 2]; from[i + 2] = r; }
       rows(from, [{ offset: 0, stride: w.area[2] * 4 }], to, w.planes);
     } else rows(s.pix.bytes, s.pix.planes, to, w.planes);

@@ -9,7 +9,7 @@ use alloc::{boxed::Box, vec};
 use core::ops;
 
 use super::{ExpressionError, FunctionError, ModuleInfo, ShaderStages, ValidationFlags};
-use crate::diagnostic_filter::{DiagnosticFilterNode, StandardFilterableTriggeringRule};
+use crate::diagnostic_filter::DiagnosticFilterNode;
 use crate::span::{AddSpan as _, WithSpan};
 use crate::{
     arena::{Arena, Handle},
@@ -908,29 +908,7 @@ impl FunctionInfo {
                     let mut requirements = UniformityRequirements::empty();
                     for expr in range.clone() {
                         let req = self.expressions[expr.index()].uniformity.requirements;
-                        if self
-                            .flags
-                            .contains(ValidationFlags::CONTROL_FLOW_UNIFORMITY)
-                            && !req.is_empty()
-                        {
-                            if let Some(cause) = disruptor {
-                                let severity = DiagnosticFilterNode::search(
-                                    self.diagnostic_filter_leaf,
-                                    diagnostic_filter_arena,
-                                    StandardFilterableTriggeringRule::DerivativeUniformity,
-                                );
-                                severity.report_diag(
-                                    FunctionError::NonUniformControlFlow(req, expr, cause)
-                                        .with_span_handle(expr, expression_arena),
-                                    // TODO: Yes, this isn't contextualized with source, because
-                                    // the user is supposed to render what would normally be an
-                                    // error here. Once we actually support warning-level
-                                    // diagnostic items, then we won't need this non-compliant hack:
-                                    // <https://github.com/gfx-rs/wgpu/issues/6458>
-                                    |e, level| log::log!(level, "{e}"),
-                                )?;
-                            }
-                        }
+                        // `uniformity.rs` checks these.
                         requirements |= req;
                     }
                     FunctionUniformity {

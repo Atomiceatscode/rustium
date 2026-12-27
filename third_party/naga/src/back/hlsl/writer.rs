@@ -4574,8 +4574,10 @@ impl<'a, W: fmt::Write> super::Writer<'a, W> {
                         self.write_expr(module, expr, func_ctx)?;
                     }
                     Sl::Bias(expr) => {
-                        write!(self.out, ", ")?;
+                        // Beyond these limits, cards do what they like.
+                        write!(self.out, ", clamp(")?;
                         self.write_expr(module, expr, func_ctx)?;
+                        write!(self.out, ", -16.0, 15.99)")?;
                     }
                     Sl::Gradient { x, y } => {
                         write!(self.out, ", ")?;

@@ -10,6 +10,7 @@ mod handles;
 pub(crate) mod immediates;
 mod interface;
 mod r#type;
+mod uniformity;
 
 use alloc::{boxed::Box, string::String, vec, vec::Vec};
 use core::ops;
@@ -885,8 +886,18 @@ impl Validator {
                 })?;
         }
 
+        let mut uniform = Vec::new();
+        let wants_uniform = self.flags.contains(ValidationFlags::CONTROL_FLOW_UNIFORMITY);
         for (handle, fun) in module.functions.iter() {
-            match self.validate_function(fun, module, &mod_info, false) {
+            let checked = self
+                .validate_function(fun, module, &mod_info, false)
+                .and_then(|info| {
+                    if wants_uniform {
+                        uniform.push(uniformity::check(fun, module, &uniform, None)?);
+                    }
+                    Ok(info)
+                });
+            match checked {
                 Ok(info) => mod_info.functions.push(info),
                 Err(error) => {
                     return Err(Box::new(error.and_then(|source| {
@@ -914,7 +925,16 @@ impl Validator {
                 )); // TODO: keep some EP span information?
             }
 
-            match self.validate_entry_point(ep, module, &mod_info) {
+            let checked = self
+                .validate_entry_point(ep, module, &mod_info)
+                .and_then(|info| {
+                    if wants_uniform {
+                        uniformity::check(&ep.function, module, &uniform, Some(ep.stage))
+                            .map_err(|e| e.into_other())?;
+                    }
+                    Ok(info)
+                });
+            match checked {
                 Ok(info) => {
                     mod_info.entry_points.push(info);
                 }

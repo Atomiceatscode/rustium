@@ -547,6 +547,7 @@ impl crate::Module {
                 }
             }
             crate::PredeclaredType::FrexpResult { size, scalar } => {
+                let exponent = if scalar.is_abstract() { crate::Scalar::ABSTRACT_INT } else { crate::Scalar::I32 };
                 let float_ty = self.types.insert(
                     crate::Type {
                         name: None,
@@ -558,10 +559,7 @@ impl crate::Module {
                 let int_ty = self.types.insert(
                     crate::Type {
                         name: None,
-                        inner: crate::TypeInner::Scalar(crate::Scalar {
-                            kind: crate::ScalarKind::Sint,
-                            width: scalar.width,
-                        }),
+                        inner: crate::TypeInner::Scalar(exponent),
                     },
                     Span::UNDEFINED,
                 );
@@ -579,17 +577,14 @@ impl crate::Module {
                             name: None,
                             inner: crate::TypeInner::Vector {
                                 size,
-                                scalar: crate::Scalar {
-                                    kind: crate::ScalarKind::Sint,
-                                    width: scalar.width,
-                                },
+                                scalar: exponent,
                             },
                         },
                         Span::UNDEFINED,
                     );
-                    (vec_float_ty, vec_int_ty, size as u32 * scalar.width as u32)
+                    (vec_float_ty, vec_int_ty, if size == crate::VectorSize::Bi { 8 } else { 16 }.max(size as u32 * scalar.width as u32))
                 } else {
-                    (float_ty, int_ty, scalar.width as u32)
+                    (float_ty, int_ty, (scalar.width as u32).max(4))
                 };
 
                 crate::Type {

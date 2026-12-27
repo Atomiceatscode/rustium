@@ -91,16 +91,80 @@ impl<'a> ExpressionContext<'a, '_, '_> {
     ) -> Result<'a, Handle<ast::Expression<'a>>> {
         let start = lexer.start_byte_offset();
         let mut accumulator = parser(lexer, self)?;
+        let mut first = true;
         while let Some(op) = classifier(lexer.peek().0) {
-            let _ = lexer.next();
+            // Two signs in a row are taken as one token, but only a statement
+            // can end with that.
+            let twice = lexer.next().0 == Token::DecrementOperation;
             let left = accumulator;
-            let right = parser(lexer, self)?;
+            let start_right = lexer.start_byte_offset();
+            let mut right = parser(lexer, self)?;
+            // The left side of a chain is one operand only at its start.
+            self.check_operand(left, start, op, !first, lexer)?;
+            self.check_operand(right, start_right, op, false, lexer)?;
+            first = false;
+            if twice {
+                let negated = ast::Expression::Unary { op: crate::UnaryOperator::Negate, expr: right };
+                right = self.expressions.append(negated, lexer.span_from(start_right));
+            }
             accumulator = self.expressions.append(
                 ast::Expression::Binary { op, left, right },
                 lexer.span_from(start),
             );
         }
         Ok(accumulator)
+    }
+
+    /// Refuses operators next to each other that need parentheses in WGSL.
+    /// `chain` says that the operand is the same chain of operators so far.
+    fn check_operand(
+        &self,
+        operand: Handle<ast::Expression<'a>>,
+        start: usize,
+        op: crate::BinaryOperator,
+        chain: bool,
+        lexer: &Lexer<'a>,
+    ) -> Result<'a, ()> {
+        use crate::BinaryOperator as Op;
+        if !lexer.strict {
+            return Ok(());
+        }
+        let ast::Expression::Binary { op: inner, .. } = self.expressions[operand] else {
+            return Ok(());
+        };
+        // Parentheses aren't part of what they surround.
+        if self.expressions.get_span(operand).to_range().is_none_or(|r| r.start != start) {
+            return Ok(());
+        }
+        #[derive(PartialEq)]
+        enum Kind {
+            Arithmetic,
+            Shift,
+            Bits,
+            Comparison,
+            Logic,
+        }
+        let kind = |op| match op {
+            Op::Add | Op::Subtract | Op::Multiply | Op::Divide | Op::Modulo => Kind::Arithmetic,
+            Op::ShiftLeft | Op::ShiftRight => Kind::Shift,
+            Op::And | Op::ExclusiveOr | Op::InclusiveOr => Kind::Bits,
+            Op::LogicalAnd | Op::LogicalOr => Kind::Logic,
+            _ => Kind::Comparison,
+        };
+        let fine = match (kind(op), kind(inner)) {
+            (Kind::Arithmetic, Kind::Arithmetic) => true,
+            (Kind::Bits, Kind::Bits) | (Kind::Logic, Kind::Logic) => chain && op == inner,
+            (Kind::Comparison, Kind::Arithmetic | Kind::Shift) => true,
+            (Kind::Logic, Kind::Arithmetic | Kind::Shift | Kind::Comparison) => true,
+            _ => false,
+        };
+        if fine {
+            return Ok(());
+        }
+        Err(Box::new(Error::Unexpected(
+            lexer.span_from(start),
+            ExpectedToken::Token(Token::Paren('(')),
+        )))
     }
 
     fn declare_local(&mut self, name: ast::Ident<'a>) -> Result<'a, Handle<ast::Local>> {
@@ -301,6 +365,11 @@ impl Options {
 pub struct Parser {
     rules: Vec<(Rule, usize)>,
     recursion_depth: u32,
+    /// Whether to insist on parentheses between operators that WGSL doesn't
+    /// allow next to each other. The shaders of wgpu itself leave them out.
+    pub(super) strict: bool,
+    /// The parts of the source with diagnostic filters of their own.
+    covered: Vec<(Span, DiagnosticFilterMap)>,
 }
 
 impl Parser {
@@ -308,12 +377,15 @@ impl Parser {
         Parser {
             rules: Vec::new(),
             recursion_depth: 0,
+            strict: false,
+            covered: Vec::new(),
         }
     }
 
     fn reset(&mut self) {
         self.rules.clear();
         self.recursion_depth = 0;
+        self.covered.clear();
     }
 
     fn push_rule_span(&mut self, rule: Rule, lexer: &mut Lexer<'_>) {
@@ -582,6 +654,10 @@ impl Parser {
                 (Token::Operation('-'), span) => {
                     ops.push((UnaryOp::Negate, span));
                 }
+                (Token::DecrementOperation, span) => {
+                    ops.push((UnaryOp::Negate, span));
+                    ops.push((UnaryOp::Negate, span));
+                }
                 (Token::Operation('!'), span) => {
                     ops.push((UnaryOp::LogicalNot, span));
                 }
@@ -758,7 +834,7 @@ impl Parser {
                                     lexer,
                                     |token| match token {
                                         Token::Operation('+') => Some(crate::BinaryOperator::Add),
-                                        Token::Operation('-') => {
+                                        Token::Operation('-') | Token::DecrementOperation => {
                                             Some(crate::BinaryOperator::Subtract)
                                         }
                                         _ => None,
@@ -1260,6 +1336,22 @@ impl Parser {
         brace_nesting_level: u8,
     ) -> Result<'a, ()> {
         self.track_recursion(|this| {
+            if lexer.peek().0 == Token::Attribute {
+                let start = lexer.start_byte_offset();
+                let filters = this.diagnostic_attributes(lexer)?;
+                let (next, span) = lexer.peek();
+                let can_have_them = matches!(
+                    next,
+                    Token::Paren('{') | Token::Word("if" | "switch" | "loop" | "while" | "for")
+                );
+                if !can_have_them {
+                    return Err(Box::new(Error::Unexpected(span, ExpectedToken::Statement)));
+                }
+                this.statement(lexer, ctx, block, brace_nesting_level)?;
+                this.cover(start, filters, lexer);
+                return Ok(());
+            }
+
             this.push_rule_span(Rule::Statement, lexer);
 
             // We peek here instead of eagerly getting the next token since
@@ -1344,6 +1436,8 @@ impl Parser {
                 }
                 (Token::Word("switch"), _) => {
                     let selector = this.expression(lexer, ctx)?;
+                    let start = lexer.start_byte_offset();
+                    let filters = this.diagnostic_attributes(lexer)?;
                     let brace_span = lexer.expect_span(Token::Paren('{'))?;
                     let brace_nesting_level =
                         Self::increase_brace_nesting(brace_nesting_level, brace_span)?;
@@ -1403,6 +1497,7 @@ impl Parser {
                         }
                     }
 
+                    this.cover(start, filters, lexer);
                     ast::StatementKind::Switch { selector, cases }
                 }
                 (Token::Word("loop"), _) => this.r#loop(lexer, ctx, brace_nesting_level)?,
@@ -1568,6 +1663,8 @@ impl Parser {
         let mut continuing = ast::Block::default();
         let mut break_if = None;
 
+        let start = lexer.start_byte_offset();
+        let filters = self.diagnostic_attributes(lexer)?;
         let brace_span = lexer.expect_span(Token::Paren('{'))?;
         let brace_nesting_level = Self::increase_brace_nesting(brace_nesting_level, brace_span)?;
 
@@ -1578,6 +1675,8 @@ impl Parser {
                 // Branch for the `continuing` block, this must be
                 // the last thing in the loop body
 
+                let start = lexer.start_byte_offset();
+                let filters = self.diagnostic_attributes(lexer)?;
                 // Expect a opening brace to start the continuing block
                 let brace_span = lexer.expect_span(Token::Paren('{'))?;
                 let brace_nesting_level =
@@ -1617,6 +1716,7 @@ impl Parser {
                     }
                 }
                 ctx.local_table.pop_scope();
+                self.cover(start, filters, lexer);
                 // Since the continuing block must be the last part of the loop body,
                 // we expect to see a closing brace to end the loop body
                 lexer.expect(Token::Paren('}'))?;
@@ -1632,6 +1732,7 @@ impl Parser {
         }
 
         ctx.local_table.pop_scope();
+        self.cover(start, filters, lexer);
 
         Ok(ast::StatementKind::Loop {
             body,
@@ -1640,17 +1741,11 @@ impl Parser {
         })
     }
 
-    /// compound_statement
-    fn block<'a>(
+    /// The `@diagnostic` attributes of a statement or block.
+    fn diagnostic_attributes<'a>(
         &mut self,
         lexer: &mut Lexer<'a>,
-        ctx: &mut ExpressionContext<'a, '_, '_>,
-        brace_nesting_level: u8,
-    ) -> Result<'a, (ast::Block<'a>, Span)> {
-        self.push_rule_span(Rule::Block, lexer);
-
-        ctx.local_table.push_scope();
-
+    ) -> Result<'a, DiagnosticFilterMap> {
         let mut diagnostic_filters = DiagnosticFilterMap::new();
 
         self.push_rule_span(Rule::Attribute, lexer);
@@ -1671,14 +1766,28 @@ impl Parser {
         }
         self.pop_rule_span(lexer);
 
-        if !diagnostic_filters.is_empty() {
-            return Err(Box::new(
-                Error::DiagnosticAttributeNotYetImplementedAtParseSite {
-                    site_name_plural: "compound statements",
-                    spans: diagnostic_filters.spans().collect(),
-                },
-            ));
+        Ok(diagnostic_filters)
+    }
+
+    /// Notes that filters apply from `start` up to here.
+    fn cover(&mut self, start: usize, filters: DiagnosticFilterMap, lexer: &Lexer<'_>) {
+        if !filters.is_empty() {
+            self.covered.push((lexer.span_from(start), filters));
         }
+    }
+
+    /// compound_statement
+    fn block<'a>(
+        &mut self,
+        lexer: &mut Lexer<'a>,
+        ctx: &mut ExpressionContext<'a, '_, '_>,
+        brace_nesting_level: u8,
+    ) -> Result<'a, (ast::Block<'a>, Span)> {
+        self.push_rule_span(Rule::Block, lexer);
+
+        ctx.local_table.push_scope();
+
+        let diagnostic_filters = self.diagnostic_attributes(lexer)?;
 
         let brace_span = lexer.expect_span(Token::Paren('{'))?;
         let brace_nesting_level = Self::increase_brace_nesting(brace_nesting_level, brace_span)?;
@@ -1690,6 +1799,9 @@ impl Parser {
         ctx.local_table.pop_scope();
 
         let span = self.pop_rule_span(lexer);
+        if !diagnostic_filters.is_empty() {
+            self.covered.push((span, diagnostic_filters));
+        }
         Ok((block, span))
     }
 
@@ -2251,6 +2363,7 @@ impl Parser {
         self.reset();
 
         let mut lexer = Lexer::new(source, !options.parse_doc_comments);
+        lexer.strict = self.strict;
         let mut tu = ast::TranslationUnit::default();
         let mut enable_extensions = EnableExtensions::empty();
         let mut diagnostic_filters = DiagnosticFilterMap::new();
@@ -2336,6 +2449,14 @@ impl Parser {
                         break;
                     }
                 }
+            }
+        }
+
+        for (span, filters) in core::mem::take(&mut self.covered) {
+            if let Some(leaf) =
+                Self::write_diagnostic_filters(&mut tu.diagnostic_filters, filters, None)
+            {
+                tu.diagnostic_ranges.push((span, leaf));
             }
         }
 

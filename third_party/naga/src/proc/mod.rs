@@ -3,6 +3,7 @@
 */
 
 mod constant_evaluator;
+mod constant_math;
 mod emitter;
 pub mod index;
 mod keyword_set;
@@ -13,6 +14,7 @@ mod terminator;
 mod type_methods;
 mod typifier;
 
+pub(crate) use constant_math::{check_some, known};
 pub use constant_evaluator::{
     check_bitfield_range, ConstantEvaluator, ConstantEvaluatorError, ExpressionKind,
     ExpressionKindTracker,

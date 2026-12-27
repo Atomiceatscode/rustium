@@ -563,6 +563,16 @@ impl<'source, 'temp, 'out> ExpressionContext<'source, 'temp, 'out> {
         }
     }
 
+    /// The numbers in a constant scalar or vector.
+    fn known(&self, handle: Handle<ir::Expression>) -> Option<Vec<f64>> {
+        let global = &self.module.global_expressions;
+        let all = match self.expr_type {
+            ExpressionContextType::Runtime(ref ctx) | ExpressionContextType::Constant(Some(ref ctx)) => &ctx.function.expressions,
+            _ => global,
+        };
+        proc::known(handle, all, &self.module.constants, global, &self.module.types)
+    }
+
     /// Return `true` if `handle` is a constant expression.
     fn is_const(&self, handle: Handle<ir::Expression>) -> bool {
         use ExpressionContextType as Ect;
@@ -1292,6 +1302,7 @@ impl<'source, 'temp> Lowerer<'source, 'temp> {
         let mut module = ir::Module {
             diagnostic_filters: tu.diagnostic_filters,
             diagnostic_filter_leaf: tu.diagnostic_filter_leaf,
+            diagnostic_ranges: tu.diagnostic_ranges,
             ..Default::default()
         };
 
@@ -1516,6 +1527,9 @@ impl<'source, 'temp> Lowerer<'source, 'temp> {
         // Constant evaluation may leave abstract-typed literals and
         // compositions in expression arenas, so we need to compact the module
         // to remove unused expressions and types.
+        module.special_types.predeclared_types.retain(|ty, _| {
+            !matches!(*ty, ir::PredeclaredType::ModfResult { scalar, .. } | ir::PredeclaredType::FrexpResult { scalar, .. } if scalar.is_abstract())
+        });
         crate::compact::compact(&mut module, KeepUnused::Yes);
 
         Ok(module)
@@ -3175,8 +3189,11 @@ impl<'source, 'temp> Lowerer<'source, 'temp> {
             }
         } else if let Some((axis, ctrl)) = conv::map_derivative(function_name) {
             let mut args = ctx.prepare_args(arguments, 1, function_span);
-            let expr = self.expression(args.next()?, ctx)?;
+            let expr = self.expression_for_abstract(args.next()?, ctx)?;
             args.finish()?;
+            // There are derivatives of `f32` only.
+            let expr =
+                ctx.try_automatic_conversion_for_leaf_scalar(expr, ir::Scalar::F32, function_span)?;
 
             (
                 ir::Expression::Derivative { axis, ctrl, expr },
@@ -4255,6 +4272,13 @@ impl<'source, 'temp> Lowerer<'source, 'temp> {
         self.apply_automatic_conversions_for_call(&rule, &mut lowered_arguments, ctx)?;
 
         self.check_bitfield_range(span, fun, &rule, &lowered_arguments, ctx)?;
+        if matches!(fun, ir::MathFunction::Clamp | ir::MathFunction::SmoothStep | ir::MathFunction::Ldexp) {
+            let known = |i: usize| lowered_arguments.get(i).filter(|&&a| ctx.is_const(a)).and_then(|&a| ctx.known(a));
+            let scalar = rule.arguments[0].inner_with(&ctx.module.types).scalar();
+            let (width, abstract_) = scalar.map_or((4, false), |s| (s.width, s.is_abstract()));
+            proc::check_some(fun, [known(0), known(1), known(2)], width, abstract_)
+                .map_err(|e| Box::new(Error::ConstantEvaluatorError(Box::new(e), span)))?;
+        }
 
         // If this function returns a predeclared type, register it
         // in `Module::special_types`. The typifier will expect to
@@ -5022,6 +5046,10 @@ impl<'source, 'temp> Lowerer<'source, 'temp> {
             },
             span,
         );
+        // `@align` counts for whatever contains the structure, too.
+        if ctx.layouter.update(ctx.module.to_ctx()).is_ok() {
+            ctx.layouter.raise(handle, struct_alignment);
+        }
         for (i, c) in doc_comments.drain(..).enumerate() {
             if let Some(comment) = c {
                 ctx.module

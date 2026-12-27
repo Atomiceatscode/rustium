@@ -310,10 +310,23 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             }
             Ok(Value::Obj(vm.new_array(out)))
         }),
-        // The visible part of a picture in red, green, blue and alpha.
-        M::Fn("frameColours", 3, |vm, _, args| {
+        // The visible part of a picture in red, green, blue and alpha of a
+        // colour space.
+        M::Fn("frameColours", 4, |vm, _, args| {
+            use rustium_paint::spaces;
             let pixels = raw(vm, args, 0)?.and_then(|(r, part)| r.rgba(part));
-            Ok(pixels.map_or(Value::Null, |p| Value::Obj(vm.new_buffer(p.as_flattened().to_vec()))))
+            let from = rustium_css::gradient::Space::Srgb;
+            let change = spaces::Change::new(from, spaces::named(&super::text(vm, args, 3)?).unwrap_or(from));
+            let turn = |[r, g, b, a]: [u8; 4]| {
+                let [r, g, b, _] = change.pixel([r, g, b, 255]);
+                [r, g, b, a]
+            };
+            Ok(pixels.map_or(Value::Null, |mut p| {
+                if !change.is_none() {
+                    p.iter_mut().for_each(|p| *p = turn(*p));
+                }
+                Value::Obj(vm.new_buffer(p.as_flattened().to_vec()))
+            }))
         }),
         // The same as an `ImageBitmap`, after some quarters of a turn, a flip
         // and a change of its size: `(picture…, quarters, flip, width, height,

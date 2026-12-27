@@ -266,10 +266,33 @@ impl<'source> super::ExpressionContext<'source, '_, '_> {
     /// Return an expression for the concretized value of `expr`.
     ///
     /// If `expr` is already concrete, return it unchanged.
+    /// What `frexp` and `modf` give for abstract numbers, with concrete ones.
+    fn concrete_parts(&mut self, expr: Handle<crate::Expression>) -> Result<'source, Option<Handle<crate::Expression>>> {
+        use crate::PredeclaredType as Pt;
+        let inner = super::resolve_inner!(self, expr);
+        let found = self.module.special_types.predeclared_types.iter().find(|(_, &t)| self.module.types[t].inner == *inner).map(|(k, _)| k.clone());
+        let ty = match found {
+            Some(Pt::FrexpResult { size, scalar }) if scalar.is_abstract() => Pt::FrexpResult { size, scalar: crate::Scalar::F32 },
+            Some(Pt::ModfResult { size, scalar }) if scalar.is_abstract() => Pt::ModfResult { size, scalar: crate::Scalar::F32 },
+            _ => return Ok(None),
+        };
+        let span = self.get_expression_span(expr);
+        let mut components = Vec::new();
+        for index in 0..2 {
+            let part = self.append_expression(crate::Expression::AccessIndex { base: expr, index }, span)?;
+            components.push(self.concretize(part)?);
+        }
+        let ty = self.module.generate_predeclared_type(ty);
+        self.append_expression(crate::Expression::Compose { ty, components }, span).map(Some)
+    }
+
     pub fn concretize(
         &mut self,
         expr: Handle<crate::Expression>,
     ) -> Result<'source, Handle<crate::Expression>> {
+        if let Some(done) = self.concrete_parts(expr)? {
+            return Ok(done);
+        }
         let inner = super::resolve_inner!(self, expr);
         if let Some(scalar) = inner.automatically_convertible_scalar(&self.module.types) {
             use crate::ScalarKind as Sk;

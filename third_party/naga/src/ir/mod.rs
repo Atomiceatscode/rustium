@@ -3152,6 +3152,10 @@ pub struct Module {
     /// See [`DiagnosticFilterNode`] for details on how the tree is represented and used in
     /// validation.
     pub diagnostic_filter_leaf: Option<Handle<DiagnosticFilterNode>>,
+    /// The filters of statements and blocks, with the part of the source each
+    /// is about. Their chains end where the attribute ends: what the filter of
+    /// the innermost place doesn't name is up to the next one around it.
+    pub diagnostic_ranges: Vec<(crate::Span, Handle<DiagnosticFilterNode>)>,
     /// Doc comments.
     pub doc_comments: Option<Box<DocComments>>,
 }
