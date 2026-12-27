@@ -64,7 +64,7 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | CSS selectors | `css/selectors` | 6,136 | 6,221 | 98.6% |
 | CSSOM | `css/cssom` | 4,322 | 4,441 | 97.3% |
 | CSSOM View | `css/cssom-view` | 2,341 | 2,613 | 89.5% |
-| CSS pseudo-elements | `css/css-pseudo` | 760 | 853 | 89.0% |
+| CSS pseudo-elements | `css/css-pseudo` | 764 | 853 | 89.5% |
 | CSS custom properties | `css/css-variables` | 556 | 594 | 93.6% |
 | CSS font loading | `css/css-font-loading` | 181 | 242 | 74.7% |
 | CSS properties and values | `css/css-properties-values-api` | 1,172 | 1,348 | 86.9% |
@@ -74,7 +74,7 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | Accessible names | `accname` | 482 | 483 | 99.7% |
 | Accessibility of HTML | `html-aam` | 761 | 776 | 98.0% |
 | Service workers | `service-workers` | 1,396 | 1,531 | 91.1% |
-| Content security policy | `content-security-policy` | 3,530 | 4,332 | 81.4% |
+| Content security policy | `content-security-policy` | 3,545 | 4,332 | 81.8% |
 | Mixed content | `mixed-content` | 2,180 | 2,272 | 95.9% |
 | Referrer policy | `referrer-policy` | 8,376 | 8,456 | 99.0% |
 | WebRTC | `webrtc` | 2,063 | 2,125 | 97.0% |

@@ -514,7 +514,13 @@ impl Core {
             self.after.push_back(After::Options(n));
         }
         match name.as_str() {
-            "style" => self.vet_style(n),
+            "style" => {
+                let own = self.by_cssom;
+                if let Some(e) = self.doc.element_mut(n) {
+                    e.state.style_own = own;
+                }
+                self.vet_style(n);
+            }
             // What is within can be written in as well.
             "contenteditable" if !same && self.in_page(n) => {
                 self.touch(|_, t, _| t.mark(n, true));

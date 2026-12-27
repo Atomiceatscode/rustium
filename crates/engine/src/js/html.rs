@@ -1641,7 +1641,9 @@ const ANY: &[M] = &[
         |vm, this, args| {
             let n = element(vm, this)?;
             let s = text(vm, args, 0)?;
+            core(vm).by_cssom = true;
             core(vm).set_attribute(n, "style", &s);
+            core(vm).by_cssom = false;
             settle(vm);
             Ok(Value::Undefined)
         },

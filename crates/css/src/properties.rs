@@ -1207,6 +1207,12 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
                 match t {
                     Token::String(v) => out.push(ContentItem::Text(v.clone())),
                     Token::Delim('/') if shown.is_none() => shown = Some(std::mem::take(&mut out)),
+                    Token::Function(f) if matches!(&**f, "image-set" | "-webkit-image-set") => {
+                        if let Image::Url(u) = told_image(c)? {
+                            out.push(ContentItem::Url(u));
+                        }
+                        continue;
+                    }
                     Token::Function(f) => {
                         let a = c.enter()?;
                         match (&**f, a.peek()) {

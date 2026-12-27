@@ -335,6 +335,7 @@ text-anchor: start | middle | end
 text-rendering: auto | optimizespeed | optimizelegibility | geometricprecision
 vector-effect: none | non-scaling-stroke
 -webkit-border-horizontal-spacing -webkit-border-vertical-spacing: <length+>
+-webkit-box-reflect: none | [ above | below | left | right ] <lp>? <image>?
 -webkit-box-align: stretch | start | end | center | baseline
 -webkit-box-direction: normal | reverse
 -webkit-box-flex: <number>

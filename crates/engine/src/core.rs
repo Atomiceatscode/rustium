@@ -1210,7 +1210,8 @@ impl Core {
             return;
         }
         let Some(text) = self.doc.attr(n, "style").map(str::to_string) else { return };
-        let off = !self.by_cssom && !self.may_inline(Inline::StyleAttr, &Asker { node: Some(n), ..Default::default() }, &text);
+        let own = self.doc.element(n).is_some_and(|e| e.state.style_own);
+        let off = !own && !self.may_inline(Inline::StyleAttr, &Asker { node: Some(n), ..Default::default() }, &text);
         if let Some(e) = self.doc.element_mut(n).filter(|e| e.state.style_off != off) {
             e.state.style_off = off;
             self.mark(Dirty::Style);

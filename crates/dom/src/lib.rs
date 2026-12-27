@@ -141,6 +141,8 @@ pub struct ControlState {
     pub soft: u8,
     /// A policy forbids what the `style` attribute says.
     pub style_off: bool,
+    /// A script wrote that attribute through `style`, which no policy forbids.
+    pub style_own: bool,
     /// An alternative style sheet that has been chosen.
     pub chosen: bool,
     /// What the element shows is not loaded before it comes near the viewport.
