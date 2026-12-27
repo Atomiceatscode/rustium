@@ -2127,5 +2127,10 @@ register('importMap', (s) => {
 
 class NodeFilter { constructor(key = 0) { secret(key); } }
 constants(NodeFilter, { FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3, SHOW_ALL: 0xFFFFFFFF, SHOW_ELEMENT: 1, SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4, SHOW_CDATA_SECTION: 8, SHOW_ENTITY_REFERENCE: 16, SHOW_ENTITY: 32, SHOW_PROCESSING_INSTRUCTION: 64, SHOW_COMMENT: 128, SHOW_DOCUMENT: 256, SHOW_DOCUMENT_TYPE: 512, SHOW_DOCUMENT_FRAGMENT: 1024, SHOW_NOTATION: 2048 });
-expose('NodeFilter', NodeFilter);
+{
+  // It has no objects, so it is a plain function without a prototype.
+  const only = { NodeFilter() { throw new TypeError('Illegal constructor'); } }.NodeFilter;
+  constants(only, Object.fromEntries(Object.entries(NodeFilter)));
+  if (N.isPage()) Object.defineProperty(global, 'NodeFilter', { value: only, writable: true, enumerable: false, configurable: true });
+}
 

@@ -1162,7 +1162,7 @@ fn image_side(vm: &mut Vm, this: Value, height: bool) -> Res {
 fn set_count(vm: &mut Vm, this: Value, args: &[Value], name: &str) -> Res {
     let n = element(vm, this)?;
     let v = vm.to_uint32(arg(args, 0))?;
-    core(vm).set_attribute(n, name, &v.to_string());
+    core(vm).set_attribute(n, name, &(if v > i32::MAX as u32 { 0 } else { v }).to_string());
     settle(vm);
     Ok(Value::Undefined)
 }
@@ -1342,11 +1342,21 @@ fn inner_text(core: &mut Core, n: NodeId) -> String {
 pub(crate) fn shown_text(core: &Core, n: NodeId, cut: Option<&Cut>) -> String {
     enum Item {
         Text(String),
+        /// Text whose spaces stay.
+        Kept(String),
+        /// Something else in a line.
+        Other,
+        /// Where a box within a line begins.
+        Start,
         /// Line breaks that collapse with others around them.
         Lines(u8),
     }
     fn walk(core: &Core, n: NodeId, out: &mut Vec<Item>, cut: Option<&Cut>) {
         if core.skips(n) {
+            return;
+        }
+        // These show something else than what is in them.
+        if ["video", "audio", "iframe", "object", "select"].iter().any(|k| core.doc.is_html(n, k)) && cut.is_none() && core.doc.children(n).iter().all(|&c| core.doc.element(c).is_none()) {
             return;
         }
         for &k in core.doc.flat_children(n).iter() {
@@ -1364,17 +1374,19 @@ pub(crate) fn shown_text(core: &Core, n: NodeId, cut: Option<&Cut>) -> String {
                 }
                 let t = &*t;
                 let before = match out.last() {
-                    Some(Item::Text(t)) => t.as_str(),
+                    Some(Item::Text(t) | Item::Kept(t)) => t.as_str(),
                     _ => "",
                 };
                 let t = rustium_layout::letters::transform(t, before, &s.text);
                 if keep.keeps_spaces() {
-                    out.push(Item::Text(t.clone()));
+                    out.push(Item::Kept(t.clone()));
                     continue;
                 }
                 // Spaces collapse, also with those before.
                 let mut after_space = match out.last() {
                     Some(Item::Text(t)) => t.ends_with([' ', '\n', '\t']) || t.is_empty(),
+                    Some(Item::Kept(t)) => t.ends_with('\n'),
+                    Some(Item::Other) => false,
                     _ => !middle,
                 };
                 let mut s = String::new();
@@ -1409,6 +1421,9 @@ pub(crate) fn shown_text(core: &Core, n: NodeId, cut: Option<&Cut>) -> String {
             }
             let Some(s) = core.styles.get(k).filter(|s| s.display != Display::None) else { continue };
             if matches!(e.name.as_str(), "input" | "textarea" | "video" | "audio" | "canvas" | "iframe" | "img" | "object") {
+                if s.display.is_inline_level() && !s.is_out_of_flow() {
+                    out.push(Item::Other);
+                }
                 continue;
             }
             let lines = match s.display {
@@ -1421,7 +1436,16 @@ pub(crate) fn shown_text(core: &Core, n: NodeId, cut: Option<&Cut>) -> String {
                 trim_end(out);
                 out.push(Item::Lines(lines));
             }
+            // Boxes in lines have lines of their own.
+            let apart = d_is_apart(s.display);
+            if apart {
+                out.push(Item::Start);
+            }
             walk(core, k, out, cut);
+            if apart {
+                trim_end(out);
+                out.push(Item::Other);
+            }
             let sibling = |d: Display| {
                 std::iter::successors(core.doc.next_sibling(k), |&n| core.doc.next_sibling(n))
                     .any(|n| core.styles.get(n).is_some_and(|s| s.display == d))
@@ -1439,6 +1463,9 @@ pub(crate) fn shown_text(core: &Core, n: NodeId, cut: Option<&Cut>) -> String {
                 out.push(Item::Lines(lines));
             }
         }
+    }
+    fn d_is_apart(d: Display) -> bool {
+        matches!(d, Display::InlineBlock | Display::InlineFlex | Display::InlineGrid)
     }
     /// Drops a collapsible space at the end of a line.
     fn trim_end(out: &mut [Item]) {
@@ -1459,8 +1486,9 @@ pub(crate) fn shown_text(core: &Core, n: NodeId, cut: Option<&Cut>) -> String {
     for i in items {
         match i {
             Item::Lines(k) => lines = lines.max(k),
-            Item::Text(t) if t.is_empty() => {}
-            Item::Text(t) => {
+            Item::Other | Item::Start => {}
+            Item::Text(t) | Item::Kept(t) if t.is_empty() => {}
+            Item::Text(t) | Item::Kept(t) => {
                 if !out.is_empty() {
                     out.extend(std::iter::repeat_n('\n', lines as usize));
                 }
@@ -1791,7 +1819,7 @@ const HTML_ELEMENT: &[M] = &[
 const MEDIA_ATTRS: &[M] = &[
     M::Attr("src", "src", Url),
     M::Attr("crossOrigin", "crossorigin", CORS),
-    M::Attr("preload", "preload", Text),
+    M::Attr("preload", "preload", Keyword(&["none", "metadata", "auto"], "metadata", "metadata")),
     M::Attr("loading", "loading", LOADING),
     M::Attr("autoplay", "autoplay", Flag),
     M::Attr("loop", "loop", Flag),
@@ -1858,7 +1886,7 @@ const CELL_ATTRS: &[M] = &[
     M::Attr("colSpan", "colspan", Clamped(1, 1, 1000)),
     M::Attr("rowSpan", "rowspan", Clamped(0, 1, 65534)),
     M::Attr("headers", "headers", Text),
-    M::Attr("scope", "scope", Text),
+    M::Attr("scope", "scope", Keyword(&["row", "col", "rowgroup", "colgroup"], "", "")),
     M::Attr("abbr", "abbr", Text),
     M::Attr("align", "align", Text),
     M::Attr("vAlign", "valign", Text),

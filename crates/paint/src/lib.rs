@@ -3059,55 +3059,61 @@ pub fn transform_matrix(s: &ComputedStyle, r: Rect) -> Matrix {
     })
 }
 
-/// A matrix between two others (CSS Transforms 1 §12.2).
-fn mix_matrices(a: Matrix, b: Matrix, p: f32) -> Matrix {
-    /// Translation, scale, angle in degrees, and the remaining matrix.
-    struct Parts {
-        translate: [f32; 2],
-        scale: [f32; 2],
-        angle: f32,
-        rest: [f32; 4],
-    }
-    fn take_apart(m: Matrix) -> Option<Parts> {
+/// A matrix taken apart: translation, scale, angle in degrees and skew.
+struct Parts {
+    translate: [f32; 2],
+    scale: [f32; 2],
+    angle: f32,
+    skew: f32,
+}
+impl Parts {
+    fn of(m: Matrix) -> Option<Parts> {
         let [a, b, c, d, e, f] = m.0;
         let det = a * d - b * c;
         if det == 0.0 || !det.is_finite() {
             return None;
         }
-        let mut scale = [a.hypot(b), c.hypot(d)];
-        if det < 0.0 {
-            if a < d { scale[0] = -scale[0] } else { scale[1] = -scale[1] }
+        let mut wide = a.hypot(b);
+        if wide == 0.0 {
+            return None;
         }
-        let (mut r0, mut r1) = ([a / scale[0], b / scale[0]], [c / scale[1], d / scale[1]]);
-        let angle = r0[1].atan2(r0[0]);
-        if angle != 0.0 {
-            let (sn, cs) = (-r0[1], r0[0]);
-            (r0, r1) = (
-                [cs * r0[0] + sn * r1[0], cs * r0[1] + sn * r1[1]],
-                [cs * r1[0] - sn * r0[0], cs * r1[1] - sn * r0[1]],
-            );
+        if det < 0.0 && a < d {
+            wide = -wide;
         }
-        Some(Parts { translate: [e, f], scale, angle: angle.to_degrees(), rest: [r0[0], r0[1], r1[0], r1[1]] })
+        let (x, y) = (a / wide, b / wide);
+        let high = det / wide;
+        Some(Parts { translate: [e, f], scale: [wide, high], angle: y.atan2(x).to_degrees(), skew: (x * c + y * d) / high })
     }
-    let (Some(mut x), Some(mut y)) = (take_apart(a), take_apart(b)) else { return if p < 0.5 { a } else { b } };
+    fn matrix(&self) -> Matrix {
+        let m = Matrix([1.0, 0.0, 0.0, 1.0, self.translate[0], self.translate[1]]);
+        let m = if self.angle == 0.0 { m } else { m.then(Matrix::rotate(self.angle.to_radians())) };
+        m.then(Matrix([1.0, 0.0, self.skew, 1.0, 0.0, 0.0])).then(Matrix::scale(self.scale[0], self.scale[1]))
+    }
+}
+/// A matrix between two others.
+fn mix_matrices(a: Matrix, b: Matrix, p: f32) -> Matrix {
+    let (Some(mut x), Some(mut y)) = (Parts::of(a), Parts::of(b)) else { return if p < 0.5 { a } else { b } };
     if (x.scale[0] < 0.0 && y.scale[1] < 0.0) || (x.scale[1] < 0.0 && y.scale[0] < 0.0) {
         x.scale = x.scale.map(|v| -v);
         x.angle += if x.angle < 0.0 { 180.0 } else { -180.0 };
-    }
-    if x.angle == 0.0 {
-        x.angle = 360.0;
-    }
-    if y.angle == 0.0 {
-        y.angle = 360.0;
     }
     if (x.angle - y.angle).abs() > 180.0 {
         if x.angle > y.angle { x.angle -= 360.0 } else { y.angle -= 360.0 }
     }
     let mix = |a: f32, b: f32| a + (b - a) * p;
-    let rest: [f32; 4] = std::array::from_fn(|i| mix(x.rest[i], y.rest[i]));
-    Matrix([rest[0], rest[1], rest[2], rest[3], mix(x.translate[0], y.translate[0]), mix(x.translate[1], y.translate[1])])
-        .then(Matrix::rotate(mix(x.angle, y.angle).to_radians()))
-        .then(Matrix::scale(mix(x.scale[0], y.scale[0]), mix(x.scale[1], y.scale[1])))
+    let two = |a: [f32; 2], b: [f32; 2]| [mix(a[0], b[0]), mix(a[1], b[1])];
+    Parts { translate: two(x.translate, y.translate), scale: two(x.scale, y.scale), angle: mix(x.angle, y.angle), skew: mix(x.skew, y.skew) }.matrix()
+}
+/// What one matrix does added to what another one does.
+fn sum_matrices(a: Matrix, b: Matrix) -> Matrix {
+    let (Some(x), Some(y)) = (Parts::of(a), Parts::of(b)) else { return b };
+    Parts {
+        translate: [x.translate[0] + y.translate[0], x.translate[1] + y.translate[1]],
+        scale: [x.scale[0] + y.scale[0] - 1.0, x.scale[1] + y.scale[1] - 1.0],
+        angle: x.angle + y.angle,
+        skew: x.skew + y.skew,
+    }
+    .matrix()
 }
 
 /// Aligns a rectangle's edges to device pixels.

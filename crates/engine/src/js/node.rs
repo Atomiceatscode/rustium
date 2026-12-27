@@ -1904,7 +1904,13 @@ const DOCUMENT: &[M] = &[
     M::Get("scripts", collection!(15, |c, n| c.doc.is_html(n, "script"))),
     M::Get("anchors", collection!(16, |c, n| c.doc.is_html(n, "a") && c.doc.attr(n, "name").is_some())),
     M::Get("applets", collection!(17, |_, _| false)),
-    M::Get("all", collection!(18, |_, _| true)),
+    M::Get("all", |vm, this, args| {
+        let all: Native = collection!(18, |_, _| true);
+        let v = all(vm, this, args)?;
+        // Scripts that look for old browsers do not see it.
+        vm.undefined_like = v.as_obj();
+        Ok(v)
+    }),
     M::Fn("getElementsByName", 1, |vm, this, args| {
         let d = node(vm, this)?;
         let name = text(vm, args, 0)?;

@@ -818,6 +818,9 @@ impl Vm {
                                 continue 'frame;
                             }
                             Kind::Native(native) if self.parked.is_empty() => {
+                                if native.guard != 0 && !self.is_for(native.guard, r!(f + 1)) {
+                                    break 'run self.type_error("Illegal invocation");
+                                }
                                 if (n as usize) < native.required as usize {
                                     break 'run self.too_few_arguments(id, n as usize);
                                 }

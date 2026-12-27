@@ -884,7 +884,7 @@ function evaluateXPath(src, context, resolver, type) {
   return new XPathResult(SECRET, f(context, 1, 1), type >>> 0);
 }
 class XPathEvaluator {
-  evaluate(e, c, r, t = 0) { return evaluateXPath(`${e}`, c, r, t); } createExpression(e, r) { return document.createExpression(e, r); } createNSResolver(n) { return n; }
+  evaluate(e, c, r = null, t = 0) { return evaluateXPath(`${e}`, c, r, t); } createExpression(e, r) { return document.createExpression(e, r); } createNSResolver(n) { return n; }
 }
 expose('XPathEvaluator', XPathEvaluator);
 class XPathExpression {

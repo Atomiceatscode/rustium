@@ -378,6 +378,8 @@ pub struct NativeFn {
     pub required: u8,
     /// The interface it belongs to, for error messages.
     pub owner: &'static str,
+    /// The class that `this` has to be of, or 0.
+    pub guard: u32,
     /// Values the function carries, read with `Vm::captured`.
     pub data: Vec<Value>,
 }

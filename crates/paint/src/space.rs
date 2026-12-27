@@ -309,6 +309,18 @@ pub fn transform_list(l: &[Transform], w: f32, h: f32) -> Space {
             Transform::Rotate3(v) => Space::rotate(*v),
             Transform::Matrix3(v) => Space(*v),
             Transform::Perspective(d) => d.map_or(Space::IDENTITY, Space::perspective),
+            Transform::SkewX(x) => Matrix([1.0, 0.0, x.to_radians().tan(), 1.0, 0.0, 0.0]).into(),
+            Transform::SkewY(y) => Matrix([1.0, y.to_radians().tan(), 0.0, 1.0, 0.0, 0.0]).into(),
+            Transform::Skew(x, y) => Matrix([1.0, y.to_radians().tan(), x.to_radians().tan(), 1.0, 0.0, 0.0]).into(),
+            Transform::Sum(a, b) => {
+                let (a, b) = (transform_list(a, w, h), transform_list(b, w, h));
+                if a.is_flat() && b.is_flat() {
+                    let plain = |s: &Space| s.projection().affine().unwrap_or(Matrix::IDENTITY);
+                    crate::sum_matrices(plain(&a), plain(&b)).into()
+                } else {
+                    sum(&a, &b)
+                }
+            }
             Transform::Mix(a, b, p) => {
                 let (a, b) = (transform_list(a, w, h), transform_list(b, w, h));
                 if a.is_flat() && b.is_flat() {
@@ -433,13 +445,30 @@ fn mix(a: &Space, b: &Space, p: f32) -> Space {
         let (u, v) = (((1.0 - p) * t).sin() / t.sin(), (p * t).sin() / t.sin());
         std::array::from_fn(|i| x.turn[i] * u + to[i] * v)
     };
+    let q = Parts { translate: three(x.translate, y.translate), scale: three(x.scale, y.scale), skew: three(x.skew, y.skew), perspective: std::array::from_fn(|i| m(x.perspective[i], y.perspective[i])), turn: q };
+    put_together(&q)
+}
+/// What one transform does added to what another one does.
+fn sum(a: &Space, b: &Space) -> Space {
+    let (Some(x), Some(y)) = (take_apart(a), take_apart(b)) else { return *b };
+    let three = |a: [f32; 3], b: [f32; 3], less: f32| -> [f32; 3] { std::array::from_fn(|i| a[i] + b[i] - less) };
+    let ([a, b, c, d], [e, f, g, h]) = (x.turn, y.turn);
+    put_together(&Parts {
+        translate: three(x.translate, y.translate, 0.0),
+        scale: three(x.scale, y.scale, 1.0),
+        skew: three(x.skew, y.skew, 0.0),
+        perspective: std::array::from_fn(|i| x.perspective[i] + y.perspective[i] - (i == 3) as u8 as f32),
+        turn: [d * e + a * h + b * g - c * f, d * f - a * g + b * h + c * e, d * g + a * f - b * e + c * h, d * h - a * e - b * f - c * g],
+    })
+}
+fn put_together(p: &Parts) -> Space {
     let mut out = Space::IDENTITY;
     for (i, slot) in [3, 7, 11, 15].into_iter().enumerate() {
-        out.0[slot] = m(x.perspective[i], y.perspective[i]);
+        out.0[slot] = p.perspective[i];
     }
-    let t = three(x.translate, y.translate);
+    let t = p.translate;
     out = out.then(Space::translate(t[0], t[1], t[2]));
-    let [a, b, c, w] = q;
+    let [a, b, c, w] = p.turn;
     let mut r = Space::IDENTITY;
     r.0[0] = 1.0 - 2.0 * (b * b + c * c);
     r.0[1] = 2.0 * (a * b + c * w);
@@ -451,7 +480,7 @@ fn mix(a: &Space, b: &Space, p: f32) -> Space {
     r.0[9] = 2.0 * (b * c - a * w);
     r.0[10] = 1.0 - 2.0 * (a * a + b * b);
     out = out.then(r);
-    let k = three(x.skew, y.skew);
+    let k = p.skew;
     let mut skew = Space::IDENTITY;
     skew.0[9] = k[2];
     out = out.then(skew);
@@ -460,7 +489,7 @@ fn mix(a: &Space, b: &Space, p: f32) -> Space {
     out = out.then(skew);
     skew = Space::IDENTITY;
     skew.0[4] = k[0];
-    out.then(skew).then(scale(three(x.scale, y.scale)))
+    out.then(skew).then(scale(p.scale))
 }
 
 #[cfg(test)]

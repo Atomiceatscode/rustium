@@ -190,6 +190,9 @@ pub(crate) struct Js {
     /// Elements by the names that the window has for them, for a version of
     /// the document.
     pub names: (u64, HashMap<String, Vec<NodeId>>),
+    /// Properties of the document that no element had the name of, with how
+    /// many had got names by then.
+    pub unnamed: rustium_js::string::FastMap<rustium_js::atoms::Atom, u64>,
     pub selectors: HashMap<String, Rc<Vec<rustium_css::selector::Selector>>>,
     pub style_names: HashMap<rustium_js::atoms::Atom, Option<&'static str>>,
 }
@@ -453,8 +456,8 @@ pub(crate) fn wrap(vm: &mut Vm, n: NodeId) -> Value {
         return wrap(vm, n);
     }
     let class = class_of(core(vm), n);
-    // These have properties for their controls.
-    let make = if matches!(class, c::HTML_FORM | c::HTML_SELECT) { new_exotic } else { new_object };
+    // These have properties for their controls and what has a name.
+    let make = if matches!(class, c::HTML_FORM | c::HTML_SELECT | c::HTML_DOCUMENT) { new_exotic } else { new_object };
     let o = make(vm, class, n.0 as u64, None);
     set_wrapper(vm, n, o);
     Value::Obj(o)
@@ -625,7 +628,7 @@ fn get_reflected(vm: &mut Vm, this: Value, _: &[Value]) -> Res {
     Ok(match how {
         Reflect::Flag => Value::Bool(v.is_some()),
         Reflect::Int(d) => Value::Num(v.and_then(html::parse_int).unwrap_or(d) as f64),
-        Reflect::Count(d) => Value::Num(v.and_then(html::parse_int).filter(|i| *i >= 0).unwrap_or(d) as f64),
+        Reflect::Count(d) => Value::Num(v.and_then(html::parse_int).filter(|i| *i >= (d == 20) as i32).unwrap_or(d) as f64),
         Reflect::Clamped(lo, d, hi) => Value::Num(v.and_then(html::parse_int).filter(|i| *i >= 0).map_or(d, |i| i.clamp(lo, hi)) as f64),
         Reflect::Float(d) => Value::Num(v.and_then(html::parse_float).unwrap_or(d)),
         Reflect::Text => {
@@ -727,8 +730,21 @@ fn set_reflected(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     let value = match how {
         Reflect::Flag => vm.truthy(v).then(String::new),
         Reflect::Int(_) => Some(vm.to_int32(v)?.to_string()),
+        Reflect::Count(-1) => {
+            let n = vm.to_int32(v)?;
+            if n < 0 {
+                return Err(failed(vm, "IndexSizeError", &format!("The value provided ({n}) is not positive or 0.")));
+            }
+            Some(n.to_string())
+        }
+        Reflect::Text if matches!(v, Value::Null) && matches!(name, "bgcolor" | "text" | "link" | "alink" | "vlink" | "cellpadding" | "cellspacing" | "marginheight" | "marginwidth" | "border") || matches!((v, name), (Value::Null, "color")) && core(vm).doc.is_html(n, "font") => {
+            Some(String::new())
+        }
         Reflect::Count(d) | Reflect::Clamped(_, d, _) => {
             let n = vm.to_uint32(v)?;
+            if n == 0 && d == 20 && name == "size" {
+                return Err(failed(vm, "IndexSizeError", "The value provided is 0, which is an invalid size."));
+            }
             Some(if n > i32::MAX as u32 { d.to_string() } else { n.to_string() })
         }
         Reflect::Float(_) => Some(rustium_js::number::to_string(vm.to_number(v)?)),
@@ -744,10 +760,14 @@ fn set_reflected(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
 }
 
 pub(crate) fn define(vm: &mut Vm, o: ObjId, owner: &'static str, members: &'static [M], ctor: Option<ObjId>) {
+    define_for(vm, o, owner, 0, members, ctor)
+}
+/// Members that only work on objects of a class, unless that is 0.
+fn define_for(vm: &mut Vm, o: ObjId, owner: &'static str, class: u32, members: &'static [M], ctor: Option<ObjId>) {
     let native = |vm: &mut Vm, name: String, required: u8, f: Native| {
         let m = vm.new_native(name.as_str(), required as u32, f);
         if let Kind::Native(n) = &mut vm.heap[m].kind {
-            (n.owner, n.required) = (owner, required);
+            (n.owner, n.required, n.guard) = (owner, required, class);
         }
         Value::Obj(m)
     };
@@ -782,11 +802,18 @@ pub(crate) fn define(vm: &mut Vm, o: ObjId, owner: &'static str, members: &'stat
             }
             M::Fn(name, required, f) => {
                 let f = native(vm, name.to_string(), required, f);
+                // These say in a promise what is wrong.
+                if let Some(Kind::Native(n)) = f.as_obj().map(|f| &mut vm.heap[f].kind).filter(|_| name.starts_with("scroll")) {
+                    n.guard = 0;
+                }
                 let key = vm.heap.key(name);
                 vm.put(o, key, f, WEC);
             }
             M::Static(name, required, f) => {
                 let f = native(vm, name.to_string(), required, f);
+                if let Some(Kind::Native(n)) = f.as_obj().map(|f| &mut vm.heap[f].kind) {
+                    n.guard = 0;
+                }
                 let key = vm.heap.key(name);
                 vm.put(ctor.unwrap_or(o), key, f, WEC);
             }
@@ -1177,6 +1204,7 @@ pub(crate) fn install(vm: &mut Vm) {
     for d in all.into_iter().flatten() {
         defs.entry(d.class).or_default().push(d);
     }
+    vm.is_class = c::is_a;
     js(vm).protos = vec![object];
     js(vm).ctors = vec![function];
     let global = vm.global;
@@ -1191,7 +1219,7 @@ pub(crate) fn install(vm: &mut Vm) {
         let own = defs.remove(&i).unwrap_or_default();
         let (required, f) = match own.iter().find_map(|d| d.ctor) {
             Some(x) => x,
-            None if c::is_event(i) => (1, event::construct as Native),
+            None if c::is_event(i) => (if i == c::FORM_DATA_EVENT { 2 } else { 1 }, event::construct as Native),
             None if c::is_a(i, c::HTML_ELEMENT) => (0, custom::construct as Native),
             None => (0, illegal_constructor as Native),
         };
@@ -1205,7 +1233,10 @@ pub(crate) fn install(vm: &mut Vm) {
         vm.link_class(ctor, proto);
         vm.constant(global, name, ctor, WC);
         for d in own {
-            define(vm, proto, name, d.members, Some(ctor));
+            // Functions of the window go without an object as well, and both
+            // kinds of canvas share theirs.
+            let class = if matches!(i, c::EVENT_TARGET | c::WINDOW | c::DOM_EXCEPTION | c::CANVAS_2D) { 0 } else { i };
+            define_for(vm, proto, name, class, d.members, Some(ctor));
         }
         vm.tag(proto, name);
     }

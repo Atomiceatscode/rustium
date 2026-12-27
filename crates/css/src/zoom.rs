@@ -138,6 +138,7 @@ fn transforms(l: &[Transform], k: f32) -> Rc<[Transform]> {
             }
             Transform::Perspective(d) => Transform::Perspective(d.map(|d| d * k)),
             Transform::Mix(a, b, p) => Transform::Mix(transforms(a, k), transforms(b, k), *p),
+            Transform::Sum(a, b) => Transform::Sum(transforms(a, k), transforms(b, k)),
             t => t.clone(),
         })
         .collect()

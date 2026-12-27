@@ -463,6 +463,43 @@ pub(super) fn window_named(vm: &mut Vm, name: &str) -> Option<Value> {
     })
 }
 
+/// Whether an element can be found as a property of its document by a name.
+fn is_called(core: &Core, n: NodeId, name: &str) -> bool {
+    let Some(e) = core.doc.element(n).filter(|e| e.ns == Namespace::Html) else { return false };
+    let given = |a: &str| e.attr(a) == Some(name);
+    // What an `<object>` shows instead of itself has a place of its own.
+    let stands_in = |o: NodeId| core.doc.attr(o, "data").is_none_or(str::is_empty);
+    let exposed = || !std::iter::successors(core.doc.parent(n), |&p| core.doc.parent(p)).any(|p| core.doc.is_html(p, "object") && !stands_in(p));
+    match e.name.as_str() {
+        "form" | "iframe" => given("name"),
+        "img" => given("name") || given("id") && e.attr("name").is_some_and(|v| !v.is_empty()),
+        "embed" => given("name") && exposed(),
+        "object" => {
+            let whole = || !stands_in(n) || !core.doc.descendants(n).any(|d| d != n && (core.doc.is_html(d, "object") || core.doc.is_html(d, "embed")));
+            (given("name") || given("id")) && exposed() && whole()
+        }
+        _ => false,
+    }
+}
+/// What `document.name` finds.
+fn document_named(vm: &mut Vm, d: NodeId, name: &str) -> Option<Value> {
+    let c = core(vm);
+    if name.is_empty() || name == "location" || !c.doc.may_be_called(name) {
+        return None;
+    }
+    let list = c.doc.called(d, name).unwrap_or_else(|| c.doc.descendants(d).collect());
+    let found: Vec<NodeId> = list.into_iter().filter(|&n| is_called(c, n, name)).collect();
+    match found[..] {
+        [] => None,
+        [n] if core(vm).doc.is_html(n, "iframe") => match frames::content_window(vm, n) {
+            Value::Null => Some(wrap(vm, n)),
+            w => Some(w),
+        },
+        [n] => Some(wrap(vm, n)),
+        _ => Some(Value::Obj(new_collection(vm, c::HTML_COLLECTION, Items::Fixed(found)))),
+    }
+}
+
 /// The controls of a form with a name, and as properties of the form itself
 /// also its images.
 fn form_named(vm: &mut Vm, form: NodeId, name: &str, images: bool) -> Option<Value> {
@@ -600,6 +637,24 @@ pub(super) fn get_own(vm: &mut Vm, o: ObjId, key: PropKey) -> Res<Option<Prop>> 
                 // What objects further up have goes first.
                 Some(_) if vm.proto_of(o).is_some_and(|p| vm.has_property(p, key).unwrap_or(false)) => Ok(None),
                 Some(v) => prop(v, W | C),
+                None => Ok(None),
+            }
+        }
+        c::HTML_DOCUMENT => {
+            let c = core(vm);
+            if let PropKey::Str(a) = key {
+                if c.js.unnamed.get(&a) == Some(&c.doc.namings) {
+                    return Ok(None);
+                }
+            }
+            let Some(name) = key_name(vm, key) else { return Ok(None) };
+            if let (PropKey::Str(a), false) = (key, core(vm).doc.may_be_called(&name)) {
+                let c = core(vm);
+                c.js.unnamed.insert(a, c.doc.namings);
+                return Ok(None);
+            }
+            match document_named(vm, NodeId(id as u32), &name) {
+                Some(v) => prop(v, E | C),
                 None => Ok(None),
             }
         }
@@ -753,6 +808,22 @@ pub(super) fn own_keys(vm: &mut Vm, o: ObjId) -> Res<Vec<PropKey>> {
         }
         c::STORAGE => {
             let names: Vec<String> = area(vm, this)?.borrow().items.iter().map(|x| x.0.clone()).collect();
+            names.iter().map(|n| vm.heap.key(n)).collect()
+        }
+        c::HTML_DOCUMENT => {
+            let c = core(vm);
+            let mut names: Vec<String> = Vec::new();
+            for n in c.doc.descendants(NodeId(id as u32)) {
+                if !["form", "iframe", "img", "embed", "object"].iter().any(|k| c.doc.is_html(n, k)) {
+                    continue;
+                }
+                for a in ["id", "name"] {
+                    let v = c.doc.attr(n, a).unwrap_or("");
+                    if !v.is_empty() && !names.iter().any(|n| n == v) && is_called(c, n, v) {
+                        names.push(v.to_string());
+                    }
+                }
+            }
             names.iter().map(|n| vm.heap.key(n)).collect()
         }
         c::HTML_FORM => indices(html::form_elements(core(vm), NodeId(id as u32)).len()),

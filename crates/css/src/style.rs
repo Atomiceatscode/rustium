@@ -800,6 +800,9 @@ pub enum Transform {
     Translate(Lp, Lp),
     Scale(f32, f32),
     Rotate(f32),
+    SkewX(f32),
+    SkewY(f32),
+    Skew(f32, f32),
     Matrix([f32; 6]),
     /// The functions that leave the plane. Angles are in degrees.
     Translate3(Lp, Lp, f32),
@@ -811,6 +814,8 @@ pub enum Transform {
     Perspective(Option<f32>),
     /// Part of the way from one list to another that does not fit it.
     Mix(Rc<[Transform]>, Rc<[Transform]>, f32),
+    /// Two lists taken apart, whose parts are added.
+    Sum(Rc<[Transform]>, Rc<[Transform]>),
 }
 
 #[derive(Clone, Debug, PartialEq)]

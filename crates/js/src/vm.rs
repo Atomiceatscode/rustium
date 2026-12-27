@@ -280,6 +280,8 @@ pub struct Vm {
     /// See `Vm::phase_key`.
     pub(crate) phase_name: Option<SymId>,
     pub(crate) immutable_proto: Option<ObjId>,
+    /// Whether a class of the embedder is another one or below it.
+    pub is_class: fn(u32, u32) -> bool,
     /// `document.all`.
     pub undefined_like: Option<ObjId>,
     /// While a native function runs: itself and its `new.target`.
@@ -365,6 +367,7 @@ impl Vm {
             indexed_protos: false,
             phase_name: None,
             immutable_proto: Some(object),
+            is_class: |_, _| false,
             undefined_like: None,
             callee: object,
             new_target: Value::Undefined,
@@ -873,7 +876,7 @@ impl Vm {
     pub fn new_native_with(&mut self, name: impl Into<Str>, length: u32, f: Native, data: Vec<Value>, constructor: bool) -> ObjId {
         let shape = self.fn_shapes[0];
         let name = self.new_str(name);
-        let o = self.heap.new_obj(shape, Kind::Native(Box::new(NativeFn { realm: self.realm, f, constructor, required: 0, owner: "", data })));
+        let o = self.heap.new_obj(shape, Kind::Native(Box::new(NativeFn { realm: self.realm, f, constructor, required: 0, owner: "", guard: 0, data })));
         self.heap[o].slots = vec![Value::Num(length as f64), name];
         o
     }
@@ -1081,6 +1084,9 @@ impl Vm {
         match &self.heap[id].kind {
             Kind::Native(n) => {
                 let native = n.f;
+                if n.guard != 0 && !self.is_for(n.guard, this) {
+                    return Err(self.type_error("Illegal invocation"));
+                }
                 if args.len() < n.required as usize {
                     return Err(self.too_few_arguments(id, args.len()));
                 }
@@ -1106,6 +1112,17 @@ impl Vm {
                 self.proxy_call(id, this, args)
             }
             _ => Err(self.not_callable(f)),
+        }
+    }
+    /// Whether an object is of a class of the embedder's.
+    #[inline]
+    pub(crate) fn is_for(&self, class: u32, this: Value) -> bool {
+        match this {
+            Value::Obj(o) => match &self.heap.objs[o.i()].kind {
+                Kind::Platform(h) | Kind::Host(h) => h.class == class || (self.is_class)(h.class, class),
+                _ => false,
+            },
+            _ => false,
         }
     }
     pub(crate) fn too_few_arguments(&mut self, f: ObjId, given: usize) -> Value {

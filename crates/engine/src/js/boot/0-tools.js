@@ -321,6 +321,7 @@ class AbortSignal extends EventTarget {
     return s;
   }
   static timeout(ms) {
+    need(arguments, 1, 'timeout', 'AbortSignal');
     const s = new AbortSignal(SECRET);
     setTimeout(() => abortSignal(s, error('TimeoutError', 'signal timed out')), ms);
     return s;

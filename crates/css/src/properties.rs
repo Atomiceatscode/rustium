@@ -400,7 +400,7 @@ fn apply_wide_keyword(s: &mut ComputedStyle, name: &str, kw: &str, ctx: &ApplyCo
         copy(s, &old, "unicode-bidi");
         return Some(());
     }
-    if let Some(l) = longhands(name) {
+    if let Some(l) = longhands(name).filter(|_| name != "border-spacing") {
         for n in l {
             apply_wide_keyword(s, n, kw, ctx)?;
         }
@@ -2157,12 +2157,11 @@ fn transform(c: &mut Cur, out: &mut Vec<Transform>) -> Option<()> {
             Transform::Perspective(if a.eat_ident("none") { None } else { Some(a.length().filter(|_| !negative)?) })
         }
         "skew" => {
-            let x = turn(&mut a)?.to_radians().tan();
-            let y = turn(&mut a).unwrap_or(0.0).to_radians().tan();
-            Transform::Matrix([1.0, y, x, 1.0, 0.0, 0.0])
+            let x = turn(&mut a)?;
+            Transform::Skew(x, turn(&mut a).unwrap_or(0.0))
         }
-        "skewx" => Transform::Matrix([1.0, 0.0, turn(&mut a)?.to_radians().tan(), 1.0, 0.0, 0.0]),
-        "skewy" => Transform::Matrix([1.0, turn(&mut a)?.to_radians().tan(), 0.0, 1.0, 0.0, 0.0]),
+        "skewx" => Transform::SkewX(turn(&mut a)?),
+        "skewy" => Transform::SkewY(turn(&mut a)?),
         _ => return None,
     });
     Some(())

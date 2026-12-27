@@ -846,7 +846,7 @@ fn put_layers(s: &mut ComputedStyle, layers: &[Layer], skip: &dyn Fn(&str) -> bo
             let (va, vb) = (value(a), value(b));
             let exact = matches!(&**name, "clip-path" | "shape-outside" | "offset-path" | "offset-distance" | "offset-position" | "offset-anchor" | "shape-margin"
                 | "aspect-ratio" | "background-position-x" | "background-position-y" | "background-size" | "box-shadow" | "filter" | "backdrop-filter" | "text-decoration-inset" | "vertical-align" | "text-shadow" | "border-image-width")
-                || name.ends_with("color") || matches!(&**name, "fill" | "stroke");
+                || name.ends_with("color") || matches!(&**name, "fill" | "stroke" | "transform" | "rotate" | "perspective-origin");
             if local == 0.0 && !exact && !sizes_of_content(&va, &vb, name) || !interpolate(s, name, &va, &vb, local as f32) {
                 assign(s, nearer(&va, &vb, name, local), name);
             }
@@ -1003,11 +1003,14 @@ fn neutral(t: &Transform) -> Transform {
         Transform::Translate(..) => Transform::Translate(Lp::ZERO, Lp::ZERO),
         Transform::Scale(..) => Transform::Scale(1.0, 1.0),
         Transform::Rotate(_) => Transform::Rotate(0.0),
+        Transform::SkewX(_) => Transform::SkewX(0.0),
+        Transform::SkewY(_) => Transform::SkewY(0.0),
+        Transform::Skew(..) => Transform::Skew(0.0, 0.0),
         Transform::Translate3(..) => Transform::Translate3(Lp::ZERO, Lp::ZERO, 0.0),
         Transform::Scale3(_) => Transform::Scale3([1.0; 3]),
         Transform::Rotate3([x, y, z, _]) => Transform::Rotate3([*x, *y, *z, 0.0]),
         Transform::Perspective(_) => Transform::Perspective(None),
-        Transform::Matrix(_) | Transform::Matrix3(_) | Transform::Mix(..) => Transform::Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+        Transform::Matrix(_) | Transform::Matrix3(_) | Transform::Mix(..) | Transform::Sum(..) => Transform::Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
     }
 }
 /// The three-dimensional form of a function that moves or scales.
@@ -1033,7 +1036,11 @@ fn transforms(x: &Rc<[Transform]>, y: &Rc<[Transform]>, p: f32) -> Rc<[Transform
     for i in 0..n {
         let (mut s, mut t) = (get(x, y, i), get(y, x, i));
         if std::mem::discriminant(&s) != std::mem::discriminant(&t) {
-            (s, t) = (deepened(s), deepened(t));
+            (s, t) = match (&s, &t) {
+                (Transform::SkewX(a), Transform::Skew(..)) => (Transform::Skew(*a, 0.0), t),
+                (Transform::Skew(..), Transform::SkewX(b)) => (s, Transform::Skew(*b, 0.0)),
+                _ => (deepened(s), deepened(t)),
+            };
         }
         let mix = |a: f32, b: f32| a + (b - a) * p;
         out.push(match (&s, &t) {
@@ -1059,6 +1066,9 @@ fn transforms(x: &Rc<[Transform]>, y: &Rc<[Transform]>, p: f32) -> Rc<[Transform
                 Transform::Scale(a + (c - a) * p, b + (d - b) * p)
             }
             (Transform::Rotate(a), Transform::Rotate(b)) => Transform::Rotate(a + (b - a) * p),
+            (Transform::SkewX(a), Transform::SkewX(b)) => Transform::SkewX(mix(*a, *b)),
+            (Transform::SkewY(a), Transform::SkewY(b)) => Transform::SkewY(mix(*a, *b)),
+            (Transform::Skew(a, b), Transform::Skew(c, d)) => Transform::Skew(mix(*a, *c), mix(*b, *d)),
             _ => {
                 let rest = |l: &[Transform], o: &[Transform]| (i..n).map(|i| get(l, o, i)).collect();
                 out.push(Transform::Mix(rest(x, y), rest(y, x), p));
@@ -1096,12 +1106,12 @@ pub fn interpolate(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &C
             return true;
         }
         "rotate" => {
-            if a.rotate.is_some() || b.rotate.is_some() {
+            if a.rotate == b.rotate {
+                out.rotate = a.rotate;
+            } else if a.rotate.is_some() || b.rotate.is_some() {
                 let idle = |o: Option<[f32; 4]>| o.map_or([0.0, 0.0, 1.0, 0.0], |[x, y, z, _]| [x, y, z, 0.0]);
                 let (x, y) = (a.rotate.unwrap_or_else(|| idle(b.rotate)), b.rotate.unwrap_or_else(|| idle(a.rotate)));
                 out.rotate = Some(turn_between(x, y, p));
-            } else {
-                out.rotate = None;
             }
             return true;
         }
@@ -1148,6 +1158,8 @@ fn from_quaternion([x, y, z, w]: Quaternion) -> [f32; 4] {
 fn turn_between(a: [f32; 4], b: [f32; 4], p: f32) -> [f32; 4] {
     if same_axis(&a, &b) || a[3] == 0.0 || b[3] == 0.0 {
         let [x, y, z, _] = if a[3] == 0.0 && !same_axis(&a, &b) { b } else { a };
+        let l = (x * x + y * y + z * z).sqrt();
+        let [x, y, z] = [x, y, z].map(|v| if l > 0.0 { v / l } else { v });
         return [x, y, z, a[3] + (b[3] - a[3]) * p];
     }
     let (q, mut r) = (quaternion(a), quaternion(b));
@@ -1187,6 +1199,9 @@ fn add(out: &mut ComputedStyle, name: &str, under: &ComputedStyle, over: &Comput
                     }
                     (Transform::Scale(a, b), Transform::Scale(c, d)) => Transform::Scale(a + c - 1.0, b + d - 1.0),
                     (Transform::Rotate(a), Transform::Rotate(b)) => Transform::Rotate(a + b),
+                    (Transform::SkewX(a), Transform::SkewX(b)) => Transform::SkewX(a + b),
+                    (Transform::SkewY(a), Transform::SkewY(b)) => Transform::SkewY(a + b),
+                    (Transform::Skew(a, b), Transform::Skew(c, d)) => Transform::Skew(a + c, b + d),
                     (Transform::Translate3(a, b, z), Transform::Translate3(c, d, w)) => {
                         Transform::Translate3(a.blend(c, 1.0, 1.0)?, b.blend(d, 1.0, 1.0)?, z + w)
                     }
@@ -1195,7 +1210,11 @@ fn add(out: &mut ComputedStyle, name: &str, under: &ComputedStyle, over: &Comput
                     _ => return None,
                 })).collect::<Option<Rc<[Transform]>>>()
             };
-            out.transform = Some(accumulate && fits).filter(|y| *y).and_then(|_| same_kinds()).unwrap_or_else(|| {
+            let sum = || {
+                let some = accumulate && !under.transform.is_empty() && !over.transform.is_empty();
+                some.then(|| Rc::from([Transform::Sum(under.transform.clone(), over.transform.clone())]))
+            };
+            out.transform = Some(accumulate && fits).filter(|y| *y).and_then(|_| same_kinds()).or_else(sum).unwrap_or_else(|| {
                 under.transform.iter().chain(over.transform.iter()).cloned().collect()
             });
         }
@@ -1232,6 +1251,7 @@ fn add(out: &mut ComputedStyle, name: &str, under: &ComputedStyle, over: &Comput
             }
         }
         "visibility" if !accumulate => {}
+        "stroke-dasharray" => {}
         // Lists are put together.
         "filter" | "backdrop-filter" if !accumulate => {
             let (Some(p), Some(q)) = (under.raw(name), over.raw(name)) else {
@@ -1269,7 +1289,7 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
     }
     // Lines that are there are at least a pixel wide.
     macro_rules! line {
-        ($($f:tt)+) => { a.$($f)+.blend(&b.$($f)+, x, y).map(|v| out.$($f)+ = if v > 1e-3 { v.max(1.0) } else { 0.0 }).is_some() };
+        ($($f:tt)+) => { a.$($f)+.blend(&b.$($f)+, x, y).map(|v| out.$($f)+ = if v > 1e-2 { v.max(1.0) } else { 0.0 }).is_some() };
     }
     macro_rules! text {
         ($f:ident) => { a.text.$f.blend(&b.text.$f, x, y).map(|v| out.text_mut().$f = v).is_some() };
@@ -1363,7 +1383,11 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
             out.text_mut().tab_size.0 = (a.text.tab_size.0 * x + b.text.tab_size.0 * y).max(0.0);
             true
         }
-        "border-spacing" => text!(border_spacing),
+        "border-spacing" => {
+            let ((a, b), (c, d)) = (a.text.border_spacing, b.text.border_spacing);
+            out.text_mut().border_spacing = ((a * x + c * y).max(0.0), (b * x + d * y).max(0.0));
+            true
+        }
         "stroke-width" => text!(stroke_width),
         "fill-opacity" | "stroke-opacity" => {
             let v = |p: f32, q: f32| (p * x + q * y).clamp(0.0, 1.0);
@@ -1514,10 +1538,11 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
             let initial: Rc<[Token]>;
             let (p, q) = (a.raw(n), b.raw(n));
             if p.is_none() && q.is_none() {
+                out.set_raw(i.name, None);
                 return true;
             }
             let own_color = n.ends_with("-color") && i.initial == "rgb(0, 0, 0)" && !matches!(n, "flood-color" | "stop-color");
-            initial = crate::tokenizer::tokenize(if own_color { "currentcolor" } else { i.initial }).into();
+            initial = crate::tokenizer::tokenize(if n == "perspective-origin" { "50% 50%" } else if own_color { "currentcolor" } else { i.initial }).into();
             let (p, q) = (p.unwrap_or(&initial), q.unwrap_or(&initial));
             if n.starts_with("corner-") {
                 let of = crate::effects::corner_shape;
@@ -1611,7 +1636,7 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
                 return some;
             }
             // Whole numbers stay whole, and those of lines positive.
-            if matches!(n, "orphans" | "widows" | "reading-order") {
+            if matches!(n, "orphans" | "widows" | "reading-order" | "column-count") {
                 let ([Token::Number(p)], [Token::Number(q)]) = (&p[..], &q[..]) else { return false };
                 let v = (p * x + q * y + 0.5001).floor();
                 out.set_raw(i.name, Some([Token::Number(if n == "reading-order" { v } else { v.max(1.0) })].into()));
@@ -1629,6 +1654,25 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
                     out.set_raw(i.name, Some(if y >= 1.0 { q } else { p }.clone()));
                 }
                 return true;
+            }
+            if matches!(n, "perspective" | "column-width" | "column-height") {
+                let ([Token::Dimension(p, u)], [Token::Dimension(q, w)]) = (&p[..], &q[..]) else { return false };
+                if u != w {
+                    return false;
+                }
+                out.set_raw(i.name, Some([Token::Dimension((p * x + q * y).max(0.0), u.clone())].into()));
+                return true;
+            }
+            if n == "perspective-origin" {
+                let of = |t: &[Token]| {
+                    let mut c = Cur::new(t, Units::default());
+                    Some((c.lp()?, c.lp()?))
+                };
+                let v = of(p).zip(of(q)).and_then(|(p, q)| Some((p.0.blend(&q.0, x, y)?, p.1.blend(&q.1, x, y)?)));
+                return v.is_some_and(|(v, w)| {
+                    out.set_raw(i.name, Some(crate::tokenizer::tokenize(&format!("{} {}", cssom::lp(&v), cssom::lp(&w))).into()));
+                    true
+                });
             }
             if n == "overflow-clip-margin" {
                 return false;

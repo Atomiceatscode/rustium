@@ -2755,10 +2755,13 @@ pub(super) fn dress(vm: &mut Vm) {
     vm.force_proto(p, Some(proto));
 }
 /// The window of the document in an element.
-fn content_window(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+fn content_window_of(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     let n = node_arg(vm, args, 0)?;
+    Ok(content_window(vm, n))
+}
+pub(super) fn content_window(vm: &mut Vm, n: NodeId) -> Value {
     let ctx = frames(vm).of_element.get(&n).copied();
-    Ok(ctx.map_or(Value::Null, |c| window_for(vm, c)))
+    ctx.map_or(Value::Null, |c| window_for(vm, c))
 }
 /// Tells the document in a frame about the margins that its element asks for.
 pub(crate) fn set_margins(vm: &mut Vm, n: NodeId) {
@@ -3287,7 +3290,7 @@ pub(crate) fn cluster(c: &Core) -> String {
     format!("{}{}", if c.rules.keyed && c.is_secure() { "keyed " } else { "" }, c.origin)
 }
 pub(super) const NATIVES: &[M] = &[
-    M::Fn("contentWindow", 1, content_window),
+    M::Fn("contentWindow", 1, content_window_of),
     M::Fn("contentDocument", 1, content_document),
     M::Fn("window", 1, relative),
     M::Fn("navEntries", 0, nav_entries),

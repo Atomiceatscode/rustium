@@ -298,6 +298,8 @@ pub struct Document {
     classes: HashMap<Box<str>, std::collections::HashSet<NodeId>>,
     /// Elements that have had each value of `name`.
     named: HashMap<String, Vec<NodeId>>,
+    /// How often an element got an `id` or a `name`.
+    pub namings: u64,
     namespaces: Vec<String>,
     /// Some element has a shadow root.
     pub has_shadow: bool,
@@ -377,6 +379,7 @@ impl Document {
             ids: HashMap::new(),
             classes: HashMap::new(),
             named: HashMap::new(),
+            namings: 0,
             namespaces: Vec::new(),
             has_shadow: false,
             slots: RefCell::default(),
@@ -412,9 +415,11 @@ impl Document {
             self.has_math |= e.ns == Namespace::MathMl;
             if let Some(v) = e.attr("id") {
                 self.ids.entry(v.to_string()).or_default().push(id);
+                self.namings += 1;
             }
             if let Some(v) = e.attr("name") {
                 self.named.entry(v.to_string()).or_default().push(id);
+                self.namings += 1;
             }
             if let Some(v) = e.attr("class") {
                 index_classes(&mut self.classes, v, id);
@@ -483,8 +488,10 @@ impl Document {
         self.disturbed |= id.0 < self.watched;
         if name == "id" {
             self.ids.entry(value.to_string()).or_default().push(id);
+            self.namings += 1;
         } else if name == "name" {
             self.named.entry(value.to_string()).or_default().push(id);
+            self.namings += 1;
         } else if name == "class" {
             index_classes(&mut self.classes, value, id);
         }
@@ -527,6 +534,11 @@ impl Document {
         let mut list = self.ids.get(id)?.iter().copied().filter(|&n| self.attr(n, "id") == Some(id) && self.root(n) == root);
         let first = list.next()?;
         Some(list.fold(first, |a, b| if self.precedes(b, a) { b } else { a }))
+    }
+
+    /// Whether any element could have this `id` or `name`.
+    pub fn may_be_called(&self, text: &str) -> bool {
+        !self.named.is_empty() && self.named.contains_key(text) || self.ids.contains_key(text)
     }
 
     /// The elements below `root` whose `id` or `name` is `text`, in the order

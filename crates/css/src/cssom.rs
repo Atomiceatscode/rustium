@@ -2093,7 +2093,7 @@ pub fn escape(s: &str) -> String {
 /// Whether a plain zero in this property is a length.
 fn takes_length(name: &str) -> bool {
     // A plain number there is one of lines.
-    if name == "line-height" {
+    if matches!(name, "line-height" | "tab-size") {
         return false;
     }
     let ends = [
@@ -2243,7 +2243,10 @@ pub fn transform_text(l: &[Transform]) -> String {
         Transform::Rotate3([x, y, z, a]) => format!("rotate3d({}, {}deg)", join(&[*x, *y, *z]), num(*a)),
         Transform::Matrix3(m) => format!("matrix3d({})", join(m)),
         Transform::Perspective(d) => format!("perspective({})", d.map_or("none".into(), px)),
-        Transform::Mix(..) => String::new(),
+        Transform::SkewX(a) => format!("skewX({}deg)", num(*a)),
+        Transform::SkewY(a) => format!("skewY({}deg)", num(*a)),
+        Transform::Skew(a, b) => format!("skew({}deg, {}deg)", num(*a), num(*b)),
+        Transform::Mix(..) | Transform::Sum(..) => String::new(),
     };
     list(l, "none", one).replace("), ", ") ")
 }

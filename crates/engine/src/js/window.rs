@@ -1930,6 +1930,7 @@ pub(super) fn install(vm: &mut Vm) {
         ),
     ];
     define(vm, global, "Window", GLOBALS, None);
+    vm.heap[global].locked = true;
 }
 
 pub(super) const DEFS: &[Def] = &[Def {
