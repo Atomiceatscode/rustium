@@ -13,6 +13,10 @@ pub fn install(vm: &mut Vm) {
     vm.heap[p].kind = Kind::String(empty);
     let c = vm.class("String", 1, string, P::String);
     vm.method(c, "fromCharCode", 1, |vm, _, args| {
+        if let [Value::Num(n)] = args {
+            let u = crate::number::to_int32(*n) as u16;
+            return Ok(Value::Str(vm.heap.unit_str(u)));
+        }
         let mut out = StrBuf::new();
         for &v in args {
             out.push(vm.to_uint32(v)? as u16);
@@ -245,6 +249,12 @@ fn char_code_at(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     if let (Value::Str(s), Value::Num(n)) = (this, arg(args, 0)) {
         if n >= 0.0 {
             return Ok(Value::Num(vm.heap.unit_at(s, n as usize).map_or(f64::NAN, |u| u as f64)));
+        }
+    }
+    if let (Value::Str(s), Some(&Value::Num(n))) = (this, args.first()) {
+        let i = n as u32;
+        if let (true, Some(u)) = (i as f64 == n, vm.heap.unit_at(s, i as usize)) {
+            return Ok(Value::Num(u as f64));
         }
     }
     let s = this_str(vm, this, "charCodeAt")?;

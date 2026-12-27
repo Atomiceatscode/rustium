@@ -179,6 +179,11 @@ fn iterate(vm: &mut Vm, this: Value, kind: IterKind, is_set: bool) -> Res {
 }
 
 fn next(vm: &mut Vm, this: Value, set: bool) -> Res {
+    let v = iterator_step(vm, this, set)?;
+    Ok(vm.iter_result(v.unwrap_or_default(), v.is_none()))
+}
+/// The next value of an iterator over a map or a set, or nothing at its end.
+pub(crate) fn iterator_step(vm: &mut Vm, this: Value, set: bool) -> Res<Option<Value>> {
     let it = match this {
         Value::Obj(o) => match &vm.heap[o].kind {
             Kind::MapIter { map, cursor, kind, is_set } if *is_set == set => Some((o, *map, cursor.clone(), *kind)),
@@ -187,9 +192,9 @@ fn next(vm: &mut Vm, this: Value, set: bool) -> Res {
         _ => None,
     };
     let Some((it, map, cursor, kind)) = it else {
-        return vm.incompatible(if set { "Set Iterator.prototype.next" } else { "Map Iterator.prototype.next" }, this);
+        return vm.incompatible(if set { "Set Iterator.prototype.next" } else { "Map Iterator.prototype.next" }, this).map(Some);
     };
-    let Some(m) = map else { return Ok(vm.iter_result(Value::Undefined, true)) };
+    let Some(m) = map else { return Ok(None) };
     while let Some(e) = vm.map_data(Value::Obj(m), set).and_then(|m| m.entries.get(cursor.get()).copied()) {
         cursor.set(cursor.get() + 1);
         let Some((k, v)) = e else { continue };
@@ -199,12 +204,12 @@ fn next(vm: &mut Vm, this: Value, set: bool) -> Res {
             IterKind::Values => v,
             IterKind::Entries => Value::Obj(vm.new_array(vec![k, v])),
         };
-        return Ok(vm.iter_result(r, false));
+        return Ok(Some(r));
     }
     if let Kind::MapIter { map, .. } = &mut vm.heap[it].kind {
         *map = None;
     }
-    Ok(vm.iter_result(Value::Undefined, true))
+    Ok(None)
 }
 
 // ---- Set --------------------------------------------------------------

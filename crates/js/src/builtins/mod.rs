@@ -1,7 +1,7 @@
 //! The standard library.
 
-mod array;
-mod collections;
+pub(crate) mod array;
+pub(crate) mod collections;
 mod date;
 mod dispose;
 mod error;

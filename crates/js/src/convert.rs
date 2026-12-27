@@ -165,6 +165,21 @@ impl Vm {
                 if n >= 0.0 && n < 10.0 && n.trunc() == n {
                     return Ok(self.heap.new_str(Str::Narrow(Rc::from([b'0' + n as u8]))));
                 }
+                if n.abs() < 1e15 && n.trunc() == n {
+                    let (mut text, mut at, mut left) = ([0u8; 20], 20, n.abs() as u64);
+                    while left > 0 {
+                        at -= 1;
+                        text[at] = b'0' + (left % 10) as u8;
+                        left /= 10;
+                    }
+                    if n < 0.0 {
+                        at -= 1;
+                        text[at] = b'-';
+                    }
+                    if at < 20 {
+                        return Ok(self.heap.new_str(Str::Narrow(Rc::from(&text[at..]))));
+                    }
+                }
                 return Ok(self.heap.new_str(number::to_string(n).into()));
             }
             Value::Undefined | Value::Empty => a::UNDEFINED,

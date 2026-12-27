@@ -80,6 +80,13 @@ pub extern "win64" fn call(e: &mut Entry, pc: u32) -> usize {
                     vm.stack[f.base + ret] = v;
                 }
             }
+            Some(f) if f.entry && !f.construct && f.coroutine.is_none() && f.promise.is_none() => {
+                vm.tries.truncate(f.tries);
+                vm.frames.truncate(vm.frames.len() - 1);
+                e.value = v;
+                e.next = RETURNED;
+                return EXIT;
+            }
             _ => {
                 if let Some(v) = vm.leave(v) {
                     e.value = v;
@@ -165,6 +172,24 @@ pub fn has_step(op: &Op) -> bool {
             | SetGlobal { .. }
             | Regex { .. }
             | SetHome { .. }
+            | Iter { is_async: false, full: false, .. }
+            | IterClose { .. }
+            | IterRest { .. }
+            | CheckObjectCoercible { .. }
+            | CheckUninit { .. }
+            | CopyProps { .. }
+            | RestProps { .. }
+            | SuperGet { .. }
+            | GetPrivate { .. }
+            | SetPrivate { .. }
+            | HasPrivate { .. }
+            | CallSpread { .. }
+            | In { .. }
+            | PushHole { .. }
+            | Spread { .. }
+            | InitFields { .. }
+            | DeleteProp { .. }
+            | DeleteElem { .. }
     )
 }
 
@@ -211,8 +236,9 @@ fn one(vm: &mut Vm, code: &Code, base: usize, pc: usize) -> Result<After, Value>
         }
         Op::GetProp { d, o, c, name } if matches!(r(vm, o), Value::Str(_)) => {
             let (proto, cache) = (vm.p(P::String), code.caches.get(c as usize).map_or(Cache::default(), Cell::get));
+            let holder = if cache.holder == OWN { proto.0 } else { cache.holder };
             let hit = cache.shape == vm.heap[proto].shape.0 && cache.epoch == vm.heap.epoch && cache.slot & GETTER == 0;
-            let v = if hit && cache.holder != OWN { vm.heap.objs[cache.holder as usize].slots[cache.slot as usize] } else { Value::Empty };
+            let v = if hit { vm.heap.objs[holder as usize].slots[cache.slot as usize] } else { Value::Empty };
             (d, if v.is_empty() { vm.get_prop(code, r(vm, o), name, c)? } else { v })
         }
         Op::GetProp { d, o, c, name } => {
@@ -323,6 +349,99 @@ fn one(vm: &mut Vm, code: &Code, base: usize, pc: usize) -> Result<After, Value>
         }
         Op::ToStr { d, s } => (d, Value::Str(vm.to_string(r(vm, s))?)),
         Op::InstanceOf { d, a, b } => (d, Value::Bool(vm.instance_of(r(vm, a), r(vm, b))?)),
+        Op::Iter { d, s, .. } => {
+            let it = vm.iter_open_at(code, r(vm, s))?;
+            let at = base + d as usize;
+            (vm.stack[at], vm.stack[at + 1], vm.stack[at + 2]) = (it.iter, it.next, it.index);
+            return Ok(After::Next);
+        }
+        Op::IterClose { it } => {
+            let i = crate::interp::Iter { iter: r(vm, it), next: r(vm, it + 1), index: r(vm, it + 2) };
+            vm.stack[base + it as usize] = Value::Undefined;
+            let v = vm.iter_return(&i)?;
+            if v.is_some_and(|v| v.as_obj().is_none()) {
+                let what = vm.describe(v.unwrap_or_default());
+                return Err(vm.type_error(format!("{what} is not an object")));
+            }
+            return Ok(After::Next);
+        }
+        Op::IterRest { it, d } => {
+            let list = vm.new_array(Vec::new());
+            vm.stack[base + d as usize] = Value::Obj(list);
+            let mut i = crate::interp::Iter { iter: r(vm, it), next: r(vm, it + 1), index: r(vm, it + 2) };
+            vm.stack[base + it as usize] = Value::Undefined;
+            while let Some(v) = vm.iter_step(&mut i)? {
+                vm.push_elem(Value::Obj(list), v);
+            }
+            return Ok(After::Next);
+        }
+        // What makes them throw is for the interpreter to tell.
+        Op::CheckObjectCoercible { s, .. } => return Ok(if r(vm, s).is_nullish() { After::Leave } else { After::Next }),
+        Op::CheckUninit { s } => return Ok(if r(vm, s).is_empty() { After::Next } else { After::Leave }),
+        Op::CopyProps { o, s } => {
+            if let Value::Obj(o) = r(vm, o) {
+                vm.copy_props(o, r(vm, s), &[])?;
+            }
+            return Ok(After::Next);
+        }
+        Op::RestProps { d, s, k, n } => {
+            let mut skip = Vec::with_capacity(n as usize);
+            for i in 0..n {
+                skip.push(vm.to_key(r(vm, k + i))?);
+            }
+            let o = vm.new_object();
+            vm.copy_props(o, r(vm, s), &skip)?;
+            (d, Value::Obj(o))
+        }
+        Op::SuperGet { d, k } => {
+            let Some(h) = vm.home_proto(code)? else { return Ok(After::Leave) };
+            let key = vm.to_key(r(vm, k))?;
+            (d, vm.get_with(h, key, r(vm, k + 1))?)
+        }
+        Op::GetPrivate { d, o, k } => (d, vm.get_private(r(vm, o), r(vm, k))?),
+        Op::SetPrivate { o, k, s } => {
+            vm.set_private(r(vm, o), r(vm, k), r(vm, s))?;
+            return Ok(After::Next);
+        }
+        Op::HasPrivate { d, o, k } => (d, Value::Bool(vm.has_private(r(vm, o), r(vm, k))?)),
+        Op::CallSpread { d, f } => {
+            if !vm.is_callable(r(vm, f)) {
+                return Ok(After::Leave);
+            }
+            let args = vm.array_items(r(vm, f + 2));
+            (d, vm.call(r(vm, f), r(vm, f + 1), &args)?)
+        }
+        Op::In { d, a, b } => {
+            let Value::Obj(o) = r(vm, b) else { return Ok(After::Leave) };
+            let k = vm.to_key(r(vm, a))?;
+            (d, Value::Bool(vm.has_property(o, k)?))
+        }
+        Op::PushHole { o } => {
+            vm.push_elem(r(vm, o), Value::Empty);
+            return Ok(After::Next);
+        }
+        Op::Spread { o, s } => {
+            let mut it = vm.iter_open(r(vm, s))?;
+            while let Some(v) = vm.iter_step(&mut it)? {
+                vm.push_elem(r(vm, o), v);
+            }
+            return Ok(After::Next);
+        }
+        Op::InitFields { f, o } => {
+            if let Value::Obj(f) = r(vm, f) {
+                vm.init_fields(f, r(vm, o))?;
+            }
+            return Ok(After::Next);
+        }
+        Op::DeleteProp { d, o, name } => {
+            let o = vm.to_object(r(vm, o))?;
+            (d, Value::Bool(vm.delete_op(o, name.into(), code.strict)?))
+        }
+        Op::DeleteElem { d, o, k } => {
+            let o = vm.to_object(r(vm, o))?;
+            let k = vm.to_key(r(vm, k))?;
+            (d, Value::Bool(vm.delete_op(o, k, code.strict)?))
+        }
         Op::Regex { d, i } => (d, vm.regex_literal(&code.regexes[i as usize])?),
         Op::SetGlobal { s, name } => {
             vm.set_global(name, r(vm, s), code.strict)?;

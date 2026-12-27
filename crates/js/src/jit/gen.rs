@@ -297,7 +297,7 @@ pub fn generate(vm: &mut Vm, code: &Code, ops: &[Op]) -> Option<Output> {
     for pc in 0..ops.len() {
         // Calls return right to machine code, which costs less.
         let back = pc > 0 && matches!(ops[pc - 1], Op::Call { .. } | Op::New { .. });
-        if run[pc] >= if back { 1 } else { 3 } && entered[pc] {
+        if run[pc] >= if back || pc == 0 { 1 } else { 3 } && entered[pc] {
             entries[pc] = g.asm.code.len() as u32;
             inside = g.enter(pc, &known[pc]);
         }
@@ -987,6 +987,38 @@ impl Gen<'_> {
         self.asm.load32(RDX, payload(o));
     }
 
+    /// The next element of an array that is walked by index, after which it
+    /// goes on at `end`. Whatever else there may be comes after this.
+    fn next_of_array(&mut self, it: Reg, d: Reg, end: Label) {
+        let other = self.asm.label();
+        self.asm.alu_mem_int(CMP, true, tag(it + 1), 0);
+        self.asm.jcc(Cc::NE, other);
+        self.asm.alu_mem_int(CMP, true, tag(it), OBJ);
+        self.asm.jcc(Cc::NE, other);
+        self.asm.load32(RAX, payload(it));
+        self.object_at(RAX);
+        self.asm.alu_mem_int(CMP, false, M(RAX, KIND), ARRAY_KIND);
+        self.asm.jcc(Cc::NE, other);
+        self.asm.alu_mem_int(CMP, true, M(RAX, ELEMS - 8), 0);
+        self.asm.jcc(Cc::NE, other);
+        self.asm.load_f64(1, payload(it + 2));
+        self.asm.to_int(RCX, 1);
+        self.asm.alu_mem(CMP, true, RCX, M(RAX, ELEMS + self.vec.len));
+        self.asm.jcc(Cc::AE, other);
+        self.place(RCX, M(RAX, ELEMS));
+        self.asm.load(RDX, M(RCX, 0));
+        self.asm.test(true, RDX, RDX);
+        self.asm.jcc(Cc::E, other);
+        self.asm.load(R8, M(RCX, 8));
+        self.asm.store(tag(d), RDX);
+        self.asm.store(payload(d), R8);
+        self.load_const(0, 1.0);
+        self.asm.sse(0x58, 0, 1);
+        self.asm.store_f64(payload(it + 2), 0);
+        self.asm.jmp(end);
+        self.asm.bind(other);
+    }
+
     // ---- instructions --------------------------------------------------
 
     fn op(&mut self, vm: &mut Vm, pc: usize, op: &Op) {
@@ -1215,6 +1247,10 @@ impl Gen<'_> {
                 self.asm.bind(end);
             }
             Op::IterNext { to, .. } | Op::ForInNext { to, .. } => {
+                let end = self.asm.label();
+                if let Op::IterNext { it, d, .. } = *op {
+                    self.next_of_array(it, d, end);
+                }
                 self.asm.load(RAX, ENTRY);
                 let taken = offset_of!(Entry, taken) as i32;
                 self.asm.store8(M(RAX, taken), 0);
@@ -1222,6 +1258,7 @@ impl Gen<'_> {
                 self.asm.load8(RAX, M(RCX, taken));
                 self.asm.test(false, RAX, RAX);
                 self.asm.jcc(Cc::NE, self.places[to as usize]);
+                self.asm.bind(end);
             }
             _ if self.steps => self.help(pc, STEP()),
             _ => {

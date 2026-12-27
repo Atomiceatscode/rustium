@@ -33,18 +33,31 @@ pub struct Iter {
     pub index: Value,
 }
 
+/// How far machine code got with a function.
+pub(crate) enum Ran {
+    Not,
+    /// It has returned.
+    Through,
+    Thrown,
+    /// The rest is up to the interpreter.
+    Partly,
+}
+
 impl Vm {
     /// Runs the innermost frame until it returns to native code. `error` is
     /// thrown first if given.
     pub(crate) fn run(&mut self, error: Option<Value>) -> Res {
+        self.run_on(error, false)
+    }
+    /// The same, where `skip` tells that the next instruction is one that
+    /// machine code has left to the interpreter.
+    pub(crate) fn run_on(&mut self, error: Option<Value>, mut skip: bool) -> Res {
         let temps = self.mark();
         if let Some(e) = error {
             if let Some(r) = self.unwind(e) {
                 return r;
             }
         }
-        // The next instruction is one that machine code has left to us.
-        let mut skip = false;
         'frame: loop {
             let Some(frame) = self.frames.last() else { return Ok(Value::Undefined) };
             let code = frame.code.clone();
@@ -1149,6 +1162,78 @@ impl Vm {
 
     // ---- frames -------------------------------------------------------
 
+    /// Runs a function that has machine code and is simple to call, without
+    /// what the interpreter needs. Its arguments are on the stack already.
+    /// What it returned or threw goes to `out`.
+    #[inline(always)]
+    pub(crate) fn run_machine_code(&mut self, f: ObjId, base: usize, argc: usize, out: &mut Value) -> Ran {
+        let Kind::Closure(c) = &self.heap.objs[f.i()].kind else { return Ran::Not };
+        let Some(code) = c.code.as_ref() else { return Ran::Not };
+        let Some(machine) = code.heat.simple() else { return Ran::Not };
+        let (n, env) = (code.nregs as usize, c.env);
+        if base + n + 1024 > STACK || self.frames.len() >= MAX_FRAMES || self.stress {
+            return Ran::Not;
+        }
+        if !code.strict && code.kind != FuncKind::Arrow {
+            match self.stack[base - 1] {
+                Value::Obj(_) | Value::Empty => {}
+                Value::Undefined | Value::Null => self.stack[base - 1] = Value::Obj(self.global_this),
+                _ => return Ran::Not,
+            }
+        }
+        // The machine code has to stay until it has returned.
+        let code = code.clone();
+        let machine: *const jit::Compiled = machine;
+        self.stack[base + argc.min(code.nparams as usize)..base + n].fill(Value::Undefined);
+        let temps = self.mark();
+        self.push_frame(Frame {
+            code: code.clone(),
+            pc: 0,
+            base,
+            env,
+            func: f,
+            new_target: Value::Undefined,
+            tries: self.tries.len(),
+            coroutine: None,
+            promise: None,
+            ret: NO_REG,
+            entry: true,
+            construct: false,
+            plain: false,
+            back: 0,
+        });
+        self.top = base + n;
+        let mut entry = jit::Entry {
+            regs: &mut self.stack[base],
+            env: std::ptr::null(),
+            objs: std::ptr::null_mut(),
+            envs: std::ptr::null(),
+            caches: code.caches.as_ptr(),
+            code: &*code,
+            base,
+            temps,
+            next: 0,
+            moved: false,
+            taken: false,
+            value: Value::Undefined,
+            vm: self,
+        };
+        entry.refresh(self, env);
+        // SAFETY: `code` keeps the machine code, and this is its frame.
+        let next = unsafe { (*machine).run(0, &mut entry) };
+        *out = entry.value.read();
+        match next {
+            jit::RETURNED => Ran::Through,
+            jit::FAILED => Ran::Thrown,
+            _ => {
+                if let Some(f) = self.frames.last_mut() {
+                    f.pc = next as usize;
+                }
+                Ran::Partly
+            }
+        }
+    }
+
     /// Returns from the innermost frame. Gives the value back if the caller
     /// is native code.
     pub(crate) fn leave(&mut self, v: Value) -> Option<Value> {
@@ -1500,7 +1585,13 @@ impl Vm {
         // A shape that belongs to one object changes without notice, unless
         // the object is a prototype.
         let stable = !self.heap.shapes.get(shape).unique;
-        let cacheable = stable || first.is_proto;
+        let mut cacheable = stable || first.is_proto;
+        if !cacheable && matches!(first.kind, Kind::Native(_)) {
+            // Constructors of the platform hardly change, so they may be as
+            // particular about it as prototypes.
+            self.heap.objs[start.i()].is_proto = true;
+            cacheable = true;
+        }
         let mut cur = start;
         loop {
             let obj = &self.heap.objs[cur.i()];
@@ -1664,7 +1755,7 @@ impl Vm {
         }
         Ok(())
     }
-    fn delete_op(&mut self, o: ObjId, k: PropKey, strict: bool) -> Res<bool> {
+    pub(crate) fn delete_op(&mut self, o: ObjId, k: PropKey, strict: bool) -> Res<bool> {
         if strict {
             return self.delete_or_throw(o, k).map(|_| true);
         }
@@ -1672,7 +1763,7 @@ impl Vm {
     }
 
     /// The object that `super.x` is looked up on.
-    fn home_proto(&mut self, code: &Rc<Code>) -> Res<Option<ObjId>> {
+    pub(crate) fn home_proto(&mut self, code: &Code) -> Res<Option<ObjId>> {
         let mut f = self.frames.last().map(|f| f.func);
         if code.kind == FuncKind::Arrow || self.home_of(f).is_none() {
             f = self.enclosing_method(f);
@@ -1721,7 +1812,7 @@ impl Vm {
         false
     }
     /// The items of an array that a program cannot have seen yet.
-    fn array_items(&self, a: Value) -> Vec<Value> {
+    pub(crate) fn array_items(&self, a: Value) -> Vec<Value> {
         match a {
             Value::Obj(o) => match &self.heap[o].elems {
                 Elems::Dense(v) => v.iter().map(|v| if v.is_empty() { Value::Undefined } else { *v }).collect(),
@@ -1731,12 +1822,35 @@ impl Vm {
         }
     }
 
+    /// The enumerable properties of an ordinary object, if none has an
+    /// accessor, a symbol or an index for a name.
+    pub(crate) fn plain_props(&self, o: ObjId) -> Option<Vec<(PropKey, Value)>> {
+        let obj = &self.heap.objs[o.i()];
+        if !matches!((&obj.kind, &obj.elems), (Kind::Ordinary, Elems::Dense(e)) if e.is_empty()) {
+            return None;
+        }
+        let keys = self.heap.shapes.plain_keys(obj.shape)?;
+        let get = |(k, slot): (PropKey, usize)| Some((k, obj.slots[slot])).filter(|p| !p.1.is_empty());
+        keys.into_iter().map(get).collect()
+    }
+
     /// Copies enumerable own properties, as `...` does.
     pub fn copy_props(&mut self, to: ObjId, from: Value, skip: &[PropKey]) -> Res<()> {
         if from.is_nullish() {
             return Ok(());
         }
         let from = self.to_object(from)?;
+        let target = &self.heap.objs[to.i()];
+        if matches!(target.kind, Kind::Ordinary) && target.extensible && !target.is_proto {
+            if let Some(all) = self.plain_props(from) {
+                for (k, v) in all {
+                    if !skip.contains(&k) {
+                        self.put(to, k, v, WEC);
+                    }
+                }
+                return Ok(());
+            }
+        }
         for k in self.own_keys(from)? {
             if skip.contains(&k) {
                 continue;
@@ -1916,7 +2030,7 @@ impl Vm {
         self.iter_from(v, f)
     }
     /// The same with a message that quotes the program.
-    fn iter_open_at(&mut self, code: &Code, v: Value) -> Res<Iter> {
+    pub(crate) fn iter_open_at(&mut self, code: &Code, v: Value) -> Res<Iter> {
         if v.is_nullish() {
             let what = if matches!(v, Value::Null) { "null" } else { "undefined" };
             let _ = code;
@@ -1972,6 +2086,22 @@ impl Vm {
         }
         let iter = std::mem::replace(&mut it.iter, Value::Undefined);
         if let Value::Obj(f) = it.next {
+            // The usual iterators need not wrap their values either.
+            let v = if f == self.p(P::ArrayIteratorNext) {
+                Some(crate::builtins::array::iterator_step(self, iter)?)
+            } else if f == self.p(P::MapIteratorNext) {
+                Some(crate::builtins::collections::iterator_step(self, iter, false)?)
+            } else if f == self.p(P::SetIteratorNext) {
+                Some(crate::builtins::collections::iterator_step(self, iter, true)?)
+            } else {
+                None
+            };
+            if let Some(v) = v {
+                if v.is_some() {
+                    it.iter = iter;
+                }
+                return Ok(v);
+            }
             // Generators need not wrap their values.
             if f == self.p(P::GeneratorNext) {
                 if let Some(c) = self.coroutine(o) {

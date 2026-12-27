@@ -182,6 +182,20 @@ fn define_property(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
 impl Vm {
     /// Enumerable own string keys, values or both.
     pub fn enumerable_own(&mut self, o: ObjId, kind: IterKind) -> Res<Vec<Value>> {
+        if let Some(all) = self.plain_props(o) {
+            let mut out = Vec::with_capacity(all.len());
+            for (k, v) in all {
+                out.push(match kind {
+                    IterKind::Keys => self.key_value(k),
+                    IterKind::Values => v,
+                    IterKind::Entries => {
+                        let k = self.key_value(k);
+                        Value::Obj(self.new_array(vec![k, v]))
+                    }
+                });
+            }
+            return Ok(out);
+        }
         let mut out = Vec::new();
         for k in self.own_keys(o)? {
             if matches!(k, PropKey::Sym(_)) {

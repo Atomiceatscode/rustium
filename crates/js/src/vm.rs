@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 use std::time::Instant;
+use crate::interp::Ran;
 use crate::ast::{Expr, Func, FuncKind, ScopeId, Stmt, NO_SCOPE};
 use crate::atoms::{self as a, Atom};
 use crate::code::{Code, Source, Unit, NO_REG};
@@ -975,6 +976,11 @@ impl Vm {
         }
         let extra = match (code.rest, code.arguments) {
             (None, None) => None,
+            (Some(r), None) => {
+                let from = base + (code.nparams as usize).min(argc);
+                let list = self.stack[from..base + argc].to_vec();
+                Some((Some((r, self.new_array(list))), None))
+            }
             (rest, _) => {
                 let args = self.stack[base..base + argc].to_vec();
                 let arguments = code.arguments.map(|r| (r, self.make_arguments(f, &code, &args)));
@@ -1018,7 +1024,8 @@ impl Vm {
         });
         Ok(())
     }
-    #[inline]
+    /// Always inline, or the parts of the frame go through memory twice.
+    #[inline(always)]
     pub(crate) fn push_frame(&mut self, f: Frame) {
         if let Some(caller) = self.frames.last_mut() {
             caller.pc = self.pc + 1;
@@ -1156,12 +1163,28 @@ impl Vm {
         }
         self.stack[at] = Value::Obj(f);
         self.stack[at + 1] = this;
-        self.stack[at + 2..at + 2 + args.len()].copy_from_slice(args);
+        // Word by word, as they were just written that way.
+        for (i, v) in args.iter().enumerate() {
+            self.stack[at + 2 + i] = v.read();
+        }
         self.top = at + 2 + args.len();
-        let (callee, target, pc) = (self.callee, self.new_target, self.pc);
-        let r = match self.enter(f, at + 2, args.len(), NO_REG, new_target, true) {
-            Ok(()) => self.run(None),
-            Err(e) => Err(e),
+        let (callee, target, pc) = (self.callee, self.new_target.read(), self.pc);
+        let mut out = Value::Empty;
+        let ran = if new_target.is_undefined() { self.run_machine_code(f, at + 2, args.len(), &mut out) } else { Ran::Not };
+        let r = match ran {
+            Ran::Through => {
+                self.top = at;
+                (self.callee, self.new_target, self.pc) = (callee, target, pc);
+                let v = out.read();
+                self.keep(v);
+                return Ok(v);
+            }
+            Ran::Not => match self.enter(f, at + 2, args.len(), NO_REG, new_target, true) {
+                Ok(()) => self.run(None),
+                Err(e) => Err(e),
+            },
+            Ran::Thrown => self.run(Some(out)),
+            Ran::Partly => self.run_on(None, true),
         };
         self.top = at;
         (self.callee, self.new_target, self.pc) = (callee, target, pc);

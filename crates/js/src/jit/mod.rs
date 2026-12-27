@@ -91,6 +91,13 @@ pub struct Heat {
 const QUICK: usize = std::mem::offset_of!(Heat, quick);
 
 impl Heat {
+    /// The machine code of a function that other machine code can call.
+    #[inline]
+    pub fn simple(&self) -> Option<&Compiled> {
+        let c = self.code.get()?.as_deref()?;
+        (self.quick.get() != 0 && c.has(0)).then_some(c)
+    }
+
     /// Takes note of an addition that is not of numbers.
     #[inline]
     pub fn mix(&self, pc: usize) {

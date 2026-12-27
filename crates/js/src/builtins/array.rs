@@ -203,6 +203,19 @@ impl Vm {
         self.set(o, k, v)
     }
     fn create_index(&mut self, o: ObjId, i: f64, v: Value) -> Res<()> {
+        // The next element of an array, which may have been made with a length.
+        let obj = &mut self.heap.objs[o.i()];
+        if let (Kind::Array { len, fixed: false }, Elems::Dense(e), true) = (&mut obj.kind, &mut obj.elems, obj.extensible && !obj.is_proto) {
+            if e.len() as f64 == i && i <= *len as f64 && *len < u32::MAX - 1 {
+                if e.is_empty() && *len <= 1 << 24 {
+                    e.reserve_exact(*len as usize);
+                }
+                e.push(v);
+                *len = (*len).max(e.len() as u32);
+                self.heap.allocated += 16;
+                return Ok(());
+            }
+        }
         let k = self.index_key(i);
         self.create(o, k, v)
     }
@@ -342,6 +355,11 @@ fn iterate(vm: &mut Vm, this: Value, kind: IterKind) -> Res {
 }
 
 fn iterator_next(vm: &mut Vm, this: Value, _: &[Value]) -> Res {
+    let v = iterator_step(vm, this)?;
+    Ok(vm.iter_result(v.unwrap_or_default(), v.is_none()))
+}
+/// The next value of an array iterator, or nothing at its end.
+pub(crate) fn iterator_step(vm: &mut Vm, this: Value) -> Res<Option<Value>> {
     let it = match this {
         Value::Obj(o) => match vm.heap[o].kind {
             Kind::ArrayIter { target, next, kind } => Some((o, target, next, kind)),
@@ -349,9 +367,15 @@ fn iterator_next(vm: &mut Vm, this: Value, _: &[Value]) -> Res {
         },
         _ => None,
     };
-    let Some((it, target, i, kind)) = it else { return vm.incompatible("Array Iterator.prototype.next", this) };
-    let Some(o) = target else { return Ok(vm.iter_result(Value::Undefined, true)) };
+    let Some((it, target, i, kind)) = it else { return vm.incompatible("Array Iterator.prototype.next", this).map(Some) };
+    let Some(o) = target else { return Ok(None) };
     let n = if let Kind::TypedArray(_) = vm.heap[o].kind {
+        if let (IterKind::Values, Some(v)) = (kind, vm.typed_load(o, i)) {
+            if let Kind::ArrayIter { next, .. } = &mut vm.heap[it].kind {
+                *next += 1;
+            }
+            return Ok(Some(Value::Num(v)));
+        }
         if vm.is_out_of_bounds(o) {
             return Err(vm.type_error("Cannot perform %ArrayIteratorPrototype%.next on a detached ArrayBuffer"));
         }
@@ -363,7 +387,7 @@ fn iterator_next(vm: &mut Vm, this: Value, _: &[Value]) -> Res {
         if let Kind::ArrayIter { target, .. } = &mut vm.heap[it].kind {
             *target = None;
         }
-        return Ok(vm.iter_result(Value::Undefined, true));
+        return Ok(None);
     }
     if let Kind::ArrayIter { next, .. } = &mut vm.heap[it].kind {
         *next += 1;
@@ -377,7 +401,7 @@ fn iterator_next(vm: &mut Vm, this: Value, _: &[Value]) -> Res {
             Value::Obj(vm.new_array(vec![index, v]))
         }
     };
-    Ok(vm.iter_result(v, false))
+    Ok(Some(v))
 }
 
 #[derive(Clone, Copy, PartialEq)]

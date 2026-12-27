@@ -261,6 +261,26 @@ impl Shapes {
         t.find(key, s.len as usize).map(|i| (i, t.keys[i].1))
     }
 
+    /// The names of strings that enumerable properties without accessors have,
+    /// with their slots. Nothing if some are of another kind.
+    pub fn plain_keys(&self, id: ShapeId) -> Option<Vec<(PropKey, usize)>> {
+        let s = &self.list[id.i()];
+        let t = s.table.borrow();
+        let mut out = Vec::with_capacity(s.len as usize);
+        for (i, &(k, attrs)) in t.keys[..s.len as usize].iter().enumerate() {
+            match k {
+                TOMB => {}
+                PropKey::Str(_) if attrs & ACCESSOR == 0 => {
+                    if attrs & E != 0 {
+                        out.push((k, i));
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+
     pub fn keys(&self, id: ShapeId) -> Vec<(PropKey, Attrs)> {
         let s = &self.list[id.i()];
         s.table.borrow().keys[..s.len as usize].iter().filter(|k| k.0 != TOMB).copied().collect()
@@ -1108,6 +1128,13 @@ impl Heap {
             return None;
         }
         if n + m < 24 {
+            if let (StrData::Flat(Str::Narrow(x)), StrData::Flat(Str::Narrow(y))) = (&self.strs[a.i()].data, &self.strs[b.i()].data) {
+                let mut all = [0u8; 24];
+                all[..n].copy_from_slice(x);
+                all[n..n + m].copy_from_slice(y);
+                let s = Str::Narrow(Rc::from(&all[..n + m]));
+                return Some(self.new_str(s));
+            }
             let (x, y) = (self.str(a), self.str(b));
             let mut buf = StrBuf::new();
             buf.push_js(&x);
