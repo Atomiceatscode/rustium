@@ -274,13 +274,7 @@ impl Paint for ImagePaint {
         let (fx, fy) = (tx - x0, ty - y0);
         let (x0, y0) = (x0 as i32, y0 as i32);
         let p = [self.texel(x0, y0), self.texel(x0 + 1, y0), self.texel(x0, y0 + 1), self.texel(x0 + 1, y0 + 1)];
-        let mut out = [0; 4];
-        for (c, o) in out.iter_mut().enumerate() {
-            let top = p[0][c] as f32 * (1.0 - fx) + p[1][c] as f32 * fx;
-            let bottom = p[2][c] as f32 * (1.0 - fx) + p[3][c] as f32 * fx;
-            *o = (top * (1.0 - fy) + bottom * fy + 0.5) as u8;
-        }
-        out
+        between(p, fx, fy)
     }
     fn row(&self, x: i32, y: i32, out: &mut [Pixel]) {
         let (m, b) = (self.inverse.0, &*self.bitmap);
@@ -301,10 +295,59 @@ impl Paint for ImagePaint {
                 return out.copy_from_slice(&b.pixels[at..at + out.len()]);
             }
         }
+        if !self.smooth || w < 2 || h < 2 {
+            for (i, p) in out.iter_mut().enumerate() {
+                *p = self.at((x + i as i32) as f32 + 0.5, y as f32 + 0.5);
+            }
+            return;
+        }
         for (i, p) in out.iter_mut().enumerate() {
-            *p = self.at((x + i as i32) as f32 + 0.5, y as f32 + 0.5);
+            let (px, py) = ((x + i as i32) as f32 + 0.5, y as f32 + 0.5);
+            let (u, v) = self.inverse.apply(px, py);
+            let (tx, ty) = (u * w as f32 - 0.5, v * h as f32 - 0.5);
+            // Away from the edges there is nothing to look out for.
+            *p = if tx >= 0.0 && ty >= 0.0 && tx < (w - 1) as f32 && ty < (h - 1) as f32 {
+                let (x0, y0) = (tx as i32, ty as i32);
+                let at = y0 as usize * w + x0 as usize;
+                let (top, bottom) = (&b.pixels[at..at + 2], &b.pixels[at + w..at + w + 2]);
+                between([top[0], top[1], bottom[0], bottom[1]], tx - x0 as f32, ty - y0 as f32)
+            } else {
+                self.at(px, py)
+            };
         }
     }
+}
+
+/// Mixes four neighbours, by how far a point is from the first.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn between(p: [Pixel; 4], fx: f32, fy: f32) -> Pixel {
+    use std::arch::x86_64::*;
+    if p[0] == p[1] && p[0] == p[2] && p[0] == p[3] {
+        return p[0];
+    }
+    // SAFETY: every processor of this kind has SSE2.
+    unsafe {
+        let zero = _mm_setzero_si128();
+        let wide = |p: Pixel| {
+            let v = _mm_cvtsi32_si128(i32::from_ne_bytes(p));
+            _mm_cvtepi32_ps(_mm_unpacklo_epi16(_mm_unpacklo_epi8(v, zero), zero))
+        };
+        let mix = |a, b, f: f32| _mm_add_ps(_mm_mul_ps(a, _mm_set1_ps(1.0 - f)), _mm_mul_ps(b, _mm_set1_ps(f)));
+        let top = mix(wide(p[0]), wide(p[1]), fx);
+        let bottom = mix(wide(p[2]), wide(p[3]), fx);
+        let v = _mm_cvttps_epi32(_mm_add_ps(mix(top, bottom, fy), _mm_set1_ps(0.5)));
+        let v = _mm_packs_epi32(v, zero);
+        _mm_cvtsi128_si32(_mm_packus_epi16(v, zero)).to_ne_bytes()
+    }
+}
+#[cfg(not(target_arch = "x86_64"))]
+fn between(p: [Pixel; 4], fx: f32, fy: f32) -> Pixel {
+    std::array::from_fn(|c| {
+        let top = p[0][c] as f32 * (1.0 - fx) + p[1][c] as f32 * fx;
+        let bottom = p[2][c] as f32 * (1.0 - fx) + p[3][c] as f32 * fx;
+        (top * (1.0 - fy) + bottom * fy + 0.5) as u8
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -498,6 +541,25 @@ impl Paint for GradientPaint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_are_like_single_pixels() {
+        let pixels = (0..63u32).map(|i| [(i * 37) as u8, (i * 91) as u8, (i * 13) as u8, 255]).collect();
+        let b = Bitmap { width: 9, height: 7, size: (9.0, 7.0), pixels, vector: None, turned: 0, exact: None, wide: None };
+        for m in [Matrix::scale(40.0, 30.0), Matrix::translate(3.3, 2.1).then(Matrix([30.0, 9.0, -8.0, 25.0, 4.0, 1.0]))] {
+            for repeat in [(false, false), (true, true)] {
+                let p = ImagePaint { bitmap: Rc::new(b.clone()), inverse: m.invert().unwrap(), repeat, smooth: true };
+                for y in -2..45 {
+                    let mut row = [[0; 4]; 60];
+                    p.row(-5, y, &mut row);
+                    for (i, r) in row.iter().enumerate() {
+                        let one = p.at((i as i32 - 5) as f32 + 0.5, y as f32 + 0.5);
+                        assert_eq!(*r, one, "{i} {y}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn scaling_keeps_flat_colours() {

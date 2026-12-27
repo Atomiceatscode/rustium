@@ -87,6 +87,10 @@ impl Paint for Faded<'_> {
     fn at(&self, x: f32, y: f32) -> Pixel {
         self.0.at(x, y).map(|v| (v as f32 * self.1 + 0.5) as u8)
     }
+    fn row(&self, x: i32, y: i32, out: &mut [Pixel]) {
+        self.0.row(x, y, out);
+        out.iter_mut().for_each(|p| *p = p.map(|v| (v as f32 * self.1 + 0.5) as u8));
+    }
 }
 
 /// A path that is being built. Points are kept flattened.

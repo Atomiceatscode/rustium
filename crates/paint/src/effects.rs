@@ -191,6 +191,8 @@ pub fn blur(layer: &mut Canvas, sigma: f32) {
 
 fn box_blur(src: &[Pixel], r: usize, out: &mut Vec<Pixel>) {
     let size = (2 * r + 1) as u32;
+    // Dividing by multiplying, which is exact for sums as small as these.
+    let part = (1u64 << 40).div_ceil(size as u64);
     out.clear();
     let mut sum = [0u32; 4];
     for p in src.iter().take(r) {
@@ -200,7 +202,7 @@ fn box_blur(src: &[Pixel], r: usize, out: &mut Vec<Pixel>) {
         if let Some(p) = src.get(i + r) {
             (0..4).for_each(|k| sum[k] += p[k] as u32);
         }
-        out.push(sum.map(|s| ((s + size / 2) / size) as u8));
+        out.push(sum.map(|s| (((s + size / 2) as u64 * part) >> 40) as u8));
         if i >= r {
             (0..4).for_each(|k| sum[k] -= src[i - r][k] as u32);
         }

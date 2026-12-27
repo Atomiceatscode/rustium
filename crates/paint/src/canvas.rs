@@ -995,17 +995,39 @@ fn blend(dst: &mut Pixel, src: Pixel, coverage: u32) {
     }
 }
 
+/// Draws a pixel over another.
+#[inline(always)]
+fn over(d: &mut Pixel, s: Pixel) {
+    // All four channels at once, each in 16 bits.
+    const LOW: u64 = 0x00ff_00ff_00ff_00ff;
+    let wide = |p: Pixel| {
+        let v = u32::from_le_bytes(p) as u64;
+        let v = (v | v << 16) & 0x0000_ffff_0000_ffff;
+        (v | v << 8) & LOW
+    };
+    let v = wide(*d) * (255 - s[3] as u64) + 0x0080_0080_0080_0080;
+    let v = ((v + (v >> 8 & LOW)) >> 8 & LOW) + wide(s);
+    let more = v & 0x0100_0100_0100_0100;
+    let v = (v | (more - (more >> 8))) & LOW;
+    let v = (v | v >> 8) & 0x0000_ffff_0000_ffff;
+    *d = ((v | v >> 16) as u32).to_le_bytes();
+}
+
+/// Lets several threads use a paint at once.
+struct Shared<'a>(&'a dyn Paint);
+// SAFETY: paints only read what they have, and the one who lent it waits
+// until all threads are done. None of them counts references or keeps notes.
+unsafe impl Sync for Shared<'_> {}
+impl Shared<'_> {
+    fn get(&self) -> &dyn Paint {
+        self.0
+    }
+}
+
 /// Fills pixels next to each other, as far as they are covered.
 fn fill_part(row: &mut [Pixel], y: i32, x: i32, cov: Option<&[f32]>, paint: &dyn Paint, clip: Option<&Clip>) {
     let solid = paint.solid();
     if let (None, None) = (cov, clip) {
-        let over = |d: &mut Pixel, s: Pixel| {
-            let inv = 255 - s[3] as u32;
-            for i in 0..4 {
-                let v = d[i] as u32 * inv + 128;
-                d[i] = (s[i] as u32 + ((v + (v >> 8)) >> 8)).min(255) as u8;
-            }
-        };
         if let Some(p) = solid {
             if p[3] == 255 {
                 row.fill(p);
@@ -1026,17 +1048,57 @@ fn fill_part(row: &mut [Pixel], y: i32, x: i32, cov: Option<&[f32]>, paint: &dyn
         }
         return;
     }
-    for (i, d) in row.iter_mut().enumerate() {
-        let mut c = cov.map_or(1.0, |c| c[i]);
-        if c <= 0.0 {
-            continue;
+    let mut part = [[0; 4]; 64];
+    for (n, row) in row.chunks_mut(64).enumerate() {
+        let n = n * 64;
+        let cov = cov.map(|c| &c[n..n + row.len()]);
+        // Only what is covered at all.
+        let (a, b) = match cov {
+            Some(c) => match c.iter().position(|&c| c > 0.0) {
+                Some(a) => (a, c.iter().rposition(|&c| c > 0.0).map_or(a, |b| b + 1)),
+                None => continue,
+            },
+            None => (0, row.len()),
+        };
+        let x = x + n as i32;
+        if solid.is_none() {
+            paint.row(x + a as i32, y, &mut part[a..b]);
         }
-        let px = x + i as i32;
-        if let Some(clip) = clip {
-            c *= clip.coverage(px, y);
+        for i in a..b {
+            let mut c = cov.map_or(1.0, |c| c[i]);
+            if c <= 0.0 {
+                continue;
+            }
+            if let Some(clip) = clip {
+                c *= clip.coverage(x + i as i32, y);
+            }
+            blend(&mut row[i], solid.unwrap_or(part[i]), (c * 255.0 + 0.5) as u32);
         }
-        let s = solid.unwrap_or_else(|| paint.at(px as f32 + 0.5, y as f32 + 0.5));
-        blend(d, s, (c * 255.0 + 0.5) as u32);
+    }
+}
+
+/// Fills a part of a row that begins at `x`.
+fn fill_line(row: &mut [Pixel], y: i32, x: i32, cov: Option<&[f32]>, paint: &dyn Paint, clip: &Clip) {
+    let x1 = x + row.len() as i32;
+    let (a, b) = if clip.is_plain() { (x, x1) } else { clip.open_span(y, x, x1) };
+    for (from, to, open) in [(x, a, false), (a, b, true), (b, x1, false)] {
+        if from < to {
+            let (i, j) = ((from - x) as usize, (to - x) as usize);
+            let clip = if open { None } else { Some(clip) };
+            let cov = cov.map(|c| &c[i..j]);
+            let row = &mut row[i..j];
+            let Some(cov) = cov.filter(|c| open && c.len() > 24 && c[c.len() / 2] == 1.0) else {
+                fill_part(row, y, from, cov, paint, clip);
+                continue;
+            };
+            // The middle of a shape is covered fully.
+            let mid = cov.len() / 2;
+            let l = cov[..mid].iter().rposition(|&c| c != 1.0).map_or(0, |i| i + 1);
+            let r = cov[mid..].iter().position(|&c| c != 1.0).map_or(cov.len(), |i| i + mid);
+            fill_part(&mut row[..l], y, from, Some(&cov[..l]), paint, None);
+            fill_part(&mut row[l..r], y, from + l as i32, None, paint, None);
+            fill_part(&mut row[r..], y, from + r as i32, Some(&cov[r..]), paint, None);
+        }
     }
 }
 
@@ -1102,27 +1164,7 @@ impl Canvas {
     fn fill_row(&mut self, y: i32, x: i32, cov: Option<&[f32]>, len: usize, paint: &dyn Paint, clip: &Clip) {
         let x1 = x + len as i32;
         self.mark(&Bounds { x0: x, y0: y, x1, y1: y + 1 });
-        let (a, b) = if clip.is_plain() { (x, x1) } else { clip.open_span(y, x, x1) };
-        let row = self.span(y, x, x1);
-        for (from, to, open) in [(x, a, false), (a, b, true), (b, x1, false)] {
-            if from < to {
-                let (i, j) = ((from - x) as usize, (to - x) as usize);
-                let clip = if open { None } else { Some(clip) };
-                let cov = cov.map(|c| &c[i..j]);
-                let row = &mut row[i..j];
-                let Some(cov) = cov.filter(|c| open && c.len() > 24 && c[c.len() / 2] == 1.0) else {
-                    fill_part(row, y, from, cov, paint, clip);
-                    continue;
-                };
-                // The middle of a shape is covered fully.
-                let mid = cov.len() / 2;
-                let l = cov[..mid].iter().rposition(|&c| c != 1.0).map_or(0, |i| i + 1);
-                let r = cov[mid..].iter().position(|&c| c != 1.0).map_or(cov.len(), |i| i + mid);
-                fill_part(&mut row[..l], y, from, Some(&cov[..l]), paint, None);
-                fill_part(&mut row[l..r], y, from + l as i32, None, paint, None);
-                fill_part(&mut row[r..], y, from + r as i32, Some(&cov[r..]), paint, None);
-            }
-        }
+        fill_line(self.span(y, x, x1), y, x, cov, paint, clip);
     }
 
     pub fn fill_path(&mut self, path: &Path, m: &Matrix, paint: &dyn Paint, clip: &Clip) {
@@ -1150,9 +1192,19 @@ impl Canvas {
         if b.is_empty() {
             return;
         }
-        for y in b.y0..b.y1 {
-            self.fill_row(y, b.x0, None, (b.x1 - b.x0) as usize, paint, clip);
+        self.mark(&b);
+        // Pictures and gradients take time, so large ones are shared out.
+        let (w, (ox, oy)) = (self.width as usize, self.origin);
+        let (from, to) = ((b.x0 - ox) as usize, (b.x1 - ox) as usize);
+        let rows = &mut self.pixels[(b.y0 - oy) as usize * w..(b.y1 - oy) as usize * w];
+        if paint.solid().is_some() || (to - from) * 2 < w {
+            for (y, row) in (b.y0..b.y1).zip(rows.chunks_exact_mut(w)) {
+                fill_line(&mut row[from..to], y, b.x0, None, paint, clip);
+            }
+            return;
         }
+        let paint = Shared(paint);
+        each_row(rows, w, |i, row| fill_line(&mut row[from..to], b.y0 + i as i32, b.x0, None, paint.get(), clip));
     }
 
     /// Fills a rectangle that covers some pixels at its edges in part.
@@ -1238,15 +1290,20 @@ impl Canvas {
             return;
         }
         self.mark(&b);
-        for y in b.y0..b.y1 {
+        let (w, (ox, oy)) = (self.width as usize, self.origin);
+        let (from, to) = ((b.x0 - ox) as usize, (b.x1 - ox) as usize);
+        each_row(&mut self.pixels[(b.y0 - oy) as usize * w..(b.y1 - oy) as usize * w], w, |i, row| {
+            let y = b.y0 + i as i32;
             let start = (y - layer.origin.1) as usize * layer.width as usize + (b.x0 - layer.origin.0) as usize;
-            let src = &layer.pixels[start..start + (b.x1 - b.x0) as usize];
-            for (d, s) in self.span(y, b.x0, b.x1).iter_mut().zip(src) {
-                if s[3] != 0 {
-                    blend(d, *s, alpha);
+            for (d, s) in row[from..to].iter_mut().zip(&layer.pixels[start..]) {
+                match s[3] {
+                    0 => {}
+                    255 if alpha == 255 => *d = *s,
+                    _ if alpha == 255 => over(d, *s),
+                    _ => blend(d, *s, alpha),
                 }
             }
-        }
+        });
     }
 }
 
