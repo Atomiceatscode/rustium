@@ -217,7 +217,8 @@ impl Core {
         let at = if back { -at } else { at } as f64;
         let zoom = self.zoom_of(scroller) as f64;
         let Source::View { subject, inset, .. } = source else {
-            return (max > 0.0).then_some(Place { at, max, view: None, zoom });
+            // Boxes scroll by whole pixels, so a part of one is nothing.
+            return (max.round() > 0.0).then_some(Place { at, max, view: None, zoom });
         };
         // A box that is laid out elsewhere is not scrolled along.
         // Boxes for parts of elements are known by their styles.

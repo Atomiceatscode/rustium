@@ -65,6 +65,8 @@ pub struct Vector {
     pub width: Option<f32>,
     pub height: Option<f32>,
     pub ratio: Option<f32>,
+    /// Whether it says how it fits into other sizes, by a `viewBox`.
+    pub fits: bool,
     /// The images inside.
     pub images: HashMap<String, Bitmap>,
 }

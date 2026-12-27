@@ -217,13 +217,19 @@ pub(super) fn tick_until(vm: &mut Vm, end: Option<Instant>) {
         checkpoint(vm);
     }
     if core(vm).tasks.is_empty() {
-        for (_, f) in std::mem::take(&mut js(vm).timers.idle) {
+        // Those asked for by these wait for the next time.
+        let ids: Vec<u32> = js(vm).timers.idle.iter().map(|t| t.0).collect();
+        for id in ids {
+            let idle = &mut js(vm).timers.idle;
+            let Some(i) = idle.iter().position(|t| t.0 == id) else { continue };
+            let f = idle.remove(i).1;
             enter(vm);
+            let mark = vm.mark();
+            vm.keep(f);
             let d = match hosted(vm, "idleDeadline", &[]) {
                 Ok(d) => d,
                 Err(_) => Value::Undefined,
             };
-            let mark = vm.mark();
             vm.keep(d);
             super::vitals::timed(vm, |vm| super::vitals::ran(vm, f, "user-callback", |_| "IdleRequestCallback".into(), |vm| callback(vm, f, Value::Undefined, &[d])));
             vm.release(mark);

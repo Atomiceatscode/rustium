@@ -72,12 +72,14 @@ pub struct Resources {
     /// By the name of the picture of an element, where the picture is relative
     /// to the box of the element.
     pub shots: HashMap<String, Rect>,
-    scaled: HashMap<(usize, u32, u32, bool), Rc<Bitmap>>,
+    scaled: HashMap<(usize, u32, u32, u8), Rc<Bitmap>>,
     /// Parts of images, by their pixels.
     parts: HashMap<(usize, [u32; 4]), Rc<Bitmap>>,
     /// Whether what is painted now has a dark colour scheme, which drawings
     /// can follow.
     dark: bool,
+    /// Drawings do not fit themselves into a size with another ratio.
+    rigid: bool,
     glyphs: HashMap<(FaceId, u16, u32, u8), Rc<Mask>>,
     shadows: HashMap<ShadowKey, Rc<Mask>>,
     /// The properties that the scripts for `paint()` look at.
@@ -223,15 +225,16 @@ impl Resources {
         if (w, h) == (b.width, b.height) {
             return b.clone();
         }
-        let key = (Rc::as_ptr(b) as usize, w, h, false);
+        let key = (Rc::as_ptr(b) as usize, w, h, 0);
         self.scaled.entry(key).or_insert_with(|| Rc::new(b.scaled(w, h))).clone()
     }
 
     /// An image for a tile with the given size, on `w` by `h` pixels. Drawings
     /// are made anew if they fit themselves to it, or would be blurred.
     fn sized(&mut self, b: &Rc<Bitmap>, tile: (f32, f32), w: u32, h: u32) -> Rc<Bitmap> {
-        let fits = |v: &bitmap::Vector| match (v.width, v.height, v.ratio) {
-            (Some(w), Some(h), _) => (w, h),
+        let rigid = self.rigid;
+        let fits = move |v: &bitmap::Vector| match (v.width, v.height, v.ratio) {
+            (Some(w), Some(h), _) if !v.fits || rigid => (w, h),
             (w, h, None) => (w.unwrap_or(tile.0), h.unwrap_or(tile.1)),
             _ => tile,
         };
@@ -239,10 +242,10 @@ impl Resources {
             self.note_extent(b, (fits(v), (w, h)));
         }
         let dark = self.dark && b.vector.as_ref().is_some_and(|v| v.has_schemes());
-        let Some(v) = b.vector.as_ref().filter(|v| dark || v.width.is_none() || v.height.is_none() || w > b.width) else {
+        let Some(v) = b.vector.as_ref().filter(|v| dark || v.width.is_none() || v.height.is_none() || w > b.width || v.fits && !self.rigid && (tile.0 * b.size.1 - tile.1 * b.size.0).abs() > b.size.0.max(b.size.1)) else {
             return self.scaled(b, w, h);
         };
-        let key = (Rc::as_ptr(b) as usize, w, h, dark);
+        let key = (Rc::as_ptr(b) as usize, w, h, dark as u8 | (self.rigid as u8) << 1);
         if let Some(b) = self.scaled.get(&key) {
             return b.clone();
         }
@@ -2441,6 +2444,8 @@ impl<'a> Painter<'a> {
             }
         };
         let ratio = |to: f32, from: f32| if from > 0.0 && to > 0.0 { to / from } else { 0.0 };
+        // Parts of an image are stretched, whatever it says.
+        self.res.rigid = true;
         for row in 0..3 {
             for col in 0..3 {
                 let (sw, sh) = (sx[col].1 - sx[col].0, sy[row].1 - sy[row].0);
@@ -2492,6 +2497,7 @@ impl<'a> Painter<'a> {
                 }
             }
         }
+        self.res.rigid = false;
         true
     }
 
@@ -2735,6 +2741,13 @@ impl<'a> Painter<'a> {
                 }
                 let k = cx.m.then(Matrix::translate(dest.x0, dest.y0)).then(Matrix::scale(dest.w(), dest.h()));
                 let area = dest.intersect(&room);
+                if b.vector.is_some() && matches!(kind, Replaced::Video { .. }) {
+                    let paint = self.image_paint(&b, &dest, (false, false), false, &cx);
+                    if let (Some(p), Target::Canvas(c)) = (paint, &mut self.target) {
+                        c.fill_rect(&snap(&area, &cx.m), &cx.m, &p, &cx.clip);
+                    }
+                    return self.paint_controls(bar, &content, &cx);
+                }
                 // The contents change all the time, so nothing is cached.
                 let same = (dest.w() * cx.m.mean_scale() - b.width as f32).abs() < 0.01;
                 if let (Some(inverse), Target::Canvas(c)) = (k.invert(), &mut self.target) {

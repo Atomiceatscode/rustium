@@ -3066,6 +3066,7 @@ dependencies = [
  "rustium-gate",
  "rustium-html",
  "rustybuzz",
+ "ttf-parser",
  "unicode-bidi",
  "unicode-linebreak",
  "unicode-normalization",

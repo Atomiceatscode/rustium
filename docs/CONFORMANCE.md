@@ -55,8 +55,8 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | CSS values | `css/css-values` | 9,572 | 9,783 | 97.8% |
 | CSS transforms | `css/css-transforms` | 5,290 | 5,424 | 97.5% |
 | CSS backgrounds | `css/css-backgrounds` | 3,244 | 3,434 | 94.4% |
-| CSS images | `css/css-images` | 3,523 | 3,558 | 99.0% |
-| CSS masking | `css/css-masking` | 4,736 | 6,615 | 71.5% |
+| CSS images | `css/css-images` | 3,523 | 3,563 | 98.8% |
+| CSS masking | `css/css-masking` | 4,758 | 6,615 | 71.9% |
 | CSS filters | `css/filter-effects` | 3,293 | 3,349 | 98.3% |
 | CSS cascade | `css/css-cascade` | 1,722 | 1,767 | 97.4% |
 | CSS overflow | `css/css-overflow` | 1,133 | 1,194 | 94.8% |
@@ -97,7 +97,7 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | Intersection observer | `intersection-observer` | 402 | 445 | 90.3% |
 | Resize observer | `resize-observer` | 128 | 135 | 94.8% |
 | CSS text | `css/css-text` | 5,095 | 5,784 | 88.0% |
-| CSS fonts | `css/css-fonts` | 8,589 | 8,712 | 98.5% |
+| CSS fonts | `css/css-fonts` | 8,517 | 8,712 | 97.7% |
 | CSS multi-column layout | `css/css-multicol` | 1,585 | 1,621 | 97.7% |
 | CSS fragmentation | `css/css-break` | 672 | 720 | 93.3% |
 | CSS tables | `css/css-tables` | 618 | 674 | 91.6% |

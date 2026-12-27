@@ -210,7 +210,7 @@ impl Resources {
         if !plain || b.turned < 2 {
             return Some(b.clone());
         }
-        let key = (Rc::as_ptr(b) as usize, 0, 0, false);
+        let key = (Rc::as_ptr(b) as usize, 0, 0, 0);
         Some(self.scaled.entry(key).or_insert_with(|| Rc::new(b.unturned())).clone())
     }
 }

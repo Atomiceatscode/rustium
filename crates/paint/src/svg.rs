@@ -214,7 +214,8 @@ pub fn render_document_with(source: &str, min_pixels: f32, fragment: &str, load:
     }
     let root = doc.descendants(Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.name == "svg"))?;
     let (width, height, ratio) = own_size(doc.element(root)?);
-    let v = Vector { source: source.into(), fragment: fragment.into(), width, height, ratio, images };
+    let has_view = doc.element(root)?.seen("viewBox").map(numbers).is_some_and(|v| v.len() == 4 && v[2] > 0.0 && v[3] > 0.0);
+    let v = Vector { source: source.into(), fragment: fragment.into(), width, height, ratio, fits: has_view, images };
     let size = crate::bitmap::default_size(width, height, ratio);
     if size.0 <= 0.0 || size.1 <= 0.0 {
         return Some(Bitmap { width: 1, height: 1, size, pixels: vec![[0; 4]], vector: Some(Arc::new(v)), turned: 0, exact: None, wide: None });

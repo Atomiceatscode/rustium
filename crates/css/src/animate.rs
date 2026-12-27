@@ -738,6 +738,8 @@ pub fn apply_layers(s: &mut ComputedStyle, layers: &[Layer], skip: &dyn Fn(&str)
             let kept = s.raw(crate::effects::STACKED).map(|v| v.to_vec().into());
             *s = again(&more);
             s.set_raw(crate::effects::STACKED, kept);
+            // The size is there by now.
+            return put_layers(s, layers, &|n| n == "font-size" || skip(n), apply, false);
         }
     }
     put_layers(s, layers, skip, apply, false);
