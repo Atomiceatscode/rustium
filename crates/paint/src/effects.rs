@@ -212,10 +212,12 @@ fn box_blur(src: &[Pixel], r: usize, out: &mut Vec<Pixel>) {
 /// What is behind a box, ready to be filtered. The edges are mirrored, so
 /// that nothing from outside of the box shows in it.
 pub fn backdrop(from: &Canvas, area: &Bounds, pad: i32) -> Option<Canvas> {
-    let (all, area) = (from.bounds(), area.intersect(&from.bounds()));
+    let area = area.intersect(&from.bounds());
     if area.is_empty() {
         return None;
     }
+    let from = &from.look(&area);
+    let all = area;
     let mut wide = Canvas::layer(&Bounds { x0: area.x0 - pad, y0: area.y0 - pad, x1: area.x1 + pad, y1: area.y1 + pad });
     let mirror = |v: i32, a: i32, b: i32| {
         let n = b - a;

@@ -10,6 +10,7 @@ mod decor;
 mod effects;
 mod moving;
 mod path;
+mod record;
 mod rim;
 mod selection;
 mod space;
@@ -22,6 +23,7 @@ pub use canvas::{Bounds, Canvas, Clip, Corners, Matrix, Path, Pixel, Rect};
 pub use effects::filter;
 pub use moving::{Drawing, Pictures};
 pub use path::place_on_paths;
+pub use record::Drawn;
 pub use selection::{along_run, part_of, place_in, run_length, run_piece};
 pub use space::{box_space, SPACES, space_below, transform_space, Projection, Space};
 pub use svg::{render_document, boxes as svg_boxes, box_of as svg_box, transform_values as svg_transform, outline as svg_outline, foreign_spaces, href, path_lines, render_document as render_svg, render_document_with as render_svg_with, suits as svg_suits, text_cells, Stroke, TextCell};
@@ -1147,14 +1149,19 @@ impl<'a> Painter<'a> {
     fn run(&mut self) {
         // What blends at the top blends with the page only.
         let cx = self.root_context.clone();
-        match self.layer(&cx) {
-            Some(mut layer) if self.blends => {
+        let area = match &self.target {
+            Target::Canvas(c) => cx.clip.bounds.intersect(&c.bounds()),
+            _ => return self.paint_page(),
+        };
+        match self.blends && !area.is_empty() {
+            true => {
+                let mut layer = Canvas::group(&area);
                 self.nested(&mut layer).paint_page();
                 if let Target::Canvas(c) = &mut self.target {
-                    c.draw_layer(&layer, 1.0);
+                    c.place(layer, 1.0, Operator::SourceOver, &cx.clip);
                 }
             }
-            _ => self.paint_page(),
+            false => self.paint_page(),
         }
     }
 
@@ -1440,8 +1447,11 @@ impl<'a> Painter<'a> {
             area = Bounds { x0: area.x0 - pad, y0: area.y0 - pad, x1: area.x1 + pad, y1: area.y1 + pad };
             inner.clip = Clip::new(area);
         }
-        let mut layer = Canvas::layer(&area);
+        let mut layer = Canvas::group(&area);
         self.nested(&mut layer).paint_self(f, x, y, &inner, own_layers);
+        if !behind.is_empty() || !filters.is_empty() || masked {
+            layer.settle_down();
+        }
         let r = border_box(f, x, y);
         if let (false, Target::Canvas(c)) = (behind.is_empty(), &self.target) {
             let pad = effects::reach(&behind, k, &r);
@@ -1462,7 +1472,7 @@ impl<'a> Painter<'a> {
         }
         let op = mode.and_then(|m| if &*m == "plus-lighter" { Some(Operator::Lighter) } else { Operator::from_name(&m) });
         if let Target::Canvas(canvas) = &mut self.target {
-            effects::place(canvas, &layer, s.opacity, op.unwrap_or(Operator::SourceOver), &clip);
+            canvas.place(layer, s.opacity, op.unwrap_or(Operator::SourceOver), &clip);
         }
     }
 

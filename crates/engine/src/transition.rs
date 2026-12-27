@@ -453,6 +453,7 @@ impl Core {
         let before = self.transition.arrived.as_ref().map(|a| &a.last);
         let Some(b) = self.transition.hold.as_ref().or(before).filter(|b| (b.width as i32, b.height as i32) == (canvas.width, canvas.height)) else { return false };
         canvas.pixels.copy_from_slice(&b.pixels);
+        canvas.stop_recording();
         true
     }
 

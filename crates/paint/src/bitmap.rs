@@ -1,5 +1,6 @@
 //! Bitmaps, resampling, and the image and gradient paints.
 
+use crate::record::Ink;
 use crate::canvas::{premultiply, Matrix, Paint, Pixel};
 use rustium_css::style::ColorStop;
 use rustium_css::Color;
@@ -241,6 +242,7 @@ fn filter(from: u32, to: u32) -> Vec<(usize, Vec<f32>)> {
 }
 
 /// Tiles a bitmap. `inverse` maps device pixels to units of one tile.
+#[derive(Clone)]
 pub struct ImagePaint {
     pub bitmap: Rc<Bitmap>,
     pub inverse: Matrix,
@@ -249,6 +251,15 @@ pub struct ImagePaint {
 }
 
 impl ImagePaint {
+    /// Whether another one is the same after moving down by `dy` pixels.
+    pub(crate) fn is(&self, old: &ImagePaint, dy: i32) -> bool {
+        let (a, b) = (&*self.bitmap, &*old.bitmap);
+        let near = |p: (f32, f32), q: (f32, f32)| ((p.0 - q.0) * a.width as f32).abs() < 0.01 && ((p.1 - q.1) * a.height as f32).abs() < 0.01;
+        (self.repeat, self.smooth) == (old.repeat, old.smooth)
+            && self.inverse.0[..4] == old.inverse.0[..4]
+            && near(self.inverse.apply(0.0, dy as f32), old.inverse.apply(0.0, 0.0))
+            && (Rc::ptr_eq(&self.bitmap, &old.bitmap) || (a.width, a.height) == (b.width, b.height) && a.pixels == b.pixels)
+    }
     fn texel(&self, x: i32, y: i32) -> Pixel {
         let b = &self.bitmap;
         let (w, h) = (b.width as i32, b.height as i32);
@@ -258,6 +269,9 @@ impl ImagePaint {
 }
 
 impl Paint for ImagePaint {
+    fn keep(&self) -> Option<Ink> {
+        Some(Ink::Image(self.clone()))
+    }
     fn at(&self, x: f32, y: f32) -> Pixel {
         let (u, v) = self.inverse.apply(x, y);
         // Pixels just past the edge belong to a neighbouring tile.
@@ -350,7 +364,7 @@ fn between(p: [Pixel; 4], fx: f32, fy: f32) -> Pixel {
     })
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum GradientShape {
     /// Position along the gradient is `x` after the inverse transform.
     Linear,
@@ -362,6 +376,7 @@ pub enum GradientShape {
     Circles([f32; 6]),
 }
 
+#[derive(Clone)]
 pub struct GradientPaint {
     shape: GradientShape,
     inverse: Matrix,
@@ -486,7 +501,22 @@ fn on_circles(c: &[f32; 6], x: f32, y: f32) -> Option<f32> {
     Some(t.max(u)).filter(valid).or(Some(t.min(u)).filter(valid))
 }
 
+impl GradientPaint {
+    /// Whether another one is the same after moving down by `dy` pixels.
+    pub(crate) fn is(&self, old: &GradientPaint, dy: i32) -> bool {
+        let how = |g: &GradientPaint| (g.shape, g.range, g.repeating, g.reflect, g.straight, g.linear);
+        let near = |p: (f32, f32), q: (f32, f32)| (p.0 - q.0).abs() < 1e-4 && (p.1 - q.1).abs() < 1e-4;
+        how(self) == how(old)
+            && self.ramp == old.ramp
+            && self.inverse.0[..4] == old.inverse.0[..4]
+            && near(self.inverse.apply(0.0, dy as f32), old.inverse.apply(0.0, 0.0))
+    }
+}
+
 impl Paint for GradientPaint {
+    fn keep(&self) -> Option<Ink> {
+        Some(Ink::Gradient(Box::new(self.clone())))
+    }
     fn at(&self, x: f32, y: f32) -> Pixel {
         let (u, v) = self.inverse.apply(x, y);
         let t = match self.shape {
@@ -536,11 +566,82 @@ impl Paint for GradientPaint {
         }
         c.map(|v| (v + 0.5) as u8)
     }
+    fn row(&self, x: i32, y: i32, out: &mut [Pixel]) {
+        let m = self.inverse.0;
+        let py = y as f32 + 0.5;
+        // Across the direction of a line nothing changes.
+        if matches!(self.shape, GradientShape::Linear) && m[0] == 0.0 {
+            return out.fill(self.at(x as f32 + 0.5, py));
+        }
+        let (a, b) = self.range;
+        let plain = matches!(self.shape, GradientShape::Linear) && b > a && !self.reflect && !self.repeating && !self.linear;
+        for (i, p) in out.iter_mut().enumerate() {
+            let px = (x + i as i32) as f32 + 0.5;
+            if plain {
+                let t = self.inverse.apply(px, py).0;
+                let place = (t - a) / (b - a) * PARTS as f32;
+                if place >= 0.0 && place < PARTS as f32 {
+                    let k = place as usize;
+                    if let Some([p0, p1]) = &self.table[k] {
+                        *p = along(p0, p1, place - k as f32, self.straight);
+                        continue;
+                    }
+                }
+            }
+            *p = self.at(px, py);
+        }
+    }
+}
+
+/// A colour between two, from 0 to 255. `straight` ones are premultiplied.
+#[inline(always)]
+fn along(a: &[f32; 4], b: &[f32; 4], f: f32, straight: bool) -> Pixel {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: every processor of this kind has SSE2.
+    unsafe {
+        use std::arch::x86_64::*;
+        let (a, b) = (_mm_loadu_ps(a.as_ptr()), _mm_loadu_ps(b.as_ptr()));
+        let mut c = _mm_add_ps(a, _mm_mul_ps(_mm_sub_ps(b, a), _mm_set1_ps(f)));
+        if straight {
+            let alpha = _mm_shuffle_ps::<0xff>(c, c);
+            let by = _mm_div_ps(alpha, _mm_set1_ps(255.0));
+            // Not the alpha itself.
+            let last = _mm_castsi128_ps(_mm_set_epi32(-1, 0, 0, 0));
+            c = _mm_or_ps(_mm_andnot_ps(last, _mm_mul_ps(c, by)), _mm_and_ps(last, c));
+        }
+        let v = _mm_cvttps_epi32(_mm_add_ps(c, _mm_set1_ps(0.5)));
+        let v = _mm_packs_epi32(v, v);
+        _mm_cvtsi128_si32(_mm_packus_epi16(v, v)).to_ne_bytes()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let c: [f32; 4] = std::array::from_fn(|i| a[i] + (b[i] - a[i]) * f);
+        let k = if straight { c[3] / 255.0 } else { 1.0 };
+        [c[0] * k, c[1] * k, c[2] * k, c[3]].map(|v| (v + 0.5) as u8)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_of_gradients_are_like_single_pixels() {
+        let stop = |r, a, at| ColorStop { color: Color::rgba(r, 90, 255 - r, a), at: Some((0.0, at)) };
+        let stops = [stop(0, 255, 0.1), stop(200, 60, 0.4), stop(90, 255, 0.41), stop(255, 0, 1.0)];
+        for m in [Matrix([50.0, 7.0, 3.0, 40.0, 2.0, 1.0]), Matrix([0.0, 40.0, -30.0, 0.0, 4.0, 4.0])] {
+            for repeating in [false, true] {
+                let p = GradientPaint::straight(GradientShape::Linear, m.invert().unwrap(), &stops, repeating);
+                for y in -9..50 {
+                    let mut row = [[0; 4]; 80];
+                    p.row(-7, y, &mut row);
+                    for (i, r) in row.iter().enumerate() {
+                        assert_eq!(*r, p.at((i as i32 - 7) as f32 + 0.5, y as f32 + 0.5), "{i} {y}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn rows_are_like_single_pixels() {

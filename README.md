@@ -33,7 +33,7 @@ No Chromium, no WebKit, no Gecko, no V8.
 
 ## About
 
-Rustium aims to do what Chromium does, in Rust, working only from the public web standards. Everything between the bytes from the network and the pixels on the screen is written in this repository: about 249,000 lines so far.
+Rustium aims to do what Chromium does, in Rust, working only from the public web standards. Everything between the bytes from the network and the pixels on the screen is written in this repository: about 250,000 lines so far.
 
 It is a young project. It opens and runs many real websites, and it is measured against the same public test suites as every other browser. It is not a finished browser.
 
@@ -149,7 +149,7 @@ flowchart LR
 | [`js`](crates/js) | 48,500 | Lexer, parser, bytecode, interpreter, machine code compiler, garbage collector, standard library, WebAssembly |
 | [`css`](crates/css) | 30,000 | Parsing, selectors, the cascade, computed values, interpolation, typed objects |
 | [`layout`](crates/layout) | 19,400 | Boxes, formatting contexts, line breaking, fonts |
-| [`paint`](crates/paint) | 12,600 | Rasterizer, compositing, canvas 2D, SVG |
+| [`paint`](crates/paint) | 13,500 | Rasterizer, compositing, canvas 2D, SVG |
 | [`media`](crates/media) | 10,500 | Containers, codecs, cameras, microphones and other devices |
 | [`net`](crates/net) | 9,900 | HTTP/1.1 to HTTP/3, TLS, cookies, caches, WebSocket, WebTransport |
 | [`html`](crates/html) | 6,700 | Tokenizer, tree construction, XML |

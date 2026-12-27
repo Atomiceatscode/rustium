@@ -1,5 +1,7 @@
 //! A software canvas: anti-aliased path filling, clipping and compositing.
 
+use crate::blend::Operator;
+use crate::record::{Ink, Record};
 use rustium_css::Color;
 use std::sync::Arc;
 
@@ -327,7 +329,7 @@ impl Corners {
 }
 
 /// A path as closed polygons in local coordinates; curves are flattened.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Path {
     pub polygons: Vec<Vec<(f32, f32)>>,
     /// Fill with the even-odd rule instead of non-zero.
@@ -747,12 +749,23 @@ fn rasterize(path: &Path, m: &Matrix, b: &Bounds, mut emit: impl FnMut(i32, i32,
     }
 }
 
+thread_local! {
+    /// Whether this thread is one of several that draw already.
+    static BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Runs something that must not ask for more threads.
+pub(crate) fn alone(f: impl FnOnce()) {
+    let before = BUSY.replace(true);
+    f();
+    BUSY.set(before);
+}
+
 /// Does something with every row of a picture, on several threads if it is
 /// large.
 pub(crate) fn each_row<T: Send>(data: &mut [T], w: usize, f: impl Fn(usize, &mut [T]) + Sync) {
     let rows = data.len() / w.max(1);
     let many = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
-    if data.len() < 150_000 || many < 2 || rows < many {
+    if data.len() < 150_000 || many < 2 || rows < many || BUSY.get() {
         return data.chunks_exact_mut(w.max(1)).enumerate().for_each(|(i, r)| f(i, r));
     }
     let each = rows.div_ceil(many);
@@ -770,6 +783,10 @@ pub trait Paint {
     fn solid(&self) -> Option<Pixel> {
         None
     }
+    /// A copy to draw with later.
+    fn keep(&self) -> Option<Ink> {
+        None
+    }
     /// A row of pixels from the one at `x`.
     fn row(&self, x: i32, y: i32, out: &mut [Pixel]) {
         for (i, p) in out.iter_mut().enumerate() {
@@ -784,6 +801,9 @@ impl Paint for Pixel {
     }
     fn solid(&self) -> Option<Pixel> {
         Some(*self)
+    }
+    fn keep(&self) -> Option<Ink> {
+        Some(Ink::Solid(*self))
     }
 }
 
@@ -808,6 +828,26 @@ impl Clip {
 
     pub fn is_empty(&self) -> bool {
         self.bounds.is_empty()
+    }
+
+    /// Whether another one is the same after moving down by `dy`, as far as
+    /// that can be seen.
+    pub(crate) fn is(&self, old: &Clip, dy: i32, seen: &Bounds) -> bool {
+        let b = |c: &Clip, dy: i32| Bounds { y0: c.bounds.y0 + dy, y1: c.bounds.y1 + dy, ..c.bounds }.intersect(seen);
+        let (x, y) = (b(self, 0), b(old, dy));
+        let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+        let same = |(a, b): (&Shape, &Shape)| match (a, b) {
+            (Shape::Rounded(r, c), Shape::Rounded(s, d)) => {
+                let dy = dy as f32;
+                c == d && near(r.x0, s.x0) && near(r.x1, s.x1) && near(r.y0, s.y0 + dy) && near(r.y1, s.y1 + dy)
+            }
+            (Shape::Mask(m), Shape::Mask(n)) => {
+                let moved = Bounds { y0: n.bounds.y0 + dy, y1: n.bounds.y1 + dy, ..n.bounds };
+                dy == 0 && Arc::ptr_eq(m, n) || m.bounds == moved && m.data == n.data
+            }
+            _ => false,
+        };
+        (x == y || x.is_empty() && y.is_empty()) && self.shapes.len() == old.shapes.len() && self.shapes.iter().zip(&old.shapes).all(same)
     }
 
     /// Whether only the bounds matter.
@@ -950,6 +990,8 @@ pub struct Canvas {
     used: Bounds,
     /// For layers, how many pixels their memory was made for.
     whole: usize,
+    /// Steps that are only noted down for now.
+    record: Option<Box<Record>>,
 }
 
 thread_local! {
@@ -986,31 +1028,40 @@ fn blend(dst: &mut Pixel, src: Pixel, coverage: u32) {
         *dst = src;
         return;
     }
-    let div = |v: u32| (v + 128 + ((v + 128) >> 8)) >> 8;
-    let a = div(src[3] as u32 * coverage);
-    let inv = 255 - a;
-    for i in 0..4 {
-        let s = div(src[i] as u32 * coverage);
-        dst[i] = (s + div(dst[i] as u32 * inv)).min(255) as u8;
-    }
+    over(dst, scaled(src, coverage));
+}
+
+const LOW: u64 = 0x00ff_00ff_00ff_00ff;
+/// The four channels of a pixel, each in 16 bits.
+#[inline(always)]
+fn wide(p: Pixel) -> u64 {
+    let v = u32::from_le_bytes(p) as u64;
+    let v = (v | v << 16) & 0x0000_ffff_0000_ffff;
+    (v | v << 8) & LOW
+}
+#[inline(always)]
+fn narrow(v: u64) -> Pixel {
+    let v = (v | v >> 8) & 0x0000_ffff_0000_ffff;
+    ((v | v >> 16) as u32).to_le_bytes()
+}
+/// Multiplies all channels by `k` of 255.
+#[inline(always)]
+fn times(v: u64, k: u32) -> u64 {
+    let v = v * k as u64 + 0x0080_0080_0080_0080;
+    (v + (v >> 8 & LOW)) >> 8 & LOW
+}
+#[inline(always)]
+fn scaled(p: Pixel, k: u32) -> Pixel {
+    narrow(times(wide(p), k))
 }
 
 /// Draws a pixel over another.
 #[inline(always)]
 fn over(d: &mut Pixel, s: Pixel) {
-    // All four channels at once, each in 16 bits.
-    const LOW: u64 = 0x00ff_00ff_00ff_00ff;
-    let wide = |p: Pixel| {
-        let v = u32::from_le_bytes(p) as u64;
-        let v = (v | v << 16) & 0x0000_ffff_0000_ffff;
-        (v | v << 8) & LOW
-    };
-    let v = wide(*d) * (255 - s[3] as u64) + 0x0080_0080_0080_0080;
-    let v = ((v + (v >> 8 & LOW)) >> 8 & LOW) + wide(s);
+    let v = times(wide(*d), 255 - s[3] as u32) + wide(s);
+    // What went past 255 stays there.
     let more = v & 0x0100_0100_0100_0100;
-    let v = (v | (more - (more >> 8))) & LOW;
-    let v = (v | v >> 8) & 0x0000_ffff_0000_ffff;
-    *d = ((v | v >> 16) as u32).to_le_bytes();
+    *d = narrow((v | (more - (more >> 8))) & LOW);
 }
 
 /// Lets several threads use a paint at once.
@@ -1106,7 +1157,7 @@ impl Canvas {
     pub fn new(width: i32, height: i32) -> Self {
         let (width, height) = (width.max(1), height.max(1));
         let used = Bounds { x0: 0, y0: 0, x1: 0, y1: 0 };
-        Canvas { width, height, origin: (0, 0), pixels: vec![[0; 4]; (width * height) as usize], used, whole: 0 }
+        Canvas { width, height, origin: (0, 0), pixels: vec![[0; 4]; (width * height) as usize], used, whole: 0, record: None }
     }
 
     pub fn layer(b: &Bounds) -> Self {
@@ -1122,7 +1173,149 @@ impl Canvas {
         let whole = pixels.len();
         pixels.truncate(size);
         let used = Bounds { x0: b.x0, y0: b.y0, x1: b.x0, y1: b.y0 };
-        Canvas { width, height, origin: (b.x0, b.y0), pixels, used, whole }
+        Canvas { width, height, origin: (b.x0, b.y0), pixels, used, whole, record: None }
+    }
+
+    /// From now on everything drawn is only noted down.
+    pub fn record(&mut self) {
+        self.record = Some(Box::default());
+    }
+    pub fn stop_recording(&mut self) {
+        self.record = None;
+    }
+    pub(crate) fn take_record(&mut self) -> Option<Record> {
+        self.record.take().map(|r| *r)
+    }
+    /// Drops all that was drawn since the canvas had these pixels.
+    pub fn start_again(&mut self, before: Vec<Pixel>) {
+        self.pixels = before;
+        if self.record.is_some() {
+            self.record();
+        }
+    }
+    /// Draws all that was noted down so far.
+    pub fn settle(&mut self) {
+        if let Some(mut r) = self.record.take() {
+            let all = r.area().intersect(&self.bounds());
+            if self.pixels.is_empty() {
+                *self = Canvas::layer(&self.bounds());
+            }
+            if !all.is_empty() {
+                r.settle(self, &[all]);
+            }
+            self.record = Some(r);
+        }
+    }
+    /// A copy with only what has been drawn.
+    pub(crate) fn kept(&self) -> Canvas {
+        let b = self.used();
+        let (width, height) = ((b.x1 - b.x0).max(0), (b.y1 - b.y0).max(0));
+        let pixels = if b.is_empty() { Vec::new() } else { self.copy_of(&b) };
+        Canvas { width, height, origin: (b.x0, b.y0), pixels, used: b, whole: 0, record: None }
+    }
+    /// What is drawn in a part of it.
+    pub(crate) fn look(&self, b: &Bounds) -> Canvas {
+        let mut c = Canvas::layer(b);
+        match &self.record {
+            Some(r) => r.look(&mut c),
+            None => c.copy_from(self, b),
+        }
+        c
+    }
+    /// A layer of which only the steps are noted down if it is large.
+    /// `settle_down` has to come before anything looks at the pixels.
+    pub(crate) fn group(b: &Bounds) -> Canvas {
+        let (width, height) = ((b.x1 - b.x0).max(1), (b.y1 - b.y0).max(1));
+        if (width as i64) * (height as i64) < 40_000 {
+            return Canvas::layer(b);
+        }
+        let used = Bounds { x0: b.x0, y0: b.y0, x1: b.x0, y1: b.y0 };
+        Canvas { width, height, origin: (b.x0, b.y0), pixels: Vec::new(), used, whole: 0, record: Some(Box::default()) }
+    }
+    pub(crate) fn settle_down(&mut self) {
+        self.settle();
+        self.record = None;
+    }
+    /// Puts a layer on it that is not needed any more.
+    pub(crate) fn place(&mut self, mut layer: Canvas, opacity: f32, op: Operator, clip: &Clip) {
+        let bounds = self.bounds();
+        if let (Some(to), true) = (&mut self.record, layer.record.is_some()) {
+            let steps = layer.record.take().unwrap_or_default();
+            if !steps.is_mixed() {
+                return to.group(steps, opacity, op, clip, &bounds);
+            }
+            layer.record = Some(steps);
+        }
+        layer.settle_down();
+        crate::effects::place(self, &layer, opacity, op, clip);
+    }
+    pub(crate) fn copy_from(&mut self, from: &Canvas, b: &Bounds) {
+        let b = b.intersect(&self.bounds()).intersect(&from.bounds());
+        if b.is_empty() {
+            return;
+        }
+        self.mark(&b);
+        for y in b.y0..b.y1 {
+            let at = (y - from.origin.1) as usize * from.width as usize;
+            let row = &from.pixels[at + (b.x0 - from.origin.0) as usize..at + (b.x1 - from.origin.0) as usize];
+            self.span(y, b.x0, b.x1).copy_from_slice(row);
+        }
+    }
+    /// Takes over pixels of the same size and moves them down.
+    pub(crate) fn moved_from(&mut self, mut pixels: Vec<Pixel>, dy: i32) {
+        let (by, len) = (dy.unsigned_abs() as usize * self.width as usize, pixels.len());
+        if dy > 0 {
+            pixels.copy_within(..len - by, by);
+        } else {
+            pixels.copy_within(by.., 0);
+        }
+        self.pixels = pixels;
+        self.touch();
+    }
+    /// Around the pixels that are not the same in another one, which has been
+    /// moved down by `dy`. Others are transparent.
+    pub(crate) fn unlike(&self, old: &Canvas, dy: i32, seen: &Bounds) -> Option<Bounds> {
+        let was = Bounds { y0: old.used.y0 + dy, y1: old.used.y1 + dy, ..old.used };
+        let all = self.used.unite(&was).intersect(seen);
+        let mut out = Bounds { x0: 0, y0: 0, x1: 0, y1: 0 };
+        if all.is_empty() {
+            return Some(out);
+        }
+        let pixel = |c: &Canvas, x: i32, y: i32| {
+            let b = &c.used;
+            let inside = x >= b.x0 && x < b.x1 && y >= b.y0 && y < b.y1;
+            if inside { c.pixels[((y - b.y0) * c.width + x - b.x0) as usize] } else { [0; 4] }
+        };
+        let row = |c: &Canvas, y: i32| {
+            let b = &c.used;
+            let at = (y >= b.y0 && y < b.y1 && all.x0 >= b.x0 && all.x1 <= b.x1).then(|| ((y - b.y0) * c.width + all.x0 - b.x0) as usize);
+            at.map(|at| at..at + (all.x1 - all.x0) as usize)
+        };
+        for y in all.y0..all.y1 {
+            if let (Some(a), Some(b)) = (row(self, y), row(old, y - dy)) {
+                if self.pixels[a] == old.pixels[b] {
+                    continue;
+                }
+            }
+            let other = |x: &i32| pixel(self, *x, y) != pixel(old, *x, y - dy);
+            let Some(x0) = (all.x0..all.x1).find(other) else { continue };
+            let x1 = (all.x0..all.x1).rev().find(other).map_or(x0, |x| x + 1);
+            out = out.unite(&Bounds { x0, y0: y, x1, y1: y + 1 });
+        }
+        Some(out)
+    }
+    /// Notes something down, if everything is.
+    pub(crate) fn notes(&mut self) -> Option<&mut Record> {
+        self.record.as_deref_mut()
+    }
+    /// Notes down what a paint does that cannot be kept.
+    fn note_as_layer(&mut self, b: &Bounds, draw: impl FnOnce(&mut Canvas)) {
+        let mut layer = Canvas::layer(b);
+        draw(&mut layer);
+        let used = layer.used();
+        if let (Some(r), false) = (self.notes(), used.is_empty()) {
+            r.layer(&layer, 1.0, used);
+        }
     }
 
     /// Has to be called after writing to the pixels themselves.
@@ -1172,11 +1365,44 @@ impl Canvas {
         if b.is_empty() {
             return;
         }
-        rasterize(path, m, &b, |y, x, cov| self.fill_row(y, x, Some(cov), cov.len(), paint, clip));
+        if let Some(r) = self.notes() {
+            return match paint.keep() {
+                Some(ink) => r.path(path, m, ink, clip, b),
+                None => self.note_as_layer(&b, |c| c.fill_path(path, m, paint, clip)),
+            };
+        }
+        if paint.solid().is_some() || ((b.x1 - b.x0) as i64 * (b.y1 - b.y0) as i64) < 100_000 {
+            return rasterize(path, m, &b, |y, x, cov| self.fill_row(y, x, Some(cov), cov.len(), paint, clip));
+        }
+        // The colours take longer than the shape, so they are shared out.
+        let mut all: Vec<f32> = Vec::new();
+        let mut rows: Vec<Vec<(i32, std::ops::Range<usize>)>> = vec![Vec::new(); (b.y1 - b.y0) as usize];
+        rasterize(path, m, &b, |y, x, cov| {
+            rows[(y - b.y0) as usize].push((x, all.len()..all.len() + cov.len()));
+            all.extend_from_slice(cov);
+        });
+        self.mark(&b);
+        let (w, (ox, oy), paint) = (self.width as usize, self.origin, Shared(paint));
+        each_row(&mut self.pixels[(b.y0 - oy) as usize * w..(b.y1 - oy) as usize * w], w, |i, row| {
+            for (x, cov) in &rows[i] {
+                let (at, cov) = ((x - ox) as usize, &all[cov.clone()]);
+                fill_line(&mut row[at..at + cov.len()], b.y0 + i as i32, *x, Some(cov), paint.get(), clip);
+            }
+        });
     }
 
     pub fn fill_rect(&mut self, r: &Rect, m: &Matrix, paint: &dyn Paint, clip: &Clip) {
         if r.is_empty() {
+            return;
+        }
+        if self.record.is_some() {
+            let b = Bounds::around(&r.map(m)).grown(1).intersect(&clip.bounds).intersect(&self.bounds());
+            if let (Some(notes), false) = (self.notes(), b.is_empty()) {
+                match paint.keep() {
+                    Some(ink) => notes.rect(r, m, ink, clip, b),
+                    None => self.note_as_layer(&b, |c| c.fill_rect(r, m, paint, clip)),
+                }
+            }
             return;
         }
         if !m.is_axis_aligned() {
@@ -1233,13 +1459,45 @@ impl Canvas {
     pub fn fill_mask(&mut self, mask: &Mask, dx: i32, dy: i32, paint: &dyn Paint, clip: &Clip) {
         let mb = &mask.bounds;
         let at = Bounds { x0: mb.x0 + dx, y0: mb.y0 + dy, x1: mb.x1 + dx, y1: mb.y1 + dy };
+        self.fill_coverage(&mask.data, &at, paint, clip);
+    }
+
+    /// Fills as far as the pixels of an area are covered.
+    pub(crate) fn fill_coverage(&mut self, data: &[u8], at: &Bounds, paint: &dyn Paint, clip: &Clip) {
         let b = at.intersect(&clip.bounds).intersect(&self.bounds());
         if b.is_empty() {
             return;
         }
+        if let Some(r) = self.notes() {
+            return match paint.keep() {
+                Some(ink) => r.mask(data, *at, ink, clip, b),
+                None => self.note_as_layer(&b, |c| c.fill_coverage(data, at, paint, clip)),
+            };
+        }
+        let wide = (at.x1 - at.x0) as usize;
+        let line = |y: i32| data.get((y - at.y0) as usize * wide..).and_then(|d| d.get(..wide));
+        if let (Some(p), true) = (paint.solid(), clip.is_plain()) {
+            self.mark(&b);
+            let (w, (ox, oy)) = (self.width as usize, self.origin);
+            let (from, to) = ((b.x0 - ox) as usize, (b.x1 - ox) as usize);
+            each_row(&mut self.pixels[(b.y0 - oy) as usize * w..(b.y1 - oy) as usize * w], w, |i, row| {
+                let Some(m) = line(b.y0 + i as i32) else { return };
+                let mut last = (0, [0; 4]);
+                for (d, &v) in row[from..to].iter_mut().zip(&m[(b.x0 - at.x0) as usize..]) {
+                    if v != 0 {
+                        // Neighbours are often covered as much.
+                        if last.0 != v {
+                            last = (v, scaled(p, v as u32));
+                        }
+                        over(d, last.1);
+                    }
+                }
+            });
+            return;
+        }
         let mut cov = vec![0.0; (b.x1 - b.x0) as usize];
         for y in b.y0..b.y1 {
-            let Some(row) = mask.row(y - dy) else { continue };
+            let Some(row) = line(y) else { continue };
             let row = &row[(b.x0 - at.x0) as usize..];
             if row.iter().take(cov.len()).all(|&v| v == 0) {
                 continue;
@@ -1288,6 +1546,9 @@ impl Canvas {
         let alpha = (opacity.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
         if b.is_empty() || alpha == 0 {
             return;
+        }
+        if let Some(r) = self.notes() {
+            return r.layer(layer, opacity, b);
         }
         self.mark(&b);
         let (w, (ox, oy)) = (self.width as usize, self.origin);
@@ -1353,6 +1614,20 @@ mod tests {
         let clip = full.intersect(&r, &radii, &Matrix::IDENTITY);
         b.fill_rect(&Rect::new(0.0, 0.0, 100.0, 100.0), &Matrix::IDENTITY, &RED, &clip);
         assert!((total(&a) - total(&b)).abs() < 5.0, "{} vs {}", total(&a), total(&b));
+    }
+
+    #[test]
+    fn four_channels_at_once() {
+        let div = |v: u32| (v + 128 + ((v + 128) >> 8)) >> 8;
+        for i in 0..200_000u32 {
+            let n = i.wrapping_mul(2_654_435_761);
+            let (a, b, k) = (n.to_le_bytes(), n.rotate_left(13).wrapping_mul(31).to_le_bytes(), n >> 7 & 255);
+            let s = b.map(|v| div(v as u32 * k));
+            let want: Pixel = std::array::from_fn(|c| (s[c] + div(a[c] as u32 * (255 - s[3]))).min(255) as u8);
+            let mut d = a;
+            over(&mut d, scaled(b, k));
+            assert_eq!(d, want);
+        }
     }
 
     #[test]

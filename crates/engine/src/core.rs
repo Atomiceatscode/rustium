@@ -564,6 +564,8 @@ pub struct Core {
     pub(crate) cookie_news: std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>,
     /// Some canvas was drawn on since the last frame.
     pub(crate) canvas_changed: bool,
+    /// The page as it was drawn last.
+    drawn: rustium_paint::Drawn,
     pub(crate) preloads: HashMap<String, Preload>,
     /// What the last styling has looked at, if that is not everything.
     pub(crate) just_styled: Option<HashSet<NodeId>>,
@@ -826,6 +828,7 @@ impl Core {
             files: Default::default(),
             cookie_news: Default::default(),
             canvas_changed: false,
+            drawn: Default::default(),
             preloads: HashMap::new(),
             coming: VecDeque::new(),
             just_styled: None,
@@ -2505,10 +2508,26 @@ impl Core {
     }
 
     pub fn paint(&mut self, canvas: &mut Canvas) {
-        if self.layout.is_none() {
+        // Pages without anything on them and those that are held are pixels.
+        if self.layout.is_none() || self.transition.holds() {
             canvas.pixels.fill([255; 4]);
+            self.drawn.forget();
+            return self.paint_with(canvas, paint);
         }
+        // What is drawn is found out first, and then drawn where it changed.
+        canvas.record();
+        let popup = self.popup.take();
         self.paint_with(canvas, paint);
+        let k = self.viewport.scale;
+        self.drawn.finish(canvas, (self.scroll.page.1 * k).round() as i32);
+        self.popup = popup;
+        self.paint_popup(canvas);
+    }
+    fn paint_popup(&mut self, canvas: &mut Canvas) {
+        if let Some(mut p) = self.popup.take() {
+            p.paint(canvas, self.viewport.scale);
+            self.popup = Some(p);
+        }
     }
     /// What was drawn last with WebGL, even if the page counts it as gone.
     pub(crate) fn canvas_shown(&self, n: NodeId) -> Option<(Rc<rustium_paint::Bitmap>, bool)> {
@@ -2555,7 +2574,7 @@ impl Core {
                 self.res = res;
                 self.draw_wanted();
                 res = std::mem::take(&mut self.res);
-                canvas.pixels = before;
+                canvas.start_again(before);
                 if let Some(l) = &self.layout {
                     let mut scene = self.scene(l);
                     if self.selected.is_some() || !self.highlights.is_empty() || !self.pointed_at.found.is_empty() {
@@ -2584,10 +2603,7 @@ impl Core {
         for r in caret {
             canvas.fill_box(&r, self.viewport.scale, if one { rustium_paint::premultiply(self.field_caret_color()) } else { [18, 51, 90, 90] });
         }
-        if let Some(mut p) = self.popup.take() {
-            p.paint(canvas, self.viewport.scale);
-            self.popup = Some(p);
-        }
+        self.paint_popup(canvas);
     }
 
     pub(crate) fn hit(&mut self, x: f32, y: f32) -> Hit {

@@ -63,6 +63,10 @@ const NAMES: [(&str, Operator); 26] = [
 ];
 
 impl Operator {
+    /// Whether nothing changes where a layer is transparent.
+    pub(crate) fn leaves(self) -> bool {
+        matches!(self, SourceOver | Lighter | DestinationOver | DestinationOut | Xor | SourceAtop) || self as u8 >= Multiply as u8
+    }
     pub fn from_name(s: &str) -> Option<Operator> {
         NAMES.iter().find(|n| n.0 == s).map(|n| n.1)
     }
@@ -165,7 +169,7 @@ pub fn combine_exact(op: Operator, d: [f32; 4], s: [f32; 4]) -> [f32; 4] {
 /// Puts a layer onto a canvas. Operators that remove what is underneath
 /// affect everything inside the clip.
 pub fn composite(to: &mut Canvas, layer: &Canvas, op: Operator, clip: &Clip) {
-    let leaves = matches!(op, SourceOver | Lighter | DestinationOver | DestinationOut | Xor | SourceAtop);
+    let leaves = op.leaves();
     let mut area = clip.bounds.intersect(&to.bounds());
     if leaves {
         area = area.intersect(&layer.used());
@@ -175,6 +179,9 @@ pub fn composite(to: &mut Canvas, layer: &Canvas, op: Operator, clip: &Clip) {
     }
     if op == SourceOver && clip.is_plain() && area == layer.used().intersect(&to.bounds()) {
         return to.draw_layer(layer, 1.0);
+    }
+    if let Some(r) = to.notes() {
+        return r.composite(layer, op, clip, area);
     }
     to.mark(&area);
     let plain = clip.is_plain();

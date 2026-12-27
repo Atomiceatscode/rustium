@@ -268,6 +268,10 @@ fn screenshot(page: &mut Page, path: &str) -> Result<(), String> {
     if let Some(n) = std::env::var("RUSTIUM_PAINTS").ok().and_then(|n| n.parse::<u32>().ok()) {
         let mut times: Vec<f64> = (0..n.max(1))
             .map(|_| {
+                if let Some(by) = std::env::var("RUSTIUM_SCROLL").ok().and_then(|n| n.parse().ok()) {
+                    page.scroll_by(1.0, 1.0, 0.0, by);
+                    page.update();
+                }
                 let start = std::time::Instant::now();
                 page.paint(&mut Canvas::new(canvas.width, canvas.height));
                 start.elapsed().as_secs_f64() * 1000.0
