@@ -1617,7 +1617,7 @@ fn is_summary(core: &Core, n: NodeId) -> bool {
 /// Whether an element is inert, by an attribute or a modal dialog.
 pub(crate) fn is_blocked(core: &Core, n: NodeId) -> bool {
     let doc = &core.doc;
-    let modal = doc.top_layer.iter().copied().rfind(|&m| doc.element(m).is_some_and(|e| e.state.layer >= 2));
+    let modal = doc.blocker(n);
     for a in std::iter::successors(Some(n), |&n| doc.flat_parent(n)) {
         let Some(e) = doc.element(a) else { continue };
         if e.attr("inert").is_some() && e.ns == Namespace::Html {

@@ -792,6 +792,22 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
     const NATIVES: &[M] = &[
         M::Fn("intersection", 5, intersection),
         // The type of a node, of whatever document, and 0 for all else.
+        // A function that only works on objects with a prototype.
+        M::Fn("guarded", 3, |vm, _, args| {
+            let (of, f) = (arg(args, 0).as_obj(), arg(args, 1));
+            let class = of.and_then(|o| js(vm).protos.iter().position(|p| *p == o)).unwrap_or(0) as u32;
+            let Some(id) = f.as_obj().filter(|_| class != 0) else { return Ok(f) };
+            let name = vm.function_name(id);
+            let length = number(vm, args, 2)? as u32;
+            let g = vm.new_native_with(name, length, |vm, this, args| {
+                let f = vm.captured(0);
+                vm.call(f, this, args)
+            }, vec![f], false);
+            if let Kind::Native(n) = &mut vm.heap[g].kind {
+                n.guard = class;
+            }
+            Ok(Value::Obj(g))
+        }),
         M::Fn("nodeKind", 1, |vm, _, args| {
             let n = as_node(vm, arg(args, 0));
             let core = core(vm);

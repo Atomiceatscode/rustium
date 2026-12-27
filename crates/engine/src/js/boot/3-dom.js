@@ -3,18 +3,6 @@
 /** Like `extend`, but keeps what is already there. */
 function fill(cls, members) {
   const o = {};
-  const documents = cls === global.Document;
-  for (const k of Reflect.ownKeys(members)) {
-    const d = documents && Object.getOwnPropertyDescriptor(members, k);
-    // Attributes of documents work with nothing else.
-    for (const w of d && typeof k === 'string' ? ['get', 'set'] : []) {
-      const f = d[w];
-      const check = (o) => { if (N.nodeKind(o) !== 9) throw new TypeError('Illegal invocation'); };
-      const g = w === 'get' ? { f() { check(this); return f.call(this); } } : { f(v) { check(this); f.call(this, v); } };
-      if (f) d[w] = Object.defineProperty(g.f, 'name', { value: `${w} ${k}`, configurable: true });
-    }
-    if (d) Object.defineProperty(members, k, d);
-  }
   for (const k of Reflect.ownKeys(members)) if (!has(cls.prototype, k)) Object.defineProperty(o, k, Object.getOwnPropertyDescriptor(members, k));
   return extend(cls.prototype, o);
 }

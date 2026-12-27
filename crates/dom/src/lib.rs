@@ -1024,6 +1024,21 @@ impl Document {
         }
         id
     }
+    /// The dialog or full screen element that keeps all else in the page of
+    /// a node from being used. Pages in frames have their own.
+    pub fn blocker(&self, n: NodeId) -> Option<NodeId> {
+        let page = |mut n: NodeId| loop {
+            n = self.root(n);
+            match self.shadow(n) {
+                Some(s) => n = s.host,
+                None => break n,
+            }
+        };
+        let mut all = self.top_layer.iter().copied().filter(|&m| self.element(m).is_some_and(|e| e.state.layer >= 2)).peekable();
+        all.peek()?;
+        let here = page(n);
+        all.filter(|&m| page(m) == here).last()
+    }
     pub fn shadow(&self, id: NodeId) -> Option<&Shadow> {
         match &self.node(id).data {
             NodeData::Shadow(s) => Some(s),

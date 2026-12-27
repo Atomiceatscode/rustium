@@ -1890,6 +1890,20 @@ function windowOnly(t) {
   throw new TypeError('Illegal invocation');
 }
 const scrolling = (how) => function (...a) { try { windowOnly(this ?? win); } catch (e) { return Promise.reject(e); } return how(...a); };
+/** The same for the members of windows, apart from those that promise something. */
+const onWindows = (members) => {
+  for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(members))) {
+    if (k.startsWith('scroll')) continue;
+    for (const w of ['get', 'set', 'value']) {
+      const f = d[w];
+      if (typeof f !== 'function') continue;
+      d[w] = { f(...a) { if (this !== win && this !== undefined) windowOnly(this); return Reflect.apply(f, this, a); } }.f;
+      Object.defineProperties(d[w], { name: { value: w === 'value' ? k : `${w} ${k}`, configurable: true }, length: { value: w === 'get' ? 0 : w === 'set' ? 1 : f.length, configurable: true } });
+    }
+    Object.defineProperty(members, k, d);
+  }
+  return members;
+};
 /** Attributes that pages may replace by assigning to them. */
 function replaceable(name, get) {
   const own = get;
@@ -1915,7 +1929,8 @@ const external = Object.freeze({ AddSearchProvider() {}, IsSearchProviderInstall
 const fixed = (name, get, set) => Object.defineProperty(global, name, { get, set, enumerable: true, configurable: false });
 {
   const { get: window } = Object.getOwnPropertyDescriptor({ get window() { return win; } }, 'window');
-  const d = Object.getOwnPropertyDescriptors({ get document() { return document; }, get top() { return N.window('top'); }, get location() { return location; }, set location(v) { location.href = v; } });
+  const d = Object.getOwnPropertyDescriptors({ get document() { return document; } });
+  Object.assign(d, Object.getOwnPropertyDescriptors(onWindows({ get top() { return N.window('top'); }, get location() { return location; }, set location(v) { location.href = v; } })));
   fixed('window', window);
   for (const [k, { get, set }] of Object.entries(d)) fixed(k, get, set);
 }
@@ -1940,7 +1955,7 @@ const mayAsk = () => {
   asked = asked.filter((t) => time - t < 10000);
   return asked.push(time) <= 20;
 };
-extend(global, {
+extend(global, onWindows({
   get name() { return N.windowName(); }, set name(v) { N.windowName(v); },
   get status() { return status; }, set status(v) { status = `${v}`; },
   get opener() { return N.window.call(this ?? win, 'opener'); },
@@ -1987,7 +2002,7 @@ extend(global, {
     windowOnly(this ?? win);
     return N.findText(`${string}`, !!caseSensitive, !!backwards, !!wrap, !!wholeWord);
   },
-});
+}));
 // This runs in the window that sends a message, and the next one in the other.
 register('packMessage', (message, target = '/', transfer) => {
   if (target !== null && typeof target === 'object') ({ targetOrigin: target = '/', transfer } = target);

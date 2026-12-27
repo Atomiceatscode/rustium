@@ -967,12 +967,17 @@ pub(super) fn attribute_handler(vm: &mut Vm, n: NodeId, name: &str) {
     put_handler(vm, t, kind, code);
 }
 
+/// Attributes that do nothing on objects without them, instead of throwing.
+fn is_lenient(kind: &Str) -> bool {
+    kind.is("mouseenter") || kind.is("mouseleave") || kind.is("readystatechange")
+}
+
 fn get_handler(vm: &mut Vm, this: Value, _: &[Value]) -> Res {
     let kind = vm.captured(0);
     let kind = vm.text(kind);
     let t = match target_of(vm, this) {
         // Pages used to look at these on prototypes.
-        Err(_) if kind.is("mouseenter") || kind.is("mouseleave") => return Ok(Value::Undefined),
+        Err(_) if is_lenient(&kind) => return Ok(Value::Undefined),
         t => t?,
     };
     let t = handler_target(vm, t, &kind);
@@ -982,9 +987,12 @@ fn get_handler(vm: &mut Vm, this: Value, _: &[Value]) -> Res {
     })
 }
 fn set_handler(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
-    let t = target_of(vm, this)?;
     let kind = vm.captured(0);
     let kind = vm.text(kind);
+    let t = match target_of(vm, this) {
+        Err(_) if is_lenient(&kind) => return Ok(Value::Undefined),
+        t => t?,
+    };
     let t = handler_target(vm, t, &kind);
     let v = arg(args, 0);
     let h = v.as_obj().map(|_| Handler::Function(v));

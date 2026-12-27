@@ -42,6 +42,8 @@ function expose(name, cls, { hidden = false, alias = [] } = {}) {
   return cls;
 }
 /** Adds members to a prototype or namespace that exists. */
+/** Members that say in a promise what is wrong. */
+const PROMISING = new Set(['play', 'setSinkId', 'setMediaKeys', 'requestPictureInPicture', 'exitPictureInPicture', 'requestFullscreen', 'exitFullscreen', 'exitPointerLock', 'requestPointerLock', 'hasStorageAccess', 'requestStorageAccess', 'hasUnpartitionedCookieAccess', 'decode', 'hasPrivateToken', 'hasRedemptionRecord', 'requestStorageAccessFor', 'browsingTopics']);
 function extend(target, members) {
   for (const k of Reflect.ownKeys(members)) {
     const d = Object.getOwnPropertyDescriptor(members, k);
@@ -49,6 +51,8 @@ function extend(target, members) {
     // Accessors that were made for a computed name do not know it yet.
     for (const w of ['get', 'set']) if ((d[w]?.name === w || d[w]?.name === '') && typeof k === 'string') Object.defineProperty(d[w], 'name', { value: `${w} ${k}`, configurable: true });
     d.configurable = true;
+    // Members of nodes and the like work with nothing else.
+    for (const w of ['get', 'set', 'value']) if (typeof d[w] === 'function' && !PROMISING.has(k)) d[w] = N.guarded(target, d[w], d[w].length);
     Object.defineProperty(target, k, d);
   }
   return target;

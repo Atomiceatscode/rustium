@@ -1160,10 +1160,10 @@ impl Stylist {
             }
             if !doc.top_layer.is_empty() {
                 // A modal dialog keeps everything else from being used.
-                let modal = doc.top_layer.iter().rfind(|&&m| doc.element(m).is_some_and(|e| e.state.layer >= 2));
                 let layer = doc.element(n).map_or(0, |e| e.state.layer);
-                if modal.is_some() && (parent.is_none() || layer >= 2) {
-                    Rc::make_mut(&mut style).set_inert(modal != Some(&n) || doc.attr(n, "inert").is_some());
+                let modal = if parent.is_none() || layer >= 2 { doc.blocker(n) } else { None };
+                if modal.is_some() {
+                    Rc::make_mut(&mut style).set_inert(modal != Some(n) || doc.attr(n, "inert").is_some());
                 }
                 if layer != 0 {
                     Rc::make_mut(&mut style).set_raw("overlay", Some([Token::Ident("auto".into())].into()));

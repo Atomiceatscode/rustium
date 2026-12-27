@@ -157,7 +157,7 @@ flowchart LR
 | [`rtc`](crates/rtc) | 4,100 | WebRTC: ICE, DTLS, SCTP, RTP and congestion control |
 | [`browser`](crates/browser) | 3,500 | The window, tabs, headless mode |
 | [`audio`](crates/audio) | 2,300 | The nodes of Web Audio |
-| [`dom`](crates/dom) | 1,800 | The node tree |
+| [`dom`](crates/dom) | 1,900 | The node tree |
 | [`gpu`](crates/gpu) | 1,700 | WebGPU, on top of wgpu |
 | [`gate`](crates/gate) | 1,300 | Messages between the browser and its sandboxed page processes |
 | [`url`](crates/url) | 1,100 | The URL standard |
