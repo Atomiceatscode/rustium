@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+exclude = ["third_party"]
 
 [workspace.package]
 version = "0.1.0"
@@ -26,6 +27,10 @@ rustium-gpu = { path = "crates/gpu" }
 rustium-gate = { path = "crates/gate" }
 rustium-engine = { path = "crates/engine" }
 serde_json = "1"
+
+# The shader compiler, with what WGSL asks for that it lacked.
+[patch.crates-io]
+naga = { path = "third_party/naga" }
 
 # Dependencies are always optimised so debug builds stay usable.
 [profile.dev.package."*"]
