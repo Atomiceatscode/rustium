@@ -13,7 +13,7 @@ No Chromium, no WebKit, no Gecko, no V8.
 <img alt="Written in Rust" src="https://img.shields.io/badge/rust-stable-d9480f?logo=rust">
 <img alt="Platform: Windows" src="https://img.shields.io/badge/platform-windows-59636e">
 <a href="docs/CONFORMANCE.md"><img alt="test262 language tests: 99.5%" src="https://img.shields.io/badge/test262_language-99.5%25-2f9e44"></a>
-<a href="docs/CONFORMANCE.md"><img alt="DOM tests: 92.7%" src="https://img.shields.io/badge/WPT_dom-92.7%25-2f9e44"></a>
+<a href="docs/CONFORMANCE.md"><img alt="DOM tests: 93.7%" src="https://img.shields.io/badge/WPT_dom-93.7%25-2f9e44"></a>
 <a href="LICENSE"><img alt="Licence: BSD-3-Clause" src="https://img.shields.io/badge/licence-BSD--3--Clause-1f6feb"></a>
 
 [Quick start](#quick-start) ·
