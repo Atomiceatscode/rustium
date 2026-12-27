@@ -436,7 +436,7 @@ impl Core {
         let mut canvas = Canvas::new((size.0 * k).round().max(1.0) as i32, (size.1 * k).round().max(1.0) as i32);
         if self.transition.solid { self.paint(&mut canvas) } else { self.paint_over(&mut canvas) }
         let (w, h) = (canvas.width as u32, canvas.height as u32);
-        self.transition.hold = Some(Rc::new(Bitmap { width: w, height: h, size, pixels: canvas.pixels, vector: None, turned: 0, exact: None, wide: None }));
+        self.transition.hold = Some(Rc::new(Bitmap { width: w, height: h, size, pixels: std::mem::take(&mut canvas.pixels), vector: None, turned: 0, exact: None, wide: None }));
         Ok(())
     }
     /// Whether pictures of the page would take too much memory.

@@ -300,7 +300,7 @@ fn draw_vector(v: &Vector, size: (f32, f32), dark: bool, pixels: &dyn Fn(f32, f3
     } else {
         run(None);
     }
-    Some((Bitmap { width: pw as u32, height: ph as u32, size: (w, h), pixels: canvas.pixels, vector: None, turned: 0, exact: None, wide: None }, part))
+    Some((Bitmap { width: pw as u32, height: ph as u32, size: (w, h), pixels: std::mem::take(&mut canvas.pixels), vector: None, turned: 0, exact: None, wide: None }, part))
 }
 
 fn keyword<'a>(s: &'a ComputedStyle, name: &str) -> &'a str {

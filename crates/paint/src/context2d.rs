@@ -523,6 +523,7 @@ impl Context2d {
         composite(&mut self.canvas, &hole, Operator::DestinationOut, &self.state.clip);
         if self.opaque {
             self.canvas.pixels.iter_mut().for_each(|p| p[3] = 255);
+            self.canvas.touch();
         }
     }
 

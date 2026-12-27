@@ -60,6 +60,7 @@ impl Picture {
         for (d, s) in c.pixels.iter_mut().zip(&self.pixels) {
             *d = s.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
         }
+        c.touch();
     }
     fn converted(mut self, linear: bool) -> Picture {
         if self.linear != linear {

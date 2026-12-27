@@ -264,6 +264,18 @@ fn screenshot(page: &mut Page, path: &str) -> Result<(), String> {
     let v = page.viewport();
     let (w, h) = ((v.width * v.scale).round() as i32, (v.height * v.scale).round() as i32);
     let mut canvas = Canvas::new(w, h);
+    // For finding out how long drawing takes.
+    if let Some(n) = std::env::var("RUSTIUM_PAINTS").ok().and_then(|n| n.parse::<u32>().ok()) {
+        let mut times: Vec<f64> = (0..n.max(1))
+            .map(|_| {
+                let start = std::time::Instant::now();
+                page.paint(&mut Canvas::new(canvas.width, canvas.height));
+                start.elapsed().as_secs_f64() * 1000.0
+            })
+            .collect();
+        times.sort_by(f64::total_cmp);
+        eprintln!("drawing takes {:.1} ms, {:.1} at best", times[times.len() / 2], times[0]);
+    }
     page.paint(&mut canvas);
     let bytes: Vec<u8> = canvas.pixels.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect();
     let mut png = std::io::Cursor::new(Vec::new());

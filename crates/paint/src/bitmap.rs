@@ -282,6 +282,29 @@ impl Paint for ImagePaint {
         }
         out
     }
+    fn row(&self, x: i32, y: i32, out: &mut [Pixel]) {
+        let (m, b) = (self.inverse.0, &*self.bitmap);
+        let (w, h) = (b.width as usize, b.height as usize);
+        let first = self.inverse.apply(x as f32 + 0.5, y as f32 + 0.5);
+        let last = self.inverse.apply((x + out.len() as i32 - 1) as f32 + 0.5, y as f32 + 0.5);
+        let inside = |v: f32| (0.0..1.0).contains(&v);
+        let straight = m[1] == 0.0 && m[2] == 0.0 && inside(first.0) && inside(last.0) && inside(first.1);
+        // Pixels that fall on pixels are only copied.
+        let shift = if self.smooth { 0.5 } else { 0.0 };
+        let (tx, ty, end) = (first.0 * w as f32 - shift, first.1 * h as f32 - shift, last.0 * w as f32 - shift);
+        let near = |v: f32| (v - v.round()).abs() < 0.002;
+        let fits = (end - tx - (out.len() - 1) as f32).abs() < 0.002;
+        if straight && fits && (!self.smooth || near(tx) && near(ty) && near(end)) {
+            let whole = |v: f32| if self.smooth { v.round() } else { v.floor() } as usize;
+            let at = whole(ty).min(h - 1) * w + whole(tx);
+            if whole(tx) + out.len() <= w {
+                return out.copy_from_slice(&b.pixels[at..at + out.len()]);
+            }
+        }
+        for (i, p) in out.iter_mut().enumerate() {
+            *p = self.at((x + i as i32) as f32 + 0.5, y as f32 + 0.5);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

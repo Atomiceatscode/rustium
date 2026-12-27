@@ -226,6 +226,7 @@ pub fn warp(to: &mut Canvas, layer: &Canvas, p: &Projection, clip: &Clip) {
             });
         }
     }
+    out.touch();
     crate::effects::place(to, &out, 1.0, crate::Operator::SourceOver, clip);
 }
 

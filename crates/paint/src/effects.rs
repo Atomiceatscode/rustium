@@ -21,6 +21,10 @@ pub fn place(to: &mut Canvas, layer: &Canvas, opacity: f32, op: Operator, clip: 
         return to.draw_layer(layer, opacity);
     }
     if op == Operator::SourceOver {
+        let b = b.intersect(&layer.used());
+        if b.is_empty() {
+            return;
+        }
         let paint = Texels(layer, opacity);
         let r = Rect { x0: b.x0 as f32, y0: b.y0 as f32, x1: b.x1 as f32, y1: b.y1 as f32 };
         to.fill_rect(&r, &Matrix::IDENTITY, &paint, clip);
@@ -33,6 +37,7 @@ pub fn place(to: &mut Canvas, layer: &Canvas, opacity: f32, op: Operator, clip: 
     for (d, s) in faded.pixels.iter_mut().zip(&layer.pixels) {
         *d = s.map(|v| (v as f32 * opacity + 0.5) as u8);
     }
+    faded.touch();
     composite(to, &faded, op, clip);
 }
 
@@ -44,6 +49,13 @@ impl crate::canvas::Paint for Texels<'_> {
         let (c, b) = (self.0, self.0.bounds());
         let p = c.pixels[((y as i32 - b.y0) * c.width + x as i32 - b.x0) as usize];
         if self.1 >= 1.0 { p } else { p.map(|v| (v as f32 * self.1 + 0.5) as u8) }
+    }
+    fn row(&self, x: i32, y: i32, out: &mut [Pixel]) {
+        let (c, b) = (self.0, self.0.bounds());
+        let from = &c.pixels[((y - b.y0) * c.width + x - b.x0) as usize..];
+        for (o, p) in out.iter_mut().zip(from) {
+            *o = if self.1 >= 1.0 { *p } else { p.map(|v| (v as f32 * self.1 + 0.5) as u8) };
+        }
     }
 }
 
@@ -71,9 +83,9 @@ pub fn filter(layer: &mut Canvas, filters: &[Filter], scale: f32, current: Color
                 let (dx, dy) = ((x * scale).round() as i32, (y * scale).round() as i32);
                 out.fill_mask(&mask, dx, dy, &premultiply(color.unwrap_or(current)), &Clip::new(b));
                 place(&mut out, layer, 1.0, Operator::SourceOver, &Clip::new(b));
-                layer.pixels = out.pixels;
+                std::mem::swap(layer, &mut out);
             }
-            Filter::Opacity(a) => layer.pixels.iter_mut().for_each(|p| *p = p.map(|v| (v as f32 * a + 0.5) as u8)),
+            Filter::Opacity(a) => layer.used_rows().flatten().for_each(|p| *p = p.map(|v| (v as f32 * a + 0.5) as u8)),
             Filter::Url(_) => {}
             _ => recolor(layer, &matrix(f)),
         }
@@ -116,7 +128,7 @@ pub(crate) fn matrix(f: &Filter) -> ColorMatrix {
 fn recolor(layer: &mut Canvas, m: &ColorMatrix) {
     // Runs of one colour are common.
     let mut last = ([0u8; 4], [0u8; 4]);
-    for p in &mut layer.pixels {
+    for p in layer.used_rows().flatten() {
         if p[3] == 0 {
             continue;
         }
@@ -142,29 +154,37 @@ pub fn blur(layer: &mut Canvas, sigma: f32) {
     if r == 0 {
         return;
     }
-    let (w, h) = (layer.width as usize, layer.height as usize);
-    let mut line = Vec::new();
-    let pass = |data: &mut [Pixel], w: usize, line: &mut Vec<Pixel>| {
-        for row in data.chunks_exact_mut(w) {
+    // Only what is there can spread, and only so far.
+    let used = layer.used();
+    if used.is_empty() {
+        return;
+    }
+    let part = used.grown(3 * r as i32).intersect(&layer.bounds());
+    let (w, h) = ((part.x1 - part.x0) as usize, (part.y1 - part.y0) as usize);
+    let mut data = layer.copy_of(&part);
+    let pass = |data: &mut [Pixel], w: usize| {
+        crate::canvas::each_row(data, w, |_, row| {
             if row.iter().any(|p| p[3] != 0) {
+                let mut line = Vec::with_capacity(row.len());
                 for _ in 0..3 {
-                    box_blur(row, r, line);
-                    row.copy_from_slice(line);
+                    box_blur(row, r, &mut line);
+                    row.copy_from_slice(&line);
                 }
             }
-        }
+        });
     };
-    pass(&mut layer.pixels, w, &mut line);
+    pass(&mut data, w);
     let mut t = vec![[0u8; 4]; w * h];
-    for y in 0..h {
-        for x in 0..w {
-            t[x * h + y] = layer.pixels[y * w + x];
+    crate::canvas::each_row(&mut t, h, |x, column| {
+        for (y, p) in column.iter_mut().enumerate() {
+            *p = data[y * w + x];
         }
-    }
-    pass(&mut t, h, &mut line);
-    for y in 0..h {
-        for x in 0..w {
-            layer.pixels[y * w + x] = t[x * h + y];
+    });
+    pass(&mut t, h);
+    layer.mark(&part);
+    for (y, row) in layer.used_rows().enumerate() {
+        for (x, p) in row.iter_mut().enumerate() {
+            *p = t[x * h + y];
         }
     }
 }
@@ -209,12 +229,13 @@ pub fn backdrop(from: &Canvas, area: &Bounds, pad: i32) -> Option<Canvas> {
                 from.pixels[((sy - all.y0) * from.width + sx - all.x0) as usize];
         }
     }
+    wide.touch();
     Some(wide)
 }
 
 /// Turns luminance into coverage, for masks.
 pub fn luminance(layer: &mut Canvas) {
-    for p in &mut layer.pixels {
+    for p in layer.used_rows().flatten() {
         let l = 0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32;
         *p = [0, 0, 0, (l + 0.5) as u8];
     }
@@ -480,6 +501,7 @@ mod tests {
     fn one(f: Filter, p: Pixel) -> Pixel {
         let mut c = Canvas::new(1, 1);
         c.pixels[0] = p;
+        c.touch();
         filter(&mut c, &[f], 1.0, Color::BLACK);
         c.pixels[0]
     }
@@ -499,6 +521,7 @@ mod tests {
     fn blurring_keeps_the_amount() {
         let mut c = Canvas::new(61, 61);
         c.pixels[30 * 61 + 30] = [255; 4];
+        c.touch();
         for y in 25..36 {
             for x in 25..36 {
                 c.pixels[y * 61 + x] = [200, 100, 0, 200];

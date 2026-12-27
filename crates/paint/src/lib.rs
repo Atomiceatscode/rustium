@@ -1470,6 +1470,7 @@ impl<'a> Painter<'a> {
         if filters.iter().any(|f| matches!(f, Filter::Url(_))) {
             let area = layer.bounds();
             self.outside(&area, |o| o.filter(layer, filters, r, m, s));
+            layer.touch();
         } else {
             effects::filter(layer, filters, m.mean_scale(), s.text.color);
         }

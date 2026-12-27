@@ -165,21 +165,41 @@ pub fn combine_exact(op: Operator, d: [f32; 4], s: [f32; 4]) -> [f32; 4] {
 /// Puts a layer onto a canvas. Operators that remove what is underneath
 /// affect everything inside the clip.
 pub fn composite(to: &mut Canvas, layer: &Canvas, op: Operator, clip: &Clip) {
-    let area = clip.bounds.intersect(&to.bounds());
+    let leaves = matches!(op, SourceOver | Lighter | DestinationOver | DestinationOut | Xor | SourceAtop);
+    let mut area = clip.bounds.intersect(&to.bounds());
+    if leaves {
+        area = area.intersect(&layer.used());
+    }
+    if area.is_empty() {
+        return;
+    }
+    if op == SourceOver && clip.is_plain() && area == layer.used().intersect(&to.bounds()) {
+        return to.draw_layer(layer, 1.0);
+    }
+    to.mark(&area);
+    let plain = clip.is_plain();
     let (from, base) = (layer.bounds(), to.bounds());
-    for y in area.y0..area.y1 {
+    let w = to.width as usize;
+    let rows = (area.y0 - base.y0) as usize * w..(area.y1 - base.y0) as usize * w;
+    crate::canvas::each_row(&mut to.pixels[rows], w, |i, row| {
+        let y = area.y0 + i as i32;
+        // Neighbours are often the same.
+        let mut last = ([0; 4], [0; 4], combine(op, [0; 4], [0; 4]));
         for x in area.x0..area.x1 {
-            let c = clip.coverage(x, y);
+            let c = if plain { 1.0 } else { clip.coverage(x, y) };
             if c <= 0.0 {
                 continue;
             }
             let inside = x >= from.x0 && x < from.x1 && y >= from.y0 && y < from.y1;
             let s = if inside { layer.pixels[((y - from.y0) * layer.width + x - from.x0) as usize] } else { [0; 4] };
-            let d = &mut to.pixels[((y - base.y0) * to.width + x - base.x0) as usize];
-            if s[3] == 0 && matches!(op, SourceOver | Lighter | DestinationOver | DestinationOut | Xor | SourceAtop) {
+            let d = &mut row[(x - base.x0) as usize];
+            if s[3] == 0 && leaves {
                 continue;
             }
-            let r = combine(op, *d, s);
+            if (last.0, last.1) != (*d, s) {
+                last = (*d, s, combine(op, *d, s));
+            }
+            let r = last.2;
             *d = if c >= 1.0 {
                 r
             } else {
@@ -190,7 +210,7 @@ pub fn composite(to: &mut Canvas, layer: &Canvas, op: Operator, clip: &Clip) {
                 o
             };
         }
-    }
+    });
 }
 
 #[cfg(test)]

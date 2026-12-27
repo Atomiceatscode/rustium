@@ -1,7 +1,7 @@
 //! A software canvas: anti-aliased path filling, clipping and compositing.
 
 use rustium_css::Color;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Premultiplied RGBA.
 pub type Pixel = [u8; 4];
@@ -118,6 +118,19 @@ pub struct Bounds {
 impl Bounds {
     pub fn is_empty(&self) -> bool {
         self.x1 <= self.x0 || self.y1 <= self.y0
+    }
+    /// The smallest bounds around both.
+    pub(crate) fn unite(&self, o: &Bounds) -> Bounds {
+        if self.is_empty() {
+            return *o;
+        }
+        if o.is_empty() {
+            return *self;
+        }
+        Bounds { x0: self.x0.min(o.x0), y0: self.y0.min(o.y0), x1: self.x1.max(o.x1), y1: self.y1.max(o.y1) }
+    }
+    pub(crate) fn grown(&self, by: i32) -> Bounds {
+        Bounds { x0: self.x0 - by, y0: self.y0 - by, x1: self.x1 + by, y1: self.y1 + by }
     }
     pub fn intersect(&self, o: &Bounds) -> Bounds {
         Bounds { x0: self.x0.max(o.x0), y0: self.y0.max(o.y0), x1: self.x1.min(o.x1), y1: self.y1.min(o.y1) }
@@ -641,6 +654,8 @@ fn rasterize(path: &Path, m: &Matrix, b: &Bounds, mut emit: impl FnMut(i32, i32,
     let mut acc = vec![0.0f32; w + 2];
     let mut cov = vec![0.0f32; w];
     let maxx = w as f32;
+    // The pixels that edges go through in a row.
+    let mut touched: Vec<(usize, usize)> = Vec::new();
     for y in 0..h {
         let (top, bottom) = (y as f32, (y + 1) as f32);
         while next < edges.len() && edges[next].y0 < bottom {
@@ -654,7 +669,7 @@ fn rasterize(path: &Path, m: &Matrix, b: &Bounds, mut emit: impl FnMut(i32, i32,
             }
             continue;
         }
-        let (mut lo, mut hi) = (w, 0);
+        touched.clear();
         for &e in &active {
             let e = &edges[e];
             let slope = (e.x1 - e.x0) / (e.y1 - e.y0);
@@ -666,8 +681,7 @@ fn rasterize(path: &Path, m: &Matrix, b: &Bounds, mut emit: impl FnMut(i32, i32,
             let first = x0.floor();
             let i = first as usize;
             let last = x1.ceil() as usize;
-            lo = lo.min(i);
-            hi = hi.max(last + 1);
+            touched.push((i, (last + 1).max(i + 2)));
             if last <= i + 1 {
                 // Within one pixel column.
                 let mid = 0.5 * (x0 + x1) - first;
@@ -694,24 +708,60 @@ fn rasterize(path: &Path, m: &Matrix, b: &Bounds, mut emit: impl FnMut(i32, i32,
                 acc[last] += d * am;
             }
         }
-        let hi = hi.min(w);
-        if lo < hi {
-            let mut sum = 0.0;
-            for i in lo..hi {
-                sum += acc[i];
-                let mut c = sum.abs();
-                if path.even_odd {
-                    c %= 2.0;
-                    c = c.min(2.0 - c);
-                }
-                cov[i] = if c > 0.998 { 1.0 } else if c < 0.002 { 0.0 } else { c };
+        let covered = |sum: f32| {
+            let mut c = sum.abs();
+            if path.even_odd {
+                c %= 2.0;
+                c = c.min(2.0 - c);
             }
-            emit(b.y0 + y, b.x0 + lo as i32, &cov[lo..hi]);
+            if c > 0.998 { 1.0 } else if c < 0.002 { 0.0 } else { c }
+        };
+        // Between edges that are far apart nothing changes.
+        touched.sort_unstable();
+        let mut sum = 0.0;
+        let mut at = 0;
+        while at < touched.len() {
+            let (lo, mut hi) = touched[at];
+            at += 1;
+            while at < touched.len() && touched[at].0 <= hi + 16 {
+                hi = hi.max(touched[at].1);
+                at += 1;
+            }
+            let end = hi.min(w);
+            if lo < end {
+                for i in lo..end {
+                    sum += acc[i];
+                    cov[i] = covered(sum);
+                }
+                emit(b.y0 + y, b.x0 + lo as i32, &cov[lo..end]);
+            }
+            let next = touched.get(at).map_or(end, |t| t.0.min(w));
+            let c = covered(sum);
+            if end < next && c > 0.0 {
+                cov[end..next].fill(c);
+                emit(b.y0 + y, b.x0 + end as i32, &cov[end..next]);
+            }
+            acc[lo.min(w + 2)..hi.min(w + 2)].fill(0.0);
         }
-        let end = (hi + 2).min(w + 2);
-        acc[lo.min(end)..end].fill(0.0);
         acc[w..].fill(0.0);
     }
+}
+
+/// Does something with every row of a picture, on several threads if it is
+/// large.
+pub(crate) fn each_row<T: Send>(data: &mut [T], w: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    let rows = data.len() / w.max(1);
+    let many = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    if data.len() < 150_000 || many < 2 || rows < many {
+        return data.chunks_exact_mut(w.max(1)).enumerate().for_each(|(i, r)| f(i, r));
+    }
+    let each = rows.div_ceil(many);
+    std::thread::scope(|s| {
+        for (k, part) in data.chunks_mut(each * w).enumerate() {
+            let f = &f;
+            s.spawn(move || part.chunks_exact_mut(w).enumerate().for_each(|(i, r)| f(k * each + i, r)));
+        }
+    });
 }
 
 /// What a shape is filled with, sampled at device pixel centres.
@@ -719,6 +769,12 @@ pub trait Paint {
     fn at(&self, x: f32, y: f32) -> Pixel;
     fn solid(&self) -> Option<Pixel> {
         None
+    }
+    /// A row of pixels from the one at `x`.
+    fn row(&self, x: i32, y: i32, out: &mut [Pixel]) {
+        for (i, p) in out.iter_mut().enumerate() {
+            *p = self.at((x + i as i32) as f32 + 0.5, y as f32 + 0.5);
+        }
     }
 }
 
@@ -735,7 +791,7 @@ impl Paint for Pixel {
 enum Shape {
     /// An axis-aligned rounded rectangle, evaluated analytically.
     Rounded(Rect, [(f32, f32); 4]),
-    Mask(Rc<Mask>),
+    Mask(Arc<Mask>),
 }
 
 /// The intersection of a pixel rectangle and any number of shapes.
@@ -771,7 +827,7 @@ impl Clip {
         if !m.is_axis_aligned() {
             let mask = Mask::from_path(&Path::rounded(r, radii), m, &self.bounds);
             c.bounds = c.bounds.intersect(&mask.bounds);
-            c.shapes.push(Shape::Mask(Rc::new(mask)));
+            c.shapes.push(Shape::Mask(Arc::new(mask)));
             return c;
         }
         // Rectangular clips snap to whole pixels.
@@ -788,14 +844,14 @@ impl Clip {
         let mask = Mask::from_path(p, m, &self.bounds);
         let mut c = self.clone();
         c.bounds = c.bounds.intersect(&mask.bounds);
-        c.shapes.push(Shape::Mask(Rc::new(mask)));
+        c.shapes.push(Shape::Mask(Arc::new(mask)));
         c
     }
 
     pub fn intersect_mask(&self, mask: Mask) -> Clip {
         let mut c = self.clone();
         c.bounds = c.bounds.intersect(&mask.bounds);
-        c.shapes.push(Shape::Mask(Rc::new(mask)));
+        c.shapes.push(Shape::Mask(Arc::new(mask)));
         c
     }
 
@@ -822,24 +878,42 @@ impl Clip {
         c
     }
 
-    /// Whether every pixel of a row span is fully inside.
-    fn row_is_open(&self, y: i32, x0: i32, x1: i32) -> bool {
-        self.shapes.iter().all(|s| match s {
-            Shape::Rounded(r, radii) => {
-                let yc = y as f32 + 0.5;
-                let clear = |x: i32| {
-                    let x = x as f32 + 0.5;
-                    !radii.iter().enumerate().any(|(i, &(rx, ry))| {
-                        let left = i == 0 || i == 3;
-                        let top = i < 2;
-                        (if left { x < r.x0 + rx } else { x > r.x1 - rx })
-                            && (if top { yc < r.y0 + ry } else { yc > r.y1 - ry })
-                    })
-                };
-                clear(x0) && clear(x1 - 1)
+    /// A part of a row span in which every pixel is fully inside. It can be
+    /// empty even if there are some.
+    fn open_span(&self, y: i32, x0: i32, x1: i32) -> (i32, i32) {
+        let (mut a, mut b) = (x0, x1);
+        for s in &self.shapes {
+            match s {
+                Shape::Rounded(r, radii) => {
+                    let yc = y as f32 + 0.5;
+                    for (i, &(rx, ry)) in radii.iter().enumerate() {
+                        let (left, top) = (i == 0 || i == 3, i < 2);
+                        if rx <= 0.0 || ry <= 0.0 || !(if top { yc < r.y0 + ry } else { yc > r.y1 - ry }) {
+                            continue;
+                        }
+                        if left {
+                            a = a.max((r.x0 + rx - 0.5).ceil() as i32);
+                        } else {
+                            b = b.min((r.x1 - rx - 0.5).floor() as i32 + 1);
+                        }
+                    }
+                }
+                Shape::Mask(m) => {
+                    (a, b) = (a.max(m.bounds.x0), b.min(m.bounds.x1));
+                    let Some(row) = m.row(y).filter(|_| a < b) else { return (x0, x0) };
+                    let row = &row[(a - m.bounds.x0) as usize..(b - m.bounds.x0) as usize];
+                    // From the middle, which is the likeliest to be inside.
+                    let mid = row.len() / 2;
+                    let from = row[..mid].iter().rposition(|&v| v != 255).map_or(0, |i| i + 1);
+                    let to = row[mid..].iter().position(|&v| v != 255).map_or(row.len(), |i| i + mid);
+                    (a, b) = (a + from as i32, a + to as i32);
+                }
             }
-            Shape::Mask(_) => false,
-        })
+            if a >= b {
+                return (x0, x0);
+            }
+        }
+        (a, b)
     }
 }
 
@@ -872,6 +946,38 @@ pub struct Canvas {
     /// Device position of the top-left pixel; non-zero for layers.
     origin: (i32, i32),
     pub pixels: Vec<Pixel>,
+    /// What has been drawn to. The rest of a layer is transparent.
+    used: Bounds,
+    /// For layers, how many pixels their memory was made for.
+    whole: usize,
+}
+
+thread_local! {
+    /// The memory of earlier layers, all of it transparent.
+    static SPARE: std::cell::RefCell<Vec<Vec<Pixel>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+/// Smaller ones are not worth keeping, nor are larger ones.
+const KEPT: std::ops::RangeInclusive<usize> = 4096..=16 << 20;
+
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        let size = (self.width * self.height) as usize;
+        if !KEPT.contains(&self.whole) || self.pixels.len() != size || self.pixels.capacity() < self.whole {
+            return;
+        }
+        self.used_rows().for_each(|r| r.fill([0; 4]));
+        let mut all = std::mem::take(&mut self.pixels);
+        // SAFETY: `layer` has only shortened it, so the rest is still there,
+        // and pixels need no care.
+        unsafe { all.set_len(self.whole) }
+        let _ = SPARE.try_with(|s| {
+            if let Ok(mut s) = s.try_borrow_mut() {
+                if s.len() < 8 {
+                    s.push(all);
+                }
+            }
+        });
+    }
 }
 
 #[inline]
@@ -889,16 +995,96 @@ fn blend(dst: &mut Pixel, src: Pixel, coverage: u32) {
     }
 }
 
+/// Fills pixels next to each other, as far as they are covered.
+fn fill_part(row: &mut [Pixel], y: i32, x: i32, cov: Option<&[f32]>, paint: &dyn Paint, clip: Option<&Clip>) {
+    let solid = paint.solid();
+    if let (None, None) = (cov, clip) {
+        let over = |d: &mut Pixel, s: Pixel| {
+            let inv = 255 - s[3] as u32;
+            for i in 0..4 {
+                let v = d[i] as u32 * inv + 128;
+                d[i] = (s[i] as u32 + ((v + (v >> 8)) >> 8)).min(255) as u8;
+            }
+        };
+        if let Some(p) = solid {
+            if p[3] == 255 {
+                row.fill(p);
+            } else if p != [0; 4] {
+                row.iter_mut().for_each(|d| over(d, p));
+            }
+            return;
+        }
+        let mut part = [[0; 4]; 256];
+        for (i, row) in row.chunks_mut(256).enumerate() {
+            let part = &mut part[..row.len()];
+            paint.row(x + i as i32 * 256, y, part);
+            if part.iter().all(|p| p[3] == 255) {
+                row.copy_from_slice(part);
+            } else {
+                row.iter_mut().zip(part).for_each(|(d, s)| over(d, *s));
+            }
+        }
+        return;
+    }
+    for (i, d) in row.iter_mut().enumerate() {
+        let mut c = cov.map_or(1.0, |c| c[i]);
+        if c <= 0.0 {
+            continue;
+        }
+        let px = x + i as i32;
+        if let Some(clip) = clip {
+            c *= clip.coverage(px, y);
+        }
+        let s = solid.unwrap_or_else(|| paint.at(px as f32 + 0.5, y as f32 + 0.5));
+        blend(d, s, (c * 255.0 + 0.5) as u32);
+    }
+}
+
 impl Canvas {
     pub fn new(width: i32, height: i32) -> Self {
         let (width, height) = (width.max(1), height.max(1));
-        Canvas { width, height, origin: (0, 0), pixels: vec![[0; 4]; (width * height) as usize] }
+        let used = Bounds { x0: 0, y0: 0, x1: 0, y1: 0 };
+        Canvas { width, height, origin: (0, 0), pixels: vec![[0; 4]; (width * height) as usize], used, whole: 0 }
     }
 
     pub fn layer(b: &Bounds) -> Self {
-        let mut c = Canvas::new(b.x1 - b.x0, b.y1 - b.y0);
-        c.origin = (b.x0, b.y0);
-        c
+        let (width, height) = ((b.x1 - b.x0).max(1), (b.y1 - b.y0).max(1));
+        let size = (width * height) as usize;
+        let old = SPARE.with_borrow_mut(|s| {
+            // The smallest that is large enough, but not by far.
+            let fits = s.iter().enumerate().filter(|(_, v)| v.len() >= size && v.len() / 16 <= size);
+            let i = fits.min_by_key(|(_, v)| v.len())?.0;
+            Some(s.swap_remove(i))
+        });
+        let mut pixels = old.unwrap_or_else(|| vec![[0; 4]; size]);
+        let whole = pixels.len();
+        pixels.truncate(size);
+        let used = Bounds { x0: b.x0, y0: b.y0, x1: b.x0, y1: b.y0 };
+        Canvas { width, height, origin: (b.x0, b.y0), pixels, used, whole }
+    }
+
+    /// Has to be called after writing to the pixels themselves.
+    pub fn touch(&mut self) {
+        self.used = self.bounds();
+    }
+    /// Around everything that has been drawn.
+    pub(crate) fn used(&self) -> Bounds {
+        self.used.intersect(&self.bounds())
+    }
+    pub(crate) fn mark(&mut self, b: &Bounds) {
+        self.used = self.used.unite(b);
+    }
+    /// The parts of rows that may not be transparent.
+    pub(crate) fn used_rows(&mut self) -> impl Iterator<Item = &mut [Pixel]> {
+        let (u, (ox, oy)) = (self.used(), self.origin);
+        let (from, to, n) = if u.is_empty() { (0, 0, 0) } else { ((u.x0 - ox) as usize, (u.x1 - ox) as usize, (u.y1 - u.y0) as usize) };
+        let skip = if n == 0 { 0 } else { (u.y0 - oy) as usize };
+        self.pixels.chunks_exact_mut(self.width as usize).skip(skip).take(n).map(move |r| &mut r[from..to])
+    }
+    /// A copy of some of the pixels, row by row.
+    pub(crate) fn copy_of(&self, b: &Bounds) -> Vec<Pixel> {
+        let (w, (ox, oy)) = (self.width as usize, self.origin);
+        (b.y0..b.y1).flat_map(|y| &self.pixels[(y - oy) as usize * w..][(b.x0 - ox) as usize..(b.x1 - ox) as usize]).copied().collect()
     }
 
     pub fn bounds(&self) -> Bounds {
@@ -915,26 +1101,27 @@ impl Canvas {
 
     fn fill_row(&mut self, y: i32, x: i32, cov: Option<&[f32]>, len: usize, paint: &dyn Paint, clip: &Clip) {
         let x1 = x + len as i32;
-        let open = clip.row_is_open(y, x, x1);
-        let solid = paint.solid();
+        self.mark(&Bounds { x0: x, y0: y, x1, y1: y + 1 });
+        let (a, b) = if clip.is_plain() { (x, x1) } else { clip.open_span(y, x, x1) };
         let row = self.span(y, x, x1);
-        if let (true, None, Some(p)) = (open, cov, solid) {
-            if p[3] == 255 {
-                row.fill(p);
-                return;
+        for (from, to, open) in [(x, a, false), (a, b, true), (b, x1, false)] {
+            if from < to {
+                let (i, j) = ((from - x) as usize, (to - x) as usize);
+                let clip = if open { None } else { Some(clip) };
+                let cov = cov.map(|c| &c[i..j]);
+                let row = &mut row[i..j];
+                let Some(cov) = cov.filter(|c| open && c.len() > 24 && c[c.len() / 2] == 1.0) else {
+                    fill_part(row, y, from, cov, paint, clip);
+                    continue;
+                };
+                // The middle of a shape is covered fully.
+                let mid = cov.len() / 2;
+                let l = cov[..mid].iter().rposition(|&c| c != 1.0).map_or(0, |i| i + 1);
+                let r = cov[mid..].iter().position(|&c| c != 1.0).map_or(cov.len(), |i| i + mid);
+                fill_part(&mut row[..l], y, from, Some(&cov[..l]), paint, None);
+                fill_part(&mut row[l..r], y, from + l as i32, None, paint, None);
+                fill_part(&mut row[r..], y, from + r as i32, Some(&cov[r..]), paint, None);
             }
-        }
-        for (i, d) in row.iter_mut().enumerate() {
-            let mut c = cov.map_or(1.0, |c| c[i]);
-            if c <= 0.0 {
-                continue;
-            }
-            let px = x + i as i32;
-            if !open {
-                c *= clip.coverage(px, y);
-            }
-            let s = solid.unwrap_or_else(|| paint.at(px as f32 + 0.5, y as f32 + 0.5));
-            blend(d, s, (c * 255.0 + 0.5) as u32);
         }
     }
 
@@ -956,7 +1143,7 @@ impl Canvas {
         let d = r.map(m);
         let near = |v: f32| (v - v.round()).abs() < 0.01;
         if !(near(d.x0) && near(d.y0) && near(d.x1) && near(d.y1)) {
-            return self.fill_path(&Path::rect(r), m, paint, clip);
+            return self.fill_uneven(&d, paint, clip);
         }
         let d = Rect { x0: d.x0.round(), y0: d.y0.round(), x1: d.x1.round(), y1: d.y1.round() };
         let b = Bounds::around(&d).intersect(&clip.bounds).intersect(&self.bounds());
@@ -965,6 +1152,28 @@ impl Canvas {
         }
         for y in b.y0..b.y1 {
             self.fill_row(y, b.x0, None, (b.x1 - b.x0) as usize, paint, clip);
+        }
+    }
+
+    /// Fills a rectangle that covers some pixels at its edges in part.
+    fn fill_uneven(&mut self, d: &Rect, paint: &dyn Paint, clip: &Clip) {
+        let d = Rect { x0: d.x0.min(d.x1), y0: d.y0.min(d.y1), x1: d.x1.max(d.x0), y1: d.y1.max(d.y0) };
+        let b = Bounds::around(&d).intersect(&clip.bounds).intersect(&self.bounds());
+        if b.is_empty() || !(d.w() + d.h()).is_finite() {
+            return;
+        }
+        let part = |p: i32, from: f32, to: f32| ((p + 1) as f32).min(to) - (p as f32).max(from);
+        let across: Vec<f32> = (b.x0..b.x1).map(|x| part(x, d.x0, d.x1)).collect();
+        let mut cov = Vec::new();
+        let mut last = f32::NAN;
+        for y in b.y0..b.y1 {
+            let down = part(y, d.y0, d.y1);
+            if down != last {
+                last = down;
+                cov.clear();
+                cov.extend(across.iter().map(|c| c * down).map(|c| if c > 0.998 { 1.0 } else if c < 0.002 { 0.0 } else { c }));
+            }
+            self.fill_row(y, b.x0, Some(&cov), cov.len(), paint, clip);
         }
     }
 
@@ -1001,25 +1210,34 @@ impl Canvas {
     /// Scales this layer by the alpha of another of the same size.
     pub fn multiply_alpha(&mut self, mask: &Canvas) {
         debug_assert_eq!(self.pixels.len(), mask.pixels.len());
-        for (d, m) in self.pixels.iter_mut().zip(&mask.pixels) {
-            if m[3] != 255 {
-                *d = d.map(|v| ((v as u32 * m[3] as u32 + 127) / 255) as u8);
+        let (u, w) = (self.used(), self.width as usize);
+        let (x, y) = ((u.x0 - self.origin.0) as usize, (u.y0 - self.origin.1) as usize);
+        for (row, m) in self.used_rows().zip(mask.pixels.chunks_exact(w).skip(y)) {
+            for (d, m) in row.iter_mut().zip(&m[x..]) {
+                if m[3] != 255 {
+                    *d = d.map(|v| ((v as u32 * m[3] as u32 + 127) / 255) as u8);
+                }
             }
         }
     }
 
     /// The alpha channel as a mask.
     pub fn alpha_mask(&self) -> Mask {
-        Mask { bounds: self.bounds(), data: self.pixels.iter().map(|p| p[3]).collect() }
+        let bounds = self.used();
+        if bounds.is_empty() {
+            return Mask { bounds: Bounds { x1: bounds.x0, y1: bounds.y0, ..bounds }, data: Vec::new() };
+        }
+        Mask { bounds, data: self.copy_of(&bounds).into_iter().map(|p| p[3]).collect() }
     }
 
     /// Composites a layer with uniform opacity.
     pub fn draw_layer(&mut self, layer: &Canvas, opacity: f32) {
-        let b = layer.bounds().intersect(&self.bounds());
+        let b = layer.used().intersect(&self.bounds());
         let alpha = (opacity.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
         if b.is_empty() || alpha == 0 {
             return;
         }
+        self.mark(&b);
         for y in b.y0..b.y1 {
             let start = (y - layer.origin.1) as usize * layer.width as usize + (b.x0 - layer.origin.0) as usize;
             let src = &layer.pixels[start..start + (b.x1 - b.x0) as usize];
