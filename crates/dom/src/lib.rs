@@ -1606,18 +1606,34 @@ mod tests {
     }
 }
 
+/// Whether XML can have a character (XML 1.0 §2.2).
+fn is_xml_char(c: char) -> bool {
+    c >= ' ' && !matches!(c, '\u{fffe}' | '\u{ffff}') || matches!(c, '\t' | '\n' | '\r')
+}
+/// Whether a text is a name in XML (§2.3).
+pub fn is_xml_name(s: &str) -> bool {
+    let starts = |c: char| {
+        matches!(c, ':' | '_' | 'A'..='Z' | 'a'..='z' | '\u{c0}'..='\u{d6}' | '\u{d8}'..='\u{f6}' | '\u{f8}'..='\u{2ff}' | '\u{370}'..='\u{37d}'
+            | '\u{37f}'..='\u{1fff}' | '\u{200c}' | '\u{200d}' | '\u{2070}'..='\u{218f}' | '\u{2c00}'..='\u{2fef}' | '\u{3001}'..='\u{d7ff}'
+            | '\u{f900}'..='\u{fdcf}' | '\u{fdf0}'..='\u{fffd}' | '\u{10000}'..='\u{effff}')
+    };
+    let goes_on = |c: char| starts(c) || matches!(c, '-' | '.' | '0'..='9' | '\u{b7}' | '\u{300}'..='\u{36f}' | '\u{203f}' | '\u{2040}');
+    s.chars().next().is_some_and(starts) && s.chars().all(goes_on)
+}
+
 /// The attributes in the data of a processing instruction, written as in XML.
 /// None if anything else is in it.
 pub fn pseudo_attributes(data: &str) -> Option<Vec<(String, String)>> {
     let is_space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r');
     let mut out: Vec<(String, String)> = Vec::new();
+    if !data.chars().all(is_xml_char) {
+        return None;
+    }
     let mut rest = data.trim_start_matches(is_space);
     while !rest.is_empty() {
         let (name, after) = rest.split_once('=')?;
         let name = name.trim_end_matches(is_space);
-        let first = name.chars().next()?;
-        let is_name = |c: char| c.is_alphanumeric() || matches!(c, '-' | '.' | '_' | ':' | '\u{b7}');
-        if first.is_numeric() || matches!(first, '-' | '.' | '\u{b7}') || !name.chars().all(is_name) || out.iter().any(|a| a.0 == name) {
+        if !is_xml_name(name) || out.iter().any(|a| a.0 == name) {
             return None;
         }
         let after = after.trim_start_matches(is_space);
@@ -1647,11 +1663,11 @@ fn unescaped(v: &str) -> Option<String> {
             "apos" => '\'',
             _ => {
                 let n = name.strip_prefix('#')?;
-                let n = match n.strip_prefix('x') {
-                    Some(h) => u32::from_str_radix(h, 16),
-                    None => n.parse(),
-                };
-                char::from_u32(n.ok()?)?
+                let (digits, base) = n.strip_prefix('x').map_or((n, 10), |h| (h, 16));
+                if digits.starts_with('+') {
+                    return None;
+                }
+                char::from_u32(u32::from_str_radix(digits, base).ok()?).filter(|c| is_xml_char(*c))?
             }
         };
         out.push(c);

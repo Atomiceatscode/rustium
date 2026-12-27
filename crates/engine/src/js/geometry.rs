@@ -867,6 +867,15 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let Some(r) = core(vm).drawing_box(n) else { return Ok(Value::Null) };
             Ok(Value::Obj(vm.new_array([r.x0, r.y0, r.x1, r.y1].map(|v| Value::Num(v as f64)).to_vec())))
         }),
+        // Where the contents of a box are in the viewport: the transforms of
+        // it and those around it, and the corner before these.
+        M::Fn("contentSpace", 1, |vm, _, args| {
+            let n = node_arg(vm, args, 0)?;
+            core(vm).update();
+            let Some((m, x, y)) = core(vm).content_space(n) else { return Ok(Value::Null) };
+            let m = vm.new_str(m.text());
+            Ok(Value::Obj(vm.new_array(vec![m, Value::Num(x as f64), Value::Num(y as f64)])))
+        }),
         // The text node and the offset of one of them.
         M::Fn("textSpot", 4, |vm, _, args| {
             let i = number(vm, args, 3)? as usize;

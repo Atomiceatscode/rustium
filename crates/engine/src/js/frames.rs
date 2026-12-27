@@ -351,6 +351,14 @@ fn frames(vm: &mut Vm) -> &mut Frames {
 /// been left, and neither have those around it.
 pub(super) fn is_active(vm: &mut Vm) -> bool {
     let realm = vm.realm;
+    is_active_in(vm, realm)
+}
+/// The same for the document with a node, or the current realm without one.
+pub(super) fn is_active_for(vm: &mut Vm, n: Option<NodeId>) -> bool {
+    let realm = n.and_then(|n| realm_of_node(vm, n)).unwrap_or(vm.realm);
+    is_active_in(vm, realm)
+}
+fn is_active_in(vm: &mut Vm, realm: u32) -> bool {
     let l = &frames(vm).contexts;
     if l.is_empty() {
         return true;

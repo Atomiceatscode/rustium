@@ -1845,7 +1845,7 @@ const DOCUMENT: &[M] = &[
     }),
     M::Fn("createProcessingInstruction", 2, |vm, this, args| {
         let (target, data) = (text(vm, args, 0)?, text(vm, args, 1)?);
-        if !valid_element_name(&target) || data.contains("?>") {
+        if !rustium_dom::is_xml_name(&target) || data.contains("?>") {
             return Err(bad_name(vm, &target));
         }
         create_node(vm, this, NodeData::ProcessingInstruction { target, data })
@@ -1904,9 +1904,9 @@ const DOCUMENT: &[M] = &[
     M::Get("scripts", collection!(15, |c, n| c.doc.is_html(n, "script"))),
     M::Get("anchors", collection!(16, |c, n| c.doc.is_html(n, "a") && c.doc.attr(n, "name").is_some())),
     M::Get("applets", collection!(17, |_, _| false)),
-    M::Get("all", |vm, this, args| {
-        let all: Native = collection!(18, |_, _| true);
-        let v = all(vm, this, args)?;
+    M::Get("all", |vm, this, _| {
+        let d = node(vm, this)?;
+        let v = same(vm, d, 18, |vm| new_collection(vm, c::HTML_ALL, Items::Where(d, |_, _| true)));
         // Scripts that look for old browsers do not see it.
         vm.undefined_like = v.as_obj();
         Ok(v)
@@ -2076,12 +2076,20 @@ fn optional_data(vm: &mut Vm, args: Args) -> Res<String> {
 
 /// Sets `Symbol.unscopables`, which hides members from `with`.
 pub(super) fn install(vm: &mut Vm) {
-    let object = vm.new_with(None, Kind::Ordinary);
-    for name in ["after", "append", "before", "prepend", "remove", "replaceChildren", "replaceWith", "slot"] {
-        let key = vm.heap.key(name);
-        vm.put(object, key, Value::Bool(true), WEC);
-    }
-    for class in [c::ELEMENT, c::DOCUMENT, c::DOCUMENT_FRAGMENT, c::CHARACTER_DATA, c::DOCUMENT_TYPE] {
+    const CHILD: &[&str] = &["after", "before", "remove", "replaceWith"];
+    const PARENT: &[&str] = &["append", "prepend", "replaceChildren"];
+    for (class, names) in [
+        (c::ELEMENT, &["after", "append", "before", "prepend", "remove", "replaceChildren", "replaceWith", "slot"][..]),
+        (c::DOCUMENT, &["append", "fullscreen", "prepend", "replaceChildren"]),
+        (c::DOCUMENT_FRAGMENT, PARENT),
+        (c::CHARACTER_DATA, CHILD),
+        (c::DOCUMENT_TYPE, CHILD),
+    ] {
+        let object = vm.new_with(None, Kind::Ordinary);
+        for name in names {
+            let key = vm.heap.key(name);
+            vm.put(object, key, Value::Bool(true), WEC);
+        }
         let proto = js(vm).protos[class as usize];
         vm.put(proto, PropKey::Sym(SYM_UNSCOPABLES), Value::Obj(object), C);
     }

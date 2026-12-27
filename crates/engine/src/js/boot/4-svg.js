@@ -257,16 +257,16 @@ for (const [n, to] of [['Number', num], ['Integer', (v) => Number(v) | 0], ['Boo
 const cache = new WeakMap();
 const same = (e, name, f) => { let m = cache.get(e); if (!m) cache.set(e, m = {}); return m[name] ??= f(); };
 const pair = (cls, build) => { const base = build(false), anim = build(true); return { cls, base: () => base, anim: () => anim }; };
+/** Lengths that cannot be negative. */
+const UNSIGNED = new Set(['width', 'height', 'r', 'rx', 'ry']);
 const linked = (e, name, parse, write, first) => (fixed) => {
   // What was set last is known better than the text says.
   let text = null, last;
   return {
     e, get: () => { const t = (fixed ? seen : attr)(e, name); return t !== null && t === text ? last : parse(t) ?? first; },
-    set: (v) => { if (fixed) readOnly(); put(e, name, text = write(v)); last = v; },
+    set: (v) => { if (fixed) readOnly(); put(e, name, text = write(v)); last = UNSIGNED.has(name) && v[1] < 0 ? first : v; },
   };
 };
-/** Lengths that cannot be negative. */
-const UNSIGNED = new Set(['width', 'height', 'r', 'rx', 'ry']);
 const M = {
   length: (e, n, axis, first = '0') => pair('Length', (fixed) => make(SVGLength, { axis, ...linked(e, n, UNSIGNED.has(n) ? (t) => { const l = parseLength(t); return l && l[1] < 0 ? null : l; } : parseLength, (v) => lengthText(v, e), parseLength(first))(fixed) })),
   angle: (e, n) => pair('Angle', (fixed) => make(SVGAngle, linked(e, n, parseAngle, ([u, v]) => show(v) + ANGLES[u], [1, 0])(fixed))),
@@ -488,6 +488,8 @@ function matrixTo(e, screen) {
     if (n.localName === 'svg') {
       if (n === e || screen || ownerSvg(n)) m = viewMatrix(n).multiply(m); else if (n !== e) { m = viewMatrix(n).multiply(m); }
       if (!screen) break;
+      const at = !ownerSvg(n) && N.contentSpace(n);
+      if (at) return new DOMMatrix(at[0]).translateSelf(at[1], at[2]).multiply(m);
       if (!ownerSvg(n)) { const r = n.getBoundingClientRect(); return new DOMMatrix().translateSelf(r.left + n.clientLeft, r.top + n.clientTop).multiply(m); }
     } else m = localTransform(n).multiply(m);
   }

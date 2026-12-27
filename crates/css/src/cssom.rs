@@ -1116,11 +1116,17 @@ pub fn expand(name: &str, value: &[Token]) -> Vec<(&'static str, String)> {
             out
         }
         "flex-flow" => {
-            let mut out = all("initial");
+            let mut out = all("row");
+            out[1].1 = "nowrap".into();
             for t in &w {
                 let k = ident(t);
-                let at = k.contains("wrap") as usize;
-                out[at].1 = k;
+                if !k.contains("wrap") && k != "balance" {
+                    out[0].1 = k;
+                } else if out[1].1 == "nowrap" || out[1].1 == "wrap" {
+                    out[1].1 = k;
+                } else if k != "wrap" {
+                    out[1].1 = "wrap-reverse balance".into();
+                }
             }
             out
         }
@@ -2534,6 +2540,42 @@ pub(crate) fn physical(name: &str, course: Course) -> String {
 
 /// The resolved value of a property. `matrix` gives that of `transform`.
 pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn Fn() -> String) -> String {
+    let v = computed_text(s, name, used, matrix);
+    if v.starts_with('-') && never_negative(name) {
+        // Arithmetic can end below the least value there is.
+        let digits = v[1..].find(|c: char| !c.is_ascii_digit() && c != '.').map_or(v.len(), |i| i + 1);
+        let unit = &v[digits..];
+        if digits > 1 && !unit.contains([' ', ',', '(', '-']) {
+            return format!("0{unit}");
+        }
+    }
+    v
+}
+
+/// Whether a property has no values below zero.
+fn never_negative(name: &str) -> bool {
+    ["padding-", "scroll-padding-", "grid-auto-"].iter().any(|p| name.starts_with(p))
+        || matches!(name, "column-gap" | "row-gap" | "font-size-adjust" | "animation-duration" | "animation-iteration-count" | "transition-duration" | "stroke-miterlimit" | "stroke-width" | "r" | "rx" | "ry" | "grid-template-columns" | "grid-template-rows" | "stroke-dasharray")
+}
+
+/// The computed values that objects of the typed object model tell and `getComputedStyle` does not.
+pub fn typed(s: &ComputedStyle, name: &str) -> Option<String> {
+    let name = physical(canonical(name), s.text.course()).to_string();
+    let side = ["top", "right", "bottom", "left"].iter().position(|x| name.contains(x));
+    Some(match &*name {
+        "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width" => px(s.border_width[side?]),
+        "line-height" => match s.text.line_height {
+            LineHeight::Number(n) => num(n),
+            _ => return None,
+        },
+        "min-width" if s.min_width == Size::Auto => "auto".into(),
+        "min-height" if s.min_height == Size::Auto => "auto".into(),
+        "animation-duration" if s.raw("animation-duration").is_none_or(|v| matches!(&v[..], [t] if t.is_ident("auto"))) => "auto".into(),
+        _ => return None,
+    })
+}
+
+fn computed_text(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn Fn() -> String) -> String {
     if name.starts_with("--") {
         return s.text.vars.get(name).map(|v| custom_value(v)).unwrap_or_default();
     }
@@ -2799,7 +2841,7 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
             LineHeight::Px(p) => px(p),
         },
         "text-align" => t.text_align.keyword().into(),
-        "text-indent" => lp(&t.text_indent),
+        "text-indent" => lp(&t.text_indent.by) + if t.text_indent.hanging { " hanging" } else { "" } + if t.text_indent.each_line { " each-line" } else { "" },
         "text-transform" => t.text_transform.keyword(),
         "white-space" => t.white_space.keyword().into(),
         "white-space-collapse" => t.white_space.parts().0.into(),

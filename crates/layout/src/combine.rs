@@ -23,7 +23,7 @@ pub(crate) fn square(of: &ComputedStyle) -> ComputedStyle {
     (t.line_height, t.text_align) = (LineHeight::Px(em), TextAlign::Center);
     let keeps = matches!(t.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces);
     t.white_space = if keeps { WhiteSpace::Pre } else { WhiteSpace::Nowrap };
-    (t.letter_spacing, t.text_indent) = (Lp::ZERO, Lp::ZERO);
+    (t.letter_spacing, t.text_indent) = (Lp::ZERO, Default::default());
     (s.width, s.height) = (Size::Lp(Lp::px(em)), Size::Lp(Lp::px(em)));
     s
 }

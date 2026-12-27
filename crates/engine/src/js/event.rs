@@ -755,6 +755,10 @@ fn invoke(vm: &mut Vm, e: ObjId, d: &Rc<EventData>, kind: &Str, path: &[Step], i
         if l.removed.get() {
             continue;
         }
+        // What is left of a page that is gone hears nothing.
+        if !super::frames::is_active_for(vm, if let Target::Node(n) = s.at { Some(n) } else { None }) {
+            break;
+        }
         if l.once {
             l.removed.set(true);
             all.list.borrow_mut().retain(|x| !Rc::ptr_eq(x, &l));
@@ -964,9 +968,13 @@ pub(super) fn attribute_handler(vm: &mut Vm, n: NodeId, name: &str) {
 }
 
 fn get_handler(vm: &mut Vm, this: Value, _: &[Value]) -> Res {
-    let t = target_of(vm, this)?;
     let kind = vm.captured(0);
     let kind = vm.text(kind);
+    let t = match target_of(vm, this) {
+        // Pages used to look at these on prototypes.
+        Err(_) if kind.is("mouseenter") || kind.is("mouseleave") => return Ok(Value::Undefined),
+        t => t?,
+    };
     let t = handler_target(vm, t, &kind);
     Ok(match listeners(vm, t) {
         Some(l) => handler_function(vm, t, &l, &kind),

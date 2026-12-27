@@ -628,9 +628,9 @@ fn get_reflected(vm: &mut Vm, this: Value, _: &[Value]) -> Res {
     Ok(match how {
         Reflect::Flag => Value::Bool(v.is_some()),
         Reflect::Int(d) => Value::Num(v.and_then(html::parse_int).unwrap_or(d) as f64),
-        Reflect::Count(d) => Value::Num(v.and_then(html::parse_int).filter(|i| *i >= (d == 20) as i32).unwrap_or(d) as f64),
-        Reflect::Clamped(lo, d, hi) => Value::Num(v.and_then(html::parse_int).filter(|i| *i >= 0).map_or(d, |i| i.clamp(lo, hi)) as f64),
-        Reflect::Float(d) => Value::Num(v.and_then(html::parse_float).unwrap_or(d)),
+        Reflect::Count(d) => Value::Num(v.and_then(html::parse_int).filter(|i| *i >= matches!(name, "cols" | "rows" | "size") as i32).unwrap_or(d) as f64),
+        Reflect::Clamped(lo, d, hi) => Value::Num(v.and_then(html::parse_whole).filter(|i| *i >= 0).map_or(d, |i| i.clamp(lo, hi)) as f64),
+        Reflect::Float(d) => Value::Num(v.and_then(html::parse_float).filter(|x| x.is_finite()).unwrap_or(d)),
         Reflect::Text => {
             let v = v.unwrap_or("").to_string();
             vm.new_str(v)
@@ -745,7 +745,8 @@ fn set_reflected(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
             if n == 0 && d == 20 && name == "size" {
                 return Err(failed(vm, "IndexSizeError", "The value provided is 0, which is an invalid size."));
             }
-            Some(if n > i32::MAX as u32 { d.to_string() } else { n.to_string() })
+            let odd = n > i32::MAX as u32 || n == 0 && matches!(name, "cols" | "rows");
+            Some(if odd { d.to_string() } else { n.to_string() })
         }
         Reflect::Float(_) => Some(rustium_js::number::to_string(vm.to_number(v)?)),
         Reflect::Nullable | Reflect::Cors if v.is_nullish() => None,

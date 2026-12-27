@@ -898,6 +898,7 @@ impl Blend for Lp {
     fn blend(&self, o: &Lp, a: f32, b: f32) -> Option<Lp> {
         Some(match self.clone().scale(a).add(o.clone().scale(b)) {
             // Lengths are whole again where only the arithmetic says otherwise.
+            Lp::Linear { px, pct } if (px - px.round()).abs() < 1e-3 => Lp::Linear { px: px.round(), pct: (pct * 1e6).round() / 1e6 },
             Lp::Linear { px, pct } if px.abs() < 1e4 => Lp::Linear { px: ((px as f64 * 1e4).round() / 1e4) as f32, pct },
             l => l,
         })
@@ -1386,12 +1387,15 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
             }
             _ => false,
         },
-        "text-indent" => text!(text_indent),
+        "text-indent" if (a.text.text_indent.hanging, a.text.text_indent.each_line) != (b.text.text_indent.hanging, b.text.text_indent.each_line) => false,
+        "text-indent" => a.text.text_indent.by.blend(&b.text.text_indent.by, x, y).map(|by| {
+            out.text_mut().text_indent = crate::style::TextIndent { by, ..a.text.text_indent.clone() };
+        }).is_some(),
         "letter-spacing" => text!(letter_spacing),
         "word-spacing" => text!(word_spacing),
         "tab-size" if a.text.tab_size.1 != b.text.tab_size.1 => false,
         "tab-size" => {
-            out.text_mut().tab_size.0 = (a.text.tab_size.0 * x + b.text.tab_size.0 * y).max(0.0);
+            out.text_mut().tab_size = ((a.text.tab_size.0 * x + b.text.tab_size.0 * y).max(0.0), a.text.tab_size.1);
             true
         }
         "border-spacing" => {

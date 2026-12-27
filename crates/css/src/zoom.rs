@@ -170,7 +170,7 @@ impl TextStyle {
                 LineHeight::Px(v) => LineHeight::Px(v * k),
                 l => l,
             },
-            text_indent: lp(&self.text_indent, k),
+            text_indent: crate::style::TextIndent { by: lp(&self.text_indent.by, k), ..self.text_indent.clone() },
             tab_size: if self.tab_size.1 { (self.tab_size.0 * k, true) } else { self.tab_size },
             letter_spacing: lp(&self.letter_spacing, k),
             word_spacing: lp(&self.word_spacing, k),

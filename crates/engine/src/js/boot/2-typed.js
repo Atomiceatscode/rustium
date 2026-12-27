@@ -652,8 +652,14 @@ function readTransform(tokens) {
 const LISTED_PROPERTIES = /^(-webkit-)?(animation-(delay|direction|duration|fill-mode|iteration-count|name|play-state|timing-function|composition|timeline|range-start|range-end)|transition-(delay|duration|property|timing-function|behavior)|background-(attachment|blend-mode|clip|image|origin|position-x|position-y|position|repeat|size)|mask-(clip|composite|image|mode|origin|position|repeat|size)|box-shadow|text-shadow|font-family|will-change|cursor|(scroll|view)-timeline-(name|axis)|offset-rotate|stroke-dasharray|contain|content|counter-increment|counter-reset|counter-set)$/;
 const COLOR_PROPERTIES = /(^|-)(color|fill|stroke)$/;
 const WIDE_KEYWORDS = /^(initial|inherit|unset|revert|revert-layer|revert-rule)$/i;
+/** Properties whose computed values are not taken apart. */
+const WHOLE_PROPERTIES = /^(column-rule-(width|style)|border-image-(width|outset|slice|repeat))$/;
+/** Nor are any values of these. */
+const CLOSED_PROPERTIES = /^(font-family|font-variant|marker|transition|will-change)$/;
+const GRID_LINES = /^grid-(row|column)-(start|end)$/;
 /** One value of a property as an object. */
 function readStyleValue(property, text) {
+  if (CLOSED_PROPERTIES.test(property) && !WIDE_KEYWORDS.test(text) && !/^auto$/i.test(text) && !text.includes('var(') || GRID_LINES.test(property) && /^-?\d+$/.test(text)) return opaqueValue(property, text);
   // A size without a height is just its width.
   if (/^(background|(-webkit-)?mask)-size$/.test(property)) text = text.replace(/ auto$/, '');
   const tokens = cssTokens(text) ?? [], l = solid(tokens);
@@ -677,6 +683,7 @@ function readStyleValue(property, text) {
 function styleValuesOf(property, text) {
   const tokens = cssTokens(text) ?? [];
   if (property.startsWith('--') || hasVariables(tokens) || !LISTED_PROPERTIES.test(property)) return [readStyleValue(property, text)];
+  if (/^(transition|will-change)$/.test(property) && text.includes(',')) return [opaqueValue(property, text)];
   return splitTokens(tokens, ',').map((l) => readStyleValue(property, tokenText(l).trim()));
 }
 const cssName = (name) => (name = `${name}`, name.startsWith('--') ? name : lower(name));
@@ -686,7 +693,7 @@ const canonicalText = (property, text) => { const s = N.newStyle('', () => {}); 
 function parseStyleValues(property, text, what) {
   property = cssName(property); text = `${text}`;
   if (!isProperty(property)) throw new TypeError(`Failed to execute '${what}' on 'CSSStyleValue': Invalid property name`);
-  const clean = canonicalText(property, text);
+  const clean = text === '' ? '' : canonicalText(property, text);
   if (clean === '') throw new TypeError(`Failed to execute '${what}' on 'CSSStyleValue': The value provided ('${text}') could not be parsed as a '${property}'.`);
   return styleValuesOf(property, property.startsWith('--') || hasVariables(cssTokens(text) ?? []) ? text : clean);
 }
@@ -721,6 +728,7 @@ pairs(StylePropertyMapReadOnly, 'StylePropertyMap', (o) => {
 });
 /** The computed value of a property with a type. */
 function customItems(e, name) {
+  if (WHOLE_PROPERTIES.test(name)) return [opaqueValue(name, N.computedValue(e, name))];
   const l = name.startsWith('--') ? N.customItems(e, name) : null;
   if (l === null) return null;
   const like = { image: 'background-image', ident: 'float', number: 'width', transform: 'transform' }[l[0]];
@@ -741,8 +749,9 @@ function valueForProperty(property, v, what) {
   if (s.op === 'opaque' && s.property !== property) throw bad();
   if (custom && s.op !== 'unparsed') throw bad();
   if (s.op === 'unparsed') return text;
+  if (property === 'all' && !/^[-\w]+$/.test(text)) throw bad();
   if (s.type) {
-    if (N.isShorthand(property) && !/-(block|inline)$/.test(property)) throw bad();
+    if (N.isShorthand(property) && !/-(block|inline)$/.test(property) || /^border-(block|inline)(-start|-end)?$/.test(property) || GRID_LINES.test(property)) throw bad();
     // A plain zero counts as a length only where other numbers do.
     const probe = s.op === 'unit' && s.unit === 'number' && s.value === 0 ? '1' : text;
     if (N.supports(property, probe)) return text;

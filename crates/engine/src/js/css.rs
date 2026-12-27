@@ -629,7 +629,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 let v = computed(core, n, None, &name);
                 return string(vm, v);
             }
-            let v = cssom::computed(&s, &name, None, &|| cssom::transform_text(&s.transform));
+            let v = cssom::typed(&s, &name).unwrap_or_else(|| cssom::computed(&s, &name, None, &|| cssom::transform_text(&s.transform)));
             string(vm, v)
         }),
         // The kind and the parts of the value of a registered property.

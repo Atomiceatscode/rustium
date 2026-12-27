@@ -297,6 +297,30 @@ pub enum LineHeight {
     Px(f32),
 }
 
+/// How far lines are moved in, and which.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextIndent {
+    pub by: Lp,
+    /// The other lines instead.
+    pub hanging: bool,
+    /// The lines after a forced break count as first ones, too.
+    pub each_line: bool,
+    /// Something of the block comes before these lines.
+    pub later: bool,
+}
+impl Default for TextIndent {
+    fn default() -> TextIndent {
+        TextIndent { by: Lp::ZERO, hanging: false, each_line: false, later: false }
+    }
+}
+impl TextIndent {
+    /// Whether a line is moved in that begins its part of the block, that comes
+    /// after a forced break, or neither.
+    pub fn applies(&self, first: bool, forced: bool) -> bool {
+        (first && (!self.later || self.each_line) || forced && self.each_line) != self.hanging
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct DecorationLines {
     pub underline: bool,
@@ -575,7 +599,7 @@ pub struct TextStyle {
     pub language: [u8; 2],
     pub line_height: LineHeight,
     pub text_align: TextAlign,
-    pub text_indent: Lp,
+    pub text_indent: TextIndent,
     pub text_transform: TextTransform,
     pub white_space: WhiteSpace,
     pub overflow_wrap: OverflowWrap,
@@ -987,7 +1011,7 @@ impl Default for TextStyle {
             language: *b"  ",
             line_height: LineHeight::Normal,
             text_align: TextAlign::Start,
-            text_indent: Lp::ZERO,
+            text_indent: TextIndent::default(),
             text_transform: TextTransform::default(),
             white_space: WhiteSpace::Normal,
             overflow_wrap: OverflowWrap::Normal,

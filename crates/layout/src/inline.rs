@@ -705,10 +705,11 @@ impl Layouter<'_> {
     }
     fn lines_intrinsic(&mut self, id: BoxId) -> (f32, f32) {
         let segs = self.segments(id);
-        let indent = match &self.style(id).text.text_indent {
-            l if l.has_pct() => 0.0,
-            l => l.resolve(0.0),
-        };
+        let how = self.style(id).text.text_indent.clone();
+        let by = if how.by.has_pct() { 0.0 } else { how.by.resolve(0.0) };
+        let indent_of = |first, forced| if how.applies(first, forced) { by } else { 0.0 };
+        // Where a line begins that comes from wrapping, and one after a break.
+        let (indent, wrapped, broken) = (indent_of(true, false), indent_of(false, false), indent_of(false, true));
         let (mut min, mut max) = (0.0f32, 0.0f32);
         let (mut run, mut line, mut floats) = (indent, indent, 0.0f32);
         // Spaces count only once something follows them on the line.
@@ -741,7 +742,7 @@ impl Layouter<'_> {
                 line += std::mem::take(&mut hanging) + s.width;
                 max = max.max(line + floats);
                 hanging = s.space;
-                (run, run_hangs) = (0.0, false);
+                (run, run_hangs) = (wrapped, false);
                 continue;
             }
             let (lo, hi) = match s.kind {
@@ -763,7 +764,7 @@ impl Layouter<'_> {
                 Kind::Abs(_) => continue,
                 Kind::Break(_) => {
                     max = max.max(line + floats + if kept { hanging } else { 0.0 });
-                    (run, line, floats, hanging) = (0.0, 0.0, 0.0, 0.0);
+                    (run, line, floats, hanging) = (broken, broken, 0.0, 0.0);
                     continue;
                 }
             };
@@ -778,7 +779,7 @@ impl Layouter<'_> {
             max = max.max(line + floats);
             hanging += s.space;
             if s.breakable {
-                (run, run_hangs) = (0.0, false);
+                (run, run_hangs) = (wrapped, false);
             } else if s.space != 0.0 {
                 run_hangs = true;
             }
@@ -812,7 +813,10 @@ impl Layouter<'_> {
         let mut open: Vec<BoxId> = Vec::new();
         let mut placed_floats = 0;
         let mut strut = self.line_height(style);
-        let mut indent = unit(style.text.text_indent.resolve(cw));
+        let how = style.text.text_indent.clone();
+        let by = unit(how.by.resolve(cw));
+        let indent_of = |first, forced| if how.applies(first, forced) { by } else { 0.0 };
+        let mut indent = indent_of(true, false);
         let mut y = 0.0;
         let mut pos = 0;
         let mut lines = Vec::new();
@@ -1062,7 +1066,7 @@ impl Layouter<'_> {
                 }
                 y += h - if std::mem::take(&mut trims_start) { self.slack[0] } else { 0.0 };
                 slack = self.slack[1];
-                indent = 0.0;
+                indent = indent_of(false, forced);
                 self.clamp = self.clamp.map(|n| n - 1);
             }
             for (_, b) in deferred {
@@ -1227,7 +1231,7 @@ impl Layouter<'_> {
         let ascent = match b.kind {
             BoxKind::Replaced(_) => None,
             _ if source.is_some_and(|t| t.is_ident("first")) => from_over(f.first_baseline),
-            _ if source.is_some() && !s.is_scroll_container() => from_over(f.last_baseline),
+            _ if source.is_some() => from_over(f.last_baseline),
             BoxKind::Flex | BoxKind::Grid | BoxKind::Table | BoxKind::Math(_) => from_over(f.first_baseline),
             _ if matches!(s.appearance, Appearance::Checkbox | Appearance::Radio) => {
                 // The bottom border edge, whatever the margin.

@@ -1448,7 +1448,7 @@ impl Core {
     }
     pub(crate) fn image_event(&mut self, n: NodeId, ok: bool) {
         self.js.vitals.came.insert(n, std::time::Instant::now());
-        if self.is_img(n) {
+        if self.is_img(n) || self.doc.is_html(n, "input") {
             self.set_broken(n, !ok);
         }
         // An object shows its contents instead.
@@ -2585,6 +2585,47 @@ impl Core {
     /// The border box of an element's first fragment, in page coordinates.
     pub(crate) fn element_rect(&self, n: NodeId) -> Option<Rect> {
         self.fragment_of(n).map(|(f, x, y)| Rect::new(x, y, f.w, f.h))
+    }
+
+    /// The transforms that apply inside of an element's first box, and where
+    /// its contents begin without them.
+    pub(crate) fn content_space(&self, n: NodeId) -> Option<(Space, f32, f32)> {
+        struct Look<'a> {
+            core: &'a Core,
+            styles: &'a rustium_css::StyleTree,
+            n: NodeId,
+        }
+        fn visit(l: &Look, children: &[Fragment], (x, y): (f32, f32), m: &Space) -> Option<(Space, f32, f32)> {
+            let (fixed, scroll) = (l.core.scroll.page, &l.core.scroll.elements);
+            children.iter().find_map(|c| {
+                let (x, y) = if c.fixed { (fixed.0 + c.x, fixed.1 + c.y) } else { (x + c.x, y + c.y) };
+                let is_box = !matches!(c.kind, FragmentKind::Text(_) | FragmentKind::Shape(_));
+                let r = Rect::new(x, y, c.w, c.h);
+                let moved = is_box && c.style.is_transformed() && !matches!(c.kind, FragmentKind::Inline { .. });
+                let inner = if moved { m.then(rustium_paint::box_space(c, r)) } else { *m };
+                let edge = |i: usize| c.style.border(i) + c.padding[i];
+                if is_box && c.node == Some(l.n) {
+                    return Some((inner, x + edge(3) - fixed.0, y + edge(0) - fixed.1));
+                }
+                let scrolled = c.node.filter(|_| is_box).and_then(|n| scroll.get(&n)).copied().unwrap_or_default();
+                let below = if is_box && inner != Space::IDENTITY || !c.style.raw.is_empty() { space_below(&c.style, &r, inner) } else { inner };
+                let found = visit(l, &c.children, (x - scrolled.0, y - scrolled.1), &below);
+                if found.is_some() || c.foreign.is_empty() {
+                    return found;
+                }
+                let content = Rect { x0: x + edge(3), y0: y + edge(0), x1: x + c.w - edge(1), y1: y + c.h - edge(2) };
+                let spaces = rustium_paint::foreign_spaces(&l.core.doc, l.styles, c.node?, &content);
+                c.foreign.iter().find_map(|k| {
+                    let own = spaces.iter().find(|s| Some(s.0) == k.node)?;
+                    visit(l, std::slice::from_ref(k), (0.0, 0.0), &below.then(Space::from(own.1)))
+                })
+            })
+        }
+        let look = Look { core: self, styles: self.zoomed.as_ref().unwrap_or(&self.styles), n };
+        let (m, x, y) = visit(&look, &self.layout.as_ref()?.children, (0.0, 0.0), &Space::IDENTITY)?;
+        // Transforms are about places on the page, which has scrolled.
+        let (dx, dy) = self.scroll.page;
+        Some((Space::translate(-dx, -dy, 0.0).then(m).then(Space::translate(dx, dy, 0.0)), x, y))
     }
 
     /// The box around an element of a drawing, in its own coordinates.

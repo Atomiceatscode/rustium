@@ -143,9 +143,9 @@ fill(Document, {
   },
   startViewTransition(callbackOptions = {}) { if (!(this instanceof Document)) throw new TypeError('Illegal invocation'); return lazily(9).start(this, null, "Failed to execute 'startViewTransition' on 'Document'", callbackOptions); },
   get activeViewTransition() { return isPage(this) && N.anim('moves') ? lazily(9).activeOf(null) : null; },
-  evaluate(expression, context, resolver, type = 0, result = null) { return evaluateXPath(`${expression}`, context ?? this, resolver, type); },
+  evaluate(expression, context, resolver = null, type = 0, result = null) { need(arguments, 2, 'evaluate', 'Document'); return evaluateXPath(`${expression}`, context ?? this, resolver, type); },
   createExpression(expression, resolver = null) { need(arguments, 1, 'createExpression', 'Document'); return new XPathExpression(SECRET, `${expression}`, resolver); },
-  createNSResolver(n) { return n; },
+  createNSResolver(n) { need(arguments, 1, 'createNSResolver', 'Document'); return n; },
   clear() {}, captureEvents() {}, releaseEvents() {},
 });
 /** The video that floats, as a document or shadow root may know it. */
@@ -494,12 +494,12 @@ fill(cls('HTMLTableElement'), {
     else l[i].before(r);
     return r;
   },
-  deleteRow(i) { i |= 0; const l = allRows(this); if (i < -1 || i >= l.length) throw badIndex('deleteRow', i, l.length); (i === -1 ? l.at(-1) : l[i])?.remove(); },
+  deleteRow(i) { need(arguments, 1, 'deleteRow', 'HTMLTableElement'); i |= 0; const l = allRows(this); if (i < -1 || i >= l.length) throw badIndex('deleteRow', i, l.length); (i === -1 ? l.at(-1) : l[i])?.remove(); },
 });
 fill(cls('HTMLTableSectionElement'), {
   get rows() { return collectionOf(this, 'rows', () => kids(this, 'tr')); },
   insertRow(i = -1) { i |= 0; const l = kids(this, 'tr'), r = make(this, 'tr'); if (i < -1 || i > l.length) throw badIndex('insertRow', i, l.length); this.insertBefore(r, i === -1 ? null : l[i] ?? null); return r; },
-  deleteRow(i) { i |= 0; const l = kids(this, 'tr'); if (i < -1 || i >= l.length) throw badIndex('deleteRow', i, l.length); (i === -1 ? l.at(-1) : l[i])?.remove(); },
+  deleteRow(i) { need(arguments, 1, 'deleteRow', 'HTMLTableSectionElement'); i |= 0; const l = kids(this, 'tr'); if (i < -1 || i >= l.length) throw badIndex('deleteRow', i, l.length); (i === -1 ? l.at(-1) : l[i])?.remove(); },
 });
 fill(cls('HTMLTableRowElement'), {
   get cells() { return collectionOf(this, 'cells', () => kids(this, 'td', 'th')); },
@@ -638,7 +638,7 @@ fill(cls('HTMLImageElement'), {
   get x() { return Math.round(this.getBoundingClientRect().x); }, get y() { return Math.round(this.getBoundingClientRect().y); },
 });
 fill(Element, {
-  requestFullscreen(options) { return enterFullscreen(this); }, webkitRequestFullscreen() { enterFullscreen(this).catch(() => {}); }, webkitRequestFullScreen() { enterFullscreen(this).catch(() => {}); },
+  requestFullscreen(options = undefined) { return enterFullscreen(this); }, webkitRequestFullscreen() { enterFullscreen(this).catch(() => {}); }, webkitRequestFullScreen() { enterFullscreen(this).catch(() => {}); },
   requestPointerLock() { return Promise.reject(error('NotSupportedError', 'Not supported.')); },
   setPointerCapture() {}, releasePointerCapture() {}, hasPointerCapture() { return false; },
   computedStyleMap() { return computedMap(this); },
@@ -884,7 +884,8 @@ function evaluateXPath(src, context, resolver, type) {
   return new XPathResult(SECRET, f(context, 1, 1), type >>> 0);
 }
 class XPathEvaluator {
-  evaluate(e, c, r = null, t = 0) { return evaluateXPath(`${e}`, c, r, t); } createExpression(e, r) { return document.createExpression(e, r); } createNSResolver(n) { return n; }
+  evaluate(e, c, r = null, t = 0) { return evaluateXPath(`${e}`, c, r, t); } createExpression(e, r = null) { need(arguments, 1, 'createExpression', 'XPathEvaluator'); return document.createExpression(e, r); }
+  createNSResolver(n) { need(arguments, 1, 'createNSResolver', 'XPathEvaluator'); return n; }
 }
 expose('XPathEvaluator', XPathEvaluator);
 class XPathExpression {

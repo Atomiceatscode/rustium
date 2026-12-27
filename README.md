@@ -13,7 +13,7 @@ No Chromium, no WebKit, no Gecko, no V8.
 <img alt="Written in Rust" src="https://img.shields.io/badge/rust-stable-d9480f?logo=rust">
 <img alt="Platform: Windows" src="https://img.shields.io/badge/platform-windows-59636e">
 <a href="docs/CONFORMANCE.md"><img alt="test262 language tests: 99.5%" src="https://img.shields.io/badge/test262_language-99.5%25-2f9e44"></a>
-<a href="docs/CONFORMANCE.md"><img alt="DOM tests: 98.8%" src="https://img.shields.io/badge/WPT_dom-98.8%25-2f9e44"></a>
+<a href="docs/CONFORMANCE.md"><img alt="DOM tests: 99.0%" src="https://img.shields.io/badge/WPT_dom-99.0%25-2f9e44"></a>
 <a href="LICENSE"><img alt="Licence: BSD-3-Clause" src="https://img.shields.io/badge/licence-BSD--3--Clause-1f6feb"></a>
 
 [Quick start](#quick-start) ·
@@ -145,9 +145,9 @@ flowchart LR
 
 | Crate | Lines | What it does |
 | --- | ---: | --- |
-| [`engine`](crates/engine) | 90,700 | Pages: loading, scripts, Web APIs, events, forms, animations, workers |
+| [`engine`](crates/engine) | 90,900 | Pages: loading, scripts, Web APIs, events, forms, animations, workers |
 | [`js`](crates/js) | 48,000 | Lexer, parser, bytecode, interpreter, machine code compiler, garbage collector, standard library, WebAssembly |
-| [`css`](crates/css) | 29,700 | Parsing, selectors, the cascade, computed values, interpolation, typed objects |
+| [`css`](crates/css) | 29,800 | Parsing, selectors, the cascade, computed values, interpolation, typed objects |
 | [`layout`](crates/layout) | 19,400 | Boxes, formatting contexts, line breaking, fonts |
 | [`paint`](crates/paint) | 12,200 | Rasterizer, compositing, canvas 2D, SVG |
 | [`media`](crates/media) | 10,400 | Containers, codecs, cameras, microphones and other devices |

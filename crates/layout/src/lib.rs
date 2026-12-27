@@ -825,6 +825,11 @@ fn height_of(s: &ComputedStyle, size: &Size, cbh: Option<f32>, e: &Edges, conten
 }
 
 impl<'a> Layouter<'a> {
+    /// Whether a box is laid out by a flex or grid container.
+    fn is_item(&self, b: &BoxNode) -> bool {
+        let parent = b.node.and_then(|n| self.doc.flat_parent(n)).and_then(|n| self.styles.get(n));
+        parent.is_some_and(|s| matches!(s.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid))
+    }
     fn style(&self, id: BoxId) -> &'a ComputedStyle {
         &self.tree.get(id).style
     }
@@ -1411,7 +1416,7 @@ impl<'a> Layouter<'a> {
             // Content that is scrolled away does not count.
             let within = |b: f32| b.clamp(0.0, h);
             (f.first_baseline, f.last_baseline) = (f.first_baseline.map(within), f.last_baseline.map(within));
-            if matches!(b.kind, BoxKind::BlockContainer | BoxKind::InlineContainer) {
+            if matches!(b.kind, BoxKind::BlockContainer | BoxKind::InlineContainer) && s.raw("baseline-source").is_none() && !self.is_item(b) {
                 f.last_baseline = Some(h + e.margin[BOTTOM]);
             }
         }

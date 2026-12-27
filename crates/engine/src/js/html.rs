@@ -19,6 +19,17 @@ pub(crate) fn parse_int(s: &str) -> Option<i32> {
     let n = digits[..end].parse::<i64>().ok()?;
     i32::try_from(if s.starts_with('-') { -n } else { n }).ok()
 }
+/// The same where numbers that are too large count as the largest.
+pub(crate) fn parse_whole(s: &str) -> Option<i32> {
+    let s = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let digits = s.strip_prefix(['-', '+']).unwrap_or(s);
+    let end = digits.find(|c: char| !c.is_ascii_digit()).unwrap_or(digits.len());
+    if end == 0 {
+        return None;
+    }
+    let n = digits[..end].parse().unwrap_or(i64::MAX);
+    Some((if s.starts_with('-') { -n } else { n }).clamp(i32::MIN as i64, i32::MAX as i64) as i32)
+}
 /// The rules for parsing floating-point numbers (§2.3.4.3).
 pub(crate) fn parse_float(s: &str) -> Option<f64> {
     let s = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
@@ -32,7 +43,7 @@ pub(crate) fn parse_float(s: &str) -> Option<f64> {
     };
     let start = i;
     i = digits(i);
-    if b.get(i) == Some(&b'.') && b.get(i + 1).is_some_and(u8::is_ascii_digit) {
+    if b.get(i) == Some(&b'.') && (i > start || b.get(i + 1).is_some_and(u8::is_ascii_digit)) {
         i = digits(i + 1);
     }
     if i == start {
@@ -468,7 +479,7 @@ fn get_value(vm: &mut Vm, this: Value, _: &[Value]) -> Res {
 }
 fn set_value(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     let n = element(vm, this)?;
-    let v = text_or_empty(vm, args, 0)?;
+    let v = if is(core(vm), n, "option") { text(vm, args, 0)? } else { text_or_empty(vm, args, 0)? };
     put_value(vm, n, v)?;
     Ok(Value::Undefined)
 }
@@ -734,8 +745,8 @@ const INPUT: &[M] = &[
     M::Attr("formMethod", "formmethod", Keyword(METHODS, "", "get")),
     M::Attr("formNoValidate", "formnovalidate", Flag),
     M::Attr("formTarget", "formtarget", Text),
-    M::Attr("height", "height", Count(0)),
-    M::Attr("width", "width", Count(0)),
+    M::GetSet("height", |vm, this, _| { html(vm, this, &["input"])?; image_side(vm, this, true) }, |vm, this, args| set_count(vm, this, args, "height")),
+    M::GetSet("width", |vm, this, _| { html(vm, this, &["input"])?; image_side(vm, this, false) }, |vm, this, args| set_count(vm, this, args, "width")),
     state_flag!("indeterminate", indeterminate),
     M::Get("list", |vm, this, _| {
         let n = html(vm, this, &["input"])?;
@@ -1134,16 +1145,35 @@ const HYPERLINK: &[M] = &[
     M::Attr("referrerPolicy", "referrerpolicy", Keyword(REFERRERS, "", "")),
     REL_LIST,
 ];
-const REL_LIST: M = M::Get("relList", |vm, this, _| {
+/// Setting a list of tokens sets its attribute.
+fn put_tokens(vm: &mut Vm, this: Value, args: &[Value], name: &str) -> Res {
     let n = element(vm, this)?;
-    Ok(token_list(vm, n, "rel", 23))
-});
+    let v = text(vm, args, 0)?;
+    core(vm).set_attribute(n, name, &v);
+    settle(vm);
+    Ok(Value::Undefined)
+}
+const REL_LIST: M = M::GetSet(
+    "relList",
+    |vm, this, _| {
+        let n = element(vm, this)?;
+        Ok(token_list(vm, n, "rel", 23))
+    },
+    |vm, this, args| put_tokens(vm, this, args, "rel"),
+);
 
 // ---- images ------------------------------------------------------------
 
 /// The key of the image that an element shows.
 fn shown(core: &Core, n: NodeId) -> Option<&str> {
-    core.doc.element(n)?.current_src.as_deref()
+    let e = core.doc.element(n)?;
+    if e.is_html("input") {
+        return e.attr("src").filter(|_| is_image_button(e));
+    }
+    e.current_src.as_deref()
+}
+fn is_image_button(e: &rustium_dom::Element) -> bool {
+    e.is_html("input") && e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("image"))
 }
 fn image_size(core: &Core, n: NodeId) -> (f32, f32) {
     let waits = core.doc.element(n).is_some_and(|e| e.state.deferred && e.wanted.as_ref().is_none_or(|w| w.next.is_none()));
@@ -1152,6 +1182,9 @@ fn image_size(core: &Core, n: NodeId) -> (f32, f32) {
 /// The size an image is shown with, or its own.
 fn image_side(vm: &mut Vm, this: Value, height: bool) -> Res {
     let n = element(vm, this)?;
+    if core_ref(vm).doc.element(n).is_some_and(|e| e.is_html("input") && !is_image_button(e)) {
+        return Ok(Value::Num(0.0));
+    }
     super::frames::refit(vm);
     let core = core(vm);
     core.update();
@@ -1167,7 +1200,8 @@ fn image_side(vm: &mut Vm, this: Value, height: bool) -> Res {
         v[..end].parse::<i32>().ok().filter(|v| !minus || *v == 0)
     });
     let v = shown.map(f64::from).or(said.map(f64::from)).unwrap_or(if height { own.1 } else { own.0 } as f64);
-    Ok(Value::Num(v.round()))
+    let whole = if core.doc.is_html(n, "input") { v.floor() } else { v.round() };
+    Ok(Value::Num(whole))
 }
 fn set_count(vm: &mut Vm, this: Value, args: &[Value], name: &str) -> Res {
     let n = element(vm, this)?;
@@ -1726,6 +1760,12 @@ const HTML_ELEMENT: &[M] = &[
     M::Attr("lang", "lang", Text),
     M::Attr("dir", "dir", Keyword(&["ltr", "rtl", "auto"], "", "")),
     M::Attr("accessKey", "accesskey", Text),
+    M::Get("accessKeyLabel", |vm, this, _| {
+        let n = element(vm, this)?;
+        let key = core(vm).doc.attr(n, "accesskey").and_then(|k| k.split_ascii_whitespace().find(|k| k.chars().count() == 1));
+        let label = key.map_or(String::new(), |k| format!("Alt+{}", k.to_uppercase()));
+        string(vm, label)
+    }),
     M::Attr("enterKeyHint", "enterkeyhint", Keyword(&["enter", "done", "go", "next", "previous", "search", "send"], "", "")),
     M::Attr("inputMode", "inputmode", Keyword(&["none", "text", "tel", "url", "email", "numeric", "decimal", "search"], "", "")),
     M::Attr("autocapitalize", "autocapitalize", Text),
@@ -1919,10 +1959,14 @@ pub(super) fn install(vm: &mut Vm) {
     }
 }
 
-const BLOCKING: M = M::Get("blocking", |vm, this, _| {
-    let n = element(vm, this)?;
-    Ok(token_list(vm, n, "blocking", 28))
-});
+const BLOCKING: M = M::GetSet(
+    "blocking",
+    |vm, this, _| {
+        let n = element(vm, this)?;
+        Ok(token_list(vm, n, "blocking", 28))
+    },
+    |vm, this, args| put_tokens(vm, this, args, "blocking"),
+);
 const fn def(class: u32, members: &'static [M]) -> Def {
     Def { class, ctor: None, members }
 }
@@ -1971,7 +2015,7 @@ pub(super) const DEFS: &[Def] = &[
         ],
     ),
     def(c::HTML_AREA, HYPERLINK),
-    def(c::HTML_AREA, &[M::Attr("noHref", "nohref", Flag)]),
+    def(c::HTML_AREA, &[M::Attr("noHref", "nohref", Flag), M::Attr("hreflang", "hreflang", Text)]),
     texts!(c::HTML_AREA, "alt" "alt", "coords" "coords", "shape" "shape"),
     def(c::HTML_IMAGE, IMAGE),
     def(c::HTML_SCRIPT, SCRIPT),
@@ -2106,10 +2150,14 @@ pub(super) const DEFS: &[Def] = &[
             M::Attr("imageSrcset", "imagesrcset", Text),
             M::Attr("imageSizes", "imagesizes", Text),
             M::Attr("disabled", "disabled", Flag),
-            M::Get("sizes", |vm, this, _| {
-                let n = html(vm, this, &["link"])?;
-                Ok(token_list(vm, n, "sizes", 25))
-            }),
+            M::GetSet(
+                "sizes",
+                |vm, this, _| {
+                    let n = html(vm, this, &["link"])?;
+                    Ok(token_list(vm, n, "sizes", 25))
+                },
+                |vm, this, args| put_tokens(vm, this, args, "sizes"),
+            ),
         ],
     ),
     def(c::HTML_STYLE, &[BLOCKING]),

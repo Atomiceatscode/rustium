@@ -242,6 +242,9 @@ pub(crate) fn copy_value(dst: &mut ComputedStyle, src: &ComputedStyle, name: &'s
     if copy(dst, src, name).is_none() {
         dst.set_raw(name, src.raw(name).cloned());
     }
+    if name == "transform-origin" {
+        dst.transform_depth = src.transform_depth;
+    }
 }
 
 /// Properties whose fields do not tell everything that was said, which is kept as well.
@@ -263,6 +266,9 @@ fn has_more_to_say(name: &str, value: &[Token]) -> bool {
 
 /// Copies any longhand.
 pub(crate) fn assign(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
+    if name == "transform-origin" {
+        dst.transform_depth = src.transform_depth;
+    }
     if name.starts_with("--") {
         let vars = crate::fast::Vars::with(
             &dst.text.vars,
@@ -1038,8 +1044,19 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
             set!(s.text_mut().text_align, v)
         }
         "text-indent" => {
-            let v = c.lp()?;
-            set!(s.text_mut().text_indent, v)
+            let (mut by, mut hanging, mut each_line) = (None, false, false);
+            while !c.done() {
+                if !hanging && c.eat_ident("hanging") {
+                    hanging = true;
+                } else if !each_line && c.eat_ident("each-line") {
+                    each_line = true;
+                } else if by.is_none() {
+                    by = Some(c.lp()?);
+                } else {
+                    return None;
+                }
+            }
+            set!(s.text_mut().text_indent, TextIndent { by: by?, hanging, each_line, later: false })
         }
         "text-transform" => {
             let mut v = TextTransform::default();

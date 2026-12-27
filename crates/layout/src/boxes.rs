@@ -622,8 +622,9 @@ impl Builder<'_> {
         // An image that is none is a box around its text. It is as large as it
         // should be if there is no text, or in old pages.
         let given = |a: &str| e.attr(a).is_some_and(|v| !v.trim().is_empty());
-        let none = e.is_html("img") && (e.state.broken || e.current_src.as_deref().is_none_or(str::is_empty) && !given("src") && !given("srcset")) && shown_instead(e, &style).is_none();
-        let alt = e.attr("alt");
+        let button = e.is_html("input") && e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("image"));
+        let none = (e.is_html("img") || button) && (e.state.broken || e.current_src.as_deref().is_none_or(str::is_empty) && !given("src") && !given("srcset")) && shown_instead(e, &style).is_none();
+        let alt = e.attr("alt").or(if button { e.attr("value").or(e.attr("title")).or(Some("Submit")) } else { None });
         let words = alt.or(e.attr("title")).unwrap_or("");
         let sides = [&style.width, &style.height].into_iter().filter(|s| !matches!(s, Size::Auto)).count();
         let quirks = self.doc.quirks == rustium_dom::QuirksMode::Quirks;
@@ -1107,9 +1108,9 @@ impl Builder<'_> {
         } else {
             let first = items || out.iter().all(|&k| self.is_neutral(k));
             let id = self.anonymous(BoxKind::InlineContainer, style, Display::Block, run);
-            if !first && style.text.text_indent != Lp::ZERO {
-                // Only the first line of the block is indented.
-                Rc::make_mut(&mut self.tree.get_mut(id).style).text_mut().text_indent = Lp::ZERO;
+            if !first && style.text.text_indent.by != Lp::ZERO {
+                // These lines are not the first ones of the block.
+                Rc::make_mut(&mut self.tree.get_mut(id).style).text_mut().text_indent.later = true;
             }
             out.push(id);
         }

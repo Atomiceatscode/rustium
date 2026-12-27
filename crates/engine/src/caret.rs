@@ -125,7 +125,7 @@ impl Core {
                 LineHeight::Px(p) => p,
             };
             let (left, right) = (r.x0 + e(3), r.x1 - e(1));
-            let (indent, rtl) = (s.text.text_indent.resolve(right - left), s.text.rtl);
+            let (indent, rtl) = (if s.text.text_indent.applies(true, false) { s.text.text_indent.by.resolve(right - left) } else { 0.0 }, s.text.rtl);
             let x = match s.text.text_align {
                 TextAlign::Center | TextAlign::BlockCenter => (left + right + if rtl { -indent } else { indent }) / 2.0,
                 TextAlign::Right | TextAlign::BlockRight if !rtl => right,

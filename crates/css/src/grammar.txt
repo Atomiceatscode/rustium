@@ -165,7 +165,8 @@ corner-top-left-shape corner-top-right-shape corner-bottom-right-shape corner-bo
 field-sizing: fixed | content
 filter backdrop-filter: none | <filter>+
 flex-basis: auto | content | <size>
-flex-flow: [ row | row-reverse | column | column-reverse ] || [ nowrap | wrap | wrap-reverse ]
+flex-flow: [ row | row-reverse | column | column-reverse ] || [ [ [ wrap^ | wrap-reverse ]? && balance ] | nowrap | wrap | wrap-reverse ]
+text-indent: <lp> && hanging? && each-line?
 flex: none | auto | <number+> <number+> <zero> | <number+> <number+>? || [ auto | content | <unit-size> ]
 flood-color lighting-color stop-color: <color>
 flood-opacity stop-opacity: <np>
