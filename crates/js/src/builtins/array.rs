@@ -1000,24 +1000,47 @@ impl Vm {
     /// A stable sort whose comparison can fail.
     pub(crate) fn merge_sort<T: Copy>(&mut self, v: &mut Vec<T>, cmp: &mut impl FnMut(&mut Vm, T, T) -> Res<Ordering>) -> Res<()> {
         let n = v.len();
-        // Short runs are sorted by insertion.
-        const RUN: usize = 8;
-        for start in (0..n).step_by(RUN) {
-            for i in start + 1..(start + RUN).min(n) {
-                let x = v[i];
-                let mut j = i;
-                while j > start && cmp(self, v[j - 1], x)? == Ordering::Greater {
-                    v[j] = v[j - 1];
-                    j -= 1;
+        // What is in order already stays, and short runs are made longer by
+        // insertion.
+        const RUN: usize = 12;
+        let mut ends: Vec<usize> = Vec::new();
+        let mut start = 0;
+        while start < n {
+            let mut end = start + 1;
+            if end < n {
+                let falls = cmp(self, v[start], v[end])? == Ordering::Greater;
+                end += 1;
+                while end < n && (cmp(self, v[end - 1], v[end])? == Ordering::Greater) == falls {
+                    end += 1;
                 }
-                v[j] = x;
+                if falls {
+                    v[start..end].reverse();
+                }
             }
+            for i in end..(start + RUN).min(n) {
+                let x = v[i];
+                let (mut a, mut b) = (start, i);
+                while a < b {
+                    let mid = (a + b) / 2;
+                    if cmp(self, v[mid], x)? == Ordering::Greater {
+                        b = mid;
+                    } else {
+                        a = mid + 1;
+                    }
+                }
+                v.copy_within(a..i, a + 1);
+                v[a] = x;
+                end = i + 1;
+            }
+            ends.push(end);
+            start = end;
         }
-        let mut width = RUN;
-        while width < n {
+        while ends.len() > 1 {
             let mut out = Vec::with_capacity(n);
-            for start in (0..n).step_by(width * 2) {
-                let (mid, end) = ((start + width).min(n), (start + 2 * width).min(n));
+            let mut merged = Vec::with_capacity(ends.len() / 2 + 1);
+            let mut start = 0;
+            for pair in ends.chunks(2) {
+                let (mid, end) = (pair[0], *pair.last().unwrap());
                 let (mut i, mut j) = (start, mid);
                 while i < mid && j < end {
                     if cmp(self, v[i], v[j])? == Ordering::Greater {
@@ -1030,9 +1053,11 @@ impl Vm {
                 }
                 out.extend_from_slice(&v[i..mid]);
                 out.extend_from_slice(&v[j..end]);
+                merged.push(end);
+                start = end;
             }
             *v = out;
-            width *= 2;
+            ends = merged;
         }
         Ok(())
     }

@@ -1342,8 +1342,17 @@ fn from_units(t: &str, from: u32, to: u32) -> String {
     String::from_utf16_lossy(&units)
 }
 fn inner_text(core: &mut Core, n: NodeId) -> String {
-    core.update();
-    if core.styles.get(n).is_none_or(|s| s.display == Display::None) || !core.in_page(n) {
+    if !core.in_page(n) {
+        return core.doc.text_content(n);
+    }
+    // Styles tell nearly everything; where boxes are matters only to those
+    // that are left out while they are far away.
+    core.settle_styles();
+    let auto = |core: &Core, n: NodeId| core.styles.get(n).is_some_and(|s| !s.raw.is_empty() && s.content_visibility() == rustium_css::style::Skipping::Auto);
+    if auto(core, n) || core.doc.descendants(n).any(|k| auto(core, k)) {
+        core.update();
+    }
+    if core.styles.get(n).is_none_or(|s| s.display == Display::None) {
         return core.doc.text_content(n);
     }
     shown_text(core, n, None)

@@ -44,6 +44,16 @@ fn quick_paths() {
         ("var s = 'aé€', out = ''; for (var i = 0; i <= s.length; i++) out += s[i] + s.charCodeAt(i) + ' '", "a97 é233 €8364 NaN "),
         ("var out = 1, f = (r = (async e => (await g(e)).x)) => {}, g = (a, r = async e => await a) => r", "1"),
         ("var a = []; a[0] = 1; a[3] = 2; Array.prototype[1] = 'p'; var out = a.join() + a.length; delete Array.prototype[1]", "1,p,,24"),
+        // Names that are worked out, on all kinds of values.
+        ("var k = 'len' + 'gth', r = []; for (var v of ['abc', new String('ab'), [1], Object.create(Array.prototype), new Uint8Array(4), x => x, 5, 'q']) { r.push(v[k], v.length) } var out = r.join()", "3,3,2,2,1,1,0,0,4,4,1,1,,,1,1"),
+        ("function A() {} var k = 'm', a = new A, r = [a[k], a[k]]; A.prototype.m = 1; r.push(a[k]); Object.prototype.z = 2; r.push(a['z']); A.prototype.z = 3; r.push(a['z']); delete A.prototype.z; r.push(a['z']); a.m = 4; r.push(a[k]); delete a.m; r.push(a[k]); delete Object.prototype.z; r.push(a['z']); var out = r.join()", ",,1,2,3,2,4,1,"),
+        // Sorting is stable, whatever is in order already.
+        ("var a = Array.from({ length: 500 }, (_, i) => [i < 200 ? i >> 3 : i < 350 ? 400 - i : i * 7919 % 31, i]); a.sort((x, y) => x[0] - y[0]); var out = a.every((x, i) => !i || a[i - 1][0] < x[0] || a[i - 1][0] === x[0] && a[i - 1][1] < x[1]) + '' + new Set(a.map(x => x[1])).size", "true500"),
+        // Names that are worked out, on all kinds of values.
+        ("var k = 'len' + 'gth', r = []; for (var v of ['abc', new String('ab'), [1], Object.create(Array.prototype), new Uint8Array(4), x => x, 5, 'q']) { r.push(v[k], v.length) } var out = r.join()", "3,3,2,2,1,1,0,0,4,4,1,1,,,1,1"),
+        ("function A() {} var k = 'm', a = new A, r = [a[k], a[k]]; A.prototype.m = 1; r.push(a[k]); Object.prototype.z = 2; r.push(a['z']); A.prototype.z = 3; r.push(a['z']); delete A.prototype.z; r.push(a['z']); a.m = 4; r.push(a[k]); delete a.m; r.push(a[k]); delete Object.prototype.z; r.push(a['z']); var out = r.join()", ",,1,2,3,2,4,1,"),
+        // Sorting is stable, whatever is in order already.
+        ("var a = Array.from({ length: 500 }, (_, i) => [i < 200 ? i >> 3 : i < 350 ? 400 - i : i * 7919 % 31, i]); a.sort((x, y) => x[0] - y[0]); var out = a.every((x, i) => !i || a[i - 1][0] < x[0] || a[i - 1][0] === x[0] && a[i - 1][1] < x[1]) + '' + new Set(a.map(x => x[1])).size", "true500"),
     ] {
         assert_eq!(run(source), want, "{source}");
     }

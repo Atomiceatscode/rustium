@@ -20,6 +20,8 @@ pub(crate) const OWN: u32 = u32::MAX;
 pub(crate) const ADD: u32 = u32::MAX - 1;
 /// A script-level lexical variable, whose number is in `slot`.
 pub(crate) const LEXICAL: u32 = u32::MAX - 2;
+/// Neither the receiver nor its prototypes have it, in `Heap::places` only.
+const NOWHERE: u32 = u32::MAX - 3;
 /// Added to `Cache::slot` for a property with a getter.
 pub(crate) const GETTER: u32 = 1 << 31;
 
@@ -1572,6 +1574,9 @@ impl Vm {
     // ---- property access ----------------------------------------------
 
     pub(crate) fn get_prop(&mut self, code: &Code, v: Value, name: Atom, c: u16) -> Res {
+        self.get_named(v, name, code.caches.get(c as usize))
+    }
+    fn get_named(&mut self, v: Value, name: Atom, site: Option<&Cell<Cache>>) -> Res {
         let key = PropKey::Str(name);
         let start = match v {
             Value::Obj(o) => o,
@@ -1582,6 +1587,24 @@ impl Vm {
         };
         let first = &self.heap.objs[start.i()];
         let shape = first.shape;
+        let place = (shape.0.wrapping_mul(0x9E37_79B1) ^ name.0.wrapping_mul(0x85EB_CA77)) as usize >> 7 & 2047;
+        let (known, cache) = self.heap.places[place];
+        // Some have members that no shape knows of.
+        let plain = name != a::LENGTH && !matches!(first.kind, Kind::Host(_) | Kind::Proxy { .. } | Kind::Module(_) | Kind::String(_) | Kind::TypedArray(_));
+        if known == name.0 && cache.shape == shape.0 && plain {
+            let found = match cache.holder {
+                OWN => first.slots[(cache.slot & !GETTER) as usize],
+                _ if cache.epoch != self.heap.epoch => Value::Empty,
+                NOWHERE => return Ok(Value::Undefined),
+                h => self.heap.objs[h as usize].slots[(cache.slot & !GETTER) as usize],
+            };
+            if !found.is_empty() && cache.slot & GETTER == 0 {
+                if let Some(site) = site {
+                    site.set(cache);
+                }
+                return Ok(found);
+            }
+        }
         // A shape that belongs to one object changes without notice, unless
         // the object is a prototype.
         let stable = !self.heap.shapes.get(shape).unique;
@@ -1608,10 +1631,14 @@ impl Vm {
                     return self.get_with(start, key, v);
                 }
                 let getter = (attrs & ACCESSOR != 0).then(|| self.accessor_parts(found).0);
-                if let (Some(cache), true, true) = (code.caches.get(c as usize), cacheable, !matches!(getter, Some(Value::Undefined))) {
+                if cacheable && !matches!(getter, Some(Value::Undefined)) {
                     let holder = if cur == start && stable { OWN } else { cur.0 };
                     let slot = slot as u32 | if getter.is_some() { GETTER } else { 0 };
-                    cache.set(Cache { shape: shape.0, holder, slot, epoch: self.heap.epoch });
+                    let cache = Cache { shape: shape.0, holder, slot, epoch: self.heap.epoch };
+                    self.heap.places[place] = (name.0, cache);
+                    if let Some(site) = site {
+                        site.set(cache);
+                    }
                 }
                 return match getter {
                     None => Ok(found),
@@ -1621,7 +1648,12 @@ impl Vm {
             }
             match self.heap.shapes.get(obj.shape).proto {
                 Some(p) => cur = p,
-                None => return Ok(Value::Undefined),
+                None => {
+                    if cacheable {
+                        self.heap.places[place] = (name.0, Cache { shape: shape.0, holder: NOWHERE, slot: 0, epoch: self.heap.epoch });
+                    }
+                    return Ok(Value::Undefined);
+                }
             }
         }
     }
@@ -1739,8 +1771,10 @@ impl Vm {
             let k = if k.as_obj().is_some() { "[object]".into() } else { self.describe(k) };
             return Err(self.type_error(format!("Cannot read properties of {what} (reading '{}')", k.trim_matches('"'))));
         }
-        let key = self.to_key(k)?;
-        self.get_v(o, key)
+        match self.to_key(k)? {
+            PropKey::Str(name) if matches!(o, Value::Obj(_)) => self.get_named(o, name, None),
+            key => self.get_v(o, key),
+        }
     }
     pub(crate) fn set_elem_op(&mut self, o: Value, k: Value, v: Value, strict: bool) -> Res<()> {
         if o.is_nullish() {

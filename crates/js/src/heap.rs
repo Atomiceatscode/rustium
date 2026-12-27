@@ -860,6 +860,9 @@ pub struct Heap {
     pub temps: Vec<Value>,
     /// Changes whenever a prototype gains or loses a property.
     pub epoch: u32,
+    /// Where properties were found last, by shape and name, for places in
+    /// programs that see many shapes or names.
+    pub(crate) places: Box<[(u32, crate::code::Cache); 2048]>,
     /// Rough number of bytes allocated since the last collection.
     pub allocated: usize,
     pub threshold: usize,
@@ -921,6 +924,7 @@ impl Default for Heap {
             chars: Vec::new(),
             temps: Vec::new(),
             epoch: 1,
+            places: Box::new([(0, Default::default()); 2048]),
             watched: std::env::var_os("RUSTIUM_STRESS").is_some(),
             allocated: 0,
             threshold: 64 << 20,
