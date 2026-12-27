@@ -207,7 +207,13 @@ fn part(vm: &mut Vm, s: StrId, from: f64, to: f64) -> Value {
     if from == 0.0 && to == vm.heap.str_len(s) as f64 {
         return Value::Str(s);
     }
-    let t = vm.heap.str(s).slice(from as usize, to as usize);
+    let (from, to) = (from as usize, to as usize);
+    let mut some = [0; 15];
+    if let (1..=15, Some(all)) = (to - from, vm.heap.narrow(s)) {
+        some[..to - from].copy_from_slice(&all[from..to]);
+        return Value::Str(vm.heap.new_narrow(&some[..to - from]));
+    }
+    let t = vm.heap.str(s).slice(from, to);
     vm.new_str(t)
 }
 

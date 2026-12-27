@@ -171,6 +171,15 @@ impl Vm {
         o
     }
 
+    /// An empty array with room for some elements.
+    pub fn array_for(&mut self, n: usize) -> ObjId {
+        let o = self.heap.new_obj(self.array_shape, Kind::Array { len: 0, fixed: false });
+        if let Elems::Dense(v) = &mut self.heap.objs[o.i()].elems {
+            v.reserve(n);
+        }
+        o
+    }
+
     pub fn accessor(&mut self, get: Value, set: Value) -> Value {
         Value::Obj(self.heap.new_obj(ShapeId(1), Kind::Accessor { get, set }))
     }

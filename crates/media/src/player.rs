@@ -3,6 +3,7 @@
 use crate::buffer::{Buffer, Ranges};
 use crate::system::{self, Decoder, Speaker};
 use crate::lock::Keys;
+use crate::raw::Raw;
 use crate::{Packet, Track};
 use rustium_paint::Bitmap;
 use std::collections::VecDeque;
@@ -265,6 +266,11 @@ impl Drop for Player {
 struct Stream {
     video: bool,
     decoder: Option<(Arc<Track>, Decoder)>,
+    /// What decodes the opacity of the pictures, if they have one, what came
+    /// out of it, and the pictures that wait for theirs.
+    veil: Option<Decoder>,
+    masks: Vec<(f64, Raw)>,
+    bare: Vec<Decoded>,
     /// The next packet, by its decoding time.
     at: i64,
     jump: u64,
@@ -289,7 +295,7 @@ enum Step {
 
 impl Stream {
     fn new(video: bool) -> Stream {
-        Stream { video, decoder: None, at: i64::MIN, jump: u64::MAX, drained: false, target: 0.0, end: 0.0, fed: false, redo: false }
+        Stream { video, decoder: None, veil: None, masks: Vec::new(), bare: Vec::new(), at: i64::MIN, jump: u64::MAX, drained: false, target: 0.0, end: 0.0, fed: false, redo: false }
     }
 
     /// Follows a jump of the clock. Whether there was one.
@@ -304,10 +310,47 @@ impl Stream {
         };
         (self.jump, self.at, self.target, self.drained) = (s.jumps, at, t, false);
         (self.end, self.fed, self.redo) = (t, false, false);
+        self.flush();
+        true
+    }
+    fn flush(&mut self) {
         if let Some((_, d)) = &mut self.decoder {
             d.flush();
         }
-        true
+        if let Some(d) = &mut self.veil {
+            d.flush();
+        }
+        self.masks.clear();
+        self.bare.clear();
+    }
+
+    /// Gives pictures the opacity that came apart from them. Those whose
+    /// opacity isn't there yet wait for it, unless this is the end.
+    fn cover(&mut self, new: Vec<Decoded>, veils: Vec<Decoded>, end: bool) -> Vec<Decoded> {
+        if self.veil.is_none() {
+            return new;
+        }
+        self.masks.extend(veils.into_iter().filter_map(|d| if let Decoded::Raw { pts, raw } = d { Some((pts, raw)) } else { None }));
+        self.bare.extend(new);
+        let last = self.masks.iter().fold(f64::MIN, |l, m| l.max(m.0));
+        let mut out = Vec::new();
+        for mut d in std::mem::take(&mut self.bare) {
+            if let Decoded::Video { pts, bitmap, .. } = &mut d {
+                match self.masks.iter().position(|m| (m.0 - *pts).abs() < 0.0005) {
+                    Some(i) => veil(bitmap, &self.masks.swap_remove(i).1),
+                    None if !end && last < *pts => {
+                        self.bare.push(d);
+                        continue;
+                    }
+                    None => {}
+                }
+            }
+            out.push(d);
+        }
+        if self.masks.len() > 32 {
+            self.masks.drain(..16);
+        }
+        out
     }
 
     fn next(&mut self, s: &mut State) -> Option<Packet> {
@@ -320,10 +363,11 @@ impl Stream {
             // Decodes again what this one refers to, but shows only what is
             // new.
             self.target = self.target.max(self.end - 0.001);
-            if let Some((_, d)) = &mut self.decoder {
-                d.flush();
-            }
-            (t, p) = b.from(b.start_for(p.pts)?)?;
+            let pts = p.pts;
+            self.flush();
+            let at = s.buffer(self.video).start_for(pts)?;
+            let b = s.buffer(self.video);
+            (t, p) = b.from(at)?;
         }
         let mut p = p.clone();
         if let Some(l) = &p.lock {
@@ -349,8 +393,10 @@ impl Stream {
     }
     fn drain(&mut self) -> Vec<Decoded> {
         let Some((t, d)) = &mut self.decoder else { return Vec::new() };
-        let mut out = d.drain();
-        fit(&mut out, t);
+        let (t, out) = (t.clone(), d.drain());
+        let veils = self.veil.as_mut().map_or_else(Vec::new, |d| d.drain());
+        let mut out = self.cover(out, veils, true);
+        fit(&mut out, &t);
         out
     }
 
@@ -366,19 +412,28 @@ impl Stream {
         (self.drained, self.fed) = (false, true);
         let mut out = Vec::new();
         if self.decoder.as_ref().is_none_or(|(t, _)| !Arc::ptr_eq(t, &p.track)) {
-            if let Some((t, mut old)) = self.decoder.take() {
-                out = old.drain();
-                fit(&mut out, &t);
-            }
+            out = self.drain();
+            (self.decoder, self.veil) = (None, None);
             match Decoder::new(&p.track) {
                 Some(d) => self.decoder = Some((p.track.clone(), d)),
                 None => return Step::Broken,
             }
         }
         if let Some((t, d)) = &mut self.decoder {
-            let old = out.len();
-            d.push(&p, &mut out);
-            fit(&mut out[old..], t);
+            let t = t.clone();
+            let (mut new, mut veils) = (Vec::new(), Vec::new());
+            d.push(&p, &mut new);
+            if let Some(a) = p.alpha.clone() {
+                if self.veil.is_none() {
+                    self.veil = Decoder::raw(&t, false);
+                }
+                if let Some(d) = &mut self.veil {
+                    d.push(&Packet { data: a, alpha: None, ..p }, &mut veils);
+                }
+            }
+            let mut new = self.cover(new, veils, false);
+            fit(&mut new, &t);
+            out.extend(new);
         }
         Step::Got(out)
     }
@@ -394,9 +449,30 @@ fn fit(list: &mut [Decoded], t: &Track) {
     }
 }
 
+/// Takes the brightness of one picture for the opacity of another.
+fn veil(b: &mut Bitmap, mask: &Raw) {
+    let (w, h) = (b.width as usize, b.height as usize);
+    let Some(&(start, line)) = mask.planes.first().filter(|_| mask.size == (w, h) && mask.layout.bits == 8) else { return };
+    if mask.bytes.len() < start + line * h.saturating_sub(1) + w {
+        return;
+    }
+    let mut exact = Vec::with_capacity(w * h);
+    for (y, row) in b.pixels.chunks_exact_mut(w.max(1)).enumerate() {
+        for (p, &a) in row.iter_mut().zip(&mask.bytes[start + line * y..]) {
+            let c = p.map(|c| (c as u32 * a as u32 + 127) as u32 / 255).map(|c| c as u8);
+            exact.push([p[0], p[1], p[2], a]);
+            *p = [c[0], c[1], c[2], a];
+        }
+    }
+    b.exact = Some(rustium_paint::Exact::Pixels(exact.into()));
+}
+
 /// Turns a picture to the right by some quarters.
 fn turn(b: &mut Bitmap, quarters: u8) {
     let (w, h) = (b.width as usize, b.height as usize);
+    if quarters > 0 {
+        b.exact = None;
+    }
     let old = &b.pixels;
     b.pixels = match quarters {
         1 => (0..w).flat_map(|x| (0..h).rev().map(move |y| old[y * w + x])).collect(),

@@ -797,8 +797,14 @@ pub enum Kind {
     Free,
 }
 
+/// How many characters fit into the place of a string itself.
+const SHORT: usize = 15;
+
 enum StrData {
     Flat(Str),
+    /// A few Latin-1 characters, which take no memory of their own until
+    /// somebody asks for them as a `Str`.
+    Short(u8, [u8; SHORT]),
     /// A concatenation that nobody has looked at yet.
     Rope(StrId, StrId, u32),
     Free,
@@ -1091,6 +1097,26 @@ impl Heap {
         self.new_cell(StrData::Flat(s))
     }
 
+    /// The string of some Latin-1 characters.
+    pub fn new_narrow(&mut self, s: &[u8]) -> StrId {
+        if s.len() == 1 || s.len() > SHORT {
+            return self.new_str(Str::Narrow(Rc::from(s)));
+        }
+        let mut all = [0; SHORT];
+        all[..s.len()].copy_from_slice(s);
+        self.allocated += 48;
+        self.new_cell(StrData::Short(s.len() as u8, all))
+    }
+    /// The characters of a string that is flat and only has Latin-1 ones.
+    #[inline]
+    pub fn narrow(&self, id: StrId) -> Option<&[u8]> {
+        match &self.strs[id.i()].data {
+            StrData::Short(n, s) => s.get(..*n as usize),
+            StrData::Flat(Str::Narrow(s)) => Some(s),
+            _ => None,
+        }
+    }
+
     pub fn new_env(&mut self, parent: EnvId, vars: Vec<Value>) -> EnvId {
         self.allocated += 48 + vars.len() * 16;
         let e = Env { parent, old: false, vars };
@@ -1163,6 +1189,7 @@ impl Heap {
     pub fn str_len(&self, id: StrId) -> usize {
         match &self.strs[id.i()].data {
             StrData::Flat(s) => s.len(),
+            StrData::Short(n, _) => *n as usize,
             StrData::Rope(_, _, n) => *n as usize,
             StrData::Free => 0,
         }
@@ -1173,11 +1200,17 @@ impl Heap {
         if let StrData::Flat(s) = &self.strs[id.i()].data {
             return s.clone();
         }
+        if let StrData::Short(n, s) = &self.strs[id.i()].data {
+            let s = Str::Narrow(Rc::from(&s[..*n as usize]));
+            self.strs[id.i()].data = StrData::Flat(s.clone());
+            return s;
+        }
         let mut buf = StrBuf::new();
         let mut todo = vec![id];
         while let Some(i) = todo.pop() {
             match &self.strs[i.i()].data {
                 StrData::Flat(s) => buf.push_js(s),
+                StrData::Short(n, s) => buf.push_narrow(&s[..*n as usize]),
                 StrData::Rope(a, b, _) => todo.extend([*b, *a]),
                 StrData::Free => {}
             }
@@ -1191,8 +1224,10 @@ impl Heap {
     /// The code unit at `i` of a string.
     #[inline]
     pub fn unit_at(&mut self, id: StrId, i: usize) -> Option<u16> {
-        if let StrData::Flat(s) = &self.strs[id.i()].data {
-            return (i < s.len()).then(|| s.at(i));
+        match &self.strs[id.i()].data {
+            StrData::Flat(s) => return (i < s.len()).then(|| s.at(i)),
+            StrData::Short(n, s) => return (i < *n as usize).then(|| s[i] as u16),
+            _ => {}
         }
         let s = self.str(id);
         (i < s.len()).then(|| s.at(i))
@@ -1217,12 +1252,11 @@ impl Heap {
             return None;
         }
         if n + m < 24 {
-            if let (StrData::Flat(Str::Narrow(x)), StrData::Flat(Str::Narrow(y))) = (&self.strs[a.i()].data, &self.strs[b.i()].data) {
+            if let (Some(x), Some(y)) = (self.narrow(a), self.narrow(b)) {
                 let mut all = [0u8; 24];
                 all[..n].copy_from_slice(x);
                 all[n..n + m].copy_from_slice(y);
-                let s = Str::Narrow(Rc::from(&all[..n + m]));
-                return Some(self.new_str(s));
+                return Some(self.new_narrow(&all[..n + m]));
             }
             let (x, y) = (self.str(a), self.str(b));
             let mut buf = StrBuf::new();
@@ -1254,22 +1288,24 @@ impl Heap {
         if let Some(a) = self.strs[id.i()].atom {
             return a;
         }
-        let s = self.str(id);
-        let a = self.atoms.add(s);
+        let a = match &self.strs[id.i()].data {
+            StrData::Short(n, s) => self.atoms.add_narrow(&s[..*n as usize]),
+            _ => {
+                let s = self.str(id);
+                self.atoms.add(s)
+            }
+        };
         self.strs[id.i()].atom = Some(a);
         a
     }
 
     /// The property key for a string.
     pub fn str_key(&mut self, id: StrId) -> PropKey {
-        let cell = &self.strs[id.i()];
-        if let StrData::Flat(s) = &cell.data {
-            if let Some(i) = s.array_index() {
-                return PropKey::Index(i);
-            }
-            if let Some(a) = cell.atom {
-                return PropKey::Str(a);
-            }
+        if let Some(s) = self.narrow(id) {
+            return match crate::string::array_index(s) {
+                Some(i) => PropKey::Index(i),
+                None => PropKey::Str(self.str_atom(id)),
+            };
         }
         let s = self.str(id);
         match s.array_index() {
@@ -1740,7 +1776,7 @@ impl Heap {
             o.slots = Vec::new();
         }
         match &mut o.elems {
-            Elems::Dense(v) if v.capacity() == 0 => {}
+            Elems::Dense(v) if v.capacity() <= 8 => v.clear(),
             e => *e = Elems::Dense(Vec::new()),
         }
         (o.shape, o.extensible, o.closed, o.old, o.is_proto) = (ShapeId(0), true, 0, false, false);
@@ -1751,6 +1787,12 @@ impl Heap {
             e.vars = Vec::new();
         }
         (e.parent, e.old) = (FREE_ENV, false);
+    }
+    /// Gives back a buffer for elements that an earlier object left behind.
+    fn tidy(o: &mut Object) {
+        if matches!(&o.elems, Elems::Dense(v) if v.is_empty() && v.capacity() > 0) {
+            o.elems = Elems::Dense(Vec::new());
+        }
     }
     /// About how many bytes something takes.
     fn weigh_obj(o: &Object) -> usize {
@@ -1777,6 +1819,7 @@ impl Heap {
             let o = &mut self.objs[i];
             if m.objs[i] {
                 o.old = true;
+                Self::tidy(o);
                 live += Self::weigh_obj(o);
             } else if !matches!(o.kind, Kind::Free) {
                 self.drop_obj(i);
@@ -1825,6 +1868,7 @@ impl Heap {
             if m.objs[i] {
                 let o = &mut self.objs[i];
                 o.old = true;
+                Self::tidy(o);
                 kept += Self::weigh_obj(o);
             } else {
                 self.drop_obj(i);

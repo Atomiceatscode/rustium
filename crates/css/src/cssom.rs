@@ -2256,6 +2256,31 @@ pub fn transform_text(l: &[Transform]) -> String {
     };
     list(l, "none", one).replace("), ", ") ")
 }
+/// The same in the shortest functions, as `commitStyles()` writes it. `None`
+/// if only a matrix can say it.
+pub fn transform_short(l: &[Transform]) -> Option<String> {
+    let nothing = |v: &Lp| matches!(&*lp(v), "0px");
+    let one = |t: &Transform| {
+        Some(match t {
+            Transform::Mix(..) | Transform::Sum(..) => return None,
+            Transform::Translate(x, y) if nothing(y) => format!("translate({})", lp(x)),
+            Transform::Translate(x, y) if nothing(x) => format!("translateY({})", lp(y)),
+            Transform::Translate3(x, y, z) if nothing(x) && nothing(y) => format!("translateZ({})", px(*z)),
+            Transform::Scale(x, y) if x == y => format!("scale({})", num(*x)),
+            Transform::Scale(x, 1.0) => format!("scaleX({})", num(*x)),
+            Transform::Scale(1.0, y) => format!("scaleY({})", num(*y)),
+            Transform::Scale3([1.0, 1.0, z]) => format!("scaleZ({})", num(*z)),
+            Transform::Rotate3([1.0, 0.0, 0.0, a]) => format!("rotateX({}deg)", num(*a)),
+            Transform::Rotate3([0.0, 1.0, 0.0, a]) => format!("rotateY({}deg)", num(*a)),
+            Transform::Rotate3([0.0, 0.0, 1.0, a]) => format!("rotateZ({}deg)", num(*a)),
+            t => transform_text(std::slice::from_ref(t)),
+        })
+    };
+    if l.is_empty() {
+        return Some("none".into());
+    }
+    Some(l.iter().map(one).collect::<Option<Vec<_>>>()?.join(" "))
+}
 /// Any tokens as text.
 pub fn token_text(value: &[Token]) -> String {
     text(trim(value), false, false, true)

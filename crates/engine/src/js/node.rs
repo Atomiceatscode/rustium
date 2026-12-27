@@ -115,6 +115,21 @@ fn has_contents(doc: &Document, tree: NodeId, contents: NodeId) -> bool {
 
 /// Whether `node` may go into `parent` before `child` (§4.2.3).
 pub(super) fn check_insertion(vm: &mut Vm, parent: NodeId, node: NodeId, child: Option<NodeId>, replaced: Option<NodeId>) -> Res<()> {
+    may_insert(vm, parent, node, child, replaced)?;
+    let doc = &core(vm).doc;
+    let framed = matches!(doc.node(parent).data, NodeData::Document)
+        && doc.parent(node).is_some_and(|p| p != parent)
+        && doc.descendants(node).any(|n| doc.is_html(n, "iframe") || doc.is_html(n, "frame"));
+    if framed {
+        // Its frames unload as it leaves its old place, which may change the
+        // new one.
+        core(vm).remove(node);
+        settle(vm);
+        may_insert(vm, parent, node, child, replaced)?;
+    }
+    Ok(())
+}
+fn may_insert(vm: &mut Vm, parent: NodeId, node: NodeId, child: Option<NodeId>, replaced: Option<NodeId>) -> Res<()> {
     let core = core(vm);
     let doc = &core.doc;
     let hierarchy = |vm: &mut Vm, m: &str| Err(failed(vm, "HierarchyRequestError", m));

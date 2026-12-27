@@ -714,7 +714,7 @@ impl Vm {
                     }
                     Op::Array { d, n } => {
                         safe_point!();
-                        set!(d, Value::Obj(self.new_array(Vec::with_capacity(n as usize))));
+                        set!(d, Value::Obj(self.array_for(n as usize)));
                     }
                     Op::Push { o, s } => self.push_elem(r!(o), r!(s)),
                     Op::PushHole { o } => self.push_elem(r!(o), Value::Empty),
@@ -1596,7 +1596,7 @@ impl Vm {
         let place = (shape.0.wrapping_mul(0x9E37_79B1) ^ name.0.wrapping_mul(0x85EB_CA77)) as usize >> 7 & 2047;
         let (known, cache) = self.heap.places[place];
         // Some have members that no shape knows of.
-        let plain = name != a::LENGTH && !matches!(first.kind, Kind::Host(_) | Kind::Proxy { .. } | Kind::Module(_) | Kind::String(_) | Kind::TypedArray(_));
+        let plain = name != a::LENGTH && !matches!(first.kind, Kind::Host(_) | Kind::Proxy { .. } | Kind::Module(_) | Kind::TypedArray(_));
         if known == name.0 && cache.shape == shape.0 && plain {
             let found = match cache.holder {
                 OWN => first.slots[(cache.slot & !GETTER) as usize],
@@ -2050,14 +2050,21 @@ impl Vm {
         if !matches!(obj.kind, Kind::Array { .. }) || shape.proto != Some(self.p(P::Array)) {
             return false;
         }
-        let is = |o: ObjId, k: PropKey, f: P| {
-            let slot = self.heap.shapes.find(self.heap[o].shape, k);
-            slot.is_some_and(|(s, _)| matches!(self.heap[o].slots[s], Value::Obj(x) if x == self.p(f)))
-        };
         let key = PropKey::Sym(SYM_ITERATOR);
-        (shape.len == 0 || self.heap.shapes.find(obj.shape, key).is_none())
-            && is(self.p(P::Array), key, P::ArrayValues)
-            && is(self.p(P::ArrayIterator), a::NEXT.into(), P::ArrayIteratorNext)
+        let (array, iterator) = (self.p(P::Array), self.p(P::ArrayIterator));
+        if shape.len != 0 && self.heap.shapes.find(obj.shape, key).is_some() {
+            return false;
+        }
+        // Where the two methods are only changes with the prototypes.
+        let mut at = self.iteration.get();
+        if (at.0, at.1) != (self.heap.epoch, array) {
+            let slot = |o: ObjId, k: PropKey| self.heap.shapes.find(self.heap[o].shape, k).map(|(s, _)| s);
+            let (Some(x), Some(y)) = (slot(array, key), slot(iterator, a::NEXT.into())) else { return false };
+            at = (self.heap.epoch, array, x, y);
+            self.iteration.set(at);
+        }
+        let is = |o: ObjId, slot: usize, f: P| matches!(self.heap.objs[o.i()].slots.get(slot), Some(Value::Obj(x)) if *x == self.p(f));
+        is(array, at.2, P::ArrayValues) && is(iterator, at.3, P::ArrayIteratorNext)
     }
 
     pub fn iter_open(&mut self, v: Value) -> Res<Iter> {

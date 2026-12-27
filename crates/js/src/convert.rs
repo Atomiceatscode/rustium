@@ -163,7 +163,7 @@ impl Vm {
             Value::Str(s) => return Ok(s),
             Value::Num(n) => {
                 if n >= 0.0 && n < 10.0 && n.trunc() == n {
-                    return Ok(self.heap.new_str(Str::Narrow(Rc::from([b'0' + n as u8]))));
+                    return Ok(self.heap.unit_str(b'0' as u16 + n as u16));
                 }
                 if n.abs() < 1e15 && n.trunc() == n {
                     let (mut text, mut at, mut left) = ([0u8; 20], 20, n.abs() as u64);
@@ -177,7 +177,7 @@ impl Vm {
                         text[at] = b'-';
                     }
                     if at < 20 {
-                        return Ok(self.heap.new_str(Str::Narrow(Rc::from(&text[at..]))));
+                        return Ok(self.heap.new_narrow(&text[at..]));
                     }
                 }
                 return Ok(self.heap.new_str(number::to_string(n).into()));
@@ -291,7 +291,13 @@ impl Vm {
     // ---- comparison ---------------------------------------------------
 
     fn same_str(&mut self, x: StrId, y: StrId) -> bool {
-        x == y || self.heap.str_len(x) == self.heap.str_len(y) && self.heap.str(x) == self.heap.str(y)
+        if x == y {
+            return true;
+        }
+        match (self.heap.narrow(x), self.heap.narrow(y)) {
+            (Some(x), Some(y)) => x == y,
+            _ => self.heap.str_len(x) == self.heap.str_len(y) && self.heap.str(x) == self.heap.str(y),
+        }
     }
 
     pub fn strict_eq(&mut self, x: Value, y: Value) -> bool {
@@ -366,6 +372,9 @@ impl Vm {
         use Value::*;
         Ok(match (x, y) {
             (Str(x), Str(y)) => {
+                if let (Some(x), Some(y)) = (self.heap.narrow(x), self.heap.narrow(y)) {
+                    return Ok(Some(x.cmp(y)));
+                }
                 let (x, y) = (self.heap.str(x), self.heap.str(y));
                 Some(x.cmp(&y))
             }

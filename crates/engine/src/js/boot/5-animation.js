@@ -502,7 +502,7 @@ class Animation extends EventTarget {
     N.anim('commit', this.#i);
     const s = global.getComputedStyle(t), l = new Set(e.getKeyframes().flatMap((k) => Object.keys(k).slice(4).map(kebab)));
     // These say more than their used values.
-    const v = [...l].map((p) => [p, p === 'line-height' || p === 'transform' ? `${t.computedStyleMap().get(p)}` : s.getPropertyValue(p)]);
+    const v = [...l].map((p) => [p, p === 'line-height' ? `${t.computedStyleMap().get(p)}` : p === 'transform' && N.shortTransform(t) || s.getPropertyValue(p)]);
     N.anim('commit', 0);
     for (const [p, x] of v) t.style.setProperty(p, x);
   }

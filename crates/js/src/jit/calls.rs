@@ -104,18 +104,31 @@ pub extern "win64" fn call(e: &mut Entry, pc: u32) -> usize {
     match code.ops[pc] {
         Op::Call { d, f, n } => {
             let at = base + f as usize + 2;
-            let Value::Obj(id) = vm.stack[at - 2] else { return e.exit(pc) };
+            let Value::Obj(mut id) = vm.stack[at - 2] else { return e.exit(pc) };
+            let mut n = n as usize;
+            if let Kind::Bound { target, this, args } = &vm.heap.objs[id.i()].kind {
+                let target = *target;
+                if args.len() <= 16 && matches!(&vm.heap.objs[target.i()].kind, Kind::Closure(c) if c.realm == vm.realm) {
+                    // The registers from here on are those of the callee.
+                    for i in (at..at + n).rev() {
+                        vm.stack[i + args.len()] = vm.stack[i];
+                    }
+                    vm.stack[at..at + args.len()].copy_from_slice(args);
+                    (vm.stack[at - 2], vm.stack[at - 1]) = (Value::Obj(target), *this);
+                    (id, n) = (target, n + args.len());
+                }
+            }
             match &vm.heap.objs[id.i()].kind {
-                Kind::Closure(c) if c.realm == vm.realm => match vm.enter(id, at, n as usize, d, Value::Undefined, false) {
+                Kind::Closure(c) if c.realm == vm.realm => match vm.enter(id, at, n, d, Value::Undefined, false) {
                     Ok(()) => e.arrive(vm),
                     Err(x) => e.fail(x),
                 },
-                Kind::Native(native) if vm.parked.is_empty() && n as usize >= native.required as usize && (native.guard == 0 || vm.is_for(native.guard, vm.stack[at - 1])) => {
+                Kind::Native(native) if vm.parked.is_empty() && n >= native.required as usize && (native.guard == 0 || vm.is_for(native.guard, vm.stack[at - 1])) => {
                     let native = native.f;
                     (vm.callee, vm.new_target) = (id, Value::Undefined);
                     // SAFETY: as in the interpreter, nothing writes to these
                     // registers before this frame goes on.
-                    let args = unsafe { std::slice::from_raw_parts(e.regs.add(f as usize + 2), n as usize) };
+                    let args = unsafe { std::slice::from_raw_parts(e.regs.add(f as usize + 2), n) };
                     match native(vm, vm.stack[at - 1], args) {
                         Ok(v) => {
                             vm.stack[base + d as usize] = v;
@@ -325,7 +338,7 @@ fn one(vm: &mut Vm, code: &Code, base: usize, pc: usize) -> Result<After, Value>
             return Ok(After::Next);
         }
         Op::Object { d } => (d, Value::Obj(vm.new_object())),
-        Op::Array { d, n } => (d, Value::Obj(vm.new_array(Vec::with_capacity(n as usize)))),
+        Op::Array { d, n } => (d, Value::Obj(vm.array_for(n as usize))),
         Op::Push { o, s } => {
             vm.push_elem(r(vm, o), r(vm, s));
             return Ok(After::Next);

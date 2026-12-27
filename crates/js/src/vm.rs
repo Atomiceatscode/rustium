@@ -278,6 +278,9 @@ pub struct Vm {
     pub(crate) fn_shapes: [ShapeId; 4],
     /// Some prototype has elements, so holes are not simply undefined.
     pub(crate) indexed_protos: bool,
+    /// The epoch, `Array.prototype`, and where it and the prototype of its
+    /// iterators keep the methods that iterate.
+    pub(crate) iteration: std::cell::Cell<(u32, ObjId, usize, usize)>,
     /// See `Vm::phase_key`.
     pub(crate) phase_name: Option<SymId>,
     pub(crate) immutable_proto: Option<ObjId>,
@@ -368,6 +371,7 @@ impl Vm {
             array_shape: null,
             fn_shapes: [null; 4],
             indexed_protos: false,
+            iteration: std::cell::Cell::new((0, ObjId(0), 0, 0)),
             phase_name: None,
             immutable_proto: Some(object),
             is_class: |_, _| false,
@@ -985,8 +989,14 @@ impl Vm {
             (None, None) => None,
             (Some(r), None) => {
                 let from = base + (code.nparams as usize).min(argc);
-                let list = self.stack[from..base + argc].to_vec();
-                Some((Some((r, self.new_array(list))), None))
+                let list = self.array_for(base + argc - from);
+                let o = &mut self.heap.objs[list.i()];
+                if let (Elems::Dense(v), Kind::Array { len, .. }) = (&mut o.elems, &mut o.kind) {
+                    v.extend_from_slice(&self.stack[from..base + argc]);
+                    *len = v.len() as u32;
+                }
+                self.heap.allocated += (base + argc - from) * 16;
+                Some((Some((r, list)), None))
             }
             (rest, _) => {
                 let args = self.stack[base..base + argc].to_vec();

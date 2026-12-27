@@ -2392,6 +2392,24 @@ pub(crate) fn refit(vm: &mut Vm) {
         ctx = c;
     }
     chain.into_iter().rev().for_each(|c| fit(vm, c));
+    remeasure(vm);
+}
+/// Hears how large the drawings in this page's `<object>`s want to be by now.
+fn remeasure(vm: &mut Vm) {
+    if core_ref(vm).framed.is_empty() {
+        return;
+    }
+    let held: Vec<_> = core_ref(vm).framed.iter().map(|(n, s)| (*n, *s)).collect();
+    for (n, was) in held {
+        let Some(&ctx) = frames(vm).of_element.get(&n) else { continue };
+        let realm = realm_of_context(vm, ctx);
+        let Some(now) = core_of(vm, realm).and_then(|c| super::holders::drawn_size(c)) else { continue };
+        if now != was {
+            let core = core(vm);
+            core.framed.insert(n, now);
+            core.mark(crate::core::Dirty::Layout);
+        }
+    }
 }
 /// The document, in the size that it has by now.
 pub(crate) fn fitted(vm: &mut Vm) -> &mut Core {
@@ -2407,6 +2425,7 @@ pub(crate) fn update(vm: &mut Vm) {
         }
         within(vm, r, |vm| core(vm).mark(crate::core::Dirty::Sheets));
     }
+    remeasure(vm);
     core(vm).update();
     core(vm).settle_timelines();
     let top = top(vm);

@@ -381,7 +381,15 @@ pub(super) fn tex(vm: &mut Vm, g: &Gl, a: &[Value]) -> R {
                 return Err(foreign_picture(vm));
             }
             let b = canvas::in_pixels(vm, b, source);
-            let l = if how == 4 && b.exact.is_none() || how == 2 && multiply { b.pixels.clone().into() } else { crate::fetcher::exact_pixels(&b) };
+            // Some want the numbers in the file, whatever colours they mean.
+            let as_written = match &b.wide {
+                Some(rustium_paint::Wide::File(f)) if how == 2 && !multiply && g.st.borrow().color_space == 0 => crate::fetcher::unconverted(f),
+                _ => None,
+            };
+            let as_written = as_written.filter(|l| l.len() == b.width as usize * b.height as usize);
+            let l = if let Some(l) = as_written {
+                l.into()
+            } else if how == 4 && b.exact.is_none() || how == 2 && multiply { b.pixels.clone().into() } else { crate::fetcher::exact_pixels(&b) };
             (b.width as i32, b.height as i32, l)
         };
         let all = w < 0;
@@ -1547,7 +1555,7 @@ pub(super) const TWO: &[M] = &[
     f!("getInternalformatParameter", 3, Value::Null, |vm, g, a| {
         let (target, format, what) = (e(vm, a, 0)?, e(vm, a, 1)?, e(vm, a, 2)?);
         check(target == RENDERBUFFER && what == 0x80A9, BAD_ENUM)?;
-        check(drawable(g, format) && !matches!(format, 0x1907 | 0x1908) || format == 0x8D48 || has_depth(format) && !matches!(format, 0x1902 | 0x84F9), BAD_ENUM)?;
+        check(drawable(g, format) && !matches!(format, 0x1907 | 0x1908) || format == 0x8D48 || has_depth(format) && !matches!(format, 0x1902 | 0x84F9 | 0x81A7), BAD_ENUM)?;
         let (f, _) = plain_format(format);
         let mut l = g.g().samples(target, format);
         if matches!(f, 0x8D94 | 0x8228 | 0x8D98 | 0x8D99) {

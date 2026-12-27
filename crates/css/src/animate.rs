@@ -847,7 +847,7 @@ fn put_layers(s: &mut ComputedStyle, layers: &[Layer], skip: &dyn Fn(&str) -> bo
             }
             let (va, vb) = (value(a), value(b));
             let exact = matches!(&**name, "clip-path" | "shape-outside" | "offset-path" | "offset-distance" | "offset-position" | "offset-anchor" | "shape-margin"
-                | "aspect-ratio" | "background-position-x" | "background-position-y" | "background-size" | "box-shadow" | "filter" | "backdrop-filter" | "text-decoration-inset" | "vertical-align" | "text-shadow" | "border-image-width")
+                | "aspect-ratio" | "stroke-dasharray" | "background-position-x" | "background-position-y" | "background-size" | "box-shadow" | "filter" | "backdrop-filter" | "text-decoration-inset" | "vertical-align" | "text-shadow" | "border-image-width")
                 || name.ends_with("color") || matches!(&**name, "fill" | "stroke" | "transform" | "rotate" | "scale" | "translate" | "perspective-origin");
             if local == 0.0 && !exact && !sizes_of_content(&va, &vb, name) || !interpolate(s, name, &va, &vb, local as f32) {
                 assign(s, nearer(&va, &vb, name, local), name);

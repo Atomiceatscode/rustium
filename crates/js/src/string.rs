@@ -68,6 +68,22 @@ impl PartialEq for Str {
 }
 impl Eq for Str {}
 
+/// The index of an element that some characters stand for.
+#[inline]
+pub fn array_index(s: &[u8]) -> Option<u32> {
+    if s.is_empty() || s.len() > 10 || !s[0].is_ascii_digit() || (s[0] == b'0' && s.len() > 1) {
+        return None;
+    }
+    let mut n = 0u64;
+    for &c in s {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        n = n * 10 + (c - b'0') as u64;
+    }
+    (n < u32::MAX as u64).then_some(n as u32)
+}
+
 impl Hash for Str {
     fn hash<H: Hasher>(&self, h: &mut H) {
         match self {
@@ -242,17 +258,7 @@ impl Str {
     /// The value of a canonical array index such as `"12"`.
     pub fn array_index(&self) -> Option<u32> {
         let Str::Narrow(s) = self else { return None };
-        if s.is_empty() || s.len() > 10 || !s[0].is_ascii_digit() || (s[0] == b'0' && s.len() > 1) {
-            return None;
-        }
-        let mut n = 0u64;
-        for &c in s.iter() {
-            if !c.is_ascii_digit() {
-                return None;
-            }
-            n = n * 10 + (c - b'0') as u64;
-        }
-        (n < u32::MAX as u64).then_some(n as u32)
+        array_index(s)
     }
 
     pub fn is(&self, s: &str) -> bool {
@@ -332,6 +338,12 @@ impl StrBuf {
             self.narrow.extend_from_slice(s.as_bytes());
         } else {
             s.encode_utf16().for_each(|u| self.push(u));
+        }
+    }
+    pub fn push_narrow(&mut self, s: &[u8]) {
+        match &mut self.wide {
+            None => self.narrow.extend_from_slice(s),
+            Some(w) => w.extend(s.iter().map(|&c| c as u16)),
         }
     }
     pub fn push_js(&mut self, s: &Str) {

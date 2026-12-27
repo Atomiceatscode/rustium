@@ -632,6 +632,14 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let v = cssom::typed(&s, &name).unwrap_or_else(|| cssom::computed(&s, &name, None, &|| cssom::transform_text(&s.transform)));
             string(vm, v)
         }),
+        // The transform of an element, or null if only a matrix can say it.
+        M::Fn("shortTransform", 1, |vm, _, args| {
+            let Some(n) = as_node(vm, arg(args, 0)) else { return Ok(Value::Null) };
+            match style_of(core(vm), n, None).and_then(|s| cssom::transform_short(&s.transform)) {
+                Some(t) => string(vm, t),
+                None => Ok(Value::Null),
+            }
+        }),
         // The kind and the parts of the value of a registered property.
         M::Fn("customItems", 2, |vm, _, args| {
             let Some(n) = as_node(vm, arg(args, 0)) else { return Ok(Value::Null) };

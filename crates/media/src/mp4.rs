@@ -200,6 +200,7 @@ impl Mp4 {
                     pts: dts + s.later as f64 / t.scale,
                     duration: s.duration as f64 / t.scale,
                     key: s.key,
+                    alpha: None,
                     lock,
                     data: b.into(),
                 }));

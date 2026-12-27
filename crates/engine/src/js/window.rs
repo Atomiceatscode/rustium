@@ -97,7 +97,7 @@ impl Timers {
 
 use crate::motion::FRAME;
 /// Code that runs longer than this is stopped.
-const PATIENCE: Duration = Duration::from_secs(20);
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// Milliseconds since the page began.
 pub(crate) fn now(vm: &mut Vm) -> f64 {

@@ -181,21 +181,40 @@ impl Webm {
                 }
             }
             0xe7 => self.cluster = uint(b) as i64,
-            0xa3 => self.block(b, None, None, out)?,
+            0xa3 => self.block(b, None, None, None, out)?,
             // A group: the block, its length and what it refers to.
             0xa0 => {
-                let (mut block, mut length, mut key) = (None, None, true);
+                let (mut block, mut length, mut key, mut alpha) = (None, None, true, None);
                 elements(b, |id, b| {
                     match id {
                         0xa1 => block = Some(b.0.to_vec()),
                         0x9b => length = Some(uint(b)),
                         0xfb => key = false,
+                        // What is added to a block; the first addition is
+                        // the opacity.
+                        0x75a1 => elements(b, |id, b| {
+                            let (mut which, mut data) = (1, None);
+                            if id == 0xa6 {
+                                elements(b, |id, b| {
+                                    match id {
+                                        0xee => which = uint(b),
+                                        0xa5 => data = Some(b.0.to_vec()),
+                                        _ => {}
+                                    }
+                                    Ok(())
+                                })?;
+                            }
+                            if which == 1 && data.is_some() {
+                                alpha = data;
+                            }
+                            Ok(())
+                        })?,
                         _ => {}
                     }
                     Ok(())
                 })?;
                 if let Some(b) = block {
-                    self.block(Bytes(&b), Some(key), length, out)?;
+                    self.block(Bytes(&b), Some(key), length, alpha, out)?;
                 }
             }
             _ => {}
@@ -203,7 +222,7 @@ impl Webm {
         Ok(())
     }
 
-    fn block(&mut self, mut b: Bytes, key: Option<bool>, length: Option<u64>, out: &mut Vec<Item>) -> Read<()> {
+    fn block(&mut self, mut b: Bytes, key: Option<bool>, length: Option<u64>, alpha: Option<Vec<u8>>, out: &mut Vec<Item>) -> Read<()> {
         if !self.started {
             return Err(Broken("a block without its beginning"));
         }
@@ -238,7 +257,7 @@ impl Webm {
             // Without any hint, a usual length until the next frame tells.
             let guess = if s.step.is_finite() { s.step } else { 1.0 / 30.0 };
             let duration = whole.or(own).or(s.every).unwrap_or(guess);
-            out.push(Item::Packet(Packet { track: s.track.clone(), dts: pts, pts, duration, key, lock, data: data.into() }));
+            out.push(Item::Packet(Packet { track: s.track.clone(), dts: pts, pts, duration, key, lock, alpha: alpha.as_deref().map(Into::into), data: data.into() }));
             pts += duration;
         }
         Ok(())

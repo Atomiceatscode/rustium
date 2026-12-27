@@ -8,11 +8,13 @@ pub struct Atom(pub u32);
 pub struct Atoms {
     names: Vec<Str>,
     map: FastMap<Str, Atom>,
+    /// Where short names that programs put together were found last.
+    recent: Box<[Atom; 1024]>,
 }
 
 impl Default for Atoms {
     fn default() -> Self {
-        let mut a = Atoms { names: Vec::new(), map: FastMap::default() };
+        let mut a = Atoms { names: Vec::new(), map: FastMap::default(), recent: Box::new([Atom(0); 1024]) };
         for s in WELL_KNOWN {
             a.intern(s);
         }
@@ -32,6 +34,18 @@ impl Atoms {
         let a = Atom(self.names.len() as u32);
         self.names.push(s.clone());
         self.map.insert(s, a);
+        a
+    }
+    /// The same for a few Latin-1 characters.
+    pub fn add_narrow(&mut self, s: &[u8]) -> Atom {
+        let h = s.iter().fold(0u32, |h, &c| (h ^ c as u32).wrapping_mul(0x0100_0193));
+        let at = (h ^ (h >> 15)) as usize % 1024;
+        let known = self.recent[at];
+        if matches!(self.get(known), Str::Narrow(n) if **n == *s) {
+            return known;
+        }
+        let a = self.add(Str::Narrow(s.into()));
+        self.recent[at] = a;
         a
     }
     pub fn get(&self, a: Atom) -> &Str {

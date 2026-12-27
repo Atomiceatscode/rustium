@@ -114,6 +114,8 @@ pub struct Packet {
     pub key: bool,
     /// How it is encrypted, if it is.
     pub lock: Option<lock::Lock>,
+    /// A picture of its own whose brightness is the opacity of this one.
+    pub alpha: Option<Arc<[u8]>>,
     pub data: Arc<[u8]>,
 }
 

@@ -389,6 +389,18 @@ pub(crate) fn exact_pixels(b: &Bitmap) -> Arc<Vec<[u8; 4]>> {
     }
     Arc::new(b.pixels.iter().map(crate::js::straight).collect())
 }
+/// The pixels of a file as they are written there, without regard to what its
+/// colour profile says about them.
+pub(crate) fn unconverted(bytes: &[u8]) -> Option<Vec<[u8; 4]>> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut decoder = reader.into_decoder().ok()?;
+    let orientation = image::ImageDecoder::orientation(&mut decoder).ok();
+    let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
+    if let Some(o) = orientation {
+        img.apply_orientation(o);
+    }
+    Some(img.into_rgba8().as_chunks::<4>().0.to_vec())
+}
 /// The picture with its wide colours at hand, if it has any.
 pub(crate) fn with_wide(b: Rc<Bitmap>) -> Rc<Bitmap> {
     let Some(rustium_paint::Wide::File(f)) = &b.wide else { return b };
