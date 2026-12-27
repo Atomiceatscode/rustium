@@ -2831,6 +2831,8 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
         "cursor" => s.raw("cursor").map_or_else(|| t.cursor.keyword().into(), |v| serialize("cursor", v)),
         "pointer-events" => t.pointer_events.keyword().into(),
         "border-collapse" => if t.border_collapse { "collapse" } else { "separate" }.into(),
+        "-webkit-border-horizontal-spacing" => px(t.border_spacing.0),
+        "-webkit-border-vertical-spacing" => px(t.border_spacing.1),
         "border-spacing" if t.border_spacing.0 == t.border_spacing.1 => px(t.border_spacing.0),
         "border-spacing" => format!("{} {}", px(t.border_spacing.0), px(t.border_spacing.1)),
         "caption-side" => if t.caption_bottom { "bottom" } else { "top" }.into(),

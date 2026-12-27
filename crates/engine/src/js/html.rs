@@ -1058,6 +1058,16 @@ const FORM: &[M] = &[
     M::Fn("requestSubmit", 0, |vm, this, args| {
         let n = html(vm, this, &["form"])?;
         let by = optional_node(vm, args, 0)?;
+        if let Some(b) = by {
+            let doc = &core(vm).doc;
+            if !interact::submits(doc, b) {
+                return Err(vm.type_error("Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not a submit button."));
+            }
+            if forms::form_of(doc, b) != Some(n) {
+                let why = "Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not owned by this form element.";
+                return Err(dom_error(vm, "NotFoundError", why));
+            }
+        }
         interact::submit_form(vm, n, by);
         Ok(Value::Undefined)
     }),
@@ -1355,11 +1365,32 @@ pub(crate) fn shown_text(core: &Core, n: NodeId, cut: Option<&Cut>) -> String {
         if core.skips(n) {
             return;
         }
+        if cut.is_none() && ["textarea", "img", "input", "canvas"].iter().any(|k| core.doc.is_html(n, k)) {
+            return;
+        }
+        // Each option has a line.
+        if cut.is_none() && core.doc.is_html(n, "select") {
+            for o in core.doc.options(n) {
+                out.push(Item::Lines(1));
+                out.push(Item::Text(core.doc.option_text(o)));
+                out.push(Item::Lines(1));
+            }
+            return;
+        }
         // These show something else than what is in them.
         if ["video", "audio", "iframe", "object", "select"].iter().any(|k| core.doc.is_html(n, k)) && cut.is_none() && core.doc.children(n).iter().all(|&c| core.doc.element(c).is_none()) {
             return;
         }
-        for &k in core.doc.flat_children(n).iter() {
+        // What a shadow tree shows is not the text of its host.
+        let light = cut.is_none() && core.doc.shadow(n).is_some();
+        let children: Vec<NodeId> = if light { core.doc.children(n).to_vec() } else { core.doc.flat_children(n).to_vec() };
+        for k in children {
+            if light && core.doc.flat_parent(k).is_none() {
+                continue;
+            }
+            if core.doc.is_html(n, "details") && core.doc.attr(n, "open").is_none() && !is_summary(core, k) {
+                continue;
+            }
             let Some(e) = core.doc.element(k) else {
                 let NodeData::Text(t) = &core.doc.node(k).data else { continue };
                 let Some(s) = core.styles.get(n).filter(|s| s.text.visible) else { continue };
@@ -1423,11 +1454,14 @@ pub(crate) fn shown_text(core: &Core, n: NodeId, cut: Option<&Cut>) -> String {
             if matches!(e.name.as_str(), "input" | "textarea" | "video" | "audio" | "canvas" | "iframe" | "img" | "object") {
                 if s.display.is_inline_level() && !s.is_out_of_flow() {
                     out.push(Item::Other);
+                } else if !s.is_out_of_flow() {
+                    trim_end(out);
+                    out.push(Item::Lines(1));
                 }
                 continue;
             }
             let lines = match s.display {
-                _ if e.is_html("p") => 2,
+                _ if e.is_html("p") && s.text.visible => 2,
                 Display::TableCell | Display::TableRow => 0,
                 d if d.is_inline_level() => 0,
                 _ => 1,

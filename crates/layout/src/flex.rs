@@ -346,6 +346,8 @@ impl Layouter<'_> {
                     }
                 } else {
                     it.cross = self.cross_width(it, cw, ch, Some(it.main), wrap);
+                    // The items of a column share their left edge.
+                    it.ascent = if ax.cross[0] == RIGHT { it.cross + it.margin(ax.cross) } else { 0.0 };
                 }
                 let outer = it.cross + it.margin(ax.cross);
                 if let Some(last) = it.baseline(ax) {
@@ -447,9 +449,7 @@ impl Layouter<'_> {
                     (true, false) => free.max(0.0),
                     (false, true) => 0.0,
                     _ => match it.baseline(ax) {
-                        Some(false) if wrap_reverse => line_size - shared[0][1] - it.ascent,
                         Some(false) => shared[0][0] - it.ascent,
-                        Some(true) if wrap_reverse => shared[1][0] - it.ascent,
                         Some(true) => line_size - shared[1][1] - it.ascent,
                         None if it.align.to == Align::LastBaseline => ax.over.offset(Alignment::new(Align::End), false, free),
                         None => ax.over.offset(it.align, self.style(it.id).text.rtl, free),

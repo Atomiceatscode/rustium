@@ -1522,9 +1522,7 @@ impl Core {
         let Some(s) = source else { return };
         let policy = self.policy_of(n);
         self.ask_for_image(n, policy, &s.url);
-        if svg {
-            self.await_image(n, &s.url);
-        }
+        self.await_image(n, &s.url);
     }
     /// Shows an image in an `<object>` or `<embed>`.
     pub(crate) fn show_held_image(&mut self, n: NodeId, s: images::Source) {

@@ -114,6 +114,105 @@ impl Profile {
     }
 }
 
+/// A profile for printing: a table from amounts of four inks to Lab.
+pub struct Inks {
+    before: Vec<Vec<f32>>,
+    /// How many points the table has in each direction.
+    points: usize,
+    table: Vec<f32>,
+    after: Vec<Vec<f32>>,
+    /// Whether the numbers have 16 bits, for which Lab is written differently.
+    wide: bool,
+}
+impl Inks {
+    pub fn read(b: &[u8]) -> Option<Inks> {
+        if b.get(16..20)? != b"CMYK" || b.get(20..24)? != b"Lab " {
+            return None;
+        }
+        let word = |i: usize| Some(u32::from_be_bytes(b.get(i..i + 4)?.try_into().ok()?) as usize);
+        let i = (0..word(128)?.min(200)).map(|i| 132 + i * 12).find(|i| b.get(*i..i + 4) == Some(b"A2B0"))?;
+        let t = b.get(word(i + 4)?..)?;
+        let wide = match t.get(..4)? {
+            b"mft1" => false,
+            b"mft2" => true,
+            _ => return None,
+        };
+        let half = |i: usize| Some(u16::from_be_bytes(t.get(i..i + 2)?.try_into().ok()?) as usize);
+        let points = *t.get(10)? as usize;
+        if t.get(8..10)? != [4, 3] || points < 2 {
+            return None;
+        }
+        let (sizes, mut at): ([usize; 2], usize) = if wide { ([half(48)?, half(50)?], 52) } else { ([256; 2], 48) };
+        if sizes.iter().any(|n| !(2..=4096).contains(n)) {
+            return None;
+        }
+        let mut take = |n: usize| -> Option<Vec<f32>> {
+            let long = if wide { n * 2 } else { n };
+            let part = t.get(at..at.checked_add(long)?)?;
+            at += long;
+            Some(if wide {
+                part.as_chunks::<2>().0.iter().map(|b| u16::from_be_bytes(*b) as f32 / 65535.0).collect()
+            } else {
+                part.iter().map(|b| *b as f32 / 255.0).collect()
+            })
+        };
+        let before = (0..4).map(|_| take(sizes[0])).collect::<Option<_>>()?;
+        let table = take(points.pow(4) * 3)?;
+        let after = (0..3).map(|_| take(sizes[1])).collect::<Option<_>>()?;
+        Some(Inks { before, points, table, after, wide })
+    }
+    /// The Lab colour of amounts from 0 to 1.
+    fn lab(&self, inks: [f32; 4]) -> [f32; 3] {
+        let within = |t: &[f32], x: f32| {
+            let p = x.clamp(0.0, 1.0) * (t.len() - 1) as f32;
+            let i = (p as usize).min(t.len() - 2);
+            t[i] + (t[i + 1] - t[i]) * (p - i as f32)
+        };
+        let mut spots = [(0usize, 0.0f32); 16];
+        spots[0].1 = 1.0;
+        let mut n = 1;
+        for (k, ink) in inks.into_iter().enumerate() {
+            let p = within(&self.before[k], ink) * (self.points - 1) as f32;
+            let i = (p as usize).min(self.points - 2);
+            for s in 0..n {
+                let (at, part) = spots[s];
+                spots[s + n] = ((at * self.points) + i + 1, part * (p - i as f32));
+                spots[s] = (at * self.points + i, part * (1.0 - (p - i as f32)));
+            }
+            n *= 2;
+        }
+        let v: [f32; 3] = std::array::from_fn(|c| {
+            within(&self.after[c], spots.iter().filter(|s| s.1 > 0.0).map(|s| self.table[s.0 * 3 + c] * s.1).sum())
+        });
+        if self.wide {
+            [v[0] * 100.0 * 65535.0 / 65280.0, v[1] * 65535.0 / 256.0 - 128.0, v[2] * 65535.0 / 256.0 - 128.0]
+        } else {
+            [v[0] * 100.0, v[1] * 255.0 - 128.0, v[2] * 255.0 - 128.0]
+        }
+    }
+    /// The colours of what a JPEG file has, where 255 stands for no ink.
+    pub fn convert(&self, cmyk: &[u8], to: Space) -> Vec<u8> {
+        let light = if to == Space::DisplayP3 { Space::DisplayP3Linear } else { Space::SrgbLinear };
+        let m = matrix(Space::XyzD50, light);
+        let mut last = ([255u8; 4], None);
+        let mut out = Vec::with_capacity(cmyk.len());
+        for p in cmyk.as_chunks::<4>().0 {
+            let v = match last {
+                (l, Some(v)) if l == *p => v,
+                _ => {
+                    let [l, a, b] = self.lab(p.map(|v| 1.0 - v as f32 / 255.0));
+                    let y = (l + 16.0) / 116.0;
+                    let back = |t: f32| if t > 6.0 / 29.0 { t * t * t } else { (t - 4.0 / 29.0) * 108.0 / 841.0 };
+                    times(&m, [back(y + a / 500.0) * 0.9642, back(y), back(y - b / 200.0) * 0.8249]).map(level)
+                }
+            };
+            last = (*p, Some(v));
+            out.extend([v[0], v[1], v[2], 255]);
+        }
+        out
+    }
+}
+
 /// A profile for files with the colours of Display P3.
 pub fn display_p3() -> Vec<u8> {
     let fixed = |v: f32| ((v * 65536.0).round() as i32).to_be_bytes();

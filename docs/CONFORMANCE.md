@@ -19,12 +19,12 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | JavaScript: built-ins | `test262 built-ins/` | 23,980 | 24,245 | 98.9% |
 | JavaScript: Intl | `test262 intl402/` | 3,156 | 3,436 | 91.8% |
 | DOM | `dom` | 65,057 | 65,784 | 98.8% |
-| HTML elements in the DOM | `html/dom` | 69,187 | 69,848 | 99.0% |
-| HTML semantics and forms | `html/semantics` | 19,386 | 20,322 | 95.3% |
+| HTML elements in the DOM | `html/dom` | 69,190 | 69,848 | 99.0% |
+| HTML semantics and forms | `html/semantics` | 19,418 | 20,332 | 95.5% |
 | HTML syntax | `html/syntax` | 8,219 | 8,289 | 99.1% |
 | HTML web application APIs | `html/webappapis` | 2,701 | 3,091 | 87.3% |
 | Navigation and windows | `html/browsers` | 2,824 | 3,125 | 90.3% |
-| Canvas 2D | `html/canvas` | 5,192 | 5,933 | 87.5% |
+| Canvas 2D | `html/canvas` | 5,263 | 5,933 | 88.7% |
 | Web workers | `workers` | 1,133 | 1,227 | 92.3% |
 | Web messaging | `webmessaging` | 236 | 248 | 95.1% |
 | WebSocket | `websockets` | 1,216 | 1,471 | 82.6% |
@@ -39,7 +39,7 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | CSS transitions | `css/css-transitions` | 2,970 | 3,335 | 89.0% |
 | CSS easing | `css/css-easing` | 142 | 167 | 85.0% |
 | SVG | `svg` | 15,359 | 15,967 | 96.1% |
-| Custom elements | `custom-elements` | 4,852 | 4,984 | 97.3% |
+| Custom elements | `custom-elements` | 4,851 | 4,984 | 97.3% |
 | Shadow DOM | `shadow-dom` | 8,948 | 9,015 | 99.2% |
 | UI events | `uievents` | 336 | 453 | 74.1% |
 | Pointer events | `pointerevents` | 1,174 | 1,609 | 72.9% |
@@ -50,10 +50,10 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | Compression | `compression` | 338 | 338 | 100% |
 | CSS color | `css/css-color` | 12,598 | 12,802 | 98.4% |
 | CSS grid | `css/css-grid` | 14,140 | 15,461 | 91.4% |
-| CSS flexbox | `css/css-flexbox` | 4,578 | 4,818 | 95.0% |
+| CSS flexbox | `css/css-flexbox` | 4,594 | 4,818 | 95.3% |
 | CSS sizing | `css/css-sizing` | 6,091 | 6,479 | 94.0% |
 | CSS values | `css/css-values` | 9,572 | 9,783 | 97.8% |
-| CSS transforms | `css/css-transforms` | 5,210 | 5,424 | 96.0% |
+| CSS transforms | `css/css-transforms` | 5,290 | 5,424 | 97.5% |
 | CSS backgrounds | `css/css-backgrounds` | 3,244 | 3,434 | 94.4% |
 | CSS images | `css/css-images` | 3,523 | 3,558 | 99.0% |
 | CSS masking | `css/css-masking` | 4,736 | 6,615 | 71.5% |
@@ -62,7 +62,7 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | CSS overflow | `css/css-overflow` | 1,133 | 1,194 | 94.8% |
 | CSS conditional rules | `css/css-conditional` | 3,174 | 3,317 | 95.6% |
 | CSS selectors | `css/selectors` | 6,136 | 6,221 | 98.6% |
-| CSSOM | `css/cssom` | 4,321 | 4,441 | 97.2% |
+| CSSOM | `css/cssom` | 4,322 | 4,441 | 97.3% |
 | CSSOM View | `css/cssom-view` | 2,341 | 2,613 | 89.5% |
 | CSS pseudo-elements | `css/css-pseudo` | 760 | 853 | 89.0% |
 | CSS custom properties | `css/css-variables` | 556 | 594 | 93.6% |
@@ -100,7 +100,7 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | CSS fonts | `css/css-fonts` | 8,589 | 8,712 | 98.5% |
 | CSS multi-column layout | `css/css-multicol` | 1,585 | 1,621 | 97.7% |
 | CSS fragmentation | `css/css-break` | 672 | 720 | 93.3% |
-| CSS tables | `css/css-tables` | 587 | 674 | 87.0% |
+| CSS tables | `css/css-tables` | 618 | 674 | 91.6% |
 | CSS user interface | `css/css-ui` | 2,333 | 2,390 | 97.6% |
 | CSS writing modes | `css/css-writing-modes` | 351 | 425 | 82.5% |
 | CSS alignment | `css/css-align` | 5,374 | 5,479 | 98.0% |

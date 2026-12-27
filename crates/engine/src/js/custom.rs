@@ -765,6 +765,7 @@ pub(crate) fn parsed(vm: &mut Vm, n: NodeId) {
         return;
     }
     let attrs = core_.doc.element(n).map_or(Vec::new(), |e| e.attrs.clone());
+    let nonce = core_.doc.element(n).and_then(|e| e.state.nonce.clone());
     let form = core_.doc.loose.iter().find(|l| l.0 == n).map(|l| l.1);
     let place = core_.doc.parent(n).map(|p| (p, core_.doc.next_sibling(n)));
     core_.doc.detach(n);
@@ -783,6 +784,10 @@ pub(crate) fn parsed(vm: &mut Vm, n: NodeId) {
     }
     for a in attrs {
         core_.put_attribute(m, a);
+    }
+    // It was hidden before.
+    if let Some(e) = core_.doc.element_mut(m).filter(|_| nonce.is_some()) {
+        e.state.nonce = nonce;
     }
     core_.doc.version += 1;
     settle(vm);

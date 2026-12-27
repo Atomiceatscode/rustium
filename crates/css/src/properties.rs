@@ -429,6 +429,14 @@ fn real_name(s: &ComputedStyle, name: &str) -> Option<String> {
 pub fn apply(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyContext) -> Option<()> {
     let real = real_name(s, name);
     let name = real.as_deref().unwrap_or(name);
+    // The two parts of `border-spacing`.
+    if matches!(name, "-webkit-border-horizontal-spacing" | "-webkit-border-vertical-spacing") {
+        let old = s.text.border_spacing;
+        apply(s, "border-spacing", value, ctx)?;
+        let new = s.text.border_spacing;
+        s.text_mut().border_spacing = if name.contains("horizontal") { (new.0, old.1) } else { (old.0, new.1) };
+        return Some(());
+    }
     if matches!(name, "text-decoration" | "font-variant" | "font-synthesis") {
         crate::raw::store(s, name, value, ctx)?;
         return Some(());

@@ -912,6 +912,12 @@ fn activate(vm: &mut Vm, n: NodeId, clicked: NodeId, new_tab: bool, links_only: 
 
 // ---- forms -------------------------------------------------------------
 
+/// Whether an element is a button that submits its form.
+pub(crate) fn submits(doc: &rustium_dom::Document, b: NodeId) -> bool {
+    (doc.is_html(b, "input") && matches!(forms::input_type(doc, b).as_str(), "submit" | "image"))
+        || (doc.is_html(b, "button") && forms::button_type(doc, b) == "submit")
+}
+
 /// Submits a form as a user does, with validation and a `submit` event.
 pub(crate) fn submit_form(vm: &mut Vm, form: NodeId, submitter: Option<NodeId>) {
     let core_ = core(vm);
@@ -1850,12 +1856,7 @@ fn implicit_submit(vm: &mut Vm, n: NodeId) {
     commit(vm);
     let doc = &core(vm).doc;
     let Some(form) = forms::form_of(doc, n) else { return };
-    let submits = |b: NodeId| {
-        let ty = forms::input_type(doc, b);
-        (doc.is_html(b, "input") && matches!(ty.as_str(), "submit" | "image"))
-            || (doc.is_html(b, "button") && forms::button_type(doc, b) == "submit")
-    };
-    let button = doc.around(form).into_iter().find(|&b| submits(b) && forms::form_of(doc, b) == Some(form));
+    let button = doc.around(form).into_iter().find(|&b| submits(doc, b) && forms::form_of(doc, b) == Some(form));
     match button {
         Some(b) if is_disabled(doc, b) => {}
         Some(b) => click_as(vm, b, true),

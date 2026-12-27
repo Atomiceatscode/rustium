@@ -1945,7 +1945,20 @@ impl<'a> Layouter<'a> {
     /// The widths of the content where `avail` is the room for it.
     fn content_widths(&mut self, id: BoxId, e: &Edges, avail: f32) -> (f32, f32) {
         if avail < 1e6 && self.is_bare(id) {
-            return (avail.max(0.0), avail.max(0.0));
+            let b = self.tree.get(id);
+            let BoxKind::Replaced(r) = &b.kind else { unreachable!() };
+            let ratio = match r {
+                Replaced::Svg { view, size } => drawing(*view, *size).1.map(|r| b.frame.size((r, 1.0))).map(|z| z.0 / z.1),
+                _ => self.filling(id, r),
+            };
+            let mut w = avail.max(0.0);
+            if let Some(r) = ratio.filter(|r| *r > 0.0) {
+                w = match self.own_height(id, e) {
+                    Some(h) => width_by_ratio(&b.style, h, r, e),
+                    None => self.limit_by_ratio(&b.style, w, r, self.basis, e),
+                };
+            }
+            return (w, w);
         }
         self.own_intrinsic(id, e)
     }
@@ -2115,7 +2128,7 @@ impl<'a> Layouter<'a> {
         match (self.own_height(id, e), used) {
             (Some(h), Some(r)) => width_by_ratio(s, h, r, e) - e.bp_h(),
             (None, Some(r)) => {
-                let w = natural.filter(|_| !self.is_bare(id)).map_or(0.0, |n| n.0) + e.bp_h();
+                let w = if self.is_bare(id) { 0.0 } else { natural.map_or(300.0, |n| n.0) } + e.bp_h();
                 self.limit_by_ratio(s, w, r, self.basis, e) - e.bp_h()
             }
             _ => natural.map_or(if ratio.is_some() { 300.0 } else { 0.0 }, |n| n.0),

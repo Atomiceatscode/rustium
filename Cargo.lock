@@ -3003,6 +3003,8 @@ dependencies = [
  "rustium-url",
  "unicode-normalization",
  "unicode-segmentation",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

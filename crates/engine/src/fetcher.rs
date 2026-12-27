@@ -437,9 +437,16 @@ fn decode_rgba(bytes: &[u8], space: Space) -> Option<Decoded> {
     reader.limits(limits);
     let mut decoder = reader.into_decoder().ok()?;
     let exif = image::ImageDecoder::exif_metadata(&mut decoder).ok().flatten().unwrap_or_default();
-    let profile = image::ImageDecoder::icc_profile(&mut decoder).ok().flatten().and_then(|p| crate::icc::Profile::read(&p)).filter(|p| !p.is_plain());
+    let profile = image::ImageDecoder::icc_profile(&mut decoder).ok().flatten();
+    let inks = profile.as_ref().and_then(|p| crate::icc::Inks::read(p));
+    let profile = profile.and_then(|p| crate::icc::Profile::read(&p)).filter(|p| !p.is_plain());
     let orientation = image::ImageDecoder::orientation(&mut decoder).ok();
-    let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
+    let printed = inks.and_then(|i| decode_inks(bytes, &i, space));
+    let known = profile.is_some() || printed.is_some();
+    let mut img = match printed {
+        Some(img) => image::DynamicImage::ImageRgba8(img),
+        None => image::DynamicImage::from_decoder(decoder).ok()?,
+    };
     let size = (img.width() as f32, img.height() as f32);
     if let Some(o) = orientation {
         img.apply_orientation(o);
@@ -447,14 +454,23 @@ fn decode_rgba(bytes: &[u8], space: Space) -> Option<Decoded> {
     let mut img = img.into_rgba8();
     if let Some(p) = &profile {
         p.convert(&mut img, space);
-    } else if space == Space::DisplayP3 {
+    } else if space == Space::DisplayP3 && !known {
         let change = rustium_paint::spaces::Change::new(Space::Srgb, space);
         for p in img.as_chunks_mut::<4>().0 {
             let c = change.pixel([p[0], p[1], p[2], 255]);
             p[..3].copy_from_slice(&c[..3]);
         }
     }
-    Some((img, orientation, exif, size, profile.is_some()))
+    Some((img, orientation, exif, size, known))
+}
+/// A JPEG file for printing, with the colours that its profile gives to the inks.
+fn decode_inks(bytes: &[u8], inks: &crate::icc::Inks, space: Space) -> Option<image::RgbaImage> {
+    use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
+    let options = DecoderOptions::default().set_max_width(16384).set_max_height(16384).jpeg_set_out_colorspace(ColorSpace::CMYK);
+    let mut d = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    let raw = d.decode().ok()?;
+    let (w, h) = d.dimensions()?;
+    image::RgbaImage::from_raw(w as u32, h as u32, inks.convert(&raw, space))
 }
 /// Whether it is a JPEG XL file, either plain or in boxes.
 fn is_jxl(b: &[u8]) -> bool {

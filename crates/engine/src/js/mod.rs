@@ -737,7 +737,7 @@ fn set_reflected(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
             }
             Some(n.to_string())
         }
-        Reflect::Text if matches!(v, Value::Null) && matches!(name, "bgcolor" | "text" | "link" | "alink" | "vlink" | "cellpadding" | "cellspacing" | "marginheight" | "marginwidth" | "border") || matches!((v, name), (Value::Null, "color")) && core(vm).doc.is_html(n, "font") => {
+        Reflect::Text if matches!(v, Value::Null) && matches!(name, "bgcolor" | "text" | "link" | "alink" | "vlink" | "cellpadding" | "cellspacing" | "marginheight" | "marginwidth") || matches!((v, name), (Value::Null, "color")) && core(vm).doc.is_html(n, "font") || matches!((v, name), (Value::Null, "border")) && !core(vm).doc.is_html(n, "table") => {
             Some(String::new())
         }
         Reflect::Count(d) | Reflect::Clamped(_, d, _) => {

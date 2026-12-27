@@ -846,7 +846,7 @@ fn put_layers(s: &mut ComputedStyle, layers: &[Layer], skip: &dyn Fn(&str) -> bo
             let (va, vb) = (value(a), value(b));
             let exact = matches!(&**name, "clip-path" | "shape-outside" | "offset-path" | "offset-distance" | "offset-position" | "offset-anchor" | "shape-margin"
                 | "aspect-ratio" | "background-position-x" | "background-position-y" | "background-size" | "box-shadow" | "filter" | "backdrop-filter" | "text-decoration-inset" | "vertical-align" | "text-shadow" | "border-image-width")
-                || name.ends_with("color") || matches!(&**name, "fill" | "stroke" | "transform" | "rotate" | "perspective-origin");
+                || name.ends_with("color") || matches!(&**name, "fill" | "stroke" | "transform" | "rotate" | "scale" | "translate" | "perspective-origin");
             if local == 0.0 && !exact && !sizes_of_content(&va, &vb, name) || !interpolate(s, name, &va, &vb, local as f32) {
                 assign(s, nearer(&va, &vb, name, local), name);
             }
@@ -1172,7 +1172,11 @@ fn turn_between(a: [f32; 4], b: [f32; 4], p: f32) -> [f32; 4] {
     }
     let t = dot.acos();
     let (u, v) = (((1.0 - p) * t).sin() / t.sin(), (p * t).sin() / t.sin());
-    from_quaternion(std::array::from_fn(|i| q[i] * u + r[i] * v))
+    let mut m: Quaternion = std::array::from_fn(|i| q[i] * u + r[i] * v);
+    if m[3] < 0.0 && a[3].abs().max(b[3].abs()) >= 360.0 {
+        m = m.map(|v| -v);
+    }
+    from_quaternion(m)
 }
 
 fn transform_of<'a>(s: &'a ComputedStyle, name: &str) -> Option<&'a Rc<[Transform]>> {
@@ -1238,16 +1242,21 @@ fn add(out: &mut ComputedStyle, name: &str, under: &ComputedStyle, over: &Comput
                         d * w - a * x - b * y - c * z,
                     ])
                 });
+            } else {
+                out.rotate = under.rotate;
             }
         }
         "scale" => {
-            if let (Some(o), Some(u)) = (over.scale, under.scale) {
-                out.scale = Some(std::array::from_fn(|i| if accumulate { o[i] + u[i] - 1.0 } else { o[i] * u[i] }));
-            }
+            out.scale = match (over.scale, under.scale) {
+                (Some(o), Some(u)) => Some(std::array::from_fn(|i| if accumulate { o[i] + u[i] - 1.0 } else { o[i] * u[i] })),
+                (o, u) => o.or(u),
+            };
         }
         "translate" => {
             if let (Some(o), Some(u)) = (&over.translate, &under.translate) {
                 out.translate = move_by(u, o, 1.0, 1.0);
+            } else {
+                out.translate = over.translate.clone().or_else(|| under.translate.clone());
             }
         }
         "visibility" if !accumulate => {}
@@ -1544,6 +1553,20 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
             let own_color = n.ends_with("-color") && i.initial == "rgb(0, 0, 0)" && !matches!(n, "flood-color" | "stop-color");
             initial = crate::tokenizer::tokenize(if n == "perspective-origin" { "50% 50%" } else if own_color { "currentcolor" } else { i.initial }).into();
             let (p, q) = (p.unwrap_or(&initial), q.unwrap_or(&initial));
+            // Lists of dashes are repeated until they are equally long.
+            let dashes = |t: &[Token], other: &[Token]| -> Option<Rc<[Token]>> {
+                let of = |t: &[Token]| -> Vec<Token> { t.iter().filter(|t| !matches!(t, Token::Whitespace | Token::Comma)).cloned().collect() };
+                let (a, m) = (of(t), of(other).len());
+                let plain = |t: &[Token]| t.iter().all(|t| matches!(t, Token::Whitespace | Token::Comma | Token::Number(_) | Token::Dimension(..) | Token::Percentage(_)));
+                if n != "stroke-dasharray" || a.is_empty() || m == 0 || !plain(t) || !plain(other) {
+                    return None;
+                }
+                let count = (1..=m).map(|k| k * a.len()).find(|k| k % m == 0)?;
+                let l: Vec<Vec<Token>> = a.into_iter().cycle().take(count).map(|t| vec![t]).collect();
+                Some(l.join(&[Token::Comma, Token::Whitespace][..]).into())
+            };
+            let (long_p, long_q) = (dashes(p, q), dashes(q, p));
+            let (p, q) = (long_p.as_ref().unwrap_or(p), long_q.as_ref().unwrap_or(q));
             if n.starts_with("corner-") {
                 let of = crate::effects::corner_shape;
                 let (Some(p), Some(q)) = (of(p), of(q)) else { return false };
