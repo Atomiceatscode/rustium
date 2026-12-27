@@ -108,4 +108,43 @@ impl Stylist {
         }
         Some(Rc::new(look))
     }
+
+    /// The whole style of a highlight in an element with the style `own`, as
+    /// scripts see it. `outer` is that of the same kind around the element, and
+    /// tells whether anything has been said about the colour of its text.
+    #[allow(clippy::too_many_arguments)]
+    pub fn highlight_style(
+        &self,
+        doc: &Document,
+        n: NodeId,
+        kind: PseudoElement,
+        own: &ComputedStyle,
+        outer: Option<&(ComputedStyle, bool)>,
+        root_size: f32,
+        ctx: &MatchContext,
+        fonts: &dyn FontUnits,
+    ) -> (ComputedStyle, bool) {
+        let mut base = own.clone();
+        let text = Rc::make_mut(&mut base.text);
+        text.shadow = outer.map(|o| o.0.text.shadow.clone()).unwrap_or_default();
+        let given = self.declared(doc, n, kind, &base, root_size, ctx, fonts);
+        // `currentcolor` is that of the text itself.
+        if let Some((o, _)) = outer.filter(|o| o.1 && !given.iter().any(|g| &*g.0 == "color" && matches!(&*g.1, [Token::Ident(i)] if i.eq_ignore_ascii_case("currentcolor")))) {
+            Rc::make_mut(&mut base.text).color = o.text.color;
+        }
+        let mut s = self.style_element(doc, n, Some(kind), &base, root_size, ctx, fonts, None);
+        let has = |names: &[&str]| given.iter().any(|g| names.contains(&&*g.0));
+        let colored = outer.is_some_and(|o| o.1) || has(&["color", "all"]);
+        if let Some((o, _)) = outer {
+            if !has(&["background", "background-color", "all"]) {
+                s.background_color = o.background_color;
+            }
+            for name in ["text-decoration-line", "text-decoration-color", "text-decoration-style", "text-decoration-thickness"] {
+                if !has(&["text-decoration", "all", name]) {
+                    crate::properties::copy_value(&mut s, o, name);
+                }
+            }
+        }
+        (s, colored)
+    }
 }

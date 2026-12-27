@@ -18,7 +18,7 @@ fn boxes(html: &str) -> Vec<(String, [f32; 4])> {
     let vp = Viewport { width: 800.0, height: 600.0, scale: 1.0, ..Default::default() };
     let mut fonts = FontContext::new();
     let units = PageUnits::new(&mut fonts);
-    let styles = Stylist::new(&sheets, vp, false, false).style_document(&doc, &MatchContext::default(), &units, None);
+    let styles = Stylist::new(&sheets, vp, false, false, false).style_document(&doc, &MatchContext::default(), &units, None);
     let images = |url: &str| (url == "a.png").then_some(Outline { size: (100.0, 50.0), ratio: Some(2.0), fills: false, swapped: false });
     let page = layout_document(&doc, &styles, &mut fonts, &images, &|_| None, &Scrollbars::default(), &mut Vec::new(), 800.0, 600.0, &mut Kept::default(), None).unwrap();
     let mut out = Vec::new();

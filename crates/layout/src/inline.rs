@@ -732,7 +732,7 @@ impl Layouter<'_> {
             let anywhere = match &s.kind {
                 Kind::Text(b, t) => {
                     let s = self.style(*b);
-                    (s.text.overflow_wrap == OverflowWrap::Anywhere && wraps(s)).then(|| widest_cluster(t))
+                    (s.text.wrapping() == OverflowWrap::Anywhere && wraps(s)).then(|| widest_cluster(t))
                 }
                 _ => None,
             };
@@ -948,7 +948,7 @@ impl Layouter<'_> {
                             if let Kind::Text(b, t) = &s.kind {
                                 let to_left = s.level % 2 == 1;
                                 let s = self.style(*b);
-                                if s.text.overflow_wrap != OverflowWrap::Normal && wraps(s) {
+                                if s.text.wrapping() != OverflowWrap::Normal && wraps(s) {
                                     // A glyph fits if the next one starts inside.
                                     let mut n = if to_left {
                                         t.glyphs.iter().rev().take_while(|g| x + t.width - g.x <= avail).count().min(t.glyphs.len() - 1)
@@ -1001,7 +1001,7 @@ impl Layouter<'_> {
                         content = true;
                         if s.breakable && (s.hyphen == 0.0 || x + s.hyphen <= band.1 - band.0 || last_break.is_none()) {
                             last_break = Some(i + 1);
-                            let anywhere = matches!(s.kind, Kind::Text(b, _) if self.style(b).text.overflow_wrap != OverflowWrap::Normal);
+                            let anywhere = matches!(s.kind, Kind::Text(b, _) if self.style(b).text.wrapping() != OverflowWrap::Normal);
                             if s.hyphen > 0.0 && anywhere && x + s.hyphen > band.1 - band.0 {
                                 // Words that can end anywhere do so without one.
                                 Rc::make_mut(&mut segs)[i].hyphen = 0.0;
@@ -1195,6 +1195,10 @@ impl Layouter<'_> {
                 let (l, ..) = self.level(s, group, 0.0);
                 baseline += middle_shift(l.above, l.below, &parent);
             }
+            VerticalAlign::BaselineMiddle => {
+                let (l, ..) = self.level(s, group, 0.0);
+                baseline += unit((l.above - l.below) / 2.0);
+            }
             a @ (VerticalAlign::Top | VerticalAlign::Bottom) => {
                 group = groups.len();
                 baseline = 0.0;
@@ -1250,6 +1254,7 @@ impl Layouter<'_> {
             VerticalAlign::Length(l) => p.baseline - ascent - l.resolve(self.line_height(s)),
             VerticalAlign::TextTop => p.baseline - p.ascent,
             VerticalAlign::TextBottom => p.baseline + p.descent - h,
+            VerticalAlign::BaselineMiddle => p.baseline - unit(h / 2.0),
             VerticalAlign::Middle => p.baseline + middle_shift(ascent, h - ascent, &p) - ascent,
             a @ (VerticalAlign::Top | VerticalAlign::Bottom) => {
                 groups.push(Group { top: 0.0, bottom: h, align: a.clone() });
@@ -2523,7 +2528,7 @@ fn word_break(text: &str, start: usize, end: usize, s: &TextStyle, allowed: &mut
     let rule = s.word_break;
     let spaces = s.white_space == WhiteSpace::BreakSpaces;
     let anywhere = s.line_break == LineBreak::Anywhere;
-    if rule != WordBreak::Normal || anywhere {
+    if !matches!(rule, WordBreak::Normal | WordBreak::BreakWord) || anywhere {
         let mut previous = text[..start].chars().next_back().filter(|_| anywhere);
         let bracket = |c: char| matches!(c, '「'..='】' | '〔'..='〟' | '（' | '）' | '［' | '］' | '｛' | '｝' | '｟' | '｠');
         for (i, g) in text[start..end].grapheme_indices(true) {

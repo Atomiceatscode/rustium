@@ -15,6 +15,7 @@ mod decor;
 mod fallback;
 mod flex;
 mod fonts;
+mod framesets;
 mod grid;
 mod initial;
 mod inline;
@@ -32,7 +33,7 @@ mod turn;
 pub mod woff;
 
 pub use again::{difference, Kept};
-pub use boxes::{BoxId, BoxKind, BoxNode, BoxTree, Replaced, Shape};
+pub use boxes::{BROKEN, BoxId, BoxKind, BoxNode, BoxTree, Replaced, Shape};
 pub use anchor::is_anchored;
 pub use sticky::{steps, stick};
 pub use grid::UsedTracks;
@@ -119,6 +120,8 @@ pub struct Fragment {
     /// What there is around the box's own border and background on each side:
     /// table captions, for one.
     pub outside: [f32; 4],
+    /// What the box has in other columns or on other pages.
+    pub beyond: Option<Box<Beyond>>,
     first_baseline: Option<f32>,
     last_baseline: Option<f32>,
     /// Where the first and last line are across, if they run down.
@@ -135,10 +138,24 @@ pub struct Fragment {
     lines: Option<Box<[f32]>>,
     /// Stands for this box, which will span all columns.
     spanner: Option<BoxId>,
+    /// The content of a box with columns in other columns, before it was divided.
+    nested: Option<Box<columns::Strip>>,
+    /// How far inside of its containing block the grid area is that the box is
+    /// placed in: top, right, bottom and left.
+    pub area: Option<Box<[f32; 4]>>,
     /// How a part of a formula leans.
     lean: Option<Box<math::Lean>>,
     /// How it came about, if that can be told.
     made: Option<Box<again::Made>>,
+}
+
+/// What a part of a divided box does not have of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Beyond {
+    /// How far the box goes on on each side.
+    pub sizes: [f32; 4],
+    /// The width of the border there.
+    pub border: [f32; 4],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -210,7 +227,7 @@ pub struct Scrollbars {
     /// Those that do not, but whose contents have to have places.
     pub opened: HashSet<NodeId>,
     /// How large the contents of elements were last.
-    pub remembered: HashMap<NodeId, [f32; 2]>,
+    pub remembered: HashMap<NodeId, [Option<f32>; 2]>,
     /// The `position-try-fallbacks` of boxes, and which one was used last.
     pub tried: HashMap<(NodeId, Option<rustium_css::selector::PseudoElement>), Tried>,
 }
@@ -402,6 +419,8 @@ struct Layouter<'a> {
     /// The last box with vertical margins that can be part of those of its
     /// parent.
     joined: Option<(BoxId, [bool; 2])>,
+    /// How much more room than its containing block a box that stretches has.
+    reach: Option<(BoxId, f32)>,
     /// Inside of columns, which need to know where lines start.
     in_columns: bool,
     /// An inline element with a background image takes more than one line.
@@ -448,6 +467,7 @@ pub fn layout_document(
         fill_viewport(doc, &mut tree, root, width, height);
     }
     fill_drawing(doc, &mut tree, root, width, height);
+    framesets::place(doc, &mut tree, root, width, height);
     let (styles, turn, course) = tree.orient(doc, root);
     for t in std::mem::take(&mut tree.collapsing) {
         let t = if let BoxKind::Turned(inner) = tree.get(t).kind { inner } else { t };
@@ -493,6 +513,7 @@ pub fn layout_document(
         trims_start: false,
         slack: [0.0; 2],
         joined: None,
+        reach: None,
         in_columns: false,
         sliced: false,
         spans: false,
@@ -633,6 +654,9 @@ impl Fragment {
             pending: Vec::new(),
             lines: None,
             spanner: None,
+            nested: None,
+            beyond: None,
+            area: None,
             lean: None,
             made: None,
         }
@@ -678,6 +702,7 @@ struct Contents {
     lines: Option<Box<[f32]>>,
     tracks: Option<Rc<[UsedTracks; 2]>>,
     columns: Vec<[f32; 4]>,
+    nested: Option<Box<columns::Strip>>,
 }
 
 impl Contents {
@@ -826,6 +851,9 @@ impl<'a> Layouter<'a> {
         if let Some((_, open)) = self.joined.filter(|j| j.0 == id) {
             e.shared = [TOP, BOTTOM].into_iter().zip(open).filter(|o| o.1).map(|o| e.margin[o.0]).sum();
         }
+        if let Some((_, more)) = self.reach.filter(|r| r.0 == id) {
+            e.shared += more;
+        }
         // Menus keep their text clear of the arrow.
         if s.appearance == Appearance::Select {
             for (p, own) in e.padding.iter_mut().zip([1.0, 16.0, 1.0, 4.0]) {
@@ -879,10 +907,10 @@ impl<'a> Layouter<'a> {
             Size::Auto => return None,
             Size::Lp(l) => Self::to_border_box(self.style(id), unit(l.resolve(cbw)), e.box_h()),
             Size::Stretch => avail.max(e.bp_h()),
-            Size::MinContent => self.own_intrinsic(id, e).0,
-            Size::MaxContent => self.own_intrinsic(id, e).1,
+            Size::MinContent => self.content_widths(id, e, avail).0,
+            Size::MaxContent => self.content_widths(id, e, avail).1,
             Size::FitContent => {
-                let (min, max) = self.own_intrinsic(id, e);
+                let (min, max) = self.content_widths(id, e, avail);
                 max.min(avail.max(min))
             }
             Size::Calc(c) => {
@@ -1103,6 +1131,7 @@ impl<'a> Layouter<'a> {
         let clamp_trim = std::mem::replace(&mut self.clamp_trim, b.style.line_clamp.is_some() && b.style.text_box_trim()[1]);
         let spans = std::mem::replace(&mut self.spans, false);
         let e = self.edges(id, c.cbw);
+        let mut legend = None;
         let mut f = match &b.kind {
             BoxKind::Replaced(r) => self.layout_replaced(id, r, &c, &e),
             _ => 'made: {
@@ -1119,6 +1148,16 @@ impl<'a> Layouter<'a> {
                 let h = self.definite_height(id, &c, &e, w);
                 let cw = (w - e.bp_h()).max(0.0);
                 let ch = h.map(|h| (h - e.bp_v()).max(0.0)).filter(|_| !c.loose);
+                // A legend takes from a height that was given.
+                let mut h = h;
+                let mut ch = ch;
+                if let Some(l) = b.legend {
+                    let made = self.layout(l, Constraint::new(cw, ch, Width::Shrink(cw)));
+                    let shift = (made.h + self.edges(l, cw).margin_v() - e.border[TOP]).max(0.0);
+                    h = h.map(|h| (h - shift).max(e.bp_v()));
+                    ch = ch.map(|h| (h - shift).max(0.0));
+                    legend = Some((made, shift));
+                }
                 match b.kind {
                     BoxKind::Table => {
                         let least = height_of(&b.style, &b.style.min_height, c.cbh, &e, None).filter(|&h| h > e.bp_v() && !c.unlimited);
@@ -1153,8 +1192,8 @@ impl<'a> Layouter<'a> {
                 }
             }
         };
-        if let Some(l) = b.legend {
-            self.add_legend(l, &mut f, &e);
+        if let (Some(l), Some((made, shift))) = (b.legend, legend) {
+            self.add_legend(l, made, shift, &mut f, &e);
         }
         self.decorations.truncate(depth);
         self.clamp = clamp;
@@ -1171,12 +1210,10 @@ impl<'a> Layouter<'a> {
 
     /// Places a legend over the top border of its fieldset, moving everything
     /// else down to make room (HTML Standard §15.3.13).
-    fn add_legend(&mut self, legend: BoxId, f: &mut Fragment, e: &Edges) {
+    fn add_legend(&mut self, legend: BoxId, mut l: Fragment, shift: f32, f: &mut Fragment, e: &Edges) {
         let cw = (f.w - e.bp_h()).max(0.0);
-        let mut l = self.layout(legend, Constraint::new(cw, None, Width::Shrink(cw)));
         let le = self.edges(legend, cw);
         let outer = l.h + le.margin_v();
-        let shift = (outer - e.border[TOP]).max(0.0);
         for c in &mut f.children {
             c.y += shift;
         }
@@ -1190,10 +1227,21 @@ impl<'a> Layouter<'a> {
         let free = cw - l.w - le.margin_h();
         l.x = e.bp(LEFT)
             + le.margin[LEFT]
-            + match self.style(legend).text.text_align {
-                TextAlign::BlockCenter => free / 2.0,
-                TextAlign::BlockRight => free,
-                _ => 0.0,
+            + {
+                let s = self.style(legend);
+                let rtl = f.style.text.rtl;
+                let auto = [LEFT, RIGHT].map(|i| s.margin[i] == Size::Auto);
+                let part = match (auto, s.justify_self.to) {
+                    ([true, true], _) => 0.5,
+                    ([true, false], _) => 1.0,
+                    ([false, true], _) => 0.0,
+                    (_, Align::Center) => 0.5,
+                    (_, Align::Left) => 0.0,
+                    (_, Align::Right) => 1.0,
+                    (_, Align::End | Align::FlexEnd) => if rtl { 0.0 } else { 1.0 },
+                    _ => if rtl { 1.0 } else { 0.0 },
+                };
+                if part > 0.0 && free < 0.0 && auto != [false; 2] { 0.0 } else { free * part }
             };
         l.y = le.margin[TOP] + ((e.border[TOP] - outer) / 2.0).max(0.0);
         let pending = l.take_pending();
@@ -1218,12 +1266,12 @@ impl<'a> Layouter<'a> {
         // Room for a scroll bar is kept, unless there is one already.
         let has = self.bars.size > 0.0 && self.tree.get(id).node.is_some_and(|n| self.bars.elements.get(&n).is_some_and(|b| b[0]));
         let list = matches!(control, ControlSize::List { .. });
-        let bar = if s.is_scroll_container() && (list || s.overflow_y != Overflow::Hidden) && !has { 15.0 } else { 0.0 };
+        let bar = if s.is_scroll_container() && (list || s.overflow_y != Overflow::Hidden) && !has && s.scrollbar_width != ScrollbarWidth::None { 15.0 } else { 0.0 };
         let (average, max) = self.fonts.char_widths(&s.text);
         match control {
             ControlSize::Button => self.inline_intrinsic(id).1,
             // There is always room for the caret.
-            ControlSize::Text { extra } => self.inline_intrinsic(id).1.ceil().max(1.0) + extra,
+            ControlSize::Text { extra } => self.inline_intrinsic(id).1.max(1.0) + extra,
             ControlSize::Field { cols } => {
                 // Chrome never uses less than the nearest whole pixel.
                 let average = average.max(average.round());
@@ -1296,6 +1344,9 @@ impl<'a> Layouter<'a> {
                 if matches!(b.control.as_deref(), Some(ControlSize::Menu { .. } | ControlSize::Picker)) {
                     c.height = c.height.max(self.line_height(&b.style));
                 }
+                if let Some(ControlSize::List { rows }) = b.control.as_deref().filter(|_| c.height == 0.0) {
+                    c.height = rows * (self.line_height(&b.style) + 2.0);
+                }
                 if b.kind == BoxKind::Grid && c.height == 0.0 {
                     c.height = self.empty_grid(id).1;
                 }
@@ -1364,6 +1415,10 @@ impl<'a> Layouter<'a> {
                 f.last_baseline = Some(h + e.margin[BOTTOM]);
             }
         }
+        f.nested = c.nested.map(|mut n| {
+            n.corner = (dx, dy);
+            n
+        });
         f.padding = e.padding;
         f.bars = bars_of(&b.style, e);
         f.tracks = c.tracks;
@@ -1438,6 +1493,7 @@ impl<'a> Layouter<'a> {
             let mut a = self.layout_absolute(Pending { x: p.x - l, y: p.y - t, ..p }, (r - l).max(0.0), (b - t).max(0.0), rtl);
             a.x += l;
             a.y += t;
+            a.area = p.area.map(|_| Box::new([t - bt, bl + cbw - r, bt + cbh - b, l - bl]));
             if let Some(all) = &mut anchors {
                 self.add_anchors(all, &a);
             }
@@ -1473,6 +1529,21 @@ impl<'a> Layouter<'a> {
             return self.layout_picker(p.id, a, cbw, cbh);
         }
 
+        // There is as much room as it can take where it is without going past an edge.
+        let room = |at: f32, spot: Option<align::Spot>, cb: f32, rtl: bool| {
+            let at = |len: f32| at + spot.map_or(0.0, |z| z.offset(len, rtl));
+            let (from, part) = (at(0.0), (at(0.0) - at(1.0)).clamp(0.0, 1.0));
+            let before = if part > 0.0 { from / part } else { f32::INFINITY };
+            let after = if part < 1.0 { (cb - from) / (1.0 - part) } else { f32::INFINITY };
+            before.min(after).max(0.0)
+        };
+        let wide = if l.is_none() && r.is_none() { room(p.x, p.spot.map(|z| z[0]), cbw, s.text.rtl) } else { cbw - l.unwrap_or(0.0) - r.unwrap_or(0.0) };
+        let mut e = e;
+        if [&s.height, &s.min_height, &s.max_height].iter().any(|z| matches!(z, Size::Stretch | Size::Calc(_))) {
+            let high = if t.is_none() && b.is_none() { room(p.y, p.spot.map(|z| z[1]), cbh, false) } else { cbh - t.unwrap_or(0.0) - b.unwrap_or(0.0) };
+            self.reach = Some((p.id, high - cbh));
+            e.shared += high - cbh;
+        }
         let mut c = Constraint::new(cbw, Some(cbh), Width::Shrink(cbw));
         // With an aspect ratio one side follows from the other: the height
         // from the width, unless only the height is given.
@@ -1490,23 +1561,14 @@ impl<'a> Layouter<'a> {
                 let w = limited(self, avail - e.margin_h());
                 c.width = Width::Exact(self.clamp_width(p.id, w, cbw, avail, &e));
             }
-            (None, None) => {
-                // There is as much room as it can take where it is without
-                // going past an edge.
-                let at = |len: f32| p.x + p.spot.map_or(0.0, |z| z[0].offset(len, s.text.rtl));
-                let (from, part) = (at(0.0), (at(0.0) - at(1.0)).clamp(0.0, 1.0));
-                let before = if part > 0.0 { from / part } else { f32::INFINITY };
-                let after = if part < 1.0 { (cbw - from) / (1.0 - part) } else { f32::INFINITY };
-                c.width = Width::Shrink(before.min(after).max(0.0));
-            }
+            (None, None) => c.width = Width::Shrink(wide),
             _ => c.width = Width::Shrink((cbw - l.or(r).unwrap_or(0.0)).max(0.0)),
         }
         if s.width == Size::Stretch {
-            let avail = cbw - l.unwrap_or(0.0) - r.unwrap_or(0.0);
-            c.width = Width::Exact(self.clamp_width(p.id, avail - e.margin_h(), cbw, avail, &e));
+            c.width = Width::Exact(self.clamp_width(p.id, wide - e.margin_h(), cbw, wide, &e));
         }
         if s.height == Size::Stretch {
-            c.height = Some(self.clamp_height(p.id, cbh - t.unwrap_or(0.0) - b.unwrap_or(0.0) - e.margin_v(), Some(cbh), &e));
+            c.height = Some(self.clamp_height(p.id, cbh + e.shared - e.margin_v(), Some(cbh), &e));
         }
         if let (Some(l), Some(r), Size::Calc(z), false) = (l, r, &s.width, replaced) {
             if z.is_auto() {
@@ -1564,6 +1626,18 @@ impl<'a> Layouter<'a> {
         };
         f.x = place(l, r, cbw, f.w, [LEFT, RIGHT], p.x, s.justify_self, align::Course { reversed: false, across: Some(rtl) }, p.spot.map(|z| z[0]));
         f.y = place(t, b, cbh, f.h, [TOP, BOTTOM], p.y, s.align_self, align::Course::default(), p.spot.map(|z| z[1]));
+        // Automatic margins take what is left.
+        for (from, to, cb, len, [a, z]) in [(l, r, cbw, f.w, [LEFT, RIGHT]), (t, b, cbh, f.h, [TOP, BOTTOM])] {
+            let (Some(from), Some(to)) = (from, to) else { continue };
+            let free = cb - from - to - len - e.margin[a] - e.margin[z];
+            match [a, z].map(|m| s.margin[m] == Size::Auto) {
+                [true, true] if free < 0.0 && a == LEFT => f.margin[if rtl { a } else { z }] = free,
+                [true, true] => (f.margin[a], f.margin[z]) = (free / 2.0, free / 2.0),
+                [true, false] => f.margin[a] = free,
+                [false, true] => f.margin[z] = free,
+                _ => {}
+            }
+        }
         f
     }
 
@@ -1627,8 +1701,8 @@ impl<'a> Layouter<'a> {
             },
             // The default object size, for content without a natural one.
             Replaced::Frame { .. } => (Some(self.outline(r).map_or((300.0, 150.0), |o| o.size)), true),
-            Replaced::Svg { view: None } => (Some((300.0, 150.0)), true),
-            Replaced::Svg { .. } => (None, true),
+            // Drawings have been turned already.
+            Replaced::Svg { view, size } => (drawing(*view, *size).0, true),
             Replaced::Canvas { size, .. } => (Some(*size), true),
             Replaced::Video { key, poster } => {
                 let size = self.images.get(key).or_else(|| self.images.get(poster).filter(|_| !poster.is_empty())).map(|o| o.size);
@@ -1640,6 +1714,9 @@ impl<'a> Layouter<'a> {
         let mut size = size.map(|z| turn.size((z.0 * s.zoom, z.1 * s.zoom)));
         if contained.width {
             size = size.map(|z| (s.contained_size(true), z.1));
+        }
+        if contained.height {
+            size = size.map(|z| (z.0, s.contained_size(false)));
         }
         (size, loaded)
     }
@@ -1657,16 +1734,20 @@ impl<'a> Layouter<'a> {
                 return self.layout_alt_text(id, alt, c, e);
             }
         }
+        let said = self.alt_size(id, r, loaded, e);
+        let natural = said.or(natural);
+        let drawn = if let Replaced::Svg { view, size } = r { drawing(*view, *size).1.map(|r| b.frame.size((r, 1.0))).map(|z| z.0 / z.1) } else { None };
         let svg_ratio = match r {
-            Replaced::Svg { view } => view.map(|v| b.frame.size(v)).map(|v| v.0 / v.1),
+            Replaced::Svg { size: (None, None), .. } => drawn,
+            Replaced::Svg { .. } => None,
             _ => self.filling(id, r),
         };
         let is_image = matches!(r, Replaced::Image { .. } | Replaced::Canvas { .. } | Replaced::Video { .. } | Replaced::Frame { .. }) && !self.is_loose(r);
-        let own = svg_ratio.or_else(|| natural.filter(|n| is_image && loaded && n.0 > 0.0 && n.1 > 0.0).map(|n| n.0 / n.1));
+        let own = svg_ratio.or(drawn).or_else(|| natural.filter(|n| is_image && loaded && n.0 > 0.0 && n.1 > 0.0).map(|n| n.0 / n.1));
         // The attributes of a canvas say what its ratio is, whatever is in it.
-        let kept = |s: &ComputedStyle| s.raw.is_empty() || !s.containment().width;
+        let kept = |s: &ComputedStyle| s.raw.is_empty() || !s.containment().width && !s.containment().height;
         let own = match r {
-            Replaced::Canvas { size, .. } if !kept(s) => Some(b.frame.size(*size)).filter(|z| z.0 > 0.0 && z.1 > 0.0).map(|z| z.0 / z.1),
+            Replaced::Canvas { size, .. } if !kept(s) && s.containment().width => Some(b.frame.size(*size)).filter(|z| z.0 > 0.0 && z.1 > 0.0).map(|z| z.0 / z.1),
             _ => own.filter(|_| kept(s)),
         };
         let ratio = if s.aspect_auto { own.or(s.aspect_ratio) } else { s.aspect_ratio.or(own) };
@@ -1691,8 +1772,8 @@ impl<'a> Layouter<'a> {
             (Some(w), Some(r)) => to_h(w, r),
             _ => nh,
         };
-        let content = matches!(s.height, Size::Calc(_)).then(|| own_h + e.bp_v());
-        let css_h = c.height.or_else(|| height_of(s, &s.height, c.cbh, e, content)).map(|h| h - e.bp_v());
+        let content = Some(own_h + e.bp_v());
+        let css_h = c.height.or_else(|| height_of(s, &s.height, c.cbh, e, content.filter(|_| matches!(s.height, Size::Calc(_))))).map(|h| h - e.bp_v());
         let (mut w, mut h) = match (css_w, css_h, ratio) {
             (Some(w), Some(h), _) => (w, h),
             (Some(w), None, Some(r)) => (w, to_h(w, r)),
@@ -1711,7 +1792,7 @@ impl<'a> Layouter<'a> {
         if let (None, None, Some(r), false) = (css_w, css_h, ratio, forced_w) {
             let mut wide = |w: f32| self.clamp_width(id, w, c.cbw, avail, e) - e.bp_h();
             let widths = [wide(0.0), wide(f32::INFINITY)];
-            let heights = [0.0, f32::INFINITY].map(|h| self.clamp_height(id, h, c.cbh, e) - e.bp_v());
+            let heights = [0.0, f32::INFINITY].map(|h| self.limit_height(id, h, c.cbh, e, content) - e.bp_v());
             (w, h) = keep_ratio((w, h), widths, heights, |h| to_w(h, r), |w| to_h(w, r));
         }
         if !forced_w {
@@ -1724,7 +1805,7 @@ impl<'a> Layouter<'a> {
             w = clamped;
         }
         if c.height.is_none() {
-            let clamped = self.clamp_height(id, h + e.bp_v(), c.cbh, e) - e.bp_v();
+            let clamped = self.limit_height(id, h + e.bp_v(), c.cbh, e, content) - e.bp_v();
             if clamped != h && css_w.is_none() && !forced_w {
                 if let Some(r) = ratio {
                     w = to_w(clamped, r);
@@ -1738,7 +1819,7 @@ impl<'a> Layouter<'a> {
             let kids = b.children.clone();
             f.children = kids.into_iter().map(|k| self.layout_cues(k, (w, h), (e.bp(LEFT), e.bp(TOP)))).collect();
         }
-        if let Replaced::Svg { view } = r {
+        if let Replaced::Svg { view, .. } = r {
             let kids = b.children.clone();
             let own = b.frame.size((w, h));
             f.foreign = kids.into_iter().map(|k| self.layout_foreign(k, view.unwrap_or(own))).collect();
@@ -1771,6 +1852,16 @@ impl<'a> Layouter<'a> {
         let mut f = self.layout(id, c);
         (f.x, f.y) = (x, y);
         f
+    }
+
+    /// How large the text is that stands for a missing image.
+    fn alt_size(&mut self, id: BoxId, r: &Replaced, loaded: bool, e: &Edges) -> Option<(f32, f32)> {
+        let Replaced::Image { alt, .. } = r else { return None };
+        if loaded || alt.is_empty() {
+            return None;
+        }
+        let f = self.layout_alt_text(id, alt, &Constraint::new(0.0, None, Width::Shrink(f32::MAX)), e);
+        Some((f.w - e.bp_h(), f.h - e.bp_v()))
     }
 
     fn layout_alt_text(&mut self, id: BoxId, alt: &str, c: &Constraint, e: &Edges) -> Fragment {
@@ -1833,7 +1924,30 @@ impl<'a> Layouter<'a> {
             _ => false,
         };
         self.asked |= [&s.height, &s.min_height, &s.max_height].into_iter().any(relative);
-        height_of(s, &s.height, self.basis, e, None).map(|h| self.clamp_height(id, h, self.basis, e))
+        let content = match &self.tree.get(id).kind {
+            BoxKind::Replaced(r) if !matches!((&s.min_height, &s.max_height), (Size::Auto, Size::Auto)) => self.natural_size(id, r).0.map(|n| n.1 + e.bp_v()),
+            _ => None,
+        };
+        height_of(s, &s.height, self.basis, e, None).map(|h| self.limit_height(id, h, self.basis, e, content))
+    }
+
+    /// Whether a drawing only has a ratio, so that it fills the space there is.
+    fn is_bare(&self, id: BoxId) -> bool {
+        let b = self.tree.get(id);
+        let BoxKind::Replaced(r) = &b.kind else { return false };
+        let ratio = match r {
+            Replaced::Svg { view, size: (None, None) } => view.is_some(),
+            _ => self.filling(id, r).is_some(),
+        };
+        ratio && b.style.height == Size::Auto && !b.style.containment().width
+    }
+
+    /// The widths of the content where `avail` is the room for it.
+    fn content_widths(&mut self, id: BoxId, e: &Edges, avail: f32) -> (f32, f32) {
+        if avail < 1e6 && self.is_bare(id) {
+            return (avail.max(0.0), avail.max(0.0));
+        }
+        self.own_intrinsic(id, e)
     }
 
     fn is_compressible(&self, id: BoxId) -> bool {
@@ -1965,9 +2079,9 @@ impl<'a> Layouter<'a> {
             }
             _ => self.inline_intrinsic(id),
         };
-        if let Some(want) = columns::wanted(b).filter(|_| !b.style.containment().width) {
+        if let Some(want) = columns::wanted(b).filter(|_| !b.style.containment().width || b.style.contained_size(true) == 0.0) {
             (lo, hi) = want.intrinsic(&b.style, lo, hi);
-            for &c in b.children.iter().filter(|_| b.kind == BoxKind::BlockContainer) {
+            for &c in b.children.iter().filter(|_| b.kind == BoxKind::BlockContainer && !b.style.containment().width) {
                 if columns::is_spanner(self.style(c)) {
                     let (a, b) = self.outer_intrinsic(c);
                     (lo, hi) = (lo.max(a), hi.max(b));
@@ -1990,17 +2104,18 @@ impl<'a> Layouter<'a> {
                 return self.layout_alt_text(id, alt, &c, e).w - e.bp_h();
             }
         }
+        let natural = self.alt_size(id, r, loaded, e).or(natural);
         let ratio = match r {
-            Replaced::Svg { view } => view.map(|v| self.tree.get(id).frame.size(v)).map(|v| v.0 / v.1),
+            Replaced::Svg { view, size } => drawing(*view, *size).1.map(|r| self.tree.get(id).frame.size((r, 1.0))).map(|z| z.0 / z.1),
             _ if self.is_loose(r) => None,
             _ => natural.filter(|n| loaded && n.1 > 0.0).map(|n| n.0 / n.1),
         };
-        let ratio = ratio.filter(|_| s.raw.is_empty() || !s.containment().width);
+        let ratio = ratio.filter(|_| s.raw.is_empty() || !s.containment().width && !s.containment().height);
         let used = if s.aspect_auto { ratio.or(s.aspect_ratio) } else { s.aspect_ratio.or(ratio) };
         match (self.own_height(id, e), used) {
             (Some(h), Some(r)) => width_by_ratio(s, h, r, e) - e.bp_h(),
             (None, Some(r)) => {
-                let w = natural.map_or(300.0, |n| n.0) + e.bp_h();
+                let w = natural.filter(|_| !self.is_bare(id)).map_or(0.0, |n| n.0) + e.bp_h();
                 self.limit_by_ratio(s, w, r, self.basis, e) - e.bp_h()
             }
             _ => natural.map_or(if ratio.is_some() { 300.0 } else { 0.0 }, |n| n.0),
@@ -2013,6 +2128,21 @@ impl<'a> Layouter<'a> {
         let (lo, hi) = self.intrinsic(id);
         (lo + m, hi + m)
     }
+}
+
+/// What a drawing says about its size and ratio.
+fn drawing(view: Option<(f32, f32)>, size: (Option<f32>, Option<f32>)) -> (Option<(f32, f32)>, Option<f32>) {
+    let ratio = match size {
+        (Some(w), Some(h)) => (w > 0.0 && h > 0.0).then(|| w / h),
+        _ => view.map(|v| v.0 / v.1),
+    };
+    let size = match (size, ratio) {
+        ((None, None), Some(_)) => None,
+        ((Some(w), None), Some(r)) => Some((w, w / r)),
+        ((None, Some(h)), Some(r)) => Some((h * r, h)),
+        ((w, h), _) => Some((w.unwrap_or(300.0), h.unwrap_or(150.0))),
+    };
+    (size, ratio)
 }
 
 /// Whether an aspect ratio is that of the border box.

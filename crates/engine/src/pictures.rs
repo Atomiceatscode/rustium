@@ -6,6 +6,11 @@
 //! shows, and `Wanted::next` that of what will take its place once it is
 //! there.
 
+/// A sheet with a hill on it that is torn in two.
+const ICON: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'><path d='M1.5.5h9l4 4v3l-3 2-2-2-3 3-2-2-3 2z' fill='#fff' stroke='#8a8f96'/>\
+<path d='M10.500.500v4h4' fill='#dfe3e8' stroke='#8a8f96'/><path d='M2 9.800l2.500-1.700 2 2 3-3 2 2 2.500-1.700V5H10V1H2z' fill='#cfe3f7'/>\
+<path d='M1.500 13l3-2 2 2 3-3 2 2 3-2v5.500h-13z' fill='#7dbb6b' stroke='#8a8f96'/></svg>";
+
 use crate::core::{After, Core, Cors, Dirty};
 use crate::fetcher::Kind;
 use crate::images::{self, Source};
@@ -29,7 +34,7 @@ const POLICIES: [&str; 8] = [
 ];
 
 impl Core {
-    fn is_img(&self, n: NodeId) -> bool {
+    pub(crate) fn is_img(&self, n: NodeId) -> bool {
         self.doc.is_html(n, "img")
     }
     pub(crate) fn wanted(&mut self, n: NodeId) -> Option<&mut Wanted> {
@@ -101,6 +106,7 @@ impl Core {
             }
             return;
         }
+        self.note_source(n);
         // Those who wait hear of it at once, unless it may stay as it is.
         let current = self.doc.element(n).and_then(|e| e.current_src.clone()).unwrap_or_default();
         if !self.is_loaded(&current) || self.wanted(n).is_some_and(|w| w.next.is_some()) {
@@ -135,6 +141,18 @@ impl Core {
         let Some(w) = self.wanted(n) else { return };
         if !std::mem::replace(&mut w.due, true) {
             self.after.push_back(After::Image(n));
+        }
+    }
+    /// Finds out which `<source>` an image has its size from.
+    fn note_source(&mut self, n: NodeId) {
+        let source = images::source_of(&self.doc, n, &self.viewport).filter(|&s| ["width", "height"].iter().any(|a| self.doc.attr(s, a).is_some()));
+        let before = match source {
+            Some(s) => self.doc.sized_by.insert(n, s),
+            None => self.doc.sized_by.remove(&n),
+        };
+        if source.is_some() || before.is_some() {
+            self.touch(|_, t, _| t.mark(n, true));
+            self.mark(Dirty::Some);
         }
     }
     /// An image is part of the page now.
@@ -176,9 +194,22 @@ impl Core {
     fn show_image(&mut self, n: NodeId, key: String) {
         let Some(e) = self.doc.element_mut(n) else { return };
         if e.current_src.as_deref() != Some(&*key) {
-            e.current_src = Some(key);
+            (e.current_src, e.state.broken) = (Some(key), false);
         }
         self.mark(Dirty::Layout);
+    }
+    /// Something else is in the place of an image that could not be loaded.
+    pub(crate) fn set_broken(&mut self, n: NodeId, broken: bool) {
+        let Some(e) = self.doc.element_mut(n).filter(|e| e.state.broken != broken) else { return };
+        e.state.broken = broken;
+        self.mark(Dirty::Layout);
+    }
+    /// The picture shown for images that are not there.
+    pub(crate) fn have_icon(&mut self) {
+        thread_local!(static DRAWN: Option<std::rc::Rc<rustium_paint::Bitmap>> = rustium_paint::render_document(ICON, 0.0).map(std::rc::Rc::new));
+        if !self.res.images.contains_key(rustium_layout::BROKEN) {
+            self.res.images.extend(DRAWN.with(|b| b.clone()).map(|b| (rustium_layout::BROKEN.to_string(), b)));
+        }
     }
     /// Another image is wanted from now on.
     fn turn_image(&mut self, n: NodeId) {
@@ -199,6 +230,7 @@ impl Core {
         if !self.is_img(n) || crate::js::node::doc_of(self, n) != self.doc.page {
             return;
         }
+        self.note_source(n);
         let Some(w) = self.wanted(n) else { return };
         w.due = false;
         let waking = self.waking == Some(n);

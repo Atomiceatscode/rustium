@@ -583,7 +583,7 @@ fn start_selecting(vm: &mut Vm, n: NodeId, x: f32, y: f32, count: u32, keys: Mod
     if control || core_.styles.get(n).is_some_and(|s| s.text.no_select || s.is_inert()) {
         return;
     }
-    let Some((t, i)) = core_.text_at(x, y) else { return };
+    let Some((t, i)) = core_.text_at(x, y, false) else { return };
     if keys.shift {
         if let Some(a) = core_.selected.as_ref().map(|r| r.start.get()) {
             core_.pointer.selecting = Some((a, a));
@@ -629,7 +629,7 @@ fn drag_selection(vm: &mut Vm, x: f32, y: f32) {
         return core_.select_text(f, from.min(at), from.max(at), if at < from { 1 } else { 0 });
     }
     let Some((a, b)) = core_.pointer.selecting else { return };
-    let Some(at) = core_.text_at(x, y) else { return };
+    let Some(at) = core_.text_at(x, y, false) else { return };
     let before = js::range::compare(&core_.doc, at, a) == Some(std::cmp::Ordering::Less);
     let (anchor, focus) = if before { (b, at) } else { (a, if js::range::compare(&core_.doc, at, b) == Some(std::cmp::Ordering::Less) { b } else { at }) };
     let now = core_.selected.as_ref().map(|r| (r.start.get(), r.end.get()));
@@ -2101,7 +2101,7 @@ impl Core {
         self.select_text(n, from as u32, to as u32, 0);
     }
     /// The place in a field's text that is closest to a point.
-    fn field_place(&mut self, n: NodeId, x: f32, y: f32) -> usize {
+    pub(crate) fn field_place(&mut self, n: NodeId, x: f32, y: f32) -> usize {
         self.update();
         let (px, py) = self.scroll.page;
         let places = self.caret_places(n);

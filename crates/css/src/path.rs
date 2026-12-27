@@ -40,8 +40,13 @@ impl Scanner<'_> {
             i
         };
         let mut i = digits(matches!(s.first(), Some(b'+' | b'-')) as usize);
+        // A point has digits after it.
         if s.get(i) == Some(&b'.') {
-            i = digits(i + 1);
+            let end = digits(i + 1);
+            if end == i + 1 {
+                return None;
+            }
+            i = end;
         }
         if matches!(s.get(i), Some(b'e' | b'E')) {
             let from = i + 1 + matches!(s.get(i + 1), Some(b'+' | b'-')) as usize;
@@ -128,7 +133,7 @@ pub fn text(path: &[Segment]) -> String {
         if !out.is_empty() {
             out.push(' ');
         }
-        out.push(*kind);
+        out.push(if *kind == 'z' { 'Z' } else { *kind });
         for a in args {
             out.push(' ');
             out.push_str(&num(*a));
@@ -145,7 +150,7 @@ pub fn blend(a: &str, b: &str, x: f32, y: f32) -> Option<String> {
         return None;
     }
     let one = |(p, q): (&Segment, &Segment)| {
-        let mut v: Vec<f32> = p.1.iter().zip(&q.1).map(|(p, q)| p * x + q * y).collect();
+        let mut v: Vec<f32> = p.1.iter().zip(&q.1).map(|(p, q)| ((p * x + q * y) as f64 * 1e4).round() as f32 / 1e4).collect();
         if p.0 == 'A' {
             v[3..5].iter_mut().for_each(|f| *f = (*f > 0.0) as u8 as f32);
         }
@@ -160,7 +165,7 @@ mod tests {
 
     #[test]
     fn paths() {
-        assert_eq!(text(&parse("M1 2 3 4l.5.5-1e1,2z X")), "M 1 2 L 3 4 l 0.5 0.5 l -10 2 z");
+        assert_eq!(text(&parse("M1 2 3 4l.5.5-1e1,2z X")), "M 1 2 L 3 4 l 0.5 0.5 l -10 2 Z");
         assert_eq!(text(&absolute(&parse("m1 2 3 4h1a1 1 0 01 5 5zm1 1"))), "M 1 2 L 4 6 H 5 A 1 1 0 0 1 10 11 Z M 2 3");
         assert_eq!(blend("M0 0l10 0", "M0 0L20 20", 0.5, 0.5).as_deref(), Some("M 0 0 L 15 10"));
         assert_eq!(blend("M0 0", "M0 0L20 20", 0.5, 0.5), None);

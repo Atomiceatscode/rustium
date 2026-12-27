@@ -12,6 +12,8 @@ use std::rc::Rc;
 pub struct ApplyContext<'a> {
     pub parent: &'a ComputedStyle,
     pub root_font_size: f32,
+    /// This is the root itself, whose own font counts for all but the font.
+    pub is_root: bool,
     pub viewport: Viewport,
     pub fonts: &'a dyn FontUnits,
     /// The place among the siblings, and how many they are.
@@ -26,7 +28,7 @@ pub fn supports(name: &str, value: &[Token]) -> bool {
         return true;
     }
     let parent = ComputedStyle::default();
-    let ctx = ApplyContext { parent: &parent, root_font_size: 16.0, viewport: Viewport::default(), fonts: &NoFonts, sibling: (1, 1), element: None };
+    let ctx = ApplyContext { parent: &parent, root_font_size: 16.0, viewport: Viewport::default(), fonts: &NoFonts, sibling: (1, 1), is_root: false, element: None };
     let mut s = parent.clone();
     let name = name.to_ascii_lowercase();
     if crate::substitute::is_pending(value) {
@@ -207,6 +209,18 @@ fn copy(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> Option<bool
         dst.legacy_box = src.legacy_box;
         dst.also_item = src.also_item;
     }
+    if name == "aspect-ratio" {
+        (dst.aspect_auto, dst.aspect_parts) = (src.aspect_auto, src.aspect_parts);
+    }
+    if let "background-position-x" | "background-position-y" = name {
+        let x = name.ends_with('x');
+        let mut l: Vec<Lp> = src.background.position.iter().map(|p| if x { p.0.clone() } else { p.1.clone() }).collect();
+        if l.is_empty() {
+            l.push(Lp::pct(0.0));
+        }
+        dst.background.position = one_axis(&dst.background.position, &l, x);
+        return Some(false);
+    }
     if name == "color-scheme" {
         dst.set_raw("color-scheme", src.raw("color-scheme").cloned());
     }
@@ -221,6 +235,13 @@ fn copy(dst: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> Option<bool
         dst.set_raw(k, src.raw(k).cloned());
     }
     known
+}
+
+/// Copies the value of any property.
+pub(crate) fn copy_value(dst: &mut ComputedStyle, src: &ComputedStyle, name: &'static str) {
+    if copy(dst, src, name).is_none() {
+        dst.set_raw(name, src.raw(name).cloned());
+    }
 }
 
 /// Properties whose fields do not tell everything that was said, which is kept as well.
@@ -257,8 +278,16 @@ pub(crate) fn same(a: &ComputedStyle, b: &ComputedStyle, name: &str) -> bool {
     if name.starts_with("font-") && !NAMES.contains(&name) {
         return a.text.font_options == b.text.font_options && a.raw(name) == b.raw(name);
     }
-    if name == "font-style" && a.raw(name) != b.raw(name) {
+    if name == "font-style" && a.raw(name) != b.raw(name) || name == "aspect-ratio" && (a.aspect_auto, a.aspect_parts) != (b.aspect_auto, b.aspect_parts) {
         return false;
+    }
+    if let "background-position-x" | "background-position-y" = name {
+        let of = |s: &ComputedStyle, i: usize| {
+            let p = s.background.position.get(i).cloned().unwrap_or((Lp::pct(0.0), Lp::pct(0.0)));
+            if name.ends_with('x') { p.0 } else { p.1 }
+        };
+        let (n, m) = (a.background.position.len().max(1), b.background.position.len().max(1));
+        return n == m && (0..n).all(|i| of(a, i) == of(b, i));
     }
     same_field(a, b, name).unwrap_or_else(|| a.raw(name) == b.raw(name))
 }
@@ -423,8 +452,10 @@ pub fn apply(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCont
 
 /// What the units in a value stand for.
 pub(crate) fn units_for(s: &ComputedStyle, name: &str, value: &[Token], ctx: &ApplyContext) -> Units {
-    // Font-relative units in `font-size` itself refer to the parent.
-    let of = if matches!(name, "font-size" | "font") { &ctx.parent.text } else { &s.text };
+    // Font-relative units in what makes the font refer to the parent.
+    let of = if name.starts_with("font") { &ctx.parent.text } else { &s.text };
+    // So do lines in the height of lines.
+    let lines = if name == "line-height" { &ctx.parent.text } else { of };
     let sizes = if value.iter().any(|t| matches!(t, Token::Dimension(_, u) if is_font_unit(u))) {
         ctx.fonts.sizes(of)
     } else {
@@ -433,16 +464,18 @@ pub(crate) fn units_for(s: &ComputedStyle, name: &str, value: &[Token], ctx: &Ap
     Units {
         em: of.font_size,
         font: sizes,
-        rem: ctx.root_font_size,
-        line_height: match of.line_height {
+        rem: if ctx.is_root && !name.starts_with("font") { s.text.font_size } else { ctx.root_font_size },
+        line_height: match lines.line_height {
+            LineHeight::Normal if name == "line-height" => ctx.fonts.sizes(lines).line,
             LineHeight::Normal => sizes.line,
-            LineHeight::Number(n) => n * of.font_size,
+            LineHeight::Number(n) => n * lines.font_size,
             LineHeight::Px(p) => p,
         },
         // `light-dark()` follows the element's own colour scheme.
-        viewport: Viewport { dark: s.text.dark, ..ctx.viewport },
+        viewport: Viewport { dark: s.text.dark, vertical: s.is_vertical(), ..ctx.viewport },
         sibling: ctx.sibling,
         current: if name == "color" { ctx.parent.text.color } else { s.text.color },
+        accent: if name == "accent-color" { ctx.parent.text.accent_color } else { s.text.accent_color },
     }
 }
 
@@ -506,11 +539,16 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
             let ratio = match c.number() {
                 Some(w) => {
                     let h = if c.eat(&Token::Delim('/')) { c.number()? } else { 1.0 };
+                    s.aspect_parts = (w.max(0.0), h.max(0.0));
                     (w > 0.0 && h > 0.0).then_some(w / h)
                 }
-                None if auto => None,
+                None if auto => {
+                    s.aspect_parts = (-1.0, -1.0);
+                    None
+                }
                 None => return None,
             };
+            let auto = c.eat_ident("auto") || auto;
             s.aspect_auto = auto;
             set!(s.aspect_ratio, ratio)
         }
@@ -674,7 +712,16 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
             if !matches!(&*v.to_ascii_lowercase(), "none" | "auto" | "text" | "all" | "contain") {
                 return None;
             }
-            set!(s.text_mut().no_select, v.eq_ignore_ascii_case("none"))
+            let v = v.to_ascii_lowercase();
+            let plain = !matches!(&*v, "text" | "all");
+            c.done().then(|| {
+                if v == "auto" {
+                    s.text_mut().no_select = ctx.parent.text.no_select;
+                    return s.set_raw("user-select", ctx.parent.raw("user-select").cloned());
+                }
+                s.text_mut().no_select = v == "none";
+                s.set_raw("user-select", (!plain).then(|| [Token::Ident(v.into())].into()));
+            })
         }
         "scrollbar-width" => keyword!(s.scrollbar_width, ScrollbarWidth),
         "scrollbar-color" => {
@@ -688,7 +735,7 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
             let v = match c.calc_value()? {
                 Calc::Num(n) => n,
                 // Only percentages are meant.
-                Calc::Len(l) if l.resolve(0.0) == 0.0 => l.resolve(1.0),
+                Calc::Len(l) if l.has_pct() && l.resolve(0.0) == 0.0 => l.resolve(1.0),
                 _ => return None,
             };
             set!(s.opacity, v.clamp(0.0, 1.0))
@@ -752,6 +799,7 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
                     "bottom" => VerticalAlign::Bottom,
                     "text-top" => VerticalAlign::TextTop,
                     "text-bottom" => VerticalAlign::TextBottom,
+                    "-webkit-baseline-middle" => VerticalAlign::BaselineMiddle,
                     "sub" => VerticalAlign::Sub,
                     "super" => VerticalAlign::Super,
                     _ => return None,
@@ -762,16 +810,19 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
         }
         "object-fit" => keyword!(s.object_fit, ObjectFit),
         "appearance" => {
-            let v = match c.ident()?.as_str() {
+            let word = c.ident()?;
+            let own = matches!(word.as_str(), "none" | "auto" | "base-select") || word.starts_with('-');
+            s.set_raw("appearance", (!own).then(|| Rc::from([Token::Ident(word.as_str().into())])));
+            let v = match word.as_str() {
                 "none" => Appearance::None,
                 "base-select" => Appearance::Base,
                 // These keep the element's own look.
                 "auto" | "menulist" | "menulist-button" | "checkbox" | "radio" | "listbox" | "meter"
-                | "progress-bar" | "searchfield" | "textarea" => s.own_look,
+                | "progress-bar" | "searchfield" | "textarea" | "textfield" | "button" => s.own_look,
                 own => {
                     s.own_look = match own {
-                        "textfield" => Appearance::TextField,
-                        "button" => Appearance::Button,
+                        "-rustium-textfield" => Appearance::TextField,
+                        "-rustium-button" => Appearance::Button,
                         "-rustium-select" => Appearance::Select,
                         "-rustium-listbox" => Appearance::ListBox,
                         "-rustium-checkbox" => Appearance::Checkbox,
@@ -1052,14 +1103,8 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
             set!(s.text_mut().overflow_wrap, v)
         }
         "word-break" => {
-            let k = c.ident()?;
-            if k == "break-word" {
-                s.text_mut().overflow_wrap = OverflowWrap::Anywhere;
-                set!(s.text_mut().word_break, WordBreak::Normal)
-            } else {
-                let v = WordBreak::from_keyword(&k)?;
-                set!(s.text_mut().word_break, v)
-            }
+            let v = WordBreak::from_keyword(&c.ident()?)?;
+            set!(s.text_mut().word_break, v)
         }
         "line-break" => {
             let v = LineBreak::from_keyword(&c.ident()?)?;
@@ -1143,7 +1188,9 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
         }
         "content" => {
             if matches!(c.peek(), Some(t) if t.is_ident("none") || t.is_ident("normal")) {
-                (s.content, s.content_alt) = (None, None);
+                // That there is to be nothing is an empty list.
+                let none = c.peek().is_some_and(|t| t.is_ident("none"));
+                (s.content, s.content_alt) = (none.then(|| Rc::new([]) as Rc<[ContentItem]>), None);
                 return Some(());
             }
             let mut out = Vec::new();
@@ -1250,26 +1297,24 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
             let x = name.ends_with('x');
             let list = if name.starts_with('m') { &mut s.mask.position } else { &mut s.background.position };
             let p = comma_list(value, units, |c| {
-                let start = c.clone();
-                position(c).or_else(|| {
-                    // Keywords for logical sides.
-                    *c = start.clone();
-                    let end = match c.ident()?.as_str() {
-                        "x-start" | "y-start" => 0.0,
-                        "x-end" | "y-end" => 1.0,
-                        _ => return None,
-                    };
-                    Some((Lp::pct(end), Lp::pct(end)))
+                if let Some(l) = c.lp() {
+                    return Some(l);
+                }
+                let far = match c.ident()?.as_str() {
+                    "left" | "top" => false,
+                    "right" | "bottom" => true,
+                    "center" => return Some(Lp::pct(0.5)),
+                    _ => return None,
+                };
+                let l = c.lp();
+                Some(match (l, far) {
+                    (Some(l), true) => Lp::pct(1.0).add(l.scale(-1.0)),
+                    (Some(l), false) => l,
+                    (None, _) => Lp::pct(far as u8 as f32),
                 })
             })?;
             let old = list.clone();
-            let merged = p.iter().enumerate().map(|(i, new)| {
-                let old = old.get(i).cloned().unwrap_or((Lp::pct(0.0), Lp::pct(0.0)));
-                // A lone keyword or length lands on the first axis.
-                let v = if new.0 == Lp::pct(0.5) { new.1.clone() } else { new.0.clone() };
-                if x { (v, old.1) } else { (old.0, v) }
-            });
-            *list = merged.collect();
+            *list = one_axis(&old, &p, x);
             Some(())
         }
         "mask-image" | "mask-position" | "mask-size" | "mask-repeat" | "mask-origin" | "mask-clip" => {
@@ -1473,7 +1518,11 @@ fn sizing(c: &mut Cur, content: bool) -> Option<Size> {
             _ => false,
         }
     }
-    c.size().filter(|z| content || !has_content(z))
+    let z = c.size().filter(|z| content || !has_content(z))?;
+    Some(match z {
+        Size::Lp(l) => Size::Lp(crate::effects::least(l)),
+        z => z,
+    })
 }
 
 fn margin(c: &mut Cur) -> Option<Size> {
@@ -1879,6 +1928,7 @@ fn factor(c: &mut Cur) -> Option<f32> {
     c.attempt(|c| match c.calc_value()? {
         Calc::Num(n) => Some(n),
         Calc::Len(Lp::Linear { px: 0.0, pct }) => Some(pct),
+        Calc::Len(l @ Lp::Expr(_)) if l.resolve(0.0) == 0.0 => Some(l.resolve(1.0)),
         _ => None,
     })
 }
@@ -2136,7 +2186,24 @@ fn svg_paint(c: &mut Cur) -> Option<SvgPaint> {
     c.color().map(SvgPaint::Color)
 }
 
+/// One image over another.
+pub(crate) fn fade(from: Image, to: Image, part: f32, own: bool, current: Color) -> Image {
+    use crate::cssom::num;
+    let (a, b) = (crate::cssom::image(&from, current), crate::cssom::image(&to, current));
+    let text = if own { format!("cross-fade({a} {}%, {b})", num((1.0 - part) * 100.0)) } else { format!("-webkit-cross-fade({a}, {b}, {})", num(part)) };
+    Image::Told(Rc::new(crate::style::ToldImage { shown: Image::Fade(Rc::new(crate::style::Fade { from, to, part })), density: 1.0, text }))
+}
+/// An image that somebody may write.
+fn written_image(c: &mut Cur) -> Option<Image> {
+    told_image(c).filter(|i| !matches!(i, Image::Told(t) if t.text.starts_with("cross-fade(")))
+}
+
 pub(crate) fn image(c: &mut Cur) -> Option<Image> {
+    told_image(c).map(|i| i.shown().clone())
+}
+
+/// The same, with how it is written where that is different.
+pub(crate) fn told_image(c: &mut Cur) -> Option<Image> {
     match c.peek()? {
         t if t.is_ident("none") => {
             c.bump();
@@ -2155,10 +2222,37 @@ pub(crate) fn image(c: &mut Cur) -> Option<Image> {
             }
             match f.strip_prefix("-webkit-").unwrap_or(&f) {
                 "url" => match a.peek()? {
-                    Token::String(u) => Some(Image::Url(u.clone())),
+                    Token::String(u) => {
+                        a.bump();
+                        a.done().then(|| Image::Url(u.clone()))
+                    }
                     _ => None,
                 },
                 "image-set" => image_set(&mut a),
+                // Without the prefix only animations make them.
+                "cross-fade" => {
+                    let own = !f.starts_with('-');
+                    let from = told_image(&mut a)?;
+                    let rest = if own { Some(1.0 - factor(&mut a)?) } else { None };
+                    a.eat(&Token::Comma).then_some(())?;
+                    let to = told_image(&mut a)?;
+                    let part = match rest {
+                        Some(p) => p,
+                        None => {
+                            a.eat(&Token::Comma).then_some(())?;
+                            factor(&mut a)?.clamp(0.0, 1.0)
+                        }
+                    };
+                    a.done().then(|| fade(from, to, part, own, c.units.current))
+                }
+                "image" if !f.starts_with('-') => {
+                    let from = a.rest();
+                    let color = a.color()?;
+                    a.done().then_some(())?;
+                    let shown = crate::gradient::parse("linear-gradient", &mut Cur::new(from, c.units))?;
+                    let text = format!("image({})", crate::cssom::color(color.unwrap_or(c.units.current)));
+                    Some(Image::Told(Rc::new(crate::style::ToldImage { shown: Image::Gradient(Rc::new(shown)), density: 1.0, text })))
+                }
                 "paint" => {
                     let Some(Token::Ident(name)) = a.bump() else { return None };
                     let mut arguments = Vec::new();
@@ -2197,17 +2291,30 @@ pub(crate) fn image(c: &mut Cur) -> Option<Image> {
 fn image_set(c: &mut Cur) -> Option<Image> {
     let scale = c.units.viewport.scale;
     let mut best: Option<(f32, Image)> = None;
+    let mut told = Vec::new();
+    // They are not found inside of each other.
+    if c.rest().iter().any(|t| matches!(t, Token::Function(f) if f.to_ascii_lowercase().ends_with("image-set"))) {
+        return None;
+    }
     loop {
         let one = match c.peek()? {
             Token::String(u) => {
                 c.bump();
                 Image::Url(u.clone())
             }
-            _ => image(c)?,
+            _ => image(c).filter(|i| *i != Image::None)?,
         };
         let (mut density, mut known) = (1.0, true);
+        let (mut sized, mut kind_of) = (false, String::new());
         while let Some(t) = c.peek().filter(|t| **t != Token::Comma) {
-            if let Token::Dimension(v, u) = t {
+            if matches!(t, Token::Function(f) if crate::math::is_math(f)) && !sized {
+                let Some(crate::values::Calc::Resolution(v)) = c.calc_value() else { return None };
+                (density, sized) = (v.max(0.0), true);
+            } else if let Token::Dimension(v, u) = t {
+                if sized || *v < 0.0 {
+                    return None;
+                }
+                sized = true;
                 density = match &*u.to_ascii_lowercase() {
                     "x" | "dppx" => *v,
                     "dpi" => v / 96.0,
@@ -2215,15 +2322,18 @@ fn image_set(c: &mut Cur) -> Option<Image> {
                     _ => return None,
                 };
                 c.bump();
-            } else if matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("type")) {
-                let inner = c.enter()?;
-                let Some(Token::String(kind)) = inner.peek() else { return None };
+            } else if matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("type")) && kind_of.is_empty() {
+                let mut inner = c.enter()?;
+                let Some(Token::String(kind)) = inner.bump() else { return None };
+                inner.done().then_some(())?;
+                kind_of = format!(" type({})", crate::cssom::quoted(kind));
                 let list = ["png", "jpeg", "gif", "webp", "avif", "svg+xml", "bmp", "x-icon", "apng"];
                 known = kind.to_ascii_lowercase().strip_prefix("image/").is_some_and(|k| list.contains(&k));
             } else {
                 return None;
             }
         }
+        told.push(format!("{} {}dppx{kind_of}", crate::cssom::image(&one, c.units.current), crate::cssom::num(density)));
         if known && density > 0.0 {
             let better = best.as_ref().is_none_or(|b| {
                 if b.0 >= scale - 0.01 { density >= scale - 0.01 && density < b.0 } else { density > b.0 }
@@ -2233,7 +2343,9 @@ fn image_set(c: &mut Cur) -> Option<Image> {
             }
         }
         if !c.eat(&Token::Comma) {
-            return c.done().then(|| best.map_or(Image::None, |b| b.1));
+            c.done().then_some(())?;
+            let (density, shown) = best.unwrap_or((1.0, Image::None));
+            return Some(Image::Told(Rc::new(crate::style::ToldImage { shown, density, text: format!("image-set({})", told.join(", ")) })));
         }
     }
 }
@@ -2338,6 +2450,21 @@ fn bg_size(c: &mut Cur) -> Option<BgSize> {
     Some(BgSize::Explicit(least(w), least(h)))
 }
 
+/// Positions with those of one axis replaced. Lists that are too short repeat.
+pub(crate) fn one_axis(old: &[(Lp, Lp)], new: &[Lp], x: bool) -> Rc<[(Lp, Lp)]> {
+    let n = if old.len() > new.len() && old.len() % new.len().max(1) == 0 && new.len() > 0 && !same_axis(old, x) { old.len() } else { new.len() };
+    let merged = (0..n).map(|i| {
+        let old = old.get(i % old.len().max(1)).cloned().unwrap_or((Lp::pct(0.0), Lp::pct(0.0)));
+        let v = new[i % new.len()].clone();
+        if x { (v, old.1) } else { (old.0, v) }
+    });
+    merged.collect()
+}
+/// Whether the other axis is the same in all layers.
+fn same_axis(l: &[(Lp, Lp)], x: bool) -> bool {
+    l.iter().all(|p| if x { p.1 == l[0].1 } else { p.0 == l[0].0 })
+}
+
 fn bg_repeat(c: &mut Cur) -> Option<(Repeat, Repeat)> {
     if c.eat_ident("repeat-x") {
         return Some((Repeat::Repeat, Repeat::No));
@@ -2356,7 +2483,10 @@ fn box_area(c: &mut Cur) -> Option<BoxArea> {
             "border-box" => BoxArea::Border,
             "padding-box" => BoxArea::Padding,
             "content-box" => BoxArea::Content,
+            "text" if c.eat_ident("border-area") => BoxArea::EdgeText,
             "text" => BoxArea::Text,
+            "border-area" if c.eat_ident("text") => BoxArea::EdgeText,
+            "border-area" => BoxArea::Edge,
             "fill-box" => BoxArea::Fill,
             "stroke-box" => BoxArea::Stroke,
             "view-box" => BoxArea::View,
@@ -2375,7 +2505,7 @@ fn attachment(c: &mut Cur) -> Option<Attachment> {
 /// One longhand of `background` or `mask`, by the name after the prefix.
 fn fill_longhand(l: &mut FillLayers, name: &str, value: &[Token], units: Units) -> Option<()> {
     match name {
-        "image" => l.image = comma_list(value, units, image)?,
+        "image" => l.image = comma_list(value, units, written_image)?,
         "position" => l.position = comma_list(value, units, position)?,
         "size" => l.size = comma_list(value, units, bg_size)?,
         "repeat" => l.repeat = comma_list(value, units, bg_repeat)?,
@@ -2407,7 +2537,7 @@ fn fill_shorthand(value: &[Token], units: Units, with_color: bool) -> Option<(Fi
             return None;
         }
         while !c.done() {
-            if let Some(v) = c.attempt(image) {
+            if let Some(v) = c.attempt(written_image) {
                 img = v;
             } else if let Some(v) = c.attempt(bg_repeat) {
                 rep = v;
@@ -2430,8 +2560,11 @@ fn fill_shorthand(value: &[Token], units: Units, with_color: bool) -> Option<(Fi
         positions.push(pos);
         sizes.push(size);
         repeats.push(rep);
-        origins.push(areas.iter().copied().find(|a| *a != BoxArea::None).unwrap_or(if with_color { BoxArea::Padding } else { BoxArea::Border }));
-        clips.push(areas.last().copied().unwrap_or(BoxArea::Border));
+        let drawn = areas.iter().copied().find(|a| matches!(a, BoxArea::Text | BoxArea::Edge | BoxArea::EdgeText));
+        let edge = matches!(drawn, Some(BoxArea::Edge | BoxArea::EdgeText));
+        let origin = areas.iter().copied().find(|a| *a != BoxArea::None && Some(*a) != drawn);
+        origins.push(origin.unwrap_or(if with_color && !edge { BoxArea::Padding } else { BoxArea::Border }));
+        clips.push(drawn.or(areas.last().copied()).unwrap_or(BoxArea::Border));
         fixed.push(fix);
     }
     let l = FillLayers {
@@ -2486,7 +2619,7 @@ mod tests {
     fn styled(css: &str) -> ComputedStyle {
         let mut parent = ComputedStyle::default();
         parent.text_mut().font_size = 20.0;
-        let ctx = ApplyContext { parent: &parent, root_font_size: 16.0, viewport: Viewport::default(), fonts: &NoFonts, sibling: (1, 1), element: None };
+        let ctx = ApplyContext { parent: &parent, root_font_size: 16.0, viewport: Viewport::default(), fonts: &NoFonts, sibling: (1, 1), is_root: false, element: None };
         let mut s = ComputedStyle::inherit_from(&parent);
         for d in crate::parser::parse_declarations(css) {
             apply(&mut s, &d.name, &d.value, &ctx);

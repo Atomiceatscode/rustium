@@ -107,6 +107,24 @@ impl Core {
         outer
     }
 
+    /// The style of a kind of highlight in an element.
+    pub(crate) fn highlight_style(&self, n: NodeId, kind: PseudoElement) -> Option<rustium_css::ComputedStyle> {
+        let up = std::iter::successors(Some(n), |&n| self.doc.flat_parent(n)).filter(|&n| self.doc.element(n).is_some());
+        let chain: Vec<NodeId> = up.collect();
+        let stylist = self.stylist.as_ref()?;
+        let root = self.doc.document_element().and_then(|r| self.styles.get(r)).map_or(16.0, |s| s.text.font_size);
+        let mut fonts = self.env.fonts.borrow_mut();
+        let units = rustium_layout::PageUnits::new(&mut fonts);
+        let cx = self.match_context();
+        let mut outer = None;
+        for e in chain.into_iter().rev() {
+            if let Some(own) = self.styles.computed(e) {
+                outer = Some(stylist.highlight_style(&self.doc, e, kind, own, outer.as_ref(), root, &cx, &units));
+            }
+        }
+        outer.map(|o| o.0)
+    }
+
     /// All that is highlighted in the page in a way that the page defines.
     pub(crate) fn highlighted(&self) -> HashMap<NodeId, Vec<Highlighted>> {
         let mut out: HashMap<NodeId, Vec<Highlighted>> = HashMap::new();

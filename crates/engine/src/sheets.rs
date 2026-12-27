@@ -30,6 +30,10 @@ pub(crate) struct Slot {
     /// The sheet that imports it, and how many of its own imports are not
     /// there yet.
     importer: Option<usize>,
+    /// Something that it imports could not be had.
+    lacks: bool,
+    /// How the rule that imports it wants it to be asked for.
+    pub(crate) wishes: rustium_css::tokenizer::Wishes,
     waiting: usize,
     /// The name of the encoding, for the sheets that it imports.
     pub charset: Option<&'static str>,
@@ -38,6 +42,10 @@ pub(crate) struct Slot {
     pub href: Option<String>,
     pub disabled: bool,
     pub loaded: bool,
+    /// Scripts may see what is in it.
+    pub clean: bool,
+    /// The title that it had when its element left it.
+    pub title: Option<String>,
 }
 
 impl Core {
@@ -53,12 +61,16 @@ impl Core {
             imports: Vec::new(),
             depth,
             importer: None,
+            lacks: false,
+            wishes: Default::default(),
             waiting: 0,
             charset: None,
             owner: None,
             href: None,
             disabled: false,
             loaded: false,
+            clean: true,
+            title: None,
         });
         self.slots.len() - 1
     }
@@ -66,6 +78,8 @@ impl Core {
     fn request_sheet(&mut self, slot: usize, url: Url) -> bool {
         self.slots[slot].href = Some(url.to_string());
         let cors = Cors::from_attr(self.slots[slot].owner.and_then(|n| self.doc.attr(n, "crossorigin")));
+        let wishes = self.slots[slot].wishes.clone();
+        let cors = self.heed(&wishes).unwrap_or(cors);
         if self.request_as(Kind::Sheet(slot), url, "text/css,*/*;q=0.1", cors) {
             self.pending_sheets += 1;
             return true;
@@ -86,12 +100,14 @@ impl Core {
         if s.waiting > 0 {
             return;
         }
+        let ok = ok && !s.lacks;
         let (owner, importer) = (s.owner, s.importer.take());
         if let Some(n) = owner.filter(|n| self.scripting && self.sheet_of.get(n) == Some(&slot)) {
             self.image_event(n, ok);
         }
         if let Some(i) = importer {
             self.slots[i].waiting -= 1;
+            self.slots[i].lacks |= !ok;
             self.settle_sheet(i, true);
         }
     }
@@ -114,7 +130,7 @@ impl Core {
             self.parsed.insert(k, Rc::downgrade(&sheet));
         }
         if self.slots[slot].href.is_some() {
-            let imports = sheet.imports.iter().filter_map(|i| base.join(&i.url).ok()).map(|u| u.to_string());
+            let imports = sheet.imports.iter().filter_map(|i| base.join(crate::pictures::address(&i.url)).ok()).map(|u| u.to_string());
             for u in seen.into_inner().into_iter().chain(imports) {
                 self.url_from.insert(u, (base.clone(), self.sheet_policy));
             }
@@ -122,26 +138,75 @@ impl Core {
         let depth = self.slots[slot].depth + 1;
         self.slots[slot].imports.clear();
         for i in &sheet.imports {
-            // The limit also ends import cycles.
-            let Some(url) = base.join(&i.url).ok().filter(|_| depth < 8) else { continue };
-            let child = self.add_slot("", i.layer.clone(), depth);
-            self.slots[child].media = i.media.clone();
-            self.slots[child].before = i.before.clone();
-            self.slots[child].charset = self.slots[slot].charset;
-            self.slots[slot].imports.push(child);
-            self.slots[child].owner = self.slots[slot].owner;
-            let sent = self.request_sheet(child, url);
-            self.slots[child].owner = None;
-            // Its media may come to match later, but nobody waits for that.
-            if sent && media::matches(&i.media, &self.viewport) {
-                self.slots[child].importer = Some(slot);
-                self.slots[slot].waiting += 1;
-            }
+            self.begin_import(slot, i, base, depth);
         }
         let s = &mut self.slots[slot];
         (s.source, s.base, s.loaded) = (css.into(), base.clone(), true);
         s.parts = vec![sheet];
         self.sheet_changed(slot);
+    }
+
+    /// Asks for a sheet that another one imports, and puts it behind those that it has.
+    fn begin_import(&mut self, slot: usize, i: &rustium_css::parser::Import, base: &Url, depth: usize) -> Option<usize> {
+        // The limit also ends import cycles.
+        let (address, wishes) = rustium_css::tokenizer::wishes(&i.url);
+        let url = base.join(address).ok().filter(|_| depth < 8)?;
+        let child = self.add_slot(&rustium_css::media::text(&i.media), i.layer.clone(), depth);
+        self.slots[child].wishes = wishes;
+        self.slots[child].media = i.media.clone();
+        self.slots[child].before = i.before.clone();
+        self.slots[child].charset = self.slots[slot].charset;
+        self.slots[slot].imports.push(child);
+        self.slots[child].owner = self.slots[slot].owner;
+        let sent = self.request_sheet(child, url);
+        self.slots[child].owner = None;
+        self.slots[slot].lacks |= !sent;
+        // Its media may come to match later, but nobody waits for that.
+        if sent && media::matches(&i.media, &self.viewport) {
+            self.slots[child].importer = Some(slot);
+            self.slots[slot].waiting += 1;
+        }
+        Some(child)
+    }
+    /// Has a sheet import another one that a script has added a rule for.
+    pub(crate) fn import(&mut self, slot: usize, at: usize, css: &str) -> Option<usize> {
+        let base = self.slots[slot].base.clone();
+        let sheet = Stylesheet::parse_resolving(css, &|u: &str| u.to_string());
+        let depth = self.slots[slot].depth + 1;
+        let child = self.begin_import(slot, sheet.imports.first()?, &base, depth)?;
+        let all = &mut self.slots[slot].imports;
+        all.pop();
+        all.insert(at.min(all.len()), child);
+        Some(child)
+    }
+
+    /// Whether the title of the element that a sheet comes from lets it apply:
+    /// of those with titles only one set does (HTML Standard §4.2.4).
+    fn is_wanted(&self, slot: usize) -> bool {
+        let Some(n) = self.slots[slot].owner else { return true };
+        let Some(e) = self.doc.element(n).filter(|_| self.doc.shadow(self.doc.root(n)).is_none()) else { return true };
+        let alternate = e.name == "link" && e.attr("rel").is_some_and(|r| r.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case("alternate")));
+        match e.attr("title").filter(|t| !t.is_empty()) {
+            _ if e.name == "link" && e.state.chosen => true,
+            Some(t) => self.preferred_set.as_deref() == Some(t),
+            None => !alternate,
+        }
+    }
+    /// The first title there is names the set that applies.
+    fn note_title(&mut self, n: NodeId) {
+        let Some(e) = self.doc.element(n).filter(|_| self.preferred_set.is_none()) else { return };
+        let alternate = e.attr("rel").is_some_and(|r| e.name == "link" && r.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case("alternate")));
+        if let Some(t) = e.attr("title").filter(|t| !t.is_empty() && !alternate).map(str::to_string) {
+            if self.doc.shadow(self.doc.root(n)).is_none() {
+                self.preferred_set = Some(t);
+            }
+        }
+    }
+    /// Lets go of a sheet that its element has no more.
+    fn orphan(&mut self, slot: usize, n: NodeId) {
+        let title = self.doc.attr(n, "title").filter(|t| !t.is_empty()).map(str::to_string);
+        let s = &mut self.slots[slot];
+        (s.owner, s.title) = (None, title);
     }
 
     /// Style sheets in the order that they apply, for the tree of a document
@@ -183,11 +248,14 @@ impl Core {
                 }
             }
         }
-        if Some(root) == self.doc.overlay {
-            return vec![self.transition.sheet.clone()];
+        if let Some(t) = self.transitions().find(|t| t.root == Some(root)) {
+            return vec![t.sheet.clone()];
         }
         let mut out = Vec::new();
         for s in self.sheet_order(root) {
+            if !self.is_wanted(s) {
+                continue;
+            }
             let start = out.len();
             add(self, s, &mut out);
             let Some(parent) = self.slots[s].owner.and_then(|n| self.doc.parent(n)) else { continue };
@@ -280,14 +348,14 @@ impl Core {
         let mut groups: Vec<(Vec<usize>, Vec<NodeId>)> = Vec::new();
         let mut known: HashMap<Vec<usize>, usize> = HashMap::new();
         let mut owned: HashMap<NodeId, Vec<(NodeId, usize)>> = HashMap::new();
-        if let Some(o) = self.doc.overlay {
+        for o in self.transitions().filter_map(|t| t.root) {
             stylist.set_shadow_sheets(&[o], &self.sheets_of(o));
         }
         for (&n, &s) in &self.sheet_of {
             owned.entry(self.doc.root(n)).or_default().push((n, s));
         }
         for n in self.everything_in(self.doc.page) {
-            if self.doc.shadow(n).is_none() || Some(n) == self.doc.overlay {
+            if self.doc.shadow(n).is_none() || self.doc.is_overlay(n) {
                 continue;
             }
             let order = self.in_order(n, owned.remove(&n).unwrap_or_default());
@@ -310,11 +378,18 @@ impl Core {
         if had.is_some() {
             self.tree_changed(self.doc.root(n));
         }
+        self.find_sheet(n, had);
+        if let Some(s) = had.filter(|s| self.sheet_of.get(&n) != Some(s)) {
+            self.orphan(s, n);
+        }
+    }
+    fn find_sheet(&mut self, n: NodeId, had: Option<usize>) {
         if !self.in_page(n) {
             return;
         }
         let Some(e) = self.doc.element(n) else { return };
-        let is_css = e.attr("type").is_none_or(|t| t.trim().is_empty() || mime_essence(t) == "text/css");
+        let plain = e.name == "style";
+        let is_css = e.attr("type").is_none_or(|t| if plain { t.is_empty() || t.eq_ignore_ascii_case("text/css") } else { t.trim().is_empty() || mime_essence(t) == "text/css" });
         if !is_css {
             return;
         }
@@ -328,6 +403,7 @@ impl Core {
                 }
                 return;
             }
+            self.note_title(n);
             let slot = self.add_slot(&media, None, 0);
             self.slots[slot].owner = Some(n);
             self.sheet_of.insert(n, slot);
@@ -337,7 +413,7 @@ impl Core {
         } else if e.attr("disabled").is_none() {
             let rel = e.attr("rel").unwrap_or("").to_ascii_lowercase();
             let is_sheet = rel.split_ascii_whitespace().any(|r| r == "stylesheet");
-            if !is_sheet || !e.state.chosen && rel.split_ascii_whitespace().any(|r| r == "alternate") {
+            if !is_sheet {
                 return;
             }
             let href = e.attr("href").filter(|h| !h.trim().is_empty());
@@ -349,6 +425,7 @@ impl Core {
                 self.sheet_of.insert(n, s);
                 return;
             }
+            self.note_title(n);
             let slot = self.add_slot(&media, None, 0);
             self.slots[slot].owner = Some(n);
             self.sheet_of.insert(n, slot);

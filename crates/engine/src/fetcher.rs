@@ -329,6 +329,9 @@ fn run(job: &Job, response: Result<Response, String>) -> Result<Payload, String>
             let font = std::panic::catch_unwind(|| rustium_layout::woff::unpack(&r.body));
             font.unwrap_or(None).map(Payload::Font).ok_or_else(|| "unsupported font".to_string())
         }
+        Kind::Image(k) if k.contains('\u{1}') && !rustium_css::tokenizer::wishes(k).1.integrity.is_none_or(|i| crate::policy::is_intact(&i, &r.body)) => {
+            Err("the digest of the image is another".to_string())
+        }
         Kind::Image(_) | Kind::Icon => {
             // A malformed image must not take the worker down with it.
             let fragment = job.url.fragment.as_deref().unwrap_or("");

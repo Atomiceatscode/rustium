@@ -331,15 +331,24 @@ pub struct Units {
     pub sibling: (u32, u32),
     /// What `currentcolor` is inside of colour functions.
     pub current: Color,
+    /// The colour for controls, which `accentcolor` stands for.
+    pub accent: Option<Color>,
 }
 
 impl Default for Units {
     fn default() -> Self {
-        Units { em: 16.0, font: FontSizes::fallback(16.0), rem: 16.0, line_height: 19.2, viewport: Viewport::default(), sibling: (1, 1), current: Color::BLACK }
+        Units { em: 16.0, font: FontSizes::fallback(16.0), rem: 16.0, line_height: 19.2, viewport: Viewport::default(), sibling: (1, 1), current: Color::BLACK, accent: None }
     }
 }
 
 impl Units {
+    pub(crate) fn system_color(&self, name: &str) -> Option<Color> {
+        match (name, self.accent) {
+            ("accentcolor", Some(c)) => Some(c),
+            ("accentcolortext", Some(c)) => Some(crate::color::contrast(c)),
+            _ => system_color(name, self.viewport.dark),
+        }
+    }
     pub(crate) fn to_px(self, v: f32, unit: &str) -> Option<f32> {
         let vp = self.viewport;
         if unit.starts_with("cq") {
@@ -353,6 +362,9 @@ impl Units {
             };
             return Some(v * part / 100.0);
         }
+        let (width, height) = ((vp.width - vp.root.bars.0).max(0.0), (vp.height - vp.root.bars.1).max(0.0));
+        let (along, across) = if vp.vertical { (height, width) } else { (width, height) };
+        let root = vp.root.font;
         Some(match unit {
             "px" => v,
             "em" => v * self.em,
@@ -361,14 +373,19 @@ impl Units {
             "ch" => v * self.font.ch,
             "cap" => v * self.font.cap,
             "ic" => v * self.font.ic,
-            "rex" | "rch" => v * self.rem * 0.5,
-            "ric" | "rcap" => v * self.rem,
-            "rlh" => v * self.rem * 1.2,
+            "rex" => v * root.map_or(self.font.ex, |f| f.ex),
+            "rch" => v * root.map_or(self.font.ch, |f| f.ch),
+            "ric" => v * root.map_or(self.font.ic, |f| f.ic),
+            "rcap" => v * root.map_or(self.font.cap, |f| f.cap),
+            "rlh" if root.is_some() => v * vp.root.line,
+            "rlh" => v * self.line_height,
             "lh" => v * self.line_height,
-            "vw" | "svw" | "lvw" | "dvw" | "vi" | "svi" | "lvi" | "dvi" => v * vp.width / 100.0,
-            "vh" | "svh" | "lvh" | "dvh" | "vb" | "svb" | "lvb" | "dvb" => v * vp.height / 100.0,
-            "vmin" | "svmin" | "lvmin" | "dvmin" => v * vp.width.min(vp.height) / 100.0,
-            "vmax" | "svmax" | "lvmax" | "dvmax" => v * vp.width.max(vp.height) / 100.0,
+            "vw" | "svw" | "lvw" | "dvw" => v * width / 100.0,
+            "vh" | "svh" | "lvh" | "dvh" => v * height / 100.0,
+            "vi" | "svi" | "lvi" | "dvi" => v * along / 100.0,
+            "vb" | "svb" | "lvb" | "dvb" => v * across / 100.0,
+            "vmin" | "svmin" | "lvmin" | "dvmin" => v * width.min(height) / 100.0,
+            "vmax" | "svmax" | "lvmax" | "dvmax" => v * width.max(height) / 100.0,
             "pt" => v * 4.0 / 3.0,
             "pc" => v * 16.0,
             "in" => v * 96.0,
@@ -540,7 +557,8 @@ impl<'a> Cursor<'a> {
     pub fn angle(&mut self) -> Option<f32> {
         let zero = matches!(self.peek(), Some(Token::Number(0.0)));
         self.attempt(|c| match c.calc_value()? {
-            Calc::Angle(a) => Some(a),
+            // Nobody can turn without an end.
+            Calc::Angle(a) => Some(if a.is_finite() { a } else { 0.0 }),
             Calc::Num(_) if zero => Some(0.0),
             _ => None,
         })
@@ -622,7 +640,7 @@ impl<'a> Cursor<'a> {
                 match i.as_str() {
                     "currentcolor" => Some(None),
                     "transparent" => Some(Some(Color::TRANSPARENT)),
-                    _ => named_color(&i).or_else(|| system_color(&i, c.units.viewport.dark)).map(Some),
+                    _ => named_color(&i).or_else(|| c.units.system_color(&i)).map(Some),
                 }
             }
             _ => None,
@@ -754,6 +772,7 @@ mod tests {
             rem: 16.0,
             line_height: 20.0,
             current: Color::BLACK,
+            accent: None,
             viewport: Viewport { width: 1000.0, height: 500.0, ..Default::default() },
         }
     }

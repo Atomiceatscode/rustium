@@ -9,7 +9,7 @@ use rustium_css::style::Image;
 use rustium_css::tokenizer::Token;
 use rustium_css::PseudoElement;
 use rustium_layout::{Fragment, FragmentKind, Replaced};
-use rustium_paint::{space_below, transform_space, Rect, Space};
+use rustium_paint::{space_below, Rect, Space};
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::time::Instant;
@@ -630,7 +630,7 @@ impl Walk<'_> {
         let is_inline = matches!(c.kind, FragmentKind::Inline { .. });
         let r = Rect::new(x, y, c.w, c.h);
         let moved = is_box && !is_inline && s.is_transformed();
-        let m = if moved { at.m.then(transform_space(s, r)) } else { at.m };
+        let m = if moved { at.m.then(rustium_paint::box_space(c, r)) } else { at.m };
         let whole = m.projection().bounds(&r);
         let seen = common(whole, at.clip);
         let key = c.node.map(|n| (n, None)).or(c.of.map(|(n, p)| (n, Some(p))));
@@ -721,8 +721,8 @@ impl Walk<'_> {
         let node = c.node.or(c.of.map(|o| o.0)).or(at.owner);
         if let Some(n) = node {
             for (i, image) in s.background.image.iter().enumerate() {
-                let Image::Url(u) = image else { continue };
-                let natural = self.core.res.images.get(&**u).map_or((0.0, 0.0), |b| b.size);
+                let (Image::Url(u), k) = (image.shown(), image.density()) else { continue };
+                let natural = self.core.res.images.get(&**u).map_or((0.0, 0.0), |b| (b.size.0 / k, b.size.1 / k));
                 let Some(tile) = rustium_paint::background_place(s, i, &r, natural) else { continue };
                 let whole = at.m.projection().bounds(&tile);
                 let shown = common(whole, seen);
@@ -735,7 +735,7 @@ impl Walk<'_> {
                 let urls = |name: &str| s.raw(name).into_iter().flat_map(|v| v.iter()).filter_map(url_of);
                 let flat = s.raw("border-image-width").is_some_and(|v| v.iter().all(|t| matches!(t, Token::Whitespace) || matches!(t, Token::Number(n) | Token::Dimension(n, _) if *n == 0.0)));
                 let border = urls("border-image-source").filter(|_| !flat);
-                let mask = s.mask.image.iter().filter_map(|i| if let Image::Url(u) = i { Some(u.to_string()) } else { None });
+                let mask = s.mask.image.iter().filter_map(|i| if let Image::Url(u) = i.shown() { Some(u.to_string()) } else { None });
                 let there = border.chain(mask).any(|u| self.core.images.get(&u).is_some_and(|i| i.loaded == Some(true)));
                 (self.any, self.content) = (self.any | there, self.content | there);
             }

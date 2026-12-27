@@ -4,13 +4,13 @@
 use crate::core::{Core, Cors, Dirty, Parser};
 use crate::fetcher::{Kind as Load, Payload};
 use crate::js::{self, checkpoint, core, fire, fire_simple, js, report, settle, wrap, Target};
-use rustium_dom::{NodeData, NodeId};
+use rustium_dom::{Namespace, NodeData, NodeId};
 use rustium_html::{Options, Step, TreeBuilder};
 use rustium_js::code::Source;
 use rustium_js::heap::{ObjId, Value};
 use rustium_js::string::Str;
 use rustium_js::vm::Vm;
-use rustium_net::mime_essence;
+use rustium_net::{mime_essence, ReferrerPolicy};
 use rustium_url::Url;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -31,6 +31,17 @@ enum State {
     Failed,
 }
 
+/// How a script asks for others that it imports.
+#[derive(Clone, Default)]
+struct Ways {
+    nonce: String,
+    by_parser: bool,
+    policy: Option<ReferrerPolicy>,
+    cors: Cors,
+    /// Where it comes from, if not from the document itself.
+    from: Option<Url>,
+}
+
 /// A `<script>` that has been prepared.
 struct Script {
     node: NodeId,
@@ -38,6 +49,7 @@ struct Script {
     /// `document.write` has no place to write to.
     detached: bool,
     state: State,
+    ways: Rc<Ways>,
 }
 
 enum Module {
@@ -99,6 +111,15 @@ pub(crate) struct Scripts {
     modules: Vec<Module>,
     module_at: HashMap<(String, String), usize>,
     module_urls: HashMap<u32, String>,
+    /// Which module each import of a module is.
+    links: HashMap<(u32, usize), usize>,
+    /// The addresses of modules, and how they ask for others.
+    module_from: HashMap<usize, (String, Rc<Ways>)>,
+    module_ways: HashMap<u32, Rc<Ways>>,
+    /// Scripts of other origins, whose errors say nothing to the page, and
+    /// whether one of them runs.
+    pub muted: HashSet<String>,
+    pub is_muted: bool,
     /// Modules that links wait for.
     ahead: Vec<(Option<NodeId>, usize)>,
     /// Calls of `import()` with the promise that each settles.
@@ -174,14 +195,15 @@ pub(crate) fn is_javascript(mime: &str) -> bool {
 
 fn type_of(core: &Core, n: NodeId) -> Option<Type> {
     let e = core.doc.element(n)?;
-    let ty = match (e.attr("type"), e.attr("language")) {
+    let language = e.attr("language").filter(|_| e.ns == Namespace::Html);
+    let ty = match (e.attr("type"), language) {
         (Some(""), _) | (None, None | Some("")) => return Some(Type::Classic),
+        (Some(t), _) if t.eq_ignore_ascii_case("module") => return Some(Type::Module),
+        (Some(t), _) if t.eq_ignore_ascii_case("importmap") => return Some(Type::ImportMap),
         (Some(t), _) => t.trim_matches([' ', '\t', '\n', '\r', '\x0c']).to_ascii_lowercase(),
         (None, Some(l)) => format!("text/{}", l.to_ascii_lowercase()),
     };
     match ty.as_str() {
-        "module" => Some(Type::Module),
-        "importmap" => Some(Type::ImportMap),
         t if JAVASCRIPT.contains(&t) => Some(Type::Classic),
         _ => None,
     }
@@ -206,8 +228,10 @@ fn examine(core: &mut Core, n: NodeId) -> Prepared {
     let skip = ty == Type::Classic
         && (e.attr("nomodule").is_some()
             || old.is_some_and(|(f, ev)| {
-                let ev = ev.trim().trim_end_matches("()");
-                !f.trim().eq_ignore_ascii_case("window") || !ev.eq_ignore_ascii_case("onload")
+                let space = |c: char| c.is_ascii_whitespace();
+                let ev = ev.trim_matches(space);
+                let ev = ev.strip_suffix("()").unwrap_or(ev);
+                !f.trim_matches(space).eq_ignore_ascii_case("window") || !ev.eq_ignore_ascii_case("onload")
             }));
     let text: String = core.doc.children(n).iter().filter_map(|&c| if let NodeData::Text(t) = &core.doc.node(c).data { Some(&**t) } else { None }).collect();
     if src.is_none() && text.is_empty() {
@@ -239,7 +263,14 @@ fn add(vm: &mut Vm, s: Script) -> usize {
     l.len() - 1
 }
 
-fn inline_source(core: &mut Core, text: &str) -> Rc<Source> {
+/// How a script element asks for modules.
+fn ways_of(core: &Core, n: NodeId) -> Ways {
+    let asker = core.asker_of(n, core.js.scripts.by_parser);
+    let cors = if Cors::from_attr(core.doc.attr(n, "crossorigin")) == Cors::Include { Cors::Include } else { Cors::No };
+    Ways { nonce: asker.nonce, by_parser: asker.parser_inserted, policy: core.policy_of(n), cors, from: None }
+}
+
+fn inline_source(core: &mut Core, text: &str, ways: Rc<Ways>) -> Rc<Source> {
     let url = core.url.to_string();
     let mut first_line = 1;
     if core.js.scripts.by_parser {
@@ -247,7 +278,7 @@ fn inline_source(core: &mut Core, text: &str) -> Rc<Source> {
             first_line = i.line(&mut core.line).saturating_sub(text.matches('\n').count() as u32).max(1);
         }
     }
-    Rc::new(Source { text: text.into(), url, base: core.base.to_string(), first_line, lines: Default::default() })
+    Rc::new(Source { text: text.into(), url, base: core.base.to_string(), host: Some(ways), first_line, lines: Default::default() })
 }
 
 /// Makes the entry for a script and sends its request.
@@ -256,11 +287,12 @@ fn load(vm: &mut Vm, n: NodeId, ty: Type, url: Option<Url>, detached: bool) -> O
         core(vm).image_event(n, false);
         return None;
     };
-    let i = add(vm, Script { node: n, external: true, detached, state: State::Loading });
+    let ways = Rc::new(ways_of(core(vm), n));
+    let i = add(vm, Script { node: n, external: true, detached, state: State::Loading, ways: ways.clone() });
     core(vm).lazy = detached;
     if ty == Type::Module {
         ask_for(vm, n);
-        let m = want_module(vm, url, "");
+        let m = want_module(vm, url, "", &ways, true);
         js(vm).scripts.list[i].state = State::Module(m);
         return Some(i);
     }
@@ -319,8 +351,9 @@ fn parsed(vm: &mut Vm, n: NodeId) {
             }
         }
         Prepared::Inline(Type::Classic, text) => {
-            let source = inline_source(core(vm), &text);
-            let i = add(vm, Script { node: n, external: false, detached: false, state: State::Ready(source) });
+            let ways = Rc::new(ways_of(core(vm), n));
+            let source = inline_source(core(vm), &text, ways.clone());
+            let i = add(vm, Script { node: n, external: false, detached: false, state: State::Ready(source), ways });
             if core(vm).pending_sheets > 0 {
                 js(vm).scripts.blocking = Some(i);
             } else {
@@ -369,8 +402,9 @@ pub(crate) fn streamed(vm: &mut Vm, n: NodeId) -> Later {
             }
         }
         Prepared::Inline(Type::Classic, text) => {
-            let source = inline_source(core(vm), &text);
-            let i = add(vm, Script { node: n, external: false, detached: true, state: State::Ready(source) });
+            let ways = Rc::new(ways_of(core(vm), n));
+            let source = inline_source(core(vm), &text, ways.clone());
+            let i = add(vm, Script { node: n, external: false, detached: true, state: State::Ready(source), ways });
             run(vm, i);
         }
         Prepared::Inline(Type::Module, text) => {
@@ -418,8 +452,9 @@ fn prepare_now(vm: &mut Vm, n: NodeId) {
         Prepared::No => return,
         Prepared::External(ty, url) => load(vm, n, ty, url, true),
         Prepared::Inline(Type::Classic, text) => {
-            let source = inline_source(core(vm), &text);
-            let i = add(vm, Script { node: n, external: false, detached: false, state: State::Ready(source) });
+            let ways = Rc::new(ways_of(core(vm), n));
+            let source = inline_source(core(vm), &text, ways.clone());
+            let i = add(vm, Script { node: n, external: false, detached: false, state: State::Ready(source), ways });
             return run(vm, i);
         }
         Prepared::Inline(Type::Module, text) => Some(inline_module(vm, n, &text)),
@@ -443,6 +478,7 @@ pub(crate) fn run(vm: &mut Vm, i: usize) {
     let state = std::mem::replace(&mut s.state, State::Failed);
     let guarded = external || matches!(state, State::Module(_));
     js(vm).scripts.external += guarded as u32;
+    js::ready(vm);
     // Kept alive while its script runs.
     wrap(vm, n);
     let ok = match state {
@@ -455,6 +491,8 @@ pub(crate) fn run(vm: &mut Vm, i: usize) {
             let this = Value::Obj(vm.global_this);
             let (began, url) = (js::vitals::began(vm), source.url.clone());
             js(vm).vitals.within = true;
+            let muted = js(vm).scripts.muted.contains(&source.url);
+            let muted = std::mem::replace(&mut js(vm).scripts.is_muted, muted);
             let r = vm.compile_script(source).and_then(|f| {
                 vm.keep(Value::Obj(f));
                 vm.call(Value::Obj(f), this, &[])
@@ -462,6 +500,7 @@ pub(crate) fn run(vm: &mut Vm, i: usize) {
             if let Err(e) = r {
                 report(vm, e);
             }
+            js(vm).scripts.is_muted = muted;
             checkpoint(vm);
             js(vm).vitals.within = false;
             js::vitals::note_script(vm, began, "classic-script", |_| url.clone(), Some((url.clone(), String::new(), 0, 1, 1)));
@@ -504,6 +543,7 @@ pub(crate) fn run(vm: &mut Vm, i: usize) {
 }
 
 fn evaluate(vm: &mut Vm, id: u32) {
+    js::ready(vm);
     match vm.link_module(id) {
         // A rejection that nobody handles gets reported like any other.
         Ok(()) => drop(vm.evaluate_module(id)),
@@ -528,17 +568,19 @@ fn end_writing(vm: &mut Vm) {
 // ---- modules -----------------------------------------------------------
 
 fn inline_module(vm: &mut Vm, n: NodeId, text: &str) -> usize {
-    let source = inline_source(core(vm), text);
+    let ways = Rc::new(ways_of(core(vm), n));
+    let source = inline_source(core(vm), text, ways.clone());
     let base = source.base.clone();
-    let m = compiled(vm, source, base);
+    let m = compiled(vm, source, base, &ways);
     let s = &mut js(vm).scripts;
     s.modules.push(m);
     let state = State::Module(s.modules.len() - 1);
-    add(vm, Script { node: n, external: false, detached: true, state })
+    add(vm, Script { node: n, external: false, detached: true, state, ways })
 }
-fn compiled(vm: &mut Vm, source: Rc<Source>, base: String) -> Module {
+fn compiled(vm: &mut Vm, source: Rc<Source>, base: String, ways: &Rc<Ways>) -> Module {
     match vm.new_module(source) {
         Ok(id) => {
+            js(vm).scripts.module_ways.insert(id, ways.clone());
             js(vm).scripts.module_urls.insert(id, base);
             Module::Ready(id)
         }
@@ -546,24 +588,35 @@ fn compiled(vm: &mut Vm, source: Rc<Source>, base: String) -> Module {
     }
 }
 
-/// The module at an address, requested if this is the first time.
-fn want_module(vm: &mut Vm, url: Url, ty: &str) -> usize {
+/// The module at an address, requested if this is the first time. With
+/// `asked` it has been noted already who asks.
+fn want_module(vm: &mut Vm, url: Url, ty: &str, ways: &Rc<Ways>, asked: bool) -> usize {
+    if !asked {
+        let core = core(vm);
+        core.asker = crate::policy::Asker { nonce: ways.nonce.clone(), parser_inserted: ways.by_parser, ..Default::default() };
+        core.asker_policy = ways.policy;
+        core.asker_from = ways.from.clone();
+    }
     let key = (url.to_string(), ty.to_string());
     if let Some(&m) = js(vm).scripts.module_at.get(&key) {
         if let Some(id) = js(vm).scripts.wanted.iter().position(|w| matches!(w.0, Wanted::Module(x) if x == m)) {
             core(vm).promote(&Load::Script(id as u32));
         }
+        core(vm).forget_asker();
         return m;
     }
     let s = &mut js(vm).scripts;
     s.modules.push(Module::Loading);
     let m = s.modules.len() - 1;
+    s.module_from.insert(m, (key.0.clone(), ways.clone()));
     s.module_at.insert(key, m);
-    let cors = match js(vm).scripts.module_cors {
-        Cors::No => Cors::SameOrigin,
-        c => c,
+    let cors = match (js(vm).scripts.module_cors, ways.cors) {
+        (Cors::No, Cors::Include) => Cors::Include,
+        (Cors::No, _) => Cors::SameOrigin,
+        (c, _) => c,
     };
     if !matches!(ty, "" | "css" | "json" | "text") {
+        core(vm).forget_asker();
         js(vm).scripts.modules[m] = Module::Failed;
         return m;
     }
@@ -586,12 +639,13 @@ fn want_module(vm: &mut Vm, url: Url, ty: &str) -> usize {
 pub(crate) fn want_ahead(vm: &mut Vm, n: Option<NodeId>, url: Url, ty: &str, cors: Cors) {
     let before = std::mem::replace(&mut js(vm).scripts.module_cors, cors);
     let count = js(vm).scripts.wanted.len();
-    let m = want_module(vm, url, ty);
+    let ways = Rc::new(Ways { nonce: core(vm).asker.nonce.clone(), policy: core(vm).asker_policy, cors, ..Default::default() });
+    let m = want_module(vm, url, ty, &ways, true);
     js(vm).scripts.module_cors = before;
     if js(vm).scripts.wanted.len() > count && matches!(js(vm).scripts.modules[m], Module::Loading) {
         core(vm).set_aside(Load::Script(count as u32));
     }
-    (core(vm).asker, core(vm).asker_policy) = Default::default();
+    core(vm).forget_asker();
     js(vm).scripts.ahead.push((n, m));
     tell_ahead(vm);
 }
@@ -629,20 +683,26 @@ fn graph(vm: &mut Vm, root: usize) -> Graph {
                 continue;
             }
             Module::Failed => {
-                let s = &js(vm).scripts;
-                let url = s.module_at.iter().find(|x| *x.1 == m).map_or(String::new(), |x| x.0 .0.clone());
-                return Graph::Failed(url);
+                return Graph::Failed(js(vm).scripts.module_from.get(&m).map_or(String::new(), |x| x.0.clone()));
             }
             Module::Broken(e) => return Graph::Broken(*e),
             Module::Ready(id) => *id,
         };
         let base = js(vm).scripts.module_urls.get(&id).cloned().unwrap_or_default();
+        let ways = js(vm).scripts.module_ways.get(&id).cloned().unwrap_or_default();
         for (i, (specifier, ty)) in vm.module_requests(id).into_iter().enumerate() {
-            let url = match resolve(vm, &specifier.to_string(), &base) {
-                Ok(u) => u,
-                Err(m) => return Graph::Broken(vm.type_error(m)),
+            let target = match js(vm).scripts.links.get(&(id, i)) {
+                Some(&t) => t,
+                None => {
+                    let url = match resolve(vm, &specifier.to_string(), &base) {
+                        Ok(u) => u,
+                        Err(m) => return Graph::Broken(vm.type_error(m)),
+                    };
+                    let t = want_module(vm, url, &ty.to_string(), &ways, false);
+                    js(vm).scripts.links.insert((id, i), t);
+                    t
+                }
             };
-            let target = want_module(vm, url, &ty.to_string());
             if let Module::Ready(t) = js(vm).scripts.modules[target] {
                 vm.resolve_request(id, i, t);
             }
@@ -749,7 +809,8 @@ pub(crate) enum Outcome {
 /// Loads the module that a worker consists of.
 pub(crate) fn start_module(vm: &mut Vm, url: &Url, code: &str) -> usize {
     let text = url.to_string();
-    let m = compiled(vm, Vm::new_source(code, &text, 1), text.clone());
+    let ways = Rc::new(Ways { from: Some(url.clone()), ..Default::default() });
+    let m = compiled(vm, Vm::new_source_of(code, &text, 1, Some(ways.clone())), text.clone(), &ways);
     let s = &mut js(vm).scripts;
     s.modules.push(m);
     s.module_at.insert((text, String::new()), s.modules.len() - 1);
@@ -794,9 +855,14 @@ pub(crate) fn import(vm: &mut Vm, _: Option<u32>, specifier: Str, ty: Str, promi
 /// The same without asking whether scripts may.
 pub(crate) fn load_import(vm: &mut Vm, specifier: Str, ty: Str, promise: ObjId) {
     let base = vm.base_url();
+    let ways = vm.host_of_script().and_then(|w| w.downcast::<Ways>().ok()).map(|w| Rc::new(Ways { by_parser: false, ..(*w).clone() }));
     match resolve(vm, &specifier.to_string(), &base) {
         Ok(url) => {
-            let m = want_module(vm, url, &ty.to_string());
+            // What failed before is tried again.
+            let s = &mut js(vm).scripts;
+            let failed = |m: &usize| matches!(s.modules[*m], Module::Failed);
+            s.links.retain(|_, m| !failed(m));
+            let m = want_module(vm, url, &ty.to_string(), &ways.unwrap_or_default(), false);
             js(vm).scripts.imports.push((m, promise));
             finish_imports(vm);
         }
@@ -889,7 +955,17 @@ pub(crate) fn received(vm: &mut Vm, id: u32, result: Result<Payload, String>) {
             js(vm).scripts.list[i].state = match r {
                 Some(r) => {
                     let text = rustium_net::decode_css(&r.body, &r.content_type(), charset);
-                    State::Ready(Vm::new_source(&text, &r.url.to_string(), 1))
+                    let core_ = core(vm);
+                    let is_other = |u: &Url| matches!(u.scheme.as_str(), "http" | "https") && u.origin() != core_.origin;
+                    let muted = cors == Cors::No && (is_other(&r.url) || r.timing.as_ref().is_some_and(|t| t.hops.iter().any(|h| is_other(&h.0))));
+                    let (s, at) = (&mut js(vm).scripts, r.url.to_string());
+                    if muted {
+                        s.muted.insert(at.clone());
+                    } else {
+                        s.muted.remove(&at);
+                    }
+                    let ways = Rc::new(Ways { from: Some(r.url.clone()), ..(*s.list[i].ways).clone() });
+                    State::Ready(Vm::new_source_of(&text, &at, 1, Some(ways)))
                 }
                 None => State::Failed,
             };
@@ -909,7 +985,11 @@ pub(crate) fn received(vm: &mut Vm, id: u32, result: Result<Payload, String>) {
                     if fits {
                         data_module(vm, &url, &text, &ty)
                     } else if ty.is_empty() && JAVASCRIPT.contains(&mime.as_str()) {
-                        compiled(vm, Vm::new_source(&text, &url, 1), url)
+                        let mut ways = js(vm).scripts.module_from.get(&m).map(|x| (*x.1).clone()).unwrap_or_default();
+                        ways.policy = r.headers.all("referrer-policy").and_then(|p| ReferrerPolicy::from_header(&p)).or(ways.policy);
+                        ways.from = Some(r.url.clone());
+                        let ways = Rc::new(ways);
+                        compiled(vm, Vm::new_source_of(&text, &url, 1, Some(ways.clone())), url, &ways)
                     } else {
                         core(vm).log("error", &format!("Failed to load module script {url}: its type is \"{mime}\""));
                         Module::Failed
@@ -921,7 +1001,7 @@ pub(crate) fn received(vm: &mut Vm, id: u32, result: Result<Payload, String>) {
             js(vm).scripts.modules[m] = new;
             // Others may ask for it without being as strict.
             let s = &mut js(vm).scripts;
-            if failed && s.ahead.iter().any(|a| a.1 == m) && !integrity.is_empty() {
+            if failed {
                 s.module_at.retain(|_, x| *x != m);
             }
             tell_ahead(vm);
@@ -1079,7 +1159,7 @@ fn step(vm: &mut Vm) -> bool {
             js(vm).timers.reach(3);
             changed_state(vm);
             js(vm).timers.reach(4);
-            if js::is_listened(vm, "load") {
+            if js::is_listened(vm, "load") && !js::is_deaf(vm, "load") {
                 // Pictures of vectors have loaded, the last one first.
                 let page = js::page(vm);
                 let doc = &core(vm).doc;

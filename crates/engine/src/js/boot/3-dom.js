@@ -84,6 +84,7 @@ fill(Document, {
   caretPositionFromPoint(x, y, options = undefined) {
     if (!(this instanceof global.Document)) throw new TypeError('Illegal invocation');
     need(arguments, 2, 'caretPositionFromPoint', 'Document');
+    if (!Number.isFinite(x = +x) || !Number.isFinite(y = +y)) throw new TypeError("Failed to execute 'caretPositionFromPoint' on 'Document': The provided double value is non-finite.");
     const p = caretAt(this, x, y, sequence(options?.shadowRoots ?? []));
     if (!p) return null;
     const o = new CaretPosition(SECRET);
@@ -140,8 +141,8 @@ fill(Document, {
     if (origin() === 'null') refuse('Cannot be used by opaque origins.');
     if (!N.allows('storage-access')) refuse('Permission denied by the permissions policy.');
   },
-  startViewTransition(callbackOptions = {}) { if (!(this instanceof Document)) throw new TypeError('Illegal invocation'); return lazily(9).start(this, "Failed to execute 'startViewTransition' on 'Document'", callbackOptions); },
-  get activeViewTransition() { return isPage(this) && N.anim('moves') ? lazily(9).active : null; },
+  startViewTransition(callbackOptions = {}) { if (!(this instanceof Document)) throw new TypeError('Illegal invocation'); return lazily(9).start(this, null, "Failed to execute 'startViewTransition' on 'Document'", callbackOptions); },
+  get activeViewTransition() { return isPage(this) && N.anim('moves') ? lazily(9).activeOf(null) : null; },
   evaluate(expression, context, resolver, type = 0, result = null) { return evaluateXPath(`${expression}`, context ?? this, resolver, type); },
   createExpression(expression, resolver = null) { need(arguments, 1, 'createExpression', 'Document'); return new XPathExpression(SECRET, `${expression}`, resolver); },
   createNSResolver(n) { return n; },
@@ -434,13 +435,15 @@ function chosen(e) { let l = picked.get(e); if (!l || l.length && !N.hasFiles(e)
 
 // ---- tables --------------------------------------------------------------
 
-const isTag = (e, ...names) => e instanceof HTMLElement && names.includes(e.localName);
+const isTag = (e, ...names) => names.includes(e?.localName) && e.namespaceURI === 'http://www.w3.org/1999/xhtml';
 const collectionOf = (owner, key, list) => liveList(owner, key, list);
 const lists = new WeakMap();
 /** A collection whose elements are worked out each time. */
 function liveList(owner, key, list) {
   let m = lists.get(owner);
   if (!m) lists.set(owner, m = {});
+  const named = (l, k) => (typeof k === 'string' && k !== '' ? l.find((e) => e.id === k || e.getAttribute('name') === k) : undefined);
+  const names = (l) => new Set(l.flatMap((e) => [e.id, e.getAttribute('name')]).filter((x) => x));
   return m[key] ??= new Proxy(Object.create(cls('HTMLCollection').prototype), {
     get(t, k) {
       const l = list();
@@ -448,11 +451,14 @@ function liveList(owner, key, list) {
       if (k === 'item') return (i) => l[i >>> 0] ?? null;
       if (k === 'namedItem') return (n) => l.find((e) => e.id === n || e.getAttribute('name') === n) ?? null;
       if (k === Symbol.iterator) return () => l[Symbol.iterator]();
-      return typeof k === 'string' && /^\d+$/.test(k) ? l[k] : Reflect.get(t, k, t);
+      return typeof k === 'string' && /^\d+$/.test(k) ? l[k] : k in t ? Reflect.get(t, k, t) : named(l, k);
     },
-    has(t, k) { return typeof k === 'string' && /^\d+$/.test(k) ? +k < list().length : k in t; },
-    ownKeys() { return [...list().keys()].map(String); },
-    getOwnPropertyDescriptor(t, k) { const v = typeof k === 'string' && /^\d+$/.test(k) ? list()[k] : undefined; return v && { value: v, enumerable: true, configurable: true }; },
+    has(t, k) { return typeof k === 'string' && /^\d+$/.test(k) ? +k < list().length : k in t || !!named(list(), k); },
+    ownKeys() { const l = list(); return [...l.keys().map(String), ...names(l)]; },
+    getOwnPropertyDescriptor(t, k) {
+      const index = typeof k === 'string' && /^\d+$/.test(k), v = index ? list()[k] : k in t ? undefined : named(list(), k);
+      return v && { value: v, enumerable: index, configurable: true };
+    },
   });
 }
 const kids = (e, ...names) => [...e.children].filter((c) => isTag(c, ...names));
@@ -461,6 +467,8 @@ const badIndex = (name, i, n) => error('IndexSizeError', `Failed to execute '${n
 const allRows = (t) => [...kids(t, 'thead').flatMap((s) => kids(s, 'tr')), ...kids(t, 'tr', 'tbody').flatMap((s) => s.localName === 'tr' ? [s] : kids(s, 'tr')), ...kids(t, 'tfoot').flatMap((s) => kids(s, 'tr'))];
 const section = (name) => ({ get() { return kids(this, name)[0] ?? null; } });
 const setSection = (t, name, v, before) => {
+  const same = name === 'caption' ? ['caption'] : ['thead', 'tbody', 'tfoot'];
+  if (v !== null && !isTag(v, ...same)) throw new TypeError(`Failed to set the '${name}' property on 'HTMLTableElement': Failed to convert value to 'HTMLTable${name === 'caption' ? 'Caption' : 'Section'}Element'.`);
   if (v !== null && !isTag(v, name)) throw error('HierarchyRequestError', `Not a ${name} element.`);
   kids(t, name)[0]?.remove();
   if (v) t.insertBefore(v, before(t));
@@ -495,7 +503,7 @@ fill(cls('HTMLTableSectionElement'), {
 });
 fill(cls('HTMLTableRowElement'), {
   get cells() { return collectionOf(this, 'cells', () => kids(this, 'td', 'th')); },
-  get rowIndex() { const t = this.closest('table'); return t ? allRows(t).indexOf(this) : -1; },
+  get rowIndex() { let t = this.parentNode; if (isTag(t, 'thead', 'tbody', 'tfoot')) t = t.parentNode; return isTag(t, 'table') ? allRows(t).indexOf(this) : -1; },
   get sectionRowIndex() { const p = this.parentNode; return isTag(p, 'table', 'thead', 'tbody', 'tfoot') ? kids(p, 'tr').indexOf(this) : -1; },
   insertCell(i = -1) { i |= 0; const l = kids(this, 'td', 'th'), r = make(this, 'td'); if (i < -1 || i > l.length) throw badIndex('insertCell', i, l.length); this.insertBefore(r, i === -1 ? null : l[i] ?? null); return r; },
   deleteCell(i) { i |= 0; const l = kids(this, 'td', 'th'); if (i < -1 || i >= l.length) throw badIndex('deleteCell', i, l.length); (i === -1 ? l.at(-1) : l[i])?.remove(); },

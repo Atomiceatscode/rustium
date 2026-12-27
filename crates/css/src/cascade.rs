@@ -26,6 +26,8 @@ use std::rc::Rc;
 pub const UA_CSS: &str = include_str!("ua.css");
 
 /// Extra rules for documents in quirks mode (HTML Standard §15.3).
+/// Only for documents that are not XML.
+const HTML_CSS: &str = ":is(table, thead, tbody, tfoot, tr) > form { display: none !important; }";
 const QUIRKS_CSS: &str = "
 form { margin-block-end: 1em; }
 table {
@@ -34,6 +36,9 @@ table {
 }
 input:not([type=image i]), textarea { box-sizing: border-box; }
 img[align=left i] { margin-right: 3px; }
+li { list-style-position: inside; }
+li :is(dir, menu, ol, ul) { list-style-position: outside; }
+:is(dir, menu, ol, ul) :is(dir, menu, ol, ul, li) { list-style-position: unset; }
 img[align=right i] { margin-left: 3px; }
 ";
 
@@ -129,6 +134,13 @@ pub trait Animator {
     }
     /// The style that the transitions of the next element begin with.
     fn starts_as(&self, _style: ComputedStyle) {}
+    /// What an element will look like once its transitions are over, and those
+    /// around it, if its text looks different until then.
+    fn aim_of(&self, _element: NodeId, _shown: &ComputedStyle) -> Option<Rc<ComputedStyle>> {
+        None
+    }
+    /// The same for what is styled next, if the elements around it have such a style.
+    fn aims_for(&self, _element: (NodeId, Option<PseudoElement>), _aim: Option<Rc<ComputedStyle>>) {}
     /// The element is not shown.
     fn hidden(&self, element: NodeId);
 }
@@ -163,6 +175,8 @@ pub struct Stylist {
     /// Each of those once.
     kinds: Vec<Rc<Rules>>,
     viewport: Viewport,
+    /// What the root element looks like, for units.
+    root: std::cell::Cell<crate::media::RootLook>,
     pub keyframes: HashMap<Rc<str>, KeyframeList>,
     counters: Rc<CounterStyles>,
     counter_rules: Vec<CounterRule>,
@@ -404,17 +418,27 @@ impl StyleTree {
     }
 }
 
+/// Elements of HTML that `display: contents` leaves nothing of (CSS Display 3, appendix B).
+fn has_no_contents(name: &str) -> bool {
+    matches!(name, "br" | "wbr" | "meter" | "progress" | "canvas" | "embed" | "object" | "audio" | "iframe" | "img" | "video" | "frame"
+        | "frameset" | "input" | "textarea" | "select")
+}
+
 impl Stylist {
     /// `author` sheets are in document order, with imports already expanded.
-    pub fn new(author: &[Rc<Stylesheet>], viewport: Viewport, quirks: bool, math: bool) -> Self {
+    pub fn new(author: &[Rc<Stylesheet>], viewport: Viewport, quirks: bool, math: bool, xml: bool) -> Self {
         thread_local! {
             static UA: Rc<Stylesheet> = Rc::new(Stylesheet::parse(UA_CSS));
             static MATH: Rc<Stylesheet> = Rc::new(Stylesheet::parse(include_str!("mathml.css")));
+            static HTML: Rc<Stylesheet> = Rc::new(Stylesheet::parse(HTML_CSS));
             static QUIRKS: Rc<Stylesheet> = Rc::new(Stylesheet::parse(QUIRKS_CSS));
         }
         CACHE.with(|c| c.borrow_mut().retain(|_, c| Rc::strong_count(&c.rules) > 1));
         let mut ua = Rules::default();
         ua.add(&UA.with(Rc::clone), ORIGIN_UA, &HashMap::new(), &viewport);
+        if !xml {
+            ua.add(&HTML.with(Rc::clone), ORIGIN_UA, &HashMap::new(), &viewport);
+        }
         if quirks {
             ua.add(&QUIRKS.with(Rc::clone), ORIGIN_UA, &HashMap::new(), &viewport);
         }
@@ -422,6 +446,7 @@ impl Stylist {
             ua.add(&MATH.with(Rc::clone), ORIGIN_UA, &HashMap::new(), &viewport);
         }
         let mut s = Stylist {
+            root: Default::default(),
             ua,
             sheets: author.to_vec(),
             author: Rules::author(author, &viewport),
@@ -594,7 +619,7 @@ impl Stylist {
 fn unit(t: &Token) -> bool {
     matches!(t, Token::Dimension(_, u) if u.starts_with("cq"))
 }
-fn count(t: &Token) -> bool {
+pub(crate) fn count(t: &Token) -> bool {
     matches!(t, Token::Function(f) if f.len() > 8 && f.as_bytes()[..8].eq_ignore_ascii_case(b"sibling-"))
 }
 
@@ -618,6 +643,7 @@ impl Asks {
             a.styled |= e.containers.iter().flat_map(|q| q.iter()).any(|q| {
                 q.condition.is_empty() || q.condition.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("style") || f.eq_ignore_ascii_case("anchored")))
             });
+            a.counts |= e.containers.iter().flat_map(|q| q.iter()).any(|q| q.condition.iter().any(count));
             for d in e.declarations.iter() {
                 a.sized |= d.value.iter().any(unit);
                 a.counts |= d.value.iter().any(count);
@@ -831,10 +857,36 @@ fn beside(root: Option<NodeId>, n: NodeId, p: Option<PseudoElement>) -> bool {
     root != Some(n) && matches!(p, Some(PseudoElement::ScrollButton(_) | PseudoElement::ScrollMarker | PseudoElement::ScrollMarkerGroup | PseudoElement::ColumnMarker(_)))
 }
 
+/// Whether a property applies to `::first-line` or `::first-letter` (CSS
+/// Pseudo-Elements 4 §2).
+fn is_for_text(name: &str, letter: bool) -> bool {
+    const ALL: [&str; 20] = [
+        "--", "all", "animation", "background", "baseline-", "color", "direction", "dominant-baseline", "font", "letter-spacing", "line-height",
+        "alignment-baseline", "opacity", "ruby-", "text-", "vertical-align", "-webkit-text-", "word-spacing", "unicode-bidi", "writing-mode",
+    ];
+    const LETTER: [&str; 8] = ["border", "box-decoration-break", "box-shadow", "float", "initial-letter", "margin", "padding", "-webkit-box-shadow"];
+    ALL.iter().any(|p| name.starts_with(p)) || letter && LETTER.iter().any(|p| name.starts_with(p))
+}
+
+/// Whether a property applies to `::marker` (CSS Lists 3 §3.1.1).
+fn is_for_markers(name: &str) -> bool {
+    const ALL: [&str; 24] = [
+        "--", "all", "animation", "color", "content", "cursor", "direction", "display", "font", "hyphens", "letter-spacing", "line-break", "line-height",
+        "overflow-wrap", "quotes", "tab-size", "text-", "transition", "unicode-bidi", "white-space", "word-", "-webkit-text-", "-webkit-line-break", "hyphenate-",
+    ];
+    ALL.iter().any(|p| name.starts_with(p))
+}
+/// Whether a property applies to highlights like `::selection` (CSS
+/// Pseudo-Elements 4 §3.2).
+fn is_for_highlights(name: &str) -> bool {
+    const ALL: [&str; 11] = ["--", "all", "color", "background", "text-decoration", "text-shadow", "text-underline", "-webkit-text-", "stroke", "fill", "forced-color-adjust"];
+    ALL.iter().any(|p| name.starts_with(p))
+}
+
 /// Whether a declaration keeps the usual colours of the selection away.
 fn colors(d: &Declaration) -> bool {
     let plain = !matches!(&*d.value, [Token::Ident(v)] if v.starts_with("revert"));
-    plain && matches!(&*d.name, "color" | "background" | "background-color")
+    plain && matches!(&*d.name, "color" | "background" | "background-color" | "text-shadow" | "text-decoration-thickness" | "text-decoration" | "text-decoration-line")
 }
 
 thread_local!(static NONE: Rc<ComputedStyle> = Rc::default());
@@ -880,7 +932,7 @@ impl Stylist {
         if let Some(r) = of(root) {
             let from = out.len();
             r.collect(doc, n, &names, pseudo, ctx, around, up, &mut out);
-            if doc.overlay == Some(root) {
+            if doc.is_overlay(root) {
                 // The page may change all of a view transition.
                 out[from..].iter_mut().for_each(|m| m.0 .0 = ORIGIN_HINT);
             }
@@ -918,7 +970,7 @@ impl Stylist {
                 for r in r.parts.iter().map(|&i| &r.entries[i as usize]) {
                     let hit = || r.selector.pseudo == pseudo && r.selector.matches(doc, n, ctx);
                     let near = r.near(doc, (host, false), ctx, &hit).filter(|_| r.is_inside(around, n, pseudo));
-                    let own = doc.picker(host) == Some(n) || doc.overlay == Some(root);
+                    let own = doc.picker(host) == Some(n) || doc.is_overlay(root);
                     if let Some(near) = near {
                         let place = if own { (r.layer, r.strength(near)) } else { (u32::MAX, u64::MAX) };
                         out.push(((r.origin, place.0, place.1, r.order), r.declarations.clone()));
@@ -946,6 +998,28 @@ impl Stylist {
         out
     }
 
+    /// What the units that depend on the root element count from.
+    pub fn root_look(&self) -> crate::media::RootLook {
+        self.root.get()
+    }
+    /// Keeps what units take from the root element.
+    pub(crate) fn note_root(&self, s: Option<&ComputedStyle>, fonts: &dyn FontUnits) {
+        self.root.set(s.map_or_else(Default::default, |s| {
+            let font = fonts.sizes(&s.text);
+            let line = match s.text.line_height {
+                crate::style::LineHeight::Normal => font.line,
+                crate::style::LineHeight::Number(n) => n * s.text.font_size,
+                crate::style::LineHeight::Px(p) => p,
+            };
+            let (stable, both) = s.gutters();
+            let bar = s.bar_width(15.0);
+            let steady = |o| o == Overflow::Scroll;
+            let side = steady(s.overflow_y) || stable && s.scrolls(false);
+            let wide = if !side { 0.0 } else if stable && both { 2.0 * bar } else { bar };
+            crate::media::RootLook { font: Some(font), line, bars: (wide, if steady(s.overflow_x) { bar } else { 0.0 }) }
+        }));
+    }
+
     /// The names and values that rules give to a pseudo-element.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn declared(
@@ -958,7 +1032,7 @@ impl Stylist {
         ctx: &MatchContext,
         fonts: &dyn FontUnits,
     ) -> Vec<(Rc<str>, Rc<[Token]>)> {
-        let cx = ApplyContext { parent, root_font_size: root_size, viewport: self.viewport, fonts, sibling: (1, 1), element: Some((doc, n)) };
+        let cx = ApplyContext { parent, root_font_size: root_size, viewport: self.viewport, fonts, sibling: (1, 1), is_root: false, element: Some((doc, n)) };
         let around = Around { doc, all: &self.containers, cx };
         let matched = self.collect(doc, n, Some(pseudo), ctx, &around);
         matched.iter().flat_map(|m| m.1.iter()).map(|d| (d.name.clone(), d.value.clone())).collect()
@@ -980,7 +1054,9 @@ impl Stylist {
             doc, n, pseudo, parent, None, root_size, false, ctx, fonts, anim,
         );
         if NONE.with(|none| Rc::ptr_eq(&s, none)) {
-            return self.inherit(parent);
+            let mut s = self.inherit(parent);
+            adjust(&mut s, parent, false);
+            return s;
         }
         Rc::try_unwrap(s).unwrap_or_else(|s| (*s).clone())
     }
@@ -1046,6 +1122,9 @@ impl Stylist {
     ) -> Option<Rc<ComputedStyle>> {
         {
             let parent_style = parent.as_deref().unwrap_or(&self.initial);
+            if parent.is_none() {
+                self.note_root(None, fonts);
+            }
             self.ancestors.borrow_mut().enter(doc, n);
             let mut style = self.compute(
                 doc,
@@ -1132,6 +1211,7 @@ impl Stylist {
             self.containers.record(n, &style);
             if parent.is_none() {
                 root_size = style.text.font_size;
+                self.note_root(Some(&style), fonts);
             }
             if style.display == Display::None {
                 tree.styles[n.0 as usize] = Some(style);
@@ -1161,7 +1241,7 @@ impl Stylist {
                     fonts,
                     anim,
                 );
-                if ps.content.is_some() && ps.display != Display::None {
+                if ps.has_content() && ps.display != Display::None {
                     tree.pseudo.insert((n, p), ps);
                 }
             }
@@ -1183,7 +1263,7 @@ impl Stylist {
             let part = |p, anim| self.compute(doc, n, Some(p), &style, Some(&style), root_size, false, ctx, fonts, anim);
             let given = |s: &Rc<ComputedStyle>| !NONE.with(|n| Rc::ptr_eq(s, n));
             let block = !matches!(style.display, Display::Inline | Display::Ruby | Display::Contents | Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid);
-            let mut letter = if block { part(PseudoElement::FirstLetter, None) } else { NONE.with(Rc::clone) };
+            let mut letter = if block { part(PseudoElement::FirstLetter, anim) } else { NONE.with(Rc::clone) };
             if given(&letter) {
                 let l = Rc::make_mut(&mut letter);
                 l.position = Position::Static;
@@ -1289,7 +1369,7 @@ impl Stylist {
         if any {
             for p in PseudoElement::BUTTONS {
                 let mut s = make(p, anim);
-                if s.content.is_some() && s.display != Display::None {
+                if s.has_content() && s.display != Display::None {
                     // Its look depends on that.
                     if ctx.carousels.states.get(&(n, Some(p))).is_none_or(|b| b & crate::selector::carousel::ENABLED == 0) {
                         Rc::make_mut(&mut s).set_raw("-rustium-disabled", Some([Token::Ident("on".into())].into()));
@@ -1335,7 +1415,7 @@ impl Stylist {
         }
         if any {
             let s = make(PseudoElement::ScrollMarker, None);
-            if given(&s) && s.content.is_some() {
+            if given(&s) && s.has_content() {
                 let group = tree.group_around(doc, n, style.position).and_then(|p| tree.pseudo.get(&(p, PseudoElement::ScrollMarkerGroup))).cloned();
                 if let Some(g) = group {
                     let s = self.compute(doc, n, Some(PseudoElement::ScrollMarker), &g, None, root_size, false, ctx, fonts, anim);
@@ -1358,7 +1438,7 @@ impl Stylist {
                 found = true;
             }
             let s = make(PseudoElement::ColumnMarker(0), None);
-            if given(&s) && s.content.is_some() {
+            if given(&s) && s.has_content() {
                 found = true;
                 // Here its own group will do.
                 let own = || Some(n).filter(|&n| tree.pseudo.contains_key(&(n, PseudoElement::ScrollMarkerGroup)));
@@ -1420,6 +1500,7 @@ impl Stylist {
             return Change::All;
         }
         let root_size = tree.get(root).map_or(16.0, |r| r.text.font_size);
+        self.note_root(tree.get(root).map(|s| &**s), fonts);
         let bars = self.has_scrollbar_rules();
         let mut swaps = HashMap::new();
         // First lines have styles that are made from others.
@@ -1500,8 +1581,17 @@ impl Stylist {
         fonts: &dyn FontUnits,
         anim: Option<&dyn Animator>,
     ) -> Rc<ComputedStyle> {
+        let mut up_aim: Option<Rc<ComputedStyle>> = None;
+        if let Some(a) = anim {
+            // Transitions go to what there will be when those of the elements around are over.
+            let up = if pseudo.is_some() { Some(n) } else { doc.flat_parent(n) };
+            up_aim = up.and_then(|p| a.aim_of(p, parent));
+            let aim = up_aim.clone().map(|p| self.compute(doc, n, pseudo, &p, Some(&p), root_size, is_root, ctx, fonts, None));
+            a.aims_for((n, pseudo), aim.filter(|a| !NONE.with(|none| Rc::ptr_eq(a, none))));
+        }
         let e = doc.element(n).expect("only elements are styled");
         let mut viewport = self.viewport;
+        viewport.root = self.root.get();
         let inline = e.inline_style().filter(|_| pseudo.is_none());
         if inline.is_some_and(|s| s.contains("cq")) {
             self.containers.sized.set(true);
@@ -1524,7 +1614,7 @@ impl Stylist {
         let around = Around {
             doc,
             all: &self.containers,
-            cx: ApplyContext { parent, root_font_size: root_size, viewport, fonts, sibling, element: Some((doc, n)) },
+            cx: ApplyContext { parent, root_font_size: root_size, viewport, fonts, sibling, is_root: is_root && pseudo.is_none(), element: Some((doc, n)) },
         };
         let mut matched = self.collect(doc, n, pseudo, ctx, &around);
         let mut starting: Vec<Matched> = Vec::new();
@@ -1576,13 +1666,28 @@ impl Stylist {
         if share.is_some() && self.asks_attributes.get() && matched.iter().any(|m| m.1.iter().any(|d| asks_attributes(&d.value))) {
             share = None;
         }
+        // Only some properties are for parts of the text.
+        let fits = |name: &str| match pseudo {
+            Some(PseudoElement::Marker) => is_for_markers(name),
+            Some(p) if p.is_highlight() => is_for_highlights(name),
+            Some(FirstLetter | FirstLine) => is_for_text(name, pseudo == Some(FirstLetter)),
+            _ => true,
+        };
+        if pseudo.is_some_and(|p| matches!(p, FirstLetter | FirstLine | PseudoElement::Marker) || p.is_highlight()) {
+            for m in matched.iter_mut().filter(|m| m.0 .0 != ORIGIN_UA) {
+                if m.1.iter().any(|d| !fits(&d.name)) {
+                    m.1 = m.1.iter().filter(|d| fits(&d.name)).cloned().collect();
+                    share = None;
+                }
+            }
+        }
         // The same rule can match through several selectors; the stable sort
         // leaves its most specific occurrence last.
         matched.sort_by_key(|m| m.0);
         let target = (n, pseudo);
         let animated = |s: &ComputedStyle| {
             anim.is_some_and(|a| {
-                (pseudo.is_none() || pseudo == Some(PseudoElement::Marker) || s.content.is_some())
+                (!matches!(pseudo, Some(PseudoElement::Before | PseudoElement::After)) || s.has_content())
                     && !a.is_idle(target, s)
             })
         };
@@ -1627,6 +1732,7 @@ impl Stylist {
             viewport,
             fonts,
             sibling,
+            is_root: is_root && pseudo.is_none(),
             element: Some((doc, n)),
         };
         let mut s = self.inherit(parent);
@@ -1640,7 +1746,17 @@ impl Stylist {
         }
         self.apply_all(&mut s, &decls, &levels, &cx);
         let finish = |s: &mut ComputedStyle| {
-            if s.display == Display::Contents && doc.element(n).is_some_and(|e| e.ns == Namespace::MathMl) {
+            let whole = |e: &rustium_dom::Element| e.ns == Namespace::MathMl || e.ns == Namespace::Html && has_no_contents(&e.name);
+            // Only elements of MathML are laid out like formulas.
+            s.display = match s.display {
+                Display::Math if pseudo.is_some() => Display::Block,
+                Display::InlineMath if pseudo.is_some() => Display::Inline,
+                d => d,
+            };
+            if s.display == Display::ListItem && e.is_html("button") && pseudo.is_none() {
+                (s.display, s.also_item) = (Display::Block, false);
+            }
+            if s.display == Display::Contents && pseudo.is_none() && doc.element(n).is_some_and(whole) {
                 s.display = Display::None;
             }
             adjust(s, parent, is_root);
@@ -1671,8 +1787,9 @@ impl Stylist {
         }
         if let Some(a) = anim {
             let rtl = ComputedStyle::default();
+            // Nor does an animation change what is not for such a part.
             let important = |name: &str| {
-                decls.iter().filter(|d| d.important).any(|d| crate::animate::targets(&d.name, &rtl).iter().any(|t| **t == *name))
+                !fits(name) || decls.iter().filter(|d| d.important).any(|d| crate::animate::targets(&d.name, &rtl).iter().any(|t| **t == *name))
             };
             if !starting.is_empty() && s.display != Display::None && a.is_new(target) {
                 // What the box would look like just before it appears.
@@ -1684,6 +1801,8 @@ impl Stylist {
                 }
                 all.sort_by_key(|d| (d.0, d.2));
                 let list: Vec<&Declaration> = all.iter().map(|d| d.1).collect();
+                let parent = up_aim.as_deref().unwrap_or(parent);
+                let cx = ApplyContext { parent, ..cx };
                 let mut from = self.inherit(parent);
                 let levels: Vec<Level> = all.iter().map(|d| d.3).collect();
                 self.apply_all(&mut from, &list, &levels, &cx);
@@ -1778,8 +1897,8 @@ impl Stylist {
     /// Applies declarations in their order. `levels` tells where they are
     /// from if some of them go back to what others say.
     fn apply_all(&self, s: &mut ComputedStyle, decls: &[&Declaration], levels: &[Level], ctx: &ApplyContext) {
-        let below = |i: usize| {
-            let (how, at) = (reverts(decls[i])?, *levels.get(i)?);
+        let below_as = |i: usize, how: Revert| {
+            let at = *levels.get(i)?;
             let origin = |l: Level| if l.0 == ORIGIN_UA { 0 } else { 1 };
             let kept = move |l: Level| match how {
                 Revert::Origin => origin(l) < origin(at),
@@ -1788,6 +1907,7 @@ impl Stylist {
             };
             Some((0..i).filter(move |&j| kept(levels[j])))
         };
+        let below = |i: usize| below_as(i, reverts(decls[i])?);
         let start = (!levels.is_empty()).then(|| s.clone());
         let (unset, initial) = ([Token::Ident("unset".into())], [Token::Ident("initial".into())]);
         let around = s.text.vars.clone();
@@ -1816,7 +1936,9 @@ impl Stylist {
             for (i, d) in decls.iter().enumerate().filter(|(_, d)| !d.name.starts_with("--")) {
                 let Some(kept) = below(i).map(|l| l.collect::<Vec<_>>()) else { continue };
                 let k = made.iter().position(|m| *m == kept).unwrap_or_else(|| {
-                    let mut t = s.clone();
+                    // Animations begin with what the element already is.
+                    let animated = levels[i].0 == ANIMATED;
+                    let mut t = if animated { self.inherit(ctx.parent) } else { s.clone() };
                     let (l, v): (Vec<_>, Vec<_>) = kept.iter().map(|&j| (decls[j], levels[j])).unzip();
                     self.apply_all(&mut t, &l, &v, ctx);
                     past.push(t);
@@ -1830,6 +1952,26 @@ impl Stylist {
             let Some((doc, n)) = ctx.element else { return false };
             Around { doc, all: &self.containers, cx: ApplyContext { parent: ctx.parent, ..*ctx } }.matches(q, n, false, false)
         };
+        // A variable can turn out to go back.
+        let mut back: Vec<(&str, usize)> = Vec::new();
+        for (i, d) in decls.iter().enumerate().filter(|(_, d)| !levels.is_empty() && d.name.starts_with("--") && may_revert(d)) {
+            if custom.get(&*d.name).is_none_or(|v| v.as_ptr() != d.value.as_ptr()) {
+                continue;
+            }
+            let units = |t: &[Token]| units_for(s, "width", t, ctx);
+            let mut c = Substitution::new(&custom, (&around, &ctx.parent.text.vars), &s.text.registry, &units, ctx.viewport, ctx.element);
+            c.queries = Some(&queries);
+            let Some(v) = c.value(&d.value) else { continue };
+            let Some(how) = reverts(&Declaration { value: trim(&v).into(), ..(*d).clone() }) else { continue };
+            let mut at = below_as(i, how).and_then(|mut l| l.rfind(|&j| decls[j].name == d.name));
+            while let Some(j) = at.and_then(|j| below(j)?.rfind(|&k| decls[k].name == d.name)) {
+                at = Some(j);
+            }
+            back.push((&d.name, at.unwrap_or(usize::MAX)));
+        }
+        for (n, at) in back {
+            custom.insert(n, decls.get(at).map_or(&unset[..], |d| &d.value));
+        }
         // What the size of the font or of lines depends on cannot depend on
         // that size.
         let mut circular: Vec<*const Declaration> = Vec::new();
@@ -1910,6 +2052,10 @@ impl Stylist {
             }
         }
         // Font size and colour first: other properties are computed from them.
+        // Before them the colour that they can refer to, which in turn does not see them.
+        for d in decls.iter().filter(|d| &*d.name == "accent-color") {
+            run(s, d);
+        }
         let is_early = |d: &Declaration| d.name.starts_with("font-") || matches!(&*d.name, "font" | "color" | "all" | "direction" | "writing-mode" | "-webkit-writing-mode");
         for d in decls.iter().filter(|d| is_early(d)) {
             run(s, d);
@@ -2141,7 +2287,7 @@ mod tests {
 
     fn style(html: &str, css: &str, id: &str) -> ComputedStyle {
         let doc = rustium_html::parse(html, false);
-        let stylist = Stylist::new(&[Rc::new(Stylesheet::parse(css))], Viewport::default(), false, false);
+        let stylist = Stylist::new(&[Rc::new(Stylesheet::parse(css))], Viewport::default(), false, false, false);
         let tree = stylist.style_document(&doc, &MatchContext::default(), &NoFonts, None);
         let n = doc.descendants(Document::ROOT).find(|&n| doc.attr(n, "id") == Some(id)).unwrap();
         (**tree.get(n).unwrap()).clone()

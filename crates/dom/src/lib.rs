@@ -145,6 +145,8 @@ pub struct ControlState {
     pub chosen: bool,
     /// What the element shows is not loaded before it comes near the viewport.
     pub deferred: bool,
+    /// The image could not be shown.
+    pub broken: bool,
     /// An `<object>` or `<embed>` has a document in it, or this `<svg>` is
     /// the root of such a document.
     pub framed: bool,
@@ -258,6 +260,17 @@ struct Slots {
     slots: HashMap<NodeId, NodeId>,
 }
 
+/// What the document knows about the view transition of an element.
+#[derive(Clone, Debug)]
+pub struct Scope {
+    pub host: NodeId,
+    /// The shadow root beside its contents with what shows the transition.
+    pub overlay: Option<NodeId>,
+    pub types: Vec<Rc<str>>,
+    /// Its contents do not count for its size for now, which is this.
+    pub size: Option<(f32, f32)>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Document {
     nodes: Vec<Node>,
@@ -293,6 +306,12 @@ pub struct Document {
     pub manual_slots: HashMap<NodeId, Vec<NodeId>>,
     /// Trees of other documents that elements refer to, by address.
     pub externals: HashMap<String, NodeId>,
+    /// `marginwidth` and `marginheight` of the frames that documents are in, by document.
+    pub margins: HashMap<NodeId, [Option<String>; 2]>,
+    /// The `<source>` elements that images have their sizes from.
+    pub sized_by: HashMap<NodeId, NodeId>,
+    /// Documents that are XML, and the roots of what else belongs to them.
+    pub xml: std::collections::HashSet<NodeId>,
     /// Modal dialogs and open popovers, the topmost last.
     pub top_layer: Vec<NodeId>,
     /// The shadow root beside the contents of the document element, with what
@@ -300,6 +319,8 @@ pub struct Document {
     pub overlay: Option<NodeId>,
     /// The types of the view transition that is active.
     pub moving: Option<Vec<Rc<str>>>,
+    /// The elements that have a view transition of their own.
+    pub scopes: Vec<Scope>,
     /// Controls outside of the form that the parser gave them, with that form.
     pub loose: Vec<(NodeId, NodeId)>,
     /// The fragments with the contents of templates.
@@ -335,6 +356,11 @@ fn index_classes(all: &mut HashMap<Box<str>, std::collections::HashSet<NodeId>>,
 impl Document {
     pub const ROOT: NodeId = NodeId(0);
 
+    /// Whether a node belongs to a document that is XML.
+    pub fn is_in_xml(&self, n: NodeId) -> bool {
+        !self.xml.is_empty() && self.xml.contains(&self.composed_root(n))
+    }
+
     pub fn new() -> Self {
         let root = Node { parent: None, children: Vec::new(), data: NodeData::Document, place: Cell::new(0) };
         Self {
@@ -356,8 +382,12 @@ impl Document {
             slots: RefCell::default(),
             manual_slots: HashMap::new(),
             externals: HashMap::new(),
+            margins: HashMap::new(),
+            sized_by: HashMap::new(),
+            xml: Default::default(),
             top_layer: Vec::new(),
             overlay: None,
+            scopes: Vec::new(),
             moving: None,
             loose: Vec::new(),
             inert: HashSet::new(),
@@ -1002,8 +1032,7 @@ impl Document {
     }
 
     /// Makes the tree for a view transition.
-    pub fn make_overlay(&mut self) -> Option<NodeId> {
-        let host = self.document_element()?;
+    pub fn make_overlay(&mut self, host: NodeId) -> NodeId {
         let root = self.create(NodeData::Shadow(Shadow {
             host,
             open: false,
@@ -1016,8 +1045,15 @@ impl Document {
             reference: None,
         }));
         self.has_shadow = true;
-        self.overlay = Some(root);
-        Some(root)
+        root
+    }
+    /// The view transition of an element other than the document element.
+    pub fn scope(&self, host: NodeId) -> Option<&Scope> {
+        self.scopes.iter().find(|s| s.host == host)
+    }
+    /// Whether a shadow root is the tree of a view transition.
+    pub fn is_overlay(&self, root: NodeId) -> bool {
+        self.overlay == Some(root) || self.scopes.iter().any(|s| s.overlay == Some(root))
     }
 
     /// The slot that a child of a shadow host is shown in.
@@ -1094,6 +1130,11 @@ impl Document {
     pub fn flat_children(&self, id: NodeId) -> std::borrow::Cow<'_, [NodeId]> {
         if self.has_shadow {
             if let Some(e) = self.element(id) {
+                if let Some(o) = self.scope(id).and_then(|s| s.overlay) {
+                    let own = e.shadow.map_or_else(|| if e.is_html("slot") { self.slotted(id) } else { Vec::new() }, |s| self.children(s).to_vec());
+                    let own = if own.is_empty() && e.shadow.is_none() { self.children(id).to_vec() } else { own };
+                    return [&own[..], self.children(o)].concat().into();
+                }
                 if let Some(s) = e.shadow {
                     return self.children(s).into();
                 }
@@ -1185,6 +1226,7 @@ impl Document {
             e.state.selection = (0, 0, 0);
             e.state.layer = 0;
             e.state.edited = false;
+            e.state.chosen = false;
             e.shadow = None;
             e.look = Cell::new(0);
             if e.wanted.take().is_some() {

@@ -50,7 +50,7 @@ use std::rc::Rc;
 pub(crate) use canvas::{canvas_size, straight, Surface};
 pub(crate) use frames::Frames;
 pub(crate) use node::{keep_from_running, own};
-pub(crate) use event::{field, fire_of, forget_listeners, fire, fire_simple, is_listened, new_event, report, EventData, Target};
+pub(crate) use event::{is_deaf, field, fire_of, forget_listeners, fire, fire_simple, is_listened, new_event, report, EventData, Target};
 pub(crate) use html::{is_blocked, is_focusable, labeled_control, select_index, selected_index, set_checked};
 pub(crate) use geometry::{scroll_into_view, scroll_rect_into_view, Align};
 pub(crate) use node::{byte_at, units};
@@ -76,6 +76,8 @@ pub(crate) enum Reflect {
     Int(i32),
     /// A number that is not negative.
     Count(i32),
+    /// One that is kept between two others: the least, the usual, the most.
+    Clamped(i32, i32, i32),
     Float(f64),
     Url,
     /// Known keywords, then what a missing and an invalid value mean.
@@ -104,6 +106,9 @@ pub(crate) struct Def {
 /// What the bindings remember.
 #[derive(Default)]
 pub(crate) struct Js {
+    /// The interfaces of the web are not here yet, as nothing has asked for
+    /// them, but these requests have been made.
+    pub asleep: Option<Vec<crate::fetcher::Timed>>,
     /// Whether the boot code has to know what the user turns to.
     pub attending: bool,
     pub protos: Vec<ObjId>,
@@ -155,6 +160,8 @@ pub(crate) struct Js {
     pub drawn: bool,
     pub next_id: u32,
     pub observers_queued: bool,
+    /// Reads `isTrusted`, which each event has as its own.
+    pub is_trusted: Option<Value>,
     /// The event that listeners are handling, for `window.event`.
     pub event: Value,
     pub depth: u32,
@@ -335,7 +342,7 @@ pub(crate) fn dom_error(vm: &mut Vm, name: &str, message: impl Into<String>) -> 
 /// The same without a class of its own for the quota, whose constructor
 /// builds on this.
 pub(crate) fn plain_error(vm: &mut Vm, name: &str, message: String) -> Value {
-    let proto = js(vm).protos[c::DOM_EXCEPTION as usize];
+    let proto = proto(vm, c::DOM_EXCEPTION);
     let mark = vm.mark();
     let o = vm.error_object(proto, None);
     vm.keep(Value::Obj(o));
@@ -358,16 +365,21 @@ pub(crate) fn failed(vm: &mut Vm, name: &str, message: &str) -> Value {
     dom_error(vm, name, format!("{what}: {message}"))
 }
 
+/// The prototype for objects of a class.
+pub(crate) fn proto(vm: &mut Vm, class: u32) -> ObjId {
+    ready(vm);
+    js(vm).protos[class as usize]
+}
 /// A new object of a class.
 pub(crate) fn new_object(vm: &mut Vm, class: u32, id: u64, data: Option<Rc<dyn HostData>>) -> ObjId {
-    let proto = js(vm).protos[class as usize];
+    let proto = proto(vm, class);
     let o = vm.new_with(Some(proto), Kind::Platform(HostObject { class, id, data }));
     vm.keep(Value::Obj(o));
     o
 }
 /// A new object whose properties can come from `hooks`.
 pub(crate) fn new_exotic(vm: &mut Vm, class: u32, id: u64, data: Option<Rc<dyn HostData>>) -> ObjId {
-    let proto = js(vm).protos[class as usize];
+    let proto = proto(vm, class);
     let o = vm.new_with(Some(proto), Kind::Host(HostObject { class, id, data }));
     vm.keep(Value::Obj(o));
     o
@@ -383,13 +395,14 @@ pub(crate) fn construct(vm: &mut Vm, class: u32, id: u64, data: Option<Rc<dyn Ho
     let key = vm.heap.key("prototype");
     let proto = match vm.get(target, key)? {
         Value::Obj(p) => p,
-        _ => js(vm).protos[class as usize],
+        _ => proto(vm, class),
     };
     Ok(Value::Obj(vm.new_with(Some(proto), Kind::Platform(HostObject { class, id, data }))))
 }
 
 /// An object that `owner` returns every time it is asked.
 pub(crate) fn same(vm: &mut Vm, owner: NodeId, purpose: u8, make: impl FnOnce(&mut Vm) -> ObjId) -> Value {
+    ready(vm);
     if let Some(&o) = js(vm).same.get(&(owner.0, purpose)) {
         return Value::Obj(o);
     }
@@ -434,6 +447,11 @@ pub(crate) fn wrap(vm: &mut Vm, n: NodeId) -> Value {
     if let Some(r) = frames::realm_of_node(vm, n).filter(|&r| r != vm.realm) {
         return frames::within(vm, r, |vm| wrap(vm, n));
     }
+    if js(vm).asleep.is_some() {
+        // Starting makes objects of its own.
+        ready(vm);
+        return wrap(vm, n);
+    }
     let class = class_of(core(vm), n);
     // These have properties for their controls.
     let make = if matches!(class, c::HTML_FORM | c::HTML_SELECT) { new_exotic } else { new_object };
@@ -457,6 +475,7 @@ pub(crate) fn wrap_all(vm: &mut Vm, nodes: &[NodeId]) -> Vec<Value> {
 
 /// Calls a function of the self-hosted part.
 pub(crate) fn hosted(vm: &mut Vm, name: &str, args: &[Value]) -> Res {
+    ready(vm);
     match js(vm).hosted.get(name).copied() {
         Some(f) => vm.call(f, Value::Undefined, args),
         None => Err(vm.type_error(format!("{name} is not available"))),
@@ -506,6 +525,7 @@ pub(crate) fn settle(vm: &mut Vm) {
                     }
                 }
                 After::Wake(n) => drop(frames::wake(vm, n)),
+                After::Margins(n) => frames::set_margins(vm, n),
                 After::Lazy(n) => {
                     let realm = frames::realm_of_node(vm, n).unwrap_or(vm.realm);
                     frames::within(vm, realm, |vm| {
@@ -533,7 +553,7 @@ fn queue_observers(vm: &mut Vm) {
         let slots = std::mem::take(&mut core(vm).slot_watch.signals);
         let mut waiting = Vec::new();
         for (&id, o) in &mut core(vm).observers {
-            o.targets.retain(|t| !t.2);
+            o.targets.retain(|t| t.2.is_none());
             if !o.records.is_empty() {
                 waiting.push(id);
             }
@@ -606,6 +626,7 @@ fn get_reflected(vm: &mut Vm, this: Value, _: &[Value]) -> Res {
         Reflect::Flag => Value::Bool(v.is_some()),
         Reflect::Int(d) => Value::Num(v.and_then(html::parse_int).unwrap_or(d) as f64),
         Reflect::Count(d) => Value::Num(v.and_then(html::parse_int).filter(|i| *i >= 0).unwrap_or(d) as f64),
+        Reflect::Clamped(lo, d, hi) => Value::Num(v.and_then(html::parse_int).filter(|i| *i >= 0).map_or(d, |i| i.clamp(lo, hi)) as f64),
         Reflect::Float(d) => Value::Num(v.and_then(html::parse_float).unwrap_or(d)),
         Reflect::Text => {
             let v = v.unwrap_or("").to_string();
@@ -706,7 +727,7 @@ fn set_reflected(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     let value = match how {
         Reflect::Flag => vm.truthy(v).then(String::new),
         Reflect::Int(_) => Some(vm.to_int32(v)?.to_string()),
-        Reflect::Count(d) => {
+        Reflect::Count(d) | Reflect::Clamped(_, d, _) => {
             let n = vm.to_uint32(v)?;
             Some(if n > i32::MAX as u32 { d.to_string() } else { n.to_string() })
         }
@@ -1065,6 +1086,16 @@ fn run_part(vm: &mut Vm, i: usize) {
     vm.release(mark);
 }
 
+/// Makes sure that the current realm has the interfaces of the web. Frames
+/// get them when a script first looks at them, which may be never.
+pub(crate) fn ready(vm: &mut Vm) {
+    let Some(made) = js(vm).asleep.take() else { return };
+    install(vm);
+    frames::dress(vm);
+    for t in made {
+        window::timed(vm, t);
+    }
+}
 /// Gives a new world the interfaces of the web.
 pub(crate) fn install(vm: &mut Vm) {
     // A running script may be making this world for a frame.
@@ -1138,6 +1169,7 @@ pub(crate) fn install(vm: &mut Vm) {
     };
     (js(vm).name_key, js(vm).message_key) = (Some(n), Some(m));
 
+    vm.stress = false;
     let object = vm.p(P::Object);
     let function = vm.p(P::Function);
     let mut defs: HashMap<u32, Vec<&'static Def>> = HashMap::new();
@@ -1155,7 +1187,7 @@ pub(crate) fn install(vm: &mut Vm) {
             _ => js(vm).protos[parent as usize],
         };
         let parent_ctor = js(vm).ctors[parent as usize];
-        let proto = vm.new_with(Some(parent_proto), Kind::Ordinary);
+        let proto = vm.new_prototype(Some(parent_proto));
         let own = defs.remove(&i).unwrap_or_default();
         let (required, f) = match own.iter().find_map(|d| d.ctor) {
             Some(x) => x,
@@ -1226,6 +1258,20 @@ pub(crate) fn install(vm: &mut Vm) {
         }
     }
     vm.release(mark);
+    // Half of what this has made is garbage. With many frames that adds up.
+    thread_local!(static BOOTS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) });
+    let (all, last) = BOOTS.get();
+    let due = all > 0 && all + 1 - last > last / 4;
+    BOOTS.set((all + 1, if due { all + 1 } else { last }));
+    if due {
+        // Whoever has asked for this realm may hold objects that nothing else does.
+        vm.heap.ask_for_collection();
+    }
+    // For finding what the collector does not know of.
+    vm.stress = std::env::var_os("RUSTIUM_STRESS").is_some();
+    if std::env::var_os("RUSTIUM_HEAP").is_some() {
+        eprintln!("{}", vm.heap.stats());
+    }
     if core_ref(vm).worker.is_some() {
         tidy();
     }
@@ -1291,6 +1337,9 @@ pub(crate) fn fade(vm: &mut Vm, realm: u32) {
     for (i, w) in core.js.wrappers.iter().enumerate() {
         let mut o = *w;
         while let Some(p) = o {
+            if !vm.heap.is_live(Value::Obj(p)) {
+                break;
+            }
             if protos.contains(&p) {
                 nodes.insert(NodeId(i as u32));
                 break;
@@ -1312,15 +1361,15 @@ fn swept(vm: &mut Vm, gone: &[u32]) {
         return;
     }
     frames::swept(vm, gone);
-    for r in gone {
-        js(vm).custom.forget(*r);
-        let nodes = js(vm).faded.remove(r).unwrap_or_default();
-        let dead: std::collections::HashSet<u32> = nodes
-            .into_iter()
-            .filter(|n| js(vm).wrappers[n.0 as usize].is_some_and(|o| matches!(vm.heap[o].kind, Kind::Free)))
-            .map(|n| n.0)
-            .collect();
-        let js = js(vm);
+    gone.iter().for_each(|r| js(vm).custom.forget(*r));
+    // Objects also go one by one while their realm is still in use.
+    let core = core_ref(vm);
+    let nodes = core.js.faded.values().flatten();
+    let dead = nodes.filter(|n| core.js.wrappers[n.0 as usize].is_some_and(|o| matches!(vm.heap[o].kind, Kind::Free)));
+    let dead: std::collections::HashSet<u32> = dead.map(|n| n.0).collect();
+    let js = js(vm);
+    gone.iter().for_each(|r| drop(js.faded.remove(r)));
+    if !dead.is_empty() {
         dead.iter().for_each(|&n| js.wrappers[n as usize] = None);
         js.same.retain(|k, _| !dead.contains(&k.0));
         js.attributes.retain(|k, _| !dead.contains(&k.0));
@@ -1342,6 +1391,8 @@ fn trace_core(core: &Core, out: &mut Vec<Value>) {
     }
     out.extend(js.hosted.values().chain(js.fetches.values()).copied());
     out.push(js.event);
+    out.extend(js.is_trusted);
+    out.extend(js.gl_protos.iter().map(|&o| Value::Obj(o)));
     out.extend(js.selection.into_iter().chain(js.shared).map(Value::Obj));
     js.scripts.trace(out);
     js.timers.trace(out);

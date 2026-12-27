@@ -109,7 +109,7 @@ fn bind(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     }
     let name = vm.get(target, a::NAME)?;
     let name = vm.text(name);
-    let f = vm.new_with(proto, Kind::Bound { target, this: arg(args, 0), args: first });
+    let f = vm.new_with(proto, Kind::Bound { target, this: arg(args, 0), args: Box::new(first) });
     vm.put(f, a::LENGTH.into(), Value::Num(length), C);
     let name = vm.new_str(format!("bound {name}"));
     vm.put(f, a::NAME.into(), name, C);

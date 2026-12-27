@@ -33,7 +33,9 @@ impl HostData for RectList {
 }
 
 pub(crate) fn new_rect(vm: &mut Vm, r: Rect) -> Value {
-    let v = [r.x0, r.y0, r.w(), r.h()].map(|v| Cell::new(v as f64));
+    // Whole pixels where only the arithmetic of transforms says otherwise.
+    let whole = |v: f32| if (v - v.round()).abs() < 5e-5 { v.round() } else { v };
+    let v = [r.x0, r.y0, r.w(), r.h()].map(|v| Cell::new(whole(v) as f64));
     Value::Obj(new_object(vm, c::DOM_RECT, 0, Some(Rc::new(RectData(v)))))
 }
 
@@ -352,7 +354,8 @@ fn offset_parent(core: &Core, n: NodeId) -> Option<NodeId> {
     }
     let mut up = core.doc.flat_parent(n);
     while let Some(p) = up {
-        let positioned = core.styles.get(p).is_some_and(|s| s.position != Position::Static || s.is_transformed() || s.holds_fixed() || core.zoom_of(p) != zoom);
+        let positioned = core.styles.get(p).is_some_and(|s| s.position != Position::Static || s.is_transformed() || s.holds_fixed() || core.zoom_of(p) != zoom)
+            || core.doc.element(p).is_some_and(|e| e.name == "foreignObject");
         let table = still && ["td", "th", "table"].iter().any(|t| core.doc.is_html(p, t));
         if positioned || table || core.doc.is_html(p, "body") {
             // Not those in shadow trees that the element is not in.
@@ -826,7 +829,20 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             core.update();
             let inside = (0.0..=core.viewport.width).contains(&x) && (0.0..=core.viewport.height).contains(&y);
             let Some(n) = core.hit(x, y).node.filter(|_| inside) else { return Ok(Value::Null) };
-            let (n, at) = core.text_at(x, y).filter(|(t, _)| core.ancestors(Some(*t)).contains(&n)).unwrap_or((n, 0));
+            if crate::forms::is_text_field(&core.doc, n) {
+                let at = core.field_place(n, x, y);
+                let l = vec![wrap(vm, n), Value::Num(at as f64)];
+                return Ok(Value::Obj(vm.new_array(l)));
+            }
+            // Of players there is only the place before them.
+            if core.doc.is_html(n, "video") || core.doc.is_html(n, "audio") {
+                if let Some(p) = core.doc.node(n).parent {
+                    let at = core.doc.index(n);
+                    let l = vec![wrap(vm, p), Value::Num(at as f64)];
+                    return Ok(Value::Obj(vm.new_array(l)));
+                }
+            }
+            let (n, at) = core.text_at(x, y, true).filter(|(t, _)| core.ancestors(Some(*t)).contains(&n)).unwrap_or((n, 0));
             let l = vec![wrap(vm, n), Value::Num(at as f64)];
             Ok(Value::Obj(vm.new_array(l)))
         }),
@@ -844,6 +860,12 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 out.push(Value::Bool(first));
             }
             Ok(Value::Obj(vm.new_array(out)))
+        }),
+        // The box around an element of a drawing, in its own coordinates.
+        M::Fn("drawingBox", 1, |vm, _, args| {
+            let n = node_arg(vm, args, 0)?;
+            let Some(r) = core(vm).drawing_box(n) else { return Ok(Value::Null) };
+            Ok(Value::Obj(vm.new_array([r.x0, r.y0, r.x1, r.y1].map(|v| Value::Num(v as f64)).to_vec())))
         }),
         // The text node and the offset of one of them.
         M::Fn("textSpot", 4, |vm, _, args| {
@@ -866,7 +888,8 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let mut fonts = core.env.fonts.borrow_mut();
             let units = rustium_layout::PageUnits::new(&mut fonts);
             let root_font_size = root.map_or(16.0, |s| s.text.font_size);
-            let cx = rustium_css::properties::ApplyContext { parent: &parent, root_font_size, viewport: core.viewport, fonts: &units, sibling: (1, 1), element: None };
+            let viewport = rustium_css::media::Viewport { root: core.stylist.as_ref().map_or(core.viewport.root, |s| s.root_look()), ..core.viewport };
+            let cx = rustium_css::properties::ApplyContext { parent: &parent, root_font_size, viewport, fonts: &units, sibling: (1, 1), is_root: false, element: None };
             let done = rustium_css::properties::apply(&mut style, "left", &t, &cx);
             Ok(match &style.inset[3] {
                 rustium_css::values::Size::Lp(l) if done.is_some() => Value::Num(l.resolve(0.0) as f64),

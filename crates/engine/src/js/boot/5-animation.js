@@ -4,6 +4,9 @@ const op = (name, id, ...rest) => { const v = N.anim(name, id, ...rest); settle(
 const known = new Map(), lively = new Set(); // The objects of animations by number, weakly unless something may still happen to them.
 const effects = new Map(), internals = new WeakMap(), effectOf = new WeakMap();
 const PRIVATE = Symbol('private');
+const kindOfNode = Object.getOwnPropertyDescriptor(Node.prototype, 'nodeType').get;
+/** Whether something is an element, of whatever realm. */
+const isElement = (v) => { if (v instanceof Element) return true; try { return Reflect.apply(kindOfNode, v, []) === 1; } catch { return false; } };
 const invalid = (m) => error('InvalidStateError', m);
 
 /** What an animation promises. */
@@ -22,47 +25,51 @@ function finishNow(a, s) {
   if (s.finished.done) return;
   s.finished.resolve();
   const now = a.currentTime, at = a.timeline?.currentTime ?? null;
-  s.events.push(['finish', now, at]);
-  schedule(a, s);
+  const end = a.effect?.getComputedTiming().endTime, from = a.startTime, rate = a.playbackRate;
+  const due = typeof end === 'number' && typeof from === 'number' && rate ? from + (rate > 0 ? end / rate : 0) : Infinity;
+  schedule(a, s, 'finish', now, at, Math.min(due, typeof at === 'number' ? at : Infinity));
 }
-function schedule(a, s) {
-  if (s.scheduled) return;
-  s.scheduled = true; lively.add(a);
-  const send = () => { s.scheduled = false; for (const [k, currentTime, timelineTime] of s.events.splice(0)) N.fire(a, new AnimationPlaybackEvent(k, { currentTime, timelineTime })); if (!s.scheduled && a.playState !== 'running') lively.delete(a); };
-  s.inFrame ? frameEvents.push(send) : setTimeout(send);
+/** Keeps an event until the next frame, which sends them in the order of their times and of the animations. */
+function schedule(a, s, kind, currentTime, timelineTime, at) {
+  owed.push({ a, at, rank: a instanceof global.CSSTransition ? 0 : a instanceof global.CSSAnimation ? 1 : 2, id: s.id, event: () => new AnimationPlaybackEvent(kind, { currentTime, timelineTime }) });
+  lively.add(a); N.anim('owed');
+}
+const owed = [];
+function sendOwed() {
+  const l = owed.splice(0).sort((x, y) => x.at === y.at ? x.a === y.a ? 0 : x.rank - y.rank || x.id - y.id : x.at - y.at);
+  for (const o of l) { N.fire(o.a, o.event()); if (o.a.playState !== 'running' && !owed.some((x) => x.a === o.a)) lively.delete(o.a); }
 }
 const frameEvents = [];
-let inFrame = false;
 /** Brings the promises up to date with what has happened. */
 function settle() {
   for (let l; (l = N.anim('notes')) !== null;) for (let i = 0; i < l.length; i += 2) {
     const a = known.get(l[i])?.deref();
     if (!a) continue;
-    const s = internals.get(a); s.inFrame = inFrame;
+    const s = internals.get(a);
     switch (l[i + 1]) {
       case 'waiting': if (s.ready.done) s.ready.renew(); lively.add(a); break;
       case 'ready': s.ready.resolve(); break;
-      case 'finished': queueMicrotask(() => { s.inFrame = inFrame; finishNow(a, s); }); break;
+      case 'finished': queueMicrotask(() => finishNow(a, s)); break;
       case 'finish': finishNow(a, s); break;
       case 'unfinished': if (s.finished.done) s.finished.renew(); lively.add(a); break;
+      case 'removed': { const at = a.timeline?.currentTime ?? null; schedule(a, s, 'remove', a.currentTime, at, typeof at === 'number' ? at : Infinity); break; }
       case 'cancel': {
         const e = () => error('AbortError', 'The user aborted a request.');
         if (!s.ready.done) { s.ready.reject(e()); } s.ready.renew(); s.ready.resolve();
         if (!s.finished.done) s.finished.reject(e());
         s.finished.renew();
-        s.events.push(['cancel', null, a.timeline?.currentTime ?? null]); schedule(a, s);
+        schedule(a, s, 'cancel', null, a.timeline?.currentTime ?? null, -Infinity);
       }
     }
   }
 }
 register('animationsMoved', (l) => {
-  inFrame = true;
   settle();
   const css = [];
   for (let i = 0; i < l.length; i += 7) {
     const [n, transition, kind, name, elapsedTime, pseudoElement, id] = l.slice(i, i + 7), animation = known.get(id)?.deref() ?? (N.anim('has', id) ? objectOf(id) : null);
     css.push(() => {
-      const e = transition ? new TransitionEvent(kind, { propertyName: name, elapsedTime, pseudoElement, animation, bubbles: true, cancelable: true })
+      const e = transition ? new TransitionEvent(kind, { propertyName: name === 'font-width' ? 'font-stretch' : name, elapsedTime, pseudoElement, animation, bubbles: true, cancelable: true })
         : new AnimationEvent(kind, { animationName: name, elapsedTime, pseudoElement, animation, bubbles: true, cancelable: !kind.endsWith('cancel') });
       if (pseudoElement) aimed.set(e, [n, pseudoElement]);
       N.fire(n, e);
@@ -71,7 +78,7 @@ register('animationsMoved', (l) => {
   frameEvents.push(...css);
 });
 // Promises come before events.
-register('animationEvents', () => { inFrame = false; for (const f of frameEvents.splice(0)) f(); });
+register('animationEvents', () => { const css = frameEvents.splice(0); sendOwed(); for (const f of css) f(); });
 const { AnimationEvent, TransitionEvent } = global;
 
 class AnimationPlaybackEvent extends Event {
@@ -234,7 +241,8 @@ function setTiming(id, t) {
 const kebab = (k) => k === 'cssFloat' ? 'float' : k === 'cssOffset' ? 'offset' : k.startsWith('--') ? k : k.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
 const camel = (k) => k === 'float' ? 'cssFloat' : k === 'offset' ? 'cssOffset' : k.startsWith('--') ? k : k.replace(/^-(?=webkit-)/, '').replace(/-([a-z])/g, (_, c) => c.toUpperCase());
 let probe;
-const animatable = (k) => k.startsWith('--') || !k.includes('-') && !/^(animation|transition)/.test(k) && (k === 'cssFloat' || k === 'cssOffset' || k !== 'offset' && k !== 'float' && (probe ??= global.getComputedStyle(document.documentElement ?? document.createElement('a')), k in probe) && typeof probe[k] === 'string');
+const FIXED = ['contain', 'direction', 'textCombineUpright', 'textOrientation', 'unicodeBidi', 'willChange', 'writingMode', 'webkitWritingMode', 'webkitTextOrientation', 'webkitTextCombine'];
+const animatable = (k) => k.startsWith('--') || !FIXED.includes(k) && !k.includes('-') && !/^(animation|transition)/.test(k) && (k === 'cssFloat' || k === 'cssOffset' || k !== 'offset' && k !== 'float' && (probe ??= document.createElement('a').style, k in probe) && typeof probe[k] === 'string');
 const offsetOf = (v) => {
   if (v === undefined || v === null || typeof v === 'number') return v === undefined || v === null ? null : finite(v, 'double');
   const isPlace = typeof v === 'object' || typeof v === 'string' && !(v.trim() !== '' && isFinite(+v));
@@ -243,7 +251,7 @@ const offsetOf = (v) => {
   if (v instanceof global.CSSUnitValue && v.unit === 'percent') return v.value / 100;
   const s = placeText(v);
   if (typeof v === 'string' && !/^\s*[a-z-]+\s/i.test(s)) {
-    let n; try { n = global.CSSNumericValue.parse(s); n = n.to('percent').value / 100; } catch { throw new TypeError('Invalid keyframe offset.'); }
+    let n; try { n = global.CSSNumericValue.parse(s); n = n.type().percent ? n.to('percent').value / 100 : n.to('number').value; } catch { throw new TypeError('Invalid keyframe offset.'); }
     return n;
   }
   if (!/^\s*[a-z-]+\s+\S/i.test(s) || !global.CSS.supports('animation-range-start', s)) throw new TypeError('Invalid keyframe offset.');
@@ -346,6 +354,7 @@ function partOf(from, text, element) {
 }
 const viewName = new WeakMap();
 extend(cls('Element').prototype, { pseudo(type) { need(arguments, 1, 'pseudo', 'Element'); return partOf(this, `${type}`, this); } });
+Object.defineProperty(CSSPseudoElement, 'length', { value: 0, configurable: true });
 expose('CSSPseudoElement', CSSPseudoElement);
 // Outside of the shadow tree of the element an event does not tell about its parts.
 for (const c of ['UIEvent', 'AnimationEvent', 'TransitionEvent']) {
@@ -389,10 +398,9 @@ class KeyframeEffect extends AnimationEffect {
       return;
     }
     if (arguments.length < 2) throw new TypeError("Failed to construct 'KeyframeEffect': parameter 1 is not of type 'KeyframeEffect'.");
-    if (target !== null && target !== undefined && !(target instanceof Element)) throw new TypeError("Failed to construct 'KeyframeEffect': parameter 1 is not of type 'Element'.");
+    if (target !== null && target !== undefined && !isElement(target)) throw new TypeError("Failed to construct 'KeyframeEffect': parameter 1 is not of type 'Element'.");
     const object = options !== null && typeof options === 'object';
     const composite = object && options.composite !== undefined ? oneOf(options.composite, COMPOSITE, 'CompositeOperation') : 'replace';
-    if (object && options.iterationComposite !== undefined) oneOf(options.iterationComposite, ['replace', 'accumulate'], 'IterationCompositeOperation');
     this.#p = object ? pseudoOf(options.pseudoElement) : null;
     const t = readTiming(object ? options : options === undefined || options === null ? {} : { duration: options });
     this.#t = target ?? null;
@@ -403,10 +411,9 @@ class KeyframeEffect extends AnimationEffect {
     N.anim('setTarget', this.#i, this.#t, this.#p ?? '');
   }
   get target() { return this.#t; }
-  set target(v) { if (v !== null && v !== undefined && !(v instanceof Element)) throw new TypeError("Failed to set the 'target' property on 'KeyframeEffect': Failed to convert value to 'Element'."); this.#t = v ?? null; op('setTarget', this.#i, this.#t, this.#p ?? ''); }
+  set target(v) { if (v !== null && v !== undefined && !isElement(v)) throw new TypeError("Failed to set the 'target' property on 'KeyframeEffect': Failed to convert value to 'Element'."); this.#t = v ?? null; op('setTarget', this.#i, this.#t, this.#p ?? ''); }
   get pseudoElement() { return this.#p; } set pseudoElement(v) { this.#p = pseudoOf(v); op('setTarget', this.#i, this.#t, this.#p ?? ''); }
   get composite() { return N.anim('composite', this.#i); } set composite(v) { v = `${v}`; if (COMPOSITE.includes(v)) op('setComposite', this.#i, v); }
-  get iterationComposite() { return 'replace'; } set iterationComposite(v) {}
   getKeyframes() {
     return N.anim('frames', this.#i).map(([offset, computedOffset, easing, composite, ...p]) => {
       const o = { offset: typeof offset === 'string' ? place(offset) : offset, computedOffset, easing, composite };
@@ -420,7 +427,7 @@ expose('KeyframeEffect', KeyframeEffect);
 const effectObject = (id) => id === null ? null : effects.get(id)?.deref() ?? new KeyframeEffect(PRIVATE, id);
 
 class Animation extends EventTarget {
-  #i; #s; #e; #t; #own; #id = ''; #replace = 'active';
+  #i; #s; #e; #t; #own; #id = '';
   constructor(effect = null, tl = timeline, id, number) {
     super();
     const wrap = id === PRIVATE;
@@ -429,7 +436,7 @@ class Animation extends EventTarget {
       if (tl !== null && !(tl instanceof AnimationTimeline)) throw new TypeError("Failed to construct 'Animation': parameter 2 is not of type 'AnimationTimeline'.");
     }
     this.#i = wrap ? number : N.anim('animation');
-    this.#s = { id: this.#i, ready: new Later(this), finished: new Later(this), events: [], scheduled: false, inFrame: false };
+    this.#s = { id: this.#i, ready: new Later(this), finished: new Later(this) };
     internals.set(this, this.#s); known.set(this.#i, new WeakRef(this));
     if (!wrap || !N.anim('pending', this.#i)) this.#s.ready.resolve();
     this.#t = tl;
@@ -471,10 +478,10 @@ class Animation extends EventTarget {
   get playbackRate() { return N.anim('rate', this.#i); } set playbackRate(v) { op('setRate', this.#i, finite(v, 'double')); }
   get playState() { return N.anim('state', this.#i); }
   get pending() { return N.anim('pending', this.#i); }
-  get replaceState() { return this.#replace; }
+  get replaceState() { return N.anim('place', this.#i); }
   get ready() { this.pending; settle(); return this.#s.ready.promise; } get finished() { this.pending; settle(); return this.#s.finished.promise; }
   get id() { return this.#id; } set id(v) { this.#id = `${v}`; }
-  get overallProgress() { const t = N.anim('current', this.#i), m = this.#e ? N.anim('moment', effectOf.get(this.#e)) : null, e = m ? m[4] : 0; return t === null ? null : e === 0 ? (t < 0 ? 0 : 1) : e === Infinity ? 0 : Math.min(Math.max(t / e, 0), 1); }
+  get overallProgress() { const t = N.anim('current', this.#i), m = this.#e ? N.anim('moment', effectOf.get(this.#e)) : null, e = m ? m[4] : 0; return t === null || !m ? null : e === 0 ? (t < 0 ? 0 : 1) : e === Infinity ? 0 : Math.min(Math.max(t / e, 0), 1); }
   play() { if (!op('play', this.#i)) throw invalid("Failed to execute 'play' on 'Animation': Cannot play reversed Animation with infinite target effect end."); }
   pause() { if (!op('pause', this.#i)) throw invalid("Failed to execute 'pause' on 'Animation': Cannot pause, Animation has infinite target effect end."); }
   finish() { if (!op('finish', this.#i)) throw invalid(`Failed to execute 'finish' on 'Animation': Cannot finish Animation with ${this.playbackRate === 0 ? 'a playbackRate of 0' : 'an infinite target effect end'}.`); }
@@ -484,14 +491,19 @@ class Animation extends EventTarget {
     if (!op('reverse', this.#i)) throw invalid("Failed to execute 'reverse' on 'Animation': Cannot play reversed Animation with infinite target effect end.");
   }
   updatePlaybackRate(v) { op('updateRate', this.#i, finite(v, 'double')); }
-  persist() { this.#replace = 'persisted'; }
+  persist() { op('persist', this.#i); }
   commitStyles() {
     const e = this.#e, t = e?.target;
     if (!t || e.pseudoElement) throw error('NoModificationAllowedError', "Failed to execute 'commitStyles' on 'Animation': Animated element is not a valid target.");
     if (!t.style) throw error('NoModificationAllowedError', "Failed to execute 'commitStyles' on 'Animation': Animated element is not styled.");
-    if (!t.getClientRects().length) throw invalid("Failed to execute 'commitStyles' on 'Animation': Target element is not rendered.");
+    let up = t.isConnected ? t : null;
+    while (up && global.getComputedStyle(up).display !== 'none') { const p = up.assignedSlot || up.parentNode; up = p?.nodeType === 9 ? true : p?.host || p; if (up === true) break; }
+    if (up !== true) throw invalid("Failed to execute 'commitStyles' on 'Animation': Target element is not rendered.");
+    N.anim('commit', this.#i);
     const s = global.getComputedStyle(t), l = new Set(e.getKeyframes().flatMap((k) => Object.keys(k).slice(4).map(kebab)));
-    const v = [...l].map((p) => [p, s.getPropertyValue(p)]);
+    // These say more than their used values.
+    const v = [...l].map((p) => [p, p === 'line-height' || p === 'transform' ? `${t.computedStyleMap().get(p)}` : s.getPropertyValue(p)]);
+    N.anim('commit', 0);
     for (const [p, x] of v) t.style.setProperty(p, x);
   }
 }
@@ -566,13 +578,14 @@ class TimelineTrigger extends AnimationTrigger {
 expose('TimelineTrigger', TimelineTrigger);
 
 const owners = new WeakMap();
-const time = (v) => { if (v === null || v === undefined) return null; if (typeof v === 'object' && 'unit' in v) { if (v.unit === 'ms') return v.value; if (v.unit === 's') return v.value * 1000; throw new TypeError('CSSNumericValue must be a time.'); } return finite(v, 'double'); };
+const time = (v) => { if (v === null || v === undefined) return null; if (typeof v === 'object' && 'unit' in v) { if (v.unit === 'ms' || v.unit === 'number') return v.value; if (v.unit === 's') return v.value * 1000; throw new TypeError('CSSNumericValue must be a time.'); } return finite(v, 'double'); };
 N.handlers(Animation.prototype, ['finish', 'cancel', 'remove']);
 Object.defineProperty(Animation, 'length', { value: 0, configurable: true });
 expose('Animation', Animation);
 class CSSAnimation extends Animation { #n; constructor(k, e, id, n) { if (k !== PRIVATE) throw new TypeError('Illegal constructor'); super(e, timeline, PRIVATE, id); this.#n = n; } get animationName() { return this.#n; } }
 expose('CSSAnimation', CSSAnimation);
-class CSSTransition extends Animation { #n; constructor(k, e, id, n) { if (k !== PRIVATE) throw new TypeError('Illegal constructor'); super(e, timeline, PRIVATE, id); this.#n = n; } get transitionProperty() { return this.#n; } }
+class CSSTransition extends Animation { #n; constructor(k, e, id, n) { if (k !== PRIVATE) throw new TypeError('Illegal constructor'); super(e, timeline, PRIVATE, id); this.#n = n; } get transitionProperty() { return this.#n === 'font-width' ? 'font-stretch' : this.#n; } }
+Object.defineProperty(CSSTransition, 'length', { value: 0, configurable: true });
 expose('CSSTransition', CSSTransition);
 
 function objectOf(id) {
@@ -588,8 +601,11 @@ const listed = (what, deep, n, pseudo) => { const l = N.anim(what, null, deep, n
 fill(Element, {
   animate(keyframes, options = {}) {
     if (arguments.length === 0) throw new TypeError("Failed to execute 'animate' on 'Element': 1 argument required, but only 0 present.");
+    const home = this.ownerDocument, view = home === document ? global : home.defaultView;
+    // An element of another page is moved by that page.
+    if (view && view !== global) return Reflect.apply(view.Element.prototype.animate, this, arguments);
     const o = options !== null && typeof options === 'object' ? options : null;
-    const tl = o && o.timeline !== undefined ? o.timeline : timeline;
+    const tl = o && o.timeline !== undefined ? o.timeline : view ? timeline : home.timeline;
     const a = new Animation(new KeyframeEffect(this, keyframes, options), tl);
     if (o?.id !== undefined) a.id = o.id;
     if (o?.rangeStart !== undefined) a.rangeStart = o.rangeStart;

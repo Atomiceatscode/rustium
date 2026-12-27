@@ -513,7 +513,7 @@ pub(super) fn construct(vm: &mut Vm, _: Value, _: &[Value]) -> Res {
         Value::Obj(p) => p,
         _ => {
             let realm = vm.realm_of_function(target);
-            frames::within(vm, realm, |vm| js(vm).protos[class as usize])
+            frames::within(vm, realm, |vm| super::proto(vm, class))
         }
     };
     let n = match js(vm).custom.defs[i].making.last_mut() {
@@ -725,7 +725,7 @@ fn create_as(vm: &mut Vm, document: NodeId, n: NodeId) -> NodeId {
             report_for(vm, ctor, e);
             js(vm).custom.elements.insert(n, None);
             let o = wrap(vm, n);
-            let proto = js(vm).protos[c::HTML_UNKNOWN as usize];
+            let proto = super::proto(vm, c::HTML_UNKNOWN);
             if let Some(o) = o.as_obj() {
                 vm.force_proto(o, Some(proto));
             }

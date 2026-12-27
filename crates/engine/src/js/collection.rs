@@ -200,6 +200,7 @@ const TOKENS: &[M] = &[
         let (t, _) = tokens(vm, this)?;
         let s = text(vm, args, 0)?.to_ascii_lowercase();
         let known: &[&str] = match t.attribute {
+            "rel" if core(vm).doc.element(t.node).is_some_and(|e| e.name != "link") => &["noopener", "noreferrer", "opener"],
             "rel" => &["alternate", "dns-prefetch", "icon", "manifest", "modulepreload", "next", "preconnect",
                 "prefetch", "preload", "prerender", "stylesheet", "noopener", "noreferrer", "opener"],
             "blocking" => &["render"],
@@ -797,7 +798,7 @@ fn named_item(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
 
 /// Gives a list-like class the iteration methods of arrays.
 fn array_like(vm: &mut Vm, class: u32, all: bool) {
-    let (proto, array) = (js(vm).protos[class as usize], vm.p(P::Array));
+    let (proto, array) = (super::proto(vm, class), vm.p(P::Array));
     let values = Value::Obj(vm.p(P::ArrayValues));
     vm.put(proto, PropKey::Sym(SYM_ITERATOR), values, WC);
     if all {

@@ -148,6 +148,13 @@ impl Vm {
         let s = self.shape_for(proto);
         self.heap.new_obj(s, kind)
     }
+    /// An object that many others will have as their prototype. Its shape is
+    /// its own, as no other object will ever look like it.
+    pub fn new_prototype(&mut self, proto: Option<ObjId>) -> ObjId {
+        let shared = self.shape_for(proto);
+        let own = self.heap.shapes.detach(shared, proto);
+        self.heap.new_obj(own, Kind::Ordinary)
+    }
     pub fn new_kind(&mut self, proto: P, kind: Kind) -> ObjId {
         let p = self.p(proto);
         self.new_with(Some(p), kind)

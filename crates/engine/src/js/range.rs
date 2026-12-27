@@ -195,8 +195,72 @@ fn contents(vm: &mut Vm, start: Place, end: Place, take: bool) -> (NodeId, Place
     (f, after)
 }
 
+/// Whether a node lies wholly in a range.
+fn holds(doc: &Document, s: Place, e: Place, n: NodeId) -> bool {
+    doc.parent(n).is_some()
+        && compare(doc, (n, 0), s) == Some(Ordering::Greater)
+        && !doc.contains(n, e.0)
+        && compare(doc, (n, 0), e) == Some(Ordering::Less)
+}
+
+/// Takes away what is in a range, without making new nodes.
+fn delete_contents(vm: &mut Vm, this: Value) -> Res<()> {
+    let r = live(vm, this)?;
+    let (s, e) = (r.start.get(), r.end.get());
+    if s == e {
+        return Ok(());
+    }
+    let core_ = core(vm);
+    if s.0 == e.0 && char_data(core_, s.0).is_some() {
+        replace_data(core_, s.0, s.1, e.1 - s.1, "");
+        settle(vm);
+        return Ok(());
+    }
+    let doc = &core_.doc;
+    let top = common(doc, s.0, e.0);
+    let mut gone = Vec::new();
+    // Those whose parents are gone too go with them.
+    let mut waiting = vec![top];
+    while let Some(n) = waiting.pop() {
+        for &k in doc.children(n).iter().rev() {
+            if holds(doc, s, e, k) { gone.push(k) } else if doc.contains(k, s.0) || doc.contains(k, e.0) { waiting.push(k) }
+        }
+    }
+    gone.sort_by(|&a, &b| compare(doc, (a, 0), (b, 0)).unwrap_or(Ordering::Equal));
+    let after = if doc.contains(s.0, e.0) {
+        s
+    } else {
+        let mut n = s.0;
+        while let Some(p) = doc.parent(n).filter(|&p| !doc.contains(p, e.0)) {
+            n = p;
+        }
+        (doc.parent(n).unwrap_or(n), doc.index(n) as u32 + 1)
+    };
+    if char_data(core_, s.0).is_some() {
+        let len = length(core_, s.0);
+        replace_data(core_, s.0, s.1, len - s.1, "");
+    }
+    gone.into_iter().for_each(|n| core_.remove(n));
+    if char_data(core_, e.0).is_some() {
+        replace_data(core_, e.0, 0, e.1, "");
+    }
+    r.start.set(after);
+    r.end.set(after);
+    settle(vm);
+    Ok(())
+}
+
 fn take_contents(vm: &mut Vm, this: Value) -> Res<NodeId> {
     let r = live(vm, this)?;
+    let (s, e) = (r.start.get(), r.end.get());
+    let doc = &core(vm).doc;
+    let top = common(doc, s.0, e.0);
+    if matches!(doc.node(top).data, NodeData::Document) {
+        let is_type = |&n: &NodeId| matches!(doc.node(n).data, NodeData::Doctype { .. });
+        if doc.children(top).iter().any(|n| is_type(n) && holds(doc, s, e, *n)) {
+            return Err(failed(vm, "HierarchyRequestError", "A doctype cannot be taken out."));
+        }
+    }
     let (f, at) = contents(vm, r.start.get(), r.end.get(), true);
     r.start.set(at);
     r.end.set(at);
@@ -208,9 +272,15 @@ fn insert_node(vm: &mut Vm, this: Value, n: NodeId) -> Res<()> {
     let r = live(vm, this)?;
     let (at, offset) = r.start.get();
     let is_text = matches!(core(vm).doc.node(at).data, NodeData::Text(_));
-    if char_data(core(vm), at).is_some() && !is_text || at == n || core(vm).doc.contains(n, at) || is_text && core(vm).doc.parent(at).is_none() {
+    if char_data(core(vm), at).is_some() && !is_text || at == n || is_text && core(vm).doc.parent(at).is_none() {
         return Err(failed(vm, "HierarchyRequestError", "The node cannot be inserted here."));
     }
+    let doc = &core(vm).doc;
+    let (into, near) = match doc.parent(at).filter(|_| is_text) {
+        Some(p) => (p, Some(at)),
+        None => (at, doc.children(at).get(offset as usize).copied()),
+    };
+    node::check_insertion(vm, into, n, near, None)?;
     let core = core(vm);
     let mut before = if is_text { Some(split(core, at, offset)) } else { core.doc.children(at).get(offset as usize).copied() };
     let parent = if is_text { core.doc.parent(at).unwrap_or(at) } else { at };
@@ -219,7 +289,7 @@ fn insert_node(vm: &mut Vm, this: Value, n: NodeId) -> Res<()> {
     }
     let collapsed = r.start.get() == r.end.get();
     core.remove(n);
-    let count = if matches!(core.doc.node(n).data, NodeData::Fragment) { core.doc.children(n).len() } else { 1 };
+    let count = if matches!(core.doc.node(n).data, NodeData::Fragment | NodeData::Shadow(_)) { core.doc.children(n).len() } else { 1 };
     let index = before.map_or(core.doc.children(parent).len(), |b| core.doc.index(b));
     core.insert(parent, n, before);
     if collapsed {
@@ -575,6 +645,8 @@ enum Verdict {
     Accept,
     Reject,
     Skip,
+    /// Some other number.
+    Other,
 }
 
 impl Shown {
@@ -611,10 +683,11 @@ impl Shown {
         let r = vm.call(f, this, &[v]);
         self.busy.set(false);
         let r = r?;
-        Ok(match vm.to_uint32(r)? {
+        Ok(match vm.to_uint32(r)? as u16 {
             1 => Verdict::Accept,
             2 => Verdict::Reject,
-            _ => Verdict::Skip,
+            3 => Verdict::Skip,
+            _ => Verdict::Other,
         })
     }
 }
@@ -684,7 +757,7 @@ fn walk_child(vm: &mut Vm, this: Value, first: bool) -> Res {
                     continue;
                 }
             }
-            Verdict::Reject => {}
+            Verdict::Reject | Verdict::Other => {}
         }
         let mut up = n;
         cur = loop {
@@ -890,7 +963,7 @@ pub(super) const DEFS: &[Def] = &[
                 Ok(Value::Undefined)
             }),
             M::Fn("compareBoundaryPoints", 2, |vm, this, args| {
-                let how = vm.to_uint32(arg(args, 0))?;
+                let how = vm.to_uint32(arg(args, 0))? as u16;
                 let (a, b) = (ends(vm, this)?, live(vm, arg(args, 1))?);
                 let (x, y) = match how {
                     0 => (a.0, b.start.get()),
@@ -906,6 +979,10 @@ pub(super) const DEFS: &[Def] = &[
             }),
             M::Fn("comparePoint", 2, |vm, this, args| {
                 let (s, e) = ends(vm, this)?;
+                let n = node_arg(vm, args, 0)?;
+                if core(vm).doc.root(n) != core(vm).doc.root(s.0) {
+                    return Err(failed(vm, "WrongDocumentError", "The node provided and the Range are not in the same tree."));
+                }
                 let p = place(vm, args, 0)?;
                 let doc = &core(vm).doc;
                 Ok(Value::Num(match (compare(doc, p, s), compare(doc, p, e)) {
@@ -939,7 +1016,7 @@ pub(super) const DEFS: &[Def] = &[
                 ))
             }),
             M::Fn("deleteContents", 0, |vm, this, _| {
-                take_contents(vm, this)?;
+                delete_contents(vm, this)?;
                 Ok(Value::Undefined)
             }),
             M::Fn("extractContents", 0, |vm, this, _| {
@@ -964,9 +1041,13 @@ pub(super) const DEFS: &[Def] = &[
                 if of(s.0) != of(e.0) {
                     return Err(failed(vm, "InvalidStateError", "The Range has partially selected a non-Text node."));
                 }
+                if matches!(doc.node(n).data, NodeData::Document | NodeData::Doctype { .. } | NodeData::Fragment | NodeData::Shadow(_)) {
+                    return Err(failed(vm, "InvalidNodeTypeError", "The node provided is of an invalid type."));
+                }
                 let f = take_contents(vm, this)?;
-                core(vm).remove_children(n);
+                core(vm).clear(n);
                 insert_node(vm, this, n)?;
+                node::check_insertion(vm, n, f, None, None)?;
                 core(vm).insert(n, f, None);
                 let (p, i) = around(vm, args)?;
                 let r = live(vm, this)?;

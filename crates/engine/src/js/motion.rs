@@ -52,8 +52,7 @@ pub(super) fn transition_part(s: &str) -> Option<(usize, Option<Rc<str>>)> {
 /// The target that an element and the name of a pseudo-element make.
 fn target_of(core: &mut Core, n: NodeId, p: &str) -> Option<Target> {
     match transition_part(p) {
-        Some((kind, name)) if core.doc.document_element() == Some(n) => core.transition_node(kind, name.as_deref(), false).map(|n| (n, None)),
-        Some(_) => None,
+        Some((kind, name)) => core.at_scope(n, |core| core.transition_node(kind, name.as_deref(), false)).flatten().map(|n| (n, None)),
         None => Some((n, pseudo(p))),
     }
 }
@@ -83,16 +82,32 @@ fn items(vm: &mut Vm, v: Value) -> Res<Vec<Value>> {
 /// the second is the number of an animation or effect.
 fn anim(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     let op = text(vm, args, 0)?;
-    let id = if arg(args, 1).is_nullish() { 0 } else { vm.to_uint32(arg(args, 1))? };
+    // The element that a view transition is for.
+    let scope = if op.starts_with("move") { as_node(vm, arg(args, 1)) } else { None };
+    let id = if scope.is_some() || arg(args, 1).is_nullish() { 0 } else { vm.to_uint32(arg(args, 1))? };
     let x = arg(args, 2);
     let time = if x.is_nullish() || !matches!(x, Value::Num(_)) { None } else { Some(vm.to_number(x)?) };
     // Styles may have changed the animations.
-    if matches!(op.as_str(), "of" | "all" | "state" | "current" | "pending" | "start" | "timing" | "frames" | "moment" | "play" | "pause" | "clock" | "range") {
+    let depends = match op.as_str() {
+        "of" | "all" => true,
+        "state" | "current" | "pending" | "start" | "moment" | "play" | "pause" => core(vm).motion.is_styled(id),
+        "timing" | "frames" => core(vm).motion.effects.get(&id).and_then(|e| e.owner).is_some_and(|a| core(vm).motion.is_styled(a)),
+        "clock" | "range" => core(vm).motion.is_guided(),
+        _ => false,
+    };
+    if matches!(op.as_str(), "of" | "all") {
+        super::frames::fitted(vm);
+    }
+    if depends {
         core(vm).settle_styles();
     }
     let m = &mut core(vm).motion;
     Ok(match op.as_str() {
         "now" => Value::Num(m.now),
+        "owed" => {
+            m.owed = true;
+            Value::Undefined
+        }
         "animation" => {
             let id = m.add(Kind::Script, None, None);
             m.anims.get_mut(&id).unwrap().wrapped = true;
@@ -249,6 +264,10 @@ fn anim(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
             Value::Bool(if op == "play" { m.play(id, true) } else { m.pause(id) })
         }
         "finish" => Value::Bool(m.finish(id)),
+        "commit" => {
+            m.commit((id != 0).then_some(id));
+            Value::Undefined
+        }
         "reverse" => Value::Bool(m.reverse(id)),
         "cancel" => {
             m.cancel(id);
@@ -261,6 +280,18 @@ fn anim(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
         }
         "updateRate" => {
             m.update_rate(id, time.unwrap_or(1.0));
+            Value::Undefined
+        }
+        "place" => {
+            let place = match m.anims[&id].place {
+                crate::motion::Place::Active => "active",
+                crate::motion::Place::Removed => "removed",
+                crate::motion::Place::Persisted => "persisted",
+            };
+            vm.new_str(place)
+        }
+        "persist" => {
+            m.persist(id);
             Value::Undefined
         }
         "state" => {
@@ -290,6 +321,9 @@ fn anim(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
             let m = &mut core(vm).motion;
             if let (Some(e), Some(c)) = (m.effects.get_mut(&id), Composite::parse(&c)) {
                 e.composite = c;
+                if let Some(t) = e.target.filter(|_| e.owner.is_some()) {
+                    m.moved.insert(t.0);
+                }
             }
             m.effect_changed(id);
             Value::Undefined
@@ -377,14 +411,14 @@ fn anim(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
                 let Some(t) = target_of(core, n, &name) else { return Ok(list(vm, Vec::new())) };
                 (n, only) = t;
             }
-            let html = core.doc.document_element().filter(|_| core.doc.overlay.is_some());
+            let host = |n: NodeId| Some(core.doc.root(n)).filter(|&r| core.doc.is_overlay(r)).and_then(|r| core.doc.shadow(r)).map(|s| s.host);
             let mut l: Vec<Target> = core
                 .motion
                 .targets()
                 .copied()
                 .filter(|t| core.doc.element(t.0).is_some())
                 .filter(|t| {
-                    let from = html.filter(|_| Some(core.doc.root(t.0)) == core.doc.overlay).unwrap_or(t.0);
+                    let from = host(t.0).unwrap_or(t.0);
                     let inside = || std::iter::successors(Some(from), |&p| core.doc.parent(p)).any(|p| p == n);
                     match only {
                         Some(_) if !deep => t.0 == n && t.1 == only,
@@ -401,8 +435,10 @@ fn anim(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
                 _ => 3,
             };
             // Those of a view transition come right after their element.
-            let over = |n: NodeId| if html.is_some() && Some(core.doc.root(n)) == core.doc.overlay { n.0 as usize + 1 } else { 0 };
-            l.sort_by_key(|t| (order.get(&t.0).or_else(|| order.get(&html?)).copied().unwrap_or(0), over(t.0), part(t.1)));
+            l.sort_by_key(|t| {
+                let h = host(t.0);
+                (order.get(&h.unwrap_or(t.0)).copied().unwrap_or(0), h.map_or(0, |_| t.0 .0 as usize + 1), part(t.1))
+            });
             let m = &core.motion;
             let mut ids: Vec<(u8, usize, usize, u32)> = Vec::new();
             for (i, t) in l.iter().enumerate() {
@@ -417,9 +453,11 @@ fn anim(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
             return Ok(list(vm, ids));
         }
         // View transitions.
-        "moves" => Value::Bool(core(vm).transition.on),
+        "moves" => Value::Bool(core(vm).is_crossing()),
+        // Whether an element is on the page.
+        "moveIn" => Value::Bool(scope.is_some_and(|n| core(vm).in_page(n))),
         "moveOn" => {
-            core(vm).transition.on = true;
+            core(vm).with_scope(scope, |core| core.transition.on = true);
             Value::Undefined
         }
         "moveStart" | "moveTypes" => {
@@ -429,14 +467,21 @@ fn anim(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
             }
             let solid = super::frames::is_outermost(vm);
             let core = core(vm);
-            core.transition.solid = solid;
-            core.transition.on |= op == "moveStart";
-            core.doc.moving = Some(l);
+            match scope {
+                Some(n) => core.start_scope(n, l),
+                None => core.doc.moving = Some(l),
+            }
+            core.with_scope(scope, |core| {
+                core.transition.solid = solid;
+                core.transition.on |= op == "moveStart";
+            });
+            core.mark(crate::core::Dirty::Layout);
             core.mark(crate::core::Dirty::Style);
             Value::Undefined
         }
         "moveHold" | "moveShow" => {
-            let r = if op == "moveHold" { core(vm).hold_page() } else { core(vm).show_transition() };
+            let r = core(vm).with_scope(scope, |core| if op == "moveHold" { core.hold_page() } else { core.show_transition() });
+            let r = r.unwrap_or(Err("gone"));
             return nullable_string(vm, r.err().map(str::to_string));
         }
         "moveFrame" => {
@@ -445,18 +490,25 @@ fn anim(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
             Value::Undefined
         }
         "moveRelease" => {
-            core(vm).let_page_go();
+            core(vm).with_scope(scope, |core| core.let_page_go());
             Value::Undefined
         }
         // Whether something still moves, or what is wrong.
-        "moveStep" => match core(vm).follow_transition() {
-            Ok(()) => Value::Bool(core(vm).is_transition_moving()),
-            Err(e) => vm.new_str(e),
-        },
+        "moveStep" => {
+            let r = core(vm).with_scope(scope, |core| core.follow_transition().map(|()| core.is_transition_moving()));
+            match r.unwrap_or(Err("gone")) {
+                Ok(on) => Value::Bool(on),
+                Err(e) => vm.new_str(e),
+            }
+        }
         "moveEnd" => {
             let core = core(vm);
-            core.end_transition();
-            core.doc.moving = None;
+            core.with_scope(scope, |core| core.end_transition());
+            match scope {
+                Some(n) => core.end_scope(n),
+                None => core.doc.moving = None,
+            }
+            core.mark(crate::core::Dirty::Layout);
             core.mark(crate::core::Dirty::Style);
             Value::Undefined
         }
@@ -479,6 +531,7 @@ fn notes(vm: &mut Vm) -> Res {
             Note::Finished { id, at_once } => (id, if at_once { "finish" } else { "finished" }),
             Note::Unfinished(i) => (i, "unfinished"),
             Note::Cancelled { id } => (id, "cancel"),
+            Note::Removed(i) => (i, "removed"),
         };
         out.push(Value::Num(id as f64));
         out.push(vm.new_str(what));
@@ -581,11 +634,12 @@ pub(crate) fn frame(vm: &mut Vm, time: f64) {
     core(vm).step_images(time);
     core(vm).step_animations(time);
     core(vm).motion.tick(time);
+    core(vm).motion.replace();
     tell(vm);
 }
 pub(crate) fn tell(vm: &mut Vm) {
     let m = &mut core(vm).motion;
-    if m.notes.is_empty() && m.events.is_empty() {
+    if !std::mem::take(&mut m.owed) && m.notes.is_empty() && m.events.is_empty() {
         return;
     }
     let mark = vm.mark();

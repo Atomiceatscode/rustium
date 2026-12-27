@@ -18,7 +18,7 @@ pub type Raw = Rc<Vec<(&'static str, Rc<[Token]>)>>;
 const INHERITED: &[&str] = &[
     "font-style", "font-variant-alternates", "font-variant-east-asian",
     "font-variant-ligatures", "font-variant-numeric", "font-variant-position",
-    "color-scheme", "caret-animation", "caret-color", "caret-shape", "clip-rule", "color-interpolation", "color-interpolation-filters",
+    "color-scheme", "caret-animation", "caret-color", "caret-shape", "user-select", "clip-rule", "color-interpolation", "color-interpolation-filters",
     "color-rendering", "cursor", "dominant-baseline", "dynamic-range-limit", "empty-cells", "font-language-override",
     "font-optical-sizing", "font-palette", "font-size-adjust", "font-synthesis-position", "font-synthesis-small-caps", "font-synthesis-style",
     "font-synthesis-weight", "font-variant-emoji", "forced-color-adjust", "hyphenate-character",
@@ -133,7 +133,7 @@ impl ComputedStyle {
     pub(crate) fn set_inert(&mut self, on: bool) {
         self.set_raw("interactivity", on.then(|| [Token::Ident("inert".into())].into()));
     }
-    pub(crate) fn set_raw(&mut self, name: &'static str, value: Option<Rc<[Token]>>) {
+    pub fn set_raw(&mut self, name: &'static str, value: Option<Rc<[Token]>>) {
         if !INHERITED.contains(&name) {
             place(&mut self.raw, name, value);
         } else if find(&self.text.raw, name) != value.as_ref() {
@@ -168,7 +168,7 @@ pub fn apply_wide(s: &mut ComputedStyle, name: &str, kw: &str, ctx: &ApplyContex
 pub fn store(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyContext) -> Option<()> {
     let i = info(cssom::canonical(name))?;
     if i.longhands.len() > 1 {
-        let parts = cssom::expand(i.name, value);
+        let parts = cssom::expand_exactly(i.name, value);
         if let [(only, _)] = &parts[..] {
             if *only == i.name {
                 return None;
@@ -384,7 +384,7 @@ pub fn take_apart(d: Declaration) -> Vec<Declaration> {
     if !cssom::accepts(name, &d.value) {
         return Vec::new();
     }
-    cssom::expand(name, &d.value)
+    cssom::expand_exactly(name, &d.value)
         .into_iter()
         .map(|(l, v)| Declaration { name: l.into(), value: tokenize(&v).into(), important: d.important })
         .collect()

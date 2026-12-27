@@ -113,7 +113,7 @@ pub(crate) fn next_wake(core: &Core) -> Option<Instant> {
     let refits = core.refitted && !core.choosing.is_empty();
     // Nobody sees frames of a hidden page.
     let holds = core.transition.holds() || core.js.scripts.hidden;
-    let frame = !holds && (core.transition.on || refits || core.wonders() || !t.frames.is_empty() || (t.watching && t.seen != core.generation));
+    let frame = !holds && (core.is_crossing() || refits || core.wonders() || !t.frames.is_empty() || (t.watching && t.seen != core.generation));
     let frame = frame.then_some(t.last_frame + FRAME);
     let glide = core.is_moving().then_some(core.motion.now + FRAME);
     let glide = glide.filter(|_| !core.js.scripts.hidden);
@@ -356,7 +356,7 @@ pub(super) fn frame(vm: &mut Vm, time: f64) {
     let reveals = !core(vm).revealed && started(core(vm));
     let t = &mut js(vm).timers;
     let is_idle = t.frames.is_empty() && !t.watching && !reveals;
-    let is_idle = is_idle && !core(vm).transition.on;
+    let is_idle = is_idle && !core(vm).is_crossing();
     if is_idle && core(vm).placed.is_empty() && !core(vm).has_skipping() && !core(vm).refitted && core(vm).choosing.is_empty() && core(vm).holders.is_empty() && !core(vm).wonders() {
         return;
     }
@@ -400,7 +400,7 @@ pub(super) fn frame(vm: &mut Vm, time: f64) {
         core(vm).update();
     }
     core(vm).keep_places();
-    if core(vm).has_skipping() {
+    if core(vm).has_skipping() || !core(vm).bars.remembered.is_empty() {
         crate::skipping::step(vm);
     }
     if std::mem::take(&mut core(vm).refitted) {
@@ -420,7 +420,7 @@ pub(super) fn frame(vm: &mut Vm, time: f64) {
     core(vm).auto_sizes_react();
     super::holders::step(vm);
     settle(vm);
-    if core(vm).transition.on {
+    if core(vm).is_crossing() {
         if let Err(e) = hosted(vm, "transitionStep", &[]) {
             report(vm, e);
         }
@@ -572,6 +572,7 @@ pub(super) fn run_url(vm: &mut Vm, url: &Url) -> bool {
         let code = rustium_url::percent_decode(&code.as_bytes()["javascript:".len()..]);
         let code = String::from_utf8_lossy(&code).into_owned();
         let page = core(vm).url.to_string();
+        super::ready(vm);
         match vm.run_script(&code, &page) {
             Ok(v @ Value::Str(_)) => {
                 let html = vm.text(v).to_string();
@@ -943,6 +944,9 @@ pub(crate) fn timed(vm: &mut Vm, t: crate::fetcher::Timed) {
     if !core(vm).scripting {
         return;
     }
+    if let Some(l) = &mut js(vm).asleep {
+        return l.push(t);
+    }
     let mark = vm.mark();
     let zero = js(vm).timers.start;
     let at = |i: std::time::Instant| Value::Num(i.saturating_duration_since(zero).as_secs_f64() * 1000.0);
@@ -1151,9 +1155,11 @@ fn observe(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
         filter,
     };
     let o: &mut Observer = core(vm).observers.entry(id).or_default();
-    match o.targets.iter_mut().find(|t| t.0 == n && !t.2) {
+    // What it still watched because of this node, it no longer does.
+    o.targets.retain(|t| t.2 != Some(n));
+    match o.targets.iter_mut().find(|t| t.0 == n && t.2.is_none()) {
         Some(t) => t.1 = interest,
-        None => o.targets.push((n, interest, false)),
+        None => o.targets.push((n, interest, None)),
     }
     Ok(Value::Undefined)
 }

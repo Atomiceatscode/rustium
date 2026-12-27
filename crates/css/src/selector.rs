@@ -137,6 +137,11 @@ pub enum PseudoElement {
     PickerIcon,
     /// The text that the address points at.
     TargetText,
+    /// What the page is searched for, and mistakes in it. Nothing is ever
+    /// highlighted in these ways, but styles tell of them.
+    SearchText,
+    SpellingError,
+    GrammarError,
     /// `::highlight()` with the number of its name, or zero for `*`.
     Highlight(u32),
     /// `::scroll-button()` for a side: that of the box from the top one
@@ -175,6 +180,11 @@ impl PseudoElement {
     pub const BUTTONS: [PseudoElement; 4] =
         [PseudoElement::ScrollButton(0), PseudoElement::ScrollButton(3), PseudoElement::ScrollButton(1), PseudoElement::ScrollButton(2)];
 
+    /// Whether it is some text that looks different.
+    pub fn is_highlight(self) -> bool {
+        use PseudoElement::*;
+        matches!(self, Selection | TargetText | SearchText | SpellingError | GrammarError | Highlight(_))
+    }
     /// The buttons and markers for scrolling by their names, with the colons.
     pub fn carousel(name: &str) -> Option<PseudoElement> {
         let name = name.to_ascii_lowercase();
@@ -322,6 +332,9 @@ enum Stage {
     /// `::view-transition`, and those inside of it.
     Transition,
     TransitionPart,
+    /// Highlights, and `::search-text`.
+    Highlight,
+    Found,
     /// `::scroll-button()`, and `::scroll-marker` or the group of those.
     ScrollButton,
     ScrollMarker,
@@ -435,7 +448,7 @@ fn parse_all(t: &[Token], around: Around, show: bool) -> Option<(Vec<Selector>, 
 pub fn pseudo_element(t: &[Token]) -> Option<Option<PseudoElement>> {
     let spaces = Namespaces::default();
     let mut l = parse_in(t, Around { parent: None, namespaces: &spaces })?;
-    let s = l.pop().filter(|_| l.is_empty() && !t.contains(&Token::Whitespace))?;
+    let s = l.pop().filter(|_| l.is_empty() && !t.iter().take_while(|t| !matches!(t, Token::Function(_))).any(|t| *t == Token::Whitespace) && t.last() != Some(&Token::Whitespace))?;
     let alone = |l: &[Simple]| matches!(l, [] | [Simple::Never]);
     let part = s.subject().is_empty() || matches!(t, [Token::Colon, Token::Colon, ..]);
     (part && matches!(&s.compounds[..], [(l, _)] if alone(l))).then_some(s.pseudo)
@@ -525,8 +538,7 @@ pub fn transition_part(t: &[Token]) -> Option<(usize, Option<Rc<str>>)> {
 
 /// Pseudo-elements that exist but that no page can see here.
 const UNSEEN: &[&str] = &[
-    "spelling-error", "grammar-error", "details-content",
-    "search-text",
+    "details-content",
 ];
 
 /// States that the engine keeps up to date for elements ([`Simple::State`]).
@@ -916,6 +928,9 @@ impl<'a> Parser<'a> {
             "first-line" => Some(PseudoElement::FirstLine),
             "selection" => Some(PseudoElement::Selection),
             "target-text" => Some(PseudoElement::TargetText),
+            "search-text" => Some(PseudoElement::SearchText),
+            "spelling-error" => Some(PseudoElement::SpellingError),
+            "grammar-error" => Some(PseudoElement::GrammarError),
             "backdrop" => Some(PseudoElement::Backdrop),
             "file-selector-button" | "-webkit-file-upload-button" => Some(PseudoElement::FileButton),
             "checkmark" => Some(PseudoElement::Checkmark),
@@ -936,7 +951,15 @@ impl<'a> Parser<'a> {
             }
             _ => return None,
         };
-        self.env.stage = if name.starts_with("-webkit-scrollbar") { Stage::Scrollbar } else if name.starts_with("scroll-marker") { Stage::ScrollMarker } else { Stage::Pseudo };
+        self.env.stage = if name.starts_with("-webkit-scrollbar") { Stage::Scrollbar } else if name.starts_with("scroll-marker") {
+            Stage::ScrollMarker
+        } else if name == "search-text" {
+            Stage::Found
+        } else if element.is_some_and(PseudoElement::is_highlight) {
+            Stage::Highlight
+        } else {
+            Stage::Pseudo
+        };
         *spec += 1;
         match (was, element) {
             (Stage::Element | Stage::Part | Stage::Slotted, Some(e)) => *pseudo = Some(e),
@@ -1014,6 +1037,10 @@ impl<'a> Parser<'a> {
                 return Some(());
             }
             Stage::TransitionPart if name == "only-child" => {}
+            Stage::Found if name == "current" => {
+                out.push(Simple::Never);
+                return Some(());
+            }
             Stage::Scrollbar => {
                 match name {
                     "enabled" | "vertical" => {}
@@ -1131,7 +1158,7 @@ impl<'a> Parser<'a> {
                     }
                     _ => return None,
                 };
-                self.env.stage = Stage::Pseudo;
+                self.env.stage = Stage::Highlight;
                 *pseudo = Some(PseudoElement::Highlight(kind));
             }
             "picker" if !(plain && words.len() == 1) => return None,
@@ -1579,7 +1606,7 @@ fn matches_simple(s: &Simple, doc: &Document, n: NodeId, e: &Element, ctx: &Matc
                         AttrSpace::Any => true,
                         AttrSpace::Named(u) => doc.namespace_uri(a.ns).unwrap_or("") == &**u,
                     }
-                    && attr_matches(*op, &a.value, value, *case == Case::Ignored || *case == Case::Html && html)
+                    && attr_matches(*op, &a.value, value, *case == Case::Ignored || *case == Case::Html && html && !doc.is_in_xml(n))
             })
         }
         Simple::Root => doc.document_element() == Some(n),
@@ -1651,9 +1678,13 @@ fn matches_simple(s: &Simple, doc: &Document, n: NodeId, e: &Element, ctx: &Matc
         Simple::Dir(rtl) => doc.is_rtl(n) == *rtl,
         Simple::Heading(want) => doc.heading_level(n).is_some_and(|l| want.as_ref().is_none_or(|w| w.contains(&l))),
         Simple::ReadWrite => {
-            let editable = e.attr("contenteditable").is_some_and(|v| !v.eq_ignore_ascii_case("false"));
-            let field = e.is_html("textarea") || (e.is_html("input") && !is_push_control(e));
-            editable || (field && e.attr("readonly").is_none() && e.attr("disabled").is_none())
+            if e.is_html("textarea") || e.is_html("input") {
+                let field = e.is_html("textarea") || !is_push_control(e);
+                return field && e.attr("readonly").is_none() && !is_disabled(doc, n);
+            }
+            // The nearest word on it counts.
+            let word = |n: NodeId| doc.element(n)?.attr("contenteditable").filter(|v| !v.eq_ignore_ascii_case("inherit"));
+            std::iter::successors(Some(n), |&n| doc.parent(n)).find_map(word).is_some_and(|v| !v.eq_ignore_ascii_case("false"))
         }
         Simple::Interest(i) => e.state.interest & i != 0,
         Simple::Layer(l) => e.state.layer == *l || *l == 2 && e.state.layer == 3,
@@ -1739,7 +1770,8 @@ fn matches_simple(s: &Simple, doc: &Document, n: NodeId, e: &Element, ctx: &Matc
                 && classes.iter().all(|c| e.attr("classes").is_some_and(|l| l.split(TRANSITION_GAP).any(|o| o == &**c)))
         }
         Simple::Moving(kinds) => {
-            doc.document_element() == Some(n) && doc.moving.as_ref().is_some_and(|m| kinds.as_ref().is_none_or(|k| k.iter().any(|k| m.contains(k))))
+            let types = if doc.document_element() == Some(n) { doc.moving.as_ref() } else { doc.scope(n).map(|s| &s.types) };
+            types.is_some_and(|m| kinds.as_ref().is_none_or(|k| k.iter().any(|k| m.contains(k))))
         }
         Simple::Defined => {
             e.ns != Namespace::Html || !(e.name.contains('-') && !is_reserved(&e.name) || e.is.is_some()) || ctx.upgraded.contains(&n)

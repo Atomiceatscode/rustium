@@ -582,8 +582,11 @@ impl Vm {
             self.trim();
             self.trimmed = std::time::Instant::now();
         }
-        let mut roots: Vec<Value> = self.stack[0..self.top].to_vec();
+        // Registers whose use is over may still name what is gone: they were
+        // out of sight while a shorter frame lay over them.
+        let mut roots: Vec<Value> = self.stack[0..self.top].iter().copied().filter(|&v| self.heap.is_live(v)).collect();
         let mut envs: Vec<EnvId> = self.tries.iter().map(|t| t.env).collect();
+        let before = roots.len();
         for f in &self.frames {
             roots.extend([Value::Obj(f.func), f.new_target]);
             roots.extend(f.coroutine.iter().chain(&f.promise).map(|&o| Value::Obj(o)));
@@ -592,6 +595,8 @@ impl Vm {
         roots.extend(self.intrinsics.iter().map(|&o| Value::Obj(o)));
         roots.extend([Value::Obj(self.global), Value::Obj(self.global_this), Value::Obj(self.callee), self.new_target]);
         roots.extend(self.lexicals.iter().map(|l| l.0));
+        roots.extend(self.undefined_like.map(Value::Obj));
+        self.heap.check(&roots[before..], "frames");
         let mut retired: Vec<Retired> = Vec::new();
         for (i, r) in self.parked.iter().enumerate() {
             let i = i as u32;
@@ -605,6 +610,7 @@ impl Vm {
             if let Some(f) = self.hooks.trace.filter(|_| i != self.realm) {
                 f(self, i, &mut own);
             }
+            self.heap.check(&own, "realm");
             if r.retired && i != self.realm && !self.held.contains(&i) {
                 let mut probes = vec![r.global];
                 if let Some(f) = self.hooks.probes {
@@ -616,6 +622,7 @@ impl Vm {
             }
         }
         self.wasm.roots(&self.heap, &mut roots);
+        let before = roots.len();
         roots.extend(&self.permanent);
         roots.extend(self.waits.iter().map(|w| Value::Obj(w.promise)));
         roots.extend(self.handles.iter().flatten());
@@ -636,6 +643,7 @@ impl Vm {
                 }
             }
         }
+        self.heap.check(&roots[before..], "held");
         for m in &self.modules {
             match retired.iter_mut().find(|r| r.realm == m.realm) {
                 Some(r) => {
@@ -646,7 +654,9 @@ impl Vm {
             }
         }
         if let Some(f) = self.hooks.trace {
+            let before = roots.len();
             f(self, self.realm, &mut roots);
+            self.heap.check(&roots[before..], "host");
         }
         for (callback, held) in self.heap.collect(roots.into_iter(), envs.into_iter(), &mut retired) {
             self.jobs.push_back(Job::Call(callback, vec![held]));
@@ -1309,14 +1319,21 @@ impl Vm {
     }
 
     pub fn new_source(text: &str, url: &str, first_line: u32) -> Rc<Source> {
-        Rc::new(Source { text: text.into(), url: url.into(), base: url.into(), first_line, lines: OnceCell::new() })
+        Vm::new_source_of(text, url, first_line, None)
+    }
+    pub fn new_source_of(text: &str, url: &str, first_line: u32, host: Option<Rc<dyn std::any::Any>>) -> Rc<Source> {
+        Rc::new(Source { text: text.into(), url: url.into(), base: url.into(), host, first_line, lines: OnceCell::new() })
+    }
+    /// What the host gave with the running script.
+    pub fn host_of_script(&self) -> Option<Rc<dyn std::any::Any>> {
+        self.frames.last().and_then(|f| f.code.unit.source.host.clone())
     }
 
     /// The source of code made while running, which imports relative to the
     /// script that made it.
     fn nested_source(&self, text: &str) -> Rc<Source> {
         let base = self.base_url();
-        Rc::new(Source { text: text.into(), url: String::new(), base, first_line: 1, lines: OnceCell::new() })
+        Rc::new(Source { text: text.into(), url: String::new(), base, host: self.host_of_script(), first_line: 1, lines: OnceCell::new() })
     }
     /// The URL of the running script, for resolving others.
     pub fn base_url(&self) -> String {

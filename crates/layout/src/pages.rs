@@ -38,7 +38,10 @@ pub(crate) fn is_parallel(f: &Fragment) -> bool {
 
 /// Where the columns start in the strip.
 pub(crate) struct Pager {
+    /// That of the tallest column.
     height: f32,
+    /// Those of the first columns; the last one is that of all others.
+    heights: Vec<f32>,
     /// The columns that something has moved to, and those after one that is
     /// taller than the others.
     starts: Vec<f32>,
@@ -48,6 +51,8 @@ pub(crate) struct Pager {
     clip: f32,
     /// Where the lowest box ends.
     pub low: f32,
+    /// Where the lowest positioned box does.
+    pub deep: f32,
     /// Whether a box that is as tall as its content cuts off the rest.
     clipped: bool,
     /// Where the container was before.
@@ -117,8 +122,9 @@ fn clears(f: &Fragment) -> bool {
 }
 
 impl Pager {
-    pub fn new(height: f32) -> Pager {
-        Pager { height: height.max(1.0), starts: vec![0.0], over: Cell::new(false), clip: f32::INFINITY, low: 0.0, clipped: false, base: 0.0, moves: Vec::new(), around: (0.0, 0.0), flat: false }
+    pub fn new(heights: &[f32]) -> Pager {
+        let heights: Vec<f32> = heights.iter().map(|h| h.max(1.0)).collect();
+        Pager { height: heights.iter().copied().fold(1.0, f32::max), heights, deep: 0.0, starts: vec![0.0], over: Cell::new(false), clip: f32::INFINITY, low: 0.0, clipped: false, base: 0.0, moves: Vec::new(), around: (0.0, 0.0), flat: false }
     }
 
     /// Divides the content of a strip. Gives how tall it has become.
@@ -144,7 +150,7 @@ impl Pager {
     pub fn columns(&self, bottom: f32) -> Vec<f32> {
         let mut out = self.starts.clone();
         loop {
-            let next = out[out.len() - 1] + self.height;
+            let next = out[out.len() - 1] + self.tall(out.len() - 1);
             if next > bottom - EPS || out.len() >= 5000 {
                 return out;
             }
@@ -152,12 +158,16 @@ impl Pager {
         }
     }
 
+    fn tall(&self, k: usize) -> f32 {
+        self.heights.get(k).or(self.heights.last()).copied().unwrap_or(1.0)
+    }
+
     /// Where the column ends that some place is in.
-    fn limit(&self, y: f32) -> f32 {
+    pub fn limit(&self, y: f32) -> f32 {
         self.start_after(y + self.around.1) - self.around.1
     }
     /// Where the next column starts after some place.
-    fn next(&self, y: f32) -> f32 {
+    pub fn next(&self, y: f32) -> f32 {
         self.start_after(y + self.around.1) + self.around.0
     }
     /// Whether something ends where a column does.
@@ -176,8 +186,17 @@ impl Pager {
         if let Some(&s) = self.starts.iter().find(|&&s| s > y + EPS) {
             return s;
         }
-        let last = self.starts[self.starts.len() - 1];
-        last + ((y + EPS - last) / self.height).floor().max(0.0) * self.height + self.height
+        let mut k = self.starts.len() - 1;
+        let mut last = self.starts[k];
+        while k + 1 < self.heights.len() {
+            last += self.tall(k);
+            k += 1;
+            if last > y + EPS {
+                return last;
+            }
+        }
+        let tall = self.tall(k);
+        last + ((y + EPS - last) / tall).floor().max(0.0) * tall + tall
     }
 
     fn at_start(&self, y: f32) -> bool {
@@ -185,10 +204,10 @@ impl Pager {
         y <= EPS || self.start_after(y - 2.0 * EPS) <= y + EPS
     }
 
-    fn uses(&mut self, y: f32) {
+    pub fn uses(&mut self, y: f32) {
         let y = y - self.around.0;
         while self.starts[self.starts.len() - 1] < y - EPS && self.starts.len() < 5000 {
-            self.starts.push(self.starts[self.starts.len() - 1] + self.height);
+            self.starts.push(self.starts[self.starts.len() - 1] + self.tall(self.starts.len() - 1));
         }
     }
 
@@ -230,6 +249,21 @@ impl Pager {
             return f.h;
         }
         let top = f.style.border(TOP) + f.padding[TOP];
+        if let Some(n) = f.nested.as_ref().filter(|n| !n.done && !n.kids.is_empty()) {
+            let top = n.corner.1;
+            let mut like = Fragment::new(f.style.clone(), None, f.w, f.h);
+            like.lines = n.lines.as_ref().map(|l| l.iter().map(|y| y + top).collect());
+            if n.lines.is_none() {
+                like.children.extend(n.kids.iter().find(|c| in_flow(c)).cloned());
+                like.children.iter_mut().for_each(|c| c.y += top);
+            }
+            return self.lead_of(&like, top).min(self.height);
+        }
+        self.lead_of(f, top)
+    }
+
+    /// The same for the content, which starts at `top`.
+    fn lead_of(&self, f: &Fragment, top: f32) -> f32 {
         if let Some(lines) = f.lines.as_deref() {
             let n = lines.len() - 1;
             let (orphans, widows) = least_lines(&f.style);
@@ -358,10 +392,12 @@ impl Pager {
             }
             if f.style.is_out_of_flow() {
                 let (was, at) = (self.low, y + f.y);
+                self.low = 0.0;
                 self.one(f, at, old, 0.0);
-                if f.fixed {
-                    self.low = was;
+                if !f.fixed {
+                    self.deep = self.deep.max(self.low);
                 }
+                self.low = was;
             }
         }
     }
@@ -381,14 +417,45 @@ impl Pager {
         self.base = base;
     }
 
+    /// Divides a box that spans all columns of a box in these. Gives where it is
+    /// then.
+    pub fn settle(&mut self, f: &mut Fragment, mut y: f32) -> f32 {
+        if y + self.lead(f) > self.limit(y) + EPS && !self.at_start(y) {
+            y = self.next(y);
+            self.uses(y);
+        }
+        let known = self.moves.len();
+        self.one(f, y, y, 0.0);
+        self.moves.truncate(known);
+        y
+    }
+
+    /// Divides a box that has columns itself.
+    fn columns_in(&mut self, f: &mut Fragment, y: f32, strip: &crate::columns::Strip) {
+        let (dx, dy) = strip.corner;
+        let made = strip.clone().arrange(&mut Vec::new(), Some((self, y + dy)));
+        f.children.retain(|c| c.style.is_out_of_flow());
+        for (i, mut c) in made.children.into_iter().enumerate() {
+            c.x += dx;
+            c.y += dy;
+            f.children.insert(i, c);
+        }
+        f.columns = Some(made.columns.into_iter().map(|[x, y, w, h]| [x + dx, y + dy, w, h]).collect());
+        let h = dy + made.height + edge(f);
+        let s = &f.style;
+        f.h = if s.height != Size::Auto { f.h } else if s.min_height == Size::Auto { h } else { h.max(f.h) };
+        f.nested = Some(Box::new(strip.finished()));
+    }
+
     fn divide(&mut self, f: &mut Fragment, y: f32, tail: f32) {
         let (s, was) = (f.style.clone(), f.h);
+        let nested = f.nested.take_if(|n| !n.done && !self.flat);
         let part = s.display.is_table_part() || s.display.is_table();
         let (old, deep) = ends(f);
         let auto = matches!(s.height, Size::Auto) || part;
         // What sticks out of a box does not make it taller.
         let fits = |end: f32| end <= f.h - edge(f) + 0.1;
-        let grows = auto && (f.lines.is_some() || fits(old));
+        let grows = nested.is_none() && auto && (f.lines.is_some() || fits(old));
         let holds = grows && deep > old && fits(deep);
         let (clip, clipped) = (self.clip, self.clipped);
         self.clipped |= s.overflow_y != Overflow::Visible;
@@ -401,7 +468,9 @@ impl Pager {
         if s.repeats_edges() {
             self.around = (around.0 + s.border(TOP) + f.padding[TOP], around.1 + edge(f));
         }
-        if f.lines.is_some() {
+        if let Some(strip) = nested {
+            self.columns_in(f, y, &strip);
+        } else if f.lines.is_some() {
             let by = self.lines(f, y, inner);
             if grows {
                 f.h += by;

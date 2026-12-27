@@ -318,7 +318,7 @@ struct Active {
 
 impl Core {
     /// How many pixels a unit is, for an attribute of an element.
-    fn unit(&self, n: NodeId, name: &str, unit: &str) -> f64 {
+    pub(crate) fn unit(&self, n: NodeId, name: &str, unit: &str) -> f64 {
         let font = |n: NodeId| self.styles.get(n).map_or(16.0, |s| s.text.font_size as f64);
         let size = || {
             let doc = &self.doc;

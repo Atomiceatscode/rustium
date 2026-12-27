@@ -458,7 +458,7 @@ fn set_font(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     let done = {
         let mut fonts = core_.env.fonts.borrow_mut();
         let units = PageUnits::new(&mut fonts);
-        let cx = ApplyContext { parent: &parent, root_font_size, viewport: core_.viewport, fonts: &units, sibling: (1, 1), element: None };
+        let cx = ApplyContext { parent: &parent, root_font_size, viewport: core_.viewport, fonts: &units, sibling: (1, 1), is_root: false, element: None };
         !matches!(value.trim(), "inherit" | "initial" | "unset" | "revert") && apply(&mut style, "font", &tokens, &cx).is_some()
     };
     if !done {
@@ -495,7 +495,7 @@ fn write_like(vm: &mut Vm, s: &Surface) {
         let parent = style.clone();
         let mut fonts = core_.env.fonts.borrow_mut();
         let units = PageUnits::new(&mut fonts);
-        let cx = ApplyContext { parent: &parent, root_font_size: 16.0, viewport: core_.viewport, fonts: &units, sibling: (1, 1), element: None };
+        let cx = ApplyContext { parent: &parent, root_font_size: 16.0, viewport: core_.viewport, fonts: &units, sibling: (1, 1), is_root: false, element: None };
         let kerning = if &*l.rendering == "optimizeSpeed" && &*l.kerning == "auto" { "none" } else { &*l.kerning };
         let said = [("font-kerning", kerning, "auto"), ("font-stretch", &*l.stretch, "normal"), ("font-variant-caps", &*l.caps, "normal"), ("letter-spacing", &*l.letter, "0px"), ("word-spacing", &*l.word, "0px")];
         for (name, v, usual) in said {
@@ -1233,7 +1233,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let t = text(vm, args, 0)?;
             let parent = ComputedStyle::default();
             let mut s = ComputedStyle::default();
-            let cx = ApplyContext { parent: &parent, root_font_size: 16.0, viewport: core(vm).viewport, fonts: &rustium_css::NoFonts, sibling: (1, 1), element: None };
+            let cx = ApplyContext { parent: &parent, root_font_size: 16.0, viewport: core(vm).viewport, fonts: &rustium_css::NoFonts, sibling: (1, 1), is_root: false, element: None };
             let l = tokenize(&t);
             // There is no element that sizes could be relative to.
             let known = |u: &str| matches!(u, "px" | "cm" | "mm" | "q" | "in" | "pt" | "pc" | "deg" | "grad" | "rad" | "turn");

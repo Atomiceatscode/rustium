@@ -533,11 +533,15 @@ fn compute(name: &str, word: &str, a: &[f64], degrees: bool) -> f64 {
         "acos" => x.acos().to_degrees(),
         "atan" => x.atan().to_degrees(),
         "atan2" => x.atan2(y.unwrap_or(1.0)).to_degrees(),
+        "pow" if x.is_nan() || y.is_some_and(f64::is_nan) => f64::NAN,
+        "pow" if x.abs() == 1.0 && y.is_some_and(f64::is_infinite) => f64::NAN,
         "pow" => x.powf(y.unwrap_or(1.0)),
         "sqrt" => x.sqrt(),
         "hypot" if a.len() == 1 => x.abs(),
+        "hypot" if a.iter().any(|v| v.is_nan()) => f64::NAN,
         "hypot" => a.iter().fold(0.0, |s: f64, v| s.hypot(*v)),
-        "log" => y.map_or_else(|| x.ln(), |b| x.ln() / b.ln()),
+        "log" if y == Some(1.0) => f64::NAN,
+        "log" => y.map_or_else(|| x.ln(), |b| x.ln() / b.ln() + 0.0),
         "exp" => x.exp(),
         "abs" => x.abs(),
         "sign" if x == 0.0 || x.is_nan() => x,
@@ -610,6 +614,10 @@ impl Node {
             Node::Negate(n) => match n.simplify(cx) {
                 Node::Value(v, u) => Node::Value(-v, u),
                 Node::Negate(n) => *n,
+                Node::Sum(mut l) if l.iter().all(|n| matches!(n, Node::Value(..))) => {
+                    l.iter_mut().for_each(|n| if let Node::Value(v, _) = n { *v = -*v });
+                    Node::Sum(l)
+                }
                 n => Node::Negate(Box::new(n)),
             },
             Node::Invert(n) => match n.simplify(cx) {
@@ -827,6 +835,12 @@ fn simple_product(l: Vec<Node>) -> Node {
             }
             _ => {}
         }
+    }
+    // The only thing with a unit takes the numbers in.
+    let mut whole = out.iter_mut().filter(|n| matches!(n, Node::Value(..) | Node::Invert(_)));
+    if let (true, Some(Node::Value(v, _)), None) = (numbers > 0, whole.next(), whole.next()) {
+        *v *= factor;
+        numbers = 0;
     }
     if numbers > 0 {
         out.insert(0, Node::Value(factor, Unit::None));
@@ -1090,7 +1104,7 @@ pub fn specified(t: &[Token]) -> Option<String> {
     // Only functions that compare lengths need no `calc()` that is given.
     let calc = matches!(&t[0], Token::Function(f) if f.to_ascii_lowercase().ends_with("calc"));
     Some(match n {
-        Node::Call(name, _) if calc && !matches!(name, "min" | "max" | "clamp" | "round" | "hypot" | "abs" | "mod" | "rem") => format!("calc({text})"),
+        Node::Call(name, _) if calc && !matches!(name, "min" | "max" | "clamp" | "round" | "hypot" | "abs" | "mod" | "rem" | "sibling-index" | "sibling-count") => format!("calc({text})"),
         _ => text,
     })
 }
@@ -1215,6 +1229,10 @@ pub(crate) fn gives_percent(n: &Node) -> bool {
 /// Whether a value is a single math function that gives a number (`""`), a
 /// percentage (`"%"`) or something with a unit like the given one.
 pub fn gives(t: &[Token], unit: &str) -> bool {
+    // Nothing has a percentage of a time or of an angle.
+    if matches!(unit, "s" | "deg") && t.iter().any(|t| matches!(t, Token::Percentage(_))) {
+        return false;
+    }
     let mut c = Cursor::new(t, Units::default());
     let wanted = match unit {
         "" => Kind::NUMBER,

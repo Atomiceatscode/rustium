@@ -1043,7 +1043,7 @@ impl Vm {
                             Some(o) => tri!(self.for_in_keys(o)),
                             None => Vec::new(),
                         };
-                        let k = Kind::ForIn { object, keys, next: 0, seen: Default::default() };
+                        let k = Kind::ForIn { object, keys: Box::new(keys), next: 0, seen: Default::default() };
                         set!(d, Value::Obj(self.new_with(None, k)));
                     }
                     Op::ForInNext { it, d, to } => match tri!(self.for_in_next(r!(it))) {
@@ -1798,7 +1798,7 @@ impl Vm {
                 }
             }
         };
-        let proto = self.new_with(proto_parent, Kind::Ordinary);
+        let proto = self.new_prototype(proto_parent);
         let func = info.constructor.clone().unwrap_or_else(|| self.empty_func.clone());
         let c = Closure {
             realm: self.realm,
@@ -2073,7 +2073,7 @@ impl Vm {
                 None => Vec::new(),
             };
             if let Kind::ForIn { object, keys, next, .. } = &mut self.heap[it].kind {
-                (*object, *keys, *next) = (p, new, 0);
+                (*object, **keys, *next) = (p, new, 0);
             }
         }
     }

@@ -125,7 +125,7 @@ classes! {
     SVG_LINE "SVGLineElement" SVG_GEOMETRY,
     SVG_POLYLINE "SVGPolylineElement" SVG_GEOMETRY,
     SVG_POLYGON "SVGPolygonElement" SVG_GEOMETRY,
-    SVG_SYMBOL "SVGSymbolElement" SVG_ELEMENT,
+    SVG_SYMBOL "SVGSymbolElement" SVG_GRAPHICS,
     SVG_STYLE "SVGStyleElement" SVG_ELEMENT,
     SVG_SCRIPT "SVGScriptElement" SVG_ELEMENT,
     SVG_TITLE "SVGTitleElement" SVG_ELEMENT,
@@ -333,7 +333,7 @@ pub fn html_class(name: &str) -> u32 {
         "ul" => HTML_UL,
         "abbr" | "acronym" | "address" | "article" | "aside" | "b" | "basefont" | "bdi" | "bdo" | "big" | "center"
         | "cite" | "code" | "dd" | "dfn" | "dt" | "em" | "figcaption" | "figure" | "footer" | "header" | "hgroup"
-        | "i" | "kbd" | "keygen" | "main" | "mark" | "nav" | "nobr" | "noembed" | "noframes" | "noscript"
+        | "i" | "kbd" | "main" | "mark" | "nav" | "nobr" | "noembed" | "noframes" | "noscript"
         | "plaintext" | "rb" | "rp" | "rt" | "rtc" | "ruby" | "s" | "samp" | "search" | "section" | "small" | "strike"
         | "strong" | "sub" | "summary" | "sup" | "tt" | "u" | "var" | "wbr" => HTML_ELEMENT,
         _ if is_custom_name(name) => HTML_ELEMENT,

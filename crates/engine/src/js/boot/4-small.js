@@ -64,6 +64,7 @@ if (N.isPage()) {
   N.handlers(global, ['search', 'appinstalled', 'beforeinstallprompt', 'pointerrawupdate']);
   extend(global, { webkitRequestAnimationFrame(f) { return global.requestAnimationFrame(f); }, webkitCancelAnimationFrame(i) { global.cancelAnimationFrame(i); } });
   replaceable('offscreenBuffering', () => true);
+  Object.defineProperty(global, 'offscreenBuffering', { enumerable: false });
 }
 extend(Blob.prototype, { textStream() { return this.stream().pipeThrough(new global.TextDecoderStream()); } });
 

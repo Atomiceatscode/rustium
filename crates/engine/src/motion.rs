@@ -3,7 +3,7 @@
 
 use crate::core::{Core, Dirty};
 use rustium_css::animate::{
-    self, apply_layers, differs, is_gradual, targets, AnimationSpec, Apply, Composite, Easing, Fill, Frames, Keyframe,
+    self, apply_layers, differs, is_gradual, targets, AnimationSpec, Apply, Composite, Direction, Easing, Fill, Frames, Keyframe,
     Layer, Moment, Phase, Timing, TransitionSpec,
 };
 use rustium_css::parser::Declaration;
@@ -92,6 +92,18 @@ pub(crate) struct Anim {
     held: bool,
     /// Triggers of style sheets have no say in it.
     pub untriggered: bool,
+    pub place: Place,
+}
+
+/// Whether later animations may take the place of one that has finished (Web
+/// Animations §5.5).
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub(crate) enum Place {
+    #[default]
+    Active,
+    Removed,
+    /// A script wants it to stay.
+    Persisted,
 }
 
 /// What scripts want to know about animations.
@@ -103,6 +115,7 @@ pub(crate) enum Note {
     Finished { id: u32, at_once: bool },
     Unfinished(u32),
     Cancelled { id: u32 },
+    Removed(u32),
 }
 
 pub(crate) struct MotionEvent {
@@ -132,8 +145,15 @@ pub(crate) struct Motion {
     transitions: HashMap<Target, HashMap<Rc<str>, u32>>,
     /// Styles without animations, of elements that have some.
     pub(crate) bases: HashMap<Target, Rc<ComputedStyle>>,
+    /// What those will look like that are inside of others with transitions, once these are over.
+    aims: HashMap<Target, Rc<ComputedStyle>>,
+    /// Elements that were taken out of the page, whose old style does not count when they are back.
+    gone: HashSet<NodeId>,
     /// Elements whose style must be computed again.
     pub moved: HashSet<NodeId>,
+    /// The animation whose styles are being committed: those above it have no
+    /// effect for now, and it has one at its very end too.
+    committing: Option<u32>,
     pub timelines: BTreeMap<u32, Timeline>,
     /// Animations of style sheets that ask for a timeline.
     pub guided: BTreeSet<u32>,
@@ -143,6 +163,8 @@ pub(crate) struct Motion {
     /// What animations of SVG do to properties.
     pub smil: HashMap<NodeId, Vec<Layer>>,
     pub notes: Vec<Note>,
+    /// Scripts have events to send in the next frame.
+    pub owed: bool,
     pub events: Vec<MotionEvent>,
     last: u32,
 }
@@ -190,6 +212,7 @@ impl Motion {
             taken: false,
             held: false,
             untriggered: false,
+            place: Place::Active,
         };
         self.anims.insert(id, a);
         if effect.is_some() {
@@ -475,6 +498,7 @@ impl Motion {
             e.target = target;
         }
         if let Some(id) = owner {
+            self.get(id).shown = None;
             self.settle(id, false, false);
         }
     }
@@ -748,6 +772,24 @@ impl Motion {
     fn target(&self, id: u32) -> Option<Target> {
         self.anims.get(&id)?.effect.and_then(|e| self.effects.get(&e)?.target)
     }
+    /// Whether style sheets made the animation.
+    pub(crate) fn is_styled(&self, id: u32) -> bool {
+        self.anims.get(&id).is_some_and(|a| !matches!(a.kind, Kind::Script))
+    }
+    /// Shows elements as they are for `commitStyles()`, or as usual again.
+    pub(crate) fn commit(&mut self, id: Option<u32>) {
+        let last = std::mem::replace(&mut self.committing, id);
+        if let Some(id) = last.filter(|&i| self.anims.contains_key(&i)) {
+            self.link(id);
+            if let Some(t) = self.target(id) {
+                self.moved.insert(t.0);
+            }
+        }
+        if let Some((id, t)) = id.and_then(|id| Some((id, self.target(id)?))) {
+            self.by_target.entry(t).or_default().insert(id);
+            self.moved.insert(t.0);
+        }
+    }
     /// The style of the element must be computed again.
     fn touch(&mut self, id: u32) {
         if let Some(t) = self.target(id) {
@@ -768,12 +810,22 @@ impl Motion {
     /// Notes which element the animation has an effect on now, and whether
     /// that has changed.
     fn link(&mut self, id: u32) {
+        if self.anims[&id].place == Place::Removed {
+            return;
+        }
         let m = self.moment(id);
         let shows = (m.progress, m.iteration);
         let Some(t) = self.target(id) else { return };
         // On a timeline that can go back, nothing is over for good.
         let returns = self.is_finite(id) && self.state(id) != "idle";
-        let ends = matches!(m.phase, Phase::Idle | Phase::After) && m.progress.is_none() && !returns;
+        let rate = self.anims[&id].rate;
+        let over = match m.phase {
+            Phase::Idle => true,
+            Phase::Before => rate <= 0.0,
+            Phase::Active => false,
+            Phase::After => rate >= 0.0,
+        };
+        let ends = over && m.progress.is_none() && !returns;
         let changed = self.anims[&id].shown != Some(shows);
         if ends {
             if self.by_target.get(&t).is_some_and(|l| l.contains(&id)) {
@@ -845,6 +897,56 @@ impl Motion {
         }
     }
 
+    /// The properties that an animation has an effect on.
+    fn properties(&self, id: u32, s: &ComputedStyle) -> HashSet<Rc<str>> {
+        let Some(e) = self.anims[&id].effect.and_then(|e| self.effects.get(&e)) else { return HashSet::new() };
+        match &e.frames {
+            Frames::Keys(k) => {
+                let names: HashSet<&str> = k.iter().flat_map(|k| k.declarations.iter().map(|d| &*d.name)).collect();
+                names.into_iter().flat_map(|n| targets(n, s)).collect()
+            }
+            Frames::Between { property, .. } => HashSet::from([property.clone()]),
+        }
+    }
+    /// Takes away animations that have finished and that others have covered.
+    pub fn replace(&mut self) {
+        let over = |m: &Motion, id: u32| {
+            let a = &m.anims[&id];
+            let tied = a.owner.is_some() && !matches!(a.kind, Kind::Script);
+            !tied && a.clock == Clock::Page && m.state(id) == "finished" && m.moment(id).progress.is_some()
+        };
+        let mut gone = Vec::new();
+        for (t, l) in self.by_target.iter().filter(|(_, l)| l.len() > 1) {
+            if l.iter().filter(|&&id| over(self, id)).count() < 2 {
+                continue;
+            }
+            let Some(style) = self.bases.get(t) else { continue };
+            let mut covered: HashSet<Rc<str>> = HashSet::new();
+            for id in self.of(*t).into_iter().rev().filter(|&id| over(self, id)) {
+                let own = self.properties(id, style);
+                if self.anims[&id].place == Place::Active && !own.is_empty() && own.iter().all(|p| covered.contains(p)) {
+                    gone.push(id);
+                } else {
+                    covered.extend(own);
+                }
+            }
+        }
+        for id in gone {
+            self.touch(id);
+            self.unlink(id);
+            self.get(id).place = Place::Removed;
+            self.notes.push(Note::Removed(id));
+        }
+    }
+    /// Keeps an animation whatever happens, or brings it back.
+    pub fn persist(&mut self, id: u32) {
+        let was = std::mem::replace(&mut self.get(id).place, Place::Persisted);
+        if was == Place::Removed {
+            self.get(id).shown = None;
+            self.link(id);
+        }
+    }
+
     /// A transition that is over makes way for the style itself.
     fn end_transition(&mut self, id: u32) {
         let a = &self.anims[&id];
@@ -874,7 +976,7 @@ impl Motion {
             self.effects.remove(&e);
         }
         self.notes.retain(|n| {
-            !matches!(n, Note::Ready(i) | Note::Waiting(i) | Note::Finished { id: i, .. } | Note::Unfinished(i) | Note::Cancelled { id: i } if *i == id)
+            !matches!(n, Note::Ready(i) | Note::Waiting(i) | Note::Finished { id: i, .. } | Note::Unfinished(i) | Note::Cancelled { id: i } | Note::Removed(i) if *i == id)
         });
     }
 
@@ -935,7 +1037,7 @@ impl Motion {
 
     /// When something changes next, in the page's time.
     pub fn wake(&self) -> Option<f64> {
-        if !self.moved.is_empty() || !self.events.is_empty() || self.triggers.due {
+        if !self.moved.is_empty() || !self.events.is_empty() || self.triggers.due || self.owed {
             return Some(self.now + FRAME);
         }
         self.running
@@ -1005,7 +1107,7 @@ impl Motion {
         let mut out: Vec<Keyframe> = k.iter().filter(|k| !k.is_implied()).cloned().collect();
         for k in &mut out {
             let split = |d: &Declaration| -> Vec<Declaration> {
-                let l = rustium_css::cssom::expand(&d.name, &d.value);
+                let l = rustium_css::cssom::expand_exactly(&d.name, &d.value);
                 l.into_iter().filter_map(|(n, v)| declaration(n, &v)).collect()
             };
             k.declarations = k.declarations.iter().flat_map(split).collect();
@@ -1154,7 +1256,7 @@ impl Motion {
     }
 
     /// Starts and ends transitions between the style from before and `after`.
-    fn update_transitions(&mut self, el: Target, before: Option<&Rc<ComputedStyle>>, after: &Rc<ComputedStyle>) {
+    fn update_transitions(&mut self, el: Target, before: Option<&Rc<ComputedStyle>>, last: Option<&Rc<ComputedStyle>>, after: &Rc<ComputedStyle>) {
         let running = self.transitions.get(&el).cloned().unwrap_or_default();
         let specs = animate::transitions(after);
         let changed = before.is_some_and(|b| **b != **after);
@@ -1167,6 +1269,9 @@ impl Motion {
                 wanted.insert(t, s);
             }
             if &*s.property == "all" {
+                for t in running.keys() {
+                    wanted.insert(t.clone(), s);
+                }
                 for t in before.iter().flat_map(|b| animate::kept(b)) {
                     wanted.insert(t, s);
                 }
@@ -1181,10 +1286,32 @@ impl Motion {
             }
         }
         let Some(before) = before.filter(|_| changed || !running.is_empty()) else { return };
+        // What other animations decide does not change with the style.
+        let mut covered: HashSet<Rc<str>> = HashSet::new();
+        if self.by_target.contains_key(&el) {
+            for id in self.of(el) {
+                if !matches!(self.anims[&id].kind, Kind::Transition { .. }) && self.moment(id).progress.is_some() {
+                    covered.extend(self.properties(id, after));
+                }
+            }
+        }
         for (property, spec) in wanted {
             let lasts = spec.duration.max(0.0) + spec.delay > 0.0;
-            let Some(&id) = running.get(&property) else {
-                if lasts && differs(before, after, &property) && (spec.discrete || is_gradual(before, after, &property)) {
+            // One that is over counts as long as it is where it should be.
+            let running = running.get(&property).filter(|&&id| {
+                let over = self.moment(id).phase == Phase::After;
+                let Kind::Transition { to, .. } = &self.anims[&id].kind else { return false };
+                if over && differs(to, after, &property) {
+                    self.end_transition(id);
+                    return false;
+                }
+                true
+            });
+            let Some(&id) = running else {
+                if last.is_some_and(|l| !differs(l, after, &property)) {
+                    continue;
+                }
+                if lasts && !animate::is_fixed(&property) && !covered.contains(&property) && differs(before, after, &property) && (spec.discrete || is_gradual(before, after, &property)) {
                     self.start_transition(el, &property, before.clone(), after, spec, before.clone(), 1.0, 1.0);
                 }
                 continue;
@@ -1250,9 +1377,22 @@ impl Motion {
         self.drop_css(id);
     }
 
+    /// Whether something about an element depends on what it looked like.
+    pub(crate) fn has_past(&self) -> bool {
+        !self.bases.is_empty()
+    }
+    /// An element is taken out of the page, with all that moves it.
+    pub(crate) fn taken_out(&mut self, n: NodeId) {
+        self.gone.insert(n);
+        for p in std::iter::once(None).chain(PseudoElement::STYLED.map(Some)) {
+            self.vanish((n, p));
+        }
+    }
+
     /// The element is no longer there or not shown.
     fn vanish(&mut self, el: Target) {
         self.bases.remove(&el);
+        self.aims.remove(&el);
         for id in self.css.remove(&el).unwrap_or_default() {
             self.drop_css(id);
         }
@@ -1308,6 +1448,10 @@ struct Driver<'a> {
     keyframes: &'a HashMap<Rc<str>, KeyframeList>,
     seen: RefCell<HashSet<Target>>,
     first: std::cell::Cell<Option<Rc<ComputedStyle>>>,
+    /// What the next element will look like when the transitions around it
+    /// are over, and what was known about that before.
+    aim: std::cell::Cell<Option<Rc<ComputedStyle>>>,
+    last: std::cell::Cell<Option<Rc<ComputedStyle>>>,
 }
 
 impl Motion {
@@ -1315,13 +1459,48 @@ impl Motion {
     fn layers(&mut self, el: Target) -> Vec<Layer> {
         let mut layers = if el.1.is_none() { self.smil.get(&el.0).cloned().unwrap_or_default() } else { Vec::new() };
         for id in self.of(el) {
-            let moment = self.moment(id);
+            let mut moment = self.moment(id);
+            if let Some(c) = self.committing.filter(|&c| self.target(c) == Some(el)) {
+                if self.rank(id) > self.rank(c) {
+                    continue;
+                }
+                if id == c && moment.progress.is_none() {
+                    moment = self.timing(id).at(self.current(id), self.anims[&id].rate, true);
+                }
+            }
             self.get(id).shown = Some((moment.progress, moment.iteration));
             let a = &self.anims[&id];
             let (Some(progress), Some(e)) = (moment.progress, a.effect.and_then(|e| self.effects.get(&e))) else { continue };
-            layers.push(Layer { frames: e.frames.clone(), composite: e.composite, progress, before: moment.phase == Phase::Before });
+            // Which side of a step counts depends on where it goes.
+            let back = match e.timing.direction {
+                Direction::Normal => false,
+                Direction::Reverse => true,
+                Direction::Alternate => moment.iteration % 2.0 == 1.0,
+                Direction::AlternateReverse => moment.iteration % 2.0 == 0.0,
+            };
+            let before = if back { moment.phase == Phase::After } else { moment.phase == Phase::Before };
+            layers.push(Layer { frames: e.frames.clone(), composite: e.composite, progress, before });
         }
         layers
+    }
+}
+
+impl Motion {
+    /// Whether an animation that goes on, or will, makes an element a
+    /// stacking context (Web Animations 1 §5.7).
+    fn stacks(&self, el: Target) -> bool {
+        const NAMES: [&str; 11] =
+            ["opacity", "transform", "translate", "rotate", "scale", "filter", "backdrop-filter", "perspective", "clip-path", "mix-blend-mode", "isolation"];
+        self.by_target.get(&el).is_some_and(|l| {
+            l.iter().any(|&id| {
+                let effect = self.anims[&id].effect.and_then(|e| self.effects.get(&e));
+                let moves = |e: &Effect| match &e.frames {
+                    animate::Frames::Keys(l) => l.iter().any(|f| f.declarations.iter().any(|d| NAMES.contains(&&*d.name))),
+                    animate::Frames::Between { property, .. } => NAMES.contains(&&**property),
+                };
+                effect.is_some_and(moves) && self.moment(id).phase != Phase::Idle
+            })
+        })
     }
 }
 
@@ -1329,6 +1508,9 @@ impl Driver<'_> {
     /// The style that an element had before, if it was shown.
     fn before(&self, m: &Motion, el: Target) -> Option<Rc<ComputedStyle>> {
         let before = m.bases.get(&el).cloned().or_else(|| {
+            if m.gone.contains(&el.0) {
+                return None;
+            }
             let t = self.before?;
             match el.1 {
                 None => t.computed(el.0).cloned(),
@@ -1348,6 +1530,25 @@ impl Animator for Driver<'_> {
         self.before(&self.motion.borrow(), el).is_none()
     }
 
+    fn aim_of(&self, n: NodeId, shown: &ComputedStyle) -> Option<Rc<ComputedStyle>> {
+        let m = self.motion.borrow();
+        if m.transitions.is_empty() {
+            return None;
+        }
+        let own = || m.transitions.get(&(n, None)).and_then(|_| m.bases.get(&(n, None)));
+        m.aims.get(&(n, None)).or_else(own).filter(|a| a.text != shown.text).cloned()
+    }
+
+    fn aims_for(&self, el: Target, aim: Option<Rc<ComputedStyle>>) {
+        let mut m = self.motion.borrow_mut();
+        self.last.set(match &aim {
+            Some(a) => m.aims.insert(el, a.clone()).or_else(|| m.bases.get(&el).cloned()),
+            None if m.aims.is_empty() => None,
+            None => m.aims.remove(&el),
+        });
+        self.aim.set(aim);
+    }
+
     fn starts_as(&self, s: ComputedStyle) {
         self.first.set(Some(Rc::new(s)));
     }
@@ -1360,6 +1561,9 @@ impl Animator for Driver<'_> {
             && (m.smil.is_empty() || !m.smil.contains_key(&el.0))
             && !m.css.contains_key(&el)
             && !m.transitions.contains_key(&el);
+        if still && el.1.is_none() && !m.gone.is_empty() {
+            m.gone.remove(&el.0);
+        }
         if still && !m.bases.is_empty() {
             m.bases.remove(&el);
         }
@@ -1371,14 +1575,25 @@ impl Animator for Driver<'_> {
         self.seen.borrow_mut().insert(el);
         m.update_css(el, animate::animations(&s), self.keyframes);
         let base = Rc::new(s.clone());
+        let mut last = self.last.take();
         let before = match self.first.take() {
-            Some(s) => Some(s).filter(|b| b.display != rustium_css::style::Display::None),
+            Some(s) => {
+                last = None;
+                Some(s).filter(|b| b.display != rustium_css::style::Display::None)
+            }
             None => self.before(&m, el),
         };
-        m.update_transitions(el, before.as_ref(), &base);
+        let aim = self.aim.take();
+        if el.1.is_none() && !m.gone.is_empty() {
+            m.gone.remove(&el.0);
+        }
+        m.update_transitions(el, before.as_ref(), last.as_ref(), aim.as_ref().unwrap_or(&base));
         m.bases.insert(el, base);
         let layers = m.layers(el);
         m.moved.remove(&el.0);
+        if m.stacks(el) {
+            s.set_raw(rustium_css::effects::STACKED, Some([rustium_css::tokenizer::Token::Ident("auto".into())].into()));
+        }
         drop(m);
         if !layers.is_empty() {
             apply_layers(&mut s, &layers, important, apply, again);
@@ -1430,7 +1645,7 @@ impl Core {
             before: Some(&old),
             keyframes: &stylist.keyframes,
             seen: RefCell::default(),
-            first: Default::default(),
+            first: Default::default(), aim: Default::default(), last: Default::default(),
         };
         self.styles = stylist.style_document(&self.doc, &cx, fonts, Some(&driver));
         let seen = driver.seen.take();
@@ -1461,7 +1676,7 @@ impl Core {
             before: Some(&old),
             keyframes: &stylist.keyframes,
             seen: RefCell::default(),
-            first: Default::default(),
+            first: Default::default(), aim: Default::default(), last: Default::default(),
         };
         let looked = stylist.restyle_touched(&mut self.styles, &self.doc, &self.touched, &moved, &cx, fonts, &driver);
         let seen = driver.seen.take();
@@ -1493,7 +1708,7 @@ impl Core {
         let mut motion = std::mem::take(&mut self.motion);
         let moved: Vec<NodeId> = std::mem::take(&mut motion.moved).into_iter().filter(|&n| self.in_page(n) || self.is_outside(n)).collect();
         let driver =
-            Driver { motion: RefCell::new(&mut motion), before: None, keyframes: &stylist.keyframes, seen: RefCell::default(), first: Default::default() };
+            Driver { motion: RefCell::new(&mut motion), before: None, keyframes: &stylist.keyframes, seen: RefCell::default(), first: Default::default(), aim: Default::default(), last: Default::default() };
         let change = stylist.restyle(&mut self.styles, &self.doc, &moved, &cx, fonts, &driver);
         drop(driver);
         motion.moved.clear();

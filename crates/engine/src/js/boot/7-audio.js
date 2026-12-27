@@ -1154,7 +1154,8 @@ if (N.isPage()) {
   /** Attributes and methods that a part has. */
   const lend = (target, names, check) => { for (const n of names) extend(target, { get [n]() { check(this); return devicePart()[n]; } }); };
   const offer = (target, names, check) => { for (const n of names) extend(target, { get [n]() { check(this); return offersPart()[n]; } }); };
-  offer(global, ['launchQueue', 'crashReport', 'viewport', 'styleMedia'], (t) => windowOnly(t ?? global));
+  offer(global, ['launchQueue', 'crashReport', 'styleMedia'], (t) => windowOnly(t ?? global));
+  replaceable('viewport', () => offersPart().viewport);
   offer(Navigator.prototype, ['windowControlsOverlay'], isNavigator);
   if (global.isSecureContext) extend(global, { get documentPictureInPicture() { windowOnly(this ?? global); return floatPart().documents; } });
   {

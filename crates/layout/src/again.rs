@@ -254,8 +254,11 @@ impl<'a> Again<'a> {
             columns: f.columns.clone(),
             pending: Vec::new(),
             lines: f.lines.clone(),
+            nested: f.nested.clone(),
+            beyond: f.beyond.clone(),
             made,
             lean: f.lean.clone(),
+            area: f.area.clone(),
             ..*f
         }
     }
@@ -303,6 +306,7 @@ impl Layouter<'_> {
             && (id.0 as usize) < self.boxes
             && self.trim.is_none_or(|t| t.0 != id || t.1 == [false; 2])
             && self.joined.is_none_or(|j| j.0 != id)
+            && self.reach.is_none_or(|j| j.0 != id)
             && !self.style(id).display.is_table_part()
     }
     /// How a box with a formatting context of its own is laid out, if that

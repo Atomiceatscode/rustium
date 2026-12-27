@@ -31,6 +31,18 @@ pub fn select(doc: &Document, img: NodeId, vp: &Viewport, auto: Option<f32>, the
     }
     pick(e.attr("srcset").unwrap_or(""), e.attr("sizes").unwrap_or(""), e.attr("src"), vp, auto, there)
 }
+/// The `<source>` element whose image is shown.
+pub fn source_of(doc: &Document, img: NodeId, vp: &Viewport) -> Option<NodeId> {
+    let picture = doc.parent(img).filter(|&p| doc.is_html(p, "picture"))?;
+    let all = doc.children(picture).iter().take_while(|&&s| s != img).copied();
+    all.filter(|&s| doc.is_html(s, "source")).find(|&s| {
+        doc.element(s).is_some_and(|e| {
+            e.attr("type").is_none_or(|t| is_supported(&rustium_net::mime_essence(t)))
+                && e.attr("media").is_none_or(|m| media::matches(&tokenize(m), vp))
+                && !candidates(e.attr("srcset").unwrap_or("")).is_empty()
+        })
+    })
+}
 /// The `<source>` elements that an image goes by.
 fn sources_before(doc: &Document, img: NodeId) -> impl Iterator<Item = &Element> {
     let picture = doc.parent(img).filter(|&p| doc.is_html(p, "picture"));
@@ -177,7 +189,7 @@ fn slot_width(sizes: &str, vp: &Viewport, auto: Option<f32>) -> f32 {
         }
         let mut c = Cursor::new(&entry[last..], units);
         let sum = matches!(entry[last], Token::Function(_));
-        let Some(w) = c.length().filter(|w| w.is_finite() && *w > f32::MIN / 2.0).map(|w| if sum { w.max(0.0) } else { w }).filter(|w| c.done() && *w >= 0.0) else { continue };
+        let Some(w) = c.length().filter(|w| w.is_finite() && *w > -3e7).map(|w| if sum { w.max(0.0) } else { w }).filter(|w| c.done() && *w >= 0.0) else { continue };
         let condition = trim(&entry[..last]);
         if condition.is_empty() || media::holds(condition, vp) {
             return w;

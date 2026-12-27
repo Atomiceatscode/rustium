@@ -150,7 +150,7 @@ keywords! {
     OverflowWrap { Normal = "normal", BreakWord = "break-word", Anywhere = "anywhere" }
     LineBreak { Auto = "auto", Loose = "loose", Normal = "normal", Strict = "strict", Anywhere = "anywhere" }
     Hyphens { None = "none", Manual = "manual", Auto = "auto" }
-    WordBreak { Normal = "normal", BreakAll = "break-all", KeepAll = "keep-all" }
+    WordBreak { Normal = "normal", BreakAll = "break-all", KeepAll = "keep-all", BreakWord = "break-word" }
     UnicodeBidi { Normal = "normal", Embed = "embed", Isolate = "isolate" | "-webkit-isolate",
                   Override = "bidi-override", IsolateOverride = "isolate-override", Plaintext = "plaintext" }
     FlexDirection { Row = "row", RowReverse = "row-reverse", Column = "column", ColumnReverse = "column-reverse" }
@@ -283,6 +283,8 @@ pub enum VerticalAlign {
     Bottom,
     TextTop,
     TextBottom,
+    /// The middle is at the baseline.
+    BaselineMiddle,
     Sub,
     Super,
     Length(Lp),
@@ -655,6 +657,46 @@ pub enum Image {
     Gradient(Rc<crate::gradient::Gradient>),
     /// What a script draws (CSS Painting API).
     Paint(Rc<PaintCall>),
+    /// One that is written in another way than it is drawn.
+    Told(Rc<ToldImage>),
+    /// Two that lie on each other, always inside of `Told`.
+    Fade(Rc<Fade>),
+}
+
+/// `-webkit-cross-fade()`, and what there is while an image becomes another.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fade {
+    pub from: Image,
+    pub to: Image,
+    /// How much is seen of the second one.
+    pub part: f32,
+}
+
+/// `image-set()` or `image()`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToldImage {
+    pub shown: Image,
+    /// How many of its pixels are one of the page.
+    pub density: f32,
+    pub text: String,
+}
+
+impl Image {
+    /// The image to draw.
+    pub fn shown(&self) -> &Image {
+        if let Image::Told(t) = self { &t.shown } else { self }
+    }
+    /// The addresses of all pictures in it.
+    pub fn urls<'a>(&'a self, out: &mut Vec<&'a Rc<str>>) {
+        match self.shown() {
+            Image::Url(u) => out.push(u),
+            Image::Fade(f) => [&f.from, &f.to].into_iter().for_each(|i| i.urls(out)),
+            _ => {}
+        }
+    }
+    pub fn density(&self) -> f32 {
+        if let Image::Told(t) = self { t.density } else { 1.0 }
+    }
 }
 
 /// `paint(name, arguments…)`.
@@ -678,6 +720,9 @@ pub enum BoxArea {
     Padding,
     Content,
     Text,
+    /// What the border covers, alone or with the text.
+    Edge,
+    EdgeText,
     /// The boxes of SVG, and no clipping at all, which only masks have.
     Fill,
     Stroke,
@@ -818,6 +863,8 @@ pub struct ComputedStyle {
     pub max_width: Size,
     pub max_height: Size,
     pub aspect_ratio: Option<f32>,
+    /// The two numbers as they were given, or zeros without any.
+    pub aspect_parts: (f32, f32),
     /// The ratio yields to an image's natural one (`auto && <ratio>`).
     pub aspect_auto: bool,
     pub border_box: bool,
@@ -924,7 +971,7 @@ impl Default for TextStyle {
     fn default() -> Self {
         TextStyle {
             color: Color::BLACK,
-            font_family: [Rc::from("serif")].into(),
+            font_family: [Rc::from(crate::fonts::STANDARD)].into(),
             font_size: 16.0,
             size_origin: SizeOrigin::Keyword(3),
             font_weight: 400.0,
@@ -1007,6 +1054,7 @@ impl Default for ComputedStyle {
             max_width: AUTO,
             max_height: AUTO,
             aspect_ratio: None,
+            aspect_parts: (-1.0, -1.0),
             aspect_auto: true,
             border_box: false,
             margin: [const { Size::Lp(Lp::ZERO) }; 4],
@@ -1092,6 +1140,10 @@ impl FlexWrap {
 }
 
 impl ComputedStyle {
+    /// Whether `content` makes a pseudo-element that has a box.
+    pub fn has_content(&self) -> bool {
+        self.content.as_ref().is_some_and(|c| !c.is_empty())
+    }
     /// Initial values for everything that does not inherit.
     pub fn inherit_from(parent: &ComputedStyle) -> Self {
         let mut s = ComputedStyle { text: parent.text.clone(), ..Default::default() };
@@ -1276,6 +1328,10 @@ pub enum ClipBox {
 }
 
 impl TextStyle {
+    /// `overflow-wrap`, for which `word-break` has another name too.
+    pub fn wrapping(&self) -> OverflowWrap {
+        if self.word_break == WordBreak::BreakWord { OverflowWrap::Anywhere } else { self.overflow_wrap }
+    }
     /// Whether the family list is just the generic `monospace`.
     pub fn is_monospace(&self) -> bool {
         matches!(&self.font_family[..], [f] if f.eq_ignore_ascii_case("monospace"))

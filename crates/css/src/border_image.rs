@@ -55,6 +55,64 @@ fn extents(t: &[Token], usual: Extent) -> [Extent; 4] {
     [top.clone(), right.clone(), get(2).unwrap_or(top), get(3).unwrap_or(right)]
 }
 
+/// The numbers of `border-image-slice`, `-width` or `-outset`, none of them
+/// negative, and whether the middle is filled.
+fn sides(value: &[Token], units: Units) -> Option<([Extent; 4], bool)> {
+    let words: Vec<Token> = value.iter().filter(|t| !t.is_ident("fill")).cloned().collect();
+    let fill = words.len() < value.len();
+    let mut c = Cursor::new(&words, units);
+    let mut found = Vec::new();
+    while !c.done() {
+        found.push(if c.eat_ident("auto") {
+            Extent::Auto
+        } else {
+            match c.calc_value()? {
+                Calc::Num(n) => Extent::Times(n.max(0.0)),
+                Calc::Len(l) => Extent::Length(crate::effects::least(l)),
+                _ => return None,
+            }
+        });
+    }
+    let (n, of) = (found.len(), |i: usize| found.get(i).cloned());
+    if n == 0 || n > 4 {
+        return None;
+    }
+    let (top, right) = (of(0)?, of(1).or(of(0))?);
+    Some(([top.clone(), right.clone(), of(2).unwrap_or(top), of(3).unwrap_or(right)], fill))
+}
+fn sides_text(l: &[Extent; 4], fill: bool) -> String {
+    let text = l.each_ref().map(|e| match e {
+        Extent::Auto => "auto".into(),
+        Extent::Times(n) => crate::cssom::num(*n),
+        Extent::Length(l) => crate::cssom::lp(l),
+    });
+    let n = if text[3] != text[1] { 4 } else if text[2] != text[0] { 3 } else if text[1] != text[0] { 2 } else { 1 };
+    text[..n].join(" ") + if fill { " fill" } else { "" }
+}
+
+/// The computed value of one of them.
+pub(crate) fn settled(value: &[Token], units: Units) -> Option<String> {
+    sides(value, units).map(|(l, fill)| sides_text(&l, fill))
+}
+
+/// What is between two of them.
+pub(crate) fn between(a: &[Token], b: &[Token], x: f32, y: f32) -> Option<String> {
+    let ((a, fill), (b, other)) = (sides(a, Units::default())?, sides(b, Units::default())?);
+    if fill != other {
+        return None;
+    }
+    let mut out = [Extent::Auto, Extent::Auto, Extent::Auto, Extent::Auto];
+    for (o, (a, b)) in out.iter_mut().zip(a.iter().zip(&b)) {
+        *o = match (a, b) {
+            (Extent::Auto, Extent::Auto) => Extent::Auto,
+            (Extent::Times(a), Extent::Times(b)) => Extent::Times((a * x + b * y).max(0.0)),
+            (Extent::Length(a), Extent::Length(b)) => Extent::Length(crate::effects::least(crate::animate::Blend::blend(a, b, x, y)?)),
+            _ => return None,
+        };
+    }
+    Some(sides_text(&out, fill))
+}
+
 impl ComputedStyle {
     /// The image whose shape lines go around, if it is a float.
     pub fn shape_image(&self) -> Option<Image> {
@@ -68,6 +126,11 @@ impl ComputedStyle {
     pub fn list_image(&self) -> Option<std::rc::Rc<str>> {
         match crate::properties::image(&mut Cursor::new(self.raw("list-style-image")?, Units::default()))? {
             Image::Url(u) => Some(u),
+            // The one that is more there.
+            Image::Fade(f) => match if f.part < 0.5 { &f.from } else { &f.to } {
+                Image::Url(u) => Some(u.clone()),
+                _ => None,
+            },
             _ => None,
         }
     }

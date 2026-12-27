@@ -52,6 +52,23 @@ fn table() -> &'static Table {
             }
             t.infos.insert(name, Info { name, longhands, initial });
         }
+        // Its two parts are only one there.
+        if let Some(at) = t.computed.iter().position(|n| *n == "background-position-x") {
+            t.computed.retain(|n| !n.starts_with("background-position-"));
+            let _ = at;
+            let after = t.computed.iter().position(|n| *n == "background-origin").map_or(at, |i| i + 1);
+            t.computed.insert(after, "background-position");
+        }
+        // The names there are the older ones, and a few shorthands are there as well.
+        t.computed.retain(|n| *n != "font-synthesis-position");
+        for n in t.computed.iter_mut().filter(|n| **n == "font-width") {
+            *n = "font-stretch";
+        }
+        for (name, before) in [("contain-intrinsic-size", "contain-intrinsic-width"), ("font-variant", "font-variant-alternates")] {
+            if let Some(at) = t.computed.iter().position(|n| *n == before) {
+                t.computed.insert(at, name);
+            }
+        }
         for p in t.parents.values_mut() {
             p.sort_by_key(|n| std::cmp::Reverse(t.infos[n].longhands.len()));
         }
@@ -133,6 +150,12 @@ pub fn accepts(name: &str, value: &[Token]) -> bool {
     if canonical(name) == "animation" && !is_wide(value) && commas(value).iter().any(|t| animation_row(&words(trim(t))).is_none()) {
         return false;
     }
+    if canonical(name) == "transition" && !is_wide(value) {
+        let rows: Vec<_> = commas(value).iter().map(|t| transition_row(&words(trim(t)))).collect();
+        if rows.iter().any(Option::is_none) || rows.len() > 1 && rows.iter().flatten().any(|r| r[0].as_deref() == Some("none")) {
+            return false;
+        }
+    }
     let Some(value) = &crate::grammar::arrange(name, value) else { return false };
     supports(name, value) || (info(name).is_some() && !is_known(canonical(name)) && fits(name, value))
 }
@@ -174,7 +197,7 @@ pub(crate) fn plausible(name: &str, value: &[Token]) -> bool {
         }
         "animation-name" => commas(value).into_iter().all(|t| match trim(t) {
             [Token::Ident(k)] => !(is_wide(trim(t)) || k.eq_ignore_ascii_case("default")),
-            [Token::String(_)] => true,
+            [Token::String(s)] => !s.is_empty(),
             _ => false,
         }),
         "animation-iteration-count" => commas(value).into_iter().all(|t| {
@@ -394,6 +417,13 @@ pub enum BlockOf {
     FontFace,
     /// `@font-palette-values`.
     Palette,
+    /// What is at one time of `@keyframes`.
+    Keyframe,
+}
+
+/// Whether keyframes cannot say this, as it is about the animation.
+fn is_timing(name: &str) -> bool {
+    name == "animation" || name.starts_with("animation-") && !matches!(name, "animation-timing-function" | "animation-composition" | "animation-timeline")
 }
 
 /// A CSS declaration block.
@@ -409,7 +439,7 @@ impl Block {
     }
     pub fn parse_for(text: &str, of: BlockOf) -> Block {
         let mut b = Block { of, ..Default::default() };
-        if matches!(of, BlockOf::Style | BlockOf::PositionTry) {
+        if matches!(of, BlockOf::Style | BlockOf::PositionTry | BlockOf::Keyframe) {
             return Block::style(text, of);
         }
         let descriptors = matches!(of, BlockOf::FontFace | BlockOf::Palette);
@@ -426,6 +456,9 @@ impl Block {
         for r in crate::parser::declaration_ranges(&t) {
             let from = r.start;
             let Some(d) = crate::parser::declaration(&t[r]) else { continue };
+            if of == BlockOf::Keyframe && is_timing(&d.name) {
+                continue;
+            }
             if d.name.starts_with("--") || crate::substitute::is_pending(&d.value) {
                 let colon = (from..t.len()).find(|&i| t[i] == Token::Colon).unwrap_or(from);
                 let first = (colon + 1..t.len()).find(|&i| t[i] != Token::Whitespace).unwrap_or(t.len());
@@ -440,6 +473,9 @@ impl Block {
     }
     /// Sets something whose text stays as it is.
     fn put_text(&mut self, name: &str, value: &[Token], text: String, important: bool, last_wins: bool) -> bool {
+        if self.of == BlockOf::Keyframe && (important || is_timing(name)) {
+            return false;
+        }
         if self.of == BlockOf::PositionTry && (important || !crate::tries::allows(name)) {
             return false;
         }
@@ -465,7 +501,8 @@ impl Block {
             let first = all.iter().take_while(|t| **t == Token::Whitespace).count();
             return self.put_text(name, tokens, source_of(tokens, &places, first, &source), important, false);
         }
-        self.put(name, tokens, important, false)
+        // What is still open at the end is closed there.
+        self.put(name, trim(&tokenize(value)), important, false)
     }
 
     fn put(&mut self, name: &str, value: &[Token], important: bool, last_wins: bool) -> bool {
@@ -474,6 +511,9 @@ impl Block {
             return !important && of(name, value).is_some_and(|(n, v)| self.store(n, v, false, last_wins));
         }
         if self.of == BlockOf::PositionTry && (important || !crate::tries::allows(name)) {
+            return false;
+        }
+        if self.of == BlockOf::Keyframe && (important || is_timing(name)) {
             return false;
         }
         if self.of == BlockOf::Function {
@@ -663,8 +703,8 @@ impl std::fmt::Display for Block {
                 f.write_str(" ")?;
             }
             first = false;
-            let gap = if out.1.is_empty() { "" } else { " " };
-            write!(f, "{}:{gap}{}{};", out.0, out.1, if d.important { " !important" } else { "" })?;
+            let name = if out.0.starts_with("--") { std::borrow::Cow::Owned(escape(out.0)) } else { out.0.into() };
+            write!(f, "{name}: {}{};", out.1, if d.important { " !important" } else { "" })?;
         }
         Ok(())
     }
@@ -676,7 +716,7 @@ fn words_of(t: &[Token]) -> Vec<&[Token]> {
     words(t)
 }
 /// Splits at whitespace outside of any block.
-fn words(t: &[Token]) -> Vec<&[Token]> {
+pub(crate) fn words(t: &[Token]) -> Vec<&[Token]> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < t.len() {
@@ -732,7 +772,7 @@ fn ident(t: &[Token]) -> String {
         _ => String::new(),
     }
 }
-fn is_color(t: &[Token]) -> bool {
+pub(crate) fn is_color(t: &[Token]) -> bool {
     let mut c = Cur::new(t, Units::default());
     c.color().is_some() && c.done()
 }
@@ -856,23 +896,7 @@ pub fn expand(name: &str, value: &[Token]) -> Vec<(&'static str, String)> {
             }
             out
         }
-        "transition" => layers(i, value, |w| {
-            let (mut property, mut times, mut easing, mut behavior) = (None, Vec::new(), None, None);
-            for t in w {
-                let id = ident(t);
-                if is_time(t) {
-                    times.push(serialize("transition-duration", t));
-                } else if id == "allow-discrete" {
-                    behavior = Some(id);
-                } else if matches!(t, [Token::Function(_), ..]) || EASINGS.contains(&id.as_str()) {
-                    easing = Some(serialize("transition-timing-function", t));
-                } else {
-                    property = Some(serialize("transition-property", t));
-                }
-            }
-            let mut times = times.into_iter();
-            vec![property, times.next(), easing, times.next(), behavior]
-        }),
+        "transition" => layers(i, value, |w| transition_row(w).unwrap_or_default()),
         // The name comes first, then the axis and insets in any order.
         "scroll-timeline" | "view-timeline" => layers(i, value, |w| {
             let is_axis = |t: &&&[Token]| crate::timeline::Axis::parse(&ident(t)).is_some();
@@ -1122,7 +1146,9 @@ pub fn expand(name: &str, value: &[Token]) -> Vec<(&'static str, String)> {
             i.longhands.iter().enumerate().map(|(k, l)| (*l, of(k))).collect()
         }
         _ if i.longhands.iter().any(|l| l.ends_with("-width")) && i.longhands.iter().any(|l| l.ends_with("-style")) => {
-            let (mut width, mut style, mut color) = ("initial".to_string(), "initial".to_string(), "initial".to_string());
+            // Some say what the parts are that they leave out.
+            let usual = if is_plain_border(name) { USUAL_BORDER } else { ["initial"; 3] };
+            let [mut width, mut style, mut color] = usual.map(str::to_string);
             for t in &w {
                 if STYLES.contains(&ident(t).as_str()) {
                     style = ident(t);
@@ -1189,12 +1215,41 @@ fn range_text(a: &str, b: &str, usual: &str) -> String {
     if b == range_name(&a).unwrap_or(usual) || usual == "normal" && range_name(&a).is_none() && b == "100%" { a } else { format!("{a} {b}") }
 }
 
+/// Whether this is a time before zero, which cannot be how long something takes.
+fn is_before(t: &[Token]) -> bool {
+    is_time(t) && matches!(t, [Token::Dimension(v, _)] if *v < 0.0)
+}
+/// The property, duration, easing, delay and behaviour of one transition.
+fn transition_row(w: &[&[Token]]) -> Option<Vec<Option<String>>> {
+    let mut out: Vec<Option<String>> = vec![None; 5];
+    for t in w {
+        let id = ident(t);
+        let time = is_time(t) || matches!(t, [Token::Function(_), ..]) && gives(t, "s");
+        let function = !time && matches!(t, [Token::Function(_), ..]);
+        let at = if time {
+            if out[1].is_none() && !is_before(t) { 1 } else { 3 }
+        } else if matches!(id.as_str(), "allow-discrete" | "normal") && out[4].is_none() {
+            4
+        } else if function || out[2].is_none() && EASINGS.contains(&id.as_str()) {
+            2
+        } else {
+            0
+        };
+        if out[at].is_some() || at == 0 && (is_wide(t) || !matches!(t, [Token::Ident(_)])) {
+            return None;
+        }
+        let name = ["transition-property", "transition-duration", "transition-timing-function", "transition-delay", "transition-behavior"][at];
+        out[at] = Some(serialize(name, t));
+    }
+    Some(out)
+}
+
 fn animation_row(w: &[&[Token]]) -> Option<Vec<Option<String>>> {
     let mut out: Vec<Option<String>> = vec![None; 8];
     for t in w {
         let id = ident(t);
         let at = if is_time(t) {
-            if out[0].is_none() { 0 } else { 2 }
+            if out[0].is_none() && !is_before(t) { 0 } else { 2 }
         } else if matches!(t, [Token::Function(f), ..] if !f.eq_ignore_ascii_case("ident")) || EASINGS.contains(&id.as_str()) {
             1
         } else if id == "infinite" || matches!(t, [Token::Number(_)]) {
@@ -1215,7 +1270,7 @@ fn animation_row(w: &[&[Token]]) -> Option<Vec<Option<String>>> {
         if out[at].is_some() || at == 7 && is_wide(t) {
             return None;
         }
-        out[at] = Some(serialize("animation-name", t));
+        out[at] = Some(serialize(if at == 1 { "animation-timing-function" } else { "animation-name" }, t));
     }
     Some(out)
 }
@@ -1229,13 +1284,13 @@ fn layers(
     f: impl Fn(&[&[Token]]) -> Vec<Option<String>>,
 ) -> Vec<(&'static str, String)> {
     let rows: Vec<Vec<Option<String>>> = commas(value).into_iter().map(|l| f(&words(l))).collect();
-    let initial = |l: &str| info(l).map_or("", |i| i.initial.split(", ").next().unwrap_or("")).to_string();
+    let initial = |l: &str| info(l).map_or("", |i| split_top(i.initial).first().copied().unwrap_or("")).to_string();
     i.longhands
         .iter()
         .enumerate()
         .map(|(k, l)| {
             let column: Vec<Option<&String>> = rows.iter().map(|r| r.get(k).and_then(|v| v.as_ref())).collect();
-            let explicit = i.name == "animation" || i.name == "timeline-trigger";
+            let explicit = matches!(i.name, "animation" | "transition") || i.name == "timeline-trigger";
             if column.iter().all(|v| v.is_none()) && !explicit {
                 return (*l, "initial".to_string());
             }
@@ -1304,6 +1359,7 @@ fn expand_background(value: &[Token]) -> Vec<(&'static str, String)> {
         // image, position x, position y, size, repeat, attachment, origin, clip, color
         let mut out: Vec<Option<String>> = vec![None; 9];
         let (mut places, mut size, mut after_slash) = (Vec::new(), Vec::new(), false);
+        let (mut boxes, mut border, mut text) = (Vec::new(), false, false);
         for t in w {
             let id = ident(t);
             match id.as_str() {
@@ -1311,12 +1367,9 @@ fn expand_background(value: &[Token]) -> Vec<(&'static str, String)> {
                     out[4] = Some(out[4].take().map_or(id.clone(), |o| format!("{o} {id}")))
                 }
                 "scroll" | "fixed" | "local" => out[5] = Some(id),
-                "border-box" | "padding-box" | "content-box" | "text" => {
-                    if out[6].is_none() && id != "text" {
-                        out[6] = Some(id.clone());
-                    }
-                    out[7] = Some(id);
-                }
+                "border-box" | "padding-box" | "content-box" => boxes.push(id),
+                "border-area" => border = true,
+                "text" => text = true,
                 "none" => out[0] = Some(id),
                 _ if matches!(t, [Token::Delim('/')]) => after_slash = true,
                 _ if is_color(t) => out[8] = Some(serialize("color", t)),
@@ -1327,6 +1380,18 @@ fn expand_background(value: &[Token]) -> Vec<(&'static str, String)> {
                 _ => places.push(serialize("background-position", t)),
             }
         }
+        out[4] = out[4].take().map(|r| match r.as_str() {
+            "repeat no-repeat" => "repeat-x".into(),
+            "no-repeat repeat" => "repeat-y".into(),
+            r => r.split_once(' ').filter(|(a, b)| a == b).map_or(r, |p| p.0).to_string(),
+        });
+        out[6] = boxes.first().cloned().or(border.then(|| "border-box".into()));
+        out[7] = match (border, text) {
+            (true, true) => Some("border-area text".into()),
+            (true, false) => Some("border-area".into()),
+            (false, true) => Some("text".into()),
+            _ => boxes.last().cloned(),
+        };
         if let Some((x, y)) = position(places) {
             out[1] = Some(x);
             out[2] = Some(y);
@@ -1535,7 +1600,9 @@ pub fn compose(name: &str, longhands: &[&str], v: &[&str]) -> String {
     put_together(name, longhands, v, false)
 }
 fn put_together(name: &str, longhands: &[&str], v: &[&str], declared: bool) -> String {
-    let wide = |s: &str| matches!(s, "inherit" | "unset" | "revert" | "revert-layer" | "revert-rule");
+    // Where `initial` does not stand for what has been left out, it is like the other words for everything.
+    let strict = matches!(name, "margin" | "padding" | "inset" | "border-width" | "border-style" | "border-color" | "scroll-margin" | "scroll-padding" | "border-radius" | "flex" | "font-variant" | "overflow");
+    let wide = |s: &str| matches!(s, "inherit" | "unset" | "revert" | "revert-layer" | "revert-rule") || strict && s == "initial";
     if v.iter().any(|x| wide(x) || x.is_empty()) {
         return if v.iter().all(|x| *x == v[0]) { v[0].to_string() } else { String::new() };
     }
@@ -1547,7 +1614,7 @@ fn put_together(name: &str, longhands: &[&str], v: &[&str], declared: bool) -> S
         "margin" | "padding" | "inset" | "border-width" | "border-style" | "border-color" | "scroll-margin"
         | "scroll-padding" | "corner-shape" => four(v),
         "border-radius" => {
-            let split: Vec<(&str, &str)> = v.iter().map(|x| x.split_once(' ').unwrap_or((x, x))).collect();
+            let split: Vec<(&str, &str)> = v.iter().map(|x| split_space(x)).collect();
             let (a, b): (Vec<&str>, Vec<&str>) = split.into_iter().unzip();
             if a == b { four(&a) } else { format!("{} / {}", four(&a), four(&b)) }
         }
@@ -1562,19 +1629,22 @@ fn put_together(name: &str, longhands: &[&str], v: &[&str], declared: bool) -> S
             };
             match (of("-width"), of("-style"), of("-color")) {
                 (Some(w), Some(s), Some(c)) => {
-                    let r = [w, s, c].into_iter().filter(|x| *x != "initial").collect::<Vec<_>>().join(" ");
-                    if r.is_empty() { "initial".into() } else { r }
+                    let r = [w, s, c].into_iter().zip(USUAL_BORDER).filter(|(x, usual)| x != usual).map(|x| x.0);
+                    r.collect::<Vec<_>>().join(" ")
                 }
                 _ => String::new(),
             }
         }
         "background" => {
+            if v.contains(&"initial") {
+                return String::new();
+            }
             let columns: Vec<Vec<&str>> = v.iter().map(|x| split_top(x)).collect();
             let count = columns[0].len();
             let mut out = Vec::new();
             for k in 0..count {
                 let at = |c: usize| {
-                    let x = columns[c].get(k % columns[c].len().max(1)).copied().unwrap_or("initial");
+                    let x = columns[c].get(if c == 8 { 0 } else { k }).copied().unwrap_or("initial");
                     if x == "initial" || x == BACKGROUND[c] || c == 8 && x == "rgba(0, 0, 0, 0)" { "" } else { x }
                 };
                 let mut s: Vec<String> = vec![at(0).into()];
@@ -1597,8 +1667,8 @@ fn put_together(name: &str, longhands: &[&str], v: &[&str], declared: bool) -> S
                 }
                 s.extend([4, 5].map(|c| at(c).to_string()));
                 let area = |c: usize| if at(c).is_empty() { BACKGROUND[c] } else { at(c) };
-                if area(6) == area(7) {
-                    s.push(area(6).into());
+                if area(6) == area(7) || area(6) == "border-box" && area(7).starts_with("border-area") {
+                    s.push(area(7).into());
                 } else if !at(6).is_empty() || !at(7).is_empty() {
                     s.extend([area(6).to_string(), area(7).to_string()]);
                 }
@@ -1628,8 +1698,27 @@ fn put_together(name: &str, longhands: &[&str], v: &[&str], declared: bool) -> S
             // cascade only those that matter.
             let whole = name == "animation" && declared;
             let rows = (0..count).map(|k| {
+                // A delay needs the duration before it.
+                let part = |n: &str| longhands.iter().position(|l| l.ends_with(n)).map_or("0s", |i| columns[i][k % columns[i].len()]);
+                let late = !declared && !matches!(part("-delay"), "0s" | "initial");
                 let row = columns.iter().zip(longhands).filter_map(|(c, l)| {
                     let x = c[k % c.len()];
+                    if late && l.ends_with("-duration") {
+                        return Some(if matches!(x, "auto" | "initial") { "0s" } else { x });
+                    }
+                    // A word that would be taken for something else has that before it.
+                    let name = if name == "animation" { part("-name") } else { "" };
+                    let clear = match l.strip_prefix("animation-").unwrap_or("") {
+                        "timing-function" => EASINGS.contains(&name),
+                        "direction" => matches!(name, "normal" | "reverse" | "alternate" | "alternate-reverse"),
+                        "fill-mode" => matches!(name, "forwards" | "backwards" | "both"),
+                        "play-state" => matches!(name, "running" | "paused"),
+                        "iteration-count" => name == "infinite",
+                        _ => false,
+                    };
+                    if clear {
+                        return Some(if x == "initial" { info(l).map_or(x, |i| i.initial) } else { x });
+                    }
                     let skip = !whole && (x == "initial" || info(l).is_some_and(|i| i.initial == x));
                     (!skip).then_some(x)
                 });
@@ -1858,7 +1947,8 @@ fn put_together(name: &str, longhands: &[&str], v: &[&str], declared: bool) -> S
             if r.is_empty() { v[0].to_string() } else { r.join(" ") }
         }
         n if n.starts_with("border-") && v.len() == 3 => {
-            let r: Vec<&str> = v.iter().copied().filter(|x| *x != "initial").collect();
+            let plain = is_plain_border(n);
+            let r: Vec<&str> = v.iter().copied().zip(USUAL_BORDER).filter(|(x, usual)| if plain { x != usual } else { *x != "initial" }).map(|x| x.0).collect();
             r.join(" ")
         }
         _ if v.len() == 2 => {
@@ -1879,6 +1969,12 @@ fn is_line_name(s: &str) -> bool {
     }
 }
 
+/// What a border has that nothing is said about: its width, style and colour.
+const USUAL_BORDER: [&str; 3] = ["medium", "none", "currentcolor"];
+fn is_plain_border(name: &str) -> bool {
+    matches!(name, "border" | "border-top" | "border-right" | "border-bottom" | "border-left" | "border-block" | "border-inline")
+}
+
 fn four(v: &[&str]) -> String {
     let [a, b, c, d] = v else { return v.join(" ") };
     if b == d {
@@ -1890,6 +1986,19 @@ fn four(v: &[&str]) -> String {
     format!("{a} {b} {c} {d}")
 }
 
+/// Two values, or the same one twice, where functions can have spaces.
+fn split_space(s: &str) -> (&str, &str) {
+    let mut depth = 0;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ' ' if depth == 0 => return (&s[..i], &s[i + 1..]),
+            _ => {}
+        }
+    }
+    (s, s)
+}
 /// Splits text at commas outside of parentheses.
 fn split_top(s: &str) -> Vec<&str> {
     let (mut depth, mut start, mut out) = (0, 0, Vec::new());
@@ -1910,8 +2019,24 @@ fn split_top(s: &str) -> Vec<&str> {
 
 // ---- values as text ---------------------------------------------------
 
+thread_local! {
+    /// Whether numbers are written with all of their digits.
+    static EXACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The longhands of a shorthand with numbers as they are, for values that are used.
+pub fn expand_exactly(name: &str, value: &[Token]) -> Vec<(&'static str, String)> {
+    EXACT.set(true);
+    let l = expand(name, value);
+    EXACT.set(false);
+    l
+}
+
 /// A number with at most six significant digits.
 pub fn num(v: f32) -> String {
+    if v.is_finite() && EXACT.get() {
+        return format!("{v}");
+    }
     if v == 0.0 || !v.is_finite() {
         return if v.is_infinite() { if v > 0.0 { "infinity" } else { "-infinity" }.into() } else { "0".into() };
     }
@@ -1967,12 +2092,19 @@ pub fn escape(s: &str) -> String {
 
 /// Whether a plain zero in this property is a length.
 fn takes_length(name: &str) -> bool {
+    // A plain number there is one of lines.
+    if name == "line-height" {
+        return false;
+    }
     let ends = [
         "width", "height", "top", "right", "bottom", "left", "gap", "radius", "spacing", "indent", "size", "basis",
         "offset", "shadow", "position", "origin", "translate", "transform", "margin", "padding", "inset", "start",
         "end", "distance", "perspective", "-x", "-y", "thickness",
     ];
-    ends.iter().any(|e| name.ends_with(e)) && !name.starts_with("grid-") && !name.starts_with("font-size-adjust")
+    if matches!(name, "stroke-width" | "stroke-dashoffset" | "border-image-width" | "border-image-outset") {
+        return false;
+    }
+    matches!(name, "x" | "y" | "cx" | "cy" | "r" | "rx" | "ry") || ends.iter().any(|e| name.ends_with(e)) && !name.starts_with("grid-") && !name.starts_with("font-size-adjust")
 }
 /// Whether identifiers in this property are names that authors choose.
 fn has_names(name: &str) -> bool {
@@ -2035,6 +2167,14 @@ pub fn serialize(name: &str, value: &[Token]) -> String {
             return v;
         }
     }
+    if name == "d" {
+        if let [Token::Function(f), rest @ ..] = trim(value) {
+            let data = rest.iter().find_map(|t| if let Token::String(s) = t { Some(s) } else { None });
+            if let Some(d) = data.filter(|_| f.eq_ignore_ascii_case("path")) {
+                return format!("path(\"{}\")", crate::path::text(&crate::path::parse(d)));
+            }
+        }
+    }
     if name == "font-family" && !is_wide(value) {
         if let Some(l) = crate::fonts::families(value) {
             return crate::fonts::families_text(&l);
@@ -2044,6 +2184,26 @@ pub fn serialize(name: &str, value: &[Token]) -> String {
         if let Some(v) = crate::color::alpha_text(trim(value)) {
             return v;
         }
+    }
+    if name == "animation-name" && !is_wide(value) {
+        let one = |t: &[Token]| match trim(t) {
+            [Token::Ident(k)] if k.eq_ignore_ascii_case("none") => "none".into(),
+            [Token::String(s)] if !s.is_empty() && !is_reserved(s) => escape(s),
+            t => text(t, false, false, false),
+        };
+        return commas(value).into_iter().map(one).collect::<Vec<_>>().join(", ");
+    }
+    if name == "transition-property" {
+        // Only the names of properties that there are do not depend on case.
+        let known = |k: &str| k.starts_with("--").then_some(false).unwrap_or_else(|| {
+            let k = k.to_ascii_lowercase();
+            matches!(&*k, "all" | "none") || is_reserved(&k) || info(&k).is_some()
+        });
+        let one = |t: &[Token]| match trim(t) {
+            [Token::Ident(k)] if known(k) => k.to_ascii_lowercase(),
+            t => text(t, false, false, false),
+        };
+        return commas(value).into_iter().map(one).collect::<Vec<_>>().join(", ");
     }
     if name.ends_with("-timing-function") && !is_wide(value) {
         let one = |t: &[Token]| crate::animate::Easing::specified(t).unwrap_or_else(|| text(trim(t), false, true, false));
@@ -2133,7 +2293,7 @@ fn text(t: &[Token], lengths: bool, lower: bool, raw: bool) -> String {
                 None => out += &format!("#{h}"),
             },
             Token::String(s) => out += &quoted(s),
-            Token::Url(u) if raw && KEEP_URLS.with(|k| k.get()) => {
+            Token::Url(u) if raw && !u.contains('\u{1}') && KEEP_URLS.with(|k| k.get()) => {
                 out += "url(";
                 for c in u.chars() {
                     match c {
@@ -2144,7 +2304,7 @@ fn text(t: &[Token], lengths: bool, lower: bool, raw: bool) -> String {
                 }
                 out.push(')');
             }
-            Token::Url(u) => out += &format!("url({})", quoted(u)),
+            Token::Url(u) => out += &crate::tokenizer::url_text(u),
             Token::Delim('/') if !raw => {
                 while out.ends_with(' ') {
                     out.pop();
@@ -2297,12 +2457,14 @@ fn shadows(l: &[Shadow], current: Color, boxes: bool) -> String {
 pub(crate) fn image(i: &Image, current: Color) -> String {
     match i {
         Image::None => "none".into(),
-        Image::Url(u) => format!("url({})", quoted(u)),
+        Image::Url(u) => crate::tokenizer::url_text(u),
         Image::Gradient(g) => g.text(current),
         Image::Paint(p) => {
             let l = p.arguments.iter().map(|a| format!(", {}", token_text(a))).collect::<String>();
             format!("paint({}{l})", escape(&p.name))
         }
+        Image::Told(t) => t.text.clone(),
+        Image::Fade(_) => String::new(),
     }
 }
 /// The value of a property for a script that draws: its text, and for one
@@ -2350,6 +2512,8 @@ fn area(b: BoxArea) -> &'static str {
         BoxArea::Padding => "padding-box",
         BoxArea::Content => "content-box",
         BoxArea::Text => "text",
+        BoxArea::Edge => "border-area",
+        BoxArea::EdgeText => "border-area text",
         BoxArea::Fill => "fill-box",
         BoxArea::Stroke => "stroke-box",
         BoxArea::View => "view-box",
@@ -2432,6 +2596,9 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
         "max-width" => size(&s.max_width, "none"),
         "max-height" => size(&s.max_height, "none"),
         "aspect-ratio" => match s.aspect_ratio {
+            _ if s.aspect_parts.0 >= 0.0 => {
+                format!("{}{} / {}", if s.aspect_auto { "auto " } else { "" }, num(s.aspect_parts.0), num(s.aspect_parts.1))
+            }
             Some(r) => format!("{}{} / 1", if s.aspect_auto { "auto " } else { "" }, num(r)),
             None => "auto".into(),
         },
@@ -2513,7 +2680,7 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
         "background-size" | "mask-size" => list(&fill.size, "auto", |b| match b {
             BgSize::Cover => "cover".into(),
             BgSize::Contain => "contain".into(),
-            BgSize::Explicit(w, h) if *h == Size::Auto && (*w == Size::Auto || !name.contains("mask")) => size(w, "auto"),
+            BgSize::Explicit(w, h) if *h == Size::Auto && *w == Size::Auto => size(w, "auto"),
             BgSize::Explicit(w, h) => format!("{} {}", size(w, "auto"), size(h, "auto")),
         }),
         "background-repeat" | "mask-repeat" => list(&fill.repeat, "repeat", |r| {
@@ -2534,6 +2701,7 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
             VerticalAlign::Bottom => "bottom".into(),
             VerticalAlign::TextTop => "text-top".into(),
             VerticalAlign::TextBottom => "text-bottom".into(),
+            VerticalAlign::BaselineMiddle => "-webkit-baseline-middle".into(),
             VerticalAlign::Sub => "sub".into(),
             VerticalAlign::Super => "super".into(),
             VerticalAlign::Length(l) if *l == crate::Lp::ZERO => "baseline".into(),
@@ -2577,7 +2745,7 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
                     ContentItem::CloseQuote => "close-quote".into(),
                     ContentItem::NoOpenQuote => "no-open-quote".into(),
                     ContentItem::NoCloseQuote => "no-close-quote".into(),
-                    ContentItem::Url(u) => format!("url({})", quoted(u)),
+                    ContentItem::Url(u) => crate::tokenizer::url_text(u),
                 })
                 .collect::<Vec<_>>()
                 .join(" ")
@@ -2589,12 +2757,8 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
         "counter-set" => counters(&s.counter_set),
         "object-fit" => s.object_fit.keyword().into(),
         "appearance" => match s.appearance {
+            _ if s.raw("appearance").is_some() => return s.raw("appearance").map(|v| token_text(v)).unwrap_or_default(),
             Appearance::None => "none",
-            Appearance::TextField => "textfield",
-            Appearance::Button => "button",
-            Appearance::Select | Appearance::ListBox => "auto",
-            Appearance::Checkbox => "checkbox",
-            Appearance::Radio => "radio",
             Appearance::Base => "base-select",
             _ => "auto",
         }
@@ -2646,8 +2810,20 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
         "direction" => if t.rtl { "rtl" } else { "ltr" }.into(),
         "letter-spacing" => if t.letter_spacing == Lp::ZERO { "normal".into() } else { lp(&t.letter_spacing) },
         "word-spacing" => lp(&t.word_spacing),
+        n if n.starts_with("contain-intrinsic-") && i.longhands.is_empty() => {
+            let least = |t: &Token| if let Token::Dimension(x, u) = t { Token::Dimension(x.max(0.0), u.clone()) } else { t.clone() };
+            let v: Vec<Token> = s.raw(&physical).map_or(vec![Token::Ident("none".into())], |v| v.iter().map(least).collect());
+            // Contents that are left out at times leave their size behind.
+            let more = s.content_visibility() == crate::style::Skipping::Auto && !v.iter().any(|t| t.is_ident("auto"));
+            format!("{}{}", if more { "auto " } else { "" }, token_text(&v))
+        }
         "color-scheme" => s.raw("color-scheme").map_or("normal".into(), |v| token_text(v)),
         "list-style-type" => list_style(&t.list_style_type),
+        "quotes" => match &t.quotes {
+            None => "auto".into(),
+            Some(l) if l.is_empty() => "none".into(),
+            Some(l) => l.iter().map(|p| format!("{} {}", quoted(&p.0), quoted(&p.1))).collect::<Vec<_>>().join(" "),
+        },
         "list-style-position" => if t.list_style_inside { "inside" } else { "outside" }.into(),
         "cursor" => s.raw("cursor").map_or_else(|| t.cursor.keyword().into(), |v| serialize("cursor", v)),
         "pointer-events" => t.pointer_events.keyword().into(),
@@ -2671,7 +2847,7 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
         }.into(),
         "fill-opacity" => num(t.fill_opacity),
         "stroke-opacity" => num(t.stroke_opacity),
-        "user-select" => if t.no_select { "none" } else { "auto" }.into(),
+        "user-select" => if t.no_select { "none".into() } else { s.raw("user-select").map_or("auto".into(), |v| serialize("user-select", v)) },
         "scrollbar-width" => s.scrollbar_width.keyword().into(),
         "scrollbar-color" => t.scrollbar_color.map_or("auto".into(), |(a, b)| format!("{} {}", color(a), color(b))),
         "accent-color" => t.accent_color.map_or("auto".into(), color),
@@ -2681,10 +2857,28 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
             return match name {
                 "background" => {
                     let v = &refs;
-                    format!("{} {} {} {} {} {} / {} {} {}", v[8], v[0], v[4], v[5], v[1], v[2], v[3], v[6], v[7])
+                    let columns: Vec<Vec<&str>> = v.iter().map(|x| split_top(x)).collect();
+                    let count = columns[0].len();
+                    let rows = (0..count).map(|k| {
+                        let at = |c: usize| columns[c][k % columns[c].len()];
+                        let color = if k + 1 == count { format!("{} ", v[8]) } else { String::new() };
+                        format!("{color}{} {} {} {} {} / {} {} {}", at(0), at(4), at(5), at(1), at(2), at(3), at(6), at(7))
+                    });
+                    rows.collect::<Vec<_>>().join(", ")
                 }
                 "text-decoration" if refs[3] == color(current) => compose(name, &i.longhands, &[refs[0], refs[1], refs[2], "initial"]),
-                "outline" | "border" => compose(name, &i.longhands, &refs),
+                "outline" => compose(name, &i.longhands, &refs),
+                _ if is_plain_border(name) => {
+                    let part = |end: &str| {
+                        let mut all = i.longhands.iter().zip(&refs).filter(|(l, _)| l.ends_with(end) && !l.contains("image")).map(|x| *x.1);
+                        let first = all.next()?;
+                        all.all(|v| v == first).then_some(first)
+                    };
+                    match (part("-width"), part("-style"), part("-color")) {
+                        (Some(w), Some(s), Some(c)) => format!("{w} {s} {c}"),
+                        _ => String::new(),
+                    }
+                }
                 // Computed values are written out in full.
                 "flex-flow" | "text-emphasis" => refs.join(" "),
                 "grid" => refs.join(" / "),
@@ -2713,6 +2907,9 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
         _ if s.raw(i.name).is_some_and(|v| drawn(i.name, v).is_some()) => s.raw(i.name).and_then(|v| drawn(i.name, v)).unwrap_or_default(),
         _ => match s.raw(&physical) {
             Some(v) if matches!(&v[..], [Token::Ident(k)] if k.eq_ignore_ascii_case("currentcolor")) => color(current),
+            // All of them are nothing, whatever the units are.
+            Some(v) if i.name.starts_with("border-image-") && v.iter().all(|t| matches!(t, Token::Whitespace | Token::Number(0.0) | Token::Percentage(0.0)) || matches!(t, Token::Dimension(x, _) if *x == 0.0)) => serialize(i.name, &v[..1]),
+            Some(v) if i.name.ends_with("-timing-function") => serialize(i.name, v).replace("step-start", "steps(1, start)").replace("step-end", "steps(1)"),
             Some(v) => serialize(i.name, v),
             None if i.name.ends_with("-color") && i.initial == "rgb(0, 0, 0)" && !matches!(i.name, "flood-color" | "stop-color") => color(current),
             None if i.name == "caret-color" => color(current),
@@ -2727,8 +2924,8 @@ pub fn computed(s: &ComputedStyle, name: &str, used: Option<&Used>, matrix: &dyn
 fn drawn(name: &str, v: &[Token]) -> Option<String> {
     let mut c = Cur::new(v, Units::default());
     match name {
-        "d" => match v {
-            [Token::Function(f), Token::String(d), ..] if f.eq_ignore_ascii_case("path") => {
+        "d" => match trim(v) {
+            [Token::Function(f), Token::String(d), ..] | [Token::Function(f), Token::Whitespace, Token::String(d), ..] if f.eq_ignore_ascii_case("path") => {
                 let path = crate::path::absolute(&crate::path::parse(d));
                 Some(format!("path(\"{}\")", crate::path::text(&path)))
             }

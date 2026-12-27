@@ -23,8 +23,8 @@ pub use effects::filter;
 pub use moving::{Drawing, Pictures};
 pub use path::place_on_paths;
 pub use selection::{along_run, part_of, place_in, run_length, run_piece};
-pub use space::{SPACES, space_below, transform_space, Projection, Space};
-pub use svg::{boxes as svg_boxes, outline as svg_outline, foreign_spaces, href, path_lines, render_document as render_svg, render_document_with as render_svg_with, suits as svg_suits, text_cells, Stroke, TextCell};
+pub use space::{box_space, SPACES, space_below, transform_space, Projection, Space};
+pub use svg::{render_document, boxes as svg_boxes, box_of as svg_box, transform_values as svg_transform, outline as svg_outline, foreign_spaces, href, path_lines, render_document as render_svg, render_document_with as render_svg_with, suits as svg_suits, text_cells, Stroke, TextCell};
 
 use bitmap::{GradientPaint, GradientShape, ImagePaint};
 use blend::composite;
@@ -155,6 +155,70 @@ impl Resources {
         None
     }
 
+    /// The size that an image has by itself: width, height and their ratio.
+    fn natural_of(&self, image: &Image) -> (Option<f32>, Option<f32>, Option<f32>) {
+        match image.shown() {
+            Image::Url(u) => self.images.get(&**u).map_or((None, None, None), |b| b.natural()),
+            Image::Fade(f) => {
+                let k = image.density();
+                let (a, b) = (self.natural_of(&f.from), self.natural_of(&f.to));
+                match (a, b) {
+                    ((Some(w), Some(h), _), (Some(v), Some(g), _)) => {
+                        let (w, h) = ((w + (v - w) * f.part) / k, (h + (g - h) * f.part) / k);
+                        (Some(w), Some(h), Some(w / h))
+                    }
+                    ((None, None, None), b) => b,
+                    (a, _) => a,
+                }
+            }
+            _ => (None, None, None),
+        }
+    }
+    /// An image of any kind as a picture for a tile of that size.
+    fn drawn(&mut self, image: &Image, s: &ComputedStyle, size: (f32, f32), scale: f32) -> Option<Rc<Bitmap>> {
+        let px = |v: f32| (v * scale).round().clamp(1.0, 4096.0) as u32;
+        let (w, h) = (px(size.0), px(size.1));
+        let whole = |pixels| Rc::new(Bitmap { width: w, height: h, size, pixels, vector: None, turned: 0, exact: None, wide: None });
+        match image.shown() {
+            Image::Url(u) => {
+                let b = self.shown(u, is_plain(s))?;
+                Some(self.sized(&b, size, w, h))
+            }
+            Image::Gradient(g) => {
+                let m = Matrix::scale(w as f32 / size.0, h as f32 / size.1);
+                let p = gradient_paint(g, &Rect::new(0.0, 0.0, size.0, size.1), s.text.color, &m)?;
+                Some(whole((0..w * h).map(|i| p.at((i % w) as f32 + 0.5, (i / w) as f32 + 0.5)).collect()))
+            }
+            Image::Paint(p) => self.painted(p, s, size, scale),
+            Image::Fade(f) => {
+                let key = format!("cross-fade {} {f:?} {} {} {scale}", self.images.len(), size.0, size.1);
+                if let Some((b, seen)) = self.painted.get_mut(&key) {
+                    *seen = self.times;
+                    return b.clone();
+                }
+                if self.painted.len() > 60 {
+                    let now = self.times;
+                    self.painted.retain(|_, p| p.1 + 1 >= now);
+                    // These know pictures by where they are.
+                    self.scaled.clear();
+                    self.parts.clear();
+                }
+                let (a, b) = (self.drawn(&f.from, s, size, scale), self.drawn(&f.to, s, size, scale));
+                let fits = |b: &Option<Rc<Bitmap>>| b.clone().filter(|b| (b.width, b.height) == (w, h));
+                let (a, b) = (fits(&a), fits(&b));
+                let of = |b: &Option<Rc<Bitmap>>, i: usize| b.as_ref().map_or([0; 4], |b| b.pixels[i]);
+                let mix = |i: usize| {
+                    let (a, b) = (of(&a, i), of(&b, i));
+                    std::array::from_fn(|c| (a[c] as f32 * (1.0 - f.part) + b[c] as f32 * f.part).round() as u8)
+                };
+                let b = whole((0..(w * h) as usize).map(mix).collect());
+                self.painted.insert(key, (Some(b.clone()), self.times));
+                Some(b)
+            }
+            _ => None,
+        }
+    }
+
     fn scaled(&mut self, b: &Rc<Bitmap>, w: u32, h: u32) -> Rc<Bitmap> {
         if (w, h) == (b.width, b.height) {
             return b.clone();
@@ -226,6 +290,9 @@ pub struct Scene<'a> {
     pub highlights: HashMap<NodeId, Vec<Highlighted>>,
     /// Elements that a view transition shows elsewhere.
     pub hidden: HashSet<NodeId>,
+    /// Elements that must not change their look now, with the name of the
+    /// picture to show instead.
+    pub held: HashMap<NodeId, String>,
     /// The elements that were painted in one go, if someone wants to know.
     pub order: Option<RefCell<Vec<NodeId>>>,
 }
@@ -379,6 +446,8 @@ struct Boxes {
     content: Rect,
     /// Lengths of an inline element on the lines before and after.
     beside: [f32; 4],
+    /// The width of the border there, if it is divided among columns.
+    lost: [f32; 4],
     /// What there is to scroll to, where it is now.
     scrolled: Option<Rect>,
     /// Set for the root element, whose background covers everything.
@@ -398,8 +467,11 @@ impl Boxes {
             let [a, b] = f.style.text.writing_mode.line_sides();
             (around[a], around[b]) = (beside[0], beside[1]);
         }
+        if let Some(b) = &f.beyond {
+            around = b.sizes;
+        }
         let content = padding.inset(p[TOP], p[RIGHT], p[BOTTOM], p[LEFT]);
-        Boxes { border: border_box(f, x, y), padding, content, beside: around, scrolled: None, canvas: None }
+        Boxes { border: border_box(f, x, y), padding, content, beside: around, lost: f.beyond.as_ref().map_or([0.0; 4], |b| b.border), scrolled: None, canvas: None }
     }
 
     /// The box through the middle of the border.
@@ -413,7 +485,7 @@ impl Boxes {
             return (c, *corners);
         }
         match area {
-            BoxArea::Border | BoxArea::Text | BoxArea::Stroke | BoxArea::View | BoxArea::None => (self.border, *corners),
+            BoxArea::Border | BoxArea::Text | BoxArea::Edge | BoxArea::EdgeText | BoxArea::Stroke | BoxArea::View | BoxArea::None => (self.border, *corners),
             BoxArea::Padding => (self.padding, inner_radii(*corners, s)),
             BoxArea::Content | BoxArea::Fill => {
                 let (b, c) = (&self.border, &self.content);
@@ -639,6 +711,11 @@ fn paint_foreign(
         Target::Probe(_, _, h) => h.all,
         Target::Canvas(_) => Vec::new(),
     }
+}
+
+/// Whether a box shows the view transition of the element that it is in.
+fn is_apart(f: &Fragment) -> bool {
+    !f.style.raw.is_empty() && f.style.raw(rustium_css::effects::APART).is_some()
 }
 
 fn is_layer(s: &ComputedStyle) -> bool {
@@ -931,7 +1008,7 @@ pub fn content_area(f: &Fragment) -> Rect {
                 *all = Rect { x0: all.x0.min(r.x0), y0: all.y0.min(r.y0), x1: all.x1.max(r.x1), y1: all.y1.max(r.y1) };
             }
         }
-        for c in f.children.iter().filter(|c| !c.fixed) {
+        for c in f.children.iter().filter(|c| !c.fixed && !is_apart(c)) {
             // Sticky boxes count where they would be otherwise.
             let (cx, cy) = (x + c.x - c.stuck.0, y + c.y - c.stuck.1);
             let mut r = Rect::new(cx, cy, c.w, c.h);
@@ -939,7 +1016,7 @@ pub fn content_area(f: &Fragment) -> Rect {
             let mut own = None;
             if is_box && (around.is_some() || c.style.is_transformed()) {
                 let around = around.copied().unwrap_or(Space::IDENTITY);
-                let space = if c.style.is_transformed() { around.then(transform_space(&c.style, r)) } else { around };
+                let space = if c.style.is_transformed() { around.then(box_space(c, r)) } else { around };
                 own = Some(space_below(&c.style, &r, space));
                 r = space.projection().bounds(&r);
             } else if let Some(s) = around {
@@ -1276,6 +1353,15 @@ impl<'a> Painter<'a> {
     /// Paints a box with the effects that apply to it as a whole.
     fn paint_group(&mut self, f: &'a Fragment, x: f32, y: f32, cx: &Context, own_layers: bool) {
         let s = &f.style;
+        if let Some(n) = f.node.filter(|_| !self.scene.doc.scopes.is_empty()) {
+            // Only what is over it is left when that shows the element too.
+            if self.scene.hidden.contains(&n) {
+                return self.paint_over(f, x, y, cx);
+            }
+            if let Some(key) = self.scene.held.get(&n) {
+                return self.paint_held(f, key, x, y, cx);
+            }
+        }
         let masked = s.mask.has_image();
         let isolated = (is_stacking_context(s) || self.is_foreign(f))
             && (self.blends && effects::blends_within(f, self.scene)
@@ -1403,7 +1489,7 @@ impl<'a> Painter<'a> {
         let count = s.mask.image.len();
         for i in (0..count).rev() {
             let mut layer = Canvas::layer(area);
-            match &s.mask.image[i] {
+            match s.mask.image[i].shown() {
                 Image::Url(u) if u.contains('#') && !self.res.images.contains_key(&**u) => {
                     let id = u;
                     if let Some(l) = self.outside(area, |o| o.mask(id, &boxes.border, &cx.m, area)) {
@@ -1435,7 +1521,36 @@ impl<'a> Painter<'a> {
                 self.paint_box(f, x, y, cx);
                 self.paint_replaced(f, x, y, cx);
                 self.paint_contents(f, x, y, cx, own_layers);
+                if !self.scene.doc.scopes.is_empty() {
+                    self.paint_over(f, x, y, cx);
+                }
             }
+        }
+    }
+
+    /// Paints the view transition of an element, which is neither cut off nor
+    /// scrolled with its contents.
+    fn paint_over(&mut self, f: &'a Fragment, x: f32, y: f32, cx: &Context) {
+        for o in f.children.iter().filter(|c| is_apart(c) && !c.node.is_some_and(|n| self.scene.hidden.contains(&n))) {
+            let mut cx = cx.clone();
+            cx.plane = None;
+            cx.lens = None;
+            self.paint_unit(o, x + o.x, y + o.y, &cx, true);
+        }
+    }
+
+    /// Shows an element as it was before a change that is still under way.
+    fn paint_held(&mut self, f: &Fragment, key: &str, x: f32, y: f32, cx: &Context) {
+        if let Target::Probe(..) = &self.target {
+            return self.probe_box(f, &border_box(f, x, y), cx);
+        }
+        let (Some(b), Some(r)) = (self.res.images.get(key).cloned(), self.res.shots.get(key).copied()) else { return };
+        let dest = Rect { x0: x + r.x0, y0: y + r.y0, x1: x + r.x1, y1: y + r.y1 };
+        let k = cx.m.then(Matrix::translate(dest.x0, dest.y0)).then(Matrix::scale(dest.w(), dest.h()));
+        let same = (dest.w() * cx.m.mean_scale() - b.width as f32).abs() < 0.01;
+        if let (Some(inverse), Target::Canvas(c)) = (k.invert(), &mut self.target) {
+            let p = ImagePaint { bitmap: b, inverse, repeat: (false, false), smooth: !same || !cx.m.is_axis_aligned() };
+            c.fill_rect(&snap(&dest, &cx.m), &cx.m, &p, &cx.clip);
         }
     }
 
@@ -1516,7 +1631,11 @@ impl<'a> Painter<'a> {
             if f.hidden || matches!(f.kind, FragmentKind::Text(_) | FragmentKind::Shape(_)) {
                 continue;
             }
-            if !self.scene.hidden.is_empty() && f.node.is_some_and(|n| self.scene.hidden.contains(&n)) {
+            if !self.scene.hidden.is_empty() && f.node.is_some_and(|n| self.scene.hidden.contains(&n)) && !f.children.iter().any(is_apart) {
+                continue;
+            }
+            // This is painted together with the element around it.
+            if is_apart(f) {
                 continue;
             }
             let (mut fx, mut fy) = (x + f.x, y + f.y);
@@ -1682,10 +1801,18 @@ impl<'a> Painter<'a> {
             return;
         }
         let corners = radii(s, &r);
+        // Shadows are those of the whole box, and not at the edges where it was cut.
+        let (mut whole, mut cut, mut round) = (r, cx.clone(), corners);
+        if let Some(b) = f.beyond.as_ref().filter(|_| !s.box_shadow.is_empty()) {
+            whole = r.inset(-b.sizes[TOP], -b.sizes[RIGHT], -b.sizes[BOTTOM], -b.sizes[LEFT]);
+            let far = b.sizes.map(|v| if v > 0.0 { 0.0 } else { -reach - 1.0 });
+            cut.clip = cx.clip.intersect(&r.inset(far[TOP], far[RIGHT], far[BOTTOM], far[LEFT]), &[(0.0, 0.0); 4], &cx.m);
+            round = radii(s, &whole);
+        }
         for b in s.box_shadow.iter().rev().filter(|b| !b.inset) {
             match &rim {
                 Some(rim) => self.paint_rim_shadow(b, s, rim, cx),
-                None => self.paint_shadow(b, s, &r, &corners, cx),
+                None => self.paint_shadow(b, s, &whole, &round, &cut),
             }
         }
         let native = self.paint_control(f, &r, cx);
@@ -1703,7 +1830,14 @@ impl<'a> Painter<'a> {
         for b in s.box_shadow.iter().rev().filter(|b| b.inset) {
             match &rim {
                 Some(rim) => self.paint_rim_shadow(b, s, rim, cx),
-                None => self.paint_inset_shadow(b, s, &padding_box(f, x, y), &inner_radii(corners, s), cx),
+                None => {
+                    let mut area = padding_box(f, x, y);
+                    if let Some(b) = &f.beyond {
+                        let v = [0, 1, 2, 3].map(|i| b.border[i] - b.sizes[i]);
+                        area = area.inset(v[TOP], v[RIGHT], v[BOTTOM], v[LEFT]);
+                    }
+                    self.paint_inset_shadow(b, s, &area, &inner_radii(corners, s), &cut)
+                }
             }
         }
         if let Some(rim) = &rim {
@@ -1782,23 +1916,63 @@ impl<'a> Painter<'a> {
             own.scrolled = Some(Rect { x0: x + all.x0, y0: y + all.y0, x1: x + all.x1, y1: y + all.y1 });
             boxes = &own;
         }
-        let clip_text = s.background.clip.contains(&BoxArea::Text);
-        if clip_text && self.drawing() {
-            // Draw the whole background, then keep what the text covers.
-            let Some(mut layer) = self.layer(cx) else { return };
-            let mut sub = self.nested(&mut layer);
-            sub.paint_fill(s, &s.background, s.background_fill(), boxes, corners, cx);
-            let Some(mut text) = self.layer(cx) else { return };
-            let mut sub = self.nested(&mut text);
+        let l = &s.background;
+        let cut = |a: &BoxArea| matches!(a, BoxArea::Text | BoxArea::Edge | BoxArea::EdgeText);
+        // The canvas is covered whatever the box is clipped to.
+        if !self.drawing() || !l.clip.iter().any(cut) || boxes.canvas.is_some() && l.clip.iter().all(|a| *a == BoxArea::Edge) {
+            return self.paint_fill(s, l, s.background_fill(), boxes, corners, cx);
+        }
+        let shown = &l.clip[..l.clip.len().min(l.image.len().max(1))];
+        if shown.iter().all(|a| *a == shown[0]) {
+            return self.paint_cut(f, l, s.background_fill(), shown[0], boxes, corners, at, cx);
+        }
+        // Each layer has a shape of its own.
+        fn one<T: Clone>(l: &Rc<[T]>, i: usize) -> Rc<[T]> {
+            if l.is_empty() { l.clone() } else { Rc::from([l[i % l.len()].clone()]) }
+        }
+        let n = l.image.len().max(1);
+        for i in (0..n).rev() {
+            let single = FillLayers {
+                image: one(&l.image, i),
+                position: one(&l.position, i),
+                size: one(&l.size, i),
+                repeat: one(&l.repeat, i),
+                origin: one(&l.origin, i),
+                clip: one(&l.clip, i),
+                fixed: one(&l.fixed, i),
+            };
+            let color = if i + 1 == n { s.background_fill() } else { Color::TRANSPARENT };
+            self.paint_cut(f, &single, color, single.clip[0], boxes, corners, at, cx);
+        }
+    }
+
+    /// Paints a background as far as the text or the border of the box cover it, if it is clipped to them.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_cut(&mut self, f: &Fragment, l: &FillLayers, color: Color, clip: BoxArea, boxes: &Boxes, corners: &Corners, at: (f32, f32), cx: &Context) {
+        let s = &f.style;
+        if !matches!(clip, BoxArea::Text | BoxArea::Edge | BoxArea::EdgeText) {
+            return self.paint_fill(s, l, color, boxes, corners, cx);
+        }
+        let Some(mut layer) = self.layer(cx) else { return };
+        self.nested(&mut layer).paint_fill(s, l, color, boxes, corners, cx);
+        let Some(mut shape) = self.layer(cx) else { return };
+        if clip != BoxArea::Text {
+            let mut like = (**s).clone();
+            like.border_color = [Some(Color::BLACK); 4];
+            let w = without_cuts(f, [0, 1, 2, 3].map(|i| s.border(i)));
+            if w.iter().any(|&v| v > 0.0) {
+                self.nested(&mut shape).paint_sides(&like, w, None, &boxes.border, corners, cx);
+            }
+        }
+        if clip != BoxArea::Edge {
+            let mut sub = self.nested(&mut shape);
             sub.stencil = true;
             sub.paint_contents(f, at.0, at.1, cx, true);
-            layer.multiply_alpha(&text);
-            if let Target::Canvas(c) = &mut self.target {
-                c.draw_layer(&layer, 1.0);
-            }
-            return;
         }
-        self.paint_fill(s, &s.background, s.background_fill(), boxes, corners, cx);
+        layer.multiply_alpha(&shape);
+        if let Target::Canvas(c) = &mut self.target {
+            c.draw_layer(&layer, 1.0);
+        }
     }
 
     /// Paints a colour and the image layers above it.
@@ -1868,7 +2042,7 @@ impl<'a> Painter<'a> {
         corners: &Corners,
         cx: &Context,
     ) {
-        let image = &layers.image[i];
+        let (image, density) = (layers.image[i].shown(), layers.image[i].density());
         let bitmap = match image {
             Image::None => return,
             Image::Url(u) => match self.res.shown(u, is_plain(s)) {
@@ -1909,9 +2083,14 @@ impl<'a> Painter<'a> {
             BoxArea::Content | BoxArea::Fill => boxes.content,
             _ => boxes.border,
         };
-        let origin = origin.inset(-boxes.beside[TOP], -boxes.beside[RIGHT], -boxes.beside[BOTTOM], -boxes.beside[LEFT]);
-        let natural = bitmap.as_ref().map_or((None, None, None), |b| b.natural());
-        let natural = (natural.0.map(|w| w * s.zoom), natural.1.map(|h| h * s.zoom), natural.2);
+        let lost = if pick(&layers.origin, i).unwrap_or(usual_origin) == BoxArea::Border { [0.0; 4] } else { boxes.lost };
+        // What the window holds is the same for each part of a divided box.
+        let fixed = attachment == Some(Attachment::Fixed);
+        let around = [0, 1, 2, 3].map(|i| if fixed { 0.0 } else { lost[i] - boxes.beside[i] });
+        let origin = origin.inset(around[TOP], around[RIGHT], around[BOTTOM], around[LEFT]);
+        let natural = bitmap.as_ref().map_or_else(|| self.res.natural_of(image), |b| b.natural());
+        let k = s.zoom / density;
+        let natural = (natural.0.map(|w| w * k), natural.1.map(|h| h * k), natural.2);
         let size = layers.size.get(i % layers.size.len().max(1));
         let (mut w, mut h) = background_size(size, natural, &origin);
         if !(w > 0.0 && h > 0.0) {
@@ -2011,6 +2190,10 @@ impl<'a> Painter<'a> {
         self.res.dark = s.text.dark;
         let bitmap = match image {
             Image::Paint(p) if bitmap.is_none() => match self.res.painted(p, s, (tile.w(), tile.h()), cx.m.mean_scale()) {
+                Some(b) => Some(b),
+                None => return,
+            },
+            Image::Fade(_) => match self.res.drawn(image, s, (tile.w(), tile.h()), cx.m.mean_scale()) {
                 Some(b) => Some(b),
                 None => return,
             },
@@ -2192,9 +2375,16 @@ impl<'a> Painter<'a> {
             Some((Some(w), _, Some(r))) => (w, w / r),
             Some((_, Some(h), Some(r))) => (h * r, h),
             Some((_, _, Some(r))) => (area.w().min(area.h() * r), area.h().min(area.w() / r)),
-            None => (area.w(), area.h()),
+            None => match self.res.natural_of(&b.source) {
+                (Some(w), Some(h), _) => (w, h),
+                _ => (area.w(), area.h()),
+            },
         };
         let bitmap = match &b.source {
+            Image::Fade(_) => match self.res.drawn(&b.source, s, (iw, ih), cx.m.mean_scale()) {
+                Some(b) => Some(b),
+                None => return false,
+            },
             Image::Paint(p) => match self.res.painted(p, s, (iw, ih), cx.m.mean_scale()) {
                 Some(b) => Some(b),
                 None => return false,
@@ -3116,13 +3306,16 @@ fn turned(f: &Fragment, x: f32, y: f32, cx: &Context) -> (Context, Option<Projec
     if lens.is_none() && !moved {
         return (cx, None, false);
     }
+    let mut flat = false;
     let (base, mut space) = lens.map_or((cx.m, Space::IDENTITY), |l| (l.base, l.space));
     if moved {
-        space = space.then(transform_space(s, border_box(f, x, y)));
+        let own = box_space(f, border_box(f, x, y));
+        flat = own.det().abs() < 1e-12;
+        space = space.then(own);
     }
     cx.plane = Some(Rc::new(Lens { base, space, kept: true, owner: None }));
     let p = space.projection();
-    let mut hidden = p.det().abs() < 1e-9 || (s.hides_back() && space.shows_back());
+    let mut hidden = flat || p.det().abs() < 1e-9 || (s.hides_back() && space.shows_back());
     let affine = p.affine();
     cx.m = base;
     if let Some(a) = affine {

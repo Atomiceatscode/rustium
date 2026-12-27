@@ -450,7 +450,7 @@ fn is_kind(t: &[Token], k: Kind, least: f32) -> bool {
             return (old || !is_math) && c.color().is_some() && c.done();
         }
         Kind::Color => return c.color().is_some() && c.done(),
-        Kind::Image => return crate::properties::image(&mut c).is_some() && c.done(),
+        Kind::Image => return !matches!(t, [Token::Function(f), ..] if f.eq_ignore_ascii_case("cross-fade")) && crate::properties::image(&mut c).is_some() && c.done(),
         Kind::Url => {
             let quoted = |f: &str| f.eq_ignore_ascii_case("url") || f.eq_ignore_ascii_case("src");
             return matches!(t, [Token::Url(_)]) || matches!(t, [Token::Function(f), ..] if quoted(f));
@@ -609,6 +609,72 @@ fn tidy_font(name: &str, mut t: Vec<Token>) -> Option<Vec<Token>> {
     Some(t)
 }
 
+fn is_image_set(t: &Token) -> bool {
+    matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("image-set") || f.eq_ignore_ascii_case("-webkit-image-set"))
+}
+
+/// Sets of images have addresses, resolutions and types in this order.
+fn tidy_sets(t: &mut Vec<Token>) {
+    let mut i = 0;
+    while let Some(k) = t[i..].iter().position(is_image_set).map(|k| k + i) {
+        i = k + 1;
+        t[k] = Token::Function("image-set".into());
+        let end = block_end(t, k);
+        let mut new = Vec::new();
+        for (n, part) in crate::selector::split_commas(&t[i..end]).into_iter().enumerate() {
+            if n > 0 {
+                new.extend([Token::Comma, Token::Whitespace]);
+            }
+            let words = crate::cssom::words(trim(part));
+            let is_type = |w: &&[Token]| matches!(w.first(), Some(Token::Function(f)) if f.eq_ignore_ascii_case("type"));
+            for (n, w) in words.iter().enumerate().filter(|(_, w)| !is_type(w)) {
+                match w {
+                    [Token::String(u)] if n == 0 => new.push(Token::Url(u.clone())),
+                    [Token::Function(f), rest @ ..] if n > 0 && crate::math::is_math(f) && !rest.iter().any(|t| matches!(t, Token::Function(f) if f.starts_with("sibling")) || matches!(t, Token::Dimension(_, u) if &**u == "em")) => {
+                        match crate::math::specified(w).filter(|_| crate::math::gives(w, "x")) {
+                            Some(text) => new.extend(crate::tokenizer::tokenize(&text)),
+                            _ => new.extend_from_slice(w),
+                        }
+                    }
+                    _ => new.extend_from_slice(w),
+                }
+                new.push(Token::Whitespace);
+            }
+            if words.iter().skip(1).all(|w| is_type(&&**w)) {
+                new.extend([Token::Dimension(1.0, "x".into()), Token::Whitespace]);
+            }
+            match words.iter().find(|w| is_type(w)) {
+                Some(w) => new.extend_from_slice(w),
+                None => drop(new.pop()),
+            }
+        }
+        t.splice(i..end, new);
+    }
+}
+
+/// Colours of gradients with two positions stand for two stops.
+fn part_stops(t: &mut Vec<Token>) {
+    let mut i = 0;
+    while let Some(k) = t[i..].iter().position(|t| matches!(t, Token::Function(f) if f.ends_with("-gradient"))).map(|k| k + i) {
+        i = k + 1;
+        let end = block_end(t, k);
+        let mut new = Vec::new();
+        for (n, part) in crate::selector::split_commas(&t[i..end]).into_iter().enumerate() {
+            if n > 0 {
+                new.extend([Token::Comma, Token::Whitespace]);
+            }
+            let part = trim(part);
+            match crate::cssom::words(part)[..] {
+                [c, a, b] if crate::cssom::is_color(c) && !a.iter().chain(b).any(|t| matches!(t, Token::Ident(_))) => {
+                    new.extend([c, &[Token::Whitespace], a, &[Token::Comma, Token::Whitespace], c, &[Token::Whitespace], b].concat());
+                }
+                _ => new.extend_from_slice(part),
+            }
+        }
+        t.splice(i..end, new);
+    }
+}
+
 /// What the notation cannot say.
 fn tidy(name: &str, mut t: Vec<Token>) -> Vec<Token> {
     if let ("rotate", [Token::Number(x), _, Token::Number(y), _, Token::Number(z), _, angle]) = (name, &t[..]) {
@@ -624,6 +690,12 @@ fn tidy(name: &str, mut t: Vec<Token>) -> Vec<Token> {
         };
         t = word.map_or(Vec::new(), |w| vec![Token::Ident(w.into()), Token::Whitespace]);
         t.push(angle);
+    }
+    if t.iter().any(|t| matches!(t, Token::Function(f) if f.ends_with("-gradient"))) {
+        part_stops(&mut t);
+    }
+    if t.iter().any(is_image_set) {
+        tidy_sets(&mut t);
     }
     if matches!(name, "clip-path" | "shape-outside" | "offset-path" | "border-shape") {
         // Vertical radii that are the horizontal ones again go without saying.

@@ -567,11 +567,30 @@ impl Layouter<'_> {
         }
         // A taller table spreads the difference over its rows.
         let v_gaps = if g.rows.is_empty() { 0.0 } else { sp.y * (g.rows.len() + 1) as f32 };
-        let natural: f32 = heights.iter().sum::<f32>() + v_gaps;
+        let mut natural: f32 = heights.iter().sum::<f32>() + v_gaps;
+        // Parts of the height of the table, as far as there is room for them.
+        let part = |s: &ComputedStyle| match &s.height {
+            Size::Lp(l) if l.has_pct() => Some(l.resolve(1.0)),
+            _ => None,
+        };
+        let mut parts: Vec<Option<f32>> = g.rows.iter().map(|&r| part(self.style(r))).collect();
+        for c in g.cells.iter().filter(|c| c.rows == 1) {
+            if let Some(p) = part(self.style(c.id)) {
+                parts[c.row] = Some(parts[c.row].map_or(p, |q| q.max(p)));
+            }
+        }
+        if let Some(target) = h.map(|h| h - e.bp_v()) {
+            for (r, p) in parts.iter().enumerate() {
+                let Some(p) = p else { continue };
+                let more = (unit(p * (target - 2.0 * sp.y)) - heights[r]).min(target - natural).max(0.0);
+                heights[r] += more;
+                natural += more;
+            }
+        }
         if let Some(target) = h.map(|h| h - e.bp_v()).filter(|&t| t > natural) {
             // Rows without a height of their own take it first.
             let has_height = |s: &ComputedStyle| definite(&s.height, None).is_some();
-            let mut grows: Vec<bool> = g.rows.iter().map(|&r| !has_height(self.style(r))).collect();
+            let mut grows: Vec<bool> = g.rows.iter().zip(&parts).map(|(&r, p)| p.is_none() && !has_height(self.style(r))).collect();
             for c in g.cells.iter().filter(|c| c.rows == 1 && has_height(self.style(c.id))) {
                 grows[c.row] = false;
             }

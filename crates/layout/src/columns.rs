@@ -103,7 +103,7 @@ pub(crate) fn divisible(f: &Fragment) -> bool {
         && !s.display.is_inline_level()
         && !s.is_scroll_container()
         && !s.containment().height
-        && style_wants(s).is_none()
+        && (f.nested.is_some() || style_wants(s).is_none())
 }
 
 pub(crate) fn in_flow(f: &Fragment) -> bool {
@@ -150,20 +150,27 @@ pub(crate) fn least_lines(s: &ComputedStyle) -> (usize, usize) {
 
 /// The least column height with which content that has parts beside each other
 /// fits into `n` columns.
-fn balance_parallel(kids: &[Fragment], bottom: f32, n: usize) -> f32 {
-    let measure = |h: f32| {
+///
+/// Other columns come before those, whose heights are given, and there is
+/// only so much room.
+fn balance_parallel(kids: &[Fragment], bottom: f32, n: usize, before: &[f32], room: f32) -> f32 {
+    let mut heights = before.to_vec();
+    heights.push(0.0);
+    let mut measure = |h: f32| {
+        *heights.last_mut().unwrap() = h;
         let mut kids = kids.to_vec();
-        let mut p = Pager::new(h);
-        let len = p.run(&mut kids, bottom);
+        let mut p = Pager::new(&heights);
+        let len = p.run(&mut kids, bottom).max(p.deep);
         (p.columns(len).len(), p.over.get())
     };
     // What sticks out counts, too.
-    let mut flat = Pager::new(1e7);
+    let mut flat = Pager::new(&[1e7]);
     flat.flat = true;
-    let bottom = flat.run(&mut kids.to_vec(), bottom).min(1e6).max(bottom);
-    let (mut lo, mut hi) = (bottom / n as f32, bottom.max(1.0));
-    let n = n.max(measure(hi).0);
-    let good = |h: f32| {
+    let bottom = flat.run(&mut kids.to_vec(), bottom).max(flat.deep).min(1e6).max(bottom);
+    let lo = if before.is_empty() { bottom / n as f32 } else { 0.0 };
+    let (mut lo, mut hi) = (lo, bottom.max(1.0).min(room));
+    let n = (before.len() + n).max(measure(hi).0);
+    let mut good = |h: f32| {
         let (k, over) = measure(h);
         k <= n && !over
     };
@@ -244,7 +251,7 @@ impl Cuts {
                 let forced = a.0 || b.0;
                 self.list.push(Cut { end, next: at.max(end), to: end, avoid: !forced && (avoid || a.1 || b.1), forced });
             }
-            if divisible(f) {
+            if divisible(f) && f.nested.is_none() {
                 self.inside(f, at, avoid);
             }
             last = Some(f);
@@ -278,12 +285,12 @@ struct Division {
     clean: bool,
 }
 
-/// Fills columns of a height one after the other.
-fn divide(cuts: &[Cut], bottom: f32, height: f32) -> Division {
+/// Fills columns one after the other. The last height is that of all others.
+fn divide(cuts: &[Cut], bottom: f32, heights: &[f32]) -> Division {
     let mut out = Division { columns: Vec::new(), clean: true };
     let (mut start, mut from) = (0.0f32, 0);
     while out.columns.len() < MOST {
-        let limit = start + height;
+        let limit = start + heights.get(out.columns.len()).or(heights.last()).map_or(1.0, |h| *h);
         let (mut good, mut poor, mut beyond) = (None, None, None);
         let mut forced = None;
         for (i, c) in cuts.iter().enumerate().skip(from) {
@@ -329,14 +336,24 @@ fn divide(cuts: &[Cut], bottom: f32, height: f32) -> Division {
     out
 }
 
-/// The least height with which the content fits into `n` columns.
-fn balance(cuts: &[Cut], bottom: f32, n: usize) -> f32 {
-    let n = n.max(cuts.iter().filter(|c| c.forced).count() + 1);
-    let good = |h: f32| {
-        let d = divide(cuts, bottom, h);
+/// The least height with which the content fits into `n` columns after others.
+fn balance(cuts: &[Cut], bottom: f32, n: usize, before: &[f32], room: f32) -> f32 {
+    let mut heights = before.to_vec();
+    heights.push(0.0);
+    let forced = cuts.iter().filter(|c| c.forced).count() + 1;
+    let mut n = (before.len() + n).max(forced);
+    let mut run = |h: f32| {
+        *heights.last_mut().unwrap() = h;
+        divide(cuts, bottom, &heights)
+    };
+    let (mut lo, mut hi) = (if before.is_empty() { bottom / n as f32 } else { 0.0 }, bottom.min(room));
+    if hi < bottom {
+        n = n.max(run(hi).columns.len());
+    }
+    let mut good = |h: f32| {
+        let d = run(h);
         d.clean && d.columns.len() <= n
     };
-    let (mut lo, mut hi) = (bottom / n as f32, bottom);
     if good(lo) {
         return lo;
     }
@@ -352,7 +369,7 @@ fn balance(cuts: &[Cut], bottom: f32, n: usize) -> f32 {
         }
     }
     // As tall as the tallest column, rather than where the search ended.
-    divide(cuts, bottom, hi).columns.iter().map(|c| c.1 - c.0).fold(0.0, f32::max)
+    run(hi).columns.iter().skip(before.len()).map(|c| c.1 - c.0).fold(0.0, f32::max)
 }
 
 /// One column, or one box that spans all columns.
@@ -384,7 +401,7 @@ impl Divider<'_> {
         let dy = shift_of(&f);
         let y = y - dy;
         let first = self.at(y);
-        if !divisible(&f) {
+        if !divisible(&f) || f.nested.as_ref().is_some_and(|n| !n.done) {
             // Glyphs may be taller than their line, and so than the column.
             let text = matches!(f.kind, FragmentKind::Text(_)) || f.style.display == Display::Inline;
             let k = if !text && f.h > self.columns[first].height { first } else { self.at(y + f.h / 2.0) };
@@ -414,7 +431,7 @@ impl Divider<'_> {
             let top = if k < first { end - start } else if k > first { around.0 } else { y - start };
             let low_edge = if k < last { height.max(end - start) - around.1 } else if k > last { 0.0 } else { bottom - start };
             let mut p = f.clone();
-            p.lines = None;
+            (p.lines, p.nested) = (None, None);
             p.y = top;
             p.h = if k < first { 0.0 } else { (low_edge - top).max(0.0) };
             if low < high && !repeats {
@@ -441,6 +458,20 @@ impl Divider<'_> {
             }
             out.push((k, p));
         }
+        if low < high && !repeats && matters(&f.style) {
+            // Backgrounds and shadows are those of the whole box.
+            let all: f32 = out[at..].iter().map(|p| p.1.h - p.1.outside[TOP] - p.1.outside[BOTTOM]).sum();
+            let mut before = 0.0;
+            for (k, p) in &mut out[at..] {
+                let own = p.h - p.outside[TOP] - p.outside[BOTTOM];
+                let mut b = Beyond::default();
+                (b.sizes[TOP], b.sizes[BOTTOM]) = (before, all - before - own);
+                b.border[TOP] = if *k == opens { 0.0 } else { f.style.border(TOP) };
+                b.border[BOTTOM] = if *k == closes { 0.0 } else { f.style.border(BOTTOM) };
+                p.beyond = Some(Box::new(b));
+                before += own;
+            }
+        }
         for (k, mut c) in inner {
             let p = &mut out[at + k - low].1;
             c.y -= p.y;
@@ -450,6 +481,11 @@ impl Divider<'_> {
             p.1.y += dy;
         }
     }
+}
+
+/// Whether it can be seen how a box goes on elsewhere.
+fn matters(s: &ComputedStyle) -> bool {
+    s.background.has_image() || !s.box_shadow.is_empty() || s.raw("border-image-source").is_some()
 }
 
 /// Finds the boxes that span all columns, and where they were in the strip.
@@ -465,7 +501,8 @@ fn spanners(kids: &[Fragment], y: f32, out: &mut Vec<(f32, BoxId)>) {
 
 impl Layouter<'_> {
     /// Contents of a box with columns. Boxes that span all of them divide it
-    /// into parts.
+    /// into parts. In a box with columns around it the content is kept as it was
+    /// before, too, as it will be divided again there.
     pub(crate) fn column_contents(&mut self, id: BoxId, cw: f32, ch: Option<f32>, want: Wanted) -> Contents {
         let b = self.tree.get(id);
         let s = &b.style;
@@ -477,7 +514,7 @@ impl Layouter<'_> {
         let mut flow = Flow { floats: &mut floats, x: 0.0, y: 0.0 };
         let (mut strip, after) = self.flow_contents(id, width, ch, &mut flow, false);
         self.spans = false;
-        let mut bottom = strip.height.max(floats.bottom()).max(0.0);
+        let bottom = strip.height.max(floats.bottom()).max(0.0);
         let after = (strip.height + after.value() - bottom).max(0.0);
 
         let mut cuts = Cuts::default();
@@ -491,7 +528,6 @@ impl Layouter<'_> {
             let e = self.edges(id, cw);
             Some((Self::to_border_box(s, max, e.box_v()) - e.bp_v()).max(0.0))
         });
-        let fill = limit.is_some() && word(s, "column-fill") == "auto";
         // Columns of a given height continue below when a row is full.
         let tall = length(s, "column-height").map(|h| h.max(1.0));
         let wraps = match word(s, "column-wrap") {
@@ -504,96 +540,316 @@ impl Layouter<'_> {
 
         let mut found = Vec::new();
         spanners(&strip.children, 0.0, &mut found);
-        let parallel = found.is_empty() && strip.lines.is_none();
+        let spans = found
+            .into_iter()
+            .map(|(at, c)| {
+                let e = self.edges(c, cw);
+                let mut f = self.layout(c, Constraint::new(cw, ch, Width::Fill));
+                f.x = self.block_x(c, cw, f.w, &e, b);
+                Span { at, f, top: e.margin[TOP], low: e.margin[BOTTOM] }
+            })
+            .collect();
+        (self.in_columns, self.spans) = was;
+        let mut pending = std::mem::take(&mut strip.pending);
+        let whole = Strip {
+            style: s.clone(),
+            kids: strip.children,
+            lines: strip.lines,
+            cuts,
+            spans,
+            bottom,
+            after,
+            baselines: (strip.first_baseline, strip.last_baseline),
+            n,
+            width,
+            gap,
+            row_gap,
+            limit,
+            auto: word(s, "column-fill") == "auto",
+            tall,
+            wraps,
+            basis: (cw, ch),
+            corner: (0.0, 0.0),
+            done: false,
+        };
+        let kept = (self.in_columns && !wraps).then(|| Box::new(whole.clone()));
+        let mut out = whole.arrange(&mut pending, None);
+        out.pending.extend(pending);
+        out.nested = kept;
+        out
+    }
+}
+
+/// A box that spans all columns.
+#[derive(Clone, Debug)]
+struct Span {
+    /// Where it is in the strip.
+    at: f32,
+    f: Fragment,
+    /// Its margins.
+    top: f32,
+    low: f32,
+}
+
+/// The content of a box with columns before it is divided.
+#[derive(Clone, Debug)]
+pub(crate) struct Strip {
+    style: Rc<ComputedStyle>,
+    pub kids: Vec<Fragment>,
+    pub lines: Option<Box<[f32]>>,
+    cuts: Vec<Cut>,
+    spans: Vec<Span>,
+    bottom: f32,
+    /// How much margin there is at the end.
+    after: f32,
+    baselines: (Option<f32>, Option<f32>),
+    n: usize,
+    width: f32,
+    gap: f32,
+    row_gap: f32,
+    limit: Option<f32>,
+    auto: bool,
+    tall: Option<f32>,
+    wraps: bool,
+    basis: (f32, Option<f32>),
+    /// Where the content starts in the border box.
+    pub corner: (f32, f32),
+    /// It has been divided for good.
+    pub done: bool,
+}
+
+/// Where the lowest positioned box ends.
+fn deepest(kids: &[Fragment], y: f32) -> f32 {
+    let mut low = f32::NEG_INFINITY;
+    for f in kids.iter().filter(|f| !f.fixed) {
+        if f.style.is_out_of_flow() {
+            low = low.max(y + f.y + f.h);
+        }
+        if divisible(f) {
+            low = low.max(deepest(&f.children, y + f.y));
+        }
+    }
+    low
+}
+
+impl Strip {
+    /// What is left of it once it has been divided.
+    pub fn finished(&self) -> Strip {
+        Strip { kids: Vec::new(), cuts: Vec::new(), spans: Vec::new(), done: true, ..self.clone() }
+    }
+
+    /// Divides the content among columns, and those among the columns around, if
+    /// there are any: what is at a place in their strip.
+    pub fn arrange(mut self, pending: &mut Vec<Pending>, mut outer: Option<(&mut Pager, f32)>) -> Contents {
+        let s = self.style.clone();
+        let (n, width, gap, row_gap, (cw, ch)) = (self.n, self.width, self.gap, self.row_gap, self.basis);
+        let parallel = self.spans.is_empty() && self.lines.is_none();
+        let mut bottom = self.bottom;
+        let mut deep = if parallel { 0.0 } else { deepest(&self.kids, 0.0) };
         let mut out = Contents::default();
         let mut columns: Vec<Column> = Vec::new();
         let (mut y, mut margin, mut from) = (0.0f32, 0.0f32, 0.0f32);
-        for i in 0..=found.len() {
-            let to = found.get(i).map_or(bottom, |f| f.0);
-            let after = if i == found.len() { after } else { 0.0 };
-            if to > from + EPS || i == 0 || after > 0.0 {
+        let mut spans = std::mem::take(&mut self.spans).into_iter();
+        for i in 0.. {
+            let next = spans.next();
+            let last = next.is_none();
+            let to = next.as_ref().map_or(bottom, |f| f.at);
+            let after = if last { self.after } else { 0.0 };
+            if to > from + EPS || i == 0 || after > 0.0 || last && deep > from + EPS {
                 y += std::mem::take(&mut margin);
-                let own: Vec<Cut> = cuts
+                let own: Vec<Cut> = self
+                    .cuts
                     .iter()
                     .filter(|c| c.end > from - EPS && c.end < to - EPS && c.next < to - EPS)
                     .map(|c| Cut { end: c.end - from, next: c.next - from, to: c.to.min(to) - from, ..*c })
                     .collect();
                 let mut len = to - from;
-                let balanced = |len: f32| if parallel { balance_parallel(&strip.children, len, n) } else { balance(&own, len, n) };
-                let room = limit.map(|l| (l - y).max(1.0));
-                let most = tall.into_iter().chain(room).min_by(f32::total_cmp);
-                let fill = fill && i == found.len();
-                let mut height = match most {
-                    Some(l) if fill || tall.is_some() && wraps && i == found.len() && len > l * n as f32 => l,
-                    Some(l) => balanced(len).min(l),
-                    None => balanced(len),
+                let balanced = |len: f32, before: &[f32], room: f32| {
+                    if parallel { balance_parallel(&self.kids, len, n, before, room) } else { balance(&own, len, n, before, room) }
                 };
+                let room = self.limit.map(|l| (l - y).max(1.0));
+                let most = self.tall.into_iter().chain(room).min_by(f32::total_cmp);
+                let fill = self.auto && last && (self.limit.is_some() || outer.is_some());
+                // Where the rows are that the columns around give, how tall,
+                // and whether that is the last one.
+                let mut rows: Vec<(f32, f32, bool)> = Vec::new();
+                if let Some((p, base)) = &outer {
+                    let mut at = *base + y;
+                    if p.limit(at) - at < 1.0 {
+                        at = p.next(at);
+                    }
+                    let mut left = len;
+                    loop {
+                        let whole = p.limit(at) - at;
+                        let own = self.limit.map_or(f32::INFINITY, |l| (l - (at - *base)).max(1.0));
+                        let end = own <= whole + EPS;
+                        rows.push((at - *base, whole.min(own).max(1.0), end));
+                        left -= whole.max(1.0) * n as f32;
+                        if end || left < 0.0 && rows.len() > 2 || rows.len() > MOST {
+                            break;
+                        }
+                        at = p.next(at);
+                    }
+                    y = rows[0].0;
+                }
+                let mut heights: Vec<f32> = Vec::new();
+                let mut height;
+                if outer.is_some() {
+                    for r in &rows {
+                        heights.extend(std::iter::repeat_n(r.1, if r.2 { 1 } else { n }));
+                    }
+                    let k = if parallel {
+                        let mut p = Pager::new(&heights);
+                        let end = p.run(&mut self.kids.clone(), len);
+                        let end = if fill { end } else { end.max(p.deep) };
+                        p.columns(end).len()
+                    } else {
+                        divide(&own, len, &heights).columns.len()
+                    };
+                    let r = ((k - 1) / n).min(rows.len() - 1);
+                    let after = heights.last().copied().unwrap_or(1.0);
+                    heights.truncate(r * n);
+                    height = if fill || len <= 0.0 && last { rows[r].1 } else { balanced(len, &heights, rows[r].1).min(rows[r].1) };
+                    heights.extend(std::iter::repeat_n(height.max(1.0), if rows[r].2 { 1 } else { n }));
+                    if !rows[r].2 {
+                        heights.push(after);
+                    }
+                } else {
+                    height = match most {
+                        Some(l) if fill || self.tall.is_some() && self.wraps && last && len > l * n as f32 => l,
+                        Some(l) => balanced(len, &[], f32::INFINITY).min(l),
+                        None => balanced(len, &[], f32::INFINITY),
+                    };
+                    heights.push(height);
+                }
                 let list = if parallel {
-                    let mut pager = Pager::new(height);
-                    let now = pager.run(&mut strip.children, len);
-                    for p in &mut strip.pending {
+                    let mut pager = Pager::new(&heights);
+                    let now = pager.run(&mut self.kids, len);
+                    for p in pending.iter_mut() {
                         p.y += pager.moved(p.y);
                     }
-                    (len, bottom) = (now, now);
+                    // Positioned boxes count when columns are balanced.
+                    let now = if fill { now } else { now.max(pager.deep) };
+                    (len, bottom, deep) = (now, now, pager.deep);
                     let starts = pager.columns(len);
                     (0..starts.len()).map(|i| (starts[i], starts.get(i + 1).copied().unwrap_or(len.max(starts[i])))).collect()
                 } else {
-                    divide(&own, len, height).columns
+                    divide(&own, len, &heights).columns
                 };
-                if tall.is_some() && len > 0.0 {
-                    height = tall.unwrap_or(height);
-                } else if !fill {
-                    // The margin after the last box takes room as far as
-                    // there is any.
-                    let last = list[list.len() - 1];
-                    height = height.max((last.1 - last.0 + after).min(most.unwrap_or(f32::INFINITY)));
-                }
-                let row = if wraps { n } else { usize::MAX };
-                let rows = list.len().div_ceil(row);
-                for r in 0..rows {
-                    let in_row = (list.len() - r * row).min(row);
-                    if in_row > 1 {
-                        self.column_rules(s, in_row, (width, gap), y + r as f32 * (height + row_gap), height, &mut out);
+                let end = list[list.len() - 1];
+                let row = if self.wraps { n } else { usize::MAX };
+                let count = list.len();
+                // Where a column is: which one it is in its row, how far down, and how tall.
+                let place = |k: usize, height: f32| -> (usize, f32, f32) {
+                    if rows.is_empty() {
+                        return (k % row, y + (k / row) as f32 * (height + row_gap), height);
+                    }
+                    let r = (k / n).min(if rows[rows.len() - 1].2 { rows.len() - 1 } else { usize::MAX });
+                    let tall = heights.get(k).or(heights.last()).copied().unwrap_or(height);
+                    match rows.get(r) {
+                        Some(&(y, ..)) => (k - r * n, y, tall),
+                        None => {
+                            let (p, base) = outer.as_ref().unwrap();
+                            let mut at = rows[rows.len() - 1].0 + base;
+                            for _ in rows.len()..=r {
+                                at = p.next(at);
+                            }
+                            (k - r * n, at - base, tall)
+                        }
+                    }
+                };
+                if rows.is_empty() {
+                    if self.tall.is_some() && len > 0.0 {
+                        height = self.tall.unwrap_or(height);
+                    } else if !fill {
+                        // The margin after the last box takes room as far as
+                        // there is any.
+                        height = height.max((end.1 - end.0 + after).min(most.unwrap_or(f32::INFINITY)));
                     }
                 }
+                let mut low = y;
+                let first = columns.len();
                 for (k, c) in list.iter().enumerate() {
-                    columns.push(Column {
-                        start: from + c.0,
-                        end: from + c.1,
-                        x: (k % row) as f32 * (width + gap),
-                        y: y + (k / row) as f32 * (height + row_gap),
-                        height,
-                    });
+                    let (i, y, height) = place(k, height);
+                    let x = i as f32 * (width + gap);
+                    columns.push(Column { start: from + c.0, end: from + c.1, x, y, height });
                 }
-                y += rows as f32 * height + (rows - 1) as f32 * row_gap;
+                if last {
+                    // Positioned boxes may go on after the content.
+                    let mut at = columns.len() - first;
+                    while columns.len() < MOST {
+                        let c = &columns[columns.len() - 1];
+                        let start = c.start + c.height.max(c.end - c.start).max(1.0);
+                        if start >= deep - EPS {
+                            break;
+                        }
+                        let (i, y, height) = place(at, height);
+                        columns.push(Column { start, end: start, x: i as f32 * (width + gap), y, height });
+                        at += 1;
+                    }
+                }
+                if rows.is_empty() {
+                    let all = columns.len() - first;
+                    for r in 0..all.div_ceil(row) {
+                        let in_row = (all - r * row).min(row);
+                        if in_row > 1 {
+                            column_rules(&s, in_row, (width, gap), y + r as f32 * (height + row_gap), height, &mut out);
+                        }
+                    }
+                    let rows = count.div_ceil(row);
+                    y += rows as f32 * height + (rows - 1) as f32 * row_gap;
+                } else {
+                    let mine = &columns[first..first + count];
+                    let start = mine[count - 1].y;
+                    // As tall as the content, unless it was balanced.
+                    let used = mine.iter().filter(|c| c.y == start).map(|c| c.end - c.start).fold(0.0, f32::max);
+                    let used = used.max(end.1 - end.0 + after).min(mine[count - 1].height);
+                    let mut at = 0;
+                    let mine = &columns[first..];
+                    while at < mine.len() {
+                        let same = mine[at..].iter().take_while(|c| c.y == mine[at].y).count();
+                        if same > 1 {
+                            let tall = if mine[at].y == start { used } else { mine[at].height };
+                            column_rules(&s, same, (width, gap), mine[at].y, tall, &mut out);
+                        }
+                        at += same;
+                    }
+                    low = low.max(start + if len <= 0.0 { after.min(used) } else { used });
+                    if let Some((p, base)) = &mut outer {
+                        if start > rows[0].0 + EPS {
+                            p.uses(*base + start);
+                        }
+                    }
+                    y = low;
+                }
                 from = if parallel { bottom } else { to };
             }
-            let Some(&(_, c)) = found.get(i) else { break };
-            let e = self.edges(c, cw);
-            let mut f = self.layout(c, Constraint::new(cw, ch, Width::Fill));
-            f.x = self.block_x(c, cw, f.w, &e, b);
-            f.y = y + margin.max(e.margin[TOP]);
+            let Some(Span { mut f, top, low, .. }) = next else { break };
+            f.y = y + margin.max(top);
+            if let Some((p, base)) = &mut outer {
+                let at = *base + f.y;
+                f.y = p.settle(&mut f, at) - *base;
+            }
             y = f.y + f.h;
-            margin = e.margin[BOTTOM];
+            margin = low;
             out.push(f, cw, ch);
         }
-        (self.in_columns, self.spans) = was;
         out.height = (y + margin).max(0.0);
 
         out.columns = columns.iter().map(|c| [c.x, c.y, width, c.height]).collect();
         let d = Divider { columns: &columns };
-        let base = strip.first_baseline.map(|b| (d.at(b), b)).map(|(k, b)| b - columns[k].start + columns[k].y);
+        let base = self.baselines.0.map(|b| (d.at(b), b)).map(|(k, b)| b - columns[k].start + columns[k].y);
         out.first_baseline = match (out.first_baseline, base) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        if let Some(b) = strip.last_baseline {
+        if let Some(b) = self.baselines.1 {
             let c = &columns[d.at(b)];
             let b = b - c.start + c.y;
             out.last_baseline = Some(out.last_baseline.map_or(b, |a| a.max(b)));
         }
         let mut pieces = Vec::new();
-        for f in strip.children {
+        for f in self.kids {
             if f.spanner.is_none() {
                 let at = f.y;
                 d.place(f, at, (0.0, 0.0), &mut pieces);
@@ -604,35 +860,35 @@ impl Layouter<'_> {
             f.y += columns[k].y;
             out.children.push(f);
         }
-        for p in strip.pending {
+        for p in pending {
             let c = &columns[d.at(p.y)];
-            out.pending.push(Pending { x: p.x + c.x, y: p.y - c.start + c.y, ..p });
+            (p.x, p.y) = (p.x + c.x, p.y - c.start + c.y);
         }
         out
     }
+}
 
-    /// Adds the lines between columns.
-    fn column_rules(&mut self, s: &ComputedStyle, n: usize, (width, gap): (f32, f32), y: f32, h: f32, out: &mut Contents) {
-        let style = match BorderStyle::from_keyword(word(s, "column-rule-style")) {
-            Some(b) if !matches!(b, BorderStyle::None | BorderStyle::Hidden) => b,
-            _ => return,
-        };
-        let w = length(s, "column-rule-width").unwrap_or(3.0);
-        if w <= 0.0 || h <= 0.0 {
-            return;
-        }
-        let color = s.raw("column-rule-color").and_then(|v| Cursor::new(v, Default::default()).color()).flatten();
-        let mut line = ComputedStyle::inherit_from(s);
-        (line.display, line.turn) = (Display::Block, s.turn);
-        line.border_style[LEFT] = style;
-        line.border_width[LEFT] = w;
-        line.border_color[LEFT] = Some(color.unwrap_or(s.text.color));
-        let line = Rc::new(line);
-        for k in 1..n {
-            let mut f = Fragment::new(line.clone(), None, w, h);
-            f.x = k as f32 * (width + gap) - (gap + w) / 2.0;
-            f.y = y;
-            out.children.push(f);
-        }
+/// Adds the lines between columns.
+fn column_rules(s: &ComputedStyle, n: usize, (width, gap): (f32, f32), y: f32, h: f32, out: &mut Contents) {
+    let style = match BorderStyle::from_keyword(word(s, "column-rule-style")) {
+        Some(b) if !matches!(b, BorderStyle::None | BorderStyle::Hidden) => b,
+        _ => return,
+    };
+    let w = length(s, "column-rule-width").unwrap_or(3.0);
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let color = s.raw("column-rule-color").and_then(|v| Cursor::new(v, Default::default()).color()).flatten();
+    let mut line = ComputedStyle::inherit_from(s);
+    (line.display, line.turn) = (Display::Block, s.turn);
+    line.border_style[LEFT] = style;
+    line.border_width[LEFT] = w;
+    line.border_color[LEFT] = Some(color.unwrap_or(s.text.color));
+    let line = Rc::new(line);
+    for k in 1..n {
+        let mut f = Fragment::new(line.clone(), None, w, h);
+        f.x = k as f32 * (width + gap) - (gap + w) / 2.0;
+        f.y = y;
+        out.children.push(f);
     }
 }

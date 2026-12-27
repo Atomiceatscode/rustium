@@ -26,6 +26,8 @@ struct Item {
     frozen: bool,
     /// Its margins, once those that are `auto` have a size.
     used: [f32; 4],
+    /// The size of its line.
+    line: f32,
 }
 
 /// The sides of the main and cross axes.
@@ -136,12 +138,13 @@ impl Layouter<'_> {
             cross_pos: 0.0,
             frozen: false,
             used: e.margin,
+            line: 0.0,
         };
         if ax.row {
             let avail = cw - e.margin_h();
             let basis = if s.flex_basis == Size::Auto { &s.width } else { &s.flex_basis };
             let mut auto = |this: &mut Self| {
-                let mut own = |this: &mut Self| this.own_intrinsic(id, &e).1;
+                let mut own = |this: &mut Self| this.content_widths(id, &e, avail).1;
                 if s.flex_basis == Size::Auto {
                     return own(this);
                 }
@@ -149,7 +152,7 @@ impl Layouter<'_> {
             };
             item.base = match self.width_of(id, basis, cw, avail, &e, &mut auto) {
                 Some(w) => w,
-                None => self.own_intrinsic(id, &e).1,
+                None => self.content_widths(id, &e, avail).1,
             };
             // The first draft lets everything shrink to nothing.
             let small = container.legacy_box && s.min_width == Size::Auto;
@@ -230,7 +233,8 @@ impl Layouter<'_> {
     fn stretches(&self, item: &Item, ax: Axes) -> bool {
         let s = self.style(item.id);
         let size = if ax.row { &s.height } else { &s.width };
-        fills(item.align)
+        *size == Size::Stretch
+            || fills(item.align)
             && *size == Size::Auto
             && !item.auto[ax.cross[0]]
             && !item.auto[ax.cross[1]]
@@ -403,10 +407,30 @@ impl Layouter<'_> {
                 pos += it.main + it.e.margin[after] + if it.auto[after] { share } else { 0.0 } + gap;
 
                 let (top, bottom) = (ax.cross[0], ax.cross[1]);
+                it.line = line_size;
+                let style = self.style(it.id);
+                let limits = if row { [&style.min_height, &style.max_height] } else { [&style.min_width, &style.max_width] };
+                let limited = limits.contains(&&Size::Stretch);
+                let mut around = it.e;
+                let mut high = ch;
+                if row && (limited || style.height == Size::Stretch) {
+                    around.shared += line_size - ch.unwrap_or(line_size);
+                    high = ch.or(Some(line_size));
+                }
+                if limited && wrap && !self.stretches(it, ax) {
+                    if row {
+                        let own = height_of(style, &style.height, ch, &it.e, None).unwrap_or(it.cross);
+                        it.cross = self.clamp_height(it.id, own, high, &around);
+                    } else if style.width != Size::Auto {
+                        let avail = line_size - it.margin(ax.cross);
+                        let own = self.resolve_width(it.id, &style.width, cw, avail, &it.e).unwrap_or(it.cross);
+                        it.cross = self.clamp_width(it.id, own, cw, avail, &it.e);
+                    }
+                }
                 if self.stretches(it, ax) {
                     let h = line_size - it.margin(ax.cross);
                     it.cross = if row {
-                        self.clamp_height(it.id, h, ch, &it.e)
+                        self.clamp_height(it.id, h, high, &around)
                     } else if wrap && self.tree.get(it.id).kind != BoxKind::Table {
                         self.clamp_width(it.id, h, cw, h, &it.e)
                     } else {
@@ -457,6 +481,11 @@ impl Layouter<'_> {
                     || height(if s.flex_basis == Size::Auto { &s.height } else { &s.flex_basis });
                 Constraint { height: Some(it.main), loose: ch.is_none() && !own, ..Constraint::new(cw, ch, Width::Exact(it.cross)) }
             };
+            let fills = |z: &Size| *z == Size::Stretch;
+            let style = self.style(it.id);
+            if let Some(h) = ch.filter(|_| row && wrap && (fills(&style.min_height) || fills(&style.max_height))) {
+                self.reach = Some((it.id, it.line - h));
+            }
             let mut f = self.layout(it.id, c);
             f.margin = it.used;
             let main = if along.is_flipped() { main_size - it.main_pos - it.main } else { it.main_pos };

@@ -2,7 +2,7 @@
 'use strict';
 // View transitions (https://drafts.csswg.org/css-view-transitions-2/). The
 // pictures and what shows them are made by `transition.rs`; this decides when.
-const { Object, Set, Array, Promise, String, TypeError, Symbol, Reflect, expose, error, need, secret, SECRET } = T;
+const { Object, Set, Map, Array, Promise, String, TypeError, Symbol, Reflect, expose, error, need, secret, SECRET } = T;
 const { document, setTimeout, clearTimeout, CSSRule } = global;
 
 const later = () => { let ok, no; const promise = new Promise((a, b) => { ok = a; no = b; }); return { promise, ok, no }; };
@@ -14,7 +14,7 @@ const of = (t) => { const s = about.get(t); if (!s) throw new TypeError('Illegal
 class ViewTransitionTypeSet {
   #s = new Set(); #t;
   constructor(key = 0, t, list) { secret(key); this.#t = t; for (const v of list) this.#s.add(`${v}`); }
-  #tell() { if (active?.object === this.#t) N.anim('moveTypes', null, [...this.#s]); }
+  #tell() { const s = about.get(this.#t); if (s && isOn(s)) N.anim('moveTypes', s.root, [...this.#s]); }
   get size() { return this.#s.size; }
   add(v) { this.#s.add(`${v}`); this.#tell(); return this; }
   delete(v) { const had = this.#s.delete(`${v}`); if (had) this.#tell(); return had; }
@@ -32,20 +32,21 @@ class ViewTransition {
   get ready() { return promiseOf(this, 'ready'); }
   get finished() { return promiseOf(this, 'finished'); }
   get types() { return of(this).types; }
-  get transitionRoot() { of(this); return document.documentElement; }
+  get transitionRoot() { return of(this).root ?? document.documentElement; }
   skipTransition() { const s = of(this); if (s.phase !== 'done') skip(s, error('AbortError', 'Transition was skipped')); }
   waitUntil(promise) {
     const s = of(this);
     need(arguments, 1, 'waitUntil', 'ViewTransition');
     s.waits++;
-    const over = () => { s.waits--; if (s === active) N.anim('moveOn'); };
+    const over = () => { s.waits--; if (isOn(s)) N.anim('moveOn', s.root); };
     Promise.resolve(promise).then(over, over);
   }
 }
 expose('ViewTransition', ViewTransition);
 
-/** The transition of the page, if there is one. */
-let active = null, queue = [];
+/** The transitions that go on, by their element. That of the page has none. */
+const all = new Map(), queue = [];
+const isOn = (s) => all.get(s.root) === s;
 
 /** Runs the callbacks of transitions that never got as far as that. */
 function flush() { for (const s of queue.splice(0)) update(s); }
@@ -70,7 +71,9 @@ function update(s) {
 }
 const PROBLEMS = {
   duplicate: 'Transition was aborted because of invalid state: more than one element has the same view-transition-name',
+  taken: 'Transition was aborted because of invalid state: an element takes part in another transition',
   size: 'Transition was aborted because the window has another size',
+  box: 'Transition was aborted because of invalid state: the element cannot have layout containment',
   gone: 'Transition was aborted because of invalid state: an element is no longer shown',
 };
 const problem = (w) => error('InvalidStateError', PROBLEMS[w] ?? w);
@@ -79,26 +82,26 @@ function skip(s, reason) {
   const before = !s.called;
   s.phase = 'done';
   if (!N.isActive()) { s.called = s.settled = true; s.update.ok(); } else if (before) { queue.push(s); setTimeout(flush, 0); }
-  if (active === s) { active = null; N.anim('moveEnd'); }
+  if (isOn(s)) { all.delete(s.root); N.anim('moveEnd', s.root); }
   s.ready.no(reason);
   if (s.settled) s.finished.ok();
 }
 function activate(s) {
   s.settled = true;
-  N.anim('moveRelease');
-  const wrong = N.anim('moveShow');
+  N.anim('moveRelease', s.root);
+  const wrong = N.anim('moveShow', s.root);
   if (wrong) { skip(s, problem(wrong)); return; }
   s.phase = 'animating';
   s.ready.ok();
 }
 /** At the end of a frame. */
-function step() {
-  const s = active;
-  if (!s) return;
+function step() { for (const s of [...all.values()]) stepOf(s); }
+function stepOf(s) {
+  if (!isOn(s)) return;
   if (s.phase === 'pending') {
     flush();
-    if (s !== active) return;
-    const wrong = N.anim('moveHold');
+    if (!isOn(s)) return;
+    const wrong = N.anim('moveHold', s.root);
     if (wrong) { skip(s, problem(wrong)); return; }
     s.phase = 'held';
     setTimeout(() => { if (s.phase !== 'done') { flush(); update(s); } }, 0);
@@ -106,28 +109,34 @@ function step() {
   }
   if (s.phase === 'arrived') { activate(s); return; }
   if (s.phase !== 'animating') return;
-  const wrong = N.anim('moveStep');
+  const wrong = N.anim('moveStep', s.root);
   if (typeof wrong === 'string') { skip(s, problem(wrong)); return; }
   if (wrong || s.waits > 0) return;
   s.phase = 'finishing';
   setTimeout(() => {
-    if (s !== active) return;
+    if (!isOn(s)) return;
     s.phase = 'done';
-    active = null;
-    N.anim('moveEnd');
+    all.delete(s.root);
+    N.anim('moveEnd', s.root);
     s.finished.ok();
   }, 0);
 }
-document.addEventListener('visibilitychange', () => { if (active && document.visibilityState === 'hidden') skip(active, error('InvalidStateError', 'Transition was aborted because of invalid state: the page is hidden')); });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') for (const s of [...all.values()]) skip(s, error('InvalidStateError', 'Transition was aborted because of invalid state: the page is hidden')); });
 
-function make(callback, types) {
+function make(callback, types, root = null) {
   const object = new ViewTransition(SECRET);
-  const s = { object, callback, phase: 'pending', called: false, settled: false, waits: 0, update: later(), ready: later(), finished: later() };
+  const s = { object, callback, root, phase: 'pending', called: false, settled: false, waits: 0, update: later(), ready: later(), finished: later() };
   s.types = new ViewTransitionTypeSet(SECRET, object, types);
   about.set(object, s);
   return s;
 }
-function start(d, what, options) {
+function begin(s, types) {
+  const before = all.get(s.root);
+  if (before) skip(before, error('AbortError', 'Transition was skipped'));
+  all.set(s.root, s);
+  N.anim('moveStart', s.root, types);
+}
+function start(d, root, what, options) {
   let callback = null, types = [];
   if (typeof options === 'function') callback = options;
   else if (options !== undefined && options !== null) {
@@ -142,27 +151,26 @@ function start(d, what, options) {
       callback = u;
     }
   }
-  const s = make(callback, types), { object } = s;
+  if (root === document.documentElement) root = null;
+  const s = make(callback, types, root), { object } = s;
   if (d !== document || document.visibilityState === 'hidden' || !document.documentElement) {
     skip(s, N.isActive() && d === document ? error('InvalidStateError', 'Transition was aborted because of invalid state') : error('AbortError', 'Transition was skipped because the document is not active'));
     return object;
   }
-  if (active) skip(active, error('AbortError', 'Transition was skipped'));
-  active = s;
-  N.anim('moveStart', null, types);
+  if (root && !N.anim('moveIn', root)) { skip(s, error('InvalidStateError', 'Transition was aborted because of invalid state: the element is not connected')); return object; }
+  begin(s, types);
   return object;
 }
 /** One that shows how another document comes, for the document that goes. */
 function leaving(types) {
-  if (active) skip(active, error('AbortError', 'Transition was skipped'));
-  const s = active = make(null, types);
-  N.anim('moveStart', null, types);
+  const s = make(null, types);
+  begin(s, types);
   s.called = true;
   // Nobody is left to complain to.
   s.ready.promise.catch(() => {});
   return { object: s.object, capture() {
-    if (s === active) N.anim('moveFrame');
-    if (s !== active) return null;
+    if (isOn(s)) N.anim('moveFrame');
+    if (!isOn(s)) return null;
     const wrong = N.anim('moveHold');
     if (wrong) { skip(s, problem(wrong)); return null; }
     s.phase = 'held';
@@ -172,11 +180,11 @@ function leaving(types) {
 }
 /** And for the one that comes. */
 function arriving(types) {
-  const s = active = make(null, types);
+  const s = make(null, types);
   s.phase = 'arrived';
   s.called = s.settled = true;
   s.update.ok();
-  N.anim('moveStart', null, types);
+  begin(s, types);
   return s.object;
 }
 
@@ -195,5 +203,5 @@ class CSSViewTransitionRule extends CSSRule {
 }
 expose('CSSViewTransitionRule', CSSViewTransitionRule);
 Object.defineProperty(CSSViewTransitionRule, 'length', { value: 0, configurable: true });
-return { start, step, leaving, arriving, CSSViewTransitionRule, get active() { return active?.object ?? null; } };
+return { start, step, leaving, arriving, CSSViewTransitionRule, activeOf: (root) => all.get(root)?.object ?? null };
 })

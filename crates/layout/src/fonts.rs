@@ -314,7 +314,10 @@ fn fallback_families(c: char, locale: Locale) -> &'static [&'static str] {
 }
 
 fn generic_families(name: &str, locale: Locale) -> Option<&'static [&'static str]> {
-    let name = name.to_ascii_lowercase();
+    let mut name = name.to_ascii_lowercase();
+    if name == rustium_css::fonts::STANDARD {
+        name = "serif".into();
+    }
     if let Some(l) = local_families(&name, locale) {
         return Some(l);
     }

@@ -42,7 +42,7 @@ pub fn clip_reference(s: &ComputedStyle) -> Option<&str> {
 
 /// The element that a mask refers to.
 pub fn mask_reference(s: &ComputedStyle) -> Option<&str> {
-    s.mask.image.iter().find_map(|i| match i {
+    s.mask.image.iter().find_map(|i| match i.shown() {
         Image::Url(u) => fragment(u),
         _ => None,
     })
@@ -303,9 +303,9 @@ impl Renderer<'_> {
             None => chain.iter().find_map(|c| transform_of(c.1.seen("patternTransform")?)).unwrap_or(Matrix::IDENTITY),
         };
         let place = m.then(to_user);
-        let k = place.mean_scale();
-        let size = |v: f32| (v * k).round().clamp(1.0, 2048.0);
-        let (pw, ph) = (size(tile.w()), size(tile.h()));
+        let [a, b, c, d, ..] = place.0;
+        let size = |v: f32, k: f32| (v * k).round().clamp(1.0, 2048.0);
+        let (pw, ph) = (size(tile.w(), a.hypot(b)), size(tile.h(), c.hypot(d)));
         let mut canvas = Canvas::new(pw as i32, ph as i32);
         let clip = Clip::new(canvas.bounds());
         let mut inner = Matrix::scale(pw / tile.w(), ph / tile.h());

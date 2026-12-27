@@ -490,7 +490,7 @@ register('refresh', (content) => {
   let to = m[2].replace(/^url[\t\n\f\r ]*=[\t\n\f\r ]*/i, '');
   if (to[0] === '"' || to[0] === "'") to = to.slice(1).split(to[0])[0];
   const p = to ? N.url(to, N.baseUrl()) : pageParts();
-  if (p && p[PROTOCOL] !== 'javascript:') setTimeout(() => { if (p[HREF] === N.pageUrl()) N.go(0); else N.navTo(p[HREF], 2); }, Math.min(m[1] * 1000, 2 ** 31 - 1));
+  if (p && p[PROTOCOL] !== 'javascript:') setTimeout(() => { if (p[HREF] === N.pageUrl() && p[HREF].includes('#')) N.go(0); else N.navTo(p[HREF], 2); }, Math.min(m[1] * 1000, 2 ** 31 - 1));
 });
 
 class Navigation extends EventTarget {

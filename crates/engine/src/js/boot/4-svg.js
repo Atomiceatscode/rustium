@@ -8,7 +8,7 @@ const attr = (e, n) => getAttribute.call(e, n),
   /** What an animation shows, or the attribute. */
   seen = (e, n) => N.shownAttribute(e, n) ?? attr(e, n),
   put = (e, n, v) => setAttribute.call(e, n, v);
-const num = (v, what = 'value') => { const n = Number(v); if (!isFinite(n)) throw new TypeError(`Failed to set the '${what}' property: The provided float value is non-finite.`); return Math.fround(n); };
+const num = (v, what = 'value') => { const n = Math.fround(Number(v)); if (!isFinite(n)) throw new TypeError(`Failed to set the '${what}' property: The provided float value is non-finite.`); return n; };
 const show = (n) => `${Math.abs(n) >= 1e21 ? n : parseFloat(n.toPrecision(6))}`;
 const NUMBER = '[+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?';
 const readOnly = () => { throw error('NoModificationAllowedError', 'The object is read-only.'); };
@@ -24,14 +24,16 @@ const plain = (name, members, statics) => {
 
 // Lengths and angles.
 const UNITS = ['', '', '%', 'em', 'ex', 'px', 'cm', 'mm', 'in', 'pt', 'pc'];
-const viewport = (e) => { const v = e && ownerSvg(e) || e; if (!v) return [0, 0]; const b = viewBox(v); return b ? [b[2], b[3]] : [v.clientWidth, v.clientHeight]; };
+const viewport = (e) => { const v = e && ownerSvg(e) || e; if (!v) return [0, 0]; const b = viewBox(v); if (b) return [b[2], b[3]];
+  const s = v.isConnected ? global.getComputedStyle(v) : null;
+  return ['width', 'height'].map((n) => { const k = s && /px$/.test(s[n]) ? parseFloat(s[n]) : NaN; if (k === k) return k; const [u, x] = parseLength(attr(v, n)) ?? [2, 0]; return u === 1 || u > 2 ? x * scaleOf(u, v) : v[n === 'width' ? 'clientWidth' : 'clientHeight']; }); };
 const scaleOf = (unit, e, axis) => {
   const [w, h] = unit === 2 ? viewport(e) : [];
   const size = () => e ? parseFloat(global.getComputedStyle(e).fontSize) || 16 : 16;
   switch (unit) {
     case 2: return (axis === 0 ? w : axis === 1 ? h : Math.sqrt((w * w + h * h) / 2)) / 100;
     case 3: return size(); case 4: return e ? N.pixels(e, '1ex') ?? size() / 2 : size() / 2;
-    default: if (typeof unit === 'string') return N.pixels(e, `1${unit}`) ?? 1; break;
+    default: if (unit instanceof Sum) return unit.pixels(e, axis); if (typeof unit === 'string') return N.pixels(e, `1${unit}`) ?? 1; break;
     case 6: return 96 / 2.54; case 7: return 96 / 25.4; case 8: return 96; case 9: return 96 / 72; case 10: return 16;
   }
   return 1;
@@ -39,8 +41,20 @@ const scaleOf = (unit, e, axis) => {
 /** Units that have no number of their own stand for themselves. */
 const LATER = new Set(['cap', 'ch', 'ic', 'lh', 'rem', 'rlh', 'rex', 'rcap', 'rch', 'ric', 'q', ...['', 's', 'l', 'd'].flatMap((k) => ['vw', 'vh', 'vi', 'vb', 'vmin', 'vmax'].map((u) => k + u))]);
 const unitName = (u) => UNITS[u] ?? u;
+/** A length made by a function; its number is one. */
+class Sum {
+  constructor(text) { this.text = text; this.later = /\bvar\(/i.test(text); }
+  pixels(e, axis) {
+    if (this.later) return 0;
+    const share = /%/.test(this.text) ? scaleOf(2, e, axis) : 0;
+    return N.pixels(e, share ? this.text.replace(new RegExp(`(${NUMBER})%`, 'g'), (_, n) => `${n * share}px`) : this.text) ?? 0;
+  }
+  show(e) { return this.later ? this.text : /%/.test(this.text) ? this.text.replace(/^\s*(?:min|max|clamp)\(.*\)\s*$/s, 'calc($&)') : `calc(${show(this.pixels(e))}px)`; }
+}
+const lengthText = ([u, n], e) => u instanceof Sum ? u.show(e) : show(n) + unitName(u);
 const parseLength = (text) => {
   const m = new RegExp(`^\\s*(${NUMBER})\\s*(%|[a-z]*)\\s*$`, 'i').exec(text ?? '');
+  if (!m && /^\s*(?:calc|min|max|clamp|var)\(.*\)\s*$/is.test(text ?? '')) return [new Sum(text.trim()), 1];
   const u = m && (m[2] === '' ? 1 : UNITS.indexOf(m[2].toLowerCase(), 2));
   if (u < 0 && LATER.has(m[2].toLowerCase())) return [m[2].toLowerCase(), Math.fround(parseFloat(m[1]))];
   return m && u > 0 ? [u, Math.fround(parseFloat(m[1]))] : null;
@@ -48,20 +62,20 @@ const parseLength = (text) => {
 // The state of a length: { get() => [unit, number], set([unit, number]), e, axis }.
 const own = (first) => { let v = first; return { get: () => v, set: (x) => { v = x; } }; };
 const SVGLength = plain('SVGLength', {
-  get unitType() { const [u] = of(this).get(); return typeof u === 'string' ? 0 : u; },
+  get unitType() { const [u] = of(this).get(); return typeof u === 'number' ? u : 0; },
   get value() { const s = of(this), [u, n] = s.get(); return Math.fround(n * scaleOf(u, s.e, s.axis)); },
-  set value(v) { const s = of(this), [u] = s.get(); v = num(v); const k = scaleOf(u, s.e, s.axis); s.set([u, Math.fround(v / (k || 1))]); },
-  get valueInSpecifiedUnits() { return of(this).get()[1]; },
-  set valueInSpecifiedUnits(v) { const s = of(this); s.set([s.get()[0], num(v)]); },
-  get valueAsString() { const [u, n] = of(this).get(); return show(n) + unitName(u); },
-  set valueAsString(v) { const s = of(this), p = parseLength(`${v}`); if (!p) throw error('SyntaxError', `The value provided ('${v}') is invalid.`); s.set(p); },
-  newValueSpecifiedUnits(u, v) { const s = of(this); u = Number(u); if (!(u >= 1 && u <= 10)) throw error('NotSupportedError', 'Cannot set value with unknown or invalid units.'); s.set([u, num(v)]); },
-  convertToSpecifiedUnits(u) { const s = of(this); u = Number(u); if (!(u >= 1 && u <= 10)) throw error('NotSupportedError', 'Cannot convert to unknown or invalid units.'); s.set([u, Math.fround(this.value / (scaleOf(u, s.e, s.axis) || 1))]); },
+  set value(v) { const s = of(this), [u] = s.get(); v = num(v); if (u instanceof Sum) return void s.set([u.later ? 1 : 5, v]); const k = scaleOf(u, s.e, s.axis); s.set([u, Math.fround(v / (k || 1))]); },
+  get valueInSpecifiedUnits() { const [u, n] = of(this).get(); return u instanceof Sum ? 0 : n; },
+  set valueInSpecifiedUnits(v) { const s = of(this), [u] = s.get(); s.set([u instanceof Sum ? 5 : u, num(v)]); },
+  get valueAsString() { const s = of(this); return lengthText(s.get(), s.e); },
+  set valueAsString(v) { const s = of(this), p = parseLength(`${v}`); if (!p || p[0].later && !s.e) throw error('SyntaxError', `The value provided ('${v}') is invalid.`); s.set(p); },
+  newValueSpecifiedUnits(u, v) { const s = of(this); need(arguments, 2, 'newValueSpecifiedUnits', 'SVGLength'); u = Number(u); if (!(u >= 1 && u <= 10)) throw error('NotSupportedError', 'Cannot set value with unknown or invalid units.'); s.set([u, num(v)]); },
+  convertToSpecifiedUnits(u) { const s = of(this); need(arguments, 1, 'convertToSpecifiedUnits', 'SVGLength'); u = Number(u); if (!(u >= 1 && u <= 10)) throw error('NotSupportedError', 'Cannot convert to unknown or invalid units.'); s.set([u, Math.fround(this.value / (scaleOf(u, s.e, s.axis) || 1))]); },
 }, { SVG_LENGTHTYPE_UNKNOWN: 0, SVG_LENGTHTYPE_NUMBER: 1, SVG_LENGTHTYPE_PERCENTAGE: 2, SVG_LENGTHTYPE_EMS: 3, SVG_LENGTHTYPE_EXS: 4, SVG_LENGTHTYPE_PX: 5, SVG_LENGTHTYPE_CM: 6, SVG_LENGTHTYPE_MM: 7, SVG_LENGTHTYPE_IN: 8, SVG_LENGTHTYPE_PT: 9, SVG_LENGTHTYPE_PC: 10 });
 const ANGLES = ['', '', 'deg', 'rad', 'grad'], DEGREES = [1, 1, 1, 180 / Math.PI, 0.9];
 const parseAngle = (text) => {
   const m = new RegExp(`^\\s*(${NUMBER})(deg|rad|grad|turn)?\\s*$`, 'i').exec(text ?? '');
-  if (!m) return null;
+  if (!m || !isFinite(Math.fround(m[1]))) return null;
   return m[2]?.toLowerCase() === 'turn' ? [2, parseFloat(m[1]) * 360] : [m[2] ? ANGLES.indexOf(m[2].toLowerCase()) : 1, parseFloat(m[1])];
 };
 const SVGAngle = plain('SVGAngle', {
@@ -71,8 +85,8 @@ const SVGAngle = plain('SVGAngle', {
   get valueInSpecifiedUnits() { return Math.fround(of(this).get()[1]); }, set valueInSpecifiedUnits(v) { const s = of(this); s.set([s.get()[0], num(v)]); },
   get valueAsString() { const [u, n] = of(this).get(); return show(n) + ANGLES[u]; },
   set valueAsString(v) { const p = parseAngle(`${v}`); if (!p) throw error('SyntaxError', `The value provided ('${v}') is invalid.`); of(this).set(p); },
-  newValueSpecifiedUnits(u, v) { u = Number(u); if (!(u >= 1 && u <= 4)) throw error('NotSupportedError', 'Cannot set value with unknown or invalid units.'); of(this).set([u, num(v)]); },
-  convertToSpecifiedUnits(u) { u = Number(u); if (!(u >= 1 && u <= 4)) throw error('NotSupportedError', 'Cannot convert to unknown or invalid units.'); of(this).set([u, this.value / DEGREES[u]]); },
+  newValueSpecifiedUnits(u, v) { need(arguments, 2, 'newValueSpecifiedUnits', 'SVGAngle'); u = Number(u); if (!(u >= 1 && u <= 4)) throw error('NotSupportedError', 'Cannot set value with unknown or invalid units.'); of(this).set([u, num(v)]); },
+  convertToSpecifiedUnits(u) { need(arguments, 1, 'convertToSpecifiedUnits', 'SVGAngle'); u = Number(u); if (!(u >= 1 && u <= 4)) throw error('NotSupportedError', 'Cannot convert to unknown or invalid units.'); of(this).set([u, this.value / DEGREES[u]]); },
 }, { SVG_ANGLETYPE_UNKNOWN: 0, SVG_ANGLETYPE_UNSPECIFIED: 1, SVG_ANGLETYPE_DEG: 2, SVG_ANGLETYPE_RAD: 3, SVG_ANGLETYPE_GRAD: 4 });
 const SVGNumber = plain('SVGNumber', { get value() { return of(this).get(); }, set value(v) { of(this).set(num(v)); } });
 const RECT = ['x', 'y', 'width', 'height'];
@@ -127,17 +141,20 @@ const numbers = (text) => (text ?? '').match(new RegExp(NUMBER, 'g'))?.map((v) =
 const NUMBERS = /^\s*(?:[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?(?:\s*,\s*(?=[+\-.\d])|\s+|(?=[+\-.])|$))+$/;
 const allNumbers = (text, most = Infinity) => { const l = NUMBERS.test(text ?? '') ? numbers(text) : []; return l.length <= most ? l : []; };
 const KINDS = {
-  length: { cls: SVGLength, parse: (t) => { const l = t.split(/[\s,]+/).filter(Boolean).map(parseLength); return l.includes(null) ? [] : l; }, show: ([u, n]) => show(n) + unitName(u), join: ' ' },
+  length: { cls: SVGLength, parse: (t) => { const l = t.split(/[\s,]+/).filter(Boolean).map(parseLength); return l.includes(null) ? [] : l; }, show: lengthText, join: ' ' },
   number: { cls: SVGNumber, parse: allNumbers, show, join: ' ' },
   point: { cls: DOMPoint, parse: (t) => { const n = allNumbers(t.replace(/,\s*$/, '')), l = []; for (let i = 0; i + 1 < n.length; i += 2) l.push([n[i], n[i + 1]]); return l; }, show: (p) => p.map(show).join(' '), join: ' ' },
   transform: { cls: SVGTransform, parse: parseTransforms, show: showTransform, join: ' ' },
   string: { parse: (t) => t.split(/[\s,]+/).filter(Boolean), show: String, join: ' ' },
+  // Every comma parts two, even from nothing.
+  commas: { parse: (t) => t.split(',').map((s) => s.trim()), show: String, join: ',' },
 };
 const detach = (kind, o, v) => { if (kind === 'point') watch(o, null); else state.set(o, { ...state.get(o), ...own(v) }); };
 class ListState {
   constructor(kind, e, name, axis, fixed) { Object.assign(this, { kind, e, name, axis, fixed, k: KINDS[kind], text: undefined, values: [], items: [] }); }
   sync() {
-    const t = (this.fixed ? seen : attr)(this.e, this.name) ?? '';
+    const given = (this.fixed ? seen : attr)(this.e, this.name), t = given ?? '';
+    if (given === null && this.kind === 'commas') { this.text = undefined; return this.values = []; }
     if (t !== this.text) {
       this.items.forEach((o, i) => o && detach(this.kind, o, this.values[i]));
       this.text = t; this.values = this.k.parse(t); this.items = [];
@@ -146,13 +163,13 @@ class ListState {
   }
   store() { this.text = this.values.map(this.k.show).join(this.k.join); put(this.e, this.name, this.text); }
   value(o) {
-    if (this.kind === 'string') return `${o}`;
+    if (!this.k.cls) return `${o}`;
     if (this.kind === 'point') { if (o === null || typeof o !== 'object') throw new TypeError("parameter 1 is not of type 'SVGPoint'."); return [Number(o.x), Number(o.y)]; }
     if (!(o instanceof this.k.cls)) throw new TypeError(`parameter 1 is not of type '${this.k.cls.name}'.`);
     return of(o).get();
   }
   at(i) {
-    if (this.kind === 'string') return this.values[i];
+    if (!this.k.cls) return this.values[i];
     const found = this.items[i];
     if (found) return found;
     return this.items[i] = this.bind(this.kind === 'point' ? new DOMPoint(...this.values[i]) : Object.create(this.k.cls.prototype));
@@ -168,7 +185,7 @@ class ListState {
   }
   // An object that is in a list already is copied.
   take(o) {
-    if (this.kind === 'string') return `${o}`;
+    if (!this.k.cls) return `${o}`;
     const v = this.value(o);
     if (this.kind === 'point' ? watched.has(o) || !(o instanceof DOMPoint) : of(o).list || of(o).e) o = this.kind === 'point' ? new DOMPoint(...v) : make(this.k.cls, own(v));
     return [o, v];
@@ -179,7 +196,7 @@ function listClass(name, kind) {
   const change = (s) => { if (s.fixed) readOnly(); return s.sync(); };
   const place = (s, i, o, cut) => {
     const t = s.take(o);
-    if (s.kind === 'string') s.values.splice(i, cut, t);
+    if (!s.k.cls) s.values.splice(i, cut, t);
     else { s.items.length = Math.max(s.items.length, s.values.length); const gone = s.items[i]; if (cut && gone) detach(s.kind, gone, s.values[i]); s.values.splice(i, cut, t[1]); s.items.splice(i, cut, t[0]); s.bind(t[0]); }
     s.store(); return s.at(i);
   };
@@ -187,14 +204,14 @@ function listClass(name, kind) {
     get length() { return of(this).sync().length; }, get numberOfItems() { return of(this).sync().length; },
     getItem(i) { const s = of(this); need(arguments, 1, 'getItem', name); return s.at(range(i, s.sync().length)); },
     clear() { const s = of(this); change(s); s.items.forEach((o, i) => o && detach(s.kind, o, s.values[i])); s.values = []; s.items = []; s.store(); },
-    initialize(o) { const s = of(this); need(arguments, 1, 'initialize', name); s.value(o); change(s); const t = s.take(o); this.clear(); s.values = []; s.items = []; if (s.kind === 'string') { s.values = [t]; s.store(); return t; } s.values = [t[1]]; s.items = [t[0]]; s.bind(t[0]); s.store(); return t[0]; },
+    initialize(o) { const s = of(this); need(arguments, 1, 'initialize', name); s.value(o); change(s); const t = s.take(o); this.clear(); s.values = []; s.items = []; if (!s.k.cls) { s.values = [t]; s.store(); return t; } s.values = [t[1]]; s.items = [t[0]]; s.bind(t[0]); s.store(); return t[0]; },
     appendItem(o) { const s = of(this); need(arguments, 1, 'appendItem', name); s.value(o); change(s); return place(s, s.values.length, o, 0); },
     insertItemBefore(o, i) { const s = of(this); need(arguments, 2, 'insertItemBefore', name); s.value(o); change(s); return place(s, Math.min(Number(i) >>> 0, s.values.length), o, 0); },
     replaceItem(o, i) { const s = of(this); need(arguments, 2, 'replaceItem', name); s.value(o); change(s); return place(s, range(i, s.values.length), o, 1); },
     removeItem(i) {
       const s = of(this); need(arguments, 1, 'removeItem', name); change(s); i = range(i, s.values.length);
       const o = s.at(i), v = s.values[i]; s.items.length = Math.max(s.items.length, s.values.length);
-      s.values.splice(i, 1); s.items.splice(i, 1); if (s.kind !== 'string') detach(s.kind, o, v); s.store(); return o;
+      s.values.splice(i, 1); s.items.splice(i, 1); if (s.k.cls) detach(s.kind, o, v); s.store(); return o;
     },
   });
   if (kind === 'transform') extend(cls.prototype, {
@@ -203,10 +220,10 @@ function listClass(name, kind) {
   });
   hide(cls.prototype, Symbol.iterator, Array.prototype[Symbol.iterator]);
   const lists = new WeakMap();
-  return (e, name, axis, fixed) => {
+  return (e, name, axis, fixed, how = kind) => {
     let m = lists.get(e); if (!m) lists.set(e, m = {});
     return m[name + (fixed ? '!' : '')] ??= (() => {
-      const s = new ListState(kind, e, name, axis, fixed), o = make(cls, s);
+      const s = new ListState(how, e, name, axis, fixed), o = make(cls, s);
       const index = (k) => typeof k === 'string' && /^(0|[1-9]\d*)$/.test(k) ? Number(k) : -1;
       const p = new Proxy(o, {
         get: (t, k, r) => { const i = index(k); return i >= 0 ? i < s.sync().length ? s.at(i) : undefined : Reflect.get(t, k, r); },
@@ -240,9 +257,18 @@ for (const [n, to] of [['Number', num], ['Integer', (v) => Number(v) | 0], ['Boo
 const cache = new WeakMap();
 const same = (e, name, f) => { let m = cache.get(e); if (!m) cache.set(e, m = {}); return m[name] ??= f(); };
 const pair = (cls, build) => { const base = build(false), anim = build(true); return { cls, base: () => base, anim: () => anim }; };
-const linked = (e, name, parse, write, first) => (fixed) => ({ e, get: () => parse((fixed ? seen : attr)(e, name)) ?? first, set: (v) => { if (fixed) readOnly(); put(e, name, write(v)); } });
+const linked = (e, name, parse, write, first) => (fixed) => {
+  // What was set last is known better than the text says.
+  let text = null, last;
+  return {
+    e, get: () => { const t = (fixed ? seen : attr)(e, name); return t !== null && t === text ? last : parse(t) ?? first; },
+    set: (v) => { if (fixed) readOnly(); put(e, name, text = write(v)); last = v; },
+  };
+};
+/** Lengths that cannot be negative. */
+const UNSIGNED = new Set(['width', 'height', 'r', 'rx', 'ry']);
 const M = {
-  length: (e, n, axis, first = '0') => pair('Length', (fixed) => make(SVGLength, { axis, ...linked(e, n, parseLength, ([u, v]) => show(v) + unitName(u), parseLength(first))(fixed) })),
+  length: (e, n, axis, first = '0') => pair('Length', (fixed) => make(SVGLength, { axis, ...linked(e, n, UNSIGNED.has(n) ? (t) => { const l = parseLength(t); return l && l[1] < 0 ? null : l; } : parseLength, (v) => lengthText(v, e), parseLength(first))(fixed) })),
   angle: (e, n) => pair('Angle', (fixed) => make(SVGAngle, linked(e, n, parseAngle, ([u, v]) => show(v) + ANGLES[u], [1, 0])(fixed))),
   aspect: (e, n) => pair('PreserveAspectRatio', (fixed) => make(SVGPreserveAspectRatio, linked(e, n, parseAspect, ([a, m]) => ALIGN[a] + (a === 1 ? '' : m === 2 ? ' slice' : ' meet'))(fixed))),
   box: (e, n) => ({ ...pair('Rect', (fixed) => make(SVGRect, linked(e, n, (t) => { const l = numbers(t); return l.length === 4 ? l : null; }, (l) => l.map(show).join(' '), [0, 0, 0, 0])(fixed))) }),
@@ -333,7 +359,7 @@ extend(cls('SVGMarkerElement').prototype, {
   setOrientToAuto() { put(this, 'orient', 'auto'); }, setOrientToAngle(a) { put(this, 'orient', a.valueAsString); },
 });
 for (const n of ['SVGPolygonElement', 'SVGPolylineElement']) extend(cls(n).prototype, { get points() { return pointList(this, 'points'); }, get animatedPoints() { return pointList(this, 'points', null, true); } });
-const tests = { get requiredExtensions() { return stringList(this, 'requiredExtensions'); }, get systemLanguage() { return stringList(this, 'systemLanguage'); } };
+const tests = { get requiredExtensions() { return stringList(this, 'requiredExtensions'); }, get systemLanguage() { return stringList(this, 'systemLanguage', undefined, undefined, 'commas'); } };
 for (const n of ['SVGGraphicsElement', 'SVGAnimationElement', 'SVGMaskElement', 'SVGPatternElement']) extend(cls(n).prototype, tests);
 const text = (name, attribute = name, first = '') => Object.defineProperty({}, name, { get() { return attr(this, attribute) ?? first; }, set(v) { put(this, attribute, `${v}`); }, enumerable: true, configurable: true });
 for (const [n, l] of Object.entries({ SVGAElement: ['download', 'ping', 'rel', 'hreflang', 'type'], SVGScriptElement: ['type'], SVGStyleElement: ['type', 'media', 'title'], SVGImageElement: ['decoding'] })) for (const k of l) extend(cls(n).prototype, text(k, k.toLowerCase(), k === 'decoding' ? 'auto' : ''));
@@ -356,27 +382,41 @@ extend(cls('SVGAnimationElement').prototype, {
 function ownerSvg(e) { for (let p = e.parentNode; p?.namespaceURI === SVG; p = p.parentNode) if (p.localName === 'svg') return p; else if (p.localName === 'foreignObject') return null; return null; }
 const viewBox = (e) => { const l = numbers(seen(e, 'viewBox')); return l.length === 4 && l[2] >= 0 && l[3] >= 0 ? l : null; };
 const value = (e, n) => e[n].animVal.value;
+/** What the style says about a place or size, in pixels; nothing if it is up to the element. */
+const placed = (e, n) => {
+  const v = e.isConnected ? global.getComputedStyle(e)[n] : '';
+  if (/^-?[\d.e+-]+px$/.test(v)) return parseFloat(v);
+  if (v === 'auto') return null;
+  const l = parseLength(v); return l ? l[1] * scaleOf(l[0], e, e[n] ? of(e[n].animVal).axis : 2) : value(e, n);
+};
+const pen = (() => { let c; return () => c ??= new global.OffscreenCanvas(1, 1).getContext('2d'); })();
+const radii = (e) => {
+  let [rx, ry] = e.isConnected ? [placed(e, 'rx'), placed(e, 'ry')] : ['rx', 'ry'].map((n) => hasAttribute.call(e, n) ? value(e, n) : null);
+  return [rx ?? ry ?? 0, ry ?? rx ?? 0];
+};
 /** An outline as path data. */
 function outline(e) {
   switch (e.localName) {
-    case 'path': return seen(e, 'd') || global.getComputedStyle(e).d?.match?.(/path\("(.*)"\)/)?.[1] || '';
+    case 'path': return (e.isConnected ? global.getComputedStyle(e).d?.match?.(/path\("(.*)"\)/)?.[1] : seen(e, 'd')) || '';
     case 'line': return `M${value(e, 'x1')} ${value(e, 'y1')}L${value(e, 'x2')} ${value(e, 'y2')}`;
     case 'polyline': case 'polygon': { const p = KINDS.point.parse(seen(e, 'points') ?? ''); return p.length ? `M${p.map((q) => q.join(' ')).join('L')}${e.localName === 'polygon' ? 'Z' : ''}` : ''; }
     case 'circle': case 'ellipse': {
-      const cx = value(e, 'cx'), cy = value(e, 'cy'); let rx, ry;
-      if (e.localName === 'circle') rx = ry = value(e, 'r');
-      else { rx = value(e, 'rx'); ry = value(e, 'ry'); if (!hasAttribute.call(e, 'rx')) rx = ry; if (!hasAttribute.call(e, 'ry')) ry = rx; }
+      const cx = placed(e, 'cx'), cy = placed(e, 'cy'); let rx, ry;
+      if (e.localName === 'circle') rx = ry = placed(e, 'r');
+      else [rx, ry] = radii(e);
       return rx > 0 && ry > 0 ? `M${cx + rx} ${cy}A${rx} ${ry} 0 0 1 ${cx} ${cy + ry}A${rx} ${ry} 0 0 1 ${cx - rx} ${cy}A${rx} ${ry} 0 0 1 ${cx} ${cy - ry}A${rx} ${ry} 0 0 1 ${cx + rx} ${cy}Z` : '';
     }
     case 'rect': {
-      const [x, y, w, h] = RECT.map((n) => value(e, n)); if (!(w > 0 && h > 0)) return '';
-      let rx = value(e, 'rx'), ry = value(e, 'ry'); if (!hasAttribute.call(e, 'rx')) rx = ry; if (!hasAttribute.call(e, 'ry')) ry = rx;
+      const [x, y, w, h] = RECT.map((n) => placed(e, n)); if (!(w > 0 && h > 0)) return '';
+      let [rx, ry] = radii(e);
       rx = Math.min(rx, w / 2); ry = Math.min(ry, h / 2);
       return rx > 0 && ry > 0 ? `M${x + rx} ${y}H${x + w - rx}A${rx} ${ry} 0 0 1 ${x + w} ${y + ry}V${y + h - ry}A${rx} ${ry} 0 0 1 ${x + w - rx} ${y + h}H${x + rx}A${rx} ${ry} 0 0 1 ${x} ${y + h - ry}V${y + ry}A${rx} ${ry} 0 0 1 ${x + rx} ${y}Z` : `M${x} ${y}H${x + w}V${y + h}H${x}Z`;
     }
   }
   return '';
 }
+/** Where a shape without lines is. */
+const lastMove = (e) => ['path', 'polyline', 'polygon'].includes(e.localName) ? normalized(segments(outline(e))).findLast((s) => s.type === 'M')?.values : undefined;
 /** The lines of an outline, each as a list of coordinates. */
 const linesOf = (e) => N.pathLines(outline(e));
 const lengthOf = (lines) => { let l = 0; for (const p of lines) for (let i = 2; i < p.length; i += 2) l += Math.hypot(p[i] - p[i - 2], p[i + 1] - p[i - 1]); return l; };
@@ -405,22 +445,29 @@ function boxOf(e) {
     for (const { box } of cellsOf(e)) if (box) b = extendBox(extendBox(b, box[0], box[1]), box[2], box[3]);
     return b;
   }
-  if (['image', 'foreignObject'].includes(name)) { const [x, y, w, h] = RECT.map((n) => value(e, n)); return [x, y, x + w, y + h]; }
+  if (e.isConnected && global.getComputedStyle(e).display === 'none') return null;
+  if (['image', 'foreignObject'].includes(name)) {
+    const [x, y, w, h] = RECT.map((n) => placed(e, n));
+    return [x, y, x + (w ?? 0), y + (h ?? 0)];
+  }
   if (['g', 'svg', 'a', 'switch', 'use', 'symbol', 'defs', 'clipPath'].includes(name)) {
     let kids = [...e.children], b = null, dx = 0, dy = 0;
     if (name === 'use') { const t = document.getElementById(e.href.animVal.replace(/^#/, '')); kids = t && t !== e && !t.contains(e) ? [t] : []; dx = value(e, 'x'); dy = value(e, 'y'); }
-    if (name === 'defs') return null;
     for (const c of kids) {
-      if (!(c instanceof cls('SVGGraphicsElement')) || ['defs', 'title', 'desc', 'metadata', 'symbol', 'marker', 'pattern', 'clipPath', 'mask'].includes(c.localName) && name !== 'use' || global.getComputedStyle(c).display === 'none') continue;
+      if (!(c instanceof cls('SVGGraphicsElement')) || ['defs', 'symbol', 'clipPath'].includes(c.localName) && name !== 'use' || global.getComputedStyle(c).display === 'none') continue;
       const k = boxOf(c); if (!k) continue;
-      const m = localTransform(c);
+      // What has a size of nothing is not shown.
+      if ((k[0] >= k[2] || k[1] >= k[3]) && ['rect', 'image', 'foreignObject', 'circle', 'ellipse'].includes(c.localName)) continue;
+      const m = c.localName === 'svg' ? new DOMMatrix().translateSelf(value(c, 'x'), value(c, 'y')) : localTransform(c);
       for (const [x, y] of [[k[0], k[1]], [k[2], k[1]], [k[0], k[3]], [k[2], k[3]]]) { const p = m.transformPoint({ x, y }); b = extendBox(b, p.x + dx, p.y + dy); }
     }
     return b;
   }
   let b = null;
   for (const p of linesOf(e)) for (let i = 0; i < p.length; i += 2) b = extendBox(b, p[i], p[i + 1]);
-  if (!b && name === 'rect') { const x = value(e, 'x'), y = value(e, 'y'); return [x, y, x + Math.max(0, value(e, 'width')), y + Math.max(0, value(e, 'height'))]; }
+  if (!b) { const p = lastMove(e); if (p) return [...p, ...p]; }
+  if (!b && name === 'rect') { const [x, y, w, h] = RECT.map((n) => placed(e, n) ?? 0); return [x, y, x + Math.max(0, w), y + Math.max(0, h)]; }
+  if (!b && ['circle', 'ellipse'].includes(name)) { const x = placed(e, 'cx'), y = placed(e, 'cy'); return [x, y, x, y]; }
   return b;
 }
 /** From the coordinates inside an <svg> to those around it. */
@@ -457,7 +504,7 @@ const ARGUMENTS = { M: 2, L: 2, T: 2, H: 1, V: 1, C: 6, S: 4, Q: 4, A: 7, Z: 0 }
 function segments(d) {
   const out = []; let i = 0;
   const space = () => { while (/[\s,]/.test(d[i] ?? '')) i++; };
-  const number = (flag) => { space(); const r = flag ? /[01]/y : /[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?/iy; r.lastIndex = i; const m = r.exec(d); if (!m) return NaN; i = r.lastIndex; return Math.fround(m[0]); };
+  const number = (flag) => { space(); const r = flag ? /[01]/y : /[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?!\.(?!\d))(?:e[+-]?\d+)?/iy; r.lastIndex = i; const m = r.exec(d); if (!m) return NaN; i = r.lastIndex; return Math.fround(m[0]); };
   for (let type = ''; ;) {
     space(); if (i >= d.length) return out;
     if (/[a-z]/i.test(d[i])) type = d[i++]; else if (type === 'M') type = 'L'; else if (type === 'm') type = 'l'; else if (!type || /z/i.test(type)) return out;
@@ -538,7 +585,7 @@ extend(cls('SVGGeometryElement').prototype, {
   getPointAtLength(d) {
     need(arguments, 1, 'getPointAtLength', 'SVGGeometryElement'); d = num(d);
     const lines = linesOf(this); let last;
-    if (!lines.length) { if (!this.isConnected || !outline(this)) throw error('InvalidStateError', "The element's path is empty."); return new DOMPoint(); }
+    if (!lines.length) { const p = lastMove(this); if (!p && (!this.isConnected || !outline(this))) throw error('InvalidStateError', "The element's path is empty."); return new DOMPoint(...p ?? []); }
     d = Math.max(0, d);
     for (const p of lines) {
       last ??= [p[0], p[1]];
@@ -550,17 +597,20 @@ extend(cls('SVGGeometryElement').prototype, {
     }
     return new DOMPoint(...last);
   },
-  isPointInFill({ x = 0, y = 0 } = {}) { return inside(linesOf(this), Number(x), Number(y), global.getComputedStyle(this).fillRule === 'evenodd'); },
+  isPointInFill({ x = 0, y = 0 } = {}) {
+    const lines = linesOf(this); x = Number(x); y = Number(y);
+    return inside(lines, x, y, global.getComputedStyle(this).fillRule === 'evenodd') || crosses(lines.map((p) => [...p, p[0], p[1]]), [x, y, x, y].map((v, i) => v + (i < 2 ? -1e-5 : 1e-5)));
+  },
   isPointInStroke({ x = 0, y = 0 } = {}) {
-    const half = (parseFloat(global.getComputedStyle(this).strokeWidth) || 0) / 2;
-    return linesOf(this).some((p) => {
-      for (let i = 2; i < p.length; i += 2) {
-        const [ax, ay, dx, dy] = [p[i - 2], p[i - 1], p[i] - p[i - 2], p[i + 1] - p[i - 1]], l = dx * dx + dy * dy;
-        const t = l ? Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / l)) : 0;
-        if (Math.hypot(ax + dx * t - x, ay + dy * t - y) <= half) return true;
-      }
-      return false;
-    });
+    const s = global.getComputedStyle(this), wide = parseFloat(s.strokeWidth) || 0, c = pen(), d = outline(this);
+    if (!(wide > 0) || !d) return false;
+    c.lineWidth = wide; c.lineCap = s.strokeLinecap; c.lineJoin = s.strokeLinejoin; c.miterLimit = parseFloat(s.strokeMiterlimit) || 4;
+    let dashes = s.strokeDasharray === 'none' ? [] : s.strokeDasharray.split(',').map((v) => { const l = parseLength(v); return l ? l[1] * scaleOf(l[0], this, 2) : 0; });
+    let from = parseFloat(s.strokeDashoffset) || 0;
+    const whole = dashes.length && hasAttribute.call(this, 'pathLength') ? this.pathLength.animVal : 0;
+    if (whole > 0) { const k = this.getTotalLength() / whole; dashes = dashes.map((v) => v * k); from *= k; }
+    c.setLineDash(dashes); c.lineDashOffset = from;
+    return c.isPointInStroke(new global.Path2D(d), Number(x), Number(y));
   },
 });
 extend(cls('SVGTextContentElement').prototype, {
@@ -585,9 +635,75 @@ extend(cls('SVGTextContentElement').prototype, {
   },
 });
 extend(cls('SVGElement').prototype, { get ownerSVGElement() { return ownerSvg(this); }, get viewportElement() { return ownerSvg(this); } });
+const SHOWN = ['path', 'rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon', 'text', 'image', 'use'];
+/** From the coordinates inside an element to those inside an <svg> around it, or nothing if that isn't around it. */
+const matrixIn = (svg, e) => {
+  let m = new DOMMatrix();
+  for (let n = e; n?.namespaceURI === SVG; n = n.parentNode) { if (n === svg) return m; m = (n.localName === 'svg' ? viewMatrix(n) : localTransform(n)).multiply(m); }
+  return null;
+};
+/** Whether a rectangle has a part of some lines, within a distance. */
+const crosses = (lines, [x0, y0, x1, y1]) => lines.some((p) => {
+  for (let i = 0; i + 1 < p.length; i += 2) {
+    const ax = p[i], ay = p[i + 1], bx = p[i + 2] ?? ax, by = p[i + 3] ?? ay; let from = 0, to = 1;
+    const fine = [[ax - bx, ax - x0], [bx - ax, x1 - ax], [ay - by, ay - y0], [by - ay, y1 - ay]].every(([d, q]) => {
+      if (d === 0) return q >= 0;
+      if (d < 0) from = Math.max(from, q / d); else to = Math.min(to, q / d);
+      return from <= to;
+    });
+    if (fine) return true;
+  }
+  return false;
+});
+const moved = (lines, m) => lines.map((p) => { const out = []; for (let i = 0; i < p.length; i += 2) { const q = m.transformPoint({ x: p[i], y: p[i + 1] }); out.push(q.x, q.y); } return out; });
+const cornersOf = ([x0, y0, x1, y1]) => [x0, y0, x1, y0, x1, y1, x0, y1, x0, y0];
+/** Whether what an element draws is touched by a rectangle, or all inside of it. */
+function touches(e, m, r, all) {
+  const s = global.getComputedStyle(e), name = e.localName;
+  if (s.display === 'none' || s.visibility !== 'visible' && s.visibility !== '') return false;
+  const covers = (lines, evenOdd) => crosses(lines, r) || inside(lines, r[0], r[1], evenOdd);
+  if (all) { const b = boxOf(e); if (!b) return false; const p = moved([cornersOf(b)], m)[0]; return p.every((v, i) => i % 2 ? v >= r[1] && v <= r[3] : v >= r[0] && v <= r[2]); }
+  const clip = /^url\("?#(.*?)"?\)/.exec(s.clipPath)?.[1], c = clip && e.getRootNode().getElementById?.(clip);
+  if (c?.localName === 'clipPath' && !covers([...c.children].flatMap((k) => moved(linesOf(k), m.multiply(localTransform(k)))))) return false;
+  if (name === 'use') {
+    const t = e.getRootNode().getElementById?.(e.href.animVal.replace(/^#/, '')); if (!t || t.contains(e)) return false;
+    const at = m.translate(value(e, 'x'), value(e, 'y')), some = (k, q) => SHOWN.includes(k.localName) ? touches(k, q, r, all) : [...k.children].some((j) => some(j, q.multiply(localTransform(j))));
+    return some(t, at.multiply(localTransform(t)));
+  }
+  if (name === 'text') return cellsOf(e).some(({ box: b }) => b && covers(moved([cornersOf(b)], m)));
+  if (name === 'image') { const b = boxOf(e); return !!b && covers(moved([cornersOf(b)], m)); }
+  const lines = linesOf(e), there = moved(lines, m);
+  if (s.fill !== 'none' && name !== 'line' && covers(there, s.fillRule === 'evenodd')) return true;
+  const half = (parseFloat(s.strokeWidth) || 0) / 2;
+  if (s.stroke === 'none' || !half) return false;
+  // Everything within half the width of the line.
+  const i = m.inverse(), q = moved([cornersOf(r)], i)[0];
+  const near = (x, y, ax, ay, bx, by) => { const dx = bx - ax, dy = by - ay, l = dx * dx + dy * dy, t = l ? Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / l)) : 0; return Math.hypot(ax + dx * t - x, ay + dy * t - y) <= half; };
+  return crosses(there, r) || lines.some((p) => {
+    for (let k = 0; k + 3 < p.length; k += 2) for (let j = 0; j + 3 < q.length; j += 2) if (near(q[j], q[j + 1], p[k], p[k + 1], p[k + 2], p[k + 3]) || near(p[k], p[k + 1], q[j], q[j + 1], q[j + 2], q[j + 3]) || near(p[k + 2], p[k + 3], q[j], q[j + 1], q[j + 2], q[j + 3])) return true;
+    return false;
+  });
+}
+const rectOf = (r, how) => { if (!(r instanceof SVGRect)) throw new TypeError(`Failed to execute '${how}' on 'SVGSVGElement': parameter ${how[0] === 'g' ? 1 : 2} is not of type 'SVGRect'.`); return [r.x, r.y, r.x + r.width, r.y + r.height]; };
+/** Containers match if all that they show does. */
+function checks(svg, e, r, how) {
+  need(arguments, 4, how, 'SVGSVGElement');
+  if (!(e instanceof cls('SVGElement'))) throw new TypeError(`Failed to execute '${how}' on 'SVGSVGElement': parameter 1 is not of type 'SVGElement'.`);
+  const b = rectOf(r, how), all = how === 'checkEnclosure';
+  const one = (k) => { const m = matrixIn(svg, k); return !!m && touches(k, m, b, all); };
+  if (SHOWN.includes(e.localName)) return one(e);
+  if (!['g', 'svg', 'a', 'switch'].includes(e.localName)) return false;
+  const inner = [...e.querySelectorAll('*')].filter((k) => SHOWN.includes(k.localName) && k.namespaceURI === SVG && !k.closest('defs, symbol, marker, pattern, clipPath, mask'));
+  return inner.length > 0 && inner.every(one);
+}
+function finds(svg, r, around, how) {
+  const b = rectOf(r, how), all = how === 'getEnclosureList';
+  const list = [...(around && svg.contains(around) ? around : svg).querySelectorAll('*')].filter((k) => SHOWN.includes(k.localName) && k.namespaceURI === SVG && !k.closest('defs, symbol, marker, pattern, clipPath, mask') && global.getComputedStyle(k).pointerEvents !== 'none');
+  return N.nodeList(...(around && !svg.contains(around) ? [] : list).filter((k) => { const m = matrixIn(svg, k); return !!m && touches(k, m, b, all); }));
+}
 const times = new WeakMap();
 extend(cls('SVGSVGElement').prototype, {
-  get currentScale() { return times.get(this)?.scale ?? 1; }, set currentScale(v) { times.set(this, { ...times.get(this), scale: num(v) }); },
+  get currentScale() { return times.get(this)?.scale ?? 1; }, set currentScale(v) { v = num(v); if (!ownerSvg(this)) times.set(this, { ...times.get(this), scale: num(v) }); },
   get currentTranslate() { return same(this, 'currentTranslate', () => new DOMPoint()); },
   createSVGNumber: () => make(SVGNumber, own(0)), createSVGLength: () => make(SVGLength, own([1, 0])), createSVGAngle: () => make(SVGAngle, own([1, 0])),
   createSVGPoint: () => new DOMPoint(), createSVGMatrix: () => new DOMMatrix(), createSVGRect: () => make(SVGRect, own([0, 0, 0, 0])),
@@ -596,8 +712,7 @@ extend(cls('SVGSVGElement').prototype, {
   suspendRedraw: () => 1, unsuspendRedraw() {}, unsuspendRedrawAll() {}, forceRedraw() {}, deselectAll() { global.getSelection()?.removeAllRanges(); },
   pauseAnimations() { N.animationClock(this, 'pause', 0); }, unpauseAnimations() { N.animationClock(this, 'resume', 0); }, animationsPaused() { return N.animationClock(this, 'paused', 0) === 1; },
   getCurrentTime() { return Math.fround(N.animationClock(this, 'time', 0)); }, setCurrentTime(v) { need(arguments, 1, 'setCurrentTime', 'SVGSVGElement'); N.animationClock(this, 'seek', num(v)); },
-  ...Object.fromEntries([['checkIntersection', 0], ['checkEnclosure', 1]].map(([n, all]) => [n, { [n](e, r) { const b = boxOf(e); return !!b && (all ? b[0] >= r.x && b[1] >= r.y && b[2] <= r.x + r.width && b[3] <= r.y + r.height : b[0] < r.x + r.width && b[2] > r.x && b[1] < r.y + r.height && b[3] > r.y); } }[n]])),
-  getIntersectionList(r) { return N.nodeList(...[...this.querySelectorAll('*')].filter((e) => e instanceof cls('SVGGeometryElement') && this.checkIntersection(e, r))); },
-  getEnclosureList(r) { return N.nodeList(...[...this.querySelectorAll('*')].filter((e) => e instanceof cls('SVGGeometryElement') && this.checkEnclosure(e, r))); },
+  checkIntersection(e, r) { return checks(this, e, r, 'checkIntersection'); }, checkEnclosure(e, r) { return checks(this, e, r, 'checkEnclosure'); },
+  getIntersectionList(r, around) { return finds(this, r, around, 'getIntersectionList'); }, getEnclosureList(r, around) { return finds(this, r, around, 'getEnclosureList'); },
 });
 }

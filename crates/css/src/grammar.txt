@@ -89,7 +89,8 @@
 <xywh>: xywh( <lp>{2} <lp+>{2} [ [ round <zero> ]^ | round <radius> ]? )
 
 alignment-baseline: baseline | before-edge | text-before-edge | middle | central | after-edge | text-after-edge | ideographic | alphabetic | hanging | mathematical | text-top | text-bottom
-anchor-scope timeline-scope trigger-scope: none | all | <dashed>#
+timeline-scope: none | <dashed>#
+anchor-scope trigger-scope: none | all | <dashed>#
 animation-range-end timeline-trigger-activation-range-end: [ normal | <lp> | <range-name> <100>^ | <range-name> <lp>? ]#
 animation-range-start timeline-trigger-activation-range-start: [ normal | <lp> | <range-name> <0>^ | <range-name> <lp>? ]#
 animation-range timeline-trigger-activation-range: [ <range-edge>{1,2} ]#
@@ -106,12 +107,14 @@ scroll-timeline-name view-timeline-name timeline-trigger-name: [ none | <dashed>
 scroll-timeline: [ [ none | <dashed> ] <timeline-axis>? ]#
 view-timeline-inset: [ [ auto | <lp> ]{1,2}= ]#
 view-timeline: [ [ none | <dashed> ] [ <timeline-axis> || <timeline-inset> ]? ]#
-background-clip: [ <visual-box> | border-area | text ]#
+background-clip: [ <visual-box> | border-area || text ]#
 background-image mask-image: [ none | <image> ]#
 background-origin: <visual-box>#
-background-position-x -webkit-mask-position-x: [ center | <lp> | [ left | right | x-start | x-end ] <lp>? ]#
-background-position-y -webkit-mask-position-y: [ center | <lp> | [ top | bottom | y-start | y-end ] <lp>? ]#
+background-position-x -webkit-mask-position-x: [ center | <lp> | [ left | right ] <lp>? ]#
+background-position-y -webkit-mask-position-y: [ center | <lp> | [ top | bottom ] <lp>? ]#
 background-position: <bg-position>#
+background-repeat: <repeat>#
+aspect-ratio: auto || [ <number+> / <number+> | <number+> "/" "1" ]
 background-size: [ [ auto auto ]^ "auto" | auto | <lp+> "auto" | [ <lp+> | auto ]{2} | cover | contain ]#
 baseline-shift: <lp> | sub | super | baseline | top | center | bottom
 baseline-source: auto | first | last
@@ -254,7 +257,7 @@ position-try-fallbacks: <fallbacks>
 position-try-order: normal | most-width | most-height | most-block-size | most-inline-size
 position-try: [ normal^ | most-width | most-height | most-block-size | most-inline-size ]? <fallbacks>
 position-visibility: always | anchor-valid || anchor-visible || no-overflow | anchors-valid || anchors-visible || no-overflow
-resize: none | both | horizontal | vertical | block | inline
+resize: none | auto | both | horizontal | vertical | block | inline
 rotate: none | [ [ x | y | z^ ] || <angle> ] | <number>{3} && <angle>
 row-gap column-gap grid-row-gap grid-column-gap: normal | <lp+>
 ruby-align: start | center | space-between | space-around
@@ -309,13 +312,13 @@ transform: none | <transform-function>+
 translate: none | <lp> <zero>^ <zero>^ | <lp> <lp> <zero>^ | <lp> <zero>^ | <lp> <lp>? | <lp> <lp> <length>
 vertical-align: baseline^ && <zero>^ "baseline" | <zero>^ "baseline" | baseline | sub | super | top | text-top | middle | bottom | text-bottom | <lp> | -webkit-baseline-middle
 view-transition-class: none | <ident!none>+
-view-transition-name: none | <ident!none>
+view-transition-name: none | <ident!none,auto>
 visibility: visible | hidden | collapse
 white-space: normal | pre | nowrap | pre-wrap | pre-line | [ collapse | preserve | preserve-breaks | preserve-spaces | break-spaces ] || [ wrap | nowrap ]
 white-space-collapse: collapse | preserve | preserve-breaks | preserve-spaces | break-spaces
 width height block-size inline-size: auto | <size>
 will-change: auto | <ident!auto,none,all,will-change>#
-cx cy: <lp>
+cx cy x y: <lp>
 clip-rule fill-rule: <fill-rule>
 fill-opacity stroke-opacity: <factor>
 paint-order: normal | fill [ stroke markers? ]^ | fill markers stroke^ | fill markers? | stroke [ fill markers? ]^ | stroke markers fill^ | stroke markers? | markers [ fill stroke? ]^ | markers stroke fill^ | markers stroke?
@@ -331,3 +334,42 @@ stroke-width: <number+> | <lp+>
 text-anchor: start | middle | end
 text-rendering: auto | optimizespeed | optimizelegibility | geometricprecision
 vector-effect: none | non-scaling-stroke
+-webkit-border-horizontal-spacing -webkit-border-vertical-spacing: <length+>
+-webkit-box-align: stretch | start | end | center | baseline
+-webkit-box-direction: normal | reverse
+-webkit-box-flex: <number>
+-webkit-box-ordinal-group -webkit-line-clamp: <integer1> | none
+-webkit-box-orient: horizontal | vertical | inline-axis | block-axis
+-webkit-box-pack: start | end | center | justify
+-webkit-font-smoothing: auto | none | antialiased | subpixel-antialiased
+-webkit-locale: auto | <string>
+-webkit-mask-box-image-outset: <image-outset>
+-webkit-mask-box-image-repeat: <image-repeat>
+-webkit-mask-box-image-slice: <slice>
+-webkit-mask-box-image-source: none | <image>
+-webkit-mask-box-image-width: <image-width>
+-webkit-rtl-ordering: logical | visual
+-webkit-ruby-position: before | after
+-webkit-text-combine: none | horizontal
+-webkit-text-orientation: sideways | sideways-right | vertical-right | upright | mixed
+-webkit-text-security: none | disc | circle | square
+-webkit-user-drag: auto | none | element
+-webkit-user-modify: read-only | read-write | read-write-plaintext-only
+app-region: none | drag | no-drag
+buffered-rendering: auto | dynamic | static
+caret-animation: auto | manual
+caret-shape: auto | bar | block | underscore
+color-rendering: auto | optimizespeed | optimizequality
+d: none | path( <path> )
+dynamic-range-limit: standard | no-limit | constrained | dynamic-range-limit-mix()
+forced-color-adjust: auto | none | preserve-parent-color
+overlay view-transition-scope: none | auto | all
+print-color-adjust: economy | exact
+speak: none | normal | spell-out | digits | literal-punctuation | no-punctuation
+text-decoration-thickness: auto | from-font | <lp>
+text-emphasis-style: none | <string> | [ filled^ | open ] || [ dot | circle | double-circle | triangle | sesame ] | filled | open
+text-underline-offset: auto | <lp>
+touch-action: auto | none | manipulation | [ pan-x | pan-left | pan-right ] || [ pan-y | pan-up | pan-down ] || pinch-zoom
+view-transition-group: normal | contain | nearest | none | <ident>
+window-drag: none | move
+zoom: normal | reset | <np+>

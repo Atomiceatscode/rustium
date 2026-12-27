@@ -72,11 +72,11 @@ fn text_content(core: &Core, n: NodeId) -> Option<String> {
 
 /// Replaces all children with one text node.
 pub(crate) fn set_text(core: &mut Core, n: NodeId, text: &str) {
-    core.remove_children(n);
-    if !text.is_empty() {
-        let t = core.doc.create(NodeData::Text(text.to_string()));
-        core.insert(n, t, None);
+    if text.is_empty() {
+        return core.clear(n);
     }
+    let t = core.doc.create(NodeData::Text(text.to_string()));
+    core.replace_all(n, t);
 }
 
 fn set_node_value(vm: &mut Vm, this: Value, args: Args) -> Res {
@@ -107,8 +107,14 @@ fn set_text_content(vm: &mut Vm, this: Value, args: Args) -> Res {
 
 // ---- insertion ---------------------------------------------------------
 
+/// Whether a tree has a template with these contents in it, or in the contents
+/// of one of its templates.
+fn has_contents(doc: &Document, tree: NodeId, contents: NodeId) -> bool {
+    doc.descendants(tree).filter_map(|n| doc.element(n)?.template).any(|t| t == contents || has_contents(doc, t, contents))
+}
+
 /// Whether `node` may go into `parent` before `child` (§4.2.3).
-fn check_insertion(vm: &mut Vm, parent: NodeId, node: NodeId, child: Option<NodeId>, replaced: Option<NodeId>) -> Res<()> {
+pub(super) fn check_insertion(vm: &mut Vm, parent: NodeId, node: NodeId, child: Option<NodeId>, replaced: Option<NodeId>) -> Res<()> {
     let core = core(vm);
     let doc = &core.doc;
     let hierarchy = |vm: &mut Vm, m: &str| Err(failed(vm, "HierarchyRequestError", m));
@@ -126,6 +132,10 @@ fn check_insertion(vm: &mut Vm, parent: NodeId, node: NodeId, child: Option<Node
         }
         up = doc.composed_parent(p);
     }
+    let root = doc.composed_root(parent);
+    if matches!(doc.node(root).data, NodeData::Fragment) && has_contents(doc, node, root) {
+        return hierarchy(vm, "The new child element contains the parent.");
+    }
     if let Some(ch) = child.or(replaced) {
         if doc.parent(ch) != Some(parent) {
             let m = if replaced.is_some() {
@@ -138,7 +148,7 @@ fn check_insertion(vm: &mut Vm, parent: NodeId, node: NodeId, child: Option<Node
     }
     let kind = node_type(core, node);
     let in_document = matches!(core.doc.node(parent).data, NodeData::Document);
-    if kind == 9 || matches!(core.doc.node(node).data, NodeData::Shadow(_)) {
+    if kind == 9 {
         return hierarchy(vm, "Nodes of type '#document' may not be inserted inside nodes of this type.");
     }
     if (kind == 3 && in_document) || (kind == 10 && !in_document) {
@@ -195,13 +205,7 @@ fn replace_child(vm: &mut Vm, this: Value, args: Args) -> Res {
     let parent = node(vm, this)?;
     let (new, old) = (node_arg(vm, args, 0)?, node_arg(vm, args, 1)?);
     check_insertion(vm, parent, new, None, Some(old))?;
-    let core = core(vm);
-    let mut next = core.doc.next_sibling(old);
-    if next == Some(new) {
-        next = core.doc.next_sibling(new);
-    }
-    core.remove(old);
-    core.insert(parent, new, next);
+    core(vm).replace(parent, new, old);
     settle(vm);
     Ok(args[1])
 }
@@ -261,8 +265,7 @@ fn replace_children(vm: &mut Vm, this: Value, args: Args) -> Res {
     if core(vm).doc.element(parent).is_none() || core(vm).doc.contains(new, parent) {
         check_insertion(vm, parent, new, None, None)?;
     }
-    core(vm).remove_children(parent);
-    core(vm).insert(parent, new, None);
+    core(vm).replace_all(parent, new);
     settle(vm);
     Ok(Value::Undefined)
 }
@@ -287,9 +290,10 @@ fn beside(vm: &mut Vm, this: Value, args: Args, after: bool, replace: bool) -> R
     };
     check_insertion(vm, parent, new, before, None)?;
     if replace && core(vm).doc.parent(n) == Some(parent) {
-        core(vm).remove(n);
+        core(vm).replace(parent, new, n);
+    } else {
+        core(vm).insert(parent, new, before);
     }
-    core(vm).insert(parent, new, before);
     settle(vm);
     Ok(Value::Undefined)
 }
@@ -586,6 +590,7 @@ pub(crate) fn clone_with(vm: &mut Vm, n: NodeId, deep: bool, owner: NodeId, home
     let c = copy(core(vm), n, deep, &mut made, omit);
     if owner != Document::ROOT {
         core(vm).owners.insert(c, owner);
+        core(vm).note_xml(c, owner);
     }
     if core(vm).js.custom.is_used() {
         for &(from, to) in &made {
@@ -709,7 +714,9 @@ pub(super) fn compare_position(vm: &mut Vm, this: Value, args: Args) -> Res {
 fn normalize(vm: &mut Vm, this: Value, _: Args) -> Res {
     let root = node(vm, this)?;
     let core = core(vm);
-    let texts: Vec<NodeId> = core.doc.descendants(root).filter(|&n| matches!(core.doc.node(n).data, NodeData::Text(_))).collect();
+    // Sections of other text in XML are left alone.
+    let is_text = |core: &Core, n: NodeId| matches!(core.doc.node(n).data, NodeData::Text(_)) && !core.doc.cdata.contains(&n);
+    let texts: Vec<NodeId> = core.doc.descendants(root).filter(|&n| is_text(core, n)).collect();
     for t in texts {
         // It may have been merged into the one before.
         if t != root && core.doc.parent(t).is_none() {
@@ -720,17 +727,18 @@ fn normalize(vm: &mut Vm, this: Value, _: Args) -> Res {
             core.remove(t);
             continue;
         }
-        let mut grew = false;
-        while let Some(next) = core.doc.next_sibling(t).filter(|&n| matches!(core.doc.node(n).data, NodeData::Text(_))) {
+        while let Some(next) = core.doc.next_sibling(t).filter(|&n| is_text(core, n)) {
             let more = char_data(core, next).unwrap_or("").to_string();
-            let at = units(&s);
-            core.move_places(|(n, i)| if n == next { (t, i + at) } else { (n, i) });
-            s.push_str(&more);
-            grew = true;
+            if !more.is_empty() {
+                let at = units(&s);
+                s.push_str(&more);
+                core.set_data(t, s.clone());
+                if let Some(p) = core.doc.parent(next).filter(|_| !core.ranges.is_empty()) {
+                    let place = core.doc.index(next) as u32;
+                    core.move_places(|(n, i)| if n == next { (t, i + at) } else if (n, i) == (p, place) { (t, at) } else { (n, i) });
+                }
+            }
             core.remove(next);
-        }
-        if grew {
-            core.set_data(t, s);
         }
     }
     settle(vm);
@@ -876,6 +884,7 @@ const NODE: &[M] = &[
         if matches!(core(vm).doc.node(n).data, NodeData::Document) {
             let info = core(vm).documents.get(&n).cloned().unwrap_or_default();
             core(vm).documents.insert(copy, info);
+            core(vm).note_xml(copy, copy);
         }
         Ok(wrap(vm, copy))
     }),
@@ -952,7 +961,27 @@ const PARENT_NODE: &[M] = &[
     M::Fn("prepend", 0, prepend),
     M::Fn("replaceChildren", 0, replace_children),
     M::Fn("moveBefore", 2, |vm, this, args| {
+        let (parent, moved) = (node(vm, this)?, node_arg(vm, args, 0)?);
+        let before = optional_node(vm, args, 1)?;
+        let core_ = core_ref(vm);
+        let doc = &core_.doc;
+        let refused = if doc.composed_root(parent) != doc.composed_root(moved) || doc_of(core_, parent) != doc_of(core_, moved) {
+            Some("The new parent and the node to be moved are not in the same document or tree.")
+        } else if doc.element(moved).is_none() && char_data(core_, moved).is_none() {
+            Some("Only elements and character data can be moved.")
+        } else {
+            None
+        };
+        check_insertion(vm, parent, moved, before, None)?;
+        if let Some(why) = refused {
+            return Err(failed(vm, "HierarchyRequestError", why));
+        }
         let core_ = core(vm);
+        if core_.focused.is_some_and(|f| core_.ancestors(Some(f)).contains(&moved)) {
+            for a in core_.ancestors(Some(moved)) {
+                core_.touch_feature(a, rustium_css::Feature::Focus);
+            }
+        }
         core_.moving = true;
         // What is above the page stays there.
         let above: Vec<(NodeId, u8)> = core_.doc.top_layer.iter().map(|&n| (n, core_.doc.element(n).map_or(0, |e| e.state.layer))).collect();
@@ -1577,6 +1606,7 @@ pub(crate) fn own(core: &mut Core, n: NodeId, document: NodeId) {
     if document != Document::ROOT {
         core.owners.insert(n, document);
     }
+    core.note_xml(n, document);
 }
 
 fn create_element(vm: &mut Vm, this: Value, args: Args) -> Res {
@@ -1734,6 +1764,7 @@ macro_rules! collection {
 pub(crate) fn new_document(core: &mut Core, mime: &str) -> NodeId {
     let d = core.doc.create(NodeData::Document);
     core.documents.insert(d, crate::core::DocInfo { mime: mime.into(), ..Default::default() });
+    core.note_xml(d, d);
     d
 }
 /// Parses a complete HTML document without running its scripts.

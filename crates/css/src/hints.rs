@@ -10,7 +10,7 @@ use std::fmt::Write;
 pub const SVG_PROPERTIES: &[&str] = &[
     "alignment-baseline", "baseline-shift",
     "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "fill-rule", "fill-opacity",
-    "stroke-opacity", "opacity", "color", "display", "visibility", "clip-path", "clip-rule", "color-interpolation",
+    "stroke-opacity", "opacity", "color", "display", "visibility", "clip-path", "clip-rule", "clip", "color-interpolation",
     "color-interpolation-filters", "cursor", "direction", "dominant-baseline", "filter", "flood-color",
     "flood-opacity", "font-family", "font-size", "font-size-adjust", "font-stretch", "font-style", "font-variant",
     "font-weight", "image-rendering", "letter-spacing", "lighting-color", "marker-end", "marker-mid",
@@ -42,7 +42,16 @@ pub fn svg_presentation_attributes(e: &Element, outer: bool) -> Vec<Declaration>
         }
         if geometry.contains(&name) && !value.contains([';', '{', '}']) {
             let v = value.trim();
-            let _ = write!(css, "{name}:{v}{};", if v.parse::<f32>().is_ok() { "px" } else { "" });
+            match v.parse::<f32>() {
+                Ok(n) if n >= 0.0 || matches!(name, "x" | "y" | "cx" | "cy") => {
+                    let _ = write!(css, "{name}:{v}px;");
+                }
+                Ok(_) => {}
+                Err(_) if crate::cssom::accepts(name, &crate::tokenizer::tokenize(v)) => {
+                    let _ = write!(css, "{name}:{v};");
+                }
+                Err(_) => {}
+            }
         } else if SVG_PROPERTIES.contains(&name) && !value.contains([';', '{', '}']) {
             let unit = if SVG_LENGTHS.contains(&name) && value.trim().parse::<f32>().is_ok() { "px" } else { "" };
             let _ = write!(css, "{name}:{}{unit};", value.trim());
@@ -52,7 +61,7 @@ pub fn svg_presentation_attributes(e: &Element, outer: bool) -> Vec<Declaration>
             if let Some(t) = transform(value) {
                 let _ = write!(css, "transform:{t};");
             }
-        } else if e.name == "svg" && matches!(name, "width" | "height") {
+        } else if e.name == "svg" && outer && matches!(name, "width" | "height") {
             if let Some(d) = parse_dimension(value) {
                 let _ = write!(css, "{name}:{d};");
             }
@@ -150,7 +159,7 @@ pub fn math_length(v: &str) -> Option<bool> {
 }
 
 pub fn presentational_hints(doc: &Document, n: NodeId, e: &Element) -> Vec<Declaration> {
-    if e.attrs.is_empty() && !matches!(e.name.as_str(), "td" | "th") {
+    if e.attrs.is_empty() && !matches!(e.name.as_str(), "td" | "th" | "body" | "tr" | "thead" | "tbody" | "tfoot" | "colgroup" | "img") {
         return Vec::new();
     }
     let mut css = String::new();
@@ -172,19 +181,32 @@ pub fn presentational_hints(doc: &Document, n: NodeId, e: &Element) -> Vec<Decla
         "hr" => color("color", "color"),
         _ => {}
     }
+    if name == "table" {
+        color("border-color", "bordercolor");
+    }
+    if matches!(name, "body" | "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th") {
+        if let Some(u) = e.attr("background").map(str::trim).filter(|u| !u.is_empty()) {
+            let _ = write!(css, "background-image:url(\"{}\");", u.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\a "));
+        }
+    }
 
+    // The chosen `<source>` says how large the image is, if it says anything.
+    let source = doc.sized_by.get(&n).and_then(|&s| doc.element(s));
+    let sized = source.unwrap_or(e);
+    // Nothing at all is no size for some.
+    let some = matches!(name, "table" | "td" | "th");
     let mut dimension = |prop: &str, attr: &str| {
-        if let Some(d) = e.attr(attr).and_then(parse_dimension) {
+        if let Some(d) = sized.attr(attr).and_then(parse_dimension).filter(|d| !some || name == "table" && attr == "height" || !matches!(&**d, "0px" | "0%")) {
             let _ = write!(css, "{prop}:{d};");
         }
     };
     match name {
-        "table" | "td" | "th" | "col" | "colgroup" | "hr" => {
+        "table" | "td" | "th" | "col" | "colgroup" | "hr" | "marquee" => {
             dimension("width", "width");
             dimension("height", "height");
         }
         "tr" | "thead" | "tbody" | "tfoot" => dimension("height", "height"),
-        "img" | "iframe" | "video" | "object" | "embed" | "svg" | "source" => {
+        "img" | "iframe" | "video" | "object" | "embed" | "svg" => {
             dimension("width", "width");
             dimension("height", "height");
         }
@@ -192,21 +214,27 @@ pub fn presentational_hints(doc: &Document, n: NodeId, e: &Element) -> Vec<Decla
             dimension("width", "width");
             dimension("height", "height");
         }
-        "body" => {
-            for (attr, sides) in [
-                ("marginwidth", ["margin-left", "margin-right"]),
-                ("leftmargin", ["margin-left", "margin-right"]),
-                ("marginheight", ["margin-top", "margin-bottom"]),
-                ("topmargin", ["margin-top", "margin-bottom"]),
-            ] {
-                sides.iter().for_each(|s| dimension(s, attr));
-            }
-        }
         _ => {}
     }
-    if matches!(name, "img" | "video") {
+    if name == "body" {
+        // Those of the frame around it count, too.
+        let around = if doc.margins.is_empty() { None } else { doc.margins.get(&doc.root(n)) };
+        let around = |i: usize| around.and_then(|m| m[i].as_deref()).and_then(pixels);
+        let own = |a: &str, b: &str| e.attr(a).and_then(pixels).or_else(|| e.attr(b).and_then(pixels));
+        if let Some(w) = own("marginwidth", "leftmargin").or_else(|| around(0)) {
+            let _ = write!(css, "margin-left:{w}px;margin-right:{w}px;");
+        }
+        if let Some(h) = own("marginheight", "topmargin").or_else(|| around(1)) {
+            let _ = write!(css, "margin-top:{h}px;margin-bottom:{h}px;");
+        }
+    }
+    if name == "iframe" && e.attr("frameborder").is_some_and(|v| integer(v).unwrap_or(0) == 0) {
+        css.push_str("border-width:0;");
+    }
+    let image = matches!(name, "img" | "object") || name == "input" && e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("image"));
+    if image || matches!(name, "video" | "embed") {
         // The attributes also give the aspect ratio while the image loads.
-        let num = |a: &str| e.attr(a).and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| *v > 0.0);
+        let num = |a: &str| sized.attr(a).and_then(parse_dimension).and_then(|v| v.strip_suffix("px")?.parse::<f32>().ok()).filter(|_| !matches!(name, "object" | "embed"));
         if let (Some(w), Some(h)) = (num("width"), num("height")) {
             let _ = write!(css, "aspect-ratio:auto {w}/{h};");
         }
@@ -215,8 +243,21 @@ pub fn presentational_hints(doc: &Document, n: NodeId, e: &Element) -> Vec<Decla
                 let _ = write!(css, "{a}:{d};{b}:{d};");
             }
         }
-        if let Some(b) = e.attr("border").and_then(parse_dimension) {
-            let _ = write!(css, "border:{b} solid;");
+        if let Some(b) = e.attr("border").filter(|_| image).and_then(pixels) {
+            let _ = write!(css, "border:{b}px solid;");
+        }
+    }
+
+    if name == "marquee" {
+        for (attr, a, b) in [("hspace", "margin-left", "margin-right"), ("vspace", "margin-top", "margin-bottom")] {
+            if let Some(d) = e.attr(attr).and_then(parse_dimension) {
+                let _ = write!(css, "{a}:{d};{b}:{d};");
+            }
+        }
+    }
+    if name == "canvas" {
+        if let (Some(w), Some(h)) = (e.attr("width").and_then(pixels), e.attr("height").and_then(pixels)) {
+            let _ = write!(css, "aspect-ratio:auto {w}/{h};");
         }
     }
 
@@ -226,11 +267,20 @@ pub fn presentational_hints(doc: &Document, n: NodeId, e: &Element) -> Vec<Decla
             "table" | "img" | "iframe" | "object" | "embed" => match align {
                 "left" | "right" => drop(write!(css, "float:{align};")),
                 "center" if name == "table" => css.push_str("margin-left:auto;margin-right:auto;"),
-                "middle" | "absmiddle" => css.push_str("vertical-align:middle;"),
-                "top" | "texttop" => css.push_str("vertical-align:top;"),
+                "middle" | "center" => css.push_str("vertical-align:-webkit-baseline-middle;"),
+                "absmiddle" | "abscenter" => css.push_str("vertical-align:middle;"),
+                "absbottom" => css.push_str("vertical-align:bottom;"),
+                "top" => css.push_str("vertical-align:top;"),
+                "texttop" => css.push_str("vertical-align:text-top;"),
                 "bottom" | "baseline" => css.push_str("vertical-align:baseline;"),
                 _ => {}
             },
+            // It only places the legend.
+            "legend" => {
+                if let Some(a) = e.attr("align").filter(|a| ["left", "center", "right"].iter().any(|w| a.eq_ignore_ascii_case(w))) {
+                    let _ = write!(css, "justify-self:{a};");
+                }
+            }
             "hr" => match align {
                 "left" => css.push_str("margin-left:0;margin-right:auto;"),
                 "right" => css.push_str("margin-left:auto;margin-right:0;"),
@@ -253,11 +303,28 @@ pub fn presentational_hints(doc: &Document, n: NodeId, e: &Element) -> Vec<Decla
     match name {
         "table" => {
             if let Some(b) = e.attr("border") {
-                let w = b.trim().parse::<u32>().unwrap_or(1);
+                let w = pixels(b).unwrap_or(1);
                 let _ = write!(css, "border:{w}px outset;");
             }
-            if let Some(s) = e.attr("cellspacing").and_then(parse_dimension) {
-                let _ = write!(css, "border-spacing:{s};");
+            let framed = e.attr("frame").and_then(|f| {
+                const SIDES: [(&str, &str); 9] = [
+                    ("void", "hidden"), ("above", "outset hidden hidden"), ("below", "hidden hidden outset"), ("hsides", "outset hidden"),
+                    ("lhs", "hidden hidden hidden outset"), ("rhs", "hidden outset hidden hidden"), ("vsides", "hidden outset"),
+                    ("box", "outset"), ("border", "outset"),
+                ];
+                SIDES.iter().find(|s| s.0.eq_ignore_ascii_case(f)).map(|s| s.1)
+            });
+            let ruled = rules_of(e).is_some();
+            if ruled {
+                css.push_str("border-collapse:collapse;");
+            }
+            match framed {
+                Some(sides) => drop(write!(css, "border-width:1px;border-style:{sides};")),
+                None if ruled && e.attr("border").is_none() => css.push_str("border-style:hidden;"),
+                None => {}
+            }
+            if let Some(s) = e.attr("cellspacing").and_then(pixels) {
+                let _ = write!(css, "border-spacing:{s}px;");
             }
         }
         "td" | "th" => {
@@ -265,20 +332,28 @@ pub fn presentational_hints(doc: &Document, n: NodeId, e: &Element) -> Vec<Decla
                 css.push_str("white-space:nowrap;");
             }
             // Cell padding and borders come from attributes on the table.
-            let mut p = doc.parent(n);
-            while let Some(a) = p {
-                if doc.is_html(a, "table") {
-                    break;
+            if let Some(t) = table_of(doc, n) {
+                if let Some(d) = t.attr("cellpadding").and_then(pixels) {
+                    let _ = write!(css, "padding:{d}px;");
                 }
-                p = doc.parent(a);
+                let bordered = t.attr("border").is_some_and(|b| b.trim() != "0");
+                match rules_of(t) {
+                    Some("cols") => css.push_str("border-inline:1px solid;"),
+                    Some("all") => css.push_str("border:1px solid;"),
+                    None if bordered => css.push_str("border:1px inset;"),
+                    _ => {}
+                }
+                if let Some(c) = t.attr("bordercolor").and_then(legacy_color).filter(|_| bordered || rules_of(t).is_some()) {
+                    let _ = write!(css, "border-color:rgb({} {} {});", c.r, c.g, c.b);
+                }
             }
-            if let Some(t) = p.and_then(|p| doc.element(p)) {
-                if let Some(d) = t.attr("cellpadding").and_then(parse_dimension) {
-                    let _ = write!(css, "padding:{d};");
-                }
-                if t.attr("border").is_some_and(|b| b.trim() != "0") {
-                    css.push_str("border:1px inset;");
-                }
+        }
+        "tr" | "thead" | "tbody" | "tfoot" | "colgroup" => {
+            let rules = table_of(doc, n).and_then(rules_of);
+            match (name, rules) {
+                ("tr", Some("rows")) | ("thead" | "tbody" | "tfoot", Some("groups")) => css.push_str("border-block:1px solid;"),
+                ("colgroup", Some("groups")) => css.push_str("border-inline:1px solid;"),
+                _ => {}
             }
         }
         "font" => {
@@ -292,6 +367,9 @@ pub fn presentational_hints(doc: &Document, n: NodeId, e: &Element) -> Vec<Decla
         "ol" | "ul" | "li" => {
             if let Some(t) = e.attr("type") {
                 let kw = match t {
+                    // Lists without numbers have only the others.
+                    "1" | "a" | "A" | "i" | "I" if name == "ul" => "",
+                    t if name == "ol" && t.len() > 1 => "",
                     "1" => "decimal",
                     "a" => "lower-alpha",
                     "A" => "upper-alpha",
@@ -328,12 +406,41 @@ pub fn presentational_hints(doc: &Document, n: NodeId, e: &Element) -> Vec<Decla
     parse_declarations(&css)
 }
 
+/// The table that something of a table is in.
+fn table_of(doc: &Document, n: NodeId) -> Option<&Element> {
+    std::iter::successors(doc.parent(n), |&p| doc.parent(p)).find(|&p| doc.is_html(p, "table")).and_then(|p| doc.element(p))
+}
+/// Between what a table has lines.
+fn rules_of(table: &Element) -> Option<&'static str> {
+    let rules = table.attr("rules")?;
+    ["none", "groups", "rows", "cols", "all"].into_iter().find(|r| r.eq_ignore_ascii_case(rules))
+}
+
 /// "Rules for parsing dimension values": pixels or a percentage.
 fn parse_dimension(s: &str) -> Option<String> {
     let s = s.trim_start();
-    let end = s.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(s.len());
-    let v: f32 = s[..end].parse().ok()?;
+    let whole = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let part = s[whole..].strip_prefix('.').map_or(0, |r| 1 + r.find(|c: char| !c.is_ascii_digit()).unwrap_or(r.len()));
+    let end = whole + part;
+    let v: f32 = s[..whole].parse::<f32>().ok()? + if part > 1 { s[whole..end].parse::<f32>().unwrap_or(0.0) } else { 0.0 };
     Some(if s[end..].starts_with('%') { format!("{v}%") } else { format!("{v}px") })
+}
+
+/// "Rules for parsing integers".
+fn integer(s: &str) -> Option<i64> {
+    let s = s.trim_start_matches([' ', '\t', '\n', '\r', '\x0c']);
+    let (sign, rest) = match s.as_bytes().first()? {
+        b'-' => (-1, &s[1..]),
+        b'+' => (1, &s[1..]),
+        _ => (1, s),
+    };
+    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    rest[..end].parse::<i64>().ok().map(|v| v * sign)
+}
+
+/// "Rules for parsing non-negative integers".
+fn pixels(s: &str) -> Option<i64> {
+    integer(s).filter(|v| *v >= 0)
 }
 
 fn font_size(s: &str) -> Option<&'static str> {

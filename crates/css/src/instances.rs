@@ -147,7 +147,7 @@ mod tests {
         let doc = rustium_html::parse(html, false);
         let id = |i: &str| doc.descendants(rustium_dom::Document::ROOT).find(|&n| doc.attr(n, "id") == Some(i)).unwrap();
         let css = Stylesheet::parse("#u{stroke-width:7} path{stroke-opacity:.5}");
-        let t = Stylist::new(&[Rc::new(css)], Viewport::default(), false, false)
+        let t = Stylist::new(&[Rc::new(css)], Viewport::default(), false, false, false)
             .style_document(&doc, &MatchContext::default(), &NoFonts, None);
         let i = t.instance(id("u")).unwrap();
         assert_eq!(i.target, Some(id("a")));

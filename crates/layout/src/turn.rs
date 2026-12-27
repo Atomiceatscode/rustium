@@ -211,6 +211,10 @@ impl Fragment {
         self.padding = t.sides(&self.padding);
         self.margin = t.sides(&self.margin);
         self.outside = t.sides(&self.outside);
+        self.area = self.area.take().map(|a| Box::new(t.sides(&a)));
+        if let Some(b) = &mut self.beyond {
+            (b.sizes, b.border) = (t.sides(&b.sizes), t.sides(&b.border));
+        }
         let turned = |b: Option<f32>, flip: bool, room: f32| b.map(|b| if flip { room - b } else { b });
         let (down, across) = ([self.first_baseline, self.last_baseline], self.side_baselines);
         [self.first_baseline, self.last_baseline] = if t.swap { across.map(|b| turned(b, t.flip_y, room.0)) } else { down.map(|b| turned(b, t.flip_y, room.1)) };
@@ -314,11 +318,14 @@ impl Layouter<'_> {
         let e = self.edges(id, c.cbw);
         let mut f = if t.swap {
             let room = c.cbh.unwrap_or_else(|| self.view_along(inner));
-            let width = c.height.map_or(Width::Shrink(room), Width::Exact);
+            let width = c.height.map_or(Width::Shrink(room + e.shared), Width::Exact);
             let height = if let Width::Exact(w) = c.width { Some(w) } else { None };
             let k = Constraint { cbw: room, cbh: Some(c.cbw), width, height, auto_height: false, auto_width: c.auto_height, loose: false, unlimited: false };
             self.layout(inner, k)
         } else {
+            if e.shared != 0.0 {
+                self.reach = Some((inner, e.shared));
+            }
             self.layout(inner, c)
         };
         f.turn(t);

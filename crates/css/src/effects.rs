@@ -15,6 +15,11 @@ use std::rc::Rc;
 /// The name that the root element has for view transitions if the page says
 /// nothing about it. Scripts see `root`.
 pub const ROOT_NAME: &str = "-rustium-root";
+/// A property of the box that shows the view transition of an element: it is
+/// not a part of the contents.
+pub const APART: &str = "-rustium-apart";
+/// The same for one that animations make a stacking context.
+pub const STACKED: &str = "-rustium-stacked";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Filter {
@@ -41,6 +46,10 @@ fn negative(c: &Cur) -> bool {
 
 /// A `<filter-value-list>`; `none` is an empty one.
 pub fn filters(value: &[Token], units: Units) -> Option<Vec<Filter>> {
+    filters_in(value, units, false)
+}
+/// The same, where sums can be `beyond` what the functions take.
+fn filters_in(value: &[Token], units: Units, beyond: bool) -> Option<Vec<Filter>> {
     let mut c = Cur::new(value, units);
     if c.eat_ident("none") {
         return c.done().then(Vec::new);
@@ -60,6 +69,9 @@ pub fn filters(value: &[Token], units: Units) -> Option<Vec<Filter>> {
             if a.done() {
                 return Some(1.0);
             }
+            if beyond {
+                return a.number();
+            }
             if negative(a) {
                 return None;
             }
@@ -72,6 +84,7 @@ pub fn filters(value: &[Token], units: Units) -> Option<Vec<Filter>> {
         const ANY: f32 = f32::INFINITY;
         out.push(match f.as_str() {
             "blur" if a.done() => Filter::Blur(0.0),
+            "blur" if beyond => Filter::Blur(a.length()?),
             "blur" if negative(&a) => return None,
             "blur" => Filter::Blur(a.length()?.max(0.0)),
             "brightness" => Filter::Brightness(amount(&mut a, ANY)?),
@@ -88,14 +101,14 @@ pub fn filters(value: &[Token], units: Units) -> Option<Vec<Filter>> {
             "drop-shadow" => {
                 let mut color = a.color();
                 let (x, y) = (a.length()?, a.length()?);
-                if negative(&a) {
+                if negative(&a) && !beyond {
                     return None;
                 }
                 let blur = a.length().unwrap_or(0.0);
                 if color.is_none() {
                     color = a.color();
                 }
-                Filter::DropShadow(x, y, blur.max(0.0), color.flatten())
+                Filter::DropShadow(x, y, if beyond { blur } else { blur.max(0.0) }, color.flatten())
             }
             "url" => match a.bump()? {
                 Token::String(u) => Filter::Url(u.clone()),
@@ -156,20 +169,24 @@ fn blend_filters(a: &[Filter], b: &[Filter], x: f32, y: f32, mix: &dyn Fn(Color,
             // Sums count from the value that has no effect.
             let rest = 1.0 - x - y;
             let v = |p: f32, q: f32, zero: f32| p * x + q * y + zero * rest;
-            let part = |p: f32, q: f32| v(p, q, 0.0).clamp(0.0, 1.0);
+            // Only what is shown has limits, and not a sum on the way there.
+            let sum = rest.abs() > 1e-3;
+            let within = |v: f32, most: f32| if sum { v } else { v.clamp(0.0, most) };
+            let part = |p: f32, q: f32| within(v(p, q, 0.0), 1.0);
+            const ANY: f32 = f32::INFINITY;
             Some(match (p, q) {
-                (Filter::Blur(p), Filter::Blur(q)) => Filter::Blur(v(p, q, 0.0).max(0.0)),
-                (Filter::Brightness(p), Filter::Brightness(q)) => Filter::Brightness(v(p, q, 1.0).max(0.0)),
-                (Filter::Contrast(p), Filter::Contrast(q)) => Filter::Contrast(v(p, q, 1.0).max(0.0)),
-                (Filter::Saturate(p), Filter::Saturate(q)) => Filter::Saturate(v(p, q, 1.0).max(0.0)),
-                (Filter::Opacity(p), Filter::Opacity(q)) => Filter::Opacity(v(p, q, 1.0).clamp(0.0, 1.0)),
+                (Filter::Blur(p), Filter::Blur(q)) => Filter::Blur(within(v(p, q, 0.0), ANY)),
+                (Filter::Brightness(p), Filter::Brightness(q)) => Filter::Brightness(within(v(p, q, 1.0), ANY)),
+                (Filter::Contrast(p), Filter::Contrast(q)) => Filter::Contrast(within(v(p, q, 1.0), ANY)),
+                (Filter::Saturate(p), Filter::Saturate(q)) => Filter::Saturate(within(v(p, q, 1.0), ANY)),
+                (Filter::Opacity(p), Filter::Opacity(q)) => Filter::Opacity(within(v(p, q, 1.0), 1.0)),
                 (Filter::HueRotate(p), Filter::HueRotate(q)) => Filter::HueRotate(v(p, q, 0.0)),
                 (Filter::Grayscale(p), Filter::Grayscale(q)) => Filter::Grayscale(part(p, q)),
                 (Filter::Invert(p), Filter::Invert(q)) => Filter::Invert(part(p, q)),
                 (Filter::Sepia(p), Filter::Sepia(q)) => Filter::Sepia(part(p, q)),
                 (Filter::DropShadow(a, b, c, d), Filter::DropShadow(e, f, g, h)) => {
                     let color = mix(d.unwrap_or(Color::BLACK), h.unwrap_or(Color::BLACK));
-                    Filter::DropShadow(v(a, e, 0.0), v(b, f, 0.0), v(c, g, 0.0).max(0.0), Some(color))
+                    Filter::DropShadow(v(a, e, 0.0), v(b, f, 0.0), within(v(c, g, 0.0), ANY), Some(color))
                 }
                 (p, q) if p == q => p,
                 _ => return None,
@@ -932,6 +949,11 @@ pub fn settle(name: &str, value: &[Token], units: Units, current: Option<Color>)
                 position(&mut c).filter(|_| c.done()).map(|p| pair_text(&p))
             }
         },
+        "border-image-slice" | "border-image-width" | "border-image-outset" => return crate::border_image::settled(value, units).map(Some),
+        "border-image-source" if current.is_some() && !matches!(value, [Token::Function(f), ..] if f.contains("image")) => {
+            let mut c = Cur::new(value, units);
+            return crate::properties::image(&mut c).filter(|_| c.done()).zip(current).map(|(i, now)| Some(crate::cssom::image(&i, now)));
+        }
         "mix-blend-mode" => word(&BLENDS),
         "clip" => match value {
             [Token::Ident(k)] if k.eq_ignore_ascii_case("auto") => Some("auto".into()),
@@ -971,7 +993,7 @@ pub fn settle(name: &str, value: &[Token], units: Units, current: Option<Color>)
 pub fn blend(name: &str, a: &[Token], b: &[Token], x: f32, y: f32, mix: &dyn Fn(Color, Color) -> Color) -> Option<Rc<[Token]>> {
     let units = Units::default();
     let s = match name {
-        "filter" | "backdrop-filter" => filter_text(&blend_filters(&filters(a, units)?, &filters(b, units)?, x, y, mix)?, None),
+        "filter" | "backdrop-filter" => filter_text(&blend_filters(&filters_in(a, units, true)?, &filters_in(b, units, true)?, x, y, mix)?, None),
         "d" => {
             let data = |t: &[Token]| match t {
                 [Token::Function(f), Token::String(d), ..] if f.eq_ignore_ascii_case("path") => Some(d.to_string()),
@@ -981,6 +1003,7 @@ pub fn blend(name: &str, a: &[Token], b: &[Token], x: f32, y: f32, mix: &dyn Fn(
         }
         "clip-path" => clip_path_text(&blend_clip(&clip_path(a, units)?, &clip_path(b, units)?, x, y)?),
         "shape-outside" => shape_text(&blend_clip(&outside(a, units)?, &outside(b, units)?, x, y)?, RefBox::Margin),
+        "border-image-slice" | "border-image-width" | "border-image-outset" => crate::border_image::between(a, b, x, y)?,
         "shape-margin" => crate::cssom::lp(&least(one_length(a, units)?.scale(x).add(one_length(b, units)?.scale(y)))),
         "offset-distance" => crate::cssom::lp(&one_length(a, units)?.scale(x).add(one_length(b, units)?.scale(y))),
         "shape-image-threshold" => match (a, b) {
@@ -1122,6 +1145,7 @@ impl ComputedStyle {
     pub fn is_effect(&self) -> bool {
         self.raw.iter().any(|(n, v)| match *n {
             "filter" | "backdrop-filter" | "clip-path" | "mix-blend-mode" | "isolation" | "perspective" | "transform-style" => true,
+            STACKED => true,
             "view-transition-name" => !has(v, &["none", ROOT_NAME]),
             "contain" => self.can_contain() && !self.display.is_inline_box() && has(v, &CONTAINED),
             "content-visibility" => !self.display.is_inline_box() && self.content_visibility() != crate::style::Skipping::Never,

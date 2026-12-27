@@ -20,6 +20,19 @@ pub struct Viewport {
     pub floats: bool,
     /// Scripts do not run.
     pub no_script: bool,
+    /// What units take from the root element.
+    pub root: RootLook,
+    /// Lines run from top to bottom, for `vi` and `vb`.
+    pub vertical: bool,
+}
+
+/// What units take from the root element, once it has a style.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct RootLook {
+    pub font: Option<crate::values::FontSizes>,
+    pub line: f32,
+    /// The width and height that its scroll bars always take.
+    pub bars: (f32, f32),
 }
 
 impl Viewport {
@@ -30,7 +43,7 @@ impl Viewport {
 
 impl Default for Viewport {
     fn default() -> Self {
-        Self { width: 1280.0, height: 720.0, scale: 1.0, dark: false, container: (None, None), screen: (0.0, 0.0), floats: false, no_script: false }
+        Self { width: 1280.0, height: 720.0, scale: 1.0, dark: false, container: (None, None), screen: (0.0, 0.0), floats: false, no_script: false, root: RootLook::default(), vertical: false }
     }
 }
 
@@ -226,6 +239,7 @@ fn condition(t: &[Token], leaf: &dyn Fn(&[Token]) -> Option<bool>) -> Option<boo
             Token::OpenParen => {
                 let inner = trim(&t[1..end]);
                 let nested = matches!(inner.first(), Some(Token::OpenParen))
+                    || matches!(inner.first(), Some(Token::Function(f)) if matches!(&**f, "selector" | "font-tech" | "font-format" | "at-rule" | "named-feature"))
                     || inner.first().is_some_and(|t| t.is_ident("not"));
                 if nested { condition(inner, leaf) } else { leaf(inner) }.unwrap_or(false)
             }

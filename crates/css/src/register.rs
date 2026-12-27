@@ -185,7 +185,7 @@ impl Kind {
                 let property = if *self == Kind::Transform { "transform" } else { "background-image" };
                 // Mathematics is worked out as far as it can be.
                 let mut t = crate::grammar::arrange(property, &t).map_or(t.clone(), |t| t.into_owned());
-                if let [Token::Url(u)] = &t[..] {
+                if let Some(u) = t.first().and_then(|f| if let Token::Url(u) = f { Some(u) } else { None }).filter(|u| t.len() == 1 && !u.contains('\u{1}')) {
                     t = vec![Token::Function("url".into()), Token::String(u.clone()), Token::CloseParen];
                 }
                 if let (Kind::Transform, Some(Token::Function(f))) = (self, t.first_mut()) {

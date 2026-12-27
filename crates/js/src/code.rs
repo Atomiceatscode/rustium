@@ -266,6 +266,9 @@ pub struct Source {
     /// What imports are relative to; the URL, or that of the script which
     /// passed this text to `eval`.
     pub base: String,
+    /// What the host wants to know about code that begins requests; code from
+    /// `eval` has that of the script which made it.
+    pub host: Option<Rc<dyn std::any::Any>>,
     pub first_line: u32,
     /// Where lines start, found when first needed.
     pub lines: OnceCell<Vec<u32>>,

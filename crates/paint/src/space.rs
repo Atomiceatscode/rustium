@@ -4,6 +4,7 @@
 use crate::canvas::{Bounds, Canvas, Clip, Matrix, Rect};
 use crate::mix_matrices;
 use rustium_css::style::{ComputedStyle, Transform};
+use rustium_css::tokenizer::Token;
 
 /// A 4×4 matrix in the order of CSS `matrix3d()`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,6 +60,26 @@ impl Space {
             let (col, row) = (i / 4, i % 4);
             (0..4).map(|k| a[k * 4 + row] * b[col * 4 + k]).sum()
         }))
+    }
+    /// What undoes it, if anything can.
+    pub fn inverse(&self) -> Option<Space> {
+        let mut m: [[f64; 8]; 4] = std::array::from_fn(|r| std::array::from_fn(|c| if c < 4 { self.0[c * 4 + r] as f64 } else { (c - 4 == r) as u8 as f64 }));
+        for c in 0..4 {
+            let best = (c..4).max_by(|&a, &b| m[a][c].abs().total_cmp(&m[b][c].abs()))?;
+            m.swap(c, best);
+            let by = m[c][c];
+            if by.abs() < 1e-9 {
+                return None;
+            }
+            m[c].iter_mut().for_each(|v| *v /= by);
+            let row = m[c];
+            for (r, other) in m.iter_mut().enumerate().filter(|(r, _)| *r != c) {
+                let _ = r;
+                let by = other[c];
+                other.iter_mut().zip(row).for_each(|(v, w)| *v -= by * w);
+            }
+        }
+        Some(Space(std::array::from_fn(|i| m[i % 4][4 + i / 4] as f32)))
     }
     /// Whether nothing leaves the plane.
     pub fn is_flat(&self) -> bool {
@@ -226,6 +247,29 @@ pub const SPACES: rustium_layout::Spaces = rustium_layout::Spaces {
         [r.x0, r.y0, r.x1, r.y1]
     },
 };
+
+impl Space {
+    /// Nothing can be seen of what a matrix without an inverse is for.
+    pub fn det(&self) -> f32 {
+        let m = &self.0;
+        let two = |a: usize, b: usize, i: usize, j: usize| m[a + i] * m[b + j] - m[a + j] * m[b + i];
+        let s = [two(0, 4, 0, 1), two(0, 4, 0, 2), two(0, 4, 0, 3), two(0, 4, 1, 2), two(0, 4, 1, 3), two(0, 4, 2, 3)];
+        let c = [two(8, 12, 0, 1), two(8, 12, 0, 2), two(8, 12, 0, 3), two(8, 12, 1, 2), two(8, 12, 1, 3), two(8, 12, 2, 3)];
+        s[0] * c[5] - s[1] * c[4] + s[2] * c[3] + s[3] * c[2] - s[4] * c[1] + s[5] * c[0]
+    }
+}
+
+/// The transform of a box, about the origin in the area that `transform-box`
+/// tells. `r` is its border box.
+pub fn box_space(f: &rustium_layout::Fragment, r: Rect) -> Space {
+    let s = &f.style;
+    let inner = |v: &std::rc::Rc<[Token]>| v.iter().any(|t| t.is_ident("content-box") || t.is_ident("fill-box"));
+    if s.raw.is_empty() || !s.raw("transform-box").is_some_and(inner) {
+        return transform_space(s, r);
+    }
+    let side = |i: usize| s.border(i) + f.padding[i];
+    transform_space(s, r.inset(side(0), side(1), side(2), side(3)))
+}
 
 /// The combined transform of a box, about its transform origin.
 pub fn transform_space(s: &ComputedStyle, r: Rect) -> Space {

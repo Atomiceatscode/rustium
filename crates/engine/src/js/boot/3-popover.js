@@ -56,7 +56,7 @@ function focusPopover(e) {
 function mayToggle(e, shown, loud) {
   if (e.popover === null) { if (loud) throw popoverError('NotSupportedError', "Not supported on elements that do not have a valid value for the 'popover' attribute."); return false; }
   if (isShown(e) !== shown) return false;
-  const bad = !e.isConnected ? 'Invalid on disconnected popover elements.' : !isActive(e) ? 'Invalid for popovers within documents that are not fully active.'
+  const bad = !e.isConnected ? 'Invalid on disconnected popover elements.' : !shown && !isActive(e) ? 'Invalid for popovers within documents that are not fully active.'
     : isTag(e, 'dialog') && isModal(e) ? 'The dialog is already open as modal, and therefore cannot be opened as a popover.' : null;
   if (bad && loud) throw popoverError('InvalidStateError', bad);
   return !bad;

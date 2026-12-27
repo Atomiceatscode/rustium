@@ -676,14 +676,23 @@ impl<'a> Substitution<'a> {
         let mut from = 0;
         let mut taint = false;
         for end in pieces(args, &Token::Semicolon).into_iter().chain([args.len()]) {
-            let p = trim(&args[from.min(end)..end]);
+            let p = &args[from.min(end)..end];
             from = end + 1;
-            if p.is_empty() {
+            if trim(p).is_empty() {
                 continue;
             }
             let colon = *pieces(p, &Token::Colon).first()?;
-            let (test, value) = (trim(&p[..colon]), trim(&p[colon + 1..]));
-            let holds = matches!(test, [w] if w.is_ident("else")) || self.group(test, false, &mut taint).flatten() == Some(true);
+            // Space behind the value stays.
+            let (test, value) = (trim(&p[..colon]), &p[colon + 1..]);
+            let value = &value[value.iter().take_while(|t| **t == Token::Whitespace).count()..];
+            if !pieces(p, &Token::Delim('!')).is_empty() {
+                return None;
+            }
+            let given = match test {
+                [Token::Function(f), ..] if f.eq_ignore_ascii_case("var") => self.replace(test).map(|v| strip(v).0),
+                _ => None,
+            };
+            let holds = matches!(given.as_deref().map(trim).unwrap_or(test), [w] if w.is_ident("else")) || self.group(test, false, &mut taint).flatten() == Some(true);
             if holds {
                 let v = self.replace(value)?;
                 return Some(if taint { marked(v) } else { v });
@@ -864,7 +873,7 @@ mod tests {
     fn value(css: &str) -> Option<String> {
         let doc = rustium_html::parse("<p id=x data-n=5 data-self='attr(data-self type(*))'>", false);
         let sheet = Rc::new(Stylesheet::parse(&format!("html {{ --up: 1 }} p {{ {css} }}")));
-        let stylist = Stylist::new(&[sheet], Viewport::default(), false, false);
+        let stylist = Stylist::new(&[sheet], Viewport::default(), false, false, false);
         let tree = stylist.style_document(&doc, &MatchContext::default(), &NoFonts, None);
         let n = doc.descendants(Document::ROOT).find(|&n| doc.attr(n, "id") == Some("x")).unwrap();
         tree.get(n).unwrap().text.vars.get("--x").map(|v| token_text(v))

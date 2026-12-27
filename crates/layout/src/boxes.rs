@@ -43,7 +43,7 @@ pub enum Replaced {
     Image { url: Rc<str>, alt: Rc<str> },
     /// An `<svg>` element and the size of its `viewBox`. The children of the
     /// box are what its `foreignObject` elements contain.
-    Svg { view: Option<(f32, f32)> },
+    Svg { view: Option<(f32, f32)>, size: (Option<f32>, Option<f32>) },
     /// The name of the pixels, and their size.
     Canvas { key: Rc<str>, size: (f32, f32) },
     /// Another document, whose size says nothing about its proportions.
@@ -108,6 +108,8 @@ pub struct BoxNode {
     pub control: Option<Rc<ControlSize>>,
     /// An automatic width fits the content even where blocks would stretch.
     pub fits_content: bool,
+    /// Fieldsets are always formatted by themselves.
+    pub is_fieldset: bool,
     /// The `<legend>` that interrupts a fieldset's border.
     pub legend: Option<BoxId>,
     /// Table cell spans, from the DOM.
@@ -331,7 +333,10 @@ struct Counter {
     value: i32,
 }
 
-fn node(kind: BoxKind, style: Rc<ComputedStyle>, node: Option<NodeId>, children: Vec<BoxId>) -> BoxNode {
+/// The image that stands for those that could not be loaded.
+pub const BROKEN: &str = "rustium:broken";
+
+pub(crate) fn node(kind: BoxKind, style: Rc<ComputedStyle>, node: Option<NodeId>, children: Vec<BoxId>) -> BoxNode {
     BoxNode {
         kind,
         style,
@@ -340,6 +345,7 @@ fn node(kind: BoxKind, style: Rc<ComputedStyle>, node: Option<NodeId>, children:
         marker: None,
         control: None,
         fits_content: false,
+        is_fieldset: false,
         legend: None,
         colspan: 1,
         first_line: None,
@@ -547,6 +553,27 @@ impl Builder<'_> {
         self.groups[i].1 = l;
     }
 
+    /// Elements with a view transition of their own keep it to themselves.
+    fn scoped(&self, n: NodeId, style: &mut Rc<ComputedStyle>) {
+        let word = |w: &str| Token::Ident(w.into());
+        if self.doc.parent(n).is_some_and(|p| self.doc.shadow(p).is_some() && self.doc.scopes.iter().any(|s| s.overlay == Some(p))) {
+            let s = Rc::make_mut(style);
+            s.position = Position::Absolute;
+            s.set_raw(rustium_css::effects::APART, Some([word("auto")].into()));
+        }
+        let Some(scope) = self.doc.scope(n) else { return };
+        let s = Rc::make_mut(style);
+        let mut all: Vec<Token> = s.raw("contain").into_iter().flat_map(|v| v.iter()).filter(|t| !t.is_ident("none")).cloned().collect();
+        all.extend([Token::Whitespace, word("layout")]);
+        if let Some((w, h)) = scope.size {
+            all.extend([Token::Whitespace, word("size")]);
+            for (name, v) in [("contain-intrinsic-width", w), ("contain-intrinsic-height", h)] {
+                s.set_raw(name, Some([Token::Dimension(v, "px".into())].into()));
+            }
+        }
+        s.set_raw("contain", Some(all.into()));
+    }
+
     fn own_element(&mut self, n: NodeId, out: &mut Vec<BoxId>, depth: usize) {
         let Some(e) = self.doc.element(n) else { return };
         let Some(mut style) = self.styles.get(n).cloned() else { return };
@@ -557,7 +584,10 @@ impl Builder<'_> {
         if skips {
             let s = Rc::make_mut(&mut style);
             s.skipped = true;
-            s.remembered = self.bars.remembered.get(&n).map_or([None; 2], |r| r.map(Some));
+            s.remembered = self.bars.remembered.get(&n).copied().unwrap_or_default();
+            if s.is_vertical() {
+                s.remembered.swap(0, 1);
+            }
         }
         let skips = skips && !self.bars.opened.contains(&n);
         if e.state.layer != 0 && !self.on_top {
@@ -567,6 +597,9 @@ impl Builder<'_> {
         if self.doc.overlay.is_some() && self.doc.parent(n) == self.doc.overlay {
             // It covers the window, wherever the page is scrolled to.
             Rc::make_mut(&mut style).position = Position::Fixed;
+        }
+        if !self.doc.scopes.is_empty() {
+            self.scoped(n, &mut style);
         }
         self.count(&style, depth);
         self.count_items(n, &style, depth);
@@ -583,6 +616,71 @@ impl Builder<'_> {
         }
         // It represents nothing at all.
         if e.is_html("embed") && !e.state.framed && e.current_src.is_none() && ["src", "type"].iter().all(|a| self.doc.attr(n, a).is_none()) {
+            self.leave(depth);
+            return;
+        }
+        // An image that is none is a box around its text. It is as large as it
+        // should be if there is no text, or in old pages.
+        let given = |a: &str| e.attr(a).is_some_and(|v| !v.trim().is_empty());
+        let none = e.is_html("img") && (e.state.broken || e.current_src.as_deref().is_none_or(str::is_empty) && !given("src") && !given("srcset")) && shown_instead(e, &style).is_none();
+        let alt = e.attr("alt");
+        let words = alt.or(e.attr("title")).unwrap_or("");
+        let sides = [&style.width, &style.height].into_iter().filter(|s| !matches!(s, Size::Auto)).count();
+        let quirks = self.doc.quirks == rustium_dom::QuirksMode::Quirks;
+        let sized = if quirks { sides > 0 } else { sides == 2 && alt.is_none_or(str::is_empty) };
+        let icon = e.state.broken && (sized || alt != Some("")) || !words.is_empty();
+        if none && (sized || icon) {
+            let mut style = style;
+            if !sized && style.display == Display::Inline {
+                let s = Rc::make_mut(&mut style);
+                (s.width, s.height) = (Size::Auto, Size::Auto);
+            }
+            if sized && sides == 1 {
+                let s = Rc::make_mut(&mut style);
+                (s.aspect_ratio, s.aspect_auto) = (s.aspect_ratio.or(Some(1.0)), false);
+            }
+            let display = match style.display {
+                Display::Inline | Display::InlineTable => Some(Display::InlineBlock),
+                d if d.is_table_part() || d.is_table() || d == Display::TableCaption => Some(Display::Block),
+                _ => None,
+            };
+            if let Some(d) = display {
+                Rc::make_mut(&mut style).display = d;
+            }
+            let plain = Rc::new(ComputedStyle::inherit_from(&style));
+            let small = |s: &Size| matches!(s, Size::Lp(l) if !l.has_pct() && l.resolve(0.0) < 18.0);
+            let framed = sized && !small(&style.width) && !small(&style.height);
+            let mut kids = Vec::new();
+            if icon && (framed || !sized) {
+                let mut s = (*plain).clone();
+                (s.display, s.float) = (Display::Block, Float::Left);
+                (s.width, s.height) = (Size::Lp(Lp::px(16.0)), Size::Lp(Lp::px(16.0)));
+                let image = BoxKind::Replaced(Replaced::Image { url: BROKEN.into(), alt: "".into() });
+                kids.push(self.tree.push(node(image, Rc::new(s), None, Vec::new())));
+            }
+            if !words.trim().is_empty() {
+                self.text(words, &plain, None, &mut kids);
+            }
+            if framed {
+                let mut s = (*plain).clone();
+                s.display = Display::Block;
+                s.border_box = true;
+                s.height = Size::Lp(Lp::pct(1.0));
+                s.border_width = [1.0; 4];
+                s.border_style = [BorderStyle::Solid; 4];
+                s.border_color = [rustium_css::values::named_color("silver"); 4];
+                s.padding = std::array::from_fn(|_| Lp::px(1.0));
+                (s.overflow_x, s.overflow_y) = (Overflow::Hidden, Overflow::Hidden);
+                let s = Rc::new(s);
+                let (kind, inner) = self.block_container(&s, kids);
+                kids = vec![self.tree.push(node(kind, s, None, inner))];
+            }
+            // Its baseline is that of the text.
+            let cut = if style.display == Display::InlineBlock { Overflow::Clip } else { Overflow::Hidden };
+            let s = Rc::make_mut(&mut style);
+            (s.overflow_x, s.overflow_y) = (cut, cut);
+            let (kind, kids) = self.block_container(&style, kids);
+            out.push(self.tree.push(node(kind, style, Some(n), kids)));
             self.leave(depth);
             return;
         }
@@ -626,6 +724,7 @@ impl Builder<'_> {
         if fits_content {
             // Controls are never tables or parts of one (HTML §15.5.2).
             let display = match style.display {
+                d if e.is_html("button") && (d.is_table_part() || d == Display::TableCaption) => Some(Display::Block),
                 Display::Inline | Display::InlineTable | Display::TableCaption => Some(Display::InlineBlock),
                 d if d.is_table_part() => Some(Display::InlineBlock),
                 Display::Table => Some(Display::Block),
@@ -638,8 +737,22 @@ impl Builder<'_> {
                 Rc::make_mut(&mut style).display = d;
             }
         }
+        let is_column = matches!(style.display, Display::TableColumn | Display::TableColumnGroup);
+        if is_column && e.is_html("legend") && self.doc.parent(n).is_some_and(|p| self.doc.is_html(p, "fieldset")) {
+            Rc::make_mut(&mut style).display = Display::Block;
+        }
+        if e.is_html("fieldset") {
+            let display = match style.display {
+                Display::Inline | Display::InlineTable => Some(Display::InlineBlock),
+                d if d.is_table() || d.is_table_part() || d == Display::TableCaption => Some(Display::Block),
+                _ => None,
+            };
+            if let Some(d) = display {
+                Rc::make_mut(&mut style).display = d;
+            }
+        }
         if control.is_none() && !skips {
-            if style.is_list_item() {
+            if style.is_list_item() && !e.is_html("button") {
                 marker = self.marker(Some(n), &style);
                 if style.text.list_style_inside || style.display == Display::Inline {
                     marker = marker.and_then(|m| self.inside_marker(m, &mut kids));
@@ -679,7 +792,7 @@ impl Builder<'_> {
                 let b = self.tree.get(k);
                 b.node.is_some_and(|m| self.doc.is_html(m, "legend"))
                     && !matches!(b.kind, BoxKind::Text(_))
-                    && !b.style.is_floating()
+                    && b.style.float == Float::None
                     && !b.style.is_out_of_flow()
             };
             legend = kids.iter().position(is_legend).map(|i| kids.remove(i));
@@ -713,6 +826,7 @@ impl Builder<'_> {
             let b = &mut self.tree.nodes[out.last().expect("every box was just added").0 as usize];
             b.control = control.flatten().map(Rc::new);
             b.fits_content = fits_content;
+            b.is_fieldset = e.is_html("fieldset");
             b.legend = legend;
         }
     }
@@ -1303,6 +1417,9 @@ impl Builder<'_> {
 
     fn marker(&mut self, n: Option<NodeId>, style: &Rc<ComputedStyle>) -> Option<Rc<Marker>> {
         let style = n.and_then(|n| self.styles.pseudo(n, PseudoElement::Marker)).unwrap_or(style).clone();
+        if style.content.is_some() && !style.has_content() {
+            return None;
+        }
         let own_text = style.content.clone().map(|c| {
             let mut t = String::new();
             c.iter().for_each(|i| self.content_text(i, &style, &mut t));
@@ -1442,8 +1559,10 @@ impl Builder<'_> {
                     self.text(&value, style, None, out);
                 }
                 if by_content {
-                    // The arrows of a number.
-                    let extra = if ty == "number" && style.appearance == rustium_css::style::Appearance::TextField { 15.0 } else { 0.0 };
+                    // The arrows of a number, or the button that clears a search.
+                    let extra = if ty == "search" { 18.0 } else if ty == "number" && style.appearance == rustium_css::style::Appearance::TextField && style.raw("appearance").is_none() { 15.0 } else { 0.0 };
+                    // A hint has all the room.
+                    let extra = if value.is_empty() && e.attr("placeholder").is_some_and(|p| !p.is_empty()) { 0.0 } else { extra };
                     return Some(Some(ControlSize::Text { extra }));
                 }
                 Some(Some(ControlSize::Field { cols: number("size", 20.0) }))
@@ -1544,7 +1663,28 @@ fn replaced(n: NodeId, e: &Element) -> Option<Replaced> {
             v.split([' ', ',', '\t', '\n']).filter(|p| !p.is_empty()).filter_map(|p| p.parse().ok()).collect()
         };
         let view = e.attr("viewBox").map(numbers).filter(|v| v.len() == 4 && v[2] > 0.0 && v[3] > 0.0);
-        return Some(Replaced::Svg { view: view.map(|v| (v[2], v[3])) });
+        // The attributes say how large it is by itself, whatever the styles make of it.
+        let length = |name: &str| {
+            let tokens = rustium_css::tokenizer::tokenize(e.attr(name)?.trim());
+            let per = match &tokens[..] {
+                [Token::Number(_)] => 1.0,
+                [Token::Dimension(_, u)] => match &*u.to_ascii_lowercase() {
+                    "px" => 1.0,
+                    "in" => 96.0,
+                    "cm" => 96.0 / 2.54,
+                    "mm" => 96.0 / 25.4,
+                    "q" => 96.0 / 101.6,
+                    "pt" => 96.0 / 72.0,
+                    "pc" => 16.0,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            let (Token::Number(v) | Token::Dimension(v, _)) = &tokens[0] else { return None };
+            Some(v * per).filter(|v| *v >= 0.0)
+        };
+        let size = (length("width"), length("height"));
+        return Some(Replaced::Svg { view: view.map(|v| (v[2], v[3])), size });
     }
     if e.ns != Namespace::Html {
         return None;
@@ -1574,7 +1714,7 @@ fn replaced(n: NodeId, e: &Element) -> Option<Replaced> {
             };
             Some(Replaced::Canvas { key: format!("canvas:{}", n.0).into(), size: (side("width", 300.0), side("height", 150.0)) })
         }
-        "iframe" => Some(Replaced::Frame { key: format!("canvas:{}", n.0).into() }),
+        "iframe" | "frame" => Some(Replaced::Frame { key: format!("canvas:{}", n.0).into() }),
         "object" | "embed" if e.state.framed => Some(Replaced::Frame { key: format!("canvas:{}", n.0).into() }),
         "video" => Some(Replaced::Video { key: format!("video:{}", n.0).into(), poster: e.attr("poster").unwrap_or("").into() }),
         "audio" if e.attr("controls").is_some() => Some(Replaced::Video { key: format!("video:{}", n.0).into(), poster: "".into() }),

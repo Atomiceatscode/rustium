@@ -517,7 +517,7 @@ fn weak(vm: &mut Vm) {
             if !vm.is_callable(arg(args, 0)) {
                 return Err(vm.type_error("FinalizationRegistry: cleanup must be callable"));
             }
-            let k = Kind::FinalizationRegistry { callback: arg(args, 0), cells: Vec::new() };
+            let k = Kind::FinalizationRegistry { callback: arg(args, 0), cells: Default::default() };
             vm.create_from(t, P::FinalizationRegistry, k).map(Value::Obj)
         },
         P::FinalizationRegistry,

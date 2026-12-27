@@ -143,6 +143,8 @@ enum F {
     Undef,
     /// A node that has to be adjusted for shadow trees.
     Related,
+    /// An element of HTML.
+    Element,
     List,
     /// The pseudo-element it happened to, which scripts can't set. Inside it
     /// is a list of the element and the name of the pseudo-element.
@@ -189,7 +191,7 @@ fn own_fields(class: u32) -> &'static [(&'static str, F)] {
         c::PROGRESS_EVENT => &[("lengthComputable", Flag), ("loaded", Num), ("total", Num)],
         c::CLOSE_EVENT => &[("wasClean", Flag), ("code", Num), ("reason", Text)],
         c::STORAGE_EVENT => &[("key", Any), ("oldValue", Any), ("newValue", Any), ("url", Text), ("storageArea", Any)],
-        c::SUBMIT_EVENT => &[("submitter", Any)],
+        c::SUBMIT_EVENT => &[("submitter", Element)],
         c::FORM_DATA_EVENT => &[("formData", Undef)],
         c::TOGGLE_EVENT => &[("oldState", Text), ("newState", Text), ("source", Any)],
         c::ANIMATION_EVENT => &[("animationName", Text), ("elapsedTime", Real), ("pseudoElement", Text), ("pseudoTarget", Part), ("animation", Any)],
@@ -225,7 +227,7 @@ fn default_of(vm: &mut Vm, name: &str, f: F) -> Value {
         F::Flag => Value::Bool(false),
         F::Undef => Value::Undefined,
         F::List => Value::Obj(vm.new_array(Vec::new())),
-        F::Any | F::Related | F::Part => Value::Null,
+        F::Any | F::Related | F::Element | F::Part => Value::Null,
     }
 }
 
@@ -258,7 +260,23 @@ pub(crate) fn new_event(vm: &mut Vm, class: u32, kind: &str, bubbles: bool, canc
             d.fields.borrow_mut().push(v);
         }
     }
-    new_object(vm, class, 0, Some(Rc::new(d)))
+    let o = new_object(vm, class, 0, Some(Rc::new(d)));
+    own_trust(vm, o);
+    o
+}
+/// Gives an event its own `isTrusted`, which nobody can change.
+fn own_trust(vm: &mut Vm, o: ObjId) {
+    let v = match js(vm).is_trusted {
+        Some(v) => v,
+        None => {
+            let f = vm.new_native("get isTrusted", 0, |vm, this, _| Ok(Value::Bool(data(vm, this)?.trusted.get())));
+            let v = vm.accessor(Value::Obj(f), Value::Undefined);
+            js(vm).is_trusted = Some(v);
+            v
+        }
+    };
+    let key = vm.heap.key("isTrusted");
+    vm.put(o, key, v, rustium_js::heap::E | rustium_js::heap::ACCESSOR);
 }
 
 /// The constructors of all event classes.
@@ -296,6 +314,15 @@ pub(super) fn construct(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
                 }
                 F::Text => Value::Str(vm.to_string(v)?),
                 F::Flag => Value::Bool(vm.truthy(v)),
+                F::Element if v.is_nullish() => Value::Null,
+                F::Element => {
+                    let of = as_node(vm, v).map(|n| super::class_of(core(vm), n));
+                    if !of.is_some_and(|k| c::is_a(k, c::HTML_ELEMENT)) {
+                        let what = call_context(vm);
+                        return Err(vm.type_error(format!("{what}: Failed to read the '{name}' property from '{}Init': Failed to convert value to 'HTMLElement'.", c::CLASSES[class as usize].0)));
+                    }
+                    v
+                }
                 F::Related => {
                     d.related.set(as_node(vm, v));
                     v
@@ -313,7 +340,11 @@ pub(super) fn construct(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
             d.fields.borrow_mut().push(v);
         }
     }
-    super::construct(vm, class, 0, Some(Rc::new(d)))
+    let e = super::construct(vm, class, 0, Some(Rc::new(d)))?;
+    if let Value::Obj(o) = e {
+        own_trust(vm, o);
+    }
+    Ok(e)
 }
 
 fn data(vm: &mut Vm, this: Value) -> Res<Rc<EventData>> {
@@ -520,9 +551,13 @@ pub(crate) fn is_listened(vm: &mut Vm, kind: &str) -> bool {
     js(vm).listened.contains(&Str::from(kind)) || core(vm).animations_hear(kind)
 }
 
+/// Whether no script has been in this realm that could listen.
+pub(crate) fn is_deaf(vm: &mut Vm, kind: &str) -> bool {
+    js(vm).asleep.is_some() && !core(vm).animations_hear(kind)
+}
 /// Fires an event of a class. Returns false if it was cancelled.
 pub(crate) fn fire_of(vm: &mut Vm, t: Target, class: u32, kind: &str, fields: &[(&str, Value)]) -> bool {
-    if !is_listened(vm, kind) {
+    if !is_listened(vm, kind) || is_deaf(vm, kind) {
         return true;
     }
     let mark = vm.mark();
@@ -533,7 +568,7 @@ pub(crate) fn fire_of(vm: &mut Vm, t: Target, class: u32, kind: &str, fields: &[
 }
 /// Fires an event without details. Returns false if it was cancelled.
 pub(crate) fn fire_simple(vm: &mut Vm, t: Target, kind: &str, bubbles: bool, cancelable: bool) -> bool {
-    if !is_listened(vm, kind) {
+    if !is_listened(vm, kind) || is_deaf(vm, kind) {
         return true;
     }
     let mark = vm.mark();
@@ -924,6 +959,7 @@ pub(super) fn attribute_handler(vm: &mut Vm, n: NodeId, name: &str) {
         code = code.filter(|_| core(vm).may_inline(crate::policy::Inline::ScriptAttr, &asker, &c));
     }
     let code = code.map(Handler::Code);
+    super::ready(vm);
     put_handler(vm, t, kind, code);
 }
 
@@ -1050,6 +1086,10 @@ fn about(vm: &mut Vm, e: Value) -> (String, String, String, f64, f64) {
 /// Reports an error of which this much is known.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn report_as(vm: &mut Vm, message: &str, text: &str, file: &str, line: f64, column: f64, e: Value) {
+    // Pages do not get to know what is wrong with scripts of others.
+    let s = &js(vm).scripts;
+    let muted = if file.is_empty() { s.is_muted } else { s.muted.contains(file) };
+    let (message, file, line, column, e) = if muted { ("Script error.", "", 0.0, 0.0, Value::Null) } else { (message, file, line, column, e) };
     let mut handled = false;
     if is_listened(vm, "error") && !js(vm).reporting {
         js(vm).reporting = true;
@@ -1302,7 +1342,6 @@ pub(super) const DEFS: &[Def] = &[
             M::Get("bubbles", cell!(bubbles)),
             M::Get("cancelable", cell!(cancelable)),
             M::Get("composed", cell!(composed)),
-            M::Get("isTrusted", cell!(trusted)),
             M::Get("defaultPrevented", cell!(canceled)),
             M::Get("timeStamp", |vm, this, _| Ok(Value::Num(data(vm, this)?.time.get()))),
             M::GetSet(

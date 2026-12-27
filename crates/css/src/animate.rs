@@ -221,7 +221,7 @@ impl Easing {
                 let (mut lo, mut hi, mut s) = (0.0, 1.0, t);
                 for _ in 0..60 {
                     let x = curve(x1, x2, s);
-                    if (x - t).abs() < 1e-9 {
+                    if (x - t).abs() < 1e-13 {
                         break;
                     }
                     if x < t {
@@ -275,7 +275,14 @@ impl Easing {
                 Easing::Linear(p) => Some(points_text(&p)),
                 _ => None,
             },
-            Token::Function(f) if &**f == "steps" => Easing::parse(t).map(|e| e.to_string()),
+            Token::Function(f) if f.eq_ignore_ascii_case("steps") => {
+                let whole = t.iter().any(|t| t.is_ident("jump-start"));
+                Easing::parse(t).map(|e| if whole { e.to_string().replace(", start)", ", jump-start)") } else { e.to_string() })
+            }
+            Token::Function(f) if f.eq_ignore_ascii_case("cubic-bezier") && !t[1..].iter().any(|t| matches!(t, Token::Function(_))) => match Easing::parse(t)? {
+                Easing::Bezier(b) => Some(format!("cubic-bezier({})", b.map(long).join(", "))),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -539,7 +546,10 @@ pub fn has_transitions(s: &ComputedStyle) -> bool {
 /// The transitions of an element that take any time.
 pub fn transitions(s: &ComputedStyle) -> Vec<TransitionSpec> {
     if !has_transitions(s) {
-        return Vec::new();
+        // Those that have begun go on.
+        let names = s.raw("transition-property");
+        let ends = names.is_some_and(|v| !v.iter().any(|t| t.is_ident("all")));
+        return if ends { Vec::new() } else { vec![TransitionSpec { property: "all".into(), delay: 0.0, duration: 0.0, easing: Easing::ease(), discrete: true }] };
     }
     let one = |i: usize, property: Rc<str>| TransitionSpec {
         property,
@@ -574,17 +584,18 @@ pub fn targets(name: &str, s: &ComputedStyle) -> Vec<Rc<str>> {
         }
         let name = cssom::physical(cssom::canonical(name), s.text.course());
         if name == "all" {
-            out.extend(NAMES.iter().map(|&n| Rc::from(n)));
+            out.extend(NAMES.iter().filter(|n| **n != "background-position").map(|&n| Rc::from(n)));
+            out.extend(["background-position-x", "background-position-y"].map(Rc::from));
             let options = ["font-width", "font-kerning", "font-variant-caps", "font-feature-settings", "font-variation-settings"];
             out.extend(options.map(Rc::from));
             out.push("font-palette".into());
             let raw = s.raw.iter().chain(s.text.raw.iter()).map(|r| r.0).filter(|r| *r != "font-palette");
             out.extend(raw.filter(|r| !is_unanimated(r)).map(Rc::from));
-        } else if name.starts_with("background-position-") {
-            out.push("background-position".into());
+        } else if name == "background-position" {
+            out.extend(["background-position-x", "background-position-y"].map(Rc::from));
         } else if let Some(l) = longhands_of(&name) {
             l.iter().for_each(|l| add(l, s, out));
-        } else if NAMES.contains(&name.as_str()) || name.starts_with("font-") {
+        } else if NAMES.contains(&name.as_str()) || name.starts_with("font-") && !matches!(&*name, "font-synthesis" | "font-variant") {
             out.push(name.into());
         } else if let Some(i) = cssom::info(&name) {
             if i.longhands.len() > 1 {
@@ -687,6 +698,7 @@ pub fn apply_layers(s: &mut ComputedStyle, layers: &[Layer], skip: &dyn Fn(&str)
             Frames::Keys(k) => names.extend(k.iter().flat_map(|k| k.declarations.iter()).filter(|d| custom(&d.name)).map(|d| d.name.clone())),
         }
     }
+    let mut more: Vec<Declaration> = Vec::new();
     if !names.is_empty() {
         // The other properties can depend on them.
         let before = s.text.vars.clone();
@@ -707,7 +719,25 @@ pub fn apply_layers(s: &mut ComputedStyle, layers: &[Layer], skip: &dyn Fn(&str)
             })
             .collect();
         if !new.is_empty() {
+            let kept = s.raw(crate::effects::STACKED).map(|v| v.to_vec().into());
             *s = again(&new);
+            s.set_raw(crate::effects::STACKED, kept);
+        }
+        more = new;
+    }
+    // So can they on the size of the font.
+    let sizes = |l: &Layer| match &l.frames {
+        Frames::Between { property, .. } => &**property == "font-size",
+        Frames::Keys(k) => k.iter().flat_map(|k| k.declarations.iter()).any(|d| matches!(&*d.name, "font-size" | "font")),
+    };
+    if !skip("font-size") && layers.iter().any(sizes) {
+        let mut t = s.clone();
+        put_layers(&mut t, layers, skip, apply, false);
+        if t.text.font_size != s.text.font_size {
+            more.push(Declaration { name: "font-size".into(), value: [Token::Dimension(t.text.font_size, "px".into())].into(), important: false });
+            let kept = s.raw(crate::effects::STACKED).map(|v| v.to_vec().into());
+            *s = again(&more);
+            s.set_raw(crate::effects::STACKED, kept);
         }
     }
     put_layers(s, layers, skip, apply, false);
@@ -752,7 +782,7 @@ fn put_layers(s: &mut ComputedStyle, layers: &[Layer], skip: &dyn Fn(&str) -> bo
             .iter()
             .map(|k| {
                 let mut f = base.clone();
-                let d: Vec<&Declaration> = k.declarations.iter().filter(|d| {
+                let d: Vec<&Declaration> = k.declarations.iter().filter(|d| !is_fixed(&d.name)).filter(|d| {
                     // Lengths in custom properties can depend on the font.
                     d.name.starts_with("--") == custom || custom && matches!(&*d.name, "font" | "font-size" | "font-family" | "line-height")
                 }).collect();
@@ -769,7 +799,7 @@ fn put_layers(s: &mut ComputedStyle, layers: &[Layer], skip: &dyn Fn(&str) -> bo
             }
         }
         for name in names {
-            if skip(name) || name.starts_with("--") != custom {
+            if skip(name) || is_fixed(name) || name.starts_with("--") != custom {
                 continue;
             }
             // Position, frame and style; none for the implied first and last.
@@ -814,12 +844,19 @@ fn put_layers(s: &mut ComputedStyle, layers: &[Layer], skip: &dyn Fn(&str) -> bo
                 local = k.easing.at(local, layer.before);
             }
             let (va, vb) = (value(a), value(b));
-            let exact = matches!(&**name, "clip-path" | "shape-outside" | "offset-path" | "offset-distance" | "offset-position" | "offset-anchor" | "shape-margin");
+            let exact = matches!(&**name, "clip-path" | "shape-outside" | "offset-path" | "offset-distance" | "offset-position" | "offset-anchor" | "shape-margin"
+                | "aspect-ratio" | "background-position-x" | "background-position-y" | "background-size" | "box-shadow" | "filter" | "backdrop-filter" | "text-decoration-inset" | "vertical-align" | "text-shadow" | "border-image-width")
+                || name.ends_with("color") || matches!(&**name, "fill" | "stroke");
             if local == 0.0 && !exact && !sizes_of_content(&va, &vb, name) || !interpolate(s, name, &va, &vb, local as f32) {
                 assign(s, nearer(&va, &vb, name, local), name);
             }
         }
     }
+}
+
+/// Properties that animations leave alone.
+pub fn is_fixed(name: &str) -> bool {
+    matches!(name, "contain" | "direction" | "interpolate-size" | "text-combine-upright" | "text-orientation" | "unicode-bidi" | "will-change" | "writing-mode")
 }
 
 /// Whether one of two sizes depends on the content. That shows even where
@@ -852,12 +889,16 @@ impl Blend for f32 {
 }
 impl Blend for i32 {
     fn blend(&self, o: &i32, a: f32, b: f32) -> Option<i32> {
-        Some((*self as f64 * a as f64 + *o as f64 * b as f64 + 0.5).floor() as i32)
+        Some((*self as f64 * a as f64 + *o as f64 * b as f64 + 0.5001).floor() as i32)
     }
 }
 impl Blend for Lp {
     fn blend(&self, o: &Lp, a: f32, b: f32) -> Option<Lp> {
-        Some(self.clone().scale(a).add(o.clone().scale(b)))
+        Some(match self.clone().scale(a).add(o.clone().scale(b)) {
+            // Lengths are whole again where only the arithmetic says otherwise.
+            Lp::Linear { px, pct } if px.abs() < 1e4 => Lp::Linear { px: ((px as f64 * 1e4).round() / 1e4) as f32, pct },
+            l => l,
+        })
     }
 }
 impl Blend for Size {
@@ -880,8 +921,9 @@ impl Blend for Color {
         if alpha == 0.0 {
             return Some(Color::TRANSPARENT);
         }
-        let c = |x: u8, y: u8| ((x as f32 * p + y as f32 * q) / alpha).round().clamp(0.0, 255.0) as u8;
-        Some(Color::rgba(c(self.r, o.r), c(self.g, o.g), c(self.b, o.b), (alpha * 255.0).round() as u8))
+        let parts = |c: &Color| c.beyond().map_or([c.r, c.g, c.b].map(|v| v as f32 / 255.0), |v| v.map(|v| v as f32));
+        let (x, y) = (parts(self), parts(o));
+        Some(Color::with_beyond(std::array::from_fn(|i| (x[i] * p + y[i] * q) / alpha), (alpha * 255.0).round() as u8))
     }
 }
 impl<A: Blend, B: Blend> Blend for (A, B) {
@@ -892,7 +934,10 @@ impl<A: Blend, B: Blend> Blend for (A, B) {
 impl Blend for BgSize {
     fn blend(&self, o: &Self, a: f32, b: f32) -> Option<Self> {
         match (self, o) {
-            (BgSize::Explicit(x, y), BgSize::Explicit(z, w)) => Some(BgSize::Explicit(x.blend(z, a, b)?, y.blend(w, a, b)?)),
+            (BgSize::Explicit(x, y), BgSize::Explicit(z, w)) => {
+                let least = |s: Size| if let Size::Lp(l) = s { Size::Lp(crate::effects::least(l)) } else { s };
+                Some(BgSize::Explicit(least(x.blend(z, a, b)?), least(y.blend(w, a, b)?)))
+            }
             (x, y) if x == y => Some(x.clone()),
             _ => None,
         }
@@ -1186,7 +1231,23 @@ fn add(out: &mut ComputedStyle, name: &str, under: &ComputedStyle, over: &Comput
                 out.translate = move_by(u, o, 1.0, 1.0);
             }
         }
-        "visibility" | "font-weight" if !accumulate && name == "visibility" => {}
+        "visibility" if !accumulate => {}
+        // Lists are put together.
+        "filter" | "backdrop-filter" if !accumulate => {
+            let (Some(p), Some(q)) = (under.raw(name), over.raw(name)) else {
+                if over.raw(name).is_none() {
+                    assign(out, under, name);
+                }
+                return;
+            };
+            let none = |v: &[Token]| matches!(v, [t] if t.is_ident("none"));
+            let v: Rc<[Token]> = match (none(p), none(q)) {
+                (true, _) => q.clone(),
+                (_, true) => p.clone(),
+                _ => p.iter().cloned().chain([Token::Whitespace]).chain(q.iter().cloned()).collect(),
+            };
+            out.set_raw(if name == "filter" { "filter" } else { "backdrop-filter" }, Some(v));
+        }
         _ => drop(blend(out, name, under, over, 1.0, 1.0)),
     }
 }
@@ -1205,6 +1266,10 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
     }
     macro_rules! least {
         ($min:expr, $($f:tt)+) => { a.$($f)+.blend(&b.$($f)+, x, y).map(|v| out.$($f)+ = v.max($min)).is_some() };
+    }
+    // Lines that are there are at least a pixel wide.
+    macro_rules! line {
+        ($($f:tt)+) => { a.$($f)+.blend(&b.$($f)+, x, y).map(|v| out.$($f)+ = if v > 1e-3 { v.max(1.0) } else { 0.0 }).is_some() };
     }
     macro_rules! text {
         ($f:ident) => { a.text.$f.blend(&b.text.$f, x, y).map(|v| out.text_mut().$f = v).is_some() };
@@ -1246,7 +1311,7 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
         ($($f:tt)+) => { a.$($f)+.blend(&b.$($f)+, x, y).map(|v| out.$($f)+ = positive(v)).is_some() };
     }
     macro_rules! corner {
-        ($i:expr) => { a.border_radius[$i].blend(&b.border_radius[$i], x, y).map(|v| out.border_radius[$i] = (positive(v.0), positive(v.1))).is_some() };
+        ($i:expr) => { if y == 0.0 && x == 1.0 { out.border_radius[$i] = a.border_radius[$i].clone(); true } else { a.border_radius[$i].blend(&b.border_radius[$i], x, y).map(|v| out.border_radius[$i] = (positive(v.0), positive(v.1))).is_some() } };
     }
     match name {
         "color" => text!(color),
@@ -1342,10 +1407,10 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
         "padding-right" => length!(padding[1]),
         "padding-bottom" => length!(padding[2]),
         "padding-left" => length!(padding[3]),
-        "border-top-width" => least!(0.0, border_width[0]),
-        "border-right-width" => least!(0.0, border_width[1]),
-        "border-bottom-width" => least!(0.0, border_width[2]),
-        "border-left-width" => least!(0.0, border_width[3]),
+        "border-top-width" => line!(border_width[0]),
+        "border-right-width" => line!(border_width[1]),
+        "border-bottom-width" => line!(border_width[2]),
+        "border-left-width" => line!(border_width[3]),
         "border-top-color" => maybe!(border_color[0]),
         "border-right-color" => maybe!(border_color[1]),
         "border-bottom-color" => maybe!(border_color[2]),
@@ -1354,7 +1419,7 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
         "border-top-right-radius" => corner!(1),
         "border-bottom-right-radius" => corner!(2),
         "border-bottom-left-radius" => corner!(3),
-        "outline-width" => set!(outline_width),
+        "outline-width" => least!(0.0, outline_width),
         "outline-color" => maybe!(outline_color),
         "outline-offset" => set!(outline_offset),
         "opacity" => {
@@ -1387,7 +1452,10 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
         "aspect-ratio" => match (a.aspect_ratio, b.aspect_ratio) {
             // Ratios are mixed on a logarithmic scale.
             (Some(p), Some(q)) if p > 0.0 && q > 0.0 && a.aspect_auto == b.aspect_auto => {
-                out.aspect_ratio = Some((p.ln() * x + q.ln() * y).exp());
+                let r = (p.ln() * x + q.ln() * y).exp();
+                let r = if (r - r.round()).abs() < 1e-5 * r { r.round() } else { r };
+                out.aspect_ratio = Some(r);
+                (out.aspect_auto, out.aspect_parts) = (a.aspect_auto, (r, 1.0));
                 true
             }
             _ => false,
@@ -1397,8 +1465,27 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
             set!(transform_origin)
         }
         "background-color" => maybe!(background_color),
-        "background-position" => places!(background.position),
+        "background-position-x" | "background-position-y" => {
+            let across = name.ends_with('x');
+            let of = |s: &ComputedStyle| -> Rc<[Lp]> {
+                let l = &s.background.position;
+                if l.is_empty() { Rc::from([Lp::pct(0.0)]) } else { l.iter().map(|p| if across { p.0.clone() } else { p.1.clone() }).collect() }
+            };
+            let Some(l) = of(a).blend(&of(b), x, y) else { return false };
+            out.background.position = crate::properties::one_axis(&out.background.position, &l, across);
+            true
+        }
         "background-size" => set!(background.size),
+        "background-image" => {
+            let (p, q) = (&a.background.image, &b.background.image);
+            let plain = |l: &[Image]| !l.is_empty() && l.iter().all(|i| matches!(i, Image::Url(_)));
+            if !plain(p) || !plain(q) {
+                return false;
+            }
+            let n = if p.len() % q.len() == 0 || q.len() % p.len() == 0 { p.len().max(q.len()) } else { (p.len() * q.len()).min(64) };
+            out.background.image = (0..n).map(|i| fade(&p[i % p.len()], &q[i % q.len()], y, now.0)).collect();
+            true
+        }
         "mask-position" => places!(mask.position),
         "mask-size" => set!(mask.size),
         "text-decoration-color" => maybe!(text_decoration_color),
@@ -1475,6 +1562,25 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
                     true
                 });
             }
+            if n == "text-decoration-inset" && p != q {
+                // The usual gap is a length when it is mixed with one.
+                let of = |t: &[Token], s: &ComputedStyle| -> Option<[Lp; 2]> {
+                    if matches!(t, [t] if t.is_ident("auto")) {
+                        let gap = Lp::px((s.text.font_size / 20.0).clamp(1.0, 2.0));
+                        return Some([gap.clone(), gap]);
+                    }
+                    let mut c = Cur::new(t, Units::default());
+                    let first = c.lp()?;
+                    let second = if c.done() { first.clone() } else { c.lp()? };
+                    c.done().then_some([first, second])
+                };
+                let v = of(p, a).zip(of(q, b)).and_then(|(p, q)| Some([p[0].blend(&q[0], x, y)?, p[1].blend(&q[1], x, y)?]));
+                return v.is_some_and(|[p, q]| {
+                    let text = if p == q { cssom::lp(&p) } else { format!("{} {}", cssom::lp(&p), cssom::lp(&q)) };
+                    out.set_raw(i.name, Some(crate::tokenizer::tokenize(&text).into()));
+                    true
+                });
+            }
             if n.contains("rule-inset") && p.len() == 1 && q.len() == 1 && std::mem::discriminant(&p[0]) != std::mem::discriminant(&q[0]) || p.len() != q.len() && n.contains("rule-inset") {
                 let of = |t: &[Token]| {
                     let mut c = Cur::new(t, Units::default());
@@ -1494,7 +1600,7 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
                     true
                 });
             }
-            if matches!(n, "filter" | "backdrop-filter" | "clip-path" | "border-shape" | "d" | "shape-outside" | "shape-margin" | "shape-image-threshold") || n.starts_with("offset-") {
+            if matches!(n, "filter" | "backdrop-filter" | "clip-path" | "border-shape" | "d" | "shape-outside" | "shape-margin" | "shape-image-threshold" | "border-image-slice" | "border-image-width" | "border-image-outset") || n.starts_with("offset-") {
                 let mix = |c: Color, d: Color| c.blend(&d, x, y).unwrap_or(c);
                 let v = crate::effects::blend(i.name, p, q, x, y, &mix);
                 let some = v.is_some();
@@ -1511,6 +1617,19 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
                 out.set_raw(i.name, Some([Token::Number(if n == "reading-order" { v } else { v.max(1.0) })].into()));
                 return true;
             }
+            if matches!(n, "border-image-source" | "list-style-image") {
+                let of = |t: &[Token]| {
+                    let mut c = Cur::new(t, Units::default());
+                    crate::properties::told_image(&mut c).filter(|i| c.done() && matches!(i, Image::Url(_) | Image::Gradient(_)))
+                };
+                let (Some(from), Some(to)) = (of(p), of(q)) else { return false };
+                if y > 0.0 && y < 1.0 && from != to {
+                    out.set_raw(i.name, Some(crate::tokenizer::tokenize(&cssom::image(&fade(&from, &to, y, now.0), now.0)).into()));
+                } else {
+                    out.set_raw(i.name, Some(if y >= 1.0 { q } else { p }.clone()));
+                }
+                return true;
+            }
             if n == "overflow-clip-margin" {
                 return false;
             }
@@ -1520,6 +1639,8 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
             }
             match p.blend(q, x, y) {
                 Some(v) => {
+                    let least = |t: &Token| if let Token::Dimension(x, u) = t { Token::Dimension(x.max(0.0), u.clone()) } else { t.clone() };
+                    let v = if n.starts_with("contain-intrinsic-") { v.iter().map(least).collect() } else { v };
                     out.set_raw(i.name, Some(v));
                     true
                 }
@@ -1587,6 +1708,17 @@ pub fn differs(a: &ComputedStyle, b: &ComputedStyle, name: &str) -> bool {
         return a.text.vars.get(name) != b.text.vars.get(name);
     }
     !same(a, b, name)
+}
+
+/// What there is while an image becomes another.
+fn fade(from: &Image, to: &Image, part: f32, current: Color) -> Image {
+    if part <= 0.0 || from == to {
+        from.clone()
+    } else if part >= 1.0 {
+        to.clone()
+    } else {
+        crate::properties::fade(from.clone(), to.clone(), part, true, current)
+    }
 }
 
 /// Whether a change between two values can be gradual.

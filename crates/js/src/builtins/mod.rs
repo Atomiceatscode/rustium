@@ -122,7 +122,8 @@ impl Vm {
     }
     /// Creates a prototype object and registers it.
     pub fn new_proto(&mut self, p: P, parent: P) -> ObjId {
-        let o = self.new_kind(parent, Kind::Ordinary);
+        let parent = self.p(parent);
+        let o = self.new_prototype(Some(parent));
         self.set_intrinsic(p, o);
         o
     }

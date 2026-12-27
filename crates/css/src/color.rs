@@ -299,6 +299,7 @@ fn or_zero(v: f64) -> f64 {
 impl From<Color> for Wide {
     fn from(c: Color) -> Wide {
         match c.exact {
+            Some(_) if c.beyond().is_some() => Wide::from(Color { exact: None, ..c }),
             Some(e) => {
                 let v = e.v.map(|b| f32::from_bits(b) as f64);
                 Wide { space: e.space, v: [v[0], v[1], v[2]], a: v[3] }
@@ -395,7 +396,7 @@ impl Wide {
 
 /// The text of a colour that has been worked out.
 pub(crate) fn text(c: Color) -> String {
-    if c.exact.is_some() {
+    if c.exact.is_some() && c.beyond().is_none() {
         return Wide::from(c).text();
     }
     if c.a == 255 {
@@ -462,7 +463,8 @@ pub(crate) fn tint(space: Space, hue: Hue, a: Color, b: Color, t: f32) -> [f32; 
 /// What is between two colours in animations. Older ones are mixed in sRGB,
 /// and any others in Oklab.
 pub(crate) fn between(a: Color, b: Color, t: f32) -> Color {
-    if a.exact.is_none() && b.exact.is_none() {
+    let old = |c: Color| c.exact.is_none() || c.beyond().is_some();
+    if old(a) && old(b) {
         let (p, q, t) = (plain(a), plain(b), t as f64);
         let alpha = (p.a * (1.0 - t) + q.a * t).clamp(0.0, 1.0);
         if alpha == 0.0 {
@@ -473,13 +475,25 @@ pub(crate) fn between(a: Color, b: Color, t: f32) -> Color {
     }
     between_modern(a, b, t)
 }
+/// White or black, whichever stands out more.
+fn contrast_to(v: &Wide) -> Color {
+    let y = v.space.convert(Space::XyzD65, v.v.map(or_zero))[1];
+    if 1.05 / (y + 0.05) > (y + 0.05) / 0.05 { Color::WHITE } else { Color::BLACK }
+}
+pub(crate) fn contrast(c: Color) -> Color {
+    contrast_to(&c.into())
+}
 /// What is between two colours in Oklab.
 pub fn between_modern(a: Color, b: Color, t: f32) -> Color {
     let mut m = interpolate(Space::Oklab, Hue::Shorter, a.into(), b.into(), t as f64);
     m.a = m.a.clamp(0.0, 1.0);
+    m.v[0] = m.v[0].clamp(0.0, 1.0);
     m.exact()
 }
 fn plain(c: Color) -> Wide {
+    if let Some([r, g, b]) = c.beyond() {
+        return Wide { space: Space::Srgb, v: [r, g, b], a: c.a as f64 / 255.0 };
+    }
     Wide { space: Space::Srgb, v: [c.r, c.g, c.b].map(|v| v as f64 / 255.0), a: c.a as f64 / 255.0 }
 }
 
@@ -489,7 +503,22 @@ pub(crate) fn field(c: Color, space: Space) -> ([f64; 3], f64) {
     (w.v.map(or_zero), or_zero(w.a))
 }
 
+/// The alpha that marks colours of the older kind outside of their range.
+const BEYOND: f32 = 9.0;
 impl Color {
+    /// The components of a colour of the older kind that sums have led out of
+    /// its range, which only counts until it is shown.
+    pub(crate) fn beyond(self) -> Option<[f64; 3]> {
+        let e = self.exact.filter(|e| f32::from_bits(e.v[3]) == BEYOND)?;
+        Some([0, 1, 2].map(|i| f32::from_bits(e.v[i]) as f64))
+    }
+    /// From components in 0 to 1, which may be beyond that.
+    pub(crate) fn with_beyond(v: [f32; 3], a: u8) -> Color {
+        let [r, g, b] = v.map(|v| (v * 255.0).round().clamp(0.0, 255.0) as u8);
+        let far = v.iter().any(|v| !(-0.001..=1.001).contains(v));
+        let exact = far.then(|| Exact { space: Space::Srgb, v: [v[0].to_bits(), v[1].to_bits(), v[2].to_bits(), BEYOND.to_bits()] });
+        Color { exact, ..Color::rgba(r, g, b, a) }
+    }
     /// The same colour, with some of its opacity.
     pub fn with_alpha(self, f: f32) -> Self {
         let f = f.clamp(0.0, 1.0);
@@ -814,7 +843,7 @@ impl Tree {
         match self {
             Tree::Current => units.current.into(),
             Tree::Named(_, c) | Tree::Hex(c) => (*c).into(),
-            Tree::System(n) => system_color(n, units.viewport.dark).unwrap_or(Color::BLACK).into(),
+            Tree::System(n) => units.system_color(n).unwrap_or(Color::BLACK).into(),
             Tree::LightDark(a, b) => if units.viewport.dark { b } else { a }.resolve(units),
             Tree::Alpha(from, alpha) => {
                 let mut w = from.resolve(units);
@@ -823,9 +852,7 @@ impl Tree {
             }
             Tree::Contrast(t) => {
                 let v = t.resolve(units);
-                let y = v.space.convert(Space::XyzD65, v.v.map(or_zero))[1];
-                // White or black, whichever stands out more.
-                if 1.05 / (y + 0.05) > (y + 0.05) / 0.05 { Color::WHITE } else { Color::BLACK }.into()
+                contrast_to(&v).into()
             }
             Tree::Function { space, legacy, from, parts, alpha } => {
                 let (names, whole, scale) = channels(*space);

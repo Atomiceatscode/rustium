@@ -303,9 +303,11 @@ impl Around<'_> {
             return Some(true);
         }
         let size = self.all.sizes.get(&p).copied();
+        // The siblings are those of the container.
+        let sibling = if t.iter().any(crate::cascade::count) { crate::selector::place_among(self.doc, p) } else { (1, 1) };
         // Relative units are about what is around the container.
         let viewport = media::Viewport { container: self.all.unit_sizes(self.doc, p, false), ..self.cx.viewport };
-        let this = Around { doc: self.doc, all: self.all, cx: ApplyContext { viewport, ..self.cx } };
+        let this = Around { doc: self.doc, all: self.all, cx: ApplyContext { viewport, sibling, ..self.cx } };
         check(t, &|kind, t| {
             Some(match kind {
                 Kind::Size => this.size(t, p, s, size),

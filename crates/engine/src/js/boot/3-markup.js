@@ -411,6 +411,16 @@ const streamMarkup = (node, how, o, safe) => {
   const inside = ['set', 'append', 'prepend'], around = ['before', 'after', 'replaceWith'];
   extend(Element.prototype, methods('Element', (x) => x instanceof Element, inside));
   // Nobody listens to announcements yet.
+  extend(Element.prototype, {
+    startViewTransition(callbackOptions = {}) {
+      if (N.nodeKind(this) !== 1) throw new TypeError('Illegal invocation');
+      return lazily(9).start(this.ownerDocument, this, "Failed to execute 'startViewTransition' on 'Element'", callbackOptions);
+    },
+    get activeViewTransition() {
+      if (N.nodeKind(this) !== 1) throw new TypeError('Illegal invocation');
+      return N.anim('moves') ? lazily(9).activeOf(this === document.documentElement ? null : this) : null;
+    },
+  });
   for (const [name, C] of [['Element', Element], ['Document', Document]]) extend(C.prototype, { ariaNotify(announcement, options = undefined) {
     if (!(this instanceof C)) throw new TypeError('Illegal invocation');
     need(arguments, 1, 'ariaNotify', name); `${announcement}`;

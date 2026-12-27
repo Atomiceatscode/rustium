@@ -1522,7 +1522,7 @@ pub(crate) fn is_blocked(core: &Core, n: NodeId) -> bool {
 /// Whether an SVG element or something around it never shows where it is.
 pub(crate) fn is_never_drawn(doc: &Document, n: NodeId) -> bool {
     std::iter::successors(Some(n), |&k| doc.flat_parent(k)).filter_map(|k| doc.element(k)).any(|e| {
-        let hides = ["defs", "title", "desc", "metadata", "symbol", "marker", "pattern", "clipPath", "mask", "linearGradient", "radialGradient", "filter"];
+        let hides = ["defs", "title", "desc", "metadata", "script", "style", "symbol", "marker", "pattern", "clipPath", "mask", "linearGradient", "radialGradient", "filter"];
         e.ns == Namespace::Svg && (hides.contains(&&*e.name) || e.name.starts_with("fe") && e.name[2..].starts_with(|c: char| c.is_ascii_uppercase()))
     })
 }
@@ -1855,8 +1855,8 @@ const fn def(class: u32, members: &'static [M]) -> Def {
 }
 
 const CELL_ATTRS: &[M] = &[
-    M::Attr("colSpan", "colspan", Count(1)),
-    M::Attr("rowSpan", "rowspan", Count(1)),
+    M::Attr("colSpan", "colspan", Clamped(1, 1, 1000)),
+    M::Attr("rowSpan", "rowspan", Clamped(0, 1, 65534)),
     M::Attr("headers", "headers", Text),
     M::Attr("scope", "scope", Text),
     M::Attr("abbr", "abbr", Text),
@@ -2151,7 +2151,7 @@ pub(super) const DEFS: &[Def] = &[
     texts!(c::HTML_COL, "ch" "char", "chOff" "charoff"),
     texts!(c::HTML_ROW, "ch" "char", "chOff" "charoff", "align" "align", "vAlign" "valign", "bgColor" "bgcolor"),
     texts!(c::HTML_SECTION, "ch" "char", "chOff" "charoff", "align" "align", "vAlign" "valign"),
-    def(c::HTML_COL, &[M::Attr("span", "span", Count(1)), M::Attr("align", "align", Text), M::Attr("width", "width", Text), M::Attr("vAlign", "valign", Text)]),
+    def(c::HTML_COL, &[M::Attr("span", "span", Clamped(1, 1, 1000)), M::Attr("align", "align", Text), M::Attr("width", "width", Text), M::Attr("vAlign", "valign", Text)]),
     texts!(
         c::HTML_TABLE, "align" "align", "border" "border", "frame" "frame", "rules" "rules", "summary" "summary",
         "width" "width", "bgColor" "bgcolor", "cellPadding" "cellpadding", "cellSpacing" "cellspacing"

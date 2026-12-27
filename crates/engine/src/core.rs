@@ -13,7 +13,7 @@ use rustium_html::{Options, Step, TreeBuilder};
 use rustium_layout::{TextRun, layout_document, Scrollbars, FontContext, Fragment, FragmentKind, PageUnits};
 use rustium_net::{decode_sheet, mime_essence, Guard, Place, ReferrerPolicy, Request, Response};
 use rustium_paint::{along_run, part_of, run_length, run_piece, place_in,
-    content_area, hit_test, space_below, transform_space, Bar, Space, paint, Bitmap, Canvas, Hit, Rect, Resources, Scene, Scroll,
+    content_area, hit_test, space_below, Bar, Space, paint, Bitmap, Canvas, Hit, Rect, Resources, Scene, Scroll,
 };
 use rustium_url::Url;
 use std::cell::{Cell, RefCell};
@@ -393,6 +393,8 @@ pub(crate) struct Submission {
 /// Work for scripts that a change of the document has caused.
 #[derive(Debug, Clone)]
 pub(crate) enum After {
+    /// A frame has other margins for what is in it.
+    Margins(NodeId),
     /// A script element that may be ready to run.
     Script(NodeId),
     /// The element has an attribute with the code of an event handler.
@@ -444,6 +446,8 @@ pub struct Core {
     /// The element that the next request is for.
     pub(crate) asker: Asker,
     pub(crate) asker_policy: Option<ReferrerPolicy>,
+    /// The script that asks, whose address is the referrer.
+    pub(crate) asker_from: Option<Url>,
     /// The page that an empty document comes from.
     pub(crate) creator: Option<Url>,
     /// The origins of the documents around it.
@@ -510,6 +514,8 @@ pub struct Core {
     pub(crate) slots: Vec<Slot>,
     /// Style sheets by the element that they come from.
     pub(crate) sheet_of: HashMap<NodeId, usize>,
+    /// The title of those that apply, among those with titles.
+    pub(crate) preferred_set: Option<String>,
     /// Shadow trees with other sheets than the stylist knows of.
     pub(crate) resheeted: HashSet<NodeId>,
     /// Sheets of `<style>` elements by their text and base address.
@@ -601,6 +607,8 @@ pub struct Core {
     pub(crate) found: crate::skipping::Found,
     /// The boxes that others give a place.
     pub(crate) placed: Vec<rustium_layout::Placed>,
+    /// The frame that this is in has no box, so that nothing here has one.
+    pub(crate) boxless: bool,
     page_bars: [f32; 2],
     /// The boxes of shapes in SVG images, for one generation of the layout.
     pub(crate) shapes: Option<(u64, HashMap<NodeId, HashMap<NodeId, Rect>>)>,
@@ -638,6 +646,8 @@ pub struct Core {
     pub(crate) popup: Option<crate::popup::Popup>,
     pub(crate) mirrors: crate::picker::Mirrors,
     pub(crate) transition: crate::transition::Transition,
+    /// Those of elements other than the document element.
+    pub(crate) scoped: Vec<crate::transition::Transition>,
     /// `moveBefore()` is at work.
     pub(crate) moving: bool,
     /// Changes are not noted for mutation observers.
@@ -748,6 +758,7 @@ impl Core {
             violations: Default::default(),
             asker: Default::default(),
             asker_policy: None,
+            asker_from: None,
             creator: None,
             ancestors: Vec::new(),
             around: Vec::new(),
@@ -784,6 +795,7 @@ impl Core {
             scripting,
             slots: Vec::new(),
             sheet_of: HashMap::new(),
+            preferred_set: None,
             resheeted: HashSet::new(),
             parsed: HashMap::new(),
             adopted: HashMap::new(),
@@ -841,6 +853,7 @@ impl Core {
             found: Default::default(),
             bars: Scrollbars { spaces: Some(rustium_paint::SPACES), ..Default::default() },
             placed: Vec::new(),
+            boxless: false,
             page_bars: [0.0; 2],
             no_bars: false,
             has_sticky: false,
@@ -867,6 +880,7 @@ impl Core {
             popup: None,
             mirrors: Default::default(),
             transition: Default::default(),
+            scoped: Vec::new(),
             moving: false,
             unrecorded: false,
             selected: None,
@@ -914,6 +928,7 @@ impl Core {
         let mut p = self.parser.take()?;
         if self.doc.children(self.doc.page).is_empty() {
             self.documents.insert(self.doc.page, self.info.clone());
+            self.note_xml(self.doc.page, self.doc.page);
         }
         let step = self.parse_with(&mut p);
         if step != Step::Done {
@@ -1259,7 +1274,12 @@ impl Core {
     pub(crate) fn request(&mut self, kind: Kind, url: Url, accept: &str) -> bool {
         self.request_as(kind, url, accept, Cors::No)
     }
+    /// Nobody has asked for the next request.
+    pub(crate) fn forget_asker(&mut self) {
+        (self.asker, self.asker_policy, self.asker_from) = Default::default();
+    }
     pub(crate) fn request_as(&mut self, kind: Kind, url: Url, accept: &str, cors: Cors) -> bool {
+        let script = self.asker_from.take();
         let (mut asker, policy) = (std::mem::take(&mut self.asker), self.asker_policy.take());
         if !self.may_load(&url) {
             return false;
@@ -1323,7 +1343,7 @@ impl Core {
         }
         let from = match &kind {
             Kind::Sheet(_) => self.url_from.get(&url.to_string()),
-            Kind::Image(k) | Kind::Font(k) | Kind::External(k) => self.url_from.get(k),
+            Kind::Image(k) | Kind::Font(k) | Kind::External(k) => self.url_from.get(crate::pictures::address(k)),
             _ => None,
         };
         let from = from.cloned();
@@ -1351,7 +1371,7 @@ impl Core {
         let accept = if asker.what.is_none() && matches!(&kind, Kind::Preload(k) if k.starts_with("prefetch:")) { "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" } else { accept };
         let mut request = Request {
             headers: vec![("Accept".into(), accept.into())],
-            referrer: Some(from.as_ref().map_or_else(|| self.source_url(), |f| f.0.clone())),
+            referrer: Some(script.or(from.as_ref().map(|f| f.0.clone())).unwrap_or_else(|| self.source_url())),
             initiator: self.initiator(),
             place: self.place(),
             set: choice,
@@ -1388,8 +1408,21 @@ impl Core {
         self.request_image(key);
         (self.asker, self.asker_policy) = Default::default();
     }
+    /// Prepares the next request for how a style sheet wants it.
+    pub(crate) fn heed(&mut self, w: &rustium_css::tokenizer::Wishes) -> Option<Cors> {
+        if let Some(p) = &w.policy {
+            self.asker_policy = ReferrerPolicy::parse(p);
+        }
+        if let Some(i) = &w.integrity {
+            self.asker.integrity = i.to_string();
+        }
+        w.cross_origin.map(|c| if c { Cors::Include } else { Cors::SameOrigin })
+    }
     pub(crate) fn request_image(&mut self, key: &str) {
-        let cors = Cors::from_attr(self.asker.node.and_then(|n| self.doc.attr(n, "crossorigin")));
+        let mut cors = Cors::from_attr(self.asker.node.and_then(|n| self.doc.attr(n, "crossorigin")));
+        if key.contains('\u{1}') {
+            cors = self.heed(&rustium_css::tokenizer::wishes(key).1).unwrap_or(cors);
+        }
         // One that nobody may read is of no use for those who want to.
         let known = self.images.get(key).is_some_and(|i| cors == Cors::No || i.cors == cors || i.clean);
         if key.is_empty() || known {
@@ -1414,6 +1447,9 @@ impl Core {
     }
     pub(crate) fn image_event(&mut self, n: NodeId, ok: bool) {
         self.js.vitals.came.insert(n, std::time::Instant::now());
+        if self.is_img(n) {
+            self.set_broken(n, !ok);
+        }
         // An object shows its contents instead.
         if !ok && (self.doc.is_html(n, "object") || self.doc.is_html(n, "embed")) {
             if let Some(e) = self.doc.element_mut(n) {
@@ -1522,24 +1558,21 @@ impl Core {
             }
             let pseudo = |p| self.styles.pseudo(n, p);
             for s in self.styles.get(n).into_iter().chain(PseudoElement::STYLED.into_iter().filter_map(pseudo)) {
-                let layers = s.background.image.iter().chain(s.mask.image.iter()).filter_map(|i| match i {
-                    Image::Url(u) => Some(u),
-                    _ => None,
-                });
+                let mut layers = Vec::new();
+                s.background.image.iter().chain(s.mask.image.iter()).for_each(|i| i.urls(&mut layers));
                 let content = s.content.iter().flat_map(|c| c.iter()).filter_map(|i| match i {
                     ContentItem::Url(u) => Some(u),
                     _ => None,
                 });
-                let border = match rustium_css::border_image::BorderImage::of(s).map(|b| b.source) {
-                    Some(Image::Url(u)) => Some(u),
-                    _ => None,
-                };
+                let border = rustium_css::border_image::BorderImage::of(s).map(|b| b.source);
+                let mut around = Vec::new();
+                border.iter().for_each(|i| i.urls(&mut around));
                 let shape = s.shape_image().and_then(|i| if let Image::Url(u) = i { Some(u) } else { None });
                 urls.extend(shape.filter(|u| !self.images.contains_key(&**u)));
                 let marker = Some(s).filter(|s| s.is_list_item()).and_then(|s| s.list_image());
                 urls.extend(marker.filter(|u| !self.images.contains_key(&**u)));
-                urls.extend(border.filter(|u| !self.images.contains_key(&**u)));
-                urls.extend(layers.chain(content).filter(|u| !self.images.contains_key(&***u)).cloned());
+                urls.extend(around.into_iter().filter(|u| !self.images.contains_key(&***u)).cloned());
+                urls.extend(layers.into_iter().chain(content).filter(|u| !self.images.contains_key(&***u)).cloned());
             }
         }
         for u in urls {
@@ -1659,8 +1692,12 @@ impl Core {
                     let mime = mime_essence(&r.content_type());
                     // Standards mode insists on the right type.
                     let owner = self.slots[slot].owner;
-                    let integrity = owner.and_then(|n| self.doc.attr(n, "integrity")).unwrap_or("");
-                    let cors = Cors::from_attr(owner.and_then(|n| self.doc.attr(n, "crossorigin")));
+                    let wishes = &self.slots[slot].wishes;
+                    let integrity = wishes.integrity.as_deref().or_else(|| owner.and_then(|n| self.doc.attr(n, "integrity"))).unwrap_or("");
+                    let cors = match wishes.cross_origin {
+                        Some(c) => if c { Cors::Include } else { Cors::SameOrigin },
+                        None => Cors::from_attr(owner.and_then(|n| self.doc.attr(n, "crossorigin"))),
+                    };
                     let known = integrity.trim().is_empty() || (!policy::is_known(integrity) || if cors == Cors::No { r.url.origin() == self.origin } else { self.may_read(&r, cors) }) && policy::is_intact(integrity, &r.body);
                     if !known {
                         self.log("error", &format!("Failed to find a valid digest in the 'integrity' attribute for resource '{}'.", r.url));
@@ -1670,10 +1707,17 @@ impl Core {
                         let around = own.unwrap_or_else(|| crate::encoding::named(s.charset.unwrap_or(self.charset())));
                         let (css, charset) = decode_sheet(&r.body, &r.content_type(), Some(around));
                         self.slots[slot].charset = Some(charset);
+                        let straight = r.timing.as_ref().is_none_or(|t| t.hops.iter().all(|h| h.0.origin() == self.origin));
+                        self.slots[slot].clean = r.url.origin() == self.origin && straight || !matches!(r.url.scheme.as_str(), "http" | "https") || cors != Cors::No && self.may_read(&r, cors);
                         self.sheet_policy = r.headers.all("referrer-policy").and_then(|p| ReferrerPolicy::from_header(&p)).unwrap_or_default();
                         self.fill_slot(slot, &css, &r.url);
                         ok = true;
                     }
+                }
+                if !ok {
+                    // It is there, but nobody may look.
+                    let s = &mut self.slots[slot];
+                    (s.loaded, s.clean) = (true, false);
                 }
                 self.settle_sheet(slot, ok);
             }
@@ -1722,7 +1766,11 @@ impl Core {
         }
         let missing = self.web_fonts.missing(&self.env.fonts.borrow());
         for u in missing {
-            let sent = self.base.join(&u).is_ok_and(|url| self.request(Kind::Font(u.clone()), url, "*/*"));
+            let (address, wishes) = rustium_css::tokenizer::wishes(&u);
+            let sent = self.base.join(address).is_ok_and(|url| {
+                let cors = self.heed(&wishes).unwrap_or(Cors::No);
+                self.request_as(Kind::Font(u.clone()), url, "*/*", cors)
+            });
             if !sent {
                 self.web_fonts.receive(&u, None);
             }
@@ -1771,6 +1819,14 @@ impl Core {
         all.iter().skip(from).filter(|c| c.by != self.load && c.area == area).cloned().collect()
     }
 
+    /// `n` is the root of what belongs to `document`.
+    pub(crate) fn note_xml(&mut self, n: NodeId, document: NodeId) {
+        if self.is_xml(document) {
+            self.doc.xml.insert(n);
+        } else if !self.doc.xml.is_empty() {
+            self.doc.xml.remove(&n);
+        }
+    }
     pub(crate) fn is_xml(&self, document: NodeId) -> bool {
         self.documents.get(&document).is_some_and(|d| is_xml(&d.mime))
     }
@@ -1874,7 +1930,7 @@ impl Core {
         if self.dirty == Dirty::Sheets || self.stylist.is_none() {
             let sheets: Vec<Rc<Stylesheet>> = self.sheets();
             self.web_fonts.set_rules(&sheets, &self.viewport);
-            let mut stylist = Stylist::new(&sheets, self.viewport, self.quirks(), self.doc.has_math);
+            let mut stylist = Stylist::new(&sheets, self.viewport, self.quirks(), self.doc.has_math, self.is_xml(self.doc.page));
             self.knows_math = self.doc.has_math;
             self.add_shadow_sheets(&mut stylist);
             if let Some(old) = self.stylist.take() {
@@ -2256,6 +2312,7 @@ impl Core {
 
     /// Lays out the page, with the scroll bars that it needs.
     fn lay_out(&mut self, fonts: &mut FontContext, size: f32, w: f32, h: f32) {
+        self.have_icon();
         self.zoomed = self.styles.zoomed(&self.doc);
         for pass in 0..5 {
             let images = |u: &str| match u.strip_prefix("frame:") {
@@ -2273,8 +2330,13 @@ impl Core {
             let styles = self.zoomed.as_ref().unwrap_or(&self.styles);
             self.places.take();
             let old = self.layout.take();
-            self.layout = layout_document(&self.doc, styles, fonts, &images, &shapes, &self.bars, &mut self.placed, pw, ph, &mut self.kept, old);
-            if CHECKS.with(|c| *c) {
+            self.layout = if self.boxless {
+                self.placed.clear();
+                None
+            } else {
+                layout_document(&self.doc, styles, fonts, &images, &shapes, &self.bars, &mut self.placed, pw, ph, &mut self.kept, old)
+            };
+            if !self.boxless && CHECKS.with(|c| *c) {
                 let again = layout_document(&self.doc, styles, fonts, &images, &shapes, &self.bars, &mut self.placed, pw, ph, &mut Default::default(), None);
                 if let Some(d) = self.layout.as_ref().zip(again.as_ref()).and_then(|(a, b)| rustium_layout::difference(a, b)) {
                     eprintln!("layout differs: {d}");
@@ -2402,7 +2464,7 @@ impl Core {
     }
 
     pub(crate) fn scene<'a>(&'a self, layout: &'a Fragment) -> Scene<'a> {
-        Scene { doc: &self.doc, page: layout, styles: self.zoomed.as_ref().unwrap_or(&self.styles), scroll: &self.scroll, scale: self.viewport.scale, highlights: HashMap::new(), hidden: self.shown_elsewhere(), order: None }
+        Scene { doc: &self.doc, page: layout, styles: self.zoomed.as_ref().unwrap_or(&self.styles), scroll: &self.scroll, scale: self.viewport.scale, highlights: HashMap::new(), hidden: self.shown_elsewhere(), held: self.held(), order: None }
     }
 
     /// Whether an image could not be loaded.
@@ -2524,6 +2586,16 @@ impl Core {
     /// The border box of an element's first fragment, in page coordinates.
     pub(crate) fn element_rect(&self, n: NodeId) -> Option<Rect> {
         self.fragment_of(n).map(|(f, x, y)| Rect::new(x, y, f.w, f.h))
+    }
+
+    /// The box around an element of a drawing, in its own coordinates.
+    pub(crate) fn drawing_box(&mut self, n: NodeId) -> Option<Rect> {
+        self.restyle();
+        let (w, h) = (self.unit(n, "width", "%") * 100.0, self.unit(n, "height", "%") * 100.0);
+        let mut res = std::mem::take(&mut self.res);
+        let r = rustium_paint::svg_box(&self.doc, &self.styles, n, (w as f32, h as f32), &mut self.env.fonts.borrow_mut(), &mut res);
+        self.res = res;
+        r
     }
 
     /// The bounding box of an element inside of an SVG image, in page coordinates.
@@ -2655,11 +2727,12 @@ impl Core {
         self.parts_between(range.start.get(), range.end.get()).into_iter().filter(|p| is_text(&p.0)).collect()
     }
 
-    /// The place in a text that is closest to a point of the viewport.
-    pub(crate) fn text_at(&self, x: f32, y: f32) -> Option<(NodeId, u32)> {
+    /// The place in a text that is closest to a point of the viewport, with
+    /// `any` also in one that cannot be selected.
+    pub(crate) fn text_at(&self, x: f32, y: f32, any: bool) -> Option<(NodeId, u32)> {
         let mut best = (f32::INFINITY, None);
         self.text_runs(&mut |n, r, f, g| {
-            if f.style.text.no_select || f.style.is_inert() || !f.style.text.visible || g.glyphs.is_empty() {
+            if !any && f.style.text.no_select || f.style.is_inert() || !f.style.text.visible || g.glyphs.is_empty() {
                 return;
             }
             let dy = (r.y0 - y).max(y - r.y1).max(0.0);
@@ -2711,7 +2784,7 @@ impl Core {
                 let is_box = !matches!(c.kind, FragmentKind::Text(_) | FragmentKind::Shape(_));
                 let r = Rect::new(x, y, c.w, c.h);
                 let moved = is_box && c.style.is_transformed() && !matches!(c.kind, FragmentKind::Inline { .. });
-                let inner = if moved { m.then(transform_space(&c.style, r)) } else { *m };
+                let inner = if moved { m.then(rustium_paint::box_space(c, r)) } else { *m };
                 if let Some(n) = c.node.filter(|_| is_box) {
                     let (rect, empty) = (inner.projection().bounds(&r), c.is_empty_inline());
                     let side = |i: usize| c.style.border(i) + c.padding[i];
@@ -2974,6 +3047,7 @@ pub(crate) fn base_url(doc: &Document, url: &Url, own: &Url) -> Url {
     doc.descendants(doc.page)
         .find(|&n| doc.is_html(n, "base") && doc.attr(n, "href").is_some())
         .and_then(|n| url.join(doc.attr(n, "href")?).ok())
+        .filter(|u| !matches!(u.scheme.as_str(), "data" | "javascript"))
         .unwrap_or_else(|| if own.scheme == "about" { url.clone() } else { own.clone() })
 }
 

@@ -265,6 +265,25 @@ fn stops(c: &mut Cur, conic: bool) -> Option<Vec<Stop>> {
                 // A negative zero says that it was an angle.
                 return Some((-0.0, a / 360.0));
             }
+            // Sums of angles and percentages.
+            if matches!(c.peek(), Some(Token::Function(f)) if crate::math::is_math(f)) {
+                let share = |t: &Token| match t {
+                    Token::Dimension(..) => Cur::new(std::slice::from_ref(t), Default::default()).angle().map_or_else(|| t.clone(), |a| Token::Percentage(a / 3.6)),
+                    t => t.clone(),
+                };
+                let from = c.rest();
+                let whole = c.attempt(|c| {
+                    c.enter()?;
+                    let l: Vec<Token> = from[..from.len() - c.rest().len()].iter().map(share).collect();
+                    match Cur::new(&l, Default::default()).lp()? {
+                        Lp::Linear { px: 0.0, pct } => Some((0.0, pct)),
+                        _ => None,
+                    }
+                });
+                if whole.is_some() {
+                    return whole;
+                }
+            }
         }
         // Lengths mean nothing here and make the whole gradient invalid.
         c.attempt(|c| match c.lp()? {
@@ -340,8 +359,10 @@ fn ancient(c: &mut Cur) -> Option<Gradient> {
         list.push((at, a.color()?));
     }
     list.sort_by(|a, b| a.0.total_cmp(&b.0));
-    if list.len() < 2 {
-        return None;
+    match list.len() {
+        0 => return None,
+        1 => list.push(list[0]),
+        _ => {}
     }
     let side = |l: &Lp| l.resolve(1.0);
     let (dx, dy) = (side(&to.0) - side(&from.0), side(&to.1) - side(&from.1));
@@ -351,7 +372,7 @@ fn ancient(c: &mut Cur) -> Option<Gradient> {
         let corner = (dx != 0.0 && dy != 0.0).then(|| (dx.signum(), dy.signum()));
         Line::Linear { corner, angle: dx.atan2(-dy).to_degrees() }
     };
-    let stops = list.into_iter().map(|(at, c)| Stop::Color(c, Some((0.0, at)))).collect();
+    let stops = list.into_iter().map(|(at, c)| Stop::Color(c, Some((0.0, if at == 0.0 { -0.0 } else { at })))).collect();
     Some(Gradient { line, stops, repeating: false, space: Space::Srgb, hue: Hue::Shorter, modern: false })
 }
 
@@ -514,7 +535,7 @@ impl Gradient {
         let place = |&(px, pct): &At| match (px, pct) {
             (px, p) if conic && px.is_sign_negative() => num(p * 360.0) + "deg",
             (0.0, p) if conic => num(p * 100.0) + "%",
-            (px, 0.0) if px != 0.0 => num(px) + "px",
+            (px, p) if p == 0.0 && (px != 0.0 || p.to_bits() == 0) => num(px) + "px",
             (0.0, p) => num(p * 100.0) + "%",
             (px, pct) => lp(&Lp::Linear { px, pct }),
         };

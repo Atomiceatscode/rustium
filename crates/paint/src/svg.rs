@@ -180,6 +180,20 @@ pub fn boxes(doc: &Document, styles: &StyleTree, node: NodeId, content: &Rect, f
     }
 }
 
+/// The box around one element, in its own coordinates.
+pub fn box_of(doc: &Document, styles: &StyleTree, node: NodeId, viewport: (f32, f32), fonts: &mut FontContext, res: &mut Resources) -> Option<Rect> {
+    let mut canvas = Canvas::new(1, 1);
+    let clip = Clip::new(canvas.bounds());
+    let mut r = Renderer::new(doc, styles, node, clip, &mut canvas, viewport, Some(fonts), Some(res));
+    let style = r.style(node)?;
+    r.bounding_box(node, &style, 0)
+}
+
+/// The numbers of the matrix that a `transform` attribute stands for.
+pub fn transform_values(v: &str) -> Option<[f32; 6]> {
+    transform_of(v).map(|m| m.0)
+}
+
 /// Rasterises a standalone SVG document at a resolution of at least
 /// `min_pixels` along its longer side.
 pub fn render_document(source: &str, min_pixels: f32) -> Option<Bitmap> {
@@ -223,7 +237,7 @@ pub fn outline(e: &Element) -> rustium_layout::Outline {
 /// Width, height and ratio that an `<svg>` element gives itself.
 fn own_size(e: &Element) -> (Option<f32>, Option<f32>, Option<f32>) {
     let view = e.seen("viewBox").map(numbers).filter(|v| v.len() == 4 && v[2] > 0.0 && v[3] > 0.0);
-    let dimension = |name| e.seen(name).filter(|v| !v.trim_end().ends_with('%')).and_then(length).map(|v| v.max(0.0));
+    let dimension = |name| e.seen(name).filter(|v| !v.trim_end().ends_with('%')).and_then(length).filter(|v| *v >= 0.0);
     let (w, h) = (dimension("width"), dimension("height"));
     let ratio = match (w, h) {
         (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(w / h),
@@ -268,7 +282,7 @@ fn draw_vector(v: &Vector, size: (f32, f32), dark: bool, pixels: &dyn Fn(f32, f3
         None => (w, h),
     };
     let vp = Viewport { width: w, height: h, scale: 1.0, dark, ..Default::default() };
-    let styles = Stylist::new(&sheets, vp, false, false).style_document(&doc, &MatchContext::default(), &NoFonts, None);
+    let styles = Stylist::new(&sheets, vp, false, false, false).style_document(&doc, &MatchContext::default(), &NoFonts, None);
     let (pw, ph) = pixels(w, h);
     let (pw, ph) = (pw.max(1.0), ph.max(1.0));
     let mut canvas = Canvas::new(pw as i32, ph as i32);
@@ -363,6 +377,27 @@ fn numbers(s: &str) -> Vec<f32> {
     std::iter::from_fn(|| sc.number()).collect()
 }
 
+const SPACE: [char; 5] = [' ', '\t', '\n', '\r', '\x0c'];
+
+/// The numbers of a function, if there is nothing else. One comma may stand
+/// between two of them.
+fn arguments(s: &str) -> Option<Vec<f32>> {
+    let mut rest = s.trim_matches(SPACE);
+    let mut out = Vec::new();
+    while !rest.is_empty() {
+        if !out.is_empty() {
+            rest = rest.strip_prefix(',').unwrap_or(rest).trim_start_matches(SPACE);
+        }
+        let mut sc = Scanner(rest.as_bytes());
+        if rest.starts_with(',') {
+            return None;
+        }
+        out.push(sc.number()?);
+        rest = rest[rest.len() - sc.0.len()..].trim_start_matches(SPACE);
+    }
+    Some(out)
+}
+
 /// An absolute length; unitless numbers are pixels.
 fn length(s: &str) -> Option<f32> {
     let s = s.trim();
@@ -390,22 +425,30 @@ fn transform(s: &str) -> Matrix {
 fn transform_of(s: &str) -> Option<Matrix> {
     let mut any = false;
     let mut m = Matrix::IDENTITY;
-    for part in s.split(')') {
-        let Some((name, args)) = part.split_once('(') else { continue };
-        let a = numbers(args);
+    let mut rest = s.trim_matches(SPACE);
+    while !rest.is_empty() {
+        let (part, after) = rest.split_once(')')?;
+        // One comma may stand between two of them.
+        let after = after.trim_start_matches(SPACE);
+        rest = after.strip_prefix(',').map_or(after, |r| r.trim_start_matches(SPACE));
+        if rest.is_empty() && after.starts_with(',') {
+            return None;
+        }
+        let (name, args) = part.split_once('(')?;
+        let a = arguments(args)?;
         let at = |i: usize| a.get(i).copied();
         let x = at(0)?;
         any = true;
-        m = m.then(match name.trim_matches([' ', ',', '\n', '\t', '\r']) {
-            "translate" => Matrix::translate(x, at(1).unwrap_or(0.0)),
-            "scale" => Matrix::scale(x, at(1).unwrap_or(x)),
-            "rotate" => {
+        m = m.then(match name.trim_end_matches(SPACE) {
+            "translate" if a.len() < 3 => Matrix::translate(x, at(1).unwrap_or(0.0)),
+            "scale" if a.len() < 3 => Matrix::scale(x, at(1).unwrap_or(x)),
+            "rotate" if matches!(a.len(), 1 | 3) => {
                 let (cx, cy) = (at(1).unwrap_or(0.0), at(2).unwrap_or(0.0));
                 Matrix::translate(cx, cy).then(Matrix::rotate(x.to_radians())).then(Matrix::translate(-cx, -cy))
             }
-            "skewX" => Matrix([1.0, 0.0, x.to_radians().tan(), 1.0, 0.0, 0.0]),
-            "skewY" => Matrix([1.0, x.to_radians().tan(), 0.0, 1.0, 0.0, 0.0]),
-            "matrix" if a.len() >= 6 => Matrix([a[0], a[1], a[2], a[3], a[4], a[5]]),
+            "skewX" if a.len() == 1 => Matrix([1.0, 0.0, x.to_radians().tan(), 1.0, 0.0, 0.0]),
+            "skewY" if a.len() == 1 => Matrix([1.0, x.to_radians().tan(), 0.0, 1.0, 0.0, 0.0]),
+            "matrix" if a.len() == 6 => Matrix([a[0], a[1], a[2], a[3], a[4], a[5]]),
             _ => return None,
         });
     }
@@ -989,6 +1032,21 @@ impl<'a> Renderer<'a> {
             let own = |t: &Token| ["fill-box", "content-box", "stroke-box", "border-box"].iter().any(|b| t.is_ident(b));
             if style.raw("transform-box").is_some_and(|v| v.iter().any(own)) {
                 area = self.bounding_box(n, &style, depth).unwrap_or(area);
+                let stroked = ["stroke-box", "border-box"].iter().any(|b| style.raw("transform-box").is_some_and(|v| v.iter().any(|t| t.is_ident(b))));
+                if stroked && style.raw("stroke").is_some_and(|v| !v.iter().any(|t| t.is_ident("none"))) {
+                    let by = -self.stroke_width(&style) / 2.0;
+                    area = area.inset(by, by, by, by);
+                }
+            }
+            // The depth goes by how the parent is looked at.
+            let up = self.doc.parent(n).and_then(|p| self.styles.get(p)).filter(|s| !s.raw.is_empty());
+            if let Some(d) = up.and_then(|s| s.perspective()).filter(|_| self.used.is_none()) {
+                let (w, h) = self.viewport;
+                let at = up.map(|s| s.perspective_origin()).map_or((0.0, 0.0), |o| (o.0.resolve(w), o.1.resolve(h)));
+                let near = crate::Space::translate(at.0, at.1, 0.0).then(crate::Space::perspective(d.max(1.0))).then(crate::Space::translate(-at.0, -at.1, 0.0));
+                if let (Some(a), Some(back)) = (near.then(crate::transform_space(&style, area)).projection().affine(), crate::transform_matrix(&style, area).invert()) {
+                    m = m.then(a).then(back);
+                }
             }
             let motion = crate::path::motion(&style, &area, None, (self.doc, self.styles));
             if motion.is_some() {
@@ -1023,12 +1081,15 @@ impl<'a> Renderer<'a> {
             _ => {}
         }
         // Containers do not have an area of their own otherwise.
-        if style.text.pointer_events == PointerEvents::BoundingBox && matches!(e.name.as_str(), "g" | "a" | "svg" | "switch") {
+        if style.text.pointer_events == PointerEvents::BoundingBox {
             if let Mode::Probe(x, y, _) = self.mode {
                 let r = self.bounding_box(n, &style, depth);
-                let inside = |r: Rect| m.invert().map(|i| i.apply(x, y)).is_some_and(|p| r.contains(p.0, p.1));
+                let inside = |r: Rect| m.invert().map(|i| i.apply(x, y)).is_some_and(|p| p.0 >= r.x0 && p.0 <= r.x1 && p.1 >= r.y0 && p.1 <= r.y1);
                 if r.is_some_and(inside) && self.reachable(&style) {
                     self.found();
+                }
+                if !matches!(e.name.as_str(), "g" | "a" | "svg" | "switch" | "use" | "text") {
+                    return;
                 }
             }
         }
@@ -1183,6 +1244,16 @@ impl<'a> Renderer<'a> {
             "text" => return self.text(n, m),
             "image" => return self.image(e, style, m),
             "foreignObject" => return self.foreign_object(n, style, m),
+            "circle" | "ellipse" if self.mode_measures() => {
+                let (rx, ry) = match e.name.as_str() {
+                    "circle" => (Some(get("r")), None),
+                    _ => (self.geometry(style, "rx"), self.geometry(style, "ry")),
+                };
+                let (rx, ry) = (rx.or(ry).unwrap_or(0.0), ry.or(rx).unwrap_or(0.0));
+                if rx > 0.0 && ry > 0.0 {
+                    return self.mode.measure(Rect::new(get("cx") - rx, get("cy") - ry, 2.0 * rx, 2.0 * ry).map(m));
+                }
+            }
             "rect" if self.mode_measures() => {
                 // Even without an area, it has a place.
                 let r = Rect::new(get("x"), get("y"), get("width"), get("height"));
@@ -1323,7 +1394,11 @@ impl<'a> Renderer<'a> {
             return;
         }
         let painted = on.is_painted();
-        let inside = |p: &Path, m: &Matrix| m.invert().map(|i| i.apply(x, y)).is_some_and(|(x, y)| p.contains(x, y));
+        // Points right on the edge count.
+        const AROUND: [(f32, f32); 5] = [(0.0, 0.0), (-1e-3, -1e-3), (1e-3, -1e-3), (-1e-3, 1e-3), (1e-3, 1e-3)];
+        let inside = |p: &Path, m: &Matrix| {
+            m.invert().is_some_and(|i| AROUND.iter().map(|d| i.apply(x + d.0, y + d.1)).any(|(x, y)| p.contains(x, y)))
+        };
         let whole = matches!(on, On::Visible | On::All);
         let in_fill = whole || matches!(on, On::VisibleFill | On::Fill | On::BoundingBox) || painted && t.fill != SvgPaint::None;
         let in_stroke = whole || matches!(on, On::VisibleStroke | On::Stroke) || painted && t.stroke != SvgPaint::None;

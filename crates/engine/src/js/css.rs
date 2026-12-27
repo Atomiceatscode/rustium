@@ -115,7 +115,12 @@ fn property_of(vm: &mut Vm, key: PropKey) -> Option<&'static str> {
             out
         }
     };
-    let p = cssom::info(&dashed).map(|i| i.name);
+    // What rules like `@font-face` describe is there too.
+    const DESCRIPTORS: [&str; 16] = [
+        "src", "size-adjust", "unicode-range", "font-display", "ascent-override", "descent-override", "line-gap-override", "size", "page-orientation",
+        "additive-symbols", "base-palette", "override-colors", "inherits", "initial-value", "syntax", "result",
+    ];
+    let p = cssom::info(&dashed).map(|i| i.name).or_else(|| DESCRIPTORS.iter().find(|d| **d == dashed).copied());
     js(vm).style_names.insert(a, p);
     p
 }
@@ -184,7 +189,7 @@ pub(super) fn own_keys(vm: &mut Vm, o: ObjId, class: u32) -> Res<Vec<PropKey>> {
 }
 
 fn change(vm: &mut Vm, s: &Style, name: &str, v: &str, important: bool) -> Res<()> {
-    let Some(b) = block(vm, s) else { return Err(read_only(vm, name)) };
+    let Some(b) = block(vm, s).filter(|_| !matches!(s.0, Of::Nothing)) else { return Err(read_only(vm, name)) };
     let mut b = (*b).clone();
     let changed = if v.trim().is_empty() { b.remove(name) } else { b.set(name, v, important) };
     if changed {
@@ -251,6 +256,9 @@ pub(crate) fn style_of(core: &mut Core, n: NodeId, pseudo: Option<PseudoElement>
     let pseudo = pseudo.map(|p| p.on_side(course));
     if pseudo == Some(PseudoElement::ScrollMarker) && !crate::carousel::is_shown(core, n) {
         return None;
+    }
+    if let Some(p) = pseudo.filter(|p| p.is_highlight()) {
+        return core.highlight_style(n, p).map(Rc::new);
     }
     let known = match pseudo {
         Some(p) => core.styles.pseudo(n, p),
@@ -337,12 +345,46 @@ fn used(core: &Core, n: NodeId, s: &ComputedStyle) -> Option<Used> {
             _ => {
                 let fixed = s.position == Position::Fixed;
                 let area = above(&|s| s.holds_fixed() || !fixed && s.position != Position::Static).and_then(|h| inside(h, false)).unwrap_or(port);
+                let area = f.area.as_ref().map_or(area, |a| [area[0] + a[3], area[1] + a[0], area[2] - a[1], area[3] - a[2]]);
                 let laid = [y - area[1] - margin[0], area[2] - x - f.w - margin[1], area[3] - y - f.h - margin[2], x - area[0] - margin[3]];
                 std::array::from_fn(|i| own(i, &area, true).or(Some(laid[i])))
             }
         }
     });
     Some(Used { size, margin, padding: f.padding, inset })
+}
+
+/// The transform or the size of a part of a drawing, which may come from its attributes.
+fn drawn_value(core: &mut Core, n: NodeId, s: &ComputedStyle, name: &str) -> Option<String> {
+    let e = core.doc.element(n).filter(|e| e.ns == rustium_dom::Namespace::Svg && e.name != "svg")?;
+    if name == "transform" {
+        let from = match &*e.name {
+            "pattern" => "patternTransform",
+            "linearGradient" | "radialGradient" => "gradientTransform",
+            _ => "transform",
+        };
+        let m = e.seen(from).filter(|_| s.transform.is_empty()).and_then(rustium_paint::svg_transform)?;
+        return Some(format!("matrix({})", m.map(rustium_css::cssom::num).join(", ")));
+    }
+    let is_gone = |p: NodeId| core.doc.element(p).is_some() && core.styles.get(p).is_none_or(|s| matches!(s.display, Display::None | Display::Contents));
+    let hidden = super::html::is_never_drawn(&core.doc, n) || std::iter::successors(Some(n), |&p| core.doc.flat_parent(p)).any(is_gone);
+    if hidden || !matches!(&*e.name, "rect" | "image" | "foreignObject") {
+        return None;
+    }
+    let size = if name == "width" { &s.width } else { &s.height };
+    let v = match size {
+        Size::Lp(l) if l.has_pct() => {
+            let basis = core.unit(n, name, "%") * 100.0;
+            l.resolve(basis as f32)
+        }
+        Size::Lp(l) => l.resolve(0.0),
+        Size::Auto if e.name == "image" => {
+            let b = core.drawing_box(n)?;
+            if name == "width" { b.w() } else { b.h() }
+        }
+        _ => 0.0,
+    };
+    Some(format!("{}px", rustium_css::cssom::num(v.max(0.0))))
 }
 
 fn is_replaced(core: &Core, n: NodeId) -> bool {
@@ -365,6 +407,11 @@ pub(crate) fn computed(core: &mut Core, n: NodeId, pseudo: Option<PseudoElement>
         let d = e.and_then(|e| e.seen("d")).map(|d| rustium_css::path::parse(d)).filter(|d| !d.is_empty());
         return d.map_or("none".into(), |d| format!("path(\"{}\")", rustium_css::path::text(&d)));
     }
+    if pseudo.is_none() && matches!(name, "transform" | "width" | "height") {
+        if let Some(v) = drawn_value(core, n, &s, name) {
+            return v;
+        }
+    }
     // What other boxes give a box its place by shows in its style.
     let anchored = is_about_place(name) && rustium_layout::is_anchored(&s);
     if anchored {
@@ -377,6 +424,23 @@ pub(crate) fn computed(core: &mut Core, n: NodeId, pseudo: Option<PseudoElement>
         let (w, h) = if s.border_box { p.size } else { ((p.size.0 - bp(1) - bp(3)).max(0.0), (p.size.1 - bp(0) - bp(2)).max(0.0)) };
         let used = Used { size: Some((w, h)), margin: p.margin, padding: p.padding, inset: Some(p.inset) };
         return cssom::computed(&s, name, Some(&used), &String::new);
+    }
+    if let Some(p) = pseudo.filter(|p| matches!(p, PseudoElement::Marker | PseudoElement::Before | PseudoElement::After)) {
+        if name == "display" && p == PseudoElement::Marker && !s.text.list_style_inside {
+            return "inline-block".into();
+        }
+        if needs_layout(name) {
+            core.update_for(n);
+            let k = core.zoom_of(n);
+            // Boxes within lines take what their style says.
+            let inline = |f: &rustium_layout::Fragment| f.style.display.is_inline_box() && !f.style.is_out_of_flow() && !f.style.is_floating() && p != PseudoElement::Marker;
+            let found = box_of(core, n, p).filter(|f| !inline(f)).map(|f| {
+                let bp = |i: usize| f.style.border(i) + f.padding[i];
+                let size = if f.style.border_box { (f.w, f.h) } else { ((f.w - bp(1) - bp(3)).max(0.0), (f.h - bp(0) - bp(2)).max(0.0)) };
+                Used { size: Some((size.0 / k, size.1 / k)), margin: f.margin.map(|v| v / k), padding: f.padding.map(|v| v / k), inset: None }
+            });
+            return cssom::computed(&s, name, found.as_ref(), &String::new);
+        }
     }
     let layout = needs_layout(name) && pseudo.is_none();
     if layout {
@@ -427,6 +491,22 @@ pub(crate) fn computed(core: &mut Core, n: NodeId, pseudo: Option<PseudoElement>
     if v.contains("url(\"") && !name.starts_with("--") { with_whole_urls(core, &v) } else { v }
 }
 
+/// The box of a pseudo-element.
+fn box_of(core: &Core, n: NodeId, p: PseudoElement) -> Option<&rustium_layout::Fragment> {
+    let from = match core.fragment_of(n) {
+        Some((f, ..)) => f,
+        None => core.layout.as_ref()?,
+    };
+    let mut stack = vec![from];
+    while let Some(f) = stack.pop() {
+        if f.of == Some((n, p)) {
+            return Some(f);
+        }
+        stack.extend(f.children.iter());
+    }
+    None
+}
+
 /// Makes the addresses in a computed value absolute; those of the document's own parts stay.
 fn with_whole_urls(core: &Core, v: &str) -> String {
     let mut out = String::new();
@@ -458,6 +538,13 @@ fn track_sizes(core: &Core, n: NodeId, columns: bool) -> Option<String> {
 
 /// `getComputedStyle()`.
 pub(super) fn get_computed_style(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+    // The object is one of the window that was asked, whatever the element is in.
+    let realm = vm.realm;
+    let of = computed_of(vm, args)?;
+    Ok(frames::within(vm, realm, |vm| Value::Obj(new_exotic(vm, c::CSS_STYLE_DECLARATION, 0, Some(Rc::new(Style(of)))))))
+}
+
+fn computed_of(vm: &mut Vm, args: &[Value]) -> Res<Of> {
     let n = match as_node(vm, arg(args, 0)) {
         Some(n) if core(vm).doc.element(n).is_some() => n,
         _ => {
@@ -468,33 +555,33 @@ pub(super) fn get_computed_style(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     };
     if let Some(r) = frames::realm_of_node(vm, n).filter(|&r| r != vm.realm) {
         let args = args.to_vec();
-        return frames::within(vm, r, |vm| get_computed_style(vm, Value::Undefined, &args));
+        return frames::within(vm, r, |vm| computed_of(vm, &args));
     }
     let pseudo = nullable_text(vm, args, 1)?.unwrap_or_default();
     if pseudo.trim().eq_ignore_ascii_case("::picker(select)") && core(vm).doc.is_html(n, "select") {
         let core = core(vm);
         core.settle_styles();
         core.fit_picker(n, true);
-        let of = core.doc.picker(n).map_or(Of::Nothing, |p| Of::Computed(p, None));
-        return Ok(Value::Obj(new_exotic(vm, c::CSS_STYLE_DECLARATION, 0, Some(Rc::new(Style(of))))));
+        return Ok(core.doc.picker(n).map_or(Of::Nothing, |p| Of::Computed(p, None)));
+    }
+    if pseudo.trim().to_ascii_lowercase().strip_prefix("::picker(").is_some_and(|r| r != "select)") {
+        return Ok(Of::Nothing);
     }
     if let Some((kind, name)) = super::motion::transition_part(&pseudo) {
         let core = core(vm);
         core.settle_styles();
-        let html = core.doc.document_element() == Some(n);
-        let of = if html { core.transition_node(kind, name.as_deref(), true) } else { None };
-        let of = of.map_or(Of::Nothing, |p| Of::Computed(p, None));
-        return Ok(Value::Obj(new_exotic(vm, c::CSS_STYLE_DECLARATION, 0, Some(Rc::new(Style(of))))));
+        let of = core.at_scope(n, |core| core.transition_node(kind, name.as_deref(), true)).flatten();
+        return Ok(of.map_or(Of::Nothing, |p| Of::Computed(p, None)));
     }
-    // Without a colon it means the element.
+    // Without a colon it means the element, but for the oldest ones.
+    let old = ["before", "after", "first-line", "first-letter"].iter().any(|p| pseudo.eq_ignore_ascii_case(p));
+    let pseudo = if old { format!(":{pseudo}") } else { pseudo };
     let pseudo = if pseudo.starts_with(':') { Some(rustium_css::selector::pseudo_element(&rustium_css::tokenizer::tokenize(&pseudo))) } else { None };
     if let Some(None) = pseudo {
-        return Ok(Value::Obj(new_exotic(vm, c::CSS_STYLE_DECLARATION, 0, Some(Rc::new(Style(Of::Nothing))))));
+        return Ok(Of::Nothing);
     }
     // Those that no page can see look like what they are in.
-    let pseudo = pseudo.flatten().flatten();
-    let s = Style(Of::Computed(n, pseudo));
-    Ok(Value::Obj(new_exotic(vm, c::CSS_STYLE_DECLARATION, 0, Some(Rc::new(s)))))
+    Ok(Of::Computed(n, pseudo.flatten().flatten()))
 }
 
 fn data(vm: &mut Vm, this: Value) -> Res<Rc<Style>> {
@@ -568,6 +655,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 Value::Num(3.0) => BlockOf::FontFace,
                 Value::Num(4.0) => BlockOf::Palette,
                 Value::Num(5.0) => BlockOf::Function,
+                Value::Num(6.0) => BlockOf::Keyframe,
                 _ => BlockOf::Style,
             });
             let s = Style(Of::Rule(RefCell::new(Rc::new(b)), arg(args, 1)));
@@ -749,19 +837,12 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let around = Around { parent: parent.as_ref(), namespaces: &spaces };
             nullable_string(vm, selector::text(rustium_css::parser::trim(&t), around).map(|t| t.0))
         }),
-        // What new style objects inherit from.
-        M::Fn("setStyleProto", 1, |vm, _, args| {
-            if let Value::Obj(o) = arg(args, 0) {
-                js(vm).protos[c::CSS_STYLE_DECLARATION as usize] = o;
-            }
-            Ok(Value::Undefined)
-        }),
         // The name of `@keyframes`, or nothing if it is invalid.
         M::Fn("keyframesName", 1, |vm, _, args| {
             use rustium_css::tokenizer::Token;
             let t = rustium_css::tokenizer::tokenize(&text(vm, args, 0)?);
             let name = match rustium_css::parser::trim(&t) {
-                [Token::String(s)] => Some(s.to_string()),
+                [Token::String(s)] => Some(s.to_string()).filter(|s| !s.is_empty()),
                 [Token::Ident(s)] if !cssom::is_reserved(s) => Some(s.to_string()),
                 _ => None,
             };
@@ -932,10 +1013,8 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let i = slot_arg(vm, args)?;
             let s = &core(vm).slots[i];
             let (source, href, media) = (s.source.to_string(), s.href.clone(), s.media_text.clone());
-            let (owner, disabled, imports) = (s.owner, s.disabled, s.imports.clone());
-            let base = s.base.origin();
-            // Sheets written in the page itself are always its own.
-            let readable = s.href.is_none() || base == core(vm).origin;
+            let (owner, disabled, imports, readable) = (s.owner, s.disabled, s.imports.clone(), s.clean);
+            let title = s.title.clone();
             let imports = imports.into_iter().map(|i| Value::Num(i as f64)).collect();
             let v = vec![
                 vm.new_str(source),
@@ -945,6 +1024,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 Value::Bool(disabled),
                 Value::Obj(vm.new_array(imports)),
                 Value::Bool(readable),
+                nullable_string(vm, title)?,
             ];
             Ok(Value::Obj(vm.new_array(v)))
         }),
@@ -953,6 +1033,22 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let css = text(vm, args, 1)?;
             let base = core(vm).slots[i].base.clone();
             core(vm).fill_slot(i, &css, &base);
+            Ok(Value::Undefined)
+        }),
+        // Has a sheet import another one, as the first few after those that it has before that.
+        M::Fn("addImport", 3, |vm, _, args| {
+            let i = slot_arg(vm, args)?;
+            let at = vm.to_uint32(arg(args, 1))? as usize;
+            let css = text(vm, args, 2)?;
+            let child = core(vm).import(i, at, &css);
+            Ok(child.map_or(Value::Undefined, |c| Value::Num(c as f64)))
+        }),
+        M::Fn("dropImport", 2, |vm, _, args| {
+            let i = slot_arg(vm, args)?;
+            let child = vm.to_uint32(arg(args, 1))? as usize;
+            let core = core(vm);
+            core.slots[i].imports.retain(|&c| c != child);
+            core.sheet_changed(i);
             Ok(Value::Undefined)
         }),
         // Replaces some of the parts that make up a sheet with new ones.
@@ -1071,7 +1167,7 @@ pub(super) const DEFS: &[Def] = &[Def {
         M::Fn("removeProperty", 1, |vm, this, args| {
             let s = data(vm, this)?;
             let name = property_name(vm, args)?;
-            if let Of::Computed(..) = s.0 {
+            if let Of::Computed(..) | Of::Nothing = s.0 {
                 return Err(read_only(vm, &name));
             }
             let old = value(vm, &s, &name);

@@ -210,8 +210,8 @@ impl Stylesheet {
             }
             match t {
                 // A mere fragment always means the document of the element.
-                Token::Url(u) if !u.starts_with('#') => *u = resolve(u).into(),
-                Token::String(u) if in_url && !u.starts_with('#') => *u = resolve(u).into(),
+                Token::Url(u) if !u.starts_with('#') => *u = crate::tokenizer::with_address(u, |u| if u.is_empty() { String::new() } else { resolve(u) }).into(),
+                Token::String(u) if in_url && !u.is_empty() && !u.starts_with('#') => *u = resolve(u).into(),
                 Token::Whitespace => continue,
                 _ => {}
             }
@@ -333,7 +333,7 @@ impl Stylesheet {
             "font-palette-values" if has_block => self.palettes.extend(crate::fonts::palette_rule(prelude, body, ctx)),
             "font-feature-values" if has_block => self.features.extend(crate::fonts::feature_rule(prelude, body, ctx)),
             "keyframes" | "-webkit-keyframes" if has_block => {
-                if let [Token::Ident(n) | Token::String(n)] = prelude {
+                if let Some(n) = match prelude { [Token::Ident(n) | Token::String(n)] => Some(n), _ => None }.filter(|n| !n.is_empty()) {
                     self.keyframes.push(Keyframes { name: n.clone(), frames: keyframes(body).into(), media: ctx.media.clone(), layer: ctx.layer.clone() });
                 }
             }
@@ -373,7 +373,7 @@ impl Stylesheet {
                 c.parent = Some(selector::scope_itself());
                 self.nested_body(body, &c);
             }
-            "starting-style" if has_block => {
+            "starting-style" if has_block && trim(prelude).is_empty() => {
                 let c = Context { starting: true, ..ctx.clone() };
                 self.nested_body(body, &c);
             }
@@ -666,7 +666,7 @@ mod tests {
     fn nesting_layers_and_media() {
         let s = Stylesheet::parse(
             "@layer base, theme; a{color:red; &:hover{color:blue} .b &{top:0} left:1px}
-             @layer theme { @media (width > 1px) { p { x: y !important } } }
+             @layer theme { @media (width > 1px) { p { top: 0 !important } } }
              @supports (display: flex) { q { a: b } } @supports (display: nonsense) { q { a: c } }",
         );
         assert_eq!(s.layers.iter().map(|l| &*l.name).collect::<Vec<_>>(), ["base", "theme"]);
@@ -681,7 +681,7 @@ mod tests {
         let s = Stylesheet::parse(
             "@font-face{font-family:'My Font';src:url(a.eot);src:url(a.eot?#x) format('embedded-opentype'),
              url(a.woff2) format('woff2'),local(Arial);font-weight:100 900;unicode-range:U+0000-00FF, u+2E80-2EFF,U+4??;}
-             @keyframes spin{from{top:0}50%,60%{top:1px}to{top:2px}} u+a{x:y}",
+             @keyframes spin{from{top:0}50%,60%{top:1px}to{top:2px}} u+a{top:0}",
         );
         let f = &s.fonts[0];
         assert_eq!((&*f.family, f.weight), ("my font", Some((100.0, 900.0))));

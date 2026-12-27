@@ -366,6 +366,8 @@ pub struct Object {
     pub kind: Kind,
 }
 
+const _: () = assert!(size_of::<Object>() <= 104);
+
 pub type Native = fn(&mut Vm, Value, &[Value]) -> Result<Value, Value>;
 
 pub struct NativeFn {
@@ -708,13 +710,14 @@ pub const CLOSURE_KIND: i32 = 3;
 
 /// The tag comes first, and the length of an array right after it.
 #[repr(u32)]
+/// What is large is boxed, so that all objects stay small.
 pub enum Kind {
     Ordinary,
     Array { len: u32, fixed: bool },
     TypedArray(Box<TypedArray>),
     Closure(Box<Closure>),
     Native(Box<NativeFn>),
-    Bound { target: ObjId, this: Value, args: Vec<Value> },
+    Bound { target: ObjId, this: Value, args: Box<Vec<Value>> },
     Error(Option<Rc<Trace>>),
     Boolean(bool),
     Number(f64),
@@ -728,7 +731,7 @@ pub enum Kind {
     WeakMap(FastMap<u32, Value>),
     WeakSet(FastMap<u32, Value>),
     WeakRef(Option<Value>),
-    FinalizationRegistry { callback: Value, cells: Vec<(Value, Value, Value)> },
+    FinalizationRegistry { callback: Value, cells: Box<Vec<(Value, Value, Value)>> },
     /// Position over a map: `None` once finished.
     MapIter { map: Option<ObjId>, cursor: Rc<Cell<usize>>, kind: IterKind, is_set: bool },
     ArrayIter { target: Option<ObjId>, next: usize, kind: IterKind },
@@ -739,7 +742,7 @@ pub enum Kind {
     WrapIter { iter: Value, next: Value },
     /// A sync iterator used in an async loop.
     AsyncFromSync { iter: Value, next: Value },
-    ForIn { object: Option<ObjId>, keys: Vec<PropKey>, next: usize, seen: FastMap<PropKey, ()> },
+    ForIn { object: Option<ObjId>, keys: Box<Vec<PropKey>>, next: usize, seen: Box<FastMap<PropKey, ()>> },
     Promise(Box<Promise>),
     Proxy { target: Option<ObjId>, handler: Option<ObjId>, callable: bool, constructor: bool },
     Coroutine(Box<Coroutine>),
@@ -809,6 +812,10 @@ struct Marks {
     strs: Vec<bool>,
     envs: Vec<bool>,
     bigs: Vec<bool>,
+    /// The object that is being looked at, and which one led to each.
+    /// Only for finding mistakes.
+    now: u32,
+    from: Vec<u32>,
 }
 
 pub struct Heap {
@@ -834,6 +841,44 @@ pub struct Heap {
     /// Rough number of bytes allocated since the last collection.
     pub allocated: usize,
     pub threshold: usize,
+    /// Whether the collector notes how it came to each object.
+    watched: bool,
+}
+
+impl Heap {
+    /// What takes how much memory, for those who look into that.
+    pub fn stats(&self) -> String {
+        let live: Vec<&Object> = self.objs.iter().filter(|o| !matches!(o.kind, Kind::Free)).collect();
+        let slots: usize = live.iter().map(|o| o.slots.capacity()).sum();
+        let count = |f: &dyn Fn(&Kind) -> bool| live.iter().filter(|o| f(&o.kind)).count();
+        let shapes: Vec<&Shape> = self.shapes.list.0.iter().flatten().map(|s| &**s).collect();
+        let mut tables: FastMap<usize, (usize, usize)> = Default::default();
+        for s in &shapes {
+            let t = s.table.borrow();
+            tables.insert(Rc::as_ptr(&s.table) as *const u8 as usize, (t.keys.capacity(), t.index.as_ref().map_or(0, |i| i.capacity())));
+        }
+        let vars: usize = self.envs.iter().map(|e| e.vars.capacity()).sum();
+        let mb = |n: usize| n as f64 / 1048576.0;
+        let mut names: FastMap<String, usize> = Default::default();
+        for o in &live {
+            let name = match &o.kind {
+                Kind::Ordinary => format!("ordinary of {} slots", o.slots.len().min(12)),
+                Kind::Array { .. } => "array".into(),
+                k => format!("kind {}", unsafe { *(k as *const Kind as *const u8) }),
+            };
+            *names.entry(name).or_default() += 1;
+        }
+        eprintln!("{names:?}");
+        format!(
+            "objects {} live {} of {} bytes = {:.1} MB; slots {:.1} MB; closures {} ({:.1} MB) natives {} ({:.1} MB) accessors {} ordinary {}; shapes {} ({:.1} MB, transitions {:.1} MB) unique {} tables {} ({:.1} MB); envs {} vars {:.1} MB; strings {} atoms {}",
+            self.objs.capacity(), live.len(), size_of::<Object>(), mb(self.objs.capacity() * size_of::<Object>()), mb(slots * 16),
+            count(&|k| matches!(k, Kind::Closure(_))), mb(count(&|k| matches!(k, Kind::Closure(_))) * size_of::<Closure>()),
+            count(&|k| matches!(k, Kind::Native(_))), mb(count(&|k| matches!(k, Kind::Native(_))) * size_of::<NativeFn>()),
+            count(&|k| matches!(k, Kind::Accessor { .. })), count(&|k| matches!(k, Kind::Ordinary)),
+            shapes.len(), mb(shapes.len() * size_of::<Shape>()), mb(shapes.iter().map(|s| s.transitions.capacity() * 16).sum()), shapes.iter().filter(|s| s.unique).count(),
+            tables.len(), mb(tables.values().map(|t| t.0 * 12 + t.1 * 18).sum()), self.envs.len(), mb(vars * 16), self.strs.len(), self.atom_strs.len(),
+        )
+    }
 }
 
 impl Default for Heap {
@@ -854,6 +899,7 @@ impl Default for Heap {
             chars: Vec::new(),
             temps: Vec::new(),
             epoch: 1,
+            watched: std::env::var_os("RUSTIUM_STRESS").is_some(),
             allocated: 0,
             threshold: 64 << 20,
         };
@@ -889,6 +935,10 @@ impl Heap {
                 ObjId(i)
             }
             None => {
+                // Doubling a large heap would waste a lot.
+                if self.objs.len() == self.objs.capacity() && self.objs.len() > 1 << 15 {
+                    self.objs.reserve_exact(self.objs.len() / 4);
+                }
                 self.objs.push(Object {
                     shape,
                     extensible: true,
@@ -1121,6 +1171,10 @@ impl Heap {
 
     // ---- collection ---------------------------------------------------
 
+    /// Has the garbage collected at the next moment when that is safe.
+    pub fn ask_for_collection(&mut self) {
+        self.allocated = self.allocated.max(self.threshold + 1);
+    }
     pub fn wants_collection(&self) -> bool {
         self.allocated > self.threshold
     }
@@ -1140,6 +1194,8 @@ impl Heap {
             strs: vec![false; self.strs.len()],
             envs: vec![false; self.envs.len()],
             bigs: vec![false; self.bigs.len()],
+            now: u32::MAX,
+            from: if self.watched { vec![u32::MAX; self.objs.len()] } else { Vec::new() },
         };
         let mut gray = Vec::new();
         for v in roots.chain(self.temps.iter().copied()) {
@@ -1191,6 +1247,9 @@ impl Heap {
         match v {
             Value::Obj(o) => {
                 if !std::mem::replace(&mut m.objs[o.i()], true) {
+                    if let Some(f) = m.from.get_mut(o.i()) {
+                        *f = m.now;
+                    }
                     gray.push(o);
                 }
             }
@@ -1223,9 +1282,68 @@ impl Heap {
         }
     }
 
+    /// Tells of roots that are gone, in the same search.
+    pub(crate) fn check(&self, roots: &[Value], of: &str) {
+        if !self.watched {
+            return;
+        }
+        for (i, v) in roots.iter().enumerate() {
+            if matches!(v, Value::Obj(o) if o.0 != u32::MAX && self.objs[o.i()].shape.0 == 0) {
+                eprintln!("rustium: {of} {i} of {} is gone", roots.len());
+            }
+        }
+    }
+    /// How something that is gone was still found, for finding what the
+    /// collector was not told of.
+    fn way_to(&self, id: ObjId, from: &[u32]) -> String {
+        let mut out = String::from("an object is gone that was in use");
+        let mut at = id.0;
+        for _ in 0..12 {
+            let Some(&up) = from.get(at as usize) else { break };
+            if up == u32::MAX {
+                out += ", held by itself";
+                break;
+            }
+            let o = &self.objs[up as usize];
+            let mut names = Vec::new();
+            let mut own = String::new();
+            for (k, _) in self.shapes.keys(o.shape) {
+                let text = if let PropKey::Str(a) = k { self.atoms.get(a).to_string() } else { "-".into() };
+                let slot = self.shapes.find(o.shape, k).and_then(|(i, _)| o.slots.get(i));
+                if matches!(slot, Some(Value::Obj(v)) if v.0 == at) {
+                    own = text.clone();
+                }
+                names.push(text);
+            }
+            let kind = match &o.kind {
+                Kind::Ordinary => "an object",
+                Kind::Array { .. } => "an array",
+                Kind::Closure(_) => "a closure",
+                Kind::Native(_) => "a native",
+                Kind::Accessor { .. } => "an accessor",
+                Kind::Platform(_) | Kind::Host(_) => "an interface object",
+                Kind::Map(_) | Kind::WeakMap(_) | Kind::Set(_) => "a map",
+                Kind::Promise(_) | Kind::Coroutine(_) => "a promise",
+                _ => "something",
+            };
+            names.truncate(8);
+            out += &format!("
+  in {own:?} of {} with {}", kind, names.join(" "));
+            at = up;
+        }
+        out
+    }
+
     fn trace(&self, m: &mut Marks, gray: &mut Vec<ObjId>) {
         while let Some(id) = gray.pop() {
             let o = &self.objs[id.i()];
+            m.now = id.0;
+            if o.shape.0 == 0 {
+                if self.watched {
+                    eprintln!("rustium: {}", self.way_to(id, &m.from));
+                }
+                continue;
+            }
             if let Some(p) = self.shapes.get(o.shape).proto {
                 self.mark(Value::Obj(p), m, gray);
             }
@@ -1308,7 +1426,7 @@ impl Heap {
                 one((*handler).into());
             }
             Kind::Coroutine(c) => {
-                c.regs.iter().for_each(|&v| one(v));
+                c.regs.iter().filter(|&&v| self.is_live(v)).for_each(|&v| one(v));
                 one(Value::Obj(c.func));
                 one(c.new_target);
                 if let Some(p) = c.promise {

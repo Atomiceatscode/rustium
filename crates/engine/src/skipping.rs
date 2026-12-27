@@ -19,7 +19,7 @@ pub(crate) struct Found {
     /// Elements with `content-visibility: auto`.
     autos: Vec<NodeId>,
     /// The sizes of contents that will be used while they are left out.
-    sizes: HashMap<NodeId, [f32; 2]>,
+    sizes: HashMap<NodeId, [Option<f32>; 2]>,
     /// Which elements left out their contents when scripts were last told.
     told: HashMap<NodeId, bool>,
     /// Those that were looked at for the first time already.
@@ -97,10 +97,17 @@ impl Core {
                 if s.content_visibility() == Skipping::Auto {
                     out.autos.push(n);
                 }
-                let keeps = |name| s.raw(name).is_some_and(|v| v.iter().any(|t: &Token| t.is_ident("auto")));
-                if !s.skipped && (s.content_visibility() == Skipping::Auto || keeps("contain-intrinsic-width") || keeps("contain-intrinsic-height")) {
+                let [across, down] = keeps(s);
+                if !s.skipped && (across || down) {
                     let e = |a: usize, b: usize| s.border(a) + s.border(b) + f.padding[a] + f.padding[b] + f.bars[a] + f.bars[b];
-                    out.sizes.insert(n, [(f.w - e(1, 3)).max(0.0), (f.h - e(0, 2)).max(0.0)]);
+                    let (w, h) = ((f.w - e(1, 3)).max(0.0), (f.h - e(0, 2)).max(0.0));
+                    // Along the lines first, and across them all pieces together.
+                    let new = if s.is_vertical() { [h, w] } else { [w, h] };
+                    let kept = if s.is_vertical() { [down, across] } else { [across, down] };
+                    let old = out.sizes.get(&n).copied().unwrap_or_default();
+                    let along = old[0].map_or(new[0], |o: f32| o.max(new[0]));
+                    let over = old[1].map_or(new[1], |o| o + new[1]);
+                    out.sizes.insert(n, [kept[0].then_some(along), kept[1].then_some(over)]);
                 }
             }
             if !s.skipped {
@@ -116,6 +123,26 @@ impl Core {
 
     pub(crate) fn has_skipping(&self) -> bool {
         !self.found.autos.is_empty() || !self.found.told.is_empty() || !self.found.sizes.is_empty()
+    }
+
+    /// Forgets sizes of elements that are gone or do not want them any more.
+    fn forget_sizes(&mut self) {
+        let mut all = std::mem::take(&mut self.bars.remembered);
+        all.retain(|&n, sizes| {
+            if !self.in_page(n) {
+                return false;
+            }
+            let Some(s) = self.styles.get(n) else { return true };
+            let mut kept = keeps(s);
+            if s.is_vertical() {
+                kept.swap(0, 1);
+            }
+            for (size, kept) in sizes.iter_mut().zip(kept) {
+                *size = size.filter(|_| kept);
+            }
+            *sizes != [None; 2]
+        });
+        self.bars.remembered = all;
     }
 
     /// Whether an element is close to what can be seen.
@@ -177,13 +204,23 @@ impl Core {
     }
 }
 
+/// Whether the width and height of an element are remembered for the time without contents.
+fn keeps(s: &rustium_css::ComputedStyle) -> [bool; 2] {
+    let auto = s.content_visibility() == Skipping::Auto;
+    ["contain-intrinsic-width", "contain-intrinsic-height"].map(|name| auto || s.raw(name).is_some_and(|v| v.iter().any(|t: &Token| t.is_ident("auto"))))
+}
+
 /// Shows and leaves out contents, as part of a frame, and tells scripts.
 pub(crate) fn step(vm: &mut Vm) {
     js::core(vm).bars.opened.clear();
     for _ in 0..6 {
         let core = js::core(vm);
         let sizes = std::mem::take(&mut core.found.sizes);
-        core.bars.remembered.extend(sizes);
+        for (n, new) in sizes {
+            let old = core.bars.remembered.entry(n).or_default();
+            *old = [new[0].or(old[0]), new[1].or(old[1])];
+        }
+        core.forget_sizes();
         if !core.find_shown() {
             break;
         }

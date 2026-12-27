@@ -58,8 +58,8 @@ pub(crate) struct Record {
 #[derive(Default)]
 pub(crate) struct Observer {
     /// The last entry of each is set for observers that only linger on
-    /// removed nodes until the records are delivered.
-    pub targets: Vec<(NodeId, Interest, bool)>,
+    /// removed nodes until the records are delivered: what they came from.
+    pub targets: Vec<(NodeId, Interest, Option<NodeId>)>,
     pub records: Vec<Record>,
 }
 
@@ -86,6 +86,9 @@ impl Core {
             stack.extend(self.doc.element(n).and_then(|e| e.shadow));
             if n == self.doc.page {
                 stack.extend(self.doc.overlay);
+            }
+            if !self.doc.scopes.is_empty() {
+                stack.extend(self.doc.scope(n).and_then(|s| s.overlay));
             }
         }
         out
@@ -155,7 +158,8 @@ impl Core {
             "video" | "audio" if self.scripting => self.after.push_back(After::Media(n, "gone")),
             _ => {}
         }
-        if self.focused == Some(n) {
+        // What only moves keeps it, if it can still have it at the next frame.
+        if self.focused == Some(n) && !self.moving {
             self.focused = None;
         }
     }
@@ -177,7 +181,11 @@ impl Core {
 
     /// Inserts a node, or the children of a fragment, before another child
     /// or at the end.
-    pub(crate) fn insert(&mut self, parent: NodeId, node: NodeId, mut before: Option<NodeId>) {
+    pub(crate) fn insert(&mut self, parent: NodeId, node: NodeId, before: Option<NodeId>) {
+        self.insert_as(parent, node, before, true);
+    }
+    /// The same, where the caller may tell observers about the new nodes itself.
+    fn insert_as(&mut self, parent: NodeId, node: NodeId, mut before: Option<NodeId>, told: bool) {
         let fragment = matches!(self.doc.node(node).data, NodeData::Fragment | NodeData::Shadow(_));
         let nodes = if fragment { self.doc.children(node).to_vec() } else { vec![node] };
         if nodes.is_empty() {
@@ -232,7 +240,9 @@ impl Core {
                 forms::unblank(&mut self.doc, s);
             }
         }
-        self.record(Record { added: nodes.clone(), prev, next: before, ..Record::of(Change::Children, parent) });
+        if told {
+            self.record(Record { added: nodes.clone(), prev, next: before, ..Record::of(Change::Children, parent) });
+        }
         self.slots_after_insert(parent, &nodes);
         self.options_inserted(parent, &nodes);
         self.custom_inserted(parent, &nodes, moved);
@@ -290,6 +300,10 @@ impl Core {
         let select = self.doc.select_around(parent);
         let slots = self.slots_before_remove(parent, node);
         self.doc.detach(node);
+        if shown && !self.moving && self.motion.has_past() {
+            let inside: Vec<NodeId> = self.doc.descendants(node).filter(|&n| self.motion.bases.contains_key(&(n, None))).collect();
+            inside.into_iter().for_each(|n| self.motion.taken_out(n));
+        }
         if let Some(root) = slots {
             self.slots_moved(root, &[]);
         }
@@ -299,6 +313,9 @@ impl Core {
         if self.scripting && !self.moving {
             let gone = above.into_iter().filter(|n| !self.doc.top_layer.contains(n));
             self.after.extend(gone.map(|n| After::Layer(n, true)));
+        }
+        if matches!(self.doc.node(document).data, NodeData::Document) {
+            self.note_xml(node, document);
         }
         if document != Document::ROOT && matches!(self.doc.node(document).data, NodeData::Document) {
             self.owners.insert(node, document);
@@ -327,20 +344,64 @@ impl Core {
         self.children_changed(parent);
     }
 
-    /// Puts what is in a fragment in the place of all children, as one change.
-    pub(crate) fn replace_all(&mut self, parent: NodeId, fragment: NodeId) {
+    /// Puts a node, or what is in a fragment, in the place of all children, as
+    /// one change.
+    pub(crate) fn replace_all(&mut self, parent: NodeId, node: NodeId) {
         let removed = self.doc.children(parent).to_vec();
-        let added = self.doc.children(fragment).to_vec();
+        let added = match self.doc.node(node).data {
+            NodeData::Fragment | NodeData::Shadow(_) => self.doc.children(node).to_vec(),
+            _ => vec![node],
+        };
         if removed.is_empty() && added.is_empty() {
             return;
         }
         let before = std::mem::replace(&mut self.unrecorded, true);
         self.remove_children(parent);
-        self.insert(parent, fragment, None);
         self.unrecorded = before;
+        self.insert_as(parent, node, None, false);
         self.record(Record { added, removed, ..Record::of(Change::Children, parent) });
     }
 
+    /// Puts a node, or what is in a fragment, in the place of a child, as one
+    /// change.
+    pub(crate) fn replace(&mut self, parent: NodeId, node: NodeId, old: NodeId) {
+        let mut next = self.doc.next_sibling(old);
+        if next == Some(node) {
+            next = self.doc.next_sibling(node);
+        }
+        let mut prev = self.doc.prev_sibling(old);
+        if prev == Some(node) {
+            prev = self.doc.prev_sibling(node);
+        }
+        let fragment = matches!(self.doc.node(node).data, NodeData::Fragment | NodeData::Shadow(_));
+        let added = if fragment { self.doc.children(node).to_vec() } else { vec![node] };
+        if !fragment {
+            self.remove(node);
+        }
+        let mut removed = Vec::new();
+        if self.doc.parent(old) == Some(parent) {
+            let before = std::mem::replace(&mut self.unrecorded, true);
+            self.remove(old);
+            self.unrecorded = before;
+            removed.push(old);
+        }
+        self.insert_as(parent, node, next, false);
+        if !(added.is_empty() && removed.is_empty()) {
+            self.record(Record { added, removed, prev, next, ..Record::of(Change::Children, parent) });
+        }
+    }
+
+    /// Takes out all children, as one change.
+    pub(crate) fn clear(&mut self, parent: NodeId) {
+        let removed = self.doc.children(parent).to_vec();
+        if removed.is_empty() {
+            return;
+        }
+        let before = std::mem::replace(&mut self.unrecorded, true);
+        self.remove_children(parent);
+        self.unrecorded = before;
+        self.record(Record { removed, ..Record::of(Change::Children, parent) });
+    }
     pub(crate) fn remove_children(&mut self, parent: NodeId) {
         for c in self.doc.children(parent).to_vec().into_iter().rev() {
             self.remove(c);
@@ -454,6 +515,11 @@ impl Core {
         }
         match name.as_str() {
             "style" => self.vet_style(n),
+            // What is within can be written in as well.
+            "contenteditable" if !same && self.in_page(n) => {
+                self.touch(|_, t, _| t.mark(n, true));
+                self.mark(Dirty::Some);
+            }
             "disabled" if element == "link" => {
                 if let Some(e) = self.doc.element_mut(n) {
                     e.state.chosen = !has;
@@ -475,6 +541,7 @@ impl Core {
         match (element.as_str(), name.as_str()) {
             ("meta", "content" | "name") if self.in_page(n) && self.doc.attr(n, "name").is_some() => self.read_meta(n),
             ("style" | "link", "media" | "type" | "rel" | "href" | "disabled") => self.refresh_sheet(n),
+            ("style" | "link", "title") if self.sheet_of.contains_key(&n) => self.tree_changed(self.doc.root(n)),
             ("img" | "iframe" | "video" | "audio", "loading") if self.doc.element(n).is_some_and(|e| e.state.deferred) && !self.is_lazy(n) => {
                 self.after.push_back(After::Wake(n));
                 if matches!(element.as_str(), "video" | "audio") {
@@ -497,6 +564,7 @@ impl Core {
                     self.canvas_changed = true;
                 }
             }
+            ("iframe" | "frame", "marginwidth" | "marginheight") if self.frames.is_frame(n) => self.after.push_back(After::Margins(n)),
             ("iframe" | "frame", "src" | "srcdoc") => {
                 let hidden = name == "src" && self.doc.attr(n, "srcdoc").is_some();
                 if !hidden && self.frames.is_frame(n) {
@@ -567,10 +635,15 @@ impl Core {
             return;
         }
         let chain: Vec<NodeId> = std::iter::successors(Some(parent), |&n| self.doc.parent(n)).collect();
+        let mut some = false;
         for o in self.observers.values_mut() {
-            let more: Vec<_> =
-                o.targets.iter().filter(|(n, i, _)| i.subtree && chain.contains(n)).map(|(_, i, _)| (node, i.clone(), true)).collect();
+            let from = |t: &&(NodeId, Interest, Option<NodeId>)| t.1.subtree && chain.contains(&t.0);
+            let more: Vec<_> = o.targets.iter().filter(from).map(|(n, i, of)| (node, i.clone(), of.or(Some(*n)))).collect();
+            some |= !more.is_empty();
             o.targets.extend(more);
+        }
+        if some {
+            self.after.push_back(After::Observers);
         }
     }
 

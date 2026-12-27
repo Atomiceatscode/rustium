@@ -7,9 +7,12 @@ use crate::tokenizer::Token;
 use crate::values::{Color, Cursor as Cur, Units};
 use std::rc::Rc;
 
+/// The font of pages that ask for none, which is the `serif` one of their language.
+pub const STANDARD: &str = "-rustium-standard";
+
 /// Whether a lowercase name stands for no font in particular.
 pub fn is_generic(s: &str) -> bool {
-    matches!(
+    s == STANDARD || matches!(
         s,
         "serif" | "sans-serif" | "cursive" | "fantasy" | "monospace" | "system-ui" | "math" | "ui-serif" | "ui-sans-serif"
             | "ui-monospace" | "ui-rounded"
@@ -60,7 +63,7 @@ pub fn family_text(f: &str) -> String {
     if f.starts_with('"') && f.ends_with('"') && f.len() > 2 || is_words(f) { f.to_string() } else { quoted(f) }
 }
 pub fn families_text(l: &[Rc<str>]) -> String {
-    l.iter().map(|f| family_text(f)).collect::<Vec<_>>().join(", ")
+    l.iter().map(|f| if **f == *STANDARD { "\"Times New Roman\"".into() } else { family_text(f) }).collect::<Vec<_>>().join(", ")
 }
 /// The name of a family without what tells it from a generic one.
 pub fn bare(f: &str) -> &str {
@@ -81,7 +84,7 @@ pub fn styled(font: &str) -> Rc<crate::style::TextStyle> {
         root_font_size: 16.0,
         viewport: Default::default(),
         fonts: &crate::values::NoFonts,
-        sibling: (1, 1),
+        sibling: (1, 1), is_root: false,
         element: None,
     };
     crate::properties::apply(&mut s, "font", &crate::tokenizer::tokenize(font), &cx);
@@ -277,18 +280,12 @@ fn source(t: &[Token]) -> Option<(String, Option<FontSource>)> {
     let inside = trim(t.get(1..end).unwrap_or(&[]));
     let mut rest = trim(t.get(end + 1..).unwrap_or(&[]));
     let source = match &t[0] {
-        Token::Url(u) => FontSource::Url(u.clone()),
+        Token::Url(u) => match crate::tokenizer::wishes(u).1.integrity {
+            Some(c) => FontSource::Checked(u.clone(), c),
+            None => FontSource::Url(u.clone()),
+        },
         Token::Function(f) if f.eq_ignore_ascii_case("url") => match inside {
             [Token::String(u)] => FontSource::Url(u.clone()),
-            // Other wishes for the request make no difference yet.
-            [Token::String(u), rest @ ..] if matches!(trim(rest), [Token::Function(_), ..]) => {
-                let check = rest.windows(2).find_map(|t| match t {
-                    [Token::Function(f), Token::String(s)] if &**f == "integrity" => Some(s.clone()),
-                    _ => None,
-                });
-                let source = check.map_or(FontSource::Url(u.clone()), |c| FontSource::Checked(u.clone(), c));
-                return Some((serialize("", t), Some(source)));
-            }
             _ => return None,
         },
         Token::Function(f) if f.eq_ignore_ascii_case("local") && rest.is_empty() => {
@@ -309,9 +306,9 @@ fn source(t: &[Token]) -> Option<(String, Option<FontSource>)> {
         }
         _ => return None,
     };
-    let FontSource::Url(url) = &source else { return None };
-    let mut text = format!("url({})", quoted(url));
-    let path = url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    let (FontSource::Url(url) | FontSource::Checked(url, _)) = &source else { return None };
+    let mut text = crate::tokenizer::url_text(url);
+    let path = url.split(['?', '#', '\u{1}']).next().unwrap_or("").to_ascii_lowercase();
     let (mut usable, mut has_format) = (true, false);
     for step in ["format", "tech"] {
         if !matches!(rest.first(), Some(Token::Function(f)) if f.eq_ignore_ascii_case(step)) {

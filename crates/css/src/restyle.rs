@@ -625,6 +625,8 @@ impl Stylist {
 
         let bars = self.has_scrollbar_rules();
         let root_size = tree.get(root).map_or(16.0, |s| s.text.font_size);
+        self.note_root(tree.get(root).map(|s| &**s), fonts);
+        let look = self.root_look();
         let mut seen = HashSet::new();
         let around = Rc::new(ComputedStyle::default());
         // With the style of the parent, and whether to style it in any case.
@@ -669,7 +671,7 @@ impl Stylist {
                         }
                         continue;
                     };
-                    if is_root && new.text.font_size != root_size {
+                    if is_root && (new.text.font_size != root_size || self.root_look() != look) {
                         return None;
                     }
                     // Markers inherit from their group, which is elsewhere.
@@ -761,7 +763,7 @@ mod tests {
             };
             let html = "<body><div class=a><p class=b><b class=c>x</b><p t=1><b class=a></b></div><div><p id=i><b></b><b></b></div>";
             let mut doc = rustium_html::parse(html, false);
-            let s = Stylist::new(&[Rc::new(Stylesheet::parse(RULES))], Viewport::default(), false, false);
+            let s = Stylist::new(&[Rc::new(Stylesheet::parse(RULES))], Viewport::default(), false, false, false);
             let cx = || MatchContext { log: Some(s.log.clone()), ..MatchContext::default() };
             let mut tree = s.style_document(&doc, &cx(), &NoFonts, Some(&Still));
             let body = doc.descendants(Document::ROOT).find(|&n| doc.element(n).is_some_and(|e| e.name == "body")).unwrap();
@@ -809,7 +811,7 @@ mod tests {
                     tree = s.style_document(&doc, &cx(), &NoFonts, Some(&Still));
                     continue;
                 }
-                let full = Stylist::new(&[Rc::new(Stylesheet::parse(RULES))], Viewport::default(), false, false)
+                let full = Stylist::new(&[Rc::new(Stylesheet::parse(RULES))], Viewport::default(), false, false, false)
                     .style_document(&doc, &MatchContext::default(), &NoFonts, None);
                 for n in doc.descendants(body) {
                     assert_eq!(tree.get(n), full.get(n), "seed {seed} step {step} {:?}", doc.element(n));

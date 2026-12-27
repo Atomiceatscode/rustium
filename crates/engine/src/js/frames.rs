@@ -87,6 +87,8 @@ struct Context {
     realm: u32,
     /// What scripts have for its window, whatever the document.
     proxy: Option<ObjId>,
+    /// Scripts have seen its window.
+    seen: bool,
     name: String,
     open: bool,
     /// What its element has asked for, why, and when.
@@ -604,7 +606,7 @@ impl Context {
         Context {
             timed: None, held: false,
             element: None, parent: 0, opener: None, group: 0, sandbox: None, source: None, heir: None, how: How::Replace, policy: None, fresh: true, closing: false, place: [0.0; 2], popup: false, floats: false, left: 0,
-            realm, proxy, name, open: true, loading: None, loaded: true, aside: false, put_off: None, text: None, fitted: true, fit: None, came: None, before: None, note: None, asked: false, free: true, back_to: None,
+            realm, proxy, seen: false, name, open: true, loading: None, loaded: true, aside: false, put_off: None, text: None, fitted: true, fit: None, came: None, before: None, note: None, asked: false, free: true, back_to: None,
         }
     }
 }
@@ -1221,7 +1223,7 @@ fn nav_came(vm: &mut Vm, _: Value, _: &[Value]) -> Res {
 /// somewhere. Returns whether it may.
 pub(super) fn announce(vm: &mut Vm, kind: &str, url: &Url, same: bool) -> bool {
     let r = std::mem::take(&mut frames(vm).reason);
-    if !is_shown(vm) {
+    if !is_shown(vm) || js(vm).asleep.is_some() {
         return true;
     }
     let mark = vm.mark();
@@ -1251,6 +1253,15 @@ pub(super) fn announce(vm: &mut Vm, kind: &str, url: &Url, same: bool) -> bool {
 }
 /// Calls a part of the Navigation API.
 pub(crate) fn told(vm: &mut Vm, what: &'static str, args: &[Value]) -> Value {
+    if js(vm).asleep.is_some() {
+        // Without scripts nobody has asked for these.
+        match what {
+            "navigated" => return Value::Bool(false),
+            "travelling" => return Value::Num(1.0),
+            "attends" | "endFloat" | "stopped" | "pruning" | "pruned" | "travelEnded" | "swapping" | "pageLoaded" | "closeRequest" => return Value::Undefined,
+            _ => {}
+        }
+    }
     hosted(vm, what, args).unwrap_or_else(|e| {
         report(vm, e);
         Value::Undefined
@@ -1509,7 +1520,7 @@ fn tell_swap(vm: &mut Vm, ctx: u32, url: &Url, known: bool) -> Option<crate::tra
 }
 fn show_new(vm: &mut Vm, ctx: u32, load: Option<LoadId>, url: &Url, html: &Markup, inherits: bool) {
     let c = &core_ref(vm).frames.contexts[ctx as usize];
-    let (element, old, proxy) = (c.element, c.realm, c.proxy);
+    let (element, old, proxy, seen) = (c.element, c.realm, c.proxy, c.seen);
     let first = core_ref(vm).frames.of_realm.get(old as usize) != Some(&ctx);
     let sandbox = match element {
         Some(n) => core_ref(vm).doc.attr(n, "sandbox").map(str::to_ascii_lowercase),
@@ -1538,7 +1549,8 @@ fn show_new(vm: &mut Vm, ctx: u32, load: Option<LoadId>, url: &Url, html: &Marku
     let same = same && (first || core_of(vm, old).is_none_or(|c| c.is_alone() == alone));
     let goes_on = !first && core_ref(vm).frames.contexts[ctx as usize].fresh && same && allows("allow-same-origin");
     let mut kept = None;
-    if goes_on {
+    let asleep = core_of(vm, old).is_some_and(|c| c.js.asleep.is_some());
+    if goes_on && !asleep {
         let global = global_of(vm, old);
         let navigation = within(vm, old, |vm| told(vm, "navigationObject", &[Value::Bool(false)]));
         let navigation = navigation.as_obj().and_then(|o| event::listeners_on(vm, o));
@@ -1674,10 +1686,12 @@ fn show_new(vm: &mut Vm, ctx: u32, load: Option<LoadId>, url: &Url, html: &Marku
             let key = vm.heap.key("globalThis");
             vm.put(vm.global, key, Value::Obj(p), W | C);
         }
-        install(vm);
-        if let Some(p) = proxy {
-            let proto = js(vm).protos[c::WINDOW as usize];
-            vm.force_proto(p, Some(proto));
+        js(vm).asleep = Some(Vec::new());
+        if seen || kept.is_some() || element.is_none() {
+            super::ready(vm);
+        }
+        if let Some(n) = element {
+            set_margins(vm, n);
         }
         if let Some((listeners, global, navigation)) = kept {
             if let Some(l) = listeners {
@@ -2336,9 +2350,9 @@ fn fit(vm: &mut Vm, ctx: u32) {
         let dark = own.map_or(core.viewport().dark, |s| s.text.dark);
         // Frames that are left out have no room at all.
         let gone = |core: &Core| core.ancestors(Some(n)).into_iter().any(|a| core.styles.get(a).is_some_and(|s| s.display == rustium_css::style::Display::None));
-        core.content_size(n).or_else(|| gone(core).then_some((0.0, 0.0))).map(|s| (s, dark))
+        core.content_size(n).map(|s| (s, false)).or_else(|| gone(core).then_some(((0.0, 0.0), true))).map(|(s, gone)| (s, dark, gone))
     });
-    let Some(((w, h), dark)) = size else { return };
+    let Some(((w, h), dark, gone)) = size else { return };
     let now = core_of(vm, outer).filter(|o| o.is_current()).map(|o| (realm, outer, o.generation));
     frames(vm).contexts[ctx as usize].fit = now;
     within(vm, realm, |vm| {
@@ -2346,6 +2360,10 @@ fn fit(vm: &mut Vm, ctx: u32) {
         let v = core.viewport();
         if v.dark != dark {
             core.set_viewport(Viewport { dark, ..v });
+        }
+        if core.boxless != gone {
+            core.boxless = gone;
+            core.mark(crate::core::Dirty::Layout);
         }
         let v = core.viewport();
         if (v.width, v.height) != (w, h) {
@@ -2701,7 +2719,13 @@ pub(super) fn window_for(vm: &mut Vm, ctx: u32) -> Value {
     let (realm, proxy) = (c.realm, c.proxy);
     match proxy {
         // It knows by itself what others may see.
-        Some(p) => Value::Obj(p),
+        Some(p) => {
+            frames(vm).contexts[ctx as usize].seen = true;
+            if is_same_origin(vm, realm) && core_of(vm, realm).is_some_and(|c| c.js.asleep.is_some()) {
+                within(vm, realm, super::ready);
+            }
+            Value::Obj(p)
+        }
         None if is_same_origin(vm, realm) => Value::Obj(if vm.realm == 0 { vm.global } else { vm.parked[0].global }),
         None => stand_in(vm, ctx),
     }
@@ -2721,11 +2745,39 @@ fn stand_in(vm: &mut Vm, id: u32) -> Value {
     Value::Obj(o)
 }
 
+/// Gives the window that scripts see what is known of windows by now.
+pub(super) fn dress(vm: &mut Vm) {
+    let realm = vm.realm;
+    let f = frames(vm);
+    let Some(&ctx) = f.of_realm.get(realm as usize) else { return };
+    let Some(p) = f.contexts.get(ctx as usize).filter(|c| c.realm == realm).and_then(|c| c.proxy) else { return };
+    let proto = js(vm).protos[c::WINDOW as usize];
+    vm.force_proto(p, Some(proto));
+}
 /// The window of the document in an element.
 fn content_window(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     let n = node_arg(vm, args, 0)?;
     let ctx = frames(vm).of_element.get(&n).copied();
     Ok(ctx.map_or(Value::Null, |c| window_for(vm, c)))
+}
+/// Tells the document in a frame about the margins that its element asks for.
+pub(crate) fn set_margins(vm: &mut Vm, n: NodeId) {
+    let margins = ["marginwidth", "marginheight"].map(|a| core_ref(vm).doc.attr(n, a).map(str::to_string));
+    let Some(&ctx) = frames(vm).of_element.get(&n) else { return };
+    let realm = realm_of_context(vm, ctx);
+    within(vm, realm, |vm| {
+        let d = page(vm);
+        let c = core(vm);
+        if margins == [None, None] && c.doc.margins.is_empty() || c.doc.margins.get(&d) == Some(&margins) {
+            return;
+        }
+        c.doc.margins.insert(d, margins);
+        let body = c.doc.document_element().and_then(|r| c.doc.children(r).iter().copied().find(|&b| c.doc.is_html(b, "body")));
+        if let Some(b) = body {
+            c.touched.mark(b, true);
+            c.mark(crate::core::Dirty::Some);
+        }
+    })
 }
 fn content_document(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     let n = node_arg(vm, args, 0)?;
@@ -2924,6 +2976,12 @@ pub(crate) fn follow(vm: &mut Vm, target: &str, rel: &str, url: Url, mut request
     let core_ = core(vm);
     let own = core_.frames.reason.source.filter(|_| !core_.frames.reason.form).and_then(|n| core_.policy_of(n));
     let quiet = rel.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("noreferrer"));
+    let told = core_.frames.reason.source.filter(|_| !core_.frames.reason.form).and_then(|n| core_.doc.attr(n, "ping")).map(str::to_string);
+    if let Some(told) = told.filter(|p| !p.trim().is_empty() && matches!(&*url.scheme, "http" | "https")) {
+        let (to, list) = (vm.new_str(url.to_string()), vm.new_str(told));
+        let _ = super::hosted(vm, "ping", &[to, list]);
+    }
+    let core_ = core(vm);
     request.referrer = Some(core_.source_url());
     request.initiator = core_.initiator();
     request.policy = if quiet { ReferrerPolicy::NoReferrer } else { own.unwrap_or(core_.referral()) };

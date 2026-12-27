@@ -194,6 +194,8 @@ impl Layouter<'_> {
         let s = &b.style;
         !matches!(b.kind, BoxKind::BlockContainer | BoxKind::InlineContainer)
             || b.legend.is_some()
+            || b.is_fieldset
+            || b.fits_content
             || s.is_scroll_container()
             || s.containment() != Default::default()
             || s.is_floating()
@@ -853,6 +855,7 @@ impl Layouter<'_> {
                 let mut style = ComputedStyle::inherit_from(ms);
                 style.display = Display::Inline;
                 let mut f = Fragment::new(Rc::new(style), b.node, shaped.width, m.ascent + m.descent);
+                f.of = b.node.map(|n| (n, rustium_css::selector::PseudoElement::Marker));
                 (f.x, f.y) = (-shaped.width, baseline - m.ascent);
                 f.kind = FragmentKind::Text(TextRun {
                     ink: shaped.width,
