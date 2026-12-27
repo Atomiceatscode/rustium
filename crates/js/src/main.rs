@@ -364,7 +364,7 @@ fn install_262(vm: &mut Vm) {
     });
     vm.method(o, "gc", 0, |vm, _, _| {
         // Takes place at the next opportunity.
-        vm.heap.allocated = usize::MAX / 2;
+        vm.heap.ask_for_collection();
         Ok(Value::Undefined)
     });
     vm.method(o, "detachArrayBuffer", 1, |vm, _, args| {

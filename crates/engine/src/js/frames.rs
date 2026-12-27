@@ -669,7 +669,7 @@ fn open_window(vm: &mut Vm, opened: bool, name: String, size: Option<(f32, f32)>
     }
     let ctx = f.contexts.len() as u32;
     let proxy = vm.new_with(None, Kind::Host(HostObject { class: c::WINDOW, id: ctx as u64, data: None }));
-    vm.heap[proxy].locked = true;
+    vm.heap[proxy].closed |= rustium_js::heap::LOCKED;
     let f = frames(vm);
     let (group, opener) = if opened { (f.contexts[me as usize].group, Some(me)) } else { (ctx, None) };
     f.contexts.push(Context { parent: ctx, opener, group, sandbox, ..Context::new(realm, Some(proxy), name) });
@@ -1461,7 +1461,7 @@ fn create(vm: &mut Vm, n: NodeId) -> Option<u32> {
     let ctx = f.contexts.len() as u32;
     let realm = f.contexts[parent as usize].realm;
     let proxy = vm.new_with(None, Kind::Host(HostObject { class: c::WINDOW, id: ctx as u64, data: None }));
-    vm.heap[proxy].locked = true;
+    vm.heap[proxy].closed |= rustium_js::heap::LOCKED;
     let f = frames(vm);
     let group = f.contexts[parent as usize].group;
     let policy = core_ref(vm).policy_of(n);
@@ -2748,7 +2748,7 @@ fn stand_in(vm: &mut Vm, id: u32) -> Value {
         return Value::Obj(o);
     }
     let o = vm.new_with(None, Kind::Host(HostObject { class: c::WINDOW, id: FOREIGN | id as u64, data: None }));
-    vm.heap[o].locked = true;
+    vm.heap[o].closed |= rustium_js::heap::LOCKED;
     frames(vm).foreign.insert(key, o);
     Value::Obj(o)
 }

@@ -1479,7 +1479,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         // properties.
         M::Fn("lock", 1, |vm, _, args| {
             if let Value::Obj(o) = arg(args, 0) {
-                vm.heap[o].locked = true;
+                vm.heap[o].closed |= rustium_js::heap::LOCKED;
             }
             Ok(Value::Undefined)
         }),
@@ -1632,7 +1632,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         // Classes cannot add private members to it.
         M::Fn("seal", 1, |vm, _, args| {
             if let Some(o) = arg(args, 0).as_obj() {
-                vm.heap[o].sealed = true;
+                vm.heap[o].closed |= rustium_js::heap::SEALED;
             }
             Ok(Value::Undefined)
         }),
@@ -1936,7 +1936,7 @@ pub(super) fn install(vm: &mut Vm) {
         ),
     ];
     define(vm, global, "Window", GLOBALS, None);
-    vm.heap[global].locked = true;
+    vm.heap[global].closed |= rustium_js::heap::LOCKED;
 }
 
 pub(super) const DEFS: &[Def] = &[Def {

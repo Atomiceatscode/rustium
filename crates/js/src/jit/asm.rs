@@ -159,6 +159,11 @@ impl Asm {
         self.rm(0, false, &[0xc6], 0, m);
         self.byte(v);
     }
+    /// Compares a byte with zero.
+    pub fn is_zero8(&mut self, m: M) {
+        self.rm(0, false, &[0x80], 7, m);
+        self.byte(0);
+    }
     pub fn int32(&mut self, d: R, v: u32) {
         if v == 0 {
             return self.rr(0, false, &[0x33], d, d);

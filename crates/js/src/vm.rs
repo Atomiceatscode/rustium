@@ -329,6 +329,8 @@ pub struct Vm {
     pub random: [u64; 2],
     /// Collect at every opportunity, to find mistakes.
     pub stress: bool,
+    /// Counts collections.
+    turns: u32,
     /// Function calls with this many frames get a stack trace.
     pub trace_limit: usize,
 }
@@ -398,6 +400,7 @@ impl Vm {
             empty_func: func,
             random: seed(),
             stress: false,
+            turns: 0,
             trace_limit: 10,
         };
         vm.set_stack_size(700 << 10);
@@ -601,6 +604,9 @@ impl Vm {
         roots.extend(self.lexicals.iter().map(|l| l.0));
         roots.extend(self.undefined_like.map(Value::Obj));
         self.heap.check(&roots[before..], "frames");
+        // Under stress both ways get their turn.
+        self.turns = self.turns.wrapping_add(1);
+        let all = self.heap.wants_all() || self.stress && self.turns % 8 == 0;
         let mut retired: Vec<Retired> = Vec::new();
         for (i, r) in self.parked.iter().enumerate() {
             let i = i as u32;
@@ -615,7 +621,7 @@ impl Vm {
                 f(self, i, &mut own);
             }
             self.heap.check(&own, "realm");
-            if r.retired && i != self.realm && !self.held.contains(&i) {
+            if all && r.retired && i != self.realm && !self.held.contains(&i) {
                 let mut probes = vec![r.global];
                 if let Some(f) = self.hooks.probes {
                     f(self, i, &mut probes);
@@ -662,7 +668,7 @@ impl Vm {
             f(self, self.realm, &mut roots);
             self.heap.check(&roots[before..], "host");
         }
-        for (callback, held) in self.heap.collect(roots.into_iter(), envs.into_iter(), &mut retired) {
+        for (callback, held) in self.heap.collect(all, roots.into_iter(), envs.into_iter(), &mut retired) {
             self.jobs.push_back(Job::Call(callback, vec![held]));
         }
         let gone: Vec<u32> = retired.into_iter().map(|r| r.realm).collect();
@@ -846,12 +852,7 @@ impl Vm {
                 self.heap.shapes.with(s, a::PROTOTYPE.into(), W)
             }
         };
-        let mut slots = Vec::with_capacity(2 + has_proto as usize);
-        slots.push(Value::Num(func.length() as f64));
-        slots.push(name);
-        if has_proto {
-            slots.push(Value::Empty);
-        }
+        let length = Value::Num(func.length() as f64);
         let code = func.code.get().cloned();
         let c = Closure {
             realm: self.realm,
@@ -867,7 +868,13 @@ impl Vm {
         };
         self.heap.allocated += 200;
         let o = self.heap.new_obj(shape, Kind::Closure(Box::new(c)));
-        self.heap[o].slots = slots;
+        // There may be room from an earlier object.
+        let slots = &mut self.heap[o].slots;
+        slots.reserve_exact(2 + has_proto as usize);
+        slots.extend([length, name]);
+        if has_proto {
+            slots.push(Value::Empty);
+        }
         o
     }
 

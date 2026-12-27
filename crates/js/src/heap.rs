@@ -375,10 +375,11 @@ pub enum Elems {
 pub struct Object {
     pub shape: ShapeId,
     pub extensible: bool,
-    /// Its prototype stays, and it stays extensible.
-    pub locked: bool,
-    /// Classes cannot add private members to it.
-    pub sealed: bool,
+    /// Its flags are `LOCKED` and `SEALED`.
+    pub closed: u8,
+    /// Has outlived a collection and not changed since. Whoever changes such
+    /// an object has to `touch` it.
+    pub(crate) old: bool,
     /// Some object has this one as its prototype.
     pub is_proto: bool,
     pub slots: Vec<Value>,
@@ -387,6 +388,10 @@ pub struct Object {
 }
 
 const _: () = assert!(size_of::<Object>() <= 104);
+/// The prototype of an object stays, and it stays extensible.
+pub const LOCKED: u8 = 1;
+/// Classes cannot add private members to an object.
+pub const SEALED: u8 = 2;
 
 pub type Native = fn(&mut Vm, Value, &[Value]) -> Result<Value, Value>;
 
@@ -813,6 +818,8 @@ pub struct Symbol {
 
 pub struct Env {
     pub parent: EnvId,
+    /// As for objects.
+    pub(crate) old: bool,
     pub vars: Vec<Value>,
 }
 
@@ -827,6 +834,38 @@ pub struct Retired {
     pub envs: Vec<EnvId>,
 }
 
+/// Places for new things, the last first. Those given out since the last
+/// collection stay behind the others until the next one.
+#[derive(Default)]
+struct Places {
+    ids: Vec<u32>,
+    left: usize,
+    /// How long the list itself was after the last collection.
+    end: usize,
+}
+
+impl Places {
+    #[inline(always)]
+    fn pop(&mut self) -> Option<u32> {
+        self.left = self.left.checked_sub(1)?;
+        Some(self.ids[self.left])
+    }
+    /// Everything made since the last collection, in a list with `len` places.
+    fn young(&mut self, len: usize) -> Vec<u32> {
+        let mut out: Vec<u32> = (self.end as u32..len as u32).rev().collect();
+        out.extend(self.ids.drain(self.left..));
+        self.end = len;
+        out
+    }
+    /// Gives places back, of which the last is used first.
+    fn free(&mut self, ids: impl Iterator<Item = u32>) {
+        self.ids.extend(ids);
+        self.left = self.ids.len();
+    }
+}
+
+/// What a collection has found. In between it tells what is old.
+#[derive(Default, Clone)]
 struct Marks {
     /// Realms that functions belong to, by number. Empty if no one asks.
     realms: Vec<bool>,
@@ -838,18 +877,22 @@ struct Marks {
     /// Only for finding mistakes.
     now: u32,
     from: Vec<u32>,
+    /// Weak collections and references that were looked at.
+    weak: Vec<ObjId>,
+    /// Objects that can change without notice.
+    restless: Vec<ObjId>,
 }
 
 pub struct Heap {
     pub objs: Vec<Object>,
-    free_objs: Vec<u32>,
+    free_objs: Places,
     strs: Vec<StrCell>,
-    free_strs: Vec<u32>,
+    free_strs: Places,
     pub envs: Vec<Env>,
-    free_envs: Vec<u32>,
+    free_envs: Places,
     pub syms: Vec<Symbol>,
     bigs: Vec<Option<Rc<BigInt>>>,
-    free_bigs: Vec<u32>,
+    free_bigs: Places,
     pub shapes: Shapes,
     pub atoms: Atoms,
     /// Strings of atoms, made when first needed.
@@ -866,6 +909,17 @@ pub struct Heap {
     /// Rough number of bytes allocated since the last collection.
     pub allocated: usize,
     pub threshold: usize,
+    marks: Marks,
+    /// Old objects and environments that have changed since.
+    touched: Vec<ObjId>,
+    touched_envs: Vec<EnvId>,
+    /// Bytes in use after the last full collection, that have become old
+    /// since, and that were allocated since.
+    settled: usize,
+    grown: usize,
+    passed: usize,
+    /// The next collection looks at everything.
+    full: bool,
     /// Whether the collector notes how it came to each object.
     watched: bool,
 }
@@ -910,14 +964,14 @@ impl Default for Heap {
     fn default() -> Self {
         let mut h = Heap {
             objs: Vec::new(),
-            free_objs: Vec::new(),
+            free_objs: Places::default(),
             strs: Vec::new(),
-            free_strs: Vec::new(),
+            free_strs: Places::default(),
             envs: Vec::new(),
-            free_envs: Vec::new(),
+            free_envs: Places::default(),
             syms: Vec::new(),
             bigs: Vec::new(),
-            free_bigs: Vec::new(),
+            free_bigs: Places::default(),
             shapes: Shapes::default(),
             atoms: Atoms::default(),
             atom_strs: Vec::new(),
@@ -925,9 +979,16 @@ impl Default for Heap {
             temps: Vec::new(),
             epoch: 1,
             places: Box::new([(0, Default::default()); 2048]),
-            watched: std::env::var_os("RUSTIUM_STRESS").is_some(),
+            watched: ["RUSTIUM_STRESS", "RUSTIUM_WATCH"].iter().any(|n| std::env::var_os(n).is_some()),
             allocated: 0,
             threshold: 64 << 20,
+            marks: Marks::default(),
+            touched: Vec::new(),
+            touched_envs: Vec::new(),
+            settled: 0,
+            grown: 0,
+            passed: 0,
+            full: false,
         };
         h.chars = (0..=255u8).map(|c| h.new_str(Str::Narrow(Rc::from([c])))).collect();
         h
@@ -944,11 +1005,35 @@ impl std::ops::Index<ObjId> for Heap {
 impl std::ops::IndexMut<ObjId> for Heap {
     #[inline(always)]
     fn index_mut(&mut self, id: ObjId) -> &mut Object {
-        &mut self.objs[id.i()]
+        self.touch(id)
     }
 }
 
 impl Heap {
+    /// Gives access to an object that is about to change.
+    #[inline(always)]
+    pub fn touch(&mut self, id: ObjId) -> &mut Object {
+        if self.objs[id.i()].old {
+            self.note(id);
+        }
+        &mut self.objs[id.i()]
+    }
+    #[cold]
+    fn note(&mut self, id: ObjId) {
+        self.objs[id.i()].old = false;
+        self.touched.push(id);
+    }
+    /// Gives access to an environment that is about to change.
+    #[inline(always)]
+    pub fn touch_env(&mut self, id: EnvId) -> &mut Env {
+        let e = &mut self.envs[id.i()];
+        if e.old {
+            e.old = false;
+            self.touched_envs.push(id);
+        }
+        e
+    }
+
     // ---- allocation ---------------------------------------------------
 
     pub fn new_obj(&mut self, shape: ShapeId, kind: Kind) -> ObjId {
@@ -968,8 +1053,8 @@ impl Heap {
                 self.objs.push(Object {
                     shape,
                     extensible: true,
-                    locked: false,
-                    sealed: false,
+                    closed: 0,
+                    old: false,
                     is_proto: false,
                     slots: Vec::new(),
                     elems: Elems::Dense(Vec::new()),
@@ -1008,7 +1093,7 @@ impl Heap {
 
     pub fn new_env(&mut self, parent: EnvId, vars: Vec<Value>) -> EnvId {
         self.allocated += 48 + vars.len() * 16;
-        let e = Env { parent, vars };
+        let e = Env { parent, old: false, vars };
         match self.free_envs.pop() {
             Some(i) => {
                 self.envs[i as usize] = e;
@@ -1207,30 +1292,55 @@ impl Heap {
     /// Has the garbage collected at the next moment when that is safe.
     pub fn ask_for_collection(&mut self) {
         self.allocated = self.allocated.max(self.threshold + 1);
+        self.full = true;
     }
     pub fn wants_collection(&self) -> bool {
         self.allocated > self.threshold
     }
+    /// Whether the next collection has to look at everything, rather than at
+    /// what is new. Most things are of no use soon after they were made, and
+    /// what has lasted for a while tends to last.
+    pub(crate) fn wants_all(&self) -> bool {
+        let room = self.settled.clamp(48 << 20, 256 << 20);
+        self.full || self.grown > room || self.passed + self.allocated > room * 16
+    }
 
-    /// Frees everything that cannot be reached from the roots. Returns the
+    /// Frees what cannot be reached from the roots: everything, or only what
+    /// was made since the last collection. Returns the
     /// callbacks and held values of finalised objects.
     /// Leaves in `retired` only the realms that are gone.
     pub fn collect(
         &mut self,
+        all: bool,
         roots: impl Iterator<Item = Value>,
         envs: impl Iterator<Item = EnvId>,
         retired: &mut Vec<Retired>,
     ) -> Vec<(Value, Value)> {
-        let mut m = Marks {
-            realms: vec![false; retired.iter().map(|r| r.realm as usize + 1).max().unwrap_or(0)],
-            objs: vec![false; self.objs.len()],
-            strs: vec![false; self.strs.len()],
-            envs: vec![false; self.envs.len()],
-            bigs: vec![false; self.bigs.len()],
-            now: u32::MAX,
-            from: if self.watched { vec![u32::MAX; self.objs.len()] } else { Vec::new() },
-        };
+        let mut m = std::mem::take(&mut self.marks);
+        if all {
+            [&mut m.objs, &mut m.strs, &mut m.envs, &mut m.bigs].into_iter().for_each(Vec::clear);
+            m.restless.clear();
+        }
+        m.realms = vec![false; retired.iter().map(|r| r.realm as usize + 1).max().unwrap_or(0)];
+        m.objs.resize(self.objs.len(), false);
+        m.strs.resize(self.strs.len(), false);
+        m.envs.resize(self.envs.len(), false);
+        m.bigs.resize(self.bigs.len(), false);
+        m.now = u32::MAX;
+        if self.watched {
+            m.from = vec![u32::MAX; self.objs.len()];
+        }
         let mut gray = Vec::new();
+        let touched = std::mem::take(&mut self.touched);
+        let touched_envs = std::mem::take(&mut self.touched_envs);
+        if !all {
+            // What is old and may refer to something new.
+            gray.append(&mut m.restless);
+            gray.extend(&touched);
+            for e in &touched_envs {
+                self.envs[e.i()].vars.iter().for_each(|&v| self.mark(v, &mut m, &mut gray));
+            }
+        }
         for v in roots.chain(self.temps.iter().copied()) {
             self.mark(v, &mut m, &mut gray);
         }
@@ -1250,7 +1360,27 @@ impl Heap {
         }
         let finalized = self.weak_references(&mut m, &mut gray);
         self.revive(retired, &mut m, &mut gray);
-        self.sweep(&m);
+        for o in touched {
+            self.objs[o.i()].old = m.objs[o.i()];
+        }
+        for e in touched_envs {
+            self.envs[e.i()].old = m.envs[e.i()];
+        }
+        if all {
+            self.sweep(&m);
+        } else {
+            if self.watched {
+                self.check_young(&m);
+            }
+            self.sweep_young(&m);
+        }
+        for o in &m.restless {
+            self.objs[o.i()].old = false;
+        }
+        m.weak.clear();
+        self.marks = m;
+        self.allocated = 0;
+        self.threshold = NURSERY;
         finalized
     }
 
@@ -1326,6 +1456,28 @@ impl Heap {
             }
         }
     }
+    /// Tells of new things that only old ones refer to which nobody has
+    /// touched, for finding places that change objects in secret.
+    fn check_young(&self, found: &Marks) {
+        let mut m = found.clone();
+        let mut gray: Vec<ObjId> = (0..self.objs.len()).filter(|&i| found.objs[i]).map(|i| ObjId(i as u32)).collect();
+        for (i, e) in self.envs.iter().enumerate().filter(|(i, _)| found.envs[*i]) {
+            e.vars.iter().for_each(|&v| self.mark(v, &mut m, &mut gray));
+            if e.parent != NO_ENV && !found.envs[e.parent.i()] {
+                eprintln!("rustium: the parent of environment {i} was missed");
+            }
+        }
+        self.trace(&mut m, &mut gray);
+        for i in (0..self.objs.len()).filter(|&i| m.objs[i] && !found.objs[i]).take(3) {
+            eprintln!("rustium: missed: {}", self.way_to(ObjId(i as u32), &m.from));
+        }
+        let n = |a: &[bool], b: &[bool]| a.iter().zip(b).filter(|(a, b)| a != b).count();
+        let (strs, envs, bigs) = (n(&m.strs, &found.strs), n(&m.envs, &found.envs), n(&m.bigs, &found.bigs));
+        if strs + envs + bigs > 0 {
+            eprintln!("rustium: missed {strs} strings, {envs} environments, {bigs} numbers");
+        }
+    }
+
     /// How something that is gone was still found, for finding what the
     /// collector was not told of.
     fn way_to(&self, id: ObjId, from: &[u32]) -> String {
@@ -1387,11 +1539,11 @@ impl Heap {
                 Elems::Dense(l) => l.iter().for_each(|&v| self.mark(v, m, gray)),
                 Elems::Sparse(l) => l.values().for_each(|v| self.mark(v.0, m, gray)),
             }
-            self.trace_kind(&o.kind, m, gray);
+            self.trace_kind(id, &o.kind, m, gray);
         }
     }
 
-    fn trace_kind(&self, k: &Kind, m: &mut Marks, gray: &mut Vec<ObjId>) {
+    fn trace_kind(&self, id: ObjId, k: &Kind, m: &mut Marks, gray: &mut Vec<ObjId>) {
         // Allocates nothing for the common kinds with a single environment.
         let mut envs: Vec<EnvId> = Vec::new();
         let mut first = NO_ENV;
@@ -1472,7 +1624,10 @@ impl Heap {
                 envs.push(c.env);
                 envs.extend(c.tries.iter().map(|t| t.env));
             }
-            Kind::Wasm(e) => e.trace(self, &mut one),
+            Kind::Wasm(e) => {
+                e.trace(self, &mut one);
+                m.restless.push(id);
+            }
             Kind::Intl(i) => one(i.bound),
             Kind::Disposer(d) => {
                 d.error.iter().for_each(|&v| one(v));
@@ -1480,7 +1635,11 @@ impl Heap {
                     [r.this, r.method].into_iter().chain(r.arg).for_each(&mut one);
                 }
             }
-            Kind::Platform(h) | Kind::Host(h) => h.data.iter().for_each(|d| d.trace(&mut one)),
+            Kind::Platform(HostObject { data: Some(d), .. }) | Kind::Host(HostObject { data: Some(d), .. }) => {
+                d.trace(&mut one);
+                m.restless.push(id);
+            }
+            Kind::WeakMap(_) | Kind::WeakSet(_) | Kind::WeakRef(_) => m.weak.push(id),
             Kind::TypedArray(t) | Kind::DataView(t) => one(Value::Obj(t.buffer)),
             Kind::Arguments { env, .. } | Kind::Import { env, .. } => first = *env,
             Kind::Accessor { get, set } => {
@@ -1491,6 +1650,7 @@ impl Heap {
             Kind::FinalizationRegistry { callback, cells } => {
                 one(*callback);
                 cells.iter().for_each(|c| one(c.1));
+                m.weak.push(id);
             }
             _ => {}
         }
@@ -1511,15 +1671,11 @@ impl Heap {
 
     /// Values of weak maps live as long as their keys do.
     fn weak_maps(&mut self, m: &mut Marks, gray: &mut Vec<ObjId>) {
-        let maps: Vec<usize> =
-            (0..self.objs.len()).filter(|&i| matches!(&self.objs[i].kind, Kind::WeakMap(w) if !w.is_empty())).collect();
         loop {
             let mut changed = false;
-            for &i in &maps {
-                if !m.objs[i] {
-                    continue;
-                }
-                let Kind::WeakMap(w) = &self.objs[i].kind else { continue };
+            // This may lead to further ones.
+            for i in 0..m.weak.len() {
+                let Kind::WeakMap(w) = &self.objs[m.weak[i].i()].kind else { continue };
                 for (&k, &v) in w {
                     // Symbols are kept forever; their keys have the top bit.
                     if k >> 31 == 1 || m.objs[k as usize] {
@@ -1540,11 +1696,8 @@ impl Heap {
     fn weak_references(&mut self, m: &mut Marks, gray: &mut Vec<ObjId>) -> Vec<(Value, Value)> {
         let mut out = Vec::new();
         let dead = |v: Value, m: &Marks| matches!(v, Value::Obj(o) if !m.objs[o.i()]);
-        for i in 0..self.objs.len() {
-            if !m.objs[i] {
-                continue;
-            }
-            match &mut self.objs[i].kind {
+        for i in std::mem::take(&mut m.weak) {
+            match &mut self.objs[i.i()].kind {
                 Kind::WeakMap(w) | Kind::WeakSet(w) => w.retain(|&k, _| k >> 31 == 1 || m.objs[k as usize]),
                 Kind::WeakRef(t) => {
                     if t.is_some_and(|v| dead(v, m)) {
@@ -1575,68 +1728,146 @@ impl Heap {
         out
     }
 
+    /// Empties the place of an object.
+    fn drop_obj(&mut self, i: usize) {
+        let o = &mut self.objs[i];
+        o.kind = Kind::Free;
+        // Small buffers serve the next object, which saves a trip to the
+        // system's allocator.
+        if o.slots.capacity() <= 8 {
+            o.slots.clear();
+        } else {
+            o.slots = Vec::new();
+        }
+        match &mut o.elems {
+            Elems::Dense(v) if v.capacity() == 0 => {}
+            e => *e = Elems::Dense(Vec::new()),
+        }
+        (o.shape, o.extensible, o.closed, o.old, o.is_proto) = (ShapeId(0), true, 0, false, false);
+    }
+    fn drop_env(&mut self, i: usize) {
+        let e = &mut self.envs[i];
+        if e.vars.capacity() > 8 {
+            e.vars = Vec::new();
+        }
+        (e.parent, e.old) = (FREE_ENV, false);
+    }
+    /// About how many bytes something takes.
+    fn weigh_obj(o: &Object) -> usize {
+        let elems = match &o.elems {
+            Elems::Dense(v) => v.capacity() * 16,
+            Elems::Sparse(v) => v.len() * 48,
+        };
+        let bytes = if let Kind::Buffer(b) = &o.kind { b.bytes().map_or(0, Vec::len) } else { 0 };
+        160 + o.slots.capacity() * 16 + elems + bytes
+    }
+    fn weigh_str(s: &StrCell) -> usize {
+        48 + if let StrData::Flat(f) = &s.data { f.len() } else { 0 }
+    }
+
     fn sweep(&mut self, m: &Marks) {
         let mut live = 0;
-        for (i, o) in self.objs.iter_mut().enumerate() {
+        // What was given out since the last time is among all the others.
+        self.free_objs.young(self.objs.len());
+        self.free_strs.young(self.strs.len());
+        self.free_envs.young(self.envs.len());
+        self.free_bigs.young(self.bigs.len());
+        let mut dead = Vec::new();
+        for i in (0..self.objs.len()).rev() {
+            let o = &mut self.objs[i];
             if m.objs[i] {
-                live += 160 + o.slots.capacity() * 16;
-                live += match &o.elems {
-                    Elems::Dense(v) => v.capacity() * 16,
-                    Elems::Sparse(v) => v.len() * 48,
-                };
-                if let Kind::Buffer(b) = &o.kind {
-                    live += b.bytes().map_or(0, Vec::len);
-                }
+                o.old = true;
+                live += Self::weigh_obj(o);
             } else if !matches!(o.kind, Kind::Free) {
-                o.kind = Kind::Free;
-                // Small buffers serve the next object, which saves a trip to
-                // the system's allocator.
-                if o.slots.capacity() <= 8 {
-                    o.slots.clear();
-                } else {
-                    o.slots = Vec::new();
-                }
-                match &mut o.elems {
-                    Elems::Dense(v) if v.capacity() == 0 => {}
-                    e => *e = Elems::Dense(Vec::new()),
-                }
-                (o.shape, o.extensible, o.locked, o.sealed, o.is_proto) = (ShapeId(0), true, false, false, false);
-                self.free_objs.push(i as u32);
+                self.drop_obj(i);
+                dead.push(i as u32);
             }
         }
-        for (i, s) in self.strs.iter_mut().enumerate() {
+        self.free_objs.free(dead.drain(..));
+        for (i, s) in self.strs.iter_mut().enumerate().rev() {
             if m.strs[i] {
-                live += 48;
-                if let StrData::Flat(f) = &s.data {
-                    live += f.len();
-                }
+                live += Self::weigh_str(s);
             } else if !matches!(s.data, StrData::Free) {
                 (s.data, s.atom) = (StrData::Free, None);
-                self.free_strs.push(i as u32);
+                dead.push(i as u32);
             }
         }
-        for (i, e) in self.envs.iter_mut().enumerate() {
+        self.free_strs.free(dead.drain(..));
+        for i in (0..self.envs.len()).rev() {
+            let e = &mut self.envs[i];
             if m.envs[i] {
+                e.old = true;
                 live += 48 + e.vars.len() * 16;
             } else if e.parent != FREE_ENV {
-                if e.vars.capacity() > 8 {
-                    e.vars = Vec::new();
-                }
-                e.parent = FREE_ENV;
-                self.free_envs.push(i as u32);
+                self.drop_env(i);
+                dead.push(i as u32);
             }
         }
+        self.free_envs.free(dead.drain(..));
         for (i, b) in self.bigs.iter_mut().enumerate() {
             if !m.bigs[i] && b.take().is_some() {
-                self.free_bigs.push(i as u32);
+                dead.push(i as u32);
             }
         }
+        self.free_bigs.free(dead.drain(..));
         // An object index can be used again, so its shape must not survive.
         self.shapes.roots.retain(|p, _| p.is_none_or(|p| m.objs[p.i()]));
         self.shapes.sweep(self.objs.iter().map(|o| o.shape));
-        self.allocated = 0;
-        self.threshold = live + live.clamp(48 << 20, 256 << 20);
+        (self.settled, self.grown, self.passed, self.full) = (live, 0, 0, false);
+    }
+
+    /// Frees what is new and wasn't found. The rest is old from now on.
+    fn sweep_young(&mut self, m: &Marks) {
+        let mut kept = 0;
+        let mut ids = self.free_objs.young(self.objs.len());
+        ids.retain(|&i| {
+            let i = i as usize;
+            if m.objs[i] {
+                let o = &mut self.objs[i];
+                o.old = true;
+                kept += Self::weigh_obj(o);
+            } else {
+                self.drop_obj(i);
+            }
+            !m.objs[i]
+        });
+        self.free_objs.free(ids.into_iter());
+        let mut ids = self.free_strs.young(self.strs.len());
+        ids.retain(|&i| {
+            let s = &mut self.strs[i as usize];
+            if m.strs[i as usize] {
+                kept += Self::weigh_str(s);
+                return false;
+            }
+            (s.data, s.atom) = (StrData::Free, None);
+            true
+        });
+        self.free_strs.free(ids.into_iter());
+        let mut ids = self.free_envs.young(self.envs.len());
+        ids.retain(|&i| {
+            let i = i as usize;
+            if m.envs[i] {
+                let e = &mut self.envs[i];
+                e.old = true;
+                kept += 48 + e.vars.len() * 16;
+            } else {
+                self.drop_env(i);
+            }
+            !m.envs[i]
+        });
+        self.free_envs.free(ids.into_iter());
+        let mut ids = self.free_bigs.young(self.bigs.len());
+        ids.retain(|&i| !m.bigs[i as usize]);
+        ids.iter().for_each(|&i| self.bigs[i as usize] = None);
+        self.free_bigs.free(ids.into_iter());
+        self.shapes.roots.retain(|p, _| p.is_none_or(|p| m.objs[p.i()]));
+        self.grown += kept;
+        self.passed += self.allocated;
     }
 }
+
+/// How much is allocated between two collections. About what fits in the
+/// processor's cache, so that places are used again while they are there.
+const NURSERY: usize = 16 << 20;
 
 pub const MAX_STRING: usize = (1 << 29) - 24;

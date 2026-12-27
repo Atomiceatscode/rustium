@@ -230,7 +230,10 @@ impl Vm {
                     }
                     Op::SetEnv { s, depth, i } => {
                         let e = self.outer_env(env, depth);
-                        self.heap.envs[e.i()].vars[i as usize] = r!(s);
+                        {
+                            let v = r!(s);
+                            self.heap.touch_env(e).vars[i as usize] = v;
+                        }
                     }
                     Op::GetEnvChecked { d, depth, i, name } => {
                         let e = self.outer_env(env, depth);
@@ -289,6 +292,7 @@ impl Vm {
                     }
                     Op::LinkArguments { s } => {
                         if let Value::Obj(o) = r!(s) {
+                            self.heap.touch(o);
                             let obj = &mut self.heap.objs[o.i()];
                             if let (Kind::Arguments { env: e, mapped }, Elems::Dense(v)) = (&mut obj.kind, &mut obj.elems) {
                                 *e = env;
@@ -567,6 +571,7 @@ impl Vm {
                     Op::SetProp { o, s, c, name } => {
                         let v = r!(s);
                         if let Value::Obj(id) = r!(o) {
+                            self.heap.touch(id);
                             let obj = &mut self.heap.objs[id.i()];
                             if let Some(cache) = code.caches.get(c as usize).map(Cell::get) {
                                 if cache.shape == obj.shape.0 {
@@ -621,6 +626,7 @@ impl Vm {
                         if let (Value::Obj(id), Value::Num(n)) = (r!(o), r!(k)) {
                             let i = n as u32;
                             if i as f64 == n {
+                                self.heap.touch(id);
                                 let obj = &mut self.heap.objs[id.i()];
                                 if let Elems::Dense(e) = &mut obj.elems {
                                     if let Some(x) = e.get_mut(i as usize) {
@@ -1542,7 +1548,7 @@ impl Vm {
             Value::Obj(o) => o,
             _ => {
                 let o = self.new_with(None, Kind::Ordinary);
-                self.heap.envs[e.i()].vars[0] = Value::Obj(o);
+                self.heap.touch_env(e).vars[0] = Value::Obj(o);
                 o
             }
         };
@@ -1612,7 +1618,7 @@ impl Vm {
         if !cacheable && matches!(first.kind, Kind::Native(_)) {
             // Constructors of the platform hardly change, so they may be as
             // particular about it as prototypes.
-            self.heap.objs[start.i()].is_proto = true;
+            self.heap[start].is_proto = true;
             cacheable = true;
         }
         let mut cur = start;
@@ -1661,6 +1667,7 @@ impl Vm {
     /// Gives a new object a property.
     pub(crate) fn init_prop(&mut self, code: &Code, o: Value, name: Atom, v: Value, c: u16) -> Res<()> {
         let Value::Obj(id) = o else { return Ok(()) };
+        self.heap.touch(id);
         let obj = &mut self.heap.objs[id.i()];
         let cache = code.caches.get(c as usize);
         if let Some(cache) = cache.map(Cell::get) {
@@ -1689,6 +1696,7 @@ impl Vm {
         let key = PropKey::Str(name);
         let Value::Obj(id) = o else { return self.set_on_primitive(o, key, v, code.strict) };
         let numeric = matches!(self.heap[id].kind, Kind::TypedArray(_)) && self.numeric_key(key).is_some();
+        self.heap.touch(id);
         let obj = &mut self.heap.objs[id.i()];
         let special = match &obj.kind {
             Kind::Array { .. } | Kind::String(_) => name == a::LENGTH,
@@ -1822,6 +1830,7 @@ impl Vm {
 
     pub(crate) fn push_elem(&mut self, o: Value, v: Value) {
         let Value::Obj(o) = o else { return };
+        self.heap.touch(o);
         let obj = &mut self.heap.objs[o.i()];
         if let (Kind::Array { len, .. }, Elems::Dense(e)) = (&mut obj.kind, &mut obj.elems) {
             e.push(v);
@@ -1833,6 +1842,7 @@ impl Vm {
     /// it takes more than that.
     pub(crate) fn append(&mut self, o: Value, k: Value, v: Value) -> bool {
         let (Value::Obj(o), Value::Num(k)) = (o, k) else { return false };
+        self.heap.touch(o);
         let obj = &mut self.heap.objs[o.i()];
         let plain = obj.extensible && !obj.is_proto && !self.indexed_protos;
         if let (Kind::Array { len, fixed: false }, Elems::Dense(e), true) = (&mut obj.kind, &mut obj.elems, plain) {

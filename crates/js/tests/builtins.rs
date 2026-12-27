@@ -58,3 +58,37 @@ fn quick_paths() {
         assert_eq!(run(source), want, "{source}");
     }
 }
+
+/// New things that only old ones refer to outlive collections, however they
+/// got there.
+#[test]
+fn old_and_new() {
+    let source = r#"
+        function litter() { let n = 0; for (let i = 0; i < 1e5; i++) n += [i, { i }].length; return n }
+        class A { #p; constructor() { this.a = 0 } set(v) { this.#p = v } get() { return this.#p } }
+        const plain = { a: 0 }, bare = {}, list = [0, 0], growing = [], keyed = {}, map = new Map, set = new Set, weak = new WeakMap, key = {};
+        const priv = new A, late = Promise.withResolvers(), proto = {}, child = Object.create(proto), sealed = Object.seal({ a: 0 });
+        let kept = 0, wants = [], sum = [];
+        const write = v => { kept = { v } };
+        const inner = (() => { let x = 0, y = 0; return { put(v) { x = { v }; y = 'y' + v }, get: () => x.v + y } })();
+        function* walk() { let last = {}; for (;;) last = { v: yield last.v } }
+        const w = walk(); w.next();
+        late.promise.then(o => sum.push(o.v));
+        var out = '';
+        for (let round = 0; round < 40; round++) {
+            litter();
+            const v = 'v' + round;
+            plain.a = { v }; bare['k' + round] = { v }; list[1] = { v }; growing[round] = { v }; growing.push({ v }); growing.length--;
+            keyed[v] = { v }; map.set(round, { v }); set.add({ v }); weak.set(key, { v }); write(v); inner.put(v); priv.set({ v }); w.next(v);
+            proto.x = { v }; Object.setPrototypeOf(child, { v }); sealed.a = { v }; Object.defineProperty(plain, 'd', { value: { v }, configurable: true });
+            const ref = new WeakRef(plain.a);
+            litter();
+            const all = [plain.a.v, bare['k' + round].v, list[1].v, growing[round].v, keyed[v].v, map.get(round).v, [...set].at(-1).v, weak.get(key).v,
+                kept.v, inner.get(), priv.get().v, w.next(v).value, proto.x.v, child.v, sealed.a.v, plain.d.v, ref.deref().v];
+            if (new Set(all.map(x => x.slice(0, v.length))).size !== 1) out += round + ': ' + all.join() + ' ';
+        }
+        late.resolve({ v: 1 });
+        out += growing.every((x, i) => x.v === 'v' + i) + ' ' + Object.keys(bare).every(k => 'k' + bare[k].v.slice(1) === k) + ' ' + map.size + ' ' + set.size;
+    "#;
+    assert_eq!(run(&format!("{{{source}}}")), "true true 40 40");
+}

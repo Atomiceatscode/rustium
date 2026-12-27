@@ -42,6 +42,7 @@ const SHAPE: i32 = offset_of!(Object, shape) as i32;
 const SLOTS: i32 = offset_of!(Object, slots) as i32;
 /// The tag is before the vector.
 const ELEMS: i32 = offset_of!(Object, elems) as i32 + 8;
+const OLD: i32 = offset_of!(Object, old) as i32;
 const KIND: i32 = offset_of!(Object, kind) as i32;
 const VARS: i32 = offset_of!(Env, vars) as i32;
 const EPOCH: M = M(VM, (offset_of!(Vm, heap) + offset_of!(Heap, epoch)) as i32);
@@ -849,8 +850,16 @@ impl Gen<'_> {
 
     // ---- variables and properties --------------------------------------
 
+    /// Goes on only if the collector looks at something anyway, by its flag
+    /// that says whether it is old.
+    fn fresh(&mut self, old: M) {
+        let slow = self.slow();
+        self.asm.is_zero8(old);
+        self.asm.jcc(Cc::NE, slow);
+    }
+
     /// Where a variable is.
-    fn variable(&mut self, depth: u16, i: u16) -> M {
+    fn variable(&mut self, depth: u16, i: u16, write: bool) -> M {
         let slow = self.slow();
         let mut env = ENV;
         for _ in 0..depth {
@@ -861,6 +870,9 @@ impl Gen<'_> {
         }
         self.asm.alu_mem_int(CMP, true, M(env, VARS + self.vec.len), i as i32);
         self.asm.jcc(Cc::BE, slow);
+        if write {
+            self.fresh(M(env, offset_of!(Env, old) as i32));
+        }
         self.asm.load(RDX, M(env, VARS + self.vec.ptr));
         M(RDX, i as i32 * 16)
     }
@@ -932,6 +944,7 @@ impl Gen<'_> {
         self.asm.load32(RCX, M(RAX, SHAPE));
         self.asm.alu_mem(CMP, false, RCX, cache(c, C_SHAPE));
         self.asm.jcc(Cc::NE, slow);
+        self.fresh(M(RAX, OLD));
         self.asm.load32(RDX, cache(c, C_SLOT));
         self.asm.alu_mem_int(CMP, false, cache(c, C_HOLDER), OWN as i32);
         self.asm.jcc(Cc::NE, add);
@@ -964,7 +977,7 @@ impl Gen<'_> {
 
     /// Finds the element `k` of `o`: a pointer in `rcx`, or for typed arrays
     /// the index there, at the label given back.
-    fn element(&mut self, o: Reg, k: Reg) -> Label {
+    fn element(&mut self, o: Reg, k: Reg, write: bool) -> Label {
         let slow = self.slow();
         let typed = self.asm.label();
         self.index(k);
@@ -973,6 +986,9 @@ impl Gen<'_> {
         self.asm.jcc(Cc::NE, slow);
         self.asm.alu_mem(CMP, true, RCX, M(RAX, ELEMS + self.vec.len));
         self.asm.jcc(Cc::AE, typed);
+        if write {
+            self.fresh(M(RAX, OLD));
+        }
         self.place(RCX, M(RAX, ELEMS));
         self.asm.mov(RDX, RCX);
         typed
@@ -1064,15 +1080,15 @@ impl Gen<'_> {
                 }
             }
             Op::GetEnv { d, depth, i } => {
-                let m = self.variable(depth, i);
+                let m = self.variable(depth, i, false);
                 self.copy(tag(d), m);
             }
             Op::GetEnvChecked { d, depth, i, .. } => {
-                let m = self.variable(depth, i);
+                let m = self.variable(depth, i, false);
                 self.copy_full(d, m);
             }
             Op::SetEnv { s, depth, i } => {
-                let m = self.variable(depth, i);
+                let m = self.variable(depth, i, true);
                 self.copy(m, tag(s));
             }
             Op::GetGlobal { d, c, .. } => self.global(d, c),
@@ -1209,12 +1225,13 @@ impl Gen<'_> {
                 self.asm.load32(RCX, M(RAX, SHAPE));
                 self.asm.alu_mem(CMP, false, RCX, cache(c, C_SHAPE));
                 self.asm.jcc(Cc::NE, slow);
+                self.fresh(M(RAX, OLD));
                 self.add_slot(c, s);
             }
             Op::GetElem { d, o, k } => {
                 let slow = self.slow();
                 let end = self.asm.label();
-                let typed = self.element(o, k);
+                let typed = self.element(o, k, false);
                 self.copy_full(d, M(RDX, 0));
                 self.asm.jmp(end);
                 self.asm.bind(typed);
@@ -1231,7 +1248,7 @@ impl Gen<'_> {
             Op::SetElem { o, k, s } => {
                 let slow = self.slow();
                 let end = self.asm.label();
-                let typed = self.element(o, k);
+                let typed = self.element(o, k, true);
                 self.asm.alu_mem_int(CMP, true, M(RDX, 0), 0);
                 self.asm.jcc(Cc::E, slow);
                 self.copy(M(RDX, 0), tag(s));

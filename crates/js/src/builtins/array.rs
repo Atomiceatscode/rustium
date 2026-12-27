@@ -204,6 +204,7 @@ impl Vm {
     }
     fn create_index(&mut self, o: ObjId, i: f64, v: Value) -> Res<()> {
         // The next element of an array, which may have been made with a length.
+        self.heap.touch(o);
         let obj = &mut self.heap.objs[o.i()];
         if let (Kind::Array { len, fixed: false }, Elems::Dense(e), true) = (&mut obj.kind, &mut obj.elems, obj.extensible && !obj.is_proto) {
             if e.len() as f64 == i && i <= *len as f64 && *len < u32::MAX - 1 {
@@ -227,6 +228,7 @@ impl Vm {
     /// The elements of an array that is changed directly: no holes, nothing
     /// frozen, and all elements present.
     fn simple(&mut self, o: ObjId) -> Option<&mut Vec<Value>> {
+        self.heap.touch(o);
         let obj = &mut self.heap.objs[o.i()];
         match (&obj.kind, &mut obj.elems) {
             (Kind::Array { len, fixed: false }, Elems::Dense(v)) if obj.extensible && *len as usize == v.len() => Some(v),
@@ -234,6 +236,7 @@ impl Vm {
         }
     }
     fn sync_len(&mut self, o: ObjId) {
+        self.heap.touch(o);
         let obj = &mut self.heap.objs[o.i()];
         if let (Kind::Array { len, .. }, Elems::Dense(v)) = (&mut obj.kind, &obj.elems) {
             *len = v.len() as u32;

@@ -189,6 +189,7 @@ impl Vm {
     /// Creates or replaces an own property without any checks.
     pub fn put(&mut self, o: ObjId, key: PropKey, value: Value, attrs: Attrs) {
         let heap = &mut self.heap;
+        heap.touch(o);
         let obj = &mut heap.objs[o.i()];
         if let PropKey::Index(i) = key {
             if obj.is_proto {
@@ -434,7 +435,7 @@ impl Vm {
                     mapped[i as usize] = None;
                 }
                 if let Some(v) = d.value {
-                    self.heap.envs[env.i()].vars[slot as usize] = v;
+                    self.heap.touch_env(env).vars[slot as usize] = v;
                 }
                 if !unlink {
                     // Its value stays in the environment.
@@ -569,6 +570,7 @@ impl Vm {
             _ => {}
         }
         let heap = &mut self.heap;
+        heap.touch(o);
         let obj = &mut heap.objs[o.i()];
         if let PropKey::Index(i) = key {
             let own = obj.elem(i);
@@ -615,7 +617,7 @@ impl Vm {
         Ok(self.proto_of(o))
     }
     fn is_foreign(&self, o: ObjId) -> bool {
-        self.heap[o].locked && matches!(self.heap[o].kind, Kind::Host(_)) && self.hooks.foreign.is_some_and(|f| f(self, o))
+        self.heap[o].closed & LOCKED != 0 && matches!(self.heap[o].kind, Kind::Host(_)) && self.hooks.foreign.is_some_and(|f| f(self, o))
     }
 
     pub fn set_proto(&mut self, o: ObjId, proto: Option<ObjId>) -> Res<bool> {
@@ -625,7 +627,7 @@ impl Vm {
         if self.get_proto(o)? == proto {
             return Ok(true);
         }
-        if !self.heap[o].extensible || self.heap[o].locked || self.immutable_proto == Some(o) || matches!(self.heap[o].kind, Kind::Module(_)) {
+        if !self.heap[o].extensible || self.heap[o].closed & LOCKED != 0 || self.immutable_proto == Some(o) || matches!(self.heap[o].kind, Kind::Module(_)) {
             return Ok(false);
         }
         let mut p = proto;
@@ -666,7 +668,7 @@ impl Vm {
     pub fn prevent_extensions(&mut self, o: ObjId) -> Res<bool> {
         match &self.heap[o].kind {
             Kind::Proxy { .. } => return self.proxy_prevent_extensions(o),
-            _ if self.heap[o].locked => return Ok(false),
+            _ if self.heap[o].closed & LOCKED != 0 => return Ok(false),
             Kind::TypedArray(t) if t.len.is_none() || self.is_resizable(t.buffer) => return Ok(false),
             _ => {}
         }
@@ -873,6 +875,7 @@ impl Vm {
     /// Changes an own data property of an ordinary object.
     fn set_simple(&mut self, o: ObjId, key: PropKey, v: Value) -> Option<bool> {
         let heap = &mut self.heap;
+        heap.touch(o);
         let obj = &mut heap.objs[o.i()];
         match (&mut obj.kind, key) {
             (Kind::Ordinary | Kind::Array { .. } | Kind::Closure(_), PropKey::Index(i)) => {
@@ -1020,7 +1023,7 @@ impl Vm {
         if twice {
             return Err(self.type_error(format!("Cannot initialize {n} twice on the same object")));
         }
-        if !self.heap[o].extensible || self.heap[o].sealed || self.heap[o].locked && matches!(self.heap[o].kind, Kind::Host(_)) {
+        if !self.heap[o].extensible || self.heap[o].closed & SEALED != 0 || self.heap[o].closed & LOCKED != 0 && matches!(self.heap[o].kind, Kind::Host(_)) {
             return Err(self.type_error(format!("Cannot define property {n}, object is not extensible")));
         }
         let (v, attrs) = match kind {

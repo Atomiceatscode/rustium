@@ -333,7 +333,7 @@ impl Vm {
                 _ => return Err(self.no_export(id, r, imported, imported)),
             };
             if let Some(i) = scope.find(local) {
-                self.heap.envs[env.i()].vars[scope.vars[i].slot as usize] = v;
+                self.heap.touch_env(env).vars[scope.vars[i].slot as usize] = v;
             }
         }
         // Function declarations exist before any module runs.

@@ -87,7 +87,7 @@ pub fn install(vm: &mut Vm) {
 
 fn proto_error(vm: &mut Vm, o: ObjId, p: Value) -> Value {
     let what = vm.describe_object(o);
-    if vm.heap[o].locked {
+    if vm.heap[o].closed & LOCKED != 0 {
         return vm.type_error(format!("Immutable prototype object '{what}' cannot have their prototype set"));
     }
     if vm.heap[o].extensible && vm.immutable_proto != Some(o) {
