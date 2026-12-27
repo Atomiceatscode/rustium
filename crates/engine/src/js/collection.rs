@@ -919,6 +919,19 @@ pub(crate) fn select(vm: &mut Vm, root: NodeId, selectors: &str, first: bool) ->
             }
         }
     }
+    let missing = |s: &rustium_css::selector::Simple| matches!(s, rustium_css::selector::Simple::Id(id) if !core.doc.may_have_id(id));
+    if !core.quirks() && list.iter().all(|s| s.subject().iter().any(missing)) {
+        return Ok(out);
+    }
+    // Without pseudo-classes only the tree matters. Searches in small parts
+    // are faster than remembering them.
+    let lasting = !selectors.contains(':') && !core.quirks() && selectors.len() < 1000 && (root == core.doc.root(root) || !first);
+    if lasting {
+        if let Some(l) = core.doc.found(root, first, selectors) {
+            return Ok(l);
+        }
+    }
+    let mut looked = 0;
     // So are classes, if the last part of the selector has one.
     let class = match &list[..] {
         [s] if !core.quirks() => s.subject().iter().find_map(|s| if let rustium_css::selector::Simple::Class(c) = s { Some(c) } else { None }),
@@ -933,12 +946,16 @@ pub(crate) fn select(vm: &mut Vm, root: NodeId, selectors: &str, first: bool) ->
         if n == root || core.doc.element(n).is_none() {
             continue;
         }
+        looked += 1;
         if list.iter().any(|s| s.pseudo.is_none() && s.matches(&core.doc, n, &cx)) {
             out.push(n);
             if first {
                 break;
             }
         }
+    }
+    if lasting && looked > 16 {
+        core.doc.remember(root, first, selectors, &out);
     }
     Ok(out)
 }

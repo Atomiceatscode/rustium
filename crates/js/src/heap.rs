@@ -1631,7 +1631,7 @@ impl Heap {
         self.shapes.roots.retain(|p, _| p.is_none_or(|p| m.objs[p.i()]));
         self.shapes.sweep(self.objs.iter().map(|o| o.shape));
         self.allocated = 0;
-        self.threshold = (live + live / 2).max(64 << 20);
+        self.threshold = live + live.clamp(48 << 20, 256 << 20);
     }
 }
 

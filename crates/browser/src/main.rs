@@ -16,14 +16,39 @@ mod window;
 
 use rustium_gate::Gate;
 use rustium_url::Url;
+use std::alloc::{GlobalAlloc, Layout};
 use std::sync::Arc;
 use std::process::ExitCode;
 
 /// Pages are made of a great many small pieces, which the system's allocator
 /// is slow with.
 #[global_allocator]
-static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static ALLOCATOR: Allocator = Allocator;
+struct Allocator;
+/// Every block is aligned to 8 bytes, and to 16 if it is at least as large,
+/// so only rare ones need the slower functions for more.
+fn is_plain(layout: &Layout) -> bool {
+    layout.align() <= 8 || layout.align() <= 16 && layout.size() >= 16
+}
+unsafe impl GlobalAlloc for Allocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if is_plain(&layout) { mi_malloc(layout.size()) } else { mimalloc::MiMalloc.alloc(layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if is_plain(&layout) { mi_zalloc(layout.size()) } else { mimalloc::MiMalloc.alloc_zeroed(layout) }
+    }
+    unsafe fn dealloc(&self, block: *mut u8, _: Layout) {
+        mi_free(block)
+    }
+    unsafe fn realloc(&self, block: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        if is_plain(&layout) && (layout.align() <= 8 || size >= 16) { mi_realloc(block, size) } else { mimalloc::MiMalloc.realloc(block, layout, size) }
+    }
+}
 extern "C" {
+    fn mi_malloc(size: usize) -> *mut u8;
+    fn mi_zalloc(size: usize) -> *mut u8;
+    fn mi_realloc(block: *mut u8, size: usize) -> *mut u8;
+    fn mi_free(block: *mut u8);
     fn mi_option_set(option: std::ffi::c_int, value: std::ffi::c_long);
     fn mi_collect(force: bool);
 }

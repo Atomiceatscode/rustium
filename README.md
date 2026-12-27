@@ -155,7 +155,7 @@ flowchart LR
 | [`html`](crates/html) | 6,700 | Tokenizer, tree construction, XML |
 | [`gl`](crates/gl) | 4,900 | WebGL: the shader translator and its state |
 | [`rtc`](crates/rtc) | 4,100 | WebRTC: ICE, DTLS, SCTP, RTP and congestion control |
-| [`browser`](crates/browser) | 3,400 | The window, tabs, headless mode |
+| [`browser`](crates/browser) | 3,500 | The window, tabs, headless mode |
 | [`audio`](crates/audio) | 2,300 | The nodes of Web Audio |
 | [`dom`](crates/dom) | 1,800 | The node tree |
 | [`gpu`](crates/gpu) | 1,600 | WebGPU, on top of wgpu |

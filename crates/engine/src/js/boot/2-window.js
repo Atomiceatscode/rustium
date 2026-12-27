@@ -386,7 +386,7 @@ class IntersectionObserver {
   observe(target) {
     if (N.nodeKind(target) !== 1) throw new TypeError("Failed to execute 'observe' on 'IntersectionObserver': parameter 1 is not of type 'Element'.");
     if (this.#targets.has(target)) return;
-    this.#targets.set(target, { at: -1, plain: false, time: -Infinity });
+    this.#targets.set(target, { at: -1, plain: false, time: -Infinity, cost: 0 });
     watchLayout(this);
   }
   unobserve(target) {
@@ -398,13 +398,17 @@ class IntersectionObserver {
   takeRecords() { return this.#records.splice(0); }
   static check(o, time) {
     for (const [target, last] of o.#targets) {
-      const wait = last.time + o.#delay - time;
+      const wait = last.time + Math.max(o.#delay, last.cost) - time;
       if (o.#delay > 0 && wait > 0) {
         if (!o.#timer) o.#timer = setTimeout(() => { o.#timer = 0; if (o.#targets.size) watchLayout(o); }, Math.ceil(wait));
         continue;
       }
       last.time = time;
+      const from = o.#sight ? N.now() : 0;
       const found = N.intersection(target, o.#root, o.#margins, o.#scrolls, o.#sight);
+      // Seeing whether something is over it takes long in large pages, so it
+      // is done less often there.
+      if (o.#sight) last.cost = Math.min((N.now() - from) * 30, 1000);
       if (!found) continue;
       const [meet, exact, box, rootBounds, seen, plain] = found;
       const ratio = Math.fround(exact);

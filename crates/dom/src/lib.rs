@@ -290,6 +290,9 @@ pub struct Document {
     slot_version: u64,
     /// The last answer of `selected_option`, for a version and a `<select>`.
     chosen: std::cell::Cell<(u64, NodeId, Option<NodeId>)>,
+    /// What selectors that depend on nothing but the tree found below a node,
+    /// for a version: pages ask the same again and again.
+    found: RefCell<(u64, HashMap<(NodeId, bool), HashMap<String, Vec<NodeId>>>)>,
     /// Nodes made before this one are being watched: whether the parser has
     /// moved or changed any of them.
     pub watched: u32,
@@ -376,6 +379,7 @@ impl Document {
             version: 1,
             slot_version: 1,
             chosen: std::cell::Cell::new((0, NodeId(0), None)),
+            found: Default::default(),
             watched: 0,
             disturbed: false,
             ids: HashMap::new(),
@@ -536,6 +540,30 @@ impl Document {
         let mut list = self.ids.get(id)?.iter().copied().filter(|&n| self.attr(n, "id") == Some(id) && self.root(n) == root);
         let first = list.next()?;
         Some(list.fold(first, |a, b| if self.precedes(b, a) { b } else { a }))
+    }
+
+    /// Whether any element could have this `id`.
+    pub fn may_have_id(&self, id: &str) -> bool {
+        self.ids.contains_key(id)
+    }
+
+    /// What was found below `root` for a selector since the last change.
+    pub fn found(&self, root: NodeId, first: bool, selector: &str) -> Option<Vec<NodeId>> {
+        let found = self.found.borrow();
+        (found.0 == self.version).then(|| found.1.get(&(root, first))?.get(selector).cloned()).flatten()
+    }
+    pub fn remember(&self, root: NodeId, first: bool, selector: &str, nodes: &[NodeId]) {
+        let mut found = self.found.borrow_mut();
+        if found.0 != self.version {
+            found.0 = self.version;
+            found.1.clear();
+        }
+        if found.1.len() < 256 {
+            let of = found.1.entry((root, first)).or_default();
+            if of.len() < 256 {
+                of.insert(selector.to_string(), nodes.to_vec());
+            }
+        }
     }
 
     /// Whether any element could have this `id` or `name`.
