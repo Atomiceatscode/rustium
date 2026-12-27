@@ -106,6 +106,9 @@ impl Vm {
     pub fn tag(&mut self, o: ObjId, text: &str) {
         let v = self.new_str(text);
         self.put(o, PropKey::Sym(SYM_TO_STRING_TAG), v, C);
+        // They hardly ever change, so what they have can be remembered like
+        // what prototypes have.
+        self.heap[o].is_proto = true;
     }
     /// Creates a constructor for the prototype and makes it a global.
     pub fn class(&mut self, name: &str, length: u32, f: Native, proto: P) -> ObjId {

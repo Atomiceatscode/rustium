@@ -3051,6 +3051,7 @@ dependencies = [
  "unicode-ident",
  "unicode-normalization",
  "unicode-segmentation",
+ "zmij",
 ]
 
 [[package]]

@@ -202,7 +202,7 @@ fn is_native(op: &Op) -> bool {
         JUndef { .. } | JNotUndef { .. } | JNotInt { .. } | JStrictEq { .. } | JStrictNe { .. } => true,
         JLt { .. } | JNotLt { .. } | JLe { .. } | JNotLe { .. } | JGt { .. } | JNotGt { .. } | JGe { .. } | JNotGe { .. } => true,
         GetGlobal { c, .. } | GetProp { c, .. } | SetProp { c, .. } | InitProp { c, .. } => *c != NO_CACHE,
-        Call { .. } | New { .. } | Return { .. } => true,
+        Call { .. } | New { .. } | Super { .. } | Return { .. } => true,
         _ => has_step(op),
     }
 }
@@ -231,7 +231,7 @@ pub fn generate(vm: &mut Vm, code: &Code, ops: &[Op]) -> Option<Output> {
     for (pc, op) in ops.iter().enumerate() {
         g.known = known[pc];
         g.asm.bind(g.places[pc]);
-        let calls = matches!(op, Op::Call { .. } | Op::New { .. } | Op::Return { .. });
+        let calls = matches!(op, Op::Call { .. } | Op::New { .. } | Op::Super { .. } | Op::Return { .. });
         g.steps = has_step(op) || calls;
         g.after = known.get(pc + 1).copied().unwrap_or_default();
         if is_native(op) {
@@ -250,7 +250,7 @@ pub fn generate(vm: &mut Vm, code: &Code, ops: &[Op]) -> Option<Output> {
             }
             left.push((pc, l));
         }
-        if g.steps || matches!(op, Op::Call { .. } | Op::New { .. }) {
+        if g.steps || matches!(op, Op::Call { .. } | Op::New { .. } | Op::Super { .. }) {
             entered[pc + 1] = true;
         }
         others.extend(g.other.take().map(|l| (pc, l, if calls { CALL } else { STEP })));
@@ -296,7 +296,7 @@ pub fn generate(vm: &mut Vm, code: &Code, ops: &[Op]) -> Option<Output> {
     let mut inside = 0;
     for pc in 0..ops.len() {
         // Calls return right to machine code, which costs less.
-        let back = pc > 0 && matches!(ops[pc - 1], Op::Call { .. } | Op::New { .. });
+        let back = pc > 0 && matches!(ops[pc - 1], Op::Call { .. } | Op::New { .. } | Op::Super { .. });
         if run[pc] >= if back || pc == 0 { 1 } else { 3 } && entered[pc] {
             entries[pc] = g.asm.code.len() as u32;
             inside = g.enter(pc, &known[pc]);
@@ -1023,7 +1023,7 @@ impl Gen<'_> {
 
     fn op(&mut self, vm: &mut Vm, pc: usize, op: &Op) {
         match *op {
-            Op::New { .. } => self.help(pc, CALL()),
+            Op::New { .. } | Op::Super { .. } => self.help(pc, CALL()),
             Op::Call { d, f, n } => self.call_op(pc, d, f, n),
             Op::Return { s } => self.return_op(vm.stack.0.as_ptr() as usize, s),
             Op::Move { d, s } => {

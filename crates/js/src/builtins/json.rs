@@ -10,7 +10,7 @@ pub fn install(vm: &mut Vm) {
     vm.method(j, "parse", 2, |vm, _, args| {
         let s = vm.to_str(arg(args, 0))?;
         if vm.is_callable(arg(args, 1)) {
-            let mut p = Parser { s: &s, i: 0, trace: Some(Text::default()) };
+            let mut p = Parser { s: &s, i: 0, trace: Some(Text::default()), names: [None; 64] };
             let v = p.all(vm)?;
             let root = vm.new_object();
             vm.put_data(root, a::EMPTY, v);
@@ -87,15 +87,17 @@ struct Parser<'a> {
     i: usize,
     /// The text of the last value, if that is asked for.
     trace: Option<Text>,
+    /// Names from before, as objects in a list tend to have the same ones.
+    names: [Option<crate::atoms::Atom>; 64],
 }
 
 impl Vm {
     pub fn parse_json(&mut self, s: &Str) -> Res {
-        Parser { s, i: 0, trace: None }.all(self)
+        Parser { s, i: 0, trace: None, names: [None; 64] }.all(self)
     }
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
     fn all(&mut self, vm: &mut Vm) -> Res {
         let v = self.value(vm)?;
         self.space();
@@ -191,6 +193,10 @@ impl Parser<'_> {
                 }
             }
             '"' => {
+                if let Some(s) = self.plain_string() {
+                    let s = if let [b] = s { return Ok(Value::Str(vm.heap.unit_str(*b as u16))) } else { Str::Narrow(s.into()) };
+                    return Ok(vm.new_str(s));
+                }
                 let s = self.string(vm)?;
                 Ok(vm.new_str(s))
             }
@@ -217,11 +223,7 @@ impl Parser<'_> {
             if self.peek() != Some(b'"' as u16) {
                 return self.fail(vm);
             }
-            let k = self.string(vm)?;
-            let k = match k.array_index() {
-                Some(i) => PropKey::Index(i),
-                None => PropKey::Str(vm.heap.atoms.add(k)),
-            };
+            let k = self.name(vm)?;
             self.space();
             if self.peek() != Some(b':' as u16) {
                 return self.fail(vm);
@@ -243,6 +245,41 @@ impl Parser<'_> {
         }
     }
 
+    /// The name of a property.
+    fn name(&mut self, vm: &mut Vm) -> Res<PropKey> {
+        let from = self.i;
+        let mut place = None;
+        if let Some(s @ [first, .., last]) = self.plain_string() {
+            let at = (s.len() * 31 + *first as usize * 7 + *last as usize) % 64;
+            if let Some(a) = self.names[at] {
+                if matches!(vm.heap.atoms.get(a), Str::Narrow(n) if **n == *s) {
+                    return Ok(PropKey::Str(a));
+                }
+            }
+            place = Some(at);
+        }
+        self.i = from;
+        let k = self.string(vm)?;
+        if let Some(i) = k.array_index() {
+            return Ok(PropKey::Index(i));
+        }
+        let a = vm.heap.atoms.add(k);
+        if let Some(at) = place {
+            self.names[at] = Some(a);
+        }
+        Ok(PropKey::Str(a))
+    }
+    /// A string of simple characters. If it is not one, nothing has happened.
+    fn plain_string(&mut self) -> Option<&'a [u8]> {
+        let Str::Narrow(all) = self.s else { return None };
+        let rest = &all[self.i + 1..];
+        let n = rest.iter().position(|&b| b == b'"' || b == b'\\' || b < 32)?;
+        if rest[n] != b'"' {
+            return None;
+        }
+        self.i += n + 2;
+        Some(&rest[..n])
+    }
     fn string(&mut self, vm: &mut Vm) -> Res<Str> {
         self.i += 1;
         let start = self.i;
@@ -336,6 +373,12 @@ impl Parser<'_> {
                 return Err(vm.syntax_error(format!("Exponent part is missing a number in JSON at position {}", self.i)));
             }
         }
+        if let (Str::Narrow(all), 1..=15) = (self.s, self.i - start) {
+            let text = &all[start..self.i];
+            if text.iter().all(u8::is_ascii_digit) {
+                return Ok(Value::Num(text.iter().fold(0u64, |n, d| n * 10 + (d - b'0') as u64) as f64));
+            }
+        }
         let text: String = (start..self.i).map(|i| self.s.at(i) as u8 as char).collect();
         Ok(Value::Num(text.parse().unwrap_or(f64::NAN)))
     }
@@ -345,6 +388,11 @@ impl Parser<'_> {
 
 pub fn quote(s: &Str, out: &mut StrBuf) {
     out.push(b'"' as u16);
+    if matches!(s, Str::Narrow(b) if b.iter().all(|&b| b >= 32 && b != b'"' && b != b'\\')) {
+        out.push_js(s);
+        out.push(b'"' as u16);
+        return;
+    }
     let n = s.len();
     let mut i = 0;
     let mut start = 0;
@@ -386,6 +434,33 @@ struct Writer {
     gap: Str,
     indent: Str,
     stack: Vec<ObjId>,
+    /// Shapes of objects that have no `toJSON`, and when that was so.
+    plain: [(ShapeId, u32); 8],
+}
+
+/// Whether an object has no `toJSON`, which is remembered by its shape.
+fn has_no_method(vm: &Vm, w: &mut Writer, o: ObjId) -> bool {
+    let (shape, epoch) = (vm.heap[o].shape, vm.heap.epoch);
+    let place = &mut w.plain[shape.i() % 8];
+    if *place == (shape, epoch) {
+        return true;
+    }
+    if vm.heap.shapes.get(shape).unique {
+        return false;
+    }
+    let mut next = Some(o);
+    while let Some(o) = next {
+        let obj = &vm.heap[o];
+        if !matches!(obj.kind, Kind::Ordinary | Kind::Array { .. }) || o != vm.p(P::Object) && obj.shape != shape && !obj.is_proto {
+            return false;
+        }
+        if vm.heap.shapes.find(obj.shape, a::TO_JSON.into()).is_some() {
+            return false;
+        }
+        next = vm.heap.shapes.get(obj.shape).proto;
+    }
+    *place = (shape, epoch);
+    true
 }
 
 fn stringify(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
@@ -396,6 +471,7 @@ fn stringify(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
         gap: Str::empty(),
         indent: Str::empty(),
         stack: Vec::new(),
+        plain: [(ShapeId(0), 0); 8],
     };
     if let Value::Obj(r) = arg(args, 1) {
         if vm.is_callable(args[1]) {
@@ -436,7 +512,8 @@ fn stringify(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
         }
         _ => Str::empty(),
     };
-    let holder = vm.new_object();
+    // Only a replacer gets to see it.
+    let holder = if w.replacer.is_undefined() { vm.global } else { vm.new_object() };
     let v = arg(args, 0);
     if !w.replacer.is_undefined() {
         vm.put_data(holder, a::EMPTY, v);
@@ -453,7 +530,7 @@ fn stringify(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
 /// Writes a value, or nothing if it has no JSON form.
 fn write(vm: &mut Vm, w: &mut Writer, holder: ObjId, key: PropKey, v: Value) -> Res<bool> {
     let mut v = v;
-    if matches!(v, Value::Obj(_) | Value::Big(_)) {
+    if matches!(v, Value::Obj(_) | Value::Big(_)) && !matches!(v, Value::Obj(o) if has_no_method(vm, w, o)) {
         let f = vm.get_v(v, a::TO_JSON)?;
         if vm.is_callable(f) {
             let k = vm.key_value(key);
@@ -483,7 +560,15 @@ fn write(vm: &mut Vm, w: &mut Writer, holder: ObjId, key: PropKey, v: Value) -> 
         Value::Null => w.out.push_str("null"),
         Value::Bool(b) => w.out.push_str(if b { "true" } else { "false" }),
         Value::Num(n) => {
-            if n.is_finite() {
+            if n >= 0.0 && n < 1e15 && n.trunc() == n {
+                let (mut text, mut at, mut left) = ([0u8; 16], 16, n as u64);
+                while left > 0 || at == 16 {
+                    at -= 1;
+                    text[at] = b'0' + (left % 10) as u8;
+                    left /= 10;
+                }
+                w.out.push_str(std::str::from_utf8(&text[at..]).unwrap_or_default());
+            } else if n.is_finite() {
                 w.out.push_str(&crate::number::to_string(n));
             } else {
                 w.out.push_str("null");
@@ -544,7 +629,16 @@ fn write_object(vm: &mut Vm, w: &mut Writer, o: ObjId) -> Res<()> {
             vm.release(mark);
         }
     } else {
+        let shape = vm.heap[o].shape;
+        let simple = matches!((&vm.heap[o].kind, &vm.heap[o].elems), (Kind::Ordinary, Elems::Dense(e)) if e.is_empty()) && !vm.heap.shapes.get(shape).unique;
+        let plain = if simple && w.list.is_none() { vm.heap.shapes.plain_keys(shape) } else { None };
+        let mut slots = Vec::new();
         let keys = match &w.list {
+            _ if plain.is_some() => {
+                let (keys, places) = plain.unwrap_or_default().into_iter().unzip();
+                slots = places;
+                keys
+            }
             Some(l) => l.clone(),
             None => {
                 let mut keys = Vec::new();
@@ -556,9 +650,14 @@ fn write_object(vm: &mut Vm, w: &mut Writer, o: ObjId) -> Res<()> {
                 keys
             }
         };
-        for k in keys {
+        for (i, k) in keys.into_iter().enumerate() {
             let mark = vm.mark();
-            let v = vm.get(o, k)?;
+            // Its place is known as long as nobody has changed the object.
+            let known = slots.get(i).filter(|_| vm.heap[o].shape == shape).map(|&s: &usize| vm.heap[o].slots[s]);
+            let v = match known {
+                Some(v) if !v.is_empty() => v,
+                _ => vm.get(o, k)?,
+            };
             // The key is only written if a value follows, which a function
             // call may decide.
             let undo = w.out.len();

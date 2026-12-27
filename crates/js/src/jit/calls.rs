@@ -139,6 +139,16 @@ pub extern "win64" fn call(e: &mut Entry, pc: u32) -> usize {
                 Err(x) => e.fail(x),
             }
         }
+        Op::Super { d, f, n } => {
+            let at = base + f as usize + 2;
+            let (Value::Obj(active), Value::Obj(target)) = (vm.stack[at - 2], vm.stack[at - 1]) else { return e.exit(pc) };
+            let entered = vm.super_constructor(active).and_then(|parent| vm.enter_constructor(parent, target, at, n as usize, d));
+            match entered {
+                Ok(true) => e.arrive(vm),
+                Ok(false) => e.exit(pc),
+                Err(x) => e.fail(x),
+            }
+        }
         _ => e.exit(pc),
     }
 }
@@ -177,6 +187,7 @@ pub fn has_step(op: &Op) -> bool {
             | IterRest { .. }
             | CheckObjectCoercible { .. }
             | CheckUninit { .. }
+            | CheckReturn { .. }
             | CopyProps { .. }
             | RestProps { .. }
             | SuperGet { .. }
@@ -378,6 +389,11 @@ fn one(vm: &mut Vm, code: &Code, base: usize, pc: usize) -> Result<After, Value>
         // What makes them throw is for the interpreter to tell.
         Op::CheckObjectCoercible { s, .. } => return Ok(if r(vm, s).is_nullish() { After::Leave } else { After::Next }),
         Op::CheckUninit { s } => return Ok(if r(vm, s).is_empty() { After::Next } else { After::Leave }),
+        Op::CheckReturn { s, this } => match r(vm, s) {
+            Value::Obj(_) => return Ok(After::Next),
+            Value::Undefined if !r(vm, this).is_empty() => (s, r(vm, this)),
+            _ => return Ok(After::Leave),
+        },
         Op::CopyProps { o, s } => {
             if let Value::Obj(o) = r(vm, o) {
                 vm.copy_props(o, r(vm, s), &[])?;

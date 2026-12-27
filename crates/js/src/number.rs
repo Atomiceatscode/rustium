@@ -5,9 +5,18 @@ use crate::string::Str;
 /// The shortest decimal digits that identify the number, and the position of
 /// the decimal point relative to their start.
 fn shortest(n: f64) -> (String, i32) {
-    let s = format!("{n:e}");
-    let (m, e) = s.split_once('e').unwrap_or((&s, "0"));
-    (m.replace('.', ""), e.parse::<i32>().unwrap_or(0) + 1)
+    let mut space = zmij::Buffer::new();
+    let s = space.format_finite(n);
+    let (m, e) = s.split_once('e').unwrap_or((s, "0"));
+    let (whole, part) = m.split_once('.').unwrap_or((m, ""));
+    let mut digits = String::with_capacity(20);
+    digits.push_str(whole);
+    digits.push_str(part);
+    let zeros = digits.len() - digits.trim_start_matches('0').len();
+    let point = whole.len() as i32 + e.parse::<i32>().unwrap_or(0) - zeros as i32;
+    digits.drain(..zeros);
+    digits.truncate(digits.trim_end_matches('0').len());
+    (digits, point)
 }
 
 /// `Number::toString` in radix 10.
