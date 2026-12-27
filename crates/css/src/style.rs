@@ -957,6 +957,8 @@ pub struct ComputedStyle {
     /// The page restyled the control's border or background, so that those
     /// are drawn as for any other box.
     pub restyled: bool,
+    /// Some value was worked out from the glyphs of a font.
+    pub by_font: bool,
     pub table_layout_fixed: bool,
 
     pub flex_direction: FlexDirection,
@@ -1128,6 +1130,7 @@ impl Default for ComputedStyle {
             appearance: Appearance::None,
             own_look: Appearance::Auto,
             restyled: false,
+            by_font: false,
             table_layout_fixed: false,
             flex_direction: FlexDirection::Row,
             flex_wrap: FlexWrap::Nowrap,

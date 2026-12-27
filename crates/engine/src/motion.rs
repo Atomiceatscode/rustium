@@ -1709,10 +1709,12 @@ impl Core {
         let moved: Vec<NodeId> = std::mem::take(&mut motion.moved).into_iter().filter(|&n| self.in_page(n) || self.is_outside(n)).collect();
         let driver =
             Driver { motion: RefCell::new(&mut motion), before: None, keyframes: &stylist.keyframes, seen: RefCell::default(), first: Default::default(), aim: Default::default(), last: Default::default() };
-        let change = stylist.restyle(&mut self.styles, &self.doc, &moved, &cx, fonts, &driver);
+        let mut done = Default::default();
+        let change = stylist.restyle(&mut self.styles, &self.doc, &moved, &cx, fonts, &driver, &mut done);
         drop(driver);
         motion.moved.clear();
         self.motion = motion;
+        self.just_styled = Some(done);
         match change {
             rustium_css::Change::All => return false,
             rustium_css::Change::Layout => self.dirty = self.dirty.max(Dirty::Layout),

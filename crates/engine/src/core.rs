@@ -576,7 +576,8 @@ pub struct Core {
     pub(crate) background: usize,
     pub(crate) web_fonts: PageFonts,
     /// Computed styles depend on font metrics.
-    pub(crate) font_units: std::cell::Cell<bool>,
+    /// A font has come or gone, and with it the sizes of its glyphs.
+    pub(crate) refonted: bool,
     /// The same of a style that a script has asked for.
     pub(crate) font_units_told: std::cell::Cell<bool>,
     pub(crate) stylist: Option<Stylist>,
@@ -832,7 +833,7 @@ impl Core {
             pending: 0,
             background: 0,
             web_fonts: PageFonts::default(),
-            font_units: Default::default(),
+            refonted: false,
             font_units_told: Default::default(),
             stylist: None,
             knows_math: false,
@@ -1751,7 +1752,8 @@ impl Core {
                 };
                 self.web_fonts.receive(&url, data);
                 self.js.vitals.refonted = true;
-                self.mark(if self.font_units.get() || self.font_units_told.get() { Dirty::Style } else { Dirty::Layout });
+                self.refonted = true;
+                self.mark(if self.font_units_told.get() { Dirty::Style } else { Dirty::Some });
             }
             _ => {}
         }
@@ -1945,8 +1947,8 @@ impl Core {
         let mut fonts = env.fonts.borrow_mut();
         self.web_fonts.install(&mut fonts);
         let units = PageUnits::new(&mut fonts);
+        self.refonted = false;
         self.style_all(&units, false);
-        self.font_units.set(units.used.get());
         drop(units);
         drop(fonts);
         self.collect_backgrounds();
@@ -1962,8 +1964,17 @@ impl Core {
         let mut fonts = env.fonts.borrow_mut();
         self.web_fonts.install(&mut fonts);
         let units = PageUnits::new(&mut fonts);
+        if std::mem::take(&mut self.refonted) {
+            let Some(stylist) = &self.stylist else { return false };
+            // Units like `rex` are in nobody's style.
+            let look = stylist.root_look();
+            stylist.note_root(self.doc.document_element().and_then(|r| self.styles.get(r)).map(|s| &**s), &units);
+            if stylist.root_look() != look {
+                return false;
+            }
+            self.styles.all().filter(|(_, s)| s.by_font).for_each(|(n, _)| self.touched.mark(n, false));
+        }
         let done = self.style_touched(&units, false);
-        self.font_units.set(self.font_units.get() | units.used.get());
         drop(units);
         drop(fonts);
         if done {
@@ -2011,7 +2022,6 @@ impl Core {
         self.web_fonts.install(&mut fonts);
         let units = PageUnits::new(&mut fonts);
         let done = self.style_moved(&units);
-        self.font_units.set(self.font_units.get() | units.used.get());
         drop(units);
         drop(fonts);
         if !done {
@@ -2021,6 +2031,7 @@ impl Core {
             self.collect_backgrounds();
             self.collect_externals();
         }
+        self.just_styled = None;
     }
 
     pub(crate) fn match_context(&self) -> MatchContext {
@@ -2095,7 +2106,6 @@ impl Core {
             if changed.is_none() || !self.style_touched(&units, true) {
                 self.style_all(&units, true);
             }
-            self.font_units.set(self.font_units.get() | units.used.get());
             drop(units);
             self.collect_backgrounds();
         }
@@ -2272,6 +2282,15 @@ impl Core {
         if self.follows_layout() || self.motion.unguided || !self.styles.carousels.is_empty() {
             self.update();
         }
+    }
+
+    /// The value of a control has changed, or whether it is checked.
+    pub(crate) fn control_changed(&mut self, n: NodeId) {
+        self.touch(|s, t, _| {
+            t.mark(n, false);
+            s.touch(t, n, Feature::State);
+        });
+        self.mark(Dirty::Layout);
     }
 
     /// Notes how large the query containers are. Returns whether styles have

@@ -191,6 +191,10 @@ pub struct Stylist {
     shared: RefCell<Shared>,
     /// Whether any rule has `sibling-index()` or `sibling-count()`.
     counts_siblings: std::cell::Cell<bool>,
+    /// The rules for what moves, until anything else is styled again, and
+    /// whether they are in use.
+    moving: RefCell<HashMap<(NodeId, Option<PseudoElement>), Vec<Matched>>>,
+    is_moving: std::cell::Cell<bool>,
     /// Whether any rule is for buttons or markers that scroll.
     carousels: OnceCell<bool>,
     /// Pseudo-elements without content need no style now.
@@ -463,6 +467,8 @@ impl Stylist {
             ancestors: RefCell::default(),
             shared: RefCell::default(),
             counts_siblings: Default::default(),
+            moving: Default::default(),
+            is_moving: Default::default(),
             carousels: OnceCell::new(),
             boxes_only: Default::default(),
             asks_attributes: Default::default(),
@@ -578,6 +584,9 @@ impl Stylist {
     }
 
     /// Forgets what is only right for one version of the document.
+    pub(crate) fn forget_moving(&self) {
+        self.moving.borrow_mut().clear();
+    }
     pub(crate) fn begin(&self) {
         self.ancestors.borrow_mut().clear();
         self.shared.borrow_mut().clear();
@@ -1000,10 +1009,11 @@ impl Stylist {
 
     /// What the units that depend on the root element count from.
     pub fn root_look(&self) -> crate::media::RootLook {
-        self.root.get()
+        let look = self.root.get();
+        if crate::values::ROOT_FONT_ASKED.get() { look } else { crate::media::RootLook { bars: look.bars, ..Default::default() } }
     }
     /// Keeps what units take from the root element.
-    pub(crate) fn note_root(&self, s: Option<&ComputedStyle>, fonts: &dyn FontUnits) {
+    pub fn note_root(&self, s: Option<&ComputedStyle>, fonts: &dyn FontUnits) {
         self.root.set(s.map_or_else(Default::default, |s| {
             let font = fonts.sizes(&s.text);
             let line = match s.text.line_height {
@@ -1070,6 +1080,7 @@ impl Stylist {
     ) -> StyleTree {
         self.containers.styles.borrow_mut().clear();
         self.begin();
+        self.moving.borrow_mut().clear();
         let mut tree = StyleTree {
             styles: vec![None; doc.len()],
             counters: self.counters.clone(),
@@ -1279,6 +1290,7 @@ impl Stylist {
                     background_color: line.background_color,
                     text_decoration: line.text_decoration,
                     text_decoration_color: line.text_decoration_color,
+                    by_font: line.by_font,
                     ..ComputedStyle::inherit_from(&line)
                 };
                 tree.pseudo.insert((n, PseudoElement::FirstLine), Rc::new(line));
@@ -1484,7 +1496,7 @@ impl Stylist {
     }
 
     /// Styles some elements again whose animations have moved on, and
-    /// whatever inherits from them.
+    /// whatever inherits from them. All of them are added to `done`.
     pub fn restyle(
         &self,
         tree: &mut StyleTree,
@@ -1493,10 +1505,13 @@ impl Stylist {
         ctx: &MatchContext,
         fonts: &dyn FontUnits,
         anim: &dyn Animator,
+        done: &mut std::collections::HashSet<NodeId>,
     ) -> Change {
         const PARTS: [PseudoElement; 17] = PseudoElement::STYLED;
         let Some(root) = doc.document_element() else { return Change::All };
-        if tree.styles.len() < doc.len() || elements.iter().any(|&n| tree.own.iter().any(|o| o.0 == n)) {
+        // Scripts have made elements that are not in the page yet.
+        tree.grow(doc.len());
+        if elements.iter().any(|&n| tree.own.iter().any(|o| o.0 == n)) {
             return Change::All;
         }
         let root_size = tree.get(root).map_or(16.0, |r| r.text.font_size);
@@ -1505,14 +1520,10 @@ impl Stylist {
         let mut swaps = HashMap::new();
         // First lines have styles that are made from others.
         let mut layout = tree.pseudo.keys().any(|k| k.1 == PseudoElement::FirstLine);
-        let mut done: std::collections::HashSet<NodeId> = Default::default();
         let mut stack: Vec<NodeId> = elements.to_vec();
         self.begin();
         // Boxes with a style that other elements have too cannot be told apart.
-        let mut users: QuickMap<usize, u32> = Default::default();
-        for s in tree.styles.iter().flatten().chain(tree.pseudo.values()) {
-            *users.entry(Rc::as_ptr(s) as usize).or_default() += 1;
-        }
+        let mut all = Vec::new();
         while let Some(n) = stack.pop() {
             let Some(old) = tree.styles.get(n.0 as usize).cloned().flatten() else {
                 // Copies of what is not shown can be.
@@ -1524,7 +1535,9 @@ impl Stylist {
                 continue;
             }
             let parts = PARTS.map(|p| tree.pseudo.remove(&(n, p)));
+            self.is_moving.set(true);
             let shown = self.visit(doc, n, Some(parent), root_size, bars, ctx, fonts, Some(anim), tree);
+            self.is_moving.set(false);
             let new = tree.styles[n.0 as usize].clone().expect("the element was just styled");
             if shown.is_none() || old.display == Display::None {
                 return Change::All;
@@ -1540,11 +1553,23 @@ impl Stylist {
                     _ => layout = true,
                 }
             }
-            for (o, new) in pairs {
-                if users
-                    .get(&(Rc::as_ptr(&o) as usize))
-                    .is_some_and(|&n| n > 1)
-                {
+            if old.text != new.text {
+                layout = true;
+                stack.extend(doc.flat_children(n).iter().copied().filter(|&c| doc.element(c).is_some()));
+            }
+            all.extend(pairs);
+        }
+        if !layout {
+            let mut users: QuickMap<usize, u32> = all.iter().map(|(o, _)| (Rc::as_ptr(o) as usize, 0)).collect();
+            // Those that have been styled had theirs, too.
+            let now = tree.styles.iter().flatten().chain(tree.pseudo.values()).chain(all.iter().map(|(o, _)| o));
+            for s in now {
+                if let Some(n) = users.get_mut(&(Rc::as_ptr(s) as usize)) {
+                    *n += 1;
+                }
+            }
+            for (o, new) in all {
+                if users.get(&(Rc::as_ptr(&o) as usize)).is_some_and(|&n| n > 1) {
                     layout |= *o != *new;
                 } else if *o == *new {
                     // The boxes keep the style that they have.
@@ -1554,10 +1579,6 @@ impl Stylist {
                 } else {
                     layout = true;
                 }
-            }
-            if old.text != new.text {
-                layout = true;
-                stack.extend(doc.flat_children(n).iter().copied().filter(|&c| doc.element(c).is_some()));
             }
         }
         self.begin();
@@ -1616,7 +1637,16 @@ impl Stylist {
             all: &self.containers,
             cx: ApplyContext { parent, root_font_size: root_size, viewport, fonts, sibling, is_root: is_root && pseudo.is_none(), element: Some((doc, n)) },
         };
-        let mut matched = self.collect(doc, n, pseudo, ctx, &around);
+        let mut matched = if self.is_moving.get() && !self.containers.styled {
+            let known = self.moving.borrow().get(&(n, pseudo)).cloned();
+            known.unwrap_or_else(|| {
+                let l = self.collect(doc, n, pseudo, ctx, &around);
+                self.moving.borrow_mut().insert((n, pseudo), l.clone());
+                l
+            })
+        } else {
+            self.collect(doc, n, pseudo, ctx, &around)
+        };
         let mut starting: Vec<Matched> = Vec::new();
         if matched.iter().any(|m| m.0 .0 >= STARTING) {
             (starting, matched) = matched.into_iter().partition(|m| m.0 .0 >= STARTING);
@@ -1744,7 +1774,9 @@ impl Stylist {
                 s.text_mut().casing = casing;
             }
         }
+        let asked = fonts.asked();
         self.apply_all(&mut s, &decls, &levels, &cx);
+        s.by_font = fonts.asked() != asked;
         let finish = |s: &mut ComputedStyle| {
             let whole = |e: &rustium_dom::Element| e.ns == Namespace::MathMl || e.ns == Namespace::Html && has_no_contents(&e.name);
             // Only elements of MathML are laid out like formulas.

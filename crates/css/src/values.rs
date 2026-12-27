@@ -295,9 +295,16 @@ impl FontSizes {
     }
 }
 
+thread_local!(/// Whether units like `rex` are in use.
+    pub(crate) static ROOT_FONT_ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
 /// Gives the cascade access to fonts, for units such as `ex` and `ch`.
 pub trait FontUnits {
     fn sizes(&self, s: &TextStyle) -> FontSizes;
+    /// How often something has been asked.
+    fn asked(&self) -> u32 {
+        0
+    }
     /// How much smaller scripts and scripts of those are, if it is a font for
     /// formulas.
     fn script_scales(&self, _: &TextStyle) -> Option<(f32, f32)> {
@@ -365,6 +372,9 @@ impl Units {
         let (width, height) = ((vp.width - vp.root.bars.0).max(0.0), (vp.height - vp.root.bars.1).max(0.0));
         let (along, across) = if vp.vertical { (height, width) } else { (width, height) };
         let root = vp.root.font;
+        if matches!(unit.as_bytes(), [b'r' | b'R', ..]) && !unit.eq_ignore_ascii_case("rem") {
+            ROOT_FONT_ASKED.set(true);
+        }
         Some(match unit {
             "px" => v,
             "em" => v * self.em,

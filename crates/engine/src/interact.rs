@@ -1161,7 +1161,7 @@ fn take_back(vm: &mut Vm, n: NodeId, what: &str) -> bool {
     }
     core_.field_selection_moved(n);
     core_.pointer.edited = true;
-    core_.mark(Dirty::Style);
+    core_.control_changed(n);
     input_event(vm, n, "input", what, "", false);
     true
 }
@@ -2047,7 +2047,7 @@ fn edit(vm: &mut Vm, n: NodeId, from: u32, to: u32, text: &str, what: &str) {
     }
     core_.field_selection_moved(n);
     core_.pointer.edited = true;
-    core_.mark(Dirty::Style);
+    core_.control_changed(n);
     input_event(vm, n, "input", what, text, false);
 }
 /// Tells the page that the user changes a field. Returns whether it may be.

@@ -90,7 +90,12 @@ pub(crate) fn form_elements(core: &Core, form: NodeId) -> Vec<NodeId> {
 
 pub(crate) fn set_checked(core: &mut Core, n: NodeId, on: bool) {
     forms::check(&mut core.doc, n, on);
-    core.mark(crate::core::Dirty::Style);
+    if forms::input_type(&core.doc, n) == "radio" {
+        // Others are no longer checked then.
+        core.mark(crate::core::Dirty::Style);
+    } else {
+        core.control_changed(n);
+    }
 }
 
 fn select_of(core: &Core, option: NodeId) -> Option<NodeId> {
@@ -203,8 +208,9 @@ fn type_changed(core: &mut Core, n: NodeId, old: Option<&str>) {
     e.state.selection = if selects(&was) { (s.0.min(end), s.1.min(end), s.2) } else { (0, 0, 0) };
     if is == "radio" && core.doc.is_checked(n) {
         forms::regroup(&mut core.doc, n);
+        core.mark(crate::core::Dirty::Style);
     }
-    core.mark(crate::core::Dirty::Style);
+    core.control_changed(n);
 }
 /// Whether text in an input of a type can be selected by scripts.
 fn selects(ty: &str) -> bool {
@@ -467,7 +473,7 @@ fn change_value(core: &mut Core, n: NodeId, v: &str) {
         if let Some(e) = core.doc.element_mut(n) {
             e.state.selection = (end, end, 0);
         }
-        core.mark(crate::core::Dirty::Style);
+        core.control_changed(n);
     }
     forms::set_value(&mut core.doc, n, v);
 }
@@ -628,7 +634,7 @@ fn set_range_text(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     let (from, to) = (from.min(len), to.min(len));
     let value = format!("{}{new}{}", node::substring(&old, 0, from), node::substring(&old, to, u32::MAX));
     forms::set_value(&mut core(vm).doc, n, &value);
-    core(vm).mark(crate::core::Dirty::Style);
+    core(vm).control_changed(n);
     let new_end = from + node::units(&new);
     let moved = |p: u32, end: bool| {
         if p > to {

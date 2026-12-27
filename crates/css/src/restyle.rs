@@ -23,6 +23,8 @@ pub enum Feature {
     Focus,
     Target,
     Defined,
+    /// Which place it has among its siblings, and which one is before it.
+    Order,
     /// Which way the text goes.
     Direction,
     /// Other states, most of which follow from attributes.
@@ -36,9 +38,6 @@ const BELOW: u8 = 2;
 const AFTER: u8 = 4;
 /// The feature is asked for inside `:has()`.
 const HAS: u8 = 8;
-/// All children, because their order has changed.
-const CHILDREN: u8 = 16;
-
 /// All siblings, for `:nth-child(… of S)`.
 const SIBLINGS: u8 = 32;
 /// What is about other elements.
@@ -164,6 +163,9 @@ struct Reach {
 #[derive(Default)]
 pub(crate) struct Features {
     scopes: HashMap<Feature, Reach>,
+    /// What the order of children matters to beyond themselves, and to which
+    /// of them or to all.
+    whole: (u8, Ends, bool),
     /// Which elements depend on the result of a `:has()`.
     has: HashMap<usize, u8>,
     /// Element names inside `:has()`.
@@ -177,21 +179,28 @@ pub(crate) struct Features {
 impl Features {
     pub fn add(&mut self, s: &Selector) {
         let ends = s.compounds.first().and_then(|c| Ends::of(&c.0));
-        self.selector(s, OWN, ends.as_ref());
+        self.selector(s, OWN, ends.as_ref(), None);
     }
 
     /// The selectors that a rule's scopes consist of.
     pub fn add_scope(&mut self, s: &crate::parser::Scope) {
-        s.roots.iter().flat_map(|r| r.iter()).chain(s.limits.iter()).for_each(|s| self.selector(s, OWN | BELOW, None));
+        s.roots.iter().flat_map(|r| r.iter()).chain(s.limits.iter()).for_each(|s| self.selector(s, OWN | BELOW, None, None));
     }
 
-    /// `ends` says what the whole selector that this is part of is about.
-    fn selector(&mut self, s: &Selector, base: u8, ends: Option<&Ends>) {
+    /// `ends` says what the whole selector that this is part of is about, and
+    /// `around` what else is asked of the same element.
+    fn selector(&mut self, s: &Selector, base: u8, ends: Option<&Ends>, around: Option<&Ends>) {
         let mut path = 0;
         for (i, (simples, comb)) in s.compounds.iter().enumerate() {
             let bits = if i == 0 { base } else { base & !OWN | path };
+            let own = Ends::of(simples);
+            let own = own.as_ref().or(around.filter(|_| i == 0));
             for s in simples {
-                self.simple(s, bits, ends);
+                self.simple(s, bits, ends, own);
+            }
+            // Which compound this one is next to depends on the order.
+            if matches!(comb, Combinator::NextSibling | Combinator::LaterSibling) && base & HAS == 0 {
+                self.ordered(bits, ends, own);
             }
             // Anything can come between two neighbours.
             self.has_any |= base & HAS != 0 && *comb == Combinator::NextSibling;
@@ -202,7 +211,7 @@ impl Features {
         }
     }
 
-    fn simple(&mut self, s: &Simple, bits: u8, ends: Option<&Ends>) {
+    fn simple(&mut self, s: &Simple, bits: u8, ends: Option<&Ends>, own: Option<&Ends>) {
         let lower = |s: &str| s.to_ascii_lowercase();
         let f = match s {
             Simple::Class(c) => Feature::Class(lower(c)),
@@ -226,27 +235,34 @@ impl Features {
                 return;
             }
             Simple::Not(l) | Simple::Is(l) | Simple::Where(l) | Simple::Slotted(l) | Simple::Cue(Some(l)) => {
+                // What is asked about something in `:has()` can lead out of it.
+                let beside = |s: &Selector| s.compounds.iter().any(|c| matches!(c.1, Combinator::NextSibling | Combinator::LaterSibling));
+                if bits & HAS != 0 && l.iter().any(beside) {
+                    self.whole.0 |= BELOW;
+                    self.whole.2 = true;
+                }
                 // `:not()` is true for what lacks a feature.
                 self.has_any |= bits & HAS != 0 && matches!(s, Simple::Not(_));
-                return l.iter().for_each(|s| self.selector(s, bits, ends));
+                return l.iter().for_each(|s| self.selector(s, bits, ends, own));
             }
             Simple::Host(l) => {
                 return l
                     .iter()
                     .flat_map(|l| l.iter())
-                    .for_each(|s| self.selector(s, bits | BELOW, ends))
+                    .for_each(|s| self.selector(s, bits | BELOW, ends, None))
             }
-            Simple::HostContext(l) => return l.iter().for_each(|s| self.selector(s, bits | BELOW, ends)),
+            Simple::HostContext(l) => return l.iter().for_each(|s| self.selector(s, bits | BELOW, ends, None)),
             Simple::Has(l) => {
                 *self.has.entry(address(l)).or_default() |= bits & !HAS;
                 self.has_any |= l.iter().any(|(c, _)| *c == Combinator::NextSibling);
-                return l.iter().for_each(|(_, s)| self.selector(s, HAS, None));
+                return l.iter().for_each(|(_, s)| self.selector(s, HAS, None, None));
             }
             Simple::Nth { of: Some(l), .. } => {
                 self.has_any |= bits & HAS != 0;
+                self.ordered(bits, ends, own);
                 // What it is about can change the place of any sibling.
                 let bits = if bits & HAS != 0 { bits } else { bits | SIBLINGS };
-                return l.iter().for_each(|s| self.selector(s, bits, ends));
+                return l.iter().for_each(|s| self.selector(s, bits, ends, own));
             }
             Simple::Universal
             | Simple::Space(_)
@@ -258,11 +274,34 @@ impl Features {
             | Simple::Root
             | Simple::Scope => {
                 self.has_any |= bits & HAS != 0;
+                if matches!(s, Simple::Nth { .. } | Simple::OnlyOfType) {
+                    self.ordered(bits, ends, own);
+                }
                 return;
             }
             Simple::Never | Simple::Moving(_) => return,
             _ => Feature::State,
         };
+        self.reach(f, bits, ends);
+    }
+
+    /// Notes what depends on the place of an element for which `own` holds.
+    fn ordered(&mut self, bits: u8, ends: Option<&Ends>, own: Option<&Ends>) {
+        if bits & HAS != 0 {
+            return;
+        }
+        if ends.is_some() || bits & FAR == 0 {
+            return self.reach(Feature::Order, bits, ends);
+        }
+        self.whole.0 |= bits;
+        match own {
+            Some(e) => self.whole.1.extend(e),
+            None => self.whole.2 = true,
+        }
+    }
+
+    /// Notes what depends on a feature.
+    fn reach(&mut self, f: Feature, bits: u8, ends: Option<&Ends>) {
         let reach = self.scopes.entry(f).or_default();
         let far = bits & FAR;
         let Some(ends) = ends.filter(|_| far != 0 && bits & HAS == 0) else {
@@ -287,6 +326,21 @@ impl Features {
         for (bits, ends) in &r.some {
             if !t.some.iter().any(|s| s.0 == n && s.1 == *bits && Rc::ptr_eq(&s.2, ends)) {
                 t.some.push((n, *bits, ends.clone()));
+            }
+        }
+    }
+
+    /// The children of a node have another order.
+    fn touch_order(&self, t: &mut Touched, doc: &Document, parent: NodeId) {
+        let (far, some, all) = &self.whole;
+        for &c in doc.children(parent).iter().filter(|&&c| doc.element(c).is_some()) {
+            t.add(c, if *far != 0 && (*all || some.fits(doc, c)) { far | OWN } else { OWN });
+        }
+        let Some(r) = self.scopes.get(&Feature::Order) else { return };
+        // Whatever is further away is in the parent, too.
+        for (_, ends) in &r.some {
+            if !t.some.iter().any(|s| s.0 == parent && s.1 == BELOW && Rc::ptr_eq(&s.2, ends)) {
+                t.some.push((parent, BELOW, ends.clone()));
             }
         }
     }
@@ -464,7 +518,7 @@ impl Stylist {
         }
         let flags = self.log.flags(parent);
         if flags & ORDER != 0 && nodes.iter().any(|&n| doc.element(n).is_some()) {
-            t.add(parent, CHILDREN);
+            self.features().touch_order(t, doc, parent);
         }
         self.touch_text(t, doc, parent);
         // What changed before in something that goes counts here.
@@ -517,6 +571,7 @@ impl Stylist {
             return None;
         }
         self.begin();
+        self.forget_moving();
         tree.take_back();
         tree.grow(doc.len());
         for &r in &touched.removed {
@@ -531,9 +586,6 @@ impl Stylist {
         let mut spread = |n: NodeId, bits: u8| {
             if bits & OWN != 0 || bits & BELOW != 0 {
                 mark(n, bits & BELOW != 0);
-            }
-            if bits & CHILDREN != 0 {
-                doc.children(n).iter().for_each(|&c| mark(c, true));
             }
             if bits & SIBLINGS != 0 {
                 let all = doc.parent(n).map_or(&[][..], |p| doc.children(p));

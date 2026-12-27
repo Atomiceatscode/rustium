@@ -85,6 +85,7 @@ impl Stylist {
         let start = a.iter().zip(b).take_while(|(a, b)| is_same(a, b)).count();
         let end = a[start..].iter().rev().zip(b[start..].iter().rev()).take_while(|(a, b)| is_same(a, b)).count();
         let changed: Vec<&Entry> = a[start..a.len() - end].iter().chain(&b[start..b.len() - end]).collect();
+        self.forget_moving();
         self.features = OnceCell::new();
         self.carousels = OnceCell::new();
         self.look_for_containers();

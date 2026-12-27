@@ -215,6 +215,8 @@ pub struct Vars {
     own: QuickMap<Rc<str>, Option<Value>>,
     parent: Option<Rc<Vars>>,
     depth: u8,
+    /// Stands for all that is in it, once somebody has asked.
+    digest: std::cell::OnceCell<u128>,
 }
 
 impl Vars {
@@ -287,6 +289,7 @@ impl Vars {
                 own,
                 parent: None,
                 depth: 0,
+                digest: Default::default(),
             };
         }
         let small = |v: &Vars| v.own.len() < 32;
@@ -295,6 +298,7 @@ impl Vars {
                 own,
                 parent: Some(parent.clone()),
                 depth: parent.depth + 1,
+                digest: Default::default(),
             };
         }
         // Joins what is small, or everything if the chain gets too long.
@@ -317,6 +321,7 @@ impl Vars {
             own: all,
             depth: next.as_ref().map_or(0, |n| n.depth + 1),
             parent: next,
+            digest: Default::default(),
         }
     }
     pub fn keys(&self) -> impl Iterator<Item = Rc<str>> {
@@ -331,7 +336,39 @@ impl Vars {
     }
 }
 
+/// A number for a variable, too large for two of them to share by chance.
+fn number_of(name: &str, value: &Value) -> u128 {
+    use std::hash::{DefaultHasher, Hash};
+    struct Both(DefaultHasher, DefaultHasher);
+    impl std::fmt::Write for Both {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0.write(s.as_bytes());
+            self.1.write(s.as_bytes());
+            Ok(())
+        }
+    }
+    let mut h = Both(DefaultHasher::new(), DefaultHasher::new());
+    1u8.hash(&mut h.1);
+    let _ = std::fmt::Write::write_fmt(&mut h, format_args!("{name}\0{value:?}"));
+    (h.0.finish() as u128) << 64 | h.1.finish() as u128
+}
+
 impl Vars {
+    /// The sum of the numbers of all variables with a value.
+    fn digest(&self) -> u128 {
+        *self.digest.get_or_init(|| {
+            let mut sum = self.parent.as_ref().map_or(0, |p| p.digest());
+            for (k, v) in self.own.iter().filter(|(k, _)| k.starts_with("--")) {
+                if let Some(old) = self.parent.as_ref().and_then(|p| p.get(k)) {
+                    sum = sum.wrapping_sub(number_of(k, old));
+                }
+                if let Some(v) = v {
+                    sum = sum.wrapping_add(number_of(k, v));
+                }
+            }
+            sum
+        })
+    }
     /// Compares what is different from the parent if the parent is the same.
     fn is_like(&self, o: &Vars) -> Option<bool> {
         let same = match (&self.parent, &o.parent) {
@@ -348,8 +385,7 @@ impl PartialEq for Vars {
         if let Some(b) = self.is_like(o) {
             return b;
         }
-        let (a, b): (HashSet<_>, HashSet<_>) = (self.keys().collect(), o.keys().collect());
-        a == b && a.iter().all(|k| self.get(k) == o.get(k))
+        self.digest() == o.digest()
     }
 }
 // Lets references to the same object count as equal without a look at it.

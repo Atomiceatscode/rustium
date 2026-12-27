@@ -312,12 +312,13 @@ impl Core {
             let Some(stylist) = &mut self.stylist else { return };
             let cx = rustium_css::MatchContext { log: Some(stylist.log.clone()), ..cx };
             let news = stylist.set_sheets(&sheets, &self.doc, &cx, &mut self.touched);
-            let Some(news) = news.filter(|n| !n.fonts || !self.font_units.get()) else {
+            let Some(news) = news else {
                 self.dirty = Dirty::Sheets;
                 return;
             };
             if news.fonts {
                 self.web_fonts.set_rules(&sheets, &self.viewport);
+                self.refonted = true;
             }
             if !news.keyframes.is_empty() {
                 let moves = |s: &Rc<ComputedStyle>| rustium_css::animate::animations(s).iter().any(|a| news.keyframes.contains(&a.name));

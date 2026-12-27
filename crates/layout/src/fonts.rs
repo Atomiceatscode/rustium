@@ -1443,21 +1443,27 @@ impl OutlineBuilder for Altered<'_> {
 pub struct PageUnits<'a> {
     fonts: RefCell<&'a mut FontContext>,
     pub used: Cell<bool>,
+    asked: Cell<u32>,
 }
 
 impl<'a> PageUnits<'a> {
     pub fn new(fonts: &'a mut FontContext) -> Self {
-        PageUnits { fonts: RefCell::new(fonts), used: Cell::new(false) }
+        PageUnits { fonts: RefCell::new(fonts), used: Cell::new(false), asked: Cell::new(0) }
     }
 }
 
 impl FontUnits for PageUnits<'_> {
+    fn asked(&self) -> u32 {
+        self.asked.get()
+    }
     fn sizes(&self, s: &TextStyle) -> FontSizes {
         self.used.set(true);
+        self.asked.set(self.asked.get() + 1);
         self.fonts.borrow_mut().unit_sizes(s)
     }
     fn script_scales(&self, s: &TextStyle) -> Option<(f32, f32)> {
         self.used.set(true);
+        self.asked.set(self.asked.get() + 1);
         self.fonts.borrow_mut().math_scales(s)
     }
 }
