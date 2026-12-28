@@ -27,6 +27,7 @@ fn pseudo_name(p: Option<PseudoElement>) -> &'static str {
         Some(PseudoElement::Backdrop) => "::backdrop",
         Some(PseudoElement::Checkmark) => "::checkmark",
         Some(PseudoElement::PickerIcon) => "::picker-icon",
+        Some(PseudoElement::PermissionIcon) => "::permission-icon",
         _ => "",
     }
 }
@@ -38,6 +39,7 @@ fn pseudo(s: &str) -> Option<PseudoElement> {
         "::backdrop" => Some(PseudoElement::Backdrop),
         "::checkmark" => Some(PseudoElement::Checkmark),
         "::picker-icon" => Some(PseudoElement::PickerIcon),
+        "::permission-icon" => Some(PseudoElement::PermissionIcon),
         _ => PseudoElement::carousel(s),
     }
 }

@@ -19,8 +19,8 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | JavaScript: built-ins | `test262 built-ins/` | 23,980 | 24,245 | 98.9% |
 | JavaScript: Intl | `test262 intl402/` | 3,156 | 3,436 | 91.8% |
 | DOM | `dom` | 65,157 | 65,781 | 99.0% |
-| HTML elements in the DOM | `html/dom` | 69,511 | 69,872 | 99.4% |
-| HTML semantics and forms | `html/semantics` | 19,428 | 20,332 | 95.5% |
+| HTML elements in the DOM | `html/dom` | 69,507 | 69,872 | 99.4% |
+| HTML semantics and forms | `html/semantics` | 19,534 | 20,322 | 96.1% |
 | HTML syntax | `html/syntax` | 8,780 | 8,871 | 98.9% |
 | HTML web application APIs | `html/webappapis` | 2,704 | 3,091 | 87.4% |
 | Navigation and windows | `html/browsers` | 2,831 | 3,125 | 90.5% |
@@ -39,7 +39,7 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | CSS transitions | `css/css-transitions` | 3,124 | 3,335 | 93.6% |
 | CSS easing | `css/css-easing` | 142 | 167 | 85.0% |
 | SVG | `svg` | 15,563 | 15,967 | 97.4% |
-| Custom elements | `custom-elements` | 4,851 | 4,984 | 97.3% |
+| Custom elements | `custom-elements` | 4,849 | 4,984 | 97.2% |
 | Shadow DOM | `shadow-dom` | 8,947 | 9,015 | 99.2% |
 | UI events | `uievents` | 336 | 453 | 74.1% |
 | Pointer events | `pointerevents` | 1,174 | 1,609 | 72.9% |
@@ -53,7 +53,7 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | CSS flexbox | `css/css-flexbox` | 4,637 | 4,818 | 96.2% |
 | CSS sizing | `css/css-sizing` | 6,125 | 6,479 | 94.5% |
 | CSS values | `css/css-values` | 9,573 | 9,783 | 97.8% |
-| CSS transforms | `css/css-transforms` | 5,308 | 5,424 | 97.8% |
+| CSS transforms | `css/css-transforms` | 5,318 | 5,424 | 98.0% |
 | CSS backgrounds | `css/css-backgrounds` | 3,244 | 3,434 | 94.4% |
 | CSS images | `css/css-images` | 3,523 | 3,563 | 98.8% |
 | CSS masking | `css/css-masking` | 4,758 | 6,615 | 71.9% |
@@ -63,8 +63,8 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | CSS conditional rules | `css/css-conditional` | 3,174 | 3,317 | 95.6% |
 | CSS selectors | `css/selectors` | 6,136 | 6,221 | 98.6% |
 | CSSOM | `css/cssom` | 4,322 | 4,441 | 97.3% |
-| CSSOM View | `css/cssom-view` | 2,348 | 2,613 | 89.8% |
-| CSS pseudo-elements | `css/css-pseudo` | 763 | 853 | 89.4% |
+| CSSOM View | `css/cssom-view` | 2,411 | 2,676 | 90.0% |
+| CSS pseudo-elements | `css/css-pseudo` | 764 | 853 | 89.5% |
 | CSS custom properties | `css/css-variables` | 556 | 594 | 93.6% |
 | CSS font loading | `css/css-font-loading` | 189 | 242 | 78.0% |
 | CSS properties and values | `css/css-properties-values-api` | 1,172 | 1,348 | 86.9% |
@@ -81,7 +81,7 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | WebCodecs | `webcodecs` | 2,333 | 2,495 | 93.5% |
 | WebTransport | `webtransport` | 355 | 382 | 92.9% |
 | Web Audio | `webaudio` | 5,593 | 5,811 | 96.2% |
-| Media capture | `mediacapture-streams` | 464 | 496 | 93.5% |
+| Media capture | `mediacapture-streams` | 464 | 498 | 93.1% |
 | Encrypted media | `encrypted-media` | 250 | 292 | 85.6% |
 | Cookies | `cookies` | 1,174 | 1,216 | 96.5% |
 | Cookie store | `cookiestore` | 313 | 326 | 96.0% |
@@ -89,7 +89,7 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | Editing | `editing` | 95,127 | 107,699 | 88.3% |
 | Selection | `selection` | 34,027 | 34,089 | 99.8% |
 | Notifications | `notifications` | 128 | 144 | 88.8% |
-| Permissions | `permissions` | 103 | 109 | 94.4% |
+| Permissions | `permissions` | 104 | 110 | 94.5% |
 | Payment request | `payment-request` | 198 | 220 | 90.0% |
 | Trusted types | `trusted-types` | 2,709 | 2,760 | 98.1% |
 | Import maps | `import-maps` | 364 | 396 | 91.9% |

@@ -347,6 +347,12 @@ impl<'a> Outside<'a> {
     ) -> Self {
         Outside(Renderer::new(doc, styles, doc.page, clip.clone(), canvas, size, Some(fonts), Some(res)))
     }
+    /// Runs a filter element of another document than the one that is drawn.
+    pub fn filter_apart(doc: &rustium_dom::Document, styles: &rustium_css::StyleTree, id: &str, layer: &mut Canvas, size: (f32, f32)) {
+        let (mut canvas, clip) = (Canvas::new(1, 1), Clip::new(layer.bounds()));
+        let mut r = Renderer::new(doc, styles, doc.page, clip, &mut canvas, size, None, None);
+        r.filter_element(id, layer, &Rect::new(0.0, 0.0, size.0, size.1), &Matrix::IDENTITY, rustium_css::Color::BLACK);
+    }
     /// `zoom` is how much larger than usual the box is.
     pub fn clip(&mut self, id: &str, r: &Rect, m: &Matrix, area: &Bounds, zoom: f32) -> Option<Mask> {
         let k = if zoom > 0.0 { zoom } else { 1.0 };

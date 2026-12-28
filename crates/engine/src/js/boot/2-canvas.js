@@ -326,7 +326,10 @@ function getContext(canvas, kind, options, make) {
   kind = `${kind}`;
   if (kind === 'experimental-webgl') kind = 'webgl';
   const there = () => { const old = contextOf.get(canvas); return old && (old.kind === kind ? old.context : null); };
-  const isGone = () => { if (taken.has(canvas)) throw error('InvalidStateError', "Failed to execute 'getContext' on 'HTMLCanvasElement': Cannot get context from a canvas that has transferred its control to offscreen."); };
+  const isGone = () => {
+    if (goneCanvases.has(canvas)) throw error('InvalidStateError', "Failed to execute 'getContext' on 'OffscreenCanvas': OffscreenCanvas object is detached");
+    if (taken.has(canvas)) throw error('InvalidStateError', "Failed to execute 'getContext' on 'HTMLCanvasElement': Cannot get context from a canvas that has transferred its control to offscreen.");
+  };
   if (kind === 'webgl' || kind === 'webgl2') {
     let old;
     const l = lazily(0)(canvas, kind === 'webgl2', options, make(null), () => { isGone(); return (old = there()) !== undefined; });
@@ -435,14 +438,14 @@ class OffscreenCanvas extends EventTarget {
   #w; #h; #c = null;
   constructor(w, h) { need(arguments, 2, 'constructor', 'OffscreenCanvas'); super(); this.#w = sizeOf(w, 'width'); this.#h = sizeOf(h, 'height'); }
   #resize() { if (this.#c) N.canvasResize(this.#c, this.#w, this.#h); }
-  get width() { return this.#w; } set width(v) { this.#w = sizeOf(v, 'width'); this.#resize(); }
-  get height() { return this.#h; } set height(v) { this.#h = sizeOf(v, 'height'); this.#resize(); }
+  get width() { return goneCanvases.has(this) ? 0 : this.#w; } set width(v) { this.#w = sizeOf(v, 'width'); this.#resize(); }
+  get height() { return goneCanvases.has(this) ? 0 : this.#h; } set height(v) { this.#h = sizeOf(v, 'height'); this.#resize(); }
   static surface(o) { return o.#c ??= N.context2d(null, false, o.#w, o.#h); }
   getContext(kind, options = null) {
     need(arguments, 1, 'getContext', 'OffscreenCanvas');
     kind = `${kind}`;
     if (!['2d', 'webgl', 'webgl2', 'bitmaprenderer', 'webgpu'].includes(kind)) throw new TypeError(`Failed to execute 'getContext' on 'OffscreenCanvas': The provided value '${kind}' is not a valid enum value of type OffscreenRenderingContextType.`);
-    if (goneCanvases.has(this)) throw error('InvalidStateError', "Failed to execute 'getContext' on 'OffscreenCanvas': OffscreenCanvas object is detached"); return getContext(this, kind, options, (opaque, space, deep) => opaque === null ? null : this.#c = typeof opaque === 'boolean' ? N.context2d(null, opaque, this.#w, this.#h, space, deep) : opaque); }
+    return getContext(this, kind, options, (opaque, space, deep) => opaque === null ? null : this.#c = typeof opaque === 'boolean' ? N.context2d(null, opaque, this.#w, this.#h, space, deep) : opaque); }
   async convertToBlob({ type = 'image/png', quality } = {}) {
     if (goneCanvases.has(this)) throw error('InvalidStateError', "Failed to execute 'convertToBlob' on 'OffscreenCanvas': OffscreenCanvas object is detached.");
     if (!this.#w || !this.#h) throw error('IndexSizeError', "Failed to execute 'convertToBlob' on 'OffscreenCanvas': The size of the OffscreenCanvas is zero.");

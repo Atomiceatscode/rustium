@@ -525,6 +525,8 @@ pub struct Core {
     pub(crate) images: HashMap<String, ImageState>,
     /// Elements that ask for the focus, in the order that they came.
     pub(crate) autofocus: Vec<NodeId>,
+    /// Buttons for permissions that have just come to the page.
+    pub(crate) askers: Vec<NodeId>,
     /// Forms that are asking whether they may be sent, or reset.
     pub(crate) submitting: Vec<NodeId>,
     /// Where Tab goes on from if nothing has the focus.
@@ -804,6 +806,7 @@ impl Core {
             adopted: HashMap::new(),
             images: HashMap::new(),
             autofocus: Vec::new(),
+            askers: Vec::new(),
             submitting: Vec::new(),
             start_at: None,
             activation: None,

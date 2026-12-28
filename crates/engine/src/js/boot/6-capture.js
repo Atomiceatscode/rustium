@@ -465,6 +465,8 @@ const isCapturing = () => (devicesUsed = devicesUsed.filter((s) => s.tracks?.siz
 const consent = { camera: 'prompt', microphone: 'prompt', geolocation: 'prompt', notifications: 'prompt', push: 'prompt', midi: 'prompt', 'clipboard-read': 'prompt', 'clipboard-write': 'granted', 'screen-wake-lock': 'granted', 'idle-detection': 'prompt', accelerometer: 'granted', gyroscope: 'granted', magnetometer: 'granted', 'background-sync': 'granted', 'background-fetch': 'granted', 'persistent-storage': 'prompt', 'payment-handler': 'granted', 'storage-access': 'granted', 'top-level-storage-access': 'prompt', 'window-management': 'prompt', 'local-fonts': 'prompt', 'display-capture': 'prompt', 'periodic-background-sync': 'denied', 'speaker-selection': 'prompt', 'keyboard-lock': 'prompt', 'pointer-lock': 'prompt', 'captured-surface-control': 'prompt', 'local-network-access': 'prompt', 'web-app-installation': 'prompt', nfc: 'prompt' };
 function setConsent(k, state) { if (consent[k] === state) return; consent[k] = state; for (const s of permissionsSeen) if (s.name === k) queueMicrotask(() => N.fire(s, 'change')); }
 register('setConsent', setConsent);
+/** Opens cameras and microphones, for scripts and for buttons. */
+let mediaFor;
 const newId = () => ++questionId;
 /** What to do when there is news from a camera, microphone, recorder or the user. */
 const captureSinks = new Map();
@@ -576,6 +578,7 @@ if (N.isPage() && global.isSecureContext) {
     }
     return m;
   };
+  mediaFor = getUserMedia;
   /** What this page has used, and so may know by name. */
   const opened = new Set();
   class MediaDevices extends EventTarget {
@@ -672,4 +675,92 @@ if (N.isPage() && global.isSecureContext) {
     }
   }
   expose('ImageCapture', ImageCapture);
+}
+
+// ---- buttons that ask for a permission -----------------------------------
+
+{
+  const states = new WeakMap(), SETTLES = 500;
+  const stateOf = (e) => { let s = states.get(e); if (!s) states.set(e, s = { value: null, error: null, wants: null, since: 0, told: undefined, first: null, watch: 0 }); return s; };
+  const INVALID = /^(inline|contents|inline-table|table.*|ruby.*|block ruby|.*list-item|none)$/;
+  const numbers = (c) => { const m = /^rgba?\((\d+), (\d+), (\d+)(?:, ([\d.]+))?\)$/.exec(c); return m ? [+m[1], +m[2], +m[3], m[4] === undefined ? 1 : +m[4]] : null; };
+  const light = (c) => { const [r, g, b] = c.map((v) => (v /= 255) <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+  /** Whether the user can see what the button is. */
+  const isPlain = (e) => {
+    const s = getComputedStyle(e), size = parseFloat(s.fontSize), a = numbers(s.color), b = numbers(s.backgroundColor);
+    if (INVALID.test(s.display) || !(size >= 13 && size <= 48)) return false;
+    if (a?.[3] !== 1 || b?.[3] !== 1) return false;
+    const [x, y] = [light(a.slice(0, 3)), light(b.slice(0, 3))];
+    if ((Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05) < 3) return false;
+    for (let p = e; (p = p.parentElement);) { const s = getComputedStyle(p); if (s.maskImage !== 'none' || +s.opacity < 1) return false; }
+    return true;
+  };
+  /** Why the button does nothing now, or an empty string. */
+  const why = (e) => {
+    if (!e.isConnected) return 'unsuccessful_registration';
+    if (e.localName === 'install' && global.top !== global) return 'illegal_subframe';
+    if (!isPlain(e)) return 'style_invalid';
+    return performance.now() - stateOf(e).since < SETTLES ? 'recently_attached' : '';
+  };
+  const check = (e) => {
+    const s = stateOf(e), now = why(e);
+    if (now === 'recently_attached' || now === s.told) return;
+    s.told = now;
+    N.fire(e, 'validationstatuschange');
+  };
+  const locate = (e) => {
+    const s = stateOf(e), done = (value, bad) => { s.value = value; s.error = bad; N.fire(e, 'location'); };
+    const g = devicePart().geolocation, precise = { enableHighAccuracy: /^precise$/i.test(e.getAttribute('accuracymode') ?? '') };
+    if (s.watch) { g.clearWatch(s.watch); s.watch = 0; }
+    if (e.hasAttribute('watch')) s.watch = g.watchPosition((p) => done(p, null), (f) => done(null, f), precise);
+    else g.getCurrentPosition((p) => done(p, null), (f) => done(null, f), precise);
+  };
+  register('askersCame', (list) => {
+    for (const e of list) {
+      const s = stateOf(e);
+      s.since = performance.now();
+      s.told = undefined;
+      if (e.localName === 'geolocation') { s.first ??= consent.geolocation; if (e.hasAttribute('autolocate') && consent.geolocation === 'granted') locate(e); }
+      if (e.localName === 'geolocation' || e.localName === 'install') setTimeout(() => { if (e.isConnected) check(e); }, SETTLES + 20);
+    }
+  });
+  /** What pages want, without what could make the user's answer useless. */
+  const gently = (set) => Object.fromEntries(Object.entries(set).map(([k, v]) => [k, typeof v === 'object' && v && !Array.isArray(v) ? v.ideal ?? v.exact ?? v.max ?? v.min : v]).filter(([, v]) => v !== undefined).map(([k, v]) => [k, { ideal: v }]));
+  const KINDS = { camera: ['video'], microphone: ['audio'], usermedia: ['audio', 'video'] };
+  register('askerClicked', async (e, byUser) => {
+    const s = stateOf(e), name = e.localName;
+    if (name === 'install' || byUser && why(e)) return;
+    const over = (type, bad) => { s.error = bad; N.fire(e, type); };
+    if (!byUser) { if (name !== 'geolocation') over('error', error('InvalidStateError', 'The element was not clicked by the user.')); return; }
+    if (name === 'geolocation') { const was = consent.geolocation; locate(e); if (was === 'prompt') N.fire(e, 'promptaction'); return; }
+    if (!global.isSecureContext) return over('error', error('NotAllowedError', 'Only secure origins are allowed.'));
+    const wants = {};
+    for (const k of KINDS[name]) { const w = name === 'usermedia' ? s.wants?.[k] : s.wants; if (name !== 'usermedia' || !s.wants || w) wants[k] = w ? gently(w) : true; }
+    try {
+      const m = await mediaFor(wants);
+      s.error = null;
+      s.value = name === 'usermedia' ? m : m.getTracks()[0];
+      N.fire(e, name === 'usermedia' ? 'stream' : 'track');
+    } catch (f) { s.value = null; over(f.name === 'NotAllowedError' ? 'cancel' : 'error', f); }
+  });
+  const define = (tag, name, members, events) => {
+    const C = global[name], own = (e) => { if (!(e instanceof C)) throw illegal(); return stateOf(e); };
+    extend(C.prototype, members(own));
+    N.handlers(C.prototype, events);
+  };
+  const object = (v) => { if (v !== undefined && v !== null && typeof v !== 'object' && !callable(v)) throw new TypeError("Failed to execute 'setConstraints': The provided value is not of type 'MediaTrackConstraintSet'."); return v ?? {}; };
+  for (const [tag, name] of [['camera', 'HTMLCameraElement'], ['microphone', 'HTMLMicrophoneElement']]) define(tag, name, (own) => ({
+    get track() { return own(this).value; }, get error() { return own(this).error; },
+    setConstraints(constraints = {}) { own(this).wants = { ...object(constraints) }; },
+  }), ['track', 'cancel', 'error']);
+  define('usermedia', 'HTMLUserMediaElement', (own) => ({
+    get stream() { return own(this).value; }, get error() { return own(this).error; },
+    setConstraints(constraints = {}) { const { audio, video } = object(constraints), s = own(this); s.wants = { audio: audio && { ...object(audio) }, video: video && { ...object(video) } }; if (!audio && !video) s.wants = null; },
+  }), ['stream', 'cancel', 'error']);
+  define('geolocation', 'HTMLGeolocationElement', (own) => ({
+    get position() { return own(this).value; }, get error() { return own(this).error; },
+    get isValid() { own(this); return why(this) === ''; }, get invalidReason() { own(this); return why(this); },
+    get initialPermissionStatus() { return own(this).first ?? consent.geolocation; }, get permissionStatus() { own(this); return consent.geolocation; },
+  }), ['location', 'promptaction', 'promptdismiss', 'validationstatuschange']);
+  define('install', 'HTMLInstallElement', (own) => ({ get isValid() { own(this); return why(this) === ''; }, get invalidReason() { own(this); return why(this); } }), ['validationstatuschange']);
 }

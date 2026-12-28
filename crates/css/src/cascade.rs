@@ -3,6 +3,7 @@
 
 mod changed;
 
+use crate::values::{Lp, Size};
 use crate::substitute::{asks_attributes, is_pending, Substitution};
 use crate::container::{Around, Containers, Queries};
 use crate::fast::{above, subject_keys, Ancestors, Names, QuickMap, Vars};
@@ -885,6 +886,65 @@ fn is_for_markers(name: &str) -> bool {
     ];
     ALL.iter().any(|p| name.starts_with(p))
 }
+/// Whether pages can set a property of a button that asks for a permission.
+fn is_for_askers(name: &str) -> bool {
+    const NOT: [&str; 26] = [
+        "all", "background", "border-image", "clip", "mask", "-webkit-mask", "filter", "backdrop-filter", "transform", "translate", "rotate", "scale", "perspective",
+        "cursor", "contain", "content", "corner", "text-", "-webkit-text-", "overflow", "white-space", "will-change", "zoom", "mix-blend-mode", "offset", "align-items",
+    ];
+    name == "background-color" || !NOT.iter().any(|p| name.starts_with(p)) && !matches!(name, "justify-content" | "-webkit-box-reflect")
+}
+/// Whether pages can set a property of the picture on such a button.
+fn is_for_icons(name: &str) -> bool {
+    name.starts_with("fill") || name.starts_with("stroke") || name.starts_with("margin") || matches!(name, "height" | "min-height" | "max-height" | "display" | "color")
+}
+/// Keeps the text of such a button where it can be seen, and as large as the
+/// button that it seems to be.
+fn keep_honest(s: &mut ComputedStyle) {
+    let em = s.text.font_size;
+    let t = s.text_mut();
+    t.font_weight = t.font_weight.max(200.0);
+    let within = |v: &Lp, lo: f32, hi: f32| Lp::px(v.resolve(em).clamp(lo * em, hi * em));
+    t.word_spacing = within(&t.word_spacing, 0.0, 0.5);
+    t.letter_spacing = within(&t.letter_spacing, -0.05, 0.2);
+    if s.raw("font-style").is_some() {
+        s.set_raw("font-style", None);
+        s.text_mut().italic = false;
+    }
+    if s.box_shadow.len() > 1 || s.box_shadow.iter().any(|b| b.inset) {
+        s.box_shadow = Rc::from([]);
+    }
+    let height = |v: &Size, none: f32| match v {
+        Size::Lp(l) => l.resolve(0.0).clamp(em, 3.0 * em),
+        _ => none,
+    };
+    s.min_height = Size::Lp(Lp::px(height(&s.min_height, em)));
+    s.max_height = Size::Lp(Lp::px(height(&s.max_height, 3.0 * em)));
+    // The two sides are alike, and only what does not have a size of its own
+    // has room around its text.
+    let room = |given: bool, v: &Lp, most: f32| Lp::px(if given { 0.0 } else { v.resolve(0.0).clamp(0.0, most * em) });
+    s.padding[LEFT] = room(s.width != Size::Auto, &s.padding[LEFT], 5.0);
+    s.padding[RIGHT] = s.padding[LEFT].clone();
+    s.padding[TOP] = room(s.height != Size::Auto, &s.padding[TOP], 1.0);
+    s.padding[BOTTOM] = s.padding[TOP].clone();
+}
+/// The picture has the colour of the text or what `fill` says, and no size
+/// that would hide it.
+fn settle_icon(s: &mut ComputedStyle, em: f32) {
+    s.background_color = match s.text.fill {
+        crate::style::SvgPaint::Color(c) => c,
+        _ => Some(Color::rgba(0, 0, 0, 0)),
+    };
+    let px = |v: &Size, none: f32| match v {
+        Size::Lp(l) => l.resolve(0.0),
+        _ => none,
+    };
+    let h = px(&s.height, 1.3 * em).min(px(&s.max_height, f32::MAX)).max(px(&s.min_height, 0.0)).clamp(em, 1.5 * em);
+    let gap = |v: &Size| Size::Lp(Lp::px(px(v, 0.0).clamp(0.0, 3.0 * em)));
+    let end = if s.text.rtl { LEFT } else { RIGHT };
+    s.margin = std::array::from_fn(|i| if i == end { gap(&s.margin[i]) } else { Size::Lp(Lp::ZERO) });
+    (s.width, s.height) = (Size::Lp(Lp::px(h)), Size::Lp(Lp::px(h)));
+}
 /// Whether a property applies to highlights like `::selection` (CSS
 /// Pseudo-Elements 4 §3.2).
 fn is_for_highlights(name: &str) -> bool {
@@ -1231,10 +1291,11 @@ impl Stylist {
                 }
                 return None;
             }
-            for p in [PseudoElement::Checkmark, PseudoElement::Before, PseudoElement::After, PseudoElement::PickerIcon] {
+            for p in [PseudoElement::Checkmark, PseudoElement::Before, PseudoElement::After, PseudoElement::PickerIcon, PseudoElement::PermissionIcon] {
                 let shown = match p {
                     PseudoElement::Checkmark => doc.is_html(n, "option"),
                     PseudoElement::PickerIcon => doc.looks(n, BASE_SELECT) && doc.is_html(n, "select") && !doc.is_list_box(n),
+                    PseudoElement::PermissionIcon => doc.element(n).is_some_and(rustium_dom::is_asker),
                     _ => true,
                 };
                 if !shown {
@@ -1507,7 +1568,7 @@ impl Stylist {
         anim: &dyn Animator,
         done: &mut std::collections::HashSet<NodeId>,
     ) -> Change {
-        const PARTS: [PseudoElement; 17] = PseudoElement::STYLED;
+        const PARTS: [PseudoElement; 18] = PseudoElement::STYLED;
         let Some(root) = doc.document_element() else { return Change::All };
         // Scripts have made elements that are not in the page yet.
         tree.grow(doc.len());
@@ -1696,14 +1757,17 @@ impl Stylist {
         if share.is_some() && self.asks_attributes.get() && matched.iter().any(|m| m.1.iter().any(|d| asks_attributes(&d.value))) {
             share = None;
         }
+        let asks = rustium_dom::is_asker(e);
         // Only some properties are for parts of the text.
         let fits = |name: &str| match pseudo {
             Some(PseudoElement::Marker) => is_for_markers(name),
             Some(p) if p.is_highlight() => is_for_highlights(name),
             Some(FirstLetter | FirstLine) => is_for_text(name, pseudo == Some(FirstLetter)),
+            Some(PseudoElement::PermissionIcon) => is_for_icons(name),
+            None if asks => is_for_askers(name),
             _ => true,
         };
-        if pseudo.is_some_and(|p| matches!(p, FirstLetter | FirstLine | PseudoElement::Marker) || p.is_highlight()) {
+        if asks && pseudo.is_none() || pseudo.is_some_and(|p| matches!(p, FirstLetter | FirstLine | PseudoElement::Marker | PseudoElement::PermissionIcon) || p.is_highlight()) {
             for m in matched.iter_mut().filter(|m| m.0 .0 != ORIGIN_UA) {
                 if m.1.iter().any(|d| !fits(&d.name)) {
                     m.1 = m.1.iter().filter(|d| fits(&d.name)).cloned().collect();
@@ -1792,6 +1856,11 @@ impl Stylist {
                 s.display = Display::None;
             }
             adjust(s, parent, is_root);
+            match pseudo {
+                None if asks => keep_honest(s),
+                Some(PseudoElement::PermissionIcon) => settle_icon(s, parent.text.font_size),
+                _ => {}
+            }
             if !matches!(s.appearance, Appearance::None | Appearance::Auto) {
                 s.restyled = matched.iter().any(|(k, l)| {
                     k.0 != ORIGIN_UA

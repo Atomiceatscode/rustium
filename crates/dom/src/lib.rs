@@ -1531,6 +1531,12 @@ impl Document {
     }
 }
 
+/// Whether an element is a button that asks for a permission. What it shows
+/// is up to the browser, and pages can change little about it.
+pub fn is_asker(e: &Element) -> bool {
+    e.is_html("camera") || e.is_html("microphone") || e.is_html("usermedia") || e.is_html("geolocation") || e.is_html("install")
+}
+
 /// Whether an element is left out where a `<selectedcontent>` copies options.
 pub fn is_omitted(e: &Element) -> bool {
     match e.ns {

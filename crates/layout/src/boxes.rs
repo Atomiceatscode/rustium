@@ -762,14 +762,24 @@ impl Builder<'_> {
             if e.is_html("option") {
                 self.pseudo(n, PseudoElement::Checkmark, &mut kids, depth + 1);
             }
-            self.pseudo(n, PseudoElement::Before, &mut kids, depth + 1);
+            let asks = rustium_dom::is_asker(e);
+            if asks {
+                self.pseudo(n, PseudoElement::PermissionIcon, &mut kids, depth + 1);
+                let mut label = style.clone();
+                Rc::make_mut(&mut label).text_mut().font_family = [Rc::from("Arial")].into();
+                self.text(ask_text(e, &style), &label, None, &mut kids);
+                let d = &mut Rc::make_mut(&mut style).display;
+                *d = if d.is_inline_level() { Display::InlineFlex } else { Display::Flex };
+            } else {
+                self.pseudo(n, PseudoElement::Before, &mut kids, depth + 1);
+            }
             self.picker_text(n, e, &style, &mut kids);
             let labelled = e.is_html("option") && e.attr("label").is_some_and(|l| !l.is_empty());
             // A closed <details> shows only its first summary.
             let closed = e.is_html("details") && e.attr("open").is_none();
             let summary = self.doc.children(n).iter().copied().find(|&c| self.doc.is_html(c, "summary"));
             for &c in self.doc.flat_children(n).iter() {
-                if closed && Some(c) != summary {
+                if asks || closed && Some(c) != summary {
                     continue;
                 }
                 match &self.doc.node(c).data {
@@ -779,7 +789,9 @@ impl Builder<'_> {
                     _ => {}
                 }
             }
-            self.pseudo(n, PseudoElement::After, &mut kids, depth + 1);
+            if !asks {
+                self.pseudo(n, PseudoElement::After, &mut kids, depth + 1);
+            }
             if e.is_html("select") {
                 self.pseudo(n, PseudoElement::PickerIcon, &mut kids, depth + 1);
             }
@@ -1710,6 +1722,7 @@ fn replaced(n: NodeId, e: &Element) -> Option<Replaced> {
         "canvas" => {
             let side = |name: &str, d: f32| {
                 let v = e.attr(name).map(str::trim).unwrap_or("");
+                let v = v.strip_prefix('+').unwrap_or(v);
                 let digits = v.find(|c: char| !c.is_ascii_digit()).map_or(v, |i| &v[..i]);
                 digits.parse::<u32>().map_or(d, |v| v as f32)
             };
@@ -1721,6 +1734,30 @@ fn replaced(n: NodeId, e: &Element) -> Option<Replaced> {
         "audio" if e.attr("controls").is_some() => Some(Replaced::Video { key: format!("video:{}", n.0).into(), poster: "".into() }),
         _ => None,
     }
+}
+
+/// What a button that asks for a permission says, in the language of the page
+/// if it is one of a few.
+fn ask_text(e: &Element, s: &ComputedStyle) -> &'static str {
+    let precise = e.attr("accuracymode").is_some_and(|m| m.eq_ignore_ascii_case("precise"));
+    let which = match e.name.as_str() {
+        "camera" => 0,
+        "microphone" => 1,
+        "usermedia" => 2,
+        "geolocation" => 3 + precise as usize,
+        _ => 5,
+    };
+    let all = match &s.text.language {
+        b"de" => ["Kamera verwenden", "Mikrofon verwenden", "Mikrofon und Kamera verwenden", "Standort verwenden", "Genauen Standort verwenden", "Installieren"],
+        b"es" => ["Usar c\u{e1}mara", "Usar micr\u{f3}fono", "Usar micr\u{f3}fono y c\u{e1}mara", "Usar ubicaci\u{f3}n", "Usar ubicaci\u{f3}n precisa", "Instalar"],
+        b"fr" => ["Utiliser l'appareil photo", "Utiliser le micro", "Utiliser le micro et l'appareil photo", "Utiliser la position", "Utiliser la position exacte", "Installer"],
+        b"hu" => ["Kamera haszn\u{e1}lata", "Mikrofon haszn\u{e1}lata", "Mikrofon \u{e9}s kamera haszn\u{e1}lata", "Hely haszn\u{e1}lata", "Pontos hely haszn\u{e1}lata", "Telep\u{ed}t\u{e9}s"],
+        b"it" => ["Usa fotocamera", "Usa microfono", "Usa microfono e fotocamera", "Usa posizione", "Usa posizione esatta", "Installa"],
+        b"nl" => ["Camera gebruiken", "Microfoon gebruiken", "Microfoon en camera gebruiken", "Locatie gebruiken", "Exacte locatie gebruiken", "Installeren"],
+        b"pt" => ["Usar c\u{e2}mera", "Usar microfone", "Usar microfone e c\u{e2}mera", "Usar localiza\u{e7}\u{e3}o", "Usar localiza\u{e7}\u{e3}o exata", "Instalar"],
+        _ => ["Use camera", "Use microphone", "Use microphone and camera", "Use location", "Use precise location", "Install"],
+    };
+    all[which]
 }
 
 /// Where the first letter of a text is, with the punctuation around it, and

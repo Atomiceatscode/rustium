@@ -84,13 +84,24 @@ def pages():
             yield f"/{file}{variant}"
 
 
+def time_for(page):
+    """The milliseconds a page gets: more for those that say they are long."""
+    path = args.wpt / re.split(r"[?#]", page)[0].lstrip("/")
+    for file in (path, path.with_suffix(".js")):
+        if file.exists():
+            text = file.read_text(encoding="utf-8", errors="replace")
+            return args.timeout * (3 if re.search(r"""name=["']?timeout["']? content=["']?long|META: *timeout=long""", text) else 1)
+    return args.timeout
+
+
 def run(page):
     """Returns the page, what the harness reported, and why there is no report."""
     origin = args.https if ".https." in page else args.http
+    timeout = time_for(page)
     command = [args.exe, "--headless", "--enable-logging", "--window-size=800,600",
-               f"--timeout={args.timeout}", "--input-from-console", "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream", "--until-console=WPT:", "--host-resolver-rules=MAP nonexistent.* ^NOTFOUND, MAP *.test 127.0.0.1, MAP *.localhost 127.0.0.1, MAP *not-localhost 127.0.0.1", origin + page]
+               f"--timeout={timeout}", "--input-from-console", "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream", "--until-console=WPT:", "--host-resolver-rules=MAP nonexistent.* ^NOTFOUND, MAP *.test 127.0.0.1, MAP *.localhost 127.0.0.1, MAP *not-localhost 127.0.0.1", origin + page]
     try:
-        done = subprocess.run(command, capture_output=True, timeout=args.timeout / 1000 + 28)
+        done = subprocess.run(command, capture_output=True, timeout=timeout / 1000 + 28)
     except subprocess.TimeoutExpired:
         return page, None, "HANG"
     log = done.stderr.decode("utf-8", "replace")

@@ -869,6 +869,13 @@ fn activate(vm: &mut Vm, n: NodeId, clicked: NodeId, new_tab: bool, links_only: 
             }
             js::settle(vm);
         }
+        _ if rustium_dom::is_asker(e) => {
+            let by_user = core_.frames.reason.user;
+            let e = wrap(vm, n);
+            if let Err(e) = js::hosted(vm, "askerClicked", &[e, Value::Bool(by_user)]) {
+                js::report(vm, e);
+            }
+        }
         "label" => {
             // Not if the click was on something inside that handles it.
             let inside = core_.ancestors(Some(clicked)).into_iter().take_while(|&a| a != n);
@@ -1330,6 +1337,11 @@ fn focus_delegate(core: &Core, root: NodeId) -> Option<NodeId> {
 /// `focus()`.
 pub(crate) fn focus_element(vm: &mut Vm, n: NodeId, scroll: bool) {
     let core_ = core(vm);
+    // Buttons for permissions get it only because of the user.
+    let acts = core_.activation.as_ref().is_some_and(|a| a.until.is_some_and(|t| t > std::time::Instant::now()));
+    if !acts && core_.doc.element(n).is_some_and(rustium_dom::is_asker) {
+        return;
+    }
     let mut target = n;
     // Some shadow trees pass the focus on to what is inside.
     if let Some(s) = core_.doc.element(n).and_then(|e| e.shadow) {
@@ -1370,6 +1382,19 @@ pub(crate) fn focus_element(vm: &mut Vm, n: NodeId, scroll: bool) {
 }
 
 /// Focuses the first element that asked for it, once.
+/// Tells the buttons for permissions that have come to the page about it.
+pub(crate) fn askers_came(vm: &mut Vm) {
+    if core(vm).askers.is_empty() {
+        return;
+    }
+    let list = std::mem::take(&mut core(vm).askers);
+    let list: Vec<Value> = list.into_iter().map(|n| wrap(vm, n)).collect();
+    let list = Value::Obj(vm.new_array(list));
+    if let Err(e) = js::hosted(vm, "askersCame", &[list]) {
+        js::report(vm, e);
+    }
+}
+
 pub(crate) fn autofocus(vm: &mut Vm) {
     let core_ = core(vm);
     if core_.autofocus.is_empty() || core_.pending_sheets > 0 {

@@ -108,6 +108,9 @@ impl Core {
         if self.scripting && e.attr("autofocus").is_some() {
             self.autofocus.push(n);
         }
+        if self.scripting && rustium_dom::is_asker(e) {
+            self.askers.push(n);
+        }
         if self.scripting {
             for a in &e.attrs {
                 if a.ns == Namespace::Null && a.name.starts_with("on") {

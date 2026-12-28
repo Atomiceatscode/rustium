@@ -222,7 +222,7 @@ fn color_text(c: Color) -> String {
 fn parse_color(vm: &mut Vm, s: &Surface, text: &str) -> Option<Color> {
     let mut tokens = tokenize(text);
     let relative = rustium_css::color::is_relative(&tokens);
-    if relative && tokens.iter().any(|t| t.is_ident("currentcolor")) {
+    if tokens.len() > 1 && tokens.iter().any(|t| t.is_ident("currentcolor")) {
         let core = core(vm);
         let now = s.node.and_then(|n| super::css::style_of(core, n, None)).map_or(Color::BLACK, |s| s.text.color);
         let now = tokenize(&cssom::color(now));
@@ -365,6 +365,10 @@ pub(super) fn in_pixels(vm: &mut Vm, b: Rc<Bitmap>, from: Value) -> Rc<Bitmap> {
 fn draw_image(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     let s = surface(vm, this)?;
     let Some((b, clean)) = image_source(vm, arg(args, 0), true)? else { return Ok(Value::Undefined) };
+    let b = {
+        let c = s.context.borrow();
+        b.within((c.canvas.width as f32, c.canvas.height as f32)).unwrap_or(b)
+    };
     // SVG images are drawn at their natural size, whatever their resolution.
     let (w, h) = b.size;
     let (from, to) = match args.len() {
@@ -875,7 +879,18 @@ const CONTEXT: &[M] = &[
     M::Fn("clip", 0, clip),
     M::Fn("isPointInPath", 2, |vm, this, args| is_in_path(vm, this, args, false)),
     M::Fn("isPointInStroke", 2, |vm, this, args| is_in_path(vm, this, args, true)),
-    M::Fn("drawFocusIfNeeded", 1, |vm, this, _| surface(vm, this).map(|_| Value::Undefined)),
+    M::Fn("drawFocusIfNeeded", 1, |vm, this, args| {
+        let s = surface(vm, this)?;
+        let (p, i) = path_args(vm, args, 0)?;
+        let n = as_node(vm, arg(args, i));
+        let core = core(vm);
+        if n.is_none() || n != core.focused || !s.node.is_some_and(|c| core.doc.contains(c, n.unwrap())) {
+            return Ok(Value::Undefined);
+        }
+        s.context.borrow_mut().focus_ring(p.as_ref().map(|p| p.0.borrow()).as_deref());
+        drawn(vm, &s);
+        Ok(Value::Undefined)
+    }),
     M::Fn("fillText", 3, |vm, this, args| draw_text(vm, this, args, false)),
     M::Fn("strokeText", 3, |vm, this, args| draw_text(vm, this, args, true)),
     M::Fn("drawImage", 3, draw_image),
@@ -1046,7 +1061,7 @@ const CONTEXT: &[M] = &[
                 ));
             }
         };
-        let Some((bitmap, clean)) = source.filter(|s| s.0.width > 0 && s.0.height > 0) else { return Ok(Value::Null) };
+        let Some((bitmap, clean)) = source.filter(|s| s.0.width > 0 && s.0.height > 0 && s.0.size.0 > 0.0 && s.0.size.1 > 0.0) else { return Ok(Value::Null) };
         let bitmap = crate::fetcher::with_wide(bitmap);
         let p = Pattern { bitmap, repeat, transform: Cell::new(Matrix::IDENTITY) };
         Ok(Value::Obj(new_object(vm, c::CANVAS_PATTERN, 0, Some(Rc::new(PatternData(Rc::new(p), clean))))))
@@ -1279,7 +1294,14 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             if !matches!(arg(args, 1), Value::Undefined) {
                 let t = text(vm, args, 1)?;
                 if let Some(l) = rustium_css::effects::filters(&tokenize(&t), Default::default()) {
-                    s.context.borrow_mut().state.filters = Rc::new((t, l));
+                    let page = l.iter().any(|f| matches!(f, rustium_css::effects::Filter::Url(_))).then(|| {
+                        let core = core(vm);
+                        core.settle_styles();
+                        Rc::new((core.doc.clone(), core.styles.snapshot()))
+                    });
+                    let mut c = s.context.borrow_mut();
+                    c.state.filters = Rc::new((t, l));
+                    c.state.page = page;
                 }
             }
             let t = s.context.borrow().state.filters.0.clone();

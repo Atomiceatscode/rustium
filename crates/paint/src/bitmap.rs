@@ -93,7 +93,7 @@ pub fn default_size(width: Option<f32>, height: Option<f32>, ratio: Option<f32>)
     }
 }
 
-type Redrawn = Vec<((usize, u32, u32), Rc<Bitmap>)>;
+type Redrawn = Vec<((usize, u32, u32, u32, u32), Rc<Bitmap>)>;
 thread_local! {
     /// Drawings of late, by where their source is and how large they are.
     static REDRAWN: RefCell<Redrawn> = const { RefCell::new(Vec::new()) };
@@ -107,7 +107,7 @@ impl Bitmap {
         if w == 0 || h == 0 || w as u64 * h as u64 > 1 << 24 {
             return None;
         }
-        let key = (Arc::as_ptr(v) as usize, w, h);
+        let key = (Arc::as_ptr(v) as usize, w, h, self.size.0.to_bits(), self.size.1.to_bits());
         REDRAWN.with_borrow_mut(|l| {
             if let Some(i) = l.iter().position(|x| x.0 == key) {
                 let x = l.remove(i);
@@ -123,6 +123,18 @@ impl Bitmap {
             }
             l.last().map(|x| x.1.clone())
         })
+    }
+    /// A drawing with the size that it takes where `space` is offered to it,
+    /// if it does not have one of its own.
+    pub fn within(&self, space: (f32, f32)) -> Option<Rc<Bitmap>> {
+        let size = match self.natural() {
+            (Some(_), Some(_), _) => return None,
+            (None, None, Some(r)) => (space.0.min(space.1 * r), space.1.min(space.0 / r)),
+            (w, h, None) => (w.unwrap_or(space.0), h.unwrap_or(space.1)),
+            _ => return None,
+        };
+        let own = Bitmap { width: 0, height: 0, size, pixels: Vec::new(), vector: self.vector.clone(), turned: 0, exact: None, wide: None };
+        own.drawn_at(size.0.round() as u32, size.1.round() as u32)
     }
     /// Natural width, height and ratio, as far as there are any.
     pub fn natural(&self) -> (Option<f32>, Option<f32>, Option<f32>) {

@@ -222,6 +222,7 @@ pub(super) fn tick_until(vm: &mut Vm, end: Option<Instant>) {
     }
     if time - js(vm).timers.last_frame >= FRAME - 1.0 && !holds {
         crate::interact::autofocus(vm);
+        crate::interact::askers_came(vm);
         core(vm).step_animations(time);
         super::vitals::timed_frame(vm, |vm| frame(vm, time));
         core(vm).show_contexts();

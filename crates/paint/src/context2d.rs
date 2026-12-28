@@ -79,6 +79,8 @@ pub struct State {
     pub baseline: Baseline,
     /// The filters, and how they were written.
     pub filters: Rc<(String, Vec<Filter>)>,
+    /// The page that filters refer to elements of, as it was then.
+    pub page: Option<Rc<(rustium_dom::Document, rustium_css::StyleTree)>>,
 }
 
 /// Scales the alpha of another paint.
@@ -327,6 +329,7 @@ impl Context2d {
             align: Align::Start,
             baseline: Baseline::Alphabetic,
             filters: Rc::default(),
+            page: None,
         };
         let mut c = Context2d { canvas, state, stack: Vec::new(), path: Path2d::default(), clean: true, opaque, space: Space::Srgb, deep: false };
         c.erase();
@@ -485,6 +488,7 @@ impl Context2d {
         let all = self.canvas.bounds();
         // Shadows can fall into view from outside of it.
         let reach = if has_shadow { (s.shadow_blur * 1.5 + s.shadow_offset.0.abs().max(s.shadow_offset.1.abs())).min(4096.0) as i32 + 2 } else { 0 } + crate::effects::reach(filters, 1.0, &Rect::new(0.0, 0.0, 0.0, 0.0));
+        let size = ((all.x1 - all.x0) as f32, (all.y1 - all.y0) as f32);
         let around = Bounds { x0: all.x0 - reach, y0: all.y0 - reach, x1: all.x1 + reach, y1: all.y1 + reach };
         let mut layer = Canvas::layer(&around);
         if self.deep {
@@ -492,7 +496,15 @@ impl Context2d {
         }
         step(&mut layer, paint, &Clip::new(around));
         if !filters.is_empty() {
-            crate::effects::filter(&mut layer, filters, 1.0, Color::BLACK);
+            for f in filters {
+                match (f, &s.page) {
+                    (Filter::Url(u), Some(p)) => {
+                        crate::svg::Outside::filter_apart(&p.0, &p.1, u, &mut layer, size);
+                        layer.touch();
+                    }
+                    _ => crate::effects::filter(&mut layer, std::slice::from_ref(f), 1.0, Color::BLACK),
+                }
+            }
             // Filters know of eight bits only.
             if self.deep {
                 layer.deepen();
@@ -555,6 +567,17 @@ impl Context2d {
             let m = self.state.m;
             self.draw_path(&o, &m, true);
         }
+    }
+    /// Draws a ring along a path for an element with the focus.
+    pub fn focus_ring(&mut self, path: Option<&Path2d>) {
+        let mut ring = self.state.clone();
+        (ring.alpha, ring.operator, ring.shadow_color) = (1.0, Operator::SourceOver, Color::rgba(0, 0, 0, 0));
+        (ring.dash, ring.filters) = (Vec::new(), Rc::default());
+        ring.stroke = Fill::Color(Color::rgb(0x10, 0x10, 0x10));
+        ring.line.width = 2.0;
+        let old = std::mem::replace(&mut self.state, ring);
+        self.stroke(path);
+        self.state = old;
     }
     pub fn clip(&mut self, path: Option<&Path2d>, even_odd: bool) {
         let p = self.placed(path).fill(even_odd);

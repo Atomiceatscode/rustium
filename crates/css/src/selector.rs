@@ -135,6 +135,8 @@ pub enum PseudoElement {
     ScrollbarTrack,
     Checkmark,
     PickerIcon,
+    /// The picture on a button that asks for a permission.
+    PermissionIcon,
     /// The text that the address points at.
     TargetText,
     /// What the page is searched for, and mistakes in it. Nothing is ever
@@ -157,7 +159,7 @@ pub enum PseudoElement {
 
 impl PseudoElement {
     /// Those with a style in a [`crate::StyleTree`].
-    pub const STYLED: [PseudoElement; 17] = [
+    pub const STYLED: [PseudoElement; 18] = [
         PseudoElement::Before,
         PseudoElement::After,
         PseudoElement::Marker,
@@ -169,6 +171,7 @@ impl PseudoElement {
         PseudoElement::FileButton,
         PseudoElement::Checkmark,
         PseudoElement::PickerIcon,
+        PseudoElement::PermissionIcon,
         PseudoElement::ScrollButton(0),
         PseudoElement::ScrollButton(1),
         PseudoElement::ScrollButton(2),
@@ -935,6 +938,7 @@ impl<'a> Parser<'a> {
             "file-selector-button" | "-webkit-file-upload-button" => Some(PseudoElement::FileButton),
             "checkmark" => Some(PseudoElement::Checkmark),
             "picker-icon" => Some(PseudoElement::PickerIcon),
+            "permission-icon" => Some(PseudoElement::PermissionIcon),
             "scroll-marker" => Some(PseudoElement::ScrollMarker),
             "scroll-marker-group" => Some(PseudoElement::ScrollMarkerGroup),
             "column" => Some(PseudoElement::Column),

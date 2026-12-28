@@ -1198,9 +1198,10 @@ fn add(out: &mut ComputedStyle, name: &str, under: &ComputedStyle, over: &Comput
     let now = (under.text.color, over.text.color);
     match name {
         "transform" => {
-            let fits = under.transform.len() == over.transform.len();
             let same_kinds = || {
-                under.transform.iter().zip(over.transform.iter()).map(|p| Some(match p {
+                // The shorter list goes on with functions that do nothing.
+                let get = |l: &[Transform], o: &[Transform], i: usize| l.get(i).cloned().unwrap_or_else(|| neutral(&o[i]));
+                (0..under.transform.len().max(over.transform.len())).map(|i| Some(match (&get(&under.transform, &over.transform, i), &get(&over.transform, &under.transform, i)) {
                     (Transform::Translate(a, b), Transform::Translate(c, d)) => {
                         Transform::Translate(a.blend(c, 1.0, 1.0)?, b.blend(d, 1.0, 1.0)?)
                     }
@@ -1221,7 +1222,7 @@ fn add(out: &mut ComputedStyle, name: &str, under: &ComputedStyle, over: &Comput
                 let some = accumulate && !under.transform.is_empty() && !over.transform.is_empty();
                 some.then(|| Rc::from([Transform::Sum(under.transform.clone(), over.transform.clone())]))
             };
-            out.transform = Some(accumulate && fits).filter(|y| *y).and_then(|_| same_kinds()).or_else(sum).unwrap_or_else(|| {
+            out.transform = accumulate.then(same_kinds).flatten().or_else(sum).unwrap_or_else(|| {
                 under.transform.iter().chain(over.transform.iter()).cloned().collect()
             });
         }

@@ -350,6 +350,15 @@ fn parse_nodes(vm: &mut Vm, context: NodeId, html: &str, scripts_run: bool, shad
     if !scripts_run {
         nodes.iter().for_each(|&n| keep_from_running(core, n));
     }
+    // Those outside of the page can have events as well.
+    if core.scripting && owner == core.doc.page && html.contains("on") && !core.in_page(place) {
+        for n in nodes.iter().flat_map(|&n| core.doc.descendants(n)).collect::<Vec<_>>() {
+            let Some(e) = core.doc.element(n) else { continue };
+            for a in e.attrs.iter().filter(|a| a.ns == Namespace::Null && a.name.starts_with("on")) {
+                core.after.push_back(After::Handler(n, a.name.clone()));
+            }
+        }
+    }
     nodes
 }
 /// The same, in a fragment.

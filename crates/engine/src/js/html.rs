@@ -1422,7 +1422,7 @@ pub(crate) fn shown_text(core: &Core, n: NodeId, cut: Option<&Cut>) -> String {
         if core.skips(n) {
             return;
         }
-        if cut.is_none() && ["textarea", "img", "input", "canvas"].iter().any(|k| core.doc.is_html(n, k)) {
+        if cut.is_none() && (["textarea", "img", "input", "canvas"].iter().any(|k| core.doc.is_html(n, k)) || core.doc.element(n).is_some_and(rustium_dom::is_asker)) {
             return;
         }
         // Each option has a line.
@@ -1671,6 +1671,7 @@ pub(crate) fn is_focusable(core: &Core, n: NodeId) -> bool {
         "button" if core.doc.parent(n).is_some_and(|s| core.doc.is_html(s, "select") && core.doc.picker_button(s) == Some(n)) => false,
         "button" | "select" | "textarea" => !rustium_css::selector::is_disabled(&core.doc, n),
         "iframe" => true,
+        _ if rustium_dom::is_asker(e) => true,
         "audio" | "video" => e.attr("controls").is_some(),
         "object" | "embed" => e.state.framed,
         "summary" => is_summary(core, n),
@@ -2239,6 +2240,12 @@ pub(super) const DEFS: &[Def] = &[
         let n = html(vm, this, &["map"])?;
         Ok(same(vm, n, 26, |vm| new_collection(vm, c::HTML_COLLECTION, Items::Where(n, |core, n| is(core, n, "area")))))
     })]),
+    def(c::HTML_GEOLOCATION, &[
+        M::Attr("accuracymode", "accuracymode", Keyword(&["precise", "approximate"], "approximate", "approximate")),
+        M::Attr("autolocate", "autolocate", Flag),
+        M::Attr("watch", "watch", Flag),
+    ]),
+    def(c::HTML_INSTALL, &[M::Attr("manifest", "manifest", Url), M::Attr("manifestId", "manifestid", Url)]),
     def(c::HTML_DATA_LIST, &[M::Get("options", |vm, this, _| {
         let n = html(vm, this, &["datalist"])?;
         Ok(same(vm, n, 21, |vm| new_collection(vm, c::HTML_COLLECTION, Items::Where(n, |core, n| is(core, n, "option")))))

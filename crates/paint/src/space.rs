@@ -298,6 +298,11 @@ fn scale([x, y, z]: [f32; 3]) -> Space {
     Space([x, 0.0, 0.0, 0.0, 0.0, y, 0.0, 0.0, 0.0, 0.0, z, 0.0, 0.0, 0.0, 0.0, 1.0])
 }
 
+/// The tangent of an angle in degrees.
+fn slope(degrees: f32) -> f32 {
+    (degrees as f64).to_radians().tan() as f32
+}
+
 pub fn transform_list(l: &[Transform], w: f32, h: f32) -> Space {
     l.iter().fold(Space::IDENTITY, |m, t| {
         m.then(match t {
@@ -310,9 +315,9 @@ pub fn transform_list(l: &[Transform], w: f32, h: f32) -> Space {
             Transform::Rotate3(v) => Space::rotate(*v),
             Transform::Matrix3(v) => Space(*v),
             Transform::Perspective(d) => d.map_or(Space::IDENTITY, Space::perspective),
-            Transform::SkewX(x) => Matrix([1.0, 0.0, x.to_radians().tan(), 1.0, 0.0, 0.0]).into(),
-            Transform::SkewY(y) => Matrix([1.0, y.to_radians().tan(), 0.0, 1.0, 0.0, 0.0]).into(),
-            Transform::Skew(x, y) => Matrix([1.0, y.to_radians().tan(), x.to_radians().tan(), 1.0, 0.0, 0.0]).into(),
+            Transform::SkewX(x) => Matrix([1.0, 0.0, slope(*x), 1.0, 0.0, 0.0]).into(),
+            Transform::SkewY(y) => Matrix([1.0, slope(*y), 0.0, 1.0, 0.0, 0.0]).into(),
+            Transform::Skew(x, y) => Matrix([1.0, slope(*y), slope(*x), 1.0, 0.0, 0.0]).into(),
             Transform::Sum(a, b) => {
                 let (a, b) = (transform_list(a, w, h), transform_list(b, w, h));
                 if a.is_flat() && b.is_flat() {
