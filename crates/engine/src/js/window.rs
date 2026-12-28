@@ -138,7 +138,22 @@ pub(crate) fn is_busy(core: &Core, within: f64) -> bool {
 pub(crate) fn enter(vm: &mut Vm) {
     js(vm).timers.entered = Instant::now();
 }
+/// With `RUSTIUM_SAMPLE` set to a number of milliseconds, scripts that run for
+/// long show that often where they are.
+fn sample(vm: &mut Vm) {
+    thread_local! {
+        static EVERY: Option<Duration> = std::env::var("RUSTIUM_SAMPLE").ok().and_then(|v| v.parse().ok()).map(Duration::from_millis);
+        static LAST: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
+    }
+    let Some(every) = EVERY.with(|e| *e) else { return };
+    if LAST.get().elapsed() >= every && core_ref(vm).js.timers.entered.elapsed() > every * 4 {
+        LAST.set(Instant::now());
+        let at = vm.trace("sample".into());
+        eprintln!("{}", vm.format_trace(&at));
+    }
+}
 fn patience(vm: &mut Vm) -> bool {
+    sample(vm);
     let on = match &core_ref(vm).worker {
         // Nobody waits for a worker.
         Some(w) => !w.is_killed(),
@@ -1891,6 +1906,7 @@ pub(super) fn install(vm: &mut Vm) {
     vm.heap[global].kind = Kind::Platform(HostObject { class: c::WINDOW, id: vm.realm as u64, data: None });
     vm.force_proto(global, Some(proto));
     vm.hooks.tick = Some(patience);
+    vm.sampling = std::env::var_os("RUSTIUM_SAMPLE").is_some();
     const GLOBALS: &[M] = &[
         M::Fn("setTimeout", 1, |vm, _, args| add_timer(vm, args, false)),
         M::Fn("setInterval", 1, |vm, _, args| add_timer(vm, args, true)),

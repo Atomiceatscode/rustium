@@ -324,6 +324,8 @@ pub struct Vm {
     /// Belongs to the embedder.
     pub host: Option<Box<dyn std::any::Any>>,
     pub(crate) ticks: u32,
+    /// Every call counts as a tick, for a look at where scripts are.
+    pub sampling: bool,
     /// Where compiled functions are.
     pub(crate) machine_code: crate::jit::Pool,
     /// Native recursion must not go below this address.
@@ -399,6 +401,7 @@ impl Vm {
             wasm: Default::default(),
             host: None,
             ticks: TICKS,
+            sampling: false,
             machine_code: Default::default(),
             stack_limit: 0,
             empty_func: func,
@@ -514,6 +517,16 @@ impl Vm {
             _ => return None,
         };
         (r != self.realm).then_some(r)
+    }
+    /// Whether a native function runs in the realm of its caller.
+    #[inline]
+    pub(crate) fn is_local(&self, id: ObjId, native: &NativeFn, this: Value) -> bool {
+        self.parked.is_empty()
+            || native.realm == self.realm
+                && match this {
+                    Value::Obj(o) if matches!(self.heap.objs[o.i()].kind, Kind::Host(_) | Kind::Platform(_)) => self.other_realm(id, this).is_none(),
+                    _ => true,
+                }
     }
     /// The realm of the script that is running, whatever it has called.
     pub fn calling_realm(&self) -> Option<u32> {
@@ -1174,6 +1187,9 @@ impl Vm {
 
     fn call_closure(&mut self, f: ObjId, this: Value, args: &[Value], new_target: Value) -> Res {
         self.check_stack()?;
+        if self.sampling {
+            self.hooks.tick.is_some_and(|f| f(self));
+        }
         let at = self.top;
         if at + args.len() + 1024 > STACK {
             return Err(self.stack_overflow());

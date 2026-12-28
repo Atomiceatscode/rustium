@@ -48,7 +48,7 @@ impl Item {
             Align::LastBaseline => true,
             _ => return None,
         };
-        (ax.row && !self.auto[TOP] && !self.auto[BOTTOM]).then_some(last)
+        ax.cross.iter().all(|&k| !self.auto[k]).then_some(last)
     }
     fn margin(&self, sides: [usize; 2]) -> f32 {
         self.e.margin[sides[0]] + self.e.margin[sides[1]]
@@ -346,8 +346,8 @@ impl Layouter<'_> {
                     }
                 } else {
                     it.cross = self.cross_width(it, cw, ch, Some(it.main), wrap);
-                    // The items of a column share their left edge.
-                    it.ascent = if ax.cross[0] == RIGHT { it.cross + it.margin(ax.cross) } else { 0.0 };
+                    // The items of a column share the edge where their lines begin.
+                    it.ascent = it.e.margin[ax.cross[0]];
                 }
                 let outer = it.cross + it.margin(ax.cross);
                 if let Some(last) = it.baseline(ax) {
@@ -497,7 +497,7 @@ impl Layouter<'_> {
             // Sums of fractions of pixels leave traces.
             let clean = |v: f32| (v * 1024.0).round() / 1024.0;
             (f.x, f.y) = if row { (clean(main), clean(cross)) } else { (clean(cross), clean(main)) };
-            let shares = |b: Option<bool>| b.is_some_and(|b| it.baseline(ax) == Some(b)) as u8;
+            let shares = |b: Option<bool>| b.is_some_and(|b| row && it.baseline(ax) == Some(b)) as u8;
             if ends[0].contains(&i) || !row && i == 0 {
                 let rank = shares(Some(false));
                 if baseline.is_none_or(|b: (u8, f32)| rank > b.0 || back && rank == b.0) {

@@ -1,0 +1,4 @@
+# Any 64-bit PC since about 2009 has these instructions: SSE 4.2 and `popcnt`.
+# They make rounding, among other things, one instruction rather than a call.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-cpu=x86-64-v2"]

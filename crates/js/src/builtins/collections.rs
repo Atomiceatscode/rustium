@@ -10,7 +10,27 @@ impl Vm {
     pub fn hash_key(&mut self, v: Value) -> HashKey {
         match v {
             Value::Num(n) => HashKey::Num(if n.is_nan() { f64::NAN } else { n + 0.0 }.to_bits()),
-            Value::Str(s) => HashKey::Str(self.heap.str(s)),
+            Value::Str(s) => {
+                let mut all = [0u8; 16];
+                if let Some(b) = self.heap.narrow(s) {
+                    if b.len() < 16 {
+                        all[..b.len()].copy_from_slice(b);
+                        all[15] = b.len() as u8;
+                        return small(all);
+                    }
+                    return HashKey::Str(self.heap.str(s));
+                }
+                let t = self.heap.str(s);
+                // Few units may be spelled in other ways.
+                if t.len() < 16 && t.units().all(|u| u < 256) {
+                    for (i, u) in t.units().enumerate() {
+                        all[i] = u as u8;
+                    }
+                    all[15] = t.len() as u8;
+                    return small(all);
+                }
+                HashKey::Str(t)
+            }
             Value::Big(b) => HashKey::Big(self.heap.big(b)),
             Value::Undefined | Value::Empty => HashKey::Other(0, 0),
             Value::Null => HashKey::Other(0, 1),
@@ -26,6 +46,11 @@ impl Vm {
             _ => None,
         }
     }
+}
+
+fn small(b: [u8; 16]) -> HashKey {
+    let half = |i: usize| u64::from_le_bytes(std::array::from_fn(|k| b[i + k]));
+    HashKey::Small([half(0), half(8)])
 }
 
 pub fn install(vm: &mut Vm) {

@@ -248,6 +248,30 @@ pub fn from_str(s: &Str) -> f64 {
     if b.len() <= 9 && b.iter().all(u8::is_ascii_digit) {
         return b.iter().fold(0u32, |n, c| n * 10 + (c - b'0') as u32) as f64;
     }
+    // Few digits with a point: both parts are exact, so one division is.
+    if b.len() <= 16 {
+        let (mut n, mut after, mut digits) = (0u64, None, 0);
+        for &c in b.iter() {
+            match c {
+                b'0'..=b'9' => {
+                    n = n * 10 + (c - b'0') as u64;
+                    digits += 1;
+                }
+                b'.' if after.is_none() => after = Some(digits),
+                _ => {
+                    digits = 0;
+                    break;
+                }
+            }
+        }
+        if digits > 0 && n < 1 << 53 {
+            const TENS: [f64; 16] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15];
+            let places = after.map_or(0, |a| digits - a);
+            if places < 16 {
+                return n as f64 / TENS[places];
+            }
+        }
+    }
     if b[0] == b'0' && b.len() > 2 {
         let radix = match b[1] | 0x20 {
             b'x' => 16,

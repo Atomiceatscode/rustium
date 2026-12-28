@@ -838,7 +838,7 @@ impl Vm {
                                 tri!(self.enter(id, at, n as usize, d, Value::Undefined, false));
                                 continue 'frame;
                             }
-                            Kind::Native(native) if self.parked.is_empty() => {
+                            Kind::Native(native) if self.is_local(id, native, r!(f + 1)) => {
                                 if native.guard != 0 && !self.is_for(native.guard, r!(f + 1)) {
                                     break 'run self.type_error("Illegal invocation");
                                 }

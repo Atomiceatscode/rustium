@@ -439,6 +439,8 @@ pub struct Closure {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum HashKey {
     Num(u64),
+    /// A string of up to 15 narrow units, with its length at the end.
+    Small([u64; 2]),
     Str(Str),
     Big(Rc<BigInt>),
     Other(u8, u32),

@@ -146,7 +146,7 @@ flowchart LR
 | Crate | Lines | What it does |
 | --- | ---: | --- |
 | [`engine`](crates/engine) | 91,200 | Pages: loading, scripts, Web APIs, events, forms, animations, workers |
-| [`js`](crates/js) | 48,500 | Lexer, parser, bytecode, interpreter, machine code compiler, garbage collector, standard library, WebAssembly |
+| [`js`](crates/js) | 48,600 | Lexer, parser, bytecode, interpreter, machine code compiler, garbage collector, standard library, WebAssembly |
 | [`css`](crates/css) | 30,000 | Parsing, selectors, the cascade, computed values, interpolation, typed objects |
 | [`layout`](crates/layout) | 19,400 | Boxes, formatting contexts, line breaking, fonts |
 | [`paint`](crates/paint) | 13,800 | Rasterizer, compositing, canvas 2D, SVG |

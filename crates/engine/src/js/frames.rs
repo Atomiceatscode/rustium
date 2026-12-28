@@ -2403,7 +2403,10 @@ fn remeasure(vm: &mut Vm) {
     for (n, was) in held {
         let Some(&ctx) = frames(vm).of_element.get(&n) else { continue };
         let realm = realm_of_context(vm, ctx);
-        let Some(now) = core_of(vm, realm).and_then(|c| super::holders::drawn_size(c)) else { continue };
+        if core_of(vm, realm).is_none() {
+            continue;
+        }
+        let Some(now) = within(vm, realm, |vm| super::holders::drawn_size(core(vm))) else { continue };
         if now != was {
             let core = core(vm);
             core.framed.insert(n, now);

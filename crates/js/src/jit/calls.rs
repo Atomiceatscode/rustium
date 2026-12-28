@@ -123,7 +123,7 @@ pub extern "win64" fn call(e: &mut Entry, pc: u32) -> usize {
                     Ok(()) => e.arrive(vm),
                     Err(x) => e.fail(x),
                 },
-                Kind::Native(native) if vm.parked.is_empty() && n >= native.required as usize && (native.guard == 0 || vm.is_for(native.guard, vm.stack[at - 1])) => {
+                Kind::Native(native) if vm.is_local(id, native, vm.stack[at - 1]) && n >= native.required as usize && (native.guard == 0 || vm.is_for(native.guard, vm.stack[at - 1])) => {
                     let native = native.f;
                     (vm.callee, vm.new_target) = (id, Value::Undefined);
                     // SAFETY: as in the interpreter, nothing writes to these

@@ -262,35 +262,46 @@ pub fn collate(a: &Str, b: &Str) -> Ordering {
 fn compare(a: &Str, b: &Str, numeric: bool, ignore_punctuation: bool) -> (Ordering, Ordering, Ordering) {
     use Ordering::Equal;
     if let (Str::Narrow(x), Str::Narrow(y), false, false) = (a, b, numeric, ignore_punctuation) {
-        if x.is_ascii() && y.is_ascii() {
-            let (mut i, mut j) = (0, 0);
-            let mut case = Equal;
-            loop {
-                while i < x.len() && WEIGHTS[x[i] as usize] == 0 {
-                    i += 1;
-                }
-                while j < y.len() && WEIGHTS[y[j] as usize] == 0 {
-                    j += 1;
-                }
-                if i == x.len() || j == y.len() {
-                    let o = (i < x.len()).cmp(&(j < y.len()));
-                    return (o, o, case);
-                }
-                let o = WEIGHTS[x[i] as usize].cmp(&WEIGHTS[y[j] as usize]);
-                if o != Equal {
-                    return (o, o, o);
-                }
-                // Lower case goes first.
-                case = case.then(y[j].cmp(&x[i]));
-                i += 1;
-                j += 1;
-            }
+        if let Some(o) = compare_ascii(x, y) {
+            return o;
         }
     }
     let (x, y) = (weights(a, numeric, ignore_punctuation), weights(b, numeric, ignore_punctuation));
     let primary = x.0.cmp(&y.0);
     let accents = primary.then(x.1.cmp(&y.1));
     (primary, accents, accents.then(x.2.cmp(&y.2)))
+}
+
+/// The same for plain ASCII; nothing if one of them is not.
+pub(super) fn compare_ascii(x: &[u8], y: &[u8]) -> Option<(Ordering, Ordering, Ordering)> {
+    use Ordering::Equal;
+    // What both begin with makes no difference.
+    let same = x.iter().zip(y).take_while(|(a, b)| a == b).count();
+    if !x.is_ascii() || !y.is_ascii() {
+        return None;
+    }
+    let (mut i, mut j) = (same, same);
+    let mut case = Equal;
+    loop {
+        while i < x.len() && WEIGHTS[x[i] as usize] == 0 {
+            i += 1;
+        }
+        while j < y.len() && WEIGHTS[y[j] as usize] == 0 {
+            j += 1;
+        }
+        if i == x.len() || j == y.len() {
+            let o = (i < x.len()).cmp(&(j < y.len()));
+            return Some((o, o, o.then(case)));
+        }
+        let o = WEIGHTS[x[i] as usize].cmp(&WEIGHTS[y[j] as usize]);
+        if o != Equal {
+            return Some((o, o, o));
+        }
+        // Lower case goes first.
+        case = case.then(y[j].cmp(&x[i]));
+        i += 1;
+        j += 1;
+    }
 }
 
 type Weights = (Vec<u32>, Vec<u32>, Vec<u8>);

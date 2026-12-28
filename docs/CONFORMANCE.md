@@ -19,10 +19,10 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | JavaScript: built-ins | `test262 built-ins/` | 23,980 | 24,245 | 98.9% |
 | JavaScript: Intl | `test262 intl402/` | 3,156 | 3,436 | 91.8% |
 | DOM | `dom` | 65,157 | 65,781 | 99.0% |
-| HTML elements in the DOM | `html/dom` | 69,509 | 69,872 | 99.4% |
+| HTML elements in the DOM | `html/dom` | 69,511 | 69,872 | 99.4% |
 | HTML semantics and forms | `html/semantics` | 19,428 | 20,332 | 95.5% |
 | HTML syntax | `html/syntax` | 8,780 | 8,871 | 98.9% |
-| HTML web application APIs | `html/webappapis` | 2,680 | 3,067 | 87.3% |
+| HTML web application APIs | `html/webappapis` | 2,704 | 3,091 | 87.4% |
 | Navigation and windows | `html/browsers` | 2,831 | 3,125 | 90.5% |
 | Canvas 2D | `html/canvas` | 5,262 | 5,933 | 88.6% |
 | Web workers | `workers` | 1,136 | 1,227 | 92.5% |
@@ -38,7 +38,7 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | CSS animations | `css/css-animations` | 1,203 | 1,226 | 98.1% |
 | CSS transitions | `css/css-transitions` | 3,124 | 3,335 | 93.6% |
 | CSS easing | `css/css-easing` | 142 | 167 | 85.0% |
-| SVG | `svg` | 15,550 | 15,967 | 97.3% |
+| SVG | `svg` | 15,563 | 15,967 | 97.4% |
 | Custom elements | `custom-elements` | 4,851 | 4,984 | 97.3% |
 | Shadow DOM | `shadow-dom` | 8,947 | 9,015 | 99.2% |
 | UI events | `uievents` | 336 | 453 | 74.1% |
@@ -50,7 +50,7 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | Compression | `compression` | 338 | 338 | 100% |
 | CSS color | `css/css-color` | 12,598 | 12,802 | 98.4% |
 | CSS grid | `css/css-grid` | 14,153 | 15,461 | 91.5% |
-| CSS flexbox | `css/css-flexbox` | 4,626 | 4,818 | 96.0% |
+| CSS flexbox | `css/css-flexbox` | 4,637 | 4,818 | 96.2% |
 | CSS sizing | `css/css-sizing` | 6,125 | 6,479 | 94.5% |
 | CSS values | `css/css-values` | 9,573 | 9,783 | 97.8% |
 | CSS transforms | `css/css-transforms` | 5,308 | 5,424 | 97.8% |

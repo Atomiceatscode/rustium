@@ -57,8 +57,8 @@
 <path d="M232 430h485.3a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-485.3z" fill="#d9480f"/>
 <text x="729.3" y="441" font-size="12.5" fill="#1f2328">97.8%</text>
 <text x="220" y="467" font-size="13" text-anchor="end" fill="#1f2328">SVG</text>
-<path d="M232 456h482.9a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-482.9z" fill="#d9480f"/>
-<text x="726.9" y="467" font-size="12.5" fill="#1f2328">97.3%</text>
+<path d="M232 456h483.3a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-483.3z" fill="#d9480f"/>
+<text x="727.3" y="467" font-size="12.5" fill="#1f2328">97.4%</text>
 <text x="220" y="493" font-size="13" text-anchor="end" fill="#1f2328">Custom elements</text>
 <path d="M232 482h482.7a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-482.7z" fill="#d9480f"/>
 <text x="726.7" y="493" font-size="12.5" fill="#1f2328">97.3%</text>
@@ -69,8 +69,8 @@
 <path d="M232 534h477.2a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-477.2z" fill="#d9480f"/>
 <text x="721.2" y="545" font-size="12.5" fill="#1f2328">96.2%</text>
 <text x="220" y="571" font-size="13" text-anchor="end" fill="#1f2328">CSS flexbox</text>
-<path d="M232 560h476.1a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-476.1z" fill="#d9480f"/>
-<text x="720.1" y="571" font-size="12.5" fill="#1f2328">96.0%</text>
+<path d="M232 560h477.2a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-477.2z" fill="#d9480f"/>
+<text x="721.2" y="571" font-size="12.5" fill="#1f2328">96.2%</text>
 <text x="220" y="597" font-size="13" text-anchor="end" fill="#1f2328">HTML semantics and forms</text>
 <path d="M232 586h473.8a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-473.8z" fill="#d9480f"/>
 <text x="717.8" y="597" font-size="12.5" fill="#1f2328">95.5%</text>

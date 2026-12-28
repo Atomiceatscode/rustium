@@ -61,6 +61,13 @@ pub fn install(vm: &mut Vm) {
         }),
         ("lastIndexOf", 1, last_index_of),
         ("localeCompare", 1, |vm, this, args| {
+            if let (Value::Str(s), [Value::Str(t)]) = (this, args) {
+                if let (Some(x), Some(y)) = (vm.heap.narrow(s), vm.heap.narrow(*t)) {
+                    if let Some(o) = super::intl::compare_ascii(x, y) {
+                        return Ok(Value::Num(o.2 as i8 as f64));
+                    }
+                }
+            }
             let s = this_str(vm, this, "localeCompare")?;
             let t = vm.to_str(arg(args, 0))?;
             Ok(Value::Num(match super::intl::locale_compare(vm, &s, &t, arg(args, 1), arg(args, 2))? {
@@ -162,7 +169,10 @@ pub fn install(vm: &mut Vm) {
     vm.tag(i, "String Iterator");
 }
 
-fn string(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+pub(crate) fn string(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
+    if let (Value::Undefined, [v @ Value::Str(_)]) = (vm.new_target, args) {
+        return Ok(*v);
+    }
     let s = match args.first() {
         None => vm.atom_value(a::EMPTY),
         Some(&Value::Sym(s)) if vm.new_target.is_undefined() => {
