@@ -3047,6 +3047,7 @@ dependencies = [
  "chrono-tz",
  "iana-time-zone",
  "regex-syntax",
+ "smallvec",
  "unicode-ident",
  "unicode-normalization",
  "unicode-segmentation",

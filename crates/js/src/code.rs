@@ -74,6 +74,10 @@ pub enum Op {
     Add { d: Reg, a: Reg, b: Reg },
     /// The same where it is not of numbers. Only machine code is made of this.
     AddAny { d: Reg, a: Reg, b: Reg },
+    /// The same for other operators and comparisons.
+    BinAny { d: Reg },
+    /// The same for jumps that compare.
+    JumpAny { to: u32 },
     Sub { d: Reg, a: Reg, b: Reg },
     Mul { d: Reg, a: Reg, b: Reg },
     Div { d: Reg, a: Reg, b: Reg },

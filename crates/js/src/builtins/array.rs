@@ -255,7 +255,7 @@ fn from(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
         if f.is_undefined() {
             Ok(v)
         } else {
-            vm.call(f, t, &[v, Value::Num(i)])
+            vm.call_with(f, t, [v, Value::Num(i)])
         }
     };
     if let Some(method) = vm.get_method(items, PropKey::Sym(SYM_ITERATOR))? {
@@ -431,7 +431,7 @@ fn each(vm: &mut Vm, this: Value, args: &[Value], kind: Each) -> Res {
     while i < n {
         let mark = vm.mark();
         if let Some(v) = vm.element(o, i)? {
-            let r = vm.call(f, t, &[v, Value::Num(i), Value::Obj(o)])?;
+            let r = vm.call_with(f, t, [v, Value::Num(i), Value::Obj(o)])?;
             match (kind, out) {
                 (Each::Map, Some(a)) => vm.create_index(a, i, r)?,
                 (Each::Filter, Some(a)) if vm.truthy(r) => {
@@ -462,7 +462,7 @@ fn find(vm: &mut Vm, this: Value, args: &[Value], index: bool, last: bool) -> Re
         let i = if last { n - 1.0 - k } else { k };
         let mark = vm.mark();
         let v = vm.at_index(o, i)?;
-        let r = vm.call(f, arg(args, 1), &[v, Value::Num(i), Value::Obj(o)])?;
+        let r = vm.call_with(f, arg(args, 1), [v, Value::Num(i), Value::Obj(o)])?;
         if vm.truthy(r) {
             return Ok(if index { Value::Num(i) } else { v });
         }
@@ -483,7 +483,7 @@ fn reduce(vm: &mut Vm, this: Value, args: &[Value], right: bool) -> Res {
         let mark = vm.mark();
         if let Some(v) = vm.element(o, i)? {
             let r = match acc {
-                Some(x) => vm.call(f, Value::Undefined, &[x, v, Value::Num(i), Value::Obj(o)])?,
+                Some(x) => vm.call_with(f, Value::Undefined, [x, v, Value::Num(i), Value::Obj(o)])?,
                 None => v,
             };
             acc = Some(r);
@@ -891,7 +891,7 @@ fn flatten(vm: &mut Vm, out: ObjId, from: ObjId, n: f64, to: &mut f64, depth: f6
     while i < n {
         if let Some(mut v) = vm.element(from, i)? {
             if let Some((f, t)) = f {
-                v = vm.call(f, t, &[v, Value::Num(i), Value::Obj(from)])?;
+                v = vm.call_with(f, t, [v, Value::Num(i), Value::Obj(from)])?;
             }
             if depth > 0.0 && vm.is_array(v)? {
                 if let Value::Obj(x) = v {
@@ -1082,7 +1082,7 @@ impl Vm {
         } else {
             self.merge_sort(&mut v, &mut |vm, x, y| {
                 let mark = vm.mark();
-                let r = vm.call(f, Value::Undefined, &[x, y])?;
+                let r = vm.call_with(f, Value::Undefined, [x, y])?;
                 let n = vm.to_number(r)?;
                 vm.release(mark);
                 Ok(if n > 0.0 {

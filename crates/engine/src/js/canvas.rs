@@ -1164,7 +1164,11 @@ fn crop(b: &Bitmap, [x, y, w, h]: [i32; 4]) -> Bitmap {
 }
 
 /// A pixel without the alpha that its colours are multiplied by.
+#[inline]
 pub(crate) fn straight(p: &[u8; 4]) -> [u8; 4] {
+    if p[3] == 255 {
+        return *p;
+    }
     let a = p[3] as u32;
     let f = |v: u8| if a == 0 { 0 } else { ((v as u32 * 255 + a / 2) / a).min(255) as u8 };
     [f(p[0]), f(p[1]), f(p[2]), p[3]]

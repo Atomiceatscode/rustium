@@ -11,6 +11,7 @@ use crate::heap::*;
 use crate::interp::{GETTER, OWN};
 use crate::vm::*;
 use std::cell::Cell;
+use std::cmp::Ordering;
 
 /// Leaves, with `Entry::next` for the interpreter.
 const EXIT: usize = 0;
@@ -172,6 +173,20 @@ pub fn has_step(op: &Op) -> bool {
     matches!(
         op,
         AddAny { .. }
+            | BinAny { .. }
+            | JumpAny { .. }
+            | Plus { .. }
+            | SetName { .. }
+            | LinkArguments { .. }
+            | ForIn { .. }
+            | ToKey { .. }
+            | GetImport { .. }
+            | AddField { .. }
+            | SetProto { .. }
+            | DefineMethod { .. }
+            | DynFind { .. }
+            | GetDyn { .. }
+            | NewTarget { .. }
             | GetProp { .. }
             | SetProp { .. }
             | GetElem { .. }
@@ -257,6 +272,102 @@ fn one(vm: &mut Vm, code: &Code, base: usize, pc: usize) -> Result<After, Value>
     let env = vm.frames.last().map_or(NO_ENV, |f| f.env);
     let (d, v) = match code.ops[pc] {
         Op::Add { d, a, b } => (d, vm.add(r(vm, a), r(vm, b))?),
+        Op::Sub { d, a, b }
+        | Op::Mul { d, a, b }
+        | Op::Div { d, a, b }
+        | Op::Mod { d, a, b }
+        | Op::Shl { d, a, b }
+        | Op::Shr { d, a, b }
+        | Op::UShr { d, a, b }
+        | Op::And { d, a, b }
+        | Op::Or { d, a, b }
+        | Op::Xor { d, a, b } => (d, vm.arithmetic(code.ops[pc], r(vm, a), r(vm, b))?),
+        Op::Lt { d, a, b } => (d, Value::Bool(vm.compare(r(vm, a), r(vm, b))?.is_some_and(Ordering::is_lt))),
+        Op::Gt { d, a, b } => (d, Value::Bool(vm.compare(r(vm, a), r(vm, b))?.is_some_and(Ordering::is_gt))),
+        Op::Le { d, a, b } => (d, Value::Bool(vm.compare(r(vm, a), r(vm, b))?.is_some_and(Ordering::is_le))),
+        Op::Ge { d, a, b } => (d, Value::Bool(vm.compare(r(vm, a), r(vm, b))?.is_some_and(Ordering::is_ge))),
+        Op::JLt { a, b, .. }
+        | Op::JNotLt { a, b, .. }
+        | Op::JLe { a, b, .. }
+        | Op::JNotLe { a, b, .. }
+        | Op::JGt { a, b, .. }
+        | Op::JNotGt { a, b, .. }
+        | Op::JGe { a, b, .. }
+        | Op::JNotGe { a, b, .. } => {
+            let how = vm.compare(r(vm, a), r(vm, b))?;
+            let jumps = match code.ops[pc] {
+                Op::JLt { .. } => how.is_some_and(Ordering::is_lt),
+                Op::JNotLt { .. } => !how.is_some_and(Ordering::is_lt),
+                Op::JLe { .. } => how.is_some_and(Ordering::is_le),
+                Op::JNotLe { .. } => !how.is_some_and(Ordering::is_le),
+                Op::JGt { .. } => how.is_some_and(Ordering::is_gt),
+                Op::JNotGt { .. } => !how.is_some_and(Ordering::is_gt),
+                Op::JGe { .. } => how.is_some_and(Ordering::is_ge),
+                _ => !how.is_some_and(Ordering::is_ge),
+            };
+            return Ok(if jumps { After::Jump } else { After::Next });
+        }
+        Op::Plus { d, s } => (d, Value::Num(vm.to_number(r(vm, s))?)),
+        Op::SetName { f, k, prefix } => {
+            vm.set_function_name(r(vm, f), r(vm, k), prefix)?;
+            return Ok(After::Next);
+        }
+        Op::LinkArguments { s } => {
+            vm.link_arguments(r(vm, s), env);
+            return Ok(After::Next);
+        }
+        Op::ForIn { d, s } => (d, vm.for_in(r(vm, s))?),
+        Op::ToKey { d, s } => match r(vm, s) {
+            v @ (Value::Str(_) | Value::Num(_) | Value::Sym(_)) => (d, v),
+            v => {
+                let k = vm.to_key(v)?;
+                (d, vm.key_value(k))
+            }
+        },
+        Op::GetImport { d, depth, i, .. } => {
+            let e = vm.outer_env(env, depth);
+            let mut v = vm.heap.envs[e.i()].vars[i as usize];
+            if let Value::Obj(o) = v {
+                if let Kind::Import { env, slot } = vm.heap[o].kind {
+                    v = vm.heap.envs[env.i()].vars[slot as usize];
+                }
+            }
+            if v.is_empty() {
+                return Ok(After::Leave);
+            }
+            (d, v)
+        }
+        Op::AddField { o, k, s } => {
+            let key = vm.to_key(r(vm, k))?;
+            let key = if let Value::Sym(_) = r(vm, k) { r(vm, k) } else { vm.key_value(key) };
+            let init = if s == NO_REG { None } else { r(vm, s).as_obj() };
+            vm.add_field(r(vm, o), Field { key, init, kind: 3 });
+            return Ok(After::Next);
+        }
+        Op::SetProto { o, s } => {
+            if let (Value::Obj(o), p @ (Value::Obj(_) | Value::Null)) = (r(vm, o), r(vm, s)) {
+                vm.set_proto(o, p.as_obj())?;
+            }
+            return Ok(After::Next);
+        }
+        Op::DefineMethod { o, k, s, kind } => {
+            let key = vm.to_key(r(vm, k))?;
+            let Value::Obj(o) = r(vm, o) else { return Ok(After::Next) };
+            vm.define_method(o, key, r(vm, s), kind)?;
+            return Ok(After::Next);
+        }
+        Op::DynFind { d, depth, name } => {
+            let e = vm.outer_env(env, depth);
+            (d, vm.dynamic_find(vm.heap.envs[e.i()].vars[0], name)?)
+        }
+        Op::GetDyn { d, o, name } => {
+            let Value::Obj(o) = r(vm, o) else { return Ok(After::Leave) };
+            if !vm.has_property(o, name.into())? {
+                return Ok(After::Leave);
+            }
+            (d, vm.get(o, name)?)
+        }
+        Op::NewTarget { d } => (d, vm.frames.last().map_or(Value::Undefined, |f| f.new_target)),
         Op::GetProp { d, o, name, .. } if name == a::LENGTH && matches!(r(vm, o), Value::Str(_)) => {
             let Value::Str(s) = r(vm, o) else { return Ok(After::Leave) };
             (d, Value::Num(vm.heap.str_len(s) as f64))

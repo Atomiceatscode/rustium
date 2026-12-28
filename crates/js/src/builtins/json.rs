@@ -77,7 +77,7 @@ fn revive(vm: &mut Vm, holder: ObjId, key: PropKey, f: Value, text: Option<&Text
         let s = vm.new_slice(&s, t.range.0, t.range.1);
         vm.put(context, k, s, WEC);
     }
-    vm.call(f, Value::Obj(holder), &[k, v, Value::Obj(context)])
+    vm.call_with(f, Value::Obj(holder), [k, v, Value::Obj(context)])
 }
 
 // ---- parsing ----------------------------------------------------------
@@ -534,7 +534,7 @@ fn write(vm: &mut Vm, w: &mut Writer, holder: ObjId, key: PropKey, v: Value) -> 
         let f = vm.get_v(v, a::TO_JSON)?;
         if vm.is_callable(f) {
             let k = vm.key_value(key);
-            v = vm.call(f, v, &[k])?;
+            v = vm.call_with(f, v, [k])?;
         }
     }
     if !w.replacer.is_undefined() {

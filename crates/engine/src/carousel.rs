@@ -230,6 +230,9 @@ impl Core {
         };
         let gathers = |n: &NodeId| self.styles.get(*n).and_then(|s| s.raw("scroll-target-group")).is_some_and(|v| v.iter().any(|t| t.is_ident("auto")));
         let any = self.styles.carousels.iter().any(gathers);
+        if !any && self.styles.columned.is_empty() && !self.styles.has_pseudo(PseudoElement::ScrollMarker) {
+            return out;
+        }
         for n in self.doc.flat_descendants(self.doc.page) {
             let mut mark = |p: PseudoElement, column| {
                 if self.styles.pseudo(n, p).is_none() {

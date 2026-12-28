@@ -83,9 +83,9 @@ fn fill(vm: &mut Vm, o: ObjId, items: Value, adder: &str, pairs: bool) -> Res<()
         let Some(v) = vm.iter_step(&mut it)? else { return Ok(()) };
         vm.keep(v);
         let r = if pairs {
-            vm.entry(v).and_then(|(k, v)| vm.call(f, Value::Obj(o), &[k, v]))
+            vm.entry(v).and_then(|(k, v)| vm.call_with(f, Value::Obj(o), [k, v]))
         } else {
-            vm.call(f, Value::Obj(o), &[v])
+            vm.call_with(f, Value::Obj(o), [v])
         };
         if let Err(e) = r {
             return Err(vm.iter_abort(&it, e));
@@ -157,7 +157,7 @@ fn map(vm: &mut Vm) {
         if let Some(v) = data(vm, this, false, "getOrInsertComputed")?.get(&h) {
             return Ok(v);
         }
-        let v = vm.call(f, Value::Undefined, &[k])?;
+        let v = vm.call_with(f, Value::Undefined, [k])?;
         data(vm, this, false, "getOrInsertComputed")?.set(h, k, v);
         Ok(v)
     });
@@ -185,7 +185,7 @@ fn for_each(vm: &mut Vm, this: Value, args: &[Value], set: bool) -> Res {
         cursor.set(i + 1);
         if let Some((k, v)) = e {
             let mark = vm.mark();
-            vm.call(f, arg(args, 1), &[if set { k } else { v }, k, this])?;
+            vm.call_with(f, arg(args, 1), [if set { k } else { v }, k, this])?;
             vm.release(mark);
         }
     }
@@ -480,7 +480,7 @@ fn weak(vm: &mut Vm) {
         if let Some(&v) = map_entries(vm, t).get(&k) {
             return Ok(v);
         }
-        let v = vm.call(f, Value::Undefined, &[arg(args, 0)])?;
+        let v = vm.call_with(f, Value::Undefined, [arg(args, 0)])?;
         map_entries(vm, t).insert(k, v);
         Ok(v)
     });

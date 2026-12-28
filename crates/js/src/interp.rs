@@ -116,7 +116,10 @@ impl Vm {
                     ($op:expr, $d:expr, $a:expr, $b:expr, |$x:ident, $y:ident| $e:expr) => {{
                         match (r!($a), r!($b)) {
                             (Value::Num($x), Value::Num($y)) => set!($d, Value::Num($e)),
-                            (x, y) => set!($d, tri!(self.arithmetic($op, x, y))),
+                            (x, y) => {
+                                code.heat.mix(self.pc);
+                                set!($d, tri!(self.arithmetic($op, x, y)))
+                            }
                         }
                     }};
                 }
@@ -127,7 +130,10 @@ impl Vm {
                                 let ($x, $y) = (to_int32($x), to_int32($y));
                                 set!($d, Value::Num($e as f64))
                             }
-                            (x, y) => set!($d, tri!(self.arithmetic($op, x, y))),
+                            (x, y) => {
+                                code.heat.mix(self.pc);
+                                set!($d, tri!(self.arithmetic($op, x, y)))
+                            }
                         }
                     }};
                 }
@@ -135,7 +141,10 @@ impl Vm {
                     ($a:expr, $b:expr, $op:tt, $($ok:pat_param)|+) => {
                         match (r!($a), r!($b)) {
                             (Value::Num(x), Value::Num(y)) => x $op y,
-                            (x, y) => matches!(tri!(self.compare(x, y)), $(Some($ok))|+),
+                            (x, y) => {
+                                code.heat.mix(self.pc);
+                                matches!(tri!(self.compare(x, y)), $(Some($ok))|+)
+                            }
                         }
                     };
                 }
@@ -187,6 +196,8 @@ impl Vm {
                         continue 'frame;
                     }
                     pc = next as usize;
+                    // It may have been made again.
+                    fast = jit::warm(self, &code, 0);
                 }
                 skip = false;
                 let op = &ops[pc];
@@ -295,21 +306,7 @@ impl Vm {
                         let f = if s == NO_REG { None } else { Some(r!(s)) };
                         tri!(self.declare_eval_var(env, depth, name, f));
                     }
-                    Op::LinkArguments { s } => {
-                        if let Value::Obj(o) = r!(s) {
-                            self.heap.touch(o);
-                            let obj = &mut self.heap.objs[o.i()];
-                            if let (Kind::Arguments { env: e, mapped }, Elems::Dense(v)) = (&mut obj.kind, &mut obj.elems) {
-                                *e = env;
-                                // Reading a hole leads to the parameter.
-                                for (v, m) in v.iter_mut().zip(mapped) {
-                                    if m.is_some() {
-                                        *v = Value::Empty;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    Op::LinkArguments { s } => self.link_arguments(r!(s), env),
                     Op::DynFind { d, depth, name } => {
                         let e = self.outer_env(env, depth);
                         let v = tri!(self.dynamic_find(self.heap.envs[e.i()].vars[0], name));
@@ -349,6 +346,7 @@ impl Vm {
                             set!(d, tri!(self.add(x, y)))
                         }
                     },
+                    Op::BinAny { .. } | Op::JumpAny { .. } => unreachable!("only machine code is made of these"),
                     Op::Sub { d, a, b } => arith!(*op, d, a, b, |x, y| x - y),
                     Op::Mul { d, a, b } => arith!(*op, d, a, b, |x, y| x * y),
                     Op::Div { d, a, b } => arith!(*op, d, a, b, |x, y| x / y),
@@ -742,13 +740,7 @@ impl Vm {
                     Op::DefineMethod { o, k, s, kind } => {
                         let key = tri!(self.to_key(r!(k)));
                         let Value::Obj(o) = r!(o) else { continue };
-                        let attrs = C | if kind & 4 != 0 { E } else { 0 };
-                        let d = match kind & 3 {
-                            0 => Desc::data(r!(s), attrs | W),
-                            1 => Desc { get: Some(r!(s)), attrs, has: E | C, ..Desc::default() },
-                            _ => Desc { set: Some(r!(s)), attrs, has: E | C, ..Desc::default() },
-                        };
-                        tri!(self.define_or_throw(o, key, d));
+                        tri!(self.define_method(o, key, r!(s), kind));
                     }
                     Op::SetProto { o, s } => {
                         if let (Value::Obj(o), p @ (Value::Obj(_) | Value::Null)) = (r!(o), r!(s)) {
@@ -1066,16 +1058,7 @@ impl Vm {
                             self.push_elem(Value::Obj(list), v);
                         }
                     }
-                    Op::ForIn { d, s } => {
-                        let v = r!(s);
-                        let object = if v.is_nullish() { None } else { Some(tri!(self.to_object(v))) };
-                        let keys = match object {
-                            Some(o) => tri!(self.for_in_keys(o)),
-                            None => Vec::new(),
-                        };
-                        let k = Kind::ForIn { object, keys: Box::new(keys), next: 0, seen: Default::default() };
-                        set!(d, Value::Obj(self.new_with(None, k)));
-                    }
+                    Op::ForIn { d, s } => set!(d, tri!(self.for_in(r!(s)))),
                     Op::ForInNext { it, d, to } => match tri!(self.for_in_next(r!(it))) {
                         Some(v) => set!(d, v),
                         None => jump!(to),
@@ -1340,7 +1323,7 @@ impl Vm {
     }
 
     #[inline(always)]
-    fn outer_env(&self, mut e: EnvId, depth: u16) -> EnvId {
+    pub(crate) fn outer_env(&self, mut e: EnvId, depth: u16) -> EnvId {
         for _ in 0..depth {
             e = self.heap.envs[e.i()].parent;
         }
@@ -1576,7 +1559,7 @@ impl Vm {
     }
 
     /// Whether a `with` object or the variables of `eval` code have a name.
-    fn dynamic_find(&mut self, o: Value, name: Atom) -> Res {
+    pub(crate) fn dynamic_find(&mut self, o: Value, name: Atom) -> Res {
         let Value::Obj(id) = o else { return Ok(Value::Undefined) };
         if !self.has_property(id, name.into())? {
             return Ok(Value::Undefined);
@@ -1630,9 +1613,9 @@ impl Vm {
         // the object is a prototype.
         let stable = !self.heap.shapes.get(shape).unique;
         let mut cacheable = stable || first.is_proto;
-        if !cacheable && matches!(first.kind, Kind::Native(_)) {
+        if !cacheable && (matches!(first.kind, Kind::Native(_)) || !matches!(v, Value::Obj(_))) {
             // Constructors of the platform hardly change, so they may be as
-            // particular about it as prototypes.
+            // particular about it as prototypes, such as those of strings.
             self.heap[start].is_proto = true;
             cacheable = true;
         }
@@ -2083,7 +2066,7 @@ impl Vm {
         Ok((f, proto))
     }
 
-    fn add_field(&mut self, class: Value, field: Field) {
+    pub(crate) fn add_field(&mut self, class: Value, field: Field) {
         if let Value::Obj(c) = class {
             if let Kind::Closure(c) = &mut self.heap[c].kind {
                 c.fields.push(field);
@@ -2327,24 +2310,107 @@ impl Vm {
         Ok(out)
     }
 
+    /// Ties the elements of `arguments` to the parameters in an environment.
+    pub(crate) fn link_arguments(&mut self, arguments: Value, env: EnvId) {
+        let Value::Obj(o) = arguments else { return };
+        self.heap.touch(o);
+        let obj = &mut self.heap.objs[o.i()];
+        if let (Kind::Arguments { env: e, mapped }, Elems::Dense(v)) = (&mut obj.kind, &mut obj.elems) {
+            *e = env;
+            // Reading a hole leads to the parameter.
+            for (v, m) in v.iter_mut().zip(mapped) {
+                if m.is_some() {
+                    *v = Value::Empty;
+                }
+            }
+        }
+    }
+
+    /// Adds a method (0), getter (1) or setter (2) of a class or literal. 4 more
+    /// means it is enumerable.
+    pub(crate) fn define_method(&mut self, o: ObjId, key: PropKey, f: Value, kind: u8) -> Res<()> {
+        let attrs = C | if kind & 4 != 0 { E } else { 0 };
+        let d = match kind & 3 {
+            0 => Desc::data(f, attrs | W),
+            1 => Desc { get: Some(f), attrs, has: E | C, ..Desc::default() },
+            _ => Desc { set: Some(f), attrs, has: E | C, ..Desc::default() },
+        };
+        self.define_or_throw(o, key, d)
+    }
+
+    /// Starts a `for`-`in` loop.
+    pub(crate) fn for_in(&mut self, v: Value) -> Res {
+        let object = if v.is_nullish() { None } else { Some(self.to_object(v)?) };
+        let alone = object.filter(|&o| self.lists_alone(o));
+        let keys = match object {
+            Some(o) if alone.is_some() => self.listed(o),
+            Some(o) => self.for_in_keys(o)?,
+            None => Vec::new(),
+        };
+        let shape = alone.map(|o| self.heap[o].shape);
+        let k = Kind::ForIn { object, keys: Box::new(keys), next: 0, seen: Box::new((Default::default(), shape)) };
+        Ok(Value::Obj(self.new_with(None, k)))
+    }
+
     fn for_in_keys(&mut self, o: ObjId) -> Res<Vec<PropKey>> {
         let mut keys = self.own_keys(o)?;
         keys.retain(|k| !matches!(k, PropKey::Sym(_)));
         Ok(keys)
+    }
+    /// Whether `for`-`in` finds nothing but what an object has itself, and that
+    /// in its usual place.
+    fn lists_alone(&self, o: ObjId) -> bool {
+        let usual = |o: ObjId| matches!(self.heap[o].kind, Kind::Ordinary | Kind::Array { .. } | Kind::Closure(_) | Kind::Native(_) | Kind::Error(_));
+        let mut at = self.heap.shapes.get(self.heap[o].shape).proto;
+        while let Some(p) = at {
+            let obj = &self.heap[p];
+            let names = self.heap.shapes.any(obj.shape, |k, attrs| attrs & E != 0 && matches!(k, PropKey::Str(_)));
+            if !usual(p) || names || !obj.elem_keys().is_empty() {
+                return false;
+            }
+            at = self.heap.shapes.get(obj.shape).proto;
+        }
+        usual(o)
+    }
+    /// The names of such an object that can be listed.
+    fn listed(&self, o: ObjId) -> Vec<PropKey> {
+        let obj = &self.heap[o];
+        let mut out: Vec<PropKey> = obj.elem_keys().into_iter().filter(|&i| obj.elem(i).is_some_and(|p| p.attrs & E != 0)).map(PropKey::Index).collect();
+        self.heap.shapes.each(obj.shape, |k, attrs| {
+            if attrs & E != 0 && matches!(k, PropKey::Str(_)) {
+                out.push(k);
+            }
+        });
+        out
     }
     pub(crate) fn for_in_next(&mut self, it: Value) -> Res<Option<Value>> {
         let Value::Obj(it) = it else { return Ok(None) };
         loop {
             let Kind::ForIn { object, keys, next, seen } = &mut self.heap[it].kind else { return Ok(None) };
             let Some(o) = *object else { return Ok(None) };
+            if let Some(shape) = seen.1 {
+                let Some(&k) = keys.get(*next) else {
+                    *object = None;
+                    return Ok(None);
+                };
+                *next += 1;
+                let there = match k {
+                    PropKey::Index(i) => self.heap[o].elem(i).is_some(),
+                    _ => self.heap[o].shape == shape || self.get_own(o, k)?.is_some_and(|p| p.attrs & E != 0),
+                };
+                if there {
+                    return Ok(Some(self.key_value(k)));
+                }
+                continue;
+            }
             if let Some(&k) = keys.get(*next) {
                 *next += 1;
-                if seen.contains_key(&k) {
+                if seen.0.contains_key(&k) {
                     continue;
                 }
                 let Some(p) = self.get_own(o, k)? else { continue };
                 if let Kind::ForIn { seen, .. } = &mut self.heap[it].kind {
-                    seen.insert(k, ());
+                    seen.0.insert(k, ());
                 }
                 if p.attrs & E == 0 {
                     continue;

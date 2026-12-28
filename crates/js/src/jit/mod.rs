@@ -25,6 +25,7 @@ use crate::heap::{Env, Object, Value};
 use crate::vm::Vm;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::ptr::NonNull;
 use std::rc::Rc;
 
 /// What the code gets when it is entered.
@@ -80,9 +81,16 @@ fn hot() -> u32 {
 #[derive(Default)]
 pub struct Heat {
     count: Cell<u32>,
-    code: std::cell::OnceCell<Option<Box<Compiled>>>,
-    /// The additions that were not of numbers.
+    /// The code to use, once there is some.
+    code: Cell<Option<NonNull<Compiled>>>,
+    /// All that was made, as older code may still be running.
+    made: RefCell<Vec<Box<Compiled>>>,
+    /// It can't be compiled.
+    never: Cell<bool>,
+    /// The operators that had to do with something else than numbers.
     mixed: RefCell<HashSet<u32>>,
+    /// How often that happened where the code expects numbers.
+    wrong: Cell<u32>,
     /// Where machine code can call the function, or 0.
     quick: Cell<usize>,
 }
@@ -94,15 +102,33 @@ impl Heat {
     /// The machine code of a function that other machine code can call.
     #[inline]
     pub fn simple(&self) -> Option<&Compiled> {
-        let c = self.code.get()?.as_deref()?;
+        let c = self.get()?;
         (self.quick.get() != 0 && c.has(0)).then_some(c)
     }
 
-    /// Takes note of an addition that is not of numbers.
-    #[inline]
+    #[inline(always)]
+    fn get(&self) -> Option<&Compiled> {
+        // SAFETY: it is in `made`, from which nothing is ever removed.
+        self.code.get().map(|c| unsafe { c.as_ref() })
+    }
+
+    /// Takes note of an operator that is not used on numbers.
     pub fn mix(&self, pc: usize) {
-        if self.code.get().is_none() {
-            self.mixed.borrow_mut().insert(pc as u32);
+        if self.never.get() {
+            return;
+        }
+        self.mixed.borrow_mut().insert(pc as u32);
+        if self.code.get().is_some() {
+            // The code was made too early to know this. It is worth making
+            // again, though not all the time.
+            let n = self.wrong.get() + 1;
+            self.wrong.set(n);
+            let made = self.made.borrow().len() as u32;
+            if made < 5 && n > 20 << (2 * made) {
+                self.wrong.set(0);
+                self.quick.set(0);
+                self.code.set(None);
+            }
         }
     }
 }
@@ -137,15 +163,21 @@ impl Compiled {
 /// The code of a function, if it runs often enough.
 #[inline]
 pub fn warm<'a>(vm: &mut Vm, code: &'a Code, by: u32) -> Option<&'a Compiled> {
-    if let Some(c) = code.heat.code.get() {
-        return c.as_deref();
+    if let Some(c) = code.heat.get() {
+        return Some(c);
     }
     let n = code.heat.count.get().saturating_add(by);
     code.heat.count.set(n);
-    if n < hot() || vm.stress {
+    if n < hot() || vm.stress || code.heat.never.get() {
         return None;
     }
-    code.heat.code.get_or_init(|| compile(vm, code)).as_deref()
+    let Some(c) = compile(vm, code) else {
+        code.heat.never.set(true);
+        return None;
+    };
+    code.heat.code.set(Some(NonNull::from(&*c)));
+    code.heat.made.borrow_mut().push(c);
+    code.heat.get()
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -153,9 +185,39 @@ fn compile(vm: &mut Vm, code: &Code) -> Option<Box<Compiled>> {
     if code.ops.len() > 30_000 {
         return None;
     }
-    let mixed = code.heat.mixed.take();
+    let mixed = code.heat.mixed.borrow().clone();
     let any = |(pc, op): (usize, &Op)| match *op {
         Op::Add { d, a, b } if mixed.contains(&(pc as u32)) => Op::AddAny { d, a, b },
+        Op::Sub { d, .. }
+        | Op::Mul { d, .. }
+        | Op::Div { d, .. }
+        | Op::Mod { d, .. }
+        | Op::Shl { d, .. }
+        | Op::Shr { d, .. }
+        | Op::UShr { d, .. }
+        | Op::And { d, .. }
+        | Op::Or { d, .. }
+        | Op::Xor { d, .. }
+        | Op::Lt { d, .. }
+        | Op::Gt { d, .. }
+        | Op::Le { d, .. }
+        | Op::Ge { d, .. }
+            if mixed.contains(&(pc as u32)) =>
+        {
+            Op::BinAny { d }
+        }
+        Op::JLt { to, .. }
+        | Op::JNotLt { to, .. }
+        | Op::JLe { to, .. }
+        | Op::JNotLe { to, .. }
+        | Op::JGt { to, .. }
+        | Op::JNotGt { to, .. }
+        | Op::JGe { to, .. }
+        | Op::JNotGe { to, .. }
+            if mixed.contains(&(pc as u32)) =>
+        {
+            Op::JumpAny { to }
+        }
         op => op,
     };
     let ops: Vec<Op> = code.ops.iter().enumerate().map(any).collect();

@@ -235,7 +235,7 @@ pub struct Realm {
     immutable_proto: Option<ObjId>,
     pub undefined_like: Option<ObjId>,
     typed_ctors: Vec<ObjId>,
-    last_match: Option<(Str, Vec<usize>)>,
+    last_match: Option<(Str, crate::regex::Caps)>,
     regexp_proto_shape: ShapeId,
     pub host: Option<Box<dyn std::any::Any>>,
     permanent: Vec<Value>,
@@ -278,6 +278,10 @@ pub struct Vm {
     /// they have getters, and where in `lexicals` that is.
     pub(crate) constants: Vec<(Atom, u32)>,
     pub(crate) object_shape: ShapeId,
+    /// What `arguments` looks like in functions that are not strict, by realm.
+    pub(crate) arguments_shape: (u32, ShapeId),
+    /// The shape of what `exec` gives, in the realm it was made for.
+    pub(crate) match_shape: (u32, ShapeId),
     pub(crate) array_shape: ShapeId,
     pub(crate) fn_shapes: [ShapeId; 4],
     /// Some prototype has elements, so holes are not simply undefined.
@@ -314,7 +318,7 @@ pub struct Vm {
     /// Arrays whose `join` is running, to stop at cycles.
     pub(crate) joining: Vec<ObjId>,
     /// The string and groups of the last match, for `RegExp.$1`.
-    pub(crate) last_match: Option<(Str, Vec<usize>)>,
+    pub(crate) last_match: Option<(Str, crate::regex::Caps)>,
     /// What `RegExp.prototype` looks like if nobody has changed it.
     pub(crate) regexp_proto_shape: ShapeId,
     pub(crate) regex_cache: FastMap<(Str, Str), Rc<Regex>>,
@@ -374,6 +378,8 @@ impl Vm {
             lexical_index: FastMap::default(),
             lexicals: Vec::new(),
             constants: Vec::new(),
+            arguments_shape: (u32::MAX, null),
+            match_shape: (u32::MAX, null),
             object_shape: null,
             array_shape: null,
             fn_shapes: [null; 4],
@@ -1093,18 +1099,36 @@ impl Vm {
             }
             m.iter().take(args.len()).map(|&s| (s != u16::MAX).then_some(s)).collect()
         });
+        let usual = !code.strict && !(code.mapped.is_none() && !self.is_simple_sloppy(f));
+        let values = Value::Obj(self.p(P::ArrayValues));
+        if let (true, (realm, shape)) = (usual, self.arguments_shape) {
+            if realm == self.realm {
+                // They all look the same at first.
+                let o = self.heap.new_obj(shape, Kind::Arguments { env: NO_ENV, mapped });
+                let obj = &mut self.heap.objs[o.i()];
+                match &mut obj.elems {
+                    Elems::Dense(l) => l.extend_from_slice(args),
+                    e => *e = Elems::Dense(args.to_vec()),
+                }
+                obj.slots.extend_from_slice(&[Value::Num(args.len() as f64), Value::Obj(f), values]);
+                self.heap.allocated += args.len() * 16 + 48;
+                return o;
+            }
+        }
         let o = self.new_with(Some(proto), Kind::Arguments { env: NO_ENV, mapped });
         self.heap[o].elems = Elems::Dense(args.to_vec());
         self.put(o, a::LENGTH.into(), Value::Num(args.len() as f64), WC);
-        if code.strict || code.mapped.is_none() && !self.is_simple_sloppy(f) {
+        if !usual {
             let t = Value::Obj(self.p(P::ThrowTypeError));
             let t = self.accessor(t, t);
             self.put(o, a::CALLEE.into(), t, ACCESSOR);
         } else {
             self.put(o, a::CALLEE.into(), Value::Obj(f), WC);
         }
-        let values = Value::Obj(self.p(P::ArrayValues));
         self.put(o, PropKey::Sym(SYM_ITERATOR), values, WC);
+        if usual {
+            self.arguments_shape = (self.realm, self.heap[o].shape);
+        }
         o
     }
     /// Remembers what the getter of a property of the global object gives, which
@@ -1219,10 +1243,29 @@ impl Vm {
         for (i, v) in args.iter().enumerate() {
             self.stack[at + 2 + i] = v.read();
         }
-        self.top = at + 2 + args.len();
+        self.run_closure(f, at, args.len(), new_target)
+    }
+    /// Calls back into scripts. The arguments go where the function wants them
+    /// at once, without a slice in between.
+    #[inline(always)]
+    pub(crate) fn call_with<const N: usize>(&mut self, f: Value, this: Value, args: [Value; N]) -> Res {
+        let at = self.top;
+        let near = matches!(f, Value::Obj(id) if matches!(&self.heap.objs[id.i()].kind, Kind::Closure(c) if c.realm == self.realm));
+        let (Value::Obj(id), true) = (f, near && !self.sampling && at + N + 1024 <= STACK) else { return self.call(f, this, &args) };
+        self.check_stack()?;
+        self.stack[at] = f;
+        self.stack[at + 1] = this;
+        for (to, v) in self.stack[at + 2..at + 2 + N].iter_mut().zip(args) {
+            *to = v;
+        }
+        self.run_closure(id, at, N, Value::Undefined)
+    }
+    /// Runs a function that lies on the stack with all that it needs.
+    fn run_closure(&mut self, f: ObjId, at: usize, n: usize, new_target: Value) -> Res {
+        self.top = at + 2 + n;
         let (callee, target, pc) = (self.callee, self.new_target.read(), self.pc);
         let mut out = Value::Empty;
-        let ran = if new_target.is_undefined() { self.run_machine_code(f, at + 2, args.len(), &mut out) } else { Ran::Not };
+        let ran = if new_target.is_undefined() { self.run_machine_code(f, at + 2, n, &mut out) } else { Ran::Not };
         let r = match ran {
             Ran::Through => {
                 self.top = at;
@@ -1231,7 +1274,7 @@ impl Vm {
                 self.keep(v);
                 return Ok(v);
             }
-            Ran::Not => match self.enter(f, at + 2, args.len(), NO_REG, new_target, true) {
+            Ran::Not => match self.enter(f, at + 2, n, NO_REG, new_target, true) {
                 Ok(()) => self.run(None),
                 Err(e) => Err(e),
             },

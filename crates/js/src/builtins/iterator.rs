@@ -728,7 +728,7 @@ fn reduce(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     };
     vm.keep(acc);
     while let Some(v) = vm.iter_step(&mut it)? {
-        acc = match vm.call(f, Value::Undefined, &[acc, v, Value::Num(n)]) {
+        acc = match vm.call_with(f, Value::Undefined, [acc, v, Value::Num(n)]) {
             Ok(v) => v,
             Err(e) => return Err(vm.iter_abort(&it, e)),
         };
@@ -764,7 +764,7 @@ fn consume(vm: &mut Vm, this: Value, args: &[Value], kind: u8) -> Res {
     let mut it = direct(vm, this)?;
     let mut n = 0.0;
     while let Some(v) = vm.iter_step(&mut it)? {
-        let r = match vm.call(f, Value::Undefined, &[v, Value::Num(n)]) {
+        let r = match vm.call_with(f, Value::Undefined, [v, Value::Num(n)]) {
             Ok(r) => vm.truthy(r),
             Err(e) => return Err(vm.iter_abort(&it, e)),
         };

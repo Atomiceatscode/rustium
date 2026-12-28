@@ -410,7 +410,7 @@ pub(super) fn tex(vm: &mut Vm, g: &Gl, a: &[Value]) -> R {
         };
         let rows = (0..d).flat_map(|z| (0..h).map(move |y| (z, y)));
         let count = (w * h * d) as usize;
-        let list = rows.flat_map(|(z, y)| rgba[at(z, y)..at(z, y) + w as usize].iter().copied());
+        let list = rows.clone().flat_map(|(z, y)| rgba[at(z, y)..at(z, y) + w as usize].iter().copied());
         let wide = {
             let s = g.st.borrow();
             s.wide[0] && s.color_space != 0
@@ -430,7 +430,21 @@ pub(super) fn tex(vm: &mut Vm, g: &Gl, a: &[Value]) -> R {
             p
         });
         let plain = move |[r, g, b, a]: [u8; 4]| if how == 3 && multiply { [m(r, a), m(g, a), m(b, a), a] } else { [r, g, b, a] };
-        picture = Some((w, h, from_rgba(list.map(plain), count, format, kind)));
+        let as_is = kind == 0x1401 && !wide && !(how == 3 && multiply);
+        let bytes = if as_is && format == 0x1908 {
+            // What is there row by row is what is wanted.
+            let mut l = Vec::with_capacity(count * 4);
+            rows.clone().for_each(|(z, y)| l.extend_from_slice(rgba[at(z, y)..at(z, y) + w as usize].as_flattened()));
+            l
+        } else if as_is && format == 0x1907 {
+            let mut l = vec![0; count * 3];
+            let all = rows.clone().flat_map(|(z, y)| &rgba[at(z, y)..at(z, y) + w as usize]);
+            l.as_chunks_mut::<3>().0.iter_mut().zip(all).for_each(|(o, p)| *o = [p[0], p[1], p[2]]);
+            l
+        } else {
+            from_rgba(list.map(plain), count, format, kind)
+        };
+        picture = Some((w, h, bytes));
     }
     check(w >= 0 && h >= 0 && d >= 0, BAD_VALUE)?;
     if !g.two && level > 0 && !sub {

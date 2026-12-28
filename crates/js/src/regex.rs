@@ -1,6 +1,7 @@
 //! Regular expressions (ECMA-262 §22.2): a parser, and a backtracking matcher
 //! that runs compiled instructions.
 
+use smallvec::SmallVec;
 use crate::string::Str;
 use regex_syntax::hir::{ClassUnicode, ClassUnicodeRange};
 use std::cell::RefCell;
@@ -1193,14 +1194,17 @@ impl Input for [u16] {
     }
 }
 
+/// Where every group starts and ends.
+pub type Caps = SmallVec<[usize; 8]>;
+
 struct Matcher<'a, I: Input + ?Sized> {
     re: &'a Regex,
     input: &'a I,
     /// Whether positions step over surrogate pairs.
     pairs: bool,
-    caps: Vec<usize>,
+    caps: Caps,
     /// Iterations so far, and where the current one started.
-    loops: Vec<(u32, usize)>,
+    loops: SmallVec<[(u32, usize); 4]>,
 }
 
 impl<I: Input + ?Sized> Matcher<'_, I> {
@@ -1559,9 +1563,9 @@ impl Regex {
 
     /// Finds a match at or after `from`. Returns the start and end of every
     /// group, or [`NONE`].
-    pub fn exec(&self, s: &Str, from: usize, sticky: bool) -> Option<Vec<usize>> {
-        let caps = vec![NONE; self.groups * 2];
-        let loops = vec![(0, NONE); self.loops];
+    pub fn exec(&self, s: &Str, from: usize, sticky: bool) -> Option<Caps> {
+        let caps = Caps::from_elem(NONE, self.groups * 2);
+        let loops = SmallVec::from_elem((0, NONE), self.loops);
         let pairs = self.flags.full_unicode();
         match s {
             Str::Narrow(b) => {

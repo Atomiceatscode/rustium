@@ -148,6 +148,12 @@ impl Vm {
                 }
             }
         }
+        if let (Kind::Arguments { mapped, .. }, Elems::Dense(e)) = (&self.heap[o].kind, &self.heap[o].elems) {
+            // As it was made, unless somebody has changed its length.
+            if mapped.is_empty() && self.heap[o].shape == self.arguments_shape.1 && matches!(self.heap[o].slots[0], Value::Num(n) if n == e.len() as f64) && e.iter().all(|v| !v.is_empty()) {
+                return Ok(e.clone());
+            }
+        }
         let n = self.length_of(o)?;
         if n > 1e7 {
             return Err(self.range_error("Invalid array length"));

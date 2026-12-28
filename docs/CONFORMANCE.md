@@ -24,7 +24,7 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | HTML syntax | `html/syntax` | 8,780 | 8,871 | 98.9% |
 | HTML web application APIs | `html/webappapis` | 2,704 | 3,091 | 87.4% |
 | Navigation and windows | `html/browsers` | 2,830 | 3,125 | 90.5% |
-| Canvas 2D | `html/canvas` | 5,262 | 5,933 | 88.6% |
+| Canvas 2D | `html/canvas` | 5,680 | 5,927 | 95.8% |
 | Web workers | `workers` | 1,135 | 1,227 | 92.5% |
 | Web messaging | `webmessaging` | 236 | 248 | 95.1% |
 | WebSocket | `websockets` | 1,216 | 1,471 | 82.6% |
@@ -40,7 +40,7 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | CSS easing | `css/css-easing` | 145 | 167 | 86.8% |
 | SVG | `svg` | 15,596 | 15,967 | 97.6% |
 | Custom elements | `custom-elements` | 4,851 | 4,984 | 97.3% |
-| Shadow DOM | `shadow-dom` | 8,947 | 9,015 | 99.2% |
+| Shadow DOM | `shadow-dom` | 8,948 | 9,015 | 99.2% |
 | UI events | `uievents` | 336 | 453 | 74.1% |
 | Pointer events | `pointerevents` | 1,175 | 1,609 | 73.0% |
 | MathML | `mathml` | 4,551 | 4,628 | 98.3% |
@@ -80,7 +80,7 @@ Browsers share public test suites, so progress can be counted instead of claimed
 | WebRTC | `webrtc` | 2,155 | 2,220 | 97.0% |
 | WebCodecs | `webcodecs` | 2,333 | 2,495 | 93.5% |
 | WebTransport | `webtransport` | 355 | 382 | 92.9% |
-| Web Audio | `webaudio` | 5,593 | 5,811 | 96.2% |
+| Web Audio | `webaudio` | 5,596 | 5,811 | 96.3% |
 | Media capture | `mediacapture-streams` | 464 | 498 | 93.1% |
 | Encrypted media | `encrypted-media` | 250 | 292 | 85.6% |
 | Cookies | `cookies` | 1,174 | 1,216 | 96.5% |

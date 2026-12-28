@@ -393,7 +393,7 @@ impl Vm {
         let mut n = 0.0;
         while let Some(v) = self.iter_step(&mut it)? {
             self.keep(v);
-            let k = self.call(f, Value::Undefined, &[v, Value::Num(n)]).and_then(|k| {
+            let k = self.call_with(f, Value::Undefined, [v, Value::Num(n)]).and_then(|k| {
                 if as_keys {
                     let k = self.to_key(k)?;
                     Ok(self.key_value(k))

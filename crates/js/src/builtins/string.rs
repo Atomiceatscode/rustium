@@ -513,7 +513,7 @@ fn by_regexp(vm: &mut Vm, this: Value, args: &[Value], sym: SymId, name: &str) -
             }
         }
         if let Some(f) = vm.get_method(r, PropKey::Sym(sym))? {
-            return vm.call(f, r, &[this]);
+            return vm.call_with(f, r, [this]);
         }
     }
     let s = Value::Str(vm.to_string(this)?);
@@ -536,7 +536,7 @@ fn replace(vm: &mut Vm, this: Value, args: &[Value], all: bool) -> Res {
             }
         }
         if let Some(f) = vm.get_method(pattern, PropKey::Sym(SYM_REPLACE))? {
-            return vm.call(f, pattern, &[this, with]);
+            return vm.call_with(f, pattern, [this, with]);
         }
     }
     let subject = Value::Str(vm.to_string(this)?);
@@ -580,7 +580,7 @@ fn split(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     let (sep, limit) = (arg(args, 0), arg(args, 1));
     if sep.as_obj().is_some() {
         if let Some(f) = vm.get_method(sep, PropKey::Sym(SYM_SPLIT))? {
-            return vm.call(f, sep, &[this, limit]);
+            return vm.call_with(f, sep, [this, limit]);
         }
     }
     let s = vm.to_str(this)?;

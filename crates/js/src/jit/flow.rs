@@ -64,6 +64,7 @@ pub fn target(op: &Op) -> (Option<u32>, bool) {
         | Op::JNotGe { to, .. }
         | Op::JStrictEq { to, .. }
         | Op::JStrictNe { to, .. }
+        | Op::JumpAny { to }
         | Op::IterNext { to, .. }
         | Op::IterResult { to, .. }
         | Op::ForInNext { to, .. }
@@ -89,9 +90,9 @@ fn facts(op: &Op) -> Facts {
         | Op::And { d, a, b }
         | Op::Or { d, a, b }
         | Op::Xor { d, a, b } => f([Some(a), Some(b)], Some((d, true))),
-        Op::Exp { d, .. } => f([None; 2], Some((d, true))),
+        Op::Exp { d, .. } | Op::Plus { d, .. } => f([None; 2], Some((d, true))),
         Op::Lt { d, a, b } | Op::Gt { d, a, b } | Op::Le { d, a, b } | Op::Ge { d, a, b } => f([Some(a), Some(b)], Some((d, false))),
-        Op::AddInt { d, a: s, .. } | Op::Inc { d, s } | Op::Dec { d, s } | Op::ToNumeric { d, s } | Op::Plus { d, s } | Op::Neg { d, s } | Op::BitNot { d, s } => {
+        Op::AddInt { d, a: s, .. } | Op::Inc { d, s } | Op::Dec { d, s } | Op::ToNumeric { d, s } | Op::Neg { d, s } | Op::BitNot { d, s } => {
             f([Some(s), None], Some((d, true)))
         }
         Op::JLt { a, b, .. }
@@ -102,8 +103,6 @@ fn facts(op: &Op) -> Facts {
         | Op::JNotGt { a, b, .. }
         | Op::JGe { a, b, .. }
         | Op::JNotGe { a, b, .. } => f([Some(a), Some(b)], None),
-        Op::GetElem { d, k, .. } => f([Some(k), None], Some((d, false))),
-        Op::SetElem { k, .. } => f([Some(k), None], None),
         Op::Iter { d, .. } => Facts { write: Some((d, false)), more: 3, ..Facts::default() },
         Op::IterNext { it, d, .. } | Op::IterResult { it, d, .. } => Facts { write: Some((it.min(d), false)), more: it.abs_diff(d) + 3, ..Facts::default() },
         Op::Yield { d, .. } | Op::YieldRaw { d, .. } | Op::Class { d, .. } | Op::Dispose { d, .. } | Op::Delegate { d, .. } => {
@@ -128,6 +127,7 @@ fn facts(op: &Op) -> Facts {
         | Op::DynFind { d, .. }
         | Op::GetDyn { d, .. }
         | Op::AddAny { d, .. }
+        | Op::BinAny { d }
         | Op::Eq { d, .. }
         | Op::Ne { d, .. }
         | Op::StrictEq { d, .. }
@@ -140,6 +140,7 @@ fn facts(op: &Op) -> Facts {
         | Op::TypeOf { d, .. }
         | Op::TypeIs { d, .. }
         | Op::GetProp { d, .. }
+        | Op::GetElem { d, .. }
         | Op::DeleteProp { d, .. }
         | Op::DeleteElem { d, .. }
         | Op::SuperGet { d, .. }

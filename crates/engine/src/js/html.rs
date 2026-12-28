@@ -1396,8 +1396,7 @@ fn inner_text(core: &mut Core, n: NodeId) -> String {
     // Styles tell nearly everything; where boxes are matters only to those
     // that are left out while they are far away.
     core.settle_styles();
-    let auto = |core: &Core, n: NodeId| core.styles.get(n).is_some_and(|s| !s.raw.is_empty() && s.content_visibility() == rustium_css::style::Skipping::Auto);
-    if auto(core, n) || core.doc.descendants(n).any(|k| auto(core, k)) {
+    if core.has_unjudged(n) {
         core.update();
     }
     if core.styles.get(n).is_none_or(|s| s.display == Display::None) {

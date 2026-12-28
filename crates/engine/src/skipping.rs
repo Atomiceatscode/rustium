@@ -42,6 +42,27 @@ impl Core {
         kind == Skipping::Always || !self.bars.shown.contains(&n)
     }
 
+    /// Whether it takes a layout to tell which elements inside of one leave out
+    /// their contents. Those that were looked at stay as they are until the
+    /// page is shown again.
+    pub(crate) fn has_unjudged(&self, n: NodeId) -> bool {
+        let mut todo = vec![n];
+        while let Some(n) = todo.pop() {
+            let style = self.styles.get(n);
+            if style.is_some_and(|s| s.display == Display::None) {
+                continue;
+            }
+            if self.skips(n) {
+                if style.is_some_and(|s| s.content_visibility() == Skipping::Auto) && !self.found.judged.contains(&n) {
+                    return true;
+                }
+                continue;
+            }
+            todo.extend(self.doc.children(n));
+        }
+        false
+    }
+
     /// The elements around one that leave it out.
     pub(crate) fn skipped_by(&self, n: NodeId) -> Vec<NodeId> {
         std::iter::successors(self.doc.flat_parent(n), |&p| self.doc.flat_parent(p)).filter(|&p| self.skips(p)).collect()

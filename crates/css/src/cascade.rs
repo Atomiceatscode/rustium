@@ -421,6 +421,10 @@ impl StyleTree {
     pub fn computed(&self, n: NodeId) -> Option<&Rc<ComputedStyle>> {
         self.own.iter().find(|o| o.0 == n).map(|o| &o.1).or_else(|| self.get(n))
     }
+    /// Whether any element has a pseudo-element of a kind.
+    pub fn has_pseudo(&self, p: PseudoElement) -> bool {
+        self.pseudo.keys().any(|k| k.1 == p)
+    }
     pub fn pseudo(&self, n: NodeId, p: PseudoElement) -> Option<&Rc<ComputedStyle>> {
         self.pseudo.get(&(n, p))
     }

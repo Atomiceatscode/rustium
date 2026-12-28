@@ -259,6 +259,12 @@ pub fn generate(vm: &mut Vm, code: &Code, ops: &[Op]) -> Option<Output> {
     for (pc, l, f) in others {
         g.asm.bind(l);
         g.help(pc, f());
+        // The number is only in memory now.
+        if let Op::Plus { d, .. } = ops[pc] {
+            if let Some(h) = g.home(d) {
+                g.asm.load_f64(h, payload(d));
+            }
+        }
         if flow::target(&ops[pc]).1 {
             g.asm.jmp(g.places[pc + 1]);
         }
@@ -524,8 +530,16 @@ impl Gen<'_> {
     }
     /// An index in `rcx`.
     fn index(&mut self, k: Reg) {
-        let x = self.num(k, 1);
         let slow = self.slow();
+        let x = if self.known.has(k) {
+            self.num(k, 1)
+        } else {
+            // Names are as usual here, so it doesn't count as a number later.
+            self.asm.alu_mem_int(CMP, true, tag(k), NUM);
+            self.asm.jcc(Cc::NE, slow);
+            self.asm.load_f64(1, payload(k));
+            1
+        };
         self.asm.to_int(RCX, x);
         self.asm.from_int(true, 0, RCX);
         self.asm.ucomisd(0, x);
@@ -1194,6 +1208,13 @@ impl Gen<'_> {
             Op::AddInt { d, a, v } => self.plus(d, a, v as f64),
             Op::Inc { d, s } => self.plus(d, s, 1.0),
             Op::Dec { d, s } => self.plus(d, s, -1.0),
+            Op::Plus { d, s } if !self.known.has(s) => {
+                let slow = self.slow();
+                self.asm.alu_mem_int(CMP, true, tag(s), NUM);
+                self.asm.jcc(Cc::NE, slow);
+                self.asm.load_f64(0, payload(s));
+                self.set_num(d, 0);
+            }
             Op::ToNumeric { d, s } | Op::Plus { d, s } => {
                 let x = self.num(s, 0);
                 self.set_num(d, x);
@@ -1303,7 +1324,7 @@ impl Gen<'_> {
                 self.asm.jcc(Cc::E, slow);
                 self.asm.bind(end);
             }
-            Op::IterNext { to, .. } | Op::ForInNext { to, .. } => {
+            Op::IterNext { to, .. } | Op::ForInNext { to, .. } | Op::JumpAny { to } => {
                 let end = self.asm.label();
                 if let Op::IterNext { it, d, .. } = *op {
                     self.next_of_array(it, d, end);

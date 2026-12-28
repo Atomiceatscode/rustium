@@ -306,6 +306,11 @@ impl Shapes {
         let t = s.table.borrow();
         t.keys[..s.len as usize].iter().any(|&(k, attrs)| k != TOMB && one(k, attrs))
     }
+    pub fn each(&self, id: ShapeId, mut one: impl FnMut(PropKey, Attrs)) {
+        let s = &self.list[id.i()];
+        let t = s.table.borrow();
+        t.keys[..s.len as usize].iter().filter(|k| k.0 != TOMB).for_each(|&(k, attrs)| one(k, attrs));
+    }
     /// The name of a property by its slot.
     pub fn key_at(&self, id: ShapeId, slot: usize) -> (PropKey, Attrs) {
         self.list[id.i()].table.borrow().keys[slot]
@@ -914,7 +919,7 @@ pub enum Kind {
     WrapIter { iter: Value, next: Value },
     /// A sync iterator used in an async loop.
     AsyncFromSync { iter: Value, next: Value },
-    ForIn { object: Option<ObjId>, keys: Box<Vec<PropKey>>, next: usize, seen: Box<FastMap<PropKey, ()>> },
+    ForIn { object: Option<ObjId>, keys: Box<Vec<PropKey>>, next: usize, seen: Box<(FastMap<PropKey, ()>, Option<ShapeId>)> },
     Promise(Box<Promise>),
     Proxy { target: Option<ObjId>, handler: Option<ObjId>, callable: bool, constructor: bool },
     Coroutine(Box<Coroutine>),

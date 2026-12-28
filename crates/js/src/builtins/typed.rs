@@ -970,7 +970,7 @@ fn from(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
             Err(l) => l[i],
         };
         if !f.is_undefined() {
-            v = vm.call(f, t, &[v, Value::Num(i as f64)])?;
+            v = vm.call_with(f, t, [v, Value::Num(i as f64)])?;
         }
         vm.set(o, PropKey::Index(i as u32), v)?;
         vm.release(mark);
@@ -1027,7 +1027,7 @@ fn each(vm: &mut Vm, this: Value, args: &[Value], kind: Each) -> Res {
         let mark = vm.mark();
         let v = vm.typed_get(o, i).unwrap_or_default();
         vm.keep(v);
-        let r = vm.call(f, arg(args, 1), &[v, Value::Num(i as f64), this])?;
+        let r = vm.call_with(f, arg(args, 1), [v, Value::Num(i as f64), this])?;
         match kind {
             Each::Map => {
                 if let Some(a) = out {
@@ -1069,7 +1069,7 @@ fn find(vm: &mut Vm, this: Value, args: &[Value], index: bool, last: bool) -> Re
         let mark = vm.mark();
         let v = vm.typed_get(o, i).unwrap_or_default();
         vm.keep(v);
-        let r = vm.call(f, arg(args, 1), &[v, Value::Num(i as f64), this])?;
+        let r = vm.call_with(f, arg(args, 1), [v, Value::Num(i as f64), this])?;
         if vm.truthy(r) {
             return Ok(if index { Value::Num(i as f64) } else { v });
         }
@@ -1095,7 +1095,7 @@ fn reduce(vm: &mut Vm, this: Value, args: &[Value], right: bool) -> Res {
         let mark = vm.mark();
         vm.keep(acc);
         let v = vm.typed_get(o, at(k)).unwrap_or_default();
-        acc = vm.call(f, Value::Undefined, &[acc, v, Value::Num(at(k) as f64), this])?;
+        acc = vm.call_with(f, Value::Undefined, [acc, v, Value::Num(at(k) as f64), this])?;
         vm.release(mark);
         vm.keep(acc);
         k += 1;
@@ -1312,7 +1312,7 @@ fn sort(vm: &mut Vm, from: ObjId, to: ObjId, n: usize, f: Value) -> Res<()> {
     if !f.is_undefined() {
         vm.merge_sort(&mut items, &mut |vm, x, y| {
             let mark = vm.mark();
-            let r = vm.call(f, Value::Undefined, &[x, y])?;
+            let r = vm.call_with(f, Value::Undefined, [x, y])?;
             let r = vm.to_number(r)?;
             vm.release(mark);
             Ok(r.partial_cmp(&0.0).unwrap_or(Ordering::Equal))

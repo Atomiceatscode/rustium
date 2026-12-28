@@ -2,7 +2,7 @@
 
 use crate::atoms as a;
 use crate::heap::*;
-use crate::regex::{Regex, NONE};
+use crate::regex::{Caps, Regex, NONE};
 use crate::string::{Str, StrBuf};
 use crate::vm::*;
 use std::rc::Rc;
@@ -311,10 +311,16 @@ impl Vm {
     }
 
     /// Matches at or after `lastIndex`, which is updated.
-    fn exec_raw(&mut self, o: ObjId, s: &Str) -> Res<Option<Vec<usize>>> {
+    fn exec_raw(&mut self, o: ObjId, s: &Str) -> Res<Option<Caps>> {
         let Some(re) = self.regex(o) else { return Ok(None) };
-        let last = self.get(o, a::LAST_INDEX)?;
-        let mut last = self.to_length(last)?;
+        let mut last = match self.heap[o].slots.first() {
+            // Always the first property.
+            Some(Value::Num(n)) if *n >= 0.0 => n.floor(),
+            _ => {
+                let last = self.get(o, a::LAST_INDEX)?;
+                self.to_length(last)?
+            }
+        };
         let tracks = re.flags.global || re.flags.sticky;
         if !tracks {
             last = 0.0;
@@ -365,10 +371,18 @@ impl Vm {
         let Some(re) = self.regex(o) else { return Ok(Value::Null) };
         let items = caps.chunks(2).map(|c| self.capture(&s, c)).collect();
         let r = self.new_array(items);
-        self.put_data(r, a::INDEX, caps[0] as f64);
-        self.put_data(r, a::INPUT, Value::Str(input));
         let groups = self.named_groups(&re, &caps, |vm, c| vm.capture(&s, c));
-        self.put_data(r, a::GROUPS, groups);
+        let (realm, shape) = self.match_shape;
+        if realm == self.realm {
+            let r = &mut self.heap[r];
+            r.shape = shape;
+            r.slots.extend_from_slice(&[Value::Num(caps[0] as f64), Value::Str(input), groups]);
+        } else {
+            self.put_data(r, a::INDEX, caps[0] as f64);
+            self.put_data(r, a::INPUT, Value::Str(input));
+            self.put_data(r, a::GROUPS, groups);
+            self.match_shape = (self.realm, self.heap[r].shape);
+        }
         if re.flags.indices {
             let pair = |vm: &mut Vm, c: &[usize]| {
                 if c[0] == NONE {
@@ -412,7 +426,7 @@ impl Vm {
         out: &mut StrBuf,
     ) -> Res<()> {
         let dollar = b'$' as u16;
-        if template.find(&"$".into(), 0).is_none() {
+        if !template.units().any(|u| u == dollar) {
             out.push_js(template);
             return Ok(());
         }
@@ -547,21 +561,26 @@ fn symbol_match(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     let s = vm.heap.str(input);
     vm.set(o, a::LAST_INDEX, Value::Num(0.0))?;
     let mut out = Vec::new();
-    let plain = vm.is_plain_regexp(o);
+    if let (true, Some(re)) = (vm.is_plain_regexp(o), vm.regex(o)) {
+        let (mut at, mut last) = (0, None);
+        while at <= s.len() {
+            let Some(c) = re.exec(&s, at, re.flags.sticky) else { break };
+            at = if c[1] == c[0] { advance(&s, c[1] as f64, unicode) as usize } else { c[1] };
+            out.push(vm.capture(&s, &c));
+            last = Some(c);
+        }
+        if let Some(c) = last {
+            vm.last_match = Some((s, c));
+        }
+        return Ok(if out.is_empty() { Value::Null } else { Value::Obj(vm.new_array(out)) });
+    }
     loop {
-        let m = if plain {
-            match vm.exec_raw(o, &s)? {
-                Some(c) => vm.capture(&s, &c),
-                None => break,
+        let m = match vm.regexp_exec(this, input)? {
+            Value::Obj(r) => {
+                let m = vm.get(r, PropKey::Index(0))?;
+                Value::Str(vm.to_string(m)?)
             }
-        } else {
-            match vm.regexp_exec(this, input)? {
-                Value::Obj(r) => {
-                    let m = vm.get(r, PropKey::Index(0))?;
-                    Value::Str(vm.to_string(m)?)
-                }
-                _ => break,
-            }
+            _ => break,
         };
         if vm.text(m).is_empty() {
             step_empty(vm, o, &s, unicode)?;
@@ -709,7 +728,7 @@ fn replace_plain(vm: &mut Vm, o: ObjId, input: StrId, s: &Str, with: Value, func
     }
     let Some(last) = found.last() else { return Ok(Value::Str(input)) };
     vm.last_match = Some((s.clone(), last.clone()));
-    let simple = !function && template.find(&"$".into(), 0).is_none();
+    let simple = !function && !template.units().any(|u| u == b'$' as u16);
     let mut out = StrBuf::new();
     let mut end = 0;
     for c in found {
