@@ -133,7 +133,7 @@ fn is_math(s: &ComputedStyle) -> bool {
 /// Tells the operators in a formula in which form they are, from the outside
 /// in, as the form of `<msub><mo>` is about where the `<msub>` is.
 pub(crate) fn forms(tree: &BoxTree, doc: &Document) -> HashMap<BoxId, Form> {
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     let shapes = Shapes { tree, doc };
     for i in 0..tree.all().count() {
         let b = tree.get(BoxId(i as u32));

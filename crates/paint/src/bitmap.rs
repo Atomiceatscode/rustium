@@ -6,7 +6,7 @@ use rustium_css::gradient::Space;
 use rustium_css::style::ColorStop;
 use rustium_css::Color;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use rustium_dom::quick::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 

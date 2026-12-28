@@ -1966,6 +1966,8 @@ const fixed = (name, get, set) => Object.defineProperty(global, name, { get, set
   Object.assign(d, Object.getOwnPropertyDescriptors(onWindows({ get top() { return N.window('top'); }, get location() { return location; }, set location(v) { location.href = v; } })));
   fixed('window', window);
   for (const [k, { get, set }] of Object.entries(d)) fixed(k, get, set);
+  N.constant('window', win);
+  N.constant('document', document);
 }
 /** Of all windows, scripts may only change the size of those that float above the others. */
 const resizeFloat = (how, w, h) => {

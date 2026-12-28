@@ -10,7 +10,7 @@ use crate::style::ComputedStyle;
 use crate::tokenizer::Token;
 use rustium_dom::{Document, NodeId};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use rustium_dom::quick::HashMap;
 use std::rc::Rc;
 
 /// What an `@container` rule asks for.
@@ -185,6 +185,13 @@ impl ComputedStyle {
         last.or_else(|| v.and_then(|v| v.iter().find_map(px))).unwrap_or(0.0)
     }
 
+    /// Whether its content counts as one of a given size.
+    pub fn has_contained_size(&self, width: bool) -> bool {
+        let c = self.containment();
+        let v = self.raw(if width { "contain-intrinsic-width" } else { "contain-intrinsic-height" });
+        (if width { c.width } else { c.height }) && !(self.skipped && self.remembered[!width as usize].is_some()) && v.is_some_and(|v| v.iter().any(|t| matches!(t, Token::Dimension(..))))
+    }
+
     fn is_named(&self, name: &str) -> bool {
         self.raw("container-name").is_some_and(|v| v.iter().any(|t| matches!(t, Token::Ident(n) if **n == *name)))
     }
@@ -320,7 +327,7 @@ impl Around<'_> {
     }
 
     fn with<T>(&self, n: NodeId, s: &ComputedStyle, f: impl FnOnce(&Substitution) -> T) -> T {
-        let none = HashMap::new();
+        let none = HashMap::default();
         let units = |t: &[Token]| units_for(s, "width", t, &self.cx);
         let styles = self.all.styles.borrow();
         let parent = self.doc.flat_parent(n).and_then(|p| styles.get(&p)).map_or(s, |p| p);

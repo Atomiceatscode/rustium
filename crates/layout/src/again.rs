@@ -130,7 +130,7 @@ impl<'a> Again<'a> {
         // than once is told apart by nothing.
         let count = last.tree.all().count();
         let mut parents = vec![NONE; count];
-        let mut places: HashMap<(NodeId, u32, Option<PseudoElement>), u32> = HashMap::with_capacity(count);
+        let mut places: HashMap<(NodeId, u32, Option<PseudoElement>), u32> = HashMap::with_capacity_and_hasher(count, Default::default());
         for (i, b) in last.tree.all().enumerate() {
             for k in &b.children {
                 if let Some(p) = parents.get_mut(k.0 as usize) {
@@ -149,7 +149,7 @@ impl<'a> Again<'a> {
             at += 1;
         }
         let same_bars = last.elements == bars.elements;
-        let mut out = Again { last, was: vec![NONE; tree.all().count()], now: vec![NONE; count], fragments: vec![None; count], styles: HashMap::new() };
+        let mut out = Again { last, was: vec![NONE; tree.all().count()], now: vec![NONE; count], fragments: vec![None; count], styles: HashMap::default() };
         // The likely partner of each box, and whether it is the same.
         let mut likely = vec![NONE; out.was.len()];
         for id in order.into_iter().rev() {

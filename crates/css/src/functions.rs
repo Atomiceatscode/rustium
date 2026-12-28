@@ -6,7 +6,7 @@ use crate::parser::{block_end, find_top_level, trim, Context};
 use crate::substitute::{braced, is_pending, is_sound, pieces};
 use crate::tokenizer::Token;
 use rustium_dom::{Document, NodeId};
-use std::collections::HashMap;
+use rustium_dom::quick::HashMap;
 use std::rc::Rc;
 
 /// The type of values that take anything.

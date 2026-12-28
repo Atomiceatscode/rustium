@@ -14,7 +14,7 @@ use rustium_css::Stylesheet;
 use rustium_dom::{Attribute, Namespace, NodeId};
 use rustium_layout::{Fragment, FragmentKind};
 use rustium_paint::{Bitmap, Canvas, Rect, Space};
-use std::collections::{HashMap, HashSet};
+use rustium_dom::quick::{HashMap, HashSet};
 use std::fmt::Write;
 use std::rc::Rc;
 
@@ -227,13 +227,13 @@ impl Core {
         }
         let wanted: HashSet<NodeId> = named.iter().map(|n| n.node).collect();
         let Some(l) = self.layout.as_ref() else { return Ok(Vec::new()) };
-        let mut found = HashMap::new();
+        let mut found = HashMap::default();
         let (sx, sy) = self.scroll.page;
         // Where the corner is that everything is placed from.
         let mut corner = (0.0, 0.0);
         if let Some(h) = host {
-            let mut own = HashMap::new();
-            places(&l.children, (-sx, -sy), &Space::IDENTITY, self, &HashSet::from([h]), &mut own);
+            let mut own = HashMap::default();
+            places(&l.children, (-sx, -sy), &Space::IDENTITY, self, &HashSet::from_iter([h]), &mut own);
             let Some(own) = own.remove(&h) else { return Err("box") };
             let r = own.rect;
             let below = rustium_paint::space_below(&own.pieces[0].0.style, &r, Space::IDENTITY);
@@ -250,7 +250,7 @@ impl Core {
             places(&l.children, (-sx, -sy), &Space::IDENTITY, self, &wanted, &mut found);
         }
         let mut states = Vec::new();
-        let mut names = HashSet::new();
+        let mut names = HashSet::default();
         let html = self.doc.document_element();
         let size = (self.viewport.width, self.viewport.height);
         for n in named {
@@ -310,9 +310,9 @@ impl Core {
             if Some(n) == self.doc.document_element() {
                 return rustium_paint::capture_page(&scene, size, self.transition.solid, fonts, &mut res);
             }
-            let mut found = HashMap::new();
+            let mut found = HashMap::default();
             let (sx, sy) = self.scroll.page;
-            places(&l.children, (-sx, -sy), &Space::IDENTITY, self, &HashSet::from([n]), &mut found);
+            places(&l.children, (-sx, -sy), &Space::IDENTITY, self, &HashSet::from_iter([n]), &mut found);
             let p = found.remove(&n)?;
             let (dx, dy) = (p.rect.x0, p.rect.y0);
             let pieces: Vec<_> = p.pieces.into_iter().map(|(f, x, y)| (f, x - dx, y - dy)).collect();
@@ -427,7 +427,7 @@ impl Core {
             self.transition.parts.push(Part { name: n.name, classes: n.classes, old: Some(state), new: None, up: n.up, nodes: [None; 5] });
         }
         if let Some(h) = self.transition.host {
-            self.shoot(h, &self.transition.key("held", 0), &HashSet::new());
+            self.shoot(h, &self.transition.key("held", 0), &HashSet::default());
             self.transition.still = true;
             self.set_scope_size(self.content_size(h));
             return Ok(());

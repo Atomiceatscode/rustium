@@ -6,7 +6,7 @@
 use crate::quirks;
 use crate::sieve::{Action, Sieve};
 use crate::tokenizer::{State, Tag, Token, Tokenizer};
-use std::collections::{HashMap, HashSet};
+use rustium_dom::quick::{HashMap, HashSet};
 use std::rc::Rc;
 use rustium_dom::{can_host_shadow, Attribute, Document, Namespace, NodeData, NodeId, QuirksMode, Shadow};
 use Namespace::{Html, MathMl, Svg};
@@ -190,7 +190,7 @@ impl TreeBuilder {
             custom: Rc::default(),
             made: Vec::new(),
             sieve: None,
-            moved: HashMap::new(),
+            moved: HashMap::default(),
             patches: Vec::new(),
             gone: Vec::new(),
             patched: false,

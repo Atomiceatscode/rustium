@@ -6,7 +6,8 @@
 use crate::fetcher::LoadId;
 use crate::saved::{is_kept, Log};
 use rustium_gate::{choices, disk, keep, pack, packs};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+use rustium_dom::quick::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};

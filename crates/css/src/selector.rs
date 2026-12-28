@@ -3,7 +3,7 @@
 use crate::parser::trim;
 use crate::tokenizer::Token;
 use rustium_dom::{Document, Element, Namespace, NodeData, NodeId, QuirksMode};
-use std::collections::HashSet;
+use rustium_dom::quick::HashSet;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +45,24 @@ pub enum Case {
     Html,
 }
 
+/// A name with its hash.
+#[derive(Clone, PartialEq)]
+pub struct Word {
+    pub text: Rc<str>,
+    pub hash: u32,
+}
+impl std::fmt::Debug for Word {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.text.fmt(f)
+    }
+}
+impl std::ops::Deref for Word {
+    type Target = Rc<str>;
+    fn deref(&self) -> &Rc<str> {
+        &self.text
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Simple {
     /// One of [`carousel`], and whether it should be so.
@@ -52,7 +70,7 @@ pub enum Simple {
     Universal,
     Type(Rc<str>),
     Id(Rc<str>),
-    Class(Rc<str>),
+    Class(Word),
     /// The namespace that the element is in, if any.
     Space(Option<Rc<str>>),
     Attr { space: AttrSpace, name: Rc<str>, op: AttrOp, value: Rc<str>, case: Case },
@@ -236,8 +254,8 @@ pub mod carousel {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Carousels {
     /// How many columns there are in elements whose columns have markers.
-    pub columns: std::collections::HashMap<NodeId, u16>,
-    pub states: std::collections::HashMap<(NodeId, Option<PseudoElement>), u8>,
+    pub columns: rustium_dom::quick::HashMap<NodeId, u16>,
+    pub states: rustium_dom::quick::HashMap<(NodeId, Option<PseudoElement>), u8>,
 }
 
 /// Compound selectors are stored right to left. Each entry carries the
@@ -777,7 +795,7 @@ impl<'a> Parser<'a> {
                     self.p += 2;
                     *spec += pack(0, 1, 0);
                     self.put_name(".", n);
-                    out.push(Simple::Class(n.clone()));
+                    out.push(Simple::Class(Word { hash: rustium_dom::name_hash(rustium_dom::CLASS, n), text: n.clone() }));
                 }
                 Token::OpenSquare => {
                     let end = self.block_end();
@@ -1597,9 +1615,7 @@ fn matches_simple(s: &Simple, doc: &Document, n: NodeId, e: &Element, ctx: &Matc
             }
         }
         Simple::Id(id) => e.attr("id").is_some_and(|v| v == &**id || (quirks && v.eq_ignore_ascii_case(id))),
-        Simple::Class(c) => e.seen("class").is_some_and(|v| {
-            v.split_ascii_whitespace().any(|x| x == &**c || (quirks && x.eq_ignore_ascii_case(c)))
-        }),
+        Simple::Class(c) => e.has_class(c, c.hash, quirks),
         Simple::Space(want) => doc.namespace_uri(e.ns).unwrap_or("") == want.as_deref().unwrap_or(""),
         Simple::Attr { space, name, op, value, case } => {
             let html = e.ns == Namespace::Html;

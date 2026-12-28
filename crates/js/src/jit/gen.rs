@@ -198,11 +198,11 @@ fn is_native(op: &Op) -> bool {
         Add { .. } | Sub { .. } | Mul { .. } | Div { .. } | Mod { .. } | AddInt { .. } | Inc { .. } | Dec { .. } => true,
         Shl { .. } | Shr { .. } | UShr { .. } | And { .. } | Or { .. } | Xor { .. } | BitNot { .. } => true,
         Lt { .. } | Gt { .. } | Le { .. } | Ge { .. } | Eq { .. } | Ne { .. } | StrictEq { .. } | StrictNe { .. } => true,
-        ToNumeric { .. } | Neg { .. } | Plus { .. } | Not { .. } => true,
+        TypeIs { .. } | ToNumeric { .. } | Neg { .. } | Plus { .. } | Not { .. } => true,
         Jump { .. } | Loop { .. } | JTrue { .. } | JFalse { .. } | JNullish { .. } | JNotNullish { .. } => true,
         JUndef { .. } | JNotUndef { .. } | JNotInt { .. } | JStrictEq { .. } | JStrictNe { .. } => true,
         JLt { .. } | JNotLt { .. } | JLe { .. } | JNotLe { .. } | JGt { .. } | JNotGt { .. } | JGe { .. } | JNotGe { .. } => true,
-        GetGlobal { c, .. } | GetProp { c, .. } | SetProp { c, .. } | InitProp { c, .. } => *c != NO_CACHE,
+        GetGlobal { c, .. } | GetGlobalOr { c, .. } | GetProp { c, .. } | SetProp { c, .. } | InitProp { c, .. } => *c != NO_CACHE,
         Call { .. } | New { .. } | Super { .. } | Return { .. } => true,
         _ => has_step(op),
     }
@@ -629,6 +629,44 @@ impl Gen<'_> {
         self.asm.jmp(no);
     }
 
+    /// Goes to one of two places by what `typeof` gives.
+    fn type_is(&mut self, s: Reg, t: Type, yes: Label, no: Label) {
+        if self.known.has(s) {
+            return self.asm.jmp(if t == Type::Number { yes } else { no });
+        }
+        let wanted = match t {
+            Type::Undefined => UNDEFINED,
+            Type::Boolean => BOOL,
+            Type::Number => NUM,
+            Type::String => STR,
+            Type::Symbol => 6,
+            Type::BigInt => 7,
+            Type::Object => NULL,
+            Type::Function => OBJ,
+        };
+        self.asm.load(RAX, tag(s));
+        self.asm.alu_int(CMP, false, RAX, wanted);
+        if !matches!(t, Type::Undefined | Type::Object | Type::Function) {
+            self.asm.jcc(Cc::E, yes);
+            return self.asm.jmp(no);
+        }
+        if t != Type::Function {
+            self.asm.jcc(Cc::E, yes);
+            self.asm.alu_int(CMP, false, RAX, OBJ);
+        }
+        self.asm.jcc(Cc::NE, no);
+        // Some objects say they are something else.
+        let slow = self.slow();
+        self.asm.load32(RAX, payload(s));
+        self.object_at(RAX);
+        let common = if t == Type::Object { yes } else { no };
+        for (kind, to) in [(CLOSURE_KIND, if t == Type::Function { yes } else { no }), (ORDINARY_KIND, common), (ARRAY_KIND, common)] {
+            self.asm.alu_mem_int(CMP, false, M(RAX, KIND), kind);
+            self.asm.jcc(Cc::E, to);
+        }
+        self.asm.jmp(slow);
+    }
+
     /// Goes to one of two places by whether a register counts as true.
     fn truth(&mut self, s: Reg, yes: Label, no: Label) {
         if self.known.has(s) {
@@ -982,8 +1020,9 @@ impl Gen<'_> {
         let typed = self.asm.label();
         self.index(k);
         self.object(o);
-        self.asm.alu_mem_int(CMP, true, M(RAX, ELEMS - 8), 0);
-        self.asm.jcc(Cc::NE, slow);
+        // Frozen ones come second.
+        self.asm.alu_mem_int(CMP, true, M(RAX, ELEMS - 8), !write as i32);
+        self.asm.jcc(Cc::A, slow);
         self.asm.alu_mem(CMP, true, RCX, M(RAX, ELEMS + self.vec.len));
         self.asm.jcc(Cc::AE, typed);
         if write {
@@ -1091,7 +1130,7 @@ impl Gen<'_> {
                 let m = self.variable(depth, i, true);
                 self.copy(m, tag(s));
             }
-            Op::GetGlobal { d, c, .. } => self.global(d, c),
+            Op::GetGlobal { d, c, .. } | Op::GetGlobalOr { d, c, .. } => self.global(d, c),
 
             Op::Add { d, a, b } => self.arith(0x58, d, a, b),
             Op::AddAny { d, a, b } => {
@@ -1165,6 +1204,7 @@ impl Gen<'_> {
                 self.asm.xorps(0, x);
                 self.set_num(d, 0);
             }
+            Op::TypeIs { d, s, t, not } => self.choose(d, not, |g, yes, no| g.type_is(s, t, yes, no)),
             Op::Not { d, s } => self.choose(d, true, |g, yes, no| g.truth(s, yes, no)),
 
             Op::Jump { to } => self.asm.jmp(self.places[to as usize]),

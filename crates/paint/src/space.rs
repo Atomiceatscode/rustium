@@ -299,8 +299,8 @@ fn scale([x, y, z]: [f32; 3]) -> Space {
 }
 
 /// The tangent of an angle in degrees.
-fn slope(degrees: f32) -> f32 {
-    (degrees as f64).to_radians().tan() as f32
+fn slope(degrees: f64) -> f32 {
+    degrees.to_radians().tan() as f32
 }
 
 pub fn transform_list(l: &[Transform], w: f32, h: f32) -> Space {
@@ -313,6 +313,7 @@ pub fn transform_list(l: &[Transform], w: f32, h: f32) -> Space {
             Transform::Translate3(x, y, z) => Space::translate(x.resolve(w), y.resolve(h), *z),
             Transform::Scale3(v) => scale(*v),
             Transform::Rotate3(v) => Space::rotate(*v),
+            Transform::TranslateOn(..) | Transform::ScaleOn(..) | Transform::RotateOn(..) => transform_list(&[t.plain()], w, h),
             Transform::Matrix3(v) => Space(*v),
             Transform::Perspective(d) => d.map_or(Space::IDENTITY, Space::perspective),
             Transform::SkewX(x) => Matrix([1.0, 0.0, slope(*x), 1.0, 0.0, 0.0]).into(),
@@ -333,7 +334,10 @@ pub fn transform_list(l: &[Transform], w: f32, h: f32) -> Space {
                     let plain = |s: &Space| s.projection().affine().unwrap_or(Matrix::IDENTITY);
                     mix_matrices(plain(&a), plain(&b), *p).into()
                 } else {
-                    mix(&a, &b, *p)
+                    let mut m = mix(&a, &b, *p);
+                    // What is left of nothing after all these steps.
+                    m.0.iter_mut().filter(|v| v.abs() < 1e-7).for_each(|v| *v = 0.0);
+                    m
                 }
             }
         })

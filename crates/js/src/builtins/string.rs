@@ -163,7 +163,7 @@ pub fn install(vm: &mut Vm) {
         if let Kind::StringIter { next, .. } = &mut vm.heap[o].kind {
             *next += n;
         }
-        let v = vm.new_str(s.slice(i, i + n));
+        let v = vm.new_slice(&s, i, i + n);
         Ok(vm.iter_result(v, false))
     });
     vm.tag(i, "String Iterator");
@@ -596,19 +596,19 @@ fn split(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     let mut out = Vec::new();
     if t.is_empty() {
         for i in 0..s.len().min(limit) {
-            out.push(vm.new_str(s.slice(i, i + 1)));
+            out.push(vm.new_slice(&s, i, i + 1));
         }
         return Ok(Value::Obj(vm.new_array(out)));
     }
     let mut from = 0;
     while let Some(i) = s.find(&t, from) {
-        out.push(vm.new_str(s.slice(from, i)));
+        out.push(vm.new_slice(&s, from, i));
         if out.len() >= limit {
             return Ok(Value::Obj(vm.new_array(out)));
         }
         from = i + t.len();
     }
-    out.push(vm.new_str(s.slice(from, s.len())));
+    out.push(vm.new_slice(&s, from, s.len()));
     Ok(Value::Obj(vm.new_array(out)))
 }
 

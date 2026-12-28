@@ -1,6 +1,6 @@
 //! Places in scrolling boxes that they come to rest at.
 
-use std::collections::{HashMap, HashSet};
+use rustium_dom::quick::{HashMap, HashSet};
 use std::rc::Rc;
 
 use rustium_css::style::{ComputedStyle, Position};
@@ -287,11 +287,11 @@ impl Core {
             }
             f.children.iter().for_each(|c| visit(c, out, first));
         }
-        let mut out: HashMap<At, Snap> = HashMap::new();
-        let Some(l) = &self.layout else { return HashMap::new() };
+        let mut out: HashMap<At, Snap> = HashMap::default();
+        let Some(l) = &self.layout else { return HashMap::default() };
         let (mut found, mut first) = (Vec::new(), Vec::new());
         visit(l, &mut found, &mut first);
-        let mut begins: HashMap<At, NodeId> = HashMap::new();
+        let mut begins: HashMap<At, NodeId> = HashMap::default();
         for n in first {
             if let Some((at, _)) = self.caught_by(n).filter(|c| !self.snaps.moved.contains(&c.0)) {
                 begins.entry(at).or_insert(n);
@@ -321,7 +321,7 @@ impl Core {
             let (r, pad) = (self.scroll_range(), sides_of(s, "scroll-padding", (w, h)));
             out.insert(None, Snap { size: [w, h], pad: [[pad[3], pad[1]], [pad[0], pad[2]]], min: [r.x0, r.y0], max: [r.x1, r.y1], on, near, upright, pair, ..Default::default() });
         }
-        let mut origins = HashMap::new();
+        let mut origins = HashMap::default();
         for (n, f) in found {
             let ((on, near, upright, pair), Some(r)) = (kind(&f.style), rects.get(&n)) else { continue };
             if on == [false; 2] && !begins.contains_key(&Some(n)) {
@@ -336,7 +336,7 @@ impl Core {
             out.insert(Some(n), Snap { size: [w, h], pad: [[pad[3], pad[1]], [pad[0], pad[2]]], min: [range.x0, range.y0], max: [range.x1, range.y1], on, near, upright, pair, ..Default::default() });
         }
         if out.is_empty() {
-            return HashMap::new();
+            return HashMap::default();
         }
         for n in self.doc.flat_descendants(self.doc.page) {
             let Some(s) = styles.get(n) else { continue };

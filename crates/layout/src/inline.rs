@@ -808,7 +808,7 @@ impl Layouter<'_> {
         let mut starts = Vec::new();
         let mut beside = (0.0, 0.0);
         // Atomic boxes, laid out when first reached.
-        let mut atoms: HashMap<usize, Fragment> = HashMap::new();
+        let mut atoms: HashMap<usize, Fragment> = HashMap::default();
         // Inline boxes that continue from the previous line.
         let mut open: Vec<BoxId> = Vec::new();
         let mut placed_floats = 0;
@@ -1092,7 +1092,7 @@ impl Layouter<'_> {
         crate::decor::inset_lines(&mut out.children, &starts, &self.decorations, style.text.rtl);
         self.decorations = around;
         if std::mem::take(&mut self.sliced) {
-            let mut widths = HashMap::new();
+            let mut widths = HashMap::default();
             join_pieces(&mut out.children, &mut widths, true);
             join_pieces(&mut out.children, &mut widths, false);
         }
@@ -1871,9 +1871,14 @@ impl Layouter<'_> {
         // For each box whether it starts and ends here.
         let whole = |b: BoxId| self.style(b).repeats_edges();
         let mut edges: Vec<(BoxId, bool, bool)> = open.iter().map(|&b| (b, whole(b), whole(b))).collect();
+        // Isolated text does not mix with what is next to it.
+        let alone = |b: BoxId| matches!(self.style(b).unicode_bidi, UnicodeBidi::Isolate | UnicodeBidi::IsolateOverride | UnicodeBidi::Plaintext);
         for (i, s) in line.iter().enumerate() {
             match s.kind {
                 Kind::Open(b) => {
+                    if alone(b) {
+                        pieces.push(Piece { item: None, level: s.level, path: path.clone() });
+                    }
                     path.push(b);
                     edges.push((b, true, whole(b)));
                 }
@@ -1882,6 +1887,9 @@ impl Layouter<'_> {
                         pieces.push(Piece { item: None, level: s.level, path: path.clone() });
                     }
                     path.pop();
+                    if alone(b) {
+                        pieces.push(Piece { item: None, level: s.level, path: path.clone() });
+                    }
                     edges.iter_mut().filter(|e| e.0 == b).for_each(|e| e.2 = true);
                 }
                 Kind::Float(_) | Kind::Break(None) => {}

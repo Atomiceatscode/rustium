@@ -45,7 +45,7 @@ pub fn supports(name: &str, value: &[Token]) -> bool {
 /// Whether the engine does anything with a property.
 pub fn is_known(name: &str) -> bool {
     thread_local! {
-        static KNOWN: std::cell::RefCell<std::collections::HashMap<Box<str>, bool>> = Default::default();
+        static KNOWN: std::cell::RefCell<rustium_dom::quick::HashMap<Box<str>, bool>> = Default::default();
     }
     if let Some(k) = KNOWN.with(|m| m.borrow().get(name).copied()) {
         return k;
@@ -1358,8 +1358,8 @@ fn apply_known(s: &mut ComputedStyle, name: &str, value: &[Token], ctx: &ApplyCo
             set!(s.text_mut().border_collapse, v)
         }
         "border-spacing" => {
-            let x = c.length()?;
-            let y = if c.done() { x } else { c.length()? };
+            let x = c.length()?.max(0.0);
+            let y = if c.done() { x } else { c.length()?.max(0.0) };
             set!(s.text_mut().border_spacing, (x, y))
         }
         "caption-side" => {
@@ -2103,7 +2103,7 @@ fn align(name: &str, c: &mut Cur) -> Option<Alignment> {
         Align::Center | Align::Start | Align::End | Align::FlexStart | Align::FlexEnd | Align::FlowStart | Align::FlowEnd => true,
         Align::Left | Align::Right => across,
         Align::SelfStart | Align::SelfEnd => !content,
-        Align::AnchorCenter => !content,
+        Align::AnchorCenter => !content && name != "justify-items",
         _ => false,
     };
     let legacy = safe.is_none() && name == "justify-items" && matches!(to, Align::Left | Align::Right | Align::Center) && c.eat_ident("legacy");
@@ -2143,6 +2143,14 @@ fn transform(c: &mut Cur, out: &mut Vec<Transform>) -> Option<()> {
         a.eat(&Token::Comma);
         v
     };
+    // Close to a right angle, small differences become large ones.
+    let exact = |a: &mut Cur| {
+        let v = match a.peek() {
+            Some(Token::Dimension(v, u)) if u.eq_ignore_ascii_case("rad") => Some((*v as f64).to_degrees()),
+            _ => None,
+        };
+        turn(a).map(|t| v.unwrap_or(t as f64))
+    };
     let len = |a: &mut Cur| {
         let v = a.lp();
         a.eat(&Token::Comma);
@@ -2153,15 +2161,15 @@ fn transform(c: &mut Cur, out: &mut Vec<Transform>) -> Option<()> {
             let x = len(&mut a)?;
             Transform::Translate(x, len(&mut a).unwrap_or(Lp::ZERO))
         }
-        "translatex" => Transform::Translate(len(&mut a)?, Lp::ZERO),
-        "translatey" => Transform::Translate(Lp::ZERO, len(&mut a)?),
+        "translatex" => Transform::TranslateOn(0, len(&mut a)?),
+        "translatey" => Transform::TranslateOn(1, len(&mut a)?),
         "scale" => {
             let x = num(&mut a)?;
             Transform::Scale(x, num(&mut a).unwrap_or(x))
         }
-        "scalex" => Transform::Scale(num(&mut a)?, 1.0),
-        "scaley" => Transform::Scale(1.0, num(&mut a)?),
-        "rotate" | "rotatez" => Transform::Rotate(turn(&mut a)?),
+        "scalex" => Transform::ScaleOn(0, num(&mut a)?),
+        "scaley" => Transform::ScaleOn(1, num(&mut a)?),
+        "rotate" => Transform::Rotate(turn(&mut a)?),
         "matrix" => {
             let mut m = [0.0; 6];
             for v in &mut m {
@@ -2169,10 +2177,11 @@ fn transform(c: &mut Cur, out: &mut Vec<Transform>) -> Option<()> {
             }
             Transform::Matrix(m)
         }
-        "translatez" => Transform::Translate3(Lp::ZERO, Lp::ZERO, a.length()?),
-        "scalez" => Transform::Scale3([1.0, 1.0, num(&mut a)?]),
-        "rotatex" => Transform::Rotate3([1.0, 0.0, 0.0, turn(&mut a)?]),
-        "rotatey" => Transform::Rotate3([0.0, 1.0, 0.0, turn(&mut a)?]),
+        "translatez" => Transform::TranslateOn(2, Lp::px(a.length()?)),
+        "scalez" => Transform::ScaleOn(2, num(&mut a)?),
+        "rotatex" => Transform::RotateOn(0, turn(&mut a)?),
+        "rotatey" => Transform::RotateOn(1, turn(&mut a)?),
+        "rotatez" => Transform::RotateOn(2, turn(&mut a)?),
         "rotate3d" => Transform::Rotate3([num(&mut a)?, num(&mut a)?, num(&mut a)?, turn(&mut a)?]),
         "translate3d" => Transform::Translate3(len(&mut a)?, len(&mut a)?, a.length()?),
         "scale3d" => Transform::Scale3([num(&mut a)?, num(&mut a)?, num(&mut a)?]),
@@ -2188,11 +2197,11 @@ fn transform(c: &mut Cur, out: &mut Vec<Transform>) -> Option<()> {
             Transform::Perspective(if a.eat_ident("none") { None } else { Some(a.length().filter(|_| !negative)?) })
         }
         "skew" => {
-            let x = turn(&mut a)?;
-            Transform::Skew(x, turn(&mut a).unwrap_or(0.0))
+            let x = exact(&mut a)?;
+            Transform::Skew(x, exact(&mut a).unwrap_or(0.0))
         }
-        "skewx" => Transform::SkewX(turn(&mut a)?),
-        "skewy" => Transform::SkewY(turn(&mut a)?),
+        "skewx" => Transform::SkewX(exact(&mut a)?),
+        "skewy" => Transform::SkewY(exact(&mut a)?),
         _ => return None,
     });
     Some(())

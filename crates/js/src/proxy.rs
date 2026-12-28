@@ -294,6 +294,16 @@ impl Vm {
 
     // ---- descriptors as objects ---------------------------------------
 
+    /// A property if there is one.
+    fn field(&mut self, o: ObjId, name: Atom) -> Res<Option<Value>> {
+        match self.lookup(o, name.into())? {
+            Ok(None) => return Ok(None),
+            Ok(Some((_, p))) if !p.is_accessor() => return Ok(Some(p.value)),
+            _ => {}
+        }
+        if self.has_property(o, name.into())? { self.get(o, name).map(Some) } else { Ok(None) }
+    }
+
     pub fn to_descriptor(&mut self, v: Value) -> Res<Desc> {
         let Value::Obj(o) = v else {
             let what = self.describe(v);
@@ -301,23 +311,18 @@ impl Vm {
         };
         let mut d = Desc::default();
         for (name, bit) in [(a::ENUMERABLE, E), (a::CONFIGURABLE, C)] {
-            if self.has_property(o, name.into())? {
-                let v = self.get(o, name)?;
+            if let Some(v) = self.field(o, name)? {
                 d.has |= bit;
                 d.attrs |= if self.truthy(v) { bit } else { 0 };
             }
         }
-        if self.has_property(o, a::VALUE.into())? {
-            d.value = Some(self.get(o, a::VALUE)?);
-        }
-        if self.has_property(o, a::WRITABLE.into())? {
-            let v = self.get(o, a::WRITABLE)?;
+        d.value = self.field(o, a::VALUE)?;
+        if let Some(v) = self.field(o, a::WRITABLE)? {
             d.has |= W;
             d.attrs |= if self.truthy(v) { W } else { 0 };
         }
         for (name, setter) in [(a::GET, false), (a::SET, true)] {
-            if self.has_property(o, name.into())? {
-                let f = self.get(o, name)?;
+            if let Some(f) = self.field(o, name)? {
                 if !f.is_undefined() && !self.is_callable(f) {
                     let (w, what) = (if setter { "Setter" } else { "Getter" }, self.describe(f));
                     return Err(self.type_error(format!("{w} must be a function: {what}")));

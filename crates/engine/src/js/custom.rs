@@ -2,7 +2,8 @@
 
 use super::classes as c;
 use super::*;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
+use rustium_dom::quick::HashSet;
 
 /// What scripts want to hear about.
 #[derive(Clone, Copy, PartialEq)]
@@ -107,7 +108,7 @@ impl Registry {
             (d.ctor, d.calls) = (ObjId(u32::MAX), [Value::Undefined; CALLS]);
         }
         for s in self.scopes.iter_mut().filter(|s| s.realm == realm) {
-            *s = Scope { object: Value::Undefined, realm: u32::MAX, global: s.global, names: HashMap::new(), ctors: HashMap::new() };
+            *s = Scope { object: Value::Undefined, realm: u32::MAX, global: s.global, names: HashMap::default(), ctors: HashMap::default() };
         }
     }
     /// Whether anything is defined at all.
@@ -380,7 +381,7 @@ fn new_registry(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     let (page, realm) = (page(vm), vm.realm);
     let r = &mut js(vm).custom;
     let i = r.scopes.len() as u32;
-    r.scopes.push(Scope { object: arg(args, 0), realm, global, names: HashMap::new(), ctors: HashMap::new() });
+    r.scopes.push(Scope { object: arg(args, 0), realm, global, names: HashMap::default(), ctors: HashMap::default() });
     if global {
         r.globals.insert(page, i);
     }
@@ -771,6 +772,7 @@ pub(crate) fn parsed(vm: &mut Vm, n: NodeId) {
     core_.doc.detach(n);
     if let Some(e) = core_.doc.element_mut(n) {
         e.attrs.clear();
+        e.rename();
     }
     let page = page(vm);
     node::own(core(vm), n, page);

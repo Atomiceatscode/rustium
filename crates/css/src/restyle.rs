@@ -6,9 +6,9 @@ use crate::cascade::{Animator, StyleTree, Stylist};
 use crate::selector::{Combinator, MatchContext, PseudoElement, Selector, Simple};
 use crate::style::{ComputedStyle, Display};
 use crate::values::FontUnits;
-use rustium_dom::{Document, NodeId};
+use rustium_dom::quick::{HashMap, HashSet};
+use rustium_dom::{name_hash, Document, NodeId, ATTRIBUTE, CLASS, ID, TYPE};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// Something that selectors ask about an element and that can change.
@@ -23,10 +23,10 @@ pub enum Feature {
     Focus,
     Target,
     Defined,
-    /// Which place it has among its siblings, and which one is before it.
-    Order,
     /// Which way the text goes.
     Direction,
+    /// Whether there is something in it.
+    Empty,
     /// Other states, most of which follow from attributes.
     State,
 }
@@ -91,19 +91,15 @@ fn address(l: &HasList) -> usize {
     Rc::as_ptr(l) as *const u8 as usize
 }
 
-/// What an element must have for a selector to end at it. Any of these will do.
+/// What an element must have for a selector to end at it, as
+/// [hashes](rustium_dom::name_hash). Any of these will do.
 #[derive(Clone, Default, Debug)]
-struct Ends {
-    ids: HashSet<String>,
-    classes: HashSet<String>,
-    attributes: HashSet<String>,
-    types: HashSet<String>,
-}
+struct Ends(HashSet<u32>);
 impl Ends {
     /// Finds them for the last part of a selector, if it is about something
     /// that is easy to see.
     fn of(simples: &[Simple]) -> Option<Ends> {
-        let lower = |s: &str| HashSet::from([s.to_ascii_lowercase()]);
+        let one = |kind: u8, s: &str| Ends(HashSet::from_iter([name_hash(kind, s)]));
         let mut best = (0, Ends::default());
         let mut found = |rank: u8, e: Ends| {
             if rank > best.0 {
@@ -112,10 +108,10 @@ impl Ends {
         };
         for s in simples {
             match s {
-                Simple::Id(i) => found(5, Ends { ids: lower(i), ..Default::default() }),
-                Simple::Class(c) => found(4, Ends { classes: lower(c), ..Default::default() }),
-                Simple::Attr { name, .. } => found(3, Ends { attributes: lower(name), ..Default::default() }),
-                Simple::Type(t) => found(1, Ends { types: lower(t), ..Default::default() }),
+                Simple::Id(i) => found(5, one(ID, i)),
+                Simple::Class(c) => found(4, one(CLASS, c)),
+                Simple::Attr { name, .. } => found(3, one(ATTRIBUTE, name)),
+                Simple::Type(t) => found(1, one(TYPE, t)),
                 Simple::Is(l) | Simple::Where(l) => {
                     let mut all = Ends::default();
                     let known = l.iter().all(|s| s.compounds.first().and_then(|c| Ends::of(&c.0)).map(|e| all.extend(&e)).is_some());
@@ -131,23 +127,30 @@ impl Ends {
         (best.0 > 0).then_some(best.1)
     }
     fn extend(&mut self, o: &Ends) {
-        self.ids.extend(o.ids.iter().cloned());
-        self.classes.extend(o.classes.iter().cloned());
-        self.attributes.extend(o.attributes.iter().cloned());
-        self.types.extend(o.types.iter().cloned());
+        self.0.extend(&o.0);
     }
     fn fits(&self, doc: &Document, n: NodeId) -> bool {
-        let Some(e) = doc.element(n) else { return false };
-        let has = |set: &HashSet<String>, s: &str| {
-            !set.is_empty() && if s.bytes().any(|b| b.is_ascii_uppercase()) { set.contains(&s.to_ascii_lowercase()) } else { set.contains(s) }
-        };
-        has(&self.types, &e.name)
-            || e.attrs.iter().any(|a| {
-                has(&self.attributes, &a.name)
-                    || a.name.eq_ignore_ascii_case("class") && !self.classes.is_empty() && a.value.split_ascii_whitespace().any(|c| has(&self.classes, c))
-                    || a.name.eq_ignore_ascii_case("id") && has(&self.ids, &a.value)
-            })
+        !self.0.is_empty() && doc.element(n).is_some_and(|e| e.names().iter().any(|h| self.0.contains(h)))
     }
+    /// Stands for all of them in any order.
+    fn digest(&self) -> u64 {
+        self.0.iter().fold(self.0.len() as u64, |d, &h| d.wrapping_add((h as u64 | 1 << 40).wrapping_mul(0x9e37_79b9_7f4a_7c15)))
+    }
+}
+
+/// What else is asked of an element and of its parent.
+#[derive(Clone, Copy)]
+struct Near<'a> {
+    own: Option<&'a Ends>,
+    up: Option<&'a Ends>,
+}
+
+/// What depends on the order of the children of an element, if one of them and
+/// the element itself are like this.
+struct Order {
+    own: Option<Ends>,
+    up: Option<Ends>,
+    ends: Ends,
 }
 
 /// What depends on a feature.
@@ -166,6 +169,9 @@ pub(crate) struct Features {
     /// What the order of children matters to beyond themselves, and to which
     /// of them or to all.
     whole: (u8, Ends, bool),
+    /// The parents in which it matters to all of them.
+    under: Ends,
+    orders: HashMap<(u64, u64), Order>,
     /// Which elements depend on the result of a `:has()`.
     has: HashMap<usize, u8>,
     /// Element names inside `:has()`.
@@ -189,12 +195,13 @@ impl Features {
 
     /// `ends` says what the whole selector that this is part of is about, and
     /// `around` what else is asked of the same element.
-    fn selector(&mut self, s: &Selector, base: u8, ends: Option<&Ends>, around: Option<&Ends>) {
+    fn selector(&mut self, s: &Selector, base: u8, ends: Option<&Ends>, around: Option<Near>) {
         let mut path = 0;
         for (i, (simples, comb)) in s.compounds.iter().enumerate() {
             let bits = if i == 0 { base } else { base & !OWN | path };
-            let own = Ends::of(simples);
-            let own = own.as_ref().or(around.filter(|_| i == 0));
+            let (own, up) = (Ends::of(simples), s.compounds.get(i + 1).filter(|_| *comb == Combinator::Child).and_then(|c| Ends::of(&c.0)));
+            let around = around.filter(|_| i == 0);
+            let own = Near { own: own.as_ref().or(around.and_then(|a| a.own)), up: up.as_ref().or(around.and_then(|a| a.up)) };
             for s in simples {
                 self.simple(s, bits, ends, own);
             }
@@ -211,7 +218,7 @@ impl Features {
         }
     }
 
-    fn simple(&mut self, s: &Simple, bits: u8, ends: Option<&Ends>, own: Option<&Ends>) {
+    fn simple(&mut self, s: &Simple, bits: u8, ends: Option<&Ends>, own: Near) {
         let lower = |s: &str| s.to_ascii_lowercase();
         let f = match s {
             Simple::Class(c) => Feature::Class(lower(c)),
@@ -243,7 +250,7 @@ impl Features {
                 }
                 // `:not()` is true for what lacks a feature.
                 self.has_any |= bits & HAS != 0 && matches!(s, Simple::Not(_));
-                return l.iter().for_each(|s| self.selector(s, bits, ends, own));
+                return l.iter().for_each(|s| self.selector(s, bits, ends, Some(own)));
             }
             Simple::Host(l) => {
                 return l
@@ -262,7 +269,7 @@ impl Features {
                 self.ordered(bits, ends, own);
                 // What it is about can change the place of any sibling.
                 let bits = if bits & HAS != 0 { bits } else { bits | SIBLINGS };
-                return l.iter().for_each(|s| self.selector(s, bits, ends, own));
+                return l.iter().for_each(|s| self.selector(s, bits, ends, Some(own)));
             }
             Simple::Universal
             | Simple::Space(_)
@@ -270,7 +277,6 @@ impl Features {
             | Simple::Anchor
             | Simple::Nth { .. }
             | Simple::OnlyOfType
-            | Simple::Empty
             | Simple::Root
             | Simple::Scope => {
                 self.has_any |= bits & HAS != 0;
@@ -279,6 +285,10 @@ impl Features {
                 }
                 return;
             }
+            Simple::Empty => {
+                self.has_any |= bits & HAS != 0;
+                Feature::Empty
+            }
             Simple::Never | Simple::Moving(_) => return,
             _ => Feature::State,
         };
@@ -286,17 +296,23 @@ impl Features {
     }
 
     /// Notes what depends on the place of an element for which `own` holds.
-    fn ordered(&mut self, bits: u8, ends: Option<&Ends>, own: Option<&Ends>) {
+    fn ordered(&mut self, bits: u8, ends: Option<&Ends>, own: Near) {
         if bits & HAS != 0 {
             return;
         }
-        if ends.is_some() || bits & FAR == 0 {
-            return self.reach(Feature::Order, bits, ends);
+        if bits & FAR == 0 {
+            return;
+        }
+        if let Some(ends) = ends {
+            let digest = |e: Option<&Ends>| e.map_or(0, Ends::digest);
+            let new = || Order { own: own.own.cloned(), up: own.up.cloned(), ends: Ends::default() };
+            return self.orders.entry((digest(own.own), digest(own.up))).or_insert_with(new).ends.extend(ends);
         }
         self.whole.0 |= bits;
         match own {
-            Some(e) => self.whole.1.extend(e),
-            None => self.whole.2 = true,
+            Near { own: Some(e), .. } => self.whole.1.extend(e),
+            Near { up: Some(e), .. } => self.under.extend(e),
+            _ => self.whole.2 = true,
         }
     }
 
@@ -333,15 +349,20 @@ impl Features {
     /// The children of a node have another order.
     fn touch_order(&self, t: &mut Touched, doc: &Document, parent: NodeId) {
         let (far, some, all) = &self.whole;
+        let all = *all || self.under.fits(doc, parent);
         for &c in doc.children(parent).iter().filter(|&&c| doc.element(c).is_some()) {
-            t.add(c, if *far != 0 && (*all || some.fits(doc, c)) { far | OWN } else { OWN });
+            t.add(c, if *far != 0 && (all || some.fits(doc, c)) { far | OWN } else { OWN });
         }
-        let Some(r) = self.scopes.get(&Feature::Order) else { return };
-        // Whatever is further away is in the parent, too.
-        for (_, ends) in &r.some {
-            if !t.some.iter().any(|s| s.0 == parent && s.1 == BELOW && Rc::ptr_eq(&s.2, ends)) {
-                t.some.push((parent, BELOW, ends.clone()));
-            }
+        if self.orders.is_empty() {
+            return;
+        }
+        let inside: HashSet<u32> = doc.children(parent).iter().filter_map(|&c| doc.element(c)).flat_map(|e| e.names()).copied().collect();
+        let fits = |o: &&Order| o.own.as_ref().is_none_or(|e| e.0.iter().any(|h| inside.contains(h))) && o.up.as_ref().is_none_or(|e| e.fits(doc, parent));
+        let mut ends = Ends::default();
+        self.orders.values().filter(fits).for_each(|o| ends.extend(&o.ends));
+        if !ends.0.is_empty() {
+            // Whatever is further away is in the parent, too.
+            t.some.push((parent, BELOW, Rc::new(ends)));
         }
     }
 
@@ -376,7 +397,7 @@ impl Features {
 }
 
 /// What has changed since the last styling.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Touched {
     marks: HashMap<NodeId, u8>,
     /// Only some of what is there.
@@ -384,6 +405,8 @@ pub struct Touched {
     /// Where something changed that `:has()` can ask for.
     has: Vec<NodeId>,
     removed: Vec<NodeId>,
+    /// Whose children have another order.
+    ordered: HashSet<NodeId>,
 }
 
 impl Touched {
@@ -518,7 +541,7 @@ impl Stylist {
         }
         let flags = self.log.flags(parent);
         if flags & ORDER != 0 && nodes.iter().any(|&n| doc.element(n).is_some()) {
-            self.features().touch_order(t, doc, parent);
+            t.ordered.insert(parent);
         }
         self.touch_text(t, doc, parent);
         // What changed before in something that goes counts here.
@@ -536,7 +559,7 @@ impl Stylist {
     /// The text in an element has changed.
     pub fn touch_text(&self, t: &mut Touched, doc: &Document, parent: NodeId) {
         if self.log.flags(parent) & EMPTY != 0 {
-            t.add(parent, OWN | BELOW | AFTER);
+            self.features().touch(t, parent, &Feature::Empty);
         }
         // Text decides the direction of what is around it.
         let bits = self.features().scope(&Feature::Direction);
@@ -564,6 +587,9 @@ impl Stylist {
         anim: &dyn Animator,
     ) -> Option<HashSet<NodeId>> {
         let root = doc.document_element()?;
+        let mut all = touched.clone();
+        touched.ordered.iter().for_each(|&p| self.features().touch_order(&mut all, doc, p));
+        let touched = &all;
         if self.containers.styled
             || tree.get(root).is_none()
             || touched.marks.contains_key(&root) && touched.marks[&root] & BELOW != 0
@@ -581,7 +607,7 @@ impl Stylist {
         }
 
         // The elements to style, and whether with all in them.
-        let mut marks: HashMap<NodeId, bool> = HashMap::new();
+        let mut marks: HashMap<NodeId, bool> = HashMap::default();
         let mut mark = |n: NodeId, below: bool| *marks.entry(n).or_default() |= below;
         let mut spread = |n: NodeId, bits: u8| {
             if bits & OWN != 0 || bits & BELOW != 0 {
@@ -602,7 +628,11 @@ impl Stylist {
         };
         touched.marks.iter().for_each(|(&n, &bits)| spread(n, bits));
         moved.iter().for_each(|&n| spread(n, OWN));
+        let mut some: HashMap<(NodeId, u8), Ends> = HashMap::default();
         for (n, bits, ends) in &touched.some {
+            some.entry((*n, *bits)).or_default().extend(ends);
+        }
+        for ((n, bits), ends) in &some {
             let all = doc.parent(*n).map_or(&[][..], |p| doc.children(p));
             let near = if bits & SIBLINGS != 0 {
                 all
@@ -625,7 +655,7 @@ impl Stylist {
             inside(*n, &mut spread);
         }
         if !touched.has.is_empty() {
-            let mut around = HashSet::new();
+            let mut around = HashSet::default();
             for &n in &touched.has {
                 let mut at = Some(n);
                 while let Some(n) = at.filter(|&n| around.insert(n)) {
@@ -667,7 +697,7 @@ impl Stylist {
         }
 
         // What leads to them.
-        let mut path = HashSet::new();
+        let mut path = HashSet::default();
         for &n in marks.keys() {
             let mut at = doc.flat_parent(n);
             while let Some(p) = at.filter(|&p| path.insert(p)) {
@@ -679,7 +709,7 @@ impl Stylist {
         let root_size = tree.get(root).map_or(16.0, |s| s.text.font_size);
         self.note_root(tree.get(root).map(|s| &**s), fonts);
         let look = self.root_look();
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let around = Rc::new(ComputedStyle::default());
         // With the style of the parent, and whether to style it in any case.
         let mut stack: Vec<(NodeId, Option<Rc<ComputedStyle>>, bool, bool)> =
@@ -738,7 +768,11 @@ impl Stylist {
                             changed = true;
                             // Queries can ask for anything about a container.
                             let named = |s: &ComputedStyle| s.raw("container-type").is_some() || s.raw("container-name").is_some();
-                            whole |= named(&new) || o.is_some_and(|o| named(&o));
+                            let about = |s: &ComputedStyle| (s.raw("container-type").cloned(), s.raw("container-name").cloned(), s.text.font_size, s.text.writing_mode);
+                            if !whole && (named(&new) || o.as_ref().is_some_and(|o| named(o))) {
+                                let same = o.as_ref().is_some_and(|o| about(o) == about(&new));
+                                whole |= !same;
+                            }
                             new
                         }
                     }

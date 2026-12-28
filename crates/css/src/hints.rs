@@ -264,7 +264,7 @@ pub fn presentational_hints(doc: &Document, n: NodeId, e: &Element) -> Vec<Decla
     if let Some(align) = e.attr("align").map(|a| a.to_ascii_lowercase()) {
         let align = align.trim();
         match name {
-            "table" | "img" | "iframe" | "object" | "embed" => match align {
+            "table" | "img" | "iframe" | "object" | "embed" | "input" if name != "input" || image => match align {
                 "left" | "right" => drop(write!(css, "float:{align};")),
                 "center" if name == "table" => css.push_str("margin-left:auto;margin-right:auto;"),
                 "middle" | "center" => css.push_str("vertical-align:-webkit-baseline-middle;"),

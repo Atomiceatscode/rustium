@@ -6,7 +6,7 @@
 use crate::post::Item;
 use crate::saved::Log;
 use rustium_gate::{choices, pack, packs};
-use std::collections::HashMap;
+use rustium_dom::quick::HashMap;
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 /// Names and values of headers. The names are in lower case.

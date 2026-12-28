@@ -7,7 +7,7 @@ use rustium_css::highlight::{HighlightLook, Ink};
 use rustium_css::PseudoElement;
 use rustium_dom::{NodeData, NodeId};
 use rustium_paint::{part_of, Highlighted};
-use std::collections::HashMap;
+use rustium_dom::quick::HashMap;
 use std::rc::Rc;
 
 /// A range of a highlight.
@@ -127,8 +127,8 @@ impl Core {
 
     /// All that is highlighted in the page in a way that the page defines.
     pub(crate) fn highlighted(&self) -> HashMap<NodeId, Vec<Highlighted>> {
-        let mut out: HashMap<NodeId, Vec<Highlighted>> = HashMap::new();
-        let mut looks = Looks::new();
+        let mut out: HashMap<NodeId, Vec<Highlighted>> = HashMap::default();
+        let mut looks = Looks::default();
         let mut add = |kind: PseudoElement, (n, (from, to)): (NodeId, (u32, u32))| {
             let of = if self.doc.element(n).is_some() { Some(n) } else { self.doc.flat_parent(n) };
             if let Some(l) = of.filter(|_| from < to).and_then(|e| self.look(e, kind, &mut looks)) {
@@ -136,7 +136,7 @@ impl Core {
             }
         };
         for (name, ranges) in &self.highlights {
-            let mut parts: HashMap<NodeId, Vec<(u32, u32)>> = HashMap::new();
+            let mut parts: HashMap<NodeId, Vec<(u32, u32)>> = HashMap::default();
             for r in ranges.iter().map(Marked::ends).filter(|&r| self.is_sound(r)) {
                 self.parts_between(r.0, r.1).into_iter().for_each(|(n, p)| parts.entry(n).or_default().push(p));
             }

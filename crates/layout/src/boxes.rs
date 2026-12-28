@@ -11,7 +11,7 @@ use rustium_dom::{Document, Element, Namespace, NodeData, NodeId, BASE_SELECT};
 use crate::initial::Initial;
 use crate::table::Collapsed;
 use std::cell::Cell;
-use std::collections::HashMap;
+use rustium_dom::quick::HashMap;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -277,7 +277,7 @@ impl BoxTree {
         derived.turn();
         let root = doc.document_element()?;
         let mut b =
-            Builder { doc, styles, tree: BoxTree::default(), counters: HashMap::new(), quote_depth: 0, on_top: false, bars, kept: 0, groups: Vec::new(), derived };
+            Builder { doc, styles, tree: BoxTree::default(), counters: HashMap::default(), quote_depth: 0, on_top: false, bars, kept: 0, groups: Vec::new(), derived };
         let mut out = Vec::new();
         b.element(root, &mut out, 0);
         let root = *out.first()?;
@@ -1057,7 +1057,7 @@ impl Builder<'_> {
             BoxKind::InlineContainer if b.first_line.is_none() => {
                 let mut b = b.clone();
                 let inner = b.style.clone();
-                let mut of = HashMap::new();
+                let mut of = HashMap::default();
                 let kids = b.children.iter().map(|&k| self.on_first_line(k, [&inner, block, line], &mut of)).collect();
                 b.children = vec![self.tree.push(node(BoxKind::Inline, line.clone(), None, kids))];
                 b.style = Rc::new(b.style.on_first_line(&inner, block, line));

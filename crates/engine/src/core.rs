@@ -17,7 +17,8 @@ use rustium_paint::{along_run, part_of, run_length, run_piece, place_in,
 };
 use rustium_url::Url;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
+use rustium_dom::quick::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use crate::saved::Log;
 
@@ -772,23 +773,23 @@ impl Core {
             status: 200,
             by_cssom: false,
             at: None,
-            url_from: HashMap::new(),
-            links: HashMap::new(),
+            url_from: HashMap::default(),
+            links: HashMap::default(),
             waiting: Vec::new(),
             waking: None,
             choosing: Vec::new(),
             refitted: false,
-            ways: HashMap::new(),
+            ways: HashMap::default(),
             states_due: false,
             holders: Vec::new(),
             design: false,
-            histories: HashMap::new(),
-            framed: HashMap::new(),
+            histories: HashMap::default(),
+            framed: HashMap::default(),
             aside: Vec::new(),
             because: None,
             lazy: false,
             unloaded: None,
-            trusted_text: HashMap::new(),
+            trusted_text: HashMap::default(),
             sheet_policy: Default::default(),
             line: (0, 0),
             name: String::new(),
@@ -799,12 +800,12 @@ impl Core {
             parser: Some(parser),
             scripting,
             slots: Vec::new(),
-            sheet_of: HashMap::new(),
+            sheet_of: HashMap::default(),
             preferred_set: None,
-            resheeted: HashSet::new(),
-            parsed: HashMap::new(),
-            adopted: HashMap::new(),
-            images: HashMap::new(),
+            resheeted: HashSet::default(),
+            parsed: HashMap::default(),
+            adopted: HashMap::default(),
+            images: HashMap::default(),
             autofocus: Vec::new(),
             askers: Vec::new(),
             submitting: Vec::new(),
@@ -814,14 +815,14 @@ impl Core {
             storage_seen: env.changed.get(),
             resetting: Vec::new(),
             typing: Default::default(),
-            past_names: HashMap::new(),
+            past_names: HashMap::default(),
             no_autofocus: false,
             focus_moves: 0,
             keeps_scroll: false,
             back_to: None,
             externals: Default::default(),
-            canvases: HashMap::new(),
-            media: HashMap::new(),
+            canvases: HashMap::default(),
+            media: HashMap::default(),
             capture: Default::default(),
             codecs: Default::default(),
             calls: Default::default(),
@@ -832,7 +833,7 @@ impl Core {
             cookie_news: Default::default(),
             canvas_changed: false,
             drawn: Default::default(),
-            preloads: HashMap::new(),
+            preloads: HashMap::default(),
             coming: VecDeque::new(),
             just_styled: None,
             pending_sheets: 0,
@@ -846,7 +847,7 @@ impl Core {
             styles: StyleTree::default(),
             zoomed: None,
             sampled: None,
-            still: HashMap::new(),
+            still: HashMap::default(),
             kept: Default::default(),
             guided_by: 0,
             styles_before: StyleTree::default(),
@@ -897,13 +898,13 @@ impl Core {
             smil: Default::default(),
             unveiling: false,
             iterators: Vec::new(),
-            owners: HashMap::new(),
-            documents: HashMap::new(),
+            owners: HashMap::default(),
+            documents: HashMap::default(),
             info: DocInfo { mime: markup.mime.clone(), charset: markup.charset, url: None, quirks: false },
-            started: HashSet::new(),
+            started: HashSet::default(),
             slot_watch: Default::default(),
-            references: HashMap::new(),
-            innate: HashMap::new(),
+            references: HashMap::default(),
+            innate: HashMap::default(),
             js: Default::default(),
             console: Vec::new(),
             rects: RefCell::new(None),
@@ -2233,7 +2234,7 @@ impl Core {
             return false;
         }
         let Some(watched) = self.stylist.as_ref().map(|s| s.containers.watched()) else { return false };
-        let mut now: HashMap<NodeId, rustium_css::container::ScrollState> = HashMap::new();
+        let mut now: HashMap<NodeId, rustium_css::container::ScrollState> = HashMap::default();
         if !watched.is_empty() {
             fn visit(f: &Fragment, watched: &[NodeId], visitor: &mut dyn FnMut(NodeId, &Fragment)) {
                 if let Some(n) = f.node.filter(|n| watched.contains(n)) {
@@ -2314,12 +2315,12 @@ impl Core {
             }
             f.children.iter().chain(f.foreign.iter()).for_each(|c| visit(c, all, out));
         }
-        let mut sizes = HashMap::new();
+        let mut sizes = HashMap::default();
         let stylist = self.stylist.as_mut()?;
         if let Some(l) = &self.layout {
             visit(l, &stylist.containers, &mut sizes);
         }
-        let mut fallbacks = HashMap::new();
+        let mut fallbacks = HashMap::default();
         for p in self.placed.iter().filter(|p| p.of.1.is_none()) {
             if let Some((list, i)) = p.used.as_ref().filter(|u| u.1 > 0) {
                 let item = rustium_css::selector::split_commas(list).get(i - 1).map(|t| rustium_css::parser::trim(t).into());
@@ -2403,7 +2404,7 @@ impl Core {
             }
             f.children.iter().for_each(|c| visit(c, out));
         }
-        let mut out = HashMap::new();
+        let mut out = HashMap::default();
         let Some(l) = &self.layout else { return ([0.0; 2], out) };
         visit(l, &mut out);
         let (x, y) = self.styles.overflow;
@@ -2488,7 +2489,7 @@ impl Core {
     }
 
     pub(crate) fn scene<'a>(&'a self, layout: &'a Fragment) -> Scene<'a> {
-        Scene { doc: &self.doc, page: layout, styles: self.zoomed.as_ref().unwrap_or(&self.styles), scroll: &self.scroll, scale: self.viewport.scale, highlights: HashMap::new(), hidden: self.shown_elsewhere(), held: self.held(), order: None }
+        Scene { doc: &self.doc, page: layout, styles: self.zoomed.as_ref().unwrap_or(&self.styles), scroll: &self.scroll, scale: self.viewport.scale, highlights: HashMap::default(), hidden: self.shown_elsewhere(), held: self.held(), order: None }
     }
 
     /// Whether an image could not be loaded.
@@ -2682,7 +2683,7 @@ impl Core {
             return None;
         }
         if self.shapes.as_ref().is_none_or(|s| s.0 != self.generation) {
-            self.shapes = Some((self.generation, HashMap::new()));
+            self.shapes = Some((self.generation, HashMap::default()));
         }
         let mut all = Vec::new();
         let outer = std::iter::successors(self.doc.flat_parent(n), |&p| self.doc.flat_parent(p)).find(|&p| self.element_rect(p).is_some())?;
@@ -2800,7 +2801,7 @@ impl Core {
         self.selected_parts().into_keys().chain(ends.map(|e| e.0)).collect()
     }
     fn selected_parts(&self) -> HashMap<NodeId, (u32, u32)> {
-        let Some(range) = &self.selected else { return HashMap::new() };
+        let Some(range) = &self.selected else { return HashMap::default() };
         let is_text = |n: &NodeId| self.doc.element(*n).is_none();
         self.parts_between(range.start.get(), range.end.get()).into_iter().filter(|p| is_text(&p.0)).collect()
     }
@@ -2889,7 +2890,7 @@ impl Core {
                 }
             }
         }
-        let mut found = HashMap::new();
+        let mut found = HashMap::default();
         if let Some(l) = &self.layout {
             visit((&self.doc, self.zoomed.as_ref().unwrap_or(&self.styles)), &l.children, (0.0, 0.0), &Space::IDENTITY, self.scroll.page, &self.scroll.elements, &mut found);
         }
@@ -2901,8 +2902,8 @@ impl Core {
         let boxless = |n: NodeId| self.styles.get(n).is_some_and(|s| s.display == Display::Contents);
         let order = self.doc.flat_descendants(self.doc.page);
         // What is in elements without a box, for what is around them.
-        let mut through: HashMap<NodeId, Rect> = HashMap::new();
-        let mut wide = std::collections::HashSet::new();
+        let mut through: HashMap<NodeId, Rect> = HashMap::default();
+        let mut wide = rustium_dom::quick::HashSet::default();
         for &n in order.iter().rev().filter(|&&n| is_inline(n)) {
             let mut area = found.get(&n).map(|f| f.rect);
             let mut blocks = false;

@@ -291,7 +291,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let core = core(vm);
             let (deliver, load) = (core.env.fetcher.deliver(), core.load);
             let player = Player::new(move || deliver(Reply { load, kind: Load::Media(id), result: Ok(Payload::Nothing) }));
-            let m = Media { player, node, sources: HashMap::new(), seen: 0, hidden: false, picture: None, clean: true, tap: None, ended: false, whole: false, secrets: Vec::new() };
+            let m = Media { player, node, sources: HashMap::default(), seen: 0, hidden: false, picture: None, clean: true, tap: None, ended: false, whole: false, secrets: Vec::new() };
             core.media.insert(id, m);
             Ok(Value::Num(id as f64))
         }),

@@ -21,6 +21,8 @@ struct Item {
     main: f32,
     cross: f32,
     ascent: f32,
+    /// Whether its baseline is one that goes to the end.
+    far: bool,
     main_pos: f32,
     cross_pos: f32,
     frozen: bool,
@@ -87,7 +89,7 @@ impl Layouter<'_> {
         } else {
             self.widths_by_ratio(id, &without).0 - without.bp_h() + e.bp_h()
         };
-        let limit = |this: &mut Self, z: &Size| this.resolve_width(id, z, cw, cw, e).unwrap_or(f32::INFINITY);
+        let limit = |this: &mut Self, z: &Size| this.resolve_width(id, z, cw, cw - e.margin_h(), e).unwrap_or(f32::INFINITY);
         let can_shrink = self.is_compressible(id) && b.control.is_some();
         let specified = match &s.width {
             z if z.is_content() => f32::INFINITY,
@@ -134,6 +136,7 @@ impl Layouter<'_> {
             main: 0.0,
             cross: 0.0,
             ascent: 0.0,
+            far: false,
             main_pos: 0.0,
             cross_pos: 0.0,
             frozen: false,
@@ -281,6 +284,7 @@ impl Layouter<'_> {
             FlexDirection::ColumnReverse => (false, true),
         };
         let wrap_reverse = s.flex_wrap.is_reverse();
+        let frame = self.tree.get(id).frame;
         let rtl = Some(s.text.rtl);
         let along = Course { reversed: main_reverse, across: rtl.filter(|_| row) };
         let over = Course { reversed: wrap_reverse, across: rtl.filter(|_| !row) };
@@ -346,11 +350,35 @@ impl Layouter<'_> {
                     }
                 } else {
                     it.cross = self.cross_width(it, cw, ch, Some(it.main), wrap);
-                    // The items of a column share the edge where their lines begin.
+                    // The items of a column share the edge where their lines
+                    // begin, or the baselines of lines that go down.
                     it.ascent = it.e.margin[ax.cross[0]];
+                    if frame.swap {
+                        // Lines that go down are aligned by their middle.
+                        it.ascent += it.cross / 2.0;
+                    }
+                    let turn = self.change(it.id).map(|c| c.1).filter(|t| t.swap);
+                    if let (Some(last), Some(_)) = (it.baseline(ax), turn) {
+                        let height = Some(it.main);
+                        let m = self.measure(it.id, Constraint { height, ..Constraint::new(cw, ch, Width::Exact(it.cross)) });
+                        if let Some(line) = m.side_baselines[last as usize] {
+                            it.ascent = it.e.margin[ax.cross[0]] + if ax.cross[0] == LEFT { line } else { m.w - line };
+                        }
+                    }
+                }
+                if let Some(last) = it.baseline(ax) {
+                    // Blocks can go the other way in there.
+                    let start = ax.cross[wrap_reverse as usize];
+                    let from = match self.change(it.id).map(|c| c.1).filter(|t| t.swap != row) {
+                        Some(t) => t.side(TOP),
+                        None if row => TOP,
+                        None if frame.swap => frame.inverse().side(TOP),
+                        None => start,
+                    };
+                    it.far = (from != start) != last;
                 }
                 let outer = it.cross + it.margin(ax.cross);
-                if let Some(last) = it.baseline(ax) {
+                if let Some(last) = it.baseline(ax).map(|_| it.far) {
                     let [above, below] = &mut shared[last as usize];
                     *above = above.max(it.ascent);
                     *below = below.max(outer - it.ascent);
@@ -419,7 +447,7 @@ impl Layouter<'_> {
                     around.shared += line_size - ch.unwrap_or(line_size);
                     high = ch.or(Some(line_size));
                 }
-                if limited && wrap && !self.stretches(it, ax) {
+                if limited && (wrap || row && ch.is_none()) && !self.stretches(it, ax) {
                     if row {
                         let own = height_of(style, &style.height, ch, &it.e, None).unwrap_or(it.cross);
                         it.cross = self.clamp_height(it.id, own, high, &around);
@@ -448,7 +476,7 @@ impl Layouter<'_> {
                     (true, true) => free.max(0.0) / 2.0,
                     (true, false) => free.max(0.0),
                     (false, true) => 0.0,
-                    _ => match it.baseline(ax) {
+                    _ => match it.baseline(ax).map(|_| it.far) {
                         Some(false) => shared[0][0] - it.ascent,
                         Some(true) => line_size - shared[1][1] - it.ascent,
                         None if it.align.to == Align::LastBaseline => ax.over.offset(Alignment::new(Align::End), false, free),
@@ -470,7 +498,9 @@ impl Layouter<'_> {
         let back = matches!(s.flex_direction, FlexDirection::RowReverse | FlexDirection::ColumnReverse);
         for (i, it) in items.iter().enumerate() {
             let c = if row {
-                let height = self.stretches(it, ax).then_some(it.cross);
+                let k = self.style(it.id);
+                let limited = ch.is_none() && [&k.min_height, &k.max_height].contains(&&Size::Stretch);
+                let height = (limited || self.stretches(it, ax)).then_some(it.cross);
                 Constraint { height, ..Constraint::new(cw, ch, Width::Exact(it.main)) }
             } else {
                 // The size is only definite if that of the container is, or if
@@ -497,15 +527,15 @@ impl Layouter<'_> {
             // Sums of fractions of pixels leave traces.
             let clean = |v: f32| (v * 1024.0).round() / 1024.0;
             (f.x, f.y) = if row { (clean(main), clean(cross)) } else { (clean(cross), clean(main)) };
-            let shares = |b: Option<bool>| b.is_some_and(|b| row && it.baseline(ax) == Some(b)) as u8;
+            let shares = |b: bool| if row { it.baseline(ax).map_or(0, |own| 1 + (own == b) as u8) } else { 0 };
             if ends[0].contains(&i) || !row && i == 0 {
-                let rank = shares(Some(false));
+                let rank = shares(false);
                 if baseline.is_none_or(|b: (u8, f32)| rank > b.0 || back && rank == b.0) {
                     baseline = Some((rank, f.y + f.first_baseline.unwrap_or(f.h)));
                 }
             }
             if ends[1].contains(&i) || !row && i + 1 == items.len() {
-                let rank = shares(Some(true));
+                let rank = shares(true);
                 if last.is_none_or(|b: (u8, f32)| rank > b.0 || !back && rank == b.0) {
                     last = Some((rank, f.y + f.last_baseline.unwrap_or(f.h)));
                 }
@@ -572,7 +602,10 @@ impl Layouter<'_> {
             // than their basis.
             if let Some(base) = fixed(&k.flex_basis).filter(|_| row) {
                 let least = match &k.min_width {
-                    Size::Auto if !k.is_scroll_container() => fixed(&k.width).unwrap_or(f32::INFINITY).min(lo),
+                    Size::Auto if !k.is_scroll_container() => match fixed(&k.width) {
+                        Some(w) => w.min(self.given(self.basis, forced, |this| this.widths_by_ratio(c, &e)).0 + e.margin_h()),
+                        None => lo,
+                    },
                     z => fixed(z).unwrap_or(0.0),
                 };
                 let most = fixed(&k.max_width).unwrap_or(f32::INFINITY);

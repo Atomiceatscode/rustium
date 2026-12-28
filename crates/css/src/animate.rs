@@ -898,7 +898,11 @@ impl Blend for Lp {
     fn blend(&self, o: &Lp, a: f32, b: f32) -> Option<Lp> {
         Some(match self.clone().scale(a).add(o.clone().scale(b)) {
             // Lengths are whole again where only the arithmetic says otherwise.
-            Lp::Linear { px, pct } if (px - px.round()).abs() < 1e-3 => Lp::Linear { px: px.round(), pct: (pct * 1e6).round() / 1e6 },
+            Lp::Linear { px, pct } if (px - px.round()).abs() < 1e-3 => {
+                let whole = (pct * 1e6).round() / 1e6;
+                // A percentage of nothing is still one.
+                Lp::Linear { px: px.round(), pct: if whole == 0.0 && pct.to_bits() != 0 { -0.0 } else { whole } }
+            }
             Lp::Linear { px, pct } if px.abs() < 1e4 => Lp::Linear { px: ((px as f64 * 1e4).round() / 1e4) as f32, pct },
             l => l,
         })
@@ -1009,6 +1013,9 @@ fn neutral(t: &Transform) -> Transform {
         Transform::SkewX(_) => Transform::SkewX(0.0),
         Transform::SkewY(_) => Transform::SkewY(0.0),
         Transform::Skew(..) => Transform::Skew(0.0, 0.0),
+        Transform::TranslateOn(k, _) => Transform::TranslateOn(*k, Lp::ZERO),
+        Transform::ScaleOn(k, _) => Transform::ScaleOn(*k, 1.0),
+        Transform::RotateOn(k, _) => Transform::RotateOn(*k, 0.0),
         Transform::Translate3(..) => Transform::Translate3(Lp::ZERO, Lp::ZERO, 0.0),
         Transform::Scale3(_) => Transform::Scale3([1.0; 3]),
         Transform::Rotate3([x, y, z, _]) => Transform::Rotate3([*x, *y, *z, 0.0]),
@@ -1025,6 +1032,15 @@ fn deepened(t: Transform) -> Transform {
         t => t,
     }
 }
+/// Whether two functions that are about one axis are about the same one.
+fn same_axes(a: &Transform, b: &Transform) -> bool {
+    use Transform::{RotateOn, ScaleOn, TranslateOn};
+    match (a, b) {
+        (TranslateOn(a, _), TranslateOn(b, _)) | (ScaleOn(a, _), ScaleOn(b, _)) | (RotateOn(a, _), RotateOn(b, _)) => a == b,
+        (TranslateOn(..) | ScaleOn(..) | RotateOn(..), _) | (_, TranslateOn(..) | ScaleOn(..) | RotateOn(..)) => false,
+        _ => true,
+    }
+}
 fn same_axis(a: &[f32; 4], b: &[f32; 4]) -> bool {
     let unit = |v: &[f32; 4]| {
         let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-9);
@@ -1038,6 +1054,9 @@ fn transforms(x: &Rc<[Transform]>, y: &Rc<[Transform]>, p: f32) -> Rc<[Transform
     let mut out = Vec::new();
     for i in 0..n {
         let (mut s, mut t) = (get(x, y, i), get(y, x, i));
+        if !same_axes(&s, &t) {
+            (s, t) = (s.plain(), t.plain());
+        }
         if std::mem::discriminant(&s) != std::mem::discriminant(&t) {
             (s, t) = match (&s, &t) {
                 (Transform::SkewX(a), Transform::Skew(..)) => (Transform::Skew(*a, 0.0), t),
@@ -1046,15 +1065,22 @@ fn transforms(x: &Rc<[Transform]>, y: &Rc<[Transform]>, p: f32) -> Rc<[Transform
             };
         }
         let mix = |a: f32, b: f32| a + (b - a) * p;
+        // Timing functions are given in single precision.
+        let part = (p as f64 * 1e6).round() / 1e6;
+        let fine = |a: f64, b: f64| a + (b - a) * part;
+        let far = |a: &Lp, b: &Lp| if a.is_nothing() && b.is_nothing() { Lp::ZERO } else { a.blend(b, 1.0 - p, p).unwrap_or(Lp::ZERO) };
         out.push(match (&s, &t) {
+            (Transform::TranslateOn(k, a), Transform::TranslateOn(_, b)) => Transform::TranslateOn(*k, a.blend(b, 1.0 - p, p).unwrap_or(Lp::ZERO)),
+            (Transform::ScaleOn(k, a), Transform::ScaleOn(_, b)) => Transform::ScaleOn(*k, mix(*a, *b)),
+            (Transform::RotateOn(k, a), Transform::RotateOn(_, b)) => Transform::RotateOn(*k, mix(*a, *b)),
             (Transform::Translate3(a, b, z), Transform::Translate3(c, d, w)) => {
-                let m = |a: &Lp, b: &Lp| a.blend(b, 1.0 - p, p).unwrap_or(Lp::ZERO);
-                Transform::Translate3(m(a, c), m(b, d), mix(*z, *w))
+                Transform::Translate3(far(a, c), far(b, d), mix(*z, *w))
             }
             (Transform::Scale3(a), Transform::Scale3(b)) => Transform::Scale3(std::array::from_fn(|i| mix(a[i], b[i]))),
             (Transform::Rotate3(a), Transform::Rotate3(b)) if same_axis(a, b) || a[3] == 0.0 || b[3] == 0.0 => {
                 let [x, y, z, _] = if a[3] == 0.0 { *b } else { *a };
-                Transform::Rotate3([x, y, z, mix(a[3], b[3])])
+                let l = Some((x * x + y * y + z * z).sqrt()).filter(|l| *l > 0.0).unwrap_or(1.0);
+                Transform::Rotate3([x / l, y / l, z / l, mix(a[3], b[3])])
             }
             (Transform::Perspective(a), Transform::Perspective(b)) => {
                 // Halfway to infinity is twice as far.
@@ -1062,16 +1088,15 @@ fn transforms(x: &Rc<[Transform]>, y: &Rc<[Transform]>, p: f32) -> Rc<[Transform
                 Transform::Perspective((v > 0.0).then(|| 1.0 / v))
             }
             (Transform::Translate(a, b), Transform::Translate(c, d)) => {
-                let m = |a: &Lp, b: &Lp| a.blend(b, 1.0 - p, p).unwrap_or(Lp::ZERO);
-                Transform::Translate(m(a, c), m(b, d))
+                Transform::Translate(far(a, c), far(b, d))
             }
             (Transform::Scale(a, b), Transform::Scale(c, d)) => {
                 Transform::Scale(a + (c - a) * p, b + (d - b) * p)
             }
             (Transform::Rotate(a), Transform::Rotate(b)) => Transform::Rotate(a + (b - a) * p),
-            (Transform::SkewX(a), Transform::SkewX(b)) => Transform::SkewX(mix(*a, *b)),
-            (Transform::SkewY(a), Transform::SkewY(b)) => Transform::SkewY(mix(*a, *b)),
-            (Transform::Skew(a, b), Transform::Skew(c, d)) => Transform::Skew(mix(*a, *c), mix(*b, *d)),
+            (Transform::SkewX(a), Transform::SkewX(b)) => Transform::SkewX(fine(*a, *b)),
+            (Transform::SkewY(a), Transform::SkewY(b)) => Transform::SkewY(fine(*a, *b)),
+            (Transform::Skew(a, b), Transform::Skew(c, d)) => Transform::Skew(fine(*a, *c), fine(*b, *d)),
             _ => {
                 let rest = |l: &[Transform], o: &[Transform]| (i..n).map(|i| get(l, o, i)).collect();
                 out.push(Transform::Mix(rest(x, y), rest(y, x), p));
@@ -1201,7 +1226,7 @@ fn add(out: &mut ComputedStyle, name: &str, under: &ComputedStyle, over: &Comput
             let same_kinds = || {
                 // The shorter list goes on with functions that do nothing.
                 let get = |l: &[Transform], o: &[Transform], i: usize| l.get(i).cloned().unwrap_or_else(|| neutral(&o[i]));
-                (0..under.transform.len().max(over.transform.len())).map(|i| Some(match (&get(&under.transform, &over.transform, i), &get(&over.transform, &under.transform, i)) {
+                (0..under.transform.len().max(over.transform.len())).map(|i| Some(match (&get(&under.transform, &over.transform, i).plain(), &get(&over.transform, &under.transform, i).plain()) {
                     (Transform::Translate(a, b), Transform::Translate(c, d)) => {
                         Transform::Translate(a.blend(c, 1.0, 1.0)?, b.blend(d, 1.0, 1.0)?)
                     }

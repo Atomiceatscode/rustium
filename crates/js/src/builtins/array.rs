@@ -169,7 +169,7 @@ impl Vm {
     /// The element at an index that may be a hole.
     pub(crate) fn element(&mut self, o: ObjId, i: f64) -> Res<Option<Value>> {
         if i < u32::MAX as f64 {
-            if let Elems::Dense(v) = &self.heap[o].elems {
+            if let Some(v) = self.heap[o].list() {
                 if let Some(&v) = v.get(i as usize) {
                     if !v.is_empty() {
                         self.keep(v);
@@ -186,7 +186,7 @@ impl Vm {
     }
     pub(crate) fn at_index(&mut self, o: ObjId, i: f64) -> Res {
         if i < u32::MAX as f64 {
-            if let Elems::Dense(v) = &self.heap[o].elems {
+            if let Some(v) = self.heap[o].list() {
                 if let Some(&v) = v.get(i as usize) {
                     if !v.is_empty() {
                         self.keep(v);
@@ -812,7 +812,7 @@ fn slice(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
     let count = (end - i).max(0.0);
     let out = species(vm, o, count)?;
     if vm.is_plain_array(o) && vm.is_plain_array(out) && !vm.indexed_protos {
-        if let Elems::Dense(v) = &vm.heap[o].elems {
+        if let Some(v) = vm.heap[o].list() {
             let from = (i as usize).min(v.len());
             let items = v[from..(end as usize).clamp(from, v.len())].to_vec();
             vm.heap.allocated += items.len() * 16;
@@ -859,10 +859,7 @@ fn concat(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
             return Err(too_long(vm));
         }
         if vm.is_plain_array(x) && !vm.indexed_protos && x != out {
-            let items = match &vm.heap[x].elems {
-                Elems::Dense(v) if v.len() as f64 == len => Some(v.clone()),
-                _ => None,
-            };
+            let items = vm.heap[x].list().filter(|v| v.len() as f64 == len).cloned();
             if let (Some(items), Some(to)) = (items, vm.simple(out)) {
                 if to.len() as f64 == n {
                     vm.heap.allocated += items.len() * 16;

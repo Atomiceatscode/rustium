@@ -120,6 +120,9 @@ fn assign(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
             continue;
         }
         let from = vm.to_object(s)?;
+        if vm.take_all(to, from, true) || vm.assign_simply(to, from) {
+            continue;
+        }
         for k in vm.own_keys(from)? {
             if vm.get_own(from, k)?.is_some_and(|p| p.attrs & E != 0) {
                 let v = vm.get(from, k)?;
@@ -180,8 +183,62 @@ fn define_property(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
 }
 
 impl Vm {
+    /// Assigns the properties of one simple object to another, if nothing else
+    /// can happen on the way.
+    fn assign_simply(&mut self, to: ObjId, from: ObjId) -> bool {
+        let target = &self.heap.objs[to.i()];
+        if to == from || !matches!(target.kind, Kind::Ordinary) || !target.extensible || target.is_proto || !self.is_record(from) {
+            return false;
+        }
+        let shape = self.heap.objs[from.i()].shape;
+        let n = self.heap.shapes.get(shape).len as usize;
+        for i in 0..n {
+            let (k, _) = self.heap.shapes.key_at(shape, i);
+            let simple = match self.heap.shapes.find(self.heap.objs[to.i()].shape, k) {
+                Some((_, attrs)) => attrs & (W | ACCESSOR) == W,
+                None => self.can_add(to, k),
+            };
+            if !simple {
+                return false;
+            }
+        }
+        for i in 0..n {
+            let ((k, _), v) = (self.heap.shapes.key_at(shape, i), self.heap.objs[from.i()].slots[i]);
+            match self.heap.shapes.find(self.heap.objs[to.i()].shape, k) {
+                Some((slot, _)) => self.heap.touch(to).slots[slot] = v,
+                None => self.put(to, k, v, WEC),
+            }
+        }
+        true
+    }
+
+    /// The names of all properties of a simple object.
+    fn record_keys(&mut self, o: ObjId) -> Vec<Value> {
+        let shape = self.heap.objs[o.i()].shape;
+        let n = self.heap.shapes.get(shape).len as usize;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let (k, _) = self.heap.shapes.key_at(shape, i);
+            out.push(self.key_value(k));
+        }
+        out
+    }
+
     /// Enumerable own string keys, values or both.
     pub fn enumerable_own(&mut self, o: ObjId, kind: IterKind) -> Res<Vec<Value>> {
+        if self.is_record(o) {
+            if matches!(kind, IterKind::Values) {
+                return Ok(self.heap.objs[o.i()].slots.clone());
+            }
+            let mut out = self.record_keys(o);
+            if matches!(kind, IterKind::Entries) {
+                for (i, k) in out.iter_mut().enumerate() {
+                    let v = self.heap.objs[o.i()].slots[i];
+                    *k = Value::Obj(self.new_array(vec![*k, v]));
+                }
+            }
+            return Ok(out);
+        }
         if let Some(all) = self.plain_props(o) {
             let mut out = Vec::with_capacity(all.len());
             for (k, v) in all {
@@ -277,6 +334,10 @@ fn own_descriptors(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
 
 fn own_names(vm: &mut Vm, v: Value, symbols: bool) -> Res {
     let o = vm.to_object(v)?;
+    if vm.is_record(o) {
+        let list = if symbols { Vec::new() } else { vm.record_keys(o) };
+        return Ok(Value::Obj(vm.new_array(list)));
+    }
     let keys = vm.own_keys(o)?;
     let list = keys.into_iter().filter(|k| matches!(k, PropKey::Sym(_)) == symbols).map(|k| vm.key_value(k)).collect();
     Ok(Value::Obj(vm.new_array(list)))
@@ -362,6 +423,11 @@ impl Vm {
     }
 }
 
+/// Whether an object keeps all its properties in its slots and elements.
+fn is_common(vm: &Vm, o: ObjId) -> bool {
+    matches!(vm.heap[o].kind, Kind::Ordinary | Kind::Array { .. } | Kind::Closure(_) | Kind::Native(_))
+}
+
 fn set_integrity(vm: &mut Vm, v: Value, freeze: bool) -> Res {
     let Value::Obj(o) = v else { return Ok(v) };
     let what = if freeze { "Cannot freeze" } else { "Cannot seal" };
@@ -369,6 +435,24 @@ fn set_integrity(vm: &mut Vm, v: Value, freeze: bool) -> Res {
         if freeze && vm.typed_len(o) > 0 && !vm.is_immutable(o) {
             return Err(vm.type_error("Cannot freeze array buffer views with elements"));
         }
+    }
+    if is_common(vm, o) && vm.heap[o].closed & LOCKED == 0 {
+        vm.close(o, if freeze { Closing::Freeze } else { Closing::Seal });
+        let obj = vm.heap.touch(o);
+        match &mut obj.elems {
+            Elems::Dense(v) if v.is_empty() => {}
+            Elems::Dense(v) if freeze => obj.elems = Elems::Frozen(std::mem::take(v)),
+            Elems::Frozen(_) => {}
+            _ => {
+                for e in obj.make_sparse().values_mut() {
+                    e.1 &= if freeze && e.1 & ACCESSOR == 0 { !(W | C) } else { !C };
+                }
+            }
+        }
+        if let (Kind::Array { fixed, .. }, true) = (&mut obj.kind, freeze) {
+            *fixed = true;
+        }
+        return Ok(v);
     }
     if !vm.prevent_extensions(o)? {
         return Err(vm.type_error(what));
@@ -390,6 +474,18 @@ fn test_integrity(vm: &mut Vm, v: Value, frozen: bool) -> Res {
     let Value::Obj(o) = v else { return Ok(true.into()) };
     if vm.is_extensible(o)? {
         return Ok(false.into());
+    }
+    if is_common(vm, o) {
+        let obj = &vm.heap[o];
+        let open = |attrs: Attrs| attrs & C != 0 || frozen && attrs & (ACCESSOR | W) == W;
+        let elems = match &obj.elems {
+            Elems::Dense(v) => v.iter().any(|v| !v.is_empty()),
+            Elems::Frozen(_) => false,
+            Elems::Sparse(m) => m.values().any(|e| open(e.1)),
+        };
+        let length = frozen && matches!(obj.kind, Kind::Array { fixed: false, .. });
+        let private = |k| matches!(k, PropKey::Sym(s) if vm.heap.syms[s.i()].private);
+        return Ok((!elems && !length && !vm.heap.shapes.any(obj.shape, |k, attrs| open(attrs) && !private(k))).into());
     }
     for k in vm.own_keys(o)? {
         if let Some(p) = vm.get_own(o, k)? {
@@ -447,6 +543,15 @@ fn to_string(vm: &mut Vm, this: Value, _: &[Value]) -> Res {
         }
     };
     let tag = vm.get(o, PropKey::Sym(SYM_TO_STRING_TAG))?;
+    let common = match name {
+        "Object" => a::OBJECT_TAG,
+        "Array" => a::ARRAY_TAG,
+        "Function" => a::FUNCTION_TAG,
+        _ => a::EMPTY,
+    };
+    if common != a::EMPTY && !matches!(tag, Value::Str(_)) {
+        return Ok(vm.atom_value(common));
+    }
     if let Value::Str(s) = tag {
         let s = vm.heap.str(s);
         return Ok(vm.new_str(format!("[object {s}]")));

@@ -7,7 +7,7 @@ use crate::style::*;
 use crate::tokenizer::{tokenize, tokenize_at, Token};
 use crate::math::gives;
 use crate::values::{Basis, Color, Cursor as Cur, Lp, Size, Units};
-use std::collections::HashMap;
+use rustium_dom::quick::HashMap;
 use std::sync::OnceLock;
 
 /// What is known about a property.
@@ -29,7 +29,7 @@ struct Table {
 fn table() -> &'static Table {
     static TABLE: OnceLock<Table> = OnceLock::new();
     TABLE.get_or_init(|| {
-        let mut t = Table { infos: HashMap::new(), names: Vec::new(), computed: Vec::new(), parents: HashMap::new() };
+        let mut t = Table { infos: HashMap::default(), names: Vec::new(), computed: Vec::new(), parents: HashMap::default() };
         for line in include_str!("properties.txt").lines().filter(|l| !l.starts_with('#')) {
             let Some(at) = line.find(['=', '>', '~']) else { continue };
             let (name, rest) = (&line[..at], &line[at + 1..]);
@@ -2239,7 +2239,7 @@ pub fn is_shorthand(name: &str) -> bool {
 /// A list of transforms as the functions that make it.
 pub fn transform_text(l: &[Transform]) -> String {
     let join = |v: &[f32]| v.iter().map(|v| num(*v)).collect::<Vec<_>>().join(", ");
-    let one = |t: &Transform| match t {
+    let one = |t: &Transform| match &t.plain() {
         Transform::Translate(x, y) => format!("translate({}, {})", lp(x), lp(y)),
         Transform::Scale(x, y) => format!("scale({})", join(&[*x, *y])),
         Transform::Rotate(a) => format!("rotate({}deg)", num(*a)),
@@ -2249,10 +2249,10 @@ pub fn transform_text(l: &[Transform]) -> String {
         Transform::Rotate3([x, y, z, a]) => format!("rotate3d({}, {}deg)", join(&[*x, *y, *z]), num(*a)),
         Transform::Matrix3(m) => format!("matrix3d({})", join(m)),
         Transform::Perspective(d) => format!("perspective({})", d.map_or("none".into(), px)),
-        Transform::SkewX(a) => format!("skewX({}deg)", num(*a)),
-        Transform::SkewY(a) => format!("skewY({}deg)", num(*a)),
-        Transform::Skew(a, b) => format!("skew({}deg, {}deg)", num(*a), num(*b)),
-        Transform::Mix(..) | Transform::Sum(..) => String::new(),
+        Transform::SkewX(a) => format!("skewX({}deg)", num(*a as f32)),
+        Transform::SkewY(a) => format!("skewY({}deg)", num(*a as f32)),
+        Transform::Skew(a, b) => format!("skew({}deg, {}deg)", num(*a as f32), num(*b as f32)),
+        _ => String::new(),
     };
     list(l, "none", one).replace("), ", ") ")
 }
@@ -2260,19 +2260,15 @@ pub fn transform_text(l: &[Transform]) -> String {
 /// if only a matrix can say it.
 pub fn transform_short(l: &[Transform]) -> Option<String> {
     let nothing = |v: &Lp| matches!(&*lp(v), "0px");
+    let axis = |k: &u8| ["X", "Y", "Z"][*k as usize];
     let one = |t: &Transform| {
         Some(match t {
             Transform::Mix(..) | Transform::Sum(..) => return None,
             Transform::Translate(x, y) if nothing(y) => format!("translate({})", lp(x)),
-            Transform::Translate(x, y) if nothing(x) => format!("translateY({})", lp(y)),
-            Transform::Translate3(x, y, z) if nothing(x) && nothing(y) => format!("translateZ({})", px(*z)),
+            Transform::TranslateOn(k, v) => format!("translate{}({})", axis(k), lp(v)),
+            Transform::ScaleOn(k, v) => format!("scale{}({})", axis(k), num(*v)),
+            Transform::RotateOn(k, v) => format!("rotate{}({}deg)", axis(k), num(*v)),
             Transform::Scale(x, y) if x == y => format!("scale({})", num(*x)),
-            Transform::Scale(x, 1.0) => format!("scaleX({})", num(*x)),
-            Transform::Scale(1.0, y) => format!("scaleY({})", num(*y)),
-            Transform::Scale3([1.0, 1.0, z]) => format!("scaleZ({})", num(*z)),
-            Transform::Rotate3([1.0, 0.0, 0.0, a]) => format!("rotateX({}deg)", num(*a)),
-            Transform::Rotate3([0.0, 1.0, 0.0, a]) => format!("rotateY({}deg)", num(*a)),
-            Transform::Rotate3([0.0, 0.0, 1.0, a]) => format!("rotateZ({}deg)", num(*a)),
             t => transform_text(std::slice::from_ref(t)),
         })
     };
@@ -2315,8 +2311,8 @@ fn text(t: &[Token], lengths: bool, lower: bool, raw: bool) -> String {
                         continue;
                     }
                 }
-                const SPELLED: [&str; 6] =
-                    ["translateX", "translateY", "translateZ", "rotateX", "rotateY", "rotateZ"];
+                const SPELLED: [&str; 11] =
+                    ["translateX", "translateY", "translateZ", "rotateX", "rotateY", "rotateZ", "scaleX", "scaleY", "scaleZ", "skewX", "skewY"];
                 out += SPELLED.iter().find(|s| !raw && f.eq_ignore_ascii_case(s)).copied().unwrap_or(f);
                 out.push('(');
                 depth.push(f.to_ascii_lowercase());

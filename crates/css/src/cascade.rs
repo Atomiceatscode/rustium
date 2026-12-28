@@ -6,7 +6,7 @@ mod changed;
 use crate::values::{Lp, Size};
 use crate::substitute::{asks_attributes, is_pending, Substitution};
 use crate::container::{Around, Containers, Queries};
-use crate::fast::{above, subject_keys, Ancestors, Names, QuickMap, Vars};
+use crate::fast::{above, chain, needs, Candidate, subject_keys, Ancestors, Names, QuickMap, Vars};
 use crate::hints;
 use crate::media::{self, Viewport};
 use crate::counter_style::{CounterRule, CounterStyles};
@@ -14,14 +14,14 @@ use crate::parser::{parse_declarations, trim, Declaration, Scope, Stylesheet};
 use crate::properties::{apply, units_for, ApplyContext, KEYWORD_SIZES};
 use crate::register::{is_relative, Registry};
 use crate::restyle::{Features, Log};
-use crate::selector::{MatchContext, PseudoElement, Selector, Simple};
+use crate::selector::{Combinator, MatchContext, PseudoElement, Selector, Simple};
 use crate::style::*;
 use crate::tokenizer::Token;
 use crate::values::FontUnits;
 use crate::Color;
 use rustium_dom::{Document, Namespace, NodeId, BASE_PICKER, BASE_SELECT};
 use std::cell::{OnceCell, RefCell};
-use std::collections::HashMap;
+use rustium_dom::quick::HashMap;
 use std::rc::Rc;
 
 pub const UA_CSS: &str = include_str!("ua.css");
@@ -77,6 +77,9 @@ struct Entry {
     owner: Option<NodeId>,
     /// What has to be found around the element.
     above: Box<[u32]>,
+    chain: Box<[(u32, Combinator)]>,
+    /// The names that the element itself needs, if there are several.
+    needs: Box<[u32]>,
 }
 
 /// All active style rules of a tree, indexed by the rightmost compound
@@ -85,8 +88,8 @@ struct Entry {
 struct Rules {
     entries: Vec<Entry>,
     /// By pseudo-element, those that can only match elements with a name.
-    named: HashMap<Option<PseudoElement>, QuickMap<u32, Vec<u32>>>,
-    other: HashMap<Option<PseudoElement>, Vec<u32>>,
+    named: HashMap<Option<PseudoElement>, QuickMap<u32, Vec<Candidate>>>,
+    other: HashMap<Option<PseudoElement>, Vec<Candidate>>,
     /// Rules with `:host`, `::slotted()` and `::part()`.
     host: Vec<u32>,
     slotted: Vec<u32>,
@@ -302,7 +305,7 @@ impl StyleTree {
             overflow: self.overflow,
             own: self.own.clone(),
             counters: self.counters.clone(),
-            uses: HashMap::new(),
+            uses: HashMap::default(),
             switched: Vec::new(),
             carousels: self.carousels.clone(),
             columned: self.columned.clone(),
@@ -440,28 +443,28 @@ impl Stylist {
         }
         CACHE.with(|c| c.borrow_mut().retain(|_, c| Rc::strong_count(&c.rules) > 1));
         let mut ua = Rules::default();
-        ua.add(&UA.with(Rc::clone), ORIGIN_UA, &HashMap::new(), &viewport);
+        ua.add(&UA.with(Rc::clone), ORIGIN_UA, &HashMap::default(), &viewport);
         if !xml {
-            ua.add(&HTML.with(Rc::clone), ORIGIN_UA, &HashMap::new(), &viewport);
+            ua.add(&HTML.with(Rc::clone), ORIGIN_UA, &HashMap::default(), &viewport);
         }
         if quirks {
-            ua.add(&QUIRKS.with(Rc::clone), ORIGIN_UA, &HashMap::new(), &viewport);
+            ua.add(&QUIRKS.with(Rc::clone), ORIGIN_UA, &HashMap::default(), &viewport);
         }
         if math {
-            ua.add(&MATH.with(Rc::clone), ORIGIN_UA, &HashMap::new(), &viewport);
+            ua.add(&MATH.with(Rc::clone), ORIGIN_UA, &HashMap::default(), &viewport);
         }
         let mut s = Stylist {
             root: Default::default(),
             ua,
             sheets: author.to_vec(),
             author: Rules::author(author, &viewport),
-            shadows: HashMap::new(),
+            shadows: HashMap::default(),
             kinds: Vec::new(),
             viewport,
-            keyframes: HashMap::new(),
+            keyframes: HashMap::default(),
             counters: Rc::default(),
             counter_rules: Vec::new(),
-            tries: HashMap::new(),
+            tries: HashMap::default(),
             containers: Containers::default(),
             features: OnceCell::new(),
             log: Rc::default(),
@@ -712,9 +715,9 @@ impl Rules {
                 Some(keys) => {
                     let map = self.named.entry(sel.pseudo).or_default();
                     keys.into_iter()
-                        .for_each(|k| map.entry(k).or_default().push(i));
+                        .for_each(|k| map.entry(k).or_default().push(Candidate::new(i, sel, k)));
                 }
-                None => self.other.entry(sel.pseudo).or_default().push(i),
+                None => self.other.entry(sel.pseudo).or_default().push(Candidate::new(i, sel, 0)),
             },
         }
     }
@@ -738,6 +741,8 @@ impl Rules {
                     scopes: rule.scopes.clone(),
                     owner: sheet.owner,
                     above: above(sel),
+                    chain: chain(sel),
+                    needs: needs(sel.subject()),
                 });
             }
         }
@@ -756,10 +761,13 @@ impl Rules {
         up: Option<&Ancestors>,
         out: &mut Vec<Matched>,
     ) {
-        let mut visit = |ids: &[u32]| {
-            for &i in ids {
-                let r = &self.entries[i as usize];
-                if !up.is_none_or(|u| u.may_have(&r.above)) {
+        let mut visit = |l: &[Candidate]| {
+            for c in l {
+                if !c.may_fit(names, up) {
+                    continue;
+                }
+                let r = &self.entries[c.rule as usize];
+                if !r.needs.iter().all(|&h| names.has(h)) || !up.is_none_or(|u| u.may_have(&r.above) && u.may_fit(&r.chain)) {
                     continue;
                 }
                 let Some(near) = r.near(doc, (n, false), ctx, &|| r.selector.matches(doc, n, ctx)) else { continue };
@@ -773,8 +781,7 @@ impl Rules {
         }
         if let Some(m) = self.named.get(&pseudo) {
             names
-                .all
-                .iter()
+                .all()
                 .filter_map(|h| m.get(h))
                 .for_each(|l| visit(l));
         }
@@ -986,7 +993,7 @@ impl Stylist {
         if !doc.has_shadow && !any(&self.ua) && !any(&self.author) {
             return out;
         }
-        let names = Names::of(e);
+        let names = Names::of(doc, n, e);
         let up = self.ancestors.borrow();
         let up = ctx.log.is_some().then_some(&*up);
         self.ua
@@ -1566,7 +1573,7 @@ impl Stylist {
         ctx: &MatchContext,
         fonts: &dyn FontUnits,
         anim: &dyn Animator,
-        done: &mut std::collections::HashSet<NodeId>,
+        done: &mut rustium_dom::quick::HashSet<NodeId>,
     ) -> Change {
         const PARTS: [PseudoElement; 18] = PseudoElement::STYLED;
         let Some(root) = doc.document_element() else { return Change::All };
@@ -1578,7 +1585,7 @@ impl Stylist {
         let root_size = tree.get(root).map_or(16.0, |r| r.text.font_size);
         self.note_root(tree.get(root).map(|s| &**s), fonts);
         let bars = self.has_scrollbar_rules();
-        let mut swaps = HashMap::new();
+        let mut swaps = HashMap::default();
         // First lines have styles that are made from others.
         let mut layout = tree.pseudo.keys().any(|k| k.1 == PseudoElement::FirstLine);
         let mut stack: Vec<NodeId> = elements.to_vec();
@@ -2020,7 +2027,7 @@ impl Stylist {
         });
         let key = key.filter(|k| k.len() > 2);
         let known = key.as_ref().and_then(|k| self.customs.borrow().get(k).map(|c| c.vars.clone()));
-        let mut custom: HashMap<&str, &[Token]> = HashMap::new();
+        let mut custom: HashMap<&str, &[Token]> = HashMap::default();
         for (i, d) in decls.iter().enumerate().filter(|(_, d)| known.is_none() && d.name.starts_with("--")) {
             let mut at = i;
             // Each step goes further down.
@@ -2122,7 +2129,7 @@ impl Stylist {
                 apply(s, &d.name, &[Token::Ident("unset".into())], ctx);
                 return;
             }
-            let (vars, none) = (s.text.vars.clone(), HashMap::new());
+            let (vars, none) = (s.text.vars.clone(), HashMap::default());
             let units = |t: &[Token]| units_for(s, "width", t, ctx);
             let mut c = Substitution::new(&none, (&vars, &ctx.parent.text.vars), &s.text.registry, &units, ctx.viewport, ctx.element);
             c.queries = Some(&queries);

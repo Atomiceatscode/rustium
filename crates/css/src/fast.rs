@@ -3,101 +3,89 @@
 
 use crate::selector::{Combinator, Selector, Simple};
 use crate::tokenizer::Token;
-use rustium_dom::{Document, Element, NodeId};
+use rustium_dom::{name_hash as hash, Document, Element, NodeId, ATTRIBUTE, CLASS, ID, LINK, ROOT, TYPE};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasherDefault, Hasher};
+use rustium_dom::quick::{HashSet, Quick};
+use std::hash::Hasher;
 
 use std::rc::{Rc, Weak};
 
-/// A hasher for keys that nobody attacks.
-#[derive(Default, Clone, Copy)]
-pub struct Quick(u64);
-
-impl Hasher for Quick {
-    fn finish(&self) -> u64 {
-        self.0 ^ self.0 >> 29
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for c in bytes.chunks(8) {
-            let mut b = [0; 8];
-            b[..c.len()].copy_from_slice(c);
-            self.write_u64(u64::from_le_bytes(b));
-        }
-    }
-    fn write_u8(&mut self, n: u8) {
-        self.write_u64(n as u64);
-    }
-    fn write_u32(&mut self, n: u32) {
-        self.write_u64(n as u64);
-    }
-    fn write_u64(&mut self, n: u64) {
-        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-    fn write_usize(&mut self, n: usize) {
-        self.write_u64(n as u64);
-    }
-}
-pub type QuickMap<K, V> = HashMap<K, V, BuildHasherDefault<Quick>>;
-
-/// Hashes a name without regard to case. `kind` keeps classes, IDs, element
-/// and attribute names apart. Never 0.
-fn hash(kind: u8, s: &str) -> u32 {
-    let mut h = 0x811c_9dc5u32 ^ kind as u32;
-    for b in s.bytes() {
-        h = (h ^ b.to_ascii_lowercase() as u32).wrapping_mul(0x0100_0193);
-    }
-    (h ^ h >> 15).max(1)
-}
-const TYPE: u8 = 1;
-const ATTRIBUTE: u8 = 2;
-const CLASS: u8 = 3;
-const ID: u8 = 4;
+pub use rustium_dom::quick::HashMap as QuickMap;
 
 /// The hashes of all that selectors can find an element by.
-pub(crate) struct Names {
-    pub all: Vec<u32>,
+pub(crate) struct Names<'a> {
+    own: &'a [u32],
+    /// The root, and classes that an animation shows.
+    more: Vec<u32>,
 }
 
-impl Names {
-    pub fn of(e: &Element) -> Names {
-        let mut all = Vec::with_capacity(e.attrs.len() + 8);
-        all.push(hash(TYPE, &e.name));
-        if let Some(v) = e.shown_value("class").filter(|_| e.attr("class").is_none()) {
-            all.extend(v.split_ascii_whitespace().map(|c| hash(CLASS, c)));
+impl Names<'_> {
+    pub fn of<'a>(doc: &Document, n: NodeId, e: &'a Element) -> Names<'a> {
+        let mut more = Vec::new();
+        if let Some(v) = e.shown_value("class") {
+            more.extend(v.split_ascii_whitespace().map(|c| hash(CLASS, c)));
         }
-        for a in &e.attrs {
-            all.push(hash(ATTRIBUTE, &a.name));
-            match a.name.as_str() {
-                "class" => {
-                    let start = all.len();
-                    for c in e.shown_value("class").unwrap_or(&a.value).split_ascii_whitespace() {
-                        let h = hash(CLASS, c);
-                        if !all[start..].contains(&h) {
-                            all.push(h);
-                        }
-                    }
-                }
-                "id" => all.push(hash(ID, &a.value)),
-                _ => {}
-            }
+        if doc.document_element() == Some(n) {
+            more.push(ROOT);
         }
-        Names { all }
+        Names { own: e.names(), more }
     }
+    pub fn all(&self) -> impl Iterator<Item = &u32> {
+        let own = self.own.iter().enumerate().filter(|(i, h)| !self.own[..*i].contains(h)).map(|x| x.1);
+        own.chain(self.more.iter().filter(|h| !self.own.contains(h)))
+    }
+    pub fn has(&self, h: u32) -> bool {
+        self.own.contains(&h) || self.more.contains(&h)
+    }
+}
+
+/// The names that an element must have to match a compound selector. Nothing if
+/// it is one alone, by which rules are found anyway.
+pub(crate) fn needs(simples: &[Simple]) -> Box<[u32]> {
+    let mut l: Vec<u32> = keys(simples).filter(|k| k.0 > 0).map(|k| k.1).collect();
+    l.dedup();
+    if l.len() < 2 && best(simples).0 > TYPE {
+        l.clear();
+    }
+    l.into()
+}
+
+/// A rule that may match, with what can be said without looking at it.
+#[derive(Clone, Copy)]
+pub(crate) struct Candidate {
+    pub rule: u32,
+    /// Names that the element and something above it must have, or 0.
+    need: u32,
+    above: u32,
+}
+
+impl Candidate {
+    /// `found` is the name that the rule is known by.
+    pub fn new(rule: u32, s: &Selector, found: u32) -> Candidate {
+        let need = needs(s.subject()).iter().copied().find(|&h| h != found).unwrap_or(0);
+        Candidate { rule, need, above: above(s).first().copied().unwrap_or(0) }
+    }
+    pub fn may_fit(&self, names: &Names, up: Option<&Ancestors>) -> bool {
+        (self.need == 0 || names.has(self.need)) && (self.above == 0 || up.is_none_or(|u| u.may_have(&[self.above])))
+    }
+}
+
+/// The names in a compound selector, with how telling they are.
+fn keys(simples: &[Simple]) -> impl Iterator<Item = (u8, u32)> + '_ {
+    simples.iter().map(|s| match s {
+        Simple::Id(k) => (ID, hash(ID, k)),
+        Simple::Class(k) => (CLASS, k.hash),
+        Simple::Attr { name, .. } => (ATTRIBUTE, hash(ATTRIBUTE, name)),
+        Simple::Type(k) => (TYPE, hash(TYPE, k)),
+        Simple::Root => (ID, ROOT),
+        Simple::Link => (ATTRIBUTE, LINK),
+        _ => (0, 0),
+    })
 }
 
 /// The most telling name in a compound selector, with how telling it is.
 fn best(simples: &[Simple]) -> (u8, u32) {
-    let key = |s: &Simple| match s {
-        Simple::Id(k) => (ID, hash(ID, k)),
-        Simple::Class(k) => (CLASS, hash(CLASS, k)),
-        Simple::Attr { name, .. } => (ATTRIBUTE, hash(ATTRIBUTE, name)),
-        Simple::Type(k) => (TYPE, hash(TYPE, k)),
-        _ => (0, 0),
-    };
-    simples
-        .iter()
-        .map(key)
+    keys(simples)
         .max_by_key(|k| k.0)
         .unwrap_or((0, 0))
 }
@@ -133,7 +121,9 @@ pub(crate) fn above(s: &Selector) -> Box<[u32]> {
         match w[0].1 {
             Combinator::Child | Combinator::Descendant => {
                 let k = best(&w[1].0);
-                if k.0 > 0 {
+                if k.0 == CLASS {
+                    out.extend(keys(&w[1].0).filter(|k| k.0 >= CLASS).map(|k| k.1));
+                } else if k.0 > 0 {
                     out.push(k.1);
                 }
             }
@@ -142,26 +132,33 @@ pub(crate) fn above(s: &Selector) -> Box<[u32]> {
             Combinator::Slot | Combinator::Part => break,
         }
     }
-    out.truncate(4);
+    out.truncate(6);
     out.into()
+}
+
+/// The most telling names of the compound selectors around the subject, with
+/// how each is reached from the one before. 0 where nothing is known.
+pub(crate) fn chain(s: &Selector) -> Box<[(u32, Combinator)]> {
+    let l: Vec<_> = s.compounds.windows(2).map(|w| (best(&w[1].0).1, w[0].1)).collect();
+    l.into()
 }
 
 /// A set of names that can be wrong only by having more.
 #[derive(Clone)]
-struct Filter([u64; 16]);
+struct Filter([u64; 64]);
 
 impl Filter {
     fn add(&mut self, h: u32) {
-        self.0[(h >> 6 & 15) as usize] |= 1 << (h & 63);
+        self.0[(h >> 6 & 63) as usize] |= 1 << (h & 63);
     }
     fn has(&self, h: u32) -> bool {
-        self.0[(h >> 6 & 15) as usize] & 1 << (h & 63) != 0
+        self.0[(h >> 6 & 63) as usize] & 1 << (h & 63) != 0
     }
 }
 
 /// The names of the elements above the one that is being styled.
 #[derive(Default)]
-pub(crate) struct Ancestors(Vec<(NodeId, Filter)>);
+pub(crate) struct Ancestors(Vec<(NodeId, Filter, Vec<u32>)>);
 
 impl Ancestors {
     pub fn clear(&mut self) {
@@ -185,20 +182,52 @@ impl Ancestors {
         }
     }
     fn push(&mut self, doc: &Document, n: NodeId) {
-        let mut f = self.0.last().map_or(Filter([0; 16]), |l| l.1.clone());
+        let mut f = self.0.last().map_or(Filter([0; 64]), |l| l.1.clone());
+        let mut own = Vec::new();
         match doc.element(n) {
-            Some(e) => Names::of(e).all.into_iter().for_each(|h| f.add(h)),
+            Some(e) => {
+                own.extend(Names::of(doc, n, e).all());
+                own.iter().for_each(|&h| f.add(h));
+            }
             // Nothing is known about what is around a shadow tree.
-            None if doc.shadow(n).is_some() => f = Filter([!0; 16]),
+            None if doc.shadow(n).is_some() => {
+                f = Filter([!0; 64]);
+                own.push(0);
+            }
             None => {}
         }
-        self.0.push((n, f));
+        self.0.push((n, f, own));
     }
     /// The elements in `n` come next.
     pub fn descend(&mut self, doc: &Document, n: NodeId) {
         if doc.parent(n) == self.0.last().map(|l| l.0) {
             self.push(doc, n);
         }
+    }
+    /// Whether elements with these names are above as a selector wants them, as
+    /// far as that is known.
+    pub fn may_fit(&self, chain: &[(u32, Combinator)]) -> bool {
+        fn rest(l: &[(NodeId, Filter, Vec<u32>)], chain: &[(u32, Combinator)]) -> bool {
+            let Some((&(h, how), more)) = chain.split_first() else { return true };
+            let has = |own: &[u32]| h == 0 || own.contains(&h);
+            match how {
+                // Siblings have the same elements above them.
+                Combinator::NextSibling | Combinator::LaterSibling => rest(l, more),
+                Combinator::Slot | Combinator::Part => true,
+                Combinator::Child => l.split_last().is_some_and(|(p, up)| p.2.first() == Some(&0) || has(&p.2) && rest(up, more)),
+                Combinator::Descendant => {
+                    let mut l = l;
+                    while let Some((p, up)) = l.split_last() {
+                        if p.2.first() == Some(&0) || has(&p.2) && rest(up, more) {
+                            return true;
+                        }
+                        l = up;
+                    }
+                    false
+                }
+            }
+        }
+        chain.is_empty() || self.0.is_empty() || rest(&self.0, chain)
     }
     pub fn may_have(&self, names: &[u32]) -> bool {
         self.0
@@ -325,7 +354,7 @@ impl Vars {
         }
     }
     pub fn keys(&self) -> impl Iterator<Item = Rc<str>> {
-        let mut out: HashSet<Rc<str>> = HashSet::new();
+        let mut out: HashSet<Rc<str>> = HashSet::default();
         let mut at = Some(self);
         while let Some(v) = at {
             out.extend(v.own.keys().cloned());

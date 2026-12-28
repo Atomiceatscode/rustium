@@ -25,7 +25,7 @@ pub use moving::{Drawing, Pictures};
 pub use path::place_on_paths;
 pub use record::Drawn;
 pub use selection::{along_run, part_of, place_in, run_length, run_piece};
-pub use space::{box_space, SPACES, space_below, transform_space, Projection, Space};
+pub use space::{transform_list, box_space, SPACES, space_below, transform_space, Projection, Space};
 pub use svg::{render_document, boxes as svg_boxes, box_of as svg_box, transform_values as svg_transform, outline as svg_outline, foreign_spaces, href, path_lines, render_document as render_svg, render_document_with as render_svg_with, suits as svg_suits, text_cells, Stroke, TextCell};
 
 use bitmap::{GradientPaint, GradientShape, ImagePaint};
@@ -40,7 +40,7 @@ use rustium_css::style::*;
 use rustium_css::{Color, ComputedStyle, Size, StyleTree};
 use rustium_dom::{Document, NodeId};
 use rustium_layout::{FaceId, FontContext, Fragment, FragmentKind, Replaced, Shape, TextRun};
-use std::collections::{HashMap, HashSet};
+use rustium_dom::quick::{HashMap, HashSet};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -710,7 +710,7 @@ fn paint_foreign(
     let root_context = cx.clone();
     let blends = effects::blends_within(f, scene);
     let mut p =
-        Painter { scene, target, fonts, res, root_context, stencil: false, blends, backdrops: false, root_waits: false, astray: HashMap::new(), within: None };
+        Painter { scene, target, fonts, res, root_context, stencil: false, blends, backdrops: false, root_waits: false, astray: HashMap::default(), within: None };
     p.paint_unit(f, f.x, f.y, &cx, true);
     match p.target {
         Target::Probe(_, _, h) => h.all,
@@ -1142,7 +1142,7 @@ impl<'a> Painter<'a> {
         let root = Context { m: Matrix::scale(scene.scale, scene.scale), clip: Clip::new(bounds), lens: None, plane: None };
         let blends = effects::blends_anywhere(scene.page, scene);
         let backdrops = effects::any(scene.page, &|s| !s.backdrop_filters().is_empty());
-        Painter { scene, target, fonts, res, root_context: root, stencil: false, blends, backdrops, root_waits: false, astray: HashMap::new(), within: None }
+        Painter { scene, target, fonts, res, root_context: root, stencil: false, blends, backdrops, root_waits: false, astray: HashMap::default(), within: None }
     }
 
 

@@ -417,7 +417,7 @@ pub(super) fn legacy_fragment(vm: &mut Vm, context: NodeId, m: &Markup) -> Res<N
     let core_ = core(vm);
     let element = super::markup::context_of(core_, context).unwrap_or(context);
     let doc = &core_.doc;
-    let mut scope = HashMap::new();
+    let mut scope = HashMap::default();
     for e in std::iter::successors(Some(element), |&n| doc.parent(n)).filter_map(|n| doc.element(n)) {
         // The namespace of an element without one gives way to a declaration.
         let own = (e.prefix.as_deref().unwrap_or("").to_string(), doc.namespace_uri(e.ns).unwrap_or("").to_string());

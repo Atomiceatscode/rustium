@@ -138,6 +138,7 @@ fn facts(op: &Op) -> Facts {
         | Op::ToKey { d, .. }
         | Op::Not { d, .. }
         | Op::TypeOf { d, .. }
+        | Op::TypeIs { d, .. }
         | Op::GetProp { d, .. }
         | Op::DeleteProp { d, .. }
         | Op::DeleteElem { d, .. }

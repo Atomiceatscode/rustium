@@ -5,7 +5,7 @@ use super::{href, keyword, length, numbers, Line, Outline, Renderer, MAX_DEPTH};
 use super::refs::Mode;
 use crate::canvas::{Canvas, Clip, Matrix, Rect};
 use rustium_css::cascade::StyleTree;
-use rustium_css::style::{ComputedStyle, SvgPaint, DecorationLines, Display, WritingMode};
+use rustium_css::style::{ComputedStyle, SvgPaint, DecorationLines, Display, UnicodeBidi, WritingMode};
 use rustium_dom::{Document, Element, NodeData, NodeId};
 use rustium_layout::{FontContext, ShapedText};
 use std::rc::Rc;
@@ -58,6 +58,8 @@ struct Run {
     /// The direction of the line and what is added to it, in degrees.
     turn: f32,
     rotate: f32,
+    /// How deep it is in text of other directions: odd if it goes to the left.
+    level: u8,
     ascent: f32,
     descent: f32,
     size: f32,
@@ -384,12 +386,23 @@ impl Renderer<'_> {
     fn runs(&mut self, all: &Characters, zoom: f32, spacing: f32) -> Vec<Run> {
         let mut runs = Vec::new();
         let Some(fonts) = self.fonts.as_deref_mut() else { return runs };
+        let whole: String = all.list.iter().map(|c| c.0).collect();
+        let rtl = all.owners.first().is_some_and(|o| o.style.text.rtl);
+        let found = rustium_layout::text_levels(&whole, rtl);
+        let mut levels = Vec::with_capacity(all.list.len());
+        let mut at = 0;
+        for c in &all.list {
+            let s = &all.owners[c.1].style;
+            let forced = matches!(s.unicode_bidi, UnicodeBidi::Override | UnicodeBidi::IsolateOverride).then_some(s.text.rtl as u8);
+            levels.push(forced.or(found.as_ref().map(|l| l[at])).unwrap_or(0));
+            at += c.0.len_utf8();
+        }
         let mut from = 0;
         while from < all.list.len() {
             let owner = all.list[from].1;
             let place = &all.places[from];
             let mut to = from + 1;
-            while to < all.list.len() && all.list[to].1 == owner && place.rotate.is_none() {
+            while to < all.list.len() && all.list[to].1 == owner && place.rotate.is_none() && levels[to] == levels[from] {
                 let p = &all.places[to];
                 if p.x.is_some() || p.y.is_some() || p.dx.is_some() || p.dy.is_some() || p.rotate.is_some() {
                     break;
@@ -403,7 +416,8 @@ impl Renderer<'_> {
             let size = all.owners[owner].style.text.font_size;
             s.letter_spacing = rustium_css::values::Lp::px((s.letter_spacing.resolve(size) + spacing) * zoom);
             s.word_spacing = rustium_css::values::Lp::px(s.word_spacing.resolve(size) * zoom);
-            let mut shaped = fonts.shape(&text, &s);
+            let known = (found.is_some() || levels[from] % 2 == 1).then_some(levels[from] % 2 == 1);
+            let mut shaped = fonts.shape_run_to(&text, &s, known);
             shaped.width /= zoom;
             for g in &mut shaped.glyphs {
                 (g.x, g.y, g.size) = (g.x / zoom, g.y / zoom, g.size / zoom);
@@ -440,6 +454,7 @@ impl Renderer<'_> {
                 down,
                 turn,
                 rotate: place.rotate.unwrap_or(0.0),
+                level: levels[from],
                 ascent,
                 descent,
                 size: style.text.font_size,
@@ -520,9 +535,25 @@ fn place(runs: &mut [Run], all: &Characters, squeeze: f32) {
     };
     let align = |chunk: &mut [Run], end: (f32, f32)| {
         let Some(first) = chunk.first() else { return };
-        let s = &all.owners[first.owner].style;
-        let way = along(first);
-        let width = (end.0 - first.x) * way.0 + (end.1 - first.y) * way.1;
+        let (start, owner, way) = ((first.x, first.y), first.owner, along(first));
+        if chunk.iter().any(|r| r.level != 0) && all.owners[first.owner].path.is_none() {
+            // Text that goes to the left changes the order on the page.
+            let down = first.turn != 0.0;
+            let gap = |r: &Run| {
+                let p = &all.places[r.chars.start];
+                if down { p.dy } else { p.dx }.unwrap_or(0.0)
+            };
+            let sign = if first.turn < 0.0 { -1.0 } else { 1.0 };
+            let mut at = if down { first.y } else { first.x } - gap(first);
+            for i in rustium_layout::visual_order(&chunk.iter().map(|r| r.level).collect::<Vec<_>>()) {
+                let r = &mut chunk[i];
+                at += gap(r);
+                *if down { &mut r.y } else { &mut r.x } = at;
+                at += r.shaped.width * squeeze * sign;
+            }
+        }
+        let s = &all.owners[owner].style;
+        let width = (end.0 - start.0) * way.0 + (end.1 - start.1) * way.1;
         let left = match (keyword(s, "text-anchor"), s.text.rtl) {
             ("middle", _) => width / 2.0,
             ("end", false) | ("" | "start", true) => width,

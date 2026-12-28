@@ -8,7 +8,7 @@ use crate::js::html::{is_blocked, is_focusable, labeled_control};
 use rustium_css::selector::PseudoElement;
 use rustium_css::style::{ComputedStyle, ContentItem, Display};
 use rustium_dom::{Element, Namespace, NodeData, NodeId};
-use std::collections::HashSet;
+use rustium_dom::quick::HashSet;
 use std::rc::Rc;
 
 /// Roles that authors may use.
@@ -132,7 +132,7 @@ impl<'a> Access<'a> {
     /// Whether the author has given an element a name.
     fn is_named(&self, n: NodeId) -> bool {
         let title = self.attr(n, "title").is_some_and(|t| !t.trim().is_empty());
-        title || self.attr(n, "aria-label").is_some_and(|t| !t.trim().is_empty()) || !self.by_reference(n, "aria-labelledby", &mut HashSet::new()).trim().is_empty()
+        title || self.attr(n, "aria-label").is_some_and(|t| !t.trim().is_empty()) || !self.by_reference(n, "aria-labelledby", &mut HashSet::default()).trim().is_empty()
     }
     /// Whether a landmark is only a part of something smaller.
     fn is_within_section(&self, n: NodeId, main: bool) -> bool {
@@ -243,7 +243,7 @@ impl<'a> Access<'a> {
         self.element(n).and_then(|e| e.attr("list")).and_then(|id| self.core.doc.by_id(self.core.doc.root(n), id)).is_some_and(|l| self.is(l, "datalist"))
     }
     fn is_named_by_aria(&self, n: NodeId) -> bool {
-        self.attr(n, "aria-label").is_some_and(|t| !t.trim().is_empty()) || !self.by_reference(n, "aria-labelledby", &mut HashSet::new()).trim().is_empty()
+        self.attr(n, "aria-label").is_some_and(|t| !t.trim().is_empty()) || !self.by_reference(n, "aria-labelledby", &mut HashSet::default()).trim().is_empty()
     }
     fn table(&self, n: NodeId) -> Option<NodeId> {
         self.above(n).find(|&a| self.is(a, "table"))
@@ -277,10 +277,10 @@ impl<'a> Access<'a> {
         if self.element(n).is_none() || NAMELESS.contains(&self.role(n).as_str()) && self.attr(n, "role").is_some_and(|r| !r.trim().is_empty()) && !self.is_named(n) {
             return String::new();
         }
-        clean(&self.text(n, How::default(), &mut HashSet::new()))
+        clean(&self.text(n, How::default(), &mut HashSet::default()))
     }
     pub fn description(&self, n: NodeId) -> String {
-        let by = self.by_reference(n, "aria-describedby", &mut HashSet::new());
+        let by = self.by_reference(n, "aria-describedby", &mut HashSet::default());
         let own = || self.attr(n, "aria-description").unwrap_or("").to_string();
         clean(&if by.trim().is_empty() { own() } else { by })
     }
@@ -371,7 +371,7 @@ impl<'a> Access<'a> {
         let doc = &self.core.doc;
         let native = |n: NodeId| ["input", "textarea"].iter().any(|t| self.is(n, t));
         match role {
-            "textbox" | "searchbox" => Some(if native(n) { doc.control_value(n) } else { self.content(n, How { within: true, ..How::default() }, &mut HashSet::new()) }),
+            "textbox" | "searchbox" => Some(if native(n) { doc.control_value(n) } else { self.content(n, How { within: true, ..How::default() }, &mut HashSet::default()) }),
             "combobox" | "listbox" => {
                 if self.is(n, "select") {
                     let l: Vec<String> = doc.chosen_options(n).into_iter().map(|o| doc.option_text(o)).collect();
@@ -382,9 +382,9 @@ impl<'a> Access<'a> {
                 }
                 let inside = doc.flat_descendants(n).into_iter().chain(self.references(n, "aria-owns").into_iter().flat_map(|o| doc.flat_descendants(o))).chain(self.references(n, "aria-controls").into_iter().flat_map(|o| doc.flat_descendants(o)));
                 let chosen: Vec<NodeId> = inside.filter(|&o| self.element(o).is_some() && self.role(o) == "option" && self.is_true(o, "aria-selected")).collect();
-                let l: Vec<String> = chosen.into_iter().map(|o| clean(&self.content(o, How { within: true, ..How::default() }, &mut HashSet::new()))).collect();
+                let l: Vec<String> = chosen.into_iter().map(|o| clean(&self.content(o, How { within: true, ..How::default() }, &mut HashSet::default()))).collect();
                 if l.is_empty() && role == "combobox" {
-                    let t = self.content(n, How { within: true, ..How::default() }, &mut HashSet::new());
+                    let t = self.content(n, How { within: true, ..How::default() }, &mut HashSet::default());
                     return Some(t);
                 }
                 Some(l.join(" "))

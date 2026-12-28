@@ -1,7 +1,7 @@
 //! Writing nodes as XML (DOM Parsing and Serialization §3.2).
 
 use crate::{Document, Namespace, NodeData, NodeId};
-use std::collections::HashMap;
+use crate::quick::HashMap;
 use std::fmt::Write;
 
 const XML: &str = "http://www.w3.org/XML/1998/namespace";
@@ -24,7 +24,7 @@ impl Document {
     /// XML serialization of a node.
     pub fn outer_xml(&self, id: NodeId) -> String {
         let mut out = String::new();
-        let map = Prefixes::from([(XML.to_string(), vec!["xml".to_string()])]);
+        let map = Prefixes::from_iter([(XML.to_string(), vec!["xml".to_string()])]);
         self.write_xml(id, "", &map, &mut 1, &mut out);
         out
     }
@@ -56,7 +56,7 @@ impl Document {
         let ns = uri(e.ns);
         let mut map = map.clone();
         // What the attributes of the element declare.
-        let mut local: HashMap<&str, &str> = HashMap::new();
+        let mut local: HashMap<&str, &str> = HashMap::default();
         let mut default = None;
         for a in e.attrs.iter().filter(|a| a.ns == Namespace::Xmlns) {
             if a.prefix.is_none() {

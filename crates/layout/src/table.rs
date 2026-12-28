@@ -201,6 +201,26 @@ impl BoxTree {
             g.groups.push((k, start..g.rows.len()));
         }
         g.cols = g.cells.iter().map(|c| c.col + c.cols).max().unwrap_or(0).max(column);
+        let s = &self.get(id).style;
+        if !is_fixed(s) {
+            // Columns where no cell starts are as one with that before them.
+            let mut kept = vec![false; g.cols];
+            kept.iter_mut().take(1).for_each(|k| *k = true);
+            g.cells.iter().for_each(|c| kept[c.col] = true);
+            for c in g.columns.iter().filter(|c| self.get(c.id).style.width != Size::Auto) {
+                kept[c.cols.clone()].fill(true);
+            }
+            if kept.contains(&false) {
+                let before = |k: usize| kept[..k].iter().filter(|k| **k).count();
+                for c in &mut g.cells {
+                    (c.col, c.cols) = (before(c.col), before(c.col + c.cols) - before(c.col));
+                }
+                for c in &mut g.columns {
+                    c.cols = before(c.cols.start)..before(c.cols.end);
+                }
+                g.cols = before(g.cols);
+            }
+        }
         if self.get(id).style.text.rtl {
             // The first column is on the right.
             for c in &mut g.cells {
@@ -297,6 +317,11 @@ impl BoxTree {
     }
 }
 
+/// Whether the widths of columns do not depend on what is in them.
+fn is_fixed(s: &ComputedStyle) -> bool {
+    s.table_layout_fixed && !matches!(s.width, Size::Auto | Size::MaxContent)
+}
+
 impl Layouter<'_> {
     /// Whether something in a cell is sized by the height of the cell.
     fn fills_cell(&self, id: BoxId) -> bool {
@@ -319,7 +344,7 @@ impl Layouter<'_> {
     }
 
     fn columns(&mut self, id: BoxId, g: &TableGrid, sp: &Spacing) -> Vec<Column> {
-        let fixed_layout = self.style(id).table_layout_fixed && self.style(id).width != Size::Auto;
+        let fixed_layout = is_fixed(self.style(id));
         let mut cols = vec![Column::default(); g.cols];
         let mut wide = Vec::new();
         for c in &g.cells {
@@ -332,12 +357,16 @@ impl Layouter<'_> {
             let border_box = |v: f32| Self::to_border_box(s, v, e.box_h());
             let lo = definite(&s.min_width, None).filter(|_| !fixed_layout).map_or(lo, |m| lo.max(border_box(m)));
             let extra = if s.border_box { 0.0 } else { e.bp_h() };
-            let mut col = Column { min: lo, max: hi.max(lo), fixed: None, pct: None, extra };
+            let least = match (&s.width, definite(&s.max_width, None).map(border_box)) {
+                (Size::Lp(l), Some(m)) if !l.has_pct() => lo.min(m),
+                _ => lo,
+            };
+            let mut col = Column { min: least, max: hi.max(lo), fixed: None, pct: None, extra };
             match &s.width {
                 Size::Lp(l) if l.has_pct() => col.pct = Some(l.resolve(1.0).max(0.0)),
                 Size::Lp(l) => {
                     let most = definite(&s.max_width, None).map_or(f32::INFINITY, border_box);
-                    let w = border_box(l.resolve(0.0)).min(most).max(lo);
+                    let w = border_box(l.resolve(0.0)).min(most).max(least);
                     col.fixed = Some(w);
                     col.max = w;
                 }
@@ -443,7 +472,7 @@ impl Layouter<'_> {
         let sp = self.spacing(id);
         let cols = self.columns(id, &g, &sp);
         let gaps = if g.cols == 0 { 0.0 } else { sp.x * (g.cols + 1) as f32 };
-        let fixed = self.style(id).table_layout_fixed && self.style(id).width != Size::Auto;
+        let fixed = is_fixed(self.style(id));
         let mut min: f32 = cols.iter().map(|c| if fixed && c.pct.is_none() { c.fixed.unwrap_or(0.0) } else { c.min }).sum();
         let mut max: f32 = cols.iter().map(|c| c.max).sum();
         // Percentage columns imply a width that makes the rest fit.
@@ -457,8 +486,9 @@ impl Layouter<'_> {
         if pct > 0.0 && pct < 1.0 {
             max = max.max((rest / (1.0 - pct)).min(1e5));
         }
+        let around = self.edges(id, 0.0).bp_h();
         for &c in &g.captions {
-            min = min.max(self.outer_intrinsic(c).0 - gaps);
+            min = min.max(self.outer_intrinsic(c).0 - gaps - around);
         }
         (min + gaps, max.max(min) + gaps)
     }
@@ -484,7 +514,7 @@ impl Layouter<'_> {
         let cols = self.columns(id, &g, &sp);
         let cw = (w - e.bp_h()).max(0.0);
         let gaps = if g.cols == 0 { 0.0 } else { sp.x * (g.cols + 1) as f32 };
-        let fixed = self.style(id).table_layout_fixed && self.style(id).width != Size::Auto;
+        let fixed = is_fixed(self.style(id));
         let mut widths = distribute_columns(&cols, cw - gaps, fixed);
         let full = widths.clone();
         let full_width = |c: &Cell| full[c.col..c.col + c.cols].iter().sum::<f32>() + sp.x * (c.cols - 1) as f32;
@@ -565,6 +595,14 @@ impl Layouter<'_> {
                 }
             }
         }
+        // So do row groups with a height of their own.
+        for (k, r) in g.groups.iter().filter(|g| !g.1.is_empty()) {
+            let have = heights[r.clone()].iter().sum::<f32>();
+            let extra = height_of(self.style(*k)) - have - sp.y * (r.len() - 1) as f32;
+            for h in heights[r.clone()].iter_mut().filter(|_| extra > 0.0) {
+                *h += if have > 0.0 { extra * *h / have } else { extra / r.len() as f32 };
+            }
+        }
         // A taller table spreads the difference over its rows.
         let v_gaps = if g.rows.is_empty() { 0.0 } else { sp.y * (g.rows.len() + 1) as f32 };
         let mut natural: f32 = heights.iter().sum::<f32>() + v_gaps;
@@ -635,26 +673,30 @@ impl Layouter<'_> {
             }
         };
         let strip = |l: &Self, id: BoxId, rows: std::ops::Range<usize>| {
-            if rows.is_empty() {
-                return None;
-            }
             let b = l.tree.get(id);
+            if rows.is_empty() {
+                let mut f = Fragment::of(b, 0.0, 0.0);
+                (f.x, f.y) = (left, ys.get(rows.start).copied().or(ys.last().zip(heights.last()).map(|(a, b)| a + b))?);
+                return Some(f);
+            }
             let end = ys[rows.end - 1] + heights[rows.end - 1];
             let mut f = Fragment::of(b, right - left, end - ys[rows.start]);
             (f.x, f.y) = (left, ys[rows.start]);
             show(&mut f, &|k| rows.contains(&k.row));
             Some(f)
         };
-        if let (Some(top), Some(bottom), Some(last)) = (ys.first(), ys.last(), heights.last()) {
-            for c in g.columns.iter().filter(|c| !c.cols.is_empty()) {
+        if let (Some(top), Some(bottom), Some(last), true) = (ys.first(), ys.last(), heights.last(), !xs.is_empty()) {
+            for c in &g.columns {
                 let b = self.tree.get(c.id);
-                let end = xs[c.cols.end - 1] + widths[c.cols.end - 1];
-                let mut f = Fragment::of(b, end - xs[c.cols.start], bottom + last - top);
+                // Those that became a part of another one are at its end.
+                let end = c.cols.end.checked_sub(1).map_or(xs[0], |k| xs[k] + widths[k]);
+                let start = if c.cols.is_empty() { end } else { xs[c.cols.start] };
+                let mut f = Fragment::of(b, end - start, bottom + last - top);
                 if f.style.outline_width != 0.0 {
                     // They have a background and nothing else.
                     Rc::make_mut(&mut f.style).outline_width = 0.0;
                 }
-                (f.x, f.y) = (xs[c.cols.start], *top);
+                (f.x, f.y) = (start, *top);
                 show(&mut f, &|k| c.cols.contains(&k.col));
                 columns.push(f);
             }
@@ -900,9 +942,13 @@ fn distribute_columns(cols: &[Column], space: f32, fixed_layout: bool) -> Vec<f3
         let used: f32 = known.iter().flatten().sum();
         let unknown = known.iter().filter(|k| k.is_none()).count();
         let free = (space - used).max(0.0);
+        // Columns with a length take what is left before those with a percentage.
+        let lengths: f32 = cols.iter().filter(|c| c.pct.is_none()).filter_map(|c| c.fixed).sum();
         return known
             .iter()
-            .map(|k| match k {
+            .zip(cols)
+            .map(|(k, c)| match k {
+                Some(k) if unknown == 0 && lengths > 0.0 => k + if c.pct.is_none() { free * k / lengths } else { 0.0 },
                 Some(k) if unknown == 0 && used > 0.0 => k + free * k / used,
                 Some(k) => *k,
                 None => free / unknown as f32,

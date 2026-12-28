@@ -189,6 +189,9 @@ pub fn has_step(op: &Op) -> bool {
             | PopEnv
             | CloneEnv
             | TypeOf { .. }
+            | TypeIs { .. }
+            | GetGlobal { .. }
+            | GetGlobalOr { .. }
             | ToStr { .. }
             | InstanceOf { .. }
             | InitElem { .. }
@@ -308,7 +311,12 @@ fn one(vm: &mut Vm, code: &Code, base: usize, pc: usize) -> Result<After, Value>
         Op::InitElem { o, k, s } => {
             let key = vm.to_key(r(vm, k))?;
             if let Value::Obj(o) = r(vm, o) {
-                vm.create(o, key, r(vm, s))?;
+                if matches!(vm.heap.objs[o.i()].kind, Kind::Ordinary) && vm.heap.objs[o.i()].extensible {
+                    // Its properties are all like that, as it is being made.
+                    vm.put(o, key, r(vm, s), WEC);
+                } else {
+                    vm.create(o, key, r(vm, s))?;
+                }
             }
             return Ok(After::Next);
         }
@@ -370,6 +378,14 @@ fn one(vm: &mut Vm, code: &Code, base: usize, pc: usize) -> Result<After, Value>
         Op::TypeOf { d, s } => {
             let t = vm.type_name(r(vm, s));
             (d, vm.atom_value(t))
+        }
+        Op::TypeIs { d, s, t, not } => (d, Value::Bool(vm.is_type(r(vm, s), t) != not)),
+        Op::GetGlobal { d, c, name } | Op::GetGlobalOr { d, c, name } => {
+            let v = vm.get_global(code, name, c, matches!(code.ops[pc], Op::GetGlobalOr { .. }))?;
+            if v.is_empty() {
+                return Ok(After::Leave);
+            }
+            (d, v)
         }
         Op::ToStr { d, s } => (d, Value::Str(vm.to_string(r(vm, s))?)),
         Op::InstanceOf { d, a, b } => (d, Value::Bool(vm.instance_of(r(vm, a), r(vm, b))?)),

@@ -432,7 +432,7 @@ impl Layouter<'_> {
         }
         let bounded = minor_lines.inherited.is_some();
         // Items locked to a major position come first.
-        let mut cursors: HashMap<i32, i32> = HashMap::new();
+        let mut cursors: HashMap<i32, i32> = HashMap::default();
         for (p, w) in placed.iter_mut().zip(&wanted) {
             if let (None, Place::At(a, b), Place::Span(n)) = (&*p, w.0, w.1) {
                 let mut c = if dense { lo } else { cursors.get(&a).copied().unwrap_or(lo) };
@@ -636,7 +636,7 @@ impl Layouter<'_> {
             None => {
                 let mut w = self.widths_by_ratio(id, &e).0;
                 // Compressible replaced elements can lose all of their width.
-                if matches!(s.width, Size::Lp(_)) && matches!(self.tree.get(id).kind, BoxKind::Replaced(_)) {
+                if (matches!(s.width, Size::Lp(_)) || matches!(&s.max_width, Size::Lp(l) if l.has_pct())) && matches!(self.tree.get(id).kind, BoxKind::Replaced(_)) {
                     w = e.bp_h();
                 }
                 if let Size::Lp(l) = &s.max_width {
@@ -664,11 +664,15 @@ impl Layouter<'_> {
         let gaps = g.cols.gaps(gap);
         let mut out = Vec::new();
         let rows = down.rows.filter(|r| r.0.len() == g.rows.tracks.len());
-        let (aims, bases) = self.aims(id, g, 0, rows, basis, gap, cw);
+        let (aims, bases) = self.aims(id, g, 0, (rows, None), basis, gap, cw);
         self.hand_down(g, 0, None, gap, cw, &bases);
         let heights = self.area_heights(id, g, down);
         for ((i, h), aim) in g.items.iter().zip(heights).zip(aims) {
             let shim = aim.map_or(0.0, |a| a.shim);
+            if self.is_orthogonal(i.id) {
+                let m = self.edges(i.id, cw).margin_v();
+                self.set_room(i.id, h.map(|h| (h - m).max(0.0)));
+            }
             // Widths can follow from the height of the area.
             let forced = h.filter(|_| self.fills_height(id, i.id)).map(|h| {
                 let e = self.edges(i.id, cw);
@@ -736,7 +740,7 @@ impl Layouter<'_> {
             let (before, after, half) = self.subgrid_edges(id, 0, cw, gaps.1);
             let ids = self.ordered_items(id, &mut Contents::default());
             let g = self.build_grid(id, ids, None, None);
-            let (aims, bases) = self.aims(id, &g, 0, None, None, gaps.1 + 2.0 * half, cw);
+            let (aims, bases) = self.aims(id, &g, 0, (None, None), None, gaps.1 + 2.0 * half, cw);
             self.hand_down(&g, 0, None, gaps.1 + 2.0 * half, cw, &bases);
             let n = span.1 - span.0;
             for (i, aim) in g.items.iter().zip(aims) {
@@ -760,7 +764,7 @@ impl Layouter<'_> {
         let ids = self.ordered_items(id, &mut Contents::default());
         let g = self.build_grid(id, ids, Some((cw, false)), h);
         let gap = resolve_gap(&s.column_gap, Some(cw));
-        let mut bases = Bases::new();
+        let mut bases = Bases::default();
         let (sizes, pos) = match g.cols.inherited.as_ref().and_then(|i| i.tracks.clone()) {
             Some(t) => t.into_iter().map(|t| (t.1, t.0)).unzip(),
             None => {
@@ -779,8 +783,10 @@ impl Layouter<'_> {
     }
 
     /// Where the items that share baselines on an axis go. `at` is where the
-    /// tracks across that axis are, and `basis` the size along it.
-    fn aims(&mut self, id: BoxId, g: &Grid, axis: usize, at: Option<Tracks>, basis: Option<f32>, gap: f32, cw: f32) -> (Vec<Option<Aim>>, Bases) {
+    /// tracks across that axis are, and those along it once they are known, and
+    /// `basis` the size along it.
+    #[allow(clippy::too_many_arguments)]
+    fn aims(&mut self, id: BoxId, g: &Grid, axis: usize, at: (Option<Tracks>, Option<Tracks>), basis: Option<f32>, gap: f32, cw: f32) -> (Vec<Option<Aim>>, Bases) {
         let mut most = self.subgrids.get(&(id, axis)).map(|i| i.bases.clone()).unwrap_or_default();
         let found = self.depths(id, g, axis, at, basis, gap, cw, &mut most);
         let aims = found.into_iter().map(|f| f.map(|(key, d)| Aim { end: key.1, shim: d.map_or(0.0, |d| most[&key] - d) })).collect();
@@ -790,11 +796,11 @@ impl Layouter<'_> {
     /// The groups that items belong to by their baselines, and how far those
     /// are from the edges of the tracks.
     #[allow(clippy::too_many_arguments)]
-    fn depths(&mut self, id: BoxId, g: &Grid, axis: usize, at: Option<Tracks>, basis: Option<f32>, gap: f32, cw: f32, most: &mut Bases) -> Vec<Option<(Base, Option<f32>)>> {
+    fn depths(&mut self, id: BoxId, g: &Grid, axis: usize, (at, sized): (Option<Tracks>, Option<Tracks>), basis: Option<f32>, gap: f32, cw: f32, most: &mut Bases) -> Vec<Option<(Base, Option<f32>)>> {
         let s = self.style(id);
         let lines = if axis == 0 { &g.cols } else { &g.rows };
         if g.items.iter().any(|i| self.is_subgrid(i.id, axis)) {
-            self.hand_down(g, axis, None, gap, cw, &Bases::new());
+            self.hand_down(g, axis, None, gap, cw, &Bases::default());
         }
         let mut out = Vec::with_capacity(g.items.len());
         for i in &g.items {
@@ -813,9 +819,9 @@ impl Layouter<'_> {
                     let (sub, sizes, pos) = self.grid_across(i.id, inner, None, &Down::default());
                     (sub, Some((pos, sizes)))
                 };
-                let mut inner = Bases::new();
+                let mut inner = Bases::default();
                 let place = place.as_ref().map(|p| (&p.0[..], &p.1[..]));
-                self.depths(i.id, &sub, axis, place, None, gap + 2.0 * half, w, &mut inner);
+                self.depths(i.id, &sub, axis, (place, None), None, gap + 2.0 * half, w, &mut inner);
                 for ((track, end), d) in inner {
                     let edge = subgrid_edge((track, end), b - a, (before, after, half));
                     let m = most.entry((a + track, end)).or_insert(0.0);
@@ -861,13 +867,26 @@ impl Layouter<'_> {
                 out.push(Some((key, None)));
                 continue;
             }
+            let mut least = None;
             let (w, c) = if axis == 1 {
                 let w = area.unwrap_or(cw);
-                (w, self.grid_item_constraint(id, i.id, w, None))
+                let sizes = sizing(lines, basis);
+                let fixed = |t: &(Least, Most)| if let (Least::Fixed(a), Most::Fixed(b)) = *t { Some(b.max(a)) } else { None };
+                let sum = sizes[a..b].iter().map(fixed).sum::<Option<f32>>().map(|h| h + gap * (b - a - 1) as f32);
+                let sum = sized.map(|(pos, sizes)| pos[b - 1] + sizes[b - 1] - pos[a]).or(sum.filter(|_| lines.inherited.is_none()));
+                if let Some((inner, _)) = self.change(i.id).filter(|t| t.1.swap && sum.is_none()) {
+                    // Lines that go down are as short as they can be, until the rows have a size.
+                    let m = self.edges(i.id, w).margin_v();
+                    least = Some(self.given(Some(w), None, |this| this.outer_intrinsic(inner)).0 - m);
+                }
+                (w, self.grid_item_constraint(id, i.id, w, sum))
             } else {
                 (cw, Constraint::new(cw, area, Width::Shrink(cw)))
             };
-            let (m, e) = (self.measure(i.id, c), self.edges(i.id, w));
+            let (mut m, e) = (self.measure(i.id, c), self.edges(i.id, w));
+            if let Some(h) = least {
+                (m.h, m.first_baseline, m.last_baseline) = (h, None, None);
+            }
             let (size, lines) = if axis == 0 { (m.w, m.side_baselines) } else { (m.h, [m.first_baseline, m.last_baseline]) };
             // Without lines it is the edge below them.
             let left = |mode| if mode == WritingMode::SidewaysLr { RIGHT } else { LEFT };
@@ -919,7 +938,7 @@ impl Layouter<'_> {
                 let inner = (self.used_width(i.id, &c, &e) - e.bp_h()).max(0.0);
                 let (sub, sizes, pos) = self.grid_across(i.id, inner, None, &Down::default());
                 let own = (gaps.0, gaps.1 + 2.0 * half);
-                let (aims, bases) = self.aims(i.id, &sub, 1, Some((&pos, &sizes)), None, own.1, inner);
+                let (aims, bases) = self.aims(i.id, &sub, 1, (Some((&pos, &sizes)), None), None, own.1, inner);
                 let more = [edge[0] + before, edge[1] + after, half];
                 self.row_shares(i.id, &sub, (&pos, &sizes), (&aims, &bases), sizing, own, Some((span.0, more)), out);
                 let h = more[0] + more[1];
@@ -927,7 +946,14 @@ impl Layouter<'_> {
                 continue;
             }
             let more = edge[0] + edge[1] + aims[k].map_or(0.0, |a| a.shim);
-            let h = self.measure(i.id, c).h + e.margin_v();
+            // Lines that go down can be shorter than all of the text.
+            let (h, most) = match self.change(i.id).filter(|t| t.1.swap) {
+                Some((inner, _)) => self.given(Some(w), None, |this| this.outer_intrinsic(inner)),
+                None => {
+                    let h = self.measure(i.id, c).h + e.margin_v();
+                    (h, h)
+                }
+            };
             let s = self.style(i.id);
             let depends = match &s.height {
                 Size::Lp(l) => l.has_pct(),
@@ -943,7 +969,7 @@ impl Layouter<'_> {
             } else {
                 e.bp_v() + e.margin_v()
             };
-            out.push(Share { start: span.0, end: span.1, least: least + more, min: h + more, max: h + more });
+            out.push(Share { start: span.0, end: span.1, least: least + more, min: h + more, max: most.max(h) + more });
         }
     }
 
@@ -976,7 +1002,7 @@ impl Layouter<'_> {
         let mut again = depends || turned;
         let ((rows, row_pos, height), (aims, bases)) = loop {
             // Rows are sized from the height of items at their final width.
-            let shims = self.aims(id, &g, 1, Some((&col_pos, &cols)), ch, resolve_gap(&s.row_gap, ch), cw);
+            let shims = self.aims(id, &g, 1, (Some((&col_pos, &cols)), None), ch, resolve_gap(&s.row_gap, ch), cw);
             let found = match g.rows.inherited.as_ref().and_then(|i| i.tracks.clone()) {
                 Some(t) => {
                     let total = t.last().map_or(0.0, |t| t.0 + t.1);
@@ -1038,12 +1064,17 @@ impl Layouter<'_> {
             break (found, shims);
         };
         let row_gap = resolve_gap(&s.row_gap, Some(height));
+        let (aims, bases) = if turned && g.rows.inherited.is_none() && aims.iter().any(|a| a.is_some()) {
+            self.aims(id, &g, 1, (Some((&col_pos, &cols)), Some((&row_pos, &rows))), ch, row_gap, cw)
+        } else {
+            (aims, bases)
+        };
         // Across, the heights of the areas count by now.
         let baseline = |a: Alignment| matches!(a.to, Align::Baseline | Align::LastBaseline);
         let is_shared = g.items.iter().any(|i| baseline(own(self.style(i.id).justify_self, s.justify_items)));
         let sideways = if is_shared {
             let col_gap = resolve_gap(&s.column_gap, Some(cw));
-            let (found, bases) = self.aims(id, &g, 0, Some((&row_pos, &rows)), Some(cw), col_gap, cw);
+            let (found, bases) = self.aims(id, &g, 0, (Some((&row_pos, &rows)), None), Some(cw), col_gap, cw);
             self.hand_down(&g, 0, Some((&col_pos, &cols)), col_gap, cw, &bases);
             found
         } else {
@@ -1204,8 +1235,21 @@ impl Layouter<'_> {
         let sizing = sizing(&g.cols, None);
         let e = self.edges(id, 0.0);
         let height = self.own_height(id, &e).map(|h| (h - e.bp_v()).max(0.0));
-        let (shares, _) = self.column_shares(id, &g, 0.0, &sizing, gap, &Down { height, rows: None }, None);
+        let (mut shares, _) = self.column_shares(id, &g, 0.0, &sizing, gap, &Down { height, rows: None }, None);
         let gaps = g.cols.gaps(gap);
+        if g.rows.inherited.is_none() && g.cols.inherited.is_none() && g.items.iter().any(|i| self.is_orthogonal(i.id)) {
+            // Where lines go down, widths follow from the rows.
+            let cols = size_tracks(&sizing, &shares, Space::MaxContent, &gaps, false, true);
+            let pos = positions(&cols, &gaps, &g.cols.shut, 0.0, Course::default(), Alignment::new(Align::Start));
+            let row_gap = resolve_gap(&s.row_gap, height);
+            let row_gaps = g.rows.gaps(row_gap);
+            let kinds = self::sizing(&g.rows, height);
+            let mut asked = Vec::new();
+            self.row_shares(id, &g, (&pos, &cols), (&vec![None; g.items.len()], &Bases::default()), &kinds, (&row_gaps, row_gap), None, &mut asked);
+            let rows = size_tracks(&kinds, &asked, height.map_or(Space::MaxContent, Space::Definite), &row_gaps, fills(s.align_content), false);
+            let pos = positions(&rows, &row_gaps, &g.rows.shut, height.unwrap_or(0.0), Course::default(), Alignment::new(Align::Start));
+            shares = self.column_shares(id, &g, 0.0, &sizing, gap, &Down { height, rows: Some((&pos, &rows)) }, None).0;
+        }
         let size = |space| size_tracks(&sizing, &shares, space, &gaps, false, true).iter().sum::<f32>() + gaps.iter().sum::<f32>();
         (size(Space::MinContent), size(Space::MaxContent))
     }

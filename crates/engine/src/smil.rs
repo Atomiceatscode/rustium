@@ -6,7 +6,8 @@ use crate::core::{Core, Task};
 use crate::motion::FRAME;
 use crate::smil_values::Shown;
 use rustium_dom::{Document, Element, Namespace, NodeId};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
+use rustium_dom::quick::{HashMap, HashSet};
 
 /// The largest time, so that sums of times can still be told to scripts.
 const LONGEST: f64 = f32::MAX as f64;

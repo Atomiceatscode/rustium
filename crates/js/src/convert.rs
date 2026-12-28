@@ -3,6 +3,7 @@
 use crate::atoms::{self as a, Atom};
 use crate::bigint::BigInt;
 use crate::code::Op;
+use crate::code::Type;
 use crate::heap::*;
 use crate::number;
 use crate::string::{Str, StrBuf};
@@ -22,6 +23,13 @@ impl Vm {
 
     pub fn new_str(&mut self, s: impl Into<Str>) -> Value {
         Value::Str(self.heap.new_str(s.into()))
+    }
+    /// A string that is a part of another.
+    pub fn new_slice(&mut self, s: &Str, from: usize, to: usize) -> Value {
+        match s {
+            Str::Narrow(n) => Value::Str(self.heap.new_narrow(&n[from..to])),
+            Str::Wide(_) => self.new_str(s.slice(from, to)),
+        }
     }
     pub fn atom_value(&mut self, a: Atom) -> Value {
         Value::Str(self.heap.atom_str(a))
@@ -406,6 +414,7 @@ impl Vm {
         match (x, y) {
             (Value::Num(x), Value::Num(y)) => return Ok(Value::Num(x + y)),
             (Value::Str(x), Value::Str(y)) => return self.concat(x, y),
+            (Value::Num(x), Value::Bool(y)) => return Ok(Value::Num(x + y as u8 as f64)),
             _ => {}
         }
         let x = self.to_primitive(x, Hint::Default)?;
@@ -513,10 +522,54 @@ impl Vm {
         })
     }
 
+    /// The property `prototype` of a function.
+    pub(crate) fn prototype_property(&mut self, f: ObjId) -> Res {
+        let obj = &self.heap.objs[f.i()];
+        if let Kind::Closure(_) | Kind::Native(_) = obj.kind {
+            if let Some((slot, attrs)) = self.heap.shapes.find(obj.shape, a::PROTOTYPE.into()) {
+                let v = obj.slots[slot];
+                if attrs & ACCESSOR == 0 && !v.is_empty() {
+                    return Ok(v);
+                }
+            }
+        }
+        self.get(f, a::PROTOTYPE)
+    }
+    /// Whether nothing but `Function.prototype` tells what is an instance of a
+    /// function.
+    fn is_plain_class(&self, f: ObjId) -> bool {
+        let key = PropKey::Sym(SYM_HAS_INSTANCE);
+        let mut o = f;
+        for _ in 0..8 {
+            let obj = &self.heap.objs[o.i()];
+            if !matches!(obj.kind, Kind::Closure(_) | Kind::Native(_)) {
+                return false;
+            }
+            if let Some((slot, _)) = self.heap.shapes.find(obj.shape, key) {
+                return matches!(obj.slots[slot], Value::Obj(x) if x == self.p(P::FunctionHasInstance));
+            }
+            match self.heap.shapes.get(obj.shape).proto {
+                Some(p) => o = p,
+                None => return false,
+            }
+        }
+        false
+    }
+    pub(crate) fn is_type(&self, v: Value, t: Type) -> bool {
+        match (v, t) {
+            (Value::Num(_), Type::Number) | (Value::Str(_), Type::String) => true,
+            (Value::Num(_) | Value::Str(_), _) => false,
+            _ => Type::named(self.type_name(v)) == Some(t),
+        }
+    }
+
     pub fn instance_of(&mut self, v: Value, class: Value) -> Res<bool> {
         let Value::Obj(_) = class else {
             return Err(self.type_error("Right-hand side of 'instanceof' is not callable"));
         };
+        if matches!(class, Value::Obj(c) if self.is_plain_class(c)) {
+            return self.ordinary_instance_of(v, class);
+        }
         if let Some(f) = self.get_method(class, PropKey::Sym(SYM_HAS_INSTANCE))? {
             if matches!(f, Value::Obj(o) if o == self.p(P::FunctionHasInstance)) {
                 return self.ordinary_instance_of(v, class);
@@ -538,7 +591,7 @@ impl Vm {
             return self.instance_of(v, Value::Obj(target));
         }
         let Value::Obj(mut o) = v else { return Ok(false) };
-        let Value::Obj(proto) = self.get(c, a::PROTOTYPE)? else {
+        let Value::Obj(proto) = self.prototype_property(c)? else {
             return Err(self.type_error("Function has non-object prototype in instanceof check"));
         };
         while let Some(p) = self.get_proto(o)? {

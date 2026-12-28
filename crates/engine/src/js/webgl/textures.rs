@@ -3,7 +3,7 @@
 
 use super::pixels::{channels, fits, from_rgba, pixel_size, plain_format, premultiply};
 use super::*;
-use std::collections::HashMap;
+use rustium_dom::quick::HashMap;
 
 /// The targets that each unit has a texture for.
 pub(super) const TARGETS: [u32; 4] = [TEXTURE_2D, 0x8513, 0x806F, 0x8C1A];

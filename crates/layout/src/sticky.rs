@@ -143,7 +143,7 @@ pub fn steps<'a>(page: &'a Fragment, is: &dyn Fn(&Fragment) -> bool, view: (f32,
         if is(f) {
             return true;
         }
-        let mut inner = inside(f, at, around, &Scrolls { all: &HashMap::new(), into: Turn::default() });
+        let mut inner = inside(f, at, around, &Scrolls { all: &HashMap::default(), into: Turn::default() });
         if f.style.is_scroll_container() && matches!(f.kind, FragmentKind::Box) {
             // From here on something else scrolls.
             let start = out.len();

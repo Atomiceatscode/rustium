@@ -18,7 +18,7 @@ use rustium_paint::{Bitmap, Canvas, Rect};
 use rustium_url::Url;
 use crate::post::Item;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use rustium_dom::quick::HashSet;
 
 /// Scrolls the documents around this one so that an element in it can be seen,
 /// as far as they have the same origin.
@@ -1316,7 +1316,7 @@ pub(crate) fn travel(vm: &mut Vm, to: usize) {
     }
     let gone = |vm: &mut Vm, ctx: u32| frames(vm).contexts.get(ctx as usize).is_some_and(|c| !c.open);
     // The documents hear of it first. That of the window can forbid it.
-    let mut taken = HashSet::new();
+    let mut taken = HashSet::default();
     todo.sort_by_key(|t| t.0);
     for (ctx, url, realm, _, id, _) in &todo {
         if gone(vm, *ctx) {
@@ -1359,7 +1359,7 @@ pub(crate) fn travel(vm: &mut Vm, to: usize) {
             _ => {}
         }
     }
-    let mut left = HashMap::new();
+    let mut left = HashMap::default();
     for t in &todo {
         if !gone(vm, t.0) {
             let r = realm_of_context(vm, t.0);

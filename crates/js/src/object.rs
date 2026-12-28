@@ -55,20 +55,31 @@ impl Object {
                 None | Some(Value::Empty) => None,
                 Some(&value) => Some(Prop { value, attrs: WEC }),
             },
+            Elems::Frozen(v) => v.get(i as usize).filter(|v| !v.is_empty()).map(|&value| Prop { value, attrs: E }),
             Elems::Sparse(m) => m.get(&i).map(|&(value, attrs)| Prop { value, attrs }),
+        }
+    }
+
+    /// The elements if they are simple data. Holes are `Empty`.
+    #[inline]
+    pub fn list(&self) -> Option<&Vec<Value>> {
+        match &self.elems {
+            Elems::Dense(v) | Elems::Frozen(v) => Some(v),
+            Elems::Sparse(_) => None,
         }
     }
 
     /// Stores elements individually, which allows for attributes.
     pub fn make_sparse(&mut self) -> &mut BTreeMap<u32, (Value, Attrs)> {
-        if let Elems::Dense(v) = &mut self.elems {
+        let attrs = if matches!(self.elems, Elems::Frozen(_)) { E } else { WEC };
+        if let Some(v) = self.list() {
             let all = v.iter().enumerate().filter(|(_, v)| !v.is_empty());
-            let map = all.map(|(i, &v)| (i as u32, (v, WEC))).collect();
+            let map = all.map(|(i, &v)| (i as u32, (v, attrs))).collect();
             self.elems = Elems::Sparse(Box::new(map));
         }
         match &mut self.elems {
             Elems::Sparse(m) => m,
-            Elems::Dense(_) => unreachable!(),
+            _ => unreachable!(),
         }
     }
 
@@ -108,13 +119,13 @@ impl Object {
                     *x = Value::Empty;
                 }
             }
-            Elems::Sparse(m) => drop(m.remove(&i)),
+            _ => drop(self.make_sparse().remove(&i)),
         }
     }
 
     pub fn elem_keys(&self) -> Vec<u32> {
         match &self.elems {
-            Elems::Dense(v) => (0..v.len() as u32).filter(|&i| !v[i as usize].is_empty()).collect(),
+            Elems::Dense(v) | Elems::Frozen(v) => (0..v.len() as u32).filter(|&i| !v[i as usize].is_empty()).collect(),
             Elems::Sparse(m) => m.keys().copied().collect(),
         }
     }
@@ -541,6 +552,10 @@ impl Vm {
         let mut done = true;
         match &mut obj.elems {
             Elems::Dense(v) => v.truncate(n as usize),
+            Elems::Frozen(v) => {
+                let used = v.iter().rposition(|v| !v.is_empty()).map_or(0, |i| i as u32 + 1);
+                (n, done) = (n.max(used), n >= used);
+            }
             Elems::Sparse(m) => {
                 if let Some((&i, _)) = m.iter().rev().take_while(|(&i, _)| i >= n).find(|(_, e)| e.1 & C == 0) {
                     (n, done) = (i + 1, false);
@@ -683,19 +698,27 @@ impl Vm {
         }
         if self.heap[o].extensible {
             // Cached additions must not apply to it.
-            let (shape, proto) = (self.heap[o].shape, self.proto_of(o));
-            let shape = self.heap.shapes.detach(shape, proto);
-            let obj = &mut self.heap[o];
-            (obj.shape, obj.extensible) = (shape, false);
+            self.close(o, Closing::Extensions);
         }
         Ok(true)
+    }
+
+    /// Gives an object the shape of one that is closed. Its elements aren't
+    /// looked at.
+    pub(crate) fn close(&mut self, o: ObjId, how: Closing) {
+        let heap = &mut self.heap;
+        let (syms, obj) = (&heap.syms, &mut heap.objs[o.i()]);
+        let is_private = |k| matches!(k, PropKey::Sym(s) if syms[s.i()].private);
+        obj.shape = heap.shapes.close(obj.shape, how, is_private);
+        obj.extensible = false;
+        heap.epoch += obj.is_proto as u32;
     }
 
     // ---- lookup along the prototype chain -----------------------------
 
     /// Finds a property on an object or its prototypes. Proxies on the way
     /// have to be handled by the caller, who gets them as the error.
-    fn lookup(&mut self, o: ObjId, key: PropKey) -> Res<Result<Option<(ObjId, Prop)>, ObjId>> {
+    pub(crate) fn lookup(&mut self, o: ObjId, key: PropKey) -> Res<Result<Option<(ObjId, Prop)>, ObjId>> {
         let mut cur = o;
         loop {
             let obj = &self.heap.objs[cur.i()];
@@ -934,7 +957,10 @@ impl Vm {
         let own = self.lookup(o, key).ok().and_then(Result::ok).flatten();
         let m = match own {
             Some((_, p)) if p.is_accessor() => format!("Cannot set property {k} of {what} which has only a getter"),
-            Some(_) => format!("Cannot assign to read only property '{k}' of object '{what}'"),
+            Some(_) => {
+                let kind = if self.heap[o].is_callable() { "function" } else { "object" };
+                format!("Cannot assign to read only property '{k}' of {kind} '{what}'")
+            }
             None => format!("Cannot add property {k}, object is not extensible"),
         };
         self.type_error(m)

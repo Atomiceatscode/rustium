@@ -228,6 +228,7 @@ pub struct Realm {
     pub global_this: ObjId,
     lexical_index: FastMap<Atom, u32>,
     lexicals: Vec<(Value, bool)>,
+    constants: Vec<(Atom, u32)>,
     object_shape: ShapeId,
     array_shape: ShapeId,
     fn_shapes: [ShapeId; 4],
@@ -273,6 +274,9 @@ pub struct Vm {
     /// Script-level `let`, `const` and `class` variables.
     pub(crate) lexical_index: FastMap<Atom, u32>,
     pub(crate) lexicals: Vec<(Value, bool)>,
+    /// Properties of the global object that always have the same value, though
+    /// they have getters, and where in `lexicals` that is.
+    pub(crate) constants: Vec<(Atom, u32)>,
     pub(crate) object_shape: ShapeId,
     pub(crate) array_shape: ShapeId,
     pub(crate) fn_shapes: [ShapeId; 4],
@@ -369,6 +373,7 @@ impl Vm {
             global_this: object,
             lexical_index: FastMap::default(),
             lexicals: Vec::new(),
+            constants: Vec::new(),
             object_shape: null,
             array_shape: null,
             fn_shapes: [null; 4],
@@ -443,6 +448,7 @@ impl Vm {
             global_this: object,
             lexical_index: FastMap::default(),
             lexicals: Vec::new(),
+            constants: Vec::new(),
             object_shape: null,
             array_shape: null,
             fn_shapes: [null; 4],
@@ -489,6 +495,7 @@ impl Vm {
         swap(&mut r.global_this, &mut self.global_this);
         swap(&mut r.lexical_index, &mut self.lexical_index);
         swap(&mut r.lexicals, &mut self.lexicals);
+        swap(&mut r.constants, &mut self.constants);
         swap(&mut r.object_shape, &mut self.object_shape);
         swap(&mut r.array_shape, &mut self.array_shape);
         swap(&mut r.fn_shapes, &mut self.fn_shapes);
@@ -699,6 +706,7 @@ impl Vm {
                 global_this: nothing,
                 lexical_index: FastMap::default(),
                 lexicals: Vec::new(),
+            constants: Vec::new(),
                 object_shape: null,
                 array_shape: null,
                 fn_shapes: [null; 4],
@@ -1079,6 +1087,10 @@ impl Vm {
     fn make_arguments(&mut self, f: ObjId, code: &Code, args: &[Value]) -> ObjId {
         let proto = self.p(P::Object);
         let mapped = code.mapped.as_ref().map_or(Vec::new(), |m| {
+            // Most functions have none that is also a variable of a closure.
+            if m.iter().all(|&s| s == u16::MAX) {
+                return Vec::new();
+            }
             m.iter().take(args.len()).map(|&s| (s != u16::MAX).then_some(s)).collect()
         });
         let o = self.new_with(Some(proto), Kind::Arguments { env: NO_ENV, mapped });
@@ -1094,6 +1106,13 @@ impl Vm {
         let values = Value::Obj(self.p(P::ArrayValues));
         self.put(o, PropKey::Sym(SYM_ITERATOR), values, WC);
         o
+    }
+    /// Remembers what the getter of a property of the global object gives, which
+    /// can't be changed.
+    pub fn add_constant(&mut self, name: &str, v: Value) {
+        let name = self.heap.atoms.intern(name);
+        self.constants.push((name, self.lexicals.len() as u32));
+        self.lexicals.push((v, true));
     }
     fn is_simple_sloppy(&self, f: ObjId) -> bool {
         matches!(&self.heap[f].kind, Kind::Closure(c) if !c.func.strict && c.func.is_simple())
@@ -1332,7 +1351,7 @@ impl Vm {
     /// The prototype for objects that `new_target` constructs.
     pub fn proto_from(&mut self, new_target: Value, default: P) -> Res<ObjId> {
         if let Value::Obj(t) = new_target {
-            if let Value::Obj(p) = self.get(t, a::PROTOTYPE)? {
+            if let Value::Obj(p) = self.prototype_property(t)? {
                 return Ok(p);
             }
             if !self.parked.is_empty() {

@@ -38,8 +38,13 @@ pub(crate) fn levels(text: &str, rtl: Option<bool>) -> Option<(Vec<u8>, Vec<u8>)
     Some((levels, bases))
 }
 
+/// How deep each byte of a text is, unless everything goes to the right.
+pub fn text_levels(text: &str, rtl: bool) -> Option<Vec<u8>> {
+    levels(text, Some(rtl)).map(|l| l.0)
+}
+
 /// The order from left to right of pieces of a line with these levels.
-pub(crate) fn order(levels: &[u8]) -> Vec<usize> {
+pub fn order(levels: &[u8]) -> Vec<usize> {
     let mut all: Vec<usize> = (0..levels.len()).collect();
     let highest = levels.iter().copied().max().unwrap_or(0);
     let Some(lowest) = levels.iter().copied().filter(|l| l % 2 == 1).min() else { return all };

@@ -366,7 +366,10 @@ impl<'a> Compiler<'a> {
             Place::Env { depth, slot: i, check: false } => drop(self.emit(Op::GetEnv { d, depth, i })),
             Place::Env { depth, slot: i, check: true } => drop(self.emit(Op::GetEnvChecked { d, depth, i, name })),
             Place::Import { depth, slot: i } => drop(self.emit(Op::GetImport { d, depth, i, name })),
-            Place::Global if or_undefined => drop(self.emit(Op::GetGlobalOr { d, name })),
+            Place::Global if or_undefined => {
+                let c = self.cache();
+                self.emit(Op::GetGlobalOr { d, c, name });
+            }
             Place::Global => {
                 let c = self.cache();
                 self.emit(Op::GetGlobal { d, c, name });
@@ -1468,7 +1471,7 @@ impl<'a> Compiler<'a> {
             }
             Expr::Binary(op, p, pos) => {
                 use BinOp::*;
-                if !matches!(op, Lt | Gt | Le | Ge | StrictEq | StrictNe) {
+                if !matches!(op, Lt | Gt | Le | Ge | StrictEq | StrictNe) || type_test(*op, &p.0, &p.1).is_some() {
                     let s = self.expr(e);
                     out.push(self.emit(if sense { Op::JTrue { s, to: 0 } } else { Op::JFalse { s, to: 0 } }));
                     self.next = mark;
@@ -2149,6 +2152,18 @@ impl<'a> Compiler<'a> {
                 return;
             }
         }
+        if let Some((of, t, not)) = type_test(op, x, y) {
+            let s = if let Expr::Ident(n, pos) = of {
+                self.at(*pos);
+                let s = self.temp();
+                self.load(*n, s, true, None);
+                s
+            } else {
+                self.expr(of)
+            };
+            self.emit(Op::TypeIs { d, s, t, not });
+            return;
+        }
         let (a, b) = self.operands(x, y);
         self.at(pos);
         self.emit(binary_op(op, d, a, b));
@@ -2710,6 +2725,26 @@ impl<'a> Compiler<'a> {
         }
         self.exit(Exit::Return, r);
         self.patch(go_on);
+    }
+}
+
+/// What `typeof x == "name"` and the like look at, the type, and whether it has
+/// to be another one.
+fn type_test<'a>(op: BinOp, x: &'a Expr, y: &'a Expr) -> Option<(&'a Expr, Type, bool)> {
+    let not = match op {
+        BinOp::Eq | BinOp::StrictEq => false,
+        BinOp::Ne | BinOp::StrictNe => true,
+        _ => return None,
+    };
+    let bare = |mut e: &'a Expr| {
+        while let Expr::Paren(p) = e {
+            e = p;
+        }
+        e
+    };
+    match (bare(x), bare(y)) {
+        (Expr::Unary(UnaryOp::TypeOf, e), Expr::Str(s)) | (Expr::Str(s), Expr::Unary(UnaryOp::TypeOf, e)) => Some((bare(e), Type::named(*s)?, not)),
+        _ => None,
     }
 }
 

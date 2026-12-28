@@ -11,7 +11,7 @@ use rustium_css::PseudoElement;
 use rustium_layout::{Fragment, FragmentKind, Replaced};
 use rustium_paint::{space_below, Rect, Space};
 use std::cell::Cell;
-use std::collections::HashSet;
+use rustium_dom::quick::HashSet;
 use std::time::Instant;
 
 /// The kinds of notes, as bits for what observers want.
@@ -834,7 +834,7 @@ fn look(vm: &mut Vm) {
     let Some(l) = &core_.layout else { return };
     let (w, h) = core_.port();
     let view = Rect::new(0.0, 0.0, w, h);
-    let mut walk = Walk { core: core_, images: Vec::new(), texts: Vec::new(), text_at: HashMap::new(), any: false, content: false, spots: HashMap::new(), order: Vec::new(), drawn: Vec::new() };
+    let mut walk = Walk { core: core_, images: Vec::new(), texts: Vec::new(), text_at: HashMap::default(), any: false, content: false, spots: HashMap::default(), order: Vec::new(), drawn: Vec::new() };
     let page = core_.scroll.page;
     let range = core_.scroll_range();
     let wide = Rect { x0: range.x0 - page.0, y0: range.y0 - page.1, x1: range.x1 + w - page.0, y1: range.y1 + h - page.1 };

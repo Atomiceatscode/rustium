@@ -3,10 +3,11 @@
 //! Nodes are addressed by [`NodeId`] and never freed while the document lives,
 //! so ids stay valid after a node has been detached.
 
+pub mod quick;
 mod xml;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use crate::quick::{HashMap, HashSet};
 use std::fmt::Write;
 use std::rc::Rc;
 
@@ -89,7 +90,34 @@ pub struct Element {
     pub look: Cell<u8>,
     /// Attributes that animations of SVG show other values of.
     pub shown: Option<Rc<[(Rc<str>, String)]>>,
+    /// Made when somebody asks. Whoever changes `attrs` has to `rename`.
+    names: std::cell::OnceCell<Names>,
 }
+/// Hashes a name without regard to case. `kind` keeps classes, IDs, element
+/// and attribute names apart. Never 0.
+pub fn name_hash(kind: u8, s: &str) -> u32 {
+    let mut h = 0x811c_9dc5u32 ^ kind as u32;
+    for b in s.bytes() {
+        h = (h ^ b.to_ascii_lowercase() as u32).wrapping_mul(0x0100_0193);
+    }
+    (h ^ h >> 15).max(1)
+}
+pub const TYPE: u8 = 1;
+pub const ATTRIBUTE: u8 = 2;
+pub const CLASS: u8 = 3;
+pub const ID: u8 = 4;
+/// Not names, but as telling: the outermost element, and links.
+pub const ROOT: u32 = 1 << 31 | 1;
+pub const LINK: u32 = 1 << 31 | 2;
+
+/// The hashes of all that selectors can find an element by, and for classes
+/// where in the attribute they are.
+#[derive(Clone, Debug)]
+struct Names {
+    all: Box<[u32]>,
+    places: Box<[(u32, u32)]>,
+}
+
 /// What an `<img>` is up to.
 #[derive(Clone, Debug, Default)]
 pub struct Wanted {
@@ -163,6 +191,49 @@ pub const SOFT_CHECK: u8 = 1;
 pub const BLANK: u8 = 4;
 
 impl Element {
+    /// Has to follow changes of the attributes.
+    pub fn rename(&mut self) {
+        self.names.take();
+    }
+    fn known_names(&self) -> &Names {
+        self.names.get_or_init(|| {
+            let mut all = Vec::with_capacity(self.attrs.len() + 8);
+            all.push((name_hash(TYPE, &self.name), (0, 0)));
+            for a in &self.attrs {
+                all.push((name_hash(ATTRIBUTE, &a.name), (0, 0)));
+                match a.name.as_str() {
+                    "class" => {
+                        for c in a.value.split_ascii_whitespace() {
+                            let at = c.as_ptr() as usize - a.value.as_ptr() as usize;
+                            all.push((name_hash(CLASS, c), (at as u32, c.len() as u32)));
+                        }
+                    }
+                    "id" => all.push((name_hash(ID, &a.value), (0, 0))),
+                    "href" => all.push((LINK, (0, 0))),
+                    _ => {}
+                }
+            }
+            Names { all: all.iter().map(|x| x.0).collect(), places: all.iter().map(|x| x.1).collect() }
+        })
+    }
+    /// The hashes of all that selectors can find it by, without what
+    /// animations change.
+    pub fn names(&self) -> &[u32] {
+        &self.known_names().all
+    }
+    /// Whether it has a class, whose hash is known.
+    pub fn has_class(&self, class: &str, hash: u32, any_case: bool) -> bool {
+        if self.shown.is_some() {
+            let same = |x: &str| x == class || any_case && x.eq_ignore_ascii_case(class);
+            return self.seen("class").is_some_and(|v| v.split_ascii_whitespace().any(same));
+        }
+        let names = self.known_names();
+        names.all.iter().zip(&names.places).any(|(&h, &(at, len))| {
+            h == hash
+                && len as usize == class.len()
+                && self.attr("class").and_then(|v| v.get(at as usize..(at + len) as usize)).is_some_and(|x| x == class || any_case && x.eq_ignore_ascii_case(class))
+        })
+    }
     /// The `style` attribute, if it counts.
     pub fn inline_style(&self) -> Option<&str> {
         self.attr("style").filter(|_| !self.state.style_off)
@@ -300,7 +371,7 @@ pub struct Document {
     /// Elements that have had each id, in or out of the tree.
     ids: HashMap<String, Vec<NodeId>>,
     /// The same for each class that some element has or had, in any order.
-    classes: HashMap<Box<str>, std::collections::HashSet<NodeId>>,
+    classes: HashMap<Box<str>, crate::quick::HashSet<NodeId>>,
     /// Elements that have had each value of `name`.
     named: HashMap<String, Vec<NodeId>>,
     /// How often an element got an `id` or a `name`.
@@ -318,7 +389,7 @@ pub struct Document {
     /// The `<source>` elements that images have their sizes from.
     pub sized_by: HashMap<NodeId, NodeId>,
     /// Documents that are XML, and the roots of what else belongs to them.
-    pub xml: std::collections::HashSet<NodeId>,
+    pub xml: crate::quick::HashSet<NodeId>,
     /// Modal dialogs and open popovers, the topmost last.
     pub top_layer: Vec<NodeId>,
     /// The shadow root beside the contents of the document element, with what
@@ -351,11 +422,11 @@ impl Default for Document {
     }
 }
 
-fn index_classes(all: &mut HashMap<Box<str>, std::collections::HashSet<NodeId>>, value: &str, n: NodeId) {
+fn index_classes(all: &mut HashMap<Box<str>, crate::quick::HashSet<NodeId>>, value: &str, n: NodeId) {
     for c in value.split_ascii_whitespace() {
         match all.get_mut(c) {
             Some(l) => drop(l.insert(n)),
-            None => drop(all.insert(c.into(), [n].into())),
+            None => drop(all.insert(c.into(), HashSet::from_iter([n]))),
         }
     }
 }
@@ -371,7 +442,7 @@ impl Document {
     pub fn new() -> Self {
         let root = Node { parent: None, children: Vec::new(), data: NodeData::Document, place: Cell::new(0) };
         Self {
-            marks: HashMap::new(),
+            marks: HashMap::default(),
             has_math: false,
             nodes: vec![root],
             page: Self::ROOT,
@@ -382,29 +453,29 @@ impl Document {
             found: Default::default(),
             watched: 0,
             disturbed: false,
-            ids: HashMap::new(),
-            classes: HashMap::new(),
-            named: HashMap::new(),
+            ids: HashMap::default(),
+            classes: HashMap::default(),
+            named: HashMap::default(),
             namings: 0,
             namespaces: Vec::new(),
             has_shadow: false,
             slots: RefCell::default(),
-            manual_slots: HashMap::new(),
-            externals: HashMap::new(),
-            margins: HashMap::new(),
-            sized_by: HashMap::new(),
+            manual_slots: HashMap::default(),
+            externals: HashMap::default(),
+            margins: HashMap::default(),
+            sized_by: HashMap::default(),
             xml: Default::default(),
             top_layer: Vec::new(),
             overlay: None,
             scopes: Vec::new(),
             moving: None,
             loose: Vec::new(),
-            inert: HashSet::new(),
+            inert: HashSet::default(),
             inert_document: None,
-            cdata: HashSet::new(),
+            cdata: HashSet::default(),
             grown: Vec::new(),
             unclosed: None,
-            marked: HashSet::new(),
+            marked: HashSet::default(),
         }
     }
 
@@ -473,6 +544,7 @@ impl Document {
             is: attrs.iter().find(|a| a.name == "is" && a.ns == Namespace::Null && ns == Namespace::Html).map(|a| a.value.as_str().into()),
             look: Cell::new(0),
             shown: None,
+            names: Default::default(),
             attrs,
             shadow: None,
             template,
@@ -502,6 +574,7 @@ impl Document {
             index_classes(&mut self.classes, value, id);
         }
         let NodeData::Element(e) = &mut self.nodes[id.0 as usize].data else { return };
+        e.rename();
         match e.attrs.iter_mut().find(|a| a.ns == Namespace::Null && a.name == name) {
             Some(a) => a.value = value.to_string(),
             None => e.attrs.push(Attribute::new(name, value)),
@@ -514,6 +587,7 @@ impl Document {
         }
         self.version += 1;
         let Some(e) = self.element_mut(id) else { return };
+        e.rename();
         match e.attrs.iter_mut().find(|a| a.ns == attr.ns && a.name == attr.name) {
             Some(a) => a.value = attr.value,
             None => e.attrs.push(attr),
@@ -524,6 +598,7 @@ impl Document {
         let NodeData::Element(e) = &mut self.nodes[id.0 as usize].data else { return None };
         let i = e.attrs.iter().position(|a| a.ns == ns && a.name == name)?;
         let old = e.attrs.remove(i);
+        e.rename();
         self.version += 1;
         self.slot_version += matches!(name, "slot" | "name") as u64;
         Some(old)
@@ -1143,7 +1218,7 @@ impl Document {
         self.slot_version += 1;
     }
     fn assign_slots(&self, host: NodeId) -> HashMap<NodeId, Vec<NodeId>> {
-        let mut out: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+        let mut out: HashMap<NodeId, Vec<NodeId>> = HashMap::default();
         let Some(i) = self.element(host).and_then(|e| e.shadow) else { return out };
         let NodeData::Shadow(s) = &self.node(i).data else { return out };
         let slots: Vec<NodeId> = self.descendants(i).filter(|&n| self.is_html(n, "slot")).collect();
@@ -1165,7 +1240,7 @@ impl Document {
             }
             return out;
         }
-        let mut names: HashMap<&str, NodeId> = HashMap::new();
+        let mut names: HashMap<&str, NodeId> = HashMap::default();
         for &slot in &slots {
             names.entry(self.attr(slot, "name").unwrap_or("")).or_insert(slot);
         }

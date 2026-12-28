@@ -348,6 +348,7 @@ fn settle(s: &ComputedStyle, name: &str, value: &[Token], ctx: &ApplyContext) ->
     if matches!(value.first(), Some(Token::Function(f)) if crate::math::is_math(f)) {
         let mut c = Cur::new(value, units);
         if let Some(v) = c.lp().filter(|_| c.done()) {
+            let v = if matches!(name, "column-width" | "column-height") && !v.has_pct() { crate::Lp::px(v.resolve(0.0).max(0.0)) } else { v };
             return tokenize(&cssom::lp(&v)).into();
         }
     }

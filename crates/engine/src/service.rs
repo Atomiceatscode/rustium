@@ -19,7 +19,8 @@ use rustium_js::heap::Value;
 use rustium_js::vm::Vm;
 use rustium_net::{mime_essence, CacheMode, Headers, Request, Response};
 use rustium_url::Url;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
+use rustium_dom::quick::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -616,7 +617,7 @@ pub(crate) fn register(from: Source, scope: String, via_cache: String, asked: As
             }
             None => {
                 let id = s.fresh();
-                s.registrations.push(Registration { id, origin: from.origin.clone(), scope, via_cache: via_cache.clone(), installing: None, waiting: None, active: None, gone: false, preload: false, preload_header: "true".into(), checking: false, notes: HashMap::new(), cookies: None });
+                s.registrations.push(Registration { id, origin: from.origin.clone(), scope, via_cache: via_cache.clone(), installing: None, waiting: None, active: None, gone: false, preload: false, preload_header: "true".into(), checking: false, notes: HashMap::default(), cookies: None });
                 id
             }
         };

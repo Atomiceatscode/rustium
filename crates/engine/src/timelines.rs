@@ -8,7 +8,8 @@ use rustium_css::timeline::{is_scope, named, Axis, Edge, Inset, Named, RangeName
 use rustium_css::values::{Cursor, Lp};
 use rustium_dom::NodeId;
 use rustium_layout::{Fragment, FragmentKind};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
+use rustium_dom::quick::HashMap;
 use std::rc::Rc;
 
 /// What a timeline goes by.
@@ -322,7 +323,7 @@ impl Core {
     pub(crate) fn guide(&mut self) -> bool {
         self.motion.unguided = false;
         // Names that are known from some element on.
-        let mut names: HashMap<NodeId, Vec<Named>> = HashMap::new();
+        let mut names: HashMap<NodeId, Vec<Named>> = HashMap::default();
         let guided: Vec<u32> = self.motion.guided.iter().copied().collect();
         for id in guided {
             let Some(a) = self.motion.anims.get(&id).filter(|a| !a.chosen[0]) else { continue };

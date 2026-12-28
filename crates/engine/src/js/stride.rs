@@ -61,7 +61,7 @@ fn is_atom(core: &Core, n: NodeId, e: &rustium_dom::Element, edited: bool) -> bo
 
 impl<'a> Course<'a> {
     fn new(core: &'a Core, top: NodeId, edited: bool) -> Course<'a> {
-        let mut runs: HashMap<NodeId, Vec<(Rect, &TextRun, WritingMode)>> = HashMap::new();
+        let mut runs: HashMap<NodeId, Vec<(Rect, &TextRun, WritingMode)>> = HashMap::default();
         core.text_runs(&mut |n, r, f, run| {
             if !run.glyphs.is_empty() {
                 runs.entry(n).or_default().push((r, run, f.style.text.writing_mode));
@@ -70,8 +70,8 @@ impl<'a> Course<'a> {
         let mut c = Course {
             core,
             paragraphs: vec![Paragraph { block: Some(top), ..Default::default() }],
-            texts: HashMap::new(),
-            spans: HashMap::new(),
+            texts: HashMap::default(),
+            spans: HashMap::default(),
             runs,
             after_space: true,
             hint: None,

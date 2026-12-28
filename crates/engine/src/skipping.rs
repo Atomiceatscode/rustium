@@ -8,7 +8,7 @@ use rustium_css::tokenizer::Token;
 use rustium_dom::{Namespace, NodeId};
 use rustium_js::vm::Vm;
 use rustium_layout::{Fragment, FragmentKind};
-use std::collections::{HashMap, HashSet};
+use rustium_dom::quick::{HashMap, HashSet};
 
 /// How far outside of the viewport contents are kept ready, as a share of it.
 const MARGIN: f32 = 1.5;
@@ -182,7 +182,7 @@ impl Core {
     fn find_shown(&mut self) -> bool {
         let mut used: Vec<NodeId> = self.focused.into_iter().chain(self.doc.top_layer.iter().copied()).collect();
         used.extend(self.selected_nodes());
-        let mut inside = HashSet::new();
+        let mut inside = HashSet::default();
         for n in used {
             for p in std::iter::successors(Some(n), |&p| self.doc.flat_parent(p)) {
                 if !inside.insert(p) {

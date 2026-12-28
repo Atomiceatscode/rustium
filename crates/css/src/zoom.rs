@@ -127,6 +127,7 @@ fn transforms(l: &[Transform], k: f32) -> Rc<[Transform]> {
     l.iter()
         .map(|t| match t {
             Transform::Translate(x, y) => Transform::Translate(lp(x, k), lp(y, k)),
+            Transform::TranslateOn(a, v) => Transform::TranslateOn(*a, lp(v, k)),
             Transform::Matrix([a, b, c, d, e, f]) => Transform::Matrix([*a, *b, *c, *d, e * k, f * k]),
             Transform::Translate3(x, y, z) => Transform::Translate3(lp(x, k), lp(y, k), z * k),
             Transform::Matrix3(m) => {
@@ -252,9 +253,9 @@ impl StyleTree {
             return None;
         }
         let mut out = self.snapshot();
-        let mut made: std::collections::HashMap<(usize, u32), Rc<ComputedStyle>> = Default::default();
+        let mut made: rustium_dom::quick::HashMap<(usize, u32), Rc<ComputedStyle>> = Default::default();
         let mut one = |s: &Rc<ComputedStyle>, k: f32| made.entry((Rc::as_ptr(s) as usize, k.to_bits())).or_insert_with(|| Rc::new(s.zoomed(k))).clone();
-        let mut zooms = std::collections::HashMap::new();
+        let mut zooms = rustium_dom::quick::HashMap::default();
         // Drawings are made larger as a whole.
         let is_svg = |n: NodeId| doc.element(n).is_some_and(|e| e.ns == rustium_dom::Namespace::Svg);
         for n in doc.flat_descendants(doc.page) {

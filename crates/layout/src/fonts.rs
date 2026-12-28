@@ -15,7 +15,7 @@ use rustybuzz::ttf_parser::OutlineBuilder;
 use rustybuzz::{ttf_parser, UnicodeBuffer};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
+use rustium_dom::quick::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
@@ -351,7 +351,7 @@ impl FontContext {
         for f in rustium_gate::disk::fonts() {
             db.load_font_source(fontdb::Source::Binary(f.clone()));
         }
-        let mut installed: HashMap<String, Vec<fontdb::ID>> = HashMap::new();
+        let mut installed: HashMap<String, Vec<fontdb::ID>> = HashMap::default();
         for f in db.faces() {
             for (n, _) in &f.families {
                 let list = installed.entry(n.to_lowercase()).or_default();
@@ -372,22 +372,22 @@ impl FontContext {
             installed,
             other_names: OnceCell::new(),
             faces: Vec::new(),
-            by_db_id: HashMap::new(),
-            by_url: HashMap::new(),
-            math: HashMap::new(),
+            by_db_id: HashMap::default(),
+            by_url: HashMap::default(),
+            math: HashMap::default(),
             to: None,
             around: [None; 2],
-            web_data: HashMap::new(),
+            web_data: HashMap::default(),
             web: Vec::new(),
             web_version: 0,
             names: Rc::default(),
-            installed_data: HashMap::new(),
-            numbered: HashMap::new(),
-            families: HashMap::new(),
+            installed_data: HashMap::default(),
+            numbered: HashMap::default(),
+            families: HashMap::default(),
             known: QuickMap::default(),
-            fallback: HashMap::new(),
-            square: HashSet::new(),
-            shaped: HashMap::new(),
+            fallback: HashMap::default(),
+            square: HashSet::default(),
+            shaped: HashMap::default(),
         }
     }
 
@@ -1264,7 +1264,7 @@ struct OtherNames {
 impl OtherNames {
     fn read(db: &fontdb::Database) -> Self {
         use ttf_parser::name_id::{FAMILY, FULL_NAME};
-        let mut out = OtherNames { families: HashMap::new(), full: HashMap::new() };
+        let mut out = OtherNames { families: HashMap::default(), full: HashMap::default() };
         for f in db.faces() {
             out.full.entry(f.post_script_name.to_lowercase()).or_insert(f.id);
             db.with_face_data(f.id, |data, index| {

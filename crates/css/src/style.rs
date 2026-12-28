@@ -824,9 +824,13 @@ pub enum Transform {
     Translate(Lp, Lp),
     Scale(f32, f32),
     Rotate(f32),
-    SkewX(f32),
-    SkewY(f32),
-    Skew(f32, f32),
+    SkewX(f64),
+    SkewY(f64),
+    Skew(f64, f64),
+    /// The functions that are about one axis.
+    TranslateOn(u8, Lp),
+    ScaleOn(u8, f32),
+    RotateOn(u8, f32),
     Matrix([f32; 6]),
     /// The functions that leave the plane. Angles are in degrees.
     Translate3(Lp, Lp, f32),
@@ -840,6 +844,23 @@ pub enum Transform {
     Mix(Rc<[Transform]>, Rc<[Transform]>, f32),
     /// Two lists taken apart, whose parts are added.
     Sum(Rc<[Transform]>, Rc<[Transform]>),
+}
+
+impl Transform {
+    /// The function for all axes that does the same.
+    pub fn plain(&self) -> Transform {
+        let on = |a: u8, b: usize| a as usize == b;
+        match self {
+            Transform::TranslateOn(0, x) => Transform::Translate(x.clone(), Lp::ZERO),
+            Transform::TranslateOn(1, y) => Transform::Translate(Lp::ZERO, y.clone()),
+            Transform::TranslateOn(_, z) => Transform::Translate3(Lp::ZERO, Lp::ZERO, z.resolve(0.0)),
+            Transform::ScaleOn(0, x) => Transform::Scale(*x, 1.0),
+            Transform::ScaleOn(1, y) => Transform::Scale(1.0, *y),
+            Transform::ScaleOn(_, z) => Transform::Scale3([1.0, 1.0, *z]),
+            Transform::RotateOn(k, a) => Transform::Rotate3(std::array::from_fn(|i| if i == 3 { *a } else { on(*k, i) as u8 as f32 })),
+            t => t.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

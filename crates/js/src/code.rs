@@ -50,7 +50,7 @@ pub enum Op {
     GetImport { d: Reg, depth: u16, i: u16, name: Atom },
     GetGlobal { d: Reg, c: u16, name: Atom },
     /// Like `GetGlobal`, giving `undefined` for unknown names.
-    GetGlobalOr { d: Reg, name: Atom },
+    GetGlobalOr { d: Reg, c: u16, name: Atom },
     SetGlobal { s: Reg, name: Atom },
     InitGlobal { s: Reg, name: Atom },
     DeclareGlobals,
@@ -106,6 +106,8 @@ pub enum Op {
     Not { d: Reg, s: Reg },
     BitNot { d: Reg, s: Reg },
     TypeOf { d: Reg, s: Reg },
+    /// Whether `typeof` gives a certain name, or anything else.
+    TypeIs { d: Reg, s: Reg, t: Type, not: bool },
 
     Jump { to: u32 },
     /// A backward jump, where the collector may run.
@@ -368,3 +370,33 @@ impl Code {
 }
 
 const _: () = assert!(std::mem::size_of::<Op>() <= 12);
+
+/// What `typeof` tells apart.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Type {
+    Undefined,
+    Object,
+    Function,
+    Boolean,
+    Number,
+    String,
+    Symbol,
+    BigInt,
+}
+
+impl Type {
+    pub fn named(name: Atom) -> Option<Type> {
+        use crate::atoms as a;
+        Some(match name {
+            a::UNDEFINED => Type::Undefined,
+            a::OBJECT => Type::Object,
+            a::FUNCTION => Type::Function,
+            a::BOOLEAN => Type::Boolean,
+            a::NUMBER => Type::Number,
+            a::STRING => Type::String,
+            a::SYMBOL => Type::Symbol,
+            a::BIGINT => Type::BigInt,
+            _ => return None,
+        })
+    }
+}

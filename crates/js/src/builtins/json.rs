@@ -74,7 +74,7 @@ fn revive(vm: &mut Vm, holder: ObjId, key: PropKey, f: Value, text: Option<&Text
     let context = vm.new_object();
     if let (Some(t), false) = (text, matches!(v, Value::Obj(_))) {
         let k = vm.heap.key("source");
-        let s = vm.new_str(s.slice(t.range.0, t.range.1));
+        let s = vm.new_slice(&s, t.range.0, t.range.1);
         vm.put(context, k, s, WEC);
     }
     vm.call(f, Value::Obj(holder), &[k, v, Value::Obj(context)])

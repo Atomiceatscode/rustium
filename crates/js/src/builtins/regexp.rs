@@ -337,7 +337,7 @@ impl Vm {
         if c[0] == NONE {
             return Value::Undefined;
         }
-        self.new_str(s.slice(c[0], c[1]))
+        self.new_slice(s, c[0], c[1])
     }
     /// The object with the text of named groups.
     fn named_groups(&mut self, re: &Regex, caps: &[usize], mut f: impl FnMut(&mut Vm, &[usize]) -> Value) -> Value {
@@ -713,7 +713,7 @@ fn replace_plain(vm: &mut Vm, o: ObjId, input: StrId, s: &Str, with: Value, func
     let mut out = StrBuf::new();
     let mut end = 0;
     for c in found {
-        out.push_js(&s.slice(end, c[0]));
+        out.push_slice(s, end, c[0]);
         end = c[1];
         if simple {
             out.push_js(template);
@@ -738,7 +738,7 @@ fn replace_plain(vm: &mut Vm, o: ObjId, input: StrId, s: &Str, with: Value, func
             return Err(vm.range_error("Invalid string length"));
         }
     }
-    out.push_js(&s.slice(end, s.len()));
+    out.push_slice(s, end, s.len());
     Ok(vm.new_str(out.finish()))
 }
 
@@ -791,7 +791,7 @@ fn split(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
                 q = advance(&s, c[0].max(q) as f64, unicode) as usize;
                 continue;
             }
-            out.push(vm.new_str(s.slice(p, c[0])));
+            out.push(vm.new_slice(&s, p, c[0]));
             if out.len() >= limit {
                 return Ok(Value::Obj(vm.new_array(out)));
             }
@@ -803,7 +803,7 @@ fn split(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
             }
             (p, q) = (c[1], c[1]);
         }
-        out.push(vm.new_str(s.slice(p, s.len())));
+        out.push(vm.new_slice(&s, p, s.len()));
         return Ok(Value::Obj(vm.new_array(out)));
     }
     let (_, unicode, flags) = read_flags(vm, o)?;
@@ -834,7 +834,7 @@ fn split(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
             q = advance(&s, q as f64, unicode) as usize;
             continue;
         }
-        out.push(vm.new_str(s.slice(p, q)));
+        out.push(vm.new_slice(&s, p, q));
         if out.len() >= limit {
             return Ok(Value::Obj(vm.new_array(out)));
         }
@@ -848,6 +848,6 @@ fn split(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
         }
         q = p;
     }
-    out.push(vm.new_str(s.slice(p, s.len())));
+    out.push(vm.new_slice(&s, p, s.len()));
     Ok(Value::Obj(vm.new_array(out)))
 }

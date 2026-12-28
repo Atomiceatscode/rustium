@@ -3,7 +3,7 @@
 //! be styled as a whole each time.
 
 use super::*;
-use std::collections::HashSet;
+use rustium_dom::quick::HashSet;
 use crate::fast::Names;
 use crate::restyle::Touched;
 
@@ -95,7 +95,7 @@ impl Stylist {
         }
         // These are about elements in other trees. (`:host` and `::slotted()`
         // say nothing in the page itself.)
-        let global = |p: &Option<PseudoElement>| matches!(p, Some(PseudoElement::Scrollbar | PseudoElement::Highlight(_)));
+        let global = |p: &Option<PseudoElement>| matches!(p, Some(PseudoElement::Highlight(_)));
         if !some.parts.is_empty() || changed.len() > MANY || some.named.keys().chain(some.other.keys()).any(global) {
             return None;
         }
@@ -107,17 +107,17 @@ impl Stylist {
             let Some(e) = doc.element(n) else { continue };
             // All of them are tried, as what they ask for is noted.
             let mut hit = false;
-            let mut visit = |ids: &[u32]| {
-                for &i in ids {
-                    let r = changed[i as usize];
+            let mut visit = |l: &[crate::fast::Candidate]| {
+                for c in l {
+                    let r = changed[c.rule as usize];
                     hit |= r.near(doc, (n, false), ctx, &|| r.selector.matches(doc, n, ctx)).is_some();
                 }
             };
             some.other.values().for_each(|l| visit(l));
             if !some.named.is_empty() {
-                let names = Names::of(e);
+                let names = Names::of(doc, n, e);
                 for m in some.named.values() {
-                    names.all.iter().filter_map(|h| m.get(h)).for_each(|l| visit(l));
+                    names.all().filter_map(|h| m.get(h)).for_each(|l| visit(l));
                 }
             }
             if hit {

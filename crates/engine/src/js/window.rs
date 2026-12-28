@@ -1411,6 +1411,12 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             frames::moved(vm, old, replace, state, Some(data));
             Ok(Value::Undefined)
         }),
+        // What a property of the window that can't be changed always gives.
+        M::Fn("constant", 2, |vm, _, args| {
+            let name = text(vm, args, 0)?;
+            vm.add_constant(&name, arg(args, 1));
+            Ok(Value::Undefined)
+        }),
         M::Fn("isSecure", 0, |vm, _, _| Ok(Value::Bool(core(vm).is_secure()))),
         M::Fn("cookie", 0, |vm, _, _| {
             if core(vm).origin.starts_with("null") && core(vm).rules.sandbox.is_some() {
@@ -1770,7 +1776,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         }),
         M::Fn("storage", 1, |vm, _, args| {
             let local = vm.truthy(arg(args, 0));
-            if core(vm).origin.starts_with("null") {
+            if core(vm).origin.starts_with("null") && core(vm).url.scheme != "file" {
                 let name = if local { "localStorage" } else { "sessionStorage" };
                 return Err(dom_error(vm, "SecurityError", format!("Failed to read the '{name}' property from 'Window': Access is denied for this document.")));
             }

@@ -629,7 +629,11 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 let v = computed(core, n, None, &name);
                 return string(vm, v);
             }
-            let v = cssom::typed(&s, &name).unwrap_or_else(|| cssom::computed(&s, &name, None, &|| cssom::transform_text(&s.transform)));
+            let v = cssom::typed(&s, &name).unwrap_or_else(|| {
+                let mixed = s.transform.iter().any(|t| matches!(t, rustium_css::style::Transform::Mix(..) | rustium_css::style::Transform::Sum(..)));
+                let of = || if mixed { rustium_paint::transform_list(&s.transform, 0.0, 0.0).text() } else { cssom::transform_text(&s.transform) };
+                cssom::computed(&s, &name, None, &of)
+            });
             string(vm, v)
         }),
         // The transform of an element, or null if only a matrix can say it.

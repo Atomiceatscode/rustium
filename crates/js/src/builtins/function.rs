@@ -142,7 +142,7 @@ impl Vm {
             return Err(self.type_error("CreateListFromArrayLike called on non-object"));
         };
         if self.is_plain_array(o) {
-            if let (Kind::Array { len, .. }, Elems::Dense(e)) = (&self.heap[o].kind, &self.heap[o].elems) {
+            if let (Kind::Array { len, .. }, Some(e)) = (&self.heap[o].kind, self.heap[o].list()) {
                 if e.len() == *len as usize && e.iter().all(|v| !v.is_empty()) {
                     return Ok(e.clone());
                 }

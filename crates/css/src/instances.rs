@@ -8,7 +8,7 @@ use crate::selector::{MatchContext, PseudoElement};
 use crate::style::{ComputedStyle, Display, SvgPaint};
 use crate::values::FontUnits;
 use rustium_dom::{Document, Namespace, NodeId};
-use std::collections::HashMap;
+use rustium_dom::quick::HashMap;
 use std::rc::Rc;
 
 /// A copy that a `use` element shows.

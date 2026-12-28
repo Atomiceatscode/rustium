@@ -270,8 +270,13 @@ impl Vm {
                         }
                         set!(d, v);
                     }
-                    Op::GetGlobalOr { d, name } => {
-                        let v = tri!(self.get_global(&code, name, NO_CACHE, true));
+                    Op::GetGlobalOr { d, c, name } => {
+                        let cache = code.caches.get(c as usize).map_or(Cache::default(), Cell::get);
+                        let v = if cache.holder == LEXICAL && cache.shape != 0 {
+                            self.lexicals[cache.slot as usize].0
+                        } else {
+                            tri!(self.get_global(&code, name, c, true))
+                        };
                         if v.is_empty() {
                             break 'run self.uninitialized(name);
                         }
@@ -413,6 +418,7 @@ impl Vm {
                         let t = self.type_name(r!(s));
                         set!(d, self.atom_value(t));
                     }
+                    Op::TypeIs { d, s, t, not } => set!(d, Value::Bool(self.is_type(r!(s), t) != not)),
 
                     // ---- jumps ----------------------------------------
                     Op::Jump { to } => jump!(to),
@@ -596,7 +602,7 @@ impl Vm {
                             let i = n as i64 as u32;
                             if i as f64 == n {
                                 let obj = &self.heap.objs[id.i()];
-                                if let Elems::Dense(v) = &obj.elems {
+                                if let Some(v) = obj.list() {
                                     if let Some(x) = v.get(i as usize).map(Value::read) {
                                         if !x.is_empty() {
                                             set!(d, x);
@@ -1406,9 +1412,15 @@ impl Vm {
 
     // ---- global variables ---------------------------------------------
 
-    fn get_global(&mut self, code: &Code, name: Atom, c: u16, or_undefined: bool) -> Res {
+    pub(crate) fn get_global(&mut self, code: &Code, name: Atom, c: u16, or_undefined: bool) -> Res {
         let cache = code.caches.get(c as usize);
         if let Some(&i) = self.lexical_index.get(&name) {
+            if let Some(c) = cache {
+                c.set(Cache { shape: 1, holder: LEXICAL, slot: i, epoch: 0 });
+            }
+            return Ok(self.lexicals[i as usize].0);
+        }
+        if let Some(&(_, i)) = self.constants.iter().find(|c| c.0 == name) {
             if let Some(c) = cache {
                 c.set(Cache { shape: 1, holder: LEXICAL, slot: i, epoch: 0 });
             }
@@ -1423,6 +1435,9 @@ impl Vm {
                     c.set(Cache { shape: 1, holder: OWN, slot: slot as u32, epoch: self.heap.epoch });
                 }
                 return Ok(v);
+            }
+            if attrs & ACCESSOR != 0 {
+                return self.get_with(g, key, Value::Obj(self.global_this));
             }
         }
         if self.has_property(g, key)? {
@@ -1736,7 +1751,7 @@ impl Vm {
     }
     /// Whether nothing on the prototype chain gets in the way of a new
     /// property.
-    fn can_add(&self, o: ObjId, key: PropKey) -> bool {
+    pub(crate) fn can_add(&self, o: ObjId, key: PropKey) -> bool {
         let mut p = self.proto_of(o);
         while let Some(x) = p {
             let obj = &self.heap.objs[x.i()];
@@ -1774,6 +1789,21 @@ impl Vm {
     }
 
     pub(crate) fn get_elem(&mut self, o: Value, k: Value) -> Res {
+        if let (Value::Obj(x), Value::Str(s)) = (o, k) {
+            if matches!(self.heap.objs[x.i()].kind, Kind::Ordinary) {
+                let key = self.heap.str_key(s);
+                if let PropKey::Str(name) = key {
+                    let obj = &self.heap.objs[x.i()];
+                    if let Some((slot, attrs)) = self.heap.shapes.find(obj.shape, key) {
+                        let v = obj.slots[slot];
+                        if attrs & ACCESSOR == 0 && !v.is_empty() {
+                            return Ok(v);
+                        }
+                    }
+                    return self.get_named(o, name, None);
+                }
+            }
+        }
         if o.is_nullish() {
             let what = if matches!(o, Value::Null) { "null" } else { "undefined" };
             let k = if k.as_obj().is_some() { "[object]".into() } else { self.describe(k) };
@@ -1792,6 +1822,10 @@ impl Vm {
         }
         let key = self.to_key(k)?;
         let Value::Obj(id) = o else { return self.set_on_primitive(o, key, v, strict) };
+        if self.adds_simply(id, key) {
+            self.put(id, key, v, WEC);
+            return Ok(());
+        }
         if !self.set_with(id, key, v, o)? && strict {
             return Err(self.assign_error(id, key));
         }
@@ -1802,6 +1836,16 @@ impl Vm {
             return self.delete_or_throw(o, k).map(|_| true);
         }
         self.delete(o, k)
+    }
+
+    /// Whether an assignment does nothing but add a property.
+    fn adds_simply(&self, o: ObjId, key: PropKey) -> bool {
+        let obj = &self.heap.objs[o.i()];
+        !matches!(key, PropKey::Index(_))
+            && matches!(obj.kind, Kind::Ordinary)
+            && obj.extensible
+            && self.heap.shapes.find(obj.shape, key).is_none()
+            && self.can_add(o, key)
     }
 
     /// The object that `super.x` is looked up on.
@@ -1878,6 +1922,59 @@ impl Vm {
         keys.into_iter().map(get).collect()
     }
 
+    /// Whether an object is an ordinary one, and only has enumerable data
+    /// named by strings.
+    pub(crate) fn is_record(&self, o: ObjId) -> bool {
+        let obj = &self.heap.objs[o.i()];
+        matches!((&obj.kind, &obj.elems), (Kind::Ordinary, Elems::Dense(e)) if e.is_empty())
+            && self.heap.shapes.is_plain(obj.shape)
+            && obj.slots.iter().all(|v| !v.is_empty())
+    }
+
+    /// Adds all properties of one simple object to another, which has none of
+    /// them yet, or assigns them. Does nothing if that isn't simple.
+    pub(crate) fn take_all(&mut self, to: ObjId, from: ObjId, assign: bool) -> bool {
+        let target = &self.heap.objs[to.i()];
+        if to == from || !matches!(target.kind, Kind::Ordinary) || !target.extensible || target.is_proto || !self.is_record(from) {
+            return false;
+        }
+        let (a, b) = (self.heap.objs[from.i()].shape, target.shape);
+        if self.heap.shapes.get(a).len == 0 {
+            return true;
+        }
+        let stable = !self.heap.shapes.get(a).unique && !self.heap.shapes.get(b).unique;
+        let epoch = if assign { self.heap.epoch } else { 0 };
+        let known = if stable { self.heap.shapes.find_joined(a, b, epoch) } else { None };
+        let shape = match known {
+            Some(s) => s,
+            None => {
+                let n = self.heap.shapes.get(a).len as usize;
+                for i in 0..n {
+                    let (k, _) = self.heap.shapes.key_at(a, i);
+                    if self.heap.shapes.find(b, k).is_some() || assign && !self.can_add(to, k) {
+                        return false;
+                    }
+                }
+                let mut s = b;
+                for i in 0..n {
+                    let (k, _) = self.heap.shapes.key_at(a, i);
+                    s = self.heap.shapes.with(s, k, WEC);
+                }
+                if stable && !self.heap.shapes.get(s).unique {
+                    self.heap.shapes.note_joined(a, b, epoch, s);
+                }
+                s
+            }
+        };
+        let new = std::mem::take(&mut self.heap.objs[from.i()].slots);
+        let target = self.heap.touch(to);
+        target.shape = shape;
+        target.slots.extend_from_slice(&new);
+        self.heap.allocated += new.len() * 16;
+        self.heap.objs[from.i()].slots = new;
+        true
+    }
+
     /// Copies enumerable own properties, as `...` does.
     pub fn copy_props(&mut self, to: ObjId, from: Value, skip: &[PropKey]) -> Res<()> {
         if from.is_nullish() {
@@ -1886,6 +1983,9 @@ impl Vm {
         let from = self.to_object(from)?;
         let target = &self.heap.objs[to.i()];
         if matches!(target.kind, Kind::Ordinary) && target.extensible && !target.is_proto {
+            if skip.is_empty() && self.take_all(to, from, false) {
+                return Ok(());
+            }
             if let Some(all) = self.plain_props(from) {
                 for (k, v) in all {
                     if !skip.contains(&k) {

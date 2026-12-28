@@ -13,7 +13,8 @@ use crate::timelines::Timeline;
 use crate::triggers::Triggers;
 use rustium_dom::NodeId;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
+use rustium_dom::quick::{HashMap, HashSet};
 use std::rc::Rc;
 
 pub(crate) type Target = (NodeId, Option<PseudoElement>);
@@ -899,13 +900,13 @@ impl Motion {
 
     /// The properties that an animation has an effect on.
     fn properties(&self, id: u32, s: &ComputedStyle) -> HashSet<Rc<str>> {
-        let Some(e) = self.anims[&id].effect.and_then(|e| self.effects.get(&e)) else { return HashSet::new() };
+        let Some(e) = self.anims[&id].effect.and_then(|e| self.effects.get(&e)) else { return HashSet::default() };
         match &e.frames {
             Frames::Keys(k) => {
                 let names: HashSet<&str> = k.iter().flat_map(|k| k.declarations.iter().map(|d| &*d.name)).collect();
                 names.into_iter().flat_map(|n| targets(n, s)).collect()
             }
-            Frames::Between { property, .. } => HashSet::from([property.clone()]),
+            Frames::Between { property, .. } => HashSet::from_iter([property.clone()]),
         }
     }
     /// Takes away animations that have finished and that others have covered.
@@ -921,7 +922,7 @@ impl Motion {
                 continue;
             }
             let Some(style) = self.bases.get(t) else { continue };
-            let mut covered: HashSet<Rc<str>> = HashSet::new();
+            let mut covered: HashSet<Rc<str>> = HashSet::default();
             for id in self.of(*t).into_iter().rev().filter(|&id| over(self, id)) {
                 let own = self.properties(id, style);
                 if self.anims[&id].place == Place::Active && !own.is_empty() && own.iter().all(|p| covered.contains(p)) {
@@ -1263,7 +1264,7 @@ impl Motion {
         if running.is_empty() && (!changed || specs.is_empty()) {
             return;
         }
-        let mut wanted: HashMap<Rc<str>, &TransitionSpec> = HashMap::new();
+        let mut wanted: HashMap<Rc<str>, &TransitionSpec> = HashMap::default();
         for s in &specs {
             for t in targets(&s.property, after) {
                 wanted.insert(t, s);
@@ -1287,7 +1288,7 @@ impl Motion {
         }
         let Some(before) = before.filter(|_| changed || !running.is_empty()) else { return };
         // What other animations decide does not change with the style.
-        let mut covered: HashSet<Rc<str>> = HashSet::new();
+        let mut covered: HashSet<Rc<str>> = HashSet::default();
         if self.by_target.contains_key(&el) {
             for id in self.of(el) {
                 if !matches!(self.anims[&id].kind, Kind::Transition { .. }) && self.moment(id).progress.is_some() {

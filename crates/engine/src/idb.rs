@@ -13,7 +13,8 @@ use crate::post::{Address, Item};
 use crate::saved::{is_kept, Log};
 use rustium_gate::{choices, pack, packs};
 use rustium_gate::keep;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use rustium_dom::quick::{HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
@@ -291,7 +292,7 @@ impl Db {
                 l.renew(self.whole());
             }
         } else if let Some(l) = log.as_mut().filter(|_| !t.undo.is_empty()) {
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::default();
             let mut all = Vec::new();
             for u in &t.undo {
                 match u {
@@ -532,7 +533,7 @@ impl Client {
         let id = s.fresh();
         let name = (origin, name);
         s.homes.insert(id, name.clone());
-        let r = Request { id, client, owner, version, delete, asked: false, unheard: HashSet::new(), blocked: false, running: false };
+        let r = Request { id, client, owner, version, delete, asked: false, unheard: HashSet::default(), blocked: false, running: false };
         s.dbs.entry(name.clone()).or_default().requests.push_back(r);
         let mut news = News::new();
         s.pump(&name, &mut news);

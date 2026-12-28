@@ -35,6 +35,7 @@ pub mod woff;
 pub use again::{difference, Kept};
 pub use boxes::{BROKEN, BoxId, BoxKind, BoxNode, BoxTree, Replaced, Shape};
 pub use anchor::is_anchored;
+pub use bidi::{order as visual_order, text_levels};
 pub use sticky::{steps, stick};
 pub use grid::UsedTracks;
 pub use matching::{face_distance, Offer, Wish};
@@ -49,7 +50,7 @@ use rustium_css::selector::PseudoElement;
 use rustium_css::style::*;
 use rustium_css::{Basis, Color, ComputedStyle, Lp, Size, StyleTree};
 use rustium_dom::{Document, NodeId, QuirksMode};
-use std::collections::{HashMap, HashSet};
+use rustium_dom::quick::{HashMap, HashSet};
 use std::rc::Rc;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -498,9 +499,9 @@ pub fn layout_document(
         line_baseline: 0.0,
         mark_lift: 0.0,
         decorations: Vec::new(),
-        segments: HashMap::new(),
-        measured: HashMap::new(),
-        subgrids: HashMap::new(),
+        segments: HashMap::default(),
+        measured: HashMap::default(),
+        subgrids: HashMap::default(),
         cutting: false,
         dots_of: None,
         clamp: None,
@@ -509,7 +510,7 @@ pub fn layout_document(
         window: (width, height),
         preferring: false,
         trim: None,
-        trimmed: HashMap::new(),
+        trimmed: HashMap::default(),
         trims_start: false,
         slack: [0.0; 2],
         joined: None,
@@ -518,8 +519,8 @@ pub fn layout_document(
         sliced: false,
         spans: false,
         view,
-        bases: HashMap::new(),
-            rooms: HashMap::new(),
+        bases: HashMap::default(),
+            rooms: HashMap::default(),
             basis: None,
             forced: None,
             asked: false,
@@ -861,8 +862,9 @@ impl<'a> Layouter<'a> {
         }
         // Menus keep their text clear of the arrow.
         if s.appearance == Appearance::Select {
-            for (p, own) in e.padding.iter_mut().zip([1.0, 16.0, 1.0, 4.0]) {
-                *p += own;
+            let given = [false, true].map(|w| !s.raw.is_empty() && s.has_contained_size(w));
+            for (i, own) in [1.0, 16.0, 1.0, 4.0].into_iter().enumerate().filter(|(i, _)| !given[i % 2]) {
+                e.padding[i] += own;
             }
         }
         // Cells in a collapsed table have no spacing; table boxes themselves
@@ -1346,7 +1348,7 @@ impl<'a> Layouter<'a> {
             let contained = b.style.containment();
             if contained.height {
                 c.height = b.style.contained_size(false);
-                if matches!(b.control.as_deref(), Some(ControlSize::Menu { .. } | ControlSize::Picker)) {
+                if matches!(b.control.as_deref(), Some(ControlSize::Menu { .. } | ControlSize::Picker)) && !b.style.has_contained_size(false) {
                     c.height = c.height.max(self.line_height(&b.style));
                 }
                 if let Some(ControlSize::List { rows }) = b.control.as_deref().filter(|_| c.height == 0.0) {
@@ -1382,7 +1384,8 @@ impl<'a> Layouter<'a> {
             self.add_marker(id, &mut c, w - e.bp_h(), e);
         }
         let mut dy = e.bp(TOP);
-        let free = h - e.bp_v() - c.height;
+        let high = if matches!(b.kind, BoxKind::BlockContainer) && b.control.is_none() { natural } else { c.height };
+        let free = h - e.bp_v() - high;
         let blocks = matches!(b.kind, BoxKind::BlockContainer | BoxKind::InlineContainer) && (b.node.is_some() || b.of.is_some());
         if let Some(shift) = align::content_shift(s.align_content, free).filter(|_| blocks && s.display != Display::TableCell) {
             dy += shift;
@@ -1526,7 +1529,9 @@ impl<'a> Layouter<'a> {
         }
         // Tables are as large as their content too, unless they are told to fill
         // the space.
-        let whole = matches!(self.tree.get(p.id).kind, BoxKind::Replaced(_) | BoxKind::Table);
+        let (inner, swap) = self.change(p.id).map_or((p.id, false), |c| (c.0, c.1.swap));
+        let is_table = self.tree.get(inner).kind == BoxKind::Table;
+        let whole = is_table || matches!(self.tree.get(p.id).kind, BoxKind::Replaced(_));
         let [replaced, replaced_high] = [s.justify_self, s.align_self].map(|a| whole && a.to != Align::Stretch);
 
         let around = self.tree.get(p.id).node.and_then(|n| self.bars.anchored.get(&n)).copied();
@@ -1544,7 +1549,7 @@ impl<'a> Layouter<'a> {
         };
         let wide = if l.is_none() && r.is_none() { room(p.x, p.spot.map(|z| z[0]), cbw, s.text.rtl) } else { cbw - l.unwrap_or(0.0) - r.unwrap_or(0.0) };
         let mut e = e;
-        if [&s.height, &s.min_height, &s.max_height].iter().any(|z| matches!(z, Size::Stretch | Size::Calc(_))) {
+        if [&s.height, &s.min_height, &s.max_height].iter().any(|z| matches!(z, Size::Stretch | Size::Calc(_))) || swap && (t.is_some() || b.is_some()) {
             let high = if t.is_none() && b.is_none() { room(p.y, p.spot.map(|z| z[1]), cbh, false) } else { cbh - t.unwrap_or(0.0) - b.unwrap_or(0.0) };
             self.reach = Some((p.id, high - cbh));
             e.shared += high - cbh;
@@ -1591,6 +1596,21 @@ impl<'a> Layouter<'a> {
         let by_width = s.aspect_ratio.is_some() && s.align_self.to != Align::Stretch && (s.width != Size::Auto || matches!(c.width, Width::Exact(_)));
         if let (Some(t), Some(b), Size::Auto, false, true) = (t, b, &s.height, replaced_high, align::fills(s.align_self) && !by_width) {
             c.height = Some(self.clamp_height(p.id, cbh - t - b - e.margin_v(), Some(cbh), &e));
+        }
+        if is_table {
+            // They are not smaller than what is in them.
+            let least = self.content_intrinsic(inner).0;
+            match (&mut c.width, &mut c.height) {
+                (Width::Exact(w), _) if !swap => *w = w.max(least),
+                (_, Some(h)) if swap => *h = h.max(least),
+                _ => {}
+            }
+            if let Some(h) = c.height.filter(|_| !swap) {
+                c.height = Some(self.measure(p.id, Constraint { height: None, ..c }).h.max(h));
+            }
+            if let (Width::Exact(w), true) = (c.width, swap) {
+                c.width = Width::Exact(self.measure(p.id, Constraint { width: Width::Shrink(w), ..c }).w.max(w));
+            }
         }
         let mut f = self.layout(p.id, c);
 
@@ -1920,7 +1940,7 @@ impl<'a> Layouter<'a> {
             self.asked = true;
             return self.forced;
         }
-        if s.display == Display::TableCell {
+        if s.display == Display::TableCell && !matches!(&s.height, Size::Lp(l) if !l.has_pct()) {
             return None;
         }
         let relative = |z: &Size| match z {
@@ -1969,7 +1989,7 @@ impl<'a> Layouter<'a> {
     }
 
     fn is_compressible(&self, id: BoxId) -> bool {
-        let b = self.tree.get(id);
+        let b = self.tree.get(self.change(id).map_or(id, |c| c.0));
         matches!(b.kind, BoxKind::Replaced(_)) || b.control.as_deref().is_some_and(|c| !matches!(c, ControlSize::Button))
     }
 
@@ -2030,6 +2050,11 @@ impl<'a> Layouter<'a> {
         }
         if let Some(m) = made(s, &s.min_width, &e, content, (e.bp_h(), e.bp_h())).filter(|_| s.min_width != Size::Stretch) {
             (min, max) = (min.max(m.0), max.max(m.1));
+        }
+        if b.kind == BoxKind::Table {
+            // No limit makes them smaller than their cells.
+            let least = self.content_intrinsic(id).0;
+            (min, max) = (min.max(least), max.max(least));
         }
         (min, max)
     }

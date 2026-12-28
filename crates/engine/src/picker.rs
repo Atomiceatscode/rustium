@@ -9,7 +9,7 @@ use rustium_css::style::{BOTTOM, TOP};
 use rustium_dom::{Attribute, Document, Namespace, NodeData, NodeId, Shadow, BASE_PICKER, BASE_SELECT, PICKING};
 use rustium_js::heap::Value;
 use rustium_js::vm::{Job, Vm};
-use std::collections::HashMap;
+use rustium_dom::quick::HashMap;
 
 impl Core {
     /// Gives selects whose look has changed the shadow tree that they need,
@@ -79,7 +79,7 @@ impl Core {
 
     /// Where the selects of the open pickers are in the viewport.
     pub(crate) fn picker_places(&self) -> HashMap<NodeId, [f32; 4]> {
-        let mut out = HashMap::new();
+        let mut out = HashMap::default();
         let (sx, sy) = self.scroll.page;
         for &p in &self.doc.top_layer {
             let Some(s) = self.doc.picker_of(p) else { continue };

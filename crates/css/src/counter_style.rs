@@ -5,7 +5,7 @@ use crate::parser::{trim, Declaration};
 use crate::style::ListStyle;
 use crate::tokenizer::Token;
 use crate::values::{Cursor, Units};
-use std::collections::HashMap;
+use rustium_dom::quick::HashMap;
 use std::rc::Rc;
 
 /// An `@counter-style` rule.
@@ -561,7 +561,7 @@ fn known(name: &str) -> Option<Rc<CounterStyle>> {
 }
 
 fn predefined() -> HashMap<&'static str, Rc<CounterStyle>> {
-    let mut all = HashMap::new();
+    let mut all = HashMap::default();
     let mut add = |name: &'static str, d: Descriptors| drop(all.insert(name, Rc::new(d.settle(None))));
     let each = |s: &str| s.chars().map(|c| Rc::from(c.to_string())).collect::<Vec<Rc<str>>>();
     let one = |c: u32| char::from_u32(c).map_or_else(|| Rc::from(""), |c| Rc::from(c.to_string()));

@@ -7,7 +7,7 @@ use crate::media;
 use crate::parser::{block_end, trim};
 use crate::tokenizer::{tokenize, Token};
 use crate::values::{Calc, Cursor, Units};
-use std::collections::HashMap;
+use rustium_dom::quick::HashMap;
 use std::rc::Rc;
 
 /// An `@property` rule.

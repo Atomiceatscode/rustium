@@ -4,7 +4,7 @@ use rustium_css::parser::{FontFace, FontSource};
 use rustium_css::{media, PseudoElement, QuickMap, StyleTree, Stylesheet, Viewport};
 use rustium_dom::{Document, NodeData, NodeId};
 use rustium_layout::{face_distance, FontContext, FontNames, Offer, WebFont, WebFontSource, Wish};
-use std::collections::{HashMap, HashSet};
+use rustium_dom::quick::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -80,7 +80,7 @@ impl PageFonts {
         };
         let families: HashSet<Rc<str>> = self.rules.iter().map(|r| r.face.family.clone()).collect();
         let mut uses: Vec<(Rc<str>, Wish)> = Vec::new();
-        let mut seen: HashSet<*const rustium_css::style::TextStyle> = HashSet::new();
+        let mut seen: HashSet<*const rustium_css::style::TextStyle> = HashSet::default();
         let mut chars: QuickMap<u32, ()> = (0x20..0x7f).map(|c| (c, ())).collect();
         let add = |chars: &mut QuickMap<u32, ()>, t: &str| {
             chars.extend(t.chars().map(|c| (c as u32, ())).filter(|c| !(0x20..0x7f).contains(&c.0)));

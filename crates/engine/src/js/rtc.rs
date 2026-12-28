@@ -310,7 +310,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 }
                 on(t, Heard::News(n));
             }));
-            let call = Call { peer, news, tell, sends: HashMap::new(), sinks, ears: Vec::new(), names: Vec::new(), began: Instant::now(), last, wake: Arc::new(again) };
+            let call = Call { peer, news, tell, sends: HashMap::default(), sinks, ears: Vec::new(), names: Vec::new(), began: Instant::now(), last, wake: Arc::new(again) };
             core(vm).calls.0.insert(id, call);
             Ok(Value::Num(id as f64))
         }),
@@ -574,7 +574,7 @@ fn act(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     Ok(Value::Undefined)
 }
 fn new_sink() -> Sink {
-    Sink { to: To::Nobody, held: false, names: HashMap::new(), work: None, sources: Vec::new(), got: Arc::default() }
+    Sink { to: To::Nobody, held: false, names: HashMap::default(), work: None, sources: Vec::new(), got: Arc::default() }
 }
 fn format(name: &str) -> Format {
     match name {

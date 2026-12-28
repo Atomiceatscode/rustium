@@ -117,6 +117,8 @@ input {
   appearance: -rustium-textfield; overflow: clip; white-space: pre;
 }
 input[type=search i] { box-sizing: border-box; }
+input:is([type=button i], [type=submit i], [type=reset i], [type=color i]) { overflow: clip !important; overflow-clip-margin: 0px !important; }
+input[type=image i] { overflow: clip !important; overflow-clip-margin: content-box !important; }
 input:not([type=checkbox i], [type=radio i], [type=range i], [type=color i], [type=file i], [type=image i]) { overflow: clip !important; }
 textarea {
   background: field; border: 1px solid #767676; padding: 2px; font-family: monospace; cursor: text;

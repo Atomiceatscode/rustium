@@ -437,7 +437,7 @@ pub(super) fn window_named(vm: &mut Vm, name: &str) -> Option<Value> {
     }
     let version = core.doc.version;
     if core.js.names.0 != version {
-        let mut names: HashMap<String, Vec<NodeId>> = HashMap::new();
+        let mut names: HashMap<String, Vec<NodeId>> = HashMap::default();
         for n in core.doc.descendants(core.doc.page) {
             let Some(e) = core.doc.element(n) else { continue };
             let has_name = matches!(e.name.as_str(), "embed" | "form" | "img" | "object") && core.doc.is_html(n, &e.name);

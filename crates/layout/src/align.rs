@@ -144,7 +144,13 @@ impl Spot {
     /// How far from the left or top a box of some size is.
     pub fn offset(&self, len: f32, rtl: bool) -> f32 {
         let free = self.room - len;
-        let o = self.course.offset(self.to, rtl, free);
+        // Nothing shares a baseline with it.
+        let to = match self.to.to {
+            Align::Baseline => Align::Start,
+            Align::LastBaseline => Align::End,
+            a => a,
+        };
+        let o = self.course.offset(Alignment { to, ..self.to }, rtl, free);
         if self.course.is_flipped() != self.mirrored { free - o } else { o }
     }
 }

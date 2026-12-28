@@ -11,7 +11,8 @@ use rustium_css::hints;
 use rustium_css::parser::Declaration;
 use rustium_css::path;
 use rustium_dom::{Element, NodeId};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+use rustium_dom::quick::HashMap;
 use std::rc::Rc;
 
 /// What the last frame has shown.
@@ -679,7 +680,7 @@ impl Core {
             all.entry((t, name.into())).or_default().push((begin, a.order, Active { node: n, progress, times }));
         }
         let mut attributes: BTreeMap<NodeId, Vec<(Rc<str>, String)>> = BTreeMap::new();
-        let mut styles: HashMap<NodeId, (String, Vec<Layer>)> = HashMap::new();
+        let mut styles: HashMap<NodeId, (String, Vec<Layer>)> = HashMap::default();
         for ((n, name), mut l) in all {
             // What began last has the last word.
             l.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
@@ -755,7 +756,7 @@ impl Core {
         }
         self.smil.shown.attributes = attributes;
 
-        let mut says = HashMap::new();
+        let mut says = HashMap::default();
         for (n, (text, layers)) in styles {
             if self.smil.shown.styles.get(&n) != Some(&text) {
                 self.motion.moved.insert(n);

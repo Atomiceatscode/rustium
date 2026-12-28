@@ -1,7 +1,7 @@
 //! What the Sanitizer API lets through (HTML Standard §8.6).
 
 use rustium_dom::{Attribute, Namespace};
-use std::collections::{HashMap, HashSet};
+use rustium_dom::quick::{HashMap, HashSet};
 
 /// Names with their namespaces.
 type Names = HashSet<(Namespace, String)>;

@@ -11,7 +11,7 @@ use crate::tokenizer::{tokenize, Token};
 use crate::values::{Cursor, Units};
 use rustium_dom::{Document, NodeId};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use rustium_dom::quick::HashMap;
 use std::rc::Rc;
 
 /// What functions of the page are called in here.
@@ -281,7 +281,7 @@ pub(crate) fn circle<'a>(
             r
         }
     }
-    let mut w = Walk { own, around, registry, depends, path: Vec::new(), seen: HashMap::new() };
+    let mut w = Walk { own, around, registry, depends, path: Vec::new(), seen: HashMap::default() };
     w.tokens(value);
     w.seen.into_iter().filter(|s| s.1 .1).map(|s| s.0).collect()
 }
@@ -295,7 +295,7 @@ impl<'a> Substitution<'a> {
         viewport: Viewport,
         element: Option<(&'a Document, NodeId)>,
     ) -> Self {
-        Self { own, around, parent, registry, units, viewport, element, queries: None, outer: None, kinds: HashMap::new(), is_call: false, tree: None, active: Default::default(), known: Default::default(), steps: Default::default() }
+        Self { own, around, parent, registry, units, viewport, element, queries: None, outer: None, kinds: HashMap::default(), is_call: false, tree: None, active: Default::default(), known: Default::default(), steps: Default::default() }
     }
 
     /// Works something out unless that is going on already.
@@ -431,7 +431,7 @@ impl<'a> Substitution<'a> {
         if args.len() > f.parameters.len() {
             return None;
         }
-        let (mut defaults, mut given) = (HashMap::new(), HashMap::new());
+        let (mut defaults, mut given) = (HashMap::default(), HashMap::default());
         for (i, p) in f.parameters.iter().enumerate() {
             let value = args.get(i).and_then(|a| {
                 let (v, m) = self.replace(braced(trim(a))).map(strip)?;
@@ -447,7 +447,7 @@ impl<'a> Substitution<'a> {
                 }
             }
         }
-        let mut locals: HashMap<&str, &[Token]> = HashMap::new();
+        let mut locals: HashMap<&str, &[Token]> = HashMap::default();
         for p in &f.body {
             let holds = p.media.iter().all(|m| media::matches(m, &self.viewport)) && p.containers.iter().all(|q| self.queries.is_some_and(|f| f(q)));
             if holds {
@@ -466,7 +466,7 @@ impl<'a> Substitution<'a> {
                 element: self.element,
                 queries: self.queries,
                 outer: Some(outer),
-                kinds: HashMap::new(),
+                kinds: HashMap::default(),
                 is_call: false,
                 tree: Some(tree),
                 active: Default::default(),

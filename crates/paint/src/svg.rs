@@ -14,7 +14,7 @@ pub use refs::{clip_reference, Outside};
 pub use text::{text_cells, TextCell};
 
 use crate::bitmap::Vector;
-use std::collections::HashMap;
+use rustium_dom::quick::HashMap;
 use std::sync::Arc;
 use crate::bitmap::Bitmap;
 use crate::canvas::{Bounds, Canvas, Clip, Mask, Matrix, Path, PathBuilder, Rect};
@@ -206,7 +206,7 @@ pub fn render_document(source: &str, min_pixels: f32) -> Option<Bitmap> {
 pub fn render_document_with(source: &str, min_pixels: f32, fragment: &str, load: &dyn Fn(&str) -> Option<Bitmap>) -> Option<Bitmap> {
     let doc = rustium_html::parse(source, false);
     let inside = doc.descendants(Document::ROOT).filter_map(|n| doc.element(n));
-    let mut images = HashMap::new();
+    let mut images = HashMap::default();
     for url in inside.filter(|e| matches!(e.name.as_str(), "image" | "feImage")).filter_map(href).filter(|u| u.starts_with("data:")) {
         if !images.contains_key(url) {
             images.extend(load(url).map(|b| (url.to_string(), b)));

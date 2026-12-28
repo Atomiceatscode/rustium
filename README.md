@@ -33,7 +33,7 @@ No Chromium, no WebKit, no Gecko, no V8.
 
 ## About
 
-Rustium aims to do what Chromium does, in Rust, working only from the public web standards. Everything between the bytes from the network and the pixels on the screen is written in this repository: about 251,000 lines so far.
+Rustium aims to do what Chromium does, in Rust, working only from the public web standards. Everything between the bytes from the network and the pixels on the screen is written in this repository: about 252,000 lines so far.
 
 It is a young project. It opens and runs many real websites, and it is measured against the same public test suites as every other browser. It is not a finished browser.
 
@@ -146,9 +146,9 @@ flowchart LR
 | Crate | Lines | What it does |
 | --- | ---: | --- |
 | [`engine`](crates/engine) | 91,400 | Pages: loading, scripts, Web APIs, events, forms, animations, workers |
-| [`js`](crates/js) | 48,600 | Lexer, parser, bytecode, interpreter, machine code compiler, garbage collector, standard library, WebAssembly |
-| [`css`](crates/css) | 30,000 | Parsing, selectors, the cascade, computed values, interpolation, typed objects |
-| [`layout`](crates/layout) | 19,400 | Boxes, formatting contexts, line breaking, fonts |
+| [`js`](crates/js) | 49,100 | Lexer, parser, bytecode, interpreter, machine code compiler, garbage collector, standard library, WebAssembly |
+| [`css`](crates/css) | 30,200 | Parsing, selectors, the cascade, computed values, interpolation, typed objects |
+| [`layout`](crates/layout) | 19,600 | Boxes, formatting contexts, line breaking, fonts |
 | [`paint`](crates/paint) | 13,900 | Rasterizer, compositing, canvas 2D, SVG |
 | [`media`](crates/media) | 10,500 | Containers, codecs, cameras, microphones and other devices |
 | [`net`](crates/net) | 9,900 | HTTP/1.1 to HTTP/3, TLS, cookies, caches, WebSocket, WebTransport |
@@ -157,7 +157,7 @@ flowchart LR
 | [`rtc`](crates/rtc) | 4,100 | WebRTC: ICE, DTLS, SCTP, RTP and congestion control |
 | [`browser`](crates/browser) | 3,500 | The window, tabs, headless mode |
 | [`audio`](crates/audio) | 2,300 | The nodes of Web Audio |
-| [`dom`](crates/dom) | 1,900 | The node tree |
+| [`dom`](crates/dom) | 2,000 | The node tree |
 | [`gpu`](crates/gpu) | 1,700 | WebGPU, on top of wgpu |
 | [`gate`](crates/gate) | 1,300 | Messages between the browser and its sandboxed page processes |
 | [`url`](crates/url) | 1,100 | The URL standard |

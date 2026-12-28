@@ -5,7 +5,7 @@ use crate::bitmap::{GradientPaint, ImagePaint};
 use crate::blend::{composite, Operator};
 use crate::effects::place;
 use crate::canvas::{alone, Bounds, Canvas, Clip, Matrix, Paint, Path, Pixel, Rect};
-use std::collections::HashMap;
+use rustium_dom::quick::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -332,7 +332,7 @@ impl Record {
             tail += 1;
         }
         let (new, was) = (&new[from..new.len() - tail], &was[from..was.len() - tail]);
-        let mut places: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut places: HashMap<u64, Vec<usize>> = HashMap::default();
         was.iter().enumerate().for_each(|(i, o)| places.entry(o.mark).or_default().push(i));
         let mut next = 0;
         for s in new {

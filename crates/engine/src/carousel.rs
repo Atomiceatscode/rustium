@@ -1,7 +1,7 @@
 //! Buttons, markers and links that scroll a box and show how far along it is
 //! (CSS Overflow 5 §3 and §4).
 
-use std::collections::{HashMap, HashSet};
+use rustium_dom::quick::{HashMap, HashSet};
 use std::rc::Rc;
 
 use rustium_css::selector::{carousel::*, Carousels};
@@ -262,7 +262,7 @@ impl Core {
         if !stale || self.styles.carousels.is_empty() && self.carousel.now.states.is_empty() {
             return false;
         }
-        let mut new: HashMap<(NodeId, Option<PseudoElement>), u8> = HashMap::new();
+        let mut new: HashMap<(NodeId, Option<PseudoElement>), u8> = HashMap::default();
         let c = &self.carousel;
         for (part, bit) in [(c.hover, HOVER), (c.active, ACTIVE), (c.focus, FOCUS), (c.focus.filter(|_| c.focus_visible), FOCUS_VISIBLE)] {
             let Some((n, p)) = part else { continue };

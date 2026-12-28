@@ -44,7 +44,7 @@ use rustium_dom::{Document, Namespace, NodeData, NodeId};
 use rustium_js::heap::*;
 use rustium_js::string::Str;
 use rustium_js::vm::*;
-use std::collections::HashMap;
+use rustium_dom::quick::HashMap;
 use std::rc::Rc;
 
 pub(crate) use canvas::{canvas_size, straight, Surface};
@@ -117,7 +117,7 @@ pub(crate) struct Js {
     /// Objects that a property returns every time, by owner and purpose.
     pub same: HashMap<(u32, u8), ObjId>,
     /// Nodes whose objects go with a realm that is no longer in use.
-    pub faded: HashMap<u32, std::collections::HashSet<NodeId>>,
+    pub faded: HashMap<u32, rustium_dom::quick::HashSet<NodeId>>,
     pub reflected: Vec<(&'static str, Reflect)>,
     pub custom: custom::Registry,
     pub streams: markup::Streams,
@@ -125,7 +125,7 @@ pub(crate) struct Js {
     pub vitals: vitals::Vitals,
     pub scripts: script::Scripts,
     /// Event types that anyone has ever listened for.
-    pub listened: std::collections::HashSet<Str>,
+    pub listened: rustium_dom::quick::HashSet<Str>,
     /// Functions of the self-hosted part, by name.
     pub hosted: HashMap<&'static str, Value>,
     /// Properties of the global object that parts of the boot code have,
@@ -1200,7 +1200,7 @@ pub(crate) fn install(vm: &mut Vm) {
     vm.stress = false;
     let object = vm.p(P::Object);
     let function = vm.p(P::Function);
-    let mut defs: HashMap<u32, Vec<&'static Def>> = HashMap::new();
+    let mut defs: HashMap<u32, Vec<&'static Def>> = HashMap::default();
     let all = [event::DEFS, node::DEFS, html::DEFS, collection::DEFS, css::DEFS, geometry::DEFS, range::DEFS, canvas::DEFS, window::DEFS];
     for d in all.into_iter().flatten() {
         defs.entry(d.class).or_default().push(d);
@@ -1298,7 +1298,7 @@ pub(crate) fn install(vm: &mut Vm) {
     BOOTS.set((all + 1, if due { all + 1 } else { last }));
     if due {
         // Whoever has asked for this realm may hold objects that nothing else does.
-        vm.heap.ask_for_collection();
+        vm.heap.ask_if_grown();
     }
     // For finding what the collector does not know of.
     vm.stress = std::env::var_os("RUSTIUM_STRESS").is_some();
@@ -1364,9 +1364,9 @@ fn trace(vm: &Vm, realm: u32, out: &mut Vec<Value>) {
 }
 /// Notes the objects of nodes that go with a realm.
 pub(crate) fn fade(vm: &mut Vm, realm: u32) {
-    let protos: std::collections::HashSet<ObjId> = js(vm).protos.iter().copied().collect();
+    let protos: rustium_dom::quick::HashSet<ObjId> = js(vm).protos.iter().copied().collect();
     let core = core_ref(vm);
-    let mut nodes = std::collections::HashSet::new();
+    let mut nodes = rustium_dom::quick::HashSet::default();
     for (i, w) in core.js.wrappers.iter().enumerate() {
         let mut o = *w;
         while let Some(p) = o {
@@ -1399,7 +1399,7 @@ fn swept(vm: &mut Vm, gone: &[u32]) {
     let core = core_ref(vm);
     let nodes = core.js.faded.values().flatten();
     let dead = nodes.filter(|n| core.js.wrappers[n.0 as usize].is_some_and(|o| matches!(vm.heap[o].kind, Kind::Free)));
-    let dead: std::collections::HashSet<u32> = dead.map(|n| n.0).collect();
+    let dead: rustium_dom::quick::HashSet<u32> = dead.map(|n| n.0).collect();
     let js = js(vm);
     gone.iter().for_each(|r| drop(js.faded.remove(r)));
     if !dead.is_empty() {

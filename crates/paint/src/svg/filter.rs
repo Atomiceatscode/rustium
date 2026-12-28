@@ -10,7 +10,7 @@ use rustium_css::effects::Filter;
 use rustium_css::values::{Cursor, Units};
 use rustium_css::Color;
 use rustium_dom::{Element, NodeId};
-use std::collections::HashMap;
+use rustium_dom::quick::HashMap;
 use std::rc::Rc;
 
 type Pixel = [f32; 4];
@@ -440,7 +440,7 @@ impl Renderer<'_> {
         // could tell a page about colours that it may not know.
         type Made = (Rc<Picture>, Bounds, bool);
         let whole = device(&region);
-        let mut named: HashMap<&str, Made> = HashMap::new();
+        let mut named: HashMap<&str, Made> = HashMap::default();
         let mut last: Option<Made> = None;
         for &c in self.doc.children(n) {
             let Some(e) = self.doc.element(c).filter(|e| e.name.starts_with("fe")) else { continue };

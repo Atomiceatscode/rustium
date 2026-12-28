@@ -9,7 +9,7 @@ use rustium_css::Feature;
 use rustium_dom::{Document, Namespace, NodeId};
 use rustium_js::regex::Regex;
 use rustium_js::string::Str;
-use std::collections::{HashMap, HashSet};
+use rustium_dom::quick::{HashMap, HashSet};
 use std::rc::Rc;
 
 // Reasons, in the order of `ValidityState`.
@@ -264,8 +264,8 @@ impl Core {
 
     /// Brings up to date which controls and forms are valid.
     pub(crate) fn refresh_validity(&mut self) {
-        let mut new: HashMap<NodeId, u32> = HashMap::new();
-        let (mut groups, mut bad) = (Vec::new(), HashSet::new());
+        let mut new: HashMap<NodeId, u32> = HashMap::default();
+        let (mut groups, mut bad) = (Vec::new(), HashSet::default());
         for n in self.doc.elements() {
             let Some(e) = self.doc.element(n) else { continue };
             match e.name.as_str() {

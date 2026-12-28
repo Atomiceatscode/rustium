@@ -12,7 +12,7 @@ use rustium_js::heap::Value;
 use rustium_js::vm::Vm;
 use rustium_net::{mime_essence, Embed, Request, Response};
 use rustium_url::Url;
-use std::collections::HashMap;
+use rustium_dom::quick::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};

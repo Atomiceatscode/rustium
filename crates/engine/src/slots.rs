@@ -1,6 +1,6 @@
 //! Which slots of shadow trees get other nodes, for `slotchange` events.
 
-use std::collections::HashMap;
+use rustium_dom::quick::HashMap;
 
 use rustium_dom::{NodeData, NodeId};
 

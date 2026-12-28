@@ -14,7 +14,7 @@ use rustium_js::heap::{ObjId, Value};
 use rustium_js::vm::Vm;
 use rustium_url::Url;
 use std::time::{Duration, Instant};
-use std::collections::HashMap;
+use rustium_dom::quick::HashMap;
 
 /// Keys that are held down.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

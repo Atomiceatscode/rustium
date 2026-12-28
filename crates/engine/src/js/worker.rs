@@ -258,7 +258,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         // Leaves the given names on the global object and sets its prototype.
         M::Fn("reduce", 2, |vm, _, args| {
             let names = vm.array_like(arg(args, 0))?;
-            let mut keep = std::collections::HashSet::new();
+            let mut keep = rustium_dom::quick::HashSet::default();
             for n in names {
                 keep.insert(vm.to_text(n)?);
             }

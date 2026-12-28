@@ -4,7 +4,8 @@
 //! that something came by an empty reply and then takes it from here.
 
 use crate::fetcher::{Deliver, Kind, LoadId, Payload, Reply};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
+use rustium_dom::quick::HashMap;
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 /// A piece of a value that was taken apart for another world. The boot code
@@ -174,7 +175,7 @@ pub(crate) fn close(id: u64) {
 
 /// The ports of a page, which close with it.
 #[derive(Default)]
-pub(crate) struct Ports(pub std::collections::HashSet<u64>);
+pub(crate) struct Ports(pub rustium_dom::quick::HashSet<u64>);
 
 impl Drop for Ports {
     fn drop(&mut self) {
@@ -184,7 +185,7 @@ impl Drop for Ports {
 
 /// The `blob:` URLs that a page has made, which stop working with it.
 #[derive(Default)]
-pub(crate) struct BlobUrls(pub std::collections::HashSet<String>);
+pub(crate) struct BlobUrls(pub rustium_dom::quick::HashSet<String>);
 
 impl Drop for BlobUrls {
     fn drop(&mut self) {

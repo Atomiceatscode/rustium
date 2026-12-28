@@ -5,7 +5,7 @@ use crate::parser::{block_end, trim};
 use crate::tokenizer::Token;
 use crate::values::{Cursor as Cur, Units};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use rustium_dom::quick::HashMap;
 use std::sync::OnceLock;
 
 #[derive(Debug)]
@@ -232,7 +232,7 @@ fn kind(t: &str) -> Node {
 fn table() -> &'static HashMap<&'static str, Node> {
     static TABLE: OnceLock<HashMap<&'static str, Node>> = OnceLock::new();
     TABLE.get_or_init(|| {
-        let mut t = HashMap::new();
+        let mut t = HashMap::default();
         for line in include_str!("grammar.txt").lines().filter(|l| !l.starts_with('#') && !l.is_empty()) {
             let (names, value) = line.split_once(": ").expect("a name and a value");
             for n in names.split(' ') {

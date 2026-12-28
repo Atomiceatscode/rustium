@@ -6,7 +6,8 @@ use crate::motion::{Clock, Kind, Motion, Target};
 use crate::timelines::Source;
 use rustium_css::timeline::{is_trigger_scope, triggers, Action, Named, TriggerRange};
 use rustium_dom::NodeId;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
+use rustium_dom::quick::HashMap;
 use std::rc::Rc;
 
 pub(crate) struct Trigger {

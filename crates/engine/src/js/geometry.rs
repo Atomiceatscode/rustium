@@ -535,7 +535,7 @@ fn at_point(vm: &mut Vm, this: Value, args: &[Value], all: bool) -> Res<Vec<Node
     if all {
         // A box counts once, but the element of one with others in between
         // can be there again.
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = rustium_dom::quick::HashSet::default();
         found = hit.boxes.into_iter().rev().filter(|b| seen.insert(*b)).map(|b| b.0).collect();
     }
     if all || found.is_empty() {

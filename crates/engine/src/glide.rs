@@ -1,6 +1,6 @@
 //! Where the page and the boxes in it are scrolled to, and how they get there.
 
-use std::collections::HashMap;
+use rustium_dom::quick::HashMap;
 
 use rustium_dom::NodeId;
 

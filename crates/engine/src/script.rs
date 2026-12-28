@@ -12,7 +12,8 @@ use rustium_js::string::Str;
 use rustium_js::vm::Vm;
 use rustium_net::{mime_essence, ReferrerPolicy};
 use rustium_url::Url;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
+use rustium_dom::quick::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -671,7 +672,7 @@ enum Graph {
 /// is not.
 fn graph(vm: &mut Vm, root: usize) -> Graph {
     let mut stack = vec![root];
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let mut loading = false;
     while let Some(m) = stack.pop() {
         if !seen.insert(m) {

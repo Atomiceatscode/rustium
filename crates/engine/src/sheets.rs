@@ -9,7 +9,7 @@ use rustium_css::{media, ComputedStyle, Stylesheet};
 use rustium_dom::NodeId;
 use rustium_net::mime_essence;
 use rustium_url::Url;
-use std::collections::HashMap;
+use rustium_dom::quick::HashMap;
 use std::rc::Rc;
 
 /// An author style sheet, or one that is still loading.
@@ -347,8 +347,8 @@ impl Core {
         }
         // Trees of the same kind of component often share their sheets.
         let mut groups: Vec<(Vec<usize>, Vec<NodeId>)> = Vec::new();
-        let mut known: HashMap<Vec<usize>, usize> = HashMap::new();
-        let mut owned: HashMap<NodeId, Vec<(NodeId, usize)>> = HashMap::new();
+        let mut known: HashMap<Vec<usize>, usize> = HashMap::default();
+        let mut owned: HashMap<NodeId, Vec<(NodeId, usize)>> = HashMap::default();
         for o in self.transitions().filter_map(|t| t.root) {
             stylist.set_shadow_sheets(&[o], &self.sheets_of(o));
         }

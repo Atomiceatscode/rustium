@@ -176,10 +176,57 @@ pub struct Shape {
     /// entries.
     table: Rc<RefCell<Table>>,
     pub len: u32,
-    transitions: Vec<(PropKey, Attrs, ShapeId)>,
+    transitions: Next,
     /// Belongs to one object and changes with it.
     pub unique: bool,
+    /// Whether all properties are enumerable data named by strings, once
+    /// someone has asked.
+    plain: Cell<Option<bool>>,
 }
+
+/// What `Object.freeze` and its relatives do to objects.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Closing {
+    Extensions,
+    Seal,
+    Freeze,
+}
+
+/// The shapes that one leads to, by the property that gets added.
+#[derive(Default)]
+struct Next {
+    list: Vec<(PropKey, Attrs, ShapeId)>,
+    /// The same, once there are many.
+    index: Option<Box<FastMap<(PropKey, Attrs), ShapeId>>>,
+}
+
+impl Next {
+    fn find(&self, key: PropKey, attrs: Attrs) -> Option<ShapeId> {
+        match &self.index {
+            Some(m) => m.get(&(key, attrs)).copied(),
+            None => self.list.iter().find(|t| t.0 == key && t.1 == attrs).map(|t| t.2),
+        }
+    }
+    fn push(&mut self, key: PropKey, attrs: Attrs, to: ShapeId) {
+        self.list.push((key, attrs, to));
+        match &mut self.index {
+            Some(m) => drop(m.insert((key, attrs), to)),
+            None if self.list.len() > 8 => self.index = Some(Box::new(self.list.iter().map(|t| ((t.0, t.1), t.2)).collect())),
+            None => {}
+        }
+    }
+}
+
+/// Where a shape that several objects may have keeps a property.
+#[derive(Clone, Copy)]
+struct Found {
+    shape: ShapeId,
+    key: PropKey,
+    /// `u32::MAX` if there is none.
+    slot: u32,
+    attrs: Attrs,
+}
+const FOUND: usize = 2048;
 
 /// Shapes by number, without those that are gone.
 #[derive(Default)]
@@ -203,6 +250,17 @@ impl std::ops::IndexMut<usize> for ShapeList {
 pub struct Shapes {
     list: ShapeList,
     roots: FastMap<Option<ObjId>, ShapeId>,
+    /// Shapes that objects got from all properties of another: the shapes of
+    /// both, the epoch if it matters, and the result.
+    joined: Vec<(ShapeId, ShapeId, u32, ShapeId)>,
+    /// The properties that were looked for last. Shared shapes never change,
+    /// and their numbers aren't used again.
+    found: Vec<Cell<Found>>,
+}
+
+const JOINED: usize = 512;
+fn joined_place(from: ShapeId, to: ShapeId) -> usize {
+    (from.0.wrapping_mul(31) ^ to.0) as usize % JOINED
 }
 
 impl Shapes {
@@ -217,7 +275,7 @@ impl Shapes {
             }
         }
         while let Some(s) = todo.pop() {
-            for t in &self.list[s.i()].transitions {
+            for t in &self.list[s.i()].transitions.list {
                 if !std::mem::replace(&mut live[t.2.i()], true) {
                     todo.push(t.2);
                 }
@@ -228,6 +286,67 @@ impl Shapes {
                 *s = None;
             }
         }
+        self.joined.clear();
+    }
+
+    /// Whether objects of this shape have only enumerable data named by
+    /// strings, one in each slot.
+    pub fn is_plain(&self, id: ShapeId) -> bool {
+        let s = &self.list[id.i()];
+        if let (false, Some(p)) = (s.unique, s.plain.get()) {
+            return p;
+        }
+        let one = |k: &(PropKey, Attrs)| matches!(k.0, PropKey::Str(_)) && k.1 & (E | ACCESSOR) == E;
+        let plain = s.table.borrow().keys[..s.len as usize].iter().all(one);
+        s.plain.set(Some(plain));
+        plain
+    }
+    pub fn any(&self, id: ShapeId, one: impl Fn(PropKey, Attrs) -> bool) -> bool {
+        let s = &self.list[id.i()];
+        let t = s.table.borrow();
+        t.keys[..s.len as usize].iter().any(|&(k, attrs)| k != TOMB && one(k, attrs))
+    }
+    /// The name of a property by its slot.
+    pub fn key_at(&self, id: ShapeId, slot: usize) -> (PropKey, Attrs) {
+        self.list[id.i()].table.borrow().keys[slot]
+    }
+    pub fn find_joined(&self, from: ShapeId, to: ShapeId, epoch: u32) -> Option<ShapeId> {
+        self.joined.get(joined_place(from, to)).filter(|j| (j.0, j.1, j.2) == (from, to, epoch)).map(|j| j.3)
+    }
+    pub fn note_joined(&mut self, from: ShapeId, to: ShapeId, epoch: u32, new: ShapeId) {
+        if self.joined.is_empty() {
+            self.joined.resize(JOINED, (ShapeId(0), ShapeId(0), 0, ShapeId(0)));
+        }
+        self.joined[joined_place(from, to)] = (from, to, epoch, new);
+    }
+
+    /// The shape of an object that can't be extended anymore. Objects with the
+    /// same shape get the same one.
+    pub fn close(&mut self, id: ShapeId, how: Closing, is_private: impl Fn(PropKey) -> bool) -> ShapeId {
+        let mark = (TOMB, how as Attrs);
+        let s = &self.list[id.i()];
+        if let Some(t) = s.transitions.find(mark.0, mark.1) {
+            return t;
+        }
+        let mut table = copy_table(&s.table.borrow(), s.len);
+        for (k, attrs) in table.keys.iter_mut().filter(|k| k.0 != TOMB && !is_private(k.0)) {
+            let _ = k;
+            match how {
+                Closing::Extensions => {}
+                Closing::Freeze if *attrs & ACCESSOR == 0 => *attrs &= !(W | C),
+                _ => *attrs &= !C,
+            }
+        }
+        let (proto, len, unique) = (s.proto, s.len, s.unique);
+        let new = self.add(Shape { proto, table: Rc::new(RefCell::new(table)), len, transitions: Next::default(), unique, plain: Cell::default() });
+        let old = &mut self.list[id.i()];
+        if unique {
+            // The old one is not needed any more.
+            (old.table, old.len) = (Rc::default(), 0);
+        } else {
+            old.transitions.push(mark.0, mark.1, new);
+        }
+        new
     }
     pub fn get(&self, id: ShapeId) -> &Shape {
         &self.list[id.i()]
@@ -235,6 +354,7 @@ impl Shapes {
     fn add(&mut self, s: Shape) -> ShapeId {
         if self.list.0.is_empty() {
             // Shape 0 marks unused caches.
+            self.found = vec![Cell::new(Found { shape: ShapeId(0), key: TOMB, slot: 0, attrs: 0 }); FOUND];
             self.list.0.push(None);
         }
         self.list.0.push(Some(Box::new(s)));
@@ -246,19 +366,35 @@ impl Shapes {
         if let Some(&s) = self.roots.get(&proto) {
             return s;
         }
-        let s = self.add(Shape { proto, table: Rc::default(), len: 0, transitions: vec![], unique: false });
+        let s = self.add(Shape { proto, table: Rc::default(), len: 0, transitions: Next::default(), unique: false, plain: Cell::default() });
         self.roots.insert(proto, s);
         s
     }
 
     #[inline]
     pub fn find(&self, id: ShapeId, key: PropKey) -> Option<(usize, Attrs)> {
+        let word = match key {
+            PropKey::Str(a) => a.0,
+            PropKey::Sym(s) => !s.0,
+            PropKey::Index(i) => i,
+        };
+        let place = self.found.get((id.0.wrapping_mul(0x9e37_79b1) >> 16 ^ word) as usize % FOUND);
+        if let Some(f) = place.map(Cell::get) {
+            if f.shape == id && f.key == key {
+                return if f.slot == u32::MAX { None } else { Some((f.slot as usize, f.attrs)) };
+            }
+        }
         let s = &self.list[id.i()];
         if s.len == 0 {
             return None;
         }
         let t = s.table.borrow();
-        t.find(key, s.len as usize).map(|i| (i, t.keys[i].1))
+        let r = t.find(key, s.len as usize).map(|i| (i, t.keys[i].1));
+        if let (Some(c), false) = (place, s.unique) {
+            let (slot, attrs) = r.map_or((u32::MAX, 0), |r| (r.0 as u32, r.1));
+            c.set(Found { shape: id, key, slot, attrs });
+        }
+        r
     }
 
     /// The names of strings that enumerable properties without accessors have,
@@ -294,20 +430,22 @@ impl Shapes {
             s.len += 1;
             return id;
         }
-        if let Some(t) = s.transitions.iter().find(|t| t.0 == key && t.1 == attrs) {
-            return t.2;
+        if let Some(t) = s.transitions.find(key, attrs) {
+            return t;
         }
         let shared = s.table.borrow().keys.len() == s.len as usize;
         let table = if shared { s.table.clone() } else { Rc::new(RefCell::new(copy_table(&s.table.borrow(), s.len))) };
         table.borrow_mut().push(key, attrs);
         let (proto, len) = (s.proto, s.len + 1);
         // Objects used as dictionaries should not leave a trail of shapes.
-        if s.transitions.len() > 64 || len > 512 {
+        // Many kinds of objects begin with an empty one, though.
+        let most = if len < 4 { 2048 } else { 64 };
+        if s.transitions.list.len() > most || len > 512 {
             let table = Rc::new(RefCell::new(copy_table(&table.borrow(), len)));
-            return self.add(Shape { proto, table, len, transitions: vec![], unique: true });
+            return self.add(Shape { proto, table, len, transitions: Next::default(), unique: true, plain: Cell::default() });
         }
-        let new = self.add(Shape { proto, table, len, transitions: vec![], unique: false });
-        self.list[id.i()].transitions.push((key, attrs, new));
+        let new = self.add(Shape { proto, table, len, transitions: Next::default(), unique: false, plain: Cell::default() });
+        self.list[id.i()].transitions.push(key, attrs, new);
         new
     }
 
@@ -321,7 +459,7 @@ impl Shapes {
             let old = &mut self.list[id.i()];
             (old.table, old.len) = (Rc::default(), 0);
         }
-        self.add(Shape { proto, table, len, transitions: vec![], unique: true })
+        self.add(Shape { proto, table, len, transitions: Next::default(), unique: true, plain: Cell::default() })
     }
 
     pub fn set_attrs(&mut self, id: ShapeId, slot: usize, attrs: Attrs) {
@@ -369,6 +507,8 @@ fn copy_table(t: &Table, len: u32) -> Table {
 pub enum Elems {
     /// Plain data properties. Holes are `Empty`.
     Dense(Vec<Value>),
+    /// Like dense ones, but they can't be changed or removed.
+    Frozen(Vec<Value>),
     Sparse(Box<BTreeMap<u32, (Value, Attrs)>>),
 }
 
@@ -735,6 +875,7 @@ pub struct Trace {
 }
 
 /// The tags of the kinds that machine code looks at.
+pub const ORDINARY_KIND: i32 = 0;
 pub const ARRAY_KIND: i32 = 1;
 pub const TYPED_KIND: i32 = 2;
 pub const CLOSURE_KIND: i32 = 3;
@@ -964,7 +1105,7 @@ impl Heap {
             count(&|k| matches!(k, Kind::Closure(_))), mb(count(&|k| matches!(k, Kind::Closure(_))) * size_of::<Closure>()),
             count(&|k| matches!(k, Kind::Native(_))), mb(count(&|k| matches!(k, Kind::Native(_))) * size_of::<NativeFn>()),
             count(&|k| matches!(k, Kind::Accessor { .. })), count(&|k| matches!(k, Kind::Ordinary)),
-            shapes.len(), mb(shapes.len() * size_of::<Shape>()), mb(shapes.iter().map(|s| s.transitions.capacity() * 16).sum()), shapes.iter().filter(|s| s.unique).count(),
+            shapes.len(), mb(shapes.len() * size_of::<Shape>()), mb(shapes.iter().map(|s| s.transitions.list.capacity() * 16).sum()), shapes.iter().filter(|s| s.unique).count(),
             tables.len(), mb(tables.values().map(|t| t.0 * 12 + t.1 * 18).sum()), self.envs.len(), mb(vars * 16), self.strs.len(), self.atom_strs.len(),
         )
     }
@@ -1103,6 +1244,9 @@ impl Heap {
 
     /// The string of some Latin-1 characters.
     pub fn new_narrow(&mut self, s: &[u8]) -> StrId {
+        if let (&[c], 256) = (s, self.chars.len()) {
+            return self.chars[c as usize];
+        }
         if s.len() == 1 || s.len() > SHORT {
             return self.new_str(Str::Narrow(Rc::from(s)));
         }
@@ -1333,6 +1477,12 @@ impl Heap {
     pub fn ask_for_collection(&mut self) {
         self.allocated = self.allocated.max(self.threshold + 1);
         self.full = true;
+    }
+    /// The same if there is about half as much again as after the last time.
+    pub fn ask_if_grown(&mut self) {
+        if self.grown + self.allocated > self.settled.max(48 << 20) / 2 {
+            self.ask_for_collection();
+        }
     }
     pub fn wants_collection(&self) -> bool {
         self.allocated > self.threshold
@@ -1576,7 +1726,7 @@ impl Heap {
                 self.mark(v, m, gray);
             }
             match &o.elems {
-                Elems::Dense(l) => l.iter().for_each(|&v| self.mark(v, m, gray)),
+                Elems::Dense(l) | Elems::Frozen(l) => l.iter().for_each(|&v| self.mark(v, m, gray)),
                 Elems::Sparse(l) => l.values().for_each(|v| self.mark(v.0, m, gray)),
             }
             self.trace_kind(id, &o.kind, m, gray);
@@ -1801,7 +1951,7 @@ impl Heap {
     /// About how many bytes something takes.
     fn weigh_obj(o: &Object) -> usize {
         let elems = match &o.elems {
-            Elems::Dense(v) => v.capacity() * 16,
+            Elems::Dense(v) | Elems::Frozen(v) => v.capacity() * 16,
             Elems::Sparse(v) => v.len() * 48,
         };
         let bytes = if let Kind::Buffer(b) = &o.kind { b.bytes().map_or(0, Vec::len) } else { 0 };

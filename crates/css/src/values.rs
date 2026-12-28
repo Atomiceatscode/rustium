@@ -104,6 +104,10 @@ impl Lp {
         }
         crate::math::to_lp(crate::math::Node::from(self).with_anchors(f).simplify(None))
     }
+    /// Whether it is zero, also as a percentage.
+    pub fn is_nothing(&self) -> bool {
+        matches!(self, Lp::Linear { px, pct } if *px == 0.0 && *pct == 0.0)
+    }
     pub fn has_pct(&self) -> bool {
         match self {
             Lp::Linear { pct, .. } => pct.to_bits() != 0,

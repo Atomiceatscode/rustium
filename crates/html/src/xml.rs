@@ -2,7 +2,7 @@
 //! use it.
 
 use rustium_dom::{Attribute, Document, Namespace, NodeData, NodeId};
-use std::collections::{HashMap, HashSet};
+use rustium_dom::quick::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// Parses a complete document. The error names the place and the problem.
@@ -145,10 +145,10 @@ impl<'a> Parser<'a> {
             pos: 0,
             doc: Document::new(),
             open: Vec::new(),
-            scopes: vec![HashMap::from([(String::new(), String::new())])],
-            entities: HashMap::new(),
+            scopes: vec![HashMap::from_iter([(String::new(), String::new())])],
+            entities: HashMap::default(),
             html_entities: false,
-            defaults: HashMap::new(),
+            defaults: HashMap::default(),
             expanded: 0,
         }
     }
