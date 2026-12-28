@@ -1236,6 +1236,16 @@ impl Canvas {
         self.settle();
         self.record = None;
     }
+    /// The same, but keeps only what is drawn, and as much around it as that
+    /// can spread.
+    pub(crate) fn settle_within(&mut self, pad: i32) {
+        if let Some(r) = self.record.as_ref().filter(|r| !r.is_mixed() && self.pixels.is_empty()) {
+            let area = r.area();
+            let b = if area.is_empty() { Bounds { x0: self.origin.0, y0: self.origin.1, x1: self.origin.0 + 1, y1: self.origin.1 + 1 } } else { area.grown(pad).intersect(&self.bounds()) };
+            (self.width, self.height, self.origin) = (b.x1 - b.x0, b.y1 - b.y0, (b.x0, b.y0));
+        }
+        self.settle_down();
+    }
     /// Puts a layer on it that is not needed any more.
     pub(crate) fn place(&mut self, mut layer: Canvas, opacity: f32, op: Operator, clip: &Clip) {
         let bounds = self.bounds();

@@ -1449,8 +1449,13 @@ impl<'a> Painter<'a> {
         }
         let mut layer = Canvas::group(&area);
         self.nested(&mut layer).paint_self(f, x, y, &inner, own_layers);
-        if !behind.is_empty() || !filters.is_empty() || masked {
+        if !behind.is_empty() || filters.iter().any(|f| matches!(f, Filter::Url(_))) {
             layer.settle_down();
+        } else if !filters.is_empty() || masked {
+            // Most layers are far larger than what is in them.
+            let pad = if filters.is_empty() { 0 } else { effects::reach(&filters, k, &border_box(f, x, y)) };
+            layer.settle_within(pad);
+            area = layer.bounds();
         }
         let r = border_box(f, x, y);
         if let (false, Target::Canvas(c)) = (behind.is_empty(), &self.target) {
