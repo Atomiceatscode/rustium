@@ -522,7 +522,7 @@ impl Renderer<'_> {
                 }
                 "feComposite" => step.composite(&get("in"), &get("in2")),
                 "feBlend" => {
-                    let op = Operator::from_name(step.word("mode")).unwrap_or(Operator::SourceOver);
+                    let op = Operator::from_name(step.word("mode")).filter(|&o| o != Operator::Clear).unwrap_or(Operator::SourceOver);
                     get("in").with(&get("in2"), |s, d| blend::combine_exact(op, *d, *s))
                 }
                 "feMerge" => {

@@ -2,7 +2,7 @@
 //! than sRGB, and pictures may be stored in them.
 
 use crate::bitmap::{Bitmap, Wide};
-use crate::canvas::Pixel;
+use crate::canvas::{deepened, flattened, Deep, Pixel};
 use rustium_css::gradient::Space;
 use rustium_css::Color;
 use std::rc::Rc;
@@ -210,10 +210,71 @@ pub fn import(bytes: &[u8], from: Space, to: Space, half: bool) -> Vec<[u8; 4]> 
     }
 }
 
+/// Premultiplied colours in floating point in another space.
+fn deep_to(l: &[Deep], from: Space, to: Space) -> Vec<Deep> {
+    let change = Change::new(from, to);
+    l.iter()
+        .map(|&p| {
+            if p[3] <= 0.0 || change.is_none() {
+                return p;
+            }
+            let c = change.apply([p[0] / p[3], p[1] / p[3], p[2] / p[3]]);
+            [c[0] * p[3], c[1] * p[3], c[2] * p[3], p[3]]
+        })
+        .collect()
+}
+/// The same as eight bits.
+pub fn flat_in(l: &[Deep], from: Space, to: Space) -> Vec<Pixel> {
+    deep_to(l, from, to).into_iter().map(flattened).collect()
+}
+/// All that is known of the pixels of a picture, in a space.
+pub fn deep_in(b: &Bitmap, space: Space) -> Arc<Vec<Deep>> {
+    let deepen = |l: &[Pixel]| l.iter().map(|p| deepened(*p)).collect::<Vec<_>>();
+    match &b.wide {
+        Some(Wide::Deep(s, p)) if *s == space => p.clone(),
+        Some(Wide::Deep(s, p)) => Arc::new(deep_to(p, *s, space)),
+        Some(Wide::Pixels(p)) => Arc::new(deep_to(&deepen(p), Space::DisplayP3, space)),
+        _ => Arc::new(deep_to(&deepen(&b.pixels), Space::Srgb, space)),
+    }
+}
+/// `export` for pixels in floating point.
+pub fn export_deep(l: &[Deep], from: Space, to: Space, half: bool) -> Vec<u8> {
+    let change = Change::new(from, to);
+    let mut out = Vec::with_capacity(l.len() * if half { 8 } else { 4 });
+    for p in l {
+        let v = if p[3] <= 0.0 { [0.0; 3] } else { change.apply([p[0] / p[3], p[1] / p[3], p[2] / p[3]]) };
+        for v in [v[0], v[1], v[2], p[3]] {
+            if half {
+                out.extend(to_half(v).to_le_bytes());
+            } else {
+                out.push((v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+            }
+        }
+    }
+    out
+}
+/// Premultiplied pixels in floating point from what scripts have.
+pub fn import_deep(bytes: &[u8], from: Space, to: Space, half: bool) -> Vec<Deep> {
+    let change = Change::new(from, to);
+    let done = |v: Deep| {
+        let (c, a) = (change.apply([v[0], v[1], v[2]]), if v[3].is_nan() { 0.0 } else { v[3].clamp(0.0, 1.0) });
+        [c[0] * a, c[1] * a, c[2] * a, a].map(|v| if v.is_finite() { v } else { 0.0 })
+    };
+    if half {
+        let f = |p: &[u8; 8]| std::array::from_fn(|i| from_half(u16::from_le_bytes([p[i * 2], p[i * 2 + 1]])));
+        bytes.as_chunks::<8>().0.iter().map(|p| done(f(p))).collect()
+    } else {
+        bytes.as_chunks::<4>().0.iter().map(|p| done(deepened(*p))).collect()
+    }
+}
+
 /// The picture with pixels as a canvas of a space needs them.
 pub fn picture_in(b: &Rc<Bitmap>, space: Space) -> Rc<Bitmap> {
     if space == Space::Srgb || b.vector.is_some() {
         return b.clone();
+    }
+    if let Some(Wide::Deep(s, p)) = &b.wide {
+        return Rc::new(Bitmap { pixels: flat_in(p, *s, space), exact: None, wide: None, ..(**b).clone() });
     }
     let (from, pixels) = match &b.wide {
         Some(Wide::Pixels(p)) => (Space::DisplayP3, &**p),
@@ -228,6 +289,13 @@ pub fn picture_from(width: u32, height: u32, pixels: Vec<Pixel>, space: Space) -
     let wide = is_wide(space).then(|| Wide::Pixels(Arc::new(Change::new(space, Space::DisplayP3).pixels(&pixels))));
     let pixels = if space == Space::Srgb { pixels } else { Change::new(space, Space::Srgb).pixels(&pixels) };
     Bitmap { width, height, size, pixels, vector: None, turned: 0, exact: None, wide }
+}
+
+/// The same from pixels in floating point.
+pub fn deep_picture(width: u32, height: u32, deep: Vec<Deep>, space: Space) -> Bitmap {
+    let pixels = flat_in(&deep, space, Space::Srgb);
+    let wide = Some(Wide::Deep(space, Arc::new(deep)));
+    Bitmap { width, height, size: (width as f32, height as f32), pixels, vector: None, turned: 0, exact: None, wide }
 }
 
 #[cfg(test)]

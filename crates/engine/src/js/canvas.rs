@@ -143,7 +143,7 @@ impl Surface {
             return;
         }
         let mut c = self.context.borrow_mut();
-        *c = blank(size, c.opaque).with_space(c.space);
+        *c = blank(size, c.opaque).with_space(c.space).with_depth(c.is_deep());
         self.size.set(size);
         *self.styles.borrow_mut() = vec![[Value::Undefined; 2]];
         *self.looks.borrow_mut() = vec![Look::new()];
@@ -551,9 +551,9 @@ macro_rules! number_attr {
             $name,
             |vm, this, _| {
                 let s = surface(vm, this)?;
-                let v = s.context.borrow().state.$($field)+ as f64;
                 // Single precision should not show.
-                Ok(Value::Num((v * 1e6).round() / 1e6))
+                let v = s.context.borrow().state.$($field)+;
+                Ok(Value::Num(format!("{v}").parse().unwrap_or(v as f64)))
             },
             |vm, this, args| {
                 let s = surface(vm, this)?;
@@ -809,6 +809,7 @@ fn draw_text(vm: &mut Vm, this: Value, args: &[Value], stroke: bool) -> Res {
         },
     };
     let env = core(vm).env.clone();
+    core(vm).web_fonts.install(&mut env.fonts.borrow_mut());
     s.context.borrow_mut().draw_text(&t, x, y, max, stroke, &mut env.fonts.borrow_mut());
     drawn(vm, &s);
     Ok(Value::Undefined)
@@ -843,7 +844,7 @@ const CONTEXT: &[M] = &[
         drawn(vm, &s);
         Ok(Value::Undefined)
     }),
-    M::Fn("isContextLost", 0, |_, _, _| Ok(Value::Bool(false))),
+    M::Fn("isContextLost", 0, |vm, this, _| surface(vm, this).map(|_| Value::Bool(false))),
     op!("scale", 2, false, |c, a| c.state.m = c.state.m.then(Matrix::scale(a[0], a[1]))),
     op!("rotate", 1, false, |c, a| c.state.m = c.state.m.then(Matrix::rotate(a[0]))),
     op!("translate", 2, false, |c, a| c.state.m = c.state.m.then(Matrix::translate(a[0], a[1]))),
@@ -874,7 +875,7 @@ const CONTEXT: &[M] = &[
     M::Fn("clip", 0, clip),
     M::Fn("isPointInPath", 2, |vm, this, args| is_in_path(vm, this, args, false)),
     M::Fn("isPointInStroke", 2, |vm, this, args| is_in_path(vm, this, args, true)),
-    M::Fn("drawFocusIfNeeded", 1, |_, _, _| Ok(Value::Undefined)),
+    M::Fn("drawFocusIfNeeded", 1, |vm, this, _| surface(vm, this).map(|_| Value::Undefined)),
     M::Fn("fillText", 3, |vm, this, args| draw_text(vm, this, args, false)),
     M::Fn("strokeText", 3, |vm, this, args| draw_text(vm, this, args, true)),
     M::Fn("drawImage", 3, draw_image),
@@ -1003,21 +1004,30 @@ const CONTEXT: &[M] = &[
         let l = s.context.borrow().state.dash.iter().map(|&v| Value::Num(v as f64)).collect();
         Ok(Value::Obj(vm.new_array(l)))
     }),
-    M::Fn("createLinearGradient", 4, |vm, _, args| match numbers(vm, args, 0)? {
-        Some(a) => new_gradient(vm, GradientKind::Linear(a)),
-        None => Err(not_finite(vm)),
-    }),
-    M::Fn("createRadialGradient", 6, |vm, _, args| match numbers::<6>(vm, args, 0)? {
-        Some(a) if a[2] < 0.0 || a[5] < 0.0 => {
-            let what = call_context(vm);
-            Err(dom_error(vm, "IndexSizeError", format!("{what}: The r{} provided is less than 0.", (a[5] < 0.0) as u8)))
+    M::Fn("createLinearGradient", 4, |vm, this, args| {
+        surface(vm, this)?;
+        match numbers(vm, args, 0)? {
+            Some(a) => new_gradient(vm, GradientKind::Linear(a)),
+            None => Err(not_finite(vm)),
         }
-        Some(a) => new_gradient(vm, GradientKind::Radial(a)),
-        None => Err(not_finite(vm)),
     }),
-    M::Fn("createConicGradient", 3, |vm, _, args| match numbers(vm, args, 0)? {
-        Some(a) => new_gradient(vm, GradientKind::Conic(a)),
-        None => Err(not_finite(vm)),
+    M::Fn("createRadialGradient", 6, |vm, this, args| {
+        surface(vm, this)?;
+        match numbers::<6>(vm, args, 0)? {
+            Some(a) if a[2] < 0.0 || a[5] < 0.0 => {
+                let what = call_context(vm);
+                Err(dom_error(vm, "IndexSizeError", format!("{what}: The r{} provided is less than 0.", (a[5] < 0.0) as u8)))
+            }
+            Some(a) => new_gradient(vm, GradientKind::Radial(a)),
+            None => Err(not_finite(vm)),
+        }
+    }),
+    M::Fn("createConicGradient", 3, |vm, this, args| {
+        surface(vm, this)?;
+        match numbers(vm, args, 0)? {
+            Some(a) => new_gradient(vm, GradientKind::Conic(a)),
+            None => Err(not_finite(vm)),
+        }
     }),
     M::Fn("createPattern", 2, |vm, _, args| {
         let source = image_source(vm, arg(args, 0), true)?;
@@ -1122,12 +1132,12 @@ fn space_arg(vm: &mut Vm, args: &[Value], i: usize) -> Res<Space> {
     Ok(spaces::named(&text(vm, args, i)?).unwrap_or(Space::Srgb))
 }
 
-fn crop_list(l: &[[u8; 4]], b: &Bitmap, [x, y, w, h]: [i32; 4]) -> Vec<[u8; 4]> {
+fn crop_list<T: Copy + Default>(l: &[[T; 4]], b: &Bitmap, [x, y, w, h]: [i32; 4]) -> Vec<[T; 4]> {
     let mut pixels = Vec::with_capacity((w * h) as usize);
     for py in y..y + h {
         for px in x..x + w {
             let inside = px >= 0 && py >= 0 && px < b.width as i32 && py < b.height as i32;
-            pixels.push(if inside { l[(py * b.width as i32 + px) as usize] } else { [0; 4] });
+            pixels.push(if inside { l[(py * b.width as i32 + px) as usize] } else { [T::default(); 4] });
         }
     }
     pixels
@@ -1184,7 +1194,8 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             Ok(new_bitmap(vm, (*b).clone(), true))
         }),
         // `context2d(canvas, opaque)`, or `context2d(null, opaque, w, h)`,
-        // each with a colour space after the size.
+        // each with a colour space after the size, and whether the pixels are
+        // to be kept in floating point.
         M::Fn("context2d", 2, |vm, _, args| {
             let opaque = vm.truthy(arg(args, 1));
             let n = as_node(vm, arg(args, 0));
@@ -1193,7 +1204,13 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 None => (vm.to_uint32(arg(args, 2))?, vm.to_uint32(arg(args, 3))?),
             };
             let space = space_arg(vm, args, 4)?;
-            Ok(new_surface(vm, n, size, opaque, None, space))
+            let o = new_surface(vm, n, size, opaque, None, space);
+            if vm.truthy(arg(args, 5)) {
+                let s = surface(vm, o)?;
+                let mut c = s.context.borrow_mut();
+                *c = blank(size, opaque).with_space(space).with_depth(true);
+            }
+            Ok(o)
         }),
         M::Fn("canvasResize", 3, |vm, _, args| {
             let s = surface(vm, arg(args, 0))?;
@@ -1276,6 +1293,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let s = surface(vm, arg(args, 0))?;
             let t = text(vm, args, 1)?;
             let env = core(vm).env.clone();
+            core(vm).web_fonts.install(&mut env.fonts.borrow_mut());
             let m = s.context.borrow().measure(&t, &mut env.fonts.borrow_mut());
             let l = [m.width, m.ink[0], m.ink[1], m.ink[2], m.ink[3], m.font.ascent, m.font.descent, m.shift, m.em[0], m.em[1], m.hanging, m.ideographic];
             Ok(Value::Obj(vm.new_array(l.iter().map(|&v| Value::Num(v as f64)).collect())))
@@ -1293,7 +1311,10 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let (to, half) = (space_arg(vm, args, 5)?, vm.truthy(arg(args, 6)));
             let bytes = {
                 let c = s.context.borrow();
-                spaces::export(&c.pixels(x, y, w, h), c.space, to, half)
+                match c.deep_pixels(x, y, w, h) {
+                    Some(l) => spaces::export_deep(&l, c.space, to, half),
+                    None => spaces::export(&c.pixels(x, y, w, h), c.space, to, half),
+                }
             };
             Ok(Value::Obj(vm.new_buffer(bytes)))
         }),
@@ -1305,8 +1326,14 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 *n = vm.to_int32(arg(args, i + 2))?;
             }
             let (from, half) = (space_arg(vm, args, 10)?, vm.truthy(arg(args, 11)));
-            let bytes = spaces::import(&bytes, from, s.context.borrow().space, half);
-            s.context.borrow_mut().put_pixels(&bytes, n[0], n[1], n[2], n[3], [n[4], n[5], n[6], n[7]]);
+            let mut c = s.context.borrow_mut();
+            let (space, dirty) = (c.space, [n[4], n[5], n[6], n[7]]);
+            if c.is_deep() {
+                c.put_deep(&spaces::import_deep(&bytes, from, space, half), n[0], n[1], n[2], n[3], dirty);
+            } else {
+                c.put_pixels(&spaces::import(&bytes, from, space, half), n[0], n[1], n[2], n[3], dirty);
+            }
+            drop(c);
             drawn(vm, &s);
             Ok(Value::Undefined)
         }),
@@ -1407,6 +1434,11 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             if area[2] as i64 * area[3] as i64 > MAX_AREA as i64 || (n[4] as u32).max(n[5] as u32) > 1 << 16 || n[4] as u32 as u64 * n[5] as u32 as u64 > MAX_AREA as u64 {
                 return Err(dom_error(vm, "InvalidStateError", "The ImageBitmap could not be allocated."));
             }
+            // Pixels in floating point stay so if none are to be mixed.
+            let deep = match &b.wide {
+                Some(rustium_paint::Wide::Deep(space, l)) if n[4] == 0 && n[5] == 0 => Some((*space, crop_list(l, &b, area))),
+                _ => None,
+            };
             let b = crate::fetcher::with_wide(b);
             let mut out = crop(&b, area);
             let mut wide = match &b.wide {
@@ -1443,6 +1475,10 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 }
             }
             out.wide = wide.map(|b| rustium_paint::Wide::Pixels(b.pixels.into()));
+            if let Some((space, l)) = deep {
+                let l = if flip { l.chunks(out.width as usize).rev().flatten().copied().collect() } else { l };
+                out.wide = Some(rustium_paint::Wide::Deep(space, l.into()));
+            }
             Ok(new_bitmap(vm, out, clean))
         }),
         // Decodes an image file, or gives null.
@@ -1473,7 +1509,9 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let plain = spaces::import(&bytes, from, Space::Srgb, half);
             let mut b = Bitmap::from_rgba(w, h, plain.as_flattened());
             b.exact = Some(Exact::Pixels(plain.into()));
-            if from != Space::Srgb || half {
+            if half {
+                b.wide = Some(rustium_paint::Wide::Deep(from, spaces::import_deep(&bytes, from, from, true).into()));
+            } else if from != Space::Srgb {
                 let wide = spaces::import(&bytes, from, Space::DisplayP3, half);
                 b.wide = Some(rustium_paint::Wide::Pixels(Bitmap::from_rgba(w, h, wide.as_flattened()).pixels.into()));
             }

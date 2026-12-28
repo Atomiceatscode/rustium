@@ -249,11 +249,17 @@ const canvasOf = new WeakMap(), contextOf = new WeakMap(), canvasExtras = new We
 /** What contexts were made with. */
 const settings = new WeakMap(), spaceOf = (c) => settings.get(c)?.colorSpace ?? 'srgb';
 const extras = (c) => { let e = canvasExtras.get(c); if (!e) canvasExtras.set(c, e = { imageSmoothingQuality: 'low' }); return e; };
+/** A number of pixels. Those that are none are errors. */
+const whole = (v) => {
+  v = Math.trunc(+v);
+  if (!(v >= -2147483648 && v <= 2147483647)) throw new TypeError(`Value is ${isFinite(v) ? "outside the 'long' value range" : 'not a finite number'}.`);
+  return v;
+};
 const contextMembers = {
   get canvas() { return canvasOf.get(this); },
   getContextAttributes() {
     const s = settings.get(this) ?? {};
-    return { alpha: s.alpha ?? true, colorSpace: spaceOf(this), colorType: 'unorm8', desynchronized: !!s.desynchronized, toneMapping: { mode: 'standard' }, willReadFrequently: !!s.willReadFrequently };
+    return { alpha: s.alpha ?? true, colorSpace: spaceOf(this), colorType: s.colorType ?? 'unorm8', desynchronized: !!s.desynchronized, toneMapping: { mode: s.toneMapping ?? 'standard' }, willReadFrequently: !!s.willReadFrequently };
   },
   getTransform() { return new DOMMatrix(N.canvasMatrix(this)); },
   measureText(text) {
@@ -267,14 +273,14 @@ const contextMembers = {
     need(arguments, 1, 'createImageData', 'CanvasRenderingContext2D');
     if (w instanceof ImageData) return new ImageData(w.width, w.height, { colorSpace: w.colorSpace, pixelFormat: w.pixelFormat });
     if (arguments.length < 2) throw new TypeError("Failed to execute 'createImageData' on 'CanvasRenderingContext2D': parameter 1 is not of type 'ImageData'.");
-    w = Math.abs(w | 0); h = Math.abs(h | 0);
+    w = Math.abs(whole(w)); h = Math.abs(whole(h));
     if (!w || !h) throw error('IndexSizeError', `Failed to execute 'createImageData' on 'CanvasRenderingContext2D': The source ${w ? 'height' : 'width'} is zero or not a number.`);
     const [colorSpace, half] = imageSettings(o, spaceOf(this), "Failed to execute 'createImageData' on 'CanvasRenderingContext2D'");
     return new ImageData(w, h, { colorSpace, pixelFormat: half ? 'rgba-float16' : 'rgba-unorm8' });
   },
   getImageData(x, y, w, h, o = undefined) {
     need(arguments, 4, 'getImageData', 'CanvasRenderingContext2D');
-    x |= 0; y |= 0; w |= 0; h |= 0;
+    x = whole(x); y = whole(y); w = whole(w); h = whole(h);
     if (!w || !h) throw error('IndexSizeError', `Failed to execute 'getImageData' on 'CanvasRenderingContext2D': The source ${w ? 'height' : 'width'} is 0.`);
     if (w < 0) { x += w; w = -w; }
     if (h < 0) { y += h; h = -h; }
@@ -285,10 +291,10 @@ const contextMembers = {
     need(arguments, 3, 'putImageData', 'CanvasRenderingContext2D');
     if (!(data instanceof ImageData)) throw new TypeError("Failed to execute 'putImageData' on 'CanvasRenderingContext2D': parameter 1 is not of type 'ImageData'.");
     const [b, w, h, space, half] = imageBytes(data);
-    dw ??= w; dh ??= h; dx |= 0; dy |= 0; dw |= 0; dh |= 0;
+    x = whole(x); y = whole(y); dx = whole(dx); dy = whole(dy); dw = whole(dw ?? w); dh = whole(dh ?? h);
     if (dw < 0) { dx += dw; dw = -dw; }
     if (dh < 0) { dy += dh; dh = -dh; }
-    N.canvasWrite(this, b, w, h, x | 0, y | 0, dx, dy, dw, dh, space, half);
+    N.canvasWrite(this, b, w, h, x, y, dx, dy, dw, dh, space, half);
   },
   get filter() { return N.canvasFilter(this); },
   set filter(v) { N.canvasFilter(this, `${v}`); },
@@ -315,7 +321,7 @@ class ImageBitmapRenderingContext {
     if (b !== null) { this.canvas.width = b.width; this.canvas.height = b.height; x.drawImage(b, 0, 0); b.close(); }
   }
 }
-expose('ImageBitmapRenderingContext', ImageBitmapRenderingContext);
+exposeStrict('ImageBitmapRenderingContext', ImageBitmapRenderingContext);
 function getContext(canvas, kind, options, make) {
   kind = `${kind}`;
   if (kind === 'experimental-webgl') kind = 'webgl';
@@ -346,14 +352,19 @@ function getContext(canvas, kind, options, make) {
     const flag = (k, d) => { const v = given[k]; return v === undefined ? d : !!v; };
     o.alpha = flag('alpha', true);
     o.colorSpace = optionOf(given, 'colorSpace', SPACES, 'PredefinedColorSpace', 'srgb', what, dict);
-    optionOf(given, 'colorType', ['unorm8', 'float16'], 'CanvasColorType', 'unorm8', what, dict);
+    o.colorType = optionOf(given, 'colorType', ['unorm8', 'float16'], 'CanvasColorType', 'unorm8', what, dict);
     o.desynchronized = flag('desynchronized', false);
+    const mapping = given.toneMapping;
+    if (mapping !== undefined && mapping !== null) {
+      if (typeof mapping !== 'object' && !callable(mapping)) throw new TypeError(`${what}: Failed to read the 'toneMapping' property from '${dict}': The provided value is not of type 'CanvasToneMapping'.`);
+      o.toneMapping = optionOf(mapping, 'mode', ['standard', 'extended'], 'CanvasToneMappingMode', 'standard', what, 'CanvasToneMapping');
+    }
     o.willReadFrequently = flag('willReadFrequently', false);
   } else o.alpha = given.alpha !== false;
   isGone();
   const old = there();
   if (old !== undefined) return old;
-  const c = make(!o.alpha, o.colorSpace);
+  const c = make(!o.alpha, o.colorSpace, o.colorType === 'float16');
   settings.set(c, o);
   canvasOf.set(c, canvas);
   const context = kind === '2d' ? c : new ImageBitmapRenderingContext(SECRET, c);
@@ -363,7 +374,7 @@ function getContext(canvas, kind, options, make) {
 }
 const asBlob = (canvas, type, quality) => { const r = N.canvasEncode(canvas, type === undefined ? 'image/png' : `${type}`, quality); return r && new Blob([r[1]], { type: r[0] }); };
 extend(global.HTMLCanvasElement.prototype, {
-  getContext(kind, options = null) { need(arguments, 1, 'getContext', 'HTMLCanvasElement'); return getContext(this, kind, options, (opaque, space) => typeof opaque === 'boolean' ? N.context2d(this, opaque, 0, 0, space) : this); },
+  getContext(kind, options = null) { need(arguments, 1, 'getContext', 'HTMLCanvasElement'); return getContext(this, kind, options, (opaque, space, deep) => typeof opaque === 'boolean' ? N.context2d(this, opaque, 0, 0, space, deep) : this); },
   toDataURL(type = 'image/png', quality = undefined) {
     if (!this.width || !this.height) return 'data:,';
     const r = N.canvasEncode(this, `${type}`, quality);
@@ -414,28 +425,48 @@ register('showCanvases', () => {
     }
   }
 });
+/** What the size of a canvas may be. */
+const sizeOf = (v, k) => {
+  v = Math.trunc(+v);
+  if (!(v >= 0 && v <= Number.MAX_SAFE_INTEGER)) throw new TypeError(`Failed to set the '${k}' property on 'OffscreenCanvas': Value is ${isFinite(v) ? "outside the 'unsigned long long' value range" : 'not a finite number'}.`);
+  return Math.min(v, 0xffffffff);
+};
 class OffscreenCanvas extends EventTarget {
   #w; #h; #c = null;
-  constructor(w, h) { need(arguments, 2, 'constructor', 'OffscreenCanvas'); super(); this.#w = w >>> 0; this.#h = h >>> 0; }
+  constructor(w, h) { need(arguments, 2, 'constructor', 'OffscreenCanvas'); super(); this.#w = sizeOf(w, 'width'); this.#h = sizeOf(h, 'height'); }
   #resize() { if (this.#c) N.canvasResize(this.#c, this.#w, this.#h); }
-  get width() { return this.#w; } set width(v) { this.#w = v >>> 0; this.#resize(); }
-  get height() { return this.#h; } set height(v) { this.#h = v >>> 0; this.#resize(); }
+  get width() { return this.#w; } set width(v) { this.#w = sizeOf(v, 'width'); this.#resize(); }
+  get height() { return this.#h; } set height(v) { this.#h = sizeOf(v, 'height'); this.#resize(); }
   static surface(o) { return o.#c ??= N.context2d(null, false, o.#w, o.#h); }
-  getContext(kind, options = null) { if (goneCanvases.has(this)) throw error('InvalidStateError', "Failed to execute 'getContext' on 'OffscreenCanvas': OffscreenCanvas object is detached"); return getContext(this, kind, options, (opaque, space) => opaque === null ? null : this.#c = typeof opaque === 'boolean' ? N.context2d(null, opaque, this.#w, this.#h, space) : opaque); }
-  async convertToBlob({ type = 'image/png', quality } = {}) { return asBlob(offscreen(this), type, quality); }
-  transferToImageBitmap() { const c = offscreen(this); if (this.width * this.height > 2 ** 27) throw error('InvalidStateError', "Failed to execute 'transferToImageBitmap' on 'OffscreenCanvas': The canvas is too large."); const b = N.newImageBitmap(c, 0, 0, 0, 0, 0, 0, false, false); if (!N.canvasShown(c, true)) N.canvasWipe(c); return b; }
+  getContext(kind, options = null) {
+    need(arguments, 1, 'getContext', 'OffscreenCanvas');
+    kind = `${kind}`;
+    if (!['2d', 'webgl', 'webgl2', 'bitmaprenderer', 'webgpu'].includes(kind)) throw new TypeError(`Failed to execute 'getContext' on 'OffscreenCanvas': The provided value '${kind}' is not a valid enum value of type OffscreenRenderingContextType.`);
+    if (goneCanvases.has(this)) throw error('InvalidStateError', "Failed to execute 'getContext' on 'OffscreenCanvas': OffscreenCanvas object is detached"); return getContext(this, kind, options, (opaque, space, deep) => opaque === null ? null : this.#c = typeof opaque === 'boolean' ? N.context2d(null, opaque, this.#w, this.#h, space, deep) : opaque); }
+  async convertToBlob({ type = 'image/png', quality } = {}) {
+    if (goneCanvases.has(this)) throw error('InvalidStateError', "Failed to execute 'convertToBlob' on 'OffscreenCanvas': OffscreenCanvas object is detached.");
+    if (!this.#w || !this.#h) throw error('IndexSizeError', "Failed to execute 'convertToBlob' on 'OffscreenCanvas': The size of the OffscreenCanvas is zero.");
+    return asBlob(offscreen(this), type, quality); }
+  transferToImageBitmap() {
+    if (goneCanvases.has(this)) throw error('InvalidStateError', "Failed to execute 'transferToImageBitmap' on 'OffscreenCanvas': Cannot transfer an ImageBitmap from a detached OffscreenCanvas");
+    if (!contextOf.has(this)) throw error('InvalidStateError', "Failed to execute 'transferToImageBitmap' on 'OffscreenCanvas': Cannot transfer an ImageBitmap from an OffscreenCanvas with no context");
+    const c = offscreen(this); if (this.width * this.height > 2 ** 27) throw error('InvalidStateError', "Failed to execute 'transferToImageBitmap' on 'OffscreenCanvas': The canvas is too large."); const b = N.newImageBitmap(c, 0, 0, 0, 0, 0, 0, false, false); if (!N.canvasShown(c, true)) N.canvasWipe(c); return b; }
 }
 const offscreen = OffscreenCanvas.surface;
 delete OffscreenCanvas.surface;
 N.handlers(OffscreenCanvas.prototype, ['contextlost', 'contextrestored']);
-expose('OffscreenCanvas', OffscreenCanvas);
+exposeStrict('OffscreenCanvas', OffscreenCanvas);
 /** Set by `codecs.js`: what can be asked about a `VideoFrame`. */
 const frames = {};
 {
+  for (const c of ['CanvasRenderingContext2D', 'OffscreenCanvasRenderingContext2D']) {
+    const p = global[c].prototype, f = p.reset;
+    extend(p, { reset() { Reflect.apply(f, this, []); canvasExtras.delete(this); } });
+  }
   // Offscreen canvases can be drawn like others.
   for (const c of ['CanvasRenderingContext2D', 'OffscreenCanvasRenderingContext2D']) for (const n of ['drawImage', 'createPattern']) {
     const p = global[c].prototype, f = p[n];
-    const o = { [n](image, ...a) { return Reflect.apply(f, this, [image instanceof OffscreenCanvas ? offscreen(image) : frames.is?.(image) ? frames.bitmap(image, this.canvas) : image, ...a]); } };
+    const o = { [n](image, ...a) { if (goneCanvases.has(image)) throw error('InvalidStateError', `Failed to execute '${n}' on '${c}': The image source is detached.`); return Reflect.apply(f, this, [image instanceof OffscreenCanvas ? offscreen(image) : frames.is?.(image) ? frames.bitmap(image, this.canvas) : image, ...a]); } };
     Object.defineProperty(o[n], 'length', { value: f.length, configurable: true });
     Object.defineProperty(p, n, { value: o[n], writable: true, enumerable: true, configurable: true });
   }

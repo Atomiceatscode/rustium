@@ -1,9 +1,9 @@
 //! The drawing state and operations of a 2D canvas context (HTML Standard
 //! §4.12.5), without anything that belongs to scripts.
 
-use crate::bitmap::{Bitmap, GradientPaint, GradientShape, ImagePaint};
+use crate::bitmap::{Bitmap, DeepImage, GradientPaint, GradientShape, ImagePaint};
 use crate::blend::{composite, Operator};
-use crate::canvas::{premultiply, Bounds, Canvas, Clip, Matrix, Paint, Path, PathBuilder, Pixel, Rect};
+use crate::canvas::{deepened, flattened, premultiply, Bounds, Canvas, Clip, Deep, Matrix, Paint, Path, PathBuilder, Pixel, Rect};
 use crate::svg::{arc_density, Line, Outline, Stroke};
 use rustium_css::gradient::Space;
 use rustium_css::effects::Filter;
@@ -90,6 +90,19 @@ impl Paint for Faded<'_> {
     fn row(&self, x: i32, y: i32, out: &mut [Pixel]) {
         self.0.row(x, y, out);
         out.iter_mut().for_each(|p| *p = p.map(|v| (v as f32 * self.1 + 0.5) as u8));
+    }
+    fn deep(&self, x: f32, y: f32) -> Deep {
+        self.0.deep(x, y).map(|v| v * self.1)
+    }
+}
+/// One premultiplied colour in floating point.
+struct Tone(Deep);
+impl Paint for Tone {
+    fn at(&self, _: f32, _: f32) -> Pixel {
+        flattened(self.0)
+    }
+    fn deep(&self, _: f32, _: f32) -> Deep {
+        self.0
     }
 }
 
@@ -285,6 +298,8 @@ pub struct Context2d {
     pub opaque: bool,
     /// The colours that the pixels are in.
     pub space: Space,
+    /// The pixels are kept in floating point.
+    deep: bool,
 }
 
 fn clip_of(w: i32, h: i32) -> Clip {
@@ -313,25 +328,39 @@ impl Context2d {
             baseline: Baseline::Alphabetic,
             filters: Rc::default(),
         };
-        let mut c = Context2d { canvas, state, stack: Vec::new(), path: Path2d::default(), clean: true, opaque, space: Space::Srgb };
+        let mut c = Context2d { canvas, state, stack: Vec::new(), path: Path2d::default(), clean: true, opaque, space: Space::Srgb, deep: false };
         c.erase();
         c
     }
     fn erase(&mut self) {
         self.canvas.pixels.fill(if self.opaque { [0, 0, 0, 255] } else { [0; 4] });
     }
-    /// Starts over with another size, or the same one.
+    pub fn is_deep(&self) -> bool {
+        self.deep
+    }
+    /// Keeps the pixels in floating point from now on.
+    pub fn with_depth(mut self, deep: bool) -> Context2d {
+        self.deep = deep;
+        if deep {
+            self.canvas.deepen();
+        }
+        self
+    }
     pub fn with_space(mut self, space: Space) -> Context2d {
         self.space = space;
         self
     }
+    /// Starts over with another size, or the same one.
     pub fn reset(&mut self, w: u32, h: u32, text: Rc<TextStyle>) {
-        *self = Context2d { space: self.space, ..Context2d::new(w, h, text, self.opaque) };
+        *self = Context2d::new(w, h, text, self.opaque).with_space(self.space).with_depth(self.deep);
     }
     /// Empties the picture and leaves everything else as it is.
     pub fn wipe(&mut self) {
         let blank = [0, 0, 0, if self.opaque { 255 } else { 0 }];
         self.canvas.pixels.iter_mut().for_each(|p| *p = blank);
+        if self.deep {
+            self.canvas.deepen();
+        }
     }
     pub fn save(&mut self) {
         // Pages that never restore should not run out of memory.
@@ -347,15 +376,40 @@ impl Context2d {
     fn tone(&self, c: Color) -> Color {
         if self.space == Space::Srgb { c } else { crate::spaces::color_in(c, self.space) }
     }
+    /// The same with all that is known of it, and without its alpha in it.
+    fn deep_tone(&self, c: Color) -> Deep {
+        let w = rustium_css::color::Wide::from(c).convert(self.space);
+        let or_zero = |v: f64| if v.is_nan() { 0.0 } else { v as f32 };
+        [or_zero(w.v[0]), or_zero(w.v[1]), or_zero(w.v[2]), or_zero(w.a).clamp(0.0, 1.0)]
+    }
+    fn paint_of(&self, c: Color) -> Box<dyn Paint> {
+        if !self.deep {
+            return Box::new(premultiply(self.tone(c)));
+        }
+        let [r, g, b, a] = self.deep_tone(c);
+        Box::new(Tone([r * a, g * a, b * a, a]))
+    }
+    /// A picture whose first form was `whole`.
+    fn paint_image(&self, image: ImagePaint, whole: &Rc<Bitmap>) -> Box<dyn Paint> {
+        if !self.deep {
+            return Box::new(image);
+        }
+        // Copies of another size are in the space of the canvas already.
+        let same = (image.bitmap.width, image.bitmap.height) == (whole.width, whole.height) && whole.vector.is_none();
+        let pixels = if same { crate::spaces::deep_in(whole, self.space) } else { image.bitmap.pixels.iter().map(|p| deepened(*p)).collect::<Vec<_>>().into() };
+        Box::new(DeepImage { image, pixels })
+    }
     fn paint_for(&self, fill: &Fill, m: &Matrix) -> Option<Box<dyn Paint>> {
         Some(match fill {
-            Fill::Color(c) => Box::new(premultiply(self.tone(*c))),
+            Fill::Color(c) => self.paint_of(*c),
             Fill::Gradient(g) => {
+                // Colours in floating point are only converted at the end.
+                let raw = self.deep && self.space == Space::Srgb;
                 let mut stops: Vec<ColorStop> =
-                    g.stops.borrow().iter().map(|s| ColorStop { color: self.tone(s.1), at: Some((0.0, s.0)) }).collect();
+                    g.stops.borrow().iter().map(|s| ColorStop { color: if self.deep { s.1 } else { self.tone(s.1) }, at: Some((0.0, s.0)) }).collect();
                 stops.sort_by(|a, b| a.at.map(|x| x.1).unwrap_or(0.0).total_cmp(&b.at.map(|x| x.1).unwrap_or(0.0)));
                 // The newer colours are mixed evenly for the eye.
-                if stops.iter().any(|s| s.color.exact.is_some()) {
+                if (raw || !self.deep) && stops.iter().any(|s| s.color.exact.is_some()) {
                     let mut all = Vec::new();
                     for s in stops {
                         let last: Option<&ColorStop> = all.last();
@@ -363,7 +417,7 @@ impl Context2d {
                             const PARTS: usize = 32;
                             all.extend((1..PARTS).map(|i| {
                                 let t = i as f32 / PARTS as f32;
-                                let ok = |c| Color { exact: None, ..c };
+                                let ok = |c| if raw { c } else { Color { exact: None, ..c } };
                                 let color = ok(rustium_css::color::between_modern(l, s.color, t));
                                 ColorStop { color, at: Some((0.0, a + (b - a) * t)) }
                             }));
@@ -394,7 +448,12 @@ impl Context2d {
                         (GradientShape::Conic, Matrix::translate(x, y).then(Matrix::rotate(angle)))
                     }
                 };
-                Box::new(GradientPaint::straight(shape, m.then(local).invert()?, &stops, false))
+                let inverse = m.then(local).invert()?;
+                if self.deep {
+                    let ramp = stops.iter().map(|s| (s.at.map_or(0.0, |a| a.1), self.deep_tone(s.color))).collect();
+                    return Some(Box::new(GradientPaint::from_straight_ramp(shape, inverse, ramp)));
+                }
+                Box::new(GradientPaint::straight(shape, inverse, &stops, false))
             }
             Fill::Pattern(p) => {
                 let b = &p.bitmap;
@@ -403,7 +462,7 @@ impl Context2d {
                 }
                 let tile = p.transform.get().then(Matrix::scale(b.width as f32, b.height as f32));
                 let inverse = m.then(tile).invert()?;
-                Box::new(ImagePaint { bitmap: crate::spaces::picture_in(b, self.space), inverse, repeat: p.repeat, smooth: self.state.smooth })
+                self.paint_image(ImagePaint { bitmap: crate::spaces::picture_in(b, self.space), inverse, repeat: p.repeat, smooth: self.state.smooth }, b)
             }
         })
     }
@@ -414,9 +473,9 @@ impl Context2d {
         let faded = Faded(paint, s.alpha);
         let solid = paint.solid().map(|p| p.map(|v| (v as f32 * s.alpha + 0.5) as u8));
         let paint: &dyn Paint = match &solid {
-            Some(p) => p,
-            None if s.alpha < 1.0 => &faded,
-            None => paint,
+            Some(p) if !self.deep => p,
+            _ if s.alpha < 1.0 => &faded,
+            _ => paint,
         };
         let has_shadow = s.shadow_color.a > 0 && (s.shadow_blur > 0.0 || s.shadow_offset != (0.0, 0.0));
         let filters = &s.filters.1;
@@ -428,13 +487,25 @@ impl Context2d {
         let reach = if has_shadow { (s.shadow_blur * 1.5 + s.shadow_offset.0.abs().max(s.shadow_offset.1.abs())).min(4096.0) as i32 + 2 } else { 0 } + crate::effects::reach(filters, 1.0, &Rect::new(0.0, 0.0, 0.0, 0.0));
         let around = Bounds { x0: all.x0 - reach, y0: all.y0 - reach, x1: all.x1 + reach, y1: all.y1 + reach };
         let mut layer = Canvas::layer(&around);
+        if self.deep {
+            layer.deepen();
+        }
         step(&mut layer, paint, &Clip::new(around));
-        crate::effects::filter(&mut layer, filters, 1.0, Color::BLACK);
+        if !filters.is_empty() {
+            crate::effects::filter(&mut layer, filters, 1.0, Color::BLACK);
+            // Filters know of eight bits only.
+            if self.deep {
+                layer.deepen();
+            }
+        }
         if has_shadow {
             let mask = layer.alpha_mask().blurred(s.shadow_blur / 2.0);
             let mut shade = Canvas::layer(&all);
             let (dx, dy) = (s.shadow_offset.0.round() as i32, s.shadow_offset.1.round() as i32);
-            shade.fill_mask(&mask, dx, dy, &premultiply(self.tone(s.shadow_color)), &Clip::new(all));
+            if self.deep {
+                shade.deepen();
+            }
+            shade.fill_mask(&mask, dx, dy, &*self.paint_of(s.shadow_color), &Clip::new(all));
             composite(&mut self.canvas, &shade, s.operator, &s.clip);
         }
         composite(&mut self.canvas, &layer, s.operator, &s.clip);
@@ -515,6 +586,10 @@ impl Context2d {
         if w == 0.0 || h == 0.0 {
             p.move_to(&Matrix::IDENTITY, x, y);
             p.line_to(&Matrix::IDENTITY, x + w, y + h);
+            // There and back again: it has corners, but no ends.
+            if w != h {
+                p.close();
+            }
         } else {
             p.rect(&Matrix::IDENTITY, x, y, w, h);
         }
@@ -528,11 +603,16 @@ impl Context2d {
         if self.opaque {
             self.canvas.pixels.iter_mut().for_each(|p| p[3] = 255);
             self.canvas.touch();
+            for i in 0..if self.deep { self.canvas.pixels.len() } else { 0 } {
+                let p = self.canvas.deep().map_or([0.0; 4], |d| d[i]);
+                self.canvas.put_deep(i, [p[0], p[1], p[2], 1.0]);
+            }
         }
     }
 
     /// Draws part of an image (`from`, in its pixels) into a rectangle.
     pub fn draw_image(&mut self, b: &Rc<Bitmap>, from: [f32; 4], to: [f32; 4]) {
+        let whole_image = b;
         let b = &crate::spaces::picture_in(b, self.space);
         let (src, dst) = (ordered(from[0], from[1], from[2], from[3]), ordered(to[0], to[1], to[2], to[3]));
         let (bw, bh) = (b.width as f32, b.height as f32);
@@ -557,10 +637,32 @@ impl Context2d {
         let bitmap = if b.vector.is_some() { crate::spaces::picture_in(&bitmap, self.space) } else { bitmap };
         let to_device = m.then(Matrix::translate(whole.x0, whole.y0)).then(Matrix::scale(whole.w(), whole.h()));
         let Some(inverse) = to_device.invert() else { return };
-        let paint = ImagePaint { bitmap, inverse, repeat: (false, false), smooth: self.state.smooth };
-        self.draw(&paint, &|c, p, clip| c.fill_rect(&area, &m, p, clip));
+        let paint = self.paint_image(ImagePaint { bitmap, inverse, repeat: (false, false), smooth: self.state.smooth }, whole_image);
+        self.draw(&*paint, &|c, p, clip| c.fill_rect(&area, &m, p, clip));
     }
 
+    /// The pixels of an area in floating point, if there are such.
+    pub fn deep_pixels(&self, x: i32, y: i32, w: u32, h: u32) -> Option<Vec<Deep>> {
+        let deep = self.canvas.deep()?;
+        let mut out = vec![[0.0; 4]; w as usize * h as usize];
+        for (i, o) in out.iter_mut().enumerate() {
+            let (px, py) = (x.saturating_add((i as u32 % w) as i32), y.saturating_add((i as u32 / w) as i32));
+            if px >= 0 && py >= 0 && px < self.canvas.width && py < self.canvas.height {
+                *o = deep[(py * self.canvas.width + px) as usize];
+            }
+        }
+        Some(out)
+    }
+    /// `put_pixels` with premultiplied ones in floating point.
+    pub fn put_deep(&mut self, data: &[Deep], w: i32, h: i32, x: i32, y: i32, dirty: [i32; 4]) {
+        let [dx, dy, dw, dh] = dirty;
+        for iy in dy.max(0).max(-y)..dy.saturating_add(dh).min(h).min(self.canvas.height - y) {
+            for ix in dx.max(0).max(-x)..dx.saturating_add(dw).min(w).min(self.canvas.width - x) {
+                let Some(&[r, g, b, a]) = data.get((iy * w + ix) as usize) else { return };
+                self.canvas.put_deep(((y + iy) * self.canvas.width + x + ix) as usize, [r, g, b, if self.opaque { 1.0 } else { a }]);
+            }
+        }
+    }
     /// The pixels of an area, which may reach outside.
     pub fn pixels(&self, x: i32, y: i32, w: u32, h: u32) -> Vec<Pixel> {
         let mut out = vec![[0; 4]; w as usize * h as usize];
@@ -589,6 +691,9 @@ impl Context2d {
     }
     pub fn bitmap(&self) -> Bitmap {
         let (w, h) = (self.canvas.width as u32, self.canvas.height as u32);
+        if let Some(d) = self.canvas.deep() {
+            return crate::spaces::deep_picture(w, h, d.to_vec(), self.space);
+        }
         crate::spaces::picture_from(w, h, self.canvas.pixels.clone(), self.space)
     }
 
@@ -702,6 +807,26 @@ mod tests {
         c.clear_rect(0.0, 0.0, 6.0, 20.0);
         assert_eq!((at(&c, 5, 5), at(&c, 6, 5)), ([0; 4], [255, 0, 0, 255]));
         assert_eq!(c.pixels(6, 5, 1, 1).len(), 1);
+    }
+
+    #[test]
+    fn colours_in_floating_point() {
+        let mut c = Context2d::new(20, 20, Rc::new(TextStyle::default()), false).with_depth(true);
+        let near = |c: &Context2d, x: i32, want: Deep| {
+            let p = c.deep_pixels(x, 5, 1, 1).unwrap()[0];
+            assert!(p.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-4), "{p:?} {want:?}");
+        };
+        c.put_deep(&[[2.0, -0.5, 0.3, 1.0]], 1, 1, 5, 5, [0, 0, 1, 1]);
+        near(&c, 5, [2.0, -0.5, 0.3, 1.0]);
+        let whole = Rc::new(c.bitmap());
+        assert_eq!(whole.pixels[5 * 20 + 5], [255, 0, 77, 255]);
+        c.draw_image(&whole, [0.0, 0.0, 20.0, 20.0], [5.0, 0.0, 20.0, 20.0]);
+        near(&c, 10, [2.0, -0.5, 0.3, 1.0]);
+        c.state.alpha = 0.3;
+        c.fill_rect(10.0, 0.0, 1.0, 20.0);
+        near(&c, 10, [1.4, -0.35, 0.21, 1.0]);
+        c.clear_rect(0.0, 0.0, 20.0, 20.0);
+        near(&c, 10, [0.0; 4]);
     }
 
     #[test]

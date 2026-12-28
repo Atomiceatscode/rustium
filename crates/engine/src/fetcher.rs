@@ -403,6 +403,10 @@ pub(crate) fn unconverted(bytes: &[u8]) -> Option<Vec<[u8; 4]>> {
 }
 /// The picture with its wide colours at hand, if it has any.
 pub(crate) fn with_wide(b: Rc<Bitmap>) -> Rc<Bitmap> {
+    if let Some(rustium_paint::Wide::Deep(space, l)) = &b.wide {
+        let l = rustium_paint::spaces::flat_in(l, *space, Space::DisplayP3);
+        return Rc::new(Bitmap { wide: Some(rustium_paint::Wide::Pixels(Arc::new(l))), ..(*b).clone() });
+    }
     let Some(rustium_paint::Wide::File(f)) = &b.wide else { return b };
     let found = decode_rgba(f, Space::DisplayP3).or_else(|| decode_rgba(&mend_png(f)?, Space::DisplayP3));
     let found = found.map(|x| x.0).filter(|p| (p.width(), p.height()) == (b.width, b.height));

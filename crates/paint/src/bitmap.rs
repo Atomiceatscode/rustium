@@ -1,7 +1,8 @@
 //! Bitmaps, resampling, and the image and gradient paints.
 
 use crate::record::Ink;
-use crate::canvas::{premultiply, Matrix, Paint, Pixel};
+use crate::canvas::{premultiply, Deep, Matrix, Paint, Pixel};
+use rustium_css::gradient::Space;
 use rustium_css::style::ColorStop;
 use rustium_css::Color;
 use std::cell::RefCell;
@@ -37,6 +38,8 @@ pub enum Wide {
     /// In the file that it came from.
     File(Arc<Vec<u8>>),
     Pixels(Arc<Vec<Pixel>>),
+    /// In floating point, and in a space of their own.
+    Deep(Space, Arc<Vec<Deep>>),
 }
 impl std::fmt::Debug for Wide {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -268,6 +271,39 @@ impl ImagePaint {
     }
 }
 
+/// A picture whose pixels are known in floating point.
+pub struct DeepImage {
+    pub image: ImagePaint,
+    pub pixels: Arc<Vec<Deep>>,
+}
+impl Paint for DeepImage {
+    fn at(&self, x: f32, y: f32) -> Pixel {
+        self.image.at(x, y)
+    }
+    fn deep(&self, x: f32, y: f32) -> Deep {
+        let (i, b) = (&self.image, &self.image.bitmap);
+        let (u, v) = i.inverse.apply(x, y);
+        const EPS: f32 = 1e-4;
+        let inside = |v: f32, repeat: bool| repeat || (-EPS..1.0 + EPS).contains(&v);
+        if !inside(u, i.repeat.0) || !inside(v, i.repeat.1) {
+            return [0.0; 4];
+        }
+        let (w, h) = (b.width as i32, b.height as i32);
+        let fit = |v: i32, n: i32, repeat: bool| if repeat { v.rem_euclid(n) } else { v.clamp(0, n - 1) };
+        let texel = |x: i32, y: i32| self.pixels[(fit(y, h, i.repeat.1) * w + fit(x, w, i.repeat.0)) as usize];
+        let shift = if i.smooth { 0.5 } else { 0.0 };
+        let (tx, ty) = (u * w as f32 - shift, v * h as f32 - shift);
+        let (x0, y0) = (tx.floor(), ty.floor());
+        let (fx, fy) = (tx - x0, ty - y0);
+        let (x0, y0) = (x0 as i32, y0 as i32);
+        if !i.smooth {
+            return texel(x0, y0);
+        }
+        let (a, b, c, d) = (texel(x0, y0), texel(x0 + 1, y0), texel(x0, y0 + 1), texel(x0 + 1, y0 + 1));
+        std::array::from_fn(|k| (a[k] * (1.0 - fx) + b[k] * fx) * (1.0 - fy) + (c[k] * (1.0 - fx) + d[k] * fx) * fy)
+    }
+}
+
 impl Paint for ImagePaint {
     fn keep(&self) -> Option<Ink> {
         Some(Ink::Image(self.clone()))
@@ -405,6 +441,11 @@ impl GradientPaint {
         GradientPaint { straight: true, ..GradientPaint::from_ramp(shape, inverse, ramp.collect(), repeating) }
     }
 
+    /// The same from colours in floating point, from 0 to 1.
+    pub fn from_straight_ramp(shape: GradientShape, inverse: Matrix, ramp: Vec<(f32, Deep)>) -> Self {
+        GradientPaint { straight: true, ..GradientPaint::from_ramp(shape, inverse, ramp, false) }
+    }
+
     /// Mixes the colours by their light.
     pub fn in_linear_light(mut self) -> Self {
         let to = |v: f32| {
@@ -513,11 +554,9 @@ impl GradientPaint {
     }
 }
 
-impl Paint for GradientPaint {
-    fn keep(&self) -> Option<Ink> {
-        Some(Ink::Gradient(Box::new(self.clone())))
-    }
-    fn at(&self, x: f32, y: f32) -> Pixel {
+impl GradientPaint {
+    /// The premultiplied colour at a point, from 0 to 255.
+    fn value(&self, x: f32, y: f32) -> [f32; 4] {
         let (u, v) = self.inverse.apply(x, y);
         let t = match self.shape {
             GradientShape::Linear => u,
@@ -525,7 +564,7 @@ impl Paint for GradientPaint {
             GradientShape::Conic => (v.atan2(u) / std::f32::consts::TAU).rem_euclid(1.0),
             GradientShape::Circles(c) => match on_circles(&c, u, v) {
                 Some(t) => t,
-                None => return [0; 4],
+                None => return [0.0; 4],
             },
         };
         let (a, b) = self.range;
@@ -562,9 +601,21 @@ impl Paint for GradientPaint {
                 255.0 * if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
             };
             let c = if self.linear { [from(c[0]), from(c[1]), from(c[2]), c[3]] } else { c };
-            return [c[0] * a, c[1] * a, c[2] * a, c[3]].map(|v| (v + 0.5) as u8);
+            return [c[0] * a, c[1] * a, c[2] * a, c[3]];
         }
-        c.map(|v| (v + 0.5) as u8)
+        c
+    }
+}
+
+impl Paint for GradientPaint {
+    fn keep(&self) -> Option<Ink> {
+        Some(Ink::Gradient(Box::new(self.clone())))
+    }
+    fn at(&self, x: f32, y: f32) -> Pixel {
+        self.value(x, y).map(|v| (v + 0.5) as u8)
+    }
+    fn deep(&self, x: f32, y: f32) -> Deep {
+        self.value(x, y).map(|v| v / 255.0)
     }
     fn row(&self, x: i32, y: i32, out: &mut [Pixel]) {
         let m = self.inverse.0;

@@ -258,7 +258,7 @@ impl Frames {
     /// What a realm has of windows from other origins. Its functions are in
     /// there, so nothing else may hold on to it.
     pub fn trace_foreign(&self, realm: u32, out: &mut Vec<Value>) {
-        let seen = |k: &(u32, u32)| k.0 == realm && self.contexts[(k.1 & !PLACE) as usize].open;
+        let seen = |k: &(u32, u32)| k.0 == realm && self.contexts[(k.1 & !(PLACE | VIEW)) as usize].open;
         out.extend(self.foreign.iter().filter(|(k, _)| seen(k)).map(|(_, &o)| Value::Obj(o)));
     }
     /// Whether a document is that of a realm in use.
@@ -325,7 +325,7 @@ pub(crate) fn within<R>(vm: &mut Vm, realm: u32, f: impl FnOnce(&mut Vm) -> R) -
 pub(super) fn probes(vm: &Vm, realm: u32, out: &mut Vec<ObjId>) {
     let f = &core_ref(vm).frames;
     out.extend(f.contexts.iter().filter(|c| c.realm == realm).filter_map(|c| c.proxy));
-    out.extend(f.foreign.iter().filter(|(k, _)| f.contexts[(k.1 & !PLACE) as usize].realm == realm).map(|(_, &o)| o));
+    out.extend(f.foreign.iter().filter(|(k, _)| f.contexts[(k.1 & !(PLACE | VIEW)) as usize].realm == realm).map(|(_, &o)| o));
 }
 /// Forgets the windows that were collected.
 pub(super) fn swept(vm: &mut Vm, gone: &[u32]) {
@@ -2721,6 +2721,8 @@ pub(crate) fn focused(vm: &mut Vm) -> u32 {
 const FOREIGN: u64 = 1 << 40;
 /// Marks the numbers of contexts that stand for their `Location`.
 const PLACE: u32 = 1 << 31;
+/// Marks what a document has seen of them.
+const VIEW: u32 = 1 << 30;
 /// Marks the objects that have the named elements of a realm's window.
 pub(super) const NAMES: u64 = 1 << 41;
 
@@ -2760,10 +2762,27 @@ pub(super) fn window_for(vm: &mut Vm, ctx: u32) -> Value {
 fn place_of(vm: &mut Vm, ctx: u32) -> Value {
     stand_in(vm, ctx | PLACE)
 }
-/// Has what a document may see of a window or location of another origin.
+/// What the current document has been shown of a window or location of another
+/// origin. Each has functions of its own for them.
+fn view(vm: &mut Vm, id: u32) -> ObjId {
+    let key = (vm.realm, id | VIEW);
+    if let Some(&o) = frames(vm).foreign.get(&key) {
+        return o;
+    }
+    let o = vm.new_with(None, Kind::Host(HostObject { class: c::WINDOW, id: FOREIGN | id as u64, data: None }));
+    frames(vm).foreign.insert(key, o);
+    o
+}
+/// Stands for a window or location of another origin.
 fn stand_in(vm: &mut Vm, id: u32) -> Value {
     let key = (vm.realm, id);
     if let Some(&o) = frames(vm).foreign.get(&key) {
+        return Value::Obj(o);
+    }
+    // Documents of one origin can compare what they have, so it is the same for all of them.
+    let others: Vec<(u32, ObjId)> = frames(vm).foreign.iter().filter(|(k, _)| k.1 == id).map(|(k, &o)| (k.0, o)).collect();
+    if let Some(&(_, o)) = others.iter().find(|&&(realm, _)| is_same_origin(vm, realm)) {
+        frames(vm).foreign.insert(key, o);
         return Value::Obj(o);
     }
     let o = vm.new_with(None, Kind::Host(HostObject { class: c::WINDOW, id: FOREIGN | id as u64, data: None }));
@@ -3108,16 +3127,12 @@ pub(super) fn get_own(vm: &mut Vm, o: ObjId, key: PropKey) -> Res<Option<Prop>> 
         }
         return Ok(None);
     }
-    let mut o = o;
-    if let ((ctx, false), false) = (context_of(vm, o), is_place(vm, o)) {
-        let Value::Obj(s) = stand_in(vm, ctx) else { return Ok(None) };
-        o = s;
-    }
+    let ((ctx, _), place) = (context_of(vm, o), is_place(vm, o));
+    let o = view(vm, if place { ctx | PLACE } else { ctx });
     // What was made for the page stays the same.
     if let Some(p) = vm.slot(o, key) {
         return Ok(Some(p));
     }
-    let (ctx, place) = (context_of(vm, o).0, is_place(vm, o));
     let fixed = |value: Value| Ok(Some(Prop { value, attrs: C }));
     let name = match key {
         PropKey::Index(i) => {

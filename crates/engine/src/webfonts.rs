@@ -50,7 +50,9 @@ impl PageFonts {
         let active = rustium_css::cascade::by_layer(sheets, viewport, |s| &s.fonts, |f| &f.layer)
             .into_iter()
             .filter(|f| f.media.iter().all(|m| media::matches(m, viewport)));
-        self.rules = active.map(|f| Rule { face: f.clone(), needed: false }).collect();
+        // Those that a script has given its file stay in use.
+        let given = |f: &FontFace| f.text.contains("-rustium-face") && self.rules.iter().any(|r| r.needed && r.face.text == f.text);
+        self.rules = active.map(|f| Rule { face: f.clone(), needed: given(f) }).collect();
         let holds = |m: &[Rc<[rustium_css::tokenizer::Token]>]| m.iter().all(|m| media::matches(m, viewport));
         let palettes = rustium_css::cascade::by_layer(sheets, viewport, |s| &s.palettes, |p| &p.layer);
         let features = rustium_css::cascade::by_layer(sheets, viewport, |s| &s.features, |f| &f.layer);
@@ -146,6 +148,15 @@ impl PageFonts {
             self.stale = true;
         }
     }
+    /// Has the file of a face, which a script has loaded.
+    pub fn give(&mut self, i: usize, source: usize, data: Vec<u8>) {
+        let Some(FontSource::Url(u) | FontSource::Checked(u, _)) = self.rules.get(i).and_then(|r| r.face.sources.get(source)) else { return };
+        let u = u.clone();
+        if !matches!(self.files.get(&*u), Some(State::Loaded(_))) {
+            self.receive(&u, Some(data));
+        }
+        self.want(i);
+    }
     /// The faces that would draw some text: of every family the closest ones.
     pub fn matching(&self, families: &str, wish: &Wish, text: &str) -> Vec<usize> {
         let mut out = Vec::new();
@@ -212,8 +223,10 @@ impl PageFonts {
         if self.stale {
             self.stale = false;
             let mut active = Vec::new();
-            for Rule { face, .. } in self.rules.iter().filter(|r| r.needed) {
+            for Rule { face, needed } in &self.rules {
                 let source = match self.choose(face, fonts) {
+                    // Files that are there anyway can as well be used.
+                    Choice::Local(_) if !needed => continue,
                     Choice::Local(name) => WebFontSource::Local(name.clone()),
                     Choice::File(url, data) => WebFontSource::Data(url.clone(), data.clone()),
                     _ => continue,

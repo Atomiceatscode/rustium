@@ -237,7 +237,7 @@ let portNumber, givePort;
 class MessagePort extends EventTarget {
   #id;
   static { portNumber = (p) => p.#id; givePort = (p) => { const id = p.#id; mail.delete(id); p.#id = 0; N.portGive(id); return id; }; }
-  constructor(key, id) {
+  constructor(key = 0, id = 0) {
     secret(key); super();
     this.#id = id;
     mail.set(id, (list) => {
@@ -1458,18 +1458,20 @@ class FontFace {
     }
     const data = source instanceof ArrayBuffer || ArrayBuffer.isView(source);
     s.source = data ? `url(data:font/ttf;base64,${N.base64(viewBytes(source))})` : `${source}`;
+    if (data && N.isFont(viewBytes(source))) s.file = [0, viewBytes(source).slice()];
     newFace(this, s);
     if (bad) { for (const k in s.d) s.d[k] = ''; setFace(this, 3, bad); return; }
-    if (data) setFace(this, N.isFont(viewBytes(source)) ? 2 : 3, error('SyntaxError', "Failed to construct 'FontFace': The font data could not be read."));
+    if (data) setFace(this, s.file ? 2 : 3, error('SyntaxError', "Failed to construct 'FontFace': The font data could not be read."));
     else if (!N.fontSources(s.source).length) setFace(this, 3, error('SyntaxError', `Failed to construct 'FontFace': The source provided ('${source}') could not be parsed as a value list.`));
   }
   get status() { return STATUS_OF[faceStates.get(this).status]; }
-  get loaded() { return loadedOf(faceStates.get(this)); }
+  get loaded() { const s = faceStates.get(this); return s ? loadedOf(s) : Promise.reject(new TypeError('Illegal invocation')); }
   get family() { return faceStates.get(this).d.family; }
   set family(v) { faceStates.get(this).d.family = `${v}`; if (faces.has(this)) applyFaces(); }
   get width() { return faceStates.get(this).d.stretch; } set width(v) { this.stretch = v; }
   load() {
     const s = faceStates.get(this);
+    if (!s) return Promise.reject(new TypeError('Illegal invocation'));
     if (s.status !== 0) return loadedOf(s);
     readFaces();
     if (s.status !== 0) return loadedOf(s);
@@ -1494,10 +1496,21 @@ async function fetchFace(f, s) {
     try {
       const r = await fetch(l[i + 1], { integrity: l[i + 2] });
       if (!r.ok) continue;
-      if (N.isFont(await r.arrayBuffer())) return setFace(f, 2);
+      const file = await r.arrayBuffer();
+      if (!N.isFont(file)) continue;
+      s.file = [i / 3, file];
+      if (faces.has(f)) handFaces();
+      return setFace(f, 2);
     } catch {}
   }
   setFace(f, 3);
+}
+/** Lets the page have the files of the faces that scripts have loaded, so that they can be used at once. */
+function handFaces() {
+  const l = [...faces].map((f) => faceStates.get(f)).filter((s) => s.file);
+  if (!l.length) return;
+  readFaces();
+  for (const s of l) if (s.index >= 0) N.giveFace(s.index, s.file[0], s.file[1]);
 }
 function setFace(f, status, reason) {
   const s = faceStates.get(f);
@@ -1512,6 +1525,7 @@ function applyFaces() {
   faceSheet ??= N.newSheet('');
   N.setSheetText(faceSheet, [...faces].map((f) => faceStates.get(f)).map(faceText).join('\n'));
   applyFonts();
+  handFaces();
 }
 /** Brings what is known up to date with the page. Returns the faces of its rules, in order. */
 function readFaces() {
@@ -1539,7 +1553,7 @@ const ruleFacesNow = () => readFaces().filter((f) => faceStates.get(f).id === 0)
 
 class FontFaceSetLoadEvent extends Event {
   #faces;
-  constructor(type, d) { need(arguments, 1, 'constructor', 'FontFaceSetLoadEvent'); super(type, d); this.#faces = Object.freeze(d?.fontfaces === undefined ? [] : sequence(d.fontfaces)); }
+  constructor(type, d = undefined) { need(arguments, 1, 'constructor', 'FontFaceSetLoadEvent'); super(type, d); this.#faces = Object.freeze(d?.fontfaces === undefined ? [] : sequence(d.fontfaces)); }
   get fontfaces() { return this.#faces; }
 }
 expose('FontFaceSetLoadEvent', FontFaceSetLoadEvent);
@@ -1592,7 +1606,7 @@ class FontFaceSet extends EventTarget {
   addEventListener(...a) { super.addEventListener(...a); this.#watch(); }
   get size() { return this.#all().length; }
   get status() { this.#watch(); return this.#loading.size ? 'loading' : 'loaded'; }
-  get ready() { this.#watch(); return this.#ready.promise; }
+  get ready() { if (!(#watched in this)) return Promise.reject(new TypeError('Illegal invocation')); this.#watch(); return this.#ready.promise; }
   #all() { return [...ruleFacesNow(), ...faces]; }
   add(f) {
     const s = faceStates.get(f);
@@ -1602,6 +1616,7 @@ class FontFaceSet extends EventTarget {
     return this;
   }
   delete(f) {
+    need(arguments, 1, 'delete', 'FontFaceSet');
     const r = faces.delete(f);
     if (r) { faceById.delete(faceStates.get(f).id); applyFaces(); }
     return r;
@@ -1616,9 +1631,9 @@ class FontFaceSet extends EventTarget {
     const all = readFaces(), found = N.facesFor(list, `${font}`, `${text}`);
     return all.length ? found.map((i) => [...inUse].find((f) => faceStates.get(f).index === i)).filter((f) => f !== undefined) : [];
   }
-  check(font, text) { need(arguments, 1, 'check', 'FontFaceSet'); return this.#find('check', font, text).every((f) => faceStates.get(f).status === 2); }
-  async load(font, text) { need(arguments, 1, 'load', 'FontFaceSet'); return Promise.all(this.#find('load', font, text).map((f) => f.load())); }
-  forEach(f, self) { this.#all().forEach((x) => Reflect.apply(f, self, [x, x, this])); }
+  check(font, text = undefined) { need(arguments, 1, 'check', 'FontFaceSet'); return this.#find('check', font, text).every((f) => faceStates.get(f).status === 2); }
+  async load(font, text = undefined) { need(arguments, 1, 'load', 'FontFaceSet'); return Promise.all(this.#find('load', font, text).map((f) => f.load())); }
+  forEach(f, self = undefined) { this.#all().forEach((x) => Reflect.apply(f, self, [x, x, this])); }
   values() { return this.#all().values(); } keys() { return this.values(); } entries() { return new Set(this.#all()).entries(); }
 }
 const checkFonts = Function.prototype.call.bind(FontFaceSet.prototype.changed);
@@ -1627,7 +1642,7 @@ const watchFonts = Function.prototype.call.bind(FontFaceSet.prototype.watch);
 delete FontFaceSet.prototype.watch; delete FontFaceSet.prototype.changed; delete FontFaceSet.prototype.note;
 hide(FontFaceSet.prototype, Symbol.iterator, FontFaceSet.prototype.values);
 N.handlers(FontFaceSet.prototype, ['loading', 'loadingdone', 'loadingerror']);
-expose('FontFaceSet', FontFaceSet);
+exposeStrict('FontFaceSet', FontFaceSet);
 
 // ---- the window's objects ------------------------------------------------
 
@@ -1660,7 +1675,7 @@ N.seal(location);
     assign(url) { need(arguments, 1, 'assign', 'Location'); to(url, false); },
     replace(url) { need(arguments, 1, 'replace', 'Location'); to(url, true); },
     reload() { N.go(0); },
-    toString() { if (this !== location) throw new TypeError('Illegal invocation'); return N.pageUrl(); },
+    toString() { return N.pageUrl(); },
     get ancestorOrigins() {
       const l = N.ancestors();
       if (!ancestorList || l.length !== ancestorList[0]) ancestorList = [l.length, wrapNames(new DOMStringList(SECRET, l))];
@@ -1670,12 +1685,23 @@ N.seal(location);
   for (const k of Reflect.ownKeys(members)) {
     const d = Object.getOwnPropertyDescriptor(members, k);
     if ('writable' in d) d.writable = false;
+    for (const w of ['get', 'set', 'value']) {
+      const f = d[w];
+      if (typeof f !== 'function') continue;
+      d[w] = { f(...a) {
+        if (this === location) return Reflect.apply(f, this, a);
+        // The location of another origin says so itself.
+        if (typeof this === 'object' && this !== null) Object.getOwnPropertyDescriptor(this, 'hash');
+        throw new TypeError('Illegal invocation');
+      } }.f;
+      Object.defineProperties(d[w], { name: { value: f.name, configurable: true }, length: { value: f.length, configurable: true } });
+    }
     Object.defineProperty(location, k, { ...d, configurable: false, enumerable: true });
   }
   Object.defineProperty(location, 'valueOf', { value: Object.prototype.valueOf });
   Object.defineProperty(location, Symbol.toPrimitive, { value: undefined });
 }
-N.lock(location);
+N.lock(location); N.keepProto(global.Window?.prototype);
 expose('Location', Location);
 
 const states = new Map();
@@ -1707,7 +1733,7 @@ class History {
   replaceState(data, title, url = null) { need(arguments, 2, 'replaceState', 'History'); this.#change('replaceState', data, url, true); }
 }
 let restoration = 'auto';
-expose('History', History);
+exposeStrict('History', History);
 const history = new History(SECRET);
 register('stored', (local, key, oldValue, newValue, url) => { N.fire(global, new global.StorageEvent('storage', { key, oldValue, newValue, url, storageArea: N.storage(local) })); });
 register('giveState', (list, id) => { [state] = unpack(list); states.set(stateId = id, state); });
@@ -1739,7 +1765,7 @@ class Navigator {
     return true;
   }
   vibrate() { return false; }
-  registerProtocolHandler() {}
+  registerProtocolHandler(scheme, url) { need(arguments, 2, 'registerProtocolHandler', 'Navigator'); }
 }
 /** Tells the addresses in `ping` that a link was followed. */
 register('ping', (to, list) => {
@@ -1757,7 +1783,7 @@ class UserActivation {
   get hasBeenActive() { return N.activation() > 0; }
   get isActive() { return N.activation() === 2; }
 }
-expose('UserActivation', UserActivation);
+exposeStrict('UserActivation', UserActivation);
 const ACTIVATION = new UserActivation(SECRET);
 class Clipboard extends EventTarget {
   constructor(key = 0) { secret(key); super(); }
@@ -1794,7 +1820,7 @@ class Permissions { constructor(key = 0) { secret(key); } async query(permission
 const POLICED = { __proto__: null, geolocation: 'geolocation', camera: 'camera', microphone: 'microphone', midi: 'midi', 'clipboard-read': 'clipboard-read', 'clipboard-write': 'clipboard-write', 'screen-wake-lock': 'screen-wake-lock', 'idle-detection': 'idle-detection', accelerometer: 'accelerometer', gyroscope: 'gyroscope', magnetometer: 'magnetometer', 'display-capture': 'display-capture', 'local-fonts': 'local-fonts', 'window-management': 'window-management', 'speaker-selection': 'speaker-selection' };
 expose('Permissions', Permissions);
 const PERMISSIONS = new Permissions(SECRET), permissionsSeen = new Set();
-expose('Navigator', Navigator);
+exposeStrict('Navigator', Navigator);
 const navigator = new Navigator(SECRET);
 
 /** Lets the attributes of a class work with its only object alone. */
@@ -1822,7 +1848,7 @@ if (global.isSecureContext) { extend(Screen.prototype, { get isExtended() { retu
 expose('Screen', Screen);
 const screen = single(Screen, new Screen(SECRET));
 class BarProp { constructor(key = 0) { secret(key); } get visible() { return !N.window('popup'); } }
-expose('BarProp', BarProp);
+exposeStrict('BarProp', BarProp);
 const BARS = Array.from({ length: 6 }, () => new BarProp(SECRET));
 class VisualViewport extends EventTarget {
   constructor(key = 0) { secret(key); super(); }
@@ -1926,10 +1952,17 @@ for (const [name, get] of Object.entries({
 })) replaceable(name, get);
 const scrollPage = scrolling((...a) => N.scrollTo(...a)), scrollPageBy = scrolling((...a) => N.scrollBy(...a));
 const external = Object.freeze({ AddSearchProvider() {}, IsSearchProviderInstalled() {} });
+let asking = false;
 const fixed = (name, get, set) => Object.defineProperty(global, name, { get, set, enumerable: true, configurable: false });
 {
-  const { get: window } = Object.getOwnPropertyDescriptor({ get window() { return win; } }, 'window');
-  const d = Object.getOwnPropertyDescriptors({ get document() { return document; } });
+  const { get: window } = Object.getOwnPropertyDescriptor({
+    // `windowOnly` looks at this member itself.
+    get window() {
+      if (this !== win && this !== undefined && this !== global && !asking) { asking = true; try { windowOnly(this); } finally { asking = false; } }
+      return win;
+    },
+  }, 'window');
+  const d = Object.getOwnPropertyDescriptors(onWindows({ get document() { return document; } }));
   Object.assign(d, Object.getOwnPropertyDescriptors(onWindows({ get top() { return N.window('top'); }, get location() { return location; }, set location(v) { location.href = v; } })));
   fixed('window', window);
   for (const [k, { get, set }] of Object.entries(d)) fixed(k, get, set);
@@ -2098,7 +2131,7 @@ class CustomElementRegistry {
   initialize(root) { N.registryInitialize(this.#id, root); }
 }
 Object.defineProperty(CustomElementRegistry, 'length', { value: 0, configurable: true });
-expose('CustomElementRegistry', CustomElementRegistry);
+exposeStrict('CustomElementRegistry', CustomElementRegistry);
 const customElements = new CustomElementRegistry(SECRET);
 
 // ---- parsing and serialising ---------------------------------------------
@@ -2131,7 +2164,7 @@ class DOMParser {
 }
 expose('DOMParser', DOMParser);
 class XMLSerializer { serializeToString(n) { if (!(n instanceof Node)) throw new TypeError("Failed to execute 'serializeToString' on 'XMLSerializer': parameter 1 is not of type 'Node'."); return n instanceof Attr ? '' : N.serializeXML(n); } }
-expose('XMLSerializer', XMLSerializer);
+exposeStrict('XMLSerializer', XMLSerializer);
 register('parseJSON', (s) => JSON.parse(s));
 register('keepText', (s) => s);
 register('parseSheet', (s) => { const x = new CSSStyleSheet(); x.replaceSync(s); return x; });

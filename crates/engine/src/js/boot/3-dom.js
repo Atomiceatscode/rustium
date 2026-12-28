@@ -109,6 +109,7 @@ fill(Document, {
   queryCommandState(command) { need(arguments, 1, 'queryCommandState', 'Document'); onlyHtml(this); return editPart().query.state(`${command}`); },
   queryCommandValue(command) { need(arguments, 1, 'queryCommandValue', 'Document'); onlyHtml(this); return editPart().query.value(`${command}`); },
   execCommand(command, ui = false, value = '') {
+    need(arguments, 1, 'execCommand', 'Document');
     onlyHtml(this);
     command = `${command}`.toLowerCase();
     value = command === 'inserthtml' ? trustedText('TrustedHTML', value, 'Document execCommand') : `${value}`;
@@ -346,7 +347,7 @@ class DataTransferItem {
   webkitGetAsEntry() { return null; }
   async getAsFileSystemHandle() { draggedItem.get(this).gone; return null; }
 }
-expose('DataTransferItem', DataTransferItem);
+exposeStrict('DataTransferItem', DataTransferItem);
 const itemOf = (i) => i.shown ??= new DataTransferItem(SECRET, i);
 class DataTransferItemList {
   constructor(key = 0, list) { secret(key); draggedList.set(this, list); }
@@ -398,7 +399,7 @@ class DataTransfer {
     for (let i = l.length; i--;) if (!l[i].file && (type === undefined || l[i].type === dataType(type))) l.splice(i, 1);
   }
 }
-expose('DataTransfer', DataTransfer);
+exposeStrict('DataTransfer', DataTransfer);
 const givenData = (init, k) => { const d = init?.[k] ?? null; if (d !== null && !(d instanceof DataTransfer)) throw new TypeError(`Failed to read the '${k}' property: Failed to convert value to 'DataTransfer'.`); return d; };
 class ClipboardEvent extends Event {
   #d;
@@ -494,7 +495,7 @@ fill(cls('HTMLTableRowElement'), {
   get rowIndex() { let t = this.parentNode; if (isTag(t, 'thead', 'tbody', 'tfoot')) t = t.parentNode; return isTag(t, 'table') ? allRows(t).indexOf(this) : -1; },
   get sectionRowIndex() { const p = this.parentNode; return isTag(p, 'table', 'thead', 'tbody', 'tfoot') ? kids(p, 'tr').indexOf(this) : -1; },
   insertCell(i = -1) { i |= 0; const l = kids(this, 'td', 'th'), r = make(this, 'td'); if (i < -1 || i > l.length) throw badIndex('insertCell', i, l.length); this.insertBefore(r, i === -1 ? null : l[i] ?? null); return r; },
-  deleteCell(i) { i |= 0; const l = kids(this, 'td', 'th'); if (i < -1 || i >= l.length) throw badIndex('deleteCell', i, l.length); (i === -1 ? l.at(-1) : l[i])?.remove(); },
+  deleteCell(i) { need(arguments, 1, 'deleteCell', 'HTMLTableRowElement'); i |= 0; const l = kids(this, 'td', 'th'); if (i < -1 || i >= l.length) throw badIndex('deleteCell', i, l.length); (i === -1 ? l.at(-1) : l[i])?.remove(); },
 });
 fill(cls('HTMLTableCellElement'), { get cellIndex() { return isTag(this.parentNode, 'tr') ? kids(this.parentNode, 'td', 'th').indexOf(this) : -1; } });
 
@@ -519,7 +520,7 @@ class CustomStateSet {
   #tell() { N.customStates(this.#e, [...this.#s]); }
   get size() { return this.#s.size; }
   add(v) { this.#s.add(`${v}`); this.#tell(); return this; } delete(v) { const had = this.#s.delete(`${v}`); if (had) this.#tell(); return had; } has(v) { return this.#s.has(`${v}`); } clear() { this.#s.clear(); this.#tell(); }
-  keys() { return this.#s.keys(); } values() { return this.#s.values(); } entries() { return this.#s.entries(); } forEach(f, self) { this.#s.forEach((x) => Reflect.apply(f, self, [x, x, this])); }
+  keys() { return this.#s.keys(); } values() { return this.#s.values(); } entries() { return this.#s.entries(); } forEach(f, self = undefined) { this.#s.forEach((x) => Reflect.apply(f, self, [x, x, this])); }
   [Symbol.iterator]() { return this.#s.values(); }
 }
 expose('CustomStateSet', CustomStateSet);
@@ -633,7 +634,6 @@ fill(Element, {
 });
 for (const n of ['HTMLElement', 'SVGElement', 'MathMLElement']) if (cls(n)) fill(cls(n), { get attributeStyleMap() { return declaredMap(this); } });
 fill(cls('HTMLScriptElement'), {});
-extend(cls('HTMLScriptElement'), { supports(type) { return ['classic', 'module', 'importmap'].includes(`${type}`); } });
 for (const [n, tag, set] of [['Image', 'img', (e, [w, h]) => { if (w !== undefined) e.width = w; if (h !== undefined) e.height = h; }],
   ['Audio', 'audio', (e, [src]) => { e.preload = 'auto'; if (src !== undefined) e.src = src; }],
   ['Option', 'option', (e, [text, value, selectedNow, now]) => { if (text !== undefined && text !== '') e.textContent = text; if (value !== undefined) e.value = value; if (selectedNow) e.defaultSelected = true; N.chooseSoftly(e, !!now); }]]) {

@@ -375,7 +375,7 @@ pub enum Elems {
 pub struct Object {
     pub shape: ShapeId,
     pub extensible: bool,
-    /// Its flags are `LOCKED` and `SEALED`.
+    /// Its flags are `LOCKED`, `KEPT` and `SEALED`.
     pub closed: u8,
     /// Has outlived a collection and not changed since. Whoever changes such
     /// an object has to `touch` it.
@@ -390,6 +390,8 @@ pub struct Object {
 const _: () = assert!(size_of::<Object>() <= 104);
 /// The prototype of an object stays, and it stays extensible.
 pub const LOCKED: u8 = 1;
+/// The prototype of an object never changes.
+pub const KEPT: u8 = 4;
 /// Classes cannot add private members to an object.
 pub const SEALED: u8 = 2;
 

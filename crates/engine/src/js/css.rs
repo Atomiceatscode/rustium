@@ -752,6 +752,16 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let bytes = vm.view_bytes(arg(args, 0)).unwrap_or_default();
             Ok(Value::Bool(rustium_layout::woff::unpack(&bytes).is_some()))
         }),
+        M::Fn("giveFace", 3, |vm, _, args| {
+            let (i, source) = (number(vm, args, 0)? as usize, number(vm, args, 1)? as usize);
+            let bytes = vm.view_bytes(arg(args, 2)).unwrap_or_default();
+            let core = core(vm);
+            core.web_fonts.give(i, source, bytes);
+            core.web_fonts.install(&mut core.env.fonts.borrow_mut());
+            core.refonted = true;
+            core.mark(Dirty::Layout);
+            Ok(Value::Undefined)
+        }),
         M::Fn("loadFace", 1, |vm, _, args| {
             let i = number(vm, args, 0)? as usize;
             let core = core(vm);

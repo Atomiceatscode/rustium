@@ -41,6 +41,24 @@ function expose(name, cls, { hidden = false, alias = [] } = {}) {
     Object.defineProperty(global, n, { value: cls, writable: true, configurable: true });
   return cls;
 }
+/** The same for a class whose members work on nothing else, and say so. */
+function exposeStrict(name, cls) {
+  const proto = cls.prototype;
+  for (const k of Reflect.ownKeys(proto)) {
+    const d = Object.getOwnPropertyDescriptor(proto, k);
+    if (k === 'constructor' || typeof k === 'symbol') continue;
+    for (const w of ['get', 'set', 'value']) {
+      const f = d[w];
+      // Those that give a promise say in it what is wrong.
+      if (typeof f !== 'function' || f instanceof LATER) continue;
+      d[w] = { f(...a) { if (this === null || typeof this !== 'object' || !Reflect.apply(isOver, proto, [this])) throw new TypeError('Illegal invocation'); return Reflect.apply(f, this, a); } }.f;
+      Object.defineProperties(d[w], { name: { value: f.name, configurable: true }, length: { value: f.length, configurable: true } });
+    }
+    Object.defineProperty(proto, k, d);
+  }
+  return expose(name, cls);
+}
+const isOver = Object.prototype.isPrototypeOf, LATER = (async () => {}).constructor;
 /** Adds members to a prototype or namespace that exists. */
 /** Members that say in a promise what is wrong. */
 const PROMISING = new Set(['play', 'setSinkId', 'setMediaKeys', 'requestPictureInPicture', 'exitPictureInPicture', 'requestFullscreen', 'exitFullscreen', 'exitPointerLock', 'requestPointerLock', 'hasStorageAccess', 'requestStorageAccess', 'hasUnpartitionedCookieAccess', 'decode', 'hasPrivateToken', 'hasRedemptionRecord', 'requestStorageAccessFor', 'browsingTopics']);

@@ -117,8 +117,8 @@ class NavigationTransition {
   get navigationType() { return fieldOf(transitions, this, 'type'); }
   get from() { return fieldOf(transitions, this, 'from'); }
   get to() { return fieldOf(transitions, this, 'to'); }
-  get committed() { return fieldOf(transitions, this, 'committed').promise; }
-  get finished() { return fieldOf(transitions, this, 'finished').promise; }
+  get committed() { return transitions.get(this)?.committed.promise ?? Promise.reject(new TypeError('Illegal invocation')); }
+  get finished() { return transitions.get(this)?.finished.promise ?? Promise.reject(new TypeError('Illegal invocation')); }
 }
 expose('NavigationTransition', NavigationTransition);
 const destinations = new WeakMap();
@@ -147,7 +147,7 @@ const dictionary = (v, what) => { if (v === undefined || v === null) return {}; 
 const viewTransitionOf = (d, what) => { const v = d.viewTransition ?? null; if (v !== null && !(callable(global.ViewTransition) && v instanceof global.ViewTransition)) throw new TypeError(`${what}: Failed to read the 'viewTransition' property: Failed to convert value to 'ViewTransition'.`); return v; };
 class PageRevealEvent extends Event {
   #transition;
-  constructor(type, init) {
+  constructor(type, init = undefined) {
     const what = "Failed to construct 'PageRevealEvent'";
     if (!arguments.length) throw new TypeError(`${what}: 1 argument required, but only 0 present.`);
     super(type, init);
@@ -158,7 +158,7 @@ class PageRevealEvent extends Event {
 expose('PageRevealEvent', PageRevealEvent);
 class PageSwapEvent extends Event {
   #transition; #activation;
-  constructor(type, init) {
+  constructor(type, init = undefined) {
     const what = "Failed to construct 'PageSwapEvent'";
     if (!arguments.length) throw new TypeError(`${what}: 1 argument required, but only 0 present.`);
     super(type, init);
@@ -549,7 +549,7 @@ class Navigation extends EventTarget {
   }
 }
 N.handlers(Navigation.prototype, ['navigate', 'navigatesuccess', 'navigateerror', 'currententrychange']);
-expose('Navigation', Navigation);
+exposeStrict('Navigation', Navigation);
 const refused = (e) => ({ committed: Promise.reject(e), finished: ignored(Promise.reject(e)) });
 const inactive = (what) => error('InvalidStateError', `Failed to execute '${what}' on 'Navigation': The document is not fully active.`);
 const leavingNow = () => error('InvalidStateError', 'Cannot navigate while the document is being unloaded.');
@@ -583,8 +583,8 @@ function traverseBy(which, info, what) {
   return { committed: t.committed.promise, finished: t.finished.promise };
 }
 register('navigationObject', (make) => make ? global.navigation : navigationObject);
-extend(global, {
+extend(global, onWindows({
   get navigation() { return navigationObject ??= new Navigation(SECRET); },
   set navigation(value) { Object.defineProperty(this ?? global, 'navigation', { value, writable: true, enumerable: true, configurable: true }); },
-});
+}));
 

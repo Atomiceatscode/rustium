@@ -226,7 +226,11 @@ fn default_of(vm: &mut Vm, name: &str, f: F) -> Value {
         F::Text => vm.new_str(""),
         F::Flag => Value::Bool(false),
         F::Undef => Value::Undefined,
-        F::List => Value::Obj(vm.new_array(Vec::new())),
+        F::List => {
+            let l = vm.new_array(Vec::new());
+            let _ = vm.freeze(l);
+            Value::Obj(l)
+        }
         F::Any | F::Related | F::Element | F::Part => Value::Null,
     }
 }

@@ -636,7 +636,7 @@ impl Vm {
         if self.get_proto(o)? == proto {
             return Ok(true);
         }
-        if !self.heap[o].extensible || self.heap[o].closed & LOCKED != 0 || self.immutable_proto == Some(o) || matches!(self.heap[o].kind, Kind::Module(_)) {
+        if !self.heap[o].extensible || self.heap[o].closed & (LOCKED | KEPT) != 0 || self.immutable_proto == Some(o) || matches!(self.heap[o].kind, Kind::Module(_)) {
             return Ok(false);
         }
         let mut p = proto;

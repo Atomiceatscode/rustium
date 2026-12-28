@@ -1353,6 +1353,14 @@ const SCRIPT: &[M] = &[
     }),
 ];
 
+// ---- marquees ----------------------------------------------------------
+
+/// `start` and `stop`. The content of a marquee does not move here yet, so there is nothing to change.
+fn roll(vm: &mut Vm, this: Value) -> Res {
+    node_arg(vm, &[this], 0)?;
+    Ok(Value::Undefined)
+}
+
 // ---- text --------------------------------------------------------------
 
 /// The text of an element as it is shown (§3.2.7).
@@ -2352,6 +2360,8 @@ pub(super) const DEFS: &[Def] = &[
     texts!(c::HTML_FRAME_SET, "cols" "cols", "rows" "rows"),
     def(c::HTML_DIRECTORY, &[M::Attr("compact", "compact", Flag)]),
     def(c::HTML_MARQUEE, &[
+        M::Fn("start", 0, |vm, this, _| roll(vm, this)),
+        M::Fn("stop", 0, |vm, this, _| roll(vm, this)),
         M::Attr("behavior", "behavior", Keyword(&["scroll", "slide", "alternate"], "scroll", "scroll")),
         M::Attr("bgColor", "bgcolor", Text),
         M::Attr("direction", "direction", Keyword(&["left", "right", "up", "down"], "left", "left")),

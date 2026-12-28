@@ -1109,7 +1109,7 @@ register('paintScope', (ratio) => {
 
 // ---- parts that run when they are needed ---------------------------------
 
-const partsRun = [], shared = { Object, Reflect, Map, WeakMap, TypeError, Promise, Event, setTimeout, secret, SECRET, expose, extend, error, need, dictionary, call, isView: ArrayBuffer.isView,
+const partsRun = [], shared = { Object, Reflect, Map, WeakMap, TypeError, Promise, Event, setTimeout, secret, SECRET, expose, exposeStrict, extend, error, need, dictionary, call, isView: ArrayBuffer.isView,
   targetRanges, File, fileAt, setFiles: (e, l) => setFiles(e, newFileList(l)), copies, blobBytes, encodeText, viewBytes, inBucket, WritableStream: global.WritableStream, filesPart: () => filesPart(), windowOnly: (t) => windowOnly(t ?? global),
   newFactory: (b) => newFactory(b), newCaches: (b) => newCaches(b),
   Blob, EventTarget, Set, clearTimeout, timing: { PerformanceEntry }, timedCall, streamLists, trackOf, watchTrack, watchStream, captureSinks,

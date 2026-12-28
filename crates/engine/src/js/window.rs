@@ -139,11 +139,16 @@ pub(crate) fn enter(vm: &mut Vm) {
     js(vm).timers.entered = Instant::now();
 }
 fn patience(vm: &mut Vm) -> bool {
-    match &core(vm).worker {
+    let on = match &core_ref(vm).worker {
         // Nobody waits for a worker.
         Some(w) => !w.is_killed(),
-        None => js(vm).timers.entered.elapsed() < PATIENCE,
+        None => core_ref(vm).js.timers.entered.elapsed() < PATIENCE,
+    };
+    if !on && core_ref(vm).worker.is_none() {
+        let at = vm.trace("a script was stopped, as it ran for too long".into());
+        eprintln!("rustium: {}", vm.format_trace(&at));
     }
+    on
 }
 
 /// One turn of the event loop: tasks, timers that are due, then a frame.
@@ -1480,6 +1485,13 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         M::Fn("lock", 1, |vm, _, args| {
             if let Value::Obj(o) = arg(args, 0) {
                 vm.heap[o].closed |= rustium_js::heap::LOCKED;
+            }
+            Ok(Value::Undefined)
+        }),
+        // The object keeps the prototype that it has.
+        M::Fn("keepProto", 1, |vm, _, args| {
+            if let Value::Obj(o) = arg(args, 0) {
+                vm.heap[o].closed |= rustium_js::heap::KEPT;
             }
             Ok(Value::Undefined)
         }),

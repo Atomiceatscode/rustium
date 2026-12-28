@@ -7,6 +7,15 @@ use std::sync::Arc;
 
 /// Premultiplied RGBA.
 pub type Pixel = [u8; 4];
+/// The same in floating point, where 1 is full. Colours may go beyond that.
+pub type Deep = [f32; 4];
+pub fn deepened(p: Pixel) -> Deep {
+    p.map(|v| v as f32 / 255.0)
+}
+pub fn flattened(p: Deep) -> Pixel {
+    let a = p[3].clamp(0.0, 1.0);
+    [p[0].clamp(0.0, a), p[1].clamp(0.0, a), p[2].clamp(0.0, a), a].map(|v| (v * 255.0 + 0.5) as u8)
+}
 
 pub fn premultiply(c: Color) -> Pixel {
     let m = |v: u8| ((v as u32 * c.a as u32 + 127) / 255) as u8;
@@ -780,6 +789,10 @@ pub(crate) fn each_row<T: Send>(data: &mut [T], w: usize, f: impl Fn(usize, &mut
 /// What a shape is filled with, sampled at device pixel centres.
 pub trait Paint {
     fn at(&self, x: f32, y: f32) -> Pixel;
+    /// The colour with all that is known of it.
+    fn deep(&self, x: f32, y: f32) -> Deep {
+        deepened(self.at(x, y))
+    }
     fn solid(&self) -> Option<Pixel> {
         None
     }
@@ -986,6 +999,9 @@ pub struct Canvas {
     /// Device position of the top-left pixel; non-zero for layers.
     origin: (i32, i32),
     pub pixels: Vec<Pixel>,
+    /// The pixels in floating point, for canvases that keep them so. The
+    /// others are rounded from these.
+    deep: Option<Vec<Deep>>,
     /// What has been drawn to. The rest of a layer is transparent.
     used: Bounds,
     /// For layers, how many pixels their memory was made for.
@@ -1157,7 +1173,7 @@ impl Canvas {
     pub fn new(width: i32, height: i32) -> Self {
         let (width, height) = (width.max(1), height.max(1));
         let used = Bounds { x0: 0, y0: 0, x1: 0, y1: 0 };
-        Canvas { width, height, origin: (0, 0), pixels: vec![[0; 4]; (width * height) as usize], used, whole: 0, record: None }
+        Canvas { width, height, origin: (0, 0), pixels: vec![[0; 4]; (width * height) as usize], deep: None, used, whole: 0, record: None }
     }
 
     pub fn layer(b: &Bounds) -> Self {
@@ -1173,7 +1189,7 @@ impl Canvas {
         let whole = pixels.len();
         pixels.truncate(size);
         let used = Bounds { x0: b.x0, y0: b.y0, x1: b.x0, y1: b.y0 };
-        Canvas { width, height, origin: (b.x0, b.y0), pixels, used, whole, record: None }
+        Canvas { width, height, origin: (b.x0, b.y0), pixels, deep: None, used, whole, record: None }
     }
 
     /// From now on everything drawn is only noted down.
@@ -1211,7 +1227,7 @@ impl Canvas {
         let b = self.used();
         let (width, height) = ((b.x1 - b.x0).max(0), (b.y1 - b.y0).max(0));
         let pixels = if b.is_empty() { Vec::new() } else { self.copy_of(&b) };
-        Canvas { width, height, origin: (b.x0, b.y0), pixels, used: b, whole: 0, record: None }
+        Canvas { width, height, origin: (b.x0, b.y0), pixels, deep: None, used: b, whole: 0, record: None }
     }
     /// What is drawn in a part of it.
     pub(crate) fn look(&self, b: &Bounds) -> Canvas {
@@ -1230,7 +1246,7 @@ impl Canvas {
             return Canvas::layer(b);
         }
         let used = Bounds { x0: b.x0, y0: b.y0, x1: b.x0, y1: b.y0 };
-        Canvas { width, height, origin: (b.x0, b.y0), pixels: Vec::new(), used, whole: 0, record: Some(Box::default()) }
+        Canvas { width, height, origin: (b.x0, b.y0), pixels: Vec::new(), deep: None, used, whole: 0, record: Some(Box::default()) }
     }
     pub(crate) fn settle_down(&mut self) {
         self.settle();
@@ -1328,6 +1344,55 @@ impl Canvas {
         }
     }
 
+    /// From now on all pixels are kept in floating point as well.
+    pub fn deepen(&mut self) {
+        self.deep = Some(self.pixels.iter().map(|p| deepened(*p)).collect());
+    }
+    pub fn deep(&self) -> Option<&[Deep]> {
+        self.deep.as_deref()
+    }
+    pub fn put_deep(&mut self, i: usize, p: Deep) {
+        if let Some(d) = &mut self.deep {
+            (d[i], self.pixels[i]) = (p, flattened(p));
+        }
+    }
+    fn deep_at(&self, x: i32, y: i32) -> Deep {
+        let (x, y) = (x - self.origin.0, y - self.origin.1);
+        if x < 0 || y < 0 || x >= self.width || y >= self.height {
+            return [0.0; 4];
+        }
+        let i = (y * self.width + x) as usize;
+        self.deep.as_ref().map_or_else(|| deepened(self.pixels[i]), |d| d[i])
+    }
+    /// Combines a part of a row with colours in floating point.
+    fn mix(&mut self, y: i32, x0: i32, x1: i32, color: &dyn Fn(i32) -> Deep, cov: Option<&[f32]>, op: Operator, clip: &Clip) {
+        let row = (y - self.origin.1) as usize * self.width as usize;
+        let Some(deep) = &mut self.deep else { return };
+        for x in x0..x1 {
+            let c = cov.map_or(1.0, |c| c[(x - x0) as usize]);
+            let c = if c > 0.0 { c * clip.coverage(x, y) } else { 0.0 };
+            if c <= 0.0 {
+                continue;
+            }
+            let (i, s) = (row + (x - self.origin.0) as usize, color(x));
+            let d = deep[i];
+            let r = if op == Operator::SourceOver {
+                std::array::from_fn(|k| s[k] * c + d[k] * (1.0 - s[3] * c))
+            } else {
+                let r = crate::blend::combine_deep(op, d, s);
+                std::array::from_fn(|k| d[k] + (r[k] - d[k]) * c)
+            };
+            (deep[i], self.pixels[i]) = (r, flattened(r));
+        }
+    }
+    /// The same with those of a layer.
+    pub(crate) fn mix_layer(&mut self, layer: &Canvas, opacity: f32, op: Operator, clip: &Clip, area: &Bounds) {
+        self.mark(area);
+        for y in area.y0..area.y1 {
+            self.mix(y, area.x0, area.x1, &|x| layer.deep_at(x, y).map(|v| v * opacity), None, op, clip);
+        }
+    }
+
     /// Has to be called after writing to the pixels themselves.
     pub fn touch(&mut self) {
         self.used = self.bounds();
@@ -1367,6 +1432,9 @@ impl Canvas {
     fn fill_row(&mut self, y: i32, x: i32, cov: Option<&[f32]>, len: usize, paint: &dyn Paint, clip: &Clip) {
         let x1 = x + len as i32;
         self.mark(&Bounds { x0: x, y0: y, x1, y1: y + 1 });
+        if self.deep.is_some() {
+            return self.mix(y, x, x1, &|x| paint.deep(x as f32 + 0.5, y as f32 + 0.5), cov, Operator::SourceOver, clip);
+        }
         fill_line(self.span(y, x, x1), y, x, cov, paint, clip);
     }
 
@@ -1381,7 +1449,7 @@ impl Canvas {
                 None => self.note_as_layer(&b, |c| c.fill_path(path, m, paint, clip)),
             };
         }
-        if paint.solid().is_some() || ((b.x1 - b.x0) as i64 * (b.y1 - b.y0) as i64) < 100_000 {
+        if paint.solid().is_some() || self.deep.is_some() || ((b.x1 - b.x0) as i64 * (b.y1 - b.y0) as i64) < 100_000 {
             return rasterize(path, m, &b, |y, x, cov| self.fill_row(y, x, Some(cov), cov.len(), paint, clip));
         }
         // The colours take longer than the shape, so they are shared out.
@@ -1427,6 +1495,9 @@ impl Canvas {
         let b = Bounds::around(&d).intersect(&clip.bounds).intersect(&self.bounds());
         if b.is_empty() {
             return;
+        }
+        if self.deep.is_some() {
+            return (b.y0..b.y1).for_each(|y| self.fill_row(y, b.x0, None, (b.x1 - b.x0) as usize, paint, clip));
         }
         self.mark(&b);
         // Pictures and gradients take time, so large ones are shared out.
@@ -1486,7 +1557,7 @@ impl Canvas {
         }
         let wide = (at.x1 - at.x0) as usize;
         let line = |y: i32| data.get((y - at.y0) as usize * wide..).and_then(|d| d.get(..wide));
-        if let (Some(p), true) = (paint.solid(), clip.is_plain()) {
+        if let (Some(p), true, None) = (paint.solid(), clip.is_plain(), &self.deep) {
             self.mark(&b);
             let (w, (ox, oy)) = (self.width as usize, self.origin);
             let (from, to) = ((b.x0 - ox) as usize, (b.x1 - ox) as usize);
@@ -1559,6 +1630,9 @@ impl Canvas {
         }
         if let Some(r) = self.notes() {
             return r.layer(layer, opacity, b);
+        }
+        if self.deep.is_some() {
+            return self.mix_layer(layer, opacity.clamp(0.0, 1.0), Operator::SourceOver, &Clip::new(b), &b);
         }
         self.mark(&b);
         let (w, (ox, oy)) = (self.width as usize, self.origin);

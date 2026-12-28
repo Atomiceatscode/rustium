@@ -465,6 +465,7 @@ constants(cls('HTMLMediaElement'), { NETWORK_EMPTY: 0, NETWORK_IDLE: 1, NETWORK_
 const finiteNumber = (v, name) => { v = Number(v); if (!Number.isFinite(v)) throw new TypeError(`Failed to set the '${name}' property on 'HTMLMediaElement': The provided double value is non-finite.`); return v; };
 fill(cls('HTMLMediaElement'), {
   play() {
+    if (N.nodeKind(this) !== 1) return Promise.reject(new TypeError('Illegal invocation'));
     const s = media(this);
     if (s.error?.code === 4) return Promise.reject(error('NotSupportedError', 'The element has no supported sources.'));
     const w = Promise.withResolvers();

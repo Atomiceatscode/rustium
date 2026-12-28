@@ -15,6 +15,7 @@ pub enum Operator {
     Lighter,
     Copy,
     Xor,
+    Clear,
     Multiply,
     Screen,
     Overlay,
@@ -33,7 +34,7 @@ pub enum Operator {
 }
 
 use Operator::*;
-const NAMES: [(&str, Operator); 26] = [
+const NAMES: [(&str, Operator); 27] = [
     ("source-over", SourceOver),
     ("source-in", SourceIn),
     ("source-out", SourceOut),
@@ -45,6 +46,7 @@ const NAMES: [(&str, Operator); 26] = [
     ("lighter", Lighter),
     ("copy", Copy),
     ("xor", Xor),
+    ("clear", Clear),
     ("multiply", Multiply),
     ("screen", Screen),
     ("overlay", Overlay),
@@ -138,6 +140,10 @@ fn combine(op: Operator, d: Pixel, s: Pixel) -> Pixel {
 
 /// The same with values from 0 to 1.
 pub fn combine_exact(op: Operator, d: [f32; 4], s: [f32; 4]) -> [f32; 4] {
+    combine_deep(op, d, s).map(|v| v.clamp(0.0, 1.0))
+}
+/// The same with colours that may go beyond that.
+pub fn combine_deep(op: Operator, d: [f32; 4], s: [f32; 4]) -> [f32; 4] {
     let (ad, a_s) = (d[3], s[3]);
     let (fs, fd) = match op {
         SourceIn => (ad, 0.0),
@@ -149,6 +155,7 @@ pub fn combine_exact(op: Operator, d: [f32; 4], s: [f32; 4]) -> [f32; 4] {
         DestinationAtop => (1.0 - ad, a_s),
         Lighter => (1.0, 1.0),
         Copy => (1.0, 0.0),
+        Clear => (0.0, 0.0),
         Xor => (1.0 - ad, 1.0 - a_s),
         _ => (1.0, 1.0 - a_s),
     };
@@ -163,7 +170,8 @@ pub fn combine_exact(op: Operator, d: [f32; 4], s: [f32; 4]) -> [f32; 4] {
             out[i] = (1.0 - a_s) * d[i] + (1.0 - ad) * s[i] + ad * a_s * m[i];
         }
     }
-    out.map(|v| v.clamp(0.0, 1.0))
+    out[3] = out[3].clamp(0.0, 1.0);
+    out
 }
 
 /// Puts a layer onto a canvas. Operators that remove what is underneath
@@ -182,6 +190,9 @@ pub fn composite(to: &mut Canvas, layer: &Canvas, op: Operator, clip: &Clip) {
     }
     if let Some(r) = to.notes() {
         return r.composite(layer, op, clip, area);
+    }
+    if to.deep().is_some() {
+        return to.mix_layer(layer, 1.0, op, clip, &area);
     }
     to.mark(&area);
     let plain = clip.is_plain();

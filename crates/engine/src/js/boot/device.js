@@ -3,7 +3,7 @@
 // What pages can know of the computer and have it do. This part only runs once
 // a page uses something of it. `T` has what the other parts share.
 const { Object, Reflect, Map, Set, WeakMap, TypeError, RangeError, SyntaxError, Promise, Event, EventTarget, Array, String, Number, Math, Date, JSON, Symbol, Uint8Array, BigInt, Blob, URL, AbortSignal,
-  setTimeout, clearTimeout, queueMicrotask, secret, SECRET, expose, extend, error, need, dictionary, call, sequence, usv, isView, abortSignal, captureSinks, newId, origin, consent, permissionsSeen, askFor, pairs, single, constants,
+  setTimeout, clearTimeout, queueMicrotask, secret, SECRET, expose, exposeStrict, extend, error, need, dictionary, call, sequence, usv, isView, abortSignal, captureSinks, newId, origin, consent, permissionsSeen, askFor, pairs, single, constants,
   navigator, clipboard, isElement, baseURL, atob, btoa, DOMParser, isMedia, DOMException } = T;
 const out = {}, callable = (f) => typeof f === 'function';
 const illegal = () => new TypeError('Illegal invocation');
@@ -323,13 +323,13 @@ if (secure) {
   };
   const Plugins = list('PluginArray');
   extend(Plugins.prototype, { refresh() {} });
-  expose('PluginArray', Plugins);
+  exposeStrict('PluginArray', Plugins);
   const Mimes = list('MimeTypeArray');
-  expose('MimeTypeArray', Mimes);
+  exposeStrict('MimeTypeArray', Mimes);
   plain('MimeType', ['type', 'suffixes', 'description', 'enabledPlugin']);
   const Plugin = list('Plugin');
   for (const k of ['name', 'filename', 'description']) extend(Plugin.prototype, { get [k]() { throw illegal(); } });
-  expose('Plugin', Plugin);
+  exposeStrict('Plugin', Plugin);
   out.plugins = single(Plugins, new Plugins(SECRET));
   out.mimeTypes = single(Mimes, new Mimes(SECRET));
 }
@@ -858,7 +858,7 @@ if (secure) {
   out.ink = new Ink(SECRET);
 
   class External { constructor(key = 0) { secret(key); } AddSearchProvider() {} IsSearchProviderInstalled() {} }
-  expose('External', External);
+  exposeStrict('External', External);
   out.external = new External(SECRET);
 
   // Documents and frames have the same class, which has had two names.

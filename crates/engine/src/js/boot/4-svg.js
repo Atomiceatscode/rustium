@@ -84,9 +84,9 @@ const SVGAngle = plain('SVGAngle', {
   set value(v) { const s = of(this), [u] = s.get(); s.set([u, num(v) / DEGREES[u]]); },
   get valueInSpecifiedUnits() { return Math.fround(of(this).get()[1]); }, set valueInSpecifiedUnits(v) { const s = of(this); s.set([s.get()[0], num(v)]); },
   get valueAsString() { const [u, n] = of(this).get(); return show(n) + ANGLES[u]; },
-  set valueAsString(v) { const p = parseAngle(`${v}`); if (!p) throw error('SyntaxError', `The value provided ('${v}') is invalid.`); of(this).set(p); },
-  newValueSpecifiedUnits(u, v) { need(arguments, 2, 'newValueSpecifiedUnits', 'SVGAngle'); u = Number(u); if (!(u >= 1 && u <= 4)) throw error('NotSupportedError', 'Cannot set value with unknown or invalid units.'); of(this).set([u, num(v)]); },
-  convertToSpecifiedUnits(u) { need(arguments, 1, 'convertToSpecifiedUnits', 'SVGAngle'); u = Number(u); if (!(u >= 1 && u <= 4)) throw error('NotSupportedError', 'Cannot convert to unknown or invalid units.'); of(this).set([u, this.value / DEGREES[u]]); },
+  set valueAsString(v) { of(this); const p = parseAngle(`${v}`); if (!p) throw error('SyntaxError', `The value provided ('${v}') is invalid.`); of(this).set(p); },
+  newValueSpecifiedUnits(u, v) { of(this); need(arguments, 2, 'newValueSpecifiedUnits', 'SVGAngle'); u = Number(u); if (!(u >= 1 && u <= 4)) throw error('NotSupportedError', 'Cannot set value with unknown or invalid units.'); of(this).set([u, num(v)]); },
+  convertToSpecifiedUnits(u) { of(this); need(arguments, 1, 'convertToSpecifiedUnits', 'SVGAngle'); u = Number(u); if (!(u >= 1 && u <= 4)) throw error('NotSupportedError', 'Cannot convert to unknown or invalid units.'); of(this).set([u, this.value / DEGREES[u]]); },
 }, { SVG_ANGLETYPE_UNKNOWN: 0, SVG_ANGLETYPE_UNSPECIFIED: 1, SVG_ANGLETYPE_DEG: 2, SVG_ANGLETYPE_RAD: 3, SVG_ANGLETYPE_GRAD: 4 });
 const SVGNumber = plain('SVGNumber', { get value() { return of(this).get(); }, set value(v) { of(this).set(num(v)); } });
 const RECT = ['x', 'y', 'width', 'height'];
@@ -626,8 +626,7 @@ extend(cls('SVGTextContentElement').prototype, {
   getEndPositionOfChar(i) { need(arguments, 1, 'getEndPositionOfChar', 'SVGTextContentElement'); return new DOMPoint(...cellAt(this, i).to); },
   getExtentOfChar(i) { need(arguments, 1, 'getExtentOfChar', 'SVGTextContentElement'); return rect(cellAt(this, i).box ?? [0, 0, 0, 0]); },
   getRotationOfChar(i) { need(arguments, 1, 'getRotationOfChar', 'SVGTextContentElement'); return cellAt(this, i).turn; },
-  getCharNumAtPosition(p) {
-    need(arguments, 1, 'getCharNumAtPosition', 'SVGTextContentElement');
+  getCharNumAtPosition(p = undefined) {
     const { x = 0, y = 0 } = p ?? {}; return cellsOf(this).findIndex(({ box: b, first }) => first && b && x >= b[0] && x < b[2] && y >= b[1] && y < b[3]);
   },
   selectSubString(i, n) {
@@ -710,8 +709,8 @@ extend(cls('SVGSVGElement').prototype, {
   createSVGNumber: () => make(SVGNumber, own(0)), createSVGLength: () => make(SVGLength, own([1, 0])), createSVGAngle: () => make(SVGAngle, own([1, 0])),
   createSVGPoint: () => new DOMPoint(), createSVGMatrix: () => new DOMMatrix(), createSVGRect: () => make(SVGRect, own([0, 0, 0, 0])),
   createSVGTransform: () => make(SVGTransform, own([1, [1, 0, 0, 1, 0, 0]])), createSVGTransformFromMatrix(m) { const t = this.createSVGTransform(); t.setMatrix(m); return t; },
-  getElementById(id) { return this.querySelector(`[id="${`${id}`.replace(/["\\]/g, '\\$&')}"]`); },
-  suspendRedraw: () => 1, unsuspendRedraw() {}, unsuspendRedrawAll() {}, forceRedraw() {}, deselectAll() { global.getSelection()?.removeAllRanges(); },
+  getElementById(id) { need(arguments, 1, 'getElementById', 'SVGSVGElement'); return this.querySelector(`[id="${`${id}`.replace(/["\\]/g, '\\$&')}"]`); },
+  suspendRedraw(wait) { need(arguments, 1, 'suspendRedraw', 'SVGSVGElement'); return 1; }, unsuspendRedraw(id) { need(arguments, 1, 'unsuspendRedraw', 'SVGSVGElement'); }, unsuspendRedrawAll() {}, forceRedraw() {}, deselectAll() { global.getSelection()?.removeAllRanges(); },
   pauseAnimations() { N.animationClock(this, 'pause', 0); }, unpauseAnimations() { N.animationClock(this, 'resume', 0); }, animationsPaused() { return N.animationClock(this, 'paused', 0) === 1; },
   getCurrentTime() { return Math.fround(N.animationClock(this, 'time', 0)); }, setCurrentTime(v) { need(arguments, 1, 'setCurrentTime', 'SVGSVGElement'); N.animationClock(this, 'seek', num(v)); },
   checkIntersection(e, r) { return checks(this, e, r, 'checkIntersection'); }, checkEnclosure(e, r) { return checks(this, e, r, 'checkEnclosure'); },

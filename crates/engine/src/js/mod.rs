@@ -1220,7 +1220,8 @@ pub(crate) fn install(vm: &mut Vm) {
         let own = defs.remove(&i).unwrap_or_default();
         let (required, f) = match own.iter().find_map(|d| d.ctor) {
             Some(x) => x,
-            None if c::is_event(i) => (if i == c::FORM_DATA_EVENT { 2 } else { 1 }, event::construct as Native),
+            None if i == c::BEFORE_UNLOAD_EVENT => (0, illegal_constructor as Native),
+            None if c::is_event(i) => (if matches!(i, c::FORM_DATA_EVENT | c::PROMISE_REJECTION_EVENT) { 2 } else { 1 }, event::construct as Native),
             None if c::is_a(i, c::HTML_ELEMENT) => (0, custom::construct as Native),
             None => (0, illegal_constructor as Native),
         };

@@ -4,7 +4,7 @@ import ctypes
 import sys
 
 
-def limit(megabytes=1536):
+def limit(megabytes=4096):
     if sys.platform != "win32":
         return None
     from ctypes import wintypes as w
