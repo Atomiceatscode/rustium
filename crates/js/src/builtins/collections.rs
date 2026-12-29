@@ -1,6 +1,7 @@
 //! `Map`, `Set` and their weak relatives.
 
 use crate::atoms as a;
+use crate::interp::Line;
 use crate::heap::*;
 use crate::interp::Iter;
 use crate::vm::*;
@@ -176,6 +177,7 @@ fn map(vm: &mut Vm) {
 }
 
 fn for_each(vm: &mut Vm, this: Value, args: &[Value], set: bool) -> Res {
+    let mut line = Line::default();
     let cursor = data(vm, this, set, "forEach")?.cursor();
     let f = vm.callback(arg(args, 0))?;
     loop {
@@ -185,7 +187,7 @@ fn for_each(vm: &mut Vm, this: Value, args: &[Value], set: bool) -> Res {
         cursor.set(i + 1);
         if let Some((k, v)) = e {
             let mark = vm.mark();
-            vm.call_with(f, arg(args, 1), [if set { k } else { v }, k, this])?;
+            vm.call_by(&mut line, f, arg(args, 1), [if set { k } else { v }, k, this])?;
             vm.release(mark);
         }
     }

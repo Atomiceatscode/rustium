@@ -320,6 +320,49 @@ pub fn generate(vm: &mut Vm, code: &Code, ops: &[Op]) -> Option<Output> {
     Some(Output { bytes: g.asm.code, entries, inside, quick })
 }
 
+/// Code that calls the machine code of a function as other machine code would,
+/// for native code. Gives where in it the function returns to, too.
+pub fn bridge() -> Option<(Vec<u8>, usize)> {
+    if !as_expected() {
+        return None;
+    }
+    let mut a = Asm::default();
+    let (back, bail, leave) = (a.label(), a.label(), a.label());
+    for r in [RBX, RBP, R12, R13, R14, R15] {
+        a.push(r);
+    }
+    a.alu_int(MINUS, true, RSP, 56);
+    a.store(ENTRY, RDI);
+    // See `Bridge` for what it is given.
+    a.load(VM, M(RDI, offset_of!(Entry, vm) as i32));
+    a.load(ENV, M(RDI, offset_of!(Entry, env) as i32));
+    a.load(OBJS, M(RDI, offset_of!(Entry, objs) as i32));
+    a.load(ENVS, M(RDI, offset_of!(Entry, envs) as i32));
+    a.mov(R11, RDX);
+    a.load(RDX, M(RDI, offset_of!(Entry, regs) as i32));
+    a.mov(RAX, R8);
+    a.mov32(RDI, R9);
+    a.mov(R9, RSI);
+    a.load(R8, M(RAX, offset_of!(Closure, code) as i32));
+    a.address(RSI, back);
+    a.address(R10, bail);
+    a.jmp_reg(R9);
+    a.bind(back);
+    let at = a.code.len();
+    a.int32(RAX, super::LANDED);
+    a.jmp(leave);
+    a.bind(bail);
+    a.int32(RAX, super::REFUSED);
+    a.bind(leave);
+    a.alu_int(PLUS, true, RSP, 56);
+    for r in [R15, R14, R13, R12, RBP, RBX] {
+        a.pop(r);
+    }
+    a.ret();
+    a.finish();
+    Some((a.code, at))
+}
+
 impl Gen<'_> {
     /// Leaves the current instruction to someone else.
     fn slow(&mut self) -> Label {
@@ -956,7 +999,27 @@ impl Gen<'_> {
         let slow = self.slow();
         let (own, end) = (self.asm.label(), self.asm.label());
         let miss = if length { self.asm.label() } else { slow };
-        self.object(o);
+        let object = self.asm.label();
+        self.asm.load32(RAX, payload(o));
+        self.asm.alu_mem_int(CMP, true, tag(o), OBJ);
+        self.asm.jcc(Cc::E, object);
+        self.asm.alu_mem_int(CMP, true, tag(o), STR);
+        self.asm.jcc(Cc::NE, slow);
+        if length {
+            self.asm.mul_int(RAX, RAX, size_of::<StrCell>() as i32);
+            self.asm.alu_mem(PLUS, true, RAX, M(VM, (offset_of!(Vm, heap) + offset_of!(Heap, strs)) as i32 + self.vec.ptr));
+            self.asm.load32(RAX, M(RAX, offset_of!(StrCell, len) as i32));
+            self.asm.from_int(true, 0, RAX);
+            self.asm.store_int(tag(d), NUM);
+            self.asm.store_f64(payload(d), 0);
+            self.asm.jmp(end);
+        } else {
+            // The methods of strings are those of their prototype.
+            self.asm.load(RAX, M(VM, offset_of!(Vm, intrinsics) as i32 + self.vec.ptr));
+            self.asm.load32(RAX, M(RAX, crate::vm::P::String as i32 * 4));
+        }
+        self.asm.bind(object);
+        self.object_at(RAX);
         self.asm.load32(RCX, M(RAX, SHAPE));
         self.asm.alu_mem(CMP, false, RCX, cache(c, C_SHAPE));
         self.asm.jcc(Cc::NE, miss);

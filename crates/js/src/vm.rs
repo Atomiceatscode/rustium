@@ -223,7 +223,7 @@ pub const TICKS: u32 = 20_000;
 /// That of the running code is in the fields of the same names of [`Vm`]. The
 /// others are kept here.
 pub struct Realm {
-    intrinsics: Vec<ObjId>,
+    pub(crate) intrinsics: Vec<ObjId>,
     pub global: ObjId,
     pub global_this: ObjId,
     lexical_index: FastMap<Atom, u32>,
@@ -267,7 +267,7 @@ pub struct Vm {
     pub parked: Vec<Realm>,
     /// The realm of the code that called into the current one.
     pub caller: u32,
-    intrinsics: Vec<ObjId>,
+    pub(crate) intrinsics: Vec<ObjId>,
     pub global: ObjId,
     /// The value of `this` at the top level.
     pub global_this: ObjId,
@@ -336,6 +336,7 @@ pub struct Vm {
     pub sampling: bool,
     /// Where compiled functions are.
     pub(crate) machine_code: crate::jit::Pool,
+    pub(crate) bridge: Option<crate::jit::Bridge>,
     /// Native recursion must not go below this address.
     stack_limit: usize,
     pub(crate) empty_func: Rc<Func>,
@@ -414,6 +415,7 @@ impl Vm {
             ticks: TICKS,
             sampling: false,
             machine_code: Default::default(),
+            bridge: None,
             stack_limit: 0,
             empty_func: func,
             random: seed(),
@@ -698,6 +700,20 @@ impl Vm {
             f(self, self.realm, &mut roots);
             self.heap.check(&roots[before..], "host");
         }
+        // The numbers of objects and realms are used again, so the shapes of a
+        // realm that is gone must not be taken for those of another.
+        for s in [&mut self.arguments_shape, &mut self.match_shape] {
+            if retired.iter().any(|r| r.realm == s.0) {
+                s.0 = u32::MAX;
+            }
+        }
+        let mut pinned = vec![self.arguments_shape.1, self.match_shape.1, self.object_shape, self.array_shape, self.regexp_proto_shape];
+        pinned.extend(self.fn_shapes);
+        for r in &self.parked {
+            pinned.extend([r.object_shape, r.array_shape, r.regexp_proto_shape]);
+            pinned.extend(r.fn_shapes);
+        }
+        self.heap.shapes.pinned = pinned;
         for (callback, held) in self.heap.collect(all, roots.into_iter(), envs.into_iter(), &mut retired) {
             self.jobs.push_back(Job::Call(callback, vec![held]));
         }
@@ -892,10 +908,7 @@ impl Vm {
             code,
             env,
             home: None,
-            fields: Vec::new(),
             class: None,
-            default_constructor: false,
-            derived: false,
         };
         self.heap.allocated += 200;
         let o = self.heap.new_obj(shape, Kind::Closure(Box::new(c)));
@@ -994,7 +1007,7 @@ impl Vm {
     pub(crate) fn enter(&mut self, f: ObjId, base: usize, argc: usize, ret: u16, new_target: Value, entry: bool) -> Res<()> {
         let Kind::Closure(c) = &self.heap[f].kind else { return Err(self.type_error("not a function")) };
         let env = c.env;
-        let implicit = c.default_constructor;
+        let implicit = c.is_default();
         if implicit && new_target.is_undefined() {
             let n = self.function_name(f);
             return Err(self.type_error(format!("Class constructor {n} cannot be invoked without 'new'")));
@@ -1085,6 +1098,7 @@ impl Vm {
             macro_rules! write {
                 ($($f:ident)*) => { $((&raw mut (*to).$f).write($f);)* };
             }
+            let new_target = new_target.read();
             write!(code pc base env func new_target tries coroutine promise ret entry construct plain back);
             self.frames.set_len(n + 1);
         }
@@ -1145,6 +1159,14 @@ impl Vm {
     /// Calls any function from native code.
     pub fn call(&mut self, f: Value, this: Value, args: &[Value]) -> Res {
         let Value::Obj(id) = f else { return Err(self.not_callable(f)) };
+        let r = self.call_member(f, id, this, args);
+        if r.is_err() && !self.parked.is_empty() {
+            return r.or_else(|e| self.elsewhere(id, this, args, e));
+        }
+        r
+    }
+    #[inline(always)]
+    fn call_member(&mut self, f: Value, id: ObjId, this: Value, args: &[Value]) -> Res {
         if !self.parked.is_empty() {
             if let Some(r) = self.other_realm(id, this) {
                 let caller = self.caller;
@@ -1159,6 +1181,58 @@ impl Vm {
             }
         }
         self.call_here(f, id, this, args)
+    }
+    /// Members of the platform's objects also work on those of other realms.
+    /// Those written as scripts know only the objects of their own, so when one
+    /// complains, the same member that the object itself has gets its turn.
+    #[cold]
+    fn elsewhere(&mut self, f: ObjId, this: Value, args: &[Value], e: Value) -> Res {
+        let own = |vm: &Vm, f: ObjId| match &vm.heap[f].kind {
+            Kind::Closure(c) if c.unit.source.is_internal() => Some(c.realm),
+            Kind::Native(n) => Some(n.realm),
+            _ => None,
+        };
+        let (Some(realm), Value::Obj(o), Value::Obj(error)) = (own(self, f), this, e) else { return Err(e) };
+        if !matches!(self.heap[error].kind, Kind::Error { .. }) {
+            return Err(e);
+        }
+        let Some(Prop { value: Value::Str(m), .. }) = self.get_own(error, a::MESSAGE.into())? else { return Err(e) };
+        let m = self.heap.str(m).to_string();
+        if m != "Illegal invocation" && !m.starts_with("Cannot read properties of undefined") && !m.ends_with("is not a function") {
+            return Err(e);
+        }
+        let name = self.function_name(f).to_string();
+        let (part, name) = match name.split_once(' ') {
+            Some((p @ ("get" | "set"), n)) => (p, n),
+            _ => ("", &name[..]),
+        };
+        let key = PropKey::Str(self.heap.atoms.intern(name));
+        let o = match self.heap[o].kind {
+            Kind::Proxy { target: Some(t), .. } => t,
+            _ => o,
+        };
+        let mut next = self.proto_of(o);
+        while let Some(p) = next {
+            if matches!(self.heap[p].kind, Kind::Proxy { .. }) {
+                break;
+            }
+            if let Some(found) = self.get_own(p, key)? {
+                let member = match (part, found.value) {
+                    ("", v) => v,
+                    (_, Value::Obj(a)) => match self.heap[a].kind {
+                        Kind::Accessor { get, set } => if part == "get" { get } else { set },
+                        _ => break,
+                    },
+                    _ => break,
+                };
+                match member {
+                    Value::Obj(m) if own(self, m).is_some_and(|r| r != realm) => return self.call(member, this, args),
+                    _ => break,
+                }
+            }
+            next = self.proto_of(p);
+        }
+        Err(e)
     }
     fn call_here(&mut self, f: Value, id: ObjId, this: Value, args: &[Value]) -> Res {
         match &self.heap[id].kind {
@@ -1223,6 +1297,10 @@ impl Vm {
     pub fn is_idle(&self) -> bool {
         self.frames.is_empty()
     }
+    /// Whether no script of a page is running.
+    pub fn is_internal(&self) -> bool {
+        self.frames.iter().rev().all(|f| f.code.unit.source.is_internal())
+    }
     fn not_callable(&mut self, f: Value) -> Value {
         let what = self.describe(f);
         self.type_error(format!("{what} is not a function"))
@@ -1255,8 +1333,8 @@ impl Vm {
         self.check_stack()?;
         self.stack[at] = f;
         self.stack[at + 1] = this;
-        for (to, v) in self.stack[at + 2..at + 2 + N].iter_mut().zip(args) {
-            *to = v;
+        for (to, v) in self.stack[at + 2..at + 2 + N].iter_mut().zip(&args) {
+            *to = v.read();
         }
         self.run_closure(id, at, N, Value::Undefined)
     }
@@ -1270,7 +1348,7 @@ impl Vm {
             Ran::Through => {
                 self.top = at;
                 (self.callee, self.new_target, self.pc) = (callee, target, pc);
-                let v = out.read();
+                let v = out.solid();
                 self.keep(v);
                 return Ok(v);
             }
@@ -1330,8 +1408,8 @@ impl Vm {
                 (self.callee, self.new_target) = (callee, target);
                 r?
             }
-            Kind::Closure(c) if c.default_constructor => {
-                let o = if c.derived {
+            Kind::Closure(c) if c.is_default() => {
+                let o = if c.class.as_ref().is_some_and(|c| c.derived) {
                     let parent = self.super_constructor(f)?;
                     self.construct(parent, args, new_target)?
                 } else {
@@ -1411,13 +1489,13 @@ impl Vm {
     /// Gives a new object the fields and private methods of a class.
     pub(crate) fn init_fields(&mut self, f: ObjId, o: Value) -> Res<()> {
         let count = |vm: &Vm| match &vm.heap[f].kind {
-            Kind::Closure(c) => c.fields.len(),
+            Kind::Closure(c) => c.class.as_ref().map_or(0, |c| c.fields.len()),
             _ => 0,
         };
         for methods in [true, false] {
             for i in 0..count(self) {
                 let Kind::Closure(c) = &self.heap[f].kind else { continue };
-                let Field { key, init, kind } = c.fields[i];
+                let Some(&Field { key, init, kind }) = c.class.as_ref().and_then(|c| c.fields.get(i)) else { continue };
                 if (kind < 3) != methods {
                     continue;
                 }

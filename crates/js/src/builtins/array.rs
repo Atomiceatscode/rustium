@@ -2,6 +2,7 @@
 
 use crate::atoms as a;
 use crate::convert::MAX_SAFE;
+use crate::interp::Line;
 use crate::heap::*;
 use crate::string::Str;
 use crate::vm::*;
@@ -167,17 +168,23 @@ impl Vm {
     }
 
     /// The element at an index that may be a hole.
+    #[inline(always)]
     pub(crate) fn element(&mut self, o: ObjId, i: f64) -> Res<Option<Value>> {
         if i < u32::MAX as f64 {
             if let Some(v) = self.heap[o].list() {
-                if let Some(&v) = v.get(i as usize) {
+                if let Some(v) = v.get(i as usize) {
                     if !v.is_empty() {
+                        let v = v.solid();
                         self.keep(v);
                         return Ok(Some(v));
                     }
                 }
             }
         }
+        self.element_slow(o, i)
+    }
+    #[inline(never)]
+    fn element_slow(&mut self, o: ObjId, i: f64) -> Res<Option<Value>> {
         let k = self.index_key(i);
         if !self.has_property(o, k)? {
             return Ok(None);
@@ -247,15 +254,16 @@ impl Vm {
 // ---- construction -----------------------------------------------------
 
 fn from(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
+    let mut line = Line::default();
     let (items, f, t) = (arg(args, 0), arg(args, 1), arg(args, 2));
     if !f.is_undefined() {
         vm.callback(f)?;
     }
-    let map = |vm: &mut Vm, v: Value, i: f64| {
+    let mut map = |vm: &mut Vm, v: Value, i: f64| {
         if f.is_undefined() {
             Ok(v)
         } else {
-            vm.call_with(f, t, [v, Value::Num(i)])
+            vm.call_by(&mut line, f, t, [v, Value::Num(i)])
         }
     };
     if let Some(method) = vm.get_method(items, PropKey::Sym(SYM_ITERATOR))? {
@@ -417,6 +425,7 @@ enum Each {
 }
 
 fn each(vm: &mut Vm, this: Value, args: &[Value], kind: Each) -> Res {
+    let mut line = Line::default();
     let o = vm.to_object(this)?;
     let n = vm.length_of(o)?;
     let f = vm.callback(arg(args, 0))?;
@@ -431,7 +440,7 @@ fn each(vm: &mut Vm, this: Value, args: &[Value], kind: Each) -> Res {
     while i < n {
         let mark = vm.mark();
         if let Some(v) = vm.element(o, i)? {
-            let r = vm.call_with(f, t, [v, Value::Num(i), Value::Obj(o)])?;
+            let r = vm.call_by(&mut line, f, t, [v, Value::Num(i), Value::Obj(o)])?;
             match (kind, out) {
                 (Each::Map, Some(a)) => vm.create_index(a, i, r)?,
                 (Each::Filter, Some(a)) if vm.truthy(r) => {
@@ -454,6 +463,7 @@ fn each(vm: &mut Vm, this: Value, args: &[Value], kind: Each) -> Res {
 }
 
 fn find(vm: &mut Vm, this: Value, args: &[Value], index: bool, last: bool) -> Res {
+    let mut line = Line::default();
     let o = vm.to_object(this)?;
     let n = vm.length_of(o)?;
     let f = vm.callback(arg(args, 0))?;
@@ -462,7 +472,7 @@ fn find(vm: &mut Vm, this: Value, args: &[Value], index: bool, last: bool) -> Re
         let i = if last { n - 1.0 - k } else { k };
         let mark = vm.mark();
         let v = vm.at_index(o, i)?;
-        let r = vm.call_with(f, arg(args, 1), [v, Value::Num(i), Value::Obj(o)])?;
+        let r = vm.call_by(&mut line, f, arg(args, 1), [v, Value::Num(i), Value::Obj(o)])?;
         if vm.truthy(r) {
             return Ok(if index { Value::Num(i) } else { v });
         }
@@ -473,6 +483,7 @@ fn find(vm: &mut Vm, this: Value, args: &[Value], index: bool, last: bool) -> Re
 }
 
 fn reduce(vm: &mut Vm, this: Value, args: &[Value], right: bool) -> Res {
+    let mut line = Line::default();
     let o = vm.to_object(this)?;
     let n = vm.length_of(o)?;
     let f = vm.callback(arg(args, 0))?;
@@ -483,7 +494,7 @@ fn reduce(vm: &mut Vm, this: Value, args: &[Value], right: bool) -> Res {
         let mark = vm.mark();
         if let Some(v) = vm.element(o, i)? {
             let r = match acc {
-                Some(x) => vm.call_with(f, Value::Undefined, [x, v, Value::Num(i), Value::Obj(o)])?,
+                Some(x) => vm.call_by(&mut line, f, Value::Undefined, [x, v, Value::Num(i), Value::Obj(o)])?,
                 None => v,
             };
             acc = Some(r);
@@ -1064,6 +1075,7 @@ impl Vm {
 
     /// Sorts as `Array.prototype.sort` does, with `undefined` at the end.
     fn sort_values(&mut self, v: Vec<Value>, f: Value) -> Res<Vec<Value>> {
+        let mut line = Line::default();
         let total = v.len();
         let mut v: Vec<Value> = v.into_iter().filter(|v| !v.is_undefined()).collect();
         if f.is_undefined() {
@@ -1082,7 +1094,7 @@ impl Vm {
         } else {
             self.merge_sort(&mut v, &mut |vm, x, y| {
                 let mark = vm.mark();
-                let r = vm.call_with(f, Value::Undefined, [x, y])?;
+                let r = vm.call_by(&mut line, f, Value::Undefined, [x, y])?;
                 let n = vm.to_number(r)?;
                 vm.release(mark);
                 Ok(if n > 0.0 {

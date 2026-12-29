@@ -2,7 +2,7 @@
 
 use crate::bus::Bus;
 use crate::param::Values;
-use crate::Q;
+use crate::q;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -23,7 +23,7 @@ impl Schedule {
     /// The part of a quantum in which it is to be heard.
     pub fn span(&mut self, now: u64) -> Option<(usize, usize)> {
         let start = self.start.filter(|_| !self.done)?;
-        let end = now as f64 + Q as f64;
+        let end = now as f64 + q() as f64;
         let stop = self.stop.unwrap_or(f64::INFINITY);
         let from = (start.ceil() - now as f64).max(0.0);
         let to = (stop.ceil().min(end) - now as f64).max(0.0);
@@ -173,7 +173,7 @@ impl Tap {
         for (to, from) in self.channels.iter_mut().zip(&b.0) {
             to.extend(from);
         }
-        self.last += Q as u64;
+        self.last += q() as u64;
         self.trim();
     }
     fn set(&mut self, channels: usize, rate: f64) {
@@ -195,7 +195,7 @@ impl Tap {
             return Bus::default();
         }
         let step = self.rate / rate;
-        let need = (Q as f64 * step).ceil() as u64;
+        let need = (q() as f64 * step).ceil() as u64;
         // Neither too far behind nor before what is there.
         let far = (self.rate * 0.2) as u64;
         if *at < self.first || *at + need + far < self.last {
@@ -214,7 +214,7 @@ impl Tap {
                 *o = if f == 0.0 { a } else { a + (c.get(k + 1).copied().unwrap_or(a) - a) * f };
             }
         }
-        *at += (Q as f64 * step).round() as u64;
+        *at += (q() as f64 * step).round() as u64;
         out
     }
     /// What has come after frame `at`, of as many channels in turn as wanted

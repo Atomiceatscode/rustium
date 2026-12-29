@@ -76,6 +76,19 @@ impl Value {
         // SAFETY: references are valid.
         unsafe { Value::load(self) }
     }
+    /// Copies a value so that it can be stored in one piece: what copies it
+    /// again soon will read it as one.
+    #[inline(always)]
+    pub(crate) fn solid(&self) -> Value {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: a value has the size and alignment of two words.
+        unsafe {
+            let p = self as *const Value as *const i64;
+            std::mem::transmute(std::arch::x86_64::_mm_set_epi64x(p.add(1).read_volatile(), p.read_volatile()))
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        *self
+    }
     pub fn is_undefined(self) -> bool {
         matches!(self, Value::Undefined)
     }
@@ -253,6 +266,8 @@ pub struct Shapes {
     /// Shapes that objects got from all properties of another: the shapes of
     /// both, the epoch if it matters, and the result.
     joined: Vec<(ShapeId, ShapeId, u32, ShapeId)>,
+    /// Shapes that are kept because something outside the heap has them.
+    pub(crate) pinned: Vec<ShapeId>,
     /// The properties that were looked for last. Shared shapes never change,
     /// and their numbers aren't used again.
     found: Vec<Cell<Found>>,
@@ -269,7 +284,7 @@ impl Shapes {
     fn sweep(&mut self, used: impl Iterator<Item = ShapeId>) {
         let mut live = vec![false; self.list.0.len()];
         let mut todo: Vec<ShapeId> = Vec::new();
-        for s in used.chain(self.roots.values().copied()).chain([ShapeId(1)]) {
+        for s in used.chain(self.roots.values().copied()).chain(self.pinned.iter().copied()).chain([ShapeId(1)]) {
             if s.0 != 0 && live.get_mut(s.i()).is_some_and(|l| !std::mem::replace(l, true)) {
                 todo.push(s);
             }
@@ -572,13 +587,24 @@ pub struct Closure {
     pub code: Option<Rc<Code>>,
     pub env: EnvId,
     pub home: Option<ObjId>,
+    /// What only classes have. Most functions are not, and there are many.
+    pub class: Option<Box<ClassPart>>,
+}
+/// What the constructor of a class knows of it.
+pub struct ClassPart {
     pub fields: Vec<Field>,
-    /// Source range of the class, for class constructors.
-    pub class: Option<(u32, u32)>,
+    /// Where the class is in the source.
+    pub range: (u32, u32),
     /// A class constructor that was not written out.
     pub default_constructor: bool,
     /// The class has an `extends` clause.
     pub derived: bool,
+}
+impl Closure {
+    /// Whether this is a class constructor that was not written out.
+    pub fn is_default(&self) -> bool {
+        self.class.as_ref().is_some_and(|c| c.default_constructor)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -962,6 +988,8 @@ enum StrData {
 
 pub struct StrCell {
     data: StrData,
+    /// How long it is, for machine code.
+    pub(crate) len: u32,
     atom: Option<Atom>,
 }
 
@@ -1042,7 +1070,7 @@ struct Marks {
 pub struct Heap {
     pub objs: Vec<Object>,
     free_objs: Places,
-    strs: Vec<StrCell>,
+    pub(crate) strs: Vec<StrCell>,
     free_strs: Places,
     pub envs: Vec<Env>,
     free_envs: Places,
@@ -1224,7 +1252,13 @@ impl Heap {
     }
 
     fn new_cell(&mut self, data: StrData) -> StrId {
-        let c = StrCell { data, atom: None };
+        let len = match &data {
+            StrData::Flat(s) => s.len() as u32,
+            StrData::Short(n, _) => *n as u32,
+            StrData::Rope(_, _, n) => *n,
+            StrData::Free => 0,
+        };
+        let c = StrCell { data, len, atom: None };
         let id = match self.free_strs.pop() {
             Some(i) => {
                 self.strs[i as usize] = c;
@@ -1340,12 +1374,7 @@ impl Heap {
     // ---- strings ------------------------------------------------------
 
     pub fn str_len(&self, id: StrId) -> usize {
-        match &self.strs[id.i()].data {
-            StrData::Flat(s) => s.len(),
-            StrData::Short(n, _) => *n as usize,
-            StrData::Rope(_, _, n) => *n as usize,
-            StrData::Free => 0,
-        }
+        self.strs[id.i()].len as usize
     }
 
     /// The contents of a string, flattening it if needed.
@@ -1755,7 +1784,7 @@ impl Heap {
         match k {
             Kind::Closure(c) => {
                 one(c.home.into());
-                for f in &c.fields {
+                for f in c.class.iter().flat_map(|c| &c.fields) {
                     one(f.init.into());
                     one(f.key);
                 }

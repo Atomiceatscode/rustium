@@ -1013,7 +1013,13 @@ pub(crate) fn output_default(core: &Core, n: NodeId) -> String {
 /// `text` of scripts, options, titles and links.
 fn get_text_member(vm: &mut Vm, this: Value, _: &[Value]) -> Res {
     let n = element(vm, this)?;
-    let s = core(vm).doc.text_content(n);
+    let doc = &core(vm).doc;
+    let s = if doc.is_html(n, "script") || doc.is_html(n, "title") {
+        // What elements in it say does not count.
+        doc.children(n).iter().filter_map(|&c| if let NodeData::Text(t) = &doc.node(c).data { Some(&**t) } else { None }).collect()
+    } else {
+        doc.text_content(n)
+    };
     string(vm, s)
 }
 /// The text for an element, which must be a trusted one for scripts.
@@ -1811,7 +1817,31 @@ const HTML_ELEMENT: &[M] = &[
     }),
     M::Attr("enterKeyHint", "enterkeyhint", Keyword(&["enter", "done", "go", "next", "previous", "search", "send"], "", "")),
     M::Attr("inputMode", "inputmode", Keyword(&["none", "text", "tel", "url", "email", "numeric", "decimal", "search"], "", "")),
-    M::Attr("autocapitalize", "autocapitalize", Text),
+    M::GetSet(
+        "autocapitalize",
+        |vm, this, _| {
+            let n = element(vm, this)?;
+            let core = core(vm);
+            // Fields do what their form says.
+            let own = |n: NodeId| core.doc.attr(n, "autocapitalize").filter(|v| !v.is_empty()).map(str::to_string);
+            let fields = ["button", "fieldset", "input", "output", "select", "textarea"];
+            let v = own(n).or_else(|| crate::forms::form_of(&core.doc, n).filter(|_| fields.iter().any(|f| core.doc.is_html(n, f))).and_then(own));
+            let v = v.map(|v| match v.to_ascii_lowercase().as_str() {
+                "off" | "none" => "none",
+                "characters" => "characters",
+                "words" => "words",
+                _ => "sentences",
+            });
+            Ok(vm.new_str(v.unwrap_or("")))
+        },
+        |vm, this, args| {
+            let n = element(vm, this)?;
+            let v = text(vm, args, 0)?;
+            core(vm).set_attribute(n, "autocapitalize", &v);
+            settle(vm);
+            Ok(Value::Undefined)
+        },
+    ),
     M::Attr("popover", "popover", Nullable),
     M::GetSet(
         "hidden",
@@ -1926,14 +1956,34 @@ const HTML_ELEMENT: &[M] = &[
         let n = element(vm, this)?;
         let s = text_or_empty(vm, args, 0)?;
         let core = core(vm);
-        let Some(p) = core.doc.parent(n) else { return Ok(Value::Undefined) };
+        let Some(p) = core.doc.parent(n) else {
+            return Err(failed(vm, "NoModificationAllowedError", "The element has no parent."));
+        };
         let mut f = text_fragment(core, &s);
         if core.doc.children(f).is_empty() {
             f = core.doc.create(NodeData::Text(String::new()));
         }
-        let next = core.doc.next_sibling(n);
+        let (prev, next) = (core.doc.prev_sibling(n), core.doc.next_sibling(n));
         core.remove(n);
         core.insert(p, f, next);
+        // Text on both sides grows together with the new.
+        let text_at = |core: &Core, n: Option<NodeId>| n.filter(|&n| matches!(core.doc.node(n).data, NodeData::Text(_)));
+        let last = match next {
+            Some(m) => core.doc.prev_sibling(m),
+            None => core.doc.children(p).last().copied(),
+        };
+        for n in [last, prev] {
+            let Some(a) = text_at(core, n) else { continue };
+            let after = core.doc.next_sibling(a);
+            let Some(b) = text_at(core, after) else { continue };
+            let more = match &core.doc.node(b).data {
+                NodeData::Text(t) => t.clone(),
+                _ => continue,
+            };
+            let len = super::range::length(core, a);
+            super::node::replace_data(core, a, len, 0, &more);
+            core.remove(b);
+        }
         settle(vm);
         Ok(Value::Undefined)
     }),

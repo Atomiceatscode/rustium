@@ -3,7 +3,7 @@
 use crate::bus::{Block, Bus};
 use crate::fft::Fft;
 use crate::param::Values;
-use crate::Q;
+use crate::{q, zeros};
 use std::f64::consts::PI;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -111,7 +111,7 @@ impl Biquad {
         let at = |i: usize| [0, 1, 2, 3].map(|k| values[k].at(i));
         let mut coefficients = vec![self.coefficients(at(0), rate)];
         if !steady {
-            coefficients.extend((1..Q).map(|i| self.coefficients(at(i), rate)));
+            coefficients.extend((1..q()).map(|i| self.coefficients(at(i), rate)));
         }
         for (c, (o, p)) in out.0.iter_mut().zip(&mut self.past).enumerate() {
             let from = input.0.get(c);
@@ -183,47 +183,47 @@ struct Convolver {
     /// Those of the input, the last one at `at`.
     past: Vec<(Vec<f32>, Vec<f32>)>,
     at: usize,
-    last: Block,
+    /// The last samples, as many as are transformed at once.
+    last: Vec<f32>,
 }
-const N: usize = 2 * Q;
 impl Convolver {
     fn new(response: &[f32], scale: f32, fft: &Fft) -> Convolver {
-        let pieces: Vec<_> = response.chunks(Q).map(|c| {
-            let (mut re, mut im) = (vec![0.0; N], vec![0.0; N]);
+        let (q, n) = (q(), fft.size());
+        let pieces: Vec<_> = response.chunks(q).map(|c| {
+            let (mut re, mut im) = (vec![0.0; n], vec![0.0; n]);
             re.iter_mut().zip(c).for_each(|(r, x)| *r = x * scale);
             fft.run(&mut re, &mut im, false);
-            re.truncate(Q + 1);
-            im.truncate(Q + 1);
+            re.truncate(n / 2 + 1);
+            im.truncate(n / 2 + 1);
             (re, im)
         }).collect();
-        let past = vec![(vec![0.0; Q + 1], vec![0.0; Q + 1]); pieces.len().max(1)];
-        Convolver { pieces, past, at: 0, last: [0.0; Q] }
+        let past = vec![(vec![0.0; n / 2 + 1], vec![0.0; n / 2 + 1]); pieces.len().max(1)];
+        Convolver { pieces, past, at: 0, last: vec![0.0; n] }
     }
     fn run(&mut self, x: &Block, fft: &Fft) -> Block {
-        let (mut re, mut im) = (vec![0.0; N], vec![0.0; N]);
-        re[..Q].copy_from_slice(&self.last);
-        re[Q..].copy_from_slice(x);
-        self.last = *x;
+        let (q, n) = (q(), fft.size());
+        self.last.copy_within(q.., 0);
+        self.last[n - q..].copy_from_slice(x);
+        let (mut re, mut im) = (self.last.clone(), vec![0.0; n]);
         fft.run(&mut re, &mut im, false);
         self.at = (self.at + self.past.len() - 1) % self.past.len();
         let p = &mut self.past[self.at];
-        p.0.copy_from_slice(&re[..Q + 1]);
-        p.1.copy_from_slice(&im[..Q + 1]);
-        let (mut re, mut im) = (vec![0.0f32; N], vec![0.0f32; N]);
+        p.0.copy_from_slice(&re[..n / 2 + 1]);
+        p.1.copy_from_slice(&im[..n / 2 + 1]);
+        let (mut re, mut im) = (vec![0.0f32; n], vec![0.0f32; n]);
         for (k, (hr, hi)) in self.pieces.iter().enumerate() {
             let (xr, xi) = &self.past[(self.at + k) % self.past.len()];
-            for i in 0..=Q {
+            for i in 0..=n / 2 {
                 re[i] += xr[i] * hr[i] - xi[i] * hi[i];
                 im[i] += xr[i] * hi[i] + xi[i] * hr[i];
             }
         }
-        for i in 1..Q {
-            (re[N - i], im[N - i]) = (re[i], -im[i]);
+        for i in 1..n / 2 {
+            (re[n - i], im[n - i]) = (re[i], -im[i]);
         }
         fft.run(&mut re, &mut im, true);
-        let mut out = [0.0; Q];
-        out.iter_mut().zip(&re[Q..]).for_each(|(o, x)| *o = x / N as f32);
-        out
+        // The rest is mixed up with what comes around from the other end.
+        re[n - q..].iter().map(|x| x / n as f32).collect()
     }
 }
 
@@ -260,7 +260,7 @@ impl Room {
         } else {
             1.0
         } as f32;
-        let fft = Fft::new(N);
+        let fft = Fft::new((2 * q()).next_power_of_two());
         let make = || response.iter().map(|r| Convolver::new(r, scale, &fft)).collect::<Vec<_>>();
         Room { ways: make(), right: if response.len() <= 2 { make() } else { Vec::new() }, tail: 0, wide: false, fft: Some(fft) }
     }
@@ -276,7 +276,7 @@ impl Room {
             self.tail = length;
             self.wide = input.len() > 1;
         }
-        let none = [0.0; Q];
+        let none = zeros();
         let left = input.0.first().unwrap_or(&none);
         let right = input.0.get(1).unwrap_or(left);
         let plus = |a: Block, b: Block| { let mut a = a; a.iter_mut().zip(&b).for_each(|(a, b)| *a += b); a };

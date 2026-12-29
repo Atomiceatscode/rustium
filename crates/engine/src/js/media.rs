@@ -10,9 +10,9 @@ use rustium_audio::Tap;
 use std::sync::{Arc, Mutex};
 
 pub(crate) struct Media {
-    player: Player,
+    player: Arc<Player>,
+    feed: Arc<Mutex<Feed>>,
     node: NodeId,
-    sources: HashMap<u32, Source>,
     /// The number of the last picture taken from the player.
     seen: u64,
     /// Whether a poster is shown instead.
@@ -22,6 +22,12 @@ pub(crate) struct Media {
     pub clean: bool,
     /// Where the sound goes, if an audio context has it.
     tap: Option<Arc<Mutex<Tap>>>,
+}
+
+/// What goes into a player, which may come from a worker.
+struct Feed {
+    player: Arc<Player>,
+    sources: HashMap<u32, Source>,
     /// Whether a media source has ended, so that all streams last as long as
     /// the longest.
     ended: bool,
@@ -29,6 +35,19 @@ pub(crate) struct Media {
     whole: bool,
     /// What files have said about their keys, until scripts are told.
     secrets: Vec<(&'static str, Vec<u8>)>,
+}
+/// Players on their way to workers.
+type Shared = (Arc<Player>, Arc<Mutex<Feed>>);
+static SHARED: Mutex<Vec<(u32, Shared)>> = Mutex::new(Vec::new());
+
+/// Makes room for the player of an element, or of one elsewhere.
+fn install(vm: &mut Vm, node: NodeId, shared: impl FnOnce(&Core, u32) -> Shared) -> u32 {
+    js(vm).next_id += 1;
+    let id = js(vm).next_id;
+    let core = core(vm);
+    let (player, feed) = shared(core, id);
+    core.media.insert(id, Media { player, feed, node, seen: 0, hidden: false, picture: None, clean: true, tap: None });
+    id
 }
 
 /// Where data comes from: the file of the element, or a source buffer.
@@ -88,6 +107,12 @@ impl Media {
             }
         }));
     }
+    fn feed(&self) -> std::sync::MutexGuard<'_, Feed> {
+        self.feed.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Feed {
     /// The source with a number, which may be new. The file is 0.
     fn source(&mut self, n: u32) -> &mut Source {
         self.sources.entry(n).or_insert_with(|| Source {
@@ -286,19 +311,38 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         }),
         M::Fn("mediaNew", 1, |vm, _, args| {
             let node = node_arg(vm, args, 0)?;
-            js(vm).next_id += 1;
-            let id = js(vm).next_id;
-            let core = core(vm);
-            let (deliver, load) = (core.env.fetcher.deliver(), core.load);
-            let player = Player::new(move || deliver(Reply { load, kind: Load::Media(id), result: Ok(Payload::Nothing) }));
-            let m = Media { player, node, sources: HashMap::default(), seen: 0, hidden: false, picture: None, clean: true, tap: None, ended: false, whole: false, secrets: Vec::new() };
-            core.media.insert(id, m);
+            let id = install(vm, node, |core, id| {
+                let (deliver, load) = (core.env.fetcher.deliver(), core.load);
+                let player = Arc::new(Player::new(move || deliver(Reply { load, kind: Load::Media(id), result: Ok(Payload::Nothing) })));
+                let feed = Feed { player: player.clone(), sources: HashMap::default(), ended: false, whole: false, secrets: Vec::new() };
+                (player, Arc::new(Mutex::new(feed)))
+            });
             Ok(Value::Num(id as f64))
+        }),
+        // A number by which another thread gets at a player, and the player for
+        // such a number.
+        M::Fn("mediaShare", 1, |vm, _, args| {
+            static LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let m = media(vm, args)?;
+            let shared = (m.player.clone(), m.feed.clone());
+            let n = LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            SHARED.lock().unwrap_or_else(|e| e.into_inner()).push((n, shared));
+            Ok(Value::Num(n as f64))
+        }),
+        M::Fn("mediaJoin", 1, |vm, _, args| {
+            let n = vm.to_uint32(arg(args, 0))?;
+            let mut all = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(i) = all.iter().position(|s| s.0 == n) else { return Ok(Value::Null) };
+            let shared = all.swap_remove(i).1;
+            drop(all);
+            let node = NodeId(0);
+            Ok(Value::Num(install(vm, node, |_, _| shared) as f64))
         }),
         M::Fn("mediaDrop", 1, |vm, _, args| {
             let id = vm.to_uint32(arg(args, 0))?;
             let core = core(vm);
             if let Some(m) = core.media.remove(&id) {
+                m.player.play(false);
                 core.res.images.remove(&format!("video:{}", m.node.0));
                 core.mark(Dirty::Layout);
             }
@@ -313,7 +357,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
             let (offset, from, to) = (number(vm, args, 3)?, number(vm, args, 4)?, number(vm, args, 5)?);
             let sequence = vm.truthy(arg(args, 6));
             let mut w = Window { offset, from, to, sequence };
-            let r = media(vm, args)?.push(source, &bytes, &mut w);
+            let r = media(vm, args)?.feed().push(source, &bytes, &mut w);
             let ok = r.is_ok();
             if let Err(Broken(why)) = &r {
                 core(vm).log("error", &format!("A media file cannot be played: {why}."));
@@ -335,7 +379,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         }),
         // What was said about keys since the last time: the kind and the data.
         M::Fn("mediaSecrets", 1, |vm, _, args| {
-            let l = std::mem::take(&mut media(vm, args)?.secrets);
+            let l = std::mem::take(&mut media(vm, args)?.feed().secrets);
             let mark = vm.mark();
             let mut out = Vec::new();
             for (kind, data) in l {
@@ -370,7 +414,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         M::Fn("mediaReset", 2, |vm, _, args| {
             let source = vm.to_uint32(arg(args, 1))?;
             let other = vm.truthy(arg(args, 2));
-            if let Some(s) = media(vm, args)?.sources.get_mut(&source) {
+            if let Some(s) = media(vm, args)?.feed().sources.get_mut(&source) {
                 if other { s.demuxer = Demuxer::strict() } else { s.demuxer.reset() }
                 (s.last, s.need_key, s.fresh) = ([None; 2], [true; 2], true);
             }
@@ -381,7 +425,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         M::Fn("mediaRemove", 4, |vm, _, args| {
             let source = vm.to_uint32(arg(args, 1))?;
             let (from, to) = (number(vm, args, 2)?, number(vm, args, 3)?);
-            let m = media(vm, args)?;
+            let mut m = media(vm, args)?.feed();
             let has = m.sources.get(&source).map_or([false; 2], |s| s.has);
             for k in (0..2).filter(|&k| has[k]) {
                 m.player.remove(k == 1, from, if to.is_nan() { f64::INFINITY } else { to });
@@ -394,13 +438,13 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         // Begins and ends of what is there, for a source or for all.
         M::Fn("mediaBuffered", 1, |vm, _, args| {
             let source = if arg(args, 1).is_undefined() { None } else { Some(vm.to_uint32(arg(args, 1))?) };
-            let r = media(vm, args)?.ranges(source);
+            let r = media(vm, args)?.feed().ranges(source);
             list(vm, r.into_iter().flat_map(|r| [r.0, r.1]))
         }),
         // When the last frame of a source is shown.
         M::Fn("mediaLast", 2, |vm, _, args| {
             let source = vm.to_uint32(arg(args, 1))?;
-            let m = media(vm, args)?;
+            let mut m = media(vm, args)?.feed();
             let has = m.sources.get(&source).map_or([false; 2], |s| s.has);
             let all = [false, true].iter().filter(|&&v| has[v as usize]).filter_map(|&v| m.player.last(v));
             Ok(Value::Num(all.fold(0.0, f64::max)))
@@ -408,7 +452,7 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         // When the longest stream of a source ends.
         M::Fn("mediaEnd", 2, |vm, _, args| {
             let source = vm.to_uint32(arg(args, 1))?;
-            let m = media(vm, args)?;
+            let mut m = media(vm, args)?.feed();
             let has = m.has(Some(source));
             let ends = [false, true].into_iter().filter(|&v| has[v as usize]).filter_map(|v| m.player.ranges(v).last().map(|r| r.1));
             Ok(Value::Num(ends.fold(0.0, f64::max)))
@@ -416,21 +460,23 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
         // Whether only a part of a piece with packets has come.
         M::Fn("mediaWithin", 2, |vm, _, args| {
             let source = vm.to_uint32(arg(args, 1))?;
-            Ok(Value::Bool(media(vm, args)?.source(source).demuxer.is_within()))
+            let within = media(vm, args)?.feed().source(source).demuxer.is_within();
+            Ok(Value::Bool(within))
         }),
         // Where the next piece goes if they follow each other. Without a
         // time, it goes where the last one ended.
         M::Fn("mediaPlace", 2, |vm, _, args| {
             let source = vm.to_uint32(arg(args, 1))?;
             let to = if arg(args, 2).is_undefined() { None } else { Some(number(vm, args, 2)?) };
-            let s = media(vm, args)?.source(source);
+            let mut feed = media(vm, args)?.feed();
+            let s = feed.source(source);
             s.end = to.unwrap_or(s.end);
             (s.last, s.need_key, s.fresh) = ([None; 2], [true; 2], true);
             Ok(Value::Undefined)
         }),
         M::Fn("mediaBytes", 2, |vm, _, args| {
             let source = vm.to_uint32(arg(args, 1))?;
-            let m = media(vm, args)?;
+            let mut m = media(vm, args)?.feed();
             let has = m.sources.get(&source).map_or([false; 2], |s| s.has);
             let n: usize = [false, true].iter().filter(|&&v| has[v as usize]).map(|&v| m.player.bytes(v)).sum();
             Ok(Value::Num(n as f64))
@@ -445,8 +491,9 @@ pub(super) fn natives(vm: &mut Vm, o: ObjId) {
                 "volume" => m.player.set_volume(v as f32),
                 "complete" => {
                     m.player.complete(v != 0.0);
-                    m.ended = v != 0.0 && !m.sources.contains_key(&0);
-                    m.whole = v != 0.0 && m.sources.contains_key(&0);
+                    let mut f = m.feed();
+                    let file = f.sources.contains_key(&0);
+                    (f.ended, f.whole) = (v != 0.0 && !file, v != 0.0 && file);
                 }
                 "clean" => {
                     m.clean = v != 0.0;

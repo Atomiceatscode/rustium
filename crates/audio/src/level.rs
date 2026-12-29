@@ -3,7 +3,7 @@
 use crate::bus::{Bus, Meaning};
 use crate::fft::Fft;
 use crate::param::Values;
-use crate::Q;
+use crate::{q, zeros};
 use std::f64::consts::PI;
 
 /// `DynamicsCompressorNode`
@@ -62,19 +62,19 @@ impl Compressor {
             }
             self.tail -= 1;
         } else {
-            self.tail = ahead / Q + 1;
+            self.tail = ahead / q() + 1;
         }
         let n = if input.is_empty() { self.past.len() } else { input.len() };
         self.past.resize(n, vec![0.0; ahead]);
         for (c, p) in self.past.iter_mut().enumerate() {
-            p.extend(input.0.get(c).unwrap_or(&[0.0; Q]));
+            p.extend(input.0.get(c).unwrap_or(&zeros()));
         }
         let bend = Bend { threshold: v[0].first() as f64, knee: v[1].first() as f64, ratio: (v[2].first() as f64).max(1.0) };
         let makeup = (1.0 / bend.at(1.0)).powf(0.6);
         let ease = |seconds: f32| 1.0 - (-1.0 / (seconds as f64 * rate).max(1.0)).exp();
         let (attack, release, down, up) = (ease(v[3].first()), ease(v[4].first()), ease(0.0005), ease(0.005));
         let mut out = Bus::silent(n);
-        for i in 0..Q {
+        for i in 0..q() {
             let level = input.0.iter().map(|c| (c[i] as f64).abs()).fold(0.0, f64::max);
             let wanted = if level < 0.0001 { 1.0 } else { bend.at(level) / level };
             // Short peaks are smoothed a little first.
@@ -85,7 +85,7 @@ impl Compressor {
                 o[i] = p[i] * g;
             }
         }
-        self.past.iter_mut().for_each(|p| drop(p.drain(..Q)));
+        self.past.iter_mut().for_each(|p| drop(p.drain(..q())));
         self.reduction = (20.0 * self.gain.max(1e-6).log10()) as f32;
         out
     }
@@ -120,9 +120,11 @@ impl Analyser {
         }
     }
     pub(crate) fn hear(&mut self, b: &Bus) {
-        let x = if b.is_empty() { [0.0; Q] } else { b.mixed(1, Meaning::Speakers).0[0] };
-        self.past[self.at..self.at + Q].copy_from_slice(&x);
-        self.at = (self.at + Q) % self.past.len();
+        let x = if b.is_empty() { zeros() } else { b.mixed(1, Meaning::Speakers).0.swap_remove(0) };
+        for x in x {
+            self.past[self.at] = x;
+            self.at = (self.at + 1) % self.past.len();
+        }
     }
     pub fn wave(&self) -> Vec<f32> {
         let n = self.past.len();

@@ -177,7 +177,12 @@ impl Core {
                 }
             }
             "style" => self.refresh_sheet(parent),
-            "script" if self.scripting => self.after.push_back(After::Script(parent)),
+            "script" if self.scripting => {
+                // It runs before those that came into it.
+                let inner = |a: &After| matches!(a, After::Script(n) if self.doc.parent(*n) == Some(parent));
+                let at = self.after.iter().position(inner).unwrap_or(self.after.len());
+                self.after.insert(at, After::Script(parent));
+            }
             _ => {}
         }
     }
@@ -477,7 +482,9 @@ impl Core {
             self.slot_attribute(n, &name, old.as_deref(), new.as_deref());
         }
         if ns == Namespace::Null && !same && self.in_page(n) {
-            self.touch(|s, t, doc| s.touch_attribute(t, doc, n, &name, old.as_deref(), new.as_deref()));
+            let quiet = name != "id" && self.doc.element(n).is_some_and(|e| e.ns == Namespace::Html) && (name == "style" || rustium_css::is_silent(&name));
+            let f = |s: &rustium_css::cascade::Stylist, t: &mut rustium_css::Touched, doc: &rustium_dom::Document| s.touch_attribute(t, doc, n, &name, old.as_deref(), new.as_deref());
+            if quiet { self.touch_styles(f) } else { self.touch(f) }
         }
         let Some(e) = self.doc.element(n) else { return };
         let (was, has) = (old.is_some(), new.is_some());
@@ -581,7 +588,7 @@ impl Core {
                 }
             }
             ("base", "href") => self.rebase(),
-            ("script", "src" | "href") if self.scripting => self.after.push_back(After::Script(n)),
+            ("script", "src" | "href") if self.scripting && has => self.after.push_back(After::Script(n)),
             _ => {}
         }
     }

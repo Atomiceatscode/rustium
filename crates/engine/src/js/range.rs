@@ -39,7 +39,7 @@ pub(crate) fn compare(doc: &Document, a: Place, b: Place) -> Option<Ordering> {
     })
 }
 
-fn length(core: &Core, n: NodeId) -> u32 {
+pub(super) fn length(core: &Core, n: NodeId) -> u32 {
     char_data(core, n).map_or_else(|| core.doc.children(n).len() as u32, units)
 }
 
@@ -250,9 +250,8 @@ fn delete_contents(vm: &mut Vm, this: Value) -> Res<()> {
     Ok(())
 }
 
-fn take_contents(vm: &mut Vm, this: Value) -> Res<NodeId> {
-    let r = live(vm, this)?;
-    let (s, e) = (r.start.get(), r.end.get());
+/// A doctype can't be in a fragment.
+fn check_doctype(vm: &mut Vm, s: Place, e: Place) -> Res<()> {
     let doc = &core(vm).doc;
     let top = common(doc, s.0, e.0);
     if matches!(doc.node(top).data, NodeData::Document) {
@@ -261,6 +260,11 @@ fn take_contents(vm: &mut Vm, this: Value) -> Res<NodeId> {
             return Err(failed(vm, "HierarchyRequestError", "A doctype cannot be taken out."));
         }
     }
+    Ok(())
+}
+fn take_contents(vm: &mut Vm, this: Value) -> Res<NodeId> {
+    let r = live(vm, this)?;
+    check_doctype(vm, r.start.get(), r.end.get())?;
     let (f, at) = contents(vm, r.start.get(), r.end.get(), true);
     r.start.set(at);
     r.end.set(at);
@@ -1025,6 +1029,7 @@ pub(super) const DEFS: &[Def] = &[
             }),
             M::Fn("cloneContents", 0, |vm, this, _| {
                 let (s, e) = ends(vm, this)?;
+                check_doctype(vm, s, e)?;
                 let (f, _) = contents(vm, s, e, false);
                 Ok(wrap(vm, f))
             }),
@@ -1223,6 +1228,11 @@ pub(super) const DEFS: &[Def] = &[
                 let Some((s, e)) = selection_range(vm) else { return Ok(Value::Bool(false)) };
                 let doc = &core(vm).doc;
                 let Some(p) = doc.parent(n).filter(|_| doc.root(n) == doc.root(s.0)) else { return Ok(Value::Bool(false)) };
+                // What has no place in a shadow tree is nowhere to be selected.
+                let top = std::iter::successors(Some(n), |&n| doc.flat_parent(n)).last();
+                if top != Some(doc.page) && top != doc.document_element() && doc.root(n) == doc.page {
+                    return Ok(Value::Bool(false));
+                }
                 let i = doc.index(n) as u32;
                 let (from, to) = ((p, i), (p, i + 1));
                 let less = |a, b| compare(doc, a, b) == Some(Ordering::Less);

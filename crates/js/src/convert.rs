@@ -620,7 +620,7 @@ impl Vm {
         match &self.heap[o].kind {
             Kind::Array { .. } => return "[object Array]".into(),
             Kind::Closure(c) => {
-                let (start, end) = c.class.unwrap_or((c.func.start, c.func.end));
+                let (start, end) = c.class.as_ref().map_or((c.func.start, c.func.end), |c| c.range);
                 return c.unit.source.text.get(start as usize..end as usize).unwrap_or("").to_string();
             }
             Kind::Proxy { .. } => return "#<Object>".into(),

@@ -182,6 +182,7 @@ register('watchLazy', (e) => {
 
 function startMedia(e, url, object, fail) {
   const s = media(e), turn = s.turn;
+  if (sourceHandles.has(object) && (sourceHandles.get(object).gone || sourceHandles.get(object).loaded)) { fail('The media source is in use.'); return; }
   s.id = N.mediaNew(e);
   if (s.tap !== undefined) N.audio(['divert', s.tap, s.id]);
   playing.set(s.id, e);
@@ -197,6 +198,7 @@ function startMedia(e, url, object, fail) {
     openSource(source, e);
     return;
   }
+  if (sourceHandles.has(object)) { s.source = object; holdLoad(s, false); joinSource(object, e); return; }
   if (isStream(object)) { s.stop = () => s.live?.stop(); startStream(e, object); return; }
   if (object instanceof Blob) url = URL.createObjectURL(object);
   const begin = () => {
@@ -246,6 +248,7 @@ function startMedia(e, url, object, fail) {
 }
 /** Something went wrong in the middle. */
 function breakMedia(e, code, why) {
+  if (isFar(e)) { e.say('break', code, why); return; }
   const s = media(e);
   if (s.error) return;
   s.stop?.(); s.stop = null;
@@ -261,11 +264,19 @@ function breakMedia(e, code, why) {
 function feedMedia(e, source, bytes, offset, from, to, sequence) {
   const s = media(e);
   const [ok, moved, duration, width, height, sound, picture, playable] = N.mediaPush(s.id, source, bytes, offset, from, to, sequence);
-  tellSecrets(e, s);
+  if (!isFar(e)) tellSecrets(e, s);
   if (duration === undefined) return [ok, moved];
   if (!playable) return [false, moved];
+  if (isFar(e)) return [ok, moved, { duration, width, height }, () => e.say('has', duration, width, height, sound, picture)];
   s.sound ||= sound; s.picture ||= picture;
-  const use = () => {
+  const use = () => nowHas(e, duration, width, height, picture);
+  // For files, what they say of themselves counts at once.
+  if (source === 0) use();
+  return [ok, moved, { duration, width, height }, use];
+}
+/** An element knows what its media is like. */
+function nowHas(e, duration, width, height, picture) {
+    const s = media(e);
     // Later on, the pictures tell when they have another size.
     const resized = picture && s.ready === 0;
     if (resized) { s.width = width; s.height = height; }
@@ -279,10 +290,6 @@ function feedMedia(e, source, bytes, offset, from, to, sequence) {
       s.until = until;
       if (s.start > 0 || from > 0) { const t = s.start > 0 ? s.start : from; s.start = 0; seekMedia(e, t); }
     }
-  };
-  // For files, what they say of themselves counts at once.
-  if (source === 0) use();
-  return [ok, moved, { duration, width, height }, use];
 }
 /** Which part an address asks for, as in `#t=10,20` (Media Fragments). */
 function fragmentTimes(url) {
@@ -315,6 +322,7 @@ register('mediaClick', (e, x, y, height) => {
   showControls(e);
 });
 function setDuration(e, d) {
+  if (isFar(e)) { e.say('duration', d); return; }
   const s = media(e);
   if (Object.is(s.duration, d)) return;
   s.duration = d;
@@ -324,6 +332,7 @@ function setDuration(e, d) {
 
 /** Looks what can be shown by now, and tells about changes. */
 function updateMedia(e) {
+  if (isFar(e)) { e.say('update'); return; }
   const s = media(e);
   if (s.live) { updateLive(e); return; }
   showControls(e);
@@ -538,9 +547,11 @@ fill(cls('HTMLMediaElement'), {
   get preservesPitch() { return media(this).pitch; }, set preservesPitch(v) { media(this).pitch = !!v; },
   get srcObject() { return media(this).object; },
   set srcObject(v) {
-    if (v !== null && v !== undefined && !isStream(v) && !(v instanceof MediaSource) && !(v instanceof Blob)) throw new TypeError("Failed to set the 'srcObject' property on 'HTMLMediaElement': Failed to convert value to 'MediaStream'.");
+    if (v !== null && v !== undefined && !isStream(v) && !(v instanceof MediaSource) && !(v instanceof Blob) && !sourceHandles.has(v)) throw new TypeError("Failed to set the 'srcObject' property on 'HTMLMediaElement': Failed to convert value to 'MediaStream'.");
     const s = media(this), over = isStream(s.object) && !isStream(v) && s.rate !== s.defaultRate;
-    s.object = v ?? null; loadMedia(this);
+    s.object = v ?? null;
+    if (sourceHandles.has(v)) sourceHandles.get(v).used = true;
+    loadMedia(this);
     if (over) tell(this, 'ratechange');
   },
   setSinkId() { return Promise.resolve(); }, get sinkId() { return ''; },
@@ -570,6 +581,10 @@ fill(cls('HTMLVideoElement'), {
 // ---- media sources (Media Source Extensions) -----------------------------
 
 const sourceUrls = new Map(), sourceStates = new WeakMap();
+/** An element in another thread, for a source in a worker. The player is the
+ * same, and the element is told the rest. */
+class Far { constructor(id, say) { this.say = say; mediaState.set(this, { id, ready: 1, error: null, duration: NaN, seeking: false, live: null, start: 0 }); } }
+const isFar = (e) => e instanceof Far, tellFar = (s, ...what) => { if (isFar(s.element)) s.element.say(...what); };
 const sourceState = (m) => sourceStates.get(m);
 let sourceId = 0;
 class SourceBufferList extends EventTarget {
@@ -591,7 +606,7 @@ class MediaSource extends EventTarget {
     sourceStates.set(this, { state: 'closed', element: null, all, active, list: new SourceBufferList(SECRET, all), activeList: new SourceBufferList(SECRET, active), duration: NaN, live: null });
   }
   static isTypeSupported(type) { need(arguments, 1, 'isTypeSupported', 'MediaSource'); return `${type}` !== '' && N.canPlay(`${type}`, true) > 0; }
-  static get canConstructInDedicatedWorker() { return false; }
+  static get canConstructInDedicatedWorker() { return true; }
   get readyState() { return sourceState(this).state; }
   get sourceBuffers() { return sourceState(this).list; }
   get activeSourceBuffers() { return sourceState(this).activeList; }
@@ -641,8 +656,8 @@ class MediaSource extends EventTarget {
     if (s.all.some((b) => b.updating)) throw error('InvalidStateError', "Failed to execute 'endOfStream' on 'MediaSource': The 'updating' attribute is true on one or more of this MediaSource's SourceBuffers.");
     endSource(this, why);
   }
-  setLiveSeekableRange(a, b) { need(arguments, 2, 'setLiveSeekableRange', 'MediaSource'); a = Number(a); b = Number(b); const s = openedSource(this, 'setLiveSeekableRange'); if (a < 0 || a > b) throw new TypeError('The range is not valid.'); s.live = [a, b]; }
-  clearLiveSeekableRange() { openedSource(this, 'clearLiveSeekableRange').live = null; }
+  setLiveSeekableRange(a, b) { need(arguments, 2, 'setLiveSeekableRange', 'MediaSource'); a = Number(a); b = Number(b); const s = openedSource(this, 'setLiveSeekableRange'); if (a < 0 || a > b) throw new TypeError('The range is not valid.'); s.live = [a, b]; tellFar(s, 'live', s.live); }
+  clearLiveSeekableRange() { const s = openedSource(this, 'clearLiveSeekableRange'); s.live = null; tellFar(s, 'live', null); }
 }
 function openedSource(m, name) {
   const s = sourceState(m);
@@ -659,6 +674,8 @@ function openSource(m, e) {
 }
 function closeSource(m) {
   const s = sourceState(m);
+  if (s.leave) { s.leave(); return; }
+  if (isFar(s.element)) N.mediaDrop(media(s.element).id);
   for (const b of s.all) { stopAppend(b); bufferState(b).source = null; }
   Object.assign(s, { state: 'closed', element: null, duration: NaN });
   for (const [o, l] of [[s.activeList, s.active], [s.list, s.all]]) if (l.length) { l.length = 0; listChanged(o, l, 'removesourcebuffer'); }
@@ -667,6 +684,7 @@ function closeSource(m) {
 function endSource(m, why) {
   const s = sourceState(m), e = s.element, state = media(e);
   s.state = 'ended';
+  tellFar(s, 'state', 'ended');
   later(m, 'sourceended');
   if (why === undefined) {
     const end = Math.max(0, ...s.all.map((b) => N.mediaEnd(state.id, bufferState(b).id)));
@@ -674,11 +692,57 @@ function endSource(m, why) {
     N.mediaControl(state.id, 'complete', 1);
     setDuration(e, end);
     updateMedia(e);
-  } else if (state.ready === 0) {
+  } else if (isFar(e)) e.say('fail', why);
+  else failSource(m, e, why);
+}
+/** A media source says that there is something wrong. */
+function failSource(m, e, why) {
+  const state = media(e);
+  if (state.ready === 0) {
     closeSource(m); dropPlayer(state);
     state.error = new MediaError(SECRET, 4); state.network = NO_SOURCE; tell(e, 'error');
     settlePlay(state, error('NotSupportedError', 'Failed to load because no supported source was found.'));
   } else breakMedia(e, why === 'network' ? 2 : 3, 'The media source has ended with an error.');
+}
+
+/** What stands for the source of a worker elsewhere: the end of a pair of ports. */
+const sourceHandles = new WeakMap();
+class MediaSourceHandle { constructor(key = 0, port) { secret(key); sourceHandles.set(this, { port, gone: false, used: false, loaded: false }); } }
+expose('MediaSourceHandle', MediaSourceHandle);
+moves('MediaSourceHandle', (o) => sourceHandles.has(o), (o) => { const h = sourceHandles.get(o); return h.gone || h.used; },
+  (o, put) => { const h = sourceHandles.get(o); h.gone = true; N.portGive(h.port); put.raw(h.port); },
+  (raw) => { const port = raw(); N.portTake(port); if (!has(global, 'MediaSourceHandle')) throw error('DataCloneError', 'A MediaSourceHandle cannot be used here.'); return new MediaSourceHandle(SECRET, port); });
+/** The handle of a source in a worker, which waits for an element. */
+function handleFor(m) {
+  const s = sourceState(m);
+  if (!s) throw new TypeError('Illegal invocation');
+  if (s.handle) return s.handle;
+  const [a, b] = N.ports();
+  const port = portTalk(a, (kind, value) => {
+    if (kind === 'open') {
+      const id = N.mediaJoin(value);
+      if (id !== null) openSource(m, new Far(id, (...what) => port.tell('news', what)));
+    } else if (kind === 'close' && isFar(s.element)) closeSource(m);
+  });
+  return s.handle = new MediaSourceHandle(SECRET, b);
+}
+/** An element begins with the source of a worker. */
+function joinSource(m, e) {
+  const h = sourceHandles.get(m), state = media(e), turn = state.turn;
+  h.loaded = true;
+  const s = { state: 'open', element: e, live: null, leave() { sourceStates.set(m, { ...s, state: 'closed', leave() {} }); port.tell('close'); port.close(); } };
+  sourceStates.set(m, s);
+  const port = portTalk(h.port, (kind, value) => {
+    if (kind !== 'news' || state.turn !== turn || !state.id) return;
+    const [what, ...r] = value;
+    if (what === 'duration') setDuration(e, r[0]);
+    else if (what === 'update') { tellSecrets(e, state); updateMedia(e); }
+    else if (what === 'has') { state.sound ||= r[3]; state.picture ||= r[4]; nowHas(e, r[0], r[1], r[2], r[4]); }
+    else if (what === 'break') breakMedia(e, ...r);
+    else if (what === 'fail') failSource(m, e, r[0]);
+    else if (what === 'state' || what === 'live') s[what] = r[0];
+  });
+  port.tell('open', N.mediaShare(state.id));
 }
 
 const bufferStates = new WeakMap(), bufferState = (b) => bufferStates.get(b);
@@ -787,6 +851,7 @@ function reopen(b) {
   const m = bufferState(b).source, s = sourceState(m);
   if (s.state !== 'ended') return;
   s.state = 'open';
+  tellFar(s, 'state', 'open');
   N.mediaControl(media(s.element).id, 'complete', 0);
   later(m, 'sourceopen');
 }

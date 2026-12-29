@@ -57,6 +57,46 @@ pub const FAILED: u32 = u32::MAX;
 /// The same when the function was called from native code and returned.
 pub const RETURNED: u32 = u32::MAX - 1;
 
+/// A function that was called by way of a `Bridge` has returned.
+pub const LANDED: u32 = u32::MAX - 2;
+/// It has to be called in another way.
+pub const REFUSED: u32 = u32::MAX - 3;
+
+/// What native code calls quick functions with, from inside of a script.
+#[derive(Clone)]
+pub struct Bridge {
+    base: *const u8,
+    /// Where functions return to that were called with it.
+    pub landing: usize,
+    _chunk: Rc<memory::Chunk>,
+}
+impl Bridge {
+    #[cfg(target_arch = "x86_64")]
+    pub fn new(pool: &mut Pool) -> Option<Bridge> {
+        let (bytes, at) = gen::bridge()?;
+        let (base, chunk) = pool.add(&bytes)?;
+        Some(Bridge { base, landing: base as usize + at, _chunk: chunk })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    pub fn new(_: &mut Pool) -> Option<Bridge> {
+        None
+    }
+    /// Calls the function at `quick`. `back` has the next instruction of the
+    /// innermost frame, and the register of it that gets the result in the
+    /// upper half.
+    ///
+    /// # Safety
+    /// There has to be a frame, and `e` must be for the new one.
+    #[inline(always)]
+    pub unsafe fn run(&self, e: &mut Entry, quick: usize, back: u64, n: u32, c: &crate::heap::Closure, f: u32) -> u32 {
+        // SAFETY: the code was made for this signature.
+        unsafe {
+            let go: extern "sysv64" fn(&mut Entry, usize, u64, u32, *const crate::heap::Closure, u32) -> u32 = std::mem::transmute(self.base);
+            go(e, quick, back, n, c, f)
+        }
+    }
+}
+
 /// A function in machine code.
 pub struct Compiled {
     /// Where the code for each instruction can be entered, or 0.
@@ -99,6 +139,11 @@ pub struct Heat {
 const QUICK: usize = std::mem::offset_of!(Heat, quick);
 
 impl Heat {
+    /// Where a `Bridge` finds the function, or 0.
+    #[inline(always)]
+    pub fn quick(&self) -> usize {
+        self.quick.get()
+    }
     /// The machine code of a function that other machine code can call.
     #[inline]
     pub fn simple(&self) -> Option<&Compiled> {

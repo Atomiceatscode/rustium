@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use crate::atoms as a;
 use crate::bigint::BigInt;
+use crate::interp::Line;
 use crate::heap::*;
 use crate::number;
 use crate::string::Str;
@@ -935,6 +936,7 @@ fn arrays(vm: &mut Vm) {
 }
 
 fn from(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
+    let mut line = Line::default();
     if !vm.is_constructor(this) {
         let what = vm.describe(this);
         return Err(vm.type_error(format!("{what} is not a constructor")));
@@ -970,7 +972,7 @@ fn from(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
             Err(l) => l[i],
         };
         if !f.is_undefined() {
-            v = vm.call_with(f, t, [v, Value::Num(i as f64)])?;
+            v = vm.call_by(&mut line, f, t, [v, Value::Num(i as f64)])?;
         }
         vm.set(o, PropKey::Index(i as u32), v)?;
         vm.release(mark);
@@ -1018,6 +1020,7 @@ enum Each {
 }
 
 fn each(vm: &mut Vm, this: Value, args: &[Value], kind: Each) -> Res {
+    let mut line = Line::default();
     let name = ["forEach", "map", "filter", "some", "every"][kind as usize];
     let (o, n) = validate(vm, this, name)?;
     let f = vm.callback(arg(args, 0))?;
@@ -1027,7 +1030,7 @@ fn each(vm: &mut Vm, this: Value, args: &[Value], kind: Each) -> Res {
         let mark = vm.mark();
         let v = vm.typed_get(o, i).unwrap_or_default();
         vm.keep(v);
-        let r = vm.call_with(f, arg(args, 1), [v, Value::Num(i as f64), this])?;
+        let r = vm.call_by(&mut line, f, arg(args, 1), [v, Value::Num(i as f64), this])?;
         match kind {
             Each::Map => {
                 if let Some(a) = out {
@@ -1062,6 +1065,7 @@ fn each(vm: &mut Vm, this: Value, args: &[Value], kind: Each) -> Res {
 }
 
 fn find(vm: &mut Vm, this: Value, args: &[Value], index: bool, last: bool) -> Res {
+    let mut line = Line::default();
     let (o, n) = validate(vm, this, "find")?;
     let f = vm.callback(arg(args, 0))?;
     for k in 0..n {
@@ -1069,7 +1073,7 @@ fn find(vm: &mut Vm, this: Value, args: &[Value], index: bool, last: bool) -> Re
         let mark = vm.mark();
         let v = vm.typed_get(o, i).unwrap_or_default();
         vm.keep(v);
-        let r = vm.call_with(f, arg(args, 1), [v, Value::Num(i as f64), this])?;
+        let r = vm.call_by(&mut line, f, arg(args, 1), [v, Value::Num(i as f64), this])?;
         if vm.truthy(r) {
             return Ok(if index { Value::Num(i as f64) } else { v });
         }
@@ -1079,6 +1083,7 @@ fn find(vm: &mut Vm, this: Value, args: &[Value], index: bool, last: bool) -> Re
 }
 
 fn reduce(vm: &mut Vm, this: Value, args: &[Value], right: bool) -> Res {
+    let mut line = Line::default();
     let (o, n) = validate(vm, this, "reduce")?;
     let f = vm.callback(arg(args, 0))?;
     let mut k = 0;
@@ -1095,7 +1100,7 @@ fn reduce(vm: &mut Vm, this: Value, args: &[Value], right: bool) -> Res {
         let mark = vm.mark();
         vm.keep(acc);
         let v = vm.typed_get(o, at(k)).unwrap_or_default();
-        acc = vm.call_with(f, Value::Undefined, [acc, v, Value::Num(at(k) as f64), this])?;
+        acc = vm.call_by(&mut line, f, Value::Undefined, [acc, v, Value::Num(at(k) as f64), this])?;
         vm.release(mark);
         vm.keep(acc);
         k += 1;
@@ -1307,12 +1312,13 @@ fn check_comparator(vm: &mut Vm, args: &[Value]) -> Res<()> {
 }
 
 fn sort(vm: &mut Vm, from: ObjId, to: ObjId, n: usize, f: Value) -> Res<()> {
+    let mut line = Line::default();
     let ty = vm.elem_type(from).unwrap_or(U8);
     let mut items: Vec<Value> = (0..n).map(|i| vm.typed_get(from, i).unwrap_or_default()).collect();
     if !f.is_undefined() {
         vm.merge_sort(&mut items, &mut |vm, x, y| {
             let mark = vm.mark();
-            let r = vm.call_with(f, Value::Undefined, [x, y])?;
+            let r = vm.call_by(&mut line, f, Value::Undefined, [x, y])?;
             let r = vm.to_number(r)?;
             vm.release(mark);
             Ok(r.partial_cmp(&0.0).unwrap_or(Ordering::Equal))

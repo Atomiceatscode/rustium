@@ -1668,7 +1668,9 @@ impl Core {
     /// Styles what has been touched, and moves animations along. Returns false
     /// if everything must be styled again.
     /// `again` is for a second time with other sizes of containers.
-    pub(crate) fn style_touched(&mut self, fonts: &dyn rustium_css::FontUnits, again: bool) -> bool {
+    /// `swaps` gets the styles to put into the layout if that is all it needs.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn style_touched(&mut self, fonts: &dyn rustium_css::FontUnits, again: bool, swaps: Option<&mut Option<HashMap<*const ComputedStyle, Rc<ComputedStyle>>>>) -> bool {
         let Some(stylist) = &self.stylist else { return false };
         let cx = rustium_css::MatchContext { log: Some(stylist.log.clone()), ..self.match_context() };
         let old = if again { std::mem::take(&mut self.styles_before) } else { self.styles.snapshot() };
@@ -1694,6 +1696,11 @@ impl Core {
         let gone: Vec<Target> = motion.bases.keys().filter(gone).copied().collect();
         for t in gone {
             motion.vanish(t);
+        }
+        if let Some(swaps) = swaps {
+            if let rustium_css::Change::Paint(s) = self.styles.compare(&old, &looked, &self.doc) {
+                *swaps = Some(s);
+            }
         }
         self.just_styled = Some(looked);
         self.motion = motion;
@@ -1742,7 +1749,15 @@ impl Core {
     }
 }
 
-fn swap_styles(f: &mut rustium_layout::Fragment, swaps: &HashMap<*const ComputedStyle, Rc<ComputedStyle>>) -> usize {
+/// Which of these styles the layout has.
+pub(crate) fn find_styles(f: &rustium_layout::Fragment, swaps: &HashMap<*const ComputedStyle, Rc<ComputedStyle>>, found: &mut HashSet<*const ComputedStyle>) {
+    let at = Rc::as_ptr(&f.style);
+    if swaps.contains_key(&at) {
+        found.insert(at);
+    }
+    f.children.iter().for_each(|c| find_styles(c, swaps, found));
+}
+pub(crate) fn swap_styles(f: &mut rustium_layout::Fragment, swaps: &HashMap<*const ComputedStyle, Rc<ComputedStyle>>) -> usize {
     let mut n = 0;
     if let Some(s) = swaps.get(&Rc::as_ptr(&f.style)) {
         f.style = s.clone();

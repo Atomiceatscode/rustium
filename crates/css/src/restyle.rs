@@ -2,7 +2,7 @@
 //! elements depend on a feature of another one: a class, an attribute or a
 //! state. What depends on the order of siblings is noted while matching.
 
-use crate::cascade::{Animator, StyleTree, Stylist};
+use crate::cascade::{Animator, Change, StyleTree, Stylist};
 use crate::selector::{Combinator, MatchContext, PseudoElement, Selector, Simple};
 use crate::style::{ComputedStyle, Display};
 use crate::values::FontUnits;
@@ -410,6 +410,9 @@ pub struct Touched {
 }
 
 impl Touched {
+    pub fn is_empty(&self) -> bool {
+        self.marks.is_empty() && self.some.is_empty() && self.has.is_empty() && self.removed.is_empty() && self.ordered.is_empty()
+    }
     pub fn clear(&mut self) {
         *self = Touched::default();
     }
@@ -449,6 +452,66 @@ fn is_plain(name: &str) -> bool {
                 | "loading"
                 | "decoding"
         )
+}
+
+/// Those of them that change nothing at all unless a rule asks for them.
+pub fn is_silent(name: &str) -> bool {
+    name.starts_with("data-") || name.starts_with("aria-") || name.starts_with("on") || matches!(name, "role" | "title" | "tabindex" | "class" | "id")
+}
+
+impl StyleTree {
+    /// What another look at some elements has changed. Styles that came out
+    /// the same are replaced by those from before, which the boxes have.
+    pub fn compare(&mut self, before: &StyleTree, looked: &HashSet<NodeId>, doc: &Document) -> Change {
+        if self.overflow != before.overflow
+            || self.body != before.body
+            || !self.switched.is_empty()
+            || self.carousels != before.carousels
+            || self.columned != before.columned
+            || self.pseudo.keys().any(|k| k.1 == PseudoElement::FirstLine)
+        {
+            return Change::Layout;
+        }
+        let mut pairs = Vec::new();
+        let mut same = true;
+        let mut one = |n: NodeId, old: Option<&Rc<ComputedStyle>>, new: Option<&mut Rc<ComputedStyle>>| match (old, new) {
+            (None, None) => {}
+            (Some(o), Some(new)) if **o == **new => *new = o.clone(),
+            (Some(o), Some(new)) if o.text == new.text && o.paints_only(new) && doc.element(n).is_some_and(|e| e.ns == rustium_dom::Namespace::Html) => {
+                pairs.push((o.clone(), new.clone()));
+            }
+            _ => same = false,
+        };
+        for &n in looked {
+            one(n, before.styles.get(n.0 as usize).and_then(|s| s.as_ref()), self.styles.get_mut(n.0 as usize).and_then(|s| s.as_mut()));
+            for p in PseudoElement::STYLED {
+                one(n, before.pseudo.get(&(n, p)), self.pseudo.get_mut(&(n, p)));
+            }
+        }
+        if !same {
+            return Change::Layout;
+        }
+        let mut swaps = HashMap::default();
+        if !pairs.is_empty() {
+            // Boxes with a style that other elements have too cannot be told apart.
+            let mut users: HashMap<usize, i32> = HashMap::default();
+            for (o, _) in &pairs {
+                *users.entry(Rc::as_ptr(o) as usize).or_default() -= 1;
+            }
+            for s in before.styles.iter().flatten().chain(before.pseudo.values()) {
+                if let Some(n) = users.get_mut(&(Rc::as_ptr(s) as usize)) {
+                    *n += 1;
+                }
+            }
+            for (o, new) in pairs {
+                let at = Rc::as_ptr(&o);
+                if users.get(&(at as usize)) != Some(&0) || swaps.insert(at, new.clone()).is_some_and(|s: Rc<ComputedStyle>| *s != *new) {
+                    return Change::Layout;
+                }
+            }
+        }
+        Change::Paint(swaps)
+    }
 }
 
 impl Stylist {
@@ -508,7 +571,7 @@ impl Stylist {
             }
         }
         // For `attr()`.
-        bits |= OWN * (self.asks_attributes.get() || name != "class" && name != "id") as u8;
+        bits |= OWN * (self.asks_attributes.get() || !is_silent(&name)) as u8;
         all.touch(t, n, &Feature::Attribute(name.clone()));
         t.add(n, bits);
         if doc.has_shadow && matches!(name.as_str(), "slot" | "name") {

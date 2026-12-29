@@ -20,7 +20,7 @@ pub(crate) fn doc_of(core: &Core, n: NodeId) -> NodeId {
     }
 }
 
-fn is_html_doc(core: &Core, n: NodeId) -> bool {
+pub(super) fn is_html_doc(core: &Core, n: NodeId) -> bool {
     !core.is_xml(doc_of(core, n))
 }
 
@@ -581,7 +581,7 @@ pub(super) fn clone(vm: &mut Vm, n: NodeId, deep: bool, owner: NodeId) -> NodeId
 /// The same, without the descendants that `omit` tells of.
 pub(crate) fn clone_with(vm: &mut Vm, n: NodeId, deep: bool, owner: NodeId, home: Option<custom::Home>, omit: fn(&Document, NodeId) -> bool) -> NodeId {
     fn copy(core: &mut Core, n: NodeId, deep: bool, made: &mut Vec<(NodeId, NodeId)>, omit: fn(&Document, NodeId) -> bool) -> NodeId {
-        let c = core.doc.clone_node(n);
+        let c = if deep { core.doc.clone_node(n) } else { core.doc.clone_empty(n) };
         made.push((n, c));
         if core.started.contains(&n) {
             core.started.insert(c);
@@ -1726,7 +1726,14 @@ fn html_child(core: &Core, d: NodeId, names: &[&str]) -> Option<NodeId> {
     core.doc.children(root).iter().copied().find(|&n| names.iter().any(|x| core.doc.is_html(n, x)))
 }
 fn title_element(core: &Core, d: NodeId) -> Option<NodeId> {
+    if let Some(svg) = svg_root(core, d) {
+        return core.doc.children(svg).iter().copied().find(|&n| core.doc.element(n).is_some_and(|e| e.ns == Namespace::Svg && e.name == "title"));
+    }
     core.doc.descendants(d).find(|&n| core.doc.is_html(n, "title"))
+}
+/// The `<svg>` that a document is all about.
+fn svg_root(core: &Core, d: NodeId) -> Option<NodeId> {
+    core.doc.children(d).iter().copied().find(|&n| core.doc.element(n).is_some_and(|e| e.ns == Namespace::Svg && e.name == "svg"))
 }
 
 fn set_body(vm: &mut Vm, this: Value, args: Args) -> Res {
@@ -1760,6 +1767,13 @@ fn set_title(vm: &mut Vm, this: Value, args: Args) -> Res {
     let core = core(vm);
     let t = match title_element(core, d) {
         Some(t) => t,
+        None if svg_root(core, d).is_some() => {
+            let Some(root) = svg_root(core, d) else { return Ok(Value::Undefined) };
+            let t = core.doc.create_element(Namespace::Svg, "title", Vec::new());
+            let first = core.doc.children(root).first().copied();
+            core.insert(root, t, first);
+            t
+        }
         None => {
             let Some(head) = html_child(core, d, &["head"]) else { return Ok(Value::Undefined) };
             let t = core.doc.create_element(Namespace::Html, "title", Vec::new());

@@ -3339,6 +3339,13 @@ pub(super) const NATIVES: &[M] = &[
     M::Fn("contentDocument", 1, content_document),
     M::Fn("window", 1, relative),
     M::Fn("navEntries", 0, nav_entries),
+    // Runs a function without letting promises react before its end.
+    M::Fn("atOnce", 1, |vm, _, args| {
+        js(vm).depth += 1;
+        let r = vm.call(arg(args, 0), Value::Undefined, &[]);
+        js(vm).depth -= 1;
+        r
+    }),
     M::Fn("navState", 1, nav_state),
     M::Fn("navGo", 1, nav_go),
     M::Fn("navCame", 0, nav_came),

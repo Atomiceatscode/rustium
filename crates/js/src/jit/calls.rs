@@ -70,8 +70,18 @@ pub extern "win64" fn call(e: &mut Entry, pc: u32) -> usize {
     vm.pc = pc;
     let base = e.base;
     if let Op::Return { s } = code.ops[pc] {
-        let v = vm.stack[base + s as usize].read();
+        let v = vm.stack[base + s as usize].solid();
         match vm.frames.last() {
+            Some(f) if f.plain && vm.bridge.as_ref().is_some_and(|b| b.landing == f.back) => {
+                let (ret, tries) = (f.ret as usize, f.tries);
+                vm.tries.truncate(tries);
+                vm.frames.truncate(vm.frames.len() - 1);
+                if let Some(f) = vm.frames.last() {
+                    vm.stack[f.base + ret] = v;
+                }
+                e.next = super::LANDED;
+                return EXIT;
+            }
             Some(f) if f.plain => {
                 let (ret, tries) = (f.ret as usize, f.tries);
                 vm.tries.truncate(tries);

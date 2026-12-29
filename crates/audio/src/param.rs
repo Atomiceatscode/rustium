@@ -1,6 +1,6 @@
 //! `AudioParam`: a value and what is planned for it.
 
-use crate::Q;
+use crate::{q, zeros};
 
 #[derive(Clone, Debug)]
 enum What {
@@ -53,7 +53,7 @@ pub struct Param {
 #[derive(Clone)]
 pub enum Values {
     One(f32),
-    Each(Box<[f32; Q]>),
+    Each(Vec<f32>),
 }
 impl Values {
     #[inline]
@@ -285,11 +285,11 @@ impl Param {
             None => true,
             Some(e) if e.at >= end => true,
             Some(_) if !self.plan.get(1).is_none_or(|n| n.at >= end && !matches!(n.what, What::Line(_) | What::Curve(_))) => false,
-            Some(e) => e.at <= end - Q as f64 && matches!(e.what, What::Set(Some(_)) | What::Line(_) | What::Curve(_)),
+            Some(e) => e.at <= end - q() as f64 && matches!(e.what, What::Set(Some(_)) | What::Line(_) | What::Curve(_)),
         }
     }
     /// The values of a quantum, with what other nodes add.
-    pub fn quantum(&mut self, now: u64, added: Option<&[f32; Q]>) -> Values {
+    pub fn quantum(&mut self, now: u64, added: Option<&[f32]>) -> Values {
         let start = now as f64;
         // What is over is not needed any more, except for the last.
         let past = self.plan.partition_point(|e| e.at <= start);
@@ -297,7 +297,7 @@ impl Param {
             self.begins(past - 1);
             self.plan.drain(..past - 1);
         }
-        if !self.fine || self.rests(start + Q as f64) {
+        if !self.fine || self.rests(start + q() as f64) {
             let v = self.value_at(start);
             let (usual, low, high) = (self.usual, self.low, self.high);
             let clean = |v: f64, plus: f32| {
@@ -307,14 +307,14 @@ impl Param {
             self.value = v as f32;
             return match added {
                 Some(a) if self.fine => {
-                    let mut out = Box::new([0.0; Q]);
+                    let mut out = zeros();
                     out.iter_mut().zip(a).for_each(|(o, &a)| *o = clean(v, a));
                     Values::Each(out)
                 }
                 a => Values::One(clean(v, a.map_or(0.0, |a| a[0]))),
             };
         }
-        let mut out = Box::new([0.0; Q]);
+        let mut out = zeros();
         let first = self.value_at(start);
         for (i, o) in out.iter_mut().enumerate() {
             let v = self.value_at(start + i as f64) as f32 + added.map_or(0.0, |a| a[i]);
@@ -334,7 +334,7 @@ mod tests {
     use super::*;
 
     fn run(p: &mut Param, n: usize) -> Vec<f32> {
-        (0..n).flat_map(|q| { let v = p.quantum((q * Q) as u64, None); (0..Q).map(|i| v.at(i)).collect::<Vec<_>>() }).collect()
+        (0..n).flat_map(|k| { let v = p.quantum((k * q()) as u64, None); (0..q()).map(|i| v.at(i)).collect::<Vec<_>>() }).collect()
     }
     #[test]
     fn plans() {

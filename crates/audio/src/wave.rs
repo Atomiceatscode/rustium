@@ -3,7 +3,7 @@
 use crate::bus::Block;
 use crate::fft::Fft;
 use crate::param::Values;
-use crate::Q;
+use crate::zeros;
 use std::f64::consts::PI;
 use std::sync::Arc;
 
@@ -191,9 +191,9 @@ impl Shaper {
         self.curve.as_ref().is_some_and(|c| !c.is_empty() && Shaper::bend(c, 0.0) != 0.0)
     }
     pub fn run(&mut self, channel: usize, x: &Block) -> Block {
-        let Some(curve) = self.curve.as_ref().filter(|c| !c.is_empty()) else { return *x };
+        let Some(curve) = self.curve.as_ref().filter(|c| !c.is_empty()) else { return x.clone() };
         if self.times < 2 {
-            return x.map(|x| Shaper::bend(curve, x));
+            return x.iter().map(|&x| Shaper::bend(curve, x)).collect();
         }
         while self.states.len() <= channel {
             self.states.push(Resampler { up: Default::default(), down: Default::default() });
@@ -208,7 +208,7 @@ impl Shaper {
             l = down(&l, &mut s.down[1]);
         }
         let l = down(&l, &mut s.down[0]);
-        let mut out = [0.0; Q];
+        let mut out = zeros();
         out.copy_from_slice(&l);
         out
     }

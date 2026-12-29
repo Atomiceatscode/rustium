@@ -22,8 +22,15 @@ pub use wave::{Oscillator, Shaper, Tone, Wave};
 
 use std::sync::{Arc, Mutex};
 
-/// How many frames are worked out at once.
-pub const Q: usize = 128;
+thread_local!(static QUANTUM: std::cell::Cell<usize> = const { std::cell::Cell::new(128) });
+/// How many frames are worked out at a time, on this thread for now.
+#[inline]
+pub(crate) fn q() -> usize {
+    QUANTUM.get()
+}
+pub(crate) fn zeros() -> Vec<f32> {
+    vec![0.0; q()]
+}
 
 /// `channelCountMode`
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -107,13 +114,13 @@ impl Delay {
         Delay { most, past: Vec::new(), at: 0, idle: 0, circle: false }
     }
     fn length(&self) -> usize {
-        (self.most.ceil() as usize + 2 * Q + 2).next_multiple_of(Q)
+        (self.most.ceil() as usize + 2 * q() + 2).next_multiple_of(q())
     }
     fn write(&mut self, x: &Bus) {
         let length = self.length();
         if x.is_empty() {
             self.idle += 1;
-            if self.idle > length / Q {
+            if self.idle > length / q() {
                 self.past.clear();
             }
         } else {
@@ -126,14 +133,14 @@ impl Delay {
         }
         let x = if x.len() < self.past.len() { x.mixed(self.past.len(), Meaning::Speakers) } else { x.clone() };
         for (c, p) in self.past.iter_mut().enumerate() {
-            p[self.at..self.at + Q].copy_from_slice(x.0.get(c).unwrap_or(&[0.0; Q]));
+            p[self.at..self.at + q()].copy_from_slice(x.0.get(c).unwrap_or(&zeros()));
         }
     }
     fn read(&self, time: &Values, rate: f64) -> Bus {
         let length = self.length();
         let mut out = Bus::silent(self.past.len());
-        let least = if self.circle { Q as f64 } else { 0.0 };
-        for i in 0..Q {
+        let least = if self.circle { q() as f64 } else { 0.0 };
+        for i in 0..q() {
             let late = (time.at(i) as f64 * rate).clamp(0.0, self.most).max(least);
             let late = if (late - late.round()).abs() < 1e-3 { late.round() } else { late };
             let whole = late.floor();
@@ -147,7 +154,7 @@ impl Delay {
         out
     }
     fn go_on(&mut self) {
-        self.at = (self.at + Q) % self.length();
+        self.at = (self.at + q()) % self.length();
     }
 }
 
@@ -172,6 +179,8 @@ impl Host for Nobody {
 }
 
 pub struct Graph {
+    /// How many frames are worked out at a time.
+    pub quantum: usize,
     pub rate: f64,
     /// The frame where the next quantum starts.
     pub now: u64,
@@ -190,7 +199,7 @@ pub const LISTENER: u32 = 1;
 
 impl Graph {
     pub fn new(rate: f64, channels: usize) -> Graph {
-        let mut g = Graph { rate, now: 0, nodes: Vec::new(), order: Vec::new(), circles: Vec::new(), stale: true, news: Vec::new(), ears: Vec::new() };
+        let mut g = Graph { rate, quantum: 128, now: 0, nodes: Vec::new(), order: Vec::new(), circles: Vec::new(), stale: true, news: Vec::new(), ears: Vec::new() };
         let d = g.add(Kind::Destination, 1, 1, Vec::new());
         if let Some(n) = g.node(d) {
             (n.channels, n.count) = (channels, Count::Explicit);
@@ -346,7 +355,7 @@ impl Graph {
         let mut sum: Option<Block> = None;
         for &(s, o) in sources {
             let Some(b) = self.nodes[s as usize].as_ref().and_then(|s| s.outputs.get(o as usize)).filter(|b| !b.is_empty()) else { continue };
-            let b = b.mixed(1, Meaning::Speakers).0[0];
+            let b = b.mixed(1, Meaning::Speakers).0.swap_remove(0);
             match &mut sum {
                 Some(s) => s.iter_mut().zip(&b).for_each(|(s, x)| *s += x),
                 None => sum = Some(b),
@@ -355,8 +364,14 @@ impl Graph {
         sum
     }
 
+    /// What is made on this thread now is for this graph.
+    pub fn enter(&self) {
+        QUANTUM.set(self.quantum);
+    }
+
     /// Works out the next quantum. Returns what is to be heard.
     pub fn render(&mut self, host: &mut dyn Host) -> &Bus {
+        self.enter();
         if self.stale {
             self.sort();
         }
@@ -370,7 +385,7 @@ impl Graph {
             let mut params = std::mem::take(&mut n.params);
             let values: Vec<Values> = params.iter_mut().map(|p| {
                 let sum = self.added(&p.inputs);
-                p.quantum(now, sum.as_ref())
+                p.quantum(now, sum.as_deref())
             }).collect();
             n.params = params;
             if id == LISTENER {
@@ -416,7 +431,7 @@ impl Graph {
                 n.inputs.iter_mut().chain(n.params.iter_mut().map(|p| &mut p.inputs)).for_each(|l| l.retain(|s| !gone.contains(&s.0)));
             }
         }
-        self.now += Q as u64;
+        self.now += q() as u64;
         match &self.nodes[DESTINATION as usize] {
             Some(d) => &d.outputs[0],
             None => unreachable!("the destination stays"),
@@ -520,7 +535,7 @@ impl Node {
                 let b = first(&mut inputs);
                 for (i, o) in self.outputs.iter_mut().enumerate() {
                     *o = match b.0.get(i) {
-                        Some(c) => Bus(vec![*c]),
+                        Some(c) => Bus(vec![c.clone()]),
                         None if b.is_empty() => Bus::default(),
                         None => Bus::silent(1),
                     };
@@ -531,7 +546,7 @@ impl Node {
                 if inputs.iter().all(|b| b.is_empty()) {
                     Bus::default()
                 } else {
-                    Bus(inputs.iter().map(|b| b.0.first().copied().unwrap_or([0.0; Q])).collect())
+                    Bus(inputs.iter().map(|b| b.0.first().cloned().unwrap_or_else(zeros)).collect())
                 }
             }
             Kind::Analyser(a) => {
@@ -541,21 +556,20 @@ impl Node {
             }
             Kind::Script(s) => {
                 let b = first(&mut inputs);
-                let to = s.at;
-                for (c, l) in s.input.iter_mut().enumerate() {
-                    l[to..to + Q].copy_from_slice(b.0.get(c).unwrap_or(&[0.0; Q]));
-                }
                 let mut o = Bus::silent(s.playing.len());
-                for (o, p) in o.0.iter_mut().zip(&s.playing) {
-                    if let Some(p) = p.get(to..to + Q) {
-                        o.copy_from_slice(p);
+                for i in 0..q() {
+                    for (c, l) in s.input.iter_mut().enumerate() {
+                        l[s.at] = b.0.get(c).map_or(0.0, |b| b[i]);
                     }
-                }
-                s.at += Q;
-                if s.at >= s.size {
-                    s.at = 0;
-                    s.playing = s.next.take().unwrap_or_else(|| vec![vec![0.0; s.size]; s.playing.len()]);
-                    p.news.push(News::Script { node: p.id, input: s.input.clone(), at: now + Q as u64 });
+                    for (o, p) in o.0.iter_mut().zip(&s.playing) {
+                        o[i] = p.get(s.at).copied().unwrap_or(0.0);
+                    }
+                    s.at += 1;
+                    if s.at >= s.size {
+                        s.at = 0;
+                        s.playing = s.next.take().unwrap_or_else(|| vec![vec![0.0; s.size]; s.playing.len()]);
+                        p.news.push(News::Script { node: p.id, input: s.input.clone(), at: now + i as u64 + 1 });
+                    }
                 }
                 o
             }

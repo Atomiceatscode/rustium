@@ -2319,7 +2319,8 @@ impl<'a> Parser<'a> {
                     return self.error(format!("Invalid attribute key '{name}'."), pos);
                 }
                 seen.push(key);
-                ty = value;
+                // Nothing is not the same as no type.
+                ty = if self.atoms.get(value).len() == 0 { self.atoms.intern(" ") } else { value };
                 if !self.is(P::RBrace) {
                     self.expect(P::Comma)?;
                 }

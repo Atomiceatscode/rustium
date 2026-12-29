@@ -371,12 +371,12 @@ const wrapItems = indexed(DataTransferItemList, (l) => draggedList.get(l).map(it
 expose('DataTransferItemList', DataTransferItemList);
 const dataType = (t) => { t = `${t}`.toLowerCase(); return t === 'text' ? 'text/plain' : t === 'url' ? 'text/uri-list' : t; };
 class DataTransfer {
-  #effect = 'none'; #allowed = 'none';
+  #effect = 'none'; #allowed = 'none'; #types;
   constructor() { const list = []; dragged.set(this, { list, items: wrapItems(new DataTransferItemList(SECRET, list)), files: null }); }
   get dropEffect() { return this.#effect; } set dropEffect(v) { v = `${v}`; if (/^(none|copy|link|move)$/.test(v)) this.#effect = v; }
   get effectAllowed() { return this.#allowed; } set effectAllowed(v) { v = `${v}`; if (/^(none|copy|copyLink|copyMove|link|linkMove|move|all|uninitialized)$/.test(v)) this.#allowed = v; }
   get items() { return dragged.get(this).items; }
-  get types() { const l = dragged.get(this).list, t = l.filter((i) => !i.file).map((i) => i.type); if (l.some((i) => i.file)) t.push('Files'); return Object.freeze(t); }
+  get types() { const l = dragged.get(this).list, t = l.filter((i) => !i.file).map((i) => i.type); if (l.some((i) => i.file)) t.push('Files'); const old = this.#types; if (old && old[0].length === l.length && l.every((x, i) => x === old[0][i])) return old[1]; this.#types = [[...l], Object.freeze(t)]; return t; }
   get files() {
     const d = dragged.get(this), now = d.list.filter((i) => i.file).map((i) => i.file);
     if (!d.files || d.files.length !== now.length || now.some((f, i) => d.files[i] !== f)) d.files = newFileList(now);

@@ -90,6 +90,10 @@ pub(crate) fn node_list(vm: &mut Vm, nodes: Vec<NodeId>) -> Value {
     Value::Obj(new_collection(vm, c::NODE_LIST, Items::Fixed(nodes)))
 }
 
+/// Whether scripts gave an object a property of its own.
+fn has_own(vm: &Vm, o: ObjId, key: PropKey) -> bool {
+    vm.heap.shapes.find(vm.heap[o].shape, key).is_some()
+}
 fn listed(vm: &mut Vm, this: Value) -> Res<Rc<[NodeId]>> {
     let d: Rc<Collection> = host_data(vm, this)?;
     Ok(d.list(core(vm)))
@@ -356,7 +360,7 @@ fn nth_attribute(vm: &mut Vm, n: NodeId, i: usize) -> Option<Value> {
 pub(crate) fn find_attribute(core: &Core, n: NodeId, name: &str) -> Option<Attribute> {
     let e = core.doc.element(n)?;
     let lower = name.to_ascii_lowercase();
-    let name = if e.ns == Namespace::Html { &lower } else { name };
+    let name = if e.ns == Namespace::Html && super::node::is_html_doc(core, n) { &lower } else { name };
     e.attrs.iter().find(|a| if a.prefix.is_some() { a.qualified() == *name } else { a.name == *name }).cloned()
 }
 
@@ -467,16 +471,12 @@ pub(super) fn window_named(vm: &mut Vm, name: &str) -> Option<Value> {
 fn is_called(core: &Core, n: NodeId, name: &str) -> bool {
     let Some(e) = core.doc.element(n).filter(|e| e.ns == Namespace::Html) else { return false };
     let given = |a: &str| e.attr(a) == Some(name);
-    // What an `<object>` shows instead of itself has a place of its own.
-    let stands_in = |o: NodeId| core.doc.attr(o, "data").is_none_or(str::is_empty);
-    let exposed = || !std::iter::successors(core.doc.parent(n), |&p| core.doc.parent(p)).any(|p| core.doc.is_html(p, "object") && !stands_in(p));
     match e.name.as_str() {
         "form" | "iframe" => given("name"),
         "img" => given("name") || given("id") && e.attr("name").is_some_and(|v| !v.is_empty()),
-        "embed" => given("name") && exposed(),
+        "embed" => given("name"),
         "object" => {
-            let whole = || !stands_in(n) || !core.doc.descendants(n).any(|d| d != n && (core.doc.is_html(d, "object") || core.doc.is_html(d, "embed")));
-            (given("name") || given("id")) && exposed() && whole()
+            given("name") || given("id")
         }
         _ => false,
     }
@@ -551,7 +551,7 @@ pub(super) fn get_own(vm: &mut Vm, o: ObjId, key: PropKey) -> Res<Option<Prop>> 
                     None => Ok(None),
                 };
             }
-            if class == c::NODE_LIST || class == c::RADIO_NODE_LIST {
+            if class == c::NODE_LIST || class == c::RADIO_NODE_LIST || has_own(vm, o, key) {
                 return Ok(None);
             }
             let Some(name) = key_name(vm, key) else { return Ok(None) };
@@ -703,6 +703,7 @@ pub(super) fn set(vm: &mut Vm, o: ObjId, key: PropKey, v: Value) -> Res<Option<b
         {
             Ok(Some(false))
         }
+        c::HTML_COLLECTION | c::NAMED_NODE_MAP if get_own(vm, o, key)?.is_some() => Ok(Some(false)),
         c::DOM_STRING_MAP => {
             let Some(name) = key_name(vm, key) else { return Ok(None) };
             let n = of(vm, this)?;
@@ -782,7 +783,11 @@ pub(super) fn own_keys(vm: &mut Vm, o: ObjId) -> Res<Vec<PropKey>> {
             let mut names: Vec<String> = Vec::new();
             for &n in list.iter() {
                 for a in ["id", "name"] {
-                    let v = core(vm).doc.attr(n, a).unwrap_or("").to_string();
+                    let doc = &core(vm).doc;
+                    if a == "name" && !doc.element(n).is_some_and(|e| e.ns == Namespace::Html) {
+                        continue;
+                    }
+                    let v = doc.attr(n, a).unwrap_or("").to_string();
                     if !v.is_empty() && !names.contains(&v) {
                         names.push(v);
                     }
@@ -794,9 +799,15 @@ pub(super) fn own_keys(vm: &mut Vm, o: ObjId) -> Res<Vec<PropKey>> {
         c::DOM_TOKEN_LIST => indices(tokens(vm, this)?.1.len()),
         c::NAMED_NODE_MAP => {
             let n = of(vm, this)?;
-            let names: Vec<String> =
-                core(vm).doc.element(n).map_or(Vec::new(), |e| e.attrs.iter().map(|a| a.qualified()).collect());
-            let mut keys = indices(names.len());
+            let all: Vec<String> = core(vm).doc.element(n).map_or(Vec::new(), |e| e.attrs.iter().map(|a| a.qualified()).collect());
+            let mut keys = indices(all.len());
+            let lower = core(vm).doc.element(n).is_some_and(|e| e.ns == Namespace::Html) && super::node::is_html_doc(core(vm), n);
+            let mut names: Vec<String> = Vec::new();
+            for a in all {
+                if !names.contains(&a) && !(lower && a.bytes().any(|b| b.is_ascii_uppercase())) {
+                    names.push(a);
+                }
+            }
             keys.extend(names.iter().map(|n| vm.heap.key(n)));
             keys
         }

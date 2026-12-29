@@ -825,6 +825,7 @@ impl Document {
         if e.is_html("slot") && self.shadow(self.root(n)).is_some() {
             return self.slotted(n).into_iter().find_map(|m| match &self.node(m).data {
                 NodeData::Text(t) => first_strong(t),
+                NodeData::Element(e) if has_own_direction(e) => None,
                 _ => self.text_direction(m),
             });
         }
@@ -837,8 +838,7 @@ impl Document {
                     }
                 }
                 NodeData::Element(e) => {
-                    let own = e.attr("dir").is_some_and(|d| ["ltr", "rtl", "auto"].iter().any(|k| d.eq_ignore_ascii_case(k)));
-                    if own || e.ns == Namespace::Html && matches!(e.name.as_str(), "bdi" | "script" | "style" | "textarea" | "input") {
+                    if has_own_direction(e) {
                         continue;
                     }
                     if let Some(s) = self.shadow(self.root(m)).filter(|_| e.is_html("slot")) {
@@ -1349,6 +1349,18 @@ impl Document {
         copy
     }
 
+    /// Copies a node with nothing in it.
+    pub fn clone_empty(&mut self, id: NodeId) -> NodeId {
+        let Some(t) = self.element(id).and_then(|e| e.template) else { return self.clone_node(id) };
+        let empty = self.clone_node(t);
+        self.keep_inert(Some(empty));
+        let set = |d: &mut Document, t: NodeId| if let NodeData::Element(e) = &mut d.node_mut(id).data { e.template = Some(t) };
+        set(self, empty);
+        let copy = self.clone_node(id);
+        set(self, t);
+        copy
+    }
+
     /// Copies a node without its children, except for a template's contents.
     pub fn clone_node(&mut self, id: NodeId) -> NodeId {
         let mut data = self.node(id).data.clone();
@@ -1622,6 +1634,12 @@ pub fn is_omitted(e: &Element) -> bool {
 }
 
 /// Whether an element may have a shadow root.
+/// Whether the text of an element says nothing about that around it.
+fn has_own_direction(e: &Element) -> bool {
+    e.attr("dir").is_some_and(|d| ["ltr", "rtl", "auto"].iter().any(|k| d.eq_ignore_ascii_case(k)))
+        || e.ns == Namespace::Html && matches!(e.name.as_str(), "bdi" | "script" | "style" | "textarea" | "input")
+}
+
 pub fn can_host_shadow(e: &Element) -> bool {
     e.ns == Namespace::Html
         && (e.name.contains('-')

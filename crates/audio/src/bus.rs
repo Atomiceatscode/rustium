@@ -1,8 +1,8 @@
 //! The samples of one quantum, for any number of channels.
 
-use crate::Q;
+use crate::zeros;
 
-pub type Block = [f32; Q];
+pub type Block = Vec<f32>;
 
 /// Without channels nothing is connected, which counts as silence.
 #[derive(Clone, Default)]
@@ -17,7 +17,7 @@ pub enum Meaning {
 
 impl Bus {
     pub fn silent(channels: usize) -> Bus {
-        Bus(vec![[0.0; Q]; channels])
+        Bus(vec![zeros(); channels])
     }
     pub fn is_silent(&self) -> bool {
         self.0.iter().all(|c| c.iter().all(|&x| x == 0.0))

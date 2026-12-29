@@ -65,6 +65,8 @@ pub(crate) struct EventData {
     passive: Cell<bool>,
     initialized: Cell<bool>,
     dispatching: Cell<bool>,
+    /// The rarer keys that were held, as places in [`RARE_KEYS`].
+    keys: Cell<u16>,
     time: Cell<f64>,
     path: RefCell<Vec<Step>>,
     /// Where the event goes, for targets that are not in the document.
@@ -121,6 +123,7 @@ impl EventData {
             passive: Cell::new(false),
             initialized: Cell::new(true),
             dispatching: Cell::new(false),
+            keys: Cell::new(0),
             time: Cell::new(vitals::event_time(vm)),
             path: RefCell::default(),
             route: RefCell::default(),
@@ -297,6 +300,13 @@ pub(super) fn construct(vm: &mut Vm, _: Value, args: &[Value]) -> Res {
     d.bubbles.set(flag(vm, init, "bubbles")?);
     d.cancelable.set(flag(vm, init, "cancelable")?);
     d.composed.set(flag(vm, init, "composed")?);
+    if !init.is_nullish() && (c::is_a(class, c::MOUSE_EVENT) || c::is_a(class, c::KEYBOARD_EVENT)) {
+        for (i, k) in RARE_KEYS.iter().enumerate() {
+            if flag(vm, init, k.0)? {
+                d.keys.set(d.keys.get() | 1 << i);
+            }
+        }
+    }
     for k in lineage(class) {
         for (name, f) in own_fields(k) {
             let v = if let F::Part = f { Value::Undefined } else { member(vm, init, name)? };
@@ -552,7 +562,8 @@ fn dispatch_event(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
 
 /// Whether anyone could notice an event of this type.
 pub(crate) fn is_listened(vm: &mut Vm, kind: &str) -> bool {
-    js(vm).listened.contains(&Str::from(kind)) || core(vm).animations_hear(kind)
+    let kind_ = Str::from(kind);
+    js(vm).listened.contains(&kind_) || old_name(&kind_).is_some_and(|k| js(vm).listened.contains(&Str::from(k))) || core(vm).animations_hear(kind)
 }
 
 /// Whether no script has been in this realm that could listen.
@@ -611,7 +622,7 @@ pub(crate) fn fire(vm: &mut Vm, t: Target, e: ObjId) -> bool {
         doc.shadow(doc.root(n)).is_some()
     };
     let hides = matches!(last_target, Target::Node(n) if inside(vm, n)) || last.and_then(|s| s.related).is_some_and(|r| inside(vm, r));
-    if js(vm).listened.contains(&kind) {
+    if js(vm).listened.contains(&kind) || d.trusted.get() && old_name(&kind).is_some_and(|k| js(vm).listened.contains(&Str::from(k))) {
         for (i, s) in path.iter().enumerate().rev() {
             let phase = if s.target.is_some() { 2 } else { 1 };
             invoke(vm, e, &d, &kind, &path, i, phase, true);
@@ -734,6 +745,15 @@ fn path(vm: &mut Vm, t: Target, d: &EventData, kind: &Str) -> Vec<Step> {
     out
 }
 
+/// What events were called before, for those who still listen for that.
+fn old_name(kind: &Str) -> Option<&'static str> {
+    const ALL: [(&str, &str); 4] = [
+        ("animationend", "webkitAnimationEnd"), ("animationiteration", "webkitAnimationIteration"),
+        ("animationstart", "webkitAnimationStart"), ("transitionend", "webkitTransitionEnd"),
+    ];
+    ALL.iter().find(|k| kind.is(k.0)).map(|k| k.1)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn invoke(vm: &mut Vm, e: ObjId, d: &Rc<EventData>, kind: &Str, path: &[Step], i: usize, phase: u8, capture: bool) {
     if d.stop.get() {
@@ -744,6 +764,14 @@ fn invoke(vm: &mut Vm, e: ObjId, d: &Rc<EventData>, kind: &Str, path: &[Step], i
     let list: Vec<Rc<Listener>> =
         all.list.borrow().iter().filter(|l| l.capture == capture && l.kind == *kind).cloned().collect();
     if list.is_empty() {
+        if let Some(old) = old_name(kind).filter(|_| d.trusted.get()) {
+            let old = Str::from(old);
+            if all.list.borrow().iter().any(|l| l.capture == capture && l.kind == old) {
+                *d.kind.borrow_mut() = old.clone();
+                invoke(vm, e, d, &old, path, i, phase, capture);
+                *d.kind.borrow_mut() = kind.clone();
+            }
+        }
         return;
     }
     let target = path[..=i].iter().rev().find_map(|s| s.target).unwrap_or(s.at);
@@ -759,7 +787,6 @@ fn invoke(vm: &mut Vm, e: ObjId, d: &Rc<EventData>, kind: &Str, path: &[Step], i
             d.fields.borrow_mut()[i] = r;
         }
     }
-    let before = std::mem::replace(&mut js(vm).event, Value::Obj(e));
     for l in list {
         if l.removed.get() {
             continue;
@@ -773,18 +800,27 @@ fn invoke(vm: &mut Vm, e: ObjId, d: &Rc<EventData>, kind: &Str, path: &[Step], i
             all.list.borrow_mut().retain(|x| !Rc::ptr_eq(x, &l));
         }
         d.passive.set(l.passive);
+        let f = if !l.handler { l.callback } else if let Some(Handler::Function(f)) = all.handlers.borrow().get(kind) { *f } else { Value::Null };
+        // `window.event` is that of the window where the listener is from.
+        let home = f.as_obj().map_or(vm.realm, |f| vm.realm_of_function(f));
+        let before = swap_event(vm, home, Value::Obj(e));
         if l.handler {
-            let f = if let Some(Handler::Function(f)) = all.handlers.borrow().get(kind) { *f } else { Value::Null };
             vitals::ran(vm, f, "event-listener", |vm| vitals::listener_name(vm, s.at, &kind.to_string()), |vm| run_handler(vm, s.at, &all, kind, this, e, d));
         } else {
             vitals::ran(vm, l.callback, "event-listener", |vm| vitals::listener_name(vm, s.at, &kind.to_string()), |vm| run_listener(vm, l.callback, this, e));
         }
         d.passive.set(false);
+        swap_event(vm, home, before);
         if d.stop_now.get() {
             break;
         }
     }
-    js(vm).event = before;
+}
+fn swap_event(vm: &mut Vm, home: u32, e: Value) -> Value {
+    if home == vm.realm {
+        return std::mem::replace(&mut js(vm).event, e);
+    }
+    super::frames::within(vm, home, |vm| std::mem::replace(&mut js(vm).event, e))
 }
 
 fn run_listener(vm: &mut Vm, f: Value, this: Value, e: ObjId) {
@@ -921,10 +957,14 @@ const HANDLERS: &[&str] = &[
     "pointerup", "progress", "ratechange", "reset", "resize", "scroll", "scrollend", "scrollsnapchange", "scrollsnapchanging", "securitypolicyviolation",
     "seeked", "seeking", "select", "selectionchange", "selectstart", "slotchange", "stalled", "submit", "suspend",
     "timeupdate", "toggle", "transitioncancel", "transitionend", "transitionrun", "transitionstart", "volumechange",
-    "waiting", "webkitanimationend", "webkitanimationiteration", "webkitanimationstart", "webkittransitionend",
-    "wheel",
+    "waiting", "wheel",
 ];
 
+/// Handlers whose events are written with capitals.
+const OLD_HANDLERS: [(&str, &str); 4] = [
+    ("webkitanimationend", "webkitAnimationEnd"), ("webkitanimationiteration", "webkitAnimationIteration"),
+    ("webkitanimationstart", "webkitAnimationStart"), ("webkittransitionend", "webkitTransitionEnd"),
+];
 /// Those that only media elements have.
 const MEDIA_HANDLERS: &[&str] = &["encrypted", "enterpictureinpicture", "leavepictureinpicture", "waitingforkey"];
 /// Those of buttons that ask for a permission.
@@ -945,11 +985,11 @@ fn handler_target(vm: &mut Vm, t: Target, kind: &Str) -> Target {
 
 /// The names of all attributes that can have code for events.
 pub(super) fn handler_names() -> impl Iterator<Item = &'static str> {
-    HANDLERS.iter().chain(WINDOW_HANDLERS.iter().filter(|w| !HANDLERS.contains(w))).chain(MEDIA_HANDLERS).chain(ASKER_HANDLERS).copied()
+    HANDLERS.iter().chain(WINDOW_HANDLERS.iter().filter(|w| !HANDLERS.contains(w))).chain(MEDIA_HANDLERS).chain(ASKER_HANDLERS).copied().chain(OLD_HANDLERS.iter().map(|h| h.0))
 }
 /// Whether there are events of a type that attributes can have code for.
 pub(super) fn is_handler(kind: &str) -> bool {
-    HANDLERS.contains(&kind) || WINDOW_HANDLERS.contains(&kind) || MEDIA_HANDLERS.contains(&kind) || ASKER_HANDLERS.contains(&kind)
+    HANDLERS.contains(&kind) || OLD_HANDLERS.iter().any(|h| h.0 == kind) || WINDOW_HANDLERS.contains(&kind) || MEDIA_HANDLERS.contains(&kind) || ASKER_HANDLERS.contains(&kind)
 }
 /// An `on…` attribute was set or removed.
 pub(super) fn attribute_handler(vm: &mut Vm, n: NodeId, name: &str) {
@@ -959,13 +999,13 @@ pub(super) fn attribute_handler(vm: &mut Vm, n: NodeId, name: &str) {
         ("begin", true) => "beginEvent",
         ("end", true) => "endEvent",
         ("repeat", true) => "repeatEvent",
-        _ => kind,
+        _ => OLD_HANDLERS.iter().find(|h| h.0 == kind).map_or(kind, |h| h.1),
     };
     let media = MEDIA_HANDLERS.contains(&kind);
     if ASKER_HANDLERS.contains(&kind) && !core(vm).doc.element(n).is_some_and(rustium_dom::is_asker) {
         return;
     }
-    if !kind.ends_with("Event") && !is_handler(kind) || media && !["audio", "video"].iter().any(|m| core(vm).doc.is_html(n, m)) {
+    if !kind.ends_with("Event") && !is_handler(&name[2..]) || media && !["audio", "video"].iter().any(|m| core(vm).doc.is_html(n, m)) {
         return;
     }
     let kind = Str::from(kind);
@@ -1045,6 +1085,9 @@ pub(super) fn install(vm: &mut Vm) {
     }
     for (h, places) in everywhere {
         add_handler(vm, h, &places);
+    }
+    for (h, kind) in OLD_HANDLERS {
+        add_handler_for(vm, h, kind, &protos.iter().copied().chain([global]).collect::<Vec<_>>());
     }
     let animation = js(vm).protos[c::SVG_ANIMATION as usize];
     for h in ["begin", "end", "repeat"] {
@@ -1203,8 +1246,11 @@ fn init_event(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
 
 /// The older `init…Event` methods, which take members in a fixed order.
 fn init_fields(vm: &mut Vm, this: Value, args: &[Value], names: &[&str]) -> Res {
-    init_event(vm, this, args)?;
     let d = data(vm, this)?;
+    if d.dispatching.get() {
+        return Ok(Value::Undefined);
+    }
+    init_event(vm, this, args)?;
     let class = host_object(vm, this).map_or(0, |h| h.class);
     for (i, name) in names.iter().enumerate() {
         let v = arg(args, i + 3);
@@ -1277,8 +1323,20 @@ fn mouse_offset(vm: &mut Vm, this: Value) -> Res<(f64, f64)> {
         (x + (sx - r.x0 - border.0) as f64, y + (sy - r.y0 - border.1) as f64)
     }))
 }
+/// Keys that events only tell of when asked: how they are called in the init
+/// dictionaries, after `modifier`, and by `getModifierState`.
+const RARE_KEYS: [(&str, &str); 10] = [
+    ("modifierAltGraph", "AltGraph"), ("modifierCapsLock", "CapsLock"), ("modifierFn", "Fn"), ("modifierFnLock", "FnLock"),
+    ("modifierHyper", "Hyper"), ("modifierNumLock", "NumLock"), ("modifierScrollLock", "ScrollLock"), ("modifierSuper", "Super"),
+    ("modifierSymbol", "Symbol"), ("modifierSymbolLock", "SymbolLock"),
+];
+
 fn modifier_state(vm: &mut Vm, this: Value, args: &[Value]) -> Res {
-    let name = match text(vm, args, 0)?.as_str() {
+    let asked = text(vm, args, 0)?;
+    if let Some(i) = RARE_KEYS.iter().position(|k| k.1 == asked) {
+        return Ok(Value::Bool(data(vm, this)?.keys.get() >> i & 1 != 0));
+    }
+    let name = match asked.as_str() {
         "Alt" => "altKey",
         "Control" => "ctrlKey",
         "Shift" => "shiftKey",

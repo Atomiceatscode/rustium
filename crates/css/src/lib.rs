@@ -42,7 +42,7 @@ pub use instances::{href, Instance};
 pub use media::Viewport;
 pub use parser::Stylesheet;
 pub use fast::QuickMap;
-pub use restyle::{Feature, Touched};
+pub use restyle::{is_silent, Feature, Touched};
 pub use selector::{MatchContext, PseudoElement};
 pub use style::ComputedStyle;
 pub use values::{Basis, Color, FontSizes, FontUnits, Lp, NoFonts, Size};

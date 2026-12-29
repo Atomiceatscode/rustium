@@ -9,7 +9,7 @@ ReferenceError Reflect RegExp Set String SuppressedError Symbol SyntaxError Temp
 URL URLSearchParams Uint16Array Uint32Array Uint8Array Uint8ClampedArray WeakMap WeakRef WeakSet WebAssembly WritableStream WritableStreamDefaultController WritableStreamDefaultWriter
 console decodeURI decodeURIComponent encodeURI encodeURIComponent escape eval globalThis isFinite isNaN parseFloat parseInt undefined unescape`.split(/\s+/);
 
-register('workletScope', (sampleRate, portId) => {
+register('workletScope', (sampleRate, portId, renderQuantumSize) => {
   const { Float32Array } = global, processors = new Map(), nodes = new Map();
   let frame = -1, pending = null;
   N.portTake(portId);
@@ -27,7 +27,7 @@ register('workletScope', (sampleRate, portId) => {
   const isConstructor = (f) => { try { Reflect.construct(Object, [], f); return callable(f); } catch { return false; } };
   const float = (v) => { v = Math.fround(+v); if (!isFinite(v)) throw new TypeError(`${how}: The provided float value is non-finite.`); return v; };
   extend(global, {
-    get currentFrame() { return now(); }, get currentTime() { return now() / sampleRate; }, get sampleRate() { return sampleRate; }, get port() { return port; },
+    get currentFrame() { return now(); }, get currentTime() { return now() / sampleRate; }, get sampleRate() { return sampleRate; }, get renderQuantumSize() { return renderQuantumSize; }, get port() { return port; },
     registerProcessor(name, processorCtor) {
       need(arguments, 2, 'registerProcessor', 'AudioWorkletGlobalScope');
       name = `${name}`;
@@ -79,11 +79,12 @@ register('workletScope', (sampleRate, portId) => {
     const n = nodes.get(node);
     if (n === undefined) return undefined;
     if (n === null) return null;
-    let at = 0, k = 1;
+    let at = 0, k = 2;
+    const quantum = sizes[0];
     const freeze = Object.freeze, take = (size) => { const l = new Float32Array(data.slice(at, at + size * 4)); at += size * 4; return l; };
     const inputs = [], outputs = [], all = [true], params = {};
-    for (let i = sizes[0]; i > 0; i--) { const l = []; for (let c = sizes[k++]; c > 0; c--) l.push(take(128)); inputs.push(freeze(l)); }
-    for (let i = sizes[k++]; i > 0; i--) { const l = []; for (let c = sizes[k++]; c > 0; c--) { const a = new Float32Array(128); l.push(a); all.push(a); } outputs.push(freeze(l)); }
+    for (let i = sizes[1]; i > 0; i--) { const l = []; for (let c = sizes[k++]; c > 0; c--) l.push(take(quantum)); inputs.push(freeze(l)); }
+    for (let i = sizes[k++]; i > 0; i--) { const l = []; for (let c = sizes[k++]; c > 0; c--) { const a = new Float32Array(quantum); l.push(a); all.push(a); } outputs.push(freeze(l)); }
     for (const [name] of n.params) params[name] = take(sizes[k++]);
     try {
       const f = n.o.process;

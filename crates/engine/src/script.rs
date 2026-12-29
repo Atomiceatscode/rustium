@@ -7,7 +7,7 @@ use crate::js::{self, checkpoint, core, fire, fire_simple, js, report, settle, w
 use rustium_dom::{Namespace, NodeData, NodeId};
 use rustium_html::{Options, Step, TreeBuilder};
 use rustium_js::code::Source;
-use rustium_js::heap::{ObjId, Value};
+use rustium_js::heap::{ObjId, Reaction, Value};
 use rustium_js::string::Str;
 use rustium_js::vm::Vm;
 use rustium_net::{mime_essence, ReferrerPolicy};
@@ -46,6 +46,8 @@ struct Ways {
 /// A `<script>` that has been prepared.
 struct Script {
     node: NodeId,
+    /// The document it was in when it was prepared.
+    home: Option<NodeId>,
     external: bool,
     /// `document.write` has no place to write to.
     detached: bool,
@@ -258,7 +260,8 @@ fn examine(core: &mut Core, n: NodeId) -> Prepared {
     }
 }
 
-fn add(vm: &mut Vm, s: Script) -> usize {
+fn add(vm: &mut Vm, mut s: Script) -> usize {
+    s.home = core(vm).document_of(s.node);
     let l = &mut js(vm).scripts.list;
     l.push(s);
     l.len() - 1
@@ -289,7 +292,7 @@ fn load(vm: &mut Vm, n: NodeId, ty: Type, url: Option<Url>, detached: bool) -> O
         return None;
     };
     let ways = Rc::new(ways_of(core(vm), n));
-    let i = add(vm, Script { node: n, external: true, detached, state: State::Loading, ways: ways.clone() });
+    let i = add(vm, Script { node: n, home: None, external: true, detached, state: State::Loading, ways: ways.clone() });
     core(vm).lazy = detached;
     if ty == Type::Module {
         ask_for(vm, n);
@@ -299,7 +302,7 @@ fn load(vm: &mut Vm, n: NodeId, ty: Type, url: Option<Url>, detached: bool) -> O
     }
     let cors = Cors::from_attr(core(vm).doc.attr(n, "crossorigin"));
     ask_for(vm, n);
-    if !request(vm, Wanted::Script(i), url, cors) {
+    if !request(vm, Wanted::Script(i), url, cors, "*/*") {
         js(vm).scripts.list[i].state = State::Failed;
     }
     Some(i)
@@ -310,12 +313,12 @@ fn ask_for(vm: &mut Vm, n: NodeId) {
     core.asker = core.asker_of(n, core.js.scripts.by_parser);
     core.asker_policy = core.policy_of(n);
 }
-fn request(vm: &mut Vm, w: Wanted, url: Url, cors: Cors) -> bool {
+fn request(vm: &mut Vm, w: Wanted, url: Url, cors: Cors, accept: &str) -> bool {
     let core = core(vm);
     let integrity = core.asker.integrity.clone();
     core.js.scripts.wanted.push((w, cors, integrity));
     let id = core.js.scripts.wanted.len() as u32 - 1;
-    core.request_as(Load::Script(id), url, "*/*", cors)
+    core.request_as(Load::Script(id), url, accept, cors)
 }
 
 /// Handles a script that the parser has reached the end of.
@@ -326,6 +329,11 @@ fn from_parser(vm: &mut Vm, n: NodeId) {
 }
 fn parsed(vm: &mut Vm, n: NodeId) {
     core(vm).trust_text(n);
+    if core(vm).doc.is_connected(n) && core(vm).document_of(n) != Some(js::page(vm)) {
+        // It has been moved before it was complete.
+        core(vm).started.insert(n);
+        return;
+    }
     let has = |vm: &mut Vm, a: &str| core(vm).doc.attr(n, a).is_some();
     let is_async = has(vm, "async");
     match examine(core(vm), n) {
@@ -354,7 +362,7 @@ fn parsed(vm: &mut Vm, n: NodeId) {
         Prepared::Inline(Type::Classic, text) => {
             let ways = Rc::new(ways_of(core(vm), n));
             let source = inline_source(core(vm), &text, ways.clone());
-            let i = add(vm, Script { node: n, external: false, detached: false, state: State::Ready(source), ways });
+            let i = add(vm, Script { node: n, home: None, external: false, detached: false, state: State::Ready(source), ways });
             if core(vm).pending_sheets > 0 {
                 js(vm).scripts.blocking = Some(i);
             } else {
@@ -405,7 +413,7 @@ pub(crate) fn streamed(vm: &mut Vm, n: NodeId) -> Later {
         Prepared::Inline(Type::Classic, text) => {
             let ways = Rc::new(ways_of(core(vm), n));
             let source = inline_source(core(vm), &text, ways.clone());
-            let i = add(vm, Script { node: n, external: false, detached: true, state: State::Ready(source), ways });
+            let i = add(vm, Script { node: n, home: None, external: false, detached: true, state: State::Ready(source), ways });
             run(vm, i);
         }
         Prepared::Inline(Type::Module, text) => {
@@ -455,7 +463,7 @@ fn prepare_now(vm: &mut Vm, n: NodeId) {
         Prepared::Inline(Type::Classic, text) => {
             let ways = Rc::new(ways_of(core(vm), n));
             let source = inline_source(core(vm), &text, ways.clone());
-            let i = add(vm, Script { node: n, external: false, detached: false, state: State::Ready(source), ways });
+            let i = add(vm, Script { node: n, home: None, external: false, detached: false, state: State::Ready(source), ways });
             return run(vm, i);
         }
         Prepared::Inline(Type::Module, text) => Some(inline_module(vm, n, &text)),
@@ -474,6 +482,12 @@ fn prepare_now(vm: &mut Vm, n: NodeId) {
 pub(crate) fn run(vm: &mut Vm, i: usize) {
     js::enter(vm);
     let mark = vm.mark();
+    let s = &js(vm).scripts.list[i];
+    let (n, home) = (s.node, s.home);
+    if core(vm).document_of(n) != home {
+        // It has been moved away in the meantime.
+        return;
+    }
     let s = &mut js(vm).scripts.list[i];
     let (n, external, detached) = (s.node, s.external, s.detached);
     let state = std::mem::replace(&mut s.state, State::Failed);
@@ -482,6 +496,7 @@ pub(crate) fn run(vm: &mut Vm, i: usize) {
     js::ready(vm);
     // Kept alive while its script runs.
     wrap(vm, n);
+    let mut writing = false;
     let ok = match state {
         State::Ready(source) => {
             let before = std::mem::replace(&mut js(vm).scripts.current, Some(n));
@@ -505,10 +520,8 @@ pub(crate) fn run(vm: &mut Vm, i: usize) {
             checkpoint(vm);
             js(vm).vitals.within = false;
             js::vitals::note_script(vm, began, "classic-script", |_| url.clone(), Some((url.clone(), String::new(), 0, 1, 1)));
-            if writes {
-                end_writing(vm);
-            }
             js(vm).scripts.current = before;
+            writing = writes;
             true
         }
         State::Module(m) => match graph(vm, m) {
@@ -537,8 +550,16 @@ pub(crate) fn run(vm: &mut Vm, i: usize) {
         if !ok {
             core(vm).log("error", &format!("Failed to load script: {url}"));
         }
+        if !writing && !detached && core(vm).parser.is_some() {
+            writing = true;
+            begin_writing(vm);
+        }
         fire_simple(vm, Target::Node(n), if ok { "load" } else { "error" }, false, false);
         checkpoint(vm);
+    }
+    // Its `load` event may write as well.
+    if writing {
+        end_writing(vm);
     }
     vm.release(mark);
 }
@@ -546,8 +567,18 @@ pub(crate) fn run(vm: &mut Vm, i: usize) {
 fn evaluate(vm: &mut Vm, id: u32) {
     js::ready(vm);
     match vm.link_module(id) {
-        // A rejection that nobody handles gets reported like any other.
-        Ok(()) => drop(vm.evaluate_module(id)),
+        Ok(()) => {
+            let p = vm.evaluate_module(id);
+            vm.keep(Value::Obj(p));
+            let tell = |vm: &mut Vm, _: Value, args: &[Value]| -> Result<Value, Value> {
+                report(vm, rustium_js::vm::arg(args, 0));
+                Ok(Value::Undefined)
+            };
+            let rejected = Value::Obj(vm.new_native("", 1, tell));
+            vm.keep(rejected);
+            let u = Value::Undefined;
+            vm.add_reaction(p, Reaction::Then { fulfilled: u, rejected, promise: u, resolve: u, reject: u });
+        }
         Err(e) => report(vm, e),
     }
     checkpoint(vm);
@@ -569,14 +600,16 @@ fn end_writing(vm: &mut Vm) {
 // ---- modules -----------------------------------------------------------
 
 fn inline_module(vm: &mut Vm, n: NodeId, text: &str) -> usize {
-    let ways = Rc::new(ways_of(core(vm), n));
+    let mut ways = ways_of(core(vm), n);
+    ways.from = Some(core(vm).base.clone()).filter(|b| *b != core(vm).url);
+    let ways = Rc::new(ways);
     let source = inline_source(core(vm), text, ways.clone());
     let base = source.base.clone();
     let m = compiled(vm, source, base, &ways);
     let s = &mut js(vm).scripts;
     s.modules.push(m);
     let state = State::Module(s.modules.len() - 1);
-    add(vm, Script { node: n, external: false, detached: true, state, ways })
+    add(vm, Script { node: n, home: None, external: false, detached: true, state, ways })
 }
 fn compiled(vm: &mut Vm, source: Rc<Source>, base: String, ways: &Rc<Ways>) -> Module {
     match vm.new_module(source) {
@@ -618,7 +651,8 @@ fn want_module(vm: &mut Vm, url: Url, ty: &str, ways: &Rc<Ways>, asked: bool) ->
     };
     if !matches!(ty, "" | "css" | "json" | "text") {
         core(vm).forget_asker();
-        js(vm).scripts.modules[m] = Module::Failed;
+        let e = vm.type_error(format!("\"{ty}\" is not a valid module type."));
+        js(vm).scripts.modules[m] = Module::Broken(e);
         return m;
     }
     if core(vm).asker.integrity.is_empty() {
@@ -630,7 +664,13 @@ fn want_module(vm: &mut Vm, url: Url, ty: &str, ways: &Rc<Ways>, asked: bool) ->
         "json" | "text" => Some(crate::policy::Use::Connect),
         _ => None,
     };
-    if !request(vm, Wanted::Module(m), url, cors) {
+    let accept = match ty {
+        "json" => "application/json,*/*;q=0.5",
+        "css" => "text/css,*/*;q=0.1",
+        "text" => "text/plain,*/*;q=0.5",
+        _ => "*/*",
+    };
+    if !request(vm, Wanted::Module(m), url, cors, accept) {
         js(vm).scripts.modules[m] = Module::Failed;
     }
     m
@@ -674,6 +714,8 @@ fn graph(vm: &mut Vm, root: usize) -> Graph {
     let mut stack = vec![root];
     let mut seen = HashSet::default();
     let mut loading = false;
+    // What could not be loaded counts for more than what cannot be read.
+    let mut broken = None;
     while let Some(m) = stack.pop() {
         if !seen.insert(m) {
             continue;
@@ -686,18 +728,27 @@ fn graph(vm: &mut Vm, root: usize) -> Graph {
             Module::Failed => {
                 return Graph::Failed(js(vm).scripts.module_from.get(&m).map_or(String::new(), |x| x.0.clone()));
             }
-            Module::Broken(e) => return Graph::Broken(*e),
+            Module::Broken(e) => {
+                broken = broken.or(Some(*e));
+                continue;
+            }
             Module::Ready(id) => *id,
         };
         let base = js(vm).scripts.module_urls.get(&id).cloned().unwrap_or_default();
         let ways = js(vm).scripts.module_ways.get(&id).cloned().unwrap_or_default();
+        let mut found = Vec::new();
         for (i, (specifier, ty)) in vm.module_requests(id).into_iter().enumerate() {
             let target = match js(vm).scripts.links.get(&(id, i)) {
                 Some(&t) => t,
                 None => {
                     let url = match resolve(vm, &specifier.to_string(), &base) {
                         Ok(u) => u,
-                        Err(m) => return Graph::Broken(vm.type_error(m)),
+                        Err(why) => {
+                            let e = vm.type_error(why);
+                            js(vm).scripts.modules[m] = Module::Broken(e);
+                            broken = broken.or(Some(e));
+                            break;
+                        }
                     };
                     let t = want_module(vm, url, &ty.to_string(), &ways, false);
                     js(vm).scripts.links.insert((id, i), t);
@@ -707,11 +758,15 @@ fn graph(vm: &mut Vm, root: usize) -> Graph {
             if let Module::Ready(t) = js(vm).scripts.modules[target] {
                 vm.resolve_request(id, i, t);
             }
-            stack.push(target);
+            found.push(target);
         }
+        stack.extend(found.into_iter().rev());
     }
     if loading {
         return Graph::Loading;
+    }
+    if let Some(e) = broken {
+        return Graph::Broken(e);
     }
     match js(vm).scripts.modules[root] {
         Module::Ready(id) => Graph::Ready(id),
@@ -976,10 +1031,11 @@ pub(crate) fn received(vm: &mut Vm, id: u32, result: Result<Payload, String>) {
             let new = match r {
                 Some(r) => {
                     let mime = mime_essence(&r.content_type());
-                    let text = rustium_net::decode_css(&r.body, "text/plain; charset=utf-8", None);
+                    // Always UTF-8, whatever it begins with.
+                    let text = String::from_utf8_lossy(r.body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&r.body)).into_owned();
                     let url = r.url.to_string();
                     let fits = match ty.as_str() {
-                        "json" => mime.ends_with("/json") || mime.ends_with("+json"),
+                        "json" => matches!(mime.as_str(), "application/json" | "text/json") || mime.ends_with("+json"),
                         "css" => mime == "text/css",
                         t => t == "text",
                     };
@@ -1018,7 +1074,9 @@ fn data_module(vm: &mut Vm, url: &str, text: &str, ty: &str) -> Module {
         "css" => "parseSheet",
         _ => "keepText",
     };
-    match js::hosted(vm, name, &[text]) {
+    let at = vm.new_str(url);
+    vm.keep(at);
+    match js::hosted(vm, name, &[text, at]) {
         Ok(v) => Module::Ready(vm.new_value_module(url, &[("default", v)])),
         Err(e) => Module::Broken(e),
     }

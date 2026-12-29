@@ -212,7 +212,10 @@ pub(crate) fn call(vm: &mut Vm, items: Vec<Item>) -> Vec<Item> {
         }
         _ => {
             let answered = op == "answer";
-            let out = act(&mut locked(&c.graph), &op, &mut a);
+            let mut graph = locked(&c.graph);
+            graph.enter();
+            let out = act(&mut graph, &op, &mut a);
+            drop(graph);
             if answered {
                 c.order(Order::Answered);
             }
@@ -413,8 +416,10 @@ fn clip(a: &mut Args) -> Option<Clip> {
 }
 
 fn open(core: &mut Core, a: &mut Args) -> usize {
-    let (rate, channels, length, queue) = (a.num(), a.int(), a.maybe().map_or(u64::MAX, |n| n as u64), a.num());
-    let graph = Arc::new(Mutex::new(Graph::new(rate, channels)));
+    let (rate, channels, length, queue, quantum) = (a.num(), a.int(), a.maybe().map_or(u64::MAX, |n| n as u64), a.num(), a.int());
+    let mut graph = Graph::new(rate, channels);
+    graph.quantum = quantum.max(1);
+    let graph = Arc::new(Mutex::new(graph));
     let (orders, rx) = channel();
     let id = core.audio.contexts.len();
     let to = Address { deliver: core.env.fetcher.deliver(), load: core.load };
@@ -479,7 +484,8 @@ struct Life {
     queue: f64,
 }
 /// The world of the scripts of worklets.
-struct Scripts(Option<Box<Vm>>);
+/// With how many frames they get at a time.
+struct Scripts(Option<Box<Vm>>, usize);
 
 impl Scripts {
     /// Calls something of the boot code in the world of the worklets.
@@ -501,7 +507,8 @@ impl Host for Scripts {
         let vm = &mut **self.0.as_mut()?;
         let mark = vm.mark();
         // How large everything is, then all samples in one piece.
-        let mut sizes = vec![inputs.len() as f64];
+        let quantum = self.1;
+        let mut sizes = vec![quantum as f64, inputs.len() as f64];
         let mut data = Vec::new();
         for b in inputs {
             sizes.push(b.len() as f64);
@@ -516,8 +523,8 @@ impl Host for Scripts {
                     data.extend(v.to_le_bytes());
                 }
                 None => {
-                    sizes.push(Q as f64);
-                    data.extend((0..Q).flat_map(|i| p.at(i).to_le_bytes()));
+                    sizes.push(quantum as f64);
+                    data.extend((0..quantum).flat_map(|i| p.at(i).to_le_bytes()));
                 }
             }
         }
@@ -562,7 +569,8 @@ impl Life {
     }
     fn live(self, rx: &Receiver<Order>) {
         let _system = rustium_media::enter();
-        let mut scripts = Scripts(None);
+        let quantum = locked(&self.graph).quantum;
+        let mut scripts = Scripts(None, quantum);
         let mut state = State::Stopped;
         let mut pauses: Vec<(u64, f64)> = Vec::new();
         let mut done = 0;
@@ -627,7 +635,7 @@ impl Life {
                     Order::Answered => {}
                     Order::Module { number, url, home } => {
                         if scripts.0.is_none() {
-                            scripts.0 = Some(self.begin(*home, rate));
+                            scripts.0 = Some(self.begin(*home, rate, quantum));
                         }
                         scripts.call("workletAdd", |vm| vec![Value::Num(number), vm.new_str(url.as_str())]);
                     }
@@ -706,9 +714,9 @@ impl Life {
             match &mut speaker {
                 Some(s) => {
                     let mut most = 64;
-                    while ready.len() < 2 * Q * self.channels || most > 0 && s.queued() + (ready.len() / self.channels) as f64 / rate < self.queue {
+                    while ready.len() < 2 * quantum * self.channels || most > 0 && s.queued() + (ready.len() / self.channels) as f64 / rate < self.queue {
                         let bus = self.render(&mut scripts);
-                        (0..Q).for_each(|i| ready.extend(bus.0.iter().map(|c| c[i])));
+                        (0..quantum).for_each(|i| ready.extend(bus.0.iter().map(|c| c[i])));
                         most -= 1;
                         if most == 0 {
                             break;
@@ -719,12 +727,12 @@ impl Life {
                 None => {
                     let now = locked(&self.graph).now;
                     let (began, first) = *clock.get_or_insert((Instant::now(), now));
-                    let due = first + (began.elapsed().as_secs_f64() * rate) as u64 + 2 * Q as u64;
+                    let due = first + (began.elapsed().as_secs_f64() * rate) as u64 + 2 * quantum as u64;
                     if due > now + rate as u64 {
                         // It has been held up for long.
                         clock = None;
                     }
-                    for _ in 0..(due.saturating_sub(now) / Q as u64).min(100) {
+                    for _ in 0..(due.saturating_sub(now) / quantum as u64).min(100) {
                         self.render(&mut scripts);
                     }
                 }
@@ -766,7 +774,7 @@ impl Life {
         asked
     }
     /// Makes the world for the scripts of worklets.
-    fn begin(&self, home: Home, rate: f64) -> Box<Vm> {
+    fn begin(&self, home: Home, rate: f64, quantum: usize) -> Box<Vm> {
         let to = self.orders.clone();
         let env = Shared::new(home.fetcher.sharing(move |r| drop(to.send(Order::Reply(r)))));
         let load: LoadId = env.new_load();
@@ -786,7 +794,7 @@ impl Life {
         vm.set_stack_size(worker::STACK - (8 << 20));
         vm.host = Some(Box::new(c));
         js::install(&mut vm);
-        if let Err(e) = js::hosted(&mut vm, "workletScope", &[Value::Num(rate), Value::Num(home.port as f64)]) {
+        if let Err(e) = js::hosted(&mut vm, "workletScope", &[Value::Num(rate), Value::Num(home.port as f64), Value::Num(quantum as f64)]) {
             let e = vm.error_text(e);
             eprintln!("rustium: a worklet failed to start: {e}");
         }

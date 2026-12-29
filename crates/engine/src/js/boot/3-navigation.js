@@ -475,8 +475,10 @@ register('popState', (id, list) => {
   const e = navs.event, s = e && interception(e);
   if (!states.has(id) && list) states.set(id, unpack(list)[0]);
   state = states.get(id) ?? null;
-  entriesChanged('traverse');
-  if (s && s.phase === 'intercepted') { s.phase = 'committed'; runHandlers(e); }
+  N.atOnce(() => {
+    entriesChanged('traverse');
+    if (s && s.phase === 'intercepted') { s.phase = 'committed'; runHandlers(e); }
+  });
 });
 register('poppedState', () => {
   const e = navs.event;

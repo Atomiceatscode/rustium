@@ -5,7 +5,7 @@ const popup = new WeakMap(), modals = [], autos = [], hints = [], dialogs = [];
 let pressed = null, pressedDialog = null;
 const settledDetails = new WeakSet();
 /** What is known of a dialog or popover. */
-const popupOf = (e) => { let s = popup.get(e); if (!s) popup.set(e, s = { value: '', back: null, invoker: null, mode: null, busy: false, task: null, asking: false }); return s; };
+const popupOf = (e) => { let s = popup.get(e); if (!s) popup.set(e, s = { value: '', back: null, invoker: null, mode: null, busy: false, task: null, asking: false, popped: null }); return s; };
 const isShown = (e) => N.layer(e) === 1;
 const isModal = (e) => N.layer(e) === 2;
 const drop = (list, e) => { const i = list.indexOf(e); if (i >= 0) list.splice(i, 1); };
@@ -15,11 +15,12 @@ const focusedNow = () => { let e = N.activeElement(); for (let s; e && (s = N.sh
 const popoverError = (name, m) => error(name, `Failed to execute on 'HTMLElement': ${m}`);
 const isActive = (e) => !!e.ownerDocument.defaultView;
 
-const toggled = (e, oldState, newState, source = null) => {
+/** Dialogs and popovers each tell once what became of them. */
+const toggled = (e, oldState, newState, source = null, which = 'task') => {
   const s = popupOf(e);
-  if (s.task) { clearTimeout(s.task.id); oldState = s.task.oldState; }
-  const id = setTimeout(() => { s.task = null; N.fire(e, new global.ToggleEvent('toggle', { oldState, newState, source })); }, 0);
-  s.task = { id, oldState };
+  if (s[which]) { clearTimeout(s[which].id); oldState = s[which].oldState; }
+  const id = setTimeout(() => { s[which] = null; N.fire(e, new global.ToggleEvent('toggle', { oldState, newState, source })); }, 0);
+  s[which] = { id, oldState };
 };
 const beforeToggle = (e, oldState, newState, source = null) => N.fire(e, new global.ToggleEvent('beforetoggle', { oldState, newState, source, cancelable: newState === 'open' }));
 
@@ -131,7 +132,7 @@ function openPopover(e, loud, source = null) {
     N.setLayer(e, 1, source);
     focusPopover(e);
     if (restore && e.popover !== null) s.back = focused;
-    toggled(e, 'closed', 'open', source);
+    toggled(e, 'closed', 'open', source, 'popped');
   } finally { if (!nested) s.busy = false; }
 }
 function hidePopover(e, focus, loud, strict, source = null) {
@@ -155,7 +156,7 @@ function hidePopover(e, focus, loud, strict, source = null) {
     if (s.watch) { endWatch(s.watch); s.watch = null; }
     drop(autos, e); drop(hints, e);
     N.setLayer(e, 0);
-    if (loud) toggled(e, 'open', 'closed', source);
+    if (loud) toggled(e, 'open', 'closed', source, 'popped');
     const back = s.back;
     s.back = null;
     if (back && focus && holds(e, focusedNow())) { returning = true; try { back.focus({ preventScroll: true }); } finally { returning = false; } }

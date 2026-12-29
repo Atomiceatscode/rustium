@@ -153,7 +153,9 @@ register('workerScope', (which, module, name) => {
   delete XMLHttpRequest.prototype.responseXML;
   delete Performance.prototype.timing; delete Performance.prototype.navigation; delete Performance.prototype.eventCounts;
   entries.navigation = [];
-  if (!serves) N.reduce(IN_WORKERS, cls.prototype);
+  const dedicated = shared || serves ? [] : ['MediaSource', 'MediaSourceHandle', 'SourceBuffer', 'SourceBufferList', 'TimeRanges'];
+  if (dedicated.length) extend(MediaSource.prototype, { get handle() { return handleFor(this); } });
+  if (!serves) N.reduce([...IN_WORKERS, ...dedicated], cls.prototype);
   if (!serves) Object.defineProperty(global, 'name', {
     get: { name() { return name; } }.name, enumerable: true, configurable: true,
     set: { name(v) { Object.defineProperty(global, 'name', { value: v, writable: true, enumerable: true, configurable: true }); } }.name,

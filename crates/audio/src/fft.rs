@@ -22,6 +22,9 @@ impl Fft {
             order: (0..size as u32).map(|i| if bits == 0 { 0 } else { i.reverse_bits() >> (32 - bits) }).collect(),
         }
     }
+    pub fn size(&self) -> usize {
+        self.size
+    }
     /// Transforms in place. `inverse` leaves out the division by the size.
     pub fn run(&self, re: &mut [f32], im: &mut [f32], inverse: bool) {
         let n = self.size;

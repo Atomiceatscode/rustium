@@ -604,6 +604,8 @@ pub struct Core {
     pub(crate) styles_before: StyleTree,
     pub(crate) layout: Option<Fragment>,
     pub(crate) dirty: Dirty,
+    /// Whether more than styles may have changed since the last layout.
+    pub(crate) unsettled: bool,
     /// What `Dirty::Some` is about.
     pub(crate) touched: rustium_css::Touched,
     pub(crate) motion: crate::motion::Motion,
@@ -853,6 +855,7 @@ impl Core {
             styles_before: StyleTree::default(),
             layout: None,
             dirty: Dirty::Sheets,
+            unsettled: true,
             touched: Default::default(),
             patterns: Default::default(),
             motion: Default::default(),
@@ -1888,6 +1891,7 @@ impl Core {
     }
 
     pub(crate) fn mark(&mut self, d: Dirty) {
+        self.unsettled = true;
         if d > self.dirty {
             self.dirty = d;
         }
@@ -1981,16 +1985,19 @@ impl Core {
             }
             self.styles.all().filter(|(_, s)| s.by_font).for_each(|(n, _)| self.touched.mark(n, false));
         }
-        let done = self.style_touched(&units, false);
+        let mut swaps = None;
+        let done = self.style_touched(&units, false, Some(&mut swaps).filter(|_| !self.unsettled));
         drop(units);
         drop(fonts);
         if done {
             self.collect_backgrounds();
             self.collect_externals();
             self.collect_fonts(true);
-            self.dirty = self.dirty.max(Dirty::Layout);
-            if self.dirty == Dirty::Some {
+            if self.dirty <= Dirty::Some {
                 self.dirty = Dirty::Layout;
+                if let Some(swaps) = swaps.filter(|_| !self.unsettled) {
+                    self.repaint(swaps);
+                }
             }
         }
         done
@@ -2002,6 +2009,7 @@ impl Core {
         if self.dirty >= Dirty::Style {
             return;
         }
+        self.unsettled = true;
         match &self.stylist {
             Some(s) => {
                 f(s, &mut self.touched, &self.doc);
@@ -2009,6 +2017,42 @@ impl Core {
             }
             None => self.dirty = Dirty::Style,
         }
+    }
+    /// The same for what matters to nothing but styles.
+    pub(crate) fn touch_styles(&mut self, f: impl FnOnce(&Stylist, &mut rustium_css::Touched, &Document)) {
+        if self.dirty >= Dirty::Style {
+            return;
+        }
+        let Some(s) = &self.stylist else { return self.touch(f) };
+        f(s, &mut self.touched, &self.doc);
+        if self.dirty != Dirty::Some && !self.touched.is_empty() {
+            self.unsettled |= self.dirty == Dirty::Layout;
+            self.dirty = Dirty::Some;
+        }
+    }
+    /// Gives the boxes other styles that differ only in how they are painted,
+    /// unless some of the boxes cannot be found.
+    fn repaint(&mut self, swaps: HashMap<*const rustium_css::ComputedStyle, Rc<rustium_css::ComputedStyle>>) {
+        if !swaps.is_empty() {
+            if !self.placed.is_empty() || self.zoomed.is_some() || swaps.values().any(|s| s.raw("offset-path").is_some()) {
+                return;
+            }
+            let mut found = HashSet::default();
+            if let Some(l) = &self.layout {
+                crate::motion::find_styles(l, &swaps, &mut found);
+            }
+            if found.len() < swaps.len() {
+                return;
+            }
+            self.kept.swap(&swaps);
+            if let Some(l) = &mut self.layout {
+                crate::motion::swap_styles(l, &swaps);
+            }
+            self.rects.replace(None);
+            self.generation += 1;
+            self.canvas_changed = true;
+        }
+        self.dirty = Dirty::Clean;
     }
     pub(crate) fn touch_children(&mut self, parent: NodeId, nodes: &[NodeId], gone: bool) {
         self.touch(|s, t, doc| s.touch_children(t, doc, parent, nodes, gone));
@@ -2019,7 +2063,7 @@ impl Core {
     /// The elements with a state have changed.
     pub(crate) fn touch_states(&mut self, old: &[NodeId], new: &[NodeId], f: Feature) {
         let l: Vec<NodeId> = old.iter().filter(|n| !new.contains(n)).chain(new.iter().filter(|n| !old.contains(n))).copied().collect();
-        l.into_iter().for_each(|n| self.touch_feature(n, f.clone()));
+        l.into_iter().for_each(|n| self.touch_styles(|s, t, _| s.touch(t, n, f.clone())));
     }
 
     /// Styles only what animations have changed.
@@ -2110,7 +2154,7 @@ impl Core {
             // Only what is in these can look different now.
             self.touched.clear();
             changed.iter().flatten().for_each(|&n| self.touched.mark(n, true));
-            if changed.is_none() || !self.style_touched(&units, true) {
+            if changed.is_none() || !self.style_touched(&units, true, None) {
                 self.style_all(&units, true);
             }
             drop(units);
@@ -2118,6 +2162,7 @@ impl Core {
         }
         drop(fonts);
         self.dirty = Dirty::Clean;
+        self.unsettled = false;
         self.generation += 1;
         self.states_due = true;
         self.rects.replace(None);

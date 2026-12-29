@@ -261,6 +261,9 @@ impl Pseudos {
     pub fn keys(&self) -> impl Iterator<Item = &(NodeId, PseudoElement)> {
         self.all.keys()
     }
+    pub fn get_mut(&mut self, k: &(NodeId, PseudoElement)) -> Option<&mut Rc<ComputedStyle>> {
+        self.all.get_mut(k)
+    }
     pub fn values(&self) -> impl Iterator<Item = &Rc<ComputedStyle>> {
         self.all.values()
     }
@@ -1228,6 +1231,10 @@ impl Stylist {
             }
             if style.is_inert() && doc.attr(n, "inert").is_some() && !doc.element(n).is_some_and(|e| e.ns == rustium_dom::Namespace::Html) {
                 Rc::make_mut(&mut style).set_inert(parent.as_ref().is_some_and(|p| p.is_inert()));
+            }
+            // Only the browser says what is above the page.
+            if style.raw("overlay").is_some() {
+                Rc::make_mut(&mut style).set_raw("overlay", None);
             }
             if !doc.top_layer.is_empty() {
                 // A modal dialog keeps everything else from being used.

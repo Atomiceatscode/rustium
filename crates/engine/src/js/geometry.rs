@@ -343,8 +343,8 @@ fn scroll_parent(core: &mut Core, n: NodeId) -> Option<NodeId> {
 fn offset_parent(core: &Core, n: NodeId) -> Option<NodeId> {
     let s = core.styles.get(n)?;
     // Fixed boxes can belong to transformed elements and such.
-    let held = || std::iter::successors(core.doc.flat_parent(n), |&p| core.doc.flat_parent(p)).any(|p| core.styles.get(p).is_some_and(|s| s.holds_fixed()));
-    if s.position == Position::Fixed && !held() || core.doc.is_html(n, "body") || core.doc.document_element() == Some(n) {
+    let held = |n: NodeId| std::iter::successors(core.doc.flat_parent(n), |&p| core.doc.flat_parent(p)).any(|p| core.styles.get(p).is_some_and(|s| s.holds_fixed()));
+    if s.position == Position::Fixed && !held(n) || core.doc.is_html(n, "body") || core.doc.document_element() == Some(n) {
         return None;
     }
     fragment(core, n)?;
@@ -363,7 +363,7 @@ fn offset_parent(core: &Core, n: NodeId) -> Option<NodeId> {
             if event::retarget(core, p, Some(n)) == p {
                 return Some(p);
             }
-            if core.styles.get(p).is_some_and(|s| s.position == Position::Fixed) {
+            if core.styles.get(p).is_some_and(|s| s.position == Position::Fixed) && !held(p) {
                 return None;
             }
         }

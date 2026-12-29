@@ -44,9 +44,15 @@ let paints;
   const change = (s, state) => { if (s.state === state) return; s.state = state; setTimeout(() => N.fire(s.object, 'statechange')); };
   const goneContexts = new FinalizationRegistry((id) => N.audio(['drop', id]));
   const goneNodes = new FinalizationRegistry(([c, id]) => N.audio(['release', c, id]));
-  const open = (object, rate, channels, length, queue) => {
-    const [id] = N.audio(['open', rate, channels, length, queue]);
-    const s = { id, object, rate, channels, length, state: 'suspended', kept: new Map(), registered: new Map(), worklet: null, loaded: false };
+  /** `renderSizeHint`: how many frames are worked out at a time. */
+  const quantumOf = (hint, rate, name, how, hardware = 128) => {
+    if (hint === undefined) return 128;
+    if (typeof hint !== 'number') { member({ renderSizeHint: hint }, 'renderSizeHint', ['default', 'hardware'], name, 'AudioContextRenderSizeCategory', how); return hint === 'hardware' ? hardware : 128; }
+    return within(hint >>> 0, 1, Math.floor(6 * rate), 'renderSizeHint', how);
+  };
+  const open = (object, rate, channels, length, queue, quantum) => {
+    const [id] = N.audio(['open', rate, channels, length, queue, quantum]);
+    const s = { id, object, rate, quantum, channels, length, state: 'suspended', kept: new Map(), registered: new Map(), worklet: null, loaded: false };
     contexts.set(object, s); goneContexts.register(object, id);
     s.destination = new AudioDestinationNode(SECRET, object); s.listener = new AudioListener(SECRET, object);
     return s;
@@ -95,7 +101,7 @@ let paints;
     get currentTime() { const s = stateOf(this); return N.audio(['time', s.id])[0] ?? 0; }
     get listener() { return stateOf(this).listener; }
     get state() { const s = stateOf(this); return active() ? s.state : 'closed'; }
-    get renderQuantumSize() { stateOf(this); return 128; }
+    get renderQuantumSize() { return stateOf(this).quantum; }
     createAnalyser() { return by('createAnalyser', () => new AnalyserNode(this)); }
     createBiquadFilter() { return by('createBiquadFilter', () => new BiquadFilterNode(this)); }
     createBuffer(numberOfChannels, length, sampleRate) { stateOf(this); need(arguments, 3, 'createBuffer', 'BaseAudioContext'); return by('createBuffer', () => new AudioBuffer({ numberOfChannels, length, sampleRate })); }
@@ -154,15 +160,16 @@ let paints;
       const how = "Failed to construct 'AudioContext'";
       if (!active()) throw inactive(how);
       const o = options(contextOptions, 'AudioContextOptions', how);
-      let { latencyHint = 'interactive', sampleRate, sinkId } = o;
+      let { latencyHint = 'interactive', renderSizeHint, sampleRate, sinkId } = o;
       if (typeof latencyHint !== 'number' && isNaN(latencyHint)) member({ latencyHint }, 'latencyHint', ['balanced', 'interactive', 'playback'], 'AudioContextOptions', 'AudioContextLatencyCategory', how);
       else latencyHint = double(latencyHint, `${how}: Failed to read the 'latencyHint' property from 'AudioContextOptions'`);
       if (sampleRate !== undefined) sampleRate = within(float(sampleRate, how), 3000, 768000, 'hardware sample rate', how);
       if (sinkId !== undefined && global.isSecureContext) this.#sink = this.#take(sinkId, how);
-      const rate = sampleRate ?? 44100;
+      const rate = sampleRate ?? 44100, quantum = quantumOf(renderSizeHint, rate, 'AudioContextOptions', how, Math.round(rate / 100));
       this.#base = typeof latencyHint === 'number' ? Math.min(Math.max(latencyHint, 0.01), 0.5) : { interactive: 0.01, balanced: 0.01, playback: 0.02 }[latencyHint];
+      if (quantum > 128) this.#base = Math.max(this.#base, 2 * quantum / rate);
       this.#queue = this.#base + 0.03;
-      const s = open(this, rate, 2, 0, this.#queue);
+      const s = open(this, rate, 2, 0, this.#queue, quantum);
       byId.set(s.id, s);
       if (this.#sink) N.audio(['mute', s.id, true]);
       if (typeof this.#sink === 'string' && this.#sink !== '') { this.#sink = ''; setTimeout(() => N.fire(this, 'error')); return; }
@@ -231,18 +238,19 @@ let paints;
       super(SECRET);
       const how = "Failed to construct 'OfflineAudioContext'";
       if (!arguments.length) throw new TypeError(`${how}: 1 argument required, but only 0 present.`);
+      let hint;
       if (arguments.length < 3) {
         const o = arguments[0];
         if (o === null || typeof o !== 'object') throw new TypeError(`${how}: The provided value is not of type 'OfflineAudioContextOptions'.`);
         ({ numberOfChannels = 1 } = o);
-        length = o.length ?? null; sampleRate = required(o, 'sampleRate', 'OfflineAudioContextOptions', how);
+        length = o.length ?? null; hint = o.renderSizeHint; sampleRate = required(o, 'sampleRate', 'OfflineAudioContextOptions', how);
       }
       numberOfChannels >>>= 0; if (length !== null) length >>>= 0; sampleRate = float(sampleRate, how);
       if (!active()) throw inactive(how);
       within(numberOfChannels, 1, 32, 'number of channels', how);
       if (length === 0) throw error('NotSupportedError', `${how}: The number of frames provided (0) is less than the minimum bound (1).`);
       within(sampleRate, 3000, 768000, 'sampleRate', how);
-      const s = open(this, sampleRate, numberOfChannels, length, 0);
+      const s = open(this, sampleRate, numberOfChannels, length, 0, quantumOf(hint, sampleRate, 'OfflineAudioContextOptions', how));
       s.offline = true; s.pauses = new Map(); s.jobs = []; s.promised = 0;
     }
     get length() { return stateOf(this).length; }
@@ -251,7 +259,7 @@ let paints;
       if (!active()) throw inactive(how);
       if (chunkSize !== null && chunkSize !== undefined) { chunkSize >>>= 0; if (!chunkSize) throw error('NotSupportedError', `${how}: The chunk size must not be 0.`); } else chunkSize = null;
       if (s.state === 'closed' || s.promised >= (s.length ?? Infinity)) throw error('InvalidStateError', `${how}: cannot call startRendering more than once`);
-      s.promised = Math.min(s.length ?? Infinity, chunkSize === null ? s.length ?? s.promised + 128 : s.promised + Math.ceil(chunkSize / 128) * 128);
+      s.promised = Math.min(s.length ?? Infinity, chunkSize === null ? s.length ?? s.promised + s.quantum : s.promised + Math.ceil(chunkSize / s.quantum) * s.quantum);
       const w = Promise.withResolvers();
       s.jobs.push(w); byId.set(s.id, s);
       if (!s.started) { s.started = true; change(s, 'running'); }
@@ -265,7 +273,7 @@ let paints;
       if (s.state === 'closed') fail('the rendering is already finished');
       if (t < 0) fail(`negative suspend time (${t}) is not allowed`);
       if (s.length !== null && t >= s.length / s.rate) fail(`cannot schedule a suspend at ${t} seconds because it is greater than or equal to the total render duration of ${s.length} frames (${s.length / s.rate} seconds)`);
-      const f = t * s.rate, near = Math.round(f), frame = Math.ceil((Math.abs(f - near) < 1e-5 ? near : f) / 128) * 128;
+      const f = t * s.rate, near = Math.round(f), frame = Math.ceil((Math.abs(f - near) < 1e-5 ? near : f) / s.quantum) * s.quantum;
       if (s.state === 'running' && frame < Math.round(this.currentTime * s.rate)) fail(`cannot schedule a suspend at frame ${frame} because it is earlier than the current frame`);
       if (s.pauses.has(frame)) fail(`cannot schedule more than one suspend at frame ${frame} (${t} seconds)`);
       const p = later(s, 'pause', frame, waits);
@@ -779,6 +787,8 @@ let paints;
       if (ins > 32) throw error('IndexSizeError', `${how}: number of input channels (${ins}) exceeds maximum (32).`);
       if (outs > 32) throw error('IndexSizeError', `${how}: number of output channels (${outs}) exceeds maximum (32).`);
       size ||= 256;
+      const { quantum } = stateOf(object);
+      if (size % quantum) throw error('NotSupportedError', `${how}: buffer size (${size}) must be a multiple of the render quantum size (${quantum}).`);
       const s = begin(this, stateOf(object), 'script', { channels: ins, mode: 'explicit', more: [size, ins, outs], size, outputs: outs });
       s.c.kept.set(s.id, this);
     }

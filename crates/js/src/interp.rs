@@ -45,6 +45,20 @@ pub(crate) enum Ran {
     Partly,
 }
 
+/// What stays the same when native code calls a function again and again.
+#[derive(Default)]
+pub(crate) struct Line(Option<Ready>);
+struct Ready {
+    entry: jit::Entry,
+    closure: *const Closure,
+    bridge: *const jit::Bridge,
+    back: u64,
+    f: u32,
+    depth: usize,
+    /// The function, `new.target` and place of the one that calls.
+    before: (ObjId, Value, usize),
+}
+
 impl Vm {
     /// Runs the innermost frame until it returns to native code. `error` is
     /// thrown first if given.
@@ -1166,11 +1180,57 @@ impl Vm {
     pub(crate) fn run_machine_code(&mut self, f: ObjId, base: usize, argc: usize, out: &mut Value) -> Ran {
         let Kind::Closure(c) = &self.heap.objs[f.i()].kind else { return Ran::Not };
         let Some(code) = c.code.as_ref() else { return Ran::Not };
-        let Some(machine) = code.heat.simple() else { return Ran::Not };
+        if code.heat.simple().is_none() {
+            return Ran::Not;
+        }
         let (n, env) = (code.nregs as usize, c.env);
         if base + n + 1024 > STACK || self.frames.len() >= MAX_FRAMES || self.stress {
             return Ran::Not;
         }
+        // From inside of a script it goes the way that calls between scripts
+        // do. The result replaces the function on the stack.
+        let depth = self.frames.len();
+        if let Some(ret) = self.frames.last().map(|f| base - 2 - f.base).filter(|&r| r < u16::MAX as usize) {
+            if self.bridge.is_none() {
+                self.bridge = jit::Bridge::new(&mut self.machine_code);
+            }
+            if let Some(bridge) = &self.bridge {
+                let bridge: *const jit::Bridge = bridge;
+                let (quick, back) = (code.heat.quick(), (self.pc as u64 + 1) & 0xffff_ffff | (ret as u64) << 32);
+                let c: *const Closure = &**c;
+                let mut entry = jit::Entry {
+                    regs: &mut self.stack[base],
+                    env: std::ptr::null(),
+                    objs: self.heap.objs.as_mut_ptr(),
+                    caches: std::ptr::null(),
+                    envs: self.heap.envs.as_ptr(),
+                    code: std::ptr::null(),
+                    base,
+                    temps: self.heap.temps.len(),
+                    next: 0,
+                    moved: false,
+                    taken: false,
+                    value: Value::Undefined,
+                    vm: self,
+                };
+                // SAFETY: there is a frame, and the closure is on the stack.
+                let next = unsafe { (*bridge).run(&mut entry, quick, back, argc as u32, &*c, f.0) };
+                match next {
+                    jit::LANDED => {
+                        *out = self.stack[base - 2].solid();
+                        return Ran::Through;
+                    }
+                    jit::REFUSED => {}
+                    _ => {
+                        *out = entry.value.read();
+                        return self.off_bridge(depth, next);
+                    }
+                }
+            }
+        }
+        let Kind::Closure(c) = &self.heap.objs[f.i()].kind else { return Ran::Not };
+        let Some(code) = c.code.as_ref() else { return Ran::Not };
+        let Some(machine) = code.heat.simple() else { return Ran::Not };
         if !code.strict && code.kind != FuncKind::Arrow {
             match self.stack[base - 1] {
                 Value::Obj(_) | Value::Empty => {}
@@ -1229,6 +1289,114 @@ impl Vm {
                 Ran::Partly
             }
         }
+    }
+
+    /// Takes over a function that a `Bridge` has called and that has not
+    /// returned: now it is the interpreter that has to know where it ends.
+    #[cold]
+    fn off_bridge(&mut self, depth: usize, next: u32) -> Ran {
+        if let Some(f) = self.frames.get_mut(depth) {
+            (f.entry, f.plain, f.back) = (true, false, 0);
+        }
+        if next == jit::FAILED {
+            return Ran::Thrown;
+        }
+        if let Some(f) = self.frames.last_mut() {
+            f.pc = next as usize;
+        }
+        Ran::Partly
+    }
+
+    /// Calls back into a script, as [`Vm::call_with`] does, many times: `line`
+    /// is for one function and one loop, and keeps what does not change.
+    #[inline(always)]
+    pub(crate) fn call_by<const N: usize>(&mut self, line: &mut Line, f: Value, this: Value, args: [Value; N]) -> Res {
+        let Some(l) = &mut line.0 else { return self.call_first(line, f, this, args) };
+        let at = l.entry.base - 2;
+        // SAFETY: the caller holds the function, and with it the closure.
+        let c = unsafe { &*l.closure };
+        let quick = c.code.as_ref().map_or(0, |c| c.heat.quick());
+        if quick == 0 || at != self.top {
+            return self.call_with(f, this, args);
+        }
+        // SAFETY: `call_first` has seen that there is room.
+        unsafe {
+            let p = self.stack.0.as_ptr().add(at);
+            p.write(f);
+            p.add(1).write(this.read());
+            for (i, v) in args.iter().enumerate() {
+                p.add(2 + i).write(v.read());
+            }
+        }
+        self.top = at + 2 + N;
+        (l.entry.objs, l.entry.envs, l.entry.temps) = (self.heap.objs.as_mut_ptr(), self.heap.envs.as_ptr(), self.heap.temps.len());
+        // SAFETY: there is a frame, and the closure is on the stack.
+        let next = unsafe { (*l.bridge).run(&mut l.entry, quick, l.back, N as u32, c, l.f) };
+        if next != jit::LANDED {
+            let out = l.entry.value.read();
+            let (depth, before) = (l.depth, l.before);
+            return self.call_rest(at, depth, next, out, before, f, this, &args);
+        }
+        self.top = at;
+        (self.callee, self.pc) = (l.before.0, l.before.2);
+        self.new_target = l.before.1.read();
+        let v = self.stack[at].solid();
+        self.keep(v);
+        Ok(v)
+    }
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn call_rest(&mut self, at: usize, depth: usize, next: u32, out: Value, before: (ObjId, Value, usize), f: Value, this: Value, args: &[Value]) -> Res {
+        if next == jit::REFUSED {
+            self.top = at;
+            (self.callee, self.new_target, self.pc) = before;
+            return self.call(f, this, args);
+        }
+        let r = match self.off_bridge(depth, next) {
+            Ran::Thrown => self.run(Some(out)),
+            _ => self.run_on(None, true),
+        };
+        self.top = at;
+        (self.callee, self.new_target, self.pc) = before;
+        if let Ok(v) = r {
+            self.keep(v);
+        }
+        r
+    }
+    #[inline(never)]
+    fn call_first<const N: usize>(&mut self, line: &mut Line, f: Value, this: Value, args: [Value; N]) -> Res {
+        let r = self.call_with(f, this, args)?;
+        let Value::Obj(id) = f else { return Ok(r) };
+        let Kind::Closure(c) = &self.heap.objs[id.i()].kind else { return Ok(r) };
+        let base = self.top + 2;
+        let (Some(bridge), Some(caller)) = (&self.bridge, self.frames.last()) else { return Ok(r) };
+        if c.realm == self.realm && !self.sampling && !self.stress && base + N + 1024 <= STACK && base - 2 - caller.base < u16::MAX as usize {
+            let entry = jit::Entry {
+                regs: self.stack.0.as_ptr().wrapping_add(base),
+                env: std::ptr::null(),
+                objs: std::ptr::null_mut(),
+                caches: std::ptr::null(),
+                envs: std::ptr::null(),
+                code: std::ptr::null(),
+                base,
+                temps: 0,
+                next: 0,
+                moved: false,
+                taken: false,
+                value: Value::Undefined,
+                vm: self as *const Vm as *mut Vm,
+            };
+            line.0 = Some(Ready {
+                entry,
+                closure: &**c,
+                bridge,
+                back: (self.pc as u64 + 1) & 0xffff_ffff | ((base - 2 - caller.base) as u64) << 32,
+                f: id.0,
+                depth: self.frames.len(),
+                before: (self.callee, self.new_target, self.pc),
+            });
+        }
+        Ok(r)
     }
 
     /// Returns from the innermost frame. Gives the value back if the caller
@@ -1308,7 +1476,7 @@ impl Vm {
         if c.realm != self.realm {
             return Ok(false);
         }
-        if c.default_constructor {
+        if c.is_default() {
             return Ok(false);
         }
         let this = if c.func.kind == FuncKind::DerivedConstructor {
@@ -2050,10 +2218,12 @@ impl Vm {
             code: func.code.get().cloned(),
             env,
             home: Some(proto),
-            fields: Vec::new(),
-            class: Some((info.start, info.end)),
-            default_constructor: info.constructor.is_none(),
-            derived: parent.is_some(),
+            class: Some(Box::new(ClassPart {
+                fields: Vec::new(),
+                range: (info.start, info.end),
+                default_constructor: info.constructor.is_none(),
+                derived: parent.is_some(),
+            })),
             func,
         };
         let length = c.func.length() as f64;
@@ -2069,7 +2239,9 @@ impl Vm {
     pub(crate) fn add_field(&mut self, class: Value, field: Field) {
         if let Value::Obj(c) = class {
             if let Kind::Closure(c) = &mut self.heap[c].kind {
-                c.fields.push(field);
+                if let Some(c) = &mut c.class {
+                    c.fields.push(field);
+                }
             }
         }
     }

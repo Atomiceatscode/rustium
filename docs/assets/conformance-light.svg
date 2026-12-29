@@ -30,17 +30,17 @@
 <path d="M232 196h493.9a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-493.9z" fill="#d9480f"/>
 <text x="737.9" y="207" font-size="12.5" fill="#1f2328">99.5%</text>
 <text x="220" y="233" font-size="13" text-anchor="end" fill="#1f2328">HTML elements in the DOM</text>
-<path d="M232 222h493.5a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-493.5z" fill="#d9480f"/>
-<text x="737.5" y="233" font-size="12.5" fill="#1f2328">99.4%</text>
+<path d="M232 222h493.6a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-493.6z" fill="#d9480f"/>
+<text x="737.6" y="233" font-size="12.5" fill="#1f2328">99.5%</text>
 <text x="220" y="259" font-size="13" text-anchor="end" fill="#1f2328">Shadow DOM</text>
-<path d="M232 248h492.2a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-492.2z" fill="#d9480f"/>
-<text x="736.2" y="259" font-size="12.5" fill="#1f2328">99.2%</text>
+<path d="M232 248h492.5a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-492.5z" fill="#d9480f"/>
+<text x="736.5" y="259" font-size="12.5" fill="#1f2328">99.3%</text>
 <text x="220" y="285" font-size="13" text-anchor="end" fill="#1f2328">IndexedDB</text>
 <path d="M232 274h492.1a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-492.1z" fill="#d9480f"/>
 <text x="736.1" y="285" font-size="12.5" fill="#1f2328">99.2%</text>
 <text x="220" y="311" font-size="13" text-anchor="end" fill="#1f2328">DOM</text>
-<path d="M232 300h491.6a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-491.6z" fill="#d9480f"/>
-<text x="735.6" y="311" font-size="12.5" fill="#1f2328">99.1%</text>
+<path d="M232 300h492.0a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-492.0z" fill="#d9480f"/>
+<text x="736.0" y="311" font-size="12.5" fill="#1f2328">99.2%</text>
 <text x="220" y="337" font-size="13" text-anchor="end" fill="#1f2328">CSS transforms</text>
 <path d="M232 326h490.9a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-490.9z" fill="#d9480f"/>
 <text x="734.9" y="337" font-size="12.5" fill="#1f2328">98.9%</text>
@@ -54,8 +54,8 @@
 <path d="M232 404h488.0a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-488.0z" fill="#d9480f"/>
 <text x="732.0" y="415" font-size="12.5" fill="#1f2328">98.4%</text>
 <text x="220" y="441" font-size="13" text-anchor="end" fill="#1f2328">Fetch</text>
-<path d="M232 430h486.7a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-486.7z" fill="#d9480f"/>
-<text x="730.7" y="441" font-size="12.5" fill="#1f2328">98.1%</text>
+<path d="M232 430h486.6a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-486.6z" fill="#d9480f"/>
+<text x="730.6" y="441" font-size="12.5" fill="#1f2328">98.1%</text>
 <text x="220" y="467" font-size="13" text-anchor="end" fill="#1f2328">CSS flexbox</text>
 <path d="M232 456h486.2a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-486.2z" fill="#d9480f"/>
 <text x="730.2" y="467" font-size="12.5" fill="#1f2328">98.0%</text>
@@ -66,36 +66,36 @@
 <path d="M232 508h482.7a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-482.7z" fill="#d9480f"/>
 <text x="726.7" y="519" font-size="12.5" fill="#1f2328">97.3%</text>
 <text x="220" y="545" font-size="13" text-anchor="end" fill="#1f2328">WebRTC</text>
-<path d="M232 534h480.8a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-480.8z" fill="#d9480f"/>
-<text x="724.8" y="545" font-size="12.5" fill="#1f2328">96.9%</text>
+<path d="M232 534h481.0a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-481.0z" fill="#d9480f"/>
+<text x="725.0" y="545" font-size="12.5" fill="#1f2328">97.0%</text>
 <text x="220" y="571" font-size="13" text-anchor="end" fill="#1f2328">Web Audio</text>
-<path d="M232 560h477.2a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-477.2z" fill="#d9480f"/>
-<text x="721.2" y="571" font-size="12.5" fill="#1f2328">96.2%</text>
+<path d="M232 560h480.9a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-480.9z" fill="#d9480f"/>
+<text x="724.9" y="571" font-size="12.5" fill="#1f2328">96.9%</text>
 <text x="220" y="597" font-size="13" text-anchor="end" fill="#1f2328">HTML semantics and forms</text>
-<path d="M232 586h476.5a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-476.5z" fill="#d9480f"/>
-<text x="720.5" y="597" font-size="12.5" fill="#1f2328">96.1%</text>
+<path d="M232 586h478.9a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-478.9z" fill="#d9480f"/>
+<text x="722.9" y="597" font-size="12.5" fill="#1f2328">96.5%</text>
 <text x="220" y="623" font-size="13" text-anchor="end" fill="#1f2328">Canvas 2D</text>
-<path d="M232 612h471.4a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-471.4z" fill="#d9480f"/>
-<text x="715.4" y="623" font-size="12.5" fill="#1f2328">95.0%</text>
+<path d="M232 612h471.9a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-471.9z" fill="#d9480f"/>
+<text x="715.9" y="623" font-size="12.5" fill="#1f2328">95.1%</text>
 <text x="220" y="649" font-size="13" text-anchor="end" fill="#1f2328">Web Animations</text>
-<path d="M232 638h469.2a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-469.2z" fill="#d9480f"/>
-<text x="713.2" y="649" font-size="12.5" fill="#1f2328">94.6%</text>
+<path d="M232 638h469.6a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-469.6z" fill="#d9480f"/>
+<text x="713.6" y="649" font-size="12.5" fill="#1f2328">94.7%</text>
 <text x="220" y="675" font-size="13" text-anchor="end" fill="#1f2328">WebCodecs</text>
 <path d="M232 664h463.5a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-463.5z" fill="#d9480f"/>
 <text x="707.5" y="675" font-size="12.5" fill="#1f2328">93.5%</text>
 <text x="220" y="701" font-size="13" text-anchor="end" fill="#1f2328">Web workers</text>
-<path d="M232 690h458.9a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-458.9z" fill="#d9480f"/>
-<text x="702.9" y="701" font-size="12.5" fill="#1f2328">92.5%</text>
+<path d="M232 690h461.8a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-461.8z" fill="#d9480f"/>
+<text x="705.8" y="701" font-size="12.5" fill="#1f2328">93.1%</text>
 <text x="220" y="727" font-size="13" text-anchor="end" fill="#1f2328">CSS grid</text>
 <path d="M232 716h455.9a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-455.9z" fill="#d9480f"/>
 <text x="699.9" y="727" font-size="12.5" fill="#1f2328">91.9%</text>
 <text x="220" y="753" font-size="13" text-anchor="end" fill="#1f2328">Navigation and windows</text>
-<path d="M232 742h448.8a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-448.8z" fill="#d9480f"/>
-<text x="692.8" y="753" font-size="12.5" fill="#1f2328">90.5%</text>
+<path d="M232 742h449.4a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-449.4z" fill="#d9480f"/>
+<text x="693.4" y="753" font-size="12.5" fill="#1f2328">90.6%</text>
 <text x="220" y="779" font-size="13" text-anchor="end" fill="#1f2328">Service workers</text>
-<path d="M232 768h429.7a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-429.7z" fill="#d9480f"/>
-<text x="673.7" y="779" font-size="12.5" fill="#1f2328">86.7%</text>
+<path d="M232 768h430.1a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-430.1z" fill="#d9480f"/>
+<text x="674.1" y="779" font-size="12.5" fill="#1f2328">86.8%</text>
 <text x="220" y="805" font-size="13" text-anchor="end" fill="#1f2328">WebSocket</text>
-<path d="M232 794h408.8a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-408.8z" fill="#d9480f"/>
-<text x="652.8" y="805" font-size="12.5" fill="#1f2328">82.5%</text>
+<path d="M232 794h409.4a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-409.4z" fill="#d9480f"/>
+<text x="653.4" y="805" font-size="12.5" fill="#1f2328">82.6%</text>
 </svg>

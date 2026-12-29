@@ -646,6 +646,8 @@ impl Strip {
         let parallel = self.spans.is_empty() && self.lines.is_none();
         let mut bottom = self.bottom;
         let mut deep = if parallel { 0.0 } else { deepest(&self.kids, 0.0) };
+        // Columns begin where lines do.
+        let across = |i: usize| if s.text.rtl { cw - width - i as f32 * (width + gap) } else { i as f32 * (width + gap) };
         let mut out = Contents::default();
         let mut columns: Vec<Column> = Vec::new();
         let (mut y, mut margin, mut from) = (0.0f32, 0.0f32, 0.0f32);
@@ -767,11 +769,11 @@ impl Strip {
                         height = height.max((end.1 - end.0 + after).min(most.unwrap_or(f32::INFINITY)));
                     }
                 }
-                let mut low = y;
+                let (mut low, rules) = (y, out.children.len());
                 let first = columns.len();
                 for (k, c) in list.iter().enumerate() {
                     let (i, y, height) = place(k, height);
-                    let x = i as f32 * (width + gap);
+                    let x = across(i);
                     columns.push(Column { start: from + c.0, end: from + c.1, x, y, height });
                 }
                 if last {
@@ -784,7 +786,7 @@ impl Strip {
                             break;
                         }
                         let (i, y, height) = place(at, height);
-                        columns.push(Column { start, end: start, x: i as f32 * (width + gap), y, height });
+                        columns.push(Column { start, end: start, x: across(i), y, height });
                         at += 1;
                     }
                 }
@@ -821,6 +823,9 @@ impl Strip {
                         }
                     }
                     y = low;
+                }
+                if s.text.rtl {
+                    out.children[rules..].iter_mut().for_each(|f| f.x = cw - f.x - f.w);
                 }
                 from = if parallel { bottom } else { to };
             }

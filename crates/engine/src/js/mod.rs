@@ -586,15 +586,20 @@ pub(crate) fn callback(vm: &mut Vm, f: Value, this: Value, args: &[Value]) -> Op
             None
         }
     };
-    checkpoint(vm);
+    // While an error is reported, the script that threw it is not over.
+    if js(vm).depth == 0 && !js(vm).reporting && vm.is_internal() {
+        perform_checkpoint(vm);
+    }
     r
 }
 
 /// Performs a microtask checkpoint, unless a script is running.
 pub(crate) fn checkpoint(vm: &mut Vm) {
-    if !vm.is_idle() || js(vm).depth > 0 {
-        return;
+    if vm.is_idle() && js(vm).depth == 0 {
+        perform_checkpoint(vm);
     }
+}
+fn perform_checkpoint(vm: &mut Vm) {
     js(vm).depth += 1;
     settle(vm);
     vitals::jobs(vm);

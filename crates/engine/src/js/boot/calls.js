@@ -211,15 +211,19 @@ RTCSctpTransport : EventTarget | transport state maxMessageSize maxChannels onst
 
 /** The transports that sections use now. */
 const waysOf = (s) => { const l = new Set(); for (const x of s.lines) if (x.way && !x.off) l.add(x.way); return [...l]; };
-/** Works out the states of the whole from those of the transports. */
-function updateStates(s) {
-  if (s.closed) return;
+/** Works out the states of the whole from those of the transports, and then
+    tells of them after `first`, which sees them already. */
+function updateStates(s, first) {
+  if (s.closed) return first?.();
   const l = waysOf(s), any = (k, ...v) => l.some((w) => v.includes(w[k])), every = (k, ...v) => l.every((w) => v.includes(w[k]));
   const ice = any('ice', 'failed') ? 'failed' : any('ice', 'disconnected') ? 'disconnected' : !l.length || every('ice', 'new', 'closed') ? 'new' : any('ice', 'new', 'checking') ? 'checking' : every('ice', 'completed', 'closed') ? 'completed' : 'connected';
   const whole = any('ice', 'failed') || any('dtls', 'failed') ? 'failed' : any('ice', 'disconnected') ? 'disconnected' : !l.length || l.every((w) => ['new', 'closed'].includes(w.ice) && ['new', 'closed'].includes(w.dtls)) ? 'new'
     : any('ice', 'new', 'checking') || any('dtls', 'new', 'connecting') ? 'connecting' : 'connected';
-  if (ice !== s.iceConnectionState) { s.iceConnectionState = ice; N.fire(s.o, 'iceconnectionstatechange'); }
-  if (!s.closed && whole !== s.connectionState) { s.connectionState = whole; N.fire(s.o, 'connectionstatechange'); }
+  const newIce = ice !== s.iceConnectionState, newWhole = whole !== s.connectionState;
+  s.iceConnectionState = ice; s.connectionState = whole;
+  first?.();
+  if (newIce && !s.closed) N.fire(s.o, 'iceconnectionstatechange');
+  if (newWhole && !s.closed) N.fire(s.o, 'connectionstatechange');
 }
 function updateGathering(s) {
   if (s.closed) return;
@@ -1104,7 +1108,7 @@ const NEWS = {
     if (state === 'failed' && w.ice === 'checking' && !w.ended) { state = 'disconnected'; setTimeout(() => { if (!s.closed && !w.over && w.ice === 'disconnected') NEWS.ice(s, w, 'failed'); }, 5000); }
     // A new name for the same way does not break it.
     if (w.over || w.apart || w.ice === state || state === 'checking' && w.ice !== 'new' && w.ice !== 'failed') return;
-    w.ice = state; N.fire(w.iceO, 'statechange'); updateStates(s); },
+    w.ice = state; updateStates(s, () => N.fire(w.iceO, 'statechange')); },
   selected(s, w, a, b) {
     const made = (line, l) => { const c = candidate({ candidate: line.replace(' ufrag  ', ` ufrag ${l === w.locals ? w.ufrag : w.far?.[0]} `), sdpMid: w.mid, sdpMLineIndex: s.lines.findIndex((x) => x.mid === w.mid), usernameFragment: l === w.locals ? w.ufrag : w.far?.[0] ?? null }, true); return l.map((o) => out.RTCIceCandidate.of(o)).some((o) => o.port === c.port && o.type === c.type) ? l.find((o) => { const x = out.RTCIceCandidate.of(o); return x.port === c.port && x.type === c.type; }) : out.RTCIceCandidate(c.type === 'prflx' && l === w.remotes ? { ...c, candidate: '', address: null, relatedAddress: null } : c); };
     w.pair = [made(a, w.locals), made(b, w.remotes)]; w.pairO = undefined;
@@ -1118,9 +1122,10 @@ const NEWS = {
     if (state === 'closed' && w.dtls === 'connecting') state = 'failed';
     w.dtls = state;
     if (state === 'failed') fire(w.dtlsO, 'RTCErrorEvent', 'error', { error: w.mistaken ? newError('fingerprint-failure', 'The certificate of the peer has another fingerprint.') : newError('dtls-failure', 'The DTLS handshake failed.') });
-    N.fire(w.dtlsO, 'statechange');
-    if (state === 'connected') for (const t of s.transceivers) if (t.way === w) feed(t.sender);
-    updateStates(s);
+    updateStates(s, () => {
+      N.fire(w.dtlsO, 'statechange');
+      if (state === 'connected') for (const t of s.transceivers) if (t.way === w) feed(t.sender);
+    });
     if (state === 'closed' && s.sctp?.way === w) NEWS.sctp(s, w, false, true);
   },
   certificate(s, w, bytes) { w.certificates.push(bytes); },

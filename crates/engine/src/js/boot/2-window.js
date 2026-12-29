@@ -2169,7 +2169,7 @@ class XMLSerializer { serializeToString(n) { if (!(n instanceof Node)) throw new
 exposeStrict('XMLSerializer', XMLSerializer);
 register('parseJSON', (s) => JSON.parse(s));
 register('keepText', (s) => s);
-register('parseSheet', (s) => { const x = new CSSStyleSheet(); x.replaceSync(s); return x; });
+register('parseSheet', (s, baseURL) => { const x = new CSSStyleSheet({ baseURL }); x.replaceSync(s); return x; });
 register('importMap', (s) => {
   const m = JSON.parse(s), out = [];
   const add = (scope, map) => { for (const k of Object.keys(map ?? {})) if (k) out.push(scope, k, typeof map[k] === 'string' ? map[k] : ''); };

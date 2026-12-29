@@ -517,6 +517,11 @@ impl Pager {
             let keeps = s.min_height != Size::Auto || s.display == Display::TableCell;
             let left = if keeps { (f.h - edge(f) - old).max(0.0) } else { 0.0 };
             f.h += if new > old { (new - old - left).max(0.0) } else if keeps { 0.0 } else { new - old };
+            // It grows no further than it may.
+            if let Some(max) = crate::definite(&s.max_height, None) {
+                let max = if s.border_box { max } else { max + s.border(TOP) + f.padding[TOP] + edge(f) };
+                f.h = f.h.min(max.max(was));
+            }
         }
         // The border at the end is not cut, nor cut off from the content.
         let whole = edge(f) > EPS && y + f.h - edge(f) <= y + ends(f).0.max(s.border(TOP) + f.padding[TOP]) + EPS;

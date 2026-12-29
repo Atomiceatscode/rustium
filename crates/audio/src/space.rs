@@ -2,7 +2,7 @@
 
 use crate::bus::{Block, Bus};
 use crate::param::Values;
-use crate::Q;
+use crate::{q, zeros};
 use std::f64::consts::PI;
 
 pub type V3 = [f64; 3];
@@ -143,7 +143,7 @@ impl Panner {
             }
             self.tail -= 1;
         } else {
-            self.tail = BEHIND / Q + 1;
+            self.tail = BEHIND / q() + 1;
         }
         let steady = own.iter().chain(ears).all(|v| v.steady().is_some());
         let scene = |i: usize| {
@@ -158,7 +158,7 @@ impl Panner {
         }
         let mut out = Bus::silent(2);
         let mut last = (first, direction(&first).0, whole(&first));
-        for i in 0..Q {
+        for i in 0..q() {
             if !steady && i > 0 {
                 let s = scene(i);
                 if s != last.0 {
@@ -190,7 +190,7 @@ impl Panner {
         let n = input.len().max(self.past.len()).max(1);
         self.past.resize(n, vec![0.0; BEHIND]);
         for (c, p) in self.past.iter_mut().enumerate() {
-            p.extend(input.0.get(c).unwrap_or(&[0.0; Q]));
+            p.extend(input.0.get(c).unwrap_or(&zeros()));
         }
         // Between the direction and the axis through the ears, to the right.
         let side = (azimuth * PI / 180.0).sin() * (elevation * PI / 180.0).cos();
@@ -221,7 +221,7 @@ impl Panner {
             let (b0, b1, a0, a1) = (2.0 * w + alpha * k, 2.0 * w - alpha * k, 2.0 * w + k, 2.0 * w - k);
             let s = &mut self.shadow[e];
             for (i, o) in o.iter_mut().enumerate() {
-                let t = (i + 1) as f64 / Q as f64;
+                let t = (i + 1) as f64 / q() as f64;
                 let at = (BEHIND + i) as f64 - (old[e] + (late - old[e]) * t);
                 let j = at as usize;
                 let f = (at - j as f64) as f32;
@@ -236,7 +236,7 @@ impl Panner {
         }
         self.delays = Some([ears[0].0, ears[1].0]);
         self.gains = [gain; 2];
-        self.past.iter_mut().for_each(|p| drop(p.drain(..Q)));
+        self.past.iter_mut().for_each(|p| drop(p.drain(..q())));
         out
     }
 }
@@ -248,7 +248,7 @@ pub fn stereo(input: &Bus, pan: &Values) -> Bus {
     }
     let mut out = Bus::silent(2);
     let (left, right): (&Block, Option<&Block>) = (&input.0[0], input.0.get(1));
-    for i in 0..Q {
+    for i in 0..q() {
         let p = pan.at(i).clamp(-1.0, 1.0) as f64;
         let l = left[i] as f64;
         let (a, b) = match right {
