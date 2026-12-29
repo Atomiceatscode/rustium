@@ -774,12 +774,20 @@ pub(crate) fn click_with(vm: &mut Vm, n: NodeId, e: ObjId) -> bool {
     let mut target = core_.ancestors(Some(n)).into_iter().take(if bubbles { usize::MAX } else { 1 }).find(|&a| has_activation(core_, a));
     let doc = &core_.doc;
     if let Some(d) = target.filter(|&t| is_control(core_, t) && is_disabled(doc, t)) {
+        let by_user = js::host_object(vm, Value::Obj(e)).and_then(|h| h.get::<js::EventData>()).is_some_and(|d| d.trusted.get());
         // Only what is around a disabled control notices.
-        if d == n {
+        if d == n && by_user {
             return false;
         }
-        target = None;
+        // Scripts can still turn boxes on and off with events of their own.
+        let doc = &core(vm).doc;
+        let is_box = doc.is_html(d, "input") && matches!(&*forms::input_type(doc, d), "checkbox" | "radio");
+        if d != n || !is_box {
+            target = None;
+        }
     }
+    let core_ = core(vm);
+    let doc = &core_.doc;
     let kind = target.filter(|&t| doc.is_html(t, "input")).map(|t| forms::input_type(doc, t));
     // Check boxes change before anyone hears of the click.
     let mut before = Vec::new();
@@ -818,6 +826,9 @@ pub(crate) fn click_with(vm: &mut Vm, n: NodeId, e: ObjId) -> bool {
             fire_simple(vm, Target::Node(t), "change", true, false);
             checkpoint(vm);
         }
+        return true;
+    }
+    if is_control(core(vm), t) && is_disabled(&core(vm).doc, t) {
         return true;
     }
     let is = |vm: &mut Vm, k: &str| matches!(js::field(vm, Value::Obj(e), k), Value::Bool(true));

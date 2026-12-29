@@ -836,7 +836,6 @@ const BOOT: &str = concat!(
     include_str!("boot/2-window.js"),
     include_str!("boot/2-performance.js"),
     include_str!("boot/2-transfer.js"),
-    include_str!("boot/2-crypto.js"),
     include_str!("boot/2-canvas.js"),
     include_str!("boot/3-dom.js"),
     include_str!("boot/3-markup.js"),
@@ -1057,6 +1056,31 @@ const PARTS: &[Part] = &[
             "WebTransport", "WebTransportBidirectionalStream", "WebTransportDatagramDuplexStream", "WebTransportDatagramsWritable", "WebTransportError",
             "WebTransportReceiveStream", "WebTransportSendGroup", "WebTransportSendStream",
         ],
+    },
+    Part { source: include_str!("boot/crypto.js"), url: "internal:crypto.js", everywhere: true, names: &["Crypto"], secure: &["CryptoKey", "SubtleCrypto"] },
+    Part {
+        source: include_str!("boot/audio.js"),
+        url: "internal:audio.js",
+        everywhere: false,
+        names: &[
+            "BaseAudioContext", "AudioContext", "OfflineAudioContext", "OfflineAudioCompletionEvent", "AudioProcessingEvent", "AudioBuffer",
+            "AudioParam", "AudioNode", "AudioDestinationNode", "AudioListener", "GainNode", "DelayNode", "StereoPannerNode", "ChannelMergerNode",
+            "ChannelSplitterNode", "BiquadFilterNode", "IIRFilterNode", "DynamicsCompressorNode", "ConvolverNode", "WaveShaperNode", "AnalyserNode",
+            "PannerNode", "AudioScheduledSourceNode", "ConstantSourceNode", "OscillatorNode", "PeriodicWave", "AudioBufferSourceNode",
+            "ScriptProcessorNode", "MediaElementAudioSourceNode", "MediaStreamAudioSourceNode", "MediaStreamAudioDestinationNode",
+            "AudioWorkletNode", "AudioParamMap", "AudioSinkInfo",
+        ],
+        secure: &["Worklet", "AudioWorklet", "AudioPlaybackStats"],
+    },
+    Part {
+        source: include_str!("boot/idb.js"),
+        url: "internal:idb.js",
+        everywhere: true,
+        names: &[
+            "IDBKeyRange", "IDBRecord", "IDBRequest", "IDBOpenDBRequest", "IDBVersionChangeEvent", "IDBTransaction", "IDBDatabase",
+            "IDBObjectStore", "IDBIndex", "IDBCursor", "IDBCursorWithValue", "IDBFactory",
+        ],
+        secure: &[],
     },
 ];
 /// Names in parts that workers do not have, or only some of them.

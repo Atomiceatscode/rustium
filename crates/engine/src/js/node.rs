@@ -166,7 +166,7 @@ fn may_insert(vm: &mut Vm, parent: NodeId, node: NodeId, child: Option<NodeId>, 
     if kind == 9 {
         return hierarchy(vm, "Nodes of type '#document' may not be inserted inside nodes of this type.");
     }
-    if (kind == 3 && in_document) || (kind == 10 && !in_document) {
+    if (matches!(kind, 3 | 4) && in_document) || (kind == 10 && !in_document) {
         let m = format!("Nodes of type '{}' may not be inserted inside nodes of type '{}'.", node_name(core, node), node_name(core, parent));
         return hierarchy(vm, &m);
     }
@@ -180,7 +180,7 @@ fn may_insert(vm: &mut Vm, parent: NodeId, node: NodeId, child: Option<NodeId>, 
     if new.iter().any(|&n| node_type(core, n) == 3) {
         return hierarchy(vm, "Nodes of type '#text' may not be inserted inside nodes of type '#document'.");
     }
-    let others: Vec<NodeId> = doc.children(parent).iter().copied().filter(|&n| Some(n) != replaced && n != node).collect();
+    let others: Vec<NodeId> = doc.children(parent).iter().copied().filter(|&n| Some(n) != replaced).collect();
     if elements > 0 {
         let has = others.iter().any(|&n| doc.element(n).is_some());
         let at = child.or(replaced).map(|c| doc.index(c));

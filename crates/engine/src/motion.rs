@@ -1297,6 +1297,9 @@ impl Motion {
             }
         }
         for (property, spec) in wanted {
+            if &*property == "overlay" && &*spec.property == "all" && !spec.discrete {
+                continue;
+            }
             let lasts = spec.duration.max(0.0) + spec.delay > 0.0;
             // One that is over counts as long as it is where it should be.
             let running = running.get(&property).filter(|&&id| {

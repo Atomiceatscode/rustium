@@ -177,7 +177,7 @@ class TrustedTypePolicyFactory {
   #emptyHTML = trust('TrustedHTML', ''); #emptyScript = trust('TrustedScript', '');
   constructor(key = 0) { secret(key); }
   createPolicy(name, options = {}) {
-    need(arguments, 1, 'createPolicy', 'TrustedTypePolicyFactory');
+    this.#emptyHTML; need(arguments, 1, 'createPolicy', 'TrustedTypePolicyFactory');
     name = `${name}`;
     if (options !== undefined && options !== null && typeof options !== 'object' && !callable(options)) throw new TypeError("Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': The provided value is not of type 'TrustedTypePolicyOptions'.");
     const own = {};
@@ -194,18 +194,18 @@ class TrustedTypePolicyFactory {
     policyNames.add(name);
     return policy;
   }
-  isHTML(x) { need(arguments, 1, 'isHTML', 'TrustedTypePolicyFactory'); return isTrusted('TrustedHTML', x); }
-  isScript(x) { need(arguments, 1, 'isScript', 'TrustedTypePolicyFactory'); return isTrusted('TrustedScript', x); }
-  isScriptURL(x) { need(arguments, 1, 'isScriptURL', 'TrustedTypePolicyFactory'); return isTrusted('TrustedScriptURL', x); }
+  isHTML(x) { this.#emptyHTML; need(arguments, 1, 'isHTML', 'TrustedTypePolicyFactory'); return isTrusted('TrustedHTML', x); }
+  isScript(x) { this.#emptyHTML; need(arguments, 1, 'isScript', 'TrustedTypePolicyFactory'); return isTrusted('TrustedScript', x); }
+  isScriptURL(x) { this.#emptyHTML; need(arguments, 1, 'isScriptURL', 'TrustedTypePolicyFactory'); return isTrusted('TrustedScriptURL', x); }
   get emptyHTML() { return this.#emptyHTML; }
   get emptyScript() { return this.#emptyScript; }
-  get defaultPolicy() { return defaultPolicy?.[0] ?? null; }
+  get defaultPolicy() { this.#emptyHTML; return defaultPolicy?.[0] ?? null; }
   getAttributeType(tag, attribute, elementNs = '', attrNs = '') {
-    need(arguments, 2, 'getAttributeType', 'TrustedTypePolicyFactory');
+    this.#emptyHTML; need(arguments, 2, 'getAttributeType', 'TrustedTypePolicyFactory');
     return N.trustedAttribute(`${tag}`.toLowerCase(), `${attribute}`.toLowerCase(), elementNs ? `${elementNs}` : 'http://www.w3.org/1999/xhtml', attrNs ? `${attrNs}` : '');
   }
   getPropertyType(tag, property, elementNs = '') {
-    need(arguments, 2, 'getPropertyType', 'TrustedTypePolicyFactory');
+    this.#emptyHTML; need(arguments, 2, 'getPropertyType', 'TrustedTypePolicyFactory');
     tag = `${tag}`.toLowerCase(); property = `${property}`;
     const html = !elementNs || elementNs === 'http://www.w3.org/1999/xhtml';
     if (property === 'innerHTML' || property === 'outerHTML') return 'TrustedHTML';

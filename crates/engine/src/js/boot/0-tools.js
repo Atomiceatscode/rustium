@@ -27,13 +27,7 @@ const isPlatform = (v) => { while ((v = Object.getPrototypeOf(v))) if (platform.
 function expose(name, cls, { hidden = false, alias = [] } = {}) {
   const proto = cls.prototype;
   platform.add(proto); homes.set(proto, HOME); HOME.classes[name] = cls;
-  for (const [o, skip] of [[proto, 'constructor'], [cls, 'prototype']]) {
-    for (const k of Object.getOwnPropertyNames(o)) {
-      if (k === skip || o === cls && (k === 'name' || k === 'length')) continue;
-      const d = Object.getOwnPropertyDescriptor(o, k);
-      if (d.configurable && !d.enumerable) Object.defineProperty(o, k, { enumerable: true });
-    }
-  }
+  N.show(proto); N.show(cls);
   if (!has(proto, Symbol.toStringTag))
     Object.defineProperty(proto, Symbol.toStringTag, { value: name, configurable: true });
   if (cls.name !== name) Object.defineProperty(cls, 'name', { value: name, configurable: true });
@@ -59,26 +53,10 @@ function exposeStrict(name, cls) {
   return expose(name, cls);
 }
 const isOver = Object.prototype.isPrototypeOf, LATER = (async () => {}).constructor;
-/** Adds members to a prototype or namespace that exists. */
-/** Members that say in a promise what is wrong. */
-const PROMISING = new Set(['play', 'setSinkId', 'setMediaKeys', 'requestPictureInPicture', 'exitPictureInPicture', 'requestFullscreen', 'exitFullscreen', 'exitPointerLock', 'requestPointerLock', 'hasStorageAccess', 'requestStorageAccess', 'hasUnpartitionedCookieAccess', 'decode', 'hasPrivateToken', 'hasRedemptionRecord', 'requestStorageAccessFor', 'browsingTopics']);
-function extend(target, members) {
-  for (const k of Reflect.ownKeys(members)) {
-    const d = Object.getOwnPropertyDescriptor(members, k);
-    d.enumerable = typeof k === 'string';
-    // Accessors that were made for a computed name do not know it yet.
-    for (const w of ['get', 'set']) if ((d[w]?.name === w || d[w]?.name === '') && typeof k === 'string') Object.defineProperty(d[w], 'name', { value: `${w} ${k}`, configurable: true });
-    d.configurable = true;
-    // Members of nodes and the like work with nothing else.
-    for (const w of ['get', 'set', 'value']) if (typeof d[w] === 'function' && !PROMISING.has(k)) d[w] = N.guarded(target, d[w], d[w].length);
-    Object.defineProperty(target, k, d);
-  }
-  return target;
-}
-function constants(cls, values) {
-  for (const o of [cls, cls.prototype]) if (o) for (const k in values)
-    Object.defineProperty(o, k, { value: values[k], enumerable: true, writable: false, configurable: false });
-}
+/** Adds members to a prototype or namespace that exists. Those of nodes and the like work with nothing else. */
+const extend = N.extend;
+/** Adds numbers with names to a class and its prototype. */
+const constants = (cls, values) => { N.numbered(cls, values); if (cls.prototype) N.numbered(cls.prototype, values); };
 function secret(key) {
   if (key !== SECRET) throw new TypeError('Illegal constructor');
 }
@@ -388,7 +366,7 @@ const viewBytes = (v) => {
 };
 /** Does something with the storage of a bucket; 0 is the usual one. */
 const inBucket = (bucket, f) => { if (!bucket) return f(); N.useBucket(bucket); try { return f(); } finally { N.useBucket(0); } };
-let newFactory, newCaches;
+let newCaches;
 const encodeText = (s) => new Uint8Array(N.encode(usv(s)));
 
 class TextEncoder {

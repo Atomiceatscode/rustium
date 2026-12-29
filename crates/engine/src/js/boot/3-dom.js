@@ -683,7 +683,7 @@ register('clipKey', (kind) => editPart().clipCommand(kind));
 
 class XPathResult {
   #v; #t; #i = 0;
-  constructor(key, v, type) {
+  constructor(key = 0, v = undefined, type = 0) {
     secret(key);
     const nodes = Array.isArray(v);
     if (type === 0) type = nodes ? 4 : typeof v === 'number' ? 1 : typeof v === 'string' ? 2 : 3;
@@ -696,7 +696,7 @@ class XPathResult {
   get numberValue() { return this.#as(this.#t === 1, 'numberValue'); } get stringValue() { return this.#as(this.#t === 2, 'stringValue'); } get booleanValue() { return this.#as(this.#t === 3, 'booleanValue'); }
   get singleNodeValue() { return this.#as(this.#t === 8 || this.#t === 9, 'singleNodeValue')[0] ?? null; }
   get snapshotLength() { return this.#as(this.#t === 6 || this.#t === 7, 'snapshotLength').length; }
-  get invalidIteratorState() { return false; }
+  get invalidIteratorState() { this.#t; return false; }
   iterateNext() { return this.#as(this.#t === 4 || this.#t === 5, 'iterateNext')[this.#i++] ?? null; }
   snapshotItem(i) { return this.#as(this.#t === 6 || this.#t === 7, 'snapshotItem')[i >>> 0] ?? null; }
 }
@@ -872,8 +872,9 @@ function evaluateXPath(src, context, resolver, type) {
   return new XPathResult(SECRET, f(context, 1, 1), type >>> 0);
 }
 class XPathEvaluator {
-  evaluate(e, c, r = null, t = 0) { return evaluateXPath(`${e}`, c, r, t); } createExpression(e, r = null) { need(arguments, 1, 'createExpression', 'XPathEvaluator'); return document.createExpression(e, r); }
-  createNSResolver(n) { need(arguments, 1, 'createNSResolver', 'XPathEvaluator'); return n; }
+  #own = true;
+  evaluate(e, c, r = null, t = 0) { this.#own; need(arguments, 2, 'evaluate', 'XPathEvaluator'); return evaluateXPath(`${e}`, c, r, t); } createExpression(e, r = null) { this.#own; need(arguments, 1, 'createExpression', 'XPathEvaluator'); return document.createExpression(e, r); }
+  createNSResolver(n) { this.#own; need(arguments, 1, 'createNSResolver', 'XPathEvaluator'); return n; }
 }
 expose('XPathEvaluator', XPathEvaluator);
 class XPathExpression {

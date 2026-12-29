@@ -1568,7 +1568,10 @@ fn gap(c: &mut Cur) -> Option<Lp> {
         return Some(Lp::ZERO);
     }
     // Columns have a gap unless it is given as zero.
-    c.lp().map(|l| if l == Lp::ZERO { Lp::px(-0.0) } else { l })
+    c.lp().map(|l| match l {
+        Lp::Linear { px, pct } if px <= 0.0 && pct == 0.0 => Lp::px(-0.0),
+        l => l,
+    })
 }
 
 fn radius(c: &mut Cur) -> Option<(Lp, Lp)> {

@@ -2330,6 +2330,18 @@ impl Vm {
     /// means it is enumerable.
     pub(crate) fn define_method(&mut self, o: ObjId, key: PropKey, f: Value, kind: u8) -> Res<()> {
         let attrs = C | if kind & 4 != 0 { E } else { 0 };
+        let obj = &self.heap[o];
+        let is_new = matches!(obj.kind, Kind::Ordinary | Kind::Closure(_)) && obj.extensible && !matches!(key, PropKey::Index(_)) && self.heap.shapes.find(obj.shape, key).is_none();
+        if is_new {
+            match kind & 3 {
+                0 => self.put(o, key, f, attrs | W),
+                k => {
+                    let both = if k == 1 { self.accessor(f, Value::Undefined) } else { self.accessor(Value::Undefined, f) };
+                    self.put(o, key, both, attrs | ACCESSOR);
+                }
+            }
+            return Ok(());
+        }
         let d = match kind & 3 {
             0 => Desc::data(f, attrs | W),
             1 => Desc { get: Some(f), attrs, has: E | C, ..Desc::default() },

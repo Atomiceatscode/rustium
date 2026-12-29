@@ -1,3 +1,8 @@
+(function (N, global, T) {
+'use strict';
+// Cryptography. This part only runs once a page uses it. `T` has what
+// the other parts share.
+const { ArrayBuffer, DataView, JSON, Map, Math, Object, Promise, Reflect, SECRET, Set, TextDecoder, TypeError, Uint8Array, copies, error, expose, has, mail, need, secret, sequence, uuid, viewName } = T;
 // ---- cryptography --------------------------------------------------------
 
 // The rules of https://w3c.github.io/webcrypto/ and of the drafts on secure
@@ -705,3 +710,5 @@
   }
 }
 const crypto = new global.Crypto(SECRET);
+return { crypto };
+})

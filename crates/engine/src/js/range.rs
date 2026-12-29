@@ -287,12 +287,12 @@ fn insert_node(vm: &mut Vm, this: Value, n: NodeId) -> Res<()> {
     if before == Some(n) {
         before = core.doc.next_sibling(n);
     }
-    let collapsed = r.start.get() == r.end.get();
     core.remove(n);
     let count = if matches!(core.doc.node(n).data, NodeData::Fragment | NodeData::Shadow(_)) { core.doc.children(n).len() } else { 1 };
     let index = before.map_or(core.doc.children(parent).len(), |b| core.doc.index(b));
     core.insert(parent, n, before);
-    if collapsed {
+    // Taking the node away may have left nothing in it.
+    if r.start.get() == r.end.get() {
         r.end.set((parent, (index + count) as u32));
         if is_text && r.start.get() == (at, offset) {
             r.start.set((at, offset));

@@ -5,7 +5,8 @@ use super::*;
 use crate::glide::Pace;
 use rustium_css::style::{Appearance, ComputedStyle, Display, Overflow, Position};
 use rustium_css::values::Cursor;
-use rustium_js::object::Prop;
+use rustium_js::atoms as a;
+use rustium_js::object::{Desc, Prop};
 use rustium_layout::{Fragment, FragmentKind};
 use rustium_paint::{scroll_area, scroll_range, Rect};
 use std::cell::Cell;
@@ -788,26 +789,100 @@ fn find_intersection(vm: &mut Vm, n: NodeId, root: Option<NodeId>, margins: &Mar
     Some((target, Some(port).filter(|_| same), seen, plain && seen.is_some()))
 }
 
+/// Members that say in a promise what is wrong.
+const PROMISING: &[&str] = &[
+    "play", "setSinkId", "setMediaKeys", "requestPictureInPicture", "exitPictureInPicture", "requestFullscreen", "exitFullscreen", "exitPointerLock", "requestPointerLock", "hasStorageAccess", "requestStorageAccess", "hasUnpartitionedCookieAccess", "decode", "hasPrivateToken", "hasRedemptionRecord", "requestStorageAccessFor", "browsingTopics",
+];
+/// A function that only works on objects of a class.
+fn guarded(vm: &mut Vm, class: u32, f: Value) -> Res {
+    let Some(id) = f.as_obj().filter(|_| class != 0 && vm.is_callable(f)) else { return Ok(f) };
+    let name = vm.function_name(id);
+    let length = vm.get(id, a::LENGTH)?;
+    let length = if let Value::Num(n) = length { n as u32 } else { 0 };
+    let g = vm.new_native_with(name, length, |vm, this, args| {
+        let f = vm.captured(0);
+        vm.call(f, this, args)
+    }, vec![f], false);
+    if let Kind::Native(n) = &mut vm.heap[g].kind {
+        n.guard = class;
+    }
+    Ok(Value::Obj(g))
+}
+
 pub(super) fn natives(vm: &mut Vm, o: ObjId) {
     const NATIVES: &[M] = &[
         M::Fn("intersection", 5, intersection),
-        // The type of a node, of whatever document, and 0 for all else.
-        // A function that only works on objects with a prototype.
-        M::Fn("guarded", 3, |vm, _, args| {
-            let (of, f) = (arg(args, 0).as_obj(), arg(args, 1));
-            let class = of.and_then(|o| js(vm).protos.iter().position(|p| *p == o)).unwrap_or(0) as u32;
-            let Some(id) = f.as_obj().filter(|_| class != 0) else { return Ok(f) };
-            let name = vm.function_name(id);
-            let length = number(vm, args, 2)? as u32;
-            let g = vm.new_native_with(name, length, |vm, this, args| {
-                let f = vm.captured(0);
-                vm.call(f, this, args)
-            }, vec![f], false);
-            if let Kind::Native(n) = &mut vm.heap[g].kind {
-                n.guard = class;
+        // Copies members to a prototype or a namespace.
+        M::Fn("extend", 2, |vm, _, args| {
+            let (Some(target), Some(from)) = (arg(args, 0).as_obj(), arg(args, 1).as_obj()) else { return Ok(Value::Undefined) };
+            let class = js(vm).protos.iter().position(|p| *p == target).unwrap_or(0) as u32;
+            for key in vm.own_keys(from)? {
+                let mark = vm.mark();
+                let Some(p) = vm.slot(from, key) else { continue };
+                let name = if let PropKey::Str(_) = key { Some(vm.key_text(key).to_string()) } else { None };
+                let class = if name.as_deref().is_some_and(|n| PROMISING.contains(&n)) { 0 } else { class };
+                let attrs = p.attrs & (W | ACCESSOR) | C | if matches!(key, PropKey::Sym(_)) { 0 } else { E };
+                let value = if p.attrs & ACCESSOR == 0 {
+                    guarded(vm, class, p.value)?
+                } else {
+                    let (get, set) = vm.accessor_parts(p.value);
+                    let mut both = [get, set];
+                    for (f, what) in both.iter_mut().zip(["get", "set"]) {
+                        // Those made for a computed name do not know it yet.
+                        if let (Some(id), Some(name)) = (f.as_obj(), &name) {
+                            let own = vm.function_name(id).to_string();
+                            if own.is_empty() || own == what {
+                                let text = vm.new_str(format!("{what} {name}").as_str());
+                                let _ = vm.slot(id, a::NAME.into());
+                                vm.put(id, a::NAME.into(), text, C);
+                            }
+                        }
+                        *f = guarded(vm, class, *f)?;
+                        vm.keep(*f);
+                    }
+                    vm.accessor(both[0], both[1])
+                };
+                if matches!(vm.heap[target].kind, Kind::Host(_) | Kind::Proxy { .. }) {
+                    let d = if attrs & ACCESSOR == 0 {
+                        Desc::data(value, attrs)
+                    } else {
+                        let (get, set) = vm.accessor_parts(value);
+                        Desc { get: (!get.is_undefined()).then_some(get), set: (!set.is_undefined()).then_some(set), attrs, has: E | C, ..Desc::default() }
+                    };
+                    vm.define_or_throw(target, key, d)?;
+                } else {
+                    let _ = vm.slot(target, key);
+                    vm.put(target, key, value, attrs);
+                }
+                vm.release(mark);
             }
-            Ok(Value::Obj(g))
+            Ok(arg(args, 0))
         }),
+        // Adds numbers that never change.
+        M::Fn("numbered", 2, |vm, _, args| {
+            let (Some(target), Some(from)) = (arg(args, 0).as_obj(), arg(args, 1).as_obj()) else { return Ok(Value::Undefined) };
+            for key in vm.own_keys(from)? {
+                if let Some(p) = vm.slot(from, key) {
+                    vm.put(target, key, p.value, E);
+                }
+            }
+            Ok(Value::Undefined)
+        }),
+        // Makes the members of a class enumerable, as those of the platform are.
+        M::Fn("show", 1, |vm, _, args| {
+            let Some(o) = arg(args, 0).as_obj() else { return Ok(Value::Undefined) };
+            let of_class: &[a::Atom] = if vm.is_callable(arg(args, 0)) { &[a::PROTOTYPE, a::NAME, a::LENGTH] } else { &[a::CONSTRUCTOR] };
+            for key in vm.own_keys(o)? {
+                if !matches!(key, PropKey::Str(k) if !of_class.contains(&k)) {
+                    continue;
+                }
+                if let Some(p) = vm.slot(o, key).filter(|p| p.attrs & (C | E) == C) {
+                    vm.put(o, key, p.value, p.attrs | E);
+                }
+            }
+            Ok(Value::Undefined)
+        }),
+        // The type of a node, of whatever document, and 0 for all else.
         M::Fn("nodeKind", 1, |vm, _, args| {
             let n = as_node(vm, arg(args, 0));
             let core = core(vm);

@@ -616,7 +616,12 @@ pub(crate) fn fire(vm: &mut Vm, t: Target, e: ObjId) -> bool {
             let phase = if s.target.is_some() { 2 } else { 1 };
             invoke(vm, e, &d, &kind, &path, i, phase, true);
         }
+        let of_form = kind.is("submit") || kind.is("reset");
         for (i, s) in path.iter().enumerate() {
+            // Forms keep such events of forms inside of them.
+            if of_form && s.target.is_none() && matches!(s.at, Target::Node(n) if core(vm).doc.is_html(n, "form")) {
+                break;
+            }
             if s.target.is_some() {
                 invoke(vm, e, &d, &kind, &path, i, 2, false);
             } else if d.bubbles.get() {

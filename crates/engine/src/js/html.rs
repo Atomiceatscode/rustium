@@ -1426,7 +1426,11 @@ pub(crate) fn shown_text(core: &Core, n: NodeId, cut: Option<&Cut>) -> String {
         }
         // Each option has a line.
         if cut.is_none() && core.doc.is_html(n, "select") {
-            for o in core.doc.options(n) {
+            let options = core.doc.options(n);
+            if options.is_empty() && !core.doc.children(n).is_empty() {
+                out.push(Item::Lines(1));
+            }
+            for o in options {
                 out.push(Item::Lines(1));
                 out.push(Item::Text(core.doc.option_text(o)));
                 out.push(Item::Lines(1));
@@ -1438,7 +1442,7 @@ pub(crate) fn shown_text(core: &Core, n: NodeId, cut: Option<&Cut>) -> String {
             return;
         }
         // What a shadow tree shows is not the text of its host.
-        let light = cut.is_none() && core.doc.shadow(n).is_some();
+        let light = cut.is_none() && core.doc.element(n).is_some_and(|e| e.shadow.is_some());
         let children: Vec<NodeId> = if light { core.doc.children(n).to_vec() } else { core.doc.flat_children(n).to_vec() };
         for k in children {
             if light && core.doc.flat_parent(k).is_none() {
@@ -1450,6 +1454,13 @@ pub(crate) fn shown_text(core: &Core, n: NodeId, cut: Option<&Cut>) -> String {
             let Some(e) = core.doc.element(k) else {
                 let NodeData::Text(t) = &core.doc.node(k).data else { continue };
                 let Some(s) = core.styles.get(n).filter(|s| s.text.visible) else { continue };
+                // Between the parts of a table there is no place for it, and in
+                // drawings only within some text.
+                let of_table = matches!(s.display, Display::Table | Display::InlineTable | Display::TableRow | Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup);
+                let of_drawing = core.doc.element(n).is_some_and(|e| e.ns == Namespace::Svg && !matches!(e.name.as_str(), "text" | "tspan" | "textPath" | "a"));
+                if of_table && t.trim_ascii().is_empty() || of_drawing {
+                    continue;
+                }
                 let keep = s.text.white_space;
                 let (mut t, mut middle) = (std::borrow::Cow::Borrowed(t.as_str()), false);
                 if let Some(cut) = cut {
@@ -1518,7 +1529,7 @@ pub(crate) fn shown_text(core: &Core, n: NodeId, cut: Option<&Cut>) -> String {
             }
             let lines = match s.display {
                 _ if e.is_html("p") && s.text.visible => 2,
-                Display::TableCell | Display::TableRow => 0,
+                Display::TableCell | Display::TableRow | Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup | Display::Contents => 0,
                 d if d.is_inline_level() => 0,
                 _ => 1,
             };
@@ -1546,11 +1557,29 @@ pub(crate) fn shown_text(core: &Core, n: NodeId, cut: Option<&Cut>) -> String {
             }
             if s.display == Display::TableRow {
                 trim_end(out);
-                out.push(Item::Lines(1));
+                if has_row_after(core, k) {
+                    out.push(Item::Text("\n".into()));
+                }
             }
             if lines > 0 {
                 trim_end(out);
                 out.push(Item::Lines(lines));
+            }
+        }
+    }
+    /// Whether a row is not the last one of its table.
+    fn has_row_after(core: &Core, row: NodeId) -> bool {
+        let is = |n: NodeId, d: Display| core.styles.get(n).is_some_and(|s| s.display == d);
+        let mut n = row;
+        loop {
+            for k in std::iter::successors(core.doc.next_sibling(n), |&n| core.doc.next_sibling(n)) {
+                if is(k, Display::TableRow) || core.doc.descendants(k).any(|r| is(r, Display::TableRow)) && !is(k, Display::Table) {
+                    return true;
+                }
+            }
+            match core.doc.parent(n) {
+                Some(p) if core.styles.get(p).is_some_and(|s| !matches!(s.display, Display::Table | Display::InlineTable | Display::Block)) => n = p,
+                _ => return false,
             }
         }
     }

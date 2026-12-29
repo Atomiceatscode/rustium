@@ -2000,7 +2000,7 @@ extend(global, onWindows({
   get history() { return history; },
   get navigator() { return navigator; },
   get customElements() { return customElements; },
-  get crypto() { return crypto; },
+  get crypto() { return lazily(21).crypto; },
   get isSecureContext() { return N.isSecure(); },
   get crossOriginIsolated() { return N.isIsolated(); },
   get credentialless() { return N.isAlone(); },

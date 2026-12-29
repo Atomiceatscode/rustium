@@ -1,4 +1,4 @@
-//! The algorithms of the Web Cryptography API. The script (`boot/2-crypto.js`)
+//! The algorithms of the Web Cryptography API. The script (`boot/crypto.js`)
 //! knows the rules of the standard; here are plain functions from bytes to
 //! bytes. Most call aws-lc directly, because its safe wrapper leaves out much
 //! of what the standard allows.

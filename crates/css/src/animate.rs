@@ -1129,6 +1129,11 @@ pub fn interpolate(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &C
         "text-shadow" => {
             return shadows(&a.text.shadow, &b.text.shadow, now, 1.0 - p, p).map(|v| out.text_mut().shadow = v).is_some()
         }
+        "overlay" if a.raw(name).is_some() != b.raw(name).is_some() => {
+            let on = if p <= 0.0 { a.raw(name).is_some() } else if p >= 1.0 { b.raw(name).is_some() } else { true };
+            out.set_raw("overlay", on.then(|| [Token::Ident("auto".into())].into()));
+            return true;
+        }
         "visibility" if a.text.visible != b.text.visible => {
             out.text_mut().visible = if p <= 0.0 { a.text.visible } else if p >= 1.0 { b.text.visible } else { true };
             return true;
@@ -1504,8 +1509,15 @@ fn blend(out: &mut ComputedStyle, name: &str, a: &ComputedStyle, b: &ComputedSty
         "grid-template-columns" => list!(grid_columns),
         "grid-template-rows" => list!(grid_rows),
         "row-gap" | "column-gap" if [&a.row_gap, &b.row_gap].iter().any(|g| g.is_normal_gap()) && name == "row-gap" || name == "column-gap" && [&a.column_gap, &b.column_gap].iter().any(|g| g.is_normal_gap()) => false,
-        "row-gap" => length!(row_gap),
-        "column-gap" => length!(column_gap),
+        "row-gap" | "column-gap" => {
+            let ok = if name == "row-gap" { length!(row_gap) } else { length!(column_gap) };
+            let gap = if name == "row-gap" { &mut out.row_gap } else { &mut out.column_gap };
+            // This zero is not `normal`.
+            if gap.is_normal_gap() {
+                *gap = Lp::px(-0.0);
+            }
+            ok
+        }
         "z-index" => match (a.z_index, b.z_index) {
             (Some(p), Some(q)) => {
                 out.z_index = p.blend(&q, x, y);
