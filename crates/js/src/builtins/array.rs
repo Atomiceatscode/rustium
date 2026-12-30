@@ -245,7 +245,7 @@ impl Vm {
 
     /// The elements of an array that is changed directly: no holes, nothing
     /// frozen, and all elements present.
-    fn simple(&mut self, o: ObjId) -> Option<&mut Vec<Value>> {
+    pub(super) fn simple(&mut self, o: ObjId) -> Option<&mut Vec<Value>> {
         self.heap.touch(o);
         let obj = &mut self.heap.objs[o.i()];
         match (&obj.kind, &mut obj.elems) {
@@ -253,7 +253,7 @@ impl Vm {
             _ => None,
         }
     }
-    fn sync_len(&mut self, o: ObjId) {
+    pub(super) fn sync_len(&mut self, o: ObjId) {
         self.heap.touch(o);
         let obj = &mut self.heap.objs[o.i()];
         if let (Kind::Array { len, .. }, Elems::Dense(v)) = (&mut obj.kind, &obj.elems) {

@@ -563,6 +563,8 @@ pub struct NativeFn {
     /// else: an `Arith`, and how many it takes. Machine code calls that.
     pub arith: usize,
     pub takes: u8,
+    /// The address of a `Short` form of it, or 0.
+    pub short: usize,
     pub realm: u32,
     pub f: Native,
     pub constructor: bool,

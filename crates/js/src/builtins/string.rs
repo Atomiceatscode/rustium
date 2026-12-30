@@ -210,7 +210,7 @@ fn this_value(vm: &mut Vm, this: Value, name: &str) -> Res {
     Err(vm.type_error(format!("String.prototype.{name} requires that 'this' be a String")))
 }
 
-fn part(vm: &mut Vm, s: StrId, from: f64, to: f64) -> Value {
+pub(super) fn part(vm: &mut Vm, s: StrId, from: f64, to: f64) -> Value {
     if from >= to {
         return vm.atom_value(a::EMPTY);
     }

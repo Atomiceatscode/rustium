@@ -1422,7 +1422,7 @@ impl Gen<'_> {
         self.asm.mov(RAX, RDI);
         self.object_at(RAX);
         self.asm.alu_mem_int(CMP, false, M(RAX, KIND), CLOSURE_KIND);
-        let other = if matches!(n, 1 | 2) { self.asm.label() } else { slow };
+        let other = self.asm.label();
         self.asm.jcc(Cc::NE, other);
         self.asm.load(RAX, M(RAX, KIND + 8));
         self.asm.load32(RCX, vm_at(offset_of!(Vm, realm)));
@@ -1440,12 +1440,26 @@ impl Gen<'_> {
         self.asm.address(R10, slow);
         self.asm.int64(R11, (pc as u64 + 1) | (d as u64) << 32);
         self.asm.jmp_reg(R9);
+        self.asm.bind(other);
+        self.asm.alu_mem_int(CMP, false, M(RAX, KIND), NATIVE_KIND);
+        self.asm.jcc(Cc::NE, slow);
+        self.asm.load(RCX, M(RAX, KIND + 8));
+        // Many have a short form.
+        let long = if matches!(n, 1 | 2) { self.asm.label() } else { slow };
+        self.asm.load(RAX, M(RCX, offset_of!(NativeFn, short) as i32));
+        self.asm.test(true, RAX, RAX);
+        self.asm.jcc(Cc::E, long);
+        self.asm.mov(RCX, VM);
+        self.asm.lea(RDX, tag(f + 1));
+        self.asm.int32(R8, n as u32);
+        self.asm.lea(R9, tag(d));
+        self.asm.call_reg(RAX);
+        self.asm.test(false, RAX, RAX);
+        self.asm.jcc(Cc::E, slow);
         if matches!(n, 1 | 2) {
             // Functions like `Math.floor` take numbers and touch nothing.
-            self.asm.bind(other);
-            self.asm.alu_mem_int(CMP, false, M(RAX, KIND), NATIVE_KIND);
-            self.asm.jcc(Cc::NE, slow);
-            self.asm.load(RCX, M(RAX, KIND + 8));
+            self.asm.jmp(back);
+            self.asm.bind(long);
             self.asm.load8(RAX, M(RCX, offset_of!(NativeFn, takes) as i32));
             self.asm.alu_int(CMP, false, RAX, n as i32);
             self.asm.jcc(Cc::NE, slow);

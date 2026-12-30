@@ -13,6 +13,7 @@ mod number;
 mod object;
 mod promise;
 mod regexp;
+mod short;
 mod string;
 mod symbol;
 mod temporal;
@@ -69,6 +70,7 @@ pub(crate) fn install(vm: &mut Vm) {
     temporal::install(vm);
     crate::wasm::install(vm);
     globals(vm);
+    short::install(vm);
 }
 
 impl Vm {
