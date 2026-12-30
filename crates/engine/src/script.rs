@@ -137,6 +137,12 @@ pub(crate) struct Scripts {
     late: VecDeque<(u32, Result<Payload, String>)>,
     /// The page has been drawn since all of it is there.
     pub seen: bool,
+    /// The same for the part before the first script that came with much of a
+    /// page, and that script while it waits.
+    pub glimpsed: bool,
+    next: Option<NodeId>,
+    /// A script is ready that takes long.
+    weighty: bool,
     /// The script that is being prepared comes from the parser.
     pub by_parser: bool,
     /// Scripts that `document.write` can write after.
@@ -181,6 +187,8 @@ impl Scripts {
         self.eager.clear();
         self.imports.clear();
         self.late.clear();
+        self.next = None;
+        self.weighty = false;
         self.hurry = false;
     }
     pub fn is_complete(&self) -> bool {
@@ -989,12 +997,16 @@ pub(crate) fn import_meta(vm: &mut Vm, id: u32, meta: ObjId) {
 
 /// How large a document is for which it pays to be drawn before its scripts run.
 const LARGE: usize = 500;
+/// The same if the script is as long as this, in bytes.
+const SMALL: usize = 100;
+const LONG: usize = 100_000;
 
-/// Whether a page is parsed and has its styles, but was not drawn yet. Scripts
-/// that need not run before that let it go first.
+/// Whether a page, or much of it, is parsed and has its styles, but was not drawn
+/// yet. Scripts that need not run before that let it go first.
 pub(crate) fn comes_first(core: &Core) -> bool {
     let s = &core.js.scripts;
-    s.is_parsed() && !s.seen && !s.hidden && core.pending_sheets == 0 && core.worker.is_none() && core.doc.len() > LARGE && !core.transition.holds()
+    let waits = s.is_parsed() && !s.seen || (s.next.is_some() || s.weighty) && !s.glimpsed;
+    waits && !s.hidden && core.pending_sheets == 0 && core.worker.is_none() && core.doc.len() > if s.weighty { SMALL } else { LARGE } && !core.transition.holds()
 }
 
 /// The answer to one of the numbered requests.
@@ -1137,6 +1149,19 @@ pub(crate) fn is_ready(vm: &mut Vm, i: usize) -> bool {
 }
 
 /// Runs one of the scripts that do not wait for the parser.
+/// Whether a script that is ready lets the page be drawn first, as it takes
+/// long and there is something to see.
+fn gives_way(vm: &mut Vm, i: usize) -> bool {
+    let core = core(vm);
+    let s = &mut core.js.scripts;
+    if s.glimpsed || s.weighty || !matches!(&s.list[i].state, State::Ready(t) if t.text.len() > LONG) {
+        return false;
+    }
+    let doc = &core.doc;
+    s.weighty = doc.document_element().is_some_and(|h| doc.children(h).iter().any(|&k| doc.is_html(k, "body")));
+    comes_first(core)
+}
+
 fn run_eager(vm: &mut Vm) -> bool {
     if finish_imports(vm) {
         checkpoint(vm);
@@ -1144,6 +1169,9 @@ fn run_eager(vm: &mut Vm) -> bool {
     for k in 0..js(vm).scripts.eager.len() {
         let i = js(vm).scripts.eager[k];
         if is_ready(vm, i) {
+            if gives_way(vm, i) {
+                return false;
+            }
             js(vm).scripts.eager.remove(k);
             run(vm, i);
             return true;
@@ -1190,18 +1218,33 @@ fn step(vm: &mut Vm) -> bool {
         return true;
     }
     if let Some(i) = js(vm).scripts.blocking {
-        if core(vm).pending_sheets > 0 || !is_ready(vm, i) {
+        if first || core(vm).pending_sheets > 0 || !is_ready(vm, i) || gives_way(vm, i) {
             return false;
         }
         js(vm).scripts.blocking = None;
         run(vm, i);
         return true;
     }
+    let held = js(vm).scripts.next.is_some();
     match js(vm).scripts.phase {
+        Phase::Loading if held => {
+            if first {
+                return false;
+            }
+            if let Some(n) = js(vm).scripts.next.take() {
+                from_parser(vm, n);
+            }
+            checkpoint(vm);
+            true
+        }
         Phase::Loading => match core(vm).parse() {
             Some(Step::Script(n)) => {
                 settle_parsed(vm);
                 checkpoint(vm);
+                if core(vm).scripting && !js(vm).scripts.glimpsed && core(vm).doc.len() > LARGE {
+                    js(vm).scripts.next = Some(n);
+                    return true;
+                }
                 if core(vm).scripting {
                     from_parser(vm, n);
                 }

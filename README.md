@@ -33,7 +33,7 @@ No Chromium, no WebKit, no Gecko, no V8.
 
 ## About
 
-Rustium aims to do what Chromium does, in Rust, working only from the public web standards. Everything between the bytes from the network and the pixels on the screen is written in this repository: about 255,000 lines so far.
+Rustium aims to do what Chromium does, in Rust, working only from the public web standards. Everything between the bytes from the network and the pixels on the screen is written in this repository: about 256,000 lines so far.
 
 It is a young project. It opens and runs many real websites, and it is measured against the same public test suites as every other browser. It is not a finished browser.
 
@@ -119,7 +119,7 @@ The [roadmap](docs/ROADMAP.md) says what comes next.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/conformance-dark.svg">
-  <img alt="Bar chart of the share of conformance tests passed in each area. From 100% for URL and HTML parsing to 82.5% for WebSocket." src="docs/assets/conformance-light.svg">
+  <img alt="Bar chart of the share of conformance tests passed in each area. From 100% for URL and HTML parsing to 82.6% for WebSocket." src="docs/assets/conformance-light.svg">
 </picture>
 
 The numbers come from [web-platform-tests](https://github.com/web-platform-tests/wpt), [test262](https://github.com/tc39/test262) and [html5lib-tests](https://github.com/html5lib/html5lib-tests). [All results](docs/CONFORMANCE.md) lists every area and explains what is counted and what is left out. Only some areas include picture comparison tests so far.
@@ -145,7 +145,7 @@ flowchart LR
 
 | Crate | Lines | What it does |
 | --- | ---: | --- |
-| [`engine`](crates/engine) | 92,100 | Pages: loading, scripts, Web APIs, events, forms, animations, workers |
+| [`engine`](crates/engine) | 92,200 | Pages: loading, scripts, Web APIs, events, forms, animations, workers |
 | [`js`](crates/js) | 51,400 | Lexer, parser, bytecode, interpreter, machine code compiler, garbage collector, standard library, WebAssembly |
 | [`css`](crates/css) | 30,300 | Parsing, selectors, the cascade, computed values, interpolation, typed objects |
 | [`layout`](crates/layout) | 19,600 | Boxes, formatting contexts, line breaking, fonts |

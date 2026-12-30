@@ -432,7 +432,8 @@ pub(super) fn frame(vm: &mut Vm, time: f64) {
     core(vm).update();
     if first {
         // The scripts that waited go on.
-        (js(vm).scripts.seen, js(vm).scripts.hurry) = (true, true);
+        let s = &mut js(vm).scripts;
+        (s.seen, s.glimpsed, s.hurry) = (s.is_parsed(), true, true);
     }
     if core(vm).look_at_scrolling() {
         core(vm).update();
